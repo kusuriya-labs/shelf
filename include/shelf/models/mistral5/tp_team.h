@@ -32,6 +32,12 @@ private:
     bool aborted_ = false;
 };
 
+struct P2pSplitToken {
+    std::uint32_t slot = 0u;
+    std::uint32_t barrier_id = 0u;
+    bool active = false;
+};
+
 class TpTeam {
 public:
     explicit TpTeam(Residency& residency);
@@ -47,6 +53,47 @@ public:
     bool host_barrier_wait();
 
     Status all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t count);
+    Status all_reduce_bf16_wr_fused_tp2(
+        std::uint32_t rank,
+        bf16_t* data,
+        const bf16_t* extra_update,
+        float* residual_streams,
+        const float* write_logit,
+        const float* retention_logit,
+        float max_forget,
+        const float* read1_logit,
+        const bf16_t* norm1_weight,
+        bf16_t* read1_out,
+        const float* read2_logit,
+        const bf16_t* norm2_weight,
+        bf16_t* read2_out,
+        std::uint32_t rows,
+        std::uint32_t dim,
+        std::uint32_t num_streams,
+        float eps);
+    Status p2p_push_moe_combine_tp2(
+        std::uint32_t rank,
+        const bf16_t* moe_w2_compact,
+        const float* topk_weights,
+        bf16_t* latent_acc,
+        std::uint32_t rows,
+        std::uint32_t topk,
+        std::uint32_t latent_dim,
+        P2pSplitToken& out_token);
+    Status p2p_push_bf16_tp2(
+        std::uint32_t rank,
+        const bf16_t* data,
+        std::uint64_t count,
+        P2pSplitToken& out_token);
+    Status p2p_acquire_reduce_rmsnorm_tp2(
+        std::uint32_t rank,
+        const P2pSplitToken& token,
+        bf16_t* latent_acc,
+        const bf16_t* norm_weight,
+        bf16_t* normed_out,
+        std::uint32_t rows,
+        std::uint32_t latent_dim,
+        float eps);
     Status all_gather_q_bf16(
         std::uint32_t rank,
         const bf16_t* local_q,
@@ -62,7 +109,8 @@ public:
         std::int32_t* owned_local_slots,
         std::uint32_t* owned_counts,
         std::uint32_t rows,
-        std::uint32_t topk);
+        std::uint32_t topk,
+        bool allow_packed_u16f16 = false);
     Status reduce_scatter_dcp_lse(
         std::uint32_t rank,
         const float* partial_o_f32,
@@ -106,5 +154,25 @@ private:
 };
 
 bool probe_p2p_reduce(Residency& residency) noexcept;
+
+// Single-GPU parity & microbenchmark entry point for packed (uint16+fp16, 4 B/entry)
+// vs unpacked (int32+fp32, 8 B/entry) DCP Top-K staging + merge.
+hipError_t launch_dcp_topk_merge_single_gpu_bench(
+    const float* rank0_scores,
+    const std::int32_t* rank0_pos,
+    const std::uint32_t* rank0_counts,
+    const float* rank1_scores,
+    const std::int32_t* rank1_pos,
+    const std::uint32_t* rank1_counts,
+    void* staging_buf_a,
+    void* staging_buf_b,
+    std::int32_t* owned_local_slots,
+    std::uint32_t* owned_counts,
+    std::uint32_t self_rank,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t page_size,
+    bool packed_u16f16,
+    hipStream_t stream);
 
 }  // namespace shelf::mistral5

@@ -450,12 +450,16 @@ Status allocate_state_pool(
 }
 
 std::uint32_t compute_dsa_score_rows(std::uint32_t max_batch_rows, std::uint32_t score_stride) noexcept {
-    if (score_stride <= 65536u) return max_batch_rows;
-    // Keep DSA score buffer bounded to <= 8 MiB per rank even at 512Ki-1Mi contexts.
-    constexpr std::size_t kMaxScoreFloats = 2u * 1024u * 1024u;
-    const std::uint32_t cap = static_cast<std::uint32_t>(
-        std::max<std::size_t>(1u, kMaxScoreFloats / std::max<std::uint32_t>(1u, score_stride)));
-    return std::min(max_batch_rows, cap);
+    if (score_stride == 0u) return max_batch_rows;
+    constexpr std::size_t kMaxScoreFloats = 8u * 1024u * 1024u;
+    if (static_cast<std::size_t>(max_batch_rows) * score_stride <= kMaxScoreFloats) {
+        return max_batch_rows;
+    }
+    const std::uint32_t raw_cap = static_cast<std::uint32_t>(
+        std::max<std::size_t>(1u, kMaxScoreFloats / score_stride));
+    const std::uint32_t aligned_cap = raw_cap >= 32u ? (raw_cap & ~31u)
+        : (raw_cap >= 16u ? (raw_cap & ~15u) : raw_cap);
+    return std::min(max_batch_rows, std::max(1u, aligned_cap));
 }
 
 std::uint32_t compute_logits_max_rows(std::uint32_t max_batch_rows, std::uint32_t local_vocab_size) noexcept {
@@ -573,9 +577,38 @@ Status allocate_workspace(
             st = alloc_b(M * dsa_head_dim, ws.dsa_k); if (!st.ok()) return st;
             st = alloc_b(M * dsa_head_dim, ws.dsa_k_normed); if (!st.ok()) return st;
             st = alloc_b(M * dsa_n_heads, ws.dsa_weights); if (!st.ok()) return st;
+            {
+                auto qfp8 = alloc_typed<std::uint8_t>(arena, M * dsa_n_heads * dsa_head_dim);
+                if (!qfp8.ok()) return qfp8.status();
+                ws.dsa_q_fp8 = qfp8.value();
+            }
+            st = alloc_f(M * dsa_n_heads, ws.dsa_q_wscale); if (!st.ok()) return st;
             st = alloc_f(static_cast<std::size_t>(ws.dsa_score_rows) * ws.dsa_score_stride, ws.dsa_scores); if (!st.ok()) return st;
             st = alloc_i(M * topk, ws.dsa_topk_indices); if (!st.ok()) return st;
             st = alloc_u(M, ws.dsa_topk_counts); if (!st.ok()) return st;
+            {
+                const std::uint32_t multi_rows = std::min<std::uint32_t>(
+                    max_batch_rows, kDsaTopkMultiCtaMaxRows);
+                const std::uint32_t cand_cap = std::min<std::uint32_t>(
+                    std::max<std::uint32_t>(ws.dsa_score_stride, 256u), kDsaTopkMultiCtaCandCap);
+                ws.dsa_topk_cand_cap = cand_cap;
+                st = alloc_u(static_cast<std::size_t>(kDsaTopkMultiCtaMaxSlotProduct) * 2048u, ws.dsa_topk_part_hist);
+                if (!st.ok()) return st;
+                st = alloc_u(static_cast<std::size_t>(multi_rows) * kDsaTopkMultiCtaStateWords, ws.dsa_topk_state);
+                if (!st.ok()) return st;
+                st = alloc_u(static_cast<std::size_t>(multi_rows) * cand_cap, ws.dsa_topk_cand_idx);
+                if (!st.ok()) return st;
+                st = alloc_u(static_cast<std::size_t>(multi_rows) * cand_cap, ws.dsa_topk_cand_key);
+                if (!st.ok()) return st;
+            }
+        }
+        const std::uint32_t mqa_q_heads = dcp.enabled ? cfg.n_heads : tp.local_attn_heads;
+        if (mqa_q_heads == 16u && cfg.head_dim == 256u && tp.local_attn_kv_heads == 1u) {
+            ws.mqa_splitk_slots = kMqaSplitKMaxSlots;
+            st = alloc_f(static_cast<std::size_t>(ws.mqa_splitk_slots) * 16u * 256u, ws.mqa_splitk_o);
+            if (!st.ok()) return st;
+            st = alloc_f(static_cast<std::size_t>(ws.mqa_splitk_slots) * 16u, ws.mqa_splitk_lse);
+            if (!st.ok()) return st;
         }
         const std::size_t full_qd = static_cast<std::size_t>(cfg.n_heads) * cfg.head_dim;
         if (dcp.enabled || use_replicated_tp2_wmma(cfg, tp)) {
@@ -610,14 +643,15 @@ Status allocate_workspace(
         st = alloc_b(M * LD, ws.latent_normed); if (!st.ok()) return st;
         st = alloc_b(M * D, ws.routed_out); if (!st.ok()) return st;
 
-        const std::uint32_t max_assignments = static_cast<std::uint32_t>(M * K);
-        const std::uint32_t max_groups = max_assignments;
+        const std::uint32_t max_groups = moe_max_group_capacity(
+            max_batch_rows, static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(E));
         ws.moe_group_capacity = max_groups;
         const std::size_t group_rows_total = static_cast<std::size_t>(max_groups) * 16u;
 
         st = alloc_u(max_groups, ws.moe_group_expert); if (!st.ok()) return st;
         st = alloc_u(max_groups, ws.moe_group_rows); if (!st.ok()) return st;
         st = alloc_u(1u, ws.moe_group_count); if (!st.ok()) return st;
+        st = alloc_u(E, ws.moe_expert_group_begin); if (!st.ok()) return st;
         st = alloc_i(group_rows_total, ws.moe_w1_row_index); if (!st.ok()) return st;
         st = alloc_i(M * K, ws.moe_token_slot_row); if (!st.ok()) return st;
 
@@ -637,6 +671,15 @@ Status allocate_workspace(
             auto as = alloc_typed<float>(arena, group_rows_total * (max_scale_stride / sizeof(float)));
             if (!as.ok()) return as.status();
             ws.mxfp4_act_scales = as.value();
+        } else if (cfg.routed_expert_format == RoutedExpertFormat::Exl3Int8) {
+            const std::uint32_t moe_max_k = round_up_u32(static_cast<std::uint32_t>(std::max(LD, FE)), 128u);
+            ws.exl3_moe_max_k = moe_max_k;
+            auto ec = alloc_typed<std::uint8_t>(arena, group_rows_total * moe_max_k);
+            if (!ec.ok()) return ec.status();
+            ws.exl3_moe_act_codes = ec.value();
+            auto es = alloc_typed<float>(arena, group_rows_total * (moe_max_k / 128u));
+            if (!es.ok()) return es.status();
+            ws.exl3_moe_act_scales = es.value();
         }
 
         st = alloc_b(group_rows_total * FE, ws.moe_w1_out); if (!st.ok()) return st;
@@ -646,35 +689,47 @@ Status allocate_workspace(
     if (cfg.exl3.detected || cfg.routed_expert_format == RoutedExpertFormat::Exl3Int8) {
         std::uint32_t max_k = round_up_u32(cfg.dim, 128u);
         std::uint32_t max_n = round_up_u32(cfg.dim, 128u);
-        max_k = std::max(max_k, round_up_u32(tp.local_dense_hidden, 128u));
-        max_n = std::max(max_n, round_up_u32(tp.local_dense_hidden, 128u));
+        std::size_t max_dense = static_cast<std::size_t>(round_up_u32(cfg.dim, 128u)) * round_up_u32(cfg.dim, 128u);
+        auto track_shape = [&](std::uint32_t rows_m, std::uint32_t cols_m) {
+            const std::uint32_t np = round_up_u32(rows_m, 128u);
+            const std::uint32_t kp = round_up_u32(cols_m, 128u);
+            max_n = std::max(max_n, np);
+            max_k = std::max(max_k, kp);
+            max_dense = std::max(max_dense, static_cast<std::size_t>(np) * kp);
+        };
+        track_shape(tp.local_dense_hidden, cfg.dim);
+        track_shape(cfg.dim, tp.local_dense_hidden);
         if (cfg.gdp.enabled) {
             const std::uint32_t qd = tp.local_gdp_qk_heads * cfg.gdp.qk_head_dim;
             const std::uint32_t kd = qd * cfg.gdp.num_householder;
             const std::uint32_t od = tp.local_gdp_v_heads * cfg.gdp.v_head_dim;
             const std::uint32_t vd = od * cfg.gdp.num_householder;
-            max_k = std::max(max_k, round_up_u32(od, 128u));
-            max_n = std::max(max_n, round_up_u32(std::max({qd, kd, vd, od}), 128u));
+            track_shape(qd, cfg.dim);
+            track_shape(kd, cfg.dim);
+            track_shape(vd, cfg.dim);
+            track_shape(od, cfg.dim);
+            track_shape(cfg.dim, od);
         }
         if (cfg.num_attn_layers > 0u || mtp_active) {
             const std::uint32_t qd = tp.local_attn_heads * cfg.head_dim;
             const std::uint32_t kvd = tp.local_attn_kv_heads * cfg.head_dim;
-            max_k = std::max(max_k, round_up_u32(qd, 128u));
-            max_n = std::max(max_n, round_up_u32(std::max(qd, kvd), 128u));
+            track_shape(qd, cfg.dim);
+            track_shape(kvd, cfg.dim);
+            track_shape(cfg.dim, qd);
             if (cfg.dsa.enabled) {
-                max_n = std::max(max_n, round_up_u32(cfg.dsa.n_heads * cfg.dsa.head_dim, 128u));
+                track_shape(cfg.dsa.n_heads * cfg.dsa.head_dim, cfg.dim);
             }
         }
         if (cfg.moe.enabled) {
-            max_k = std::max(max_k, round_up_u32(tp.local_shared_hidden, 128u));
-            max_k = std::max(max_k, round_up_u32(cfg.moe.expert_latent_dim, 128u));
-            max_n = std::max(max_n, round_up_u32(tp.local_shared_hidden, 128u));
-            max_n = std::max(max_n, round_up_u32(cfg.moe.expert_latent_dim, 128u));
+            track_shape(tp.local_shared_hidden, cfg.dim);
+            track_shape(cfg.dim, tp.local_shared_hidden);
+            track_shape(cfg.moe.expert_latent_dim, cfg.dim);
+            track_shape(cfg.dim, cfg.moe.expert_latent_dim);
         }
         if (mtp_active) {
-            max_k = std::max(max_k, round_up_u32(2u * cfg.dim, 128u));
+            track_shape(cfg.dim, 2u * cfg.dim);
             if (cfg.mtp.dsa.enabled) {
-                max_n = std::max(max_n, round_up_u32(cfg.mtp.dsa.n_heads * cfg.mtp.dsa.head_dim, 128u));
+                track_shape(cfg.mtp.dsa.n_heads * cfg.mtp.dsa.head_dim, cfg.dim);
             }
         }
         ws.exl3_max_k = max_k;
@@ -685,7 +740,8 @@ Status allocate_workspace(
         if (!es.ok()) return es.status();
         ws.exl3_act_scales = es.value();
 
-        std::size_t yp_floats = M * max_n * 4u;
+        const std::size_t yp_rows = std::min<std::size_t>(M, 64u);
+        std::size_t yp_floats = yp_rows * max_n * 4u;
         if (cfg.exl3.lm_head_format == MatrixStorageFormat::Exl3Int8) {
             yp_floats = std::max<std::size_t>(yp_floats, round_up_u32(tp.local_vocab_size, 128u));
         }
@@ -693,6 +749,15 @@ Status allocate_workspace(
         auto yp = alloc_typed<float>(arena, yp_floats);
         if (!yp.ok()) return yp.status();
         ws.exl3_yprime = yp.value();
+
+        ws.exl3_dense_bytes = max_dense;
+        auto dn = alloc_typed<std::int8_t>(arena, max_dense);
+        if (!dn.ok()) return dn.status();
+        ws.exl3_dense = dn.value();
+        ws.exl3_ctl_words = (max_n / 128u) * 3u;
+        auto ctl = alloc_typed<std::uint32_t>(arena, std::max<std::uint32_t>(ws.exl3_ctl_words, 16u));
+        if (!ctl.ok()) return ctl.status();
+        ws.exl3_ctl = ctl.value();
     }
 
     if (mxfp8_enabled) {
@@ -982,11 +1047,19 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     const std::uint32_t score_stride = out.local_max_seq_len;
     const std::uint32_t dsa_score_rows = compute_dsa_score_rows(max_batch_rows, score_stride);
     const std::uint32_t logits_rows = compute_logits_max_rows(max_batch_rows, tp.local_vocab_size);
-    std::size_t ws_est =
-        static_cast<std::size_t>(max_batch_rows) *
-        (D * 32u +
-         static_cast<std::size_t>(std::max(1u, config.moe.num_experts_per_tok)) * 16u *
-             (tp.local_expert_hidden * 2u + config.moe.expert_latent_dim * 4u + 512u));
+    const std::size_t moe_groups = config.moe.enabled
+        ? static_cast<std::size_t>(moe_max_group_capacity(
+              max_batch_rows, std::max(1u, config.moe.num_experts_per_tok),
+              std::max(1u, config.moe.num_experts)))
+        : 0u;
+    const std::size_t moe_group_rows = moe_groups * 16u;
+    std::size_t ws_est = static_cast<std::size_t>(max_batch_rows) * D * 36u;
+    if (config.moe.enabled) {
+        const std::size_t moe_act_stride = align_up(
+            std::max<std::size_t>(config.moe.expert_latent_dim, tp.local_expert_hidden), 128u);
+        ws_est += moe_group_rows *
+            (tp.local_expert_hidden * 2u + config.moe.expert_latent_dim * 2u + moe_act_stride + 64u);
+    }
     ws_est += static_cast<std::size_t>(logits_rows) * tp.local_vocab_size * sizeof(float);
     const bool mtp_active = include_mtp_kv && config.mtp.enabled && config.mtp.n_layers > 0u;
     const bool has_index = config.dsa.enabled || (mtp_active && config.mtp.dsa.enabled);
@@ -996,8 +1069,21 @@ RankVramBreakdown estimate_rank_vram_breakdown(
         ws_est += static_cast<std::size_t>(max_batch_rows) * (6u * D * sizeof(bf16_t) + 16u);
     }
     if (has_index) {
+        const std::size_t dsa_hd = std::max(config.dsa.head_dim, config.mtp.dsa.head_dim);
+        const std::size_t dsa_nh = std::max(config.dsa.n_heads, config.mtp.dsa.n_heads);
+        ws_est += static_cast<std::size_t>(max_batch_rows) * (dsa_nh * dsa_hd + dsa_nh * sizeof(float));
         ws_est += static_cast<std::size_t>(dsa_score_rows) * score_stride * sizeof(float);
         ws_est += static_cast<std::size_t>(max_batch_rows) * topk * (out.dcp_enabled ? 16u : 4u);
+        const std::size_t multi_rows = std::min<std::size_t>(max_batch_rows, kDsaTopkMultiCtaMaxRows);
+        const std::size_t cand_cap = std::min<std::size_t>(
+            std::max<std::size_t>(score_stride, 256u), kDsaTopkMultiCtaCandCap);
+        ws_est += (static_cast<std::size_t>(kDsaTopkMultiCtaMaxSlotProduct) * 2048u +
+                   multi_rows * (kDsaTopkMultiCtaStateWords + 2u * cand_cap)) * sizeof(std::uint32_t);
+    }
+    const std::uint32_t mqa_q_heads = out.dcp_enabled ? config.n_heads : tp.local_attn_heads;
+    if ((config.num_attn_layers > 0u || mtp_active) &&
+        mqa_q_heads == 16u && config.head_dim == 256u && tp.local_attn_kv_heads == 1u) {
+        ws_est += static_cast<std::size_t>(kMqaSplitKMaxSlots) * (16u * 256u + 16u) * sizeof(float);
     }
     if ((out.dcp_enabled || use_replicated_tp2_wmma(config, tp)) &&
         (config.num_attn_layers > 0u || mtp_active)) {
@@ -1007,8 +1093,10 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     }
     ws_est += compute_gdp_wy_workspace_floats(config, tp, max_batch_rows) * sizeof(float);
     if (is_exl3) {
-        ws_est += static_cast<std::size_t>(max_batch_rows) *
-                  std::max<std::size_t>(D, tp.local_dense_hidden) * 4u * sizeof(float);
+        const std::size_t dense_n = align_up(std::max<std::size_t>(D, tp.local_dense_hidden), 128u);
+        const std::size_t dense_k = align_up(D, 128u);
+        ws_est += std::min<std::size_t>(max_batch_rows, 64u) * dense_n * 4u * sizeof(float);
+        ws_est += dense_n * dense_k + static_cast<std::size_t>(max_batch_rows) * dense_n;
     }
     if (use_mxfp8) {
         const std::uint32_t max_k = static_cast<std::uint32_t>(
@@ -1022,11 +1110,12 @@ RankVramBreakdown estimate_rank_vram_breakdown(
         const std::size_t rows = max_batch_rows;
         std::size_t ring = 2u * align_up(rows * std::max(config.dim, config.moe.expert_latent_dim), 16u) * sizeof(bf16_t);
         if (out.dcp_enabled && (config.num_attn_layers > 0u || mtp_active)) {
-            ring += align_up(rows * tp.local_attn_heads * config.head_dim, 16u) * sizeof(bf16_t);
-            ring += align_up(rows * config.n_heads * config.head_dim, 16u) * sizeof(float);
-            ring += align_up(rows * config.n_heads, 16u) * sizeof(float);
+            const std::size_t peer_slots = tp.tp_size > 2u ? tp.tp_size : 1u;
+            ring += peer_slots * align_up(rows * tp.local_attn_heads * config.head_dim, 16u) * sizeof(bf16_t);
+            ring += peer_slots * align_up(rows * config.n_heads * config.head_dim, 16u) * sizeof(float);
+            ring += peer_slots * align_up(rows * config.n_heads, 16u) * sizeof(float);
             if (has_index) {
-                ring += (2u * align_up(rows * topk, 16u) + align_up(rows, 16u)) * sizeof(std::uint32_t);
+                ring += peer_slots * (2u * align_up(rows * topk, 16u) + align_up(rows, 16u)) * sizeof(std::uint32_t);
             }
         }
         out.communication_bytes = ring * kMistral5P2pRingSlots +
@@ -1132,6 +1221,9 @@ Result<std::unique_ptr<Residency>> Residency::load(
     res->mxfp8_mode = options.mxfp8_mode;
     res->mxfp8_enabled = resolve_mxfp8_enabled(options.mxfp8_mode);
     res->graph_mode = options.graph_mode;
+    res->mk_mode = options.mk_mode;
+    res->mk_enabled = resolve_mk_enabled(options.mk_mode);
+    res->dcp_p2p_peer_slots = tp_size > 2u ? tp_size : 1u;
     res->switch_topology = detect_switch_topology_4(devs);
     res->ranks.resize(tp_size);
     res->p2p_comm_bufs.resize(tp_size, nullptr);
@@ -1156,11 +1248,9 @@ Result<std::unique_ptr<Residency>> Residency::load(
         res->dcp_host_owned_counts.resize(tp_size, nullptr);
     }
 
-    // TP=2 の受信領域と通知フラグは相手からの書き込みを直ちに観測できる必要がある。
-    // 細粒度メモリを確保できない環境ではホスト経路で実行する。
     bool peer_memory_ready = true;
     auto alloc_inbox = [&](void** ptr, std::size_t bytes) {
-        if (tp_size == 2u && peer_memory_ready) {
+        if (tp_size > 1u && peer_memory_ready) {
             if (hipExtMallocWithFlags(ptr, bytes, hipDeviceMallocFinegrained) == hipSuccess) {
                 return hipSuccess;
             }
@@ -1497,7 +1587,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
             res->p2p_comm_bufs[r] = static_cast<bf16_t*>(p2p_ptr);
 
             void* hier_ptr = nullptr;
-            const hipError_t herr_dev = hipMalloc(&hier_ptr, ring_bytes);
+            const hipError_t herr_dev = alloc_inbox(&hier_ptr, ring_bytes);
             if (herr_dev != hipSuccess) {
                 (void)res->shutdown();
                 return Status::hip_error("mistral5: hipMalloc p2p_hier_buf failed",
@@ -1562,16 +1652,17 @@ Result<std::unique_ptr<Residency>> Residency::load(
                     }
                     return Status::make_ok();
                 };
+                const std::size_t peer_slots = res->dcp_p2p_peer_slots;
                 void* p = nullptr;
-                st = alloc_dev(&p, local_q_elems * kMistral5P2pRingSlots * sizeof(bf16_t), "mistral5: dcp_p2p_q");
+                st = alloc_dev(&p, local_q_elems * peer_slots * kMistral5P2pRingSlots * sizeof(bf16_t), "mistral5: dcp_p2p_q");
                 if (!st.ok()) { (void)res->shutdown(); return st; }
                 res->dcp_p2p_q_bufs[r] = static_cast<bf16_t*>(p);
 
-                st = alloc_dev(&p, full_o_elems * kMistral5P2pRingSlots * sizeof(float), "mistral5: dcp_p2p_o");
+                st = alloc_dev(&p, full_o_elems * peer_slots * kMistral5P2pRingSlots * sizeof(float), "mistral5: dcp_p2p_o");
                 if (!st.ok()) { (void)res->shutdown(); return st; }
                 res->dcp_p2p_o_bufs[r] = static_cast<float*>(p);
 
-                st = alloc_dev(&p, full_lse_elems * kMistral5P2pRingSlots * sizeof(float), "mistral5: dcp_p2p_lse");
+                st = alloc_dev(&p, full_lse_elems * peer_slots * kMistral5P2pRingSlots * sizeof(float), "mistral5: dcp_p2p_lse");
                 if (!st.ok()) { (void)res->shutdown(); return st; }
                 res->dcp_p2p_lse_bufs[r] = static_cast<float*>(p);
 
@@ -1595,15 +1686,15 @@ Result<std::unique_ptr<Residency>> Residency::load(
                     res->dcp_p2p_topk_slot_elems = topk_slot;
                     res->dcp_p2p_topk_rows_slot = rows_slot;
 
-                    st = alloc_dev(&p, topk_slot * kMistral5P2pRingSlots * sizeof(float), "mistral5: dcp_p2p_topk_scores");
+                    st = alloc_dev(&p, topk_slot * peer_slots * kMistral5P2pRingSlots * sizeof(float), "mistral5: dcp_p2p_topk_scores");
                     if (!st.ok()) { (void)res->shutdown(); return st; }
                     res->dcp_p2p_topk_scores[r] = static_cast<float*>(p);
 
-                    st = alloc_dev(&p, topk_slot * kMistral5P2pRingSlots * sizeof(std::int32_t), "mistral5: dcp_p2p_topk_pos");
+                    st = alloc_dev(&p, topk_slot * peer_slots * kMistral5P2pRingSlots * sizeof(std::int32_t), "mistral5: dcp_p2p_topk_pos");
                     if (!st.ok()) { (void)res->shutdown(); return st; }
                     res->dcp_p2p_topk_pos[r] = static_cast<std::int32_t*>(p);
 
-                    st = alloc_dev(&p, rows_slot * kMistral5P2pRingSlots * sizeof(std::uint32_t), "mistral5: dcp_p2p_topk_counts");
+                    st = alloc_dev(&p, rows_slot * peer_slots * kMistral5P2pRingSlots * sizeof(std::uint32_t), "mistral5: dcp_p2p_topk_counts");
                     if (!st.ok()) { (void)res->shutdown(); return st; }
                     res->dcp_p2p_topk_counts[r] = static_cast<std::uint32_t*>(p);
 

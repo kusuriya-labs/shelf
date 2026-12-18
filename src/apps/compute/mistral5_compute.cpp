@@ -15,6 +15,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -54,8 +55,10 @@ void print_usage(FILE* f) {
         "  --model-dir DIR          Mistral 5 model directory (params.json)\n"
         "  --device LIST            Comma-separated GPU indices (TP=1/2/4)\n"
         "  --max-seq-len N          Maximum sequence length (default: 4096)\n"
+        "  --max-batch-rows N       Prefill chunk batch rows (default: 512)\n"
         "  --kv-cache-dtype MODE    auto|fp8|bf16 (default: auto)\n"
         "  --dcp MODE               auto|on|off Decode Context Parallelism (default: auto)\n"
+        "  --mk MODE                auto|on|off Fused Decode Megakernel (default: auto)\n"
         "  --mtp-drafts N           Max MTP draft depth 0..3 (-1=auto via SHELF_MISTRAL5_MTP_DRAFTS)\n"
         "  --dyn-k MODE             auto|on|off Unified Host Dyn-K (default: auto)\n"
         "  --max-concurrent-requests N  Concurrent continuous-batching slots 1..16 (default: 1)\n"
@@ -267,6 +270,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
             {"dcp_page_size", exec.residency().dcp_page_size},
             {"p2p_enabled", exec.residency().p2p_enabled},
             {"graph_enabled", exec.residency().graph_enabled},
+            {"mk_enabled", exec.residency().mk_enabled},
             {"graph_captures", exec.graph_cache().captures()},
             {"graph_replays", exec.graph_cache().replays()},
             {"graph_fallbacks", exec.graph_cache().fallbacks()},
@@ -757,8 +761,17 @@ int compute(int argc, char** argv) {
     std::string kv_dtype = "auto";
     std::string dcp_arg = "auto";
     std::string dyn_k_arg = "auto";
+    std::string mk_arg = "auto";
     std::int32_t mtp_drafts = -1;
     std::uint32_t max_seq_len = 4096u;
+    std::uint32_t max_batch_rows = kDefaultMistral5MaxBatchRows;
+    if (const char* env_br = std::getenv("SHELF_MISTRAL5_MAX_BATCH_ROWS");
+        env_br != nullptr && *env_br != '\0') {
+        std::uint32_t parsed = 0u;
+        if (parse_u32(env_br, parsed) && parsed > 0u) {
+            max_batch_rows = parsed;
+        }
+    }
     std::uint32_t max_concurrent_requests = 1u;
     std::uint32_t new_tokens = 32u;
     float arena_gib = 0.0f;
@@ -814,6 +827,10 @@ int compute(int argc, char** argv) {
             const char* v = need("--dcp");
             if (v == nullptr) return 2;
             dcp_arg = v;
+        } else if (arg == "--mk") {
+            const char* v = need("--mk");
+            if (v == nullptr) return 2;
+            mk_arg = v;
         } else if (arg == "--mtp-drafts") {
             const char* v = need("--mtp-drafts");
             if (v == nullptr) return 2;
@@ -828,6 +845,9 @@ int compute(int argc, char** argv) {
         } else if (arg == "--max-seq-len") {
             const char* v = need("--max-seq-len");
             if (v == nullptr || !parse_u32(v, max_seq_len) || max_seq_len == 0u) return 2;
+        } else if (arg == "--max-batch-rows") {
+            const char* v = need("--max-batch-rows");
+            if (v == nullptr || !parse_u32(v, max_batch_rows) || max_batch_rows == 0u) return 2;
         } else if (arg == "--new-tokens") {
             const char* v = need("--new-tokens");
             if (v == nullptr || !parse_u32(v, new_tokens) || new_tokens == 0u) return 2;
@@ -922,11 +942,16 @@ int compute(int argc, char** argv) {
         std::fprintf(stderr, "%s\n", dyn_k_res.status().message().c_str());
         return 2;
     }
+    auto mk_res = parse_mk_mode(mk_arg);
+    if (!mk_res.ok()) {
+        std::fprintf(stderr, "%s\n", mk_res.status().message().c_str());
+        return 2;
+    }
 
     ResidencyOptions ropts{};
     ropts.devices = devices;
     ropts.max_seq_len = max_seq_len;
-    ropts.max_batch_rows = 64u;
+    ropts.max_batch_rows = max_batch_rows;
     ropts.max_concurrent_requests = max_concurrent_requests;
     ropts.arena_bytes_per_rank = arena_gib > 0.0f
         ? static_cast<std::size_t>(arena_gib * 1024.0 * 1024.0 * 1024.0)
@@ -934,6 +959,7 @@ int compute(int argc, char** argv) {
     ropts.force_bf16_kv = (kv_dtype == "bf16");
     ropts.enable_mtp = (mtp_drafts != 0);
     ropts.dcp_mode = dcp_mode_res.value();
+    ropts.mk_mode = mk_res.value();
 
     auto res = Residency::load(model_dir, ropts);
     if (!res.ok()) {

@@ -38,6 +38,74 @@ __device__ __forceinline__ float wave32_sum_gdp(float x) {
     return x;
 }
 
+using half8_t = _Float16 __attribute__((ext_vector_type(8)));
+using float8_t = float __attribute__((ext_vector_type(8)));
+
+#if defined(__gfx1200__) || defined(__gfx1201__)
+__device__ __forceinline__ float wave32_max_gdp(float x) {
+    x = fmaxf(x, __shfl_xor(x, 16, 32));
+    x = fmaxf(x, __shfl_xor(x, 8, 32));
+    x = fmaxf(x, __shfl_xor(x, 4, 32));
+    x = fmaxf(x, __shfl_xor(x, 2, 32));
+    x = fmaxf(x, __shfl_xor(x, 1, 32));
+    return x;
+}
+#endif
+
+__global__ void __launch_bounds__(256) mistral5_gdp_conv1d_silu_k4_prefill_kernel(
+    const bf16_t* __restrict__ input,
+    const bf16_t* __restrict__ weight,
+    const bf16_t* __restrict__ conv_state,
+    bf16_t* __restrict__ output,
+    std::uint32_t rows,
+    std::uint32_t channels) {
+    const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const std::uint32_t t0 = blockIdx.y * 32u;
+    if (t0 >= rows) return;
+    const std::uint32_t t_end = (rows - t0) < 32u ? rows : (t0 + 32u);
+
+    const bf16_t* w = weight + static_cast<std::size_t>(c) * 4u;
+    const float w0 = bf16_to_f32_gdp(w[0]);
+    const float w1 = bf16_to_f32_gdp(w[1]);
+    const float w2 = bf16_to_f32_gdp(w[2]);
+    const float w3 = bf16_to_f32_gdp(w[3]);
+
+    float h0, h1, h2;
+    if (t0 == 0u) {
+        const bf16_t* st = conv_state + static_cast<std::size_t>(c) * 3u;
+        h0 = bf16_to_f32_gdp(st[0]);
+        h1 = bf16_to_f32_gdp(st[1]);
+        h2 = bf16_to_f32_gdp(st[2]);
+    } else {
+        h0 = bf16_to_f32_gdp(input[static_cast<std::size_t>(t0 - 3u) * channels + c]);
+        h1 = bf16_to_f32_gdp(input[static_cast<std::size_t>(t0 - 2u) * channels + c]);
+        h2 = bf16_to_f32_gdp(input[static_cast<std::size_t>(t0 - 1u) * channels + c]);
+    }
+
+    for (std::uint32_t t = t0; t < t_end; ++t) {
+        const float x = bf16_to_f32_gdp(input[static_cast<std::size_t>(t) * channels + c]);
+        const float y = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
+        output[static_cast<std::size_t>(t) * channels + c] = f32_to_bf16_gdp(silu_gdp(y));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_gdp_conv1d_k4_update_state_kernel(
+    const bf16_t* __restrict__ input,
+    bf16_t* __restrict__ conv_state,
+    std::uint32_t rows,
+    std::uint32_t channels) {
+    const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    bf16_t* st = conv_state + static_cast<std::size_t>(c) * 3u;
+    st[0] = input[static_cast<std::size_t>(rows - 3u) * channels + c];
+    st[1] = input[static_cast<std::size_t>(rows - 2u) * channels + c];
+    st[2] = input[static_cast<std::size_t>(rows - 1u) * channels + c];
+}
+
 __global__ void __launch_bounds__(256) mistral5_gdp_conv1d_silu_k4_kernel(
     const bf16_t* __restrict__ input,
     const bf16_t* __restrict__ weight,
@@ -407,6 +475,611 @@ __device__ __host__ __forceinline__ std::size_t wy_chunk_head_stride_floats(
            static_cast<std::size_t>(kWyL) * dv +
            static_cast<std::size_t>(kWyC) * dk +
            static_cast<std::size_t>(kWyC) * kWyL + 16u;
+}
+
+__global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_prep_wmma_kernel(
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    const float* __restrict__ log_decay,
+    const float* __restrict__ beta,
+    float* __restrict__ wy_workspace,
+    std::uint32_t rows,
+    std::uint32_t num_heads) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr std::uint32_t kDk = 128u;
+    constexpr std::uint32_t kDv = 64u;
+    constexpr std::uint32_t kKp = 136u;
+    constexpr std::uint32_t kVp = 72u;
+
+    __shared__ __align__(16) _Float16 s_K[kWyL][kKp];
+    __shared__ __align__(16) _Float16 s_Q[kWyC][kKp];
+    __shared__ __align__(16) _Float16 s_V[kWyL][kVp];
+    __shared__ __align__(16) float s_A[kWyL][kWyL];
+    __shared__ __align__(16) _Float16 s_A16[kWyL][kWyL];
+    __shared__ float s_G[kWyL];
+    __shared__ float s_beta[kWyL];
+    __shared__ float s_beta_expG[kWyL];
+    __shared__ float s_row_scale[kWyL];
+    __shared__ float s_wmax[4];
+    __shared__ float s_vscale;
+    __shared__ float s_wscale;
+
+    const std::uint32_t chunk_id = blockIdx.x;
+    const std::uint32_t h = blockIdx.y;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+
+    const std::uint32_t t0 = chunk_id * kWyC;
+    const std::uint32_t c_toks = (rows > t0) ? ((rows - t0 < kWyC) ? (rows - t0) : kWyC) : 0u;
+    if (c_toks == 0u) return;
+    const std::uint32_t L_act = c_toks * 3u;
+
+    const std::size_t stride = wy_chunk_head_stride_floats(kDk, kDv);
+    const std::size_t ch_idx = static_cast<std::size_t>(chunk_id) * num_heads + h;
+    std::uint8_t* base_b = reinterpret_cast<std::uint8_t*>(wy_workspace + ch_idx * stride);
+    _Float16* W16_out = reinterpret_cast<_Float16*>(base_b);
+    _Float16* Kdec16_T_out = reinterpret_cast<_Float16*>(base_b + 12288u);
+    _Float16* Qdec16_out = reinterpret_cast<_Float16*>(base_b + 24576u);
+    float* U32_out = reinterpret_cast<float*>(base_b + 28672u);
+    _Float16* M16_out = reinterpret_cast<_Float16*>(base_b + 40960u);
+    float* meta_out = reinterpret_cast<float*>(base_b + 42496u);
+
+    constexpr float kQScale = 0.08838834764831845f;
+    constexpr float kL2Eps = 1e-6f;
+
+    for (std::uint32_t i = wave; i < kWyL; i += 4u) {
+        const std::uint32_t d0 = lane * 4u;
+        if (i < L_act) {
+            const std::uint32_t tau = i / 3u;
+            const std::uint32_t u = i - tau * 3u;
+            const std::size_t th = static_cast<std::size_t>(t0 + tau) * num_heads + h;
+            const bf16_t* ku = k + (th * 3u + u) * kDk;
+            const float x0 = bf16_to_f32_gdp(ku[d0]);
+            const float x1 = bf16_to_f32_gdp(ku[d0 + 1u]);
+            const float x2 = bf16_to_f32_gdp(ku[d0 + 2u]);
+            const float x3 = bf16_to_f32_gdp(ku[d0 + 3u]);
+            const float inv = rsqrtf(wave32_sum_gdp(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) + kL2Eps);
+            s_K[i][d0 + 0u] = static_cast<_Float16>(x0 * inv);
+            s_K[i][d0 + 1u] = static_cast<_Float16>(x1 * inv);
+            s_K[i][d0 + 2u] = static_cast<_Float16>(x2 * inv);
+            s_K[i][d0 + 3u] = static_cast<_Float16>(x3 * inv);
+        } else {
+            s_K[i][d0 + 0u] = static_cast<_Float16>(0.0f);
+            s_K[i][d0 + 1u] = static_cast<_Float16>(0.0f);
+            s_K[i][d0 + 2u] = static_cast<_Float16>(0.0f);
+            s_K[i][d0 + 3u] = static_cast<_Float16>(0.0f);
+        }
+    }
+
+    for (std::uint32_t tau = wave; tau < kWyC; tau += 4u) {
+        const std::uint32_t d0 = lane * 4u;
+        if (tau < c_toks) {
+            const std::size_t th = static_cast<std::size_t>(t0 + tau) * num_heads + h;
+            const bf16_t* qt = q + th * kDk;
+            const float x0 = bf16_to_f32_gdp(qt[d0]);
+            const float x1 = bf16_to_f32_gdp(qt[d0 + 1u]);
+            const float x2 = bf16_to_f32_gdp(qt[d0 + 2u]);
+            const float x3 = bf16_to_f32_gdp(qt[d0 + 3u]);
+            const float inv = rsqrtf(wave32_sum_gdp(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) + kL2Eps) * kQScale;
+            s_Q[tau][d0 + 0u] = static_cast<_Float16>(x0 * inv);
+            s_Q[tau][d0 + 1u] = static_cast<_Float16>(x1 * inv);
+            s_Q[tau][d0 + 2u] = static_cast<_Float16>(x2 * inv);
+            s_Q[tau][d0 + 3u] = static_cast<_Float16>(x3 * inv);
+        } else {
+            s_Q[tau][d0 + 0u] = static_cast<_Float16>(0.0f);
+            s_Q[tau][d0 + 1u] = static_cast<_Float16>(0.0f);
+            s_Q[tau][d0 + 2u] = static_cast<_Float16>(0.0f);
+            s_Q[tau][d0 + 3u] = static_cast<_Float16>(0.0f);
+        }
+    }
+
+    float vmax = 0.0f;
+    for (std::uint32_t idx = tid; idx < L_act * kDv; idx += 128u) {
+        const std::uint32_t i = idx >> 6u;
+        const std::uint32_t d = idx & 63u;
+        const std::uint32_t tau = i / 3u;
+        const std::uint32_t u = i - tau * 3u;
+        const std::size_t th = static_cast<std::size_t>(t0 + tau) * num_heads + h;
+        const float vv = bf16_to_f32_gdp(v[(th * 3u + u) * kDv + d]);
+        vmax = fmaxf(vmax, fabsf(vv));
+    }
+    vmax = wave32_max_gdp(vmax);
+    if (lane == 0u) s_wmax[wave] = vmax;
+
+    if (tid == 0u) {
+        float g_acc = 0.0f;
+        for (std::uint32_t tau = 0u; tau < c_toks; ++tau) {
+            const std::size_t th = static_cast<std::size_t>(t0 + tau) * num_heads + h;
+            g_acc += fmaxf(log_decay[th], -104.0f);
+            s_G[tau * 3u + 0u] = g_acc;
+            s_G[tau * 3u + 1u] = g_acc;
+            s_G[tau * 3u + 2u] = g_acc;
+            s_beta[tau * 3u + 0u] = beta[th * 3u + 0u];
+            s_beta[tau * 3u + 1u] = beta[th * 3u + 1u];
+            s_beta[tau * 3u + 2u] = beta[th * 3u + 2u];
+        }
+        for (std::uint32_t i = L_act; i < kWyL; ++i) {
+            s_G[i] = g_acc;
+            s_beta[i] = 0.0f;
+        }
+        meta_out[0] = expf(s_G[L_act - 1u]);
+        meta_out[2] = expf(s_G[2]) * (1.0f / 16.0f);
+        meta_out[3] = 1.0f / 16.0f;
+        for (std::uint32_t i = 0u; i < kWyL; ++i) {
+            s_beta_expG[i] = s_beta[i] * expf(s_G[i]);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const float gvm = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+        s_vscale = gvm > 0.0f ? (gvm * (1.0f / 64.0f)) : 1.0f;
+    }
+    __syncthreads();
+
+    const float vscale = s_vscale;
+    const float inv_vscale = 1.0f / vscale;
+    for (std::uint32_t idx = tid; idx < kWyL * kDv; idx += 128u) {
+        const std::uint32_t i = idx >> 6u;
+        const std::uint32_t d = idx & 63u;
+        if (i < L_act) {
+            const std::uint32_t tau = i / 3u;
+            const std::uint32_t u = i - tau * 3u;
+            const std::size_t th = static_cast<std::size_t>(t0 + tau) * num_heads + h;
+            const float vv = bf16_to_f32_gdp(v[(th * 3u + u) * kDv + d]);
+            s_V[i][d] = static_cast<_Float16>(vv * inv_vscale);
+        } else {
+            s_V[i][d] = static_cast<_Float16>(0.0f);
+        }
+    }
+
+    constexpr std::uint32_t kTriI[6] = {0u, 1u, 1u, 2u, 2u, 2u};
+    constexpr std::uint32_t kTriJ[6] = {0u, 0u, 1u, 0u, 1u, 2u};
+    for (std::uint32_t tb = wave; tb < 6u; tb += 4u) {
+        const std::uint32_t ti = kTriI[tb] * 16u;
+        const std::uint32_t tj = kTriJ[tb] * 16u;
+        float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+            const std::uint32_t koff = ks * 16u + k_half * 8u;
+            const half8_t af = *reinterpret_cast<const half8_t*>(&s_K[ti + lane_lo][koff]);
+            const half8_t bf = *reinterpret_cast<const half8_t*>(&s_K[tj + lane_lo][koff]);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, acc);
+        }
+        const std::uint32_t j = tj + lane_lo;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t i = ti + 8u * k_half + e;
+            if (j < i && i < L_act) {
+                s_A[i][j] = s_beta[i] * expf(s_G[i] - s_G[j]) * acc[e];
+            } else {
+                s_A[i][j] = (i == j) ? 1.0f : 0.0f;
+            }
+        }
+    }
+    for (std::uint32_t idx = tid; idx < kWyL * kWyL; idx += 128u) {
+        const std::uint32_t i = idx / kWyL;
+        const std::uint32_t j = idx - i * kWyL;
+        if (j > i && (j / 16u) > (i / 16u)) {
+            s_A[i][j] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    for (std::uint32_t i = 1u; i < L_act; ++i) {
+        float val = 0.0f;
+        if (tid < i) {
+            float sum = s_A[i][tid];
+            for (std::uint32_t m = tid + 1u; m < i; ++m) {
+                sum = fmaf(s_A[i][m], s_A[m][tid], sum);
+            }
+            val = -sum;
+        }
+        __syncthreads();
+        if (tid < i) {
+            s_A[i][tid] = val;
+        }
+        __syncthreads();
+    }
+
+    for (std::uint32_t i = wave; i < kWyL; i += 4u) {
+        float amax = 0.0f;
+        for (std::uint32_t j = lane; j < kWyL; j += 32u) {
+            const float v_aw = (i < L_act && j <= i) ? (s_A[i][j] * s_beta_expG[j]) : 0.0f;
+            amax = fmaxf(amax, fabsf(v_aw));
+        }
+        amax = wave32_max_gdp(amax);
+        const float rsc = amax > 0.0f ? (amax * (1.0f / 64.0f)) : 1.0f;
+        const float inv_rsc = 1.0f / rsc;
+        if (lane == 0u) s_row_scale[i] = (i < L_act) ? rsc : 0.0f;
+        for (std::uint32_t j = lane; j < kWyL; j += 32u) {
+            const float v_aw = (i < L_act && j <= i) ? (s_A[i][j] * s_beta_expG[j]) : 0.0f;
+            s_A16[i][j] = static_cast<_Float16>(v_aw * inv_rsc);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float wmax_r = 0.0f;
+        for (std::uint32_t i = 0u; i < L_act; ++i) {
+            wmax_r = fmaxf(wmax_r, s_row_scale[i]);
+        }
+        const float wsc = wmax_r > 0.0f ? wmax_r : 1.0f;
+        s_wscale = wsc;
+        meta_out[1] = wsc;
+    }
+    __syncthreads();
+
+    const float inv_wscale = 1.0f / s_wscale;
+    for (std::uint32_t tile = wave; tile < 24u; tile += 4u) {
+        const std::uint32_t ti = (tile >> 3u) * 16u;
+        const std::uint32_t nd = (tile & 7u) * 16u;
+        float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (ti < L_act) {
+            #pragma unroll
+            for (std::uint32_t ks = 0u; ks < 3u; ++ks) {
+                const std::uint32_t j0 = ks * 16u + k_half * 8u;
+                const half8_t af = *reinterpret_cast<const half8_t*>(&s_A16[ti + lane_lo][j0]);
+                half8_t bf;
+                #pragma unroll
+                for (std::uint32_t p = 0u; p < 8u; ++p) {
+                    bf[p] = s_K[j0 + p][nd + lane_lo];
+                }
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, acc);
+            }
+        }
+        const std::uint32_t d = nd + lane_lo;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t i = ti + 8u * k_half + e;
+            const float v_out = (i < L_act) ? (acc[e] * (s_row_scale[i] * inv_wscale)) : 0.0f;
+            W16_out[static_cast<std::size_t>(i) * kDk + d] = static_cast<_Float16>(v_out);
+        }
+    }
+
+    const float g_end = s_G[L_act - 1u];
+    if (tid < 96u) {
+        const std::uint32_t dl = tid / 6u;
+        const std::uint32_t v6 = tid - dl * 6u;
+        const std::uint32_t i0 = v6 * 8u;
+        float dec8[8];
+        #pragma unroll
+        for (std::uint32_t p = 0u; p < 8u; ++p) {
+            dec8[p] = (i0 + p < L_act) ? expf(g_end - s_G[i0 + p]) : 0.0f;
+        }
+        for (std::uint32_t d0 = 0u; d0 < kDk; d0 += 16u) {
+            const std::uint32_t d = d0 + dl;
+            half8_t kv;
+            #pragma unroll
+            for (std::uint32_t p = 0u; p < 8u; ++p) {
+                kv[p] = (i0 + p < L_act)
+                    ? static_cast<_Float16>(dec8[p] * static_cast<float>(s_K[i0 + p][d]))
+                    : static_cast<_Float16>(0.0f);
+            }
+            *reinterpret_cast<half8_t*>(Kdec16_T_out + static_cast<std::size_t>(d) * kWyL + i0) = kv;
+        }
+    }
+    const float g_qref = s_G[2];
+    for (std::uint32_t tau = 0u; tau < kWyC; ++tau) {
+        const float qv = (tau < c_toks)
+            ? (expf(s_G[tau * 3u + 2u] - g_qref) * static_cast<float>(s_Q[tau][tid]) * 16.0f)
+            : 0.0f;
+        Qdec16_out[static_cast<std::size_t>(tau) * kDk + tid] = static_cast<_Float16>(qv);
+    }
+    __syncthreads();
+
+    for (std::uint32_t i = wave; i < kWyL; i += 4u) {
+        float amax = 0.0f;
+        for (std::uint32_t j = lane; j < kWyL; j += 32u) {
+            const float v_au = (i < L_act && j <= i) ? (s_A[i][j] * s_beta[j]) : 0.0f;
+            amax = fmaxf(amax, fabsf(v_au));
+        }
+        amax = wave32_max_gdp(amax);
+        const float rsc = amax > 0.0f ? (amax * (1.0f / 64.0f)) : 1.0f;
+        const float inv_rsc = 1.0f / rsc;
+        if (lane == 0u) s_row_scale[i] = rsc;
+        for (std::uint32_t j = lane; j < kWyL; j += 32u) {
+            const float v_au = (i < L_act && j <= i) ? (s_A[i][j] * s_beta[j]) : 0.0f;
+            s_A16[i][j] = static_cast<_Float16>(v_au * inv_rsc);
+        }
+    }
+    __syncthreads();
+
+    for (std::uint32_t tile = wave; tile < 12u; tile += 4u) {
+        const std::uint32_t ti = (tile >> 2u) * 16u;
+        const std::uint32_t nd = (tile & 3u) * 16u;
+        if (ti >= L_act) continue;
+        float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (std::uint32_t ks = 0u; ks < 3u; ++ks) {
+            const std::uint32_t j0 = ks * 16u + k_half * 8u;
+            const half8_t af = *reinterpret_cast<const half8_t*>(&s_A16[ti + lane_lo][j0]);
+            half8_t bf;
+            #pragma unroll
+            for (std::uint32_t p = 0u; p < 8u; ++p) {
+                bf[p] = s_V[j0 + p][nd + lane_lo];
+            }
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, acc);
+        }
+        const std::uint32_t d = nd + lane_lo;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t i = ti + 8u * k_half + e;
+            if (i < L_act) {
+                U32_out[static_cast<std::size_t>(i) * kDv + d] = acc[e] * (s_row_scale[i] * vscale);
+            }
+        }
+    }
+
+    if (wave < 3u) {
+        const std::uint32_t tj = wave * 16u;
+        float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+            const std::uint32_t koff = ks * 16u + k_half * 8u;
+            const half8_t af = *reinterpret_cast<const half8_t*>(&s_Q[lane_lo][koff]);
+            const half8_t bf = *reinterpret_cast<const half8_t*>(&s_K[tj + lane_lo][koff]);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, acc);
+        }
+        const std::uint32_t j = tj + lane_lo;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t tau = 8u * k_half + e;
+            const std::uint32_t q_step = tau * 3u + 2u;
+            const float mv = (tau < c_toks && j <= q_step)
+                ? (expf(s_G[q_step] - s_G[j]) * acc[e] * 16.0f)
+                : 0.0f;
+            M16_out[static_cast<std::size_t>(tau) * kWyL + j] = static_cast<_Float16>(mv);
+        }
+    }
+#else
+    (void)q; (void)k; (void)v; (void)log_decay; (void)beta;
+    (void)wy_workspace; (void)rows; (void)num_heads;
+#endif
+}
+
+__global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_scan_wmma_kernel(
+    const float* __restrict__ wy_workspace,
+    float* __restrict__ ssm_state,
+    bf16_t* __restrict__ output,
+    std::uint32_t rows,
+    std::uint32_t num_chunks,
+    std::uint32_t num_heads) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr std::uint32_t kDk = 128u;
+    constexpr std::uint32_t kDv = 64u;
+    constexpr std::uint32_t kKp = 136u;
+
+    __shared__ __align__(16) _Float16 s_S16[16u][kKp];
+    __shared__ __align__(16) _Float16 s_W16[kWyL][kKp];
+    __shared__ __align__(16) float s_part[4u][16u][16u];
+    __shared__ __align__(16) float s_H[kWyL][16u];
+    __shared__ __align__(16) _Float16 s_HT16[16u][kWyL];
+    __shared__ __align__(16) _Float16 s_M16[kWyC][kWyL];
+    __shared__ float s_wmax[4u];
+    __shared__ float s_scale;
+
+    const std::uint32_t h = blockIdx.y;
+    const std::uint32_t v_base = blockIdx.x * 16u;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+    const std::uint32_t k_wave_base = wave * 32u;
+
+    float8_t S_tile[2];
+    #pragma unroll
+    for (std::uint32_t kt = 0u; kt < 2u; ++kt) {
+        const std::uint32_t col = k_wave_base + kt * 16u + lane_lo;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t vi = v_base + 8u * k_half + e;
+            S_tile[kt][e] = ssm_state[(static_cast<std::size_t>(h) * kDv + vi) * kDk + col];
+        }
+    }
+
+    const std::size_t stride = wy_chunk_head_stride_floats(kDk, kDv);
+    const std::uint32_t vec_col = (tid & 15u) * 8u;
+    const std::uint32_t vec_row = tid >> 4u;
+
+    for (std::uint32_t c = 0u; c < num_chunks; ++c) {
+        const std::uint32_t t0 = c * kWyC;
+        const std::uint32_t c_toks = (rows - t0 < kWyC) ? (rows - t0) : kWyC;
+        const std::uint32_t L_act = c_toks * 3u;
+        const std::uint8_t* base_b = reinterpret_cast<const std::uint8_t*>(
+            wy_workspace + (static_cast<std::size_t>(c) * num_heads + h) * stride);
+        const _Float16* W16_in = reinterpret_cast<const _Float16*>(base_b);
+        const _Float16* Kdec16_T_in = reinterpret_cast<const _Float16*>(base_b + 12288u);
+        const _Float16* Qdec16_in = reinterpret_cast<const _Float16*>(base_b + 24576u);
+        const float* U32_in = reinterpret_cast<const float*>(base_b + 28672u);
+        const _Float16* M16_in = reinterpret_cast<const _Float16*>(base_b + 40960u);
+        const float* meta_in = reinterpret_cast<const float*>(base_b + 42496u);
+        const float chunk_decay = meta_in[0];
+        const float w_scale = meta_in[1];
+        const float q_scale = meta_in[2];
+        const float m_scale = meta_in[3];
+
+        float smax = 0.0f;
+        #pragma unroll
+        for (std::uint32_t kt = 0u; kt < 2u; ++kt) {
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                smax = fmaxf(smax, fabsf(S_tile[kt][e]));
+            }
+        }
+        smax = wave32_max_gdp(smax);
+        if (lane == 0u) s_wmax[wave] = smax;
+
+        #pragma unroll
+        for (std::uint32_t step = 0u; step < 6u; ++step) {
+            const std::uint32_t r = step * 8u + vec_row;
+            *reinterpret_cast<uint4*>(&s_W16[r][vec_col]) =
+                *reinterpret_cast<const uint4*>(W16_in + static_cast<std::size_t>(r) * kDk + vec_col);
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            const float gm = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+            s_scale = gm > 0.0f ? (gm * (1.0f / 64.0f)) : 1.0f;
+        }
+        __syncthreads();
+
+        const float s_sc = s_scale;
+        const float inv_s = 1.0f / s_sc;
+        #pragma unroll
+        for (std::uint32_t kt = 0u; kt < 2u; ++kt) {
+            const std::uint32_t col = k_wave_base + kt * 16u + lane_lo;
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                s_S16[8u * k_half + e][col] = static_cast<_Float16>(S_tile[kt][e] * inv_s);
+            }
+        }
+        __syncthreads();
+
+        const float ws_mul = w_scale * s_sc;
+        float hmax = 0.0f;
+        #pragma unroll
+        for (std::uint32_t ti = 0u; ti < 3u; ++ti) {
+            float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (std::uint32_t kt = 0u; kt < 2u; ++kt) {
+                const std::uint32_t koff = k_wave_base + kt * 16u + k_half * 8u;
+                const half8_t af = *reinterpret_cast<const half8_t*>(&s_W16[ti * 16u + lane_lo][koff]);
+                const half8_t bf = *reinterpret_cast<const half8_t*>(&s_S16[lane_lo][koff]);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, acc);
+            }
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                s_part[wave][8u * k_half + e][lane_lo] = acc[e];
+            }
+            __syncthreads();
+            #pragma unroll
+            for (std::uint32_t p = 0u; p < 2u; ++p) {
+                const std::uint32_t idx = p * 128u + tid;
+                const std::uint32_t r = idx >> 4u;
+                const std::uint32_t vl = idx & 15u;
+                const std::uint32_t i = ti * 16u + r;
+                float hv = 0.0f;
+                if (i < L_act) {
+                    const float ws = (s_part[0][r][vl] + s_part[1][r][vl] +
+                                      s_part[2][r][vl] + s_part[3][r][vl]) * ws_mul;
+                    hv = U32_in[static_cast<std::size_t>(i) * kDv + v_base + vl] - ws;
+                }
+                s_H[i][vl] = hv;
+                hmax = fmaxf(hmax, fabsf(hv));
+            }
+            if (ti < 2u) __syncthreads();
+        }
+
+        hmax = wave32_max_gdp(hmax);
+        if (lane == 0u) s_wmax[wave] = hmax;
+
+        #pragma unroll
+        for (std::uint32_t step = 0u; step < 2u; ++step) {
+            const std::uint32_t tau = step * 8u + vec_row;
+            *reinterpret_cast<uint4*>(&s_W16[tau][vec_col]) =
+                *reinterpret_cast<const uint4*>(Qdec16_in + static_cast<std::size_t>(tau) * kDk + vec_col);
+        }
+        if (tid < 96u) {
+            const std::uint32_t tau = tid / 6u;
+            const std::uint32_t v6 = tid - tau * 6u;
+            *reinterpret_cast<uint4*>(&s_M16[tau][v6 * 8u]) =
+                *reinterpret_cast<const uint4*>(M16_in + static_cast<std::size_t>(tau) * kWyL + v6 * 8u);
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            const float ghm = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+            s_scale = ghm > 0.0f ? (ghm * (1.0f / 64.0f)) : 1.0f;
+        }
+        __syncthreads();
+
+        const float h_sc = s_scale;
+        const float inv_h = 1.0f / h_sc;
+        for (std::uint32_t idx = tid; idx < kWyL * 16u; idx += 128u) {
+            const std::uint32_t i = idx >> 4u;
+            const std::uint32_t vl = idx & 15u;
+            s_HT16[vl][i] = static_cast<_Float16>(s_H[i][vl] * inv_h);
+        }
+        __syncthreads();
+
+        const float qs_mul = q_scale * s_sc;
+        const float hm_mul = h_sc * m_scale;
+        {
+            float8_t qacc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (std::uint32_t kt = 0u; kt < 2u; ++kt) {
+                const std::uint32_t koff = k_wave_base + kt * 16u + k_half * 8u;
+                const half8_t af = *reinterpret_cast<const half8_t*>(&s_W16[lane_lo][koff]);
+                const half8_t bf = *reinterpret_cast<const half8_t*>(&s_S16[lane_lo][koff]);
+                qacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, qacc);
+            }
+            float8_t macc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            if (wave < 3u) {
+                const std::uint32_t j0 = wave * 16u + k_half * 8u;
+                const half8_t af = *reinterpret_cast<const half8_t*>(&s_M16[lane_lo][j0]);
+                const half8_t bf = *reinterpret_cast<const half8_t*>(&s_HT16[lane_lo][j0]);
+                macc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, macc);
+            }
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                s_part[wave][8u * k_half + e][lane_lo] =
+                    fmaf(macc[e], hm_mul, qacc[e] * qs_mul);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (std::uint32_t p = 0u; p < 2u; ++p) {
+            const std::uint32_t idx = p * 128u + tid;
+            const std::uint32_t tau = idx >> 4u;
+            const std::uint32_t vl = idx & 15u;
+            if (tau < c_toks) {
+                const float out_v = s_part[0][tau][vl] + s_part[1][tau][vl] +
+                                    s_part[2][tau][vl] + s_part[3][tau][vl];
+                const std::size_t th = static_cast<std::size_t>(t0 + tau) * num_heads + h;
+                output[th * kDv + v_base + vl] = f32_to_bf16_gdp(out_v);
+            }
+        }
+
+        #pragma unroll
+        for (std::uint32_t kt = 0u; kt < 2u; ++kt) {
+            float8_t dacc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            const std::uint32_t col = k_wave_base + kt * 16u + lane_lo;
+            const _Float16* krow = Kdec16_T_in + static_cast<std::size_t>(col) * kWyL;
+            #pragma unroll
+            for (std::uint32_t ks = 0u; ks < 3u; ++ks) {
+                const std::uint32_t j0 = ks * 16u + k_half * 8u;
+                const half8_t af = *reinterpret_cast<const half8_t*>(&s_HT16[lane_lo][j0]);
+                const half8_t bf = *reinterpret_cast<const half8_t*>(krow + j0);
+                dacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, dacc);
+            }
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                S_tile[kt][e] = fmaf(dacc[e], h_sc, S_tile[kt][e] * chunk_decay);
+            }
+        }
+        if (c + 1u < num_chunks) __syncthreads();
+    }
+
+    #pragma unroll
+    for (std::uint32_t kt = 0u; kt < 2u; ++kt) {
+        const std::uint32_t col = k_wave_base + kt * 16u + lane_lo;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t vi = v_base + 8u * k_half + e;
+            ssm_state[(static_cast<std::size_t>(h) * kDv + vi) * kDk + col] = S_tile[kt][e];
+        }
+    }
+#else
+    (void)wy_workspace; (void)ssm_state; (void)output;
+    (void)rows; (void)num_chunks; (void)num_heads;
+#endif
 }
 
 __global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_prep_kernel(
@@ -1259,6 +1932,269 @@ __global__ void __launch_bounds__(32) mistral5_gdp_mamba2_gated_rmsnorm_kernel(
     }
 }
 
+template <bool kBatched>
+__global__ void __launch_bounds__(1024) mistral5_gdp_decode_mk_nh3_k128_v64_kernel(
+    const bf16_t* __restrict__ q_in,
+    const bf16_t* __restrict__ k_in,
+    const bf16_t* __restrict__ v_in,
+    const bf16_t* __restrict__ q_conv_w,
+    const bf16_t* __restrict__ k_conv_w,
+    const bf16_t* __restrict__ v_conv_w,
+    bf16_t* __restrict__ q_conv_state,
+    bf16_t* __restrict__ k_conv_state,
+    bf16_t* __restrict__ v_conv_state,
+    bf16_t* __restrict__ q_conv_snap,
+    bf16_t* __restrict__ k_conv_snap,
+    bf16_t* __restrict__ v_conv_snap,
+    const bf16_t* __restrict__ decay_logits,
+    const bf16_t* __restrict__ beta_logits,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    const bf16_t* __restrict__ gate,
+    const bf16_t* __restrict__ o_norm_w,
+    float* __restrict__ ssm_state,
+    float* __restrict__ ssm_snap,
+    bf16_t* __restrict__ output,
+    const Mistral5BatchDescriptor* __restrict__ batch_desc,
+    std::size_t q_conv_slot_stride,
+    std::size_t k_conv_slot_stride,
+    std::size_t v_conv_slot_stride,
+    std::size_t ssm_slot_stride,
+    std::uint32_t rows,
+    std::uint32_t num_heads,
+    std::uint32_t has_lower_bound,
+    float lower_bound,
+    float norm_eps) {
+    __shared__ float s_q[128];
+    __shared__ float s_k[3][128];
+    __shared__ float s_v[3][64];
+    __shared__ float s_rec[64];
+    __shared__ float s_beta[3];
+    __shared__ float s_decay;
+
+    const std::uint32_t h = blockIdx.x;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t d0 = lane * 4u;
+
+    std::uint32_t r_start = 0u;
+    std::uint32_t r_count = rows;
+    bf16_t* q_st_base = q_conv_state;
+    bf16_t* k_st_base = k_conv_state;
+    bf16_t* v_st_base = v_conv_state;
+    float* s_st_base = ssm_state;
+    bf16_t* q_sn_base = q_conv_snap;
+    bf16_t* k_sn_base = k_conv_snap;
+    bf16_t* v_sn_base = v_conv_snap;
+    float* s_sn_base = ssm_snap;
+    std::size_t snap_q_stride = static_cast<std::size_t>(num_heads) * 128u * 3u;
+    std::size_t snap_k_stride = static_cast<std::size_t>(num_heads) * 384u * 3u;
+    std::size_t snap_v_stride = static_cast<std::size_t>(num_heads) * 192u * 3u;
+    std::size_t snap_s_stride = static_cast<std::size_t>(num_heads) * 64u * 128u;
+    if constexpr (kBatched) {
+        const std::uint32_t lane_idx = blockIdx.y;
+        const std::uint32_t slot = batch_desc->lane_slot[lane_idx];
+        r_start = batch_desc->lane_row_start[lane_idx];
+        r_count = batch_desc->lane_row_count[lane_idx];
+        if (r_count == 0u) return;
+        q_st_base = q_conv_state + static_cast<std::size_t>(slot) * q_conv_slot_stride;
+        k_st_base = k_conv_state + static_cast<std::size_t>(slot) * k_conv_slot_stride;
+        v_st_base = v_conv_state + static_cast<std::size_t>(slot) * v_conv_slot_stride;
+        s_st_base = ssm_state + static_cast<std::size_t>(slot) * ssm_slot_stride;
+        if (q_conv_snap != nullptr) {
+            q_sn_base = q_conv_snap + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * q_conv_slot_stride;
+        }
+        if (k_conv_snap != nullptr) {
+            k_sn_base = k_conv_snap + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * k_conv_slot_stride;
+        }
+        if (v_conv_snap != nullptr) {
+            v_sn_base = v_conv_snap + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * v_conv_slot_stride;
+        }
+        if (ssm_snap != nullptr) {
+            s_sn_base = ssm_snap + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * ssm_slot_stride;
+        }
+        snap_q_stride = q_conv_slot_stride;
+        snap_k_stride = k_conv_slot_stride;
+        snap_v_stride = v_conv_slot_stride;
+        snap_s_stride = ssm_slot_stride;
+    }
+
+    const std::size_t head_s_base = static_cast<std::size_t>(h) * 64u * 128u;
+
+    float4 s_reg[2];
+    #pragma unroll
+    for (std::uint32_t r = 0u; r < 2u; ++r) {
+        const std::uint32_t vi = wave * 2u + r;
+        s_reg[r] = *reinterpret_cast<const float4*>(
+            s_st_base + head_s_base + static_cast<std::size_t>(vi) * 128u + d0);
+    }
+
+    constexpr float kQScale = 0.08838834764831845f;
+    constexpr float kL2Eps = 1e-6f;
+
+    for (std::uint32_t lt = 0u; lt < r_count; ++lt) {
+        const std::uint32_t t = r_start + lt;
+        if (tid < 704u) {
+            const bf16_t* in_ptr = nullptr;
+            const bf16_t* w_ptr = nullptr;
+            bf16_t* st_ptr = nullptr;
+            bf16_t* sn_ptr = nullptr;
+            std::size_t sn_stride = 0u;
+            std::uint32_t total_ch = 0u;
+            std::uint32_t ch = 0u;
+            float* s_dst = nullptr;
+            if (tid < 128u) {
+                in_ptr = q_in;
+                w_ptr = q_conv_w;
+                st_ptr = q_st_base;
+                sn_ptr = q_sn_base;
+                sn_stride = snap_q_stride;
+                total_ch = num_heads * 128u;
+                ch = h * 128u + tid;
+                s_dst = &s_q[tid];
+            } else if (tid < 512u) {
+                const std::uint32_t idx = tid - 128u;
+                in_ptr = k_in;
+                w_ptr = k_conv_w;
+                st_ptr = k_st_base;
+                sn_ptr = k_sn_base;
+                sn_stride = snap_k_stride;
+                total_ch = num_heads * 384u;
+                ch = h * 384u + idx;
+                s_dst = &s_k[idx >> 7u][idx & 127u];
+            } else {
+                const std::uint32_t idx = tid - 512u;
+                in_ptr = v_in;
+                w_ptr = v_conv_w;
+                st_ptr = v_st_base;
+                sn_ptr = v_sn_base;
+                sn_stride = snap_v_stride;
+                total_ch = num_heads * 192u;
+                ch = h * 192u + idx;
+                s_dst = &s_v[idx >> 6u][idx & 63u];
+            }
+            const bf16_t* w = w_ptr + static_cast<std::size_t>(ch) * 4u;
+            bf16_t* st = st_ptr + static_cast<std::size_t>(ch) * 3u;
+            const float h0 = bf16_to_f32_gdp(st[0]);
+            const float h1 = bf16_to_f32_gdp(st[1]);
+            const float h2 = bf16_to_f32_gdp(st[2]);
+            const float x = bf16_to_f32_gdp(in_ptr[static_cast<std::size_t>(t) * total_ch + ch]);
+            const float y = bf16_to_f32_gdp(w[0]) * h0 + bf16_to_f32_gdp(w[1]) * h1 +
+                            bf16_to_f32_gdp(w[2]) * h2 + bf16_to_f32_gdp(w[3]) * x;
+            const bf16_t nh0 = f32_to_bf16_gdp(h1);
+            const bf16_t nh1 = f32_to_bf16_gdp(h2);
+            const bf16_t nh2 = f32_to_bf16_gdp(x);
+            st[0] = nh0;
+            st[1] = nh1;
+            st[2] = nh2;
+            if (sn_ptr != nullptr && lt < kGdpSnapshotSlots) {
+                bf16_t* dst = sn_ptr +
+                              static_cast<std::size_t>(lt) * sn_stride +
+                              static_cast<std::size_t>(ch) * 3u;
+                dst[0] = nh0;
+                dst[1] = nh1;
+                dst[2] = nh2;
+            }
+            *s_dst = bf16_to_f32_gdp(f32_to_bf16_gdp(silu_gdp(y)));
+        }
+        if (tid == 704u) {
+            const std::size_t th = static_cast<std::size_t>(t) * num_heads + h;
+            const float dec_in = bf16_to_f32_gdp(decay_logits[th]) + dt_bias[h];
+            const float sp = dec_in <= 20.0f ? log1pf(expf(dec_in)) : dec_in;
+            float ld = -expf(a_log[h]) * sp;
+            if (has_lower_bound != 0u && ld < lower_bound) {
+                ld = lower_bound;
+            }
+            s_decay = expf(ld);
+            const std::size_t b_base = th * 3u;
+            s_beta[0] = sigmoid_gdp(bf16_to_f32_gdp(beta_logits[b_base + 0u]));
+            s_beta[1] = sigmoid_gdp(bf16_to_f32_gdp(beta_logits[b_base + 1u]));
+            s_beta[2] = sigmoid_gdp(bf16_to_f32_gdp(beta_logits[b_base + 2u]));
+        }
+        __syncthreads();
+
+        if (wave < 4u) {
+            float* vec = (wave < 3u) ? s_k[wave] : s_q;
+            const float x0 = vec[d0 + 0u];
+            const float x1 = vec[d0 + 1u];
+            const float x2 = vec[d0 + 2u];
+            const float x3 = vec[d0 + 3u];
+            const float inv_n = rsqrtf(wave32_sum_gdp(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) + kL2Eps) *
+                                (wave < 3u ? 1.0f : kQScale);
+            vec[d0 + 0u] = x0 * inv_n;
+            vec[d0 + 1u] = x1 * inv_n;
+            vec[d0 + 2u] = x2 * inv_n;
+            vec[d0 + 3u] = x3 * inv_n;
+        }
+        __syncthreads();
+
+        const float dec = s_decay;
+        #pragma unroll
+        for (std::uint32_t r = 0u; r < 2u; ++r) {
+            s_reg[r].x *= dec;
+            s_reg[r].y *= dec;
+            s_reg[r].z *= dec;
+            s_reg[r].w *= dec;
+        }
+
+        #pragma unroll 1
+        for (std::uint32_t u = 0u; u < 3u; ++u) {
+            const float4 kh = *reinterpret_cast<const float4*>(s_k[u] + d0);
+            const float bu = s_beta[u];
+            #pragma unroll
+            for (std::uint32_t r = 0u; r < 2u; ++r) {
+                const float sk = wave32_sum_gdp(
+                    s_reg[r].x * kh.x + s_reg[r].y * kh.y + s_reg[r].z * kh.z + s_reg[r].w * kh.w);
+                const float delta = bu * (s_v[u][wave * 2u + r] - sk);
+                s_reg[r].x = fmaf(delta, kh.x, s_reg[r].x);
+                s_reg[r].y = fmaf(delta, kh.y, s_reg[r].y);
+                s_reg[r].z = fmaf(delta, kh.z, s_reg[r].z);
+                s_reg[r].w = fmaf(delta, kh.w, s_reg[r].w);
+            }
+        }
+
+        const float4 qh = *reinterpret_cast<const float4*>(s_q + d0);
+        #pragma unroll
+        for (std::uint32_t r = 0u; r < 2u; ++r) {
+            const float out_v = wave32_sum_gdp(
+                s_reg[r].x * qh.x + s_reg[r].y * qh.y + s_reg[r].z * qh.z + s_reg[r].w * qh.w);
+            if (lane == 0u) {
+                s_rec[wave * 2u + r] = bf16_to_f32_gdp(f32_to_bf16_gdp(out_v));
+            }
+        }
+        if (s_sn_base != nullptr && lt < kGdpSnapshotSlots) {
+            float* sn_base = s_sn_base + static_cast<std::size_t>(lt) * snap_s_stride + head_s_base;
+            #pragma unroll
+            for (std::uint32_t r = 0u; r < 2u; ++r) {
+                const std::uint32_t vi = wave * 2u + r;
+                *reinterpret_cast<float4*>(sn_base + static_cast<std::size_t>(vi) * 128u + d0) = s_reg[r];
+            }
+        }
+        __syncthreads();
+
+        if (wave == 0u) {
+            const std::size_t g_base = (static_cast<std::size_t>(t) * num_heads + h) * 64u;
+            const std::size_t w_base = static_cast<std::size_t>(h) * 64u;
+            const float g0 = s_rec[lane] * silu_gdp(bf16_to_f32_gdp(gate[g_base + lane]));
+            const float g1 = s_rec[lane + 32u] * silu_gdp(bf16_to_f32_gdp(gate[g_base + lane + 32u]));
+            const float inv_rms = rsqrtf(wave32_sum_gdp(g0 * g0 + g1 * g1) * (1.0f / 64.0f) + norm_eps);
+            output[g_base + lane] =
+                f32_to_bf16_gdp(g0 * inv_rms * bf16_to_f32_gdp(o_norm_w[w_base + lane]));
+            output[g_base + lane + 32u] =
+                f32_to_bf16_gdp(g1 * inv_rms * bf16_to_f32_gdp(o_norm_w[w_base + lane + 32u]));
+        }
+        if (lt + 1u < r_count) __syncthreads();
+    }
+
+    #pragma unroll
+    for (std::uint32_t r = 0u; r < 2u; ++r) {
+        const std::uint32_t vi = wave * 2u + r;
+        *reinterpret_cast<float4*>(
+            s_st_base + head_s_base + static_cast<std::size_t>(vi) * 128u + d0) = s_reg[r];
+    }
+}
+
 }
 
 hipError_t launch_gdp_conv1d_silu(
@@ -1274,6 +2210,18 @@ hipError_t launch_gdp_conv1d_silu(
     if (rows == 0u || channels == 0u) return hipSuccess;
     const dim3 grid((channels + 255u) / 256u);
     if (kernel_size == 4u) {
+        if (conv_snapshots == nullptr && rows >= 16u) {
+            const dim3 pgrid((channels + 255u) / 256u, (rows + 31u) / 32u, 1u);
+            hipLaunchKernelGGL(
+                mistral5_gdp_conv1d_silu_k4_prefill_kernel, pgrid, dim3(256u), 0u, stream,
+                input, weight, conv_state, output, rows, channels);
+            const hipError_t err = hipGetLastError();
+            if (err != hipSuccess) return err;
+            hipLaunchKernelGGL(
+                mistral5_gdp_conv1d_k4_update_state_kernel, grid, dim3(256u), 0u, stream,
+                input, conv_state, rows, channels);
+            return hipGetLastError();
+        }
         hipLaunchKernelGGL(
             mistral5_gdp_conv1d_silu_k4_kernel, grid, dim3(256u), 0u, stream,
             input, weight, conv_state, conv_snapshots, output, rows, channels);
@@ -1333,6 +2281,20 @@ hipError_t launch_gdp_recurrence(
         const std::size_t need =
             static_cast<std::size_t>(num_chunks) * num_heads * wy_chunk_head_stride_floats(qk_head_dim, v_head_dim);
         if (need <= wy_workspace_floats) {
+            if (qk_head_dim == 128u && v_head_dim == 64u) {
+                const dim3 prep_grid(num_chunks, num_heads, 1u);
+                hipLaunchKernelGGL(
+                    mistral5_gdp_prefill_wy_prep_wmma_kernel, prep_grid, dim3(128u), 0u, stream,
+                    q, k, v, log_decay, beta, wy_workspace, rows, num_heads);
+                const hipError_t err = hipGetLastError();
+                if (err != hipSuccess) return err;
+
+                const dim3 scan_grid(4u, num_heads, 1u);
+                hipLaunchKernelGGL(
+                    mistral5_gdp_prefill_wy_scan_wmma_kernel, scan_grid, dim3(128u), 0u, stream,
+                    wy_workspace, ssm_state, output, rows, num_chunks, num_heads);
+                return hipGetLastError();
+            }
             const dim3 prep_grid(num_chunks, num_heads, 1u);
             hipLaunchKernelGGL(
                 mistral5_gdp_prefill_wy_prep_kernel, prep_grid, dim3(128u), 0u, stream,
@@ -1612,6 +2574,118 @@ hipError_t launch_gdp_commit_snapshots_batched(
         return hipGetLastError();
     }
     return hipSuccess;
+}
+
+hipError_t launch_gdp_decode_mk(
+    const bf16_t* q_in,
+    const bf16_t* k_in,
+    const bf16_t* v_in,
+    const bf16_t* q_conv_weight,
+    const bf16_t* k_conv_weight,
+    const bf16_t* v_conv_weight,
+    bf16_t* q_conv_state,
+    bf16_t* k_conv_state,
+    bf16_t* v_conv_state,
+    const bf16_t* decay_logits,
+    const bf16_t* beta_logits,
+    const float* a_log,
+    const float* dt_bias,
+    const bf16_t* gate,
+    const bf16_t* o_norm_weight,
+    float* ssm_state,
+    bf16_t* output,
+    std::uint32_t rows,
+    std::uint32_t num_heads,
+    std::uint32_t qk_head_dim,
+    std::uint32_t v_head_dim,
+    std::uint32_t num_householder,
+    std::uint32_t conv_kernel_size,
+    bool has_lower_bound,
+    float lower_bound,
+    float norm_eps,
+    hipStream_t stream,
+    bf16_t* q_conv_snapshots,
+    bf16_t* k_conv_snapshots,
+    bf16_t* v_conv_snapshots,
+    float* ssm_snapshots) {
+    if (rows == 0u || num_heads == 0u) return hipSuccess;
+    if (rows > 4u || num_householder != 3u || qk_head_dim != 128u ||
+        v_head_dim != 64u || conv_kernel_size != 4u ||
+        (reinterpret_cast<std::uintptr_t>(ssm_state) % 16u) != 0u ||
+        (ssm_snapshots != nullptr && (reinterpret_cast<std::uintptr_t>(ssm_snapshots) % 16u) != 0u)) {
+        return hipErrorNotSupported;
+    }
+    hipLaunchKernelGGL(
+        (mistral5_gdp_decode_mk_nh3_k128_v64_kernel<false>),
+        dim3(num_heads), dim3(1024u), 0u, stream,
+        q_in, k_in, v_in,
+        q_conv_weight, k_conv_weight, v_conv_weight,
+        q_conv_state, k_conv_state, v_conv_state,
+        q_conv_snapshots, k_conv_snapshots, v_conv_snapshots,
+        decay_logits, beta_logits, a_log, dt_bias,
+        gate, o_norm_weight, ssm_state, ssm_snapshots, output,
+        nullptr, 0u, 0u, 0u, 0u,
+        rows, num_heads, has_lower_bound ? 1u : 0u, lower_bound, norm_eps);
+    return hipGetLastError();
+}
+
+hipError_t launch_gdp_decode_mk_batched(
+    const bf16_t* q_in,
+    const bf16_t* k_in,
+    const bf16_t* v_in,
+    const bf16_t* q_conv_weight,
+    const bf16_t* k_conv_weight,
+    const bf16_t* v_conv_weight,
+    bf16_t* q_conv_state,
+    std::size_t q_conv_slot_stride,
+    bf16_t* k_conv_state,
+    std::size_t k_conv_slot_stride,
+    bf16_t* v_conv_state,
+    std::size_t v_conv_slot_stride,
+    const bf16_t* decay_logits,
+    const bf16_t* beta_logits,
+    const float* a_log,
+    const float* dt_bias,
+    const bf16_t* gate,
+    const bf16_t* o_norm_weight,
+    float* ssm_state,
+    std::size_t ssm_slot_stride,
+    bf16_t* output,
+    const Mistral5BatchDescriptor* batch_desc,
+    std::uint32_t num_lanes,
+    std::uint32_t num_heads,
+    std::uint32_t qk_head_dim,
+    std::uint32_t v_head_dim,
+    std::uint32_t num_householder,
+    std::uint32_t conv_kernel_size,
+    bool has_lower_bound,
+    float lower_bound,
+    float norm_eps,
+    hipStream_t stream,
+    bf16_t* q_conv_snapshots,
+    bf16_t* k_conv_snapshots,
+    bf16_t* v_conv_snapshots,
+    float* ssm_snapshots) {
+    if (num_lanes == 0u || num_heads == 0u) return hipSuccess;
+    if (batch_desc == nullptr || num_householder != 3u || qk_head_dim != 128u ||
+        v_head_dim != 64u || conv_kernel_size != 4u ||
+        (reinterpret_cast<std::uintptr_t>(ssm_state) % 16u) != 0u ||
+        ((ssm_slot_stride * sizeof(float)) % 16u) != 0u ||
+        (ssm_snapshots != nullptr && (reinterpret_cast<std::uintptr_t>(ssm_snapshots) % 16u) != 0u)) {
+        return hipErrorNotSupported;
+    }
+    hipLaunchKernelGGL(
+        (mistral5_gdp_decode_mk_nh3_k128_v64_kernel<true>),
+        dim3(num_heads, num_lanes), dim3(1024u), 0u, stream,
+        q_in, k_in, v_in,
+        q_conv_weight, k_conv_weight, v_conv_weight,
+        q_conv_state, k_conv_state, v_conv_state,
+        q_conv_snapshots, k_conv_snapshots, v_conv_snapshots,
+        decay_logits, beta_logits, a_log, dt_bias,
+        gate, o_norm_weight, ssm_state, ssm_snapshots, output,
+        batch_desc, q_conv_slot_stride, k_conv_slot_stride, v_conv_slot_stride, ssm_slot_stride,
+        0u, num_heads, has_lower_bound ? 1u : 0u, lower_bound, norm_eps);
+    return hipGetLastError();
 }
 
 }

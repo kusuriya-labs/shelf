@@ -851,6 +851,14 @@ Result<DynKMode> parse_dyn_k_mode(const std::string& text) {
         "mistral5: invalid dyn_k mode (expected auto|on|off)", __FILE__, __LINE__);
 }
 
+Result<MkMode> parse_mk_mode(const std::string& text) {
+    if (text == "auto") return MkMode::Auto;
+    if (text == "on" || text == "1" || text == "true") return MkMode::On;
+    if (text == "off" || text == "0" || text == "false") return MkMode::Off;
+    return Status::invalid_argument(
+        "mistral5: invalid mk mode (expected auto|on|off)", __FILE__, __LINE__);
+}
+
 bool resolve_mxfp8_enabled(Mxfp8Mode mode) noexcept {
     if (mode == Mxfp8Mode::On) return true;
     if (mode == Mxfp8Mode::Off) return false;
@@ -882,6 +890,19 @@ bool resolve_dyn_k_enabled(DynKMode mode) noexcept {
     if (mode == DynKMode::Off) return false;
     if (mode == DynKMode::On) return true;
     const char* env = std::getenv("SHELF_MISTRAL5_DYN_K");
+    if (env == nullptr || env[0] == '\0') return true;
+    std::string lower(env);
+    for (char& ch : lower) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (lower == "off" || lower == "0" || lower == "false") return false;
+    return true;
+}
+
+bool resolve_mk_enabled(MkMode mode) noexcept {
+    if (mode == MkMode::Off) return false;
+    if (mode == MkMode::On) return true;
+    const char* env = std::getenv("SHELF_MISTRAL5_MK");
     if (env == nullptr || env[0] == '\0') return true;
     std::string lower(env);
     for (char& ch : lower) {

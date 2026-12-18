@@ -24,7 +24,7 @@ inline constexpr std::int32_t kMistral5EosTokenId = 2;
 struct BackendConfig {
     std::vector<int> devices;
     std::uint32_t max_seq_len = 2048u;
-    std::uint32_t max_batch_rows = 64u;
+    std::uint32_t max_batch_rows = kDefaultMistral5MaxBatchRows;
     std::uint32_t max_concurrent_requests = 1u;
     std::size_t arena_bytes_per_rank = 0u;
     bool force_bf16_kv = false;
@@ -36,6 +36,7 @@ struct BackendConfig {
     std::uint32_t dcp_page_size = kDcpPageSize;
     Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
     GraphMode graph_mode = GraphMode::Auto;
+    MkMode mk_mode = MkMode::Auto;
 };
 
 struct SpeculativeRoundResult {
@@ -129,7 +130,8 @@ private:
         bool all_logits = false,
         bool include_argmax = false,
         bool record_gdp_snapshots = false,
-        std::uint32_t slot_id = 0u);
+        std::uint32_t slot_id = 0u,
+        bool compute_logits = true);
     Status forward_batch(
         const Mistral5BatchDescriptor& host_desc,
         bool all_logits,
@@ -147,20 +149,24 @@ private:
         bool record_gdp_snapshots = false,
         const Mistral5BatchDescriptor* batch_desc = nullptr,
         std::uint32_t num_lanes = 1u,
-        std::uint32_t slot_id = 0u);
+        std::uint32_t slot_id = 0u,
+        bool compute_logits = true,
+        bool dcp_packed_topk = false);
 
     Status forward_mtp_chunk(
         std::span<const std::int32_t> tokens,
         bool compute_last_logits,
         bool compute_last_top2,
         bool use_target_final_hidden_as_prev,
-        std::uint32_t slot_id = 0u);
+        std::uint32_t slot_id = 0u,
+        bool skip_logits_store = false);
     Status forward_mtp_batch(
         const Mistral5BatchDescriptor& host_desc,
         bool compute_last_logits,
         bool compute_last_top2,
         bool gather_last_per_lane,
-        bool gather_slot_prev_hidden);
+        bool gather_slot_prev_hidden,
+        bool skip_logits_store = false);
     Status run_mtp_rank_chunk(
         std::uint32_t rank,
         std::uint32_t rows,
@@ -175,7 +181,9 @@ private:
         std::uint32_t num_lanes = 1u,
         std::uint32_t slot_id = 0u,
         bool gather_last_per_lane = false,
-        bool gather_slot_prev_hidden = false);
+        bool gather_slot_prev_hidden = false,
+        bool skip_logits_store = false,
+        bool dcp_packed_topk = false);
 
     Status commit_verify_state(
         std::uint32_t base_pos,

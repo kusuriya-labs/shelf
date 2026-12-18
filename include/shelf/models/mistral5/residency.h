@@ -23,6 +23,23 @@ inline constexpr std::uint32_t kFp8KvRowBytes = 528u;
 inline constexpr std::uint32_t kFp8KvGroupSize = 128u;
 inline constexpr std::uint32_t kMaxLogitsChunkRows = 32u;
 inline constexpr std::uint32_t kGdpWyChunkTokens = 16u;
+inline constexpr std::uint32_t kDefaultMistral5MaxBatchRows = 512u;
+inline constexpr std::uint32_t kMqaSplitKMaxSlots = 256u;
+inline constexpr std::uint32_t kDsaTopkMultiCtaMaxRows = 16u;
+inline constexpr std::uint32_t kDsaTopkMultiCtaMaxSplits = 32u;
+inline constexpr std::uint32_t kDsaTopkMultiCtaMaxSlotProduct = 256u;
+inline constexpr std::uint32_t kDsaTopkMultiCtaCandCap = 8192u;
+inline constexpr std::uint32_t kDsaTopkMultiCtaStateWords = 80u;
+
+inline constexpr std::uint32_t moe_max_group_capacity(
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t num_experts) noexcept {
+    const std::uint64_t total = static_cast<std::uint64_t>(rows) * topk;
+    if (total == 0u) return 0u;
+    const std::uint64_t k_max = num_experts < total ? static_cast<std::uint64_t>(num_experts) : total;
+    return static_cast<std::uint32_t>((15ull * k_max + total) / 16ull);
+}
 
 struct DeviceMatrix {
     void* data = nullptr;
@@ -308,9 +325,21 @@ struct RankWorkspace {
     bf16_t* dsa_k = nullptr;
     bf16_t* dsa_k_normed = nullptr;
     bf16_t* dsa_weights = nullptr;
+    std::uint8_t* dsa_q_fp8 = nullptr;
+    float* dsa_q_wscale = nullptr;
     float* dsa_scores = nullptr;
     std::int32_t* dsa_topk_indices = nullptr;
     std::uint32_t* dsa_topk_counts = nullptr;
+    std::uint32_t* dsa_topk_part_hist = nullptr;
+    std::uint32_t* dsa_topk_state = nullptr;
+    std::uint32_t* dsa_topk_cand_idx = nullptr;
+    std::uint32_t* dsa_topk_cand_key = nullptr;
+    std::uint32_t dsa_topk_cand_cap = 0u;
+
+    // Decode Split-K FlashDecoding scratch buffers (allocated when head_dim==256 && n_heads==16).
+    float* mqa_splitk_o = nullptr;
+    float* mqa_splitk_lse = nullptr;
+    std::uint32_t mqa_splitk_slots = 0u;
 
     // S3-F DCP scratch buffers (allocated when dcp.enabled == true).
     bf16_t* dcp_attn_q_full = nullptr;
@@ -336,12 +365,16 @@ struct RankWorkspace {
     std::uint32_t* moe_group_expert = nullptr;
     std::uint32_t* moe_group_rows = nullptr;
     std::uint32_t* moe_group_count = nullptr;
+    std::uint32_t* moe_expert_group_begin = nullptr;
     std::int32_t* moe_w1_row_index = nullptr;
     std::int32_t* moe_token_slot_row = nullptr;
     std::uint32_t moe_group_capacity = 0u;
 
     std::uint8_t* mxfp4_act_codes = nullptr;
     float* mxfp4_act_scales = nullptr;
+    std::uint8_t* exl3_moe_act_codes = nullptr;
+    float* exl3_moe_act_scales = nullptr;
+    std::uint32_t exl3_moe_max_k = 0u;
     bf16_t* moe_w1_out = nullptr;
     bf16_t* moe_w2_out = nullptr;
     std::uint32_t mxfp4_w1_code_stride = 0u;
@@ -352,8 +385,12 @@ struct RankWorkspace {
     std::int8_t* exl3_act_codes = nullptr;
     float* exl3_act_scales = nullptr;
     float* exl3_yprime = nullptr;
+    std::int8_t* exl3_dense = nullptr;
+    std::uint32_t* exl3_ctl = nullptr;
     std::uint32_t exl3_max_k = 0u;
     std::size_t exl3_yprime_floats = 0u;
+    std::size_t exl3_dense_bytes = 0u;
+    std::uint32_t exl3_ctl_words = 0u;
 
     std::uint8_t* mxfp8_act_codes = nullptr;
     std::uint8_t* mxfp8_act_scales = nullptr;
@@ -400,7 +437,7 @@ struct RankResidency {
 struct ResidencyOptions {
     std::vector<int> devices;
     std::uint32_t max_seq_len = 2048u;
-    std::uint32_t max_batch_rows = 64u;
+    std::uint32_t max_batch_rows = kDefaultMistral5MaxBatchRows;
     std::uint32_t max_concurrent_requests = 1u;
     std::size_t arena_bytes_per_rank = 0u;
     bool force_bf16_kv = false;
@@ -410,6 +447,7 @@ struct ResidencyOptions {
     std::uint32_t dcp_page_size = kDcpPageSize;
     Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
     GraphMode graph_mode = GraphMode::Auto;
+    MkMode mk_mode = MkMode::Auto;
 };
 
 struct Residency {
@@ -423,6 +461,8 @@ struct Residency {
     bool mxfp8_enabled = false;
     GraphMode graph_mode = GraphMode::Auto;
     bool graph_enabled = false;
+    MkMode mk_mode = MkMode::Auto;
+    bool mk_enabled = false;
     bool mtp_loaded = false;
     Mistral5SwitchTopology4 switch_topology{};
     std::vector<RankResidency> ranks;
@@ -441,6 +481,7 @@ struct Residency {
     std::size_t dcp_p2p_lse_slot_elems = 0u;
     std::size_t dcp_p2p_topk_slot_elems = 0u;
     std::size_t dcp_p2p_topk_rows_slot = 0u;
+    std::uint32_t dcp_p2p_peer_slots = 1u;
     std::vector<bf16_t*> dcp_p2p_q_bufs;
     std::vector<float*> dcp_p2p_o_bufs;
     std::vector<float*> dcp_p2p_lse_bufs;

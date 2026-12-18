@@ -102,7 +102,9 @@ hipError_t launch_dsa_scores(
     std::uint32_t row_offset = 0u,
     const std::int32_t* page_table = nullptr,
     std::uint32_t max_local_pages = 0u,
-    std::uint32_t slot_id = 0u);
+    std::uint32_t slot_id = 0u,
+    std::uint8_t* q_fp8_scratch = nullptr,
+    float* q_wscale_scratch = nullptr);
 
 hipError_t launch_dsa_topk(
     const float* scores,
@@ -119,7 +121,13 @@ hipError_t launch_dsa_topk(
     std::uint32_t dcp_page_size = kDcpPageSize,
     const Mistral5StepDescriptor* step_desc = nullptr,
     const Mistral5BatchDescriptor* batch_desc = nullptr,
-    std::uint32_t row_offset = 0u);
+    std::uint32_t row_offset = 0u,
+    std::uint32_t* multi_part_hist = nullptr,
+    std::uint32_t* multi_state = nullptr,
+    std::uint32_t* multi_cand_idx = nullptr,
+    std::uint32_t* multi_cand_key = nullptr,
+    std::uint32_t multi_cand_cap = 0u,
+    int force_multicta_mode = -1);
 
 hipError_t launch_sparse_mqa_attention(
     const bf16_t* q,
@@ -148,7 +156,11 @@ hipError_t launch_sparse_mqa_attention(
     const Mistral5BatchDescriptor* batch_desc = nullptr,
     const std::int32_t* page_table = nullptr,
     std::uint32_t max_local_pages = 0u,
-    std::uint32_t slot_id = 0u);
+    std::uint32_t slot_id = 0u,
+    float* splitk_o = nullptr,
+    float* splitk_lse = nullptr,
+    std::uint32_t splitk_max_slots = 0u,
+    int force_splitk_mode = -1);
 
 hipError_t launch_tp2_local_merge(
     const float* partial_o, const float* partial_lse, bf16_t* output,

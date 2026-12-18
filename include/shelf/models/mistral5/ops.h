@@ -135,4 +135,42 @@ hipError_t launch_argmax_f32(
     std::uint32_t vocab_offset,
     hipStream_t stream);
 
+struct Exl3FusedGroupItem {
+    const DeviceMatrix* mat = nullptr;
+    bf16_t* out = nullptr;
+};
+
+hipError_t launch_exl3_fused_decode_group(
+    const Exl3FusedGroupItem* items,
+    std::uint32_t num_items,
+    const bf16_t* input,
+    std::uint32_t rows,
+    bool apply_clamped_sqrelu,
+    float clamp_scale,
+    hipStream_t stream);
+
+hipError_t launch_bf16_dual_small_linear(
+    const bf16_t* w0,
+    std::uint32_t n0,
+    bf16_t* out0,
+    const bf16_t* w1,
+    std::uint32_t n1,
+    bf16_t* out1,
+    const bf16_t* input,
+    std::uint32_t rows,
+    std::uint32_t in_features,
+    hipStream_t stream);
+
+hipError_t launch_lm_head_fused_top2(
+    const DeviceMatrix& output_weight,
+    const bf16_t* hidden,
+    float* scratch_f32,
+    std::size_t scratch_floats,
+    float* out_vals,
+    std::int32_t* out_ids,
+    std::uint32_t rows,
+    std::uint32_t vocab_offset,
+    bool top2_mode,
+    hipStream_t stream);
+
 }

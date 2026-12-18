@@ -1,0 +1,762 @@
+#include <shelf/core/memory/types.h>
+#include <shelf/models/mistral5/dsa.h>
+#include <shelf/models/mistral5/graph.h>
+#include <shelf/models/mistral5/residency.h>
+#include <shelf/models/mistral5/tp_team.h>
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace {
+
+using shelf::bf16_t;
+using namespace shelf::mistral5;
+
+struct TestCtx {
+    int passed = 0;
+    int failed = 0;
+
+    void check(bool cond, const std::string& msg) {
+        if (cond) {
+            ++passed;
+        } else {
+            ++failed;
+            std::fprintf(stderr, "[FAIL] %s\n", msg.c_str());
+        }
+    }
+
+    int finish(const char* name) const {
+        std::printf("%s: passed=%d failed=%d\n", name, passed, failed);
+        return failed == 0 ? 0 : 1;
+    }
+};
+
+#define HIP_OK(expr)                                                              \
+    do {                                                                          \
+        const hipError_t _e = (expr);                                             \
+        if (_e != hipSuccess) {                                                   \
+            std::fprintf(stderr, "HIP error %s at %s:%d: %s\n",                   \
+                         #expr, __FILE__, __LINE__, hipGetErrorString(_e));       \
+            return 1;                                                             \
+        }                                                                         \
+    } while (0)
+
+std::uint32_t xorshift32(std::uint32_t& s) noexcept {
+    s ^= s << 13u;
+    s ^= s >> 17u;
+    s ^= s << 5u;
+    return s;
+}
+
+float rand_f32(std::uint32_t& s, float lo, float hi) noexcept {
+    const float u = static_cast<float>(xorshift32(s) & 0x00ffffffu) / 16777216.0f;
+    return lo + (hi - lo) * u;
+}
+
+bf16_t f32_to_bf16(float x) noexcept {
+    std::uint32_t u = 0u;
+    std::memcpy(&u, &x, sizeof(u));
+    u += 0x7fffu + ((u >> 16u) & 1u);
+    const std::uint16_t bits = static_cast<std::uint16_t>(u >> 16u);
+    bf16_t out{};
+    std::memcpy(&out, &bits, sizeof(bits));
+    return out;
+}
+
+float bf16_to_f32(bf16_t b) noexcept {
+    std::uint16_t bits = 0u;
+    std::memcpy(&bits, &b, sizeof(bits));
+    const std::uint32_t u = static_cast<std::uint32_t>(bits) << 16u;
+    float x = 0.0f;
+    std::memcpy(&x, &u, sizeof(x));
+    return x;
+}
+
+struct ParityMetrics {
+    double cos_sim = 0.0;
+    double max_abs = 0.0;
+    double kld = 0.0;
+    bool top1_match = false;
+};
+
+ParityMetrics compare_vectors(const std::vector<float>& ref, const std::vector<float>& got) {
+    ParityMetrics m{};
+    double dot = 0.0, nr = 0.0, ng = 0.0;
+    double max_a = 0.0;
+    for (std::size_t i = 0u; i < ref.size(); ++i) {
+        const double r = ref[i];
+        const double g = got[i];
+        dot += r * g;
+        nr += r * r;
+        ng += g * g;
+        const double d = std::fabs(r - g);
+        if (d > max_a) max_a = d;
+    }
+    m.cos_sim = (nr > 0.0 && ng > 0.0) ? (dot / (std::sqrt(nr) * std::sqrt(ng))) : 1.0;
+    m.max_abs = max_a;
+
+    // Softmax KL divergence & Top-1 over the output vector (treating as distribution proxy)
+    const float rmax = *std::max_element(ref.begin(), ref.end());
+    const float gmax = *std::max_element(got.begin(), got.end());
+    std::size_t r_top = static_cast<std::size_t>(std::distance(ref.begin(), std::max_element(ref.begin(), ref.end())));
+    std::size_t g_top = static_cast<std::size_t>(std::distance(got.begin(), std::max_element(got.begin(), got.end())));
+    m.top1_match = (r_top == g_top);
+
+    double rsum = 0.0, gsum = 0.0;
+    for (std::size_t i = 0u; i < ref.size(); ++i) {
+        rsum += std::exp(static_cast<double>(ref[i] - rmax));
+        gsum += std::exp(static_cast<double>(got[i] - gmax));
+    }
+    double kl = 0.0;
+    for (std::size_t i = 0u; i < ref.size(); ++i) {
+        const double p = std::exp(static_cast<double>(ref[i] - rmax)) / rsum;
+        const double q = std::exp(static_cast<double>(got[i] - gmax)) / gsum;
+        if (p > 1e-12 && q > 1e-12) {
+            kl += p * std::log(p / q);
+        }
+    }
+    m.kld = std::max(0.0, kl);
+    return m;
+}
+
+template <typename Fn>
+double measure_us(hipStream_t stream, int warmup, int iters, Fn&& fn) {
+    for (int i = 0; i < warmup; ++i) {
+        if (fn() != hipSuccess) return -1.0;
+    }
+    if (hipStreamSynchronize(stream) != hipSuccess) return -1.0;
+    hipEvent_t s = nullptr, e = nullptr;
+    if (hipEventCreate(&s) != hipSuccess || hipEventCreate(&e) != hipSuccess) {
+        if (s) (void)hipEventDestroy(s);
+        if (e) (void)hipEventDestroy(e);
+        return -1.0;
+    }
+    if (hipEventRecord(s, stream) != hipSuccess) return -1.0;
+    for (int i = 0; i < iters; ++i) {
+        if (fn() != hipSuccess) return -1.0;
+    }
+    if (hipEventRecord(e, stream) != hipSuccess) return -1.0;
+    if (hipEventSynchronize(e) != hipSuccess) return -1.0;
+    float ms = 0.0f;
+    (void)hipEventElapsedTime(&ms, s, e);
+    (void)hipEventDestroy(s);
+    (void)hipEventDestroy(e);
+    return (static_cast<double>(ms) * 1000.0) / static_cast<double>(iters);
+}
+
+int test_and_bench_splitk_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) {
+    constexpr std::uint32_t kNumQHeads = 16u;  // TP=2 realistic Mistral 5 (32 / 2 = 16)
+    constexpr std::uint32_t kNumKvHeads = 1u;
+    constexpr std::uint32_t kHeadDim = 256u;
+    constexpr std::uint32_t kMaxSeq = 4096u;
+    constexpr std::uint32_t kTopk = 2048u;
+    constexpr std::uint32_t kMaxRows = 16u;
+    constexpr std::uint32_t kPageSize = 16u;
+    constexpr std::uint32_t kMaxSlots = 4u;
+    constexpr std::uint32_t kPagesPerSlot = kMaxSeq / kPageSize;
+    constexpr std::uint32_t kTotalPages = kMaxSlots * kPagesPerSlot;
+
+    std::uint32_t rng = 0x12345678u;
+    std::vector<bf16_t> h_q(kMaxRows * kNumQHeads * kHeadDim);
+    for (auto& v : h_q) v = f32_to_bf16(rand_f32(rng, -0.5f, 0.5f));
+
+    std::vector<bf16_t> h_k_src(kMaxSeq * kHeadDim);
+    std::vector<bf16_t> h_v_src(kMaxSeq * kHeadDim);
+    for (std::size_t i = 0u; i < h_k_src.size(); ++i) {
+        h_k_src[i] = f32_to_bf16(rand_f32(rng, -0.6f, 0.6f));
+        h_v_src[i] = f32_to_bf16(rand_f32(rng, -0.6f, 0.6f));
+    }
+
+    // Allocate device buffers
+    bf16_t* d_q = nullptr;
+    bf16_t* d_k_src = nullptr;
+    bf16_t* d_v_src = nullptr;
+    std::uint8_t* d_kv_fp8 = nullptr;
+    bf16_t* d_k_bf16 = nullptr;
+    bf16_t* d_v_bf16 = nullptr;
+    bf16_t* d_out_ref = nullptr;
+    bf16_t* d_out_sk = nullptr;
+    float* d_po_ref = nullptr;
+    float* d_plse_ref = nullptr;
+    float* d_po_sk = nullptr;
+    float* d_plse_sk = nullptr;
+    float* d_sk_o = nullptr;
+    float* d_sk_lse = nullptr;
+    std::int32_t* d_topk_idx = nullptr;
+    std::uint32_t* d_topk_cnt = nullptr;
+    std::int32_t* d_page_table = nullptr;
+    Mistral5BatchDescriptor* d_batch = nullptr;
+
+    const std::size_t fp8_bytes = static_cast<std::size_t>(kTotalPages) * kPageSize * 544u;
+    const std::size_t bf16_elems = static_cast<std::size_t>(kTotalPages) * kPageSize * kHeadDim;
+    HIP_OK(hipMalloc(&d_q, h_q.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_k_src, h_k_src.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_v_src, h_v_src.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_kv_fp8, fp8_bytes));
+    HIP_OK(hipMalloc(&d_k_bf16, bf16_elems * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_v_bf16, bf16_elems * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_out_ref, kMaxRows * kNumQHeads * kHeadDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_out_sk, kMaxRows * kNumQHeads * kHeadDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_po_ref, kMaxRows * kNumQHeads * kHeadDim * sizeof(float)));
+    HIP_OK(hipMalloc(&d_plse_ref, kMaxRows * kNumQHeads * sizeof(float)));
+    HIP_OK(hipMalloc(&d_po_sk, kMaxRows * kNumQHeads * kHeadDim * sizeof(float)));
+    HIP_OK(hipMalloc(&d_plse_sk, kMaxRows * kNumQHeads * sizeof(float)));
+    HIP_OK(hipMalloc(&d_sk_o, static_cast<std::size_t>(kMqaSplitKMaxSlots) * kNumQHeads * kHeadDim * sizeof(float)));
+    HIP_OK(hipMalloc(&d_sk_lse, static_cast<std::size_t>(kMqaSplitKMaxSlots) * kNumQHeads * sizeof(float)));
+    HIP_OK(hipMalloc(&d_topk_idx, kMaxRows * kTopk * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_topk_cnt, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_page_table, kMaxSlots * kPagesPerSlot * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_batch, sizeof(Mistral5BatchDescriptor)));
+
+    HIP_OK(hipMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(bf16_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_k_src, h_k_src.data(), h_k_src.size() * sizeof(bf16_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_v_src, h_v_src.data(), h_v_src.size() * sizeof(bf16_t), hipMemcpyHostToDevice, stream));
+
+    // Populate contiguous slot 0 KV caches (both FP8 and BF16) for 0..kMaxSeq-1
+    HIP_OK(launch_kv_write_fp8(d_k_src, d_v_src, d_kv_fp8, 0u, kMaxSeq, kNumKvHeads, stream));
+    HIP_OK(launch_kv_write_bf16(d_k_src, d_v_src, d_k_bf16, d_v_bf16, 0u, kMaxSeq, kNumKvHeads, kHeadDim, stream));
+
+    // Populate shuffled page table for non-contiguous slots 0..3
+    std::vector<std::int32_t> h_pt(kMaxSlots * kPagesPerSlot, -1);
+    for (std::uint32_t s = 0u; s < kMaxSlots; ++s) {
+        for (std::uint32_t lp = 0u; lp < kPagesPerSlot; ++lp) {
+            h_pt[s * kPagesPerSlot + lp] = static_cast<std::int32_t>(((lp * 3u + s) % kPagesPerSlot) + s * kPagesPerSlot);
+        }
+    }
+    HIP_OK(hipMemcpyAsync(d_page_table, h_pt.data(), h_pt.size() * sizeof(std::int32_t), hipMemcpyHostToDevice, stream));
+    for (std::uint32_t s = 0u; s < kMaxSlots; ++s) {
+        HIP_OK(launch_kv_write_fp8(
+            d_k_src, d_v_src, d_kv_fp8, 0u, 2048u, kNumKvHeads, stream,
+            0u, 1u, kPageSize, nullptr, nullptr, d_page_table, kPagesPerSlot, s));
+    }
+    // Re-write contiguous slot 0 (no page table) for single-slot tests? Wait: page table slot 0 uses pages 0..kPagesPerSlot-1,
+    // so let's keep single-slot tests using page_table=nullptr only on a fresh write or separate region!
+    // Actually: let's run single-slot tests FIRST (before writing paged), then write paged for CB tests!
+    HIP_OK(launch_kv_write_fp8(d_k_src, d_v_src, d_kv_fp8, 0u, kMaxSeq, kNumKvHeads, stream));
+
+    // Prepare random valid Top-K indices for indexed tests
+    std::vector<std::int32_t> h_idx(kMaxRows * kTopk);
+    std::vector<std::uint32_t> h_cnt(kMaxRows, kTopk);
+    for (std::uint32_t r = 0u; r < kMaxRows; ++r) {
+        for (std::uint32_t k = 0u; k < kTopk; ++k) {
+            h_idx[r * kTopk + k] = static_cast<std::int32_t>((k * 2u + r) % kMaxSeq);
+        }
+    }
+    HIP_OK(hipMemcpyAsync(d_topk_idx, h_idx.data(), h_idx.size() * sizeof(std::int32_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_topk_cnt, h_cnt.data(), h_cnt.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+
+    auto fetch_bf16 = [&](const bf16_t* dev, std::uint32_t rows) -> std::vector<float> {
+        std::vector<bf16_t> raw(static_cast<std::size_t>(rows) * kNumQHeads * kHeadDim);
+        (void)hipMemcpy(raw.data(), dev, raw.size() * sizeof(bf16_t), hipMemcpyDeviceToHost);
+        std::vector<float> f(raw.size());
+        for (std::size_t i = 0u; i < raw.size(); ++i) f[i] = bf16_to_f32(raw[i]);
+        return f;
+    };
+
+    // 1. Parity across (rows, K, fp8/bf16, indexed/non-indexed)
+    for (const bool fp8 : {true, false}) {
+        for (const bool indexed : {false, true}) {
+            for (const std::uint32_t rows : {1u, 4u, 16u}) {
+                const std::uint32_t K = indexed ? 2048u : 2048u;
+                const std::uint32_t base_pos = K - rows;
+                HIP_OK(launch_sparse_mqa_attention(
+                    d_q, fp8 ? d_kv_fp8 : nullptr, fp8 ? nullptr : d_k_bf16, fp8 ? nullptr : d_v_bf16,
+                    fp8, indexed ? d_topk_idx : nullptr, indexed ? d_topk_cnt : nullptr, indexed,
+                    d_out_ref, base_pos, rows, kTopk, kNumQHeads, kNumKvHeads, kHeadDim, stream,
+                    nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr, nullptr, 0u, 0u,
+                    d_sk_o, d_sk_lse, kMqaSplitKMaxSlots, /*force_splitk_mode=*/0));
+                HIP_OK(launch_sparse_mqa_attention(
+                    d_q, fp8 ? d_kv_fp8 : nullptr, fp8 ? nullptr : d_k_bf16, fp8 ? nullptr : d_v_bf16,
+                    fp8, indexed ? d_topk_idx : nullptr, indexed ? d_topk_cnt : nullptr, indexed,
+                    d_out_sk, base_pos, rows, kTopk, kNumQHeads, kNumKvHeads, kHeadDim, stream,
+                    nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr, nullptr, 0u, 0u,
+                    d_sk_o, d_sk_lse, kMqaSplitKMaxSlots, /*force_splitk_mode=*/1));
+                HIP_OK(hipStreamSynchronize(stream));
+                const auto ref = fetch_bf16(d_out_ref, rows);
+                const auto sk = fetch_bf16(d_out_sk, rows);
+                const auto m = compare_vectors(ref, sk);
+                ctx.check(m.cos_sim > 0.99999 && m.kld < 1e-4 && m.top1_match && m.max_abs < 2e-2,
+                          "Split-K MQA parity fp8=" + std::to_string(fp8) +
+                              " idx=" + std::to_string(indexed) + " rows=" + std::to_string(rows) +
+                              " cos=" + std::to_string(m.cos_sim) + " kld=" + std::to_string(m.kld) +
+                              " max_abs=" + std::to_string(m.max_abs));
+            }
+        }
+    }
+
+    // 2. DCP partial LSE parity (fp8, rows=4, K=2048)
+    {
+        const std::uint32_t rows = 4u;
+        const std::uint32_t base_pos = 2044u;
+        HIP_OK(launch_sparse_mqa_attention(
+            d_q, d_kv_fp8, nullptr, nullptr, true, nullptr, nullptr, false,
+            nullptr, base_pos, rows, kTopk, kNumQHeads, kNumKvHeads, kHeadDim, stream,
+            d_po_ref, d_plse_ref, 0u, 2u, kPageSize, nullptr, false, nullptr, nullptr, 0u, 0u,
+            d_sk_o, d_sk_lse, kMqaSplitKMaxSlots, 0));
+        HIP_OK(launch_sparse_mqa_attention(
+            d_q, d_kv_fp8, nullptr, nullptr, true, nullptr, nullptr, false,
+            nullptr, base_pos, rows, kTopk, kNumQHeads, kNumKvHeads, kHeadDim, stream,
+            d_po_sk, d_plse_sk, 0u, 2u, kPageSize, nullptr, false, nullptr, nullptr, 0u, 0u,
+            d_sk_o, d_sk_lse, kMqaSplitKMaxSlots, 1));
+        HIP_OK(hipStreamSynchronize(stream));
+        std::vector<float> po_r(rows * kNumQHeads * kHeadDim), po_s(rows * kNumQHeads * kHeadDim);
+        std::vector<float> lse_r(rows * kNumQHeads), lse_s(rows * kNumQHeads);
+        HIP_OK(hipMemcpy(po_r.data(), d_po_ref, po_r.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(po_s.data(), d_po_sk, po_s.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(lse_r.data(), d_plse_ref, lse_r.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(lse_s.data(), d_plse_sk, lse_s.size() * sizeof(float), hipMemcpyDeviceToHost));
+        const auto m_o = compare_vectors(po_r, po_s);
+        double max_lse = 0.0;
+        for (std::size_t i = 0u; i < lse_r.size(); ++i) {
+            max_lse = std::max(max_lse, std::fabs(static_cast<double>(lse_r[i] - lse_s[i])));
+        }
+        ctx.check(m_o.cos_sim > 0.99999 && m_o.kld < 1e-4 && m_o.top1_match && max_lse < 1e-4,
+                  "Split-K MQA DCP partial LSE parity cos=" + std::to_string(m_o.cos_sim) +
+                      " max_lse=" + std::to_string(max_lse));
+    }
+
+    // 3. Microbenchmark (before overwriting KV with paged table): rows={1,4,16} x K={128,512,2048}
+    if (run_bench) {
+        std::printf("\n=== GPU[1] Microbench: sparse_mqa_attn (FP8 KV, Q=16, KV=1, D=256) ===\n");
+        std::printf("| rows | K | 1-CTA (us) | Split-K (us) | Speedup |\n");
+        std::printf("|---:|---:|---:|---:|---:|\n");
+        for (const std::uint32_t rows : {1u, 4u, 16u}) {
+            for (const std::uint32_t K : {128u, 512u, 2048u}) {
+                const std::uint32_t base_pos = K - rows;
+                const double t_1cta = measure_us(stream, 10, 50, [&]() {
+                    return launch_sparse_mqa_attention(
+                        d_q, d_kv_fp8, nullptr, nullptr, true, nullptr, nullptr, false,
+                        d_out_ref, base_pos, rows, kTopk, kNumQHeads, kNumKvHeads, kHeadDim, stream,
+                        nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr, nullptr, 0u, 0u,
+                        d_sk_o, d_sk_lse, kMqaSplitKMaxSlots, 0);
+                });
+                const double t_sk = measure_us(stream, 10, 50, [&]() {
+                    return launch_sparse_mqa_attention(
+                        d_q, d_kv_fp8, nullptr, nullptr, true, nullptr, nullptr, false,
+                        d_out_sk, base_pos, rows, kTopk, kNumQHeads, kNumKvHeads, kHeadDim, stream,
+                        nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr, nullptr, 0u, 0u,
+                        d_sk_o, d_sk_lse, kMqaSplitKMaxSlots, 1);
+                });
+                const double sp = (t_sk > 0.0) ? (t_1cta / t_sk) : 0.0;
+                std::printf("| %u | %u | %.2f | %.2f | %.2fx |\n", rows, K, t_1cta, t_sk, sp);
+            }
+        }
+    }
+
+    // 4. Continuous-batching paged slot table + HIP Graph capture/replay parity
+    {
+        for (std::uint32_t s = 0u; s < kMaxSlots; ++s) {
+            HIP_OK(launch_kv_write_fp8(
+                d_k_src, d_v_src, d_kv_fp8, 0u, 2048u, kNumKvHeads, stream,
+                0u, 1u, kPageSize, nullptr, nullptr, d_page_table, kPagesPerSlot, s));
+        }
+        Mistral5BatchDescriptor b{};
+        b.num_rows = 4u;
+        b.num_lanes = 4u;
+        b.max_row_pos = 2047u;
+        const std::uint32_t slots[4] = {3u, 1u, 0u, 2u};
+        const std::uint32_t poss[4] = {2047u, 1023u, 511u, 1777u};
+        for (std::uint32_t r = 0u; r < 4u; ++r) {
+            b.row_slot[r] = slots[r];
+            b.row_pos[r] = poss[r];
+            b.lane_slot[r] = slots[r];
+            b.lane_row_start[r] = r;
+            b.lane_row_count[r] = 1u;
+            b.lane_last_row[r] = r;
+        }
+        HIP_OK(hipMemcpyAsync(d_batch, &b, sizeof(b), hipMemcpyHostToDevice, stream));
+        HIP_OK(launch_sparse_mqa_attention(
+            d_q, d_kv_fp8, nullptr, nullptr, true, nullptr, nullptr, false,
+            d_out_ref, 0u, 4u, kTopk, kNumQHeads, kNumKvHeads, kHeadDim, stream,
+            nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, d_batch, d_page_table, kPagesPerSlot, 0u,
+            d_sk_o, d_sk_lse, kMqaSplitKMaxSlots, 0));
+
+        // Capture Split-K paged MQA inside a HIP Graph and replay it!
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        const hipError_t cap_launch_err = launch_sparse_mqa_attention(
+            d_q, d_kv_fp8, nullptr, nullptr, true, nullptr, nullptr, false,
+            d_out_sk, 0u, 4u, kTopk, kNumQHeads, kNumKvHeads, kHeadDim, stream,
+            nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, d_batch, d_page_table, kPagesPerSlot, 0u,
+            d_sk_o, d_sk_lse, kMqaSplitKMaxSlots, 1);
+        hipGraph_t graph = nullptr;
+        HIP_OK(hipStreamEndCapture(stream, &graph));
+        ctx.check(cap_launch_err == hipSuccess && graph != nullptr, "Split-K paged MQA HIP Graph capture");
+        hipGraphExec_t exec = nullptr;
+        HIP_OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        HIP_OK(hipGraphLaunch(exec, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipGraphExecDestroy(exec));
+        HIP_OK(hipGraphDestroy(graph));
+
+        const auto ref = fetch_bf16(d_out_ref, 4u);
+        const auto sk = fetch_bf16(d_out_sk, 4u);
+        const auto m = compare_vectors(ref, sk);
+        ctx.check(m.cos_sim > 0.99999 && m.kld < 1e-4 && m.top1_match,
+                  "Split-K paged CB + HIP Graph parity cos=" + std::to_string(m.cos_sim) +
+                      " kld=" + std::to_string(m.kld));
+    }
+
+    (void)hipFree(d_q);
+    (void)hipFree(d_k_src);
+    (void)hipFree(d_v_src);
+    (void)hipFree(d_kv_fp8);
+    (void)hipFree(d_k_bf16);
+    (void)hipFree(d_v_bf16);
+    (void)hipFree(d_out_ref);
+    (void)hipFree(d_out_sk);
+    (void)hipFree(d_po_ref);
+    (void)hipFree(d_plse_ref);
+    (void)hipFree(d_po_sk);
+    (void)hipFree(d_plse_sk);
+    (void)hipFree(d_sk_o);
+    (void)hipFree(d_sk_lse);
+    (void)hipFree(d_topk_idx);
+    (void)hipFree(d_topk_cnt);
+    (void)hipFree(d_page_table);
+    (void)hipFree(d_batch);
+    return 0;
+}
+
+int test_and_bench_multicta_topk(TestCtx& ctx, hipStream_t stream, bool run_bench) {
+    constexpr std::uint32_t kMaxRows = 16u;
+    constexpr std::uint32_t kMaxL = 47000u;
+    constexpr std::uint32_t kTopk = 2048u;
+
+    float* d_scores = nullptr;
+    std::int32_t* d_idx_ref = nullptr;
+    std::uint32_t* d_cnt_ref = nullptr;
+    float* d_sc_ref = nullptr;
+    std::int32_t* d_idx_mc = nullptr;
+    std::uint32_t* d_cnt_mc = nullptr;
+    float* d_sc_mc = nullptr;
+    std::uint32_t* d_part_hist = nullptr;
+    std::uint32_t* d_state = nullptr;
+    std::uint32_t* d_cand_idx = nullptr;
+    std::uint32_t* d_cand_key = nullptr;
+
+    HIP_OK(hipMalloc(&d_scores, static_cast<std::size_t>(kMaxRows) * kMaxL * sizeof(float)));
+    HIP_OK(hipMalloc(&d_idx_ref, static_cast<std::size_t>(kMaxRows) * kTopk * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_cnt_ref, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_sc_ref, static_cast<std::size_t>(kMaxRows) * kTopk * sizeof(float)));
+    HIP_OK(hipMalloc(&d_idx_mc, static_cast<std::size_t>(kMaxRows) * kTopk * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_cnt_mc, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_sc_mc, static_cast<std::size_t>(kMaxRows) * kTopk * sizeof(float)));
+    HIP_OK(hipMalloc(&d_part_hist, static_cast<std::size_t>(kDsaTopkMultiCtaMaxSlotProduct) * 2048u * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_state, static_cast<std::size_t>(kDsaTopkMultiCtaMaxRows) * kDsaTopkMultiCtaStateWords * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_cand_idx, static_cast<std::size_t>(kDsaTopkMultiCtaMaxRows) * kDsaTopkMultiCtaCandCap * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_cand_key, static_cast<std::size_t>(kDsaTopkMultiCtaMaxRows) * kDsaTopkMultiCtaCandCap * sizeof(std::uint32_t)));
+
+    auto run_case = [&](const std::string& label, std::uint32_t rows, std::uint32_t L,
+                        int mode_pattern, std::uint32_t dcp_world, std::uint32_t dcp_rank) -> int {
+        std::uint32_t rng = 0xabcdef01u ^ (rows * 97u) ^ L ^ (static_cast<std::uint32_t>(mode_pattern) * 131u);
+        std::vector<float> h_sc(static_cast<std::size_t>(rows) * L);
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            for (std::uint32_t i = 0u; i < L; ++i) {
+                if (mode_pattern == 0) {
+                    h_sc[static_cast<std::size_t>(r) * L + i] = rand_f32(rng, -10.0f, 10.0f);
+                } else if (mode_pattern == 1) {
+                    // Quantized scores with heavy ties (16 buckets)
+                    h_sc[static_cast<std::size_t>(r) * L + i] =
+                        static_cast<float>(static_cast<int>(xorshift32(rng) % 16u) - 8) * 0.5f;
+                } else {
+                    // All identical scores (> cand_cap ties)
+                    h_sc[static_cast<std::size_t>(r) * L + i] = 1.25f;
+                }
+            }
+        }
+        HIP_OK(hipMemcpyAsync(d_scores, h_sc.data(), h_sc.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+        const std::uint32_t base_pos = (dcp_world > 1u) ? (L * dcp_world - rows) : (L - rows);
+        HIP_OK(launch_dsa_topk(
+            d_scores, d_idx_ref, d_cnt_ref, base_pos, rows, L, kTopk, stream,
+            dcp_world > 1u ? d_sc_ref : nullptr, dcp_rank, dcp_world, 16u, nullptr, nullptr, 0u,
+            d_part_hist, d_state, d_cand_idx, d_cand_key, kDsaTopkMultiCtaCandCap, /*force_multicta_mode=*/0));
+        HIP_OK(launch_dsa_topk(
+            d_scores, d_idx_mc, d_cnt_mc, base_pos, rows, L, kTopk, stream,
+            dcp_world > 1u ? d_sc_mc : nullptr, dcp_rank, dcp_world, 16u, nullptr, nullptr, 0u,
+            d_part_hist, d_state, d_cand_idx, d_cand_key, kDsaTopkMultiCtaCandCap, /*force_multicta_mode=*/1));
+        HIP_OK(hipStreamSynchronize(stream));
+
+        std::vector<std::int32_t> ir(rows * kTopk), im(rows * kTopk);
+        std::vector<std::uint32_t> cr(rows), cm(rows);
+        std::vector<float> sr(rows * kTopk), sm(rows * kTopk);
+        HIP_OK(hipMemcpy(ir.data(), d_idx_ref, ir.size() * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(im.data(), d_idx_mc, im.size() * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(cr.data(), d_cnt_ref, cr.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(cm.data(), d_cnt_mc, cm.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost));
+        if (dcp_world > 1u) {
+            HIP_OK(hipMemcpy(sr.data(), d_sc_ref, sr.size() * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(sm.data(), d_sc_mc, sm.size() * sizeof(float), hipMemcpyDeviceToHost));
+        }
+
+        bool exact = true;
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            if (cr[r] != cm[r] || cr[r] != kTopk) {
+                exact = false;
+                break;
+            }
+            if (dcp_world > 1u) {
+                std::vector<std::pair<std::int32_t, float>> ar, am;
+                ar.reserve(kTopk);
+                am.reserve(kTopk);
+                for (std::uint32_t k = 0u; k < kTopk; ++k) {
+                    ar.emplace_back(ir[r * kTopk + k], sr[r * kTopk + k]);
+                    am.emplace_back(im[r * kTopk + k], sm[r * kTopk + k]);
+                }
+                std::sort(ar.begin(), ar.end());
+                std::sort(am.begin(), am.end());
+                if (ar != am) exact = false;
+            } else {
+                std::vector<std::int32_t> ar(ir.begin() + r * kTopk, ir.begin() + (r + 1u) * kTopk);
+                std::vector<std::int32_t> am(im.begin() + r * kTopk, im.begin() + (r + 1u) * kTopk);
+                std::sort(ar.begin(), ar.end());
+                std::sort(am.begin(), am.end());
+                if (ar != am) exact = false;
+            }
+        }
+        ctx.check(exact, "Multi-CTA dsa_topk 100% exact set match: " + label);
+        return 0;
+    };
+
+    if (run_case("smooth_r1_L4096", 1u, 4096u, 0, 1u, 0u) != 0) return 1;
+    if (run_case("smooth_r4_L16384", 4u, 16384u, 0, 1u, 0u) != 0) return 1;
+    if (run_case("smooth_r4_L47000", 4u, 47000u, 0, 1u, 0u) != 0) return 1;
+    if (run_case("heavy_ties_r4_L16384", 4u, 16384u, 1, 1u, 0u) != 0) return 1;
+    if (run_case("all_ties_overflow_candcap_r2_L16384", 2u, 16384u, 2, 1u, 0u) != 0) return 1;
+    if (run_case("dcp2_rank0_r4_L23500", 4u, 23500u, 0, 2u, 0u) != 0) return 1;
+    if (run_case("dcp2_rank1_ties_r4_L23500", 4u, 23500u, 1, 2u, 1u) != 0) return 1;
+
+    // HIP Graph capture/replay verification for Multi-CTA dsa_topk
+    {
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        const hipError_t cap_err = launch_dsa_topk(
+            d_scores, d_idx_mc, d_cnt_mc, 16380u, 4u, 16384u, kTopk, stream,
+            nullptr, 0u, 1u, 16u, nullptr, nullptr, 0u,
+            d_part_hist, d_state, d_cand_idx, d_cand_key, kDsaTopkMultiCtaCandCap, 1);
+        hipGraph_t graph = nullptr;
+        HIP_OK(hipStreamEndCapture(stream, &graph));
+        ctx.check(cap_err == hipSuccess && graph != nullptr, "Multi-CTA dsa_topk HIP Graph capture");
+        hipGraphExec_t exec = nullptr;
+        HIP_OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        HIP_OK(hipGraphLaunch(exec, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipGraphExecDestroy(exec));
+        HIP_OK(hipGraphDestroy(graph));
+    }
+
+    if (run_bench) {
+        std::printf("\n=== GPU[1] Microbench: dsa_topk (topk=2048) ===\n");
+        std::printf("| rows | L | 1-CTA (us) | Multi-CTA (us) | Speedup |\n");
+        std::printf("|---:|---:|---:|---:|---:|\n");
+        std::uint32_t rng = 0x55aa1234u;
+        std::vector<float> h_sc(static_cast<std::size_t>(4u) * kMaxL);
+        for (auto& v : h_sc) v = rand_f32(rng, -10.0f, 10.0f);
+        HIP_OK(hipMemcpyAsync(d_scores, h_sc.data(), h_sc.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+
+        for (const std::uint32_t rows : {1u, 4u}) {
+            for (const std::uint32_t L : {4096u, 16384u, 47000u}) {
+                const std::uint32_t base_pos = L - rows;
+                const double t_1cta = measure_us(stream, 10, 50, [&]() {
+                    return launch_dsa_topk(
+                        d_scores, d_idx_ref, d_cnt_ref, base_pos, rows, L, kTopk, stream,
+                        nullptr, 0u, 1u, 16u, nullptr, nullptr, 0u,
+                        d_part_hist, d_state, d_cand_idx, d_cand_key, kDsaTopkMultiCtaCandCap, 0);
+                });
+                const double t_mc = measure_us(stream, 10, 50, [&]() {
+                    return launch_dsa_topk(
+                        d_scores, d_idx_mc, d_cnt_mc, base_pos, rows, L, kTopk, stream,
+                        nullptr, 0u, 1u, 16u, nullptr, nullptr, 0u,
+                        d_part_hist, d_state, d_cand_idx, d_cand_key, kDsaTopkMultiCtaCandCap, 1);
+                });
+                const double sp = (t_mc > 0.0) ? (t_1cta / t_mc) : 0.0;
+                std::printf("| %u | %u | %.2f | %.2f | %.2fx |\n", rows, L, t_1cta, t_mc, sp);
+            }
+        }
+    }
+
+    (void)hipFree(d_scores);
+    (void)hipFree(d_idx_ref);
+    (void)hipFree(d_cnt_ref);
+    (void)hipFree(d_sc_ref);
+    (void)hipFree(d_idx_mc);
+    (void)hipFree(d_cnt_mc);
+    (void)hipFree(d_sc_mc);
+    (void)hipFree(d_part_hist);
+    (void)hipFree(d_state);
+    (void)hipFree(d_cand_idx);
+    (void)hipFree(d_cand_key);
+    return 0;
+}
+
+int test_and_bench_dcp_packed_merge(TestCtx& ctx, hipStream_t stream, bool run_bench) {
+    constexpr std::uint32_t kMaxRows = 512u;
+    constexpr std::uint32_t kTopk = 2048u;
+    constexpr std::uint32_t kPageSize = 16u;
+
+    float* d_r0_sc = nullptr;
+    std::int32_t* d_r0_pos = nullptr;
+    std::uint32_t* d_r0_cnt = nullptr;
+    float* d_r1_sc = nullptr;
+    std::int32_t* d_r1_pos = nullptr;
+    std::uint32_t* d_r1_cnt = nullptr;
+    void* d_stage_a = nullptr;
+    void* d_stage_b = nullptr;
+    std::int32_t* d_own_ref = nullptr;
+    std::uint32_t* d_cnt_ref = nullptr;
+    std::int32_t* d_own_pk = nullptr;
+    std::uint32_t* d_cnt_pk = nullptr;
+
+    const std::size_t entries = static_cast<std::size_t>(kMaxRows) * kTopk;
+    HIP_OK(hipMalloc(&d_r0_sc, entries * sizeof(float)));
+    HIP_OK(hipMalloc(&d_r0_pos, entries * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_r0_cnt, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_r1_sc, entries * sizeof(float)));
+    HIP_OK(hipMalloc(&d_r1_pos, entries * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_r1_cnt, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_stage_a, entries * 8u));
+    HIP_OK(hipMalloc(&d_stage_b, entries * 8u));
+    HIP_OK(hipMalloc(&d_own_ref, entries * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_cnt_ref, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_own_pk, entries * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_cnt_pk, kMaxRows * sizeof(std::uint32_t)));
+
+    // Exact FP16-representable scores + ties: packed (uint16+fp16) must be 100% IDENTICAL to unpacked (int32+fp32)!
+    std::uint32_t rng = 0x77773333u;
+    std::vector<float> h_r0_sc(entries), h_r1_sc(entries);
+    std::vector<std::int32_t> h_r0_pos(entries), h_r1_pos(entries);
+    std::vector<std::uint32_t> h_cnt(kMaxRows, kTopk);
+    for (std::uint32_t r = 0u; r < kMaxRows; ++r) {
+        for (std::uint32_t k = 0u; k < kTopk; ++k) {
+            const std::size_t idx = static_cast<std::size_t>(r) * kTopk + k;
+            // Distinct global positions across rank 0 (even pages) and rank 1 (odd pages), all < 65536
+            const std::uint32_t page_base = (k / kPageSize) * 2u;
+            const std::uint32_t off = k % kPageSize;
+            h_r0_pos[idx] = static_cast<std::int32_t>(page_base * kPageSize + off);
+            h_r1_pos[idx] = static_cast<std::int32_t>((page_base + 1u) * kPageSize + off);
+            // Round to exact FP16 so tie-breaking & ordering are tested without rounding noise
+            const __half h0 = __float2half(rand_f32(rng, -8.0f, 8.0f));
+            const __half h1 = __float2half(rand_f32(rng, -8.0f, 8.0f));
+            h_r0_sc[idx] = __half2float(h0);
+            h_r1_sc[idx] = __half2float(h1);
+        }
+    }
+    HIP_OK(hipMemcpyAsync(d_r0_sc, h_r0_sc.data(), entries * sizeof(float), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_r0_pos, h_r0_pos.data(), entries * sizeof(std::int32_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_r0_cnt, h_cnt.data(), kMaxRows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_r1_sc, h_r1_sc.data(), entries * sizeof(float), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_r1_pos, h_r1_pos.data(), entries * sizeof(std::int32_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_r1_cnt, h_cnt.data(), kMaxRows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
+
+    for (const std::uint32_t self_rank : {0u, 1u}) {
+        const std::uint32_t test_rows = 32u;
+        HIP_OK(launch_dcp_topk_merge_single_gpu_bench(
+            d_r0_sc, d_r0_pos, d_r0_cnt, d_r1_sc, d_r1_pos, d_r1_cnt,
+            d_stage_a, d_stage_b, d_own_ref, d_cnt_ref,
+            self_rank, test_rows, kTopk, kPageSize, /*packed_u16f16=*/false, stream));
+        HIP_OK(launch_dcp_topk_merge_single_gpu_bench(
+            d_r0_sc, d_r0_pos, d_r0_cnt, d_r1_sc, d_r1_pos, d_r1_cnt,
+            d_stage_a, d_stage_b, d_own_pk, d_cnt_pk,
+            self_rank, test_rows, kTopk, kPageSize, /*packed_u16f16=*/true, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+
+        std::vector<std::int32_t> orf(test_rows * kTopk), opk(test_rows * kTopk);
+        std::vector<std::uint32_t> crf(test_rows), cpk(test_rows);
+        HIP_OK(hipMemcpy(orf.data(), d_own_ref, orf.size() * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(opk.data(), d_own_pk, opk.size() * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(crf.data(), d_cnt_ref, crf.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(cpk.data(), d_cnt_pk, cpk.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost));
+
+        bool exact = true;
+        for (std::uint32_t r = 0u; r < test_rows; ++r) {
+            if (crf[r] != cpk[r]) {
+                exact = false;
+                break;
+            }
+            const std::uint32_t c = crf[r];
+            std::vector<std::int32_t> ar(orf.begin() + r * kTopk, orf.begin() + r * kTopk + c);
+            std::vector<std::int32_t> ap(opk.begin() + r * kTopk, opk.begin() + r * kTopk + c);
+            std::sort(ar.begin(), ar.end());
+            std::sort(ap.begin(), ap.end());
+            if (ar != ap) exact = false;
+        }
+        ctx.check(exact, "DCP Top-K packed (uint16+fp16) vs unpacked (int32+fp32) 100% exact parity rank=" +
+                             std::to_string(self_rank));
+    }
+
+    if (run_bench) {
+        std::printf("\n=== GPU[1] Microbench: dcp_topk_merge_p2p (topk=2048, TP=2) ===\n");
+        std::printf("| rows | Unpacked Bytes | Packed Bytes | Unpacked (us) | Packed (us) | Speedup |\n");
+        std::printf("|---:|---:|---:|---:|---:|---:|\n");
+        for (const std::uint32_t rows : {1u, 4u, 64u, 512u}) {
+            const std::size_t unpk_bytes = static_cast<std::size_t>(rows) * kTopk * 8u;
+            const std::size_t pk_bytes = static_cast<std::size_t>(rows) * kTopk * 4u;
+            const double t_unpk = measure_us(stream, 10, 50, [&]() {
+                return launch_dcp_topk_merge_single_gpu_bench(
+                    d_r0_sc, d_r0_pos, d_r0_cnt, d_r1_sc, d_r1_pos, d_r1_cnt,
+                    d_stage_a, d_stage_b, d_own_ref, d_cnt_ref,
+                    0u, rows, kTopk, kPageSize, false, stream);
+            });
+            const double t_pk = measure_us(stream, 10, 50, [&]() {
+                return launch_dcp_topk_merge_single_gpu_bench(
+                    d_r0_sc, d_r0_pos, d_r0_cnt, d_r1_sc, d_r1_pos, d_r1_cnt,
+                    d_stage_a, d_stage_b, d_own_pk, d_cnt_pk,
+                    0u, rows, kTopk, kPageSize, true, stream);
+            });
+            const double sp = (t_pk > 0.0) ? (t_unpk / t_pk) : 0.0;
+            std::printf("| %u | %zu | %zu | %.2f | %.2f | %.2fx |\n",
+                        rows, unpk_bytes, pk_bytes, t_unpk, t_pk, sp);
+        }
+    }
+
+    (void)hipFree(d_r0_sc);
+    (void)hipFree(d_r0_pos);
+    (void)hipFree(d_r0_cnt);
+    (void)hipFree(d_r1_sc);
+    (void)hipFree(d_r1_pos);
+    (void)hipFree(d_r1_cnt);
+    (void)hipFree(d_stage_a);
+    (void)hipFree(d_stage_b);
+    (void)hipFree(d_own_ref);
+    (void)hipFree(d_cnt_ref);
+    (void)hipFree(d_own_pk);
+    (void)hipFree(d_cnt_pk);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool run_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--bench") run_bench = true;
+    }
+
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
+        std::printf("test_mistral5_splitk_topk_gpu: skipped (no HIP device)\n");
+        return 0;
+    }
+    HIP_OK(hipSetDevice(0));
+    hipStream_t stream = nullptr;
+    HIP_OK(hipStreamCreate(&stream));
+
+    TestCtx ctx;
+    if (test_and_bench_splitk_mqa(ctx, stream, run_bench) != 0) return 1;
+    if (test_and_bench_multicta_topk(ctx, stream, run_bench) != 0) return 1;
+    if (test_and_bench_dcp_packed_merge(ctx, stream, run_bench) != 0) return 1;
+
+    HIP_OK(hipStreamDestroy(stream));
+    return ctx.finish("test_mistral5_splitk_topk_gpu");
+}

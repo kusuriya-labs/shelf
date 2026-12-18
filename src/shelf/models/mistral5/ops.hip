@@ -2,9 +2,13 @@
 
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
+#include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_half.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/kernels/optimized/linear/mxfp8.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <algorithm>
 #include <cmath>
@@ -374,6 +378,153 @@ __global__ void __launch_bounds__(256) mistral5_add_bf16_kernel(
     output[idx] = f32_to_bf16_dev(bf16_to_f32_dev(a[idx]) + bf16_to_f32_dev(b[idx]));
 }
 
+using short8_t = short __attribute__((ext_vector_type(8)));
+using float8_t = float __attribute__((ext_vector_type(8)));
+
+template <std::uint32_t kBM, std::uint32_t kBN, std::uint32_t kWM, std::uint32_t kWN, bool kOutF32>
+__global__ void __launch_bounds__(kWM * kWN * 32u) mistral5_bf16_wmma_tiled_kernel(
+    const bf16_t* __restrict__ weight,
+    const bf16_t* __restrict__ input,
+    void* __restrict__ output,
+    std::uint32_t rows,
+    std::uint32_t out_features,
+    std::uint32_t k) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr std::uint32_t kThreads = kWM * kWN * 32u;
+    constexpr std::uint32_t kMT = (kBM / kWM) / 16u;
+    constexpr std::uint32_t kNT = (kBN / kWN) / 16u;
+    constexpr std::uint32_t kLoadRows = kThreads / 4u;
+    constexpr std::uint32_t kAPasses = kBM / kLoadRows;
+    constexpr std::uint32_t kBPasses = kBN / kLoadRows;
+
+    __shared__ __align__(16) uint4 sA[kBM][4u];
+    __shared__ __align__(16) uint4 sB[kBN][4u];
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+    const std::uint32_t wm = wave / kWN;
+    const std::uint32_t wn = wave - wm * kWN;
+
+    const std::uint32_t n_base = blockIdx.x * kBN;
+    const std::uint32_t m_base = blockIdx.y * kBM;
+    if (n_base >= out_features || m_base >= rows) return;
+
+    const std::uint32_t load_r = tid >> 2u;
+    const std::uint32_t load_c = tid & 3u;
+    const std::uint32_t k_u4 = k >> 3u;
+
+    float8_t acc[kMT][kNT];
+    #pragma unroll
+    for (std::uint32_t mt = 0u; mt < kMT; ++mt) {
+        #pragma unroll
+        for (std::uint32_t nt = 0u; nt < kNT; ++nt) {
+            acc[mt][nt] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(input);
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(weight);
+    const std::uint32_t k_tiles = k >> 5u;
+
+    uint4 a_reg[kAPasses];
+    uint4 b_reg[kBPasses];
+
+    auto prefetch_tile = [&](std::uint32_t kt) {
+        const std::uint32_t kc = kt * 4u + load_c;
+        #pragma unroll
+        for (std::uint32_t p = 0u; p < kAPasses; ++p) {
+            const std::uint32_t gm = m_base + p * kLoadRows + load_r;
+            a_reg[p] = (gm < rows)
+                ? x_u4[static_cast<std::size_t>(gm) * k_u4 + kc]
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        #pragma unroll
+        for (std::uint32_t p = 0u; p < kBPasses; ++p) {
+            const std::uint32_t gn = n_base + p * kLoadRows + load_r;
+            b_reg[p] = (gn < out_features)
+                ? w_u4[static_cast<std::size_t>(gn) * k_u4 + kc]
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    auto store_tile = [&]() {
+        #pragma unroll
+        for (std::uint32_t p = 0u; p < kAPasses; ++p) {
+            const std::uint32_t r = p * kLoadRows + load_r;
+            sA[r][load_c ^ (r & 3u)] = a_reg[p];
+        }
+        #pragma unroll
+        for (std::uint32_t p = 0u; p < kBPasses; ++p) {
+            const std::uint32_t r = p * kLoadRows + load_r;
+            sB[r][load_c ^ (r & 3u)] = b_reg[p];
+        }
+    };
+
+    prefetch_tile(0u);
+    store_tile();
+    __syncthreads();
+
+    for (std::uint32_t kt = 0u; kt < k_tiles; ++kt) {
+        if (kt + 1u < k_tiles) {
+            prefetch_tile(kt + 1u);
+        }
+        #pragma unroll
+        for (std::uint32_t ks = 0u; ks < 2u; ++ks) {
+            const std::uint32_t c_idx = (ks * 2u + k_half) ^ (lane_lo & 3u);
+            short8_t af[kMT];
+            short8_t bf[kNT];
+            #pragma unroll
+            for (std::uint32_t mt = 0u; mt < kMT; ++mt) {
+                af[mt] = __builtin_bit_cast(short8_t, sA[wm * (kMT * 16u) + mt * 16u + lane_lo][c_idx]);
+            }
+            #pragma unroll
+            for (std::uint32_t nt = 0u; nt < kNT; ++nt) {
+                bf[nt] = __builtin_bit_cast(short8_t, sB[wn * (kNT * 16u) + nt * 16u + lane_lo][c_idx]);
+            }
+            #pragma unroll
+            for (std::uint32_t mt = 0u; mt < kMT; ++mt) {
+                #pragma unroll
+                for (std::uint32_t nt = 0u; nt < kNT; ++nt) {
+                    acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                        af[mt], bf[nt], acc[mt][nt]);
+                }
+            }
+        }
+        if (kt + 1u < k_tiles) {
+            __syncthreads();
+            store_tile();
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (std::uint32_t mt = 0u; mt < kMT; ++mt) {
+        const std::uint32_t m_tile_base = m_base + wm * (kMT * 16u) + mt * 16u + 8u * k_half;
+        #pragma unroll
+        for (std::uint32_t nt = 0u; nt < kNT; ++nt) {
+            const std::uint32_t gn = n_base + wn * (kNT * 16u) + nt * 16u + lane_lo;
+            if (gn >= out_features) continue;
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                const std::uint32_t gm = m_tile_base + e;
+                if (gm >= rows) continue;
+                const std::size_t out_idx = static_cast<std::size_t>(gm) * out_features + gn;
+                if constexpr (kOutF32) {
+                    static_cast<float*>(output)[out_idx] = acc[mt][nt][e];
+                } else {
+                    static_cast<bf16_t*>(output)[out_idx] = f32_to_bf16_dev(acc[mt][nt][e]);
+                }
+            }
+        }
+    }
+#else
+    (void)weight; (void)input; (void)output; (void)rows; (void)out_features; (void)k;
+#endif
+}
+
 __global__ void __launch_bounds__(256) mistral5_bf16_linear_generic_kernel(
     const bf16_t* __restrict__ weight,
     const bf16_t* __restrict__ input,
@@ -454,6 +605,540 @@ __global__ void __launch_bounds__(256) mistral5_argmax_f32_kernel(
         if (lane == 0u) {
             out_vals[row] = best_v;
             out_ids[row] = best_i;
+        }
+    }
+}
+
+__device__ __forceinline__ float fp16_bits_to_f32_ops(std::uint16_t bits) {
+    fp16_t h{};
+    *reinterpret_cast<std::uint16_t*>(&h) = bits;
+    return static_cast<float>(h.value);
+}
+
+__device__ __forceinline__ float wave32_max_ops(float x) {
+    x = fmaxf(x, __shfl_xor(x, 16, 32));
+    x = fmaxf(x, __shfl_xor(x, 8, 32));
+    x = fmaxf(x, __shfl_xor(x, 4, 32));
+    x = fmaxf(x, __shfl_xor(x, 2, 32));
+    x = fmaxf(x, __shfl_xor(x, 1, 32));
+    return x;
+}
+
+__device__ __forceinline__ std::int32_t ops_sudot4(
+    std::int32_t a, std::int32_t b, std::int32_t c) {
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#else
+    (void)a;
+    (void)b;
+    return c;
+#endif
+}
+
+struct Exl3GroupDesc {
+    const std::uint32_t* trellis[4];
+    const std::uint16_t* suh[4];
+    const std::uint16_t* svh[4];
+    bf16_t* out[4];
+    std::uint32_t nb_end[4];
+    std::uint32_t n_cols[4];
+    std::uint32_t rate_x2[4];
+    std::uint32_t num_items;
+};
+
+template <std::uint32_t kRows, bool kFastRate12, bool kApplySqRelu>
+__global__ void __launch_bounds__(256) mistral5_exl3_nmajor_fused_decode_kernel(
+    Exl3GroupDesc desc,
+    const bf16_t* __restrict__ input,
+    std::uint32_t k,
+    float clamp_scale,
+    float inv_clamp_scale) {
+    constexpr float kInvSqrt128 = 0.08838834764831844055f;
+    extern __shared__ __align__(16) std::uint8_t smem[];
+    const std::uint32_t groups = k >> 7u;
+    std::int8_t* s_codes = reinterpret_cast<std::int8_t*>(smem);
+    float* s_scales = reinterpret_cast<float*>(smem + static_cast<std::size_t>(kRows) * k);
+    float* s_y = s_scales + static_cast<std::size_t>(kRows) * groups;
+
+    const std::uint32_t g_nb = blockIdx.x;
+    std::uint32_t item = 0u;
+    while (item + 1u < desc.num_items && g_nb >= desc.nb_end[item]) ++item;
+    const std::uint32_t nb_base = item == 0u ? 0u : desc.nb_end[item - 1u];
+    const std::uint32_t nb = g_nb - nb_base;
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t col = lane & 15u;
+    const std::uint32_t half = lane >> 4u;
+
+    const std::uint16_t* suh = desc.suh[item];
+    const std::uint16_t* svh = desc.svh[item];
+    const std::uint32_t* trellis = desc.trellis[item];
+    bf16_t* out_base = desc.out[item];
+    const std::uint32_t out_cols = desc.n_cols[item];
+
+    #pragma unroll
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        const bf16_t* x_row = input + static_cast<std::size_t>(r) * k;
+        std::int8_t* c_dst = s_codes + static_cast<std::size_t>(r) * k;
+        float* s_dst = s_scales + static_cast<std::size_t>(r) * groups;
+        for (std::uint32_t g = wave; g < groups; g += 8u) {
+            const std::uint32_t c = g * 128u + lane * 4u;
+            const uint2 raw = *reinterpret_cast<const uint2*>(x_row + c);
+            const uint2 hs = *reinterpret_cast<const uint2*>(suh + c);
+            float v0 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(raw.x & 0xffffu)}) *
+                       fp16_bits_to_f32_ops(static_cast<std::uint16_t>(hs.x & 0xffffu));
+            float v1 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(raw.x >> 16u)}) *
+                       fp16_bits_to_f32_ops(static_cast<std::uint16_t>(hs.x >> 16u));
+            float v2 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(raw.y & 0xffffu)}) *
+                       fp16_bits_to_f32_ops(static_cast<std::uint16_t>(hs.y & 0xffffu));
+            float v3 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(raw.y >> 16u)}) *
+                       fp16_bits_to_f32_ops(static_cast<std::uint16_t>(hs.y >> 16u));
+            ::shelf::kernel::exl3_detail::fwht128(v0, v1, v2, v3, lane);
+            v0 *= kInvSqrt128;
+            v1 *= kInvSqrt128;
+            v2 *= kInvSqrt128;
+            v3 *= kInvSqrt128;
+            float peak = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            peak = wave32_max_ops(peak);
+            const float sc = peak / 127.0f;
+            std::uint32_t packed = 0u;
+            if (sc > 0.0f) {
+                const std::int8_t q0 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v0 / sc), -128.0f), 127.0f)));
+                const std::int8_t q1 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v1 / sc), -128.0f), 127.0f)));
+                const std::int8_t q2 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v2 / sc), -128.0f), 127.0f)));
+                const std::int8_t q3 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v3 / sc), -128.0f), 127.0f)));
+                packed = (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q0))) |
+                         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q1)) << 8u) |
+                         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q2)) << 16u) |
+                         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q3)) << 24u);
+            }
+            *reinterpret_cast<std::uint32_t*>(c_dst + c) = packed;
+            if (lane == 0u) s_dst[g] = sc;
+        }
+    }
+    __syncthreads();
+
+    const std::uint32_t nt = nb * 8u + wave;
+    float accf[kRows];
+    #pragma unroll
+    for (std::uint32_t r = 0u; r < kRows; ++r) accf[r] = 0.0f;
+
+    if constexpr (kFastRate12) {
+        using namespace ::shelf::kernel::exl3_detail::mul24;
+        constexpr std::uint32_t kWords = 48u;
+        constexpr std::uint32_t kGroupWords = 384u;
+        const std::uint32_t* wp =
+            trellis + static_cast<std::size_t>(nt) * (k >> 4u) * kWords + lane;
+        for (std::uint32_t g = 0u; g < groups; ++g) {
+            std::uint32_t cf[12];
+            #pragma unroll
+            for (std::uint32_t wi = 0u; wi < 12u; ++wi) {
+                cf[wi] = wp[wi * 32u];
+            }
+            wp += kGroupWords;
+
+            std::int32_t acc[kRows];
+            #pragma unroll
+            for (std::uint32_t r = 0u; r < kRows; ++r) acc[r] = 0;
+
+            auto dot_tile = [&](std::uint32_t s, fast_i32x2_t b) {
+                const std::uint32_t x_off = g * 128u + s * 16u + half * 8u;
+                #pragma unroll
+                for (std::uint32_t r = 0u; r < kRows; ++r) {
+                    const std::int8_t* xp = s_codes + static_cast<std::size_t>(r) * k + x_off;
+                    const std::int32_t x0 = *reinterpret_cast<const std::int32_t*>(xp);
+                    const std::int32_t x1 = *reinterpret_cast<const std::int32_t*>(xp + 4u);
+                    acc[r] = ops_sudot4(x0, b[0], acc[r]);
+                    acc[r] = ops_sudot4(x1, b[1], acc[r]);
+                }
+            };
+
+            dot_tile(0u, fast_decode_tile_rate12<false, true>(cf[0], cf[1], lane));
+            dot_tile(1u, fast_decode_tile_rate12<true, true>(cf[1], cf[2], lane));
+            dot_tile(2u, fast_decode_tile_rate12<false, true>(cf[3], cf[4], lane));
+            dot_tile(3u, fast_decode_tile_rate12<true, true>(cf[4], cf[5], lane));
+            dot_tile(4u, fast_decode_tile_rate12<false, true>(cf[6], cf[7], lane));
+            dot_tile(5u, fast_decode_tile_rate12<true, true>(cf[7], cf[8], lane));
+            dot_tile(6u, fast_decode_tile_rate12<false, true>(cf[9], cf[10], lane));
+            dot_tile(7u, fast_decode_tile_rate12<true, true>(cf[10], cf[11], lane));
+
+            #pragma unroll
+            for (std::uint32_t r = 0u; r < kRows; ++r) {
+                accf[r] += static_cast<float>(acc[r]) * s_scales[static_cast<std::size_t>(r) * groups + g];
+            }
+        }
+    } else {
+        using namespace ::shelf::kernel::exl3_detail::mul24;
+        const std::uint32_t rate_x2 = desc.rate_x2[item];
+        const std::uint32_t kWords = 4u * rate_x2;
+        const std::uint32_t kBits = 128u * rate_x2;
+        const std::uint32_t base_bit = (lane * 4u * rate_x2 + (rate_x2 >> 1u) + kBits - 16u) % kBits;
+        const std::uint32_t off = base_bit & 31u;
+        const std::uint32_t i0 = base_bit >> 5u;
+        const std::uint32_t i1 = (i0 + 1u) % kWords;
+        const std::uint32_t i2 = (i0 + 2u) % kWords;
+        const std::uint32_t* tile_base = trellis + static_cast<std::size_t>(nt) * (k >> 4u) * kWords;
+
+        for (std::uint32_t g = 0u; g < groups; ++g) {
+            std::int32_t acc[kRows];
+            #pragma unroll
+            for (std::uint32_t r = 0u; r < kRows; ++r) acc[r] = 0;
+            for (std::uint32_t s = 0u; s < 8u; ++s) {
+                const std::uint32_t* tile = tile_base + static_cast<std::size_t>(g * 8u + s) * kWords;
+                const std::uint32_t w0 = tile[i0];
+                const std::uint32_t w1 = tile[i1];
+                const std::uint32_t w2 = load_w2_dynamic(tile, i2, off, rate_x2);
+                const std::uint64_t u01 = prepare_dynamic_u01(w0, w1, w2, off);
+                std::uint32_t p0 = 0u;
+                std::uint32_t p1 = 0u;
+                #pragma unroll
+                for (std::uint32_t i = 0u; i < 4u; ++i) {
+                    const std::uint32_t st = trellis_state_dynamic64(u01, w2, off, rate_x2, i);
+                    const std::uint32_t b3 = __builtin_amdgcn_udot4(__umul24(st, 0xDCD12Du), 0x01010101u, 3u, false);
+                    p0 |= (b3 >> 2u) << (i * 8u);
+                }
+                #pragma unroll
+                for (std::uint32_t i = 0u; i < 4u; ++i) {
+                    const std::uint32_t st = trellis_state_dynamic64(u01, w2, off, rate_x2, i + 4u);
+                    const std::uint32_t b3 = __builtin_amdgcn_udot4(__umul24(st, 0xDCD12Du), 0x01010101u, 3u, false);
+                    p1 |= (b3 >> 2u) << (i * 8u);
+                }
+                const std::int32_t b0 = static_cast<std::int32_t>(p0 ^ 0x80808080u);
+                const std::int32_t b1 = static_cast<std::int32_t>(p1 ^ 0x80808080u);
+                const std::uint32_t x_off = g * 128u + s * 16u + half * 8u;
+                #pragma unroll
+                for (std::uint32_t r = 0u; r < kRows; ++r) {
+                    const std::int8_t* xp = s_codes + static_cast<std::size_t>(r) * k + x_off;
+                    const std::int32_t x0 = *reinterpret_cast<const std::int32_t*>(xp);
+                    const std::int32_t x1 = *reinterpret_cast<const std::int32_t*>(xp + 4u);
+                    acc[r] = ops_sudot4(x0, b0, acc[r]);
+                    acc[r] = ops_sudot4(x1, b1, acc[r]);
+                }
+            }
+            #pragma unroll
+            for (std::uint32_t r = 0u; r < kRows; ++r) {
+                accf[r] += static_cast<float>(acc[r]) * s_scales[static_cast<std::size_t>(r) * groups + g];
+            }
+        }
+    }
+
+    #pragma unroll
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        accf[r] += __shfl_xor(accf[r], 16, 32);
+        if (half == 0u) {
+            s_y[r * 128u + wave * 16u + col] = accf[r] * ::shelf::quantization::exl3::kExl3Int8GridStep;
+        }
+    }
+    __syncthreads();
+
+    if (wave < kRows) {
+        const std::uint32_t r = wave;
+        const std::uint32_t d = lane * 4u;
+        const std::uint32_t n_off = nb * 128u + d;
+        float v0 = s_y[r * 128u + d + 0u];
+        float v1 = s_y[r * 128u + d + 1u];
+        float v2 = s_y[r * 128u + d + 2u];
+        float v3 = s_y[r * 128u + d + 3u];
+        ::shelf::kernel::exl3_detail::fwht128(v0, v1, v2, v3, lane);
+        const uint2 sv = *reinterpret_cast<const uint2*>(svh + n_off);
+        auto ep = [&](float v, std::uint16_t sv_bits) -> bf16_t {
+            const bf16_t bf = f32_to_bf16_dev(v * kInvSqrt128 * fp16_bits_to_f32_ops(sv_bits));
+            if constexpr (!kApplySqRelu) {
+                return bf;
+            } else {
+                const float x = bf16_to_f32_dev(bf);
+                if (!(x > 0.0f)) return bf16_t{0u};
+                const float c = clamp_scale * tanhf(x * inv_clamp_scale);
+                return f32_to_bf16_dev(c * c);
+            }
+        };
+        bf16_t* dst = out_base + static_cast<std::size_t>(r) * out_cols + n_off;
+        dst[0] = ep(v0, static_cast<std::uint16_t>(sv.x & 0xffffu));
+        dst[1] = ep(v1, static_cast<std::uint16_t>(sv.x >> 16u));
+        dst[2] = ep(v2, static_cast<std::uint16_t>(sv.y & 0xffffu));
+        dst[3] = ep(v3, static_cast<std::uint16_t>(sv.y >> 16u));
+    }
+}
+
+template <std::uint32_t kRows>
+__global__ void __launch_bounds__(256) mistral5_bf16_dual_small_linear_kernel(
+    const bf16_t* __restrict__ w0,
+    std::uint32_t n0,
+    bf16_t* __restrict__ out0,
+    const bf16_t* __restrict__ w1,
+    std::uint32_t n1,
+    bf16_t* __restrict__ out1,
+    const bf16_t* __restrict__ input,
+    std::uint32_t in_features) {
+    const std::uint32_t wave = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t g_col = blockIdx.x * 8u + wave;
+    if (g_col >= n0 + n1) return;
+    const bool is_second = g_col >= n0;
+    const std::uint32_t col = is_second ? (g_col - n0) : g_col;
+    const bf16_t* w_row = (is_second ? w1 : w0) + static_cast<std::size_t>(col) * in_features;
+    bf16_t* out_base = is_second ? out1 : out0;
+    const std::uint32_t out_stride = is_second ? n1 : n0;
+
+    float acc[kRows];
+    #pragma unroll
+    for (std::uint32_t r = 0u; r < kRows; ++r) acc[r] = 0.0f;
+
+    const std::uint32_t vec_end = in_features & ~7u;
+    for (std::uint32_t k = lane * 8u; k < vec_end; k += 256u) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
+        const float wf[8] = {
+            bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wv.x & 0xffffu)}),
+            bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wv.x >> 16u)}),
+            bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wv.y & 0xffffu)}),
+            bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wv.y >> 16u)}),
+            bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wv.z & 0xffffu)}),
+            bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wv.z >> 16u)}),
+            bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wv.w & 0xffffu)}),
+            bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wv.w >> 16u)}),
+        };
+        #pragma unroll
+        for (std::uint32_t r = 0u; r < kRows; ++r) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(
+                input + static_cast<std::size_t>(r) * in_features + k);
+            acc[r] = fmaf(wf[0], bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(xv.x & 0xffffu)}), acc[r]);
+            acc[r] = fmaf(wf[1], bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(xv.x >> 16u)}), acc[r]);
+            acc[r] = fmaf(wf[2], bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(xv.y & 0xffffu)}), acc[r]);
+            acc[r] = fmaf(wf[3], bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(xv.y >> 16u)}), acc[r]);
+            acc[r] = fmaf(wf[4], bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(xv.z & 0xffffu)}), acc[r]);
+            acc[r] = fmaf(wf[5], bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(xv.z >> 16u)}), acc[r]);
+            acc[r] = fmaf(wf[6], bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(xv.w & 0xffffu)}), acc[r]);
+            acc[r] = fmaf(wf[7], bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(xv.w >> 16u)}), acc[r]);
+        }
+    }
+    for (std::uint32_t k = vec_end + lane; k < in_features; k += 32u) {
+        const float wf = bf16_to_f32_dev(w_row[k]);
+        #pragma unroll
+        for (std::uint32_t r = 0u; r < kRows; ++r) {
+            acc[r] = fmaf(wf, bf16_to_f32_dev(input[static_cast<std::size_t>(r) * in_features + k]), acc[r]);
+        }
+    }
+    #pragma unroll
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        const float sum = wave32_sum(acc[r]);
+        if (lane == 0u) {
+            out_base[static_cast<std::size_t>(r) * out_stride + col] = f32_to_bf16_dev(sum);
+        }
+    }
+}
+
+__device__ __forceinline__ bool ops_top2_better(
+    float va, std::int32_t ia, float vb, std::int32_t ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+__device__ __forceinline__ void ops_top2_insert(
+    float val, std::int32_t id,
+    float& v0, std::int32_t& i0,
+    float& v1, std::int32_t& i1) {
+    if (id < 0) return;
+    if (i0 < 0 || ops_top2_better(val, id, v0, i0)) {
+        if (id != i0) {
+            v1 = v0;
+            i1 = i0;
+        }
+        v0 = val;
+        i0 = id;
+    } else if (id != i0 && (i1 < 0 || ops_top2_better(val, id, v1, i1))) {
+        v1 = val;
+        i1 = id;
+    }
+}
+
+constexpr std::uint32_t kLmHeadPersistBlocks = 256u;
+
+template <std::uint32_t kRows, bool kInt8W32>
+__global__ void __launch_bounds__(256) mistral5_lm_head_fused_top2_stage1_kernel(
+    const bf16_t* __restrict__ hidden,
+    const std::uint8_t* __restrict__ w_codes,
+    const fp16_t* __restrict__ w_scales,
+    const bf16_t* __restrict__ w_bf16,
+    float* __restrict__ partial_vals,
+    std::int32_t* __restrict__ partial_ids,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset,
+    std::uint32_t k) {
+    extern __shared__ __align__(16) bf16_t s_hidden[];
+    __shared__ float s_v0[kRows][8];
+    __shared__ std::int32_t s_i0[kRows][8];
+    __shared__ float s_v1[kRows][8];
+    __shared__ std::int32_t s_i1[kRows][8];
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+
+    const std::uint32_t h_u4 = (kRows * k) >> 3u;
+    for (std::uint32_t i = tid; i < h_u4; i += 256u) {
+        reinterpret_cast<uint4*>(s_hidden)[i] = reinterpret_cast<const uint4*>(hidden)[i];
+    }
+    __syncthreads();
+
+    float v0[kRows];
+    std::int32_t i0[kRows];
+    float v1[kRows];
+    std::int32_t i1[kRows];
+    #pragma unroll
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        v0[r] = -3.402823466e+38f;
+        i0[r] = -1;
+        v1[r] = -3.402823466e+38f;
+        i1[r] = -1;
+    }
+
+    const std::uint32_t stride_v = gridDim.x * 8u;
+    const std::uint32_t k_blocks = k >> 5u;
+    for (std::uint32_t v = blockIdx.x * 8u + wave; v < local_vocab; v += stride_v) {
+        float acc[kRows];
+        #pragma unroll
+        for (std::uint32_t r = 0u; r < kRows; ++r) acc[r] = 0.0f;
+
+        if constexpr (kInt8W32) {
+            const std::uint32_t* crow =
+                reinterpret_cast<const std::uint32_t*>(w_codes + static_cast<std::size_t>(v) * k);
+            const fp16_t* srow = w_scales + static_cast<std::size_t>(v) * k_blocks;
+            for (std::uint32_t base = 0u; base < k; base += 128u) {
+                const std::uint32_t off = base + lane * 4u;
+                const std::uint32_t packed = __builtin_nontemporal_load(crow + (off >> 2u));
+                const float sc = static_cast<float>(srow[off >> 5u].value);
+                const float w0 = static_cast<float>(static_cast<std::int8_t>(packed & 0xffu)) * sc;
+                const float w1 = static_cast<float>(static_cast<std::int8_t>((packed >> 8u) & 0xffu)) * sc;
+                const float w2 = static_cast<float>(static_cast<std::int8_t>((packed >> 16u) & 0xffu)) * sc;
+                const float w3 = static_cast<float>(static_cast<std::int8_t>((packed >> 24u) & 0xffu)) * sc;
+                #pragma unroll
+                for (std::uint32_t r = 0u; r < kRows; ++r) {
+                    const uint2 hv = *reinterpret_cast<const uint2*>(
+                        s_hidden + static_cast<std::size_t>(r) * k + off);
+                    acc[r] = fmaf(w0, bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(hv.x & 0xffffu)}), acc[r]);
+                    acc[r] = fmaf(w1, bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(hv.x >> 16u)}), acc[r]);
+                    acc[r] = fmaf(w2, bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(hv.y & 0xffffu)}), acc[r]);
+                    acc[r] = fmaf(w3, bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(hv.y >> 16u)}), acc[r]);
+                }
+            }
+        } else {
+            const std::uint32_t* wrow =
+                reinterpret_cast<const std::uint32_t*>(w_bf16 + static_cast<std::size_t>(v) * k);
+            for (std::uint32_t base = 0u; base < k; base += 128u) {
+                const std::uint32_t off = base + lane * 4u;
+                const std::uint32_t wx = __builtin_nontemporal_load(wrow + (off >> 1u) + 0u);
+                const std::uint32_t wy = __builtin_nontemporal_load(wrow + (off >> 1u) + 1u);
+                const float w0 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wx & 0xffffu)});
+                const float w1 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wx >> 16u)});
+                const float w2 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wy & 0xffffu)});
+                const float w3 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(wy >> 16u)});
+                #pragma unroll
+                for (std::uint32_t r = 0u; r < kRows; ++r) {
+                    const uint2 hv = *reinterpret_cast<const uint2*>(
+                        s_hidden + static_cast<std::size_t>(r) * k + off);
+                    acc[r] = fmaf(w0, bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(hv.x & 0xffffu)}), acc[r]);
+                    acc[r] = fmaf(w1, bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(hv.x >> 16u)}), acc[r]);
+                    acc[r] = fmaf(w2, bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(hv.y & 0xffffu)}), acc[r]);
+                    acc[r] = fmaf(w3, bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(hv.y >> 16u)}), acc[r]);
+                }
+            }
+        }
+
+        const std::int32_t gid = static_cast<std::int32_t>(vocab_offset + v);
+        #pragma unroll
+        for (std::uint32_t r = 0u; r < kRows; ++r) {
+            const float sum = wave32_sum(acc[r]);
+            if (lane == 0u) {
+                ops_top2_insert(sum, gid, v0[r], i0[r], v1[r], i1[r]);
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        #pragma unroll
+        for (std::uint32_t r = 0u; r < kRows; ++r) {
+            s_v0[r][wave] = v0[r];
+            s_i0[r][wave] = i0[r];
+            s_v1[r][wave] = v1[r];
+            s_i1[r][wave] = i1[r];
+        }
+    }
+    __syncthreads();
+
+    if (tid < kRows) {
+        const std::uint32_t r = tid;
+        float bv0 = -3.402823466e+38f;
+        std::int32_t bi0 = -1;
+        float bv1 = -3.402823466e+38f;
+        std::int32_t bi1 = -1;
+        #pragma unroll
+        for (std::uint32_t w = 0u; w < 8u; ++w) {
+            ops_top2_insert(s_v0[r][w], s_i0[r][w], bv0, bi0, bv1, bi1);
+            ops_top2_insert(s_v1[r][w], s_i1[r][w], bv0, bi0, bv1, bi1);
+        }
+        const std::size_t idx = (static_cast<std::size_t>(r) * gridDim.x + blockIdx.x) * 2u;
+        partial_vals[idx + 0u] = bv0;
+        partial_vals[idx + 1u] = bv1;
+        partial_ids[idx + 0u] = bi0;
+        partial_ids[idx + 1u] = bi1;
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_lm_head_fused_top2_stage2_kernel(
+    const float* __restrict__ partial_vals,
+    const std::int32_t* __restrict__ partial_ids,
+    float* __restrict__ out_vals,
+    std::int32_t* __restrict__ out_ids,
+    std::uint32_t num_blocks,
+    std::uint32_t top2_mode) {
+    __shared__ float s_v0[256];
+    __shared__ std::int32_t s_i0[256];
+    __shared__ float s_v1[256];
+    __shared__ std::int32_t s_i1[256];
+
+    const std::uint32_t row = blockIdx.x;
+    const std::uint32_t tid = threadIdx.x;
+    const std::size_t base = static_cast<std::size_t>(row) * num_blocks * 2u;
+
+    if (tid < num_blocks) {
+        s_v0[tid] = partial_vals[base + tid * 2u + 0u];
+        s_i0[tid] = partial_ids[base + tid * 2u + 0u];
+        s_v1[tid] = partial_vals[base + tid * 2u + 1u];
+        s_i1[tid] = partial_ids[base + tid * 2u + 1u];
+    } else {
+        s_v0[tid] = -3.402823466e+38f;
+        s_i0[tid] = -1;
+        s_v1[tid] = -3.402823466e+38f;
+        s_i1[tid] = -1;
+    }
+    __syncthreads();
+
+    for (std::uint32_t stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float bv0 = s_v0[tid];
+            std::int32_t bi0 = s_i0[tid];
+            float bv1 = s_v1[tid];
+            std::int32_t bi1 = s_i1[tid];
+            ops_top2_insert(s_v0[tid + stride], s_i0[tid + stride], bv0, bi0, bv1, bi1);
+            ops_top2_insert(s_v1[tid + stride], s_i1[tid + stride], bv0, bi0, bv1, bi1);
+            s_v0[tid] = bv0;
+            s_i0[tid] = bi0;
+            s_v1[tid] = bv1;
+            s_i1[tid] = bi1;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        if (top2_mode != 0u) {
+            out_vals[static_cast<std::size_t>(row) * 2u + 0u] = s_v0[0];
+            out_vals[static_cast<std::size_t>(row) * 2u + 1u] = s_v1[0];
+            out_ids[static_cast<std::size_t>(row) * 2u + 0u] = s_i0[0];
+            out_ids[static_cast<std::size_t>(row) * 2u + 1u] = s_i1[0];
+        } else {
+            out_vals[row] = s_v0[0];
+            out_ids[row] = s_i0[0];
         }
     }
 }
@@ -658,6 +1343,45 @@ hipError_t launch_bf16_linear(
     const bool aligned16 =
         (reinterpret_cast<std::uintptr_t>(weight) % 16u == 0u) &&
         (reinterpret_cast<std::uintptr_t>(input) % 16u == 0u);
+    if (aligned16 && (in_features % 32u == 0u) && rows >= 32u) {
+        if (rows >= 128u && out_features >= 128u) {
+            const dim3 grid((out_features + 127u) / 128u, (rows + 127u) / 128u, 1u);
+            if (output_f32) {
+                hipLaunchKernelGGL(
+                    (mistral5_bf16_wmma_tiled_kernel<128u, 128u, 4u, 2u, true>),
+                    grid, dim3(256u), 0u, stream, weight, input, output, rows, out_features, in_features);
+            } else {
+                hipLaunchKernelGGL(
+                    (mistral5_bf16_wmma_tiled_kernel<128u, 128u, 4u, 2u, false>),
+                    grid, dim3(256u), 0u, stream, weight, input, output, rows, out_features, in_features);
+            }
+            return hipGetLastError();
+        }
+        if (out_features >= 128u) {
+            const dim3 grid((out_features + 127u) / 128u, (rows + 63u) / 64u, 1u);
+            if (output_f32) {
+                hipLaunchKernelGGL(
+                    (mistral5_bf16_wmma_tiled_kernel<64u, 128u, 2u, 4u, true>),
+                    grid, dim3(256u), 0u, stream, weight, input, output, rows, out_features, in_features);
+            } else {
+                hipLaunchKernelGGL(
+                    (mistral5_bf16_wmma_tiled_kernel<64u, 128u, 2u, 4u, false>),
+                    grid, dim3(256u), 0u, stream, weight, input, output, rows, out_features, in_features);
+            }
+            return hipGetLastError();
+        }
+        const dim3 grid((out_features + 63u) / 64u, (rows + 63u) / 64u, 1u);
+        if (output_f32) {
+            hipLaunchKernelGGL(
+                (mistral5_bf16_wmma_tiled_kernel<64u, 64u, 2u, 2u, true>),
+                grid, dim3(128u), 0u, stream, weight, input, output, rows, out_features, in_features);
+        } else {
+            hipLaunchKernelGGL(
+                (mistral5_bf16_wmma_tiled_kernel<64u, 64u, 2u, 2u, false>),
+                grid, dim3(128u), 0u, stream, weight, input, output, rows, out_features, in_features);
+        }
+        return hipGetLastError();
+    }
     if (aligned16 && (in_features % 16u == 0u) && (out_features >= 16u)) {
         kernel::Bf16GemmConfig cfg{};
         if (rows <= kernel::kBf16GemmExactRowsKernelMax && (in_features % 8u == 0u)) {
@@ -745,6 +1469,40 @@ hipError_t launch_linear_matrix(
             return hipErrorInvalidValue;
         }
         const std::uint32_t scale_stride_bytes = (k / 128u) * sizeof(float);
+        const std::uint32_t ctl_words = (n / 128u) * 3u;
+        const bool gemmd_rate_ok = mat.exl3_row_blocks != nullptr ||
+            (mat.exl3_half ? (mat.exl3_ka >= 2u && mat.exl3_ka <= 4u)
+                           : (mat.exl3_ka == 4u || mat.exl3_ka == 5u || mat.exl3_ka == 6u));
+        const bool use_prefill_gemmd =
+            !output_f32 && !batched_target && rows >= 32u && gemmd_rate_ok &&
+            ws.exl3_dense != nullptr && ws.exl3_ctl != nullptr &&
+            ws.exl3_dense_bytes >= static_cast<std::size_t>(n) * k &&
+            ws.exl3_ctl_words >= ctl_words &&
+            ((reinterpret_cast<std::uintptr_t>(input) & 7u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(ws.exl3_act_codes) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(ws.exl3_dense) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(mat.exl3_svh) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(mat.exl3_trellis) & 3u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(output) & 3u) == 0u);
+        if (use_prefill_gemmd) {
+            hipError_t err = hipMemsetAsync(
+                ws.exl3_ctl, 0, static_cast<std::size_t>(ctl_words) * sizeof(std::uint32_t), stream);
+            if (err != hipSuccess) return err;
+            err = kernel::launch_exl3_mul24_rotate_quantize(
+                input, mat.cols, mat.exl3_suh,
+                ws.exl3_act_codes, ws.exl3_act_scales,
+                rows, k, k, scale_stride_bytes, stream);
+            if (err != hipSuccess) return err;
+            return kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
+                ws.exl3_act_codes, ws.exl3_act_scales, k, scale_stride_bytes,
+                mat.exl3_trellis,
+                mat.exl3_row_blocks != nullptr ? 0u : mat.exl3_ka,
+                ws.exl3_dense, ws.exl3_ctl, mat.exl3_svh,
+                output, mat.rows, rows, n, k, stream, false,
+                mat.exl3_row_blocks != nullptr ? false : mat.exl3_half,
+                mat.exl3_row_blocks, nullptr);
+        }
+
         hipError_t err = kernel::launch_exl3_mul24_rotate_quantize(
             input, mat.cols, mat.exl3_suh,
             ws.exl3_act_codes, ws.exl3_act_scales,
@@ -797,6 +1555,186 @@ hipError_t launch_argmax_f32(
     hipLaunchKernelGGL(
         mistral5_argmax_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
         logits, out_vals, out_ids, local_vocab, vocab_offset);
+    return hipGetLastError();
+}
+
+hipError_t launch_exl3_fused_decode_group(
+    const Exl3FusedGroupItem* items,
+    std::uint32_t num_items,
+    const bf16_t* input,
+    std::uint32_t rows,
+    bool apply_clamped_sqrelu,
+    float clamp_scale,
+    hipStream_t stream) {
+    if (rows == 0u || num_items == 0u) return hipSuccess;
+    if (rows > 4u || num_items > 4u || items == nullptr || input == nullptr ||
+        (reinterpret_cast<std::uintptr_t>(input) & 7u) != 0u) {
+        return hipErrorNotSupported;
+    }
+    Exl3GroupDesc desc{};
+    desc.num_items = num_items;
+    std::uint32_t k = 0u;
+    std::uint32_t total_nb = 0u;
+    bool all_rate12 = true;
+    for (std::uint32_t i = 0u; i < num_items; ++i) {
+        const DeviceMatrix* m = items[i].mat;
+        if (m == nullptr || items[i].out == nullptr ||
+            m->format != MatrixStorageFormat::Exl3Int8 ||
+            m->exl3_row_blocks != nullptr ||
+            m->exl3_padded_cols != m->cols || m->exl3_padded_rows != m->rows ||
+            (m->cols % 128u) != 0u || (m->rows % 128u) != 0u ||
+            m->cols > 8192u ||
+            (reinterpret_cast<std::uintptr_t>(m->exl3_suh) & 7u) != 0u ||
+            (reinterpret_cast<std::uintptr_t>(m->exl3_svh) & 7u) != 0u ||
+            (reinterpret_cast<std::uintptr_t>(m->exl3_trellis) & 3u) != 0u) {
+            return hipErrorNotSupported;
+        }
+        if (i == 0u) {
+            k = m->cols;
+        } else if (m->cols != k) {
+            return hipErrorNotSupported;
+        }
+        const std::uint32_t rx2 = 2u * m->exl3_ka + (m->exl3_half ? 1u : 0u);
+        if (rx2 != 12u) all_rate12 = false;
+        desc.trellis[i] = reinterpret_cast<const std::uint32_t*>(m->exl3_trellis);
+        desc.suh[i] = m->exl3_suh;
+        desc.svh[i] = m->exl3_svh;
+        desc.out[i] = items[i].out;
+        desc.n_cols[i] = m->rows;
+        desc.rate_x2[i] = rx2;
+        total_nb += (m->rows >> 7u);
+        desc.nb_end[i] = total_nb;
+    }
+    const std::size_t smem_bytes =
+        static_cast<std::size_t>(rows) * (k + (k >> 7u) * sizeof(float) + 128u * sizeof(float));
+    if (smem_bytes > 56u * 1024u) {
+        return hipErrorNotSupported;
+    }
+    const float inv_clamp = clamp_scale != 0.0f ? (1.0f / clamp_scale) : 0.0f;
+
+    auto dispatch = [&](auto r_tag, auto f_tag, auto a_tag) -> hipError_t {
+        hipLaunchKernelGGL(
+            (mistral5_exl3_nmajor_fused_decode_kernel<
+                decltype(r_tag)::value, decltype(f_tag)::value, decltype(a_tag)::value>),
+            dim3(total_nb), dim3(256u), smem_bytes, stream,
+            desc, input, k, clamp_scale, inv_clamp);
+        return hipGetLastError();
+    };
+    auto dispatch_act = [&](auto r_tag, auto f_tag) -> hipError_t {
+        return apply_clamped_sqrelu
+            ? dispatch(r_tag, f_tag, std::true_type{})
+            : dispatch(r_tag, f_tag, std::false_type{});
+    };
+    auto dispatch_rate = [&](auto r_tag) -> hipError_t {
+        return all_rate12
+            ? dispatch_act(r_tag, std::true_type{})
+            : dispatch_act(r_tag, std::false_type{});
+    };
+    switch (rows) {
+        case 1u: return dispatch_rate(std::integral_constant<std::uint32_t, 1u>{});
+        case 2u: return dispatch_rate(std::integral_constant<std::uint32_t, 2u>{});
+        case 3u: return dispatch_rate(std::integral_constant<std::uint32_t, 3u>{});
+        default: return dispatch_rate(std::integral_constant<std::uint32_t, 4u>{});
+    }
+}
+
+hipError_t launch_bf16_dual_small_linear(
+    const bf16_t* w0,
+    std::uint32_t n0,
+    bf16_t* out0,
+    const bf16_t* w1,
+    std::uint32_t n1,
+    bf16_t* out1,
+    const bf16_t* input,
+    std::uint32_t rows,
+    std::uint32_t in_features,
+    hipStream_t stream) {
+    if (rows == 0u || (n0 + n1) == 0u || in_features == 0u) return hipSuccess;
+    if (rows > 4u || (in_features % 8u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(w0) & 15u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(w1) & 15u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(input) & 15u) != 0u) {
+        return hipErrorNotSupported;
+    }
+    const dim3 grid((n0 + n1 + 7u) / 8u);
+    auto go = [&](auto r_tag) -> hipError_t {
+        hipLaunchKernelGGL(
+            (mistral5_bf16_dual_small_linear_kernel<decltype(r_tag)::value>),
+            grid, dim3(256u), 0u, stream,
+            w0, n0, out0, w1, n1, out1, input, in_features);
+        return hipGetLastError();
+    };
+    switch (rows) {
+        case 1u: return go(std::integral_constant<std::uint32_t, 1u>{});
+        case 2u: return go(std::integral_constant<std::uint32_t, 2u>{});
+        case 3u: return go(std::integral_constant<std::uint32_t, 3u>{});
+        default: return go(std::integral_constant<std::uint32_t, 4u>{});
+    }
+}
+
+hipError_t launch_lm_head_fused_top2(
+    const DeviceMatrix& output_weight,
+    const bf16_t* hidden,
+    float* scratch_f32,
+    std::size_t scratch_floats,
+    float* out_vals,
+    std::int32_t* out_ids,
+    std::uint32_t rows,
+    std::uint32_t vocab_offset,
+    bool top2_mode,
+    hipStream_t stream) {
+    if (rows == 0u || output_weight.rows == 0u) return hipSuccess;
+    const bool is_int8 = output_weight.format == MatrixStorageFormat::Int8W32;
+    const bool is_bf16 = output_weight.format == MatrixStorageFormat::Bf16;
+    if ((!is_int8 && !is_bf16) || rows > 4u ||
+        (output_weight.cols % 128u) != 0u ||
+        (reinterpret_cast<std::uintptr_t>(hidden) & 15u) != 0u) {
+        return hipErrorNotSupported;
+    }
+    const std::size_t smem_bytes = static_cast<std::size_t>(rows) * output_weight.cols * sizeof(bf16_t);
+    if (smem_bytes > 56u * 1024u) {
+        return hipErrorNotSupported;
+    }
+    const std::uint32_t max_blocks = std::min(kLmHeadPersistBlocks, (output_weight.rows + 7u) / 8u);
+    const std::uint32_t num_blocks = std::max(1u, max_blocks);
+    const std::size_t need_floats = static_cast<std::size_t>(rows) * num_blocks * 4u;
+    if (scratch_f32 == nullptr || scratch_floats < need_floats) {
+        return hipErrorNotSupported;
+    }
+
+    float* p_vals = scratch_f32;
+    std::int32_t* p_ids = reinterpret_cast<std::int32_t*>(
+        scratch_f32 + static_cast<std::size_t>(rows) * num_blocks * 2u);
+
+    auto launch_s1 = [&](auto r_tag, auto i8_tag) -> hipError_t {
+        hipLaunchKernelGGL(
+            (mistral5_lm_head_fused_top2_stage1_kernel<decltype(r_tag)::value, decltype(i8_tag)::value>),
+            dim3(num_blocks), dim3(256u), smem_bytes, stream,
+            hidden,
+            is_int8 ? reinterpret_cast<const std::uint8_t*>(output_weight.int8_codes) : nullptr,
+            is_int8 ? output_weight.int8_scales : nullptr,
+            is_bf16 ? static_cast<const bf16_t*>(output_weight.data) : nullptr,
+            p_vals, p_ids, output_weight.rows, vocab_offset, output_weight.cols);
+        return hipGetLastError();
+    };
+    auto dispatch_fmt = [&](auto r_tag) -> hipError_t {
+        return is_int8
+            ? launch_s1(r_tag, std::true_type{})
+            : launch_s1(r_tag, std::false_type{});
+    };
+    hipError_t err = hipSuccess;
+    switch (rows) {
+        case 1u: err = dispatch_fmt(std::integral_constant<std::uint32_t, 1u>{}); break;
+        case 2u: err = dispatch_fmt(std::integral_constant<std::uint32_t, 2u>{}); break;
+        case 3u: err = dispatch_fmt(std::integral_constant<std::uint32_t, 3u>{}); break;
+        default: err = dispatch_fmt(std::integral_constant<std::uint32_t, 4u>{}); break;
+    }
+    if (err != hipSuccess) return err;
+
+    hipLaunchKernelGGL(
+        mistral5_lm_head_fused_top2_stage2_kernel,
+        dim3(rows), dim3(256u), 0u, stream,
+        p_vals, p_ids, out_vals, out_ids, num_blocks, top2_mode ? 1u : 0u);
     return hipGetLastError();
 }
 

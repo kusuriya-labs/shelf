@@ -2165,7 +2165,8 @@ int main(int argc, char** argv) {
                 const auto narrower = estimate_rank_vram_breakdown(
                     wider_mtp, tp4.value(), 1048576u, 64u, false, DcpMode::On, 1u, false);
                 ctx.check(wider.communication_bytes - narrower.communication_bytes ==
-                              (1024u - 32u) * 64u * 8u * kMistral5P2pRingSlots,
+                              (1024u - 32u) * 64u * 8u * kMistral5P2pRingSlots *
+                                  tp4.value().tp_size,
                           "MTP topk sizes the DCP communication ring");
                 const double kib_per_tok_mtp = dcp_1m_mtp.kv_dsa_bytes_per_token_per_rank / 1024.0;
                 ctx.check(std::fabs(kib_per_tok_mtp - 1.571289) < 0.01,
@@ -2400,8 +2401,41 @@ int main(int argc, char** argv) {
             const auto k1 = make_graph_key(1u, false, true, true, false);
             const auto k2 = make_graph_key(1u, false, true, true, true);
             const auto k3 = make_graph_key(4u, true, false, true, true);
-            ctx.check(!(k1 == k2) && !(k2 == k3) && !(k1 == k3),
-                      "S3-E graph keys distinguish rows, mode bits, and DCP sparse topk transition");
+            const auto k4 = make_graph_key(1u, true, false, true, false, false, true, true, 1u, false, false, true, false);
+            const auto k5 = make_graph_key(1u, true, false, true, false, false, true, true, 1u, false, false, false, false);
+            const auto k6 = make_graph_key(1u, false, true, true, true, false, false, false, 1u, false, false, false, true);
+            const auto k7 = make_graph_key(1u, false, true, false, false);
+            const auto k8 = make_graph_key(1u, false, true, false, true);
+            ctx.check(!(k1 == k2) && !(k2 == k3) && !(k1 == k3) && !(k4 == k5) &&
+                          (k4.graph_mode & kGraphModeSkipLogitsBit) != 0u &&
+                          (k5.graph_mode & kGraphModeSkipLogitsBit) == 0u &&
+                          !(k2 == k6) && (k6.graph_mode & kGraphModeDcpPackedTopkBit) != 0u &&
+                          (k2.graph_mode & kGraphModeDcpPackedTopkBit) == 0u &&
+                          !(k7 == k8) && (k8.graph_mode & kGraphModeDcpSparseTopkBit) != 0u,
+                      "S3-E/A654 graph keys distinguish rows, mode bits, sparse topk (DCP+TP1), skip_logits_store, and packed DCP topk");
+
+            ctx.check(parse_mk_mode("auto").ok() && parse_mk_mode("auto").value() == MkMode::Auto,
+                      "parse_mk_mode auto");
+            ctx.check(parse_mk_mode("on").ok() && parse_mk_mode("on").value() == MkMode::On,
+                      "parse_mk_mode on");
+            ctx.check(parse_mk_mode("off").ok() && parse_mk_mode("off").value() == MkMode::Off,
+                      "parse_mk_mode off");
+            ctx.check(!parse_mk_mode("bogus").ok(), "parse_mk_mode rejects invalid");
+            ctx.check(resolve_mk_enabled(MkMode::On) && !resolve_mk_enabled(MkMode::Off),
+                      "resolve_mk_enabled explicit on/off");
+            {
+                const char* prev = std::getenv("SHELF_MISTRAL5_MK");
+                const std::string saved = prev != nullptr ? std::string(prev) : std::string();
+                const bool had = prev != nullptr;
+                unsetenv("SHELF_MISTRAL5_MK");
+                ctx.check(resolve_mk_enabled(MkMode::Auto), "resolve_mk_enabled auto default on");
+                setenv("SHELF_MISTRAL5_MK", "off", 1);
+                ctx.check(!resolve_mk_enabled(MkMode::Auto), "resolve_mk_enabled env off");
+                setenv("SHELF_MISTRAL5_MK", "on", 1);
+                ctx.check(resolve_mk_enabled(MkMode::Auto), "resolve_mk_enabled env on");
+                if (had) setenv("SHELF_MISTRAL5_MK", saved.c_str(), 1);
+                else unsetenv("SHELF_MISTRAL5_MK");
+            }
 
             Mistral5GraphCache cache;
             ctx.check(cache.size() == 0u && !cache.is_capture_disabled(), "graph cache starts empty");
@@ -2903,6 +2937,53 @@ int main(int argc, char** argv) {
                                   "S4 95B EXL3 3.25bpw+MTP+Snap+DCP 2xR9700 fits @seq=" +
                                       std::to_string(seq) + " (total=" + std::to_string(tot_gib) +
                                       " GiB, snap=" + std::to_string(snap_mib) + " MiB)");
+                    }
+
+                    for (const std::uint32_t t_rows : {1u, 7u, 64u, 65u, 256u, 512u, 513u}) {
+                        const std::uint32_t total_assign = t_rows * 10u;
+                        const std::uint32_t cap = moe_max_group_capacity(t_rows, 10u, 512u);
+                        std::uint32_t worst = 0u;
+                        const std::uint32_t max_active = std::min(512u, total_assign);
+                        for (std::uint32_t active = 1u; active <= max_active; ++active) {
+                            const std::uint32_t rem = total_assign - active;
+                            const std::uint32_t groups = active + (rem / 16u);
+                            if (groups > worst) worst = groups;
+                        }
+                        ctx.check(cap >= worst && cap <= total_assign,
+                                  "A646 moe_max_group_capacity tight bound at T=" + std::to_string(t_rows));
+                        std::size_t off = 0u;
+                        std::size_t covered = 0u;
+                        std::uint32_t chunks = 0u;
+                        while (off < t_rows) {
+                            const std::size_t n = std::min<std::size_t>(kDefaultMistral5MaxBatchRows, t_rows - off);
+                            covered += n;
+                            off += n;
+                            ++chunks;
+                        }
+                        ctx.check(covered == t_rows && chunks == (t_rows + 511u) / 512u,
+                                  "A646 chunk split exact coverage at T=" + std::to_string(t_rows));
+                    }
+                    ctx.check(moe_max_group_capacity(512u, 10u, 512u) == 800u,
+                              "A646 moe_max_group_capacity(512,10,512) == 800");
+
+                    const auto exl3_48k = estimate_rank_vram_breakdown(
+                        exl3_325, tp2.value(), 49152u, kDefaultMistral5MaxBatchRows, false, DcpMode::On, 1u, true);
+                    const auto exl3_128k = estimate_rank_vram_breakdown(
+                        exl3_325, tp2.value(), 131072u, kDefaultMistral5MaxBatchRows, false, DcpMode::On, 1u, true);
+                    ctx.check(static_cast<double>(exl3_48k.total_bytes) / kGiB < 25.0 &&
+                              static_cast<double>(exl3_128k.total_bytes) / kGiB < 26.5,
+                              "A646 EXL3 3.25bpw TP=2 M=512 fits 48K-128K DCP");
+
+                    Mistral5Config native_cfg = cfg_res.value();
+                    native_cfg.mtp.enabled = false;
+                    const auto native_tp2 = plan_tp_sharding(native_cfg, 2u, 0u);
+                    ctx.check(native_tp2.ok(), "A646 Native 95B TP=2 plan");
+                    if (native_tp2.ok()) {
+                        const auto nat_48k = estimate_rank_vram_breakdown(
+                            native_cfg, native_tp2.value(), 49152u, kDefaultMistral5MaxBatchRows,
+                            false, DcpMode::On, 1u, false);
+                        ctx.check(static_cast<double>(nat_48k.total_bytes) / kGiB < 30.8,
+                                  "A646 Native MXFP4 TP=2 M=512 fits 48K DCP in 32 GiB R9700");
                     }
                 }
 
