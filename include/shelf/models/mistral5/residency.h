@@ -387,10 +387,12 @@ struct RankWorkspace {
     float* exl3_yprime = nullptr;
     std::int8_t* exl3_dense = nullptr;
     std::uint32_t* exl3_ctl = nullptr;
+    std::uint32_t* exl3_decode_ctl = nullptr;
     std::uint32_t exl3_max_k = 0u;
     std::size_t exl3_yprime_floats = 0u;
     std::size_t exl3_dense_bytes = 0u;
     std::uint32_t exl3_ctl_words = 0u;
+    std::uint32_t exl3_decode_ctl_words = 0u;
 
     std::uint8_t* mxfp8_act_codes = nullptr;
     std::uint8_t* mxfp8_act_scales = nullptr;

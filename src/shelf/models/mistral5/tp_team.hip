@@ -348,15 +348,19 @@ __global__ void __launch_bounds__(256) mistral5_p2p_ar2_wr_fused_kernel(
     __shared__ std::uint16_t s_x1[4096];
     __shared__ std::uint16_t s_x2[kHasRead2 ? 4096u : 1u];
 
+    const std::uint32_t row = blockIdx.x;
+    if (row >= rows) return;
     const std::uint32_t tid = threadIdx.x;
-    const std::uint64_t count = static_cast<std::uint64_t>(rows) * dim;
-    const std::uint64_t vectors = count >> 3u;
+    const std::uint32_t my_bid = (barrier_id + row) % kMistral5P2pMaxBarriers;
+    const bf16_t* own_row = data + static_cast<std::size_t>(row) * dim;
+    bf16_t* peer_out = peer_inbox + static_cast<std::size_t>(row) * dim;
+    const std::uint64_t vectors = static_cast<std::uint64_t>(dim) >> 3u;
     for (std::uint64_t v = tid; v < vectors; v += 256u) {
-        reinterpret_cast<uint4*>(peer_inbox)[v] = reinterpret_cast<const uint4*>(data)[v];
+        reinterpret_cast<uint4*>(peer_out)[v] = reinterpret_cast<const uint4*>(own_row)[v];
     }
     const std::uint64_t tail = vectors << 3u;
-    for (std::uint64_t i = tail + tid; i < count; i += 256u) {
-        peer_inbox[i] = data[i];
+    for (std::uint64_t i = tail + tid; i < dim; i += 256u) {
+        peer_out[i] = own_row[i];
     }
     if (tid < num_streams && tid < 8u) {
         s_write[tid] = 2.0f * tp_sigmoid(write_logit[tid]);
@@ -371,68 +375,64 @@ __global__ void __launch_bounds__(256) mistral5_p2p_ar2_wr_fused_kernel(
     if (tid == 0u) {
         tp_p2p_signal_and_wait_peer(
             local_epoch, local_flags, peer_flags, self_rank, 1u - self_rank,
-            barrier_id, abort_flag, timeout_ticks);
+            my_bid, abort_flag, timeout_ticks);
     }
     __syncthreads();
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 
-    for (std::uint32_t row = 0u; row < rows; ++row) {
-        float* row_streams = residual_streams + static_cast<std::size_t>(row) * num_streams * dim;
-        const bf16_t* own_row = data + static_cast<std::size_t>(row) * dim;
-        const bf16_t* peer_row = my_inbox + static_cast<std::size_t>(row) * dim;
-        const bf16_t* ext_row = extra_update != nullptr
-            ? (extra_update + static_cast<std::size_t>(row) * dim)
-            : nullptr;
+    float* row_streams = residual_streams + static_cast<std::size_t>(row) * num_streams * dim;
+    const bf16_t* peer_row = my_inbox + static_cast<std::size_t>(row) * dim;
+    const bf16_t* ext_row = extra_update != nullptr
+        ? (extra_update + static_cast<std::size_t>(row) * dim)
+        : nullptr;
 
-        float sum_sq1 = 0.0f;
-        float sum_sq2 = 0.0f;
-        for (std::uint32_t d = tid; d < dim; d += 256u) {
-            float u = bf16_to_f32_tp(
-                f32_to_bf16_tp(bf16_to_f32_tp(own_row[d]) + bf16_to_f32_tp(peer_row[d])));
-            if (ext_row != nullptr) {
-                u = bf16_to_f32_tp(f32_to_bf16_tp(u + bf16_to_f32_tp(ext_row[d])));
-            }
-            float mix1 = 0.0f;
-            float mix2 = 0.0f;
-            for (std::uint32_t s = 0u; s < num_streams; ++s) {
-                const std::size_t idx = static_cast<std::size_t>(s) * dim + d;
-                const float r_val = row_streams[idx] * s_ret[s] + u * s_write[s];
-                row_streams[idx] = r_val;
-                mix1 += s_r1[s] * r_val;
-                if constexpr (kHasRead2) {
-                    mix2 += s_r2[s] * r_val;
-                }
-            }
-            const bf16_t b1 = f32_to_bf16_tp(mix1);
-            const float x1 = bf16_to_f32_tp(b1);
-            sum_sq1 += x1 * x1;
-            s_x1[d] = b1.data;
+    float sum_sq1 = 0.0f;
+    float sum_sq2 = 0.0f;
+    for (std::uint32_t d = tid; d < dim; d += 256u) {
+        float u = bf16_to_f32_tp(
+            f32_to_bf16_tp(bf16_to_f32_tp(own_row[d]) + bf16_to_f32_tp(peer_row[d])));
+        if (ext_row != nullptr) {
+            u = bf16_to_f32_tp(f32_to_bf16_tp(u + bf16_to_f32_tp(ext_row[d])));
+        }
+        float mix1 = 0.0f;
+        float mix2 = 0.0f;
+        for (std::uint32_t s = 0u; s < num_streams; ++s) {
+            const std::size_t idx = static_cast<std::size_t>(s) * dim + d;
+            const float r_val = row_streams[idx] * s_ret[s] + u * s_write[s];
+            row_streams[idx] = r_val;
+            mix1 += s_r1[s] * r_val;
             if constexpr (kHasRead2) {
-                const bf16_t b2 = f32_to_bf16_tp(mix2);
-                const float x2 = bf16_to_f32_tp(b2);
-                sum_sq2 += x2 * x2;
-                s_x2[d] = b2.data;
+                mix2 += s_r2[s] * r_val;
             }
         }
-
-        const float inv_rms1 = rsqrtf(tp_block256_sum(sum_sq1, s_reduce) / static_cast<float>(dim) + eps);
-        float inv_rms2 = 0.0f;
+        const bf16_t b1 = f32_to_bf16_tp(mix1);
+        const float x1 = bf16_to_f32_tp(b1);
+        sum_sq1 += x1 * x1;
+        s_x1[d] = b1.data;
         if constexpr (kHasRead2) {
-            __syncthreads();
-            inv_rms2 = rsqrtf(tp_block256_sum(sum_sq2, s_reduce) / static_cast<float>(dim) + eps);
+            const bf16_t b2 = f32_to_bf16_tp(mix2);
+            const float x2 = bf16_to_f32_tp(b2);
+            sum_sq2 += x2 * x2;
+            s_x2[d] = b2.data;
         }
+    }
 
-        bf16_t* dst1 = read1_out + static_cast<std::size_t>(row) * dim;
-        bf16_t* dst2 = kHasRead2 ? (read2_out + static_cast<std::size_t>(row) * dim) : nullptr;
-        for (std::uint32_t d = tid; d < dim; d += 256u) {
-            const float x1 = bf16_to_f32_tp(bf16_t{s_x1[d]});
-            dst1[d] = f32_to_bf16_tp(x1 * inv_rms1 * bf16_to_f32_tp(norm1_weight[d]));
-            if constexpr (kHasRead2) {
-                const float x2 = bf16_to_f32_tp(bf16_t{s_x2[d]});
-                dst2[d] = f32_to_bf16_tp(x2 * inv_rms2 * bf16_to_f32_tp(norm2_weight[d]));
-            }
+    const float inv_rms1 = rsqrtf(tp_block256_sum(sum_sq1, s_reduce) / static_cast<float>(dim) + eps);
+    float inv_rms2 = 0.0f;
+    if constexpr (kHasRead2) {
+        __syncthreads();
+        inv_rms2 = rsqrtf(tp_block256_sum(sum_sq2, s_reduce) / static_cast<float>(dim) + eps);
+    }
+
+    bf16_t* dst1 = read1_out + static_cast<std::size_t>(row) * dim;
+    bf16_t* dst2 = kHasRead2 ? (read2_out + static_cast<std::size_t>(row) * dim) : nullptr;
+    for (std::uint32_t d = tid; d < dim; d += 256u) {
+        const float x1 = bf16_to_f32_tp(bf16_t{s_x1[d]});
+        dst1[d] = f32_to_bf16_tp(x1 * inv_rms1 * bf16_to_f32_tp(norm1_weight[d]));
+        if constexpr (kHasRead2) {
+            const float x2 = bf16_to_f32_tp(bf16_t{s_x2[d]});
+            dst2[d] = f32_to_bf16_tp(x2 * inv_rms2 * bf16_to_f32_tp(norm2_weight[d]));
         }
-        if (row + 1u < rows) __syncthreads();
     }
 }
 
@@ -448,29 +448,30 @@ __global__ void __launch_bounds__(256) mistral5_p2p_push_moe_combine_tp2_kernel(
     std::uint32_t rows,
     std::uint32_t topk,
     std::uint32_t latent_dim) {
+    const std::uint32_t row = blockIdx.x;
+    if (row >= rows) return;
     const std::uint32_t tid = threadIdx.x;
-    for (std::uint32_t row = 0u; row < rows; ++row) {
-        const float* w_row = topk_weights + static_cast<std::size_t>(row) * topk;
-        const std::size_t slot_base = static_cast<std::size_t>(row) * topk;
-        const std::size_t out_base = static_cast<std::size_t>(row) * latent_dim;
-        for (std::uint32_t d = tid; d < latent_dim; d += 256u) {
-            float acc = 0.0f;
-            for (std::uint32_t k = 0u; k < topk; ++k) {
-                acc += w_row[k] *
-                       bf16_to_f32_tp(moe_w2_compact[(slot_base + k) * latent_dim + d]);
-            }
-            const bf16_t v = f32_to_bf16_tp(acc);
-            latent_acc[out_base + d] = v;
-            peer_inbox[out_base + d] = v;
+    const std::uint32_t my_bid = (barrier_id + row) % kMistral5P2pMaxBarriers;
+    const float* w_row = topk_weights + static_cast<std::size_t>(row) * topk;
+    const std::size_t slot_base = static_cast<std::size_t>(row) * topk;
+    const std::size_t out_base = static_cast<std::size_t>(row) * latent_dim;
+    for (std::uint32_t d = tid; d < latent_dim; d += 256u) {
+        float acc = 0.0f;
+        for (std::uint32_t k = 0u; k < topk; ++k) {
+            acc += w_row[k] *
+                   bf16_to_f32_tp(moe_w2_compact[(slot_base + k) * latent_dim + d]);
         }
+        const bf16_t v = f32_to_bf16_tp(acc);
+        latent_acc[out_base + d] = v;
+        peer_inbox[out_base + d] = v;
     }
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
-        const std::uint32_t epoch = local_epoch[barrier_id] + 1u;
-        local_epoch[barrier_id] = epoch;
+        const std::uint32_t epoch = local_epoch[my_bid] + 1u;
+        local_epoch[my_bid] = epoch;
         __hip_atomic_store(
-            peer_flags + barrier_id * kMaxTpRanks + self_rank,
+            peer_flags + my_bid * kMaxTpRanks + self_rank,
             epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
@@ -482,24 +483,28 @@ __global__ void __launch_bounds__(256) mistral5_p2p_push_bf16_signal_tp2_kernel(
     std::uint32_t* peer_flags,
     std::uint32_t self_rank,
     std::uint32_t barrier_id,
-    std::uint64_t count,
+    std::uint64_t row_elems,
     std::uint32_t aligned16) {
+    const std::uint32_t row = blockIdx.x;
     const std::uint32_t tid = threadIdx.x;
-    const std::uint64_t vectors = aligned16 != 0u ? (count >> 3u) : 0u;
+    const std::uint32_t my_bid = (barrier_id + row) % kMistral5P2pMaxBarriers;
+    const bf16_t* s_row = src + static_cast<std::size_t>(row) * row_elems;
+    bf16_t* d_row = peer_inbox + static_cast<std::size_t>(row) * row_elems;
+    const std::uint64_t vectors = aligned16 != 0u ? (row_elems >> 3u) : 0u;
     for (std::uint64_t v = tid; v < vectors; v += 256u) {
-        reinterpret_cast<uint4*>(peer_inbox)[v] = reinterpret_cast<const uint4*>(src)[v];
+        reinterpret_cast<uint4*>(d_row)[v] = reinterpret_cast<const uint4*>(s_row)[v];
     }
     const std::uint64_t tail = vectors << 3u;
-    for (std::uint64_t i = tail + tid; i < count; i += 256u) {
-        peer_inbox[i] = src[i];
+    for (std::uint64_t i = tail + tid; i < row_elems; i += 256u) {
+        d_row[i] = s_row[i];
     }
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
-        const std::uint32_t epoch = local_epoch[barrier_id] + 1u;
-        local_epoch[barrier_id] = epoch;
+        const std::uint32_t epoch = local_epoch[my_bid] + 1u;
+        local_epoch[my_bid] = epoch;
         __hip_atomic_store(
-            peer_flags + barrier_id * kMaxTpRanks + self_rank,
+            peer_flags + my_bid * kMaxTpRanks + self_rank,
             epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
@@ -520,12 +525,15 @@ __global__ void __launch_bounds__(256) mistral5_p2p_acquire_reduce_rmsnorm_tp2_k
     float eps) {
     __shared__ float s_reduce[8];
     __shared__ std::uint16_t s_sum[4096];
+    const std::uint32_t row = blockIdx.x;
+    if (row >= rows) return;
     const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t my_bid = (barrier_id + row) % kMistral5P2pMaxBarriers;
     if (tid == 0u) {
-        const std::uint32_t epoch = local_epoch[barrier_id];
+        const std::uint32_t epoch = local_epoch[my_bid];
         const auto started = static_cast<std::uint64_t>(wall_clock64());
         std::uint32_t spins = 0u;
-        std::uint32_t* my_flag = local_flags + barrier_id * kMaxTpRanks + peer_rank;
+        std::uint32_t* my_flag = local_flags + my_bid * kMaxTpRanks + peer_rank;
         while (!tp_epoch_reached(
                    __hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM), epoch)) {
             if ((++spins & 63u) == 0u) {
@@ -543,28 +551,25 @@ __global__ void __launch_bounds__(256) mistral5_p2p_acquire_reduce_rmsnorm_tp2_k
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 
     const bool do_norm = (norm_weight != nullptr && normed_out != nullptr && latent_dim <= 4096u);
-    for (std::uint32_t row = 0u; row < rows; ++row) {
-        const std::size_t base = static_cast<std::size_t>(row) * latent_dim;
-        float sum_sq = 0.0f;
-        for (std::uint32_t d = tid; d < latent_dim; d += 256u) {
-            const bf16_t r = f32_to_bf16_tp(
-                bf16_to_f32_tp(latent_acc[base + d]) + bf16_to_f32_tp(my_inbox[base + d]));
-            if (do_norm) {
-                s_sum[d] = r.data;
-                const float x = bf16_to_f32_tp(r);
-                sum_sq += x * x;
-            } else {
-                latent_acc[base + d] = r;
-            }
-        }
+    const std::size_t base = static_cast<std::size_t>(row) * latent_dim;
+    float sum_sq = 0.0f;
+    for (std::uint32_t d = tid; d < latent_dim; d += 256u) {
+        const bf16_t r = f32_to_bf16_tp(
+            bf16_to_f32_tp(latent_acc[base + d]) + bf16_to_f32_tp(my_inbox[base + d]));
         if (do_norm) {
-            const float inv_rms =
-                rsqrtf(tp_block256_sum(sum_sq, s_reduce) / static_cast<float>(latent_dim) + eps);
-            for (std::uint32_t d = tid; d < latent_dim; d += 256u) {
-                const float x = bf16_to_f32_tp(bf16_t{s_sum[d]});
-                normed_out[base + d] = f32_to_bf16_tp(x * inv_rms * bf16_to_f32_tp(norm_weight[d]));
-            }
-            if (row + 1u < rows) __syncthreads();
+            s_sum[d] = r.data;
+            const float x = bf16_to_f32_tp(r);
+            sum_sq += x * x;
+        } else {
+            latent_acc[base + d] = r;
+        }
+    }
+    if (do_norm) {
+        const float inv_rms =
+            rsqrtf(tp_block256_sum(sum_sq, s_reduce) / static_cast<float>(latent_dim) + eps);
+        for (std::uint32_t d = tid; d < latent_dim; d += 256u) {
+            const float x = bf16_to_f32_tp(bf16_t{s_sum[d]});
+            normed_out[base + d] = f32_to_bf16_tp(x * inv_rms * bf16_to_f32_tp(norm_weight[d]));
         }
     }
 }
@@ -2180,12 +2185,12 @@ Status TpTeam::all_reduce_bf16_wr_fused_tp2(
         return Status::invalid_argument("mistral5: fused p2p wr requires 16-byte alignment", __FILE__, __LINE__);
     }
     const std::uint32_t b_id = p2p_barrier_cursor_[rank] % kMistral5P2pMaxBarriers;
-    ++p2p_barrier_cursor_[rank];
+    p2p_barrier_cursor_[rank] += rows;
     const bool has_read2 = (read2_out != nullptr && read2_logit != nullptr && norm2_weight != nullptr);
     if (has_read2) {
         hipLaunchKernelGGL(
             (mistral5_p2p_ar2_wr_fused_kernel<true>),
-            dim3(1u), dim3(256u), 0u, rr.stream,
+            dim3(rows), dim3(256u), 0u, rr.stream,
             data, extra_update, my_inbox, peer_inbox,
             residency_->p2p_epoch_counters[rank],
             residency_->p2p_signal_flags[rank],
@@ -2198,7 +2203,7 @@ Status TpTeam::all_reduce_bf16_wr_fused_tp2(
     } else {
         hipLaunchKernelGGL(
             (mistral5_p2p_ar2_wr_fused_kernel<false>),
-            dim3(1u), dim3(256u), 0u, rr.stream,
+            dim3(rows), dim3(256u), 0u, rr.stream,
             data, extra_update, my_inbox, peer_inbox,
             residency_->p2p_epoch_counters[rank],
             residency_->p2p_signal_flags[rank],
@@ -2240,10 +2245,10 @@ Status TpTeam::p2p_push_moe_combine_tp2(
     const std::uint32_t slot = next_ring_slot(rank);
     const std::size_t slot_off = static_cast<std::size_t>(slot) * slot_elems;
     const std::uint32_t b_id = p2p_barrier_cursor_[rank] % kMistral5P2pMaxBarriers;
-    ++p2p_barrier_cursor_[rank];
+    p2p_barrier_cursor_[rank] += rows;
     hipLaunchKernelGGL(
         mistral5_p2p_push_moe_combine_tp2_kernel,
-        dim3(1u), dim3(256u), 0u, rr.stream,
+        dim3(rows), dim3(256u), 0u, rr.stream,
         moe_w2_compact, topk_weights, latent_acc,
         residency_->p2p_comm_bufs[peer] + slot_off,
         residency_->p2p_epoch_counters[rank],
@@ -2264,7 +2269,8 @@ Status TpTeam::p2p_push_bf16_tp2(
     std::uint32_t rank,
     const bf16_t* data,
     std::uint64_t count,
-    P2pSplitToken& out_token) {
+    P2pSplitToken& out_token,
+    std::uint32_t rows) {
     out_token = P2pSplitToken{};
     if (tp_size_ != 2u || !residency_->p2p_enabled || count == 0u) {
         return Status::invalid_argument("mistral5: invalid p2p push bf16", __FILE__, __LINE__);
@@ -2278,16 +2284,18 @@ Status TpTeam::p2p_push_bf16_tp2(
     const std::uint32_t slot = next_ring_slot(rank);
     const std::size_t slot_off = static_cast<std::size_t>(slot) * slot_elems;
     bf16_t* peer_inbox = residency_->p2p_comm_bufs[peer] + slot_off;
-    const bool aligned = ptrs_aligned16(data, peer_inbox);
+    const std::uint32_t n_rows = (rows > 1u && (count % rows) == 0u) ? rows : 1u;
+    const std::uint64_t row_elems = count / n_rows;
+    const bool aligned = ptrs_aligned16(data, peer_inbox) && ((row_elems & 7u) == 0u);
     const std::uint32_t b_id = p2p_barrier_cursor_[rank] % kMistral5P2pMaxBarriers;
-    ++p2p_barrier_cursor_[rank];
+    p2p_barrier_cursor_[rank] += n_rows;
     hipLaunchKernelGGL(
         mistral5_p2p_push_bf16_signal_tp2_kernel,
-        dim3(1u), dim3(256u), 0u, rr.stream,
+        dim3(n_rows), dim3(256u), 0u, rr.stream,
         data, peer_inbox,
         residency_->p2p_epoch_counters[rank],
         residency_->p2p_signal_flags[peer],
-        rank, b_id, count, aligned ? 1u : 0u);
+        rank, b_id, row_elems, aligned ? 1u : 0u);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
         return Status::hip_error("mistral5: p2p push bf16 failed",
@@ -2316,7 +2324,7 @@ Status TpTeam::p2p_acquire_reduce_rmsnorm_tp2(
     const std::size_t slot_off = static_cast<std::size_t>(token.slot) * residency_->p2p_comm_slot_elems;
     hipLaunchKernelGGL(
         mistral5_p2p_acquire_reduce_rmsnorm_tp2_kernel,
-        dim3(1u), dim3(256u), 0u, rr.stream,
+        dim3(rows), dim3(256u), 0u, rr.stream,
         latent_acc,
         residency_->p2p_comm_bufs[rank] + slot_off,
         norm_weight, normed_out,

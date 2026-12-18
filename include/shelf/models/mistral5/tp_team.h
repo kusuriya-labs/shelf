@@ -84,7 +84,8 @@ public:
         std::uint32_t rank,
         const bf16_t* data,
         std::uint64_t count,
-        P2pSplitToken& out_token);
+        P2pSplitToken& out_token,
+        std::uint32_t rows = 1u);
     Status p2p_acquire_reduce_rmsnorm_tp2(
         std::uint32_t rank,
         const P2pSplitToken& token,

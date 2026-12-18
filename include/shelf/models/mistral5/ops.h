@@ -147,7 +147,11 @@ hipError_t launch_exl3_fused_decode_group(
     std::uint32_t rows,
     bool apply_clamped_sqrelu,
     float clamp_scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    float* splitk_yprime = nullptr,
+    std::uint32_t* splitk_ctl = nullptr,
+    std::size_t splitk_yprime_floats = 0u,
+    std::uint32_t splitk_ctl_words = 0u);
 
 hipError_t launch_bf16_dual_small_linear(
     const bf16_t* w0,
@@ -156,6 +160,18 @@ hipError_t launch_bf16_dual_small_linear(
     const bf16_t* w1,
     std::uint32_t n1,
     bf16_t* out1,
+    const bf16_t* input,
+    std::uint32_t rows,
+    std::uint32_t in_features,
+    hipStream_t stream);
+
+hipError_t launch_bf16_dual_mixed_linear(
+    const bf16_t* w0,
+    std::uint32_t n0,
+    float* out0_f32,
+    const bf16_t* w1,
+    std::uint32_t n1,
+    bf16_t* out1_bf16,
     const bf16_t* input,
     std::uint32_t rows,
     std::uint32_t in_features,

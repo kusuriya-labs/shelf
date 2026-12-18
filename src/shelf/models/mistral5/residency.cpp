@@ -758,6 +758,10 @@ Status allocate_workspace(
         auto ctl = alloc_typed<std::uint32_t>(arena, std::max<std::uint32_t>(ws.exl3_ctl_words, 16u));
         if (!ctl.ok()) return ctl.status();
         ws.exl3_ctl = ctl.value();
+        ws.exl3_decode_ctl_words = std::max<std::uint32_t>(max_n / 128u, 64u);
+        auto dctl = alloc_typed<std::uint32_t>(arena, ws.exl3_decode_ctl_words);
+        if (!dctl.ok()) return dctl.status();
+        ws.exl3_decode_ctl = dctl.value();
     }
 
     if (mxfp8_enabled) {
@@ -1568,6 +1572,17 @@ Result<std::unique_ptr<Residency>> Residency::load(
             ckpt.config, tp, dcp, *rr.arena, options.max_batch_rows,
             res->mxfp8_enabled || (ckpt.stats.mxfp8_matrices_loaded > 0u), mtp_active, rr.ws);
         if (!st.ok()) { (void)res->shutdown(); return st; }
+        if (rr.ws.exl3_decode_ctl != nullptr && rr.ws.exl3_decode_ctl_words > 0u) {
+            const hipError_t ctl_err = hipMemsetAsync(
+                rr.ws.exl3_decode_ctl, 0,
+                static_cast<std::size_t>(rr.ws.exl3_decode_ctl_words) * sizeof(std::uint32_t),
+                rr.stream);
+            if (ctl_err != hipSuccess) {
+                (void)res->shutdown();
+                return Status::hip_error("mistral5: zero exl3_decode_ctl failed",
+                                         hipGetErrorString(ctl_err), __FILE__, __LINE__);
+            }
+        }
 
         if (tp_size > 1u) {
             const std::size_t stage_elems =

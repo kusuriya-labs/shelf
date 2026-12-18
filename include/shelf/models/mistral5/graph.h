@@ -17,7 +17,7 @@ namespace shelf::mistral5 {
 
 inline constexpr std::uint32_t kMistral5GraphMaxRows = 4u;
 inline constexpr std::uint32_t kMistral5P2pRingSlots = 4u;
-inline constexpr std::uint32_t kMistral5P2pMaxBarriers = 1024u;
+inline constexpr std::uint32_t kMistral5P2pMaxBarriers = 2048u;
 
 inline constexpr std::uint32_t kGraphModeAllLogitsBit = 1u << 0u;
 inline constexpr std::uint32_t kGraphModeArgmaxBit = 1u << 1u;

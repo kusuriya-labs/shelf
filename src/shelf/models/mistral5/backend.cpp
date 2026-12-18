@@ -641,7 +641,8 @@ Status Executor::run_rank_chunk(
     const std::uint32_t mlp = state.max_local_pages_per_slot;
     const bool use_mk = residency_->mk_enabled && rows >= 1u && rows <= 4u;
     const bool use_tp2_p2p_wr =
-        use_mk && residency_->tp_size == 2u && residency_->p2p_enabled && D <= 4096u && (D % 8u == 0u);
+        residency_->mk_enabled && rows >= 1u && rows <= 16u &&
+        residency_->tp_size == 2u && residency_->p2p_enabled && D <= 4096u && (D % 8u == 0u);
     team_->reset_p2p_cursors(rank);
     ChunkProfiler prof(!capturing && rank == 0u && mistral5_profile_enabled(), stream);
 
@@ -650,9 +651,18 @@ Status Executor::run_rank_chunk(
         if (use_mk && mat.format == MatrixStorageFormat::Exl3Int8) {
             const Exl3FusedGroupItem item{&mat, out};
             const hipError_t ferr = launch_exl3_fused_decode_group(
-                &item, 1u, in, rows, apply_sqrelu, cfg.squared_relu_tanh_clamp_scale, stream);
+                &item, 1u, in, rows, apply_sqrelu, cfg.squared_relu_tanh_clamp_scale, stream,
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
             if (ferr == hipSuccess) return Status::make_ok();
             if (ferr != hipErrorNotSupported) return hip_check(ferr, label, __FILE__, __LINE__);
+        }
+        if (use_mk && mat.format == MatrixStorageFormat::Bf16 && !apply_sqrelu) {
+            const hipError_t berr = launch_bf16_dual_mixed_linear(
+                nullptr, 0u, nullptr,
+                static_cast<const bf16_t*>(mat.data), mat.rows, out,
+                in, rows, mat.cols, stream);
+            if (berr == hipSuccess) return Status::make_ok();
+            if (berr != hipErrorNotSupported) return hip_check(berr, label, __FILE__, __LINE__);
         }
         Status ls = hip_check(
             launch_linear_matrix(mat, in, out, false, rows, ws, stream, batch_desc != nullptr),
@@ -872,7 +882,8 @@ Status Executor::run_rank_chunk(
                         {&g.wo_gate, ws.gdp_gate},
                     }};
                     const hipError_t ferr = launch_exl3_fused_decode_group(
-                        items.data(), 4u, ws.mixer_in, rows, false, 0.0f, stream);
+                        items.data(), 4u, ws.mixer_in, rows, false, 0.0f, stream,
+                        ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
                     if (ferr == hipSuccess) {
                         gdp_qkvg_done = true;
                     } else if (ferr != hipErrorNotSupported) {
@@ -925,7 +936,7 @@ Status Executor::run_rank_chunk(
                 bf16_t* v_snap = snap ? state.gdp_v_conv_snapshots[gi] : nullptr;
                 float* ssm_snap = snap ? state.gdp_ssm_snapshots[gi] : nullptr;
 
-                if (use_mk) {
+                if (residency_->mk_enabled) {
                     ProfScope ps(prof, ProfCat::GdpRec);
                     const hipError_t mk_err = launch_gdp_decode_mk_batched(
                         ws.gdp_q, ws.gdp_k, ws.gdp_v,
@@ -1233,7 +1244,8 @@ Status Executor::run_rank_chunk(
                         {&a.wv, ws.attn_v},
                     }};
                     const hipError_t ferr = launch_exl3_fused_decode_group(
-                        items.data(), 3u, ws.mixer_in, rows, false, 0.0f, stream);
+                        items.data(), 3u, ws.mixer_in, rows, false, 0.0f, stream,
+                        ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
                     if (ferr == hipSuccess) {
                         attn_qkv_done = true;
                     } else if (ferr != hipErrorNotSupported) {
@@ -1528,7 +1540,8 @@ Status Executor::run_rank_chunk(
             const auto& m = block.moe;
             const std::uint32_t LD = cfg.moe.expert_latent_dim;
             const bool use_split_p2p =
-                use_mk && !shortcut_routed_done && residency_->tp_size == 2u &&
+                residency_->mk_enabled && rows >= 1u && rows <= 16u &&
+                !shortcut_routed_done && residency_->tp_size == 2u &&
                 residency_->p2p_enabled && LD <= 4096u;
             bool mk_routed_ok = false;
 
@@ -1536,8 +1549,24 @@ Status Executor::run_rank_chunk(
                 const bf16_t* router_in = m.has_shortcut ? ws.shortcut_in : ws.ffn_in;
                 {
                     ProfScope ps(prof, ProfCat::MoeRouter);
-                    st = hip_check(launch_linear_matrix(m.gate, router_in, ws.router_logits, true, rows, ws, stream, batch_desc != nullptr), "mistral5: moe gate", __FILE__, __LINE__);
-                    if (!st.ok()) return st;
+                    bool fused_gd_done = false;
+                    if (use_mk && m.gate.format == MatrixStorageFormat::Bf16 &&
+                        m.down_proj.format == MatrixStorageFormat::Bf16 &&
+                        m.gate.cols == m.down_proj.cols) {
+                        const hipError_t gerr = launch_bf16_dual_mixed_linear(
+                            static_cast<const bf16_t*>(m.gate.data), m.gate.rows, ws.router_logits,
+                            static_cast<const bf16_t*>(m.down_proj.data), m.down_proj.rows, ws.latent_in,
+                            router_in, rows, m.gate.cols, stream);
+                        if (gerr == hipSuccess) {
+                            fused_gd_done = true;
+                        } else if (gerr != hipErrorNotSupported) {
+                            return hip_check(gerr, "mistral5: moe gate+down_proj", __FILE__, __LINE__);
+                        }
+                    }
+                    if (!fused_gd_done) {
+                        st = hip_check(launch_linear_matrix(m.gate, router_in, ws.router_logits, true, rows, ws, stream, batch_desc != nullptr), "mistral5: moe gate", __FILE__, __LINE__);
+                        if (!st.ok()) return st;
+                    }
 
                     st = hip_check(
                         launch_router_sigmoid_topk(
@@ -1549,8 +1578,10 @@ Status Executor::run_rank_chunk(
                         "mistral5: moe router", __FILE__, __LINE__);
                     if (!st.ok()) return st;
 
-                    st = run_linear_single(m.down_proj, router_in, ws.latent_in, "mistral5: moe down_proj");
-                    if (!st.ok()) return st;
+                    if (!fused_gd_done) {
+                        st = run_linear_single(m.down_proj, router_in, ws.latent_in, "mistral5: moe down_proj");
+                        if (!st.ok()) return st;
+                    }
                 }
 
                 if (use_mk) {
@@ -1608,7 +1639,7 @@ Status Executor::run_rank_chunk(
                         if (!st.ok()) return st;
                     }
                     st = team_->p2p_push_bf16_tp2(
-                        rank, ws.latent_acc, static_cast<std::uint64_t>(rows) * LD, split_tok);
+                        rank, ws.latent_acc, static_cast<std::uint64_t>(rows) * LD, split_tok, rows);
                     if (!st.ok()) return st;
                 }
 
@@ -2089,9 +2120,18 @@ Status Executor::run_mtp_rank_chunk(
         if (use_mk && mat.format == MatrixStorageFormat::Exl3Int8) {
             const Exl3FusedGroupItem item{&mat, out};
             const hipError_t ferr = launch_exl3_fused_decode_group(
-                &item, 1u, in, rows, apply_sqrelu, cfg.squared_relu_tanh_clamp_scale, stream);
+                &item, 1u, in, rows, apply_sqrelu, cfg.squared_relu_tanh_clamp_scale, stream,
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
             if (ferr == hipSuccess) return Status::make_ok();
             if (ferr != hipErrorNotSupported) return hip_check(ferr, label, __FILE__, __LINE__);
+        }
+        if (use_mk && mat.format == MatrixStorageFormat::Bf16 && !apply_sqrelu) {
+            const hipError_t berr = launch_bf16_dual_mixed_linear(
+                nullptr, 0u, nullptr,
+                static_cast<const bf16_t*>(mat.data), mat.rows, out,
+                in, rows, mat.cols, stream);
+            if (berr == hipSuccess) return Status::make_ok();
+            if (berr != hipErrorNotSupported) return hip_check(berr, label, __FILE__, __LINE__);
         }
         Status ls = hip_check(launch_linear_matrix(mat, in, out, false, rows, ws, stream), label, __FILE__, __LINE__);
         if (!ls.ok()) return ls;
@@ -2179,7 +2219,8 @@ Status Executor::run_mtp_rank_chunk(
                 {&a.wv, ws.attn_v},
             }};
             const hipError_t ferr = launch_exl3_fused_decode_group(
-                items.data(), 3u, ws.mixer_in, rows, false, 0.0f, stream);
+                items.data(), 3u, ws.mixer_in, rows, false, 0.0f, stream,
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
             if (ferr == hipSuccess) {
                 mtp_qkv_done = true;
             } else if (ferr != hipErrorNotSupported) {
@@ -2369,8 +2410,24 @@ Status Executor::run_mtp_rank_chunk(
             const std::uint32_t LD = cfg.moe.expert_latent_dim;
             const bf16_t* router_in = ml.has_shortcut ? ws.shortcut_in : ws.ffn_in;
 
-            st = hip_check(launch_linear_matrix(m.gate, router_in, ws.router_logits, true, rows, ws, stream), "mistral5: mtp moe gate", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+            bool fused_gd_done = false;
+            if (use_mk && m.gate.format == MatrixStorageFormat::Bf16 &&
+                m.down_proj.format == MatrixStorageFormat::Bf16 &&
+                m.gate.cols == m.down_proj.cols) {
+                const hipError_t gerr = launch_bf16_dual_mixed_linear(
+                    static_cast<const bf16_t*>(m.gate.data), m.gate.rows, ws.router_logits,
+                    static_cast<const bf16_t*>(m.down_proj.data), m.down_proj.rows, ws.latent_in,
+                    router_in, rows, m.gate.cols, stream);
+                if (gerr == hipSuccess) {
+                    fused_gd_done = true;
+                } else if (gerr != hipErrorNotSupported) {
+                    return hip_check(gerr, "mistral5: mtp moe gate+down_proj", __FILE__, __LINE__);
+                }
+            }
+            if (!fused_gd_done) {
+                st = hip_check(launch_linear_matrix(m.gate, router_in, ws.router_logits, true, rows, ws, stream), "mistral5: mtp moe gate", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
 
             st = hip_check(
                 launch_router_sigmoid_topk(
@@ -2382,11 +2439,14 @@ Status Executor::run_mtp_rank_chunk(
                 "mistral5: mtp moe router", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = run_linear_single(m.down_proj, router_in, ws.latent_in, "mistral5: mtp moe down_proj");
-            if (!st.ok()) return st;
+            if (!fused_gd_done) {
+                st = run_linear_single(m.down_proj, router_in, ws.latent_in, "mistral5: mtp moe down_proj");
+                if (!st.ok()) return st;
+            }
 
             const bool use_split_p2p =
-                use_mk && residency_->tp_size == 2u && residency_->p2p_enabled && LD <= 4096u;
+                residency_->mk_enabled && rows >= 1u && rows <= 16u &&
+                residency_->tp_size == 2u && residency_->p2p_enabled && LD <= 4096u;
             bool mk_routed_ok = false;
             if (use_mk) {
                 const hipError_t mk_err = (m.routed.format == RoutedExpertFormat::Exl3Int8)
@@ -2438,7 +2498,7 @@ Status Executor::run_mtp_rank_chunk(
                     }
                     if (!st.ok()) return st;
                     st = team_->p2p_push_bf16_tp2(
-                        rank, ws.latent_acc, static_cast<std::uint64_t>(rows) * LD, split_tok);
+                        rank, ws.latent_acc, static_cast<std::uint64_t>(rows) * LD, split_tok, rows);
                     if (!st.ok()) return st;
                 }
 
