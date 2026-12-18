@@ -114,6 +114,8 @@ class ComputeCapabilities:
     spec_mode: Optional[str] = None
     spec_drafts: Optional[int] = None
     spec_adaptive: Optional[bool] = None
+    spec_verify_budget: Optional[int] = None
+    spec_budget_policy: Optional[str] = None
     ngram_enabled: Optional[bool] = None
 
     @classmethod
@@ -186,6 +188,9 @@ class ComputeCapabilities:
             spec_mode=spec_mode,
             spec_drafts=spec_drafts,
             spec_adaptive=spec_adaptive,
+            spec_verify_budget=_non_negative_int(caps.get("spec_verify_budget")),
+            spec_budget_policy=(caps.get("spec_budget_policy") if caps.get("spec_budget_policy")
+                                in ("auto", "concentrate", "balanced") else None),
             ngram_enabled=ngram_enabled,
             systemone=caps.get("systemone") is True,
             vision_supported=(

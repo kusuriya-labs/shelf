@@ -453,12 +453,6 @@ class ChatService:
                 code="unsupported_parameter")
 
         template_kwargs = request.template_kwargs
-        if mistral5:
-            if (request.response_schema is not None or grammar_tools or request.post_thinking is not None
-                    or request.presence_penalty or request.reasoning_budget_tokens):
-                raise OpenAIProtocolError(
-                    "Mistral 5 は構造化出力、post_thinking、presence_penalty、思考予算に対応していません",
-                    code="unsupported_parameter")
         if getattr(tokenizer, "_shelf_hy4", False):
             if tools or request.response_schema is not None:
                 raise OpenAIProtocolError("Hy4 はテキスト生成に対応します")
@@ -619,9 +613,10 @@ class ChatService:
                    if request.response_schema is not None else None)
         if grammar_tools:
             from .structured_output import tool_structural_tag
-            grammar = self._grammar_factory.create(
-                tool_structural_tag(tools, request.tool_choice, request.forced_tool_name,
-                                    prompt_prefix=tool_prefix), tools=True)
+            tag = (tokenizer.tool_grammar(tools, request.tool_choice, request.forced_tool_name)
+                   if mistral5 else tool_structural_tag(tools, request.tool_choice, request.forced_tool_name,
+                                                       prompt_prefix=tool_prefix))
+            grammar = self._grammar_factory.create(tag, tools=True)
         if grammar is not None:
             grammar.after_reasoning = effective_thinking
 

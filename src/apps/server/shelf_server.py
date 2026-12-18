@@ -375,6 +375,10 @@ def build_compute_argv(opts) -> list[str]:
             argv.append("--no-mtp")
         if requested_drafts is not None:
             argv += ["--mtp-drafts", str(requested_drafts)]
+        if getattr(opts, "spec_verify_budget", 0):
+            argv += ["--spec-verify-budget", str(opts.spec_verify_budget)]
+        if getattr(opts, "spec_budget_policy", "auto") != "auto":
+            argv += ["--spec-budget-policy", opts.spec_budget_policy]
         if getattr(opts, "mtp_kv_cache_dtype", "auto") != "auto":
             argv += ["--mtp-kv-cache-dtype", opts.mtp_kv_cache_dtype]
         if opts.arena_gib not in (None, "auto"):
@@ -1768,8 +1772,7 @@ async def _serve(opts) -> int:
         if (opts.expert_parallel != 1 or opts.pipeline_parallel != 1 or opts.backbone_tp or
                 opts.ngram or opts.mtp_dir or opts.dflash2_model_dir or
                 opts.kv_tier_dir or opts.logit_bias_file or opts.ja_langmix_guard or
-                not kv_ok or opts.reasoning_budget_tokens or
-                opts.default_presence_penalty):
+                not kv_ok):
             raise SystemExit("Mistral 5 は TP と auto / fp8 / bf16 / rotg4 KV によるテキスト生成に対応します")
         if opts.max_concurrent_requests > 16:
             raise SystemExit("Mistral 5 の同時リクエスト数は 16 以下にしてください")
@@ -2089,7 +2092,9 @@ async def _serve(opts) -> int:
         "pipeline_parallel": opts.pipeline_parallel,
         "parallel_mode": "auto" if getattr(opts, "_parallel_auto", False) else "explicit",
         "kv_cache_dtype": opts.kv_cache_dtype,
-        **({"mtp_kv_cache_dtype": getattr(compute.capabilities, "mtp_kv_cache_dtype", None)}
+        **({"mtp_kv_cache_dtype": getattr(compute.capabilities, "mtp_kv_cache_dtype", None),
+            "spec_verify_budget": getattr(compute.capabilities, "spec_verify_budget", None),
+            "spec_budget_policy": getattr(compute.capabilities, "spec_budget_policy", None)}
            if is_mistral5 else {}),
         "kv_cache_dtype_mode": "auto" if opts._kv_cache_dtype_auto else "explicit",
         "working_set_reserve_gib": opts.working_set_reserve_gib,

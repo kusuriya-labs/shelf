@@ -1,6 +1,9 @@
 """Tekken v15 のトークン列を HTTP の両応答形式で照合する。"""
 
+import base64
+import importlib.util
 import json
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -12,7 +15,9 @@ sys.path[:0] = [str(ROOT / p) for p in ("src/apps/server", "src/apps/common", "t
 from mistral5_mini_fixture import build_synthetic_tekken_json
 from serverlib.chat_service import ChatService
 from shelf_chat.tekken import TekkenV15Tokenizer
-from shelf_server import create_app
+from shelf_server import build_compute_argv, create_app, parse_args
+from serverlib.compute_client import ComputeCapabilities
+from serverlib.structured_output import GrammarFactory
 
 
 class Compute:
@@ -29,6 +34,14 @@ class Compute:
         return {"generated_ids": self.ids, "finish_reason": self.finish}
 
     async def generate_stream(self, prompt, *args, **kwargs):
+        self.options = kwargs
+        grammar = kwargs.get("grammar")
+        if grammar is not None:
+            after = self.ids.index(35) + 1 if grammar.after_reasoning else 0
+            for token in self.ids[after:]:
+                mask = base64.b64decode(grammar.next_mask())
+                assert mask[token // 8] & (1 << (token % 8))
+                grammar.accept(token)
         end = len(self.ids) - self.tail
         for i in range(0, end, self.width):
             batch = self.ids[i:min(i + self.width, end)]
@@ -42,7 +55,8 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
         self.compute = Compute()
         service = ChatService(self.tok, self.compute, "shelf", 8192,
                               supported_reasoning_efforts=self.tok.reasoning_efforts,
-                              default_reasoning_effort="high", reasoning_close_token=35)
+                              default_reasoning_effort="high", reasoning_close_token=35,
+                              reasoning_open_token=34, vocab_size=self.tok.vocab_size)
         self.client = TestClient(TestServer(create_app(service, self.compute)))
         await self.client.start_server()
         self.body = {
@@ -144,3 +158,83 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
         text = "[TOOL_CALLS]read[ARGS]{}"
         self.compute.ids = self.tok.encode(text)
         await self._check(content=text)
+
+    async def test_budget_and_sampling(self):
+        self.body.update(reasoning_budget_tokens=2, reasoning_close_mode="hard",
+                         presence_penalty=0.75, post_thinking={"temperature": 0.2, "presence_penalty": -1})
+        self.compute.ids = self.tok.encode("ab[/THINK]ok") + [2]
+        await self._check("ok", "ab")
+        opts = self.compute.options
+        self.assertEqual((opts["reasoning_budget_tokens"], opts["reasoning_open_token"],
+                          opts["reasoning_close_token"]), (2, 34, 35))
+        self.assertEqual(opts["presence_penalty"], 0.75)
+        self.assertEqual(opts["post_thinking"]["presence_penalty"], -1)
+        self.assertEqual(opts["post_thinking"]["temperature"], 0.2)
+        self.body["reasoning_close_mode"] = "soft"
+        await self._post(True)
+        self.assertEqual(self.compute.options["reasoning_soft_close_tokens"][-1], 35)
+        for key, val in (("presence_penalty", 2.01), ("reasoning_budget_tokens", -1),
+                         ("post_thinking", {"presence_penalty": -3})):
+            r = await self.client.post("/v1/chat/completions", json={**self.body, key: val})
+            self.assertEqual(r.status, 400, await r.text())
+
+    @unittest.skipUnless(importlib.util.find_spec("xgrammar"), "xgrammar が必要")
+    async def test_structured_outputs(self):
+        schema = {"type": "object", "properties": {"x": {"type": "integer", "enum": [1]}},
+                  "required": ["x"], "additionalProperties": False}
+        self.body.pop("tools")
+        self.body.pop("tool_choice")
+        self.compute.ids = self.tok.encode('abc[/THINK]{"x":1}') + [2]
+        for fmt in ({"type": "json_object"},
+                    {"type": "json_schema", "json_schema": {"name": "test", "schema": schema}}):
+            self.body["response_format"] = fmt
+            await self._check('{"x":1}', "abc")
+            self.assertTrue(self.compute.options["grammar"].after_reasoning)
+        self.body.pop("response_format")
+        self.body.update(enable_thinking=False, tools=[{"type": "function", "function": {
+            "name": name, "strict": True, "parameters": schema}} for name in ("read", "write")])
+        self.compute.ids = self.tok.encode('[TOOL_CALLS]read[ARGS]{"x":1}') + [2]
+        for mode in ("auto", "required", {"type": "function", "function": {"name": "read"}}):
+            self.body["tool_choice"] = mode
+            await self._check(calls=[("read", {"x": 1})])
+            self.assertFalse(self.compute.options["grammar"].after_reasoning)
+        self.body["ignore_eos"] = True
+        r = await self.client.post("/v1/chat/completions", json=self.body)
+        self.assertEqual(r.status, 400, await r.text())
+
+
+class TekkenContractTests(unittest.TestCase):
+    def test_verify_budget(self):
+        with tempfile.TemporaryDirectory() as path:
+            (Path(path) / "config.json").write_text('{"model_type":"mistral5"}')
+            opts = parse_args(["--model-dir", path, "--spec-verify-budget", "5",
+                               "--spec-budget-policy", "balanced"])
+            args = build_compute_argv(opts)
+            self.assertEqual(args[args.index("--spec-verify-budget") + 1], "5")
+            self.assertEqual(args[args.index("--spec-budget-policy") + 1], "balanced")
+            caps = ComputeCapabilities.from_pong({"capabilities": {
+                "spec_verify_budget": 5, "spec_budget_policy": "balanced"}})
+            self.assertEqual((caps.spec_verify_budget, caps.spec_budget_policy), (5, "balanced"))
+            opts.spec_verify_budget = 0
+            self.assertNotIn("--spec-verify-budget", build_compute_argv(opts))
+
+    @unittest.skipUnless(importlib.util.find_spec("xgrammar"), "xgrammar が必要")
+    def test_large_vocab_masks(self):
+        schema = {"type": "object", "properties": {"x": {"type": "integer", "enum": [1]}},
+                  "required": ["x"], "additionalProperties": False}
+        for vocab in (131072, 262144):
+            tokenizer = TekkenV15Tokenizer(build_synthetic_tekken_json(vocab))
+            factory = GrammarFactory(tokenizer, vocab)
+            tools = [{"function": {"name": "read", "strict": True, "parameters": schema}}]
+            grammar = factory.create(tokenizer.tool_grammar(tools, "required", None), tools=True)
+            mask = base64.b64decode(grammar.next_mask())
+            self.assertEqual(len(mask), vocab // 8)
+            self.assertEqual(int.from_bytes(mask, "little"), 1 << 9)
+            for token in tokenizer.encode('[TOOL_CALLS]read[ARGS]{"x":'):
+                self.assertTrue(grammar.accept(token))
+            mask = base64.b64decode(grammar.next_mask())
+            for text, allowed in (("1", True), ("2", False)):
+                token, = tokenizer.encode(text)
+                self.assertEqual(bool(mask[token // 8] & (1 << (token % 8))), allowed)
+            with self.assertRaisesRegex(ValueError, "vocabulary"):
+                tokenizer.grammar_tokenizer_info(None, vocab // 2)

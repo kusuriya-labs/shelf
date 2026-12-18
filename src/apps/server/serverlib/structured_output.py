@@ -171,7 +171,10 @@ class GrammarFactory:
             with self._lock:
                 if self.compiler is None:
                     tokenizer = getattr(self.processor, "tokenizer", self.processor)
-                    info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=self.vocab_size)
+                    if getattr(tokenizer, "_shelf_mistral5", False):
+                        info = tokenizer.grammar_tokenizer_info(xgr, self.vocab_size)
+                    else:
+                        info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=self.vocab_size)
                     self.compiler = xgr.GrammarCompiler(info)
                 grammar = (self.compiler.compile_structural_tag(schema) if tools else
                            self.compiler.compile_json_schema(json.dumps(schema), strict_mode=False))

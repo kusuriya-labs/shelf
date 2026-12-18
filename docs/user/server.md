@@ -8,7 +8,9 @@
     --port 8123
 ```
 
-[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば `shelf-compute` 側の既定解決により自動で使う。`--kv-cache-dtype` と `--mtp-kv-cache-dtype` で主層と MTP 層の [KV 形式](compute.md#mistral-5-のテキスト生成) を個別に指定できる。主層が既定の `rotg4:k4v4:s16` の場合、MTP は `fp8` を使う。`/v1/meta` の `kv_cache_dtype` と `mtp_kv_cache_dtype` で実際の形式を確認できる。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` または `--mtp-drafts 0` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力、構造化出力、思考予算、外部の投機モデルには対応しない。
+[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば `shelf-compute` 側の既定解決により自動で使う。`--kv-cache-dtype` と `--mtp-kv-cache-dtype` で主層と MTP 層の [KV 形式](compute.md#mistral-5-のテキスト生成) を個別に指定できる。主層が既定の `rotg4:k4v4:s16` の場合、MTP は `fp8` を使う。`/v1/meta` の `kv_cache_dtype` と `mtp_kv_cache_dtype` で実際の形式を確認できる。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` または `--mtp-drafts 0` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力と外部の投機モデルには対応しない。
+
+Mistral 5 の `presence_penalty` は既定で 0、範囲は −2〜2。思考の長さを `reasoning_budget_tokens` で制限し、`[/THINK]`（ID 35）の直後から `post_thinking` で回答用のサンプリング設定に切り替えられる。`reasoning_close_mode` が `soft` の場合は、予算に収まれば短いまとめの文を終了トークンの前に置く。`response_format` の `json_object` と `json_schema` は思考終了後の回答に適用する。思考を無効にした場合は先頭から適用する。思考予算、回答用の切り替え、文法のいずれかを指定した要求は 1 トークンずつ生成する。通常の MTP の行数は [検証行の予算](compute.md#mistral-5-のテキスト生成)で制御できる。
 
 Mistral 5 の[プレフィックスキャッシュ](compute.md#mistral-5-のテキスト生成)はレプリカごとに既定で有効。会話履歴を含む入力を送ると、先頭から一致する部分の処理を省略する。`usage.prompt_tokens_details.cached_tokens` で再利用したトークン数を確認できる。`--prefix-cache 0` で無効になる。保存間隔は `--prefix-cache-save-interval`、保持件数は `--prefix-cache-max-entries` で指定する。方式は radix、削除順は LRU に固定される。
 
@@ -515,6 +517,7 @@ curl http://127.0.0.1:8000/v1/meta
 | `device` / `tensor_parallel` / `expert_parallel` / `pipeline_parallel` | `--device` / `--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` |
 | `kv_cache_dtype` / `kv_cache_dtype_mode` | 解決済みの KV cache dtype と解決モード（`"auto"` または `"explicit"`） |
 | `mtp_kv_cache_dtype` | Mistral 5 で確保した MTP KV 形式。MTP 未ロード時は `disabled` |
+| `spec_verify_budget` / `spec_budget_policy` | Mistral 5 のレプリカごとの検証行予算（0 は自動）と割り当て方針 |
 | `working_set_reserve_gib` | `--working-set-reserve-gib` |
 | `speculative` / `speculative_mode` | 有効時の drafter（`{"method": "mtp", "drafts": 2, "ngram": true}`・`{"method": "dflash2", "drafts": 7}`・`{"method": "dfly2", "drafts": 4, "adaptive": false}`・`{"method": "ngram", "drafts": 15}` 等、無効時は `null`）と解決モード（`"auto"` または `"explicit"`） |
 | `reasoning` | reasoning の既定（`enabled` / `default_reasoning_effort` / `default_reasoning_budget_tokens` / `default_answer_reserve_tokens` / `default_reasoning_close_mode` / `soft_close_tokens`）と、API が受理する別名を含む `reasoning_efforts` |
@@ -730,7 +733,7 @@ Chat での関数名指定は `{"type":"function","function":{"name":"get_weathe
 Responses では `{"type":"function","name":"get_weather"}` とする。正常に完了した tool call の
 `finish_reason` は `tool_calls`、出力上限に達した場合は tool call の有無にかかわらず `length` である。
 
-Mistral 5 は非 strict のツール呼び出しに対応する。複数候補の `required` では生成後に関数名を候補と照合するため、XGrammar は不要。
+Mistral 5 で `strict: true` のツールを指定すると、XGrammar が `[TOOL_CALLS]`、関数名、`[ARGS]`、引数の JSON の順に制約する。`auto` では開始トークンが選ばれるまで本文も生成できる。全ツールが非 strict の場合、複数候補の `required` では生成後に関数名を候補と照合するため、XGrammar は不要。
 思考中や本文、引数に含まれる文字列 `[TOOL_CALLS]` はそのまま保持する。自動選択で引数が不正または未完了の場合は、
 呼び出しに変換せず本文として返す。強制指定で有効な呼び出しが得られず、生成上限にも達していない場合は `tool_parse_failure` を返す。
 
@@ -1012,7 +1015,7 @@ DFlash2 でトークンごとの許可マスクを使う構造化出力は単一
 Chat Completions は `response_format` の `json_object` と `json_schema` を受理する。
 Responses は `text.format` の `text`、`json_object`、`json_schema` を受理し、
 `json_object` と `json_schema` を同じ制約経路で処理する。
-thinking 有効時は `</think>` まで自由に生成し、その後の回答に制約を適用する。
+thinking 有効時は思考終了トークン（Mistral 5 では `[/THINK]`、Qwen では `</think>`）まで自由に生成し、その後の回答に制約を適用する。
 単一 token の close tag を持たないモデルでの thinking 併用、tools、stop との
 併用は HTTP 400 で拒否する。stream と非 stream、temperature > 0 に対応する。
 JSON Schema は `type`、`properties`、`required`、`items`、`enum`、

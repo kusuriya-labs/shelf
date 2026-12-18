@@ -69,7 +69,8 @@ DP 起動時の PLE テーブルはサーバーが作る匿名 memfd に置く�
 - tools: `tools`、`tool_choice="auto"` / `"none"` / `"required"` / 名前指定、`assistant.tool_calls`、
   `role=tool` の round-trip、OpenCode agent loop
 - Qwen の非 strict ツール呼び出しは Transformers の応答パーサーで解析し、生成後の修復は行わない。
-- Mistral 5 では SSE と一括応答の両方で Tekken v15 の生成 ID を解析する。思考の開始・終了、ツール呼び出し、引数の境界は特殊トークンの ID で判定し、通常のバイト列は UTF-8 の文字がそろい次第、思考または本文として返す。ツール呼び出しは引数の JSON オブジェクトを順に読み、応答の末尾まで検証してから返す。強制指定ではプロンプトに含めた `[TOOL_CALLS]` と、関数名が確定している場合は関数名と `[ARGS]` も解析時に補う。[利用条件とエラー時の動作](../user/server.md)を参照。
+- Mistral 5 では SSE と一括応答の両方で Tekken v15 の生成 ID を解析する。思考の開始・終了、ツール呼び出し、引数の境界は特殊トークンの ID で判定し、通常のバイト列は UTF-8 の文字がそろい次第、思考または本文として返す。ツール呼び出しは引数の JSON オブジェクトを順に読み、応答の末尾まで検証してから返す。非 strict の強制指定ではプロンプトに含めた `[TOOL_CALLS]` と、関数名が確定している場合は関数名と `[ARGS]` も解析時に補う。[利用条件とエラー時の動作](../user/server.md)を参照。
+- Tekken v15 の文法には語彙の順位に特殊トークン数を加えた ID と元のバイト列を使う。終了 ID は 2、ツールの開始と引数の区切りは ID 9 と 32 で照合する。思考終了を待つ要求では ID 35 の確定後に最初のマスクを要求する。マスクを待つスロットはデコード対象から外し、他の要求の処理とキャンセルを継続する。[標準入出力の契約](../user/compute.md#mistral-5-のテキスト生成)を参照。
 - reasoning（Qwen3.8 の thinking。既定で有効、`reasoning_effort` は
   `low` / `medium` / `xhigh`、応答は `reasoning_content` と `content` に分離する。
   thinking は request の推論予算から answer reserve を引いた地点で compute 側で閉じる）

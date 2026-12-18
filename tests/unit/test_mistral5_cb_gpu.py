@@ -478,3 +478,150 @@ def test_mistral5_radix_prefix(tmp_path: Path) -> None:
             finally:
                 stderr = cli.close()
             assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in stderr
+
+
+@pytest.mark.skipif(
+    os.environ.get("SHELF_RUN_MISTRAL5_GPU_TESTS") != "1",
+    reason="GPU スケジューラー経由で SHELF_RUN_MISTRAL5_GPU_TESTS=1 を指定する",
+)
+def test_mistral5_sampling_budget_and_rollback(tmp_path: Path) -> None:
+    import base64
+
+    binary = _find_shelf_compute_binary()
+    assert binary is not None
+    model = tmp_path / "mini_sampling"
+    m5fix.generate_mini_checkpoint(model, seed=42, include_mtp=True, dsa_topk=128, expert_latent_dim=128)
+    args = ["--mtp-drafts", "3", "--dyn-k", "off", "--spec-verify-budget", "3",
+            "--spec-budget-policy", "balanced"]
+    req = {"op": "generate", "id": "a", "input_ids": [1, 67, 75, 82, 34],
+           "temperature": 0.0, "max_new_tokens": 24, "ignore_eos": True, "presence_penalty": 1.8}
+    for concurrency in (1, 4):
+        cli = _ServeSession(binary, model, args + ["--max-concurrent-requests", str(concurrency)])
+        try:
+            cli.send({"op": "ping"})
+            caps = cli.read_event()["capabilities"]
+            assert caps["spec_verify_budget"] == 3 and caps["spec_budget_policy"] == "balanced"
+            assert all(caps[k] for k in ("presence_penalty", "reasoning_budget_tokens", "post_thinking", "grammar"))
+            for bad in ({"presence_penalty": 3}, {"post_thinking": {"top_p": 0}},
+                        {"reasoning_budget_tokens": 3, "reasoning_close_token": 36},
+                        {"reasoning_budget_tokens": 1, "reasoning_soft_close_tokens": [35, 64]},
+                        {"grammar": True, "bitmask": "AA==", "ignore_eos": False}):
+                cli.send({**req, **bad})
+                assert cli.read_event()["event"] == "error"
+            other = dict(req, id="b", input_ids=[1, 85, 71, 34], temperature=0.85, seed=879,
+                         presence_penalty=-1.75, min_p=0.01)
+            requests = [req, other]
+            cli.send({"op": "reconfigure", "id": "ar", "mtp_drafts": 0, "dyn_k": False})
+            assert cli.read_event()["event"] == "reconfigured"
+            refs = {r["id"]: cli.run_batch([r])[0][r["id"]] for r in requests}
+            assert refs["a"] != cli.run_batch([dict(req, presence_penalty=0)])[0]["a"]
+            cli.send({"op": "reconfigure", "id": "mtp", "mtp_drafts": 3, "dyn_k": False})
+            assert cli.read_event()["event"] == "reconfigured"
+            for r in requests:
+                tokens, dones = cli.run_batch([r])
+                assert tokens[r["id"]] == refs[r["id"]]
+                stats = dones[r["id"]]["mtp_stats"]
+                assert stats["draft_tokens"] > stats["accepted_tokens"]
+                assert stats["dyn_k_histogram"][2] and not stats["dyn_k_histogram"][3]
+                print("sampling", concurrency, r["id"], tokens, stats)
+            if concurrency > 1:
+                tokens, dones = cli.run_batch([dict(req, max_new_tokens=4), other, dict(req, id="c", max_new_tokens=3)])
+                assert tokens == {"a": refs["a"][:4], "b": refs["b"], "c": refs["a"][:3]}
+                assert dones["b"]["mtp_stats"]["dyn_k_histogram"][0] > 0
+                assert dones["b"]["mtp_stats"]["draft_tokens"] > 0
+            for close in ([35], [65, 66, 35]):
+                controlled = dict(req, reasoning_budget_tokens=2, reasoning_close_token=35, reasoning_open_token=34,
+                                  post_thinking={"temperature": 0.0, "presence_penalty": 0.0})
+                if len(close) > 1:
+                    controlled["reasoning_soft_close_tokens"] = close
+                tokens = cli.run_batch([controlled])[0]["a"]
+                assert tokens[:2] == refs["a"][:2] and tokens[2:2 + len(close)] == close
+                suffix = tokens[2 + len(close):]
+                reference = dict(req, input_ids=req["input_ids"] + tokens[:2 + len(close)],
+                                 max_new_tokens=len(suffix), presence_penalty=0.0)
+                assert suffix == cli.run_batch([reference])[0]["a"]
+                print("close", concurrency, close, tokens)
+            mask = base64.b64encode((1 << 97).to_bytes(48, "little")).decode()
+            cli.send(dict(req, id="wait", grammar=True, bitmask=mask, ignore_eos=False))
+            event = cli.read_event()
+            assert event["token_id"] == 97 and event["need_mask"] is True
+            if concurrency > 1:
+                assert cli.run_batch([req])[0]["a"] == refs["a"]
+            cli.send({"op": "mask", "id": "wait", "bitmask": "bad"})
+            assert cli.read_event()["event"] == "error"
+            cli.send(dict(req, id="cancel", grammar=True, bitmask=mask, ignore_eos=False))
+            assert cli.read_event()["need_mask"]
+            cli.send({"op": "cancel", "id": "cancel"})
+            assert cli.read_event()["finish_reason"] == "cancelled"
+            stats = cli.stats()
+            assert stats["kv"]["used_pages"] == stats["graph_fallbacks"] == 0
+            print("drain", concurrency, stats["kv"], stats["graph_fallbacks"])
+        finally:
+            stderr = cli.close()
+            print(stderr)
+        assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in stderr
+
+
+@pytest.mark.skipif(
+    os.environ.get("SHELF_RUN_MISTRAL5_GPU_TESTS") != "1",
+    reason="GPU スケジューラー経由で SHELF_RUN_MISTRAL5_GPU_TESTS=1 を指定する",
+)
+def test_mistral5_structured_http(tmp_path: Path) -> None:
+    import asyncio
+    import io
+    from aiohttp.test_utils import TestClient, TestServer
+
+    sys.path[:0] = [str(REPO_ROOT / p) for p in ("src/apps/server", "src/apps/common")]
+    from serverlib.chat_service import ChatService
+    from serverlib.compute_client import AsyncComputeClient
+    from shelf_chat.tekken import TekkenV15Tokenizer
+    from shelf_server import build_compute_argv, create_app, parse_args
+
+    binary = _find_shelf_compute_binary()
+    assert binary is not None
+    model = tmp_path / "mini_http"
+    m5fix.generate_mini_checkpoint(model, seed=42, include_mtp=True, dsa_topk=128, expert_latent_dim=128)
+    opts = parse_args(["--model-dir", str(model), "--compute", str(binary), "--device", "0",
+                       "--spec-verify-budget", "4", "--mtp-drafts", "3", "--max-seq-len", "512",
+                       "--max-concurrent-requests", "4", "--prefix-cache", "0"])
+    tok = TekkenV15Tokenizer.from_dir(model)
+    log = io.StringIO()
+    compute = AsyncComputeClient(build_compute_argv(opts), log=log)
+    service = ChatService(tok, compute, "shelf", 512, reasoning_open_token=34, reasoning_close_token=35,
+                          vocab_size=tok.vocab_size, supported_reasoning_efforts=tok.reasoning_efforts,
+                          default_reasoning_effort="high")
+    schema = {"type": "object", "properties": {"x": {"type": "string", "enum": ["ok"]}},
+              "required": ["x"], "additionalProperties": False}
+
+    async def check():
+        await compute.start()
+        try:
+            assert compute.capabilities.spec_verify_budget == 4
+            async with TestClient(TestServer(create_app(service, compute))) as client:
+                async def post(**kwargs):
+                    req = {"model": "shelf", "messages": [{"role": "user", "content": "test"}],
+                           "temperature": 1.0, "seed": 42, "max_tokens": 128, **kwargs}
+                    response = await client.post("/v1/chat/completions", json=req)
+                    text = await response.text()
+                    print("HTTP", response.status, text)
+                    assert response.status == 200, text
+                    return json.loads(text)["choices"][0]["message"]
+
+                result = await post(reasoning_budget_tokens=2, reasoning_close_mode="hard",
+                                    post_thinking={"temperature": 1.2}, presence_penalty=0.5,
+                                    response_format={"type": "json_schema", "json_schema": {
+                                        "name": "example", "schema": schema, "strict": True}})
+                assert json.loads(result["content"]) == {"x": "ok"}
+                result = await post(enable_thinking=False, tool_choice="required", tools=[
+                    {"type": "function", "function": {"name": "read", "strict": True, "parameters": schema}}])
+                call, = result["tool_calls"]
+                assert call["function"]["name"] == "read"
+                assert json.loads(call["function"]["arguments"]) == {"x": "ok"}
+                stats = await compute.kv_stats()
+                assert stats.used_pages == stats.active_requests == stats.queued_requests == 0
+        finally:
+            await compute.shutdown()
+            print(log.getvalue())
+        assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in log.getvalue()
+
+    asyncio.run(asyncio.wait_for(check(), 180))

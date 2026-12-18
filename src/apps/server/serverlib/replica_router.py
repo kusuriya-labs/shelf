@@ -138,6 +138,8 @@ class ReplicaRouter:
                 spec_mode=common_capability("spec_mode"),
                 spec_drafts=common_capability("spec_drafts"),
                 spec_adaptive=common_capability("spec_adaptive"),
+                spec_verify_budget=common_capability("spec_verify_budget"),
+                spec_budget_policy=common_capability("spec_budget_policy"),
                 ngram_enabled=common_capability("ngram_enabled"),
                 systemone=all(
                     bool(getattr(state.client.capabilities, "systemone", False))

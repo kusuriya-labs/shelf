@@ -264,6 +264,38 @@ class TekkenV15Tokenizer:
             ids.extend(self._encode_plain(text[pos:]))
         return ids
 
+    def grammar_tokenizer_info(self, xgr, vocab_size: int):
+        if vocab_size != self.vocab_size:
+            raise ValueError("Tekken and model vocabulary sizes differ")
+        raw = [b""] * self.num_special_tokens + self.rank_to_bytes
+        for token in (self.tool_calls_id, self.args_id):
+            raw[token] = self.token_bytes(token)
+        return xgr.TokenizerInfo(raw, vocab_type=xgr.VocabType.RAW, vocab_size=vocab_size,
+                                 stop_token_ids=[self.eos_token_id])
+
+    def tool_grammar(self, tools, choice, forced_name):
+        alternatives = []
+        for tool in tools:
+            fn = tool["function"]
+            if forced_name is not None and fn["name"] != forced_name:
+                continue
+            schema = fn["parameters"] if fn.get("strict") else {"type": "object", "additionalProperties": True}
+            alternatives.append({"type": "sequence", "elements": [
+                {"type": "const_string", "value": fn["name"]},
+                {"type": "token", "token": self.args_id},
+                {"type": "json_schema", "json_schema": schema},
+            ]})
+        if not alternatives:
+            raise ValueError("no matching tool")
+        body = alternatives[0] if len(alternatives) == 1 else {"type": "or", "elements": alternatives}
+        if choice == "auto":
+            fmt = {"type": "token_dispatch", "rules": [[self.tool_calls_id, body]], "loop": False,
+                   "exclude_tokens": [i for i in range(self.num_special_tokens)
+                                      if i not in (self.tool_calls_id, self.eos_token_id)]}
+        else:
+            fmt = {"type": "sequence", "elements": [{"type": "token", "token": self.tool_calls_id}, body]}
+        return {"type": "structural_tag", "format": fmt}
+
     def token_bytes(self, token_id: int) -> bytes:
         tid = int(token_id)
         if tid < self.num_special_tokens:
