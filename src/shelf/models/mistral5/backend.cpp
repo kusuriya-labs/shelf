@@ -1222,7 +1222,7 @@ Status Executor::run_rank_chunk(
                 if (!st.ok()) return st;
             }
 
-            if (can_overlap_shortcut && !shortcut_routed_done) {
+            if (shortcut_defer_join) {
                 st = start_shortcut_overlap();
                 if (!st.ok()) return st;
             }

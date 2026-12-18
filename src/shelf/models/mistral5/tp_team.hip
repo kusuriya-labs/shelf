@@ -2263,8 +2263,9 @@ Status TpTeam::all_reduce_bf16_wr_fused_tp2(
     std::uint32_t dim,
     std::uint32_t num_streams,
     float eps) {
-    if (tp_size_ != 2u || !residency_->p2p_enabled || rows == 0u ||
-        rows > kMistral5P2pMaxBarriers || dim == 0u || dim > 4096u || num_streams == 0u || num_streams > 8u ||
+    if (tp_size_ != 2u || rank >= tp_size_ || !residency_->p2p_enabled || rows == 0u ||
+        data == nullptr || residual_streams == nullptr || write_logit == nullptr || retention_logit == nullptr ||
+        dim == 0u || dim > 4096u || num_streams == 0u || num_streams > 8u ||
         read1_out == nullptr || read1_logit == nullptr || norm1_weight == nullptr) {
         return Status::invalid_argument("mistral5: invalid fused p2p wr args", __FILE__, __LINE__);
     }
@@ -2281,6 +2282,12 @@ Status TpTeam::all_reduce_bf16_wr_fused_tp2(
     bf16_t* peer_inbox = residency_->p2p_comm_bufs[peer] + slot_off;
     if ((dim % 8u) != 0u || !ptrs_aligned16(data, my_inbox, peer_inbox)) {
         return Status::invalid_argument("mistral5: fused p2p wr requires 16-byte alignment", __FILE__, __LINE__);
+    }
+    const std::uintptr_t bf16_ptrs = reinterpret_cast<std::uintptr_t>(extra_update) |
+        reinterpret_cast<std::uintptr_t>(norm1_weight) | reinterpret_cast<std::uintptr_t>(read1_out) |
+        reinterpret_cast<std::uintptr_t>(norm2_weight) | reinterpret_cast<std::uintptr_t>(read2_out);
+    if (rows <= 16u && (!ptrs_aligned16(residual_streams, nullptr) || (bf16_ptrs & 7u) != 0u)) {
+        return Status::invalid_argument("mistral5: unaligned fused p2p wr vectors", __FILE__, __LINE__);
     }
     if (rows > 16u) {
         const std::uint64_t nbytes = count * sizeof(bf16_t);

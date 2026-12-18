@@ -1480,7 +1480,7 @@ int test_and_bench_rotg4_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) {
 }
 
 int test_router_wave32_and_moe_exl3_paths(TestCtx& ctx, hipStream_t stream) {
-    std::uint32_t rng = 0xA6631234u;
+    std::uint32_t rng = 0x6E371234u;
     constexpr std::uint32_t kNumExperts = 512u;
     constexpr std::uint32_t kTopk = 10u;
     constexpr std::uint32_t kRouterRows = 4u;
@@ -1557,7 +1557,7 @@ int test_router_wave32_and_moe_exl3_paths(TestCtx& ctx, hipStream_t stream) {
     constexpr std::uint32_t kK = 4u;
     constexpr std::uint32_t kLD = 256u;
     constexpr std::uint32_t kFE = 256u;
-    constexpr std::uint32_t kMaxRows = 40u;
+    constexpr std::uint32_t kMaxRows = 1024u;
     const float clamp_scale = 16.0f;
 
     const std::uint32_t w1_kt = kLD / 16u;
@@ -1683,7 +1683,7 @@ int test_router_wave32_and_moe_exl3_paths(TestCtx& ctx, hipStream_t stream) {
     HIP_OK(hipStreamSynchronize(stream));
     HIP_OK(hipMemcpy(ref_row1_bf16.data(), d_out, ref_row1_bf16.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
 
-    for (std::uint32_t nrows : {2u, 4u, 12u, 16u}) {
+    for (std::uint32_t nrows : {2u, 3u, 4u, 5u, 8u, 12u, 15u, 16u}) {
         HIP_OK(hipMemsetAsync(d_out, 0, nrows * kLD * sizeof(bf16_t), stream));
         HIP_OK(launch_moe_routed_exl3_mk_forward(
             w1, w2, d_in, d_tids, d_tw, d_out,
@@ -1702,7 +1702,7 @@ int test_router_wave32_and_moe_exl3_paths(TestCtx& ctx, hipStream_t stream) {
                   " diffs=" + std::to_string(exact_diffs) + " max_abs=" + std::to_string(max_abs));
     }
 
-    for (std::uint32_t nrows : {17u, 32u, 40u}) {
+    for (std::uint32_t nrows : {17u, 31u, 32u, 33u, 40u, 511u, 512u, 1024u}) {
         HIP_OK(hipMemsetAsync(d_out, 0, nrows * kLD * sizeof(bf16_t), stream));
         HIP_OK(launch_moe_routed_exl3_forward(
             w1, w2, d_in, d_tids, d_tw, d_out,
@@ -1724,6 +1724,26 @@ int test_router_wave32_and_moe_exl3_paths(TestCtx& ctx, hipStream_t stream) {
                   " cos=" + std::to_string(pm.cos_sim) + " max_abs=" + std::to_string(pm.max_abs) +
                   " rel_max=" + std::to_string(rel_max));
     }
+
+    auto other_rate = w1;
+    other_rate.ka = 2u;
+    ctx.check(launch_moe_routed_exl3_mk_forward(
+                  other_rate, w2, d_in, d_tids, d_tw, d_out,
+                  ws, 2u, kK, kLD, kFE, clamp_scale, false, stream) == hipErrorNotSupported,
+              "fixed EXL3 rate without a specialization uses the generic path");
+    std::vector<bf16_t> extreme(17u * kLD);
+    for (std::uint32_t r = 0; r < 17u; ++r) {
+        constexpr std::uint16_t bits[] = {0x0001u, 0x7f80u, 0x7fc0u, 0x0000u};
+        extreme[r * kLD].data = bits[r % 4u];
+    }
+    HIP_OK(hipMemcpy(d_in, extreme.data(), extreme.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+    HIP_OK(launch_moe_routed_exl3_forward(
+        w1, w2, d_in, d_tids, d_tw, d_out, ws, 17u, kK, kLD, kFE, clamp_scale, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    std::vector<float> scales(17u * kK * (kLD / 128u));
+    HIP_OK(hipMemcpy(scales.data(), ws.exl3_moe_act_scales, scales.size() * sizeof(float), hipMemcpyDeviceToHost));
+    ctx.check(std::all_of(scales.begin(), scales.end(), [](float v) { return v == 0.0f; }),
+              "EXL3 prefill clears underflow and non-finite activation scales");
 
     (void)hipFree(w1.trellis); (void)hipFree(w1.suh); (void)hipFree(w1.svh);
     (void)hipFree(w2.trellis); (void)hipFree(w2.suh); (void)hipFree(w2.svh);
@@ -1827,7 +1847,7 @@ int test_router_wave32_and_moe_exl3_paths(TestCtx& ctx, hipStream_t stream) {
         bool ctl_zero = true;
         for (std::uint32_t v : sk_ctl) if (v != 0u) ctl_zero = false;
         ctx.check(sk_pm.cos_sim > 0.999999 && sk_pm.max_abs < 0.02 && ctl_zero,
-                  "moe exl3 w2 splitk=4 parity cos=" + std::to_string(sk_pm.cos_sim) +
+                  "moe exl3 w2 splitk=2 parity cos=" + std::to_string(sk_pm.cos_sim) +
                   " max_abs=" + std::to_string(sk_pm.max_abs) + " ctl_zero=" + std::to_string(ctl_zero));
 
         (void)hipFree(sw1.trellis); (void)hipFree(sw1.suh); (void)hipFree(sw1.svh);
@@ -1944,7 +1964,7 @@ int main(int argc, char** argv) {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
         std::printf("test_mistral5_splitk_topk_gpu: skipped (no HIP device)\n");
-        return 0;
+        return 77;
     }
     HIP_OK(hipSetDevice(0));
     hipStream_t stream = nullptr;

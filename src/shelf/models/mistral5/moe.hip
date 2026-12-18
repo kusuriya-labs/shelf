@@ -141,6 +141,12 @@ __device__ __forceinline__ std::int32_t wave32_max_i32_moe(std::int32_t x) {
     return x;
 }
 
+__device__ __forceinline__ float moe_int8_scale(float peak) {
+    const float scale = peak / 127.0f;
+    const std::uint32_t bits = __float_as_uint(scale);
+    return bits >= 0x00800000u && bits < 0x7f800000u ? scale : 0.0f;
+}
+
 __global__ void __launch_bounds__(32) mistral5_router_sigmoid_topk_wave32_kernel(
     const float* __restrict__ router_logits,
     const float* __restrict__ router_biases,
@@ -638,7 +644,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_clamped_relu2_exl3_activate_
         v2 *= kInvSqrt128;
         v3 *= kInvSqrt128;
         float peak = wave32_max_moe(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
-        const float scale = peak / 127.0f;
+        const float scale = moe_int8_scale(peak);
         auto q8 = [&](float v) -> std::uint32_t {
             if (!(scale > 0.0f)) return 0u;
             const float q = fminf(fmaxf(rintf(v / scale), -128.0f), 127.0f);
@@ -1093,7 +1099,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_sqrelu_rotq_kernel(
         v3 *= kInvSqrt128;
         float peak = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
         peak = wave32_max_moe(peak);
-        const float sc = peak / 127.0f;
+        const float sc = moe_int8_scale(peak);
         std::uint32_t packed = 0u;
         if (sc > 0.0f) {
             const std::int8_t q0 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v0 / sc), -128.0f), 127.0f)));
@@ -1192,7 +1198,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_sqrelu_rotq_kernel(
         v3 *= kInvSqrt128;
         float peak = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
         peak = wave32_max_moe(peak);
-        const float sc = peak / 127.0f;
+        const float sc = moe_int8_scale(peak);
         std::uint32_t packed = 0u;
         if (sc > 0.0f) {
             const std::int8_t q0 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v0 / sc), -128.0f), 127.0f)));
@@ -1434,8 +1440,8 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_splitk_kernel(
         splitk_yprime[base_off + static_cast<std::size_t>(sk) * 128u + wave * 16u + col] =
             accf * ::shelf::quantization::exl3::kExl3Int8GridStep;
     }
-    __syncthreads();
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
     if (tid == 0u) {
         const std::uint32_t prev = __hip_atomic_fetch_add(
             splitk_ctl + ctl_idx, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
@@ -1760,7 +1766,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_prerot_w1_dense_kernel(
         v2 *= kInvSqrt128;
         v3 *= kInvSqrt128;
         float peak = wave32_max_moe(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
-        const float sc = peak / 127.0f;
+        const float sc = moe_int8_scale(peak);
         std::uint32_t qpacked = 0u;
         if (sc > 0.0f) {
             const float inv = 1.0f / sc;
@@ -2031,7 +2037,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_prefill_gemm_kernel(
                 v2 *= kInvSqrt128;
                 v3 *= kInvSqrt128;
                 float peak = wave32_max_moe(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
-                const float qsc = peak / 127.0f;
+                const float qsc = moe_int8_scale(peak);
                 std::uint32_t qpacked = 0u;
                 if (qsc > 0.0f) {
                     const float inv = 1.0f / qsc;
@@ -2242,7 +2248,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_grouped_decode_kerne
             v2 *= kInvSqrt128;
             v3 *= kInvSqrt128;
             float peak = wave32_max_moe(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
-            const float sc = peak / 127.0f;
+            const float sc = moe_int8_scale(peak);
             std::uint32_t qpacked = 0u;
             if (sc > 0.0f) {
                 auto q8 = [&](float v) -> std::uint32_t {
@@ -2368,12 +2374,11 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_grouped_decode_kerne
         v2 *= kInvSqrt128;
         v3 *= kInvSqrt128;
         float peak = wave32_max_moe(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
-        const float sc = peak / 127.0f;
+        const float sc = moe_int8_scale(peak);
         std::uint32_t qpacked = 0u;
         if (sc > 0.0f) {
-            const float inv = 1.0f / sc;
             auto q8 = [&](float v) -> std::uint32_t {
-                const float q = fminf(fmaxf(rintf(v * inv), -128.0f), 127.0f);
+                const float q = fminf(fmaxf(rintf(v / sc), -128.0f), 127.0f);
                 return static_cast<std::uint32_t>(static_cast<std::int32_t>(q)) & 0xFFu;
             };
             qpacked = q8(v0) | (q8(v1) << 8u) | (q8(v2) << 16u) | (q8(v3) << 24u);
@@ -2778,6 +2783,11 @@ hipError_t launch_moe_routed_mxfp4_forward(
     return hipGetLastError();
 }
 
+static bool moe_exl3_fused_rate(const Exl3DeviceExpertPlane& plane) noexcept {
+    if (plane.expert_rates != nullptr) return true;
+    return plane.ka == 3u || (plane.ka == 4u && !plane.half);
+}
+
 hipError_t launch_moe_routed_exl3_forward(
     const Exl3DeviceExpertPlane& w1,
     const Exl3DeviceExpertPlane& w2,
@@ -2810,7 +2820,10 @@ hipError_t launch_moe_routed_exl3_forward(
     const std::size_t w2_scales_bytes = assign_total * (local_expert_hidden >> 7u) * sizeof(float);
     const std::size_t w1_out_bytes = static_cast<std::size_t>(row_capacity) * local_expert_hidden * sizeof(bf16_t);
     const bool use_dense_prefill =
-        (rows >= 17u) && (rows <= 65535u) &&
+        rows >= 17u && assign_total <= 65535u &&
+        latent_dim >= 128u && local_expert_hidden >= 128u &&
+        (latent_dim % 128u) == 0u && (local_expert_hidden % 128u) == 0u &&
+        moe_exl3_fused_rate(w1) && moe_exl3_fused_rate(w2) &&
         ws.exl3_moe_act_codes != nullptr &&
         ws.exl3_moe_act_scales != nullptr &&
         w1.padded_in <= ws.exl3_moe_max_k &&
@@ -3037,7 +3050,9 @@ hipError_t launch_moe_routed_exl3_mk_forward(
     if (rows == 0u || topk == 0u) return hipSuccess;
     const std::size_t assign_total = static_cast<std::size_t>(rows) * topk;
     const std::size_t max_compact_rows = static_cast<std::size_t>(ws.moe_group_capacity) * 16u;
-    if (rows > 16u || latent_dim > 4096u || local_expert_hidden > 4096u ||
+    if (rows > 16u || latent_dim == 0u || local_expert_hidden == 0u ||
+        latent_dim > 4096u || local_expert_hidden > 4096u ||
+        !moe_exl3_fused_rate(w1) || !moe_exl3_fused_rate(w2) ||
         (latent_dim % 128u) != 0u || (local_expert_hidden % 128u) != 0u ||
         rows > ws.max_batch_rows || assign_total > max_compact_rows || assign_total > 4096u ||
         w1.num_experts != w2.num_experts || w1.num_experts > 1024u || topk > w1.num_experts || topk > 256u ||
@@ -3062,7 +3077,8 @@ hipError_t launch_moe_routed_exl3_mk_forward(
     const float inv_clamp = 1.0f / clamp_scale;
 
     const bool can_group_decode =
-        (rows >= 2u) &&
+        rows >= 2u && ws.moe_group_expert != nullptr && ws.moe_group_rows != nullptr &&
+        ws.moe_group_count != nullptr && ws.moe_w1_row_index != nullptr &&
         ((reinterpret_cast<std::uintptr_t>(latent_in) & 7u) == 0u) &&
         ((reinterpret_cast<std::uintptr_t>(ws.moe_w1_out) & 15u) == 0u) &&
         ((reinterpret_cast<std::uintptr_t>(ws.moe_w2_out) & 7u) == 0u) &&
@@ -3073,10 +3089,8 @@ hipError_t launch_moe_routed_exl3_mk_forward(
 
     if (can_group_decode) {
         const std::uint64_t k_max = w1.num_experts < assign_total ? static_cast<std::uint64_t>(w1.num_experts) : assign_total;
-        const std::uint32_t max_chunks = rows <= 4u
-            ? static_cast<std::uint32_t>(k_max)
-            : static_cast<std::uint32_t>((3ull * k_max + assign_total) / 4ull);
-        const std::uint32_t max_m = rows < 4u ? rows : 4u;
+        const std::uint32_t max_chunks = static_cast<std::uint32_t>((3ull * k_max + assign_total) / 4ull);
+        const std::uint32_t max_m = std::min<std::uint32_t>(4u, static_cast<std::uint32_t>(assign_total));
         const std::size_t w1_smem =
             static_cast<std::size_t>(max_m) * latent_dim +
             static_cast<std::size_t>(max_m) * (latent_dim >> 7u) * sizeof(float) +
