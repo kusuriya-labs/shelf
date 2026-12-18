@@ -1057,6 +1057,92 @@ int main() {
             check_status(rt->shutdown(), "shutdown rotg4 runtime");
         }
 
+        {
+            StateBank meta_states;
+            auto meta_desc = model.build_desc(meta_states, false, false, false);
+            auto rt_res = Inkling2McuDecodeRuntime::create(meta_desc, nullptr);
+            check_status(rt_res.status(), "create meta-guard runtime");
+            auto rt = rt_res.release();
+
+            auto cpu_entropy = [](const std::vector<float>& lg) -> float {
+                float mx = -1e30f;
+                for (float v : lg) if (v > mx) mx = v;
+                double z = 0.0, s = 0.0;
+                for (float v : lg) {
+                    const float d = v - mx;
+                    if (d > -25.0f) {
+                        const double e = std::exp(static_cast<double>(d));
+                        z += e;
+                        s += e * static_cast<double>(-d);
+                    }
+                }
+                return static_cast<float>(std::log(z) + s / z);
+            };
+
+            Inkling2McuMetaPolicy pol{};
+            pol.enabled = 1u;
+            pol.tok_thinking = 10u;
+            pol.tok_text = 11u;
+            pol.tok_end_msg = 12u;
+            pol.s1_start = 18u;
+            pol.s1_t_cap = 20u;
+            pol.s1_rep_cap = 10u;
+            pol.end_min_t = 18u;
+            pol.s1_h_th = 0.0f;
+            pol.s1_h3cos_th = 1.1f;
+            pol.s1_ep_th = 5.0f;
+            pol.end_h_th = 0.0f;
+            pol.end_h3cos_th = 1.1f;
+            pol.end_ep_th = 5.0f;
+            const std::array<uint32_t, 2> ep_ids{20u, 21u};
+            check_status(rt->configure_meta_guard(pol, ep_ids, nullptr), "configure meta guard");
+            check(rt->meta_guard_enabled(), "meta guard must be enabled");
+
+            std::vector<float> lg(kUnpaddedVocab);
+            uint32_t pos = 0u;
+            check_status(rt->run_logits(10u, pos++, lg.data(), nullptr), "meta start thinking");
+            auto snap = rt->meta_snapshot();
+            check(snap.in_thinking == 1u && snap.think_steps == 0u, "meta entered thinking");
+
+            const std::array<uint32_t, 20> seq{
+                20u, 31u, 32u, 33u, 34u, 35u, 36u, 37u,
+                20u, 31u, 32u, 33u, 34u, 35u, 36u, 37u,
+                21u, 40u, 41u, 42u
+            };
+            for (uint32_t i = 0u; i < seq.size(); ++i) {
+                check_status(rt->run_logits(seq[i], pos++, lg.data(), nullptr), "meta step");
+                snap = rt->meta_snapshot();
+                const float ref_h = cpu_entropy(lg);
+                check(std::fabs(snap.last_h - ref_h) < 1e-3f, "GPU meta entropy matches CPU reference");
+            }
+            check(snap.think_steps == 20u, "meta think_steps == 20");
+            check(snap.ep_count == 3u, "meta ep_count == 3");
+            check(snap.h3cos_count == 4u, "meta h3cos_count == 4");
+            check(snap.rep8_max == 2u, "meta rep8_max == 2");
+            check(snap.flagged == 1u, "meta flagged == 1");
+            check(snap.decision == kInkling2McuMetaDecisionAbstainCap, "meta triggered cap decision");
+
+            pol.s1_t_cap = 100u;
+            check_status(rt->configure_meta_guard(pol, ep_ids, nullptr), "reconfigure meta guard drift");
+            meta_states.reset();
+            pos = 0u;
+            check_status(rt->run_logits(10u, pos++, lg.data(), nullptr), "meta drift start");
+            for (uint32_t i = 0u; i < 18u; ++i) {
+                check_status(rt->run_logits(seq[i], pos++, lg.data(), nullptr), "meta drift step");
+            }
+            snap = rt->meta_snapshot();
+            check(snap.decision == kInkling2McuMetaDecisionContinue, "meta drift still continue before end_msg");
+            check_status(rt->run_logits(12u, pos++, lg.data(), nullptr), "meta drift end_msg");
+            snap = rt->meta_snapshot();
+            check(snap.in_thinking == 0u, "meta exited thinking on end_msg");
+            check(snap.decision == kInkling2McuMetaDecisionAbstainDrift, "meta triggered drift decision on end_msg");
+            std::printf("[meta_guard] last_h=%.4f h3cos_mean=%.4f ep_rate=%.1f rep8=%u dec=%u\n",
+                        snap.last_h,
+                        snap.h3cos_count ? (snap.h3cos_sum / static_cast<float>(snap.h3cos_count)) : 0.0f,
+                        snap.last_ep_rate, snap.rep8_max, snap.decision);
+            check_status(rt->shutdown(), "shutdown meta-guard runtime");
+        }
+
         std::puts("test_inkling2_mcu_gpu: PASS");
         return 0;
     } catch (const std::exception& e) {

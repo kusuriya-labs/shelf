@@ -823,6 +823,30 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
             return kMcuWgpCmdMtpDraftStep;
         }
+        if (mcu_control_predicate((node.flags & kMcuNodeInWgpMetaGuard) != 0u)) {
+            if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
+                runtime_bindings[bind_pc].enabled == 0u)) {
+                pc = node.next == kMcuNoNext ? pc + 1u : node.next;
+                continue;
+            }
+            const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
+            if (mcu_control_predicate(src == nullptr || src->source == 0ull)) {
+                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
+                          node.variant_id, 0u);
+                faulted = true;
+                break;
+            }
+            const auto* ptr_arg =
+                reinterpret_cast<const McuPtrArg*>(src->source + src_off);
+            mb->meta_guard_args =
+                reinterpret_cast<const McuMetaGuardArgs*>(ptr_arg->ptr);
+            ctx.cached_read = cached_read;
+            ctx.resume_pc = node.next == kMcuNoNext ? pc + 1u : node.next;
+            ctx.resume_rule_idx = 0xFFFFFFFFu;
+            ctx.resume_active = 1u;
+            ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
+            return kMcuWgpCmdMetaGuard;
+        }
         if (mcu_control_predicate((node.flags & kMcuNodeMtpLoopBranch) != 0u)) {
             const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
             if (mcu_control_predicate(src == nullptr || src->source == 0ull)) {
@@ -1198,7 +1222,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                      cursor < stop_pc && guard < node_count; ++guard) {
                     const McuPlanNode cand = plan[cursor];
                     if (mcu_control_predicate((cand.flags & kMcuNodeEnd) != 0u)) break;
-                    if (mcu_control_predicate((cand.flags & (kMcuNodeDynamicMoE | kMcuNodeInWgpRouter | kMcuNodeInWgpCombineHc4 | kMcuNodeInWgpMtpAccept | kMcuNodeInWgpMtpDraftStep | kMcuNodeMtpLoopBranch | kMcuNodeWaitChain)) != 0u)) break;
+                    if (mcu_control_predicate((cand.flags & (kMcuNodeDynamicMoE | kMcuNodeInWgpRouter | kMcuNodeInWgpCombineHc4 | kMcuNodeInWgpMtpAccept | kMcuNodeInWgpMtpDraftStep | kMcuNodeInWgpMetaGuard | kMcuNodeMtpLoopBranch | kMcuNodeWaitChain)) != 0u)) break;
                     if (mcu_control_predicate((cand.flags & kMcuNodeWait) != 0u)) {
                         crossed_wait = true;
                         cursor = cand.next == kMcuNoNext ? cursor + 1u

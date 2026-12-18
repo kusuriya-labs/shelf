@@ -961,6 +961,13 @@ void shelf_gpu_mcu_inkling2_exl3_decode_backbone(
                                 (static_cast<uint32_t>(to_bf16(mv.w * inv * hi_bf16(nw.y)).data) << 16u);
                         if (!fuse_head) *reinterpret_cast<uint2*>(out + elem_off) = dst;
                         if (fuse_qkv || fuse_head) *reinterpret_cast<uint2*>(s_act + lane * 4u) = dst;
+                        if (fuse_head && args.meta_h3_cur != nullptr) {
+                            float* hp = args.meta_h3_cur + elem_off;
+                            hp[0] = mv.x * inv * lo_bf16(nw.x);
+                            hp[1] = mv.y * inv * hi_bf16(nw.x);
+                            hp[2] = mv.z * inv * lo_bf16(nw.y);
+                            hp[3] = mv.w * inv * hi_bf16(nw.y);
+                        }
                     } else {
                         const float4 gg = *reinterpret_cast<const float4*>(
                             args.decode_message + static_cast<size_t>(j) * kInkling2McuHidden + elem_off);
@@ -1965,6 +1972,10 @@ __device__ __forceinline__ void lm_head_exl3_rate12_body(const Inkling2McuLmHead
     float best_v = -INFINITY;
     int32_t best_id = INT32_MAX;
     bool saw_nonfinite = false;
+    const bool track_ent = (a.block_z != nullptr && a.block_s != nullptr);
+    float ent_m = -INFINITY;
+    float ent_z = 0.0f;
+    float ent_s = 0.0f;
 
     for (uint32_t nb = uniform_u32(blockIdx.x); nb < total_nb; nb += stride_nb) {
         const uint32_t local_nt = nb * 8u + warp;
@@ -2038,6 +2049,22 @@ __device__ __forceinline__ void lm_head_exl3_rate12_body(const Inkling2McuLmHead
                             }
                         }
                     }
+                    if (track_ent && isfinite(capped)) {
+                        if (capped > ent_m) {
+                            const float d = ent_m - capped;
+                            const float sc = (isfinite(ent_m) && d > -25.0f) ? expf(d) : 0.0f;
+                            ent_s = (sc > 0.0f) ? ((ent_s + ent_z * (capped - ent_m)) * sc) : 0.0f;
+                            ent_z = (sc > 0.0f) ? (ent_z * sc + 1.0f) : 1.0f;
+                            ent_m = capped;
+                        } else {
+                            const float d = capped - ent_m;
+                            if (d > -25.0f) {
+                                const float e = expf(d);
+                                ent_z += e;
+                                ent_s += e * (-d);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2069,6 +2096,33 @@ __device__ __forceinline__ void lm_head_exl3_rate12_body(const Inkling2McuLmHead
         if (tid == 0u) {
             a.block_max_val[blockIdx.x] = s_bval[0];
             a.block_max_id[blockIdx.x] = s_bid[0];
+        }
+    }
+
+    if (track_ent) {
+        if (warp == 0u) {
+            float bm = ent_m;
+#pragma unroll
+            for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                const float om = __shfl_xor(bm, off, 32);
+                if (isfinite(om) && (!isfinite(bm) || om > bm)) bm = om;
+            }
+            const float d = ent_m - bm;
+            const float sc = (isfinite(ent_m) && isfinite(bm) && d > -25.0f) ? expf(d) : 0.0f;
+            float tz = (sc > 0.0f) ? (ent_z * sc) : 0.0f;
+            float ts = (sc > 0.0f) ? ((ent_s + ent_z * (bm - ent_m)) * sc) : 0.0f;
+#pragma unroll
+            for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                tz += __shfl_xor(tz, off, 32);
+                ts += __shfl_xor(ts, off, 32);
+            }
+            if (lane == 0u) {
+                if constexpr (!kArgmaxOnly) {
+                    a.block_max_val[blockIdx.x] = bm;
+                }
+                a.block_z[blockIdx.x] = tz;
+                a.block_s[blockIdx.x] = ts;
+            }
         }
     }
 }

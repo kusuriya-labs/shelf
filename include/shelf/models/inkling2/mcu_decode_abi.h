@@ -2,6 +2,7 @@
 
 #include <shelf/core/memory/types.h>
 #include <shelf/models/inkling2/gpu_ops.h>
+#include <shelf/components/gpu_mcu/execution/meta_guard_abi.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,19 @@ inline constexpr uint32_t kInkling2McuHistoryRing = 16u;
 inline constexpr uint32_t kInkling2McuLmHeadBlocks = 128u;
 inline constexpr uint32_t kInkling2McuDefaultBurst = 16u;
 inline constexpr uint32_t kInkling2McuMaxBurst = 32u;
+inline constexpr uint32_t kInkling2McuMetaH3Win = ::shelf::runtime::gpu_mcu::kMcuMetaH3Win;
+inline constexpr uint32_t kInkling2McuMetaRepHist = ::shelf::runtime::gpu_mcu::kMcuMetaRepHist;
+inline constexpr uint32_t kInkling2McuMetaBitmapWords = ::shelf::runtime::gpu_mcu::kMcuMetaBitmapWords;
+
+inline constexpr uint32_t kInkling2McuMetaDecisionContinue =
+    ::shelf::runtime::gpu_mcu::kMcuMetaDecisionContinue;
+inline constexpr uint32_t kInkling2McuMetaDecisionAbstainCap =
+    ::shelf::runtime::gpu_mcu::kMcuMetaDecisionAbstainCap;
+inline constexpr uint32_t kInkling2McuMetaDecisionAbstainDrift =
+    ::shelf::runtime::gpu_mcu::kMcuMetaDecisionAbstainDrift;
+
+using Inkling2McuMetaPolicy = ::shelf::runtime::gpu_mcu::McuMetaGuardPolicy;
+using Inkling2McuMetaState = ::shelf::runtime::gpu_mcu::McuMetaGuardState;
 
 inline constexpr const char* kGpuMcuInkling2Exl3BackboneSymbol =
     "shelf_gpu_mcu_inkling2_exl3_decode_backbone";
@@ -182,6 +196,7 @@ struct Inkling2McuDecodeArgs {
     int32_t extent;
     uint32_t normalize_values;
     uint32_t unpadded_vocab;
+    float* meta_h3_cur;
 };
 
 struct Inkling2McuLmHeadArgs {
@@ -192,6 +207,8 @@ struct Inkling2McuLmHeadArgs {
     float* logits_out;
     float* block_max_val;
     int32_t* block_max_id;
+    float* block_z;
+    float* block_s;
     uint32_t vocab;
     uint32_t unpadded_vocab;
     uint32_t hidden;

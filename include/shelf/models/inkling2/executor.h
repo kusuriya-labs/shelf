@@ -78,7 +78,16 @@ public:
     bool mcu_decode() const noexcept { return mcu_ != nullptr && mcu_->valid(); }
     bool mcu_shared_wgp() const noexcept { return mcu_ != nullptr && mcu_->shared_wgp(); }
     std::uint32_t mcu_active_grid() const noexcept { return mcu_ != nullptr ? mcu_->active_grid() : 0u; }
-    void reset() noexcept { position_ = 0; features_.clear(); }
+    Status configure_meta_guard(const Inkling2McuMetaPolicy& policy,
+                                std::span<const std::uint32_t> epistemic_token_ids);
+    Status reset_meta_guard();
+    Inkling2McuMetaState meta_snapshot() const noexcept;
+    bool meta_guard_enabled() const noexcept;
+    void reset() noexcept {
+        position_ = 0;
+        features_.clear();
+        if (mcu_ && mcu_->meta_guard_enabled()) (void)mcu_->reset_meta_guard(stream_);
+    }
     // SHELF_INKLING2_FEATURES=1: per position the DSpark taps (partials after visits 4, 22, 40 and the final norm output).
     bool tracing() const noexcept { return host_trace_; }
     // SHELF_INKLING2_FEATURES=device keeps the taps of the latest chunk on the device: [rows][4][hidden] BF16.

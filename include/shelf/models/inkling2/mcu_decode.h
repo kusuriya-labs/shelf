@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace shelf::inkling2 {
@@ -65,6 +66,13 @@ public:
         std::optional<uint32_t> eos_token,
         uint32_t pos_limit,
         hipStream_t stream);
+    Status configure_meta_guard(
+        const Inkling2McuMetaPolicy& policy,
+        std::span<const uint32_t> epistemic_token_ids,
+        hipStream_t stream);
+    Status reset_meta_guard(hipStream_t stream);
+    Inkling2McuMetaState meta_snapshot() const noexcept;
+    bool meta_guard_enabled() const noexcept;
     Status pause() noexcept;
     Status shutdown() noexcept;
     bool valid() const noexcept;
