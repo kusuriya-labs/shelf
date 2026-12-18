@@ -690,21 +690,7 @@ bool mtp_sharded_head_screen_eligible(
 kernel::KVCacheDType mtp_drafter_kv_dtype(
     kernel::KVCacheDType target_kv_dtype) noexcept;
 
-uint32_t mtp_adaptive_drafts_for_batch(
-    uint32_t configured_drafts,
-    uint32_t active_requests,
-    uint32_t k1_min = 3u,
-    uint32_t ar_min = 7u) noexcept;
-
 bool mtp_drafter_can_draft_now(const MtpDrafter& drafter) noexcept;
-
-uint32_t mtp_adaptive_drafts(
-    uint32_t configured_drafts,
-    uint32_t active_requests,
-    bool wide_verify = false,
-    bool multi_rank_async = false,
-    uint32_t world_size = 1u,
-    AsyncVerifyProfile async_verify = AsyncVerifyProfile::Standard) noexcept;
 
 }  // namespace mtp
 

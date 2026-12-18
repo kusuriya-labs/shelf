@@ -191,7 +191,7 @@ GPU効率のためなら内部sub-planを作ってよい。
 ## 最適化後の既定ポリシー再評価チェック
 
 Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を入れた際は、必ず [docs/developer/default_policies.md](docs/developer/default_policies.md) を確認する。
-既定値（`auto_verify_budget (B)`・`k1_min / ar_min`・Graph ON/OFF・Megakernel・推奨トポロジ）およびベンチマーク設定の再評価要否を判断し、結果（変更あり／見直し不要の根拠）をレポートに明記すること。
+既定値（`auto_verify_budget (B)`・Dyn-K・Graph ON/OFF・Megakernel・推奨トポロジ）およびベンチマーク設定の再評価要否を判断し、結果（変更あり／見直し不要の根拠）をレポートに明記すること。
 既定値を変更した場合は、`docs/developer/default_policies.md` の該当行・最終チューニング SHA・日付・見直し候補を同一コミットで同期する。
 
 ---

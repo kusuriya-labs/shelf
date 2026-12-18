@@ -248,16 +248,6 @@ uint32_t mtp_head_screen_hot() noexcept {
         : static_cast<uint32_t>(parsed);
 }
 
-bool mtp_adaptive_k_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHELF_MTP_ADAPTIVE_K");
-        if (value == nullptr || value[0] == '\0') return true;
-        return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
-               std::strcmp(value, "no") != 0;
-    }();
-    return enabled;
-}
-
 bool mtp_draft0_graph_enabled() noexcept {
     static const bool enabled = [] {
         const char* value = std::getenv("SHELF_MTP_DRAFT0_GRAPH");
@@ -297,16 +287,6 @@ hipError_t alloc_mapped_pinned_int32(std::size_t elems, int32_t*& host_out, int3
         return hipSuccess;
     }
     return hipHostMalloc(reinterpret_cast<void**>(&host_out), bytes, hipHostMallocDefault);
-}
-
-uint32_t mtp_adaptive_threshold_env(const char* name, uint32_t fallback) noexcept {
-    const char* value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0') return fallback;
-    char* end = nullptr;
-    const unsigned long parsed = std::strtoul(value, &end, 10);
-    if (*value < '0' || *value > '9' || *end != '\0' || parsed == 0ul ||
-        parsed > UINT32_MAX) return fallback;
-    return static_cast<uint32_t>(parsed);
 }
 
 struct DraftPipelineGuard {
@@ -7476,51 +7456,6 @@ Status mtp_cache_target_hidden(
     uint32_t dst_row,
     hipStream_t stream) {
     return cache_target_hidden(drafter, target, row_base, rows, dst_row, stream);
-}
-
-uint32_t mtp_adaptive_drafts_for_batch(
-    uint32_t configured_drafts,
-    uint32_t active_requests,
-    uint32_t k1_min,
-    uint32_t ar_min) noexcept {
-    if (configured_drafts == 0u || active_requests == 0u) return configured_drafts;
-    if (ar_min != 0u && active_requests >= ar_min) return 0u;
-    if (k1_min != 0u && active_requests >= k1_min) {
-        return std::min(configured_drafts, 1u);
-    }
-    return configured_drafts;
-}
-
-uint32_t mtp_adaptive_drafts(
-    uint32_t configured_drafts,
-    uint32_t active_requests,
-    bool wide_verify,
-    bool multi_rank_async,
-    uint32_t world_size,
-    AsyncVerifyProfile async_verify) noexcept {
-    if (!mtp_adaptive_k_enabled()) return configured_drafts;
-    static const uint32_t k1_min = mtp_adaptive_threshold_env("SHELF_MTP_ADAPTIVE_K1_MIN", 0u);
-    static const uint32_t ar_min = mtp_adaptive_threshold_env("SHELF_MTP_ADAPTIVE_AR_MIN", 0u);
-    uint32_t default_k1_min = wide_verify ? 17u : 3u;
-    uint32_t default_ar_min = wide_verify ? 25u : 7u;
-    if (!wide_verify && multi_rank_async) {
-        if (async_verify == AsyncVerifyProfile::FlashNext && world_size >= 4u) {
-            const bool fast_verify =
-                world_size == 4u && (configured_drafts == 2u || configured_drafts == 3u);
-            default_ar_min = fast_verify ? 17u : 4u;
-        } else if (async_verify != AsyncVerifyProfile::Standard) {
-            default_ar_min = configured_drafts >= 2u ? 17u : 9u;
-        } else if (world_size >= 4u) {
-            default_ar_min = 5u;
-        } else {
-            default_ar_min = configured_drafts >= 3u ? 17u : 9u;
-        }
-        default_k1_min = default_ar_min;
-    }
-    return mtp_adaptive_drafts_for_batch(
-        configured_drafts, active_requests,
-        k1_min ? k1_min : default_k1_min,
-        ar_min ? ar_min : default_ar_min);
 }
 
 }  // namespace shelf::runtime::mtp

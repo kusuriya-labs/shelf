@@ -639,14 +639,14 @@ int main() {
         batch_cfg.serial_verify = false;
         auto batch_res = runtime::mtp::create_mtp_spec_batch_context(
             executor, drafter_input, gdn_pool, arena, stream, batch_cfg, 2u);
-        check(batch_res.ok(), "create adaptive batch context");
+        check(batch_res.ok(), "create budget batch context");
         if (batch_res.ok()) {
             runtime::mtp::MtpSpecBatchContext batch_ctx = batch_res.release();
             auto s0_res = state::create_paged_sequence_state(
                 seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
             auto s1_res = state::create_paged_sequence_state(
                 seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
-            check(s0_res.ok() && s1_res.ok(), "adaptive batch seqs create");
+            check(s0_res.ok() && s1_res.ok(), "budget batch seqs create");
             if (s0_res.ok() && s1_res.ok()) {
                 PagedSequenceState s0 = s0_res.release();
                 PagedSequenceState s1 = s1_res.release();
@@ -658,7 +658,7 @@ int main() {
                 auto pre1 = runtime::mtp::mtp_spec_prefill(
                     *batch_ctx.drafters[1], executor, s1, p1.data(),
                     static_cast<uint32_t>(p1.size()), sampling);
-                check(pre0.ok() && pre1.ok(), "adaptive batch prefills ok");
+                check(pre0.ok() && pre1.ok(), "budget batch prefills ok");
                 if (pre0.ok() && pre1.ok()) {
                     int32_t pend0 = pre0.value().pending_token;
                     int32_t pend1 = pre1.value().pending_token;
@@ -679,32 +679,32 @@ int main() {
                         slots[1].remaining_tokens = 16u;
                         slots[1].ignore_eos = true;
                         auto stepped = runtime::mtp::mtp_spec_step_batch(batch_ctx, slots);
-                        check(stepped.ok(), "adaptive K=0 batched decode ok: " +
+                        check(stepped.ok(), "budget K=0 batched decode ok: " +
                                                 stepped.status().message());
                         if (!stepped.ok()) break;
                         check(stepped.value().draft_forwards == 0u,
-                              "adaptive K=0 runs zero draft forwards");
+                              "budget K=0 runs zero draft forwards");
                         check(stepped.value().verify_chunks == 1u,
-                              "adaptive K=0 batches decode into one forward");
+                              "budget K=0 batches decode into one forward");
                         check(stepped.value().slots[0].emitted_count == 1u &&
                                   stepped.value().slots[1].emitted_count == 1u,
-                              "adaptive K=0 emits 1 token per slot");
+                              "budget K=0 emits 1 token per slot");
                         pend0 = stepped.value().slots[0].pending_token;
                         pend1 = stepped.value().slots[1].pending_token;
                     }
                     check(batch_ctx.drafters[0]->kv_valid_from > 0u &&
                               batch_ctx.drafters[0]->needs_block_align,
-                          "adaptive K=0 records kv_valid_from and block align flag");
+                          "budget K=0 records kv_valid_from and block align flag");
                     auto& d = *batch_ctx.drafters[0];
                     auto snapshot = runtime::mtp::mtp_save_draft_snapshot(d, s0.position, stream);
-                    check(snapshot.ok(), "save adaptive KV gap");
+                    check(snapshot.ok(), "save budget KV gap");
                     if (snapshot.ok()) {
                         const auto expected_from = d.kv_valid_from;
                         check(runtime::mtp::mtp_drafter_reset_sequence(d, stream).ok(),
-                              "reset adaptive drafter");
+                              "reset budget drafter");
                         check(runtime::mtp::mtp_restore_draft_snapshot(d, snapshot.value(), stream).ok() &&
                                   d.kv_valid_from == expected_from && d.needs_block_align && !d.sink_valid,
-                              "restore adaptive KV gap");
+                              "restore budget KV gap");
                     }
                     runtime::mtp::MtpSpecBatchSlot slot{};
                     slot.drafter = &d;
@@ -717,19 +717,19 @@ int main() {
                     for (unsigned round = 0; round < 4u; ++round) {
                         const bool aligned = d.last_position % 4u == 0u;
                         auto resumed = runtime::mtp::mtp_spec_step_batch(batch_ctx, {&slot, 1u});
-                        check(resumed.ok(), "adaptive resume: " + resumed.status().message());
+                        check(resumed.ok(), "budget resume: " + resumed.status().message());
                         if (!resumed.ok()) break;
                         check((resumed.value().draft_forwards != 0u) == aligned,
-                              "adaptive resume follows four-token boundary");
+                              "budget resume follows four-token boundary");
                         if (aligned) break;
                         slot.pending_token = resumed.value().slots[0].pending_token;
                     }
                 }
-                check(state::release_paged_sequence_state(s0, stream).ok(), "adaptive s0 release");
-                check(state::release_paged_sequence_state(s1, stream).ok(), "adaptive s1 release");
+                check(state::release_paged_sequence_state(s0, stream).ok(), "budget s0 release");
+                check(state::release_paged_sequence_state(s1, stream).ok(), "budget s1 release");
             }
             check(runtime::mtp::shutdown_mtp_spec_batch_context(batch_ctx).ok(),
-                  "adaptive batch shutdown");
+                  "budget batch shutdown");
         }
     }
 

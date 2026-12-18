@@ -433,10 +433,6 @@ struct MtpDeferredWarmup {
 };
 
 struct MtpServeContext {
-    bool wide_verify = false;
-    bool multi_rank_async = false;
-    runtime::mtp::AsyncVerifyProfile async_verify = runtime::mtp::AsyncVerifyProfile::Standard;
-    uint32_t world_size = 1u;
     bool enabled = false;
     uint32_t drafts = 4;
     bool c1_auto_candidate = false;
@@ -1105,16 +1101,6 @@ struct ServeController::Impl {
         if (mtp.spec_verify_budget != 0u) {
             return std::min(mtp.spec_verify_budget, mtp.batch.max_rows);
         }
-        const char* adaptive_env = std::getenv("SHELF_MTP_ADAPTIVE_K");
-        if (adaptive_env != nullptr && adaptive_env[0] == '0' && adaptive_env[1] == '\0') {
-            return 0u;
-        }
-        const char* k1_env = std::getenv("SHELF_MTP_ADAPTIVE_K1_MIN");
-        const char* ar_env = std::getenv("SHELF_MTP_ADAPTIVE_AR_MIN");
-        if ((k1_env != nullptr && k1_env[0] != '\0') ||
-            (ar_env != nullptr && ar_env[0] != '\0')) {
-            return 0u;
-        }
         return mtp.auto_verify_budget;
     }
 
@@ -1131,9 +1117,7 @@ struct ServeController::Impl {
                 ? runtime::spec_auto_ar_fallback_triggered(total_concurrent, eff_budget)
                 : (total_concurrent >= eff_budget);
         }
-        return shelf::runtime::mtp::mtp_adaptive_drafts(
-                   mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async,
-                   mtp.world_size, mtp.async_verify) == 0u;
+        return false;
     }
 
     void mtp_prefill_step(std::vector<ServeEvent>& events) {
@@ -1913,11 +1897,7 @@ struct ServeController::Impl {
         }
         const uint32_t eff_budget = mtp_effective_verify_budget();
         mtp.batch.verify_row_budget = eff_budget;
-        const uint32_t base_drafts = eff_budget != 0u
-            ? mtp.drafts
-            : shelf::runtime::mtp::mtp_adaptive_drafts(
-                  mtp.drafts, 1u, mtp.wide_verify, mtp.multi_rank_async,
-                  mtp.world_size, mtp.async_verify);
+        const uint32_t base_drafts = mtp.drafts;
         if ((eff_budget != 0u && eff_budget <= base_drafts) ||
             base_drafts == 0u || base_drafts != drafter.num_drafts ||
             drafter.num_drafts < 1u || drafter.num_drafts > 4u) {
@@ -2193,17 +2173,9 @@ struct ServeController::Impl {
         const bool has_extra_spec_state =
             state.executor().qsa_state_pool != nullptr ||
             state.executor().ple_conv_state_pool != nullptr;
-        uint32_t runnable_requests = 0u;
-        for (const auto& req : mtp.active) {
-            if (req->generated < req->max_new_tokens) ++runnable_requests;
-        }
         const uint32_t eff_budget = mtp_effective_verify_budget();
         mtp.batch.verify_row_budget = eff_budget;
-        const uint32_t base_drafts = eff_budget != 0u
-            ? mtp.drafts
-            : shelf::runtime::mtp::mtp_adaptive_drafts(
-                  mtp.drafts, runnable_requests, mtp.wide_verify, mtp.multi_rank_async,
-                  mtp.world_size, mtp.async_verify);
+        const uint32_t base_drafts = mtp.drafts;
         for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
             MtpRequest& request = *mtp.active[i];
             if (request.generated >= request.max_new_tokens) continue;
@@ -3384,7 +3356,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         }
         const uint32_t executor_verify_budget = self.state.executor().verify_batch_row_budget();
         const bool serial_verify = self.mtp.batch.drafters.front()->serial_verify;
-        self.mtp.wide_verify =
+        const bool wide_verify =
             self.state.config_.tp == 1u && self.state.config_.expert_parallel == 1u &&
             self.state.config_.pipeline_parallel == 1u && !serial_verify &&
             executor_verify_budget >= 64u;
@@ -3400,7 +3372,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             budget_hook != nullptr && !self.state.executor().cpu_moe &&
             self.state.executor().value_trace == nullptr;
         const uint32_t model_verify_budget =
-            self.mtp.wide_verify
+            wide_verify
                 ? executor_verify_budget
                 : (budget_hook_eligible
                        ? budget_hook(self.state.executor().host_model_state.kv_dtype)
@@ -3409,12 +3381,6 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             model_verify_budget, self.state.config_.tp, self.state.config_.expert_parallel,
             self.state.config_.pipeline_parallel, serial_verify);
         self.mtp.batch.verify_row_budget = self.mtp_effective_verify_budget();
-        self.mtp.multi_rank_async =
-            !self.mtp.wide_verify && !self.mtp.batch.drafters.front()->serial_verify &&
-            self.mtp.batch.rank_workers != nullptr;
-        self.mtp.async_verify = drafter_input.async_verify;
-        self.mtp.world_size = static_cast<uint32_t>(
-            std::max<std::size_t>(1u, self.state.config_.devices.size()));
         for (uint32_t i = 0u; i < max_slots; ++i) {
             self.mtp.free_slots.push_back(max_slots - 1u - i);
         }

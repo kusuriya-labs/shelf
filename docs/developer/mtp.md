@@ -211,13 +211,12 @@ Qwen4-35B-A3B の単一 GPU では、[GPU-MCU の設定](../user/compute.md#gpu-
 - 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。同じラウンドでは、検証バッチの空き枠に境界の要求を 1 行ずつ加える。入りきらない要求と、全要求のドラフト数が 0 のラウンドは `DECODE` で処理する。
 - 各 round では共通の Verify 行予算アロケータ（`include/shelf/runtime/speculative_budget.h`）により、全 active セッションの合計 Verify 行数 `Σ(1 + K_i) <= B` を満たすよう per-session のドラフト数 `K_i` を決定する。
   - `--spec-verify-budget B`（既定は 0 で自動）と `--spec-budget-policy auto|concentrate|balanced`（既定は `auto`）を指定できる。Qwen4-35B-A3B と Qwen3.8-Flash-Next の ROTG4 構成では、最大 4 GPU まで [自動予算の適用条件](default_policies.md#自動予算の適用条件) に従う。
-  - `auto` ポリシーは余剰行 `B - c` が適格セッション数以上（`floor((B - c) / c) >= 1`）の間は `balanced` で均等配分し（`B = 64` では `c <= 21` で全員 `K = 2`、`c = 22..31` で `K = 2 / 1` 混在、`c = 32` で全員 `K = 1` の 1 ドラフト実行）、`B = 0` かつ `policy = auto` の自動運用時に `c > B / 2`（`B = 64` では `c >= 33`）へ達した場合は安全に AR へフォールバックする。明示的に `--spec-verify-budget B` または `--spec-budget-policy concentrate` を指定した場合は自動 AR フォールバックを適用せず、逼迫域でも `concentrate` により上位セッションへフル `K` を集中配分できる。
+  - `auto` ポリシーは余剰行 `B - c` が適格セッション数以上（`floor((B - c) / c) >= 1`）の間は `balanced` で均等配分し（`B = 64` では `c <= 21` で全員 `K = 2`、`c = 22..31` で `K = 2 / 1` 混在、`c = 32` で全員 `K = 1` の 1 ドラフト実行）、予算の指定値が 0、実効予算 `B > 0` かつ `policy = auto` の自動運用時に `c > B / 2`（`B = 64` では `c >= 33`）へ達した場合は安全に AR へフォールバックする。明示的に `--spec-verify-budget B` または `--spec-budget-policy concentrate` を指定した場合は自動 AR フォールバックを適用せず、逼迫域でも `concentrate` により上位セッションへフル `K` を集中配分できる。
   - `concentrate` は各セッションの受理率 EMA と粘着ヒステリシス（`fairness_quantum` ラウンド内の継続ボーナス＋待機セッションへの穏やかな aging）に基づき、上位の eligible セッションへ優先的にフル `K` を集中配分し、残りを `K = 0`（1 行アンカー）とする。`needs_block_align` 待ちで当ステップのドラフトが不可能なスロットは割当前に `eligible = false` として除外する。
   - `K = 0` のスロットはドラフタ forward を実行せず、同じ Target Verify チャンクに 1 行アンカーとして混載する（全スロットが `K = 0` のラウンドやチャンク超過分は単一のバッチ `DECODE` forward で実行する）。
   - AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
     （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
-  - 行予算を使わない分割ドラフターの非同期実行では、Qwen4Exp のうち Flash-Next の構成（隠れ層の幅 2,560、48 層、512 エキスパートから 10 個を選択）で 4 ランクかつ K=2 または K=3 の場合、実行可能な要求が 16 件までは設定した K を使い、17 件から AR に切り替える。4 ランクの他の K と 5 ランク以上では 4 件から AR に切り替える。ほかの Qwen4Exp 構成および 2 ランクの Flash-Next では、K=1 は 9 件、K≥2 は 17 件から AR に切り替える。事前充填後のドラフターの暖機と各ラウンドで同じ判定規則を使う。
-  - 正の `--spec-verify-budget` は適応制御の環境変数より優先する。明示予算がない場合の固定 K としきい値の指定方法は[環境変数](../user/env_vars.md)を参照。
+  - 実効予算が 0 の場合、事前充填後の暖機と各ラウンドで同時要求数による制限を設けず、設定した K を上限にする。単一要求の GPU-MCU は [Dyn-K](../user/env_vars.md) により候補の得点差に応じて検証を早める。
 - 融合 verify ではチャンク内の要求を 1 回の forward で検証する。
   ラウンドごとに要求数と検証幅が変わる（下記「verify の行数と出力の比較」）。
 - `token` event を request ごとに emit し、`done` で `generated_ids` を返す。
@@ -268,8 +267,7 @@ TP mirror を restore する。同じ checkpoint には `MtpDraftSnapshot` も�
 `attention_tuning_rows = 1` を使い、複数要求では実際の行数を使う。
 
 縮約順や実行カーネルが変わると、上位候補のスコアが近い位置で選択される ID が変わりうる。
-通常の AR と MTP では事前充填と生成を組み合わせる順序も異なる。適応制御の変更を検証する場合は、
-同じ入力と生成長で、比較元に同じしきい値を明示した場合の生成列も照合する。
+通常の AR と MTP では事前充填と生成を組み合わせる順序も異なる。検証時は入力、生成長、行予算、Dyn-K の設定をそろえて生成列を照合する。
 Wavefront は既定で無効であり、有効にすると最大 4 要求ずつ検証する。
 
 ## verify の 1 forward 上限
@@ -560,7 +558,7 @@ required test:
   `test_compute_mtp_drafts_reject_over_ceiling`
 - `test_mtp_prefill_batch` / `test_mtp_prefill_1tok`（1 トークン prefill 時のバッチ集計・prefix-cache 残余 1 トークン回帰・複数スロット N-gram ハイブリッド検証）
 - `test_mtp_batch_ops`（`launch_mtp_restore_spec_state_batch`・`launch_mtp_depth_handoff`・`launch_mtp_sharded_argmax_handoff` のビット一致および境界検証）
-- `test_mtp_reserve`（マルチ GPU 3-bit `head_screen` 予約・精査ブロック配分・適応 K しきい値検証）
+- `test_mtp_reserve`（マルチ GPU 3-bit `head_screen` 予約・精査ブロック配分・モデル構成の判定）
 
 optional external test:
 
