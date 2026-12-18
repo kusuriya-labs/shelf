@@ -409,7 +409,7 @@ void build_synthetic_weights(shelf::gpu::GpuArena& arena,
         f.gate_experts = shared_gate_exp;
         f.up_experts = shared_up_exp;
         f.down_experts = shared_down_exp;
-        f.experts = {256u, 256u, 0u};
+        f.num_experts = 256u;
         f.gate_experts_host = make_empty_host(512u, H);
         f.up_experts_host = make_empty_host(512u, H);
         f.down_experts_host = make_empty_host(H, 512u);

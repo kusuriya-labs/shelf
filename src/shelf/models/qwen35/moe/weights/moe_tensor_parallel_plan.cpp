@@ -75,10 +75,6 @@ Result<TensorPartitionPlan> build_qwen35moe_tensor_partition_plan(
             "build_qwen35moe_tensor_partition_plan: num_experts is 0 (not a MoE config)",
             __FILE__, __LINE__);
     }
-    if ((config.ffn.num_experts % tp_size) != 0) {
-        return Status::unsupported(
-            "qwen35moe tp requires num_experts divisible by tp_size", __FILE__, __LINE__);
-    }
     const uint64_t shared_intermediate = config.ffn.shared_expert_intermediate_size;
     if (shared_intermediate == 0) {
         return Status::invalid_argument("qwen35moe tp requires shared_expert_intermediate_size",

@@ -38,7 +38,7 @@ void check_packed_kv() {
 
 void check_dump_logits(const Path& model_dir, int tp) {
     setenv("SHELF_HY4_LM_HEAD_TP", "1", 1);
-    Checkpoint model(model_dir, resolve_engram(model_dir), {}, make_tp_owners(tp == 4 ? 4 : 1), 1, tp);
+    Checkpoint model(model_dir, resolve_engram(model_dir), {}, make_tp_owners(tp == 4 ? 4 : 1), tp);
     share_tp_weights(model);
     Residency gpu(model, 64);
     if (tp == 2) {

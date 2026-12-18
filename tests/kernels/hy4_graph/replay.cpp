@@ -96,14 +96,13 @@ void check_capture_failure(Residency &gpu) {
 }
 
 void compare(const Path &body, const Path &draft, int ranks) {
-    Checkpoint model(body, resolve_engram(body), draft, Owners{}, 1, 1);
+    Checkpoint model(body, resolve_engram(body), draft, Owners{}, 1);
     share_expert_weights(model);
     Residency gpu(model, 2080);
     auto status = gpu.reserve();
     if (!status.ok())
         throw std::runtime_error(status.message());
     gpu.upload();
-    logical_ranks(gpu, ranks);
     if (ranks == 1)
         check_sliding_chunks(gpu);
     auto verify_run = [&](int k) {
@@ -131,7 +130,7 @@ void compare(const Path &body, const Path &draft, int ranks) {
         gpu.draft_tokens = default_draft_tokens;
     }
     check_capture_failure(gpu);
-    printf("ep=%d k=%d target=7/7 draft=7/7 target_captures=4 draft_captures=2 capture_fallback=pass\n", ranks, gpu.draft_tokens);
+    printf("ranks=%d k=%d target=7/7 draft=7/7 target_captures=4 draft_captures=2 capture_fallback=pass\n", ranks, gpu.draft_tokens);
     gpu.shutdown();
 }
 

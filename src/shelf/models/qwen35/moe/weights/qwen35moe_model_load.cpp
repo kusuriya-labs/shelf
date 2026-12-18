@@ -265,18 +265,11 @@ uint64_t moe_expert_group_bytes(const MoeExpertGroupPlan& plan) {
 
 Status moe_ffn_weights_match(const MoeFfnWeights& w, const MoeExpertGroupPlan& plan,
                              const MoeFfnConfig& ffn) {
-    if (plan.global_experts != ffn.num_experts ||
+    if (plan.experts != ffn.num_experts ||
         plan.w13_gate_rows * plan.tp_size != ffn.moe_intermediate_size ||
         plan.w13_up_rows * plan.tp_size != ffn.moe_intermediate_size)
         return Status::invalid_argument(
             "moe plan: expert group geometry differs from the config", __FILE__, __LINE__);
-    if (plan.ep_size == 0u || plan.ep_rank >= plan.ep_size ||
-        plan.experts * plan.ep_size != plan.global_experts ||
-        plan.expert_begin != plan.ep_rank * plan.experts)
-        return Status::invalid_argument(
-            "moe plan: the expert range does not split the config's expert count", __FILE__,
-            __LINE__);
-
     Status st = Status::make_ok();
     if (w.expert_w13.encoding == ::shelf::weights::MatrixEncoding::Bf16 &&
         ::shelf::weights::matrix_payload(w.expert_w13)) {
@@ -339,7 +332,7 @@ Status moe_ffn_weights_match(const MoeFfnWeights& w, const MoeExpertGroupPlan& p
     const uint32_t hidden = plan.w13_cols;
     // The router selects over every expert of the config on every rank: a rank that owned
     // only its own slice of the logits would select a different set of experts.
-    if (w.router.rows != plan.global_experts || w.router.cols != hidden)
+    if (w.router.rows != plan.experts || w.router.cols != hidden)
         return Status::invalid_argument(
             "moe router: shape is not [global experts, hidden]", __FILE__, __LINE__);
     if (w.shared_gate.rows != 1u || w.shared_gate.cols != hidden)
@@ -367,14 +360,10 @@ Status moe_ffn_weights_match(const MoeFfnWeights& w, const MoeExpertGroupPlan& p
 }
 
 Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
-                                  const Qwen35MoeTextConfig& config, std::uint32_t ep_size,
-                                  std::uint32_t ep_rank, std::uint32_t tp_size,
+                                  const Qwen35MoeTextConfig& config,
+                                  std::uint32_t tp_size,
                                   std::uint32_t tp_rank,
                                   const ::shelf::runtime::PipelineStage& stage) {
-    if (ep_size == 0u) {
-        ep_size = 1u;
-        ep_rank = 0u;
-    }
     if (weights.layers.size() != config.num_hidden_layers) {
         return Status::invalid_argument(
             "Qwen35MoeModel: layer count does not match the config",
@@ -393,7 +382,7 @@ Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
     for (std::size_t l = lo; l < hi; ++l) {
         st = qhy::validate_hybrid_layer_body(weights.layers[l], config, l);
         if (!st.ok()) return st;
-        auto plan = build_moe_expert_group_plan(config, l, ep_size, ep_rank, tp_size, tp_rank);
+        auto plan = build_moe_expert_group_plan(config, l, tp_size, tp_rank);
         if (!plan.ok()) return plan.status();
         st = moe_ffn_weights_match(weights.layers[l].ffn, plan.value(), config.ffn);
         if (!st.ok()) return st;
@@ -404,15 +393,8 @@ Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
 
 Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
                                   const Qwen35MoeTextConfig& config, std::uint32_t tp_size,
-                                  std::uint32_t tp_rank,
-                                  const ::shelf::runtime::PipelineStage& stage) {
-    return validate_qwen35moe_weights(weights, config, 1u, 0u, tp_size, tp_rank, stage);
-}
-
-Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
-                                  const Qwen35MoeTextConfig& config, std::uint32_t tp_size,
                                   std::uint32_t tp_rank) {
-    return validate_qwen35moe_weights(weights, config, 1u, 0u, tp_size, tp_rank,
+    return validate_qwen35moe_weights(weights, config, tp_size, tp_rank,
                                       ::shelf::runtime::PipelineStage{});
 }
 
@@ -441,8 +423,7 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
     const uint32_t tp_rank = partition != nullptr ? partition->tp_rank : 0u;
     if (partition != nullptr && options.stage.enabled) {
         return Status::unsupported(
-            "a pipeline stage of an expert-axis rank is not wired: one layer would need a "
-            "layer range and an expert range at once",
+            "qwen35moe cannot combine a pipeline stage with tensor parallelism",
             __FILE__, __LINE__);
     }
     if (fs::exists(fs::path(model_dir) / qqm::kQuantizedMetadataFile)) {
@@ -459,7 +440,7 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
     if (!quantized.ok()) return quantized.status();
     const bool bf16 = !quantized.value();
     if ((bf16 || options.load_mtp_layers) &&
-        (partition || options.ep_size > 1u || options.stage.enabled))
+        (partition || options.stage.enabled))
         return Status::unsupported("BF16 MoE experts and MoE MTP require a single device", __FILE__, __LINE__);
 
     gpu::ScopedStagedH2DUploader upload_scope;
@@ -484,18 +465,12 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
                             : "model.language_model.lm_head.weight");
         names.push_back("model.language_model.norm.weight");
     }
-    const std::uint32_t ep_size = options.ep_size == 0u ? 1u : options.ep_size;
-    const std::uint32_t ep_rank = options.ep_rank;
-    if (ep_size == 0u || ep_rank >= ep_size) {
-        return Status::invalid_argument("qwen35moe expert load ep_rank is out of range",
-                                        __FILE__, __LINE__);
-    }
     std::vector<MoeExpertGroupPlan> plans(num_layers);
     for (std::size_t l = layer_lo; l < layer_hi; ++l) {
         const std::vector<std::string> body_names =
             qhy::hf_quantized_layer_body_names(config, l);
         names.insert(names.end(), body_names.begin(), body_names.end());
-        auto plan = build_moe_expert_group_plan(config, l, ep_size, ep_rank, tp_size,
+        auto plan = build_moe_expert_group_plan(config, l, tp_size,
                                                 tp_rank);
         if (!plan.ok()) return plan.status();
         const auto layer_names = bf16 ? fused_names(plan.value().mlp_prefix)
@@ -515,11 +490,8 @@ Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
     Qwen35MoeModelWeights out;
     out.layers.resize(num_layers);
 
-    // Routed expert placement. An expert-axis rank or a pipeline stage cannot describe a
-    // host split that every layer would share, and BF16 experts have their own automatic
-    // placement, so only the quantized single-rank path takes an explicit host count.
     std::uint32_t host_experts_target =
-        (bf16 || options.ep_size > 1u || options.stage.enabled) ? 0u : options.moe_host_experts;
+        (bf16 || options.stage.enabled) ? 0u : options.moe_host_experts;
     if (host_experts_target != 0u) {
         const auto local_experts = static_cast<std::uint32_t>(config.ffn.num_experts);
         if (host_experts_target >= local_experts) {

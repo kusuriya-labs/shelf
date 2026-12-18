@@ -407,7 +407,7 @@ static void executor_verify_budget_tests() {
         shelf::Status arrive(int, const rt::TpSumTarget&, hipStream_t, bool) override {
             return shelf::Status::make_ok();
         }
-    } peer, separate_ep;
+    } peer;
     rt::TensorParallelContext tp{};
     rt::Executor executor;
     auto& hooks = executor.config.custom_decode;
@@ -425,16 +425,7 @@ static void executor_verify_budget_tests() {
     uint32_t storage[4]{};
     peer.view = {storage, storage + 1, storage + 2, storage + 3};
     check(executor.verify_batch_row_budget() == 64u, "peer pair verify budget");
-    tp.ep_enabled = true;
-    tp.axes_overlap = true;
-    executor.ep_barrier = &peer;
-    check(executor.verify_batch_row_budget() == 64u, "overlapping expert pair verify budget");
-    executor.ep_barrier = &separate_ep;
-    check(executor.verify_batch_row_budget() == 0u, "separate expert group uses standard verify budget");
-    executor.ep_barrier = nullptr;
     tp.tp_size = 4u;
-    tp.ep_enabled = false;
-    tp.axes_overlap = false;
     check(executor.verify_batch_row_budget() == 0u, "four ranks without transport use standard verify budget");
     for (uint32_t r = 0u; r < 4u; ++r) {
         peer.view.fg4_inbox[r] = storage;
@@ -448,11 +439,6 @@ static void executor_verify_budget_tests() {
     tp.tp_rank = 4u;
     check(executor.verify_batch_row_budget() == 0u, "four peers reject invalid rank");
     tp.tp_rank = 0u;
-    tp.ep_enabled = true;
-    tp.axes_overlap = true;
-    check(executor.verify_batch_row_budget() == 0u, "four peers reject overlapping expert group");
-    tp.ep_enabled = false;
-    tp.axes_overlap = false;
     peer.view.fg4_flags[3] = nullptr;
     check(executor.verify_batch_row_budget() == 0u, "four peers require all flags");
     peer.view.fg4_flags[3] = storage;

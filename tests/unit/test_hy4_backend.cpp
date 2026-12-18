@@ -110,9 +110,9 @@ int main() {
     test_shared_engram_failure();
     std::array<std::array<bool, 4>, 4> peer{};
     peer[0][1] = peer[1][0] = true;
-    expect(shelf::hy4::graph_topology(1, 2, true, true, peer), "ignore links outside active TP ranks");
+    expect(shelf::hy4::graph_topology(2, true, true, peer), "ignore links outside active TP ranks");
     peer[1][0] = false;
-    expect(!shelf::hy4::graph_topology(1, 2, true, true, peer), "reject one-way TP connectivity");
+    expect(!shelf::hy4::graph_topology(2, true, true, peer), "reject one-way TP connectivity");
     test_hy4_backend_lifecycle();
     if (failed != 0) {
         std::fprintf(stderr, "test_hy4_backend: %d failures\n", failed);

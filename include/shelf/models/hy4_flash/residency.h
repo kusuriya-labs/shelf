@@ -46,7 +46,6 @@ struct alignas(16) PrefillRoutes {
     unsigned masks[4];
 };
 
-void peer_prefill_packet(void *dst, const void *src, int rows, int group, hipStream_t stream);
 
 struct Hy4StepParams {
     int32_t rows;
@@ -119,13 +118,12 @@ struct Residency {
     std::vector<HostExpertLayer> host_expert_layers;
     std::array<std::vector<std::array<int, 42>>, 4> sparse_last;
     size_t prefill_rows() const { return std::min(tokens, size_t(tp_size > 1 ? tp_prefill_rows : max_prefill_chunk)); }
-    int moe_group(int rank) const { return tp_size == 4 ? rank : rank / tp_size; }
+    int moe_group(int rank) const { return tp_size == 4 ? rank : 0; }
     int expert_intermediate() const { return tp_size == 2 ? 768 : 1536; }
     int *sparse_top_slot(int layer, int slot, int rank = 0) const {
         return sparse_top[rank][layer] + (prefill_rows() + slot * max_verify_rows) * 511;
     }
     int ranks = 0;
-    int ep_size = 1;
     int tp_size = 1;
     std::array<int, 4> physical{0, 1, 2, 3};
     std::vector<gpu::GpuArena> arenas;
@@ -134,7 +132,6 @@ struct Residency {
     std::array<hipStream_t, 4> compute{};
     std::array<std::array<int *, 42>, 4> sparse_top{};
     std::array<uint64_t, 4> routed_rows{};
-    std::array<std::array<uint64_t, 4>, 4> transfer_bytes{};
     std::array<std::map<std::string, void *>, 4> folded;
     std::array<std::array<uint8_t *, 42>, 4> cache{};
     std::array<std::array<uint16_t *, 42>, 4> index_keys{};
@@ -169,10 +166,10 @@ struct Residency {
     Residency &operator=(const Residency &) = delete;
     std::array<hipEvent_t, 4> expert_begin{}, expert_end{};
     std::array<double, 4> expert_ms{};
-    double attention_ms = 0, ffn_ms = 0, transfer_ms = 0;
+    double attention_ms = 0, ffn_ms = 0;
     static Status check_batch_topology(int tp_size, int slots);
-    static Status resolve_parallel_topology(int target_devices, bool ep_explicit, int ep_in,
-                                            bool tp_explicit, int tp_in, int &out_ep, int &out_tp,
+    static Status resolve_parallel_topology(int target_devices,
+                                            bool tp_explicit, int tp_in, int &out_tp,
                                             bool &out_auto, int highest_owner = 0);
     Status reserve();
     using PeerProbe = bool (*)(void *dst, int dst_rank, const void *src, int src_rank, size_t bytes,
@@ -187,7 +184,6 @@ struct Residency {
     std::array<hipStream_t, 4> local_expert{};
     std::array<RankEvent, 4> local_ready{}, local_done{};
     std::array<std::array<RankEvent, 4>, 4> bcast_ready{};
-    std::array<std::array<void *, 4>, 4> small_staging{};
     void reserve_experts(int rank, Region &buffer);
     void create_event(RankEvent &event, int rank, unsigned flags = hipEventDisableTiming | hipEventReleaseToSystem);
     void record_event(const RankEvent &event, int rank) const;
@@ -195,14 +191,6 @@ struct Residency {
     void sync_record(const RankEvent &event, bool &recorded, int rank) const;
     void collect_route_counts(int rank);
     static constexpr size_t matrix_bytes = 41 * 512 * 3 * sizeof(Hy4ExpertProjection);
-    size_t transfer_packet_bytes() const {
-        size_t rows = std::min(tokens, size_t(expert_tile_rows));
-        size_t prefill = rows * (1536 * sizeof(uint16_t) + sizeof(PrefillRoutes));
-        size_t decode = max_slots == 1 ? Hy4MoePlan::packet_bytes(Hy4MoePlan::max_rows)
-                                     : Hy4GroupedPlan::packet_bytes(max_slots * (batch_draft ? max_verify_rows : 1));
-        return std::max(prefill, decode);
-    }
-    void transfer(void *dst, int destination, const void *src, int source, size_t bytes, int prefill_rows = 0);
     std::array<std::array<bool, 4>, 4> peer{}, owns_peer{};
     bool push = false;
     bool graph_room = false;
@@ -222,23 +210,20 @@ struct Residency {
     const std::vector<uint8_t> &take_shared_engram(int rank, int group);
     void wait_shared_engram() noexcept;
     uint64_t target_replays = 0, draft_replays = 0;
-    std::array<std::array<std::array<RankEvent, 2>, 4>, 4> ready{}, ack{};
-    std::array<std::array<int, 4>, 4> parity{};
     std::array<void *, 4> tp_recv{};
-    std::array<void *, 4> ep_recv{};
-    std::array<void *, 4> tp_ptr{}, ep_ptr{};
-    std::array<const void *, 4> tp_src_ptr{}, ep_src_ptr{};
-    std::array<size_t, 4> tp_bytes{}, ep_bytes{};
-    std::array<std::array<void *, 4>, 2> tp_ptr_slot{}, ep_ptr_slot{}, tp_bcast_slot{};
-    std::array<std::array<const void *, 4>, 2> tp_src_slot{}, ep_src_slot{};
-    std::array<std::array<size_t, 4>, 2> tp_bytes_slot{}, ep_bytes_slot{}, tp_bcast_bytes_slot{};
-    std::array<int, 4> tp_pair_parity{}, ep_pair_parity{};
+    std::array<void *, 4> tp_ptr{};
+    std::array<const void *, 4> tp_src_ptr{};
+    std::array<size_t, 4> tp_bytes{};
+    std::array<std::array<void *, 4>, 2> tp_ptr_slot{}, tp_bcast_slot{};
+    std::array<std::array<const void *, 4>, 2> tp_src_slot{};
+    std::array<std::array<size_t, 4>, 2> tp_bytes_slot{}, tp_bcast_bytes_slot{};
+    std::array<int, 4> tp_pair_parity{};
     std::array<bool, 4> tp_last_two_shot{};
     static constexpr size_t eager_sync_slots = 64;
     uint32_t *eager_sync_host = nullptr;
     std::array<uint32_t *, 4> eager_sync_dev{};
     std::array<uint32_t *, 4> eager_epoch_dev{};
-    std::array<size_t, 4> eager_tp_cursor{}, eager_ep_cursor{};
+    std::array<size_t, 4> eager_tp_cursor{};
     bool lm_head_tp = false;
     bool lm_host_fallback = false;
     int lm_head_ranks() const { return lm_head_tp ? ranks : 1; }
@@ -254,16 +239,15 @@ struct Residency {
     std::array<std::array<bool, 2>, 4> lm_ready_rec{}, lm_done_rec{}, lm_arrived_rec{}, lm_consumed_rec{};
     int lm_parity = 0;
     std::array<std::array<RankEvent, 2>, 4> tp_ready{}, tp_done{}, tp_arrived{}, tp_consumed{}, tp_ag_done{};
-    std::array<std::array<RankEvent, 2>, 4> ep_ready{}, ep_done{}, ep_arrived{}, ep_consumed{};
-    std::array<std::array<bool, 2>, 4> tp_recorded{}, ep_recorded{};
-    std::array<int, 4> tp_parity{}, ep_parity{};
+    std::array<std::array<bool, 2>, 4> tp_recorded{};
+    std::array<int, 4> tp_parity{};
     std::array<void *, 4> reduce_staging{};
-    std::array<std::unique_ptr<SyncBarrier>, 4> tp_barrier{}, ep_barrier{};
+    std::array<std::unique_ptr<SyncBarrier>, 4> tp_barrier{};
     std::unique_ptr<SyncBarrier> all_barrier, capture_barrier;
     std::atomic<bool> capture_failed{false};
     void abort_collectives();
     void reset_collectives();
-    void reduce_pair(void *data, int rank, size_t bytes, bool ep, GraphCapture *capture = nullptr,
+    void reduce_pair(void *data, int rank, size_t bytes, GraphCapture *capture = nullptr,
                      const float *f32_src = nullptr, uint16_t **bcast_data = nullptr, size_t bcast_bytes = 0,
                      int bcast_owner = -1, bool copy_bcast = false);
     void reduce_tp4(void *data, int rank, size_t bytes, GraphCapture *capture = nullptr,
@@ -278,7 +262,6 @@ struct Residency {
                  GraphCapture *capture);
     void tp_sum_f32_bcast(void *dst_bf16, const float *src_f32, uint16_t *&bcast_data, size_t bcast_bytes,
                           int bcast_owner, int rank, size_t bf16_bytes, GraphCapture *capture = nullptr);
-    void ep_reduce(void *data, int rank, size_t bytes, GraphCapture *capture = nullptr);
     void lm_scatter_hidden(const void *src, size_t bytes, std::array<void *, 4> &dst_out, bool capture = false);
     void lm_gather_argmax(const std::array<const float *, 4> &vals, const std::array<const int *, 4> &ids, int rows,
                           int *out_ids);

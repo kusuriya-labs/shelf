@@ -29,8 +29,7 @@ class Qwen4MoeModel final {
 
     static Result<Qwen4MoeModel> load_from_safetensors(
         const std::string& model_dir, std::uint32_t tp_size, std::uint32_t tp_rank,
-        gpu::GpuArena& arena, hipStream_t stream, const LoadOptions& options = {},
-        std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u);
+        gpu::GpuArena& arena, hipStream_t stream, const LoadOptions& options = {});
 
     static Result<Qwen4MoeModel> adopt(RankWeights&& weights,
                                        qwen4::Qwen4TextConfig config,

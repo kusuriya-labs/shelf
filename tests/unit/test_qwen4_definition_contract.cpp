@@ -148,7 +148,7 @@ q4::moe::Qwen4MoeRankWeights make_weights(const q4::Qwen4TextConfig& config) {
         ffn.gate_experts = experts(kIntermediate, kHidden);
         ffn.up_experts = experts(kIntermediate, kHidden);
         ffn.down_experts = experts(kHidden, kIntermediate);
-        ffn.experts = {kExperts, kExperts, 0u};
+        ffn.num_experts = kExperts;
         ffn.gate_experts_host = empty_host(kIntermediate, kHidden);
         ffn.up_experts_host = empty_host(kIntermediate, kHidden);
         ffn.down_experts_host = empty_host(kHidden, kIntermediate);

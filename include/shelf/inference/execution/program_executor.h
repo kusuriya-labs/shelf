@@ -110,7 +110,6 @@ struct TpSegmentGraphKey {
     uint32_t bucket_m = 0;
     uint32_t dispatch_signature = 0;
     int tp_rank = 0;
-    int ep_rank = 0;
     const void* row_sequence_slots = nullptr;
     const void* decode_attn_partials = nullptr;
     uint32_t decode_attn_partial_bytes = 0;
@@ -133,7 +132,6 @@ struct TpSegmentGraphKey {
     bool has_presence_penalty = false;
     uint32_t graph_flags = 0;
     uint64_t tp_buffer_generation = 0;
-    uint64_t ep_buffer_generation = 0;
     uint32_t tree_committed_end = 0;
     const void* row_positions = nullptr;
     const void* rope_positions = nullptr;
@@ -175,7 +173,6 @@ struct TpWholeProgramGraphSlot {
     hipGraphExec_t exec = nullptr;
     TpSegmentGraphKey key{};
     uint32_t tp_barriers = 0;
-    uint32_t ep_barriers = 0;
     bool has_argmax = false;
     bool valid = false;
 };
@@ -525,8 +522,6 @@ Status execute_program_tp_ranges(
     const ::shelf::runtime::TpExecutionSchedule& schedule,
     ::shelf::runtime::TpBarrierHook* barrier,
     int rank,
-    ::shelf::runtime::TpBarrierHook* ep_barrier = nullptr,
-    int ep_rank = 0,
     size_t begin_dispatch = 0);
 
 Result<HostResolvedValue> resolve_host_value(

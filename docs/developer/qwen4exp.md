@@ -16,24 +16,20 @@ checkpoint を Qwen4 系と判定する。`model_type` は allowlist gate であ
 PLE conv state を shadow slot に保持し（[prefix_cache.md](prefix_cache.md)）、restore 時に
 PLE の n-gram history を復元 prefix で再 seed する。DFlash2 は
 `--dflash2-model-dir` で有効になる。`--mtp` は checkpoint の MTP block を使う。
-単発生成と serve の TP / EP 分割、語彙射影の共有および候補の検証方式は
+単発生成と serve の TP 分割、語彙射影の共有および候補の検証方式は
 [mtp.md](mtp.md) を参照。routed expert は
-`--expert-parallel` で expert ID を分割でき、`--tensor-parallel` が各 expert の
-matrix 軸（gate/up は N、down は K）を分割する。TP と EP の積が device 数になる。
+`--tensor-parallel` に従って各行列の軸（gate/up は N、down は K）を分割する。
 
 `--pipeline-parallel` にも対応する。各 stage は担当する層だけをロードし、
 embedding は先頭、final mixer と lm_head は末尾の stage が持つ。stage 間では
 HyperConnection の stream 全体（`hc_count * hidden_size`）を bf16 で受け渡す。
-routed expert は EP で expert ID を分割し、TP が各 expert の matrix 軸を分割する。
-backbone は TP で分割する。shared expert の分割と担当ランクは EP と TP の構成に応じて決まる。EP=1 では全 expert を複製して TP で matrix を分ける。
-PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce を行う。
 
 ## 2. 重みの形式とロード
 
 | 領域 | checkpoint の形式 | rank の持ち方 |
 | --- | --- | --- |
-| routed expert | EXL3 INT8 / MXFP4 | expert ID を EP rank に分割し、各 expert の matrix を TP rank に分割した rank-3 `MatrixWeight`（EXL3 の不均等分割は Mod-2 / Mod-4） |
-| shared expert | EXL3 / MXFP4 | EP=4 / TP=1 では層ごとの担当ランクが計算。EP=1 / TP>1 で各ランクに 128 要素以上をブロック単位で配分できる場合は行列を分割 |
+| routed expert | EXL3 INT8 / MXFP4 | 全エキスパートの行列を TP ランク間で分割 |
+| shared expert | EXL3 / MXFP4 | 128 要素単位で各ランクに配分できるときは分割し、それ以外はランク 0 が担当 |
 | attention / GDN | EXL3 / MXFP4 / FP8 | TP rank の local head / feature 幅に分割 |
 | PLE table（FP8 shard checkpoint） | FP8 E4M3 per-tensor + BF16 `[1]` | CPU RAM に 1 個を共有 |
 | PLE table（Ngram4 / Ngram5 / Ngram6 / Ngram8） | bundle root の `ngram_manifest.json`（`format: "ngram-q"`）と対応 safetensors shard | CPU RAM に 1 個を共有 |
@@ -47,7 +43,7 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
   量子化形式の alignment 条件を満たす必要がある。EXL3 INT8 は各ブロックの N と K が
   128 の倍数である必要がある。幅 640 では、TP=2 は 3+2、TP=4 は 2+1+1+1 のブロックに分け、
   先頭を担当するランクをエキスパートごとに交代する。[分割条件](multi-gpu.md)を参照。
-  TP=1・EP=1・PP=1 では全層を単一 GPU に配置する。
+  TP=1・PP=1 では全層を単一 GPU に配置する。
 - lm_head は load 時に BF16 から INT8 W32 へオンライン量子化する
   （`--lm-head-int8 0` / `SHELF_LM_HEAD_INT8=0` で無効化）。量子化すると
   vocab-parallel head は `Int8W32`、DFlash2 の sharded proposal も `Int8W32` 経路で
@@ -67,9 +63,7 @@ PP stage 内の EP / TP 展開は実装済みで、TP reduce の後に EP reduce
   残りを VRAM の slot に置く。host plane は `hipHostMallocMapped` で、GPU の grouped
   GEMM が PCIe 越しに読む。expert ごとの配置は device の slot map
   `int32 [layers][local_experts]` が持つ（`>= 0` は VRAM slot、`-1 - slot` は host slot）。
-  `local_experts` は EP で expert ID を分割した後の数（`num_experts / ep_size`）であり、
-  matrix 分割の `expert_tp_size` では変わらない。EP の axes overlap では
-  `tp_size` が 1 でも `ep_size` が 2 以上になりうるため、slot map は `ep_size` を基準にする。
+  `local_experts` は各 TP ランクで `num_experts` と一致する。
   EXL3 expert も同じ offload を使う。trellis / suh / svh を host の
   `host_codes / host_scales / host_row_ref` に置き、marker は全 expert で共通のため
   VRAM の 1 枚を共有する。grouped GEMM は hit/miss を別 launch にし、miss 側の
@@ -129,19 +123,11 @@ AVX2 スレッドプールと Doorbell 領域は executor ごとに保持する�
 ## 3. TP の contract
 
 TP は attention / GDN の matrix 軸、routed expert の matrix 軸、および
-vocab-parallel な lm_head を分割する。EP>1 かつ TP=1 で head 数が EP で割り切れる
-場合、EP rank を backbone の TP 軸にも使う（axes overlap）。このとき routed expert は
-EP 軸だけで分割し、backbone / shared expert は EP group の TP reduce を使う。
+語彙分割に対応する `lm_head` を分割する。
 
 - routed expert は gate/up の N と down の K を TP 分割し、MoE combine の後に
-  TP reduce する。EP>1 では続けて EP reduce する。
-- `ep_size == 4 && expert_tp_size == 1`（EP=4 単独 / `--backbone-tp 2` ハイブリッド）では
-  routed と shared を 1 個の `MoeCombineNode`（`ep_combine = 1`, `tp_combine = 0`）にまとめ、
-  EP group で 1 回だけ reduce して直後の `HYPER_APPLY` と融合する。
-- `ep_size == 4 && expert_tp_size == 1` では `shared_expert` を層ごとに単一オーナー
-  （trunk は `layer_idx % ep_size == ep_rank`、MTP は `ep_rank == 0`）のみが計算し、
-  非オーナーは `shared_expert` の 6 dispatch を完全に省略する。
-- `tp_size == 4 && ep_size == 1`（TP=4 バックボーン＋TP=4/Mod-4 MoE）では、
+  TP グループ内で合算する。
+- `tp_size == 4` では、
   `num_key_value_heads < tp_size`（例: `num_key_value_heads = 2`）の QSA 層で各 KV ヘッドを
   `tp_size / num_key_value_heads` ランクずつ複製し、各ランクがローカル Q ヘッド（6 ヘッド）と
   対応 KV ヘッド（1 ヘッド）を並列計算する。routed expert と shared expert はともに
@@ -150,16 +136,12 @@ EP 軸だけで分割し、backbone / shared expert は EP group の TP reduce �
   `moe_combine + shared_gate (+ sigmoid) + 4-rank P2P one-shot AllReduce + hyper_apply [+ rms_norm]`
   を単一カーネルへ融合して実行する。Prefill では 3 段階階層 ReduceScatter + AllGather（GPU 側原子バリアによる直接実行 `try_direct_sum`）と、
   単一活性平面再利用による Mod-4 対応 MoE 融合 prefill（`prerot_up_swiglu_activate`＋`down` 側 `n_tiles = 2`）を自動適用する。
-  長文脈や少数要求のデコードでは TP=4、事前充填や高並列時の合計スループットを優先する場合は EP=4・Backbone TP=2 が選択肢となる。
   条件ごとの比較は [性能測定](../perf/current.md) に記載する。
-- 共有行列を分割せず、EP の層別担当も使わない構成では、backbone の TP rank 0 が共有エキスパートを計算する。
-- EP=4・expert TP=1 の語彙分割では、backbone の並列度にかかわらず、各 rank が `lm_head` の語彙行を 1/4 ずつ持つ。
+- 共有行列を分割しない場合はランク 0 が共有エキスパートを計算する。
+- TP=4 の語彙分割では各ランクが `lm_head` の語彙行を 1/4 ずつ持つ。
   共有埋め込みを使わず、語彙数を 4 等分できることが前提となる。EXL3 はさらにローカル語彙数が 128 の倍数、
   EXL3 と INT8 W32 は入力幅が 128 の倍数でパディングがない場合に分割する。条件を満たさないヘッドは複製する。
   制約なしの greedy 生成では各 rank の最大値と ID を交換し、全語彙の出力要求では全区間を結合する。
-- `--backbone-tp 2` 指定時（`ep_size == 4, tp_size == 1` かつ head 数が 2 で割り切れる場合）は
-  PCIe スイッチ内ペア（`[0,1]` / `[2,3]`）の `tp_barrier`（attention / GDN）と
-  4 GPU 全体の `ep_barrier`（MoE / `lm_head`）の 2 系統バリアを使用する。
 - attention / GDN は local head / feature 幅で lower し、`o_proj` / `out_proj` の
   後に `tp_combine` する。
 - hyper-connection、router、embedding は replicated。
@@ -402,7 +384,7 @@ expert offload の E2E（TP=2）:
 ```bash
 ./build/shelf-compute --model-dir models/Qwen3.8-Flash-Next-Quark-MXFP4 \
   --input-ids-file prompt.ids --max-new-tokens 8 --max-seq-len 128 \
-  --device 0,1,2,3 --expert-parallel 4 --backbone-tp 2 --prefix-cache 0 --kv-cache-dtype bf16 \
+  --device 0,1 --tensor-parallel 2 --prefix-cache 0 --kv-cache-dtype bf16 \
   --temperature 0
 ```
 
@@ -410,7 +392,7 @@ expert offload の E2E（TP=2）:
 
 ## 8. Looped Adapter（`alesha_v3` / `ckpt_final.safetensors`）
 
-`sliderforthewin/Looped-Qwen3.8-Flash-Next` などの `version: 3`（`alesha_v3`）アダプタは、`--loop-adapter`・`--loop-depth`・`--loop-gate`・`--loop-cd-alpha` を通じて単一 GPU（`TP=EP=PP=1`、MTP 併用時は `T=1` のみ）で動作する。
+`sliderforthewin/Looped-Qwen3.8-Flash-Next` などの `version: 3`（`alesha_v3`）アダプタは、`--loop-adapter`・`--loop-depth`・`--loop-gate`・`--loop-cd-alpha` を通じて単一 GPU（`TP=PP=1`、MTP 併用時は `T=1` のみ）で動作する。
 
 - **層分割とゼロオーバーヘッド不変条件**:
   - **Prelude** (`L0..15`): PLE 層（`L1`、`ple_layer_ids=[2]`）を含めて 1 回のみ通過し、PLE 参照コストや Conv 状態を増やさない（Core 区間に PLE 層が含まれる構成は拒否）。
@@ -450,34 +432,34 @@ expert offload の E2E（TP=2）:
 - **B=1 Decode Megakernel（`gfx1201`）**:
   - EXL3-INT8 射影は K 方向の反復に入る前に重みのレートを判定する。1 行（`gemm_exl3_prequant_f32`）および Verify の 2 行 4/5/6 bpw（`gemm_exl3_prequant_f32_dot2`）はゼロ埋め WMMA を使わず、`__builtin_amdgcn_sudot4` による直接整数内積と `__shfl_xor(..., 16)` の 2 半区間合算で計算する。4/5/6 bpw のトレリス復号は符号バイアス融合 `udot4` と `v_perm_b32` バイトパックで 8 個の int8 値を直接生成する。5 bpw は Wave32 で隣接する 16×16 タイル 4 枚の計 160 ワード（1 レーン 5 ワード）、6 bpw は隣接する 16×16 タイル 2 枚の計 96 ワード（1 レーン 3 ワード）を結合読込みし、各レーンで汎用デコーダーと同じ 8 個の値を復元する（Decode および Verify の `m_sub <= 2` と `kMT = 1, 2, 3` の全タイルに適用）。
   - 実装は `include/shelf/kernels/fused/qwen4_35b/megakernel.h`・`src/shelf/kernels/fused/qwen4_35b/megakernel.hip` および `include/shelf/models/qwen4/model/megakernel_dispatch.h`・`src/shelf/models/qwen4/model/megakernel_dispatch.hip` に置き、`src/shelf/models/qwen4/model/megakernel_eligibility.cpp`（`qwen4_35b_megakernel_capable` が `ExecutorConfig::qwen4_35b_megakernel` を設定）を経て `src/shelf/runtime/executor.hip` の単一リクエスト decode 経路から呼ぶ。
-  - 単一リクエスト・`B=1` decode（`actual_rows == 1`、`num_requests == 1`、`num_decode_requests == 1`、`cpu_moe == nullptr`、かつ `TP=1`、細粒度 P2P バッファを備えた `TP=2` / `EP=2` `axes_overlap`、または `fg4` 4-rank P2P リングを備えた `TP=4`）で、`embed_tokens`（`BF16` または `Int8W32` / `int8_w32_fp16_g32` 直接 gather/dequantize）、40 層（PLE 注入 + 層ごとに `BF16` / `Int8W32` 混在可能な HyperConnection `input_mix_weight_{down,up}` 融合 + GDN / QSA + MoE 256E top-8 + shared expert）および final mixer（`BF16` / `Int8W32` 対応）を `128 CTA × 256 threads` の単一 `hipLaunchCooperativeKernel` に統合し、EXL3-INT8（動的 `RateBlock`、`BF16` フォールバック）および `BF16` / `ROTG4`（`k4v4` / `k5v4` + `Sink-16`）KV をサポートする。`TP=2` / `EP=2` 時は `<kKvDType, kTpSize, kEp2>` テンプレート特殊化と、`hipDeviceMallocFinegrained` の 640 KiB 細粒度受信領域を Verify と共有する。各 32 ビット語のビット反転値を到着の目印とし、反転してゼロになる語は書き込まず、該当位置だけを別のマスクで伝える。受信側は全語が非ゼロ、またはゼロの位置とマスクが完全に一致したときに読み取りを完了し、使用領域をゼロに戻す。各 Wave の `s_wait_storecnt 0` とグリッド同期を経て次の交換へ進む。連番の下位 1 ビットで領域を交互に使い、`fg_my_flags[4]` に連番を保存する。相手の中断を検出した場合はエラーを記録して待機を解き、通信領域は再初期化するまで使用しない。この方式で全 40 層の attn/MoE AllReduce を完結する。`TP=2` でも `inline_gdn_pq`・`inline_qsa_pq`・`fused_gdn_ab`・`fused_gdn_p3`・`fused_o_proj_split`・`moe_fused` の 6 融合を解放し、`pc == 10`（`o_proj` split-K 還元＋AllReduce＋HyperApply＋RMSNorm）と `pc == 16`（MoE combine＋AllReduce＋HyperApply＋次層 RMSNorm）では 8 CTA（各 1 Wave）で並列 P2P 交換し、`ctrl->tp_ar_arrived` が前回の値に 8 を加えた値と一致した時点で 4 CTA 並列の HyperApply＋RMSNorm へ引き継ぎ、単一 `grid_barrier` に統合する。GDN/QSA 128/82-CTA split-K、GDN `kVTile=16` 128-CTA 再帰、および EP=2 ローカルエキスパート動的 split-K にも対応し、`lm_head` テール（`out_tail_begin`）以降のみ `execute_program_tp_ranges` へ接続する。
-  - `qwen4_35b_decode_megakernel_kernel<kKvDType, kTpSize, kEp2>` は `amdgpu_waves_per_eu(12, 12)` と単一パス `do { ... } while (false)` ディスパッチにより `12 waves/SIMD` 推論構成で動作し、事前量子化 + 128 CTA split-K 並列の単一 GEMM エンジン（`ConstGlobalPtr` 非時間的ロードと `lds_barrier()` による軽量同期）・LDS ベース引数配置・埋め込み段での `ctrl->qsa_rope_cos/sin` 事前計算・QSA 3 パス Radix Top-K + 並列タイブレークによる `qsa_sel_blocks` 圧縮走査とレジスタ直接 ROTG4 Attention（および HC `up+mix_reduce` 4 系統先読み / `hyper_apply+rmsnorm` / `o_proj` split-K 結合融合 / MoE レジスタソート Top-8 + router・shared-P1 融合 + `combine+hyper_apply+次層 norm` / GDN `conv1d+L2+a,b`・Phase 3 `out_proj` 事前量子化融合 + 非時間的再帰状態アクセス / QSA `o_proj` 事前量子化融合）を採用する。`tools/check_kernel_spills.py` で制御ベクトルの有無を含む全構成（`BF16`/`ROTG4` × `TP=1`/`TP=2`/`TP=4`/`EP=2`）ともに `vgpr_spill=0` / `sgpr_spill=0` / `private=0` を契約とし、tail 側の `try_launch_final_gather` / `final_gather_norm_rotate<2048, 2, false>` 融合（`OUTPUT_GATHER` + `lm_head` EXL3-INT8 事前量子化）と合わせて 5 launches/step となる。
+  - 単一リクエスト・`B=1` decode（`actual_rows == 1`、`num_requests == 1`、`num_decode_requests == 1`、`cpu_moe == nullptr`、かつ `TP=1`、細粒度 P2P バッファを備えた `TP=2`、または `fg4` 4-rank P2P リングを備えた `TP=4`）で、`embed_tokens`（`BF16` または `Int8W32` / `int8_w32_fp16_g32` 直接 gather/dequantize）、40 層（PLE 注入 + 層ごとに `BF16` / `Int8W32` 混在可能な HyperConnection `input_mix_weight_{down,up}` 融合 + GDN / QSA + MoE 256E top-8 + shared expert）および final mixer（`BF16` / `Int8W32` 対応）を `128 CTA × 256 threads` の単一 `hipLaunchCooperativeKernel` に統合し、EXL3-INT8（動的 `RateBlock`、`BF16` フォールバック）および `BF16` / `ROTG4`（`k4v4` / `k5v4` + `Sink-16`）KV をサポートする。`TP=2` 時は `<kKvDType, kTpSize>` テンプレート特殊化と、`hipDeviceMallocFinegrained` の 640 KiB 細粒度受信領域を Verify と共有する。各 32 ビット語のビット反転値を到着の目印とし、反転してゼロになる語は書き込まず、該当位置だけを別のマスクで伝える。受信側は全語が非ゼロ、またはゼロの位置とマスクが完全に一致したときに読み取りを完了し、使用領域をゼロに戻す。各 Wave の `s_wait_storecnt 0` とグリッド同期を経て次の交換へ進む。連番の下位 1 ビットで領域を交互に使い、`fg_my_flags[4]` に連番を保存する。相手の中断を検出した場合はエラーを記録して待機を解き、通信領域は再初期化するまで使用しない。この方式で全 40 層の attn/MoE AllReduce を完結する。`TP=2` でも `inline_gdn_pq`・`inline_qsa_pq`・`fused_gdn_ab`・`fused_gdn_p3`・`fused_o_proj_split`・`moe_fused` の 6 融合を解放し、`pc == 10`（`o_proj` split-K 還元＋AllReduce＋HyperApply＋RMSNorm）と `pc == 16`（MoE combine＋AllReduce＋HyperApply＋次層 RMSNorm）では 8 CTA（各 1 Wave）で並列 P2P 交換し、`ctrl->tp_ar_arrived` が前回の値に 8 を加えた値と一致した時点で 4 CTA 並列の HyperApply＋RMSNorm へ引き継ぎ、単一 `grid_barrier` に統合する。GDN/QSA 128/82-CTA split-K、GDN `kVTile=16` 128-CTA 再帰 にも対応し、`lm_head` テール（`out_tail_begin`）以降のみ `execute_program_tp_ranges` へ接続する。
+  - `qwen4_35b_decode_megakernel_kernel<kKvDType, kTpSize>` は `amdgpu_waves_per_eu(12, 12)` と単一パス `do { ... } while (false)` ディスパッチにより `12 waves/SIMD` 推論構成で動作し、事前量子化 + 128 CTA split-K 並列の単一 GEMM エンジン（`ConstGlobalPtr` 非時間的ロードと `lds_barrier()` による軽量同期）・LDS ベース引数配置・埋め込み段での `ctrl->qsa_rope_cos/sin` 事前計算・QSA 3 パス Radix Top-K + 並列タイブレークによる `qsa_sel_blocks` 圧縮走査とレジスタ直接 ROTG4 Attention（および HC `up+mix_reduce` 4 系統先読み / `hyper_apply+rmsnorm` / `o_proj` split-K 結合融合 / MoE レジスタソート Top-8 + router・shared-P1 融合 + `combine+hyper_apply+次層 norm` / GDN `conv1d+L2+a,b`・Phase 3 `out_proj` 事前量子化融合 + 非時間的再帰状態アクセス / QSA `o_proj` 事前量子化融合）を採用する。`tools/check_kernel_spills.py` で制御ベクトルの有無を含む全構成（`BF16`/`ROTG4` × `TP=1`/`TP=2`/`TP=4`）ともに `vgpr_spill=0` / `sgpr_spill=0` / `private=0` を契約とし、tail 側の `try_launch_final_gather` / `final_gather_norm_rotate<2048, 2, false>` 融合（`OUTPUT_GATHER` + `lm_head` EXL3-INT8 事前量子化）と合わせて 5 launches/step となる。
   - TP=1 でルータと共有エキスパートを同時に実行する場合も、ルータの内積は入力を 512 要素ずつ 4 区間に分け、各区間の部分和を入力順に加算する。Decode と Verify の `o_proj` 融合では各レーンが 1,024 要素離れた 2 組を担当し、後続の RMSNorm と同じ順序で二乗和を計算する。
   - 適用時は PLE 外部入力（`external_input_preparer`）を含む構成でもステップごとの H2D コピーと cooperative launch を HIP Graph にキャプチャして再利用できる。
   - `SHELF_QWEN4_35B_MEGAKERNEL=0` で標準経路に戻り、`SHELF_QWEN4_35B_MEGAKERNEL_DEBUG=1` で非適用理由を stderr へ出力する。
 
 - **Verify / BatchDecode Megakernel（`gfx1201`）**:
-  - 実装は `src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip`（共通デバイス補助 `run_qsa_core_batch<kKvDType, kTpSize>` 等は `src/shelf/kernels/fused/qwen4_35b/detail/common_device.h`、`kQwen4_35bVerifyMaxM = 64u`、`kQwen4_35bVerifyTileM = 16u`、`kQwen4_35bVerifyQsaTileM = 8u`）に置き、`qwen4_35b_verify_megakernel_kernel<kKvDType, kTpSize, kEp2, kQsaWmma>`（`128 CTA × 256 threads`、LDS `<= 16 KiB`、`vgpr_spill=0` / `sgpr_spill=0` / `private=0`）を単一 `hipLaunchCooperativeKernel` で起動する（`TP=1` / `TP=2` / `TP=4` / `EP=2` `axes_overlap` を含む）。
+  - 実装は `src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip`（共通デバイス補助 `run_qsa_core_batch<kKvDType, kTpSize>` 等は `src/shelf/kernels/fused/qwen4_35b/detail/common_device.h`、`kQwen4_35bVerifyMaxM = 64u`、`kQwen4_35bVerifyTileM = 16u`、`kQwen4_35bVerifyQsaTileM = 8u`）に置き、`qwen4_35b_verify_megakernel_kernel<kKvDType, kTpSize, kQsaWmma>`（`128 CTA × 256 threads`、LDS `<= 16 KiB`、`vgpr_spill=0` / `sgpr_spill=0` / `private=0`）を単一 `hipLaunchCooperativeKernel` で起動する（`TP=1` / `TP=2` / `TP=4` を含む）。
   - 融合する行数は BatchDecode では BF16 が 2～16 行・ROTG4 が 2～64 行、Verify では BF16 が 2～8 行・ROTG4 が 2～64 行である（`c=16 × MTP K=2` の `M=48`、`c=8 × DFlash2 K=7` の `M=64`、`c=16 × DFlash2 K=3` の `M=64` を単一 Verify Megakernel で処理する）。BF16 の 9 行以上の Verify は標準経路で処理する。適用条件は単一要求・複数要求で共通で、HIP Graph は BatchDecode で最大 64 要求（ROTG4）、複数要求 Verify で最大 16 要求・64 行をキャプチャして再利用できる。
   - HyperConnection は 4 行以下で非時間的ロードを使う。5 行以上では各 wave が 16 出力行分の重みをストライド 36 の LDS に集め、16 行単位で WMMA を実行する。`Int8W32` は K 方向の 32 要素ごとに出力行のスケールを乗じる。17 行以上では最大 3 タイルが重みを共有する。
   - EXL3 GEMM は 1 行および 2 行（4/5/6 bpw）を `gemm_exl3_prequant_f32` / `gemm_exl3_prequant_f32_dot2` の `sudot4` 直接内積経路で処理し、3～48 行（および 1～2 行の非 4/5/6 bpw）は `gemm_exl3_prequant_f32_mt<1|2|3>` で各 K チャンクの量子化済み活性化（`codes`・`scales`）をストライド 34 の LDS（`Qwen4VerifyQCache`、`kMT <= 2` では 2 面交互ダブルバッファで内ループ末尾バリアを省略）へ協調キャッシュした上で分岐なし `ds_load_b64` により WMMA を実行する。49 行以上は 48 行と残りに分ける。4 bpw の重みの読み出しは各部分の実行行数が 4 以下なら非時間的ロードを使う。
   - QSA は同一要求の連続行をまとめて状態を更新し、最大 4 行で索引キーを共有する。各行の可視範囲でスコアを計算し、完成ブロックが 512 個を超える行では上位 512 個をブロック番号順に出力する。同点では小さい番号を優先する。可視ブロック数が 2,048 以下なら行ごとに 1 CTA でスコアを LDS に保持する。遠方 LRU が有効で同じ要求に複数行がある場合は、要求ごとに同じ深さの行を集めて順に処理する。
   - Attention は最大 8 行を一度に処理する。行と KV ヘッドの組に CTA を均等に割り当て、余りは先頭から 1 CTA ずつ配る。部分和は CTA ごとに 8 ヘッド分の最大値、指数和、256 要素の加重和を持ち、CTA 番号順に統合する。分割数により加算順が変わるため異なる行数でのビット一致は保証しない。RotG4 は FP16 WMMA と FP32 累積を使う。GPU-MCU は部分和の直後に回転済みクエリを置き、索引の制御情報は部分和より前の専用領域に分離する。単一 GPU の通常の Verify / BatchDecode では `SHELF_QWEN4_35B_QSA_WMMA=0` で RotG4 の内積と加重和をスカラー演算に切り替え、各 KV ヘッドを 64 分割して番号順に加算する。
-  - 各行の Top-8 は CTA 0 の 256 スレッドでまとめる。エキスパートごとに最初の出現位置と最大 64 行のビットマスクを LDS に記録し、エキスパートを初出順、エキスパート内の行を入力順に配置する。EP=2 では担当範囲内の ID だけを対象とする。この順序により、K 分割する射影と各出力行の対応が決まる。TP=2 と EP=2 の AllReduce（`tp_allreduce_bf16_rows_f32` および `pc == 10` の `o_proj` split-K 融合・`pc == 16` の MoE combine 融合）は 640 KiB の細粒度受信領域 を 2 スロット（各 256 KiB ペイロード＋64 KiB マスク）で交互に使い、全 128 CTA 分担の relaxed `SCOPE_SYS` 128-bit Flag-in-Data 交換（`global_store_b128`/`global_load_b128 scope:SCOPE_SYS`＋`s_wait_storecnt 0`＋`pc == 9/15` 事前 PCIe リンク起床、MALL フラッシュなし）で `own + peer` を FP32 合算し、標準経路の `tp_sum_hyper_apply_bf16_kernel` と同様に FP32 のまま `hyper_apply` へ渡す。
+  - 各行の Top-8 は CTA 0 の 256 スレッドでまとめる。エキスパートごとに最初の出現位置と最大 64 行のビットマスクを LDS に記録し、エキスパートを初出順、エキスパート内の行を入力順に配置する。この順序により、K 分割する射影と各出力行の対応が決まる。TP=2 の AllReduce（`tp_allreduce_bf16_rows_f32` および `pc == 10` の `o_proj` split-K 融合・`pc == 16` の MoE combine 融合）は 640 KiB の細粒度受信領域 を 2 スロット（各 256 KiB ペイロード＋64 KiB マスク）で交互に使い、全 128 CTA 分担の relaxed `SCOPE_SYS` 128-bit Flag-in-Data 交換（`global_store_b128`/`global_load_b128 scope:SCOPE_SYS`＋`s_wait_storecnt 0`＋`pc == 9/15` 事前 PCIe リンク起床、MALL フラッシュなし）で `own + peer` を FP32 合算し、標準経路の `tp_sum_hyper_apply_bf16_kernel` と同様に FP32 のまま `hyper_apply` へ渡す。
   - TP=4 では 4 ランクすべてが相互に P2P で読み書きできる場合に、通常の 1 段 AllReduce と同じ受信領域を使う。`Qwen4_35bCtrl::tp4` は通信層が所有する 4 ランク分の受信領域、到着フラグ、自ランクの行別連番を参照する。初期化と再割り当ての際にアドレスの転送完了を確認する。グラフのキャプチャ中は補助ストリームを使う。
   - Decode は CTA 0、Verify と BatchDecode は 1 行につき 1 CTA で交換する。行別連番の下位 2 ビットで 4 スロットを選ぶ。各 Wave が `global_store_b128 scope:SCOPE_SYS` を `s_wait_storecnt 0` で完了してから CTA 内で同期し、スレッド 0 が連番を公開する。受信側は他の 3 ランクすべてについて 32 ビットの連番の一致を確認し、CTA 内の同期後に受信データを読む。フラグとデータの読み取りは `scope:SCOPE_SYS` と `s_wait_loadcnt 0` を使い、MALL 全体はフラッシュしない。連番は符号なしの加算で折り返す。中断時は `tp_ar_aborted` を通じて全 CTA がグリッド同期後に終了し、通信領域は再初期化するまで再利用しない。
   - TP=4 の 1 行 Decode は GDN の QKV を 4 分割、Z を 8 分割、QSA を 4 分割、幅 128 の MoE の第 1 射影を 8 分割して K 方向の部分和を求める。AllReduce はランク 0 から 3 の順に BF16 値を FP32 で加算し、残差への注入後に BF16 に丸める。制御ベクトルが有効な層では MoE の残差更新後、次の正規化の前に射影を適用する。複数行で制御ベクトルを使う場合は標準経路に戻る。
-  - DFlash2 用 `target_hidden_taps` 指定時もフォールバックせず、`M=1` Decode Megakernel と `Verify` Megakernel の両カーネルが `MEAN_STREAMS` の 4-stream BF16 平均を `args.tap_outputs[tap_index]` へ書き出す。DFlash2 のチェーン検証では QSA の部分キーと件数を保存する。ツリーのキー再生と行数予算は [DFlash2 の適応制御](dflash2.md#投機の適応制御実験段階) を参照。
+  - DFlash2 用 `target_hidden_taps` 指定時もフォールバックせず、`M=1` Decode Megakernel と `Verify` Megakernel の両カーネルが `MEAN_STREAMS` の 4-stream BF16 平均を `args.tap_outputs[tap_index]` へ書き出す。DFlash2 のチェーン検証では QSA の部分キーと件数を保存する。ツリーのキー再生と行数予算は [DFlash2 の適応制御](dflash2.md#投機の適応制御) を参照。
   - `BF16` / `Int8W32` 混在の HyperConnection を `hc_down + hc_up_mix` 融合で処理し、multi-token EXL3 事前量子化ダブルバッファ GEMM・MoE split-K・リクエスト単位 QSA run 解消（`run_count` / `qsa_batch_sel_blocks`）・spec history（GDN compact log / GDN・PLE conv history / QSA partial history、`ExecutionRole::Verify` のみ）を単一カーネル内に統合する。`SHELF_QWEN4_35B_VERIFY_MEGAKERNEL=0` / `SHELF_QWEN4_35B_BATCH_MEGAKERNEL=0` で個別に無効化できる。
 
 - **MTP（1 層、`mtp_num_hidden_layers=1`）**:
   - 未指定時の `--mtp-drafts` は自動で `2` を選択する（`shelf-compute`・`shelf-server` ともに明示指定で上書き可能）。`defer_state_store=1u` + `gdn_history` conv 復元、device-side draft proposal 連鎖、単一・複数要求 `Verify Megakernel`（ROTG4 では最大 16 要求・64 行を 1 チャンクで検証）、および深さ単位バッチ draft（最大 16 要求 HIP Graph 対応） / Wavefront batch で動作する（[mtp.md](mtp.md)）。
 
-## 10. Qwen3.8-Flash-Next の永続 Megakernel と EP=4
+## 10. Qwen3.8-Flash-Next の永続 Megakernel
 
 ### 実行条件
 
-`src/shelf/models/qwen4/exp/megakernel_dispatch.hip` は、隠れ幅 2,560、48 層、4 ストリーム、512 エキスパート中 10 個を選ぶ構成で、重み、演算列、状態プール、履歴領域の形状を確認する。TP=2・4 では全ランクの合意と細粒度 P2P 通信が必要になる。TP=1 にも同じ層構成用の実装がある。EP=4 と Backbone TP=2 の組み合わせは従来の経路を使う。
+`src/shelf/models/qwen4/exp/megakernel_dispatch.hip` は、隠れ幅 2,560、48 層、4 ストリーム、512 エキスパート中 10 個を選ぶ構成で、重み、演算列、状態プール、履歴領域の形状を確認する。TP=2・4 では全ランクの合意と細粒度 P2P 通信が必要になる。TP=1 にも同じ層構成用の実装がある。
 
 | 実行内容 | 対象の行数 M | 実装 |
 |---|---:|---|
@@ -493,11 +475,7 @@ M はバッチ内の総トークン行数で、投機検証では要求ごとに
 - QSA は同一要求の行を順番に処理して圧縮途中のキーと個数を保存し、行ごとの可視範囲で最大 512 ブロックと末尾の部分ブロックを参照する。ROTG4 のページをまたぐ場合はトークンごとに物理ページを引き直す。TP=4 の ROTG4 では 2 クエリヘッドで KV を共有する。
 - GDN の先行書き込みと、棄却時に復元する PLE・QSA の履歴は [MTP の確定手順](mtp.md#partial-reject) に従う。
 
-### EP=4 での実行
-
-- **EP=4 MoE デコード／プリフィル最適化（`Qwen3.8-Flash-Next`、`hidden=2560`, `intermediate=640`, `512E/128E`, `top_k=10`）**:
-  - `moe_decode_plan_512_ep_kernel`（`src/shelf/kernels/fused/moe/router.hip`）が `rows <= 16` の 512 エキスパート EP ルーティング（`router + scan + scatter`）を単一カーネルへ融合する（`M=1` の連続 HIP Graph 再生を含む）。非キャプチャの単一行実行（eager / `--dump-logits` 等）では `moe_b1_persistent_ep4_kernel`（`src/shelf/kernels/fused/moe/persistent_m1.hip`、共有エキスパート有無両対応、`SHELF_MOE_PERSISTENT_EP4` で個別無効化可能）が MoE ブロック全体を 1 起動の持続カーネルへ統合する（HIP Graph キャプチャ中は協調起動ノードの再生遅延を避けるため `moe_decode_plan_512_ep_kernel` 側の非協調経路へ切り替える）。持続カーネルは同一ストリーム上で先行する Attention が使い終えた部分和領域を中間結果に使う。`moe_one_row_router_plan_kernel` も一般の EP スライスに対応する。
-  - EP 分割時の `avg_expert_rows` は所有エキスパート数ではなく全体エキスパート数（`logit_experts`）を分母とする `moe_avg_expert_rows()` で算出し、grouped EXL3 の融合グループ数選択が過大になるのを防ぐ。
+512 エキスパートのルーティングでは、16 行以下のとき `moe_decode_plan_512_kernel` がルーター、スキャン、分配を 1 回の起動で実行する。
 
 検証コマンド:
 

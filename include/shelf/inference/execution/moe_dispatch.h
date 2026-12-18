@@ -31,11 +31,9 @@ inline bool moe_persistent_enabled() noexcept {
 }
 
 inline uint32_t moe_avg_expert_rows(uint32_t tokens, uint32_t top_k,
-                                    uint32_t logit_experts,
-                                    uint32_t owned_experts) noexcept {
-    const uint32_t denom = logit_experts != 0u ? logit_experts : owned_experts;
-    if (denom == 0u) return 0u;
-    return static_cast<uint32_t>((static_cast<uint64_t>(tokens) * top_k) / denom);
+                                    uint32_t experts) noexcept {
+    if (experts == 0u) return 0u;
+    return static_cast<uint32_t>((static_cast<uint64_t>(tokens) * top_k) / experts);
 }
 
 struct HostExecutionContext;
@@ -51,11 +49,7 @@ using ::shelf::kernel::MoePlanArrays;
 struct MoePlanView {
     MoePlanArrays arrays{};
     uint32_t tokens = 0;
-    // The experts this device owns and plans rows for. With a split this is one range of the
-    // model's experts, and the router's logits stay as wide as the whole expert count.
     uint32_t experts = 0;
-    uint32_t logit_experts = 0;
-    uint32_t expert_begin = 0;
     uint32_t top_k = 0;
     uint32_t group_capacity = 0;
     uint32_t row_capacity = 0;

@@ -2287,7 +2287,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                     in_args.verify_ctrl->sel_weight[m], in_args.error_word, lane);
             }
             lds_barrier();
-            group_verify_routes<false>(*in_args.verify_ctrl, s.u.routes, m_count, 0u, kE, tid);
+            group_verify_routes(*in_args.verify_ctrl, s.u.routes, m_count, tid);
             if (tid == 0u) {
                 __scoped_atomic_store_n(&in_args.ctrl->queue_p1, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                 __scoped_atomic_store_n(&in_args.ctrl->queue_p2, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -3825,7 +3825,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         lds_barrier();
                         uint32_t tid_r = p_tid;
                         asm volatile("" : "+v"(tid_r));
-                        group_verify_routes<false>(*args.verify_ctrl, s.u.routes, m_p, 0u, kE, tid_r);
+                        group_verify_routes(*args.verify_ctrl, s.u.routes, m_p, tid_r);
                         if (p_tid == 0u) {
                             __scoped_atomic_store_n(&args.ctrl->queue_p1, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                             __scoped_atomic_store_n(&args.ctrl->queue_p2, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);

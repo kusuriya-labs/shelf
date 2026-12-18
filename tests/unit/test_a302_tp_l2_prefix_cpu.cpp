@@ -51,7 +51,7 @@ void test_rotg4_sink_tiered_memory_plan() {
     check(d.usable_tokens >= in.requested_context_tokens, "usable_tokens covers requested context");
 }
 
-void test_qwen38_flash_next_2gpu_ep2_2mi_plan() {
+void test_qwen38_flash_next_2gpu_tp2_2mi_plan() {
     constexpr std::size_t kGiB = 1024ull * 1024ull * 1024ull;
     struct Scenario {
         uint32_t ctx_tokens;
@@ -79,7 +79,7 @@ void test_qwen38_flash_next_2gpu_ep2_2mi_plan() {
 
         auto rank0 = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
         auto rank1 = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
-        check(rank0.ok() && rank1.ok(), "Flash-Next EP2 2Mi plan succeeds on both ranks");
+        check(rank0.ok() && rank1.ok(), "Flash-Next TP2 2Mi plan succeeds on both ranks");
         if (!rank0.ok() || !rank1.ok()) continue;
 
         const auto& d0 = rank0.value();
@@ -133,13 +133,13 @@ void test_topology_capacity_tiered_alignment() {
             make_member(4097u, 126976u, 2048u),
         };
         auto cap = rt::topology_capacity(members, 2u, 16u);
-        check(cap.ok(), "TP2/EP2 uniform tiered topology succeeds");
+        check(cap.ok(), "TP2 uniform tiered topology succeeds");
         if (cap.ok()) {
             check(cap.value().vram_pages == 4097u &&
                   cap.value().host_pages == 126976u &&
                   cap.value().far_lru_slots_per_layer == 2048u &&
                   cap.value().physical_pages == 131073u,
-                  "TP2/EP2 tiered fields preserved");
+                  "TP2 tiered fields preserved");
         }
     }
 
@@ -151,7 +151,7 @@ void test_topology_capacity_tiered_alignment() {
             make_member(4097u, 126976u, 4096u),
         };
         auto cap = rt::topology_capacity(members, 4u, 16u);
-        check(cap.ok(), "TP4/EP4 uniform tiered topology succeeds");
+        check(cap.ok(), "TP4 uniform tiered topology succeeds");
     }
 
     {
@@ -323,7 +323,7 @@ void test_bench_cli_and_suite_spec_parsing() {
 
 int main() {
     test_rotg4_sink_tiered_memory_plan();
-    test_qwen38_flash_next_2gpu_ep2_2mi_plan();
+    test_qwen38_flash_next_2gpu_tp2_2mi_plan();
     test_topology_capacity_tiered_alignment();
     test_capacity_limits();
     test_bench_cli_and_suite_spec_parsing();

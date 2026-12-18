@@ -37,17 +37,7 @@ struct MoeExpertTensorSource {
 // per one expert unless the name says otherwise.
 struct MoeExpertGroupPlan {
     uint32_t layer = 0;
-    // Experts this plan's planes hold. Without a split it is every expert of the config;
-    // with an expert-axis split it is one rank's contiguous range, named by expert_begin.
     uint32_t experts = 0;
-    uint32_t expert_begin = 0;
-    // The expert count the router selects over. It is the whole config count whatever the
-    // split is, and it is what the checkpoint's own plane depth is.
-    uint32_t global_experts = 0;
-    // The routed experts follow ep_size / ep_rank. Inside one EP group the routed
-    // expert matrices follow tp_size / tp_rank: gate / up split N and down splits K.
-    uint32_t ep_size = 1;
-    uint32_t ep_rank = 0;
     uint32_t tp_size = 1;
     uint32_t tp_rank = 0;
     uint32_t scale_block_k = 0;
@@ -111,20 +101,8 @@ std::string moe_expert_tensor_name(const std::string& mlp, uint32_t expert,
 Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig& config,
                                                         std::size_t layer);
 
-// The same plan for a TP-only rank: every expert is replicated, and tp_size / tp_rank
-// split each expert's gate/up N and down K. This is equivalent to the 6-argument overload
-// with ep_size = 1, ep_rank = 0.
 Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig& config,
                                                         std::size_t layer,
-                                                        uint32_t tp_size,
-                                                        uint32_t tp_rank);
-
-// The routed expert IDs follow (ep_rank, ep_size), and each local expert's matrix follows
-// (tp_size, tp_rank): gate/up split N and down splits K.
-Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig& config,
-                                                        std::size_t layer,
-                                                        uint32_t ep_size,
-                                                        uint32_t ep_rank,
                                                         uint32_t tp_size,
                                                         uint32_t tp_rank);
 

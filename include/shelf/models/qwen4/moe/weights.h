@@ -18,15 +18,6 @@ namespace shelf {
 namespace qwen4 {
 namespace moe {
 
-// One routed-expert projection of one rank is the shared rank-3 MatrixWeight form:
-// experts are contiguous global indices [expert_begin, expert_begin + experts), and the
-// encoding-specific plane (EXL3 trellis / MXFP4 native) is described by MatrixWeight.
-struct Qwen4ExpertRange {
-    std::uint32_t global_experts = 0;
-    std::uint32_t local_experts = 0;
-    std::uint32_t expert_begin = 0;
-};
-
 // The routed-expert FFN of one layer: a router, the routed planes and the shared expert.
 // This is the FFN weight view; the body view of the same layer is Qwen4LayerWeights.
 struct Qwen4MoeWeights {
@@ -44,7 +35,7 @@ struct Qwen4MoeWeights {
     shelf::weights::MatrixWeight gate_experts_host;
     shelf::weights::MatrixWeight up_experts_host;
     shelf::weights::MatrixWeight down_experts_host;
-    Qwen4ExpertRange experts;
+    std::uint32_t num_experts = 0;
 };
 
 inline void note_exl3_linear(const Qwen4MoeWeights& w,
@@ -109,11 +100,6 @@ using MtpWeights = Qwen4MtpWeights;
 struct LoadOptions {
     std::uint32_t tp_size = 1;
     std::uint32_t tp_rank = 0;
-    std::uint32_t ep_size = 1;
-    std::uint32_t ep_rank = 0;
-    bool ep_enabled = false;
-    std::uint32_t backbone_tp_size = 0;
-    std::uint32_t backbone_tp_rank = 0;
     bool verify_quantized_payload_crc = false;
     bool load_mtp = false;
     bool mtp_split = false;
@@ -142,17 +128,14 @@ inline shelf::weights::Exl3LinearShape mtp_exl3_linear_shape(
 std::vector<std::string> rank_logical_names(
     const qwen4::Qwen4TextConfig& config, std::uint32_t tp_size,
     std::uint32_t tp_rank, bool load_mtp = false, bool mtp_only = false,
-    const shelf::runtime::PipelineStage& stage = {}, std::uint32_t ep_size = 0u,
-    std::uint32_t ep_rank = 0u, bool mtp_split = false);
+    const shelf::runtime::PipelineStage& stage = {});
 
 Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena,
                               hipStream_t stream, const LoadOptions& options = {});
 
 Status validate_rank(const RankWeights& weights,
                      const qwen4::Qwen4TextConfig& config,
-                     std::uint32_t tp_size, std::uint32_t tp_rank,
-                     std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u,
-                     std::uint32_t expert_tp_size = 0u);
+                     std::uint32_t tp_size, std::uint32_t tp_rank);
 
 }  // namespace moe
 }  // namespace qwen4

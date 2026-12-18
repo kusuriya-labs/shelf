@@ -3,7 +3,7 @@
 単一request推論アプリ。greedy / temperature / top-k / top-p / min-p / presence_penalty デコード。BF16 modelと量子化model
 （`shelf_quantization.json` による自動検出）の両方に対応。
 
-通常の単発実行と `--serve-stdio` は、C++ 側の単一既定解決器（Single Source of Truth）により推奨構成を自動で選択する。`--kv-cache-dtype` の既定は `auto` で、RotG4 対応の Qwen（`head_dim=256`）では `rotg4:k4v4`（`--kv-tier-dir` 併用時も同じ）、`Hy4-flash` では `octave`、`Mistral 5` では `rotg4:k4v4:s16`（非対応の設定では `bf16`）、その他（`PLaMo 3`・`Hy-MT3`・`head_dim!=256` 等）では `bf16` を選ぶ。`--mtp` / `--no-mtp` の既定も `auto`（3 値: `Auto` / `ForceOn` / `ForceOff`）であり、競合する投機指定（`--dflash2-model-dir` / `--ngram` 単独 / `--ngram-cache` / `--dump-logits` / `--pipeline-parallel > 1` 等）がなくチェックポイントに有効な内蔵 MTP 重みが含まれる場合に自動で有効化し、重みがない場合はエラーにせず通常生成（AR）へフォールバックする。`--mtp`・`--mtp-dir`・`--mtp-drafts N (N >= 1)` は強制有効（重み欠落時は明確なエラー）、`--no-mtp` または `--mtp-drafts 0` は MTP のみを無効にする。`--ngram-cache` は N-gram 単独で使い、`--mtp` や `--dflash2-model-dir` と併用するとエラーとなる。`--max-seq-len` の既定も `auto` で、モデルの上限と 131,072 の小さい方（`PLaMo 3` は 2048、`Mistral 5` は最大 4096）を目標とし、KV 容量が足りない場合に自動縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。無損失 BF16 KV かつ AR 単独で実行したい場合は `--kv-cache-dtype bf16 --no-mtp` を明示する。標準入出力で接続するクライアントは `pong.capabilities` から解決済みの `max_seq_len`・`kv_cache_dtype`・`mtp_enabled`・`mtp_drafts`・`spec_mode`・`kv_tier` 等を取得できる。並列フラグ（`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--backbone-tp`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデルと量子化方式に合う並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU は `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU は `TP=4, EP=1`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
+通常の単発実行と `--serve-stdio` は、C++ 側の単一既定解決器（Single Source of Truth）により推奨構成を自動で選択する。`--kv-cache-dtype` の既定は `auto` で、RotG4 対応の Qwen（`head_dim=256`）では `rotg4:k4v4`（`--kv-tier-dir` 併用時も同じ）、`Hy4-flash` では `octave`、`Mistral 5` では `rotg4:k4v4:s16`（非対応の設定では `bf16`）、その他（`PLaMo 3`・`Hy-MT3`・`head_dim!=256` 等）では `bf16` を選ぶ。`--mtp` / `--no-mtp` の既定も `auto`（3 値: `Auto` / `ForceOn` / `ForceOff`）であり、競合する投機指定（`--dflash2-model-dir` / `--ngram` 単独 / `--ngram-cache` / `--dump-logits` / `--pipeline-parallel > 1` 等）がなくチェックポイントに有効な内蔵 MTP 重みが含まれる場合に自動で有効化し、重みがない場合はエラーにせず通常生成（AR）へフォールバックする。`--mtp`・`--mtp-dir`・`--mtp-drafts N (N >= 1)` は強制有効（重み欠落時は明確なエラー）、`--no-mtp` または `--mtp-drafts 0` は MTP のみを無効にする。`--ngram-cache` は N-gram 単独で使い、`--mtp` や `--dflash2-model-dir` と併用するとエラーとなる。`--max-seq-len` の既定も `auto` で、モデルの上限と 131,072 の小さい方（`PLaMo 3` は 2048、`Mistral 5` は最大 4096）を目標とし、KV 容量が足りない場合に自動縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。無損失 BF16 KV かつ AR 単独で実行したい場合は `--kv-cache-dtype bf16 --no-mtp` を明示する。標準入出力で接続するクライアントは `pong.capabilities` から解決済みの `max_seq_len`・`kv_cache_dtype`・`mtp_enabled`・`mtp_drafts`・`spec_mode`・`kv_tier` 等を取得できる。並列フラグ（`--tensor-parallel` / `--pipeline-parallel`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデルと量子化方式に合う並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU は `TP=2`、`Hy4-flash` 4 GPU は `TP=4`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 
 PLaMo 3 Translate（**実験的対応**）0.8B / 2B / 8B の BF16 checkpoint は単一 GPU の `shelf-compute` で利用できる。
 2B の EXL3-INT8（mul24）checkpoint も `--model-dir` に指定できる。
@@ -81,7 +81,7 @@ ROCR_VISIBLE_DEVICES=GPU-0 build/shelf-compute hy4 generate \
     --input-ids-file prompt.ids --max-new-tokens 32
 ```
 
-ホストに置く個数は層ごとに同じである。`--moe-host-experts` を省略すると、共有層のロード後に実行用の VRAM を既定で 4096 MiB 確保できるよう個数を決める。長いコンテキストや同時要求数に応じて `SHELF_MOE_CPU_RESERVE_MIB` を増やせる。512 エキスパートの手動配置は Qwen3.8-Flash-Next では 2〜510、Hy4-flash では 1〜511 の範囲で指定する。例えば `--moe-host-experts 320` は 192 個を VRAM に残す。Hy4-flash の単一 GPU 構成（`--expert-parallel 1 --tensor-parallel 1`）では `--moe-cpu` または `--moe-host-experts` 指定時に `--placement` を省略できる。ロード時の `CPU_MOE hot=… cold=…` で各層の配置を確認できる。Hy4-flash 固有の詳細は [Hy4-flash の実行](hy4_flash.md)、スレッド数と計測設定は [環境変数](env_vars.md) を参照。
+ホストに置く個数は層ごとに同じである。`--moe-host-experts` を省略すると、共有層のロード後に実行用の VRAM を既定で 4096 MiB 確保できるよう個数を決める。長いコンテキストや同時要求数に応じて `SHELF_MOE_CPU_RESERVE_MIB` を増やせる。512 エキスパートの手動配置は Qwen3.8-Flash-Next では 2〜510、Hy4-flash では 1〜511 の範囲で指定する。例えば `--moe-host-experts 320` は 192 個を VRAM に残す。Hy4-flash の単一 GPU 構成（`--tensor-parallel 1`）では `--moe-cpu` または `--moe-host-experts` 指定時に `--placement` を省略できる。ロード時の `CPU_MOE hot=… cold=…` で各層の配置を確認できる。Hy4-flash 固有の詳細は [Hy4-flash の実行](hy4_flash.md)、スレッド数と計測設定は [環境変数](env_vars.md) を参照。
 
 ## EXL3-INT8 prefill
 
@@ -112,11 +112,9 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--prefill-decode-interval N` | prefill が N 回連続したら decode を優先する（既定 1、0 で無効） |
 | `--ple-prefetch 0\|1` | prefetch the next PLE rows during prefill (default 1) |
 | `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
-| `--device N\|N,M` | distinct GPU indices (default 0); without parallel flags, select TP or EP for supported multi-GPU models |
-| `--resolve-parallel` | print TP, EP and backbone TP as JSON and exit before GPU initialization |
-| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1 outside auto mode) Flash-Next EXL3 TP=2/4: automatic 128-element expert sharding (EP=1) |
-| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1 outside auto mode, alias --ep) |
-| `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
+| `--device N\|N,M` | distinct GPU indices (default 0); without parallel flags, select TP for supported multi-GPU models |
+| `--resolve-parallel` | print TP as JSON and exit before GPU initialization |
+| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1 outside auto mode) Flash-Next EXL3 TP=2/4: automatic 128-element expert sharding |
 | `--pipeline-parallel N` | pipeline-parallel stage count (default 1) |
 | `--kv-cache-dtype TYPE` | auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] (default auto: rotg4:k4v4 on supported models, bf16 otherwise) |
 | `--rope-factor MODE` | auto \| 1 \| 2 \| 4; static YaRN rope factor (default auto = model config: native unless the checkpoint requests yarn) |
@@ -335,11 +333,8 @@ dense checkpoint を TP=2 で動かす場合:
 - Flash-Next の 4 ランク非同期サーブで RotG4 を使うと、既定では 64 行の検証予算を要求間で配分し、同時 33 件から通常の自己回帰生成（AR）に切り替える。正の `--spec-verify-budget` を指定するとその行予算が優先される。
 - `--mtp` と `--no-mtp` は後に指定した方を使う。`--ngram` と `--no-ngram` は排他的である。
 - checkpoint に MTP block（`mtp.*`）が必要。無い checkpoint で `--mtp` を指定すると起動時に失敗する。
-- dense checkpoint は `--tensor-parallel 2` に対応する。qwen4exp は TP / EP に対応し、
-  EP は routed expert の expert ID、TP は backbone と各 expert の matrix 軸を分割する。
-  EXL3 INT8 の routed expert は local の N / K が 128 の倍数でなければならず、
-  `moe_intermediate_size / (128 * tp_size)` が整数でない TP は起動時に `unsupported`
-  になる。qwen4exp の単発生成と `--serve-stdio` はどちらも、各 rank が分割した
+- Qwen4 の TP は Attention と各エキスパートの行列を分割する。Flash-Next EXL3 の幅 640 では 128 要素単位で分割する。
+  qwen4exp の単発生成と `--serve-stdio` はどちらも、各ランクが分割した
   MTP block と target の語彙射影を使って候補を選ぶ。
 - `--pipeline-parallel 2`、`--dump-logits` は未対応。
 - `--serve-stdio` は複数 request を同時に保持する。dense など QSA / PLE を持たない
@@ -513,7 +508,7 @@ DFlash2 経路でも prefix cache を使う。
 
 ### Looped Adapter（後付け中間層ループ + LoopCD-Hidden）
 
-Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一 GPU 構成で TP・PP・EP はすべて 1）に対し、`--loop-adapter` で `ckpt_*.safetensors`（または対応する `ckpt_*.safetensors` / `ckpt_*.json` を含むディレクトリ、`qwen4exp` は `ckpt_final.safetensors`）を指定すると、Prelude (`[0, core_start)`) → Middle Core (`[core_start, core_end)` を `T` 回反復) → Coda (`[core_end, L)`) 構成で中間層ループを実行する。
+Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一 GPU 構成で TP・PP はすべて 1）に対し、`--loop-adapter` で `ckpt_*.safetensors`（または対応する `ckpt_*.safetensors` / `ckpt_*.json` を含むディレクトリ、`qwen4exp` は `ckpt_final.safetensors`）を指定すると、Prelude (`[0, core_start)`) → Middle Core (`[core_start, core_end)` を `T` 回反復) → Coda (`[core_end, L)`) 構成で中間層ループを実行する。
 
 - `--loop-adapter` 未指定時および `--loop-depth 1` 指定時は既存の単一パス lowering / HIP Graph / KV・GDN・QSA・PLE 配置を一切変更しない。
 - `--loop-depth` の範囲は 1〜32。省略時はアダプタ指定ありで 2、指定なしで 1 になる。複数パスと MTP の併用には対応していない。
@@ -542,7 +537,7 @@ Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一
 
 ### tensor parallel
 
-`--resolve-parallel` で TP、EP、バックボーンの TP を JSON で確認できる。GPU の初期化や重みのロードは行わない。GPU の可視範囲、空き容量、接続は起動時に確認する。
+`--resolve-parallel` で `tensor_parallel` を JSON で確認できる。GPU の初期化や重みのロードは行わない。GPU の可視範囲、空き容量、接続は起動時に確認する。
 
 ```bash
 ./build/shelf-compute --resolve-parallel --model-dir "$MODEL" --device 0,1
@@ -552,7 +547,7 @@ Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一
 `--tensor-parallel 2` で 2 GPU の tensor parallel 実行。`--device` に rank ごとの GPU を
 カンマ区切りで指定する（例 `--device 0,1`、非連続な `--device 0,2` も可）。
 `--device` の既定は `0` であり、TP だけを `--tensor-parallel 2` としたときは 2 個の指定が必須である
-（例 `--device 0,1`）。個数が `PP × EP × TP` と一致しない場合・重複している場合・
+（例 `--device 0,1`）。個数が `PP × TP` と一致しない場合・重複している場合・
 可視 device を超える場合は明示エラー。model weight は rank ごとに
 順次 load するため load 時間は単 GPU より長い。MoE では backbone に加えて
 routed expert の行列も TP 分割する。EXL3 INT8 は local の N / K が 128 の倍数で
@@ -566,9 +561,8 @@ routed expert の行列も TP 分割する。EXL3 INT8 は local の N / K が 1
 ### pipeline parallel
 
 `--pipeline-parallel K` で model の layer を K stage に分割する。`--device` は
-`pipeline_parallel * expert_parallel * tensor_parallel` 個を指定する。
-GPU の並びは PP → EP → TP の順で解釈し、8 GPU で PP=2 / EP=2 / TP=2 なら
-`0,1` が PP0/EP0、`2,3` が PP0/EP1、`4,5` が PP1/EP0、`6,7` が PP1/EP1 になる。
+`pipeline_parallel * tensor_parallel` 個を指定する。
+GPU はステージごとに TP ランク順に指定する。PP=2、TP=2 の場合は `0,1` が最初のステージ、`2,3` が次のステージになる。
 K128 一括セットを要求する量子化方式では、各 TP グループの後ろの rank に
 重みを多く割り当てる設計だが、現状は未配線である。
 
@@ -585,10 +579,6 @@ K128 一括セットを要求する量子化方式では、各 TP グループ�
 - `--pipeline-parallel` は prefix cache、DFlash2、MTP、hidden taps、
   `--dump-logits` と併用できない。grouped expert checkpoint（Qwen3.6-35B-A3B MoE）も受理する
   （layer を stage で割り、担当外 layer の expert 平面は読まない）。
-- pipeline stage 内の EP / TP 展開は実装済みである。MoE の routed expert ID は EP、
-  backbone と各 routed expert の matrix は TP で分割し、TP reduce の後に EP reduce を
-  行う。qwen35moe の shared expert は TP、qwen4exp の shared expert は replicated である。
-  dense model は EP で分割せず、EP グループごとに同じ計算を複製する。
 - decode と prefill が同じ batch に混在する実行は未対応である。
   `--max-concurrent-requests 1` で運用するか、phase ごとに batch が分かれる条件で使う。
 - KV の page 数は stage 0 の auto-fit 結果を全 stage で共有する。

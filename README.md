@@ -5,10 +5,10 @@
 AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`、および実験的・実機未検証対応として Radeon RX 9060 XT / `gfx1200`）向けにゼロから設計した、最小依存・実用重視の軽量 LLM 推論エンジンです。
 
 - **RDNA4 向けの推論** — 独自の `EXL3-INT8`（`mul24`）形式でトレリスから INT8 格子へ直接復号します。専用の WMMA カーネルと永続メガカーネルで、単一要求の生成から 16 並列の処理、長文のプリフィルまで対応します。
-- **長文と KV キャッシュ** — PLE テーブルは `Ngram4` / `Ngram5` / `Ngram6` / `Ngram8` で圧縮できます。RotG4 KV（`rotg4:k4v4` / `rotg4:k5v4`）の古いページは、単一 GPU や TP / EP 構成でホスト RAM に退避できます（`--kv-vram-tokens`）。2Mi トークンの利用には、対応するモデルのコンテキスト上限または YaRN の設定と、十分なメモリが必要です。
+- **長文と KV キャッシュ** — PLE テーブルは `Ngram4` / `Ngram5` / `Ngram6` / `Ngram8` で圧縮できます。RotG4 KV（`rotg4:k4v4` / `rotg4:k5v4`）の古いページは、単一 GPU や TP 構成でホスト RAM に退避できます（`--kv-vram-tokens`）。2Mi トークンの利用には、対応するモデルのコンテキスト上限または YaRN の設定と、十分なメモリが必要です。
 - **プレフィックスの再利用** — Radix Prefix Cache に加え、単一 GPU・単一レプリカでは、オプションの `kv-tier` で VRAM、ホスト RAM、NVMe の 3 階層に保存できます（`--prefix-cache 1`、`--kv-tier-dir`）。
 - **投機デコード** — 対応する Qwen では MTP や DFlash2 と Online N-gram を併用できます。単一 GPU の MTP では既定で有効です。DFlash2 では `--ngram` を指定します。Hy4-flash では DFly2 を使います。
-- **マルチ GPU と配信** — TP / EP / PP と、複数レプリカによるデータ並列（`--data-parallel`）に対応します。`shelf-server` は Chat Completions、ステートレスな Responses API（`POST /v1/responses`）、ツール呼び出し、構造化出力を提供します。量子化ツールは `tools/quantize/` にあります。
+- **マルチ GPU と配信** — TP / PP と、複数レプリカによるデータ並列（`--data-parallel`）に対応します。`shelf-server` は Chat Completions、ステートレスな Responses API（`POST /v1/responses`）、ツール呼び出し、構造化出力を提供します。量子化ツールは `tools/quantize/` にあります。
 - **画像入力（Qwen4 Vision）** — 対応モデルを単一 GPU で MTP を有効にして使う場合、`shelf-server` に `--vision` を指定すると、Chat Completions でテキストと画像を一緒に送れます。[設定と画像形式](docs/user/server.md#画像入力qwen4-vision--オプトイン)をご覧ください。
 
 ## ベンチマーク・起動例（R9700 / ROCm 10.2）
@@ -69,23 +69,20 @@ AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`、および実験的・実機未検�
 | モデル / 構成 | 投機 c=1（括弧内は AR） | Decode c=4 合計 (tok/s/user) | Decode c=16 合計 (tok/s/user) | Prefill 16Ki (tok/s) | 128Ki AR Decode (tok/s) |
 |---|---:|---:|---:|---:|---:|
 | **Qwen4-35B-A3B** · 1× R9700 (MTP K=2) | **184.1** (130.5) | 362.5 (90.6) | 542.3 (33.9) | 7,847 | 127.2 |
-| **Qwen4-35B-A3B** · 2× R9700 EP=2 (MTP K=2) | **198.5** (143.2) | 473.1 (118.3) | **762.5** (47.7) | **9,688** | 138.6 |
 | **Qwen4-35B-A3B** · 2× R9700 TP=2 (MTP K=2) | 197.9 (145.8) | **480.4** (120.1) | 738.2 (46.1) | 9,091 | **141.2** |
 | **Qwen3.8-Flash-Next** · 4× R9700 TP=4 永続 MK (MTP K=2) | **160.7** (110.3) | **327.1** (81.8) | 483.1 (30.2) | 4,001 | **107.3** |
-| **Qwen3.8-Flash-Next** · 4× R9700 EP=4 + BB-TP=2 (MTP K=2) | 124.9 (77.1) | 310.2 (77.5) | **496.8** (31.1) | **4,653** | 70.4 |
-| **Hy4-Flash** · 4× R9700 TP=4, EP=1 (DFly2) | **73.2** (42.9) | **154.5** (38.6) | 292.9 (18.3) | **3,144** | **37.5** |
-| **Hy4-Flash** · 4× R9700 TP=2, EP=2 (DFly2) | 68.7 (39.7) | 151.2 (37.8) | **299.9** (18.7) | 2,581 | 35.1 |
+| **Hy4-Flash** · 4× R9700 TP=4 (DFly2) | **73.2** (42.9) | **154.5** (38.6) | 292.9 (18.3) | **3,144** | **37.5** |
 
 ### GPU 枚数 × モデル → 推奨構成（早見表）
 
-複数の GPU を `--device` に並べると、モデルと量子化方式に応じて TP または EP を選びます。`--tensor-parallel`、`--expert-parallel`、`--pipeline-parallel`、`--backbone-tp`、サーバーの `--data-parallel` のいずれかを指定すると、自動選択は無効になります。[モデル別の条件](docs/user/multi-gpu.md)も確認してください。
+複数の GPU を `--device` に並べると、モデルと量子化方式に応じて TP を選びます。`--tensor-parallel`、`--pipeline-parallel`、サーバーの `--data-parallel` のいずれかを指定すると、自動選択は無効になります。[モデル別の条件](docs/user/multi-gpu.md)も確認してください。
 
 | GPU 枚数 | モデル | 自動選択 | 明示指定の例 |
 | --- | --- | --- | --- |
 | **1× R9700** | `Qwen4-35B-A3B` / `Qwen3.8-27B` | 単一 GPU。サーバーは対応時に RotG4 と内蔵 MTP を有効化 | サーバーで投機を無効にして BF16 KV を使う場合は `--no-mtp --kv-cache-dtype bf16` |
-| **2× / 4× R9700** | `Qwen4-35B-A3B` | 2 枚は **TP=2**。4 枚は EXL3 で **TP=4**、Block FP8 で **EP=4** | 2 枚で高並列処理を重視する場合は `--expert-parallel 2` |
-| **2× / 4× R9700** | `Qwen3.8-Flash-Next`（EXL3） | 2 枚は **EP=2 + BB-TP=2**、4 枚は **TP=4** | 4 枚で高並列処理を重視する場合は `--expert-parallel 4 --backbone-tp 2` |
-| **4× R9700** | `Hy4-Flash` | `--device 0,1,2,3 --placement …` で **TP=4, EP=1** | 2 グループ用の配置表では `--tensor-parallel 2 --expert-parallel 2` |
+| **2× / 4× R9700** | `Qwen4-35B-A3B` | EXL3、Block FP8 ともに **TP=2 / TP=4** | `--tensor-parallel 4` |
+| **2× / 4× R9700** | `Qwen3.8-Flash-Next`（EXL3） | **TP=2 / TP=4** | `--tensor-parallel 2` |
+| **4× R9700** | `Hy4-Flash` | 配置表を指定して **TP=4** | `--tensor-parallel 4 --placement owners-tp4.json` |
 
 ### ビルド・起動（Qwen4-35B-A3B）
 
@@ -126,7 +123,7 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
 - **内蔵 MTP の自動有効化** — チェックポイントに内蔵 MTP 重みがあり、構成が対応していて競合する投機オプションがない場合に有効になります。
 - **GPU-MCU（既定は `SHELF_MCU=auto`）** — `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、Linux DRM で画面出力がないと確認できたときに GPU-MCU を有効にします。画面出力がある場合や判定できない場合は無効にし、標準エラー出力に一度だけ案内を表示します。16 WGP の `gfx1200` では `SHELF_MCU=1` を指定しても起動しません。[環境変数の詳細](docs/user/env_vars.md)
 - **コンテキスト長の自動調整（`--max-seq-len auto`）** — モデルの上限と `131072` の小さい方を目標とし（PLaMo 3 は最大 `2048`）、KV 容量が足りない場合は自動で短縮します。`--max-seq-len N` で長さを明示した場合は短縮せず、容量不足で起動に失敗します。
-- **複数 GPU の並列構成** — 並列フラグを省略して `--device 0,1` や `--device 0,1,2,3` を指定すると、モデルに合った並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU では `EP=2 + BB-TP=2`、`Hy4-Flash` 4 GPU では `TP=4, EP=1`）を自動選択します。詳細は [docs/user/multi-gpu.md](docs/user/multi-gpu.md) を参照してください。
+- **複数 GPU の並列構成** — 並列フラグを省略して `--device 0,1` や `--device 0,1,2,3` を指定すると、モデルに合った並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU では `TP=2`、`Hy4-Flash` 4 GPU では `TP=4`）を自動選択します。詳細は [docs/user/multi-gpu.md](docs/user/multi-gpu.md) を参照してください。
 
 `SHELF_MCU_MTP`、`SHELF_MCU_BATCH_DECODE`、`SHELF_MCU_BATCH_MTP`、`SHELF_MCU_SHARED_WGP` の個別設定は `SHELF_MCU=0` よりも優先されます。次の例を試す前に、これらの個別設定を解除してください。
 ```bash
@@ -151,7 +148,7 @@ Qwen4 で BF16 KV を使い、MTP を無効にして 32Ki に固定する例で�
     --port 8123
 ```
 
-R9700 × 1 / 2（EP=2）での 1Mi コンテキスト起動例（L2 Host KV オフロード `--kv-vram-tokens` やマルチレプリカ Data Parallel `--data-parallel` の詳細は [docs/user/server.md](docs/user/server.md) / [docs/user/multi-gpu.md](docs/user/multi-gpu.md) を参照）:
+R9700 × 1 / 2（TP=2）での 1Mi コンテキスト起動例（L2 Host KV オフロード `--kv-vram-tokens` やマルチレプリカ Data Parallel `--data-parallel` の詳細は [docs/user/server.md](docs/user/server.md) / [docs/user/multi-gpu.md](docs/user/multi-gpu.md) を参照）:
 ```bash
 # R9700 × 1・1Mi コンテキスト
 ./build/shelf-server \
@@ -159,10 +156,10 @@ R9700 × 1 / 2（EP=2）での 1Mi コンテキスト起動例（L2 Host KV オ�
     --max-seq-len 1048576 \
     --port 8123
 
-# R9700 × 2・EP=2・1Mi コンテキスト
+# R9700 × 2・TP=2・1Mi コンテキスト
 ./build/shelf-server \
     --model-dir models/Qwen4-35B-A3B-EXL3-INT8-4bpw \
-    --device 0,1 --expert-parallel 2 \
+    --device 0,1 --tensor-parallel 2 \
     --max-seq-len 1048576 \
     --port 8123
 ```
@@ -179,8 +176,8 @@ R9700 × 1 / 2（EP=2）での 1Mi コンテキスト起動例（L2 Host KV オ�
 - [quantize.md](docs/user/quantize.md) — EXL3-INT8（mul24）・`Ngram4` / `Ngram5` / `Ngram6` / `Ngram8`（PLE、オフライン変換用の Engram）の変換・検証・品質確認
 - [compute.md](docs/user/compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・MTP / DFlash2 / Online N-gram 投機・Prefix Cache・L2 Host KV オフロード `--kv-vram-tokens`・3 階層 `kv-tier` `--kv-tier-dir`）
 - [server.md](docs/user/server.md) — `shelf-server` の Chat Completions・OpenAI Responses API（`/v1/responses`）、最小起動既定値、マルチレプリカ Data Parallel（`--data-parallel` / `ReplicaRouter`）、L2 Host KV オフロード（`--kv-vram-tokens`）と 3 階層 KV Prefix Cache（`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`）
-- [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash の配置・TP=4 / TP=2×EP=2・Engram・DFly2 投機・CPU 併用 MoE（`--moe-cpu`）
-- [multi-gpu.md](docs/user/multi-gpu.md) — PP / EP / TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `EP=2+BB-TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
+- [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash の配置・TP=4・Engram・DFly2 投機・CPU 併用 MoE（`--moe-cpu`）
+- [multi-gpu.md](docs/user/multi-gpu.md) — PP / TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
 - [bench.md](docs/user/bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench）
 - [env_vars.md](docs/user/env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）
 
@@ -203,9 +200,9 @@ R9700 × 1 / 2（EP=2）での 1Mi コンテキスト起動例（L2 Host KV オ�
 
 | モデル系統 | 主な対応モデル | 主な対応機能 |
 |---|---|---|
-| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8・PLE-`Ngram4` / `Ngram6` / `Ngram8`・MTP / DFlash2 / Online N-gram・L2 Host KV（`--kv-vram-tokens`）・`kv-tier`・1 GPU / 2 GPU（EP / TP）/ 4 GPU（DP） |
-| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8（4bpw / 3.05bpw） / MXFP4・PLE-`Ngram4`・MTP・2× GPU（`3.05bpw` `EP=2+BB-TP=2`）・4× GPU（`TP=4` 永続 Megakernel / `EP=4+BB-TP=2` / PP）・単一 GPU での CPU 併用 MoE（`--moe-cpu`） |
-| **Hy4-Flash** | `Hy4-flash` | EXL3-INT8・FP8 Engram・DFly2（`--dfly-dir`、候補数の自動調整は `--dfly-adaptive`）・4× GPU（`TP=4` / `TP=2×EP=2`）・単一 GPU での CPU 併用 MoE（`--moe-cpu`） |
+| **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8・PLE-`Ngram4` / `Ngram6` / `Ngram8`・MTP / DFlash2 / Online N-gram・L2 Host KV（`--kv-vram-tokens`）・`kv-tier`・1 GPU / 2 GPU（TP）/ 4 GPU（TP・DP） |
+| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8（4bpw / 3.05bpw） / MXFP4・PLE-`Ngram4`・MTP・2× GPU（`3.05bpw` `TP=2`）・4× GPU（`TP=4` 永続 Megakernel / PP）・単一 GPU での CPU 併用 MoE（`--moe-cpu`） |
+| **Hy4-Flash** | `Hy4-flash` | EXL3-INT8・FP8 Engram・DFly2（`--dfly-dir`、候補数の自動調整は `--dfly-adaptive`）・4× GPU（`TP=4`）・単一 GPU での CPU 併用 MoE（`--moe-cpu`） |
 | **Qwen3.8 / 3.6 / 3.5** | `Qwen3.8-27B`, `Qwen3.6-35B-A3B` 等 | EXL3-INT8 / MXFP4・DFlash2 / MTP / Online N-gram・L2 Host KV・`kv-tier`・PP / TP |
 | **Inkling-2** | `Inkling-2-Mini` | EXL3-INT8 |
 | **翻訳モデル** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`0.8B` / `2B` / `8B`) | BF16・EXL3-INT8（PLaMo は `2B` で検証） |

@@ -713,9 +713,6 @@ bool dflash2_gdn_rank_chunk_geometry_supported(
             (tp->local_gdn_value_heads != 0u && tp->local_gdn_value_heads != num_v_heads)) {
             return false;
         }
-        if (tp->axes_overlap && tp->ep_size == 2u && key_heads == 8u && num_v_heads == 16u) {
-            return false;
-        }
     }
     if (rank_count == 0u || head_k != 128u || head_v != 128u) return false;
     if (rank_count > 1u && (tree || (rank_count != 2u && rank_count != 4u))) {

@@ -32,7 +32,7 @@ void logical_lm_head_tp(Residency &gpu, Checkpoint &sharded) {
     const int ranks = gpu.ranks;
     gpu.lm_head_tp = true;
     gpu.model.split_lm_head = true;
-    const auto transport = std::getenv("SHELF_HY4_EP_TRANSPORT");
+    const auto transport = std::getenv("SHELF_HY4_TP_TRANSPORT");
     const bool host = transport && std::string_view(transport) == "host";
     gpu.lm_host_fallback = host;
     for (int r = 0; r < ranks; ++r) {
@@ -139,7 +139,7 @@ void reserve_logical(Residency &gpu) {
     std::array<std::array<bool, 4>, 4> peer{};
     for (auto &row : peer)
         row.fill(true);
-    gpu.graph_room = graph_topology(gpu.ep_size, gpu.tp_size, true, true, peer);
+    gpu.graph_room = graph_topology(gpu.tp_size, true, true, peer);
     for (int r = 0; r < gpu.ranks; ++r) {
         const bool attention_rank = gpu.tp_size > 1 || r == 0;
         const size_t work = gpu.tp_size > 1 ? size_t(1) << 30
@@ -162,8 +162,6 @@ void reserve_logical(Residency &gpu) {
         }
         if (gpu.tp_size > 1)
             overhead += tp_prefill_rows * 3072u * 2u;
-        if (gpu.tp_size > 1 && gpu.ep_size > 1)
-            overhead += tp_prefill_rows * 1536u * 2u;
         if (gpu.lm_head_tp) {
             overhead += 2 * lm_hidden_chunk_bytes + 2 * 4 * lm_argmax_stride;
             if (r == 0 || gpu.tp_size > 1)
@@ -201,8 +199,6 @@ void reserve_logical(Residency &gpu) {
         }
         if (gpu.tp_size > 1)
             gpu.tp_recv[r] = buffer.next(tp_prefill_rows * 3072u * 2u);
-        if (gpu.tp_size > 1 && gpu.ep_size > 1)
-            gpu.ep_recv[r] = buffer.next(tp_prefill_rows * 1536u * 2u);
         if (gpu.lm_head_tp) {
             gpu.lm_hidden_buf[r] = buffer.next(2 * lm_hidden_chunk_bytes);
             gpu.lm_head_recv[r] = buffer.next(2 * 4 * lm_argmax_stride);
@@ -213,11 +209,7 @@ void reserve_logical(Residency &gpu) {
         gpu.workspace[r] = {static_cast<uint8_t *>(buffer.next(work)), work};
     }
     if (gpu.tp_size > 1) {
-        for (int g = 0; g < gpu.ep_size; ++g)
-            gpu.tp_barrier[g] = std::make_unique<SyncBarrier>(gpu.tp_size);
-        if (gpu.ep_size > 1)
-            for (int t = 0; t < gpu.tp_size; ++t)
-                gpu.ep_barrier[t] = std::make_unique<SyncBarrier>(gpu.ep_size);
+        gpu.tp_barrier[0] = std::make_unique<SyncBarrier>(gpu.tp_size);
         gpu.all_barrier = std::make_unique<SyncBarrier>(gpu.ranks);
         gpu.capture_barrier = std::make_unique<SyncBarrier>(gpu.ranks);
     }

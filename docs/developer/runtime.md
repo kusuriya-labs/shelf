@@ -95,7 +95,7 @@ batcher、TP worker / PP stage、`LocalRuntime::shutdown`、`GpuMemoryManager::s
 ## GpuMemoryManager
 
 `GpuMemoryManager` は physical device ごとに 1 つの `GpuArena` と 1 つの
-`hipStream_t` を所有し、PP / EP / TP の実行者へ貸し出す。実行者は arena も stream も
+`hipStream_t` を所有し、PP / TP の実行者へ貸し出す。実行者は arena も stream も
 生成も破棄もしない。
 
 - `GpuMemoryManager::create(devices, capacity_bytes)` が全 device の arena と stream を

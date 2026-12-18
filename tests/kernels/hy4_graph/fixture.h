@@ -55,7 +55,7 @@ void compare_draft_counts(const Path &body, const Path &draft);
 void compare_batches(const Path &body, const Path &draft, int ranks);
 std::vector<float> prefill_logits(Residency &gpu, const std::vector<int> &prompt, int chunk);
 void check_prefill(Residency &gpu, const std::vector<int> &prompt);
-void compare_transports(const Path &body, const Path &draft, int ranks, const Owners *placement = nullptr);
+void compare_transports(const Path &body, const Path &draft, int ranks, const Owners *placement);
 void compare_lm_head_tp(const Path &body, const Path &draft);
 void check_tp_replay(Residency &gpu);
 std::vector<float> tp_prefill_logits(Residency &gpu, const std::vector<int> &prompt, int chunk, int *head_arg = nullptr);

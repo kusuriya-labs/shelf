@@ -126,8 +126,6 @@ int main(int argc, char** argv) {
     std::uint32_t device = 0;
     std::uint32_t tp_size = 2;
     std::uint32_t tp_rank = 0;
-    std::uint32_t ep_size = 1;
-    std::uint32_t ep_rank = 0;
     std::uint32_t arena_gib = 30;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--skip-ple") == 0) skip_ple = true;
@@ -135,8 +133,6 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::stoul(argv[++i]);
         else if (std::strcmp(argv[i], "--tp") == 0 && i + 1 < argc) tp_size = std::stoul(argv[++i]);
         else if (std::strcmp(argv[i], "--rank") == 0 && i + 1 < argc) tp_rank = std::stoul(argv[++i]);
-        else if (std::strcmp(argv[i], "--ep") == 0 && i + 1 < argc) ep_size = std::stoul(argv[++i]);
-        else if (std::strcmp(argv[i], "--ep-rank") == 0 && i + 1 < argc) ep_rank = std::stoul(argv[++i]);
         else if (std::strcmp(argv[i], "--arena-gib") == 0 && i + 1 < argc) arena_gib = std::stoul(argv[++i]);
     }
 
@@ -210,8 +206,6 @@ int main(int argc, char** argv) {
     shelf::qwen4::moe::LoadOptions options;
     options.tp_size = tp_size;
     options.tp_rank = tp_rank;
-    options.ep_size = ep_size;
-    options.ep_rank = ep_rank;
     options.load_mtp = true;
     auto weights = shelf::qwen4::moe::load_rank(model_dir, arena.value(), stream, options);
     if (!weights.ok()) {
@@ -219,7 +213,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto valid = shelf::qwen4::moe::validate_rank(
-        weights.value(), config, tp_size, tp_rank, ep_size, ep_rank, tp_size);
+        weights.value(), config, tp_size, tp_rank);
     check(valid.ok(), "loaded rank validates");
     if (!valid.ok()) std::fprintf(stderr, "validate: %s\n", valid.message().c_str());
 
@@ -229,7 +223,7 @@ int main(int argc, char** argv) {
           "lm_head is INT8 W32 or BF16");
     check(w.layers.size() == config.num_hidden_layers, "layer count");
     const auto& ffn0 = w.ffn[0];
-    const std::uint32_t local_experts = static_cast<std::uint32_t>(config.ffn.num_experts / ep_size);
+    const std::uint32_t local_experts = static_cast<std::uint32_t>(config.ffn.num_experts);
     const std::uint32_t local_inter =
         static_cast<std::uint32_t>(config.ffn.moe_intermediate_size / tp_size);
     check(ffn0.gate_experts.experts == local_experts &&

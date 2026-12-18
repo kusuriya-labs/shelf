@@ -109,13 +109,11 @@ bool spec_auto_ar_fallback_triggered(
 uint32_t default_mtp_auto_verify_budget(
     uint32_t model_verify_row_budget,
     uint32_t tp_size,
-    uint32_t ep_size,
     uint32_t pp_size,
     bool serial_verify) noexcept {
     if (serial_verify || pp_size != 1u) return 0u;
     const bool valid_tp = tp_size == 1u || tp_size == 2u || tp_size == 4u;
-    const bool valid_ep = ep_size == 1u || ep_size == 2u || ep_size == 4u;
-    if (!valid_tp || !valid_ep || tp_size * ep_size > 4u) return 0u;
+    if (!valid_tp) return 0u;
     return model_verify_row_budget >= 64u ? model_verify_row_budget : 0u;
 }
 

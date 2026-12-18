@@ -52,26 +52,14 @@ void GraphCapture::finish(hipGraphExec_t &exec) {
     checked(status);
 }
 
-void GraphCapture::step(uint8_t sync_mode) {
+void GraphCapture::step() {
     if (continuous()) {
-        uint32_t mask = 0;
-        if (sync_mode >= 2) {
-            mask = (1u << gpu.ranks) - 1u;
-        } else {
-            for (int p = 0; p < gpu.ranks; ++p) {
-                const bool same = sync_mode == 0 ? (p / gpu.tp_size == rank / gpu.tp_size)
-                                                 : (p % gpu.tp_size == rank % gpu.tp_size);
-                if (same)
-                    mask |= 1u << p;
-            }
-        }
-        sync_ranks(mask);
+        sync_all();
         return;
     }
     hipGraphExec_t exec{};
     finish(exec);
     plan.tp_captured[rank].push_back(exec);
-    plan.tp_modes[rank].push_back(sync_mode);
     begin(rank);
 }
 
@@ -92,7 +80,6 @@ void GraphPlan::finalize_tp() {
     const size_t steps = tp_captured[0].size();
     tp_steps.resize(steps);
     for (size_t s = 0; s < steps; ++s) {
-        tp_steps[s].group_mode = tp_modes[0][s];
         for (int r = 0; r < tp_ranks; ++r) {
             tp_steps[s].exec[r] = tp_captured[r][s];
             tp_captured[r][s] = nullptr;
@@ -100,7 +87,6 @@ void GraphPlan::finalize_tp() {
     }
     for (int r = 0; r < 4; ++r) {
         tp_captured[r].clear();
-        tp_modes[r].clear();
     }
 }
 
@@ -137,16 +123,12 @@ void GraphPlan::launch(Residency &gpu) {
         }
         for (size_t s = 0; s < tp_steps.size(); ++s) {
             if (s > 0) {
-                const uint8_t mode = tp_steps[s - 1].group_mode;
                 for (int r = 0; r < tp_ranks; ++r) {
                     checked(hipSetDevice(gpu.physical[r]));
                     for (int p = 0; p < tp_ranks; ++p) {
                         if (p == r)
                             continue;
-                        const bool same = mode == 2 || (mode == 0 ? (p / gpu.tp_size == r / gpu.tp_size)
-                                                                  : (p % gpu.tp_size == r % gpu.tp_size));
-                        if (same)
-                            checked(hipStreamWaitEvent(gpu.compute[r], tp_steps[s - 1].done[slot][p], 0));
+                        checked(hipStreamWaitEvent(gpu.compute[r], tp_steps[s - 1].done[slot][p], 0));
                     }
                 }
             }
@@ -178,20 +160,6 @@ void GraphPlan::launch(Residency &gpu) {
             checked(hipSetDevice(gpu.physical[0]));
             if (!replay_done[slot])
                 gpu.create_event(replay_done[slot], 0, hipEventDisableTiming);
-            if (has_layers) {
-                for (auto &layer : layers) {
-                    if (!layer.scatter_done[slot])
-                        checked(hipEventCreateWithFlags(&layer.scatter_done[slot], hipEventDisableTiming | hipEventReleaseToSystem));
-                    if (layer.local && !layer.local_done[slot])
-                        checked(hipEventCreateWithFlags(&layer.local_done[slot], hipEventDisableTiming));
-                    for (int r = 1; r < gpu.ep_size; ++r) {
-                        checked(hipSetDevice(gpu.physical[r]));
-                        if (!layer.expert_done[slot][r])
-                            checked(hipEventCreateWithFlags(&layer.expert_done[slot][r], hipEventDisableTiming | hipEventReleaseToSystem));
-                    }
-                    checked(hipSetDevice(gpu.physical[0]));
-                }
-            }
             for (auto &step : head_steps) {
                 if (!step.scatter_done[slot])
                     checked(hipEventCreateWithFlags(&step.scatter_done[slot], hipEventDisableTiming | hipEventReleaseToSystem));
@@ -216,23 +184,7 @@ void GraphPlan::launch(Residency &gpu) {
     if (has_layers) {
         for (const auto &layer : layers) {
             checked(hipGraphLaunch(layer.scatter, root));
-            if (gpu.ep_size > 1) checked(hipEventRecord(layer.scatter_done[slot], root));
-            if (layer.local) {
-                checked(hipStreamWaitEvent(gpu.local_expert[0], layer.scatter_done[slot], 0));
-                checked(hipGraphLaunch(layer.local, gpu.local_expert[0]));
-                checked(hipEventRecord(layer.local_done[slot], gpu.local_expert[0]));
-            }
-            for (int r = 1; r < gpu.ep_size; ++r) {
-                checked(hipSetDevice(gpu.physical[r]));
-                checked(hipStreamWaitEvent(gpu.compute[r], layer.scatter_done[slot], 0));
-                checked(hipGraphLaunch(layer.expert[r], gpu.compute[r]));
-                checked(hipEventRecord(layer.expert_done[slot][r], gpu.compute[r]));
-            }
-            checked(hipSetDevice(gpu.physical[0]));
-            checked(hipGraphLaunch(layer.expert[0], root));
-            if (layer.local) checked(hipStreamWaitEvent(root, layer.local_done[slot], 0));
-            for (int r = 1; r < gpu.ep_size; ++r)
-                checked(hipStreamWaitEvent(root, layer.expert_done[slot][r], 0));
+            checked(hipGraphLaunch(layer.expert, root));
         }
     }
     for (const auto &step : head_steps) {
@@ -279,7 +231,6 @@ void GraphPlan::release(Residency &gpu, std::string &errors) {
         for (auto &exec : tp_captured[r])
             destroy(exec);
         tp_captured[r].clear();
-        tp_modes[r].clear();
         for (int slot = 0; slot < 2; ++slot)
             destroy_event(tp_rank_done[slot][r]);
         if (epoch_dev[r]) {
@@ -287,18 +238,10 @@ void GraphPlan::release(Residency &gpu, std::string &errors) {
             epoch_dev[r] = nullptr;
         }
         sync_dev[r] = nullptr;
-        for (auto &layer : layers) {
-            destroy(layer.expert[r]);
-            for (int slot = 0; slot < 2; ++slot) {
-                destroy_event(layer.expert_done[slot][r]);
-                if (!r) {
-                    destroy_event(layer.scatter_done[slot]);
-                    destroy_event(layer.local_done[slot]);
-                }
-            }
-            if (!r) {
+        if (r == 0) {
+            for (auto &layer : layers) {
                 destroy(layer.scatter);
-                destroy(layer.local);
+                destroy(layer.expert);
             }
         }
         for (auto &step : head_steps) {

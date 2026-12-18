@@ -292,10 +292,9 @@ struct Qwen4VerifyRoutes {
 static_assert(kThreads == kE && kQwen4_35bVerifyMaxM == 64u);
 static_assert(sizeof(Qwen4VerifyQCache) <= 8u * 16u * 36u * sizeof(bf16_t));
 
-template <bool kEp2>
 __device__ __forceinline__ void group_verify_routes(
     Qwen4_35bVerifyCtrl& ctrl, Qwen4VerifyRoutes& routes, uint32_t rows,
-    uint32_t expert_begin, uint32_t local_experts, uint32_t tid) {
+    uint32_t tid) {
     routes.row_mask[0][tid] = 0u;
     routes.row_mask[1][tid] = 0u;
     routes.first_pair[tid] = UINT32_MAX;
@@ -304,14 +303,9 @@ __device__ __forceinline__ void group_verify_routes(
     for (uint32_t idx = tid; idx < rows * kTopK; idx += kThreads) {
         const uint32_t m = idx / kTopK;
         const uint32_t eid = static_cast<uint32_t>(ctrl.sel_expert[m][idx % kTopK]);
-        const uint32_t local = kEp2 ? eid - expert_begin : eid;
-        if (!kEp2 || local < local_experts) {
-            atomicOr(&routes.row_mask[m >> 5u][local], 1u << (m & 31u));
-            atomicMin(&routes.first_pair[local], idx);
-            routes.pair_expert[idx] = static_cast<uint16_t>(local);
-        } else {
-            routes.pair_expert[idx] = UINT16_MAX;
-        }
+        atomicOr(&routes.row_mask[m >> 5u][eid], 1u << (m & 31u));
+        atomicMin(&routes.first_pair[eid], idx);
+        routes.pair_expert[idx] = static_cast<uint16_t>(eid);
     }
     lds_barrier();
     const uint32_t first = routes.first_pair[tid];
@@ -7801,7 +7795,6 @@ __device__ __forceinline__ void run_moe_top8_select_local(
     lds_barrier();
 }
 
-template <bool kEp2>
 __device__ __forceinline__ void run_moe_top8_select(
     const Qwen4_35bMegakernelArgs& args,
     Qwen4_35bCtrl* ctrl,
@@ -7895,20 +7888,11 @@ __device__ __forceinline__ void run_moe_top8_select(
                 win_idx[j + 1] = key_e;
                 win_val[j + 1] = key_w;
             }
-            const uint32_t e_begin = args.expert_begin;
-            const uint32_t e_end = e_begin + args.local_experts;
-            uint32_t lcnt = 0u;
 #pragma unroll
             for (uint32_t j = 0u; j < kTopK; ++j) {
                 ctrl->sel_expert[j] = win_idx[j];
                 ctrl->sel_weight[j] = win_val[j];
-                if constexpr (kEp2) {
-                    const uint32_t expert = static_cast<uint32_t>(win_idx[j]);
-                    if (expert >= e_begin && expert < e_end)
-                        ctrl->local_slots[lcnt++] = static_cast<uint8_t>(j);
-                }
             }
-            if constexpr (kEp2) ctrl->local_expert_count = lcnt;
         }
     }
 }

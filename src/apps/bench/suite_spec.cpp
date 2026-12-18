@@ -567,8 +567,6 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         tg.model_dir = defaults.model_dir;
         tg.devices = defaults.devices;
         tg.tp = defaults.tp;
-        tg.ep = defaults.ep;
-        tg.backbone_tp = defaults.backbone_tp;
         tg.page_tokens = page_tokens;
         tg.kv_cache_dtype = kv_cache_dtype;
         tg.rotg4_format = rotg4_format;
@@ -843,8 +841,6 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         q.tokens_file = defaults.tokens_file;
         q.devices = defaults.devices;
         q.tp = defaults.tp;
-        q.ep = defaults.ep;
-        q.backbone_tp = defaults.backbone_tp;
         q.page_tokens = page_tokens;
         q.kv_cache_dtype = kv_cache_dtype;
         q.kv_dtype = kv_dtype;
@@ -1473,10 +1469,8 @@ void print_suite_usage(FILE* out) {
         "  --spec PATH                  JSON manifest file path (or - for stdin)\n"
         "  --case SPEC                  inline case as JSON object or kind:k=v,... (repeatable)\n"
         "  --json-out PATH              write structured JSON report to PATH (default stdout; - for stdout)\n"
-        "  --device LIST                comma separated GPUs, one per TP * EP rank (default 0; e.g. --device 0,1)\n"
+        "  --device LIST                comma separated GPUs, one per TP rank (default 0; e.g. --device 0,1)\n"
         "  --tensor-parallel N          tensor parallel degree 1 | 2 | 4 (default 1)\n"
-        "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1, alias --ep)\n"
-        "  --backbone-tp N              backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n"
         "  --arena-gib N                VRAM arena limit in GiB or auto (default auto = free VRAM minus 1.125 GiB)\n"
         "  --page-tokens N              default KV page size in tokens (default 16)\n"
         "  --kv-cache-dtype SPEC        default KV cache dtype: bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
@@ -1625,22 +1619,6 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.tp = true;
-        } else if (key == "--expert-parallel" || key == "--ep") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.ep) ||
-                (opts.ep != 1 && opts.ep != 2 && opts.ep != 4)) {
-                if (error.empty()) error = "invalid --expert-parallel (expected 1, 2 or 4)";
-                return false;
-            }
-            opts.cli_set.ep = true;
-        } else if (key == "--backbone-tp") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.backbone_tp) ||
-                (opts.backbone_tp != 0 && opts.backbone_tp != 1 && opts.backbone_tp != 2)) {
-                if (error.empty()) error = "invalid --backbone-tp (expected 0, 1 or 2)";
-                return false;
-            }
-            opts.cli_set.backbone_tp = true;
         } else if (key == "--arena-gib") {
             std::string raw;
             if (!need_value(raw)) return false;
@@ -2000,7 +1978,7 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
 
     static const std::set<std::string> kTopAllowed = {
         "model_dir", "device", "devices",
-        "tensor_parallel", "tp", "expert_parallel", "ep", "backbone_tp",
+        "tensor_parallel", "tp",
         "arena_gib", "page_tokens", "kv_cache_dtype", "rope_factor",
         "kv_vram_tokens", "kv_vram_sink_tokens", "kv_l2_cache_mb",
         "prefill_chunk", "max_seq_len", "max_num_batched_tokens",
@@ -2026,7 +2004,6 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
 
     if (!check_alias_conflict(doc, "device", "devices", "spec", error) ||
         !check_alias_conflict(doc, "tensor_parallel", "tp", "spec", error) ||
-        !check_alias_conflict(doc, "expert_parallel", "ep", "spec", error) ||
         !check_alias_conflict(doc, "tokens_file", "token_file", "spec", error) ||
         !check_alias_conflict(doc, "dflash2_model_dir", "dflash2_dir", "spec", error)) {
         return false;
@@ -2058,24 +2035,6 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
             return false;
         }
         if (!opts.cli_set.tp) opts.tp = tp;
-    }
-    const char* ep_key = doc.contains("expert_parallel") ? "expert_parallel"
-                       : (doc.contains("ep") ? "ep" : nullptr);
-    if (ep_key != nullptr) {
-        int ep = 0;
-        if (!json_get_int(doc[ep_key], ep) || (ep != 1 && ep != 2 && ep != 4)) {
-            error = std::string("spec: invalid '") + ep_key + "'";
-            return false;
-        }
-        if (!opts.cli_set.ep) opts.ep = ep;
-    }
-    if (doc.contains("backbone_tp")) {
-        int btp = 0;
-        if (!json_get_int(doc["backbone_tp"], btp) || (btp != 0 && btp != 1 && btp != 2)) {
-            error = "spec: invalid 'backbone_tp'";
-            return false;
-        }
-        if (!opts.cli_set.backbone_tp) opts.backbone_tp = btp;
     }
     if (doc.contains("arena_gib")) {
         const auto& v = doc["arena_gib"];
@@ -2481,19 +2440,15 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
         error = "--model-dir (or spec model_dir) is required";
         return false;
     }
-    const int world_size = opts.tp * opts.ep;
+    const int world_size = opts.tp;
     if (world_size < 1 || world_size > 4) {
-        error = "tensor_parallel * expert_parallel must be between 1 and 4";
-        return false;
-    }
-    if (opts.ep == 1 && opts.backbone_tp > 1) {
-        error = "--backbone-tp > 1 requires --expert-parallel > 1";
+        error = "tensor_parallel must be between 1 and 4";
         return false;
     }
     if (opts.devices.size() != static_cast<std::size_t>(world_size)) {
         error = "--device expects " + std::to_string(world_size) +
                 " entries for tp=" + std::to_string(opts.tp) +
-                " ep=" + std::to_string(opts.ep) + ", got " +
+                ", got " +
                 std::to_string(opts.devices.size());
         return false;
     }
@@ -2542,8 +2497,6 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
                 c.tg.model_dir = opts.model_dir;
                 c.tg.devices = opts.devices;
                 c.tg.tp = opts.tp;
-                c.tg.ep = opts.ep;
-                c.tg.backbone_tp = opts.backbone_tp;
                 break;
             case SuiteCaseKind::Batch:
                 any_non_serve = true;
@@ -2558,8 +2511,6 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
                 c.quality.model_dir = opts.model_dir;
                 c.quality.devices = opts.devices;
                 c.quality.tp = opts.tp;
-                c.quality.ep = opts.ep;
-                c.quality.backbone_tp = opts.backbone_tp;
                 break;
             case SuiteCaseKind::Serve:
                 if (c.serve.mode == ServeMode::DFlash2) {
@@ -2653,8 +2604,6 @@ std::string serialize_suite_report_json(const SuiteReport& report) {
     root["model_dir"] = report.model_dir;
     root["devices"] = report.devices;
     root["tp"] = report.tp;
-    root["ep"] = report.ep;
-    root["backbone_tp"] = report.backbone_tp;
     root["model_loads"] = report.model_loads;
     root["model_load_ms"] = report.model_load_ms;
     root["total_wall_ms"] = report.total_wall_ms;

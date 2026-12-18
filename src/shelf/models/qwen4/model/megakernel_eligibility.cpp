@@ -47,7 +47,7 @@ bool qwen4_35b_megakernel_capable(const Qwen4TextConfig& config,
     }
     for (std::size_t layer = 0; layer < weights.ffn.size(); ++layer) {
         const auto& ffn = weights.ffn[layer];
-        if (ffn.experts.global_experts != kQwen4_35bExperts) return false;
+        if (ffn.num_experts != kQwen4_35bExperts) return false;
         if (!exl3_or_bf16(ffn.router) || !exl3_or_bf16(ffn.gate_experts) ||
             !exl3_or_bf16(ffn.up_experts) || !exl3_or_bf16(ffn.down_experts)) {
             return false;
@@ -85,7 +85,7 @@ bool qwen4_flashnext_megakernel_capable(const Qwen4TextConfig& config,
     }
     for (std::size_t layer = 0; layer < weights.ffn.size(); ++layer) {
         const auto& ffn = weights.ffn[layer];
-        if (ffn.experts.global_experts != kQwen4FlashNextExperts) return false;
+        if (ffn.num_experts != kQwen4FlashNextExperts) return false;
         if (!exl3_or_bf16(ffn.router) || !exl3_or_bf16(ffn.gate_experts) ||
             !exl3_or_bf16(ffn.up_experts) || !exl3_or_bf16(ffn.down_experts)) {
             return false;

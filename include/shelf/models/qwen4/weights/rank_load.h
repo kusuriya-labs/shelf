@@ -61,7 +61,7 @@ Status load_qwen4_layer_body(const quantization::bundle::QuantizedModelReader& r
     st = load_qwen4_attention(reader, prefix, qwen_hybrid::layer_is_gdn(config, layer),
                               arena, stream, options, out.attention, who);
     if (!st.ok()) return st;
-    st = emit_ffn(reader, prefix, layer, options, ffn_out);
+    st = emit_ffn(reader, prefix, options, ffn_out);
     if (!st.ok()) return st;
     if (config.layer_has_ple(layer)) {
         st = load_qwen4_ple(reader, prefix, arena, stream, options, out.ple, who);
@@ -99,8 +99,6 @@ struct Qwen4RankLoadOptions {
     bool mtp_split = false;
     bool quantize_lm_head_int8_w32 = true;
     std::uint32_t tp_rank = 0;
-    std::uint32_t ep_size = 1;
-    std::uint32_t ep_rank = 0;
     runtime::PipelineStage stage;
     const char* tag = "qwen4";
 };
@@ -144,7 +142,7 @@ Status load_qwen4_mtp(const quantization::bundle::QuantizedModelReader& reader,
     st = load_qwen4_attention(reader, prefix, false, arena, stream, options,
                               out.layer.attention, who);
     if (!st.ok()) return st;
-    st = emit_ffn(reader, prefix, 0u, options, ffn_out);
+    st = emit_ffn(reader, prefix, options, ffn_out);
     if (!st.ok()) return st;
     out.present = true;
     return Status::make_ok();
@@ -189,11 +187,7 @@ Status load_qwen4_rank_body(const quantization::bundle::QuantizedModelReader& re
         }
     }
 
-    if (options.load_mtp && (options.mtp_split || (options.tp_rank == 0u && options.ep_rank == 0u))) {
-        const std::uint32_t mtp_ep_size = options.mtp_split ? options.ep_size : 1u;
-        const std::uint32_t mtp_ep_rank = options.mtp_split ? options.ep_rank : 0u;
-        (void)mtp_ep_size;
-        (void)mtp_ep_rank;
+    if (options.load_mtp && (options.mtp_split || options.tp_rank == 0u)) {
         st = load_qwen4_mtp(reader, arena, stream, weight_options, out.mtp, out.mtp_ffn,
                             options.tag, emit_ffn);
         if (!st.ok()) return st;

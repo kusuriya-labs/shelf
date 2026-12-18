@@ -11,12 +11,9 @@ namespace shelf::qwen35::moe {
 // rows are counted by the plan capacity of `tokens * top_k` over the experts this rank owns,
 // not by token rows, so they do not scale with a dense intermediate width and are not covered
 // by the dense term of `qwen35_executor_reserve_bytes`.
-// tp_size == 1 is the whole expert count. An expert count that does not divide by tp_size
-// has no estimate and reports 0.
 std::size_t moe_executor_grouped_bytes(const Qwen35MoeTextConfig& config,
                                        std::size_t max_batch_rows,
-                                       std::uint32_t tp_size = 1,
-                                       std::uint32_t ep_size = 0u) noexcept;
+                                       std::uint32_t tp_size = 1) noexcept;
 
 // The row count the executor actually uses for `max_batch_rows` (the bucket limit), which is
 // what the plan capacity and the group-row planes are sized by.

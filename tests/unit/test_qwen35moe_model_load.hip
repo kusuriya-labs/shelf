@@ -303,8 +303,8 @@ int main() {
             auto rejected =
                 moe::load_qwen35moe_weights((root / "moe").string(), gpu_arena, stream, both);
             check(!rejected.ok() &&
-                      message_contains(rejected.status(), "pipeline stage of an expert-axis rank"),
-                  "a stage of an expert-axis rank is rejected before reading tensors");
+                      message_contains(rejected.status(), "cannot combine a pipeline stage with tensor parallelism"),
+                  "a stage combined with TP is rejected before reading tensors");
         }
 
         for (const ::shelf::runtime::StageRange bad : {::shelf::runtime::StageRange{1u, 1u}, ::shelf::runtime::StageRange{0u, 3u}}) {
@@ -334,7 +334,7 @@ int main() {
             rank_opts.weights.partition_plan = &rank_plan.value();
             auto rank = moe::load_qwen35moe_weights((root / "moe").string(), gpu_arena, stream,
                                                     rank_opts);
-            check(rank.ok(), "one rank of an expert-axis split loads");
+            check(rank.ok(), "one tensor-parallel rank loads");
             if (!rank.ok())
                 std::printf("FAIL %s\n", rank.status().message().c_str());
             if (rank.ok() && whole_layers == rank.value().layers.size()) {

@@ -118,8 +118,6 @@ int main() {
         check(find(r0, std::string(kLayer) + "mlp.shared_expert_gate.weight") == nullptr,
               "the shared-expert gate is not partitioned");
 
-        // No plan entry describes the routed expert planes: they split along the expert
-        // axis, which MoeExpertGroupPlan carries.
         check(find(r0, std::string(kLayer) + "mlp.experts.0.gate_proj.weight") == nullptr,
               "the routed experts are not part of the matrix partition plan");
 
@@ -164,8 +162,8 @@ int main() {
 
         Qwen35MoeTextConfig odd = moe_config();
         odd.ffn.num_experts = 7;
-        check(!build_qwen35moe_tensor_partition_plan(odd, 2, 0).ok(),
-              "an expert count that does not divide by tp_size is rejected");
+        check(build_qwen35moe_tensor_partition_plan(odd, 2, 0).ok(),
+              "TP does not partition the expert IDs");
         odd = moe_config();
         odd.ffn.shared_expert_intermediate_size = 49;
         check(!build_qwen35moe_tensor_partition_plan(odd, 2, 0).ok(),

@@ -147,7 +147,6 @@ void test_serve_spec_and_multigpu() {
         "model_dir": "/models/qwen4",
         "devices": [0, 1],
         "tensor_parallel": 2,
-        "expert_parallel": 1,
         "kv_cache_dtype": "rotg4:k4v4",
         "max_seq_len": 16384,
         "max_num_batched_tokens": 4096,
@@ -192,7 +191,7 @@ void test_serve_spec_and_multigpu() {
     std::string err;
     check(load_suite_spec_json(spec, opts, err), "load multi-gpu serve spec");
     check(finalize_suite_options(opts, err), "finalize multi-gpu serve spec");
-    check(opts.tp == 2 && opts.ep == 1 && opts.devices.size() == 2u, "tp2 devices");
+    check(opts.tp == 2 && opts.devices.size() == 2u, "tp2 devices");
     check(opts.cases.size() == 3u, "three serve cases parsed");
     if (opts.cases.size() != 3u) return;
 
@@ -218,25 +217,24 @@ void test_serve_spec_and_multigpu() {
           opts.cases[2].serve.prompt_file == "/prompts/p.txt",
           "serve dflash2 case parsed");
 
-    SuiteOptions ep4;
+    SuiteOptions tp4;
     bool help = false;
     check(parse_cli_vec({
         "suite",
         "--model-dir", "/models/flashnext",
         "--device", "0,1,2,3",
-        "--expert-parallel", "4",
-        "--backbone-tp", "2",
+        "--tensor-parallel", "4",
         "--kv-cache-dtype", "rotg4:k4v4",
         "--mtp", "--mtp-drafts", "2", "--no-ngram",
         "--ple-dir", "/models/flashnext-ple",
         "--case", "serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64",
         "--case", "serve:mode=mtp,concurrencies=1+4,prompt_tokens=512,gen=64,min_tok_s_per_user=10.0"
-    }, ep4, help, err) && !help, "parse ep4 bb-tp2 cli");
-    check(parse_suite_cli_cases(ep4, err), "parse ep4 cli cases");
-    check(finalize_suite_options(ep4, err), "finalize ep4 bb-tp2");
-    check(ep4.ep == 4 && ep4.backbone_tp == 2 && ep4.devices.size() == 4u, "ep4 bb-tp2 values");
-    check(ep4.cases.size() == 2u && ep4.cases[1].serve.concurrencies.size() == 2u &&
-          ep4.cases[1].serve.concurrencies[1] == 4, "shorthand concurrencies list parsed");
+    }, tp4, help, err) && !help, "parse tp4 cli");
+    check(parse_suite_cli_cases(tp4, err), "parse tp4 cli cases");
+    check(finalize_suite_options(tp4, err), "finalize tp4");
+    check(tp4.tp == 4 && tp4.devices.size() == 4u, "tp4 values");
+    check(tp4.cases.size() == 2u && tp4.cases[1].serve.concurrencies.size() == 2u &&
+          tp4.cases[1].serve.concurrencies[1] == 4, "shorthand concurrencies list parsed");
 
     SuiteOptions hy4;
     check(parse_cli_vec({
@@ -247,7 +245,6 @@ void test_serve_spec_and_multigpu() {
         "--placement", "/models/hy4_tp4.json",
         "--device", "0,1,2,3",
         "--tensor-parallel", "4",
-        "--expert-parallel", "1",
         "--dfly-drafts", "4",
         "--dfly-adaptive",
         "--case", "serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64",
@@ -365,7 +362,6 @@ void test_validation_errors() {
                      "reject unsigned integer before narrowing");
     expect_json_fail(R"({"arena_gib":17179869184,"cases":[{"kind":"pp"}]})", "reject byte overflow");
     expect_json_fail(R"({"arena_gib":1e-20,"cases":[{"kind":"pp"}]})", "reject fractional byte");
-    expect_json_fail(R"({"backbone_tp":2,"cases":[{"kind":"tg"}]})", "reject single-GPU backbone TP2");
     expect_json_fail(R"({"model_dir":"path\u0000ignored","cases":[{"kind":"pp"}]})", "reject embedded NUL");
     for (const char* raw : {"pp:runs=1,", "pp:,runs=1", "pp:runs=1,,warmup=0",
                             R"({"kind":"pp","warmup":2,"warmup":0})"}) {
@@ -462,8 +458,6 @@ void test_report_serialization() {
     report.model_dir = "/models/qwen4";
     report.devices = {0, 1};
     report.tp = 2;
-    report.ep = 1;
-    report.backbone_tp = 0;
     report.model_loads = 1;
     report.model_load_ms = 4200.5;
     report.total_wall_ms = 12345.6;

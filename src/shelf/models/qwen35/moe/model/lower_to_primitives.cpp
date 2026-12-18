@@ -100,10 +100,8 @@ Status emit_moe_ffn(
     uint32_t moe_intermediate,
     uint32_t shared_intermediate,
     uint32_t experts,
-    uint32_t global_experts,
     uint32_t top_k,
     const std::string& layer_prefix,
-    bool ep_enabled,
     MoeFfnOutput& out) {
 
     auto& pg = em.pg;
@@ -116,12 +114,8 @@ Status emit_moe_ffn(
 
     {
         RT::MoeRouterNode route;
-        // The logits and the selection cover every expert of the model on every rank; only
-        // the plan arrays and the grouped rows are this rank's range.
-        route.experts = global_experts;
+        route.experts = experts;
         route.top_k = top_k;
-        route.local_experts = experts;
-        route.expert_begin = plan.expert_begin;
         route.slot_map_parameter_index = params.expert_slot_map;
         route.route_freq_parameter_index = params.route_freq;
         em.emit(RT::PrimitiveNode{route}, {logits}, {});
@@ -217,40 +211,12 @@ Status emit_moe_ffn(
     name_last("shared_gate_act");
 
     RT::ValueId ffn_out = em.value(static_cast<uint32_t>(hidden_key.features));
-    if (!ep_enabled) {
-        RT::MoeCombineNode n;
-        n.shape = hidden_key;
-        n.top_k = top_k;
-        em.emit(RT::PrimitiveNode{n}, {expert_out, shared_out, shared_weight}, {ffn_out});
-        name_last("combine");
-        pg.nodes.back().tp_combine = 1;
-    } else {
-        RT::ValueId routed = em.value(static_cast<uint32_t>(hidden_key.features));
-        {
-            RT::MoeCombineNode n;
-            n.shape = hidden_key;
-            n.top_k = top_k;
-            n.include_shared = false;
-            em.emit(RT::PrimitiveNode{n}, {expert_out, shared_out, shared_weight}, {routed});
-            name_last("routed_combine");
-        }
-        pg.nodes.back().tp_combine = 1;
-        pg.nodes.back().ep_combine = 1;
-        RT::ValueId shared_contribution = em.value(static_cast<uint32_t>(hidden_key.features));
-        {
-            RT::MoeCombineNode n;
-            n.shape = hidden_key;
-            n.top_k = top_k;
-            n.include_experts = false;
-            em.emit(RT::PrimitiveNode{n}, {expert_out, shared_out, shared_weight},
-                    {shared_contribution});
-            name_last("shared_combine");
-            pg.nodes.back().tp_combine = 1;
-        }
-        RT::ResidualAddNode ra{hidden_key};
-        em.emit(RT::PrimitiveNode{ra}, {routed, shared_contribution}, {ffn_out});
-        name_last("combine");
-    }
+    RT::MoeCombineNode n;
+    n.shape = hidden_key;
+    n.top_k = top_k;
+    em.emit(RT::PrimitiveNode{n}, {expert_out, shared_out, shared_weight}, {ffn_out});
+    name_last("combine");
+    pg.nodes.back().tp_combine = 1;
 
     RT::ValueId layer_output = em.value(static_cast<uint32_t>(hidden_key.features));
     {
@@ -274,10 +240,7 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
         return Status::invalid_argument("MoE lowering: tp_size / tp_rank out of range",
                                         __FILE__, __LINE__);
     }
-    const std::uint32_t ep_size = options.ep_size == 0u ? 1u : options.ep_size;
-    const std::uint32_t ep_rank = options.ep_rank;
-    const bool ep_enabled = options.ep_enabled;
-    Status status = validate_qwen35moe_weights(weights, config, ep_size, ep_rank,
+    Status status = validate_qwen35moe_weights(weights, config,
                                                options.tp_size, options.tp_rank,
                                                options.stage);
     if (!status.ok()) return status;
@@ -332,19 +295,12 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
     status = ::shelf::models::checked_double(moe_intermediate, "invalid fused expert width", fused_rows);
     if (!status.ok()) return status;
 
-    // The rank's own widths. The routed experts keep their per-expert geometry and divide
-    // along the expert axis; the shared expert and the backbone's heads divide in width.
     const uint32_t tp_size = options.tp_size;
-    if ((experts % ep_size) != 0u) {
-        return Status::unsupported("MoE lowering: num_experts must divide by ep_size",
-                                   __FILE__, __LINE__);
-    }
     if ((shared_intermediate % tp_size) != 0u) {
         return Status::unsupported(
             "MoE lowering: shared_expert_intermediate_size must divide by tp_size", __FILE__,
             __LINE__);
     }
-    const uint32_t local_experts = experts / ep_size;
     const uint32_t local_shared_intermediate = shared_intermediate / tp_size;
     auto divide_heads = [&](std::size_t heads, const char* what) -> Result<uint32_t> {
         if (heads == 0u || (heads % tp_size) != 0u) {
@@ -367,7 +323,7 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
 
     ::shelf::runtime::LoweredPrimitives lowered;
     RT::PrimitiveGraph& pg = lowered.graph;
-    pg.grouped_row_shape = RT::GroupedRowShape{local_experts, top_k};
+    pg.grouped_row_shape = RT::GroupedRowShape{experts, top_k};
 
     std::vector<const MW*> weight_pointers;
     auto add_weight = [&](const MW& w) -> uint32_t {
@@ -382,7 +338,7 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
     const bool embed_loaded = first_stage || (last_stage && weights.lm_head_tied);
     const uint32_t embed_index = embed_loaded ? add_weight(weights.embed_tokens) : UINT32_MAX;
     for (std::size_t li = layer_lo; li < layer_hi; ++li) {
-        auto plan_result = build_moe_expert_group_plan(config, li, ep_size, ep_rank, tp_size,
+        auto plan_result = build_moe_expert_group_plan(config, li, tp_size,
                                                         options.tp_rank);
         if (!plan_result.ok()) return plan_result.status();
         plans[li] = plan_result.release();
@@ -603,8 +559,8 @@ static Result<::shelf::runtime::LoweredPrimitives> lower_blocks(
         MoeFfnOutput ffn_out;
         status = emit_moe_ffn(em, plans[li], lw_idx, lp, lw.ffn, blk.post_norm,
                               blk.attention_residual, hidden_key, moe_intermediate,
-                              local_shared_intermediate, local_experts, experts, top_k,
-                              layer_prefix, ep_enabled, ffn_out);
+                              local_shared_intermediate, experts, top_k,
+                              layer_prefix, ffn_out);
         if (!status.ok()) return status;
         layer_input = ffn_out.layer_output;
 

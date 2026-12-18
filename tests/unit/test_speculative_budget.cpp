@@ -76,25 +76,19 @@ static void test_auto_policy_resolution() {
 }
 
 static void test_engine_auto_defaults_and_ar_guard() {
-    check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, 1u, false) == 64u,
+    check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, false) == 64u,
           "1x Qwen4 MTP auto budget is 64");
-    check(rt::default_mtp_auto_verify_budget(64u, 1u, 2u, 1u, false) == 64u,
-          "2x Qwen4 EP=2 MTP auto budget is 64");
-    check(rt::default_mtp_auto_verify_budget(64u, 2u, 1u, 1u, false) == 64u,
+    check(rt::default_mtp_auto_verify_budget(64u, 2u, 1u, false) == 64u,
           "2x Qwen4 TP=2 MTP auto budget is 64");
-    check(rt::default_mtp_auto_verify_budget(64u, 1u, 4u, 1u, false) == 64u,
-          "4x Flash-Next EP=4 MTP auto budget is 64");
-    check(rt::default_mtp_auto_verify_budget(64u, 4u, 1u, 1u, false) == 64u,
+    check(rt::default_mtp_auto_verify_budget(64u, 4u, 1u, false) == 64u,
           "4x Flash-Next TP=4 MTP auto budget is 64");
-    check(rt::default_mtp_auto_verify_budget(64u, 2u, 2u, 1u, false) == 64u,
-          "4x TP=2 EP=2 MTP auto budget is 64");
-    check(rt::default_mtp_auto_verify_budget(64u, 4u, 2u, 1u, false) == 0u,
+    check(rt::default_mtp_auto_verify_budget(64u, 8u, 1u, false) == 0u,
           "world>4 MTP auto budget is 0");
-    check(rt::default_mtp_auto_verify_budget(0u, 1u, 4u, 1u, false) == 0u,
+    check(rt::default_mtp_auto_verify_budget(0u, 4u, 1u, false) == 0u,
           "4x non-budget model MTP auto budget is 0");
-    check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, 2u, false) == 0u,
+    check(rt::default_mtp_auto_verify_budget(64u, 1u, 2u, false) == 0u,
           "PP>1 MTP auto budget is 0");
-    check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, 1u, true) == 0u,
+    check(rt::default_mtp_auto_verify_budget(64u, 1u, 1u, true) == 0u,
           "serial verify MTP auto budget is 0");
     check(rt::default_dflash2_auto_verify_budget(64u, 2048u) == 64u,
           "Qwen4 DFlash2 auto budget uses full hw_verify_row_budget 64");

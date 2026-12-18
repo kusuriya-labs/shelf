@@ -2006,8 +2006,7 @@ __device__ __forceinline__ void qwen4_35b_batch_decode_megakernel_body(
                         }
                         uint32_t tid_r = p_tid;
                         asm volatile("" : "+v"(tid_r));
-                        group_verify_routes<false>(*args.verify_ctrl, s.u.routes, m_p,
-                                                   args.expert_begin, args.local_experts, tid_r);
+                        group_verify_routes(*args.verify_ctrl, s.u.routes, m_p, tid_r);
                         if (p_tid == 0u) {
                             __scoped_atomic_store_n(&args.ctrl->queue_p1, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                             __scoped_atomic_store_n(&args.ctrl->queue_p2, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);

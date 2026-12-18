@@ -130,13 +130,13 @@ def _load_model_config(model_dir) -> dict:
     return {}
 
 
-def resolve_default_parallelism(opts, devices: list[str]) -> tuple[int, int, int]:
+def resolve_default_parallelism(opts, devices: list[str]) -> int:
     model_type = _load_model_config(opts.model_dir).get("model_type")
     if model_type == "inkling2_loop":
         raise ValueError("inkling2_loop does not support multi-GPU execution; use a single --device")
     if model_type in ("plamo3", "hunyuan_v1_dense"):
         raise ValueError(
-            f"{model_type} does not support multi-GPU TP/EP; use a single --device or "
+            f"{model_type} does not support multi-GPU TP; use a single --device or "
             f"specify --data-parallel {len(devices)} explicitly"
         )
     argv = [_resolve_compute_binary(opts.compute)]
@@ -157,13 +157,12 @@ def resolve_default_parallelism(opts, devices: list[str]) -> tuple[int, int, int
         raise ValueError(result.stderr.strip() or "shelf-compute --resolve-parallel failed")
     try:
         data = json.loads(result.stdout)
-        tp, ep, bb = data["tensor_parallel"], data["expert_parallel"], data["backbone_tp"]
+        tp = data["tensor_parallel"]
     except (ValueError, KeyError, TypeError) as exc:
         raise ValueError("invalid shelf-compute --resolve-parallel response") from exc
-    if (any(type(v) is not int for v in (tp, ep, bb)) or tp not in (1, 2, 4)
-            or ep not in (1, 2, 3, 4) or bb not in (0, 1, 2) or tp * ep != len(devices)):
+    if type(tp) is not int or tp not in (1, 2, 4) or tp != len(devices):
         raise ValueError("invalid shelf-compute parallel degrees")
-    return tp, ep, bb
+    return tp
 
 
 def _model_native_max_seq_len(config: dict, rope_factor: str = "auto") -> int | None:
@@ -259,7 +258,7 @@ def build_replica_compute_argvs(opts) -> list[list[str]]:
     if dp == 1:
         return [build_compute_argv(opts)]
     devices = [part.strip() for part in str(opts.device).split(",") if part.strip()]
-    replica_width = opts.pipeline_parallel * opts.expert_parallel * opts.tensor_parallel
+    replica_width = opts.pipeline_parallel * opts.tensor_parallel
     groups = partition_replica_devices(devices, dp, replica_width)
     argvs: list[list[str]] = []
     for group in groups:
@@ -290,7 +289,7 @@ def _build_compute_client(opts, *, is_hy4: bool):
         )
     argvs = build_replica_compute_argvs(opts)
     devices = [part.strip() for part in str(opts.device).split(",") if part.strip()]
-    replica_width = opts.pipeline_parallel * opts.expert_parallel * opts.tensor_parallel
+    replica_width = opts.pipeline_parallel * opts.tensor_parallel
     groups = partition_replica_devices(devices, dp, replica_width)
     shared_ple_fd = _create_shared_ple_fd()
     env = None
@@ -332,8 +331,6 @@ def build_compute_argv(opts) -> list[str]:
             argv.append("--moe-cpu")
         if getattr(opts, "moe_host_experts", None) is not None:
             argv += ["--moe-host-experts", str(opts.moe_host_experts)]
-        if opts.expert_parallel > 1 or opts.tensor_parallel > 1:
-            argv += ["--expert-parallel", str(opts.expert_parallel)]
         if opts.tensor_parallel > 1:
             argv += ["--tensor-parallel", str(opts.tensor_parallel)]
         if opts.dfly_dir:
@@ -470,10 +467,6 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--ngram-stats", str(opts.ngram_stats)]
     if opts.tensor_parallel > 1:
         argv += ["--tensor-parallel", str(opts.tensor_parallel)]
-    if opts.expert_parallel > 1:
-        argv += ["--expert-parallel", str(opts.expert_parallel)]
-    if opts.backbone_tp > 0:
-        argv += ["--backbone-tp", str(opts.backbone_tp)]
     if opts.pipeline_parallel > 1:
         argv += ["--pipeline-parallel", str(opts.pipeline_parallel)]
     if opts.moe_cpu:
@@ -1244,9 +1237,9 @@ def parse_args(argv=None):
     parser.add_argument("--device", default=None,
                         help="comma separated GPU devices, one per rank; when parallel flags "
                              "are omitted and multiple GPUs are given, automatically selects "
-                             "TP or EP on supported models; otherwise "
+                             "TP on supported models; otherwise "
                              "count must match data_parallel * pipeline_parallel * "
-                             "expert_parallel * tensor_parallel (default 0; "
+                             "tensor_parallel (default 0; "
                              "auto-assigned 0..N-1 when --data-parallel > 1)")
     parser.add_argument("--data-parallel", "--dp", dest="data_parallel", type=int, default=None,
                         metavar="N",
@@ -1254,10 +1247,6 @@ def parse_args(argv=None):
                              "and load (default 1)")
     parser.add_argument("--tensor-parallel", "--tp", type=int, default=None, choices=(1, 2, 4),
                         help="tensor parallel size forwarded to compute (default 1; auto on multi-GPU when omitted)")
-    parser.add_argument("--expert-parallel", "--ep", type=int, default=None, choices=(1, 2, 3, 4),
-                        help="expert parallel size forwarded to compute (default 1; 3 requires a Hy4 placement table)")
-    parser.add_argument("--backbone-tp", type=int, default=None, choices=(0, 1, 2),
-                        help="backbone TP size within EP stage (0 = auto, 1, 2)")
     parser.add_argument("--pipeline-parallel", "--pp", type=int, default=None, choices=(1, 2, 4),
                         help="pipeline parallel size forwarded to compute "
                              "(default 1)")
@@ -1390,17 +1379,13 @@ def parse_args(argv=None):
     if opts.api_key is not None and not _valid_api_key(opts.api_key):
         parser.error("--api-key / SHELF_API_KEY must contain only visible ASCII characters")
     tp_explicit = opts.tensor_parallel is not None
-    ep_explicit = opts.expert_parallel is not None
     pp_explicit = opts.pipeline_parallel is not None
     dp_explicit = opts.data_parallel is not None
-    bb_explicit = opts.backbone_tp is not None
     opts.tensor_parallel = 1 if opts.tensor_parallel is None else opts.tensor_parallel
-    opts.expert_parallel = 1 if opts.expert_parallel is None else opts.expert_parallel
     opts.pipeline_parallel = 1 if opts.pipeline_parallel is None else opts.pipeline_parallel
     opts.data_parallel = 1 if opts.data_parallel is None else opts.data_parallel
-    opts.backbone_tp = 0 if opts.backbone_tp is None else opts.backbone_tp
     opts._parallel_explicit = (
-        tp_explicit or ep_explicit or pp_explicit or dp_explicit or bb_explicit
+        tp_explicit or pp_explicit or dp_explicit
     )
     opts._parallel_auto = False
     if opts.prefix_cache_strategy == "off":
@@ -1411,8 +1396,6 @@ def parse_args(argv=None):
         opts.prefill_chunk = 1024 if is_hy4_hint else 8192
     if is_hy4_hint and opts.data_parallel > 1:
         parser.error("Hy4-flash は --data-parallel > 1 に対応していません")
-    if is_hy4_hint and opts.backbone_tp:
-        parser.error("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4_hint and opts.kv_cache_dtype.startswith("rotg4"):
         parser.error("Hy4-flash の MLA KV は RotG4 に対応していません")
     if is_hy4_hint and (opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None):
@@ -1424,8 +1407,7 @@ def parse_args(argv=None):
 
     if opts.data_parallel < 1:
         parser.error("--data-parallel must be >= 1")
-    replica_width = (opts.pipeline_parallel * opts.expert_parallel *
-                     opts.tensor_parallel)
+    replica_width = opts.pipeline_parallel * opts.tensor_parallel
     parallel_width = opts.data_parallel * replica_width
     if parallel_width > 65536:
         parser.error("parallel width exceeds the number of distinct --device entries")
@@ -1445,32 +1427,22 @@ def parse_args(argv=None):
         parser.error(f"--device entries must be unique: {opts.device}")
     if len(devices) > 1 and not opts._parallel_explicit:
         try:
-            auto_tp, auto_ep, auto_bb_tp = resolve_default_parallelism(opts, devices)
+            auto_tp = resolve_default_parallelism(opts, devices)
         except ValueError as exc:
             parser.error(str(exc))
         opts.tensor_parallel = auto_tp
-        opts.expert_parallel = auto_ep
-        opts.backbone_tp = auto_bb_tp
         opts._parallel_auto = True
-        replica_width = (opts.pipeline_parallel * opts.expert_parallel *
-                         opts.tensor_parallel)
+        replica_width = opts.pipeline_parallel * opts.tensor_parallel
         parallel_width = opts.data_parallel * replica_width
-    if opts.expert_parallel == 3 and not opts.placement:
-        parser.error("EP=3 には Hy4 の配置表が必要です")
-    if opts.backbone_tp > 1 and (opts.tensor_parallel != 1 or opts.expert_parallel <= 1 or
-                                 (opts.expert_parallel % opts.backbone_tp) != 0):
-        parser.error("--backbone-tp > 1 requires --tensor-parallel 1 and --expert-parallel divisible by --backbone-tp")
     if len(devices) != parallel_width:
         if opts.data_parallel > 1:
             parser.error(f"--device expects {parallel_width} entries for "
                          f"--data-parallel {opts.data_parallel} * "
                          f"--pipeline-parallel {opts.pipeline_parallel} * "
-                         f"--expert-parallel {opts.expert_parallel} * "
                          f"--tensor-parallel {opts.tensor_parallel}, "
                          f"got {len(devices)}")
         parser.error(f"--device expects {parallel_width} entries for "
                      f"--pipeline-parallel {opts.pipeline_parallel} * "
-                     f"--expert-parallel {opts.expert_parallel} * "
                      f"--tensor-parallel {opts.tensor_parallel}, "
                      f"got {len(devices)}")
     opts.device = ",".join(devices)
@@ -1546,10 +1518,10 @@ def parse_args(argv=None):
         if not opts.prefix_cache:
             parser.error("--kv-tier-dir requires --prefix-cache 1")
         if (opts.data_parallel != 1 or opts.tensor_parallel != 1 or
-                opts.expert_parallel != 1 or opts.pipeline_parallel != 1):
+                opts.pipeline_parallel != 1):
             parser.error(
                 "--kv-tier-dir requires single-rank single-replica execution "
-                "(--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)")
+                "(--data-parallel 1, --tensor-parallel 1, --pipeline-parallel 1)")
     if opts.mtp_drafts is not None and opts.mtp_drafts < 0:
         parser.error("--mtp-drafts must be >= 0")
     if opts.mtp_drafts == 0:
@@ -1565,7 +1537,7 @@ def parse_args(argv=None):
         parser.error("--mtp-dir must be a non-empty path")
     if opts.mtp_dir is not None:
         if (opts.mtp is False or opts.data_parallel != 1 or opts.tensor_parallel != 1 or
-                opts.expert_parallel != 1 or opts.pipeline_parallel != 1):
+                opts.pipeline_parallel != 1):
             parser.error("--mtp-dir requires --mtp on one device")
         if opts.mtp is None:
             opts.mtp = True
@@ -1607,10 +1579,9 @@ def parse_args(argv=None):
     if opts.loop_depth is not None and opts.loop_depth > 1 and not opts.loop_adapter:
         parser.error("--loop-depth > 1 requires --loop-adapter")
     if opts.loop_adapter and (
-            opts.tensor_parallel != 1 or opts.pipeline_parallel != 1 or opts.expert_parallel != 1):
+            opts.tensor_parallel != 1 or opts.pipeline_parallel != 1):
         parser.error(
-            "--loop-adapter requires --tensor-parallel 1, --pipeline-parallel 1, "
-            "and --expert-parallel 1")
+            "--loop-adapter requires --tensor-parallel 1 and --pipeline-parallel 1")
     if opts.dfly_drafts is None:
         env_drafts = os.environ.get("SHELF_HY4_DFLY_DRAFTS")
         if env_drafts:
@@ -1715,7 +1686,7 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
             ngram_on = getattr(capabilities, "ngram_enabled", None)
             if ngram_on is None:
                 single_gpu = (opts.tensor_parallel == 1 and
-                              opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
+                              opts.pipeline_parallel == 1)
                 ngram_on = bool(not getattr(opts, "no_ngram", False) and (
                     getattr(opts, "ngram", False) or single_gpu))
             meta: dict = {
@@ -1743,7 +1714,7 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
         return {"method": "dflash2", "drafts": opts.dflash2_drafts}
     if opts.mtp is True:
         single_gpu = (opts.tensor_parallel == 1 and
-                      opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
+                      opts.pipeline_parallel == 1)
         ngram_on = bool(not getattr(opts, "no_ngram", False) and (
             getattr(opts, "ngram", False) or single_gpu))
         meta = {
@@ -1772,7 +1743,7 @@ async def _serve(opts) -> int:
     if is_mistral5:
         kv_ok = (opts.kv_cache_dtype in ("auto", "fp8", "bf16") or
                  opts.kv_cache_dtype.startswith("rotg4"))
-        if (opts.expert_parallel != 1 or opts.pipeline_parallel != 1 or opts.backbone_tp or
+        if (opts.pipeline_parallel != 1 or
                 opts.ngram or opts.mtp_dir or opts.dflash2_model_dir or
                 opts.kv_tier_dir or opts.logit_bias_file or opts.ja_langmix_guard or
                 not kv_ok):
@@ -1787,12 +1758,10 @@ async def _serve(opts) -> int:
             opts.prefix_cache_strategy = "off"
         if opts.mtp_drafts is not None and opts.mtp_drafts > 3:
             raise SystemExit("Mistral 5 の下書き数は 0〜3 で指定してください")
-    if opts.backbone_tp and (is_hy4 or non_reasoning):
-        raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4:
         if opts.data_parallel > 1:
             raise SystemExit("Hy4-flash は --data-parallel > 1 に対応していません")
-        if (opts.expert_parallel > 1 or opts.tensor_parallel > 1) and not opts.placement:
+        if (opts.tensor_parallel > 1) and not opts.placement:
             raise SystemExit("Hy4-flash の複数 GPU 構成には --placement が必要です")
         opts.is_hy4 = True
         if not getattr(opts, "_prefill_chunk_explicit", False):
@@ -2099,8 +2068,6 @@ async def _serve(opts) -> int:
         "data_parallel": opts.data_parallel,
         "total_max_concurrent_requests": opts.max_concurrent_requests * opts.data_parallel,
         "tensor_parallel": opts.tensor_parallel,
-        "expert_parallel": opts.expert_parallel,
-        "backbone_tp": opts.backbone_tp,
         "pipeline_parallel": opts.pipeline_parallel,
         "parallel_mode": "auto" if getattr(opts, "_parallel_auto", False) else "explicit",
         "kv_cache_dtype": opts.kv_cache_dtype,
@@ -2162,16 +2129,13 @@ async def _serve(opts) -> int:
     _log(_banner("Endpoint:", f"{address}/v1"))
     context_display = f"{opts.max_seq_len} (auto)" if opts._max_seq_len_auto else str(opts.max_seq_len)
     _log(_banner("Context:", context_display))
-    replica_width = opts.pipeline_parallel * opts.expert_parallel * opts.tensor_parallel
+    replica_width = opts.pipeline_parallel * opts.tensor_parallel
     if replica_width > 1:
         parallel_parts = []
         if opts.pipeline_parallel > 1:
             parallel_parts.append(f"PP={opts.pipeline_parallel}")
-        if opts.expert_parallel > 1 or opts.tensor_parallel > 1:
+        if opts.tensor_parallel > 1:
             parallel_parts.append(f"TP={opts.tensor_parallel}")
-            parallel_parts.append(f"EP={opts.expert_parallel}")
-        if opts.backbone_tp > 0:
-            parallel_parts.append(f"BB-TP={opts.backbone_tp}")
         parallel_suffix = " (auto)" if getattr(opts, "_parallel_auto", False) else ""
         _log(_banner("Parallel:", f"{', '.join(parallel_parts)} (devices: {opts.device}){parallel_suffix}"))
     if opts.data_parallel > 1:

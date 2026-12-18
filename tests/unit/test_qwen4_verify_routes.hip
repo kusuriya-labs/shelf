@@ -9,10 +9,9 @@ namespace {
 
 using namespace shelf::kernel;
 
-template <bool kEp2>
-__global__ void group_routes(Qwen4_35bVerifyCtrl* ctrl, uint32_t rows, uint32_t begin) {
+__global__ void group_routes(Qwen4_35bVerifyCtrl* ctrl, uint32_t rows) {
     __shared__ Qwen4VerifyRoutes routes;
-    group_verify_routes<kEp2>(*ctrl, routes, rows, begin, kEp2 ? kE / 2u : kE, threadIdx.x);
+    group_verify_routes(*ctrl, routes, rows, threadIdx.x);
 }
 
 void check_hip(hipError_t status) {
@@ -22,8 +21,7 @@ void check_hip(hipError_t status) {
     }
 }
 
-bool check_routes(Qwen4_35bVerifyCtrl* device, uint32_t rows, uint32_t begin,
-                  bool ep2, uint32_t row_step) {
+bool check_routes(Qwen4_35bVerifyCtrl* device, uint32_t rows, uint32_t row_step) {
     Qwen4_35bVerifyCtrl expected{};
     for (uint32_t m = 0; m < rows; ++m) {
         for (uint32_t k = 0; k < kTopK; ++k) {
@@ -31,15 +29,13 @@ bool check_routes(Qwen4_35bVerifyCtrl* device, uint32_t rows, uint32_t begin,
         }
     }
     check_hip(hipMemcpy(device, &expected, sizeof(expected), hipMemcpyHostToDevice));
-    if (ep2) group_routes<true><<<1u, kThreads>>>(device, rows, begin);
-    else group_routes<false><<<1u, kThreads>>>(device, rows, begin);
+    group_routes<<<1u, kThreads>>>(device, rows);
 
     std::array<int, kE> rank;
     rank.fill(-1);
     for (uint32_t m = 0; m < rows; ++m) {
         for (uint32_t k = 0; k < kTopK; ++k) {
-            const uint32_t eid = static_cast<uint32_t>(expected.sel_expert[m][k]) - begin;
-            if (ep2 && eid >= kE / 2u) continue;
+            const uint32_t eid = static_cast<uint32_t>(expected.sel_expert[m][k]);
             if (rank[eid] < 0) {
                 rank[eid] = static_cast<int>(expected.unique_count++);
                 expected.unique_expert_id[rank[eid]] = static_cast<int32_t>(eid);
@@ -65,12 +61,9 @@ int main() {
     check_hip(hipMalloc(&device, sizeof(*device)));
     for (uint32_t rows = 1; rows <= kQwen4_35bVerifyMaxM; ++rows) {
         for (uint32_t row_step : {0u, 8u, 67u}) {
-            for (uint32_t shard : {0u, 1u, 2u}) {
-                const uint32_t begin = shard == 2u ? kE / 2u : 0u;
-                if (!check_routes(device, rows, begin, shard != 0u, row_step)) {
-                    std::fprintf(stderr, "rows=%u step=%u shard=%u\n", rows, row_step, shard);
-                    return 1;
-                }
+            if (!check_routes(device, rows, row_step)) {
+                std::fprintf(stderr, "rows=%u step=%u\n", rows, row_step);
+                return 1;
             }
         }
     }

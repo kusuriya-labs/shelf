@@ -7,14 +7,14 @@ namespace runtime {
 
 Result<ParallelTopology> ParallelTopology::create(ParallelShape shape,
                                                   std::vector<int> devices) {
-    if (shape.pp == 0u || shape.ep == 0u || shape.tp == 0u) {
+    if (shape.pp == 0u || shape.tp == 0u) {
         return Status::invalid_argument("parallel shape axes must be positive", __FILE__,
                                         __LINE__);
     }
-    const std::size_t expected = static_cast<std::size_t>(shape.pp) * shape.ep * shape.tp;
+    const std::size_t expected = static_cast<std::size_t>(shape.pp) * shape.tp;
     if (devices.size() != expected) {
         return Status::invalid_argument(
-            "device count must equal pipeline * expert * tensor", __FILE__, __LINE__);
+            "device count must equal pipeline * tensor", __FILE__, __LINE__);
     }
     std::vector<int> sorted = devices;
     std::sort(sorted.begin(), sorted.end());
@@ -33,19 +33,17 @@ std::uint32_t ParallelTopology::world_size() const noexcept {
 }
 
 std::size_t ParallelTopology::stage_size() const noexcept {
-    return static_cast<std::size_t>(shape_.ep) * shape_.tp;
+    return shape_.tp;
 }
 
 std::uint32_t ParallelTopology::rank(ParallelCoord coord) const noexcept {
-    return (coord.pp * shape_.ep + coord.ep) * shape_.tp + coord.tp;
+    return coord.pp * shape_.tp + coord.tp;
 }
 
 ParallelCoord ParallelTopology::coord(std::uint32_t rank) const noexcept {
     ParallelCoord coord;
-    coord.pp = rank / (shape_.ep * shape_.tp);
-    const std::uint32_t within = rank % (shape_.ep * shape_.tp);
-    coord.ep = within / shape_.tp;
-    coord.tp = within % shape_.tp;
+    coord.pp = rank / shape_.tp;
+    coord.tp = rank % shape_.tp;
     return coord;
 }
 
@@ -57,32 +55,19 @@ std::vector<std::uint32_t> ParallelTopology::stage_ranks(std::uint32_t pp) const
     std::vector<std::uint32_t> ranks;
     if (pp >= shape_.pp) return ranks;
     ranks.reserve(stage_size());
-    for (std::uint32_t e = 0; e < shape_.ep; ++e) {
-        for (std::uint32_t t = 0; t < shape_.tp; ++t) {
-            ranks.push_back(rank(ParallelCoord{pp, e, t}));
-        }
+    for (std::uint32_t t = 0; t < shape_.tp; ++t) {
+        ranks.push_back(rank(ParallelCoord{pp, t}));
     }
     return ranks;
 }
 
-RankGroup ParallelTopology::tp_group(std::uint32_t pp, std::uint32_t ep) const {
+RankGroup ParallelTopology::tp_group(std::uint32_t pp) const {
     RankGroup group;
     group.axis = ParallelAxis::Tensor;
-    if (pp >= shape_.pp || ep >= shape_.ep) return group;
+    if (pp >= shape_.pp) return group;
     group.ranks.reserve(shape_.tp);
     for (std::uint32_t t = 0; t < shape_.tp; ++t) {
-        group.ranks.push_back(rank(ParallelCoord{pp, ep, t}));
-    }
-    return group;
-}
-
-RankGroup ParallelTopology::ep_group(std::uint32_t pp, std::uint32_t tp) const {
-    RankGroup group;
-    group.axis = ParallelAxis::Expert;
-    if (pp >= shape_.pp || tp >= shape_.tp) return group;
-    group.ranks.reserve(shape_.ep);
-    for (std::uint32_t e = 0; e < shape_.ep; ++e) {
-        group.ranks.push_back(rank(ParallelCoord{pp, e, tp}));
+        group.ranks.push_back(rank(ParallelCoord{pp, t}));
     }
     return group;
 }

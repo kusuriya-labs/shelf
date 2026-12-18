@@ -213,11 +213,11 @@ def lm_head_size(directory):
 
 
 def main():
-    p = argparse.ArgumentParser(description="原本のヘッダーと校正頻度から EP 配置と容量を試算する")
+    p = argparse.ArgumentParser(description="原本のヘッダーと校正頻度から エキスパートの配置と容量を試算する")
     p.add_argument("model", type=Path)
     p.add_argument("--work", type=Path, help="校正頻度のディレクトリ")
     p.add_argument("--draft", type=Path, help="DFly checkpoint")
-    p.add_argument("--capacity", type=float, nargs="+", default=[32,32,32])
+    p.add_argument("--capacity", type=float, nargs="+", default=[32])
     p.add_argument("--workspace", type=float, nargs="+", default=None)
     p.add_argument("--tokens", type=int, default=2097152)
     p.add_argument("--max-concurrent-requests", type=int, default=1)
@@ -233,13 +233,13 @@ def main():
         raise ValueError("TP の値が範囲外です")
     if args.tensor_parallel == 4 and len(args.capacity) != 4:
         raise ValueError("TP=4 では 4 GPU 分の容量指定が必要です")
-    if args.tensor_parallel == 2 and len(args.capacity) * 2 > 4:
-        raise ValueError("EP × TP が 4 を超えています")
+    if args.tensor_parallel != 4 and len(args.capacity) != 1:
+        raise ValueError("TP=1、2 では GPU 1 枚あたりの容量を 1 つ指定してください")
     max_slots = 32 if args.tensor_parallel == 1 else 16
     if not 1 <= args.max_concurrent_requests <= max_slots:
         raise ValueError("スロット数は TP=1 で 1〜32、TP>1 で 1〜16 です")
     if args.workspace is None:
-        args.workspace = [1] * len(args.capacity) if args.tensor_parallel > 1 else [2] + [0.5] * (len(args.capacity) - 1)
+        args.workspace = [1] * len(args.capacity) if args.tensor_parallel > 1 else [2]
     if len(args.workspace) != len(args.capacity):
         raise ValueError("作業域と GPU の台数が一致しません")
     fixed, experts = checkpoint_sizes(args.model)
@@ -270,7 +270,7 @@ def main():
     graph_bytes = GRAPH_HEADROOM
     base = [int(w * GIB) + matrix_bytes + graph_bytes for w in args.workspace]
     routing_bytes = 41 * 512 * 4 + 256
-    physical_ranks = len(args.capacity) * tp_div
+    physical_ranks = args.tensor_parallel
     split_lm_head = (
         physical_ranks > 1
         and 120832 % (physical_ranks * 128) == 0
@@ -294,7 +294,7 @@ def main():
         if draft_sizes is None:
             draft_sizes = [draft // tp] * tp
         rank0_draft = bool(args.draft) and os.environ.get("SHELF_HY4_DFLY_SINGLE_GPU") == "1"
-        collective_bytes = 4096 * 3072 * 2 + (4096 * 1536 * 2 if args.tensor_parallel == 2 and len(args.capacity) > 1 else 0)
+        collective_bytes = 4096 * 3072 * 2
         local = routing_bytes + collective_bytes + kv + indexer + folded // tp
         if lm_split_bytes:
             local += lm_per_rank + lm_buf_bytes + 2 * (2 << 20)
@@ -309,9 +309,6 @@ def main():
             base[group] += local + max(body_sizes[lane] + lane_draft[lane] for lane in lanes)
     else:
         base[0] += routing_bytes + fixed_body + draft + draft_folded + kv + indexer + folded
-        if lm_split_bytes:
-            for r in range(len(base)):
-                base[r] += lm_per_rank + lm_buf_bytes + (2 * (2 << 20) if r == 0 else 0)
     capacities = [int(c * GIB) - used - int(args.safety_gib * GIB)
                   for c, used in zip(args.capacity, base)]
     balance = args.max_concurrent_requests > 1 if args.balance_experts is None else args.balance_experts

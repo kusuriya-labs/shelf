@@ -192,7 +192,7 @@ static void test_schedule_binds_argmax_output() {
     auto program = build_program(graph, table, RowBucket::R16, ExecutionClass::DECODE, options);
     check(program.ok(), "argmax schedule program builds");
     if (!program.ok()) return;
-    auto schedule = build_tp_execution_schedule(graph, program.value(), 2u, 1u, false);
+    auto schedule = build_tp_execution_schedule(graph, program.value(), 2u);
     check(schedule.ok(), "argmax schedule builds");
     if (!schedule.ok()) return;
     const auto& segments = schedule.value().segments;

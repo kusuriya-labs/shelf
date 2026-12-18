@@ -84,7 +84,7 @@ float pseudo_rand(std::uint32_t seed) {
 void run_down_combine_case(std::uint32_t tokens, std::uint32_t experts, std::uint32_t top_k,
                            std::uint32_t k, std::uint32_t n, std::uint32_t groups,
                            std::uint32_t n_tiles, bool with_shared, bool gate_sigmoid,
-                           bool gate_bf16, bool ep_partial, bool inject_nan) {
+                           bool gate_bf16, bool partial_rows, bool inject_nan) {
     const std::uint32_t group_cap = shelf::kernel::moe_group_count_upper_bound(tokens, experts, top_k);
     const std::uint32_t row_cap = shelf::kernel::moe_group_row_capacity(tokens, experts, top_k);
     const std::uint32_t k_tiles = k / 16u;
@@ -124,7 +124,7 @@ void run_down_combine_case(std::uint32_t tokens, std::uint32_t experts, std::uin
         for (std::uint32_t j = 0u; j < top_k; ++j) {
             const float w = ws[j] / wsum;
             h_sel_weight[static_cast<std::size_t>(t) * top_k + j] = w;
-            if (ep_partial && (t == 0u || ((t + j) % 3u == 0u))) {
+            if (partial_rows && (t == 0u || ((t + j) % 3u == 0u))) {
                 continue;
             }
             const std::uint32_t e = (t * 7u + j * 5u) % experts;
@@ -322,12 +322,12 @@ void run_down_combine_case(std::uint32_t tokens, std::uint32_t experts, std::uin
         const double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
         check(max_abs == 0.0f, "down_combine bit-exact parity (max_abs == 0)");
         check(cos_sim > 0.999999, "down_combine cosine > 0.999999");
-        std::printf("down_combine M=%u nt=%u g=%u sh=%d ep=%d max_abs=%g max_rel=%g cos=%.7f\n",
-                    tokens, n_tiles, groups, with_shared ? 1 : 0, ep_partial ? 1 : 0,
+        std::printf("down_combine M=%u nt=%u g=%u sh=%d partial=%d max_abs=%g max_rel=%g cos=%.7f\n",
+                    tokens, n_tiles, groups, with_shared ? 1 : 0, partial_rows ? 1 : 0,
                     max_abs, max_rel, cos_sim);
     }
 
-    if (!inject_nan && !ep_partial && n <= 2560u) {
+    if (!inject_nan && !partial_rows && n <= 2560u) {
         constexpr std::uint32_t kHc = 4u;
         const std::uint32_t width = n * kHc;
         std::vector<shelf::bf16_t> h_raw(static_cast<std::size_t>(tokens) * width);

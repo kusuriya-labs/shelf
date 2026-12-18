@@ -67,7 +67,7 @@ fs::path write_cfg(const fs::path& root, const std::string& name, const std::str
 }
 
 std::vector<std::string> qwen4_mtp_keys() {
-    auto keys = shelf::qwen4::mtp_names(0u, 256u);
+    auto keys = shelf::qwen4::mtp_names(256u);
     keys[0] = "mtp.fc_hidden.trellis";
     keys.insert(keys.end(), {"mtp.fc_hidden.mul1", "mtp.fc_hidden.suh", "mtp.fc_hidden.svh"});
     return keys;

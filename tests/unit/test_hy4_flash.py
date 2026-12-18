@@ -53,7 +53,7 @@ class Hy4FlashTests(unittest.TestCase):
             if pos >= 2048:
                 self.assertEqual(ids.min().item(), (pos // 4 - 511) * 4)
 
-    def test_ep_partition_sum(self):
+    def test_placement_partition_sum(self):
         generator = torch.Generator().manual_seed(19)
         histogram = torch.randint(0, 1000, (512,), generator=generator).tolist()
         experts = torch.randn(512, 24, generator=generator, dtype=torch.float64)
@@ -70,7 +70,7 @@ class Hy4FlashTests(unittest.TestCase):
             self.assertEqual(len(owners), 512)
             self.assertTrue(all(0 <= rank < ranks for rank in owners))
 
-    def test_ep_balances_total_memory(self):
+    def test_placement_balances_total_memory(self):
         base = [8 * EXPERT_BYTES, 0, 0]
         rows = assign([512 * EXPERT_BYTES] * 3, [1] * 3, [[1] * 512], base)
         counts = [rows[0].count(r) for r in range(3)]
@@ -84,27 +84,26 @@ class Hy4FlashTests(unittest.TestCase):
             config = {"quantization_config": {"linear_storage": {}}}
             (directory / "config.json").write_text(json.dumps(config))
             experts = dict.fromkeys(range(41 * 512), EXPERT_BYTES)
-            for ranks in (3, 4):
-                owners = directory / f"owners-{ranks}.json"
-                argv = ["placement.py", tmp, "--tokens", "2097152", "--capacity", *(["32"] * ranks),
-                        "--output", str(owners)]
-                output = io.StringIO()
-                with patch.object(sys, "argv", argv), patch.object(placement, "checkpoint_sizes",
-                        return_value=(4 << 30, experts)), contextlib.redirect_stdout(output):
-                    placement.main()
-                result = json.loads(output.getvalue())
-                layout = json.loads(owners.read_text())
-                self.assertEqual(len(layout), 41)
-                self.assertEqual(result["graph_bytes_per_rank"], 256 << 20)
-                for rank in range(ranks):
-                    fixed = (2 << 30) if not rank else (512 << 20)
-                    if not rank:
-                        fixed += (4 << 30) + result["routing_bytes"] + sum(placement.cache_bytes(2097152))
-                    count = sum(row.count(rank) for row in layout)
-                    peak = fixed + result["matrix_bytes"] + (256 << 20) + count * EXPERT_BYTES
-                    self.assertEqual(result["peak_estimate"][rank], peak)
-                    self.assertEqual(result["free_after"][rank], (32 << 30) - (512 << 20) - peak)
-                    self.assertGreater(result["free_after"][rank], 0)
+            ranks = 4
+            owners = directory / f"owners-{ranks}.json"
+            argv = ["placement.py", tmp, "--tensor-parallel", "4", "--tokens", "2097152", "--capacity", *(["32"] * ranks),
+                    "--output", str(owners)]
+            output = io.StringIO()
+            with patch.object(sys, "argv", argv), patch.object(placement, "checkpoint_sizes",
+                    return_value=(4 << 30, experts)), contextlib.redirect_stdout(output):
+                placement.main()
+            result = json.loads(output.getvalue())
+            layout = json.loads(owners.read_text())
+            self.assertEqual(len(layout), 41)
+            self.assertEqual(result["graph_bytes_per_rank"], 256 << 20)
+            for rank in range(ranks):
+                fixed = (2 << 30) + result["routing_bytes"] + sum(placement.cache_bytes(2097152))
+                fixed += 4096 * 3072 * 2
+                count = sum(row.count(rank) for row in layout)
+                peak = fixed + result["matrix_bytes"] + (256 << 20) + count * EXPERT_BYTES
+                self.assertEqual(result["peak_estimate"][rank], peak)
+                self.assertEqual(result["free_after"][rank], (32 << 30) - (512 << 20) - peak)
+                self.assertGreater(result["free_after"][rank], 0)
 
     def test_batch_expert_balance(self):
         experts = dict.fromkeys(range(41 * 512), EXPERT_BYTES)
@@ -113,27 +112,26 @@ class Hy4FlashTests(unittest.TestCase):
             storage = {f"model.layers.{i}.self_attn.kv_b_proj.weight":
                        {"original_shape": [512, 14336 if i == 0 or i % 4 == 1 else 28672]} for i in range(42)}
             (directory / "config.json").write_text(json.dumps({"quantization_config": {"linear_storage": storage}}))
-            for ranks in (3, 4):
-                for tokens, slots in ((2097152, 1), (4096, 16), (8192, 16)):
-                    results = []
-                    for flags in (["--no-balance-experts"], []):
-                        argv = ["placement.py", tmp, "--draft", tmp, "--tokens", str(tokens),
-                                "--max-concurrent-requests", str(slots), "--capacity", *(["32"] * ranks), *flags]
-                        output = io.StringIO()
-                        with patch.object(sys, "argv", argv), patch.object(placement, "checkpoint_sizes",
-                                side_effect=[(4329651680, experts), (424428112, {})]), contextlib.redirect_stdout(output):
-                            placement.main()
-                        result = json.loads(output.getvalue())
-                        self.assertGreaterEqual(min(result["free_after"]), 0)
-                        self.assertLessEqual(max(result["peak_estimate"]), (32 << 30) - (512 << 20))
-                        results.append(result["rank_experts"])
-                    if slots == 1:
-                        self.assertEqual(*results)
-                    else:
-                        before, after = results
-                        self.assertEqual(sum(after), 41 * 512)
-                        self.assertLess(max(after), max(before))
-                        self.assertAlmostEqual(after[0] / max(after), 0.9, places=3)
+            ranks = 4
+            for tokens, slots in ((2097152, 1), (4096, 16), (8192, 16)):
+                results = []
+                for flags in (["--no-balance-experts"], []):
+                    argv = ["placement.py", tmp, "--draft", tmp, "--tensor-parallel", "4", "--tokens", str(tokens),
+                            "--max-concurrent-requests", str(slots), "--capacity", *(["32"] * ranks), *flags]
+                    output = io.StringIO()
+                    with patch.object(sys, "argv", argv), patch.object(placement, "checkpoint_sizes",
+                            side_effect=[(4329651680, experts), (424428112, {})]), contextlib.redirect_stdout(output):
+                        placement.main()
+                    result = json.loads(output.getvalue())
+                    self.assertGreaterEqual(min(result["free_after"]), 0)
+                    self.assertLessEqual(max(result["peak_estimate"]), (32 << 30) - (512 << 20))
+                    results.append(result["rank_experts"])
+                if slots == 1:
+                    self.assertEqual(*results)
+                else:
+                    before, after = results
+                    self.assertEqual(max(after), min(after))
+                    self.assertLessEqual(max(after), max(before))
 
     def test_balanced_routing_frequency(self):
         histogram = [1 + ((e * 193) % 512) for e in range(512)]
@@ -142,7 +140,7 @@ class Hy4FlashTests(unittest.TestCase):
         self.assertAlmostEqual(loads[0] / max(loads), 1.0, delta=0.025)
         self.assertLess(max(loads[1:]) - min(loads[1:]), 512)
 
-    def test_ep_capacity(self):
+    def test_placement_capacity(self):
         budgets = [n * EXPERT_BYTES for n in (2, 1022, 0)]
         for balance in (False, True):
             rows = assign(budgets, [2, 1, 1], [list(range(512))] * 2, balance_experts=balance)
@@ -152,7 +150,7 @@ class Hy4FlashTests(unittest.TestCase):
             with self.assertRaises(MemoryError):
                 assign([0, 0, 0], [2, 1, 1], [[1] * 512], balance_experts=balance)
 
-    def test_mixed_35bpw_capacity_and_c32(self):
+    def test_mixed_35bpw_tp4_capacity(self):
         experts = {
             (layer, expert): EXPERT_BYTES_3BIT if (layer + expert) % 2 == 0 else EXPERT_BYTES
             for layer in range(1, 42) for expert in range(512)
@@ -163,8 +161,8 @@ class Hy4FlashTests(unittest.TestCase):
             storage = {f"model.layers.{i}.self_attn.kv_b_proj.weight":
                        {"original_shape": [512, 14336 if i == 0 or i % 4 == 1 else 28672]} for i in range(42)}
             (directory / "config.json").write_text(json.dumps({"quantization_config": {"linear_storage": storage}}))
-            for ranks, tokens, slots in ((3, 8192, 32), (4, 4096, 32), (3, 2097152, 1)):
-                argv = ["placement.py", tmp, "--draft", tmp, "--tokens", str(tokens),
+            for ranks, tokens, slots in ((4, 8192, 16), (4, 4096, 16), (4, 2097152, 1)):
+                argv = ["placement.py", tmp, "--draft", tmp, "--tensor-parallel", "4", "--tokens", str(tokens),
                         "--max-concurrent-requests", str(slots), "--capacity", *(["32"] * ranks)]
                 output = io.StringIO()
                 with patch.object(sys, "argv", argv), patch.object(placement, "checkpoint_sizes",
@@ -176,7 +174,7 @@ class Hy4FlashTests(unittest.TestCase):
                 self.assertGreaterEqual(min(result["free_after"]), 0)
                 self.assertLessEqual(max(result["peak_estimate"]), (32 << 30) - (512 << 20))
                 if slots > 1:
-                    self.assertAlmostEqual(result["rank_experts"][0] / max(result["rank_experts"]), 0.9, places=3)
+                    self.assertLessEqual(max(result["rank_experts"]) - min(result["rank_experts"]), 1)
 
     def test_lm_head_tp_placement(self):
         experts = {(layer, expert): EXPERT_BYTES for layer in range(1, 42) for expert in range(512)}
@@ -188,8 +186,8 @@ class Hy4FlashTests(unittest.TestCase):
             (directory / "config.json").write_text(json.dumps({"quantization_config": {"linear_storage": storage}}))
             results = {}
             for enabled in ("0", "1"):
-                argv = ["placement.py", tmp, "--draft", tmp, "--tokens", "8192",
-                        "--max-concurrent-requests", "32", "--capacity", "32", "32", "32", "32"]
+                argv = ["placement.py", tmp, "--draft", tmp, "--tensor-parallel", "4", "--tokens", "8192",
+                        "--max-concurrent-requests", "16", "--capacity", "32", "32", "32", "32"]
                 output = io.StringIO()
                 with patch.dict("os.environ", {"SHELF_HY4_LM_HEAD_TP": enabled}), \
                      patch.object(sys, "argv", argv), \

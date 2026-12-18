@@ -372,9 +372,7 @@ void build_synthetic_flashnext_weights(shelf::gpu::GpuArena& arena,
         }
 
         auto& ffn = weights.ffn[li];
-        ffn.experts.global_experts = kExperts;
-        ffn.experts.local_experts = kExperts;
-        ffn.experts.expert_begin = 0u;
+        ffn.num_experts = kExperts;
         ffn.router = router;
         ffn.shared_gate = sh_gate;
         ffn.shared_gate_proj = sh_gate_p;

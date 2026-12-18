@@ -37,7 +37,6 @@ struct ModelRuntimeRequest {
     std::string rope_factor = "auto";
     std::uint32_t max_seq_len = 512;
     std::uint32_t tensor_parallel = 1;
-    std::uint32_t expert_parallel = 1;
     std::uint32_t pipeline_parallel = 1;
     bool mtp = false;
     std::uint32_t mtp_drafts = 0;
@@ -73,8 +72,6 @@ struct ResolvedModelOptions {
 
 struct AutoParallelConfig {
     std::uint32_t tensor_parallel = 1u;
-    std::uint32_t expert_parallel = 1u;
-    std::uint32_t backbone_tp = 0u;
 };
 
 Result<AutoParallelConfig> resolve_auto_parallel_config(const std::string& model_dir,

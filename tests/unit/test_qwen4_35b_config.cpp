@@ -8,6 +8,8 @@
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
+#include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/model_weights_factory.h>
@@ -91,20 +93,6 @@ shelf::qwen4::Qwen4HyperConnectionWeights make_hyper(std::uint32_t hc, std::uint
 }
 
 void test_config_and_policy(const fs::path& root) {
-    const fs::path other = root / "backbone_policy";
-    fs::create_directories(other);
-    for (const char* identity : {"plamo3", "hunyuan_v1_dense", "hy_v4_flash", "inkling2_loop",
-                                 "qwen3_5", "qwen3_5_moe"}) {
-        const nlohmann::json config = {{"model_type", identity},
-                                       {"num_experts", std::string(identity) == "qwen3_5_moe" ? 8 : 0}};
-        std::ofstream(other / "config.json") << config.dump();
-        check(shelf::models::validate_backbone_tp(other.string(), 0u).ok(), identity);
-        for (unsigned degree : {1u, 2u}) {
-            const auto st = shelf::models::validate_backbone_tp(other.string(), degree);
-            check(st.code() == shelf::Status::Code::unsupported &&
-                  st.message().find("--backbone-tp") != std::string::npos, identity);
-        }
-    }
     const fs::path model_dir = root / "qwen4_35b_config";
     fs::create_directories(model_dir);
     std::ofstream(model_dir / "config.json") << make_qwen4_35b_config_json();
@@ -219,6 +207,34 @@ void test_config_and_policy(const fs::path& root) {
         auto p = shelf::models::probe_model_dir(fp8_dir.string());
         check(p.ok() && p.value() == shelf::models::ModelFamily::Qwen4Moe,
               "HF block FP8 qwen4_moe routes to Qwen4Moe");
+        auto cfg = shelf::qwen4::read_qwen4_text_config(fp8_dir.string());
+        check(cfg.ok(), "read block FP8 config");
+        if (cfg.ok()) {
+            for (std::uint32_t rank = 0; rank < 4; ++rank) {
+                shelf::qwen4::Qwen4TpPlanRequest request;
+                request.tp_size = 4;
+                request.tp_rank = rank;
+                request.shard_mtp = true;
+                request.shard_shared_expert = true;
+                auto plan = shelf::qwen4::build_qwen4_tp_plan(cfg.value(), request);
+                auto ctx = shelf::qwen_hybrid::make_qwen_hybrid_tensor_parallel_context(
+                    cfg.value(), 4, rank, false);
+                check(ctx.ok() && ctx.value().local_attention_heads == 4 &&
+                          ctx.value().local_key_value_heads == 1, "FP8 TP4 local Q/KV heads");
+                check(plan.ok(), "FP8 TP4 plan");
+                if (!plan.ok()) continue;
+                for (const auto* prefix : {"model.language_model.layers.3.", "mtp.layers.0."}) {
+                    for (const auto* suffix : {"self_attn.k_proj.weight", "self_attn.v_proj.weight"}) {
+                        const auto& ranges = plan.value().tensors.at(std::string(prefix) + suffix).ranges;
+                        check(ranges.size() == 1 && ranges.front().global_offset == (rank / 2) * 256 &&
+                                  ranges.front().extent == 256, "FP8 TP4 replicated K/V range");
+                    }
+                }
+            }
+            cfg.value().num_key_value_heads = 3;
+            check(!shelf::qwen_hybrid::make_qwen_hybrid_tensor_parallel_context(
+                      cfg.value(), 4, 0, false).ok(), "reject non-divisible KV replication");
+        }
         shelf::models::ModelRuntimeRequest fp8_req;
         fp8_req.model_dir = fp8_dir.string();
         fp8_req.max_seq_len = 1048576u;
@@ -279,8 +295,6 @@ void test_config_and_policy(const fs::path& root) {
               {"logical_shape", {512, 2048}},
               {"k_padded", 2048}}}};
         std::ofstream(bundle_fp8 / "shelf_quantization.json") << mf.dump();
-        check(!shelf::models::validate_backbone_tp(bundle_fp8.string(), 1u).ok(),
-              "explicit backbone TP rejects the FP8 Qwen4Moe checkpoint");
         auto p = shelf::models::probe_model_dir(bundle_fp8.string());
         check(p.ok() && p.value() == shelf::models::ModelFamily::Qwen4Moe,
               "bundle FP8 qwen4_moe routes to Qwen4Moe");
@@ -293,8 +307,6 @@ void test_config_and_policy(const fs::path& root) {
         mf["tensors"]["model.language_model.layers.0.mlp.experts.0.gate_proj.weight"]["layout"] =
             "exl3_trellis_v1";
         std::ofstream(bundle_exl3 / "shelf_quantization.json") << mf.dump();
-        check(shelf::models::validate_backbone_tp(bundle_exl3.string(), 2u).ok(),
-              "explicit backbone TP accepts the EXL3 Qwen4Exp checkpoint");
         auto p2 = shelf::models::probe_model_dir(bundle_exl3.string());
         check(p2.ok() && p2.value() == shelf::models::ModelFamily::Qwen4Exp,
               "bundle EXL3 qwen4_moe routes to Qwen4Exp");
@@ -582,7 +594,7 @@ void test_qwen4_35b_full_lowering_and_mtp() {
         f.gate_experts = make_experts(512u, H, 256u);
         f.up_experts = make_experts(512u, H, 256u);
         f.down_experts = make_experts(H, 512u, 256u);
-        f.experts = {256u, 256u, 0u};
+        f.num_experts = 256u;
         f.gate_experts_host = make_empty_host(512u, H);
         f.up_experts_host = make_empty_host(512u, H);
         f.down_experts_host = make_empty_host(H, 512u);
@@ -778,7 +790,7 @@ void test_qwen4_35b_full_lowering_and_mtp() {
         fn_w.layers.resize(48u);
         fn_w.ffn.resize(48u);
         for (auto& f : fn_w.ffn) {
-            f.experts.global_experts = 512u;
+            f.num_experts = 512u;
             f.router.encoding = shelf::weights::MatrixEncoding::Bf16;
             f.gate_experts.encoding = shelf::weights::MatrixEncoding::Exl3;
             f.up_experts.encoding = shelf::weights::MatrixEncoding::Exl3;

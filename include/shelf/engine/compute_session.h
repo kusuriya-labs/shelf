@@ -89,7 +89,7 @@ struct ComputeConfig {
     runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
     runtime::OnlineNgramConfig ngram{};
     uint32_t hybrid_copy_drafts() const noexcept {
-        if (!ngram.enabled || tp != 1u || expert_parallel != 1u ||
+        if (!ngram.enabled || tp != 1u ||
             pipeline_parallel != 1u || dflash2_tree || dflash2_tree_budget || dflash2_tree_budget_auto)
             return 0u;
         return ngram.num_drafts == 0u || ngram.num_drafts > 15u ? 15u : ngram.num_drafts;
@@ -98,7 +98,7 @@ struct ComputeConfig {
         // モデル既定の 2 と、呼び出し側が明示した 2 を区別する。
         return mtp && !mtp_drafts_explicit && requested.mtp_drafts == 0u &&
                resolved.mtp_drafts == 2u && (mtp_drafts == 0u || mtp_drafts == 2u) &&
-               tp == 1u && expert_parallel == 1u && pipeline_parallel == 1u;
+               tp == 1u && pipeline_parallel == 1u;
     }
     uint32_t mtp_verify_extra_drafts() const noexcept {
         const uint32_t extra = hybrid_copy_drafts();
@@ -121,8 +121,6 @@ struct ComputeConfig {
     uint32_t page_tokens = 16;
     std::vector<int> devices = {0};
     uint32_t tp = 1;
-    uint32_t expert_parallel = 1;
-    uint32_t backbone_tp = 0;
     uint32_t pipeline_parallel = 1;
     kernel::KVCacheDType kv_cache_dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_kv_format{};

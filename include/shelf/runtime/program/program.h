@@ -146,8 +146,6 @@ struct DispatchBinding {
     uint32_t scratch_tokens = 0;
     uint32_t scratch_experts = 0;
     uint32_t scratch_top_k = 0;
-    uint32_t scratch_logit_experts = 0;
-    uint32_t scratch_expert_begin = 0;
     DispatchFusionKind prematched_fusion = DispatchFusionKind::NONE;
     uint8_t prematched_fusion_span = 0;
     bool prematched_fusion_validated = false;

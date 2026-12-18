@@ -100,7 +100,7 @@ int main() {
     moe.up_experts = moe.gate_experts;
     moe.down_experts = matrix(kHidden, kIntermediate);
     moe.down_experts.experts = kExperts;
-    moe.experts = {kExperts, kExperts, 0u};
+    moe.num_experts = kExperts;
     moe.gate_experts_host = empty_host(kIntermediate, kHidden);
     moe.up_experts_host = empty_host(kIntermediate, kHidden);
     moe.down_experts_host = empty_host(kHidden, kIntermediate);
@@ -181,7 +181,7 @@ int main() {
     layer.qsa_indices.indexer.p_q_norm = 1u;
     layer.qsa_indices.indexer.p_k_norm = 2u;
 
-    layer.moe_geometry = {kExperts, kExperts, 0u, kTopK, kHidden, kIntermediate, kShared};
+    layer.moe_geometry = {kExperts, kTopK, kHidden, kIntermediate, kShared};
     layer.moe_weights = moe;
     layer.moe_indices = {15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u};
 

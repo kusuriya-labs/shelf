@@ -23,10 +23,10 @@ std::vector<std::string> collect_projection_names(const MoeExpertGroupPlan& plan
     std::vector<std::string> names(plan.experts);
     for (const auto& src : plan.sources) {
         if (src.projection != projection) continue;
-        if (src.expert < plan.expert_begin || src.expert >= plan.expert_begin + plan.experts) {
+        if (src.expert >= plan.experts) {
             return {};
         }
-        const std::size_t index = src.expert - plan.expert_begin;
+        const std::size_t index = src.expert;
         if (!names[index].empty()) return {};
         names[index] = src.name;
     }

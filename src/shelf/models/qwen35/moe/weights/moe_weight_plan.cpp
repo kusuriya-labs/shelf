@@ -71,8 +71,6 @@ std::string moe_expert_tensor_name(std::size_t layer, uint32_t expert,
 
 Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig& config,
                                                         std::size_t layer,
-                                                        uint32_t ep_size,
-                                                        uint32_t ep_rank,
                                                         uint32_t tp_size,
                                                         uint32_t tp_rank) {
     if (config.ffn.num_experts == 0)
@@ -85,14 +83,7 @@ Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig
     if (tp_size == 0 || tp_rank >= tp_size)
         return Status::invalid_argument(
             "build_moe_expert_group_plan: tp_size / tp_rank out of range", __FILE__, __LINE__);
-    if (ep_size == 0 || ep_rank >= ep_size)
-        return Status::invalid_argument(
-            "build_moe_expert_group_plan: ep_size / ep_rank out of range", __FILE__, __LINE__);
     const uint32_t global_experts = static_cast<uint32_t>(config.ffn.num_experts);
-    if (global_experts % ep_size != 0u)
-        return Status::unsupported(
-            "build_moe_expert_group_plan: num_experts must divide by ep_size", __FILE__,
-            __LINE__);
 
     const uint32_t hidden = static_cast<uint32_t>(config.hidden_size);
     const uint32_t inter = static_cast<uint32_t>(config.ffn.moe_intermediate_size);
@@ -104,11 +95,7 @@ Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig
     MoeExpertGroupPlan plan;
     plan.layer = static_cast<uint32_t>(layer);
     plan.mlp_prefix = moe_mlp_prefix(layer);
-    plan.experts = global_experts / ep_size;
-    plan.expert_begin = ep_rank * plan.experts;
-    plan.global_experts = global_experts;
-    plan.ep_size = ep_size;
-    plan.ep_rank = ep_rank;
+    plan.experts = global_experts;
     plan.tp_size = tp_size;
     plan.tp_rank = tp_rank;
     plan.scale_block_k = kMxScaleBlockK;
@@ -170,7 +157,7 @@ Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig
 
     plan.sources.reserve(static_cast<std::size_t>(plan.experts) * 3u);
     const uint32_t source_offset = tp_rank * local_inter;
-    for (uint32_t e = plan.expert_begin; e < plan.expert_begin + plan.experts; ++e) {
+    for (uint32_t e = 0; e < plan.experts; ++e) {
         add_source(plan, e, MoeExpertProjection::Down, "down_proj", 0u, plan.w2_rows,
                    0u, source_offset, local_inter);
         add_source(plan, e, MoeExpertProjection::Gate, "gate_proj", 0u, local_inter,
@@ -182,15 +169,8 @@ Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig
 }
 
 Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig& config,
-                                                        std::size_t layer,
-                                                        uint32_t tp_size,
-                                                        uint32_t tp_rank) {
-    return build_moe_expert_group_plan(config, layer, 1u, 0u, tp_size, tp_rank);
-}
-
-Result<MoeExpertGroupPlan> build_moe_expert_group_plan(const Qwen35MoeTextConfig& config,
                                                         std::size_t layer) {
-    return build_moe_expert_group_plan(config, layer, 1u, 0u, 1u, 0u);
+    return build_moe_expert_group_plan(config, layer, 1u, 0u);
 }
 
 }  // namespace ::shelf::qwen35::moe

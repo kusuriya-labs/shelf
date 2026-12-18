@@ -265,8 +265,6 @@ struct ParsedQwen4_35bProgram {
     std::array<uint32_t, kQwen4_35bMaxTaps> tap_ext_slots{};
     uint32_t tap_count = 0;
     uint32_t moe_inter = kQwen4_35bMoeInter;
-    uint32_t expert_begin = 0;
-    uint32_t local_experts = kQwen4_35bExperts;
     size_t tail_begin = 0;
 };
 
@@ -482,25 +480,12 @@ bool parse_qwen4_35b_program(const Program& program, const HostExecutionContext&
     const uint32_t qsa_q_feat = (2u * kQwen4_35bQFeat) / tp_size;
     const uint32_t qsa_kv_feat = (tp_size == 1u) ? 512u : 256u;
     const uint32_t qsa_o_cols = kQwen4_35bQFeat / tp_size;
-    uint32_t local_experts = 0u;
-    uint32_t moe_inter = 0u;
-    const auto resolve_moe_shape = [&](const DispatchBinding& router) {
-        if (router.scratch_logit_experts != kQwen4_35bExperts ||
-            router.scratch_top_k != kQwen4_35bTopK) return false;
-        if (local_experts != 0u)
-            return router.scratch_experts == local_experts &&
-                   router.scratch_expert_begin == out.expert_begin;
-
-        const bool ep2 = tp_size == 2u && router.scratch_experts == kQwen4_35bExperts / 2u &&
-                         router.scratch_expert_begin == ctx.tp_rank * (kQwen4_35bExperts / 2u);
-        if (!ep2 && (router.scratch_experts != kQwen4_35bExperts ||
-                     router.scratch_expert_begin != 0u)) return false;
-        local_experts = router.scratch_experts;
-        moe_inter = (tp_size > 1u && !ep2) ? (kQwen4_35bMoeInter / tp_size) : kQwen4_35bMoeInter;
-        out.local_experts = local_experts;
-        out.expert_begin = router.scratch_expert_begin;
-        out.moe_inter = moe_inter;
-        return true;
+    constexpr uint32_t local_experts = kQwen4_35bExperts;
+    const uint32_t moe_inter = kQwen4_35bMoeInter / tp_size;
+    out.moe_inter = moe_inter;
+    const auto resolve_moe_shape = [](const DispatchBinding& router) {
+        return router.scratch_experts == kQwen4_35bExperts &&
+               router.scratch_top_k == kQwen4_35bTopK;
     };
 
     for (uint32_t li = 0u; li < kQwen4_35bLayers; ++li) {
@@ -1400,8 +1385,6 @@ uint64_t compute_program_fingerprint(const Program& program, const HostExecution
         mix(op.scratch_tokens);
         mix(op.scratch_experts);
         mix(op.scratch_top_k);
-        mix(op.scratch_logit_experts);
-        mix(op.scratch_expert_begin);
     }
     if (ctx.weights != nullptr) {
         for (uint32_t i = 0u; i < ctx.weight_count; ++i) {
@@ -2038,8 +2021,6 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.qsa_num_heads = kQwen4_35bQHeads / args.tp_size;
     args.qsa_kv_heads = expected_kv_heads;
     args.moe_inter = p.moe_inter;
-    args.expert_begin = p.expert_begin;
-    args.local_experts = p.local_experts;
     args.fg_my_inbox = ctx.tp_fg_my_inbox;
     args.fg_peer_inbox = ctx.tp_fg_peer_inbox;
     args.fg_my_flags = ctx.tp_fg_my_flags;
@@ -2258,9 +2239,9 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
             hipGetErrorString(err), __FILE__, __LINE__);
     }
     if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
-        std::fprintf(stderr, "Qwen4-35B megakernel: hit role=%s rows=%u reqs=%u tp=%u ep2=%u cap=%u\n",
+        std::fprintf(stderr, "Qwen4-35B megakernel: hit role=%s rows=%u reqs=%u tp=%u cap=%u\n",
                      is_verify ? "verify" : "decode", ctx.actual_rows, ctx.num_requests,
-                     args.tp_size, args.local_experts < kQwen4_35bExperts ? 1u : 0u,
+                     args.tp_size,
                      ctx.capturing_graph ? 1u : 0u);
     }
     record_physical_launch(1u);

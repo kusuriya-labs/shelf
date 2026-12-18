@@ -121,10 +121,6 @@ struct RunResult {
     std::uint32_t router_rows = 0;
 };
 
-// One device of a tp_size split, or the whole model when tp_size is 1. The rank loads its
-// own weights through its partition plan, lowers with its own expert range, and runs one
-// prefill and two decode steps. The barrier is shared, so a split run has to be driven on
-// every rank at the same time.
 RunResult run_rank(const std::string& model_dir, int device, std::uint32_t tp_size,
                    std::uint32_t tp_rank, rt::TpBarrierGroup* barrier) {
     RunResult result;

@@ -27,8 +27,6 @@ Result<::shelf::runtime::TensorParallelContext> make_qwen_hybrid_tensor_parallel
     ::shelf::runtime::TensorParallelContext ctx;
     ctx.tp_size = tp_size;
     ctx.tp_rank = tp_rank;
-    ctx.ep_size = 1u;
-    ctx.ep_rank = 0u;
 
     std::uint32_t kv_replication = 1u;
     if (tp_size > 1) {

@@ -1376,7 +1376,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         target->cvec_device.valid() ||
         rt_ns::ja_langmix_guard_enabled() || rt_ns::logit_bias_enabled() ||
         target->config.stop_tokens.size() > mcu::kBatchMtpMaxStopTokens ||
-        target->tp_barrier != nullptr || target->ep_barrier != nullptr ||
+        target->tp_barrier != nullptr ||
         target->kv_pool == nullptr || target->kv_pool->is_tiered() || target->sequence_pool == nullptr ||
         target->head_screen_mode != krn::HeadScreenMode::Bit3 ||
         target->head_screen_codes.data() == nullptr || target->head_screen_scales.data() == nullptr ||

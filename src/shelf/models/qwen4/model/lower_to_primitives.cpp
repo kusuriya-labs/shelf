@@ -156,7 +156,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
                                         __FILE__, __LINE__);
     }
     if (use_loop) {
-        if (stage_load || tp_size > 1u || options.ep_enabled) {
+        if (stage_load || tp_size > 1u) {
             return Status::unsupported(
                 "Qwen4Exp looped adapter requires single-GPU execution without pipeline stage",
                 __FILE__, __LINE__);
@@ -185,20 +185,17 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             }
         }
     }
-    const std::uint32_t expert_tp_size =
-        options.expert_tp_size == 0u ? tp_size : options.expert_tp_size;
-    const bool axes_overlap = options.ep_enabled && tp_size > expert_tp_size;
     const bool mod4_experts =
         weights.ffn[layer_lo].gate_experts.exl3_mod4_packed != 0u &&
-        shelf::quantization::exl3::exl3_mod4_needed(intermediate, expert_tp_size);
-    if (intermediate == 0u || (!mod4_experts && (intermediate % expert_tp_size) != 0u)) {
+        shelf::quantization::exl3::exl3_mod4_needed(intermediate, tp_size);
+    if (intermediate == 0u || (!mod4_experts && (intermediate % tp_size) != 0u)) {
         return Status::unsupported(
-            "Qwen4Exp routed expert intermediate size must divide by expert_tp_size",
+            "Qwen4Exp routed expert intermediate size must divide by tp_size",
             __FILE__, __LINE__);
     }
     const std::uint32_t local_intermediate = mod4_experts
-        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate, expert_tp_size)
-        : (intermediate / expert_tp_size);
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate, tp_size)
+        : (intermediate / tp_size);
     auto divide_heads = [&](std::size_t heads, const char* what) -> Result<std::uint32_t> {
         if (heads == 0u || (heads % tp_size) != 0u) {
             return Status::unsupported(what, __FILE__, __LINE__);
@@ -225,15 +222,10 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         "Qwen4Exp linear_num_value_heads must divide by tp_size");
     if (!local_gdn_value_heads.ok()) return local_gdn_value_heads.status();
 
-    const std::uint32_t local_experts = static_cast<std::uint32_t>(
-        weights.ffn[layer_lo].experts.local_experts);
-    const std::uint32_t expert_begin = static_cast<std::uint32_t>(
-        weights.ffn[layer_lo].experts.expert_begin);
     for (std::size_t li = layer_lo; li < layer_hi; ++li) {
-        if (weights.ffn[li].experts.local_experts != local_experts ||
-            weights.ffn[li].experts.expert_begin != expert_begin) {
+        if (weights.ffn[li].num_experts != global_experts) {
             return Status::invalid_argument(
-                "Qwen4Exp lowering expert range differs between layers", __FILE__,
+                "Qwen4Exp lowering expert count differs from config", __FILE__,
                 __LINE__);
         }
     }
@@ -250,7 +242,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
 
     ::shelf::runtime::LoweredPrimitives lowered;
     RT::PrimitiveGraph& pg = lowered.graph;
-    pg.grouped_row_shape = RT::GroupedRowShape{local_experts, top_k};
+    pg.grouped_row_shape = RT::GroupedRowShape{global_experts, top_k};
 
     auto add_weight = [&](const MatrixWeight& w) -> std::uint32_t {
         lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(w));
@@ -321,12 +313,12 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         if (weights.host_experts != 0u) {
             lp.expert_slot_map = reg_raw_param(
                 weights.expert_slot_map.data<std::int32_t>() +
-                    static_cast<std::size_t>(li) * local_experts,
-                local_experts, RT::ValueDType::I32);
+                    static_cast<std::size_t>(li) * global_experts,
+                global_experts, RT::ValueDType::I32);
             lp.route_freq = reg_raw_param(
                 weights.expert_route_freq.data<std::int32_t>() +
-                    static_cast<std::size_t>(li) * local_experts,
-                local_experts, RT::ValueDType::I32);
+                    static_cast<std::size_t>(li) * global_experts,
+                global_experts, RT::ValueDType::I32);
         }
         lp.attn_norm = reg_param(lw.attn_hyper_connection.hc_norm);
         lp.mlp_norm = reg_param(lw.mlp_hyper_connection.hc_norm);
@@ -653,29 +645,18 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             }
         }
 
-        const std::uint32_t ep_size = options.ep_size == 0u ? 1u : options.ep_size;
-        const bool ep_folds_shared = options.ep_enabled && ep_size >= 2u && expert_tp_size == 1u;
         const bool shared_sharded = ffn.shared_gate_proj.partition.has_value();
         const std::uint32_t layer_shared_intermediate =
             shared_sharded ? ffn.shared_gate_proj.rows : shared_intermediate;
         const bool owns_shared = qwen4_layer_owns_shared_expert(
-            li, shared_sharded, options.tp_rank, options.ep_enabled, ep_size,
-            options.ep_rank, expert_tp_size);
+            shared_sharded, options.tp_rank);
         layer.moe_geometry = {
             global_experts,
-            local_experts,
-            expert_begin,
             top_k,
             hidden,
             local_intermediate,
             layer_shared_intermediate,
             owns_shared ? 1.0f : 0.0f,
-            1.0f,
-            options.ep_enabled,
-            axes_overlap,
-            tp_size,
-            expert_tp_size,
-            ep_folds_shared,
         };
         layer.moe_weights = ffn;
         layer.moe_indices = {
@@ -863,11 +844,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         const ::shelf::qwen_backbone::HybridHeadOutput head_out =
             ::shelf::qwen_backbone::emit_hybrid_head(em, head, mixed.value().mixed, "head.");
         if (lm_parallel.sharded) {
-            if (options.lm_head_ep_scope) {
-                pg.nodes[head_out.logits_node_index].ep_combine = 1;
-            } else {
-                pg.nodes[head_out.logits_node_index].tp_combine = 1;
-            }
+            pg.nodes[head_out.logits_node_index].tp_combine = 1;
             pg.nodes[head_out.logits_node_index].tp_combine_local_cols = weights.lm_head.rows;
             lowered.weights[lm_index].output_col_offset = lm_parallel.col_offset;
             lowered.weights[lm_index].output_col_total = vocab;
@@ -911,10 +888,6 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const std::uint32_t stream_width = hc * hidden;
     const std::uint32_t global_experts =
         static_cast<std::uint32_t>(config.ffn.num_experts);
-    const std::uint32_t local_experts =
-        static_cast<std::uint32_t>(weights.mtp_ffn.experts.local_experts);
-    const std::uint32_t expert_begin =
-        static_cast<std::uint32_t>(weights.mtp_ffn.experts.expert_begin);
     const std::uint32_t top_k =
         static_cast<std::uint32_t>(config.ffn.num_experts_per_tok);
     const std::uint32_t intermediate =
@@ -923,28 +896,24 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
         static_cast<std::uint32_t>(config.ffn.shared_expert_intermediate_size);
     const std::uint32_t vocab = static_cast<std::uint32_t>(config.vocab_size);
     if (hc == 0u || hidden == 0u || lowrank == 0u || global_experts == 0u ||
-        local_experts == 0u || top_k == 0u) {
+        top_k == 0u) {
         return Status::invalid_argument("Qwen4Exp MTP lowering geometry is empty", __FILE__,
                                         __LINE__);
     }
     const std::uint32_t tp_size = options.tp_size == 0u ? 1u : options.tp_size;
-    const std::uint32_t expert_tp_size =
-        options.expert_tp_size == 0u ? tp_size : options.expert_tp_size;
-    const bool axes_overlap = options.ep_enabled && tp_size > expert_tp_size;
     const bool mod4_experts =
         weights.mtp_ffn.gate_experts.exl3_mod4_packed != 0u &&
-        shelf::quantization::exl3::exl3_mod4_needed(intermediate, expert_tp_size);
-    if (intermediate == 0u || (!mod4_experts && (intermediate % expert_tp_size) != 0u)) {
+        shelf::quantization::exl3::exl3_mod4_needed(intermediate, tp_size);
+    if (intermediate == 0u || (!mod4_experts && (intermediate % tp_size) != 0u)) {
         return Status::unsupported(
-            "Qwen4Exp MTP routed expert intermediate size must divide by expert_tp_size",
+            "Qwen4Exp MTP routed expert intermediate size must divide by tp_size",
             __FILE__, __LINE__);
     }
     const std::uint32_t local_intermediate = mod4_experts
-        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate, expert_tp_size)
-        : (intermediate / expert_tp_size);
-    if (local_experts == 0u ||
-        expert_begin + local_experts > global_experts) {
-        return Status::invalid_argument("Qwen4Exp MTP expert range is invalid", __FILE__,
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate, tp_size)
+        : (intermediate / tp_size);
+    if (weights.mtp_ffn.num_experts != global_experts) {
+        return Status::invalid_argument("Qwen4Exp MTP expert count differs from config", __FILE__,
                                         __LINE__);
     }
     auto divide_heads = [&](std::size_t heads, const char* what) -> Result<std::uint32_t> {
@@ -979,7 +948,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
 
     ::shelf::runtime::LoweredPrimitives lowered;
     RT::PrimitiveGraph& pg = lowered.graph;
-    pg.grouped_row_shape = RT::GroupedRowShape{local_experts, top_k};
+    pg.grouped_row_shape = RT::GroupedRowShape{global_experts, top_k};
 
     std::vector<const MatrixWeight*> weight_pointers;
     auto add_weight = [&](const MatrixWeight& w) -> std::uint32_t {
@@ -1157,29 +1126,18 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     layer.qsa_indices.attention.p_k_norm = p_k_norm;
     layer.qsa_indices.attention.state_index = 0u;
 
-    const bool mtp_ep_folds_shared =
-        options.ep_enabled && options.ep_size >= 2u && expert_tp_size == 1u;
     const bool mtp_shared_sharded = weights.mtp_ffn.shared_gate_proj.partition.has_value();
     const std::uint32_t mtp_shared_intermediate =
         mtp_shared_sharded ? weights.mtp_ffn.shared_gate_proj.rows : shared_intermediate;
     const bool mtp_owns_shared = qwen4_layer_owns_shared_expert(
-        0u, mtp_shared_sharded, options.tp_rank, options.ep_enabled, options.ep_size,
-        options.ep_rank, expert_tp_size);
+        mtp_shared_sharded, options.tp_rank);
     layer.moe_geometry = {
         global_experts,
-        local_experts,
-        expert_begin,
         top_k,
         hidden,
         local_intermediate,
         mtp_shared_intermediate,
         mtp_owns_shared ? 1.0f : 0.0f,
-        1.0f,
-        options.ep_enabled,
-        axes_overlap,
-        tp_size,
-        expert_tp_size,
-        mtp_ep_folds_shared,
     };
     layer.moe_weights = weights.mtp_ffn;
     layer.moe_indices = {router, shared_gate, shared_gate_proj, shared_up_proj,
@@ -1235,11 +1193,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const ::shelf::qwen_backbone::HybridHeadOutput head_out =
         ::shelf::qwen_backbone::emit_hybrid_head(em, head, mixed.value().mixed, "mtp.head.");
     if (lm_parallel.sharded) {
-        if (options.lm_head_ep_scope) {
-            pg.nodes[head_out.logits_node_index].ep_combine = 1;
-        } else {
-            pg.nodes[head_out.logits_node_index].tp_combine = 1;
-        }
+        pg.nodes[head_out.logits_node_index].tp_combine = 1;
         pg.nodes[head_out.logits_node_index].tp_combine_local_cols = effective_lm_head.rows;
         lowered.weights[lm_index].output_col_offset = lm_parallel.col_offset;
         lowered.weights[lm_index].output_col_total = vocab;

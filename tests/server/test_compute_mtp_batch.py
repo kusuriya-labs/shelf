@@ -4,8 +4,7 @@
 環境変数:
     SHELF_MODEL_DIR_MTP   対象 checkpoint
     SHELF_MTP_DEVICES     device list（default 0,1,2,3）
-    SHELF_MTP_TP          tensor parallel（default 1）
-    SHELF_MTP_EP          expert parallel（default 4）
+    SHELF_MTP_TP          tensor parallel（default 4）
     SHELF_MTP_REQUESTS    同時 request 数（default 8）
     SHELF_MTP_DRAFTS      MTP drafts per round（default 4）
     SHELF_MTP_MAX_BATCH   max-num-batched-tokens（default 512）
@@ -45,11 +44,8 @@ def prompts():
 
 
 def parallel_tp():
-    return int(os.environ.get("SHELF_MTP_TP", "1"))
+    return int(os.environ.get("SHELF_MTP_TP", "4"))
 
-
-def parallel_ep():
-    return int(os.environ.get("SHELF_MTP_EP", "4"))
 
 
 def max_batched_tokens():
@@ -119,7 +115,6 @@ def target_baseline() -> dict[int, list[int]]:
         prefix_cache_enabled=False,
         devices=os.environ.get("SHELF_MTP_DEVICES", "0,1,2,3"),
         tp=parallel_tp(),
-        ep=parallel_ep(),
         mtp_drafts=int(os.environ.get("SHELF_MTP_DRAFTS", "4")),
     )
     try:
@@ -267,7 +262,6 @@ def main() -> int:
         prefix_cache_enabled=False,
         devices=devices,
         tp=parallel_tp(),
-        ep=parallel_ep(),
         mtp=True,
         mtp_drafts=int(os.environ.get("SHELF_MTP_DRAFTS", "4")),
     )

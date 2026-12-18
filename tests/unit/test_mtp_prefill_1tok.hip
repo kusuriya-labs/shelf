@@ -114,12 +114,12 @@ struct DraftHook final : runtime::TpBatchHook {
         check(rank == attached++, "補助 executor の rank");
         check(!ex.tp_schedules.empty(), "各行数に分割実行計画がある");
         for (const auto& schedule : ex.tp_schedules) {
-            bool tp = false, ep_argmax = false;
+            bool tp = false, tp_argmax = false;
             for (const auto& seg : schedule.segments) {
-                tp |= !seg.ep_scope && seg.barrier_after == runtime::TpBarrierKind::SumHidden;
-                ep_argmax |= seg.ep_scope && seg.argmax_dispatch != UINT32_MAX;
+                tp |= seg.barrier_after == runtime::TpBarrierKind::SumHidden;
+                tp_argmax |= seg.argmax_dispatch != UINT32_MAX;
             }
-            check(tp && ep_argmax, "TP の加算と EP の語彙 argmax が計画にある");
+            check(tp && tp_argmax, "TP の加算と TP の語彙 argmax が計画にある");
         }
         return Status::make_ok();
     }
@@ -177,16 +177,15 @@ void check_split_draft(MtpDrafterInput input, MtpDrafterConfig cfg,
     for (auto& node : input.lowered.graph.nodes) {
         if (node.debug_name == "final_norm") node.tp_combine = 1;
         if (node.debug_name == "logits") {
-            node.ep_combine = 1;
+            node.tp_combine = 1;
             node.tp_combine_local_cols = input.geometry.vocab_size / 2;
         }
     }
     runtime::TensorParallelContext contexts[2];
     Executor targets[2];
     for (unsigned r = 0; r < 2; ++r) {
-        contexts[r].tp_size = contexts[r].ep_size = 2;
-        contexts[r].tp_rank = contexts[r].ep_rank = r;
-        contexts[r].ep_enabled = true;
+        contexts[r].tp_size = 2;
+        contexts[r].tp_rank = r;
         contexts[r].local_gdn_key_heads = 1;
         targets[r].config.tp = &contexts[r];
     }

@@ -259,7 +259,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   request lifecycle、resource budget、diagnostics を公開し、`SpeculationRunner` と
   `ServeController` は MTP / DFlash2 のセッション制御を担う。単一 GPU のスイートではモデル・アリーナ・ストリームを呼び出し元が所有し、
   借用セッションとコントローラーを破棄した後でアリーナを重みの末尾まで戻す。
-  TP / EP では各ランクの実行領域と重みを保持し、要求バッチャーとプレフィックスキャッシュを
+  TP では各ランクの実行領域と重みを保持し、要求バッチャーとプレフィックスキャッシュを
   ケースごとに生成する。後始末ではランクを同期し、要求状態とグラフを解放してからアリーナを戻す。
 
 `shelf_kernels_correctness` は `shelf_runtime` に link する一方、
@@ -348,7 +348,7 @@ grouped-expert の実装と選択は `models/tp_rank_model.cpp` /
 - **Weight / Quantization 契約（`shelf::quantization` / `shelf::weights`）**:
   量子化表現は 3 つの直交 enum（`WeightFormat` / `ActivationFormat` / `ComputePolicy`）と
   `format_traits(WeightFormat)` に正規化する（`shelf/quantization/weight_format.h`）。
-  物理ロード・TP/EP スライス・preshuffle・配置方針は `WeightStore` / `IQuantCodec`（`shelf/weights/weight_store.h`, `quant_codec.h`）に集約し、
+  物理ロード・TP スライス・preshuffle・配置方針は `WeightStore` / `IQuantCodec`（`shelf/weights/weight_store.h`, `quant_codec.h`）に集約し、
   `WeightSlot` はタグ付き payload union と `exl3_layout_flags` を持つ trivially copyable な POD として Hot Path へ渡す。
 - **Model 自己記述・Backend 契約（`shelf::models` / `shelf::engine` / `shelf::runtime`）**:
   各モデルの能力・サポート形式・並列制約は `ModelDescriptor` / `ModelCapabilities` / `IModelInstance`（`shelf/models/model_descriptor.h`）で自己記述し、`model_policy` の検証も `validate_session_config` へ集約する。

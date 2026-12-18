@@ -176,7 +176,7 @@ void serve(Residency &gpu, int chunk, bool prefix_cache, bool kv_dtype_auto, boo
             fprintf(stderr, "hy4_request=%d input=%zu limit=%d temperature=%.3f top_p=%.3f top_k=%d ignore_eos=%d\n",
                     id, ids.size(), count, temp, request.value("top_p", 1.f), request.value("top_k", 0),
                     static_cast<int>(ignore_eos));
-            const auto profile = std::getenv("SHELF_HY4_PROFILE_EP");
+            const auto profile = std::getenv("SHELF_HY4_PROFILE_ENGRAM");
             bool profiling = profile && std::string_view(profile) == "1";
             std::array<unsigned long long, 2> before{};
             if (profiling) {
@@ -315,7 +315,7 @@ int compute(int argc, char **argv) {
                 "PATH] [--dfly-dir PATH] [--dfly-drafts N] [--dfly-adaptive] [--moe-cpu] [--moe-host-experts N] "
                 "[--device N|N,M] [--resolve-parallel] [--kv-cache-dtype auto|octave] [--max-seq-len N|auto] [--kv-pool-tokens N] [--input-ids-file PATH] "
                 "[--max-new-tokens N] [--chunk N] [--prefill-decode-interval N] [--temperature T] [--seed N] "
-                "[--dump-logits PATH] [--repeats N] [--expert-parallel N] [--tensor-parallel N] "
+                "[--dump-logits PATH] [--repeats N] [--tensor-parallel N] "
                 "[--max-concurrent-requests N] [--batch-size N] [--batch-input-files PATH1,PATH2,...] "
                 "[--batch-max-new-tokens N1,N2,...] [--prefix-cache 0|1] "
                 "[--spec-verify-budget N] [--spec-budget-policy auto|concentrate|balanced]");
@@ -330,9 +330,9 @@ int compute(int argc, char **argv) {
         bool mtp_auto = true;
         size_t kv_pool_tokens = 0;
         Path input, logits_file;
-        int count = 32, chunk = 64, repeats = 1, ep = 0, tp = 1, batch_size = 1, max_concurrent = 1,
+        int count = 32, chunk = 64, repeats = 1, tp = 1, batch_size = 1, max_concurrent = 1,
             dfly_drafts = 0, prefix_cache = 1, prefill_decode_interval = -1, moe_host_experts = 0;
-        bool ep_explicit = false, tp_explicit = false, parallel_auto = false, resolve_only = false;
+        bool tp_explicit = false, parallel_auto = false, resolve_only = false;
         uint32_t spec_verify_budget = 0;
         runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
         bool dfly_adaptive = false, moe_cpu = false;
@@ -429,14 +429,11 @@ int compute(int argc, char **argv) {
                 std::sort(unique.begin(), unique.end());
                 if (std::adjacent_find(unique.begin(), unique.end()) != unique.end())
                     throw std::runtime_error("device の値が重複しています");
-            } else if (key == "--expert-parallel" || key == "--tensor-parallel") {
-                const bool is_tp = key == "--tensor-parallel";
-                auto &dest = is_tp ? tp : ep;
-                auto [p, err] = std::from_chars(value.data(), value.data() + value.size(), dest);
-                if (p != value.data() + value.size() || err != std::errc{} || dest < 1 || dest > 4)
-                    throw std::runtime_error("EP / TP の値が不正です");
-                if (is_tp) tp_explicit = true;
-                else ep_explicit = true;
+            } else if (key == "--tensor-parallel") {
+                auto [p, err] = std::from_chars(value.data(), value.data() + value.size(), tp);
+                if (p != value.data() + value.size() || err != std::errc{} || tp < 1 || tp > 4)
+                    throw std::runtime_error("TP の値が不正です");
+                tp_explicit = true;
             } else if (key == "--max-new-tokens" || key == "--chunk" || key == "--repeats" || key == "--batch-size" || key == "--max-concurrent-requests") {
                 auto &dest = key == "--chunk" ? chunk : key == "--repeats" ? repeats :
                              key == "--batch-size" ? batch_size : key == "--max-concurrent-requests" ? max_concurrent : count;
@@ -521,19 +518,19 @@ int compute(int argc, char **argv) {
                 highest_owner = std::max(highest_owner, *std::max_element(row.begin(), row.end()));
         }
         auto resolved_parallel = Residency::resolve_parallel_topology(
-            target_devices, ep_explicit, ep, tp_explicit, tp, ep, tp, parallel_auto, highest_owner);
+            target_devices, tp_explicit, tp, tp, parallel_auto, highest_owner);
         if (!resolved_parallel.ok())
             throw std::runtime_error(resolved_parallel.message());
         auto topology = Residency::check_batch_topology(tp, slots);
         if (!topology.ok())
             throw std::runtime_error(topology.message());
         if (parallel_auto)
-            fprintf(stderr, "AUTO_PARALLEL: devices=%d tp=%d ep=%d\n", target_devices, tp, ep);
+            fprintf(stderr, "AUTO_PARALLEL: devices=%d tp=%d\n", target_devices, tp);
         if (resolve_only) {
-            reply({{"tensor_parallel", tp}, {"expert_parallel", ep}, {"backbone_tp", 0}});
+            reply({{"tensor_parallel", tp}});
             return 0;
         }
-        Checkpoint checkpoint(model, engram, draft, owners, ep, tp, moe_host_experts, moe_cpu, devices);
+        Checkpoint checkpoint(model, engram, draft, owners, tp, moe_host_experts, moe_cpu, devices);
         if (mode == "serve" && (tokens > 2097152 || chunk > max_prefill_chunk))
             throw std::invalid_argument("サーバーの予約長または chunk が範囲外です");
         fprintf(mode == "serve" ? stderr : stdout, "DFly=%d weight_bytes=%zu,%zu,%zu,%zu\n", checkpoint.has_draft, checkpoint.bytes[0],
@@ -605,7 +602,7 @@ int compute(int argc, char **argv) {
                         throw std::invalid_argument("Engram の読み込みを無効にしたまま固定できません");
                     if (populate ? std::string_view(populate) != "0" : (lock || checkpoint.host_experts == 0))
                         checkpoint.populate_engram(lock);
-                    if (auto profile = std::getenv("SHELF_HY4_PROFILE_EP");
+                    if (auto profile = std::getenv("SHELF_HY4_PROFILE_ENGRAM");
                         profile && std::string_view(profile) == "1")
                         checkpoint.report_engram_residency("ready");
                     if (max_concurrent == 1) serve(gpu, chunk, prefix_cache != 0, kv_dtype_auto, tokens_auto, mtp_auto);

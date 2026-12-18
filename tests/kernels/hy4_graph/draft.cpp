@@ -12,13 +12,13 @@ void compare_ragged(const Path &body, const Path &draft) {
     constexpr int count = 12, adaptive_count = 48;
     setenv("SHELF_HY4_BATCH_DFLY", "1", 1);
     setenv("SHELF_HY4_LM_HEAD_TP", "1", 1);
-    Checkpoint sharded(body, body, draft, Owners{}, 4, 1);
+    Checkpoint sharded(body, body, draft, make_tp_owners(4), 4);
     for (int ranks : {1, 4}) {
-        setenv("SHELF_HY4_EP_TRANSPORT", "push", 1);
+        setenv("SHELF_HY4_TP_TRANSPORT", "push", 1);
         std::vector<std::vector<int>> reference;
         std::vector<int> adaptive_ref;
         {
-            Checkpoint model(body, body, draft, Owners{}, 1, 1);
+            Checkpoint model(body, body, draft, Owners{}, 1);
             share_expert_weights(model);
             model.has_draft = false;
             Residency gpu(model, 2112, 1);
@@ -26,7 +26,7 @@ void compare_ragged(const Path &body, const Path &draft) {
             if (!status.ok()) throw std::runtime_error(status.message());
             gpu.upload();
             if (ranks == 4) {
-                logical_ranks(gpu, ranks);
+                logical_head_ranks(gpu, ranks);
                 logical_lm_head_tp(gpu, sharded);
             }
             for (const auto &prompt : prompts)
@@ -36,15 +36,15 @@ void compare_ragged(const Path &body, const Path &draft) {
         }
         for (const char *transport : {"push", "peer", "host"}) {
             if (ranks == 1 && std::string_view(transport) != "push") continue;
-            setenv("SHELF_HY4_EP_TRANSPORT", transport, 1);
-            Checkpoint model(body, body, draft, Owners{}, 1, 1);
+            setenv("SHELF_HY4_TP_TRANSPORT", transport, 1);
+            Checkpoint model(body, body, draft, Owners{}, 1);
             share_expert_weights(model);
             Residency gpu(model, 2112, 4);
             auto status = gpu.reserve();
             if (!status.ok()) throw std::runtime_error(status.message());
             gpu.upload();
             if (ranks == 4) {
-                logical_ranks(gpu, ranks);
+                logical_head_ranks(gpu, ranks);
                 logical_lm_head_tp(gpu, sharded);
             }
             {
@@ -68,7 +68,7 @@ void compare_ragged(const Path &body, const Path &draft) {
                     if (mismatch.first != output[id].end() || mismatch.second != reference[id].end())
                         throw std::runtime_error("混在 K の greedy ID が不一致: slot=" + std::to_string(id) +
                             " token=" + std::to_string(mismatch.first - output[id].begin()) +
-                            " EP=" + std::to_string(ranks) + " transport=" + transport);
+                            " lm_head_tp=" + std::to_string(ranks) + " transport=" + transport);
                 }
             }
             {
@@ -96,14 +96,14 @@ void compare_ragged(const Path &body, const Path &draft) {
                     throw std::runtime_error("要求別の Adaptive K 検証結果が不正です");
             }
             gpu.shutdown();
-            printf("ragged ep=%d transport=%s K=2,3,4,5 sparse=2047,2053 adaptive=pass\n", ranks, transport);
+            printf("ragged lm_head_tp=%d transport=%s K=2,3,4,5 sparse=2047,2053 adaptive=pass\n", ranks, transport);
             fflush(stdout);
         }
     }
-    unsetenv("SHELF_HY4_EP_TRANSPORT");
+    unsetenv("SHELF_HY4_TP_TRANSPORT");
 }
 void compare_draft_counts(const Path &body, const Path &draft) {
-    Checkpoint model(body, resolve_engram(body), draft, Owners{}, 1, 1);
+    Checkpoint model(body, resolve_engram(body), draft, Owners{}, 1);
     share_expert_weights(model);
     for (auto &owners : model.owners)
         owners.fill(0);

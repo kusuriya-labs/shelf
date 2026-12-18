@@ -40,7 +40,7 @@ python3 tools/quantize/shelf_quantize.py convert \
 | `--max-seq-len N\|auto` | `server` / `compute` | 最大系列長を指定する。`server` の既定は `auto`（モデルとメモリの制約内で最大 131,072）、`compute` の既定は `512` |
 | `--mtp` / `--no-mtp` | `server` / `compute` | MTP を有効または無効にする。`server` は内蔵 MTP 重みがあり、構成が対応していれば自動で有効にする |
 | `--dflash2-model-dir PATH` | `server` / `compute` | DFlash2 のドラフトモデルを指定する。`--mtp` との併用はできない |
-| `--device` / `--tensor-parallel` / `--expert-parallel` | `server` / `compute` / `suite` | GPU 一覧と TP / EP の並列度を指定する。`server` と `compute` では対応モデルで[自動選択](multi-gpu.md#複数-gpu-での自動選択)もできる。`suite` では GPU 数を TP × EP に合わせる |
+| `--device` / `--tensor-parallel` | `server` / `compute` / `suite` | GPU 一覧と TP の並列度を指定する。`server` と `compute` では対応モデルで[自動選択](multi-gpu.md#複数-gpu-での自動選択)もできる。`suite` では GPU 数を TP に合わせる |
 | `--data-parallel N` | `server` | データ並列で使うレプリカ数を指定する |
 | `--kv-tier-dir PATH` | `server` / `compute` | 3 階層キャッシュの保存先を指定する。[kv-tier を有効にしたビルド](build.md#options)、単一 GPU・単一レプリカ、`--prefix-cache 1` が必要。Hy4-flash は対象外 |
 | `SHELF_MCU=auto\|1\|0` | `server` / `compute` | 対応構成で GPU-MCU を自動選択、有効化、無効化する。個別に指定した `SHELF_MCU_*` の設定が優先される |
@@ -65,7 +65,7 @@ python3 tools/quantize/shelf_quantize.py convert \
 | 環境変数の設定 | [実行・メモリ・通信](env_vars.md#2-実行メモリ通信compute--server--bench--runtime) / [HIP Graph・GPU-MCU・KV](env_vars.md#4-hip-graphgdnrotg4-kvplamo-3-制御) |
 | 量子化 | [変換と検査](quantize.md#変換と検査) / [品質確認](quantize.md#品質確認) |
 | マルチ GPU | [並列構成の自動選択](multi-gpu.md#複数-gpu-での自動選択) / [モデルと量子化方式ごとの対応](multi-gpu.md#モデルと量子化方式ごとの対応) |
-| Hy4-flash の配置 | [EP=2 × TP=2 の例](hy4_flash.md#ep2--tp2-の例) / [単一 GPU での CPU 併用](hy4_flash.md#単一-r9700-での-cpu-併用-moe--moe-cpu) |
+| Hy4-flash の配置 | [TP=4 の例](hy4_flash.md#tp4-の例) / [単一 GPU での CPU 併用](hy4_flash.md#単一-r9700-での-cpu-併用-moe--moe-cpu) |
 
 ---
 
@@ -84,7 +84,7 @@ python3 tools/quantize/shelf_quantize.py convert \
    - [サーバーの起動時の既定値](server.md#起動)はモデルによって異なる。`--kv-cache-dtype auto` は対応する Qwen（`head_dim=256`）で `rotg4:k4v4`、Hy4-flash で `octave`、その他で `bf16` を選ぶ。内蔵 MTP 重みがあり、構成が対応していれば MTP を自動で有効にする。
    - `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、GPU-MCU の個別設定がなければ `SHELF_MCU=auto` は画面出力がないと確認できたときだけ GPU-MCU を有効にする。画面出力がある場合や判定できない場合、または `gfx1200` の場合は無効になる。[サーバーの設定例](server.md#起動)と[環境変数の詳細](env_vars.md)を参照。
    - `--max-seq-len auto` はモデルの上限と 131,072 の小さい方（PLaMo 3 は最大 2,048）を目標に、KV 容量に合わせて短縮する。Qwen4 で BF16 KV、MTP 無効、32Ki 固定にするには `--kv-cache-dtype bf16 --no-mtp --max-seq-len 32768` を指定する。
-   - 複数 GPU で並列フラグを省略して `--device 0,1` や `--device 0,1,2,3` を指定すると、モデルと枚数に応じた並列構成（`Qwen3.8-Flash-Next` EXL3 の 2 GPU では `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU では `TP=4, EP=1`）を自動選択する。`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--data-parallel` / `--backbone-tp` の明示指定が優先される。詳細は [multi-gpu.md](multi-gpu.md) を参照。
+   - 複数 GPU で並列フラグを省略して `--device 0,1` や `--device 0,1,2,3` を指定すると、モデルと枚数に応じた並列構成（`Qwen3.8-Flash-Next` EXL3 の 2 GPU では `TP=2`、`Hy4-flash` 4 GPU では `TP=4`）を自動選択する。`--tensor-parallel` / `--pipeline-parallel` / `--data-parallel` の明示指定が優先される。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 5. **品質確認とベンチマーク** — [quantize.md](quantize.md#品質確認) / [bench.md](bench.md)
    - 変換したモデルや KV 量子化設定の精度は `shelf_quantize.py quality`・`tools/quality/kld-vs-bf16.sh`・`shelf-bench quality` で BF16 基準との KLD / top-1 一致率を確認する。速度は `shelf-bench suite` / `pp` / `tg` / `kv-tier` / `multi-turn` で測る。
 6. **環境変数とトラブルシュート** — [env_vars.md](env_vars.md) / [build.md](build.md#rocm-バージョンごとの注意とトラブルシュート)
@@ -96,16 +96,16 @@ python3 tools/quantize/shelf_quantize.py convert \
 
 - **Qwen3.5 / Qwen3.8 Dense**（`qwen3_5`）: BF16 / HF FP8 / EXL3-INT8（mul24）。DFlash2 / MTP / Online N-gram 投機デコード（`--ngram`、GDN `compact_log`・木検証・L2 共有キャッシュ対応）、chunked GDN prefill、EXL3 `8a8_rb32_gemmd` + プロデューサ融合、後付け中間層ループ（`--loop-adapter`, `loopedqwen v3.1`・`<think>` ゲート付き `LoopCD-Hidden`・DFlash2 並列ツリー Verify）、静的 YaRN、Prefix Cache に対応。
 - **Qwen3.5 / Qwen3.6 MoE**（`qwen3_5_moe`）は Quark MXFP4 や EXL3-INT8 に対応し、単一要求の自己回帰デコードと少数行の投機検証で融合カーネルを使う。単一 GPU では外部 BF16 MTP（`--mtp --mtp-dir`）も利用できる。
-- **Qwen4-35B-A3B**（`qwen4_moe`）は Block FP8、EXL3-INT8、ハイブリッド `Int8W32` HyperConnection、QSA、圧縮 PLE、1 層 MTP（既定 `--mtp-drafts 2`）、DFlash2 と Online N-gram の併用に対応する。単一 GPU、TP=2、EP=2 では、メガカーネルによるバッチデコードと投機検証の上限は RotG4 でともに 64 行、BF16 でそれぞれ 16 行と 8 行である。
-- **Qwen3.8-Flash-Next**（`qwen4_exp`）は Quark MXFP4、EXL3-INT8、QSA、圧縮 PLE、MTP、DFlash2、`--loop-adapter` に対応する。単一 GPU では AVX2 対応 CPU と MoE の処理を分担できる（`--moe-cpu`）。[マルチ GPU 構成](multi-gpu.md)には 2 GPU の `3.05bpw`（EP=2、バックボーンは TP=2）、4 GPU の TP=4（永続メガカーネル）や EP=4（バックボーンは TP=2）がある。
-- **Hy4-flash**: 専用ローダ・MLA / sliding attention・4 GPU `TP=4` / `TP=2×EP=2` 並列・FP8 Engram（`--engram-dir`、`Ngram4` はオフライン評価用）・DFly2 投機デコード（`--dfly-dir` / `--dfly-drafts` / `--dfly-adaptive`）・単一 GPU 向け AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu` / `--moe-host-experts`）対応。[hy4_flash.md](hy4_flash.md)。
+- **Qwen4-35B-A3B**（`qwen4_moe`）は Block FP8、EXL3-INT8、ハイブリッド `Int8W32` HyperConnection、QSA、圧縮 PLE、1 層 MTP（既定 `--mtp-drafts 2`）、DFlash2 と Online N-gram の併用に対応する。単一 GPU、TP=2 では、メガカーネルによるバッチデコードと投機検証の上限は RotG4 でともに 64 行、BF16 でそれぞれ 16 行と 8 行である。
+- **Qwen3.8-Flash-Next**（`qwen4_exp`）は Quark MXFP4、EXL3-INT8、QSA、圧縮 PLE、MTP、DFlash2、`--loop-adapter` に対応する。単一 GPU では AVX2 対応 CPU と MoE の処理を分担できる（`--moe-cpu`）。[マルチ GPU 構成](multi-gpu.md)には 2 GPU の `3.05bpw`（TP=2）、4 GPU の TP=4（永続メガカーネル）がある。
+- **Hy4-flash**: 専用ローダ・MLA / sliding attention・4 GPU `TP=4` 並列・FP8 Engram（`--engram-dir`、`Ngram4` はオフライン評価用）・DFly2 投機デコード（`--dfly-dir` / `--dfly-drafts` / `--dfly-adaptive`）・単一 GPU 向け AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu` / `--moe-host-experts`）対応。[hy4_flash.md](hy4_flash.md)。
 - **PLaMo 3 Translate**（`plamo3`・実験的）: 0.8B / 2B / 8B BF16 および 2B EXL3-INT8（単一要求 decode の Persistent Megakernel 対応）。[compute.md](compute.md) / [server.md](server.md#plamo-3-translate)。
 - **Hy-MT3**（`hunyuan_v1_dense`）: 1.8B / 7B BF16 および EXL3-INT8（単一要求 decode の層内融合対応）。[../developer/hunyuan_dense.md](../developer/hunyuan_dense.md)。
 - **Inkling-2-Mini**（`inkling2_loop`・実験的）: 単一 GPU・単一シーケンスの BF16 / NVFP4 / MXFP8 および EXL3-INT8（`attn.gate_attn`・`controllers` 事前量子化 `Int8W32` 対応）実行・decode 融合（`shelf-bench` で DSpark 投機評価対応）。[compute.md](compute.md#inkling-2-mini-テキスト実行実験的) / [bench.md](bench.md#inkling-2-mini)。
 
 ### KV キャッシュとサーバー機能
 
-- **ホスト RAM への KV 退避** — `--kv-vram-tokens` で VRAM に保持するトークン数を制限し、古い RotG4 ページをホスト RAM に移す。単一 GPU や TP / EP 構成で、プレフィックスキャッシュや投機デコードと併用できる。先頭の保護範囲は `--kv-vram-sink-tokens`、遠方ページを再利用する VRAM 容量は `--kv-l2-cache-mb` で調整する。2Mi トークンの利用には、対応するモデルのコンテキスト上限または YaRN の設定と、十分なメモリが必要になる。
+- **ホスト RAM への KV 退避** — `--kv-vram-tokens` で VRAM に保持するトークン数を制限し、古い RotG4 ページをホスト RAM に移す。単一 GPU や TP 構成で、プレフィックスキャッシュや投機デコードと併用できる。先頭の保護範囲は `--kv-vram-sink-tokens`、遠方ページを再利用する VRAM 容量は `--kv-l2-cache-mb` で調整する。2Mi トークンの利用には、対応するモデルのコンテキスト上限または YaRN の設定と、十分なメモリが必要になる。
 - **プレフィックスキャッシュの 3 階層化** — `kv-tier` を有効にしたビルドでは、VRAM からホスト RAM や NVMe に退避したキャッシュを再利用できる。単一 GPU・単一レプリカで `--prefix-cache 1` と `--kv-tier-dir` を指定する。Hy4-flash は対象外。容量は `--kv-tier-l2-mib` と `--kv-tier-l3-mib` で指定する。[ビルド](build.md) / [compute](compute.md#prefix-cache) / [server](server.md#prefix-cache-1)
 - **データ並列と API** — `shelf-server` の `--data-parallel`（`--dp`）で複数レプリカを起動すると、`ReplicaRouter` がプレフィックスの一致と負荷に応じてリクエストを振り分ける。Chat Completions とステートレスな Responses API（`POST /v1/responses`）を利用できる。[server.md](server.md) / [multi-gpu.md](multi-gpu.md)
 
@@ -121,7 +121,7 @@ python3 tools/quantize/shelf_quantize.py convert \
 | --- | --- | --- |
 | **16 GiB VRAM**（表示共有時は実効約 15 GiB） | RX 9070 XT など | Qwen3.8-27B **EXL3-INT8 3.05bpw** + `--kv-cache-dtype rotg4:k5v4` + `--arena-gib 14` + `--prefill-chunk 512` で 128Ki コンテキストを目指す（`shelf-server` では `--no-mtp` を指定。この構成は未検証） |
 | **32 GiB VRAM** | Radeon AI PRO R9700 | `Qwen4-35B-A3B` **EXL3-INT8 4bpw**（内蔵 MTP 重みがあれば、最小構成で `rotg4:k4v4`、MTP、最大 128Ki を自動選択。画面出力がなければ GPU-MCU も自動で有効になる。1Mi も明示指定可）、または `Qwen3.8-27B` **EXL3-INT8 4bpw** + DFlash2 + `rotg4:k5v4` / `rotg4:k4v4` |
-| **マルチ GPU（2 枚または 4 枚）** | R9700 × 2 / 4 | `--device 0,1` / `--device 0,1,2,3` で並列構成を自動選択（`Qwen4-35B-A3B` 2× `TP=2`、`Qwen3.8-Flash-Next` 2× `3.05bpw` `EP=2+BB-TP=2`・4× `TP=4` 永続 MK、`Hy4-flash` 4× `TP=4, EP=1` は `--placement` 必須）。高並列や DP 構成は `--expert-parallel` / `--data-parallel` を明示。詳細は [multi-gpu.md](multi-gpu.md) / [hy4_flash.md](hy4_flash.md) |
+| **マルチ GPU（2 枚または 4 枚）** | R9700 × 2 / 4 | `--device 0,1` / `--device 0,1,2,3` で並列構成を自動選択（`Qwen4-35B-A3B` 2× `TP=2`、`Qwen3.8-Flash-Next` 2× `3.05bpw` `TP=2`・4× `TP=4` 永続 MK、`Hy4-flash` 4× `TP=4` は `--placement` 必須）。DP 構成は `--data-parallel` を明示。詳細は [multi-gpu.md](multi-gpu.md) / [hy4_flash.md](hy4_flash.md) |
 
 ### 画面出力と兼用する場合
 
@@ -152,8 +152,8 @@ R9700 / RX 9070 XT / RX 9060 XT をデスクトップ表示にも使う場合は
 - [build.md](build.md) — 要件・ビルド手順・CMake オプション（`-DSHELF_ENABLE_KV_TIER=ON` 等）・ROCm 10.2 / hipBLASLt ABI トラブルシュート
 - [quantize.md](quantize.md) — EXL3-INT8（mul24）・事前量子化 `Int8W32`（`embed_tokens` / DFlash2 codebook / Qwen4 HC / Inkling-2 `gate_attn`・`controllers`）・`Ngram4` / `Ngram5` / `Ngram6` / `Ngram8` の変換・形式検証・品質評価（BF16 基準 KLD / top-1）
 - [compute.md](compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・EXL3-INT8 prefill・DFlash2 / MTP / Online N-gram・`--ja-langmix-guard`・`post_thinking` 思考終了後サンプリング切り替え・`--prefill-decode-interval`・YaRN・L2 Host KV オフロード `--kv-vram-tokens`・Prefix Cache / 3 階層 `kv-tier`・PLaMo 3 / Hy-MT3 / Inkling-2-Mini）
-- [hy4_flash.md](hy4_flash.md) — Hy4-flash の配置・TP=4 / TP=2×EP=2・Engram・DFly2 投機・CPU 併用 MoE（`--moe-cpu`）
+- [hy4_flash.md](hy4_flash.md) — Hy4-flash の配置・TP=4・Engram・DFly2 投機・CPU 併用 MoE（`--moe-cpu`）
 - [server.md](server.md) — `shelf-server`（最小起動既定値・OpenAI Chat Completions / Responses API `/v1/responses`・マルチレプリカ Data Parallel `--data-parallel` / `ReplicaRouter`・L2 Host KV オフロード `--kv-vram-tokens`・3 階層 `kv-tier` `--kv-tier-dir`・`--ja-langmix-guard`・`post_thinking`・エージェント接続・構造化出力）
 - [bench.md](bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench）
-- [multi-gpu.md](multi-gpu.md) — PP / EP / TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `EP=2+BB-TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
+- [multi-gpu.md](multi-gpu.md) — PP / TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
 - [env_vars.md](env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）

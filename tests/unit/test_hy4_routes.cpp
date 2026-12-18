@@ -22,14 +22,12 @@ int main() {
         std::array<std::array<bool, 4>, 4> peer{};
         for (auto &row : peer)
             row.fill(true);
-        check(graph_topology(ranks, 1, true, true, peer), "EP の Graph が無効です");
-        check(graph_topology(ranks, 2, true, true, peer) == (ranks <= 2), "TP=2 の Graph 判定が不正です");
-        check(graph_topology(ranks, 4, true, true, peer) == (ranks == 1), "TP=4 の Graph 判定が不正です");
-        check(!graph_topology(ranks, 1, false, true, peer), "push 以外の Graph が有効です");
-        check(!graph_topology(ranks, 1, true, false, peer), "VRAM 不足時の Graph が有効です");
+        check(graph_topology(ranks, true, true, peer) == (ranks != 3), "TP の Graph 判定が不正です");
+        check(!graph_topology(ranks, false, true, peer), "push 以外の Graph が有効です");
+        check(!graph_topology(ranks, true, false, peer), "VRAM 不足時の Graph が有効です");
         if (ranks > 1) {
             peer[ranks - 1][ranks - 2] = false;
-            check(!graph_topology(ranks, 1, true, true, peer), "peer access 不足時の Graph が有効です");
+            check(!graph_topology(ranks, true, true, peer), "peer access 不足時の Graph が有効です");
         }
         for (int rows : {1, 6, 12, 16, 32, 48, 64, 96, 192}) {
             std::array<int, 512> owners;
@@ -326,17 +324,8 @@ int main() {
         check(threw, "射影表の長さ違反が検出されません");
     }
     {
-        for (int ep : {1, 2, 3, 4}) {
-            for (int layer = 1; layer <= 41; ++layer) {
-                int owners_count = 0;
-                for (int r = 0; r < ep; ++r) {
-                    const bool owned = shared_expert_owned(layer, r, 1);
-                    check(owned == (r == 0), "TP=1 の shared_experts 所有判定が不正です");
-                    check(shared_expert_owner_rank(layer, r, 1) == 0, "TP=1 の shared_experts 所有 rank が不正です");
-                    owners_count += owned ? 1 : 0;
-                }
-                check(owners_count == 1, "TP=1 で shared_experts の所有数が 1 ではありません");
-            }
+        for (int layer = 1; layer <= 41; ++layer) {
+            check(shared_expert_owned(layer, 0, 1), "単一 GPU は共有エキスパートを持ちます");
         }
         {
             std::array<int, 2> counts{};
@@ -347,28 +336,9 @@ int main() {
                     owners_count += owned ? 1 : 0;
                     counts[r] += owned ? 1 : 0;
                 }
-                check(owners_count == 1, "TP=2/EP=1 で shared_experts の所有数が 1 ではありません");
+                check(owners_count == 1, "TP=2 で shared_experts の所有数が 1 ではありません");
             }
-            check(counts[0] == 21 && counts[1] == 20, "TP=2/EP=1 の shared_experts 配分件数が不正です");
-        }
-        {
-            std::array<int, 4> counts{};
-            for (int layer = 1; layer <= 41; ++layer) {
-                for (int ep_group = 0; ep_group < 2; ++ep_group) {
-                    int group_owners = 0;
-                    const int expected_owner = ep_group * 2 + ((layer - 1) % 2);
-                    for (int lane = 0; lane < 2; ++lane) {
-                        const int r = ep_group * 2 + lane;
-                        const bool owned = shared_expert_owned(layer, r, 2);
-                        check(shared_expert_owner_rank(layer, r, 2) == expected_owner,
-                              "TP=2/EP=2 の TP グループ内 shared_experts 所有 rank が不正です");
-                        group_owners += owned ? 1 : 0;
-                        counts[r] += owned ? 1 : 0;
-                    }
-                    check(group_owners == 1, "TP=2/EP=2 の TP グループ内 shared_experts 所有数が 1 ではありません");
-                }
-            }
-            check(counts == std::array<int, 4>{21, 20, 21, 20}, "TP=2/EP=2 の shared_experts 配分件数が不正です");
+            check(counts[0] == 21 && counts[1] == 20, "TP=2 の shared_experts 配分件数が不正です");
         }
         {
             std::array<int, 4> counts{};
@@ -378,13 +348,13 @@ int main() {
                 for (int r = 0; r < 4; ++r) {
                     const bool owned = shared_expert_owned(layer, r, 4);
                     check(shared_expert_owner_rank(layer, r, 4) == expected_owner,
-                          "TP=4/EP=1 の shared_experts 所有 rank が不正です");
+                          "TP=4 の shared_experts 所有 rank が不正です");
                     owners_count += owned ? 1 : 0;
                     counts[r] += owned ? 1 : 0;
                 }
-                check(owners_count == 1, "TP=4/EP=1 で shared_experts の所有数が 1 ではありません");
+                check(owners_count == 1, "TP=4 で shared_experts の所有数が 1 ではありません");
             }
-            check(counts == std::array<int, 4>{11, 10, 10, 10}, "TP=4/EP=1 の shared_experts 配分件数が不正です");
+            check(counts == std::array<int, 4>{11, 10, 10, 10}, "TP=4 の shared_experts 配分件数が不正です");
         }
         check(graph_shared_overlap(true, false), "所有 rank の eager 実行で共有 FFN が並列化されません");
         check(!graph_shared_overlap(true, true), "Graph capture 中に共有 FFN が別ストリームへ分岐します");

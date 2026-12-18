@@ -126,7 +126,7 @@ FSM の制御分岐はスレッド 0 で実行する。制御専用の述語は�
 
 dense model の TP=2 では、MTP block の重みは partition しない（TP partition plan に
 `mtp.*` の entry は無い）。各 rank が MTP block を複製して load し、drafter executor は
-rank0 だけで動かす。qwen4exp の単発生成と serve は、TP / EP の構成に合わせて MTP block を分割する。
+rank0 だけで動かす。qwen4exp の単発生成と serve は、TP の構成に合わせて MTP block を分割する。
 
 target の prefill / verify は `TpCoordinator::on_execute` で全 rank に同じ batch を流す。
 speculative verify は rank ごとの `ExecuteBatchOptions` を渡し、各 rank の
@@ -141,7 +141,7 @@ target sequence と対応付ける。MTP+TP のときは TP executor に
 MTP+TP では drafter と各 rank の GDN history / compact log 領域が KV pool の後ろに必要になる。
 `TpRankRuntime` は `MtpBatchReserveConfig` を受け取り、次の 2 項を working set reserve に加える。
 各 rank は verify 行分の共有 GDN history / compact log を
-`mtp_batch_rank_state_reserve_bytes` で計上する。qwen4exp の TP / EP 分割では各 rank が
+`mtp_batch_rank_state_reserve_bytes` で計上する。qwen4exp の TP 分割では各 rank が
 `mtp_shared_draft_reserve_bytes` で drafter 領域を予約する。単発生成の request 数は 1 とする。verify 行は
 `mtp_spec_rows(max_requests, num_drafts)` = `max_requests * (num_drafts + 1)` であり、
 drafter の prefill 行数（`max_batch_rows`）とは独立である。drafter の executor は
@@ -149,13 +149,13 @@ MTP block 自身の `mtp_exl3_linear_shape` で staging plane を見積もる。
 同じ drafter runtime 予算と共有 GDN history / compact log を計上するため、rank 間で
 予約量の整合が保たれる。
 
-qwen35moe の MTP は単一 GPU 用である。qwen4exp の TP / EP 構成ごとの対応範囲は[マルチ GPU 実行](multi-gpu.md)、実測条件は[性能の記録](../perf/current.md)を参照。
+qwen35moe の MTP は単一 GPU 用である。qwen4exp の TP 構成ごとの対応範囲は[マルチ GPU 実行](multi-gpu.md)、実測条件は[性能の記録](../perf/current.md)を参照。
 
 qwen4exp の単発生成と serve は、分割した MTP block と target の語彙射影を各 rank で共有する。
 各 drafter executor は target と同じ rank の TP コンテキストで実行計画を作り、coordinator の
 barrier に接続する。実行計画には attention 出力と expert 出力の加算、および語彙を分割した
 構成の argmax が含まれる。GDN の受理済み行を再適用するときは各 rank の key head 数を使う。
-語彙分割された EXL3-INT8 6-bit `lm_head` を持つマルチ GPU 構成（例: `EP=4, --backbone-tp 2` や `TP=4`）では、
+語彙分割された EXL3-INT8 6-bit `lm_head` を持つマルチ GPU 構成（例: `TP=4`）では、
 `SHELF_MTP_COARSE_HEAD` 既定有効かつ厳密 logits 不要時に、各 rank がローカル語彙シャードに対して
 3-bit の粗い語彙表をアリーナに構築する。62,080 語・隠れ次元 2,560 ではコードとスケールが合計 62,080,000 バイト、アリーナの追加予約はこれに 1,024 バイトを加えた量となる。
 精査ブロック数は全体の設定値を分割数で割って切り上げ、ローカルブロック数を上限とする。既定の 32 ブロックを 4 分割すると各 rank 8 ブロックとなり、全体で 4,096 語を 6-bit で再評価する。語彙全体の FP32 logits を集約する必要はない。各 rank のローカル argmax 候補と厳密 6-bit ロジットは、
@@ -221,8 +221,7 @@ Qwen4-35B-A3B の単一 GPU では、[GPU-MCU の設定](../user/compute.md#gpu-
   ラウンドごとに要求数と検証幅が変わる（下記「verify の行数と出力の比較」）。
 - `token` event を request ごとに emit し、`done` で `generated_ids` を返す。
 - MTP block は backbone の TP 軸で分割する。TP を使う構成では全 rank が block の
-  shard を持ち、EP の axes overlap では EP グループが backbone の TP 軸になるため
-  同じく全 rank が shard を持つ。分割しない構成では rank0 だけが block 全体を持つ。
+  分割した重みを持ち、分割しない構成ではランク 0 がブロック全体を保持する。
 - 融合 verify の TP では `TpCoordinator` の per-rank options 経路を使い、rank ごとの
   GDN / QSA / PLE history と compact log で rollback する。qwen4exp の Wavefront 検証は
   通常の TP decode 経路を使う。
@@ -351,7 +350,7 @@ MTP 層は target とは独立した KV pool を持つ。
   physical page を release も truncate もせず `position` だけを戻す。ring を使わない
   ときは必要な page 数を残して余剰 page を release する。
 - sequence の release は block table の alias を dedupe し、ring page を 1 回ずつ返す。
-- `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ（`tp_rank_model.cpp` の `load_mtp_layers` 有効時、Qwen4-35B の `TP=2, EP=1` で各ヘッド数が 2 で割り切れる場合と、`TP=1` で EP が有効な場合に既定で有効）。
+- `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ（`tp_rank_model.cpp` の `load_mtp_layers` 有効時、Qwen4-35B の `TP=2` で各ヘッド数が 2 で割り切れる場合に既定で有効）。
   leader の `MtpDrafter` は peer の executor と sequence を保持し、既定の非同期マルチランク経路
   （`SHELF_MTP_MULTI_RANK_ASYNC=1`、既定有効。`0` で従来の同期フォールバックへ切替可能）では、
   常駐ワーカーが各 rank のストリームへ最大 4 段を連続投入する。K=2・3 では最終段で各ストリームの完了を待ち、全段の実行状態を検査する。
@@ -516,7 +515,7 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - RotG4 target と併用した MTP KV は既定で FP8（`FP8_E4M3`、`SHELF_MTP_KV_DTYPE` で切替可能）であり、target の descriptor を MTP block へ
   伝播しない。
 - qwen4exp の drafter は pre-mixer の wide residual（`hc * hidden`）を入力に取る。
-  TP / EP の配置と検証方式は [Tensor parallel](#tensor-parallel) を参照。
+  TP の配置と検証方式は [Tensor parallel](#tensor-parallel) を参照。
   この経路および融合 verify の生成列は標準 target 経路（B=1 megakernel が有効な場合は
   `SHELF_QWEN4_35B_MEGAKERNEL=0`。有効時は浮動小数点 near-tie 差により分岐しうる）と
   一致する。起源の logits は target の語彙分割 lm_head を TP combine して得る。
@@ -573,4 +572,4 @@ step の先頭で何も draft せず `finished=true`（出力 0 個）を返す�
 
 ## Online N-gram との併用
 
-単一 GPU 構成（`tp == 1 && ep == 1 && pp == 1`）では、`--mtp` 指定時に `--no-ngram` が無ければ Online N-gram ハイブリッド投機を既定で有効にする。単一要求時は強一致でのドラフタ省略・末尾連結（最大 15 候補）を行い、2〜4 要求時は全スロットが強一致した場合のみドラフタを省略して検証形状の乱れを抑え、5 要求以上では通常 MTP ドラフトを維持してバッチ処理と HIP Graph 効率を保つ。[照合と検証の仕様](online_ngram.md)
+単一 GPU 構成（`tp == 1 && pp == 1`）では、`--mtp` 指定時に `--no-ngram` が無ければ Online N-gram ハイブリッド投機を既定で有効にする。単一要求時は強一致でのドラフタ省略・末尾連結（最大 15 候補）を行い、2〜4 要求時は全スロットが強一致した場合のみドラフタを省略して検証形状の乱れを抑え、5 要求以上では通常 MTP ドラフトを維持してバッチ処理と HIP Graph 効率を保つ。[照合と検証の仕様](online_ngram.md)

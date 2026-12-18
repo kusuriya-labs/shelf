@@ -22,8 +22,6 @@ namespace qwen4 {
 struct Qwen4TpPlanRequest {
     std::uint32_t tp_size = 1;
     std::uint32_t tp_rank = 0;
-    std::uint32_t backbone_tp_size = 0;
-    std::uint32_t backbone_tp_rank = 0;
     std::uint32_t lm_head_tp_size = 0;
     std::uint32_t lm_head_tp_rank = 0;
     bool shard_lm_head = false;
@@ -37,28 +35,8 @@ inline bool qwen4_shared_expert_shardable(std::uint64_t shared_intermediate,
            (shared_intermediate % 128ull) == 0u;
 }
 
-inline bool qwen4_should_shard_shared_expert(std::uint32_t tp_size,
-                                             std::uint32_t ep_size,
-                                             std::uint32_t backbone_tp_size) noexcept {
-    const std::uint32_t eff_ep = ep_size == 0u ? 1u : ep_size;
-    const std::uint32_t eff_bb = backbone_tp_size != 0u ? backbone_tp_size : tp_size;
-    return (tp_size > 1u && eff_ep == 1u) ||
-           (tp_size == 1u && eff_ep > 1u && eff_bb == eff_ep);
-}
-
-inline bool qwen4_layer_owns_shared_expert(std::size_t layer_index,
-                                           bool shared_sharded,
-                                           std::uint32_t tp_rank,
-                                           bool ep_enabled,
-                                           std::uint32_t ep_size,
-                                           std::uint32_t ep_rank,
-                                           std::uint32_t expert_tp_size) noexcept {
-    if (shared_sharded) return true;
-    const std::uint32_t eff_ep = ep_size == 0u ? 1u : ep_size;
-    if (ep_enabled && eff_ep >= 2u && expert_tp_size == 1u) {
-        return (static_cast<std::uint32_t>(layer_index) % eff_ep) == ep_rank;
-    }
-    return tp_rank == 0u;
+inline bool qwen4_layer_owns_shared_expert(bool shared_sharded, std::uint32_t tp_rank) noexcept {
+    return shared_sharded || tp_rank == 0u;
 }
 
 inline void qwen4_shared_expert_slice(std::uint64_t shared_intermediate,
@@ -114,30 +92,22 @@ inline Status add_qwen4_shared_expert_partitions(
 
 inline Result<::shelf::weights::TensorPartitionPlan> build_qwen4_tp_plan(
     const Qwen4TextConfig& config, const Qwen4TpPlanRequest& request) {
-    std::uint32_t backbone_tp_size = request.backbone_tp_size;
-    std::uint32_t backbone_tp_rank = request.backbone_tp_rank;
-    if (backbone_tp_size == 0u) {
-        backbone_tp_size = request.tp_size;
-        backbone_tp_rank = request.tp_rank;
-    }
+    const auto tp_size = request.tp_size;
+    const auto tp_rank = request.tp_rank;
     std::uint32_t lm_head_tp_size = request.lm_head_tp_size;
     std::uint32_t lm_head_tp_rank = request.lm_head_tp_rank;
     if (lm_head_tp_size == 0u) {
-        lm_head_tp_size = backbone_tp_size;
-        lm_head_tp_rank = backbone_tp_rank;
+        lm_head_tp_size = tp_size;
+        lm_head_tp_rank = tp_rank;
     }
     ::shelf::weights::TensorPartitionPlan plan;
-    plan.tp_size = backbone_tp_size;
-    plan.tp_rank = backbone_tp_rank;
+    plan.tp_size = tp_size;
+    plan.tp_rank = tp_rank;
     if (request.tp_size != 1u && request.tp_size != 2u && request.tp_size != 4u) {
         return Status::unsupported("Qwen4 routed expert TP supports 1, 2 or 4", __FILE__,
                                    __LINE__);
     }
-    if (backbone_tp_size != 1u && backbone_tp_size != 2u && backbone_tp_size != 4u) {
-        return Status::unsupported("Qwen4 backbone TP supports 1, 2 or 4", __FILE__,
-                                   __LINE__);
-    }
-    if (request.tp_rank >= request.tp_size || backbone_tp_rank >= backbone_tp_size)
+    if (request.tp_rank >= request.tp_size)
         return Status::invalid_argument("Qwen4 TP rank out of range", __FILE__, __LINE__);
     if (lm_head_tp_size != 1u && lm_head_tp_size != 2u && lm_head_tp_size != 4u) {
         return Status::unsupported("Qwen4 lm_head TP supports 1, 2 or 4", __FILE__,
@@ -147,16 +117,16 @@ inline Result<::shelf::weights::TensorPartitionPlan> build_qwen4_tp_plan(
         return Status::invalid_argument("Qwen4 lm_head tp_rank out of range", __FILE__,
                                         __LINE__);
     }
-    if (backbone_tp_size == 1u && (!request.shard_lm_head || lm_head_tp_size == 1u)) {
+    if (tp_size == 1u && (!request.shard_lm_head || lm_head_tp_size == 1u)) {
         return plan;
     }
     const bool shard_shared =
-        request.shard_shared_expert && backbone_tp_size > 1u &&
+        request.shard_shared_expert && tp_size > 1u &&
         qwen4_shared_expert_shardable(config.ffn.shared_expert_intermediate_size,
-                                      backbone_tp_size);
-    if (backbone_tp_size > 1u) {
+                                      tp_size);
+    if (tp_size > 1u) {
         auto body_result =
-            qwen_hybrid::build_hybrid_partition(config, backbone_tp_size, backbone_tp_rank);
+            qwen_hybrid::build_hybrid_partition(config, tp_size, tp_rank);
         if (!body_result.ok()) return body_result.status();
         const qwen_hybrid::HybridPartition& body = body_result.value();
         for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
@@ -165,7 +135,7 @@ inline Result<::shelf::weights::TensorPartitionPlan> build_qwen4_tp_plan(
             if (!st.ok()) return st;
             if (shard_shared) {
                 st = add_qwen4_shared_expert_partitions(
-                    plan, config, backbone_tp_size, backbone_tp_rank,
+                    plan, config, tp_size, tp_rank,
                     layer_prefix(layer), layer);
                 if (!st.ok()) return st;
             }
@@ -176,7 +146,7 @@ inline Result<::shelf::weights::TensorPartitionPlan> build_qwen4_tp_plan(
             if (!st.ok()) return st;
             if (shard_shared) {
                 st = add_qwen4_shared_expert_partitions(
-                    plan, config, backbone_tp_size, backbone_tp_rank,
+                    plan, config, tp_size, tp_rank,
                     "mtp.layers.0.", 0u);
                 if (!st.ok()) return st;
             }

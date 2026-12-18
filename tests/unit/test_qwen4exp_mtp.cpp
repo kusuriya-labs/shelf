@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
     }
     q4::Qwen4ExpRankWeights weights = loaded.release();
     check(weights.mtp.present, "MTP block loaded");
-    check(weights.mtp_ffn.experts.local_experts == config.ffn.num_experts,
+    check(weights.mtp_ffn.num_experts == config.ffn.num_experts,
           "MTP block owns the unsharded expert range");
     check(weights.mtp.layer.attention.q_proj.rows == 2u * 24u * 256u,
           "MTP gated query width");

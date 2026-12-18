@@ -144,8 +144,6 @@ struct TgOptions {
     bool compute_logits = true;
     std::vector<int> devices = {0};
     int tp = 1;
-    int ep = 1;
-    int backbone_tp = 0;
     std::string model_dir;
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
@@ -254,8 +252,6 @@ struct QualityOptions {
     int page_tokens = 16;
     std::vector<int> devices = {0};
     int tp = 1;
-    int ep = 1;
-    int backbone_tp = 0;
     double arena_gib = 0.0;
     bool arena_auto = true;
     std::string kv_cache_dtype = "bf16";

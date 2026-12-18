@@ -48,18 +48,11 @@ int main(int argc, char** argv) {
     const int validate_rc = shelf::app::validate_compute_options(opt);
     if (validate_rc != shelf::app::kComputeParseOk) return validate_rc;
     if (opt.resolve_parallel_only) {
-        std::printf("{\"tensor_parallel\":%lu,\"expert_parallel\":%lu,\"backbone_tp\":%lu}\n",
-                    opt.tp, opt.expert_parallel, opt.backbone_tp);
+        std::printf("{\"tensor_parallel\":%lu}\n", opt.tp);
         return 0;
     }
     if (opt.parallel_auto) {
-        if (opt.backbone_tp > 0) {
-            fprintf(stderr, "AUTO_PARALLEL: devices=%zu tp=%lu ep=%lu backbone_tp=%lu\n",
-                    opt.devices.size(), opt.tp, opt.expert_parallel, opt.backbone_tp);
-        } else {
-            fprintf(stderr, "AUTO_PARALLEL: devices=%zu tp=%lu ep=%lu\n",
-                    opt.devices.size(), opt.tp, opt.expert_parallel);
-        }
+        fprintf(stderr, "AUTO_PARALLEL: devices=%zu tp=%lu\n", opt.devices.size(), opt.tp);
     }
     shelf::runtime::PostThinkingSampling post_thinking{};
     std::string post_error;
@@ -96,7 +89,7 @@ int main(int argc, char** argv) {
     config.mtp_dir = opt.mtp_dir;
     config.mtp_serve = opt.serve_stdio;
     config.sampled_ids_only =
-        opt.serve_stdio || ((opt.tp > 1 || opt.expert_parallel > 1) && opt.dump_logits_path.empty());
+        opt.serve_stdio || (opt.tp > 1 && opt.dump_logits_path.empty());
     config.require_exact_logits = !opt.dump_logits_path.empty();
     config.mtp_drafts = resolved.mtp_drafts;
     config.mtp_drafts_explicit = opt.mtp_drafts_explicit && !opt.mtp_drafts_zero;
@@ -129,8 +122,6 @@ int main(int argc, char** argv) {
     config.page_tokens = static_cast<uint32_t>(opt.page_tokens);
     config.devices = opt.devices;
     config.tp = static_cast<uint32_t>(opt.tp);
-    config.expert_parallel = static_cast<uint32_t>(opt.expert_parallel);
-    config.backbone_tp = static_cast<uint32_t>(opt.backbone_tp);
     config.private_target_weights = resolved.private_target_weights;
     config.private_target_lm_head = resolved.private_target_lm_head;
     config.pipeline_parallel = static_cast<uint32_t>(opt.pipeline_parallel);

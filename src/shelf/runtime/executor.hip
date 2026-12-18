@@ -84,9 +84,7 @@ static_assert(kHostExternalCapacity <= runtime::kHostExternalValueCapacity,
 TpFineGrainedP2PView custom_decode_peer_view(const Executor& executor) noexcept {
     const auto* tp = executor.config.tp;
     if (tp == nullptr || (tp->tp_size != 2u && tp->tp_size != 4u) ||
-        executor.tp_barrier == nullptr ||
-        (executor.ep_barrier != nullptr && executor.ep_barrier != executor.tp_barrier) ||
-        (tp->ep_enabled && !tp->axes_overlap)) return {};
+        executor.tp_barrier == nullptr) return {};
     return executor.tp_barrier->fine_grained_p2p_view(static_cast<int>(tp->tp_rank));
 }
 
@@ -588,7 +586,7 @@ Status launch_program_run(
     if (!executor.tp_schedules.empty()) {
         if (program_index >= executor.tp_schedules.size() ||
             !executor.tp_schedules[program_index].active() ||
-            (executor.tp_barrier == nullptr && executor.ep_barrier == nullptr)) {
+            executor.tp_barrier == nullptr) {
             return Status::invalid_state(
                 "tp execution schedule is active but cannot be launched",
                 __FILE__, __LINE__);
@@ -624,7 +622,6 @@ Status launch_program_run(
         bool tp_mega_ran = false;
         if (!layer_output_dump_enabled() &&
             executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
-            (executor.ep_barrier == nullptr || executor.ep_barrier == executor.tp_barrier) &&
             ((ctx.tp_size == 2u &&
               (ctx.tp_fg_my_inbox != nullptr || ctx.tp_fg4_seq != nullptr)) ||
              (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr))) {
@@ -639,7 +636,6 @@ Status launch_program_run(
         run = runtime::execute_program_tp_ranges(
             program, ctx, stream, executor.tp_schedules[program_index],
             executor.tp_barrier, executor.tp_rank,
-            executor.ep_barrier, executor.ep_rank,
             tp_mega_ran ? tp_tail_begin : 0u);
         ctx.tp_segment_graphs = nullptr;
     } else {
@@ -1380,7 +1376,6 @@ Result<PendingBatch> submit_co_batch(
                                  : ::shelf::runtime::ExecutionRole::Prefill);
     auto on_error = [&](const Status& s) -> Status {
         if (executor.tp_barrier) executor.tp_barrier->abort(s);
-        if (executor.ep_barrier) executor.ep_barrier->abort(s);
         if (gpu_started) {
             const auto sync = hipStreamSynchronize(stream);
             for (uint32_t i = 0; i < R; ++i) {
@@ -2610,7 +2605,7 @@ uint32_t Executor::verify_batch_row_budget() const noexcept {
                               fg.fg4_flags[0] != nullptr && fg.fg4_flags[1] != nullptr &&
                               fg.fg4_seq != nullptr && fg.fg4_aborted != nullptr));
         const bool fg4_ok = hooks.tp4_verify_batch && tp_size == 4u &&
-                            config.tp->tp_rank < 4u && !config.tp->ep_enabled &&
+                            config.tp->tp_rank < 4u &&
                             fg.fg4_inbox[0] != nullptr && fg.fg4_inbox[1] != nullptr &&
                             fg.fg4_inbox[2] != nullptr && fg.fg4_inbox[3] != nullptr &&
                             fg.fg4_flags[0] != nullptr && fg.fg4_flags[1] != nullptr &&
@@ -2670,8 +2665,6 @@ Executor::Executor(Executor&& other) noexcept
       tp_segment_graphs(std::move(other.tp_segment_graphs)),
       tp_barrier(other.tp_barrier),
       tp_rank(other.tp_rank),
-      ep_barrier(other.ep_barrier),
-      ep_rank(other.ep_rank),
       execution_status(std::move(other.execution_status)),
       execution_workspace(std::move(other.execution_workspace)),
       host_weight_slots(std::move(other.host_weight_slots)),
@@ -2896,10 +2889,6 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.tp_barrier = nullptr;
         tp_rank = other.tp_rank;
         other.tp_rank = 0;
-        ep_barrier = other.ep_barrier;
-        other.ep_barrier = nullptr;
-        ep_rank = other.ep_rank;
-        other.ep_rank = 0;
         host_weight_slots = std::move(other.host_weight_slots);
         host_weight_table = other.host_weight_table;
         other.host_weight_table = nullptr;
@@ -3736,15 +3725,13 @@ Result<ExecutorPlan> plan_executor(
     }
 
     if (config.tp != nullptr &&
-        (config.tp->tp_size > 1 || config.tp->ep_enabled)) {
+        config.tp->tp_size > 1) {
         plan.tp_schedules.reserve(::shelf::runtime::ProgramSet::kRowBucketCount);
         for (const auto& prog : plan.program_set.programs) {
             auto schedule_res =
                 ::shelf::runtime::build_tp_execution_schedule(
                     lowered_graph, prog,
-                    config.tp->tp_size,
-                    config.tp->ep_size,
-                    config.tp->ep_enabled);
+                    config.tp->tp_size);
             if (!schedule_res.ok()) {
                 return schedule_res.status();
             }

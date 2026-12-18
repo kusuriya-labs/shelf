@@ -963,7 +963,7 @@ struct ServeController::Impl {
     Status mtp_startup_warmup() {
         const char* env = std::getenv("SHELF_SERVE_WARMUP");
         if ((env && std::strcmp(env, "0") == 0) || config.dflash_enabled ||
-            state.config_.tp != 1u || state.config_.expert_parallel != 1u ||
+            state.config_.tp != 1u ||
             state.config_.pipeline_parallel != 1u) return Status::make_ok();
 
         auto& drafter = *mtp.batch.drafters[mtp.free_slots.back()];
@@ -1856,7 +1856,7 @@ struct ServeController::Impl {
             return false;
         }
         if (state.tp_coordinator_ != nullptr || state.config_.tp != 1u ||
-            state.config_.expert_parallel != 1u || state.config_.pipeline_parallel != 1u) {
+            state.config_.pipeline_parallel != 1u) {
             return false;
         }
         MtpRequest& request = *mtp.active[0];
@@ -2706,7 +2706,7 @@ struct ServeController::Impl {
 
     bool vision_supported() const noexcept {
         if (state.tp_coordinator_ != nullptr || state.pp_coordinator_ != nullptr ||
-            state.config_.tp != 1u || state.config_.expert_parallel != 1u ||
+            state.config_.tp != 1u ||
             state.config_.pipeline_parallel != 1u) {
             return false;
         }
@@ -2751,9 +2751,9 @@ struct ServeController::Impl {
             if (!vision_supported()) {
                 outcome.code = "invalid_argument";
                 if (state.tp_coordinator_ != nullptr || state.pp_coordinator_ != nullptr ||
-                    state.config_.tp != 1u || state.config_.expert_parallel != 1u ||
+                    state.config_.tp != 1u ||
                     state.config_.pipeline_parallel != 1u) {
-                    outcome.message = "multimodal image requests require single-GPU (TP=1, EP=1, PP=1) serve mode";
+                    outcome.message = "multimodal image requests require single-GPU (TP=1, PP=1) serve mode";
                 } else if (config.dflash_enabled) {
                     outcome.message = "multimodal image requests are not supported with DFlash2";
                 } else if (!mtp.enabled) {
@@ -3357,7 +3357,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         const uint32_t executor_verify_budget = self.state.executor().verify_batch_row_budget();
         const bool serial_verify = self.mtp.batch.drafters.front()->serial_verify;
         const bool wide_verify =
-            self.state.config_.tp == 1u && self.state.config_.expert_parallel == 1u &&
+            self.state.config_.tp == 1u &&
             self.state.config_.pipeline_parallel == 1u && !serial_verify &&
             executor_verify_budget >= 64u;
         self.mtp.spec_verify_budget = config.spec_verify_budget != 0u
@@ -3378,7 +3378,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                        ? budget_hook(self.state.executor().host_model_state.kv_dtype)
                        : 0u);
         self.mtp.auto_verify_budget = runtime::default_mtp_auto_verify_budget(
-            model_verify_budget, self.state.config_.tp, self.state.config_.expert_parallel,
+            model_verify_budget, self.state.config_.tp,
             self.state.config_.pipeline_parallel, serial_verify);
         self.mtp.batch.verify_row_budget = self.mtp_effective_verify_budget();
         for (uint32_t i = 0u; i < max_slots; ++i) {

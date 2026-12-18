@@ -152,10 +152,8 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 | `--prefill-chunk N` | (default 128) |
 | `--warmup N` | (default 0) |
 | `--compute-logits 0\|1` | (default 1) |
-| `--device LIST` | comma separated GPUs, one per tensor-parallel * expert-parallel rank (default 0; e.g. --device 0,2) |
+| `--device LIST` | comma separated GPUs, one per tensor-parallel rank (default 0) |
 | `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
-| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1, alias --ep) |
-| `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--model-dir PATH` | (required) |
 | `--page-tokens N` | (default 16) |
 | `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT]` | (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4) |
@@ -196,10 +194,8 @@ backbone kernel の allowlist に登録済みで、prefill の throughput は TP
 greedy mode は `--compute-logits 1` が必要。
 
 `--tensor-parallel N`（N=1 / 2 / 4）は backbone と各 routed expert の matrix 軸を
-N GPU に分割する。`--expert-parallel M`（M=1 / 2 / 4）は routed expert の expert ID を
-M GPU に分割する。qwen4exp では EP>1 かつ TP=1 で head 数が EP で割り切れる場合、
-backbone も EP rank で分割する。`--device` には `N * M` 個の GPU を指定する。
-TP の decode は rank0 の stream で測り、`tp=` / `ep=` / `devices=` を出力する。
+N 枚の GPU に分割する。`--device` には N 個の GPU を指定する。
+TP の decode は rank0 の stream で測り、`tp=` / `devices=` を出力する。
 EXL3 INT8 の routed expert は local の N / K が 128 の倍数でなければならないため、
 checkpoint によっては TP>1 を起動できない。
 `--tokens-file` / `--tokens-offset` は prefill する context を PSKLDTOK corpus から取る。
@@ -229,8 +225,7 @@ N が 2 以上の場合は単一 GPU のみ対応する。
 複数 GPU の `quality` は単独実行と `suite` のどちらでも全語彙の正確な logits を要求し、rank 0 の系列初期化と実行に同じストリームを使う。
 
 `--model-dir` は dense / grouped expert（MoE）/ Qwen4Exp のいずれでもよく、
-`--tensor-parallel 1 / 2 / 4` が使える。Qwen3.8-Flash-Next を 4 GPU で比較する場合は `--expert-parallel 4 --device 0,1,2,3` を指定し、
-`--backbone-tp 1` で backbone を複製、`--backbone-tp 2` でペア内分割する。
+`--tensor-parallel 1 / 2 / 4` が使える。Flash-Next EXL3 の 4 GPU 比較では `--tensor-parallel 4 --device 0,1,2,3` を指定する。
 
 Qwen4 の QSA が使うブロックマスクは、採点の開始位置と採点する位置数の合計に合わせて確保する。
 
@@ -265,9 +260,9 @@ byte order は同一ホスト内での比較を前提とする。
 
 ## suite
 
-1 回のモデルロードで、単一 GPU およびマルチ GPU（TP / EP / Backbone-TP）上の複数ケース（`pp` / `tg` / `batch` / `quality` / `serve`）を連続実行し、単一の構造化 JSON を出力する。`serve` ケース（エイリアス `spec` / `concurrency`）では、同一のロード済みベースモデル上で非投機（`ar`）・MTP（`mtp`）・DFlash2（`dflash2`）・Hy4-Flash DFly2（`dfly2`）および同時接続数・文脈長スイープを再ロードなしで連続計測できる。各ケースで要求処理の状態を作り直す。Qwen の同時接続数スイープでは各測定の前後にプレフィックスキャッシュを空にし、測定後に全ランクの KV ページと要求スロットの解放を確認する。Hy4-Flash は各測定の終了時にセッションを破棄し、使用中の KV ページ数を確認する。
+1 回のモデルロードで、単一 GPU およびマルチ GPU（TP）上の複数ケース（`pp` / `tg` / `batch` / `quality` / `serve`）を連続実行し、単一の構造化 JSON を出力する。`serve` ケース（エイリアス `spec` / `concurrency`）では、同一のロード済みベースモデル上で非投機（`ar`）・MTP（`mtp`）・DFlash2（`dflash2`）・Hy4-Flash DFly2（`dfly2`）および同時接続数・文脈長スイープを再ロードなしで連続計測できる。各ケースで要求処理の状態を作り直す。Qwen の同時接続数スイープでは各測定の前後にプレフィックスキャッシュを空にし、測定後に全ランクの KV ページと要求スロットの解放を確認する。Hy4-Flash は各測定の終了時にセッションを破棄し、使用中の KV ページ数を確認する。
 
-単一 GPU では重み以降の VRAM アリーナをケースごとに巻き戻すため、KV キャッシュ形式（`bf16` / `fp8` / `rotg4:k5v4` / `rotg4:k4v4` 等）や文脈長を自由に切り替えられる。マルチ GPU（TP / EP）では 1 回のロードで共有 KV プールを構築するため、同一スイート内の全ケースで `kv_cache_dtype`・`page_tokens`・`rope_factor` を揃える。
+単一 GPU では重み以降の VRAM アリーナをケースごとに巻き戻すため、KV キャッシュ形式（`bf16` / `fp8` / `rotg4:k5v4` / `rotg4:k4v4` 等）や文脈長を自由に切り替えられる。マルチ GPU（TP）では 1 回のロードで共有 KV プールを構築するため、同一スイート内の全ケースで `kv_cache_dtype`・`page_tokens`・`rope_factor` を揃える。
 
 <!-- cli:bench-suite -->
 | option | 説明 |
@@ -276,10 +271,8 @@ byte order は同一ホスト内での比較を前提とする。
 | `--spec PATH` | JSON manifest file path (or - for stdin) |
 | `--case SPEC` | inline case as JSON object or kind:k=v,... (repeatable) |
 | `--json-out PATH` | write structured JSON report to PATH (default stdout; - for stdout) |
-| `--device LIST` | comma separated GPUs, one per TP * EP rank (default 0; e.g. --device 0,1) |
+| `--device LIST` | comma separated GPUs, one per TP rank (default 0; e.g. --device 0,1) |
 | `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
-| `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1, alias --ep) |
-| `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--arena-gib N` | VRAM arena limit in GiB or auto (default auto = free VRAM minus 1.125 GiB) |
 | `--page-tokens N` | default KV page size in tokens (default 16) |
 | `--kv-cache-dtype SPEC` | default KV cache dtype: bf16\|fp8\|rotg4[:FORMAT] (default bf16) |
@@ -356,7 +349,7 @@ DFlash2 の適応制御は既定で有効。`--dflash2-drafts` は提案数の�
 
 ### JSON マニフェスト形式
 
-トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `expert_parallel`/`ep`, `backbone_tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `kv_vram_tokens`, `kv_vram_sink_tokens`, `kv_l2_cache_mb`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_dir`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
+トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `kv_vram_tokens`, `kv_vram_sink_tokens`, `kv_l2_cache_mb`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_dir`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
 
 主なエイリアスと設定:
 - `pp`: `prompt_tokens` / `prompt_len`, `runs` / `repeats`, `tokens_file` / `token_file`, `prefill_chunk`, `ple_prefetch`, `warmup`, `kv_cache_dtype`
@@ -387,19 +380,19 @@ DFlash2 の適応制御は既定で有効。`--dflash2-drafts` は提案数の�
   --case 'serve:mode=mtp,concurrencies=1+4,prompt_tokens=2048,gen=128,mtp_drafts=2' \
   --json-out /tmp/suite_tp2.json
 
-# 4 GPU（EP=4, Backbone-TP=2）: Qwen3.8-Flash-Next AR + MTP
+# 4 GPU（TP=4）: Qwen3.8-Flash-Next AR + MTP
 ./build/shelf-bench suite --model-dir models/Qwen3.8-Flash-Next-EXL3-INT8-4bpw \
-  --expert-parallel 4 --backbone-tp 2 --device 0,1,2,3 --kv-cache-dtype rotg4:k4v4 \
+  --tensor-parallel 4 --device 0,1,2,3 --kv-cache-dtype rotg4:k4v4 \
   --case 'serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64' \
   --case 'serve:mode=mtp,concurrencies=1+4,prompt_tokens=512,gen=64,mtp_drafts=2' \
-  --json-out /tmp/suite_ep4.json
+  --json-out /tmp/suite_tp4.json
 
-# 4 GPU（TP=4, EP=1）: Hy4-Flash AR + DFly2
+# 4 GPU（TP=4）: Hy4-Flash AR + DFly2
 ./build/shelf-bench suite --model-dir models/Hy4-flash-EXL3-INT8-4bpw \
   --engram-dir models/Hy4-flash-Engram-Ngram4 \
   --dfly-dir models/Hy4-flash-DFly-EXL3-INT8-4bpw \
   --placement /tmp/hy4_tp4_c4.json \
-  --tensor-parallel 4 --expert-parallel 1 --device 0,1,2,3 \
+  --tensor-parallel 4 --device 0,1,2,3 \
   --case 'serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64' \
   --case 'serve:mode=dfly2,concurrencies=1+4,prompt_tokens=512,gen=64,dfly_drafts=4' \
   --json-out /tmp/suite_hy4.json
@@ -615,7 +608,7 @@ greedy argmax sampling。
   --tensor-parallel 4 --device 0,1,2,3 --arena-gib 31
 ./build/shelf-bench tg --model-dir models/Qwen3.8-Flash-Next-Quark-MXFP4 \
   --tokens-file /tmp/corpus.psktok --context 128 --tokens 64 \
-  --expert-parallel 4 --backbone-tp 2 --device 0,1,2,3 --arena-gib 31
+  --tensor-parallel 2 --device 0,1 --arena-gib 31
 ./build/shelf-bench gemm --check --rows 1,16,128
 ./build/shelf-bench gemm --dtype fp8 --variant auto --actual-qwen-shapes --model-dir models/Qwen3.8-27B-FP8 --out gemm.csv
 ```

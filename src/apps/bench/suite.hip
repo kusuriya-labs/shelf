@@ -266,9 +266,9 @@ double compute_median(std::vector<double> values) {
     return 0.5 * (values[mid - 1u] + values[mid]);
 }
 
-bool resolve_case_ngram_enabled(const ServeCaseOptions& sv, int tp, int ep) noexcept {
+bool resolve_case_ngram_enabled(const ServeCaseOptions& sv, int tp) noexcept {
     if (sv.ngram.has_value()) return *sv.ngram;
-    return sv.mode == ServeMode::Mtp && tp == 1 && ep == 1;
+    return sv.mode == ServeMode::Mtp && tp == 1;
 }
 
 int resolve_serve_case_prompt_len(const ServeCaseOptions& sv,
@@ -598,7 +598,6 @@ bool run_serve_case_standard(shelf::engine::ComputeSession& session,
                              const ServeCaseOptions& sv,
                              const std::vector<int>& devices,
                              int tp,
-                             int ep,
                              FILE* log_out,
                              ServeResult& result_out,
                              std::string& error) {
@@ -623,7 +622,7 @@ bool run_serve_case_standard(shelf::engine::ComputeSession& session,
     result_out.min_tok_s_per_user = sv.min_tok_s_per_user;
     result_out.mtp_drafts = sv.mtp_drafts != 0 ? sv.mtp_drafts
         : static_cast<int>(session.config().mtp_drafts);
-    result_out.ngram = resolve_case_ngram_enabled(sv, tp, ep);
+    result_out.ngram = resolve_case_ngram_enabled(sv, tp);
     result_out.dflash2_drafts = sv.dflash2_drafts;
     result_out.dflash2_adaptive = sv.dflash2_adaptive;
     result_out.spec_verify_budget = sv.spec_verify_budget;
@@ -708,7 +707,6 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     requested.rope_factor = sv.rope_factor;
     requested.max_seq_len = static_cast<uint32_t>(eff_seq);
     requested.tensor_parallel = 1u;
-    requested.expert_parallel = 1u;
     requested.pipeline_parallel = 1u;
     requested.mtp = sv.mode == ServeMode::Mtp;
     requested.mtp_drafts = static_cast<uint32_t>(sv.mtp_drafts);
@@ -728,8 +726,6 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     config.resolved_ready = true;
     config.devices = opts.devices;
     config.tp = 1u;
-    config.expert_parallel = 1u;
-    config.backbone_tp = 0u;
     config.pipeline_parallel = 1u;
     config.mtp = sv.mode == ServeMode::Mtp;
     config.mtp_dir = opts.mtp_dir;
@@ -742,7 +738,7 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     config.mtp_sink = static_cast<uint32_t>(sv.mtp_sink);
     config.spec_verify_budget = static_cast<uint32_t>(sv.spec_verify_budget);
     config.spec_budget_policy = sv.spec_budget_policy;
-    config.ngram.enabled = resolve_case_ngram_enabled(sv, 1, 1);
+    config.ngram.enabled = resolve_case_ngram_enabled(sv, 1);
     config.ngram.num_drafts = static_cast<uint32_t>(sv.ngram_drafts);
     config.ngram.min_match = static_cast<uint32_t>(sv.ngram_min_match);
     config.ngram.max_match = static_cast<uint32_t>(sv.ngram_max_match);
@@ -1010,7 +1006,7 @@ int run_single_gpu_standard_suite(const SuiteOptions& opts,
                 auto serve = ctrl_res.release();
                 std::string case_err;
                 if (!run_serve_case_standard(*session, *serve, spec.serve, opts.devices,
-                                             opts.tp, opts.ep, case_log_out,
+                                             opts.tp, case_log_out,
                                              outcome.serve, case_err)) {
                     std::fprintf(stderr, "%s\n", case_err.c_str());
                     case_rc = 1;
@@ -1159,7 +1155,7 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
                 }
                 max_batched_tokens = std::max(max_batched_tokens, case_bt);
                 if (c.serve.mode == ServeMode::Ar &&
-                    resolve_case_ngram_enabled(c.serve, opts.tp, opts.ep)) {
+                    resolve_case_ngram_enabled(c.serve, opts.tp)) {
                     const auto lanes = *std::max_element(c.serve.concurrencies.begin(),
                                                          c.serve.concurrencies.end());
                     ngram_rows = std::max(ngram_rows, shelf::runtime::standalone_ngram_max_rows(
@@ -1199,7 +1195,6 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
     requested.rope_factor = rope_factor;
     requested.max_seq_len = static_cast<uint32_t>(max_seq_len);
     requested.tensor_parallel = static_cast<uint32_t>(opts.tp);
-    requested.expert_parallel = static_cast<uint32_t>(opts.ep);
     requested.pipeline_parallel = 1u;
     requested.mtp = any_mtp;
     requested.mtp_drafts = static_cast<uint32_t>(max_mtp_drafts);
@@ -1227,8 +1222,6 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
     config.resolved_ready = true;
     config.devices = opts.devices;
     config.tp = static_cast<uint32_t>(opts.tp);
-    config.expert_parallel = static_cast<uint32_t>(opts.ep);
-    config.backbone_tp = static_cast<uint32_t>(opts.backbone_tp);
     config.pipeline_parallel = 1u;
     config.mtp = any_mtp;
     config.mtp_dir = opts.mtp_dir;
@@ -1307,8 +1300,8 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
     report.weight_arena_committed_bytes = init_usage.arena_committed_bytes;
 
     std::fprintf(stderr,
-                 "[suite] multi-GPU model loaded in %.1f ms (loads=1 tp=%d ep=%d backbone_tp=%d cases=%zu)\n",
-                 report.model_load_ms, opts.tp, opts.ep, opts.backbone_tp, opts.cases.size());
+                 "[suite] multi-GPU model loaded in %.1f ms (loads=1 tp=%d cases=%zu)\n",
+                 report.model_load_ms, opts.tp, opts.cases.size());
 
     int final_rc = 0;
     for (std::size_t i = 0; i < opts.cases.size(); ++i) {
@@ -1349,7 +1342,7 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
                 break;
             case SuiteCaseKind::Serve: {
                 shelf::runtime::OnlineNgramConfig ng{};
-                ng.enabled = resolve_case_ngram_enabled(spec.serve, opts.tp, opts.ep);
+                ng.enabled = resolve_case_ngram_enabled(spec.serve, opts.tp);
                 ng.num_drafts = static_cast<uint32_t>(spec.serve.ngram_drafts);
                 ng.min_match = static_cast<uint32_t>(spec.serve.ngram_min_match);
                 ng.max_match = static_cast<uint32_t>(spec.serve.ngram_max_match);
@@ -1394,7 +1387,7 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
                 auto serve = ctrl_res.release();
                 std::string case_err;
                 if (!run_serve_case_standard(*session, *serve, spec.serve, opts.devices,
-                                             opts.tp, opts.ep, case_log_out,
+                                             opts.tp, case_log_out,
                                              outcome.serve, case_err)) {
                     std::fprintf(stderr, "%s\n", case_err.c_str());
                     case_rc = 1;
@@ -1501,11 +1494,11 @@ int run_hy4_suite(const SuiteOptions& opts,
     }
     if (max_seq_len < 512) max_seq_len = 4096;
 
-    const int world = opts.tp * opts.ep;
+    const int world = opts.tp;
     int visible = 0;
     if (hipGetDeviceCount(&visible) != hipSuccess || visible != world) {
         error = "Hy4-Flash requires visible GPU count (" + std::to_string(visible) +
-                ") to match tp * ep (" + std::to_string(world) + ")";
+                ") to match tp (" + std::to_string(world) + ")";
         return 1;
     }
     for (int r = 0; r < world; ++r) {
@@ -1537,7 +1530,7 @@ int run_hy4_suite(const SuiteOptions& opts,
         const bool moe_cpu = moe_cpu_env != nullptr && std::strcmp(moe_cpu_env, "1") == 0;
 
         shelf::hy4::Checkpoint checkpoint(
-            opts.model_dir, engram_dir, dfly_dir, owners, opts.ep, opts.tp,
+            opts.model_dir, engram_dir, dfly_dir, owners, opts.tp,
             moe_host_experts, moe_cpu);
         const int resolved_drafts = shelf::hy4::Residency::resolve_draft_tokens(default_dfly_drafts);
         const bool resolved_adaptive = shelf::hy4::Residency::resolve_adaptive_draft(default_dfly_adaptive);
@@ -1568,8 +1561,8 @@ int run_hy4_suite(const SuiteOptions& opts,
             !gpu.arenas.empty() ? gpu.arenas[0].committed() : checkpoint.bytes[0];
 
         std::fprintf(stderr,
-                     "[suite] Hy4-Flash loaded in %.1f ms (loads=1 tp=%d ep=%d slots=%d tokens=%d dfly=%d cases=%zu)\n",
-                     report.model_load_ms, opts.tp, opts.ep, slots, static_cast<int>(max_seq_len),
+                     "[suite] Hy4-Flash loaded in %.1f ms (loads=1 tp=%d slots=%d tokens=%d dfly=%d cases=%zu)\n",
+                     report.model_load_ms, opts.tp, slots, static_cast<int>(max_seq_len),
                      static_cast<int>(checkpoint.has_draft), opts.cases.size());
 
         const int orig_ar_min = gpu.adaptive_ar_min;
@@ -1989,8 +1982,6 @@ int run_suite(int argc, char** argv) {
     report.model_dir = opts.model_dir;
     report.devices = opts.devices;
     report.tp = opts.tp;
-    report.ep = opts.ep;
-    report.backbone_tp = opts.backbone_tp;
 
     const bool json_to_stdout = opts.json_out.empty() || opts.json_out == "-";
     FILE* case_log_out = json_to_stdout ? stderr : stdout;
@@ -1998,7 +1989,7 @@ int run_suite(int argc, char** argv) {
     int rc = 0;
     if (is_hy4) {
         rc = run_hy4_suite(opts, case_log_out, report, error);
-    } else if (opts.tp == 1 && opts.ep == 1) {
+    } else if (opts.tp == 1) {
         rc = run_single_gpu_standard_suite(opts, case_log_out, report, error);
     } else {
         rc = run_multi_gpu_standard_suite(opts, case_log_out, report, error);

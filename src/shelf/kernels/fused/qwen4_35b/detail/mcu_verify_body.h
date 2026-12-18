@@ -1128,7 +1128,7 @@ __device__ __forceinline__ uint32_t vector_live_u32(uint32_t v) {
     return v;
 }
 
-template <KVCacheDType kKvDType, uint32_t kTpSize, bool kEp2 = false,
+template <KVCacheDType kKvDType, uint32_t kTpSize,
           bool kBatchDecode = false, bool kSingleDecode = false,
           bool kAllowM5 = false>
 __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
@@ -1139,7 +1139,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
     constexpr uint32_t kGdnKeyHeads = kIsTp2 ? 8u : kQwen4_35bGdnKeyHeads;
     constexpr uint32_t kQsaQHeads = kIsTp2 ? 8u : kQwen4_35bQHeads;
     constexpr uint32_t kQsaKvHeads = kIsTp2 ? 1u : 2u;
-    constexpr uint32_t kMoeInter = (kIsTp2 && !kEp2) ? 256u : kQwen4_35bMoeInter;
+    constexpr uint32_t kMoeInter = kIsTp2 ? 256u : kQwen4_35bMoeInter;
     constexpr uint32_t kMoeNb = kMoeInter >> 7u;
     constexpr uint32_t kP1TaskShift = (kMoeNb == 2u) ? 2u : 3u;
     constexpr uint32_t kP2ChunkShift = (kMoeNb == 2u) ? 1u : 2u;
@@ -1765,8 +1765,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         }
                         uint32_t tid_r = p_tid;
                         asm volatile("" : "+v"(tid_r));
-                        group_verify_routes<kEp2>(*args.verify_ctrl, s.u.routes, m_p,
-                                                  args.expert_begin, args.local_experts, tid_r);
+                        group_verify_routes(*args.verify_ctrl, s.u.routes, m_p, tid_r);
                         if (p_tid == 0u) {
                             __scoped_atomic_store_n(&args.ctrl->queue_p1, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                             __scoped_atomic_store_n(&args.ctrl->queue_p2, active_grid(), __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
@@ -1822,13 +1821,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                             if (pw.format != kEncBf16) {
                                 const uint32_t raw_eid =
                                     static_cast<uint32_t>(args.verify_ctrl->sel_expert[m][k_i]);
-                                if constexpr (kEp2) {
-                                    if (raw_eid < args.expert_begin ||
-                                        raw_eid >= args.expert_begin + args.local_experts) {
-                                        continue;
-                                    }
-                                }
-                                const uint32_t exp_id = kEp2 ? (raw_eid - args.expert_begin) : raw_eid;
+                                const uint32_t exp_id = raw_eid;
                                 const uint16_t* suh = reinterpret_cast<const uint16_t*>(
                                     static_cast<const uint8_t*>(pw.payload.exl3.suh) +
                                     static_cast<uint64_t>(exp_id) * pw.payload.exl3.suh_batch_stride_bytes);
@@ -1869,13 +1862,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                             const uint32_t k_i = pair_slot & 7u;
                             const uint32_t raw_eid =
                                 static_cast<uint32_t>(args.verify_ctrl->sel_expert[m][k_i]);
-                            if constexpr (kEp2) {
-                                if (raw_eid < args.expert_begin ||
-                                    raw_eid >= args.expert_begin + args.local_experts) {
-                                    continue;
-                                }
-                            }
-                            const uint32_t exp_id = kEp2 ? (raw_eid - args.expert_begin) : raw_eid;
+                            const uint32_t exp_id = raw_eid;
                             const auto& dw = args.weights[ld.w_down_experts];
                             const uint16_t* suh = reinterpret_cast<const uint16_t*>(
                                 static_cast<const uint8_t*>(dw.payload.exl3.suh) +
@@ -1913,14 +1900,6 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                             float acc = 0.0f;
 #pragma unroll
                             for (uint32_t j = 0u; j < kTopK; ++j) {
-                                if constexpr (kEp2) {
-                                    const uint32_t raw_eid =
-                                        static_cast<uint32_t>(args.verify_ctrl->sel_expert[m][j]);
-                                    if (raw_eid < args.expert_begin ||
-                                        raw_eid >= args.expert_begin + args.local_experts) {
-                                        continue;
-                                    }
-                                }
                                 acc = __fmaf_rn(args.verify_ctrl->sel_weight[m][j],
                                                 bf16_ptr(ro_m + j * kH + f), acc);
                             }
@@ -2714,7 +2693,7 @@ __device__ __forceinline__ void mcu_qwen4_35b_coop_dispatch(const Qwen4_35bMegak
         counter = ::shelf::runtime::gpu_mcu::mcu_chain_valid(record) ? record->ctr : nullptr;
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    qwen4_35b_verify_megakernel_body<DType, 1u, false, kBatchDecode, kSingleDecode, kAllowM5>(in_args);
+    qwen4_35b_verify_megakernel_body<DType, 1u, kBatchDecode, kSingleDecode, kAllowM5>(in_args);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (vector_live_u32(threadIdx.x) == 0u && counter != nullptr) {

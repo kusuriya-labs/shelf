@@ -193,7 +193,7 @@ void check_hy4_prefill_capacity(Residency &gpu, int rows) {
         else if (reference != values)
             throw std::runtime_error("全 expert の配置先によって prefill 出力が変化しました");
     }
-    printf("ep=%d rows=%d choices=%d concentrated=pass\n", gpu.ranks, rows, rows * 16);
+    printf("ranks=%d rows=%d choices=%d concentrated=pass\n", gpu.ranks, rows, rows * 16);
 }
 
 void benchmark_hy4_prefill(Residency &gpu, int rows) {
@@ -214,13 +214,6 @@ void benchmark_hy4_prefill(Residency &gpu, int rows) {
         std::sort(times.begin(), times.end());
         printf("%s rows=%d ms=%.5f ", routed ? "moe" : "fixed_ffn", rows, times[2]);
         print_hash(op, output);
-        if (routed) {
-            gpu.collect_route_counts(0);
-            for (int r = 1; r < gpu.ranks; ++r)
-                printf("peer=%d send_bytes=%llu return_bytes=%llu\n", r,
-                       static_cast<unsigned long long>(gpu.transfer_bytes[0][r] / 7),
-                       static_cast<unsigned long long>(gpu.transfer_bytes[r][0] / 7));
-        }
     }
 }
 

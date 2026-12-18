@@ -136,9 +136,9 @@ int main() {
         check(r0.ok() && r1.ok(), "both ranks of a 2-way TP split have a plan");
         const auto& a = r0.value();
         const auto& b = r1.value();
-        check(a.experts == 256u && a.expert_begin == 0u && a.global_experts == 256u,
+        check(a.experts == 256u,
               "rank 0 keeps every expert");
-        check(b.experts == 256u && b.expert_begin == 0u && b.global_experts == 256u,
+        check(b.experts == 256u,
               "rank 1 keeps every expert");
         check(a.tp_size == 2u && a.tp_rank == 0u && b.tp_rank == 1u,
               "the plan carries the split it was built for");
@@ -165,7 +165,7 @@ int main() {
               "rank 1's last source is the last expert of the config");
         bool in_range = true;
         for (const auto& src : b.sources) {
-            if (src.expert < b.expert_begin || src.expert >= b.expert_begin + b.experts)
+            if (src.expert >= b.experts)
                 in_range = false;
         }
         check(in_range, "every source is inside the plan's expert range");
@@ -182,24 +182,16 @@ int main() {
         check(source_tiles_ok, "sources read only the rank's matrix tile");
 
         auto whole = build_moe_expert_group_plan(cfg, 3);
-        check(whole.ok() && whole.value().expert_begin == 0u &&
-                  whole.value().experts == whole.value().global_experts &&
+        check(whole.ok() && whole.value().experts == 256u &&
                   whole.value().tp_size == 1u,
               "without a split the plan owns every expert");
 
-        auto ep0 = build_moe_expert_group_plan(cfg, 0, 2u, 0u, 2u, 0u);
-        auto ep1 = build_moe_expert_group_plan(cfg, 0, 2u, 1u, 2u, 1u);
-        check(ep0.ok() && ep1.ok() &&
-                  ep0.value().experts == 128u && ep0.value().expert_begin == 0u &&
-                  ep1.value().experts == 128u && ep1.value().expert_begin == 128u,
-              "EP splits the expert IDs before TP splits each local expert");
         Qwen35MoeTextConfig odd = moe_config();
         odd.ffn.num_experts = 253;
-        check(!build_moe_expert_group_plan(odd, 0, 2u, 0u, 1u, 0u).ok(),
-              "an expert count that does not divide by ep_size has no split plan");
+        check(build_moe_expert_group_plan(odd, 0, 2u, 0u).ok(), "TP keeps all expert IDs");
         odd = moe_config();
         odd.ffn.moe_intermediate_size = 500;
-        check(!build_moe_expert_group_plan(odd, 0, 1u, 0u, 2u, 0u).ok(),
+        check(!build_moe_expert_group_plan(odd, 0, 2u, 0u).ok(),
               "an intermediate width that does not divide by tp_size has no split plan");
         check(!build_moe_expert_group_plan(cfg, 0, 0, 0).ok(), "tp_size 0 is rejected");
         check(!build_moe_expert_group_plan(cfg, 0, 2, 2).ok(), "tp_rank >= tp_size is rejected");

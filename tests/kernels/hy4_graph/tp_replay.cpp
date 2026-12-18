@@ -106,7 +106,7 @@ void check_tp_replay(Residency &gpu) {
     if (gpu.target_replays - before_target != 7 || gpu.draft_replays - before_draft != 7)
         throw std::runtime_error("TP Graph の replay 回数が不正です");
     check_tp_capture_failure(gpu);
-    printf("ep=%d tp=%d graph_parity=pass target=7/7 draft=7/7 capture_fallback=pass\n", gpu.ep_size, gpu.tp_size);
+    printf("tp=%d graph_parity=pass target=7/7 draft=7/7 capture_fallback=pass\n", gpu.tp_size);
 }
 
 std::vector<float> tp_prefill_logits(Residency &gpu, const std::vector<int> &prompt, int chunk, int *head_arg) {
@@ -153,7 +153,7 @@ int argmax_of(const std::vector<float> &logits) {
 }
 
 void check_prefill_workspace(Checkpoint &model) {
-    setenv("SHELF_HY4_EP_TRANSPORT", "push", 1);
+    setenv("SHELF_HY4_TP_TRANSPORT", "push", 1);
     setenv("SHELF_HY4_GRAPH", "1", 1);
     model.has_draft = true;
     Residency gpu(model, max_prefill_chunk + 1);
@@ -179,7 +179,7 @@ void check_prefill_workspace(Checkpoint &model) {
                 throw std::runtime_error("rank 1 の作業域エラーを呼び出し元で捕捉できません");
         }
         arena.size = size;
-        printf("ep=%d tp=%d worker_exception=pass\n", gpu.ep_size, gpu.tp_size);
+        printf("tp=%d worker_exception=pass\n", gpu.tp_size);
     }
     std::vector<int> prompt(max_prefill_chunk);
     for (size_t i = 0; i < prompt.size(); ++i)
@@ -189,8 +189,8 @@ void check_prefill_workspace(Checkpoint &model) {
     auto actual = generate(gpu, prompt, 1, max_prefill_chunk, 0, 0, {});
     if (actual.size() != 1 || actual != expected)
         throw std::runtime_error("最大チャンクの生成 ID が分割時と一致しません");
-    printf("ep=%d tp=%d chunk=%d/%d argmax=%d workspace_peak=%zu workspace_limit=%zu\n",
-           gpu.ep_size, gpu.tp_size, split, max_prefill_chunk, actual.front(),
+    printf("tp=%d chunk=%d/%d argmax=%d workspace_peak=%zu workspace_limit=%zu\n",
+           gpu.tp_size, split, max_prefill_chunk, actual.front(),
            gpu.workspace[0].peak, gpu.workspace[0].size);
     fflush(stdout);
     gpu.shutdown();

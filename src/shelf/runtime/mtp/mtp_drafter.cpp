@@ -370,9 +370,6 @@ struct MultiRankDraftGuard {
             if (executors[r]->tp_barrier != nullptr) {
                 executors[r]->tp_barrier->abort(reason);
             }
-            if (executors[r]->ep_barrier != nullptr) {
-                executors[r]->ep_barrier->abort(reason);
-            }
         }
     }
 
@@ -1549,8 +1546,7 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
     const bool all_ones = draft_window_mask_is_all_ones(drafter, prefix, rows);
     const bool barriers_ready =
         draft_executor(drafter).tp_schedules.empty() ||
-        draft_executor(drafter).tp_barrier != nullptr ||
-        draft_executor(drafter).ep_barrier != nullptr;
+        draft_executor(drafter).tp_barrier != nullptr;
     if (!all_ones || !barriers_ready) {
         Status mask = fill_draft_window_mask(drafter, prefix, rows, stream, 0u, !barriers_ready);
         if (!mask.ok()) return mask;
@@ -2090,7 +2086,7 @@ Result<Executor> create_draft_executor(
             logits_id.id < pg.value_specs.size()) {
             auto& logits_node = pg.nodes[logits_node_idx];
             const auto& linear = std::get<LinearNode>(logits_node.node);
-            if ((logits_node.ep_combine != 0u || logits_node.tp_combine != 0u) &&
+            if (logits_node.tp_combine != 0u &&
                 logits_node.tp_combine_local_cols != 0u &&
                 linear.out_dtype == ValueDType::F32 &&
                 linear.weight_index < model_input.lowered.weights.size()) {
@@ -2117,7 +2113,6 @@ Result<Executor> create_draft_executor(
                     sharded_svh = lm_slot.payload.exl3.svh;
                     sharded_hidden = lm_slot.cols;
 
-                    logits_node.ep_combine = 0u;
                     logits_node.tp_combine = 0u;
                     logits_node.tp_combine_local_cols = 0u;
                     lm_slot.output_col_offset = 0u;
@@ -3825,8 +3820,7 @@ Result<MtpDraftResult> mtp_draft(
     } else if (!coupled_draft && mtp_multi_rank_async_enabled() &&
                !drafter.peers.empty() && !draft_executor(drafter).cpu_moe &&
                (draft_executor(drafter).tp_schedules.empty() ||
-                draft_executor(drafter).tp_barrier != nullptr ||
-                draft_executor(drafter).ep_barrier != nullptr) &&
+                draft_executor(drafter).tp_barrier != nullptr) &&
                drafter.rank_workers != nullptr &&
                drafter.draft_step_tokens_device != nullptr &&
                drafter.proposals_pinned != nullptr &&
@@ -5521,8 +5515,7 @@ Status mtp_draft_batch(
         !all_precomputed && !any_precomputed && uniform_drafts &&
         !any_boundary_due && !executor.cpu_moe &&
         (executor.tp_schedules.empty() ||
-         executor.tp_barrier != nullptr ||
-         executor.ep_barrier != nullptr) &&
+         executor.tp_barrier != nullptr) &&
         !context.peer_shared_drafts.empty() &&
         context.rank_workers != nullptr &&
         context.shared_draft->proposals_pinned != nullptr &&

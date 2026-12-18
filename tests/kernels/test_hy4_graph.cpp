@@ -35,7 +35,7 @@ int main(int argc, char **argv) {
         bool micro = argc == 3 && std::string_view(argv[2]) == "microbench";
         bool moe = argc == 3 && std::string_view(argv[2]) == "moebench";
         if (argc == 3 && std::string_view(argv[2]) == "persistent") {
-            Checkpoint model(argv[1], resolve_engram(argv[1]), {}, Owners{}, 1, 1);
+            Checkpoint model(argv[1], resolve_engram(argv[1]), {}, Owners{}, 1);
             check_hy4_persistent(model);
             return 0;
         }
@@ -45,15 +45,14 @@ int main(int argc, char **argv) {
         bool ctx_b = (argc == 6 || argc == 7) && std::string_view(argv[3]) == "ctxbench";
         if (argc == 7 && std::string_view(argv[2]) == "prefillbench") {
             int length = std::stoi(argv[3]), chunk = std::stoi(argv[4]), ranks = std::stoi(argv[5]);
-            if (length < 1 || length > 131072 || chunk < 1 || chunk > max_prefill_chunk || ranks < 1 || ranks > 4)
+            if (length < 1 || length > 131072 || chunk < 1 || chunk > max_prefill_chunk || ranks != 1)
                 throw std::invalid_argument("prefill 計測の引数が範囲外です");
-            Checkpoint model(argv[1], resolve_engram(argv[1]), {}, Owners{}, 1, 1);
+            Checkpoint model(argv[1], resolve_engram(argv[1]), {}, Owners{}, 1);
             share_expert_weights(model);
             Residency gpu(model, length + 1);
             auto status = gpu.reserve();
             if (!status.ok()) throw std::runtime_error(status.message());
             gpu.upload();
-            logical_ranks(gpu, ranks);
             if (std::string_view(argv[6]) == "index") {
                 benchmark_hy4_index(gpu);
             } else if (std::string_view(argv[6]) == "capacity") {
@@ -70,7 +69,7 @@ int main(int argc, char **argv) {
         }
         if (micro || moe || bits3 || router_b || steps || ctx_b) {
             Path draft = (steps || ctx_b) && std::string_view(argv[2]) != "-" ? Path(argv[2]) : Path{};
-            Checkpoint model(argv[1], resolve_engram(argv[1]), draft, Owners{}, 1, 1);
+            Checkpoint model(argv[1], resolve_engram(argv[1]), draft, Owners{}, 1);
             share_expert_weights(model, bits3 || moe || steps || ctx_b);
             int slots = (steps || ctx_b) ? std::stoi(argv[4]) : 1;
             int ctx = ctx_b ? std::stoi(argv[5]) : 128;
@@ -80,14 +79,8 @@ int main(int argc, char **argv) {
             if (!status.ok()) throw std::runtime_error(status.message());
             gpu.upload();
             if (ctx_b) {
-                int ranks = argc == 7 ? std::stoi(argv[6]) : 1;
-                if (ranks < 1 || ranks > 4) throw std::invalid_argument("論理 EP は 1〜4 です");
-                logical_ranks(gpu, ranks);
                 benchmark_hy4_ctx(gpu, ctx);
             } else if (steps) {
-                int ranks = argc == 6 ? std::stoi(argv[5]) : 3;
-                if (ranks < 1 || ranks > 4) throw std::invalid_argument("論理 EP は 1〜4 です");
-                logical_ranks(gpu, ranks);
                 benchmark_hy4_steps(gpu);
             } else if (bits3) {
                 benchmark_hy4_bits3(gpu);
@@ -106,8 +99,7 @@ int main(int argc, char **argv) {
             int tp = std::stoi(argv[4]);
             if (tp != 2 && tp != 4)
                 throw std::invalid_argument("physical-tp は 2 または 4 を指定してください");
-            int ep = 4 / tp;
-            Checkpoint model(argv[1], resolve_engram(argv[1]), argv[2], make_tp_owners(tp == 4 ? 4 : ep), ep, tp);
+            Checkpoint model(argv[1], resolve_engram(argv[1]), argv[2], make_tp_owners(tp == 4 ? 4 : 1), tp);
             Residency gpu(model, 2080);
             auto st = gpu.reserve();
             if (!st.ok()) throw std::runtime_error(st.message());
@@ -127,8 +119,7 @@ int main(int argc, char **argv) {
                 auto placement = read_owners(argv[4]);
                 compare_transports(argv[1], argv[2], count, &placement);
             } else {
-                for (int ranks : {3, 4})
-                    compare_transports(argv[1], argv[2], ranks);
+                compare_tp(argv[1], resolve_engram(argv[1]), argv[2]);
             }
             return 0;
         }
@@ -144,9 +135,9 @@ int main(int argc, char **argv) {
         if (argc != 3 && (argc != 4 || std::string_view(argv[3]) != "batch"))
             return 2;
         if (argc == 4) {
-            for (int ranks : {1, 2, 3, 4}) compare_batches(argv[1], argv[2], ranks);
+            compare_batches(argv[1], argv[2], 1);
         } else {
-            for (int ranks : {1, 3, 4}) compare(argv[1], argv[2], ranks);
+            compare(argv[1], argv[2], 1);
             compare_ragged(argv[1], argv[2]);
             compare_draft_counts(argv[1], argv[2]);
             compare_lm_head_tp(argv[1], argv[2]);

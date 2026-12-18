@@ -264,7 +264,7 @@ bool checkpoint_has_embedded_mtp(const std::string& model_dir, ModelClass family
         if (experts == text.end() || !experts->is_number_unsigned()) return false;
         const auto count = experts->get<std::uint64_t>();
         if (count == 0u || count > names.size() / 3u) return false;
-        const auto required = qwen4::mtp_names(0u, static_cast<std::uint32_t>(count));
+        const auto required = qwen4::mtp_names(static_cast<std::uint32_t>(count));
         return std::all_of(required.begin(), required.end(), present);
     }
     auto required = qwen_hybrid::hf_layer_body_names("mtp.layers.0.", false);
@@ -341,7 +341,7 @@ Status unsupported_auto_device_count(std::uint32_t device_count) {
     const std::string msg =
         "automatic multi-GPU selection requires 2 or 4 GPUs (got " +
         std::to_string(device_count) +
-        "); pass 1, 2, or 4 --device entries or specify --tensor-parallel / --expert-parallel / --pipeline-parallel explicitly";
+        "); pass 1, 2, or 4 --device entries or specify --tensor-parallel / --pipeline-parallel explicitly";
     return Status::invalid_argument(msg.c_str(), __FILE__, __LINE__);
 }
 
@@ -497,7 +497,6 @@ ModelCapabilities make_qwen35_dense_capabilities(bool tie_word_embeddings) {
     caps.display_name = "dense";
     caps.parallel.supports_tp = true;
     caps.parallel.supports_pp = true;
-    caps.parallel.supports_ep = false;
     caps.parallel.preferred_tp_combine = runtime::TpCombineBackend::StreamSignal;
     caps.spec.supports_dflash2 = true;
     caps.spec.dflash2_requires_host_token_ids = false;
@@ -520,7 +519,6 @@ ModelCapabilities make_qwen35_moe_capabilities(bool tie_word_embeddings) {
     caps.display_name = "moe";
     caps.parallel.supports_tp = true;
     caps.parallel.supports_pp = true;
-    caps.parallel.supports_ep = true;
     caps.parallel.preferred_tp_combine = runtime::TpCombineBackend::Event;
     caps.spec.supports_dflash2 = true;
     caps.spec.dflash2_requires_host_token_ids = false;
@@ -544,7 +542,6 @@ ModelCapabilities make_qwen4_capabilities(const shelf::qwen4::Qwen4TextConfig& t
     caps.display_name = "moe";
     caps.parallel.supports_tp = true;
     caps.parallel.supports_pp = !is_qwen4_moe_fp8;
-    caps.parallel.supports_ep = true;
     caps.parallel.pipeline_hidden_width =
         static_cast<std::uint32_t>(tc.hc_count * tc.hidden_size);
     caps.parallel.preferred_tp_combine = is_qwen4_moe_fp8
@@ -575,7 +572,6 @@ ModelCapabilities make_plamo3_capabilities() {
     caps.display_name = "plamo3";
     caps.parallel.supports_tp = false;
     caps.parallel.supports_pp = false;
-    caps.parallel.supports_ep = false;
     caps.spec.supports_dflash2 = false;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
@@ -596,7 +592,6 @@ ModelCapabilities make_hunyuan_dense_capabilities(const shelf::hunyuan_dense::Co
     caps.display_name = "hunyuan_v1_dense";
     caps.parallel.supports_tp = false;
     caps.parallel.supports_pp = false;
-    caps.parallel.supports_ep = false;
     caps.spec.supports_dflash2 = false;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
@@ -848,7 +843,7 @@ public:
             config.tp->global_num_experts == 0u) {
             return Status::unsupported(
                 "a model with grouped experts needs a tensor parallel context that states its "
-                "expert range: the expert planes are not part of the matrix partition contract",
+                "expert count",
                 __FILE__, __LINE__);
         }
         runtime::ExecutorConfig resolved = config;
@@ -1700,7 +1695,7 @@ Result<runtime::PipelineStageModelBuilder> hunyuan_select_pp(const std::string&)
 
 Result<AutoParallelConfig> hunyuan_resolve_auto_parallel(const std::string&, std::uint32_t) {
     return Status::unsupported(
-        "hunyuan_v1_dense does not support multi-GPU TP/EP; use a single --device",
+        "hunyuan_v1_dense does not support multi-GPU TP; use a single --device",
         __FILE__, __LINE__);
 }
 
@@ -1779,7 +1774,7 @@ Result<runtime::PipelineStageModelBuilder> plamo3_select_pp(const std::string&) 
 
 Result<AutoParallelConfig> plamo3_resolve_auto_parallel(const std::string&, std::uint32_t) {
     return Status::unsupported(
-        "plamo3 does not support multi-GPU TP/EP; use a single --device",
+        "plamo3 does not support multi-GPU TP; use a single --device",
         __FILE__, __LINE__);
 }
 
@@ -1853,8 +1848,6 @@ Result<std::unique_ptr<IModelInstance>> qwen4_load(
 Status qwen4_select_tp(const std::string& model_dir, runtime::TpCoordinatorConfig& config) {
     auto cls = classify_model_dir(model_dir);
     if (!cls.ok()) return cls.status();
-    if (config.backbone_tp_size != 0u && cls.value().checkpoint != CheckpointContract::Qwen4Exp)
-        return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
     if (cls.value().checkpoint == CheckpointContract::Qwen4Moe) {
         config.combine_backend = runtime::TpCombineBackend::Event;
         config.build_rank_model = &shelf::qwen4::moe::build_qwen4moe_tp_rank_model;
@@ -1900,25 +1893,18 @@ Result<AutoParallelConfig> qwen4_resolve_auto_parallel(const std::string& model_
     }
     if (!hybrid_heads_divisible(tc, 1u, false))
         return Status::unsupported("Qwen4 requires attention and GDN heads", __FILE__, __LINE__);
-    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, !is_moe_fp8);
+    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, true);
     const auto inter = static_cast<std::uint32_t>(tc.ffn.moe_intermediate_size);
-    const bool auto_mod4 = is_exl3 && device_count == 4u &&
+    const bool auto_mod4 = is_exl3 &&
         quantization::exl3::exl3_mod4_needed(inter, device_count);
-    const bool tp_ffn_ok = tc.ffn.num_experts > 0u && tc.ffn.num_experts % device_count == 0u &&
+    const bool tp_ffn_ok = tc.ffn.num_experts > 0u &&
         inter > 0u && (auto_mod4 || inter % (device_count * (is_mxfp4 ? 64u : 128u)) == 0u);
     if (tp_heads_ok && tp_ffn_ok) {
-        return AutoParallelConfig{device_count, 1u, 0u};
-    }
-    if (tc.ffn.num_experts > 0u && (tc.ffn.num_experts % device_count) == 0u) {
-        AutoParallelConfig out{1u, device_count, 0u};
-        if (!is_moe_fp8 && hybrid_heads_divisible(tc, 2u, false)) {
-            out.backbone_tp = 2u;
-        }
-        return out;
+        return AutoParallelConfig{device_count};
     }
     return Status::unsupported(
-        "qwen4 geometry is not compatible with automatic TP/EP for this device count; "
-        "specify --tensor-parallel / --expert-parallel / --pipeline-parallel explicitly",
+        "qwen4 geometry is not compatible with automatic TP for this device count; "
+        "specify --tensor-parallel / --pipeline-parallel explicitly",
         __FILE__, __LINE__);
 }
 
@@ -1969,9 +1955,6 @@ Result<std::unique_ptr<IModelInstance>> qwen35_moe_load(
 }
 
 Status qwen35_moe_select_tp(const std::string&, runtime::TpCoordinatorConfig& config) {
-    if (config.backbone_tp_size != 0u) {
-        return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
-    }
     config.combine_backend = runtime::TpCombineBackend::Event;
     config.build_rank_model = &shelf::qwen35::moe::build_tp_rank_model;
     return Status::make_ok();
@@ -2003,17 +1986,14 @@ Result<AutoParallelConfig> qwen35_moe_resolve_auto_parallel(const std::string& m
     const std::size_t moe_inter = tc.ffn.moe_intermediate_size;
     const std::size_t shared_inter = tc.ffn.shared_expert_intermediate_size;
     const bool tp_ffn_ok = encoding.value() == ParallelEncoding::Mxfp4 &&
-        tc.ffn.num_experts % device_count == 0u && moe_inter > 0u && shared_inter > 0u &&
+        tc.ffn.num_experts > 0u && moe_inter > 0u && shared_inter > 0u &&
         moe_inter % (device_count * 128u) == 0u && shared_inter % (device_count * 64u) == 0u;
     if (tp_heads_ok && tp_ffn_ok) {
-        return AutoParallelConfig{device_count, 1u, 0u};
-    }
-    if (tc.ffn.num_experts > 0u && (tc.ffn.num_experts % device_count) == 0u) {
-        return AutoParallelConfig{1u, device_count, 0u};
+        return AutoParallelConfig{device_count};
     }
     return Status::unsupported(
-        "qwen35_moe geometry is not compatible with automatic TP/EP for this device count; "
-        "specify --tensor-parallel / --expert-parallel / --pipeline-parallel explicitly",
+        "qwen35_moe geometry is not compatible with automatic TP for this device count; "
+        "specify --tensor-parallel / --pipeline-parallel explicitly",
         __FILE__, __LINE__);
 }
 
@@ -2072,9 +2052,6 @@ Result<std::unique_ptr<IModelInstance>> qwen35_dense_load(
 }
 
 Status qwen35_dense_select_tp(const std::string&, runtime::TpCoordinatorConfig& config) {
-    if (config.backbone_tp_size != 0u) {
-        return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
-    }
     config.combine_backend = runtime::TpCombineBackend::StreamSignal;
     config.build_rank_model = &shelf::qwen35::build_tp_rank_model;
     return Status::make_ok();
@@ -2101,7 +2078,7 @@ Result<AutoParallelConfig> qwen35_dense_resolve_auto_parallel(const std::string&
     const std::size_t divisor = device_count * (block_aligned ? 128u :
         encoding.value() == ParallelEncoding::Mxfp4 ? 64u : 1u);
     if (tp_heads_ok && inter > 0u && (inter % divisor) == 0u) {
-        return AutoParallelConfig{device_count, 1u, 0u};
+        return AutoParallelConfig{device_count};
     }
     return Status::unsupported(
         "qwen35_dense geometry is not compatible with automatic TP for this device count; "
@@ -2192,21 +2169,6 @@ Result<const ModelDescriptor*> find_model_descriptor(const std::string& model_di
     return Status::unsupported("unsupported model architecture", __FILE__, __LINE__);
 }
 
-Status validate_backbone_tp(const std::string& model_dir, std::uint32_t degree) {
-    if (degree == 0u) return Status::make_ok();
-    if (degree > 2u)
-        return Status::invalid_argument("--backbone-tp must be 0, 1 or 2", __FILE__, __LINE__);
-    const auto descriptor = find_model_descriptor(model_dir);
-    if (!descriptor.ok() && descriptor.status().code() != Status::Code::unsupported)
-        return descriptor.status();
-    if (descriptor.ok() && descriptor.value() == &kQwen4Descriptor) {
-        const auto cls = classify_model_dir(model_dir);
-        if (!cls.ok()) return cls.status();
-        if (cls.value().checkpoint == CheckpointContract::Qwen4Exp) return Status::make_ok();
-    }
-    return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
-}
-
 Result<ModelProbeResult> probe_model(const std::string& model_dir, bool inspect_mtp) {
     auto doc = read_config_json(model_dir);
     if (!doc.ok()) return doc.status();
@@ -2278,10 +2240,6 @@ Status validate_session_config(const ModelCapabilities& caps,
     }
     if (request.pipeline_parallel > 1u && !caps.parallel.supports_pp) {
         const std::string msg = caps.display_name + ": pipeline parallel is not supported";
-        return Status::unsupported(msg.c_str(), __FILE__, __LINE__);
-    }
-    if (request.expert_parallel > 1u && !caps.parallel.supports_ep) {
-        const std::string msg = caps.display_name + ": expert parallel is not supported";
         return Status::unsupported(msg.c_str(), __FILE__, __LINE__);
     }
     if (request.mtp && !caps.spec.supports_embedded_drafter) {

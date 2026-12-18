@@ -85,12 +85,6 @@ struct TpRankRuntimeConfig {
     MtpBatchReserveFn mtp_reserve;
     std::uint32_t tp_size = 1;
     std::uint32_t tp_rank = 0;
-    std::uint32_t ep_size = 1;
-    std::uint32_t ep_rank = 0;
-    std::uint32_t backbone_tp_size = 0;
-    std::uint32_t backbone_tp_rank = 0;
-    bool ep_enabled = false;
-    ExpertPartitionMode expert_partition = ExpertPartitionMode::Replicated;
     int device_id = 0;
     std::uint32_t max_batch_rows = 0;
     std::uint32_t max_scheduled_requests = 0;
@@ -211,12 +205,8 @@ struct TpCoordinatorConfig {
     TpRankModelPrefetch prefetch_rank_model = nullptr;
     TpRankModelRelease release_rank_model = nullptr;
     std::vector<int> devices;
-    // The mesh inside one pipeline stage: expert_parallel groups of tensor_parallel ranks.
-    // tensor_parallel == 0 uses the whole device list as one TP group (EP=1).
     std::uint32_t pipeline_rank = 0;
     std::uint32_t tensor_parallel = 0;
-    std::uint32_t expert_parallel = 1;
-    std::uint32_t backbone_tp_size = 0;
     std::uint32_t max_batch_rows = 0;
     std::uint32_t max_scheduled_requests = 0;
     std::uint32_t max_scheduled_output_rows = 0;
@@ -340,12 +330,6 @@ private:
 
     std::optional<ParallelTopology> topology_;
     std::vector<ReduceGroup> tp_groups_;
-    // One EP group per TP lane: a TP rank keeps its lane and only its EP coordinate
-    // varies. Every rank reaches an EP barrier exactly once per collective.
-    std::vector<ReduceGroup> ep_groups_;
-    bool explicit_ep_ = false;
-    bool axes_overlap_ = false;
-    std::uint32_t backbone_tp_size_ = 0;
     std::vector<std::unique_ptr<Worker>> workers_;
     std::vector<MirrorRankPools> mirror_ranks_;
     SequenceMirrorMap mirrors_;

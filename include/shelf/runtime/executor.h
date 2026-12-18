@@ -570,8 +570,6 @@ struct Executor {
     std::vector<::shelf::execution::TpSegmentGraphCache> tp_segment_graphs;
     ::shelf::runtime::TpBarrierHook* tp_barrier = nullptr;
     int tp_rank = 0;
-    ::shelf::runtime::TpBarrierHook* ep_barrier = nullptr;
-    int ep_rank = 0;
     gpu::Tensor execution_status;
     gpu::Tensor execution_workspace;
     std::vector<::shelf::runtime::WeightSlot> host_weight_slots;

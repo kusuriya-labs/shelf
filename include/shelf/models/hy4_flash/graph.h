@@ -12,14 +12,13 @@ struct Residency;
 inline constexpr size_t graph_headroom = 256ull << 20;
 inline constexpr size_t max_graph_barriers = 1024;
 
-inline bool graph_topology(int ep, int tp, bool push, bool room, const std::array<std::array<bool, 4>, 4> &peer) {
-    const int ranks = ep * tp;
-    if (ep < 1 || tp < 1 || ranks < 1 || ranks > 4 || !push || !room)
+inline bool graph_topology(int tp, bool push, bool room, const std::array<std::array<bool, 4>, 4> &peer) {
+    if (!push || !room)
         return false;
-    if (tp != 1 && tp != 2 && !(tp == 4 && ep == 1))
+    if (tp != 1 && tp != 2 && tp != 4)
         return false;
-    for (int src = 0; src < ranks; ++src)
-        for (int dst = 0; dst < ranks; ++dst)
+    for (int src = 0; src < tp; ++src)
+        for (int dst = 0; dst < tp; ++dst)
             if (src != dst && !peer[src][dst])
                 return false;
     return true;
@@ -51,10 +50,7 @@ struct GraphKey {
 };
 
 struct GraphLayer {
-    hipGraphExec_t scatter{}, local{};
-    std::array<hipGraphExec_t, 4> expert{};
-    std::array<hipEvent_t, 2> scatter_done{}, local_done{};
-    std::array<std::array<hipEvent_t, 4>, 2> expert_done{};
+    hipGraphExec_t scatter{}, expert{};
 };
 
 struct GraphHeadStep {
@@ -73,7 +69,6 @@ struct RankEvent {
 struct TpGraphStep {
     std::array<hipGraphExec_t, 4> exec{};
     std::array<std::array<RankEvent, 4>, 2> done{};
-    uint8_t group_mode = 0;
 };
 
 struct GraphPlan {
@@ -87,7 +82,6 @@ struct GraphPlan {
     size_t cursor{};
     std::vector<TpGraphStep> tp_steps{};
     std::array<std::vector<hipGraphExec_t>, 4> tp_captured{};
-    std::array<std::vector<uint8_t>, 4> tp_modes{};
     std::array<std::array<RankEvent, 4>, 2> tp_rank_done{};
     std::array<float *, 4> tp_logits{};
     std::array<int *, 4> tp_tokens{};
@@ -98,7 +92,7 @@ struct GraphPlan {
     std::array<uint32_t *, 4> sync_dev{};
     std::array<uint32_t *, 4> epoch_dev{};
     std::array<size_t, 4> barrier_steps{};
-    std::array<std::array<size_t, 3>, 4> mode_steps{};
+    std::array<std::array<size_t, 2>, 4> mode_steps{};
     std::array<RankEvent, 2> replay_done{};
     std::array<bool, 2> replay_recorded{};
     unsigned replay_slot{};
@@ -120,7 +114,7 @@ class GraphCapture {
     void sync_all();
     void begin(int r);
     void finish(hipGraphExec_t &exec);
-    void step(uint8_t sync_mode);
+    void step();
     void cancel(std::string &errors);
 
   private:

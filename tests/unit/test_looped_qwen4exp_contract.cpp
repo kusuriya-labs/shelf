@@ -252,7 +252,7 @@ void test_looped_lowering_contracts() {
         ffn.gate_experts = make_experts(kInter, kHidden, kExperts);
         ffn.up_experts = make_experts(kInter, kHidden, kExperts);
         ffn.down_experts = make_experts(kHidden, kInter, kExperts);
-        ffn.experts = {kExperts, kExperts, 0u};
+        ffn.num_experts = kExperts;
         ffn.gate_experts_host = make_empty_host(kInter, kHidden);
         ffn.up_experts_host = make_empty_host(kInter, kHidden);
         ffn.down_experts_host = make_empty_host(kHidden, kInter);

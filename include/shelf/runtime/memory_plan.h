@@ -149,8 +149,6 @@ std::size_t tp_rank_safety_margin_bytes() noexcept;
 
 struct AutoArenaP2pInputs {
     std::uint32_t tp_size = 1u;
-    std::uint32_t ep_size = 1u;
-    std::uint32_t backbone_tp_size = 0u;
     std::uint32_t max_batch_rows = 0u;
     std::uint32_t max_output_rows = 0u;
     std::size_t hidden_size = 0u;

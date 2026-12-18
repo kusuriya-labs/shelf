@@ -34,23 +34,7 @@ std::size_t tp_rank_safety_margin_bytes() noexcept {
 
 std::size_t auto_arena_p2p_margin_bytes(const AutoArenaP2pInputs& inputs) noexcept {
     const std::uint32_t tp = std::max<std::uint32_t>(1u, inputs.tp_size);
-    const std::uint32_t ep = std::max<std::uint32_t>(1u, inputs.ep_size);
-    if (tp <= 1u && ep <= 1u) return 0u;
-
-    const bool hybrid_backbone_tp =
-        tp == 1u && ep > 1u && inputs.backbone_tp_size > 1u && inputs.backbone_tp_size < ep &&
-        (ep % inputs.backbone_tp_size) == 0u;
-    std::size_t peer_slots = 0u;
-    if (hybrid_backbone_tp) {
-        peer_slots = static_cast<std::size_t>(inputs.backbone_tp_size - 1u) +
-                     static_cast<std::size_t>(ep - 1u);
-    } else if (tp == 1u && ep > 1u) {
-        peer_slots = static_cast<std::size_t>(ep - 1u);
-    } else if (tp > 1u && ep > 1u) {
-        peer_slots = static_cast<std::size_t>(tp - 1u) + static_cast<std::size_t>(ep - 1u);
-    } else {
-        peer_slots = static_cast<std::size_t>(tp - 1u);
-    }
+    const std::size_t peer_slots = tp - 1u;
     if (peer_slots == 0u) return 0u;
 
     constexpr auto limit = std::numeric_limits<std::size_t>::max();

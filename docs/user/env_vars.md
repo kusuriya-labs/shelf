@@ -55,7 +55,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_INKLING2_SPEC` | `0` | Inkling `bench` (`tg --mode greedy`) | `1` で同梱 DSpark ドラフタによる 8 行 verify 投機デコードを実行する（`SHELF_INKLING2_FEATURES=device` 必須・BF16 語彙射影ターゲットのみ対応） |
 | `SHELF_INKLING2_TRACE_FILE` | 未設定 | Inkling `bench` (`tg --mode greedy`) | `SHELF_INKLING2_FEATURES=1` 時に特徴量軌跡（`PSFEAT01`）を書き出すファイルパス |
 | `SHELF_KV_POOL_PAGES` | 未設定（自動計算） | compute | 物理 KV pool のページ数を明示指定する（PP 等で全 stage のページ数を揃える用途） |
-| `SHELF_KV_VRAM_TOKENS` | `0` | compute / server / bench / runtime | `--kv-vram-tokens` 未指定時の RotG4 VRAM 常駐 KV トークン上限（0 で Full-VRAM、正値で超過分を Pinned Mapped Host RAM へ無損失退避。1-GPU・TP/EP・PP 全トポロジ対応） |
+| `SHELF_KV_VRAM_TOKENS` | `0` | compute / server / bench / runtime | `--kv-vram-tokens` 未指定時の RotG4 VRAM 常駐 KV トークン上限（0 で Full-VRAM、正値で超過分を Pinned Mapped Host RAM へ無損失退避。1-GPU・TP・PP 全トポロジ対応） |
 | `SHELF_KV_SINK_TOKENS` | `512` | compute / server / bench / runtime | `--kv-vram-sink-tokens` 未指定時にアクティブな退避から保護する先頭トークン数。保護範囲は VRAM ページ数の 4 分の 1 が上限 |
 | `SHELF_KV_L2_CACHE_MB` | `auto` | compute / server / bench / runtime | `--kv-l2-cache-mb` 未指定時の遠方 VRAM 8-way LRU キャッシュ上限（`auto` \| `0` \| `N` MiB） |
 | `SHELF_KV_HOST_ALLOW_OVERCOMMIT` | `0` | compute / server / bench / runtime | `1` で RotG4 L2 ホスト KV 確保時のホスト RAM 余裕チェック（`/proc/meminfo` `MemAvailable` 基準・`max(4 GiB, 10%)` 余裕確保）を明示的に無効化する。値が `1` 以外なら保護を維持し、空き容量を取得できない場合は確保を拒否する |
@@ -68,11 +68,11 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_QSA_INDEX_DTYPE` | `int8` | Qwen4・Qwen3.8-Flash-Next compute / server / bench / runtime | QSA Indexer Key の格納形式を選ぶ。既定（未設定・`int8`）はブロック単位 FP16 スケール付き対称 INT8、`bf16` は非量子化 BF16（比較・切り分け用）。`int8`・`bf16` 以外の値は起動エラーになる |
 | `SHELF_LM_HEAD_INT8` | `1` | compute / bench / runtime | `1` で BF16 の `lm_head` をロード時に INT8 W32 へ量子化する（`--lm-head-int8` と同等） |
 | `SHELF_TP_TRANSPORT` | `auto` | compute / server / bench | TP 通信方式（`--tp-transport` と同等）。`host` は全方向でホスト転送、`auto` と `p2p` は検査を通った方向で peer 転送を使う |
-| `SHELF_TP_ARGMAX` | `1` | compute / server / bench | `1`（既定）で、全出力が制約なしの greedy サンプリングであり、最終語彙投影を TP または EP 軸で語彙分割した場合に、各行の最大値とトークン ID を交換する（`0` で無効化） |
+| `SHELF_TP_ARGMAX` | `1` | compute / server / bench | `1`（既定）で、全出力が制約なしの greedy サンプリングであり、最終語彙投影を TP 軸で語彙分割した場合に、各行の最大値とトークン ID を交換する（`0` で無効化） |
 | `SHELF_TP_CONTINUOUS_GRAPH` | `1` | compute / server / bench | `1`（既定）で、全方向 peer 書き込みが有効な 2 / 4 GPU 構成において、全層とデバイス間同期バリア・末尾 `tp_argmax` を単一の連続 HIP Graph としてキャプチャ・再生する（`0` で従来の分割グラフ経路へ戻す） |
 | `SHELF_TP_P2P_PROBE` | `1` | runtime | 起動時に方向ごとの peer 書き込みを検証する。`0` ではドライバーのアクセス可否を使う |
 | `SHELF_TP_FUSE` | `1` | runtime | `0` で HIP peer TP transport の融合を無効にする |
-| `SHELF_TP_FUSE_RMSNORM` | `1` | runtime | `0` で TP / EP combine 後の `HYPER_APPLY` と後続 `RMS_NORM` の単一カーネル融合を無効にする |
+| `SHELF_TP_FUSE_RMSNORM` | `1` | runtime | `0` で TP combine 後の `HYPER_APPLY` と後続 `RMS_NORM` の単一カーネル融合を無効にする |
 | `SHELF_TP_PEER_WRITE` | `1` | runtime | `0` で 2 GPU 構成における出力プロデューサ（`exl3_mul24_prefill_8a8_rb32_gemmd` / `moe_combine_vec8_kernel`）から相手ランクの受信領域への直接 P2P 書き込みを無効化し、従来のコピー経由へ戻す |
 | `SHELF_MCU_TP_P2P` | `0` | runtime | `1` で TP=2 の BF16 ワンショット AllReduce（1〜4 行、幅 2,048 以下）に GPU-MCU の融合カーネルを使う。Qwen4-35B では条件を満たす行数でメガカーネルを外すため、デコードが遅くなる場合がある。[適用条件](../developer/multi-gpu.md) |
 | `SHELF_TP_ONESHOT` | `1` | runtime | `0` で全方向 P2P が有効な 2・4 GPU の 64 行以下の BF16 ワンショット AllReduce とその入力融合を無効にする |
@@ -105,8 +105,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_MOE_TOKEN_ACTIVATE` | `0` | runtime | `1` で grouped EXL3 の入力回転をトークン単位に切り替える。CPU エキスパートや可変ブロック配置を使う場合は対象外 |
 | `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | runtime | `0` で MoE prefill における `down_proj` エピローグの決定論的トークン順パック結合および 2 GPU の `PairIntra` と 4 GPU の 2-Shot `ti8` AllReduce への `moe_combine` 融合を無効化する |
 | `SHELF_DISABLE_MOE_SHARED_OVERLAP` | 未設定 | runtime | `0` 以外の空でない値を設定すると `SHELF_MOE_SHARED_OVERLAP` の指定より優先して共有エキスパート並列実行を無効化する（後方互換） |
-| `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で MoE の単一行 decode 用 Persistent-M1 経路（Qwen3.5 MoE および Qwen3.8-Flash-Next EP=4）を無効にする |
-| `SHELF_MOE_PERSISTENT_EP4` | `SHELF_MOE_PERSISTENT` に追従 | runtime | `0` で Qwen3.8-Flash-Next EP=4（`hidden=2560`・`intermediate=640`・`experts=512/128`）向けの非キャプチャ単一行 Persistent-M1 経路を無効にする |
+| `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で MoE の単一行 decode 用 Persistent-M1 経路（Qwen3.5 MoE）を無効にする |
 | `SHELF_MOE_B1_OPT` | `1` | runtime | `0` で MoE の B=1 最適化経路を無効にする |
 | `SHELF_QWEN35MOE_FAST_DECODE` | `1` | runtime | 対応形状の Qwen3.5/3.6 MoE EXL3-INT8 で、単一リクエストの AR decode 融合を有効にする。`0` で既存経路に戻す。Persistent-M1 の切り替えとは独立 |
 
@@ -157,9 +156,11 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一要求・単一トークン decode を標準経路に戻す。BF16 KV キャッシュのみ対応 |
 | `SHELF_PLAMO3_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると PLaMo 3 persistent decode が適用されなかった理由を stderr へ出力する |
 | `SHELF_QWEN4_35B_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B（`qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_vision`）の融合 megakernel 経路全体を無効化する（EXL3-INT8 + BF16 / ROTG4 KV 対応） |
-| `SHELF_QWEN4_35B_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の `Verify` megakernel（`BF16` KV は `2 <= M <= 8`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / TP=4 / EP=2 対応）を無効化する |
-| `SHELF_QWEN4_35B_QSA_WMMA` | `1` | runtime | `0` で単一 GPU の Qwen4-35B-A3B Verify / BatchDecode Megakernel の RotG4 Attention を 64 分割のスカラー演算に切り替える。GPU-MCU と TP・EP には適用しない。 |
-| `SHELF_QWEN4_35B_BATCH_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B のマルチリクエスト `BatchDecode` megakernel（`BF16` KV は `2 <= M <= 16`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / TP=4 / EP=2 対応）を無効化する |
+| `SHELF_QWEN4_35B_VERIFY_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の `Verify` megakernel（`BF16` KV は `2 <= M <= 8`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / TP=4 対応）を無効化する |
+| `SHELF_QWEN4_35B_QSA_WMMA` | `1` | runtime | `0` で単一 GPU の Qwen4-35B-A3B Verify / BatchDecode Megakernel の RotG4 Attention を 64 分割のスカラー演算に切り替える。GPU-MCU と TP には適用しない。 |
+| `SHELF_QWEN4_35B_BATCH_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B のマルチリクエスト `BatchDecode` megakernel（`BF16` KV は `2 <= M <= 16`、`ROTG4` KV は `2 <= M <= 64`、TP=1 / TP=2 / TP=4 対応）を無効化する |
+| `SHELF_HY4_TP_TRANSPORT` | `push` | runtime | Hy4-flash の TP 転送方式。`push`、`peer`、`host` から選択する |
+| `SHELF_HY4_PROFILE_ENGRAM` | 未設定 | compute / runtime | `1` で Engram の常駐状況とページフォールト数を記録し、エキスパートの処理時間を計測する |
 | `SHELF_HY4_CONT_GRAPH` | `1` | runtime | `0` で Hy4-flash マルチ GPU（`tp_size > 1`）の連続 HIP Graph 用デバイス同期領域確保を無効化する |
 | `SHELF_HY4_EAGER_GPU_BARRIER` | `1` | runtime | `0` で Hy4-flash マルチ GPU（`tp_size > 1`、全方向 push P2P）の eager 集団通信用 GPU 同期バリアを無効化し、従来の event 同期経路へ戻す |
 | `SHELF_HY4_DFLY_SINGLE_GPU` | `0` | compute / server / runtime | `1` を指定すると `TP>1` の Hy4-flash DFly2 でドラフト重みを rank 0 単一 GPU へ非分割配置し集団通信なしで実行する（既定 `0` は TP 分散 DFly2） |

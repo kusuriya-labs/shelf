@@ -79,17 +79,7 @@ inline ::shelf::weights::Exl3LinearShape exl3_linear_shape(
 struct Qwen35MoeLoadOptions : ::shelf::weights::ModelLoadOptions {
     bool load_mtp_layers = false;
     std::string mtp_dir;
-    // Routed expert IDs follow the expert-parallel rank. The backbone, shared expert and
-    // each local expert's matrix follow the tensor-partition plan's tp_size / tp_rank.
-    // ep_size == 0 means EP=1.
-    std::uint32_t ep_size = 0;
-    std::uint32_t ep_rank = 0;
-    bool ep_enabled = false;
 
-    // A pipeline stage loads only its own layer range. The layers outside the range stay in
-    // the vector and hold no tensors, and the embedding / LM head / final norm are loaded
-    // only by the stage that consumes them. A stage combined with an expert-axis rank is not
-    // wired: the expert planes of a stage would need both a layer range and an expert range.
     ::shelf::runtime::PipelineStage stage;
 
     // Routed experts kept in pinned host memory per layer. 0 keeps every expert in VRAM.
@@ -135,33 +125,15 @@ Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
                                   std::uint32_t tp_rank,
                                   const ::shelf::runtime::PipelineStage& stage);
 
-// The same invariants for one rank of an expert-axis split: the routed expert planes carry
-// config.ffn.num_experts / tp_size experts, the shared expert is tp_size times narrower, and
-// the router keeps the whole expert count.
 Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
                                  const Qwen35MoeTextConfig& config,
                                  std::uint32_t tp_size,
                                  std::uint32_t tp_rank);
 
-// The routed expert IDs follow (ep_rank, ep_size); the backbone, shared expert and each
-// local expert's matrix follow (tp_rank, tp_size).
-Status validate_qwen35moe_weights(const Qwen35MoeModelWeights& weights,
-                                 const Qwen35MoeTextConfig& config,
-                                 std::uint32_t ep_size,
-                                 std::uint32_t ep_rank,
-                                 std::uint32_t tp_size,
-                                 std::uint32_t tp_rank,
-                                 const ::shelf::runtime::PipelineStage& stage = {});
-
 // Loads a MoE checkpoint: the hybrid backbone through the shared loader, then each
 // layer's routed experts as rank-3 native SoA planes plus its router and shared expert.
 // Only an HF real-quantized model dir is read; a Shelf quantized bundle is rejected
 // because rank-3 canonical partitions are not part of that contract.
-//
-// With options.weights.partition_plan the load is one rank of a split: the plan carries
-// tp_size / tp_rank, the backbone and the shared expert are cut along their matrix axes by
-// that plan, and the routed experts are cut along the expert axis. The router and the
-// shared-expert gate stay whole on every rank.
 Result<Qwen35MoeModelWeights> load_qwen35moe_weights(
     const std::string& model_dir,
     gpu::GpuArena& arena,

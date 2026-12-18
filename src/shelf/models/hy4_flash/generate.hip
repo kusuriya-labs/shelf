@@ -232,7 +232,6 @@ GraphPlan *capture_cached(Ops &op, std::array<GraphPlan, N> &slots, size_t &vict
         hipGraphExec_t exec{};
         capture.finish(exec);
         slot.tp_captured[op.rank].push_back(exec);
-        slot.tp_modes[op.rank].push_back(2);
     } catch (const std::exception &e) {
         gpu.capture_failed = true;
         gpu.abort_collectives();
@@ -365,13 +364,12 @@ Target::Target(Residency &gpu, float temp, uint64_t rng, int k, float p, int ran
         gpu.routed_rows[rank] = 0;
     gpu.expert_ms[rank] = 0;
     if (rank == 0) {
-        gpu.attention_ms = gpu.ffn_ms = gpu.transfer_ms = 0;
-        gpu.transfer_bytes = {};
+        gpu.attention_ms = gpu.ffn_ms = 0;
     }
     state = op.mat(gpu.batch_draft ? max_verify_rows * gpu.max_slots : max_verify_rows, 3072);
     base = op.arena.cursor;
     bool room = gpu.graph_room && !gpu.expert_begin[rank];
-    bool topology = graph_topology(gpu.ep_size, gpu.tp_size, gpu.push, room, gpu.peer);
+    bool topology = graph_topology(gpu.tp_size, gpu.push, room, gpu.peer);
     target_graph = topology && graph_enabled("SHELF_HY4_GRAPH");
     bool draft_available = gpu.max_slots == 1 ? gpu.model.has_draft : gpu.batch_draft;
     draft_graph = draft_available && graph_enabled("SHELF_HY4_DRAFT_GRAPH") && topology;
@@ -1338,7 +1336,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
         std::vector<int> history;
         size_t max_written = 0;
         double prefill = 0, decode = 0, draft = 0, head = 0, verify = 0, ar = 0;
-        double pp_attn = 0, pp_ffn = 0, pp_transfer = 0, pp_head = 0;
+        double pp_attn = 0, pp_ffn = 0, pp_head = 0;
         uint64_t pp_routes = 0;
         double pp_expert = 0;
         std::array<uint64_t, 4> pp_routes_all{};
@@ -1378,7 +1376,6 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
         auto prefill = now();
         lane[rank].pp_attn = gpu.attention_ms;
         lane[rank].pp_ffn = gpu.ffn_ms;
-        lane[rank].pp_transfer = gpu.transfer_ms;
         lane[rank].pp_head = target.head_ms;
         lane[rank].pp_routes = gpu.routed_rows[rank];
         lane[rank].pp_expert = gpu.expert_ms[rank];
@@ -1529,11 +1526,11 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
     }
     if (gpu.expert_begin[0])
         fprintf(stderr,
-                "profile_pp_ms attention=%.3f ffn=%.3f transfer=%.3f head=%.3f\n"
-                "profile_tg_ms attention=%.3f ffn=%.3f transfer=%.3f head=%.3f draft=%.3f\n",
-                stats.pp_attn, stats.pp_ffn, stats.pp_transfer, stats.pp_head,
+                "profile_pp_ms attention=%.3f ffn=%.3f head=%.3f\n"
+                "profile_tg_ms attention=%.3f ffn=%.3f head=%.3f draft=%.3f\n",
+                stats.pp_attn, stats.pp_ffn, stats.pp_head,
                 gpu.attention_ms - stats.pp_attn, gpu.ffn_ms - stats.pp_ffn,
-                gpu.transfer_ms - stats.pp_transfer, stats.head - stats.pp_head, stats.draft);
+                stats.head - stats.pp_head, stats.draft);
     if (const char *perf_env = std::getenv("SHELF_HY4_PERF_STATS"); perf_env && std::string_view(perf_env) == "1")
         fprintf(stderr,
                 "hy4_perf_ms prefill=%.3f draft=%.3f verify=%.3f ar=%.3f rounds=%d ar_steps=%d\n",

@@ -154,21 +154,15 @@ Result<::shelf::runtime::ModelDefinition> build_definition_impl(
     const Qwen35MoeModel& model, const ::shelf::runtime::ExecutorConfig& config) {
     std::uint32_t tp_size = 1u;
     std::uint32_t tp_rank = 0u;
-    std::uint32_t ep_size = 1u;
-    std::uint32_t ep_rank = 0u;
-    bool ep_enabled = false;
     if (config.tp != nullptr) {
         tp_size = config.tp->tp_size;
         tp_rank = config.tp->tp_rank;
-        ep_size = config.tp->ep_size;
-        ep_rank = config.tp->ep_rank;
-        ep_enabled = config.tp->ep_enabled;
     }
-    if ((tp_size > 1u || ep_size > 1u) && config.tp != nullptr &&
+    if (tp_size > 1u && config.tp != nullptr &&
         config.tp->global_num_experts == 0u) {
         return Status::unsupported(
             "a model with grouped experts needs a tensor parallel context that states its "
-            "expert range: the expert planes are not part of the matrix partition contract",
+            "expert count",
             __FILE__, __LINE__);
     }
 
@@ -188,9 +182,6 @@ Result<::shelf::runtime::ModelDefinition> build_definition_impl(
     lower_options.emit_normed_token_hidden = config.emit_normed_token_hidden;
     lower_options.tp_size = tp_size;
     lower_options.tp_rank = tp_rank;
-    lower_options.ep_size = ep_size;
-    lower_options.ep_rank = ep_rank;
-    lower_options.ep_enabled = ep_enabled;
     lower_options.stage = config.stage;
 
     auto lowered = lower_qwen35_moe_to_primitives(model.text_config(), model.weights(),
@@ -245,16 +236,10 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
     if (!config_result.ok()) return config_result.status();
     const Qwen35MoeTextConfig& text_config = config_result.value();
 
-    // The routed experts split along the expert axis, which a matrix partition plan cannot
-    // state, so the plan carries the backbone and the shared expert only. The MoE lm_head
-    // stays replicated: the vocab-parallel head is implemented for the dense family.
     Qwen35MoeLoadOptions load_options;
     static_cast<::shelf::weights::ModelLoadOptions&>(load_options) =
         static_cast<const ::shelf::weights::ModelLoadOptions&>(config.load_options);
     load_options.load_mtp_layers = config.load_mtp_layers;
-    load_options.ep_size = config.ep_size;
-    load_options.ep_rank = config.ep_rank;
-    load_options.ep_enabled = config.ep_enabled;
     // The plan outlives the load: the loader keeps a pointer to it, so it cannot be a
     // temporary inside the branch.
     std::optional<::shelf::weights::TensorPartitionPlan> plan;
@@ -271,8 +256,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
     if (!model_result.ok()) return model_result.status();
 
     auto context_result = make_qwen35moe_tensor_parallel_context(
-        text_config, config.tp_size, config.tp_rank, config.ep_size, config.ep_rank,
-        config.ep_enabled, false);
+        text_config, config.tp_size, config.tp_rank, false);
     if (!context_result.ok()) return context_result.status();
 
     return std::unique_ptr<::shelf::runtime::TpRankModel>(

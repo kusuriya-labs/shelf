@@ -3,7 +3,7 @@
 namespace hy4_graph_test {
 
 void compare_batches(const Path &body, const Path &draft, int ranks) {
-    Checkpoint model(body, resolve_engram(body), draft, Owners{}, 1, 1);
+    Checkpoint model(body, resolve_engram(body), draft, Owners{}, 1);
     share_expert_weights(model);
     const std::vector<std::vector<int>> prompts{{802, 15063}, {12286, 859, 444}, {401, 82, 44, 276}, {120000}};
     constexpr int count = 4;
@@ -16,7 +16,6 @@ void compare_batches(const Path &body, const Path &draft, int ranks) {
         auto status = gpu.reserve();
         if (!status.ok()) throw std::runtime_error(status.message());
         gpu.upload();
-        logical_ranks(gpu, ranks);
         std::vector<std::vector<int>> baseline;
         model.has_draft = speculate;
         for (const auto &prompt : prompts)
@@ -37,11 +36,11 @@ void compare_batches(const Path &body, const Path &draft, int ranks) {
                     if (results.at(i) != baseline[i % prompts.size()])
                         throw std::runtime_error("バッチ生成が単独実行と異なります: B=" + std::to_string(batch) +
                                                  " slot=" + std::to_string(i));
-                bool active = graph && graph_topology(ranks, 1, gpu.push, gpu.graph_room, gpu.peer);
+                bool active = graph && graph_topology(ranks, gpu.push, gpu.graph_room, gpu.peer);
                 if ((gpu.target_replays > target_before) != active ||
                     (gpu.draft_replays > draft_before) != (active && speculate))
                     throw std::runtime_error("バッチ Graph の起動条件が異なります");
-                printf("ep=%d draft=%d graph=%d batch=%d greedy=%d/%d\n", ranks, speculate, graph, batch, batch, batch);
+                printf("ranks=%d draft=%d graph=%d batch=%d greedy=%d/%d\n", ranks, speculate, graph, batch, batch, batch);
                 fflush(stdout);
             }
         }
@@ -76,7 +75,7 @@ void compare_batches(const Path &body, const Path &draft, int ranks) {
             for (int id : {0, 2, 3, 4})
                 if (streamed[id] != baseline[id % 4])
                     throw std::runtime_error("スロット再利用後の生成 ID が異なります");
-            printf("ep=%d session=pass draft_rounds=%zu\n", ranks, session.draft_rounds());
+            printf("ranks=%d session=pass draft_rounds=%zu\n", ranks, session.draft_rounds());
         }
         if (slots == 4 && gpu.push) {
             std::vector<std::vector<int>> inputs{prompts[0], prompts[1]};
@@ -128,7 +127,6 @@ void compare_batches(const Path &body, const Path &draft, int ranks) {
     auto status = gpu.reserve();
     if (!status.ok()) throw std::runtime_error(status.message());
     gpu.upload();
-    logical_ranks(gpu, ranks);
     Hy4BatchOptions options{128};
     std::vector<std::vector<int>> inputs{std::vector<int>(2047), std::vector<int>(2053)};
     for (auto &input : inputs)

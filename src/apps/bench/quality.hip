@@ -51,11 +51,9 @@ void print_usage(FILE* out) {
         "  --rope-factor auto | 1 | 2 | 4 (default auto)\n"
         "  --page-tokens N              (default 16)\n"
         "  --arena-gib N|auto           (default auto = free VRAM minus 1.125 GiB)\n"
-        "  --device LIST                comma separated GPUs, one per --tensor-parallel * --expert-parallel rank\n"
+        "  --device LIST                comma separated GPUs, one per --tensor-parallel rank\n"
         "                                (default 0; e.g. --device 0,2)\n"
         "  --tensor-parallel N          1 | 2 | 4 (default 1)\n"
-        "  --expert-parallel N          1 | 2 | 4 (default 1, alias --ep)\n"
-        "  --backbone-tp N              0 | 1 | 2 (default 0 = auto)\n"
         "  --dump-prefill               prefill の各行も dump（batch 1、TP 1）\n"
         "  --dump PATH                  write teacher-forced logits rows\n"
         "  --compare PATH               compare against a baseline dump\n");
@@ -178,18 +176,6 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
                 fprintf(stderr, "invalid --tensor-parallel (expected 1, 2 or 4)\n");
                 return false;
             }
-        } else if (key == "--expert-parallel" || key == "--ep") {
-            if (!parse_int(need_value(), opts.ep) ||
-                (opts.ep != 1 && opts.ep != 2 && opts.ep != 4)) {
-                fprintf(stderr, "invalid --expert-parallel (expected 1, 2 or 4)\n");
-                return false;
-            }
-        } else if (key == "--backbone-tp") {
-            if (!parse_int(need_value(), opts.backbone_tp) ||
-                (opts.backbone_tp != 0 && opts.backbone_tp != 1 && opts.backbone_tp != 2)) {
-                fprintf(stderr, "invalid --backbone-tp (expected 0, 1 or 2)\n");
-                return false;
-            }
         } else if (key == "--arena-gib") {
             const std::string text = need_value();
             if (text == "auto") {
@@ -228,14 +214,10 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
         fprintf(stderr, "--score-start-position must be greater than --context\n");
         return false;
     }
-    if (opts.backbone_tp > 1 && (opts.tp != 1 || opts.ep % opts.backbone_tp != 0)) {
-        fprintf(stderr, "--backbone-tp 2 requires TP=1 and an even EP size\n");
-        return false;
-    }
-    const int world_size = opts.tp * opts.ep;
+    const int world_size = opts.tp;
     if (opts.devices.size() != static_cast<size_t>(world_size)) {
-        fprintf(stderr, "--device expects %d entries for --tensor-parallel %d --expert-parallel %d, got %zu\n",
-                world_size, opts.tp, opts.ep, opts.devices.size());
+        fprintf(stderr, "--device expects %d entries for --tensor-parallel %d, got %zu\n",
+                world_size, opts.tp, opts.devices.size());
         return false;
     }
     if (opts.batch_size > 1 && world_size != 1) {
@@ -304,7 +286,7 @@ struct PreparedQualityPlan {
 };
 
 int prepare_quality_plan(const QualityOptions& opts, PreparedQualityPlan& plan) {
-    const int world_size = opts.tp * opts.ep;
+    const int world_size = opts.tp;
     std::error_code ec;
     if (!opts.dump_path.empty() && !opts.compare_path.empty() &&
         (opts.dump_path == opts.compare_path ||
@@ -870,17 +852,12 @@ int run_quality(int argc, char** argv) {
         return 2;
     }
 
-    const auto backbone = shelf::models::validate_backbone_tp(opts.model_dir, opts.backbone_tp);
-    if (!backbone.ok()) {
-        fprintf(stderr, "%s\n", backbone.message().c_str());
-        return 2;
-    }
     const auto inkling = shelf::inkling2::probe_config(opts.model_dir);
     if (!inkling.ok()) {
         fprintf(stderr, "%s\n", inkling.status().message().c_str());
         return 1;
     }
-    const int world_size = opts.tp * opts.ep;
+    const int world_size = opts.tp;
     if (inkling.value()) {
         if (world_size != 1 || opts.batch_size != 1 || opts.kv_dtype != shelf::kernel::KVCacheDType::BF16 ||
             opts.rope_factor != "auto" || opts.dump_prefill || opts.prefill_chunk != 2048 ||
@@ -987,8 +964,6 @@ int run_quality(int argc, char** argv) {
     tp_cfg.model_dir = opts.model_dir;
     tp_cfg.devices = opts.devices;
     tp_cfg.tensor_parallel = static_cast<uint32_t>(opts.tp);
-    tp_cfg.expert_parallel = static_cast<uint32_t>(opts.ep);
-    tp_cfg.backbone_tp_size = static_cast<uint32_t>(opts.backbone_tp);
     tp_cfg.max_batch_rows = plan.exec_config.max_batch_rows;
     tp_cfg.max_scheduled_requests = plan.exec_config.max_scheduled_requests;
     tp_cfg.max_scheduled_output_rows = plan.exec_config.max_scheduled_output_rows;

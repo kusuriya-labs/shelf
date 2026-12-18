@@ -1039,8 +1039,6 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             DispatchBinding rb = base_binding(KernelId::MOE_ROUTER);
             rb.input_slots[0] = node.inputs[0].id;
             rb.input_count = 1;
-            rb.scratch_logit_experts = n.experts;
-            rb.scratch_expert_begin = n.expert_begin;
             rb.parameter_index1 = n.route_freq_parameter_index;
             c.use_moe_scratch(rb);
             c.push(rb);

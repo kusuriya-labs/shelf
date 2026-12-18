@@ -1,3 +1,4 @@
+#include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/core/runtime_tuning.h>
 
@@ -173,11 +174,8 @@ public:
 
     std::size_t mtp_grouped_reserve_bytes(std::size_t rows,
                                           std::uint32_t max_context_tokens) const override {
-        const std::uint32_t experts = model_.weights().mtp_split
-            ? context_.local_num_experts
-            : context_.global_num_experts;
         return ::shelf::qwen4::mtp_grouped_executor_bytes(
-            model_.text_config(), rows, max_context_tokens, experts);
+            model_.text_config(), rows, max_context_tokens, context_.global_num_experts);
     }
 
     ::shelf::runtime::mtp::MtpDraftGeometry mtp_draft_geometry() const override {
@@ -200,14 +198,8 @@ public:
         const bool mtp_split = model_.weights().mtp_split;
         lower_options.tp_size = mtp_split ? context_.tp_size : 1u;
         lower_options.tp_rank = mtp_split ? context_.tp_rank : 0u;
-        lower_options.ep_size = mtp_split ? context_.ep_size : 1u;
-        lower_options.ep_rank = mtp_split ? context_.ep_rank : 0u;
-        lower_options.ep_enabled = mtp_split && context_.ep_enabled;
-        lower_options.expert_tp_size = mtp_split ? context_.expert_tp_size : 1u;
-        lower_options.expert_tp_rank = mtp_split ? context_.expert_tp_rank : 0u;
         lower_options.lm_head_tp_size = mtp_split ? context_.lm_head_tp_size : 1u;
         lower_options.lm_head_tp_rank = mtp_split ? context_.lm_head_tp_rank : 0u;
-        lower_options.lm_head_ep_scope = mtp_split && context_.lm_head_ep_scope;
         lower_options.rope_attention_factor = options.rope_profile.attention_factor;
         auto lowered = lower_qwen4_mtp_to_primitives(
             cfg, model_.weights(), lower_options);
@@ -313,51 +305,13 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
                (cfg.linear_num_key_heads % d) == 0u &&
                (cfg.linear_num_value_heads % d) == 0u;
     };
-    bool axes_overlap = false;
-    std::uint32_t backbone_tp_size = config.tp_size;
-    std::uint32_t backbone_tp_rank = config.tp_rank;
-    if (config.backbone_tp_size > 1u) {
-        if (!config.ep_enabled || config.tp_size != 1u ||
-            (config.ep_size % config.backbone_tp_size) != 0u) {
-            return Status::invalid_argument(
-                "Qwen4Exp backbone_tp_size requires ep_enabled with tp_size == 1 and ep_size divisible by backbone_tp_size",
-                __FILE__, __LINE__);
-        }
-        if (!heads_divide(config.backbone_tp_size)) {
-            return Status::unsupported(
-                "Qwen4Exp attention and GDN heads must divide by backbone_tp_size",
-                __FILE__, __LINE__);
-        }
-        if (config.backbone_tp_rank >= config.backbone_tp_size) {
-            return Status::invalid_argument("Qwen4Exp backbone_tp_rank out of range", __FILE__,
-                                            __LINE__);
-        }
-        backbone_tp_size = config.backbone_tp_size;
-        backbone_tp_rank = config.backbone_tp_rank;
-        axes_overlap = config.backbone_tp_size == config.ep_size;
-    } else if (config.backbone_tp_size == 0u) {
-        axes_overlap = config.ep_enabled && config.tp_size == 1u && heads_divide(config.ep_size);
-        backbone_tp_size = axes_overlap ? config.ep_size : config.tp_size;
-        backbone_tp_rank = axes_overlap ? config.ep_rank : config.tp_rank;
-    }
-    const bool ep_world_head = config.ep_enabled && config.tp_size == 1u && config.ep_size == 4u;
-    const std::uint32_t req_lm_head_tp_size = ep_world_head ? config.ep_size : backbone_tp_size;
-    const std::uint32_t req_lm_head_tp_rank = ep_world_head ? config.ep_rank : backbone_tp_rank;
     Qwen4ExpLoadOptions load_options;
     load_options.stage = config.pipeline_stage;
     load_options.load_mtp = config.load_mtp_layers;
     load_options.mtp_split =
         config.mtp_split ||
-        (((config.tp_size == 2u && !config.ep_enabled && cfg.hidden_size == 2048u &&
-           heads_divide(2u)) || (config.ep_enabled && config.tp_size == 1u)) &&
+        (config.tp_size == 2u && cfg.hidden_size == 2048u && heads_divide(2u) &&
          config.load_mtp_layers);
-    load_options.ep_size = config.ep_size;
-    load_options.ep_rank = config.ep_rank;
-    load_options.ep_enabled = config.ep_enabled;
-    load_options.backbone_tp_size = backbone_tp_size;
-    load_options.backbone_tp_rank = backbone_tp_rank;
-    load_options.lm_head_tp_size = req_lm_head_tp_size;
-    load_options.lm_head_tp_rank = req_lm_head_tp_rank;
     const auto& tuning = shelf::core::process_runtime_tuning();
     if (tuning.moe_host_experts != 0u) {
         load_options.moe_host_experts = tuning.moe_host_experts;
@@ -373,57 +327,26 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     }
     auto model = Qwen4ExpModel::load_from_safetensors(
         config.model_dir, config.tp_size, config.tp_rank, arena, stream,
-        load_options, config.ep_size, config.ep_rank);
+        load_options);
     if (!model.ok()) return model.status();
 
-    ::shelf::runtime::TensorParallelContext context;
-    context.tp_size = backbone_tp_size;
-    context.tp_rank = backbone_tp_rank;
-    context.local_attention_heads =
-        static_cast<std::uint32_t>(cfg.num_attention_heads / backbone_tp_size);
-    if (cfg.num_key_value_heads == 0u ||
-        ((cfg.num_key_value_heads % backbone_tp_size) != 0u &&
-         (backbone_tp_size % cfg.num_key_value_heads) != 0u)) {
-        return Status::unsupported(
-            "Qwen4Exp num_key_value_heads must divide by or divide backbone_tp_size",
-            __FILE__, __LINE__);
-    }
-    context.local_key_value_heads = (cfg.num_key_value_heads >= backbone_tp_size)
-        ? static_cast<std::uint32_t>(cfg.num_key_value_heads / backbone_tp_size)
-        : 1u;
-    context.local_gdn_key_heads =
-        static_cast<std::uint32_t>(cfg.linear_num_key_heads / backbone_tp_size);
-    context.local_gdn_value_heads =
-        static_cast<std::uint32_t>(cfg.linear_num_value_heads / backbone_tp_size);
+    auto context_result = qwen_hybrid::make_qwen_hybrid_tensor_parallel_context(
+        cfg, config.tp_size, config.tp_rank, false);
+    if (!context_result.ok()) return context_result.status();
+    auto context = context_result.release();
     if (model.value().weights().lm_head.partition.has_value()) {
         const auto& part = model.value().weights().lm_head.partition.value();
         context.vocab_parallel_lm_head = true;
         context.local_vocab_size = model.value().weights().lm_head.rows;
         context.lm_head_tp_size = part.count;
         context.lm_head_tp_rank = part.index;
-        context.lm_head_ep_scope = ep_world_head;
     } else {
         context.local_vocab_size = static_cast<std::uint32_t>(cfg.vocab_size);
         context.vocab_parallel_lm_head = false;
         context.lm_head_tp_size = 1u;
         context.lm_head_tp_rank = 0u;
-        context.lm_head_ep_scope = false;
     }
-    context.ep_size = config.ep_size;
-    context.ep_rank = config.ep_rank;
-    context.ep_enabled = config.ep_enabled;
-    context.axes_overlap = axes_overlap;
-    context.expert_tp_size = config.tp_size;
-    context.expert_tp_rank = config.tp_rank;
     context.global_num_experts = static_cast<std::uint32_t>(cfg.ffn.num_experts);
-    if (config.ep_size == 0u || config.ep_rank >= config.ep_size ||
-        (cfg.ffn.num_experts % config.ep_size) != 0u) {
-        return Status::unsupported("Qwen4Exp experts must divide by ep_size", __FILE__,
-                                   __LINE__);
-    }
-    context.local_num_experts =
-        static_cast<std::uint32_t>(cfg.ffn.num_experts / config.ep_size);
-    context.expert_begin = config.ep_rank * context.local_num_experts;
     context.local_shared_expert_intermediate_size =
         static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size);
     const std::size_t first_layer = config.pipeline_stage.enabled

@@ -1,4 +1,4 @@
-#include "../support/hy4_logical_ranks.h"
+#include <shelf/models/hy4_flash/ops.h>
 #include <shelf/models/hy4_flash/generate.h>
 #include <shelf/models/hy4_flash/residency.h>
 #include <algorithm>
@@ -99,12 +99,11 @@ void require_equal(const char *label, const std::vector<int> &a, const std::vect
     }
 }
 
-void test_concurrent_cancel(Checkpoint &model, int ranks) {
+void test_concurrent_cancel(Checkpoint &model) {
     Residency gpu(model, 512, 4);
     auto st = gpu.reserve();
     if (!st.ok()) throw std::runtime_error(st.message());
     gpu.upload();
-    logical_ranks(gpu, ranks);
     std::array<Hy4Request, 4> requests;
     for (int i = 0; i < 4; ++i) {
         const int length = std::array{8, 13, 19, 25}[i];
@@ -155,7 +154,7 @@ void test_concurrent_cancel(Checkpoint &model, int ranks) {
                 if (reasons[i] != "length")
                     throw std::runtime_error("残りの要求の終了理由が一致しません");
             }
-            fprintf(stderr, "cancel EP=%d prefix=%d trial=%d PASS\n", ranks, cached, trial + 1);
+            fprintf(stderr, "cancel prefix=%d trial=%d PASS\n", cached, trial + 1);
         }
         if (cached && (!session.prefix_stats().hits || !session.prefix_stats().evictions))
             throw std::runtime_error("prefix の再利用または追い出しが発生しませんでした");
@@ -634,11 +633,11 @@ int main(int argc, char **argv) {
     const char *engram_dir = argc == 4 ? argv[3] : argv[1];
     try {
         {
-            Checkpoint model(argv[1], engram_dir, {}, Owners{}, 1, 1);
+            Checkpoint model(argv[1], engram_dir, {}, Owners{}, 1);
             share_expert_weights(model);
-            for (int ranks : {1, 4}) test_concurrent_cancel(model, ranks);
+            test_concurrent_cancel(model);
         }
-        Checkpoint model_draft(argv[1], engram_dir, argv[2], Owners{}, 1, 1);
+        Checkpoint model_draft(argv[1], engram_dir, argv[2], Owners{}, 1);
         share_expert_weights(model_draft);
         test_session_suite(model_draft, true);
         test_single_slot_generate(model_draft);
@@ -646,7 +645,7 @@ int main(int argc, char **argv) {
         test_lru_eviction_and_admission_control(model_draft);
         test_decode_priority_interleaving(model_draft);
 
-        Checkpoint model_nodraft(argv[1], engram_dir, {}, Owners{}, 1, 1);
+        Checkpoint model_nodraft(argv[1], engram_dir, {}, Owners{}, 1);
         share_expert_weights(model_nodraft);
         test_session_suite(model_nodraft, false);
         fprintf(stderr, "ALL_HY4_PREFIX_CACHE_TESTS_PASSED\n");

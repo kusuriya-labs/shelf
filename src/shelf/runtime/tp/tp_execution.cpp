@@ -206,7 +206,7 @@ void try_fuse_combine_consumer(const PrimitiveGraph& graph, const Program& progr
             if (single_dispatch && norm_index < graph.nodes.size()) {
                 const PrimitiveGraphNode& norm_node = graph.nodes[norm_index];
                 const auto& d_norm = program.dispatches[norm_dispatch];
-                if (norm_node.tp_combine == 0u && norm_node.ep_combine == 0u &&
+                if (norm_node.tp_combine == 0u &&
                     primitive_kind_of(norm_node.node) == PrimitiveKind::RMS_NORM &&
                     norm_node.inputs.size() == 1u && norm_node.outputs.size() == 1u &&
                     norm_node.inputs[0].id == consumer.outputs[0].id &&
@@ -253,9 +253,7 @@ void try_bind_argmax_consumer(const Program& program,
 Result<TpExecutionSchedule> build_tp_execution_schedule(
     const PrimitiveGraph& graph,
     const Program& program,
-    std::uint32_t tp_size,
-    std::uint32_t ep_size,
-    bool ep_enabled) {
+    std::uint32_t tp_size) {
     if (program.dispatch_source_node.size() != program.dispatches.size()) {
         return Status::invalid_argument(
             "dispatch source node map does not match dispatches", __FILE__, __LINE__);
@@ -278,7 +276,7 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
                 "dispatch source node index out of range", __FILE__, __LINE__);
         }
         const PrimitiveGraphNode& node = graph.nodes[node_index];
-        if (node.tp_combine != 0 || node.ep_combine != 0) {
+        if (node.tp_combine != 0) {
             if (node.outputs.empty()) {
                 return Status::invalid_argument(
                     "tp_combine node has no output value", __FILE__, __LINE__);
@@ -295,10 +293,8 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
             current.barrier_after = TpBarrierKind::SumHidden;
             current.combine_value = combine;
             current.combine_local_cols = node.tp_combine_local_cols;
-            if (node.ep_combine == 0u || (ep_size >= 2u && node.tp_combine == 0u))
-                try_fuse_combine_consumer(graph, program, group_end, combine, current);
-            if ((node.ep_combine == 0u || (ep_size == 4u && node.tp_combine == 0u)) &&
-                node.tp_combine_local_cols == 0u &&
+            try_fuse_combine_consumer(graph, program, group_end, combine, current);
+            if (node.tp_combine_local_cols == 0u &&
                 group_end == i + 1u &&
                 primitive_kind_of(node.node) == PrimitiveKind::MOE_COMBINE &&
                 program.dispatches[i].kernel_id == KernelId::MOE_COMBINE &&
@@ -312,7 +308,7 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
                     if (prev_single && prev_node_idx < graph.nodes.size() &&
                         program.dispatches[prev_d].kernel_id == KernelId::SIGMOID) {
                         const PrimitiveGraphNode& sig_node = graph.nodes[prev_node_idx];
-                        if (sig_node.tp_combine == 0u && sig_node.ep_combine == 0u &&
+                        if (sig_node.tp_combine == 0u &&
                             primitive_kind_of(sig_node.node) == PrimitiveKind::SIGMOID &&
                             sig_node.inputs.size() == 1u && sig_node.outputs.size() == 1u &&
                             node.inputs.size() == 3u &&
@@ -324,38 +320,13 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
                 }
             }
             const uint32_t next_begin = current.dispatch_end;
-            const bool ep_reduce = ep_enabled && node.ep_combine != 0u && ep_size > 1u;
             const bool tp_reduce = node.tp_combine != 0u && tp_size != 1u;
-            if (tp_reduce && !ep_reduce && tp_size > 1u && current.combine_local_cols != 0u &&
+            if (tp_reduce && tp_size > 1u && current.combine_local_cols != 0u &&
                 static_cast<uint64_t>(current.combine_local_cols) * tp_size == value->feature_count) {
                 try_bind_argmax_consumer(program, group_end, combine, current);
-            } else if (ep_reduce && !tp_reduce && ep_size > 1u && current.combine_local_cols != 0u &&
-                       static_cast<uint64_t>(current.combine_local_cols) * ep_size == value->feature_count) {
-                try_bind_argmax_consumer(program, group_end, combine, current);
             }
-            bool pushed = false;
-            if (ep_reduce && !tp_reduce) {
-                current.ep_scope = true;
+            if (tp_reduce) {
                 schedule.segments.push_back(current);
-                pushed = true;
-            } else {
-                if (tp_reduce) {
-                    schedule.segments.push_back(current);
-                    pushed = true;
-                }
-                if (ep_reduce) {
-                    TpProgramSegment ep_segment;
-                    ep_segment.dispatch_begin = next_begin;
-                    ep_segment.dispatch_end = next_begin;
-                    ep_segment.producer_end = next_begin;
-                    ep_segment.barrier_after = TpBarrierKind::SumHidden;
-                    ep_segment.ep_scope = true;
-                    ep_segment.combine_value = combine;
-                    schedule.segments.push_back(ep_segment);
-                    pushed = true;
-                }
-            }
-            if (pushed) {
                 current = TpProgramSegment{};
                 current.dispatch_begin = next_begin;
                 i = next_begin;
@@ -368,7 +339,6 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
                 current.fusion_norm_dispatch = UINT32_MAX;
                 current.producer_moe_combine_dispatch = UINT32_MAX;
                 current.producer_moe_sigmoid_dispatch = UINT32_MAX;
-                current.ep_scope = false;
             }
         }
         i = group_end;

@@ -340,14 +340,14 @@ bool Checkpoint::resolve_dfly_single_gpu(int tp_size, bool has_draft) {
     throw std::invalid_argument("SHELF_HY4_DFLY_SINGLE_GPU は 0 または 1 で指定してください");
 }
 Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &layout,
-                       int ep_size, int tp_size, int requested_host_experts, bool requested_moe_cpu,
+                       int tp_size, int requested_host_experts, bool requested_moe_cpu,
                        const std::vector<int> &requested_devices)
-    : owners(layout), has_draft(!draft.empty()), ep(ep_size), tp(tp_size), ranks(0),
+    : owners(layout), has_draft(!draft.empty()), tp(tp_size), ranks(0),
       host_experts(requested_host_experts), moe_cpu(requested_moe_cpu) {
-    require(ep >= 1 && ep <= 4 && tp >= 1 && tp <= 4 / ep, "EP / TP の構成が不正です");
-    ranks = ep * tp;
+    require(tp == 1 || tp == 2 || tp == 4, "TP は 1、2 または 4 に対応します");
+    ranks = tp;
     if (!requested_devices.empty()) {
-        require(static_cast<int>(requested_devices.size()) == ranks, "EP × TP と GPU 数が一致しません");
+        require(static_cast<int>(requested_devices.size()) == ranks, "TP と GPU 数が一致しません");
         for (int r = 0; r < ranks; ++r) {
             devices[r] = requested_devices[r];
         }
@@ -370,15 +370,14 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
     } else {
         require(host_experts > 0 && host_experts <= 511, "ホスト常駐 expert 数は 1〜511 で指定してください");
     }
-    require(!(moe_cpu || host_experts > 0) || (ep == 1 && tp == 1),
-            "CPU MoE / ホスト常駐 expert は EP=1, TP=1 の単一 GPU のみ対応します");
-    require(tp == 1 || tp == 2 || (tp == 4 && ep == 1), "TP は 1、2 または EP 1 × TP 4 に対応します");
+    require(!(moe_cpu || host_experts > 0) || tp == 1,
+            "CPU MoE / ホスト常駐 expert は TP=1 の単一 GPU のみ対応します");
     split_lm_head = lm_head_tp_enabled(ranks);
     dfly_single_gpu = resolve_dfly_single_gpu(tp, has_draft);
     const int mg = moe_groups();
     for (const auto &row : owners)
         for (int owner : row)
-            require(owner >= 0 && owner < mg, "配置表の expert owner が EP 数を超えています");
+            require(owner >= 0 && owner < mg, "配置表の expert owner が範囲外です");
     const auto cfg = read_json(model / "config.json", [](int depth, Json::parse_event_t event, Json &value) {
         return depth != 2 || event != Json::parse_event_t::key || value != "tensor_storage";
     });

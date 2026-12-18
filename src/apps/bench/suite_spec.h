@@ -158,8 +158,6 @@ struct SuiteCliFlags {
     bool model_dir = false;
     bool devices = false;
     bool tp = false;
-    bool ep = false;
-    bool backbone_tp = false;
     bool arena_gib = false;
     bool page_tokens = false;
     bool kv_cache_dtype = false;
@@ -208,8 +206,6 @@ struct SuiteOptions {
     std::string model_dir;
     std::vector<int> devices = {0};
     int tp = 1;
-    int ep = 1;
-    int backbone_tp = 0;
     double arena_gib = 0.0;
     bool arena_auto = true;
     int page_tokens = 16;
@@ -283,8 +279,6 @@ struct SuiteReport {
     std::string model_dir;
     std::vector<int> devices;
     int tp = 1;
-    int ep = 1;
-    int backbone_tp = 0;
     int model_loads = 1;
     double model_load_ms = 0.0;
     double total_wall_ms = 0.0;

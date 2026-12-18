@@ -17,15 +17,11 @@ Result<Qwen35MoeModel> Qwen35MoeModel::load_from_safetensors(
     if (!weights_result.ok()) return weights_result.status();
     Qwen35MoeModelWeights weights = weights_result.release();
 
-    // A rank of an expert-axis split carries its own range, so the invariants are checked
-    // against that range. The plan is the only statement of it.
     const ::shelf::weights::TensorPartitionPlan* plan = options.weights.partition_plan;
     const std::uint32_t matrix_size = plan != nullptr ? plan->tp_size : 1u;
     const std::uint32_t matrix_rank = plan != nullptr ? plan->tp_rank : 0u;
-    const std::uint32_t expert_size = options.ep_size == 0u ? 1u : options.ep_size;
-    const std::uint32_t expert_rank = options.ep_size == 0u ? 0u : options.ep_rank;
     Status validation = validate_qwen35moe_weights(
-        weights, text_config, expert_size, expert_rank, matrix_size, matrix_rank,
+        weights, text_config, matrix_size, matrix_rank,
         options.stage);
     if (!validation.ok()) return validation;
 

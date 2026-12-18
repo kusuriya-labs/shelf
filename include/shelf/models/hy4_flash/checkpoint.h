@@ -56,14 +56,14 @@ inline bool shared_expert_owned(int layer, int rank, int tp_size) {
 
 struct Checkpoint {
     Checkpoint() = default;
-    Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &owners, int ep_size,
+    Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &owners,
                int tp_size, int host_experts = 0, bool moe_cpu = false,
                const std::vector<int> &requested_devices = {});
     const Weight &at(const std::string &key, int rank) const;
     const Weight *find(const std::string &key, int rank) const;
     const std::array<int, 2> *shape_of(const std::string &key, int rank) const;
     bool row_parallel(const std::string &key, int rank) const;
-    int moe_groups() const { return tp == 4 ? 4 : ep; }
+    int moe_groups() const { return tp == 4 ? 4 : 1; }
     void populate_engram(bool lock) const;
     void report_engram_residency(const char *phase) const;
     void drop_weight_file_cache(size_t index) const;
@@ -89,7 +89,6 @@ struct Checkpoint {
     static bool resolve_dfly_single_gpu(int tp_size, bool has_draft);
     Owners owners{};
     bool has_draft = false;
-    int ep = 1;
     int tp = 1;
     int ranks = 1;
     std::array<int, 4> devices{0, 1, 2, 3};

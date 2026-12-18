@@ -164,45 +164,36 @@ Result<MoeExpertGroupWeights> load_moe_expert_group(
 - `logical_shape` / `k_padded` が plan の幾何と一致しない
 - codes / scale payload size が padded 幾何から求められる byte 数と一致しない
 - source の row range が行き先平面を超える
-- source の expert が plan の expert 範囲外（分割 plan の名前がその rank の範囲を指さない）
+- source のエキスパート ID がモデルの範囲外
 - plan の `experts` と `sources` 数が一致しない
 - E8M0 byte 255（NaN）を含む平面
 
 `row_ref_exact` は平面単位で計算される。1 expert を単独で preshuffle した結果と
 byte 一致する（rank-3 でも fold band の判定は expert 毎）。
 
-### expert 軸の分割（rank あたりの平面）
+### エキスパート行列の分割（rank あたりの平面）
 
 routed expert 平面は expert ID の軸と、1 expert 内の matrix 軸を持つ。
-`MoeExpertGroupPlan` が expert ID の範囲と、その範囲の expert に対する matrix 分割の
-両方を保持する。
+各ランクは全エキスパートを扱い、`MoeExpertGroupPlan` が各行列の分割範囲を保持する。
 
 ```cpp
 // models/qwen35/moe/weights/moe_weight_plan.h
 Result<MoeExpertGroupPlan> build_moe_expert_group_plan(
-    const Qwen35MoeTextConfig&, std::size_t layer, uint32_t ep_size, uint32_t ep_rank,
+    const Qwen35MoeTextConfig&, std::size_t layer,
     uint32_t tp_size, uint32_t tp_rank);
 ```
 
-- `experts` はその plan が平面に持つ expert 数、`expert_begin` はその最初の global expert id、
-  `global_experts` は checkpoint の平面 depth であり router が top-k を選ぶ幅。
-  `experts * ep_size == global_experts` と `expert_begin == ep_rank * experts` が contract
+- `experts` はモデルの全エキスパート数であり、ルーターの出力幅と一致する。
 - `tp_size` / `tp_rank` は各 expert の matrix 軸を分割する。gate/up は N を、down は K を
   分割し、`w13_gate_rows` / `w13_up_rows` / `w2_cols` は
   `moe_intermediate_size / tp_size` になる
-- `num_experts` が `ep_size` で割り切れない場合、または
-  `moe_intermediate_size` が `tp_size` で割り切れない場合は `Status::unsupported`。
-  EP の分割は contiguous な expert 範囲のみ（非均等な expert 配分は無い）
-- 4 引数の overload は `ep_size = 1`, `ep_rank = 0` の TP-only 構成を表す
-- source の名前は global expert id を保つ（checkpoint の名前は global 単位）。集約時の
-  行き先 slot は `expert - expert_begin`
+- `moe_intermediate_size` が `tp_size` で割り切れない場合は `Status::unsupported` を返す。
+- source の名前と格納先のスロットにはチェックポイントのエキスパート ID を使う。
 - source は `source_row_offset` / `source_col_offset` / `source_col_extent` を持ち、
   gate/up は N の、down は K の local tile だけを読む
 - local tile は `materialize_rank_local_canonical` で canonical から切り出し、MXFP4
   native preshuffle はその local tile に対して行う。1 expert の layout は TP で
   N / K が変わるため、rank 平面の byte 列を単一 GPU の平面と直接比較しない
-- qwen35/moe の EP 単独構成は backbone を複製する。EP rank を backbone の TP 軸に
-  使う axes overlap は現在 qwen4exp だけが実装している
 
 ## 4. 対象 checkpoint の幾何アンカー
 
@@ -426,19 +417,7 @@ scan は `tile_counts` を**消費してゼロに戻す**。層を跨いだ rout
 使うが、層毎の memset launch は足さない（消費を張った契約は `test_moe_router` の chained
 round case）。
 
-**expert 軸を分割した rank の routing**。`launch_moe_router` は logits 幅（model 全体の
-expert 数）で softmax / top-k / 再正規化を行い、`expert_begin` から `owned_experts` 個の
-範囲だけで plan を作る。範囲内の選択は `sel_expert` へ**範囲内の index** を書き、範囲外の
-選択は `kMoeSlotNotOwned`（-1）を書く。`sel_weight` は全 selection に対する再正規化値のまま
-どの rank でも同じなので、rank の combine 出力は部分和となり、その和が分割しない run と
-同じ値になる（barrier の f32 累積 → 1 回だけ bf16 へ丸める契約は
-[multi-gpu.md](multi-gpu.md) の collective 節）。
-`moe_slot_scatter_kernel` はマーカーの slot を plan に載せず `slot_row_of` へ -1 を書く。
-`tile_counts`・`expert_row_begin`・`group_expert`・grouped 行容量は `owned_experts` 基準で、
-plan scratch と activation 平面もその分だけ小さくなる（footprint は
-`moe_executor_grouped_bytes(config, rows, tp_size)`）。
-`moe_combine_kernel` は `slot_row_of < 0` の行を加算しないので、combine 側の契約は変わらない。
-選択の順序・決定順・non-finite 契約は分割前後で同一である。
+各ランクはルーターの全出力から同じ上位候補を選び、重みを再正規化する。各エキスパートが処理する行と順序は全ランクで一致する。行列積の部分和は [TP グループ](multi-gpu.md)で合算する。
 
 slot は (token, 選択 expert) の組で、数は正確に `rows * top_k`。slot は expert 昇順、
 同一 expert 内は token 昇順で番号付けする。さらにその slot 空間を
@@ -596,10 +575,6 @@ routing round を使う全 dispatch が同じ range を指す。
 `scratch_top_k` を持つ。offset そのものを binding に写さず、consumer は同じ
 `MoePlanScratch::make` を呼んで offset を導く（二重に持たせない）。
 `tokens` はその program の bucket の token rows なので、確保容量と読む容量がズレない。
-`MOE_ROUTER` の binding だけが `scratch_logit_experts` と `scratch_expert_begin` を持つ。
-expert 軸を分割した rank では logits 幅（model 全体の expert 数）と plan の深さ
-（`scratch_experts`）が異なるためで、0 は「logits 幅は plan の深さと同じ」を意味する
-（§6 の分割契約。scan / scatter の binding は local 幅のみを見る）。
 
 `Program::validate()` は `scratch_slot` が range を指すことと geometry が非ゼロであることを
 検証し、program は `plan_scratch_slot` を持つ。
@@ -678,15 +653,12 @@ workspace range や workspace storage の value と重ならないことを検�
 
 - 入口で `validate_qwen35moe_weights` を通す。load 済みの weight に対しても lowering は
   自分の graph の幾何を保つため、検証を省略しない。
-- `Qwen35MoeLowerOptions` に tensor partition フィールドは無い。MoE の lowering は 1 device を
-  前提とする（rank-3 expert 平面は partition contract の外。§5 と同じ理由）。
+- `Qwen35MoeLowerOptions` の `tp_size` と `tp_rank` で各ランクの行列幅を決める。
   `emit_normed_token_hidden` は target graph の external output を 1 本増やす
   （[mtp.md](mtp.md) の target graph 節）。rope は config の `rope_theta` /
   `partial_rotary_factor` と options の `rope_attention_factor` から決める。
 - `pg.grouped_row_shape = {num_experts, num_experts_per_tok}` を 1 度だけ宣言する。
-  value にも node にも容量は書かない（§6-1）。expert 軸を分割した rank では
-  `{local_experts, top_k}` になり、`MoeRouterNode` が logits 幅としての `experts` と
-  その rank の `local_experts` / `expert_begin` を併せ持つ（§3「expert 軸の分割」）。
+  各 TP ランクが同じエキスパート数を使う（§3「エキスパート行列の分割」）。
   分割時は `MOE_COMBINE` node に `tp_combine = 1` を立て、combine 出力を collective point
   にする（`o_proj` / `gdn_out` と同じ機構。単一 device では execution schedule を作らない
   ため、この annotation は inert）。
@@ -727,16 +699,16 @@ Qwen3.5 / 3.6 MoE EXL3-INT8 の単一リクエスト・単一行 AR decode（`ac
 | test | label | 固定する内容 |
 | --- | --- | --- |
 | `test_moe_config` | `cpu;required` | MoE field の読込、`num_experts > 0` が正本、dense config の拒否、`intermediate_size` 併記拒否、`output_gate_type` を宣言した config も受理すること。`Qwen35MoeTextConfig` に dense 幅フィールドが無く `Qwen35TextConfig` に expert フィールドが無いことを concept + `static_assert` で固定 |
-| `test_moe_weight_plan` | `cpu;required` | plan の幾何・stride・平面サイズ、実測 payload との一致、source の file order と gate 先行 row range 、expert 軸分割の plan（rank の contiguous 範囲・global 名を持つ source・平面 depth）、TP の matrix 分割（gate/up の local N、down の local K、source の local tile）、`num_experts` が ep_size で割れない場合と `moe_intermediate_size` が tp_size で割れない場合の拒否（4 引数 overload は TP-only） |
+| `test_moe_weight_plan` | `cpu;required` | 行列の形状、ストライド、容量、全エキスパートの読み込み順、TP による N / K 分割と不正な中間幅の拒否 |
 | `test_moe_expert_slice_fixture` | `cpu;required` | 合成 checkpoint の shard 内連続配置、manifest の logical / 物理名契約、payload bit 一致 |
 | `test_moe_expert_load` | `gpu1;required` | GPU 常駐平面が native block layout、expert 単位で dense path と bit 一致、`row_ref_exact` の平面別判定、arena 使用量、不受理条件 |
-| `test_moe_router` | `gpu1;required` | softmax/top-k/renorm の決定順（同値は小 index）、group table と slot→group row 写像の不変条件、padding 行 = -1、実行間 bit 一致、容量 bound、外部 zeroing なしの 2 つ目の round が同じ plan になること（scan が `tile_counts` を消費する契約）、non-finite logits で expert index が `[0, experts)` に収まり weight が finite であること、その round が error word へ `NUMERIC_ERROR` を立てること（有限 logits では word が立たないことも一緒に固定）。expert 軸分割では、同じ logits で unsplit と 2 rank を比べ、選択と再正規化 weight が全 slot で完全一致、`sel_expert` が local index か `kMoeSlotNotOwned`、slot がちょうど一方の rank でのみ group row を持つ、両 rank の slot 数の和が全 slot と一致、`group_expert` が local 平面を指すことを固定。範囲外の owned 範囲を要求する launch の拒否も固定 |
+| `test_moe_router` | `gpu1;required` | 上位候補の決定順、重みの再正規化、スロットと行の対応、パディング、カウンターの再利用、非有限値の検出、512 エキスパートの融合経路と個別起動の比較 |
 | `test_moe_grouped_linear` | `gpu1;required` | grouped w13 / w2 が GPU の使った operand の double 参照へ bf16 exact 1.0000、`group_rows[g]` 超の行を書かない、fold / unfold が bit 一致（厳密帯域内）、plan 由来の expert 選択（空 expert・複数 group・skew routing） |
 | `test_moe_combine` | `gpu1;required` | expert 昇順 f32 蓄積との bit 一致、shared expert の gate 値を最後に加算（gate 平面は padded row stride で置く case を含む。packed 前提だと 2 行目以降が壊れる）、順序を判別する工作例（ascending 0 / descending 2）、入力の不受理条件 |
 | `test_qwen35moe_model_load` | `gpu1;required` | model-level MoE load: 単一 layer 配列で backbone（layernorm / attention）と MoE FFN（router・rank-3 expert 平面・shared expert）が plan の幾何・stride・row_ref と一致、shared expert が routed expert と異なる `shared_expert_intermediate_size` を持つ checkpoint も受理し routed 幅へ偽装は拒否、layer topology 違反 / backbone tensor 欠落 / layer 数不一致の拒否、factory が dense weight を持たないこと、dense loader による MoE config 拒否と MoE loader による dense config 拒否、`moe_ffn_weights_match` の tamper 検知。TP rank load では全 expert を保持したまま gate/up の N と down の K が半幅になり、shared expert が半幅で partition を持ち、router は全 expert 数のまま、rank の weights が whole-model invariant を通らないことを固定。dense / MoE FFN フィールドの非共存と `HybridLoadOptions` の MTP フィールド不在、`Qwen35MoeLoadOptions` の MTP フィールド存在を `static_assert` で固定 |
 | `test_qwen35moe_spec_verify_rollback` | `gpu1;required` | 合成 MoE checkpoint で `SPEC_VERIFY` 8 行の logits / token が 1 行 `DECODE` の逐次実行と一致（相対誤差 5e-3 未満・token 完全一致）、部分受理後に conv 復元・GDN compact log commit・KV rollback した系列の次の `DECODE` が AR 系列と一致すること |
 | `test_qwen35moe_lowering` | `gpu1;required` | 合成 MoE checkpoint（GDN 層と full attention 層を含む）を load して lower し、graph 構造を固定: `grouped_row_shape`、層ごとの FFN node 列、fused 平面を 2 view で読むこと、group-row value の数と幅、expert 平面が rank-3 native stride で weight table へ入ること、router が f32 / experts 列の logits を読むこと、combine の行空間 crossing、head の外部出力 4 本の shape と順。bucket R16 の `build_program` で dispatch 数・plan scratch 1 本・group row 容量 96 行・view の slot / offset を固定。さらに hidden tap（inner 層は受理、最終層と range 外は拒否）、expert 数 1 化・shared expert 幅偽装・top_k > experts・batch stride 偽装の各拒否 |
-| `test_qwen35moe_tensor_parallel_plan` | `cpu;required` | rank の matrix axis partition plan: shared expert の gate / up が axis 0、down が axis 1 で分割されること、router と `shared_expert_gate` が plan に入らないこと（分割すると rank が別の expert 集合を選ぶため）、routed expert が plan に入らないこと、backbone entries が dense plan と byte 単位で一致すること、lm_head の vocab 分割と tied 時の不在、`num_experts` / `shared_expert_intermediate_size` / head 数が tp_size で割れない場合の拒否 |
+| `test_qwen35moe_tensor_parallel_plan` | `cpu;required` | rank の matrix axis partition plan: shared expert の gate / up が axis 0、down が axis 1 で分割されること、router と `shared_expert_gate` が plan に入らないこと（分割すると rank が別の expert 集合を選ぶため）、routed expert が plan に入らないこと、backbone entries が dense plan と byte 単位で一致すること、lm_head の vocab 分割と tied 時の不在、`shared_expert_intermediate_size` / head 数が tp_size で割れない場合の拒否 |
 | `test_grouped_row_shape` | `cpu;required` | group row 容量の数値（rows=1 / experts=256 / top_k=8 → group 8・group row 128 など）と不変条件（group 数は slot 数を超えない・容量は slot 数を覆う・16 の倍数）、`GROUPED_ROWS` value の binding 行数が容量基準になること、`grouped_row_shape` 未宣言の graph を graph 検証と `build_program` の両方が拒否すること、dense graph に grouped 行空間が現れないこと |
 | `test_program_moe_plan` | `cpu;required` | 1 MoE FFN の graph / program 配線: `MOE_ROUTER` 1 node から 3 dispatch・grouped linear 1 node から量子化+grouped の 2 dispatch・combine まで dispatch 列で固定、plan scratch が workspace に 1 本だけ確保され scratch を読む 7 dispatch すべてが同じ range を指すこと、fused 出力と activation 平面が group row 容量で確保されること、router が shape と不一致・combine が TOKEN_ROWS を読む・weight が rank-2・`k_padded` が平面 padding と不一致、いずれも拒否 |
 | `test_moe_program_execute` | `gpu1;required` | 実測 geometry（experts 256・top_k 8・hidden 2048・moe_inter 512）の 1 MoE FFN を program 経由で実行し、同じ kernel を直接呼んだ参照路径と combine 出力が bit 一致。9 dispatch すべて optimized path を通り、同一 workspace での 2 回目の実行が 1 回目と一致（plan scratch の zeroing が効いていることの固定）。logits の 1 entry が NaN の run が fault せず error word が `NUMERIC_ERROR` になり、clean な run では word が COMPLETE のままなこと |
@@ -796,11 +768,11 @@ decode は `shelf-compute` で通る。実行の経緯と計測値は `docs/rese
   `test_paged_attention_split_reduce_exact`（q_per_kv 6 / 8）が対にする（経緯と計測は
   `docs/research/20261104/moe_rmsnorm_paged_attention_allowlist.md` と
   `docs/research/20261105/moe_fp8_kv.md`）
-- MoE の TP / EP 分割は weight load・lowering・program・kernel・executor・multi-rank
+- MoE の TP 分割は weight load・lowering・program・kernel・executor・multi-rank
   runtime まで配線済みである。`test_qwen35moe_tp_execution` が 2 GPU で TP=1 と TP=2 の
   greedy 一致、routed expert の N / K 分割、shared expert と KV の local geometry を
-  検証する（契約は §3「expert 軸の分割」と §6 の routing、
-  [multi-gpu.md](multi-gpu.md) の expert 分割節）。multi-rank runtime は
+  検証する（契約は §3「エキスパート行列の分割」と §6 の routing、
+  [multi-gpu.md](multi-gpu.md) の行列分割の節）。multi-rank runtime は
   `shelf::qwen35` にあるので family をまたぐ判断は持てず、rank の model は
   `shelf::models::TpRankModel` 経由で注入される（builder の選択は `shelf::models`）
 - pipeline parallel は layer 範囲の分割で対応する。stage は `Qwen35MoeLoadOptions::stage` の

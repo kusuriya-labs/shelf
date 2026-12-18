@@ -69,12 +69,8 @@ struct ComputeOptions {
     unsigned long prefill_decode_interval = 1;
     std::vector<int> devices = {0};
     unsigned long tp = 1;
-    unsigned long expert_parallel = 1;
-    unsigned long backbone_tp = 0;
     unsigned long pipeline_parallel = 1;
     bool tp_explicit = false;
-    bool expert_parallel_explicit = false;
-    bool backbone_tp_explicit = false;
     bool pipeline_parallel_explicit = false;
     bool parallel_auto = false;
     bool resolve_parallel_only = false;
@@ -153,7 +149,7 @@ inline constexpr int kComputeParseError = 2;
 
 inline bool compute_ngram_enabled(const ComputeOptions& opt) {
     return opt.ngram || (opt.mtp && !opt.no_ngram && opt.tp == 1 &&
-                         opt.expert_parallel == 1 && opt.pipeline_parallel == 1);
+                         opt.pipeline_parallel == 1);
 }
 
 inline bool compute_dflash_enabled(const ComputeOptions& opt) {

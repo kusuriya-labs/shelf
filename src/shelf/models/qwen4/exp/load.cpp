@@ -121,29 +121,18 @@ bool quantized_lm_head_shardable(const QuantizedLmHeadSummary& head,
 Result<TensorPartitionPlan> build_tp_plan(const Qwen4TextConfig& config,
                                           std::uint32_t tp_size,
                                           std::uint32_t tp_rank,
-                                          std::uint32_t backbone_tp_size,
-                                          std::uint32_t backbone_tp_rank,
                                           std::uint32_t lm_head_tp_size,
                                           std::uint32_t lm_head_tp_rank,
                                           bool shard_lm_head,
-                                          std::uint32_t ep_size,
                                           bool shard_mtp) {
-    if (ep_size == 0u) ep_size = 1u;
-    if (config.ffn.num_experts == 0u || (config.ffn.num_experts % ep_size) != 0u) {
-        return Status::unsupported("Qwen4Exp num_experts must divide by ep_size",
-                                   __FILE__, __LINE__);
-    }
     Qwen4TpPlanRequest request;
     request.tp_size = tp_size;
     request.tp_rank = tp_rank;
-    request.backbone_tp_size = backbone_tp_size;
-    request.backbone_tp_rank = backbone_tp_rank;
     request.lm_head_tp_size = lm_head_tp_size;
     request.lm_head_tp_rank = lm_head_tp_rank;
     request.shard_lm_head = shard_lm_head;
     request.shard_mtp = shard_mtp;
-    request.shard_shared_expert =
-        qwen4_should_shard_shared_expert(tp_size, ep_size, backbone_tp_size);
+    request.shard_shared_expert = tp_size > 1u;
     return build_qwen4_tp_plan(config, request);
 }
 
@@ -151,7 +140,6 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
                                         const std::string& prefix,
                                         const char* projection,
                                         std::uint32_t local_experts,
-                                        std::uint32_t expert_begin,
                                         std::uint32_t k,
                                         std::uint32_t n,
                                         std::uint32_t host_experts,
@@ -194,7 +182,7 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
     req.per_expert_names.reserve(local_experts);
     for (std::uint32_t local = 0; local < local_experts; ++local) {
         req.per_expert_names.push_back(
-            prefix + "mlp.experts." + std::to_string(expert_begin + local) + "." +
+            prefix + "mlp.experts." + std::to_string(local) + "." +
             projection + ".weight");
     }
     req.expert_count = local_experts;
@@ -268,18 +256,16 @@ Status load_routed_moe(const qqb::QuantizedModelReader& reader, const std::strin
                 std::uint32_t tp_rank, std::uint32_t host_experts,
                 shelf::weights::PinnedHostArena& host_arena, GpuArena& arena,
                 hipStream_t stream,
-                Qwen4ExpMoeWeights& out, std::uint32_t ep_size,
-                std::uint32_t ep_rank) {
+                Qwen4ExpMoeWeights& out) {
     const auto load_plane = [&](const char* projection, std::uint32_t local_experts,
-                                std::uint32_t expert_begin, std::uint32_t k,
+                                std::uint32_t k,
                                 std::uint32_t n, shelf::weights::MatrixWeight& host_plane,
                                 std::uint32_t plane_tp_size, std::uint32_t plane_tp_rank) {
-        return load_expert_matrix(reader, prefix, projection, local_experts, expert_begin, k,
+        return load_expert_matrix(reader, prefix, projection, local_experts, k,
                                   n, host_experts, host_arena, arena, stream, host_plane,
                                   plane_tp_size, plane_tp_rank);
     };
-    return ::shelf::qwen4::moe::load_routed_experts(config, tp_size, tp_rank, ep_size,
-                                                    ep_rank, out, load_plane);
+    return ::shelf::qwen4::moe::load_routed_experts(config, tp_size, tp_rank, out, load_plane);
 }
 
 Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& prefix,
@@ -287,13 +273,12 @@ Status load_moe(const qqb::QuantizedModelReader& reader, const std::string& pref
                 std::uint32_t tp_rank, std::uint32_t host_experts,
                 shelf::weights::PinnedHostArena& host_arena, GpuArena& arena,
                 hipStream_t stream, const WeightLoadOptions& options,
-                Qwen4ExpMoeWeights& out, std::uint32_t ep_size = 0u,
-                std::uint32_t ep_rank = 0u, bool load_shared_weights = true) {
+                Qwen4ExpMoeWeights& out, bool load_shared_weights = true) {
     Status st = load_shared_moe(reader, prefix, arena, stream, options, out,
                                 load_shared_weights);
     if (!st.ok()) return st;
     return load_routed_moe(reader, prefix, config, tp_size, tp_rank, host_experts,
-                           host_arena, arena, stream, out, ep_size, ep_rank);
+                           host_arena, arena, stream, out);
 }
 
 }  // namespace
@@ -305,10 +290,9 @@ static bool cpu_has_f16c() {
 
 std::vector<std::string> qwen4exp_rank_logical_names(
     const Qwen4TextConfig& config, std::uint32_t, std::uint32_t,
-    bool load_mtp, bool mtp_only, const ::shelf::runtime::PipelineStage& stage,
-    std::uint32_t ep_size, std::uint32_t ep_rank, bool mtp_split) {
+    bool load_mtp, bool mtp_only, const ::shelf::runtime::PipelineStage& stage) {
     return ::shelf::qwen4::rank_logical_names_for(
-        config, load_mtp, mtp_only, stage, ep_size, ep_rank, mtp_split);
+        config, load_mtp, mtp_only, stage);
 }
 
 Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
@@ -325,13 +309,10 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     auto config_result = moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) return config_result.status();
     const Qwen4TextConfig& config = config_result.value();
-    const std::uint32_t ep_size =
-        options.ep_size == 0u ? 1u : options.ep_size;
-    const std::uint32_t ep_rank = options.ep_rank;
     const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
     const bool hybrid = shelf::core::process_runtime_tuning().moe_cpu ||
         (cpu_mode != nullptr && std::strcmp(cpu_mode, "1") == 0);
-    if (hybrid && (options.tp_size != 1 || ep_size != 1 || options.stage.enabled))
+    if (hybrid && (options.tp_size != 1 || options.stage.enabled))
         return Status::unsupported("CPU MoE requires single-device execution", __FILE__, __LINE__);
     if (hybrid && (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")
                    || !cpu_has_f16c()))
@@ -339,7 +320,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     unsigned host_experts = options.moe_host_experts;
     if (options.stage.enabled && options.tp_size > 1u) {
         return Status::unsupported(
-            "a pipeline stage of a Qwen4Exp expert-axis rank is not wired", __FILE__, __LINE__);
+            "a pipeline stage of a Qwen4Exp TP rank is not supported", __FILE__, __LINE__);
     }
     if (options.stage.enabled && options.load_mtp) {
         return Status::unsupported(
@@ -351,36 +332,26 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
         return Status::invalid_argument("invalid pipeline stage range", __FILE__, __LINE__);
     }
 
-    const std::uint32_t backbone_tp_size = options.backbone_tp_size != 0u
-        ? options.backbone_tp_size
-        : options.tp_size;
-    const std::uint32_t backbone_tp_rank = options.backbone_tp_size != 0u
-        ? options.backbone_tp_rank
-        : options.tp_rank;
     const std::uint32_t lm_head_tp_size = options.lm_head_tp_size != 0u
         ? options.lm_head_tp_size
-        : backbone_tp_size;
+        : options.tp_size;
     const std::uint32_t lm_head_tp_rank = options.lm_head_tp_size != 0u
         ? options.lm_head_tp_rank
-        : backbone_tp_rank;
+        : options.tp_rank;
     QuantizedLmHeadSummary lm_head_summary;
     const bool shard_lm_head =
         !config.tie_word_embeddings && read_quantized_lm_head_summary(model_dir, lm_head_summary) &&
         quantized_lm_head_shardable(lm_head_summary, lm_head_tp_size);
     auto plan_result = build_tp_plan(config, options.tp_size, options.tp_rank,
-                                     backbone_tp_size, backbone_tp_rank,
                                      lm_head_tp_size, lm_head_tp_rank, shard_lm_head,
-                                     ep_size, options.mtp_split);
+                                     options.mtp_split);
     if (!plan_result.ok()) return plan_result.status();
     const TensorPartitionPlan& plan = plan_result.value();
 
     Qwen4RankReaderRequest reader_request;
     reader_request.load_mtp = options.load_mtp;
     reader_request.mtp_only = options.mtp_only;
-    reader_request.mtp_split = options.mtp_split;
     reader_request.verify_quantized_payload_crc = options.verify_quantized_payload_crc;
-    reader_request.ep_size = ep_size;
-    reader_request.ep_rank = ep_rank;
     reader_request.stage = options.stage;
     auto opened =
         open_qwen4_rank_reader(model_dir, config, plan, reader_request);
@@ -393,31 +364,24 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     out.ffn.resize(config.num_hidden_layers);
     out.mtp_split = options.mtp_split;
 
-    const bool ep_active = options.ep_enabled || ep_size > 1u;
     const bool shard_shared =
-        qwen4_should_shard_shared_expert(options.tp_size, ep_size, backbone_tp_size) &&
         qwen4_shared_expert_shardable(config.ffn.shared_expert_intermediate_size,
-                                      backbone_tp_size);
+                                      options.tp_size);
     const auto emit_ffn = [&](const qqb::QuantizedModelReader& layer_reader,
-                              const std::string& prefix, std::size_t layer_idx,
+                              const std::string& prefix,
                               const WeightLoadOptions& layer_options,
                               Qwen4ExpMoeWeights& ffn) {
         const bool unsplit_mtp = !options.mtp_split && prefix == "mtp.layers.0.";
         const std::uint32_t eff_tp = unsplit_mtp ? 1u : options.tp_size;
         const std::uint32_t eff_tp_rank = unsplit_mtp ? 0u : options.tp_rank;
-        const std::uint32_t eff_ep = unsplit_mtp ? 1u : ep_size;
-        const std::uint32_t eff_ep_rank = unsplit_mtp ? 0u : ep_rank;
-        const bool eff_ep_active = !unsplit_mtp && ep_active;
-        const std::uint32_t eff_bb_rank = unsplit_mtp ? 0u : backbone_tp_rank;
         const bool eff_shared_sharded = !unsplit_mtp && shard_shared;
         const bool load_shared = qwen4_layer_owns_shared_expert(
-            layer_idx, eff_shared_sharded, eff_bb_rank, eff_ep_active, eff_ep,
-            eff_ep_rank, eff_tp);
+            eff_shared_sharded, eff_tp_rank);
         return hybrid
             ? load_shared_moe(layer_reader, prefix, arena, stream, layer_options, ffn, load_shared)
             : load_moe(layer_reader, prefix, config, eff_tp, eff_tp_rank,
                        options.moe_host_experts, out.expert_host, arena, stream,
-                       layer_options, ffn, eff_ep, eff_ep_rank, load_shared);
+                       layer_options, ffn, load_shared);
     };
 
     Qwen4RankLoadOptions rank_options;
@@ -428,8 +392,6 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
         options.quantize_lm_head_int8_w32 &&
         !(options.tp_size == 1u && ::shelf::qwen4::clef::has_clef_head_files(model_dir));
     rank_options.tp_rank = options.tp_rank;
-    rank_options.ep_size = ep_size;
-    rank_options.ep_rank = ep_rank;
     rank_options.stage = options.stage;
     rank_options.tag = "Qwen4Exp";
     Status st = load_qwen4_rank_body(reader, config, rank_options, weight_options, arena,
@@ -470,7 +432,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
                      total - host_experts, host_experts, static_cast<unsigned long long>(slot_bytes));
         for (std::size_t l = 0; l < config.num_hidden_layers; ++l) {
             st = load_routed_moe(reader, layer_prefix(l), config, 1, 0, host_experts,
-                                 out.expert_host, arena, stream, out.ffn[l], 1, 0);
+                                 out.expert_host, arena, stream, out.ffn[l]);
             if (!st.ok()) return st;
             const auto e = hipStreamSynchronize(stream);
             if (e != hipSuccess) return Status::hip_error("CPU MoE expert load", hipGetErrorString(e), __FILE__, __LINE__);
@@ -480,9 +442,8 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
         return out;
     }
 
-    const std::uint32_t global_experts =
+    const std::uint32_t local_experts =
         static_cast<std::uint32_t>(config.ffn.num_experts);
-    const std::uint32_t local_experts = global_experts / ep_size;
     if (options.moe_host_experts >= local_experts && options.moe_host_experts != 0u) {
         return Status::invalid_argument(
             "Qwen4Exp moe_host_experts must leave at least one VRAM expert", __FILE__,
@@ -533,8 +494,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
 
     Status valid = options.stage.enabled
         ? validate_qwen4exp_stage(out, config, options.stage)
-        : validate_qwen4exp_rank(out, config, backbone_tp_size, backbone_tp_rank,
-                                 ep_size, ep_rank, options.tp_size,
+        : validate_qwen4exp_rank(out, config, options.tp_size, options.tp_rank,
                                  lm_head_tp_size, lm_head_tp_rank);
     if (!valid.ok()) return valid;
     return out;
@@ -748,31 +708,8 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
                               const Qwen4TextConfig& config,
                               std::uint32_t tp_size,
                               std::uint32_t tp_rank,
-                              std::uint32_t ep_size,
-                              std::uint32_t ep_rank,
-                              std::uint32_t expert_tp_size,
                               std::uint32_t lm_head_tp_size,
                               std::uint32_t lm_head_tp_rank) {
-    if (ep_size == 0u) {
-        ep_size = 1u;
-        ep_rank = 0u;
-    }
-    if (expert_tp_size == 0u) expert_tp_size = tp_size;
-    if ((expert_tp_size != 1u && expert_tp_size != 2u && expert_tp_size != 4u) ||
-        (config.ffn.num_experts % expert_tp_size) != 0u) {
-        return Status::unsupported("Qwen4Exp expert TP supports 1, 2 or 4", __FILE__,
-                                   __LINE__);
-    }
-    if (ep_size != 0u &&
-        ((ep_size != 1u && ep_size != 2u && ep_size != 4u) ||
-         (config.ffn.num_experts % ep_size) != 0u)) {
-        return Status::unsupported("Qwen4Exp validation supports ep_size 1, 2 or 4", __FILE__,
-                                   __LINE__);
-    }
-    if (ep_size != 0u && ep_rank >= ep_size) {
-        return Status::invalid_argument("Qwen4Exp validation ep_rank out of range", __FILE__,
-                                        __LINE__);
-    }
     if (tp_size != 1u && tp_size != 2u && tp_size != 4u) {
         return Status::unsupported("Qwen4Exp validation supports tp_size 1, 2 or 4", __FILE__,
                                    __LINE__);
@@ -790,24 +727,21 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
     const std::uint32_t lowrank = static_cast<std::uint32_t>(config.hc_lowrank);
     const std::uint32_t stream_width = hc_count * hidden;
     const std::uint32_t vocab = static_cast<std::uint32_t>(config.vocab_size);
-    const std::uint32_t global_experts = static_cast<std::uint32_t>(config.ffn.num_experts);
-    if (ep_size == 0u) ep_size = tp_size;
-    const std::uint32_t local_experts = global_experts / ep_size;
-    const std::uint32_t expert_begin = ep_rank * local_experts;
+    const std::uint32_t local_experts = static_cast<std::uint32_t>(config.ffn.num_experts);
     const std::uint32_t intermediate =
         static_cast<std::uint32_t>(config.ffn.moe_intermediate_size);
     const bool mod4_experts =
         !weights.ffn.empty() &&
         weights.ffn[0].gate_experts.exl3_mod4_packed != 0u &&
-        shelf::quantization::exl3::exl3_mod4_needed(intermediate, expert_tp_size);
-    if (!mod4_experts && (intermediate % expert_tp_size) != 0u) {
+        shelf::quantization::exl3::exl3_mod4_needed(intermediate, tp_size);
+    if (!mod4_experts && (intermediate % tp_size) != 0u) {
         return Status::unsupported(
-            "Qwen4Exp routed expert intermediate size must divide by expert_tp_size",
+            "Qwen4Exp routed expert intermediate size must divide by tp_size",
             __FILE__, __LINE__);
     }
     const std::uint32_t local_intermediate = mod4_experts
-        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate, expert_tp_size)
-        : (intermediate / expert_tp_size);
+        ? shelf::quantization::exl3::exl3_mod4_max_local_width(intermediate, tp_size)
+        : (intermediate / tp_size);
     const std::uint32_t shared_intermediate =
         static_cast<std::uint32_t>(config.ffn.shared_expert_intermediate_size);
 
@@ -950,11 +884,11 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
             if (!st.ok()) return st;
         }
 
-        st = expect_matrix(ffn.router, global_experts, hidden, "mlp.gate");
+        st = expect_matrix(ffn.router, local_experts, hidden, "mlp.gate");
         if (!st.ok()) return st;
         const bool shared_sharded = ffn.shared_gate_proj.partition.has_value();
         const bool owns_shared = qwen4_layer_owns_shared_expert(
-            layer, shared_sharded, tp_rank, ep_size > 1u, ep_size, ep_rank, expert_tp_size);
+            shared_sharded, tp_rank);
         if (owns_shared) {
             st = expect_matrix(ffn.shared_gate, 1u, hidden, "mlp.shared_expert_gate");
             if (!st.ok()) return st;
@@ -981,10 +915,8 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
                 "Qwen4Exp unexpected unowned shared_expert weights", __FILE__, __LINE__);
         }
 
-        if (ffn.experts.global_experts != global_experts ||
-            ffn.experts.local_experts != local_experts ||
-            ffn.experts.expert_begin != expert_begin) {
-            return Status::invalid_argument("Qwen4Exp expert range mismatch", __FILE__,
+        if (ffn.num_experts != local_experts) {
+            return Status::invalid_argument("Qwen4Exp expert count mismatch", __FILE__,
                                             __LINE__);
         }
         st = expect_experts(ffn.gate_experts, ffn.gate_experts_host, local_experts,

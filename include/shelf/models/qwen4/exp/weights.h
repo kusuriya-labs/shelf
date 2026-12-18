@@ -21,8 +21,7 @@ using Qwen4ExpLoadOptions = ::shelf::qwen4::Qwen4LoadOptions;
 std::vector<std::string> qwen4exp_rank_logical_names(
     const Qwen4TextConfig& config, std::uint32_t tp_size, std::uint32_t tp_rank,
     bool load_mtp = false, bool mtp_only = false,
-    const shelf::runtime::PipelineStage& stage = {},
-    std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u, bool mtp_split = false);
+    const shelf::runtime::PipelineStage& stage = {});
 
 using ::shelf::qwen4::moe::exl3_linear_shape;
 using ::shelf::qwen4::moe::mtp_exl3_linear_shape;
@@ -37,8 +36,6 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
 Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
                               const Qwen4TextConfig& config,
                               std::uint32_t tp_size, std::uint32_t tp_rank,
-                              std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u,
-                              std::uint32_t expert_tp_size = 0u,
                               std::uint32_t lm_head_tp_size = 0u,
                               std::uint32_t lm_head_tp_rank = 0u);
 

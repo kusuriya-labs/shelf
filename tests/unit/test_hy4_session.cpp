@@ -271,16 +271,17 @@ static void test_dfly_single_gpu_and_head_screen_config() {
         if (disabled_hot.dfly_head_overhead_bytes(r) || disabled_hot.dfly_head_full_kmajor)
             throw std::runtime_error("無効な head_screen にメモリを予約しています");
 
+    const auto quarter_head = tp4_opt_in.dfly_head_overhead_bytes(0);
     model.tp = 2;
-    model.ep = 2;
+    model.ranks = 2;
     Residency tp2_sharded(model, 32, 2);
     if (!tp2_sharded.dfly_head_screen || !tp2_sharded.dfly_head_screen_sharded ||
         tp2_sharded.dfly_head_overhead_bytes(0) == 0 ||
         tp2_sharded.dfly_head_overhead_bytes(1) != tp2_sharded.dfly_head_overhead_bytes(0) ||
-        tp2_sharded.dfly_head_overhead_bytes(0) > (110ull << 20))
+        tp2_sharded.dfly_head_overhead_bytes(0) != 2 * quarter_head)
         throw std::runtime_error("TP=2 の分散 head screen 設定または VRAM 予約サイズが不正です");
     model.tp = 4;
-    model.ep = 1;
+    model.ranks = 4;
 
     model.dfly_single_gpu = true;
     Residency single_hot32(model, 32, 2);

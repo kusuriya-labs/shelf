@@ -444,7 +444,7 @@ int main() {
         check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 24u, 128u, 128u),
               "chunk_geo tp2 8/24");
         check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 16u, 32u, 128u, 128u),
-              "chunk_geo ep2 16/32");
+              "chunk_geo tp2 16/32");
         check(dflash2_gdn_rank_chunk_geometry_supported(4u, false, 4u, 12u, 128u, 128u),
               "chunk_geo tp4 4/12");
         check(dflash2_gdn_rank_chunk_geometry_supported(4u, false, 4u, 8u, 128u, 128u),
@@ -467,14 +467,9 @@ int main() {
               "chunk_geo tp2 split heads");
         check(!dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 24u, 128u, 128u, &tp),
               "chunk_geo rejects inconsistent value heads");
-        tp.ep_enabled = true;
-        tp.ep_size = 2u;
-        tp.axes_overlap = true;
-        check(!dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 16u, 128u, 128u, &tp),
-              "chunk_geo ep2 overlap uses snapshots");
         tp.local_gdn_value_heads = 24u;
         check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 24u, 128u, 128u, &tp),
-              "chunk_geo ep2 overlap 8/24");
+              "chunk_geo tp2 8/24");
         shelf::runtime::DFlash2SpecDecoder empty_dec;
         check(!dflash2_chunk_geometry_supported(empty_dec), "chunk_geo rejects empty ranks");
         empty_dec.gdn_ranks.resize(2u);

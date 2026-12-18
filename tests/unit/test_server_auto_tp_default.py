@@ -177,20 +177,18 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             q4 = self._write_dir(root, "q4_exl3", _qwen4_35b_config(quant_method="exl3"))
 
             o1 = server.parse_args(["--model-dir", str(q4)])
-            self.assertEqual((o1.tensor_parallel, o1.expert_parallel, o1.backbone_tp), (1, 1, 0))
+            self.assertEqual(o1.tensor_parallel, 1)
             self.assertFalse(o1._parallel_auto)
 
             o2 = server.parse_args(["--model-dir", str(q4), "--device", "0,1"])
-            self.assertEqual((o2.tensor_parallel, o2.expert_parallel, o2.backbone_tp), (2, 1, 0))
+            self.assertEqual(o2.tensor_parallel, 2)
             self.assertTrue(o2._parallel_auto)
             o2.compute = "shelf-compute"
             argv2 = server.build_compute_argv(o2)
             self.assertEqual(_value_of(argv2, "--tensor-parallel"), "2")
-            self.assertIsNone(_value_of(argv2, "--expert-parallel"))
-            self.assertIsNone(_value_of(argv2, "--backbone-tp"))
 
             o4 = server.parse_args(["--model-dir", str(q4), "--device", "0,1,2,3"])
-            self.assertEqual((o4.tensor_parallel, o4.expert_parallel, o4.backbone_tp), (4, 1, 0))
+            self.assertEqual(o4.tensor_parallel, 4)
             self.assertTrue(o4._parallel_auto)
             o4.compute = "shelf-compute"
             self.assertEqual(_value_of(server.build_compute_argv(o4), "--tensor-parallel"), "4")
@@ -199,13 +197,13 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
 
             q4_fp8 = self._write_dir(root, "q4_fp8", _qwen4_35b_config(quant_method="fp8"))
             fp8_2 = server.parse_args(["--model-dir", str(q4_fp8), "--device", "0,1"])
-            self.assertEqual((fp8_2.tensor_parallel, fp8_2.expert_parallel, fp8_2.backbone_tp), (2, 1, 0))
+            self.assertEqual(fp8_2.tensor_parallel, 2)
             self.assertTrue(fp8_2._parallel_auto)
             fp8_4 = server.parse_args(["--model-dir", str(q4_fp8), "--device", "0,1,2,3"])
-            self.assertEqual((fp8_4.tensor_parallel, fp8_4.expert_parallel, fp8_4.backbone_tp), (1, 4, 0))
+            self.assertEqual(fp8_4.tensor_parallel, 4)
             self.assertTrue(fp8_4._parallel_auto)
 
-    def test_flash_next_exl3_2g_ep2_bbtp2_and_4g_tp4_and_mxfp4(self):
+    def test_flash_next_exl3_and_mxfp4(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fn_exl3 = self._write_dir(root, "fn_exl3", _flash_next_config(quant_method="exl3"))
@@ -236,30 +234,25 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             )
             for mdir in (fn_exl3, fn_manifest_v3, fn_manifest_v4):
                 o2 = server.parse_args(["--model-dir", str(mdir), "--device", "0,1"])
-                self.assertEqual((o2.tensor_parallel, o2.expert_parallel, o2.backbone_tp), (1, 2, 2))
+                self.assertEqual(o2.tensor_parallel, 2)
                 self.assertTrue(o2._parallel_auto)
                 o2.compute = "shelf-compute"
                 argv2 = server.build_compute_argv(o2)
-                self.assertIsNone(_value_of(argv2, "--tensor-parallel"))
-                self.assertEqual(_value_of(argv2, "--expert-parallel"), "2")
-                self.assertEqual(_value_of(argv2, "--backbone-tp"), "2")
+                self.assertEqual(_value_of(argv2, "--tensor-parallel"), "2")
 
                 o4 = server.parse_args(["--model-dir", str(mdir), "--device", "0,1,2,3"])
-                self.assertEqual((o4.tensor_parallel, o4.expert_parallel, o4.backbone_tp), (4, 1, 0))
+                self.assertEqual(o4.tensor_parallel, 4)
                 self.assertTrue(o4._parallel_auto)
                 o4.compute = "shelf-compute"
                 argv4 = server.build_compute_argv(o4)
                 self.assertEqual(_value_of(argv4, "--tensor-parallel"), "4")
-                self.assertIsNone(_value_of(argv4, "--expert-parallel"))
-                self.assertIsNone(_value_of(argv4, "--backbone-tp"))
 
                 self._expect_parse_error(["--model-dir", str(mdir), "--device", "0,1,2"], "requires 2 or 4 GPUs")
 
             fn_mxfp4 = self._write_dir(root, "fn_mxfp4", _flash_next_config(quant_method="quark"))
             m2 = server.parse_args(["--model-dir", str(fn_mxfp4), "--device", "0,1"])
-            self.assertEqual((m2.tensor_parallel, m2.expert_parallel, m2.backbone_tp), (2, 1, 0))
-            m4 = server.parse_args(["--model-dir", str(fn_mxfp4), "--device", "0,1,2,3"])
-            self.assertEqual((m4.tensor_parallel, m4.expert_parallel, m4.backbone_tp), (1, 4, 2))
+            self.assertEqual(m2.tensor_parallel, 2)
+            self._expect_parse_error(["--model-dir", str(fn_mxfp4), "--device", "0,1,2,3"], "automatic TP")
             bf16 = self._write_dir(root, "fn_bf16", _flash_next_config(quant_method=None))
             self._expect_parse_error(["--model-dir", str(bf16), "--device", "0,1"], "routed experts")
             bad = self._write_dir(root, "bad", _flash_next_config(), manifest={"tensors": {}})
@@ -275,17 +268,15 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
                 owners.write_text(json.dumps([[i % groups for i in range(512)]] * 41))
                 return ["--model-dir", str(hy4), "--placement", str(owners), "--device", devices]
 
-            for devices, groups, tp, ep in (("0,1,2,3", 4, 4, 1), (" 1 , 00 ", 1, 2, 1),
-                                            ("0,1", 2, 1, 2), ("0,1,2", 3, 1, 3)):
+            for devices, groups, tp in (("0,1,2,3", 4, 4), (" 1 , 00 ", 1, 2)):
                 opts = server.parse_args(args(devices, groups))
-                self.assertEqual((opts.tensor_parallel, opts.expert_parallel, opts.backbone_tp), (tp, ep, 0))
+                self.assertEqual(opts.tensor_parallel, tp)
                 self.assertTrue(opts._parallel_auto)
                 opts.compute = self.compute
                 argv = server.build_compute_argv(opts)
                 self.assertEqual(_value_of(argv, "--tensor-parallel"), str(tp) if tp > 1 else None)
-                self.assertEqual(_value_of(argv, "--expert-parallel"), str(ep))
                 result = subprocess.run([*argv, "--resolve-parallel"], capture_output=True, text=True, check=True)
-                self.assertEqual(json.loads(result.stdout), dict(tensor_parallel=tp, expert_parallel=ep, backbone_tp=0))
+                self.assertEqual(json.loads(result.stdout), dict(tensor_parallel=tp))
                 self.assertNotIn("AUTO_PARALLEL", result.stderr)
 
             for devices in ("0,1", "0,1,2", "0,1,2,3"):
@@ -299,36 +290,34 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             Path(invalid[3]).write_text(json.dumps([[]] * 41))
             self._expect_parse_error(invalid, "expert")
             self._expect_parse_error(args("0,1", 1) + ["--max-concurrent-requests", "17"], "1〜16")
-            explicit = server.parse_args(args("0,1,2,3", 2) + ["--tp", "2", "--ep", "2"])
+            explicit = server.parse_args(args("0,1,2,3", 4) + ["--tp", "4"])
             self.assertFalse(explicit._parallel_auto)
-            self.assertEqual((explicit.tensor_parallel, explicit.expert_parallel), (2, 2))
+            self.assertEqual(explicit.tensor_parallel, 4)
+            self._expect_parse_error(args("0,1", 2), "owner")
 
     def test_qwen35_dense_moe_and_single_gpu_only_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dense = self._write_dir(root, "q38_27b", _qwen38_27b_config(quant_method="exl3"))
             d2 = server.parse_args(["--model-dir", str(dense), "--device", "0,1"])
-            self.assertEqual((d2.tensor_parallel, d2.expert_parallel), (2, 1))
+            self.assertEqual(d2.tensor_parallel, 2)
             self.assertTrue(d2._parallel_auto)
             d4 = server.parse_args(["--model-dir", str(dense), "--device", "0,1,2,3"])
-            self.assertEqual((d4.tensor_parallel, d4.expert_parallel), (4, 1))
+            self.assertEqual(d4.tensor_parallel, 4)
 
             bad_dense = self._write_dir(root, "q38_unaligned", _qwen38_27b_config(quant_method="exl3", intermediate_size=640))
             self._expect_parse_error(["--model-dir", str(bad_dense), "--device", "0,1"], "not compatible with automatic TP")
 
             moe = self._write_dir(root, "q36_moe", _qwen36_moe_config(quant_method="exl3", moe_inter=512))
-            m2 = server.parse_args(["--model-dir", str(moe), "--device", "0,1"])
-            self.assertEqual((m2.tensor_parallel, m2.expert_parallel), (1, 2))
+            self._expect_parse_error(["--model-dir", str(moe), "--device", "0,1"], "automatic TP")
             mx = self._write_dir(root, "q36_mx", _qwen36_moe_config(quant_method="quark"))
-            for n in (2, 4):
-                devices = ",".join(map(str, range(n)))
-                o = server.parse_args(["--model-dir", str(mx), "--device", devices])
-                self.assertEqual((o.tensor_parallel, o.expert_parallel), (2, 1) if n == 2 else (1, 4))
+            o = server.parse_args(["--model-dir", str(mx), "--device", "0,1"])
+            self.assertEqual(o.tensor_parallel, 2)
+            self._expect_parse_error(["--model-dir", str(mx), "--device", "0,1,2,3"], "automatic TP")
             bf16 = self._write_dir(root, "q36_bf16", _qwen36_moe_config(quant_method=None))
             self._expect_parse_error(["--model-dir", str(bf16), "--device", "0,1"], "routed experts")
             moe_unaligned = self._write_dir(root, "q36_moe_640", _qwen36_moe_config(quant_method="exl3", moe_inter=640))
-            mu2 = server.parse_args(["--model-dir", str(moe_unaligned), "--device", "0,1"])
-            self.assertEqual((mu2.tensor_parallel, mu2.expert_parallel, mu2.backbone_tp), (1, 2, 0))
+            self._expect_parse_error(["--model-dir", str(moe_unaligned), "--device", "0,1"], "automatic TP")
 
             for mtype in ("plamo3", "hunyuan_v1_dense"):
                 mdir = self._write_dir(root, mtype, {"model_type": mtype})
@@ -347,32 +336,14 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             fn = self._write_dir(root, "fn", _flash_next_config(quant_method="exl3"))
 
             with patch.object(server.subprocess, "run", side_effect=AssertionError("unexpected auto resolution")):
-                for flag, degree in (("--tp", "1"), ("--ep", "1"), ("--pp", "1"), ("--dp", "1"),
-                                     ("--backbone-tp", "0"), ("--backbone-tp", "2")):
+                for flag, degree in (("--tp", "1"), ("--pp", "1"), ("--dp", "1")):
                     self._expect_parse_error(["--model-dir", str(q4), "--device", "0,1", flag, degree],
-                                             "--backbone-tp > 1" if degree == "2" else "--device expects 1")
+                                             "--device expects 1")
                 for bad in ("0,00", "0,-1", "0,  ", ",1", "0,", "0,+1", "65536", "-0"):
                     self._expect_parse_error(["--model-dir", str(q4), "--device", bad], "--device")
                 single = server.parse_args(["--model-dir", str(q4), "--device", " 00 "])
                 self.assertFalse(single._parallel_auto)
                 self.assertEqual(single.device, "0")
-            ep2 = server.parse_args(["--model-dir", str(q4), "--device", "0,1", "--expert-parallel", "2"])
-            self.assertEqual((ep2.tensor_parallel, ep2.expert_parallel, ep2.backbone_tp), (1, 2, 0))
-            self.assertFalse(ep2._parallel_auto)
-
-            ep4_bb2 = server.parse_args([
-                "--model-dir", str(fn), "--device", "0,1,2,3",
-                "--expert-parallel", "4", "--backbone-tp", "2",
-            ])
-            self.assertEqual((ep4_bb2.tensor_parallel, ep4_bb2.expert_parallel, ep4_bb2.backbone_tp), (1, 4, 2))
-            self.assertFalse(ep4_bb2._parallel_auto)
-
-            tp2_ep2 = server.parse_args([
-                "--model-dir", str(q4), "--device", "0,1,2,3", "--tp", "2", "--ep", "2",
-            ])
-            self.assertEqual((tp2_ep2.tensor_parallel, tp2_ep2.expert_parallel), (2, 2))
-            self.assertFalse(tp2_ep2._parallel_auto)
-
             pp2 = server.parse_args([
                 "--model-dir", str(q4), "--device", "0,1", "--pp", "2", "--prefix-cache", "0",
             ])
@@ -399,8 +370,8 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
     def test_child_replays_resolved_degrees(self):
         with tempfile.TemporaryDirectory() as tmp:
             for cfg, devices in ((_qwen4_35b_config(), " 03 , 1 "), (_flash_next_config(), "0,1"),
-                                 (_flash_next_config(quant_method="quark"), "0,1,2,3"),
-                                 (_qwen36_moe_config(), "0,1,2,3")):
+                                 (_flash_next_config(quant_method="quark"), "0,1"),
+                                 (_qwen4_35b_config(quant_method="fp8"), "0,1,2,3")):
                 model = self._write_dir(Path(tmp), "model", cfg)
                 opts = server.parse_args(["--model-dir", str(model), "--device", devices])
                 opts.compute = self.compute
@@ -411,9 +382,8 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
                 result = subprocess.run([*argv, "--resolve-parallel"], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), dict(
-                    tensor_parallel=opts.tensor_parallel, expert_parallel=opts.expert_parallel,
-                    backbone_tp=opts.backbone_tp))
-            for output in ("{}", "invalid", '{"tensor_parallel":true,"expert_parallel":2,"backbone_tp":0}'):
+                    tensor_parallel=opts.tensor_parallel))
+            for output in ("{}", "invalid", '{"tensor_parallel":true}'):
                 with patch.object(server.subprocess, "run", return_value=SimpleNamespace(
                         returncode=0, stdout=output)):
                     self._expect_parse_error(["--model-dir", str(model), "--device", "0,1"], "invalid shelf-compute")
@@ -471,11 +441,11 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             (fn / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}), encoding="utf-8")
 
             cases = [
-                (["--model-dir", str(fn), "--device", "0,1"], 1, 2, 2, "auto", "TP=1, EP=2, BB-TP=2 (devices: 0,1) (auto)"),
-                (["--model-dir", str(fn), "--device", "0,1,2,3"], 4, 1, 0, "auto", "TP=4, EP=1 (devices: 0,1,2,3) (auto)"),
-                (["--model-dir", str(fn), "--device", "0,1,2,3", "--ep", "4", "--backbone-tp", "2"], 1, 4, 2, "explicit", "TP=1, EP=4, BB-TP=2 (devices: 0,1,2,3)"),
+                (["--model-dir", str(fn), "--device", "0,1"], 2, "auto", "TP=2 (devices: 0,1) (auto)"),
+                (["--model-dir", str(fn), "--device", "0,1,2,3"], 4, "auto", "TP=4 (devices: 0,1,2,3) (auto)"),
+                (["--model-dir", str(fn), "--device", "0,1", "--tp", "2"], 2, "explicit", "TP=2 (devices: 0,1)"),
             ]
-            for args, exp_tp, exp_ep, exp_bb, exp_mode, exp_banner in cases:
+            for args, exp_tp, exp_mode, exp_banner in cases:
                 captured = {}
 
                 def fake_create_app(service, compute, server_meta=None, *, api_key=None):
@@ -511,8 +481,6 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
                             pass
                 meta = captured["server_meta"]
                 self.assertEqual(meta["tensor_parallel"], exp_tp)
-                self.assertEqual(meta["expert_parallel"], exp_ep)
-                self.assertEqual(meta["backbone_tp"], exp_bb)
                 self.assertEqual(meta["parallel_mode"], exp_mode)
                 banner_text = log.getvalue()
                 self.assertIn(exp_banner, banner_text)

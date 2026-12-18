@@ -95,8 +95,8 @@ shelf::qwen4::exp::Qwen4ExpHyperConnectionWeights make_hc(std::uint32_t hc, std:
 }
 
 shelf::qwen4::exp::Qwen4ExpRankWeights make_rank_weights(
-    const shelf::qwen4::Qwen4TextConfig& cfg, std::uint32_t backbone_tp,
-    std::uint32_t ep_size, std::uint32_t ep_rank, std::uint32_t lm_head_tp,
+    const shelf::qwen4::Qwen4TextConfig& cfg, std::uint32_t tp_size,
+    std::uint32_t lm_head_tp,
     std::uint32_t lm_head_rank) {
     shelf::qwen4::exp::Qwen4ExpRankWeights w;
     const std::uint32_t h = static_cast<std::uint32_t>(cfg.hidden_size);
@@ -118,15 +118,15 @@ shelf::qwen4::exp::Qwen4ExpRankWeights make_rank_weights(
     w.layers.resize(cfg.num_hidden_layers);
     w.ffn.resize(cfg.num_hidden_layers);
     const std::uint32_t local_q = static_cast<std::uint32_t>(
-        (cfg.num_attention_heads / backbone_tp) * cfg.attention_head_dim);
+        (cfg.num_attention_heads / tp_size) * cfg.attention_head_dim);
     const std::uint32_t local_kv = static_cast<std::uint32_t>(
-        (cfg.num_key_value_heads / backbone_tp) * cfg.attention_head_dim);
+        (cfg.num_key_value_heads / tp_size) * cfg.attention_head_dim);
     const std::uint32_t local_gk = static_cast<std::uint32_t>(
-        (cfg.linear_num_key_heads / backbone_tp) * cfg.linear_key_head_dim);
+        (cfg.linear_num_key_heads / tp_size) * cfg.linear_key_head_dim);
     const std::uint32_t local_gv = static_cast<std::uint32_t>(
-        (cfg.linear_num_value_heads / backbone_tp) * cfg.linear_value_head_dim);
+        (cfg.linear_num_value_heads / tp_size) * cfg.linear_value_head_dim);
     const std::uint32_t local_conv = 2u * local_gk + local_gv;
-    const std::uint32_t local_experts = static_cast<std::uint32_t>(cfg.ffn.num_experts / ep_size);
+    const std::uint32_t local_experts = static_cast<std::uint32_t>(cfg.ffn.num_experts);
     for (std::size_t li = 0u; li < cfg.num_hidden_layers; ++li) {
         auto& lw = w.layers[li];
         lw.attn_hyper_connection = make_hc(static_cast<std::uint32_t>(cfg.hc_count), h,
@@ -138,8 +138,8 @@ shelf::qwen4::exp::Qwen4ExpRankWeights make_rank_weights(
         if (is_gdn) {
             lw.attention.in_proj_qkv = mat(local_conv, h);
             lw.attention.in_proj_z = mat(local_gv, h);
-            lw.attention.in_proj_a = mat(static_cast<std::uint32_t>(cfg.linear_num_value_heads / backbone_tp), h);
-            lw.attention.in_proj_b = mat(static_cast<std::uint32_t>(cfg.linear_num_value_heads / backbone_tp), h);
+            lw.attention.in_proj_a = mat(static_cast<std::uint32_t>(cfg.linear_num_value_heads / tp_size), h);
+            lw.attention.in_proj_b = mat(static_cast<std::uint32_t>(cfg.linear_num_value_heads / tp_size), h);
             lw.attention.out_proj = mat(h, local_gv);
         } else {
             lw.attention.q_proj = mat(2u * local_q, h);
@@ -154,9 +154,7 @@ shelf::qwen4::exp::Qwen4ExpRankWeights make_rank_weights(
         ffn.shared_gate_proj = mat(static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size), h);
         ffn.shared_up_proj = mat(static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size), h);
         ffn.shared_down_proj = mat(h, static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size));
-        ffn.experts.global_experts = static_cast<std::uint32_t>(cfg.ffn.num_experts);
-        ffn.experts.local_experts = local_experts;
-        ffn.experts.expert_begin = ep_rank * local_experts;
+        ffn.num_experts = local_experts;
         ffn.gate_experts = ex_mat(static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size), h, local_experts);
         ffn.up_experts = ex_mat(static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size), h, local_experts);
         ffn.down_experts = ex_mat(h, static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size), local_experts);
@@ -165,163 +163,6 @@ shelf::qwen4::exp::Qwen4ExpRankWeights make_rank_weights(
         ffn.down_experts_host = host_empty(h, static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size));
     }
     return w;
-}
-
-void test_tp_plan_lm_head_4way_and_backbone_tp2() {
-    const auto cfg = make_flashnext_like_config();
-    {
-        shelf::qwen4::Qwen4TpPlanRequest req;
-        req.tp_size = 1u;
-        req.tp_rank = 0u;
-        req.backbone_tp_size = 1u;
-        req.backbone_tp_rank = 0u;
-        req.lm_head_tp_size = 4u;
-        req.lm_head_tp_rank = 2u;
-        req.shard_lm_head = true;
-        auto plan = shelf::qwen4::build_qwen4_tp_plan(cfg, req);
-        check(plan.ok(), "EP=4 lm_head=4 plan builds");
-        if (plan.ok()) {
-            check(shelf::weights::validate_tensor_partition_plan(plan.value()).ok(),
-                  "EP=4 lm_head=4 plan validates");
-            check(plan.value().tp_size == 1u && plan.value().head_tp_size == 4u &&
-                  plan.value().head_tp_rank == 2u,
-                  "EP=4 lm_head=4 plan records head geometry");
-            check(plan.value().tensors.count("lm_head.weight") == 1u,
-                  "EP=4 lm_head=4 plan includes lm_head.weight");
-            check(plan.value().tensors.count("model.language_model.layers.0.linear_attn.out_proj.weight") == 0u,
-                  "EP=4 backbone_tp=1 does not shard GDN");
-        }
-    }
-    {
-        shelf::qwen4::Qwen4TpPlanRequest req;
-        req.tp_size = 1u;
-        req.tp_rank = 0u;
-        req.backbone_tp_size = 2u;
-        req.backbone_tp_rank = 1u;
-        req.lm_head_tp_size = 4u;
-        req.lm_head_tp_rank = 3u;
-        req.shard_lm_head = true;
-        req.shard_mtp = true;
-        auto plan = shelf::qwen4::build_qwen4_tp_plan(cfg, req);
-        check(plan.ok(), "EP=4 backbone_tp=2 lm_head=4 plan builds");
-        if (plan.ok()) {
-            check(shelf::weights::validate_tensor_partition_plan(plan.value()).ok(),
-                  "EP=4 backbone_tp=2 lm_head=4 plan validates");
-            auto it_gdn = plan.value().tensors.find("model.language_model.layers.0.linear_attn.out_proj.weight");
-            auto it_qsa = plan.value().tensors.find("model.language_model.layers.3.self_attn.o_proj.weight");
-            auto it_head = plan.value().tensors.find("lm_head.weight");
-            check(it_gdn != plan.value().tensors.end() && it_gdn->second.count == 2u && it_gdn->second.index == 1u,
-                  "backbone_tp=2 shards GDN out_proj by 2");
-            check(it_qsa != plan.value().tensors.end() && it_qsa->second.count == 2u && it_qsa->second.index == 1u,
-                  "backbone_tp=2 shards QSA o_proj by 2");
-            check(it_head != plan.value().tensors.end() && it_head->second.count == 4u && it_head->second.index == 3u,
-                  "backbone_tp=2 keeps lm_head sharded by 4");
-            check(plan.value().tensors.count("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight") == 0u,
-                  "backbone_tp=2 keeps shared_expert unsplit");
-        }
-    }
-    {
-        shelf::qwen4::Qwen4TpPlanRequest bad;
-        bad.tp_size = 1u;
-        bad.backbone_tp_size = 2u;
-        bad.lm_head_tp_size = 4u;
-        bad.lm_head_tp_rank = 4u;
-        bad.shard_lm_head = true;
-        auto res = shelf::qwen4::build_qwen4_tp_plan(cfg, bad);
-        check(!res.ok(), "out-of-range lm_head_tp_rank is rejected");
-    }
-}
-
-void test_shared_expert_owner_and_schedule() {
-    const auto cfg = make_flashnext_like_config();
-    for (std::uint32_t backbone_tp : {1u, 2u}) {
-        for (std::uint32_t ep_rank = 0u; ep_rank < 4u; ++ep_rank) {
-            auto w = make_rank_weights(cfg, backbone_tp, 4u, ep_rank, 4u, ep_rank);
-            shelf::qwen4::Qwen4LowerOptions opts;
-            opts.max_context_tokens = 64u;
-            opts.tp_size = backbone_tp;
-            opts.tp_rank = ep_rank % backbone_tp;
-            opts.ep_size = 4u;
-            opts.ep_rank = ep_rank;
-            opts.ep_enabled = true;
-            opts.expert_tp_size = 1u;
-            opts.expert_tp_rank = 0u;
-            opts.lm_head_tp_size = 4u;
-            opts.lm_head_tp_rank = ep_rank;
-            opts.lm_head_ep_scope = true;
-            auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, opts);
-            check(lowered.ok(), "EP=4 lowering succeeds");
-            if (!lowered.ok()) continue;
-            const auto& g = lowered.value().graph;
-            check(rt::validate_primitive_graph(g).ok(), "EP=4 graph validates");
-
-            std::uint32_t shared_included = 0u;
-            std::uint32_t shared_skipped = 0u;
-            std::uint32_t head_ep_combines = 0u;
-            for (const auto& node : g.nodes) {
-                if (rt::primitive_kind_of(node.node) == rt::PrimitiveKind::MOE_COMBINE) {
-                    const auto& mc = std::get<rt::MoeCombineNode>(node.node);
-                    check(node.ep_combine == 1u && node.tp_combine == 0u,
-                          "EP=4 MoE combine uses ep_combine only");
-                    const auto layer = shared_included + shared_skipped;
-                    check(mc.include_shared == (layer % 4u == ep_rank), "layer has one EP owner");
-                    if (mc.include_shared) ++shared_included;
-                    else ++shared_skipped;
-                }
-                if (node.debug_name == "head.logits") {
-                    if (node.ep_combine == 1u && node.tp_combine == 0u &&
-                        node.tp_combine_local_cols == cfg.vocab_size / 4u) {
-                        ++head_ep_combines;
-                    }
-                }
-            }
-            check(shared_included == 1u && shared_skipped == 3u,
-                  "each EP=4 rank owns exactly 1/4 of shared_expert layers");
-            check(head_ep_combines == 1u, "EP=4 sharded lm_head marks ep_combine=1");
-
-            rt::WeightTableView wview{
-                lowered.value().weights.data(),
-                lowered.value().weights.size()};
-            rt::ProgramBuildOptions build_opts{};
-            build_opts.max_output_rows = 4u;
-            auto prog = rt::build_program(
-                g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, build_opts);
-            if (!prog.ok()) {
-                std::printf("  build_program error: %s\n", prog.status().message().c_str());
-                check(false, "EP=4 decode program compiles");
-                continue;
-            }
-            check(true, "EP=4 decode program compiles");
-            auto sched = rt::build_tp_execution_schedule(g, prog.value(), backbone_tp, 4u, true);
-            check(sched.ok(), "EP=4 tp schedule builds");
-            if (!sched.ok()) continue;
-
-            std::uint32_t ep_hyper = 0u;
-            std::uint32_t ep_hyper_norm = 0u;
-            std::uint32_t tp_hyper_norm = 0u;
-            std::uint32_t ep_argmax = 0u;
-            for (const auto& seg : sched.value().segments) {
-                if (seg.barrier_after == rt::TpBarrierKind::None) continue;
-                if (seg.ep_scope && seg.fusion == rt::TpCombineFusion::HyperApply) ++ep_hyper;
-                if (seg.ep_scope && seg.fusion == rt::TpCombineFusion::HyperApplyRmsNorm) {
-                    check(seg.fusion_norm_dispatch != UINT32_MAX,
-                          "EP HyperApplyRmsNorm records norm dispatch");
-                    ++ep_hyper_norm;
-                }
-                if (!seg.ep_scope && seg.fusion == rt::TpCombineFusion::HyperApplyRmsNorm) {
-                    check(seg.fusion_norm_dispatch != UINT32_MAX,
-                          "TP HyperApplyRmsNorm records norm dispatch");
-                    ++tp_hyper_norm;
-                }
-                if (seg.ep_scope && seg.argmax_dispatch != UINT32_MAX) ++ep_argmax;
-            }
-            check(ep_hyper_norm == 4u && ep_hyper == 0u,
-                  "all 4 EP MoE combines fuse HyperApplyRmsNorm");
-            check(tp_hyper_norm == (backbone_tp > 1u ? 4u : 0u),
-                  "backbone_tp=2 fuses HyperApplyRmsNorm on all 4 attention/GDN layers");
-            check(ep_argmax == 1u, "EP=4 sharded lm_head binds argmax consumer");
-        }
-    }
 }
 
 void test_graph_key_distinguishes_flags_and_generations() {
@@ -336,9 +177,6 @@ void test_graph_key_distinguishes_flags_and_generations() {
     b = a;
     b.tp_buffer_generation = 2u;
     check(!(a == b), "tp_buffer_generation invalidates stale graph key");
-    b = a;
-    b.ep_buffer_generation = 3u;
-    check(!(a == b), "ep_buffer_generation invalidates stale graph key");
     b = a;
     b.num_verify_requests = 2u;
     check(!(a == b), "num_verify_requests invalidates stale graph key");
@@ -470,8 +308,6 @@ void test_tp4_kv_replication_mod4_and_schedule() {
         shelf::qwen4::Qwen4TpPlanRequest req;
         req.tp_size = 4u;
         req.tp_rank = rank;
-        req.backbone_tp_size = 4u;
-        req.backbone_tp_rank = rank;
         req.lm_head_tp_size = 4u;
         req.lm_head_tp_rank = rank;
         req.shard_lm_head = true;
@@ -506,7 +342,7 @@ void test_tp4_kv_replication_mod4_and_schedule() {
     small.ffn.moe_intermediate_size = 640u;
     small.ffn.shared_expert_intermediate_size = 640u;
 
-    auto w = make_rank_weights(small, 4u, 1u, 0u, 4u, 0u);
+    auto w = make_rank_weights(small, 4u, 4u, 0u);
     for (std::size_t li = 0u; li < small.num_hidden_layers; ++li) {
         if (!w.layers[li].attention.is_gdn) {
             w.layers[li].attention.k_proj = mat(static_cast<std::uint32_t>(small.attention_head_dim),
@@ -549,14 +385,8 @@ void test_tp4_kv_replication_mod4_and_schedule() {
     opts.max_context_tokens = 64u;
     opts.tp_size = 4u;
     opts.tp_rank = 0u;
-    opts.ep_size = 1u;
-    opts.ep_rank = 0u;
-    opts.ep_enabled = false;
-    opts.expert_tp_size = 4u;
-    opts.expert_tp_rank = 0u;
     opts.lm_head_tp_size = 4u;
     opts.lm_head_tp_rank = 0u;
-    opts.lm_head_ep_scope = false;
     auto lowered = shelf::qwen4::lower_qwen4_to_primitives(small, w, opts);
     if (!lowered.ok()) std::printf("  tp4 lower err: %s\n", lowered.status().message().c_str());
     check(lowered.ok(), "TP4 Mod-4 lowering succeeds");
@@ -569,7 +399,7 @@ void test_tp4_kv_replication_mod4_and_schedule() {
         auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
         check(prog.ok(), "TP4 Mod-4 decode program builds");
         if (prog.ok()) {
-            auto sched = rt::build_tp_execution_schedule(g, prog.value(), 4u, 1u, false);
+            auto sched = rt::build_tp_execution_schedule(g, prog.value(), 4u);
             check(sched.ok(), "TP4 Mod-4 tp schedule builds");
             if (sched.ok()) {
                 std::uint32_t moe_oneshot_segs = 0u;
@@ -577,7 +407,6 @@ void test_tp4_kv_replication_mod4_and_schedule() {
                 for (const auto& seg : sched.value().segments) {
                     if (seg.producer_moe_combine_dispatch != UINT32_MAX) {
                         ++moe_oneshot_segs;
-                        check(!seg.ep_scope, "TP4 MoE combine uses tp_scope");
                         if (seg.producer_moe_sigmoid_dispatch != UINT32_MAX) ++moe_sigmoid_segs;
                     }
                 }
@@ -639,199 +468,6 @@ void test_shared_expert_slice_tp2_rotation_and_remainder() {
     }
 }
 
-void test_shared_expert_sharding_and_ep2_fusion() {
-    check(shelf::qwen4::qwen4_should_shard_shared_expert(2u, 1u, 2u),
-          "pure TP=2 shards shared expert");
-    check(shelf::qwen4::qwen4_should_shard_shared_expert(4u, 1u, 4u),
-          "pure TP=4 shards shared expert");
-    check(shelf::qwen4::qwen4_should_shard_shared_expert(1u, 2u, 2u),
-          "EP=2 axes_overlap shards shared expert");
-    check(!shelf::qwen4::qwen4_should_shard_shared_expert(1u, 2u, 1u),
-          "EP=2 non-overlap does not shard shared expert");
-    check(!shelf::qwen4::qwen4_should_shard_shared_expert(1u, 4u, 2u),
-          "EP=4 backbone_tp=2 does not shard shared expert");
-    check(!shelf::qwen4::qwen4_should_shard_shared_expert(2u, 2u, 2u),
-          "TP=2 EP=2 does not shard shared expert");
-    check(!shelf::qwen4::qwen4_should_shard_shared_expert(1u, 1u, 1u),
-          "single rank does not shard shared expert");
-
-    for (std::uint32_t li = 0u; li < 4u; ++li) {
-        check(shelf::qwen4::qwen4_layer_owns_shared_expert(li, true, 0u, true, 2u, 0u, 1u) &&
-                  shelf::qwen4::qwen4_layer_owns_shared_expert(li, true, 1u, true, 2u, 1u, 1u),
-              "sharded EP=2 owns shared expert on all layers and both ranks");
-        check(shelf::qwen4::qwen4_layer_owns_shared_expert(li, false, 0u, true, 2u, li % 2u, 1u) &&
-                  !shelf::qwen4::qwen4_layer_owns_shared_expert(li, false, 0u, true, 2u, (li + 1u) % 2u, 1u),
-              "unsharded EP=2 alternates shared expert owner by layer");
-        check(shelf::qwen4::qwen4_layer_owns_shared_expert(li, false, 0u, true, 4u, li % 4u, 1u) &&
-                  !shelf::qwen4::qwen4_layer_owns_shared_expert(li, false, 0u, true, 4u, (li + 1u) % 4u, 1u),
-              "unsharded EP=4 round-robins shared expert owner by layer");
-    }
-
-    auto cfg = make_flashnext_like_config();
-    check(!shelf::qwen4::qwen4_shared_expert_shardable(128u, 2u),
-          "128 shared_intermediate is not shardable across 2 ranks");
-    cfg.ffn.shared_expert_intermediate_size = 256u;
-    check(shelf::qwen4::qwen4_shared_expert_shardable(256u, 2u),
-          "256 shared_intermediate is shardable across 2 ranks");
-    for (std::uint32_t ep_rank = 0u; ep_rank < 2u; ++ep_rank) {
-        shelf::qwen4::Qwen4TpPlanRequest req;
-        req.tp_size = 1u;
-        req.tp_rank = 0u;
-        req.backbone_tp_size = 2u;
-        req.backbone_tp_rank = ep_rank;
-        req.lm_head_tp_size = 2u;
-        req.lm_head_tp_rank = ep_rank;
-        req.shard_lm_head = true;
-        req.shard_shared_expert =
-            shelf::qwen4::qwen4_should_shard_shared_expert(1u, 2u, 2u);
-        auto plan = shelf::qwen4::build_qwen4_tp_plan(cfg, req);
-        check(plan.ok(), "EP=2 axes_overlap plan builds");
-        if (plan.ok()) {
-            auto it = plan.value().tensors.find("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight");
-            check(it != plan.value().tensors.end() && it->second.count == 2u &&
-                      it->second.ranges.size() == 1u &&
-                      it->second.ranges[0].extent == cfg.ffn.shared_expert_intermediate_size / 2u,
-                  "EP=2 axes_overlap shards shared_expert gate_proj by 2");
-        }
-
-        auto w = make_rank_weights(cfg, 2u, 2u, ep_rank, 2u, ep_rank);
-        const std::uint32_t h = static_cast<std::uint32_t>(cfg.hidden_size);
-        const std::uint32_t sh = static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size / 2u);
-        for (std::size_t li = 0u; li < cfg.num_hidden_layers; ++li) {
-            shelf::weights::TensorPartitionDesc sp{};
-            sp.axis = 0;
-            sp.index = ep_rank;
-            sp.count = 2u;
-            sp.global_shape = {static_cast<std::int64_t>(cfg.ffn.shared_expert_intermediate_size),
-                               static_cast<std::int64_t>(h)};
-            sp.ranges = {{static_cast<std::uint64_t>(ep_rank) * sh, sh}};
-            w.ffn[li].shared_gate_proj = mat(sh, h);
-            w.ffn[li].shared_gate_proj.partition = sp;
-            w.ffn[li].shared_up_proj = mat(sh, h);
-            w.ffn[li].shared_up_proj.partition = sp;
-            w.ffn[li].shared_down_proj = mat(h, sh);
-        }
-        shelf::qwen4::Qwen4LowerOptions opts;
-        opts.max_context_tokens = 64u;
-        opts.tp_size = 2u;
-        opts.tp_rank = ep_rank;
-        opts.ep_size = 2u;
-        opts.ep_rank = ep_rank;
-        opts.ep_enabled = true;
-        opts.expert_tp_size = 1u;
-        opts.expert_tp_rank = 0u;
-        opts.lm_head_tp_size = 2u;
-        opts.lm_head_tp_rank = ep_rank;
-        opts.lm_head_ep_scope = true;
-        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, opts);
-        check(lowered.ok(), "EP=2 axes_overlap lowering succeeds");
-        if (!lowered.ok()) continue;
-        const auto& g = lowered.value().graph;
-        std::uint32_t shared_included = 0u;
-        for (const auto& node : g.nodes) {
-            if (rt::primitive_kind_of(node.node) == rt::PrimitiveKind::MOE_COMBINE) {
-                const auto& mc = std::get<rt::MoeCombineNode>(node.node);
-                if (mc.include_shared) ++shared_included;
-            }
-        }
-        check(shared_included == 4u, "EP=2 sharded shared_expert includes shared on all layers");
-        rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
-        rt::ProgramBuildOptions bopts{};
-        bopts.max_output_rows = 4u;
-        auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
-        check(prog.ok(), "EP=2 axes_overlap decode program compiles");
-        if (!prog.ok()) continue;
-        auto sched = rt::build_tp_execution_schedule(g, prog.value(), 2u, 2u, true);
-        check(sched.ok(), "EP=2 axes_overlap tp schedule builds");
-        if (!sched.ok()) continue;
-        std::uint32_t ep_hyper_norm = 0u;
-        for (const auto& seg : sched.value().segments) {
-            if (seg.barrier_after != rt::TpBarrierKind::None && seg.ep_scope &&
-                seg.fusion == rt::TpCombineFusion::HyperApplyRmsNorm) {
-                ++ep_hyper_norm;
-            }
-        }
-        check(ep_hyper_norm == 4u, "EP=2 fuses HyperApplyRmsNorm on all 4 EP MoE combines");
-    }
-
-    for (std::uint32_t rank = 0; rank < 2u; ++rank) {
-        auto w = make_rank_weights(cfg, 2u, 2u, 0u, 2u, rank);
-        const auto hidden = static_cast<std::uint32_t>(cfg.hidden_size);
-        const auto inter = static_cast<std::uint32_t>(cfg.ffn.moe_intermediate_size / 2u);
-        const auto experts = static_cast<std::uint32_t>(cfg.ffn.num_experts / 2u);
-        for (auto& ffn : w.ffn) {
-            ffn.gate_experts = ex_mat(inter, hidden, experts);
-            ffn.up_experts = ex_mat(inter, hidden, experts);
-            ffn.down_experts = ex_mat(hidden, inter, experts);
-            ffn.gate_experts_host = host_empty(inter, hidden);
-            ffn.up_experts_host = host_empty(inter, hidden);
-            ffn.down_experts_host = host_empty(hidden, inter);
-            if (rank != 0u) {
-                ffn.shared_gate = {};
-                ffn.shared_gate_proj = {};
-                ffn.shared_up_proj = {};
-                ffn.shared_down_proj = {};
-            }
-        }
-        shelf::qwen4::Qwen4LowerOptions opts;
-        opts.max_context_tokens = 64u;
-        opts.tp_size = 2u;
-        opts.tp_rank = rank;
-        opts.expert_tp_size = 2u;
-        opts.expert_tp_rank = rank;
-        opts.ep_size = 2u;
-        opts.ep_enabled = true;
-        opts.lm_head_tp_size = 2u;
-        opts.lm_head_tp_rank = rank;
-        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, opts);
-        check(lowered.ok(), "independent TP and EP lower on both shared expert ranks");
-        if (!lowered.ok()) continue;
-        const auto& graph = lowered.value().graph;
-        check(rt::validate_primitive_graph(graph).ok(), "independent TP and EP graph validates");
-        unsigned shared_sums = 0;
-        for (const auto& node : graph.nodes) {
-            if (node.debug_name.ends_with("moe_shared_combine") && node.tp_combine && !node.ep_combine)
-                ++shared_sums;
-        }
-        check(shared_sums == cfg.num_hidden_layers, "both ranks participate in every shared TP sum");
-    }
-
-    {
-        auto w = make_rank_weights(cfg, 2u, 4u, 1u, 4u, 1u);
-        for (std::size_t li = 0u; li < cfg.num_hidden_layers; ++li) {
-            if (li % 4u != 1u) {
-                w.ffn[li].shared_gate = {};
-                w.ffn[li].shared_gate_proj = {};
-                w.ffn[li].shared_up_proj = {};
-                w.ffn[li].shared_down_proj = {};
-            }
-        }
-        shelf::qwen4::Qwen4LowerOptions opts;
-        opts.max_context_tokens = 64u;
-        opts.tp_size = 2u;
-        opts.tp_rank = 1u;
-        opts.ep_size = 4u;
-        opts.ep_rank = 1u;
-        opts.ep_enabled = true;
-        opts.expert_tp_size = 1u;
-        opts.expert_tp_rank = 0u;
-        opts.lm_head_tp_size = 4u;
-        opts.lm_head_tp_rank = 1u;
-        opts.lm_head_ep_scope = true;
-        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, opts);
-        check(lowered.ok(), "EP=4 lowering succeeds with unloaded unowned shared expert weights");
-        if (lowered.ok()) {
-            const auto& g = lowered.value().graph;
-            check(rt::validate_primitive_graph(g).ok(), "EP=4 unloaded shared graph validates");
-            rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
-            rt::ProgramBuildOptions bopts{};
-            bopts.max_output_rows = 4u;
-            auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
-            check(prog.ok(), "EP=4 unloaded shared decode program compiles");
-        }
-    }
-}
-
 void test_tp2_exl3_mod2_and_schedule() {
     namespace exl3 = shelf::quantization::exl3;
     check(exl3::exl3_mod4_needed(640u, 2u), "640 intermediate requires Mod-2 under TP2");
@@ -889,7 +525,7 @@ void test_tp2_exl3_mod2_and_schedule() {
     small.ffn.shared_expert_intermediate_size = 640u;
 
     for (std::uint32_t rank = 0u; rank < 2u; ++rank) {
-        auto w = make_rank_weights(small, 2u, 1u, 0u, 2u, rank);
+        auto w = make_rank_weights(small, 2u, 2u, rank);
         const std::uint32_t max_w = exl3::exl3_mod4_max_local_width(640u, 2u);
         const std::uint32_t h = static_cast<std::uint32_t>(small.hidden_size);
         for (std::size_t li = 0u; li < small.num_hidden_layers; ++li) {
@@ -925,11 +561,6 @@ void test_tp2_exl3_mod2_and_schedule() {
         opts.max_context_tokens = 64u;
         opts.tp_size = 2u;
         opts.tp_rank = rank;
-        opts.ep_size = 1u;
-        opts.ep_rank = 0u;
-        opts.ep_enabled = false;
-        opts.expert_tp_size = 2u;
-        opts.expert_tp_rank = rank;
         opts.lm_head_tp_size = 2u;
         opts.lm_head_tp_rank = rank;
         auto lowered = shelf::qwen4::lower_qwen4_to_primitives(small, w, opts);
@@ -943,7 +574,7 @@ void test_tp2_exl3_mod2_and_schedule() {
         auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
         check(prog.ok(), "TP2 EXL3 Mod-2 decode program compiles");
         if (!prog.ok()) continue;
-        auto sched = rt::build_tp_execution_schedule(g, prog.value(), 2u, 1u, false);
+        auto sched = rt::build_tp_execution_schedule(g, prog.value(), 2u);
         check(sched.ok(), "TP2 EXL3 Mod-2 TP schedule builds");
         const auto mx = [](uint32_t rows, uint32_t cols) {
             auto v = mat(rows, cols);
@@ -970,11 +601,8 @@ void test_tp2_exl3_mod2_and_schedule() {
 }
 
 int main() {
-    test_tp_plan_lm_head_4way_and_backbone_tp2();
-    test_shared_expert_owner_and_schedule();
     test_shared_expert_shardable_and_slice_boundaries();
     test_shared_expert_slice_tp2_rotation_and_remainder();
-    test_shared_expert_sharding_and_ep2_fusion();
     test_graph_key_distinguishes_flags_and_generations();
     test_tp4_moe_workspace_alias();
     test_tp4_kv_replication_mod4_and_schedule();

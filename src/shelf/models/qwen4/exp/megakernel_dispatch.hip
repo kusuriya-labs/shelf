@@ -299,8 +299,6 @@ struct ParsedQwen4FlashNextProgram {
     std::array<uint32_t, kQwen4FlashNextMaxTaps> tap_ext_slots{};
     uint32_t tap_count = 0;
     uint32_t moe_inter = kQwen4FlashNextMoeInter;
-    uint32_t expert_begin = 0;
-    uint32_t local_experts = kQwen4FlashNextExperts;
     size_t tail_begin = 0;
 };
 
@@ -507,10 +505,8 @@ bool parse_qwen4_flashnext_program(const Program& program, const HostExecutionCo
 
     uint32_t moe_inter = 0u;
     const auto resolve_moe_shape = [&](const DispatchBinding& router, uint32_t gate_weight_idx) {
-        if (router.scratch_logit_experts != kQwen4FlashNextExperts ||
-            router.scratch_top_k != kQwen4FlashNextTopK ||
-            router.scratch_experts != kQwen4FlashNextExperts ||
-            router.scratch_expert_begin != 0u) {
+        if (router.scratch_top_k != kQwen4FlashNextTopK ||
+            router.scratch_experts != kQwen4FlashNextExperts) {
             return false;
         }
         if (gate_weight_idx >= ctx.weight_count) return false;
@@ -524,8 +520,6 @@ bool parse_qwen4_flashnext_program(const Program& program, const HostExecutionCo
                 : kQwen4FlashNextMoeInter;
         if (moe_inter != 0u && moe_inter != expected_inter) return false;
         moe_inter = expected_inter;
-        out.local_experts = kQwen4FlashNextExperts;
-        out.expert_begin = 0u;
         out.moe_inter = moe_inter;
         return true;
     };
@@ -1522,8 +1516,6 @@ uint64_t compute_program_fingerprint_flashnext(const Program& program,
         mix(op.scratch_tokens);
         mix(op.scratch_experts);
         mix(op.scratch_top_k);
-        mix(op.scratch_logit_experts);
-        mix(op.scratch_expert_begin);
     }
     if (ctx.weights != nullptr) {
         for (uint32_t i = 0u; i < ctx.weight_count; ++i) {

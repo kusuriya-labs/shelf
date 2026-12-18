@@ -10,10 +10,6 @@
 
 namespace shelf::qwen35::moe {
 
-// What a caller asks the MoE lowering to add. The tensor-partition fields are tp_size and
-// tp_rank: an MoE model lowers to one rank of an expert-axis split, where the routed expert
-// planes are cut along the expert axis (MoeExpertGroupPlan) and the shared expert and the
-// backbone along their matrix axes (the rank's partition plan).
 struct Qwen35MoeLowerOptions {
     std::span<const uint32_t> hidden_taps;
     // Layers whose input value the runtime wants to replace at run time. Like the hidden
@@ -23,16 +19,8 @@ struct Qwen35MoeLowerOptions {
     // One more external output: the final norm applied to every token row of the last
     // layer. An MTP drafter reads it as the previous hidden of its own block.
     bool emit_normed_token_hidden = false;
-    // One rank of a TP / EP split. TP splits the backbone, the shared expert and each local
-    // expert's matrix; EP splits routed expert IDs. The graph's grouped row shape carries
-    // this rank's expert count. The weights must have been loaded with the matching plan.
-    // tp_size == 1 and ep_size == 1 lower the whole model on one device.
     uint32_t tp_size = 1;
     uint32_t tp_rank = 0;
-    // EP=1 (or 0, meaning unset) keeps every expert on every TP rank.
-    uint32_t ep_size = 0;
-    uint32_t ep_rank = 0;
-    bool ep_enabled = false;
     // One pipeline stage: only the stage's own layers are lowered, the embedding is emitted
     // by the first stage, and the final norm + lm_head + sampling by the last. The other
     // stages take the hidden of the previous stage as their external input and hand their

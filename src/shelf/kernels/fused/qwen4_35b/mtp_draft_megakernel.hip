@@ -1404,7 +1404,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                     in_args.verify_ctrl->sel_weight[m], lane);
             }
             lds_barrier();
-            group_verify_routes<false>(*in_args.verify_ctrl, s.u.routes, m_count, 0u, kE, tid);
+            group_verify_routes(*in_args.verify_ctrl, s.u.routes, m_count, tid);
         } else if (has_shared && cta >= 1u && cta <= 8u) {
             const bool is_up = (cta >= 5u);
             const uint32_t nb = (cta - 1u) & 3u;

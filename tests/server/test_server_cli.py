@@ -49,15 +49,6 @@ def check_cli_error(checker: Checker, args: list[str], expected: str) -> None:
 
 def main() -> int:
     checker = Checker("server-cli")
-    with tempfile.TemporaryDirectory() as model_dir:
-        (Path(model_dir) / "config.json").write_text('{"model_type":"hy_v4_flash"}')
-        auto_hy4 = shelf_server.parse_args(["--model-dir", model_dir, "--backbone-tp", "1"])
-        try:
-            asyncio.run(shelf_server._serve(auto_hy4))
-        except SystemExit as error:
-            checker.check("auto-hy4-backbone-rejected", "--backbone-tp" in str(error), str(error))
-        else:
-            checker.check("auto-hy4-backbone-rejected", False, "accepted --backbone-tp")
     opts = shelf_server.parse_args([
         "--model-dir", "models/unused",
         "--device", "0",
@@ -255,7 +246,7 @@ def main() -> int:
         "--model-dir", "body", "--placement", "owners.json", "--engram-dir", "fp8",
         "--dfly-dir", "draft", "--max-seq-len", "2304", "--compute", "shelf-compute",
     ])
-    checker.check("hy4-ep3", shelf_server.build_compute_argv(hy4) == [
+    checker.check("hy4-single", shelf_server.build_compute_argv(hy4) == [
         "shelf-compute", "hy4", "serve", "--model-dir", "body", "--engram-dir", "fp8",
         "--device", "0", "--placement", "owners.json", "--max-seq-len", "2304", "--chunk", "1024",
         "--max-concurrent-requests", "4", "--dfly-dir", "draft", "--dfly-drafts", "4",
@@ -359,14 +350,13 @@ def main() -> int:
     for chunk in (2048, 4096):
         opts = shelf_server.parse_args(["--model-dir", "body", "--placement", "owners.json", "--prefill-chunk", str(chunk)])
         checker.check("hy4-chunk", value_of(shelf_server.build_compute_argv(opts), "--chunk") == str(chunk))
-    for ep, tp, slots in ((3, 1, 16), (4, 1, 4), (2, 2, 1)):
+    for tp, slots in ((1, 16), (4, 4), (2, 1)):
         opts = shelf_server.parse_args([
-            "--model-dir", "body", "--placement", "owners.json", "--expert-parallel", str(ep),
-            "--tensor-parallel", str(tp), "--device", ",".join(map(str, range(ep * tp))),
+            "--model-dir", "body", "--placement", "owners.json",
+            "--tensor-parallel", str(tp), "--device", ",".join(map(str, range(tp))),
             "--max-concurrent-requests", str(slots),
         ])
         argv = shelf_server.build_compute_argv(opts)
-        checker.check("hy4-parallel", value_of(argv, "--expert-parallel") == str(ep))
         checker.check("hy4-tp", value_of(argv, "--tensor-parallel") == (str(tp) if tp > 1 else None))
         checker.check("hy4-slots", value_of(argv, "--max-concurrent-requests") == str(slots))
     hy4_cpu = shelf_server.parse_args([
@@ -437,58 +427,56 @@ def main() -> int:
          "--ngram-max-match must be >= --ngram-min-match"),
         (["--loop-cd-alpha", "2.1"], "--loop-cd-alpha must be finite and <= 2 (negative selects auto)"),
         (["--tensor-parallel", "2", "--device", "0,0"], "--device entries must be unique: 0,0"),
-        (["--expert-parallel", "3", "--device", "0,1,2"], "EP=3 には Hy4 の配置表が必要です"),
         (["--data-parallel", "0"], "--data-parallel must be >= 1"),
         (["--dp", "2", "--device", "0,00"], "--device entries must be unique: 0,00"),
         (["--dp", "2", "--device", "0,,1"], "bad --device: 0,,1"),
         (["--dp", "-1"], "--data-parallel must be >= 1"),
-        (["--data-parallel", "2", "--expert-parallel", "2", "--device", "0,1,2"],
+        (["--data-parallel", "2", "--tensor-parallel", "2", "--device", "0,1,2"],
          "--device expects 4 entries for --data-parallel 2 * --pipeline-parallel 1 * "
-         "--expert-parallel 2 * --tensor-parallel 1, got 3"),
-        (["--data-parallel", "2", "--expert-parallel", "2", "--device", "0,1,1,2"],
+         "--tensor-parallel 2, got 3"),
+        (["--data-parallel", "2", "--tensor-parallel", "2", "--device", "0,1,1,2"],
          "--device entries must be unique: 0,1,1,2"),
         (["--placement", "owners.json", "--data-parallel", "2"],
          "Hy4-flash は --data-parallel > 1 に対応していません"),
     ):
         check_cli_error(checker, args, expected)
 
-    dp_ep2 = shelf_server.parse_args([
+    dp_tp2 = shelf_server.parse_args([
         "--model-dir", "models/unused",
         "--data-parallel", "2",
-        "--expert-parallel", "2",
+        "--tensor-parallel", "2",
         "--device", "0,1,2,3",
         "--max-concurrent-requests", "32",
         "--mtp", "--spec-verify-budget", "64", "--spec-budget-policy", "concentrate",
     ])
-    dp_ep2_argvs = shelf_server.build_replica_compute_argvs(dp_ep2)
-    checker.check("dp2-ep2-replica-count", len(dp_ep2_argvs) == 2, repr(len(dp_ep2_argvs)))
-    checker.check("dp2-ep2-replica0-device", value_of(dp_ep2_argvs[0], "--device") == "0,1",
-                  repr(value_of(dp_ep2_argvs[0], "--device")))
-    checker.check("dp2-ep2-replica1-device", value_of(dp_ep2_argvs[1], "--device") == "2,3",
-                  repr(value_of(dp_ep2_argvs[1], "--device")))
-    checker.check("dp2-ep2-replica0-ep", value_of(dp_ep2_argvs[0], "--expert-parallel") == "2",
-                  repr(value_of(dp_ep2_argvs[0], "--expert-parallel")))
-    checker.check("dp2-ep2-replica1-conc",
-                  value_of(dp_ep2_argvs[1], "--max-concurrent-requests") == "32",
-                  repr(value_of(dp_ep2_argvs[1], "--max-concurrent-requests")))
+    dp_tp2_argvs = shelf_server.build_replica_compute_argvs(dp_tp2)
+    checker.check("dp2-tp2-replica-count", len(dp_tp2_argvs) == 2, repr(len(dp_tp2_argvs)))
+    checker.check("dp2-tp2-replica0-device", value_of(dp_tp2_argvs[0], "--device") == "0,1",
+                  repr(value_of(dp_tp2_argvs[0], "--device")))
+    checker.check("dp2-tp2-replica1-device", value_of(dp_tp2_argvs[1], "--device") == "2,3",
+                  repr(value_of(dp_tp2_argvs[1], "--device")))
+    checker.check("dp2-tp2-replica0-tp", value_of(dp_tp2_argvs[0], "--tensor-parallel") == "2",
+                  repr(value_of(dp_tp2_argvs[0], "--tensor-parallel")))
+    checker.check("dp2-tp2-replica1-conc",
+                  value_of(dp_tp2_argvs[1], "--max-concurrent-requests") == "32",
+                  repr(value_of(dp_tp2_argvs[1], "--max-concurrent-requests")))
 
-    checker.check("dp2-ep2-spec-budget", all(
+    checker.check("dp2-tp2-spec-budget", all(
         value_of(argv, "--spec-verify-budget") == "64" and
-        value_of(argv, "--spec-budget-policy") == "concentrate" for argv in dp_ep2_argvs))
+        value_of(argv, "--spec-budget-policy") == "concentrate" for argv in dp_tp2_argvs))
     check_cli_error(checker, ["--dp", "2", "--spec-verify-budget", "8193"],
                     "--spec-verify-budget must be between 0 and 8192")
 
-    for flag in ("--tp", "--ep", "--pp"):
+    for flag in ("--tp", "--pp"):
         args = ["--model-dir", "models/unused", "--dp", "2", flag, "2", "--prefix-cache", "0"]
-        if flag == "--ep":
-            args += ["--backbone-tp", "2", "--dflash2-model-dir", "models/draft"]
+        if flag == "--tp":
+            args += ["--dflash2-model-dir", "models/draft"]
         replicas = shelf_server.build_replica_compute_argvs(shelf_server.parse_args(args))
         checker.check("dp-" + flag[2:] + "-devices",
                       [value_of(argv, "--device") for argv in replicas] == ["0,1", "2,3"])
-        if flag == "--ep":
+        if flag == "--tp":
             checker.check("dp-draft-forwarded", all(
                 value_of(argv, "--dflash2-model-dir") == "models/draft" and
-                value_of(argv, "--backbone-tp") == "2" and
                 "--dflash2-adaptive" in argv and
                 "--no-dflash2-adaptive" not in argv for argv in replicas))
     df2_off = shelf_server.parse_args([
@@ -627,11 +615,9 @@ def main() -> int:
         (["--kv-tier-l3-mib", "0"], "--kv-tier-l3-mib must be >= 1"),
         (["--kv-tier-dir", "/tmp/tier", "--prefix-cache", "0"], "--kv-tier-dir requires --prefix-cache 1"),
         (["--kv-tier-dir", "/tmp/tier", "--tp", "2", "--device", "0,1"],
-         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)"),
-        (["--kv-tier-dir", "/tmp/tier", "--ep", "2", "--device", "0,1"],
-         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)"),
+         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --pipeline-parallel 1)"),
         (["--kv-tier-dir", "/tmp/tier", "--dp", "2", "--device", "0,1"],
-         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)"),
+         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --pipeline-parallel 1)"),
         (["--placement", "owners.json", "--kv-tier-dir", "/tmp/tier"],
          "Hy4-flash は --kv-tier-* に対応していません"),
         (["--no-mtp", "--mtp-dir", "/tmp/mtp"], "--mtp-dir requires --mtp on one device"),
@@ -639,8 +625,6 @@ def main() -> int:
         (["--no-mtp", "--mtp-drafts", "2"], "--no-mtp and --mtp-drafts > 0 are mutually exclusive"),
         (["--mtp", "--mtp-dir", ""], "--mtp-dir must be a non-empty path"),
         (["--mtp", "--mtp-dir", "/tmp/mtp", "--tp", "2", "--device", "0,1"],
-         "--mtp-dir requires --mtp on one device"),
-        (["--mtp", "--mtp-dir", "/tmp/mtp", "--ep", "2", "--device", "0,1"],
          "--mtp-dir requires --mtp on one device"),
         (["--placement", "owners.json", "--mtp", "--mtp-dir", "/tmp/mtp"],
          "Hy4-flash は --mtp-dir に対応していません"),
@@ -690,24 +674,24 @@ def main() -> int:
                       shelf_server.speculative_meta(mtp_q4_no_ngram, q4_caps_no_ngram) == {
                           "method": "mtp", "drafts": 2, "ngram": False, "c1_auto_drafts": 4, "c1_dyn_k": True},
                       repr(shelf_server.speculative_meta(mtp_q4_no_ngram, q4_caps_no_ngram)))
-        mtp_ep2 = shelf_server.parse_args([
-            "--model-dir", model_dir, "--mtp", "--ep", "2", "--device", "0,1",
+        mtp_tp2 = shelf_server.parse_args([
+            "--model-dir", model_dir, "--mtp", "--tp", "2", "--device", "0,1",
         ])
-        q4_caps_ep2 = ComputeCapabilities(
+        q4_caps_tp2 = ComputeCapabilities(
             spec_mode="mtp", mtp_enabled=True, mtp_drafts=2, ngram_enabled=False,
         )
-        checker.check("mtp-meta-ep2-ngram-off",
-                      shelf_server.speculative_meta(mtp_ep2, q4_caps_ep2) == {"method": "mtp", "drafts": 2, "ngram": False},
-                      repr(shelf_server.speculative_meta(mtp_ep2, q4_caps_ep2)))
-        mtp_ep2_ngram = shelf_server.parse_args([
-            "--model-dir", model_dir, "--mtp", "--ep", "2", "--device", "0,1", "--ngram",
+        checker.check("mtp-meta-tp2-ngram-off",
+                      shelf_server.speculative_meta(mtp_tp2, q4_caps_tp2) == {"method": "mtp", "drafts": 2, "ngram": False},
+                      repr(shelf_server.speculative_meta(mtp_tp2, q4_caps_tp2)))
+        mtp_tp2_ngram = shelf_server.parse_args([
+            "--model-dir", model_dir, "--mtp", "--tp", "2", "--device", "0,1", "--ngram",
         ])
-        q4_caps_ep2_ng = ComputeCapabilities(
+        q4_caps_tp2_ng = ComputeCapabilities(
             spec_mode="mtp", mtp_enabled=True, mtp_drafts=2, ngram_enabled=True,
         )
-        checker.check("mtp-meta-ep2-ngram-on",
-                      shelf_server.speculative_meta(mtp_ep2_ngram, q4_caps_ep2_ng) == {"method": "mtp", "drafts": 2, "ngram": True},
-                      repr(shelf_server.speculative_meta(mtp_ep2_ngram, q4_caps_ep2_ng)))
+        checker.check("mtp-meta-tp2-ngram-on",
+                      shelf_server.speculative_meta(mtp_tp2_ngram, q4_caps_tp2_ng) == {"method": "mtp", "drafts": 2, "ngram": True},
+                      repr(shelf_server.speculative_meta(mtp_tp2_ngram, q4_caps_tp2_ng)))
 
     standalone_ngram = shelf_server.parse_args(["--model-dir", "models/unused", "--ngram"])
     checker.check("standalone-ngram-meta",

@@ -14,26 +14,17 @@ Qwen4MoeModel::Qwen4MoeModel(RankWeights&& weights,
 
 Result<Qwen4MoeModel> Qwen4MoeModel::load_from_safetensors(
     const std::string& model_dir, std::uint32_t tp_size, std::uint32_t tp_rank,
-    gpu::GpuArena& arena, hipStream_t stream, const LoadOptions& options_in,
-    std::uint32_t ep_size, std::uint32_t ep_rank) {
+    gpu::GpuArena& arena, hipStream_t stream, const LoadOptions& options_in) {
     auto config = qwen4::moe::read_qwen4_moe_text_config(model_dir);
     if (!config.ok()) return config.status();
 
     LoadOptions options = options_in;
     options.tp_size = tp_size;
     options.tp_rank = tp_rank;
-    options.ep_size = ep_size == 0u ? options_in.ep_size : ep_size;
-    options.ep_rank = ep_rank;
     auto weights = load_rank(model_dir, arena, stream, options);
     if (!weights.ok()) return weights.status();
 
-    const std::uint32_t backbone_tp_size =
-        options.backbone_tp_size != 0u ? options.backbone_tp_size : tp_size;
-    const std::uint32_t backbone_tp_rank =
-        options.backbone_tp_size != 0u ? options.backbone_tp_rank : tp_rank;
-    Status valid = validate_rank(weights.value(), config.value(), backbone_tp_size,
-                                 backbone_tp_rank, options.ep_size, options.ep_rank,
-                                 tp_size);
+    Status valid = validate_rank(weights.value(), config.value(), tp_size, tp_rank);
     if (!valid.ok()) return valid;
     return adopt(weights.release(), config.release(), model_dir);
 }

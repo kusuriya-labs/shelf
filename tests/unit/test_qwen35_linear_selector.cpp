@@ -345,8 +345,6 @@ void test_qsa_indexer_shapes() {
 }
 
 void test_moe_tp2_shapes() {
-    // Qwen3.6-35B-A3B MoE at tp_size 2: the rank-local backbone widths. The routed expert
-    // plane splits along the expert axis, so its grouped widths are unchanged.
     using shelf::execution::linear_shape_supported;
     using shelf::execution::LinearComputeFamily;
     check(linear_shape_supported(LinearComputeFamily::Bf16, 2048u, 2048u),

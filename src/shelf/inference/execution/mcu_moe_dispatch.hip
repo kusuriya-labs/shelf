@@ -1856,8 +1856,8 @@ bool match_attn_apply_and_moe_r1(
     const auto plan_res = resolve_moe_plan(program, m2, ctx);
     if (!plan_res.ok()) return false;
     const MoePlanView& plan = plan_res.value();
-    if (plan.tokens != 1u || plan.experts != 256u || plan.logit_experts != 256u ||
-        plan.top_k != 8u || plan.expert_begin != 0u || plan.group_capacity == 0u) {
+    if (plan.tokens != 1u || plan.experts != 256u ||
+        plan.top_k != 8u || plan.group_capacity == 0u) {
         return false;
     }
 
@@ -3158,8 +3158,8 @@ Result<OptimizedLaunchResult> try_launch_moe_subblock_mcu(
     if (!plan_res.ok()) return plan_res.status();
     const MoePlanView& plan = plan_res.value();
     if (plan.tokens == 0u || plan.tokens > 16u ||
-        plan.experts != 256u || plan.logit_experts != 256u || plan.top_k != 8u ||
-        plan.expert_begin != 0u || plan.group_capacity == 0u ||
+        plan.experts != 256u || plan.top_k != 8u ||
+        plan.group_capacity == 0u ||
         plan.group_capacity > 65535u) {
         return kNone;
     }
@@ -3623,7 +3623,7 @@ Result<OptimizedLaunchResult> try_launch_moe_mcu_dynamic(
     if (!plan_res.ok()) return plan_res.status();
     const MoePlanView& plan = plan_res.value();
     if (plan.tokens == 0u || plan.tokens > 16u || plan.experts != 256u ||
-        plan.logit_experts != 256u || plan.top_k != 8u || plan.expert_begin != 0u ||
+        plan.top_k != 8u ||
         plan.group_capacity == 0u || plan.group_capacity > 65535u) {
         return kNone;
     }

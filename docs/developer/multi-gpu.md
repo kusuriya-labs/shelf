@@ -1,6 +1,6 @@
 # Multi-GPU Execution
 
-PP / EP / TP の current contract である。weight storage 側の partition
+PP / TP の current contract である。weight storage 側の partition
 （`TensorPartitionDesc` / manifest / materialization）は
 [tensor_partition.md](tensor_partition.md) が正本で、本ドキュメントは runtime の
 座標・所有構造・collective・比較条件を扱う。
@@ -9,61 +9,9 @@ PP / EP / TP の current contract である。weight storage 側の partition
 
 複数 GPU で並列フラグを省略したときの[自動選択条件](../user/multi-gpu.md#複数-gpu-での自動選択)は `shelf-compute` が解決する。サーバーは `--resolve-parallel` の出力を使い、実行時の並列度を明示して子プロセスを起動する。
 
-3 軸は `PP > EP > TP` の順に大きい。stage 内の device は次の rank 順で並べる。
+1 ステージのランク数は `tp`、全ランク数は `pp * tp` となる。`--device` には PP ステージ順に各ステージの TP ランクを並べる。座標 `(p, t)` に対するランク番号は `p * tp + t` で、`ParallelTopology` が座標とデバイス番号を対応付ける。重複したデバイスと台数の不一致は初期化前に拒否する。
 
-```text
-rank = (pp * ep + e) * tp + t
-```
-
-`--device` は `pipeline_parallel * expert_parallel * tensor_parallel` 個を
-PP → EP → TP の順で指定する。8 GPU で PP=2 / EP=2 / TP=2 なら次のようになる。
-
-```text
-GPU   0 1 2 3 4 5 6 7
-PP    0 0 0 0 1 1 1 1
-EP    0 0 1 1 0 0 1 1
-TP    0 1 0 1 0 1 0 1
-```
-
-`ParallelTopology`（`include/shelf/runtime/parallel/parallel_topology.h`）が
-座標、GPU 割当、グループを一元管理する。GPU 初期化や通信は行わない。
-
-- `ParallelShape { pp, ep, tp }`
-- `ParallelCoord { pp, ep, tp }`
-- `rank(coord)` / `coord(rank)` / `device(rank)`
-- `tp_group(pp, ep)` — 同じ EP グループ内の TP rank 列
-- `ep_group(pp, tp)` — 同じ TP lane の EP rank 列
-- `stage_group(pp)` — 1 pipeline stage の全 rank
-
-group は Topology だけが計算する。`TpCoordinator` は受け取った `RankGroup` から
-`TpTransport` と `TpBarrierGroup` を作るだけで、rank 座標を再計算しない。
-
-`ExpertPartitionMode`:
-
-| mode | 意味 |
-| --- | --- |
-| `Replicated` | expert 軸を分割しない。全 expert を各 TP rank に置く |
-| `AcrossEP` | routed expert を EP rank で分割する |
-
-EP は expert ID の軸、TP は matrix 軸である。EP=1 では全 expert を各 TP rank に
-複製し、TP が各 expert の gate/up の N と down の K を分割する。EP>1 では
-EP が expert ID を分割した後、同じ TP が各 local expert の行列を分割する。
-router は全 rank が同じ top-k を選ぶため replicated のままである。
-
-EP>1 かつ TP=1 で、attention / GDN の head 数が EP で割り切れる場合、EP rank を
-backbone の TP 軸にも使う（axes overlap）。backbone、lm_head は
-EP グループ内で分割され、routed expert は EP 軸だけで分割される。
-MTP block も `--serve-stdio --mtp` では同じ軸で分割する。
-`num_key_value_heads` などが EP で割り切れない場合は、既定（`--backbone-tp 0`）で
-backbone を複製しつつ、`vocab_size` が 128 × `world_size` で割り切れる場合は `lm_head` を
-`world_size` で独立に語彙分割する。`--backbone-tp 2` を指定すると、4 GPU EP=4 構成で
-隣接ペア（`[0,1]` / `[2,3]`）ごとに backbone を TP=2 分割し、MoE と `lm_head` を
-4 GPU EP=4 で実行する 2 系統バリア構成（`tp_barrier` ペア + `ep_barrier` 全 4 GPU）になる。
-`ep_enabled && expert_tp_size == 1` で共有行列を分割できない場合は、層ごとに単一オーナー
-（`layer_idx % ep_size == ep_rank`）のみが計算し、`MoeCombineNode`（`ep_combine = 1`）へ
-直接折り込んで直後の `HYPER_APPLY` と融合する。
-axes overlap・`--backbone-tp` ハイブリッド・独立 `lm_head` 語彙分割を実装しているのは現在
-qwen4exp である。qwen35moe の EP 単独構成は backbone を複製する。
+`stage_ranks(p)` はステージ内の全ランクを TP 順で返す。`tp_group(p)` は同じ集合をテンソル並列の通信に使う。サーバーのレプリカごとに独立したプロセスとデバイス列がある。
 
 ## 2. Execution hierarchy
 
@@ -77,14 +25,14 @@ ContinuousBatcher (global, 1 個)
     ├── stage 1: StageRuntime / layers [l1, l2)
     └── stage K-1: StageRuntime / layers [lK-1, L) / final norm + lm_head
           |
-        TpCoordinator (stage 内 EP x TP)
+        TpCoordinator (ステージ内の TP)
           ├── worker rank 0 ── TpRankRuntime / LocalRuntime
           └── worker rank N ── TpRankRuntime / LocalRuntime
 ```
 
 - 1 rank = 1 device-local runtime。巨大な multi-device Executor は作らない。
 - `PipelinePPCoordinator` は stage の順序と hidden hand-off、sampled token の返却を持つ。
-- `TpCoordinator` は rank runtime 生成、同一 batch の配布、TP / EP reduce、
+- `TpCoordinator` は rank runtime 生成、同一 batch の配布、TP reduce、
   rank failure の集約、rank 0 の結果返却を持つ。
 - rank の model は `TpRankModel` interface 経由で注入する。runtime は checkpoint の
   family を知らない。builder の選択は `shelf::models::select_tp_rank_model` が行う。
@@ -113,56 +61,15 @@ ContinuousBatcher (global, 1 個)
 - GDN: in_proj / conv は axis 0、out_proj は axis 1。recurrent state は rank-local
 - routed expert: gate/up は N 軸（axis 0）、down は K 軸（axis 1）。EXL3 TP=2・4 の不均等分割には 128 要素単位の Mod-2 / Mod-4 を使う
 - qwen35moe の shared expert: gate/up は axis 0、down は axis 1
-- qwen4exp / qwen4moe の shared expert: `EP=1 / TP>1` および `axes_overlap`（`TP=1 / EP>1 / backbone_tp == ep_size`）で 128 要素ブロックを各ランクに配分できる場合は行列を分割し、全ランクが部分和を計算して合算する。エキスパート行列の TP が 1 で共有行列を分割しない `EP>=2` 構成（`EP=4 / backbone_tp=2` 等）では層番号の剰余（`layer % ep_size`）で所有ランクを輪番割り当てし、非所有ランクは当該層の共有エキスパート重みをロードしない
+- qwen4exp / qwen4moe の共有エキスパートは 128 要素単位で全ランクに配分できるときに分割する。分割できないときはランク 0 のみが重みを読み込み、出力を加算する。
 - lm_head: dense は vocab-parallel。qwen35moe は replicated。qwen4exp は
   checkpoint の量子化形式が許す場合に vocab-parallel
 - embedding / norm / router は replicated。Qwen4 の `shared_expert_gate` は共有行列の所有ランクが全行を保持する
 
-### expert axis（EP）
-
-`MoeExpertGroupPlan` が expert ID を切り、同じ plan の `tp_size` / `tp_rank` が
-各 expert の matrix 軸を切る。
-
-```cpp
-build_moe_expert_group_plan(config, layer, ep_size, ep_rank, tp_size, tp_rank);
-```
-
-- `experts * ep_size == global_experts`
-- `expert_begin == ep_rank * experts`
-- `w13_gate_rows` / `w13_up_rows` は `moe_intermediate_size / tp_size`
-- `w2_cols` は `moe_intermediate_size / tp_size`
-- 4 引数 overload は `ep_size = 1`, `ep_rank = 0` の TP-only 構成
-
-`num_experts` が `ep_size` で割り切れない場合は `unsupported`。router は全 rank が
-同じ logits と同じ top-k を持ち、所有範囲外の選択を `kMoeSlotNotOwned` にする。
-qwen35moe の EXL3 は TP=1 が必須である。MXFP4 の TP では、分割後の expert の K は 128 の倍数とし、KV ヘッド数を含む各ヘッド数が TP で割り切れる必要がある。
-
-Qwen4Exp の EXL3 INT8 は N と K が 128 の倍数で、分割軸にランク数以上の 128 要素ブロックを必要とする。
-TP=2・4 でブロック数がランク数で割り切れない場合、VRAM 上の重みをロード時に分割する。
-`expert_id % tp_size` のランクから順に余りを 1 ブロックずつ配り、作業幅は最大の分割幅に合わせる。
-分割情報のビット 6 が 1 なら Mod-2、0 なら従来の Mod-4 を表す。
-
 ## 4. Collectives
 
-MoE の FFN は次の順で reduce する。
+各ランクは全エキスパートのロジットから同じ上位候補を選ぶ。行列を分割した routed expert と共有エキスパートの寄与を `MoeCombineNode` でまとめ、各 MoE 層で 1 回の TP AllReduce で合算する。`TpProgramSegment` の通信はそのステージの `tp_barrier` で同期する。
 
-```text
-routed expert partial
-  → TP reduce（同一 EP グループ内）
-  → EP reduce（TP lane ごとの代表 rank）
-  → shared expert contribution を加算
-```
-
-- `tp_group(pp, ep)` が TP reduce の group。EP=1 では全 expert を複製しているため、
-  この reduce が routed expert の matrix tile を足し合わせる。
-- `ep_group(pp, tp)` が EP reduce の group。TP lane ごとに独立しており、同じ
-  lane の全 EP rank が参加する。全 rank がちょうど 1 回ずつ EP barrier に参加する。
-  EP=1 では EP reduce は存在しない。
-- axes overlap（EP>1, TP=1）では EP group が backbone の TP group も兼ねる。
-  backbone の `tp_combine` は EP group で reduce する。qwen4exp では routed と shared の
-  両方を含む 1 個の MoE combine に `ep_combine` を付け、EP group で 1 回だけ reduce
-  する。これにより routed 用と shared 用の 2 barrier を 1 barrier に畳む。
-- qwen4exp / qwen4moe で routed expert のエキスパート行列の TP が 1 で共有行列を分割しない `EP>=2` 構成では、共有行列を分割しない層について担当 EP rank（`layer % ep_size`）だけが加算し、共有行列を列分割する構成（`EP=1 / TP>1` や `EP=2 / backbone_tp=2`）では全ランクが部分和を計算して合算する。いずれの `EP>=2` 構成でも MoE combine 後の `TpCombineFusion::HyperApplyRmsNorm` 融合を有効化する。
 - 加算は FP32 で行い、融合時は残差加算または HyperApply まで和を FP32 で保持する。
   `HipPeerTpTransport` が P2P を検証できない場合は `HostMediatedTpTransport` を使う。
   `SHELF_TP_TRANSPORT=auto|p2p|host` で選択できる。
@@ -186,7 +93,7 @@ routed expert partial
     タイムアウト時は共有の中断フラグを立てる。中断した通信グループは再利用せず、再開時に作り直す。
   - `SHELF_TP_PREFILL_TI8=0` または条件外では階層通信や標準経路を使う。連続 HIP Graph の記録ではホストで採番する
     2-Shot 経路を使わず、グラフ内で世代を進める。
-- MoE の集約と直前の共有ゲートのシグモイドは、TP（2 または 4 ランク）または EP（4 ランク）の通信グループで、出力と未読入力が重ならない場合に通信と融合できる。65 行以上では、バックボーンの分割数によらず実際の通信グループのランク数で経路を選び、2 ランクではローカルの中間出力と MoE 入力の重なりも検査する。ランク数が不明な場合は通常の集約を実行する。
+- MoE の集約と直前の共有ゲートのシグモイドは、TP（2 または 4 ランク）の通信グループで、出力と未読入力が重ならない場合に通信と融合できる。65 行以上では、バックボーンの分割数によらず実際の通信グループのランク数で経路を選び、2 ランクではローカルの中間出力と MoE 入力の重なりも検査する。ランク数が不明な場合は通常の集約を実行する。
 - 4 rank の全方向 P2P が有効な構成で、BF16 入力が既定で 256 KiB 以上の場合にトポロジ認識の 3 段階階層
   ReduceScatter + AllGather 通信を選択する（`SHELF_TP_HIER` で制御）。行数は 4 以上、行ストライドは 8 要素の倍数、
   入力の先頭は 16 バイト境界とする。連続 HIP Graph は独自のバリアを使用する。
@@ -264,7 +171,7 @@ TP の inbox は `TpCoordinator::initialize` で確保する。推論中の `hip
 - 全ランクのキャプチャ可否・再生一致・インスタンス化成功は `TpBarrierGroup::agree_on_continuous_graph`
   でロックステップ合意し、異常時は中断伝播と分割経路へのフォールバックを行う。
 - `TpSegmentGraphKey` にはサンプリング実装・ビットマスク有無・`graph_flags`（`sampled_ids_only` /
-  `greedy_argmax_allowed` / `block_mask_all_ones`）および `tp_buffer_generation` / `ep_buffer_generation`
+  `greedy_argmax_allowed` / `block_mask_all_ones`）および `tp_buffer_generation`
   を含め、バッファ再確保やモード変化時に古いグラフを無効化する。
 
 DFlash2 の語彙分割ヘッドは各区間から代表 rank を一つ選び、その rank と先頭 rank の間で往復の peer 書き込みが検証できた場合に使用する。区間の重複数や被覆が不整合の場合、または片方向でもホスト経由を必要とする場合は初期化時にエラーを返す。
@@ -274,7 +181,7 @@ DFlash2 の語彙分割ヘッドは各区間から代表 rank を一つ選び、
 - `--pipeline-parallel K` は `even_stage_ranges(L, K)` で layer を均等に割る。
 - 先頭 stage が embedding、最終 stage が final norm / lm_head / sampling を持つ。
 - stage 間は bf16 の hidden を pinned host 経由で直列に受け渡す。
-- stage 内の EP / TP は stage ごとの `TpCoordinator` が持つ。PP + EP / TP を
+- stage 内の TP は stage ごとの `TpCoordinator` が持つ。PP + TP を
   同時に指定できる。
 - stage 間の hidden 幅は model の hidden と限らない。Qwen4Exp は
   HyperConnection の stream 全体（`hc_count * hidden_size`）を渡す。
@@ -289,7 +196,7 @@ DFlash2 の語彙分割ヘッドは各区間から代表 rank を一つ選び、
 - KV page 数は stage 0 の auto-fit を全 stage で共有する。block table の page ID を
   stage 間で一致させるためである。stage 0 より容量の小さい stage が同じ page 数を
   保持できない場合、`SHELF_KV_POOL_PAGES` で全 stage の page 数を明示する。
-- **TP / EP / PP における RotG4 L2 ホスト KV オフロード（`--kv-vram-tokens`）**:
+- **TP / PP における RotG4 L2 ホスト KV オフロード（`--kv-vram-tokens`）**:
   - `TpCoordinatorConfig` / `TpRankRuntimeConfig` / `PipelineParallelConfig` へ `kv_vram_tokens`・`kv_vram_sink_tokens`・`kv_l2_cache`（環境変数 `SHELF_KV_VRAM_TOKENS` / `SHELF_KV_SINK_TOKENS` / `SHELF_KV_L2_CACHE_MB`）を一貫配線し、`shelf-compute`・`shelf-bench`・`shelf_server.py` から全ランク・全ステージへ適用できる。
   - `TpCoordinator` は全ランクの `prepare` を並列実行した後、全ランクで同一の `vram_pages`・`host_pages`・`min(far_lru_slots_per_layer)` へ揃えてから `finalize` する（`topology_capacity` でも全ランクの階層 KV 容量一致を厳密検証する）。全ランク合計の Pinned Host KV 必要量は `check_host_kv_memory_budget` で `MemAvailable` に対して事前検査する。
   - PP はステージごとの確保直前の空き RAM と、最初のステージで取得した空き RAM に対する累計の両方を検査する。ステージ間で VRAM、ホスト、各層の Far-LRU の容量が異なる場合は起動を拒否する。
@@ -306,9 +213,6 @@ bit 同一にならない。token 列の完全一致を要求してよいのは�
 | single と PP=2 | token 列の完全一致（PP は層の配置だけを変える） |
 | TP=2 と PP=2 + TP=2 | token 列の完全一致（同じ TP グループ、同じ reduce 順序） |
 | single と TP=2 | 許容誤差。routed expert も matrix 分割されるため、logits の相対誤差・top-1・必要なら KLD で判定し、token 列の完全一致を要求しない |
-| single と EP=2 | 許容誤差。expert ID の部分和の順序が変わる |
-| TP=2 と EP=2 + TP=2 | 許容誤差。expert の group と reduce 順序が変わる |
-| EP=2 と EP=2 + TP=2 | 許容誤差。expert の matrix 分割が加わる |
 
 TP=2 どうしでも、prompt の logits margin が小さい場合は丸め差で greedy token が
 分岐し得る。E2E の採否は上表の組で行い、単一 GPU との token 一致を TP の
@@ -343,25 +247,17 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 
 ## 8. 対応範囲
 
-| model | PP | EP | TP |
-| --- | --- | --- | --- |
-| Qwen3.8-27B dense（MXFP4 / EXL3 / FP8） | 2 | — | 2 |
-| Qwen3.8-27B QSA | 2 | — | 2 |
-| Qwen3.8-Flash-Next（qwen4_exp MoE） | 2 | 2 / 4 | 2 / 4 |
-| Qwen3.8-Flash-Next-DFlash2 drafter | — | — | 1 |
-| Qwen4-35B-A3B（qwen4_moe EXL3） | — | 2 | 2 |
+量子化方式と GPU 枚数ごとの条件は[マルチ GPU 実行](../user/multi-gpu.md)を参照する。
 
-- EP は routed expert を持つ model だけに意味がある。dense は EP で分割せず、
-  EP グループごとに同じ計算を複製する（高速化しない）。
 - Qwen4Exp の EXL3 TP=4 は KV ヘッド複製と Mod-4 128 要素ブロック分割（`moe_intermediate_size % 128 == 0`）により、`intermediate = 640` / `num_key_value_heads = 2` の checkpoint をそのままロード時シャーディングで実行できる。
-- Qwen4Exp の EXL3 TP=2 は幅 640 を Mod-2 で分割する。Flash-Next でこの構成を使うには `--tensor-parallel 2 --expert-parallel 1` を指定する。
+- Qwen4Exp の EXL3 TP=2 は幅 640 を Mod-2 で分割する。Flash-Next でこの構成を使うには `--tensor-parallel 2` を指定する。
 - qwen35moe の MXFP4 routed expert も local の K が native group alignment（128）を
   満たす必要がある。
 - `--tensor-parallel 1|2|4` は CLI で受け付ける。実際に起動できるかは model の
   head 数、intermediate width、lm_head の分割条件で決まる。
 - dflash2 は drafter を分割せず、target verify のみ TP=2 で実行する。
 - Qwen4-35B-A3B の TP=2 単発 MTP は候補を逐次検証する。単発実行時の MTP block は partition しない（`--serve-stdio --mtp` 時のみ backbone と同じ TP 軸で分割する）。
-- `Qwen4-35B-A3B`（`qwen4_moe` EXL3）の `TP=2` / `EP=2`（`gfx1201`、2 rank P2P）では、`B=1` decode および複数行 Verify / BatchDecode（`ROTG4` KV は `M <= 64`、`BF16` KV は `BatchDecode M <= 16` / `Verify M <= 8`）をインカーネル細粒度 P2P AllReduce（`hipDeviceMallocFinegrained` で確保した受信バッファと同期フラグを使用）付き融合 Megakernel で実行し、`lm_head` テール以降は `execute_program_tp_ranges` へ接続する（[qwen4exp.md](qwen4exp.md)）。
+- `Qwen4-35B-A3B`（`qwen4_moe` EXL3）の `TP=2`（`gfx1201`、2 rank P2P）では、`B=1` decode および複数行 Verify / BatchDecode（`ROTG4` KV は `M <= 64`、`BF16` KV は `BatchDecode M <= 16` / `Verify M <= 8`）をインカーネル細粒度 P2P AllReduce（`hipDeviceMallocFinegrained` で確保した受信バッファと同期フラグを使用）付き融合 Megakernel で実行し、`lm_head` テール以降は `execute_program_tp_ranges` へ接続する（[qwen4exp.md](qwen4exp.md)）。
 - PP + prefix cache、PP + DFlash2、PP + MTP、PP + hidden taps、PP + `--dump-logits`
   は併用できない。
 - decode と prefill が同じ batch に混在する実行は未対応。
@@ -371,7 +267,7 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 
 | test | label | 内容 |
 | --- | --- | --- |
-| `test_parallel_topology` | cpu;required | PP / EP / TP の座標変換と `tp_group` / `ep_group` / `stage_rank` |
+| `test_parallel_topology` | cpu;required | PP / TP の座標変換と `tp_group` / `stage_ranks` |
 | `test_qwen35_tp_context` | cpu;required | TP local geometry / schedule / collective boundary |
 | `test_tp_reduction` | cpu;required | f32 accumulate、1 回だけの bf16 丸め |
 | `test_qwen35_tensor_parallel_plan` | cpu;required | Qwen35 matrix partition plan |
@@ -389,7 +285,7 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 GPU2 テストは `ctest -L gpu2` で実行する。GPU 不足時は exit 77 で skip し、required
 acceptance には含まれない。
 
-## 10. TP / EP decode の segment graph
+## 10. TP decode の segment graph
 
 `tp_schedules` を持つ Executor でも、decode の compute 区間は HIP graph に capture される。
 単位は program 全体ではなく `TpExecutionSchedule` の segment で、collective は従来どおり
@@ -413,7 +309,7 @@ CPU 側の `arrive()` が担う。
 - key は role / 行数 / request 数 / slot の device pointer / tree metadata /
   GDN history / QSA history / PLE conv state と、program 内の attention plan 署名
   (`paged_attention_plan_signature` と QSA select の分岐) から作る。context 長そのものは
-  含めず、可視範囲に応じた分割数、密・疎の切り替え、QSA のウィンドウ数を区別する。要求別の開始行・行数・実行区分・出力数、TP と EP のランクおよび通信バッファの世代も照合する。
+  含めず、可視範囲に応じた分割数、密・疎の切り替え、QSA のウィンドウ数を区別する。要求別の開始行・行数・実行区分・出力数、TP のランクおよび通信バッファの世代も照合する。
 - PLE の external input は graph の外で毎 step upload されるので、`external_input_preparer`
   を持っていても section graph は使える。
 - collective（`tp_copy` / `tp_sum_*`）と zero fill は graph の外に残る。graph 内へ

@@ -422,29 +422,22 @@ __global__ void weighted(Mat x, const Hy4Route *route, const int *offsets, const
         out.p[r * 1536 + c] = f32_to_bf16_rne_device(sum);
 }
 __global__ void make_decode_plans(const Hy4Route *picks, Mat latent, const int *owners, uint8_t *packets,
-                                  size_t stride, int first_group, bool scatter, uint64_t *totals) {
-    int group = first_group + blockIdx.x;
-    auto plan = reinterpret_cast<Hy4MoePlan *>(packets + blockIdx.x * stride);
+                                  int group, uint64_t *totals) {
+    auto plan = reinterpret_cast<Hy4MoePlan *>(packets);
     if (!threadIdx.x) {
         plan->partition(picks, latent.rows, owners, group);
         totals[group] += plan->count;
     }
-    if (scatter && group != 0) {
-        auto dst = reinterpret_cast<uint4 *>(plan + 1);
-        auto src = reinterpret_cast<const uint4 *>(latent.p);
-        for (int i = threadIdx.x; i < latent.rows * 1536 / 8; i += blockDim.x)
-            dst[i] = src[i];
-    }
 }
 
 __global__ void make_grouped_plans(const Hy4Route *picks, Mat latent, const int *owners, uint8_t *packets,
-                                   size_t stride, int first_group, bool scatter, uint64_t *totals) {
+                                   int group, uint64_t *totals) {
     using Scan = rocprim::block_scan<unsigned, 512>;
     __shared__ typename Scan::storage_type scan;
     __shared__ unsigned masks[6][512];
     __shared__ int starts[512], row_counts[Hy4GroupedPlan::max_rows];
-    const int t = threadIdx.x, group = first_group + blockIdx.x, rows = latent.rows;
-    auto plan = reinterpret_cast<Hy4GroupedPlan *>(packets + blockIdx.x * stride);
+    const int t = threadIdx.x, rows = latent.rows;
+    auto plan = reinterpret_cast<Hy4GroupedPlan *>(packets);
     for (auto &word : masks)
         word[t] = 0;
     if (t < rows)
@@ -486,12 +479,6 @@ __global__ void make_grouped_plans(const Hy4Route *picks, Mat latent, const int 
         if (owners[e] != group)
             continue;
         plan->place(route, picks + row * 16, owners, masks, starts[e]);
-    }
-    if (scatter && blockIdx.x != 0) {
-        auto dst = reinterpret_cast<uint4 *>(plan + 1);
-        auto src = reinterpret_cast<const uint4 *>(latent.p);
-        for (int i = t; i < rows * 1536 / 8; i += 512)
-            dst[i] = src[i];
     }
 }
 
@@ -551,9 +538,8 @@ template<class Plan>
 Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent, const Hy4Route *picks) {
     auto &gpu = op.gpu;
     const int rank = op.rank;
-    const int groups = gpu.tp_size == 1 ? gpu.ep_size : 1;
     const int moe_group = gpu.moe_group(rank);
-    const bool use_cpu = (groups == 1 && gpu.tp_size == 1 && gpu.cpu_moe != nullptr);
+    const bool use_cpu = (gpu.tp_size == 1 && gpu.cpu_moe != nullptr);
     const int *layer_owners = gpu.moe_owners[rank] + (layer - 1) * 512;
     const int *plan_owners = layer_owners;
     int32_t *sorted_ids = nullptr;
@@ -577,14 +563,14 @@ Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent,
             plan_owners = gpu.cpu_moe->split_slots();
         }
     }
-    const size_t stride = groups > 1 ? Plan::packet_bytes(x.rows) : sizeof(Plan);
-    auto packets = static_cast<uint8_t *>(op.arena.next(groups * stride));
+    const size_t stride = sizeof(Plan);
+    auto packets = static_cast<uint8_t *>(op.arena.next(stride));
     if constexpr (std::is_same_v<Plan, Hy4GroupedPlan>)
-        make_grouped_plans<<<groups, 512, 0, op.stream>>>(picks, latent, plan_owners,
-                                                         packets, stride, moe_group, groups > 1, gpu.moe_counts[rank]);
+        make_grouped_plans<<<1, 512, 0, op.stream>>>(picks, latent, plan_owners,
+                                                         packets, moe_group, gpu.moe_counts[rank]);
     else
-        make_decode_plans<<<groups, 128, 0, op.stream>>>(picks, latent, plan_owners,
-                                                   packets, stride, moe_group, groups > 1,
+        make_decode_plans<<<1, 128, 0, op.stream>>>(picks, latent, plan_owners,
+                                                   packets, moe_group,
                                                    gpu.moe_counts[rank]);
     checked(hipGetLastError());
     auto capture = op.capture;
@@ -615,34 +601,9 @@ Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent,
         return op.norm_sum(shared, op.linear(prefix + "routed_expert_up_proj", result),
                        prefix + "combine_output_norm.weight");
     }
-    std::array<Plan *, 4> received{};
-    std::array<Mat, 4> outputs{}, returns{};
-    auto segment = capture && (groups > 1 || !op.batch_decode) ? &capture->plan.layers[layer - 1] : nullptr;
-    for (int r = 1; r < groups; ++r) {
-        auto &arena = gpu.workspace[r];
-        arena.cursor = 0;
-        received[r] = static_cast<Plan *>(arena.next(stride));
-        if (capture) {
-            peer_copy(received[r], packets + r * stride, stride, op.stream);
-            returns[r] = op.mat(x.rows, 1536);
-        } else
-            gpu.transfer(received[r], r, packets + r * stride, rank, stride);
-    }
+    auto segment = capture && !op.batch_decode ? &capture->plan.layers[layer - 1] : nullptr;
     if (segment)
         capture->finish(segment->scatter);
-    for (int r = 1; r < groups; ++r) {
-        if (capture)
-            capture->begin(r);
-        checked(hipSetDevice(gpu.physical[r]));
-        Ops remote(gpu, r);
-        Mat input{reinterpret_cast<uint16_t *>(received[r] + 1), x.rows, 1536};
-        outputs[r] = decode_experts(remote, layer, input, received[r], remote.stream);
-        if (capture) {
-            peer_copy(returns[r].p, outputs[r].p, outputs[r].bytes(), remote.stream);
-            capture->finish(segment->expert[r]);
-        }
-    }
-    checked(hipSetDevice(gpu.physical[rank]));
     auto local_stream = gpu.local_expert[rank];
     if (capture) {
         if (segment) capture->begin(rank);
@@ -656,40 +617,24 @@ Mat decode_moe(Ops &op, int layer, const std::string &prefix, Mat x, Mat latent,
                                 sorted_ids, plan_owners);
     if (!capture)
         gpu.record_event(gpu.local_done[rank], rank, local_stream);
-    if (segment && op.batch_decode) {
-        capture->finish(segment->local);
-        capture->begin(rank);
-    }
     Mat shared = feedforward(op, prefix + "shared_experts", x);
     if (segment) {
-        capture->finish(segment->expert[rank]);
+        capture->finish(segment->expert);
         capture->begin(rank);
     } else if (!capture)
         checked(hipStreamWaitEvent(op.stream, gpu.local_done[rank], 0));
-    for (int r = 1; r < groups; ++r) {
-        Mat local = returns[r];
-        if (!capture) {
-            local = op.mat(x.rows, 1536);
-            gpu.transfer(local.p, rank, outputs[r].p, r, local.bytes());
-        }
-        op.add_into(result, local, result);
-    }
     if (gpu.expert_begin[rank]) {
-        for (int i = 0; i < groups; ++i) {
-            int r = rank + i;
-            checked(hipSetDevice(gpu.physical[r]));
-            checked(hipEventSynchronize(gpu.expert_end[r]));
-            float ms;
-            checked(hipEventElapsedTime(&ms, gpu.expert_begin[r], gpu.expert_end[r]));
-            gpu.expert_ms[r] += ms;
-        }
-        checked(hipSetDevice(gpu.physical[rank]));
+        const int r = rank;
+        checked(hipEventSynchronize(gpu.expert_end[r]));
+        float ms;
+        checked(hipEventElapsedTime(&ms, gpu.expert_begin[r], gpu.expert_end[r]));
+        gpu.expert_ms[r] += ms;
     }
     return op.norm_sum(shared, op.linear(prefix + "routed_expert_up_proj", result),
                    prefix + "combine_output_norm.weight");
 }
-__global__ void pack_prefill(Mat latent, const Hy4Route *routes, const int *owners, int groups, unsigned peers,
-                             PrefillRoutes *choices, uint4 *copy, uint64_t *totals) {
+__global__ void pack_prefill(const Hy4Route *routes, const int *owners, int groups,
+                             PrefillRoutes *choices, uint64_t *totals) {
     int row = blockIdx.x, t = threadIdx.x;
     __shared__ int sorted_groups[16];
     if (t < 16) {
@@ -709,31 +654,8 @@ __global__ void pack_prefill(Mat latent, const Hy4Route *routes, const int *owne
                 unsigned count = __popc(mask);
                 if (count)
                     atomicAdd(reinterpret_cast<unsigned long long *>(totals + g), count);
-                if (peers & (1u << g)) {
-                    unsigned absent = mask ? 0 : 3072;
-                    unsigned saved = sizeof(PrefillRoutes) - sizeof(unsigned) - count * sizeof(PrefillRoutes::Choice);
-                    atomicAdd(reinterpret_cast<unsigned long long *>(totals + 4 + g), saved + absent);
-                    if (absent) atomicAdd(reinterpret_cast<unsigned long long *>(totals + 8 + g), absent);
-                }
             }
         }
-    if (copy) {
-        auto src = reinterpret_cast<const uint4 *>(latent.p) + row * 192;
-        for (int i = t; i < 192; i += blockDim.x)
-            copy[row * 192 + i] = src[i];
-    }
-}
-__global__ void copy_prefill(PrefillRoutes *dst, const PrefillRoutes *src, int group) {
-    int row = blockIdx.x, t = threadIdx.x;
-    unsigned mask = src[row].masks[group];
-    if (!t) dst[row].masks[group] = mask;
-    if (!mask) return;
-    if (t < 16 && (mask & (1u << t)))
-        dst[row].choices[t] = src[row].choices[t];
-    auto input = reinterpret_cast<const uint4 *>(src + gridDim.x) + row * 192;
-    auto output = reinterpret_cast<uint4 *>(dst + gridDim.x) + row * 192;
-    for (int i = t; i < 192; i += blockDim.x)
-        output[i] = input[i];
 }
 __global__ void count_prefill(const PrefillRoutes *choices, int size, int group, int *histogram) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -814,26 +736,6 @@ __global__ void __launch_bounds__(192) sum_prefill(Mat x, const Hy4Route *routes
         *reinterpret_cast<uint4 *>(out.p + size_t(row) * 1536 + c) = packed;
     }
 }
-__global__ void __launch_bounds__(192) add_prefill(Mat sum, Mat partial, const PrefillRoutes *choices, int group) {
-    const int row = blockIdx.y;
-    if (!choices[row].masks[group])
-        return;
-    const size_t offset = size_t(row) * 1536 + threadIdx.x * 8;
-    const uint4 a = *reinterpret_cast<const uint4 *>(sum.p + offset);
-    const uint4 b = *reinterpret_cast<const uint4 *>(partial.p + offset);
-    const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
-    const uint32_t bw[4] = {b.x, b.y, b.z, b.w};
-    uint32_t out_w[4];
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        const uint32_t lo = f32_to_bf16_rne_device(
-            bf16_bits_to_f32(uint16_t(aw[p] & 0xffffu)) + bf16_bits_to_f32(uint16_t(bw[p] & 0xffffu)));
-        const uint32_t hi = f32_to_bf16_rne_device(
-            bf16_bits_to_f32(uint16_t(aw[p] >> 16)) + bf16_bits_to_f32(uint16_t(bw[p] >> 16)));
-        out_w[p] = lo | (hi << 16);
-    }
-    *reinterpret_cast<uint4 *>(sum.p + offset) = uint4{out_w[0], out_w[1], out_w[2], out_w[3]};
-}
 void prefill_experts(Ops &op, int layer, Mat latent, const PrefillRoutes *choices, Mat out,
                      bool sparse_output = false, float *out_f32 = nullptr) {
     const int group = op.gpu.moe_group(op.rank), capacity = latent.rows * 16;
@@ -883,10 +785,6 @@ hipError_t plan_expert_prefill(int *histogram, Hy4ExpertBatch *batches, int *siz
     return hipGetLastError();
 }
 
-void peer_prefill_packet(void *dst, const void *src, int rows, int group, hipStream_t stream) {
-    copy_prefill<<<rows, 128, 0, stream>>>(static_cast<PrefillRoutes *>(dst), static_cast<const PrefillRoutes *>(src), group);
-    checked(hipGetLastError());
-}
 static Hy4ExpertProjection shared_projection(Ops &op, const std::string &name, int k, int n) {
     const auto *w = op.gpu.model.find(name + ".trellis", op.rank);
     const auto *shape = op.gpu.model.shape_of(name, op.rank);
@@ -920,12 +818,7 @@ Mat feedforward(Ops &op, const std::string &p, Mat x, bool clip) {
 }
 static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat latent, const Hy4Route *picks, Mat shared) {
     auto &gpu = op.gpu;
-    int groups = gpu.tp_size == 1 ? gpu.ep_size : 1;
-    const int moe_groups = gpu.tp_size == 4 ? 4 : gpu.ep_size;
-    unsigned active = 0;
-    if (groups > 1)
-        for (int owner : gpu.model.owners[layer - 1])
-            active |= 1u << owner;
+    const int moe_groups = gpu.model.moe_groups();
     const int shared_owner = shared_expert_owner_rank(layer, op.rank, gpu.tp_size);
     const bool owns_shared = op.rank == shared_owner;
     const bool async_shared_bcast = gpu.tp_size > 1 && x.rows >= 256 && !op.capture && gpu.tp_eager_gpu_barrier;
@@ -945,7 +838,7 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
     float *result_f32 =
         gpu.tp_size > 1 ? static_cast<float *>(op.arena.next(size_t(x.rows) * 1536 * sizeof(float))) : nullptr;
     auto mark = op.arena.cursor;
-    const bool use_cpu = (groups == 1 && gpu.tp_size == 1 && gpu.cpu_moe != nullptr);
+    const bool use_cpu = (gpu.tp_size == 1 && gpu.cpu_moe != nullptr);
     const int *layer_owners = gpu.moe_owners[op.rank] + (layer - 1) * 512;
     for (int first = 0; first < x.rows; first += expert_tile_rows) {
         Mat tile = latent.row(first, std::min(expert_tile_rows, x.rows - first));
@@ -971,69 +864,23 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
             }
         }
         size_t choice_bytes = tile.rows * sizeof(PrefillRoutes);
-        size_t bytes = choice_bytes + (groups > 1 ? tile.bytes() : 0);
+        size_t bytes = choice_bytes;
         auto packet = static_cast<uint8_t *>(op.arena.next(bytes));
         auto choices = reinterpret_cast<PrefillRoutes *>(packet);
-        auto copy = groups > 1 ? reinterpret_cast<uint4 *>(packet + choice_bytes) : nullptr;
-        pack_prefill<<<tile.rows, 128, 0, op.stream>>>(tile, picks + first * 16, tile_owners,
-                                                      moe_groups, active & ~1u, choices, copy, gpu.moe_counts[op.rank]);
+        pack_prefill<<<tile.rows, 128, 0, op.stream>>>(picks + first * 16, tile_owners,
+                                                      moe_groups, choices, gpu.moe_counts[op.rank]);
         checked(hipGetLastError());
-        std::array<Mat, 4> remote{};
-        std::array<bool, 4> peer_result{};
-        for (int r = 1; r < groups; ++r) {
-            if (!(active & (1u << r))) continue;
-            peer_result[r] = gpu.push ? gpu.peer[r][0] : gpu.peer[0][r];
-            bool direct = gpu.push && peer_result[r];
-            Ops rank(gpu, r);
-            rank.arena.cursor = 0;
-            auto recv = static_cast<uint8_t *>(rank.arena.next(bytes));
-            gpu.transfer(recv, r, packet, 0, bytes, tile.rows);
-            Mat input{reinterpret_cast<uint16_t *>(recv + choice_bytes), tile.rows, tile.cols};
-            if (gpu.expert_begin[r]) checked(hipEventRecord(gpu.expert_begin[r], rank.stream));
-            remote[r] = direct ? op.mat(tile.rows, 1536) : rank.mat(tile.rows, 1536);
-            prefill_experts(rank, layer, input, reinterpret_cast<PrefillRoutes *>(recv), remote[r], peer_result[r]);
-            if (peer_result[r]) {
-                checked(hipEventSynchronize(gpu.ready[r][0][0]));
-                gpu.record_event(gpu.ready[r][0][0], r);
-            }
-            if (gpu.expert_end[r]) checked(hipEventRecord(gpu.expert_end[r], rank.stream));
-        }
-        checked(hipSetDevice(gpu.physical[op.rank]));
         if (gpu.expert_begin[op.rank]) checked(hipEventRecord(gpu.expert_begin[op.rank], op.stream));
         Mat sum = result.row(first, tile.rows);
         prefill_experts(op, layer, tile, choices, sum, false,
                         result_f32 ? result_f32 + size_t(first) * 1536 : nullptr);
         if (gpu.expert_end[op.rank]) checked(hipEventRecord(gpu.expert_end[op.rank], op.stream));
-        for (int r = 1; r < groups; ++r) {
-            if (!(active & (1u << r))) continue;
-            if (peer_result[r]) {
-                checked(hipStreamWaitEvent(op.stream, gpu.ready[r][0][0], 0));
-                add_prefill<<<dim3(1, tile.rows), 192, 0, op.stream>>>(sum, remote[r], choices, r);
-                checked(hipGetLastError());
-                gpu.transfer_bytes[r][0] += sum.bytes();
-                if (!gpu.push) {
-                    checked(hipEventSynchronize(gpu.ack[0][r][0]));
-                    gpu.record_event(gpu.ack[0][r][0], op.rank);
-                    checked(hipSetDevice(gpu.physical[r]));
-                    checked(hipStreamWaitEvent(gpu.compute[r], gpu.ack[0][r][0], 0));
-                    checked(hipSetDevice(gpu.physical[0]));
-                }
-            } else {
-                Mat local = op.mat(tile.rows, 1536);
-                gpu.transfer(local.p, 0, remote[r].p, r, local.bytes());
-                op.add_into(sum, local, sum);
-            }
-        }
         if (gpu.expert_begin[op.rank]) {
-            for (int r = op.rank; r < op.rank + groups; ++r) {
-                if (r != op.rank && !(active & (1u << r))) continue;
-                checked(hipSetDevice(gpu.physical[r]));
-                checked(hipEventSynchronize(gpu.expert_end[r]));
-                float ms;
-                checked(hipEventElapsedTime(&ms, gpu.expert_begin[r], gpu.expert_end[r]));
-                gpu.expert_ms[r] += ms;
-            }
-            checked(hipSetDevice(gpu.physical[op.rank]));
+            const int r = op.rank;
+            checked(hipEventSynchronize(gpu.expert_end[r]));
+            float ms;
+            checked(hipEventElapsedTime(&ms, gpu.expert_begin[r], gpu.expert_end[r]));
+            gpu.expert_ms[r] += ms;
         }
         op.arena.cursor = mark;
     }
@@ -1046,7 +893,6 @@ static Mat prefill_moe(Ops &op, int layer, const std::string &p, Mat x, Mat late
             gpu.tp_bcast_shared_async(shared.p, size_t(x.rows) * 3072u * sizeof(uint16_t), shared_owner, op.rank);
         }
         gpu.tp_sum_f32(result.p, result_f32, op.rank, result.bytes(), nullptr);
-        gpu.ep_reduce(result.p, op.rank, result.bytes(), nullptr);
         Mat routed_up = op.linear(p + "routed_expert_up_proj", result);
         checked(hipStreamWaitEvent(op.stream, gpu.local_done[shared_owner], 0));
         return op.norm_sum(shared, routed_up, p + "combine_output_norm.weight");
@@ -1102,7 +948,7 @@ Mat moe(Ops &op, int layer, Mat x) {
         shared_expert_owned(layer, op.rank, op.gpu.tp_size))
         shared_prefill = start_shared_experts(op, p + "shared_experts", x, false);
     Mat latent = op.linear(p + "routed_expert_down_proj", x);
-    if (op.gpu.persistent_moe && x.rows == 1 && x.cols == 3072 && op.gpu.ep_size == 1 && op.gpu.tp_size == 1 &&
+    if (op.gpu.persistent_moe && x.rows == 1 && x.cols == 3072 && op.gpu.tp_size == 1 &&
         !op.gpu.expert_begin[op.rank]) {
         auto s = p + "shared_experts.";
         Hy4SharedExpert shared{shared_projection(op, s + "gate_proj", 3072, 1536),
@@ -1125,7 +971,7 @@ Mat moe(Ops &op, int layer, Mat x) {
             checked(persistent_experts(x.p, latent.p, op.gpu.matrices[op.rank] + (layer - 1) * 1536,
                                        shared, work, routed.p, local.p, op.stream));
             if (segment) {
-                op.capture->finish(segment->expert[op.rank]);
+                op.capture->finish(segment->expert);
                 op.capture->begin(op.rank);
             }
             op.arena.cursor = mark;

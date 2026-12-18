@@ -33,10 +33,7 @@ struct Qwen4RankReader {
 struct Qwen4RankReaderRequest {
     bool load_mtp = false;
     bool mtp_only = false;
-    bool mtp_split = false;
     bool verify_quantized_payload_crc = false;
-    std::uint32_t ep_size = 1;
-    std::uint32_t ep_rank = 0;
     runtime::PipelineStage stage;
 };
 
@@ -44,8 +41,7 @@ inline Result<Qwen4RankReader> open_qwen4_rank_reader(
     const std::string& model_dir, const Qwen4TextConfig& config,
     const weights::TensorPartitionPlan& plan, const Qwen4RankReaderRequest& request) {
     std::vector<std::string> names =
-        rank_logical_names_for(config, request.load_mtp, request.mtp_only, request.stage,
-                               request.ep_size, request.ep_rank, request.mtp_split);
+        rank_logical_names_for(config, request.load_mtp, request.mtp_only, request.stage);
     auto reader_result = qwen_hybrid::open_quantized_model_reader(
         model_dir, names, request.verify_quantized_payload_crc);
     if (!reader_result.ok()) return reader_result.status();

@@ -149,32 +149,26 @@ void test_model_layer(const fs::path& root) {
 
     {
         auto r1 = shelf::models::resolve_auto_parallel_config(q4_exl3.string(), 1u);
-        check(r1.ok() && r1.value().tensor_parallel == 1u && r1.value().expert_parallel == 1u &&
-              r1.value().backbone_tp == 0u, "q4_exl3 1G");
+        check(r1.ok() && r1.value().tensor_parallel == 1u, "q4_exl3 1G");
         auto r2 = shelf::models::resolve_auto_parallel_config(q4_exl3.string(), 2u);
-        check(r2.ok() && r2.value().tensor_parallel == 2u && r2.value().expert_parallel == 1u &&
-              r2.value().backbone_tp == 0u, "q4_exl3 2G -> TP=2");
+        check(r2.ok() && r2.value().tensor_parallel == 2u, "q4_exl3 2G -> TP=2");
         auto r4 = shelf::models::resolve_auto_parallel_config(q4_exl3.string(), 4u);
-        check(r4.ok() && r4.value().tensor_parallel == 4u && r4.value().expert_parallel == 1u &&
-              r4.value().backbone_tp == 0u, "q4_exl3 4G -> TP=4");
+        check(r4.ok() && r4.value().tensor_parallel == 4u, "q4_exl3 4G -> TP=4");
         auto r3 = shelf::models::resolve_auto_parallel_config(q4_exl3.string(), 3u);
         check(!r3.ok(), "q4_exl3 3G rejected");
     }
     {
         auto r2 = shelf::models::resolve_auto_parallel_config(q4_fp8.string(), 2u);
-        check(r2.ok() && r2.value().tensor_parallel == 2u && r2.value().expert_parallel == 1u,
+        check(r2.ok() && r2.value().tensor_parallel == 2u,
               "q4_fp8 2G -> TP=2");
         auto r4 = shelf::models::resolve_auto_parallel_config(q4_fp8.string(), 4u);
-        check(r4.ok() && r4.value().tensor_parallel == 1u && r4.value().expert_parallel == 4u &&
-              r4.value().backbone_tp == 0u, "q4_fp8 4G -> EP=4");
+        check(r4.ok() && r4.value().tensor_parallel == 4u, "q4_fp8 4G -> TP=4");
     }
     {
         auto r2 = shelf::models::resolve_auto_parallel_config(fn_exl3.string(), 2u);
-        check(r2.ok() && r2.value().tensor_parallel == 1u && r2.value().expert_parallel == 2u &&
-              r2.value().backbone_tp == 2u, "fn_exl3 2G -> EP=2 + BB-TP=2");
+        check(r2.ok() && r2.value().tensor_parallel == 2u, "fn_exl3 2G -> TP=2");
         auto r4 = shelf::models::resolve_auto_parallel_config(fn_exl3.string(), 4u);
-        check(r4.ok() && r4.value().tensor_parallel == 4u && r4.value().expert_parallel == 1u &&
-              r4.value().backbone_tp == 0u, "fn_exl3 4G -> TP=4");
+        check(r4.ok() && r4.value().tensor_parallel == 4u, "fn_exl3 4G -> TP=4");
         auto r3 = shelf::models::resolve_auto_parallel_config(fn_exl3.string(), 3u);
         check(!r3.ok(), "fn_exl3 3G rejected");
     }
@@ -186,24 +180,21 @@ void test_model_layer(const fs::path& root) {
     }
     {
         auto r2 = shelf::models::resolve_auto_parallel_config(q38_dense.string(), 2u);
-        check(r2.ok() && r2.value().tensor_parallel == 2u && r2.value().expert_parallel == 1u,
+        check(r2.ok() && r2.value().tensor_parallel == 2u,
               "q38_dense 2G -> TP=2");
         auto r4 = shelf::models::resolve_auto_parallel_config(q38_dense.string(), 4u);
-        check(r4.ok() && r4.value().tensor_parallel == 4u && r4.value().expert_parallel == 1u,
+        check(r4.ok() && r4.value().tensor_parallel == 4u,
               "q38_dense 4G -> TP=4");
         auto r3 = shelf::models::resolve_auto_parallel_config(q38_dense.string(), 3u);
         check(!r3.ok(), "q38_dense 3G rejected");
     }
     {
         auto r2 = shelf::models::resolve_auto_parallel_config(q36_moe.string(), 2u);
-        check(r2.ok() && r2.value().tensor_parallel == 1u && r2.value().expert_parallel == 2u,
-              "q36_moe EXL3 2G -> EP=2");
+        check(!r2.ok(), "q36_moe EXL3 2G rejected");
         auto r4 = shelf::models::resolve_auto_parallel_config(q36_moe.string(), 4u);
-        check(r4.ok() && r4.value().tensor_parallel == 1u && r4.value().expert_parallel == 4u,
-              "q36_moe EXL3 4G -> EP=4");
+        check(!r4.ok(), "q36_moe EXL3 4G rejected");
         auto r640 = shelf::models::resolve_auto_parallel_config(q36_moe_640.string(), 2u);
-        check(r640.ok() && r640.value().tensor_parallel == 1u && r640.value().expert_parallel == 2u &&
-              r640.value().backbone_tp == 0u, "q36_moe_640 2G -> EP=2");
+        check(!r640.ok(), "q36_moe EXL3 640 rejected");
     }
     check(!shelf::models::resolve_auto_parallel_config(plamo.string(), 2u).ok(), "plamo3 2G rejected");
     check(!shelf::models::resolve_auto_parallel_config(hy_mt.string(), 2u).ok(), "hunyuan_dense 2G rejected");
@@ -217,32 +208,22 @@ void test_compute_cli(const fs::path& root) {
     int p = 0, r = 0, v = 0;
 
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1"}, opt, p, r, v);
-    check(p == 0 && r == 0 && v == 0 && opt.tp == 2 && opt.expert_parallel == 1 &&
-          opt.backbone_tp == 0 && opt.parallel_auto, "cli q4 2G auto TP=2");
+    check(p == 0 && r == 0 && v == 0 && opt.tp == 2 && opt.parallel_auto, "cli q4 2G auto TP=2");
 
     run_cli({"shelf-compute", "--model-dir", fn.string(), "--device", "0,1"}, opt, p, r, v);
-    check(p == 0 && r == 0 && v == 0 && opt.tp == 1 && opt.expert_parallel == 2 &&
-          opt.backbone_tp == 2 && opt.parallel_auto, "cli fn 2G auto EP=2+BB-TP=2");
+    check(v == 0 && opt.tp == 2 && opt.parallel_auto, "cli fn 2G auto TP=2");
 
     run_cli({"shelf-compute", "--model-dir", fn.string(), "--device", "0,1,2,3"}, opt, p, r, v);
-    check(p == 0 && r == 0 && v == 0 && opt.tp == 4 && opt.expert_parallel == 1 &&
-          opt.backbone_tp == 0 && opt.parallel_auto, "cli fn 4G auto TP=4");
+    check(p == 0 && r == 0 && v == 0 && opt.tp == 4 && opt.parallel_auto, "cli fn 4G auto TP=4");
 
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1",
              "--tensor-parallel", "1"}, opt, p, r, v);
     check(p == 0 && r == 0 && v == shelf::app::kComputeParseError && !opt.parallel_auto,
           "cli explicit --tensor-parallel 1 not overridden");
 
-    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1",
-             "--expert-parallel", "2"}, opt, p, r, v);
-    check(p == 0 && r == 0 && v == 0 && opt.tp == 1 && opt.expert_parallel == 2 &&
-          !opt.parallel_auto, "cli explicit --expert-parallel 2 preserved");
-
-    for (const char* flag : {"--ep", "--pipeline-parallel", "--backbone-tp"}) {
-        run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1", flag,
-                 std::string(flag) == "--backbone-tp" ? "0" : "1"}, opt, p, r, v);
-        check(p == 0 && r == 0 && v != 0 && !opt.parallel_auto, std::string(flag) + " explicit default");
-    }
+    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1,2",
+             "--pipeline-parallel", "3"}, opt, p, r, v);
+    check(v == 0 && !opt.parallel_auto && opt.pipeline_parallel == 3, "explicit PP=3");
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", " 02 , 0 "}, opt, p, r, v);
     check(v == 0 && opt.devices == std::vector<int>{2, 0} && opt.tp == 2, "device order and spaces");
     for (const char* invalid : {"-0", "-1", "0,", ",1", "0,,1", "0,  ", "0,+1", "65536", "0,00"}) {
@@ -262,28 +243,20 @@ void test_compute_cli(const fs::path& root) {
 }
 
 void test_hy4_topology() {
-    int ep = 0, tp = 0;
+    int tp = 0;
     bool is_auto = false;
 
-    check(shelf::hy4::Residency::resolve_parallel_topology(1, false, 0, false, 1, ep, tp, is_auto).ok() &&
-          ep == 1 && tp == 1 && !is_auto, "hy4 1G");
-    check(shelf::hy4::Residency::resolve_parallel_topology(2, false, 0, false, 1, ep, tp, is_auto).ok() &&
-          ep == 1 && tp == 2 && is_auto, "hy4 2G -> TP=2");
-    check(shelf::hy4::Residency::resolve_parallel_topology(3, false, 0, false, 1, ep, tp, is_auto).ok() &&
-          ep == 3 && tp == 1 && is_auto, "hy4 3G -> EP=3");
-    check(shelf::hy4::Residency::resolve_parallel_topology(4, false, 0, false, 1, ep, tp, is_auto).ok() &&
-          ep == 1 && tp == 4 && is_auto, "hy4 4G -> TP=4, EP=1");
-    check(!shelf::hy4::Residency::resolve_parallel_topology(5, false, 0, false, 1, ep, tp, is_auto).ok(),
-          "hy4 5G rejected");
-
-    check(shelf::hy4::Residency::resolve_parallel_topology(4, true, 4, false, 1, ep, tp, is_auto).ok() &&
-          ep == 4 && tp == 1 && !is_auto, "hy4 4G explicit EP=4");
-    check(shelf::hy4::Residency::resolve_parallel_topology(4, true, 2, true, 2, ep, tp, is_auto).ok() &&
-          ep == 2 && tp == 2 && !is_auto, "hy4 4G explicit EP=2 TP=2");
-    check(shelf::hy4::Residency::resolve_parallel_topology(4, false, 0, true, 1, ep, tp, is_auto).ok() &&
-          ep == 4 && tp == 1 && !is_auto, "hy4 4G explicit TP=1 -> EP=4");
-    check(!shelf::hy4::Residency::resolve_parallel_topology(3, false, 0, true, 2, ep, tp, is_auto).ok(),
-          "hy4 3G explicit TP=2 mismatch rejected");
+    using shelf::hy4::Residency;
+    for (int count : {1, 2, 4}) {
+        check(Residency::resolve_parallel_topology(count, false, 1, tp, is_auto).ok() &&
+              tp == count && is_auto == (count > 1), "Hy4 auto TP");
+    }
+    check(!Residency::resolve_parallel_topology(3, false, 1, tp, is_auto).ok(), "Hy4 rejects TP=3");
+    check(!Residency::resolve_parallel_topology(5, false, 1, tp, is_auto).ok(), "Hy4 rejects TP=5");
+    check(!Residency::resolve_parallel_topology(4, true, 2, tp, is_auto).ok(), "Hy4 TP mismatch");
+    check(!Residency::resolve_parallel_topology(2, false, 1, tp, is_auto, 1).ok(), "Hy4 invalid placement");
+    check(Residency::resolve_parallel_topology(4, true, 4, tp, is_auto, 3).ok() &&
+          tp == 4 && !is_auto, "Hy4 explicit TP=4");
 }
 
 }

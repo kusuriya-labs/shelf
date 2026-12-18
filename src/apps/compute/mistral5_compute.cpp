@@ -87,7 +87,7 @@ void print_usage(FILE* f) {
         "  --top-k K                Top-k sampling (default: 0)\n"
         "  --seed S                 RNG seed (default: 0)\n"
         "  --dump-logits PATH       Dump final float32 logits binary to PATH\n"
-        "  --resolve-parallel       Print resolved TP/EP JSON and exit\n");
+        "  --resolve-parallel       Print resolved TP JSON and exit\n");
 }
 
 std::vector<std::int32_t> parse_tokens(const Json& req, std::uint32_t vocab) {
@@ -1187,7 +1187,7 @@ int compute(int argc, char** argv) {
                 std::fprintf(stderr, "%s\n", plan.status().message().c_str());
                 return 1;
             }
-            std::printf("{\"tensor_parallel\":%u,\"expert_parallel\":1,\"backbone_tp\":0}\n", tp);
+            std::printf("{\"tensor_parallel\":%u}\n", tp);
             return 0;
         }
         if (mtp_mode == shelf::models::MtpMode::ForceOn && mtp_drafts < 0) {

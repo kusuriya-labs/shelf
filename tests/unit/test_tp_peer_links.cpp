@@ -40,7 +40,7 @@ int main() {
     const std::vector<uint8_t> links{0, 1, 0, 0}, host(4, 0);
     auto ranks = proposal_shard_ranks(config, 8, links, links);
     check(ranks.ok() && ranks.value() == std::vector<std::size_t>{0, 1},
-          "replicated EP heads produce exactly one entry per vocabulary interval");
+          "replicated heads produce exactly one entry per vocabulary interval");
     check(!proposal_shard_ranks(config, 8, links, host).ok() &&
           !proposal_shard_ranks(config, 8, host, links).ok() &&
           !proposal_shard_ranks(config, 8, host, host).ok(), "require both peer write directions");

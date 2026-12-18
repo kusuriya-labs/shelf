@@ -5,7 +5,7 @@
 
 namespace qwen4_megakernel_test {
 
-void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
+void test_verify_tp2_allreduce_f32_precision(hipStream_t stream) {
     constexpr uint32_t kVocab = 32u;
     constexpr uint32_t kH = shelf::kernel::kQwen4_35bHidden;
     constexpr uint32_t kW = shelf::kernel::kQwen4_35bWidth;
@@ -20,17 +20,17 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
     };
 
     auto shared_arena_res = create_test_arena(0, 1536ull * 1024ull * 1024ull);
-    check(shared_arena_res.ok(), "tp2_ep2_f32ar arena create");
+    check(shared_arena_res.ok(), "tp2_f32ar arena create");
     if (!shared_arena_res.ok()) return;
     shelf::gpu::GpuArena arena = shared_arena_res.release();
 
-    auto run_case = [&](const char* label, uint32_t m_rows, bool is_ep2, uint32_t tp_rank,
+    auto run_case = [&](const char* label, uint32_t m_rows, uint32_t tp_rank,
                         float embed_val, float peer_attn_val, float peer_moe_val) {
-        const uint32_t local_experts = is_ep2 ? 128u : 256u;
-        const uint32_t expert_begin = is_ep2 ? (tp_rank * 128u) : 0u;
-        const uint32_t moe_inter = is_ep2 ? 512u : 256u;
-        const bool has_shared = (!is_ep2) || (tp_rank == 0u);
-        check(arena.rewind(0u, stream).ok(), "tp2_ep2_f32ar arena rewind");
+        const uint32_t local_experts = 256u;
+        const uint32_t expert_begin = 0u;
+        const uint32_t moe_inter = 256u;
+        const bool has_shared = true;
+        check(arena.rewind(0u, stream).ok(), "tp2_f32ar arena rewind");
 
         std::vector<shelf::gpu::Tensor> owned;
         std::vector<rt::WeightSlot> weights;
@@ -110,7 +110,7 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
         uint32_t w_sh_up = rt::kNoWeight;
         uint32_t w_sh_down = rt::kNoWeight;
         if (has_shared) {
-            const uint32_t shared_inter = is_ep2 ? 512u : 256u;
+            const uint32_t shared_inter = 256u;
             const size_t elements = static_cast<size_t>(shared_inter) * kH;
             w_sh_gate = add_bf16_weight(shared_inter, kH, 1u, make_pattern_bf16(elements, 0.02f, 41u));
             w_sh_up = add_bf16_weight(shared_inter, kH, 1u, make_pattern_bf16(elements, 0.02f, 43u));
@@ -186,10 +186,10 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
         auto d_vctrl = upload_tensor<uint8_t>(arena, {sizeof(shelf::kernel::Qwen4_35bVerifyCtrl)},
                                               std::vector<uint8_t>(sizeof(shelf::kernel::Qwen4_35bVerifyCtrl), 0u)).release();
         auto d_scratch = allocate_test_buffer(arena, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, 256u);
-        check(d_scratch.ok(), "tp2_ep2_f32ar scratch alloc");
+        check(d_scratch.ok(), "tp2_f32ar scratch alloc");
         if (!d_scratch.ok()) return;
         check(hipMemsetAsync(d_scratch.value().data(), 0, shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes, stream) == hipSuccess,
-              "tp2_ep2_f32ar scratch zero");
+              "tp2_f32ar scratch zero");
 
         const uint32_t max_seqs = (m_rows + 3u) / 4u;
         auto d_conv_state = upload_tensor<uint16_t>(
@@ -269,27 +269,27 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
         const hipError_t lerr = (m_rows == 1u)
             ? shelf::kernel::launch_qwen4_35b_megakernel(args, stream)
             : shelf::kernel::launch_qwen4_35b_verify_megakernel(args, stream);
-        check(lerr == hipSuccess, "tp2_ep2_f32ar launch");
-        check(hipStreamSynchronize(stream) == hipSuccess, "tp2_ep2_f32ar sync");
+        check(lerr == hipSuccess, "tp2_f32ar launch");
+        check(hipStreamSynchronize(stream) == hipSuccess, "tp2_f32ar sync");
 
         std::vector<uint16_t> h_wide(static_cast<size_t>(m_rows) * kW);
         std::vector<uint8_t> h_peer_out(inbox_bytes);
         std::vector<uint8_t> h_my_after(inbox_bytes);
         std::vector<uint32_t> h_flags_after(8u, 0u);
         check(hipMemcpy(h_wide.data(), d_wide.data(), h_wide.size() * sizeof(uint16_t),
-                        hipMemcpyDeviceToHost) == hipSuccess, "tp2_ep2_f32ar copy wide");
+                        hipMemcpyDeviceToHost) == hipSuccess, "tp2_f32ar copy wide");
         check(hipMemcpy(h_peer_out.data(), d_peer_inbox.data(), h_peer_out.size(),
-                        hipMemcpyDeviceToHost) == hipSuccess, "tp2_ep2_f32ar copy peer_out");
+                        hipMemcpyDeviceToHost) == hipSuccess, "tp2_f32ar copy peer_out");
         check(hipMemcpy(h_my_after.data(), d_my_inbox.data(), h_my_after.size(),
-                        hipMemcpyDeviceToHost) == hipSuccess, "tp2_ep2_f32ar copy my_after");
+                        hipMemcpyDeviceToHost) == hipSuccess, "tp2_f32ar copy my_after");
         check(hipMemcpy(h_flags_after.data(), d_my_flags.data(), h_flags_after.size() * sizeof(uint32_t),
-                        hipMemcpyDeviceToHost) == hipSuccess, "tp2_ep2_f32ar copy flags_after");
-        check(h_flags_after[4] == 2u, "tp2_ep2_f32ar seq persisted");
+                        hipMemcpyDeviceToHost) == hipSuccess, "tp2_f32ar copy flags_after");
+        check(h_flags_after[4] == 2u, "tp2_f32ar seq persisted");
         size_t uncleared_bytes = 0u;
         for (size_t bi = 0u; bi < inbox_bytes; ++bi) {
             if (h_my_after[bi] != 0u) ++uncleared_bytes;
         }
-        check(uncleared_bytes == 0u, "tp2_ep2_f32ar inbox cleared");
+        check(uncleared_bytes == 0u, "tp2_f32ar inbox cleared");
 
         const auto* peer_slot1 = reinterpret_cast<const uint16_t*>(h_peer_out.data() + slot_bytes);
         const auto* peer_slot0 = reinterpret_cast<const uint16_t*>(h_peer_out.data());
@@ -338,9 +338,9 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
                     label, m_rows, f32_exact_mismatches, max_f32_diff, max_bf16_round_gap);
         check(f32_exact_mismatches == 0u, label);
         if (m_rows > 1u) {
-            check(max_bf16_round_gap > 0.05, "tp2_ep2_f32ar adversarial cancellation gap");
+            check(max_bf16_round_gap > 0.05, "tp2_f32ar adversarial cancellation gap");
         }
-        if (!is_ep2 && m_rows <= 4u) {
+        if (m_rows <= 4u) {
             auto control = upload_tensor<uint32_t>(arena, {2u}, {1u, 0u}).release();
             args.fg_aborted = control.data<uint32_t>();
             args.error_word = args.fg_aborted + 1;
@@ -356,16 +356,13 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
         }
     };
 
-    run_case("TP2 decode M=1", 1u, false, 0u, 1.5f, 0.25f, -0.5f);
-    run_case("EP2 decode M=1", 1u, true, 0u, 1.5f, 0.25f, -0.5f);
-    run_case("TP2 attn-cancel", 4u, false, 0u, -128.0f, 128.0f, 0.0f);
-    run_case("TP2 moe-cancel", 20u, false, 0u, -64.0f, 0.0f, 64.0f);
-    run_case("TP2 verify M=64", 64u, false, 0u, -64.0f, 0.0f, 64.0f);
-    run_case("EP2-r0 attn+moe-cancel", 4u, true, 0u, -64.0f, 0.0f, 64.0f);
-    run_case("EP2-r1 moe-cancel", 20u, true, 1u, -64.0f, 0.0f, 64.0f);
+    run_case("TP2 decode M=1", 1u, 0u, 1.5f, 0.25f, -0.5f);
+    run_case("TP2 attn-cancel", 4u, 0u, -128.0f, 128.0f, 0.0f);
+    run_case("TP2 moe-cancel", 20u, 0u, -64.0f, 0.0f, 64.0f);
+    run_case("TP2 verify M=64", 64u, 0u, -64.0f, 0.0f, 64.0f);
 
     {
-        check(arena.rewind(0u, stream).ok(), "tp2_ep2_f32ar arena rewind");
+        check(arena.rewind(0u, stream).ok(), "tp2_f32ar arena rewind");
         {
             std::vector<shelf::gpu::Tensor> owned;
             std::vector<rt::WeightSlot> weights;
@@ -552,7 +549,7 @@ void test_verify_tp2_ep2_allreduce_f32_precision(hipStream_t stream) {
             std::printf("[TP2 LL mask edge-case M=2] uncleared_bytes=%zu\n", uncleared);
         }
     }
-    check(arena.shutdown().ok(), "tp2_ep2_f32ar arena shutdown");
+    check(arena.shutdown().ok(), "tp2_f32ar arena shutdown");
 
     {
         int dev_count = 0;

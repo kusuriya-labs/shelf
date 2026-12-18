@@ -300,14 +300,10 @@ local_shape = [256, 1280, 2560]
 
 descriptor と N-D slicing は 3D tensor を扱える
 （`tests/unit/test_canonical_partition.cpp` の 3D case）。
-routed expert 平面は EP で expert ID を切り、TP で各 expert の matrix 軸を切る。
-EP>1 かつ TP=1 で head 数が EP で割り切れる場合、backbone の matrix partition は
-EP rank を TP 軸として使う（qwen4exp の axes overlap）。
-Qwen3.5 MoE は expert ID を `MoeExpertGroupPlan` の `expert_begin` / `experts` で
-切り、matrix 軸を同 plan の local N / K で表す。expert 内の matrix tile は
+Qwen の各 TP ランクは全エキスパートの行列を N 軸または K 軸で分割する。Qwen3.5 MoE では `MoeExpertGroupPlan` が各ランクの範囲を決め、行列のタイルを
 `materialize_rank_local_canonical` で canonical から切り出す。
 backbone と shared expert、dense FFN は `TensorPartitionPlan` の descriptor を使う
-（正本は [qwen35moe.md](qwen35moe.md) §3「expert 軸の分割」）。
+（正本は [qwen35moe.md](qwen35moe.md) §3「エキスパート行列の分割」）。
 
 ## 11. 現在の runtime で未対応のもの
 
@@ -321,7 +317,7 @@ plan から来る。現在も未対応なものは以下。
   `Status::unsupported` で停止する。partition を受け付けるのは tensor parallel の rank load
   （`load_qwen35_weights_tensor_parallel_rank`）と MoE の rank load のみ
 - `QuantizedModelReader` 側の rank-3 payload（fused expert 平面）は partition descriptor を
-  作らない。expert 範囲で絞るのは plan の責任
+  作らない。各行列の分割範囲は plan が決める
 - MTP block は partition しない（plan に entry を作らない）
 - `TpCoordinator` の TP 幅は CLI の 1 / 2 / 4 に従う。実際に起動できるかは
   model の head 数など、rank local geometry の分割条件で決まる

@@ -157,8 +157,6 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     impl_.reset(new Impl());
     Impl& state = *impl_;
     state.config_ = config;
-    const auto backbone = models::validate_backbone_tp(config.model_dir, config.backbone_tp);
-    if (!backbone.ok()) return backbone;
     if (!state.config_.resolved_ready) {
         state.config_.requested.mtp_drafts = state.config_.mtp_drafts;
         auto resolved = models::resolve_model_options(state.config_.requested);
@@ -201,7 +199,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     }
     if (!config.loop_adapter.empty() &&
         (!state.config_.resolved.supports_looped_adapter ||
-         config.tp != 1u || config.pipeline_parallel != 1u || config.expert_parallel != 1u ||
+         config.tp != 1u || config.pipeline_parallel != 1u ||
          (effective_loop_depth > 1u && config.mtp))) {
         return Status::unsupported("looped adapter requires single-GPU dense Qwen or Qwen3.8-Flash-Next without MTP",
                                    __FILE__, __LINE__);
@@ -252,13 +250,12 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     }
     runtime::ParallelShape topology_shape;
     topology_shape.pp = state.config_.pipeline_parallel;
-    topology_shape.ep = state.config_.expert_parallel;
     topology_shape.tp = state.config_.tp;
     auto topology_result =
         runtime::ParallelTopology::create(topology_shape, state.config_.devices);
     if (!topology_result.ok()) {
         return Status::invalid_argument(
-            (std::string("--device count must match pipeline_parallel * expert_parallel * "
+            (std::string("--device count must match pipeline_parallel * "
                          "tensor_parallel: ") + topology_result.status().message()).c_str(),
             __FILE__, __LINE__);
     }
@@ -300,7 +297,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     }
 
     if (borrowed_model != nullptr) {
-        if (config.tp != 1u || config.expert_parallel != 1u || config.pipeline_parallel != 1u ||
+        if (config.tp != 1u || config.pipeline_parallel != 1u ||
             config.devices.size() != 1u || borrowed_arena->device() != config.devices.front() ||
             borrowed_arena->is_shutdown()) {
             return Status::invalid_argument("borrowed session requires the model's single GPU arena",
@@ -344,20 +341,18 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     }
 
     std::vector<int> memory_devices;
-    if (state.config_.pipeline_parallel > 1u || state.config_.expert_parallel > 1u ||
+    if (state.config_.pipeline_parallel > 1u ||
         state.config_.tp > 1u) {
         memory_devices = state.config_.devices;
     } else {
         memory_devices.push_back(state.config_.devices[0]);
     }
     std::size_t extra_auto_margin = 0u;
-    if (auto_arena && (state.config_.tp > 1u || state.config_.expert_parallel > 1u)) {
+    if (auto_arena && state.config_.tp > 1u) {
         auto probe = models::probe_model(state.config_.model_dir);
         if (!probe.ok()) return probe.status();
         runtime::AutoArenaP2pInputs p2p;
         p2p.tp_size = state.config_.tp;
-        p2p.ep_size = state.config_.expert_parallel;
-        p2p.backbone_tp_size = state.config_.backbone_tp;
         p2p.max_batch_rows = state.exec_max_tokens_;
         p2p.max_output_rows = std::min(state.exec_max_tokens_, std::max(
             state.config_.max_concurrent_requests, state.config_.max_scheduled_output_rows));
@@ -381,7 +376,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     if (state.config_.pipeline_parallel > 1) {
         return initialize_pipeline_parallel();
     }
-    if (state.config_.tp > 1 || state.config_.expert_parallel > 1u) {
+    if (state.config_.tp > 1) {
         return initialize_tensor_parallel();
     }
 
@@ -931,7 +926,7 @@ Status ComputeSession::initialize_pipeline_parallel() {
     std::vector<int> stage_devices;
     stage_devices.reserve(state.config_.pipeline_parallel);
     for (uint32_t stage = 0; stage < state.config_.pipeline_parallel; ++stage) {
-        const uint32_t rank = state.topology_->rank(runtime::ParallelCoord{stage, 0u, 0u});
+        const uint32_t rank = state.topology_->rank(runtime::ParallelCoord{stage, 0u});
         stage_devices.push_back(state.topology_->device(rank));
     }
     pp_config.devices = std::move(stage_devices);
@@ -957,15 +952,13 @@ Status ComputeSession::initialize_pipeline_parallel() {
     pp_config.load_options.verify_quantized_payload_crc = state.config_.verify_weights;
     pp_config.build_stage_model = builder_result.value();
 
-    if (state.config_.tp > 1u || state.config_.expert_parallel > 1u) {
+    if (state.config_.tp > 1u) {
         pp_config.stage_tp.resize(state.config_.pipeline_parallel);
         for (std::uint32_t stage = 0; stage < state.config_.pipeline_parallel; ++stage) {
             runtime::TpCoordinatorConfig tp;
             tp.model_dir = state.config_.model_dir;
             tp.pipeline_hidden_width = pp_config.pipeline_hidden_width;
             tp.tensor_parallel = state.config_.tp;
-            tp.expert_parallel = state.config_.expert_parallel;
-            tp.backbone_tp_size = state.config_.backbone_tp;
             const std::vector<std::uint32_t> stage_ranks = state.topology_->stage_ranks(stage);
             tp.devices.reserve(stage_ranks.size());
             for (std::uint32_t rank : stage_ranks) {
@@ -1088,8 +1081,6 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.model_dir = state.config_.model_dir;
     tp_config.devices = state.config_.devices;
     tp_config.tensor_parallel = state.config_.tp;
-    tp_config.expert_parallel = state.config_.expert_parallel;
-    tp_config.backbone_tp_size = state.config_.backbone_tp;
     tp_config.max_batch_rows = state.exec_max_tokens_;
     tp_config.max_scheduled_requests = state.config_.max_concurrent_requests;
     tp_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
@@ -1133,7 +1124,7 @@ Status ComputeSession::initialize_tensor_parallel() {
         tp_config.drafter_sessions = state.config_.dflash2_sessions();
         tp_config.drafter_prefill_rows = state.config_.dflash2_prefill_rows;
     }
-    const bool stage_parallel = state.config_.tp > 1u || state.config_.expert_parallel > 1u;
+    const bool stage_parallel = state.config_.tp > 1u;
     if (stage_parallel && state.config_.private_target_weights) {
         const bool load_lm_head = state.config_.private_target_lm_head;
         const std::string model_dir = state.config_.model_dir;

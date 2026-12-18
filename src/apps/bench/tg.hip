@@ -57,11 +57,8 @@ void print_usage(FILE* out) {
         "  --prefill-chunk N            (default 128)\n"
         "  --warmup N                   (default 0)\n"
         "  --compute-logits 0|1         (default 1)\n"
-        "  --device LIST                comma separated GPUs, one per tensor-parallel *\n"
-        "                                expert-parallel rank (default 0; e.g. --device 0,2)\n"
+        "  --device LIST                comma separated GPUs, one per tensor-parallel rank (default 0)\n"
         "  --tensor-parallel N          tensor parallel degree 1 | 2 | 4 (default 1)\n"
-        "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1, alias --ep)\n"
-        "  --backbone-tp N              backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n"
         "  --model-dir PATH             (required)\n"
         "  --page-tokens N              (default 16)\n"
         "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT]  (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
@@ -244,18 +241,6 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
                 fprintf(stderr, "--tensor-parallel must be 1, 2 or 4\n");
                 return false;
             }
-        } else if (key == "--expert-parallel" || key == "--ep") {
-            if (!parse_int(need_value(), opts.ep) ||
-                (opts.ep != 1 && opts.ep != 2 && opts.ep != 4)) {
-                fprintf(stderr, "--expert-parallel must be 1, 2 or 4\n");
-                return false;
-            }
-        } else if (key == "--backbone-tp") {
-            if (!parse_int(need_value(), opts.backbone_tp) ||
-                (opts.backbone_tp != 0 && opts.backbone_tp != 1 && opts.backbone_tp != 2)) {
-                fprintf(stderr, "--backbone-tp must be 0, 1 or 2\n");
-                return false;
-            }
         } else if (key == "--model-dir") {
             opts.model_dir = need_value();
         } else if (key == "--page-tokens") {
@@ -404,17 +389,13 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
         fprintf(stderr, "--model-dir is required\n");
         return false;
     }
-    if (opts.backbone_tp > 1 && (opts.tp != 1 || opts.ep <= 1 || (opts.ep % opts.backbone_tp) != 0)) {
-        fprintf(stderr, "--backbone-tp > 1 requires --tensor-parallel 1 and --expert-parallel divisible by --backbone-tp\n");
-        return false;
-    }
     const std::size_t parallel_width =
-        static_cast<std::size_t>(opts.tp) * static_cast<std::size_t>(opts.ep);
+        static_cast<std::size_t>(opts.tp);
     if (opts.devices.size() != parallel_width) {
         fprintf(stderr,
-                "--device expects %zu entries for tensor-parallel %d * expert-parallel %d, "
+                "--device expects %zu entries for tensor-parallel %d, "
                 "got %zu\n",
-                parallel_width, opts.tp, opts.ep, opts.devices.size());
+                parallel_width, opts.tp, opts.devices.size());
         return false;
     }
     std::vector<int> sorted_devices = opts.devices;
@@ -428,8 +409,8 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
         fprintf(stderr, "--loop-depth > 1 requires --loop-adapter\n");
         return false;
     }
-    if (!opts.loop_adapter.empty() && (opts.tp != 1 || opts.ep != 1)) {
-        fprintf(stderr, "--loop-adapter requires --tensor-parallel 1 and --expert-parallel 1\n");
+    if (!opts.loop_adapter.empty() && opts.tp != 1) {
+        fprintf(stderr, "--loop-adapter requires --tensor-parallel 1\n");
         return false;
     }
     if (opts.loop_depth == 0) {
@@ -1126,7 +1107,6 @@ int run_tg_with_runtime(const TgOptions& opts,
         }
         fprintf(out, "\n");
         fprintf(out, "tp=%d\n", opts.tp);
-        fprintf(out, "ep=%d\n", opts.ep);
         fprintf(out, "mode=%s\n", mode_label);
         fprintf(out, "context=%d\n", opts.context);
         fprintf(out, "tokens=%d\n", opts.tokens);
@@ -1349,11 +1329,6 @@ int run_tg(int argc, char** argv) {
         return 2;
     }
 
-    const auto backbone = shelf::models::validate_backbone_tp(opts.model_dir, opts.backbone_tp);
-    if (!backbone.ok()) {
-        fprintf(stderr, "%s\n", backbone.message().c_str());
-        return 2;
-    }
     const auto inkling = shelf::inkling2::probe_config(opts.model_dir);
     if (!inkling.ok()) {
         fprintf(stderr, "%s\n", inkling.status().message().c_str());
@@ -1364,7 +1339,7 @@ int run_tg(int argc, char** argv) {
         return 2;
     }
     if (inkling.value()) {
-        if (opts.tp != 1 || opts.ep != 1 || opts.kv_cache_dtype != "bf16" ||
+        if (opts.tp != 1 || opts.kv_cache_dtype != "bf16" ||
             opts.rope_factor != "auto" || !opts.compute_logits || !opts.output.empty() ||
             !opts.perf_stats_output.empty() || opts.gap_keepalive || opts.prefill_chunk != 128 ||
             opts.page_tokens != 16) {
@@ -1407,7 +1382,7 @@ int run_tg(int argc, char** argv) {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);
     }
 
-    if (opts.tp == 1 && opts.ep == 1) {
+    if (opts.tp == 1) {
         hipStream_t stream = nullptr;
         hip_err = hipStreamCreate(&stream);
         if (hip_err != hipSuccess) {
@@ -1484,8 +1459,6 @@ int run_tg(int argc, char** argv) {
     tp_cfg.model_dir = opts.model_dir;
     tp_cfg.devices = opts.devices;
     tp_cfg.tensor_parallel = static_cast<std::uint32_t>(opts.tp);
-    tp_cfg.expert_parallel = static_cast<std::uint32_t>(opts.ep);
-    tp_cfg.backbone_tp_size = static_cast<std::uint32_t>(opts.backbone_tp);
     tp_cfg.max_batch_rows = plan.exec_config.max_batch_rows;
     tp_cfg.max_scheduled_requests = 1;
     tp_cfg.max_scheduled_output_rows = 1;

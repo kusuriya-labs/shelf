@@ -37,18 +37,10 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
         config.max_context_tokens != 0u ? config.max_context_tokens : 512u;
     options.tp_size = config.tp != nullptr ? config.tp->tp_size : 1u;
     options.tp_rank = config.tp != nullptr ? config.tp->tp_rank : 0u;
-    options.ep_size = config.tp != nullptr ? config.tp->ep_size : 1u;
-    options.ep_rank = config.tp != nullptr ? config.tp->ep_rank : 0u;
-    options.ep_enabled = config.tp != nullptr && config.tp->ep_enabled;
-    options.expert_tp_size =
-        config.tp != nullptr ? config.tp->expert_tp_size : options.tp_size;
-    options.expert_tp_rank =
-        config.tp != nullptr ? config.tp->expert_tp_rank : options.tp_rank;
     options.lm_head_tp_size =
         config.tp != nullptr ? config.tp->lm_head_tp_size : options.tp_size;
     options.lm_head_tp_rank =
         config.tp != nullptr ? config.tp->lm_head_tp_rank : options.tp_rank;
-    options.lm_head_ep_scope = config.tp != nullptr && config.tp->lm_head_ep_scope;
     options.rope_attention_factor = static_cast<float>(config.rope_profile.attention_factor);
     options.hidden_taps = std::span<const std::uint32_t>(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);

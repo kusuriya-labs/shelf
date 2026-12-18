@@ -36,8 +36,6 @@ __global__ void __launch_bounds__(kRouterWave32Threads) moe_router_wave32_kernel
     uint32_t experts,
     uint32_t top_k,
     uint32_t tiles,
-    uint32_t expert_begin,
-    uint32_t owned_experts,
     uint32_t* error_word,
     uint32_t* route_freq) {
     const uint32_t warp = threadIdx.x >> 5u;
@@ -121,17 +119,12 @@ __global__ void __launch_bounds__(kRouterWave32Threads) moe_router_wave32_kernel
 
     if (lane < top_k) {
         const uint32_t tile = t / kMoeSlotTileTokens;
-        const bool owned = static_cast<uint32_t>(win_idx) >= expert_begin &&
-                           static_cast<uint32_t>(win_idx) < expert_begin + owned_experts;
         const float w = sel_sum > 0.0f ? win_val / sel_sum : 0.0f;
-        sel_expert[static_cast<size_t>(t) * top_k + lane] =
-            owned ? win_idx - static_cast<int32_t>(expert_begin) : kMoeSlotNotOwned;
+        sel_expert[static_cast<size_t>(t) * top_k + lane] = win_idx;
         sel_weight[static_cast<size_t>(t) * top_k + lane] = w;
-        if (owned) {
-            const uint32_t local = static_cast<uint32_t>(win_idx - expert_begin);
-            atomicAdd(&tile_counts[static_cast<size_t>(local) * tiles + tile], 1u);
-            if (route_freq != nullptr) atomicAdd(&route_freq[local], 1u);
-        }
+        const uint32_t local = static_cast<uint32_t>(win_idx);
+        atomicAdd(&tile_counts[static_cast<size_t>(local) * tiles + tile], 1u);
+        if (route_freq != nullptr) atomicAdd(&route_freq[local], 1u);
     }
 }
 
@@ -145,8 +138,6 @@ __global__ void __launch_bounds__(kRouterThreads) moe_router_kernel(
     uint32_t experts,
     uint32_t top_k,
     uint32_t tiles,
-    uint32_t expert_begin,
-    uint32_t owned_experts,
     uint32_t* error_word,
     uint32_t* route_freq) {
     const uint32_t t = blockIdx.x;
@@ -283,20 +274,12 @@ __global__ void __launch_bounds__(kRouterThreads) moe_router_kernel(
         sel_sum += s_win_val[j];
     if (tid < top_k) {
         const int32_t e = s_win_idx[tid];
-        // The weight is renormalized over the whole selection on every rank. A rank that owns
-        // only part of the selection therefore contributes part of the same sum, and the
-        // combine outputs of the ranks add to what one device computes.
-        const bool owned = static_cast<uint32_t>(e) >= expert_begin &&
-                           static_cast<uint32_t>(e) < expert_begin + owned_experts;
         const float w = sel_sum > 0.0f ? s_win_val[tid] / sel_sum : 0.0f;
-        sel_expert[static_cast<size_t>(t) * top_k + tid] =
-            owned ? e - static_cast<int32_t>(expert_begin) : kMoeSlotNotOwned;
+        sel_expert[static_cast<size_t>(t) * top_k + tid] = e;
         sel_weight[static_cast<size_t>(t) * top_k + tid] = w;
-        if (owned) {
-            const uint32_t local = static_cast<uint32_t>(e - expert_begin);
-            atomicAdd(&tile_counts[static_cast<size_t>(local) * tiles + tile], 1u);
-            if (route_freq != nullptr) atomicAdd(&route_freq[local], 1u);
-        }
+        const uint32_t local = static_cast<uint32_t>(e);
+        atomicAdd(&tile_counts[static_cast<size_t>(local) * tiles + tile], 1u);
+        if (route_freq != nullptr) atomicAdd(&route_freq[local], 1u);
     }
 }
 
@@ -667,8 +650,6 @@ __device__ __forceinline__ void moe_one_row_router_body(
     uint32_t top_k,
     uint32_t tile,
     uint32_t tiles,
-    uint32_t expert_begin,
-    uint32_t owned_experts,
     uint32_t* error_word,
     uint32_t* route_freq,
     int32_t* __restrict__ sel_expert,
@@ -796,16 +777,12 @@ __device__ __forceinline__ void moe_one_row_router_body(
         sel_sum += s_win_val[j];
     if (tid < top_k) {
         const int32_t e = s_win_idx[tid];
-        const bool owned = static_cast<uint32_t>(e) >= expert_begin &&
-                           static_cast<uint32_t>(e) < expert_begin + owned_experts;
         const float w = sel_sum > 0.0f ? s_win_val[tid] / sel_sum : 0.0f;
-        sel_expert[tid] = owned ? e - static_cast<int32_t>(expert_begin) : kMoeSlotNotOwned;
+        sel_expert[tid] = e;
         sel_weight[tid] = w;
-        if (owned) {
-            const uint32_t local = static_cast<uint32_t>(e - expert_begin);
-            atomicAdd(&tile_counts[static_cast<size_t>(local) * tiles + tile], 1u);
-            if (route_freq != nullptr) atomicAdd(&route_freq[local], 1u);
-        }
+        const uint32_t local = static_cast<uint32_t>(e);
+        atomicAdd(&tile_counts[static_cast<size_t>(local) * tiles + tile], 1u);
+        if (route_freq != nullptr) atomicAdd(&route_freq[local], 1u);
     }
 }
 
@@ -831,8 +808,6 @@ __global__ void __launch_bounds__(kRouterThreads) moe_one_row_router_plan_kernel
     uint32_t* __restrict__ miss_count,
     uint32_t experts,
     uint32_t top_k,
-    uint32_t expert_begin,
-    uint32_t owned_experts,
     uint32_t group_capacity,
     uint32_t* error_word) {
     const uint32_t tid = threadIdx.x;
@@ -843,23 +818,18 @@ __global__ void __launch_bounds__(kRouterThreads) moe_one_row_router_plan_kernel
     __shared__ int32_t s_win_idx[kMoeRouterMaxTopK];
     __shared__ float s_win_val[kMoeRouterMaxTopK];
     moe_one_row_router_body(logits, tid, experts,
-                            top_k, 0u, 1u, expert_begin, owned_experts, error_word, nullptr,
+                            top_k, 0u, 1u, error_word, nullptr,
                             sel_expert, sel_weight, tile_counts, s_val, s_idx, s_non_finite,
                             s_win_idx, s_win_val);
     __syncthreads();
     __shared__ uint32_t s_sorted[kMoeRouterMaxTopK];
     __shared__ int32_t s_group_of[kMoeRouterMaxTopK];
-    __shared__ uint32_t s_owned_count;
     if (tid == 0u) {
         uint32_t order[kMoeRouterMaxTopK];
-        uint32_t owned_count = 0u;
         for (uint32_t j = 0u; j < top_k; ++j) {
-            const uint32_t ge = static_cast<uint32_t>(s_win_idx[j]);
-            if (ge >= expert_begin && ge < expert_begin + owned_experts) {
-                order[owned_count++] = ge - expert_begin;
-            }
+            order[j] = static_cast<uint32_t>(s_win_idx[j]);
         }
-        for (uint32_t i = 1u; i < owned_count; ++i) {
+        for (uint32_t i = 1u; i < top_k; ++i) {
             const uint32_t v = order[i];
             uint32_t p = i;
             while (p > 0u && order[p - 1u] > v) {
@@ -868,26 +838,19 @@ __global__ void __launch_bounds__(kRouterThreads) moe_one_row_router_plan_kernel
             }
             order[p] = v;
         }
-        s_owned_count = owned_count;
-        for (uint32_t g = 0u; g < owned_count; ++g)
+        for (uint32_t g = 0u; g < top_k; ++g)
             s_sorted[g] = order[g];
         for (uint32_t j = 0u; j < top_k; ++j) {
             const uint32_t ge = static_cast<uint32_t>(s_win_idx[j]);
-            if (ge < expert_begin || ge >= expert_begin + owned_experts) {
-                s_group_of[j] = -1;
-            } else {
-                const uint32_t le = ge - expert_begin;
-                uint32_t g = 0u;
-                while (g < owned_count && s_sorted[g] != le) ++g;
-                s_group_of[j] = static_cast<int32_t>(g);
-            }
+            uint32_t g = 0u;
+            while (g < top_k && s_sorted[g] != ge) ++g;
+            s_group_of[j] = static_cast<int32_t>(g);
         }
     }
     __syncthreads();
-    const uint32_t owned_count = s_owned_count;
-    for (uint32_t e = tid; e < owned_experts; e += kRouterThreads) {
+    for (uint32_t e = tid; e < experts; e += kRouterThreads) {
         uint32_t before = 0u;
-        for (uint32_t g = 0u; g < owned_count; ++g)
+        for (uint32_t g = 0u; g < top_k; ++g)
             if (s_sorted[g] < e) ++before;
         expert_row_begin[e] = before;
         tile_base[e] = before;
@@ -895,13 +858,13 @@ __global__ void __launch_bounds__(kRouterThreads) moe_one_row_router_plan_kernel
         tile_counts[e] = 0u;
     }
     if (tid == 0u) {
-        expert_row_begin[owned_experts] = owned_count;
-        expert_group_begin[owned_experts] =
-            owned_count < group_capacity ? owned_count : group_capacity;
-        group_count[0] = owned_count;
-        hit_count[0] = owned_count;
+        expert_row_begin[experts] = top_k;
+        expert_group_begin[experts] =
+            top_k < group_capacity ? top_k : group_capacity;
+        group_count[0] = top_k;
+        hit_count[0] = top_k;
         miss_count[0] = 0u;
-        for (uint32_t g = 0u; g < owned_count; ++g) {
+        for (uint32_t g = 0u; g < top_k; ++g) {
             group_expert[g] = s_sorted[g];
             group_rows[g] = 1u;
             hit_slot[g] = s_sorted[g];
@@ -910,26 +873,25 @@ __global__ void __launch_bounds__(kRouterThreads) moe_one_row_router_plan_kernel
             hit_expert_group_begin[s_sorted[g]] = g;
         }
         for (uint32_t j = 0u; j < top_k; ++j) {
-            slot_row_of[j] = s_group_of[j] >= 0
-                ? static_cast<int32_t>(static_cast<uint32_t>(s_group_of[j]) * kGroupRows)
-                : -1;
+            slot_row_of[j] = static_cast<int32_t>(s_group_of[j] * kGroupRows);
         }
     }
     for (uint32_t r = tid; r < group_capacity * kGroupRows; r += kRouterThreads)
         row_token[r] = -1;
     __syncthreads();
     if (tid == 0u) {
-        for (uint32_t g = 0u; g < owned_count; ++g)
+        for (uint32_t g = 0u; g < top_k; ++g)
             row_token[g * kGroupRows] = 0;
     }
 }
 
-template <unsigned Threads, unsigned MaxOwned = 128u>
-__global__ void __launch_bounds__(Threads) moe_decode_plan_512_ep_kernel(
+__global__ void __launch_bounds__(512) moe_decode_plan_512_kernel(
     const float* __restrict__ logits, uint32_t stride, MoePlanArrays p, uint32_t rows,
-    uint32_t expert_begin, uint32_t owned_experts, uint32_t top_k, uint32_t capacity,
+    uint32_t top_k, uint32_t capacity,
     uint32_t* error_word, uint32_t* route_freq) {
-    constexpr unsigned kOwnedWaves = MaxOwned / 32u;
+    constexpr unsigned Threads = 512u;
+    constexpr unsigned MaxOwned = 512u;
+    constexpr unsigned kOwnedWaves = 16u;
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31u;
     const unsigned token = tid >> 5u;
@@ -1006,14 +968,12 @@ __global__ void __launch_bounds__(Threads) moe_decode_plan_512_ep_kernel(
         }
         if (lane < top_k) {
             const unsigned slot = token * top_k + lane;
-            const bool owned = expert >= expert_begin && expert < expert_begin + owned_experts;
-            const int32_t local = owned ? static_cast<int32_t>(expert - expert_begin) : kMoeSlotNotOwned;
+            const bool valid = expert < 512u;
+            const int32_t local = valid ? static_cast<int32_t>(expert) : -1;
             selected[slot] = local;
             p.sel_expert[slot] = local;
             p.sel_weight[slot] = chosen_sum > 0.0f ? weight / chosen_sum : 0.0f;
-            if (owned) {
-                atomicOr(&masks[local], 1u << token);
-            }
+            if (valid) atomicOr(&masks[local], 1u << token);
         }
     }
     __syncthreads();
@@ -1021,7 +981,7 @@ __global__ void __launch_bounds__(Threads) moe_decode_plan_512_ep_kernel(
     unsigned row = 0u;
     unsigned group = 0u;
     if (tid < MaxOwned) {
-        n = tid < owned_experts ? __popc(masks[tid]) : 0u;
+        n = __popc(masks[tid]);
         const unsigned active = __ballot(n != 0u);
         row = n;
 #pragma unroll
@@ -1037,7 +997,7 @@ __global__ void __launch_bounds__(Threads) moe_decode_plan_512_ep_kernel(
         group = __popc(active & ((1u << lane) - 1u));
     }
     __syncthreads();
-    if (tid < owned_experts) {
+    if (tid < MaxOwned) {
         for (unsigned w = 0u; w < token; ++w) {
             row += wave_rows[w];
             group += wave_groups[w];
@@ -1052,9 +1012,9 @@ __global__ void __launch_bounds__(Threads) moe_decode_plan_512_ep_kernel(
             p.hit_base[group] = p.hit_expert_group_begin[tid] = group;
             if (route_freq != nullptr) atomicAdd(route_freq + tid, n);
         }
-        if (tid + 1u == owned_experts) {
-            p.expert_row_begin[owned_experts] = row + n;
-            p.expert_group_begin[owned_experts] = *p.group_count = *p.hit_count = group + (n != 0u);
+        if (tid + 1u == MaxOwned) {
+            p.expert_row_begin[MaxOwned] = row + n;
+            p.expert_group_begin[MaxOwned] = *p.group_count = *p.hit_count = group + (n != 0u);
             *p.miss_count = 0u;
         }
     }
@@ -1226,30 +1186,16 @@ hipError_t launch_moe_decode_plan(const float* logits, uint32_t stride, MoePlanA
     return hipGetLastError();
 }
 
-hipError_t launch_moe_decode_plan_512_ep(const float* logits, uint32_t stride, MoePlanArrays p,
-                                         uint32_t rows, uint32_t expert_begin,
-                                         uint32_t owned_experts, uint32_t top_k,
+hipError_t launch_moe_decode_plan_512(const float* logits, uint32_t stride, MoePlanArrays p,
+                                         uint32_t rows, uint32_t top_k,
                                          uint32_t* error_word, uint32_t* route_freq,
                                          hipStream_t stream) {
     if (rows == 0u || rows > 16u || stride < 512u || logits == nullptr) return hipErrorInvalidValue;
-    if (owned_experts == 0u || owned_experts > 512u || expert_begin > 512u - owned_experts) {
-        return hipErrorInvalidValue;
-    }
     if (top_k == 0u || top_k > kMoeRouterMaxTopK) return hipErrorInvalidValue;
-    const unsigned capacity = moe_group_row_capacity(rows, owned_experts, top_k);
-    if (owned_experts > 128u) {
-        moe_decode_plan_512_ep_kernel<512u, 512u><<<1u, 512u, 0, stream>>>(
-            logits, stride, p, rows, expert_begin, owned_experts, top_k, capacity,
-            error_word, route_freq);
-    } else if (rows <= 8u) {
-        moe_decode_plan_512_ep_kernel<256u, 128u><<<1u, 256u, 0, stream>>>(
-            logits, stride, p, rows, expert_begin, owned_experts, top_k, capacity,
-            error_word, route_freq);
-    } else {
-        moe_decode_plan_512_ep_kernel<512u, 128u><<<1u, 512u, 0, stream>>>(
-            logits, stride, p, rows, expert_begin, owned_experts, top_k, capacity,
-            error_word, route_freq);
-    }
+    const unsigned capacity = moe_group_row_capacity(rows, 512u, top_k);
+    moe_decode_plan_512_kernel<<<1u, 512u, 0, stream>>>(
+        logits, stride, p, rows, top_k, capacity,
+        error_word, route_freq);
     return hipGetLastError();
 }
 
@@ -1262,8 +1208,6 @@ hipError_t launch_moe_router(
     uint32_t rows,
     uint32_t experts,
     uint32_t top_k,
-    uint32_t expert_begin,
-    uint32_t owned_experts,
     uint32_t* error_word,
     hipStream_t stream,
     uint32_t* route_freq) {
@@ -1273,10 +1217,6 @@ hipError_t launch_moe_router(
         return hipErrorInvalidValue;
     if (top_k == 0u || top_k > kMoeRouterMaxTopK || top_k > experts)
         return hipErrorInvalidValue;
-    if (owned_experts == 0u || owned_experts > experts)
-        return hipErrorInvalidValue;
-    if (expert_begin > experts - owned_experts)
-        return hipErrorInvalidValue;
     if (logits_row_stride < experts)
         return hipErrorInvalidValue;
     const uint32_t tiles = moe_slot_tile_count(rows);
@@ -1284,12 +1224,12 @@ hipError_t launch_moe_router(
         const uint32_t blocks = 1u + (rows - 1u) / kRouterWave32Rows;
         moe_router_wave32_kernel<<<blocks, kRouterWave32Threads, 0, stream>>>(
             logits, logits_row_stride, sel_expert, sel_weight, tile_counts, rows, experts, top_k,
-            tiles, expert_begin, owned_experts, error_word, route_freq);
+            tiles, error_word, route_freq);
         return hipGetLastError();
     }
     moe_router_kernel<<<rows, kRouterThreads, 0, stream>>>(
         logits, logits_row_stride, sel_expert, sel_weight, tile_counts, rows, experts, top_k,
-        tiles, expert_begin, owned_experts, error_word, route_freq);
+        tiles, error_word, route_freq);
     return hipGetLastError();
 }
 
@@ -1464,8 +1404,6 @@ hipError_t launch_moe_one_row_router_plan(
     uint32_t* miss_count,
     uint32_t experts,
     uint32_t top_k,
-    uint32_t expert_begin,
-    uint32_t owned_experts,
     uint32_t group_capacity,
     uint32_t* error_word,
     hipStream_t stream) {
@@ -1478,15 +1416,13 @@ hipError_t launch_moe_one_row_router_plan(
         return hipErrorInvalidValue;
     if (experts == 0u || experts > kMoeRouterMaxExperts) return hipErrorInvalidValue;
     if (top_k == 0u || top_k > kMoeRouterMaxTopK || top_k > experts) return hipErrorInvalidValue;
-    if (owned_experts == 0u || owned_experts > experts ||
-        expert_begin > experts - owned_experts) return hipErrorInvalidValue;
-    if (group_capacity < (top_k < owned_experts ? top_k : owned_experts)) return hipErrorInvalidValue;
+    if (group_capacity < top_k) return hipErrorInvalidValue;
     if (logits_row_stride < experts) return hipErrorInvalidValue;
     moe_one_row_router_plan_kernel<<<1, kRouterThreads, 0, stream>>>(
         logits, logits_row_stride, sel_expert, sel_weight, tile_counts, expert_row_begin,
         tile_base, expert_group_begin, group_expert, group_rows, group_count, row_token,
         slot_row_of, hit_slot, hit_rows, hit_base, hit_count, hit_expert_group_begin,
-        miss_count, experts, top_k, expert_begin, owned_experts, group_capacity, error_word);
+        miss_count, experts, top_k, group_capacity, error_word);
     return hipGetLastError();
 }
 

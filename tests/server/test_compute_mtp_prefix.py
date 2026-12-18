@@ -4,8 +4,7 @@
 環境変数:
     SHELF_MODEL_DIR_MTP      対象 checkpoint
     SHELF_MTP_PREFIX_DEVICES device list（default 0,1）
-    SHELF_MTP_PREFIX_TP      tensor parallel（default 1）
-    SHELF_MTP_PREFIX_EP      expert parallel（default 2）
+    SHELF_MTP_PREFIX_TP      tensor parallel（default 2）
 
 通常のチャンク幅で短い共有 prefix の検出を確認する。復元の厳密比較では prefill を
 同じページ幅に固定し、両側ともページ境界を守る直列 verify を使う。参照側は最後の
@@ -92,8 +91,7 @@ def main() -> int:
         prefix_cache_strategy="radix",
         prefix_cache_save_interval=16384,
         devices=os.environ.get("SHELF_MTP_PREFIX_DEVICES", "0,1"),
-        tp=int(os.environ.get("SHELF_MTP_PREFIX_TP", "1")),
-        ep=int(os.environ.get("SHELF_MTP_PREFIX_EP", "2")),
+        tp=int(os.environ.get("SHELF_MTP_PREFIX_TP", "2")),
         mtp=True,
         mtp_drafts=3,
         mtp_window=4096,

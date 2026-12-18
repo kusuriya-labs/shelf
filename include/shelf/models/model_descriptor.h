@@ -54,7 +54,6 @@ namespace shelf::models {
 struct ParallelCapabilities {
     bool supports_tp = false;
     bool supports_pp = false;
-    bool supports_ep = false;
     std::uint32_t pipeline_hidden_width = 0u;
     runtime::TpCombineBackend preferred_tp_combine = runtime::TpCombineBackend::Event;
 };
@@ -234,7 +233,6 @@ const std::vector<const ModelDescriptor*>& registered_model_descriptors();
 
 Result<const ModelDescriptor*> find_model_descriptor(const std::string& model_dir);
 
-Status validate_backbone_tp(const std::string& model_dir, std::uint32_t degree);
 
 Result<ModelProbeResult> probe_model(const std::string& model_dir, bool inspect_mtp = false);
 

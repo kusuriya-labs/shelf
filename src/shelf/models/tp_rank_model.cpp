@@ -39,7 +39,7 @@ Status select_tp_rank_model(q35r::TpCoordinatorConfig& config) {
     }
     const ModelDescriptor* desc = desc_res.value();
     if (desc->select_tp_rank_builder == nullptr) {
-        return Status::unsupported("tensor/expert parallel is not supported", __FILE__, __LINE__);
+        return Status::unsupported("tensor parallel is not supported", __FILE__, __LINE__);
     }
     Status st = desc->select_tp_rank_builder(config.model_dir, config);
     if (!st.ok()) return st;

@@ -154,12 +154,10 @@ void compute_usage(const char* prog) {
     printf("  --ple-prefetch 0|1      prefetch the next PLE rows during prefill (default 1)\n");
     printf("  --ple-prefault 0|1      prefault mmap PLE table on load when RAM allows (default 1)\n");
     printf("  --device N|N,M         distinct GPU indices (default 0); without parallel flags,\n"
-           "                         select TP or EP for supported multi-GPU models\n");
-    printf("  --resolve-parallel     print TP, EP and backbone TP as JSON and exit before GPU initialization\n");
+           "                         select TP for supported multi-GPU models\n");
+    printf("  --resolve-parallel     print TP as JSON and exit before GPU initialization\n");
     printf("  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1 outside auto mode)\n");
-    printf("                          Flash-Next EXL3 TP=2/4: automatic 128-element expert sharding (EP=1)\n");
-    printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1 outside auto mode, alias --ep)\n");
-    printf("  --backbone-tp N        backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n");
+    printf("                          Flash-Next EXL3 TP=2/4: automatic 128-element expert sharding\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");
     printf("  --kv-cache-dtype TYPE  auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s16] (default auto: rotg4:k4v4 on supported models, bf16 otherwise)\n");
     printf("  --rope-factor MODE     auto | 1 | 2 | 4; static YaRN rope factor\n");
@@ -307,8 +305,6 @@ int parse_compute_options(int argc, char** argv, ComputeOptions& opt) {
 auto& max_concurrent_requests = opt.max_concurrent_requests;
     auto& devices = opt.devices;
     auto& tp = opt.tp;
-    auto& expert_parallel = opt.expert_parallel;
-    auto& backbone_tp = opt.backbone_tp;
     auto& pipeline_parallel = opt.pipeline_parallel;
     auto& kv_cache_dtype = opt.kv_cache_dtype;
     shelf::runtime::DecodeBackend& decode_backend = opt.decode_backend;
@@ -416,20 +412,6 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
             opt.tp_explicit = true;
-        } else if ((std::strcmp(argv[i], "--expert-parallel") == 0 || std::strcmp(argv[i], "--ep") == 0) && i + 1 < argc) {
-            if (!parse_uint(argv[++i], expert_parallel) ||
-                (expert_parallel != 1 && expert_parallel != 2 && expert_parallel != 4)) {
-                fprintf(stderr, "bad --expert-parallel (expected 1, 2 or 4)\n");
-                return kComputeParseError;
-            }
-            opt.expert_parallel_explicit = true;
-        } else if (std::strcmp(argv[i], "--backbone-tp") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], backbone_tp) ||
-                (backbone_tp != 0 && backbone_tp != 1 && backbone_tp != 2)) {
-                fprintf(stderr, "bad --backbone-tp (expected 0, 1 or 2)\n");
-                return kComputeParseError;
-            }
-            opt.backbone_tp_explicit = true;
         } else if (std::strcmp(argv[i], "--pipeline-parallel") == 0 && i + 1 < argc) {
             if (!parse_nonnegative_integer(argv[++i], pipeline_parallel) || pipeline_parallel < 1 || pipeline_parallel > 65536) {
                 fprintf(stderr, "bad --pipeline-parallel (expected 1..65536)\n");
@@ -915,8 +897,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
 }
 
 int resolve_compute_parallel_options(ComputeOptions& opt) {
-    if (opt.devices.size() <= 1u || opt.tp_explicit || opt.expert_parallel_explicit ||
-        opt.pipeline_parallel_explicit || opt.backbone_tp_explicit) {
+    if (opt.devices.size() <= 1u || opt.tp_explicit ||
+        opt.pipeline_parallel_explicit) {
         return kComputeParseOk;
     }
     if (opt.model_dir.empty()) {
@@ -939,8 +921,6 @@ int resolve_compute_parallel_options(ComputeOptions& opt) {
         return kComputeParseError;
     }
     opt.tp = auto_res.value().tensor_parallel;
-    opt.expert_parallel = auto_res.value().expert_parallel;
-    opt.backbone_tp = auto_res.value().backbone_tp;
     opt.parallel_auto = true;
     return kComputeParseOk;
 }
@@ -955,7 +935,6 @@ int validate_compute_options(const ComputeOptions& opt) {
     const auto& max_concurrent_requests = opt.max_concurrent_requests;
     const auto& devices = opt.devices;
     const auto& tp = opt.tp;
-    const auto& expert_parallel = opt.expert_parallel;
     const auto& pipeline_parallel = opt.pipeline_parallel;
     const shelf::runtime::DecodeBackend& decode_backend = opt.decode_backend;
     const auto& verify_weights = opt.verify_weights;
@@ -991,19 +970,14 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "--tensor-parallel must be 1, 2 or 4\n");
         return kComputeParseError;
     }
-    if (opt.backbone_tp > 1 && (tp != 1 || expert_parallel <= 1 || (expert_parallel % opt.backbone_tp) != 0)) {
-        fprintf(stderr, "--backbone-tp > 1 requires --tensor-parallel 1 and --expert-parallel divisible by --backbone-tp\n");
-        return kComputeParseError;
-    }
     const std::size_t parallel_width =
         static_cast<std::size_t>(pipeline_parallel) *
-        static_cast<std::size_t>(expert_parallel) *
         static_cast<std::size_t>(tp);
     if (devices.size() != parallel_width) {
         fprintf(stderr,
-                "--device expects %zu entries for pipeline_parallel %lu * expert_parallel %lu "
+                "--device expects %zu entries for pipeline_parallel %lu "
                 "* tensor_parallel %lu, got %zu\n",
-                parallel_width, pipeline_parallel, expert_parallel, tp, devices.size());
+                parallel_width, pipeline_parallel, tp, devices.size());
         return kComputeParseError;
     }
     if (pipeline_parallel > 1) {
@@ -1072,9 +1046,9 @@ int validate_compute_options(const ComputeOptions& opt) {
             fprintf(stderr, "--kv-tier-dir requires --prefix-cache 1\n");
             return kComputeParseError;
         }
-        if (tp != 1u || expert_parallel != 1u || pipeline_parallel != 1u) {
+        if (tp != 1u || pipeline_parallel != 1u) {
             fprintf(stderr,
-                    "--kv-tier-dir requires single-rank execution (--tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)\n");
+                    "--kv-tier-dir requires single-rank execution (--tensor-parallel 1, --pipeline-parallel 1)\n");
             return kComputeParseError;
         }
     }
@@ -1090,7 +1064,7 @@ int validate_compute_options(const ComputeOptions& opt) {
     }
     if (!opt.mtp_dir.empty() &&
         (opt.mtp_mode == shelf::models::MtpMode::ForceOff || opt.mtp_drafts_zero ||
-         tp != 1u || expert_parallel != 1u || pipeline_parallel != 1u)) {
+         tp != 1u || pipeline_parallel != 1u)) {
         fprintf(stderr, "--mtp-dir requires --mtp on one device\n");
         return kComputeParseError;
     }
@@ -1102,7 +1076,7 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "--loop-depth > 1 requires --loop-adapter\n");
         return kComputeParseError;
     }
-    if (!opt.loop_adapter.empty() && (tp != 1 || pipeline_parallel != 1 || expert_parallel != 1 ||
+    if (!opt.loop_adapter.empty() && (tp != 1 || pipeline_parallel != 1 ||
                                       (mtp_forced_on && opt.loop_depth != 1u))) {
         fprintf(stderr, "--loop-adapter requires single-GPU dense Qwen3.5 or Qwen3.8-Flash-Next; MTP is unsupported at T > 1\n");
         return kComputeParseError;
@@ -1230,7 +1204,7 @@ int resolve_compute_defaults(ComputeOptions& opt,
                                     (!opt.loop_adapter.empty() && opt.loop_depth != 1u);
         const bool topology_ok =
             resolved.supports_embedded_mtp &&
-            (resolved.embedded_mtp_per_rank || (opt.tp == 1u && opt.expert_parallel == 1u));
+            (resolved.embedded_mtp_per_rank || opt.tp == 1u);
         opt.mtp = !competing_spec && topology_ok && resolved.has_embedded_mtp_weights;
     }
 
@@ -1262,7 +1236,6 @@ int resolve_compute_default_options(ComputeOptions& opt,
     requested.rope_factor = opt.rope_factor;
     requested.max_seq_len = opt.max_seq_len_auto ? 0u : static_cast<uint32_t>(opt.max_seq_len);
     requested.tensor_parallel = static_cast<uint32_t>(opt.tp);
-    requested.expert_parallel = static_cast<uint32_t>(opt.expert_parallel);
     requested.pipeline_parallel = static_cast<uint32_t>(opt.pipeline_parallel);
     requested.mtp = (opt.mtp_mode == shelf::models::MtpMode::ForceOn);
     requested.mtp_drafts = static_cast<uint32_t>(opt.mtp_drafts);
