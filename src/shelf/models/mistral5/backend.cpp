@@ -1848,7 +1848,7 @@ Status Executor::forward_chunk(
         residency_->config.dsa.topk, residency_->ranks[0].state.max_seq_len);
     const bool sparse_topk_active = (base_pos + rows > topk);
     const bool dcp_packed_topk =
-        residency_->dcp_enabled && sparse_topk_active && ((base_pos + rows) <= 65536u);
+        use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, base_pos + rows - 1u);
 
     if (residency_->max_concurrent_requests > 1u) {
         Status sync_st = sync_page_tables();
@@ -1989,7 +1989,7 @@ Status Executor::forward_batch(
         residency_->config.dsa.topk, residency_->ranks[0].state.max_seq_len);
     const bool sparse_topk_active = (host_desc.max_row_pos + 1u > topk);
     const bool dcp_packed_topk =
-        residency_->dcp_enabled && sparse_topk_active && (host_desc.max_row_pos < 65536u);
+        use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, host_desc.max_row_pos);
 
     const bool can_graph =
         residency_->graph_enabled &&
@@ -2739,7 +2739,7 @@ Status Executor::forward_mtp_chunk(
     const std::uint32_t topk = std::min(mdsa.topk, residency_->ranks[0].state.max_seq_len);
     const bool sparse_topk_active = (base_mtp_pos + rows > topk);
     const bool dcp_packed_topk =
-        residency_->dcp_enabled && sparse_topk_active && ((base_mtp_pos + rows) <= 65536u);
+        use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, base_mtp_pos + rows - 1u);
 
     const bool can_graph =
         slot_id == 0u &&
@@ -2876,7 +2876,7 @@ Status Executor::forward_mtp_batch(
     const std::uint32_t topk = std::min(mdsa.topk, residency_->ranks[0].state.max_seq_len);
     const bool sparse_topk_active = (host_desc.max_row_pos + 1u > topk);
     const bool dcp_packed_topk =
-        residency_->dcp_enabled && sparse_topk_active && (host_desc.max_row_pos < 65536u);
+        use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, host_desc.max_row_pos);
 
     const bool can_graph =
         residency_->graph_enabled &&

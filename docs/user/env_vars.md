@@ -27,6 +27,19 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 `HSA_USERPTR_FOR_PAGED_MEM=1` で従来の割り当て方式を選べる。この場合、
 ホストページの移動中に生成が一時停止することがある。
 
+## Mistral 5
+
+`shelf-compute mistral5` と同コマンドの `serve` で使う。起動時に設定する。
+
+| 変数名 | 既定値 | 用途 |
+| --- | --- | --- |
+| `SHELF_MISTRAL5_MAX_BATCH_ROWS` | `512` | 入力を分割する行数の上限。`--max-batch-rows` の指定を優先する |
+| `SHELF_MISTRAL5_MK` | `1` | `--mk auto` のとき、`0`、`off`、`false` でデコードの融合を無効にする |
+| `SHELF_MISTRAL5_SPLITK_MQA` | `1` | `0` で少数行の MQA のキー分割を止める |
+| `SHELF_MISTRAL5_MULTICTA_TOPK` | `1` | `0` で DSA の候補選択を 1 行 1 CTA にする |
+| `SHELF_MISTRAL5_DCP_TOPK_PACKED` | `1` | `0` で DCP の候補転送を常に 32 ビットの位置と FP32 スコアにする。パック時の FP16 丸めで、近いスコアの順位が変わる場合がある |
+| `SHELF_MISTRAL5_PROFILE` | `0` | `1` でランク 0 のグラフ捕捉外の処理時間を標準エラーに出力する。内訳の調査には `SHELF_MISTRAL5_GRAPH=off` を併用する |
+
 ## 2. 実行・メモリ・通信（compute / server / bench / runtime）
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |

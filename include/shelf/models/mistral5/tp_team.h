@@ -35,6 +35,8 @@ private:
 struct P2pSplitToken {
     std::uint32_t slot = 0u;
     std::uint32_t barrier_id = 0u;
+    std::uint32_t rows = 0u;
+    std::uint64_t count = 0u;
     bool active = false;
 };
 

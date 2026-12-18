@@ -23,6 +23,12 @@ std::size_t pcie_common_prefix_depth(const std::string& a, const std::string& b)
 
 }  // namespace
 
+bool use_packed_dcp_topk(bool dcp_enabled, bool sparse, std::uint32_t max_row_pos) noexcept {
+    if (!dcp_enabled || !sparse || max_row_pos >= 65535u) return false;
+    const char* value = std::getenv("SHELF_MISTRAL5_DCP_TOPK_PACKED");
+    return value == nullptr || value[0] != '0' || value[1] != '\0';
+}
+
 Mistral5SwitchTopology4 resolve_switch_topology_4(
     const std::array<std::string, 4u>& sysfs_paths) noexcept {
     const std::array<std::array<std::uint8_t, 4u>, 3u> matchings{{

@@ -19,6 +19,9 @@ inline constexpr std::uint32_t kMistral5GraphMaxRows = 4u;
 inline constexpr std::uint32_t kMistral5P2pRingSlots = 4u;
 inline constexpr std::uint32_t kMistral5P2pMaxBarriers = 2048u;
 
+// 最大の行位置は 0 起算。系列長 65536 以上では従来の転送形式を使う。
+bool use_packed_dcp_topk(bool dcp_enabled, bool sparse, std::uint32_t max_row_pos) noexcept;
+
 inline constexpr std::uint32_t kGraphModeAllLogitsBit = 1u << 0u;
 inline constexpr std::uint32_t kGraphModeArgmaxBit = 1u << 1u;
 inline constexpr std::uint32_t kGraphModeDcpSparseTopkBit = 1u << 2u;

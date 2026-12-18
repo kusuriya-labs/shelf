@@ -2065,15 +2065,16 @@ hipError_t launch_bf16_dual_mixed_linear(
     std::uint32_t rows,
     std::uint32_t in_features,
     hipStream_t stream) {
-    if (rows == 0u || (n0 + n1) == 0u || in_features == 0u) return hipSuccess;
+    if (rows == 0u || (n0 == 0u && n1 == 0u) || in_features == 0u) return hipSuccess;
+    if (n0 > UINT32_MAX - n1 || rows > 4u) return hipErrorNotSupported;
     const std::size_t smem_bytes = static_cast<std::size_t>(rows) * in_features * sizeof(bf16_t);
-    if (rows > 4u || (in_features % 8u) != 0u || smem_bytes > 32u * 1024u ||
+    if ((in_features % 8u) != 0u || smem_bytes > 32u * 1024u ||
         input == nullptr || (reinterpret_cast<std::uintptr_t>(input) & 15u) != 0u ||
         (n0 > 0u && (w0 == nullptr || out0_f32 == nullptr || (reinterpret_cast<std::uintptr_t>(w0) & 15u) != 0u)) ||
         (n1 > 0u && (w1 == nullptr || out1_bf16 == nullptr || (reinterpret_cast<std::uintptr_t>(w1) & 15u) != 0u))) {
         return hipErrorNotSupported;
     }
-    const dim3 grid((n0 + n1 + 7u) / 8u);
+    const dim3 grid((n0 + n1 - 1u) / 8u + 1u);
     auto go = [&](auto r_tag) -> hipError_t {
         hipLaunchKernelGGL(
             (mistral5_bf16_dual_mixed_linear_kernel<decltype(r_tag)::value>),

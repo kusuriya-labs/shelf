@@ -286,3 +286,42 @@ def test_mistral5_cb_mxfp4_tiny_scale_shrinking_and_reconfigure(tmp_path: Path) 
     finally:
         stderr0 = cli0.close()
     assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in stderr0
+
+
+@pytest.mark.skipif(
+    os.environ.get("SHELF_RUN_MISTRAL5_GPU_TESTS") != "1",
+    reason="GPU スケジューラー経由で SHELF_RUN_MISTRAL5_GPU_TESTS=1 を指定する",
+)
+def test_mistral5_cb_mxfp4_single_and_batch_greedy(tmp_path: Path) -> None:
+    """極小スケールで消えない通常の MoE 出力で、単独と 8 件の検証結果を照合する。"""
+    binary = _find_shelf_compute_binary()
+    if binary is None:
+        pytest.skip("shelf-compute が未ビルド")
+    model_dir = tmp_path / "mini_mxfp4"
+    params = m5fix.generate_mini_checkpoint(
+        model_dir, seed=42, include_mtp=True, dsa_topk=128,
+        expert_latent_dim=128, expert_hidden_dim=128, num_experts=16, num_experts_per_tok=4,
+    )
+    requests = [
+        {
+            "op": "generate", "id": str(i), "temperature": 0.0, "ignore_eos": True,
+            "input_ids": [1] + [(17 * i + 7 * j) % (int(params["vocab_size"]) - 8) + 4 for j in range(31)],
+            "max_new_tokens": 16,
+        }
+        for i in range(8)
+    ]
+    cli = _ServeSession(binary, model_dir, ["--mtp-drafts", "3", "--dyn-k", "on"])
+    try:
+        cli.send({"op": "reconfigure", "id": "ar", "mtp_drafts": 0, "dyn_k": False})
+        assert cli.read_event()["event"] == "reconfigured"
+        refs = {r["id"]: cli.run_batch([r])[0][r["id"]] for r in requests}
+        assert all(len(tokens) == 16 for tokens in refs.values())
+        for depth in (0, 2):
+            cli.send({"op": "reconfigure", "id": "mode", "mtp_drafts": depth, "dyn_k": False})
+            assert cli.read_event()["event"] == "reconfigured"
+            assert cli.run_batch(requests)[0] == refs
+            stats = cli.stats()
+            assert stats["kv"]["used_pages"] == stats["graph_fallbacks"] == 0
+    finally:
+        stderr = cli.close()
+    assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in stderr

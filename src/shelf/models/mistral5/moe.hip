@@ -1315,6 +1315,11 @@ hipError_t launch_router_sigmoid_topk(
     return hipGetLastError();
 }
 
+static bool uses_mxfp4_w4a8(const Mxfp4DeviceExpertPlane& w) noexcept {
+    return w.padded_k >= 128u && w.padded_k % 128u == 0u &&
+           w.out_features >= 16u && w.out_features % 16u == 0u;
+}
+
 hipError_t launch_moe_routed_mxfp4_forward(
     const Mxfp4DeviceExpertPlane& w1,
     const Mxfp4DeviceExpertPlane& w2,
@@ -1345,12 +1350,8 @@ hipError_t launch_moe_routed_mxfp4_forward(
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
 
-    const bool use_wmma_w1 =
-        (w1.padded_k >= 128u) && ((w1.padded_k % 128u) == 0u) &&
-        (w1.out_features >= 16u) && ((w1.out_features % 16u) == 0u);
-    const bool use_wmma_w2 =
-        (w2.padded_k >= 128u) && ((w2.padded_k % 128u) == 0u) &&
-        (w2.out_features >= 16u) && ((w2.out_features % 16u) == 0u);
+    const bool use_wmma_w1 = uses_mxfp4_w4a8(w1);
+    const bool use_wmma_w2 = uses_mxfp4_w4a8(w2);
     const bool use_prefill_mxfp4 = (rows >= 32u) && (ws.moe_expert_group_begin != nullptr);
     const float inv_clamp = 1.0f / clamp_scale;
 
@@ -1770,7 +1771,10 @@ hipError_t launch_moe_routed_mxfp4_mk_forward(
     if (rows == 0u || topk == 0u) return hipSuccess;
     const std::size_t assign_total = static_cast<std::size_t>(rows) * topk;
     const std::size_t max_compact_rows = static_cast<std::size_t>(ws.moe_group_capacity) * 16u;
-    if (rows > 1u || w1.padded_k > 4096u || w2.padded_k > 4096u ||
+    // 直接 GEMV は活性値を FP8 に丸めない。複数行で W4A8 を使う層は
+    // 単独生成でも同じ量子化を行い、検証行数の違いによる分岐を防ぐ。
+    if (rows > 1u || uses_mxfp4_w4a8(w1) || uses_mxfp4_w4a8(w2) ||
+        w1.padded_k > 4096u || w2.padded_k > 4096u ||
         (w1.padded_k % 32u) != 0u || (w2.padded_k % 32u) != 0u ||
         rows > ws.max_batch_rows || assign_total > max_compact_rows ||
         w1.num_experts != w2.num_experts || topk > w1.num_experts || topk > 256u ||

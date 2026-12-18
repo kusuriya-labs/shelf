@@ -1,6 +1,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/models/mistral5/dsa.h>
 #include <shelf/models/mistral5/graph.h>
+#include <shelf/models/mistral5/ops.h>
 #include <shelf/models/mistral5/residency.h>
 #include <shelf/models/mistral5/tp_team.h>
 
@@ -153,6 +154,50 @@ double measure_us(hipStream_t stream, int warmup, int iters, Fn&& fn) {
     return (static_cast<double>(ms) * 1000.0) / static_cast<double>(iters);
 }
 
+int test_dual_mixed(TestCtx& ctx, hipStream_t stream) {
+    // 8 列単位で割り切れない出力と、最後の wave に端数がある入力を同時に検査する。
+    constexpr std::uint32_t k = 264u, n0 = 3u, n1 = 8u;
+    bf16_t *x = nullptr, *w = nullptr, *y1 = nullptr;
+    float* y0 = nullptr;
+    HIP_OK(hipMalloc(&x, 4u * k * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&w, (n0 + n1) * k * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&y0, 4u * n0 * sizeof(float)));
+    HIP_OK(hipMalloc(&y1, 4u * n1 * sizeof(bf16_t)));
+    std::vector<bf16_t> hx(4u * k), hw((n0 + n1) * k);
+    for (std::uint32_t i = 0u; i < hx.size(); ++i) hx[i] = f32_to_bf16(1.0f + i / k);
+    for (std::uint32_t i = 0u; i < hw.size(); ++i) hw[i] = f32_to_bf16(1.0f + i / k);
+    HIP_OK(hipMemcpy(x, hx.data(), hx.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(w, hw.data(), hw.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+    auto launch = [&](std::uint32_t rows, std::uint32_t cols, const bf16_t* input) {
+        return launch_bf16_dual_mixed_linear(w, n0, y0, w + n0 * k, n1, y1, input, rows, cols, stream);
+    };
+    ctx.check(launch(5u, k, x) == hipErrorNotSupported && launch(1u, k - 1u, x) == hipErrorNotSupported &&
+                  launch(1u, k, x + 1u) == hipErrorNotSupported,
+              "BF16 混合出力の行数、入力幅、整列の検査");
+    for (std::uint32_t rows = 1u; rows <= 4u; ++rows) {
+        HIP_OK(launch(rows, k, x));
+        HIP_OK(hipStreamSynchronize(stream));
+        std::vector<float> a(rows * n0);
+        std::vector<bf16_t> b(rows * n1);
+        HIP_OK(hipMemcpy(a.data(), y0, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(b.data(), y1, b.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+        bool ok = true;
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            for (std::uint32_t c = 0u; c < n0 + n1; ++c) {
+                const float expected = static_cast<float>((r + 1u) * (c + 1u) * k);
+                ok = ok && (c < n0 ? a[r * n0 + c] == expected
+                                    : b[r * n1 + c - n0].data == f32_to_bf16(expected).data);
+            }
+        }
+        ctx.check(ok, "BF16 混合出力の端数処理 rows=" + std::to_string(rows));
+    }
+    HIP_OK(hipFree(x));
+    HIP_OK(hipFree(w));
+    HIP_OK(hipFree(y0));
+    HIP_OK(hipFree(y1));
+    return 0;
+}
+
 int test_and_bench_splitk_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) {
     constexpr std::uint32_t kNumQHeads = 16u;  // TP=2 realistic Mistral 5 (32 / 2 = 16)
     constexpr std::uint32_t kNumKvHeads = 1u;
@@ -238,9 +283,7 @@ int test_and_bench_splitk_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) 
             d_k_src, d_v_src, d_kv_fp8, 0u, 2048u, kNumKvHeads, stream,
             0u, 1u, kPageSize, nullptr, nullptr, d_page_table, kPagesPerSlot, s));
     }
-    // Re-write contiguous slot 0 (no page table) for single-slot tests? Wait: page table slot 0 uses pages 0..kPagesPerSlot-1,
-    // so let's keep single-slot tests using page_table=nullptr only on a fresh write or separate region!
-    // Actually: let's run single-slot tests FIRST (before writing paged), then write paged for CB tests!
+    // 連続領域の照合が完了してからページ表経由の KV に上書きする。
     HIP_OK(launch_kv_write_fp8(d_k_src, d_v_src, d_kv_fp8, 0u, kMaxSeq, kNumKvHeads, stream));
 
     // Prepare random valid Top-K indices for indexed tests
@@ -324,6 +367,21 @@ int test_and_bench_splitk_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) 
                   "Split-K MQA DCP partial LSE parity cos=" + std::to_string(m_o.cos_sim) +
                       " max_lse=" + std::to_string(max_lse));
     }
+
+    // 最初のページを持たないランクでは、空の分割の作業領域を読んではならない。
+    HIP_OK(hipMemsetAsync(d_sk_o, 0xff, kMqaSplitKMaxSlots * kNumQHeads * kHeadDim * sizeof(float), stream));
+    HIP_OK(launch_sparse_mqa_attention(
+        d_q, d_kv_fp8, nullptr, nullptr, true, nullptr, nullptr, false,
+        nullptr, kPageSize - 1u, 1u, kTopk, kNumQHeads, kNumKvHeads, kHeadDim, stream,
+        d_po_sk, d_plse_sk, 1u, 2u, kPageSize, nullptr, false, nullptr, nullptr, 0u, 0u,
+        d_sk_o, d_sk_lse, kMqaSplitKMaxSlots, 1));
+    HIP_OK(hipStreamSynchronize(stream));
+    std::vector<float> empty_out(kNumQHeads * kHeadDim), empty_lse(kNumQHeads);
+    HIP_OK(hipMemcpy(empty_out.data(), d_po_sk, empty_out.size() * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(empty_lse.data(), d_plse_sk, empty_lse.size() * sizeof(float), hipMemcpyDeviceToHost));
+    ctx.check(std::all_of(empty_out.begin(), empty_out.end(), [](float v) { return v == 0.0f; }) &&
+                  std::all_of(empty_lse.begin(), empty_lse.end(), [](float v) { return std::isinf(v) && v < 0.0f; }),
+              "空の DCP ランクでは部分出力が 0、LSE が負の無限大");
 
     // 3. Microbenchmark (before overwriting KV with paged table): rows={1,4,16} x K={128,512,2048}
     if (run_bench) {
@@ -720,6 +778,38 @@ int test_and_bench_dcp_packed_merge(TestCtx& ctx, hipStream_t stream, bool run_b
         }
     }
 
+    // 両ランクの値が FP16 上限に飽和する。同点時は小さい位置を優先する。
+    // 上位ページでは上位ビットを含む位置と、正負のゼロの同点も検査する。
+    for (std::uint32_t k = 0u; k < kTopk; ++k) {
+        h_r0_sc[k] = 66000.0f;
+        h_r1_sc[k] = 99000.0f;
+        h_r0_sc[kTopk + k] = -0.0f;
+        h_r1_sc[kTopk + k] = 0.0f;
+        h_r0_pos[kTopk + k] = h_r0_pos[k] + 61408;
+        h_r1_pos[kTopk + k] = h_r1_pos[k] + 61408;
+    }
+    HIP_OK(hipMemcpyAsync(d_r0_sc, h_r0_sc.data(), 2u * kTopk * sizeof(float), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_r1_sc, h_r1_sc.data(), 2u * kTopk * sizeof(float), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_r0_pos, h_r0_pos.data(), 2u * kTopk * sizeof(std::int32_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_r1_pos, h_r1_pos.data(), 2u * kTopk * sizeof(std::int32_t), hipMemcpyHostToDevice, stream));
+    for (const std::uint32_t rank : {0u, 1u}) {
+        HIP_OK(launch_dcp_topk_merge_single_gpu_bench(
+            d_r0_sc, d_r0_pos, d_r0_cnt, d_r1_sc, d_r1_pos, d_r1_cnt,
+            d_stage_a, d_stage_b, d_own_pk, d_cnt_pk, rank, 2u, kTopk, kPageSize, true, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        std::vector<std::int32_t> actual(2u * kTopk);
+        std::uint32_t counts[2] = {};
+        HIP_OK(hipMemcpy(actual.data(), d_own_pk, actual.size() * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(counts, d_cnt_pk, sizeof(counts), hipMemcpyDeviceToHost));
+        for (std::uint32_t r = 0u; r < 2u; ++r) {
+            bool ok = counts[r] == kTopk / 2u;
+            for (std::uint32_t i = 0u; i < kTopk / 2u; ++i) {
+                ok = ok && actual[r * kTopk + i] == static_cast<std::int32_t>(i + r * 30704u);
+            }
+            ctx.check(ok, "パックした候補の飽和と同点順 rank=" + std::to_string(rank));
+        }
+    }
+
     (void)hipFree(d_r0_sc);
     (void)hipFree(d_r0_pos);
     (void)hipFree(d_r0_cnt);
@@ -753,6 +843,7 @@ int main(int argc, char** argv) {
     HIP_OK(hipStreamCreate(&stream));
 
     TestCtx ctx;
+    if (test_dual_mixed(ctx, stream) != 0) return 1;
     if (test_and_bench_splitk_mqa(ctx, stream, run_bench) != 0) return 1;
     if (test_and_bench_multicta_topk(ctx, stream, run_bench) != 0) return 1;
     if (test_and_bench_dcp_packed_merge(ctx, stream, run_bench) != 0) return 1;

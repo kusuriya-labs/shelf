@@ -2398,6 +2398,23 @@ int main(int argc, char** argv) {
                           desc4.dsa_need_topk == 1u && desc4.token_ids[3] == 44,
                       "S3-E T=4 Verify-ready long-ctx descriptor fields");
 
+            {
+                const char* name = "SHELF_MISTRAL5_DCP_TOPK_PACKED";
+                const char* prev = std::getenv(name);
+                const bool had = prev != nullptr;
+                const std::string saved = had ? prev : "";
+                unsetenv(name);
+                ctx.check(use_packed_dcp_topk(true, true, 65534u) &&
+                              !use_packed_dcp_topk(true, true, 65535u) &&
+                              !use_packed_dcp_topk(true, true, 65536u) &&
+                              !use_packed_dcp_topk(true, false, 2047u) &&
+                              !use_packed_dcp_topk(false, true, 2048u),
+                          "DCP の候補をパックする系列長と疎な選択の境界");
+                setenv(name, "0", 1);
+                ctx.check(!use_packed_dcp_topk(true, true, 2048u), "DCP のパック無効設定を反映");
+                if (had) setenv(name, saved.c_str(), 1);
+                else unsetenv(name);
+            }
             const auto k1 = make_graph_key(1u, false, true, true, false);
             const auto k2 = make_graph_key(1u, false, true, true, true);
             const auto k3 = make_graph_key(4u, true, false, true, true);

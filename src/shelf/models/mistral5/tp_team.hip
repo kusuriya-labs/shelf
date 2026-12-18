@@ -7,7 +7,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -15,12 +14,6 @@
 
 namespace shelf::mistral5 {
 namespace {
-
-bool env_flag_default_on_tp(const char* name) noexcept {
-    const char* v = std::getenv(name);
-    if (v == nullptr || v[0] == '\0') return true;
-    return !(v[0] == '0' && v[1] == '\0');
-}
 
 struct P2pFlagPtrs {
     std::uint32_t* ptrs[4];
@@ -1156,7 +1149,7 @@ __global__ void __launch_bounds__(256) mistral5_dcp_topk_merge_p2p_kernel(
 
 // ============================================================================
 // Pillar 3.3: Packed (uint16_t pos, __half score) = 4 B/entry DCP Top-K Merge
-// Halves BAR1 P2P traffic (64 -> 32 MiB/chunk) for L <= 64K (max_pos < 65536).
+// Halves BAR1 P2P traffic (64 -> 32 MiB/chunk) for L < 65536.
 // Uses 2-pass (11+5) Radix Select on both 16-bit score key and 16-bit gpos.
 // Converts own rank's FP32 scores via the exact same FP16 clamp/round so all
 // ranks reach 100% consensus on Top-K membership and tie-breaking.
@@ -2166,7 +2159,8 @@ Status TpTeam::all_reduce_bf16_wr_fused_tp2(
     std::uint32_t dim,
     std::uint32_t num_streams,
     float eps) {
-    if (tp_size_ != 2u || !residency_->p2p_enabled || rows == 0u || dim == 0u || dim > 4096u ||
+    if (tp_size_ != 2u || !residency_->p2p_enabled || rows == 0u ||
+        rows > kMistral5P2pMaxBarriers || dim == 0u || dim > 4096u || num_streams == 0u || num_streams > 8u ||
         read1_out == nullptr || read1_logit == nullptr || norm1_weight == nullptr) {
         return Status::invalid_argument("mistral5: invalid fused p2p wr args", __FILE__, __LINE__);
     }
@@ -2232,7 +2226,8 @@ Status TpTeam::p2p_push_moe_combine_tp2(
     std::uint32_t latent_dim,
     P2pSplitToken& out_token) {
     out_token = P2pSplitToken{};
-    if (tp_size_ != 2u || !residency_->p2p_enabled || rows == 0u || latent_dim == 0u) {
+    if (tp_size_ != 2u || !residency_->p2p_enabled || rows == 0u ||
+        rows > kMistral5P2pMaxBarriers || latent_dim == 0u) {
         return Status::invalid_argument("mistral5: invalid p2p push moe combine", __FILE__, __LINE__);
     }
     const std::uint64_t count = static_cast<std::uint64_t>(rows) * latent_dim;
@@ -2261,6 +2256,8 @@ Status TpTeam::p2p_push_moe_combine_tp2(
     }
     out_token.slot = slot;
     out_token.barrier_id = b_id;
+    out_token.rows = rows;
+    out_token.count = count;
     out_token.active = true;
     return Status::make_ok();
 }
@@ -2272,7 +2269,8 @@ Status TpTeam::p2p_push_bf16_tp2(
     P2pSplitToken& out_token,
     std::uint32_t rows) {
     out_token = P2pSplitToken{};
-    if (tp_size_ != 2u || !residency_->p2p_enabled || count == 0u) {
+    if (tp_size_ != 2u || !residency_->p2p_enabled || count == 0u ||
+        rows == 0u || rows > kMistral5P2pMaxBarriers || count % rows != 0u) {
         return Status::invalid_argument("mistral5: invalid p2p push bf16", __FILE__, __LINE__);
     }
     const std::size_t slot_elems = residency_->p2p_comm_slot_elems;
@@ -2284,14 +2282,13 @@ Status TpTeam::p2p_push_bf16_tp2(
     const std::uint32_t slot = next_ring_slot(rank);
     const std::size_t slot_off = static_cast<std::size_t>(slot) * slot_elems;
     bf16_t* peer_inbox = residency_->p2p_comm_bufs[peer] + slot_off;
-    const std::uint32_t n_rows = (rows > 1u && (count % rows) == 0u) ? rows : 1u;
-    const std::uint64_t row_elems = count / n_rows;
+    const std::uint64_t row_elems = count / rows;
     const bool aligned = ptrs_aligned16(data, peer_inbox) && ((row_elems & 7u) == 0u);
     const std::uint32_t b_id = p2p_barrier_cursor_[rank] % kMistral5P2pMaxBarriers;
-    p2p_barrier_cursor_[rank] += n_rows;
+    p2p_barrier_cursor_[rank] += rows;
     hipLaunchKernelGGL(
         mistral5_p2p_push_bf16_signal_tp2_kernel,
-        dim3(n_rows), dim3(256u), 0u, rr.stream,
+        dim3(rows), dim3(256u), 0u, rr.stream,
         data, peer_inbox,
         residency_->p2p_epoch_counters[rank],
         residency_->p2p_signal_flags[peer],
@@ -2303,6 +2300,8 @@ Status TpTeam::p2p_push_bf16_tp2(
     }
     out_token.slot = slot;
     out_token.barrier_id = b_id;
+    out_token.rows = rows;
+    out_token.count = count;
     out_token.active = true;
     return Status::make_ok();
 }
@@ -2316,7 +2315,8 @@ Status TpTeam::p2p_acquire_reduce_rmsnorm_tp2(
     std::uint32_t rows,
     std::uint32_t latent_dim,
     float eps) {
-    if (!token.active || tp_size_ != 2u || !residency_->p2p_enabled || rows == 0u || latent_dim == 0u) {
+    if (!token.active || tp_size_ != 2u || !residency_->p2p_enabled || rows == 0u ||
+        rows != token.rows || static_cast<std::uint64_t>(rows) * latent_dim != token.count) {
         return Status::invalid_argument("mistral5: invalid p2p acquire token", __FILE__, __LINE__);
     }
     RankResidency& rr = residency_->ranks[rank];
@@ -2532,8 +2532,7 @@ Status TpTeam::all_gather_dcp_topk(
             return Status::make_ok();
         };
 
-        const bool use_packed = allow_packed_u16f16 && env_flag_default_on_tp("SHELF_MISTRAL5_DCP_TOPK_PACKED");
-        if (use_packed) {
+        if (allow_packed_u16f16) {
             if (tp_size_ == 2u) {
                 auto* dst = reinterpret_cast<std::uint32_t*>(
                     residency_->dcp_p2p_topk_scores[1u - rank] + val_base + peer_sub_val);
