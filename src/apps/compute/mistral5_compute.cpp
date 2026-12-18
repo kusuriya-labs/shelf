@@ -1,5 +1,9 @@
 #include "device_list.h"
 #include "jsonl_input.h"
+#include "stdio_mask.h"
+#include "stdio_request_parse.h"
+
+#include <shelf/runtime/runtime_request.h>
 
 #include <shelf/io/token_ids.h>
 #include <shelf/models/model_policy.h>
@@ -64,6 +68,9 @@ void print_usage(FILE* f) {
         "  --mtp                    Force-enable embedded MTP drafter (default: auto)\n"
         "  --no-mtp                 Disable embedded MTP drafter\n"
         "  --mtp-drafts N           Max MTP draft depth 0..3 (-1=auto via SHELF_MISTRAL5_MTP_DRAFTS)\n"
+        "  --spec-verify-budget N   Total verify rows per step (0..8192, default: 0 = auto)\n"
+        "  --spec-budget-policy P   auto|concentrate|balanced (default: auto)\n"
+        "  --presence-penalty P     Generated-token presence penalty (-2..2, default: 0)\n"
         "  --dyn-k MODE             auto|on|off Unified Host Dyn-K (default: auto)\n"
         "  --max-concurrent-requests N  Concurrent continuous-batching slots 1..16 (default: 1)\n"
         "  --prefix-cache 0|1       Share complete prefix pages in serve mode (default: 1)\n"
@@ -124,6 +131,11 @@ struct PendingRequest {
     std::uint32_t max_new = 32u;
     bool ignore_eos = false;
     runtime::SamplingConfig sampling{};
+    runtime::ThinkingBudget thinking{};
+    scheduling::PostThinkingSampling post{};
+    bool grammar = false;
+    bool delayed = false;
+    std::vector<std::uint32_t> mask;
 };
 
 struct ActiveRequest {
@@ -136,6 +148,19 @@ struct ActiveRequest {
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     MtpStats mtp_stats{};
+    scheduling::PostThinkingSamplingState post{};
+    bool closed = false;
+    bool waiting = false;
+    std::uint32_t soft_index = 0;
+
+    SamplingContext context() const {
+        return {generated, req.delayed ? std::span<const std::uint32_t>{} : std::span(req.mask)};
+    }
+
+    std::uint32_t remaining() const {
+        if (req.grammar || req.post.enabled || req.thinking.tokens) return 1u;
+        return req.max_new - static_cast<std::uint32_t>(generated.size());
+    }
 };
 
 void emit_token_batch(const std::vector<Json>& token_events, bool batch_frames) {
@@ -149,10 +174,60 @@ void emit_token_batch(const std::vector<Json>& token_events, bool batch_frames) 
     for (const auto& ev : token_events) reply_json(ev);
 }
 
-Json make_token_event(const PendingRequest& req, std::int32_t tok) {
-    Json ev{{"event", "token"}, {"id", req.req_id}, {"token", tok}, {"token_id", tok}};
+Json commit_token(ActiveRequest& ar, std::int32_t token) {
+    auto& req = ar.req;
+    if (req.thinking.tokens) {
+        token = runtime::enforce_thinking_budget(req.thinking, ar.closed, ar.soft_index,
+                                                 static_cast<std::uint32_t>(ar.generated.size()), token);
+    }
+    if (req.post.enabled) ar.post.ingest_token(token);
+    ar.cur_tok = token;
+    ++ar.sample_idx;
+    ar.generated.push_back(token);
+    Json ev{{"event", "token"}, {"id", req.req_id}, {"token", token}, {"token_id", token}};
     if (req.has_request_id) ev["request_id"] = req.req_id;
+    if (req.grammar) {
+        if (token == req.thinking.close_token) req.delayed = false;
+        ar.waiting = !req.delayed && token != kMistral5EosTokenId && ar.generated.size() < req.max_new;
+        ev["need_mask"] = ar.waiting;
+    }
     return ev;
+}
+
+bool read_mask(const Json& req, std::uint32_t vocab, std::vector<std::uint32_t>& words) {
+    auto it = req.find("bitmask");
+    const std::size_t bytes = ((std::size_t(vocab) + 31) / 32) * 4;
+    if (it == req.end() || !it->is_string() ||
+        it->get_ref<const std::string&>().size() != (bytes + 2) / 3 * 4 ||
+        !app::decode_mask_words(it->get_ref<const std::string&>(), bytes, words)) return false;
+    if (vocab % 32) words.back() &= (1u << (vocab % 32)) - 1u;
+    return std::any_of(words.begin(), words.end(), [](auto word) { return word != 0; });
+}
+
+void parse_generation(const Json& req, PendingRequest& pr, std::uint32_t vocab) {
+    app::StdioParseError error{};
+    app::StdioParsedThinking thinking{};
+    thinking.open_token = 34;
+    thinking.close_token = 35;
+    pr.sampling.temperature = 1.0f;
+    pr.sampling.min_p = 0.005f;
+    if (!app::parse_stdio_sampling(req, pr.sampling, error) ||
+        !app::parse_stdio_thinking(req, pr.max_new, vocab, thinking, error) ||
+        !app::parse_stdio_post_thinking(req, pr.sampling, thinking, pr.post, error)) {
+        throw std::invalid_argument(error.message);
+    }
+    if (thinking.open_token != 34 || thinking.close_token != 35 ||
+        std::find(thinking.soft_close_tokens.begin(), thinking.soft_close_tokens.end(),
+                  kMistral5EosTokenId) != thinking.soft_close_tokens.end()) {
+        throw std::invalid_argument("invalid Tekken reasoning tokens");
+    }
+    pr.thinking = {thinking.tokens, thinking.close_token, std::move(thinking.soft_close_tokens)};
+    pr.grammar = req.value("grammar", false);
+    pr.delayed = req.value("grammar_after_reasoning", false);
+    if (pr.grammar ? (pr.ignore_eos || (thinking.tokens && !pr.delayed) || !read_mask(req, vocab, pr.mask))
+                   : (pr.delayed || req.contains("bitmask"))) {
+        throw std::invalid_argument("invalid grammar configuration or bitmask");
+    }
 }
 
 Json make_done_event(const ActiveRequest& ar, const std::string& finish_reason) {
@@ -200,6 +275,9 @@ struct Mistral5ServeMeta {
     bool max_seq_len_auto = true;
     bool kv_dtype_auto = true;
     bool mtp_auto = true;
+    std::uint32_t verify_budget = 0;
+    runtime::SpecBudgetPolicy budget_policy = runtime::SpecBudgetPolicy::Auto;
+    float presence_penalty = 0;
 };
 
 int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
@@ -236,6 +314,12 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             {"prefix_cache_host_bytes", cache.max_entries ? cache.host_bytes : 0},
             {"prefix_cache_save_interval", cache.save_interval},
             {"min_p", true},
+            {"presence_penalty", true},
+            {"reasoning_budget_tokens", true},
+            {"post_thinking", true},
+            {"grammar", true},
+            {"spec_verify_budget", meta.verify_budget},
+            {"spec_budget_policy", runtime::spec_budget_policy_name(meta.budget_policy)},
             {"batch_frames", true},
             {"max_seq_len", max_seq_len},
             {"max_seq_len_auto", meta.max_seq_len_auto},
@@ -429,6 +513,20 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 cancel_by_id(req_id);
                 continue;
             }
+            if (op == "mask") {
+                auto it = std::find_if(active.begin(), active.end(),
+                    [&](const auto& ar) { return ar.req.req_id == req_id; });
+                if (it == active.end() || !it->waiting) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", "unexpected grammar mask"}});
+                } else if (!read_mask(req, exec.config().vocab_size, it->req.mask)) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", "invalid grammar mask"}});
+                    release(it->slot_id);
+                    active.erase(it);
+                } else {
+                    it->waiting = false;
+                }
+                continue;
+            }
             if (op == "reconfigure") {
                 if (!active.empty() || !queued.empty()) {
                     reply_request({{"event", "error"}, {"id", req_id}, {"message", "reconfigure requires idle server"}});
@@ -549,17 +647,8 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 }
                 pr.max_new = req.value("max_new_tokens", 32u);
                 pr.ignore_eos = req.value("ignore_eos", false);
-                pr.sampling.temperature = req.value("temperature", 1.0f);
-                pr.sampling.top_p = req.value("top_p", 1.0f);
-                pr.sampling.min_p = req.value("min_p", 0.005f);
-                pr.sampling.top_k = req.value("top_k", 0u);
-                pr.sampling.seed = req.value("seed", 0ull);
-
-                if (!std::isfinite(pr.sampling.temperature) || pr.sampling.temperature < 0.0f ||
-                    !std::isfinite(pr.sampling.top_p) || pr.sampling.top_p <= 0.0f || pr.sampling.top_p > 1.0f ||
-                    !std::isfinite(pr.sampling.min_p) || pr.sampling.min_p < 0.0f || pr.sampling.min_p > 1.0f) {
-                    throw std::invalid_argument("invalid sampling parameters");
-                }
+                pr.sampling.presence_penalty = meta.presence_penalty;
+                parse_generation(req, pr, exec.config().vocab_size);
                 if (pr.prompt.empty() || pr.max_new == 0u || pr.prompt.size() + pr.max_new > max_seq_len) {
                     reply_request({{"event", "error"}, {"id", req_id}, {"message", "invalid prompt or context length"}});
                     continue;
@@ -588,6 +677,8 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             ActiveRequest ar{};
             ar.req = std::move(req);
             ar.generated.reserve(ar.req.max_new);
+            ar.post.reset_for_prompt(ar.req.post, ar.req.prompt.data(), ar.req.prompt.size());
+            const auto sampling = ar.post.resolve(ar.req.sampling);
 
             if (use_multi_slot) {
                 auto slot_r = exec.acquire_slot(
@@ -601,7 +692,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 ar.slot_id = slot_r.value();
                 const auto p_t0 = std::chrono::steady_clock::now();
                 auto first_r = exec.prefill_slot(
-                    ar.slot_id, ar.req.prompt, ar.req.sampling, ar.sample_idx, exec.mtp_enabled());
+                    ar.slot_id, ar.req.prompt, sampling, ar.sample_idx, exec.mtp_enabled(), nullptr, ar.context());
                 const auto p_t1 = std::chrono::steady_clock::now();
                 ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
@@ -622,7 +713,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 }
                 exec.reset_mtp_stats();
                 const auto p_t0 = std::chrono::steady_clock::now();
-                auto first_r = exec.prefill_speculative(ar.req.prompt, ar.req.sampling, ar.sample_idx);
+                auto first_r = exec.prefill_speculative(ar.req.prompt, sampling, ar.sample_idx, ar.context());
                 const auto p_t1 = std::chrono::steady_clock::now();
                 ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
@@ -638,9 +729,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             hit_tokens += ar.restored;
             miss_tokens += ar.req.prompt.size() - ar.restored;
             hits += ar.restored != 0;
-            ++ar.sample_idx;
-            ar.generated.push_back(ar.cur_tok);
-            reply_json(make_token_event(ar.req, ar.cur_tok));
+            reply_json(commit_token(ar, ar.cur_tok));
             const bool hit_eos = (!ar.req.ignore_eos && ar.cur_tok == kMistral5EosTokenId);
             if (hit_eos || ar.generated.size() >= ar.req.max_new) {
                 reply_json(make_done_event(ar, hit_eos ? "stop" : "length"));
@@ -653,13 +742,18 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
 
         if (active.empty() || shutdown_requested || input.error) continue;
 
+        if (std::all_of(active.begin(), active.end(), [](const auto& ar) { return ar.waiting; })) {
+            if (input.eof) break;
+            drain_stdin(true);
+            continue;
+        }
         if (!use_multi_slot) {
             ActiveRequest& ar = active[0];
             const auto d_t0 = std::chrono::steady_clock::now();
             std::vector<std::int32_t> emitted;
             Status step_st = Status::make_ok();
-            const std::uint32_t rem = ar.req.max_new - static_cast<std::uint32_t>(ar.generated.size());
-            auto rr_step = exec.speculative_decode_round(ar.cur_tok, rem, ar.req.sampling, ar.sample_idx);
+            auto rr_step = exec.speculative_decode_round(
+                ar.cur_tok, ar.remaining(), ar.post.resolve(ar.req.sampling), ar.sample_idx, ar.context());
             if (!rr_step.ok()) {
                 step_st = rr_step.status();
             } else {
@@ -684,11 +778,8 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             tok_events.reserve(emitted.size());
             std::string finish_reason;
             for (const std::int32_t tok : emitted) {
-                ar.cur_tok = tok;
-                ++ar.sample_idx;
-                ar.generated.push_back(tok);
-                tok_events.push_back(make_token_event(ar.req, tok));
-                if (!ar.req.ignore_eos && tok == kMistral5EosTokenId) {
+                tok_events.push_back(commit_token(ar, tok));
+                if (!ar.req.ignore_eos && ar.cur_tok == kMistral5EosTokenId) {
                     finish_reason = "stop";
                     break;
                 }
@@ -705,14 +796,12 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             continue;
         }
 
-        std::vector<BatchDecodeLaneInput> lanes(active.size());
-        for (std::size_t idx = 0u; idx < active.size(); ++idx) {
-            auto& ar = active[idx];
-            lanes[idx].slot_id = ar.slot_id;
-            lanes[idx].pending_token = ar.cur_tok;
-            lanes[idx].max_remaining_tokens = ar.req.max_new - static_cast<std::uint32_t>(ar.generated.size());
-            lanes[idx].sampling = ar.req.sampling;
-            lanes[idx].sample_index = ar.sample_idx;
+        std::vector<BatchDecodeLaneInput> lanes;
+        lanes.reserve(active.size());
+        for (const auto& ar : active) {
+            if (ar.waiting) continue;
+            lanes.push_back({ar.slot_id, ar.cur_tok, ar.remaining(), ar.post.resolve(ar.req.sampling),
+                             ar.sample_idx, ar.context()});
         }
         const auto d_t0 = std::chrono::steady_clock::now();
         auto step_r = exec.mtp_enabled()
@@ -736,9 +825,13 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         std::vector<std::pair<ActiveRequest, std::string>> finished;
         std::vector<ActiveRequest> still_active;
         still_active.reserve(active.size());
-        for (std::size_t idx = 0u; idx < active.size(); ++idx) {
-            auto& ar = active[idx];
-            const auto& out = outs[idx];
+        std::size_t idx = 0;
+        for (auto& ar : active) {
+            if (ar.waiting) {
+                still_active.push_back(std::move(ar));
+                continue;
+            }
+            const auto& out = outs[idx++];
             ar.decode_ms += step_ms;
             if (exec.mtp_enabled()) {
                 ar.mtp_stats.record_round(
@@ -747,11 +840,8 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             }
             std::string finish_reason;
             for (const std::int32_t tok : out.emitted_tokens) {
-                ar.cur_tok = tok;
-                ++ar.sample_idx;
-                ar.generated.push_back(tok);
-                tok_events.push_back(make_token_event(ar.req, tok));
-                if (!ar.req.ignore_eos && tok == kMistral5EosTokenId) {
+                tok_events.push_back(commit_token(ar, tok));
+                if (!ar.req.ignore_eos && ar.cur_tok == kMistral5EosTokenId) {
                     finish_reason = "stop";
                     break;
                 }
@@ -815,6 +905,8 @@ int compute(int argc, char** argv) {
     shelf::models::MtpMode mtp_mode = shelf::models::MtpMode::Auto;
     std::int32_t mtp_drafts = -1;
     bool mtp_drafts_explicit = false;
+    std::uint32_t verify_budget = 0;
+    runtime::SpecBudgetPolicy budget_policy = runtime::SpecBudgetPolicy::Auto;
     std::uint32_t max_seq_len = 4096u;
     bool max_seq_len_auto = true;
     std::uint32_t max_batch_rows = kDefaultMistral5MaxBatchRows;
@@ -900,6 +992,15 @@ int compute(int argc, char** argv) {
             if (end == v || *end != '\0' || parsed < -1 || parsed > 3) return 2;
             mtp_drafts = static_cast<std::int32_t>(parsed);
             mtp_drafts_explicit = (parsed >= 0);
+        } else if (arg == "--spec-verify-budget") {
+            const char* v = need("--spec-verify-budget");
+            if (!v || !parse_u32(v, verify_budget) || verify_budget > 8192) return 2;
+        } else if (arg == "--spec-budget-policy") {
+            const char* v = need("--spec-budget-policy");
+            if (!v || !runtime::parse_spec_budget_policy(v, budget_policy)) return 2;
+        } else if (arg == "--presence-penalty") {
+            const char* v = need("--presence-penalty");
+            if (!parse_f32(v, sc.presence_penalty) || std::abs(sc.presence_penalty) > 2.0f) return 2;
         } else if (arg == "--dyn-k") {
             const char* v = need("--dyn-k");
             if (v == nullptr) return 2;
@@ -1111,6 +1212,7 @@ int compute(int argc, char** argv) {
     }
     auto exec = exec_res.release();
     exec->configure_mtp(mtp_drafts, dyn_k_res.value());
+    exec->set_verify_budget(verify_budget, budget_policy);
 
     auto finish = [&](int rc) {
         const Status st = exec->shutdown();
@@ -1127,6 +1229,9 @@ int compute(int argc, char** argv) {
     if (serve_mode) {
         exec->configure_prefix_cache(cache);
         Mistral5ServeMeta serve_meta{};
+        serve_meta.verify_budget = verify_budget;
+        serve_meta.budget_policy = budget_policy;
+        serve_meta.presence_penalty = sc.presence_penalty;
         serve_meta.max_seq_len = max_seq_len;
         serve_meta.max_seq_len_auto = max_seq_len_auto;
         serve_meta.kv_dtype_auto = kv_dtype_auto;
@@ -1162,7 +1267,7 @@ int compute(int argc, char** argv) {
         bool hit_eos = (cur_tok == kMistral5EosTokenId);
         while (!hit_eos && generated.size() < new_tokens) {
             const std::uint32_t rem = new_tokens - static_cast<std::uint32_t>(generated.size());
-            auto step_r = exec->speculative_decode_round(cur_tok, rem, sc, sample_idx);
+            auto step_r = exec->speculative_decode_round(cur_tok, rem, sc, sample_idx, {generated});
             if (!step_r.ok()) {
                 std::fprintf(stderr, "%s\n", step_r.status().message().c_str());
                 return finish(1);
@@ -1189,7 +1294,7 @@ int compute(int argc, char** argv) {
                 return finish(1);
             }
             last_logits = lr.release();
-            auto sampled = sample_logits_cpu(last_logits, sc, s);
+            auto sampled = sample_logits_cpu(last_logits, sc, s, {generated});
             if (!sampled.ok()) {
                 std::fprintf(stderr, "%s\n", sampled.status().message().c_str());
                 return finish(1);

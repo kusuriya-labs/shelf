@@ -42,6 +42,14 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 標準入出力で複数の要求を処理するときは `shelf-compute mistral5 serve --model-dir /path/to/model --device 0,1 --max-concurrent-requests 8` のように起動する。同時要求数は 1〜16、既定は 1。各行の `generate` に異なる `request_id`（非負整数または空でない文字列）を指定し、取り消すときは同じ ID を `cancel` に渡す。完了前に ID を再利用しない。ページの空きが足りない要求は先着順で待機する。`stats` の `kv.used_pages`、`queued_requests`、`graph_fallbacks` で使用状況を確認できる。
 
+`--presence-penalty P` は単発実行とサーブ時の既定値を指定する（−2〜2、既定 0）。`generate` では `presence_penalty` で上書きできる。プロンプトを除く生成済みの各 ID のロジットから、出現回数にかかわらず P を 1 回だけ引く。
+
+`--spec-verify-budget N` は 1 ステップの検証行予算を指定する（0〜8192）。既定の 0 は従来の Dyn-K と作業領域の上限に従う。正の値では要求ごとに 1 行を確保し、残りを `--spec-budget-policy auto|concentrate|balanced` に従って下書きに配る。要求数が予算以上なら下書きは 0 個で、各要求の 1 行は維持する。予算は `--dyn-k off` でも有効である。`ready` と `pong` の `capabilities` に `spec_verify_budget` と `spec_budget_policy` を返す。
+
+`generate` の `reasoning_budget_tokens` は思考トークン数の上限で、0 は無制限。上限の次の位置から終了列を挿入する。`reasoning_soft_close_tokens` は末尾を 35 にした最大 64 個の ID で、省略時は 35 のみ。`post_thinking` には `temperature`、`top_p`、`min_p`、`top_k`、`presence_penalty` のうち変更する項目を指定する。思考開始と終了の ID は 34 と 35 である。
+
+文法を使う場合は `grammar=true` と最初の `bitmask` を渡す。許可する ID に対応するビットを 1 にしたリトルエンディアンの 32 ビット列を Base64 にする。語彙数 131072 では変換前に 16384 バイト、262144 では 32768 バイトになる。`grammar_after_reasoning=true` なら思考を閉じた後から制約する。`token` の `need_mask=true` ごとに同じ `request_id` の `op=mask` と次の `bitmask` を送る。全ビットが 0 のマスクは拒否する。文法を使う場合は `ignore_eos=true` を指定できない。スキーマからのマスク生成には [shelf-server](server.md) を使える。
+
 MTP と Dyn-K は起動時に指定する。Dyn-K 有効時に同時にデコードする要求が 2 件以上になると、下書きは最大 2 個に固定する。設定した上限と残りの生成長が優先される。要求ごとの `mtp_drafts` と `dyn_k` は指定できない。
 
 実行中と待機中の要求がともに 0 件のときは、重みを再読み込みせずに `{"op":"reconfigure","id":"r1","mtp_drafts":2,"dyn_k":false}` で設定を切り替えられる。`"type":"reconfigure"` も使える。`mtp_drafts`（整数 0〜3）と `dyn_k`（真偽値または `"auto"`、`"on"`、`"off"`）の少なくとも一方を指定する。省略した設定は維持される。成功時は MTP 統計をリセットして `reconfigured` を返す。処理中や待機中の要求がある場合、不正な値を指定した場合、MTP 重みを読み込まずに起動して MTP または Dyn-K を有効にしようとした場合は、設定を変更せずに `error` を返す。
