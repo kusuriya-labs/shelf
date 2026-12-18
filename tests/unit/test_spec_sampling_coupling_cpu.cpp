@@ -930,7 +930,72 @@ void test_fastpath_exact_parity_large_vocab() {
     CHECK(!sample_gumbel_coupled_host(bad.data(), 4u, m5_def, 0u, tok).ok());
 }
 
+void test_filter_boundaries_and_chain() {
+    constexpr uint32_t n = 83u;
+    const float inf = std::numeric_limits<float>::infinity();
+    std::array<int32_t, n> ids{};
+    for (uint32_t i = 0; i < n; ++i) ids[i] = static_cast<int32_t>(i);
+    for (float t : {0.0f, 0.01f, 1.0f, 2.0f})
+    for (float p : {0.0f, 0.005f, 0.5f, 1.0f, std::numeric_limits<float>::denorm_min()})
+    for (float top : {0.9f, 1.0f})
+    for (uint32_t k : {0u, 20u, 64u}) {
+        SamplingConfig cfg{};
+        cfg.temperature = t;
+        cfg.min_p = p;
+        cfg.top_p = top;
+        cfg.top_k = k;
+        cfg.seed = 0xff00000001234567ull;
+        std::array<float, n * 3> rows{};
+        if (t > 0 && p > 0) {
+            const float d = min_p_logit_delta_floor(t, p);
+            const double inv = 1.0 / static_cast<double>(t);
+            CHECK(static_cast<float>(std::exp(d * inv)) >= p);
+            CHECK(static_cast<float>(std::exp(std::nextafter(d, -inf) * inv)) < p);
+            rows[n] = d;
+            rows[n+1] = std::nextafter(d, -inf);
+            rows[n+2] = std::nextafter(d, inf);
+        }
+        for (uint32_t i = 3; i < n; ++i) rows[n+i] = i % 3 ? -0.125f * (i % 17) : -inf;
+        rows[n+5] = 0.0f;
+        rows[2*n+7] = 1.0f;
+        constexpr uint64_t start = 0x100000001ull;
+        std::array<int32_t, 3> targets{};
+        for (uint32_t r = 0; r < 3; ++r) {
+            const float* logits = rows.data() + r*n;
+            FilteredDistribution ref, fast;
+            CHECK(build_filtered_candidate_distribution_host(ids, {logits,n}, n, cfg, ref).ok());
+            CHECK(build_filtered_distribution_host(logits, n, cfg, fast).ok());
+            CHECK(fast.active_ids == ref.active_ids);
+            CHECK(fast.active_probs == ref.active_probs);
+            CHECK(fast.active_scaled_logits == ref.active_scaled_logits);
+            int32_t tok = -1;
+            CHECK(sample_gumbel_coupled_from_filtered_host(ref, cfg, start+r, targets[r]).ok());
+            CHECK(sample_gumbel_coupled_host(logits, n, cfg, start+r, tok).ok());
+            CHECK(tok == targets[r]);
+        }
+        for (uint32_t acc = 0; acc <= 2; ++acc) {
+            auto drafts = targets;
+            drafts[acc] = (drafts[acc] + 1) % n;
+            SpecVerifyResult out{};
+            CHECK(verify_gumbel_coupled_chain_host(drafts.data(), 2u, rows.data(), n, n,
+                                                   cfg, start, true, out).ok());
+            CHECK(out.num_accepted_drafts == acc);
+            CHECK(out.emitted_tokens == std::vector<int32_t>(targets.begin(), targets.begin()+acc+1));
+        }
+        for (float bad : {inf, -inf, std::numeric_limits<float>::quiet_NaN()}) {
+            rows.fill(-inf);
+            rows[4] = bad;
+            int32_t tok = 1;
+            FilteredDistribution dist;
+            CHECK(!build_filtered_distribution_host(rows.data(), n, cfg, dist).ok());
+            CHECK(!sample_gumbel_coupled_host(rows.data(), n, cfg, start, tok).ok());
+            CHECK(tok == -1);
+        }
+    }
+}
+
 int main() {
+    test_filter_boundaries_and_chain();
     test_statistical_exactness_and_acceptance();
     test_prefilter_vs_broken_postfilter_bias();
     test_multistep_autoregressive_chain_exactness();

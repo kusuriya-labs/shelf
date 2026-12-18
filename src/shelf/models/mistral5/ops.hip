@@ -698,7 +698,7 @@ __global__ void __launch_bounds__(256) mistral5_gumbel_coupled_sample_f32_kernel
 
     const float lmax = params.lmax[row];
     const float temp = params.temperature[row];
-    const float min_p = params.min_p[row];
+    const float min_delta = params.min_delta[row];
     const std::uint64_t seed = params.seed[row];
     const std::uint64_t sidx = params.sample_index[row];
 
@@ -716,19 +716,10 @@ __global__ void __launch_bounds__(256) mistral5_gumbel_coupled_sample_f32_kernel
             }
         }
     } else {
-        const bool min_p_active = min_p > 0.0f;
-        const double inv_temp = 1.0 / static_cast<double>(temp);
-        const double log_min_p_floor =
-            min_p_active ? (::log(static_cast<double>(min_p)) - 1e-3) : -1e300;
         for (std::uint32_t i = threadIdx.x; i < local_vocab; i += blockDim.x) {
             const float v = row_ptr[i];
             if (!isfinite(v)) continue;
-            if (min_p_active) {
-                const double scaled_d = static_cast<double>(v - lmax) * inv_temp;
-                if (scaled_d < log_min_p_floor) continue;
-                const double w = ::exp(scaled_d);
-                if (v != lmax && static_cast<float>(w) < min_p) continue;
-            }
+            if (v - lmax < min_delta) continue;
             const std::uint32_t g_u = vocab_offset + i;
             const std::int32_t gi = static_cast<std::int32_t>(g_u);
             const float u = ::shelf::kernel::sampling_uniform(
@@ -2073,7 +2064,8 @@ hipError_t launch_gumbel_coupled_sample_f32(
     const GumbelCoupledBatchParams& params,
     hipStream_t stream) {
     if (rows == 0u || local_vocab == 0u) return hipSuccess;
-    if (rows > kMistral5GpuGumbelMaxRows) return hipErrorInvalidValue;
+    if (rows > kMistral5GpuGumbelMaxRows || vocab_offset > 0x7fffffffu ||
+        local_vocab > 0x80000000u - vocab_offset) return hipErrorInvalidValue;
     hipLaunchKernelGGL(
         mistral5_gumbel_coupled_sample_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
         logits, out_vals, out_ids, local_vocab, vocab_offset, params);

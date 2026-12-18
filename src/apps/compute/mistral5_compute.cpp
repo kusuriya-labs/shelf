@@ -120,7 +120,6 @@ struct PendingRequest {
     std::uint32_t max_new = 32u;
     bool ignore_eos = false;
     runtime::SamplingConfig sampling{};
-    std::uint64_t rng = 0x243f6a8885a308d3ull;
 };
 
 struct ActiveRequest {
@@ -519,7 +518,6 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 pr.sampling.min_p = req.value("min_p", 0.005f);
                 pr.sampling.top_k = req.value("top_k", 0u);
                 pr.sampling.seed = req.value("seed", 0ull);
-                pr.rng = pr.sampling.seed == 0u ? 0x243f6a8885a308d3ull : pr.sampling.seed;
 
                 if (!std::isfinite(pr.sampling.temperature) || pr.sampling.temperature < 0.0f ||
                     !std::isfinite(pr.sampling.top_p) || pr.sampling.top_p <= 0.0f || pr.sampling.top_p > 1.0f ||
@@ -567,7 +565,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 ar.slot_id = slot_r.value();
                 const auto p_t0 = std::chrono::steady_clock::now();
                 auto first_r = exec.prefill_slot(
-                    ar.slot_id, ar.req.prompt, ar.req.sampling, ar.sample_idx, ar.req.rng, exec.mtp_enabled());
+                    ar.slot_id, ar.req.prompt, ar.req.sampling, ar.sample_idx, exec.mtp_enabled());
                 const auto p_t1 = std::chrono::steady_clock::now();
                 ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
@@ -588,19 +586,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 }
                 exec.reset_mtp_stats();
                 const auto p_t0 = std::chrono::steady_clock::now();
-                Result<std::int32_t> first_r = Status::make_ok();
-                if (exec.mtp_enabled()) {
-                    first_r = exec.prefill_speculative(ar.req.prompt, ar.req.sampling, ar.sample_idx);
-                } else if (ar.req.sampling.temperature <= 0.0f) {
-                    first_r = exec.forward_last_argmax(ar.req.prompt);
-                } else {
-                    auto lr = exec.forward_last_logits(ar.req.prompt);
-                    if (!lr.ok()) {
-                        first_r = lr.status();
-                    } else {
-                        first_r = sample_logits_cpu(lr.value(), ar.req.sampling, ar.req.rng);
-                    }
-                }
+                auto first_r = exec.prefill_speculative(ar.req.prompt, ar.req.sampling, ar.sample_idx);
                 const auto p_t1 = std::chrono::steady_clock::now();
                 ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
@@ -632,29 +618,18 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             const auto d_t0 = std::chrono::steady_clock::now();
             std::vector<std::int32_t> emitted;
             Status step_st = Status::make_ok();
-            if (exec.mtp_enabled()) {
-                const std::uint32_t rem = ar.req.max_new - static_cast<std::uint32_t>(ar.generated.size());
-                auto rr_step = exec.speculative_decode_round(ar.cur_tok, rem, ar.req.sampling, ar.sample_idx);
-                if (!rr_step.ok()) {
-                    step_st = rr_step.status();
-                } else {
-                    const auto& sr = rr_step.value();
+            const std::uint32_t rem = ar.req.max_new - static_cast<std::uint32_t>(ar.generated.size());
+            auto rr_step = exec.speculative_decode_round(ar.cur_tok, rem, ar.req.sampling, ar.sample_idx);
+            if (!rr_step.ok()) {
+                step_st = rr_step.status();
+            } else {
+                const auto& sr = rr_step.value();
+                if (exec.mtp_enabled()) {
                     ar.mtp_stats.record_round(
                         sr.planned_k, sr.drafted, sr.accepted,
                         static_cast<std::uint32_t>(sr.emitted_tokens.size()), sr.early_stopped);
-                    emitted = sr.emitted_tokens;
                 }
-            } else {
-                const std::array<std::int32_t, 1u> inp{ar.cur_tok};
-                if (ar.req.sampling.temperature <= 0.0f) {
-                    auto r = exec.forward_last_argmax(inp);
-                    if (!r.ok()) step_st = r.status();
-                    else emitted.push_back(r.value());
-                } else {
-                    auto r = exec.forward_last_logits(inp);
-                    if (!r.ok()) step_st = r.status();
-                    else emitted.push_back(sample_logits_cpu(r.value(), ar.req.sampling, ar.req.rng));
-                }
+                emitted = sr.emitted_tokens;
             }
             const auto d_t1 = std::chrono::steady_clock::now();
             ar.decode_ms += std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
@@ -698,7 +673,6 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             lanes[idx].max_remaining_tokens = ar.req.max_new - static_cast<std::uint32_t>(ar.generated.size());
             lanes[idx].sampling = ar.req.sampling;
             lanes[idx].sample_index = ar.sample_idx;
-            lanes[idx].rng_state = &ar.req.rng;
         }
         const auto d_t0 = std::chrono::steady_clock::now();
         auto step_r = exec.mtp_enabled()
@@ -1093,11 +1067,10 @@ int compute(int argc, char** argv) {
     }
     std::vector<std::int32_t> generated;
     generated.reserve(new_tokens);
-    std::uint64_t rng = sc.seed == 0u ? 0x243f6a8885a308d3ull : sc.seed;
     std::int32_t cur_tok = -1;
     std::vector<float> last_logits;
 
-    if (exec->mtp_enabled() && dump_logits_path.empty() && new_tokens > 0u) {
+    if (dump_logits_path.empty() && new_tokens > 0u) {
         std::uint64_t sample_idx = 0u;
         auto first_r = exec->prefill_speculative(ids, sc, sample_idx);
         if (!first_r.ok()) {
@@ -1131,22 +1104,18 @@ int compute(int argc, char** argv) {
             const std::span<const std::int32_t> inp = s == 0u
                 ? std::span<const std::int32_t>(ids.data(), ids.size())
                 : std::span<const std::int32_t>(&cur_tok, 1u);
-            if (!dump_logits_path.empty() || sc.temperature > 0.0f) {
-                auto lr = exec->forward_last_logits(inp);
-                if (!lr.ok()) {
-                    std::fprintf(stderr, "%s\n", lr.status().message().c_str());
-                    return finish(1);
-                }
-                last_logits = lr.release();
-                cur_tok = sample_logits_cpu(last_logits, sc, rng);
-            } else {
-                auto ar = exec->forward_last_argmax(inp);
-                if (!ar.ok()) {
-                    std::fprintf(stderr, "%s\n", ar.status().message().c_str());
-                    return finish(1);
-                }
-                cur_tok = ar.value();
+            auto lr = exec->forward_last_logits(inp);
+            if (!lr.ok()) {
+                std::fprintf(stderr, "%s\n", lr.status().message().c_str());
+                return finish(1);
             }
+            last_logits = lr.release();
+            auto sampled = sample_logits_cpu(last_logits, sc, s);
+            if (!sampled.ok()) {
+                std::fprintf(stderr, "%s\n", sampled.status().message().c_str());
+                return finish(1);
+            }
+            cur_tok = sampled.value();
             generated.push_back(cur_tok);
             if (cur_tok == kMistral5EosTokenId) break;
         }

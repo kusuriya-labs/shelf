@@ -21,17 +21,6 @@
 namespace shelf::mistral5 {
 namespace {
 
-std::uint64_t splitmix64_next(std::uint64_t& state) noexcept {
-    std::uint64_t z = (state += 0x9e3779b97f4a7c15ull);
-    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ull;
-    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebull;
-    return z ^ (z >> 31u);
-}
-
-double uniform01(std::uint64_t& state) noexcept {
-    return static_cast<double>(splitmix64_next(state) >> 11u) * (1.0 / 9007199254740992.0);
-}
-
 Status hip_check(hipError_t err, const char* what, const char* file, int line) {
     if (err == hipSuccess) return Status::make_ok();
     return Status::hip_error(what, hipGetErrorString(err), file, line);
@@ -244,7 +233,6 @@ public:
         st.prompt = std::move(req.prompt_tokens);
         st.max_new_tokens = req.max_new_tokens;
         st.sampling = req.sampling;
-        st.rng_state = req.sampling.seed == 0u ? 0x243f6a8885a308d3ull : req.sampling.seed;
         st.sample_index = 0u;
         active_.push_back(std::move(st));
         return active_.back().id;
@@ -303,7 +291,7 @@ public:
             auto& req = active_[i];
             if (req.generated == 0u) {
                 auto first_res = executor_->prefill_slot(
-                    req.slot_id, req.prompt, req.sampling, req.sample_index, req.rng_state, use_mtp);
+                    req.slot_id, req.prompt, req.sampling, req.sample_index, use_mtp);
                 if (!first_res.ok()) return abort_batch(first_res.status());
                 const bool done = emit_token(req, first_res.value());
                 if (done) {
@@ -336,7 +324,6 @@ public:
             in.max_remaining_tokens = req.max_new_tokens - req.generated;
             in.sampling = req.sampling;
             in.sample_index = req.sample_index;
-            in.rng_state = &req.rng_state;
             lanes.push_back(in);
         }
 
@@ -408,7 +395,6 @@ private:
         std::uint32_t generated = 0u;
         std::int32_t last_token = 0;
         runtime::SamplingConfig sampling{};
-        std::uint64_t rng_state = 0u;
         std::uint64_t sample_index = 0u;
     };
 
@@ -420,96 +406,18 @@ private:
 
 }
 
-std::int32_t sample_logits_cpu(
+Result<std::int32_t> sample_logits_cpu(
     std::span<const float> logits,
     const runtime::SamplingConfig& sampling,
-    std::uint64_t& rng_state) {
-    if (logits.empty()) return 0;
-    if (sampling.temperature <= 0.0f) {
-        auto it = std::max_element(logits.begin(), logits.end());
-        return static_cast<std::int32_t>(std::distance(logits.begin(), it));
+    std::uint64_t sample_index) {
+    if (logits.size() > 0x7fffffffu) {
+        return Status::invalid_argument("mistral5: invalid vocabulary size", __FILE__, __LINE__);
     }
-
-    const std::size_t n = logits.size();
-    const double inv_temp = 1.0 / sampling.temperature;
-    float max_val = -std::numeric_limits<float>::infinity();
-    for (std::size_t i = 0u; i < n; ++i) {
-        const float s = logits[i];
-        if (s > max_val) max_val = s;
-    }
-
-    std::vector<std::pair<float, std::int32_t>> probs;
-    double sum_exp = 0.0;
-    const bool min_p_prefilter = (sampling.top_k == 0u && sampling.min_p > 0.0f && sampling.top_p >= 1.0f);
-    if (min_p_prefilter) {
-        const double log_min_p_floor = std::log(static_cast<double>(sampling.min_p)) - 1e-3;
-        probs.reserve(64u);
-        for (std::size_t i = 0u; i < n; ++i) {
-            const double scaled = (static_cast<double>(logits[i]) - max_val) * inv_temp;
-            if (scaled < log_min_p_floor) continue;
-            const float p = static_cast<float>(std::exp(scaled));
-            if (logits[i] == max_val || p >= sampling.min_p) {
-                probs.emplace_back(p, static_cast<std::int32_t>(i));
-                sum_exp += static_cast<double>(p);
-            }
-        }
-    } else {
-        probs.reserve(n);
-        for (std::size_t i = 0u; i < n; ++i) {
-            const float p = static_cast<float>(std::exp((static_cast<double>(logits[i]) - max_val) * inv_temp));
-            probs.emplace_back(p, static_cast<std::int32_t>(i));
-            sum_exp += static_cast<double>(p);
-        }
-    }
-    const float inv_sum = sum_exp > 0.0 ? static_cast<float>(1.0 / sum_exp) : 1.0f;
-    for (auto& kv : probs) kv.first *= inv_sum;
-
-    const auto cmp_prob = [](const auto& a, const auto& b) {
-        if (a.first != b.first) return a.first > b.first;
-        return a.second < b.second;
-    };
-    if (sampling.top_k > 0u && sampling.top_k < probs.size()) {
-        std::partial_sort(probs.begin(), probs.begin() + static_cast<std::ptrdiff_t>(sampling.top_k),
-                          probs.end(), cmp_prob);
-        probs.resize(sampling.top_k);
-    } else {
-        std::sort(probs.begin(), probs.end(), cmp_prob);
-    }
-
-    std::size_t keep = probs.size();
-    if (sampling.top_k > 0u && sampling.top_k < keep) {
-        keep = sampling.top_k;
-    }
-    if (sampling.min_p > 0.0f && !probs.empty()) {
-        const float threshold = probs[0].first * sampling.min_p;
-        std::size_t k_minp = 1u;
-        while (k_minp < keep && probs[k_minp].first >= threshold) {
-            ++k_minp;
-        }
-        keep = k_minp;
-    }
-    if (sampling.top_p < 1.0f && keep > 1u) {
-        double cum = 0.0;
-        std::size_t k_topp = 0u;
-        for (std::size_t i = 0u; i < keep; ++i) {
-            cum += static_cast<double>(probs[i].first);
-            ++k_topp;
-            if (cum >= static_cast<double>(sampling.top_p)) break;
-        }
-        keep = std::max<std::size_t>(1u, k_topp);
-    }
-
-    double keep_sum = 0.0;
-    for (std::size_t i = 0u; i < keep; ++i) {
-        keep_sum += static_cast<double>(probs[i].first);
-    }
-    const double target = uniform01(rng_state) * keep_sum;
-    double acc = 0.0;
-    for (std::size_t i = 0u; i < keep; ++i) {
-        acc += static_cast<double>(probs[i].first);
-        if (acc >= target) return probs[i].second;
-    }
-    return probs[keep - 1u].second;
+    std::int32_t token = -1;
+    Status st = runtime::sample_gumbel_coupled_host(
+        logits.data(), static_cast<std::uint32_t>(logits.size()), sampling, sample_index, token);
+    if (!st.ok()) return st;
+    return token;
 }
 
 Executor::Executor(std::unique_ptr<Residency> residency)
@@ -3067,12 +2975,11 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
     std::span<const runtime::SamplingConfig> samplings,
     std::span<const std::uint64_t> sample_indices,
     std::span<std::int32_t> out_tokens) {
-    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
+    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows || rows > residency_->ranks[0].ws.logits_max_rows ||
         samplings.size() < rows || sample_indices.size() < rows || out_tokens.size() < rows) {
         return Status::invalid_argument("mistral5: invalid GPU gumbel batch size", __FILE__, __LINE__);
     }
 
-    // Pass 1: per-rank row max + NaN/+Inf validation (rows * 8 bytes D2H per rank).
     std::array<std::array<float, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_max{};
     std::array<std::array<std::int32_t, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_stat{};
     Status st = team_->run([&](std::uint32_t rank) -> Status {
@@ -3117,12 +3024,13 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
         }
         params.lmax[r] = gmax;
         params.temperature[r] = samplings[r].temperature;
-        params.min_p[r] = samplings[r].min_p;
+        params.min_delta[r] = samplings[r].temperature > 0.0f
+            ? runtime::min_p_logit_delta_floor(samplings[r].temperature, samplings[r].min_p)
+            : 0.0f;
         params.seed[r] = samplings[r].seed;
         params.sample_index[r] = sample_indices[r];
     }
 
-    // Pass 2: GPU-side coupled Gumbel-Max argmax (rows * 8 bytes D2H per rank).
     std::array<std::array<float, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_score{};
     std::array<std::array<std::int32_t, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_id{};
     st = team_->run([&](std::uint32_t rank) -> Status {
@@ -3786,7 +3694,6 @@ Result<std::int32_t> Executor::prefill_slot(
     std::span<const std::int32_t> prompt,
     const runtime::SamplingConfig& sampling,
     std::uint64_t sample_index,
-    std::uint64_t& rng_state,
     bool sync_mtp) {
     if (shut_down_ || residency_ == nullptr) {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
@@ -3879,7 +3786,7 @@ Result<std::int32_t> Executor::prefill_slot(
             return Status::make_ok();
         });
         if (!st.ok()) return st;
-    } else if (do_mtp && gpu_gumbel_row_eligible(sampling)) {
+    } else if (gpu_gumbel_row_eligible(sampling)) {
         const std::array<runtime::SamplingConfig, 1u> sc{sampling};
         const std::array<std::uint64_t, 1u> si{sample_index};
         std::array<std::int32_t, 1u> out_t{0};
@@ -3898,13 +3805,9 @@ Result<std::int32_t> Executor::prefill_slot(
             return hip_check(hipStreamSynchronize(rr.stream), "mistral5: slot prefill logits sync", __FILE__, __LINE__);
         });
         if (!st.ok()) return st;
-        if (do_mtp) {
-            st = runtime::sample_gumbel_coupled_host(
-                full_logits.data(), residency_->config.vocab_size, sampling, sample_index, first_tok);
-            if (!st.ok()) return st;
-        } else {
-            first_tok = sample_logits_cpu(full_logits, sampling, rng_state);
-        }
+        st = runtime::sample_gumbel_coupled_host(
+            full_logits.data(), residency_->config.vocab_size, sampling, sample_index, first_tok);
+        if (!st.ok()) return st;
     }
 
     slot.pending_mtp_tokens.clear();
@@ -3996,6 +3899,23 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
             outputs[l].slot_id = lanes[l].slot_id;
             outputs[l].emitted_tokens.push_back(best_id);
         }
+    } else if (B <= kMistral5GpuGumbelMaxRows &&
+               std::all_of(lanes.begin(), lanes.end(), [](const auto& lane) {
+                   return gpu_gumbel_row_eligible(lane.sampling);
+               })) {
+        std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
+        std::array<std::uint64_t, kMistral5GpuGumbelMaxRows> si{};
+        std::array<std::int32_t, kMistral5GpuGumbelMaxRows> tokens{};
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            sc[l] = lanes[l].sampling;
+            si[l] = lanes[l].sample_index;
+        }
+        st = sample_rows_gpu_gumbel_coupled(B, sc, si, tokens);
+        if (!st.ok()) return st;
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            outputs[l].slot_id = lanes[l].slot_id;
+            outputs[l].emitted_tokens.push_back(tokens[l]);
+        }
     } else {
         std::vector<float> all_logits(static_cast<std::size_t>(B) * vocab, 0.0f);
         st = team_->run([&](std::uint32_t rank) -> Status {
@@ -4020,15 +3940,10 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
 
         for (std::uint32_t l = 0u; l < B; ++l) {
             const float* row_ptr = all_logits.data() + static_cast<std::size_t>(l) * vocab;
-            std::int32_t tok = 0;
-            if (lanes[l].sampling.temperature <= 0.0f) {
-                tok = static_cast<std::int32_t>(
-                    std::distance(row_ptr, std::max_element(row_ptr, row_ptr + vocab)));
-            } else {
-                std::uint64_t rng = lanes[l].rng_state != nullptr ? *lanes[l].rng_state : lanes[l].sampling.seed;
-                tok = sample_logits_cpu(std::span<const float>(row_ptr, vocab), lanes[l].sampling, rng);
-                if (lanes[l].rng_state != nullptr) *lanes[l].rng_state = rng;
-            }
+            std::int32_t tok = -1;
+            st = runtime::sample_gumbel_coupled_host(
+                row_ptr, vocab, lanes[l].sampling, lanes[l].sample_index, tok);
+            if (!st.ok()) return st;
             outputs[l].slot_id = lanes[l].slot_id;
             outputs[l].emitted_tokens.push_back(tok);
         }
@@ -4432,6 +4347,25 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
     if (!st.ok()) return st;
 
     std::vector<BatchDecodeLaneOutput> outputs(B);
+    const auto emit_verified = [&](std::span<const std::int32_t> target_toks) {
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            const std::uint32_t r0 = verify_desc.lane_row_start[l];
+            const std::uint32_t n_d = static_cast<std::uint32_t>(lane_drafts[l].size());
+            std::uint32_t acc = 0u;
+            while (acc < n_d && lane_drafts[l][acc] == target_toks[r0 + acc]) {
+                ++acc;
+            }
+            auto& out = outputs[l];
+            out.slot_id = lanes[l].slot_id;
+            out.planned_k = lane_k[l];
+            out.drafted = n_d;
+            out.accepted = acc;
+            out.early_stopped = lane_early_stopped[l];
+            out.emitted_tokens.reserve(acc + 1u);
+            for (std::uint32_t i = 0u; i < acc; ++i) out.emitted_tokens.push_back(lane_drafts[l][i]);
+            out.emitted_tokens.push_back(target_toks[r0 + acc]);
+        }
+    };
     if (all_greedy) {
         std::array<std::array<float, kMistral5MaxBatchRows>, kMaxTpRanks> r_vals{};
         std::array<std::array<std::int32_t, kMistral5MaxBatchRows>, kMaxTpRanks> r_ids{};
@@ -4464,23 +4398,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             target_toks[r] = best_id;
         }
 
-        for (std::uint32_t l = 0u; l < B; ++l) {
-            const std::uint32_t r0 = verify_desc.lane_row_start[l];
-            const std::uint32_t n_d = static_cast<std::uint32_t>(lane_drafts[l].size());
-            std::uint32_t acc = 0u;
-            while (acc < n_d && lane_drafts[l][acc] == target_toks[r0 + acc]) {
-                ++acc;
-            }
-            auto& out = outputs[l];
-            out.slot_id = lanes[l].slot_id;
-            out.planned_k = lane_k[l];
-            out.drafted = n_d;
-            out.accepted = acc;
-            out.early_stopped = lane_early_stopped[l];
-            out.emitted_tokens.reserve(acc + 1u);
-            for (std::uint32_t i = 0u; i < acc; ++i) out.emitted_tokens.push_back(lane_drafts[l][i]);
-            out.emitted_tokens.push_back(target_toks[r0 + acc]);
-        }
+        emit_verified(target_toks);
     } else if (v_row <= kMistral5GpuGumbelMaxRows && [&]() {
         for (std::uint32_t l = 0u; l < B; ++l) {
             if (!gpu_gumbel_row_eligible(lanes[l].sampling)) return false;
@@ -4501,23 +4419,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         st = sample_rows_gpu_gumbel_coupled(v_row, sc, si, target_toks);
         if (!st.ok()) return st;
 
-        for (std::uint32_t l = 0u; l < B; ++l) {
-            const std::uint32_t r0 = verify_desc.lane_row_start[l];
-            const std::uint32_t n_d = static_cast<std::uint32_t>(lane_drafts[l].size());
-            std::uint32_t acc = 0u;
-            while (acc < n_d && lane_drafts[l][acc] == target_toks[r0 + acc]) {
-                ++acc;
-            }
-            auto& out = outputs[l];
-            out.slot_id = lanes[l].slot_id;
-            out.planned_k = lane_k[l];
-            out.drafted = n_d;
-            out.accepted = acc;
-            out.early_stopped = lane_early_stopped[l];
-            out.emitted_tokens.reserve(acc + 1u);
-            for (std::uint32_t i = 0u; i < acc; ++i) out.emitted_tokens.push_back(lane_drafts[l][i]);
-            out.emitted_tokens.push_back(target_toks[r0 + acc]);
-        }
+        emit_verified(target_toks);
     } else {
         std::vector<float> all_target_logits(static_cast<std::size_t>(v_row) * vocab, 0.0f);
         st = team_->run([&](std::uint32_t rank) -> Status {

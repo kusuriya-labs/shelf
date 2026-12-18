@@ -925,7 +925,8 @@ int test_gpu_gumbel_coupled_sampling(TestCtx& ctx, hipStream_t stream) {
         ctx.check(st0[r] == 1 && st1[r] == 1, "gpu_gumbel: row_max_validate reports finite status");
         params.lmax[r] = std::max(m0[r], m1[r]);
         params.temperature[r] = cfgs[r].temperature;
-        params.min_p[r] = cfgs[r].min_p;
+        params.min_delta[r] = cfgs[r].temperature > 0.0f
+            ? shelf::runtime::min_p_logit_delta_floor(cfgs[r].temperature, cfgs[r].min_p) : 0.0f;
         params.seed[r] = cfgs[r].seed;
         params.sample_index[r] = sidxs[r];
     }
@@ -969,12 +970,48 @@ int test_gpu_gumbel_coupled_sampling(TestCtx& ctx, hipStream_t stream) {
     ctx.check(st0[0] == -1 && st1[1] == -1 && st0[2] == 1,
               "gpu_gumbel: row_max_validate detects NaN and +Inf per row");
 
-    (void)hipFree(d_r0);
-    (void)hipFree(d_r1);
-    (void)hipFree(d_v0);
-    (void)hipFree(d_v1);
-    (void)hipFree(d_i0);
-    (void)hipFree(d_i1);
+    constexpr std::uint32_t width = 259u;
+    const float inf = std::numeric_limits<float>::infinity();
+    std::fill_n(h_r0.begin(), width * kRows, -inf);
+    h_r0[width - 1u] = 0.0f;
+    h_r0[width] = -0.25f;
+    h_r0[2u * width - 1u] = 0.0f;
+    h_r0[3u * width] = 0.0f;
+    h_r0[4u * width - 1u] = 0.0f;
+    HIP_OK(hipMemcpy(d_r0, h_r0.data(), kRows * width * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(launch_row_max_validate_f32(d_r0, d_v0, d_i0, kRows, width, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    HIP_OK(hipMemcpy(st0.data(), d_i0, sizeof(st0), hipMemcpyDeviceToHost));
+    ctx.check(st0[0] == 1 && st0[2] == 0, "tail finite, fully masked rank empty");
+    std::uint32_t first = 0u;
+    for (std::uint64_t batch = 0; batch < 1024u; ++batch) {
+        for (std::uint32_t r = 0; r < kRows; ++r) {
+            params.lmax[r] = 0.0f;
+            params.min_delta[r] = -inf;
+            params.sample_index[r] = 0x100000000ull + batch;
+        }
+        HIP_OK(launch_gumbel_coupled_sample_f32(d_r0, d_v0, d_i0, kRows, width, 0u, params, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipMemcpy(id0.data(), d_i0, sizeof(id0), hipMemcpyDeviceToHost));
+        ctx.check(id0[0] == 258 && id0[2] == -1 && id0[3] == 0, "tail, masked rank and greedy tie");
+        std::int32_t ref = -1;
+        auto cfg = cfgs[1];
+        cfg.min_p = 0.0f;
+        auto status = shelf::runtime::sample_gumbel_coupled_host(
+            h_r0.data() + width, width, cfg, params.sample_index[1], ref);
+        ctx.check(status.ok() && ref == id0[1], "GPU and host agree at high sample indices");
+        first += id0[1] == 0;
+    }
+    ctx.check(std::abs(first / 1024.0 - 1.0 / (1.0 + std::exp(0.25))) < 0.075,
+              "two-token Gumbel frequency matches softmax");
+    ctx.check(launch_gumbel_coupled_sample_f32(d_r0, d_v0, d_i0, kMistral5GpuGumbelMaxRows + 1u,
+              width, 0u, params, stream) == hipErrorInvalidValue, "reject oversized batch");
+    HIP_OK(hipFree(d_r0));
+    HIP_OK(hipFree(d_r1));
+    HIP_OK(hipFree(d_v0));
+    HIP_OK(hipFree(d_v1));
+    HIP_OK(hipFree(d_i0));
+    HIP_OK(hipFree(d_i1));
     return 0;
 }
 

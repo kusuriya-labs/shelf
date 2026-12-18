@@ -1,6 +1,7 @@
 #include <shelf/runtime/spec_sampling_coupling.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -175,6 +176,22 @@ ScopedSpecCouplingPolicy::~ScopedSpecCouplingPolicy() noexcept {
     g_policy_override = previous_;
 }
 
+float min_p_logit_delta_floor(float temperature, float min_p) noexcept {
+    if (min_p <= 0.0f) return -std::numeric_limits<float>::infinity();
+    const double inv_temp = 1.0 / static_cast<double>(temperature);
+    uint32_t lo = 0u;
+    uint32_t hi = std::bit_cast<uint32_t>(std::numeric_limits<float>::infinity());
+    while (hi - lo > 1u) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        const double scaled = -static_cast<double>(std::bit_cast<float>(mid)) * inv_temp;
+        if (static_cast<float>(std::exp(scaled)) >= min_p) lo = mid;
+        else hi = mid;
+    }
+    return -std::bit_cast<float>(lo);
+}
+
+namespace {
+
 Status validate_sampling_config_host(const scheduling::SamplingConfig& sampling) {
     if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.0f) {
         return Status::invalid_argument("invalid sampling temperature", __FILE__, __LINE__);
@@ -217,6 +234,8 @@ Status scan_logits_max_host(
     return Status::make_ok();
 }
 
+}
+
 Status build_filtered_distribution_host(
     const float* logits,
     uint32_t vocab_size,
@@ -233,7 +252,6 @@ Status build_filtered_distribution_host(
     Status cfg_st = validate_sampling_config_host(sampling);
     if (!cfg_st.ok()) return cfg_st;
 
-    // Fast path for greedy (temperature == 0): single linear pass, zero heap allocations.
     if (sampling.temperature == 0.0f) {
         float lmax = 0.0f;
         int32_t best_tok = -1;
@@ -247,90 +265,20 @@ Status build_filtered_distribution_host(
         return Status::make_ok();
     }
 
-    // Exact O(V) min_p pre-filter when top_k == 0 and min_p > 0:
-    // Because exp((logit - lmax)/T) is monotone in logit, every token surviving min_p precedes
-    // every rejected token in the globally sorted order, so sorting only survivors is exact.
-    if (sampling.top_k == 0u && sampling.min_p > 0.0f) {
+    if (sampling.top_k == 0u && sampling.top_p == 1.0f && sampling.min_p > 0.0f) {
         float lmax = 0.0f;
         int32_t best_tok = -1;
         Status st = scan_logits_max_host(logits, vocab_size, lmax, best_tok);
         if (!st.ok()) return st;
-
-        struct WeightedToken {
-            float logit = 0.0f;
-            int32_t token = -1;
-            double weight = 0.0;
-        };
-        const double inv_temp = 1.0 / static_cast<double>(sampling.temperature);
-        const bool top_p_active = sampling.top_p < 1.0f;
-        const double log_min_p_floor = std::log(static_cast<double>(sampling.min_p)) - 1e-3;
-
-        std::vector<WeightedToken> survivors;
+        const float floor = min_p_logit_delta_floor(sampling.temperature, sampling.min_p);
+        std::vector<ScoredToken> survivors;
         survivors.reserve(64u);
-        double z_total = 0.0;
         for (uint32_t v = 0u; v < vocab_size; ++v) {
-            const float val = logits[v];
-            if (!std::isfinite(val)) continue;
-            const double scaled = static_cast<double>(val - lmax) * inv_temp;
-            if (!top_p_active) {
-                if (scaled < log_min_p_floor) continue;
-                const double w = std::exp(scaled);
-                if (!std::isfinite(w)) {
-                    return Status::invalid_argument("non-finite softmax weight", __FILE__, __LINE__);
-                }
-                if (val == lmax || static_cast<float>(w) >= sampling.min_p) {
-                    survivors.push_back(WeightedToken{val, static_cast<int32_t>(v), w});
-                }
-            } else {
-                double w = 0.0;
-                if (scaled >= -745.0) {
-                    w = std::exp(scaled);
-                    if (!std::isfinite(w)) {
-                        return Status::invalid_argument("non-finite softmax weight", __FILE__, __LINE__);
-                    }
-                    z_total += w;
-                }
-                if (scaled >= log_min_p_floor &&
-                    (val == lmax || static_cast<float>(w) >= sampling.min_p)) {
-                    survivors.push_back(WeightedToken{val, static_cast<int32_t>(v), w});
-                }
+            if (logits[v] - lmax >= floor) {
+                survivors.push_back({logits[v], static_cast<int32_t>(v)});
             }
         }
-        if (top_p_active && (!std::isfinite(z_total) || !(z_total > 0.0))) {
-            return Status::invalid_argument("non-positive softmax normalizer", __FILE__, __LINE__);
-        }
-        std::sort(survivors.begin(), survivors.end(),
-                  [](const WeightedToken& a, const WeightedToken& b) noexcept {
-                      return a.logit > b.logit || (a.logit == b.logit && a.token < b.token);
-                  });
-
-        const double top_p_mass = top_p_active ? static_cast<double>(sampling.top_p) * z_total : 0.0;
-        out.max_logit = lmax;
-        out.active_ids.reserve(survivors.size());
-        out.active_scaled_logits.reserve(survivors.size());
-        out.active_probs.reserve(survivors.size());
-
-        double prefix = 0.0;
-        double active_z = 0.0;
-        for (std::size_t i = 0u; i < survivors.size(); ++i) {
-            const auto& s = survivors[i];
-            if (i == 0u || !top_p_active || prefix < top_p_mass) {
-                out.active_ids.push_back(s.token);
-                out.active_scaled_logits.push_back((s.logit - lmax) / sampling.temperature);
-                out.active_probs.push_back(s.weight);
-                active_z += s.weight;
-            }
-            prefix += s.weight;
-        }
-        if (out.active_ids.empty() || !std::isfinite(active_z) || !(active_z > 0.0)) {
-            return Status::invalid_state("filtered distribution is empty", __FILE__, __LINE__);
-        }
-        const double inv_active_z = 1.0 / active_z;
-        for (double& p : out.active_probs) {
-            p *= inv_active_z;
-        }
-        out.valid = true;
-        return Status::make_ok();
+        return build_filtered_from_pairs(survivors, sampling, out);
     }
 
     std::vector<ScoredToken> items;
@@ -421,8 +369,6 @@ Status sample_gumbel_coupled_host(
     Status cfg_st = validate_sampling_config_host(sampling);
     if (!cfg_st.ok()) return cfg_st;
 
-    // Exact O(V), zero-allocation paths when no top_k / top_p sorting is needed:
-    // Gumbel-Max argmax with lowest-id tie-breaking is completely order-independent.
     if (sampling.temperature == 0.0f) {
         float lmax = 0.0f;
         int32_t best_tok = -1;
@@ -437,26 +383,13 @@ Status sample_gumbel_coupled_host(
         Status st = scan_logits_max_host(logits, vocab_size, lmax, best_tok_dummy);
         if (!st.ok()) return st;
 
-        const bool min_p_active = sampling.min_p > 0.0f;
-        const double inv_temp = 1.0 / static_cast<double>(sampling.temperature);
-        const double log_min_p_floor =
-            min_p_active ? (std::log(static_cast<double>(sampling.min_p)) - 1e-3)
-                         : -std::numeric_limits<double>::infinity();
-
+        const float floor = min_p_logit_delta_floor(sampling.temperature, sampling.min_p);
         float best_score = -std::numeric_limits<float>::infinity();
         int32_t best_token = -1;
         for (uint32_t v = 0u; v < vocab_size; ++v) {
             const float val = logits[v];
             if (!std::isfinite(val)) continue;
-            if (min_p_active) {
-                const double scaled_d = static_cast<double>(val - lmax) * inv_temp;
-                if (scaled_d < log_min_p_floor) continue;
-                const double w = std::exp(scaled_d);
-                if (!std::isfinite(w)) {
-                    return Status::invalid_argument("non-finite softmax weight", __FILE__, __LINE__);
-                }
-                if (val != lmax && static_cast<float>(w) < sampling.min_p) continue;
-            }
+            if (val - lmax < floor) continue;
             const int32_t tok = static_cast<int32_t>(v);
             const float u = ::shelf::kernel::sampling_uniform(
                 sampling.seed, sample_index, 0u, static_cast<uint64_t>(v));

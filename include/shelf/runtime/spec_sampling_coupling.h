@@ -200,6 +200,8 @@ struct FilteredDistribution {
     bool valid = false;
 };
 
+float min_p_logit_delta_floor(float temperature, float min_p) noexcept;
+
 Status build_filtered_distribution_host(
     const float* logits,
     uint32_t vocab_size,

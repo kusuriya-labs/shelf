@@ -53,7 +53,6 @@ struct BatchDecodeLaneInput {
     std::uint32_t max_remaining_tokens = 1u;
     runtime::SamplingConfig sampling{};
     std::uint64_t sample_index = 0u;
-    std::uint64_t* rng_state = nullptr;
 };
 
 struct BatchDecodeLaneOutput {
@@ -107,7 +106,6 @@ public:
         std::span<const std::int32_t> prompt,
         const runtime::SamplingConfig& sampling,
         std::uint64_t sample_index,
-        std::uint64_t& rng_state,
         bool sync_mtp);
     Result<std::vector<BatchDecodeLaneOutput>> batched_ar_decode_step(
         std::span<const BatchDecodeLaneInput> lanes);
@@ -214,10 +212,10 @@ private:
     bool shut_down_ = false;
 };
 
-std::int32_t sample_logits_cpu(
+Result<std::int32_t> sample_logits_cpu(
     std::span<const float> logits,
     const runtime::SamplingConfig& sampling,
-    std::uint64_t& rng_state);
+    std::uint64_t sample_index);
 
 Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     const std::string& model_dir,

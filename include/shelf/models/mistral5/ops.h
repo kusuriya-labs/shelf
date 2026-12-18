@@ -140,13 +140,11 @@ inline constexpr std::uint32_t kMistral5GpuGumbelMaxRows = kMaxLogitsChunkRows;
 struct GumbelCoupledBatchParams {
     float lmax[kMistral5GpuGumbelMaxRows];
     float temperature[kMistral5GpuGumbelMaxRows];
-    float min_p[kMistral5GpuGumbelMaxRows];
+    float min_delta[kMistral5GpuGumbelMaxRows];
     std::uint64_t seed[kMistral5GpuGumbelMaxRows];
     std::uint64_t sample_index[kMistral5GpuGumbelMaxRows];
 };
 
-// Computes per-row finite maximum and validation status:
-// out_status[r] = -1 if NaN or +Inf encountered, 0 if no finite logits, 1 if finite max valid.
 hipError_t launch_row_max_validate_f32(
     const float* logits,
     float* out_max,
@@ -155,8 +153,6 @@ hipError_t launch_row_max_validate_f32(
     std::uint32_t local_vocab,
     hipStream_t stream);
 
-// Exact GPU-side Gumbel-Max coupled sampler (and greedy for temperature <= 0) for top_k == 0, top_p == 1.
-// Writes local winning score to out_vals[r] and global token id (or -1 if no survivor on this rank) to out_ids[r].
 hipError_t launch_gumbel_coupled_sample_f32(
     const float* logits,
     float* out_vals,

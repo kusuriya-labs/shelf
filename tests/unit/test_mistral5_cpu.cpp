@@ -1509,16 +1509,22 @@ int main(int argc, char** argv) {
         const std::vector<float> logits = {0.1f, 5.0f, 4.9f, -10.0f};
         shelf::runtime::SamplingConfig sc{};
         sc.temperature = 0.0f;
-        std::uint64_t rng = 42u;
-        ctx.check(sample_logits_cpu(logits, sc, rng) == 1, "greedy sampling picks argmax");
+        sc.seed = 42u;
+        auto greedy = sample_logits_cpu(logits, sc, 0u);
+        ctx.check(greedy.ok() && greedy.value() == 1, "greedy sampling picks argmax");
+        const float inf = std::numeric_limits<float>::infinity();
+        for (float bad : {inf, -inf, std::numeric_limits<float>::quiet_NaN()}) {
+            const std::array<float, 2> invalid{bad, -inf};
+            ctx.check(!sample_logits_cpu(invalid, sc, 0u).ok(), "invalid row rejected");
+        }
 
         sc.temperature = 1.0f;
         sc.top_p = 1.0f;
         sc.min_p = 0.5f;
         bool only_top2 = true;
         for (int i = 0; i < 64; ++i) {
-            const std::int32_t tok = sample_logits_cpu(logits, sc, rng);
-            if (tok != 1 && tok != 2) only_top2 = false;
+            auto tok = sample_logits_cpu(logits, sc, i);
+            if (!tok.ok() || (tok.value() != 1 && tok.value() != 2)) only_top2 = false;
         }
         ctx.check(only_top2, "min_p filters out low-probability tokens");
     }
