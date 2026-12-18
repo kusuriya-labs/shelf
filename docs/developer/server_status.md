@@ -68,8 +68,8 @@ DP 起動時の PLE テーブルはサーバーが作る匿名 memfd に置く�
   `max_completion_tokens`（`seed` 省略または `null` 時はリクエストごとに `1`〜`2^63 - 1` の暗号学的乱数を自動発行し、`seed=0` を含む明示整数はそのまま渡す）
 - tools: `tools`、`tool_choice="auto"` / `"none"` / `"required"` / 名前指定、`assistant.tool_calls`、
   `role=tool` の round-trip、OpenCode agent loop
-- best-effort tool calling（生成は Transformers の Qwen response parser で解析する。
-  parse に失敗した output を捏造・修復しない）
+- Qwen の非 strict ツール呼び出しは Transformers の応答パーサーで解析し、生成後の修復は行わない。
+- Mistral 5 では SSE と一括応答の両方で Tekken v15 の生成 ID を解析する。思考の開始・終了、ツール呼び出し、引数の境界は特殊トークンの ID で判定し、通常のバイト列は UTF-8 の文字がそろい次第、思考または本文として返す。ツール呼び出しは引数の JSON オブジェクトを順に読み、応答の末尾まで検証してから返す。強制指定ではプロンプトに含めた `[TOOL_CALLS]` と、関数名が確定している場合は関数名と `[ARGS]` も解析時に補う。[利用条件とエラー時の動作](../user/server.md)を参照。
 - reasoning（Qwen3.8 の thinking。既定で有効、`reasoning_effort` は
   `low` / `medium` / `xhigh`、応答は `reasoning_content` と `content` に分離する。
   thinking は request の推論予算から answer reserve を引いた地点で compute 側で閉じる）

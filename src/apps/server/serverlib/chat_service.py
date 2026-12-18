@@ -8,8 +8,7 @@ ChatService owns the transformation chain and nothing else:
           -> token IDs
           -> AsyncComputeClient
           -> generated token IDs
-          -> GenerationRegionParser (reasoning / answer)
-          -> Qwen response parser (answer only)
+          -> モデルごとの応答解析（思考、本文、ツール呼び出し）
           -> internal assistant response
 
 HTTP concerns live in ``shelf_server.py``; wire encoding lives in
@@ -180,6 +179,8 @@ class ChatService:
                  reasoning_soft_close_tokens: tuple[int, ...] | None = None,
                  vision_encoder: Any = None):
         self._processor = processor
+        tokenizer = getattr(processor, "tokenizer", processor)
+        self._tekken = tokenizer if getattr(tokenizer, "_shelf_mistral5", False) else None
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
         if codec.supports_parallel_prepare(self._prompt_processor):
             if not getattr(self._prompt_processor, "_shelf_hy4", False):
@@ -416,10 +417,12 @@ class ChatService:
     ) -> PreparedChat:
         messages, raw_images = openai_messages_to_hf_multimodal_with_types(request.messages)
 
+        tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)
+        mistral5 = getattr(tokenizer, "_shelf_mistral5", False)
         tools = request.tools if request.tool_choice != "none" else None
         strict_tools = bool(tools and any(t["function"].get("strict") for t in tools))
         choose_tool_name = request.tool_choice == "required" and len(tools or ()) > 1
-        grammar_tools = strict_tools or choose_tool_name
+        grammar_tools = strict_tools or (choose_tool_name and not mistral5)
         if request.ignore_eos and (request.response_schema is not None or grammar_tools):
             raise OpenAIProtocolError("ignore_eos is incompatible with structured output",
                                       param="ignore_eos", code="unsupported_parameter")
@@ -438,7 +441,6 @@ class ChatService:
                     param="response_format" if request.response_schema is not None else "tools",
                     code="unsupported_parameter",
                 )
-        tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)
         translation = type(tokenizer).__name__ == "Plamo3Tokenizer"
         if request.template_kwargs and not translation:
             raise OpenAIProtocolError(
@@ -451,7 +453,7 @@ class ChatService:
                 code="unsupported_parameter")
 
         template_kwargs = request.template_kwargs
-        if getattr(tokenizer, "_shelf_mistral5", False):
+        if mistral5:
             if (request.response_schema is not None or grammar_tools or request.post_thinking is not None
                     or request.presence_penalty or request.reasoning_budget_tokens):
                 raise OpenAIProtocolError(
@@ -504,11 +506,12 @@ class ChatService:
 
         tool_prefix = ""
         if request.tool_choice in ("required", "named") and not strict_tools:
-            tool_prefix = "<tool_call>\n<function="
+            tool_prefix = "[TOOL_CALLS]" if mistral5 else "<tool_call>\n<function="
             if not choose_tool_name:
                 name = request.forced_tool_name or tools[0]["function"]["name"]
-                tool_prefix += name + ">\n"
-            prefix = ("</think>\n\n" if request.enable_thinking else "") + tool_prefix
+                tool_prefix += name + ("[ARGS]" if mistral5 else ">\n")
+            close = "[/THINK]" if mistral5 else "</think>\n\n"
+            prefix = (close if request.enable_thinking else "") + tool_prefix
             prompt_ids += list(tokenizer.encode(prefix, add_special_tokens=False))
 
         expanded_prompt_len = len(prompt_ids)
@@ -712,6 +715,18 @@ class ChatService:
         generated_ids = [int(x) for x in done.get("generated_ids", [])]
         log_tokens(generated_ids)
 
+        if self._tekken is not None:
+            parser = self._tekken_parser(prepared, request)
+            parser.feed_ids(generated_ids)
+            message, _ = parser.finalize()
+            return AssistantResult(
+                content=message["content"], tool_calls=message["tool_calls"],
+                finish_reason=map_finish_reason(
+                    str(done.get("finish_reason", "")), has_tool_calls=bool(message["tool_calls"])),
+                prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(generated_ids),
+                cached_tokens=_cached_tokens(done), reasoning_content=message["reasoning_content"],
+                reasoning_tokens=parser.reasoning_tokens)
+
         split = codec.split_generation(
             self._processor, generated_ids,
             thinking=prepared.enable_thinking)
@@ -812,7 +827,8 @@ class ChatService:
                            request: ChatRequest) -> AsyncIterator[Any]:
         tracker = {"tokens": 0, "reasoning_tokens": 0}
         strict = bool(prepared.tools and any(t["function"].get("strict") for t in prepared.tools))
-        inner = (self._stream_strict_tools(prepared, request, tracker) if strict
+        inner = (self._stream_tools(prepared, request, tracker) if self._tekken is not None
+                 else self._stream_strict_tools(prepared, request, tracker) if strict
                  else self._stream_forced_tools(prepared, request, tracker) if prepared.tool_prefix
                  else self._stream_tools(prepared, request, tracker) if prepared.tools
                  else self._stream_text(prepared, request, tracker))
@@ -1051,11 +1067,18 @@ class ChatService:
             cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
             reasoning_tokens=split.reasoning_tokens)
 
+    def _tekken_parser(self, prepared: PreparedChat, request: ChatRequest):
+        return self._tekken.get_response_parser(
+            prefix=prepared.tool_prefix, thinking=prepared.enable_thinking,
+            parse_tools=bool(prepared.tools), ignore_eos=request.ignore_eos)
+
     async def _stream_tools(self, prepared: PreparedChat,
                             request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
-        regions = codec.new_region_parser(
-            self._processor, thinking=prepared.enable_thinking)
-        parser = codec.new_response_parser(self._processor)
+        if self._tekken is not None:
+            parser = self._tekken_parser(prepared, request)
+        else:
+            regions = codec.new_region_parser(self._processor, thinking=prepared.enable_thinking)
+            parser = codec.new_response_parser(self._processor)
         state: dict[str, Any] = {"content_parts": [], "calls": 0, "answer_parts": []}
         generated: list[int] = []
         done: dict | None = None
@@ -1067,6 +1090,12 @@ class ChatService:
                     batch = event["token_ids"] if "token_ids" in event else (int(event["token_id"]),)
                     generated.extend(batch)
                     tracker["tokens"] = len(generated)
+                    if self._tekken is not None:
+                        events = parser.feed_ids(batch)
+                        tracker["reasoning_tokens"] = parser.reasoning_tokens
+                        for item in self._feed_parser(parser, "", state, events):
+                            yield item
+                        continue
                     for delta in regions.feed(batch):
                         tracker["reasoning_tokens"] = regions.reasoning_tokens
                         for item in self._consume_region(delta, parser, state):
@@ -1076,6 +1105,22 @@ class ChatService:
                     final_ids = [int(x) for x in done.get("generated_ids", generated)]
                     log_tokens(final_ids)
                     tracker["tokens"] = len(final_ids)
+                    if self._tekken is not None:
+                        if final_ids[:len(generated)] != generated:
+                            raise ChatServiceError("compute token stream diverged from done.generated_ids",
+                                                   code="compute_error")
+                        events = parser.feed_ids(final_ids[len(generated):])
+                        message, final_events = parser.finalize()
+                        reasoning_tokens = tracker["reasoning_tokens"] = parser.reasoning_tokens
+                        self._validate_forced_calls(request, message["tool_calls"], done.get("finish_reason"))
+                        if not prepared.tool_prefix:
+                            for item in self._feed_parser(parser, "", state, events + final_events):
+                                yield item
+                        else:
+                            message["content"] = ""
+                        for item in self._finalize_tool_calls(message, state):
+                            yield item
+                        break
                     reasoning_tokens, tail = self._region_tail(regions, generated, final_ids)
                     tracker["reasoning_tokens"] = reasoning_tokens
                     for delta in tail:
@@ -1159,7 +1204,9 @@ class ChatService:
             events = parser.feed(text) if text else []
         for event in events:
             kind = event.get("type")
-            if kind == "region_chunk" and event.get("field") == "content" \
+            if kind == "region_chunk" and event.get("field") == "reasoning_content":
+                yield ReasoningDelta(event["text"])
+            elif kind == "region_chunk" and event.get("field") == "content" \
                     and not event.get("dirty"):
                 chunk = event.get("text", "")
                 if not chunk:

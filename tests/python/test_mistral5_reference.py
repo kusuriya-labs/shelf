@@ -245,3 +245,39 @@ def test_tekken_rejects_invalid_json_and_ranks(tmp_path):
         data[section][0][field] = value
         with pytest.raises(ValueError):
             tekken.TekkenV15Tokenizer(data)
+
+
+def test_tekken_response_parser_boundaries():
+    tok = tekken.TekkenV15Tokenizer(_load_fixture_module().build_synthetic_tekken_json())
+    assert codec.tool_calling_available(tok) and codec.streaming_tool_calling_available(tok)
+    args = {"source": '[TOOL_CALLS]foo[ARGS]{} "[THINK]" </s> 🍵', "nested": [{"x": 3}]}
+    text = ('[THINK]例[TOOL_CALLS][/THINK]答[TOOL_CALLS]write_file[ARGS]'
+            + json.dumps(args, ensure_ascii=False) + '[TOOL_CALLS]read[ARGS]{}')
+    for source in (text + "</s>", tok.encode(text) + [tok.eos_token_id]):
+        for cut in range(len(source) + 1):
+            parser = codec.new_response_parser(tok)
+            feed = parser.feed if isinstance(source, str) else parser.feed_ids
+            events = feed(source[:cut]) + feed(source[cut:])
+            message, tail = parser.finalize()
+            assert not tail
+            assert message["reasoning_content"] == "例[TOOL_CALLS]"
+            assert message["content"] == "答"
+            assert "".join(e["text"] for e in events) == "例[TOOL_CALLS]答"
+            assert [c["function"] for c in message["tool_calls"]] == [
+                {"name": "write_file", "arguments": args}, {"name": "read", "arguments": {}}]
+
+
+def test_tekken_requires_real_delimiters_and_valid_arguments():
+    tok = tekken.TekkenV15Tokenizer(_load_fixture_module().build_synthetic_tekken_json())
+    header = "[TOOL_CALLS]read[ARGS]"
+    for ids in (tok._encode_plain(header + "{}"),
+                [9] + tok._encode_plain("read[ARGS]{}"),
+                tok.encode(header + "{}") + tok._encode_plain(header + "{}")):
+        result = tok.parse_response(ids)
+        assert not result["tool_calls"] and result["content"] == tok.decode(ids)
+    for suffix in ("", "[", "[]", "null", "{}tail", '{"x":NaN}', '{"x":1e999}',
+                   '{"x":"\\ud800"}', '{"x":' + "[" * 2000):
+        result = tok.parse_response(tok.encode(header + suffix))
+        assert not result["tool_calls"] and result["content"] == header + suffix
+    assert tok.parse_response(tok.encode("前") + [2] + tok.encode("後"))["content"] == "前"
+    assert tok.parse_response("末尾[TOOL")["content"] == "末尾[TOOL"

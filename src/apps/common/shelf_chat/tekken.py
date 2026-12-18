@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from codecs import getincrementaldecoder
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -292,6 +293,19 @@ class TekkenV15Tokenizer:
                     buf.extend(self.rank_to_bytes[rank])
         return buf.decode("utf-8", errors="replace")
 
+    def get_response_parser(self, response_template=None, prefix: str = "", *,
+                            thinking: bool = False, parse_tools: bool = True,
+                            ignore_eos: bool = False):
+        return _Mistral5ResponseParser(self, prefix, thinking, parse_tools, ignore_eos)
+
+    def parse_response(self, response, response_template=None, prefix: str = "", **kwargs):
+        parser = self.get_response_parser(response_template, prefix, **kwargs)
+        if isinstance(response, str):
+            parser.feed(response)
+        else:
+            parser.feed_ids(response)
+        return parser.finalize()[0]
+
     def _encode_settings(self, reasoning_effort: Optional[str]) -> list[int]:
         if reasoning_effort is None or reasoning_effort == "off":
             return []
@@ -409,30 +423,136 @@ class TekkenV15Tokenizer:
         return self.decode(tokens, skip_special_tokens=False)
 
 
-def parse_mistral5_tool_calls(answer_text: str) -> tuple[list[dict[str, Any]], str]:
-    marker = "[TOOL_CALLS]"
-    if marker not in answer_text:
-        return [], answer_text
-    idx = answer_text.find(marker)
-    content = answer_text[:idx].strip()
-    rest = answer_text[idx:]
-    tool_calls: list[dict[str, Any]] = []
-    for chunk in rest.split(marker):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
-        if "[ARGS]" not in chunk:
-            continue
-        name, raw_args = chunk.split("[ARGS]", 1)
-        name = name.strip()
-        raw_args = raw_args.strip()
-        if not name:
-            continue
+_TOOL_HEADER = re.compile(r"\[TOOL_CALLS\]\s*([^\s\[\]]+)\s*(\[ARGS\])\s*")
+_TEXT_MARKERS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>")
+_TEXT_MARKER_RE = re.compile("|".join(map(re.escape, _TEXT_MARKERS)))
+_TEXT_PREFIXES = {tag[:n] for tag in _TEXT_MARKERS for n in range(1, len(tag))}
+
+
+def _parse_tool_section(text: str, special_offsets: Optional[set[int]]) -> list[dict[str, Any]]:
+    decoder = json.JSONDecoder(parse_constant=_invalid_constant)
+    calls = []
+    pos = 0
+    while pos < len(text):
+        header = _TOOL_HEADER.match(text, pos)
+        if header is None or (special_offsets is not None and
+                              (pos not in special_offsets or header.start(2) not in special_offsets)):
+            return []
         try:
-            args_obj = json.loads(raw_args) if raw_args else {}
-        except ValueError:
-            return [], answer_text
-        if not isinstance(args_obj, dict):
-            return [], answer_text
-        tool_calls.append({"type": "function", "function": {"name": name, "arguments": args_obj}})
-    return tool_calls, content
+            args, pos = decoder.raw_decode(text, header.end())
+            if not isinstance(args, dict):
+                return []
+            json.dumps(args, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, RecursionError):
+            return []
+        calls.append({"type": "function", "function": {"name": header[1], "arguments": args}})
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return calls
+
+
+class _Mistral5ResponseParser:
+    def __init__(self, tokenizer: TekkenV15Tokenizer, prefix: str, thinking: bool,
+                 parse_tools: bool, ignore_eos: bool):
+        self._tok = tokenizer
+        self._thinking = thinking
+        self._parse_tools = parse_tools
+        self._ignore_eos = ignore_eos
+        self._ended = False
+        self._decoder = getincrementaldecoder("utf-8")("replace")
+        self._pending = ""
+        self._text_eos_offset = None
+        self._parts = {"content": [], "reasoning_content": []}
+        self._tools: list[str] = []
+        self._tool_size = 0
+        self._special_offsets: set[int] = set()
+        self.reasoning_tokens = 0
+        if prefix:
+            self.feed_ids(tokenizer.encode(prefix))
+
+    def _consume(self, text: str, marker: bool, events: list) -> None:
+        if not text or self._ended:
+            return
+        if marker and text == "</s>":
+            self._ended = not self._ignore_eos
+            return
+        if self._tools or (marker and text == "[TOOL_CALLS]" and self._parse_tools
+                           and not self._thinking):
+            if marker:
+                self._special_offsets.add(self._tool_size)
+            self._tools.append(text)
+            self._tool_size += len(text)
+            return
+        if marker and text in ("[THINK]", "[/THINK]"):
+            self._thinking = text == "[THINK]"
+            return
+        field = "reasoning_content" if self._thinking else "content"
+        self._parts[field].append(text)
+        events.append({"type": "region_chunk", "field": field, "text": text})
+
+    def feed_ids(self, token_ids: Sequence[int]) -> list[dict[str, Any]]:
+        events = []
+        tok = self._tok
+        raw = bytearray()
+        for token in token_ids:
+            if self._ended:
+                break
+            token = int(token)
+            if token in (tok.think_open_id, tok.think_close_id, tok.tool_calls_id,
+                         tok.args_id, tok.eos_token_id):
+                self._consume(self._decoder.decode(raw, final=True), False, events)
+                raw.clear()
+                self._decoder.reset()
+                self._consume(tok.special_id_to_str[token], True, events)
+            else:
+                raw.extend(tok.token_bytes(token))
+            if self._thinking and not self._ended and token != tok.think_open_id:
+                self.reasoning_tokens += 1
+        self._consume(self._decoder.decode(raw), False, events)
+        return events
+
+    def feed(self, text: str) -> list[dict[str, Any]]:
+        events = []
+        text = self._pending + text
+        pos = 0
+        for match in _TEXT_MARKER_RE.finditer(text):
+            self._consume(text[pos:match.start()], False, events)
+            if self._tools and match[0] == "</s>":
+                self._text_eos_offset = self._tool_size
+                self._consume(match[0], False, events)
+            else:
+                self._consume(match[0], True, events)
+            pos = match.end()
+        tail = text[pos:]
+        start = max(tail.rfind("["), tail.rfind("<"))
+        if start >= 0 and tail[start:] in _TEXT_PREFIXES:
+            tail, self._pending = tail[:start], tail[start:]
+        else:
+            self._pending = ""
+        self._consume(tail, False, events)
+        return events
+
+    def finalize(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        events = []
+        self._consume(self._decoder.decode(b"", final=True) + self._pending, False, events)
+        raw = "".join(self._tools)
+        if self._text_eos_offset is not None and raw[self._text_eos_offset:].strip() == "</s>":
+            raw = raw[:self._text_eos_offset]
+        calls = _parse_tool_section(raw, self._special_offsets)
+        if raw and not calls:
+            self._parts["content"].append(raw)
+            events.append({"type": "region_chunk", "field": "content", "text": raw})
+        return {
+            "role": "assistant",
+            "content": "".join(self._parts["content"]),
+            "reasoning_content": "".join(self._parts["reasoning_content"]),
+            "tool_calls": calls,
+        }, events
+
+
+def parse_mistral5_tool_calls(answer_text: str) -> tuple[list[dict[str, Any]], str]:
+    pos = answer_text.find("[TOOL_CALLS]")
+    if pos < 0:
+        return [], answer_text
+    calls = _parse_tool_section(answer_text[pos:], None)
+    return (calls, answer_text[:pos].strip()) if calls else ([], answer_text)

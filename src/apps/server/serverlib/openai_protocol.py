@@ -1048,7 +1048,7 @@ def encode_chat_completion(request: ChatRequest, result,
                            created: int | None = None) -> dict:
     message: dict[str, Any] = {"role": "assistant"}
     if result.tool_calls:
-        message["content"] = (result.content if request.stop and result.finish_reason == "stop" else None)
+        message["content"] = result.content or None
         message["tool_calls"] = wire_tool_calls(result.tool_calls)
     else:
         message["content"] = result.content

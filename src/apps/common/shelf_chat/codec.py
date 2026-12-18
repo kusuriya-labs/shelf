@@ -577,7 +577,7 @@ def strip_tool_markup(text: str) -> str:
     return "".join(out).strip()
 
 
-def _parse_response(processor, text: str) -> dict[str, Any]:
+def _parse_response(processor, text: str | list[int]) -> dict[str, Any]:
     return processor.parse_response(text, TOOL_RESPONSE_TEMPLATE, prefix="")
 
 
@@ -607,10 +607,9 @@ def new_response_parser(processor):
 
 
 def probe_tool_calling(processor) -> dict[str, Any]:
-    """Probe the installed Transformers for Qwen3.5 tool support.
+    """使用するモデルのツール呼び出しとストリーミング対応を調べる。
 
-    Returns a capability dict. Never raises; callers decide how to report a
-    missing capability.
+    非対応の機能と理由は戻り値で通知する。
     """
     capability = {
         "chat_template_tools": False,
@@ -647,6 +646,11 @@ def probe_tool_calling(processor) -> dict[str, Any]:
         "<tool_call>\n<function=probe>\n<parameter=x>\n1\n</parameter>\n"
         "</function>\n</tool_call>")
 
+    tokenizer = _tokenizer(processor)
+    if getattr(tokenizer, "_shelf_mistral5", False):
+        probe_text = tokenizer.encode('[TOOL_CALLS]probe[ARGS]{"x":"1"}')
+        processor = tokenizer
+
     try:
         parsed = _parse_response(processor, probe_text)
         capability["response_parser"] = bool(parsed.get("tool_calls"))
@@ -655,7 +659,8 @@ def probe_tool_calling(processor) -> dict[str, Any]:
 
     try:
         parser = new_response_parser(processor)
-        events = parser.feed(probe_text)
+        events = (parser.feed(probe_text) if isinstance(probe_text, str)
+                  else parser.feed_ids(probe_text))
         message, final_events = parser.finalize()
         events = list(events) + list(final_events)
         names = []

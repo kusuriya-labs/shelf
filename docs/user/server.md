@@ -720,16 +720,19 @@ assistant 応答を生成する。
 非 strict の `required` と関数名指定では思考を閉じ、tool call の開始部分を prompt に補って生成する。
 その開始部分は prompt token に含み、生成上限には含まない。強制指定では生成完了まで stream 出力を保留する。
 非 strict の関数名指定と候補が 1 件の `required` では、関数名までを prompt に含める。
-`required` の候補名は重複のない `[A-Za-z0-9_-]{1,64}` に限る。候補が複数の場合は XGrammar で列挙した名前からモデルが選ぶため、XGrammar が必要で、`ignore_eos=true` は指定できない。
+`required` の候補名は重複のない `[A-Za-z0-9_-]{1,64}` に限る。Qwen で候補が複数の場合は XGrammar で列挙した名前からモデルが選ぶため、XGrammar が必要で、`ignore_eos=true` は指定できない。
 非 strict の引数の構文と意味はモデルの生成次第で、schema に対する保証はない。生成上限に到達して未完了の
 markup は tool call に変換せず、`length` を返す。tools 未指定や存在しない関数名は 400 とする。
 Chat での関数名指定は `{"type":"function","function":{"name":"get_weather"}}`、
 Responses では `{"type":"function","name":"get_weather"}` とする。正常に完了した tool call の
 `finish_reason` は `tool_calls`、出力上限に達した場合は tool call の有無にかかわらず `length` である。
 
-非 strict の tool calling は best-effort である。生成された tool call は Transformers の Qwen response
-parser で解析し、schema の enforce や生成後の修復は行わない。parser が tool-call-like な
-出力を解析できない場合は parse failure として扱い、生の markup を content として捏造しない。
+Mistral 5 は非 strict のツール呼び出しに対応する。複数候補の `required` では生成後に関数名を候補と照合するため、XGrammar は不要。
+思考中や本文、引数に含まれる文字列 `[TOOL_CALLS]` はそのまま保持する。自動選択で引数が不正または未完了の場合は、
+呼び出しに変換せず本文として返す。強制指定で有効な呼び出しが得られず、生成上限にも達していない場合は `tool_parse_failure` を返す。
+
+Qwen の非 strict のツール呼び出しは Transformers の応答パーサーで解析する。生成後に引数を修復せず、
+ツール呼び出しの形式を解析できない場合はエラーとして扱う。
 
 streaming 中の tool call にも対応する。OpenAI 形式の `delta.tool_calls` として返り、
 model 固有の `<tool_call>` 等の markup は client へ漏れない。
