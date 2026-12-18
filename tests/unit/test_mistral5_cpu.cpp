@@ -2989,7 +2989,8 @@ int main(int argc, char** argv) {
                             off += n;
                             ++chunks;
                         }
-                        ctx.check(covered == t_rows && chunks == (t_rows + 511u) / 512u,
+                        ctx.check(covered == t_rows &&
+                                  chunks == (t_rows + kDefaultMistral5MaxBatchRows - 1u) / kDefaultMistral5MaxBatchRows,
                                   "A646 chunk split exact coverage at T=" + std::to_string(t_rows));
                     }
                     ctx.check(moe_max_group_capacity(512u, 10u, 512u) == 800u,
