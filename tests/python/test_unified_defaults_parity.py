@@ -84,7 +84,8 @@ def test_server_and_compute_zero_drift_cli_forwarding(tmp_path: Path):
     assert plamo_argv[plamo_argv.index("--kv-cache-dtype") + 1] == "auto"
 
 
-def test_capabilities_pong_and_replica_router_propagation():
+@pytest.mark.parametrize("kv_dtype", ["rotg4:k4v4", "rotg4:k4v4:s16"])
+def test_capabilities_pong_and_replica_router_propagation(kv_dtype):
     pong = {
         "event": "pong",
         "protocol_version": 1,
@@ -96,7 +97,7 @@ def test_capabilities_pong_and_replica_router_propagation():
             "prefix_cache_host_bytes": 1024,
             "max_seq_len": 131072,
             "max_seq_len_auto": True,
-            "kv_cache_dtype": "rotg4:k4v4",
+            "kv_cache_dtype": kv_dtype,
             "mtp_kv_cache_dtype": "fp8",
             "kv_cache_dtype_auto": True,
             "kv_tier": True,
@@ -111,7 +112,7 @@ def test_capabilities_pong_and_replica_router_propagation():
         },
     }
     caps = ComputeCapabilities.from_pong(pong)
-    assert caps.kv_cache_dtype == "rotg4:k4v4"
+    assert caps.kv_cache_dtype == kv_dtype
     assert caps.kv_cache_dtype_auto is True
     assert caps.mtp_kv_cache_dtype == "fp8"
     assert caps.kv_tier is True
@@ -142,7 +143,7 @@ def test_capabilities_pong_and_replica_router_propagation():
 
     router = ReplicaRouter([StubReplica(caps), StubReplica(caps)], devices=["0", "1"])
     asyncio.run(router.start())
-    assert router.capabilities.kv_cache_dtype == "rotg4:k4v4"
+    assert router.capabilities.kv_cache_dtype == kv_dtype
     assert router.capabilities.mtp_kv_cache_dtype == "fp8"
     assert router.capabilities.mtp_enabled is True
     assert router.capabilities.mtp_drafts == 2

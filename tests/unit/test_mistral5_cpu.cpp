@@ -1119,7 +1119,9 @@ int main(int argc, char** argv) {
             auto plan = plan_tp_sharding(c, tp, 0u);
             if (!plan.ok()) return;
             const std::uint32_t batch = ResidencyOptions{}.max_batch_rows;
-            const auto br = estimate_rank_vram_breakdown(c, plan.value(), seq, batch, !fp8_kv, dcp, conc, include_mtp);
+            const auto br = estimate_rank_vram_breakdown(
+                c, plan.value(), seq, batch, false, dcp, conc, include_mtp, kDcpPageSize, Mxfp8Mode::Auto,
+                KvCacheSpec{fp8_kv ? KvCachePolicy::Fp8 : KvCachePolicy::Bf16});
             constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
             std::printf(
                 "%-34s TP=%u dcp=%u mtp=%u c=%-2u seq=%-7u | w=%.2f (mtp_w=%.2f) kv+dsa=%.2f (%.3f KiB/t) gdp=%.2f+ring=%.2f ws=%.2f total=%.2f GiB (free32=%.2f)\n",
@@ -1269,7 +1271,9 @@ int main(int argc, char** argv) {
 
                 const std::size_t exl3_tp2_4k = estimate_rank_vram_bytes(exl3_325, tp2.value(), 4096u, 64u, false);
                 const std::size_t exl3_tp4_4k = estimate_rank_vram_bytes(exl3_325, tp4.value(), 4096u, 64u, false);
-                const std::size_t exl3_tp2_1m = estimate_rank_vram_bytes(exl3_325, tp2.value(), 1048576u, 1u, false);
+                const std::size_t exl3_tp2_1m = estimate_rank_vram_bytes(
+                    exl3_325, tp2.value(), 1048576u, 1u, false, DcpMode::Auto, 1u, Mxfp8Mode::Auto,
+                    KvCacheSpec{KvCachePolicy::Fp8});
                 ctx.check(exl3_tp2_4k > 20u * kGiB && exl3_tp2_4k < 23u * kGiB,
                           "95B EXL3 3.25bpw TP=2 arena ~21-22 GiB/rank");
                 ctx.check(exl3_tp4_4k > 10u * kGiB && exl3_tp4_4k < 13u * kGiB,
@@ -2147,12 +2151,14 @@ int main(int argc, char** argv) {
                 // Exact 4x per-token KV+DSA sharding:
                 // 8L FP8 main (5280 B/t -> 1.29 KiB/t/rank) + 1L MTP BF16 KV & FP8 Indexer (1156 B/t)
                 // -> (5280 + 1156) / 4 = 1609 B/tok/rank = 1.571289 KiB/tok/rank
-                const auto rep_1m = estimate_rank_vram_breakdown(
-                    exl3_325, tp4.value(), 1048576u, 64u, false, DcpMode::Off, 1u, false);
-                const auto dcp_1m = estimate_rank_vram_breakdown(
-                    exl3_325, tp4.value(), 1048576u, 64u, false, DcpMode::On, 1u, false);
-                const auto dcp_1m_mtp = estimate_rank_vram_breakdown(
-                    exl3_325, tp4.value(), 1048576u, 64u, false, DcpMode::On, 1u, true);
+                const auto fp8_vram = [&](DcpMode dcp, bool mtp) {
+                    return estimate_rank_vram_breakdown(
+                        exl3_325, tp4.value(), 1048576u, 64u, false, dcp, 1u, mtp,
+                        kDcpPageSize, Mxfp8Mode::Auto, KvCacheSpec{KvCachePolicy::Fp8});
+                };
+                const auto rep_1m = fp8_vram(DcpMode::Off, false);
+                const auto dcp_1m = fp8_vram(DcpMode::On, false);
+                const auto dcp_1m_mtp = fp8_vram(DcpMode::On, true);
 
                 ctx.check(dcp_1m.dcp_enabled && dcp_1m.dcp_world == 4u && dcp_1m.local_max_seq_len == 262144u,
                           "S3-F TP=4 DCP shards 1Mi local_max_seq_len to 262,144 (exact 4x)");
@@ -3305,11 +3311,38 @@ int main(int argc, char** argv) {
             ctx.check(tp2_r.ok(), "TP=2 plan");
             const TpShardPlan tp2 = tp2_r.value();
 
-            const auto m_auto = resolve_main_kv_format(cfg95, p_auto.value(), false);
-            const auto mtp_auto = resolve_mtp_kv_format(cfg95, p_auto.value(), false, m_auto.value());
-            ctx.check(m_auto.ok() && m_auto.value().dtype == shelf::kernel::KVCacheDType::FP8_E4M3 &&
-                          mtp_auto.ok() && mtp_auto.value().dtype == shelf::kernel::KVCacheDType::BF16,
-                      "auto keeps FP8 main + BF16 MTP");
+            const auto check_formats = [&](const Mistral5Config& cfg, KvCacheSpec spec, bool force_bf16,
+                                           const char* main_dtype, const char* mtp_dtype) {
+                const auto main = resolve_main_kv_format(cfg, spec, force_bf16);
+                ctx.check(main.ok() && format_kv_cache_dtype(main.value()) == main_dtype,
+                          std::string("主層の KV 形式は ") + main_dtype);
+                if (!main.ok()) return;
+                const auto mtp = resolve_mtp_kv_format(cfg, spec, force_bf16, main.value());
+                ctx.check(mtp.ok() && format_kv_cache_dtype(mtp.value()) == mtp_dtype,
+                          std::string("MTP の KV 形式は ") + mtp_dtype);
+            };
+            check_formats(cfg95, p_auto.value(), false, "rotg4:k4v4:s16", "fp8");
+            check_formats(cfg95, p_auto.value(), true, "bf16", "bf16");
+            check_formats(cfg95, p_fp8.value(), false, "fp8", "bf16");
+            check_formats(cfg95, p_bf16.value(), false, "bf16", "bf16");
+            check_formats(cfg95, p_r5_s0.value(), false, "rotg4:k5v4:s0", "fp8");
+            auto override_mtp = p_auto.value();
+            for (const char* dtype : {"bf16", "fp8", "rotg4:k5v4:s0"}) {
+                ctx.check(parse_mtp_kv_cache_dtype(dtype, override_mtp).ok(), "MTP の KV 形式を明示指定");
+                check_formats(cfg95, override_mtp, false, "rotg4:k4v4:s16", dtype);
+            }
+            auto fallback = cfg95;
+            fallback.dsa.fp8_kv_cache = false;
+            check_formats(fallback, {}, false, "bf16", "bf16");
+            fallback = cfg95;
+            fallback.dsa.enabled = false;
+            check_formats(fallback, {}, false, "bf16", "bf16");
+            fallback = cfg95;
+            fallback.head_dim = 128u;
+            check_formats(fallback, {}, false, "bf16", "bf16");
+            ctx.check(!resolve_main_kv_format(fallback, p_r4.value()).ok() &&
+                          !resolve_main_kv_format(fallback, p_fp8.value()).ok(),
+                      "非対応のヘッド次元では RotG4 と FP8 の明示指定を拒否する");
 
             const auto m_k4 = resolve_main_kv_format(cfg95, p_r4.value(), false);
             const auto mtp_k4_auto = resolve_mtp_kv_format(cfg95, p_r4.value(), false, m_k4.value());
@@ -3326,8 +3359,10 @@ int main(int argc, char** argv) {
                       "explicit all-9-layer rotg4:k4v4");
 
             constexpr std::uint32_t k4Mi = 4194304u;
+            const auto v_auto = estimate_rank_vram_breakdown(
+                cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true);
             const auto v_fp8 = estimate_rank_vram_breakdown(
-                cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_auto.value());
+                cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_fp8.value());
             const auto v_k4 = estimate_rank_vram_breakdown(
                 cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r4.value());
             const auto v_k5 = estimate_rank_vram_breakdown(
@@ -3336,6 +3371,9 @@ int main(int argc, char** argv) {
                 cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, all9_spec);
             ctx.check(std::fabs(v_fp8.kv_dsa_bytes_per_token_per_rank - 3218.0) < 1e-6,
                       "FP8+MTP-BF16 = 3218 B/tok/rank");
+            ctx.check(v_auto.total_bytes == v_k4.total_bytes && v_auto.kv_sink_bytes == v_k4.kv_sink_bytes &&
+                          v_auto.mtp_kv_dsa_bytes == v_k4.mtp_kv_dsa_bytes,
+                      "自動選択時の容量は主層 RotG4 と MTP FP8 の明示指定と一致する");
             ctx.check(std::fabs(v_k4.kv_dsa_bytes_per_token_per_rank - 1946.0) < 1e-6,
                       "RotG4:k4v4+MTP-FP8 = 1946 B/tok/rank");
             ctx.check(std::fabs(v_k5.kv_dsa_bytes_per_token_per_rank - 2074.0) < 1e-6,

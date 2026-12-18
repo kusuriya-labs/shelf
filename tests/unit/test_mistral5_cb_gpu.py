@@ -360,6 +360,9 @@ def test_mistral5_rotg4_and_mtp_fp8_e2e(tmp_path: Path) -> None:
         for i in range(16)
     ]
     modes = [
+        ([], "rotg4:k4v4:s16", "fp8"),
+        (["--kv-cache-dtype", "auto", "--mtp-kv-cache-dtype", "bf16"], "rotg4:k4v4:s16", "bf16"),
+        (["--kv-cache-dtype", "fp8"], "fp8", "bf16"),
         (["--kv-cache-dtype", "rotg4:k4v4"], "rotg4:k4v4:s16", "fp8"),
         (["--kv-cache-dtype", "rotg4:k5v4:s0"], "rotg4:k5v4:s0", "fp8"),
         (["--kv-cache-dtype", "rotg4:k4v4", "--mtp-kv-cache-dtype", "rotg4:k4v4"], "rotg4:k4v4:s16", "rotg4:k4v4:s16"),
@@ -385,6 +388,7 @@ def test_mistral5_rotg4_and_mtp_fp8_e2e(tmp_path: Path) -> None:
                 pong = cli.read_event()
                 assert pong["event"] == "pong"
                 assert pong["capabilities"]["kv_cache_dtype"] == exp_kv
+                assert pong["capabilities"]["kv_cache_dtype_auto"] is (not extra_args or "auto" in extra_args)
                 assert pong["capabilities"]["mtp_kv_cache_dtype"] == exp_mtp_kv
             toks_single, _ = cli.run_batch([requests[0]])
             assert len(toks_single["r0"]) == requests[0]["max_new_tokens"]

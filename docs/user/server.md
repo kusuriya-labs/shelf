@@ -8,7 +8,7 @@
     --port 8123
 ```
 
-[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば `shelf-compute` 側の既定解決により自動で使う。`--kv-cache-dtype` と `--mtp-kv-cache-dtype` で主層と MTP 層の [KV 形式](compute.md#mistral-5-のテキスト生成) を個別に指定できる。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` または `--mtp-drafts 0` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力、構造化出力、思考予算、外部の投機モデル、プレフィックスキャッシュには対応しない。
+[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば `shelf-compute` 側の既定解決により自動で使う。`--kv-cache-dtype` と `--mtp-kv-cache-dtype` で主層と MTP 層の [KV 形式](compute.md#mistral-5-のテキスト生成) を個別に指定できる。主層が既定の `rotg4:k4v4:s16` の場合、MTP は `fp8` を使う。`/v1/meta` の `kv_cache_dtype` と `mtp_kv_cache_dtype` で実際の形式を確認できる。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` または `--mtp-drafts 0` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力、構造化出力、思考予算、外部の投機モデル、プレフィックスキャッシュには対応しない。
 
 Qwen3.8-Flash-Next EXL3-INT8 の単一 GPU 配信では `--moe-cpu` を指定できる。コールドエキスパートの個数と実行用 VRAM の設定は [shelf-compute](compute.md#qwen38-flash-next--hy4-flash-の-cpu-併用) を参照。
 
@@ -91,7 +91,7 @@ Ready.
 
 最小引数起動（`--model-dir` のみ）では、C++ `shelf-compute` の単一既定解決器（Single Source of Truth）が実ユーザー向けの推奨構成を自動選択し、`shelf-server` は明示上書きのみを転送して `pong.capabilities` から確定値を反映する。
 
-- **KV キャッシュ（`--kv-cache-dtype auto`）**: `shelf-compute` が RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` で `octave`、`Mistral 5` で `fp8`（未対応設定は `bf16`）、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）で `bf16` を自動選択する。
+- **KV キャッシュ（`--kv-cache-dtype auto`）**: `shelf-compute` が RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` で `octave`、`Mistral 5` で `rotg4:k4v4:s16`（非対応の設定では `bf16`）、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）で `bf16` を自動選択する。
 - **MTP 投機デコード（既定 `auto`）**: `shelf-compute` がチェックポイント内の内蔵 MTP 重みと競合設定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独 / `--ngram-cache` / `--pipeline-parallel > 1` 等）を検査し、対応構成で自動有効化する（`--no-mtp` または `--mtp-drafts 0` で無効化、`--mtp` / `--mtp-dir` / `--mtp-drafts N > 0` で強制有効化）。
 - **GPU-MCU（既定は `SHELF_MCU=auto`）** — `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、Linux DRM で画面出力がないと確認できたときに GPU-MCU を有効にする。対象 GPU の PCI BDF と一致する DRM カードで、Writeback を除くコネクタが 1 件以上あり、すべての `enabled` が `disabled` の場合が該当する。画面出力がある場合や判定できない場合は無効にし、標準エラー出力に一度だけ案内を表示する。16 WGP の `gfx1200` では `SHELF_MCU=1` を指定しても起動しない。詳細は [env_vars.md](env_vars.md) を参照。
 - **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`、`Mistral 5` は最大 `4096`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。

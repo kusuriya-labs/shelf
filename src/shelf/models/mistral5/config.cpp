@@ -938,9 +938,8 @@ Result<ResolvedKvCacheFormat> resolve_main_kv_format(
         return out;
     }
     if (cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && cfg.head_dim == 256u) {
-        out.dtype = kernel::KVCacheDType::FP8_E4M3;
-    } else {
-        out.dtype = kernel::KVCacheDType::BF16;
+        out.dtype = kernel::KVCacheDType::ROTG4;
+        out.rotg4 = {4, 4, 16};
     }
     return out;
 }

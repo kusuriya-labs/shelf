@@ -108,10 +108,13 @@ class ServerMtpDefaultTest(unittest.TestCase):
             self.assertNotIn("--no-mtp", default_argv)
             self.assertNotIn("--mtp-drafts", default_argv)
             self.assertNotIn("--mtp-kv-cache-dtype", default_argv)
-            opts_rot = server.parse_args(["--model-dir", str(model), "--kv-cache-dtype", "rotg4:k4v4"])
-            opts_rot.compute = "shelf-compute"
-            argv_rot = server.build_compute_argv(opts_rot)
-            self.assertEqual(argv_rot[argv_rot.index("--kv-cache-dtype") + 1], "rotg4:k4v4")
+            for dtype in ("auto", "bf16", "fp8", "rotg4:k4v4", "rotg4:k5v4"):
+                with self.subTest(kv=dtype):
+                    opts = server.parse_args(["--model-dir", str(model), "--kv-cache-dtype", dtype])
+                    opts.compute = "shelf-compute"
+                    argv = server.build_compute_argv(opts)
+                    self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], dtype)
+                    self.assertNotIn("--mtp-kv-cache-dtype", argv)
             for dtype in ("bf16", "fp8", "rotg4", "rotg4:k5v4:s0", "rotg4:k4v4:s16"):
                 with self.subTest(mtp_kv=dtype):
                     explicit = server.parse_args(["--model-dir", str(model), "--kv-cache-dtype", "rotg4:k5v4",
@@ -177,11 +180,27 @@ class ServerMtpDefaultTest(unittest.TestCase):
         self.assertEqual(server.resolve_default_max_seq_len_target(yarn, 123), (123, False))
 
     def test_serve_reads_resolved_capabilities_from_pong(self):
+        self._check_serve_capabilities(mistral5=False)
+
+    def test_mistral5_serve_reads_kv_formats_from_pong(self):
+        self._check_serve_capabilities(mistral5=True)
+
+    def _check_serve_capabilities(self, *, mistral5):
+        from serverlib.compute_client import ComputeCapabilities
+
         captured = {}
 
         class FakeCompute:
             def __init__(self, *args, **kwargs):
-                self.capabilities = server.AsyncComputeClient.__init__ and SimpleNamespace(
+                if mistral5:
+                    self.capabilities = ComputeCapabilities.from_pong({"capabilities": {
+                        "max_seq_len": 4096, "max_seq_len_auto": True,
+                        "kv_cache_dtype": "rotg4:k4v4:s16", "kv_cache_dtype_auto": True,
+                        "mtp_kv_cache_dtype": "fp8", "mtp_enabled": True, "mtp_auto": True,
+                        "mtp_drafts": 3, "spec_mode": "mtp", "spec_drafts": 3,
+                    }})
+                    return
+                self.capabilities = SimpleNamespace(
                     prefix_cache=True,
                     max_seq_len=65536,
                     max_seq_len_auto=True,
@@ -260,7 +279,10 @@ class ServerMtpDefaultTest(unittest.TestCase):
                     },
                 },
             )
-            opts = server.parse_args(["--model-dir", str(q4)])
+            model = self._write_cfg(root, "m5", {
+                "model_type": "mistral5", "mtp": {"n_layers": 1, "depth": 3},
+            }) if mistral5 else q4
+            opts = server.parse_args(["--model-dir", str(model)])
             opts.compute = "unused"
             fake_proc = SimpleNamespace(model_max_length=0)
             log = io.StringIO()
@@ -287,6 +309,13 @@ class ServerMtpDefaultTest(unittest.TestCase):
                         asyncio.run(server._serve(opts))
                     except Ready:
                         pass
+            if mistral5:
+                meta = captured["server_meta"]
+                self.assertEqual(meta["kv_cache_dtype"], "rotg4:k4v4:s16")
+                self.assertEqual(meta["kv_cache_dtype_mode"], "auto")
+                self.assertEqual(meta["mtp_kv_cache_dtype"], "fp8")
+                self.assertIn("KV dtype:           rotg4:k4v4:s16 (auto)", log.getvalue())
+                return
             self.assertEqual(opts.max_seq_len, 65536)
             self.assertEqual(captured["service_max_seq_len"], 65536)
             self.assertEqual(fake_proc.model_max_length, 65536)
