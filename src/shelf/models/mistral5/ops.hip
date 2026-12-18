@@ -8,6 +8,7 @@
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/kernels/optimized/linear/mxfp8.h>
+#include <shelf/kernels/optimized/sampling_rng.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <algorithm>
@@ -598,6 +599,170 @@ __global__ void __launch_bounds__(256) mistral5_argmax_f32_kernel(
             const float ov = __shfl_xor(best_v, off, 32);
             const std::int32_t oi = __shfl_xor(best_i, off, 32);
             if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_vals[row] = best_v;
+            out_ids[row] = best_i;
+        }
+    }
+}
+
+__device__ __forceinline__ bool gumbel_cand_better(
+    float av, std::int32_t ai, float bv, std::int32_t bi) {
+    if (ai < 0) return false;
+    if (bi < 0) return true;
+    return av > bv || (av == bv && ai < bi);
+}
+
+__global__ void __launch_bounds__(256) mistral5_row_max_validate_f32_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ out_max,
+    std::int32_t* __restrict__ out_status,
+    std::uint32_t local_vocab) {
+    __shared__ float s_max[8];
+    __shared__ std::int32_t s_fin[8];
+    __shared__ std::int32_t s_bad[8];
+
+    const std::uint32_t row = blockIdx.x;
+    const float* row_ptr = logits + static_cast<std::size_t>(row) * local_vocab;
+
+    float max_v = -3.402823466e+38f;
+    std::int32_t has_fin = 0;
+    std::int32_t has_bad = 0;
+    for (std::uint32_t i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+        const float v = row_ptr[i];
+        if (isnan(v) || (isinf(v) && v > 0.0f)) {
+            has_bad = 1;
+        } else if (isfinite(v)) {
+            if (!has_fin || v > max_v) {
+                max_v = v;
+                has_fin = 1;
+            }
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(max_v, off, 32);
+        const std::int32_t ofin = __shfl_xor(has_fin, off, 32);
+        const std::int32_t obad = __shfl_xor(has_bad, off, 32);
+        has_bad |= obad;
+        if (ofin && (!has_fin || ov > max_v)) {
+            max_v = ov;
+            has_fin = 1;
+        }
+    }
+    const std::uint32_t wid = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    if (lane == 0u) {
+        s_max[wid] = max_v;
+        s_fin[wid] = has_fin;
+        s_bad[wid] = has_bad;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        max_v = (lane < 8u) ? s_max[lane] : -3.402823466e+38f;
+        has_fin = (lane < 8u) ? s_fin[lane] : 0;
+        has_bad = (lane < 8u) ? s_bad[lane] : 0;
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(max_v, off, 32);
+            const std::int32_t ofin = __shfl_xor(has_fin, off, 32);
+            const std::int32_t obad = __shfl_xor(has_bad, off, 32);
+            has_bad |= obad;
+            if (ofin && (!has_fin || ov > max_v)) {
+                max_v = ov;
+                has_fin = 1;
+            }
+        }
+        if (lane == 0u) {
+            out_max[row] = max_v;
+            out_status[row] = has_bad ? -1 : (has_fin ? 1 : 0);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_gumbel_coupled_sample_f32_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ out_vals,
+    std::int32_t* __restrict__ out_ids,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset,
+    GumbelCoupledBatchParams params) {
+    __shared__ float s_val[8];
+    __shared__ std::int32_t s_id[8];
+
+    const std::uint32_t row = blockIdx.x;
+    const float* row_ptr = logits + static_cast<std::size_t>(row) * local_vocab;
+
+    const float lmax = params.lmax[row];
+    const float temp = params.temperature[row];
+    const float min_p = params.min_p[row];
+    const std::uint64_t seed = params.seed[row];
+    const std::uint64_t sidx = params.sample_index[row];
+
+    float best_v = -3.402823466e+38f;
+    std::int32_t best_i = -1;
+
+    if (temp <= 0.0f) {
+        for (std::uint32_t i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+            const float v = row_ptr[i];
+            if (!isfinite(v)) continue;
+            const std::int32_t gi = static_cast<std::int32_t>(vocab_offset + i);
+            if (gumbel_cand_better(v, gi, best_v, best_i)) {
+                best_v = v;
+                best_i = gi;
+            }
+        }
+    } else {
+        const bool min_p_active = min_p > 0.0f;
+        const double inv_temp = 1.0 / static_cast<double>(temp);
+        const double log_min_p_floor =
+            min_p_active ? (::log(static_cast<double>(min_p)) - 1e-3) : -1e300;
+        for (std::uint32_t i = threadIdx.x; i < local_vocab; i += blockDim.x) {
+            const float v = row_ptr[i];
+            if (!isfinite(v)) continue;
+            if (min_p_active) {
+                const double scaled_d = static_cast<double>(v - lmax) * inv_temp;
+                if (scaled_d < log_min_p_floor) continue;
+                const double w = ::exp(scaled_d);
+                if (v != lmax && static_cast<float>(w) < min_p) continue;
+            }
+            const std::uint32_t g_u = vocab_offset + i;
+            const std::int32_t gi = static_cast<std::int32_t>(g_u);
+            const float u = ::shelf::kernel::sampling_uniform(
+                seed, sidx, 0u, static_cast<std::uint64_t>(g_u));
+            const float score = ((v - lmax) / temp) + ::shelf::kernel::sampling_gumbel(u);
+            if (gumbel_cand_better(score, gi, best_v, best_i)) {
+                best_v = score;
+                best_i = gi;
+            }
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best_v, off, 32);
+        const std::int32_t oi = __shfl_xor(best_i, off, 32);
+        if (gumbel_cand_better(ov, oi, best_v, best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    const std::uint32_t wid = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    if (lane == 0u) {
+        s_val[wid] = best_v;
+        s_id[wid] = best_i;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        best_v = (lane < 8u) ? s_val[lane] : -3.402823466e+38f;
+        best_i = (lane < 8u) ? s_id[lane] : -1;
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const std::int32_t oi = __shfl_xor(best_i, off, 32);
+            if (gumbel_cand_better(ov, oi, best_v, best_i)) {
                 best_v = ov;
                 best_i = oi;
             }
@@ -1881,6 +2046,37 @@ hipError_t launch_argmax_f32(
     hipLaunchKernelGGL(
         mistral5_argmax_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
         logits, out_vals, out_ids, local_vocab, vocab_offset);
+    return hipGetLastError();
+}
+
+hipError_t launch_row_max_validate_f32(
+    const float* logits,
+    float* out_max,
+    std::int32_t* out_status,
+    std::uint32_t rows,
+    std::uint32_t local_vocab,
+    hipStream_t stream) {
+    if (rows == 0u || local_vocab == 0u) return hipSuccess;
+    hipLaunchKernelGGL(
+        mistral5_row_max_validate_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
+        logits, out_max, out_status, local_vocab);
+    return hipGetLastError();
+}
+
+hipError_t launch_gumbel_coupled_sample_f32(
+    const float* logits,
+    float* out_vals,
+    std::int32_t* out_ids,
+    std::uint32_t rows,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset,
+    const GumbelCoupledBatchParams& params,
+    hipStream_t stream) {
+    if (rows == 0u || local_vocab == 0u) return hipSuccess;
+    if (rows > kMistral5GpuGumbelMaxRows) return hipErrorInvalidValue;
+    hipLaunchKernelGGL(
+        mistral5_gumbel_coupled_sample_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
+        logits, out_vals, out_ids, local_vocab, vocab_offset, params);
     return hipGetLastError();
 }
 

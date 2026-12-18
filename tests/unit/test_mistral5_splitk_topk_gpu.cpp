@@ -2,6 +2,7 @@
 #include <shelf/models/mistral5/dsa.h>
 #include <shelf/models/mistral5/graph.h>
 #include <shelf/models/mistral5/ops.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 #include <shelf/models/mistral5/residency.h>
 #include <shelf/models/mistral5/tp_team.h>
 
@@ -825,6 +826,158 @@ int test_and_bench_dcp_packed_merge(TestCtx& ctx, hipStream_t stream, bool run_b
     return 0;
 }
 
+int test_gpu_gumbel_coupled_sampling(TestCtx& ctx, hipStream_t stream) {
+    // Verify GPU-side 2-rank TP coupled Gumbel-Max sampler matches sample_gumbel_coupled_host
+    // on full 262,144 Mistral 5 vocab across min_p, pure temperature, greedy, tied max, and NaN/+Inf.
+    constexpr std::uint32_t kVocab = 262144u;
+    constexpr std::uint32_t kLocalVocab = kVocab / 2u;
+    constexpr std::uint32_t kRows = 6u;
+
+    std::vector<float> h_logits(static_cast<std::size_t>(kRows) * kVocab, -14.0f);
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        float* row = h_logits.data() + static_cast<std::size_t>(r) * kVocab;
+        for (std::uint32_t v = 0u; v < kVocab; ++v) {
+            if ((v & 4095u) == 11u) {
+                row[v] = -std::numeric_limits<float>::infinity();
+            } else {
+                const std::uint32_t h = ((v + r * 997u) * 2654435761u) >> 16u;
+                row[v] = -14.0f + static_cast<float>(h & 255u) * 0.035f;
+            }
+        }
+        // Row 0: Mistral 5 default (temp=1.0, min_p=0.005), survivors across BOTH ranks
+        // Row 1: Mistral 5 default, ALL survivors ONLY on rank 0 (rank 1 has 0 survivors -> id=-1!)
+        // Row 2: pure temperature (min_p=0.0)
+        // Row 3: greedy inside mixed batch
+        // Row 4: min_p=1.0 with tied max across rank 0 and rank 1
+        // Row 5: temp=0.7, min_p=0.01
+        if (r == 1u) {
+            row[100] = 15.0f;
+            row[200] = 14.3f;
+            row[300] = 13.7f;
+        } else if (r == 4u) {
+            row[500] = 16.0f;
+            row[kLocalVocab + 500] = 16.0f;
+        } else {
+            row[1234 + r * 7] = 14.5f;
+            row[kLocalVocab + 4321 + r * 11] = 14.2f;
+            row[55555] = 12.8f;
+            row[kLocalVocab + 77777] = 11.9f;
+        }
+    }
+
+    auto make_sc = [](float temp, float min_p, std::uint64_t seed) {
+        shelf::scheduling::SamplingConfig c{};
+        c.temperature = temp;
+        c.top_p = 1.0f;
+        c.top_k = 0u;
+        c.min_p = min_p;
+        c.seed = seed;
+        return c;
+    };
+    const std::array<shelf::scheduling::SamplingConfig, kRows> cfgs = {{
+        make_sc(1.0f, 0.005f, 42u),
+        make_sc(1.0f, 0.005f, 101u),
+        make_sc(1.0f, 0.0f, 202u),
+        make_sc(0.0f, 0.005f, 303u),
+        make_sc(1.0f, 1.0f, 404u),
+        make_sc(0.7f, 0.01f, 505u),
+    }};
+    const std::array<std::uint64_t, kRows> sidxs = {0u, 1u, 2u, 3u, 4u, 5u};
+
+    // Pack rank 0 and rank 1 slices on device
+    std::vector<float> h_r0(static_cast<std::size_t>(kRows) * kLocalVocab);
+    std::vector<float> h_r1(static_cast<std::size_t>(kRows) * kLocalVocab);
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        std::copy_n(h_logits.data() + static_cast<std::size_t>(r) * kVocab, kLocalVocab,
+                    h_r0.data() + static_cast<std::size_t>(r) * kLocalVocab);
+        std::copy_n(h_logits.data() + static_cast<std::size_t>(r) * kVocab + kLocalVocab, kLocalVocab,
+                    h_r1.data() + static_cast<std::size_t>(r) * kLocalVocab);
+    }
+
+    float* d_r0 = nullptr;
+    float* d_r1 = nullptr;
+    float* d_v0 = nullptr;
+    float* d_v1 = nullptr;
+    std::int32_t* d_i0 = nullptr;
+    std::int32_t* d_i1 = nullptr;
+    HIP_OK(hipMalloc(&d_r0, h_r0.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&d_r1, h_r1.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&d_v0, kRows * sizeof(float)));
+    HIP_OK(hipMalloc(&d_v1, kRows * sizeof(float)));
+    HIP_OK(hipMalloc(&d_i0, kRows * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_i1, kRows * sizeof(std::int32_t)));
+    HIP_OK(hipMemcpy(d_r0, h_r0.data(), h_r0.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_r1, h_r1.data(), h_r1.size() * sizeof(float), hipMemcpyHostToDevice));
+
+    HIP_OK(launch_row_max_validate_f32(d_r0, d_v0, d_i0, kRows, kLocalVocab, stream));
+    HIP_OK(launch_row_max_validate_f32(d_r1, d_v1, d_i1, kRows, kLocalVocab, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+
+    std::array<float, kRows> m0{}, m1{};
+    std::array<std::int32_t, kRows> st0{}, st1{};
+    HIP_OK(hipMemcpy(m0.data(), d_v0, sizeof(m0), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(m1.data(), d_v1, sizeof(m1), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(st0.data(), d_i0, sizeof(st0), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(st1.data(), d_i1, sizeof(st1), hipMemcpyDeviceToHost));
+
+    GumbelCoupledBatchParams params{};
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        ctx.check(st0[r] == 1 && st1[r] == 1, "gpu_gumbel: row_max_validate reports finite status");
+        params.lmax[r] = std::max(m0[r], m1[r]);
+        params.temperature[r] = cfgs[r].temperature;
+        params.min_p[r] = cfgs[r].min_p;
+        params.seed[r] = cfgs[r].seed;
+        params.sample_index[r] = sidxs[r];
+    }
+
+    HIP_OK(launch_gumbel_coupled_sample_f32(d_r0, d_v0, d_i0, kRows, kLocalVocab, 0u, params, stream));
+    HIP_OK(launch_gumbel_coupled_sample_f32(d_r1, d_v1, d_i1, kRows, kLocalVocab, kLocalVocab, params, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+
+    std::array<float, kRows> sc0{}, sc1{};
+    std::array<std::int32_t, kRows> id0{}, id1{};
+    HIP_OK(hipMemcpy(sc0.data(), d_v0, sizeof(sc0), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(sc1.data(), d_v1, sizeof(sc1), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(id0.data(), d_i0, sizeof(id0), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(id1.data(), d_i1, sizeof(id1), hipMemcpyDeviceToHost));
+
+    ctx.check(id1[1] == -1, "gpu_gumbel: rank with zero min_p survivors emits id=-1");
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        std::int32_t gpu_tok = id0[r];
+        float gpu_sc = sc0[r];
+        if (id1[r] >= 0 && (gpu_tok < 0 || sc1[r] > gpu_sc || (sc1[r] == gpu_sc && id1[r] < gpu_tok))) {
+            gpu_tok = id1[r];
+            gpu_sc = sc1[r];
+        }
+        std::int32_t host_tok = -1;
+        auto hst = shelf::runtime::sample_gumbel_coupled_host(
+            h_logits.data() + static_cast<std::size_t>(r) * kVocab, kVocab, cfgs[r], sidxs[r], host_tok);
+        ctx.check(hst.ok(), "gpu_gumbel: host reference succeeds");
+        ctx.check(gpu_tok == host_tok, "gpu_gumbel: 2-rank GPU coupled sample matches host exact token");
+    }
+
+    // Verify NaN and +Inf detection in launch_row_max_validate_f32
+    h_r0[77] = std::numeric_limits<float>::quiet_NaN();
+    h_r1[kLocalVocab + 88] = std::numeric_limits<float>::infinity();
+    HIP_OK(hipMemcpy(d_r0, h_r0.data(), h_r0.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_r1, h_r1.data(), h_r1.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(launch_row_max_validate_f32(d_r0, d_v0, d_i0, kRows, kLocalVocab, stream));
+    HIP_OK(launch_row_max_validate_f32(d_r1, d_v1, d_i1, kRows, kLocalVocab, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    HIP_OK(hipMemcpy(st0.data(), d_i0, sizeof(st0), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(st1.data(), d_i1, sizeof(st1), hipMemcpyDeviceToHost));
+    ctx.check(st0[0] == -1 && st1[1] == -1 && st0[2] == 1,
+              "gpu_gumbel: row_max_validate detects NaN and +Inf per row");
+
+    (void)hipFree(d_r0);
+    (void)hipFree(d_r1);
+    (void)hipFree(d_v0);
+    (void)hipFree(d_v1);
+    (void)hipFree(d_i0);
+    (void)hipFree(d_i1);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -847,6 +1000,7 @@ int main(int argc, char** argv) {
     if (test_and_bench_splitk_mqa(ctx, stream, run_bench) != 0) return 1;
     if (test_and_bench_multicta_topk(ctx, stream, run_bench) != 0) return 1;
     if (test_and_bench_dcp_packed_merge(ctx, stream, run_bench) != 0) return 1;
+    if (test_gpu_gumbel_coupled_sampling(ctx, stream) != 0) return 1;
 
     HIP_OK(hipStreamDestroy(stream));
     return ctx.finish("test_mistral5_splitk_topk_gpu");
