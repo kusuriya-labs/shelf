@@ -33,7 +33,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 
 | 変数名 | 既定値 | 用途 |
 | --- | --- | --- |
-| `SHELF_MISTRAL5_MAX_BATCH_ROWS` | `512` | 入力を分割する行数の上限。`--max-batch-rows` の指定を優先する |
+| `SHELF_MISTRAL5_MAX_BATCH_ROWS` | `1024` | 入力を分割する行数の上限。`--max-batch-rows` の指定を優先する |
 | `SHELF_MISTRAL5_MK` | `1` | `--mk auto` のとき、`0`、`off`、`false` でデコードの融合を無効にする |
 | `SHELF_MISTRAL5_SPLITK_MQA` | `1` | `0` で少数行の MQA のキー分割を止める |
 | `SHELF_MISTRAL5_MULTICTA_TOPK` | `1` | `0` で DSA の候補選択を 1 行 1 CTA にする |

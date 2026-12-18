@@ -835,7 +835,7 @@ Status allocate_workspace(
         auto ctl = alloc_typed<std::uint32_t>(arena, std::max<std::uint32_t>(ws.exl3_ctl_words, 16u));
         if (!ctl.ok()) return ctl.status();
         ws.exl3_ctl = ctl.value();
-        ws.exl3_decode_ctl_words = std::max<std::uint32_t>(max_n / 128u, 64u);
+        ws.exl3_decode_ctl_words = std::max<std::uint32_t>(max_n / 128u, 128u);
         auto dctl = alloc_typed<std::uint32_t>(arena, ws.exl3_decode_ctl_words);
         if (!dctl.ok()) return dctl.status();
         ws.exl3_decode_ctl = dctl.value();

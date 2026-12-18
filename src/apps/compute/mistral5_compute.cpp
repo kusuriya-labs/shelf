@@ -56,7 +56,7 @@ void print_usage(FILE* f) {
         "  --model-dir DIR          Mistral 5 model directory (params.json)\n"
         "  --device LIST            Comma-separated GPU indices (TP=1/2/4)\n"
         "  --max-seq-len N|auto   Maximum sequence length or auto (default: auto, up to 4096)\n"
-        "  --max-batch-rows N       Prefill chunk batch rows (default: 512)\n"
+        "  --max-batch-rows N       Prefill chunk batch rows (default: 1024)\n"
         "  --kv-cache-dtype MODE    auto|fp8|bf16|rotg4[:k4v4|k5v4][:s0|s16] (default: auto)\n"
         "  --mtp-kv-cache-dtype MODE auto|fp8|bf16|rotg4[:k4v4|k5v4][:s0|s16] (default: auto)\n"
         "  --dcp MODE               auto|on|off Decode Context Parallelism (default: auto)\n"

@@ -571,8 +571,10 @@ Status Executor::run_rank_chunk(
     const std::uint32_t mlp = state.max_local_pages_per_slot;
     const bool use_mk = residency_->mk_enabled && rows >= 1u && rows <= 4u;
     const bool use_tp2_p2p_wr =
-        residency_->mk_enabled && rows >= 1u && rows <= 16u &&
-        residency_->tp_size == 2u && residency_->p2p_enabled && D <= 4096u && (D % 8u == 0u);
+        residency_->tp_size == 2u && residency_->p2p_enabled &&
+        rows >= 1u && (rows > 16u || residency_->mk_enabled) &&
+        D <= 4096u && (D % 8u == 0u) && S <= 8u &&
+        static_cast<std::uint64_t>(rows) * D <= residency_->p2p_comm_slot_elems;
     team_->reset_p2p_cursors(rank);
     ChunkProfiler prof(!capturing && rank == 0u && mistral5_profile_enabled(), stream);
 
@@ -770,6 +772,7 @@ Status Executor::run_rank_chunk(
         const bool moe_routed_uses_ws =
             spec.ffn == FfnKind::LatentShortcutMoE &&
             (mat_uses_ws_scratch(block.moe.gate) || mat_uses_ws_scratch(block.moe.down_proj));
+        const bool shortcut_defer_join = can_overlap_shortcut && !moe_routed_uses_ws;
         auto start_shortcut_overlap = [&]() -> Status {
             Status sst = hip_check(hipEventRecord(rr.aux_start_ev, stream), "mistral5: shortcut aux_start", __FILE__, __LINE__);
             if (!sst.ok()) return sst;
@@ -851,7 +854,7 @@ Status Executor::run_rank_chunk(
                 }
             }
 
-            if (can_overlap_shortcut) {
+            if (can_overlap_shortcut && !shortcut_routed_done) {
                 st = start_shortcut_overlap();
                 if (!st.ok()) return st;
             }
@@ -1153,8 +1156,10 @@ Status Executor::run_rank_chunk(
                     "mistral5: gdp wr_write+next_read", true);
             }
             if (!st.ok()) return st;
-            st = join_shortcut_overlap();
-            if (!st.ok()) return st;
+            if (!shortcut_defer_join) {
+                st = join_shortcut_overlap();
+                if (!st.ok()) return st;
+            }
         } else if (spec.mixer == MixerKind::SparseMqa) {
             const auto& a = block.attn;
             const std::size_t ai = static_cast<std::size_t>(spec.attn_state_index);
@@ -1214,6 +1219,11 @@ Status Executor::run_rank_chunk(
                         dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, pt, mlp, slot_id),
                         "mistral5: kv_write_bf16", __FILE__, __LINE__);
                 }
+                if (!st.ok()) return st;
+            }
+
+            if (can_overlap_shortcut && !shortcut_routed_done) {
+                st = start_shortcut_overlap();
                 if (!st.ok()) return st;
             }
 
@@ -1494,8 +1504,10 @@ Status Executor::run_rank_chunk(
                     "mistral5: attn wr_write+next_read", true);
             }
             if (!st.ok()) return st;
-            st = join_shortcut_overlap();
-            if (!st.ok()) return st;
+            if (!shortcut_defer_join) {
+                st = join_shortcut_overlap();
+                if (!st.ok()) return st;
+            }
         }
 
         if (spec.ffn == FfnKind::Dense) {
@@ -1562,7 +1574,10 @@ Status Executor::run_rank_chunk(
                     }
                 }
 
-                if (use_mk) {
+                const bool use_moe_exl3_mk =
+                    residency_->mk_enabled && rows >= 1u && rows <= 16u &&
+                    m.routed.format == RoutedExpertFormat::Exl3Int8;
+                if (use_moe_exl3_mk || use_mk) {
                     ProfScope ps(prof, ProfCat::MoeRouted);
                     const hipError_t mk_err = (m.routed.format == RoutedExpertFormat::Exl3Int8)
                         ? launch_moe_routed_exl3_mk_forward(
@@ -1678,11 +1693,22 @@ Status Executor::run_rank_chunk(
                     if (!st.ok()) return st;
                 }
 
-                // S3-D: Overlap tiny latent[768] (1.5 KiB/tok) Routed AllReduce with Shared Expert
-                // (w1 -> Clamped SqReLU -> w2) on rr.aux_stream using strict event synchronization
-                // (disabled during HIP Graph capture to guarantee single-stream graph reliability).
+                const bool deferred_shortcut_join = shortcut_routed_done && !shortcut_routed_joined;
+                if (deferred_shortcut_join) {
+                    {
+                        ProfScope ps(prof, ProfCat::MoeShared);
+                        st = run_linear_single(m.shared_w1, ws.ffn_in, ws.shared_mid, "mistral5: shared w1", true);
+                        if (!st.ok()) return st;
+                        st = run_linear_single(m.shared_w2, ws.shared_mid, ws.shared_out, "mistral5: shared w2");
+                        if (!st.ok()) return st;
+                    }
+                    st = join_shortcut_overlap();
+                    if (!st.ok()) return st;
+                }
+
                 const bool overlap_shared =
-                    !capturing && (rr.aux_stream != nullptr && rr.aux_start_ev != nullptr && rr.aux_done_ev != nullptr);
+                    !deferred_shortcut_join && !capturing &&
+                    (rr.aux_stream != nullptr && rr.aux_start_ev != nullptr && rr.aux_done_ev != nullptr);
                 hipStream_t shared_stream = overlap_shared ? rr.aux_stream : stream;
                 if (overlap_shared) {
                     st = hip_check(hipEventRecord(rr.aux_start_ev, stream), "mistral5: aux_start record", __FILE__, __LINE__);
@@ -1719,7 +1745,6 @@ Status Executor::run_rank_chunk(
                         up_in = ws.latent_normed;
                     }
                     if (overlap_shared && m.up_proj.format != MatrixStorageFormat::Bf16) {
-                        // EXL3 up_proj uses ws.exl3_* scratch; wait for aux_stream before up_proj to guarantee zero race.
                         st = hip_check(hipStreamWaitEvent(stream, rr.aux_done_ev, 0u), "mistral5: aux_done wait pre-up", __FILE__, __LINE__);
                         if (!st.ok()) return st;
                     }
@@ -1731,7 +1756,7 @@ Status Executor::run_rank_chunk(
                             st = hip_check(hipStreamWaitEvent(stream, rr.aux_done_ev, 0u), "mistral5: aux_done wait", __FILE__, __LINE__);
                             if (!st.ok()) return st;
                         }
-                    } else {
+                    } else if (!deferred_shortcut_join) {
                         st = run_linear_single(m.shared_w1, ws.ffn_in, ws.shared_mid, "mistral5: shared w1", true);
                         if (!st.ok()) return st;
                         st = run_linear_single(m.shared_w2, ws.shared_mid, ws.shared_out, "mistral5: shared w2");
@@ -2474,7 +2499,10 @@ Status Executor::run_mtp_rank_chunk(
                 residency_->mk_enabled && rows >= 1u && rows <= 16u &&
                 residency_->tp_size == 2u && residency_->p2p_enabled && LD <= 4096u;
             bool mk_routed_ok = false;
-            if (use_mk) {
+            const bool use_mtp_moe_exl3_mk =
+                residency_->mk_enabled && rows >= 1u && rows <= 16u &&
+                m.routed.format == RoutedExpertFormat::Exl3Int8;
+            if (use_mtp_moe_exl3_mk || use_mk) {
                 const hipError_t mk_err = (m.routed.format == RoutedExpertFormat::Exl3Int8)
                     ? launch_moe_routed_exl3_mk_forward(
                           m.routed.w1_exl3, m.routed.w2_exl3,

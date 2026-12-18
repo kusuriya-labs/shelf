@@ -32,7 +32,7 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 [EXL3-INT8 変換済みの重み](quantize.md)も同じコマンドで読み込める。`--dcp auto` は 2 台または 4 台で KV と DSA 索引のページを分配する。`--dcp off` で各 GPU に全ページを置く。複数 GPU での HIP Graph は起動時に P2P の疎通を確認できた場合に使う。ホスト経由に切り替わると、標準入出力の `stats` で `p2p_enabled` が `false` になる。HIP Graph を無効にする場合は `SHELF_MISTRAL5_GRAPH=off` を指定する。
 
-`--max-batch-rows N` で入力を一度に処理する行数の上限を指定する。既定は 512。作業領域を節約するには、同時要求数以上の範囲で小さくする。上限とトークンごとの選択エキスパート数の積は 65,535 以下にする。`--mk auto|on|off` はデコード中の演算の融合を制御する。`auto` は既定で有効で、対応する形状だけに適用する。入力処理の WMMA や長文の注意計算は独立して選ぶ。[環境変数](env_vars.md#mistral-5) で個別に切り替えられる。
+`--max-batch-rows N` で入力を一度に処理する行数の上限を指定する。既定は 1024。作業領域を節約するには、同時要求数以上の範囲で小さくする。上限とトークンごとの選択エキスパート数の積は 65,535 以下にする。`--mk auto|on|off` はデコード中の演算の融合を制御する。`auto` は既定で有効で、対応する形状だけに適用する。入力処理の WMMA や長文の注意計算は独立して選ぶ。[環境変数](env_vars.md#mistral-5) で個別に切り替えられる。
 
 内蔵 MTP を利用できる場合、`shelf-compute mistral5` と `shelf-compute mistral5 serve` は既定（`auto`）で最大 3 個のトークンを先読みする。`--no-mtp` または `--mtp-drafts 0` で無効化し、`--mtp` で強制有効（重み欠落時はエラー）、`--mtp-drafts 1..3` で上限を指定する。省略時は `SHELF_MISTRAL5_MTP_DRAFTS` とモデルの深さに従う。`--dyn-k off` で受理率や候補の差に応じた個数調整を止める。ロジットを保存する単発実行では先読みを使わない。JSON 応答の `mtp_stats` は検証ラウンドの統計で、`dyn_k_histogram` は計画した下書き数 0〜3 の順に回数を示し、`pos_drafted`・`pos_accepted`・`pos_accept_rate` は先読み位置 1〜3 ごとの下書き数・受理数・受理率を示す。`emitted_tokens` は先頭の生成トークンを除き、EOS で出力を切り詰める前の検証結果を数える。
 

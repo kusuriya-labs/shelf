@@ -71,7 +71,8 @@ hipError_t launch_wr_write_fused_read_rms(
     std::uint32_t dim,
     std::uint32_t num_streams,
     float eps,
-    hipStream_t stream);
+    hipStream_t stream,
+    const bf16_t* peer_update = nullptr);
 
 hipError_t launch_rmsnorm_bf16(
     const bf16_t* input,
