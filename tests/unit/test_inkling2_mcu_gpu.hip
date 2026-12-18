@@ -153,25 +153,46 @@ struct DevBuf {
 struct StateBank {
     std::array<Inkling2McuStateDesc, kInkling2McuVisits> descs{};
     DevBuf<bf16_t> storage;
+    DevBuf<uint16_t> rot_storage;
 
-    void init(const std::array<Inkling2McuVisitDesc, kInkling2McuVisits>& visits) {
+    void init(const std::array<Inkling2McuVisitDesc, kInkling2McuVisits>& visits, bool rotg4_full = false) {
         size_t total = 0u;
+        size_t rot_total = 0u;
         for (uint32_t i = 0u; i < kInkling2McuVisits; ++i) {
             const int32_t cap = visits[i].sliding ? kSwaCapacity : kCapacity;
-            total += 2u * static_cast<size_t>(cap) * kInkling2McuKvWidth;
+            if (!visits[i].sliding && rotg4_full) {
+                const size_t slots = static_cast<size_t>(cap) * kInkling2McuKvHeads;
+                rot_total += 2u * slots * (32u + 4u);
+            } else {
+                total += 2u * static_cast<size_t>(cap) * kInkling2McuKvWidth;
+            }
             total += 2u * kInkling2McuHistoryRing * kInkling2McuKvWidth;
             total += 2u * kInkling2McuHistoryRing * kInkling2McuHidden;
         }
         storage.alloc(total);
         storage.zero();
+        if (rot_total > 0u) {
+            rot_storage.alloc(rot_total);
+            rot_storage.zero();
+        }
         bf16_t* cur = storage.ptr;
+        uint16_t* rcur = rot_storage.ptr;
         for (uint32_t i = 0u; i < kInkling2McuVisits; ++i) {
             const int32_t cap = visits[i].sliding ? kSwaCapacity : kCapacity;
             auto& st = descs[i];
+            st = {};
             st.capacity = cap;
             st.window = visits[i].sliding ? kWindow : 0;
-            st.key = cur; cur += static_cast<size_t>(cap) * kInkling2McuKvWidth;
-            st.value = cur; cur += static_cast<size_t>(cap) * kInkling2McuKvWidth;
+            if (!visits[i].sliding && rotg4_full) {
+                const size_t slots = static_cast<size_t>(cap) * kInkling2McuKvHeads;
+                st.k_rot_codes = rcur; rcur += slots * 32u;
+                st.k_rot_scales = rcur; rcur += slots * 4u;
+                st.v_rot_codes = rcur; rcur += slots * 32u;
+                st.v_rot_scales = rcur; rcur += slots * 4u;
+            } else {
+                st.key = cur; cur += static_cast<size_t>(cap) * kInkling2McuKvWidth;
+                st.value = cur; cur += static_cast<size_t>(cap) * kInkling2McuKvWidth;
+            }
             st.k_conv = cur; cur += kInkling2McuHistoryRing * kInkling2McuKvWidth;
             st.v_conv = cur; cur += kInkling2McuHistoryRing * kInkling2McuKvWidth;
             st.attn_conv = cur; cur += kInkling2McuHistoryRing * kInkling2McuHidden;
@@ -179,7 +200,10 @@ struct StateBank {
         }
     }
 
-    void reset() { storage.zero(); }
+    void reset() {
+        storage.zero();
+        if (rot_storage.ptr != nullptr) rot_storage.zero();
+    }
 };
 
 struct SyntheticModel {
@@ -386,7 +410,7 @@ struct SyntheticModel {
         check_hip(hipDeviceSynchronize(), "init model weights");
     }
 
-    Inkling2McuInitDesc build_desc(StateBank& states, bool use_int8_w32, bool full_layer0) {
+    Inkling2McuInitDesc build_desc(StateBank& states, bool use_int8_w32, bool full_layer0, bool rotg4_full = false) {
         Config cfg{};
         for (size_t i = 0u; i < Config::layers; ++i) {
             cfg.local[i] = (i % 6u != 5u);
@@ -404,7 +428,7 @@ struct SyntheticModel {
                 0u,
             };
         }
-        states.init(visits);
+        states.init(visits, rotg4_full);
 
         for (size_t i = 0u; i < kInkling2McuLayers; ++i) {
             auto& l = layers[i];
@@ -666,10 +690,12 @@ std::vector<float> run_reference_decode(
         dec::prepare({w.k.ptr, w.v.ptr, v.sliding ? nullptr : w.k_taps.ptr, v.sliding ? nullptr : w.v_taps.ptr,
                       w.q.ptr, w.r.ptr, l.k_conv, l.v_conv, l.q_scale, l.r_scale, st.k_conv, st.v_conv,
                       st.key, st.value, position, st.capacity, desc.kernel_size, desc.qk_clip, desc.rel_clip,
-                      desc.norm_eps, alpha, desc.log_scaling_floor}, s);
+                      desc.norm_eps, alpha, desc.log_scaling_floor,
+                      st.k_rot_codes, st.k_rot_scales, st.v_rot_codes, st.v_rot_scales}, s);
         dec::attend({w.q.ptr, w.r.ptr, w.gate.ptr, w.sink.ptr, l.relative, st.key, st.value,
                      w.attention_partial.ptr, w.attended.ptr, position, st.capacity, st.window,
-                     v.sliding ? desc.window : desc.extent, dec::head_dim}, s);
+                     v.sliding ? desc.window : desc.extent, dec::head_dim,
+                     st.k_rot_codes, st.k_rot_scales, st.v_rot_codes, st.v_rot_scales}, s);
         float* attn_conv = v.starts_block ? row(++block) : w.conv_out.ptr;
         exl3_decode::Tasks o_tasks;
         o_tasks.add(exl_dense(w.attended.ptr, l.proj_o, attn_conv, w.exl_partial.ptr, 4));
@@ -992,6 +1018,43 @@ int main() {
                 assert_parity(ref_logits, mcu_logits, "int8_w32_full0");
             }
             check_status(rt->shutdown(), "shutdown int8_w32 runtime");
+        }
+
+        {
+            StateBank mcu_states, ref_states;
+            auto mcu_desc = model.build_desc(mcu_states, false, false, true);
+            auto ref_desc = model.build_desc(ref_states, false, false, true);
+            auto rt_res = Inkling2McuDecodeRuntime::create(mcu_desc, nullptr);
+            check_status(rt_res.status(), "create rotg4 runtime");
+            auto rt = rt_res.release();
+            std::vector<float> mcu_logits(kUnpaddedVocab);
+            const std::array<uint32_t, 5> toks{1u, 17u, 42u, 128u, 249u};
+            for (uint32_t pos = 0u; pos < toks.size(); ++pos) {
+                auto ref_logits = run_reference_decode(ref_desc, ref_scratch, toks[pos], static_cast<int>(pos));
+                check_status(rt->run_logits(toks[pos], pos, mcu_logits.data(), nullptr), "run_logits rotg4 early");
+                assert_parity(ref_logits, mcu_logits, "rotg4_early");
+            }
+            for (uint32_t pos = 5u; pos <= 70u; ++pos) {
+                const uint32_t tok = (pos * 13u + 7u) % kUnpaddedVocab;
+                auto ref_logits = run_reference_decode(ref_desc, ref_scratch, tok, static_cast<int>(pos));
+                check_status(rt->run_logits(tok, pos, mcu_logits.data(), nullptr), "run_logits rotg4 long");
+                if (pos == 35u || pos == 70u) {
+                    assert_parity(ref_logits, mcu_logits, pos == 35u ? "rotg4_multisplit_35" : "rotg4_swa_wrap_70");
+                }
+            }
+            mcu_states.reset();
+            std::vector<uint32_t> expected_seq16;
+            uint32_t cur = 3u;
+            for (uint32_t step = 0u; step < 16u; ++step) {
+                check_status(rt->run_logits(cur, step, mcu_logits.data(), nullptr), "rotg4 seq16 run_logits");
+                cur = argmax_vec(mcu_logits);
+                expected_seq16.push_back(cur);
+            }
+            mcu_states.reset();
+            auto burst16_res = rt->run_greedy_burst(3u, 0u, 16u, std::nullopt, 96u, nullptr);
+            check_status(burst16_res.status(), "rotg4 run_greedy_burst 16");
+            check(burst16_res.value() == expected_seq16, "rotg4 16-step greedy burst matches run_logits sequence");
+            check_status(rt->shutdown(), "shutdown rotg4 runtime");
         }
 
         std::puts("test_inkling2_mcu_gpu: PASS");

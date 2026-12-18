@@ -109,7 +109,10 @@ bool validate_init_desc(const Inkling2McuInitDesc& desc) noexcept {
         const auto& v = desc.visits[i];
         if (v.physical >= kInkling2McuLayers || v.cache_slot >= kInkling2McuVisits) return false;
         const auto& st = desc.states[i];
-        if (st.capacity <= 0 || st.key == nullptr || st.value == nullptr ||
+        const bool has_bf16 = (st.key != nullptr && st.value != nullptr);
+        const bool has_rot = (st.k_rot_codes != nullptr && st.k_rot_scales != nullptr &&
+                              st.v_rot_codes != nullptr && st.v_rot_scales != nullptr);
+        if (st.capacity <= 0 || (!has_bf16 && !has_rot) ||
             st.k_conv == nullptr || st.v_conv == nullptr ||
             st.attn_conv == nullptr || st.mlp_conv == nullptr) {
             return false;
