@@ -120,6 +120,11 @@ hipError_t launch_sparse_mqa_attention(
     std::uint32_t dcp_rank = 0u,
     std::uint32_t dcp_world = 1u,
     std::uint32_t dcp_page_size = kDcpPageSize,
-    const Mistral5StepDescriptor* step_desc = nullptr);
+    const Mistral5StepDescriptor* step_desc = nullptr,
+    bool split_replicated = false);
+
+hipError_t launch_tp2_local_merge(
+    const float* partial_o, const float* partial_lse, bf16_t* output,
+    std::uint32_t rows, hipStream_t stream);
 
 }

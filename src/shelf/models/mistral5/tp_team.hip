@@ -1,4 +1,5 @@
 #include <shelf/models/mistral5/tp_team.h>
+#include <shelf/models/mistral5/dsa.h>
 
 #include <algorithm>
 #include <array>
@@ -60,7 +61,7 @@ __device__ __forceinline__ std::uint32_t tp_dcp_local_slot(
     return (pid / dcp_world) * page_size + off;
 }
 
-// Graph-capturable device-side epoch/signal barrier over regular hipMalloc peer-accessible memory.
+// GPU 間で共有する通知領域を使い、グラフ内でもエポックを進める。
 // Each rank pushes its incremented epoch to peers' local signal flags via BAR1 and polls its own
 // local VRAM, avoiding PCIe read polling storms and allowing infinite HIP Graph replays without host reset.
 __global__ void __launch_bounds__(32) mistral5_p2p_barrier_kernel(
@@ -564,7 +565,37 @@ bool ptrs_aligned16(const void* a, const void* b, const void* c = nullptr, const
     return (bits & 15u) == 0u;
 }
 
+// TP=2 は相手の受信リングに書き込み、バリア通過後は自分の GPU だけを読む。
+// 4 ランクでは従来どおり送信元に配置する。
+template<class T>
+__global__ void __launch_bounds__(256) mistral5_push_kernel(
+    T* __restrict__ dst, const T* __restrict__ src, std::size_t count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) dst[i] = src[i];
+}
+
+template<class T>
+hipError_t stage_ring(const std::vector<T*>& ring, std::uint32_t rank, std::size_t offset,
+                      const T* src, std::size_t count, hipStream_t stream) {
+    if (ring.size() == 2u) {
+        hipLaunchKernelGGL((mistral5_push_kernel<T>), dim3((count + 255u) / 256u), dim3(256u),
+                           0u, stream, ring[rank ^ 1u] + offset, src, count);
+        return hipGetLastError();
+    }
+    return hipMemcpyAsync(ring[rank] + offset, src, count * sizeof(T), hipMemcpyDeviceToDevice, stream);
+}
+
 }  // namespace
+
+hipError_t launch_tp2_local_merge(
+    const float* partial_o, const float* partial_lse, bf16_t* output,
+    std::uint32_t rows, hipStream_t stream) {
+    const std::size_t heads = static_cast<std::size_t>(rows) * 8u;
+    hipLaunchKernelGGL(mistral5_dcp_lse_reduce2_kernel, dim3(heads), dim3(256u), 0u, stream,
+                       partial_o, partial_lse, partial_o + heads * 256u, partial_lse + heads,
+                       output, rows, 8u, 8u, 0u, 256u);
+    return hipGetLastError();
+}
 
 bool RankBarrier::arrive_and_wait() {
     std::unique_lock<std::mutex> lk(mu_);
@@ -780,21 +811,27 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
         }
         const std::uint32_t slot = next_ring_slot(rank);
         const std::size_t slot_off = static_cast<std::size_t>(slot) * slot_elems;
-        bf16_t* local_comm = residency_->p2p_comm_bufs[rank] + slot_off;
-
-        const hipError_t cpy_in = hipMemcpyAsync(
-            local_comm, data, count * sizeof(bf16_t), hipMemcpyDeviceToDevice, rr.stream);
+        const hipError_t cpy_in = stage_ring(
+            residency_->p2p_comm_bufs, rank, slot_off, data, count, rr.stream);
         if (cpy_in != hipSuccess) {
             return Status::hip_error("mistral5: all_reduce P2P stage D2D failed",
                                      hipGetErrorString(cpy_in), __FILE__, __LINE__);
         }
 
         if (tp_size_ == 2u) {
-            // 2-GPU 1-hop direct BAR1 P2P AllReduce (no hipStreamSynchronize, graph-capturable).
+            // 出力と入力が重ならないよう、自ランクの値は既存の作業領域に退避する。
+            bf16_t* own = residency_->p2p_hier_bufs[rank] + slot_off;
+            const hipError_t copy = hipMemcpyAsync(
+                own, data, count * sizeof(bf16_t), hipMemcpyDeviceToDevice, rr.stream);
+            if (copy != hipSuccess) {
+                return Status::hip_error("mistral5: TP local copy failed",
+                                         hipGetErrorString(copy), __FILE__, __LINE__);
+            }
             Status bst = launch_p2p_barrier(rank, 0x3u);
             if (!bst.ok()) return bst;
-            const bf16_t* p0 = residency_->p2p_comm_bufs[0] + slot_off;
-            const bf16_t* p1 = residency_->p2p_comm_bufs[1] + slot_off;
+            const bf16_t* inbox = residency_->p2p_comm_bufs[rank] + slot_off;
+            const bf16_t* p0 = rank == 0u ? own : inbox;
+            const bf16_t* p1 = rank == 1u ? own : inbox;
             const bool aligned = ptrs_aligned16(p0, p1, data);
             hipLaunchKernelGGL(
                 mistral5_p2p_reduce2_bf16_vec_kernel,
@@ -991,9 +1028,8 @@ Status TpTeam::all_gather_q_bf16(
     if (residency_->p2p_enabled && residency_->dcp_p2p_q_bufs.size() >= tp_size_) {
         const std::uint32_t slot = next_ring_slot(rank);
         const std::size_t slot_off = static_cast<std::size_t>(slot) * residency_->dcp_p2p_q_slot_elems;
-        bf16_t* p2p_q = residency_->dcp_p2p_q_bufs[rank] + slot_off;
-        const hipError_t cpy_in = hipMemcpyAsync(
-            p2p_q, local_q, local_elems * sizeof(bf16_t), hipMemcpyDeviceToDevice, rr.stream);
+        const hipError_t cpy_in = stage_ring(
+            residency_->dcp_p2p_q_bufs, rank, slot_off, local_q, local_elems, rr.stream);
         if (cpy_in != hipSuccess) {
             return Status::hip_error("mistral5: all_gather_q P2P stage D2D failed",
                                      hipGetErrorString(cpy_in), __FILE__, __LINE__);
@@ -1007,8 +1043,8 @@ Status TpTeam::all_gather_q_bf16(
         if (tp_size_ == 2u) {
             hipLaunchKernelGGL(
                 mistral5_tp_allgather_q2_bf16_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
-                residency_->dcp_p2p_q_bufs[0] + slot_off,
-                residency_->dcp_p2p_q_bufs[1] + slot_off,
+                rank == 0u ? local_q : residency_->dcp_p2p_q_bufs[rank] + slot_off,
+                rank == 1u ? local_q : residency_->dcp_p2p_q_bufs[rank] + slot_off,
                 full_q, rows, local_q_heads, head_dim);
         } else {
             hipLaunchKernelGGL(
@@ -1082,14 +1118,12 @@ Status TpTeam::all_gather_dcp_topk(
         const std::size_t val_off = static_cast<std::size_t>(slot) * residency_->dcp_p2p_topk_slot_elems;
         const std::size_t row_off = static_cast<std::size_t>(slot) * residency_->dcp_p2p_topk_rows_slot;
 
-        if (hipMemcpyAsync(residency_->dcp_p2p_topk_scores[rank] + val_off, local_scores,
-                           elems * sizeof(float), hipMemcpyDeviceToDevice, rr.stream) != hipSuccess ||
-            hipMemcpyAsync(residency_->dcp_p2p_topk_pos[rank] + val_off, local_pos,
-                           elems * sizeof(std::int32_t), hipMemcpyDeviceToDevice, rr.stream) != hipSuccess ||
-            hipMemcpyAsync(residency_->dcp_p2p_topk_counts[rank] + row_off, local_counts,
-                           rows * sizeof(std::uint32_t), hipMemcpyDeviceToDevice, rr.stream) != hipSuccess) {
+        auto err = stage_ring(residency_->dcp_p2p_topk_scores, rank, val_off, local_scores, elems, rr.stream);
+        if (err == hipSuccess) err = stage_ring(residency_->dcp_p2p_topk_pos, rank, val_off, local_pos, elems, rr.stream);
+        if (err == hipSuccess) err = stage_ring(residency_->dcp_p2p_topk_counts, rank, row_off, local_counts, rows, rr.stream);
+        if (err != hipSuccess) {
             return Status::hip_error("mistral5: dcp_topk P2P stage failed",
-                                     hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                                     hipGetErrorString(err), __FILE__, __LINE__);
         }
 
         const std::uint32_t all_mask = (1u << tp_size_) - 1u;
@@ -1098,9 +1132,11 @@ Status TpTeam::all_gather_dcp_topk(
 
         DcpTopkPeerPtrs peers{};
         for (std::uint32_t r = 0u; r < tp_size_; ++r) {
-            peers.scores[r] = residency_->dcp_p2p_topk_scores[r] + val_off;
-            peers.pos[r] = residency_->dcp_p2p_topk_pos[r] + val_off;
-            peers.counts[r] = residency_->dcp_p2p_topk_counts[r] + row_off;
+            const bool own = tp_size_ == 2u && r == rank;
+            const auto src = tp_size_ == 2u ? rank : r;
+            peers.scores[r] = own ? local_scores : residency_->dcp_p2p_topk_scores[src] + val_off;
+            peers.pos[r] = own ? local_pos : residency_->dcp_p2p_topk_pos[src] + val_off;
+            peers.counts[r] = own ? local_counts : residency_->dcp_p2p_topk_counts[src] + row_off;
         }
         hipLaunchKernelGGL(
             mistral5_dcp_topk_merge_p2p_kernel,
@@ -1217,12 +1253,13 @@ Status TpTeam::reduce_scatter_dcp_lse(
         const std::uint32_t slot = next_ring_slot(rank);
         const std::size_t o_off = static_cast<std::size_t>(slot) * residency_->dcp_p2p_o_slot_elems;
         const std::size_t lse_off = static_cast<std::size_t>(slot) * residency_->dcp_p2p_lse_slot_elems;
-        if (hipMemcpyAsync(residency_->dcp_p2p_o_bufs[rank] + o_off, partial_o_f32,
-                           full_o_elems * sizeof(float), hipMemcpyDeviceToDevice, rr.stream) != hipSuccess ||
-            hipMemcpyAsync(residency_->dcp_p2p_lse_bufs[rank] + lse_off, partial_lse_f32,
-                           full_lse_elems * sizeof(float), hipMemcpyDeviceToDevice, rr.stream) != hipSuccess) {
+        auto err = stage_ring(residency_->dcp_p2p_o_bufs, rank, o_off, partial_o_f32, full_o_elems, rr.stream);
+        if (err == hipSuccess) {
+            err = stage_ring(residency_->dcp_p2p_lse_bufs, rank, lse_off, partial_lse_f32, full_lse_elems, rr.stream);
+        }
+        if (err != hipSuccess) {
             return Status::hip_error("mistral5: dcp_lse P2P stage failed",
-                                     hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                                     hipGetErrorString(err), __FILE__, __LINE__);
         }
         const std::uint32_t all_mask = (1u << tp_size_) - 1u;
         Status bst = launch_p2p_barrier(rank, all_mask);
@@ -1233,8 +1270,10 @@ Status TpTeam::reduce_scatter_dcp_lse(
         if (tp_size_ == 2u) {
             hipLaunchKernelGGL(
                 mistral5_dcp_lse_reduce2_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
-                residency_->dcp_p2p_o_bufs[0] + o_off, residency_->dcp_p2p_lse_bufs[0] + lse_off,
-                residency_->dcp_p2p_o_bufs[1] + o_off, residency_->dcp_p2p_lse_bufs[1] + lse_off,
+                rank == 0u ? partial_o_f32 : residency_->dcp_p2p_o_bufs[rank] + o_off,
+                rank == 0u ? partial_lse_f32 : residency_->dcp_p2p_lse_bufs[rank] + lse_off,
+                rank == 1u ? partial_o_f32 : residency_->dcp_p2p_o_bufs[rank] + o_off,
+                rank == 1u ? partial_lse_f32 : residency_->dcp_p2p_lse_bufs[rank] + lse_off,
                 out_local_bf16, rows, full_q_heads, local_q_heads, q_head_offset, head_dim);
         } else {
             hipLaunchKernelGGL(
@@ -1262,6 +1301,39 @@ Status TpTeam::reduce_scatter_dcp_lse(
     }
     if (!barrier_.arrive_and_wait()) {
         return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
+    }
+
+    // ホスト経由でも同じ GPU カーネルで統合し、指数関数や除算の丸めをそろえる。
+    if (tp_size_ == 2u) {
+        const auto peer = rank ^ 1u;
+        auto* inbox_o = residency_->dcp_p2p_o_bufs[rank];
+        auto* inbox_lse = residency_->dcp_p2p_lse_bufs[rank];
+        auto err = hipMemcpyAsync(inbox_o, residency_->dcp_host_o_staging[peer],
+                                  full_o_elems * sizeof(float), hipMemcpyHostToDevice, rr.stream);
+        if (err == hipSuccess) {
+            err = hipMemcpyAsync(inbox_lse, residency_->dcp_host_lse_staging[peer],
+                                 full_lse_elems * sizeof(float), hipMemcpyHostToDevice, rr.stream);
+        }
+        if (err == hipSuccess) err = hipStreamSynchronize(rr.stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("mistral5: dcp_lse peer H2D failed",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        if (!barrier_.arrive_and_wait()) {
+            return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
+        }
+        const std::size_t elems = static_cast<std::size_t>(rows) * local_q_heads * head_dim;
+        hipLaunchKernelGGL(
+            mistral5_dcp_lse_reduce2_kernel, dim3((elems + 255u) / 256u), dim3(256u), 0u, rr.stream,
+            rank == 0u ? partial_o_f32 : inbox_o, rank == 0u ? partial_lse_f32 : inbox_lse,
+            rank == 1u ? partial_o_f32 : inbox_o, rank == 1u ? partial_lse_f32 : inbox_lse,
+            out_local_bf16, rows, full_q_heads, local_q_heads, q_head_offset, head_dim);
+        err = hipGetLastError();
+        if (err != hipSuccess) {
+            return Status::hip_error("mistral5: dcp_lse host merge failed",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        return Status::make_ok();
     }
 
     std::vector<bf16_t> merged(static_cast<std::size_t>(rows) * local_q_heads * head_dim);
@@ -1355,10 +1427,11 @@ bool probe_p2p_reduce(Residency& residency) noexcept {
             !rr.abort_device || !rr.barrier_timeout_ticks) return false;
     }
     std::array<bf16_t, kProbeCount> init_vals{};
-    for (std::uint32_t i = 0u; i < kProbeCount; ++i) {
-        init_vals[i] = host_f32_to_bf16(1.0f);
-    }
     for (std::uint32_t r = 0u; r < tp; ++r) {
+        // 自ランクの二重加算や位置ずれも検出する。合計は BF16 で正確に表せる整数。
+        for (std::uint32_t i = 0u; i < kProbeCount; ++i) {
+            init_vals[i] = host_f32_to_bf16(static_cast<float>((1u << r) + i % 17u));
+        }
         if (residency.p2p_comm_bufs[r] == nullptr || residency.p2p_hier_bufs[r] == nullptr ||
             residency.p2p_signal_flags[r] == nullptr || residency.p2p_epoch_counters[r] == nullptr ||
             residency.ranks[r].ws.tp_reduce_buf == nullptr) {
@@ -1403,7 +1476,6 @@ bool probe_p2p_reduce(Residency& residency) noexcept {
         return false;
     }
 
-    const float expected = static_cast<float>(tp);
     for (std::uint32_t r = 0u; r < tp; ++r) {
         auto& rr = residency.ranks[r];
         if (hipSetDevice(rr.device_id) != hipSuccess) return false;
@@ -1417,6 +1489,7 @@ bool probe_p2p_reduce(Residency& residency) noexcept {
             return false;
         }
         for (std::uint32_t i = 0u; i < kProbeCount; ++i) {
+            const float expected = static_cast<float>((1u << tp) - 1u + tp * (i % 17u));
             if (host_bf16_to_f32(out_vals[i]) != expected) {
                 return false;
             }

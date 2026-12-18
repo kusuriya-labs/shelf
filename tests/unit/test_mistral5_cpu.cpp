@@ -2805,6 +2805,18 @@ int main(int argc, char** argv) {
                 auto tp2 = plan_tp_sharding(exl3_325, 2u, 0u);
                 ctx.check(tp2.ok(), "S4 95B TP=2 plan");
                 if (tp2.ok()) {
+                    const auto& plan = tp2.value();
+                    ctx.check(use_replicated_tp2_wmma(exl3_325, plan),
+                              "TP=2 replicated MQA uses two page groups");
+                    const auto split = estimate_rank_vram_breakdown(
+                        exl3_325, plan, 4096u, 64u, false, DcpMode::Off, 1u, true);
+                    auto other = exl3_325;
+                    other.head_dim = 128u;
+                    const auto scalar = estimate_rank_vram_breakdown(
+                        other, plan, 4096u, 64u, false, DcpMode::Off, 1u, true);
+                    ctx.check(!use_replicated_tp2_wmma(other, plan) &&
+                              split.workspace_bytes == scalar.workspace_bytes + 64u * 16u * 257u * sizeof(float),
+                              "TP=2 replicated MQA reserves both partial outputs and LSE");
                     for (const std::uint32_t seq : {262144u, 524288u, 1048576u}) {
                         const auto br = estimate_rank_vram_breakdown(
                             exl3_325, tp2.value(), seq, 64u, false, DcpMode::On, 1u, /*include_mtp_kv=*/true);

@@ -513,11 +513,13 @@ Status allocate_workspace(
             st = alloc_i(M * topk, ws.dsa_topk_indices); if (!st.ok()) return st;
             st = alloc_u(M, ws.dsa_topk_counts); if (!st.ok()) return st;
         }
-        if (dcp.enabled) {
-            const std::size_t full_qd = static_cast<std::size_t>(cfg.n_heads) * cfg.head_dim;
-            st = alloc_b(M * full_qd, ws.dcp_attn_q_full); if (!st.ok()) return st;
+        const std::size_t full_qd = static_cast<std::size_t>(cfg.n_heads) * cfg.head_dim;
+        if (dcp.enabled || use_replicated_tp2_wmma(cfg, tp)) {
             st = alloc_f(M * full_qd, ws.dcp_partial_o); if (!st.ok()) return st;
             st = alloc_f(M * cfg.n_heads, ws.dcp_partial_lse); if (!st.ok()) return st;
+        }
+        if (dcp.enabled) {
+            st = alloc_b(M * full_qd, ws.dcp_attn_q_full); if (!st.ok()) return st;
             if (eff_dsa.enabled) {
                 st = alloc_f(M * topk, ws.dcp_local_topk_scores); if (!st.ok()) return st;
                 st = alloc_i(M * topk, ws.dcp_local_topk_pos); if (!st.ok()) return st;
@@ -931,9 +933,11 @@ RankVramBreakdown estimate_rank_vram_breakdown(
         ws_est += static_cast<std::size_t>(dsa_score_rows) * score_stride * sizeof(float);
         ws_est += static_cast<std::size_t>(max_batch_rows) * topk * (out.dcp_enabled ? 16u : 4u);
     }
-    if (out.dcp_enabled && (config.num_attn_layers > 0u || mtp_active)) {
+    if ((out.dcp_enabled || use_replicated_tp2_wmma(config, tp)) &&
+        (config.num_attn_layers > 0u || mtp_active)) {
         const std::size_t full_qd = static_cast<std::size_t>(config.n_heads) * config.head_dim;
-        ws_est += static_cast<std::size_t>(max_batch_rows) * (full_qd * 6u + config.n_heads * 4u);
+        ws_est += static_cast<std::size_t>(max_batch_rows) *
+                  (full_qd * (out.dcp_enabled ? 6u : 4u) + config.n_heads * 4u);
     }
     ws_est += compute_gdp_wy_workspace_floats(config, tp, max_batch_rows) * sizeof(float);
     if (is_exl3) {
@@ -1044,6 +1048,20 @@ Result<std::unique_ptr<Residency>> Residency::load(
         res->dcp_host_owned_slots.resize(tp_size, nullptr);
         res->dcp_host_owned_counts.resize(tp_size, nullptr);
     }
+
+    // TP=2 の受信領域と通知フラグは相手からの書き込みを直ちに観測できる必要がある。
+    // 細粒度メモリを確保できない環境ではホスト経路で実行する。
+    bool peer_memory_ready = true;
+    auto alloc_inbox = [&](void** ptr, std::size_t bytes) {
+        if (tp_size == 2u && peer_memory_ready) {
+            if (hipExtMallocWithFlags(ptr, bytes, hipDeviceMallocFinegrained) == hipSuccess) {
+                return hipSuccess;
+            }
+            (void)hipGetLastError();
+            peer_memory_ready = false;
+        }
+        return hipMalloc(ptr, bytes);
+    };
 
     for (std::uint32_t r = 0u; r < tp_size; ++r) {
         auto tp_res = plan_tp_sharding(cfg, tp_size, r);
@@ -1349,7 +1367,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
             const std::size_t ring_bytes =
                 stage_elems * kMistral5P2pRingSlots * sizeof(bf16_t);
             void* p2p_ptr = nullptr;
-            const hipError_t perr = hipMalloc(&p2p_ptr, ring_bytes);
+            const hipError_t perr = alloc_inbox(&p2p_ptr, ring_bytes);
             if (perr != hipSuccess) {
                 (void)res->shutdown();
                 return Status::hip_error("mistral5: hipMalloc p2p_comm_buf failed",
@@ -1369,7 +1387,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
             const std::size_t flag_words =
                 static_cast<std::size_t>(kMistral5P2pMaxBarriers) * kMaxTpRanks + kMaxTpRanks;
             void* sig_ptr = nullptr;
-            const hipError_t serr = hipMalloc(&sig_ptr, flag_words * sizeof(std::uint32_t));
+            const hipError_t serr = alloc_inbox(&sig_ptr, flag_words * sizeof(std::uint32_t));
             if (serr != hipSuccess ||
                 hipMemsetAsync(sig_ptr, 0, flag_words * sizeof(std::uint32_t), rr.stream) != hipSuccess) {
                 if (sig_ptr != nullptr) (void)hipFree(sig_ptr);
@@ -1410,7 +1428,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
                 res->dcp_p2p_o_slot_elems = full_o_elems;
                 res->dcp_p2p_lse_slot_elems = full_lse_elems;
                 auto alloc_dev = [&](void** ptr, std::size_t nbytes, const char* what) -> Status {
-                    const hipError_t e = hipMalloc(ptr, std::max<std::size_t>(nbytes, 16u));
+                    const hipError_t e = alloc_inbox(ptr, std::max<std::size_t>(nbytes, 16u));
                     if (e != hipSuccess) {
                         return Status::hip_error(what, hipGetErrorString(e), __FILE__, __LINE__);
                     }
@@ -1500,7 +1518,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
     }
 
     if (tp_size > 1u) {
-        bool all_p2p = true;
+        bool all_p2p = peer_memory_ready;
         for (std::uint32_t a = 0u; a < tp_size && all_p2p; ++a) {
             for (std::uint32_t b = 0u; b < tp_size; ++b) {
                 if (a == b) continue;

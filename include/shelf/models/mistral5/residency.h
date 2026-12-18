@@ -442,6 +442,12 @@ struct Residency {
     Status shutdown() noexcept;
 };
 
+// 2 ランクで全ページを保持する場合も、各ランクの 8 ヘッドを同じページ順で集約する。
+inline bool use_replicated_tp2_wmma(const Mistral5Config& cfg, const TpShardPlan& tp) noexcept {
+    return tp.tp_size == 2u && cfg.n_heads == 16u && tp.local_attn_heads == 8u &&
+           cfg.head_dim == 256u && tp.local_attn_kv_heads == 1u;
+}
+
 struct RankVramBreakdown {
     std::size_t weight_bytes = 0u;
     std::size_t mtp_weight_bytes = 0u;

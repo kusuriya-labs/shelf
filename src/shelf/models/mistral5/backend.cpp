@@ -808,7 +808,8 @@ Status Executor::run_rank_chunk(
                         a.has_indexer,
                         ws.attn_out, base_pos, rows, topk,
                         tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                        nullptr, nullptr, 0u, 1u, kDcpPageSize, step_desc),
+                        ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
+                        use_replicated_tp2_wmma(cfg, tp)),
                     "mistral5: sparse_mqa_attention", __FILE__, __LINE__);
                 if (!st.ok()) return st;
             }
@@ -1362,7 +1363,8 @@ Status Executor::run_mtp_rank_chunk(
                     a.has_indexer,
                     ws.attn_out, base_mtp_pos, rows, topk,
                     tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                    nullptr, nullptr, 0u, 1u, kDcpPageSize, step_desc),
+                    ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
+                    use_replicated_tp2_wmma(cfg, tp)),
                 "mistral5: mtp sparse_mqa_attention", __FILE__, __LINE__);
             if (!st.ok()) return st;
         }

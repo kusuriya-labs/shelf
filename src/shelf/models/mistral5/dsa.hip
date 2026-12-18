@@ -723,7 +723,7 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
 // Maps M=16 Q heads 1:1 onto RDNA4 16x16x16 BF16 WMMA for both QK^T and PV, keeping persistent
 // O_acc[4] (32 VGPRs/wave) in registers across all 16-token KV tiles. Supports both final BF16
 // output and S3-F DCP partial FP32 (O_r, lse_r) output.
-template <bool kPartialLse>
+template <bool kPartialLse, bool kReplicated = false>
 __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
     const bf16_t* __restrict__ q,
     const std::uint8_t* __restrict__ kv_cache_fp8,
@@ -751,6 +751,7 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
     __shared__ float s_row_max[16];
     __shared__ float s_row_sum[16];
     __shared__ float s_corr[16];
+    __shared__ std::int32_t positions[kReplicated ? 2048 : 1];
 
     const std::uint32_t row = blockIdx.x;
     const std::uint32_t tid = threadIdx.x;
@@ -760,13 +761,15 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
     const std::uint32_t k_half = lane >> 4u;
 
     constexpr float kScale = 0.0625f; // 1 / sqrt(256)
-    const bf16_t* q_row = q + static_cast<std::size_t>(row) * 16u * 256u;
+    constexpr std::uint32_t heads = kReplicated ? 8u : 16u;
+    const std::size_t out_row = row + static_cast<std::size_t>(blockIdx.y) * gridDim.x;
+    const bf16_t* q_row = q + static_cast<std::size_t>(row) * heads * 256u;
 
     // 1. Preload scaled Q[16][256] into LDS once.
     for (std::uint32_t idx = tid; idx < 16u * 256u; idx += 128u) {
         const std::uint32_t qh = idx >> 8u;
         const std::uint32_t d = idx & 255u;
-        s_Q[qh][d] = f32_to_bf16_dsa(bf16_to_f32_dsa(q_row[idx]) * kScale).data;
+        s_Q[qh][d] = qh < heads ? f32_to_bf16_dsa(bf16_to_f32_dsa(q_row[idx]) * kScale).data : 0u;
     }
     if (tid < 16u) {
         s_row_max[tid] = -__int_as_float(0x7f800000);
@@ -782,12 +785,38 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
     }
 
     const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
-    const std::uint32_t count = has_indexer != 0u
+    std::uint32_t count = has_indexer != 0u
         ? topk_counts[row]
         : dcp_local_valid_len_dev(bp + row + 1u, dcp_rank, dcp_world, dcp_page_size);
     const std::int32_t* idx_row = has_indexer != 0u
         ? (topk_indices + static_cast<std::size_t>(row) * topk_stride)
         : nullptr;
+
+    // KV を複製した TP=2 でも DCP と同じ二組のページで部分和を計算する。
+    // 全位置を使う行は直接逆写像し、疎な行だけ選択順を保って振り分ける。
+    if constexpr (kReplicated) {
+        if (has_indexer != 0u && bp + row + 1u > topk_stride) {
+            __shared__ std::uint32_t selected;
+            if (wave == 0u) {
+                std::uint32_t n = 0u;
+                const auto valid = min(count, topk_stride);
+                for (std::uint32_t i = 0u; i < valid; i += 32u) {
+                    const auto pos = i + lane < valid ? idx_row[i + lane] : -1;
+                    const bool keep = pos >= 0 && dcp_page_owner_dev(pos, 2u, dcp_page_size) == blockIdx.y;
+                    const auto mask = static_cast<std::uint32_t>(__ballot(keep));
+                    if (keep) positions[n + __popc(mask & ((1u << lane) - 1u))] = pos;
+                    n += __popc(mask);
+                }
+                if (lane == 0u) selected = n;
+            }
+            __syncthreads();
+            count = selected;
+            idx_row = positions;
+        } else {
+            count = dcp_local_valid_len_dev(bp + row + 1u, blockIdx.y, 2u, dcp_page_size);
+            idx_row = nullptr;
+        }
+    }
 
     for (std::uint32_t tile_base = 0u; tile_base < count; tile_base += 16u) {
         const std::uint32_t valid_in_tile =
@@ -796,9 +825,10 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
         // 2. Cooperative load + FP8/BF16 dequant of 16 KV tokens into s_K and transposed s_VT.
         for (std::uint32_t tk = wave; tk < 16u; tk += 4u) {
             if (tk < valid_in_tile) {
-                const std::uint32_t pos = has_indexer != 0u
+                const std::uint32_t pos = idx_row != nullptr
                     ? static_cast<std::uint32_t>(idx_row[tile_base + tk])
-                    : (tile_base + tk);
+                    : (kReplicated ? dcp_global_pos_dev(tile_base + tk, blockIdx.y, 2u, dcp_page_size)
+                                   : tile_base + tk);
                 if (fp8_kv_cache != 0u) {
                     const std::uint8_t* kv_row = kv_cache_fp8 + static_cast<std::size_t>(pos) * kFp8KvRowBytes;
                     const float* sc = reinterpret_cast<const float*>(kv_row + 512u);
@@ -908,7 +938,8 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
             const float rsum = s_row_sum[qh];
             const float inv_sum = rsum > 0.0f ? (1.0f / rsum) : 0.0f;
             const float val = O_acc[dt][e] * inv_sum;
-            const std::size_t out_idx = (static_cast<std::size_t>(row) * 16u + qh) * 256u + d;
+            if (qh >= heads) continue;
+            const std::size_t out_idx = (out_row * heads + qh) * 256u + d;
             if constexpr (kPartialLse) {
                 partial_o_f32[out_idx] = (rsum > 0.0f) ? val : 0.0f;
             } else {
@@ -917,9 +948,9 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
         }
     }
     if constexpr (kPartialLse) {
-        if (tid < 16u) {
+        if (tid < heads) {
             const float rsum = s_row_sum[tid];
-            partial_lse_f32[static_cast<std::size_t>(row) * 16u + tid] =
+            partial_lse_f32[out_row * heads + tid] =
                 (rsum > 0.0f) ? (s_row_max[tid] + logf(rsum)) : -__int_as_float(0x7f800000);
         }
     }
@@ -1279,9 +1310,26 @@ hipError_t launch_sparse_mqa_attention(
     std::uint32_t dcp_rank,
     std::uint32_t dcp_world,
     std::uint32_t dcp_page_size,
-    const Mistral5StepDescriptor* step_desc) {
+    const Mistral5StepDescriptor* step_desc,
+    bool split_replicated) {
     if (rows == 0u || num_q_heads == 0u) return hipSuccess;
 
+    if (split_replicated) {
+        if (num_q_heads != 8u || num_kv_heads != 1u || head_dim != 256u || dcp_world != 1u ||
+            !dcp_page_size || !partial_o_f32 || !partial_lse_f32 || !output ||
+            (has_indexer && (!topk_indices || !topk_counts || !topk_stride || topk_stride > 2048u))) {
+            return hipErrorInvalidValue;
+        }
+        hipLaunchKernelGGL(
+            (mistral5_sparse_mqa_attn_16q_wmma_kernel<true, true>),
+            dim3(rows, 2u), dim3(128u), 0u, stream,
+            q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
+            fp8_kv_cache ? 1u : 0u, topk_indices, topk_counts,
+            has_indexer ? 1u : 0u, nullptr, partial_o_f32, partial_lse_f32,
+            base_pos, topk_stride, 0u, 1u, dcp_page_size, step_desc);
+        if (const auto err = hipGetLastError(); err != hipSuccess) return err;
+        return launch_tp2_local_merge(partial_o_f32, partial_lse_f32, output, rows, stream);
+    }
     const bool is_partial = (partial_o_f32 != nullptr && partial_lse_f32 != nullptr);
     if (num_q_heads == 16u && num_kv_heads == 1u && head_dim == 256u) {
         if (is_partial) {
