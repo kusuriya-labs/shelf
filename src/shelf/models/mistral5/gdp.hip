@@ -617,7 +617,7 @@ __global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_prep_wmma_kernel(
 
     if (tid == 0u) {
         const float gvm = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
-        s_vscale = gvm > 0.0f ? (gvm * (1.0f / 64.0f)) : 1.0f;
+        s_vscale = gvm > 1e-30f ? (gvm * (1.0f / 64.0f)) : 1.0f;
     }
     __syncthreads();
 
@@ -693,11 +693,12 @@ __global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_prep_wmma_kernel(
             amax = fmaxf(amax, fabsf(v_aw));
         }
         amax = wave32_max_gdp(amax);
-        const float rsc = amax > 0.0f ? (amax * (1.0f / 64.0f)) : 1.0f;
-        const float inv_rsc = 1.0f / rsc;
-        if (lane == 0u) s_row_scale[i] = (i < L_act) ? rsc : 0.0f;
+        const bool active_row = (i < L_act) && (amax > 1e-30f);
+        const float rsc = active_row ? (amax * (1.0f / 64.0f)) : 1.0f;
+        const float inv_rsc = active_row ? (1.0f / rsc) : 0.0f;
+        if (lane == 0u) s_row_scale[i] = active_row ? rsc : 0.0f;
         for (std::uint32_t j = lane; j < kWyL; j += 32u) {
-            const float v_aw = (i < L_act && j <= i) ? (s_A[i][j] * s_beta_expG[j]) : 0.0f;
+            const float v_aw = (active_row && j <= i) ? (s_A[i][j] * s_beta_expG[j]) : 0.0f;
             s_A16[i][j] = static_cast<_Float16>(v_aw * inv_rsc);
         }
     }
@@ -708,7 +709,7 @@ __global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_prep_wmma_kernel(
         for (std::uint32_t i = 0u; i < L_act; ++i) {
             wmax_r = fmaxf(wmax_r, s_row_scale[i]);
         }
-        const float wsc = wmax_r > 0.0f ? wmax_r : 1.0f;
+        const float wsc = wmax_r > 1e-30f ? wmax_r : 1.0f;
         s_wscale = wsc;
         meta_out[1] = wsc;
     }
@@ -779,11 +780,12 @@ __global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_prep_wmma_kernel(
             amax = fmaxf(amax, fabsf(v_au));
         }
         amax = wave32_max_gdp(amax);
-        const float rsc = amax > 0.0f ? (amax * (1.0f / 64.0f)) : 1.0f;
-        const float inv_rsc = 1.0f / rsc;
-        if (lane == 0u) s_row_scale[i] = rsc;
+        const bool active_u = (i < L_act) && (amax > 1e-30f);
+        const float rsc = active_u ? (amax * (1.0f / 64.0f)) : 1.0f;
+        const float inv_rsc = active_u ? (1.0f / rsc) : 0.0f;
+        if (lane == 0u) s_row_scale[i] = active_u ? rsc : 0.0f;
         for (std::uint32_t j = lane; j < kWyL; j += 32u) {
-            const float v_au = (i < L_act && j <= i) ? (s_A[i][j] * s_beta[j]) : 0.0f;
+            const float v_au = (active_u && j <= i) ? (s_A[i][j] * s_beta[j]) : 0.0f;
             s_A16[i][j] = static_cast<_Float16>(v_au * inv_rsc);
         }
     }
@@ -925,7 +927,7 @@ __global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_scan_wmma_kernel(
 
         if (tid == 0u) {
             const float gm = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
-            s_scale = gm > 0.0f ? (gm * (1.0f / 64.0f)) : 1.0f;
+            s_scale = gm > 1e-30f ? (gm * (1.0f / 64.0f)) : 1.0f;
         }
         __syncthreads();
 
@@ -995,7 +997,7 @@ __global__ void __launch_bounds__(128) mistral5_gdp_prefill_wy_scan_wmma_kernel(
 
         if (tid == 0u) {
             const float ghm = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
-            s_scale = ghm > 0.0f ? (ghm * (1.0f / 64.0f)) : 1.0f;
+            s_scale = ghm > 1e-30f ? (ghm * (1.0f / 64.0f)) : 1.0f;
         }
         __syncthreads();
 
