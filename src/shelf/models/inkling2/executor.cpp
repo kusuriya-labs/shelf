@@ -1089,6 +1089,28 @@ Status Executor::record(hipStream_t s) {
     return hip_status(hipGetLastError(), "inkling2 decode launch");
 }
 
+Status Executor::configure_meta_guard(const Inkling2McuMetaPolicy& policy,
+                                      std::span<const std::uint32_t> epistemic_token_ids) {
+    if (!mcu_ || !mcu_->valid()) {
+        return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);
+    }
+    return mcu_->configure_meta_guard(policy, epistemic_token_ids, stream_);
+}
+
+Status Executor::reset_meta_guard() {
+    if (!mcu_ || !mcu_->valid()) return Status::make_ok();
+    return mcu_->reset_meta_guard(stream_);
+}
+
+Inkling2McuMetaState Executor::meta_snapshot() const noexcept {
+    if (!mcu_ || !mcu_->valid()) return Inkling2McuMetaState{};
+    return mcu_->meta_snapshot();
+}
+
+bool Executor::meta_guard_enabled() const noexcept {
+    return mcu_ != nullptr && mcu_->meta_guard_enabled();
+}
+
 Status Executor::shutdown() {
     Status st = Status::make_ok();
     std::optional<gpu::ScopedDevice> scope;

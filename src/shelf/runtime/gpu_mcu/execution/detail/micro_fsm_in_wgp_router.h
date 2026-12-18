@@ -7,6 +7,7 @@ struct alignas(64) McuWgpMailbox {
     const ::shelf::kernel::MoeCombineHyperApplyArgs* combine_args;
     const McuMtpAcceptArgs* mtp_accept_args;
     const McuMtpDraftStepArgs* mtp_draft_step_args;
+    const McuMetaGuardArgs* meta_guard_args;
     McuRuntimeNodeBinding* runtime_bindings;
     uint32_t wait_ema[64];
 };
