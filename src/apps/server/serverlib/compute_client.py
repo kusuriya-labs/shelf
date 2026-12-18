@@ -103,6 +103,7 @@ class ComputeCapabilities:
     batch_frames: bool = False
     max_seq_len_auto: Optional[bool] = None
     kv_cache_dtype: Optional[str] = None
+    mtp_kv_cache_dtype: Optional[str] = None
     kv_cache_dtype_auto: Optional[bool] = None
     kv_tier: Optional[bool] = None
     mtp_enabled: Optional[bool] = None
@@ -129,6 +130,7 @@ class ComputeCapabilities:
         max_seq_len_auto = raw_max_seq_auto if isinstance(raw_max_seq_auto, bool) else None
         raw_kv_dtype = caps.get("kv_cache_dtype")
         kv_cache_dtype = raw_kv_dtype if isinstance(raw_kv_dtype, str) and raw_kv_dtype else None
+        raw_mtp_kv = caps.get("mtp_kv_cache_dtype")
         raw_kv_auto = caps.get("kv_cache_dtype_auto")
         kv_cache_dtype_auto = raw_kv_auto if isinstance(raw_kv_auto, bool) else None
         raw_kv_tier = caps.get("kv_tier")
@@ -173,6 +175,7 @@ class ComputeCapabilities:
             max_seq_len=max_seq_len,
             max_seq_len_auto=max_seq_len_auto,
             kv_cache_dtype=kv_cache_dtype,
+            mtp_kv_cache_dtype=raw_mtp_kv if isinstance(raw_mtp_kv, str) and raw_mtp_kv else None,
             kv_cache_dtype_auto=kv_cache_dtype_auto,
             kv_tier=kv_tier,
             mtp_enabled=mtp_enabled,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/kernels/kv_types.h>
 
 #include <cstdint>
 #include <optional>
@@ -75,10 +76,30 @@ enum class MkMode : std::uint8_t {
     Off = 2u,
 };
 
+enum class KvCachePolicy : std::uint8_t {
+    Auto = 0u,
+    Fp8 = 1u,
+    Bf16 = 2u,
+    RotG4 = 3u,
+};
+
+struct KvCacheSpec {
+    KvCachePolicy policy = KvCachePolicy::Auto;
+    kernel::RotG4KVCacheFormat rotg4{};
+    KvCachePolicy mtp_policy = KvCachePolicy::Auto;
+    kernel::RotG4KVCacheFormat mtp_rotg4{};
+};
+
+struct ResolvedKvCacheFormat {
+    kernel::KVCacheDType dtype = kernel::KVCacheDType::BF16;
+    kernel::RotG4KVCacheFormat rotg4{};
+};
+
 inline constexpr std::uint32_t kDcpPageSize = 16u;
 inline constexpr std::uint32_t kMistral5MaxMtpDepth = 3u;
 inline constexpr std::uint32_t kGdpSnapshotSlots = 4u;
 inline constexpr std::uint32_t kMaxTpRanks = 4u;
+inline constexpr std::uint32_t kMistral5MaxSeqLenCap = 8388608u;
 
 struct DcpPagePlan {
     bool enabled = false;
@@ -353,6 +374,21 @@ Result<Mxfp8Mode> parse_mxfp8_mode(const std::string& text);
 Result<GraphMode> parse_graph_mode(const std::string& text);
 Result<DynKMode> parse_dyn_k_mode(const std::string& text);
 Result<MkMode> parse_mk_mode(const std::string& text);
+Result<KvCacheSpec> parse_kv_cache_dtype(const std::string& text);
+Status parse_mtp_kv_cache_dtype(const std::string& text, KvCacheSpec& spec);
+Result<ResolvedKvCacheFormat> resolve_main_kv_format(
+    const Mistral5Config& cfg,
+    const KvCacheSpec& spec,
+    bool force_bf16_kv = false);
+Result<ResolvedKvCacheFormat> resolve_mtp_kv_format(
+    const Mistral5Config& cfg,
+    const KvCacheSpec& spec,
+    bool force_bf16_kv,
+    const ResolvedKvCacheFormat& main_fmt);
+std::string format_kv_cache_dtype(const ResolvedKvCacheFormat& fmt);
+std::uint32_t kv_cache_row_bytes(
+    const ResolvedKvCacheFormat& fmt,
+    std::uint32_t head_dim) noexcept;
 bool resolve_mxfp8_enabled(Mxfp8Mode mode) noexcept;
 bool resolve_graph_enabled(GraphMode mode, std::uint32_t tp_size, bool p2p_enabled) noexcept;
 bool resolve_dyn_k_enabled(DynKMode mode) noexcept;

@@ -28,6 +28,7 @@ struct BackendConfig {
     std::uint32_t max_concurrent_requests = 1u;
     std::size_t arena_bytes_per_rank = 0u;
     bool force_bf16_kv = false;
+    KvCacheSpec kv_cache_spec{};
     bool validate_qscales = true;
     bool enable_mtp = true;
     std::int32_t mtp_drafts = -1;

@@ -127,6 +127,7 @@ class ReplicaRouter:
                 max_seq_len=min((n for n in max_seq_lens if n is not None), default=None),
                 max_seq_len_auto=common_capability("max_seq_len_auto"),
                 kv_cache_dtype=common_capability("kv_cache_dtype"),
+                mtp_kv_cache_dtype=common_capability("mtp_kv_cache_dtype"),
                 kv_cache_dtype_auto=common_capability("kv_cache_dtype_auto"),
                 kv_tier=common_capability("kv_tier"),
                 mtp_enabled=common_capability("mtp_enabled"),

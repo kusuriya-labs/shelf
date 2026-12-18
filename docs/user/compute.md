@@ -24,7 +24,9 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
     --input-ids-file input_ids.txt --new-tokens 32 --kv-cache-dtype auto
 ```
 
-`--device` に重複のない 1、2、4 個の番号を指定すると、その台数でテンソル並列を行う。95B の重みは 32 GiB の GPU 1 台には収まらない。入力と生成の合計は `--max-seq-len`（既定 4096）以内にする。KV の `auto` は対応する設定で FP8、それ以外で BF16 を選ぶ。`bf16` は KV だけを切り替え、DSA の索引はモデル設定に従う。単発実行の既定は貪欲生成で、EOS（2）または生成上限で止まる。`--dump-logits` は最後の生成に使った FP32 ロジットを書き出す。全オプションは `build/shelf-compute mistral5 --help` で確認できる。
+`--device` に重複のない 1、2、4 個の番号を指定すると、その台数でテンソル並列を行う。95B の重みは 32 GiB の GPU 1 台には収まらない。入力と生成の合計は `--max-seq-len`（既定は自動で最大 4096、明示指定は最大 8,388,608）以内にする。`--kv-cache-dtype` は `auto`・`fp8`・`bf16`・`rotg4`（`rotg4:k4v4` / `rotg4:k5v4`、末尾 `:s16` または `:s0` で Sink 16 トークン保護を制御）を指定できる。`auto` はモデル設定に従い FP8（未設定時は BF16）を選ぶ。`--mtp-kv-cache-dtype` は MTP 層の KV 形式を `auto`・`fp8`・`bf16`・`rotg4[:k4v4|k5v4][:s0|s16]` から選択し、`auto` では主層が `rotg4` のときに自動で `fp8`、主層が `bf16` のときは `bf16`、それ以外ではモデル設定に従う。`rotg4` や `bf16` の切り替えは MQA KV のみに適用され、DSA の索引 K（128D）はモデル設定（FP8）を維持する。単発実行の既定は貪欲生成で、EOS（2）または生成上限で止まる。`--dump-logits` は最後の生成に使った FP32 ロジットを書き出す。全オプションは `build/shelf-compute mistral5 --help` で確認できる。
+
+`--max-seq-len` はリクエストごとの上限で、複数のリクエストは空き VRAM に合わせて確保したページを共有する。`stats` の `kv.capacity_tokens` で合計容量を確認できる。Mistral 5 で `--arena-gib` を正の値に固定した場合はページを自動削減せず、全スロット分の見積もりが指定容量を超えると起動前にエラーを返す。モデルの学習範囲を超える設定での出力品質は保証されない。`pong.capabilities` の `kv_cache_dtype` と `mtp_kv_cache_dtype` は確保済みの形式を返す。MTP 未ロード時は `disabled` と表示する。形式の変更には再起動が必要で、`reconfigure` では下書き数と動的制御のみ変更できる。
 
 [EXL3-INT8 変換済みの重み](quantize.md)も同じコマンドで読み込める。`--dcp auto` は 2 台または 4 台で KV と DSA 索引のページを分配する。`--dcp off` で各 GPU に全ページを置く。複数 GPU での HIP Graph は起動時に P2P の疎通を確認できた場合に使う。ホスト経由に切り替わると、標準入出力の `stats` で `p2p_enabled` が `false` になる。HIP Graph を無効にする場合は `SHELF_MISTRAL5_GRAPH=off` を指定する。
 

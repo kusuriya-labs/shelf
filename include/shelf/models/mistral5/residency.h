@@ -234,6 +234,8 @@ struct RankStatePool {
     std::uint32_t seq_len = 0u;
     std::uint32_t mtp_seq_len = 0u;
     DcpPagePlan dcp{};
+    ResolvedKvCacheFormat kv_format{};
+    ResolvedKvCacheFormat mtp_kv_format{};
     bool fp8_kv_cache = false;
     bool fp8_indexer = false;
     bool mtp_fp8_kv_cache = false;
@@ -274,15 +276,22 @@ struct RankStatePool {
     std::vector<std::uint8_t*> mqa_kv_fp8;
     std::vector<bf16_t*> mqa_k_bf16;
     std::vector<bf16_t*> mqa_v_bf16;
+    std::vector<std::uint8_t*> mqa_k_rotg4;
+    std::vector<std::uint8_t*> mqa_v_rotg4;
+    std::vector<std::uint16_t*> mqa_k_sink;
+    std::vector<std::uint16_t*> mqa_v_sink;
 
     std::vector<std::uint8_t*> dsa_k_fp8;
     std::vector<float*> dsa_k_fp8_scales;
     std::vector<bf16_t*> dsa_k_bf16;
 
-    // Stage 4: MTP per-layer KV & DSA Indexer pools (fp8_kv_cache=false -> BF16 KV, DCP-sharded).
     std::vector<std::uint8_t*> mtp_mqa_kv_fp8;
     std::vector<bf16_t*> mtp_mqa_k_bf16;
     std::vector<bf16_t*> mtp_mqa_v_bf16;
+    std::vector<std::uint8_t*> mtp_mqa_k_rotg4;
+    std::vector<std::uint8_t*> mtp_mqa_v_rotg4;
+    std::vector<std::uint16_t*> mtp_mqa_k_sink;
+    std::vector<std::uint16_t*> mtp_mqa_v_sink;
     std::vector<std::uint8_t*> mtp_dsa_k_fp8;
     std::vector<float*> mtp_dsa_k_fp8_scales;
     std::vector<bf16_t*> mtp_dsa_k_bf16;
@@ -443,6 +452,7 @@ struct ResidencyOptions {
     std::uint32_t max_concurrent_requests = 1u;
     std::size_t arena_bytes_per_rank = 0u;
     bool force_bf16_kv = false;
+    KvCacheSpec kv_cache_spec{};
     bool validate_qscales = true;
     bool enable_mtp = true;
     DcpMode dcp_mode = DcpMode::Auto;
@@ -523,6 +533,7 @@ struct RankVramBreakdown {
     std::size_t gdp_state_bytes = 0u;
     std::size_t gdp_snapshot_ring_bytes = 0u;
     std::size_t kv_cache_bytes = 0u;
+    std::size_t kv_sink_bytes = 0u;
     std::size_t dsa_indexer_bytes = 0u;
     std::size_t mtp_kv_dsa_bytes = 0u;
     std::size_t workspace_bytes = 0u;
@@ -537,6 +548,25 @@ struct RankVramBreakdown {
     std::size_t mxfp8_vram_saved_bytes = 0u;
 };
 
+inline constexpr std::size_t kMistral5AutoTrimHeadroomBytes = 1280ull * 1024ull * 1024ull;
+inline constexpr std::size_t kMistral5MinP2pRuntimeHeadroomBytes = 768ull * 1024ull * 1024ull;
+inline constexpr std::size_t kMistral5MinSingleGpuRuntimeHeadroomBytes = 256ull * 1024ull * 1024ull;
+
+struct KvAutoTrimPlan {
+    std::uint32_t total_local_pages = 0u;
+    std::size_t arena_bytes = 0u;
+    std::size_t communication_bytes = 0u;
+    std::size_t runtime_headroom_bytes = 0u;
+    bool fits = false;
+};
+
+KvAutoTrimPlan plan_rank_kv_pages_and_arena(
+    const RankVramBreakdown& est_full,
+    std::uint32_t max_slots,
+    std::uint32_t per_slot_local_pages,
+    std::size_t free_vram_bytes,
+    std::uint32_t tp_size) noexcept;
+
 RankVramBreakdown estimate_rank_vram_breakdown(
     const Mistral5Config& config,
     const TpShardPlan& tp,
@@ -547,7 +577,8 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     std::uint32_t num_concurrent_requests = 1u,
     bool include_mtp_kv = false,
     std::uint32_t dcp_page_size = kDcpPageSize,
-    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto);
+    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto,
+    KvCacheSpec kv_cache_spec = {});
 
 std::size_t estimate_rank_vram_bytes(
     const Mistral5Config& config,
@@ -557,6 +588,7 @@ std::size_t estimate_rank_vram_bytes(
     bool force_bf16_kv,
     DcpMode dcp_mode = DcpMode::Auto,
     std::uint32_t num_concurrent_requests = 1u,
-    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto);
+    Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto,
+    KvCacheSpec kv_cache_spec = {});
 
 }

@@ -372,6 +372,8 @@ def build_compute_argv(opts) -> list[str]:
             argv.append("--no-mtp")
         if requested_drafts is not None:
             argv += ["--mtp-drafts", str(requested_drafts)]
+        if getattr(opts, "mtp_kv_cache_dtype", "auto") != "auto":
+            argv += ["--mtp-kv-cache-dtype", opts.mtp_kv_cache_dtype]
         if opts.arena_gib not in (None, "auto"):
             argv += ["--arena-gib", str(opts.arena_gib)]
         return argv
@@ -1123,6 +1125,12 @@ def kv_cache_dtype_value(text: str):
     )
 
 
+def mtp_kv_cache_dtype_value(text: str):
+    if text == "octave":
+        raise argparse.ArgumentTypeError("Mistral 5 の MTP KV は octave に対応していません")
+    return kv_cache_dtype_value(text)
+
+
 def max_seq_len_value(text: str):
     if text == "auto":
         return "auto"
@@ -1246,6 +1254,8 @@ def parse_args(argv=None):
     parser.add_argument("--kv-cache-dtype", default="auto",
                         type=kv_cache_dtype_value,
                         help="KV cache dtype: auto | bf16 | fp8 | octave | rotg4[:k4v4|k5v4][:s0|s16] (default auto; resolved by shelf-compute)")
+    parser.add_argument("--mtp-kv-cache-dtype", default="auto", type=mtp_kv_cache_dtype_value,
+                        help="Mistral 5 MTP KV cache dtype: auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s0|s16]")
     parser.add_argument("--kv-vram-tokens", type=int, default=None,
                         help="cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)")
     parser.add_argument("--kv-vram-sink-tokens", type=int, default=None,
@@ -1743,13 +1753,17 @@ async def _serve(opts) -> int:
     non_reasoning = is_plamo or is_hunyuan_dense
     is_hy4 = model_type == "hy_v4_flash"
     is_mistral5 = model_type == "mistral5"
+    if not is_mistral5 and opts.mtp_kv_cache_dtype != "auto":
+        raise SystemExit("--mtp-kv-cache-dtype は Mistral 5 専用です")
     if is_mistral5:
+        kv_ok = (opts.kv_cache_dtype in ("auto", "fp8", "bf16") or
+                 opts.kv_cache_dtype.startswith("rotg4"))
         if (opts.expert_parallel != 1 or opts.pipeline_parallel != 1 or opts.backbone_tp or
                 opts.ngram or opts.mtp_dir or opts.dflash2_model_dir or
                 opts.kv_tier_dir or opts.logit_bias_file or opts.ja_langmix_guard or
-                opts.kv_cache_dtype not in ("auto", "fp8", "bf16") or opts.reasoning_budget_tokens or
+                not kv_ok or opts.reasoning_budget_tokens or
                 opts.default_presence_penalty):
-            raise SystemExit("Mistral 5 は TP と auto / fp8 / bf16 KV によるテキスト生成に対応します")
+            raise SystemExit("Mistral 5 は TP と auto / fp8 / bf16 / rotg4 KV によるテキスト生成に対応します")
         if opts.max_concurrent_requests > 16:
             raise SystemExit("Mistral 5 の同時リクエスト数は 16 以下にしてください")
         opts.prefix_cache = 0
@@ -2064,6 +2078,8 @@ async def _serve(opts) -> int:
         "pipeline_parallel": opts.pipeline_parallel,
         "parallel_mode": "auto" if getattr(opts, "_parallel_auto", False) else "explicit",
         "kv_cache_dtype": opts.kv_cache_dtype,
+        **({"mtp_kv_cache_dtype": getattr(compute.capabilities, "mtp_kv_cache_dtype", None)}
+           if is_mistral5 else {}),
         "kv_cache_dtype_mode": "auto" if opts._kv_cache_dtype_auto else "explicit",
         "working_set_reserve_gib": opts.working_set_reserve_gib,
         "prefix_cache_strategy": opts.prefix_cache_strategy,

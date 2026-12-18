@@ -97,6 +97,7 @@ def test_capabilities_pong_and_replica_router_propagation():
             "max_seq_len": 131072,
             "max_seq_len_auto": True,
             "kv_cache_dtype": "rotg4:k4v4",
+            "mtp_kv_cache_dtype": "fp8",
             "kv_cache_dtype_auto": True,
             "kv_tier": True,
             "mtp_enabled": True,
@@ -112,6 +113,7 @@ def test_capabilities_pong_and_replica_router_propagation():
     caps = ComputeCapabilities.from_pong(pong)
     assert caps.kv_cache_dtype == "rotg4:k4v4"
     assert caps.kv_cache_dtype_auto is True
+    assert caps.mtp_kv_cache_dtype == "fp8"
     assert caps.kv_tier is True
     assert caps.mtp_enabled is True
     assert caps.mtp_auto is True
@@ -141,6 +143,7 @@ def test_capabilities_pong_and_replica_router_propagation():
     router = ReplicaRouter([StubReplica(caps), StubReplica(caps)], devices=["0", "1"])
     asyncio.run(router.start())
     assert router.capabilities.kv_cache_dtype == "rotg4:k4v4"
+    assert router.capabilities.mtp_kv_cache_dtype == "fp8"
     assert router.capabilities.mtp_enabled is True
     assert router.capabilities.mtp_drafts == 2
     assert router.capabilities.spec_mode == "mtp"

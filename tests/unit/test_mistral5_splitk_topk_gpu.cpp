@@ -1015,6 +1015,469 @@ int test_gpu_gumbel_coupled_sampling(TestCtx& ctx, hipStream_t stream) {
     return 0;
 }
 
+int test_and_bench_rotg4_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) {
+    constexpr std::uint32_t kHeads = 16u;
+    constexpr std::uint32_t kDim = 256u;
+    constexpr std::uint32_t kSeq = 2067u;
+    constexpr std::uint32_t kRows = 4u;
+    constexpr std::uint32_t kPageSize = kDcpPageSize;
+    constexpr std::uint32_t kSlots = 4u;
+    constexpr std::uint32_t kPagesPerSlot = (kSeq + kPageSize - 1u) / kPageSize;
+    constexpr std::uint32_t kTotalPages = kSlots * kPagesPerSlot;
+    constexpr std::uint32_t kTotalTokens = kTotalPages * kPageSize;
+
+    std::uint32_t rng = 0x51a7c319u;
+    std::vector<bf16_t> h_k(static_cast<std::size_t>(kSeq) * kDim);
+    std::vector<bf16_t> h_v(static_cast<std::size_t>(kSeq) * kDim);
+    std::vector<bf16_t> h_q(static_cast<std::size_t>(kRows) * kHeads * kDim);
+    for (auto& x : h_k) x = f32_to_bf16(rand_f32(rng, -1.5f, 1.5f));
+    for (auto& x : h_v) x = f32_to_bf16(rand_f32(rng, -1.5f, 1.5f));
+    for (auto& x : h_q) x = f32_to_bf16(rand_f32(rng, -1.5f, 1.5f));
+
+    bf16_t* d_k_in = nullptr;
+    bf16_t* d_v_in = nullptr;
+    bf16_t* d_q = nullptr;
+    bf16_t* d_q4 = nullptr;
+    bf16_t* d_q8 = nullptr;
+    bf16_t* d_k_bf16 = nullptr;
+    bf16_t* d_v_bf16 = nullptr;
+    bf16_t* d_out_ref = nullptr;
+    bf16_t* d_out_rot = nullptr;
+    bf16_t* d_out_sp = nullptr;
+    bf16_t* d_out_hd = nullptr;
+    bf16_t* d_out_rep = nullptr;
+    float* d_part_o0 = nullptr;
+    float* d_part_lse0 = nullptr;
+    float* d_part_o1 = nullptr;
+    float* d_part_lse1 = nullptr;
+    float* d_split_o = nullptr;
+    float* d_split_lse = nullptr;
+    std::uint8_t* d_k_rot = nullptr;
+    std::uint8_t* d_v_rot = nullptr;
+    std::uint8_t* d_k_rot_dcp0 = nullptr;
+    std::uint8_t* d_v_rot_dcp0 = nullptr;
+    std::uint8_t* d_k_rot_dcp1 = nullptr;
+    std::uint8_t* d_v_rot_dcp1 = nullptr;
+    std::uint16_t* d_k_sink = nullptr;
+    std::uint16_t* d_v_sink = nullptr;
+    std::uint16_t* d_k_sink0 = nullptr;
+    std::uint16_t* d_v_sink0 = nullptr;
+    std::uint16_t* d_k_sink1 = nullptr;
+    std::uint16_t* d_v_sink1 = nullptr;
+    std::int32_t* d_page_table = nullptr;
+    Mistral5StepDescriptor* d_step_desc = nullptr;
+
+    HIP_OK(hipMalloc(&d_k_in, h_k.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_v_in, h_v.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_q, h_q.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_q4, static_cast<std::size_t>(kRows) * 4u * kDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_q8, static_cast<std::size_t>(kRows) * 8u * kDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_k_bf16, static_cast<std::size_t>(kTotalTokens) * kDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_v_bf16, static_cast<std::size_t>(kTotalTokens) * kDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_out_ref, h_q.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_out_rot, h_q.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_out_sp, h_q.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_out_hd, h_q.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_out_rep, static_cast<std::size_t>(kRows) * 8u * kDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_part_o0, static_cast<std::size_t>(kRows) * kHeads * kDim * 2u * sizeof(float)));
+    HIP_OK(hipMalloc(&d_part_lse0, static_cast<std::size_t>(kRows) * kHeads * 2u * sizeof(float)));
+    HIP_OK(hipMalloc(&d_part_o1, static_cast<std::size_t>(kRows) * kHeads * kDim * sizeof(float)));
+    HIP_OK(hipMalloc(&d_part_lse1, static_cast<std::size_t>(kRows) * kHeads * sizeof(float)));
+    HIP_OK(hipMalloc(&d_split_o, static_cast<std::size_t>(kMqaSplitKMaxSlots) * kHeads * kDim * sizeof(float)));
+    HIP_OK(hipMalloc(&d_split_lse, static_cast<std::size_t>(kMqaSplitKMaxSlots) * kHeads * sizeof(float)));
+    HIP_OK(hipMalloc(&d_k_rot, static_cast<std::size_t>(kTotalTokens) * 168u));
+    HIP_OK(hipMalloc(&d_v_rot, static_cast<std::size_t>(kTotalTokens) * 136u));
+    HIP_OK(hipMalloc(&d_k_rot_dcp0, static_cast<std::size_t>(kTotalTokens) * 168u));
+    HIP_OK(hipMalloc(&d_v_rot_dcp0, static_cast<std::size_t>(kTotalTokens) * 136u));
+    HIP_OK(hipMalloc(&d_k_rot_dcp1, static_cast<std::size_t>(kTotalTokens) * 168u));
+    HIP_OK(hipMalloc(&d_v_rot_dcp1, static_cast<std::size_t>(kTotalTokens) * 136u));
+    HIP_OK(hipMalloc(&d_k_sink, static_cast<std::size_t>(kSlots) * 16u * kDim * sizeof(std::uint16_t)));
+    HIP_OK(hipMalloc(&d_v_sink, static_cast<std::size_t>(kSlots) * 16u * kDim * sizeof(std::uint16_t)));
+    HIP_OK(hipMalloc(&d_k_sink0, static_cast<std::size_t>(kSlots) * 16u * kDim * sizeof(std::uint16_t)));
+    HIP_OK(hipMalloc(&d_v_sink0, static_cast<std::size_t>(kSlots) * 16u * kDim * sizeof(std::uint16_t)));
+    HIP_OK(hipMalloc(&d_k_sink1, static_cast<std::size_t>(kSlots) * 16u * kDim * sizeof(std::uint16_t)));
+    HIP_OK(hipMalloc(&d_v_sink1, static_cast<std::size_t>(kSlots) * 16u * kDim * sizeof(std::uint16_t)));
+    HIP_OK(hipMalloc(&d_page_table, static_cast<std::size_t>(kSlots) * kPagesPerSlot * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_step_desc, sizeof(Mistral5StepDescriptor)));
+
+    HIP_OK(hipMemcpyAsync(d_k_in, h_k.data(), h_k.size() * sizeof(bf16_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_v_in, h_v.data(), h_v.size() * sizeof(bf16_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(bf16_t), hipMemcpyHostToDevice, stream));
+    std::vector<bf16_t> h_q4(static_cast<std::size_t>(kRows) * 4u * kDim);
+    std::vector<bf16_t> h_q8(static_cast<std::size_t>(kRows) * 8u * kDim);
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        std::memcpy(h_q4.data() + static_cast<std::size_t>(r) * 4u * kDim,
+                    h_q.data() + static_cast<std::size_t>(r) * kHeads * kDim,
+                    4u * kDim * sizeof(bf16_t));
+        std::memcpy(h_q8.data() + static_cast<std::size_t>(r) * 8u * kDim,
+                    h_q.data() + static_cast<std::size_t>(r) * kHeads * kDim,
+                    8u * kDim * sizeof(bf16_t));
+    }
+    HIP_OK(hipMemcpyAsync(d_q4, h_q4.data(), h_q4.size() * sizeof(bf16_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_q8, h_q8.data(), h_q8.size() * sizeof(bf16_t), hipMemcpyHostToDevice, stream));
+
+    std::vector<std::int32_t> h_pt(static_cast<std::size_t>(kSlots) * kPagesPerSlot, 0);
+    for (std::uint32_t s = 0u; s < kSlots; ++s) {
+        for (std::uint32_t p = 0u; p < kPagesPerSlot; ++p) {
+            h_pt[static_cast<std::size_t>(s) * kPagesPerSlot + p] =
+                static_cast<std::int32_t>((s * kPagesPerSlot + (kPagesPerSlot - 1u - p)) % kTotalPages);
+        }
+    }
+    HIP_OK(hipMemcpyAsync(d_page_table, h_pt.data(), h_pt.size() * sizeof(std::int32_t), hipMemcpyHostToDevice, stream));
+
+    const std::uint32_t test_slot = 2u;
+    HIP_OK(launch_kv_write_bf16(
+        d_k_in, d_v_in, d_k_bf16, d_v_bf16, 0u, kSeq, 1u, kDim, stream,
+        0u, 1u, kPageSize, nullptr, nullptr, d_page_table, kPagesPerSlot, test_slot));
+    HIP_OK(launch_sparse_mqa_attention(
+        d_q, nullptr, d_k_bf16, d_v_bf16, false, nullptr, nullptr, false,
+        d_out_ref, kSeq - kRows, kRows, kSeq, kHeads, 1u, kDim, stream,
+        nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr,
+        d_page_table, kPagesPerSlot, test_slot, nullptr, nullptr, 0u, 0));
+    HIP_OK(hipStreamSynchronize(stream));
+
+    std::vector<bf16_t> h_ref_b(h_q.size());
+    HIP_OK(hipMemcpy(h_ref_b.data(), d_out_ref, h_ref_b.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+    std::vector<float> h_ref(h_ref_b.size());
+    for (std::size_t i = 0u; i < h_ref.size(); ++i) h_ref[i] = bf16_to_f32(h_ref_b[i]);
+
+    const shelf::kernel::RotG4KVCacheFormat fmts[4] = {
+        {4u, 4u, 16u},
+        {4u, 4u, 0u},
+        {5u, 4u, 16u},
+        {5u, 4u, 0u},
+    };
+    for (const auto& fmt : fmts) {
+        const std::string tag = "k" + std::to_string(fmt.k_bits) + "v4:s" + std::to_string(fmt.sink_tokens);
+        std::uint16_t* ks = fmt.sink_tokens > 0u ? d_k_sink : nullptr;
+        std::uint16_t* vs = fmt.sink_tokens > 0u ? d_v_sink : nullptr;
+        HIP_OK(launch_kv_write_rotg4(
+            d_k_in, d_v_in, d_k_rot, d_v_rot, ks, vs, fmt, 0u, kSeq, 1u, stream,
+            0u, 1u, kPageSize, nullptr, nullptr, d_page_table, kPagesPerSlot, test_slot));
+
+        HIP_OK(launch_sparse_mqa_attention_rotg4(
+            d_q, d_k_rot, d_v_rot, ks, vs, fmt, nullptr, nullptr, false,
+            d_out_rot, kSeq - kRows, kRows, kSeq, kHeads, 1u, kDim, stream,
+            nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr,
+            d_page_table, kPagesPerSlot, test_slot, d_split_o, d_split_lse, kMqaSplitKMaxSlots, 0));
+
+        HIP_OK(launch_sparse_mqa_attention_rotg4(
+            d_q, d_k_rot, d_v_rot, ks, vs, fmt, nullptr, nullptr, false,
+            d_out_sp, kSeq - kRows, kRows, kSeq, kHeads, 1u, kDim, stream,
+            nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr,
+            d_page_table, kPagesPerSlot, test_slot, d_split_o, d_split_lse, kMqaSplitKMaxSlots, 1));
+
+        HIP_OK(launch_sparse_mqa_attention_rotg4(
+            d_q4, d_k_rot, d_v_rot, ks, vs, fmt, nullptr, nullptr, false,
+            d_out_hd, kSeq - kRows, kRows, kSeq, 4u, 1u, kDim, stream,
+            nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr,
+            d_page_table, kPagesPerSlot, test_slot, nullptr, nullptr, 0u, 0));
+
+        HIP_OK(launch_sparse_mqa_attention_rotg4(
+            d_q8, d_k_rot, d_v_rot, ks, vs, fmt, nullptr, nullptr, false,
+            d_out_rep, kSeq - kRows, kRows, kSeq, 8u, 1u, kDim, stream,
+            d_part_o0, d_part_lse0, 0u, 1u, kPageSize, nullptr, true, nullptr,
+            d_page_table, kPagesPerSlot, test_slot, nullptr, nullptr, 0u, 0));
+
+        HIP_OK(hipStreamSynchronize(stream));
+        std::vector<bf16_t> h_rot_b(h_q.size()), h_sp_b(h_q.size()), h_hd_b(static_cast<std::size_t>(kRows) * 4u * kDim);
+        std::vector<bf16_t> h_rep_b(static_cast<std::size_t>(kRows) * 8u * kDim);
+        HIP_OK(hipMemcpy(h_rot_b.data(), d_out_rot, h_rot_b.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_sp_b.data(), d_out_sp, h_sp_b.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_hd_b.data(), d_out_hd, h_hd_b.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_rep_b.data(), d_out_rep, h_rep_b.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+
+        std::vector<float> h_rot(h_rot_b.size()), h_sp(h_sp_b.size()), h_hd(h_hd_b.size()), h_rep(h_rep_b.size());
+        for (std::size_t i = 0u; i < h_rot.size(); ++i) {
+            h_rot[i] = bf16_to_f32(h_rot_b[i]);
+            h_sp[i] = bf16_to_f32(h_sp_b[i]);
+        }
+        for (std::size_t i = 0u; i < h_hd.size(); ++i) h_hd[i] = bf16_to_f32(h_hd_b[i]);
+        for (std::size_t i = 0u; i < h_rep.size(); ++i) h_rep[i] = bf16_to_f32(h_rep_b[i]);
+
+        const ParityMetrics m_vs_bf16 = compare_vectors(h_ref, h_rot);
+        const ParityMetrics m_sp = compare_vectors(h_rot, h_sp);
+        ctx.check(m_vs_bf16.cos_sim > 0.990, "RotG4 " + tag + " 16Q WMMA vs BF16 cos>0.990 (got=" + std::to_string(m_vs_bf16.cos_sim) + ")");
+        ctx.check(m_sp.cos_sim > 0.9999 && m_sp.max_abs < 2e-2,
+                  "RotG4 " + tag + " Split-K vs single-CTA parity (cos=" + std::to_string(m_sp.cos_sim) +
+                      ", max_abs=" + std::to_string(m_sp.max_abs) + ")");
+
+        std::vector<float> h_hd_ref_slice(h_hd.size()), h_rep_ref_slice(h_rep.size());
+        for (std::uint32_t r = 0u; r < kRows; ++r) {
+            for (std::uint32_t h = 0u; h < 4u; ++h) {
+                for (std::uint32_t d = 0u; d < kDim; ++d) {
+                    h_hd_ref_slice[(r * 4u + h) * kDim + d] = h_rot[(r * 16u + h) * kDim + d];
+                }
+            }
+            for (std::uint32_t h = 0u; h < 8u; ++h) {
+                for (std::uint32_t d = 0u; d < kDim; ++d) {
+                    h_rep_ref_slice[(r * 8u + h) * kDim + d] = h_rot[(r * 16u + h) * kDim + d];
+                }
+            }
+        }
+        const ParityMetrics m_hd = compare_vectors(h_hd_ref_slice, h_hd);
+        const ParityMetrics m_rep = compare_vectors(h_rep_ref_slice, h_rep);
+        ctx.check(m_hd.cos_sim > 0.9995, "RotG4 " + tag + " hd256 fallback vs 16Q WMMA");
+        ctx.check(m_rep.cos_sim > 0.9999 && m_rep.max_abs < 2e-2,
+                  "RotG4 " + tag + " split_replicated TP=2 vs 16Q WMMA");
+
+        std::uint16_t* ks0 = fmt.sink_tokens > 0u ? d_k_sink0 : nullptr;
+        std::uint16_t* vs0 = fmt.sink_tokens > 0u ? d_v_sink0 : nullptr;
+        std::uint16_t* ks1 = fmt.sink_tokens > 0u ? d_k_sink1 : nullptr;
+        std::uint16_t* vs1 = fmt.sink_tokens > 0u ? d_v_sink1 : nullptr;
+        HIP_OK(launch_kv_write_rotg4(
+            d_k_in, d_v_in, d_k_rot_dcp0, d_v_rot_dcp0, ks0, vs0, fmt, 0u, kSeq, 1u, stream,
+            0u, 2u, kPageSize, nullptr, nullptr, nullptr, 0u, 0u));
+        HIP_OK(launch_kv_write_rotg4(
+            d_k_in, d_v_in, d_k_rot_dcp1, d_v_rot_dcp1, ks1, vs1, fmt, 0u, kSeq, 1u, stream,
+            1u, 2u, kPageSize, nullptr, nullptr, nullptr, 0u, 0u));
+        HIP_OK(launch_sparse_mqa_attention_rotg4(
+            d_q, d_k_rot_dcp0, d_v_rot_dcp0, ks0, vs0, fmt, nullptr, nullptr, false,
+            nullptr, kSeq - kRows, kRows, kSeq, kHeads, 1u, kDim, stream,
+            d_part_o0, d_part_lse0, 0u, 2u, kPageSize, nullptr, false, nullptr,
+            nullptr, 0u, 0u, d_split_o, d_split_lse, kMqaSplitKMaxSlots, 1));
+        HIP_OK(launch_sparse_mqa_attention_rotg4(
+            d_q, d_k_rot_dcp1, d_v_rot_dcp1, ks1, vs1, fmt, nullptr, nullptr, false,
+            nullptr, kSeq - kRows, kRows, kSeq, kHeads, 1u, kDim, stream,
+            d_part_o1, d_part_lse1, 1u, 2u, kPageSize, nullptr, false, nullptr,
+            nullptr, 0u, 0u, d_split_o, d_split_lse, kMqaSplitKMaxSlots, 1));
+        HIP_OK(hipStreamSynchronize(stream));
+
+        std::vector<float> po0(h_q.size()), po1(h_q.size()), lse0(kRows * kHeads), lse1(kRows * kHeads);
+        HIP_OK(hipMemcpy(po0.data(), d_part_o0, po0.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(po1.data(), d_part_o1, po1.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(lse0.data(), d_part_lse0, lse0.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(lse1.data(), d_part_lse1, lse1.size() * sizeof(float), hipMemcpyDeviceToHost));
+        std::vector<float> merged(h_q.size(), 0.0f);
+        for (std::uint32_t r = 0u; r < kRows; ++r) {
+            for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                const float m0 = lse0[r * kHeads + h];
+                const float m1 = lse1[r * kHeads + h];
+                const float mg = std::max(m0, m1);
+                const float w0 = std::exp(m0 - mg);
+                const float w1 = std::exp(m1 - mg);
+                const float inv = 1.0f / (w0 + w1);
+                for (std::uint32_t d = 0u; d < kDim; ++d) {
+                    const std::size_t idx = (static_cast<std::size_t>(r) * kHeads + h) * kDim + d;
+                    merged[idx] = (w0 * po0[idx] + w1 * po1[idx]) * inv;
+                }
+            }
+        }
+        for (std::uint32_t rank = 0u; rank < 4u; ++rank) {
+            HIP_OK(launch_kv_write_rotg4(
+                d_k_in, d_v_in, d_k_rot_dcp0, d_v_rot_dcp0, ks0, vs0, fmt, 0u, kSeq, 1u, stream,
+                rank, 4u, kPageSize));
+            for (const auto len : {kRows, kSeq}) {
+                for (int mode : {0, 1}) {
+                    HIP_OK(launch_sparse_mqa_attention_rotg4(
+                        d_q, d_k_rot_dcp0, d_v_rot_dcp0, ks0, vs0, fmt, nullptr, nullptr, false,
+                        nullptr, len - kRows, kRows, kSeq, kHeads, 1u, kDim, stream,
+                        mode ? d_part_o1 : d_part_o0, mode ? d_part_lse1 : d_part_lse0,
+                        rank, 4u, kPageSize, nullptr, false, nullptr, nullptr, 0u, 0u,
+                        d_split_o, d_split_lse, kMqaSplitKMaxSlots, mode));
+                }
+                HIP_OK(hipStreamSynchronize(stream));
+                HIP_OK(hipMemcpy(po0.data(), d_part_o0, po0.size() * sizeof(float), hipMemcpyDeviceToHost));
+                HIP_OK(hipMemcpy(po1.data(), d_part_o1, po1.size() * sizeof(float), hipMemcpyDeviceToHost));
+                HIP_OK(hipMemcpy(lse0.data(), d_part_lse0, lse0.size() * sizeof(float), hipMemcpyDeviceToHost));
+                HIP_OK(hipMemcpy(lse1.data(), d_part_lse1, lse1.size() * sizeof(float), hipMemcpyDeviceToHost));
+                const bool empty = len == kRows && rank != 0u;
+                bool ok = true;
+                for (std::size_t i = 0; i < po0.size(); ++i) {
+                    ok &= empty ? (po0[i] == 0 && po1[i] == 0) : std::abs(po0[i] - po1[i]) < 0.02f;
+                }
+                for (std::size_t i = 0; i < lse0.size(); ++i) {
+                    ok &= empty ? (lse0[i] == -INFINITY && lse1[i] == -INFINITY) : std::abs(lse0[i] - lse1[i]) < 0.001f;
+                }
+                ctx.check(ok, "RotG4 " + tag + " DCP=4 Split-K rank " + std::to_string(rank));
+            }
+        }
+        const ParityMetrics m_dcp = compare_vectors(h_rot, merged);
+        ctx.check(m_dcp.cos_sim > 0.9999 && m_dcp.max_abs < 2e-2,
+                  "RotG4 " + tag + " DCP TP=2 partial LSE merge parity (cos=" + std::to_string(m_dcp.cos_sim) + ")");
+    }
+
+    {
+        const shelf::kernel::RotG4KVCacheFormat s16{4u, 4u, 16u};
+        HIP_OK(launch_kv_write_bf16(
+            d_k_in, d_v_in, d_k_bf16, d_v_bf16, 0u, 16u, 1u, kDim, stream));
+        HIP_OK(launch_kv_write_rotg4(
+            d_k_in, d_v_in, d_k_rot, d_v_rot, d_k_sink, d_v_sink, s16, 0u, 16u, 1u, stream));
+        HIP_OK(launch_sparse_mqa_attention(
+            d_q, nullptr, d_k_bf16, d_v_bf16, false, nullptr, nullptr, false,
+            d_out_ref, 12u, kRows, 16u, kHeads, 1u, kDim, stream,
+            nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr,
+            nullptr, 0u, 0u, nullptr, nullptr, 0u, 0));
+        HIP_OK(launch_sparse_mqa_attention_rotg4(
+            d_q, d_k_rot, d_v_rot, d_k_sink, d_v_sink, s16, nullptr, nullptr, false,
+            d_out_rot, 12u, kRows, 16u, kHeads, 1u, kDim, stream,
+            nullptr, nullptr, 0u, 1u, kPageSize, nullptr, false, nullptr,
+            nullptr, 0u, 0u, nullptr, nullptr, 0u, 0));
+        HIP_OK(hipStreamSynchronize(stream));
+        std::vector<bf16_t> b_ref(h_q.size()), b_rot(h_q.size());
+        HIP_OK(hipMemcpy(b_ref.data(), d_out_ref, b_ref.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(b_rot.data(), d_out_rot, b_rot.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+        std::vector<float> f_ref(b_ref.size()), f_rot(b_rot.size());
+        for (std::size_t i = 0u; i < f_ref.size(); ++i) {
+            f_ref[i] = bf16_to_f32(b_ref[i]);
+            f_rot[i] = bf16_to_f32(b_rot[i]);
+        }
+        const ParityMetrics m_sink = compare_vectors(f_ref, f_rot);
+        ctx.check(m_sink.cos_sim > 0.9999 && m_sink.max_abs < 2e-2,
+                  "RotG4 Sink-16 FP16 exact protection parity (cos=" + std::to_string(m_sink.cos_sim) +
+                      ", max_abs=" + std::to_string(m_sink.max_abs) + ")");
+    }
+
+    {
+        const shelf::kernel::RotG4KVCacheFormat fmt{4u, 4u, 16u};
+        HIP_OK(launch_kv_write_rotg4(
+            d_k_in, d_v_in, d_k_rot, d_v_rot, d_k_sink, d_v_sink, fmt, 0u, kSeq, 1u, stream));
+        Mistral5StepDescriptor h_desc{};
+        h_desc.base_pos = kSeq - 1u;
+        h_desc.seq_len = kSeq;
+        h_desc.active_batch = 1u;
+        h_desc.dcp_owned_tokens = kSeq;
+        HIP_OK(hipMemcpyAsync(d_step_desc, &h_desc, sizeof(h_desc), hipMemcpyHostToDevice, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        HIP_OK(launch_kv_write_rotg4(
+            d_k_in, d_v_in, d_k_rot, d_v_rot, d_k_sink, d_v_sink, fmt, 0u, 1u, 1u, stream,
+            0u, 1u, kPageSize, d_step_desc, nullptr, nullptr, 0u, 0u));
+        HIP_OK(launch_sparse_mqa_attention_rotg4(
+            d_q, d_k_rot, d_v_rot, d_k_sink, d_v_sink, fmt, nullptr, nullptr, false,
+            d_out_sp, 0u, 1u, kSeq, kHeads, 1u, kDim, stream,
+            nullptr, nullptr, 0u, 1u, kPageSize, d_step_desc, false, nullptr,
+            nullptr, 0u, 0u, d_split_o, d_split_lse, kMqaSplitKMaxSlots, 1));
+        HIP_OK(hipStreamEndCapture(stream, &graph));
+        HIP_OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        for (const auto len : {kSeq, 0u, 1u, 17u, 2049u}) {
+            h_desc.seq_len = len;
+            h_desc.base_pos = len ? len - 1u : 0u;
+            h_desc.dcp_owned_tokens = len;
+            HIP_OK(hipMemcpyAsync(d_step_desc, &h_desc, sizeof(h_desc), hipMemcpyHostToDevice, stream));
+            HIP_OK(hipGraphLaunch(exec, stream));
+            if (len) {
+                HIP_OK(launch_sparse_mqa_attention_rotg4(
+                    d_q, d_k_rot, d_v_rot, d_k_sink, d_v_sink, fmt, nullptr, nullptr, false,
+                    d_out_rot, len - 1u, 1u, kSeq, kHeads, 1u, kDim, stream));
+            }
+            HIP_OK(hipStreamSynchronize(stream));
+            std::vector<bf16_t> ref(kHeads * kDim), got(kHeads * kDim);
+            if (len) HIP_OK(hipMemcpy(ref.data(), d_out_rot, ref.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(got.data(), d_out_sp, got.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            bool ok = true;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                ok &= std::abs(bf16_to_f32(got[i]) - bf16_to_f32(ref[i])) <= (len ? 0.02f : 0.0f);
+            }
+            ctx.check(ok, "RotG4 graph replay length " + std::to_string(len));
+        }
+        HIP_OK(hipGraphExecDestroy(exec));
+        HIP_OK(hipGraphDestroy(graph));
+    }
+
+    if (run_bench) {
+        std::printf("\n=== Microbench: sparse_mqa_rotg4 (K4V4 / K5V4, Q=16, KV=1, D=256) ===\n");
+        std::printf("| fmt | rows | K | 1-CTA (us) | Split-K (us) | Speedup |\n");
+        std::printf("|---|---:|---:|---:|---:|---:|\n");
+        for (const auto& [name, fmt] : std::vector<std::pair<const char*, shelf::kernel::RotG4KVCacheFormat>>{
+                 {"k4v4:s16", shelf::kernel::RotG4KVCacheFormat{4u, 4u, 16u}},
+                 {"k5v4:s16", shelf::kernel::RotG4KVCacheFormat{5u, 4u, 16u}}}) {
+            constexpr std::uint32_t kBenchSeq = 2048u;
+            std::uint8_t* d_bk = nullptr;
+            std::uint8_t* d_bv = nullptr;
+            bf16_t* d_bq = nullptr;
+            bf16_t* d_bo = nullptr;
+            HIP_OK(hipMalloc(&d_bk, static_cast<std::size_t>(kBenchSeq) * (fmt.k_bits == 5u ? 168u : 136u)));
+            HIP_OK(hipMalloc(&d_bv, static_cast<std::size_t>(kBenchSeq) * 136u));
+            HIP_OK(hipMalloc(&d_bq, static_cast<std::size_t>(16u) * kHeads * kDim * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_bo, static_cast<std::size_t>(16u) * kHeads * kDim * sizeof(bf16_t)));
+            HIP_OK(hipMemset(d_bk, 0x55, static_cast<std::size_t>(kBenchSeq) * (fmt.k_bits == 5u ? 168u : 136u)));
+            HIP_OK(hipMemset(d_bv, 0x55, static_cast<std::size_t>(kBenchSeq) * 136u));
+            HIP_OK(hipMemset(d_bq, 0x3c, static_cast<std::size_t>(16u) * kHeads * kDim * sizeof(bf16_t)));
+            for (const std::uint32_t rows : {1u, 4u, 16u}) {
+                for (const std::uint32_t K : {128u, 512u, 2048u}) {
+                    const std::uint32_t bp = K - rows;
+                    auto run_one = [&](int force_sk) -> double {
+                        for (int w = 0; w < 5; ++w) {
+                            (void)launch_sparse_mqa_attention_rotg4(
+                                d_bq, d_bk, d_bv, d_k_sink, d_v_sink, fmt,
+                                nullptr, nullptr, false, d_bo, bp, rows, K,
+                                kHeads, 1u, kDim, stream, nullptr, nullptr,
+                                0u, 1u, kPageSize, nullptr, false, nullptr,
+                                nullptr, 0u, 0u, d_split_o, d_split_lse, kMqaSplitKMaxSlots, force_sk);
+                        }
+                        HIP_OK(hipStreamSynchronize(stream));
+                        hipEvent_t e0, e1;
+                        HIP_OK(hipEventCreate(&e0));
+                        HIP_OK(hipEventCreate(&e1));
+                        HIP_OK(hipEventRecord(e0, stream));
+                        constexpr int kIters = 50;
+                        for (int it = 0; it < kIters; ++it) {
+                            (void)launch_sparse_mqa_attention_rotg4(
+                                d_bq, d_bk, d_bv, d_k_sink, d_v_sink, fmt,
+                                nullptr, nullptr, false, d_bo, bp, rows, K,
+                                kHeads, 1u, kDim, stream, nullptr, nullptr,
+                                0u, 1u, kPageSize, nullptr, false, nullptr,
+                                nullptr, 0u, 0u, d_split_o, d_split_lse, kMqaSplitKMaxSlots, force_sk);
+                        }
+                        HIP_OK(hipEventRecord(e1, stream));
+                        HIP_OK(hipEventSynchronize(e1));
+                        float ms = 0.0f;
+                        HIP_OK(hipEventElapsedTime(&ms, e0, e1));
+                        HIP_OK(hipEventDestroy(e0));
+                        HIP_OK(hipEventDestroy(e1));
+                        return static_cast<double>(ms) * 1000.0 / static_cast<double>(kIters);
+                    };
+                    const double t1 = run_one(0);
+                    const double tsk = run_one(1);
+                    std::printf("| %s | %u | %u | %.2f | %.2f | %.2fx |\n",
+                                name, rows, K, t1, tsk, t1 / std::max(tsk, 1e-6));
+                }
+            }
+            (void)hipFree(d_bk);
+            (void)hipFree(d_bv);
+            (void)hipFree(d_bq);
+            (void)hipFree(d_bo);
+        }
+    }
+    (void)hipFree(d_k_in);
+    (void)hipFree(d_v_in);
+    (void)hipFree(d_q);
+    (void)hipFree(d_q4);
+    (void)hipFree(d_q8);
+    (void)hipFree(d_k_bf16);
+    (void)hipFree(d_v_bf16);
+    (void)hipFree(d_out_ref);
+    (void)hipFree(d_out_rot);
+    (void)hipFree(d_out_sp);
+    (void)hipFree(d_out_hd);
+    (void)hipFree(d_out_rep);
+    (void)hipFree(d_part_o0);
+    (void)hipFree(d_part_lse0);
+    (void)hipFree(d_part_o1);
+    (void)hipFree(d_part_lse1);
+    (void)hipFree(d_split_o);
+    (void)hipFree(d_split_lse);
+    (void)hipFree(d_k_rot);
+    (void)hipFree(d_v_rot);
+    (void)hipFree(d_k_rot_dcp0);
+    (void)hipFree(d_v_rot_dcp0);
+    (void)hipFree(d_k_rot_dcp1);
+    (void)hipFree(d_v_rot_dcp1);
+    (void)hipFree(d_k_sink);
+    (void)hipFree(d_v_sink);
+    (void)hipFree(d_k_sink0);
+    (void)hipFree(d_v_sink0);
+    (void)hipFree(d_k_sink1);
+    (void)hipFree(d_v_sink1);
+    (void)hipFree(d_page_table);
+    (void)hipFree(d_step_desc);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1038,6 +1501,7 @@ int main(int argc, char** argv) {
     if (test_and_bench_multicta_topk(ctx, stream, run_bench) != 0) return 1;
     if (test_and_bench_dcp_packed_merge(ctx, stream, run_bench) != 0) return 1;
     if (test_gpu_gumbel_coupled_sampling(ctx, stream) != 0) return 1;
+    if (test_and_bench_rotg4_mqa(ctx, stream, run_bench) != 0) return 1;
 
     HIP_OK(hipStreamDestroy(stream));
     return ctx.finish("test_mistral5_splitk_topk_gpu");

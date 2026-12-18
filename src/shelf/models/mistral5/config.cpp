@@ -859,6 +859,155 @@ Result<MkMode> parse_mk_mode(const std::string& text) {
         "mistral5: invalid mk mode (expected auto|on|off)", __FILE__, __LINE__);
 }
 
+Result<KvCacheSpec> parse_kv_cache_dtype(const std::string& text) {
+    KvCacheSpec spec{};
+    if (text == "auto") {
+        spec.policy = KvCachePolicy::Auto;
+        return spec;
+    }
+    if (text == "fp8") {
+        spec.policy = KvCachePolicy::Fp8;
+        return spec;
+    }
+    if (text == "bf16") {
+        spec.policy = KvCachePolicy::Bf16;
+        return spec;
+    }
+    kernel::RotG4KVCacheFormat fmt{};
+    if (kernel::parse_rotg4_kv_cache_format(text, fmt)) {
+        spec.policy = KvCachePolicy::RotG4;
+        spec.rotg4 = fmt;
+        spec.mtp_rotg4 = fmt;
+        return spec;
+    }
+    return Status::invalid_argument(
+        "mistral5: invalid --kv-cache-dtype (expected auto|fp8|bf16|rotg4[:k4v4|k5v4][:s0|s16])",
+        __FILE__, __LINE__);
+}
+
+Status parse_mtp_kv_cache_dtype(const std::string& text, KvCacheSpec& spec) {
+    if (text == "auto") {
+        spec.mtp_policy = KvCachePolicy::Auto;
+        return Status::make_ok();
+    }
+    if (text == "fp8") {
+        spec.mtp_policy = KvCachePolicy::Fp8;
+        return Status::make_ok();
+    }
+    if (text == "bf16") {
+        spec.mtp_policy = KvCachePolicy::Bf16;
+        return Status::make_ok();
+    }
+    kernel::RotG4KVCacheFormat fmt{};
+    if (kernel::parse_rotg4_kv_cache_format(text, fmt)) {
+        spec.mtp_policy = KvCachePolicy::RotG4;
+        spec.mtp_rotg4 = fmt;
+        return Status::make_ok();
+    }
+    return Status::invalid_argument(
+        "mistral5: invalid --mtp-kv-cache-dtype (expected auto|fp8|bf16|rotg4[:k4v4|k5v4][:s0|s16])",
+        __FILE__, __LINE__);
+}
+
+Result<ResolvedKvCacheFormat> resolve_main_kv_format(
+    const Mistral5Config& cfg,
+    const KvCacheSpec& spec,
+    bool force_bf16_kv) {
+    ResolvedKvCacheFormat out{};
+    KvCachePolicy pol = spec.policy;
+    if (pol == KvCachePolicy::Auto && force_bf16_kv) {
+        pol = KvCachePolicy::Bf16;
+    }
+    if (pol == KvCachePolicy::Bf16) {
+        out.dtype = kernel::KVCacheDType::BF16;
+        return out;
+    }
+    if (pol == KvCachePolicy::Fp8) {
+        if (!(cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && cfg.head_dim == 256u)) {
+            return Status::invalid_argument("mistral5: FP8 KV is unavailable for this model", __FILE__, __LINE__);
+        }
+        out.dtype = kernel::KVCacheDType::FP8_E4M3;
+        return out;
+    }
+    if (pol == KvCachePolicy::RotG4) {
+        if (cfg.head_dim != 256u || !kernel::rotg4_format_valid(spec.rotg4)) {
+            return Status::invalid_argument("mistral5: RotG4 KV requires head_dim=256 and valid format", __FILE__, __LINE__);
+        }
+        out.dtype = kernel::KVCacheDType::ROTG4;
+        out.rotg4 = spec.rotg4;
+        return out;
+    }
+    if (cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && cfg.head_dim == 256u) {
+        out.dtype = kernel::KVCacheDType::FP8_E4M3;
+    } else {
+        out.dtype = kernel::KVCacheDType::BF16;
+    }
+    return out;
+}
+
+Result<ResolvedKvCacheFormat> resolve_mtp_kv_format(
+    const Mistral5Config& cfg,
+    const KvCacheSpec& spec,
+    bool force_bf16_kv,
+    const ResolvedKvCacheFormat& main_fmt) {
+    ResolvedKvCacheFormat out{};
+    const DsaConfig& mdsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
+    KvCachePolicy pol = spec.mtp_policy;
+    if (pol == KvCachePolicy::Auto && force_bf16_kv) {
+        pol = KvCachePolicy::Bf16;
+    }
+    if (pol == KvCachePolicy::Bf16) {
+        out.dtype = kernel::KVCacheDType::BF16;
+        return out;
+    }
+    if (pol == KvCachePolicy::Fp8) {
+        if (cfg.head_dim != 256u) {
+            return Status::invalid_argument("mistral5: MTP FP8 KV requires head_dim=256", __FILE__, __LINE__);
+        }
+        out.dtype = kernel::KVCacheDType::FP8_E4M3;
+        return out;
+    }
+    if (pol == KvCachePolicy::RotG4) {
+        if (cfg.head_dim != 256u || !kernel::rotg4_format_valid(spec.mtp_rotg4)) {
+            return Status::invalid_argument("mistral5: MTP RotG4 KV requires head_dim=256 and valid format", __FILE__, __LINE__);
+        }
+        out.dtype = kernel::KVCacheDType::ROTG4;
+        out.rotg4 = spec.mtp_rotg4;
+        return out;
+    }
+    if (main_fmt.dtype == kernel::KVCacheDType::ROTG4 && cfg.head_dim == 256u) {
+        out.dtype = kernel::KVCacheDType::FP8_E4M3;
+        return out;
+    }
+    if (main_fmt.dtype != kernel::KVCacheDType::BF16 && mdsa.enabled && mdsa.fp8_kv_cache && cfg.head_dim == 256u) {
+        out.dtype = kernel::KVCacheDType::FP8_E4M3;
+    } else {
+        out.dtype = kernel::KVCacheDType::BF16;
+    }
+    return out;
+}
+
+std::string format_kv_cache_dtype(const ResolvedKvCacheFormat& fmt) {
+    if (fmt.dtype == kernel::KVCacheDType::FP8_E4M3) return "fp8";
+    if (fmt.dtype == kernel::KVCacheDType::ROTG4) {
+        return std::string("rotg4:k") +
+               std::to_string(static_cast<unsigned>(fmt.rotg4.k_bits)) +
+               "v" + std::to_string(static_cast<unsigned>(fmt.rotg4.v_bits)) +
+               ":s" + std::to_string(static_cast<unsigned>(fmt.rotg4.sink_tokens));
+    }
+    return "bf16";
+}
+
+std::uint32_t kv_cache_row_bytes(
+    const ResolvedKvCacheFormat& fmt,
+    std::uint32_t head_dim) noexcept {
+    if (fmt.dtype == kernel::KVCacheDType::FP8_E4M3) return 528u;
+    if (fmt.dtype == kernel::KVCacheDType::ROTG4) {
+        return kernel::rotg4_k_slot_bytes(fmt.rotg4) + kernel::rotg4_v_slot_bytes(fmt.rotg4);
+    }
+    return 2u * head_dim * 2u;
+}
+
 bool resolve_mxfp8_enabled(Mxfp8Mode mode) noexcept {
     if (mode == Mxfp8Mode::On) return true;
     if (mode == Mxfp8Mode::Off) return false;

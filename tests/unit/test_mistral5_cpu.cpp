@@ -3267,6 +3267,136 @@ int main(int argc, char** argv) {
                           true, 3u, true, rr, err),
                       "A652 parse_reconfigure_request rejects unknown fields");
         }
+
+        {
+            const auto p_auto = parse_kv_cache_dtype("auto");
+            const auto p_fp8 = parse_kv_cache_dtype("fp8");
+            const auto p_bf16 = parse_kv_cache_dtype("bf16");
+            const auto p_r4 = parse_kv_cache_dtype("rotg4:k4v4");
+            const auto p_r5_s0 = parse_kv_cache_dtype("rotg4:k5v4:s0");
+            const auto p_r4_s16 = parse_kv_cache_dtype("rotg4:k4v4:s16");
+            const auto p_bad = parse_kv_cache_dtype("rotg4:k3v4");
+            ctx.check(p_auto.ok() && p_auto.value().policy == KvCachePolicy::Auto, "parse auto");
+            ctx.check(p_fp8.ok() && p_fp8.value().policy == KvCachePolicy::Fp8, "parse fp8");
+            ctx.check(p_bf16.ok() && p_bf16.value().policy == KvCachePolicy::Bf16, "parse bf16");
+            ctx.check(p_r4.ok() && p_r4.value().policy == KvCachePolicy::RotG4 &&
+                          p_r4.value().rotg4.k_bits == 4u && p_r4.value().rotg4.v_bits == 4u &&
+                          p_r4.value().rotg4.sink_tokens == 16u,
+                      "parse rotg4:k4v4");
+            ctx.check(p_r5_s0.ok() && p_r5_s0.value().rotg4.k_bits == 5u &&
+                          p_r5_s0.value().rotg4.sink_tokens == 0u,
+                      "parse rotg4:k5v4:s0");
+            ctx.check(p_r4_s16.ok() && p_r4_s16.value().rotg4.sink_tokens == 16u, "parse rotg4:k4v4:s16");
+            ctx.check(!p_bad.ok(), "reject invalid rotg4:k3v4");
+
+            auto cfg95_r = parse_config_json(build_real_72l_params_json());
+            ctx.check(cfg95_r.ok(), "parse 95B config");
+            Mistral5Config cfg95 = cfg95_r.release();
+            cfg95.exl3.detected = true;
+            cfg95.routed_expert_format = RoutedExpertFormat::Exl3Int8;
+            cfg95.exl3.routed_w1_bpw = 3.25f;
+            cfg95.exl3.routed_w2_bpw = 3.25f;
+            cfg95.exl3.trunk_bpw = 6.0f;
+            cfg95.exl3.embed_format = MatrixStorageFormat::Int8W32;
+            cfg95.exl3.lm_head_format = MatrixStorageFormat::Int8W32;
+            cfg95.mtp.dsa.fp8_kv_cache = false;
+
+            const auto tp2_r = plan_tp_sharding(cfg95, 2u, 0u);
+            ctx.check(tp2_r.ok(), "TP=2 plan");
+            const TpShardPlan tp2 = tp2_r.value();
+
+            const auto m_auto = resolve_main_kv_format(cfg95, p_auto.value(), false);
+            const auto mtp_auto = resolve_mtp_kv_format(cfg95, p_auto.value(), false, m_auto.value());
+            ctx.check(m_auto.ok() && m_auto.value().dtype == shelf::kernel::KVCacheDType::FP8_E4M3 &&
+                          mtp_auto.ok() && mtp_auto.value().dtype == shelf::kernel::KVCacheDType::BF16,
+                      "auto keeps FP8 main + BF16 MTP");
+
+            const auto m_k4 = resolve_main_kv_format(cfg95, p_r4.value(), false);
+            const auto mtp_k4_auto = resolve_mtp_kv_format(cfg95, p_r4.value(), false, m_k4.value());
+            ctx.check(m_k4.ok() && m_k4.value().dtype == shelf::kernel::KVCacheDType::ROTG4 &&
+                          mtp_k4_auto.ok() && mtp_k4_auto.value().dtype == shelf::kernel::KVCacheDType::FP8_E4M3 &&
+                          format_kv_cache_dtype(m_k4.value()) == "rotg4:k4v4:s16" &&
+                          format_kv_cache_dtype(mtp_k4_auto.value()) == "fp8",
+                      "rotg4:k4v4 auto-enables MTP FP8");
+
+            KvCacheSpec all9_spec = p_r4.value();
+            ctx.check(parse_mtp_kv_cache_dtype("rotg4:k4v4", all9_spec).ok(), "parse mtp rotg4:k4v4");
+            const auto mtp_all9 = resolve_mtp_kv_format(cfg95, all9_spec, false, m_k4.value());
+            ctx.check(mtp_all9.ok() && mtp_all9.value().dtype == shelf::kernel::KVCacheDType::ROTG4,
+                      "explicit all-9-layer rotg4:k4v4");
+
+            constexpr std::uint32_t k4Mi = 4194304u;
+            const auto v_fp8 = estimate_rank_vram_breakdown(
+                cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_auto.value());
+            const auto v_k4 = estimate_rank_vram_breakdown(
+                cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r4.value());
+            const auto v_k5 = estimate_rank_vram_breakdown(
+                cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r5_s0.value());
+            const auto v_all9 = estimate_rank_vram_breakdown(
+                cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, all9_spec);
+            ctx.check(std::fabs(v_fp8.kv_dsa_bytes_per_token_per_rank - 3218.0) < 1e-6,
+                      "FP8+MTP-BF16 = 3218 B/tok/rank");
+            ctx.check(std::fabs(v_k4.kv_dsa_bytes_per_token_per_rank - 1946.0) < 1e-6,
+                      "RotG4:k4v4+MTP-FP8 = 1946 B/tok/rank");
+            ctx.check(std::fabs(v_k5.kv_dsa_bytes_per_token_per_rank - 2074.0) < 1e-6,
+                      "RotG4:k5v4+MTP-FP8 = 2074 B/tok/rank");
+            ctx.check(std::fabs(v_all9.kv_dsa_bytes_per_token_per_rank - 1818.0) < 1e-6,
+                      "All-9 RotG4:k4v4 = 1818 B/tok/rank");
+            ctx.check(v_k4.total_bytes < 32ull * 1024ull * 1024ull * 1024ull,
+                      "4Mi EXL3 3.25bpw + RotG4:k4v4 + MTP FP8 fits in 32 GiB/rank");
+
+            SlotPagePool pool4m{};
+            const std::uint32_t local_pages_4m = dcp_local_max_seq_len(k4Mi, 2u, kDcpPageSize) / kDcpPageSize;
+            ctx.check(pool4m.init(16u, k4Mi, kDcpPageSize, 2u, local_pages_4m).ok(),
+                      "SlotPagePool accepts 4Mi max_seq_len");
+
+            Mistral5Config cfg95_real = cfg95;
+            cfg95_real.exl3.routed_w1_bpw = 3.0f;
+            cfg95_real.exl3.routed_w2_bpw = 3.5f;
+            constexpr std::size_t kFreeR9700Bytes = 32548ull * 1024ull * 1024ull;
+            const auto v_k4_c16_4m = estimate_rank_vram_breakdown(
+                cfg95_real, tp2, k4Mi, 512u, false, DcpMode::On, 16u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r4.value());
+            ctx.check(v_k4_c16_4m.kv_sink_bytes == 16ull * 8ull * 16ull * 256ull * 4ull,
+                      "tracks non-trimmable RotG4 sink bytes separately");
+            const auto plan_c16_4m = plan_rank_kv_pages_and_arena(
+                v_k4_c16_4m, 16u, local_pages_4m, kFreeR9700Bytes, 2u);
+            ctx.check(plan_c16_4m.fits &&
+                          plan_c16_4m.total_local_pages >= local_pages_4m &&
+                          plan_c16_4m.total_local_pages < 16u * local_pages_4m &&
+                          plan_c16_4m.arena_bytes + plan_c16_4m.communication_bytes + kMistral5AutoTrimHeadroomBytes <= kFreeR9700Bytes,
+                      "c=16 4Mi auto-trim reserves full comm + runtime headroom for dcp_p2p_o");
+
+            constexpr std::uint32_t k256K = 262144u;
+            const std::uint32_t local_pages_256k = dcp_local_max_seq_len(k256K, 2u, kDcpPageSize) / kDcpPageSize;
+            const auto v_k4_c16_256k = estimate_rank_vram_breakdown(
+                cfg95_real, tp2, k256K, 512u, false, DcpMode::On, 16u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r4.value());
+            const auto plan_c16_256k = plan_rank_kv_pages_and_arena(
+                v_k4_c16_256k, 16u, local_pages_256k, kFreeR9700Bytes, 2u);
+            ctx.check(plan_c16_256k.fits && plan_c16_256k.total_local_pages == 16u * local_pages_256k,
+                      "c=16 256K (4Mi total) keeps full page pool without over-trimming");
+
+            const auto partial = estimate_rank_vram_breakdown(
+                cfg95_real, tp2, 17u, 512u, false, DcpMode::Off, 8u, true, kDcpPageSize, Mxfp8Mode::Auto, all9_spec);
+            ctx.check(partial.kv_cache_bytes - partial.kv_sink_bytes + partial.dsa_indexer_bytes ==
+                          8ull * 32u * 3636u && partial.kv_sink_bytes == 8ull * 9u * 16u * 256u * 4u,
+                      "RotG4 partial page and main/MTP sinks");
+            auto huge = v_k4_c16_4m;
+            huge.communication_bytes = SIZE_MAX;
+            ctx.check(!plan_rank_kv_pages_and_arena(huge, 16u, local_pages_4m, SIZE_MAX, 2u).fits,
+                      "communication reserve overflow");
+            huge = v_k4_c16_4m;
+            huge.workspace_bytes = SIZE_MAX;
+            ctx.check(!plan_rank_kv_pages_and_arena(huge, 16u, local_pages_4m, SIZE_MAX, 2u).fits,
+                      "arena overflow");
+            ctx.check(!plan_rank_kv_pages_and_arena(v_k4, 16u, UINT32_MAX, SIZE_MAX, 2u).fits,
+                      "page count overflow");
+            const std::size_t tight_free =
+                plan_c16_256k.arena_bytes + plan_c16_256k.communication_bytes + 64ull * 1024ull * 1024ull;
+            const auto plan_tight = plan_rank_kv_pages_and_arena(
+                v_k4_c16_4m, 16u, local_pages_4m, tight_free, 2u);
+            ctx.check(!plan_tight.fits,
+                      "rejects tight VRAM before GpuArena instead of mid-init dcp_p2p_o OOM");
+        }
     }
 
     return ctx.finish("test_mistral5_cpu");

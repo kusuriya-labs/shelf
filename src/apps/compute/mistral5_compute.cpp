@@ -57,7 +57,8 @@ void print_usage(FILE* f) {
         "  --device LIST            Comma-separated GPU indices (TP=1/2/4)\n"
         "  --max-seq-len N|auto   Maximum sequence length or auto (default: auto, up to 4096)\n"
         "  --max-batch-rows N       Prefill chunk batch rows (default: 512)\n"
-        "  --kv-cache-dtype MODE    auto|fp8|bf16 (default: auto)\n"
+        "  --kv-cache-dtype MODE    auto|fp8|bf16|rotg4[:k4v4|k5v4][:s0|s16] (default: auto)\n"
+        "  --mtp-kv-cache-dtype MODE auto|fp8|bf16|rotg4[:k4v4|k5v4][:s0|s16] (default: auto)\n"
         "  --dcp MODE               auto|on|off Decode Context Parallelism (default: auto)\n"
         "  --mk MODE                auto|on|off Fused Decode Megakernel (default: auto)\n"
         "  --mtp                    Force-enable embedded MTP drafter (default: auto)\n"
@@ -182,13 +183,6 @@ Json make_cancelled_pending_event(const PendingRequest& req) {
     return ev;
 }
 
-std::string resolve_mistral5_kv_cache_dtype(const Mistral5Config& cfg,
-                                            std::string_view requested) {
-    if (requested == "bf16") return "bf16";
-    if (requested == "fp8") return "fp8";
-    return (cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && cfg.head_dim == 256u) ? "fp8" : "bf16";
-}
-
 struct Mistral5ServeMeta {
     std::uint32_t max_seq_len = 4096u;
     bool max_seq_len_auto = true;
@@ -200,6 +194,10 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
     const std::uint32_t max_seq_len = meta.max_seq_len;
     const std::uint32_t max_conc = exec.max_concurrent_requests();
     const bool use_multi_slot = (max_conc > 1u);
+    const auto& state = exec.residency().ranks.front().state;
+    const auto kv_dtype = format_kv_cache_dtype(state.kv_format);
+    const auto mtp_kv_dtype = exec.residency().mtp_loaded
+        ? format_kv_cache_dtype(state.mtp_kv_format) : "disabled";
     bool batch_frames = false;
     bool shutdown_requested = false;
 
@@ -214,8 +212,6 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
     };
 
     auto make_capabilities = [&]() -> Json {
-        const bool fp8_kv = !exec.residency().ranks.empty() &&
-                            exec.residency().ranks[0].state.fp8_kv_cache;
         const bool mtp_on = exec.mtp_enabled();
         const std::uint32_t mtp_d = mtp_on ? exec.max_mtp_drafts() : 0u;
         return {
@@ -226,7 +222,8 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             {"max_seq_len_auto", meta.max_seq_len_auto},
             {"max_concurrent_requests", max_conc},
             {"reconfigure", true},
-            {"kv_cache_dtype", fp8_kv ? "fp8" : "bf16"},
+            {"kv_cache_dtype", kv_dtype},
+            {"mtp_kv_cache_dtype", mtp_kv_dtype},
             {"kv_cache_dtype_auto", meta.kv_dtype_auto},
             {"kv_tier", false},
             {"mtp", mtp_on},
@@ -275,6 +272,8 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 {"arena_capacity_bytes", cap},
                 {"weight_bytes", rr.weights.total_weight_bytes},
                 {"fp8_kv_cache", rr.state.fp8_kv_cache},
+                {"kv_cache_dtype", kv_dtype},
+                {"mtp_kv_cache_dtype", mtp_kv_dtype},
                 {"fp8_indexer", rr.state.fp8_indexer},
             });
         }
@@ -765,6 +764,7 @@ int compute(int argc, char** argv) {
     std::string input_ids_file;
     std::string dump_logits_path;
     std::string kv_dtype = "auto";
+    std::string mtp_kv_dtype = "auto";
     std::string dcp_arg = "auto";
     std::string dyn_k_arg = "auto";
     std::string mk_arg = "auto";
@@ -832,6 +832,10 @@ int compute(int argc, char** argv) {
             const char* v = need("--kv-cache-dtype");
             if (v == nullptr) return 2;
             kv_dtype = v;
+        } else if (arg == "--mtp-kv-cache-dtype") {
+            const char* v = need("--mtp-kv-cache-dtype");
+            if (v == nullptr) return 2;
+            mtp_kv_dtype = v;
         } else if (arg == "--dcp") {
             const char* v = need("--dcp");
             if (v == nullptr) return 2;
@@ -934,8 +938,14 @@ int compute(int argc, char** argv) {
         }
     }
 
-    if (kv_dtype != "auto" && kv_dtype != "fp8" && kv_dtype != "bf16") {
-        std::fprintf(stderr, "mistral5: invalid --kv-cache-dtype\n");
+    auto kv_spec_res = parse_kv_cache_dtype(kv_dtype);
+    if (!kv_spec_res.ok()) {
+        std::fprintf(stderr, "%s\n", kv_spec_res.status().message().c_str());
+        return 2;
+    }
+    KvCacheSpec kv_spec = kv_spec_res.value();
+    if (const Status mtp_kv_st = parse_mtp_kv_cache_dtype(mtp_kv_dtype, kv_spec); !mtp_kv_st.ok()) {
+        std::fprintf(stderr, "%s\n", mtp_kv_st.message().c_str());
         return 2;
     }
     const bool kv_dtype_auto = (kv_dtype == "auto");
@@ -962,6 +972,16 @@ int compute(int argc, char** argv) {
             return 1;
         }
         const auto& cfg = cfg_res.value();
+        auto main_kv_r = resolve_main_kv_format(cfg, kv_spec, false);
+        if (!main_kv_r.ok()) {
+            std::fprintf(stderr, "%s\n", main_kv_r.status().message().c_str());
+            return 2;
+        }
+        auto mtp_kv_r = resolve_mtp_kv_format(cfg, kv_spec, false, main_kv_r.value());
+        if (!mtp_kv_r.ok()) {
+            std::fprintf(stderr, "%s\n", mtp_kv_r.status().message().c_str());
+            return 2;
+        }
         if (resolve_parallel) {
             const std::uint32_t tp = static_cast<std::uint32_t>(devices.size());
             auto plan = plan_tp_sharding(cfg, tp, 0u);
@@ -972,11 +992,6 @@ int compute(int argc, char** argv) {
             std::printf("{\"tensor_parallel\":%u,\"expert_parallel\":1,\"backbone_tp\":0}\n", tp);
             return 0;
         }
-        if (kv_dtype == "fp8" && !(cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && cfg.head_dim == 256u)) {
-            std::fprintf(stderr, "mistral5: FP8 KV is unavailable for this model\n");
-            return 2;
-        }
-        kv_dtype = resolve_mistral5_kv_cache_dtype(cfg, kv_dtype);
         if (mtp_mode == shelf::models::MtpMode::ForceOn && mtp_drafts < 0) {
             mtp_drafts = static_cast<std::int32_t>(std::min<std::uint32_t>(cfg.mtp.depth, 3u));
         }
@@ -1016,7 +1031,7 @@ int compute(int argc, char** argv) {
     ropts.arena_bytes_per_rank = arena_gib > 0.0f
         ? static_cast<std::size_t>(arena_gib * 1024.0 * 1024.0 * 1024.0)
         : 0u;
-    ropts.force_bf16_kv = (kv_dtype == "bf16");
+    ropts.kv_cache_spec = kv_spec;
     ropts.enable_mtp = (mtp_mode != shelf::models::MtpMode::ForceOff && mtp_drafts != 0);
     ropts.dcp_mode = dcp_mode_res.value();
     ropts.mk_mode = mk_res.value();

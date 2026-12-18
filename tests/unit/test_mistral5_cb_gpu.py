@@ -325,3 +325,77 @@ def test_mistral5_cb_mxfp4_single_and_batch_greedy(tmp_path: Path) -> None:
     finally:
         stderr = cli.close()
     assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in stderr
+
+
+@pytest.mark.skipif(
+    os.environ.get("SHELF_RUN_MISTRAL5_GPU_TESTS") != "1",
+    reason="GPU スケジューラー経由で SHELF_RUN_MISTRAL5_GPU_TESTS=1 を指定する",
+)
+def test_mistral5_rotg4_and_mtp_fp8_e2e(tmp_path: Path) -> None:
+    binary = _find_shelf_compute_binary()
+    if binary is None:
+        pytest.skip("shelf-compute が未ビルド")
+    model_dir = tmp_path / "mini_rotg4"
+    params = m5fix.generate_mini_checkpoint(
+        model_dir, seed=77, include_mtp=True, head_dim=256, n_heads=16,
+        fp8_kv_cache=True, dsa_topk=64,
+        expert_latent_dim=128, expert_hidden_dim=128, num_experts=16, num_experts_per_tok=4,
+    )
+    small = subprocess.run(
+        [str(binary), "mistral5", "serve", "--model-dir", str(model_dir), "--device", "0",
+         "--kv-cache-dtype", "rotg4", "--arena-gib", "0.001"],
+        input="", capture_output=True, text=True, timeout=30,
+    )
+    assert small.returncode == 1 and "--arena-gib is too small" in small.stderr
+    vocab = int(params["vocab_size"])
+    requests = [
+        {
+            "op": "generate",
+            "id": f"r{i}",
+            "temperature": 0.0,
+            "ignore_eos": True,
+            "input_ids": [1] + [(19 * i + 5 * j) % (vocab - 8) + 4 for j in range(23 + (i % 5) * 4)],
+            "max_new_tokens": 10 + (i % 4) * 3,
+        }
+        for i in range(16)
+    ]
+    modes = [
+        (["--kv-cache-dtype", "rotg4:k4v4"], "rotg4:k4v4:s16", "fp8"),
+        (["--kv-cache-dtype", "rotg4:k5v4:s0"], "rotg4:k5v4:s0", "fp8"),
+        (["--kv-cache-dtype", "rotg4:k4v4", "--mtp-kv-cache-dtype", "rotg4:k4v4"], "rotg4:k4v4:s16", "rotg4:k4v4:s16"),
+        (["--kv-cache-dtype", "fp8", "--mtp-kv-cache-dtype", "fp8"], "fp8", "fp8"),
+        (["--kv-cache-dtype", "rotg4", "--mtp-kv-cache-dtype", "bf16"], "rotg4:k4v4:s16", "bf16"),
+        (["--kv-cache-dtype", "bf16", "--mtp-kv-cache-dtype", "rotg4:k5v4:s0"], "bf16", "rotg4:k5v4:s0"),
+    ]
+    for extra_args, exp_kv, exp_mtp_kv in modes:
+        cli = _ServeSession(
+            binary, model_dir,
+            ["--max-concurrent-requests", "16", "--mtp-drafts", "3", "--dyn-k", "on", *extra_args],
+        )
+        try:
+            st0 = cli.stats()
+            assert st0["ranks"][0]["kv_cache_dtype"] == exp_kv
+            assert st0["ranks"][0]["mtp_kv_cache_dtype"] == exp_mtp_kv
+            cli.send({"op": "reconfigure", "id": "bad", "kv_cache_dtype": "fp8"})
+            assert cli.read_event()["event"] == "error"
+            for depth in (0, 3):
+                cli.send({"op": "reconfigure", "id": "toggle", "mtp_drafts": depth})
+                assert cli.read_event()["event"] == "reconfigured"
+                cli.send({"op": "ping"})
+                pong = cli.read_event()
+                assert pong["event"] == "pong"
+                assert pong["capabilities"]["kv_cache_dtype"] == exp_kv
+                assert pong["capabilities"]["mtp_kv_cache_dtype"] == exp_mtp_kv
+            toks_single, _ = cli.run_batch([requests[0]])
+            assert len(toks_single["r0"]) == requests[0]["max_new_tokens"]
+            toks_batch, dones = cli.run_batch(requests)
+            for req in requests:
+                assert len(toks_batch[req["id"]]) == req["max_new_tokens"]
+                assert dones[req["id"]]["finish_reason"] == "length"
+            st1 = cli.stats()
+            assert st1["kv"]["used_pages"] == 0
+            assert st1["graph_fallbacks"] == 0
+            assert st1["graph_replays"] > 0
+        finally:
+            stderr = cli.close()
+        assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in stderr

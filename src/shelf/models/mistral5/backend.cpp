@@ -1191,7 +1191,17 @@ Status Executor::run_rank_chunk(
                     if (!st.ok()) return st;
                 }
 
-                if (state.fp8_kv_cache) {
+                if (state.kv_format.dtype == kernel::KVCacheDType::ROTG4) {
+                    st = hip_check(launch_kv_write_rotg4(
+                        ws.attn_k, ws.attn_v,
+                        state.mqa_k_rotg4[ai], state.mqa_v_rotg4[ai],
+                        state.mqa_k_sink.empty() ? nullptr : state.mqa_k_sink[ai],
+                        state.mqa_v_sink.empty() ? nullptr : state.mqa_v_sink[ai],
+                        state.kv_format.rotg4, base_pos, rows,
+                        tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page,
+                        step_desc, batch_desc, pt, mlp, slot_id),
+                        "mistral5: kv_write_rotg4", __FILE__, __LINE__);
+                } else if (state.fp8_kv_cache) {
                     st = hip_check(launch_kv_write_fp8(
                         ws.attn_k, ws.attn_v, state.mqa_kv_fp8[ai], base_pos, rows,
                         tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page,
@@ -1315,22 +1325,41 @@ Status Executor::run_rank_chunk(
                         rank, ws.attn_q, ws.dcp_attn_q_full, rows, tp.local_attn_heads, cfg.head_dim);
                     if (!st.ok()) return st;
 
-                    st = hip_check(
-                        launch_sparse_mqa_attention(
-                            ws.dcp_attn_q_full,
-                            state.fp8_kv_cache ? state.mqa_kv_fp8[ai] : nullptr,
-                            state.fp8_kv_cache ? nullptr : state.mqa_k_bf16[ai],
-                            state.fp8_kv_cache ? nullptr : state.mqa_v_bf16[ai],
-                            state.fp8_kv_cache,
-                            dcp_use_owned_topk ? ws.dcp_owned_local_slots : nullptr,
-                            dcp_use_owned_topk ? ws.dcp_owned_counts : nullptr,
-                            dcp_use_owned_topk,
-                            nullptr, base_pos, rows, topk,
-                            cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                            ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page,
-                            step_desc, false, batch_desc, pt, mlp, slot_id,
-                            ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
-                        "mistral5: dcp sparse_mqa_attention_partial", __FILE__, __LINE__);
+                    if (state.kv_format.dtype == kernel::KVCacheDType::ROTG4) {
+                        st = hip_check(
+                            launch_sparse_mqa_attention_rotg4(
+                                ws.dcp_attn_q_full,
+                                state.mqa_k_rotg4[ai], state.mqa_v_rotg4[ai],
+                                state.mqa_k_sink.empty() ? nullptr : state.mqa_k_sink[ai],
+                                state.mqa_v_sink.empty() ? nullptr : state.mqa_v_sink[ai],
+                                state.kv_format.rotg4,
+                                dcp_use_owned_topk ? ws.dcp_owned_local_slots : nullptr,
+                                dcp_use_owned_topk ? ws.dcp_owned_counts : nullptr,
+                                dcp_use_owned_topk,
+                                nullptr, base_pos, rows, topk,
+                                cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                                ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page,
+                                step_desc, false, batch_desc, pt, mlp, slot_id,
+                                ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
+                            "mistral5: dcp sparse_mqa_attention_rotg4_partial", __FILE__, __LINE__);
+                    } else {
+                        st = hip_check(
+                            launch_sparse_mqa_attention(
+                                ws.dcp_attn_q_full,
+                                state.fp8_kv_cache ? state.mqa_kv_fp8[ai] : nullptr,
+                                state.fp8_kv_cache ? nullptr : state.mqa_k_bf16[ai],
+                                state.fp8_kv_cache ? nullptr : state.mqa_v_bf16[ai],
+                                state.fp8_kv_cache,
+                                dcp_use_owned_topk ? ws.dcp_owned_local_slots : nullptr,
+                                dcp_use_owned_topk ? ws.dcp_owned_counts : nullptr,
+                                dcp_use_owned_topk,
+                                nullptr, base_pos, rows, topk,
+                                cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                                ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page,
+                                step_desc, false, batch_desc, pt, mlp, slot_id,
+                                ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
+                            "mistral5: dcp sparse_mqa_attention_partial", __FILE__, __LINE__);
+                    }
                     if (!st.ok()) return st;
 
                     st = team_->reduce_scatter_dcp_lse(
@@ -1339,22 +1368,41 @@ Status Executor::run_rank_chunk(
                     if (!st.ok()) return st;
                 } else {
                     const bool use_idx = a.has_indexer && need_topk_select;
-                    st = hip_check(
-                        launch_sparse_mqa_attention(
-                            ws.attn_q,
-                            state.fp8_kv_cache ? state.mqa_kv_fp8[ai] : nullptr,
-                            state.fp8_kv_cache ? nullptr : state.mqa_k_bf16[ai],
-                            state.fp8_kv_cache ? nullptr : state.mqa_v_bf16[ai],
-                            state.fp8_kv_cache,
-                            use_idx ? ws.dsa_topk_indices : nullptr,
-                            use_idx ? ws.dsa_topk_counts : nullptr,
-                            use_idx,
-                            ws.attn_out, base_pos, rows, topk,
-                            tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                            ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
-                            use_replicated_tp2_wmma(cfg, tp), batch_desc, pt, mlp, slot_id,
-                            ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
-                        "mistral5: sparse_mqa_attention", __FILE__, __LINE__);
+                    if (state.kv_format.dtype == kernel::KVCacheDType::ROTG4) {
+                        st = hip_check(
+                            launch_sparse_mqa_attention_rotg4(
+                                ws.attn_q,
+                                state.mqa_k_rotg4[ai], state.mqa_v_rotg4[ai],
+                                state.mqa_k_sink.empty() ? nullptr : state.mqa_k_sink[ai],
+                                state.mqa_v_sink.empty() ? nullptr : state.mqa_v_sink[ai],
+                                state.kv_format.rotg4,
+                                use_idx ? ws.dsa_topk_indices : nullptr,
+                                use_idx ? ws.dsa_topk_counts : nullptr,
+                                use_idx,
+                                ws.attn_out, base_pos, rows, topk,
+                                tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                                ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
+                                use_replicated_tp2_wmma(cfg, tp), batch_desc, pt, mlp, slot_id,
+                                ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
+                            "mistral5: sparse_mqa_attention_rotg4", __FILE__, __LINE__);
+                    } else {
+                        st = hip_check(
+                            launch_sparse_mqa_attention(
+                                ws.attn_q,
+                                state.fp8_kv_cache ? state.mqa_kv_fp8[ai] : nullptr,
+                                state.fp8_kv_cache ? nullptr : state.mqa_k_bf16[ai],
+                                state.fp8_kv_cache ? nullptr : state.mqa_v_bf16[ai],
+                                state.fp8_kv_cache,
+                                use_idx ? ws.dsa_topk_indices : nullptr,
+                                use_idx ? ws.dsa_topk_counts : nullptr,
+                                use_idx,
+                                ws.attn_out, base_pos, rows, topk,
+                                tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                                ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
+                                use_replicated_tp2_wmma(cfg, tp), batch_desc, pt, mlp, slot_id,
+                                ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
+                            "mistral5: sparse_mqa_attention", __FILE__, __LINE__);
+                    }
                     if (!st.ok()) return st;
                 }
             }
@@ -2166,7 +2214,17 @@ Status Executor::run_mtp_rank_chunk(
             if (!st.ok()) return st;
         }
 
-        if (state.mtp_fp8_kv_cache) {
+        if (state.mtp_kv_format.dtype == kernel::KVCacheDType::ROTG4) {
+            st = hip_check(launch_kv_write_rotg4(
+                ws.attn_k, ws.attn_v,
+                state.mtp_mqa_k_rotg4[mi], state.mtp_mqa_v_rotg4[mi],
+                state.mtp_mqa_k_sink.empty() ? nullptr : state.mtp_mqa_k_sink[mi],
+                state.mtp_mqa_v_sink.empty() ? nullptr : state.mtp_mqa_v_sink[mi],
+                state.mtp_kv_format.rotg4, base_mtp_pos, rows,
+                tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page,
+                step_desc, batch_desc, pt, mlp, slot_id),
+                "mistral5: mtp kv_write_rotg4", __FILE__, __LINE__);
+        } else if (state.mtp_fp8_kv_cache) {
             st = hip_check(launch_kv_write_fp8(
                 ws.attn_k, ws.attn_v, state.mtp_mqa_kv_fp8[mi], base_mtp_pos, rows,
                 tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page,
@@ -2274,22 +2332,41 @@ Status Executor::run_mtp_rank_chunk(
                 rank, ws.attn_q, ws.dcp_attn_q_full, rows, tp.local_attn_heads, cfg.head_dim);
             if (!st.ok()) return st;
 
-            st = hip_check(
-                launch_sparse_mqa_attention(
-                    ws.dcp_attn_q_full,
-                    state.mtp_fp8_kv_cache ? state.mtp_mqa_kv_fp8[mi] : nullptr,
-                    state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_k_bf16[mi],
-                    state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_v_bf16[mi],
-                    state.mtp_fp8_kv_cache,
-                    dcp_use_owned_topk ? ws.dcp_owned_local_slots : nullptr,
-                    dcp_use_owned_topk ? ws.dcp_owned_counts : nullptr,
-                    dcp_use_owned_topk,
-                    nullptr, base_mtp_pos, rows, topk,
-                    cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                    ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page,
-                    step_desc, false, batch_desc, pt, mlp, slot_id,
-                    ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
-                "mistral5: mtp dcp sparse_mqa_attention_partial", __FILE__, __LINE__);
+            if (state.mtp_kv_format.dtype == kernel::KVCacheDType::ROTG4) {
+                st = hip_check(
+                    launch_sparse_mqa_attention_rotg4(
+                        ws.dcp_attn_q_full,
+                        state.mtp_mqa_k_rotg4[mi], state.mtp_mqa_v_rotg4[mi],
+                        state.mtp_mqa_k_sink.empty() ? nullptr : state.mtp_mqa_k_sink[mi],
+                        state.mtp_mqa_v_sink.empty() ? nullptr : state.mtp_mqa_v_sink[mi],
+                        state.mtp_kv_format.rotg4,
+                        dcp_use_owned_topk ? ws.dcp_owned_local_slots : nullptr,
+                        dcp_use_owned_topk ? ws.dcp_owned_counts : nullptr,
+                        dcp_use_owned_topk,
+                        nullptr, base_mtp_pos, rows, topk,
+                        cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                        ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page,
+                        step_desc, false, batch_desc, pt, mlp, slot_id,
+                        ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
+                    "mistral5: mtp dcp sparse_mqa_attention_rotg4_partial", __FILE__, __LINE__);
+            } else {
+                st = hip_check(
+                    launch_sparse_mqa_attention(
+                        ws.dcp_attn_q_full,
+                        state.mtp_fp8_kv_cache ? state.mtp_mqa_kv_fp8[mi] : nullptr,
+                        state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_k_bf16[mi],
+                        state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_v_bf16[mi],
+                        state.mtp_fp8_kv_cache,
+                        dcp_use_owned_topk ? ws.dcp_owned_local_slots : nullptr,
+                        dcp_use_owned_topk ? ws.dcp_owned_counts : nullptr,
+                        dcp_use_owned_topk,
+                        nullptr, base_mtp_pos, rows, topk,
+                        cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                        ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page,
+                        step_desc, false, batch_desc, pt, mlp, slot_id,
+                        ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
+                    "mistral5: mtp dcp sparse_mqa_attention_partial", __FILE__, __LINE__);
+            }
             if (!st.ok()) return st;
 
             st = team_->reduce_scatter_dcp_lse(
@@ -2298,22 +2375,41 @@ Status Executor::run_mtp_rank_chunk(
             if (!st.ok()) return st;
         } else {
             const bool use_idx = a.has_indexer && need_topk_select;
-            st = hip_check(
-                launch_sparse_mqa_attention(
-                    ws.attn_q,
-                    state.mtp_fp8_kv_cache ? state.mtp_mqa_kv_fp8[mi] : nullptr,
-                    state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_k_bf16[mi],
-                    state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_v_bf16[mi],
-                    state.mtp_fp8_kv_cache,
-                    use_idx ? ws.dsa_topk_indices : nullptr,
-                    use_idx ? ws.dsa_topk_counts : nullptr,
-                    use_idx,
-                    ws.attn_out, base_mtp_pos, rows, topk,
-                    tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                    ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
-                    use_replicated_tp2_wmma(cfg, tp), batch_desc, pt, mlp, slot_id,
-                    ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
-                "mistral5: mtp sparse_mqa_attention", __FILE__, __LINE__);
+            if (state.mtp_kv_format.dtype == kernel::KVCacheDType::ROTG4) {
+                st = hip_check(
+                    launch_sparse_mqa_attention_rotg4(
+                        ws.attn_q,
+                        state.mtp_mqa_k_rotg4[mi], state.mtp_mqa_v_rotg4[mi],
+                        state.mtp_mqa_k_sink.empty() ? nullptr : state.mtp_mqa_k_sink[mi],
+                        state.mtp_mqa_v_sink.empty() ? nullptr : state.mtp_mqa_v_sink[mi],
+                        state.mtp_kv_format.rotg4,
+                        use_idx ? ws.dsa_topk_indices : nullptr,
+                        use_idx ? ws.dsa_topk_counts : nullptr,
+                        use_idx,
+                        ws.attn_out, base_mtp_pos, rows, topk,
+                        tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                        ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
+                        use_replicated_tp2_wmma(cfg, tp), batch_desc, pt, mlp, slot_id,
+                        ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
+                    "mistral5: mtp sparse_mqa_attention_rotg4", __FILE__, __LINE__);
+            } else {
+                st = hip_check(
+                    launch_sparse_mqa_attention(
+                        ws.attn_q,
+                        state.mtp_fp8_kv_cache ? state.mtp_mqa_kv_fp8[mi] : nullptr,
+                        state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_k_bf16[mi],
+                        state.mtp_fp8_kv_cache ? nullptr : state.mtp_mqa_v_bf16[mi],
+                        state.mtp_fp8_kv_cache,
+                        use_idx ? ws.dsa_topk_indices : nullptr,
+                        use_idx ? ws.dsa_topk_counts : nullptr,
+                        use_idx,
+                        ws.attn_out, base_mtp_pos, rows, topk,
+                        tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
+                        ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
+                        use_replicated_tp2_wmma(cfg, tp), batch_desc, pt, mlp, slot_id,
+                        ws.mqa_splitk_o, ws.mqa_splitk_lse, ws.mqa_splitk_slots),
+                    "mistral5: mtp sparse_mqa_attention", __FILE__, __LINE__);
+            }
             if (!st.ok()) return st;
         }
 
@@ -4577,6 +4673,7 @@ Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     ropts.max_concurrent_requests = config.max_concurrent_requests;
     ropts.arena_bytes_per_rank = config.arena_bytes_per_rank;
     ropts.force_bf16_kv = config.force_bf16_kv;
+    ropts.kv_cache_spec = config.kv_cache_spec;
     ropts.validate_qscales = config.validate_qscales;
     ropts.enable_mtp = config.enable_mtp && config.mtp_drafts != 0;
     ropts.dcp_mode = config.dcp_mode;

@@ -1,4 +1,8 @@
 #include <shelf/models/mistral5/dsa.h>
+#include <shelf/kernels/fused/detail/rotg4_common.h>
+#include <shelf/kernels/fused/detail/rotg4_encode.h>
+
+#include <hip/hip_fp16.h>
 
 #include <cmath>
 #include <cstdint>
@@ -8,6 +12,7 @@ namespace shelf::mistral5 {
 namespace {
 
 using short8_t = short __attribute__((ext_vector_type(8)));
+using half8_t = _Float16 __attribute__((ext_vector_type(8)));
 using float8_t = float __attribute__((ext_vector_type(8)));
 using float2_t = float __attribute__((ext_vector_type(2)));
 using int32x2_t = int __attribute__((ext_vector_type(2)));
@@ -3106,6 +3111,1331 @@ hipError_t launch_sparse_mqa_attention(
         base_pos, topk_stride, num_q_heads, num_kv_heads, head_dim,
         dcp_rank, dcp_world, dcp_page_size, step_desc,
         batch_desc, page_table, max_local_pages, slot_id);
+    return hipGetLastError();
+}
+
+namespace {
+
+template <std::uint32_t kKBits>
+__global__ void __launch_bounds__(64) mistral5_kv_write_rotg4_kernel(
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    std::uint8_t* __restrict__ k_cache,
+    std::uint8_t* __restrict__ v_cache,
+    std::uint16_t* __restrict__ k_sink,
+    std::uint16_t* __restrict__ v_sink,
+    std::uint32_t sink_tokens,
+    std::uint32_t base_pos,
+    std::uint32_t num_kv_heads,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc,
+    const Mistral5BatchDescriptor* __restrict__ batch_desc,
+    const std::int32_t* __restrict__ page_table,
+    std::uint32_t max_local_pages,
+    std::uint32_t slot_id) {
+    using namespace shelf::kernel::detail::rotg4;
+    const std::uint32_t row = blockIdx.x;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t gpos = batch_desc != nullptr ? batch_desc->row_pos[row] : (bp + row);
+    const std::uint32_t eff_slot = batch_desc != nullptr ? batch_desc->row_slot[row] : slot_id;
+    if (eff_slot == 0xffffffffu || (step_desc && !batch_desc && gpos >= step_desc->seq_len)) return;
+    if (dcp_page_owner_dev(gpos, dcp_world, dcp_page_size) != dcp_rank) return;
+
+    const std::uint32_t lslot = dcp_local_slot_dev(gpos, dcp_world, dcp_page_size);
+    const std::uint32_t pslot = paged_phys_slot_dev(page_table, max_local_pages, eff_slot, lslot, dcp_page_size);
+    const std::uint32_t kh = blockIdx.y;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t warp = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const bool is_v = (warp == 1u);
+    const std::uint32_t salt = is_v ? kSaltVO : kSaltKQ;
+
+    const bf16_t* src_vec = (is_v ? v : k) +
+        (static_cast<std::size_t>(row) * num_kv_heads + kh) * 256u + lane * 8u;
+    float x[8];
+    #pragma unroll
+    for (std::uint32_t j = 0u; j < 8u; ++j) {
+        const std::uint16_t bits = src_vec[j].data;
+        const float raw = bf16_to_f32_dsa(src_vec[j]);
+        const float val = ((bits & 0x7f80u) == 0x7f80u)
+            ? 0.0f
+            : fminf(65504.0f, fmaxf(-65504.0f, raw));
+        x[j] = val * sign_of(lane * 8u + j, salt);
+    }
+    wht32_warp(x, lane);
+    #pragma unroll
+    for (std::uint32_t j = 0u; j < 8u; ++j) {
+        x[j] = fminf(65504.0f, fmaxf(-65504.0f, x[j]));
+    }
+
+    if (sink_tokens > 0u && gpos < sink_tokens) {
+        std::uint16_t* sink_base = is_v ? v_sink : k_sink;
+        if (sink_base != nullptr) {
+            const std::size_t soff =
+                ((static_cast<std::size_t>(eff_slot) * sink_tokens + gpos) * num_kv_heads + kh) * 256u +
+                lane * 8u;
+            std::uint16_t hbuf[8];
+            #pragma unroll
+            for (std::uint32_t j = 0u; j < 8u; ++j) {
+                hbuf[j] = __half_as_ushort(__float2half(x[j]));
+            }
+            __builtin_memcpy(sink_base + soff, hbuf, sizeof(hbuf));
+        }
+    }
+
+    const std::size_t dst_slot = static_cast<std::size_t>(pslot) * num_kv_heads + kh;
+    if (is_v) {
+        encode_rotg4_warp<4u>(x, lane, v_cache + dst_slot * 136u);
+    } else {
+        constexpr std::uint32_t kKSlotBytes = (kKBits == 5u) ? 168u : 136u;
+        encode_rotg4_warp<kKBits>(x, lane, k_cache + dst_slot * kKSlotBytes);
+    }
+}
+
+template <std::uint32_t kBits>
+__device__ __forceinline__ half8_t decode_rotg4_word_to_half8(
+    std::uint32_t w4,
+    std::uint32_t msb8,
+    std::uint32_t mode,
+    __half2 rg2,
+    std::uint32_t rot_f16_lut,
+    std::uint32_t g5_f16_lut) {
+    std::uint32_t packed[4];
+    if constexpr (kBits == 5u) {
+        #pragma unroll
+        for (std::uint32_t j = 0u; j < 4u; ++j) {
+            const std::uint32_t j0 = j * 2u;
+            const std::uint32_t j1 = j0 + 1u;
+            const std::uint32_t c0 = ((w4 >> (j0 * 4u)) & 0xFu) | (((msb8 >> j0) & 1u) << 4u);
+            const std::uint32_t c1 = ((w4 >> (j1 * 4u)) & 0xFu) | (((msb8 >> j1) & 1u) << 4u);
+            const std::uint16_t h0 = static_cast<std::uint16_t>(__shfl(g5_f16_lut, static_cast<int>(c0), 32));
+            const std::uint16_t h1 = static_cast<std::uint16_t>(__shfl(g5_f16_lut, static_cast<int>(c1), 32));
+            const __half2 prod = __hmul2(__halves2half2(__ushort_as_half(h0), __ushort_as_half(h1)), rg2);
+            __builtin_memcpy(&packed[j], &prod, sizeof(std::uint32_t));
+        }
+    } else {
+        const std::uint32_t lbase = (mode != 0u) ? 16u : 0u;
+        #pragma unroll
+        for (std::uint32_t j = 0u; j < 4u; ++j) {
+            const std::uint32_t c0 = lbase | ((w4 >> (j * 8u)) & 0xFu);
+            const std::uint32_t c1 = lbase | ((w4 >> (j * 8u + 4u)) & 0xFu);
+            const std::uint16_t h0 = static_cast<std::uint16_t>(__shfl(rot_f16_lut, static_cast<int>(c0), 32));
+            const std::uint16_t h1 = static_cast<std::uint16_t>(__shfl(rot_f16_lut, static_cast<int>(c1), 32));
+            const __half2 prod = __hmul2(__halves2half2(__ushort_as_half(h0), __ushort_as_half(h1)), rg2);
+            __builtin_memcpy(&packed[j], &prod, sizeof(std::uint32_t));
+        }
+    }
+    return __builtin_bit_cast(half8_t, packed);
+}
+
+template <std::uint32_t kKBits, bool kPartialLse, bool kReplicated = false>
+__global__ void __launch_bounds__(128) mistral5_sparse_mqa_rotg4_16q_kernel(
+    const bf16_t* __restrict__ q,
+    const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache,
+    const std::uint16_t* __restrict__ k_sink,
+    const std::uint16_t* __restrict__ v_sink,
+    std::uint32_t sink_tokens,
+    const std::int32_t* __restrict__ topk_indices,
+    const std::uint32_t* __restrict__ topk_counts,
+    std::uint32_t has_indexer,
+    bf16_t* __restrict__ output_bf16,
+    float* __restrict__ partial_o_f32,
+    float* __restrict__ partial_lse_f32,
+    std::uint32_t base_pos,
+    std::uint32_t topk_stride,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc,
+    const Mistral5BatchDescriptor* __restrict__ batch_desc,
+    const std::int32_t* __restrict__ page_table,
+    std::uint32_t max_local_pages,
+    std::uint32_t slot_id) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using namespace shelf::kernel::detail::rotg4;
+    __shared__ _Float16 s_Q[16][264];
+    __shared__ _Float16 s_P[16][64];
+    __shared__ union {
+        float s_S[16][66];
+        _Float16 s_VT[256][40];
+        float o_lds[16][256];
+    } s_buf;
+    __shared__ std::uint32_t s_pslot[64];
+    __shared__ std::uint32_t s_gpos[64];
+    __shared__ std::uint64_t s_vhdr[64];
+    __shared__ float s_v_svec[64];
+    __shared__ float s_q_scale[16];
+    __shared__ float s_row_max[16];
+    __shared__ float s_row_sum[16];
+    __shared__ float s_corr[16];
+    __shared__ std::int32_t positions[kReplicated ? 2048 : 1];
+
+    const std::uint32_t row = blockIdx.x;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+
+    const std::uint32_t rot_f16_lut = (lane < 16u)
+        ? static_cast<std::uint32_t>(kG4F16[lane])
+        : static_cast<std::uint32_t>(kM4OddF16[lane - 16u]);
+    const std::uint32_t g5_f16_lut = (kKBits == 5u) ? static_cast<std::uint32_t>(kG5F16[lane]) : 0u;
+
+    constexpr float kScale = 0.0625f;
+    constexpr std::uint32_t heads = kReplicated ? 8u : 16u;
+    constexpr std::uint32_t kKSlotBytes = (kKBits == 5u) ? 168u : 136u;
+    const std::size_t out_row = row + static_cast<std::size_t>(blockIdx.y) * gridDim.x;
+    const bf16_t* q_row = q + static_cast<std::size_t>(row) * heads * 256u;
+
+    #pragma unroll
+    for (std::uint32_t qi = 0u; qi < 4u; ++qi) {
+        const std::uint32_t qh = qi * 4u + wave;
+        if (qh < heads) {
+            const bf16_t* qp = q_row + static_cast<std::size_t>(qh) * 256u + lane * 8u;
+            float qx[8];
+            #pragma unroll
+            for (std::uint32_t j = 0u; j < 8u; ++j) {
+                qx[j] = bf16_to_f32_dsa(qp[j]) * sign_of(lane * 8u + j, kSaltKQ);
+            }
+            wht32_warp(qx, lane);
+            float amax = 0.0f;
+            #pragma unroll
+            for (std::uint32_t j = 0u; j < 8u; ++j) {
+                amax = fmaxf(amax, fabsf(qx[j]));
+            }
+            amax = wave32_max_dsa(amax);
+            const float inv = amax > 0.0f ? (1.0f / amax) : 0.0f;
+            if (lane == 0u) s_q_scale[qh] = amax * kScale;
+            #pragma unroll
+            for (std::uint32_t j = 0u; j < 8u; ++j) {
+                s_Q[qh][lane * 8u + j] = static_cast<_Float16>(qx[j] * inv);
+            }
+        } else {
+            if (lane == 0u) s_q_scale[qh] = 0.0f;
+            #pragma unroll
+            for (std::uint32_t j = 0u; j < 8u; ++j) {
+                s_Q[qh][lane * 8u + j] = static_cast<_Float16>(0.0f);
+            }
+        }
+    }
+    if (tid < 16u) {
+        s_row_max[tid] = -__int_as_float(0x7f800000);
+        s_row_sum[tid] = 0.0f;
+        s_corr[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    float8_t O_acc[4];
+    #pragma unroll
+    for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+        O_acc[dt] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t q_pos = batch_desc != nullptr ? batch_desc->row_pos[row] : (bp + row);
+    const std::uint32_t eff_slot = batch_desc != nullptr ? batch_desc->row_slot[row] : slot_id;
+    std::uint32_t count = (eff_slot == 0xffffffffu || (step_desc && !batch_desc && q_pos >= step_desc->seq_len))
+        ? 0u
+        : (has_indexer != 0u
+            ? min(topk_counts[row], topk_stride)
+            : dcp_local_valid_len_dev(q_pos + 1u, dcp_rank, dcp_world, dcp_page_size));
+    const std::int32_t* idx_row = has_indexer != 0u
+        ? (topk_indices + static_cast<std::size_t>(row) * topk_stride)
+        : nullptr;
+
+    if constexpr (kReplicated) {
+        if (eff_slot == 0xffffffffu || (step_desc && !batch_desc && q_pos >= step_desc->seq_len)) {
+            count = 0u;
+        } else if (has_indexer != 0u && q_pos + 1u > topk_stride) {
+            __shared__ std::uint32_t selected;
+            if (wave == 0u) {
+                std::uint32_t n = 0u;
+                const auto valid = min(count, topk_stride);
+                for (std::uint32_t i = 0u; i < valid; i += 32u) {
+                    const auto pos = i + lane < valid ? idx_row[i + lane] : -1;
+                    const bool keep = pos >= 0 && dcp_page_owner_dev(pos, 2u, dcp_page_size) == blockIdx.y;
+                    const auto mask = static_cast<std::uint32_t>(__ballot(keep));
+                    if (keep) positions[n + __popc(mask & ((1u << lane) - 1u))] = pos;
+                    n += __popc(mask);
+                }
+                if (lane == 0u) selected = n;
+            }
+            __syncthreads();
+            count = selected;
+            idx_row = positions;
+        } else {
+            count = dcp_local_valid_len_dev(q_pos + 1u, blockIdx.y, 2u, dcp_page_size);
+            idx_row = nullptr;
+        }
+    }
+
+    const std::uint32_t lane_k = lane & 15u;
+    const std::uint32_t lane_d = lane >> 4u;
+    const std::uint32_t tk_local = (wave >> 1u) * 16u + lane_k;
+    const std::uint32_t d_wave_base = (wave & 1u) * 128u;
+    const std::uint32_t o0 = lane_d;
+    const std::uint32_t o1 = lane_d ^ 1u;
+
+    for (std::uint32_t tile_base = 0u; tile_base < count; tile_base += 64u) {
+        const std::uint32_t valid_in_tile =
+            (count - tile_base) < 64u ? (count - tile_base) : 64u;
+
+        const std::uint32_t tk_k = wave * 16u + lane_lo;
+        const bool valid_k = tk_k < valid_in_tile;
+        const std::uint32_t lpos_k = valid_k
+            ? (idx_row != nullptr
+                ? static_cast<std::uint32_t>(idx_row[tile_base + tk_k])
+                : (kReplicated ? dcp_global_pos_dev(tile_base + tk_k, blockIdx.y, 2u, dcp_page_size)
+                               : (tile_base + tk_k)))
+            : 0u;
+        const std::uint32_t gpos_k = valid_k
+            ? dcp_global_pos_dev(lpos_k, dcp_rank, dcp_world, dcp_page_size)
+            : 0u;
+        const std::uint32_t pos_k = valid_k
+            ? paged_phys_slot_dev(page_table, max_local_pages, eff_slot, lpos_k, dcp_page_size)
+            : 0u;
+        const bool is_sink_k = valid_k && sink_tokens > 0u && gpos_k < sink_tokens && k_sink != nullptr;
+        const std::uint8_t* k_row = k_cache + static_cast<std::size_t>(pos_k) * kKSlotBytes;
+        const std::uint16_t* k_sink_ptr = is_sink_k
+            ? (k_sink + (static_cast<std::size_t>(eff_slot) * sink_tokens + gpos_k) * 256u)
+            : nullptr;
+
+        std::uint64_t khdr = 0ull;
+        std::uint32_t kmode = 0u;
+        float k_svec = 0.0f;
+        if (valid_k) {
+            if (is_sink_k) {
+                k_svec = 1.0f;
+            } else {
+                khdr = load_rotg4_hdr(k_row, kKSlotBytes);
+                kmode = unpack_rotg4_mode(khdr);
+                k_svec = unpack_rotg4_eff_svec(khdr);
+            }
+        }
+        if (k_half == 0u) {
+            s_pslot[tk_k] = pos_k;
+            s_gpos[tk_k] = gpos_k;
+            if (!valid_k) {
+                s_vhdr[tk_k] = 0ull;
+                s_v_svec[tk_k] = 0.0f;
+            } else if (sink_tokens > 0u && gpos_k < sink_tokens && v_sink != nullptr) {
+                s_vhdr[tk_k] = 0ull;
+                s_v_svec[tk_k] = 1.0f;
+            } else {
+                const std::uint64_t vhdr = load_rotg4_hdr(v_cache + static_cast<std::size_t>(pos_k) * 136u, 136u);
+                s_vhdr[tk_k] = vhdr;
+                s_v_svec[tk_k] = unpack_rotg4_eff_svec(vhdr);
+            }
+        }
+
+        float8_t s_acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (std::uint32_t g = 0u; g < 8u; ++g) {
+            const __half2 krg2 = __half2half2(make_rg_scale_f16(unpack_rotg4_rg(khdr, g), kmode));
+            std::uint32_t msb_w = 0u;
+            if constexpr (kKBits == 5u) {
+                if (valid_k && !is_sink_k) {
+                    msb_w = reinterpret_cast<const std::uint32_t*>(k_row + 128u)[g];
+                }
+            }
+            #pragma unroll
+            for (std::uint32_t sub_g = 0u; sub_g < 2u; ++sub_g) {
+                const std::uint32_t ks = g * 2u + sub_g;
+                const std::uint32_t k_off = ks * 16u + k_half * 8u;
+                const std::uint32_t d_lane = ks * 2u + k_half;
+                const half8_t af = *reinterpret_cast<const half8_t*>(&s_Q[lane_lo][k_off]);
+                const std::uint32_t w4 = (valid_k && !is_sink_k)
+                    ? reinterpret_cast<const std::uint32_t*>(k_row)[d_lane]
+                    : 0u;
+                std::uint32_t msb8 = 0u;
+                if constexpr (kKBits == 5u) {
+                    msb8 = (msb_w >> ((d_lane & 3u) * 8u)) & 0xFFu;
+                }
+                half8_t bf = decode_rotg4_word_to_half8<kKBits>(
+                    w4, msb8, kmode, krg2, rot_f16_lut, g5_f16_lut);
+                if (!valid_k) {
+                    bf = half8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                } else if (is_sink_k) {
+                    bf = __builtin_bit_cast(half8_t, *reinterpret_cast<const uint4*>(k_sink_ptr + k_off));
+                }
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, s_acc);
+            }
+        }
+
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t qh = 8u * k_half + e;
+            s_buf.s_S[qh][tk_k] = valid_k
+                ? (s_acc[e] * (s_q_scale[qh] * k_svec))
+                : -__int_as_float(0x7f800000);
+        }
+        __syncthreads();
+
+        const float vs0 = (lane < valid_in_tile) ? s_v_svec[lane] : 0.0f;
+        const float vs1 = (lane + 32u < valid_in_tile) ? s_v_svec[lane + 32u] : 0.0f;
+        const float tile_vmax = wave32_max_dsa(fmaxf(vs0, vs1));
+        const float inv_vmax = tile_vmax > 0.0f ? (1.0f / tile_vmax) : 0.0f;
+        const float v_norm0 = vs0 * inv_vmax;
+        const float v_norm1 = vs1 * inv_vmax;
+
+        #pragma unroll
+        for (std::uint32_t qh_off = 0u; qh_off < 4u; ++qh_off) {
+            const std::uint32_t qh = wave * 4u + qh_off;
+            const std::uint32_t tk0 = lane;
+            const std::uint32_t tk1 = lane + 32u;
+            const float v0 = (tk0 < valid_in_tile) ? s_buf.s_S[qh][tk0] : -__int_as_float(0x7f800000);
+            const float v1 = (tk1 < valid_in_tile) ? s_buf.s_S[qh][tk1] : -__int_as_float(0x7f800000);
+            const float tmax = wave32_max_dsa(fmaxf(v0, v1));
+            const float prev_max = s_row_max[qh];
+            const float new_max = fmaxf(prev_max, tmax);
+            const float corr = isfinite(prev_max) ? (isfinite(new_max) ? expf(prev_max - new_max) : 1.0f) : 0.0f;
+            const float p0 = (tk0 < valid_in_tile && isfinite(v0)) ? expf(v0 - new_max) : 0.0f;
+            const float p1 = (tk1 < valid_in_tile && isfinite(v1)) ? expf(v1 - new_max) : 0.0f;
+            s_P[qh][tk0] = static_cast<_Float16>(p0 * v_norm0);
+            s_P[qh][tk1] = static_cast<_Float16>(p1 * v_norm1);
+            const float tsum = wave32_sum_dsa(p0 + p1);
+            if (lane == 0u) {
+                s_row_sum[qh] = s_row_sum[qh] * corr + tsum;
+                s_row_max[qh] = new_max;
+                s_corr[qh] = corr;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const float c = s_corr[8u * k_half + e];
+            O_acc[0][e] *= c;
+            O_acc[1][e] *= c;
+            O_acc[2][e] *= c;
+            O_acc[3][e] *= c;
+        }
+
+        float8_t tile_acc[4];
+        #pragma unroll
+        for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+            tile_acc[dt] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+
+        for (std::uint32_t half = 0u; half < 2u; ++half) {
+            const std::uint32_t tk_base = half * 32u;
+            if (tk_base >= valid_in_tile) break;
+            const std::uint32_t tk = tk_base + tk_local;
+            const bool valid_v = tk < valid_in_tile;
+            const std::uint32_t pos_v = valid_v ? s_pslot[tk] : 0u;
+            const std::uint32_t gpos_v = valid_v ? s_gpos[tk] : 0u;
+            const bool is_sink_v = valid_v && sink_tokens > 0u && gpos_v < sink_tokens && v_sink != nullptr;
+            const std::uint8_t* v_row = v_cache + static_cast<std::size_t>(pos_v) * 136u;
+            const std::uint16_t* v_sink_ptr = is_sink_v
+                ? (v_sink + (static_cast<std::size_t>(eff_slot) * sink_tokens + gpos_v) * 256u)
+                : nullptr;
+            const std::uint64_t vhdr = (valid_v && !is_sink_v) ? s_vhdr[tk] : 0ull;
+            const std::uint32_t vmode = unpack_rotg4_mode(vhdr);
+
+            #pragma unroll
+            for (std::uint32_t g_off = 0u; g_off < 4u; ++g_off) {
+                const std::uint32_t g = (wave & 1u) * 4u + g_off;
+                const __half2 vrg2 = __half2half2(make_rg_scale_f16(unpack_rotg4_rg(vhdr, g), vmode));
+                #pragma unroll
+                for (std::uint32_t sub_g = 0u; sub_g < 2u; ++sub_g) {
+                    const std::uint32_t d_blk = g_off * 2u + sub_g;
+                    const std::uint32_t d0 = d_wave_base + d_blk * 16u + lane_d * 8u;
+                    const std::uint32_t w4 = (valid_v && !is_sink_v)
+                        ? reinterpret_cast<const std::uint32_t*>(v_row)[d0 >> 3u]
+                        : 0u;
+                    half8_t vh = decode_rotg4_word_to_half8<4u>(
+                        w4, 0u, vmode, vrg2, rot_f16_lut, 0u);
+                    if (!valid_v) {
+                        vh = half8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    } else if (is_sink_v) {
+                        vh = __builtin_bit_cast(half8_t, *reinterpret_cast<const uint4*>(v_sink_ptr + d0));
+                    }
+                    s_buf.s_VT[d0 + o0][tk_local] = lane_d ? vh[1] : vh[0];
+                    s_buf.s_VT[d0 + o1][tk_local] = lane_d ? vh[0] : vh[1];
+                    s_buf.s_VT[d0 + 2u + o0][tk_local] = lane_d ? vh[3] : vh[2];
+                    s_buf.s_VT[d0 + 2u + o1][tk_local] = lane_d ? vh[2] : vh[3];
+                    s_buf.s_VT[d0 + 4u + o0][tk_local] = lane_d ? vh[5] : vh[4];
+                    s_buf.s_VT[d0 + 4u + o1][tk_local] = lane_d ? vh[4] : vh[5];
+                    s_buf.s_VT[d0 + 6u + o0][tk_local] = lane_d ? vh[7] : vh[6];
+                    s_buf.s_VT[d0 + 6u + o1][tk_local] = lane_d ? vh[6] : vh[7];
+                }
+            }
+            __syncthreads();
+
+            const std::uint32_t sub_steps = (valid_in_tile - tk_base > 16u) ? 2u : 1u;
+            for (std::uint32_t sub = 0u; sub < sub_steps; ++sub) {
+                const half8_t pf = *reinterpret_cast<const half8_t*>(
+                    &s_P[lane_lo][tk_base + sub * 16u + k_half * 8u]);
+                #pragma unroll
+                for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+                    const std::uint32_t d_row = wave * 64u + dt * 16u + lane_lo;
+                    const half8_t vf = *reinterpret_cast<const half8_t*>(
+                        &s_buf.s_VT[d_row][sub * 16u + k_half * 8u]);
+                    tile_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pf, vf, tile_acc[dt]);
+                }
+            }
+            __syncthreads();
+        }
+
+        #pragma unroll
+        for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                O_acc[dt][e] = fmaf(tile_vmax, tile_acc[dt][e], O_acc[dt][e]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+        const std::uint32_t d = wave * 64u + dt * 16u + lane_lo;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t qh = 8u * k_half + e;
+            const float rsum = s_row_sum[qh];
+            const float inv_sum = rsum > 0.0f ? (1.0f / rsum) : 0.0f;
+            s_buf.o_lds[qh][d] = (rsum > 0.0f) ? (O_acc[dt][e] * inv_sum) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (std::uint32_t qi = 0u; qi < 4u; ++qi) {
+        const std::uint32_t qh = qi * 4u + wave;
+        if (qh < heads) {
+            float ov[8];
+            #pragma unroll
+            for (std::uint32_t j = 0u; j < 8u; ++j) {
+                ov[j] = s_buf.o_lds[qh][lane * 8u + j];
+            }
+            wht32_warp(ov, lane);
+            const std::size_t base_out = (out_row * heads + qh) * 256u + lane * 8u;
+            #pragma unroll
+            for (std::uint32_t j = 0u; j < 8u; ++j) {
+                const float v = ov[j] * sign_of(lane * 8u + j, kSaltVO);
+                if constexpr (kPartialLse) {
+                    partial_o_f32[base_out + j] = v;
+                } else {
+                    output_bf16[base_out + j] = f32_to_bf16_dsa(v);
+                }
+            }
+        }
+    }
+    if constexpr (kPartialLse) {
+        if (tid < heads) {
+            const float rsum = s_row_sum[tid];
+            partial_lse_f32[out_row * heads + tid] =
+                (rsum > 0.0f) ? (s_row_max[tid] + logf(rsum)) : -__int_as_float(0x7f800000);
+        }
+    }
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)k_sink; (void)v_sink; (void)sink_tokens;
+    (void)topk_indices; (void)topk_counts; (void)has_indexer;
+    (void)output_bf16; (void)partial_o_f32; (void)partial_lse_f32;
+    (void)base_pos; (void)topk_stride; (void)dcp_rank; (void)dcp_world; (void)dcp_page_size;
+    (void)step_desc; (void)batch_desc; (void)page_table; (void)max_local_pages; (void)slot_id;
+#endif
+}
+
+template <std::uint32_t kKBits>
+__global__ void __launch_bounds__(128) mistral5_sparse_mqa_rotg4_16q_splitk_kernel(
+    const bf16_t* __restrict__ q,
+    const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache,
+    const std::uint16_t* __restrict__ k_sink,
+    const std::uint16_t* __restrict__ v_sink,
+    std::uint32_t sink_tokens,
+    const std::int32_t* __restrict__ topk_indices,
+    const std::uint32_t* __restrict__ topk_counts,
+    std::uint32_t has_indexer,
+    float* __restrict__ split_o_f32,
+    float* __restrict__ split_lse_f32,
+    std::uint32_t num_splits,
+    std::uint32_t base_pos,
+    std::uint32_t topk_stride,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc,
+    const Mistral5BatchDescriptor* __restrict__ batch_desc,
+    const std::int32_t* __restrict__ page_table,
+    std::uint32_t max_local_pages,
+    std::uint32_t slot_id) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using namespace shelf::kernel::detail::rotg4;
+    const std::uint32_t row = blockIdx.x;
+    const std::uint32_t split_id = blockIdx.y;
+    const std::uint32_t tid = threadIdx.x;
+    const std::size_t split_slot = static_cast<std::size_t>(row) * num_splits + split_id;
+
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t q_pos = batch_desc != nullptr ? batch_desc->row_pos[row] : (bp + row);
+    const std::uint32_t eff_slot = batch_desc != nullptr ? batch_desc->row_slot[row] : slot_id;
+    const std::uint32_t count = (eff_slot == 0xffffffffu || (step_desc && !batch_desc && q_pos >= step_desc->seq_len))
+        ? 0u
+        : (has_indexer != 0u
+            ? min(topk_counts[row], topk_stride)
+            : dcp_local_valid_len_dev(q_pos + 1u, dcp_rank, dcp_world, dcp_page_size));
+
+    const std::uint32_t raw_per_split = (count + num_splits - 1u) / num_splits;
+    const std::uint32_t per_split = (raw_per_split + 63u) & ~63u;
+    const std::uint32_t key_start = split_id * per_split;
+    const std::uint32_t key_end = (key_start < count)
+        ? ((key_start + per_split < count) ? (key_start + per_split) : count)
+        : key_start;
+
+    if (key_start >= key_end) {
+        if (tid < 16u) {
+            split_lse_f32[split_slot * 16u + tid] = -__int_as_float(0x7f800000);
+        }
+        return;
+    }
+
+    __shared__ _Float16 s_Q[16][264];
+    __shared__ _Float16 s_P[16][64];
+    __shared__ union {
+        float s_S[16][66];
+        _Float16 s_VT[256][40];
+    } s_buf;
+    __shared__ std::uint32_t s_pslot[64];
+    __shared__ std::uint32_t s_gpos[64];
+    __shared__ std::uint64_t s_vhdr[64];
+    __shared__ float s_v_svec[64];
+    __shared__ float s_q_scale[16];
+    __shared__ float s_row_max[16];
+    __shared__ float s_row_sum[16];
+    __shared__ float s_corr[16];
+
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+
+    const std::uint32_t rot_f16_lut = (lane < 16u)
+        ? static_cast<std::uint32_t>(kG4F16[lane])
+        : static_cast<std::uint32_t>(kM4OddF16[lane - 16u]);
+    const std::uint32_t g5_f16_lut = (kKBits == 5u) ? static_cast<std::uint32_t>(kG5F16[lane]) : 0u;
+
+    constexpr float kScale = 0.0625f;
+    constexpr std::uint32_t kKSlotBytes = (kKBits == 5u) ? 168u : 136u;
+    const bf16_t* q_row = q + static_cast<std::size_t>(row) * 16u * 256u;
+
+    #pragma unroll
+    for (std::uint32_t qi = 0u; qi < 4u; ++qi) {
+        const std::uint32_t qh = qi * 4u + wave;
+        const bf16_t* qp = q_row + static_cast<std::size_t>(qh) * 256u + lane * 8u;
+        float qx[8];
+        #pragma unroll
+        for (std::uint32_t j = 0u; j < 8u; ++j) {
+            qx[j] = bf16_to_f32_dsa(qp[j]) * sign_of(lane * 8u + j, kSaltKQ);
+        }
+        wht32_warp(qx, lane);
+        float amax = 0.0f;
+        #pragma unroll
+        for (std::uint32_t j = 0u; j < 8u; ++j) {
+            amax = fmaxf(amax, fabsf(qx[j]));
+        }
+        amax = wave32_max_dsa(amax);
+        const float inv = amax > 0.0f ? (1.0f / amax) : 0.0f;
+        if (lane == 0u) s_q_scale[qh] = amax * kScale;
+        #pragma unroll
+        for (std::uint32_t j = 0u; j < 8u; ++j) {
+            s_Q[qh][lane * 8u + j] = static_cast<_Float16>(qx[j] * inv);
+        }
+    }
+    if (tid < 16u) {
+        s_row_max[tid] = -__int_as_float(0x7f800000);
+        s_row_sum[tid] = 0.0f;
+        s_corr[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    float8_t O_acc[4];
+    #pragma unroll
+    for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+        O_acc[dt] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const std::int32_t* idx_row = has_indexer != 0u
+        ? (topk_indices + static_cast<std::size_t>(row) * topk_stride)
+        : nullptr;
+
+    const std::uint32_t lane_k = lane & 15u;
+    const std::uint32_t lane_d = lane >> 4u;
+    const std::uint32_t tk_local = (wave >> 1u) * 16u + lane_k;
+    const std::uint32_t d_wave_base = (wave & 1u) * 128u;
+    const std::uint32_t o0 = lane_d;
+    const std::uint32_t o1 = lane_d ^ 1u;
+
+    for (std::uint32_t tile_base = key_start; tile_base < key_end; tile_base += 64u) {
+        const std::uint32_t valid_in_tile =
+            (key_end - tile_base) < 64u ? (key_end - tile_base) : 64u;
+
+        const std::uint32_t tk_k = wave * 16u + lane_lo;
+        const bool valid_k = tk_k < valid_in_tile;
+        const std::uint32_t lpos_k = valid_k
+            ? (idx_row != nullptr
+                ? static_cast<std::uint32_t>(idx_row[tile_base + tk_k])
+                : (tile_base + tk_k))
+            : 0u;
+        const std::uint32_t gpos_k = valid_k
+            ? dcp_global_pos_dev(lpos_k, dcp_rank, dcp_world, dcp_page_size)
+            : 0u;
+        const std::uint32_t pos_k = valid_k
+            ? paged_phys_slot_dev(page_table, max_local_pages, eff_slot, lpos_k, dcp_page_size)
+            : 0u;
+        const bool is_sink_k = valid_k && sink_tokens > 0u && gpos_k < sink_tokens && k_sink != nullptr;
+        const std::uint8_t* k_row = k_cache + static_cast<std::size_t>(pos_k) * kKSlotBytes;
+        const std::uint16_t* k_sink_ptr = is_sink_k
+            ? (k_sink + (static_cast<std::size_t>(eff_slot) * sink_tokens + gpos_k) * 256u)
+            : nullptr;
+
+        std::uint64_t khdr = 0ull;
+        std::uint32_t kmode = 0u;
+        float k_svec = 0.0f;
+        if (valid_k) {
+            if (is_sink_k) {
+                k_svec = 1.0f;
+            } else {
+                khdr = load_rotg4_hdr(k_row, kKSlotBytes);
+                kmode = unpack_rotg4_mode(khdr);
+                k_svec = unpack_rotg4_eff_svec(khdr);
+            }
+        }
+        if (k_half == 0u) {
+            s_pslot[tk_k] = pos_k;
+            s_gpos[tk_k] = gpos_k;
+            if (!valid_k) {
+                s_vhdr[tk_k] = 0ull;
+                s_v_svec[tk_k] = 0.0f;
+            } else if (sink_tokens > 0u && gpos_k < sink_tokens && v_sink != nullptr) {
+                s_vhdr[tk_k] = 0ull;
+                s_v_svec[tk_k] = 1.0f;
+            } else {
+                const std::uint64_t vhdr = load_rotg4_hdr(v_cache + static_cast<std::size_t>(pos_k) * 136u, 136u);
+                s_vhdr[tk_k] = vhdr;
+                s_v_svec[tk_k] = unpack_rotg4_eff_svec(vhdr);
+            }
+        }
+
+        float8_t s_acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (std::uint32_t g = 0u; g < 8u; ++g) {
+            const __half2 krg2 = __half2half2(make_rg_scale_f16(unpack_rotg4_rg(khdr, g), kmode));
+            std::uint32_t msb_w = 0u;
+            if constexpr (kKBits == 5u) {
+                if (valid_k && !is_sink_k) {
+                    msb_w = reinterpret_cast<const std::uint32_t*>(k_row + 128u)[g];
+                }
+            }
+            #pragma unroll
+            for (std::uint32_t sub_g = 0u; sub_g < 2u; ++sub_g) {
+                const std::uint32_t ks = g * 2u + sub_g;
+                const std::uint32_t k_off = ks * 16u + k_half * 8u;
+                const std::uint32_t d_lane = ks * 2u + k_half;
+                const half8_t af = *reinterpret_cast<const half8_t*>(&s_Q[lane_lo][k_off]);
+                const std::uint32_t w4 = (valid_k && !is_sink_k)
+                    ? reinterpret_cast<const std::uint32_t*>(k_row)[d_lane]
+                    : 0u;
+                std::uint32_t msb8 = 0u;
+                if constexpr (kKBits == 5u) {
+                    msb8 = (msb_w >> ((d_lane & 3u) * 8u)) & 0xFFu;
+                }
+                half8_t bf = decode_rotg4_word_to_half8<kKBits>(
+                    w4, msb8, kmode, krg2, rot_f16_lut, g5_f16_lut);
+                if (!valid_k) {
+                    bf = half8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                } else if (is_sink_k) {
+                    bf = __builtin_bit_cast(half8_t, *reinterpret_cast<const uint4*>(k_sink_ptr + k_off));
+                }
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, bf, s_acc);
+            }
+        }
+
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t qh = 8u * k_half + e;
+            s_buf.s_S[qh][tk_k] = valid_k
+                ? (s_acc[e] * (s_q_scale[qh] * k_svec))
+                : -__int_as_float(0x7f800000);
+        }
+        __syncthreads();
+
+        const float vs0 = (lane < valid_in_tile) ? s_v_svec[lane] : 0.0f;
+        const float vs1 = (lane + 32u < valid_in_tile) ? s_v_svec[lane + 32u] : 0.0f;
+        const float tile_vmax = wave32_max_dsa(fmaxf(vs0, vs1));
+        const float inv_vmax = tile_vmax > 0.0f ? (1.0f / tile_vmax) : 0.0f;
+        const float v_norm0 = vs0 * inv_vmax;
+        const float v_norm1 = vs1 * inv_vmax;
+
+        #pragma unroll
+        for (std::uint32_t qh_off = 0u; qh_off < 4u; ++qh_off) {
+            const std::uint32_t qh = wave * 4u + qh_off;
+            const std::uint32_t tk0 = lane;
+            const std::uint32_t tk1 = lane + 32u;
+            const float v0 = (tk0 < valid_in_tile) ? s_buf.s_S[qh][tk0] : -__int_as_float(0x7f800000);
+            const float v1 = (tk1 < valid_in_tile) ? s_buf.s_S[qh][tk1] : -__int_as_float(0x7f800000);
+            const float tmax = wave32_max_dsa(fmaxf(v0, v1));
+            const float prev_max = s_row_max[qh];
+            const float new_max = fmaxf(prev_max, tmax);
+            const float corr = isfinite(prev_max) ? (isfinite(new_max) ? expf(prev_max - new_max) : 1.0f) : 0.0f;
+            const float p0 = (tk0 < valid_in_tile && isfinite(v0)) ? expf(v0 - new_max) : 0.0f;
+            const float p1 = (tk1 < valid_in_tile && isfinite(v1)) ? expf(v1 - new_max) : 0.0f;
+            s_P[qh][tk0] = static_cast<_Float16>(p0 * v_norm0);
+            s_P[qh][tk1] = static_cast<_Float16>(p1 * v_norm1);
+            const float tsum = wave32_sum_dsa(p0 + p1);
+            if (lane == 0u) {
+                s_row_sum[qh] = s_row_sum[qh] * corr + tsum;
+                s_row_max[qh] = new_max;
+                s_corr[qh] = corr;
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const float c = s_corr[8u * k_half + e];
+            O_acc[0][e] *= c;
+            O_acc[1][e] *= c;
+            O_acc[2][e] *= c;
+            O_acc[3][e] *= c;
+        }
+
+        float8_t tile_acc[4];
+        #pragma unroll
+        for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+            tile_acc[dt] = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+
+        for (std::uint32_t half = 0u; half < 2u; ++half) {
+            const std::uint32_t tk_base = half * 32u;
+            if (tk_base >= valid_in_tile) break;
+            const std::uint32_t tk = tk_base + tk_local;
+            const bool valid_v = tk < valid_in_tile;
+            const std::uint32_t pos_v = valid_v ? s_pslot[tk] : 0u;
+            const std::uint32_t gpos_v = valid_v ? s_gpos[tk] : 0u;
+            const bool is_sink_v = valid_v && sink_tokens > 0u && gpos_v < sink_tokens && v_sink != nullptr;
+            const std::uint8_t* v_row = v_cache + static_cast<std::size_t>(pos_v) * 136u;
+            const std::uint16_t* v_sink_ptr = is_sink_v
+                ? (v_sink + (static_cast<std::size_t>(eff_slot) * sink_tokens + gpos_v) * 256u)
+                : nullptr;
+            const std::uint64_t vhdr = (valid_v && !is_sink_v) ? s_vhdr[tk] : 0ull;
+            const std::uint32_t vmode = unpack_rotg4_mode(vhdr);
+
+            #pragma unroll
+            for (std::uint32_t g_off = 0u; g_off < 4u; ++g_off) {
+                const std::uint32_t g = (wave & 1u) * 4u + g_off;
+                const __half2 vrg2 = __half2half2(make_rg_scale_f16(unpack_rotg4_rg(vhdr, g), vmode));
+                #pragma unroll
+                for (std::uint32_t sub_g = 0u; sub_g < 2u; ++sub_g) {
+                    const std::uint32_t d_blk = g_off * 2u + sub_g;
+                    const std::uint32_t d0 = d_wave_base + d_blk * 16u + lane_d * 8u;
+                    const std::uint32_t w4 = (valid_v && !is_sink_v)
+                        ? reinterpret_cast<const std::uint32_t*>(v_row)[d0 >> 3u]
+                        : 0u;
+                    half8_t vh = decode_rotg4_word_to_half8<4u>(
+                        w4, 0u, vmode, vrg2, rot_f16_lut, 0u);
+                    if (!valid_v) {
+                        vh = half8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    } else if (is_sink_v) {
+                        vh = __builtin_bit_cast(half8_t, *reinterpret_cast<const uint4*>(v_sink_ptr + d0));
+                    }
+                    s_buf.s_VT[d0 + o0][tk_local] = lane_d ? vh[1] : vh[0];
+                    s_buf.s_VT[d0 + o1][tk_local] = lane_d ? vh[0] : vh[1];
+                    s_buf.s_VT[d0 + 2u + o0][tk_local] = lane_d ? vh[3] : vh[2];
+                    s_buf.s_VT[d0 + 2u + o1][tk_local] = lane_d ? vh[2] : vh[3];
+                    s_buf.s_VT[d0 + 4u + o0][tk_local] = lane_d ? vh[5] : vh[4];
+                    s_buf.s_VT[d0 + 4u + o1][tk_local] = lane_d ? vh[4] : vh[5];
+                    s_buf.s_VT[d0 + 6u + o0][tk_local] = lane_d ? vh[7] : vh[6];
+                    s_buf.s_VT[d0 + 6u + o1][tk_local] = lane_d ? vh[6] : vh[7];
+                }
+            }
+            __syncthreads();
+
+            const std::uint32_t sub_steps = (valid_in_tile - tk_base > 16u) ? 2u : 1u;
+            for (std::uint32_t sub = 0u; sub < sub_steps; ++sub) {
+                const half8_t pf = *reinterpret_cast<const half8_t*>(
+                    &s_P[lane_lo][tk_base + sub * 16u + k_half * 8u]);
+                #pragma unroll
+                for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+                    const std::uint32_t d_row = wave * 64u + dt * 16u + lane_lo;
+                    const half8_t vf = *reinterpret_cast<const half8_t*>(
+                        &s_buf.s_VT[d_row][sub * 16u + k_half * 8u]);
+                    tile_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(pf, vf, tile_acc[dt]);
+                }
+            }
+            __syncthreads();
+        }
+
+        #pragma unroll
+        for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                O_acc[dt][e] = fmaf(tile_vmax, tile_acc[dt][e], O_acc[dt][e]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (std::uint32_t dt = 0u; dt < 4u; ++dt) {
+        const std::uint32_t d = wave * 64u + dt * 16u + lane_lo;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t qh = 8u * k_half + e;
+            const float rsum = s_row_sum[qh];
+            const float inv_sum = rsum > 0.0f ? (1.0f / rsum) : 0.0f;
+            split_o_f32[(split_slot * 16u + qh) * 256u + d] = (rsum > 0.0f) ? (O_acc[dt][e] * inv_sum) : 0.0f;
+        }
+    }
+    if (tid < 16u) {
+        const float rsum = s_row_sum[tid];
+        split_lse_f32[split_slot * 16u + tid] =
+            (rsum > 0.0f) ? (s_row_max[tid] + logf(rsum)) : -__int_as_float(0x7f800000);
+    }
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)k_sink; (void)v_sink; (void)sink_tokens;
+    (void)topk_indices; (void)topk_counts; (void)has_indexer;
+    (void)split_o_f32; (void)split_lse_f32; (void)num_splits;
+    (void)base_pos; (void)topk_stride; (void)dcp_rank; (void)dcp_world; (void)dcp_page_size;
+    (void)step_desc; (void)batch_desc; (void)page_table; (void)max_local_pages; (void)slot_id;
+#endif
+}
+
+template <bool kPartialLse>
+__global__ void __launch_bounds__(256) mistral5_sparse_mqa_rotg4_splitk_merge_kernel(
+    const float* __restrict__ split_o_f32,
+    const float* __restrict__ split_lse_f32,
+    bf16_t* __restrict__ output_bf16,
+    float* __restrict__ partial_o_f32,
+    float* __restrict__ partial_lse_f32,
+    std::uint32_t num_splits) {
+    using namespace shelf::kernel::detail::rotg4;
+    __shared__ float s_lse[32];
+    __shared__ float s_w[32];
+    __shared__ float s_wht[256];
+    __shared__ float s_global_lse;
+
+    const std::uint32_t qh = blockIdx.x;
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t d = threadIdx.x;
+
+    if (d < num_splits) {
+        const std::size_t split_slot = static_cast<std::size_t>(row) * num_splits + d;
+        s_lse[d] = split_lse_f32[split_slot * 16u + qh];
+    }
+    __syncthreads();
+
+    if (d < 32u) {
+        const float lse_s = (d < num_splits) ? s_lse[d] : -__int_as_float(0x7f800000);
+        const float max_lse = wave32_max_dsa(lse_s);
+        const float w = (d < num_splits && isfinite(lse_s) && isfinite(max_lse))
+            ? expf(lse_s - max_lse)
+            : 0.0f;
+        const float sum_w = wave32_sum_dsa(w);
+        if (d < num_splits) {
+            s_w[d] = (sum_w > 0.0f) ? (w / sum_w) : 0.0f;
+        }
+        if (d == 0u) {
+            s_global_lse = (sum_w > 0.0f && isfinite(max_lse))
+                ? (max_lse + logf(sum_w))
+                : -__int_as_float(0x7f800000);
+        }
+    }
+    __syncthreads();
+
+    float val = 0.0f;
+    for (std::uint32_t s_idx = 0u; s_idx < num_splits; ++s_idx) {
+        const float w = s_w[s_idx];
+        if (w == 0.0f) continue;
+        const std::size_t split_slot = static_cast<std::size_t>(row) * num_splits + s_idx;
+        val = fmaf(w, split_o_f32[(split_slot * 16u + qh) * 256u + d], val);
+    }
+
+    #pragma unroll
+    for (std::uint32_t h = 1u; h < 32u; h <<= 1u) {
+        const float other = __shfl_xor(val, static_cast<int>(h), 32);
+        val = ((d & h) != 0u) ? (other - val) : (val + other);
+    }
+    #pragma unroll
+    for (std::uint32_t h = 32u; h < 256u; h <<= 1u) {
+        s_wht[d] = val;
+        __syncthreads();
+        const float other = s_wht[d ^ h];
+        __syncthreads();
+        val = ((d & h) != 0u) ? (other - val) : (val + other);
+    }
+    val *= (kInvSqrt256 * sign_of(d, kSaltVO));
+
+    const std::size_t out_idx = (static_cast<std::size_t>(row) * 16u + qh) * 256u + d;
+    if constexpr (kPartialLse) {
+        partial_o_f32[out_idx] = val;
+        if (d == 0u) {
+            partial_lse_f32[static_cast<std::size_t>(row) * 16u + qh] = s_global_lse;
+        }
+    } else {
+        output_bf16[out_idx] = f32_to_bf16_dsa(val);
+    }
+}
+
+template <std::uint32_t kKBits>
+__global__ void __launch_bounds__(32) mistral5_sparse_mqa_rotg4_hd256_kernel(
+    const bf16_t* __restrict__ q,
+    const std::uint8_t* __restrict__ k_cache,
+    const std::uint8_t* __restrict__ v_cache,
+    const std::uint16_t* __restrict__ k_sink,
+    const std::uint16_t* __restrict__ v_sink,
+    std::uint32_t sink_tokens,
+    const std::int32_t* __restrict__ topk_indices,
+    const std::uint32_t* __restrict__ topk_counts,
+    std::uint32_t has_indexer,
+    bf16_t* __restrict__ output,
+    float* __restrict__ partial_o_f32,
+    float* __restrict__ partial_lse_f32,
+    std::uint32_t base_pos,
+    std::uint32_t topk_stride,
+    std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc,
+    const Mistral5BatchDescriptor* __restrict__ batch_desc,
+    const std::int32_t* __restrict__ page_table,
+    std::uint32_t max_local_pages,
+    std::uint32_t slot_id) {
+    using namespace shelf::kernel::detail::rotg4;
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t qh = blockIdx.x;
+    const std::uint32_t lane = threadIdx.x;
+    const std::uint32_t kh = (qh * num_kv_heads) / num_q_heads;
+
+    const bf16_t* q_ptr = q + (static_cast<std::size_t>(row) * num_q_heads + qh) * 256u + lane * 8u;
+    constexpr float kScale = 0.0625f;
+    float qv[8];
+    #pragma unroll
+    for (std::uint32_t j = 0u; j < 8u; ++j) {
+        qv[j] = bf16_to_f32_dsa(q_ptr[j]) * kScale * sign_of(lane * 8u + j, kSaltKQ);
+    }
+    wht32_warp(qv, lane);
+
+    float acc[8]{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float max_logit = -__int_as_float(0x7f800000);
+    float sum_exp = 0.0f;
+
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+    const std::uint32_t q_pos = batch_desc != nullptr ? batch_desc->row_pos[row] : (bp + row);
+    const std::uint32_t eff_slot = batch_desc != nullptr ? batch_desc->row_slot[row] : slot_id;
+    const std::uint32_t count = (eff_slot == 0xffffffffu || (step_desc && !batch_desc && q_pos >= step_desc->seq_len))
+        ? 0u
+        : (has_indexer != 0u
+            ? min(topk_counts[row], topk_stride)
+            : dcp_local_valid_len_dev(q_pos + 1u, dcp_rank, dcp_world, dcp_page_size));
+    const std::int32_t* idx_row = has_indexer != 0u
+        ? (topk_indices + static_cast<std::size_t>(row) * topk_stride)
+        : nullptr;
+
+    constexpr std::uint32_t kKSlotBytes = (kKBits == 5u) ? 168u : 136u;
+    for (std::uint32_t m = 0u; m < count; ++m) {
+        const std::uint32_t lpos = has_indexer != 0u ? static_cast<std::uint32_t>(idx_row[m]) : m;
+        const std::uint32_t gpos = dcp_global_pos_dev(lpos, dcp_rank, dcp_world, dcp_page_size);
+        const std::uint32_t pos = paged_phys_slot_dev(page_table, max_local_pages, eff_slot, lpos, dcp_page_size);
+        float kv[8];
+        float vv[8];
+        if (sink_tokens > 0u && gpos < sink_tokens && k_sink != nullptr && v_sink != nullptr) {
+            const std::size_t soff =
+                ((static_cast<std::size_t>(eff_slot) * sink_tokens + gpos) * num_kv_heads + kh) * 256u + lane * 8u;
+            #pragma unroll
+            for (std::uint32_t j = 0u; j < 8u; ++j) {
+                kv[j] = __half2float(__ushort_as_half(k_sink[soff + j]));
+                vv[j] = __half2float(__ushort_as_half(v_sink[soff + j]));
+            }
+        } else {
+            const std::size_t slot_idx = static_cast<std::size_t>(pos) * num_kv_heads + kh;
+            decode_rotg4_rot8(k_cache + slot_idx * kKSlotBytes, kKBits, lane, kv);
+            decode_rotg4_rot8(v_cache + slot_idx * 136u, 4u, lane, vv);
+        }
+
+        float dot = 0.0f;
+        #pragma unroll
+        for (std::uint32_t j = 0u; j < 8u; ++j) {
+            dot = fmaf(qv[j], kv[j], dot);
+        }
+        const float logit = wave32_sum_dsa(dot);
+        const float new_max = fmaxf(max_logit, logit);
+        const float corr = isfinite(max_logit) ? expf(max_logit - new_max) : 0.0f;
+        const float p = expf(logit - new_max);
+        sum_exp = sum_exp * corr + p;
+        #pragma unroll
+        for (std::uint32_t j = 0u; j < 8u; ++j) {
+            acc[j] = fmaf(p, vv[j], acc[j] * corr);
+        }
+        max_logit = new_max;
+    }
+
+    const float inv_sum = sum_exp > 0.0f ? (1.0f / sum_exp) : 0.0f;
+    #pragma unroll
+    for (std::uint32_t j = 0u; j < 8u; ++j) {
+        acc[j] = (sum_exp > 0.0f) ? (acc[j] * inv_sum) : 0.0f;
+    }
+    wht32_warp(acc, lane);
+    const std::size_t head_base = (static_cast<std::size_t>(row) * num_q_heads + qh) * 256u + lane * 8u;
+    if (partial_o_f32 != nullptr && partial_lse_f32 != nullptr) {
+        #pragma unroll
+        for (std::uint32_t j = 0u; j < 8u; ++j) {
+            partial_o_f32[head_base + j] = acc[j] * sign_of(lane * 8u + j, kSaltVO);
+        }
+        if (lane == 0u) {
+            partial_lse_f32[static_cast<std::size_t>(row) * num_q_heads + qh] =
+                (sum_exp > 0.0f) ? (max_logit + logf(sum_exp)) : -__int_as_float(0x7f800000);
+        }
+    } else {
+        #pragma unroll
+        for (std::uint32_t j = 0u; j < 8u; ++j) {
+            output[head_base + j] = f32_to_bf16_dsa(acc[j] * sign_of(lane * 8u + j, kSaltVO));
+        }
+    }
+}
+
+}
+
+hipError_t launch_kv_write_rotg4(
+    const bf16_t* k,
+    const bf16_t* v,
+    std::uint8_t* k_cache,
+    std::uint8_t* v_cache,
+    std::uint16_t* k_sink,
+    std::uint16_t* v_sink,
+    kernel::RotG4KVCacheFormat format,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t num_kv_heads,
+    hipStream_t stream,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* step_desc,
+    const Mistral5BatchDescriptor* batch_desc,
+    const std::int32_t* page_table,
+    std::uint32_t max_local_pages,
+    std::uint32_t slot_id) {
+    if (rows == 0u || num_kv_heads == 0u) return hipSuccess;
+    if (!kernel::rotg4_format_valid(format) || !k || !v || !k_cache || !v_cache ||
+        (format.sink_tokens && (!k_sink || !v_sink)) || !dcp_page_size || dcp_rank >= dcp_world ||
+        (page_table && !max_local_pages) || (!batch_desc && !step_desc && base_pos > UINT32_MAX - rows)) {
+        return hipErrorInvalidValue;
+    }
+    const dim3 grid(rows, num_kv_heads, 1u);
+    if (format.k_bits == 5u) {
+        hipLaunchKernelGGL(
+            (mistral5_kv_write_rotg4_kernel<5u>), grid, dim3(64u), 0u, stream,
+            k, v, k_cache, v_cache, k_sink, v_sink, static_cast<std::uint32_t>(format.sink_tokens),
+            base_pos, num_kv_heads, dcp_rank, dcp_world, dcp_page_size,
+            step_desc, batch_desc, page_table, max_local_pages, slot_id);
+    } else {
+        hipLaunchKernelGGL(
+            (mistral5_kv_write_rotg4_kernel<4u>), grid, dim3(64u), 0u, stream,
+            k, v, k_cache, v_cache, k_sink, v_sink, static_cast<std::uint32_t>(format.sink_tokens),
+            base_pos, num_kv_heads, dcp_rank, dcp_world, dcp_page_size,
+            step_desc, batch_desc, page_table, max_local_pages, slot_id);
+    }
+    return hipGetLastError();
+}
+
+hipError_t launch_sparse_mqa_attention_rotg4(
+    const bf16_t* q,
+    const std::uint8_t* k_cache,
+    const std::uint8_t* v_cache,
+    const std::uint16_t* k_sink,
+    const std::uint16_t* v_sink,
+    kernel::RotG4KVCacheFormat format,
+    const std::int32_t* topk_indices,
+    const std::uint32_t* topk_counts,
+    bool has_indexer,
+    bf16_t* output,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t topk_stride,
+    std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads,
+    std::uint32_t head_dim,
+    hipStream_t stream,
+    float* partial_o_f32,
+    float* partial_lse_f32,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* step_desc,
+    bool split_replicated,
+    const Mistral5BatchDescriptor* batch_desc,
+    const std::int32_t* page_table,
+    std::uint32_t max_local_pages,
+    std::uint32_t slot_id,
+    float* splitk_o,
+    float* splitk_lse,
+    std::uint32_t splitk_max_slots,
+    int force_splitk_mode) {
+    if (rows == 0u || num_q_heads == 0u) return hipSuccess;
+    if (head_dim != 256u || !kernel::rotg4_format_valid(format) || !q || !k_cache || !v_cache ||
+        (format.sink_tokens && (!k_sink || !v_sink)) || !num_kv_heads || !dcp_page_size ||
+        dcp_rank >= dcp_world || (page_table && !max_local_pages) ||
+        (has_indexer && (!topk_indices || !topk_counts || !topk_stride)) ||
+        (!batch_desc && !step_desc && base_pos > UINT32_MAX - rows) ||
+        (!partial_o_f32 != !partial_lse_f32) || (!output && !partial_o_f32)) {
+        return hipErrorInvalidValue;
+    }
+    const std::uint32_t sink_tokens = static_cast<std::uint32_t>(format.sink_tokens);
+
+    if (split_replicated) {
+        if (num_q_heads != 8u || num_kv_heads != 1u || dcp_world != 1u ||
+            !dcp_page_size || !partial_o_f32 || !partial_lse_f32 || !output ||
+            (has_indexer && (!topk_indices || !topk_counts || !topk_stride || topk_stride > 2048u))) {
+            return hipErrorInvalidValue;
+        }
+        if (format.k_bits == 5u) {
+            hipLaunchKernelGGL(
+                (mistral5_sparse_mqa_rotg4_16q_kernel<5u, true, true>),
+                dim3(rows, 2u), dim3(128u), 0u, stream,
+                q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+                topk_indices, topk_counts, has_indexer ? 1u : 0u,
+                nullptr, partial_o_f32, partial_lse_f32,
+                base_pos, topk_stride, 0u, 1u, dcp_page_size, step_desc,
+                batch_desc, page_table, max_local_pages, slot_id);
+        } else {
+            hipLaunchKernelGGL(
+                (mistral5_sparse_mqa_rotg4_16q_kernel<4u, true, true>),
+                dim3(rows, 2u), dim3(128u), 0u, stream,
+                q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+                topk_indices, topk_counts, has_indexer ? 1u : 0u,
+                nullptr, partial_o_f32, partial_lse_f32,
+                base_pos, topk_stride, 0u, 1u, dcp_page_size, step_desc,
+                batch_desc, page_table, max_local_pages, slot_id);
+        }
+        if (const auto err = hipGetLastError(); err != hipSuccess) return err;
+        return launch_tp2_local_merge(partial_o_f32, partial_lse_f32, output, rows, stream);
+    }
+
+    const bool is_partial = (partial_o_f32 != nullptr && partial_lse_f32 != nullptr);
+    if (num_q_heads == 16u && num_kv_heads == 1u) {
+        const std::uint32_t num_splits = (splitk_o != nullptr && splitk_lse != nullptr && splitk_max_slots > 0u)
+            ? select_mqa_splitk_count(rows, splitk_max_slots)
+            : 0u;
+        const bool use_desc = (step_desc != nullptr || batch_desc != nullptr);
+        const std::uint32_t eager_max_keys = has_indexer
+            ? topk_stride
+            : dcp_local_valid_len(base_pos + rows, dcp_rank, dcp_world, dcp_page_size);
+        const bool use_splitk =
+            (num_splits >= 2u) &&
+            ((force_splitk_mode > 0) ||
+             (force_splitk_mode < 0 && env_flag_default_on("SHELF_MISTRAL5_SPLITK_MQA") &&
+              (use_desc || eager_max_keys >= 256u)));
+
+        if (use_splitk) {
+            if (format.k_bits == 5u) {
+                hipLaunchKernelGGL(
+                    (mistral5_sparse_mqa_rotg4_16q_splitk_kernel<5u>),
+                    dim3(rows, num_splits, 1u), dim3(128u), 0u, stream,
+                    q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+                    topk_indices, topk_counts, has_indexer ? 1u : 0u,
+                    splitk_o, splitk_lse, num_splits,
+                    base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size,
+                    step_desc, batch_desc, page_table, max_local_pages, slot_id);
+            } else {
+                hipLaunchKernelGGL(
+                    (mistral5_sparse_mqa_rotg4_16q_splitk_kernel<4u>),
+                    dim3(rows, num_splits, 1u), dim3(128u), 0u, stream,
+                    q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+                    topk_indices, topk_counts, has_indexer ? 1u : 0u,
+                    splitk_o, splitk_lse, num_splits,
+                    base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size,
+                    step_desc, batch_desc, page_table, max_local_pages, slot_id);
+            }
+            hipError_t err = hipGetLastError();
+            if (err != hipSuccess) return err;
+
+            if (is_partial) {
+                hipLaunchKernelGGL(
+                    (mistral5_sparse_mqa_rotg4_splitk_merge_kernel<true>),
+                    dim3(16u, rows, 1u), dim3(256u), 0u, stream,
+                    splitk_o, splitk_lse, output, partial_o_f32, partial_lse_f32, num_splits);
+            } else {
+                hipLaunchKernelGGL(
+                    (mistral5_sparse_mqa_rotg4_splitk_merge_kernel<false>),
+                    dim3(16u, rows, 1u), dim3(256u), 0u, stream,
+                    splitk_o, splitk_lse, output, partial_o_f32, partial_lse_f32, num_splits);
+            }
+            return hipGetLastError();
+        }
+
+        if (format.k_bits == 5u) {
+            if (is_partial) {
+                hipLaunchKernelGGL(
+                    (mistral5_sparse_mqa_rotg4_16q_kernel<5u, true, false>),
+                    dim3(rows), dim3(128u), 0u, stream,
+                    q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+                    topk_indices, topk_counts, has_indexer ? 1u : 0u,
+                    output, partial_o_f32, partial_lse_f32,
+                    base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size, step_desc,
+                    batch_desc, page_table, max_local_pages, slot_id);
+            } else {
+                hipLaunchKernelGGL(
+                    (mistral5_sparse_mqa_rotg4_16q_kernel<5u, false, false>),
+                    dim3(rows), dim3(128u), 0u, stream,
+                    q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+                    topk_indices, topk_counts, has_indexer ? 1u : 0u,
+                    output, partial_o_f32, partial_lse_f32,
+                    base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size, step_desc,
+                    batch_desc, page_table, max_local_pages, slot_id);
+            }
+        } else {
+            if (is_partial) {
+                hipLaunchKernelGGL(
+                    (mistral5_sparse_mqa_rotg4_16q_kernel<4u, true, false>),
+                    dim3(rows), dim3(128u), 0u, stream,
+                    q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+                    topk_indices, topk_counts, has_indexer ? 1u : 0u,
+                    output, partial_o_f32, partial_lse_f32,
+                    base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size, step_desc,
+                    batch_desc, page_table, max_local_pages, slot_id);
+            } else {
+                hipLaunchKernelGGL(
+                    (mistral5_sparse_mqa_rotg4_16q_kernel<4u, false, false>),
+                    dim3(rows), dim3(128u), 0u, stream,
+                    q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+                    topk_indices, topk_counts, has_indexer ? 1u : 0u,
+                    output, partial_o_f32, partial_lse_f32,
+                    base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size, step_desc,
+                    batch_desc, page_table, max_local_pages, slot_id);
+            }
+        }
+        return hipGetLastError();
+    }
+
+    const dim3 grid(num_q_heads, rows, 1u);
+    if (format.k_bits == 5u) {
+        hipLaunchKernelGGL(
+            (mistral5_sparse_mqa_rotg4_hd256_kernel<5u>), grid, dim3(32u), 0u, stream,
+            q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+            topk_indices, topk_counts, has_indexer ? 1u : 0u, output,
+            is_partial ? partial_o_f32 : nullptr,
+            is_partial ? partial_lse_f32 : nullptr,
+            base_pos, topk_stride, num_q_heads, num_kv_heads,
+            dcp_rank, dcp_world, dcp_page_size, step_desc,
+            batch_desc, page_table, max_local_pages, slot_id);
+    } else {
+        hipLaunchKernelGGL(
+            (mistral5_sparse_mqa_rotg4_hd256_kernel<4u>), grid, dim3(32u), 0u, stream,
+            q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
+            topk_indices, topk_counts, has_indexer ? 1u : 0u, output,
+            is_partial ? partial_o_f32 : nullptr,
+            is_partial ? partial_lse_f32 : nullptr,
+            base_pos, topk_stride, num_q_heads, num_kv_heads,
+            dcp_rank, dcp_world, dcp_page_size, step_desc,
+            batch_desc, page_table, max_local_pages, slot_id);
+    }
     return hipGetLastError();
 }
 

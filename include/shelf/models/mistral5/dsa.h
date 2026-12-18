@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/memory/types.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/models/mistral5/graph.h>
 #include <shelf/models/mistral5/residency.h>
 
@@ -36,6 +37,27 @@ hipError_t launch_kv_write_bf16(
     std::uint32_t rows,
     std::uint32_t num_kv_heads,
     std::uint32_t head_dim,
+    hipStream_t stream,
+    std::uint32_t dcp_rank = 0u,
+    std::uint32_t dcp_world = 1u,
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    const Mistral5StepDescriptor* step_desc = nullptr,
+    const Mistral5BatchDescriptor* batch_desc = nullptr,
+    const std::int32_t* page_table = nullptr,
+    std::uint32_t max_local_pages = 0u,
+    std::uint32_t slot_id = 0u);
+
+hipError_t launch_kv_write_rotg4(
+    const bf16_t* k,
+    const bf16_t* v,
+    std::uint8_t* k_cache,
+    std::uint8_t* v_cache,
+    std::uint16_t* k_sink,
+    std::uint16_t* v_sink,
+    kernel::RotG4KVCacheFormat format,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t num_kv_heads,
     hipStream_t stream,
     std::uint32_t dcp_rank = 0u,
     std::uint32_t dcp_world = 1u,
@@ -135,6 +157,40 @@ hipError_t launch_sparse_mqa_attention(
     const bf16_t* k_cache_bf16,
     const bf16_t* v_cache_bf16,
     bool fp8_kv_cache,
+    const std::int32_t* topk_indices,
+    const std::uint32_t* topk_counts,
+    bool has_indexer,
+    bf16_t* output,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t topk_stride,
+    std::uint32_t num_q_heads,
+    std::uint32_t num_kv_heads,
+    std::uint32_t head_dim,
+    hipStream_t stream,
+    float* partial_o_f32 = nullptr,
+    float* partial_lse_f32 = nullptr,
+    std::uint32_t dcp_rank = 0u,
+    std::uint32_t dcp_world = 1u,
+    std::uint32_t dcp_page_size = kDcpPageSize,
+    const Mistral5StepDescriptor* step_desc = nullptr,
+    bool split_replicated = false,
+    const Mistral5BatchDescriptor* batch_desc = nullptr,
+    const std::int32_t* page_table = nullptr,
+    std::uint32_t max_local_pages = 0u,
+    std::uint32_t slot_id = 0u,
+    float* splitk_o = nullptr,
+    float* splitk_lse = nullptr,
+    std::uint32_t splitk_max_slots = 0u,
+    int force_splitk_mode = -1);
+
+hipError_t launch_sparse_mqa_attention_rotg4(
+    const bf16_t* q,
+    const std::uint8_t* k_cache,
+    const std::uint8_t* v_cache,
+    const std::uint16_t* k_sink,
+    const std::uint16_t* v_sink,
+    kernel::RotG4KVCacheFormat format,
     const std::int32_t* topk_indices,
     const std::uint32_t* topk_counts,
     bool has_indexer,

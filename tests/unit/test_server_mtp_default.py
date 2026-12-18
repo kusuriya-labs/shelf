@@ -107,6 +107,19 @@ class ServerMtpDefaultTest(unittest.TestCase):
             self.assertNotIn("--mtp", default_argv)
             self.assertNotIn("--no-mtp", default_argv)
             self.assertNotIn("--mtp-drafts", default_argv)
+            self.assertNotIn("--mtp-kv-cache-dtype", default_argv)
+            opts_rot = server.parse_args(["--model-dir", str(model), "--kv-cache-dtype", "rotg4:k4v4"])
+            opts_rot.compute = "shelf-compute"
+            argv_rot = server.build_compute_argv(opts_rot)
+            self.assertEqual(argv_rot[argv_rot.index("--kv-cache-dtype") + 1], "rotg4:k4v4")
+            for dtype in ("bf16", "fp8", "rotg4", "rotg4:k5v4:s0", "rotg4:k4v4:s16"):
+                with self.subTest(mtp_kv=dtype):
+                    explicit = server.parse_args(["--model-dir", str(model), "--kv-cache-dtype", "rotg4:k5v4",
+                                                  "--mtp-kv-cache-dtype", dtype])
+                    explicit.compute = "shelf-compute"
+                    argv = server.build_compute_argv(explicit)
+                    self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], "rotg4:k5v4")
+                    self.assertEqual(argv[argv.index("--mtp-kv-cache-dtype") + 1], dtype)
 
             no_mtp = server.parse_args(["--model-dir", str(model), "--no-mtp"])
             no_mtp.compute = "shelf-compute"
