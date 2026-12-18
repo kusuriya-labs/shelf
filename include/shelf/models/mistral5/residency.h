@@ -250,6 +250,7 @@ struct RankStatePool {
     bf16_t** gdp_v_conv_snapshots_dev = nullptr;
     std::uint32_t* rollback_slots_dev = nullptr;
     std::uint32_t* rollback_snap_idx_dev = nullptr;
+    std::uint32_t* keep_counts_dev = nullptr;
     std::int32_t* page_table_dev = nullptr;
     bf16_t* slot_mtp_prev_hidden = nullptr;
 
@@ -362,7 +363,6 @@ struct RankWorkspace {
     Mistral5BatchDescriptor* batch_desc = nullptr;
     std::int32_t* token_ids = nullptr;
     bf16_t* final_hidden = nullptr;
-    bf16_t* target_wide_readout = nullptr;
     bf16_t* mtp_prev_hidden = nullptr;
     bf16_t* mtp_concat = nullptr;
     bf16_t* mtp_x = nullptr;

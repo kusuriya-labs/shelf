@@ -396,6 +396,9 @@ Status allocate_state_pool(
         auto rbi = alloc_typed<std::uint32_t>(arena, kMistral5MaxConcurrentRequests);
         if (!rbi.ok()) return rbi.status();
         pool.rollback_snap_idx_dev = rbi.value();
+        auto kcd = alloc_typed<std::uint32_t>(arena, kMistral5MaxConcurrentRequests);
+        if (!kcd.ok()) return kcd.status();
+        pool.keep_counts_dev = kcd.value();
         auto mph = alloc_typed<bf16_t>(
             arena, static_cast<std::size_t>(pool.max_slots) * kGdpSnapshotSlots * cfg.dim);
         if (!mph.ok()) return mph.status();
@@ -726,7 +729,6 @@ Status allocate_workspace(
     st = alloc_i(M, ws.token_ids); if (!st.ok()) return st;
     st = alloc_b(M * D, ws.final_hidden); if (!st.ok()) return st;
     if (mtp_active) {
-        st = alloc_b(M * D, ws.target_wide_readout); if (!st.ok()) return st;
         st = alloc_b(M * D, ws.mtp_prev_hidden); if (!st.ok()) return st;
         st = alloc_b(M * 2u * D, ws.mtp_concat); if (!st.ok()) return st;
         st = alloc_b(M * D, ws.mtp_x); if (!st.ok()) return st;
@@ -991,7 +993,7 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     const std::size_t topk = std::min(max_seq_len, std::max(
         config.dsa.enabled ? config.dsa.topk : 0u, mtp_active && config.mtp.dsa.enabled ? config.mtp.dsa.topk : 0u));
     if (mtp_active) {
-        ws_est += static_cast<std::size_t>(max_batch_rows) * (7u * D * sizeof(bf16_t) + 16u);
+        ws_est += static_cast<std::size_t>(max_batch_rows) * (6u * D * sizeof(bf16_t) + 16u);
     }
     if (has_index) {
         ws_est += static_cast<std::size_t>(dsa_score_rows) * score_stride * sizeof(float);

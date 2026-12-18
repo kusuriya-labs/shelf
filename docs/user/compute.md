@@ -28,11 +28,11 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 [EXL3-INT8 変換済みの重み](quantize.md)も同じコマンドで読み込める。`--dcp auto` は 2 台または 4 台で KV と DSA 索引のページを分配する。`--dcp off` で各 GPU に全ページを置く。複数 GPU での HIP Graph は起動時に P2P の疎通を確認できた場合に使う。ホスト経由に切り替わると、標準入出力の `stats` で `p2p_enabled` が `false` になる。HIP Graph を無効にする場合は `SHELF_MISTRAL5_GRAPH=off` を指定する。
 
-内蔵 MTP を利用できる場合、`shelf-compute mistral5` と `shelf-compute mistral5 serve` は既定で最大 3 個のトークンを先読みする。`--mtp-drafts 0` で無効化し、1〜3 で上限を指定する。省略時は `SHELF_MISTRAL5_MTP_DRAFTS` とモデルの深さに従う。`--dyn-k off` で受理率や候補の差に応じた個数調整を止める。ロジットを保存する単発実行では先読みを使わない。JSON 応答の `mtp_stats` は検証ラウンドの統計で、`dyn_k_histogram` は計画した下書き数 0〜3 の順に回数を示す。`emitted_tokens` は先頭の生成トークンを除き、EOS で出力を切り詰める前の検証結果を数える。
+内蔵 MTP を利用できる場合、`shelf-compute mistral5` と `shelf-compute mistral5 serve` は既定で最大 3 個のトークンを先読みする。`--mtp-drafts 0` で無効化し、1〜3 で上限を指定する。省略時は `SHELF_MISTRAL5_MTP_DRAFTS` とモデルの深さに従う。`--dyn-k off` で受理率や候補の差に応じた個数調整を止める。ロジットを保存する単発実行では先読みを使わない。JSON 応答の `mtp_stats` は検証ラウンドの統計で、`dyn_k_histogram` は計画した下書き数 0〜3 の順に回数を示し、`pos_drafted`・`pos_accepted`・`pos_accept_rate` は先読み位置 1〜3 ごとの下書き数・受理数・受理率を示す。`emitted_tokens` は先頭の生成トークンを除き、EOS で出力を切り詰める前の検証結果を数える。
 
 標準入出力で複数の要求を処理するときは `shelf-compute mistral5 serve --model-dir /path/to/model --device 0,1 --max-concurrent-requests 8` のように起動する。同時要求数は 1〜16、既定は 1。各行の `generate` に異なる `request_id`（非負整数または空でない文字列）を指定し、取り消すときは同じ ID を `cancel` に渡す。完了前に ID を再利用しない。ページの空きが足りない要求は先着順で待機する。`stats` の `kv.used_pages`、`queued_requests`、`graph_fallbacks` で使用状況を確認できる。
 
-MTP と Dyn-K は起動時に指定する。Dyn-K 有効時に同時にデコードする要求が 2 件以上になると、下書きは最大 2 個に固定する。設定した上限と残りの生成長が優先される。要求ごとの `mtp_drafts` と `dyn_k` は指定できない。
+MTP と Dyn-K は起動時に指定する。Dyn-K 有効時に同時にデコードする要求が 2 件以上になると、下書きは最大 2 個に固定する。設定した上限と残りの生成長が優先される。要求ごとの `mtp_drafts` と `dyn_k` は指定できない。実行中および待機中の要求が 0 件の待機状態に限り、制御コマンド `{"type":"reconfigure","id":"...","mtp_drafts":0..3,"dyn_k":true|false}`（`"op":"reconfigure"` も可）で重みを再読み込みせずに MTP と Dyn-K 設定を切り替えられる。実行中または待機中の要求がある場合はエラーを返し、設定を変更しない。MTP 重みを読み込んでいない起動構成（`--mtp-drafts 0` 等）では `mtp_drafts > 0` を拒否する。
 
 ## Inkling-2-Mini テキスト実行（実験的）
 

@@ -1116,11 +1116,10 @@ def reference_forward_with_mtp(
         out_logits = h_out[-1] @ tensors["output.weight"].to(torch.float32).t()
         return h_out, out_logits
 
-    # Depth 1: ground-truth prompt pairs + (first_tok, wide_readout[-1])
     depth_logits: list[torch.Tensor] = []
     depth_tokens: list[int] = []
     seq_toks_1 = token_ids[1:] + [first_tok]
-    h_out, l1 = run_mtp_tokens(seq_toks_1, wide_readout)
+    h_out, l1 = run_mtp_tokens(seq_toks_1, final_h)
     d_tok = int(torch.argmax(l1).item())
     depth_logits.append(l1)
     depth_tokens.append(d_tok)

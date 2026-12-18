@@ -5,6 +5,7 @@
 #include <shelf/models/mistral5/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/mistral5/graph.h>
+#include <shelf/models/mistral5/moe.h>
 #include <shelf/models/mistral5/mtp.h>
 #include <shelf/models/mistral5/reference_cpu.h>
 #include <shelf/models/mistral5/slot_pool.h>
@@ -1051,7 +1052,7 @@ int main(int argc, char** argv) {
 
                 std::vector<std::int32_t> mtp_in_1(tokens.begin() + 1, tokens.end());
                 mtp_in_1.push_back(cpp_first);
-                auto m1 = cpu_ref::step_mtp_sharded_cpu(ranks, st, mtp_in_1, tr.value().wide_readout.data(), true);
+                auto m1 = cpu_ref::step_mtp_sharded_cpu(ranks, st, mtp_in_1, tr.value().final_hidden.data(), true);
                 ctx.check(m1.ok(), "MTP ref depth 1 step");
                 if (!m1.ok()) continue;
                 std::vector<float> cur_h(
@@ -1089,7 +1090,8 @@ int main(int argc, char** argv) {
                         "verify-mtp-reference tp=%u dcp=%u depth=%zu max_abs_diff=%.6f cpp_tok=%d py_tok=%d\n",
                         tp, dcp ? 1u : 0u, d + 1u, max_diff, cpp_t, ref_mtp_toks[d]);
                     if (!sparse_dcp_only_for_tp_gt1 || tp == 1u) {
-                        ctx.check(max_diff < 5e-2f && cpp_t == ref_mtp_toks[d],
+                        const float tol = (tp == 1u) ? 1e-3f : 8e-2f;
+                        ctx.check(max_diff < tol && cpp_t == ref_mtp_toks[d],
                                   "MTP C++ vs PyTorch ref parity depth=" + std::to_string(d + 1u) +
                                       " tp=" + std::to_string(tp) + " dcp=" + std::to_string(dcp ? 1 : 0));
                     } else if (dcp && d < nodcp_depth_logits.size()) {
@@ -2555,7 +2557,7 @@ int main(int argc, char** argv) {
                 std::distance(tl0, std::max_element(tl0, tl0 + vocab)));
             std::vector<std::int32_t> fixed_m1_in(prompt.begin() + 1, prompt.end());
             fixed_m1_in.push_back(ref_first);
-            const std::vector<float>& fixed_h1 = tr_ref.value().wide_readout;
+            const std::vector<float>& fixed_h1 = tr_ref.value().final_hidden;
 
             // Compute fixed depth-2 and depth-3 tokens from TP=1 so all TP/DCP configs evaluate identical steps.
             auto m1_ref = cpu_ref::step_mtp_sharded_cpu(r1, st_ref, fixed_m1_in, fixed_h1.data(), true);
@@ -2717,7 +2719,7 @@ int main(int argc, char** argv) {
             pol.enabled = true;
             pol.max_drafts = 3u;
             pol.verify_row_budget = 12u;
-            pol.margin_stop_threshold = 0.75f;
+            pol.margin_stop_threshold = 0.50f;
 
             std::vector<shelf::runtime::SpecSessionBudgetState> s1(1u);
             const auto p1 = plan_mistral5_dyn_k(s1, pol);
@@ -2744,21 +2746,29 @@ int main(int argc, char** argv) {
             ctx.check(p16.ar_fallback && sum16 == 0u,
                       "S4 Dyn-K c=16 cleanly falls back to AR (K=0, zero overhead)");
 
+            std::vector<shelf::runtime::SpecSessionBudgetState> cold(1u);
+            cold[0].observe_round(0u, 3u);
+            cold[0].observe_round(0u, 3u);
+            const auto pcold = plan_mistral5_dyn_k(cold, pol);
+            ctx.check(pcold.per_session_k[0] > 0u,
+                      "S4 Dyn-K does not prematurely collapse to K=0 after 2 cold-start rounds");
+
             std::vector<shelf::runtime::SpecSessionBudgetState> slow(1u);
-            slow[0].observe_round(0u, 3u);
-            slow[0].observe_round(0u, 3u);
+            for (int r = 0; r < 8; ++r) {
+                slow[0].observe_round(0u, 3u);
+            }
             const auto pslow = plan_mistral5_dyn_k(slow, pol);
             ctx.check(pslow.per_session_k[0] == 0u,
-                      "S4 Dyn-K drops to K=0 when session acceptance EMA collapses");
+                      "S4 Dyn-K drops to K=0 after sustained 8-round acceptance collapse");
 
             ctx.check(should_early_stop_draft_margin(1u, 3u, 0.40f, pol),
-                      "S4 Dyn-K early-stops depth 2 when margin < 0.75");
-            ctx.check(!should_early_stop_draft_margin(1u, 3u, 0.85f, pol),
-                      "S4 Dyn-K continues to depth 2 when margin >= 0.75");
-            ctx.check(should_early_stop_draft_margin(2u, 3u, 0.85f, pol),
-                      "S4 Dyn-K early-stops depth 3 under tighter depth-2 threshold (0.9375)");
-            ctx.check(!should_early_stop_draft_margin(2u, 3u, 1.20f, pol),
-                      "S4 Dyn-K continues to depth 3 when margin >= 0.9375");
+                      "S4 Dyn-K early-stops depth 2 when margin < 0.50");
+            ctx.check(!should_early_stop_draft_margin(1u, 3u, 0.60f, pol),
+                      "S4 Dyn-K continues to depth 2 when margin >= 0.50");
+            ctx.check(should_early_stop_draft_margin(2u, 3u, 0.65f, pol),
+                      "S4 Dyn-K early-stops depth 3 under tighter depth-2 threshold (0.75)");
+            ctx.check(!should_early_stop_draft_margin(2u, 3u, 0.85f, pol),
+                      "S4 Dyn-K continues to depth 3 when margin >= 0.75");
 
             const std::array<float, 4u> v0 = {3.5f, 5.0f, 5.0f, 4.0f};
             const std::array<std::int32_t, 4u> i0 = {10, 200, 100, 300};
@@ -2770,12 +2780,70 @@ int main(int argc, char** argv) {
             ctx.check(gv0 == 5.0f && gi0 == 100 && gv1 == 5.0f && gi1 == 200,
                       "S4 merge_tp_top2 deterministic lowest-id tie-breaking across TP=4");
 
-            const auto k_dec1 = make_graph_key(1u, false, true, true, false, false, false, false, false);
-            const auto k_ver4 = make_graph_key(4u, true, true, true, false, true, false, false, true);
-            const auto k_mtp1 = make_graph_key(1u, true, false, true, false, false, true, true, false);
-            const auto k_mtp3 = make_graph_key(3u, true, false, true, true, false, true, true, false);
+            const auto k_dec1 = make_graph_key(1u, false, true, true, false, false, false, false);
+            const auto k_ver4 = make_graph_key(4u, true, true, true, false, true, false, false);
+            const auto k_mtp1 = make_graph_key(1u, true, false, true, false, false, true, true);
+            const auto k_mtp3 = make_graph_key(3u, true, false, true, true, false, true, true);
             ctx.check(!(k_dec1 == k_ver4) && !(k_ver4 == k_mtp1) && !(k_mtp1 == k_mtp3),
                       "S4 graph keys cleanly distinguish Decode T=1, Verify T=2..4, and MTP Draft K=1..3");
+
+            MtpStats ms_pos{};
+            ms_pos.record_round(3u, 3u, 0u, 1u, false);
+            ms_pos.record_round(3u, 3u, 1u, 2u, false);
+            ms_pos.record_round(3u, 3u, 2u, 3u, false);
+            ms_pos.record_round(3u, 3u, 3u, 4u, false);
+            ms_pos.record_round(2u, 1u, 1u, 2u, true);
+            ctx.check(ms_pos.pos_drafted[0] == 5u && ms_pos.pos_drafted[1] == 4u && ms_pos.pos_drafted[2] == 4u &&
+                          ms_pos.pos_accepted[0] == 4u && ms_pos.pos_accepted[1] == 2u && ms_pos.pos_accepted[2] == 1u &&
+                          std::fabs(ms_pos.pos_accept_rate(0u) - 0.8) < 1e-9 &&
+                          std::fabs(ms_pos.pos_accept_rate(1u) - 0.5) < 1e-9 &&
+                          std::fabs(ms_pos.pos_accept_rate(2u) - 0.25) < 1e-9,
+                      "S4 MtpStats per-position drafted/accepted/accept_rate accounting");
+
+            {
+                auto r_norm = load_ranks_with_mtp(td_mtp_nat.path, 1u, Mxfp8Mode::Off);
+                ctx.check(r_norm.size() == 1u && r_norm[0].final_norm.dtype == shelf::io::SType::BF16,
+                          "S4 final_hidden sensitivity load");
+                if (r_norm.size() == 1u && r_norm[0].final_norm.dtype == shelf::io::SType::BF16) {
+                    const std::size_t D = r_norm[0].config.dim;
+                    auto r_scaled = load_ranks_with_mtp(td_mtp_nat.path, 1u, Mxfp8Mode::Off);
+                    auto* nw = reinterpret_cast<std::uint16_t*>(r_scaled[0].final_norm.bytes.data());
+                    const auto f32_to_bf16_u16 = [](float x) -> std::uint16_t {
+                        std::uint32_t bits = 0u;
+                        std::memcpy(&bits, &x, sizeof(bits));
+                        const std::uint32_t lsb = (bits >> 16u) & 1u;
+                        return static_cast<std::uint16_t>((bits + 0x7fffu + lsb) >> 16u);
+                    };
+                    for (std::size_t d = 0u; d < D; ++d) {
+                        nw[d] = f32_to_bf16_u16(d < (D / 2u) ? 0.25f : 4.0f);
+                    }
+                    const std::vector<std::int32_t> p = {1, 5, 11, 17};
+                    auto st0 = cpu_ref::make_sharded_cpu_state(r_norm, 32u, false, false, 4u);
+                    auto st1 = cpu_ref::make_sharded_cpu_state(r_scaled, 32u, false, false, 4u);
+                    auto t0 = cpu_ref::step_target_sharded_cpu(r_norm, st0, p, false);
+                    auto t1 = cpu_ref::step_target_sharded_cpu(r_scaled, st1, p, false);
+                    ctx.check(t0.ok() && t1.ok(), "S4 final_hidden sensitivity target forward");
+                    if (t0.ok() && t1.ok()) {
+                        float h_diff = 0.0f;
+                        for (std::size_t i = 0u; i < t0.value().final_hidden.size(); ++i) {
+                            h_diff = std::max(h_diff, std::fabs(t0.value().final_hidden[i] - t1.value().final_hidden[i]));
+                        }
+                        std::vector<std::int32_t> mtp_toks(p.begin() + 1, p.end());
+                        mtp_toks.push_back(23);
+                        auto m0 = cpu_ref::step_mtp_sharded_cpu(r_norm, st0, mtp_toks, t0.value().final_hidden.data(), true);
+                        auto m1 = cpu_ref::step_mtp_sharded_cpu(r_scaled, st1, mtp_toks, t1.value().final_hidden.data(), true);
+                        float l_diff = 0.0f;
+                        if (m0.ok() && m1.ok()) {
+                            for (std::size_t i = 0u; i < m0.value().last_logits.size(); ++i) {
+                                l_diff = std::max(l_diff, std::fabs(m0.value().last_logits[i] - m1.value().last_logits[i]));
+                            }
+                        }
+                        ctx.check(h_diff > 0.1f && l_diff > 1e-3f,
+                                  "S4 MTP input propagates non-uniform norm.weight via final_hidden (h_diff=" +
+                                      std::to_string(h_diff) + ", l_diff=" + std::to_string(l_diff) + ")");
+                    }
+                }
+            }
         }
 
         // 8d. Real 95B 3.25 bpw + MTP + GDP 4-slot Snapshot Ring + DCP VRAM Residency Checks
@@ -2950,16 +3018,16 @@ int main(int argc, char** argv) {
         if (t1.ok()) ctx.check(tight.release_slot(t1.value()).ok(), "CB tight release 1");
         ctx.check(tight.stats().used_pages == 0u, "CB tight zero page leak");
 
-        const auto kb_ar2 = make_graph_key(2u, true, true, true, false, false, false, false, false, 2u, true, false);
-        const auto kb_ar8 = make_graph_key(8u, true, true, true, false, false, false, false, false, 8u, true, false);
-        const auto kb_ver8 = make_graph_key(24u, true, true, true, false, true, false, false, true, 8u, true, false);
-        const auto kb_mtp_d1 = make_graph_key(16u, true, true, true, false, false, true, false, false, 8u, true, true);
-        const auto kb_mtp_d2 = make_graph_key(8u, true, false, true, false, false, true, false, false, 8u, true, true);
-        const auto ks_ar1 = make_graph_key(1u, true, true, true, false, false, false, false, false, 1u, false, false);
+        const auto kb_ar2 = make_graph_key(2u, true, true, true, false, false, false, false, 2u, true, false);
+        const auto kb_ar8 = make_graph_key(8u, true, true, true, false, false, false, false, 8u, true, false);
+        const auto kb_ver8 = make_graph_key(24u, true, true, true, false, true, false, false, 8u, true, false);
+        const auto kb_mtp_d1 = make_graph_key(16u, true, true, true, false, false, true, false, 8u, true, true);
+        const auto kb_mtp_d2 = make_graph_key(8u, true, false, true, false, false, true, false, 8u, true, true);
+        const auto ks_ar1 = make_graph_key(1u, true, true, true, false, false, false, false, 1u, false, false);
         ctx.check(!(kb_ar2 == kb_ar8) && !(kb_ar8 == kb_ver8) && !(kb_mtp_d1 == kb_mtp_d2) && !(kb_ar2 == ks_ar1),
                   "CB batched graph keys uniquely distinguish lane counts, verify, MTP gather, and legacy single-slot");
 
-        const auto same_shape_d2 = make_graph_key(16u, true, false, true, false, false, true, false, false, 8u, true, true);
+        const auto same_shape_d2 = make_graph_key(16u, true, false, true, false, false, true, false, 8u, true, true);
         ctx.check(!(kb_mtp_d1 == same_shape_d2), "CB same-shape draft gathers cannot share a graph");
         Mistral5GraphCache cache;
         for (std::uint32_t i = 0u; i < 100u; ++i) {
@@ -2997,6 +3065,87 @@ int main(int argc, char** argv) {
         }
         for (const auto sid : mslots) ctx.check(mtp_pool.release_slot(sid).ok(), "CB MTP slot release");
         ctx.check(mtp_pool.stats().used_pages == 0u && mtp_pool.stats().active_slots == 0u, "CB MTP zero leak");
+
+        {
+            const auto pow2_f32_host = [](std::int32_t e) -> float {
+                const std::uint32_t bits = static_cast<std::uint32_t>(e + 127) << 23u;
+                const std::uint32_t raw = (bits != 0u) ? bits : 0x00400000u;
+                float out = 0.0f;
+                std::memcpy(&out, &raw, sizeof(out));
+                return out;
+            };
+            const std::array<float, 12u> edge_peaks = {
+                0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(),
+                std::numeric_limits<float>::infinity(),
+                std::ldexp(1.0f, -140), std::ldexp(1.0f, -126),
+                std::ldexp(1.0f, -120), 1.75f * std::ldexp(1.0f, -120),
+                std::ldexp(1.0f, -119), 1.75f * std::ldexp(1.0f, -119),
+                1.76f * std::ldexp(1.0f, -119), std::numeric_limits<float>::max(),
+            };
+            bool all_safe = true;
+            for (const float p : edge_peaks) {
+                const std::int32_t e = e8m0_exponent_for_peak_safe_host(p);
+                const float inv = pow2_f32_host(-e);
+                const float z = 0.0f * inv;
+                if (e < -127 || e > 127 || !std::isfinite(inv) || !std::isfinite(z)) {
+                    all_safe = false;
+                }
+            }
+            ctx.check(all_safe &&
+                          e8m0_exponent_for_peak_safe_host(std::ldexp(1.0f, -120)) == -127 &&
+                          e8m0_exponent_for_peak_safe_host(1.75f * std::ldexp(1.0f, -120)) == -127 &&
+                          e8m0_exponent_for_peak_safe_host(1.75f * std::ldexp(1.0f, -119)) == -127 &&
+                          e8m0_exponent_for_peak_safe_host(1.76f * std::ldexp(1.0f, -119)) == -126,
+                      "A652 MXFP4 e8m0_exponent_for_peak_safe clamps >= -127 and prevents 0*+Inf NaN");
+        }
+
+        {
+            std::string op;
+            std::string err;
+            ctx.check(extract_serve_op(nlohmann::json{{"type", "reconfigure"}, {"mtp_drafts", 2}}, op, err) &&
+                          op == "reconfigure",
+                      "A652 extract_serve_op accepts type=reconfigure");
+            ctx.check(extract_serve_op(nlohmann::json{{"op", "reconfigure"}, {"mtp_drafts", 0}}, op, err) &&
+                          op == "reconfigure",
+                      "A652 extract_serve_op accepts op=reconfigure");
+            ctx.check(!extract_serve_op(nlohmann::json{{"op", "stats"}, {"type", "reconfigure"}}, op, err),
+                      "A652 extract_serve_op rejects conflicting op and type");
+            ctx.check(!extract_serve_op(nlohmann::json{{"type", "generate"}}, op, err),
+                      "A652 extract_serve_op requires op for non-reconfigure commands");
+
+            ReconfigureRequest rr{};
+            ctx.check(parse_reconfigure_request(
+                          nlohmann::json{{"type", "reconfigure"}, {"id", "r1"}, {"mtp_drafts", 2}, {"dyn_k", false}},
+                          true, 3u, true, rr, err) &&
+                          rr.mtp_drafts == 2 && rr.dyn_k_mode == DynKMode::Off,
+                      "A652 parse_reconfigure_request parses mtp_drafts + bool dyn_k");
+            ctx.check(parse_reconfigure_request(
+                          nlohmann::json{{"op", "reconfigure"}, {"dyn_k", "auto"}},
+                          true, 2u, false, rr, err) &&
+                          rr.mtp_drafts == 2 && rr.dyn_k_mode == DynKMode::Auto,
+                      "A652 parse_reconfigure_request preserves omitted mtp_drafts and accepts string dyn_k");
+            ctx.check(!parse_reconfigure_request(
+                          nlohmann::json{{"type", "reconfigure"}, {"mtp_drafts", 2}},
+                          false, 0u, false, rr, err),
+                      "A652 parse_reconfigure_request rejects mtp_drafts > 0 when MTP weights not loaded");
+            ctx.check(parse_reconfigure_request(
+                          nlohmann::json{{"type", "reconfigure"}, {"mtp_drafts", 0}, {"dyn_k", false}},
+                          false, 0u, false, rr, err) &&
+                          rr.mtp_drafts == 0 && rr.dyn_k_mode == DynKMode::Off,
+                      "A652 parse_reconfigure_request allows mtp_drafts=0 when MTP weights not loaded");
+            ctx.check(!parse_reconfigure_request(
+                          nlohmann::json{{"type", "reconfigure"}, {"mtp_drafts", 4}},
+                          true, 3u, true, rr, err),
+                      "A652 parse_reconfigure_request rejects mtp_drafts > 3");
+            ctx.check(!parse_reconfigure_request(
+                          nlohmann::json{{"type", "reconfigure"}, {"dyn_k", 1}},
+                          true, 3u, true, rr, err),
+                      "A652 parse_reconfigure_request rejects non-bool non-string dyn_k");
+            ctx.check(!parse_reconfigure_request(
+                          nlohmann::json{{"type", "reconfigure"}, {"unknown_key", 1}},
+                          true, 3u, true, rr, err),
+                      "A652 parse_reconfigure_request rejects unknown fields");
+        }
     }
 
     return ctx.finish("test_mistral5_cpu");

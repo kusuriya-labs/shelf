@@ -152,3 +152,73 @@ def test_mistral5_cpp_vs_pytorch_target_and_mtp_depth3_parity(tmp_path: Path) ->
         check=False,
     )
     assert proc_sp.returncode == 0, f"Sparse MTP depth=1..3 parity failed:\n{proc_sp.stdout}\n{proc_sp.stderr}"
+
+
+def test_mistral5_mtp_feeds_post_norm_final_hidden(tmp_path: Path) -> None:
+    cpu_bin = _find_mistral5_cpu_binary()
+    if cpu_bin is None:
+        pytest.skip("test_mistral5_cpu binary not built")
+
+    from safetensors.torch import load_file, save_file
+
+    model_dir = tmp_path / "mini_mtp_nonuniform_norm"
+    params = m5fix.generate_mini_checkpoint(
+        model_dir,
+        seed=42,
+        include_mtp=True,
+        dsa_topk=16,
+    )
+    index_path = next(model_dir.glob("*.index.json"))
+    weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+    norm_shard_name = weight_map["norm.weight"]
+    shard_path = model_dir / norm_shard_name
+    tensors = load_file(str(shard_path))
+    dim = int(params["dim"])
+    nw = torch.empty((dim,), dtype=torch.bfloat16)
+    nw[: dim // 2] = 0.5
+    nw[dim // 2 :] = 2.0
+    tensors["norm.weight"] = nw
+    save_file(tensors, str(shard_path))
+
+    tokens = [1, 65, 66, 67, 68, 69]
+    ref_scaled = m5fix.reference_forward_with_mtp(model_dir, tokens, depth=3)
+
+    tensors_ones = dict(tensors)
+    tensors_ones["norm.weight"] = torch.ones((dim,), dtype=torch.bfloat16)
+    ones_dir = tmp_path / "mini_mtp_ones_norm"
+    ones_dir.mkdir(parents=True, exist_ok=True)
+    for fn in model_dir.iterdir():
+        if fn.name != norm_shard_name:
+            (ones_dir / fn.name).write_bytes(fn.read_bytes())
+    save_file(tensors_ones, str(ones_dir / norm_shard_name))
+    ref_ones = m5fix.reference_forward_with_mtp(ones_dir, tokens, depth=3)
+    diff_norm = float(torch.max(torch.abs(ref_scaled["mtp_logits"][0] - ref_ones["mtp_logits"][0])).item())
+    assert diff_norm > 0.05, f"MTP depth-1 logits did not reflect non-uniform norm.weight (diff={diff_norm})"
+
+    ref = ref_scaled
+
+    logit_files: list[str] = []
+    for d, ld in enumerate(ref["mtp_logits"]):
+        p = model_dir / f"mtp_ref_depth{d + 1}.bin"
+        p.write_bytes(ld.to(torch.float32).numpy().tobytes())
+        logit_files.append(str(p))
+
+    mtp_meta = model_dir / "mtp_reference_meta.json"
+    mtp_meta.write_text(
+        json.dumps(
+            {
+                "tokens": tokens,
+                "first_token": ref["first_token"],
+                "mtp_tokens": ref["mtp_tokens"],
+                "mtp_logit_files": logit_files,
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [str(cpu_bin), "--verify-mtp-reference", str(model_dir), str(mtp_meta)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Post-norm final_hidden MTP parity failed:\n{proc.stdout}\n{proc.stderr}"

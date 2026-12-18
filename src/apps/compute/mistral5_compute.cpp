@@ -95,6 +95,15 @@ Json mtp_stats_to_json(const MtpStats& ms) {
             ms.dyn_k_histogram[0], ms.dyn_k_histogram[1],
             ms.dyn_k_histogram[2], ms.dyn_k_histogram[3]
         })},
+        {"pos_drafted", Json::array({
+            ms.pos_drafted[0], ms.pos_drafted[1], ms.pos_drafted[2]
+        })},
+        {"pos_accepted", Json::array({
+            ms.pos_accepted[0], ms.pos_accepted[1], ms.pos_accepted[2]
+        })},
+        {"pos_accept_rate", Json::array({
+            ms.pos_accept_rate(0u), ms.pos_accept_rate(1u), ms.pos_accept_rate(2u)
+        })},
     };
 }
 
@@ -194,6 +203,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
             {"min_p", true},
             {"batch_frames", true},
             {"max_concurrent_requests", max_conc},
+            {"reconfigure", true},
             {"mtp", exec.mtp_enabled()},
             {"max_mtp_drafts", exec.max_mtp_drafts()},
             {"dyn_k", exec.dyn_k_enabled()},
@@ -310,11 +320,12 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                 reply_json({{"event", "error"}, {"message", std::string("invalid json: ") + e.what()}});
                 continue;
             }
-            if (!req.is_object() || !req.contains("op") || !req.at("op").is_string()) {
-                reply_json({{"event", "error"}, {"message", "request requires an op string"}});
+            std::string op;
+            std::string op_err;
+            if (!extract_serve_op(req, op, op_err)) {
+                reply_json({{"event", "error"}, {"message", op_err}});
                 continue;
             }
-            const std::string op = req.at("op").get<std::string>();
             const bool has_req_id = req.contains("request_id");
             const Json req_id = has_req_id ? req.at("request_id")
                 : (req.contains("id") ? req.at("id") : Json(0u));
@@ -336,6 +347,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                         {"batch_frames", true},
                         {"max_seq_len", max_seq_len},
                         {"max_concurrent_requests", max_conc},
+                        {"reconfigure", true},
                     }},
                 });
                 continue;
@@ -355,6 +367,37 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
             }
             if (op == "cancel") {
                 cancel_by_id(req_id);
+                continue;
+            }
+            if (op == "reconfigure") {
+                if (!active.empty() || !queued.empty()) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", "reconfigure requires idle server"}});
+                    continue;
+                }
+                ReconfigureRequest patch{};
+                std::string err_msg;
+                if (!parse_reconfigure_request(
+                        req, exec.residency().mtp_loaded,
+                        exec.mtp_enabled() ? exec.max_mtp_drafts() : 0u,
+                        exec.dyn_k_enabled(), patch, err_msg)) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", err_msg}});
+                    continue;
+                }
+                Status rst = exec.reset();
+                if (!rst.ok()) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", rst.message()}});
+                    continue;
+                }
+                exec.configure_mtp(patch.mtp_drafts, patch.dyn_k_mode);
+                exec.reset_mtp_stats();
+                reply_request({
+                    {"event", "reconfigured"},
+                    {"id", req_id},
+                    {"ok", true},
+                    {"mtp_enabled", exec.mtp_enabled()},
+                    {"max_mtp_drafts", exec.max_mtp_drafts()},
+                    {"dyn_k_enabled", exec.dyn_k_enabled()},
+                });
                 continue;
             }
             if (std::any_of(queued.begin(), queued.end(), [&](const auto& q) { return q.req_id == req_id; }) ||
@@ -1005,7 +1048,8 @@ int compute(int argc, char** argv) {
         const auto& ms = exec->mtp_stats();
         std::printf(
             "MTP_ROUNDS=%llu MTP_DRAFT_TOKENS=%llu MTP_ACCEPTED_TOKENS=%llu "
-            "MTP_AVG_ACCEPT_LEN=%.4f MTP_DYN_K_HIST=%llu,%llu,%llu,%llu\n",
+            "MTP_AVG_ACCEPT_LEN=%.4f MTP_DYN_K_HIST=%llu,%llu,%llu,%llu "
+            "MTP_POS_ACCEPT_RATE=%.4f,%.4f,%.4f\n",
             static_cast<unsigned long long>(ms.rounds),
             static_cast<unsigned long long>(ms.draft_tokens),
             static_cast<unsigned long long>(ms.accepted_tokens),
@@ -1013,7 +1057,10 @@ int compute(int argc, char** argv) {
             static_cast<unsigned long long>(ms.dyn_k_histogram[0]),
             static_cast<unsigned long long>(ms.dyn_k_histogram[1]),
             static_cast<unsigned long long>(ms.dyn_k_histogram[2]),
-            static_cast<unsigned long long>(ms.dyn_k_histogram[3]));
+            static_cast<unsigned long long>(ms.dyn_k_histogram[3]),
+            ms.pos_accept_rate(0u),
+            ms.pos_accept_rate(1u),
+            ms.pos_accept_rate(2u));
     }
     return finish(0);
 }

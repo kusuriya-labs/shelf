@@ -25,8 +25,7 @@ inline constexpr std::uint32_t kGraphModeDcpSparseTopkBit = 1u << 2u;
 inline constexpr std::uint32_t kGraphModeGdpSnapshotBit = 1u << 3u;
 inline constexpr std::uint32_t kGraphModeMtpDraftBit = 1u << 4u;
 inline constexpr std::uint32_t kGraphModeMtpTop2Bit = 1u << 5u;
-inline constexpr std::uint32_t kGraphModeSaveTargetHiddenBit = 1u << 6u;
-inline constexpr std::uint32_t kGraphModeMtpGatherLastBit = 1u << 7u;
+inline constexpr std::uint32_t kGraphModeMtpGatherLastBit = 1u << 6u;
 
 struct alignas(16) Mistral5BatchDescriptor {
     std::uint32_t num_rows = 0u;
@@ -100,7 +99,6 @@ Mistral5GraphKey make_graph_key(
     bool gdp_snapshot = false,
     bool mtp_draft = false,
     bool mtp_top2 = false,
-    bool save_target_hidden = false,
     std::uint32_t num_lanes = 1u,
     bool batched = false,
     bool mtp_gather_last = false) noexcept;

@@ -27,10 +27,6 @@ __device__ __forceinline__ float fp16_to_f32_mtp(fp16_t v) {
     return static_cast<float>(v.value);
 }
 
-__device__ __forceinline__ float sigmoid_mtp(float x) {
-    return 1.0f / (1.0f + __expf(-x));
-}
-
 __device__ __forceinline__ float wave32_sum_mtp(float x) {
     x += __shfl_xor(x, 16, 32);
     x += __shfl_xor(x, 8, 32);
@@ -78,30 +74,6 @@ __device__ __forceinline__ void top2_insert(
         v1 = val;
         i1 = id;
     }
-}
-
-__global__ void __launch_bounds__(256) mistral5_wr_read_raw_kernel(
-    const float* __restrict__ residual_streams,
-    const float* __restrict__ read_logit,
-    bf16_t* __restrict__ output,
-    std::uint32_t rows,
-    std::uint32_t dim,
-    std::uint32_t num_streams) {
-    const std::uint64_t idx = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::uint64_t total = static_cast<std::uint64_t>(rows) * dim;
-    if (idx >= total) return;
-    const std::uint32_t row = static_cast<std::uint32_t>(idx / dim);
-    const std::uint32_t d = static_cast<std::uint32_t>(idx % dim);
-    const float* row_base = residual_streams + static_cast<std::size_t>(row) * num_streams * dim;
-    float mix = 0.0f;
-    if (num_streams > 1u && read_logit != nullptr) {
-        for (std::uint32_t s = 0u; s < num_streams; ++s) {
-            mix += sigmoid_mtp(read_logit[s]) * row_base[static_cast<std::size_t>(s) * dim + d];
-        }
-    } else {
-        mix = row_base[d];
-    }
-    output[idx] = f32_to_bf16_mtp(mix);
 }
 
 template <bool kInt8Embed>
@@ -348,12 +320,16 @@ DynKPlan plan_mistral5_dyn_k(
     for (std::size_t i = 0u; i < sessions.size(); ++i) {
         const auto& s = sessions[i];
         std::uint32_t desired = cap;
-        if (s.spec_rounds >= 2u) {
-            if (s.acc_ema < static_cast<double>(policy.min_acc_ema_for_any_k)) {
-                desired = 0u;
-            } else if (s.acc_ema < static_cast<double>(policy.min_acc_ema_for_full_k)) {
+        if (s.spec_rounds >= policy.min_rounds_for_k0_fallback &&
+            s.acc_ema < static_cast<double>(policy.min_acc_ema_for_any_k)) {
+            desired = 0u;
+        } else if (s.spec_rounds >= policy.min_rounds_for_k_scale) {
+            const double low_k1 = std::max(
+                static_cast<double>(policy.min_acc_ema_for_any_k),
+                static_cast<double>(policy.min_acc_ema_for_full_k) * 0.625);
+            if (s.acc_ema < low_k1) {
                 desired = std::min(cap, 1u);
-            } else if (s.acc_ema < 0.65 && cap > 2u) {
+            } else if (s.acc_ema < static_cast<double>(policy.min_acc_ema_for_full_k) && cap > 2u) {
                 desired = 2u;
             }
         }
@@ -396,9 +372,8 @@ bool should_early_stop_draft_margin(
     if (!std::isfinite(top1_minus_top2_margin)) {
         return true;
     }
-    // Tighter confidence required for deeper drafts (depth 2 -> depth 3).
     const float scaled_thresh =
-        policy.margin_stop_threshold * (1.0f + 0.25f * static_cast<float>(completed_drafts - 1u));
+        policy.margin_stop_threshold * (1.0f + 0.50f * static_cast<float>(completed_drafts - 1u));
     return top1_minus_top2_margin < scaled_thresh;
 }
 
@@ -439,23 +414,6 @@ void merge_tp_top2(
         insert(vals0[r], ids0[r]);
         insert(vals1[r], ids1[r]);
     }
-}
-
-hipError_t launch_wr_read_raw(
-    const float* residual_streams,
-    const float* read_logit,
-    bf16_t* output,
-    std::uint32_t rows,
-    std::uint32_t dim,
-    std::uint32_t num_streams,
-    hipStream_t stream) {
-    if (rows == 0u || dim == 0u) return hipSuccess;
-    const std::uint64_t total = static_cast<std::uint64_t>(rows) * dim;
-    const std::uint32_t blocks = static_cast<std::uint32_t>((total + 255ull) / 256ull);
-    hipLaunchKernelGGL(
-        mistral5_wr_read_raw_kernel, dim3(blocks), dim3(256u), 0, stream,
-        residual_streams, read_logit, output, rows, dim, num_streams);
-    return hipGetLastError();
 }
 
 hipError_t launch_mtp_embed_rmsnorm_concat_bf16(

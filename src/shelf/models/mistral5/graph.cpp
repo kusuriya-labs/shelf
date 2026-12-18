@@ -132,7 +132,6 @@ Mistral5GraphKey make_graph_key(
     bool gdp_snapshot,
     bool mtp_draft,
     bool mtp_top2,
-    bool save_target_hidden,
     std::uint32_t num_lanes,
     bool batched,
     bool mtp_gather_last) noexcept {
@@ -144,7 +143,6 @@ Mistral5GraphKey make_graph_key(
                    (gdp_snapshot ? kGraphModeGdpSnapshotBit : 0u) |
                    (mtp_draft ? kGraphModeMtpDraftBit : 0u) |
                    (mtp_top2 ? kGraphModeMtpTop2Bit : 0u) |
-                   (save_target_hidden ? kGraphModeSaveTargetHiddenBit : 0u) |
                    (mtp_gather_last ? kGraphModeMtpGatherLastBit : 0u);
     k.dcp_enabled = dcp_enabled;
     k.num_lanes = num_lanes;

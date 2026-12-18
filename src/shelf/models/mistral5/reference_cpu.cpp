@@ -2400,27 +2400,8 @@ Result<TargetStepCpuOutput> step_target_sharded_cpu(
     }
 
     TargetStepCpuOutput out{};
-    out.wide_readout.assign(static_cast<std::size_t>(rows) * D, 0.0f);
+    out.final_hidden.assign(static_cast<std::size_t>(rows) * D, 0.0f);
     out.all_logits.assign(static_cast<std::size_t>(rows) * cfg.vocab_size, 0.0f);
-
-    // Save raw wide_residual_readout (before norm.weight) for MTP depth 1!
-    {
-        auto wr = decode_host_vec(ranks[0].wide_readout_logit);
-        for (std::uint32_t t = 0u; t < rows; ++t) {
-            const float* row_base = residual_streams[0].data() + static_cast<std::size_t>(t) * S * D;
-            for (std::uint32_t d = 0u; d < D; ++d) {
-                float mix = 0.0f;
-                if (cfg.wide_residual.enabled && S > 1u) {
-                    for (std::uint32_t s = 0u; s < S; ++s) {
-                        mix += sigmoid_f32(wr[s]) * row_base[static_cast<std::size_t>(s) * D + d];
-                    }
-                } else {
-                    mix = row_base[d];
-                }
-                out.wide_readout[static_cast<std::size_t>(t) * D + d] = bf16_roundtrip(mix);
-            }
-        }
-    }
 
     for (std::size_t r = 0u; r < tp_size; ++r) {
         auto wr = decode_host_vec(ranks[r].wide_readout_logit);
@@ -2429,6 +2410,9 @@ Result<TargetStepCpuOutput> step_target_sharded_cpu(
         wide_residual_read_rms(
             residual_streams[r].data(), wr.data(), fn.data(),
             final_h.data(), rows, D, S, cfg.norm_eps);
+        if (r == 0u) {
+            out.final_hidden = final_h;
+        }
         std::vector<float> local_logits(static_cast<std::size_t>(rows) * ranks[r].tp.local_vocab_size, 0.0f);
         matmul_f32(
             final_h.data(), decode_host_mat(ranks[r].output_weight).data(),
@@ -2650,13 +2634,13 @@ Result<SpecGenerateCpuResult> speculative_generate_sharded_cpu(
     if (use_mtp) {
         if (prompt.size() > 1u) {
             auto mp = step_mtp_sharded_cpu(
-                ranks, state, prompt.subspan(1u), pf.value().wide_readout.data(), false);
+                ranks, state, prompt.subspan(1u), pf.value().final_hidden.data(), false);
             if (!mp.ok()) return mp.status();
         }
         pending_mtp_toks.push_back(pending_tok);
         pending_mtp_h.assign(
-            pf.value().wide_readout.begin() + static_cast<std::ptrdiff_t>((prompt.size() - 1u) * D),
-            pf.value().wide_readout.end());
+            pf.value().final_hidden.begin() + static_cast<std::ptrdiff_t>((prompt.size() - 1u) * D),
+            pf.value().final_hidden.end());
     }
 
     // 2. Decode / Speculative Verify rounds
@@ -2743,8 +2727,8 @@ Result<SpecGenerateCpuResult> speculative_generate_sharded_cpu(
 
         pending_mtp_toks.clear();
         pending_mtp_h.assign(
-            vr.value().wide_readout.begin(),
-            vr.value().wide_readout.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(accepted + 1u) * D));
+            vr.value().final_hidden.begin(),
+            vr.value().final_hidden.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(accepted + 1u) * D));
 
         for (const std::int32_t tok : vres.emitted_tokens) {
             out.generated_tokens.push_back(tok);

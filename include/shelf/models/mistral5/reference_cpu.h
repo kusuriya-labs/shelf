@@ -214,7 +214,7 @@ struct ShardedCpuState {
 
 struct TargetStepCpuOutput {
     std::vector<float> all_logits;
-    std::vector<float> wide_readout;
+    std::vector<float> final_hidden;
 };
 
 struct MtpStepCpuOutput {

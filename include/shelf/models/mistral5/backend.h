@@ -128,14 +128,12 @@ private:
         bool all_logits = false,
         bool include_argmax = false,
         bool record_gdp_snapshots = false,
-        bool save_target_hidden = false,
         std::uint32_t slot_id = 0u);
     Status forward_batch(
         const Mistral5BatchDescriptor& host_desc,
         bool all_logits,
         bool include_argmax,
-        bool record_gdp_snapshots,
-        bool save_target_hidden);
+        bool record_gdp_snapshots);
     Status run_rank_chunk(
         std::uint32_t rank,
         std::uint32_t rows,
@@ -146,7 +144,6 @@ private:
         const Mistral5StepDescriptor* step_desc = nullptr,
         bool dcp_sparse_topk = false,
         bool record_gdp_snapshots = false,
-        bool save_target_hidden = false,
         const Mistral5BatchDescriptor* batch_desc = nullptr,
         std::uint32_t num_lanes = 1u,
         std::uint32_t slot_id = 0u);
@@ -155,7 +152,7 @@ private:
         std::span<const std::int32_t> tokens,
         bool compute_last_logits,
         bool compute_last_top2,
-        bool use_target_readout_as_prev,
+        bool use_target_final_hidden_as_prev,
         std::uint32_t slot_id = 0u);
     Status forward_mtp_batch(
         const Mistral5BatchDescriptor& host_desc,
@@ -169,7 +166,7 @@ private:
         std::uint32_t base_mtp_pos,
         bool compute_last_logits,
         bool compute_last_top2,
-        bool use_target_readout_as_prev,
+        bool use_target_final_hidden_as_prev,
         bool capturing,
         const Mistral5StepDescriptor* step_desc,
         bool dcp_sparse_topk,

@@ -514,7 +514,6 @@ Status Executor::run_rank_chunk(
     const Mistral5StepDescriptor* step_desc,
     bool dcp_sparse_topk,
     bool record_gdp_snapshots,
-    bool save_target_hidden,
     const Mistral5BatchDescriptor* batch_desc,
     std::uint32_t num_lanes,
     std::uint32_t slot_id) {
@@ -1156,18 +1155,6 @@ Status Executor::run_rank_chunk(
         }
     }
 
-    if (save_target_hidden && ws.target_wide_readout != nullptr) {
-        st = hip_check(
-            launch_wr_read_raw(
-                ws.residual_streams,
-                cfg.wide_residual.enabled
-                    ? static_cast<const float*>(rr.weights.wide_readout_logit.data)
-                    : nullptr,
-                ws.target_wide_readout, rows, D, S, stream),
-            "mistral5: wr_read_raw for MTP", __FILE__, __LINE__);
-        if (!st.ok()) return st;
-    }
-
     const bf16_t* lm_in = all_logits
         ? ws.final_hidden
         : (ws.final_hidden + static_cast<std::size_t>(rows - 1u) * D);
@@ -1214,7 +1201,6 @@ Status Executor::forward_chunk(
     bool all_logits,
     bool include_argmax,
     bool record_gdp_snapshots,
-    bool save_target_hidden,
     std::uint32_t slot_id) {
     const std::uint32_t rows = static_cast<std::uint32_t>(chunk.size());
     const std::uint32_t base_pos = slot_pool_.uses_page_table()
@@ -1244,7 +1230,7 @@ Status Executor::forward_chunk(
     if (can_graph) {
         const Mistral5GraphKey key = make_graph_key(
             rows, all_logits, include_argmax, residency_->dcp_enabled, dcp_sparse_topk,
-            record_gdp_snapshots, false, false, save_target_hidden);
+            record_gdp_snapshots, false, false);
         Mistral5GraphEntry* entry = graph_cache_->find(key);
         if (entry != nullptr) {
             Status replay_st = team_->run([&](std::uint32_t rank) -> Status {
@@ -1278,7 +1264,7 @@ Status Executor::forward_chunk(
                 return run_rank_chunk(
                     rank, rows, base_pos, all_logits, include_argmax,
                     true, rr.ws.step_desc, dcp_sparse_topk,
-                    record_gdp_snapshots, save_target_hidden);
+                    record_gdp_snapshots);
             });
             cap_ok[rank] = cap_exec[rank] != nullptr;
             return Status::make_ok();
@@ -1337,7 +1323,7 @@ Status Executor::forward_chunk(
         st = run_rank_chunk(
             rank, rows, base_pos, all_logits, include_argmax,
             false, nullptr, dcp_sparse_topk,
-            record_gdp_snapshots, save_target_hidden, nullptr, 1u, slot_id);
+            record_gdp_snapshots, nullptr, 1u, slot_id);
         if (!st.ok()) return st;
         if (slot_id == 0u) rr.state.seq_len = base_pos + rows;
         return Status::make_ok();
@@ -1348,8 +1334,7 @@ Status Executor::forward_batch(
     const Mistral5BatchDescriptor& host_desc,
     bool all_logits,
     bool include_argmax,
-    bool record_gdp_snapshots,
-    bool save_target_hidden) {
+    bool record_gdp_snapshots) {
     const std::uint32_t rows = host_desc.num_rows;
     const std::uint32_t num_lanes = host_desc.num_lanes;
     if (rows == 0u || num_lanes == 0u || rows > residency_->ranks[0].ws.max_batch_rows ||
@@ -1374,7 +1359,7 @@ Status Executor::forward_batch(
     if (can_graph) {
         const Mistral5GraphKey key = make_graph_key(
             rows, all_logits, include_argmax, residency_->dcp_enabled, dcp_sparse_topk,
-            record_gdp_snapshots, false, false, save_target_hidden, num_lanes, true, false);
+            record_gdp_snapshots, false, false, num_lanes, true, false);
         Mistral5GraphEntry* entry = graph_cache_->find(key);
         if (entry != nullptr) {
             Status replay_st = team_->run([&](std::uint32_t rank) -> Status {
@@ -1402,7 +1387,7 @@ Status Executor::forward_batch(
                 return run_rank_chunk(
                     rank, rows, 0u, all_logits, include_argmax,
                     true, nullptr, dcp_sparse_topk,
-                    record_gdp_snapshots, save_target_hidden,
+                    record_gdp_snapshots,
                     rr.ws.batch_desc, num_lanes, 0u);
             });
             cap_ok[rank] = cap_exec[rank] != nullptr;
@@ -1452,7 +1437,7 @@ Status Executor::forward_batch(
         return run_rank_chunk(
             rank, rows, 0u, all_logits, include_argmax,
             false, nullptr, dcp_sparse_topk,
-            record_gdp_snapshots, save_target_hidden,
+            record_gdp_snapshots,
             rr.ws.batch_desc, num_lanes, 0u);
     });
 }
@@ -1463,7 +1448,7 @@ Status Executor::run_mtp_rank_chunk(
     std::uint32_t base_mtp_pos,
     bool compute_last_logits,
     bool compute_last_top2,
-    bool use_target_readout_as_prev,
+    bool use_target_final_hidden_as_prev,
     bool capturing,
     const Mistral5StepDescriptor* step_desc,
     bool dcp_sparse_topk,
@@ -1488,7 +1473,7 @@ Status Executor::run_mtp_rank_chunk(
     const std::int32_t* tok_ptr = (batch_desc != nullptr)
         ? batch_desc->token_ids
         : ((step_desc != nullptr) ? step_desc->token_ids : ws.token_ids);
-    const bf16_t* h_prev_ptr = use_target_readout_as_prev ? ws.target_wide_readout : ws.mtp_prev_hidden;
+    const bf16_t* h_prev_ptr = use_target_final_hidden_as_prev ? ws.final_hidden : ws.mtp_prev_hidden;
     if (batch_desc != nullptr && gather_slot_prev_hidden) {
         st = hip_check(
             launch_mtp_gather_slot_prev_hidden_bf16(
@@ -1860,10 +1845,10 @@ Status Executor::run_mtp_rank_chunk(
             if (rows != num_lanes) {
                 st = hip_check(
                     launch_mtp_gather_rows_bf16(
-                        ws.mtp_hidden_out, batch_desc->lane_last_row, ws.final_hidden, num_lanes, D, stream),
+                        ws.mtp_hidden_out, batch_desc->lane_last_row, ws.mtp_x, num_lanes, D, stream),
                     "mistral5: mtp gather_last_rows", __FILE__, __LINE__);
                 if (!st.ok()) return st;
-                lm_in = ws.final_hidden;
+                lm_in = ws.mtp_x;
             }
             st = hip_check(
                 launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, num_lanes, ws, stream),
@@ -1907,7 +1892,7 @@ Status Executor::forward_mtp_chunk(
     std::span<const std::int32_t> tokens,
     bool compute_last_logits,
     bool compute_last_top2,
-    bool use_target_readout_as_prev,
+    bool use_target_final_hidden_as_prev,
     std::uint32_t slot_id) {
     const std::uint32_t rows = static_cast<std::uint32_t>(tokens.size());
     const std::uint32_t base_mtp_pos = !slot_pool_.uses_page_table()
@@ -1934,7 +1919,7 @@ Status Executor::forward_mtp_chunk(
         residency_->graph_enabled &&
         graph_cache_ != nullptr &&
         !graph_cache_->is_capture_disabled() &&
-        !use_target_readout_as_prev &&
+        !use_target_final_hidden_as_prev &&
         rows >= 1u &&
         rows <= kMistral5GraphMaxRows &&
         rows <= residency_->ranks[0].ws.dsa_score_rows &&
@@ -1943,7 +1928,7 @@ Status Executor::forward_mtp_chunk(
     if (can_graph) {
         const Mistral5GraphKey key = make_graph_key(
             rows, compute_last_logits, false, residency_->dcp_enabled, dcp_sparse_topk,
-            false, true, compute_last_top2, false);
+            false, true, compute_last_top2);
         Mistral5GraphEntry* entry = graph_cache_->find(key);
         if (entry != nullptr) {
             Status replay_st = team_->run([&](std::uint32_t rank) -> Status {
@@ -2032,7 +2017,7 @@ Status Executor::forward_mtp_chunk(
         if (!st.ok()) return st;
         st = run_mtp_rank_chunk(
             rank, rows, base_mtp_pos, compute_last_logits, compute_last_top2,
-            use_target_readout_as_prev, false, nullptr, dcp_sparse_topk,
+            use_target_final_hidden_as_prev, false, nullptr, dcp_sparse_topk,
             nullptr, 1u, slot_id, false, false);
         if (!st.ok()) return st;
         if (slot_id == 0u) rr.state.mtp_seq_len = base_mtp_pos + rows;
@@ -2071,7 +2056,7 @@ Status Executor::forward_mtp_batch(
     if (can_graph) {
         const Mistral5GraphKey key = make_graph_key(
             rows, compute_last_logits, gather_slot_prev_hidden, residency_->dcp_enabled, dcp_sparse_topk,
-            false, true, compute_last_top2, false, num_lanes, true, gather_last_per_lane);
+            false, true, compute_last_top2, num_lanes, true, gather_last_per_lane);
         Mistral5GraphEntry* entry = graph_cache_->find(key);
         if (entry != nullptr) {
             Status replay_st = team_->run([&](std::uint32_t rank) -> Status {
@@ -2232,29 +2217,25 @@ Result<std::int32_t> Executor::prefill_speculative(
         const bool is_last = (off + n == prompt.size());
         Status st = forward_chunk(
             prompt.subspan(off, n),
-            /*all_logits=*/false,
-            /*include_argmax=*/is_last && is_greedy,
-            /*record_gdp_snapshots=*/false,
-            /*save_target_hidden=*/sync_mtp);
+            false,
+            is_last && is_greedy,
+            false);
         if (!st.ok()) return st;
 
         if (sync_mtp) {
             if (!is_last) {
-                // Feed all n pairs (prompt[off+1..off+n], target_wide_readout[0..n-1]) to MTP.
                 st = forward_mtp_chunk(
-                    prompt.subspan(off + 1u, n), false, false, /*use_target_readout_as_prev=*/true);
+                    prompt.subspan(off + 1u, n), false, false, true);
                 if (!st.ok()) return st;
             } else {
                 if (n > 1u) {
                     st = forward_mtp_chunk(
-                        prompt.subspan(off + 1u, n - 1u), false, false,
-                        /*use_target_readout_as_prev=*/true);
+                        prompt.subspan(off + 1u, n - 1u), false, false, true);
                     if (!st.ok()) return st;
                 }
-                // Copy last target_wide_readout[n-1] -> mtp_prev_hidden[0] for Draft 1.
                 st = team_->run([&](std::uint32_t rank) -> Status {
                     RankResidency& rr = residency_->ranks[rank];
-                    const bf16_t* src = rr.ws.target_wide_readout + static_cast<std::size_t>(n - 1u) * D;
+                    const bf16_t* src = rr.ws.final_hidden + static_cast<std::size_t>(n - 1u) * D;
                     return hip_check(
                         hipMemcpyAsync(rr.ws.mtp_prev_hidden, src, D * sizeof(bf16_t),
                                        hipMemcpyDeviceToDevice, rr.stream),
@@ -2355,8 +2336,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     if (planned_k == 0u) {
         const std::array<std::int32_t, 1u> tok_arr{pending_token};
         Status st = forward_chunk(
-            tok_arr, /*all_logits=*/false, /*include_argmax=*/is_greedy,
-            /*record_gdp_snapshots=*/false, /*save_target_hidden=*/false);
+            tok_arr, false, is_greedy, false);
         if (!st.ok()) return st;
 
         std::int32_t next_tok = 0;
@@ -2475,8 +2455,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     }
     const std::uint32_t first_rows = static_cast<std::uint32_t>(pending_mtp_tokens_.size());
     Status st = forward_mtp_chunk(
-        pending_mtp_tokens_, /*compute_last_logits=*/true, /*compute_last_top2=*/true,
-        /*use_target_readout_as_prev=*/false);
+        pending_mtp_tokens_, true, true, false);
     if (!st.ok()) return st;
     const std::uint32_t committed_mtp_len = mtp_seq_len();
 
@@ -2505,8 +2484,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
 
         const std::array<std::int32_t, 1u> d_in{d_tok};
         st = forward_mtp_chunk(
-            d_in, /*compute_last_logits=*/true, /*compute_last_top2=*/true,
-            /*use_target_readout_as_prev=*/false);
+            d_in, true, true, false);
         if (!st.ok()) return st;
 
         st = sample_mtp_step(depth, d_tok, margin);
@@ -2524,8 +2502,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
 
     const std::uint32_t base_pos = cur_seq;
     st = forward_chunk(
-        verify_tokens, /*all_logits=*/true, /*include_argmax=*/is_greedy,
-        /*record_gdp_snapshots=*/true, /*save_target_hidden=*/true);
+        verify_tokens, true, is_greedy, true);
     if (!st.ok()) return st;
 
     // 5. Exact unbiased verification (Greedy OR Gumbel-Max Coupling).
@@ -2603,16 +2580,14 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     st = rollback_mtp_seq_len(committed_mtp_len);
     if (!st.ok()) return st;
 
-    // Preserve target_wide_readout[0..accepted] -> mtp_prev_hidden[0..accepted] for next round's
-    // combined ground-truth catch-up + Draft 1 forward (zero wasted MTP pass!).
     const std::uint32_t next_mtp_rows = accepted + 1u;
     st = team_->run([&](std::uint32_t rank) -> Status {
         RankResidency& rr = residency_->ranks[rank];
         return hip_check(
-            hipMemcpyAsync(rr.ws.mtp_prev_hidden, rr.ws.target_wide_readout,
+            hipMemcpyAsync(rr.ws.mtp_prev_hidden, rr.ws.final_hidden,
                            static_cast<std::size_t>(next_mtp_rows) * D * sizeof(bf16_t),
                            hipMemcpyDeviceToDevice, rr.stream),
-            "mistral5: D2D verify target_wide_readout->mtp_prev", __FILE__, __LINE__);
+            "mistral5: D2D verify final_hidden->mtp_prev", __FILE__, __LINE__);
     });
     if (!st.ok()) return st;
 
@@ -2840,7 +2815,6 @@ Result<std::int32_t> Executor::prefill_slot(
             false,
             is_last && is_greedy,
             false,
-            do_mtp,
             slot_id);
         if (!st.ok()) return st;
         slot.seq_len += static_cast<std::uint32_t>(n);
@@ -2860,7 +2834,7 @@ Result<std::int32_t> Executor::prefill_slot(
                 }
                 st = team_->run([&](std::uint32_t rank) -> Status {
                     RankResidency& rr = residency_->ranks[rank];
-                    const bf16_t* src = rr.ws.target_wide_readout + static_cast<std::size_t>(n - 1u) * D;
+                    const bf16_t* src = rr.ws.final_hidden + static_cast<std::size_t>(n - 1u) * D;
                     bf16_t* dst = rr.state.slot_mtp_prev_hidden +
                         static_cast<std::size_t>(slot_id) * kGdpSnapshotSlots * D;
                     return hip_check(
@@ -2968,7 +2942,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
     }
     desc.max_row_pos = max_pos;
 
-    Status st = forward_batch(desc, true, all_greedy, false, false);
+    Status st = forward_batch(desc, true, all_greedy, false);
     if (!st.ok()) return st;
 
     std::vector<BatchDecodeLaneOutput> outputs(B);
@@ -3418,7 +3392,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
     verify_desc.num_lanes = B;
     verify_desc.max_row_pos = v_max_pos;
 
-    st = forward_batch(verify_desc, true, all_greedy, true, true);
+    st = forward_batch(verify_desc, true, all_greedy, true);
     if (!st.ok()) return st;
 
     std::vector<BatchDecodeLaneOutput> outputs(B);
@@ -3581,16 +3555,16 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             if (!s.ok()) return s;
         }
         Status s = hip_check(
-            hipMemcpyAsync(rr.state.rollback_snap_idx_dev, host_keep_counts_.data(),
+            hipMemcpyAsync(rr.state.keep_counts_dev, host_keep_counts_.data(),
                            B * sizeof(std::uint32_t), hipMemcpyHostToDevice, rr.stream),
             "mistral5: H2D mtp keep counts", __FILE__, __LINE__);
         if (!s.ok()) return s;
         return hip_check(
             launch_mtp_scatter_slot_prev_hidden_bf16(
-                rr.ws.target_wide_readout,
+                rr.ws.final_hidden,
                 rr.ws.batch_desc->lane_slot,
                 rr.ws.batch_desc->lane_row_start,
-                rr.state.rollback_snap_idx_dev,
+                rr.state.keep_counts_dev,
                 rr.state.slot_mtp_prev_hidden,
                 B, D, rr.stream),
             "mistral5: batch scatter mtp_prev_hidden", __FILE__, __LINE__);

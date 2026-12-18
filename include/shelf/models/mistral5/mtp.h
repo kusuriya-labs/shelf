@@ -22,6 +22,8 @@ struct MtpStats {
     std::uint64_t emitted_tokens = 0u;
     std::uint64_t early_stopped_rounds = 0u;
     std::array<std::uint64_t, kMistral5MaxMtpDepth + 1u> dyn_k_histogram = {};
+    std::array<std::uint64_t, kMistral5MaxMtpDepth> pos_drafted = {};
+    std::array<std::uint64_t, kMistral5MaxMtpDepth> pos_accepted = {};
 
     double avg_accept_len() const noexcept {
         return rounds > 0u
@@ -41,6 +43,12 @@ struct MtpStats {
             : 0.0;
     }
 
+    double pos_accept_rate(std::uint32_t pos) const noexcept {
+        return pos < kMistral5MaxMtpDepth && pos_drafted[pos] > 0u
+            ? static_cast<double>(pos_accepted[pos]) / static_cast<double>(pos_drafted[pos])
+            : 0.0;
+    }
+
     void record_round(std::uint32_t planned_k, std::uint32_t drafted, std::uint32_t accepted,
                       std::uint32_t emitted, bool early_stopped) noexcept {
         ++rounds;
@@ -51,6 +59,16 @@ struct MtpStats {
         const std::uint32_t bucket =
             planned_k <= kMistral5MaxMtpDepth ? planned_k : kMistral5MaxMtpDepth;
         ++dyn_k_histogram[bucket];
+        const std::uint32_t d_lim =
+            drafted <= kMistral5MaxMtpDepth ? drafted : kMistral5MaxMtpDepth;
+        const std::uint32_t a_lim =
+            accepted <= d_lim ? accepted : d_lim;
+        for (std::uint32_t p = 0u; p < d_lim; ++p) {
+            ++pos_drafted[p];
+        }
+        for (std::uint32_t p = 0u; p < a_lim; ++p) {
+            ++pos_accepted[p];
+        }
     }
 
     void reset() noexcept {
@@ -62,9 +80,11 @@ struct DynKPolicyConfig {
     bool enabled = true;
     std::uint32_t max_drafts = kMistral5MaxMtpDepth;
     std::uint32_t verify_row_budget = 12u;
-    float margin_stop_threshold = 0.75f;
-    float min_acc_ema_for_full_k = 0.45f;
-    float min_acc_ema_for_any_k = 0.12f;
+    float margin_stop_threshold = 0.50f;
+    float min_acc_ema_for_full_k = 0.35f;
+    float min_acc_ema_for_any_k = 0.08f;
+    std::uint32_t min_rounds_for_k_scale = 4u;
+    std::uint32_t min_rounds_for_k0_fallback = 8u;
     runtime::SpecBudgetPolicy budget_policy = runtime::SpecBudgetPolicy::Auto;
 };
 
@@ -93,16 +113,6 @@ void merge_tp_top2(
     std::int32_t& out_id0,
     float& out_v1,
     std::int32_t& out_id1) noexcept;
-
-// Computes raw Wide Residual readout (before final norm.weight) into BF16 [rows, dim].
-hipError_t launch_wr_read_raw(
-    const float* residual_streams,
-    const float* read_logit,
-    bf16_t* output,
-    std::uint32_t rows,
-    std::uint32_t dim,
-    std::uint32_t num_streams,
-    hipStream_t stream);
 
 // Fused MTP input preparation:
 //   e = use_megatron_norm ? RMSNorm(embed(tok), norm_e, eps) : embed(tok)
