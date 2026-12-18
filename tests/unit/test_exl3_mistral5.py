@@ -2220,3 +2220,30 @@ def test_missing_malloc_trim(monkeypatch):
         memory.malloc_trim()
         memory.malloc_trim()
         assert memory._libc is False
+
+
+@pytest.mark.parametrize("vision", [True, False])
+def test_vision_round_trip(tmp_path, vision, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))
+    import mistral5_mini_fixture as mini
+    from exllamav3.model.config import Config
+    from exllamav3.architecture.mistral5 import Mistral5Model
+
+    source, output = tmp_path / "native", tmp_path / "exl3"
+    params = mini.generate_mini_checkpoint(
+        source, include_vision=vision, include_mtp=True, dim=128, expert_latent_dim=128,
+        num_experts=4, num_experts_per_tok=2, gdp_qk_dim=64, gdp_v_dim=64, dsa_head_dim=64)
+    (source / "LICENSE.md").write_text(SAMPLE_LICENSE_MD)
+    _run_cpu_quantize_smoke(source, tmp_path / "work", output)
+    assert json.loads((output / "params.json").read_text()) == params
+    assert json.loads((output / "config.json").read_text())["mistral5_params"] == params
+    assert (source / "tekken.json").read_bytes() == (output / "tekken.json").read_bytes()
+    config = Config.from_directory(str(output), load_method="python")
+    names = Mistral5Model.get_additional_compiled_tensors(config)
+    original = mini.load_all_tensors(source)
+    assert set(names) == {k for k in original if k.startswith(("vision_", "pre_mm_", "patch_merger."))}
+    assert len(names) == (24 if vision else 0)
+    for name in names:
+        tensor = config.stc.get_tensor(name, allow_bf16=True)
+        assert tensor.dtype == original[name].dtype
+        assert torch.equal(tensor, original[name])

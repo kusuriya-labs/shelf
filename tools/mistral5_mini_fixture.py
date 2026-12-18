@@ -337,12 +337,23 @@ def parse_blocks(params: dict[str, Any]) -> list[dict[str, Any]]:
     return blocks
 
 
-def generate_mini_checkpoint(out_dir: str | Path, *, seed: int = 42, **param_overrides: Any) -> dict[str, Any]:
+def generate_mini_checkpoint(out_dir: str | Path, *, seed: int = 42, include_vision: bool = False, **param_overrides: Any) -> dict[str, Any]:
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     params = build_mini_params(**param_overrides)
+    if include_vision:
+        params["vision_encoder"] = {
+            "image_token_id": 10, "image_break_token_id": 12, "image_end_token_id": 13,
+            "hidden_size": 32, "intermediate_size": 96, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_channels": 3, "image_size": 112, "max_image_size": 112,
+            "patch_size": 14, "spatial_merge_size": 2, "rope_theta": 10000.0,
+            "mm_projector_id": "patch_merge", "add_pre_mm_projector_layer_norm": True,
+            "adapter_bias": False, "projector_gelu_tanh_approximate": True,
+        }
     (out_path / "params.json").write_text(json.dumps(params, indent=2), encoding="utf-8")
     tekken = build_synthetic_tekken_json(vocab_size=params["vocab_size"], num_special=64)
+    if include_vision:
+        tekken["image"] = {"image_patch_size": 14, "max_image_size": 112, "spatial_merge_size": 2}
     (out_path / "tekken.json").write_text(json.dumps(tekken), encoding="utf-8")
 
     gen = torch.Generator().manual_seed(seed)
@@ -501,6 +512,23 @@ def generate_mini_checkpoint(out_dir: str | Path, *, seed: int = 42, **param_ove
             else:
                 add_bf16_with_qscale(f"{mp}.ffn.ffn.w1.weight", (params["hidden_dim"], D))
                 add_bf16_with_qscale(f"{mp}.ffn.ffn.w2.weight", (D, params["hidden_dim"]))
+
+    if include_vision:
+        tensors["vision_encoder.patch_conv.weight"] = rand_bf16((32, 3, 14, 14), 0.04)
+        tensors["vision_encoder.ln_pre.weight"] = rand_norm_bf16(32)
+        for i in range(2):
+            prefix = f"vision_encoder.transformer.layers.{i}."
+            for name in ("attention_norm", "ffn_norm"):
+                tensors[prefix + name + ".weight"] = rand_norm_bf16(32)
+            for name in ("wq", "wk", "wv", "wo"):
+                tensors[prefix + "attention." + name + ".weight"] = rand_bf16((32, 32), 0.16)
+            for name in ("w1", "w2", "w3"):
+                tensors[prefix + "feed_forward." + name + ".weight"] = rand_bf16(
+                    (32, 96) if name == "w2" else (96, 32), 0.12)
+        tensors["pre_mm_projector_norm.weight"] = rand_norm_bf16(32)
+        tensors["patch_merger.merging_layer.weight"] = rand_bf16((32, 128))
+        tensors["vision_language_adapter.w_in.weight"] = rand_bf16((D, 32), 0.16)
+        tensors["vision_language_adapter.w_out.weight"] = rand_bf16((D, D), 0.1)
 
     # Split into 2 shards with consolidated.safetensors.index.json
     keys = sorted(tensors.keys())

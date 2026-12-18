@@ -2122,6 +2122,14 @@ class Mistral5Output(Linear):
 class Mistral5Model(Model):
     config_class = Mistral5Config
 
+    @staticmethod
+    @override
+    def get_additional_compiled_tensors(config: Mistral5Config) -> dict:
+        tensors = {}
+        for prefix in ("vision_encoder", "pre_mm_projector_norm", "patch_merger", "vision_language_adapter"):
+            tensors.update(config.stc.list_tensors(prefix))
+        return tensors
+
     def __init__(self, config: Mistral5Config, **kwargs):
         super().__init__(config, **kwargs)
 

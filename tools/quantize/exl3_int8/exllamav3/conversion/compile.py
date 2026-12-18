@@ -234,6 +234,9 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
     else:
         raise FileNotFoundError(f"config.json not found in {in_dir}")
 
+    if config_dict.get("model_type") == "mistral5" and hasattr(config, "params_dict"):
+        config_dict["mistral5_params"] = config.params_dict
+
     qcfg = {
         "quant_method": "exl3",
         "version": __version__,
