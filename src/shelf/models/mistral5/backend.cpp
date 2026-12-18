@@ -207,11 +207,8 @@ public:
                     "mistral5: prompt token out of vocabulary range", __FILE__, __LINE__);
             }
         }
-        if (!std::isfinite(req.sampling.temperature) || req.sampling.temperature < 0.0f ||
-            !std::isfinite(req.sampling.top_p) || req.sampling.top_p <= 0.0f || req.sampling.top_p > 1.0f ||
-            !std::isfinite(req.sampling.min_p) || req.sampling.min_p < 0.0f || req.sampling.min_p > 1.0f) {
-            return Status::invalid_argument(
-                "mistral5: invalid sampling parameters", __FILE__, __LINE__);
+        if (const auto st = scheduling::validate_sampling_config(req.sampling); !st.ok()) {
+            return st;
         }
 
         if (executor_->max_concurrent_requests() <= 1u) {
@@ -271,6 +268,7 @@ public:
         auto emit_token = [&](ActiveRequest& req, std::int32_t tok) -> bool {
             req.last_token = tok;
             ++req.generated;
+            if (req.sampling.presence_penalty != 0.0f) req.history.push_back(tok);
             ++req.sample_index;
             const bool hit_eos = (tok == kMistral5EosTokenId);
             const bool hit_limit = (req.generated >= req.max_new_tokens);
@@ -324,6 +322,7 @@ public:
             in.max_remaining_tokens = req.max_new_tokens - req.generated;
             in.sampling = req.sampling;
             in.sample_index = req.sample_index;
+            in.context.generated = req.history;
             lanes.push_back(in);
         }
 
@@ -393,6 +392,7 @@ private:
         std::vector<std::int32_t> prompt;
         std::uint32_t max_new_tokens = 0u;
         std::uint32_t generated = 0u;
+        std::vector<std::int32_t> history;
         std::int32_t last_token = 0;
         runtime::SamplingConfig sampling{};
         std::uint64_t sample_index = 0u;
@@ -406,12 +406,49 @@ private:
 
 }
 
+Status SamplingContext::apply(std::span<float> logits, float penalty,
+                              std::span<const std::int32_t> drafts) const {
+    if (!mask.empty()) {
+        if (mask.size() != (logits.size() + 31u) / 32u) {
+            return Status::invalid_argument("mistral5: invalid mask width", __FILE__, __LINE__);
+        }
+        for (std::size_t i = 0; i < logits.size(); ++i) {
+            if (!(mask[i / 32] & (1u << (i % 32)))) logits[i] = -std::numeric_limits<float>::infinity();
+        }
+    }
+    if (penalty != 0.0f) {
+        if (!(penalty >= scheduling::kMinPresencePenalty && penalty <= scheduling::kMaxPresencePenalty)) {
+            return Status::invalid_argument("mistral5: invalid presence penalty", __FILE__, __LINE__);
+        }
+        std::vector<std::uint32_t> seen((logits.size() + 31u) / 32u);
+        for (const auto ids : {generated, drafts}) {
+            for (const auto id : ids) {
+                const auto i = static_cast<std::size_t>(id);
+                if (i >= logits.size()) {
+                    return Status::invalid_argument("mistral5: invalid history token", __FILE__, __LINE__);
+                }
+                const auto bit = 1u << (i % 32);
+                if (!(seen[i / 32] & bit)) logits[i] -= penalty;
+                seen[i / 32] |= bit;
+            }
+        }
+    }
+    return Status::make_ok();
+}
+
 Result<std::int32_t> sample_logits_cpu(
     std::span<const float> logits,
     const runtime::SamplingConfig& sampling,
-    std::uint64_t sample_index) {
+    std::uint64_t sample_index, SamplingContext context) {
     if (logits.size() > 0x7fffffffu) {
         return Status::invalid_argument("mistral5: invalid vocabulary size", __FILE__, __LINE__);
+    }
+    std::vector<float> scratch;
+    if (!context.mask.empty() || sampling.presence_penalty != 0.0f) {
+        scratch.assign(logits.begin(), logits.end());
+        Status st = context.apply(scratch, sampling.presence_penalty);
+        if (!st.ok()) return st;
+        logits = scratch;
     }
     std::int32_t token = -1;
     Status st = runtime::sample_gumbel_coupled_host(
@@ -3095,6 +3132,7 @@ Status Executor::rollback_mtp_seq_len(std::uint32_t committed_mtp_len) {
 }
 
 bool Executor::gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) noexcept {
+    if (sampling.presence_penalty != 0.0f) return false;
     if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.0f) return false;
     if (sampling.temperature == 0.0f) return true;
     return sampling.top_k == 0u &&
@@ -3210,7 +3248,7 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
 Result<std::int32_t> Executor::prefill_speculative(
     std::span<const std::int32_t> prompt,
     const runtime::SamplingConfig& sampling,
-    std::uint64_t sample_index) {
+    std::uint64_t sample_index, SamplingContext context) {
     const Status valid = validate_tokens(prompt);
     if (!valid.ok()) return valid;
     const std::uint32_t max_rows = residency_->ranks[0].ws.max_batch_rows;
@@ -3218,7 +3256,7 @@ Result<std::int32_t> Executor::prefill_speculative(
         return Status::invalid_state("mistral5: reset before speculative prefill", __FILE__, __LINE__);
     }
     const bool sync_mtp = mtp_enabled();
-    const bool is_greedy = (sampling.temperature <= 0.0f);
+    const bool is_greedy = sampling.temperature <= 0.0f && sampling.presence_penalty == 0.0f && context.mask.empty();
     const std::uint32_t D = residency_->config.dim;
 
     std::size_t off = 0u;
@@ -3278,7 +3316,7 @@ Result<std::int32_t> Executor::prefill_speculative(
             return Status::make_ok();
         });
         if (!st.ok()) return st;
-    } else if (gpu_gumbel_row_eligible(sampling)) {
+    } else if (context.mask.empty() && gpu_gumbel_row_eligible(sampling)) {
         const std::array<runtime::SamplingConfig, 1u> sc{sampling};
         const std::array<std::uint64_t, 1u> si{sample_index};
         std::array<std::int32_t, 1u> out_t{0};
@@ -3297,6 +3335,8 @@ Result<std::int32_t> Executor::prefill_speculative(
             return hip_check(hipStreamSynchronize(rr.stream), "mistral5: prefill logits sync", __FILE__, __LINE__);
         });
         if (!st.ok()) return st;
+        st = context.apply(full_logits, sampling.presence_penalty);
+        if (!st.ok()) return st;
         Status sst = runtime::sample_gumbel_coupled_host(
             full_logits.data(), residency_->config.vocab_size, sampling, sample_index, first_tok);
         if (!sst.ok()) return sst;
@@ -3314,7 +3354,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     std::int32_t pending_token,
     std::uint32_t max_remaining_tokens,
     const runtime::SamplingConfig& sampling,
-    std::uint64_t base_sample_index) {
+    std::uint64_t base_sample_index, SamplingContext context) {
     if (shut_down_ || residency_ == nullptr) {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
     }
@@ -3330,7 +3370,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
         return Status::invalid_argument("mistral5: sequence at max_seq_len", __FILE__, __LINE__);
     }
 
-    const bool is_greedy = (sampling.temperature <= 0.0f);
+    const bool is_greedy = sampling.temperature <= 0.0f && sampling.presence_penalty == 0.0f && context.mask.empty();
     const std::uint32_t D = residency_->config.dim;
     const std::uint32_t vocab = residency_->config.vocab_size;
 
@@ -3349,6 +3389,8 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
                 : 0u,
             kMistral5MaxMtpDepth});
         planned_k = std::min(planned_k, max_fit);
+        if (verify_budget_) planned_k = std::min(planned_k, verify_budget_ - 1u);
+        if (!context.mask.empty()) planned_k = 0u;
     }
 
     // 2. Fallback to standard T=1 AR decode if K == 0.
@@ -3377,7 +3419,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
                 return Status::make_ok();
             });
             if (!st.ok()) return st;
-        } else if (gpu_gumbel_row_eligible(sampling)) {
+        } else if (context.mask.empty() && gpu_gumbel_row_eligible(sampling)) {
             const std::array<runtime::SamplingConfig, 1u> sc{sampling};
             const std::array<std::uint64_t, 1u> si{base_sample_index};
             std::array<std::int32_t, 1u> out_t{0};
@@ -3395,6 +3437,8 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
                 if (!s.ok()) return s;
                 return hip_check(hipStreamSynchronize(rr.stream), "mistral5: ar logits sync", __FILE__, __LINE__);
             });
+            if (!st.ok()) return st;
+            st = context.apply(full_logits, sampling.presence_penalty);
             if (!st.ok()) return st;
             st = runtime::sample_gumbel_coupled_host(
                 full_logits.data(), vocab, sampling, base_sample_index, next_tok);
@@ -3420,6 +3464,8 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
         pending_mtp_tokens_.back() = pending_token;
     }
 
+    std::vector<std::int32_t> drafts;
+    drafts.reserve(planned_k);
     auto sample_mtp_step = [&](std::uint32_t draft_idx, std::int32_t& out_tok, float& out_margin) -> Status {
         std::array<float, kMaxTpRanks> v0{}, v1{};
         std::array<std::int32_t, kMaxTpRanks> i0{}, i1{};
@@ -3455,7 +3501,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
             out_tok = gi0;
             return Status::make_ok();
         }
-        if (gpu_gumbel_row_eligible(sampling)) {
+        if (context.mask.empty() && gpu_gumbel_row_eligible(sampling)) {
             const std::array<runtime::SamplingConfig, 1u> sc{sampling};
             const std::array<std::uint64_t, 1u> si{
                 runtime::spec_step_sample_index(base_sample_index, draft_idx)};
@@ -3476,13 +3522,13 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
             return hip_check(hipStreamSynchronize(rr.stream), "mistral5: mtp logits sync", __FILE__, __LINE__);
         });
         if (!st.ok()) return st;
+        st = context.apply(mtp_logits, sampling.presence_penalty, drafts);
+        if (!st.ok()) return st;
         return runtime::sample_gumbel_coupled_host(
             mtp_logits.data(), vocab, sampling,
             runtime::spec_step_sample_index(base_sample_index, draft_idx), out_tok);
     };
 
-    std::vector<std::int32_t> drafts;
-    drafts.reserve(planned_k);
     bool early_stopped = false;
 
     // Depth 1 (with any ground-truth catch-up pairs from previous round).
@@ -3615,6 +3661,11 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
         });
         if (!st.ok()) return st;
 
+        for (std::uint32_t r = 0; r < verify_rows; ++r) {
+            st = context.apply(std::span(all_target_logits).subspan(std::size_t(r) * vocab, vocab),
+                               sampling.presence_penalty, std::span(drafts).first(r));
+            if (!st.ok()) return st;
+        }
         runtime::SpecVerifyResult vres{};
         st = runtime::verify_gumbel_coupled_chain_host(
             drafts.data(), num_drafts, all_target_logits.data(), vocab, vocab,
@@ -3940,7 +3991,7 @@ Result<std::int32_t> Executor::prefill_slot(
     const runtime::SamplingConfig& sampling,
     std::uint64_t sample_index,
     bool sync_mtp,
-    std::vector<float>* last_logits) {
+    std::vector<float>* last_logits, SamplingContext context) {
     if (shut_down_ || residency_ == nullptr) {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
     }
@@ -3985,7 +4036,8 @@ Result<std::int32_t> Executor::prefill_slot(
     st = sync_page_tables();
     if (!st.ok()) return st;
 
-    const bool is_greedy = !last_logits && sampling.temperature <= 0.0f;
+    const bool is_greedy = !last_logits && sampling.temperature <= 0.0f &&
+                           sampling.presence_penalty == 0.0f && context.mask.empty();
     const std::uint32_t max_rows = residency_->ranks[0].ws.max_batch_rows;
     const std::uint32_t D = residency_->config.dim;
 
@@ -4070,7 +4122,7 @@ Result<std::int32_t> Executor::prefill_slot(
             return Status::make_ok();
         });
         if (!st.ok()) return st;
-    } else if (!last_logits && gpu_gumbel_row_eligible(sampling)) {
+    } else if (!last_logits && context.mask.empty() && gpu_gumbel_row_eligible(sampling)) {
         const std::array<runtime::SamplingConfig, 1u> sc{sampling};
         const std::array<std::uint64_t, 1u> si{sample_index};
         std::array<std::int32_t, 1u> out_t{0};
@@ -4093,6 +4145,8 @@ Result<std::int32_t> Executor::prefill_slot(
             *last_logits = std::move(full_logits);
             return 0;
         }
+        st = context.apply(full_logits, sampling.presence_penalty);
+        if (!st.ok()) return st;
         st = runtime::sample_gumbel_coupled_host(
             full_logits.data(), residency_->config.vocab_size, sampling, sample_index, first_tok);
         if (!st.ok()) return st;
@@ -4140,7 +4194,8 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
         }
         Status st = slot_pool_.ensure_pages(in.slot_id, slot.seq_len + 1u);
         if (!st.ok()) return st;
-        if (in.sampling.temperature > 0.0f) all_greedy = false;
+        if (in.sampling.temperature > 0.0f || in.sampling.presence_penalty != 0.0f ||
+            !in.context.mask.empty()) all_greedy = false;
         desc.token_ids[l] = in.pending_token;
         desc.row_slot[l] = in.slot_id;
         desc.row_pos[l] = slot.seq_len;
@@ -4189,7 +4244,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
         }
     } else if (B <= kMistral5GpuGumbelMaxRows &&
                std::all_of(lanes.begin(), lanes.end(), [](const auto& lane) {
-                   return gpu_gumbel_row_eligible(lane.sampling);
+                   return lane.context.mask.empty() && gpu_gumbel_row_eligible(lane.sampling);
                })) {
         std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
         std::array<std::uint64_t, kMistral5GpuGumbelMaxRows> si{};
@@ -4227,7 +4282,9 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
         if (!st.ok()) return st;
 
         for (std::uint32_t l = 0u; l < B; ++l) {
-            const float* row_ptr = all_logits.data() + static_cast<std::size_t>(l) * vocab;
+            float* row_ptr = all_logits.data() + static_cast<std::size_t>(l) * vocab;
+            st = lanes[l].context.apply({row_ptr, vocab}, lanes[l].sampling.presence_penalty);
+            if (!st.ok()) return st;
             std::int32_t tok = -1;
             st = runtime::sample_gumbel_coupled_host(
                 row_ptr, vocab, lanes[l].sampling, lanes[l].sample_index, tok);
@@ -4280,7 +4337,8 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         if (slot_pool_.slot(in.slot_id).seq_len >= max_seq) {
             return Status::invalid_argument("mistral5: slot at max_seq_len", __FILE__, __LINE__);
         }
-        if (in.sampling.temperature > 0.0f) all_greedy = false;
+        if (in.sampling.temperature > 0.0f || in.sampling.presence_penalty != 0.0f ||
+            !in.context.mask.empty()) all_greedy = false;
     }
 
     const std::uint32_t max_verify_rows = all_greedy
@@ -4298,7 +4356,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
     for (std::uint32_t l = 0u; l < B; ++l) {
         SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
         std::uint32_t pk = 0u;
-        if (slot.mtp_synced && lanes[l].max_remaining_tokens > 1u && slot.seq_len + 1u < max_seq) {
+        if (slot.mtp_synced && lanes[l].context.mask.empty() && lanes[l].max_remaining_tokens > 1u && slot.seq_len + 1u < max_seq) {
             if (B == 1u && dyn_k_policy_.enabled) {
                 const std::array<runtime::SpecSessionBudgetState, 1u> sess_arr{slot.budget_state};
                 pk = plan_mistral5_dyn_k(sess_arr, dyn_k_policy_).per_session_k[0];
@@ -4314,12 +4372,33 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             pk = std::min(pk, max_fit);
         }
         lane_k[l] = pk;
-        if (pk > max_lane_k) max_lane_k = pk;
-        Status st = slot_pool_.ensure_pages(lanes[l].slot_id, slot.seq_len + pk + 1u);
+    }
+    std::array<bool, kMistral5MaxConcurrentRequests> catch_up{};
+    if (verify_budget_) {
+        std::array<runtime::SpecBudgetSession, kMistral5MaxConcurrentRequests> sessions{};
+        for (std::uint32_t l = 0; l < B; ++l) {
+            const auto& state = slot_pool_.slot(lanes[l].slot_id).budget_state;
+            sessions[l] = {lane_k[l], 1u, state.acc_ema, state.spec_rounds != 0u,
+                           state.was_active, state.active_streak, state.idle_streak,
+                           lane_k[l] != 0u, lanes[l].slot_id};
+        }
+        runtime::SpecBudgetConfig policy{};
+        policy.verify_row_budget = std::min(verify_budget_, max_verify_rows);
+        policy.policy = budget_policy_;
+        runtime::allocate_spec_draft_budget(std::span(sessions).first(B), policy, std::span(lane_k).first(B));
+        for (std::uint32_t l = 0; l < B; ++l) {
+            catch_up[l] = verify_budget_ > 1 && sessions[l].eligible && !lane_k[l];
+        }
+    }
+    for (std::uint32_t l = 0; l < B; ++l) {
+        const auto& slot = slot_pool_.slot(lanes[l].slot_id);
+        max_lane_k = std::max(max_lane_k, lane_k[l]);
+        Status st = slot_pool_.ensure_pages(lanes[l].slot_id, slot.seq_len + lane_k[l] + 1u);
         if (!st.ok()) return st;
     }
 
-    if (max_lane_k == 0u && all_greedy) {
+    if (max_lane_k == 0u && (all_greedy || verify_budget_) &&
+        std::none_of(catch_up.begin(), catch_up.end(), [](bool v) { return v; })) {
         auto ar_res = batched_ar_decode_step(lanes);
         if (!ar_res.ok()) return ar_res.status();
         for (std::uint32_t l = 0u; l < B; ++l) {
@@ -4329,6 +4408,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         return ar_res;
     }
 
+    std::array<std::vector<std::int32_t>, kMistral5MaxConcurrentRequests> lane_drafts{};
     auto sample_mtp_lanes = [&](
         const std::vector<std::uint32_t>& active_lanes,
         std::uint32_t depth,
@@ -4448,22 +4528,17 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         if (!st.ok()) return st;
         for (std::uint32_t idx = 0u; idx < M; ++idx) {
             const std::uint32_t l = active_lanes[idx];
-            const float* row_ptr = mtp_logits.data() + static_cast<std::size_t>(idx) * vocab;
-            if (lanes[l].sampling.temperature <= 0.0f) {
-                out_toks[idx] = static_cast<std::int32_t>(
-                    std::distance(row_ptr, std::max_element(row_ptr, row_ptr + vocab)));
-            } else {
-                Status sst = runtime::sample_gumbel_coupled_host(
-                    row_ptr, vocab, lanes[l].sampling,
-                    runtime::spec_step_sample_index(lanes[l].sample_index, depth),
-                    out_toks[idx]);
-                if (!sst.ok()) return sst;
-            }
+            float* row_ptr = mtp_logits.data() + static_cast<std::size_t>(idx) * vocab;
+            Status sst = lanes[l].context.apply({row_ptr, vocab}, lanes[l].sampling.presence_penalty, lane_drafts[l]);
+            if (!sst.ok()) return sst;
+            sst = runtime::sample_gumbel_coupled_host(
+                row_ptr, vocab, lanes[l].sampling,
+                runtime::spec_step_sample_index(lanes[l].sample_index, depth), out_toks[idx]);
+            if (!sst.ok()) return sst;
         }
         return Status::make_ok();
     };
 
-    std::array<std::vector<std::int32_t>, kMistral5MaxConcurrentRequests> lane_drafts{};
     std::array<std::uint32_t, kMistral5MaxConcurrentRequests> committed_mtp_len{};
     std::array<bool, kMistral5MaxConcurrentRequests> lane_early_stopped{};
     std::vector<std::uint32_t> prev_active_lanes;
@@ -4475,7 +4550,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
     for (std::uint32_t l = 0u; l < B; ++l) {
         SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
         committed_mtp_len[l] = slot.mtp_seq_len;
-        if (lane_k[l] == 0u) continue;
+        if (lane_k[l] == 0u && !catch_up[l]) continue;
         if (slot.pending_mtp_tokens.empty()) {
             slot.pending_mtp_tokens.push_back(lanes[l].pending_token);
         } else {
@@ -4531,7 +4606,8 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
     if (d1_lanes > 0u) st = sample_mtp_lanes(prev_active_lanes, 0u, use_top2_margin, step_toks, step_margins);
     if (!st.ok()) return st;
     for (std::size_t idx = 0u; idx < prev_active_lanes.size(); ++idx) {
-        lane_drafts[prev_active_lanes[idx]].push_back(step_toks[idx]);
+        const auto l = prev_active_lanes[idx];
+        if (lane_k[l]) lane_drafts[l].push_back(step_toks[idx]);
     }
 
     Mistral5BatchDescriptor prev_mtp_desc = d1_desc;
@@ -4689,7 +4765,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         emit_verified(target_toks);
     } else if (v_row <= kMistral5GpuGumbelMaxRows && [&]() {
         for (std::uint32_t l = 0u; l < B; ++l) {
-            if (!gpu_gumbel_row_eligible(lanes[l].sampling)) return false;
+            if (!lanes[l].context.mask.empty() || !gpu_gumbel_row_eligible(lanes[l].sampling)) return false;
         }
         return true;
     }()) {
@@ -4738,34 +4814,19 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             out.planned_k = lane_k[l];
             out.drafted = n_d;
             out.early_stopped = lane_early_stopped[l];
-            if (lanes[l].sampling.temperature <= 0.0f) {
-                std::uint32_t acc = 0u;
-                std::int32_t bonus = 0;
-                for (std::uint32_t i = 0u; i <= n_d; ++i) {
-                    const float* rp = all_target_logits.data() + static_cast<std::size_t>(r0 + i) * vocab;
-                    const std::int32_t tid = static_cast<std::int32_t>(
-                        std::distance(rp, std::max_element(rp, rp + vocab)));
-                    if (i < n_d && lane_drafts[l][i] == tid) {
-                        ++acc;
-                    } else {
-                        bonus = tid;
-                        break;
-                    }
-                }
-                out.accepted = acc;
-                out.emitted_tokens.reserve(acc + 1u);
-                for (std::uint32_t i = 0u; i < acc; ++i) out.emitted_tokens.push_back(lane_drafts[l][i]);
-                out.emitted_tokens.push_back(bonus);
-            } else {
-                runtime::SpecVerifyResult vres{};
-                st = runtime::verify_gumbel_coupled_chain_host(
-                    lane_drafts[l].data(), n_d,
-                    all_target_logits.data() + static_cast<std::size_t>(r0) * vocab,
-                    vocab, vocab, lanes[l].sampling, lanes[l].sample_index, true, vres);
+            float* rows = all_target_logits.data() + static_cast<std::size_t>(r0) * vocab;
+            for (std::uint32_t i = 0; i <= n_d; ++i) {
+                st = lanes[l].context.apply({rows + std::size_t(i) * vocab, vocab},
+                    lanes[l].sampling.presence_penalty, std::span(lane_drafts[l]).first(i));
                 if (!st.ok()) return st;
-                out.accepted = vres.num_accepted_drafts;
-                out.emitted_tokens = std::move(vres.emitted_tokens);
             }
+            runtime::SpecVerifyResult vres{};
+            st = runtime::verify_gumbel_coupled_chain_host(
+                lane_drafts[l].data(), n_d, rows, vocab, vocab, lanes[l].sampling,
+                lanes[l].sample_index, true, vres);
+            if (!st.ok()) return st;
+            out.accepted = vres.num_accepted_drafts;
+            out.emitted_tokens = std::move(vres.emitted_tokens);
         }
     }
 
@@ -4840,7 +4901,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         slot.seq_len += emitted_n;
         slot.mtp_seq_len = committed_mtp_len[l];
         slot.pending_mtp_tokens = outputs[l].emitted_tokens;
-        slot.mtp_synced = (lane_k[l] > 0u);
+        slot.mtp_synced = lane_k[l] > 0u || catch_up[l];
         slot.budget_state.observe_round(outputs[l].accepted, outputs[l].drafted);
         mtp_stats_.record_round(
             outputs[l].planned_k, outputs[l].drafted, outputs[l].accepted,

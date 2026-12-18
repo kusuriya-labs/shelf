@@ -48,12 +48,21 @@ struct SpeculativeRoundResult {
     bool early_stopped = false;
 };
 
+struct SamplingContext {
+    std::span<const std::int32_t> generated{};
+    std::span<const std::uint32_t> mask{};
+
+    Status apply(std::span<float> logits, float penalty,
+                 std::span<const std::int32_t> drafts = {}) const;
+};
+
 struct BatchDecodeLaneInput {
     std::uint32_t slot_id = 0u;
     std::int32_t pending_token = 0;
     std::uint32_t max_remaining_tokens = 1u;
     runtime::SamplingConfig sampling{};
     std::uint64_t sample_index = 0u;
+    SamplingContext context{};
 };
 
 struct BatchDecodeLaneOutput {
@@ -80,6 +89,10 @@ public:
 
     // Stage 4: Native MTP speculative prefill & verify round (greedy + exact Gumbel-Max coupling).
     void configure_mtp(std::int32_t requested_drafts, DynKMode dyn_k_mode) noexcept;
+    void set_verify_budget(std::uint32_t rows, runtime::SpecBudgetPolicy policy) noexcept {
+        verify_budget_ = rows;
+        budget_policy_ = policy;
+    }
     bool mtp_enabled() const noexcept;
     std::uint32_t max_mtp_drafts() const noexcept { return resolved_mtp_drafts_; }
     bool dyn_k_configured() const noexcept { return dyn_k_policy_.enabled; }
@@ -90,13 +103,13 @@ public:
     Result<std::int32_t> prefill_speculative(
         std::span<const std::int32_t> prompt,
         const runtime::SamplingConfig& sampling,
-        std::uint64_t sample_index);
+        std::uint64_t sample_index, SamplingContext context = {});
 
     Result<SpeculativeRoundResult> speculative_decode_round(
         std::int32_t pending_token,
         std::uint32_t max_remaining_tokens,
         const runtime::SamplingConfig& sampling,
-        std::uint64_t base_sample_index);
+        std::uint64_t base_sample_index, SamplingContext context = {});
 
     std::uint32_t max_concurrent_requests() const noexcept;
     void configure_prefix_cache(RadixConfig config) { slot_pool_.configure_prefix_cache(config); }
@@ -110,7 +123,7 @@ public:
         const runtime::SamplingConfig& sampling,
         std::uint64_t sample_index,
         bool sync_mtp,
-        std::vector<float>* last_logits = nullptr);
+        std::vector<float>* last_logits = nullptr, SamplingContext context = {});
     Result<std::vector<BatchDecodeLaneOutput>> batched_ar_decode_step(
         std::span<const BatchDecodeLaneInput> lanes);
     Result<std::vector<BatchDecodeLaneOutput>> batched_speculative_decode_round(
@@ -208,6 +221,8 @@ private:
     SlotPagePool slot_pool_{};
     std::uint32_t resolved_mtp_drafts_ = 0u;
     DynKPolicyConfig dyn_k_policy_{};
+    std::uint32_t verify_budget_ = 0u;
+    runtime::SpecBudgetPolicy budget_policy_ = runtime::SpecBudgetPolicy::Auto;
     runtime::SpecSessionBudgetState budget_state_{};
     MtpStats mtp_stats_{};
     std::vector<std::int32_t> pending_mtp_tokens_;
@@ -222,7 +237,7 @@ private:
 Result<std::int32_t> sample_logits_cpu(
     std::span<const float> logits,
     const runtime::SamplingConfig& sampling,
-    std::uint64_t sample_index);
+    std::uint64_t sample_index, SamplingContext context = {});
 
 Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     const std::string& model_dir,

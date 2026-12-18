@@ -1516,6 +1516,39 @@ int main(int argc, char** argv) {
         sc.seed = 42u;
         auto greedy = sample_logits_cpu(logits, sc, 0u);
         ctx.check(greedy.ok() && greedy.value() == 1, "greedy sampling picks argmax");
+        const std::array<std::int32_t, 2> generated{1, 1};
+        const std::array<std::int32_t, 2> draft{1, 2};
+        SamplingContext history{generated};
+        auto row = logits;
+        ctx.check(history.apply(row, 1.0f, draft).ok() && row[1] == 4.0f && row[2] == logits[2] - 1.0f,
+                  "presence is counted once across committed and tentative tokens");
+        row = logits;
+        ctx.check(history.apply(row, -1.0f).ok() && row[1] == 6.0f && row[2] == logits[2],
+                  "discarded draft does not enter subsequent presence history");
+        sc.presence_penalty = 1.0f;
+        const auto adjusted = sample_logits_cpu(logits, sc, 1, history);
+        ctx.check(adjusted.ok() && adjusted.value() == 2, "presence changes greedy argmax");
+        const std::array<std::uint32_t, 1> mask{1u << 3};
+        const std::array<std::uint32_t, 1> empty{};
+        const auto constrained = sample_logits_cpu(logits, sc, 1, {generated, mask});
+        ctx.check(constrained.ok() && constrained.value() == 3 &&
+                  !sample_logits_cpu(logits, sc, 1, {generated, empty}).ok(), "grammar restricts greedy sampling");
+        sc.temperature = 0.75f;
+        sc.top_p = 0.9f;
+        sc.top_k = 2;
+        auto ref = logits;
+        ref[1] -= 1.0f;
+        for (std::uint64_t i = 0; i < 32; ++i) {
+            const auto actual = sample_logits_cpu(logits, sc, i, history);
+            std::int32_t expected = -1;
+            auto base = sc;
+            base.presence_penalty = 0.0f;
+            ctx.check(shelf::runtime::sample_gumbel_coupled_host(
+                          ref.data(), ref.size(), base, i, expected).ok() && actual.ok() && actual.value() == expected,
+                      "presence precedes filtering and Gumbel coupling");
+        }
+        sc = {};
+        sc.seed = 42u;
         const float inf = std::numeric_limits<float>::infinity();
         for (float bad : {inf, -inf, std::numeric_limits<float>::quiet_NaN()}) {
             const std::array<float, 2> invalid{bad, -inf};
