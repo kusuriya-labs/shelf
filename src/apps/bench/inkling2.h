@@ -24,6 +24,7 @@ struct InklingOptions {
     std::size_t offset = 0;
     std::size_t score_start = 0;
     bool greedy = false;
+    bool rotg4_kv = false;
     std::string dump;
     std::string compare;
 };

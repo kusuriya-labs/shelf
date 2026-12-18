@@ -336,7 +336,7 @@ Result<ModelWeights> ModelWeights::load(const std::string& dir, gpu::GpuArena& a
 }
 
 Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, gpu::GpuArena& arena,
-                                 std::size_t max_tokens, hipStream_t stream) {
+                                 std::size_t max_tokens, hipStream_t stream, KvCacheDtype kv_dtype) {
     if (!weights || weights->device_ != arena.device() || !max_tokens || max_tokens > weights->config_.max_length)
         return invalid("inkling2: invalid state device or context length");
     auto device = gpu::ScopedDevice::create(arena.device());
@@ -347,6 +347,13 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     out.stream_ = stream;
     out.limit_ = max_tokens;
     out.fast_experts_ = true;
+    out.kv_dtype_ = kv_dtype;
+    if (const char* kv_env = std::getenv("SHELF_INKLING2_KV_DTYPE")) {
+        const std::string_view v(kv_env);
+        if (v == "bf16") out.kv_dtype_ = KvCacheDtype::Bf16;
+        else if (v == "rotg4" || v == "rotg4:k4v4") out.kv_dtype_ = KvCacheDtype::RotG4;
+        else return invalid("inkling2: invalid SHELF_INKLING2_KV_DTYPE");
+    }
     const auto& c = out.weights_->config_;
     out.decode_ = decode_ops::supports(c);
     if (out.decode_) {
@@ -417,14 +424,37 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
         if (out.trace_) take(w.feat, b * 4 * d);
         take(w.logits, std::min<std::size_t>(b, logits_tile) * (c.exl3 ? out.weights_->lm_head_.rows : c.unpadded_vocab));
         out.kv_bytes_ = 0;
+        auto take64 = [&]<class T>(T*& dst, std::size_t count) {
+            offset = (offset + 63) & ~std::size_t{63};
+            dst = memory ? reinterpret_cast<T*>(memory + offset) : nullptr;
+            offset += count * sizeof(T);
+        };
         for (const Visit& visit : out.plan_) {
             auto& state = out.state_[visit.cache_slot];
             const auto h = visit.sliding ? c.swa : c.full;
             const auto width = h.kv * h.dim;
             state.capacity = visit.sliding ? std::min(max_tokens, c.window + gpu_ops::history_ring) : max_tokens;
             state.window = visit.sliding ? static_cast<int>(std::min(max_tokens, c.window)) : 0;
-            out.kv_bytes_ += 2 * width * state.capacity * sizeof(bf16_t);
-            take(state.key, width * state.capacity); take(state.value, width * state.capacity);
+            const bool use_rot = (!visit.sliding && out.kv_dtype_ == KvCacheDtype::RotG4 && h.dim == 128);
+            if (use_rot) {
+                state.key = nullptr;
+                state.value = nullptr;
+                const std::size_t slots = static_cast<std::size_t>(state.capacity) * h.kv;
+                const std::size_t code_u16 = slots * 32u;
+                const std::size_t scale_u16 = slots * 4u;
+                out.kv_bytes_ += 2u * (code_u16 + scale_u16) * sizeof(std::uint16_t);
+                take64(state.k_rot_codes, code_u16);
+                take64(state.k_rot_scales, scale_u16);
+                take64(state.v_rot_codes, code_u16);
+                take64(state.v_rot_scales, scale_u16);
+            } else {
+                state.k_rot_codes = nullptr;
+                state.k_rot_scales = nullptr;
+                state.v_rot_codes = nullptr;
+                state.v_rot_scales = nullptr;
+                out.kv_bytes_ += 2 * width * state.capacity * sizeof(bf16_t);
+                take(state.key, width * state.capacity); take(state.value, width * state.capacity);
+            }
             take(state.k_conv, gpu_ops::history_ring * width); take(state.v_conv, gpu_ops::history_ring * width);
             take(state.attn_conv, gpu_ops::history_ring * d); take(state.mlp_conv, gpu_ops::history_ring * d);
         }
@@ -516,7 +546,9 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
             };
             const auto& st = out.state_[i];
             mcu_states[i] = Inkling2McuStateDesc{
-                st.key, st.value, st.k_conv, st.v_conv, st.attn_conv, st.mlp_conv,
+                st.key, st.value,
+                st.k_rot_codes, st.k_rot_scales, st.v_rot_codes, st.v_rot_scales,
+                st.k_conv, st.v_conv, st.attn_conv, st.mlp_conv,
                 st.capacity, st.window,
             };
         }
@@ -653,9 +685,10 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
             project(xv, l.v_taps, w.v_taps, h.kv * c.kernel, d);
         }
         if (launch != hipSuccess) return hip_status(launch, "inkling2 attention projection");
-        const auto offset = b == 1 ? static_cast<std::size_t>(pos % state.capacity) * kvwidth : 0;
-        auto* keys = b == 1 ? state.key : w.chunk_keys;
-        auto* values = b == 1 ? state.value : w.chunk_values;
+        const bool rot_kv = state.k_rot_codes != nullptr;
+        const auto offset = (!rot_kv && b == 1) ? static_cast<std::size_t>(pos % state.capacity) * kvwidth : 0;
+        auto* keys = (!rot_kv && b == 1) ? state.key : w.chunk_keys;
+        auto* values = (!rot_kv && b == 1) ? state.value : w.chunk_values;
         conv(w.k, {l.k_conv, v.sliding ? nullptr : w.k_taps, state.k_conv, kvwidth,
                    static_cast<int>(c.kernel), static_cast<int>(h.dim)}, pos, nullptr, nullptr, w.kv_conv, s, b);
         cache(w.kv_conv, keys, h.kv, h.dim, offset, c.qk_clip, c.norm_eps, s, b);
@@ -666,11 +699,19 @@ Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output out
         clip(w.q, l.q_scale, h.query, h.dim, c.qk_clip, pos, alpha, c.log_scaling_floor, s, b);
         clip(w.r, l.r_scale, h.query, c.d_rel, c.rel_clip, pos, alpha, c.log_scaling_floor, s, b);
         attend({w.q, w.r, w.gate, w.sink, l.relative, state.key, state.value,
-                b == 1 ? nullptr : keys, b == 1 ? nullptr : values, static_cast<int>(h.query),
+                (!rot_kv && b == 1) ? nullptr : keys, (!rot_kv && b == 1) ? nullptr : values, static_cast<int>(h.query),
                 static_cast<int>(h.kv), static_cast<int>(h.dim), static_cast<int>(c.d_rel),
                 static_cast<int>(v.sliding ? c.window : c.extent), state.capacity,
-                state.window, pos}, w.attended, w.attention_partial, s, b);
-        if (b > 1) commit_cache(keys, values, state.key, state.value, kvwidth, pos, state.capacity, s, b);
+                state.window, pos,
+                state.k_rot_codes, state.k_rot_scales, state.v_rot_codes, state.v_rot_scales},
+               w.attended, w.attention_partial, s, b);
+        if (rot_kv) {
+            commit_cache_rotg4(keys, values, state.k_rot_codes, state.k_rot_scales,
+                               state.v_rot_codes, state.v_rot_scales,
+                               static_cast<int>(h.kv), pos, state.capacity, s, b);
+        } else if (b > 1) {
+            commit_cache(keys, values, state.key, state.value, kvwidth, pos, state.capacity, s, b);
+        }
         if (c.exl3) {
             auto st = exl(w.attended, l.projections[3], w.attn_out);
             if (!st.ok()) return st;
@@ -953,10 +994,12 @@ Status Executor::record(hipStream_t s) {
         dec::prepare({w.k, w.v, v.sliding ? nullptr : w.k_taps, v.sliding ? nullptr : w.v_taps, w.q, w.r,
                       l.k_conv, l.v_conv, l.q_scale, l.r_scale, state.k_conv, state.v_conv, state.key,
                       state.value, position, state.capacity, static_cast<int>(c.kernel), c.qk_clip, c.rel_clip, c.norm_eps, alpha,
-                      static_cast<float>(c.log_scaling_floor)}, s);
+                      static_cast<float>(c.log_scaling_floor),
+                      state.k_rot_codes, state.k_rot_scales, state.v_rot_codes, state.v_rot_scales}, s);
         dec::attend({w.q, w.r, w.gate, w.sink, l.relative, state.key, state.value, w.attention_partial,
                      w.attended, position, state.capacity, state.window,
-                     static_cast<int>(v.sliding ? c.window : c.extent), dec::head_dim}, s);
+                     static_cast<int>(v.sliding ? c.window : c.extent), dec::head_dim,
+                     state.k_rot_codes, state.k_rot_scales, state.v_rot_codes, state.v_rot_scales}, s);
         float* const attn_conv = v.starts_block ? row(++block) : w.conv_out;
         if (c.exl3) {
             exl3_decode::Tasks o;

@@ -102,6 +102,10 @@ struct Inkling2McuLayerDesc {
 struct Inkling2McuStateDesc {
     bf16_t* key;
     bf16_t* value;
+    uint16_t* k_rot_codes;
+    uint16_t* k_rot_scales;
+    uint16_t* v_rot_codes;
+    uint16_t* v_rot_scales;
     bf16_t* k_conv;
     bf16_t* v_conv;
     bf16_t* attn_conv;

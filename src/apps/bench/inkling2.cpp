@@ -168,17 +168,20 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
     const double load_sec = std::chrono::duration<double>(Clock::now() - load_begin).count();
     const auto weights = arena.used();
     const auto limit = tokens.size() - (opts.kind == InklingBench::Quality);
-    auto exec = inkling2::Executor::create(model, arena, limit, nullptr);
+    auto exec = inkling2::Executor::create(
+        model, arena, limit, nullptr,
+        opts.rotg4_kv ? inkling2::Executor::KvCacheDtype::RotG4 : inkling2::Executor::KvCacheDtype::Bf16);
     if (!exec.ok()) return exec.status();
     std::size_t free_after, total;
     auto status = hip_status(hipMemGetInfo(&free_after, &total), "inkling2: measure VRAM");
     if (!status.ok()) return status;
     const auto kv = exec.value().kv_bytes();
-    std::printf("INKLING_EXPERTS=%s\nINKLING_MCU=%d\nINKLING_MCU_GRID=%u\nINKLING_MCU_SHARED_WGP=%d\n"
+    std::printf("INKLING_EXPERTS=%s\nINKLING_KV_DTYPE=%s\nINKLING_MCU=%d\nINKLING_MCU_GRID=%u\nINKLING_MCU_SHARED_WGP=%d\n"
                 "INKLING_LOAD_SECONDS=%.9f\nINKLING_CONTEXT=%zu\n"
                 "INKLING_WEIGHTS_BYTES=%zu\nINKLING_KV_BYTES=%zu\nINKLING_OTHER_STATE_BYTES=%zu\n"
                 "INKLING_ARENA_COMMITTED_BYTES=%zu\nINKLING_VRAM_DELTA_BYTES=%zu\n",
                 cfg.exl3 ? "exl3_mul24" : exec.value().fast_experts() ? "fast" : "reference",
+                exec.value().kv_dtype() == inkling2::Executor::KvCacheDtype::RotG4 ? "rotg4:k4v4" : "bf16",
                 exec.value().mcu_decode() ? 1 : 0,
                 exec.value().mcu_active_grid(),
                 exec.value().mcu_shared_wgp() ? 1 : 0,

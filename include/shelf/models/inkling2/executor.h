@@ -61,12 +61,14 @@ struct DecodeGraph {
 class Executor {
 public:
     enum class Output { All, Last };
+    enum class KvCacheDtype { Bf16, RotG4 };
 
     Executor(Executor&&) noexcept = default;
     Executor& operator=(Executor&&) noexcept = default;
 
     static Result<Executor> create(std::shared_ptr<const ModelWeights> weights, gpu::GpuArena& arena,
-                                   std::size_t max_tokens, hipStream_t stream);
+                                   std::size_t max_tokens, hipStream_t stream,
+                                   KvCacheDtype kv_dtype = KvCacheDtype::Bf16);
     Result<std::vector<float>> forward(std::span<const std::uint32_t> tokens,
                                        Output output = Output::All);
     Result<std::vector<std::uint32_t>> decode_greedy_burst(
@@ -91,6 +93,7 @@ public:
         if (host_trace_) features_.resize(position * 4 * config().hidden);
     }
     std::size_t kv_bytes() const noexcept { return kv_bytes_; }
+    KvCacheDtype kv_dtype() const noexcept { return kv_dtype_; }
     bool fast_experts() const noexcept { return fast_experts_; }
     const Config& config() const noexcept { return weights_->config(); }
     bool decode_graph() const noexcept { return graph_ != nullptr; }
@@ -109,6 +112,7 @@ private:
 
     struct State {
         bf16_t *key, *value, *k_conv, *v_conv, *attn_conv, *mlp_conv;
+        std::uint16_t *k_rot_codes, *k_rot_scales, *v_rot_codes, *v_rot_scales;
         int capacity, window;
     };
 
@@ -146,6 +150,7 @@ private:
     std::array<Visit, 48> plan_{};
     std::size_t limit_ = 0, position_ = 0;
     std::size_t kv_bytes_ = 0;
+    KvCacheDtype kv_dtype_ = KvCacheDtype::Bf16;
     int batch_ = 1, exl_experts_mode_ = 2, grouped_min_ = 16;
     std::array<int, 4> exl_splits_{3, 4, 2, 3};
     std::size_t exl_accum_ = 0, exl_xrot_bytes_ = 0, exl_acc_bytes_ = 0;

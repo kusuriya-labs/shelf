@@ -57,6 +57,8 @@ struct Attention {
     const bf16_t *keys, *values;
     const bf16_t *chunk_keys, *chunk_values;
     int q_heads, kv_heads, dim, d_rel, extent, capacity, window, position;
+    const std::uint16_t *k_rot_codes = nullptr, *k_rot_scales = nullptr;
+    const std::uint16_t *v_rot_codes = nullptr, *v_rot_scales = nullptr;
 };
 
 // Short-convolution history slots per channel. More than the taps, so that a verify pass of up to
@@ -93,6 +95,10 @@ void cache(const float* x, bf16_t* dst, int heads, int dim, std::size_t offset, 
            hipStream_t stream, int batch);
 void commit_cache(const bf16_t* keys, const bf16_t* values, bf16_t* key_ring, bf16_t* value_ring,
                   int width, int position, int capacity, hipStream_t stream, int batch);
+void commit_cache_rotg4(const bf16_t* keys, const bf16_t* values,
+                        std::uint16_t* k_codes, std::uint16_t* k_scales,
+                        std::uint16_t* v_codes, std::uint16_t* v_scales,
+                        int kv_heads, int position, int capacity, hipStream_t stream, int batch);
 void attend(Attention attention, bf16_t* out, float* partial, hipStream_t stream, int batch);
 void route(const float* logits, const float* bias, int* ids, float* weights,
             int experts, int top_k, float scale, hipStream_t stream, int batch = 1);

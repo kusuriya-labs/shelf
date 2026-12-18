@@ -1,4 +1,5 @@
 #include <shelf/models/inkling2/gpu_ops.h>
+#include <shelf/models/inkling2/rotg4_128.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/fused/exl3/grouped.h>
@@ -305,6 +306,25 @@ __global__ void inkling2_commit_cache(const bf16_t* keys, const bf16_t* values, 
     value_ring[dst] = values[t * width + i];
 }
 
+__global__ __launch_bounds__(64) void inkling2_commit_cache_rotg4(
+    const bf16_t* keys, const bf16_t* values,
+    std::uint16_t* k_codes, std::uint16_t* k_scales,
+    std::uint16_t* v_codes, std::uint16_t* v_scales,
+    int kv_heads, int pos, int capacity, int first) {
+    const int kv = blockIdx.x;
+    const int t = first + blockIdx.y;
+    const uint32_t wave = static_cast<uint32_t>(threadIdx.x >> 5);
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x & 31);
+    const std::size_t src_off = (static_cast<std::size_t>(t) * kv_heads + kv) * 128u + lane * 4u;
+    const std::size_t slot = static_cast<std::size_t>(kv) * capacity + static_cast<std::size_t>((pos + t) % capacity);
+    const bf16_t* src = (wave == 0u ? keys : values) + src_off;
+    float x[4] = {value(src[0]), value(src[1]), value(src[2]), value(src[3])};
+    rotg4_128::encode_warp(
+        x, lane, wave == 0u ? rotg4_128::kSaltKQ : rotg4_128::kSaltVO,
+        (wave == 0u ? k_codes : v_codes) + slot * rotg4_128::kCodeU16PerHead,
+        (wave == 0u ? k_scales : v_scales) + slot * rotg4_128::kScaleU16PerHead);
+}
+
 __host__ __device__ int split_count(int length) {
     return (length + 63) / 64 < attention_splits ? (length + 63) / 64 : attention_splits;
 }
@@ -390,6 +410,116 @@ __global__ void inkling2_attention(Attention a, float* partial, bf16_t* out) {
         if (!i) {
             partial[a.dim] = maximum;
             partial[a.dim + 1] = denom;
+        }
+    }
+}
+
+template <bool direct>
+__global__ void inkling2_attention_rotg4(Attention a, float* partial, bf16_t* out) {
+    constexpr int tile = 16;
+    __shared__ float weights[tile], previous, g4_lut[16], v_buf[4][128];
+    const int head = blockIdx.x, row = blockIdx.y, split = blockIdx.z;
+    const int i = threadIdx.x, lane = i & 31, wave = i >> 5;
+    rotg4_128::fill_g4_lut(g4_lut, static_cast<uint32_t>(i));
+    __syncthreads();
+    const int pos = a.position + row;
+    const int length = a.window ? min(pos + 1, a.window) : pos + 1;
+    const int splits = direct ? 1 : split_count(length);
+    if (split >= splits) return;
+    const int begin = pos + 1 - length + length * split / splits;
+    const int end = pos + 1 - length + length * (split + 1) / splits;
+    const int kv = head / (a.q_heads / a.kv_heads);
+    const int query = row * a.q_heads + head;
+    const auto* q = a.q + query * 128;
+    const auto* r = a.r + query * a.d_rel;
+    float q_raw[4] = {q[lane * 4 + 0], q[lane * 4 + 1], q[lane * 4 + 2], q[lane * 4 + 3]};
+    float q_rot[4] = {q_raw[0], q_raw[1], q_raw[2], q_raw[3]};
+    rotg4_128::rotate_forward_warp(q_rot, static_cast<uint32_t>(lane), rotg4_128::kSaltKQ);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    float maximum = split == 0 ? a.sink[query] : -INFINITY;
+    float denom = split == 0 ? 1.f : 0.f;
+    const float scale = rsqrtf(128.f);
+    const uint32_t g = static_cast<uint32_t>(lane >> 3);
+    for (int base = begin; base < end; base += tile) {
+        const int count = min(tile, end - base);
+        for (int j = wave; j < count; j += threads / 32) {
+            const int t = base + j, lag = pos - t;
+            const bool pending = a.chunk_keys != nullptr && t >= a.position;
+            float dot = 0.f;
+            if (pending) {
+                const bf16_t* k = a.chunk_keys + (static_cast<std::size_t>(t - a.position) * a.kv_heads + kv) * 128 + lane * 4;
+                dot = (q_raw[0] * value(k[0]) + q_raw[2] * value(k[2])) +
+                      (q_raw[1] * value(k[1]) + q_raw[3] * value(k[3]));
+            } else {
+                const std::size_t slot = static_cast<std::size_t>(kv) * a.capacity + static_cast<std::size_t>(t % a.capacity);
+                const uint16_t pk = a.k_rot_codes[slot * rotg4_128::kCodeU16PerHead + lane];
+                const uint2 hdr = *reinterpret_cast<const uint2*>(a.k_rot_scales + slot * rotg4_128::kScaleU16PerHead);
+                float kd[4];
+                rotg4_128::decode4_with_lut(pk, hdr, g, g4_lut, kd);
+                dot = (q_rot[0] * kd[0] + q_rot[2] * kd[2]) + (q_rot[1] * kd[1] + q_rot[3] * kd[3]);
+            }
+            for (int step = 16; step; step >>= 1) dot += __shfl_down(dot, step, 32);
+            if (!lane) {
+                float rel = 0.f;
+                if (lag < a.extent)
+                    for (int d = 0; d < a.d_rel; ++d)
+                        rel += r[d] * value(a.relative[d * a.extent + lag]);
+                weights[j] = dot * scale + bf(rel);
+            }
+        }
+        __syncthreads();
+        if (!i) {
+            float next = maximum;
+            for (int j = 0; j < count; ++j) next = fmaxf(next, weights[j]);
+            previous = expf(maximum - next);
+            denom *= previous;
+            for (int j = 0; j < count; ++j) denom += (weights[j] = expf(weights[j] - next));
+            maximum = next;
+        }
+        __syncthreads();
+        acc[0] *= previous;
+        acc[1] *= previous;
+        acc[2] *= previous;
+        acc[3] *= previous;
+        for (int j = wave; j < count; j += threads / 32) {
+            const int t = base + j;
+            const bool pending = a.chunk_values != nullptr && t >= a.position;
+            float vd[4];
+            if (pending) {
+                const bf16_t* v = a.chunk_values + (static_cast<std::size_t>(t - a.position) * a.kv_heads + kv) * 128 + lane * 4;
+                vd[0] = value(v[0]); vd[1] = value(v[1]); vd[2] = value(v[2]); vd[3] = value(v[3]);
+            } else {
+                const std::size_t slot = static_cast<std::size_t>(kv) * a.capacity + static_cast<std::size_t>(t % a.capacity);
+                const uint16_t pk = a.v_rot_codes[slot * rotg4_128::kCodeU16PerHead + lane];
+                const uint2 hdr = *reinterpret_cast<const uint2*>(a.v_rot_scales + slot * rotg4_128::kScaleU16PerHead);
+                rotg4_128::decode4_with_lut(pk, hdr, g, g4_lut, vd);
+                rotg4_128::rotate_inverse_warp(vd, static_cast<uint32_t>(lane), rotg4_128::kSaltVO);
+            }
+            const float w = weights[j];
+            acc[0] += w * vd[0];
+            acc[1] += w * vd[1];
+            acc[2] += w * vd[2];
+            acc[3] += w * vd[3];
+        }
+        __syncthreads();
+    }
+    v_buf[wave][lane * 4 + 0] = acc[0];
+    v_buf[wave][lane * 4 + 1] = acc[1];
+    v_buf[wave][lane * 4 + 2] = acc[2];
+    v_buf[wave][lane * 4 + 3] = acc[3];
+    __syncthreads();
+    const float result = v_buf[0][i] + v_buf[1][i] + v_buf[2][i] + v_buf[3][i];
+    if constexpr (direct) {
+        if (!i) previous = 1.f / denom;
+        __syncthreads();
+        const int offset = query * 128 + i;
+        out[offset] = encode(result * previous * sigmoid(a.gate[offset]));
+    } else {
+        partial += (query * attention_splits + split) * (128 + 2);
+        partial[i] = result;
+        if (!i) {
+            partial[128] = maximum;
+            partial[129] = denom;
         }
     }
 }
@@ -1006,7 +1136,12 @@ __global__ void inkling2_flash_prefill([[maybe_unused]] Attention a, [[maybe_unu
     constexpr int heads = 3, qtile = 16, ktile = 32, dim = 128, lags = 48;
     __shared__ __align__(16) bf16_t keys[ktile][dim + 8], values[dim][ktile + 8];
     __shared__ __align__(16) bf16_t biases[heads][qtile][lags], weights[3][heads][qtile][ktile];
+    __shared__ float g4_lut[16];
     const int i = threadIdx.x, lane = i & 15, half = (i >> 4) & 1, head = i / 32;
+    const uint32_t wlane = static_cast<uint32_t>(i & 31);
+    const uint32_t g4_grp = wlane >> 3u;
+    rotg4_128::fill_g4_lut(g4_lut, static_cast<uint32_t>(i));
+    __syncthreads();
     const int kv = blockIdx.y, first = blockIdx.x * qtile;
     const int row = first + lane, pos = a.position + row, end = a.position + min(first + qtile, batch);
     const int query = row * a.q_heads + kv * heads + head;
@@ -1027,20 +1162,64 @@ __global__ void inkling2_flash_prefill([[maybe_unused]] Attention a, [[maybe_unu
     for (int base = oldest / ktile * ktile; base < end; base += ktile) {
         const int lag0 = a.position + first - base - (ktile - 1);
         const bool has_bias = lag0 < a.extent;
-        #pragma unroll
-        for (int step = 0; step < ktile * (dim / 8); step += 32 * heads) {
-            const int j = step + i;
-            if (j >= ktile * (dim / 8)) continue;
-            const int tok = j / (dim / 8), d = (j % (dim / 8)) * 8;
-            uint4 k{}, v{};
-            if (base + tok >= oldest && base + tok < end) {
-                k = *reinterpret_cast<const uint4*>(kv_at(a, a.keys, a.chunk_keys, base + tok, kv) + d);
-                v = *reinterpret_cast<const uint4*>(kv_at(a, a.values, a.chunk_values, base + tok, kv) + d);
+        if (a.k_rot_codes != nullptr) {
+            for (int tok = head; tok < ktile; tok += heads) {
+                const int pos_t = base + tok;
+                if (pos_t >= oldest && pos_t < end) {
+                    if (a.chunk_keys != nullptr && pos_t >= a.position) {
+                        const std::size_t coff = (static_cast<std::size_t>(pos_t - a.position) * a.kv_heads + kv) * dim + wlane * 4u;
+                        const uint2 kv_u2 = *reinterpret_cast<const uint2*>(a.chunk_keys + coff);
+                        const uint2 vv_u2 = *reinterpret_cast<const uint2*>(a.chunk_values + coff);
+                        *reinterpret_cast<uint2*>(&keys[tok][wlane * 4u]) = kv_u2;
+                        values[wlane * 4u + 0u][tok] = {static_cast<std::uint16_t>(vv_u2.x & 0xffffu)};
+                        values[wlane * 4u + 1u][tok] = {static_cast<std::uint16_t>(vv_u2.x >> 16u)};
+                        values[wlane * 4u + 2u][tok] = {static_cast<std::uint16_t>(vv_u2.y & 0xffffu)};
+                        values[wlane * 4u + 3u][tok] = {static_cast<std::uint16_t>(vv_u2.y >> 16u)};
+                    } else {
+                        const std::size_t slot = static_cast<std::size_t>(kv) * a.capacity + static_cast<std::size_t>(pos_t % a.capacity);
+                        const uint16_t kpk = a.k_rot_codes[slot * rotg4_128::kCodeU16PerHead + wlane];
+                        const uint2 khdr = *reinterpret_cast<const uint2*>(a.k_rot_scales + slot * rotg4_128::kScaleU16PerHead);
+                        float kd[4];
+                        rotg4_128::decode4_with_lut(kpk, khdr, g4_grp, g4_lut, kd);
+                        rotg4_128::rotate_inverse_warp(kd, wlane, rotg4_128::kSaltKQ);
+                        keys[tok][wlane * 4u + 0u] = encode(kd[0]);
+                        keys[tok][wlane * 4u + 1u] = encode(kd[1]);
+                        keys[tok][wlane * 4u + 2u] = encode(kd[2]);
+                        keys[tok][wlane * 4u + 3u] = encode(kd[3]);
+                        const uint16_t vpk = a.v_rot_codes[slot * rotg4_128::kCodeU16PerHead + wlane];
+                        const uint2 vhdr = *reinterpret_cast<const uint2*>(a.v_rot_scales + slot * rotg4_128::kScaleU16PerHead);
+                        float vd[4];
+                        rotg4_128::decode4_with_lut(vpk, vhdr, g4_grp, g4_lut, vd);
+                        rotg4_128::rotate_inverse_warp(vd, wlane, rotg4_128::kSaltVO);
+                        values[wlane * 4u + 0u][tok] = encode(vd[0]);
+                        values[wlane * 4u + 1u][tok] = encode(vd[1]);
+                        values[wlane * 4u + 2u][tok] = encode(vd[2]);
+                        values[wlane * 4u + 3u][tok] = encode(vd[3]);
+                    }
+                } else {
+                    *reinterpret_cast<uint2*>(&keys[tok][wlane * 4u]) = make_uint2(0u, 0u);
+                    values[wlane * 4u + 0u][tok] = {0u};
+                    values[wlane * 4u + 1u][tok] = {0u};
+                    values[wlane * 4u + 2u][tok] = {0u};
+                    values[wlane * 4u + 3u][tok] = {0u};
+                }
             }
-            *reinterpret_cast<uint4*>(&keys[tok][d]) = k;
-            const auto pieces = __builtin_bit_cast(Frag, v);
+        } else {
             #pragma unroll
-            for (int e = 0; e < 8; ++e) values[d + e][tok] = {static_cast<std::uint16_t>(pieces[e])};
+            for (int step = 0; step < ktile * (dim / 8); step += 32 * heads) {
+                const int j = step + i;
+                if (j >= ktile * (dim / 8)) continue;
+                const int tok = j / (dim / 8), d = (j % (dim / 8)) * 8;
+                uint4 k{}, v{};
+                if (base + tok >= oldest && base + tok < end) {
+                    k = *reinterpret_cast<const uint4*>(kv_at(a, a.keys, a.chunk_keys, base + tok, kv) + d);
+                    v = *reinterpret_cast<const uint4*>(kv_at(a, a.values, a.chunk_values, base + tok, kv) + d);
+                }
+                *reinterpret_cast<uint4*>(&keys[tok][d]) = k;
+                const auto pieces = __builtin_bit_cast(Frag, v);
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) values[d + e][tok] = {static_cast<std::uint16_t>(pieces[e])};
+            }
         }
         if (has_bias) {
             #pragma unroll
@@ -1396,9 +1575,29 @@ void commit_cache(const bf16_t* keys, const bf16_t* values, bf16_t* key_ring, bf
         keys, values, key_ring, value_ring, width, pos, capacity, batch - rows);
 }
 
+void commit_cache_rotg4(const bf16_t* keys, const bf16_t* values,
+                        std::uint16_t* k_codes, std::uint16_t* k_scales,
+                        std::uint16_t* v_codes, std::uint16_t* v_scales,
+                        int kv_heads, int pos, int capacity, hipStream_t s, int batch) {
+    const int rows = batch < capacity ? batch : capacity;
+    inkling2_commit_cache_rotg4<<<dim3(kv_heads, rows), 64, 0, s>>>(
+        keys, values, k_codes, k_scales, v_codes, v_scales, kv_heads, pos, capacity, batch - rows);
+}
+
 void attend(Attention a, bf16_t* out, float* partial, hipStream_t s, int batch) {
     if (batch >= 32 && a.dim == 128 && a.d_rel == 16 && a.q_heads == 3 * a.kv_heads) {
         inkling2_flash_prefill<<<dim3((batch + 15) / 16, a.kv_heads), 96, 0, s>>>(a, out, batch);
+        return;
+    }
+    if (a.k_rot_codes != nullptr) {
+        if (batch >= attention_batch) {
+            inkling2_attention_rotg4<true><<<dim3(a.q_heads, batch), threads, 0, s>>>(a, nullptr, out);
+            return;
+        }
+        const int end = a.position + batch;
+        const int splits = split_count(a.window && end > a.window ? a.window : end);
+        inkling2_attention_rotg4<false><<<dim3(a.q_heads, batch, splits), threads, 0, s>>>(a, partial, nullptr);
+        inkling2_attention_reduce<<<dim3(a.q_heads, batch), threads, 0, s>>>(a, partial, out);
         return;
     }
     if (batch >= attention_batch) {

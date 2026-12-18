@@ -3,6 +3,7 @@
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
 #include <shelf/models/inkling2/mcu_decode_abi.h>
+#include <shelf/models/inkling2/rotg4_128.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
 
@@ -192,9 +193,13 @@ struct alignas(16) Inkling2McuSharedMem {
         float yprime[128];
         float exp_y[8][128];
         struct {
-            float pad[3u * 128u];
-            float rel[256u];
-        } attn_rel;
+            float w[2][3][64];
+            float rel_r[3][16];
+            float prev[3];
+            float denom[3];
+            float mx[3];
+            float g4_lut[16];
+        } attn_gqa;
         float mix_red[14][8];
         float rank[kInkling2McuGateRank];
         float attn_weights[32];
@@ -630,12 +635,9 @@ __device__ __forceinline__ float dot_i8w32_row_warp(
 }
 
 __device__ __forceinline__ uint32_t attn_split_count(uint32_t length) {
-    if (length <= 32u) return 1u;
-    if (length <= 160u) return (length + 31u) >> 5u;
-    if (length <= 1536u) return 5u;
-    const uint32_t sp = (length + 255u) >> 8u;
-    const uint32_t clamped = sp < 5u ? 5u : sp;
-    return clamped < kInkling2McuAttnSplits ? clamped : kInkling2McuAttnSplits;
+    if (length <= 16u) return 1u;
+    const uint32_t sp = (length + 15u) >> 4u;
+    return sp < kInkling2McuAttnSplits ? sp : kInkling2McuAttnSplits;
 }
 
 }
@@ -1269,7 +1271,30 @@ void shelf_gpu_mcu_inkling2_exl3_decode_backbone(
                                 static_cast<int32_t>(kInkling2McuHeadDim), args.kernel_size, s.u.yprime[tid]);
                         }
                         const float tot = block_sum_128_in_256(x * x, s.red, tid);
-                        if (tid < 128u) {
+                        if (uniform_bool(st.k_rot_codes != nullptr)) {
+                            if (tid < 128u) {
+                                const float gain = vpath
+                                    ? rsqrtf(tot / static_cast<float>(kInkling2McuHeadDim) + args.norm_eps)
+                                    : fminf(1.0f, args.qk_clip / (sqrtf(tot) + 1e-6f));
+                                s.u.yprime[tid] = bf_round(x * gain);
+                            }
+                            lds_barrier();
+                            if (tid < 32u) {
+                                float vec[4] = {
+                                    s.u.yprime[tid * 4u + 0u], s.u.yprime[tid * 4u + 1u],
+                                    s.u.yprime[tid * 4u + 2u], s.u.yprime[tid * 4u + 3u]};
+                                const size_t slot =
+                                    static_cast<size_t>(head) * static_cast<size_t>(st.capacity) +
+                                    static_cast<size_t>(pos % st.capacity);
+                                rotg4_128::encode_warp(
+                                    vec, tid,
+                                    vpath ? rotg4_128::kSaltVO : rotg4_128::kSaltKQ,
+                                    (vpath ? st.v_rot_codes : st.k_rot_codes) +
+                                        slot * rotg4_128::kCodeU16PerHead,
+                                    (vpath ? st.v_rot_scales : st.k_rot_scales) +
+                                        slot * rotg4_128::kScaleU16PerHead);
+                            }
+                        } else if (tid < 128u) {
                             const int32_t ch = head * static_cast<int32_t>(kInkling2McuHeadDim) + static_cast<int32_t>(tid);
                             const float gain = vpath
                                 ? rsqrtf(tot / static_cast<float>(kInkling2McuHeadDim) + args.norm_eps)
@@ -1303,164 +1328,421 @@ void shelf_gpu_mcu_inkling2_exl3_decode_backbone(
             const uint32_t length = uniform_u32(
                 st.window > 0 ? static_cast<uint32_t>(min(pos + 1, st.window)) : static_cast<uint32_t>(pos + 1));
             const uint32_t splits = uniform_u32(attn_split_count(length));
-            const uint32_t attn_total = uniform_u32(kInkling2McuQHeads * splits);
-            const int32_t extent = (v.sliding != 0u) ? args.window : args.extent;
+            const uint32_t attn_total = uniform_u32(kInkling2McuKvHeads * splits);
+            const int32_t extent = static_cast<int32_t>(uniform_u32(
+                static_cast<uint32_t>((v.sliding != 0u) ? args.window : args.extent)));
             const float scale = rsqrtf(static_cast<float>(kInkling2McuHeadDim));
+            const bool use_rotg4 = uniform_bool(st.k_rot_codes != nullptr);
 #pragma clang loop unroll(disable)
             for (uint32_t idx = cta; idx < attn_total; idx += grid) {
-                const uint32_t head = idx / splits;
-                const uint32_t split = idx - head * splits;
+                const uint32_t kv = idx / splits;
+                const uint32_t split = idx - kv * splits;
                 const int32_t begin = static_cast<int32_t>(uniform_u32(static_cast<uint32_t>(
                     pos + 1 - static_cast<int32_t>(length) +
                     static_cast<int32_t>((length * split) / splits))));
                 const int32_t end = static_cast<int32_t>(uniform_u32(static_cast<uint32_t>(
                     pos + 1 - static_cast<int32_t>(length) +
                     static_cast<int32_t>((length * (split + 1u)) / splits))));
-                const uint32_t kv = head / 3u;
-                const float* q = args.q + head * kInkling2McuHeadDim;
-                const float* r = args.r + head * kInkling2McuDRel;
-                if (tid < kInkling2McuDRel) s.u.exp_y[2][tid] = r[tid];
+                const uint32_t head0 = kv * 3u;
+
+                if (tid < 3u * kInkling2McuDRel) {
+                    const uint32_t rh = tid >> 4u;
+                    const uint32_t rd = tid & 15u;
+                    s.u.attn_gqa.rel_r[rh][rd] = args.r[(head0 + rh) * kInkling2McuDRel + rd];
+                }
+                if (tid < 3u) {
+                    s.u.attn_gqa.mx[tid] = (split == 0u) ? args.sink[head0 + tid] : -INFINITY;
+                    s.u.attn_gqa.denom[tid] = (split == 0u) ? 1.0f : 0.0f;
+                }
+                if (use_rotg4) {
+                    rotg4_128::fill_g4_lut(s.u.attn_gqa.g4_lut, tid);
+                    if (warp < 3u) {
+                        const float4 qf = *reinterpret_cast<const float4*>(
+                            args.q + (head0 + warp) * kInkling2McuHeadDim + lane * 4u);
+                        float qv[4] = {qf.x, qf.y, qf.z, qf.w};
+                        rotg4_128::rotate_forward_warp(qv, lane, rotg4_128::kSaltKQ);
+                        s.u.exp_y[4u + warp][lane * 4u + 0u] = qv[0];
+                        s.u.exp_y[4u + warp][lane * 4u + 1u] = qv[1];
+                        s.u.exp_y[4u + warp][lane * 4u + 2u] = qv[2];
+                        s.u.exp_y[4u + warp][lane * 4u + 3u] = qv[3];
+                    }
+                }
                 lds_barrier();
-                const float4 qv = *reinterpret_cast<const float4*>(q + lane * 4u);
-                float result = 0.0f;
-                float maximum = (split == 0u) ? args.sink[head] : -INFINITY;
-                float denom = (split == 0u) ? 1.0f : 0.0f;
+
+                float acc[3][4];
+#pragma unroll
+                for (uint32_t h = 0u; h < 3u; ++h) {
+                    acc[h][0] = 0.0f;
+                    acc[h][1] = 0.0f;
+                    acc[h][2] = 0.0f;
+                    acc[h][3] = 0.0f;
+                }
+
                 int32_t base_mod = begin % st.capacity;
+                uint32_t buf = 0u;
+
+                if (use_rotg4) {
+                    float q_rot[3][4];
+#pragma unroll
+                    for (uint32_t h = 0u; h < 3u; ++h) {
+                        q_rot[h][0] = s.u.exp_y[4u + h][lane * 4u + 0u];
+                        q_rot[h][1] = s.u.exp_y[4u + h][lane * 4u + 1u];
+                        q_rot[h][2] = s.u.exp_y[4u + h][lane * 4u + 2u];
+                        q_rot[h][3] = s.u.exp_y[4u + h][lane * 4u + 3u];
+                    }
+                    const uint32_t g4_grp = lane >> 3u;
+                    const size_t head_slot_base = static_cast<size_t>(uniform_u32(kv)) *
+                                                  static_cast<size_t>(uniform_u32(static_cast<uint32_t>(st.capacity)));
 #pragma clang loop unroll(disable)
-                for (int32_t base = begin; base < end; base += 16) {
-                    const int32_t count_t = min(16, end - base);
-                    {
-                        const uint32_t rd = tid >> 4u;
-                        const int32_t rj = static_cast<int32_t>(tid & 15u);
-                        const int32_t lag = pos - (base + rj);
-                        float rv = 0.0f;
-                        if (rj < count_t && lag < extent) {
-                            rv = s.u.exp_y[2][rd] *
-                                 bf16_val(ld.relative[rd * static_cast<uint32_t>(extent) + static_cast<uint32_t>(lag)]);
-                        }
-                        s.u.attn_rel.rel[static_cast<uint32_t>(rj) * 16u + rd] = rv;
-                    }
-                    {
-                        const int32_t j0 = static_cast<int32_t>(warp);
-                        const int32_t j1 = static_cast<int32_t>(warp + 8u);
-                        int32_t p0_i = base_mod + (j0 < count_t ? j0 : 0);
-                        if (p0_i >= st.capacity) p0_i -= st.capacity;
-                        int32_t p1_i = base_mod + (j1 < count_t ? j1 : 0);
-                        if (p1_i >= st.capacity) p1_i -= st.capacity;
-                        const bf16_t* kp0 = st.key + (static_cast<size_t>(p0_i) * kInkling2McuKvHeads + kv) * kInkling2McuHeadDim;
-                        const bf16_t* kp1 = st.key + (static_cast<size_t>(p1_i) * kInkling2McuKvHeads + kv) * kInkling2McuHeadDim;
-                        const uint2 kv_a = *reinterpret_cast<const uint2*>(kp0 + lane * 4u);
-                        const uint2 kv_b = *reinterpret_cast<const uint2*>(kp1 + lane * 4u);
-                        float d0, d1;
-                        {
-#pragma clang fp contract(off)
-                            d0 = (qv.x * lo_bf16(kv_a.x) + qv.z * lo_bf16(kv_a.y)) +
-                                 (qv.y * hi_bf16(kv_a.x) + qv.w * hi_bf16(kv_a.y));
-                            d1 = (qv.x * lo_bf16(kv_b.x) + qv.z * lo_bf16(kv_b.y)) +
-                                 (qv.y * hi_bf16(kv_b.x) + qv.w * hi_bf16(kv_b.y));
-                        }
+                    for (int32_t base = begin; base < end; base += 64) {
+                        const int32_t count_t = min(64, end - base);
+                        const bool has_rel = uniform_bool((pos - (base + count_t - 1)) < extent);
+#pragma clang loop unroll(disable)
+                        for (uint32_t half_t = 0u; half_t < 2u; ++half_t) {
+                            const int32_t j_off = static_cast<int32_t>(half_t * 32u);
+                            uint16_t kc[4];
+                            uint2 khdr[4];
 #pragma unroll
-                        for (uint32_t step = 16u; step > 0u; step >>= 1u) {
-                            d0 += __shfl_down(d0, step, 32);
-                            d1 += __shfl_down(d1, step, 32);
-                        }
-                        if (lane == 0u) {
-                            if (j0 < count_t) s.u.attn_weights[j0] = d0 * scale;
-                            if (j1 < count_t) s.u.attn_weights[j1] = d1 * scale;
-                        }
-                    }
-                    lds_barrier();
-                    if (tid < 16u) {
-                        const bool valid = static_cast<int32_t>(tid) < count_t;
-                        float rel_sum = 0.0f;
-                        if (valid) {
+                            for (uint32_t m = 0u; m < 4u; ++m) {
+                                const int32_t j = j_off + static_cast<int32_t>(warp + m * 8u);
+                                int32_t p = base_mod + (j < count_t ? j : 0);
+                                if (p >= st.capacity) p -= st.capacity;
+                                const size_t slot = head_slot_base + static_cast<size_t>(p);
+                                kc[m] = st.k_rot_codes[slot * rotg4_128::kCodeU16PerHead + lane];
+                                khdr[m] = *reinterpret_cast<const uint2*>(
+                                    st.k_rot_scales + slot * rotg4_128::kScaleU16PerHead);
+                            }
 #pragma unroll
-                            for (uint32_t rd = 0u; rd < 16u; ++rd) {
-                                rel_sum += s.u.attn_rel.rel[tid * 16u + rd];
+                            for (uint32_t m = 0u; m < 4u; ++m) {
+                                float kd[4];
+                                rotg4_128::decode4_with_lut(kc[m], khdr[m], g4_grp, s.u.attn_gqa.g4_lut, kd);
+                                float d0 = q_rot[0][0] * kd[0] + q_rot[0][1] * kd[1] +
+                                           q_rot[0][2] * kd[2] + q_rot[0][3] * kd[3];
+                                float d1 = q_rot[1][0] * kd[0] + q_rot[1][1] * kd[1] +
+                                           q_rot[1][2] * kd[2] + q_rot[1][3] * kd[3];
+                                float d2 = q_rot[2][0] * kd[0] + q_rot[2][1] * kd[1] +
+                                           q_rot[2][2] * kd[2] + q_rot[2][3] * kd[3];
+#pragma unroll
+                                for (uint32_t step = 16u; step > 0u; step >>= 1u) {
+                                    d0 += __shfl_down(d0, step, 32);
+                                    d1 += __shfl_down(d1, step, 32);
+                                    d2 += __shfl_down(d2, step, 32);
+                                }
+                                const int32_t j = j_off + static_cast<int32_t>(warp + m * 8u);
+                                if (lane == 0u && j < count_t) {
+                                    s.u.attn_gqa.w[buf][0][j] = d0 * scale;
+                                    s.u.attn_gqa.w[buf][1][j] = d1 * scale;
+                                    s.u.attn_gqa.w[buf][2][j] = d2 * scale;
+                                }
                             }
                         }
-                        const float w = valid ? (s.u.attn_weights[tid] + bf_round(rel_sum)) : -INFINITY;
-                        float next = fmaxf(maximum, w);
+                        lds_barrier();
+
+                        if (warp < 3u) {
+                            const bool valid0 = static_cast<int32_t>(lane) < count_t;
+                            const bool valid1 = static_cast<int32_t>(lane + 32u) < count_t;
+                            float w0 = -INFINITY;
+                            float w1 = -INFINITY;
+                            if (valid0) {
+                                w0 = s.u.attn_gqa.w[buf][warp][lane];
+                                if (has_rel) {
+                                    const int32_t lag = pos - (base + static_cast<int32_t>(lane));
+                                    if (lag < extent) {
+                                        float rel_sum = 0.0f;
 #pragma unroll
-                        for (uint32_t step = 8u; step > 0u; step >>= 1u) {
-                            next = fmaxf(next, __shfl_xor(next, step, 16));
-                        }
-                        const float ew = valid ? expf(w - next) : 0.0f;
-                        if (valid) s.u.attn_weights[tid] = ew;
-                        float sum_ew = ew;
+                                        for (uint32_t rd = 0u; rd < kInkling2McuDRel; ++rd) {
+                                            rel_sum += s.u.attn_gqa.rel_r[warp][rd] *
+                                                       bf16_val(ld.relative[rd * static_cast<uint32_t>(extent) +
+                                                                            static_cast<uint32_t>(lag)]);
+                                        }
+                                        w0 += bf_round(rel_sum);
+                                    }
+                                }
+                            }
+                            if (valid1) {
+                                w1 = s.u.attn_gqa.w[buf][warp][lane + 32u];
+                                if (has_rel) {
+                                    const int32_t lag = pos - (base + static_cast<int32_t>(lane + 32u));
+                                    if (lag < extent) {
+                                        float rel_sum = 0.0f;
 #pragma unroll
-                        for (uint32_t step = 8u; step > 0u; step >>= 1u) {
-                            sum_ew += __shfl_xor(sum_ew, step, 16);
+                                        for (uint32_t rd = 0u; rd < kInkling2McuDRel; ++rd) {
+                                            rel_sum += s.u.attn_gqa.rel_r[warp][rd] *
+                                                       bf16_val(ld.relative[rd * static_cast<uint32_t>(extent) +
+                                                                            static_cast<uint32_t>(lag)]);
+                                        }
+                                        w1 += bf_round(rel_sum);
+                                    }
+                                }
+                            }
+                            const float cur_mx = s.u.attn_gqa.mx[warp];
+                            float next = fmaxf(cur_mx, fmaxf(w0, w1));
+#pragma unroll
+                            for (uint32_t step = 16u; step > 0u; step >>= 1u) {
+                                next = fmaxf(next, __shfl_xor(next, step, 32));
+                            }
+                            const float ew0 = valid0 ? expf(w0 - next) : 0.0f;
+                            const float ew1 = valid1 ? expf(w1 - next) : 0.0f;
+                            s.u.attn_gqa.w[buf][warp][lane] = ew0;
+                            s.u.attn_gqa.w[buf][warp][lane + 32u] = ew1;
+                            float sum_ew = ew0 + ew1;
+#pragma unroll
+                            for (uint32_t step = 16u; step > 0u; step >>= 1u) {
+                                sum_ew += __shfl_xor(sum_ew, step, 32);
+                            }
+                            if (lane == 0u) {
+                                const float prev = expf(cur_mx - next);
+                                s.u.attn_gqa.prev[warp] = prev;
+                                s.u.attn_gqa.denom[warp] = s.u.attn_gqa.denom[warp] * prev + sum_ew;
+                                s.u.attn_gqa.mx[warp] = next;
+                            }
                         }
-                        if (tid == 0u) {
-                            const float prev = expf(maximum - next);
-                            s.red[0] = prev;
-                            denom = denom * prev + sum_ew;
-                            s.red[1] = denom;
-                        }
-                        maximum = next;
-                    }
-                    lds_barrier();
-                    {
-                        const uint32_t half_v = tid >> 7u;
-                        const uint32_t dim_i = tid & 127u;
+                        lds_barrier();
+
                         {
-#pragma clang fp contract(off)
-                            result *= s.red[0];
-                        }
-                        if (count_t == 16) {
+#pragma unroll
+                            for (uint32_t h = 0u; h < 3u; ++h) {
+                                const float psc = s.u.attn_gqa.prev[h];
+                                acc[h][0] *= psc;
+                                acc[h][1] *= psc;
+                                acc[h][2] *= psc;
+                                acc[h][3] *= psc;
+                            }
 #pragma clang loop unroll(disable)
-                            for (int32_t g = 0; g < 16; g += 4) {
-                                const int32_t j0 = g + static_cast<int32_t>(half_v);
-                                const int32_t j1 = g + 2 + static_cast<int32_t>(half_v);
-                                int32_t i0 = base_mod + j0;
-                                if (i0 >= st.capacity) i0 -= st.capacity;
-                                int32_t i1 = base_mod + j1;
-                                if (i1 >= st.capacity) i1 -= st.capacity;
-                                const bf16_t v0 = st.value[(static_cast<size_t>(i0) * kInkling2McuKvHeads + kv) * kInkling2McuHeadDim + dim_i];
-                                const bf16_t v1 = st.value[(static_cast<size_t>(i1) * kInkling2McuKvHeads + kv) * kInkling2McuHeadDim + dim_i];
-                                result += s.u.attn_weights[j0] * bf16_val(v0) + s.u.attn_weights[j1] * bf16_val(v1);
+                            for (uint32_t half_t = 0u; half_t < 2u; ++half_t) {
+                                const uint32_t j_off = half_t * 32u;
+                                uint16_t vc[4];
+                                uint2 vhdr[4];
+#pragma unroll
+                                for (uint32_t m = 0u; m < 4u; ++m) {
+                                    const int32_t j = static_cast<int32_t>(j_off + warp + m * 8u);
+                                    int32_t p = base_mod + (j < count_t ? j : 0);
+                                    if (p >= st.capacity) p -= st.capacity;
+                                    const size_t slot = head_slot_base + static_cast<size_t>(p);
+                                    vc[m] = st.v_rot_codes[slot * rotg4_128::kCodeU16PerHead + lane];
+                                    vhdr[m] = *reinterpret_cast<const uint2*>(
+                                        st.v_rot_scales + slot * rotg4_128::kScaleU16PerHead);
+                                }
+#pragma unroll
+                                for (uint32_t m = 0u; m < 4u; ++m) {
+                                    const uint32_t j = j_off + warp + m * 8u;
+                                    float vd[4];
+                                    rotg4_128::decode4_with_lut(vc[m], vhdr[m], g4_grp, s.u.attn_gqa.g4_lut, vd);
+#pragma unroll
+                                    for (uint32_t h = 0u; h < 3u; ++h) {
+                                        const float wt = s.u.attn_gqa.w[buf][h][j];
+                                        acc[h][0] += wt * vd[0];
+                                        acc[h][1] += wt * vd[1];
+                                        acc[h][2] += wt * vd[2];
+                                        acc[h][3] += wt * vd[3];
+                                    }
+                                }
+                            }
+                        }
+                        base_mod += 64;
+                        if (base_mod >= st.capacity) base_mod -= st.capacity;
+                        buf ^= 1u;
+                    }
+                } else {
+                    uint2 q_pk[3];
+#pragma unroll
+                    for (uint32_t h = 0u; h < 3u; ++h) {
+                        const float4 qf = *reinterpret_cast<const float4*>(
+                            args.q + (head0 + h) * kInkling2McuHeadDim + lane * 4u);
+                        q_pk[h].x = static_cast<uint32_t>(to_bf16(qf.x).data) |
+                                    (static_cast<uint32_t>(to_bf16(qf.y).data) << 16u);
+                        q_pk[h].y = static_cast<uint32_t>(to_bf16(qf.z).data) |
+                                    (static_cast<uint32_t>(to_bf16(qf.w).data) << 16u);
+                    }
+#pragma clang loop unroll(disable)
+                    for (int32_t base = begin; base < end; base += 32) {
+                        const int32_t count_t = min(32, end - base);
+                        const bool has_rel = uniform_bool((pos - (base + count_t - 1)) < extent);
+
+                        {
+                            uint2 kv_vec[4];
+#pragma unroll
+                            for (uint32_t m = 0u; m < 4u; ++m) {
+                                const int32_t j = static_cast<int32_t>(warp + m * 8u);
+                                int32_t p = base_mod + (j < count_t ? j : 0);
+                                if (p >= st.capacity) p -= st.capacity;
+                                kv_vec[m] = *reinterpret_cast<const uint2*>(
+                                    st.key + (static_cast<size_t>(p) * kInkling2McuKvHeads + kv) * kInkling2McuHeadDim + lane * 4u);
+                            }
+#pragma unroll
+                            for (uint32_t m = 0u; m < 4u; ++m) {
+                                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+                                d0 = fdot2_bf16(q_pk[0].x, kv_vec[m].x, d0);
+                                d0 = fdot2_bf16(q_pk[0].y, kv_vec[m].y, d0);
+                                d1 = fdot2_bf16(q_pk[1].x, kv_vec[m].x, d1);
+                                d1 = fdot2_bf16(q_pk[1].y, kv_vec[m].y, d1);
+                                d2 = fdot2_bf16(q_pk[2].x, kv_vec[m].x, d2);
+                                d2 = fdot2_bf16(q_pk[2].y, kv_vec[m].y, d2);
+#pragma unroll
+                                for (uint32_t step = 16u; step > 0u; step >>= 1u) {
+                                    d0 += __shfl_down(d0, step, 32);
+                                    d1 += __shfl_down(d1, step, 32);
+                                    d2 += __shfl_down(d2, step, 32);
+                                }
+                                const int32_t j = static_cast<int32_t>(warp + m * 8u);
+                                if (lane == 0u && j < count_t) {
+                                    s.u.attn_gqa.w[buf][0][j] = d0 * scale;
+                                    s.u.attn_gqa.w[buf][1][j] = d1 * scale;
+                                    s.u.attn_gqa.w[buf][2][j] = d2 * scale;
+                                }
+                            }
+                        }
+                        lds_barrier();
+
+                        if (warp < 3u) {
+                            const bool valid = static_cast<int32_t>(lane) < count_t;
+                            float w_val = -INFINITY;
+                            if (valid) {
+                                w_val = s.u.attn_gqa.w[buf][warp][lane];
+                                if (has_rel) {
+                                    const int32_t lag = pos - (base + static_cast<int32_t>(lane));
+                                    if (lag < extent) {
+                                        float rel_sum = 0.0f;
+#pragma unroll
+                                        for (uint32_t rd = 0u; rd < kInkling2McuDRel; ++rd) {
+                                            rel_sum += s.u.attn_gqa.rel_r[warp][rd] *
+                                                       bf16_val(ld.relative[rd * static_cast<uint32_t>(extent) +
+                                                                            static_cast<uint32_t>(lag)]);
+                                        }
+                                        w_val += bf_round(rel_sum);
+                                    }
+                                }
+                            }
+                            const float cur_mx = s.u.attn_gqa.mx[warp];
+                            float next = fmaxf(cur_mx, w_val);
+#pragma unroll
+                            for (uint32_t step = 16u; step > 0u; step >>= 1u) {
+                                next = fmaxf(next, __shfl_xor(next, step, 32));
+                            }
+                            const float ew = valid ? expf(w_val - next) : 0.0f;
+                            s.u.attn_gqa.w[buf][warp][lane] = ew;
+                            float sum_ew = ew;
+#pragma unroll
+                            for (uint32_t step = 16u; step > 0u; step >>= 1u) {
+                                sum_ew += __shfl_xor(sum_ew, step, 32);
+                            }
+                            if (lane == 0u) {
+                                const float prev = expf(cur_mx - next);
+                                s.u.attn_gqa.prev[warp] = prev;
+                                s.u.attn_gqa.denom[warp] = s.u.attn_gqa.denom[warp] * prev + sum_ew;
+                                s.u.attn_gqa.mx[warp] = next;
+                            }
+                        }
+                        lds_barrier();
+
+                        {
+#pragma unroll
+                            for (uint32_t h = 0u; h < 3u; ++h) {
+                                const float psc = s.u.attn_gqa.prev[h];
+                                acc[h][0] *= psc;
+                                acc[h][1] *= psc;
+                                acc[h][2] *= psc;
+                                acc[h][3] *= psc;
+                            }
+                            uint2 vv[4];
+#pragma unroll
+                            for (uint32_t m = 0u; m < 4u; ++m) {
+                                const int32_t j = static_cast<int32_t>(warp + m * 8u);
+                                int32_t p = base_mod + (j < count_t ? j : 0);
+                                if (p >= st.capacity) p -= st.capacity;
+                                vv[m] = *reinterpret_cast<const uint2*>(
+                                    st.value + (static_cast<size_t>(p) * kInkling2McuKvHeads + kv) * kInkling2McuHeadDim + lane * 4u);
+                            }
+#pragma unroll
+                            for (uint32_t m = 0u; m < 4u; ++m) {
+                                const uint32_t j = warp + m * 8u;
+                                const float v0 = lo_bf16(vv[m].x);
+                                const float v1 = hi_bf16(vv[m].x);
+                                const float v2 = lo_bf16(vv[m].y);
+                                const float v3 = hi_bf16(vv[m].y);
+#pragma unroll
+                                for (uint32_t h = 0u; h < 3u; ++h) {
+                                    const float wt = s.u.attn_gqa.w[buf][h][j];
+                                    acc[h][0] += wt * v0;
+                                    acc[h][1] += wt * v1;
+                                    acc[h][2] += wt * v2;
+                                    acc[h][3] += wt * v3;
+                                }
+                            }
+                        }
+                        base_mod += 32;
+                        if (base_mod >= st.capacity) base_mod -= st.capacity;
+                        buf ^= 1u;
+                    }
+                }
+
+                lds_barrier();
+                if (tid < 3u) {
+                    s.red[tid] = s.u.attn_gqa.mx[tid];
+                    s.red[3u + tid] = s.u.attn_gqa.denom[tid];
+                }
+                lds_barrier();
+
+#pragma unroll
+                for (uint32_t h = 0u; h < 3u; ++h) {
+                    const uint32_t off4 = lane * 4u;
+                    s.u.exp_y[warp][off4 + 0u] = acc[h][0];
+                    s.u.exp_y[warp][off4 + 1u] = acc[h][1];
+                    s.u.exp_y[warp][off4 + 2u] = acc[h][2];
+                    s.u.exp_y[warp][off4 + 3u] = acc[h][3];
+                    lds_barrier();
+                    float res = 0.0f;
+                    if (tid < 128u) {
+#pragma unroll
+                        for (uint32_t w_i = 0u; w_i < 8u; ++w_i) {
+                            res += s.u.exp_y[w_i][tid];
+                        }
+                    }
+                    const uint32_t head = head0 + h;
+                    if (splits == 1u) {
+                        lds_barrier();
+                        if (use_rotg4) {
+                            if (tid < 128u) s.u.exp_y[1][tid] = res;
+                            lds_barrier();
+                            bf16_t* s_act = reinterpret_cast<bf16_t*>(s.u.exp_y[0]);
+                            if (warp == 0u) {
+                                float ov[4] = {
+                                    s.u.exp_y[1][lane * 4u + 0u], s.u.exp_y[1][lane * 4u + 1u],
+                                    s.u.exp_y[1][lane * 4u + 2u], s.u.exp_y[1][lane * 4u + 3u]};
+                                rotg4_128::rotate_inverse_warp(ov, lane, rotg4_128::kSaltVO);
+                                const float inv_d = 1.0f / s.red[3u + h];
+                                const uint32_t base_g = head * kInkling2McuHeadDim + lane * 4u;
+                                s_act[lane * 4u + 0u] = to_bf16(ov[0] * inv_d * sigmoid_f(args.gate[base_g + 0u]));
+                                s_act[lane * 4u + 1u] = to_bf16(ov[1] * inv_d * sigmoid_f(args.gate[base_g + 1u]));
+                                s_act[lane * 4u + 2u] = to_bf16(ov[2] * inv_d * sigmoid_f(args.gate[base_g + 2u]));
+                                s_act[lane * 4u + 3u] = to_bf16(ov[3] * inv_d * sigmoid_f(args.gate[base_g + 3u]));
+                                quantize_128_vec_suh(
+                                    s_act, ld.proj_o.suh + head * 128u, lane,
+                                    args.q_codes + head * 32u, args.q_scales + head);
                             }
                         } else {
-                            for (int32_t j = static_cast<int32_t>(half_v); j < count_t; j += 2) {
-                                int32_t vp_idx = base_mod + j;
-                                if (vp_idx >= st.capacity) vp_idx -= st.capacity;
-                                const bf16_t v0 = st.value[(static_cast<size_t>(vp_idx) * kInkling2McuKvHeads + kv) * kInkling2McuHeadDim + dim_i];
-                                result += s.u.attn_weights[j] * bf16_val(v0);
+                            bf16_t* s_act = reinterpret_cast<bf16_t*>(s.u.exp_y[0]);
+                            if (tid < 128u) {
+                                const uint32_t goff = head * kInkling2McuHeadDim + tid;
+                                s_act[tid] = to_bf16(res * (1.0f / s.red[3u + h]) * sigmoid_f(args.gate[goff]));
+                            }
+                            lds_barrier();
+                            if (warp == 0u) {
+                                quantize_128_vec_suh(
+                                    s_act, ld.proj_o.suh + head * 128u, lane,
+                                    args.q_codes + head * 32u, args.q_scales + head);
                             }
                         }
-                    }
-                    base_mod += 16;
-                    if (base_mod >= st.capacity) base_mod -= st.capacity;
-                    lds_barrier();
-                }
-                if (tid >= 128u) {
-                    s.u.exp_y[5][tid - 128u] = result;
-                }
-                lds_barrier();
-                if (tid < 128u) {
-                    result += s.u.exp_y[5][tid];
-                }
-                if (splits == 1u) {
-                    bf16_t* s_act = reinterpret_cast<bf16_t*>(s.u.exp_y[0]);
-                    if (tid < 128u) {
-                        const uint32_t off = head * kInkling2McuHeadDim + tid;
-                        s_act[tid] = to_bf16(result * (1.0f / s.red[1]) * sigmoid_f(args.gate[off]));
+                    } else if (tid < 128u) {
+                        float* partial = args.attention_partial +
+                                         (head * kInkling2McuAttnSplits + split) * (kInkling2McuHeadDim + 2u);
+                        partial[tid] = res;
+                        if (tid == 0u) {
+                            partial[kInkling2McuHeadDim] = s.red[h];
+                            partial[kInkling2McuHeadDim + 1u] = s.red[3u + h];
+                        }
                     }
                     lds_barrier();
-                    if (warp == 0u) {
-                        quantize_128_vec_suh(
-                            s_act, ld.proj_o.suh + head * 128u, lane,
-                            args.q_codes + head * 32u, args.q_scales + head);
-                    }
-                } else if (tid < 128u) {
-                    float* partial = args.attention_partial +
-                                     (head * kInkling2McuAttnSplits + split) * (kInkling2McuHeadDim + 2u);
-                    partial[tid] = result;
-                    if (tid == 0u) {
-                        partial[kInkling2McuHeadDim] = maximum;
-                        partial[kInkling2McuHeadDim + 1u] = denom;
-                    }
                 }
             }
             grid_barrier(args.ctrl, s.base_epoch, tid, grid);
@@ -1477,21 +1759,50 @@ void shelf_gpu_mcu_inkling2_exl3_decode_backbone(
                     }
                     lds_barrier();
                     bf16_t* s_act = reinterpret_cast<bf16_t*>(s.u.exp_y[1]);
-                    if (tid < 128u) {
-                        float res = 0.0f;
-                        float den = 0.0f;
-                        for (uint32_t sp = 0u; sp < splits; ++sp) {
-                            res += s.u.attn_weights[sp] * partial[sp * stride + tid];
-                            den += s.u.attn_weights[sp] * partial[sp * stride + kInkling2McuHeadDim + 1u];
+                    if (use_rotg4) {
+                        if (tid < 128u) {
+                            float res = 0.0f;
+                            float den = 0.0f;
+                            for (uint32_t sp = 0u; sp < splits; ++sp) {
+                                res += s.u.attn_weights[sp] * partial[sp * stride + tid];
+                                den += s.u.attn_weights[sp] * partial[sp * stride + kInkling2McuHeadDim + 1u];
+                            }
+                            s.u.exp_y[2][tid] = res;
+                            if (tid == 0u) s.red[0] = 1.0f / den;
                         }
-                        const uint32_t off = head * kInkling2McuHeadDim + tid;
-                        s_act[tid] = to_bf16(res * (1.0f / den) * sigmoid_f(args.gate[off]));
-                    }
-                    lds_barrier();
-                    if (warp == 0u) {
-                        quantize_128_vec_suh(
-                            s_act, ld.proj_o.suh + head * 128u, lane,
-                            args.q_codes + head * 32u, args.q_scales + head);
+                        lds_barrier();
+                        if (warp == 0u) {
+                            float ov[4] = {
+                                s.u.exp_y[2][lane * 4u + 0u], s.u.exp_y[2][lane * 4u + 1u],
+                                s.u.exp_y[2][lane * 4u + 2u], s.u.exp_y[2][lane * 4u + 3u]};
+                            rotg4_128::rotate_inverse_warp(ov, lane, rotg4_128::kSaltVO);
+                            const float inv_d = s.red[0];
+                            const uint32_t base_g = head * kInkling2McuHeadDim + lane * 4u;
+                            s_act[lane * 4u + 0u] = to_bf16(ov[0] * inv_d * sigmoid_f(args.gate[base_g + 0u]));
+                            s_act[lane * 4u + 1u] = to_bf16(ov[1] * inv_d * sigmoid_f(args.gate[base_g + 1u]));
+                            s_act[lane * 4u + 2u] = to_bf16(ov[2] * inv_d * sigmoid_f(args.gate[base_g + 2u]));
+                            s_act[lane * 4u + 3u] = to_bf16(ov[3] * inv_d * sigmoid_f(args.gate[base_g + 3u]));
+                            quantize_128_vec_suh(
+                                s_act, ld.proj_o.suh + head * 128u, lane,
+                                args.q_codes + head * 32u, args.q_scales + head);
+                        }
+                    } else {
+                        if (tid < 128u) {
+                            float res = 0.0f;
+                            float den = 0.0f;
+                            for (uint32_t sp = 0u; sp < splits; ++sp) {
+                                res += s.u.attn_weights[sp] * partial[sp * stride + tid];
+                                den += s.u.attn_weights[sp] * partial[sp * stride + kInkling2McuHeadDim + 1u];
+                            }
+                            const uint32_t off = head * kInkling2McuHeadDim + tid;
+                            s_act[tid] = to_bf16(res * (1.0f / den) * sigmoid_f(args.gate[off]));
+                        }
+                        lds_barrier();
+                        if (warp == 0u) {
+                            quantize_128_vec_suh(
+                                s_act, ld.proj_o.suh + head * 128u, lane,
+                                args.q_codes + head * 32u, args.q_scales + head);
+                        }
                     }
                     lds_barrier();
                 }

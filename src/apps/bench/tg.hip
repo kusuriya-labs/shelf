@@ -1126,11 +1126,12 @@ int run_tg(int argc, char** argv) {
         return 1;
     }
     if (inkling.value()) {
-        if (opts.tp != 1 || opts.kv_cache_dtype != "bf16" ||
+        const bool is_rotg4 = (opts.kv_cache_dtype == "rotg4" || opts.kv_cache_dtype == "rotg4:k4v4");
+        if (opts.tp != 1 || (opts.kv_cache_dtype != "bf16" && !is_rotg4) ||
             opts.rope_factor != "auto" || !opts.compute_logits || !opts.output.empty() ||
             !opts.perf_stats_output.empty() || opts.gap_keepalive || opts.prefill_chunk != 128 ||
             opts.page_tokens != 16) {
-            fprintf(stderr, "inkling2 tg requires single GPU, BF16 KV and logits\n");
+            fprintf(stderr, "inkling2 tg requires single GPU, BF16/RotG4 KV and logits\n");
             return 2;
         }
         return shelf::bench::run_inkling({
@@ -1138,7 +1139,7 @@ int run_tg(int argc, char** argv) {
             .tokens_file = opts.tokens_file, .device = opts.devices[0], .arena_gib = opts.arena_gib,
             .context = static_cast<std::size_t>(opts.context), .tokens = static_cast<std::size_t>(opts.tokens),
             .warmup = static_cast<std::size_t>(opts.warmup), .offset = static_cast<std::size_t>(opts.tokens_offset),
-            .greedy = opts.mode == "greedy", .dump = {}, .compare = {}}, *inkling.value());
+            .greedy = opts.mode == "greedy", .rotg4_kv = is_rotg4, .dump = {}, .compare = {}}, *inkling.value());
     }
 
     roctx_pause();
