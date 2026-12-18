@@ -1,0 +1,16 @@
+/* shelf.css — shelf-ui の薄い調整層。土台は Strata の設計システム（tokens/components/app css）。
+   Based on Strata (MIT, https://github.com/Niko1221/Strata). */
+
+.st-header__brand { letter-spacing: 0.08em; }
+
+/* monitor タイル: 中身は行で並べる（GPU0 / GPU1）*/
+.metric-card .metric-row { display: flex; justify-content: space-between; gap: var(--st-s-3); align-items: baseline; }
+.metric-card .metric-row + .metric-row { margin-top: 2px; }
+.metric-card .metric-label { color: var(--st-ink-muted, inherit); font-size: var(--st-fs-sm, 0.85rem); }
+.metric-card .metric-value { font-variant-numeric: tabular-nums; }
+.metric-card .metric-sub { margin-top: var(--st-s-2); }
+
+/* thinking（推理）はたたんで見せる — Strata の st-collapse を使えないので簡易版 */
+.st-msg__thinking { margin-bottom: var(--st-s-3); }
+.st-msg__thinking summary { cursor: pointer; color: var(--st-ink-muted, inherit); font-size: var(--st-fs-sm, 0.85rem); }
+.st-msg__thinking pre { white-space: pre-wrap; }
