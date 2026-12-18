@@ -291,6 +291,7 @@ struct Mistral5Config {
     std::uint32_t n_kv_heads = 0u;
     float norm_eps = 1e-5f;
     std::uint32_t vocab_size = 0u;
+    std::uint32_t vision_layers = 0u;
     bool tied_embeddings = false;
     std::uint32_t max_position_embeddings = 0u;
     bool nope = true;

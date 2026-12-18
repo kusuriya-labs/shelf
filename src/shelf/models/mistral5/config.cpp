@@ -468,6 +468,16 @@ Result<Mistral5Config> parse_config_json(const std::string& json_text) try {
 
     Mistral5Config cfg{};
     cfg.dim = read_u32(j, "dim");
+    if (j.contains("vision_encoder") && j.at("vision_encoder").is_object()) {
+        const auto& vision = j.at("vision_encoder");
+        if (vision.contains("num_hidden_layers") && vision.at("num_hidden_layers").is_number_unsigned() &&
+            vision.at("num_hidden_layers") <= 1024u && vision.contains("image_token_id") &&
+            vision.at("image_token_id") == 10 && vision.contains("image_break_token_id") &&
+            vision.at("image_break_token_id") == 12 && vision.contains("image_end_token_id") &&
+            vision.at("image_end_token_id") == 13) {
+            cfg.vision_layers = vision.at("num_hidden_layers").get<std::uint32_t>();
+        }
+    }
     cfg.n_layers = read_u32(j, "n_layers");
     cfg.head_dim = read_u32(j, "head_dim");
     cfg.hidden_dim = read_u32(j, "hidden_dim");

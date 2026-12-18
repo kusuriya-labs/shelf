@@ -26,6 +26,48 @@ Status hip_check(hipError_t err, const char* what, const char* file, int line) {
     return Status::hip_error(what, hipGetErrorString(err), file, line);
 }
 
+Status replace_image_rows(RankResidency& rr, const Mistral5Config& cfg, ImageRows images,
+                          std::uint32_t base, std::uint32_t rows, const bf16_t* previous = nullptr) {
+    static const auto indices = [] {
+        std::array<std::int32_t, 65535> ids{};
+        std::iota(ids.begin(), ids.end(), 0);
+        return ids;
+    }();
+    auto& ws = rr.ws;
+    const auto& mtp = rr.weights.mtp;
+    const auto dim = cfg.dim;
+    auto pos = images.positions;
+    std::size_t i = std::lower_bound(pos.begin(), pos.end(), base) - pos.begin();
+    while (i < pos.size() && pos[i] < base + rows) {
+        const auto first = i;
+        const auto offset = static_cast<std::size_t>(pos[first] - base) * dim;
+        do {
+            ++i;
+        } while (i < pos.size() && pos[i] < base + rows && pos[i] == pos[i - 1] + 1);
+        const auto n = static_cast<std::uint32_t>(i - first);
+        auto err = hipMemcpyAsync(ws.mixer_in, images.embeddings.data() + first * dim,
+                                  static_cast<std::size_t>(n) * dim * sizeof(bf16_t),
+                                  hipMemcpyHostToDevice, rr.stream);
+        if (err == hipSuccess) {
+            err = hipMemcpyAsync(ws.token_ids, indices.data(), n * sizeof(std::int32_t),
+                                 hipMemcpyHostToDevice, rr.stream);
+        }
+        if (err != hipSuccess) return hip_check(err, "mistral5: upload image rows", __FILE__, __LINE__);
+        if (previous) {
+            err = launch_mtp_embed_rmsnorm_concat_bf16(
+                ws.mixer_in, ws.token_ids, previous + offset,
+                mtp.use_megatron_norm ? static_cast<const bf16_t*>(mtp.norm_e.data) : nullptr,
+                mtp.use_megatron_norm ? static_cast<const bf16_t*>(mtp.norm_h.data) : nullptr,
+                ws.mtp_concat + 2 * offset, n, dim, cfg.norm_eps, mtp.use_megatron_norm, rr.stream);
+        } else {
+            err = launch_embed_replicate(ws.mixer_in, ws.token_ids,
+                ws.residual_streams + offset * cfg.num_streams(), n, dim, cfg.num_streams(), rr.stream);
+        }
+        if (err != hipSuccess) return hip_check(err, "mistral5: replace image rows", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
 template <typename Submit>
 hipGraphExec_t capture_graph(hipStream_t stream, Submit submit) {
     if (hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) != hipSuccess) {
@@ -602,7 +644,7 @@ Status Executor::run_rank_chunk(
     std::uint32_t num_lanes,
     std::uint32_t slot_id,
     bool compute_logits,
-    bool dcp_packed_topk) {
+    bool dcp_packed_topk, ImageRows images) {
     const Mistral5Config& cfg = residency_->config;
     RankResidency& rr = residency_->ranks[rank];
     const TpShardPlan& tp = rr.tp;
@@ -676,6 +718,11 @@ Status Executor::run_rank_chunk(
         }
     }
     if (!st.ok()) return st;
+
+    if (!images.positions.empty()) {
+        st = replace_image_rows(rr, cfg, images, base_pos, rows);
+        if (!st.ok()) return st;
+    }
 
     const auto& blocks = rr.weights.blocks;
     auto launch_wr_transition = [&](
@@ -1886,7 +1933,7 @@ Status Executor::forward_chunk(
     bool include_argmax,
     bool record_gdp_snapshots,
     std::uint32_t slot_id,
-    bool compute_logits) {
+    bool compute_logits, ImageRows images) {
     const std::uint32_t rows = static_cast<std::uint32_t>(chunk.size());
     const std::uint32_t base_pos = slot_pool_.uses_page_table()
         ? slot_pool_.slot(slot_id).seq_len
@@ -1903,7 +1950,7 @@ Status Executor::forward_chunk(
     }
 
     const bool can_graph =
-        compute_logits &&
+        images.positions.empty() && compute_logits &&
         (!slot_pool_.prefix_config().max_entries || slot_pool_.uses_page_table()) &&
         residency_->max_concurrent_requests == 1u &&
         slot_id == 0u &&
@@ -2012,7 +2059,7 @@ Status Executor::forward_chunk(
         st = run_rank_chunk(
             rank, rows, base_pos, all_logits, include_argmax,
             false, nullptr, sparse_topk_active,
-            record_gdp_snapshots, nullptr, 1u, slot_id, compute_logits, dcp_packed_topk);
+            record_gdp_snapshots, nullptr, 1u, slot_id, compute_logits, dcp_packed_topk, images);
         if (!st.ok()) return st;
         if (slot_id == 0u) rr.state.seq_len = base_pos + rows;
         return Status::make_ok();
@@ -2149,7 +2196,7 @@ Status Executor::run_mtp_rank_chunk(
     bool gather_last_per_lane,
     bool gather_slot_prev_hidden,
     bool skip_logits_store,
-    bool dcp_packed_topk) {
+    bool dcp_packed_topk, ImageRows images) {
     const Mistral5Config& cfg = residency_->config;
     RankResidency& rr = residency_->ranks[rank];
     const TpShardPlan& tp = rr.tp;
@@ -2228,6 +2275,11 @@ Status Executor::run_mtp_rank_chunk(
             "mistral5: mtp embed_rmsnorm_concat_bf16", __FILE__, __LINE__);
     }
     if (!st.ok()) return st;
+
+    if (!images.positions.empty()) {
+        st = replace_image_rows(rr, cfg, images, base_mtp_pos + 1u, rows, h_prev_ptr);
+        if (!st.ok()) return st;
+    }
 
     st = run_linear_single(mtp.linear, ws.mtp_concat, ws.mtp_x, "mistral5: mtp_linear");
     if (!st.ok()) return st;
@@ -2818,7 +2870,7 @@ Status Executor::forward_mtp_chunk(
     bool compute_last_top2,
     bool use_target_final_hidden_as_prev,
     std::uint32_t slot_id,
-    bool skip_logits_store) {
+    bool skip_logits_store, ImageRows images) {
     const std::uint32_t rows = static_cast<std::uint32_t>(tokens.size());
     const std::uint32_t base_mtp_pos = !slot_pool_.uses_page_table()
         ? residency_->ranks[0].state.mtp_seq_len
@@ -2841,7 +2893,7 @@ Status Executor::forward_mtp_chunk(
         use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, base_mtp_pos + rows - 1u);
 
     const bool can_graph =
-        slot_id == 0u &&
+        images.positions.empty() && slot_id == 0u &&
         residency_->max_concurrent_requests == 1u &&
         residency_->graph_enabled &&
         graph_cache_ != nullptr &&
@@ -2946,7 +2998,7 @@ Status Executor::forward_mtp_chunk(
         st = run_mtp_rank_chunk(
             rank, rows, base_mtp_pos, compute_last_logits, compute_last_top2,
             use_target_final_hidden_as_prev, false, nullptr, sparse_topk_active,
-            nullptr, 1u, slot_id, false, false, skip_logits_store, dcp_packed_topk);
+            nullptr, 1u, slot_id, false, false, skip_logits_store, dcp_packed_topk, images);
         if (!st.ok()) return st;
         if (slot_id == 0u) rr.state.mtp_seq_len = base_mtp_pos + rows;
         return Status::make_ok();
@@ -3248,10 +3300,13 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
 Result<std::int32_t> Executor::prefill_speculative(
     std::span<const std::int32_t> prompt,
     const runtime::SamplingConfig& sampling,
-    std::uint64_t sample_index, SamplingContext context) {
+    std::uint64_t sample_index, SamplingContext context, ImageRows images) {
     const Status valid = validate_tokens(prompt);
     if (!valid.ok()) return valid;
     const std::uint32_t max_rows = residency_->ranks[0].ws.max_batch_rows;
+    if (!images.valid_for(prompt, residency_->config) || (!images.positions.empty() && seq_len())) {
+        return Status::invalid_argument("mistral5: invalid image embeddings", __FILE__, __LINE__);
+    }
     if (mtp_enabled() && (seq_len() != 0u || mtp_seq_len() != 0u)) {
         return Status::invalid_state("mistral5: reset before speculative prefill", __FILE__, __LINE__);
     }
@@ -3269,18 +3324,18 @@ Result<std::int32_t> Executor::prefill_speculative(
             is_last && is_greedy,
             false,
             0u,
-            is_last);
+            is_last, images);
         if (!st.ok()) return st;
 
         if (sync_mtp) {
             if (!is_last) {
                 st = forward_mtp_chunk(
-                    prompt.subspan(off + 1u, n), false, false, true);
+                    prompt.subspan(off + 1u, n), false, false, true, 0u, false, images);
                 if (!st.ok()) return st;
             } else {
                 if (n > 1u) {
                     st = forward_mtp_chunk(
-                        prompt.subspan(off + 1u, n - 1u), false, false, true);
+                        prompt.subspan(off + 1u, n - 1u), false, false, true, 0u, false, images);
                     if (!st.ok()) return st;
                 }
                 st = team_->run([&](std::uint32_t rank) -> Status {
@@ -3991,7 +4046,7 @@ Result<std::int32_t> Executor::prefill_slot(
     const runtime::SamplingConfig& sampling,
     std::uint64_t sample_index,
     bool sync_mtp,
-    std::vector<float>* last_logits, SamplingContext context) {
+    std::vector<float>* last_logits, SamplingContext context, ImageRows images) {
     if (shut_down_ || residency_ == nullptr) {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
     }
@@ -4011,10 +4066,13 @@ Result<std::int32_t> Executor::prefill_slot(
     if (slot.seq_len != 0u || prompt.size() != slot.prompt_len || prompt.size() > max_seq) {
         return Status::invalid_argument("mistral5: invalid slot prefill length", __FILE__, __LINE__);
     }
+    if (!images.valid_for(prompt, residency_->config)) {
+        return Status::invalid_argument("mistral5: invalid image embeddings", __FILE__, __LINE__);
+    }
     const bool do_mtp = sync_mtp && mtp_enabled();
     const auto& cache = slot_pool_.prefix_config();
     Status st = Status::make_ok();
-    if (const auto* hit = slot_pool_.attach_prefix(slot_id, prompt)) {
+    if (const auto* hit = images.positions.empty() ? slot_pool_.attach_prefix(slot_id, prompt) : nullptr) {
         const bool reseed = do_mtp && hit->next_token != prompt[slot.seq_len];
         st = transfer_prefix(slot_id, do_mtp, 0, prompt, hit);
         if (!st.ok()) return st;
@@ -4047,7 +4105,7 @@ Result<std::int32_t> Executor::prefill_slot(
     while (off < prompt.size()) {
         auto end = std::min<std::size_t>(off + max_rows, prompt.size());
         bool save = false;
-        if (cache.max_entries && off < tail) {
+        if (images.positions.empty() && cache.max_entries && off < tail) {
             auto boundary = tail;
             if (cache.save_interval)
                 boundary = std::min(tail, (off / cache.save_interval + 1) * cache.save_interval);
@@ -4062,20 +4120,20 @@ Result<std::int32_t> Executor::prefill_slot(
             is_last && is_greedy,
             false,
             slot_id,
-            is_last);
+            is_last, images);
         if (!st.ok()) return st;
         slot.seq_len += static_cast<std::uint32_t>(n);
 
         if (do_mtp) {
             if (!is_last) {
                 st = forward_mtp_chunk(
-                    prompt.subspan(off + 1u, n), false, false, true, slot_id);
+                    prompt.subspan(off + 1u, n), false, false, true, slot_id, false, images);
                 if (!st.ok()) return st;
                 slot.mtp_seq_len += static_cast<std::uint32_t>(n);
             } else {
                 if (n > 1u) {
                     st = forward_mtp_chunk(
-                        prompt.subspan(off + 1u, n - 1u), false, false, true, slot_id);
+                        prompt.subspan(off + 1u, n - 1u), false, false, true, slot_id, false, images);
                     if (!st.ok()) return st;
                     slot.mtp_seq_len += static_cast<std::uint32_t>(n - 1u);
                 }

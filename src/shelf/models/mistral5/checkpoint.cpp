@@ -30,6 +30,24 @@ bool is_safe_relative_path(const std::filesystem::path& p) {
     return true;
 }
 
+bool has_vision_weights(const CheckpointIndex& index, std::uint32_t layers) {
+    if (!layers) return false;
+    for (const auto* key : {"vision_encoder.patch_conv.weight", "vision_encoder.ln_pre.weight",
+                            "pre_mm_projector_norm.weight", "patch_merger.merging_layer.weight",
+                            "vision_language_adapter.w_in.weight", "vision_language_adapter.w_out.weight"}) {
+        if (!index.has_tensor(key)) return false;
+    }
+    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        const auto prefix = "vision_encoder.transformer.layers." + std::to_string(layer) + ".";
+        for (const auto* key : {"attention_norm", "ffn_norm", "attention.wq", "attention.wk",
+                                "attention.wv", "attention.wo", "feed_forward.w1",
+                                "feed_forward.w2", "feed_forward.w3"}) {
+            if (!index.has_tensor(prefix + key + ".weight")) return false;
+        }
+    }
+    return true;
+}
+
 bool is_skipped_stage1_tensor(const std::string& name) {
     return name.rfind("vision_encoder.", 0) == 0 ||
            name.rfind("vision_language_adapter.", 0) == 0 ||
@@ -1284,6 +1302,7 @@ Result<RankCheckpoint> load_rank_checkpoint(
     auto idx_res = CheckpointIndex::open(model_dir);
     if (!idx_res.ok()) return idx_res.status();
     const CheckpointIndex index = idx_res.release();
+    if (!has_vision_weights(index, cfg.vision_layers)) cfg.vision_layers = 0u;
 
     // Auto-detect routed expert format directly from checkpoint tensors if not already marked.
     for (const auto& bspec : cfg.blocks) {

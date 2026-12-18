@@ -3400,6 +3400,24 @@ int main(int argc, char** argv) {
             ctx.check(p_r4_s16.ok() && p_r4_s16.value().rotg4.sink_tokens == 16u, "parse rotg4:k4v4:s16");
             ctx.check(!p_bad.ok(), "reject invalid rotg4:k3v4");
 
+            Mistral5Config image_cfg{};
+            image_cfg.dim = 2;
+            const std::vector<std::int32_t> ids{1, 10, 12, 10, 13};
+            std::vector<std::uint32_t> positions{1, 3};
+            std::vector<shelf::bf16_t> embeddings(4);
+            ImageRows images{positions, embeddings};
+            ctx.check(!images.valid_for(ids, image_cfg), "画像重みがない場合は拒否する");
+            image_cfg.vision_layers = 2;
+            ctx.check(images.valid_for(ids, image_cfg), "画像行だけを置換する");
+            positions[1] = 2;
+            ctx.check(!images.valid_for(ids, image_cfg), "行区切りは置換できない");
+            positions[1] = 3;
+            images.positions = images.positions.first(1);
+            images.embeddings = images.embeddings.first(2);
+            ctx.check(!images.valid_for(ids, image_cfg), "画像行の不足を拒否する");
+            embeddings[1].data = 0x7fc0;
+            ctx.check(!ImageRows{positions, embeddings}.valid_for(ids, image_cfg), "非有限の埋め込みを拒否する");
+
             auto cfg95_r = parse_config_json(build_real_72l_params_json());
             ctx.check(cfg95_r.ok(), "parse 95B config");
             Mistral5Config cfg95 = cfg95_r.release();

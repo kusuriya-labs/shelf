@@ -30,6 +30,8 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 `--max-seq-len` はリクエストごとの上限で、複数のリクエストは空き VRAM に合わせて確保したページを共有する。`stats` の `kv.capacity_tokens` で合計容量を確認できる。Mistral 5 で `--arena-gib` を正の値に固定した場合はページを自動削減せず、全スロット分の見積もりが指定容量を超えると起動前にエラーを返す。モデルの学習範囲を超える設定での出力品質は保証されない。`pong.capabilities` の `kv_cache_dtype` と `mtp_kv_cache_dtype` は確保済みの形式を返す。MTP 未ロード時は `disabled` と表示する。形式の変更には再起動が必要で、`reconfigure` では下書き数と動的制御のみ変更できる。
 
+画像重みを含むモデルで `mistral5 serve --vision` を指定すると、`generate` の `mm_payload_path` に [サーバー](server.md)が作成した SHLFMM01 ファイルを渡せる。`ready` と `pong` の `capabilities.vision_supported` が有効な場合に限る。入力 ID のうち `[IMG]`（10）の全位置に対応する BF16 埋め込みが必要で、区切りの 12 と 13 は置換しない。ファイルは要求完了まで保持する。画像付き要求はプレフィックスの検索と保存を行わない。単発実行と `forward_logits` はテキスト専用。
+
 `mistral5 serve` は同じプロセスに続けて送った入力の先頭が一致すると、16 トークン単位で保存した状態を再利用する。既定は `--prefix-cache 1`。無効にするには `--prefix-cache 0` を指定する。`--prefix-cache-save-interval` は 0〜65536 の 16 の倍数（既定 4096）で、0 では入力末尾のページ境界だけに保存する。`--prefix-cache-max-entries` は 1〜65535（既定 128）。ホストメモリの上限は [環境変数](env_vars.md#mistral-5)で変更できる。
 
 `done` は要求ごとに、`stats` は生成要求の累計で、再利用したトークン数 `prefix_cache_hit_tokens`、新たに処理した数 `prefix_cache_miss_tokens`、ヒットした要求数 `prefix_cache_hits` を返す。`stats` の `prefix_cache_entries`、`prefix_cache_bytes`、`prefix_cache_evictions` は保持件数、ホスト側の計上量、退避した件数を示す。`kv.used_pages` には待機中のキャッシュも含み、そのうち実行中の要求が参照していないページ数を `kv.cached_pages` で確認できる。`reconfigure` は状態と累計を消去する。単発実行では再利用しない。

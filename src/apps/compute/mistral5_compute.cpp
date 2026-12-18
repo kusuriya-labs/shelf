@@ -5,6 +5,7 @@
 
 #include <shelf/runtime/runtime_request.h>
 
+#include <shelf/engine/mm_payload.h>
 #include <shelf/io/token_ids.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/mistral5/backend.h>
@@ -73,6 +74,7 @@ void print_usage(FILE* f) {
         "  --presence-penalty P     Generated-token presence penalty (-2..2, default: 0)\n"
         "  --dyn-k MODE             auto|on|off Unified Host Dyn-K (default: auto)\n"
         "  --max-concurrent-requests N  Concurrent continuous-batching slots 1..16 (default: 1)\n"
+        "  --vision                 Accept SHLFMM01 image embeddings in serve mode (default: off)\n"
         "  --prefix-cache 0|1       Share complete prefix pages in serve mode (default: 1)\n"
         "  --prefix-cache-save-interval N  Checkpoint interval, multiple of 16 (default: 4096, 0: input tail only)\n"
         "  --prefix-cache-max-entries N  Maximum host checkpoints (default: 128)\n"
@@ -128,6 +130,7 @@ struct PendingRequest {
     Json req_id;
     bool has_request_id = false;
     std::vector<std::int32_t> prompt;
+    std::string mm_payload_path;
     std::uint32_t max_new = 32u;
     bool ignore_eos = false;
     runtime::SamplingConfig sampling{};
@@ -273,6 +276,7 @@ Json make_cancelled_pending_event(const PendingRequest& req) {
 struct Mistral5ServeMeta {
     std::uint32_t max_seq_len = 4096u;
     bool max_seq_len_auto = true;
+    bool vision = false;
     bool kv_dtype_auto = true;
     bool mtp_auto = true;
     std::uint32_t verify_budget = 0;
@@ -307,6 +311,9 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         const bool mtp_on = exec.mtp_enabled();
         const std::uint32_t mtp_d = mtp_on ? exec.max_mtp_drafts() : 0u;
         return {
+            {"vision_supported", meta.vision},
+            {"vision_gpu", false},
+            {"vision_payload_format", meta.vision ? "SHLFMM01" : "none"},
             {"prefix_cache", cache.max_entries != 0},
             {"prefix_cache_checkpoints", cache.max_entries},
             {"prefix_cache_checkpoints_auto", false},
@@ -564,6 +571,13 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 reply_json({{"event", "error"}, {"id", req_id}, {"message", "duplicate request id"}});
                 continue;
             }
+            if (req.contains("mm_payload_path") && (!meta.vision || op != "generate" ||
+                    !req.at("mm_payload_path").is_string() ||
+                    req.at("mm_payload_path").get_ref<const std::string&>().empty() ||
+                    req.at("mm_payload_path").get_ref<const std::string&>().find('\0') != std::string::npos)) {
+                reply_request({{"event", "error"}, {"id", req_id}, {"message", "unsupported or invalid mm_payload_path"}});
+                continue;
+            }
             if (op == "forward_logits") {
                 if (!active.empty() || !queued.empty()) {
                     reply_request({{"event", "error"}, {"id", req_id}, {"message", "forward_logits requires idle server"}});
@@ -642,6 +656,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 pr.req_id = req_id;
                 pr.has_request_id = has_req_id;
                 pr.prompt = parse_tokens(req, exec.config().vocab_size);
+                pr.mm_payload_path = req.value("mm_payload_path", std::string{});
                 if (!valid_generation_fields(req)) {
                     throw std::invalid_argument("invalid generation fields or per-request MTP override");
                 }
@@ -679,6 +694,21 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             ar.generated.reserve(ar.req.max_new);
             ar.post.reset_for_prompt(ar.req.post, ar.req.prompt.data(), ar.req.prompt.size());
             const auto sampling = ar.post.resolve(ar.req.sampling);
+            engine::MmPayloadHostData payload;
+            ImageRows images{};
+            if (!ar.req.mm_payload_path.empty()) {
+                engine::MmPayloadExpectation expected{};
+                expected.seq_len = static_cast<std::uint32_t>(ar.req.prompt.size());
+                expected.hidden_size = exec.config().dim;
+                std::string error;
+                if (!engine::load_mm_payload_host(ar.req.mm_payload_path, expected, payload, error)) {
+                    Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", error}};
+                    if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
+                    reply_json(ev);
+                    continue;
+                }
+                images = {payload.embed_positions, payload.embeds_bf16};
+            }
 
             if (use_multi_slot) {
                 auto slot_r = exec.acquire_slot(
@@ -692,7 +722,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 ar.slot_id = slot_r.value();
                 const auto p_t0 = std::chrono::steady_clock::now();
                 auto first_r = exec.prefill_slot(
-                    ar.slot_id, ar.req.prompt, sampling, ar.sample_idx, exec.mtp_enabled(), nullptr, ar.context());
+                    ar.slot_id, ar.req.prompt, sampling, ar.sample_idx, exec.mtp_enabled(), nullptr, ar.context(), images);
                 const auto p_t1 = std::chrono::steady_clock::now();
                 ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
@@ -713,7 +743,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 }
                 exec.reset_mtp_stats();
                 const auto p_t0 = std::chrono::steady_clock::now();
-                auto first_r = exec.prefill_speculative(ar.req.prompt, sampling, ar.sample_idx, ar.context());
+                auto first_r = exec.prefill_speculative(ar.req.prompt, sampling, ar.sample_idx, ar.context(), images);
                 const auto p_t1 = std::chrono::steady_clock::now();
                 ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
@@ -917,6 +947,7 @@ int compute(int argc, char** argv) {
             max_batch_rows = parsed;
         }
     }
+    bool vision = false;
     std::uint32_t max_concurrent_requests = 1u;
     std::uint32_t new_tokens = 32u;
     float arena_gib = 0.0f;
@@ -1014,6 +1045,8 @@ int compute(int argc, char** argv) {
                 if (!parse_u32(v, max_seq_len) || max_seq_len == 0u) return 2;
                 max_seq_len_auto = false;
             }
+        } else if (arg == "--vision") {
+            vision = true;
         } else if (arg == "--prefix-cache") {
             const char* v = need("--prefix-cache");
             if (!v || !parse_u32(v, enable_cache) || enable_cache > 1) return 2;
@@ -1114,6 +1147,7 @@ int compute(int argc, char** argv) {
     }
     const bool kv_dtype_auto = (kv_dtype == "auto");
     if (arena_gib >= static_cast<double>(std::numeric_limits<std::size_t>::max()) / (1ull << 30)) return 2;
+    if (vision && !serve_mode) return 2;
     if (model_dir.empty()) {
         print_usage(stderr);
         return 2;
@@ -1229,6 +1263,7 @@ int compute(int argc, char** argv) {
     if (serve_mode) {
         exec->configure_prefix_cache(cache);
         Mistral5ServeMeta serve_meta{};
+        serve_meta.vision = vision && exec->config().vision_layers != 0;
         serve_meta.verify_budget = verify_budget;
         serve_meta.budget_policy = budget_policy;
         serve_meta.presence_penalty = sc.presence_penalty;

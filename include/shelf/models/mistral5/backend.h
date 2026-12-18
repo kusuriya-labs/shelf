@@ -21,6 +21,26 @@ namespace shelf::mistral5 {
 inline constexpr std::int32_t kMistral5BosTokenId = 1;
 inline constexpr std::int32_t kMistral5EosTokenId = 2;
 
+struct ImageRows {
+    std::span<const std::uint32_t> positions{};
+    std::span<const bf16_t> embeddings{};
+
+    bool valid_for(std::span<const std::int32_t> prompt, const Mistral5Config& cfg) const noexcept {
+        if (positions.empty()) return embeddings.empty();
+        if (!cfg.vision_layers || !cfg.dim || positions.size() > prompt.size() ||
+            embeddings.size() != positions.size() * cfg.dim) return false;
+        std::size_t image = 0;
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            if (prompt[i] == 10 && (image == positions.size() || positions[image++] != i)) return false;
+        }
+        if (image != positions.size()) return false;
+        for (const auto value : embeddings) {
+            if ((value.data & 0x7f80u) == 0x7f80u) return false;
+        }
+        return true;
+    }
+};
+
 struct BackendConfig {
     std::vector<int> devices;
     std::uint32_t max_seq_len = 2048u;
@@ -103,7 +123,7 @@ public:
     Result<std::int32_t> prefill_speculative(
         std::span<const std::int32_t> prompt,
         const runtime::SamplingConfig& sampling,
-        std::uint64_t sample_index, SamplingContext context = {});
+        std::uint64_t sample_index, SamplingContext context = {}, ImageRows images = {});
 
     Result<SpeculativeRoundResult> speculative_decode_round(
         std::int32_t pending_token,
@@ -123,7 +143,7 @@ public:
         const runtime::SamplingConfig& sampling,
         std::uint64_t sample_index,
         bool sync_mtp,
-        std::vector<float>* last_logits = nullptr, SamplingContext context = {});
+        std::vector<float>* last_logits = nullptr, SamplingContext context = {}, ImageRows images = {});
     Result<std::vector<BatchDecodeLaneOutput>> batched_ar_decode_step(
         std::span<const BatchDecodeLaneInput> lanes);
     Result<std::vector<BatchDecodeLaneOutput>> batched_speculative_decode_round(
@@ -149,7 +169,7 @@ private:
         bool include_argmax = false,
         bool record_gdp_snapshots = false,
         std::uint32_t slot_id = 0u,
-        bool compute_logits = true);
+        bool compute_logits = true, ImageRows images = {});
     Status forward_batch(
         const Mistral5BatchDescriptor& host_desc,
         bool all_logits,
@@ -169,7 +189,7 @@ private:
         std::uint32_t num_lanes = 1u,
         std::uint32_t slot_id = 0u,
         bool compute_logits = true,
-        bool dcp_packed_topk = false);
+        bool dcp_packed_topk = false, ImageRows images = {});
 
     Status forward_mtp_chunk(
         std::span<const std::int32_t> tokens,
@@ -177,7 +197,7 @@ private:
         bool compute_last_top2,
         bool use_target_final_hidden_as_prev,
         std::uint32_t slot_id = 0u,
-        bool skip_logits_store = false);
+        bool skip_logits_store = false, ImageRows images = {});
     Status forward_mtp_batch(
         const Mistral5BatchDescriptor& host_desc,
         bool compute_last_logits,
@@ -201,7 +221,7 @@ private:
         bool gather_last_per_lane = false,
         bool gather_slot_prev_hidden = false,
         bool skip_logits_store = false,
-        bool dcp_packed_topk = false);
+        bool dcp_packed_topk = false, ImageRows images = {});
 
     Status commit_verify_state(
         std::uint32_t base_pos,
