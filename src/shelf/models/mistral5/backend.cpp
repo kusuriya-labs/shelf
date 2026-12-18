@@ -439,20 +439,42 @@ std::int32_t sample_logits_cpu(
     }
 
     std::vector<std::pair<float, std::int32_t>> probs;
-    probs.reserve(n);
     double sum_exp = 0.0;
-    for (std::size_t i = 0u; i < n; ++i) {
-        const float p = static_cast<float>(std::exp((static_cast<double>(logits[i]) - max_val) * inv_temp));
-        probs.emplace_back(p, static_cast<std::int32_t>(i));
-        sum_exp += static_cast<double>(p);
+    const bool min_p_prefilter = (sampling.top_k == 0u && sampling.min_p > 0.0f && sampling.top_p >= 1.0f);
+    if (min_p_prefilter) {
+        const double log_min_p_floor = std::log(static_cast<double>(sampling.min_p)) - 1e-3;
+        probs.reserve(64u);
+        for (std::size_t i = 0u; i < n; ++i) {
+            const double scaled = (static_cast<double>(logits[i]) - max_val) * inv_temp;
+            if (scaled < log_min_p_floor) continue;
+            const float p = static_cast<float>(std::exp(scaled));
+            if (logits[i] == max_val || p >= sampling.min_p) {
+                probs.emplace_back(p, static_cast<std::int32_t>(i));
+                sum_exp += static_cast<double>(p);
+            }
+        }
+    } else {
+        probs.reserve(n);
+        for (std::size_t i = 0u; i < n; ++i) {
+            const float p = static_cast<float>(std::exp((static_cast<double>(logits[i]) - max_val) * inv_temp));
+            probs.emplace_back(p, static_cast<std::int32_t>(i));
+            sum_exp += static_cast<double>(p);
+        }
     }
     const float inv_sum = sum_exp > 0.0 ? static_cast<float>(1.0 / sum_exp) : 1.0f;
     for (auto& kv : probs) kv.first *= inv_sum;
 
-    std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) {
+    const auto cmp_prob = [](const auto& a, const auto& b) {
         if (a.first != b.first) return a.first > b.first;
         return a.second < b.second;
-    });
+    };
+    if (sampling.top_k > 0u && sampling.top_k < probs.size()) {
+        std::partial_sort(probs.begin(), probs.begin() + static_cast<std::ptrdiff_t>(sampling.top_k),
+                          probs.end(), cmp_prob);
+        probs.resize(sampling.top_k);
+    } else {
+        std::sort(probs.begin(), probs.end(), cmp_prob);
+    }
 
     std::size_t keep = probs.size();
     if (sampling.top_k > 0u && sampling.top_k < keep) {
