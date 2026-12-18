@@ -32,7 +32,9 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 標準入出力で複数の要求を処理するときは `shelf-compute mistral5 serve --model-dir /path/to/model --device 0,1 --max-concurrent-requests 8` のように起動する。同時要求数は 1〜16、既定は 1。各行の `generate` に異なる `request_id`（非負整数または空でない文字列）を指定し、取り消すときは同じ ID を `cancel` に渡す。完了前に ID を再利用しない。ページの空きが足りない要求は先着順で待機する。`stats` の `kv.used_pages`、`queued_requests`、`graph_fallbacks` で使用状況を確認できる。
 
-MTP と Dyn-K は起動時に指定する。Dyn-K 有効時に同時にデコードする要求が 2 件以上になると、下書きは最大 2 個に固定する。設定した上限と残りの生成長が優先される。要求ごとの `mtp_drafts` と `dyn_k` は指定できない。実行中および待機中の要求が 0 件の待機状態に限り、制御コマンド `{"type":"reconfigure","id":"...","mtp_drafts":0..3,"dyn_k":true|false}`（`"op":"reconfigure"` も可）で重みを再読み込みせずに MTP と Dyn-K 設定を切り替えられる。実行中または待機中の要求がある場合はエラーを返し、設定を変更しない。MTP 重みを読み込んでいない起動構成（`--mtp-drafts 0` 等）では `mtp_drafts > 0` を拒否する。
+MTP と Dyn-K は起動時に指定する。Dyn-K 有効時に同時にデコードする要求が 2 件以上になると、下書きは最大 2 個に固定する。設定した上限と残りの生成長が優先される。要求ごとの `mtp_drafts` と `dyn_k` は指定できない。
+
+実行中と待機中の要求がともに 0 件のときは、重みを再読み込みせずに `{"op":"reconfigure","id":"r1","mtp_drafts":2,"dyn_k":false}` で設定を切り替えられる。`"type":"reconfigure"` も使える。`mtp_drafts`（整数 0〜3）と `dyn_k`（真偽値または `"auto"`、`"on"`、`"off"`）の少なくとも一方を指定する。省略した設定は維持される。成功時は MTP 統計をリセットして `reconfigured` を返す。処理中や待機中の要求がある場合、不正な値を指定した場合、MTP 重みを読み込まずに起動して MTP または Dyn-K を有効にしようとした場合は、設定を変更せずに `error` を返す。
 
 ## Inkling-2-Mini テキスト実行（実験的）
 

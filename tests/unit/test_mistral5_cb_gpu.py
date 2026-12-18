@@ -105,13 +105,19 @@ class _ServeSession:
         return pending, done
 
     def close(self) -> str:
-        self.send({"op": "shutdown"})
-        if self.proc.stdin is not None:
-            self.proc.stdin.close()
-        if self.proc.stdout is not None:
-            for _ in self.proc.stdout:
+        try:
+            self.send({"op": "shutdown"})
+            while self.read_event().get("event") != "shutdown":
                 pass
-        rc = self.proc.wait(timeout=30)
+        finally:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+            try:
+                rc = self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+                raise
         stderr = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
         assert rc == 0, f"serve exited with rc={rc}, stderr={stderr}"
         return stderr
@@ -231,24 +237,35 @@ def test_mistral5_cb_mxfp4_tiny_scale_shrinking_and_reconfigure(tmp_path: Path) 
         st = cli.stats()
         assert st["mtp_enabled"] is True and st["max_mtp_drafts"] == 3 and st["dyn_k_enabled"] is True
 
+        for patch in [{}, {"mtp_drafts": -1}, {"mtp_drafts": 2**64 - 1}, {"dyn_k": 1}]:
+            cli.send({"op": "reconfigure", "id": "bad", **patch})
+            err = cli.read_event()
+            assert err["event"] == "error" and err["id"] == "bad"
+            assert cli.stats() == st
+        for md in [0, 3]:
+            cli.send({"op": "reconfigure", "mtp_drafts": md})
+            ev = cli.read_event()
+            assert ev["event"] == "reconfigured" and ev["dyn_k_enabled"] == bool(md)
+
         max_lens = [2, 3, 5, 8, 13, 21, 27, 29]
         for mode_name, md, dk in [("mtp_k2", 2, False), ("dyn_k", 3, True)]:
             cli.send({"type": "reconfigure", "id": f"rc-{mode_name}", "mtp_drafts": md, "dyn_k": dk})
             ev = cli.read_event()
             assert ev["event"] == "reconfigured" and ev["ok"] is True
             for rep, seed in enumerate([42, 43, 44]):
+                limits = [2, 21, 3, 27, 5, 13, 8, 29] if rep == 2 else max_lens
                 toks, dones = cli.run_batch([{
                     "op": "generate",
                     "id": f"rag-{mode_name}-r{rep}-s{i}",
                     "input_ids": prompts[i],
-                    "max_new_tokens": max_lens[i],
+                    "max_new_tokens": limits[i],
                     "temperature": 0.8,
                     "seed": seed,
                     "ignore_eos": True,
                 } for i in range(8)])
                 for i in range(8):
                     rid = f"rag-{mode_name}-r{rep}-s{i}"
-                    assert len(toks[rid]) == max_lens[i]
+                    assert len(toks[rid]) == limits[i]
                     assert dones[rid]["finish_reason"] == "length"
             st = cli.stats()
             assert st["kv"]["used_pages"] == 0 and st["graph_fallbacks"] == 0
@@ -261,6 +278,9 @@ def test_mistral5_cb_mxfp4_tiny_scale_shrinking_and_reconfigure(tmp_path: Path) 
         cli0.send({"type": "reconfigure", "id": "rc-nomtp", "mtp_drafts": 2})
         ev = cli0.read_event()
         assert ev["event"] == "error" and ev["id"] == "rc-nomtp" and "not loaded" in ev["message"]
+        cli0.send({"op": "reconfigure", "id": "rc-nodyn", "dyn_k": True})
+        ev = cli0.read_event()
+        assert ev["event"] == "error" and ev["id"] == "rc-nodyn" and "not loaded" in ev["message"]
         st0 = cli0.stats()
         assert st0["mtp_enabled"] is False and st0["max_mtp_drafts"] == 0
     finally:

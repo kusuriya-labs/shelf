@@ -2757,6 +2757,12 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 8; ++r) {
                 slow[0].observe_round(0u, 3u);
             }
+            for (int r = 2; r < 4; ++r) cold[0].observe_round(0u, 3u);
+            ctx.check(plan_mistral5_dyn_k(cold, pol).per_session_k[0] == 1u,
+                      "Dyn-K は 4 回の全棄却後も 1 個を試す");
+            for (int r = 0; r < 4; ++r) cold[0].observe_round(1u, 1u);
+            ctx.check(plan_mistral5_dyn_k(cold, pol).per_session_k[0] == 3u,
+                      "受理率が回復すると Dyn-K は 3 個に戻る");
             const auto pslow = plan_mistral5_dyn_k(slow, pol);
             ctx.check(pslow.per_session_k[0] == 0u,
                       "S4 Dyn-K drops to K=0 after sustained 8-round acceptance collapse");
@@ -3137,6 +3143,17 @@ int main(int argc, char** argv) {
                           nlohmann::json{{"type", "reconfigure"}, {"mtp_drafts", 4}},
                           true, 3u, true, rr, err),
                       "A652 parse_reconfigure_request rejects mtp_drafts > 3");
+            for (const auto& invalid : nlohmann::json::parse(
+                     R"([{},{"mtp_drafts":-1},{"mtp_drafts":18446744073709551615},{"mtp_drafts":2.0},{"mtp_drafts":true}])")) {
+                rr = {2, DynKMode::On};
+                ctx.check(!parse_reconfigure_request(invalid, true, 3u, false, rr, err) &&
+                              rr.mtp_drafts == 2 && rr.dyn_k_mode == DynKMode::On,
+                          "reconfigure は空の変更や不正な下書き数を拒否して設定を維持する");
+            }
+            ctx.check(!parse_reconfigure_request(
+                          nlohmann::json{{"op", "reconfigure"}, {"dyn_k", true}},
+                          false, 0u, false, rr, err),
+                      "MTP 重みがなければ Dyn-K の有効化を拒否する");
             ctx.check(!parse_reconfigure_request(
                           nlohmann::json{{"type", "reconfigure"}, {"dyn_k", 1}},
                           true, 3u, true, rr, err),

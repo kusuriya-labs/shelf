@@ -379,7 +379,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                 if (!parse_reconfigure_request(
                         req, exec.residency().mtp_loaded,
                         exec.mtp_enabled() ? exec.max_mtp_drafts() : 0u,
-                        exec.dyn_k_enabled(), patch, err_msg)) {
+                        exec.dyn_k_configured(), patch, err_msg)) {
                     reply_request({{"event", "error"}, {"id", req_id}, {"message", err_msg}});
                     continue;
                 }

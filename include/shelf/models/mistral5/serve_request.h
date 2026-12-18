@@ -81,19 +81,18 @@ inline bool parse_reconfigure_request(
             return false;
         }
     }
+    if (!req.contains("mtp_drafts") && !req.contains("dyn_k")) {
+        error_message = "reconfigure requires mtp_drafts or dyn_k";
+        return false;
+    }
     std::int32_t drafts = static_cast<std::int32_t>(current_mtp_drafts);
     if (req.contains("mtp_drafts")) {
         const auto& md = req.at("mtp_drafts");
-        if (!md.is_number_integer()) {
-            error_message = "mtp_drafts must be an integer in -1..3";
+        if (!md.is_number_integer() || md.get<std::uint64_t>() > kMistral5MaxMtpDepth) {
+            error_message = "mtp_drafts must be an integer in 0..3";
             return false;
         }
-        const std::int64_t v = md.get<std::int64_t>();
-        if (v < -1 || v > static_cast<std::int64_t>(kMistral5MaxMtpDepth)) {
-            error_message = "mtp_drafts must be in -1..3";
-            return false;
-        }
-        drafts = static_cast<std::int32_t>(v);
+        drafts = md.get<std::int32_t>();
     }
     if (drafts > 0 && !mtp_loaded) {
         error_message = "MTP weights are not loaded";
@@ -115,6 +114,10 @@ inline bool parse_reconfigure_request(
             error_message = "dyn_k must be a boolean or auto|on|off";
             return false;
         }
+    }
+    if (!mtp_loaded && req.contains("dyn_k") && resolve_dyn_k_enabled(mode)) {
+        error_message = "MTP weights are not loaded";
+        return false;
     }
     out.mtp_drafts = drafts;
     out.dyn_k_mode = mode;
