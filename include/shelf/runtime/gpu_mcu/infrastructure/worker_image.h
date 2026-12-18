@@ -34,5 +34,6 @@ struct GpuMcuWorkerImage {
 
 GpuMcuWorkerImage gpu_mcu_worker_image();
 GpuMcuWorkerImage gpu_mcu_fsm_kernel_image();
+GpuMcuWorkerImage gpu_mcu_inkling2_exl3_decode_image();
 
 }

@@ -77,6 +77,36 @@ public:
             return out;
         }
         auto& req = *active_;
+        if (req.generated > 0u && executor_.mcu_decode()) {
+            const std::size_t rem = req.max_new_tokens - req.generated;
+            const std::size_t steps = std::min<std::size_t>(rem, inkling2::inkling2_mcu_burst_cap());
+            auto burst = executor_.decode_greedy_burst(req.last_token, steps, true);
+            if (!burst.ok()) return burst.status();
+            const auto& toks = burst.value();
+            for (std::size_t i = 0; i < toks.size(); ++i) {
+                const std::uint32_t token = toks[i];
+                req.last_token = token;
+                ++req.generated;
+                const bool hit_eos = config_.eos_token == token;
+                const bool hit_limit = req.generated >= req.max_new_tokens;
+                runtime::StepTokenEvent ev;
+                ev.id = req.id;
+                ev.token = static_cast<std::int32_t>(token);
+                ev.finished = hit_eos || hit_limit;
+                if (hit_eos) {
+                    ev.finish_reason = runtime::FinishReason::Eos;
+                } else if (hit_limit) {
+                    ev.finish_reason = runtime::FinishReason::MaxNewTokens;
+                }
+                out.events.push_back(std::move(ev));
+                if (hit_eos || hit_limit) {
+                    active_.reset();
+                    out.idle = true;
+                    break;
+                }
+            }
+            return out;
+        }
         Result<std::vector<float>> logits = req.generated == 0u
             ? executor_.forward(req.prompt, inkling2::Executor::Output::Last)
             : executor_.forward(std::span<const std::uint32_t>(&req.last_token, 1u),

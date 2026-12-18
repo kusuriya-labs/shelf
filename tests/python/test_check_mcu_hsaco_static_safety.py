@@ -355,6 +355,36 @@ amdhsa.kernels:
             )
             self.assertTrue(len(viols_bad) > 0, sym)
 
+    def test_inkling2_exl3_decode_coop_residency(self):
+        sym = "shelf_gpu_mcu_inkling2_exl3_decode_backbone"
+        label = "gpu_mcu_inkling2_exl3_decode.elf.hsaco"
+        for arch_name, req_sh, req_iso in (("gfx1201", 128, 124), ("gfx1200", 64, 60)):
+            arch = checker.ARCH_PROFILES[arch_name]
+            req = checker.infer_residency_requirement(sym, arch, label=label)
+            self.assertIsNotNone(req, arch_name)
+            self.assertEqual(req.mode, "shared_and_isolated", arch_name)
+            self.assertEqual(req.required_ctas, req_sh, arch_name)
+            self.assertEqual(req.isolated_required_ctas, req_iso, arch_name)
+            self.assertEqual(req.max_vgpr, 120, arch_name)
+            viols_ok, _ = checker.check_kernel_residency_and_spills(
+                make_meta(sym, vgpr=64, sgpr=84, lds=5520), arch, req=req
+            )
+            self.assertEqual(viols_ok, [], arch_name)
+            viols_bad, _ = checker.check_kernel_residency_and_spills(
+                make_meta(sym, vgpr=128, sgpr=84, lds=5520), arch, req=req
+            )
+            self.assertTrue(len(viols_bad) > 0, arch_name)
+        arch1201 = checker.ARCH_PROFILES["gfx1201"]
+        for aux_sym in (
+            "shelf_gpu_mcu_inkling2_exl3_lm_head_logits",
+            "shelf_gpu_mcu_inkling2_exl3_lm_head_argmax",
+            "shelf_gpu_mcu_inkling2_exl3_loop_step",
+        ):
+            self.assertIsNone(
+                checker.infer_residency_requirement(aux_sym, arch1201, label=label),
+                aux_sym,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
