@@ -119,6 +119,7 @@ struct ComputeOptions {
     shelf::runtime::SpecBudgetPolicy spec_budget_policy =
         shelf::runtime::SpecBudgetPolicy::Auto;
     bool ngram = false;
+    bool ngram_cache = false;
     bool no_ngram = false;
     bool vision = false;
     bool no_vision = false;

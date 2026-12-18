@@ -104,7 +104,7 @@ void validate_hy4_serve_request(const Json &request, bool &ignore_eos) {
     }
 }
 
-void serve(Residency &gpu, int chunk, bool prefix_cache, bool kv_dtype_auto, bool tokens_auto) {
+void serve(Residency &gpu, int chunk, bool prefix_cache, bool kv_dtype_auto, bool tokens_auto, bool mtp_auto) {
     struct Interrupted {};
     bool stopping = false;
     Hy4PrefixSlot prefix_slot;
@@ -126,7 +126,7 @@ void serve(Residency &gpu, int chunk, bool prefix_cache, bool kv_dtype_auto, boo
                                      {"kv_cache_dtype_auto", kv_dtype_auto},
                                      {"kv_tier", false},
                                      {"mtp_enabled", false},
-                                     {"mtp_auto", false},
+                                     {"mtp_auto", mtp_auto},
                                      {"mtp_drafts", 0},
                                      {"spec_mode", dfly_on ? "dfly2" : "off"},
                                      {"spec_drafts", dfly_on ? gpu.draft_tokens : 0},
@@ -213,7 +213,7 @@ void serve(Residency &gpu, int chunk, bool prefix_cache, bool kv_dtype_auto, boo
     }
 }
 void serve_batch(Residency &gpu, int chunk, bool prefix_cache, int prefill_decode_interval,
-                 bool kv_dtype_auto, bool tokens_auto) {
+                 bool kv_dtype_auto, bool tokens_auto, bool mtp_auto) {
     bool stopping = false, eof = false;
     std::string pending;
     Hy4BatchSession *session_ptr = nullptr;
@@ -250,7 +250,7 @@ void serve_batch(Residency &gpu, int chunk, bool prefix_cache, int prefill_decod
                                          {"kv_cache_dtype_auto", kv_dtype_auto},
                                          {"kv_tier", false},
                                          {"mtp_enabled", false},
-                                         {"mtp_auto", false},
+                                         {"mtp_auto", mtp_auto},
                                          {"mtp_drafts", 0},
                                          {"spec_mode", dfly_on ? "dfly2" : "off"},
                                          {"spec_drafts", dfly_on ? gpu.draft_tokens : 0},
@@ -327,6 +327,7 @@ int compute(int argc, char **argv) {
         size_t tokens = mode == "reserve" ? 2097152 : (mode == "serve" ? 131072 : 4096);
         bool tokens_auto = (mode == "serve");
         bool kv_dtype_auto = true;
+        bool mtp_auto = true;
         size_t kv_pool_tokens = 0;
         Path input, logits_file;
         int count = 32, chunk = 64, repeats = 1, ep = 0, tp = 1, batch_size = 1, max_concurrent = 1,
@@ -356,7 +357,13 @@ int compute(int argc, char **argv) {
                 ++i;
                 continue;
             }
+            if (key == "--mtp-drafts" && i + 1 < argc && std::string_view(argv[i + 1]) == "0") {
+                mtp_auto = false;
+                i += 2;
+                continue;
+            }
             if (key == "--no-mtp") {
+                mtp_auto = false;
                 ++i;
                 continue;
             }
@@ -601,8 +608,8 @@ int compute(int argc, char **argv) {
                     if (auto profile = std::getenv("SHELF_HY4_PROFILE_EP");
                         profile && std::string_view(profile) == "1")
                         checkpoint.report_engram_residency("ready");
-                    if (max_concurrent == 1) serve(gpu, chunk, prefix_cache != 0, kv_dtype_auto, tokens_auto);
-                    else serve_batch(gpu, chunk, prefix_cache != 0, prefill_decode_interval, kv_dtype_auto, tokens_auto);
+                    if (max_concurrent == 1) serve(gpu, chunk, prefix_cache != 0, kv_dtype_auto, tokens_auto, mtp_auto);
+                    else serve_batch(gpu, chunk, prefix_cache != 0, prefill_decode_interval, kv_dtype_auto, tokens_auto, mtp_auto);
                 } else if (mode == "generate") {
                     gpu.upload();
                     auto populate = std::getenv("SHELF_HY4_ENGRAM_POPULATE");

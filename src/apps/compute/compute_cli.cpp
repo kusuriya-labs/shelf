@@ -230,6 +230,7 @@ void compute_usage(const char* prog) {
            "                         (default 0 = auto)\n");
     printf("  --spec-budget-policy MODE  speculative verify budget allocation policy:\n"
            "                         auto | concentrate | balanced (default auto)\n");
+    printf("  --ngram-cache          use standalone online n-gram drafting without MTP or DFlash2\n");
     printf("  --ngram                enable online n-gram / suffix speculative decoding\n");
     printf("                         (standalone verify when no drafter, or hybrid prompt copy\n");
     printf("                         with --dflash2-model-dir / --mtp; auto-enabled with --mtp\n");
@@ -592,6 +593,9 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr, "bad --mtp-stats (expected 0 or 1)\n");
                 return kComputeParseError;
             }
+        } else if (std::strcmp(argv[i], "--ngram-cache") == 0) {
+            opt.ngram_cache = true;
+            ngram = true;
         } else if (std::strcmp(argv[i], "--ngram") == 0) {
             ngram = true;
         } else if (std::strcmp(argv[i], "--no-ngram") == 0) {
@@ -1103,6 +1107,10 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "--loop-adapter requires single-GPU dense Qwen3.5 or Qwen3.8-Flash-Next; MTP is unsupported at T > 1\n");
         return kComputeParseError;
     }
+    if (opt.ngram_cache && (mtp_forced_on || dflash_enabled)) {
+        fprintf(stderr, "--ngram-cache is mutually exclusive with --mtp and --dflash2-model-dir\n");
+        return kComputeParseError;
+    }
     if (mtp_forced_on) {
         if (dflash_enabled) {
             fprintf(stderr, "--mtp and --dflash2-model-dir are mutually exclusive\n");
@@ -1128,7 +1136,7 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "--ngram and --no-ngram are mutually exclusive\n");
         return kComputeParseError;
     }
-    if (compute_ngram_enabled(opt) && opt.ngram_min_match > opt.ngram_max_match) {
+    if (opt.ngram_min_match > opt.ngram_max_match) {
         fprintf(stderr, "--ngram-max-match must be >= --ngram-min-match\n");
         return kComputeParseError;
     }
@@ -1205,6 +1213,9 @@ int resolve_compute_defaults(ComputeOptions& opt,
     } else if (opt.mtp_mode == shelf::models::MtpMode::ForceOn) {
         if (!resolved.supports_embedded_mtp) {
             return fail(resolved.display_family + ": MTP speculative decoding is not supported");
+        }
+        if (!opt.mtp_dir.empty() && resolved.model_class != shelf::models::ModelClass::Moe) {
+            return fail("--mtp-dir requires a Qwen3.5 MoE checkpoint");
         }
         if (opt.mtp_dir.empty() && !resolved.has_embedded_mtp_weights) {
             return fail("MTP requested (--mtp) but checkpoint has no embedded MTP weights");

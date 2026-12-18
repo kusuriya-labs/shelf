@@ -92,6 +92,15 @@ class ComputeCapabilities:
     prefix_cache_policy: Optional[str] = None
     prefix_cache_host_bytes: Optional[int] = None
     max_seq_len: Optional[int] = None
+    systemone: bool = False
+    vision_supported: bool = False
+    vision_gpu: bool = False
+    vision_payload_format: str = "none"
+    clef_max_prompt_tokens: Optional[int] = None
+    clef_max_questions: Optional[int] = None
+    clef_max_options: Optional[int] = None
+    clef_max_lex_tokens: Optional[int] = None
+    batch_frames: bool = False
     max_seq_len_auto: Optional[bool] = None
     kv_cache_dtype: Optional[str] = None
     kv_cache_dtype_auto: Optional[bool] = None
@@ -105,15 +114,6 @@ class ComputeCapabilities:
     spec_drafts: Optional[int] = None
     spec_adaptive: Optional[bool] = None
     ngram_enabled: Optional[bool] = None
-    systemone: bool = False
-    vision_supported: bool = False
-    vision_gpu: bool = False
-    vision_payload_format: str = "none"
-    clef_max_prompt_tokens: Optional[int] = None
-    clef_max_questions: Optional[int] = None
-    clef_max_options: Optional[int] = None
-    clef_max_lex_tokens: Optional[int] = None
-    batch_frames: bool = False
 
     @classmethod
     def from_pong(cls, pong: dict) -> "ComputeCapabilities":
@@ -140,16 +140,22 @@ class ComputeCapabilities:
         raw_mtp_auto = caps.get("mtp_auto")
         mtp_auto = raw_mtp_auto if isinstance(raw_mtp_auto, bool) else None
         mtp_drafts = _non_negative_int(caps.get("mtp_drafts"))
+        if mtp_drafts is None and mtp_enabled is True:
+            mtp_drafts = _non_negative_int(caps.get("max_mtp_drafts"))
         mtp_c1_auto_drafts = _non_negative_int(caps.get("mtp_c1_auto_drafts"))
         raw_c1_dyn_k = caps.get("mtp_c1_dyn_k")
         mtp_c1_dyn_k = raw_c1_dyn_k if isinstance(raw_c1_dyn_k, bool) else None
         raw_spec_mode = caps.get("spec_mode")
         spec_mode = raw_spec_mode if isinstance(raw_spec_mode, str) and raw_spec_mode else None
+        if spec_mode is None and mtp_enabled is True:
+            spec_mode = "mtp"
         spec_drafts = _non_negative_int(caps.get("spec_drafts"))
         raw_spec_adaptive = caps.get("spec_adaptive")
         spec_adaptive = raw_spec_adaptive if isinstance(raw_spec_adaptive, bool) else None
         raw_ngram = caps.get("ngram_enabled")
         ngram_enabled = raw_ngram if isinstance(raw_ngram, bool) else None
+        if ngram_enabled is None and "max_mtp_drafts" in caps and "mtp" in caps:
+            ngram_enabled = False
         raw_auto = caps.get("prefix_cache_checkpoints_auto")
         checkpoints_auto = raw_auto if isinstance(raw_auto, bool) else None
         raw_policy = caps.get("prefix_cache_policy")

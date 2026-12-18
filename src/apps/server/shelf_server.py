@@ -326,6 +326,8 @@ def build_compute_argv(opts) -> list[str]:
                  "--max-concurrent-requests", str(opts.max_concurrent_requests)]
         if getattr(opts, "kv_cache_dtype", "auto") != "auto":
             argv += ["--kv-cache-dtype", opts.kv_cache_dtype]
+        if getattr(opts, "mtp", None) is False:
+            argv.append("--no-mtp")
         if getattr(opts, "moe_cpu", False):
             argv.append("--moe-cpu")
         if getattr(opts, "moe_host_experts", None) is not None:
@@ -446,7 +448,7 @@ def build_compute_argv(opts) -> list[str]:
         argv.append("--no-ngram")
     else:
         if opts.ngram:
-            argv.append("--ngram")
+            argv.append("--ngram-cache" if getattr(opts, "ngram_cache", False) else "--ngram")
         if opts.ngram or opts.ngram_drafts != 15:
             argv += ["--ngram-drafts", str(opts.ngram_drafts)]
         if opts.ngram_min_match is not None:
@@ -1315,6 +1317,8 @@ def parse_args(argv=None):
     parser.add_argument("--spec-budget-policy", default="auto",
                         choices=("auto", "concentrate", "balanced"),
                         help="Verify 行予算の割当ポリシー: auto | concentrate | balanced（既定 auto）")
+    parser.add_argument("--ngram-cache", action="store_true",
+                        help="MTP や DFlash2 と併用せず、オンライン N-gram 単独で投機する")
     parser.add_argument("--ngram", action="store_true",
                         help="online n-gram / suffix 投機的デコードを有効にする"
                              "（単一 GPU の MTP 時は既定有効）")
@@ -1550,6 +1554,10 @@ def parse_args(argv=None):
         parser.error("--dflash2-tree-budget auto requires 7 drafts")
     if opts.spec_verify_budget < 0 or opts.spec_verify_budget > 8192:
         parser.error("--spec-verify-budget must be between 0 and 8192")
+    if opts.ngram_cache:
+        if opts.mtp is True or opts.dflash2_model_dir:
+            parser.error("--ngram-cache is mutually exclusive with --mtp and --dflash2-model-dir")
+        opts.ngram = True
     if opts.mtp is True and opts.dflash2_model_dir:
         parser.error("--mtp and --dflash2-model-dir are mutually exclusive")
     if not 1 <= opts.ngram_drafts <= 64:
@@ -1795,12 +1803,9 @@ async def _serve(opts) -> int:
 
     initial_max_seq_len, opts._max_seq_len_auto = resolve_default_max_seq_len_target(
         config, opts.max_seq_len, is_plamo=is_plamo, rope_factor=opts.rope_factor)
-    if is_plamo:
-        if opts._max_seq_len_auto:
-            opts.max_seq_len = initial_max_seq_len
-        elif opts.max_seq_len > 2048:
-            _log("PLaMo 3 requires --max-seq-len <= 2048")
-            return 2
+    if is_plamo and not opts._max_seq_len_auto and opts.max_seq_len > 2048:
+        _log("PLaMo 3 requires --max-seq-len <= 2048")
+        return 2
     processor = await asyncio.to_thread(
         codec.load_processor, opts.model_dir, max_seq_len=initial_max_seq_len)
     if is_hy4:
@@ -2148,9 +2153,10 @@ async def _serve(opts) -> int:
                  f"save_interval={opts.prefix_cache_save_interval}, "
                  f"capabilities.prefix_cache="
                  f"{str(compute.capabilities.prefix_cache).lower()})"))
-    if opts.dflash2_model_dir:
-        _log(_banner("Speculative:", f"DFlash2 ({opts.dflash2_drafts} drafts)"))
-        _log(_banner("Draft model:", Path(opts.dflash2_model_dir).name))
+    if speculative and speculative.get("method") == "dflash2":
+        _log(_banner("Speculative:", f"DFlash2 ({speculative['drafts']} drafts)"))
+        if opts.dflash2_model_dir:
+            _log(_banner("Draft model:", Path(opts.dflash2_model_dir).name))
     elif resolved_mtp_enabled:
         mtp_drafts = speculative["drafts"] if speculative else 0
         parts = [f"{mtp_drafts} drafts"]
@@ -2166,7 +2172,8 @@ async def _serve(opts) -> int:
     elif speculative and speculative.get("method") == "dfly2":
         adaptive_suffix = ", adaptive" if speculative.get("adaptive") else ""
         _log(_banner("Speculative:", f"DFly2 ({speculative['drafts']} drafts{adaptive_suffix})"))
-        _log(_banner("Draft model:", Path(opts.dfly_dir).name))
+        if opts.dfly_dir:
+            _log(_banner("Draft model:", Path(opts.dfly_dir).name))
     elif speculative and speculative.get("method") == "ngram":
         _log(_banner("Speculative:", f"N-gram ({speculative['drafts']} drafts)"))
     else:

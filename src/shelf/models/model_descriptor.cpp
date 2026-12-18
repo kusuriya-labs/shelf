@@ -3,6 +3,7 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/optimized/qsa.h>
+#include <shelf/io/safetensors_reader.h>
 #include <shelf/models/common/moe/expert_cache.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
@@ -28,6 +29,7 @@
 #include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
 #include <shelf/models/qwen35/moe/weights/pipeline_stage_model.h>
 #include <shelf/models/qwen35/moe/weights/tp_rank_model.h>
+#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
 #include <shelf/models/qwen35/weights/pipeline_stage_model.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/models/qwen4/exp/looped_adapter.h>
@@ -36,6 +38,7 @@
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/logical_names.h>
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/models/qwen4/model/mtp_verify.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
@@ -103,15 +106,11 @@ std::string json_string_or(const nlohmann::json& obj, const char* key) {
     return {};
 }
 
-enum class EmbeddedMtpFamily : std::uint8_t {
-    Qwen4,
-    Qwen35Moe,
-    Qwen35Dense,
-};
-
 bool read_safetensors_header_names(const std::filesystem::path& path,
                                    std::unordered_set<std::string>& out_names) {
     out_names.clear();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) return false;
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) return false;
     std::uint8_t raw_len[8]{};
@@ -123,21 +122,16 @@ bool read_safetensors_header_names(const std::filesystem::path& path,
     }
     constexpr std::uint64_t kMaxHeaderBytes = 64ull * 1024ull * 1024ull;
     if (header_len == 0u || header_len > kMaxHeaderBytes) return false;
-    std::string raw(static_cast<std::size_t>(header_len), '\0');
-    in.read(raw.data(), static_cast<std::streamsize>(header_len));
-    if (static_cast<std::uint64_t>(in.gcount()) != header_len) return false;
-    nlohmann::json header = nlohmann::json::parse(raw, nullptr, false);
-    if (header.is_discarded() || !header.is_object()) return false;
-    for (auto it = header.begin(); it != header.end(); ++it) {
-        if (it.key() != "__metadata__" && it.value().is_object()) {
-            out_names.insert(it.key());
-        }
-    }
+    auto reader = io::SafetensorsReader::open(path.string());
+    if (!reader.ok()) return false;
+    auto names = reader.value().list_tensors();
+    if (!names.ok()) return false;
+    out_names.insert(names.value().begin(), names.value().end());
     return true;
 }
 
 bool is_safe_relative_shard_path(const std::string& shard) {
-    if (shard.empty()) return false;
+    if (shard.empty() || shard.find('\0') != std::string::npos) return false;
     const std::filesystem::path p(shard);
     if (p.is_absolute()) return false;
     for (const auto& part : p) {
@@ -158,20 +152,24 @@ std::unordered_set<std::string> checkpoint_mtp_names(const std::filesystem::path
         auto tensors_it = data.find("tensors");
         if (tensors_it == data.end() || !tensors_it->is_object()) return {};
         for (auto it = tensors_it->begin(); it != tensors_it->end(); ++it) {
-            if (!it.key().starts_with("mtp.") || !it.value().is_object()) continue;
+            if (!it.key().starts_with("mtp.")) continue;
+            if (!it.value().is_object()) return {};
             const auto& desc = it.value();
             std::unordered_set<std::string> refs;
             auto collect_ref = [&](const nlohmann::json& entry) {
                 if (!entry.is_object()) return;
                 auto t_it = entry.find("tensor");
-                if (t_it != entry.end() && t_it->is_string()) {
+                if (t_it != entry.end() && t_it->is_string() && !t_it->get_ref<const std::string&>().empty()) {
                     refs.insert(t_it->get<std::string>());
                 }
             };
             auto p_it = desc.find("payloads");
             if (p_it != desc.end()) {
                 if (!p_it->is_array()) return {};
-                for (const auto& entry : *p_it) collect_ref(entry);
+                for (const auto& entry : *p_it) {
+                    if (json_string_or(entry, "tensor").empty()) return {};
+                    collect_ref(entry);
+                }
             } else {
                 for (auto vit = desc.begin(); vit != desc.end(); ++vit) {
                     collect_ref(vit.value());
@@ -236,7 +234,8 @@ std::unordered_set<std::string> checkpoint_mtp_names(const std::filesystem::path
                     break;
                 }
             }
-            if (all_present) out.insert(logical);
+            if (!all_present) return {};
+            out.insert(logical);
         }
         return out;
     }
@@ -246,52 +245,44 @@ std::unordered_set<std::string> checkpoint_mtp_names(const std::filesystem::path
     return out;
 }
 
-bool checkpoint_has_embedded_mtp(const std::string& model_dir, EmbeddedMtpFamily family) {
-    const auto names = checkpoint_mtp_names(std::filesystem::path(model_dir));
-    if (names.find("mtp.pre_fc_norm_hidden.weight") == names.end() ||
-        names.find("mtp.pre_fc_norm_embedding.weight") == names.end()) {
-        return false;
-    }
-    auto has_proj = [&](const char* key) {
-        const std::string prefix = std::string("mtp.") + key;
-        return names.find(prefix + ".weight") != names.end() ||
-               names.find(prefix + ".trellis") != names.end() ||
-               names.find(prefix + ".int8_w32") != names.end();
+bool checkpoint_has_embedded_mtp(const std::string& model_dir, ModelClass family,
+                                 const nlohmann::json& text) {
+    const auto names = checkpoint_mtp_names(model_dir);
+    if (names.empty()) return false;
+    auto present = [&](const std::string& name) {
+        if (names.contains(name)) return true;
+        if (!name.ends_with(".weight")) return false;
+        const std::string prefix = name.substr(0, name.size() - 7u);
+        if (names.contains(prefix + ".int8_w32")) {
+            return names.contains(prefix + ".int8_w32_scales");
+        }
+        return names.contains(prefix + ".trellis") && names.contains(prefix + ".suh") &&
+               names.contains(prefix + ".svh") && names.contains(prefix + ".mul1");
     };
-    static constexpr const char* kCommonAttn[] = {
-        "layers.0.self_attn.q_proj",
-        "layers.0.self_attn.k_proj",
-        "layers.0.self_attn.v_proj",
-        "layers.0.self_attn.o_proj",
-    };
-    for (const char* key : kCommonAttn) {
-        if (!has_proj(key)) return false;
+    if (family == ModelClass::Qwen4Exp || family == ModelClass::Qwen4Moe) {
+        const auto experts = text.find("num_experts");
+        if (experts == text.end() || !experts->is_number_unsigned()) return false;
+        const auto count = experts->get<std::uint64_t>();
+        if (count == 0u || count > names.size() / 3u) return false;
+        const auto required = qwen4::mtp_names(0u, static_cast<std::uint32_t>(count));
+        return std::all_of(required.begin(), required.end(), present);
     }
-    if (family == EmbeddedMtpFamily::Qwen4) {
-        return has_proj("fc_hidden") && has_proj("fc_embedding");
-    }
-    if (!has_proj("fc")) return false;
-    if (family == EmbeddedMtpFamily::Qwen35Dense) {
+    auto required = qwen_hybrid::hf_layer_body_names("mtp.layers.0.", false);
+    required.insert(required.end(), {"mtp.fc.weight", "mtp.norm.weight",
+        "mtp.pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_embedding.weight"});
+    if (family == ModelClass::Moe) {
+        const auto aux = qwen35::moe::moe_aux_tensor_names("mtp.layers.0.mlp.");
+        required.insert(required.end(), aux.begin(), aux.end());
+        required.push_back("mtp.layers.0.mlp.experts.gate_up_proj");
+        required.push_back("mtp.layers.0.mlp.experts.down_proj");
+    } else {
         for (const auto& name : names) {
-            if (name.starts_with("mtp.layers.") && !name.starts_with("mtp.layers.0.")) {
-                return false;
-            }
+            if (name.starts_with("mtp.layers.") && !name.starts_with("mtp.layers.0.")) return false;
         }
-        static constexpr const char* kDenseRequired[] = {
-            "norm",
-            "layers.0.input_layernorm",
-            "layers.0.post_attention_layernorm",
-            "layers.0.mlp.gate_proj",
-            "layers.0.mlp.up_proj",
-            "layers.0.mlp.down_proj",
-            "layers.0.self_attn.q_norm",
-            "layers.0.self_attn.k_norm",
-        };
-        for (const char* key : kDenseRequired) {
-            if (!has_proj(key)) return false;
-        }
+        required.insert(required.end(), {"mtp.layers.0.mlp.gate_proj.weight",
+            "mtp.layers.0.mlp.up_proj.weight", "mtp.layers.0.mlp.down_proj.weight"});
     }
-    return true;
+    return std::all_of(required.begin(), required.end(), present);
 }
 
 using ParallelEncoding = quantization::manifest::QuantizedEncoding;
@@ -1805,8 +1796,6 @@ Result<ModelProbeResult> qwen4_probe(const std::string& model_dir, const ConfigJ
     ModelProbeResult res;
     res.capabilities = make_qwen4_capabilities(tc.value(), is_moe_fp8);
     res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
-    res.capabilities.spec.has_embedded_mtp_weights =
-        checkpoint_has_embedded_mtp(model_dir, EmbeddedMtpFamily::Qwen4);
     res.model_class = is_moe_fp8 ? ModelClass::Qwen4Moe : ModelClass::Qwen4Exp;
     res.geometry.hidden_size = tc.value().hidden_size;
     res.geometry.vocab_size = tc.value().vocab_size;
@@ -1947,8 +1936,6 @@ Result<ModelProbeResult> qwen35_moe_probe(const std::string& model_dir, const Co
     ModelProbeResult res;
     res.capabilities = make_qwen35_moe_capabilities(tc.value().tie_word_embeddings);
     res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
-    res.capabilities.spec.has_embedded_mtp_weights =
-        checkpoint_has_embedded_mtp(model_dir, EmbeddedMtpFamily::Qwen35Moe);
     res.model_class = ModelClass::Moe;
     res.geometry.hidden_size = tc.value().hidden_size;
     res.geometry.vocab_size = tc.value().vocab_size;
@@ -2054,8 +2041,6 @@ Result<ModelProbeResult> qwen35_dense_probe(const std::string& model_dir,
     ModelProbeResult res;
     res.capabilities = make_qwen35_dense_capabilities(tc.value().tie_word_embeddings);
     res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
-    res.capabilities.spec.has_embedded_mtp_weights =
-        checkpoint_has_embedded_mtp(model_dir, EmbeddedMtpFamily::Qwen35Dense);
     res.model_class = ModelClass::Dense;
     res.geometry.hidden_size = tc.value().hidden_size;
     res.geometry.vocab_size = tc.value().vocab_size;
@@ -2222,7 +2207,7 @@ Status validate_backbone_tp(const std::string& model_dir, std::uint32_t degree) 
     return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
 }
 
-Result<ModelProbeResult> probe_model(const std::string& model_dir) {
+Result<ModelProbeResult> probe_model(const std::string& model_dir, bool inspect_mtp) {
     auto doc = read_config_json(model_dir);
     if (!doc.ok()) return doc.status();
     if (json_string_or(doc.value().root, "model_type") == "inkling2_loop") {
@@ -2231,7 +2216,13 @@ Result<ModelProbeResult> probe_model(const std::string& model_dir) {
     }
     for (const ModelDescriptor* desc : registered_model_descriptors()) {
         if (desc->matches_config != nullptr && desc->matches_config(doc.value())) {
-            return desc->probe(model_dir, doc.value());
+            auto result = desc->probe(model_dir, doc.value());
+            if (inspect_mtp && result.ok() && result.value().capabilities.spec.supports_embedded_drafter) {
+                auto& model = result.value();
+                model.capabilities.spec.has_embedded_mtp_weights =
+                    checkpoint_has_embedded_mtp(model_dir, model.model_class, doc.value().text());
+            }
+            return result;
         }
     }
     return Status::unsupported("unsupported model architecture", __FILE__, __LINE__);

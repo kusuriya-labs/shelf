@@ -941,6 +941,13 @@ int compute(int argc, char** argv) {
         std::fprintf(stderr, "mistral5: --no-mtp and --mtp-drafts > 0 are mutually exclusive\n");
         return 2;
     }
+    if (!dump_logits_path.empty()) {
+        if (mtp_mode == shelf::models::MtpMode::ForceOn || mtp_drafts > 0) {
+            std::fprintf(stderr, "mistral5: --mtp and --dump-logits are mutually exclusive\n");
+            return 2;
+        }
+        mtp_mode = shelf::models::MtpMode::ForceOff;
+    }
     if (mtp_mode == shelf::models::MtpMode::ForceOff) {
         mtp_drafts = 0;
     } else if (mtp_mode == shelf::models::MtpMode::Auto) {
@@ -994,6 +1001,9 @@ int compute(int argc, char** argv) {
             return 2;
         }
         kv_dtype = resolve_mistral5_kv_cache_dtype(cfg, kv_dtype);
+        if (mtp_mode == shelf::models::MtpMode::ForceOn && mtp_drafts < 0) {
+            mtp_drafts = static_cast<std::int32_t>(std::min<std::uint32_t>(cfg.mtp.depth, 3u));
+        }
         if (max_seq_len_auto) {
             max_seq_len = cfg.max_position_embeddings > 0u
                 ? std::min<std::uint32_t>(cfg.max_position_embeddings, 4096u)

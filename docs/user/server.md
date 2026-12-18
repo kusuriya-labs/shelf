@@ -92,9 +92,9 @@ Ready.
 最小引数起動（`--model-dir` のみ）では、C++ `shelf-compute` の単一既定解決器（Single Source of Truth）が実ユーザー向けの推奨構成を自動選択し、`shelf-server` は明示上書きのみを転送して `pong.capabilities` から確定値を反映する。
 
 - **KV キャッシュ（`--kv-cache-dtype auto`）**: `shelf-compute` が RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` で `octave`、`Mistral 5` で `fp8`（未対応設定は `bf16`）、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）で `bf16` を自動選択する。
-- **MTP 投機デコード（既定 `auto`）**: `shelf-compute` がチェックポイント内の内蔵 MTP 重みと競合設定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独 / `--pipeline-parallel > 1` 等）を検査し、対応構成で自動有効化する（`--no-mtp` または `--mtp-drafts 0` で無効化、`--mtp` / `--mtp-dir` / `--mtp-drafts N > 0` で強制有効化）。
+- **MTP 投機デコード（既定 `auto`）**: `shelf-compute` がチェックポイント内の内蔵 MTP 重みと競合設定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独 / `--ngram-cache` / `--pipeline-parallel > 1` 等）を検査し、対応構成で自動有効化する（`--no-mtp` または `--mtp-drafts 0` で無効化、`--mtp` / `--mtp-dir` / `--mtp-drafts N > 0` で強制有効化）。
 - **GPU-MCU（既定は `SHELF_MCU=auto`）** — `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、Linux DRM で画面出力がないと確認できたときに GPU-MCU を有効にする。対象 GPU の PCI BDF と一致する DRM カードで、Writeback を除くコネクタが 1 件以上あり、すべての `enabled` が `disabled` の場合が該当する。画面出力がある場合や判定できない場合は無効にし、標準エラー出力に一度だけ案内を表示する。16 WGP の `gfx1200` では `SHELF_MCU=1` を指定しても起動しない。詳細は [env_vars.md](env_vars.md) を参照。
-- **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。
+- **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`、`Mistral 5` は最大 `4096`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。
 - **複数 GPU の並列構成自動選択**: `--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--data-parallel` / `--backbone-tp` をいずれも指定せずに複数 GPU（例: `--device 0,1` や `--device 0,1,2,3`）を渡した場合、モデル、量子化方式、GPU 枚数に応じた並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU では `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU では `TP=4, EP=1`、3 GPU では `EP=3, TP=1`）を自動選択し、起動バナー（`Parallel: ... (auto)`）および `/v1/meta`（`parallel_mode: "auto"`、`backbone_tp`）へ反映する。自動選択には同じ版の `shelf-compute --resolve-parallel` を使い、解決済みの構成で推論プロセスを起動する。並列フラグを明示すると問い合わせを省略する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 
 `--max-seq-len N` を明示した場合は縮小せず、必要な KV 容量を確保できなければ起動に失敗する。DP では全レプリカの確定値の最小値を公開する。`--kv-vram-tokens` による RotG4 のホスト退避を使う場合、VRAM 上のトークン数はコンテキスト長の上限にならない。重みや作業領域、指定した VRAM 枠、ホストの退避領域を確保できない場合は、`auto` でも起動できない。
@@ -191,6 +191,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（0 で MTP 無効、1 以上で MTP 強制有効、未指定時は shelf-compute のモデル既定） |
 | `--spec-verify-budget SPEC_VERIFY_BUDGET` | 投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動） |
 | `--spec-budget-policy {auto,concentrate,balanced}` | Verify 行予算の割当ポリシー: auto \| concentrate \| balanced（既定 auto） |
+| `--ngram-cache` | MTP や DFlash2 と併用せず、オンライン N-gram 単独で投機する |
 | `--ngram` | online n-gram / suffix 投機的デコードを有効にする（単一 GPU の MTP 時は既定有効） |
 | `--no-ngram` | online n-gram ハイブリッド投機を無効にする |
 | `--ngram-drafts NGRAM_DRAFTS` | n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15） |

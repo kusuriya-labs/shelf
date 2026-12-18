@@ -110,6 +110,11 @@ class ReplicaRouter:
                        for s in self._states]
             clef_lexs = [getattr(s.client.capabilities, "clef_max_lex_tokens", None)
                          for s in self._states]
+
+            def common_capability(name: str):
+                values = [getattr(state.client.capabilities, name, None) for state in self._states]
+                return values[0] if values and all(v == values[0] for v in values) else None
+
             self.capabilities = ComputeCapabilities(
                 prefix_cache=all(
                     bool(getattr(state.client.capabilities, "prefix_cache", False))
@@ -120,27 +125,19 @@ class ReplicaRouter:
                 prefix_cache_policy=getattr(first_caps, "prefix_cache_policy", None),
                 prefix_cache_host_bytes=sum(host_bytes) if None not in host_bytes else None,
                 max_seq_len=min((n for n in max_seq_lens if n is not None), default=None),
-                max_seq_len_auto=getattr(first_caps, "max_seq_len_auto", None),
-                kv_cache_dtype=getattr(first_caps, "kv_cache_dtype", None),
-                kv_cache_dtype_auto=getattr(first_caps, "kv_cache_dtype_auto", None),
-                kv_tier=(
-                    all(bool(getattr(s.client.capabilities, "kv_tier", False)) for s in self._states)
-                    if all(getattr(s.client.capabilities, "kv_tier", None) is not None for s in self._states)
-                    else getattr(first_caps, "kv_tier", None)
-                ),
-                mtp_enabled=(
-                    all(bool(getattr(s.client.capabilities, "mtp_enabled", False)) for s in self._states)
-                    if all(getattr(s.client.capabilities, "mtp_enabled", None) is not None for s in self._states)
-                    else getattr(first_caps, "mtp_enabled", None)
-                ),
-                mtp_auto=getattr(first_caps, "mtp_auto", None),
-                mtp_drafts=getattr(first_caps, "mtp_drafts", None),
-                mtp_c1_auto_drafts=getattr(first_caps, "mtp_c1_auto_drafts", None),
-                mtp_c1_dyn_k=getattr(first_caps, "mtp_c1_dyn_k", None),
-                spec_mode=getattr(first_caps, "spec_mode", None),
-                spec_drafts=getattr(first_caps, "spec_drafts", None),
-                spec_adaptive=getattr(first_caps, "spec_adaptive", None),
-                ngram_enabled=getattr(first_caps, "ngram_enabled", None),
+                max_seq_len_auto=common_capability("max_seq_len_auto"),
+                kv_cache_dtype=common_capability("kv_cache_dtype"),
+                kv_cache_dtype_auto=common_capability("kv_cache_dtype_auto"),
+                kv_tier=common_capability("kv_tier"),
+                mtp_enabled=common_capability("mtp_enabled"),
+                mtp_auto=common_capability("mtp_auto"),
+                mtp_drafts=common_capability("mtp_drafts"),
+                mtp_c1_auto_drafts=common_capability("mtp_c1_auto_drafts"),
+                mtp_c1_dyn_k=common_capability("mtp_c1_dyn_k"),
+                spec_mode=common_capability("spec_mode"),
+                spec_drafts=common_capability("spec_drafts"),
+                spec_adaptive=common_capability("spec_adaptive"),
+                ngram_enabled=common_capability("ngram_enabled"),
                 systemone=all(
                     bool(getattr(state.client.capabilities, "systemone", False))
                     for state in self._states

@@ -3,6 +3,7 @@
 
 #include <shelf/kernels/kv_types.h>
 #include <shelf/models/model_policy.h>
+#include <shelf/models/qwen4/model/logical_names.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -27,12 +28,14 @@ void check(bool cond, const std::string& msg) {
 
 void write_safetensors_header(const fs::path& path, const std::vector<std::string>& keys) {
     nlohmann::json header = nlohmann::json::object();
+    std::size_t offset = 0;
     for (const auto& k : keys) {
         header[k] = {
             {"dtype", "BF16"},
             {"shape", nlohmann::json::array({1})},
-            {"data_offsets", nlohmann::json::array({0, 2})},
+            {"data_offsets", nlohmann::json::array({offset, offset + 2})},
         };
+        offset += 2;
     }
     const std::string raw = header.dump();
     const std::uint64_t len = static_cast<std::uint64_t>(raw.size());
@@ -44,7 +47,7 @@ void write_safetensors_header(const fs::path& path, const std::vector<std::strin
     out.write(reinterpret_cast<const char*>(le), 8);
     out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
     const char pad[2] = {0, 0};
-    out.write(pad, 2);
+    for (std::size_t i = 0; i < keys.size(); ++i) out.write(pad, 2);
 }
 
 void write_index(const fs::path& dir, const std::vector<std::string>& keys) {
@@ -64,16 +67,10 @@ fs::path write_cfg(const fs::path& root, const std::string& name, const std::str
 }
 
 std::vector<std::string> qwen4_mtp_keys() {
-    return {
-        "mtp.fc_hidden.trellis",
-        "mtp.fc_embedding.trellis",
-        "mtp.pre_fc_norm_embedding.weight",
-        "mtp.pre_fc_norm_hidden.weight",
-        "mtp.layers.0.self_attn.q_proj.weight",
-        "mtp.layers.0.self_attn.k_proj.weight",
-        "mtp.layers.0.self_attn.v_proj.weight",
-        "mtp.layers.0.self_attn.o_proj.weight",
-    };
+    auto keys = shelf::qwen4::mtp_names(0u, 256u);
+    keys[0] = "mtp.fc_hidden.trellis";
+    keys.insert(keys.end(), {"mtp.fc_hidden.mul1", "mtp.fc_hidden.suh", "mtp.fc_hidden.svh"});
+    return keys;
 }
 
 std::vector<std::string> qwen35_dense_mtp_keys() {
@@ -268,6 +265,16 @@ void test_qwen4_defaults_and_overrides(const fs::path& root) {
                                   "--ngram"});
         check(r_ng.default_rc == 0 && !r_ng.opt.mtp && r_ng.opt.mtp_auto,
               "auto mtp disabled by standalone --ngram");
+        auto r_cache = run_pipeline({"shelf-compute", "--model-dir", q4_with_mtp.string(),
+                                     "--ngram-cache"});
+        check(r_cache.default_rc == 0 && r_cache.opt.ngram && !r_cache.opt.mtp && r_cache.opt.mtp_auto,
+              "standalone ngram cache suppresses auto mtp");
+        auto r_conflict = run_pipeline({"shelf-compute", "--model-dir", q4_with_mtp.string(),
+                                        "--mtp", "--ngram-cache"});
+        check(r_conflict.validate_rc == shelf::app::kComputeParseError, "reject mtp with ngram cache");
+        auto r_df_conflict = run_pipeline({"shelf-compute", "--model-dir", q4_with_mtp.string(),
+                                           "--dflash2-model-dir", root.string(), "--mtp"});
+        check(r_df_conflict.validate_rc == shelf::app::kComputeParseError, "reject mtp with dflash2");
         auto r_dl = run_pipeline({"shelf-compute", "--model-dir", q4_with_mtp.string(),
                                   "--dump-logits", (root / "logits.bin").string()});
         check(r_dl.default_rc == 0 && !r_dl.opt.mtp && r_dl.opt.mtp_auto,
@@ -294,6 +301,45 @@ void test_qwen4_defaults_and_overrides(const fs::path& root) {
               r_force.error.find("no embedded MTP weights") != std::string::npos,
               "q4 --mtp without weights fails cleanly");
     }
+}
+
+void test_incomplete_checkpoints(const fs::path& root) {
+    const auto dir = write_cfg(root, "incomplete", qwen4_cfg_json());
+    const auto keys = qwen4_mtp_keys();
+    const auto shard = dir / "model-00001.safetensors";
+    const auto index = dir / "model.safetensors.index.json";
+    auto rejected = [&](const std::string& reason) {
+        const auto r = run_pipeline({"shelf-compute", "--model-dir", dir.string()});
+        check(r.parse_rc == 0 && r.parallel_rc == 0 && r.validate_rc == 0 && r.default_rc == 0 &&
+              r.opt.mtp_auto && !r.opt.mtp, reason);
+    };
+    auto partial = keys;
+    partial.pop_back();
+    write_index(dir, partial);
+    rejected("missing EXL3 vector");
+    partial = keys;
+    partial.erase(partial.begin() + 40);
+    write_index(dir, partial);
+    rejected("missing routed expert");
+    write_index(dir, keys);
+    auto data = nlohmann::json::parse(std::ifstream(index));
+    for (const auto& bad : {shard.string(), std::string("../incomplete/model-00001.safetensors"),
+                            std::string("model-00001.safetensors\0extra", 29), std::string("missing")}) {
+        data["weight_map"][keys.front()] = bad;
+        std::ofstream(index) << data;
+        rejected("invalid shard path");
+    }
+    std::ofstream(index) << "{";
+    rejected("malformed index");
+    write_index(dir, keys);
+    fs::resize_file(shard, fs::file_size(shard) - 1);
+    rejected("truncated payload");
+    std::ofstream(shard, std::ios::binary) << std::string(8, '\xff');
+    rejected("oversized header");
+    std::ofstream(shard, std::ios::binary) << "bad";
+    rejected("truncated header");
+    fs::remove(shard);
+    rejected("missing shard");
 }
 
 void test_qwen35_manifest_and_other_families(const fs::path& root) {
@@ -343,6 +389,14 @@ void test_qwen35_manifest_and_other_families(const fs::path& root) {
         auto r = run_pipeline({"shelf-compute", "--model-dir", q35_manifest.string()});
         check(r.default_rc == 0 && r.opt.mtp, "manifest-mapped mtp payloads detected");
 
+        tensors[keys[0]]["payloads"].push_back({{"tensor", 42}});
+        std::ofstream(q35_manifest / "shelf_quantization.json")
+            << nlohmann::json{{"tensors", tensors}}.dump();
+        auto malformed = run_pipeline({"shelf-compute", "--model-dir", q35_manifest.string()});
+        check(malformed.default_rc == 0 && !malformed.opt.mtp, "malformed payload reference rejected");
+        tensors[keys[0]]["payloads"].erase(1);
+        std::ofstream(q35_manifest / "shelf_quantization.json")
+            << nlohmann::json{{"tensors", tensors}}.dump();
         write_safetensors_header(q35_manifest / "model.safetensors", {"data0"});
         auto r_stale = run_pipeline({"shelf-compute", "--model-dir", q35_manifest.string()});
         check(r_stale.default_rc == 0 && !r_stale.opt.mtp, "stale manifest-mapped mtp rejected");
@@ -401,6 +455,7 @@ int main() {
     if (!temp_dir.ok()) return 1;
     test_format_kv_dtype();
     test_qwen4_defaults_and_overrides(temp_dir.path());
+    test_incomplete_checkpoints(temp_dir.path());
     test_qwen35_manifest_and_other_families(temp_dir.path());
     if (g_fail != 0) {
         std::fprintf(stderr, "test_compute_default_resolver: %d failures\n", g_fail);

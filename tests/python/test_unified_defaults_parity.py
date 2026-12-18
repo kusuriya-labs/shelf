@@ -66,6 +66,12 @@ def test_server_and_compute_zero_drift_cli_forwarding(tmp_path: Path):
     assert "--mtp" in argv_k3
     assert argv_k3[argv_k3.index("--mtp-drafts") + 1] == "3"
 
+    standalone = shelf_server.parse_args(["--model-dir", str(q4_dir), "--ngram-cache"])
+    standalone.compute = "shelf-compute"
+    assert "--ngram-cache" in shelf_server.build_compute_argv(standalone)
+    with pytest.raises(SystemExit):
+        shelf_server.parse_args(["--model-dir", str(q4_dir), "--ngram-cache", "--mtp"])
+
     plamo_dir = tmp_path / "plamo3"
     plamo_dir.mkdir()
     (plamo_dir / "config.json").write_text(json.dumps({
@@ -139,6 +145,21 @@ def test_capabilities_pong_and_replica_router_propagation():
     assert router.capabilities.mtp_drafts == 2
     assert router.capabilities.spec_mode == "mtp"
     assert router.capabilities.kv_tier is True
+
+    other = ComputeCapabilities(max_seq_len=4096, mtp_enabled=False, spec_mode="off")
+    mixed = ReplicaRouter([StubReplica(caps), StubReplica(other)], devices=["0", "1"])
+    asyncio.run(mixed.start())
+    assert mixed.capabilities.max_seq_len == 4096
+    assert mixed.capabilities.mtp_enabled is None and mixed.capabilities.spec_mode is None
+    assert mixed.capabilities.kv_cache_dtype is None and mixed.capabilities.kv_tier is None
+
+
+def test_legacy_capabilities():
+    legacy = ComputeCapabilities.from_pong({"capabilities": {"mtp": True, "max_mtp_drafts": 3}})
+    assert legacy.spec_mode == "mtp" and legacy.mtp_drafts == 3
+    assert legacy.ngram_enabled is False
+    assert ComputeCapabilities.from_pong({"capabilities": {"max_seq_len": False}}).max_seq_len is None
+    assert ComputeCapabilities.from_pong({}) == ComputeCapabilities()
 
 
 def test_compute_binary_subcommand_cli_contracts(tmp_path: Path):

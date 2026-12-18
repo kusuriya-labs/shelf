@@ -236,7 +236,7 @@ Result<const ModelDescriptor*> find_model_descriptor(const std::string& model_di
 
 Status validate_backbone_tp(const std::string& model_dir, std::uint32_t degree);
 
-Result<ModelProbeResult> probe_model(const std::string& model_dir);
+Result<ModelProbeResult> probe_model(const std::string& model_dir, bool inspect_mtp = false);
 
 Result<std::unique_ptr<IModelInstance>> load_model_instance(
     const ModelLoadConfig& config,

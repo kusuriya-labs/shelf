@@ -43,7 +43,7 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     if (!desc_res.ok()) return desc_res.status();
     const ModelDescriptor* desc = desc_res.value();
 
-    auto probe_res = probe_model(request.model_dir);
+    auto probe_res = probe_model(request.model_dir, true);
     if (!probe_res.ok()) return probe_res.status();
     const ModelProbeResult& probe = probe_res.value();
     const ModelCapabilities& caps = probe.capabilities;
