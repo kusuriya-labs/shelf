@@ -29,11 +29,13 @@ inline constexpr uint32_t kInkling2McuStackRows = 5u;
 inline constexpr uint32_t kInkling2McuAttnSplits = 16u;
 inline constexpr uint32_t kInkling2McuHistoryRing = 16u;
 inline constexpr uint32_t kInkling2McuLmHeadBlocks = 128u;
+inline constexpr uint32_t kInkling2McuLmTopKPerBlock = 4u;
 inline constexpr uint32_t kInkling2McuDefaultBurst = 16u;
-inline constexpr uint32_t kInkling2McuMaxBurst = 32u;
+inline constexpr uint32_t kInkling2McuMaxBurst = 256u;
 inline constexpr uint32_t kInkling2McuMetaH3Win = ::shelf::runtime::gpu_mcu::kMcuMetaH3Win;
 inline constexpr uint32_t kInkling2McuMetaRepHist = ::shelf::runtime::gpu_mcu::kMcuMetaRepHist;
 inline constexpr uint32_t kInkling2McuMetaBitmapWords = ::shelf::runtime::gpu_mcu::kMcuMetaBitmapWords;
+inline constexpr uint32_t kInkling2McuMetaRingCap = ::shelf::runtime::gpu_mcu::kMcuMetaRingCap;
 
 inline constexpr uint32_t kInkling2McuMetaDecisionContinue =
     ::shelf::runtime::gpu_mcu::kMcuMetaDecisionContinue;
@@ -41,9 +43,16 @@ inline constexpr uint32_t kInkling2McuMetaDecisionAbstainCap =
     ::shelf::runtime::gpu_mcu::kMcuMetaDecisionAbstainCap;
 inline constexpr uint32_t kInkling2McuMetaDecisionAbstainDrift =
     ::shelf::runtime::gpu_mcu::kMcuMetaDecisionAbstainDrift;
+inline constexpr uint32_t kInkling2McuMetaDecisionMidProbeAbort =
+    ::shelf::runtime::gpu_mcu::kMcuMetaDecisionMidProbeAbort;
+inline constexpr uint32_t kInkling2McuMidTapVisit0 = 22u;
+inline constexpr uint32_t kInkling2McuMidTapVisit1 = 40u;
+inline constexpr uint32_t kInkling2McuMidSplitStep = (kInkling2McuMidTapVisit1 + 1u) * 4u;
+inline constexpr uint32_t kInkling2McuTotalBackboneSteps = kInkling2McuVisits * 4u + 1u;
 
 using Inkling2McuMetaPolicy = ::shelf::runtime::gpu_mcu::McuMetaGuardPolicy;
 using Inkling2McuMetaState = ::shelf::runtime::gpu_mcu::McuMetaGuardState;
+using Inkling2McuMetaFrame = ::shelf::runtime::gpu_mcu::McuMetaStateFrame;
 
 inline constexpr const char* kGpuMcuInkling2Exl3BackboneSymbol =
     "shelf_gpu_mcu_inkling2_exl3_decode_backbone";
@@ -137,7 +146,8 @@ struct alignas(64) Inkling2McuCtrl {
     float blend_partial_sq[3][18];
     float mix_partial[3][14][18];
     uint32_t error_word;
-    uint32_t pad[3];
+    uint32_t saved_block;
+    uint32_t pad[2];
 };
 
 struct Inkling2McuDecodeArgs {
@@ -196,7 +206,11 @@ struct Inkling2McuDecodeArgs {
     int32_t extent;
     uint32_t normalize_values;
     uint32_t unpadded_vocab;
+    uint32_t step_begin;
+    uint32_t step_end;
     float* meta_h3_cur;
+    float* meta_v22_cur;
+    float* meta_v40_cur;
 };
 
 struct Inkling2McuLmHeadArgs {
@@ -224,12 +238,17 @@ struct Inkling2McuLoopStepArgs {
     uint32_t* steps_done;
     uint32_t* loop_continue_flag;
     uint32_t* error_word;
+    uint64_t* rng_state;
     uint32_t num_blocks;
     uint32_t max_steps;
     uint32_t eos_token;
     uint32_t has_eos;
     uint32_t pos_limit;
     uint32_t unpadded_vocab;
+    float temperature;
+    float top_p;
+    uint32_t top_k;
+    uint32_t pad;
 };
 
 }

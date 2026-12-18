@@ -618,6 +618,10 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
 
 Status Executor::step(std::span<const std::uint32_t> tokens, int pos, Output output, float* logits) {
     if (tokens.size() == 1 && decode_) return decode(tokens[0], pos, logits);
+    if (mcu_ && mcu_->valid()) {
+        const Status pst = mcu_->pause();
+        if (!pst.ok()) return pst;
+    }
     using namespace gpu_ops;
     const auto& c = weights_->config_;
     auto& w = work_;
@@ -1097,6 +1101,16 @@ Status Executor::configure_meta_guard(const Inkling2McuMetaPolicy& policy,
     return mcu_->configure_meta_guard(policy, epistemic_token_ids, stream_);
 }
 
+Status Executor::configure_mid_probe(std::span<const float> probe_weights,
+                                     float probe_bias,
+                                     float probe_threshold,
+                                     std::uint32_t min_steps) {
+    if (!mcu_ || !mcu_->valid()) {
+        return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);
+    }
+    return mcu_->configure_mid_probe(probe_weights, probe_bias, probe_threshold, min_steps, stream_);
+}
+
 Status Executor::reset_meta_guard() {
     if (!mcu_ || !mcu_->valid()) return Status::make_ok();
     return mcu_->reset_meta_guard(stream_);
@@ -1107,8 +1121,20 @@ Inkling2McuMetaState Executor::meta_snapshot() const noexcept {
     return mcu_->meta_snapshot();
 }
 
+Result<std::vector<Inkling2McuMetaFrame>> Executor::meta_ring_snapshot() const {
+    std::vector<Inkling2McuMetaFrame> out;
+    if (!mcu_ || !mcu_->valid()) return out;
+    const Status st = mcu_->meta_ring_snapshot(out, stream_);
+    if (!st.ok()) return st;
+    return out;
+}
+
 bool Executor::meta_guard_enabled() const noexcept {
     return mcu_ != nullptr && mcu_->meta_guard_enabled();
+}
+
+bool Executor::mid_probe_enabled() const noexcept {
+    return mcu_ != nullptr && mcu_->mid_probe_enabled();
 }
 
 Status Executor::shutdown() {
@@ -1133,47 +1159,56 @@ Status Executor::shutdown() {
     return st;
 }
 
-Result<std::vector<std::uint32_t>> Executor::decode_greedy_burst(
+Result<std::vector<std::uint32_t>> Executor::decode_burst(
     std::uint32_t first_token,
-    std::size_t max_steps,
-    bool stop_on_eos) {
+    const Inkling2McuBurstOptions& options) {
     if (!weights_ || failed_) {
         return Status::invalid_state("inkling2: inactive executor", __FILE__, __LINE__);
     }
     const auto& c = weights_->config_;
-    if (max_steps == 0u) return std::vector<std::uint32_t>{};
+    if (options.max_steps == 0u) return std::vector<std::uint32_t>{};
     if (first_token >= c.unpadded_vocab) {
         return invalid("inkling2: token outside unpadded vocabulary");
     }
     if (position_ >= limit_) {
         return invalid("inkling2: request exceeds context");
     }
-    const std::size_t avail = std::min(max_steps, limit_ - position_);
+    const std::size_t avail = std::min<std::size_t>(options.max_steps, limit_ - position_);
     auto device = gpu::ScopedDevice::create(weights_->device_);
     if (!device.ok()) return device.status();
     if (mcu_ && mcu_->valid() && !trace_) {
-        const auto eos = stop_on_eos ? c.eos_token : std::nullopt;
+        const auto eos = options.stop_on_eos ? c.eos_token : std::nullopt;
         std::vector<std::uint32_t> out;
         out.reserve(avail);
         std::uint32_t cur = first_token;
+        uint64_t rng_state = options.seed;
         while (out.size() < avail) {
             const std::size_t rem = avail - out.size();
-            const uint32_t chunk = static_cast<uint32_t>(
+            Inkling2McuBurstOptions chunk_opts = options;
+            chunk_opts.max_steps = static_cast<uint32_t>(
                 std::min<std::size_t>(rem, kInkling2McuMaxBurst));
-            auto res = mcu_->run_greedy_burst(
+            auto res = mcu_->run_burst(
                 cur, static_cast<uint32_t>(position_),
-                chunk, eos, static_cast<uint32_t>(limit_), stream_);
+                chunk_opts, eos, static_cast<uint32_t>(limit_), rng_state, stream_);
             if (!res.ok()) {
                 failed_ = true;
                 return res.status();
             }
             const auto& toks = res.value();
+            if (toks.empty()) break;
             position_ += toks.size();
             out.insert(out.end(), toks.begin(), toks.end());
             cur = toks.back();
             if (eos.has_value() && cur == *eos) break;
+            if (options.stop_on_meta_decision && mcu_->meta_guard_enabled() &&
+                mcu_->meta_snapshot().decision != kInkling2McuMetaDecisionContinue) {
+                break;
+            }
         }
         return out;
+    }
+    if (options.temperature > 0.0f) {
+        return Status::unsupported("inkling2: sampled decode_burst requires GPU-MCU decode", __FILE__, __LINE__);
     }
     std::vector<std::uint32_t> out;
     out.reserve(avail);
@@ -1189,9 +1224,23 @@ Result<std::vector<std::uint32_t>> Executor::decode_greedy_burst(
             std::max_element(v.begin(), v.end()) - v.begin());
         out.push_back(next);
         cur = next;
-        if (stop_on_eos && c.eos_token && next == *c.eos_token) break;
+        if (options.stop_on_eos && c.eos_token && next == *c.eos_token) break;
     }
     return out;
+}
+
+Result<std::vector<std::uint32_t>> Executor::decode_greedy_burst(
+    std::uint32_t first_token,
+    std::size_t max_steps,
+    bool stop_on_eos) {
+    Inkling2McuBurstOptions opts{};
+    opts.max_steps = static_cast<uint32_t>(std::min<std::size_t>(max_steps, UINT32_MAX));
+    opts.temperature = 0.0f;
+    opts.top_p = 1.0f;
+    opts.top_k = 0u;
+    opts.stop_on_eos = stop_on_eos;
+    opts.stop_on_meta_decision = true;
+    return decode_burst(first_token, opts);
 }
 
 Result<std::vector<float>> Executor::forward(std::span<const std::uint32_t> tokens, Output output) {

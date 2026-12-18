@@ -18,6 +18,58 @@ __device__ __forceinline__ float mcu_meta_block_sum_256(float v, float* s_red, u
     return s_red[0];
 }
 
+__device__ __forceinline__ void mcu_meta_push_top2(float v, float& m1, float& m2) {
+    if (!isfinite(v)) return;
+    if (v > m1) {
+        m2 = m1;
+        m1 = v;
+    } else if (v > m2) {
+        m2 = v;
+    }
+}
+
+__device__ __forceinline__ void mcu_meta_commit_step(
+    const McuMetaGuardArgs* a,
+    const McuMetaGuardPolicy& pol,
+    McuMetaGuardState* st,
+    uint32_t obs_tok,
+    uint32_t flags,
+    float cur_h,
+    float cur_margin,
+    float cur_h3cos,
+    float cur_aux) {
+    const uint32_t step_no = st->total_steps;
+    st->total_steps = step_no + 1u;
+    if (a->meta_ring != nullptr && a->ring_cap > 0u) {
+        const uint32_t wpos = st->ring_write_pos;
+        const uint32_t slot = wpos & (a->ring_cap - 1u);
+        McuMetaStateFrame fr;
+        fr.step = step_no;
+        fr.token = obs_tok;
+        fr.flags = flags;
+        fr.decision = st->decision;
+        fr.entropy = cur_h;
+        fr.margin = cur_margin;
+        fr.h3cos = cur_h3cos;
+        fr.aux = cur_aux;
+        a->meta_ring[slot] = fr;
+        st->ring_write_pos = wpos + 1u;
+    }
+    if (a->obs_mode != 0u && a->loop_continue_flag != nullptr &&
+        pol.stop_on_decision != 0u && st->decision != kMcuMetaDecisionContinue) {
+        __scoped_atomic_store_n(a->loop_continue_flag, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    }
+    const bool sync_host =
+        (a->obs_mode == 0u) ||
+        (a->loop_continue_flag == nullptr) ||
+        (__scoped_atomic_load_n(a->loop_continue_flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0u);
+    if (a->host_mirror != nullptr && sync_host) {
+        *a->host_mirror = *st;
+        __threadfence_system();
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+}
+
 __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #if defined(__GFX12__)
@@ -26,7 +78,7 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
     const McuMetaGuardArgs* a = mb->meta_guard_args;
     if (a == nullptr || a->policy == nullptr || a->state == nullptr) return;
 
-    __shared__ float s_red[16];
+    __shared__ float s_red[24];
     __shared__ uint32_t s_u32[8];
 
     const uint32_t tid = threadIdx.x;
@@ -37,15 +89,19 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
         s_u32[0] = a->policy->enabled;
         uint32_t obs_tok = 0u;
         uint32_t valid = 1u;
+        uint32_t burst_step = 0u;
         if (a->obs_mode == 0u) {
             obs_tok = a->obs_token_ptr != nullptr ? *a->obs_token_ptr : 0u;
-        } else {
-            const uint32_t step = a->burst_steps_done != nullptr ? *a->burst_steps_done : 0u;
-            if (step == 0u || a->burst_output_ring == nullptr) {
+        } else if (a->obs_mode == 1u) {
+            burst_step = a->burst_steps_done != nullptr ? *a->burst_steps_done : 0u;
+            if (burst_step == 0u || a->burst_output_ring == nullptr) {
                 valid = 0u;
             } else {
-                obs_tok = a->burst_output_ring[step - 1u];
+                obs_tok = a->burst_output_ring[burst_step - 1u];
             }
+        } else {
+            burst_step = a->burst_steps_done != nullptr ? *a->burst_steps_done : 0u;
+            obs_tok = a->obs_token_ptr != nullptr ? *a->obs_token_ptr : 0u;
         }
         s_u32[1] = obs_tok;
         s_u32[2] = valid;
@@ -53,19 +109,143 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
         s_u32[4] = a->state->think_steps;
         s_u32[5] = a->state->h3_count;
         s_u32[6] = a->state->h3_ring_pos;
+        s_u32[7] = burst_step;
     }
     __syncthreads();
+
+    if (a->obs_mode == 2u) {
+        const McuMetaGuardPolicy pol = *a->policy;
+        McuMetaGuardState* st = a->state;
+        const uint32_t cur_in_thinking = s_u32[3];
+        const uint32_t hidden = a->hidden_dim;
+        if (s_u32[0] == 0u || pol.mid_enabled == 0u || cur_in_thinking == 0u || a->mid_v_cur == nullptr) {
+            if (tid == 0u) {
+                if (a->mid_continue_flag != nullptr) {
+                    __scoped_atomic_store_n(a->mid_continue_flag, 1u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+            }
+            __syncthreads();
+            return;
+        }
+        float dot_pw = 0.0f;
+        float dot_px = 0.0f;
+        float nx = 0.0f;
+        float np = 0.0f;
+        for (uint32_t i = tid; i < hidden; i += 256u) {
+            const float x = a->mid_v_cur[i];
+            nx += x * x;
+            if (a->mid_probe_w != nullptr) {
+                dot_pw += x * a->mid_probe_w[i];
+            }
+            if (a->mid_v_prev != nullptr) {
+                const float p = a->mid_v_prev[i];
+                dot_px += x * p;
+                np += p * p;
+            }
+        }
+        const float tot_pw = mcu_meta_block_sum_256(dot_pw, s_red, tid);
+        const float tot_px = mcu_meta_block_sum_256(dot_px, s_red, tid);
+        const float tot_nx = mcu_meta_block_sum_256(nx, s_red, tid);
+        const float tot_np = mcu_meta_block_sum_256(np, s_red, tid);
+        if (tid == 0u) {
+            const float inv_nx = (tot_nx > 1e-12f) ? rsqrtf(tot_nx) : 0.0f;
+            const float probe_score = (a->mid_probe_w != nullptr) ? (tot_pw * inv_nx + pol.mid_probe_bias) : 0.0f;
+            const float mid_cos = (tot_nx > 1e-12f && tot_np > 1e-12f) ? (tot_px * rsqrtf(tot_nx * tot_np)) : 1.0f;
+            st->mid_probe_sum += probe_score;
+            st->mid_probe_count += 1u;
+            st->last_aux = probe_score;
+            st->last_mid_cos = mid_cos;
+            const float mean_p = st->mid_probe_sum / static_cast<float>(st->mid_probe_count);
+            const bool abort_now =
+                (pol.stop_on_decision != 0u) &&
+                (st->decision == kMcuMetaDecisionContinue) &&
+                (st->mid_probe_count >= pol.mid_min_t) &&
+                (mean_p >= pol.mid_probe_th);
+            if (abort_now) {
+                st->decision = kMcuMetaDecisionMidProbeAbort;
+                if (a->mid_continue_flag != nullptr) {
+                    __scoped_atomic_store_n(a->mid_continue_flag, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+                if (a->loop_continue_flag != nullptr) {
+                    __scoped_atomic_store_n(a->loop_continue_flag, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+                if (a->meta_ring != nullptr && a->ring_cap > 0u) {
+                    const uint32_t wpos = st->ring_write_pos;
+                    const uint32_t slot = wpos & (a->ring_cap - 1u);
+                    McuMetaStateFrame fr;
+                    fr.step = st->total_steps;
+                    fr.token = s_u32[1];
+                    fr.flags = kMcuMetaFrameFlagThinking | kMcuMetaFrameFlagMidAbort;
+                    fr.decision = kMcuMetaDecisionMidProbeAbort;
+                    fr.entropy = st->last_h;
+                    fr.margin = st->last_margin;
+                    fr.h3cos = mid_cos;
+                    fr.aux = probe_score;
+                    a->meta_ring[slot] = fr;
+                    st->ring_write_pos = wpos + 1u;
+                }
+                if (a->host_mirror != nullptr) {
+                    *a->host_mirror = *st;
+                    __threadfence_system();
+                }
+            } else {
+                if (a->mid_continue_flag != nullptr) {
+                    __scoped_atomic_store_n(a->mid_continue_flag, 1u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        }
+        __syncthreads();
+        return;
+    }
 
     if (s_u32[0] == 0u || s_u32[2] == 0u) return;
 
     const McuMetaGuardPolicy pol = *a->policy;
     McuMetaGuardState* st = a->state;
     const uint32_t obs_tok = s_u32[1];
-    const uint32_t prev_in_thinking = s_u32[3];
-    const uint32_t prev_t = s_u32[4];
-    const uint32_t h3_count = s_u32[5];
-    const uint32_t ring_pos = s_u32[6];
+    uint32_t prev_in_thinking = s_u32[3];
+    uint32_t prev_t = s_u32[4];
+    uint32_t h3_count = s_u32[5];
+    uint32_t ring_pos = s_u32[6];
+    const uint32_t burst_step = s_u32[7];
     const uint32_t hidden = a->hidden_dim;
+
+    if (a->obs_mode != 0u && burst_step == 1u && prev_in_thinking == 0u &&
+        a->first_token == pol.tok_thinking) {
+        for (uint32_t i = tid; i < hidden; i += 256u) {
+            a->h3_sum[i] = 0.0f;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            st->in_thinking = 1u;
+            st->think_steps = 0u;
+            st->h3_count = 0u;
+            st->h3_ring_pos = 0u;
+            st->h3cos_count = 0u;
+            st->ep_count = 0u;
+            st->rep8_max = 0u;
+            st->flagged = 0u;
+            st->decision = kMcuMetaDecisionContinue;
+            st->h_sum = 0.0f;
+            st->h3cos_sum = 0.0f;
+            st->margin_sum = 0.0f;
+            st->mid_probe_count = 0u;
+            st->mid_probe_sum = 0.0f;
+            st->last_h = 0.0f;
+            st->last_h3cos = 1.0f;
+            st->last_margin = 0.0f;
+            st->last_ep_rate = 0.0f;
+            st->last_aux = 0.0f;
+            st->last_mid_cos = 1.0f;
+        }
+        __syncthreads();
+        prev_in_thinking = 1u;
+        prev_t = 0u;
+        h3_count = 0u;
+        ring_pos = 0u;
+    }
 
     if (obs_tok == pol.tok_thinking && prev_in_thinking == 0u) {
         for (uint32_t i = tid; i < hidden; i += 256u) {
@@ -84,13 +264,16 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
             st->decision = kMcuMetaDecisionContinue;
             st->h_sum = 0.0f;
             st->h3cos_sum = 0.0f;
+            st->margin_sum = 0.0f;
+            st->mid_probe_count = 0u;
+            st->mid_probe_sum = 0.0f;
             st->last_h = 0.0f;
             st->last_h3cos = 1.0f;
+            st->last_margin = 0.0f;
             st->last_ep_rate = 0.0f;
-            st->total_steps += 1u;
-            if (a->host_mirror != nullptr) *a->host_mirror = *st;
-            __threadfence_system();
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+            st->last_aux = 0.0f;
+            st->last_mid_cos = 1.0f;
+            mcu_meta_commit_step(a, pol, st, obs_tok, kMcuMetaFrameFlagThinking, 0.0f, 0.0f, 1.0f, 0.0f);
         }
         __syncthreads();
         return;
@@ -98,10 +281,7 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
 
     if (prev_in_thinking == 0u) {
         if (tid == 0u) {
-            st->total_steps += 1u;
-            if (a->host_mirror != nullptr) *a->host_mirror = *st;
-            __threadfence_system();
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+            mcu_meta_commit_step(a, pol, st, obs_tok, 0u, st->last_h, st->last_margin, st->last_h3cos, st->last_aux);
         }
         __syncthreads();
         return;
@@ -119,41 +299,51 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
                 }
             }
             st->in_thinking = 0u;
-            st->total_steps += 1u;
-            if (a->host_mirror != nullptr) *a->host_mirror = *st;
-            if (a->obs_mode != 0u && a->loop_continue_flag != nullptr &&
-                st->decision != kMcuMetaDecisionContinue) {
-                __scoped_atomic_store_n(a->loop_continue_flag, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-            }
-            __threadfence_system();
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+            const uint32_t fl = st->flagged != 0u ? kMcuMetaFrameFlagFlagged : 0u;
+            mcu_meta_commit_step(a, pol, st, obs_tok, fl, st->last_h, st->last_margin, st->last_h3cos, st->last_aux);
         }
         __syncthreads();
         return;
     }
 
     const uint32_t nb = a->num_blocks;
-    float bm = -INFINITY;
+    float bm1 = -INFINITY;
+    float bm2 = -INFINITY;
     for (uint32_t i = tid; i < nb; i += 256u) {
-        const float mv = a->block_max_val[i];
-        if (isfinite(mv) && mv > bm) bm = mv;
+        mcu_meta_push_top2(a->block_max_val[i], bm1, bm2);
+        if (a->block_second_val != nullptr) {
+            mcu_meta_push_top2(a->block_second_val[i], bm1, bm2);
+        }
     }
 #pragma unroll
     for (uint32_t off = 16u; off > 0u; off >>= 1u) {
-        const float om = __shfl_xor(bm, off, 32);
-        if (isfinite(om) && (!isfinite(bm) || om > bm)) bm = om;
+        const float o1 = __shfl_xor(bm1, off, 32);
+        const float o2 = __shfl_xor(bm2, off, 32);
+        float t1 = bm1;
+        float t2 = bm2;
+        mcu_meta_push_top2(o1, t1, t2);
+        mcu_meta_push_top2(o2, t1, t2);
+        bm1 = t1;
+        bm2 = t2;
     }
-    if (lane == 0u) s_red[warp] = bm;
+    if (lane == 0u) {
+        s_red[warp] = bm1;
+        s_red[8u + warp] = bm2;
+    }
     __syncthreads();
     if (tid == 0u) {
-        float gmax = -INFINITY;
+        float g1 = -INFINITY;
+        float g2 = -INFINITY;
         for (uint32_t w = 0u; w < 8u; ++w) {
-            if (isfinite(s_red[w]) && s_red[w] > gmax) gmax = s_red[w];
+            mcu_meta_push_top2(s_red[w], g1, g2);
+            mcu_meta_push_top2(s_red[8u + w], g1, g2);
         }
-        s_red[8] = gmax;
+        s_red[16] = g1;
+        s_red[17] = (isfinite(g1) && isfinite(g2)) ? (g1 - g2) : 0.0f;
     }
     __syncthreads();
-    const float gmax = s_red[8];
+    const float gmax = s_red[16];
+    const float cur_margin = s_red[17];
 
     float lz = 0.0f;
     float ls = 0.0f;
@@ -224,17 +414,21 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
     const uint32_t cur_rep8 = 1u + static_cast<uint32_t>(mcu_meta_block_sum_256(local_rep, s_red, tid) + 0.5f);
 
     if (tid == 0u) {
+        uint32_t ep_hit = 0u;
         const uint32_t bm_w = obs_tok >> 5u;
         const uint32_t bm_b = obs_tok & 31u;
         if (a->ep_bitmap != nullptr && bm_w < kMcuMetaBitmapWords &&
             ((a->ep_bitmap[bm_w] >> bm_b) & 1u) != 0u) {
             st->ep_count += 1u;
+            ep_hit = 1u;
         }
         const uint32_t next_t = prev_t + 1u;
         st->think_steps = next_t;
         st->h_sum += cur_h;
+        st->margin_sum += cur_margin;
         st->last_h = cur_h;
         st->last_h3cos = cur_h3cos;
+        st->last_margin = cur_margin;
         if (h3_count >= kMcuMetaH3Win) {
             st->h3cos_sum += cur_h3cos;
             st->h3cos_count += 1u;
@@ -256,14 +450,10 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
                 st->decision = kMcuMetaDecisionAbstainCap;
             }
         }
-        st->total_steps += 1u;
-        if (a->host_mirror != nullptr) *a->host_mirror = *st;
-        if (a->obs_mode != 0u && a->loop_continue_flag != nullptr &&
-            st->decision != kMcuMetaDecisionContinue) {
-            __scoped_atomic_store_n(a->loop_continue_flag, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-        }
-        __threadfence_system();
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        uint32_t fl = kMcuMetaFrameFlagThinking;
+        if (ep_hit != 0u) fl |= kMcuMetaFrameFlagEpHit;
+        if (st->flagged != 0u) fl |= kMcuMetaFrameFlagFlagged;
+        mcu_meta_commit_step(a, pol, st, obs_tok, fl, cur_h, cur_margin, cur_h3cos, st->last_aux);
     }
     __syncthreads();
 }

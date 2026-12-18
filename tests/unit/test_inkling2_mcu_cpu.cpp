@@ -48,6 +48,9 @@ struct EnvGuard {
 
 void test_abi_layout() {
     static_assert(alignof(Inkling2McuCtrl) == 64u);
+    static_assert(alignof(Inkling2McuMetaFrame) == 32u);
+    static_assert(sizeof(Inkling2McuMetaFrame) == 32u);
+    static_assert(alignof(Inkling2McuMetaState) == 64u);
     static_assert(sizeof(Inkling2McuDecodeArgs) % 4u == 0u);
     static_assert(sizeof(Inkling2McuLayerDesc) % 4u == 0u);
     static_assert(sizeof(Inkling2McuStateDesc) % 4u == 0u);
@@ -67,14 +70,14 @@ void test_env_parsing() {
     setenv("SHELF_INKLING2_MCU_BURST", "1", 1);
     expect(inkling2_mcu_burst_cap() == 1u, "burst cap min");
 
-    setenv("SHELF_INKLING2_MCU_BURST", "32", 1);
-    expect(inkling2_mcu_burst_cap() == 32u, "burst cap max");
+    setenv("SHELF_INKLING2_MCU_BURST", "256", 1);
+    expect(inkling2_mcu_burst_cap() == 256u, "burst cap max");
 
     setenv("SHELF_INKLING2_MCU_BURST", "0", 1);
     expect(inkling2_mcu_burst_cap() == kInkling2McuDefaultBurst, "burst cap 0 falls back");
 
-    setenv("SHELF_INKLING2_MCU_BURST", "33", 1);
-    expect(inkling2_mcu_burst_cap() == kInkling2McuDefaultBurst, "burst cap 33 falls back");
+    setenv("SHELF_INKLING2_MCU_BURST", "257", 1);
+    expect(inkling2_mcu_burst_cap() == kInkling2McuDefaultBurst, "burst cap 257 falls back");
 
     setenv("SHELF_INKLING2_MCU_BURST", "-5", 1);
     expect(inkling2_mcu_burst_cap() == kInkling2McuDefaultBurst, "burst cap negative falls back");

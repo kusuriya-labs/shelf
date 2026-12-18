@@ -857,15 +857,16 @@ int main() {
             check_hip(hipMemset(model.logits_dev.ptr, 0x7f, kVocab * sizeof(float)), "poison logits_dev");
             std::vector<uint32_t> expected_seq32;
             expected_seq32.reserve(kInkling2McuMaxBurst);
+            constexpr uint32_t kBurstTestSteps = 32u;
             uint32_t cur = 3u;
-            for (uint32_t step = 0u; step < kInkling2McuMaxBurst; ++step) {
+            for (uint32_t step = 0u; step < kBurstTestSteps; ++step) {
                 check_status(rt->run_logits(cur, step, mcu_logits.data(), nullptr), "seq32 run_logits");
                 cur = argmax_vec(mcu_logits);
                 expected_seq32.push_back(cur);
             }
 
             mcu_states.reset();
-            auto burst32_res = rt->run_greedy_burst(3u, 0u, kInkling2McuMaxBurst, std::nullopt, 96u, nullptr);
+            auto burst32_res = rt->run_greedy_burst(3u, 0u, kBurstTestSteps, std::nullopt, 96u, nullptr);
             check_status(burst32_res.status(), "run_greedy_burst 32");
             check(burst32_res.value() == expected_seq32, "full 32-step greedy burst matches run_logits sequence");
 
@@ -1079,6 +1080,15 @@ int main() {
                 return static_cast<float>(std::log(z) + s / z);
             };
 
+            auto cpu_margin = [](const std::vector<float>& lg) -> float {
+                float m1 = -1e30f, m2 = -1e30f;
+                for (float v : lg) {
+                    if (v > m1) { m2 = m1; m1 = v; }
+                    else if (v > m2) { m2 = v; }
+                }
+                return m1 - m2;
+            };
+
             Inkling2McuMetaPolicy pol{};
             pol.enabled = 1u;
             pol.tok_thinking = 10u;
@@ -1094,6 +1104,7 @@ int main() {
             pol.end_h_th = 0.0f;
             pol.end_h3cos_th = 1.1f;
             pol.end_ep_th = 5.0f;
+            pol.stop_on_decision = 1u;
             const std::array<uint32_t, 2> ep_ids{20u, 21u};
             check_status(rt->configure_meta_guard(pol, ep_ids, nullptr), "configure meta guard");
             check(rt->meta_guard_enabled(), "meta guard must be enabled");
@@ -1113,7 +1124,9 @@ int main() {
                 check_status(rt->run_logits(seq[i], pos++, lg.data(), nullptr), "meta step");
                 snap = rt->meta_snapshot();
                 const float ref_h = cpu_entropy(lg);
+                const float ref_m = cpu_margin(lg);
                 check(std::fabs(snap.last_h - ref_h) < 1e-3f, "GPU meta entropy matches CPU reference");
+                check(std::fabs(snap.last_margin - ref_m) < 1e-3f, "GPU meta margin matches CPU reference");
             }
             check(snap.think_steps == 20u, "meta think_steps == 20");
             check(snap.ep_count == 3u, "meta ep_count == 3");
@@ -1121,6 +1134,14 @@ int main() {
             check(snap.rep8_max == 2u, "meta rep8_max == 2");
             check(snap.flagged == 1u, "meta flagged == 1");
             check(snap.decision == kInkling2McuMetaDecisionAbstainCap, "meta triggered cap decision");
+
+            std::vector<Inkling2McuMetaFrame> ring;
+            check_status(rt->meta_ring_snapshot(ring, nullptr), "meta ring snapshot");
+            check(ring.size() == 21u, "meta ring has 21 frames");
+            check(ring.front().token == 10u, "meta ring first token");
+            check(ring.back().token == 42u && ring.back().decision == kInkling2McuMetaDecisionAbstainCap,
+                  "meta ring last frame decision");
+            check(std::fabs(ring.back().margin - snap.last_margin) < 1e-5f, "meta ring margin matches state");
 
             pol.s1_t_cap = 100u;
             check_status(rt->configure_meta_guard(pol, ep_ids, nullptr), "reconfigure meta guard drift");
@@ -1136,10 +1157,85 @@ int main() {
             snap = rt->meta_snapshot();
             check(snap.in_thinking == 0u, "meta exited thinking on end_msg");
             check(snap.decision == kInkling2McuMetaDecisionAbstainDrift, "meta triggered drift decision on end_msg");
-            std::printf("[meta_guard] last_h=%.4f h3cos_mean=%.4f ep_rate=%.1f rep8=%u dec=%u\n",
-                        snap.last_h,
+
+            pol.s1_t_cap = 20u;
+            pol.s1_ep_th = 0.0f;
+            check_status(rt->configure_meta_guard(pol, ep_ids, nullptr), "configure burst meta interrupt");
+            meta_states.reset();
+            Inkling2McuBurstOptions bopts{};
+            bopts.max_steps = 40u;
+            bopts.temperature = 0.8f;
+            bopts.top_p = 0.9f;
+            bopts.top_k = 32u;
+            bopts.seed = 12345ull;
+            bopts.stop_on_eos = false;
+            bopts.stop_on_meta_decision = true;
+            uint64_t rng1 = bopts.seed;
+            auto bres1 = rt->run_burst(10u, 0u, bopts, std::nullopt, 96u, rng1, nullptr);
+            check_status(bres1.status(), "sampled burst with MCU interrupt");
+            const auto btoks1 = bres1.value();
+            check(btoks1.size() == 20u, "MCU interrupted sampled burst exactly at cap=20");
+            for (uint32_t t : btoks1) check(t < kUnpaddedVocab, "sampled token within vocab");
+            snap = rt->meta_snapshot();
+            check(snap.decision == kInkling2McuMetaDecisionAbstainCap, "burst MCU decision == AbstainCap");
+            check(snap.think_steps == 20u, "burst MCU think_steps == 20");
+            check_status(rt->meta_ring_snapshot(ring, nullptr), "burst meta ring snapshot");
+            check(ring.size() == 20u, "burst meta ring has 20 frames");
+            check(ring.back().decision == kInkling2McuMetaDecisionAbstainCap, "burst ring last decision");
+
+            check_status(rt->reset_meta_guard(nullptr), "reset meta guard for determinism");
+            meta_states.reset();
+            uint64_t rng2 = bopts.seed;
+            auto bres2 = rt->run_burst(10u, 0u, bopts, std::nullopt, 96u, rng2, nullptr);
+            check_status(bres2.status(), "sampled burst determinism run");
+            check(bres2.value() == btoks1 && rng2 == rng1, "GPU sampled burst is deterministic");
+
+            std::vector<float> mid_w(kInkling2McuHidden, 0.0f);
+            for (size_t i = 0u; i < kInkling2McuHidden; ++i) {
+                mid_w[i] = ((i & 1u) == 0u) ? 0.02f : -0.01f;
+            }
+            pol.s1_t_cap = 100u;
+            check_status(rt->configure_meta_guard(pol, ep_ids, nullptr), "reconfigure guard for mid-probe parity");
+            check_status(rt->configure_mid_probe(mid_w, 0.0f, 1e6f, 5u, nullptr), "configure non-aborting mid probe");
+            check(rt->mid_probe_enabled(), "mid probe must be enabled");
+            meta_states.reset();
+            auto mid_parity_res = rt->run_greedy_burst(3u, 0u, 16u, std::nullopt, 96u, nullptr);
+            check_status(mid_parity_res.status(), "mid-split greedy burst 16");
+            check_status(rt->configure_mid_probe({}, 0.0f, 0.0f, 0u, nullptr), "disable mid probe for baseline");
+            meta_states.reset();
+            auto base_parity_res = rt->run_greedy_burst(3u, 0u, 16u, std::nullopt, 96u, nullptr);
+            check_status(base_parity_res.status(), "baseline greedy burst 16");
+            check(mid_parity_res.value() == base_parity_res.value(),
+                  "2-stage visit-40 split backbone matches single-launch backbone bit-exactly");
+
+            check_status(rt->configure_meta_guard(pol, ep_ids, nullptr), "reconfigure guard for mid-probe abort");
+            check_status(rt->configure_mid_probe(mid_w, 10.0f, 0.5f, 5u, nullptr), "configure aborting mid probe");
+            meta_states.reset();
+            Inkling2McuBurstOptions mopts{};
+            mopts.max_steps = 30u;
+            mopts.temperature = 0.7f;
+            mopts.top_p = 0.95f;
+            mopts.seed = 777ull;
+            mopts.stop_on_eos = false;
+            mopts.stop_on_meta_decision = true;
+            uint64_t mrng = mopts.seed;
+            auto mid_abort_res = rt->run_burst(10u, 0u, mopts, std::nullopt, 96u, mrng, nullptr);
+            check_status(mid_abort_res.status(), "mid-token probe abort burst");
+            const auto mid_toks = mid_abort_res.value();
+            const auto msnap = rt->meta_snapshot();
+            check(msnap.decision == kInkling2McuMetaDecisionMidProbeAbort, "mid-token MCU triggered MidProbeAbort");
+            check(msnap.mid_probe_count == 5u && mid_toks.size() == 5u,
+                  "mid-token MCU skipped Coda+LM-head on step 5 and stopped burst");
+            check(std::isfinite(msnap.last_mid_cos) && std::isfinite(msnap.last_aux), "mid-probe metrics finite");
+            check_status(rt->meta_ring_snapshot(ring, nullptr), "mid-abort ring snapshot");
+            check(!ring.empty() && ring.back().decision == kInkling2McuMetaDecisionMidProbeAbort &&
+                      (ring.back().flags & ::shelf::runtime::gpu_mcu::kMcuMetaFrameFlagMidAbort) != 0u,
+                  "mid-abort ring records MidProbeAbort frame");
+
+            std::printf("[meta_guard] last_h=%.4f last_m=%.4f h3cos_mean=%.4f mid_cos=%.4f mid_aux=%.3f dec=%u burst=%zu mid_abort=%zu\n",
+                        snap.last_h, snap.last_margin,
                         snap.h3cos_count ? (snap.h3cos_sum / static_cast<float>(snap.h3cos_count)) : 0.0f,
-                        snap.last_ep_rate, snap.rep8_max, snap.decision);
+                        msnap.last_mid_cos, msnap.last_aux, msnap.decision, btoks1.size(), mid_toks.size());
             check_status(rt->shutdown(), "shutdown meta-guard runtime");
         }
 

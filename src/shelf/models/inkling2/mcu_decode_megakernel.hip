@@ -673,36 +673,45 @@ void shelf_gpu_mcu_inkling2_exl3_decode_backbone(
 
     const Inkling2McuDecodeArgs& args = *reinterpret_cast<const Inkling2McuDecodeArgs*>(s.args_buf);
     const uint32_t cta = uniform_u32(s.cta);
+    const uint32_t step_begin = uniform_u32(args.step_begin);
+    const uint32_t step_end = uniform_u32(args.step_end != 0u ? args.step_end : kInkling2McuTotalBackboneSteps);
 
-    if (uniform_bool(cta == 0u)) {
-        const uint32_t tok = args.control[0];
-        const bool is_i8 = uniform_bool(args.embed_codes != nullptr);
-        float sq = 0.0f;
-        const size_t base = static_cast<size_t>(tok) * kInkling2McuHidden;
-        const size_t sbase = static_cast<size_t>(tok) * (kInkling2McuHidden >> 5u);
+    if (uniform_bool(step_begin == 0u)) {
+        if (uniform_bool(cta == 0u)) {
+            const uint32_t tok = args.control[0];
+            const bool is_i8 = uniform_bool(args.embed_codes != nullptr);
+            float sq = 0.0f;
+            const size_t base = static_cast<size_t>(tok) * kInkling2McuHidden;
+            const size_t sbase = static_cast<size_t>(tok) * (kInkling2McuHidden >> 5u);
 #pragma clang loop unroll(disable)
-        for (uint32_t i = tid; i < kInkling2McuHidden; i += kInkling2McuThreads) {
-            const float x = is_i8
-                ? (static_cast<float>(args.embed_codes[base + i]) *
-                   static_cast<float>(args.embed_scales[sbase + (i >> 5u)].value))
-                : bf16_val(args.embed_bf16[base + i]);
-            sq += x * x;
-        }
-        const float tot = block_sum_256(sq, s.red, tid);
-        const float inv = rsqrtf(tot / static_cast<float>(kInkling2McuHidden) + args.norm_eps);
+            for (uint32_t i = tid; i < kInkling2McuHidden; i += kInkling2McuThreads) {
+                const float x = is_i8
+                    ? (static_cast<float>(args.embed_codes[base + i]) *
+                       static_cast<float>(args.embed_scales[sbase + (i >> 5u)].value))
+                    : bf16_val(args.embed_bf16[base + i]);
+                sq += x * x;
+            }
+            const float tot = block_sum_256(sq, s.red, tid);
+            const float inv = rsqrtf(tot / static_cast<float>(kInkling2McuHidden) + args.norm_eps);
 #pragma clang loop unroll(disable)
-        for (uint32_t i = tid; i < kInkling2McuHidden; i += kInkling2McuThreads) {
-            const float x = is_i8
-                ? (static_cast<float>(args.embed_codes[base + i]) *
-                   static_cast<float>(args.embed_scales[sbase + (i >> 5u)].value))
-                : bf16_val(args.embed_bf16[base + i]);
-            args.stack[i] = bf_round(x * inv * bf16_val(args.embed_norm[i]));
+            for (uint32_t i = tid; i < kInkling2McuHidden; i += kInkling2McuThreads) {
+                const float x = is_i8
+                    ? (static_cast<float>(args.embed_codes[base + i]) *
+                       static_cast<float>(args.embed_scales[sbase + (i >> 5u)].value))
+                    : bf16_val(args.embed_bf16[base + i]);
+                args.stack[i] = bf_round(x * inv * bf16_val(args.embed_norm[i]));
+            }
         }
+        grid_barrier(args.ctrl, s.base_epoch, tid, grid);
+    } else {
+        if (tid == 0u) {
+            s.block = args.ctrl->saved_block;
+        }
+        lds_barrier();
     }
-    grid_barrier(args.ctrl, s.base_epoch, tid, grid);
 
 #pragma clang loop unroll(disable)
-    for (uint32_t step_idx = 0u; step_idx < kInkling2McuVisits * 4u + 1u; ++step_idx) {
+    for (uint32_t step_idx = step_begin; step_idx < step_end; ++step_idx) {
         asm volatile("" : "+v"(tid));
         const uint32_t is_final = uniform_u32(step_idx == kInkling2McuVisits * 4u ? 1u : 0u);
         const uint32_t visit_idx = uniform_u32(step_idx >> 2u);
@@ -1930,9 +1939,27 @@ void shelf_gpu_mcu_inkling2_exl3_decode_backbone(
                 lds_barrier();
             }
             grid_barrier(args.ctrl, s.base_epoch, tid, grid);
+            if (uniform_bool(visit_idx == kInkling2McuMidTapVisit0 && args.meta_v22_cur != nullptr)) {
+                if (uniform_bool(cta == 0u)) {
+                    const float* src = args.stack + static_cast<size_t>(s.block) * kInkling2McuHidden;
+                    for (uint32_t i = tid; i < kInkling2McuHidden; i += kInkling2McuThreads) {
+                        args.meta_v22_cur[i] = src[i];
+                    }
+                }
+            } else if (uniform_bool(visit_idx == kInkling2McuMidTapVisit1 && args.meta_v40_cur != nullptr)) {
+                if (uniform_bool(cta == 0u)) {
+                    const float* src = args.stack + static_cast<size_t>(s.block) * kInkling2McuHidden;
+                    for (uint32_t i = tid; i < kInkling2McuHidden; i += kInkling2McuThreads) {
+                        args.meta_v40_cur[i] = src[i];
+                    }
+                }
+            }
         }
     }
 
+    if (cta == 0u && tid == 0u) {
+        args.ctrl->saved_block = s.block;
+    }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (tid == 0u && s.chain_ctr != nullptr) {
@@ -1946,8 +1973,6 @@ __device__ __forceinline__ void lm_head_exl3_rate12_body(const Inkling2McuLmHead
     __shared__ uint32_t s_qc[18u * 32u];
     __shared__ float s_qs[18u];
     __shared__ float s_yprime[128u];
-    __shared__ float s_bval[8u];
-    __shared__ int32_t s_bid[8u];
 
     uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
@@ -1971,8 +1996,11 @@ __device__ __forceinline__ void lm_head_exl3_rate12_body(const Inkling2McuLmHead
 
     float best_v = -INFINITY;
     int32_t best_id = INT32_MAX;
+    float sec_v = -INFINITY;
+    int32_t sec_id = INT32_MAX;
     bool saw_nonfinite = false;
     const bool track_ent = (a.block_z != nullptr && a.block_s != nullptr);
+    const bool track_top = kArgmaxOnly || track_ent;
     float ent_m = -INFINITY;
     float ent_z = 0.0f;
     float ent_s = 0.0f;
@@ -2038,14 +2066,20 @@ __device__ __forceinline__ void lm_head_exl3_rate12_body(const Inkling2McuLmHead
                     const float capped = soft_cap(v[j], a.logit_softcap);
                     if constexpr (!kArgmaxOnly) {
                         a.logits_out[col] = capped;
-                    } else {
+                    }
+                    if (track_top) {
                         if (!isfinite(v[j]) || !isfinite(capped)) {
                             saw_nonfinite = true;
                         } else {
                             const int32_t cid = static_cast<int32_t>(col);
                             if (capped > best_v || (capped == best_v && cid < best_id)) {
+                                sec_v = best_v;
+                                sec_id = best_id;
                                 best_v = capped;
                                 best_id = cid;
+                            } else if (capped > sec_v || (capped == sec_v && cid < sec_id)) {
+                                sec_v = capped;
+                                sec_id = cid;
                             }
                         }
                     }
@@ -2071,31 +2105,47 @@ __device__ __forceinline__ void lm_head_exl3_rate12_body(const Inkling2McuLmHead
         lds_barrier();
     }
 
-    if constexpr (kArgmaxOnly) {
+    if (track_top) {
+        const uint32_t out_k = kArgmaxOnly ? kInkling2McuLmTopKPerBlock : 2u;
         if (warp == 0u) {
             const bool any_bad = (__ballot(saw_nonfinite) != 0ull);
+            float lv = best_v;
+            int32_t li = best_id;
+            float sv = sec_v;
+            int32_t si = sec_id;
+#pragma clang loop unroll(disable)
+            for (uint32_t k = 0u; k < out_k; ++k) {
+                float rv = lv;
+                int32_t ri = li;
 #pragma unroll
-            for (uint32_t off = 16u; off > 0u; off >>= 1u) {
-                const float ov = __shfl_xor(best_v, off, 32);
-                const int32_t oi = __shfl_xor(best_id, off, 32);
-                if (ov > best_v || (ov == best_v && oi < best_id)) {
-                    best_v = ov;
-                    best_id = oi;
+                for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+                    const float ov = __shfl_xor(rv, off, 32);
+                    const int32_t oi = __shfl_xor(ri, off, 32);
+                    if (ov > rv || (ov == rv && oi < ri)) {
+                        rv = ov;
+                        ri = oi;
+                    }
+                }
+                if (li == ri && lv == rv) {
+                    lv = sv;
+                    li = si;
+                    sv = -INFINITY;
+                    si = INT32_MAX;
+                }
+                if (lane == 0u) {
+                    const uint32_t dst_idx = k * a.num_blocks + blockIdx.x;
+                    if (any_bad && k == 0u) {
+                        a.block_max_val[dst_idx] = NAN;
+                        if constexpr (kArgmaxOnly) a.block_max_id[dst_idx] = -1;
+                    } else if (any_bad || !isfinite(rv) || ri == INT32_MAX) {
+                        a.block_max_val[dst_idx] = -INFINITY;
+                        if constexpr (kArgmaxOnly) a.block_max_id[dst_idx] = INT32_MAX;
+                    } else {
+                        a.block_max_val[dst_idx] = rv;
+                        if constexpr (kArgmaxOnly) a.block_max_id[dst_idx] = ri;
+                    }
                 }
             }
-            if (any_bad) {
-                best_v = NAN;
-                best_id = -1;
-            }
-            if (lane == 0u) {
-                s_bval[0] = best_v;
-                s_bid[0] = best_id;
-            }
-        }
-        lds_barrier();
-        if (tid == 0u) {
-            a.block_max_val[blockIdx.x] = s_bval[0];
-            a.block_max_id[blockIdx.x] = s_bid[0];
         }
     }
 
@@ -2117,9 +2167,6 @@ __device__ __forceinline__ void lm_head_exl3_rate12_body(const Inkling2McuLmHead
                 ts += __shfl_xor(ts, off, 32);
             }
             if (lane == 0u) {
-                if constexpr (!kArgmaxOnly) {
-                    a.block_max_val[blockIdx.x] = bm;
-                }
                 a.block_z[blockIdx.x] = tz;
                 a.block_s[blockIdx.x] = ts;
             }
@@ -2141,66 +2188,204 @@ extern "C" __global__ __launch_bounds__(256) void shelf_gpu_mcu_inkling2_exl3_lm
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
+__device__ __forceinline__ uint64_t splitmix64_next(uint64_t& state) {
+    state += 0x9e3779b97f4a7c15ull;
+    uint64_t z = state;
+    z = (z ^ (z >> 30u)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27u)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31u);
+}
+
 extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3_loop_step(
     const Inkling2McuLoopStepArgs* a) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
+    constexpr uint32_t kCandCap = kInkling2McuLmHeadBlocks * kInkling2McuLmTopKPerBlock;
     __shared__ float s_val[8];
     __shared__ int32_t s_id[8];
+    __shared__ float s_cval[kCandCap];
+    __shared__ int32_t s_cid[kCandCap];
 
     uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t nb = a->num_blocks;
 
-    float bv = -INFINITY;
-    int32_t bi = INT32_MAX;
+    if (a->temperature <= 0.0f) {
+        float bv = -INFINITY;
+        int32_t bi = INT32_MAX;
+        bool bad = false;
+        for (uint32_t i = tid; i < nb; i += 256u) {
+            const float v = a->block_max_val[i];
+            const int32_t id = a->block_max_id[i];
+            if (isnan(v) || id < 0) {
+                bad = true;
+            } else if (isfinite(v) && static_cast<uint32_t>(id) < a->unpadded_vocab &&
+                       (v > bv || (v == bv && id < bi))) {
+                bv = v;
+                bi = id;
+            }
+        }
+        const bool warp_bad = (__ballot(bad) != 0ull);
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+            const float ov = __shfl_xor(bv, off, 32);
+            const int32_t oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_val[warp] = warp_bad ? NAN : bv;
+            s_id[warp] = warp_bad ? -1 : bi;
+        }
+        lds_barrier();
+        if (tid == 0u) {
+            float best_v = -INFINITY;
+            int32_t best_id = INT32_MAX;
+            bool any_bad = false;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                if (isnan(s_val[w]) || s_id[w] < 0) {
+                    any_bad = true;
+                } else if (s_val[w] > best_v || (s_val[w] == best_v && s_id[w] < best_id)) {
+                    best_v = s_val[w];
+                    best_id = s_id[w];
+                }
+            }
+            const uint32_t step = *a->steps_done;
+            if (any_bad || step >= kInkling2McuMaxBurst || !isfinite(best_v) || best_id < 0 ||
+                static_cast<uint32_t>(best_id) >= a->unpadded_vocab) {
+                *a->error_word = 1u;
+                __threadfence_system();
+                __scoped_atomic_store_n(a->loop_continue_flag, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            } else {
+                const uint32_t tok = static_cast<uint32_t>(best_id);
+                a->output_ring[step] = tok;
+                const uint32_t next_step = step + 1u;
+                *a->steps_done = next_step;
+                const uint32_t next_pos = a->control_dev[1] + 1u;
+                const bool hit_eos = (a->has_eos != 0u && tok == a->eos_token);
+                const bool cont = (!hit_eos) && (next_step < a->max_steps) && (next_pos < a->pos_limit);
+                if (cont) {
+                    a->control_dev[0] = tok;
+                    a->control_dev[1] = next_pos;
+                }
+                __threadfence_system();
+                __scoped_atomic_store_n(
+                    a->loop_continue_flag, cont ? 1u : 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        }
+        ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+        return;
+    }
+
+    const uint32_t total_cands = min(nb * kInkling2McuLmTopKPerBlock, kCandCap);
     bool bad = false;
-    for (uint32_t i = tid; i < nb; i += 256u) {
-        const float v = a->block_max_val[i];
-        const int32_t id = a->block_max_id[i];
-        if (isnan(v) || id < 0) {
-            bad = true;
-        } else if (isfinite(v) && static_cast<uint32_t>(id) < a->unpadded_vocab &&
-                   (v > bv || (v == bv && id < bi))) {
-            bv = v;
-            bi = id;
+    for (uint32_t i = tid; i < kCandCap; i += 256u) {
+        if (i < total_cands) {
+            const float v = a->block_max_val[i];
+            const int32_t id = a->block_max_id[i];
+            if (i < nb && (isnan(v) || id < 0)) {
+                bad = true;
+            }
+            if (isfinite(v) && id >= 0 && static_cast<uint32_t>(id) < a->unpadded_vocab) {
+                s_cval[i] = v;
+                s_cid[i] = id;
+            } else {
+                s_cval[i] = -INFINITY;
+                s_cid[i] = INT32_MAX;
+            }
+        } else {
+            s_cval[i] = -INFINITY;
+            s_cid[i] = INT32_MAX;
         }
     }
     const bool warp_bad = (__ballot(bad) != 0ull);
+    if (lane == 0u) s_id[warp] = warp_bad ? 1 : 0;
+    lds_barrier();
+
+    for (uint32_t k = 2u; k <= kCandCap; k <<= 1u) {
+        for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+            const uint32_t ix = ((tid & ~(j - 1u)) << 1u) + (tid & (j - 1u));
+            const uint32_t iy = ix | j;
+            const bool desc = ((ix & k) == 0u);
+            const float vx = s_cval[ix];
+            const int32_t idx = s_cid[ix];
+            const float vy = s_cval[iy];
+            const int32_t idy = s_cid[iy];
+            const bool x_gt_y = (vx > vy) || (vx == vy && idx < idy);
+            if (desc ? !x_gt_y : x_gt_y) {
+                s_cval[ix] = vy;
+                s_cid[ix] = idy;
+                s_cval[iy] = vx;
+                s_cid[iy] = idx;
+            }
+            lds_barrier();
+        }
+    }
+
+    const float max_v = s_cval[0];
+    const float inv_t = 1.0f / a->temperature;
+    const uint32_t eff_k = (a->top_k > 0u && a->top_k < total_cands) ? a->top_k : total_cands;
+    float local_z = 0.0f;
+    for (uint32_t i = tid; i < kCandCap; i += 256u) {
+        float w = 0.0f;
+        if (i < eff_k && isfinite(s_cval[i]) && s_cid[i] != INT32_MAX) {
+            const float d = (s_cval[i] - max_v) * inv_t;
+            if (d > -18.0f) w = expf(d);
+        }
+        s_cval[i] = w;
+        local_z += w;
+    }
 #pragma unroll
     for (uint32_t off = 16u; off > 0u; off >>= 1u) {
-        const float ov = __shfl_xor(bv, off, 32);
-        const int32_t oi = __shfl_xor(bi, off, 32);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
-        }
+        local_z += __shfl_xor(local_z, off, 32);
     }
-    if (lane == 0u) {
-        s_val[warp] = warp_bad ? NAN : bv;
-        s_id[warp] = warp_bad ? -1 : bi;
-    }
+    if (lane == 0u) s_val[warp] = local_z;
     lds_barrier();
+
     if (tid == 0u) {
-        float best_v = -INFINITY;
-        int32_t best_id = INT32_MAX;
         bool any_bad = false;
+        float tot_z = 0.0f;
         for (uint32_t w = 0u; w < 8u; ++w) {
-            if (isnan(s_val[w]) || s_id[w] < 0) {
-                any_bad = true;
-            } else if (s_val[w] > best_v || (s_val[w] == best_v && s_id[w] < best_id)) {
-                best_v = s_val[w];
-                best_id = s_id[w];
-            }
+            if (s_id[w] != 0) any_bad = true;
+            tot_z += s_val[w];
         }
         const uint32_t step = *a->steps_done;
-        if (any_bad || step >= kInkling2McuMaxBurst || !isfinite(best_v) || best_id < 0 ||
-            static_cast<uint32_t>(best_id) >= a->unpadded_vocab) {
+        if (any_bad || step >= kInkling2McuMaxBurst || !isfinite(max_v) ||
+            s_cid[0] == INT32_MAX || !(tot_z > 0.0f)) {
             *a->error_word = 1u;
             __threadfence_system();
             __scoped_atomic_store_n(a->loop_continue_flag, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         } else {
-            const uint32_t tok = static_cast<uint32_t>(best_id);
+            const float tp = fminf(fmaxf(a->top_p, 1e-6f), 1.0f);
+            const float target_z = tot_z * tp;
+            uint32_t cut = 0u;
+            float cum = 0.0f;
+            for (uint32_t i = 0u; i < eff_k; ++i) {
+                const float w = s_cval[i];
+                if (!(w > 0.0f)) break;
+                cum += w;
+                cut = i + 1u;
+                if (cum >= target_z) break;
+            }
+            if (cut == 0u) cut = 1u;
+            uint64_t rng = (a->rng_state != nullptr) ? *a->rng_state : 0x123456789abcdef0ull;
+            const uint64_t rv = splitmix64_next(rng);
+            if (a->rng_state != nullptr) *a->rng_state = rng;
+            const float u = static_cast<float>(rv >> 40u) * (1.0f / 16777216.0f);
+            const float thresh = u * cum;
+            float acc = 0.0f;
+            int32_t chosen = s_cid[0];
+            for (uint32_t i = 0u; i < cut; ++i) {
+                acc += s_cval[i];
+                if (thresh <= acc) {
+                    chosen = s_cid[i];
+                    break;
+                }
+            }
+            const uint32_t tok = static_cast<uint32_t>(chosen);
             a->output_ring[step] = tok;
             const uint32_t next_step = step + 1u;
             *a->steps_done = next_step;

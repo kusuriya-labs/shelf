@@ -71,6 +71,9 @@ public:
                                    KvCacheDtype kv_dtype = KvCacheDtype::Bf16);
     Result<std::vector<float>> forward(std::span<const std::uint32_t> tokens,
                                        Output output = Output::All);
+    Result<std::vector<std::uint32_t>> decode_burst(
+        std::uint32_t first_token,
+        const Inkling2McuBurstOptions& options);
     Result<std::vector<std::uint32_t>> decode_greedy_burst(
         std::uint32_t first_token,
         std::size_t max_steps,
@@ -80,9 +83,15 @@ public:
     std::uint32_t mcu_active_grid() const noexcept { return mcu_ != nullptr ? mcu_->active_grid() : 0u; }
     Status configure_meta_guard(const Inkling2McuMetaPolicy& policy,
                                 std::span<const std::uint32_t> epistemic_token_ids);
+    Status configure_mid_probe(std::span<const float> probe_weights,
+                               float probe_bias,
+                               float probe_threshold,
+                               std::uint32_t min_steps);
     Status reset_meta_guard();
     Inkling2McuMetaState meta_snapshot() const noexcept;
+    Result<std::vector<Inkling2McuMetaFrame>> meta_ring_snapshot() const;
     bool meta_guard_enabled() const noexcept;
+    bool mid_probe_enabled() const noexcept;
     void reset() noexcept {
         position_ = 0;
         features_.clear();
