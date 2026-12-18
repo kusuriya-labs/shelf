@@ -3,7 +3,7 @@
 単一request推論アプリ。greedy / temperature / top-k / top-p / min-p / presence_penalty デコード。BF16 modelと量子化model
 （`shelf_quantization.json` による自動検出）の両方に対応。
 
-通常の単発実行と `--serve-stdio` は、C++ 側の単一既定解決器（Single Source of Truth）により推奨構成を自動で選択する。`--kv-cache-dtype` の既定は `auto` で、RotG4 対応の Qwen（`head_dim=256`）では `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` では `octave`、`Mistral 5` では `rotg4:k4v4:s16`（非対応の設定では `bf16`）、その他（`PLaMo 3`・`Hy-MT3`・`head_dim!=256` 等）では `bf16` を選ぶ。`--mtp` / `--no-mtp` の既定も `auto`（3 値: `Auto` / `ForceOn` / `ForceOff`）であり、競合する投機指定（`--dflash2-model-dir` / `--ngram` 単独 / `--ngram-cache` / `--dump-logits` / `--pipeline-parallel > 1` 等）がなくチェックポイントに有効な内蔵 MTP 重みが含まれる場合に自動で有効化し、重みがない場合はエラーにせず通常生成（AR）へフォールバックする。`--mtp`・`--mtp-dir`・`--mtp-drafts N (N >= 1)` は強制有効（重み欠落時は明確なエラー）、`--no-mtp` または `--mtp-drafts 0` は MTP のみを無効にする。`--ngram-cache` は N-gram 単独で使い、`--mtp` や `--dflash2-model-dir` と併用するとエラーとなる。`--max-seq-len` の既定も `auto` で、モデルの上限と 131,072 の小さい方（`PLaMo 3` は 2048、`Mistral 5` は最大 4096）を目標とし、KV 容量が足りない場合に自動縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。無損失 BF16 KV かつ AR 単独で実行したい場合は `--kv-cache-dtype bf16 --no-mtp` を明示する。標準入出力で接続するクライアントは `pong.capabilities` から解決済みの `max_seq_len`・`kv_cache_dtype`・`mtp_enabled`・`mtp_drafts`・`spec_mode`・`kv_tier` 等を取得できる。並列フラグ（`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--backbone-tp`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデルと量子化方式に合う並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU は `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU は `TP=4, EP=1`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
+通常の単発実行と `--serve-stdio` は、C++ 側の単一既定解決器（Single Source of Truth）により推奨構成を自動で選択する。`--kv-cache-dtype` の既定は `auto` で、RotG4 対応の Qwen（`head_dim=256`）では `rotg4:k4v4`（`--kv-tier-dir` 併用時も同じ）、`Hy4-flash` では `octave`、`Mistral 5` では `rotg4:k4v4:s16`（非対応の設定では `bf16`）、その他（`PLaMo 3`・`Hy-MT3`・`head_dim!=256` 等）では `bf16` を選ぶ。`--mtp` / `--no-mtp` の既定も `auto`（3 値: `Auto` / `ForceOn` / `ForceOff`）であり、競合する投機指定（`--dflash2-model-dir` / `--ngram` 単独 / `--ngram-cache` / `--dump-logits` / `--pipeline-parallel > 1` 等）がなくチェックポイントに有効な内蔵 MTP 重みが含まれる場合に自動で有効化し、重みがない場合はエラーにせず通常生成（AR）へフォールバックする。`--mtp`・`--mtp-dir`・`--mtp-drafts N (N >= 1)` は強制有効（重み欠落時は明確なエラー）、`--no-mtp` または `--mtp-drafts 0` は MTP のみを無効にする。`--ngram-cache` は N-gram 単独で使い、`--mtp` や `--dflash2-model-dir` と併用するとエラーとなる。`--max-seq-len` の既定も `auto` で、モデルの上限と 131,072 の小さい方（`PLaMo 3` は 2048、`Mistral 5` は最大 4096）を目標とし、KV 容量が足りない場合に自動縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。無損失 BF16 KV かつ AR 単独で実行したい場合は `--kv-cache-dtype bf16 --no-mtp` を明示する。標準入出力で接続するクライアントは `pong.capabilities` から解決済みの `max_seq_len`・`kv_cache_dtype`・`mtp_enabled`・`mtp_drafts`・`spec_mode`・`kv_tier` 等を取得できる。並列フラグ（`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--backbone-tp`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデルと量子化方式に合う並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU は `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU は `TP=4, EP=1`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 
 PLaMo 3 Translate（**実験的対応**）0.8B / 2B / 8B の BF16 checkpoint は単一 GPU の `shelf-compute` で利用できる。
 2B の EXL3-INT8（mul24）checkpoint も `--model-dir` に指定できる。
@@ -24,9 +24,9 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
     --input-ids-file input_ids.txt --new-tokens 32 --kv-cache-dtype auto
 ```
 
-`--device` に重複のない 1、2、4 個の番号を指定すると、その台数でテンソル並列を行う。95B の重みは 32 GiB の GPU 1 台には収まらない。入力と生成の合計は `--max-seq-len`（既定は自動で最大 4096、明示指定は最大 8,388,608）以内にする。`--kv-cache-dtype` は `auto`・`fp8`・`bf16`・`rotg4`（`rotg4:k4v4` / `rotg4:k5v4`、末尾 `:s16` または `:s0` で Sink 16 トークン保護を制御）を指定できる。`auto` は DSA が有効で `dsa.fp8_kv_cache=true` かつ `head_dim=256` のとき、主層に `rotg4:k4v4:s16` を選ぶ。それ以外では `bf16` を使う。
+`--device` に重複のない 1、2、4 個の番号を指定すると、その台数でテンソル並列を行う。95B の重みは 32 GiB の GPU 1 台には収まらない。入力と生成の合計は `--max-seq-len`（既定は自動で最大 4096、明示指定は最大 8,388,608）以内にする。`--kv-cache-dtype` は `auto`・`fp8`・`bf16`・`rotg4`（`rotg4:k4v4` / `rotg4:k5v4`、先頭 16 トークンは常に保護され、末尾の `:s16` は省略できる）を指定できる。`auto` は DSA が有効で `dsa.fp8_kv_cache=true` かつ `head_dim=256` のとき、主層に `rotg4:k4v4:s16` を選ぶ。それ以外では `bf16` を使う。
 
-`--mtp-kv-cache-dtype` は MTP 層の KV 形式を `auto`・`fp8`・`bf16`・`rotg4[:k4v4|k5v4][:s0|s16]` から選択し、`auto` では主層が `rotg4` のときに自動で `fp8`、主層が `bf16` のときは `bf16`、主層が `fp8` のときは MTP の DSA 設定に従う。主層を FP8、MTP を BF16 に固定するには `--kv-cache-dtype fp8 --mtp-kv-cache-dtype bf16` を指定する。`rotg4` や `bf16` の切り替えは MQA KV のみに適用され、DSA の索引 K（128D）はモデル設定（FP8）を維持する。単発実行の既定は貪欲生成で、EOS（2）または生成上限で止まる。`--dump-logits` は最後の生成に使った FP32 ロジットを書き出す。全オプションは `build/shelf-compute mistral5 --help` で確認できる。
+`--mtp-kv-cache-dtype` は MTP 層の KV 形式を `auto`・`fp8`・`bf16`・`rotg4[:k4v4|k5v4][:s16]` から選択し、`auto` では主層が `rotg4` のときに自動で `fp8`、主層が `bf16` のときは `bf16`、主層が `fp8` のときは MTP の DSA 設定に従う。主層を FP8、MTP を BF16 に固定するには `--kv-cache-dtype fp8 --mtp-kv-cache-dtype bf16` を指定する。`rotg4` や `bf16` の切り替えは MQA KV のみに適用され、DSA の索引 K（128D）はモデル設定（FP8）を維持する。単発実行の既定は貪欲生成で、EOS（2）または生成上限で止まる。`--dump-logits` は最後の生成に使った FP32 ロジットを書き出す。全オプションは `build/shelf-compute mistral5 --help` で確認できる。
 
 `--max-seq-len` はリクエストごとの上限で、複数のリクエストは空き VRAM に合わせて確保したページを共有する。`stats` の `kv.capacity_tokens` で合計容量を確認できる。Mistral 5 で `--arena-gib` を正の値に固定した場合はページを自動削減せず、全スロット分の見積もりが指定容量を超えると起動前にエラーを返す。モデルの学習範囲を超える設定での出力品質は保証されない。`pong.capabilities` の `kv_cache_dtype` と `mtp_kv_cache_dtype` は確保済みの形式を返す。MTP 未ロード時は `disabled` と表示する。形式の変更には再起動が必要で、`reconfigure` では下書き数と動的制御のみ変更できる。
 
@@ -108,7 +108,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1 outside auto mode, alias --ep) |
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--pipeline-parallel N` | pipeline-parallel stage count (default 1) |
-| `--kv-cache-dtype TYPE` | auto \| bf16 \| fp8 \| rotg4 \| rotg4:k4v4 \| rotg4:k5v4[:s0\|s16] (default auto: rotg4:k4v4 on supported models, rotg4:k4v4:s0 with --kv-tier-dir, bf16 otherwise) |
+| `--kv-cache-dtype TYPE` | auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] (default auto: rotg4:k4v4 on supported models, bf16 otherwise) |
 | `--rope-factor MODE` | auto \| 1 \| 2 \| 4; static YaRN rope factor (default auto = model config: native unless the checkpoint requests yarn) |
 | `--decode-backend TYPE` | hip (default) |
 | `--verify-weights 0\|1` | verify quantized payload CRC32 on load (default 0) |
@@ -435,7 +435,7 @@ Qwen4-35B-A3B の ROTG4 チェーン検証で Verify Megakernel を利用でき�
 - **L2 共有キャッシュ（オプトイン）**: `SHELF_NGRAM_SHARED_CACHE=1` を指定すると、同一バッチャー内のリクエスト横断で 8 トークン完全一致・後続 15 トークンを保持するホスト共有表（約 26 MiB）を利用できる（既定無効）。
 - 既定の最小一致長（`--ngram-min-match 0`）は greedy 時 `4`、stochastic（`--temperature > 0`）時 `6`、最大照合長は `--ngram-max-match 32`。`--ngram-stats 1` で `NGRAM_ROUNDS` / `NGRAM_HITS` / `NGRAM_ACCEPTED_DRAFTS` / `NGRAM_MEAN_ACCEPTED` / `NGRAM_DFLASH_SKIPPED` / `NGRAM_CPU_US_PER_ROUND` に加え、`NGRAM_TREE_ROUNDS` / `NGRAM_SHARED_HITS` / `NGRAM_FIRST_SHARED_HITS` を出力する。
 
-`--serve-stdio` と `--kv-cache-dtype fp8|rotg4[:k4v4|k5v4][:s0|s16]` は併用できる。DFlash2 の
+`--serve-stdio` と `--kv-cache-dtype fp8|rotg4[:k4v4|k5v4][:s16]` は併用できる。DFlash2 の
 drafter ring は target の KV dtype と独立して BF16 のままである。serve mode では
 `prefix_cache_checkpoint_position`（`0` のみ受理）と `temperature > 0` を
 DFlash2 経路でも受け付ける。
@@ -484,7 +484,7 @@ stdio serving の prefill 行数、環境変数、追加メモリは
 prefix cache は page（`--page-tokens` の既定 16 token）単位の radix tree で、共有 prefix の
 paged KV は active KV pool の page を refcount 付きで共有する。save は page を登録するだけで、
 restore は block table に page を map するだけで、KV のコピーも別の shadow pool も作らない。
-GDN state（と DFlash2 ring）だけを checkpoint として pinned host memory に保持する。
+GDN の状態や DFlash2 のリングをホストの固定メモリに保持し、RotG4 と外部ストアを併用するときは先頭の保護領域も含める。
 共有 prefix への extension や multi-turn の output tail で prefill を省略する。
 checkpoint は入力末尾の直前の page 境界、page 境界に一致する入力末尾、および
 `--prefix-cache-save-interval` 間隔の prefill chunk 末端で作る。
@@ -494,7 +494,7 @@ DFlash2 経路でも prefix cache を使う。
 `--kv-tier-dir` は単一ランクで `--prefix-cache 1` と併用する。保存先には既存のディレクトリか新規作成可能なパスを指定する。
 `--kv-tier-l2-mib` と `--kv-tier-l3-mib` は保存先の指定が必要で、各容量は 1 以上 2⁴³ 未満の整数（MiB）とする。
 
-`-DSHELF_ENABLE_KV_TIER=ON` でビルドした場合は、`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` を指定することで、ホットキャッシュから退避した KV ページとハイブリッド状態を L2 RAM / L3 NVMe へオフロードし、VRAM 破棄後も冷復元できる。RotG4 と併用する場合は `:s0` を指定する。既定の `:s16` は FP16 保護領域を持つため、kv-tier との併用は起動時にエラーになる。
+`-DSHELF_ENABLE_KV_TIER=ON` でビルドした場合は、`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` を指定することで、ホットキャッシュから退避した KV ページとハイブリッド状態を L2 RAM / L3 NVMe へオフロードし、VRAM 破棄後も冷復元できる。RotG4 は先頭 16 トークンの FP16 保護領域も保存・復元する。
 
 `SHELF_GDN_PREFIX_STATE_DTYPE` は prefix cache 作成時に読み込み、ホストに保存する GDN 再帰状態の形式を選ぶ。
 既定の `fp32` は保存時の値をそのまま復元する。`int8` は保存容量と転送量を抑えるが、復元後の出力が変わる場合がある。

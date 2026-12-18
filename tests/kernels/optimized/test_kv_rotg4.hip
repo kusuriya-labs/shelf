@@ -121,12 +121,9 @@ void run_cpu_contract_tests() {
     check(parse_rotg4_kv_cache_format("rotg4:k5v4", fmt) &&
               fmt.k_bits == 5 && fmt.v_bits == 4 && fmt.sink_tokens == 16,
           "parse rotg4:k5v4");
-    check(parse_rotg4_kv_cache_format("rotg4:s0", fmt) &&
-              fmt.k_bits == 4 && fmt.v_bits == 4 && fmt.sink_tokens == 0,
-          "parse rotg4:s0");
-    check(parse_rotg4_kv_cache_format("rotg4:k5v4:s0", fmt) &&
-              fmt.k_bits == 5 && fmt.v_bits == 4 && fmt.sink_tokens == 0,
-          "parse rotg4:k5v4:s0");
+    check(!parse_rotg4_kv_cache_format("rotg4:s0", fmt) &&
+              !parse_rotg4_kv_cache_format("rotg4:k5v4:s0", fmt),
+          "reject disabled sink suffix");
     check(parse_rotg4_kv_cache_format("rotg4:k5v4:s16", fmt) &&
               fmt.k_bits == 5 && fmt.v_bits == 4 && fmt.sink_tokens == 16,
           "parse rotg4:k5v4:s16");
@@ -158,8 +155,7 @@ void run_cpu_contract_tests() {
               PagedKVPool::pages_for_budget(budget - 1, 16, 2, 1, 256, KVCacheDType::ROTG4, f4) == pages - 1,
               "exact sink budget boundary");
     }
-    check(PagedKVPool::sink_overhead_bytes(10000u, 16u, 16u, 4u, 256u, KVCacheDType::ROTG4, {4, 4, 0}) == 0u,
-          "s0 has zero sink overhead");
+    check(!rotg4_format_valid({4, 4, 0}), "reject disabled sink");
 }
 
 void run_wmma_layout_test() {
@@ -294,7 +290,7 @@ bool matches_rotg4_reference(const bf16_t* input, const uint8_t* packed,
 }
 
 void run_append_dequant_and_sink_test() {
-    for (RotG4KVCacheFormat fmt : {RotG4KVCacheFormat{4, 4, 16}, RotG4KVCacheFormat{5, 4, 16}, RotG4KVCacheFormat{4, 4, 0}}) {
+    for (RotG4KVCacheFormat fmt : {RotG4KVCacheFormat{4, 4, 16}, RotG4KVCacheFormat{5, 4, 16}}) {
         constexpr uint32_t kRows = 20u;
         constexpr uint32_t kPages = 2u;
         constexpr uint32_t kPageTokens = 16u;
@@ -484,11 +480,10 @@ void run_attention_parity_tests() {
 
     const CaseCfg cases[] = {
         {{5, 4, 16}, 24u, 2u, 45u, 2u, 1u, false, false, false, true, false, "QSA reader direct", true},
-        {{4, 4, 0}, 24u, 4u, 45u, 2u, 4u, false, false, false, true, false, "QSA reader split", true},
+        {{4, 4, 16}, 24u, 4u, 45u, 2u, 4u, false, false, false, true, false, "QSA reader split", true},
         {{5, 4, 16}, 24u, 2u, 48u, 6u, 1u, false, false, true, true, false, "masked tree k5v4"},
         {{4, 4, 16}, 24u, 4u, 48u, 1u, 4u, false, false, false, false, true,  "decode k4v4 s16 + graph"},
         {{5, 4, 16}, 24u, 4u, 48u, 1u, 8u, false, false, false, false, false, "decode k5v4 s16"},
-        {{4, 4, 0},  24u, 4u, 48u, 1u, 4u, false, false, false, false, false, "decode k4v4 s0"},
         {{4, 4, 16}, 12u, 2u, 64u, 4u, 4u, false, false, false, false, false, "decode tp2 12/2 multi-row"},
         {{4, 4, 16}, 24u, 4u, 48u, 6u, 4u, false, false, true,  false, false, "tree verify multi-split"},
         {{4, 4, 16}, 24u, 4u, 48u, 2u, 4u, false, false, false, true,  false, "qsa sparse rotg4"},
@@ -827,7 +822,7 @@ void run_attention_parity_tests() {
                 std::vector<float> got(ref_out.size());
                 if (hip_ok(hipMemcpy(got.data(), d_out, got.size() * sizeof(float), hipMemcpyDeviceToHost), "d2h out")) {
                     const double cos_val = cosine_similarity(ref_out, got);
-                    const double min_cos = tc.fmt.k_bits == 5u ? 0.996 : (tc.fmt.sink_tokens == 0u ? 0.990 : 0.995);
+                    const double min_cos = tc.fmt.k_bits == 5u ? 0.996 : 0.995;
                     if (cos_val <= min_cos) {
                         std::printf("  [%s] cosine=%.6f (expected > %.3f)\n", tc.label, cos_val, min_cos);
                     }
@@ -929,7 +924,8 @@ int main() {
                         check(pool.ensure_sink_page(page.value(), nullptr).ok() &&
                               pool.page_sink_slot(page.value()) == i, "unique sink slot");
                     }
-                    check(held.size() == 63u && pool.ensure_sink_page(p1, nullptr).ok() &&
+                    check(held.size() == 63u &&
+                          pool.ensure_sink_page(p1, nullptr).code() == shelf::Status::Code::insufficient_memory &&
                           pool.page_sink_slot(p1) == shelf::state::kInvalidSinkSlot, "sink exhaustion");
                     check(pool.attach(p0).ok() && pool.retain_cache(p0).ok(), "attach shared sink");
                     check(!pool.copy_page_from(p0, pool, p1, nullptr).ok(), "reject shared overwrite");

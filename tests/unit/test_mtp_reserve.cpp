@@ -204,12 +204,16 @@ int main() {
             auto options = shared_opts;
             options.kv_dtype = dtype;
             const auto kv_bytes = shelf::state::PagedKVPool::page_bytes(
-                16u, 1u, 2u, 256u, dtype, {4u, 4u, 0u});
+                16u, 1u, 2u, 256u, dtype);
+            const auto overhead = [&](uint32_t pages) {
+                return shelf::state::PagedKVPool::sink_overhead_bytes(pages, 16u, 1u, 2u, 256u, dtype);
+            };
             const auto delta = (page_bytes - kv_bytes) * ring_pages;
-            check(single_windowed - shelf::runtime::mtp::mtp_drafter_reserve_bytes(
+            check(single_windowed + overhead(ring_pages) - shelf::runtime::mtp::mtp_drafter_reserve_bytes(
                       q4_geometry, options, 512u, 0u, true) == delta,
                   "single compressed KV reserve follows physical ring layout");
-            check(shared_windowed - shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
+            check(shared_windowed + overhead(ring_pages * (kRequests + 1u)) -
+                      shelf::runtime::mtp::mtp_shared_draft_reserve_bytes(
                       q4_geometry, options, 512u, 0u, true, {}, kRequests) == delta * (kRequests + 1u),
                   "shared compressed KV reserve includes reset ring");
         }

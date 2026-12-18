@@ -19,7 +19,7 @@ enum class KVCacheDType : uint8_t {
 struct RotG4KVCacheFormat {
     uint8_t k_bits = 4;       // 4 (4.25 bpw, 136B) または 5 (4.75 bpw, 168B)
     uint8_t v_bits = 4;       // 4 (4.25 bpw, 136B)
-    uint8_t sink_tokens = 16; // イミュータブル Sink 保護トークン数（0 または 16）
+    uint8_t sink_tokens = 16;
 };
 
 constexpr bool operator==(const RotG4KVCacheFormat& a,
@@ -42,7 +42,7 @@ constexpr bool rotg4_v_bits_supported(uint32_t bits) noexcept {
 }
 
 constexpr bool rotg4_sink_tokens_supported(uint32_t sink_tokens) noexcept {
-    return sink_tokens == 0u || sink_tokens == 16u;
+    return sink_tokens == 16u;
 }
 
 constexpr bool rotg4_format_valid(const RotG4KVCacheFormat& format) noexcept {
@@ -69,43 +69,10 @@ constexpr uint32_t rotg4_v_slot_bytes(
 
 inline bool parse_rotg4_kv_cache_format(std::string_view text,
                                         RotG4KVCacheFormat& out) noexcept {
-    if (text == "rotg4") {
-        out = RotG4KVCacheFormat{};
-        return true;
-    }
-    constexpr std::string_view prefix = "rotg4:";
-    if (!text.starts_with(prefix)) return false;
-    text.remove_prefix(prefix.size());
-    if (text.empty()) return false;
-
+    if (text.ends_with(":s16")) text.remove_suffix(4u);
     RotG4KVCacheFormat parsed{};
-    auto parse_sink = [&](std::string_view seg) noexcept -> bool {
-        if (seg == "s0") {
-            parsed.sink_tokens = 0;
-            return true;
-        }
-        if (seg == "s16") {
-            parsed.sink_tokens = 16;
-            return true;
-        }
-        return false;
-    };
-
-    const size_t colon = text.find(':');
-    const std::string_view first =
-        (colon == std::string_view::npos) ? text : text.substr(0, colon);
-    if (first.size() == 4u && first[0] == 'k' && first[2] == 'v') {
-        parsed.k_bits = static_cast<uint8_t>(first[1] - '0');
-        parsed.v_bits = static_cast<uint8_t>(first[3] - '0');
-        if (colon != std::string_view::npos) {
-            if (!parse_sink(text.substr(colon + 1u))) return false;
-        }
-    } else if (colon == std::string_view::npos && parse_sink(first)) {
-        // rotg4:s0 / rotg4:s16
-    } else {
-        return false;
-    }
-    if (!rotg4_format_valid(parsed)) return false;
+    if (text == "rotg4:k5v4") parsed.k_bits = 5u;
+    else if (text != "rotg4" && text != "rotg4:k4v4") return false;
     out = parsed;
     return true;
 }

@@ -1081,7 +1081,7 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     const std::size_t idx_row = fp8_idx ? (config.dsa.head_dim + sizeof(float)) : (config.dsa.head_dim * 2u);
     const std::size_t attn_layers = static_cast<std::size_t>(config.num_attn_layers);
     const std::size_t main_sink_bytes =
-        (main_kv_fmt.dtype == kernel::KVCacheDType::ROTG4 && main_kv_fmt.rotg4.sink_tokens > 0u)
+        (main_kv_fmt.dtype == kernel::KVCacheDType::ROTG4)
             ? (static_cast<std::size_t>(conc) * attn_layers * main_kv_fmt.rotg4.sink_tokens *
                tp.local_attn_kv_heads * 256u * sizeof(std::uint16_t) * 2u)
             : 0u;
@@ -1105,7 +1105,7 @@ RankVramBreakdown estimate_rank_vram_breakdown(
         const std::size_t mtp_kv_row = kv_cache_row_bytes(mtp_kv_fmt, config.head_dim);
         const std::size_t mtp_idx_row = mtp_fp8_idx ? (mdsa.head_dim + sizeof(float)) : (mdsa.head_dim * 2u);
         const std::size_t mtp_sink_bytes =
-            (mtp_kv_fmt.dtype == kernel::KVCacheDType::ROTG4 && mtp_kv_fmt.rotg4.sink_tokens > 0u)
+            (mtp_kv_fmt.dtype == kernel::KVCacheDType::ROTG4)
                 ? (static_cast<std::size_t>(conc) * config.mtp.n_layers * mtp_kv_fmt.rotg4.sink_tokens *
                    tp.local_attn_kv_heads * 256u * sizeof(std::uint16_t) * 2u)
                 : 0u;

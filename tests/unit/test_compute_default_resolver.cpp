@@ -181,12 +181,8 @@ void test_format_kv_dtype() {
     check(format_kv_cache_dtype(KVCacheDType::FP8_E4M3, {}) == "fp8", "format fp8");
     check(format_kv_cache_dtype(KVCacheDType::ROTG4, RotG4KVCacheFormat{4, 4, 16}) == "rotg4:k4v4",
           "format rotg4:k4v4");
-    check(format_kv_cache_dtype(KVCacheDType::ROTG4, RotG4KVCacheFormat{4, 4, 0}) == "rotg4:k4v4:s0",
-          "format rotg4:k4v4:s0");
     check(format_kv_cache_dtype(KVCacheDType::ROTG4, RotG4KVCacheFormat{5, 4, 16}) == "rotg4:k5v4",
           "format rotg4:k5v4");
-    check(format_kv_cache_dtype(KVCacheDType::ROTG4, RotG4KVCacheFormat{5, 4, 0}) == "rotg4:k5v4:s0",
-          "format rotg4:k5v4:s0");
 }
 
 void test_qwen4_defaults_and_overrides(const fs::path& root) {
@@ -206,8 +202,8 @@ void test_qwen4_defaults_and_overrides(const fs::path& root) {
     {
         auto r = run_pipeline({"shelf-compute", "--model-dir", q4_with_mtp.string(),
                                "--kv-tier-dir", (root / "tier").string()});
-        check(r.default_rc == 0 && r.opt.kv_cache_dtype == "rotg4:k4v4:s0" && r.opt.kv_cache_dtype_auto,
-              "q4 kv-tier auto kv -> rotg4:k4v4:s0");
+        check(r.default_rc == 0 && r.opt.kv_cache_dtype == "rotg4:k4v4" && r.opt.kv_cache_dtype_auto,
+              "q4 kv-tier auto kv -> rotg4:k4v4");
     }
 
     {

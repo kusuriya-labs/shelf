@@ -101,9 +101,10 @@ __global__ void cold_page_transfer_kernel(
     }
 }
 
-Status validate_cold_pages(const PagedKVPool& pool, std::span<const PageId> page_ids) {
+Status validate_cold_pages(const PagedKVPool& pool, std::span<const PageId> page_ids,
+                           ColdPageCodec::SinkStorage storage) {
     for (PageId page : page_ids) {
-        if (pool.page_sink_slot(page) != kInvalidSinkSlot) {
+        if (storage == ColdPageCodec::SinkStorage::Reject && pool.page_sink_slot(page) != kInvalidSinkSlot) {
             return Status::unsupported("cold KV pages cannot carry FP16 sink data", __FILE__, __LINE__);
         }
         if (page >= pool.num_pages()) {
@@ -190,12 +191,13 @@ std::size_t ColdPageCodec::packed_page_bytes(const PagedKVPool& pool) noexcept {
     return pool.bytes_per_page();
 }
 
-Result<ColdPageCodec> ColdPageCodec::create(uint32_t max_batch_pages) {
+Result<ColdPageCodec> ColdPageCodec::create(uint32_t max_batch_pages, SinkStorage sink_storage) {
     if (max_batch_pages == 0u) {
         return Status::invalid_argument("max_batch_pages must be > 0", __FILE__, __LINE__);
     }
     ColdPageCodec codec;
     codec.max_batch_pages_ = max_batch_pages;
+    codec.sink_storage_ = sink_storage;
     const std::size_t id_bytes = static_cast<std::size_t>(max_batch_pages) * sizeof(PageId);
     for (uint32_t s = 0u; s < kStagingSlots; ++s) {
         hipError_t err = hipMalloc(reinterpret_cast<void**>(&codec.d_page_ids_[s]), id_bytes);
@@ -223,7 +225,7 @@ Result<ColdPageCodec> ColdPageCodec::create(uint32_t max_batch_pages) {
 
 ColdPageCodec::ColdPageCodec(ColdPageCodec&& other) noexcept
     : max_batch_pages_(std::exchange(other.max_batch_pages_, 0u)),
-      slot_cursor_(std::exchange(other.slot_cursor_, 0u)) {
+      slot_cursor_(std::exchange(other.slot_cursor_, 0u)), sink_storage_(other.sink_storage_) {
     for (uint32_t s = 0u; s < kStagingSlots; ++s) {
         ids_consumed_[s] = std::exchange(other.ids_consumed_[s], nullptr);
         ids_recorded_[s] = std::exchange(other.ids_recorded_[s], false);
@@ -239,6 +241,7 @@ ColdPageCodec& ColdPageCodec::operator=(ColdPageCodec&& other) noexcept {
     (void)shutdown();
     max_batch_pages_ = std::exchange(other.max_batch_pages_, 0u);
     slot_cursor_ = std::exchange(other.slot_cursor_, 0u);
+    sink_storage_ = other.sink_storage_;
     for (uint32_t s = 0u; s < kStagingSlots; ++s) {
         ids_consumed_[s] = std::exchange(other.ids_consumed_[s], nullptr);
         ids_recorded_[s] = std::exchange(other.ids_recorded_[s], false);
@@ -452,7 +455,7 @@ Status ColdPageCodec::pack_pages_device(
     std::span<const PageId> page_ids,
     void* dst_device_packed,
     hipStream_t stream) {
-    const Status valid = validate_cold_pages(pool, page_ids);
+    const Status valid = validate_cold_pages(pool, page_ids, sink_storage_);
     if (!valid.ok()) return valid;
     return launch_transfer(pool, page_ids, dst_device_packed, true, stream);
 }
@@ -462,7 +465,7 @@ Status ColdPageCodec::unpack_pages_device(
     std::span<const PageId> page_ids,
     const void* src_device_packed,
     hipStream_t stream) {
-    const Status valid = validate_cold_pages(pool, page_ids);
+    const Status valid = validate_cold_pages(pool, page_ids, sink_storage_);
     if (!valid.ok()) return valid;
     if (pool.sink_slots() != 0u) {
         for (PageId page : page_ids) {
@@ -502,7 +505,7 @@ Status ColdPageCodec::pack_pages_to_host_async(
     std::size_t dst_bytes,
     hipStream_t stream) {
     if (page_ids.empty()) return Status::make_ok();
-    const Status valid = validate_cold_pages(pool, page_ids);
+    const Status valid = validate_cold_pages(pool, page_ids, sink_storage_);
     if (!valid.ok()) return valid;
     if (dst_host_packed == nullptr) {
         return Status::invalid_argument("destination host buffer is null", __FILE__, __LINE__);
@@ -549,7 +552,7 @@ Status ColdPageCodec::unpack_pages_from_host_async(
     std::size_t src_bytes,
     hipStream_t stream) {
     if (page_ids.empty()) return Status::make_ok();
-    const Status valid = validate_cold_pages(pool, page_ids);
+    const Status valid = validate_cold_pages(pool, page_ids, sink_storage_);
     if (!valid.ok()) return valid;
     if (src_host_packed == nullptr) {
         return Status::invalid_argument("source host buffer is null", __FILE__, __LINE__);
@@ -608,7 +611,7 @@ Status ColdPageCodec::pack_pages_to_host(
     if (page_ids.empty()) return Status::make_ok();
     if (max_batch_pages_ == 0u)
         return Status::invalid_state("ColdPageCodec is not initialized", __FILE__, __LINE__);
-    const Status valid = validate_cold_pages(pool, page_ids);
+    const Status valid = validate_cold_pages(pool, page_ids, sink_storage_);
     if (!valid.ok()) return valid;
     if (dst_host_packed == nullptr) {
         return Status::invalid_argument("destination host buffer is null", __FILE__, __LINE__);
@@ -648,7 +651,7 @@ Status ColdPageCodec::unpack_pages_from_host(
     if (page_ids.empty()) return Status::make_ok();
     if (max_batch_pages_ == 0u)
         return Status::invalid_state("ColdPageCodec is not initialized", __FILE__, __LINE__);
-    const Status valid = validate_cold_pages(pool, page_ids);
+    const Status valid = validate_cold_pages(pool, page_ids, sink_storage_);
     if (!valid.ok()) return valid;
     if (src_host_packed == nullptr) {
         return Status::invalid_argument("source host buffer is null", __FILE__, __LINE__);

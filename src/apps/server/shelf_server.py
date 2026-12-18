@@ -1121,10 +1121,10 @@ def arena_gib_value(text: str):
 def kv_cache_dtype_value(text: str):
     if text in ("auto", "bf16", "fp8", "octave", "rotg4"):
         return text
-    if re.fullmatch(r"rotg4:(?:k[45]v4(?::s(?:0|16))?|s(?:0|16))", text):
+    if re.fullmatch(r"rotg4:(?:k[45]v4(?::s16)?|s16)", text):
         return text
     raise argparse.ArgumentTypeError(
-        "expected auto, bf16, fp8, octave, rotg4, or a valid rotg4[:k4v4|k5v4][:s0|s16] format"
+        "expected auto, bf16, fp8, octave, rotg4, or a valid rotg4[:k4v4|k5v4][:s16] format"
     )
 
 
@@ -1256,9 +1256,9 @@ def parse_args(argv=None):
                              "(default 1)")
     parser.add_argument("--kv-cache-dtype", default="auto",
                         type=kv_cache_dtype_value,
-                        help="KV cache dtype: auto | bf16 | fp8 | octave | rotg4[:k4v4|k5v4][:s0|s16] (default auto; resolved by shelf-compute)")
+                        help="KV cache dtype: auto | bf16 | fp8 | octave | rotg4[:k4v4|k5v4][:s16] (default auto; resolved by shelf-compute)")
     parser.add_argument("--mtp-kv-cache-dtype", default="auto", type=mtp_kv_cache_dtype_value,
-                        help="Mistral 5 MTP KV cache dtype: auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s0|s16]")
+                        help="Mistral 5 MTP KV cache dtype: auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s16]")
     parser.add_argument("--kv-vram-tokens", type=int, default=None,
                         help="cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)")
     parser.add_argument("--kv-vram-sink-tokens", type=int, default=None,

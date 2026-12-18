@@ -122,7 +122,7 @@ Run (1× R9700 — minimal launch automatically applies the recommended defaults
 
 Launching `shelf-server` with just `--model-dir` automatically selects the recommended serving configuration (see [docs/user/server.md](docs/user/server.md#%E8%B5%B7%E5%8B%95)):
 
-- **KV cache (`--kv-cache-dtype auto`)** — For RotG4-compatible Qwen models (including Qwen4, Qwen3.8-Flash-Next, and Qwen3.8 with `head_dim=256`), the server selects `rotg4:k4v4` or `rotg4:k4v4:s0` when `--kv-tier-dir` is set. It selects `octave` for Hy4-flash and `bf16` for other models.
+- **KV cache (`--kv-cache-dtype auto`)** — For RotG4-compatible Qwen models (including Qwen4, Qwen3.8-Flash-Next, and Qwen3.8 with `head_dim=256`), the server selects `rotg4:k4v4` with or without `--kv-tier-dir`. It selects `octave` for Hy4-flash and `bf16` for other models.
 - **Built-in MTP** — The server enables MTP automatically when the checkpoint includes the weights, the configuration supports it, and no other speculative option conflicts.
 - **GPU-MCU (`SHELF_MCU=auto` by default)** — For single-GPU `Qwen4-35B-A3B` on `gfx1201`, Shelf enables GPU-MCU when Linux DRM confirms that no display output is active. If an output is active or its state is unknown, Shelf leaves GPU-MCU off and prints a one-time notice to stderr. On 16-WGP `gfx1200` cards, GPU-MCU stays off even with `SHELF_MCU=1`. See [environment variables](docs/user/env_vars.md).
 - **Automatic context sizing (`--max-seq-len auto`)** — The server targets the lower of the model limit and `131072` (at most `2048` for PLaMo 3) and shortens the context to fit the available KV capacity. An explicit `--max-seq-len N` stays fixed. Startup fails if the KV cache does not fit.

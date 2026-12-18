@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace shelf {
 namespace state {
@@ -45,7 +46,7 @@ uint32_t PagedKVPool::max_sink_slots(
     uint32_t num_pages_hint,
     uint32_t page_tokens,
     RotG4KVCacheFormat rotg4_format) noexcept {
-    if (rotg4_format.sink_tokens == 0u || page_tokens == 0u || num_pages_hint == 0u) {
+    if (!kernel::rotg4_format_valid(rotg4_format) || page_tokens == 0u || num_pages_hint == 0u) {
         return 0u;
     }
     return std::min(num_pages_hint, 64u);
@@ -59,7 +60,7 @@ std::size_t PagedKVPool::sink_overhead_bytes(
     uint32_t head_dim,
     KVCacheDType dtype,
     RotG4KVCacheFormat rotg4_format) noexcept {
-    if (dtype != KVCacheDType::ROTG4 || rotg4_format.sink_tokens == 0u ||
+    if (dtype != KVCacheDType::ROTG4 ||
         num_pages_hint == 0u || page_tokens == 0u || num_attention_layers == 0u ||
         kv_heads == 0u || head_dim != 256u ||
         !::shelf::kernel::rotg4_format_valid(rotg4_format)) {
@@ -87,7 +88,7 @@ uint32_t PagedKVPool::pages_for_budget(
     const auto bytes = page_bytes(page_tokens, layers, heads, head_dim, dtype, format);
     if (bytes == 0u) return 0u;
     uint32_t hi = std::min<std::size_t>(budget / bytes, UINT32_MAX);
-    if (dtype != KVCacheDType::ROTG4 || format.sink_tokens == 0u) return hi;
+    if (dtype != KVCacheDType::ROTG4) return hi;
     uint32_t lo = 0u;
     while (lo < hi) {
         const uint32_t mid = hi - (hi - lo) / 2u;
@@ -940,6 +941,71 @@ Status PagedKVPool::clear_sink_device_if_dirty(PageId page, hipStream_t stream) 
     return Status::make_ok();
 }
 
+std::size_t PagedKVPool::sink_plane_bytes() const noexcept {
+    if (!sink_slots_) return 0u;
+    return static_cast<std::size_t>(rotg4_format_.sink_tokens) * kv_heads_ * head_dim_ *
+           sizeof(uint16_t) * num_attention_layers_;
+}
+
+namespace {
+
+template<class Byte>
+Status transfer_sink(const PagedKVPool& pool, std::span<const PageId> pages,
+                     std::span<Byte> k, std::span<Byte> v, hipStream_t stream) {
+    const auto bytes = pool.sink_plane_bytes();
+    if (k.size() != bytes || v.size() != bytes)
+        return Status::invalid_argument("RotG4 sink size mismatch", __FILE__, __LINE__);
+    if (!bytes) return Status::make_ok();
+    const auto view = make_paged_kv_rotg4_view(pool);
+    const std::size_t stride = static_cast<std::size_t>(view.sink_elems_per_layer) * sizeof(uint16_t);
+    const std::size_t slot_bytes = static_cast<std::size_t>(view.sink_elems_per_slot) * sizeof(uint16_t);
+    const auto count = std::min(pages.size(), (bytes / view.num_attention_layers + slot_bytes - 1u) / slot_bytes);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (pool.page_sink_slot(pages[i]) >= view.sink_slots)
+            return Status::insufficient_memory("RotG4 sink slot unavailable", __FILE__, __LINE__);
+    }
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto sid = pool.page_sink_slot(pages[i]);
+        const auto width = std::min(slot_bytes, (bytes - offset) / view.num_attention_layers);
+        for (bool key : {true, false}) {
+            auto* host = (key ? k : v).data() + offset;
+            auto* device = (key ? view.k_sink_pool : view.v_sink_pool) +
+                           static_cast<std::size_t>(sid) * view.sink_elems_per_slot;
+            hipError_t err;
+            if constexpr (std::is_const_v<Byte>)
+                err = hipMemcpy2DAsync(device, stride, host, width, width, view.num_attention_layers,
+                                       hipMemcpyHostToDevice, stream);
+            else
+                err = hipMemcpy2DAsync(host, width, device, stride, width, view.num_attention_layers,
+                                       hipMemcpyDeviceToHost, stream);
+            if (err != hipSuccess) {
+                const auto sync = hipStreamSynchronize(stream);
+                return Status::hip_error("RotG4 sink transfer",
+                    hipGetErrorString(sync == hipSuccess ? err : sync), __FILE__, __LINE__);
+            }
+        }
+        offset += width * view.num_attention_layers;
+    }
+    if constexpr (!std::is_const_v<Byte>) {
+        std::fill(k.begin() + offset, k.end(), 0u);
+        std::fill(v.begin() + offset, v.end(), 0u);
+    }
+    return Status::make_ok();
+}
+
+}
+
+Status PagedKVPool::save_sink(std::span<const PageId> pages, std::span<uint8_t> k,
+                              std::span<uint8_t> v, hipStream_t stream) const {
+    return transfer_sink(*this, pages, k, v, stream);
+}
+
+Status PagedKVPool::load_sink(std::span<const PageId> pages, std::span<const uint8_t> k,
+                              std::span<const uint8_t> v, hipStream_t stream) const {
+    return transfer_sink(*this, pages, k, v, stream);
+}
+
 Status PagedKVPool::ensure_sink_page(PageId page, hipStream_t stream) {
     if (dtype_ != KVCacheDType::ROTG4 || sink_slots_ == 0u ||
         page >= num_pages_ || d_page_sink_id_.ndim() == 0u ||
@@ -949,21 +1015,17 @@ Status PagedKVPool::ensure_sink_page(PageId page, hipStream_t stream) {
     if (page_sink_id_[page] != kInvalidSinkSlot) {
         return Status::make_ok();
     }
-    uint32_t sid = kInvalidSinkSlot;
-    if (!sink_free_list_.empty()) {
-        sid = sink_free_list_.back();
-        sink_free_list_.pop_back();
-    } else if (page < device_sink_dirty_.size() && device_sink_dirty_[page] == 0u) {
-        return Status::make_ok();
-    }
+    if (sink_free_list_.empty() && reclaimer_) (void)reclaimer_(1u, KVReclaimTarget::Sink);
+    if (sink_free_list_.empty())
+        return Status::insufficient_memory("RotG4 sink slots exhausted", __FILE__, __LINE__);
+    const uint32_t sid = sink_free_list_.back();
+    sink_free_list_.pop_back();
     page_sink_id_[page] = sid;
     const hipError_t err = hipMemsetD32Async(
         reinterpret_cast<hipDeviceptr_t>(d_page_sink_id_.data<uint32_t>() + page),
         static_cast<int>(sid), 1, stream);
     if (err != hipSuccess) {
-        if (sid != kInvalidSinkSlot) {
-            sink_free_list_.push_back(sid);
-        }
+        sink_free_list_.push_back(sid);
         page_sink_id_[page] = kInvalidSinkSlot;
         return Status::hip_error("ensure_sink_page hipMemsetD32Async",
                                  hipGetErrorString(err), __FILE__, __LINE__);

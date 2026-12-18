@@ -189,7 +189,7 @@ void test_verify_tiers(GpuArena& arena, PagedKVPool& pool, ColdPageCodec& codec,
 }
 
 void test_cold_page_codec_mixed_tiered(GpuArena& arena, hipStream_t stream) {
-    const RotG4KVCacheFormat fmt{4u, 4u, 0u};
+    const RotG4KVCacheFormat fmt{4u, 4u, 16u};
     auto pool_res = PagedKVPool::create(
         arena, 12u, kPageTokens, kLayers, kKvHeads, kHeadDim,
         KVCacheDType::ROTG4, fmt, 16u, 256u, 32u);
@@ -244,14 +244,14 @@ void test_cold_page_codec_mixed_tiered(GpuArena& arena, hipStream_t stream) {
 
 void test_tiered_prefix_migration_demotion_branching_rollback(
     GpuArena& arena, hipStream_t stream) {
-    const RotG4KVCacheFormat fmt{4u, 4u, 0u};
+    const RotG4KVCacheFormat fmt{4u, 4u, 16u};
     auto kv_res = PagedKVPool::create(
         arena, 12u, kPageTokens, kLayers, kKvHeads, kHeadDim,
         KVCacheDType::ROTG4, fmt, 32u, 256u, 32u);
     auto gdn_res = GdnStatePool::create(
         arena, 8u, GdnStatePoolLayout::make(2u, 8u, 3u, 2u, 4u, 4u));
     auto slots_res = SequenceSlotPool::create(arena, 8u, 64u);
-    auto codec_res = ColdPageCodec::create(16u);
+    auto codec_res = ColdPageCodec::create(16u, ColdPageCodec::SinkStorage::Separate);
     check(kv_res.ok() && gdn_res.ok() && slots_res.ok() && codec_res.ok(),
           "tiered prefix pools create");
     if (!kv_res.ok() || !gdn_res.ok() || !slots_res.ok() || !codec_res.ok()) return;
@@ -296,20 +296,24 @@ void test_tiered_prefix_migration_demotion_branching_rollback(
     } else {
         check(false, "allocate owned page");
     }
+    auto sink = kv.allocate();
     auto v0 = kv.allocate();
     auto h0 = kv.allocate_host();
     auto v1 = kv.allocate();
-    check(v0.ok() && h0.ok() && v1.ok(), "allocate mixed tree pages");
-    if (v0.ok() && h0.ok() && v1.ok()) {
-        const PageId ids[] = {v0.value(), h0.value(), v1.value()};
-        const uint8_t ownership[] = {1u, 1u, 1u};
+    check(sink.ok() && v0.ok() && h0.ok() && v1.ok(), "allocate mixed tree pages");
+    if (sink.ok() && v0.ok() && h0.ok() && v1.ok()) {
+        const PageId ids[] = {sink.value(), v0.value(), h0.value(), v1.value()};
+        const uint8_t ownership[] = {1u, 1u, 1u, 1u};
+        check(kv.ensure_sink_page(ids[0], stream).ok(), "protect mixed tree prefix");
         check(seq_a.append_pages(ids, ownership, stream).ok(), "append mixed tree pages");
         std::vector<uint8_t> expected;
         check(write_pages_pattern(kv, codec, ids, 197u, expected, stream), "seed tree KV bytes");
         const auto view = shelf::state::make_paged_kv_rotg4_view(kv);
         const size_t stride = view.k_bytes_per_page + view.v_bytes_per_page;
-        for (uint32_t page : {0u, 1u}) {
-            const uint32_t rows[] = {0u, 3u};
+        const uint32_t rows[] = {0u, 3u};
+        check(shelf::runtime::gather_spec_kv_path(seq_a, 14u, rows, stream).code() ==
+                  Status::Code::unsupported, "nonlinear gather cannot replace a protected row");
+        for (uint32_t page : {1u, 2u}) {
             check(shelf::runtime::gather_spec_kv_path(
                       seq_a, page * kPageTokens + 14u, rows, stream).ok(), "gather across tier boundary");
             for (uint32_t layer = 0u; layer < kLayers; ++layer) {
@@ -466,7 +470,7 @@ class MockRankSet final : public PrefixSequenceSet {
 };
 
 void test_host_reclaim_and_multirank_migration(GpuArena& arena, hipStream_t stream) {
-    const RotG4KVCacheFormat fmt{4u, 4u, 0u};
+    const RotG4KVCacheFormat fmt{4u, 4u, 16u};
     auto p0_res = PagedKVPool::create(
         arena, 8u, kPageTokens, kLayers, kKvHeads, kHeadDim,
         KVCacheDType::ROTG4, fmt, 4u, 128u, 16u);
@@ -582,14 +586,14 @@ void test_tiered_kv_tier_l2_l3_roundtrip(GpuArena& arena, hipStream_t stream) {
         f << "{}";
     }
 
-    const RotG4KVCacheFormat fmt{4u, 4u, 0u};
+    const RotG4KVCacheFormat fmt{4u, 4u, 16u};
     auto kv_res = PagedKVPool::create(
         arena, 12u, kPageTokens, kLayers, kKvHeads, kHeadDim,
         KVCacheDType::ROTG4, fmt, 32u, 256u, 32u);
     auto gdn_res = GdnStatePool::create(
         arena, 8u, GdnStatePoolLayout::make(2u, 8u, 3u, 2u, 4u, 4u));
     auto slots_res = SequenceSlotPool::create(arena, 8u, 64u);
-    auto codec_res = ColdPageCodec::create(16u);
+    auto codec_res = ColdPageCodec::create(16u, ColdPageCodec::SinkStorage::Separate);
     check(kv_res.ok() && gdn_res.ok() && slots_res.ok() && codec_res.ok(),
           "L2/L3 tiered pools create");
     if (!kv_res.ok() || !gdn_res.ok() || !slots_res.ok() || !codec_res.ok()) {
@@ -634,6 +638,10 @@ void test_tiered_kv_tier_l2_l3_roundtrip(GpuArena& arena, hipStream_t stream) {
     std::vector<uint8_t> expected_bytes;
     check(write_pages_pattern(kv, codec, seq.block_table, 7777u, expected_bytes, stream),
           "L2/L3 write mixed VRAM + Host L2 bytes");
+    std::vector<uint8_t> keys(kv.sink_plane_bytes()), values(keys.size());
+    fill_pattern(keys, 1547u);
+    fill_pattern(values, 2477u);
+    check(kv.load_sink(seq.block_table, keys, values, stream).ok(), "seed protected KV");
     check(commit_sequence_append(seq, seq.request_handle(), num_tokens).ok(),
           "L2/L3 commit 16 pages");
 
@@ -644,6 +652,9 @@ void test_tiered_kv_tier_l2_l3_roundtrip(GpuArena& arena, hipStream_t stream) {
     check(release_paged_sequence_state(seq, stream).ok(), "L2/L3 release source seq");
 
     check(cache.evict_all_hot(stream).ok(), "L2/L3 evict_all_hot");
+    for (const auto* plane : {&kv.k_sink_pool(), &kv.v_sink_pool()})
+        check(hipMemsetAsync(plane->data<void>(), 0, plane->dim(0) * sizeof(uint16_t), stream) == hipSuccess,
+              "clear released sink slots");
     auto drained = cache.drain_tier_l2_to_l3();
     check(drained.ok(), "L2/L3 drain_tier_l2_to_l3");
 
@@ -671,6 +682,10 @@ void test_tiered_kv_tier_l2_l3_roundtrip(GpuArena& arena, hipStream_t stream) {
     check(verify_pages_pattern(kv, codec, dst.block_table, expected_bytes, stream),
           "L2/L3 restored bytes match original bit-for-bit");
 
+    std::vector<uint8_t> got_keys(keys.size()), got_values(values.size());
+    check(kv.save_sink(dst.block_table, got_keys, got_values, stream).ok() &&
+          hipStreamSynchronize(stream) == hipSuccess && keys == got_keys && values == got_values,
+          "L3 restores FP16 sink K/V across all layers");
     check(release_paged_sequence_state(dst, stream).ok(), "L2/L3 release dst seq");
     auto tier_stats = cache.kv_tier_stats();
     check(tier_stats.ok() && tier_stats.value().active_leases == 0u,

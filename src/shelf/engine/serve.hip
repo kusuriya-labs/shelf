@@ -2633,9 +2633,9 @@ struct ServeController::Impl {
             }
             if (std::getenv("SHELF_PFXDBG") != nullptr) {
                 std::fprintf(stderr,
-                             "PFXDBG mtp restored prefix=%u target=%u mtp=%u last=%u\n",
+                             "PFXDBG mtp restored prefix=%u target=%u mtp=%u last=%u tier=%u\n",
                              restored_tokens, sequence->position, drafter.sequence->position,
-                             drafter.last_position);
+                             drafter.last_position, static_cast<unsigned>(restore_tier));
             }
         }
         mtp.free_slots.pop_back();

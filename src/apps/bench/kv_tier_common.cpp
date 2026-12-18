@@ -258,8 +258,7 @@ std::string kv_tier_usage_text() {
         "  --contexts CSV          comma-separated prefix lengths (default: 16384,131072)\n"
         "  --suffix-tokens N       suffix token count per context (default: 128)\n"
         "  --max-new N             decode tokens per measurement (default: 16)\n"
-        "  --kv-cache-dtype SPEC   bf16 | fp8 | rotg4[:FORMAT] (default: rotg4:k4v4:s0;\n"
-        "                          kv-tier requires :s0 for RotG4)\n"
+        "  --kv-cache-dtype SPEC   bf16 | fp8 | rotg4[:k4v4|k5v4][:s16] (default: rotg4:k4v4)\n"
         "  --kv-vram-tokens N      cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)\n"
         "  --kv-vram-sink-tokens N  leading sink tokens kept resident in VRAM (default 512)\n"
         "  --kv-l2-cache-mb MODE   far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
@@ -401,12 +400,6 @@ bool parse_kv_tier_cli(int argc, char** argv,
         error = "context and generation length exceed the supported sequence length";
         return false;
     }
-    if (opts.kv_dtype == shelf::kernel::KVCacheDType::ROTG4 &&
-        opts.rotg4_format.sink_tokens != 0u) {
-        error = "kv-tier requires :s0 for RotG4 KV cache (e.g. rotg4:k4v4:s0); got '" +
-                opts.kv_cache_dtype + "'";
-        return false;
-    }
     return true;
 }
 
@@ -499,8 +492,7 @@ std::string multi_turn_usage_text() {
         "  --l1-checkpoints N          L1 prefix cache checkpoints (default: 4)\n"
         "  --l2-mib N                  kv-tier L2 host RAM capacity in MiB (default: 2048)\n"
         "  --l3-mib N                  kv-tier L3 NVMe SSD capacity in MiB (default: 8192)\n"
-        "  --kv-cache-dtype SPEC       bf16 | fp8 | rotg4[:FORMAT] (default: rotg4:k4v4:s0;\n"
-        "                              kv-tier modes require :s0 for RotG4)\n"
+        "  --kv-cache-dtype SPEC       bf16 | fp8 | rotg4[:k4v4|k5v4][:s16] (default: rotg4:k4v4)\n"
         "  --kv-vram-tokens N          cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)\n"
         "  --kv-vram-sink-tokens N     leading sink tokens kept resident in VRAM (default 512)\n"
         "  --kv-l2-cache-mb MODE       far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
@@ -692,14 +684,6 @@ bool parse_multi_turn_cli(int argc, char** argv,
         int64_t(opts.sessions) * opts.turns > INT32_MAX ||
         int64_t(opts.sessions) * 97 + 1400 > INT32_MAX) {
         error = "workload exceeds the supported integer range";
-        return false;
-    }
-    const bool needs_tier = (opts.mode == "all" || opts.mode == "l1_l2_ram" ||
-                             opts.mode == "l1_l2_l3_ssd");
-    if (needs_tier && opts.kv_dtype == shelf::kernel::KVCacheDType::ROTG4 &&
-        opts.rotg4_format.sink_tokens != 0u) {
-        error = "kv-tier modes require :s0 for RotG4 KV cache (e.g. rotg4:k4v4:s0); got '" +
-                opts.kv_cache_dtype + "'";
         return false;
     }
     return true;

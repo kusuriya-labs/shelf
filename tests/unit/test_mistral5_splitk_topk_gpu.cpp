@@ -1142,16 +1142,14 @@ int test_and_bench_rotg4_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) {
     std::vector<float> h_ref(h_ref_b.size());
     for (std::size_t i = 0u; i < h_ref.size(); ++i) h_ref[i] = bf16_to_f32(h_ref_b[i]);
 
-    const shelf::kernel::RotG4KVCacheFormat fmts[4] = {
+    const shelf::kernel::RotG4KVCacheFormat fmts[] = {
         {4u, 4u, 16u},
-        {4u, 4u, 0u},
         {5u, 4u, 16u},
-        {5u, 4u, 0u},
     };
     for (const auto& fmt : fmts) {
         const std::string tag = "k" + std::to_string(fmt.k_bits) + "v4:s" + std::to_string(fmt.sink_tokens);
-        std::uint16_t* ks = fmt.sink_tokens > 0u ? d_k_sink : nullptr;
-        std::uint16_t* vs = fmt.sink_tokens > 0u ? d_v_sink : nullptr;
+        std::uint16_t* ks = d_k_sink;
+        std::uint16_t* vs = d_v_sink;
         HIP_OK(launch_kv_write_rotg4(
             d_k_in, d_v_in, d_k_rot, d_v_rot, ks, vs, fmt, 0u, kSeq, 1u, stream,
             0u, 1u, kPageSize, nullptr, nullptr, d_page_table, kPagesPerSlot, test_slot));
@@ -1222,10 +1220,10 @@ int test_and_bench_rotg4_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) {
         ctx.check(m_rep.cos_sim > 0.9999 && m_rep.max_abs < 2e-2,
                   "RotG4 " + tag + " split_replicated TP=2 vs 16Q WMMA");
 
-        std::uint16_t* ks0 = fmt.sink_tokens > 0u ? d_k_sink0 : nullptr;
-        std::uint16_t* vs0 = fmt.sink_tokens > 0u ? d_v_sink0 : nullptr;
-        std::uint16_t* ks1 = fmt.sink_tokens > 0u ? d_k_sink1 : nullptr;
-        std::uint16_t* vs1 = fmt.sink_tokens > 0u ? d_v_sink1 : nullptr;
+        std::uint16_t* ks0 = d_k_sink0;
+        std::uint16_t* vs0 = d_v_sink0;
+        std::uint16_t* ks1 = d_k_sink1;
+        std::uint16_t* vs1 = d_v_sink1;
         HIP_OK(launch_kv_write_rotg4(
             d_k_in, d_v_in, d_k_rot_dcp0, d_v_rot_dcp0, ks0, vs0, fmt, 0u, kSeq, 1u, stream,
             0u, 2u, kPageSize, nullptr, nullptr, nullptr, 0u, 0u));

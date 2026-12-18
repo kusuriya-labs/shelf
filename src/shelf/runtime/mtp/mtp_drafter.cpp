@@ -916,7 +916,7 @@ uint64_t mtp_prefix_key(const std::vector<uint32_t>& tokens, uint32_t position) 
 
 namespace {
 
-constexpr kernel::RotG4KVCacheFormat kMtpDraftRotG4Format{4u, 4u, 0u};
+constexpr kernel::RotG4KVCacheFormat kMtpDraftRotG4Format{};
 
 struct MtpRingPageLayout {
     std::size_t k_bytes = 0u;
@@ -1054,17 +1054,14 @@ Status save_mtp_ring(const MtpDrafter& drafter, std::vector<uint8_t>& k,
                                    __FILE__, __LINE__);
     }
     const state::PagedKVPool& pool = draft_kv_pool(drafter);
-    if (pool.dtype() == kernel::KVCacheDType::ROTG4 && pool.sink_slots() != 0u) {
-        return Status::unsupported("mtp prefix snapshot does not support rotg4 sink slots",
-                                   __FILE__, __LINE__);
-    }
     if (drafter.sequence->block_table.size() < drafter.ring_pages) {
         return Status::invalid_state("mtp ring block table is too short", __FILE__,
                                      __LINE__);
     }
     const MtpRingPageLayout layout = mtp_ring_page_layout(pool);
-    const std::size_t k_all = layout.k_total * drafter.ring_pages;
-    const std::size_t v_all = layout.v_total * drafter.ring_pages;
+    const auto sink_bytes = pool.sink_plane_bytes();
+    const std::size_t k_all = layout.k_total * drafter.ring_pages + sink_bytes;
+    const std::size_t v_all = layout.v_total * drafter.ring_pages + sink_bytes;
     k.resize(k_all);
     v.resize(v_all);
     uint8_t*& staging_ptr = drafter.shared_draft != nullptr
@@ -1077,6 +1074,12 @@ Status save_mtp_ring(const MtpDrafter& drafter, std::vector<uint8_t>& k,
     const bool use_pinned = st_alloc.ok() && staging_ptr != nullptr;
     uint8_t* kbase = use_pinned ? staging_ptr : k.data();
     uint8_t* vbase = use_pinned ? (staging_ptr + k_all) : v.data();
+    if (sink_bytes) {
+        const auto st = pool.save_sink(
+            std::span(drafter.sequence->block_table).first(drafter.ring_pages),
+            {kbase + k_all - sink_bytes, sink_bytes}, {vbase + v_all - sink_bytes, sink_bytes}, stream);
+        if (!st.ok()) return st;
+    }
     for (uint32_t i = 0u; i < drafter.ring_pages; ++i) {
         const state::PageId page = drafter.sequence->block_table[i];
         const auto kv = pool.k_view(0u, page);
@@ -1128,15 +1131,12 @@ Status load_mtp_ring(const MtpDrafter& drafter, const std::vector<uint8_t>& k,
                                    __FILE__, __LINE__);
     }
     const state::PagedKVPool& pool = draft_kv_pool(drafter);
-    if (pool.dtype() == kernel::KVCacheDType::ROTG4 && pool.sink_slots() != 0u) {
-        return Status::unsupported("mtp prefix snapshot does not support rotg4 sink slots",
-                                   __FILE__, __LINE__);
-    }
     if (drafter.sequence->block_table.size() < drafter.ring_pages)
         return Status::invalid_state("mtp ring block table is too short", __FILE__, __LINE__);
     const MtpRingPageLayout layout = mtp_ring_page_layout(pool);
-    const std::size_t k_all = layout.k_total * drafter.ring_pages;
-    const std::size_t v_all = layout.v_total * drafter.ring_pages;
+    const auto sink_bytes = pool.sink_plane_bytes();
+    const std::size_t k_all = layout.k_total * drafter.ring_pages + sink_bytes;
+    const std::size_t v_all = layout.v_total * drafter.ring_pages + sink_bytes;
     if (k.size() != k_all || v.size() != v_all) {
         return Status::invalid_argument("mtp prefix ring size mismatch", __FILE__,
                                         __LINE__);
@@ -1156,6 +1156,12 @@ Status load_mtp_ring(const MtpDrafter& drafter, const std::vector<uint8_t>& k,
         std::memcpy(staging_ptr + k_all, v.data(), v_all);
         kbase = staging_ptr;
         vbase = staging_ptr + k_all;
+    }
+    if (sink_bytes) {
+        const auto st = pool.load_sink(
+            std::span(drafter.sequence->block_table).first(drafter.ring_pages),
+            {kbase + k_all - sink_bytes, sink_bytes}, {vbase + v_all - sink_bytes, sink_bytes}, stream);
+        if (!st.ok()) return st;
     }
     for (uint32_t i = 0u; i < drafter.ring_pages; ++i) {
         const state::PageId page = drafter.sequence->block_table[i];
@@ -1343,7 +1349,10 @@ uint64_t draft_sink_rows(uint32_t sink) noexcept {
         kDraftWindowBlockTokens * kDraftWindowBlockTokens;
 }
 
-uint32_t draft_sink_pages(uint32_t sink, uint32_t page_tokens, uint32_t ring_pages) noexcept {
+uint32_t draft_sink_pages(uint32_t sink, uint32_t page_tokens, uint32_t ring_pages,
+                          kernel::KVCacheDType dtype) noexcept {
+    if (dtype == kernel::KVCacheDType::ROTG4)
+        sink = std::max<uint32_t>(sink, kMtpDraftRotG4Format.sink_tokens);
     if (page_tokens == 0u) return 0u;
     return static_cast<uint32_t>(std::min<uint64_t>(
         ring_pages, (draft_sink_rows(sink) + page_tokens - 1u) / page_tokens));
@@ -1355,7 +1364,7 @@ uint32_t draft_ring_pages(const MtpDrafterConfig& options) noexcept {
     const uint64_t rolling_tokens = static_cast<uint64_t>(options.window_tokens) +
         options.verify_drafts() + kDraftWindowBlockTokens;
     const uint64_t rolling_pages = (rolling_tokens + options.page_tokens - 1u) / options.page_tokens + 1u;
-    const uint64_t sink_pages = draft_sink_pages(options.sink_tokens, options.page_tokens, logical);
+    const uint64_t sink_pages = draft_sink_pages(options.sink_tokens, options.page_tokens, logical, options.kv_dtype);
     return static_cast<uint32_t>(std::min<uint64_t>(logical, sink_pages + rolling_pages));
 }
 
@@ -1863,6 +1872,16 @@ static uint32_t effective_verify_drafts(const MtpDrafterConfig& options) noexcep
     return std::max({options.verify_drafts(), mcu_elastic_k_cap(), mcu_shadow_ngram_cap(), mcu_tree_m13_drafts_cap()});
 }
 
+static std::size_t draft_pool_bytes(const MtpDrafterConfig& options, uint32_t pages,
+                                    uint32_t kv_heads, uint32_t head_dim) noexcept {
+    return state::PagedKVPool::page_bytes(
+               options.page_tokens, kMtpKvLayers, kv_heads, head_dim,
+               options.kv_dtype, kMtpDraftRotG4Format) * pages +
+           state::PagedKVPool::sink_overhead_bytes(
+               pages, options.page_tokens, kMtpKvLayers, kv_heads, head_dim,
+               options.kv_dtype, kMtpDraftRotG4Format);
+}
+
 std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
                                       const MtpDrafterConfig& options,
                                       std::size_t token_row_intermediate,
@@ -1883,9 +1902,8 @@ std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
         ::shelf::runtime::kv_pages_for_context(options.max_seq_len, options.page_tokens);
     const uint32_t ring = draft_ring_pages(options);
     const uint32_t pages = ring != 0u ? ring : full_pages;
-    const std::size_t kv = state::PagedKVPool::page_bytes(
-        options.page_tokens, kMtpKvLayers, kv_heads, geometry.attention_head_dim,
-        options.kv_dtype, kMtpDraftRotG4Format) * static_cast<std::size_t>(pages);
+    const std::size_t kv = draft_pool_bytes(
+        options, pages, kv_heads, geometry.attention_head_dim);
     const std::size_t slot_pool =
         ((static_cast<std::size_t>(full_pages) * sizeof(std::uint32_t) + 255u) / 256u) * 256u;
 
@@ -1956,10 +1974,8 @@ std::size_t mtp_shared_draft_reserve_bytes(
     const uint32_t ring = draft_ring_pages(options);
     const uint32_t pages = ring != 0u ? ring : full_pages;
     const uint32_t ring_scale = ring != 0u ? max_requests + 1u : max_requests;
-    const std::size_t kv = state::PagedKVPool::page_bytes(
-        options.page_tokens, kMtpKvLayers, kv_heads, geometry.attention_head_dim,
-        options.kv_dtype, kMtpDraftRotG4Format) * static_cast<std::size_t>(pages) *
-        static_cast<std::size_t>(ring_scale);
+    const std::size_t kv = draft_pool_bytes(
+        options, pages * ring_scale, kv_heads, geometry.attention_head_dim);
     const std::size_t slot_pool =
         ((static_cast<std::size_t>(max_requests) * full_pages * sizeof(std::uint32_t) +
           255u) /
@@ -2337,7 +2353,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
     auto sequence = state::create_paged_sequence_state(
         draft_slot_pool(*drafter), draft_gdn_pool(*drafter), draft_kv_pool(*drafter),
         options.max_seq_len, stream, ring_pages,
-        draft_sink_pages(options.sink_tokens, options.page_tokens, ring_pages));
+        draft_sink_pages(options.sink_tokens, options.page_tokens, ring_pages, options.kv_dtype));
     if (!sequence.ok()) return sequence.status();
     drafter->sequence =
         std::make_unique<state::PagedSequenceState>(sequence.release());
@@ -2703,7 +2719,8 @@ Status mtp_drafter_reset_sequence(MtpDrafter& drafter, hipStream_t stream) noexc
         auto sequence = state::create_paged_sequence_state(
             draft_slot_pool(target), draft_gdn_pool(target), draft_kv_pool(target),
             target.max_seq_len, target_stream, target.ring_pages,
-            draft_sink_pages(target.sink_tokens, draft_kv_pool(target).page_tokens(), target.ring_pages));
+            draft_sink_pages(target.sink_tokens, draft_kv_pool(target).page_tokens(),
+                             target.ring_pages, draft_kv_pool(target).dtype()));
         if (!sequence.ok()) return sequence.status();
         target.sequence =
             std::make_unique<state::PagedSequenceState>(sequence.release());
@@ -2781,7 +2798,7 @@ Result<MtpDraftSnapshot> mtp_save_draft_snapshot_at_boundary(
                                      __FILE__, __LINE__);
     }
     const uint32_t pinned_pages =
-        draft_sink_pages(drafter.sink_tokens, page_tokens, drafter.ring_pages);
+        draft_sink_pages(drafter.sink_tokens, page_tokens, drafter.ring_pages, pool.dtype());
     const uint32_t rolling_pages = drafter.ring_pages - pinned_pages;
     const bool wraps = drafter.ring_pages <
         ::shelf::runtime::kv_pages_for_context(drafter.max_seq_len, page_tokens);
@@ -7341,7 +7358,8 @@ Status mtp_warmup_draft_from_hidden(
     }
     std::vector<int32_t> mtp_tokens;
     const uint32_t page_tokens = draft_kv_pool(drafter).page_tokens();
-    const uint32_t pinned_pages = draft_sink_pages(drafter.sink_tokens, page_tokens, drafter.ring_pages);
+    const uint32_t pinned_pages = draft_sink_pages(
+        drafter.sink_tokens, page_tokens, drafter.ring_pages, draft_kv_pool(drafter).dtype());
     const bool wraps = drafter.ring_pages != 0u &&
         drafter.ring_pages < ::shelf::runtime::kv_pages_for_context(drafter.max_seq_len, page_tokens);
     const uint64_t pinned_end = static_cast<uint64_t>(pinned_pages) * page_tokens;

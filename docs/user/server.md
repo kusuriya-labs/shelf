@@ -93,7 +93,7 @@ Ready.
 
 最小引数起動（`--model-dir` のみ）では、C++ `shelf-compute` の単一既定解決器（Single Source of Truth）が実ユーザー向けの推奨構成を自動選択し、`shelf-server` は明示上書きのみを転送して `pong.capabilities` から確定値を反映する。
 
-- **KV キャッシュ（`--kv-cache-dtype auto`）**: `shelf-compute` が RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` で `octave`、`Mistral 5` で `rotg4:k4v4:s16`（非対応の設定では `bf16`）、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）で `bf16` を自動選択する。
+- **KV キャッシュ（`--kv-cache-dtype auto`）**: `shelf-compute` が RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時も同じ）、`Hy4-flash` で `octave`、`Mistral 5` で `rotg4:k4v4:s16`（非対応の設定では `bf16`）、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）で `bf16` を自動選択する。
 - **MTP 投機デコード（既定 `auto`）**: `shelf-compute` がチェックポイント内の内蔵 MTP 重みと競合設定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独 / `--ngram-cache` / `--pipeline-parallel > 1` 等）を検査し、対応構成で自動有効化する（`--no-mtp` または `--mtp-drafts 0` で無効化、`--mtp` / `--mtp-dir` / `--mtp-drafts N > 0` で強制有効化）。
 - **GPU-MCU（既定は `SHELF_MCU=auto`）** — `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、Linux DRM で画面出力がないと確認できたときに GPU-MCU を有効にする。対象 GPU の PCI BDF と一致する DRM カードで、Writeback を除くコネクタが 1 件以上あり、すべての `enabled` が `disabled` の場合が該当する。画面出力がある場合や判定できない場合は無効にし、標準エラー出力に一度だけ案内を表示する。16 WGP の `gfx1200` では `SHELF_MCU=1` を指定しても起動しない。詳細は [env_vars.md](env_vars.md) を参照。
 - **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`、`Mistral 5` は最大 `4096`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。
@@ -162,8 +162,8 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--expert-parallel {1,2,3,4}, --ep {1,2,3,4}` | expert parallel size forwarded to compute (default 1; 3 requires a Hy4 placement table) |
 | `--backbone-tp {0,1,2}` | backbone TP size within EP stage (0 = auto, 1, 2) |
 | `--pipeline-parallel {1,2,4}, --pp {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
-| `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| octave \| rotg4[:k4v4\|k5v4][:s0\|s16] (default auto; resolved by shelf-compute) |
-| `--mtp-kv-cache-dtype MTP_KV_CACHE_DTYPE` | Mistral 5 MTP KV cache dtype: auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s0\|s16] |
+| `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| octave \| rotg4[:k4v4\|k5v4][:s16] (default auto; resolved by shelf-compute) |
+| `--mtp-kv-cache-dtype MTP_KV_CACHE_DTYPE` | Mistral 5 MTP KV cache dtype: auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] |
 | `--kv-vram-tokens KV_VRAM_TOKENS` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
 | `--kv-vram-sink-tokens KV_VRAM_SINK_TOKENS` | leading sink tokens kept resident in VRAM when L2 offload is active |
 | `--kv-l2-cache-mb KV_L2_CACHE_MB` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |

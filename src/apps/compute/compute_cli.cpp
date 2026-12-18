@@ -161,7 +161,7 @@ void compute_usage(const char* prog) {
     printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1 outside auto mode, alias --ep)\n");
     printf("  --backbone-tp N        backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");
-    printf("  --kv-cache-dtype TYPE  auto | bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default auto: rotg4:k4v4 on supported models, rotg4:k4v4:s0 with --kv-tier-dir, bf16 otherwise)\n");
+    printf("  --kv-cache-dtype TYPE  auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s16] (default auto: rotg4:k4v4 on supported models, bf16 otherwise)\n");
     printf("  --rope-factor MODE     auto | 1 | 2 | 4; static YaRN rope factor\n");
     printf("                         (default auto = model config: native unless the\n");
     printf("                         checkpoint requests yarn)\n");
@@ -1201,7 +1201,7 @@ int resolve_compute_defaults(ComputeOptions& opt,
     opt.kv_cache_dtype_auto = (opt.kv_cache_dtype == "auto");
     if (opt.kv_cache_dtype == "auto") {
         if (resolved.supports_rotg4_kv) {
-            opt.kv_cache_dtype = opt.kv_tier_dir.empty() ? "rotg4:k4v4" : "rotg4:k4v4:s0";
+            opt.kv_cache_dtype = "rotg4:k4v4";
         } else {
             opt.kv_cache_dtype = "bf16";
         }
@@ -1310,10 +1310,7 @@ std::string format_kv_cache_dtype(shelf::kernel::KVCacheDType dtype,
                                   const shelf::kernel::RotG4KVCacheFormat& format) {
     if (dtype == shelf::kernel::KVCacheDType::FP8_E4M3) return "fp8";
     if (dtype == shelf::kernel::KVCacheDType::ROTG4) {
-        std::string out = "rotg4:k" + std::to_string(format.k_bits) + "v" +
-                          std::to_string(format.v_bits);
-        if (format.sink_tokens == 0u) out += ":s0";
-        return out;
+        return "rotg4:k" + std::to_string(format.k_bits) + "v" + std::to_string(format.v_bits);
     }
     return "bf16";
 }

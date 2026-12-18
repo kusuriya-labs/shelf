@@ -411,7 +411,7 @@ DFlash2 の適応制御は既定で有効。`--dflash2-drafts` は提案数の�
 
 `--kv-vram-tokens` は実行中の KV を VRAM に置く上限トークン数を指定する。指定値はページ単位で切り上げる。ホストへの退避は RotG4 で有効になり、既定の `0` では全ページを VRAM に置く。外部ストアの `--l2-mib` や `--l3-mib` とは独立に設定する。
 
-RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg4:k4v4:s0`）を指定する。
+RotG4 の既定は `rotg4:k4v4` で、L2/L3 からの復元時も先頭 16 トークンを FP16 で保護する。
 
 <!-- cli:bench-kv-tier -->
 | option | 説明 |
@@ -423,7 +423,7 @@ RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg
 | `--contexts CSV` | comma-separated prefix lengths (default: 16384,131072) |
 | `--suffix-tokens N` | suffix token count per context (default: 128) |
 | `--max-new N` | decode tokens per measurement (default: 16) |
-| `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:FORMAT] (default: rotg4:k4v4:s0; kv-tier requires :s0 for RotG4) |
+| `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] (default: rotg4:k4v4) |
 | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
 | `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
@@ -468,7 +468,7 @@ RotG4 を使用する場合は `kv-tier` の契約に従い `:s0`（既定 `rotg
 | `--l1-checkpoints N` | L1 prefix cache checkpoints (default: 4) |
 | `--l2-mib N` | kv-tier L2 host RAM capacity in MiB (default: 2048) |
 | `--l3-mib N` | kv-tier L3 NVMe SSD capacity in MiB (default: 8192) |
-| `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:FORMAT] (default: rotg4:k4v4:s0; kv-tier modes require :s0 for RotG4) |
+| `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] (default: rotg4:k4v4) |
 | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
 | `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |

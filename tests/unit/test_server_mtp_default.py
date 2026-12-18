@@ -125,7 +125,7 @@ class ServerMtpDefaultTest(unittest.TestCase):
                     argv = server.build_compute_argv(opts)
                     self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], dtype)
                     self.assertNotIn("--mtp-kv-cache-dtype", argv)
-            for dtype in ("bf16", "fp8", "rotg4", "rotg4:k5v4:s0", "rotg4:k4v4:s16"):
+            for dtype in ("bf16", "fp8", "rotg4", "rotg4:k5v4:s16", "rotg4:k4v4:s16"):
                 with self.subTest(mtp_kv=dtype):
                     explicit = server.parse_args(["--model-dir", str(model), "--kv-cache-dtype", "rotg4:k5v4",
                                                   "--mtp-kv-cache-dtype", dtype])

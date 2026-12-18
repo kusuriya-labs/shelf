@@ -365,11 +365,11 @@ def test_mistral5_rotg4_and_mtp_fp8_e2e(tmp_path: Path) -> None:
         (["--kv-cache-dtype", "auto", "--mtp-kv-cache-dtype", "bf16"], "rotg4:k4v4:s16", "bf16"),
         (["--kv-cache-dtype", "fp8"], "fp8", "bf16"),
         (["--kv-cache-dtype", "rotg4:k4v4"], "rotg4:k4v4:s16", "fp8"),
-        (["--kv-cache-dtype", "rotg4:k5v4:s0"], "rotg4:k5v4:s0", "fp8"),
+        (["--kv-cache-dtype", "rotg4:k5v4:s16"], "rotg4:k5v4:s16", "fp8"),
         (["--kv-cache-dtype", "rotg4:k4v4", "--mtp-kv-cache-dtype", "rotg4:k4v4"], "rotg4:k4v4:s16", "rotg4:k4v4:s16"),
         (["--kv-cache-dtype", "fp8", "--mtp-kv-cache-dtype", "fp8"], "fp8", "fp8"),
         (["--kv-cache-dtype", "rotg4", "--mtp-kv-cache-dtype", "bf16"], "rotg4:k4v4:s16", "bf16"),
-        (["--kv-cache-dtype", "bf16", "--mtp-kv-cache-dtype", "rotg4:k5v4:s0"], "bf16", "rotg4:k5v4:s0"),
+        (["--kv-cache-dtype", "bf16", "--mtp-kv-cache-dtype", "rotg4:k5v4:s16"], "bf16", "rotg4:k5v4:s16"),
     ]
     for extra_args, exp_kv, exp_mtp_kv in modes:
         cli = _ServeSession(

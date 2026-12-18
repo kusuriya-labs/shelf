@@ -351,7 +351,7 @@ drafter ring の保存先は `PrefixCacheConfig::spec_ring_bytes` で指定す�
 実装は `include/shelf/inference/state/cold_page_codec.h`・`src/shelf/inference/state/cold_page_codec.hip`（`shelf_inference_state`）。
 
 - `PagedKVPool` の Layer-Major 配置（`k_pool` / `v_pool`、FP8 時は `k_scale_pool` / `v_scale_pool` を含む）と、1 論理ページ単位の連続バイト列（Page-First）を相互変換する HIP カーネル `cold_page_transfer_kernel<kPack>` を提供する。
-- `BF16`・`FP8_E4M3`・`ROTG4` の量子化本体を転送する。FP16 Sink スロットを持つページの転送は拒否する。RotG4 の L2/L3 連携には `:s0` を指定する。16 バイト境界に整列したデータは `uint4` で転送する。
+- `BF16`・`FP8_E4M3`・`ROTG4` の量子化本体を転送する。RotG4 は `SinkStorage::Separate` で量子化本体だけをページ単位で転送し、先頭 16 トークンの FP16 K/V は状態の末尾に保存する。保護領域はチェックポイントごとに `16 × 層数 × KV ヘッド数 × ヘッド次元 × 4` バイトを計上する。復元時は新しいページに割り当てたスロットへ書き戻す。16 バイト境界に整列したデータは `uint4` で転送する。
 - `pack_pages_device` / `unpack_pages_device` / `pack_pages_to_host` / `unpack_pages_from_host` および 2 スロット非同期転送用の `pack_pages_to_host_async` / `unpack_pages_from_host_async` を提供し、内部のデバイス・ページ ID ステージング領域（2 スロット）は `shutdown()` で明示解放する。非同期 API の呼び出し側は指定ストリームで転送が完了するまでホストバッファを保持する。転送の途中でエラーが発生した場合は、投入済みの処理を同期してからエラーを返す。
 
 ### `KvTierAdapter` と `PrefixCache` 統合
@@ -367,7 +367,7 @@ drafter ring の保存先は `PrefixCacheConfig::spec_ring_bytes` で指定す�
 - テナント分離（`KvTierTenantScope {tenant_id, shared_namespace}`）、プール形状と状態サイズから算出するレイアウト識別 `state_tag`（`compute_kv_tier_state_tag`）、`SpecRing` メタデータ（`ring_length` / `ring_next_position`）を含む `StateBlob` ヘッダ直列化、および RAII ガードによるリース即時解放を備える。
 - `PrefixCacheConfig` の `kv_tier_dir` / `kv_tier_l2_bytes` / `kv_tier_l3_bytes`（CLI: `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`、既定無効）または `shared_kv_tier` が有効なとき、checkpoint 保存時に `offload_checkpoint` で L2/L3 へ退避し（失敗時はホットキャッシュを阻害しない fail-open）、ホットキャッシュミス時は `lookup_prefix` → `restore_from_tier` で KV ページとハイブリッド状態（GDN / DFlash2 ring 等）を復元する。
 - **RotG4 L2 ホスト KV オフロード（`kv_pool_.is_tiered()`）との同時運用**:
-  - `PagedKVPool` が統一ページ ID 空間（`[0, vram_num_pages)` = VRAM、`[vram_num_pages, total_num_pages)` = Host L2）で動作している場合でも、定期保存（`save_interval`）、境界保存、出力末尾保存を利用できる。外部ストア（`--kv-tier-dir`）への退避と復元は単一 GPU に限り、RotG4 では `:s0` が必要になる。TP/EP の複数ランクで共有するのは実行中の KV プールと連携するプレフィックス索引である。
+  - `PagedKVPool` が統一ページ ID 空間（`[0, vram_num_pages)` = VRAM、`[vram_num_pages, total_num_pages)` = Host L2）で動作している場合でも、定期保存（`save_interval`）、境界保存、出力末尾保存を利用できる。外部ストア（`--kv-tier-dir`）への退避と復元は単一 GPU に限る。TP/EP の複数ランクで共有するのは実行中の KV プールと連携するプレフィックス索引である。
   - `PrefixKVStore` は階層 KV のときだけランクごとの逆引きリスト（`phys_head_` / `logical_next_`）と `page_migrator_` コールバックを `PagedKVPool` へ登録する。アクティブ要求の拡張時（`reserve_sequence_append`）に Prefix Cache 参照中の VRAM ページ（`cache_refs > 0`, `seq_refs == 1`）が Host L2 へ退避された場合、`migrate_active_cache_refs` がキャッシュ参照と Radix 索引を新しいホストページ ID へ張り替える。リストの先頭は定数時間で見つかり、更新時間はその物理ページを参照する論理ページ数に比例する。複数要求で共有中（`seq_refs > 1`）のページは兄弟の `block_table` を壊さないよう退避をスキップする。
   - 新規要求や投機リング（MTP / DFlash2 `ring_blocks`）で空き VRAM が不足した場合は、`demote_cached_vram_pages` がキャッシュ専用 VRAM ページ（`seq_refs == 0, cache_refs > 0`）を Prefix Cache エントリごと破棄せず Host L2 へ降格させて VRAM を確保する。Host L2 枯渇時は `KVReclaimTarget::Host` を指定して 使用中でないホストページを含む経路から回収する。同じ経路にある VRAM ページも解放される場合がある。
   - `ColdPageCodec` と DFlash2/N-gram の `gather_spec_kv_path` はページ ID の閾値（`vram_num_pages`）で VRAM 側・Host L2 側のポインタおよび層ストライドを切り替え、Host 宛書込後に `host_page_epoch` を更新・同期する。`restore_from_tier` は階層プール有効時に先頭 Sink と末尾ホットページを VRAM へ、中間ページを直接 Host L2 へ配置して復元する。複数 GPU のホットキャッシュ復元時は `PrefixSequenceAdapter` がランクごとのデバイスコンテキスト（`ScopedDevice`）とストリームへ切り替えて操作する。

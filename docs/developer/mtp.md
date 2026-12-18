@@ -234,8 +234,8 @@ TP mirror を restore する。同じ checkpoint には `MtpDraftSnapshot` も�
 
 - snapshot は leader と全 peer の MTP KV ring、leader の hidden cache、last token /
   position、sample index を持つ。
-- key は prefix token 列と target position の hash である。snapshot の保持数は
-  `--prefix-cache-checkpoints` に従い、参照・保存から最も時間が経ったものから破棄する。
+- ドラフターに RotG4 を指定した場合は、注意窓の設定とは独立に先頭 16 トークンを含むページをリング内に固定する。各ランクの K と V のスナップショット末尾に FP16 の保護領域を 1 回ずつ保存する。復元先では物理ページに対応する新しいスロットへ書き戻す。
+- キーはプレフィックスのトークン列と本体の位置から計算する。サーブ時の `MtpSnapshotCache` は保護領域を含めて最大 1 GiB、256 件まで保持し、参照・保存から最も時間が経ったものから破棄する。
 - prefill の page-aligned chunk 境界で保存する。最初の境界、tail
   （`align_down(input_len - 1, page_tokens)`）、page-aligned な入力末尾は必ず保存し、
   以後は直前の保存から `prefix_cache_save_interval` 以上進んだ境界でも保存する

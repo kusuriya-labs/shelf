@@ -43,7 +43,7 @@ void test_parse_kv_l2_cache_mb() {
 void test_auto_sizing() {
     constexpr uint32_t kLayers = 10u;
     constexpr uint32_t kKvHeads = 2u;
-    const kernel::RotG4KVCacheFormat fmt{4u, 4u, 0u};
+    const kernel::RotG4KVCacheFormat fmt{4u, 4u, 16u};
     constexpr size_t kMiB = 1024ull * 1024ull;
 
     {

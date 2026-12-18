@@ -122,7 +122,7 @@ hf download kusuriya-labs/Qwen4-35B-A3B-EXL3-INT8 --revision ple-ngram4 \
 
 `shelf-server` は `--model-dir` のみの最小起動で、以下の推奨構成を自動適用します（詳細は [docs/user/server.md](docs/user/server.md#起動)）：
 
-- **KV キャッシュ（`--kv-cache-dtype auto`）** — RotG4 対応の Qwen（`head_dim=256` の Qwen4、Qwen3.8-Flash-Next、Qwen3.8 など）では `rotg4:k4v4` を選び、`--kv-tier-dir` 指定時は `rotg4:k4v4:s0` を使います。Hy4-flash では `octave`、その他のモデルでは `bf16` を選びます。
+- **KV キャッシュ（`--kv-cache-dtype auto`）** — RotG4 対応の Qwen（`head_dim=256` の Qwen4、Qwen3.8-Flash-Next、Qwen3.8 など）では `rotg4:k4v4` を選びます。`--kv-tier-dir` を指定しても先頭 16 トークンの保護は有効です。Hy4-flash では `octave`、その他のモデルでは `bf16` を選びます。
 - **内蔵 MTP の自動有効化** — チェックポイントに内蔵 MTP 重みがあり、構成が対応していて競合する投機オプションがない場合に有効になります。
 - **GPU-MCU（既定は `SHELF_MCU=auto`）** — `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、Linux DRM で画面出力がないと確認できたときに GPU-MCU を有効にします。画面出力がある場合や判定できない場合は無効にし、標準エラー出力に一度だけ案内を表示します。16 WGP の `gfx1200` では `SHELF_MCU=1` を指定しても起動しません。[環境変数の詳細](docs/user/env_vars.md)
 - **コンテキスト長の自動調整（`--max-seq-len auto`）** — モデルの上限と `131072` の小さい方を目標とし（PLaMo 3 は最大 `2048`）、KV 容量が足りない場合は自動で短縮します。`--max-seq-len N` で長さを明示した場合は短縮せず、容量不足で起動に失敗します。

@@ -81,7 +81,7 @@ python3 tools/quantize/shelf_quantize.py convert \
    - GPU の VRAM 容量（16 GiB / 32 GiB / マルチ GPU）に応じて `--arena-gib`、`--kv-cache-dtype`、`--prefill-chunk`、`--max-seq-len`、必要に応じ L2 Host KV オフロード（`--kv-vram-tokens`）や 3 階層 `kv-tier`（`--kv-tier-dir`）を決める。
 4. **推論の起動** — [compute.md](compute.md) / [server.md](server.md) / [multi-gpu.md](multi-gpu.md) / [hy4_flash.md](hy4_flash.md)
    - 単発実行・標準入出力エンジンは `shelf-compute`、OpenAI 互換 API（Chat Completions・Responses API `/v1/responses`）は `shelf-server` を使う。
-   - [サーバーの起動時の既定値](server.md#起動)はモデルによって異なる。`--kv-cache-dtype auto` は対応する Qwen（`head_dim=256`）で `rotg4:k4v4`（`--kv-tier-dir` 指定時は `rotg4:k4v4:s0`）、Hy4-flash で `octave`、その他で `bf16` を選ぶ。内蔵 MTP 重みがあり、構成が対応していれば MTP を自動で有効にする。
+   - [サーバーの起動時の既定値](server.md#起動)はモデルによって異なる。`--kv-cache-dtype auto` は対応する Qwen（`head_dim=256`）で `rotg4:k4v4`、Hy4-flash で `octave`、その他で `bf16` を選ぶ。内蔵 MTP 重みがあり、構成が対応していれば MTP を自動で有効にする。
    - `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、GPU-MCU の個別設定がなければ `SHELF_MCU=auto` は画面出力がないと確認できたときだけ GPU-MCU を有効にする。画面出力がある場合や判定できない場合、または `gfx1200` の場合は無効になる。[サーバーの設定例](server.md#起動)と[環境変数の詳細](env_vars.md)を参照。
    - `--max-seq-len auto` はモデルの上限と 131,072 の小さい方（PLaMo 3 は最大 2,048）を目標に、KV 容量に合わせて短縮する。Qwen4 で BF16 KV、MTP 無効、32Ki 固定にするには `--kv-cache-dtype bf16 --no-mtp --max-seq-len 32768` を指定する。
    - 複数 GPU で並列フラグを省略して `--device 0,1` や `--device 0,1,2,3` を指定すると、モデルと枚数に応じた並列構成（`Qwen3.8-Flash-Next` EXL3 の 2 GPU では `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU では `TP=4, EP=1`）を自動選択する。`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--data-parallel` / `--backbone-tp` の明示指定が優先される。詳細は [multi-gpu.md](multi-gpu.md) を参照。
@@ -141,7 +141,7 @@ R9700 / RX 9070 XT / RX 9060 XT をデスクトップ表示にも使う場合は
 | `bf16` | 65,536 B | 2.00 GiB | 8.00 GiB | `shelf-compute` 既定。量子化なし（`shelf-server` で使う場合は明示指定） |
 | `fp8` | 33,280 B | 1.02 GiB | 4.06 GiB | BF16 の約半分。decode 速度は BF16 と同等 |
 | `rotg4:k5v4` | 19,456 B | 0.59 GiB | 2.38 GiB | `g=32` 6-bit 階層スケール + FP16 WMMA + `Sink-16`（4.75 bpw）。高精度・16 GiB / 128Ki 推奨 |
-| `rotg4` (`rotg4:k4v4`) | 17,408 B | 0.53 GiB | 2.13 GiB | `g=32` 6-bit 階層スケール + Adaptive 2-Mode (`Gauss4`/`MidRise16`) + `Sink-16`（4.25 bpw）。`shelf-server` の `--kv-cache-dtype auto` 既定（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`） |
+| `rotg4` (`rotg4:k4v4`) | 17,408 B | 0.53 GiB | 2.13 GiB | `g=32` 6-bit 階層スケール + Adaptive 2-Mode (`Gauss4`/`MidRise16`) + `Sink-16`（4.25 bpw）。`shelf-server` の `--kv-cache-dtype auto` 既定（`--kv-tier-dir` 併用時も同じ） |
 
 詳細は [../perf/kv-rotg4.md](../perf/kv-rotg4.md) と [../perf/qwen-embed-host.md](../perf/qwen-embed-host.md) を参照する。
 

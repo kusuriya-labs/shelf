@@ -130,11 +130,11 @@ void test_kv_tier_cli_parsing() {
               opts.l1_checkpoints == 4u && opts.l2_mib == 2048u &&
               opts.l3_mib == 8192u && opts.device == 0,
           "kv-tier default numeric options");
-    check(opts.kv_cache_dtype == "rotg4:k4v4:s0" &&
+    check(opts.kv_cache_dtype == "rotg4:k4v4" &&
               opts.kv_dtype == shelf::kernel::KVCacheDType::ROTG4 &&
               opts.rotg4_format.k_bits == 4u && opts.rotg4_format.v_bits == 4u &&
-              opts.rotg4_format.sink_tokens == 0u,
-          "kv-tier default rotg4:k4v4:s0");
+              opts.rotg4_format.sink_tokens == 16u,
+          "kv-tier default rotg4:k4v4");
 
     check(parse_kv_tier_vec({
               "kv-tier",
@@ -175,10 +175,10 @@ void test_kv_tier_cli_parsing() {
               "--model-dir", "/m",
               "--prompt-corpus", "/p.txt",
               "--out", "/o.json",
-              "--kv-cache-dtype", "rotg4:k5v4:s0",
+              "--kv-cache-dtype", "rotg4:k5v4",
           }, opts, help, err) && opts.rotg4_format.k_bits == 5u &&
-              opts.rotg4_format.sink_tokens == 0u,
-          "kv-tier rotg4:k5v4:s0 dtype");
+              opts.rotg4_format.sink_tokens == 16u,
+          "kv-tier rotg4:k5v4 dtype");
 
     // Validation failures
     check(!parse_kv_tier_vec({"kv-tier", "--prompt-corpus", "/p", "--out", "/o"}, opts, help, err),
@@ -189,9 +189,9 @@ void test_kv_tier_cli_parsing() {
           "kv-tier reject missing --out");
     check(!parse_kv_tier_vec({
               "kv-tier", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
-              "--kv-cache-dtype", "rotg4:k4v4",
+              "--kv-cache-dtype", "rotg4:k4v4:s0",
           }, opts, help, err),
-          "kv-tier reject rotg4 with sink_tokens != 0");
+          "kv-tier rejects disabled sink");
     check(!parse_kv_tier_vec({
               "kv-tier", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
               "--contexts", "100",
@@ -223,7 +223,7 @@ void test_multi_turn_cli_and_schedule() {
               opts.prefix_tokens == 16384 && opts.turn_prompt_tokens == 128 &&
               opts.turn_gen_tokens == 128 && opts.max_conc == 4 &&
               opts.l1_checkpoints == 4 && opts.l2_mib == 2048u &&
-              opts.l3_mib == 8192u && opts.kv_cache_dtype == "rotg4:k4v4:s0" &&
+              opts.l3_mib == 8192u && opts.kv_cache_dtype == "rotg4:k4v4" &&
               opts.prefix_cache_policy_name == "geometric" &&
               opts.prefix_cache_policy == shelf::inference::prefix::PrefixCachePolicy::Geometric &&
               !opts.mtp && opts.mtp_drafts == 0u,
@@ -259,7 +259,6 @@ void test_multi_turn_cli_and_schedule() {
           }, opts, help, err),
           "multi-turn rejects --mtp-drafts > 16");
 
-    // Non-tier modes allow sink_tokens=16 rotg4:k4v4
     check(parse_multi_turn_vec({
               "multi-turn", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
               "--mode", "l1_only", "--kv-cache-dtype", "rotg4:k4v4",
@@ -268,12 +267,11 @@ void test_multi_turn_cli_and_schedule() {
               opts.prefix_cache_policy == shelf::inference::prefix::PrefixCachePolicy::TipOnly,
           "multi-turn l1_only accepts rotg4:k4v4 and tip-only");
 
-    // Tier modes reject sink_tokens != 0
     check(!parse_multi_turn_vec({
               "multi-turn", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
-              "--mode", "l1_l2_l3_ssd", "--kv-cache-dtype", "rotg4:k4v4",
+              "--mode", "l1_l2_l3_ssd", "--kv-cache-dtype", "rotg4:k4v4:s0",
           }, opts, help, err),
-          "multi-turn tier mode rejects rotg4:k4v4");
+          "multi-turn tier mode rejects disabled sink");
     check(!parse_multi_turn_vec({
               "multi-turn", "--model-dir", "/m", "--prompt-corpus", "/p", "--out", "/o",
               "--mode", "bogus",
@@ -338,7 +336,7 @@ void test_multi_turn_cli_and_schedule() {
 void test_json_serialization() {
     KvTierBenchReport krep;
     krep.model_dir = "/models/qwen4";
-    krep.kv_dtype = "rotg4:k4v4:s0";
+    krep.kv_dtype = "rotg4:k4v4";
     krep.suffix_tokens = 128u;
     krep.max_new = 16u;
     krep.l2_mib = 2048u;
@@ -407,7 +405,7 @@ void test_json_serialization() {
 
     MultiTurnBenchReport mrep;
     mrep.model_dir = "/models/qwen4";
-    mrep.kv_dtype = "rotg4:k4v4:s0";
+    mrep.kv_dtype = "rotg4:k4v4";
     mrep.prefix_cache_policy = "geometric";
     mrep.io_backend = "o_direct_sync";
     mrep.workload.sessions = 12;

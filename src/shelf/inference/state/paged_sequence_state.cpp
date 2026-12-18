@@ -20,10 +20,6 @@ Result<PagedSequenceState> create_paged_sequence_state(
         return Status::invalid_argument("page_tokens must be > 0", __FILE__, __LINE__);
     }
 
-    if (ring_blocks != 0u && kv_pool.sink_slots() != 0u) {
-        return Status::unsupported("RotG4 Sink-16 requires non-ring KV pages", __FILE__, __LINE__);
-    }
-
     uint32_t required_blocks = max_seq_len / page_tokens + (max_seq_len % page_tokens != 0u);
 
     uint32_t max_blocks_per_seq = seq_pool.max_blocks_per_sequence();
@@ -33,6 +29,10 @@ Result<PagedSequenceState> create_paged_sequence_state(
     }
 
     ring_blocks = std::min(ring_blocks, max_blocks_per_seq);
+    if (ring_blocks && kv_pool.sink_slots()) {
+        const auto protected_blocks = 1u + (kv_pool.rotg4_format().sink_tokens - 1u) / page_tokens;
+        pinned_ring_blocks = std::max(pinned_ring_blocks, std::min(protected_blocks, ring_blocks));
+    }
     if (pinned_ring_blocks > ring_blocks ||
         (pinned_ring_blocks != 0u && pinned_ring_blocks == ring_blocks && ring_blocks < max_blocks_per_seq)) {
         return Status::invalid_argument("invalid pinned KV ring prefix", __FILE__, __LINE__);
@@ -93,6 +93,12 @@ Result<PagedSequenceState> create_paged_sequence_state(
                 return rollback(page.status(), true);
             }
             ring.push_back(page.value());
+            if (kv_pool.sink_slots()) {
+                const bool protect = static_cast<std::size_t>(i) * page_tokens < kv_pool.rotg4_format().sink_tokens;
+                const Status st = protect ? kv_pool.ensure_sink_page(page.value(), stream)
+                                          : kv_pool.clear_sink_device_if_dirty(page.value(), stream);
+                if (!st.ok()) return rollback(st, true);
+            }
         }
         if (kv_pool.has_pending_host_epoch_updates()) {
             auto st = kv_pool.sync_host_page_epochs(stream);
@@ -438,8 +444,7 @@ Status reserve_sequence_append(
         }
         seq.block_table.push_back(page_result.release());
     }
-    if (seq.kv_pool_->dtype() == KVCacheDType::ROTG4 &&
-        seq.kv_pool_->rotg4_format().sink_tokens > 0u) {
+    if (seq.kv_pool_->dtype() == KVCacheDType::ROTG4) {
         const uint32_t sink_tokens = seq.kv_pool_->rotg4_format().sink_tokens;
         for (std::size_t idx = old_size; idx < seq.block_table.size(); ++idx) {
             const auto page = seq.block_table[idx];
@@ -623,8 +628,7 @@ Status import_sequence_block_table(
         }
         dst.block_table.push_back(src.block_table[i]);
     }
-    if (dst.kv_pool_->dtype() == KVCacheDType::ROTG4 &&
-        dst.kv_pool_->rotg4_format().sink_tokens > 0u) {
+    if (dst.kv_pool_->dtype() == KVCacheDType::ROTG4) {
         const uint32_t sink_tokens = dst.kv_pool_->rotg4_format().sink_tokens;
         const uint32_t pt = dst.kv_pool_->page_tokens();
         for (std::size_t i = old_size; i < dst.block_table.size(); ++i) {

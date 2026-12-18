@@ -65,7 +65,7 @@ void test_paged_kv_pool_host_epoch_and_evict() {
     constexpr uint32_t kPageTokens = 16u;
     constexpr uint32_t kKvHeads = 2u;
     constexpr uint32_t kHeadDim = 256u;
-    const kernel::RotG4KVCacheFormat fmt{4u, 4u, 0u};
+    const kernel::RotG4KVCacheFormat fmt{4u, 4u, 16u};
 
     auto arena_res = gpu::GpuArena::create(0, 64ull * 1024ull * 1024ull);
     check(arena_res.ok(), "GpuArena::create");
@@ -197,7 +197,7 @@ void test_far_lru_gpu_kernel_semantics() {
     constexpr uint32_t kHeadDim = 256u;
     constexpr uint32_t kKSlotBytes = 136u;
     constexpr uint32_t kBlkBytes = 4u * kKvHeads * kKSlotBytes;
-    const kernel::RotG4KVCacheFormat fmt{4u, 4u, 0u};
+    const kernel::RotG4KVCacheFormat fmt{4u, 4u, 16u};
 
     auto arena_res = gpu::GpuArena::create(0, 64ull * 1024ull * 1024ull);
     check(arena_res.ok(), "GpuArena::create for far-lru");

@@ -72,7 +72,7 @@ void test_qwen38_flash_next_2gpu_ep2_2mi_plan() {
         in.kv_heads = 1u;
         in.head_dim = 256u;
         in.dtype = kn::KVCacheDType::ROTG4;
-        in.rotg4_format = kn::RotG4KVCacheFormat{4u, 4u, 0u};
+        in.rotg4_format = kn::RotG4KVCacheFormat{4u, 4u, 16u};
         in.requested_context_tokens = sc.ctx_tokens;
         in.max_concurrent_requests = sc.max_conc;
         in.kv_vram_tokens = sc.vram_cap;
@@ -217,7 +217,7 @@ void test_capacity_limits() {
     in.kv_heads = 1;
     in.head_dim = 256;
     in.dtype = kn::KVCacheDType::ROTG4;
-    in.rotg4_format = {4u, 4u, 0u};
+    in.rotg4_format = {4u, 4u, 16u};
     in.requested_context_tokens = 512;
     in.kv_vram_tokens = 1;
     auto tiny = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
@@ -247,7 +247,7 @@ void test_bench_cli_and_suite_spec_parsing() {
         std::string err;
         auto args = std::vector<std::string>{
             "kv-tier", "--model-dir", "m", "--prompt-corpus", "p.txt", "--out", "o.json",
-            "--kv-cache-dtype", "rotg4:k4v4:s0",
+            "--kv-cache-dtype", "rotg4:k4v4",
             "--kv-vram-tokens", "65536", "--kv-vram-sink-tokens", "1024",
             "--kv-l2-cache-mb", "64"};
         auto argv = to_argv(args);
@@ -265,7 +265,7 @@ void test_bench_cli_and_suite_spec_parsing() {
         std::string err;
         auto args = std::vector<std::string>{
             "multi-turn", "--model-dir", "m", "--prompt-corpus", "p.txt", "--out", "o.json",
-            "--kv-cache-dtype", "rotg4:k4v4:s0",
+            "--kv-cache-dtype", "rotg4:k4v4",
             "--kv-vram-tokens", "32768", "--kv-vram-sink-tokens", "512",
             "--kv-l2-cache-mb", "0"};
         auto argv = to_argv(args);
@@ -297,7 +297,7 @@ void test_bench_cli_and_suite_spec_parsing() {
         shelf::bench::SuiteOptions opts{};
         std::string err;
         const std::string json =
-            R"({"model_dir":"m","kv_cache_dtype":"rotg4:k4v4:s0","kv_vram_tokens":65536,"kv_vram_sink_tokens":1024,"kv_l2_cache_mb":"64"})";
+            R"({"model_dir":"m","kv_cache_dtype":"rotg4:k4v4","kv_vram_tokens":65536,"kv_vram_sink_tokens":1024,"kv_l2_cache_mb":"64"})";
         const bool ok = shelf::bench::load_suite_spec_json(json, opts, err);
         check(ok, "suite spec JSON accepts tiered KV fields");
         check(opts.kv_vram_tokens == 65536u && opts.kv_vram_sink_tokens == 1024u &&

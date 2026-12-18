@@ -881,7 +881,7 @@ Result<KvCacheSpec> parse_kv_cache_dtype(const std::string& text) {
         return spec;
     }
     return Status::invalid_argument(
-        "mistral5: invalid --kv-cache-dtype (expected auto|fp8|bf16|rotg4[:k4v4|k5v4][:s0|s16])",
+        "mistral5: invalid --kv-cache-dtype (expected auto|fp8|bf16|rotg4[:k4v4|k5v4][:s16])",
         __FILE__, __LINE__);
 }
 
@@ -905,7 +905,7 @@ Status parse_mtp_kv_cache_dtype(const std::string& text, KvCacheSpec& spec) {
         return Status::make_ok();
     }
     return Status::invalid_argument(
-        "mistral5: invalid --mtp-kv-cache-dtype (expected auto|fp8|bf16|rotg4[:k4v4|k5v4][:s0|s16])",
+        "mistral5: invalid --mtp-kv-cache-dtype (expected auto|fp8|bf16|rotg4[:k4v4|k5v4][:s16])",
         __FILE__, __LINE__);
 }
 

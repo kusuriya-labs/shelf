@@ -376,11 +376,11 @@ def main() -> int:
     checker.check("hy4-cpu-no-placement", "--placement" not in hy4_cpu_argv and "hy4" in hy4_cpu_argv)
     checker.check("hy4-cpu-flag", "--moe-cpu" in hy4_cpu_argv)
     checker.check("hy4-cpu-host-experts", value_of(hy4_cpu_argv, "--moe-host-experts") == "352")
-    for good_kv in ("bf16", "fp8", "rotg4", "rotg4:k4v4", "rotg4:k5v4", "rotg4:s0", "rotg4:s16", "rotg4:k5v4:s16"):
+    for good_kv in ("bf16", "fp8", "rotg4", "rotg4:k4v4", "rotg4:k5v4", "rotg4:s16", "rotg4:k5v4:s16"):
         kv_opts = shelf_server.parse_args(["--model-dir", "models/unused", "--kv-cache-dtype", good_kv])
         checker.check(f"kv-accept-{good_kv}",
                       value_of(shelf_server.build_compute_argv(kv_opts), "--kv-cache-dtype") == good_kv)
-    for bad_kv in ("octave:c4v4", "octave:c5v5", "rotg4:", "rotg4:k4v5", "rotg4:s8", "int4"):
+    for bad_kv in ("octave:c4v4", "octave:c5v5", "rotg4:", "rotg4:k4v5", "rotg4:s0", "rotg4:k5v4:s0", "rotg4:s8", "int4"):
         try:
             shelf_server.parse_args(["--model-dir", "models/unused", "--kv-cache-dtype", bad_kv])
             checker.check(f"kv-reject-{bad_kv}", False, "accepted")

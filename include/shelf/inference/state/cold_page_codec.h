@@ -15,7 +15,10 @@ class ColdPageCodec {
  public:
     static std::size_t packed_page_bytes(const PagedKVPool& pool) noexcept;
 
-    static Result<ColdPageCodec> create(uint32_t max_batch_pages = 64u);
+    enum class SinkStorage { Reject, Separate };
+
+    static Result<ColdPageCodec> create(uint32_t max_batch_pages = 64u,
+                                        SinkStorage sink_storage = SinkStorage::Reject);
 
     ColdPageCodec() = default;
     ColdPageCodec(ColdPageCodec&& other) noexcept;
@@ -91,6 +94,7 @@ class ColdPageCodec {
 
     uint32_t max_batch_pages_ = 0u;
     uint32_t slot_cursor_ = 0u;
+    SinkStorage sink_storage_ = SinkStorage::Reject;
     hipEvent_t ids_consumed_[kStagingSlots]{};
     bool ids_recorded_[kStagingSlots]{};
     PageId* d_page_ids_[kStagingSlots]{};

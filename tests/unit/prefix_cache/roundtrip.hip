@@ -34,16 +34,6 @@ void test_roundtrip(Env& env, PagedKVPool& kv, uint32_t tag) {
     PrefixCacheConfig config;
     config.checkpoints = 2;
     config.min_prefix_tokens = 4;
-    if (kv.sink_slots() != 0u) {
-        PrefixStateBindings bindings{};
-        bindings.kv = &kv;
-        bindings.gdn = env.gdn;
-        auto tier_config = config;
-        tier_config.kv_tier_dir = "unused";
-        auto tier = PrefixCache::create(*env.arena, bindings, tier_config);
-        check(!tier.ok() && tier.status().code() == shelf::Status::Code::unsupported,
-              "sink16 tier rejected at startup");
-    }
     auto cache_opt = make_cache(env, kv, config);
     check(cache_opt.has_value(), "roundtrip cache create");
     if (!cache_opt.has_value()) return;
@@ -83,16 +73,12 @@ void test_roundtrip(Env& env, PagedKVPool& kv, uint32_t tag) {
             held.push_back(page.value());
             check(kv.ensure_sink_page(page.value(), env.stream).ok(), "occupy remaining sink slot");
         }
-        auto fallback = make_seq(env, kv);
-        check(fallback && append_tokens(*fallback, 16u, env.stream), "append with all sink slots occupied");
-        if (fallback && fallback->position == 16u) {
-            const auto saves = cache.stats().saves;
-            check(kv.page_sink_slot(fallback->block_table.front()) == shelf::state::kInvalidSinkSlot &&
-                  cache.save_input_boundary(*fallback, tokens, 16u, env.stream).ok() &&
-                  cache.stats().saves == saves && cache.lookup(tokens).entry_id == hit.entry_id,
-                  "packed-only state cannot replace a protected prefix checkpoint");
-        }
-        free_seq(fallback, env.stream);
+        auto pending = make_seq(env, kv);
+        check(pending && reserve_sequence_append(*pending, 16u, env.stream).code() ==
+                  shelf::Status::Code::insufficient_memory && pending->block_table.empty() &&
+                  cache.lookup(tokens).entry_id == hit.entry_id,
+              "sink exhaustion preserves the protected checkpoint and rolls back the reservation");
+        free_seq(pending, env.stream);
         check(kv.release_many(held).ok(), "release occupied slots");
     }
     check(dst->position == 16, "roundtrip position page aligned");

@@ -456,6 +456,13 @@ class FamilyPrefixState {
         state->exact_layout_ = make_host_layout(state->ranks_, config.spec_ring_bytes, false);
         state->layout_ = format == "int8"
             ? make_host_layout(state->ranks_, config.spec_ring_bytes, true) : state->exact_layout_;
+        if (config.shared_kv_tier || !config.kv_tier_dir.empty()) {
+            const auto bytes = bindings.kv->sink_plane_bytes();
+            if (bytes > (SIZE_MAX - std::max(state->layout_.slot_bytes, state->exact_layout_.slot_bytes)) / 2u)
+                return Status::overflow("kv-tier sink size", __FILE__, __LINE__);
+            state->layout_.slot_bytes += 2u * bytes;
+            state->exact_layout_.slot_bytes += 2u * bytes;
+        }
         if (state->layout_.slot_bytes == 0u &&
             (config.shared_kv_tier || !config.kv_tier_dir.empty())) {
             state->layout_.slot_bytes = 1u;
@@ -887,10 +894,6 @@ Result<PrefixCache> PrefixCache::create(
     Status valid = validate_prefix_state(bindings);
     if (!valid.ok()) return valid;
     PagedKVPool& active_kv_pool = *bindings.kv;
-    if ((config.shared_kv_tier || !config.kv_tier_dir.empty()) && active_kv_pool.sink_slots() != 0u) {
-        return Status::unsupported("kv-tier requires rotg4:s0 for RotG4 KV", __FILE__, __LINE__);
-    }
-
     PrefixCacheConfig resolved_config = config;
     if (config.checkpoints > inference::prefix::kMaxPrefixCheckpoints ||
         config.slot_count >= inference::prefix::kMaxPrefixCheckpoints) {
@@ -984,7 +987,8 @@ Result<PrefixCache> PrefixCache::create(
             if (!ns.ok()) return ns.status();
         }
         cache.config_.kv_tier_shared_namespace = ns.value();
-        auto codec_res = ::shelf::state::ColdPageCodec::create(256u);
+        auto codec_res = state::ColdPageCodec::create(
+            256u, state::ColdPageCodec::SinkStorage::Separate);
         if (!codec_res.ok()) return codec_res.status();
         cache.cold_codec_ = codec_res.release();
         if (config.shared_kv_tier != nullptr) {
@@ -1590,6 +1594,15 @@ Status PrefixCache::offload_to_tier(
         return Status::invalid_argument("invalid sequence state for kv-tier offload",
                                         __FILE__, __LINE__);
     }
+    const std::span<const PageId> page_ids(seq.block_table.data(), num_pages);
+    const auto sink_bytes = seq.kv_pool()->sink_plane_bytes();
+    if (sink_bytes) {
+        auto tail = state_->host_slot_bytes_mut(check_slot).last(2u * sink_bytes);
+        auto* k = reinterpret_cast<uint8_t*>(tail.data());
+        const Status saved = seq.kv_pool()->save_sink(
+            page_ids, {k, sink_bytes}, {k + sink_bytes, sink_bytes}, stream);
+        if (!saved.ok()) return saved;
+    }
     const hipError_t sync_err = hipStreamSynchronize(stream);
     if (sync_err != hipSuccess) {
         return Status::hip_error("kv-tier offload sync", hipGetErrorString(sync_err),
@@ -1598,7 +1611,6 @@ Status PrefixCache::offload_to_tier(
     const KvTierTenantScope scope{
         config_.kv_tier_tenant_id, config_.kv_tier_shared_namespace};
     const std::span<const uint32_t> tok_span(tokens.data(), boundary);
-    const std::span<const PageId> page_ids(seq.block_table.data(), num_pages);
     const Status st = kv_tier_->offload_checkpoint(
         scope, tok_span, kv_tier_state_tag_, *seq.kv_pool(), page_ids, cold_codec_,
         state_->tier_slot_bytes(check_slot, boundary), state_->ring_length(check_slot),
@@ -1710,6 +1722,23 @@ Result<bool> PrefixCache::restore_from_tier(
         scope, rec.tokens, rec.matched_pages, rec.exact ? exact_tier_tag_ : kv_tier_state_tag_, kv_pool,
         dst_pages, cold_codec_, bytes, ring_len, ring_next, stream,
         rec.exact ? KvTierStateFormat::Fp32 : state_->tier_format(), source_tier, rec.chunk_keys);
+    const auto sink_bytes = kv_pool.sink_plane_bytes();
+    if (st.ok() && sink_bytes) {
+        for (std::size_t i = 0; i < dst_pages.size() && i * page_tokens_ < kv_pool.rotg4_format().sink_tokens; ++i) {
+            st = kv_pool.ensure_sink_page(dst_pages[i], stream);
+            if (!st.ok()) break;
+        }
+        if (st.ok()) {
+            const auto tail = bytes.last(2u * sink_bytes);
+            const auto* k = reinterpret_cast<const uint8_t*>(tail.data());
+            st = kv_pool.load_sink(dst_pages, {k, sink_bytes}, {k + sink_bytes, sink_bytes}, stream);
+        }
+        if (!st.ok()) {
+            const auto sync = hipStreamSynchronize(stream);
+            if (sync != hipSuccess)
+                st = Status::hip_error("kv-tier sink restore", hipGetErrorString(sync), __FILE__, __LINE__);
+        }
+    }
     if (!st.ok()) {
         state_->release_checkpoint_slot(check_slot);
         const Status released = kv_pool.release_many(dst_pages);

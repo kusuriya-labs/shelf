@@ -680,7 +680,7 @@ struct TreeVerifyEnv {
             b.rotg4_kv_heads = 2u;
             b.rotg4_format.k_bits = 4u;
             b.rotg4_format.v_bits = 4u;
-            b.rotg4_format.sink_tokens = 0u;
+            b.rotg4_format.sink_tokens = 16u;
         } else if (kv_kind == 2) {
             b.k_rotg4_pool_mut = d_fp8_k;
             b.v_rotg4_pool_mut = d_fp8_v;

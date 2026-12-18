@@ -20,9 +20,9 @@ struct KvTierBenchOptions {
     std::vector<uint32_t> contexts = {16384u, 131072u};
     uint32_t suffix_tokens = 128u;
     uint32_t max_new = 16u;
-    std::string kv_cache_dtype = "rotg4:k4v4:s0";
+    std::string kv_cache_dtype = "rotg4:k4v4";
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
-    shelf::kernel::RotG4KVCacheFormat rotg4_format{4u, 4u, 0u};
+    shelf::kernel::RotG4KVCacheFormat rotg4_format{};
     uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
@@ -104,9 +104,9 @@ struct MultiTurnBenchOptions {
     int l1_checkpoints = 4;
     uint64_t l2_mib = 2048u;
     uint64_t l3_mib = 8192u;
-    std::string kv_cache_dtype = "rotg4:k4v4:s0";
+    std::string kv_cache_dtype = "rotg4:k4v4";
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
-    shelf::kernel::RotG4KVCacheFormat rotg4_format{4u, 4u, 0u};
+    shelf::kernel::RotG4KVCacheFormat rotg4_format{};
     uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();

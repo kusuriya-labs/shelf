@@ -346,6 +346,76 @@ int main() {
     }
     gpu::GpuArena arena = arena_result.release();
 
+    for (const uint32_t width : {4u, 16u, 32u}) {
+        const uint32_t pinned = (16u + width - 1u) / width;
+        MtpDrafter d;
+        d.target_device = 0;
+        d.max_seq_len = 256u;
+        d.ring_pages = pinned + 2u;
+        auto pool = PagedKVPool::create(arena, 16u, width, 1u, 2u, 256u, KVCacheDType::ROTG4);
+        auto slots = SequenceSlotPool::create(arena, 2u, d.max_seq_len / width);
+        auto gdn = GdnStatePool::create(arena, 2u, state::GdnStatePoolLayout{});
+        check(pool.ok() && slots.ok() && gdn.ok(), "RotG4 snapshot pools");
+        if (!pool.ok() || !slots.ok() || !gdn.ok()) continue;
+        d.kv_pool = std::make_unique<PagedKVPool>(pool.release());
+        d.slot_pool = std::make_unique<SequenceSlotPool>(slots.release());
+        d.gdn_pool = std::make_unique<GdnStatePool>(gdn.release());
+        d.initialized = true;
+        auto& kv = *d.kv_pool;
+        const auto reset = runtime::mtp::mtp_drafter_reset_sequence(d, stream);
+        check(reset.ok(), "RotG4 ring reset: " + reset.message());
+        if (reset.ok()) {
+            const auto& ids = d.sequence->block_table;
+            check(ids[d.ring_pages] == ids[pinned], "ring wraps after protected pages");
+            const auto original_slot = kv.page_sink_slot(ids.front());
+            const auto bytes = kv.sink_plane_bytes();
+            std::vector<uint8_t> keys(bytes), values(bytes);
+            for (std::size_t i = 0; i < bytes; ++i) {
+                keys[i] = static_cast<uint8_t>(i * 17u + i / 256u);
+                values[i] = static_cast<uint8_t>(keys[i] ^ 0x5au);
+            }
+            check(kv.load_sink(ids, keys, values, stream).ok(), "seed draft sink");
+            d.sequence->position = 128u;
+            auto saved = runtime::mtp::mtp_save_draft_snapshot(d, 128u, stream);
+            check(saved.ok(), "save RotG4 snapshot: " + saved.status().message());
+            if (saved.ok()) {
+                const auto size = d.ring_pages * kv.bytes_per_page() + 2u * bytes;
+                check(saved.value().payload_bytes() == size, "snapshot includes FP16 K/V once");
+                runtime::mtp::MtpSnapshotCache cache;
+                saved.value().key = 1u;
+                cache.store(saved.value(), 1u, size - 1u);
+                check(!cache.lookup(1u), "snapshot enforces sink byte budget");
+                cache.store(saved.release(), 1u, size);
+                const auto* snapshot = cache.lookup(1u);
+                check(snapshot != nullptr, "exact snapshot budget");
+                check(state::release_paged_sequence_state(*d.sequence, stream).ok(), "release draft ring");
+                d.sequence.reset();
+                auto held = kv.allocate();
+                check(held.ok() && kv.ensure_sink_page(held.value(), stream).ok(), "occupy released slot");
+                for (const auto* plane : {&kv.k_sink_pool(), &kv.v_sink_pool()})
+                    check(hipMemsetAsync(plane->data<void>(), 0, plane->dim(0) * sizeof(uint16_t), stream) == hipSuccess,
+                          "clear draft sinks");
+                const auto fresh = runtime::mtp::mtp_drafter_reset_sequence(d, stream);
+                check(fresh.ok() && kv.page_sink_slot(d.sequence->block_table.front()) != original_slot,
+                      "new draft ring uses a different sink slot");
+                if (fresh.ok() && snapshot) {
+                    auto truncated = *snapshot;
+                    truncated.ring_k[0].pop_back();
+                    check(!runtime::mtp::mtp_restore_draft_snapshot(d, truncated, stream).ok(),
+                          "reject incomplete draft sink");
+                    std::vector<uint8_t> k(bytes), v(bytes);
+                    check(runtime::mtp::mtp_restore_draft_snapshot(d, *snapshot, stream).ok() &&
+                          d.sequence->position == 128u &&
+                          kv.save_sink(d.sequence->block_table, k, v, stream).ok() &&
+                          hipStreamSynchronize(stream) == hipSuccess && k == keys && v == values,
+                          "restore draft sink bits after remapping");
+                }
+                if (held.ok()) check(kv.release(held.value()).ok(), "release temporary sink");
+            }
+        }
+        check(runtime::mtp::mtp_drafter_shutdown(d, stream).ok(), "RotG4 ring shutdown");
+    }
+
     Qwen35LoadOptions load_options;
     auto model_result = Qwen35Model::load_from_safetensors(
         dir.string(), arena, stream, load_options);

@@ -201,10 +201,8 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
                 ? state::kv_sink_tokens_override()
                 : inputs.kv_vram_sink_tokens;
         const std::size_t host_sink_id_bytes =
-            inputs.rotg4_format.sink_tokens > 0u
-                ? ((static_cast<std::size_t>(decision.host_pages) * sizeof(std::uint32_t) + 255u) &
-                   ~static_cast<std::size_t>(255u))
-                : 0u;
+            (static_cast<std::size_t>(decision.host_pages) * sizeof(std::uint32_t) + 255u) &
+            ~static_cast<std::size_t>(255u);
         const std::size_t vram_kv_actual =
             static_cast<std::size_t>(decision.physical_pages) * decision.page_bytes +
             state::PagedKVPool::sink_overhead_bytes(

@@ -691,11 +691,11 @@ TG は greedy、暖機 4 ステップ。PP は forward、チャンク 2,048。16
 EXL3-INT8 4 bpw、R9700 1 枚、ROCm 10.2。保存した再帰状態の転送量は片方向あたり
 FP32 で 60.000 MiB、INT8 で 15.469 MiB。畳み込み履歴はどちらも 1.406 MiB。
 4,096 トークンの実状態で GPU カーネルを 5 回ウォームアップし、100 回の HIP event 計測で
-pack の中央値は 0.135 ms、unpack は 0.123 ms だった。`rotg4:k4v4:s0` での L2 復元 TTFT 中央値（5 回計測）は
+pack の中央値は 0.135 ms、unpack は 0.123 ms だった。旧 RotG4 K4V4（先頭保護なし） での L2 復元 TTFT 中央値（5 回計測）は
 4,096 トークンで FP32 32.2 ms に対し INT8 22.0 ms、16,384 トークンで FP32 84.7 ms に対し INT8 73.2 ms だった。
 
 英語文書（2,048）、日本語文書（4,096）、Rust（6,144）、C++（8,192）の各境界で保存し、
-同じ後続 128 トークンを入力した。BF16 KV と `rotg4:k4v4:s0` の計 8 条件で、cold prefill と
+同じ後続 128 トークンを入力した。BF16 KV と 旧 RotG4 K4V4（先頭保護なし） の計 8 条件で、cold prefill と
 FP32 復元の logits は全位置で一致した。INT8 復元の平均 KLD は FP32 復元に対して条件別に
 0.000663～0.036153 nats、Top-1 一致率は 89.84～100%。FP32 保存が既定である。
 
@@ -3127,7 +3127,7 @@ target `Qwen3.8-27B-EXL3-INT8-3.05bpw-issue52`、drafter `Qwen3.8-27B-DFlash2`�
 
 ## 2026-12-03 RotG4 KV cache（FP16 WMMA・g=32 階層スケール・Sink-16）
 
-旧 `octave` KV（`c4v4` / `c5v5` / `b4n3v3`）を廃止・削除し、FP16 WMMA + `g=32` 6-bit 階層スケール + exact-MSE 2-mode (`Gauss4` / `MidRise16`) + イミュータブル `Sink-16` 保護を備えた `rotg4`（`rotg4:k4v4` 4.25 bpw / `rotg4:k5v4` 4.75 bpw、および `:s0` / `:s16`）を正本化した実測記録（詳細・旧 `octave` 対比表は [kv-rotg4.md](kv-rotg4.md)・実装記録は [kv_rotg4_fp16_impl.md](../research/20261203/kv_rotg4_fp16_impl.md)）。
+旧 `octave` KV（`c4v4` / `c5v5` / `b4n3v3`）を廃止・削除し、FP16 WMMA + `g=32` 6-bit 階層スケール + exact-MSE 2-mode (`Gauss4` / `MidRise16`) + イミュータブル `Sink-16` 保護を備えた `rotg4`（`rotg4:k4v4` 4.25 bpw / `rotg4:k5v4` 4.75 bpw）を正本化した実測記録（詳細・旧 `octave` 対比表は [kv-rotg4.md](kv-rotg4.md)・実装記録は [kv_rotg4_fp16_impl.md](../research/20261203/kv_rotg4_fp16_impl.md)）。
 
 - measurement branch / base: `exp/a15-kv-rotg4-fp16`（base `ab3e9b3b`、ROCm 10.2 / `llvm-23`）
 - GPU: Radeon AI PRO R9700 (`gfx1201`)

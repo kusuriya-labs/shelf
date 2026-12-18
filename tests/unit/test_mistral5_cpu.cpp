@@ -3351,7 +3351,7 @@ int main(int argc, char** argv) {
             const auto p_fp8 = parse_kv_cache_dtype("fp8");
             const auto p_bf16 = parse_kv_cache_dtype("bf16");
             const auto p_r4 = parse_kv_cache_dtype("rotg4:k4v4");
-            const auto p_r5_s0 = parse_kv_cache_dtype("rotg4:k5v4:s0");
+            const auto p_r5 = parse_kv_cache_dtype("rotg4:k5v4:s16");
             const auto p_r4_s16 = parse_kv_cache_dtype("rotg4:k4v4:s16");
             const auto p_bad = parse_kv_cache_dtype("rotg4:k3v4");
             ctx.check(p_auto.ok() && p_auto.value().policy == KvCachePolicy::Auto, "parse auto");
@@ -3361,9 +3361,9 @@ int main(int argc, char** argv) {
                           p_r4.value().rotg4.k_bits == 4u && p_r4.value().rotg4.v_bits == 4u &&
                           p_r4.value().rotg4.sink_tokens == 16u,
                       "parse rotg4:k4v4");
-            ctx.check(p_r5_s0.ok() && p_r5_s0.value().rotg4.k_bits == 5u &&
-                          p_r5_s0.value().rotg4.sink_tokens == 0u,
-                      "parse rotg4:k5v4:s0");
+            ctx.check(p_r5.ok() && p_r5.value().rotg4.k_bits == 5u &&
+                          p_r5.value().rotg4.sink_tokens == 16u,
+                      "parse rotg4:k5v4:s16");
             ctx.check(p_r4_s16.ok() && p_r4_s16.value().rotg4.sink_tokens == 16u, "parse rotg4:k4v4:s16");
             ctx.check(!p_bad.ok(), "reject invalid rotg4:k3v4");
 
@@ -3397,9 +3397,12 @@ int main(int argc, char** argv) {
             check_formats(cfg95, p_auto.value(), true, "bf16", "bf16");
             check_formats(cfg95, p_fp8.value(), false, "fp8", "bf16");
             check_formats(cfg95, p_bf16.value(), false, "bf16", "bf16");
-            check_formats(cfg95, p_r5_s0.value(), false, "rotg4:k5v4:s0", "fp8");
+            check_formats(cfg95, p_r5.value(), false, "rotg4:k5v4:s16", "fp8");
             auto override_mtp = p_auto.value();
-            for (const char* dtype : {"bf16", "fp8", "rotg4:k5v4:s0"}) {
+            ctx.check(!parse_kv_cache_dtype("rotg4:s0").ok() &&
+                      !parse_mtp_kv_cache_dtype("rotg4:k5v4:s0", override_mtp).ok(),
+                      "RotG4 requires Sink-16 for main and MTP");
+            for (const char* dtype : {"bf16", "fp8", "rotg4:k5v4:s16"}) {
                 ctx.check(parse_mtp_kv_cache_dtype(dtype, override_mtp).ok(), "MTP の KV 形式を明示指定");
                 check_formats(cfg95, override_mtp, false, "rotg4:k4v4:s16", dtype);
             }
@@ -3438,7 +3441,7 @@ int main(int argc, char** argv) {
             const auto v_k4 = estimate_rank_vram_breakdown(
                 cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r4.value());
             const auto v_k5 = estimate_rank_vram_breakdown(
-                cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r5_s0.value());
+                cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r5.value());
             const auto v_all9 = estimate_rank_vram_breakdown(
                 cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, all9_spec);
             ctx.check(std::fabs(v_fp8.kv_dsa_bytes_per_token_per_rank - 3218.0) < 1e-6,
@@ -3450,6 +3453,9 @@ int main(int argc, char** argv) {
                       "RotG4:k4v4+MTP-FP8 = 1946 B/tok/rank");
             ctx.check(std::fabs(v_k5.kv_dsa_bytes_per_token_per_rank - 2074.0) < 1e-6,
                       "RotG4:k5v4+MTP-FP8 = 2074 B/tok/rank");
+            ctx.check(v_k5.kv_sink_bytes == v_k4.kv_sink_bytes &&
+                          v_all9.kv_sink_bytes == v_k4.kv_sink_bytes + 16u * 256u * 4u,
+                      "主層の K4/K5 と MTP の FP16 保護領域を層ごとに計上する");
             ctx.check(std::fabs(v_all9.kv_dsa_bytes_per_token_per_rank - 1818.0) < 1e-6,
                       "All-9 RotG4:k4v4 = 1818 B/tok/rank");
             ctx.check(v_k4.total_bytes < 32ull * 1024ull * 1024ull * 1024ull,

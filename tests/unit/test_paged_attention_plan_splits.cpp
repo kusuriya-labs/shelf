@@ -940,7 +940,7 @@ int main() {
         ctx.model_state.kv_rotg4.num_attention_layers = 1u;
         ctx.model_state.kv_rotg4.kv_heads = 2u;
         ctx.model_state.kv_rotg4.head_dim = 256u;
-        ctx.model_state.kv_rotg4.format = shelf::kernel::RotG4KVCacheFormat{4u, 4u, 0u};
+        ctx.model_state.kv_rotg4.format = shelf::kernel::RotG4KVCacheFormat{4u, 4u, 16u};
         shelf::execution::PhysicalPagedAttentionPlan plan{};
         const auto status = shelf::execution::resolve_paged_attention_physical(program, 0u, ctx, plan);
         check(status.ok() && status.value() == shelf::execution::PhysicalResolveStatus::Applicable &&

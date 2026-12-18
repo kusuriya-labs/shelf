@@ -996,6 +996,8 @@ Status PrefixKVStore::reclaim_pages(uint32_t rank, uint32_t needed,
         switch (target) {
             case ::shelf::state::KVReclaimTarget::Vram:
                 return pool->num_vram_free_pages();
+            case ::shelf::state::KVReclaimTarget::Sink:
+                return pool->num_free_sink_slots();
             case ::shelf::state::KVReclaimTarget::Host:
                 return pool->num_host_free_pages();
             case ::shelf::state::KVReclaimTarget::Any:
@@ -1017,8 +1019,11 @@ Status PrefixKVStore::reclaim_pages(uint32_t rank, uint32_t needed,
             if (!eligible[node]) {
                 for (PageId id : n.edge_pages) {
                     const auto page = index[id];
-                    if (page != kInvalidPageId && (page >= pool->vram_num_pages()) == host &&
-                        pool->sequence_refs(page) == 0u) {
+                    if (page == kInvalidPageId || pool->sequence_refs(page) != 0u) continue;
+                    const bool match = target == ::shelf::state::KVReclaimTarget::Sink
+                        ? pool->page_sink_slot(page) != ::shelf::state::kInvalidSinkSlot
+                        : (page >= pool->vram_num_pages()) == host;
+                    if (match) {
                         eligible[node] = 1u;
                         break;
                     }
