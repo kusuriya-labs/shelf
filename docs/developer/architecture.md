@@ -112,7 +112,7 @@ tensor_parallel_context）と `models/tp_rank_model.h` / `models/pipeline_stage_
 
 ### Mistral 5 の実行境界
 
-`shelf_mistral5_model` が重み、GDP の再帰状態、MQA の KV と DSA の索引をランク別に所有する。`shelf-compute mistral5 serve` は最大 16 件を受け付ける。各要求の開始時に割り当てたスロットの GDP と畳み込み履歴をゼロに戻す。複数スロットではプロンプト長と最大生成数からランク別にページを予約し、必要な分だけ割り当てる。終了と取消時にページを返却する。新規要求の prefill は個別に処理し、次の decode で既存の要求とまとめる。単一スロットと待機中の `forward_logits` は連続領域を直接使う。KV と索引は有効長を 0 にし、新しい因果範囲だけを読み出す。DSA は各行の有効長と設定値（最大 2048）の小さい方を選ぶ。`forward_logits` の `all_positions=true` は各ランクの語彙範囲を結合し、位置順、語彙順の FP32 配列を返す。ファイルへの保存には `dump_path` を指定する。
+`shelf_mistral5_model` が重み、GDP の再帰状態、MQA の KV と DSA の索引をランク別に所有する。`shelf-compute mistral5 serve` は最大 16 件を受け付ける。各要求の開始時に割り当てたスロットの GDP と畳み込み履歴を[プレフィックスキャッシュ](prefix_cache.md#mistral-5)から復元し、不一致ならゼロに戻す。複数スロットまたはキャッシュ有効時はプロンプト長と最大生成数からランク別にページを予約し、必要な分だけ割り当てる。終了と取消時にスロットの参照を外し、ほかに参照のないページを返却する。新規要求の prefill は個別に処理し、次の decode で既存の要求とまとめる。キャッシュ無効の単一スロットと全位置を計算する `forward_logits` は連続領域を直接使う。KV と索引は各スロットの有効な因果範囲だけを読み出す。DSA は各行の有効長と設定値（最大 2048）の小さい方を選ぶ。`forward_logits` の `all_positions=true` は各ランクの語彙範囲を結合し、位置順、語彙順の FP32 配列を返す。ファイルへの保存には `dump_path` を指定する。
 
 Mistral 5 の MTP は単独でも連続バッチでも最終 RMSNorm 後の `final_hidden` を受け取る。レーン末尾の行を集める作業領域は `mtp_x` を使い、検証後に残す行数はスロットの巻き戻し用配列と分けて管理する。MXFP4 の MoE では入力と二乗 ReLU 後の活性値を量子化する際に非有限値を 0 に置き換え、E8M0 の指数を −127 以上に制限して逆数のオーバーフローを防ぐ。
 

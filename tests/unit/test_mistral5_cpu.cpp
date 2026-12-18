@@ -3038,6 +3038,77 @@ int main(int argc, char** argv) {
 
     {
         SlotPagePool pool;
+        ctx.check(pool.init(3, 128, 16, 2, 6).ok(), "radix DCP pool");
+        pool.configure_prefix_cache({3, 32, 4096});
+        std::vector<std::int32_t> a(65, 7);
+        auto b = a;
+        b[41] = 9;
+        auto save = [&](std::uint32_t id, const auto& tokens, std::uint32_t n) {
+            ctx.check(pool.ensure_pages(id, n).ok(), "radix reserve");
+            pool.slot(id).seq_len = n;
+            pool.save_prefix(id, std::span(tokens).first(n), tokens[n], {std::byte(n)});
+        };
+        ctx.check(pool.acquire_slot(65, 1).ok(), "radix cold admission");
+        save(0, a, 32);
+        save(0, a, 64);
+        ctx.check(pool.stats().used_pages == 4 && pool.prefix_entries() == 2, "radix nested sharing");
+        ctx.check(pool.acquire_slot(65, 1).ok(), "radix branch admission");
+        auto* hit = pool.attach_prefix(1, b);
+        ctx.check(hit && hit->position == 32 && hit->state.front() == std::byte(32) &&
+                  pool.slot(0).local_pages[1][0] == pool.slot(1).local_pages[1][0], "radix branch LPM");
+        save(1, b, 64);
+        ctx.check(pool.stats().used_pages == 6 && pool.stats().banker_safe, "radix suffix isolation");
+        std::vector<std::byte> reuse;
+        ctx.check(!pool.reserve_prefix(std::span(b).first(64), 1, &reuse) &&
+                  pool.prefix_evictions() == 0 && reuse.empty(), "radix duplicate skips transfer before eviction");
+        const auto prev = pool.slot(1).local_pages[1].back();
+        auto copy = pool.make_tail_writable(1);
+        ctx.check(copy.ok() && copy.value().rank == 1 && copy.value().src == prev &&
+                  copy.value().dst != prev && pool.stats().used_pages == 7, "radix MTP tail COW");
+        ctx.check(pool.release_slot(1).ok() && pool.release_slot(0).ok() && pool.stats().cached_pages == 6,
+                  "radix cancel");
+        ctx.check(pool.acquire_slot(65, 1).ok(), "radix reacquire");
+        hit = pool.attach_prefix(0, b);
+        ctx.check(hit && hit->position == 64 && pool.slot(0).local_pages[1].back() == prev,
+                  "radix shared tail immutable");
+        ctx.check(pool.release_slot(0).ok() && pool.acquire_slot(64, 1).ok(), "radix exact prompt");
+        hit = pool.attach_prefix(0, std::span(a).first(64));
+        ctx.check(hit && hit->position == 32, "radix leave logits suffix");
+        auto c = a;
+        c[0] = 13;
+        ctx.check(pool.release_slot(0).ok() && pool.acquire_slot(65, 1).ok(), "radix unrelated prompt");
+        ctx.check(!pool.attach_prefix(0, c), "radix miss");
+        ctx.check(pool.reserve_prefix(std::span(c).first(32), 1, &reuse) && reuse.size() == 1 &&
+                  reuse.front() == std::byte(64), "radix recycle evicted payload");
+        save(0, c, 32);
+        ctx.check(pool.prefix_evictions() == 1 && pool.prefix_entries() == 3, "radix LRU limit");
+        ctx.check(pool.release_slot(0).ok() && pool.acquire_slot(65, 1).ok(), "radix lookup after eviction");
+        hit = pool.attach_prefix(0, a);
+        ctx.check(hit && hit->position == 32, "radix LRU preserves recent ancestor");
+        pool.clear_prefix_cache();
+        ctx.check(pool.stats().used_pages == 2 && pool.stats().cached_pages == 0 && pool.prefix_bytes() == 0, "radix active pages survive eviction");
+        ctx.check(pool.release_slot(0).ok() && pool.stats().used_pages == 0, "radix no leaked pages");
+        pool.configure_prefix_cache({1, 0, 16});
+        ctx.check(!pool.reserve_prefix(std::span(a).first(16), 17) &&
+                  !pool.reserve_prefix(std::span(a).first(15), 1), "radix byte and alignment limits");
+        ctx.check(pool.init(1, 80, 16, 1, 5).ok(), "radix tight single slot");
+        pool.configure_prefix_cache({4, 16, 4096});
+        ctx.check(pool.acquire_slot(65, 15).ok() && pool.uses_page_table(), "radix c1 paged admission");
+        save(0, a, 64);
+        ctx.check(pool.release_slot(0).ok() && pool.acquire_slot(65, 15).ok() &&
+                  pool.ensure_pages(0, 80).ok() && pool.prefix_entries() == 0 &&
+                  pool.stats().free_pages == 0 && pool.stats().banker_safe, "radix reclaim for decode");
+        save(0, b, 64);
+        auto tight = pool.make_tail_writable(0);
+        ctx.check(tight.ok() && tight.value().src < 0 && pool.prefix_entries() == 0,
+                  "radix tight pool can recycle tail");
+        pool.reset_all();
+        ctx.check(pool.stats().used_pages == 0 && pool.prefix_bytes() == 0 && !pool.uses_page_table(),
+                  "radix reset releases all");
+    }
+
+    {
+        SlotPagePool pool;
         ctx.check(pool.init(8u, 4096u, 64u, 2u, 256u).ok(), "CB SlotPagePool init TP=2 DCP=2");
         ctx.check(pool.max_slots() == 8u && pool.max_local_pages_per_slot() == 32u &&
                       pool.total_local_pages() == 256u && pool.active_slots() == 0u,

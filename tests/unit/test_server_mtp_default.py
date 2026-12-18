@@ -108,6 +108,16 @@ class ServerMtpDefaultTest(unittest.TestCase):
             self.assertNotIn("--no-mtp", default_argv)
             self.assertNotIn("--mtp-drafts", default_argv)
             self.assertNotIn("--mtp-kv-cache-dtype", default_argv)
+            for key, value in (("--prefix-cache", "1"), ("--prefix-cache-save-interval", "4096"),
+                               ("--prefix-cache-max-entries", "128")):
+                self.assertEqual(default_argv[default_argv.index(key) + 1], value)
+            explicit = server.parse_args(["--model-dir", str(model), "--prefix-cache", "0",
+                                          "--prefix-cache-save-interval", "32", "--prefix-cache-max-entries", "2"])
+            explicit.compute = "shelf-compute"
+            argv = server.build_compute_argv(explicit)
+            for key, value in (("--prefix-cache", "0"), ("--prefix-cache-save-interval", "32"),
+                               ("--prefix-cache-max-entries", "2")):
+                self.assertEqual(argv[argv.index(key) + 1], value)
             for dtype in ("auto", "bf16", "fp8", "rotg4:k4v4", "rotg4:k5v4"):
                 with self.subTest(kv=dtype):
                     opts = server.parse_args(["--model-dir", str(model), "--kv-cache-dtype", dtype])

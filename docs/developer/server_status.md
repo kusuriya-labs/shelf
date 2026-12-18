@@ -131,7 +131,7 @@ HTTP 400（`OpenAIProtocolError`、`code=invalid_request` または `unsupported
 
 ## Prefix cache
 
-prefix cache は compute runtime に実装されており、server はその protocol クライアントである。
+prefix cache は compute runtime に実装されており、server はその protocol クライアントである。 Mistral 5 の `serve` は[独自のページ管理](prefix_cache.md#mistral-5)を使い、`done.restored_tokens` と[ヒット数・処理量](../user/compute.md#mistral-5-のテキスト生成)を返す。以下は共通ランタイムの契約である。
 
 - server は常に `prefix_cache_checkpoint_position = 0` を送る
   （prefix の再利用位置は compute 側の radix lookup に一元化されている）

@@ -43,6 +43,7 @@ class _ServeSession:
             "512",
             "--max-concurrent-requests",
             "8",
+            *([] if "--prefix-cache" in extra_args else ["--prefix-cache", "0"]),
             *extra_args,
         ]
         self.proc = subprocess.Popen(
@@ -403,3 +404,77 @@ def test_mistral5_rotg4_and_mtp_fp8_e2e(tmp_path: Path) -> None:
         finally:
             stderr = cli.close()
         assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in stderr
+
+
+@pytest.mark.skipif(
+    os.environ.get("SHELF_RUN_MISTRAL5_GPU_TESTS") != "1",
+    reason="GPU スケジューラー経由で SHELF_RUN_MISTRAL5_GPU_TESTS=1 を指定する",
+)
+def test_mistral5_radix_prefix(tmp_path: Path) -> None:
+    binary = _find_shelf_compute_binary()
+    assert binary is not None
+    model = tmp_path / "mini_radix"
+    params = m5fix.generate_mini_checkpoint(
+        model, seed=42, include_mtp=True, head_dim=256, n_heads=16,
+        fp8_kv_cache=True, dsa_topk=64, expert_latent_dim=128, expert_hidden_dim=128,
+        num_experts=16, num_experts_per_tok=4,
+    )
+    vocab = int(params["vocab_size"])
+    prefix = [1] + [(7 * i + 11) % (vocab - 8) + 4 for i in range(63)]
+    branches = [prefix + [(19 * i + 3 * j) % (vocab - 8) + 4 for j in range(64)] for i in range(4)]
+
+    def request(i, ids):
+        return {"op": "generate", "id": str(i), "input_ids": ids, "max_new_tokens": 8,
+                "temperature": 0.0, "ignore_eos": True}
+
+    def logits(cli, ids, expected):
+        path = tmp_path / "logits.bin"
+        cli.send({"op": "forward_logits", "id": "logits", "input_ids": ids, "dump_path": str(path)})
+        event = cli.read_event()
+        assert event["event"] == "logits_done" and event["restored_tokens"] == expected, event
+        result = torch.frombuffer(bytearray(path.read_bytes()), dtype=torch.float32).double()
+        assert len(result) == vocab and torch.isfinite(result).all()
+        return result.log_softmax(dim=0)
+
+    for kv, draft, slots in (("rotg4:k4v4:s16", "fp8", 4), ("rotg4:k5v4:s16", "rotg4:k4v4:s16", 4),
+                             ("fp8", "fp8", 4), ("bf16", "bf16", 1)):
+        args = ["--max-concurrent-requests", str(slots), "--kv-cache-dtype", kv,
+                "--mtp-kv-cache-dtype", draft, "--max-batch-rows", "64", "--mtp-drafts", "2"]
+        refs = {}
+        for on in (0, 1):
+            cli = _ServeSession(binary, model, [*args, "--prefix-cache", str(on),
+                                               "--prefix-cache-save-interval", "64",
+                                               "--prefix-cache-max-entries", "3"])
+            try:
+                cli.send({"op": "ping"})
+                assert cli.read_event()["capabilities"]["prefix_cache"] == bool(on)
+                for depth in (0, 2):
+                    cli.send({"op": "reconfigure", "id": "mode", "mtp_drafts": depth})
+                    assert cli.read_event()["event"] == "reconfigured"
+                    assert cli.stats()["kv"]["used_pages"] == 0
+                    if on:
+                        _, first = cli.run_batch([request("prefix", prefix)])
+                        assert first["prefix"]["prefix_cache_hits"] == 0
+                    last = logits(cli, branches[0], 64 * on)
+                    batch = [request(i, ids) for i, ids in enumerate(branches)]
+                    tokens, done = cli.run_batch(batch)
+                    for event in done.values():
+                        assert event["prefix_cache_hit_tokens"] == 64 * on
+                        assert event["prefix_cache_miss_tokens"] == 128 - 64 * on
+                        assert event["prefix_cache_hits"] == on
+                    if not on:
+                        refs[depth] = last, tokens
+                    else:
+                        ref, cold = refs[depth]
+                        kld = (ref.exp() * (ref - last)).sum().item()
+                        assert abs(kld) < 1e-5, (kv, depth, kld)
+                        assert tokens == cold, (kv, depth, tokens, cold)
+                        stats = cli.stats()
+                        assert stats["prefix_cache_hits"] == 4 and stats["prefix_cache_evictions"] > 0
+                        assert stats["prefix_cache_entries"] == 3 and stats["kv"]["banker_safe"]
+                        assert stats["graph_fallbacks"] == 0
+                        _, extended = cli.run_batch([request("long", branches[-1] + [5, 6, 7])])
+                        assert extended["long"]["prefix_cache_hit_tokens"] == 128
+            finally:
+                stderr = cli.close()
+            assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in stderr

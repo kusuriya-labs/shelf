@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -18,6 +19,7 @@ struct SlotPoolStats {
     std::uint32_t page_tokens = kDcpPageSize;
     std::uint32_t total_pages = 0u;
     std::uint32_t used_pages = 0u;
+    std::uint32_t cached_pages = 0u;
     std::uint32_t free_pages = 0u;
     std::uint32_t active_slots = 0u;
     std::uint32_t max_slots = 1u;
@@ -25,7 +27,29 @@ struct SlotPoolStats {
     bool banker_safe = true;
 };
 
+struct RadixConfig {
+    std::uint32_t max_entries = 0;
+    std::uint32_t save_interval = 4096;
+    std::size_t host_bytes = 8ull << 30;
+};
+
+struct PrefixCheckpoint {
+    std::array<std::vector<std::int32_t>, kMaxTpRanks> pages;
+    std::vector<std::byte> state;
+    std::uint32_t position = 0;
+    std::int32_t next_token = -1;
+    std::size_t charge = 0;
+    std::uint64_t last_used = 0;
+};
+
+struct PageCopy {
+    std::uint32_t rank = 0;
+    std::int32_t src = -1;
+    std::int32_t dst = -1;
+};
+
 struct SlotState {
+    std::uint32_t restored_tokens = 0;
     bool active = false;
     std::uint32_t prompt_len = 0u;
     std::uint32_t seq_len = 0u;
@@ -49,6 +73,18 @@ public:
         std::uint32_t total_local_pages_per_rank);
 
     void reset_all();
+    void configure_prefix_cache(RadixConfig config);
+    void clear_prefix_cache();
+    const RadixConfig& prefix_config() const noexcept { return prefix_config_; }
+    std::size_t prefix_entries() const noexcept { return entries_.size(); }
+    std::size_t prefix_bytes() const noexcept { return prefix_bytes_; }
+    std::uint64_t prefix_evictions() const noexcept { return evictions_; }
+    const PrefixCheckpoint* attach_prefix(std::uint32_t slot, std::span<const std::int32_t> prompt);
+    bool reserve_prefix(std::span<const std::int32_t> tokens, std::size_t bytes,
+                        std::vector<std::byte>* reuse = nullptr);
+    void save_prefix(std::uint32_t slot, std::span<const std::int32_t> tokens,
+                     std::int32_t next_token, std::vector<std::byte> state);
+    Result<PageCopy> make_tail_writable(std::uint32_t slot);
 
     bool can_admit(std::uint32_t prompt_len, std::uint32_t max_new_tokens) const noexcept;
     Result<std::uint32_t> acquire_slot(std::uint32_t prompt_len, std::uint32_t max_new_tokens);
@@ -66,7 +102,7 @@ public:
     const SlotState& slot(std::uint32_t slot_id) const noexcept { return slots_[slot_id]; }
     SlotState& slot(std::uint32_t slot_id) noexcept { return slots_[slot_id]; }
 
-    bool uses_page_table() const noexcept { return max_slots_ > 1u && active_slots_ != 0u; }
+    bool uses_page_table() const noexcept { return (max_slots_ > 1u || prefix_config_.max_entries) && active_slots_ != 0u; }
     bool valid_decode_lane(std::uint32_t id, std::uint32_t remaining, std::uint32_t seen) const noexcept {
         if (id >= slots_.size() || (seen & (1u << id)) != 0u || remaining == 0u) return false;
         const auto& s = slots_[id];
@@ -95,6 +131,24 @@ private:
     std::uint32_t max_local_pages_per_slot_ = 0u;
     std::uint32_t active_slots_ = 0u;
 
+    struct RadixNode {
+        RadixNode* parent = nullptr;
+        std::vector<std::int32_t> edge;
+        std::vector<std::unique_ptr<RadixNode>> children;
+        std::unique_ptr<PrefixCheckpoint> checkpoint;
+    };
+    RadixNode* walk(std::span<const std::int32_t> tokens, bool insert);
+    void drop_page(std::uint32_t rank, std::int32_t page);
+    void evict_lru(std::vector<std::byte>* reuse = nullptr);
+    RadixConfig prefix_config_{};
+    RadixNode root_{};
+    std::vector<RadixNode*> entries_;
+    std::uint64_t clock_ = 0;
+    std::uint64_t evictions_ = 0;
+    std::size_t prefix_bytes_ = 0;
+    std::array<std::vector<std::uint32_t>, kMaxTpRanks> refs_{};
+    std::array<std::vector<std::uint8_t>, kMaxTpRanks> active_refs_{};
+    std::uint32_t active_pages_ = 0;
     std::vector<SlotState> slots_;
     std::array<std::vector<std::int32_t>, kMaxTpRanks> free_pages_{};
     std::array<std::uint32_t, kMaxTpRanks> used_local_pages_{};

@@ -359,7 +359,7 @@ Status allocate_state_pool(
     }
 
     const std::size_t local_slots = static_cast<std::size_t>(pool.total_local_pages) * dcp.page_size;
-    if (pool.max_slots > 1u && (cfg.num_attn_layers > 0u || (mtp_active && cfg.mtp.n_layers > 0u))) {
+    if (cfg.num_attn_layers > 0u || (mtp_active && cfg.mtp.n_layers > 0u)) {
         auto pt = alloc_typed<std::int32_t>(
             arena, static_cast<std::size_t>(pool.max_slots) * pool.max_local_pages_per_slot);
         if (!pt.ok()) return pt.status();
@@ -1171,7 +1171,7 @@ RankVramBreakdown estimate_rank_vram_breakdown(
         ws_est += static_cast<std::size_t>(max_batch_rows) * (6u * D * sizeof(bf16_t) + 16u);
         ws_est += static_cast<std::size_t>(conc) * kGdpSnapshotSlots * D * sizeof(bf16_t);
     }
-    if (conc > 1u && (config.num_attn_layers > 0u || mtp_active)) {
+    if (config.num_attn_layers > 0u || mtp_active) {
         ws_est += static_cast<std::size_t>(conc) * per_slot_pages * sizeof(std::int32_t);
     }
     if (has_index) {

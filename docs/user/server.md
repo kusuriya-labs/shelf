@@ -8,7 +8,9 @@
     --port 8123
 ```
 
-[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば `shelf-compute` 側の既定解決により自動で使う。`--kv-cache-dtype` と `--mtp-kv-cache-dtype` で主層と MTP 層の [KV 形式](compute.md#mistral-5-のテキスト生成) を個別に指定できる。主層が既定の `rotg4:k4v4:s16` の場合、MTP は `fp8` を使う。`/v1/meta` の `kv_cache_dtype` と `mtp_kv_cache_dtype` で実際の形式を確認できる。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` または `--mtp-drafts 0` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力、構造化出力、思考予算、外部の投機モデル、プレフィックスキャッシュには対応しない。
+[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば `shelf-compute` 側の既定解決により自動で使う。`--kv-cache-dtype` と `--mtp-kv-cache-dtype` で主層と MTP 層の [KV 形式](compute.md#mistral-5-のテキスト生成) を個別に指定できる。主層が既定の `rotg4:k4v4:s16` の場合、MTP は `fp8` を使う。`/v1/meta` の `kv_cache_dtype` と `mtp_kv_cache_dtype` で実際の形式を確認できる。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` または `--mtp-drafts 0` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力、構造化出力、思考予算、外部の投機モデルには対応しない。
+
+Mistral 5 の[プレフィックスキャッシュ](compute.md#mistral-5-のテキスト生成)はレプリカごとに既定で有効。会話履歴を含む入力を送ると、先頭から一致する部分の処理を省略する。`usage.prompt_tokens_details.cached_tokens` で再利用したトークン数を確認できる。`--prefix-cache 0` で無効になる。保存間隔は `--prefix-cache-save-interval`、保持件数は `--prefix-cache-max-entries` で指定する。方式は radix、削除順は LRU に固定される。
 
 Qwen3.8-Flash-Next EXL3-INT8 の単一 GPU 配信では `--moe-cpu` を指定できる。コールドエキスパートの個数と実行用 VRAM の設定は [shelf-compute](compute.md#qwen38-flash-next--hy4-flash-の-cpu-併用) を参照。
 
@@ -174,6 +176,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--working-set-reserve-gib WORKING_SET_RESERVE_GIB` | arena headroom kept free for the working set (0 = size it from the row bucket, default 0) |
 | `--rope-factor {auto,1,2,4}` | static YaRN rope factor forwarded to compute (default auto) |
 | `--prefix-cache {0,1}` | enable prefix cache (default 1) |
+| `--prefix-cache-max-entries PREFIX_CACHE_MAX_ENTRIES` | maximum Mistral 5 prefix checkpoints (default 128) |
 | `--prefix-cache-checkpoints auto\|N` | ホストに保存する prefix checkpoint 数: auto \| 1..65535（既定 auto） |
 | `--prefix-cache-strategy {radix,slot,off}` | prefix cache entry strategy (default radix) |
 | `--prefix-cache-policy {geometric,keep-all,tip-only}` | prefix checkpoint retention policy: geometric \| keep-all \| tip-only (default geometric) |

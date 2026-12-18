@@ -99,6 +99,8 @@ public:
         std::uint64_t base_sample_index);
 
     std::uint32_t max_concurrent_requests() const noexcept;
+    void configure_prefix_cache(RadixConfig config) { slot_pool_.configure_prefix_cache(config); }
+    void clear_prefix_cache() { slot_pool_.clear_prefix_cache(); }
     const SlotPagePool& slot_pool() const noexcept { return slot_pool_; }
     Result<std::uint32_t> acquire_slot(std::uint32_t prompt_len, std::uint32_t max_new_tokens);
     Status release_slot(std::uint32_t slot_id);
@@ -107,7 +109,8 @@ public:
         std::span<const std::int32_t> prompt,
         const runtime::SamplingConfig& sampling,
         std::uint64_t sample_index,
-        bool sync_mtp);
+        bool sync_mtp,
+        std::vector<float>* last_logits = nullptr);
     Result<std::vector<BatchDecodeLaneOutput>> batched_ar_decode_step(
         std::span<const BatchDecodeLaneInput> lanes);
     Result<std::vector<BatchDecodeLaneOutput>> batched_speculative_decode_round(
@@ -124,6 +127,9 @@ private:
     explicit Executor(std::unique_ptr<Residency> residency);
     Status validate_tokens(std::span<const std::int32_t> tokens) const;
     Status sync_page_tables();
+    Status transfer_prefix(std::uint32_t slot, bool mtp, std::size_t hidden_row,
+                           std::span<const std::int32_t> prompt, const PrefixCheckpoint* hit);
+    Status detach_mtp_tail(std::uint32_t slot);
     Status forward_chunk(
         std::span<const std::int32_t> chunk,
         bool all_logits = false,

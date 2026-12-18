@@ -470,7 +470,7 @@ std::uint32_t Executor::max_concurrent_requests() const noexcept {
 }
 
 Status Executor::sync_page_tables() {
-    if (residency_ == nullptr || residency_->max_concurrent_requests <= 1u) return Status::make_ok();
+    if (residency_ == nullptr || !slot_pool_.uses_page_table()) return Status::make_ok();
     bool any_dirty = false;
     for (std::uint32_t r = 0u; r < slot_pool_.dcp_world(); ++r) {
         if (slot_pool_.page_table_dirty(r)) any_dirty = true;
@@ -534,6 +534,13 @@ Status Executor::shutdown() noexcept {
         const Status gst = graph_cache_->invalidate_and_destroy();
         if (!gst.ok() && first_err.ok()) first_err = gst;
         graph_cache_.reset();
+    }
+    slot_pool_.clear_prefix_cache();
+    for (std::uint32_t id = 0; id < slot_pool_.max_slots(); ++id) {
+        if (slot_pool_.active_slots()) {
+            const auto st = slot_pool_.release_slot(id);
+            if (!st.ok() && first_err.ok()) first_err = st;
+        }
     }
     team_.reset();
     if (residency_ != nullptr) {
@@ -1853,13 +1860,14 @@ Status Executor::forward_chunk(
     const bool dcp_packed_topk =
         use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, base_pos + rows - 1u);
 
-    if (residency_->max_concurrent_requests > 1u) {
+    if (slot_pool_.uses_page_table()) {
         Status sync_st = sync_page_tables();
         if (!sync_st.ok()) return sync_st;
     }
 
     const bool can_graph =
         compute_logits &&
+        (!slot_pool_.prefix_config().max_entries || slot_pool_.uses_page_table()) &&
         residency_->max_concurrent_requests == 1u &&
         slot_id == 0u &&
         residency_->graph_enabled &&
@@ -2783,7 +2791,7 @@ Status Executor::forward_mtp_chunk(
         tokens.size() > rr0.state.max_seq_len - base_mtp_pos) {
         return Status::invalid_argument("mistral5: invalid MTP chunk size", __FILE__, __LINE__);
     }
-    if (residency_->max_concurrent_requests > 1u) {
+    if (slot_pool_.uses_page_table()) {
         Status sync_st = sync_page_tables();
         if (!sync_st.ok()) return sync_st;
     }
@@ -3784,6 +3792,118 @@ Result<std::int32_t> Executor::forward_last_argmax(std::span<const std::int32_t>
     return global_id;
 }
 
+namespace {
+
+template<class Visit>
+void visit_prefix_state(RankResidency& rr, std::uint32_t slot, std::uint32_t dim,
+                        bool mtp, std::size_t hidden_row, Visit visit) {
+    auto& s = rr.state;
+    auto layers = [&](const auto& ptrs, std::size_t stride) {
+        for (auto* data : ptrs) visit(data + slot * stride, stride * sizeof(*data));
+    };
+    layers(s.gdp_ssm_states, s.gdp_ssm_slot_stride);
+    layers(s.gdp_q_conv_states, s.gdp_q_conv_slot_stride);
+    layers(s.gdp_k_conv_states, s.gdp_k_conv_slot_stride);
+    layers(s.gdp_v_conv_states, s.gdp_v_conv_slot_stride);
+    const auto heads = static_cast<std::size_t>(rr.tp.local_attn_kv_heads);
+    const auto main_sink = heads * 256 * s.kv_format.rotg4.sink_tokens;
+    layers(s.mqa_k_sink, main_sink);
+    layers(s.mqa_v_sink, main_sink);
+    if (mtp) {
+        const auto draft_sink = heads * 256 * s.mtp_kv_format.rotg4.sink_tokens;
+        layers(s.mtp_mqa_k_sink, draft_sink);
+        layers(s.mtp_mqa_v_sink, draft_sink);
+        visit(rr.ws.final_hidden + hidden_row * dim, dim * sizeof(bf16_t));
+    }
+}
+
+}
+
+Status Executor::transfer_prefix(std::uint32_t slot, bool mtp, std::size_t hidden_row,
+                                 std::span<const std::int32_t> prompt, const PrefixCheckpoint* hit) {
+    std::array<std::size_t, kMaxTpRanks + 1> offsets{};
+    const auto dim = config().dim;
+    const auto position = slot_pool_.slot(slot).seq_len;
+    for (auto& rr : residency_->ranks) {
+        auto& end = offsets[rr.tp_rank + 1];
+        end = offsets[rr.tp_rank];
+        visit_prefix_state(rr, slot, dim, mtp, hidden_row, [&](void*, std::size_t bytes) { end += bytes; });
+    }
+    const auto size = offsets[residency_->tp_size];
+    std::vector<std::byte> snapshot;
+    if (hit) {
+        if (hit->state.size() != size)
+            return Status::invalid_state("mistral5: prefix state layout mismatch", __FILE__, __LINE__);
+    } else {
+        if (!slot_pool_.reserve_prefix(prompt.first(position), size, &snapshot)) return Status::make_ok();
+        try {
+            snapshot.resize(size);
+        } catch (const std::bad_alloc&) {
+            return Status::make_ok();
+        }
+    }
+    const auto status = team_->run([&](std::uint32_t rank) {
+        auto& rr = residency_->ranks[rank];
+        auto offset = offsets[rank];
+        auto err = hipSuccess;
+        visit_prefix_state(rr, slot, dim, mtp, hidden_row, [&](void* data, std::size_t bytes) {
+            if (err != hipSuccess) return;
+            err = hit ? hipMemcpyAsync(data, hit->state.data() + offset, bytes, hipMemcpyHostToDevice, rr.stream)
+                      : hipMemcpyAsync(snapshot.data() + offset, data, bytes, hipMemcpyDeviceToHost, rr.stream);
+            offset += bytes;
+        });
+        const auto sync = hipStreamSynchronize(rr.stream);
+        return hip_check(err == hipSuccess ? sync : err, "mistral5: prefix transfer", __FILE__, __LINE__);
+    });
+    if (!status.ok()) return status;
+    if (!hit) {
+        const auto next = position < prompt.size() ? prompt[position] : -1;
+        slot_pool_.save_prefix(slot, prompt.first(position), next, std::move(snapshot));
+    }
+    return Status::make_ok();
+}
+
+Status Executor::detach_mtp_tail(std::uint32_t slot) {
+    auto result = slot_pool_.make_tail_writable(slot);
+    if (!result.ok()) return result.status();
+    const auto page = result.value();
+    if (page.src < 0) return Status::make_ok();
+    return team_->run([&](std::uint32_t rank) {
+        auto& rr = residency_->ranks[rank];
+        if (rr.dcp.enabled && rr.dcp.dcp_rank != page.rank) return Status::make_ok();
+        auto& s = rr.state;
+        const auto heads = rr.tp.local_attn_kv_heads;
+        const auto& cfg = config();
+        const auto& mdsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
+        auto err = hipSuccess;
+        auto copy = [&](const auto& ptrs, std::size_t width) {
+            const auto stride = width * rr.dcp.page_size;
+            for (auto* data : ptrs) {
+                if (err != hipSuccess) return;
+                err = hipMemcpyAsync(data + page.dst * stride, data + page.src * stride,
+                                     stride * sizeof(*data), hipMemcpyDeviceToDevice, rr.stream);
+            }
+        };
+        copy(s.mqa_k_rotg4, heads * kernel::rotg4_k_slot_bytes(s.kv_format.rotg4));
+        copy(s.mqa_v_rotg4, heads * kernel::rotg4_v_slot_bytes(s.kv_format.rotg4));
+        copy(s.mqa_kv_fp8, heads * kFp8KvRowBytes);
+        copy(s.mqa_k_bf16, heads * cfg.head_dim);
+        copy(s.mqa_v_bf16, heads * cfg.head_dim);
+        copy(s.dsa_k_fp8, cfg.dsa.head_dim);
+        copy(s.dsa_k_fp8_scales, 1);
+        copy(s.dsa_k_bf16, cfg.dsa.head_dim);
+        copy(s.mtp_mqa_k_rotg4, heads * kernel::rotg4_k_slot_bytes(s.mtp_kv_format.rotg4));
+        copy(s.mtp_mqa_v_rotg4, heads * kernel::rotg4_v_slot_bytes(s.mtp_kv_format.rotg4));
+        copy(s.mtp_mqa_kv_fp8, heads * kFp8KvRowBytes);
+        copy(s.mtp_mqa_k_bf16, heads * cfg.head_dim);
+        copy(s.mtp_mqa_v_bf16, heads * cfg.head_dim);
+        copy(s.mtp_dsa_k_fp8, mdsa.head_dim);
+        copy(s.mtp_dsa_k_fp8_scales, 1);
+        copy(s.mtp_dsa_k_bf16, mdsa.head_dim);
+        return hip_check(err, "mistral5: prefix tail copy", __FILE__, __LINE__);
+    });
+}
+
 Result<std::uint32_t> Executor::acquire_slot(std::uint32_t prompt_len, std::uint32_t max_new_tokens) {
     if (shut_down_ || residency_ == nullptr) {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
@@ -3791,6 +3911,7 @@ Result<std::uint32_t> Executor::acquire_slot(std::uint32_t prompt_len, std::uint
     auto slot_res = slot_pool_.acquire_slot(prompt_len, max_new_tokens);
     if (!slot_res.ok()) return slot_res.status();
     const std::uint32_t slot_id = slot_res.value();
+    if (slot_pool_.prefix_config().max_entries) return slot_id;
     Status st = residency_->reset_slot_state(slot_id);
     if (!st.ok()) {
         (void)slot_pool_.release_slot(slot_id);
@@ -3818,7 +3939,8 @@ Result<std::int32_t> Executor::prefill_slot(
     std::span<const std::int32_t> prompt,
     const runtime::SamplingConfig& sampling,
     std::uint64_t sample_index,
-    bool sync_mtp) {
+    bool sync_mtp,
+    std::vector<float>* last_logits) {
     if (shut_down_ || residency_ == nullptr) {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
     }
@@ -3838,20 +3960,50 @@ Result<std::int32_t> Executor::prefill_slot(
     if (slot.seq_len != 0u || prompt.size() != slot.prompt_len || prompt.size() > max_seq) {
         return Status::invalid_argument("mistral5: invalid slot prefill length", __FILE__, __LINE__);
     }
-    Status st = slot_pool_.ensure_pages(slot_id, static_cast<std::uint32_t>(prompt.size()));
+    const bool do_mtp = sync_mtp && mtp_enabled();
+    const auto& cache = slot_pool_.prefix_config();
+    Status st = Status::make_ok();
+    if (const auto* hit = slot_pool_.attach_prefix(slot_id, prompt)) {
+        const bool reseed = do_mtp && hit->next_token != prompt[slot.seq_len];
+        st = transfer_prefix(slot_id, do_mtp, 0, prompt, hit);
+        if (!st.ok()) return st;
+        if (do_mtp) slot.mtp_seq_len = slot.seq_len;
+        if (reseed) {
+            st = detach_mtp_tail(slot_id);
+            if (!st.ok()) return st;
+            --slot.mtp_seq_len;
+            st = forward_mtp_chunk(prompt.subspan(slot.seq_len, 1), false, false, true, slot_id);
+            if (!st.ok()) return st;
+            ++slot.mtp_seq_len;
+        }
+    } else if (cache.max_entries) {
+        st = residency_->reset_slot_state(slot_id);
+        if (!st.ok()) return st;
+    }
+    st = slot_pool_.ensure_pages(slot_id, static_cast<std::uint32_t>(prompt.size()));
     if (!st.ok()) return st;
     st = sync_page_tables();
     if (!st.ok()) return st;
 
-    const bool do_mtp = sync_mtp && mtp_enabled();
-    const bool is_greedy = (sampling.temperature <= 0.0f);
+    const bool is_greedy = !last_logits && sampling.temperature <= 0.0f;
     const std::uint32_t max_rows = residency_->ranks[0].ws.max_batch_rows;
     const std::uint32_t D = residency_->config.dim;
 
-    std::size_t off = 0u;
+    const auto page = slot_pool_.page_size();
+    const auto tail = prompt.size() / page * page;
+    std::size_t off = slot.seq_len;
     while (off < prompt.size()) {
-        const std::size_t n = std::min<std::size_t>(max_rows, prompt.size() - off);
-        const bool is_last = (off + n == prompt.size());
+        auto end = std::min<std::size_t>(off + max_rows, prompt.size());
+        bool save = false;
+        if (cache.max_entries && off < tail) {
+            auto boundary = tail;
+            if (cache.save_interval)
+                boundary = std::min(tail, (off / cache.save_interval + 1) * cache.save_interval);
+            end = std::min(end, boundary);
+            save = end == boundary;
+        }
+        const auto n = end - off;
+        const bool is_last = end == prompt.size();
         st = forward_chunk(
             prompt.subspan(off, n),
             false,
@@ -3888,6 +4040,14 @@ Result<std::int32_t> Executor::prefill_slot(
                 if (!st.ok()) return st;
             }
         }
+        if (save) {
+            st = transfer_prefix(slot_id, do_mtp, n - 1, prompt, nullptr);
+            if (!st.ok()) return st;
+            if (do_mtp && is_last && slot.max_new_tokens > 1) {
+                st = detach_mtp_tail(slot_id);
+                if (!st.ok()) return st;
+            }
+        }
         off += n;
     }
 
@@ -3910,7 +4070,7 @@ Result<std::int32_t> Executor::prefill_slot(
             return Status::make_ok();
         });
         if (!st.ok()) return st;
-    } else if (gpu_gumbel_row_eligible(sampling)) {
+    } else if (!last_logits && gpu_gumbel_row_eligible(sampling)) {
         const std::array<runtime::SamplingConfig, 1u> sc{sampling};
         const std::array<std::uint64_t, 1u> si{sample_index};
         std::array<std::int32_t, 1u> out_t{0};
@@ -3929,6 +4089,10 @@ Result<std::int32_t> Executor::prefill_slot(
             return hip_check(hipStreamSynchronize(rr.stream), "mistral5: slot prefill logits sync", __FILE__, __LINE__);
         });
         if (!st.ok()) return st;
+        if (last_logits) {
+            *last_logits = std::move(full_logits);
+            return 0;
+        }
         st = runtime::sample_gumbel_coupled_host(
             full_logits.data(), residency_->config.vocab_size, sampling, sample_index, first_tok);
         if (!st.ok()) return st;

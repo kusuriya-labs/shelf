@@ -66,6 +66,9 @@ void print_usage(FILE* f) {
         "  --mtp-drafts N           Max MTP draft depth 0..3 (-1=auto via SHELF_MISTRAL5_MTP_DRAFTS)\n"
         "  --dyn-k MODE             auto|on|off Unified Host Dyn-K (default: auto)\n"
         "  --max-concurrent-requests N  Concurrent continuous-batching slots 1..16 (default: 1)\n"
+        "  --prefix-cache 0|1       Share complete prefix pages in serve mode (default: 1)\n"
+        "  --prefix-cache-save-interval N  Checkpoint interval, multiple of 16 (default: 4096, 0: input tail only)\n"
+        "  --prefix-cache-max-entries N  Maximum host checkpoints (default: 128)\n"
         "  --arena-gib G            Fixed VRAM arena per rank in GiB (0=auto)\n"
         "  --input-ids-file PATH    Prompt token IDs file (single request)\n"
         "  --new-tokens N           Number of tokens to generate (default: 32)\n"
@@ -129,6 +132,7 @@ struct ActiveRequest {
     std::vector<std::int32_t> generated;
     std::int32_t cur_tok = -1;
     std::uint64_t sample_idx = 0u;
+    std::uint32_t restored = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     MtpStats mtp_stats{};
@@ -157,6 +161,10 @@ Json make_done_event(const ActiveRequest& ar, const std::string& finish_reason) 
         {"id", ar.req.req_id},
         {"finish_reason", finish_reason},
         {"prompt_tokens", ar.req.prompt.size()},
+        {"restored_tokens", ar.restored},
+        {"prefix_cache_hit_tokens", ar.restored},
+        {"prefix_cache_miss_tokens", ar.req.prompt.size() - ar.restored},
+        {"prefix_cache_hits", ar.restored ? 1 : 0},
         {"generated_tokens", ar.generated.size()},
         {"generated_ids", ar.generated},
         {"prefill_ms", ar.prefill_ms},
@@ -173,6 +181,10 @@ Json make_cancelled_pending_event(const PendingRequest& req) {
         {"id", req.req_id},
         {"finish_reason", "cancelled"},
         {"prompt_tokens", req.prompt.size()},
+        {"restored_tokens", 0},
+        {"prefix_cache_hit_tokens", 0},
+        {"prefix_cache_miss_tokens", 0},
+        {"prefix_cache_hits", 0},
         {"generated_tokens", 0u},
         {"generated_ids", Json::array()},
         {"prefill_ms", 0.0},
@@ -193,7 +205,9 @@ struct Mistral5ServeMeta {
 int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
     const std::uint32_t max_seq_len = meta.max_seq_len;
     const std::uint32_t max_conc = exec.max_concurrent_requests();
-    const bool use_multi_slot = (max_conc > 1u);
+    const auto& cache = exec.slot_pool().prefix_config();
+    const bool use_multi_slot = max_conc > 1u || cache.max_entries;
+    std::uint64_t hit_tokens = 0, miss_tokens = 0, hits = 0;
     const auto& state = exec.residency().ranks.front().state;
     const auto kv_dtype = format_kv_cache_dtype(state.kv_format);
     const auto mtp_kv_dtype = exec.residency().mtp_loaded
@@ -215,7 +229,12 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         const bool mtp_on = exec.mtp_enabled();
         const std::uint32_t mtp_d = mtp_on ? exec.max_mtp_drafts() : 0u;
         return {
-            {"prefix_cache", false},
+            {"prefix_cache", cache.max_entries != 0},
+            {"prefix_cache_checkpoints", cache.max_entries},
+            {"prefix_cache_checkpoints_auto", false},
+            {"prefix_cache_policy", "lru"},
+            {"prefix_cache_host_bytes", cache.max_entries ? cache.host_bytes : 0},
+            {"prefix_cache_save_interval", cache.save_interval},
             {"min_p", true},
             {"batch_frames", true},
             {"max_seq_len", max_seq_len},
@@ -286,12 +305,19 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         const std::uint32_t free_tokens = use_multi_slot ? (ps.free_pages * ps.page_tokens) : (active.empty() ? max_seq_len : 0u);
         reply_json({
             {"event", "stats"},
+            {"prefix_cache_hit_tokens", hit_tokens},
+            {"prefix_cache_miss_tokens", miss_tokens},
+            {"prefix_cache_hits", hits},
+            {"prefix_cache_entries", exec.slot_pool().prefix_entries()},
+            {"prefix_cache_bytes", exec.slot_pool().prefix_bytes()},
+            {"prefix_cache_evictions", exec.slot_pool().prefix_evictions()},
             {"max_concurrent_requests", max_conc},
             {"slot_tokens", max_seq_len},
             {"kv", {
                 {"page_tokens", page_tokens},
                 {"total_pages", total_pages},
                 {"used_pages", used_pages},
+                {"cached_pages", ps.cached_pages},
                 {"free_pages", free_pages},
                 {"capacity_tokens", cap_tokens},
                 {"free_tokens", free_tokens},
@@ -422,6 +448,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                     reply_request({{"event", "error"}, {"id", req_id}, {"message", rst.message()}});
                     continue;
                 }
+                hit_tokens = miss_tokens = hits = 0;
                 exec.configure_mtp(patch.mtp_drafts, patch.dyn_k_mode);
                 exec.reset_mtp_stats();
                 reply_request({
@@ -452,15 +479,24 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                         reply_request({{"event", "error"}, {"id", req_id}, {"message", "invalid prompt length"}});
                         continue;
                     }
-                    Status rst = exec.reset();
-                    if (!rst.ok()) {
-                        reply_request({{"event", "error"}, {"id", req_id}, {"message", rst.message()}});
-                        continue;
-                    }
+                    std::uint32_t restored = 0;
                     const auto t0 = std::chrono::steady_clock::now();
-                    auto lr = all_positions
-                        ? exec.forward_all_logits(prompt)
-                        : exec.forward_last_logits(prompt);
+                    auto lr = [&]() -> Result<std::vector<float>> {
+                        if (!cache.max_entries || all_positions || prompt.size() == max_seq_len) {
+                            const auto rst = exec.reset();
+                            if (!rst.ok()) return rst;
+                            return all_positions ? exec.forward_all_logits(prompt) : exec.forward_last_logits(prompt);
+                        }
+                        auto slot = exec.acquire_slot(static_cast<std::uint32_t>(prompt.size()), 1);
+                        if (!slot.ok()) return slot.status();
+                        std::vector<float> logits;
+                        auto result = exec.prefill_slot(slot.value(), prompt, {}, 0, exec.mtp_enabled(), &logits);
+                        restored = exec.slot_pool().slot(slot.value()).restored_tokens;
+                        const auto released = exec.release_slot(slot.value());
+                        if (!result.ok()) return result.status();
+                        if (!released.ok()) return released;
+                        return logits;
+                    }();
                     const auto t1 = std::chrono::steady_clock::now();
                     if (!lr.ok()) {
                         reply_request({{"event", "error"}, {"id", req_id}, {"message", lr.status().message()}});
@@ -487,6 +523,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                         std::chrono::duration<double, std::milli>(t1 - t0).count();
                     reply_request({
                         {"event", "logits_done"},
+                        {"restored_tokens", restored},
                         {"id", req_id},
                         {"rows", rows_out},
                         {"vocab_size", vocab},
@@ -597,6 +634,10 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 ar.cur_tok = first_r.value();
             }
 
+            if (use_multi_slot) ar.restored = exec.slot_pool().slot(ar.slot_id).restored_tokens;
+            hit_tokens += ar.restored;
+            miss_tokens += ar.req.prompt.size() - ar.restored;
+            hits += ar.restored != 0;
             ++ar.sample_idx;
             ar.generated.push_back(ar.cur_tok);
             reply_json(make_token_event(ar.req, ar.cur_tok));
@@ -746,6 +787,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         reply_json({{"event", "shutdown"}});
     }
     restore_io();
+    exec.clear_prefix_cache();
     const SlotPoolStats final_stats = exec.slot_pool().stats();
     std::fprintf(
         stderr, "SERVE_POOL_USAGE kv=%u seq=%u gdn=%u\n",
@@ -757,6 +799,8 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
 
 int compute(int argc, char** argv) {
     bool serve_mode = false;
+    RadixConfig cache{128};
+    std::uint32_t enable_cache = 1;
     bool resolve_parallel = false;
     std::uint32_t requested_tp = 0u;
     std::string model_dir;
@@ -869,6 +913,16 @@ int compute(int argc, char** argv) {
                 if (!parse_u32(v, max_seq_len) || max_seq_len == 0u) return 2;
                 max_seq_len_auto = false;
             }
+        } else if (arg == "--prefix-cache") {
+            const char* v = need("--prefix-cache");
+            if (!v || !parse_u32(v, enable_cache) || enable_cache > 1) return 2;
+        } else if (arg == "--prefix-cache-save-interval") {
+            const char* v = need("--prefix-cache-save-interval");
+            if (!v || !parse_u32(v, cache.save_interval) || cache.save_interval > 65536 ||
+                cache.save_interval % kDcpPageSize) return 2;
+        } else if (arg == "--prefix-cache-max-entries") {
+            const char* v = need("--prefix-cache-max-entries");
+            if (!v || !parse_u32(v, cache.max_entries) || !cache.max_entries || cache.max_entries > 65535) return 2;
         } else if (arg == "--max-batch-rows") {
             const char* v = need("--max-batch-rows");
             if (v == nullptr || !parse_u32(v, max_batch_rows) || max_batch_rows == 0u) return 2;
@@ -913,6 +967,15 @@ int compute(int argc, char** argv) {
         }
     }
 
+    if (serve_mode && enable_cache) {
+        if (const char* env = std::getenv("SHELF_MISTRAL5_PREFIX_CACHE_MIB")) {
+            std::uint32_t mib = 0;
+            if (!parse_u32(env, mib) || !mib) return 2;
+            cache.host_bytes = static_cast<std::size_t>(mib) << 20;
+        }
+    } else {
+        cache.max_entries = 0;
+    }
     if (mtp_drafts_explicit && mtp_drafts == 0 && mtp_mode == shelf::models::MtpMode::ForceOn) {
         std::fprintf(stderr, "mistral5: --mtp and --mtp-drafts 0 are mutually exclusive\n");
         return 2;
@@ -1062,6 +1125,7 @@ int compute(int argc, char** argv) {
         return finish(1);
     }
     if (serve_mode) {
+        exec->configure_prefix_cache(cache);
         Mistral5ServeMeta serve_meta{};
         serve_meta.max_seq_len = max_seq_len;
         serve_meta.max_seq_len_auto = max_seq_len_auto;

@@ -30,6 +30,10 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 `--max-seq-len` はリクエストごとの上限で、複数のリクエストは空き VRAM に合わせて確保したページを共有する。`stats` の `kv.capacity_tokens` で合計容量を確認できる。Mistral 5 で `--arena-gib` を正の値に固定した場合はページを自動削減せず、全スロット分の見積もりが指定容量を超えると起動前にエラーを返す。モデルの学習範囲を超える設定での出力品質は保証されない。`pong.capabilities` の `kv_cache_dtype` と `mtp_kv_cache_dtype` は確保済みの形式を返す。MTP 未ロード時は `disabled` と表示する。形式の変更には再起動が必要で、`reconfigure` では下書き数と動的制御のみ変更できる。
 
+`mistral5 serve` は同じプロセスに続けて送った入力の先頭が一致すると、16 トークン単位で保存した状態を再利用する。既定は `--prefix-cache 1`。無効にするには `--prefix-cache 0` を指定する。`--prefix-cache-save-interval` は 0〜65536 の 16 の倍数（既定 4096）で、0 では入力末尾のページ境界だけに保存する。`--prefix-cache-max-entries` は 1〜65535（既定 128）。ホストメモリの上限は [環境変数](env_vars.md#mistral-5)で変更できる。
+
+`done` は要求ごとに、`stats` は生成要求の累計で、再利用したトークン数 `prefix_cache_hit_tokens`、新たに処理した数 `prefix_cache_miss_tokens`、ヒットした要求数 `prefix_cache_hits` を返す。`stats` の `prefix_cache_entries`、`prefix_cache_bytes`、`prefix_cache_evictions` は保持件数、ホスト側の計上量、退避した件数を示す。`kv.used_pages` には待機中のキャッシュも含み、そのうち実行中の要求が参照していないページ数を `kv.cached_pages` で確認できる。`reconfigure` は状態と累計を消去する。単発実行では再利用しない。
+
 [EXL3-INT8 変換済みの重み](quantize.md)も同じコマンドで読み込める。`--dcp auto` は 2 台または 4 台で KV と DSA 索引のページを分配する。`--dcp off` で各 GPU に全ページを置く。複数 GPU での HIP Graph は起動時に P2P の疎通を確認できた場合に使う。ホスト経由に切り替わると、標準入出力の `stats` で `p2p_enabled` が `false` になる。HIP Graph を無効にする場合は `SHELF_MISTRAL5_GRAPH=off` を指定する。
 
 `--max-batch-rows N` で入力を一度に処理する行数の上限を指定する。既定は 1024。作業領域を節約するには、同時要求数以上の範囲で小さくする。上限とトークンごとの選択エキスパート数の積は 65,535 以下にする。`--mk auto|on|off` はデコード中の演算の融合を制御する。`auto` は既定で有効で、対応する形状だけに適用する。入力処理の WMMA や長文の注意計算は独立して選ぶ。[環境変数](env_vars.md#mistral-5) で個別に切り替えられる。

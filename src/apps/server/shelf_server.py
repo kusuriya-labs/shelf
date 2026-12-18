@@ -365,6 +365,9 @@ def build_compute_argv(opts) -> list[str]:
             "--max-seq-len", max_seq_arg,
             "--kv-cache-dtype", opts.kv_cache_dtype,
             "--max-concurrent-requests", str(max_conc),
+            "--prefix-cache", str(getattr(opts, "prefix_cache", 1)),
+            "--prefix-cache-save-interval", str(getattr(opts, "prefix_cache_save_interval", 4096)),
+            "--prefix-cache-max-entries", str(getattr(opts, "prefix_cache_max_entries", 128)),
         ]
         if getattr(opts, "mtp", None) is True:
             argv.append("--mtp")
@@ -1281,6 +1284,8 @@ def parse_args(argv=None):
                         help="static YaRN rope factor forwarded to compute (default auto)")
     parser.add_argument("--prefix-cache", type=int, default=1, choices=(0, 1),
                         help="enable prefix cache (default 1)")
+    parser.add_argument("--prefix-cache-max-entries", type=int, default=128,
+                        help="maximum Mistral 5 prefix checkpoints (default 128)")
     parser.add_argument("--prefix-cache-checkpoints", type=prefix_cache_checkpoints_value,
                         default="auto", metavar="auto|N",
                         help="ホストに保存する prefix checkpoint 数: auto | 1..65535（既定 %(default)s）")
@@ -1514,6 +1519,8 @@ def parse_args(argv=None):
         parser.error("--dflash2-tree-budget requires --dflash2-model-dir")
     if opts.prefix_cache_checkpoints != "auto" and not 1 <= opts.prefix_cache_checkpoints <= 65535:
         parser.error("--prefix-cache-checkpoints must be auto or between 1 and 65535")
+    if not 1 <= opts.prefix_cache_max_entries <= 65535:
+        parser.error("--prefix-cache-max-entries must be between 1 and 65535")
     if not 0 <= opts.prefix_cache_save_interval <= 65536:
         parser.error("--prefix-cache-save-interval must be between 0 and 65536")
     if opts.kv_tier_dir is not None and not opts.kv_tier_dir.strip():
@@ -1766,8 +1773,12 @@ async def _serve(opts) -> int:
             raise SystemExit("Mistral 5 は TP と auto / fp8 / bf16 / rotg4 KV によるテキスト生成に対応します")
         if opts.max_concurrent_requests > 16:
             raise SystemExit("Mistral 5 の同時リクエスト数は 16 以下にしてください")
-        opts.prefix_cache = 0
-        opts.prefix_cache_strategy = "off"
+        if opts.prefix_cache_save_interval % 16:
+            raise SystemExit("Mistral 5 の保存間隔は 16 の倍数にしてください")
+        if opts.prefix_cache and opts.prefix_cache_strategy != "radix":
+            raise SystemExit("Mistral 5 のプレフィックスキャッシュには radix を指定してください")
+        if not opts.prefix_cache:
+            opts.prefix_cache_strategy = "off"
         if opts.mtp_drafts is not None and opts.mtp_drafts > 3:
             raise SystemExit("Mistral 5 の下書き数は 0〜3 で指定してください")
     if opts.backbone_tp and (is_hy4 or non_reasoning):
