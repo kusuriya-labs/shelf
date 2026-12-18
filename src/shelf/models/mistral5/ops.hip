@@ -687,8 +687,22 @@ hipError_t launch_linear_matrix(
     bool output_f32,
     std::uint32_t rows,
     RankWorkspace& ws,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool batched_target) {
     if (rows == 0u || mat.rows == 0u || mat.cols == 0u) return hipSuccess;
+    if (batched_target && rows > kernel::kBf16GemmExactRowsKernelMax &&
+        mat.format == MatrixStorageFormat::Bf16) {
+        constexpr auto cap = kernel::kBf16GemmExactRowsKernelMax;
+        const std::size_t stride = mat.rows * (output_f32 ? sizeof(float) : sizeof(bf16_t));
+        for (std::uint32_t start = 0u; start < rows; start += cap) {
+            const auto err = launch_bf16_linear(
+                static_cast<const bf16_t*>(mat.data), input + static_cast<std::size_t>(start) * mat.cols,
+                static_cast<std::uint8_t*>(output) + start * stride, output_f32,
+                std::min(rows - start, cap), mat.rows, mat.cols, stream);
+            if (err != hipSuccess) return err;
+        }
+        return hipSuccess;
+    }
     if (mat.format == MatrixStorageFormat::Bf16) {
         return launch_bf16_linear(
             static_cast<const bf16_t*>(mat.data), input, output, output_f32,
@@ -701,7 +715,7 @@ hipError_t launch_linear_matrix(
             mat.int8_scales,
             output, mat.rows,
             output_f32 ? kernel::Int8W32GemmOutputDType::F32 : kernel::Int8W32GemmOutputDType::BF16,
-            rows, mat.rows, mat.cols, stream, rows > 16u);
+            rows, mat.rows, mat.cols, stream, !batched_target && rows > 16u);
     }
     if (mat.format == MatrixStorageFormat::Mxfp8G32) {
         if (mat.mxfp8_codes == nullptr || mat.mxfp8_scales == nullptr) {

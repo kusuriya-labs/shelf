@@ -10,6 +10,8 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を行った�
 
 Qwen4-35B-A3B の単一 GPU で使う GPU-MCU の選択は [環境変数の設定](../user/env_vars.md) に従う。既定の `SHELF_MCU=auto` はヘッドレスと確認できる `gfx1201` が対象で、常駐容量の検査を通った場合に使う。`--mtp-drafts` 未指定かつ `SHELF_MCU_MTP=2` 有効時、単一要求（`c=1`）の自律ループは既定で `K=4`（`M==5` 高速 Verify）+ `Dyn-K`（`th1=1.0` / `th3=3.0`）を選び、同時実行（`c >= 2`）は自動的に固定 `K=2`（`Dyn-K` バイパス）で動作する。`--mtp-drafts N` の明示指定または `SHELF_MCU_MTP_DYN_K=0`（別名 `SHELF_MTP_DYN_K=0`）で固定幅へ戻せる。
 
+Mistral 5 は [連続バッチ処理](architecture.md#mistral-5-の実行境界) で各要求の状態を独立して管理する。内蔵 MTP は単独のデコードで最大 3 個まで動的に選び、複数要求の同時デコードでは最大 2 個に固定する。`--dyn-k off` では起動時の上限に従う。生成可能な長さと作業領域の上限は常に適用する。
+
 ## 1. モデル系統 × GPU 数 × 並列構成ごとの既定値一覧
 
 | モデル系統 | GPU 数 / 構成 | `default_mtp_drafts (K)` | `auto_verify_budget (B)` | `k1_min / ar_min`（既定） | DFlash2 / DFly2 `B` 上限・`K` 上限 | `SHELF_TP_HIP_GRAPH_VERIFY` / Graph 既定 | Megakernel 既定 | 最終チューニング SHA・日付 | 今後の見直し候補 |

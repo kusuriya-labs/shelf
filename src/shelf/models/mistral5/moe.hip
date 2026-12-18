@@ -234,6 +234,10 @@ __global__ void __launch_bounds__(256) mistral5_moe_build_groups_fast_kernel(
     if (tid == 0u) {
         for (std::uint32_t idx = 0u; idx < total; ++idx) {
             const std::uint32_t e = static_cast<std::uint32_t>(topk_ids[idx]);
+            if (e >= num_experts) {
+                token_slot_row[idx] = -1;
+                continue;
+            }
             const std::uint32_t pos = s_fill[e]++;
             const std::uint32_t g = s_gbase[e] + (pos >> 4u);
             const std::uint32_t gr = (g << 4u) + (pos & 15u);
@@ -306,6 +310,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_weighted_combine_kernel(
     float acc = 0.0f;
     for (std::uint32_t k = 0u; k < topk; ++k) {
         const std::int32_t gr = token_slot_row[static_cast<std::size_t>(row) * topk + k];
+        if (gr < 0) continue;
         const float w = topk_weights[static_cast<std::size_t>(row) * topk + k];
         acc += w * bf16_to_f32_moe(moe_w2_out[static_cast<std::size_t>(gr) * latent_dim + d]);
     }

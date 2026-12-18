@@ -8,6 +8,7 @@
 #include <shelf/models/mistral5/mtp.h>
 #include <shelf/models/mistral5/reference_cpu.h>
 #include <shelf/models/mistral5/slot_pool.h>
+#include <shelf/models/mistral5/serve_request.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
@@ -2905,6 +2906,38 @@ int main(int argc, char** argv) {
                       st_end.banker_safe,
                   "CB zero page leak after c=1->8->2->1->0 transitions");
 
+        SlotPagePool bounded;
+        ctx.check(!bounded.ensure_pages(0u, 1u).ok() && !bounded.release_slot(0u).ok(), "CB uninitialized pool");
+        ctx.check(!bounded.init(1u, 32u, 16u, 3u, 2u).ok() &&
+                  !bounded.init(1u, 32u, 16u, 1u, UINT32_MAX).ok(), "CB invalid DCP geometry");
+        ctx.check(bounded.init(2u, 64u, 16u, 2u, 2u).ok() && !bounded.uses_page_table(),
+                  "CB idle standalone logits use contiguous addresses");
+        auto r = bounded.acquire_slot(15u, 17u);
+        ctx.check(r.ok() && bounded.uses_page_table() && !bounded.valid_decode_lane(0u, 1u, 0u),
+                  "CB prefill precedes decode");
+        bounded.slot(0u).seq_len = 31u;
+        ctx.check(bounded.valid_decode_lane(0u, 1u, 0u) && !bounded.valid_decode_lane(0u, 1u, 1u) &&
+                  !bounded.valid_decode_lane(0u, 2u, 0u) && !bounded.valid_decode_lane(0u, 0u, 0u) &&
+                  !bounded.valid_decode_lane(UINT32_MAX, 1u, 0u), "CB reject duplicate, empty or oversized lanes");
+        ctx.check(bounded.ensure_pages(0u, 32u).ok() && !bounded.ensure_pages(0u, 33u).ok() &&
+                  bounded.stats().used_pages == 2u && bounded.can_admit(15u, 17u),
+                  "CB decode does not increase reservation or cross DCP boundary");
+        ctx.check(bounded.acquire_slot(15u, 17u).ok() && bounded.ensure_pages(1u, 32u).ok() &&
+                  bounded.stats().banker_safe && bounded.stats().free_pages == 0u, "CB exact capacity");
+        bounded.reset_all();
+        ctx.check(!bounded.uses_page_table() && bounded.stats().used_pages == 0u, "CB reset returns to idle");
+        ctx.check(bounded.init(1u, 64u, 16u, 1u, 4u).ok() && bounded.acquire_slot(1u, 1u).ok() &&
+                  !bounded.uses_page_table(), "CB single-slot MTP uses contiguous addresses");
+        ctx.check(valid_request_id(Json(0u)) && valid_request_id(Json("lane")) &&
+                  !valid_request_id(Json(false)) && !valid_request_id(Json(-1)) && !valid_request_id(Json("")),
+                  "CB route only valid request ids");
+        ctx.check(valid_generation_fields(Json::parse(R"({"seed":18446744073709551615,"temperature":0})")) &&
+                  !valid_generation_fields(Json::parse(R"({"max_new_tokens":4294967296})")) &&
+                  !valid_generation_fields(Json::parse(R"({"top_k":-1})")) &&
+                  !valid_generation_fields(Json::parse(R"({"min_p":true})")) &&
+                  !valid_generation_fields(Json::parse(R"({"ignore_eos":1})")) &&
+                  !valid_generation_fields(Json::parse(R"({"dyn_k":"on"})")), "CB validate generation field types");
+
         SlotPagePool tight;
         ctx.check(tight.init(4u, 2048u, 64u, 2u, 20u).ok(), "CB tight Banker pool init");
         auto t0 = tight.acquire_slot(512u, 512u);
@@ -2926,6 +2959,18 @@ int main(int argc, char** argv) {
         ctx.check(!(kb_ar2 == kb_ar8) && !(kb_ar8 == kb_ver8) && !(kb_mtp_d1 == kb_mtp_d2) && !(kb_ar2 == ks_ar1),
                   "CB batched graph keys uniquely distinguish lane counts, verify, MTP gather, and legacy single-slot");
 
+        const auto same_shape_d2 = make_graph_key(16u, true, false, true, false, false, true, false, false, 8u, true, true);
+        ctx.check(!(kb_mtp_d1 == same_shape_d2), "CB same-shape draft gathers cannot share a graph");
+        Mistral5GraphCache cache;
+        for (std::uint32_t i = 0u; i < 100u; ++i) {
+            Mistral5GraphEntry entry{};
+            entry.key.rows = i + 1u;
+            entry.launches = i;
+            cache.insert(std::move(entry));
+        }
+        ctx.check(cache.size() == 96u && cache.captures() == 100u &&
+                  cache.find(Mistral5GraphKey{1u}) == nullptr && cache.find(Mistral5GraphKey{100u}) != nullptr,
+                  "CB bounded graph eviction");
         SlotPagePool mtp_pool;
         ctx.check(mtp_pool.init(4u, 1024u, 64u, 2u, 64u).ok(), "CB MTP slot isolation pool");
         std::array<std::uint32_t, 4u> mslots{};

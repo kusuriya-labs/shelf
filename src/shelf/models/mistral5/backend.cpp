@@ -163,6 +163,11 @@ public:
             out.idle = true;
             return out;
         }
+        auto abort_batch = [&](Status error) -> Result<runtime::StepEvents> {
+            for (const auto& req : active_) (void)executor_->release_slot(req.slot_id);
+            active_.clear();
+            return error;
+        };
         const bool use_mtp = executor_->mtp_enabled();
 
         auto emit_token = [&](ActiveRequest& req, std::int32_t tok) -> bool {
@@ -189,7 +194,7 @@ public:
             if (req.generated == 0u) {
                 auto first_res = executor_->prefill_slot(
                     req.slot_id, req.prompt, req.sampling, req.sample_index, req.rng_state, use_mtp);
-                if (!first_res.ok()) return first_res.status();
+                if (!first_res.ok()) return abort_batch(first_res.status());
                 const bool done = emit_token(req, first_res.value());
                 if (done) {
                     const std::uint32_t slot = req.slot_id;
@@ -228,7 +233,7 @@ public:
         auto step_res = use_mtp
             ? executor_->batched_speculative_decode_round(lanes)
             : executor_->batched_ar_decode_step(lanes);
-        if (!step_res.ok()) return step_res.status();
+        if (!step_res.ok()) return abort_batch(step_res.status());
         const auto& lane_outs = step_res.value();
 
         std::vector<std::uint32_t> finished_slots;
@@ -247,10 +252,12 @@ public:
                 active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i - 1u));
             }
         }
+        Status release_status = Status::make_ok();
         for (const std::uint32_t slot : finished_slots) {
             Status rst = executor_->release_slot(slot);
-            if (!rst.ok()) return rst;
+            if (!rst.ok() && release_status.ok()) release_status = rst;
         }
+        if (!release_status.ok()) return abort_batch(release_status);
         out.idle = active_.empty();
         return out;
     }
@@ -519,7 +526,7 @@ Status Executor::run_rank_chunk(
     hipStream_t stream = rr.stream;
     const std::uint32_t D = cfg.dim;
     const std::uint32_t S = cfg.num_streams();
-    const std::int32_t* pt = (state.max_slots > 1u) ? state.page_table_dev : nullptr;
+    const std::int32_t* pt = slot_pool_.uses_page_table() ? state.page_table_dev : nullptr;
     const std::uint32_t mlp = state.max_local_pages_per_slot;
     team_->reset_p2p_cursors(rank);
 
@@ -628,17 +635,17 @@ Status Executor::run_rank_chunk(
             const std::uint32_t o_dim = tp.local_gdp_v_heads * cfg.gdp.v_head_dim;
             const std::uint32_t v_dim = o_dim * cfg.gdp.num_householder;
 
-            st = hip_check(launch_linear_matrix(g.wq, ws.mixer_in, ws.gdp_q, false, rows, ws, stream), "mistral5: gdp wq", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.wq, ws.mixer_in, ws.gdp_q, false, rows, ws, stream, batch_desc != nullptr), "mistral5: gdp wq", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_linear_matrix(g.wk, ws.mixer_in, ws.gdp_k, false, rows, ws, stream), "mistral5: gdp wk", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.wk, ws.mixer_in, ws.gdp_k, false, rows, ws, stream, batch_desc != nullptr), "mistral5: gdp wk", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_linear_matrix(g.wv, ws.mixer_in, ws.gdp_v, false, rows, ws, stream), "mistral5: gdp wv", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.wv, ws.mixer_in, ws.gdp_v, false, rows, ws, stream, batch_desc != nullptr), "mistral5: gdp wv", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_linear_matrix(g.wo_gate, ws.mixer_in, ws.gdp_gate, false, rows, ws, stream), "mistral5: gdp wo_gate", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.wo_gate, ws.mixer_in, ws.gdp_gate, false, rows, ws, stream, batch_desc != nullptr), "mistral5: gdp wo_gate", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_linear_matrix(g.w_decay, ws.mixer_in, ws.gdp_decay_logits, false, rows, ws, stream), "mistral5: gdp w_decay", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.w_decay, ws.mixer_in, ws.gdp_decay_logits, false, rows, ws, stream, batch_desc != nullptr), "mistral5: gdp w_decay", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_linear_matrix(g.w_beta, ws.mixer_in, ws.gdp_beta_logits, false, rows, ws, stream), "mistral5: gdp w_beta", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(g.w_beta, ws.mixer_in, ws.gdp_beta_logits, false, rows, ws, stream, batch_desc != nullptr), "mistral5: gdp w_beta", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             const std::size_t gi = static_cast<std::size_t>(spec.gdp_state_index);
@@ -779,7 +786,7 @@ Status Executor::run_rank_chunk(
             if (!st.ok()) return st;
 
             st = hip_check(
-                launch_linear_matrix(g.wo, ws.gdp_norm_out, ws.mixer_out, false, rows, ws, stream),
+                launch_linear_matrix(g.wo, ws.gdp_norm_out, ws.mixer_out, false, rows, ws, stream, batch_desc != nullptr),
                 "mistral5: gdp wo", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
@@ -827,11 +834,11 @@ Status Executor::run_rank_chunk(
             const std::uint32_t dcp_world = state.dcp.dcp_world;
             const std::uint32_t dcp_page = state.dcp.page_size;
 
-            st = hip_check(launch_linear_matrix(a.wq, ws.mixer_in, ws.attn_q, false, rows, ws, stream), "mistral5: attn wq", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(a.wq, ws.mixer_in, ws.attn_q, false, rows, ws, stream, batch_desc != nullptr), "mistral5: attn wq", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_linear_matrix(a.wk, ws.mixer_in, ws.attn_k, false, rows, ws, stream), "mistral5: attn wk", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(a.wk, ws.mixer_in, ws.attn_k, false, rows, ws, stream, batch_desc != nullptr), "mistral5: attn wk", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_linear_matrix(a.wv, ws.mixer_in, ws.attn_v, false, rows, ws, stream), "mistral5: attn wv", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(a.wv, ws.mixer_in, ws.attn_v, false, rows, ws, stream, batch_desc != nullptr), "mistral5: attn wv", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             if (state.fp8_kv_cache) {
@@ -861,9 +868,9 @@ Status Executor::run_rank_chunk(
                         ws.dsa_q_normed, rows, D, cfg.dsa.norm_eps, stream),
                     "mistral5: dsa q_input_norm", __FILE__, __LINE__);
                 if (!st.ok()) return st;
-                st = hip_check(launch_linear_matrix(idx.wq_b, ws.dsa_q_normed, ws.dsa_q, false, rows, ws, stream), "mistral5: dsa wq_b", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(idx.wq_b, ws.dsa_q_normed, ws.dsa_q, false, rows, ws, stream, batch_desc != nullptr), "mistral5: dsa wq_b", __FILE__, __LINE__);
                 if (!st.ok()) return st;
-                st = hip_check(launch_linear_matrix(idx.wk, ws.mixer_in, ws.dsa_k, false, rows, ws, stream), "mistral5: dsa wk", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(idx.wk, ws.mixer_in, ws.dsa_k, false, rows, ws, stream, batch_desc != nullptr), "mistral5: dsa wk", __FILE__, __LINE__);
                 if (!st.ok()) return st;
                 st = hip_check(
                     launch_layernorm_bf16(
@@ -873,7 +880,7 @@ Status Executor::run_rank_chunk(
                         ws.dsa_k_normed, rows, cfg.dsa.head_dim, cfg.dsa.norm_eps, stream),
                     "mistral5: dsa k_norm", __FILE__, __LINE__);
                 if (!st.ok()) return st;
-                st = hip_check(launch_linear_matrix(idx.weights_proj, ws.mixer_in, ws.dsa_weights, false, rows, ws, stream), "mistral5: dsa weights_proj", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(idx.weights_proj, ws.mixer_in, ws.dsa_weights, false, rows, ws, stream, batch_desc != nullptr), "mistral5: dsa weights_proj", __FILE__, __LINE__);
                 if (!st.ok()) return st;
 
                 if (state.fp8_indexer) {
@@ -978,7 +985,7 @@ Status Executor::run_rank_chunk(
                 if (!st.ok()) return st;
             }
 
-            st = hip_check(launch_linear_matrix(a.wo, ws.attn_out, ws.mixer_out, false, rows, ws, stream), "mistral5: attn wo", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(a.wo, ws.attn_out, ws.mixer_out, false, rows, ws, stream, batch_desc != nullptr), "mistral5: attn wo", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             st = team_->all_reduce_bf16(rank, ws.mixer_out, static_cast<std::uint64_t>(rows) * D);
@@ -1022,11 +1029,11 @@ Status Executor::run_rank_chunk(
 
         if (spec.ffn == FfnKind::Dense) {
             const auto& f = block.dense_ffn;
-            st = hip_check(launch_linear_matrix(f.w1, ws.ffn_in, ws.dense_mid, false, rows, ws, stream), "mistral5: dense w1", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(f.w1, ws.ffn_in, ws.dense_mid, false, rows, ws, stream, batch_desc != nullptr), "mistral5: dense w1", __FILE__, __LINE__);
             if (!st.ok()) return st;
             st = hip_check(launch_clamped_relu2_bf16(ws.dense_mid, ws.dense_mid, static_cast<std::uint64_t>(rows) * tp.local_dense_hidden, cfg.squared_relu_tanh_clamp_scale, stream), "mistral5: dense act", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = hip_check(launch_linear_matrix(f.w2, ws.dense_mid, ws.ffn_out, false, rows, ws, stream), "mistral5: dense w2", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(f.w2, ws.dense_mid, ws.ffn_out, false, rows, ws, stream, batch_desc != nullptr), "mistral5: dense w2", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             st = team_->all_reduce_bf16(rank, ws.ffn_out, static_cast<std::uint64_t>(rows) * D);
@@ -1043,7 +1050,7 @@ Status Executor::run_rank_chunk(
             const std::uint32_t LD = cfg.moe.expert_latent_dim;
 
             const bf16_t* router_in = m.has_shortcut ? ws.shortcut_in : ws.ffn_in;
-            st = hip_check(launch_linear_matrix(m.gate, router_in, ws.router_logits, true, rows, ws, stream), "mistral5: moe gate", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(m.gate, router_in, ws.router_logits, true, rows, ws, stream, batch_desc != nullptr), "mistral5: moe gate", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             st = hip_check(
@@ -1056,7 +1063,7 @@ Status Executor::run_rank_chunk(
                 "mistral5: moe router", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
-            st = hip_check(launch_linear_matrix(m.down_proj, router_in, ws.latent_in, false, rows, ws, stream), "mistral5: moe down_proj", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(m.down_proj, router_in, ws.latent_in, false, rows, ws, stream, batch_desc != nullptr), "mistral5: moe down_proj", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
@@ -1092,11 +1099,11 @@ Status Executor::run_rank_chunk(
                 st = hip_check(hipStreamWaitEvent(rr.aux_stream, rr.aux_start_ev, 0u), "mistral5: aux_start wait", __FILE__, __LINE__);
                 if (!st.ok()) return st;
 
-                st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, shared_stream), "mistral5: shared w1", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, shared_stream, batch_desc != nullptr), "mistral5: shared w1", __FILE__, __LINE__);
                 if (!st.ok()) return st;
                 st = hip_check(launch_clamped_relu2_bf16(ws.shared_mid, ws.shared_mid, static_cast<std::uint64_t>(rows) * tp.local_shared_hidden, cfg.squared_relu_tanh_clamp_scale, shared_stream), "mistral5: shared act", __FILE__, __LINE__);
                 if (!st.ok()) return st;
-                st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, shared_stream), "mistral5: shared w2", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, shared_stream, batch_desc != nullptr), "mistral5: shared w2", __FILE__, __LINE__);
                 if (!st.ok()) return st;
                 st = hip_check(hipEventRecord(rr.aux_done_ev, shared_stream), "mistral5: aux_done record", __FILE__, __LINE__);
                 if (!st.ok()) return st;
@@ -1120,7 +1127,7 @@ Status Executor::run_rank_chunk(
                 st = hip_check(hipStreamWaitEvent(stream, rr.aux_done_ev, 0u), "mistral5: aux_done wait pre-up", __FILE__, __LINE__);
                 if (!st.ok()) return st;
             }
-            st = hip_check(launch_linear_matrix(m.up_proj, up_in, ws.routed_out, false, rows, ws, stream), "mistral5: moe up_proj", __FILE__, __LINE__);
+            st = hip_check(launch_linear_matrix(m.up_proj, up_in, ws.routed_out, false, rows, ws, stream, batch_desc != nullptr), "mistral5: moe up_proj", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
             if (overlap_shared) {
@@ -1129,11 +1136,11 @@ Status Executor::run_rank_chunk(
                     if (!st.ok()) return st;
                 }
             } else {
-                st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, stream), "mistral5: shared w1", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(m.shared_w1, ws.ffn_in, ws.shared_mid, false, rows, ws, stream, batch_desc != nullptr), "mistral5: shared w1", __FILE__, __LINE__);
                 if (!st.ok()) return st;
                 st = hip_check(launch_clamped_relu2_bf16(ws.shared_mid, ws.shared_mid, static_cast<std::uint64_t>(rows) * tp.local_shared_hidden, cfg.squared_relu_tanh_clamp_scale, stream), "mistral5: shared act", __FILE__, __LINE__);
                 if (!st.ok()) return st;
-                st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, stream), "mistral5: shared w2", __FILE__, __LINE__);
+                st = hip_check(launch_linear_matrix(m.shared_w2, ws.shared_mid, ws.shared_out, false, rows, ws, stream, batch_desc != nullptr), "mistral5: shared w2", __FILE__, __LINE__);
                 if (!st.ok()) return st;
             }
 
@@ -1167,7 +1174,7 @@ Status Executor::run_rank_chunk(
     const std::uint32_t lm_rows = all_logits ? rows : 1u;
     if (lm_rows <= ws.logits_max_rows) {
         st = hip_check(
-            launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, lm_rows, ws, stream),
+            launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, lm_rows, ws, stream, batch_desc != nullptr),
             "mistral5: lm_head", __FILE__, __LINE__);
         if (!st.ok()) return st;
         if (include_argmax) {
@@ -1185,7 +1192,7 @@ Status Executor::run_rank_chunk(
             st = hip_check(
                 launch_linear_matrix(
                     rr.weights.output_weight, lm_in + static_cast<std::size_t>(r0) * D,
-                    ws.logits_f32, true, rc, ws, stream),
+                    ws.logits_f32, true, rc, ws, stream, batch_desc != nullptr),
                 "mistral5: lm_head chunk", __FILE__, __LINE__);
             if (!st.ok()) return st;
             st = hip_check(
@@ -1210,7 +1217,7 @@ Status Executor::forward_chunk(
     bool save_target_hidden,
     std::uint32_t slot_id) {
     const std::uint32_t rows = static_cast<std::uint32_t>(chunk.size());
-    const std::uint32_t base_pos = residency_->max_concurrent_requests > 1u
+    const std::uint32_t base_pos = slot_pool_.uses_page_table()
         ? slot_pool_.slot(slot_id).seq_len
         : residency_->ranks[0].state.seq_len;
     const std::uint32_t topk = std::min(
@@ -1473,7 +1480,7 @@ Status Executor::run_mtp_rank_chunk(
     const auto& mtp = rr.weights.mtp;
     hipStream_t stream = rr.stream;
     const std::uint32_t D = cfg.dim;
-    const std::int32_t* pt = state.page_table_dev;
+    const std::int32_t* pt = slot_pool_.uses_page_table() ? state.page_table_dev : nullptr;
     const std::uint32_t mlp = state.max_local_pages_per_slot;
     team_->reset_p2p_cursors(rank);
 
@@ -1903,7 +1910,7 @@ Status Executor::forward_mtp_chunk(
     bool use_target_readout_as_prev,
     std::uint32_t slot_id) {
     const std::uint32_t rows = static_cast<std::uint32_t>(tokens.size());
-    const std::uint32_t base_mtp_pos = (slot_id == 0u && residency_->max_concurrent_requests == 1u)
+    const std::uint32_t base_mtp_pos = !slot_pool_.uses_page_table()
         ? residency_->ranks[0].state.mtp_seq_len
         : slot_pool_.slot(slot_id).mtp_seq_len;
     const auto& rr0 = residency_->ranks[0];
@@ -2633,6 +2640,9 @@ Status Executor::validate_tokens(std::span<const std::int32_t> tokens) const {
     if (shut_down_ || residency_ == nullptr) {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
     }
+    if (slot_pool_.uses_page_table()) {
+        return Status::invalid_state("mistral5: standalone forward requires idle slots", __FILE__, __LINE__);
+    }
     if (tokens.empty()) {
         return Status::invalid_argument("mistral5: empty token span", __FILE__, __LINE__);
     }
@@ -2653,7 +2663,7 @@ Result<std::vector<float>> Executor::forward_all_logits(std::span<const std::int
     if (!valid.ok()) return valid;
     const std::uint32_t max_rows = std::min(
         residency_->ranks[0].ws.max_batch_rows,
-        std::max(1u, residency_->ranks[0].ws.logits_max_rows));
+        std::min(16u, residency_->ranks[0].ws.logits_max_rows));
     const std::size_t vocab = residency_->config.vocab_size;
     std::vector<float> all_logits(tokens.size() * vocab, 0.0f);
     std::vector<std::vector<float>> staging(residency_->tp_size);
@@ -2808,7 +2818,7 @@ Result<std::int32_t> Executor::prefill_slot(
     }
     SlotState& slot = slot_pool_.slot(slot_id);
     const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
-    if (slot.seq_len != 0u || prompt.size() > max_seq) {
+    if (slot.seq_len != 0u || prompt.size() != slot.prompt_len || prompt.size() > max_seq) {
         return Status::invalid_argument("mistral5: invalid slot prefill length", __FILE__, __LINE__);
     }
     Status st = slot_pool_.ensure_pages(slot_id, static_cast<std::uint32_t>(prompt.size()));
@@ -2920,7 +2930,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
     }
     const std::uint32_t B = static_cast<std::uint32_t>(lanes.size());
-    if (B == 0u || B > slot_pool_.max_slots() || B > kMistral5MaxConcurrentRequests) {
+    if (lanes.empty() || lanes.size() > slot_pool_.max_slots()) {
         return Status::invalid_argument("mistral5: invalid batch lane count", __FILE__, __LINE__);
     }
     const std::uint32_t vocab = residency_->config.vocab_size;
@@ -2930,11 +2940,13 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
     desc.num_rows = B;
     desc.num_lanes = B;
     std::uint32_t max_pos = 0u;
+    std::uint32_t seen = 0u;
     for (std::uint32_t l = 0u; l < B; ++l) {
         const auto& in = lanes[l];
-        if (in.slot_id >= slot_pool_.max_slots() || !slot_pool_.slot(in.slot_id).active) {
-            return Status::invalid_argument("mistral5: inactive slot in batch", __FILE__, __LINE__);
+        if (!slot_pool_.valid_decode_lane(in.slot_id, in.max_remaining_tokens, seen)) {
+            return Status::invalid_argument("mistral5: invalid or duplicate slot in batch", __FILE__, __LINE__);
         }
+        seen |= 1u << in.slot_id;
         if (in.pending_token < 0 || static_cast<std::uint32_t>(in.pending_token) >= vocab) {
             return Status::invalid_argument("mistral5: token outside vocabulary", __FILE__, __LINE__);
         }
@@ -3047,7 +3059,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
     }
     const std::uint32_t B = static_cast<std::uint32_t>(lanes.size());
-    if (B == 0u || B > slot_pool_.max_slots() || B > kMistral5MaxConcurrentRequests) {
+    if (lanes.empty() || lanes.size() > slot_pool_.max_slots()) {
         return Status::invalid_argument("mistral5: invalid batch lane count", __FILE__, __LINE__);
     }
     if (!mtp_enabled()) {
@@ -3059,14 +3071,13 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
     const std::uint32_t D = cfg.dim;
     const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
     bool all_greedy = true;
+    std::uint32_t seen = 0u;
     for (std::uint32_t l = 0u; l < B; ++l) {
         const auto& in = lanes[l];
-        if (in.slot_id >= slot_pool_.max_slots() || !slot_pool_.slot(in.slot_id).active) {
-            return Status::invalid_argument("mistral5: inactive slot in speculative batch", __FILE__, __LINE__);
+        if (!slot_pool_.valid_decode_lane(in.slot_id, in.max_remaining_tokens, seen)) {
+            return Status::invalid_argument("mistral5: invalid or duplicate slot in speculative batch", __FILE__, __LINE__);
         }
-        if (in.max_remaining_tokens == 0u) {
-            return Status::invalid_argument("mistral5: zero max_remaining_tokens", __FILE__, __LINE__);
-        }
+        seen |= 1u << in.slot_id;
         if (in.pending_token < 0 || static_cast<std::uint32_t>(in.pending_token) >= vocab) {
             return Status::invalid_argument("mistral5: token outside vocabulary", __FILE__, __LINE__);
         }
@@ -3112,7 +3123,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         if (!st.ok()) return st;
     }
 
-    if (max_lane_k == 0u) {
+    if (max_lane_k == 0u && all_greedy) {
         auto ar_res = batched_ar_decode_step(lanes);
         if (!ar_res.ok()) return ar_res.status();
         for (std::uint32_t l = 0u; l < B; ++l) {
@@ -3262,7 +3273,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             return Status::invalid_state("mistral5: slot MTP history is out of sync", __FILE__, __LINE__);
         }
         const std::uint32_t cnt = static_cast<std::uint32_t>(slot.pending_mtp_tokens.size());
-        if (d1_row + cnt > kMistral5MaxBatchRows) {
+        if (cnt > kGdpSnapshotSlots || d1_row + cnt > kMistral5MaxBatchRows) {
             return Status::invalid_state("mistral5: MTP batch exceeds max rows", __FILE__, __LINE__);
         }
         const std::uint32_t ml = static_cast<std::uint32_t>(prev_active_lanes.size());
@@ -3298,12 +3309,13 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
     d1_desc.max_row_pos = d1_max_pos;
 
     const bool use_top2_margin = (B == 1u && dyn_k_policy_.enabled);
-    Status st = forward_mtp_batch(d1_desc, true, use_top2_margin, true, true);
+    Status st = Status::make_ok();
+    if (d1_lanes > 0u) st = forward_mtp_batch(d1_desc, true, use_top2_margin, true, true);
     if (!st.ok()) return st;
 
     std::vector<std::int32_t> step_toks;
     std::vector<float> step_margins;
-    st = sample_mtp_lanes(prev_active_lanes, 0u, use_top2_margin, step_toks, step_margins);
+    if (d1_lanes > 0u) st = sample_mtp_lanes(prev_active_lanes, 0u, use_top2_margin, step_toks, step_margins);
     if (!st.ok()) return st;
     for (std::size_t idx = 0u; idx < prev_active_lanes.size(); ++idx) {
         lane_drafts[prev_active_lanes[idx]].push_back(step_toks[idx]);

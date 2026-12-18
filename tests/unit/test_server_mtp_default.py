@@ -75,6 +75,32 @@ class ServerMtpDefaultTest(unittest.TestCase):
                 i = explicit_argv.index("--mtp-drafts")
                 self.assertEqual(explicit_argv[i + 1], "2")
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_mistral5_batch_and_mtp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = self._write_cfg(Path(tmp), "m5", {
+                "model_type": "mistral5", "mtp": {"n_layers": 1, "depth": 3},
+            })
+            for args, expected in (([], 3), (["--no-mtp"], 0), (["--mtp-drafts", "2"], 2)):
+                opts = server.parse_args(["--model-dir", str(model), "--max-concurrent-requests", "16", *args])
+                opts.compute = "shelf-compute"
+                argv = server.build_compute_argv(opts)
+                self.assertEqual(argv[argv.index("--max-concurrent-requests") + 1], "16")
+                self.assertEqual(argv[argv.index("--mtp-drafts") + 1], str(expected))
+                self.assertEqual(server.speculative_meta(opts),
+                                 {"method": "mtp", "drafts": expected, "ngram": False} if expected else None)
+            opts.max_concurrent_requests = 17
+            with self.assertRaises(SystemExit):
+                server.build_compute_argv(opts)
+            opts.max_concurrent_requests = 1
+            opts.mtp_drafts = 4
+            with self.assertRaises(SystemExit):
+                server.build_compute_argv(opts)
+            opts.mtp_drafts = None
+            with patch.dict(os.environ, {"SHELF_MISTRAL5_MTP_DRAFTS": "1"}):
+                self.assertEqual(server.speculative_meta(opts)["drafts"], 1)
+            self.assertEqual(server.resolve_default_mtp(opts, {"model_type": "mistral5"}), (False, True))
+
     def test_c1_auto_policy_matches_forwarded_drafts(self):
         with tempfile.TemporaryDirectory() as tmp:
             model = self._write_cfg(Path(tmp), "q4", {

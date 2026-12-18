@@ -123,7 +123,8 @@ hipError_t launch_linear_matrix(
     bool output_f32,
     std::uint32_t rows,
     RankWorkspace& ws,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool batched_target = false);
 
 hipError_t launch_argmax_f32(
     const float* logits,

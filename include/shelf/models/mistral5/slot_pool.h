@@ -31,7 +31,6 @@ struct SlotState {
     std::uint32_t seq_len = 0u;
     std::uint32_t mtp_seq_len = 0u;
     std::uint32_t max_new_tokens = 0u;
-    std::uint32_t generated_tokens = 0u;
     bool mtp_synced = false;
     std::vector<std::int32_t> pending_mtp_tokens;
     runtime::SpecSessionBudgetState budget_state{};
@@ -66,6 +65,14 @@ public:
 
     const SlotState& slot(std::uint32_t slot_id) const noexcept { return slots_[slot_id]; }
     SlotState& slot(std::uint32_t slot_id) noexcept { return slots_[slot_id]; }
+
+    bool uses_page_table() const noexcept { return max_slots_ > 1u && active_slots_ != 0u; }
+    bool valid_decode_lane(std::uint32_t id, std::uint32_t remaining, std::uint32_t seen) const noexcept {
+        if (id >= slots_.size() || (seen & (1u << id)) != 0u || remaining == 0u) return false;
+        const auto& s = slots_[id];
+        return s.active && s.seq_len >= s.prompt_len && s.seq_len < s.prompt_len + s.max_new_tokens &&
+               remaining <= s.prompt_len + s.max_new_tokens - s.seq_len;
+    }
 
     bool page_table_dirty(std::uint32_t rank) const noexcept {
         return rank < dcp_world_ && dirty_[rank];

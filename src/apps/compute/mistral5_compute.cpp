@@ -4,6 +4,7 @@
 #include <shelf/io/token_ids.h>
 #include <shelf/models/mistral5/backend.h>
 #include <shelf/models/mistral5/cli.h>
+#include <shelf/models/mistral5/serve_request.h>
 #include <shelf/models/mistral5/config.h>
 
 #include <nlohmann/json.hpp>
@@ -255,6 +256,10 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
             {"dcp_enabled", exec.residency().dcp_enabled},
             {"dcp_page_size", exec.residency().dcp_page_size},
             {"p2p_enabled", exec.residency().p2p_enabled},
+            {"graph_enabled", exec.residency().graph_enabled},
+            {"graph_captures", exec.graph_cache().captures()},
+            {"graph_replays", exec.graph_cache().replays()},
+            {"graph_fallbacks", exec.graph_cache().fallbacks()},
             {"mtp_enabled", exec.mtp_enabled()},
             {"max_mtp_drafts", exec.max_mtp_drafts()},
             {"dyn_k_enabled", exec.dyn_k_enabled()},
@@ -264,6 +269,15 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
             {"weight_bytes", total_weights},
             {"ranks", ranks_json},
         });
+    };
+
+    auto release = [&](std::uint32_t slot) {
+        if (!use_multi_slot) return;
+        const Status st = exec.release_slot(slot);
+        if (!st.ok()) {
+            std::fprintf(stderr, "%s\n", st.message().c_str());
+            input.error = true;
+        }
     };
 
     auto cancel_by_id = [&](const Json& target_id) {
@@ -277,7 +291,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
         for (auto it = active.begin(); it != active.end(); ++it) {
             if (it->req.req_id == target_id) {
                 reply_json(make_done_event(*it, "cancelled"));
-                if (use_multi_slot) (void)exec.release_slot(it->slot_id);
+                release(it->slot_id);
                 active.erase(it);
                 return;
             }
@@ -303,7 +317,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
             const std::string op = req.at("op").get<std::string>();
             const bool has_req_id = req.contains("request_id");
             const Json req_id = has_req_id ? req.at("request_id")
-                : (req.contains("id") ? req.at("id") : Json(0));
+                : (req.contains("id") ? req.at("id") : Json(0u));
             auto reply_request = [&](Json ev) {
                 if (has_req_id) ev["request_id"] = req_id;
                 if (ev.contains("token")) ev["token_id"] = ev.at("token");
@@ -334,12 +348,22 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                 emit_stats();
                 continue;
             }
+            if (!valid_request_id(req_id) || (has_req_id && req.contains("id") && req.at("id") != req_id) ||
+                (op == "cancel" && !has_req_id && !req.contains("id"))) {
+                reply_json({{"event", "error"}, {"message", "invalid or missing request id"}});
+                continue;
+            }
             if (op == "cancel") {
                 cancel_by_id(req_id);
                 continue;
             }
+            if (std::any_of(queued.begin(), queued.end(), [&](const auto& q) { return q.req_id == req_id; }) ||
+                std::any_of(active.begin(), active.end(), [&](const auto& a) { return a.req.req_id == req_id; })) {
+                reply_json({{"event", "error"}, {"id", req_id}, {"message", "duplicate request id"}});
+                continue;
+            }
             if (op == "forward_logits") {
-                if (!active.empty()) {
+                if (!active.empty() || !queued.empty()) {
                     reply_request({{"event", "error"}, {"id", req_id}, {"message", "forward_logits requires idle server"}});
                     continue;
                 }
@@ -406,11 +430,8 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                 pr.req_id = req_id;
                 pr.has_request_id = has_req_id;
                 pr.prompt = parse_tokens(req, exec.config().vocab_size);
-                for (const char* name : {"max_new_tokens", "top_k", "seed"}) {
-                    if (req.contains(name) && (!req.at(name).is_number_unsigned() ||
-                        (std::string_view(name) != "seed" && req.at(name).get<std::uint64_t>() > UINT32_MAX))) {
-                        throw std::invalid_argument("invalid unsigned generation parameter");
-                    }
+                if (!valid_generation_fields(req)) {
+                    throw std::invalid_argument("invalid generation fields or per-request MTP override");
                 }
                 pr.max_new = req.value("max_new_tokens", 32u);
                 pr.ignore_eos = req.value("ignore_eos", false);
@@ -442,7 +463,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
         if (shutdown_requested || input.error || std::ferror(stdout)) break;
         if (input.eof && active.empty() && queued.empty()) break;
 
-        while (!queued.empty() && active.size() < max_conc && !shutdown_requested) {
+        while (!queued.empty() && active.size() < max_conc && !shutdown_requested && !input.error) {
             const PendingRequest& front = queued.front();
             if (use_multi_slot && !exec.slot_pool().can_admit(
                     static_cast<std::uint32_t>(front.prompt.size()), front.max_new)) {
@@ -471,7 +492,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                 const auto p_t1 = std::chrono::steady_clock::now();
                 ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
-                    (void)exec.release_slot(ar.slot_id);
+                    release(ar.slot_id);
                     Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", first_r.status().message()}};
                     if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
                     reply_json(ev);
@@ -518,14 +539,14 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
             const bool hit_eos = (!ar.req.ignore_eos && ar.cur_tok == kMistral5EosTokenId);
             if (hit_eos || ar.generated.size() >= ar.req.max_new) {
                 reply_json(make_done_event(ar, hit_eos ? "stop" : "length"));
-                if (use_multi_slot) (void)exec.release_slot(ar.slot_id);
+                release(ar.slot_id);
             } else {
                 active.push_back(std::move(ar));
             }
             drain_stdin(false);
         }
 
-        if (active.empty() || shutdown_requested) continue;
+        if (active.empty() || shutdown_requested || input.error) continue;
 
         if (!use_multi_slot) {
             ActiveRequest& ar = active[0];
@@ -611,7 +632,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                 Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", step_r.status().message()}};
                 if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
                 reply_json(ev);
-                (void)exec.release_slot(ar.slot_id);
+                release(ar.slot_id);
             }
             active.clear();
             continue;
@@ -655,7 +676,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
         emit_token_batch(tok_events, batch_frames);
         for (const auto& [ar, reason] : finished) {
             reply_json(make_done_event(ar, reason));
-            (void)exec.release_slot(ar.slot_id);
+            release(ar.slot_id);
         }
         active = std::move(still_active);
     }
@@ -666,7 +687,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
     queued.clear();
     for (const auto& ar : active) {
         if (!std::ferror(stdout)) reply_json(make_done_event(ar, "cancelled"));
-        if (use_multi_slot) (void)exec.release_slot(ar.slot_id);
+        release(ar.slot_id);
     }
     active.clear();
     if (shutdown_requested && !std::ferror(stdout)) {

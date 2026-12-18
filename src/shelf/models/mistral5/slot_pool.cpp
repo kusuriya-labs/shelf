@@ -14,16 +14,17 @@ Status SlotPagePool::init(
     if (max_slots == 0u || max_slots > kMistral5MaxConcurrentRequests) {
         return Status::invalid_argument("mistral5: max_concurrent_requests must be in 1..16", __FILE__, __LINE__);
     }
-    if (max_seq_len == 0u || page_size == 0u || (page_size & (page_size - 1u)) != 0u) {
+    if (max_seq_len == 0u || max_seq_len > 1048576u || page_size > 1048576u || page_size == 0u || (page_size & (page_size - 1u)) != 0u) {
         return Status::invalid_argument("mistral5: invalid slot pool sequence/page size", __FILE__, __LINE__);
     }
-    if (dcp_world == 0u || dcp_world > kMaxTpRanks) {
+    if (dcp_world != 1u && dcp_world != 2u && dcp_world != kMaxTpRanks) {
         return Status::invalid_argument("mistral5: invalid slot pool dcp_world", __FILE__, __LINE__);
     }
     const std::uint32_t local_max_len = dcp_local_max_seq_len(max_seq_len, dcp_world, page_size);
     const std::uint32_t per_slot = std::max(1u, (local_max_len + page_size - 1u) / page_size);
-    if (total_local_pages_per_rank < per_slot) {
-        return Status::invalid_argument("mistral5: local page pool smaller than one full sequence", __FILE__, __LINE__);
+    if (total_local_pages_per_rank < per_slot || total_local_pages_per_rank > UINT32_MAX / page_size / dcp_world ||
+        total_local_pages_per_rank > INT32_MAX) {
+        return Status::invalid_argument("mistral5: invalid local page pool capacity", __FILE__, __LINE__);
     }
     max_slots_ = max_slots;
     max_seq_len_ = max_seq_len;
@@ -66,10 +67,7 @@ bool SlotPagePool::banker_safe_with_extra(
     std::array<std::uint32_t, kMaxTpRanks> reserved{};
     for (const auto& s : slots_) {
         if (!s.active) continue;
-        const std::uint32_t base_len = std::max(s.seq_len, s.prompt_len);
-        const std::uint32_t remaining_gen =
-            s.max_new_tokens > s.generated_tokens ? (s.max_new_tokens - s.generated_tokens) : 0u;
-        const std::uint32_t max_len = std::min(max_seq_len_, base_len + remaining_gen + kMistral5MaxMtpDepth);
+        const std::uint32_t max_len = s.prompt_len + s.max_new_tokens;
         for (std::uint32_t r = 0u; r < dcp_world_; ++r) {
             reserved[r] += std::max(
                 static_cast<std::uint32_t>(s.local_pages[r].size()),
@@ -77,7 +75,7 @@ bool SlotPagePool::banker_safe_with_extra(
         }
     }
     if (extra_prompt_len > 0u) {
-        const std::uint32_t max_len = std::min(max_seq_len_, extra_prompt_len + extra_max_new + kMistral5MaxMtpDepth);
+        const std::uint32_t max_len = extra_prompt_len + extra_max_new;
         for (std::uint32_t r = 0u; r < dcp_world_; ++r) {
             reserved[r] += needed_local_pages(max_len, r);
         }
@@ -127,11 +125,11 @@ Result<std::uint32_t> SlotPagePool::acquire_slot(std::uint32_t prompt_len, std::
 }
 
 Status SlotPagePool::ensure_pages(std::uint32_t slot_id, std::uint32_t required_global_len) {
-    if (slot_id >= max_slots_ || !slots_[slot_id].active) {
+    if (slot_id >= slots_.size() || !slots_[slot_id].active) {
         return Status::invalid_argument("mistral5: ensure_pages on inactive slot", __FILE__, __LINE__);
     }
-    if (required_global_len > max_seq_len_) {
-        return Status::invalid_argument("mistral5: sequence exceeds max_seq_len", __FILE__, __LINE__);
+    if (required_global_len > slots_[slot_id].prompt_len + slots_[slot_id].max_new_tokens) {
+        return Status::invalid_argument("mistral5: sequence exceeds slot reservation", __FILE__, __LINE__);
     }
     auto& st = slots_[slot_id];
     for (std::uint32_t r = 0u; r < dcp_world_; ++r) {
@@ -158,7 +156,7 @@ Status SlotPagePool::ensure_pages(std::uint32_t slot_id, std::uint32_t required_
 }
 
 Status SlotPagePool::release_slot(std::uint32_t slot_id) {
-    if (slot_id >= max_slots_) {
+    if (slot_id >= slots_.size()) {
         return Status::invalid_argument("mistral5: release_slot out of range", __FILE__, __LINE__);
     }
     auto& st = slots_[slot_id];
@@ -178,7 +176,7 @@ Status SlotPagePool::release_slot(std::uint32_t slot_id) {
 }
 
 void SlotPagePool::fill_host_page_table(std::uint32_t rank, std::span<std::int32_t> out) const noexcept {
-    if (rank >= dcp_world_) return;
+    if (rank >= dcp_world_ || slots_.empty()) return;
     const std::size_t expected = static_cast<std::size_t>(max_slots_) * max_local_pages_per_slot_;
     if (out.size() < expected) return;
     std::fill(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(expected), -1);
@@ -204,10 +202,7 @@ SlotPoolStats SlotPagePool::stats() const noexcept {
     }
     for (const auto& s : slots_) {
         if (!s.active) continue;
-        const std::uint32_t base_len = std::max(s.seq_len, s.prompt_len);
-        const std::uint32_t rem =
-            s.max_new_tokens > s.generated_tokens ? (s.max_new_tokens - s.generated_tokens) : 0u;
-        const std::uint32_t max_len = std::min(max_seq_len_, base_len + rem);
+        const std::uint32_t max_len = s.prompt_len + s.max_new_tokens;
         for (std::uint32_t r = 0u; r < dcp_world_; ++r) {
             committed_need += needed_local_pages(max_len, r);
         }

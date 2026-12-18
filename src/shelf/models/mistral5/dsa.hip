@@ -874,7 +874,9 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma_kernel(
         : nullptr;
 
     if constexpr (kReplicated) {
-        if (has_indexer != 0u && q_pos + 1u > topk_stride) {
+        if (eff_slot == 0xffffffffu) {
+            count = 0u;
+        } else if (has_indexer != 0u && q_pos + 1u > topk_stride) {
             __shared__ std::uint32_t selected;
             if (wave == 0u) {
                 std::uint32_t n = 0u;

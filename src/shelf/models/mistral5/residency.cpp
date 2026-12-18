@@ -334,17 +334,11 @@ Status allocate_state_pool(
             if (!st.ok()) return st;
             st = upload_ptr_vec(pool.gdp_v_conv_snapshots, pool.gdp_v_conv_snapshots_dev);
             if (!st.ok()) return st;
-            auto rbs = alloc_typed<std::uint32_t>(arena, kMistral5MaxConcurrentRequests);
-            if (!rbs.ok()) return rbs.status();
-            pool.rollback_slots_dev = rbs.value();
-            auto rbi = alloc_typed<std::uint32_t>(arena, kMistral5MaxConcurrentRequests);
-            if (!rbi.ok()) return rbi.status();
-            pool.rollback_snap_idx_dev = rbi.value();
         }
     }
 
     const std::size_t local_slots = static_cast<std::size_t>(pool.total_local_pages) * dcp.page_size;
-    if (cfg.num_attn_layers > 0u || (mtp_active && cfg.mtp.n_layers > 0u)) {
+    if (pool.max_slots > 1u && (cfg.num_attn_layers > 0u || (mtp_active && cfg.mtp.n_layers > 0u))) {
         auto pt = alloc_typed<std::int32_t>(
             arena, static_cast<std::size_t>(pool.max_slots) * pool.max_local_pages_per_slot);
         if (!pt.ok()) return pt.status();
@@ -396,6 +390,12 @@ Status allocate_state_pool(
     }
 
     if (mtp_active && cfg.mtp.n_layers > 0u) {
+        auto rbs = alloc_typed<std::uint32_t>(arena, kMistral5MaxConcurrentRequests);
+        if (!rbs.ok()) return rbs.status();
+        pool.rollback_slots_dev = rbs.value();
+        auto rbi = alloc_typed<std::uint32_t>(arena, kMistral5MaxConcurrentRequests);
+        if (!rbi.ok()) return rbi.status();
+        pool.rollback_snap_idx_dev = rbi.value();
         auto mph = alloc_typed<bf16_t>(
             arena, static_cast<std::size_t>(pool.max_slots) * kGdpSnapshotSlots * cfg.dim);
         if (!mph.ok()) return mph.status();
@@ -1070,7 +1070,8 @@ Result<std::unique_ptr<Residency>> Residency::load(
 
     if (!options.max_batch_rows || options.max_batch_rows > 65535u || !options.max_seq_len ||
         options.max_seq_len > cfg.max_position_embeddings || options.max_seq_len > 1048576u ||
-        options.max_concurrent_requests == 0u ||
+        options.max_concurrent_requests == 0u || options.dcp_page_size > 1048576u ||
+        options.max_batch_rows < options.max_concurrent_requests ||
         options.max_concurrent_requests > kMistral5MaxConcurrentRequests ||
         options.max_batch_rows > 65535u / std::max(1u, cfg.moe.num_experts_per_tok)) {
         return Status::invalid_argument("mistral5: invalid batch or sequence capacity", __FILE__, __LINE__);

@@ -308,8 +308,25 @@ def checkpoint_has_embedded_mtp(model_dir, config: dict) -> bool:
             and "mtp.pre_fc_norm_embedding.weight" in names)
 
 
+def _mistral5_drafts(opts, config: dict) -> int:
+    params = config.get("mistral5_params") or config
+    mtp = params.get("mtp")
+    if getattr(opts, "mtp", None) is False or not isinstance(mtp, dict) or not mtp.get("n_layers", 1):
+        return 0
+    depth = min(3, int(mtp.get("depth", 3)))
+    drafts = getattr(opts, "mtp_drafts", None)
+    if drafts is None:
+        try:
+            drafts = int(os.environ.get("SHELF_MISTRAL5_MTP_DRAFTS", depth))
+        except ValueError:
+            drafts = depth
+    return min(depth, drafts) if drafts >= 0 else depth
+
+
 def resolve_default_mtp(opts, config: dict, *, is_hy4: bool = False) -> tuple[bool, bool]:
     raw_mtp = getattr(opts, "mtp", None)
+    if config.get("model_type") == "mistral5":
+        return _mistral5_drafts(opts, config) > 0, raw_mtp is None
     if raw_mtp is True:
         return True, False
     if raw_mtp is False:
@@ -571,8 +588,11 @@ def build_compute_argv(opts) -> list[str]:
     if config.get("model_type") == "mistral5":
         resolved_kv_dtype, _ = resolve_default_kv_cache_dtype(config, opts.kv_cache_dtype)
         max_seq_arg = str(resolve_default_max_seq_len_target(config, opts.max_seq_len)[0])
-        max_conc = int(getattr(opts, "max_concurrent_requests", 1) or 1)
-        mtp_opt = getattr(opts, "mtp", None)
+        max_conc = int(getattr(opts, "max_concurrent_requests", 1))
+        requested_drafts = getattr(opts, "mtp_drafts", None)
+        if not 1 <= max_conc <= 16 or (requested_drafts is not None and not 1 <= requested_drafts <= 3):
+            raise SystemExit("Mistral 5 の同時要求数は 1〜16、下書き数は 1〜3 で指定してください")
+        drafts = _mistral5_drafts(opts, config)
         argv = [
             opts.compute, "mistral5", "serve",
             "--model-dir", opts.model_dir,
@@ -581,10 +601,7 @@ def build_compute_argv(opts) -> list[str]:
             "--kv-cache-dtype", resolved_kv_dtype,
             "--max-concurrent-requests", str(max_conc),
         ]
-        if mtp_opt is False:
-            argv += ["--mtp-drafts", "0"]
-        elif mtp_opt is True:
-            argv += ["--mtp-drafts", "-1"]
+        argv += ["--mtp-drafts", str(drafts)]
         if opts.arena_gib not in (None, "auto"):
             argv += ["--arena-gib", str(opts.arena_gib)]
         return argv
@@ -1879,8 +1896,11 @@ def speculative_meta(opts) -> dict | None:
     if opts.dflash2_model_dir:
         return {"method": "dflash2", "drafts": opts.dflash2_drafts}
     resolved_mtp = opts.mtp
+    config = _load_model_config(opts.model_dir)
+    if config.get("model_type") == "mistral5":
+        drafts = _mistral5_drafts(opts, config)
+        return {"method": "mtp", "drafts": drafts, "ngram": False} if drafts else None
     if resolved_mtp is None:
-        config = _load_model_config(opts.model_dir)
         resolved_mtp, _ = resolve_default_mtp(
             opts, config, is_hy4=bool(getattr(opts, "is_hy4", False) or config.get("model_type") == "hy_v4_flash"))
     if resolved_mtp:
@@ -1923,7 +1943,8 @@ async def _serve(opts) -> int:
             raise SystemExit("Mistral 5 の同時リクエスト数は 16 以下にしてください")
         opts.prefix_cache = 0
         opts.prefix_cache_strategy = "off"
-        opts.mtp, opts._mtp_auto = (opts.mtp is not False), (opts.mtp is None)
+        if opts.mtp_drafts is not None and opts.mtp_drafts > 3:
+            raise SystemExit("Mistral 5 の下書き数は 1〜3 で指定してください")
     if opts.backbone_tp and (is_hy4 or non_reasoning):
         raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4:
