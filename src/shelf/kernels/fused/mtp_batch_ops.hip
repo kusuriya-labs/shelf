@@ -1,6 +1,7 @@
 #include <shelf/kernels/fused/mtp_batch_ops.h>
 #include <shelf/runtime/tp/p2p_protocol_contract.h>
 #if defined(SHELF_GPU_MCU_HSACO)
+#include <shelf/kernels/fused/detail/qsa_common.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
 #include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
@@ -302,6 +303,230 @@ Status launch_mtp_sharded_argmax_handoff(
 }
 
 #if defined(SHELF_GPU_MCU_HSACO)
+namespace {
+
+__device__ __forceinline__ void mtp_kv_copy_token_layer(
+    const ::shelf::runtime::gpu_mcu::McuMtpRollbackArgs* a,
+    uint32_t layer_idx,
+    uint32_t src_pos,
+    uint32_t dst_pos,
+    uint32_t tid) noexcept {
+    if (a == nullptr || a->kv_block_table == nullptr || a->kv_k_pool == nullptr ||
+        a->kv_v_pool == nullptr || a->kv_copy_page_tokens == 0u ||
+        layer_idx >= a->kv_copy_num_layers || src_pos == dst_pos) {
+        return;
+    }
+    const uint32_t pt = a->kv_copy_page_tokens;
+    const uint32_t src_pg = src_pos / pt;
+    const uint32_t src_tok = src_pos % pt;
+    const uint32_t dst_pg = dst_pos / pt;
+    const uint32_t dst_tok = dst_pos % pt;
+    if (src_pg >= a->kv_block_table_stride || dst_pg >= a->kv_block_table_stride) return;
+    const uint32_t* bt = a->kv_block_table + static_cast<size_t>(a->slot) * a->kv_block_table_stride;
+    const uint32_t src_phys = bt[src_pg];
+    const uint32_t dst_phys = bt[dst_pg];
+    if (src_phys >= a->kv_copy_num_pages || dst_phys >= a->kv_copy_num_pages) return;
+    const uint32_t kvh = a->kv_copy_kv_heads;
+    const uint32_t num_pages = a->kv_copy_num_pages;
+    if (a->kv_copy_dtype == 1u) {
+        const size_t lbase = static_cast<size_t>(layer_idx) * num_pages;
+        for (uint32_t h = 0u; h < kvh; ++h) {
+            const size_t s_si = ((lbase + src_phys) * pt + src_tok) * kvh + h;
+            const size_t d_si = ((lbase + dst_phys) * pt + dst_tok) * kvh + h;
+            a->kv_k_pool[d_si * 256u + tid] = a->kv_k_pool[s_si * 256u + tid];
+            a->kv_v_pool[d_si * 256u + tid] = a->kv_v_pool[s_si * 256u + tid];
+            if (tid == 0u) {
+                if (a->kv_k_scales != nullptr) a->kv_k_scales[d_si] = a->kv_k_scales[s_si];
+                if (a->kv_v_scales != nullptr) a->kv_v_scales[d_si] = a->kv_v_scales[s_si];
+            }
+        }
+    } else if (a->kv_copy_dtype == 0u) {
+        auto* kp = reinterpret_cast<uint16_t*>(a->kv_k_pool);
+        auto* vp = reinterpret_cast<uint16_t*>(a->kv_v_pool);
+        const size_t lbase = static_cast<size_t>(layer_idx) * a->kv_bf16_elems_per_layer;
+        const size_t s_base = lbase + static_cast<size_t>(src_phys) * a->kv_bf16_elems_per_page +
+            static_cast<size_t>(src_tok) * a->kv_bf16_elems_per_token;
+        const size_t d_base = lbase + static_cast<size_t>(dst_phys) * a->kv_bf16_elems_per_page +
+            static_cast<size_t>(dst_tok) * a->kv_bf16_elems_per_token;
+        for (uint32_t h = 0u; h < kvh; ++h) {
+            kp[d_base + static_cast<size_t>(h) * 256u + tid] =
+                kp[s_base + static_cast<size_t>(h) * 256u + tid];
+            vp[d_base + static_cast<size_t>(h) * 256u + tid] =
+                vp[s_base + static_cast<size_t>(h) * 256u + tid];
+        }
+    } else if (a->kv_copy_dtype == 2u) {
+        const uint32_t kb = a->kv_copy_k_bytes;
+        const uint32_t vb = a->kv_copy_v_bytes != 0u ? a->kv_copy_v_bytes : 136u;
+        const size_t lbase = static_cast<size_t>(layer_idx) * num_pages;
+        for (uint32_t h = 0u; h < kvh; ++h) {
+            const size_t s_gv = ((lbase + src_phys) * pt + src_tok) * kvh + h;
+            const size_t d_gv = ((lbase + dst_phys) * pt + dst_tok) * kvh + h;
+            for (uint32_t b = tid; b < kb; b += 256u) {
+                a->kv_k_pool[d_gv * kb + b] = a->kv_k_pool[s_gv * kb + b];
+            }
+            for (uint32_t b = tid; b < vb; b += 256u) {
+                a->kv_v_pool[d_gv * vb + b] = a->kv_v_pool[s_gv * vb + b];
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void mtp_qsa_commit_tree_layer(
+    const ::shelf::runtime::gpu_mcu::McuMtpRollbackArgs* a,
+    uint32_t state_idx,
+    uint32_t tid) noexcept {
+    __shared__ float s_red[256];
+    __shared__ float s_norm[128];
+    if (a == nullptr || a->qsa_partial_base == nullptr || a->qsa_hist_partial == nullptr ||
+        a->qsa_pool_count_base == nullptr || a->qsa_partial_count_base == nullptr ||
+        a->qsa_pooled_base == nullptr || state_idx >= 16u ||
+        a->qsa_idx_k_norm[state_idx] == nullptr || a->qsa_compress_ratio == 0u ||
+        a->tree_commit_count == 0u) {
+        return;
+    }
+    const uint32_t slot = a->slot;
+    const uint32_t ratio = a->qsa_compress_ratio;
+    const uint32_t elems = a->qsa_partial_elems;
+    uint16_t* partial = a->qsa_partial_base +
+        static_cast<uint64_t>(slot) * a->qsa_partial_slot_stride +
+        static_cast<uint64_t>(state_idx) * a->qsa_partial_layer_stride;
+    const uint64_t count_off =
+        static_cast<uint64_t>(slot) * a->qsa_count_slot_stride +
+        static_cast<uint64_t>(state_idx) * a->qsa_count_layer_stride;
+    uint32_t pool_cnt = a->qsa_pool_count_base[count_off];
+    uint32_t part_cnt = a->qsa_partial_count_base[count_off];
+    const uint32_t count = a->tree_commit_count < 3u ? a->tree_commit_count : 3u;
+    const ::shelf::bf16_t* kw = a->qsa_idx_k_norm[state_idx];
+
+    for (uint32_t step = 0u; step < count; ++step) {
+        const uint32_t node = a->tree_commit_nodes[step];
+        const uint32_t ps = a->tree_commit_base_pos + step;
+        const uint16_t* src_k = a->qsa_hist_partial +
+            static_cast<uint64_t>(state_idx) * a->qsa_hist_partial_state_stride +
+            static_cast<uint64_t>(node) * elems;
+        if (tid < 128u) {
+            partial[static_cast<uint64_t>(part_cnt) * 128u + tid] = src_k[tid];
+        }
+        ++part_cnt;
+        __syncthreads();
+        if (part_cnt == ratio) {
+            float mean = 0.0f;
+            if (tid < 128u) {
+                for (uint32_t i = 0u; i < ratio; ++i) {
+                    const uint16_t bits = partial[static_cast<uint64_t>(i) * 128u + tid];
+                    mean += __uint_as_float(static_cast<uint32_t>(bits) << 16u);
+                }
+                mean /= static_cast<float>(ratio);
+            }
+            s_red[tid] = (tid < 128u) ? (mean * mean) : 0.0f;
+            __syncthreads();
+            for (uint32_t st = 128u; st > 0u; st >>= 1u) {
+                if (tid < st) s_red[tid] += s_red[tid + st];
+                __syncthreads();
+            }
+            const float inv = detail::qsa::qsa_pooled_key_inv_rms(
+                s_red[0], 128u, kQsaKeyCacheEps);
+            const float k_normed = tid < 128u
+                ? detail::qsa::qsa_pooled_key_norm_elem(mean, inv, kw, tid)
+                : 0.0f;
+            if (tid < 128u) s_norm[tid] = k_normed;
+            __syncthreads();
+            if (pool_cnt < a->qsa_max_blocks) {
+                float val = 0.0f;
+                if (tid < 128u) {
+                    if (tid < 64u) {
+                        const uint32_t start = ps >= (ratio - 1u) ? (ps - (ratio - 1u)) : 0u;
+                        const uint32_t j = tid & 31u;
+                        const float freq = (a->rope_has_inv_freq != 0u && a->rope_inv_freq != nullptr)
+                            ? static_cast<float>(a->rope_inv_freq[j])
+                            : powf(a->rope_theta, -2.0f * static_cast<float>(j) / 64.0f);
+                        const float angle = static_cast<float>(start) * freq;
+                        const float c = cosf(angle);
+                        const float fsn = sinf(angle);
+                        val = tid < 32u
+                            ? (s_norm[tid] * c - s_norm[tid + 32u] * fsn)
+                            : (s_norm[tid] * c + s_norm[tid - 32u] * fsn);
+                    } else {
+                        val = k_normed;
+                    }
+                }
+                const uint64_t blk_idx =
+                    (static_cast<uint64_t>(slot) * a->qsa_num_states + state_idx) *
+                        a->qsa_max_blocks + pool_cnt;
+                if (a->qsa_index_dtype == detail::qsa::kQsaIndexBf16) {
+                    if (tid < 128u) {
+                        a->qsa_pooled_base[blk_idx * 128u + tid] = detail::qsa::bf16_from(val);
+                    }
+                } else {
+                    const float fv = isfinite(val) ? val : 0.0f;
+                    s_red[tid] = tid < 128u ? fabsf(fv) : 0.0f;
+                    __syncthreads();
+                    for (uint32_t st = 128u; st > 0u; st >>= 1u) {
+                        if (tid < st) s_red[tid] = fmaxf(s_red[tid], s_red[tid + st]);
+                        __syncthreads();
+                    }
+                    if (tid < 128u) {
+                        uint16_t scale_bits = 0u;
+                        float inv_scale = 1.0f;
+                        detail::qsa::qsa_make_fp16_scale(s_red[0], scale_bits, inv_scale);
+                        uint8_t* dst_u8 = reinterpret_cast<uint8_t*>(a->qsa_pooled_base) + blk_idx * 128u;
+                        dst_u8[tid] = detail::qsa::qsa_encode_int8(fv * inv_scale);
+                        if (tid == 0u && a->qsa_pooled_scales_base != nullptr) {
+                            a->qsa_pooled_scales_base[blk_idx] = scale_bits;
+                        }
+                    }
+                }
+                ++pool_cnt;
+                if (a->qsa_coarse_base != nullptr && (pool_cnt & 15u) == 0u) {
+                    const uint32_t cg = (pool_cnt >> 4u) - 1u;
+                    if (cg < a->qsa_max_coarse_blocks) {
+                        __threadfence_block();
+                        __syncthreads();
+                        if (tid < 128u) {
+                            const uint64_t pooled_elem_off =
+                                static_cast<uint64_t>(slot) * a->qsa_pooled_slot_stride +
+                                static_cast<uint64_t>(state_idx) * a->qsa_pooled_layer_stride;
+                            const ::shelf::bf16_t* pooled = a->qsa_index_dtype == detail::qsa::kQsaIndexBf16
+                                ? (a->qsa_pooled_base + pooled_elem_off)
+                                : reinterpret_cast<const ::shelf::bf16_t*>(
+                                      reinterpret_cast<const uint8_t*>(a->qsa_pooled_base) + pooled_elem_off);
+                            const uint16_t* scales_layer = a->qsa_pooled_scales_base != nullptr
+                                ? (a->qsa_pooled_scales_base +
+                                   (static_cast<uint64_t>(slot) * a->qsa_num_states + state_idx) *
+                                       a->qsa_max_blocks)
+                                : nullptr;
+                            ::shelf::bf16_t* coarse_layer = a->qsa_coarse_base +
+                                static_cast<uint64_t>(slot) * a->qsa_coarse_slot_stride +
+                                static_cast<uint64_t>(state_idx) * a->qsa_coarse_layer_stride;
+                            const uint32_t b0 = cg << 4u;
+                            float kmax = detail::qsa::qsa_load_pooled_elem(
+                                pooled, scales_layer, b0, 128u, a->qsa_index_dtype, tid);
+                            float kmin = kmax;
+                            for (uint32_t bi = 1u; bi < 16u; ++bi) {
+                                const float kv = detail::qsa::qsa_load_pooled_elem(
+                                    pooled, scales_layer, b0 + bi, 128u, a->qsa_index_dtype, tid);
+                                kmax = fmaxf(kmax, kv);
+                                kmin = fminf(kmin, kv);
+                            }
+                            ::shelf::bf16_t* cdst = coarse_layer + static_cast<uint64_t>(cg) * 256u;
+                            cdst[tid] = detail::qsa::bf16_from(kmax);
+                            cdst[128u + tid] = detail::qsa::bf16_from(kmin);
+                        }
+                    }
+                }
+            }
+            part_cnt = 0u;
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        a->qsa_partial_count_base[count_off] = part_cnt;
+        a->qsa_pool_count_base[count_off] = pool_cnt;
+    }
+}
+
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void shelf_gpu_mcu_mtp_rollback_fused(
     const ::shelf::runtime::gpu_mcu::McuMtpRollbackArgs* a) {
@@ -335,9 +560,11 @@ void shelf_gpu_mcu_mtp_rollback_fused(
         }
     } else if (bx < 48u + a->qsa_num_states) {
         const uint32_t state_idx = bx - 48u;
-        if (a->qsa_partial_base != nullptr && a->qsa_hist_partial != nullptr &&
-            a->qsa_pool_count_base != nullptr && a->qsa_partial_count_base != nullptr &&
-            a->qsa_hist_counts != nullptr) {
+        if (a->tree_commit_mode != 0u) {
+            mtp_qsa_commit_tree_layer(a, state_idx, tid);
+        } else if (a->qsa_partial_base != nullptr && a->qsa_hist_partial != nullptr &&
+                   a->qsa_pool_count_base != nullptr && a->qsa_partial_count_base != nullptr &&
+                   a->qsa_hist_counts != nullptr) {
             const uint32_t elems = a->qsa_partial_elems;
             const uint16_t* src_partial =
                 a->qsa_hist_partial +
@@ -358,6 +585,16 @@ void shelf_gpu_mcu_mtp_rollback_fused(
                     static_cast<uint64_t>(state_idx) * a->qsa_count_layer_stride;
                 a->qsa_pool_count_base[count_off] = src_counts[0];
                 a->qsa_partial_count_base[count_off] = src_counts[1];
+            }
+        }
+        if (a->kv_copy_pending != 0u) {
+            const uint32_t cnt = a->kv_copy_count != 0u ? a->kv_copy_count : 1u;
+            if (cnt >= 1u) {
+                mtp_kv_copy_token_layer(a, state_idx, a->kv_copy_src_pos, a->kv_copy_dst_pos, tid);
+            }
+            if (cnt >= 2u) {
+                __syncthreads();
+                mtp_kv_copy_token_layer(a, state_idx, a->kv_copy_src_pos2, a->kv_copy_dst_pos2, tid);
             }
         }
     } else {
@@ -399,6 +636,40 @@ namespace mcu_mw = ::shelf::runtime::gpu_mcu;
 namespace smp_mw = ::shelf::runtime::gpu_mcu::sampling;
 
 constexpr uint32_t kMwTopKCandCap = 1024u;
+
+__device__ __forceinline__ uint32_t mwgp_tree_m13_depth(uint32_t row) noexcept {
+    return row == 0u ? 0u : (row <= 3u ? 1u : 2u);
+}
+
+__device__ __forceinline__ uint32_t mwgp_tree_m13_parent(uint32_t row) noexcept {
+    return row <= 3u ? 0u : (1u + (row - 4u) / 3u);
+}
+
+__device__ __forceinline__ uint32_t mwgp_load_spec_tokens(
+    const mcu_mw::McuMultiWgpSamplingArgs* a,
+    uint32_t row,
+    int32_t* s_spec,
+    uint32_t tid) noexcept {
+    if (a->verify_tokens == nullptr) return 0u;
+    if (a->tree_m13_mode != 0u) {
+        if (row == 0u) return 0u;
+        if (row <= 3u) {
+            if (tid == 0u) s_spec[0] = a->verify_tokens[row];
+            return 1u;
+        }
+        const uint32_t parent = mwgp_tree_m13_parent(row);
+        if (tid == 0u) {
+            s_spec[0] = a->verify_tokens[parent];
+            s_spec[1] = a->verify_tokens[row];
+        }
+        return 2u;
+    }
+    const int32_t* spec_toks = a->verify_tokens + 1u;
+    const uint32_t spec_cnt =
+        row < mcu_mw::kMcuMultiWgpMaxRows ? row : (mcu_mw::kMcuMultiWgpMaxRows - 1u);
+    if (tid < spec_cnt) s_spec[tid] = spec_toks[tid];
+    return spec_cnt;
+}
 
 __device__ __forceinline__ void mwgp_part_range(
     uint32_t vocab, uint32_t parts, uint32_t part,
@@ -638,10 +909,7 @@ void shelf_gpu_mcu_mtp_sample_stage1(
             s->presence.repetition_penalty != 1.0f;
         const uint32_t* bitset = has_presence ? s->presence_bitset : nullptr;
         const uint32_t bitset_words = has_presence ? s->presence_bitset_words : 0u;
-        const int32_t* spec_toks = a->verify_tokens != nullptr ? (a->verify_tokens + 1u) : nullptr;
-        const uint32_t spec_cnt =
-            (spec_toks != nullptr) ? (row < mcu_mw::kMcuMultiWgpMaxRows ? row : (mcu_mw::kMcuMultiWgpMaxRows - 1u)) : 0u;
-        if (tid < spec_cnt) s_spec[tid] = spec_toks[tid];
+        const uint32_t spec_cnt = mwgp_load_spec_tokens(a, row, s_spec, tid);
         __syncthreads();
 
         uint32_t beg = 0u;
@@ -869,13 +1137,11 @@ void shelf_gpu_mcu_mtp_sample_stage2(
                 s->presence.repetition_penalty != 1.0f;
             const uint32_t* bitset = has_presence ? s->presence_bitset : nullptr;
             const uint32_t bitset_words = has_presence ? s->presence_bitset_words : 0u;
-            const int32_t* spec_toks = a->verify_tokens != nullptr ? (a->verify_tokens + 1u) : nullptr;
-            const uint32_t spec_cnt =
-                (spec_toks != nullptr) ? (row < mcu_mw::kMcuMultiWgpMaxRows ? row : (mcu_mw::kMcuMultiWgpMaxRows - 1u)) : 0u;
-            if (tid < spec_cnt) s_spec[tid] = spec_toks[tid];
+            const uint32_t spec_cnt = mwgp_load_spec_tokens(a, row, s_spec, tid);
             __syncthreads();
 
-            const uint64_t row_sidx = s->stochastic.sample_index + static_cast<uint64_t>(row);
+            const uint64_t row_sidx = s->stochastic.sample_index +
+                static_cast<uint64_t>(a->tree_m13_mode != 0u ? mwgp_tree_m13_depth(row) : row);
             uint64_t att_base[mcu_mw::kMcuMultiWgpGumbelAttempts];
 #pragma unroll
             for (uint32_t att = 0u; att < mcu_mw::kMcuMultiWgpGumbelAttempts; ++att) {
@@ -981,10 +1247,7 @@ void shelf_gpu_mcu_mtp_sample_stage3(
             s->presence.repetition_penalty != 1.0f;
         const uint32_t* bitset = has_presence ? s->presence_bitset : nullptr;
         const uint32_t bitset_words = has_presence ? s->presence_bitset_words : 0u;
-        const int32_t* spec_toks = a->verify_tokens != nullptr ? (a->verify_tokens + 1u) : nullptr;
-        const uint32_t spec_cnt =
-            (spec_toks != nullptr) ? (row < mcu_mw::kMcuMultiWgpMaxRows ? row : (mcu_mw::kMcuMultiWgpMaxRows - 1u)) : 0u;
-        if (tid < spec_cnt) s_spec[tid] = spec_toks[tid];
+        const uint32_t spec_cnt = mwgp_load_spec_tokens(a, row, s_spec, tid);
         __syncthreads();
 
         for (uint32_t att = 0u; att < mcu_mw::kMcuMultiWgpGumbelAttempts; ++att) {

@@ -599,12 +599,55 @@ int main(int argc, char** argv) {
         ctx.check(cpu_parity_ok,
                   "in_wgp_sample_screened_topk_gumbel_cpu matches in_wgp_sample_candidates_cpu bit-exact");
 
+        bool margin_ok = true;
+        for (uint32_t k : {1u, 20u, 32u, 33u, 64u}) {
+            for (float pp : {0.0f, 1.5f}) {
+                float m_full = -1.0f;
+                float m_scr = -1.0f;
+                const int32_t t_full = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    logits.data(), kV, nullptr, 0u,
+                    0.85f, 0.95f, 0.02f, k, 98765ull, 13ull,
+                    pp, bits.data(), static_cast<uint32_t>(bits.size()),
+                    spec_toks.data(), 2u, &m_full);
+                const int32_t t_scr = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    logits.data(), kV, all_blocks.data(), static_cast<uint32_t>(all_blocks.size()),
+                    0.85f, 0.95f, 0.02f, k, 98765ull, 13ull,
+                    pp, bits.data(), static_cast<uint32_t>(bits.size()),
+                    spec_toks.data(), 2u, &m_scr);
+                if (t_full < 0 || t_full != t_scr) margin_ok = false;
+                if (k == 1u) {
+                    if (!(std::isinf(m_full) && m_full > 0.0f && std::isinf(m_scr) && m_scr > 0.0f)) {
+                        margin_ok = false;
+                    }
+                } else {
+                    if (!(m_full >= 0.0f && m_scr >= 0.0f)) margin_ok = false;
+                    if (std::isinf(m_full) != std::isinf(m_scr)) margin_ok = false;
+                    if (!std::isinf(m_full) && std::fabs(m_full - m_scr) > 1e-6f) margin_ok = false;
+                }
+            }
+        }
+        std::vector<float> sharp_logits(kV, -10.0f);
+        sharp_logits[7] = 20.0f;
+        sharp_logits[8] = 19.0f;
+        float sharp_m = -1.0f;
+        const int32_t sharp_t = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+            sharp_logits.data(), kV, all_blocks.data(), static_cast<uint32_t>(all_blocks.size()),
+            0.6f, 0.5f, 0.0f, 20u, 111ull, 5ull,
+            0.0f, nullptr, 0u, nullptr, 0u, &sharp_m);
+        if (sharp_t != 7 || !(std::isfinite(sharp_m) && std::fabs(sharp_m - 1.0f) <= 1e-6f)) {
+            margin_ok = false;
+        }
+        ctx.check(margin_ok,
+                  "in_wgp_sample_screened_topk_gumbel_cpu returns consistent top-2 logit margin");
+
         std::vector<float> bad_nan = logits;
         bad_nan[200] = std::numeric_limits<float>::quiet_NaN();
+        float bad_m = 1.0f;
         ctx.check(smp::in_wgp_sample_screened_topk_gumbel_cpu(
                       bad_nan.data(), kV, nullptr, 0u, 1.0f, 0.95f, 0.0f, 20u,
-                      7ull, 0ull, 0.0f, nullptr, 0u, nullptr, 0u) == -1,
-                  "NaN logit fails closed to -1");
+                      7ull, 0ull, 0.0f, nullptr, 0u, nullptr, 0u, &bad_m) == -1 &&
+                      std::isinf(bad_m) && bad_m > 0.0f,
+                  "NaN logit fails closed to -1 with infinite margin");
         std::vector<float> bad_inf = logits;
         bad_inf[12] = std::numeric_limits<float>::infinity();
         ctx.check(smp::in_wgp_sample_screened_topk_gumbel_cpu(
@@ -780,10 +823,12 @@ int main(int argc, char** argv) {
                   "K=4 draft/verify presence penalty accounts for 3rd and 4th speculative tokens");
         mcu::McuMtpDraftStepArgs ds{};
         using Step = mcu::McuMtpDraftStepArgs;
-        static_assert(alignof(Step) == 16u && sizeof(Step) == 480u);
+        static_assert(alignof(Step) == 16u && sizeof(Step) == 496u);
         static_assert(offsetof(Step, verify_var_m16) == 460u &&
                       offsetof(Step, ngram_max_drafts) == 464u &&
-                      offsetof(Step, verify_var_m5) == 468u);
+                      offsetof(Step, verify_var_m5) == 468u &&
+                      offsetof(Step, tree_m13) == 472u &&
+                      offsetof(Step, multi_wgp_sampling) == 480u);
         ctx.check(ds.verify_pc == 0xFFFFFFFFu && ds.verify_var_small == 0u &&
                       ds.verify_var_m5 == 22u && ds.verify_var_m16 == 19u,
                   "McuMtpDraftStepArgs verify M<=4, M==5, and M>=6 variant defaults are intact");

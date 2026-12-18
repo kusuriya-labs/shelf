@@ -146,7 +146,31 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
         } else if (cmd == kMcuWgpCmdMtpAccept) {
             mcu_in_wgp_mtp_accept(&wgp_mb);
         } else if (cmd == kMcuWgpCmdMtpDraftStep) {
-            mcu_in_wgp_mtp_draft_step(&wgp_mb);
+            const McuMtpDraftStepArgs* da = wgp_mb.mtp_draft_step_args;
+            if (da != nullptr && (da->step_idx == 0u || da->step_idx == 1u) &&
+                da->tree_m13 != nullptr && da->tree_m13->active != 0u) {
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__GFX12__)
+                asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+                mcu_in_wgp_mtp_draft_step_tree_m13(da, &wgp_mb, threadIdx.x);
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__GFX12__)
+                asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+            } else {
+                if (da != nullptr && da->step_idx == 2u &&
+                    da->rollback_pending_ptr != nullptr && *da->rollback_pending_ptr != 0u &&
+                    da->rollback_args != nullptr && da->rollback_args->tree_commit_mode != 0u) {
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__GFX12__)
+                    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#endif
+                    mcu_in_wgp_qsa_commit_tree(da->rollback_args, threadIdx.x);
+                    __syncthreads();
+                }
+                mcu_in_wgp_mtp_draft_step(&wgp_mb);
+            }
         }
         __syncthreads();
     }

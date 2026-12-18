@@ -2600,6 +2600,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
     }
 }
 
+template <bool kTreeM13 = false>
 __device__ __forceinline__ void bm_run_ple_tail(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -2688,27 +2689,66 @@ __device__ __forceinline__ void bm_run_ple_tail(
         const float w3 = bf16_ptr(cw + 3u);
         const uint32_t m_beg = args.verify_ctrl->run_begin[r_idx];
         const uint32_t m_len = args.verify_ctrl->run_len[r_idx];
-        for (uint32_t k_i = 0u; k_i < m_len; ++k_i) {
-            const uint32_t m = m_beg + k_i;
-            if (args.ple_conv_history_store != nullptr && m < args.ple_conv_history_rows) {
-                bf16_t* hp = args.ple_conv_history_store +
-                    static_cast<uint64_t>(ld.ple_state_index) * args.ple_conv_history_state_stride +
-                    static_cast<uint64_t>(m) * args.ple_conv_history_stride * kQwen4_35bPleConvHist;
+        if constexpr (kTreeM13) {
+            for (uint32_t step = 0u; step < kQwen4_35bTreeM13Rows; ++step) {
+                const uint32_t m = kQwen4_35bTreeM13DfsOrder[step];
+                if (m == 2u || m == 3u) {
 #pragma unroll
-                for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i) {
-                    hp[static_cast<uint64_t>(i) * args.ple_conv_history_stride + ch] = to_bf16(hist[i]);
+                    for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i)
+                        hist[i] = bf16_ptr(&s.u.ple_tree_snap[0][i][tid]);
+                } else if (m == 5u || m == 6u || m == 8u || m == 9u || m == 11u || m == 12u) {
+#pragma unroll
+                    for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i)
+                        hist[i] = bf16_ptr(&s.u.ple_tree_snap[1][i][tid]);
+                }
+                const float x = bf16_ptr(ple_m(m, kQwen4_35bVerifyPleOffConvNorm) + ch);
+                const float y = w0 * hist[0] + w1 * hist[3] + w2 * hist[6] + w3 * x;
+                ple_m(m, kQwen4_35bVerifyPleOffShortConv)[ch] = to_bf16(y / (1.0f + expf(-y)));
+#pragma unroll
+                for (uint32_t i = 0u; i + 1u < kQwen4_35bPleConvHist; ++i) hist[i] = hist[i + 1u];
+                hist[kQwen4_35bPleConvHist - 1u] = x;
+                if (args.ple_conv_history_store != nullptr && m < args.ple_conv_history_rows) {
+                    bf16_t* hp = args.ple_conv_history_store +
+                        static_cast<uint64_t>(ld.ple_state_index) * args.ple_conv_history_state_stride +
+                        static_cast<uint64_t>(m) * args.ple_conv_history_stride * kQwen4_35bPleConvHist;
+#pragma unroll
+                    for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i) {
+                        hp[static_cast<uint64_t>(i) * args.ple_conv_history_stride + ch] = to_bf16(hist[i]);
+                    }
+                }
+                if (m == 0u) {
+#pragma unroll
+                    for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i)
+                        s.u.ple_tree_snap[0][i][tid] = to_bf16(hist[i]);
+                } else if (m == 1u || m == 2u || m == 3u) {
+#pragma unroll
+                    for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i)
+                        s.u.ple_tree_snap[1][i][tid] = to_bf16(hist[i]);
                 }
             }
-            const float x = bf16_ptr(ple_m(m, kQwen4_35bVerifyPleOffConvNorm) + ch);
-            const float y = w0 * hist[0] + w1 * hist[3] + w2 * hist[6] + w3 * x;
-            ple_m(m, kQwen4_35bVerifyPleOffShortConv)[ch] = to_bf16(y / (1.0f + expf(-y)));
+        } else {
+            for (uint32_t k_i = 0u; k_i < m_len; ++k_i) {
+                const uint32_t m = m_beg + k_i;
+                if (args.ple_conv_history_store != nullptr && m < args.ple_conv_history_rows) {
+                    bf16_t* hp = args.ple_conv_history_store +
+                        static_cast<uint64_t>(ld.ple_state_index) * args.ple_conv_history_state_stride +
+                        static_cast<uint64_t>(m) * args.ple_conv_history_stride * kQwen4_35bPleConvHist;
 #pragma unroll
-            for (uint32_t i = 0u; i + 1u < kQwen4_35bPleConvHist; ++i) hist[i] = hist[i + 1u];
-            hist[kQwen4_35bPleConvHist - 1u] = x;
+                    for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i) {
+                        hp[static_cast<uint64_t>(i) * args.ple_conv_history_stride + ch] = to_bf16(hist[i]);
+                    }
+                }
+                const float x = bf16_ptr(ple_m(m, kQwen4_35bVerifyPleOffConvNorm) + ch);
+                const float y = w0 * hist[0] + w1 * hist[3] + w2 * hist[6] + w3 * x;
+                ple_m(m, kQwen4_35bVerifyPleOffShortConv)[ch] = to_bf16(y / (1.0f + expf(-y)));
+#pragma unroll
+                for (uint32_t i = 0u; i + 1u < kQwen4_35bPleConvHist; ++i) hist[i] = hist[i + 1u];
+                hist[kQwen4_35bPleConvHist - 1u] = x;
+            }
+#pragma unroll
+            for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i)
+                state[static_cast<uint64_t>(i) * args.ple_conv_history_stride + ch] = to_bf16(hist[i]);
         }
-#pragma unroll
-        for (uint32_t i = 0u; i < kQwen4_35bPleConvHist; ++i)
-            state[static_cast<uint64_t>(i) * args.ple_conv_history_stride + ch] = to_bf16(hist[i]);
     }
     grid_barrier(args.ctrl, next_epoch, tid);
 
@@ -2723,6 +2763,7 @@ __device__ __forceinline__ void bm_run_ple_tail(
     grid_barrier(args.ctrl, next_epoch, tid);
 }
 
+template <bool kTreeM13 = false>
 __device__ __forceinline__ void bm_run_gdn_core_verify(
     const Qwen4_35bMegakernelArgs& args,
     const mcu::McuBatchMtpGdnAnchorState* anchor,
@@ -2771,8 +2812,20 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
             const float w3 = bf16_ptr(cw + 3u);
             const uint32_t m_beg = args.verify_ctrl->run_begin[r_idx];
             const uint32_t m_len = args.verify_ctrl->run_len[r_idx];
-            for (uint32_t k_i = 0u; k_i < m_len; ++k_i) {
-                const uint32_t m = m_beg + k_i;
+            const uint32_t step_limit = kTreeM13 ? kQwen4_35bTreeM13Rows : m_len;
+            for (uint32_t k_i = 0u; k_i < step_limit; ++k_i) {
+                const uint32_t m = kTreeM13 ? kQwen4_35bTreeM13DfsOrder[k_i] : (m_beg + k_i);
+                if constexpr (kTreeM13) {
+                    if (m == 2u || m == 3u) {
+                        s0 = bf16_ptr(&s.u.ple_tree_snap[0][0][tid]);
+                        s1 = bf16_ptr(&s.u.ple_tree_snap[0][1][tid]);
+                        s2 = bf16_ptr(&s.u.ple_tree_snap[0][2][tid]);
+                    } else if (m == 5u || m == 6u || m == 8u || m == 9u || m == 11u || m == 12u) {
+                        s0 = bf16_ptr(&s.u.ple_tree_snap[1][0][tid]);
+                        s1 = bf16_ptr(&s.u.ple_tree_snap[1][1][tid]);
+                        s2 = bf16_ptr(&s.u.ple_tree_snap[1][2][tid]);
+                    }
+                }
                 const bf16_t x_b = gdn_bf16(m, kQwen4_35bVerifyGdnOffQkv)[ch];
                 const float x = bf16_ptr(&x_b);
                 const float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
@@ -2785,6 +2838,17 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
                     hp[ch] = to_bf16(s0);
                     hp[args.gdn_state.conv_history_stride + ch] = to_bf16(s1);
                     hp[2ull * args.gdn_state.conv_history_stride + ch] = x_b;
+                }
+                if constexpr (kTreeM13) {
+                    if (m == 0u) {
+                        s.u.ple_tree_snap[0][0][tid] = to_bf16(s0);
+                        s.u.ple_tree_snap[0][1][tid] = to_bf16(s1);
+                        s.u.ple_tree_snap[0][2][tid] = x_b;
+                    } else if (m == 1u || m == 2u || m == 3u) {
+                        s.u.ple_tree_snap[1][0][tid] = to_bf16(s0);
+                        s.u.ple_tree_snap[1][1][tid] = to_bf16(s1);
+                        s.u.ple_tree_snap[1][2][tid] = x_b;
+                    }
                 }
                 if (sub_cta >= qk_ctas) {
                     gdn_bf16(m, kQwen4_35bVerifyGdnOffAct)[ch] = act_bf;
@@ -2812,9 +2876,11 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
                     lds_barrier();
                 }
             }
-            cstate[ch] = to_bf16(s0);
-            cstate[args.gdn_state.conv_history_stride + ch] = to_bf16(s1);
-            cstate[2ull * args.gdn_state.conv_history_stride + ch] = to_bf16(s2);
+            if constexpr (!kTreeM13) {
+                cstate[ch] = to_bf16(s0);
+                cstate[args.gdn_state.conv_history_stride + ch] = to_bf16(s1);
+                cstate[2ull * args.gdn_state.conv_history_stride + ch] = to_bf16(s2);
+            }
         } else {
             const uint32_t nb = tc - conv_tasks;
             const float* yprime_split = reinterpret_cast<const float*>(args.scratch + kQwen4_35bVerifyOffYprime);
@@ -2948,8 +3014,31 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
 
         const uint32_t m_beg = args.verify_ctrl->run_begin[r_idx];
         const uint32_t m_len = args.verify_ctrl->run_len[r_idx];
-        for (uint32_t k_i = 0u; k_i < m_len; ++k_i) {
-            const uint32_t m = m_beg + k_i;
+        GlobalPtr<float> tree_snap_g = kTreeM13
+            ? as_global(
+                  reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyTreeGdnSnapOff) +
+                  static_cast<size_t>(v_head) * kWk * 128u + v0 + lane_v4 * 4u)
+            : nullptr;
+        const uint32_t rec_steps = kTreeM13 ? kQwen4_35bTreeM13Rows : m_len;
+        for (uint32_t k_i = 0u; k_i < rec_steps; ++k_i) {
+            const uint32_t m = kTreeM13 ? kQwen4_35bTreeM13DfsOrder[k_i] : (m_beg + k_i);
+            if constexpr (kTreeM13) {
+                if (m == 2u || m == 3u) {
+#pragma unroll
+                    for (uint32_t r = 0u; r < kReps; ++r) {
+                        const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                        s_reg[r] = *reinterpret_cast<ConstGlobalPtr<float4>>(
+                            tree_snap_g + static_cast<size_t>(kk) * 128u);
+                    }
+                } else if (m == 5u || m == 6u || m == 8u || m == 9u || m == 11u || m == 12u) {
+#pragma unroll
+                    for (uint32_t r = 0u; r < kReps; ++r) {
+                        const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                        s_reg[r] = *reinterpret_cast<ConstGlobalPtr<float4>>(
+                            tree_snap_g + kQwen4_35bVerifyTreeGdnSnapSlotFloats + static_cast<size_t>(kk) * 128u);
+                    }
+                }
+            }
             const bf16_t* b_buf = gdn_bf16(m, kQwen4_35bVerifyGdnOffAB);
             const bf16_t* a_buf = b_buf + gdn_val_heads;
             if (tid == 0u) {
@@ -3069,14 +3158,33 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
                 s_reg[r].z = __fmaf_rn(s_reg[r].z, d_t, kr * delta.z);
                 s_reg[r].w = __fmaf_rn(s_reg[r].w, d_t, kr * delta.w);
             }
+            if constexpr (kTreeM13) {
+                if (m == 0u) {
+#pragma unroll
+                    for (uint32_t r = 0u; r < kReps; ++r) {
+                        const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                        *reinterpret_cast<GlobalPtr<float4>>(
+                            tree_snap_g + static_cast<size_t>(kk) * 128u) = s_reg[r];
+                    }
+                } else if (m == 1u || m == 2u || m == 3u) {
+#pragma unroll
+                    for (uint32_t r = 0u; r < kReps; ++r) {
+                        const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                        *reinterpret_cast<GlobalPtr<float4>>(
+                            tree_snap_g + kQwen4_35bVerifyTreeGdnSnapSlotFloats + static_cast<size_t>(kk) * 128u) = s_reg[r];
+                    }
+                }
+            }
             lds_barrier();
         }
-        if (defer_mode == 0u) {
+        if constexpr (!kTreeM13) {
+            if (defer_mode == 0u) {
 #pragma unroll
-            for (uint32_t r = 0u; r < kReps; ++r) {
-                const uint32_t kk = k_wave_base + r * kKStride + lane_k;
-                store_nt_f4(reinterpret_cast<GlobalPtr<float4>>(
-                    state_head_g + static_cast<size_t>(kk) * 128u), s_reg[r]);
+                for (uint32_t r = 0u; r < kReps; ++r) {
+                    const uint32_t kk = k_wave_base + r * kKStride + lane_k;
+                    store_nt_f4(reinterpret_cast<GlobalPtr<float4>>(
+                        state_head_g + static_cast<size_t>(kk) * 128u), s_reg[r]);
+                }
             }
         }
     }
@@ -3132,7 +3240,7 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     grid_barrier(args.ctrl, next_epoch, tid);
 }
 
-template <KVCacheDType kKvDType>
+template <KVCacheDType kKvDType, bool kTreeM13 = false>
 __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs& in_vargs) {
     __shared__ Qwen4VerifySharedMem s;
     __shared__ const mcu::McuBatchMtpGdnAnchorState* s_anchor;
@@ -3181,6 +3289,18 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
             ? (ew.payload.block.codes != nullptr && ew.payload.block.scales != nullptr)
             : (ew.format == kEncBf16 && ew.payload.bf16.data != nullptr);
         bool all_valid = has_table && m_count >= 1u && m_count <= kQwen4_35bVerifyMaxM;
+        if constexpr (kTreeM13) {
+            all_valid = all_valid && (m_count == kQwen4_35bTreeM13Rows);
+            if (all_valid && args.slots != nullptr) {
+                const uint32_t slot0 = args.slots[0];
+                for (uint32_t m = 1u; m < kQwen4_35bTreeM13Rows; ++m) {
+                    if (args.slots[m] != slot0) {
+                        all_valid = false;
+                        break;
+                    }
+                }
+            }
+        }
         if (all_valid) {
             for (uint32_t m = 0u; m < m_count; ++m) {
                 const int32_t tok = args.token_ids[m];
@@ -3226,7 +3346,11 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
         if (blockIdx.x < m_count && tid < 32u) {
             const uint32_t m = blockIdx.x;
             const uint32_t pos_m = args.positions != nullptr ? args.positions[m] : m;
-            const uint32_t rope_pos_m = args.rope_positions != nullptr ? args.rope_positions[m] : pos_m;
+            const uint32_t rope_pos_m = args.rope_positions != nullptr
+                ? args.rope_positions[m]
+                : (kTreeM13
+                       ? ((args.positions != nullptr ? args.positions[0] : 0u) + kQwen4_35bTreeM13Depth[m])
+                       : pos_m);
             const double freq = args.rope_has_inv_freq && args.rope_inv_freq != nullptr
                 ? args.rope_inv_freq[tid]
                 : 1.0 / pow(static_cast<double>(args.rope_theta), static_cast<double>(tid) / 32.0);
@@ -3300,7 +3424,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     gemm_mode = kGemmLinearPack;
                     break;
                 case 2u:
-                    bm_run_ple_tail(
+                    bm_run_ple_tail<kTreeM13>(
                         args, ld, sc_bf16(h_cur_off), sc_bf16(h_nxt_off),
                         m_p, s.base_epoch, s, cta, p_tid);
                     { uint32_t t = h_cur_off; h_cur_off = h_nxt_off; h_nxt_off = t; }
@@ -3410,40 +3534,55 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 }
                 case 9u:
                     if (ld.is_gdn) {
-                        bm_run_gdn_core_verify(args, s_anchor, ld, m_p, s.base_epoch, s, cta, p_tid);
+                        bm_run_gdn_core_verify<kTreeM13>(args, s_anchor, ld, m_p, s.base_epoch, s, cta, p_tid);
                         w_idx = ld.w_attn4;
                         lin_in_off = kQwen4_35bVerifyOffUnion + kQwen4_35bVerifyGdnOffGated;
                         lin_in_m_stride = kQwen4_35bVerifyGdnTokStride / 2u;
                     } else {
                         if constexpr (kKvDType == KVCacheDType::FP8_E4M3) {
-                            const uint32_t run_count = uniform_u32(args.verify_ctrl->run_count);
-                            uint32_t max_len = 0u;
-                            for (uint32_t r = 0u; r < run_count; ++r) {
-                                const uint32_t rl = uniform_u32(args.verify_ctrl->run_len[r]);
-                                if (rl > max_len) max_len = rl;
-                            }
-                            for (uint32_t d = 0u; d < max_len; ++d) {
-                                for (uint32_t r0 = 0u; r0 < run_count; r0 += 8u) {
-                                    uint32_t wave_n = 0u;
-                                    uint64_t wave_lo = 0ull;
-                                    for (uint32_t ri = 0u; ri < 8u && (r0 + ri) < run_count; ++ri) {
-                                        const uint32_t r = r0 + ri;
-                                        const uint32_t rl = uniform_u32(args.verify_ctrl->run_len[r]);
-                                        if (d < rl) {
-                                            const uint32_t m_row = uniform_u32(args.verify_ctrl->run_begin[r]) + d;
-                                            wave_lo |= static_cast<uint64_t>(m_row) << (wave_n * 8u);
-                                            ++wave_n;
+                            if constexpr (kTreeM13) {
+                                constexpr uint64_t kWave0Lo =
+                                    (0ull << 0u) | (1ull << 8u) | (2ull << 16u) | (3ull << 24u) |
+                                    (4ull << 32u) | (5ull << 40u) | (6ull << 48u) | (7ull << 56u);
+                                constexpr uint64_t kWave1Lo =
+                                    (8ull << 0u) | (9ull << 8u) | (10ull << 16u) | (11ull << 24u) |
+                                    (12ull << 32u);
+                                mcu_run_qsa_core_batch_impl<kKvDType, false, false, true>(
+                                    args, ld, s, s.base_epoch, bm_scalar_u32(cta),
+                                    bm_vector_u32(p_tid), 8u, kWave0Lo, false);
+                                mcu_run_qsa_core_batch_impl<kKvDType, false, false, true>(
+                                    args, ld, s, s.base_epoch, bm_scalar_u32(cta),
+                                    bm_vector_u32(p_tid), 5u, kWave1Lo, false);
+                            } else {
+                                const uint32_t run_count = uniform_u32(args.verify_ctrl->run_count);
+                                uint32_t max_len = 0u;
+                                for (uint32_t r = 0u; r < run_count; ++r) {
+                                    const uint32_t rl = uniform_u32(args.verify_ctrl->run_len[r]);
+                                    if (rl > max_len) max_len = rl;
+                                }
+                                for (uint32_t d = 0u; d < max_len; ++d) {
+                                    for (uint32_t r0 = 0u; r0 < run_count; r0 += 8u) {
+                                        uint32_t wave_n = 0u;
+                                        uint64_t wave_lo = 0ull;
+                                        for (uint32_t ri = 0u; ri < 8u && (r0 + ri) < run_count; ++ri) {
+                                            const uint32_t r = r0 + ri;
+                                            const uint32_t rl = uniform_u32(args.verify_ctrl->run_len[r]);
+                                            if (d < rl) {
+                                                const uint32_t m_row = uniform_u32(args.verify_ctrl->run_begin[r]) + d;
+                                                wave_lo |= static_cast<uint64_t>(m_row) << (wave_n * 8u);
+                                                ++wave_n;
+                                            }
                                         }
-                                    }
-                                    if (wave_n > 0u) {
-                                        mcu_run_qsa_core_batch_impl<kKvDType>(
-                                            args, ld, s, s.base_epoch, bm_scalar_u32(cta),
-                                            bm_vector_u32(p_tid), wave_n, wave_lo, false);
+                                        if (wave_n > 0u) {
+                                            mcu_run_qsa_core_batch_impl<kKvDType>(
+                                                args, ld, s, s.base_epoch, bm_scalar_u32(cta),
+                                                bm_vector_u32(p_tid), wave_n, wave_lo, false);
+                                        }
                                     }
                                 }
                             }
                         } else {
-                            qsa_batch_prepare_and_index<kKvDType, 1u>(
+                            qsa_batch_prepare_and_index<kKvDType, 1u, kTreeM13>(
                                 args, ld, m_p, s, s.base_epoch, bm_scalar_u32(cta), bm_vector_u32(p_tid));
                             for (uint32_t m0 = 0u; m0 < m_p; m0 += kQwen4_35bVerifyQsaTileM) {
                                 const uint32_t batch_n = (m_p - m0) > kQwen4_35bVerifyQsaTileM
@@ -3455,7 +3594,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                                     if (b < 8u) active_lo |= mv << (b * 8u);
                                     else active_hi |= mv << ((b - 8u) * 8u);
                                 }
-                                run_qsa_core_batch<kKvDType, 1u, true, true, true>(
+                                run_qsa_core_batch<kKvDType, 1u, true, true, true, kTreeM13>(
                                     args, ld, s, s.base_epoch, bm_scalar_u32(cta), bm_vector_u32(p_tid),
                                     batch_n, active_lo, active_hi, 3u);
                             }
@@ -4870,7 +5009,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_fp8(const mcu::McuBatchMtpDraftArgs
     }
 }
 
-template <KVCacheDType DType>
+template <KVCacheDType DType, bool kTreeM13 = false>
 __device__ __forceinline__ void bm_verify_coop_dispatch(const mcu::McuBatchMtpVerifyArgs* a) {
     __shared__ uint64_t* counter;
     if (threadIdx.x == 0u) {
@@ -4878,7 +5017,7 @@ __device__ __forceinline__ void bm_verify_coop_dispatch(const mcu::McuBatchMtpVe
         counter = mcu::mcu_chain_valid(record) ? record->ctr : nullptr;
     }
     mcu::mcu_chain_wait_1d<true>();
-    bm_verify_body<DType>(*a);
+    bm_verify_body<DType, kTreeM13>(*a);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (bm_vector_u32(threadIdx.x) == 0u && counter != nullptr) {
@@ -4888,17 +5027,32 @@ __device__ __forceinline__ void bm_verify_coop_dispatch(const mcu::McuBatchMtpVe
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_rotg4(const mcu::McuBatchMtpVerifyArgs* a) {
-    bm_verify_coop_dispatch<KVCacheDType::ROTG4>(a);
+    bm_verify_coop_dispatch<KVCacheDType::ROTG4, false>(a);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_bf16(const mcu::McuBatchMtpVerifyArgs* a) {
-    bm_verify_coop_dispatch<KVCacheDType::BF16>(a);
+    bm_verify_coop_dispatch<KVCacheDType::BF16, false>(a);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_fp8(const mcu::McuBatchMtpVerifyArgs* a) {
-    bm_verify_coop_dispatch<KVCacheDType::FP8_E4M3>(a);
+    bm_verify_coop_dispatch<KVCacheDType::FP8_E4M3, false>(a);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_rotg4(const mcu::McuBatchMtpVerifyArgs* a) {
+    bm_verify_coop_dispatch<KVCacheDType::ROTG4, true>(a);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_bf16(const mcu::McuBatchMtpVerifyArgs* a) {
+    bm_verify_coop_dispatch<KVCacheDType::BF16, true>(a);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_fp8(const mcu::McuBatchMtpVerifyArgs* a) {
+    bm_verify_coop_dispatch<KVCacheDType::FP8_E4M3, true>(a);
 }
 
 extern "C" __global__ __launch_bounds__(128)

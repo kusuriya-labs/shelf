@@ -1874,8 +1874,13 @@ static uint32_t mcu_shadow_ngram_cap() noexcept {
         ? value : 0u;
 }
 
+static uint32_t mcu_tree_m13_drafts_cap() noexcept {
+    const char* env = std::getenv("SHELF_MCU_MTP_TREE_M13");
+    return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) ? 13u : 0u;
+}
+
 static uint32_t effective_verify_drafts(const MtpDrafterConfig& options) noexcept {
-    return std::max(options.verify_drafts(), mcu_elastic_k_cap());
+    return std::max({options.verify_drafts(), mcu_elastic_k_cap(), mcu_shadow_ngram_cap(), mcu_tree_m13_drafts_cap()});
 }
 
 std::size_t mtp_drafter_reserve_bytes(const MtpDraftGeometry& geometry,
@@ -4272,8 +4277,9 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
             ? (std::strcmp(ngram_env, "0") != 0)
             : ngram_requested;
     const uint32_t shadow_cap = effective_ngram ? mcu_shadow_ngram_cap() : 0u;
+    const uint32_t tree_m13_cap = mcu_tree_m13_drafts_cap();
     const uint32_t peak_verify_count =
-        std::min(max_verify_rows, 1u + std::max({drafts, elastic_k_env, shadow_cap}));
+        std::min(max_verify_rows, 1u + std::max({drafts, elastic_k_env, shadow_cap, tree_m13_cap}));
     ::shelf::execution::McuMtpVerifyTail mcu_tail{};
     mcu_tail.runtime = target.mcu_mtp_runtime;
     if (target.external_input_preparer) {

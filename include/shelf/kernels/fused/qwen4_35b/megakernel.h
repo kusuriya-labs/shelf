@@ -197,7 +197,7 @@ struct alignas(64) Qwen4_35bVerifyCtrl {
     uint32_t run_len[kQwen4_35bVerifyMaxM];
     uint32_t run_slot[kQwen4_35bVerifyMaxM];
     uint32_t qsa_batch_sel_cnt[kQwen4_35bVerifyMaxM];
-    uint32_t qsa_batch_sel_blocks[kQwen4_35bVerifyMaxM][kQwen4_35bIdxTopK + 1u];
+    uint32_t qsa_batch_sel_blocks[kQwen4_35bVerifyMaxM][kQwen4_35bIdxTopK + 3u];
     uint32_t qsa_batch_sel_coarse_cnt[kQwen4_35bVerifyMaxM];
     uint32_t qsa_batch_sel_coarse[kQwen4_35bVerifyMaxM][kQwen4_35bIdxTopK + 1u];
 };
@@ -287,6 +287,40 @@ inline constexpr size_t kQwen4_35bVerifyTotalFixedScratchBytes =
     kQwen4_35bVerifyOffAttnPartials +
     kQwen4_35bVerifyAttnPartialSlots * 8u * 258u * sizeof(float);
 
+inline constexpr uint32_t kQwen4_35bTreeM13Rows = 13u;
+inline constexpr uint32_t kQwen4_35bTreeM13Parent[kQwen4_35bTreeM13Rows] = {
+    0u, 0u, 0u, 0u, 1u, 1u, 1u, 2u, 2u, 2u, 3u, 3u, 3u,
+};
+inline constexpr uint32_t kQwen4_35bTreeM13Depth[kQwen4_35bTreeM13Rows] = {
+    0u, 1u, 1u, 1u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
+};
+inline constexpr uint32_t kQwen4_35bTreeM13DfsOrder[kQwen4_35bTreeM13Rows] = {
+    0u, 1u, 4u, 5u, 6u, 2u, 7u, 8u, 9u, 3u, 10u, 11u, 12u,
+};
+inline constexpr uint32_t kQwen4_35bTreeM13AncMask[kQwen4_35bTreeM13Rows] = {
+    (1u << 0u),
+    (1u << 0u) | (1u << 1u),
+    (1u << 0u) | (1u << 2u),
+    (1u << 0u) | (1u << 3u),
+    (1u << 0u) | (1u << 1u) | (1u << 4u),
+    (1u << 0u) | (1u << 1u) | (1u << 5u),
+    (1u << 0u) | (1u << 1u) | (1u << 6u),
+    (1u << 0u) | (1u << 2u) | (1u << 7u),
+    (1u << 0u) | (1u << 2u) | (1u << 8u),
+    (1u << 0u) | (1u << 2u) | (1u << 9u),
+    (1u << 0u) | (1u << 3u) | (1u << 10u),
+    (1u << 0u) | (1u << 3u) | (1u << 11u),
+    (1u << 0u) | (1u << 3u) | (1u << 12u),
+};
+inline constexpr size_t kQwen4_35bVerifyTreeGdnSnapOff =
+    kQwen4_35bVerifyOffUnion + 16ull * kQwen4_35bVerifyGdnTokStride;
+inline constexpr size_t kQwen4_35bVerifyTreeGdnSnapSlotFloats =
+    static_cast<size_t>(kQwen4_35bGdnValHeads) * 128ull * 128ull;
+inline constexpr size_t kQwen4_35bVerifyTreeGdnSnapBytes =
+    2ull * kQwen4_35bVerifyTreeGdnSnapSlotFloats * sizeof(float);
+
+static_assert(kQwen4_35bVerifyTreeGdnSnapOff + kQwen4_35bVerifyTreeGdnSnapBytes <=
+              kQwen4_35bVerifyOffAttnPartials);
 static_assert(kQwen4_35bVerifyQsaTileM <= kQwen4_35bVerifyTileM);
 static_assert(kQwen4_35bVerifyAttnPartialSlots >=
               static_cast<size_t>(kQwen4_35bVerifyQsaTileM) * 2u * kQwen4_35bAttnSplits);

@@ -110,6 +110,8 @@ inline constexpr const char* kGpuMcuQwen4VerifyFp8M5Symbol =
     "shelf_gpu_mcu_qwen4_35b_verify_fp8_m5";
 inline constexpr const char* kGpuMcuQwen4MtpDraftFp8Symbol =
     "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8";
+inline constexpr const char* kGpuMcuQwen4MtpDraftTreeD2Fp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_mtp_draft_tree_d2_fp8";
 inline constexpr const char* kGpuMcuHeadScreenRotatePrepSymbol =
     "shelf_gpu_mcu_head_screen_rotate_prep";
 inline constexpr const char* kGpuMcuHeadScreenFwdR1Symbol =
@@ -219,6 +221,28 @@ struct alignas(16) McuMtpRollbackArgs {
     uint64_t kv_bf16_elems_per_layer = 0u;
     uint64_t kv_bf16_elems_per_page = 0u;
     uint64_t kv_bf16_elems_per_token = 0u;
+    uint32_t tree_commit_mode = 0u;
+    uint32_t tree_commit_count = 0u;
+    uint32_t tree_commit_base_pos = 0u;
+    uint32_t tree_commit_nodes[3]{};
+    uint32_t kv_copy_count = 0u;
+    uint32_t kv_copy_src_pos2 = 0u;
+    uint32_t kv_copy_dst_pos2 = 0u;
+    ::shelf::bf16_t* qsa_pooled_base = nullptr;
+    uint16_t* qsa_pooled_scales_base = nullptr;
+    ::shelf::bf16_t* qsa_coarse_base = nullptr;
+    const ::shelf::bf16_t* qsa_idx_k_norm[16]{};
+    const double* rope_inv_freq = nullptr;
+    uint64_t qsa_pooled_slot_stride = 0u;
+    uint64_t qsa_pooled_layer_stride = 0u;
+    uint64_t qsa_coarse_slot_stride = 0u;
+    uint64_t qsa_coarse_layer_stride = 0u;
+    uint32_t qsa_compress_ratio = 4u;
+    uint32_t qsa_max_blocks = 0u;
+    uint32_t qsa_max_coarse_blocks = 0u;
+    uint32_t qsa_index_dtype = 0u;
+    uint32_t rope_has_inv_freq = 0u;
+    float rope_theta = 1000000.0f;
 };
 
 struct alignas(16) McuPleGatherArgs {
@@ -307,6 +331,46 @@ struct alignas(16) McuTop2TreeState {
     uint32_t probe_d1_low_top2 = 0u;
 };
 
+struct alignas(16) McuTreeM13State {
+    uint32_t enabled = 0u;
+    uint32_t active = 0u;
+    uint32_t kv_copy_eligible = 0u;
+    uint32_t sink_tokens = 0u;
+    uint32_t verify_var_tree_m13 = 0u;
+    uint32_t draft_var_single = 10u;
+    uint32_t draft_var_tree_d2 = 0u;
+    uint32_t draft1_pc = 11u;
+    uint32_t draft1_hs_rot_pc = 13u;
+    uint32_t draft1_hs_fwd_pc = 14u;
+    uint32_t draft1_hs_pick_pc = 15u;
+    uint32_t draft1_hs_dedup_pc = 21u;
+    uint32_t draft1_hs_refine_pc = 16u;
+    uint32_t draft1_hs_fwd_var_r1 = 11u;
+    uint32_t draft1_hs_fwd_var_r4 = 3u;
+    uint32_t draft1_hs_hot = 16u;
+    uint32_t draft1_hs_max_unique = 48u;
+    uint32_t draft_fuse_rot = 0u;
+    uint32_t default_draft_gumbel_coupling = 0u;
+    uint32_t draft_vocab = 0u;
+    uint32_t* draft0_hs_full_screen_ptr = nullptr;
+    float** draft0_hs_full_logits_ptr = nullptr;
+    uint32_t* draft1_hs_rows_ptr = nullptr;
+    uint32_t* draft1_hs_max_unique_ptr = nullptr;
+    uint32_t* draft1_hs_full_screen_ptr = nullptr;
+    float** draft1_hs_full_logits_ptr = nullptr;
+    float* draft_cand_logits = nullptr;
+    const int32_t* hs3_unique_blocks = nullptr;
+    const uint64_t* hs3_row_masks = nullptr;
+    const uint32_t* hs3_unique_count = nullptr;
+    ::shelf::bf16_t* draft1_hidden_in = nullptr;
+    uint32_t rounds = 0u;
+    uint32_t d1_hits = 0u;
+    uint32_t d2_hits = 0u;
+    uint32_t d1_non_top1_rescues = 0u;
+    uint32_t d2_non_top1_rescues = 0u;
+    int32_t tree_spec_scratch[2]{};
+};
+
 static constexpr uint32_t kMcuDraftHotMaxBlocks = 64u;
 
 struct alignas(16) McuDraftHotVocabState {
@@ -372,6 +436,11 @@ struct alignas(64) McuMtpAcceptOutput {
     uint32_t final_ngram_fail_streak = 0u;
     uint32_t draft_hot_hits = 0u;
     uint32_t draft_hot_misses = 0u;
+    uint32_t tree_m13_rounds = 0u;
+    uint32_t tree_m13_d1_hits = 0u;
+    uint32_t tree_m13_d2_hits = 0u;
+    uint32_t tree_m13_d1_non_top1_rescues = 0u;
+    uint32_t tree_m13_d2_non_top1_rescues = 0u;
 };
 
 static constexpr uint32_t kMcuMultiWgpMaxRows = 16u;
@@ -407,6 +476,8 @@ struct alignas(16) McuMultiWgpSamplingArgs {
     uint32_t mode = 0u;
     uint32_t parts = kMcuMultiWgpParts;
     uint32_t max_rows = kMcuMultiWgpMaxRows;
+    uint32_t tree_m13_mode = 0u;
+    uint32_t reserved0 = 0u;
 };
 
 struct alignas(16) McuMtpAcceptArgs;
@@ -468,6 +539,8 @@ struct alignas(16) McuMtpDraftStepArgs {
     uint32_t verify_var_m16 = 19u;
     uint32_t ngram_max_drafts = 0u;
     uint32_t verify_var_m5 = 22u;
+    McuTreeM13State* tree_m13 = nullptr;
+    McuMultiWgpSamplingArgs* multi_wgp_sampling = nullptr;
 };
 
 struct alignas(16) McuMtpAcceptArgs {
@@ -522,6 +595,7 @@ struct alignas(16) McuMtpAcceptArgs {
     uint32_t* draft_loop_step_ptr = nullptr;
     uint32_t* prev_full_accept_ptr = nullptr;
     uint32_t base_drafts = 2u;
+    McuTreeM13State* tree_m13 = nullptr;
 };
 
 inline constexpr uint32_t mcu_mtp_verify_max_rows_cap(
