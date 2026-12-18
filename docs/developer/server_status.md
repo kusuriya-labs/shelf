@@ -18,6 +18,7 @@ shelf-server
     ├── responses_protocol.py   Responses API validation / wire encoding
     ├── anthropic_protocol.py   Messages の入力検証と JSON 応答の変換
     ├── anthropic_service.py    Messages の SSE イベント生成
+    ├── mistral5_vision.py      Pixtral の前処理・CPU 推論・SHLFMM01 書き込み
     ├── vision_encoder.py       Qwen4 Vision 検証・前処理・3D M-RoPE・SHLFMM02 書込み
     ├── chat_service.py         HF messages -> chat template -> compute -> response parser
     ├── replica_router.py       multi-replica DP router (prefix affinity + load balance)
@@ -87,6 +88,14 @@ DP 起動時の PLE テーブルはサーバーが作る匿名 memfd に置く�
 Chat Completions、Responses、Messages は本文長が既知で 16 MiB を超える場合、読み込み前に HTTP 413 を返す。長さ不明の転送でも aiohttp が読み込み中に上限を検査する。Messages の超過エラーは `request_too_large` である。
 
 HTTP サーバーは `handler_cancellation=True` で起動する。SSE の出力待ちでも切断時に生成処理へキャンセルが伝わり、ストリームを `finally` で閉じる。Messages の正常終了は `message_delta` と `message_stop`、配信開始後の異常終了は `error` で通知する。
+
+## Mistral 5 Vision と stdio ペイロード契約
+
+`--vision` を指定すると、compute は画像構成と全層の重み名を確認し、対応時に `vision_supported=true`、`vision_gpu=false`、`vision_payload_format=SHLFMM01` を通知する。サーバーは Tekken と画像設定の一致、重みの形と型を検査する。テキストのみの起動では画像重みを展開しない。
+
+- Tekken v15 はテキストの後に画像が 1 枚だけある場合に画像を先頭へ移す。複数画像では入力順を維持する。画像ごとに、統合後の列数の `[IMG]`（10）と行末の `[IMG_BREAK]`（12）を繰り返し、最後の区切りを `[IMG_END]`（13）に替える。事前の長さ検査には区切りを含める。
+- 白背景の RGB を OpenCV の面積補間で変換する。各成分を 255 で割り、平均 (0.48145466, 0.4578275, 0.40821073)、標準偏差 (0.26862954, 0.26130258, 0.27577711) で正規化する。各画像を独立に処理し、2 次元 RoPE では偶数番の周波数を行、奇数番を列に割り当てる。正規化後にチャネルごとに 2 × 2 パッチをまとめ、線形射影と tanh 近似の GELU を使うアダプターを通す。
+- 共通の SHLFMM01 には `[IMG]` の絶対位置と BF16 の埋め込みを格納する。位置の 3 軸には同じ連番を入れ、`mrope_delta` は 0。テキスト側は通常の 1 次元位置を使う。各ランクはチャンク内の連続する画像行を作業領域に転送し、主層の全残差経路と 1 トークン先の MTP 入力に適用する。画像付き Prefill ではグラフの記録と再生を行わず、デコードでは通常のグラフを使う。
 
 ## Qwen4 Vision と stdio ペイロード契約
 
@@ -215,4 +224,4 @@ compute は request が完了するたびに stderr へ 1 行を出す。server 
 - `Full JSON Schema semantics` は保証しない。非 strict tool の schema は chat template へ
   説明として渡すだけである。strict tool は対応する subset を生成時に制約する。
 - embeddings / audio / realtime API / TLS termination /
-  multi-model hot loading は対象外。Vision は単一 GPU MTP（`TP=1, EP=1, PP=1`・DFlash2/grammar 非併用・OpenAI Chat Completions の base64 `image_url`）のオプトイン構成のみ対応する。
+  multi-model hot loading は対象外。Qwen4 Vision は単一 GPU MTP（`TP=1, EP=1, PP=1`・DFlash2/grammar 非併用・OpenAI Chat Completions の base64 `image_url`）のオプトイン構成のみ対応する。

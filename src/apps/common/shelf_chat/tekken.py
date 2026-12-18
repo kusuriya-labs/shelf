@@ -95,6 +95,46 @@ def _bpe_merge_bytes(piece: bytes, ranks: dict[bytes, int]) -> list[int]:
     return out
 
 
+def pixtral_size(h: int, w: int, maximum: int, factor: int) -> tuple[int, int]:
+    ratio = max(h, w) / maximum
+    if ratio > 1:
+        h, w = max(1, round(h / ratio)), max(1, round(w / ratio))
+    return ((h - 1) // factor + 1) * factor, ((w - 1) // factor + 1) * factor
+
+
+def _data_url_grid(item, config):
+    from io import BytesIO
+    from PIL import Image
+
+    url = item.get("url") if isinstance(item, dict) else item
+    if not isinstance(url, str) or not url.startswith("data:image/") or ";base64," not in url:
+        raise ValueError("expected a base64 image data URL")
+    raw = base64.b64decode("".join(url.split(";base64,", 1)[1].split()), validate=True)
+    patch = config["image_patch_size"]
+    with Image.open(BytesIO(raw), formats=("PNG", "JPEG", "WEBP", "GIF", "BMP")) as image:
+        h, w = pixtral_size(image.height, image.width, config["max_image_size"],
+                             patch * config["spatial_merge_size"])
+    return 1, h // patch, w // patch
+
+
+def expand_image_tokens(ids: Sequence[int], grids: Sequence[tuple[int, int, int]],
+                        merge: int) -> list[int]:
+    if ids.count(10) != len(grids):
+        raise ValueError("image placeholder count mismatch")
+    expanded = []
+    images = iter(grids)
+    for token in ids:
+        if token != 10:
+            expanded.append(token)
+            continue
+        t, height, width = next(images)
+        if t != 1 or min(height, width, merge) <= 0 or height % merge or width % merge:
+            raise ValueError("invalid Pixtral patch grid")
+        expanded.extend(([10] * (width // merge) + [12]) * (height // merge))
+        expanded[-1] = 13
+    return expanded
+
+
 class TekkenV15Tokenizer:
     """Pure-Python Tekken v15 (n4-v6) byte-level BPE tokenizer and V15 chat template."""
 
@@ -104,6 +144,7 @@ class TekkenV15Tokenizer:
         if not isinstance(data, dict) or not isinstance(data.get("config"), dict):
             raise ValueError("missing Tekken configuration")
         cfg = data["config"]
+        self.image_config = data.get("image")
         self.version = cfg.get("version")
         self.num_special_tokens = cfg.get("default_num_special_tokens")
         self.vocab_size = cfg.get("default_vocab_size")
@@ -148,6 +189,10 @@ class TekkenV15Tokenizer:
                     9: "[TOOL_CALLS]", 17: "[SYSTEM_PROMPT]", 18: "[/SYSTEM_PROMPT]",
                     32: "[ARGS]", 34: "[THINK]", 35: "[/THINK]",
                     36: "[MODEL_SETTINGS]", 37: "[/MODEL_SETTINGS]"}
+        if self.image_config:
+            required.update({10: "[IMG]", 12: "[IMG_BREAK]", 13: "[IMG_END]"})
+            if not {10, 12, 13}.issubset(self.control_ids):
+                raise ValueError("invalid Tekken image control tokens")
         if (any(self.special_id_to_str.get(k) != v for k, v in required.items())
                 or not {1, 2}.issubset(self.control_ids)):
             raise ValueError("invalid Tekken v15 special token mapping")
@@ -363,6 +408,7 @@ class TekkenV15Tokenizer:
         enable_thinking: bool = True,
         reasoning_effort: Optional[str] = None,
         preserve_thinking: bool = True,
+        image_grids: Optional[Sequence[tuple[int, int, int]]] = None,
         **_: Any,
     ) -> list[int] | str:
         effort: Optional[str] = None
@@ -396,6 +442,7 @@ class TekkenV15Tokenizer:
             tokens.extend(self._encode_plain("\n\n".join(system_chunks)))
             tokens.append(self.system_close_id)
 
+        url_grids = []
         first_user_seen = False
         for msg in body_messages:
             role = msg.get("role")
@@ -417,7 +464,23 @@ class TekkenV15Tokenizer:
                     if effort is not None:
                         tokens.extend(self._encode_settings(effort))
                 tokens.append(self.inst_open_id)
-                tokens.extend(self._encode_plain(text))
+                if isinstance(content, list) and any(p.get("type") in ("image", "image_url") for p in content):
+                    if not self.image_config:
+                        raise ValueError("Tekken has no image configuration")
+                    if content[-1].get("type") in ("image", "image_url") and all(
+                            p.get("type") == "text" for p in content[:-1]):
+                        content = [content[-1], *content[:-1]]
+                    for part in content:
+                        if part.get("type") in ("image", "image_url"):
+                            if part.get("type") == "image_url" and image_grids is None:
+                                url_grids.append(_data_url_grid(part.get("image_url"), self.image_config))
+                            tokens.append(10)
+                        elif part.get("type") == "text":
+                            tokens.extend(self._encode_plain(part["text"]))
+                        else:
+                            raise ValueError("unsupported Tekken content part")
+                else:
+                    tokens.extend(self._encode_plain(text))
                 tokens.append(self.inst_close_id)
             elif role == "assistant":
                 reasoning_text = msg.get("reasoning_content") or msg.get("reasoning")
@@ -450,6 +513,11 @@ class TekkenV15Tokenizer:
                 tokens.append(self.think_open_id)
                 tokens.append(self.think_close_id)
 
+        if image_grids is not None or url_grids:
+            if not self.image_config:
+                raise ValueError("Tekken has no image configuration")
+            tokens = expand_image_tokens(tokens, image_grids if image_grids is not None else url_grids,
+                                         self.image_config["spatial_merge_size"])
         if tokenize:
             return tokens
         return self.decode(tokens, skip_special_tokens=False)

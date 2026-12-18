@@ -625,3 +625,100 @@ def test_mistral5_structured_http(tmp_path: Path) -> None:
         assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in log.getvalue()
 
     asyncio.run(asyncio.wait_for(check(), 180))
+
+
+@pytest.mark.skipif(os.environ.get("SHELF_RUN_MISTRAL5_GPU_TESTS") != "1",
+                    reason="GPU スケジューラー経由で実行する")
+def test_mistral5_vision_http(tmp_path: Path) -> None:
+    import base64
+    import concurrent.futures
+    import io
+    import socket
+    import urllib.request
+    from PIL import Image
+
+    binary = _find_shelf_compute_binary()
+    assert binary is not None
+    server = binary.with_name("shelf-server")
+    supplied = os.environ.get("SHELF_TEST_MISTRAL5_VISION_DIR")
+    if supplied:
+        models = [Path(supplied) / kind for kind in ("native", "exl3")]
+        assert (models[1] / "quantization_config.json").is_file()
+    else:
+        models = [tmp_path / "native"]
+        m5fix.generate_mini_checkpoint(models[0], seed=42, include_vision=True, include_mtp=True,
+                                      dsa_topk=128, expert_latent_dim=128)
+
+    def image(color):
+        data = io.BytesIO()
+        Image.new("RGB", (112, 112), color).save(data, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()
+        return {"type": "image_url", "image_url": {"url": url}}
+
+    red, blue = image("red"), image("blue")
+    for model in models:
+        for slots, drafts in ((1, 0), (1, 2), (4, 0), (4, 2)):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            label = f"{model.name}-c{slots}-k{drafts}"
+            log = tmp_path / (label + ".log")
+            trace = tmp_path / (label + ".ids")
+            addr = f"http://127.0.0.1:{port}/v1/"
+            cmd = [str(server), "--compute", str(binary), "--model-dir", str(model), "--vision",
+                   "--device", "0", "--port", str(port), "--max-seq-len", "256",
+                   "--max-concurrent-requests", str(slots), "--prefix-cache", str(int(slots > 1)),
+                   "--prefix-cache-save-interval", "16", "--mtp-drafts", str(drafts)]
+            env = dict(os.environ, SHELF_SERVER_TOKEN_LOG=str(trace), SHELF_MISTRAL5_MAX_BATCH_ROWS="8")
+            with log.open("w") as output:
+                proc = subprocess.Popen(cmd, env=env, stdout=output, stderr=subprocess.STDOUT)
+            try:
+                deadline = time.monotonic() + 90
+                while "Ready." not in log.read_text():
+                    assert proc.poll() is None and time.monotonic() < deadline, log.read_text()
+                    time.sleep(0.1)
+                with urllib.request.urlopen(addr + "meta", timeout=30) as response:
+                    meta = json.load(response)
+                assert meta["vision_supported"] and meta["vision_backend"] == "cpu"
+                assert meta["prefix_cache"] == (slots > 1)
+                assert bool(meta["speculative"]) == bool(drafts)
+
+                def post(parts, stream=False):
+                    payload = {"model": "shelf", "messages": [{"role": "user", "content": parts}],
+                               "stream": stream, "temperature": 0, "max_tokens": 12,
+                               "ignore_eos": True, "enable_thinking": False}
+                    req = urllib.request.Request(addr + "chat/completions", json.dumps(payload).encode(),
+                                                 {"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=90) as response:
+                        body = response.read().decode()
+                        assert response.status == 200
+                    if stream:
+                        lines = [line for line in body.splitlines() if line]
+                        assert lines.pop() == "data: [DONE]", body
+                        chunks = [json.loads(line.removeprefix("data: ")) for line in lines]
+                        assert all("error" not in chunk for chunk in chunks), body
+                        assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+                    else:
+                        obj = json.loads(body)
+                        assert obj["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+                        assert obj["choices"][0]["finish_reason"] == "length"
+                        return obj["choices"][0]["message"]
+
+                answers = [post([red]), post([blue]), post([red], True), post([blue], True)]
+                ids = trace.read_text().splitlines()
+                print("Vision HTTP", label, ids)
+                assert len(ids) == 4 and ids[:2] == ids[2:] and ids[0] != ids[1]
+                assert answers[0] != answers[1]
+                if slots > 1:
+                    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+                        parallel = list(pool.map(post, ([red], [blue], [red, blue])))
+                    assert parallel[:2] == answers[:2]
+                with urllib.request.urlopen(addr + "meta", timeout=30) as response:
+                    meta = json.load(response)
+                assert meta["inflight"] == meta["queued"] == 0
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait(timeout=45)
+                print(log.read_text())
+            assert proc.returncode == 0 and "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in log.read_text()

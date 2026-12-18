@@ -320,6 +320,7 @@ def inspect_image_bytes(
     merge_size: int = 2,
     min_pixels: int = DEFAULT_MIN_PIXELS,
     max_pixels: int = DEFAULT_MAX_PIXELS,
+    resize=None,
 ) -> VisionImagePlan:
     """Inspect image headers without decoding full RGB pixels; enforces DoS and MIME checks."""
     Image, UnidentifiedImageError = require_pil()
@@ -369,7 +370,8 @@ def inspect_image_bytes(
                 f"total source image pixels ({total_source_pixels}) exceed limit {total_pix_limit}"
             )
 
-        rh, rw = smart_resize(h, w, factor=factor, min_pixels=min_pixels, max_pixels=max_pixels)
+        rh, rw = (resize(h, w) if resize else
+                  smart_resize(h, w, factor=factor, min_pixels=min_pixels, max_pixels=max_pixels))
         grid_h = rh // patch_size
         grid_w = rw // patch_size
         patches = grid_h * grid_w
@@ -391,7 +393,7 @@ def inspect_image_bytes(
     )
 
 
-def decode_pil_image(raw_bytes: bytes, *, declared_media_type: str | None = None):
+def decode_pil_image(raw_bytes: bytes, *, declared_media_type: str | None = None, white_background=False):
     """Decode single image bytes to RGB PIL Image (frame 0 only for animated formats)."""
     Image, UnidentifiedImageError = require_pil()
     per_img_pix_limit = max_source_pixels_per_image()
@@ -408,6 +410,11 @@ def decode_pil_image(raw_bytes: bytes, *, declared_media_type: str | None = None
             if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
                 img.seek(0)
             img.load()
+            if white_background and img.mode != "RGB":
+                rgba = img.convert("RGBA")
+                rgb = Image.new("RGB", img.size, "white")
+                rgb.paste(rgba, mask=rgba.getchannel("A"))
+                return rgb
             return img.convert("RGB")
     except Image.DecompressionBombError as exc:
         raise ValueError(f"image exceeds pixel limit: {exc}") from exc

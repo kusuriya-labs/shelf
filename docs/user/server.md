@@ -8,7 +8,7 @@
     --port 8123
 ```
 
-[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば `shelf-compute` 側の既定解決により自動で使う。`--kv-cache-dtype` と `--mtp-kv-cache-dtype` で主層と MTP 層の [KV 形式](compute.md#mistral-5-のテキスト生成) を個別に指定できる。主層が既定の `rotg4:k4v4:s16` の場合、MTP は `fp8` を使う。`/v1/meta` の `kv_cache_dtype` と `mtp_kv_cache_dtype` で実際の形式を確認できる。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` または `--mtp-drafts 0` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力と外部の投機モデルには対応しない。
+[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば `shelf-compute` 側の既定解決により自動で使う。`--kv-cache-dtype` と `--mtp-kv-cache-dtype` で主層と MTP 層の [KV 形式](compute.md#mistral-5-のテキスト生成) を個別に指定できる。主層が既定の `rotg4:k4v4:s16` の場合、MTP は `fp8` を使う。`/v1/meta` の `kv_cache_dtype` と `mtp_kv_cache_dtype` で実際の形式を確認できる。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` または `--mtp-drafts 0` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力は `--vision` で有効になる。外部の投機モデルには対応しない。
 
 Mistral 5 の `presence_penalty` は既定で 0、範囲は −2〜2。思考の長さを `reasoning_budget_tokens` で制限し、`[/THINK]`（ID 35）の直後から `post_thinking` で回答用のサンプリング設定に切り替えられる。`reasoning_close_mode` が `soft` の場合は、予算に収まれば短いまとめの文を終了トークンの前に置く。`response_format` の `json_object` と `json_schema` は思考終了後の回答に適用する。思考を無効にした場合は先頭から適用する。思考予算、回答用の切り替え、文法のいずれかを指定した要求は 1 トークンずつ生成する。通常の MTP の行数は [検証行の予算](compute.md#mistral-5-のテキスト生成)で制御できる。
 
@@ -35,11 +35,23 @@ http://127.0.0.1:8123/v1
 
 各 POST エンドポイントは UTF-8 の JSON を受け付ける。Chat Completions、Responses、Messages の本文は 16 MiB が上限で、超過時は HTTP 413、不正な UTF-8 または JSON には HTTP 400 を返す。SystemOne の上限は 1 MiB で、超過時は HTTP 400 を返す。
 
-embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。画像入力（Qwen4 Vision）は既定で無効であり、`--vision`（または `SHELF_VISION=1`）で明示的に有効化した場合のみ OpenAI Chat Completions の `image_url`（base64 データ URL のみ）に対応する。
+embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。画像入力（Qwen4 / Mistral 5）は既定で無効であり、`--vision`（または `SHELF_VISION=1`）で明示的に有効化した場合のみ OpenAI Chat Completions の `image_url`（base64 データ URL のみ）に対応する。
 
 依存は Python / `aiohttp` / `transformers==5.14.1` / `jinja2` である。
 構造化出力には `xgrammar==0.2.9` が必要である。未導入でも通常の request は利用できる。
 画像入力（`--vision`）を使う場合は `Pillow` および `numpy` が必要である。既定のテキスト専用起動では不要であり、ViT 重み・作業領域のアリーナ常駐消費も 0 B となる。
+
+## Mistral 5 の画像入力
+
+画像重みを含む NemoChonk の配布版または [EXL3-INT8 版](quantize.md)で、`build/shelf-server --model-dir /path/to/model --device 0,1 --vision` のように起動する。Pillow、NumPy、`opencv-python-headless`、PyTorch（CPU 版で可）、`safetensors` が必要。画像重みは最初の画像要求で CPU に読み込み、FP32 で保持する。TP は 1、2、4 に対応し、内蔵 MTP の有無を問わない。
+
+`GET /v1/meta` の `vision_supported` が `true` のとき、Chat Completions で次のように指定する。複数の画像とテキストを同じ配列に入れられる。URL の形式、画像形式、枚数と画素数の上限は下記の Qwen4 と共通。画像重みがない場合、画像入力が無効な場合、構造化出力の文法と併用する場合は HTTP 400 が返る。
+
+```json
+{"model":"shelf","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,..." }},{"type":"text","text":"何が写っていますか。"}]}]}
+```
+
+画像は長辺を最大 1540 画素に収め、縦横を 28 画素単位で切り上げる。各行の末尾に区切りを 1 個置くため、最大の正方形は 55 × 56 = 3080 トークンを使う。画像付きの要求ではプレフィックスを保存・再利用しない。
 
 ## 画像入力（Qwen4 Vision / オプトイン）
 
@@ -141,7 +153,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--host HOST` | listen address (default 127.0.0.1) |
 | `--port PORT` | listen port (default 8000) |
 | `--api-key API_KEY` | API キー認証を有効にする（環境変数 SHELF_API_KEY より優先） |
-| `--vision` | Qwen4 Vision 画像入力を有効にする（既定 OFF、環境変数 SHELF_VISION=1 でも有効化可。Pillow と NumPy が必須・単一 GPU MTP 構成） |
+| `--vision` | Qwen4 または Mistral 5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可） |
 | `--no-vision` | Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き） |
 | `--compute COMPUTE` | shelf-compute path |
 | `--max-seq-len N\|auto` | max sequence length: auto \| N (default auto: sizes up to 131072 within model limit and available VRAM; PLaMo 3: 2048) |

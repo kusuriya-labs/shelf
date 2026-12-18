@@ -369,6 +369,8 @@ def build_compute_argv(opts) -> list[str]:
             "--prefix-cache-save-interval", str(getattr(opts, "prefix_cache_save_interval", 4096)),
             "--prefix-cache-max-entries", str(getattr(opts, "prefix_cache_max_entries", 128)),
         ]
+        if resolve_vision_enabled(opts):
+            argv.append("--vision")
         if getattr(opts, "mtp", None) is True:
             argv.append("--mtp")
         elif getattr(opts, "mtp", None) is False and requested_drafts is None:
@@ -954,6 +956,7 @@ async def handle_meta(request: web.Request) -> web.Response:
     compute: AsyncComputeClient = request.app["compute"]
 
     meta = dict(request.app["server_meta"])
+    meta["vision_supported"] = bool(getattr(service, "vision_supported", False))
     meta["prefix_cache"] = compute.capabilities.prefix_cache
     meta["systemone"] = bool(getattr(compute.capabilities, "systemone", False))
     meta["inflight"] = compute.inflight
@@ -1190,7 +1193,7 @@ def parse_args(argv=None):
     parser.add_argument("--api-key", default=os.environ.get("SHELF_API_KEY"),
                         help="API キー認証を有効にする（環境変数 SHELF_API_KEY より優先）")
     parser.add_argument("--vision", action="store_true",
-                        help="Qwen4 Vision 画像入力を有効にする（既定 OFF、環境変数 SHELF_VISION=1 でも有効化可。Pillow と NumPy が必須・単一 GPU MTP 構成）")
+                        help="Qwen4 または Mistral 5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可）")
     parser.add_argument("--no-vision", action="store_true",
                         help="Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き）")
     parser.add_argument("--compute", default=None, help="shelf-compute path")
@@ -1925,7 +1928,16 @@ async def _serve(opts) -> int:
     vision_encoder = None
     vision_backend = None
     if resolve_vision_enabled(opts):
-        if getattr(compute.capabilities, "vision_supported", False):
+        if is_mistral5 and compute.capabilities.vision_supported:
+            from serverlib.mistral5_vision import Mistral5VisionEncoder
+            try:
+                vision_encoder = await asyncio.to_thread(Mistral5VisionEncoder, opts.model_dir, processor)
+            except Exception:
+                await compute.shutdown()
+                raise
+            vision_backend = "cpu"
+            _log("Mistral 5 Vision enabled (PyTorch CPU, SHLFMM01)")
+        elif getattr(compute.capabilities, "vision_supported", False):
             vcfg = detect_vision_config(opts.model_dir)
             if vcfg is not None:
                 vision_gpu = bool(getattr(compute.capabilities, "vision_gpu", False))
