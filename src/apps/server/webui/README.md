@@ -13,8 +13,8 @@ python3 src/apps/server/webui/shelf_ui_server.py \
   --upstream http://127.0.0.1:8131 --port 8132 --webui
 ```
 
-`--upstream` は shelf-server の URL。`--webui` を付けると SPA（`/`）も同じポートで配信し、
-付けないと API 面だけ（既存の front を保席したい場合）。monitor の数値は
+`--upstream` は shelf-server の URL。UI（SPA を `/` に配信）は既定で ON、
+`--no-webui` で消すと API 面だけ（既存の front を保席したい場合）。monitor の数値は
 amdgpu sysfs と `rocm-smi` が見える環境で動き、計れない項目は null のままになる。
 
 ## 由来と license
