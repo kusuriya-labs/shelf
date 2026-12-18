@@ -414,9 +414,7 @@ def resolve_default_presence_penalty(
     return QWEN4_DEFAULT_PRESENCE_PENALTY if _is_qwen4_config(config) else 0.0
 
 
-def _resolve_server_mtp_drafts(model_dir, mtp_drafts):
-    if mtp_drafts is not None:
-        return int(mtp_drafts)
+def _is_qwen4_1layer_mtp(model_dir) -> bool:
     try:
         cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
         text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
@@ -429,13 +427,44 @@ def _resolve_server_mtp_drafts(model_dir, mtp_drafts):
                 layers = cfg.get("mtp_num_hidden_layers")
             if layers is None and isinstance(cfg.get("mtp"), dict):
                 layers = cfg["mtp"].get("num_hidden_layers")
-            if layers == 1:
-                return 2
+            return layers == 1
     except OSError:
         pass
     except ValueError:
         pass
+    return False
+
+
+def _resolve_server_mtp_drafts(model_dir, mtp_drafts):
+    if mtp_drafts is not None:
+        return int(mtp_drafts)
+    if _is_qwen4_1layer_mtp(model_dir):
+        return 2
     return 4
+
+
+def _resolve_server_mtp_c1_auto_dyn_k(opts) -> bool:
+    if getattr(opts, "mtp_drafts", None) is not None:
+        return False
+    if (getattr(opts, "tensor_parallel", 1) != 1 or
+            getattr(opts, "expert_parallel", 1) != 1 or
+            getattr(opts, "pipeline_parallel", 1) != 1):
+        return False
+    if not _is_qwen4_1layer_mtp(opts.model_dir):
+        return False
+    spec_budget = int(getattr(opts, "spec_verify_budget", 0) or 0)
+    if 0 < spec_budget < 5:
+        return False
+    dyn_primary = (os.environ.get("SHELF_MCU_MTP_DYN_K") or "").strip()
+    dyn_alias = (os.environ.get("SHELF_MTP_DYN_K") or "").strip()
+    dyn_val = dyn_primary or dyn_alias
+    if dyn_val == "0":
+        return False
+    mcu_mtp = (os.environ.get("SHELF_MCU_MTP") or "").strip()
+    if mcu_mtp:
+        return mcu_mtp == "2"
+    mcu_master = (os.environ.get("SHELF_MCU") or "").strip().lower()
+    return mcu_master in ("", "auto", "1", "on", "true")
 
 
 def partition_replica_devices(devices: list[str], data_parallel: int, replica_width: int) -> list[str]:
@@ -618,7 +647,10 @@ def build_compute_argv(opts) -> list[str]:
         if opts.dflash2_radix_topn is not None:
             argv += ["--dflash2-radix-topn", str(opts.dflash2_radix_topn)]
     if resolved_mtp:
-        argv += ["--mtp", "--mtp-drafts", str(_resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))]
+        argv.append("--mtp")
+        # 自律ループを使わない構成には従来どおり解決済みの幅を渡す。
+        if not _resolve_server_mtp_c1_auto_dyn_k(opts):
+            argv += ["--mtp-drafts", str(_resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))]
         if getattr(opts, "mtp_dir", None):
             argv += ["--mtp-dir", opts.mtp_dir]
     if getattr(opts, "spec_verify_budget", 0):
@@ -1498,7 +1530,7 @@ def parse_args(argv=None):
     parser.add_argument("--mtp-dir", default=None,
                         help="load the qwen35moe MTP tensors from this checkpoint (requires --mtp on one device)")
     parser.add_argument("--mtp-drafts", type=int, default=None,
-                        help="MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4）")
+                        help="MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2・単一 GPU c=1 GPU-MCU は K=4+Dyn-K、その他は 4）")
     parser.add_argument("--spec-verify-budget", type=int, default=0,
                         help="投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動）")
     parser.add_argument("--spec-budget-policy", default="auto",
@@ -1855,6 +1887,9 @@ def speculative_meta(opts) -> dict | None:
             "drafts": _resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts),
             "ngram": ngram_on,
         }
+        if _resolve_server_mtp_c1_auto_dyn_k(opts):
+            meta["c1_auto_drafts"] = 4
+            meta["c1_dyn_k"] = True
         if getattr(opts, "mtp_dir", None):
             meta["mtp_dir"] = Path(opts.mtp_dir).name
         return meta
@@ -2275,6 +2310,8 @@ async def _serve(opts) -> int:
         mtp_drafts = (speculative["drafts"] if speculative
                       else _resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))
         parts = [f"{mtp_drafts} drafts"]
+        if speculative and speculative.get("c1_dyn_k"):
+            parts.append(f"c1={speculative.get('c1_auto_drafts', 4)}(dyn-k)")
         if speculative and speculative.get("ngram"):
             parts.append("ngram=on")
         if opts._mtp_auto:

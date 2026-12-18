@@ -131,6 +131,7 @@ int main(int argc, char** argv) {
         opt.serve_stdio || ((opt.tp > 1 || opt.expert_parallel > 1) && opt.dump_logits_path.empty());
     config.require_exact_logits = !opt.dump_logits_path.empty();
     config.mtp_drafts = resolved.mtp_drafts;
+    config.mtp_drafts_explicit = opt.mtp_drafts != 0;
     config.mtp_window = static_cast<uint32_t>(opt.mtp_window);
     config.mtp_sink = static_cast<uint32_t>(opt.mtp_sink);
     config.spec_verify_budget = static_cast<uint32_t>(opt.spec_verify_budget);
@@ -299,7 +300,7 @@ int main(int argc, char** argv) {
         if (config.mtp) {
             const uint32_t verify_rows = config.mtp_drafts + 1u;
             const uint32_t batch_rows = std::max(config.max_concurrent_requests * verify_rows,
-                                                 config.hybrid_copy_drafts() + 1u);
+                                                 config.mtp_verify_extra_drafts() + 1u);
             if (config.max_num_batched_tokens < batch_rows) {
                 config.max_num_batched_tokens = batch_rows;
             }
@@ -366,13 +367,15 @@ int main(int argc, char** argv) {
                 std::min<unsigned long>(prompt_ids.size() + 1UL, chunk);
             rows = std::max<unsigned long>(rows, 16UL);
             if (opt.mtp) {
-                rows = std::max<unsigned long>(rows, static_cast<unsigned long>(config.mtp_drafts) + 1UL);
+                rows = std::max<unsigned long>(
+                    rows,
+                    static_cast<unsigned long>(std::max(config.mtp_drafts, config.mtp_verify_extra_drafts())) + 1UL);
             } else if (opt.ngram) {
                 rows = std::max<unsigned long>(rows, opt.ngram_drafts + 1UL);
             }
             config.max_num_batched_tokens = static_cast<uint32_t>(rows);
             config.max_scheduled_output_rows = opt.mtp
-                ? std::max(config.mtp_drafts, config.hybrid_copy_drafts()) + 1u
+                ? std::max(config.mtp_drafts, config.mtp_verify_extra_drafts()) + 1u
                 : (opt.ngram ? static_cast<uint32_t>(opt.ngram_drafts) + 1u : 0u);
         }
     }

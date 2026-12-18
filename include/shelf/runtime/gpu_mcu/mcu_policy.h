@@ -95,4 +95,28 @@ bool mcu_batch_decode_resolved_enabled(int device = -1) noexcept;
 bool mcu_shared_wgp_resolved_enabled(int device = -1) noexcept;
 bool mcu_batch_mtp_resolved_enabled(int device = -1) noexcept;
 
+enum class McuMtpDynKEnvMode : uint8_t {
+    Auto = 0,
+    ForceOn = 1,
+    ForceOff = 2,
+};
+
+struct McuMtpC1AutoPolicy {
+    uint32_t drafts = 0u;
+    bool dyn_k = false;
+};
+
+McuMtpDynKEnvMode parse_mcu_mtp_dyn_k_env(
+    std::optional<std::string_view> shelf_mcu_mtp_dyn_k,
+    std::optional<std::string_view> shelf_mtp_dyn_k = std::nullopt) noexcept;
+
+McuMtpDynKEnvMode read_mcu_mtp_dyn_k_env() noexcept;
+
+McuMtpC1AutoPolicy resolve_mcu_mtp_c1_auto_policy(
+    uint32_t base_drafts,
+    bool explicit_drafts,
+    uint32_t mcu_mtp_mode,
+    McuMtpDynKEnvMode dyn_k_env,
+    uint32_t max_verify_budget = 0u) noexcept;
+
 }  // namespace shelf::runtime::gpu_mcu

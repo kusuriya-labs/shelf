@@ -81,6 +81,7 @@ struct ComputeConfig {
     std::string mtp_dir;
     bool mtp_serve = false;
     uint32_t mtp_drafts = 0;
+    bool mtp_drafts_explicit = false;
     uint32_t mtp_window = 4096;
     uint32_t mtp_sink = 64;
     uint32_t spec_verify_budget = 0;
@@ -91,6 +92,16 @@ struct ComputeConfig {
             pipeline_parallel != 1u || dflash2_tree || dflash2_tree_budget || dflash2_tree_budget_auto)
             return 0u;
         return ngram.num_drafts == 0u || ngram.num_drafts > 15u ? 15u : ngram.num_drafts;
+    }
+    bool mtp_c1_auto_candidate() const noexcept {
+        // モデル既定の 2 と、呼び出し側が明示した 2 を区別する。
+        return mtp && !mtp_drafts_explicit && requested.mtp_drafts == 0u &&
+               resolved.mtp_drafts == 2u && (mtp_drafts == 0u || mtp_drafts == 2u) &&
+               tp == 1u && expert_parallel == 1u && pipeline_parallel == 1u;
+    }
+    uint32_t mtp_verify_extra_drafts() const noexcept {
+        const uint32_t extra = hybrid_copy_drafts();
+        return mtp_c1_auto_candidate() && extra < 4u ? 4u : extra;
     }
     uint32_t max_seq_len = 512;
     bool max_seq_len_auto = false;

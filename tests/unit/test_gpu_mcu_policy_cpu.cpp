@@ -678,6 +678,84 @@ void test_common_wgp_grid_and_capacity_helpers(shelf_test::TestContext& ctx) {
               "32-WGP SKU 64KB LDS falls back to isolated 31-WGP");
 }
 
+void test_mcu_mtp_c1_auto_dynk4_policy(shelf_test::TestContext& ctx) {
+    using mcu::McuMtpDynKEnvMode;
+    using mcu::parse_mcu_mtp_dyn_k_env;
+    using mcu::resolve_mcu_mtp_c1_auto_policy;
+
+    ctx.check(parse_mcu_mtp_dyn_k_env(std::nullopt, std::nullopt) == McuMtpDynKEnvMode::Auto,
+              "dyn_k env unset -> Auto");
+    ctx.check(parse_mcu_mtp_dyn_k_env(" ", "") == McuMtpDynKEnvMode::Auto,
+              "dyn_k env blank -> Auto");
+    ctx.check(parse_mcu_mtp_dyn_k_env("0", std::nullopt) == McuMtpDynKEnvMode::ForceOff,
+              "SHELF_MCU_MTP_DYN_K=0 -> ForceOff");
+    ctx.check(parse_mcu_mtp_dyn_k_env("1", std::nullopt) == McuMtpDynKEnvMode::ForceOn,
+              "SHELF_MCU_MTP_DYN_K=1 -> ForceOn");
+    ctx.check(parse_mcu_mtp_dyn_k_env(std::nullopt, "0") == McuMtpDynKEnvMode::ForceOff,
+              "SHELF_MTP_DYN_K=0 alias -> ForceOff");
+    ctx.check(parse_mcu_mtp_dyn_k_env(std::nullopt, "1") == McuMtpDynKEnvMode::ForceOn,
+              "SHELF_MTP_DYN_K=1 alias -> ForceOn");
+    ctx.check(parse_mcu_mtp_dyn_k_env("0", "1") == McuMtpDynKEnvMode::ForceOff,
+              "SHELF_MCU_MTP_DYN_K takes precedence over SHELF_MTP_DYN_K");
+    ctx.check(parse_mcu_mtp_dyn_k_env("1", "0") == McuMtpDynKEnvMode::ForceOn,
+              "SHELF_MCU_MTP_DYN_K=1 overrides SHELF_MTP_DYN_K=0");
+
+    const auto def = resolve_mcu_mtp_c1_auto_policy(2u, false, 2u, McuMtpDynKEnvMode::Auto, 64u);
+    ctx.check(def.drafts == 4u && def.dyn_k,
+              "auto 1-layer c=1 MCU=2 promotes to K=4 + Dyn-K");
+
+    const auto def_unbounded = resolve_mcu_mtp_c1_auto_policy(2u, false, 2u, McuMtpDynKEnvMode::Auto, 0u);
+    ctx.check(def_unbounded.drafts == 4u && def_unbounded.dyn_k,
+              "auto 1-layer c=1 MCU=2 with budget=0 promotes to K=4 + Dyn-K");
+
+    const auto env_off = resolve_mcu_mtp_c1_auto_policy(2u, false, 2u, McuMtpDynKEnvMode::ForceOff, 64u);
+    ctx.check(env_off.drafts == 2u && !env_off.dyn_k,
+              "DYN_K=0 in auto mode reverts to fixed K=2");
+
+    const auto explicit_k2 = resolve_mcu_mtp_c1_auto_policy(2u, true, 2u, McuMtpDynKEnvMode::Auto, 64u);
+    ctx.check(explicit_k2.drafts == 2u && !explicit_k2.dyn_k,
+              "explicit --mtp-drafts 2 stays fixed K=2 with Dyn-K OFF");
+
+    const auto explicit_k2_on = resolve_mcu_mtp_c1_auto_policy(2u, true, 2u, McuMtpDynKEnvMode::ForceOn, 64u);
+    ctx.check(explicit_k2_on.drafts == 2u && explicit_k2_on.dyn_k,
+              "explicit --mtp-drafts 2 + DYN_K=1 keeps K=2 with Dyn-K ON");
+
+    const auto explicit_k4 = resolve_mcu_mtp_c1_auto_policy(4u, true, 2u, McuMtpDynKEnvMode::Auto, 64u);
+    ctx.check(explicit_k4.drafts == 4u && !explicit_k4.dyn_k,
+              "explicit --mtp-drafts 4 keeps fixed K=4 with Dyn-K OFF");
+
+    const auto mode1 = resolve_mcu_mtp_c1_auto_policy(2u, false, 1u, McuMtpDynKEnvMode::Auto, 64u);
+    ctx.check(mode1.drafts == 2u && !mode1.dyn_k,
+              "MCU mode 1 does not promote to K=4 + Dyn-K");
+
+    const auto tight_budget = resolve_mcu_mtp_c1_auto_policy(2u, false, 2u, McuMtpDynKEnvMode::Auto, 4u);
+    ctx.check(tight_budget.drafts == 2u && !tight_budget.dyn_k,
+              "spec_verify_budget=4 prevents promoting c=1 to K=4 (M=5)");
+
+    const auto exact_budget = resolve_mcu_mtp_c1_auto_policy(2u, false, 2u, McuMtpDynKEnvMode::Auto, 5u);
+    ctx.check(exact_budget.drafts == 4u && exact_budget.dyn_k,
+              "five verify rows are sufficient for automatic K=4");
+    const auto disabled = resolve_mcu_mtp_c1_auto_policy(2u, false, 0u, McuMtpDynKEnvMode::Auto);
+    ctx.check(disabled.drafts == 2u && !disabled.dyn_k, "MCU off keeps the base width");
+
+    const auto multi_layer = resolve_mcu_mtp_c1_auto_policy(7u, false, 2u, McuMtpDynKEnvMode::Auto, 64u);
+    ctx.check(multi_layer.drafts == 7u && !multi_layer.dyn_k,
+              "non-K2 base drafts remain unchanged");
+
+    ScopedEnvGuard g_primary("SHELF_MCU_MTP_DYN_K");
+    ScopedEnvGuard g_alias("SHELF_MTP_DYN_K");
+    unsetenv("SHELF_MCU_MTP_DYN_K");
+    unsetenv("SHELF_MTP_DYN_K");
+    ctx.check(mcu::read_mcu_mtp_dyn_k_env() == McuMtpDynKEnvMode::Auto,
+              "read_mcu_mtp_dyn_k_env unset -> Auto");
+    setenv("SHELF_MTP_DYN_K", "0", 1);
+    ctx.check(mcu::read_mcu_mtp_dyn_k_env() == McuMtpDynKEnvMode::ForceOff,
+              "read_mcu_mtp_dyn_k_env SHELF_MTP_DYN_K=0 -> ForceOff");
+    setenv("SHELF_MCU_MTP_DYN_K", "1", 1);
+    ctx.check(mcu::read_mcu_mtp_dyn_k_env() == McuMtpDynKEnvMode::ForceOn,
+              "read_mcu_mtp_dyn_k_env primary overrides alias");
+}
+
 }  // namespace
 
 int main() {
@@ -688,5 +766,6 @@ int main() {
     test_mcu_policy_matrix(ctx);
     test_runtime_env_wrappers_cpu_only(ctx);
     test_common_wgp_grid_and_capacity_helpers(ctx);
+    test_mcu_mtp_c1_auto_dynk4_policy(ctx);
     return ctx.finish("test_gpu_mcu_policy_cpu");
 }

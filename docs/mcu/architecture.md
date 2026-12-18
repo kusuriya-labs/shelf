@@ -244,7 +244,7 @@ flowchart TD
 
 自律ループには以下の高速化機構が組み込まれている。
 
-- **Dynamic K（`SHELF_MCU_MTP_DYN_K`）** は既定で無効。最初のドラフトには `SHELF_MCU_MTP_TH1`（既定 1.0）、以降には `SHELF_MCU_MTP_TH3`（既定 3.0）を使い、上位 2 候補のロジット差が正のしきい値を下回ると検証に移る。Gumbel-Max の乱数を共有するときは Presence Penalty 適用後、温度調整と乱数加算の前に差を求める。同点なら差は 0、`top_k=1` や有効候補が 2 個未満の場合は正の無限大とする。NaN や正の無限大を含む場合は抽出に失敗し、差による打ち切りも行わない。確率サンプリングの [乱数位置](../developer/sampling.md#sample_index) は実際に検証した行数だけ進む。
+- **Dynamic K（`SHELF_MCU_MTP_DYN_K` / 別名 `SHELF_MTP_DYN_K`）** は、1 層 MTP の単一 GPU `c=1` 自律ループかつ `--mtp-drafts` 未指定（自動）のとき既定で有効（`K=4`・`M==5` 高速 Verify と併用、`c >= 2` バッチ時は自動的に固定 `K=2` へバイパス）。`--mtp-drafts N` 明示時は既定で無効（`1` で強制有効、`0` で強制無効）。最初のドラフトには `SHELF_MCU_MTP_TH1`（既定 1.0）、以降には `SHELF_MCU_MTP_TH3`（既定 3.0）を使い、上位 2 候補のロジット差が正のしきい値を下回ると検証に移る。Gumbel-Max の乱数を共有するときは Presence Penalty 適用後、温度調整と乱数加算の前に差を求める。同点なら差は 0、`top_k=1` や有効候補が 2 個未満の場合は正の無限大とする。NaN や正の無限大を含む場合は抽出に失敗し、差による打ち切りも行わない。確率サンプリングの [乱数位置](../developer/sampling.md#sample_index) は実際に検証した行数だけ進む。
 - **Verify 裏 Shadow N-gram（`McuShadowNgramState`, `SHELF_MCU_MTP_NGRAM`）**: 16,384 エントリのリングと 16,384 バケット × 4-way の 3-gram / 4-gram ハッシュ表を GPU 上に持ち、`bg0` で前ラウンド確定トークンを取り込み最長一致（最大 16 トークン遡り）を探索する。連続 2 ラウンド全受理で `copy_mode` に入り一致長が閾値以上なら Draft HeadScreen を全スキップ（`full_skip`）、通常時も Draft 1 位と一致すれば残枠を埋める `replace` や Dynamic K 打切り時の `extend` を行う。
 - **低マージン Top-2 ミニツリー Verify（`McuTop2TreeState`, `SHELF_MCU_MTP_TOP2_TREE`）**: 制約サンプリング無効・KV コピー適格・ページ境界制約内かつ `margin` が閾値未満のとき、2 位候補 `tok2` を兄弟葉（`verify_tree_branch_leaf = 1`、RoPE 位置を兄弟と同一化）として Verify へ並べて投入する。1 位が外れて 2 位が的中した場合、Accept 時に `verify_wide_hidden` 行コピー、次ラウンド `bg0`（終了時は即時）での KV 位置コピー、および GDN ping-pong 行マスクで厳密に救済する。
 - **GDN Ping-Pong 遅延コミット・ロールバック・In-WGP PLE Gather**: 2 バンクの ping-pong バッファにより、確定行のみを次ラウンドの Verify メガカーネル冒頭で GDN 再帰状態へ融合コミットする（終了ラウンドのみ `gdn_commit_compact_log` を実行）。GDN conv / QSA / PLE のロールバックと 4-bit コードブック圧縮 N-gram の PLE 展開も継続ラウンドでは `bg0`〜`bg2` の In-WGP 処理に統合されている。
@@ -376,7 +376,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | `SHELF_MCU_SHARED_WGP` | `0` | `1` で WGP 0 を Control / Worker 共有（64 CU / 128 CTA）。単独では GPU-MCU を有効化しない |
 | `SHELF_MCU_MTP` | `0` | `1` で Qwen4-35B-A3B 単一 GPU の MTP 検証を GPU-MCU 実行、`2` で Draft→Verify 自律ループを有効化 |
 | `SHELF_MCU_SERVE_MTP_BURST` | `8` | `shelf-server` で `SHELF_MCU_MTP=2` 自律ループがホストへ戻るまでの最大反復数（1〜256） |
-| `SHELF_MCU_MTP_DYN_K` | `0` | 非ゼロで `SHELF_MCU_MTP=2` のマージンに応じた早期 Verify 打切りを有効化 |
+| `SHELF_MCU_MTP_DYN_K`（別名 `SHELF_MTP_DYN_K`） | 自動（`c=1` 自動時 `1` / 明示 `--mtp-drafts` 時 `0`） | `SHELF_MCU_MTP=2` のマージンに応じた早期 Verify 打切りを制御（`0` で強制無効・自動時は固定 `K=2`、`1` で強制有効） |
 | `SHELF_MCU_DRAFT_HOT` | `16` | 自律ループのドラフト HeadScreen で再評価する語彙ブロック上限（4〜64） |
 | `SHELF_MCU_BATCH_DECODE` | `0` | `1` で Qwen4-35B-A3B 単一 GPU の純粋デコード（2〜16 要求）を GPU-MCU 実行 |
 | `SHELF_MCU_BATCH_DECODE_MIN_ROWS` | `2` | `1` 指定で単一要求（1〜16 要求）もバッチデコード対象に含める |

@@ -188,7 +188,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--mtp` | checkpoint の MTP block を drafter として使う（既定: 内蔵 MTP 重みがあり競合設定がない場合は自動有効） |
 | `--no-mtp` | MTP 投機デコードを明示的に無効にする（AR 単独実行・開発比較用） |
 | `--mtp-dir MTP_DIR` | load the qwen35moe MTP tensors from this checkpoint (requires --mtp on one device) |
-| `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2、その他は 4） |
+| `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2・単一 GPU c=1 GPU-MCU は K=4+Dyn-K、その他は 4） |
 | `--spec-verify-budget SPEC_VERIFY_BUDGET` | 投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動） |
 | `--spec-budget-policy {auto,concentrate,balanced}` | Verify 行予算の割当ポリシー: auto \| concentrate \| balanced（既定 auto） |
 | `--ngram` | online n-gram / suffix 投機的デコードを有効にする（単一 GPU の MTP 時は既定有効） |
@@ -327,7 +327,11 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 - tool calling / sampling / cancel は MTP 経路でも利用できる。cancel は prefill 中なら
   次の chunk 境界、生成中なら次の spec round で反映される。
 - 思考予算（`reasoning_budget_tokens`）に達すると、次の生成位置に指定の `reasoning_close_token` を置く。
-- `--mtp-drafts` のサーバー既定値は MTP が 1 層の Qwen4 で 2、それ以外で 4。
+- `--mtp-drafts` の基本値は MTP が 1 層の Qwen4 で 2、それ以外で 4。
+  1 層の Qwen4 では単一 GPU の自律ループが 1 要求を処理するとき、検証予算が自動または 5 行以上なら
+  最大 4 ドラフトの Dyn-K を使う。同時に複数の要求を処理するときは基本値の 2 に戻る。
+  `/v1/meta` の `c1_auto_drafts` と `c1_dyn_k` は起動設定を表し、実際の適用には GPU と要求が
+  [自律ループの条件](compute.md) を満たす必要がある。`--mtp-drafts 2` または `SHELF_MTP_DYN_K=0` で自動切り替えを無効にできる。
 - qwen4exp の安全経路は target-only と生成列が一致する。融合 verify を使う family では、
   near-tie が多い checkpoint で target-only と一致しないことがある。詳細は
   [../developer/mtp.md](../developer/mtp.md) を参照する。

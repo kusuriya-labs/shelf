@@ -4205,12 +4205,16 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     int32_t stop_after_token,
     std::span<const int32_t> history_prefix,
     bool ngram_requested,
-    std::span<const int32_t> history_suffix) {
+    std::span<const int32_t> history_suffix,
+    uint32_t drafts_override,
+    bool dyn_k_default,
+    uint32_t verify_row_budget) {
     MtpAutonomousOutput out{};
     const bool auto_enabled = shelf::runtime::gpu_mcu::mcu_mtp_resolved_mode() == 2u;
+    const uint32_t drafts = drafts_override != 0u ? drafts_override : drafter.num_drafts;
     if (!auto_enabled || !drafter.initialized || !mcu_mtp_eligible(drafter, target) ||
-        drafter.num_drafts < 2u || drafter.num_drafts > 5u || remaining_tokens < 3u ||
-        drafter.hidden_cache.dim(0) < drafter.num_drafts + 1u ||
+        drafts < 2u || drafts > 5u || remaining_tokens < 3u ||
+        drafter.hidden_cache.dim(0) < drafts + 1u ||
         drafter.sequence == nullptr || target_sequence.kv_pool() == nullptr ||
         target_sequence.kv_pool()->is_tiered() || stop_after_token >= 0) {
         return out;
@@ -4237,7 +4241,6 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
         draft_exec.host_parameter_slots.empty()) {
         return out;
     }
-    const uint32_t drafts = drafter.num_drafts;
     const uint32_t verify_count = drafts + 1u;
     const uint32_t target_page_tokens = target_sequence.kv_pool()->page_tokens();
     const uint32_t draft_page_tokens = draft_kv.page_tokens();
@@ -4269,7 +4272,8 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
         target.config.max_batch_rows != 0u ? target.config.max_batch_rows : hidden_cap_rows;
     const uint32_t room_cap_rows = limit - pos;
     const uint32_t max_verify_rows = std::min({
-        16u, hidden_cap_rows, spec_cap_rows, gdn_cap_rows, target_cap_rows, room_cap_rows});
+        verify_row_budget == 0u ? 16u : std::min(16u, verify_row_budget),
+        hidden_cap_rows, spec_cap_rows, gdn_cap_rows, target_cap_rows, room_cap_rows});
     if (max_verify_rows < verify_count) return out;
     const char* ngram_env = std::getenv("SHELF_MCU_MTP_NGRAM");
     const bool effective_ngram =
@@ -4304,6 +4308,7 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     const uint32_t max_draft_pos = max_target_pos;
 
     mcu_tail.autonomous_loop = true;
+    mcu_tail.dyn_k_enabled = dyn_k_default;
     mcu_tail.drafts = drafts;
     mcu_tail.remaining_tokens = remaining_tokens;
     mcu_tail.stop_after_token = stop_after_token;

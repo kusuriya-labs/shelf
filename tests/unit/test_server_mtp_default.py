@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -45,6 +46,7 @@ class ServerMtpDefaultTest(unittest.TestCase):
             json.dumps({"weight_map": wm}), encoding="utf-8"
         )
 
+    @patch.dict(os.environ, {}, clear=True)
     def test_qwen4_one_layer_types_default_to_2(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -64,9 +66,41 @@ class ServerMtpDefaultTest(unittest.TestCase):
                 opts.max_seq_len = 8192
                 opts.max_num_batched_tokens = 2048
                 argv = server.build_compute_argv(opts)
-                i = argv.index("--mtp-drafts")
-                self.assertEqual(argv[i + 1], "2")
+                self.assertIn("--mtp", argv)
+                self.assertNotIn("--mtp-drafts", argv)
                 self.assertNotIn("--no-ngram", argv)
+                explicit = server.parse_args(["--model-dir", str(mdir), "--mtp", "--mtp-drafts", "2"])
+                explicit.compute = "/tmp/shelf-compute"
+                explicit_argv = server.build_compute_argv(explicit)
+                i = explicit_argv.index("--mtp-drafts")
+                self.assertEqual(explicit_argv[i + 1], "2")
+
+    def test_c1_auto_policy_matches_forwarded_drafts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = self._write_cfg(Path(tmp), "q4", {
+                "model_type": "qwen4_moe", "text_config": {"mtp_num_hidden_layers": 1},
+            })
+            for env, args, expected in (
+                ({"SHELF_MCU": "0"}, [], "2"),
+                ({"SHELF_MCU": "invalid"}, [], "2"),
+                ({"SHELF_MCU": "0", "SHELF_MCU_MTP": "2"}, [], None),
+                ({"SHELF_MCU_MTP": "1"}, [], "2"),
+                ({"SHELF_MTP_DYN_K": "0"}, [], "2"),
+                ({"SHELF_MTP_DYN_K": "1"}, [], None),
+                ({"SHELF_MCU_MTP_DYN_K": "0", "SHELF_MTP_DYN_K": "1"}, [], "2"),
+                ({"SHELF_MCU_MTP_DYN_K": "1", "SHELF_MTP_DYN_K": "0"}, [], None),
+                ({"SHELF_MTP_DYN_K": "1"}, ["--mtp-drafts", "3"], "3"),
+                ({}, ["--spec-verify-budget", "4"], "2"),
+                ({}, ["--spec-verify-budget", "5"], None),
+                ({}, ["--tp", "2", "--device", "0,1"], "2"),
+                ({}, ["--ep", "2", "--device", "0,1"], "2"),
+            ):
+                with self.subTest(env=env, args=args), patch.dict(os.environ, env, clear=True):
+                    opts = server.parse_args(["--model-dir", str(model), "--mtp", *args])
+                    argv = server.build_compute_argv(opts)
+                    forwarded = argv[argv.index("--mtp-drafts") + 1] if "--mtp-drafts" in argv else None
+                    self.assertEqual(forwarded, expected)
+                    self.assertEqual("c1_auto_drafts" in server.speculative_meta(opts), expected is None)
 
     def test_mtp_switch_order_and_implicit_ngram_options(self):
         base = ["--model-dir", "unused"]
@@ -116,6 +150,7 @@ class ServerMtpDefaultTest(unittest.TestCase):
             )
             self.assertEqual(server._resolve_server_mtp_drafts(str(m1), 5), 5)
 
+    @patch.dict(os.environ, {}, clear=True)
     def test_minimal_launch_recommended_defaults_and_opt_out(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -140,10 +175,39 @@ class ServerMtpDefaultTest(unittest.TestCase):
             self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], "rotg4:k4v4")
             self.assertEqual(argv[argv.index("--max-seq-len") + 1], "auto")
             self.assertIn("--mtp", argv)
-            self.assertEqual(argv[argv.index("--mtp-drafts") + 1], "2")
+            self.assertNotIn("--mtp-drafts", argv)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SHELF_MCU_MTP_DYN_K", None)
+                os.environ.pop("SHELF_MTP_DYN_K", None)
+                os.environ.pop("SHELF_MCU", None)
+                os.environ.pop("SHELF_MCU_MTP", None)
+                self.assertEqual(
+                    server.speculative_meta(opts),
+                    {"method": "mtp", "drafts": 2, "ngram": True, "c1_auto_drafts": 4, "c1_dyn_k": True},
+                )
+            with patch.dict(os.environ, {"SHELF_MTP_DYN_K": "0"}, clear=False):
+                os.environ.pop("SHELF_MCU_MTP_DYN_K", None)
+                self.assertEqual(
+                    server.speculative_meta(opts),
+                    {"method": "mtp", "drafts": 2, "ngram": True},
+                )
+            with patch.dict(os.environ, {"SHELF_MCU_MTP_DYN_K": "0"}, clear=False):
+                self.assertEqual(
+                    server.speculative_meta(opts),
+                    {"method": "mtp", "drafts": 2, "ngram": True},
+                )
+            explicit_k2 = server.parse_args(["--model-dir", str(q4), "--mtp-drafts", "2"])
+            explicit_k2.compute = "shelf-compute"
+            explicit_k2_argv = server.build_compute_argv(explicit_k2)
+            self.assertEqual(explicit_k2_argv[explicit_k2_argv.index("--mtp-drafts") + 1], "2")
             self.assertEqual(
-                server.speculative_meta(opts),
+                server.speculative_meta(explicit_k2),
                 {"method": "mtp", "drafts": 2, "ngram": True},
+            )
+            tp2_opts = server.parse_args(["--model-dir", str(q4), "--tp", "2", "--device", "0,1"])
+            self.assertEqual(
+                server.speculative_meta(tp2_opts),
+                {"method": "mtp", "drafts": 2, "ngram": False},
             )
 
             opt_out = server.parse_args([
@@ -401,7 +465,10 @@ class ServerMtpDefaultTest(unittest.TestCase):
             self.assertEqual(meta["max_seq_len_mode"], "auto")
             self.assertEqual(meta["kv_cache_dtype"], "rotg4:k4v4")
             self.assertEqual(meta["kv_cache_dtype_mode"], "auto")
-            self.assertEqual(meta["speculative"], {"method": "mtp", "drafts": 2, "ngram": True})
+            self.assertEqual(
+                meta["speculative"],
+                {"method": "mtp", "drafts": 2, "ngram": True, "c1_auto_drafts": 4, "c1_dyn_k": True},
+            )
             self.assertEqual(meta["speculative_mode"], "auto")
 
 

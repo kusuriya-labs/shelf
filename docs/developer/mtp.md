@@ -472,9 +472,14 @@ MTP 側の first pass は独立に `kMtpMaxPrefillRows`（512）行以下へ分�
 
 - `--mtp`: MTP を drafter として有効化する。
 - `--mtp-drafts N`: 1 round の draft 数（未指定時は自動選択: `Qwen4Exp` / `Qwen4Moe`
-  の 1 層 MTP は 2、その他は `shelf-compute` 単発・`--serve-stdio` 単独時 7、`shelf-server`
-  経由時 4、指定範囲 `1..31`）。上限 31 は target verify の `K+1 <= 32` を WmmaVerify の
-  M32 row 契約に合わせるためである。`--mtp-drafts N` を明示すると自動選択を上書きする。
+  の 1 層 MTP は基本値 2 とし、単一 GPU の GPU-MCU 自律ループ（`SHELF_MCU_MTP=2`・`c=1`）では
+  自動的に `K=4`（`M==5` 高速 Verify）+ `Dyn-K`（`th1=1.0`, `th3=3.0`）を適用、同時実行
+  （`c >= 2`）では `Dyn-K` をバイパスして固定 `K=2` を使用する。その他は `shelf-compute` 単発・
+  `--serve-stdio` 単独時 7、`shelf-server` 経由時 4、指定範囲 `1..31`）。上限 31 は target verify の
+  `K+1 <= 32` を WmmaVerify の M32 row 契約に合わせるためである。`--mtp-drafts N` を明示すると
+  自動選択を上書きする。検証予算が 5 行未満の場合も自動昇格しない。
+  `SHELF_MCU_MTP_DYN_K=1` は明示した幅を上限に Dyn-K を有効にする（`SHELF_MCU_MTP_DYN_K=0` / `SHELF_MTP_DYN_K=0`
+  で自動 Dyn-K を無効化できる。両変数を設定した場合は前者が優先される）。
 - `--mtp-stats 0|1`: `MTP_*` 統計行の出力（default 1）。
 
 `--mtp` は `--dflash2-model-dir` と同時に指定できない。

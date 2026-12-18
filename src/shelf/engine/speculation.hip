@@ -3,6 +3,7 @@
 #include "compute_session_impl.h"
 
 #include <shelf/models/loaded_model.h>
+#include <shelf/runtime/gpu_mcu/mcu_policy.h>
 #include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_abi.h>
 #include <optional>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
@@ -113,7 +114,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
         serial_greedy_verify(executor, impl.model().moe_model() != nullptr, sampling,
                              post_thinking);
     drafter_config.num_drafts = mtp_drafts;
-    drafter_config.copy_drafts = impl.config_.hybrid_copy_drafts();
+    drafter_config.copy_drafts = impl.config_.mtp_verify_extra_drafts();
     drafter_config.window_tokens = static_cast<uint32_t>(impl.config_.mtp_window);
     drafter_config.sink_tokens = static_cast<uint32_t>(impl.config_.mtp_sink);
     drafter_config.max_seq_len = max_seq;
@@ -297,9 +298,14 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
                                 result.generated_ids.end() - 1);
                 hist_span = hist_buf;
             }
+            const uint32_t mcu_mode = shelf::runtime::gpu_mcu::mcu_mtp_resolved_mode();
+            const auto c1_policy = shelf::runtime::gpu_mcu::resolve_mcu_mtp_c1_auto_policy(
+                drafter->num_drafts, !impl.config_.mtp_c1_auto_candidate(), mcu_mode,
+                shelf::runtime::gpu_mcu::read_mcu_mtp_dyn_k_env(), impl.config_.spec_verify_budget);
             auto auto_res = shelf::runtime::mtp::mtp_spec_step_autonomous(
                 *drafter, executor, sequence, pending, remaining, -1,
-                hist_span, impl.config_.ngram.enabled);
+                hist_span, impl.config_.ngram.enabled, {},
+                c1_policy.drafts, c1_policy.dyn_k, impl.config_.spec_verify_budget);
             if (!auto_res.ok()) {
                 cleanup();
                 return auto_res.status();

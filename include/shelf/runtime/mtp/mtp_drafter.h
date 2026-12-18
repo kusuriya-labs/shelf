@@ -374,7 +374,10 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     int32_t stop_after_token = -1,
     std::span<const int32_t> history_prefix = {},
     bool ngram_requested = false,
-    std::span<const int32_t> history_suffix = {});
+    std::span<const int32_t> history_suffix = {},
+    uint32_t drafts_override = 0u,
+    bool dyn_k_default = false,
+    uint32_t verify_row_budget = 0u);
 
 Result<MtpIterationOutput> mtp_spec_step(
     MtpDrafter& drafter,

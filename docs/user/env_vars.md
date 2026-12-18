@@ -121,7 +121,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_MCU_JSON_DFA_TOKENIZER` | 未設定 | compute 単発 | [平坦な JSON オブジェクトの生成](compute.md#gpu-mcu-による-mtp-の実験)に使うモデルの tokenizer.json |
 | `SHELF_MCU_SAMPLING_CHECK` | `0` | compute 単発 | `1` で制約付き検証の確定行を同じ全語彙ロジットから CPU で再採点する。検証用に GPU メモリを 256 MiB 追加し、結果不一致で停止する |
 | `SHELF_MCU_SAMPLING_DUMP_PLAN` | 未設定 | compute 単発 | 制約付き検証時に [Lean 検証用の計画](../developer/gpu_mcu_formal_verification.md)を上書きするファイル名 |
-| `SHELF_MCU_MTP_DYN_K` | `0` | compute 単発 / server (`c=1`) | `SHELF_MCU_MTP=2` の自律ループ（`K=2..4`）で `1` にすると、貪欲生成と対応する確率サンプリングで、ドラフト候補の得点差に応じて検証を早める。検証行数が変わるため、同じシードでも固定長とは生成結果が異なる場合がある |
+| `SHELF_MCU_MTP_DYN_K`（別名 `SHELF_MTP_DYN_K`） | 自動（`c=1` 自動時 `1` / `--mtp-drafts` 明示時 `0`） | compute 単発 / server (`c=1`) | `SHELF_MCU_MTP=2` の自律ループ（`K=2..4`）で、ドラフト候補の得点差に応じて検証を早める。1 層 Qwen4 の `--mtp-drafts` 未指定時は単一要求（`c=1`）で既定有効（`K=4` + Dyn-K、同時実行 `c>=2` は固定 `K=2` へ自動バイパス）。`0` で無効化し固定 `K=2` に戻せる。検証行数が変わるため、同じシードでも固定長とは生成結果が異なる場合がある |
 | `SHELF_MCU_MTP_TH1` / `SHELF_MCU_MTP_TH3` | `1.0` / `3.0` | compute 単発 / server (`c=1`) | Dyn-K で最初のドラフトと 2 個目以降に使うしきい値。上位 2 候補のロジット差がしきい値未満なら検証に進む。各しきい値を 0 以下にすると、その段階での打ち切りを無効にする |
 | `SHELF_MCU_DRAFT_HOT` | `16` | compute 単発 | 自律ループのドラフトで再評価する語彙ブロック数の上限。4〜64 を受け付ける |
 | `SHELF_MCU_MOE_DYNAMIC` | `0` | runtime | `1` で対応する EXL3 MoE のカーネル起動を GPU に委ねる。通常のメガカーネルが先に選択された場合は使われない |

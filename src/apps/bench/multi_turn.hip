@@ -163,9 +163,12 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     cfg.mtp_serve = opts.mtp;
     if (opts.mtp) {
         cfg.mtp_drafts = resolved.mtp_drafts;
+        cfg.mtp_drafts_explicit = opts.mtp_drafts != 0u;
         resolved_mtp_drafts = cfg.mtp_drafts;
         const uint32_t verify_rows = cfg.mtp_drafts + 1u;
-        const uint32_t batch_rows = std::max<uint32_t>(cfg.max_concurrent_requests * verify_rows, 1u);
+        const uint32_t batch_rows = std::max<uint32_t>(
+            cfg.max_concurrent_requests * verify_rows,
+            cfg.mtp_verify_extra_drafts() + 1u);
         if (cfg.max_num_batched_tokens < batch_rows) cfg.max_num_batched_tokens = batch_rows;
         cfg.max_scheduled_output_rows = batch_rows;
     }
@@ -221,7 +224,7 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     if (opts.mtp) {
         ServeConfig scfg;
         scfg.mtp_enabled = true;
-        scfg.mtp_drafts = cfg.mtp_drafts;
+        scfg.mtp_drafts = opts.mtp_drafts;
         auto ctrl_res = ServeController::create(*sess, scfg);
         if (!ctrl_res.ok()) {
             std::fprintf(stderr, "[multi-turn] ServeController::create failed: %s\n",

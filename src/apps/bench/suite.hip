@@ -737,6 +737,7 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     config.sampled_ids_only = true;
     config.require_exact_logits = false;
     config.mtp_drafts = resolved.mtp_drafts;
+    config.mtp_drafts_explicit = requested.mtp_drafts != 0u;
     config.mtp_window = static_cast<uint32_t>(sv.mtp_window);
     config.mtp_sink = static_cast<uint32_t>(sv.mtp_sink);
     config.spec_verify_budget = static_cast<uint32_t>(sv.spec_verify_budget);
@@ -786,7 +787,7 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     if (config.mtp) {
         const uint32_t verify_rows = config.mtp_drafts + 1u;
         const uint32_t batch_rows = std::max(config.max_concurrent_requests * verify_rows,
-                                             config.hybrid_copy_drafts() + 1u);
+                                             config.mtp_verify_extra_drafts() + 1u);
         if (config.max_num_batched_tokens < batch_rows) config.max_num_batched_tokens = batch_rows;
         config.max_scheduled_output_rows = batch_rows;
     } else if (config.ngram.enabled && sv.mode != ServeMode::DFlash2) {
@@ -1235,6 +1236,7 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
     config.sampled_ids_only = !any_quality;
     config.require_exact_logits = any_quality;
     config.mtp_drafts = resolved.mtp_drafts;
+    config.mtp_drafts_explicit = requested.mtp_drafts != 0u;
     config.mtp_window = static_cast<uint32_t>(mtp_window);
     config.mtp_sink = static_cast<uint32_t>(mtp_sink);
     config.ngram.enabled = opts.ngram.value_or(false);
@@ -1277,7 +1279,7 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
     if (any_mtp) {
         const uint32_t verify_rows = config.mtp_drafts + 1u;
         const uint32_t batch_rows = std::max(config.max_concurrent_requests * verify_rows,
-                                             config.hybrid_copy_drafts() + 1u);
+                                             config.mtp_verify_extra_drafts() + 1u);
         if (config.max_num_batched_tokens < batch_rows) config.max_num_batched_tokens = batch_rows;
         if (config.max_scheduled_output_rows < batch_rows) config.max_scheduled_output_rows = batch_rows;
     }

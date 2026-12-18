@@ -473,4 +473,59 @@ bool mcu_batch_mtp_resolved_enabled(int device) noexcept {
     return resolve_runtime_mcu_policy(device, /*emit_startup_log=*/true).mcu_batch_mtp;
 }
 
+McuMtpDynKEnvMode parse_mcu_mtp_dyn_k_env(
+    std::optional<std::string_view> shelf_mcu_mtp_dyn_k,
+    std::optional<std::string_view> shelf_mtp_dyn_k) noexcept {
+    try {
+        auto parse_one = [](std::optional<std::string_view> val) -> std::optional<McuMtpDynKEnvMode> {
+            if (!val.has_value()) return std::nullopt;
+            const std::string t = trim_ascii(*val);
+            if (t.empty()) return std::nullopt;
+            return (t == "0") ? McuMtpDynKEnvMode::ForceOff : McuMtpDynKEnvMode::ForceOn;
+        };
+        if (auto primary = parse_one(shelf_mcu_mtp_dyn_k); primary.has_value()) {
+            return *primary;
+        }
+        if (auto alias = parse_one(shelf_mtp_dyn_k); alias.has_value()) {
+            return *alias;
+        }
+        return McuMtpDynKEnvMode::Auto;
+    } catch (...) {
+        return McuMtpDynKEnvMode::Auto;
+    }
+}
+
+McuMtpDynKEnvMode read_mcu_mtp_dyn_k_env() noexcept {
+    try {
+        return parse_mcu_mtp_dyn_k_env(
+            getenv_optional("SHELF_MCU_MTP_DYN_K"),
+            getenv_optional("SHELF_MTP_DYN_K"));
+    } catch (...) {
+        return McuMtpDynKEnvMode::Auto;
+    }
+}
+
+McuMtpC1AutoPolicy resolve_mcu_mtp_c1_auto_policy(
+    uint32_t base_drafts,
+    bool explicit_drafts,
+    uint32_t mcu_mtp_mode,
+    McuMtpDynKEnvMode dyn_k_env,
+    uint32_t max_verify_budget) noexcept {
+    McuMtpC1AutoPolicy out{};
+    out.drafts = base_drafts;
+    out.dyn_k = (dyn_k_env == McuMtpDynKEnvMode::ForceOn);
+    if (mcu_mtp_mode != 2u || explicit_drafts || base_drafts != 2u) {
+        return out;
+    }
+    if (dyn_k_env == McuMtpDynKEnvMode::ForceOff) {
+        return out;
+    }
+    if (max_verify_budget != 0u && max_verify_budget < 5u) {
+        return out;
+    }
+    out.drafts = 4u;
+    out.dyn_k = true;
+    return out;
+}
+
 }  // namespace shelf::runtime::gpu_mcu

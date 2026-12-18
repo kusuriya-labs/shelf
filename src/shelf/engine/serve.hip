@@ -439,6 +439,7 @@ struct MtpServeContext {
     uint32_t world_size = 1u;
     bool enabled = false;
     uint32_t drafts = 4;
+    bool c1_auto_candidate = false;
     uint32_t spec_verify_budget = 0u;
     uint32_t auto_verify_budget = 0u;
     runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
@@ -1922,6 +1923,11 @@ struct ServeController::Impl {
             drafter.num_drafts < 1u || drafter.num_drafts > 4u) {
             return false;
         }
+        const uint32_t mcu_mode = serve_mcu_mtp_mode();
+        const auto c1_policy = shelf::runtime::gpu_mcu::resolve_mcu_mtp_c1_auto_policy(
+            base_drafts, !mtp.c1_auto_candidate, mcu_mode,
+            shelf::runtime::gpu_mcu::read_mcu_mtp_dyn_k_env(), eff_budget);
+        const uint32_t c1_drafts = c1_policy.drafts;
         const uint32_t remaining = request.max_new_tokens - request.generated;
         const uint32_t pos = request.sequence->position;
         const uint32_t room = pos < drafter.max_seq_len ? drafter.max_seq_len - pos : 0u;
@@ -1941,7 +1947,7 @@ struct ServeController::Impl {
                 return false;
             }
             const uint32_t allowance = request.thinking.tokens - request.generated;
-            if (allowance < std::max<uint32_t>(3u, drafter.num_drafts + 1u)) return false;
+            if (allowance < std::max<uint32_t>(3u, c1_drafts + 1u)) return false;
             if (request.pending_token == request.thinking.close_token) return false;
             step_remaining = std::min(step_remaining, allowance);
             thinking_stop_token = request.thinking.close_token;
@@ -2049,14 +2055,13 @@ struct ServeController::Impl {
             }
         };
 
-        const uint32_t mcu_mode = serve_mcu_mtp_mode();
         if (mcu_mode == 2u) {
             const char* ngram_override = std::getenv("SHELF_MCU_MTP_NGRAM");
             if (state.config_.ngram.enabled &&
                 (ngram_override == nullptr || ngram_override[0] == '\0')) {
                 const uint32_t long_min_match = std::max<uint32_t>(
                     request.ngram.config().min_match, request.stochastic ? 10u : 8u);
-                const uint32_t long_min_avail = std::max<uint32_t>(5u, drafter.num_drafts + 2u);
+                const uint32_t long_min_avail = std::max<uint32_t>(5u, c1_drafts + 2u);
                 if (request.ngram.peek_long_copy_ready(long_min_match, long_min_avail)) {
                     return false;
                 }
@@ -2064,8 +2069,8 @@ struct ServeController::Impl {
             if (!target.is_resident_mcu_mtp_active() && step_remaining < 12u) {
                 return false;
             }
-            if (step_remaining >= std::max<uint32_t>(3u, drafter.num_drafts + 1u) &&
-                drafter.num_drafts >= 2u && drafter.num_drafts <= 4u) {
+            if (step_remaining >= std::max<uint32_t>(3u, c1_drafts + 1u) &&
+                c1_drafts >= 2u && c1_drafts <= 4u) {
                 const uint32_t auto_rounds_before = drafter.timing.mcu_auto_rounds;
                 const uint32_t ngram_rep_before = drafter.timing.mcu_ngram_replace_hits;
                 const uint32_t ngram_ext_before = drafter.timing.mcu_ngram_extend_hits;
@@ -2093,7 +2098,7 @@ struct ServeController::Impl {
                     auto_res = shelf::runtime::mtp::mtp_spec_step_autonomous(
                         drafter, target, *request.sequence, request.pending_token,
                         step_remaining, -1, prompt_span, state.config_.ngram.enabled,
-                        gen_suffix_span);
+                        gen_suffix_span, c1_drafts, c1_policy.dyn_k, eff_budget);
                 }
                 if (!auto_res.ok()) {
                     fail_request("mtp c1 mcu autonomous step failed: " +
@@ -3293,10 +3298,12 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                        ? (self.state.config_.resolved.mtp_drafts == 0u
                               ? 4u : self.state.config_.resolved.mtp_drafts)
                        : self.state.config_.mtp_drafts);
+        self.mtp.c1_auto_candidate =
+            config.mtp_drafts == 0u && self.state.config_.mtp_c1_auto_candidate();
         shelf::runtime::mtp::MtpDrafterConfig mtp_config;
         mtp_config.require_exact_logits = self.state.config_.require_exact_logits;
         mtp_config.num_drafts = self.mtp.drafts;
-        mtp_config.copy_drafts = self.state.config_.hybrid_copy_drafts();
+        mtp_config.copy_drafts = self.state.config_.mtp_verify_extra_drafts();
         mtp_config.window_tokens = static_cast<uint32_t>(self.state.config_.mtp_window);
         mtp_config.sink_tokens = static_cast<uint32_t>(self.state.config_.mtp_sink);
         mtp_config.max_seq_len = self.state.config_.max_seq_len;

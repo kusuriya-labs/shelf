@@ -496,13 +496,17 @@ def main() -> int:
                   [value_of(a, "--device") for a in dp4_argvs] == ["0", "1", "2", "3"],
                   repr([value_of(a, "--device") for a in dp4_argvs]))
 
-    for model_type, expected_drafts in (("qwen4_moe", "2"), ("qwen3_5_moe", "4")):
+    for model_type, expected_drafts in (("qwen4_moe", None), ("qwen3_5_moe", "4")):
         with tempfile.TemporaryDirectory() as model_dir:
             config = {"model_type": model_type, "mtp": {"num_hidden_layers": 1}}
             (Path(model_dir) / "config.json").write_text(json.dumps(config), encoding="utf-8")
             opts = shelf_server.parse_args(["--model-dir", model_dir, "--mtp"])
             drafts = value_of(shelf_server.build_compute_argv(opts), "--mtp-drafts")
             checker.check(f"mtp-drafts-{model_type}", drafts == expected_drafts, repr(drafts))
+            if model_type == "qwen4_moe":
+                explicit_opts = shelf_server.parse_args(["--model-dir", model_dir, "--mtp", "--mtp-drafts", "2"])
+                explicit_drafts = value_of(shelf_server.build_compute_argv(explicit_opts), "--mtp-drafts")
+                checker.check("mtp-drafts-qwen4_moe-explicit", explicit_drafts == "2", repr(explicit_drafts))
 
     spec_budget_opts = shelf_server.parse_args([
         "--model-dir", "models/unused", "--mtp",
@@ -638,16 +642,22 @@ def main() -> int:
                       "method": "mtp", "drafts": 4, "ngram": True, "mtp_dir": "external_mtp"},
                   repr(shelf_server.speculative_meta(mtp_dir_opts)))
 
-    with tempfile.TemporaryDirectory() as model_dir:
+    with tempfile.TemporaryDirectory() as model_dir, patch.dict(os.environ, {}, clear=True):
         config = {"model_type": "qwen4_moe", "mtp": {"num_hidden_layers": 1}}
         (Path(model_dir) / "config.json").write_text(json.dumps(config), encoding="utf-8")
         mtp_q4 = shelf_server.parse_args(["--model-dir", model_dir, "--mtp"])
         checker.check("mtp-meta-qwen4-auto",
-                      shelf_server.speculative_meta(mtp_q4) == {"method": "mtp", "drafts": 2, "ngram": True},
+                      shelf_server.speculative_meta(mtp_q4) == {
+                          "method": "mtp", "drafts": 2, "ngram": True, "c1_auto_drafts": 4, "c1_dyn_k": True},
                       repr(shelf_server.speculative_meta(mtp_q4)))
+        mtp_q4_explicit = shelf_server.parse_args(["--model-dir", model_dir, "--mtp", "--mtp-drafts", "2"])
+        checker.check("mtp-meta-qwen4-explicit-k2",
+                      shelf_server.speculative_meta(mtp_q4_explicit) == {"method": "mtp", "drafts": 2, "ngram": True},
+                      repr(shelf_server.speculative_meta(mtp_q4_explicit)))
         mtp_q4_no_ngram = shelf_server.parse_args(["--model-dir", model_dir, "--mtp", "--no-ngram"])
         checker.check("mtp-meta-qwen4-no-ngram",
-                      shelf_server.speculative_meta(mtp_q4_no_ngram) == {"method": "mtp", "drafts": 2, "ngram": False},
+                      shelf_server.speculative_meta(mtp_q4_no_ngram) == {
+                          "method": "mtp", "drafts": 2, "ngram": False, "c1_auto_drafts": 4, "c1_dyn_k": True},
                       repr(shelf_server.speculative_meta(mtp_q4_no_ngram)))
         mtp_ep2 = shelf_server.parse_args([
             "--model-dir", model_dir, "--mtp", "--ep", "2", "--device", "0,1",

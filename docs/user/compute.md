@@ -141,7 +141,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--mtp-dir PATH` | load the qwen35moe MTP tensors from this checkpoint |
 | `--mtp-window N` | draft attention window in tokens (0 = full context) |
 | `--mtp-sink N` | attention-sink tokens kept before the window |
-| `--mtp-drafts N` | speculative draft tokens per round (default auto: 2 for Qwen4 1-layer MTP, 7 otherwise; max 31) |
+| `--mtp-drafts N` | speculative draft tokens per round (default auto: 2 for Qwen4 1-layer MTP with 1-GPU c=1 GPU-MCU K=4+Dyn-K, 7 otherwise; max 31) |
 | `--mtp-stats 0\|1` | print MTP speculative decode statistics (default 1) |
 | `--spec-verify-budget N` | total speculative verify row budget per step limiting sum(1 + K_i) <= N across active sessions (default 0 = auto) |
 | `--spec-budget-policy MODE` | speculative verify budget allocation policy: auto \| concentrate \| balanced (default auto) |
@@ -342,7 +342,7 @@ dense checkpoint を TP=2 で動かす場合:
 
 #### GPU-MCU による MTP の実験
 
-単一 GPU の Qwen4-35B-A3B で `--mtp` を有効にし、`--mtp-drafts` に `2`（既定）、`3`、`4` のいずれかを指定すると、
+単一 GPU の Qwen4-35B-A3B で `--mtp` を有効にし、`--mtp-drafts` を未指定（自動）または `2`〜`4` に指定すると、
 統一環境変数 `SHELF_MCU`（既定 `auto`）により GPU-MCU が自動選択される。
 `SHELF_MCU=auto` では、対象 GPU が `gfx1201` かつ Linux DRM（`/sys/class/drm` の PCI BDF 厳密照合、`*-Writeback-*` 除外）で画面出力なし（ヘッドレス）と確認できた場合に既定で有効（`SHELF_MCU_MTP=2`・`SHELF_MCU_BATCH_DECODE=1`・`SHELF_MCU_BATCH_MTP=1`・`SHELF_MCU_SHARED_WGP=1` 相当）になる。
 画面出力ありまたは判定不能の GPU では安全側で無効化し、起動時に stderr へ 1 回案内を出力する。
@@ -350,7 +350,7 @@ dense checkpoint を TP=2 で動かす場合:
 全 GPU-MCU 機能を無効にするには `SHELF_MCU=0`、MTP だけ検証専用や無効に切り替えるには `SHELF_MCU_MTP=1` / `SHELF_MCU_MTP=0` のように個別変数を明示する（個別変数は `SHELF_MCU` より優先される）。
 対応する EXL3 出力層と 3 ビットの HeadScreen を使う単発生成、または
 `--serve-stdio` と `shelf-server` の単一要求が対象になる。
-`SHELF_MCU_MTP_DYN_K=1` でドラフト数を上限として早めに検証できる。既定は無効で、貪欲生成と対応する確率サンプリングで使える。
+`--mtp-drafts` 未指定の自動実行では、単一要求（`c=1`）で既定で `K=4`（`M==5` 高速 Verify）+ Dyn-K（`th1=1.0`・`th3=3.0`）が有効になり、同時実行（`c>=2`）では自動的に固定 `K=2` へバイパスされる。`--mtp-drafts N` の明示指定または `SHELF_MCU_MTP_DYN_K=0`（別名 `SHELF_MTP_DYN_K=0`）で固定幅の検証へ戻せる（`SHELF_MCU_MTP_DYN_K=1` で明示 `K` に対しても強制有効化可能）。貪欲生成と対応する確率サンプリングで使える。
 自律ループのドラフトには 1 ビットの近似を用いる。候補や検証幅が変わるため、
 数値が近い候補では選択するトークンが変わる場合がある。
 

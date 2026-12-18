@@ -166,6 +166,9 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         state.config_.resolved = resolved.release();
         state.config_.resolved_ready = true;
     }
+    if (state.config_.requested.mtp_drafts != 0u) {
+        state.config_.mtp_drafts_explicit = true;
+    }
     if (state.config_.mtp_drafts == 0u) {
         state.config_.mtp_drafts = state.config_.resolved.mtp_drafts;
     }
@@ -836,7 +839,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
         mtp_request.num_drafts =
             state.config_.mtp_drafts == 0u ? state.config_.resolved.mtp_drafts
                                           : state.config_.mtp_drafts;
-        mtp_request.copy_drafts = state.config_.hybrid_copy_drafts();
+        mtp_request.copy_drafts = state.config_.mtp_verify_extra_drafts();
         mtp_request.max_seq_len = state.config_.max_seq_len;
         mtp_request.page_tokens = state.config_.page_tokens;
         mtp_request.max_batch_rows = std::min(

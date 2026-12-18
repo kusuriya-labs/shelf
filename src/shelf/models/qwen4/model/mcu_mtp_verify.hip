@@ -1626,10 +1626,11 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft_loop_step = 1u;
         p.prev_full_accept = 0u;
 
-        const bool dyn_k_enabled = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_DYN_K");
-            return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-        }();
+        const auto dyn_k_env = mcu::read_mcu_mtp_dyn_k_env();
+        const bool dyn_k_enabled =
+            dyn_k_env == mcu::McuMtpDynKEnvMode::ForceOn
+                ? true
+                : (dyn_k_env == mcu::McuMtpDynKEnvMode::ForceOff ? false : tail->dyn_k_enabled);
         const float dyn_k_th1 = [] {
             const char* env = std::getenv("SHELF_MCU_MTP_TH1");
             return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 1.0f;

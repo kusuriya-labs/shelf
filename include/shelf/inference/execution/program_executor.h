@@ -232,6 +232,7 @@ struct McuMtpVerifyTail {
     ::shelf::runtime::RequestHandle request_handle{};
 
     bool autonomous_loop = false;
+    bool dyn_k_enabled = false;
     const ::shelf::runtime::WeightSlot* draft_weights_host = nullptr;
     uint32_t draft_weight_count = 0u;
     const ::shelf::runtime::StaticParameterSlot* draft_params_host = nullptr;

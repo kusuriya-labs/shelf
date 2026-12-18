@@ -219,7 +219,8 @@ void compute_usage(const char* prog) {
     printf("  --mtp-window N         draft attention window in tokens (0 = full context)\n");
     printf("  --mtp-sink N           attention-sink tokens kept before the window\n");
     printf("  --mtp-drafts N         speculative draft tokens per round (default auto:\n");
-    printf("                         2 for Qwen4 1-layer MTP, 7 otherwise; max %u)\n",
+    printf("                         2 for Qwen4 1-layer MTP with 1-GPU c=1 GPU-MCU K=4+Dyn-K,\n");
+    printf("                         7 otherwise; max %u)\n",
            shelf::models::max_mtp_drafts());
     printf("  --mtp-stats 0|1        print MTP speculative decode statistics (default 1)\n");
     printf("  --spec-verify-budget N  total speculative verify row budget per step\n"
