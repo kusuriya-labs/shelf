@@ -175,15 +175,164 @@ ScopedSpecCouplingPolicy::~ScopedSpecCouplingPolicy() noexcept {
     g_policy_override = previous_;
 }
 
+Status validate_sampling_config_host(const scheduling::SamplingConfig& sampling) {
+    if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.0f) {
+        return Status::invalid_argument("invalid sampling temperature", __FILE__, __LINE__);
+    }
+    if (!std::isfinite(sampling.top_p) || !(sampling.top_p > 0.0f && sampling.top_p <= 1.0f)) {
+        return Status::invalid_argument("invalid sampling top_p", __FILE__, __LINE__);
+    }
+    if (!std::isfinite(sampling.min_p) || sampling.min_p < 0.0f || sampling.min_p > 1.0f) {
+        return Status::invalid_argument("invalid sampling min_p", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Status scan_logits_max_host(
+    const float* logits,
+    uint32_t vocab_size,
+    float& out_lmax,
+    int32_t& out_argmax) {
+    bool any_finite = false;
+    float lmax = -std::numeric_limits<float>::infinity();
+    int32_t best_tok = -1;
+    for (uint32_t v = 0u; v < vocab_size; ++v) {
+        const float val = logits[v];
+        if (std::isnan(val) || val == std::numeric_limits<float>::infinity()) {
+            return Status::invalid_argument("NaN or positive infinity in logits", __FILE__, __LINE__);
+        }
+        if (std::isfinite(val)) {
+            if (!any_finite || val > lmax) {
+                any_finite = true;
+                lmax = val;
+                best_tok = static_cast<int32_t>(v);
+            }
+        }
+    }
+    if (!any_finite || !std::isfinite(lmax)) {
+        return Status::invalid_argument("no finite logits available for sampling", __FILE__, __LINE__);
+    }
+    out_lmax = lmax;
+    out_argmax = best_tok;
+    return Status::make_ok();
+}
+
 Status build_filtered_distribution_host(
     const float* logits,
     uint32_t vocab_size,
     const scheduling::SamplingConfig& sampling,
     FilteredDistribution& out) {
+    out.active_ids.clear();
+    out.active_scaled_logits.clear();
+    out.active_probs.clear();
+    out.max_logit = -3.4e38f;
     out.valid = false;
     if (logits == nullptr || vocab_size == 0u || vocab_size > 0x7fffffffu) {
         return Status::invalid_argument("invalid logits buffer", __FILE__, __LINE__);
     }
+    Status cfg_st = validate_sampling_config_host(sampling);
+    if (!cfg_st.ok()) return cfg_st;
+
+    // Fast path for greedy (temperature == 0): single linear pass, zero heap allocations.
+    if (sampling.temperature == 0.0f) {
+        float lmax = 0.0f;
+        int32_t best_tok = -1;
+        Status st = scan_logits_max_host(logits, vocab_size, lmax, best_tok);
+        if (!st.ok()) return st;
+        out.max_logit = lmax;
+        out.active_ids.push_back(best_tok);
+        out.active_scaled_logits.push_back(0.0f);
+        out.active_probs.push_back(1.0);
+        out.valid = true;
+        return Status::make_ok();
+    }
+
+    // Exact O(V) min_p pre-filter when top_k == 0 and min_p > 0:
+    // Because exp((logit - lmax)/T) is monotone in logit, every token surviving min_p precedes
+    // every rejected token in the globally sorted order, so sorting only survivors is exact.
+    if (sampling.top_k == 0u && sampling.min_p > 0.0f) {
+        float lmax = 0.0f;
+        int32_t best_tok = -1;
+        Status st = scan_logits_max_host(logits, vocab_size, lmax, best_tok);
+        if (!st.ok()) return st;
+
+        struct WeightedToken {
+            float logit = 0.0f;
+            int32_t token = -1;
+            double weight = 0.0;
+        };
+        const double inv_temp = 1.0 / static_cast<double>(sampling.temperature);
+        const bool top_p_active = sampling.top_p < 1.0f;
+        const double log_min_p_floor = std::log(static_cast<double>(sampling.min_p)) - 1e-3;
+
+        std::vector<WeightedToken> survivors;
+        survivors.reserve(64u);
+        double z_total = 0.0;
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            const float val = logits[v];
+            if (!std::isfinite(val)) continue;
+            const double scaled = static_cast<double>(val - lmax) * inv_temp;
+            if (!top_p_active) {
+                if (scaled < log_min_p_floor) continue;
+                const double w = std::exp(scaled);
+                if (!std::isfinite(w)) {
+                    return Status::invalid_argument("non-finite softmax weight", __FILE__, __LINE__);
+                }
+                if (val == lmax || static_cast<float>(w) >= sampling.min_p) {
+                    survivors.push_back(WeightedToken{val, static_cast<int32_t>(v), w});
+                }
+            } else {
+                double w = 0.0;
+                if (scaled >= -745.0) {
+                    w = std::exp(scaled);
+                    if (!std::isfinite(w)) {
+                        return Status::invalid_argument("non-finite softmax weight", __FILE__, __LINE__);
+                    }
+                    z_total += w;
+                }
+                if (scaled >= log_min_p_floor &&
+                    (val == lmax || static_cast<float>(w) >= sampling.min_p)) {
+                    survivors.push_back(WeightedToken{val, static_cast<int32_t>(v), w});
+                }
+            }
+        }
+        if (top_p_active && (!std::isfinite(z_total) || !(z_total > 0.0))) {
+            return Status::invalid_argument("non-positive softmax normalizer", __FILE__, __LINE__);
+        }
+        std::sort(survivors.begin(), survivors.end(),
+                  [](const WeightedToken& a, const WeightedToken& b) noexcept {
+                      return a.logit > b.logit || (a.logit == b.logit && a.token < b.token);
+                  });
+
+        const double top_p_mass = top_p_active ? static_cast<double>(sampling.top_p) * z_total : 0.0;
+        out.max_logit = lmax;
+        out.active_ids.reserve(survivors.size());
+        out.active_scaled_logits.reserve(survivors.size());
+        out.active_probs.reserve(survivors.size());
+
+        double prefix = 0.0;
+        double active_z = 0.0;
+        for (std::size_t i = 0u; i < survivors.size(); ++i) {
+            const auto& s = survivors[i];
+            if (i == 0u || !top_p_active || prefix < top_p_mass) {
+                out.active_ids.push_back(s.token);
+                out.active_scaled_logits.push_back((s.logit - lmax) / sampling.temperature);
+                out.active_probs.push_back(s.weight);
+                active_z += s.weight;
+            }
+            prefix += s.weight;
+        }
+        if (out.active_ids.empty() || !std::isfinite(active_z) || !(active_z > 0.0)) {
+            return Status::invalid_state("filtered distribution is empty", __FILE__, __LINE__);
+        }
+        const double inv_active_z = 1.0 / active_z;
+        for (double& p : out.active_probs) {
+            p *= inv_active_z;
+        }
+        out.valid = true;
+        return Status::make_ok();
+    }
+
     std::vector<ScoredToken> items;
     items.reserve(vocab_size);
     for (uint32_t v = 0u; v < vocab_size; ++v) {
@@ -265,6 +414,65 @@ Status sample_gumbel_coupled_host(
     const scheduling::SamplingConfig& sampling,
     uint64_t sample_index,
     int32_t& out_token) {
+    out_token = -1;
+    if (logits == nullptr || vocab_size == 0u || vocab_size > 0x7fffffffu) {
+        return Status::invalid_argument("invalid logits buffer", __FILE__, __LINE__);
+    }
+    Status cfg_st = validate_sampling_config_host(sampling);
+    if (!cfg_st.ok()) return cfg_st;
+
+    // Exact O(V), zero-allocation paths when no top_k / top_p sorting is needed:
+    // Gumbel-Max argmax with lowest-id tie-breaking is completely order-independent.
+    if (sampling.temperature == 0.0f) {
+        float lmax = 0.0f;
+        int32_t best_tok = -1;
+        Status st = scan_logits_max_host(logits, vocab_size, lmax, best_tok);
+        if (!st.ok()) return st;
+        out_token = best_tok;
+        return Status::make_ok();
+    }
+    if (sampling.top_k == 0u && sampling.top_p == 1.0f) {
+        float lmax = 0.0f;
+        int32_t best_tok_dummy = -1;
+        Status st = scan_logits_max_host(logits, vocab_size, lmax, best_tok_dummy);
+        if (!st.ok()) return st;
+
+        const bool min_p_active = sampling.min_p > 0.0f;
+        const double inv_temp = 1.0 / static_cast<double>(sampling.temperature);
+        const double log_min_p_floor =
+            min_p_active ? (std::log(static_cast<double>(sampling.min_p)) - 1e-3)
+                         : -std::numeric_limits<double>::infinity();
+
+        float best_score = -std::numeric_limits<float>::infinity();
+        int32_t best_token = -1;
+        for (uint32_t v = 0u; v < vocab_size; ++v) {
+            const float val = logits[v];
+            if (!std::isfinite(val)) continue;
+            if (min_p_active) {
+                const double scaled_d = static_cast<double>(val - lmax) * inv_temp;
+                if (scaled_d < log_min_p_floor) continue;
+                const double w = std::exp(scaled_d);
+                if (!std::isfinite(w)) {
+                    return Status::invalid_argument("non-finite softmax weight", __FILE__, __LINE__);
+                }
+                if (val != lmax && static_cast<float>(w) < sampling.min_p) continue;
+            }
+            const int32_t tok = static_cast<int32_t>(v);
+            const float u = ::shelf::kernel::sampling_uniform(
+                sampling.seed, sample_index, 0u, static_cast<uint64_t>(v));
+            const float score = ((val - lmax) / sampling.temperature) + ::shelf::kernel::sampling_gumbel(u);
+            if (best_token < 0 || score > best_score || (score == best_score && tok < best_token)) {
+                best_score = score;
+                best_token = tok;
+            }
+        }
+        if (best_token < 0) {
+            return Status::invalid_state("gumbel sampling failed to select a token", __FILE__, __LINE__);
+        }
+        out_token = best_token;
+        return Status::make_ok();
+    }
+
     FilteredDistribution dist;
     Status st = build_filtered_distribution_host(logits, vocab_size, sampling, dist);
     if (!st.ok()) return st;

@@ -853,6 +853,83 @@ void test_edge_cases_and_anomalies() {
 
 }
 
+void test_fastpath_exact_parity_large_vocab() {
+    // Compare host fast paths against build_filtered_candidate_distribution_host /
+    // sample_gumbel_coupled_candidates_host (which exercise the reference full-sort path).
+    constexpr uint32_t kVocab = 65536u;
+    std::vector<float> logits(kVocab, -12.0f);
+    std::vector<int32_t> cand_ids(kVocab);
+    for (uint32_t v = 0u; v < kVocab; ++v) {
+        cand_ids[v] = static_cast<int32_t>(v);
+        if ((v & 1023u) == 7u) {
+            logits[v] = -std::numeric_limits<float>::infinity();
+        } else {
+            // Realistic peaked LLM logit distribution + occasional near-threshold entries.
+            const uint32_t h = (v * 2654435761u) >> 16u;
+            logits[v] = -14.0f + static_cast<float>(h & 255u) * 0.04f;
+        }
+    }
+    // Inject peaked top tokens (including exact tie at max and borderline min_p tokens).
+    logits[1234] = 14.5f;
+    logits[5678] = 14.5f;
+    logits[42] = 13.8f;
+    logits[9999] = 12.1f;
+    logits[32768] = 10.4f;
+    logits[50000] = 9.21f;  // near exp(-5.29) ~ 0.00504
+    logits[50001] = 9.20f;  // near exp(-5.30) ~ 0.00499
+
+    auto make_cfg = [](float temp, float top_p, uint32_t top_k, float min_p, uint64_t seed) {
+        SamplingConfig c{};
+        c.temperature = temp;
+        c.top_p = top_p;
+        c.top_k = top_k;
+        c.min_p = min_p;
+        c.seed = seed;
+        return c;
+    };
+    const std::array<SamplingConfig, 5u> configs = {{
+        make_cfg(1.0f, 1.0f, 0u, 0.005f, 42u),  // Mistral 5 default
+        make_cfg(0.8f, 0.90f, 0u, 0.01f, 77u),  // min_p + top_p
+        make_cfg(1.0f, 1.0f, 0u, 0.0f, 99u),    // pure temperature (O(V) direct Gumbel)
+        make_cfg(1.0f, 1.0f, 0u, 1.0f, 13u),    // min_p == 1.0 with tied max
+        make_cfg(0.0f, 1.0f, 0u, 0.005f, 1u),   // greedy
+    }};
+
+    for (const auto& cfg : configs) {
+        FilteredDistribution fast_dist;
+        FilteredDistribution ref_dist;
+        CHECK(build_filtered_distribution_host(logits.data(), kVocab, cfg, fast_dist).ok());
+        CHECK(build_filtered_candidate_distribution_host(
+            cand_ids, logits, kVocab, cfg, ref_dist).ok());
+        CHECK(fast_dist.valid && ref_dist.valid);
+        CHECK(fast_dist.max_logit == ref_dist.max_logit);
+        CHECK(fast_dist.active_ids == ref_dist.active_ids);
+        CHECK(fast_dist.active_scaled_logits == ref_dist.active_scaled_logits);
+        CHECK(fast_dist.active_probs.size() == ref_dist.active_probs.size());
+        for (std::size_t i = 0u; i < fast_dist.active_probs.size(); ++i) {
+            CHECK(std::abs(fast_dist.active_probs[i] - ref_dist.active_probs[i]) <= 1e-12);
+        }
+        for (uint64_t step = 0u; step < 16u; ++step) {
+            int32_t fast_tok = -1;
+            int32_t ref_tok = -1;
+            CHECK(sample_gumbel_coupled_host(logits.data(), kVocab, cfg, step, fast_tok).ok());
+            CHECK(sample_gumbel_coupled_from_filtered_host(ref_dist, cfg, step, ref_tok).ok());
+            CHECK(fast_tok == ref_tok);
+        }
+    }
+
+    // Verify NaN / +Inf rejection still fires in O(V) fast paths.
+    std::vector<float> bad = {1.0f, 2.0f, std::numeric_limits<float>::quiet_NaN(), 0.5f};
+    SamplingConfig m5_def = make_cfg(1.0f, 1.0f, 0u, 0.005f, 42u);
+    int32_t tok = -1;
+    FilteredDistribution d;
+    CHECK(!build_filtered_distribution_host(bad.data(), 4u, m5_def, d).ok());
+    CHECK(!sample_gumbel_coupled_host(bad.data(), 4u, m5_def, 0u, tok).ok());
+    bad[2] = std::numeric_limits<float>::infinity();
+    CHECK(!build_filtered_distribution_host(bad.data(), 4u, m5_def, d).ok());
+    CHECK(!sample_gumbel_coupled_host(bad.data(), 4u, m5_def, 0u, tok).ok());
+}
+
 int main() {
     test_statistical_exactness_and_acceptance();
     test_prefilter_vs_broken_postfilter_bias();
@@ -860,6 +937,7 @@ int main() {
     test_determinism_and_step_independence();
     test_policy_and_contracts();
     test_edge_cases_and_anomalies();
+    test_fastpath_exact_parity_large_vocab();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_spec_sampling_coupling_cpu FAILED (%d failures)\n", g_failures);
