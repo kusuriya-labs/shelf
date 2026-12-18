@@ -745,7 +745,7 @@ hipError_t launch_linear_matrix(
             return hipErrorInvalidValue;
         }
         const std::uint32_t scale_stride_bytes = (k / 128u) * sizeof(float);
-        hipError_t err = kernel::launch_exl3_mul24_rotate_quantize_fast(
+        hipError_t err = kernel::launch_exl3_mul24_rotate_quantize(
             input, mat.cols, mat.exl3_suh,
             ws.exl3_act_codes, ws.exl3_act_scales,
             rows, k, k, scale_stride_bytes, stream);

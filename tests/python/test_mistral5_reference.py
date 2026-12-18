@@ -34,6 +34,19 @@ def _load_fixture_module():
     return mod
 
 
+def test_mistral5_exl3_rounding_boundary():
+    x = torch.tensor([3.0, 1.0], dtype=torch.float32)
+    norm = torch.tensor(128 ** -0.5, dtype=torch.float32)
+    peak = (x[0] + x[1]) * norm
+    value = (x[0] - x[1]) * norm
+    scale = peak / 127.0
+    assert (value / scale).round().item() == 64
+    assert (value * scale.reciprocal()).round().item() == 63
+    ops = (REPO_ROOT / "src/shelf/models/mistral5/ops.hip").read_text(encoding="utf-8")
+    assert "kernel::launch_exl3_mul24_rotate_quantize(" in ops
+    assert "kernel::launch_exl3_mul24_rotate_quantize_fast(" not in ops
+
+
 def test_synthetic_mini_checkpoint_and_reference_forward(tmp_path: Path):
     fixture = _load_fixture_module()
     model_dir = tmp_path / "mini_m5"
