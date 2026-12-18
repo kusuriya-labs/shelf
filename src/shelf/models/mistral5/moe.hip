@@ -171,6 +171,78 @@ __global__ void __launch_bounds__(256) mistral5_router_sigmoid_topk_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) mistral5_moe_build_groups_fast_kernel(
+    const std::int32_t* __restrict__ topk_ids,
+    std::uint32_t* __restrict__ group_expert,
+    std::uint32_t* __restrict__ group_rows,
+    std::uint32_t* __restrict__ group_count,
+    std::int32_t* __restrict__ w1_row_index,
+    std::int32_t* __restrict__ token_slot_row,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t num_experts,
+    std::uint32_t group_cap) {
+    __shared__ std::uint32_t s_cnt[1024];
+    __shared__ std::uint32_t s_gbase[1024];
+    __shared__ std::uint32_t s_fill[1024];
+    __shared__ std::uint32_t s_total_groups;
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t total = rows * topk;
+    for (std::uint32_t e = tid; e < num_experts; e += 256u) {
+        s_cnt[e] = 0u;
+        s_fill[e] = 0u;
+    }
+    __syncthreads();
+
+    for (std::uint32_t idx = tid; idx < total; idx += 256u) {
+        const std::uint32_t e = static_cast<std::uint32_t>(topk_ids[idx]);
+        if (e < num_experts) atomicAdd(&s_cnt[e], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        std::uint32_t g = 0u;
+        for (std::uint32_t e = 0u; e < num_experts; ++e) {
+            const std::uint32_t c = s_cnt[e];
+            s_gbase[e] = g;
+            if (c > 0u) {
+                const std::uint32_t ng = (c + 15u) >> 4u;
+                for (std::uint32_t k = 0u; k < ng; ++k) {
+                    const std::uint32_t rem = c - (k << 4u);
+                    group_expert[g + k] = e;
+                    group_rows[g + k] = rem < 16u ? rem : 16u;
+                }
+                g += ng;
+            }
+        }
+        s_total_groups = g;
+        *group_count = g;
+    }
+    __syncthreads();
+
+    const std::uint32_t tg = s_total_groups;
+    const std::uint32_t total_group_rows = group_cap * 16u;
+    for (std::uint32_t i = tid; i < total_group_rows; i += 256u) {
+        w1_row_index[i] = -1;
+    }
+    for (std::uint32_t g = tg + tid; g < group_cap; g += 256u) {
+        group_rows[g] = 0u;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        for (std::uint32_t idx = 0u; idx < total; ++idx) {
+            const std::uint32_t e = static_cast<std::uint32_t>(topk_ids[idx]);
+            const std::uint32_t pos = s_fill[e]++;
+            const std::uint32_t g = s_gbase[e] + (pos >> 4u);
+            const std::uint32_t gr = (g << 4u) + (pos & 15u);
+            w1_row_index[gr] = static_cast<std::int32_t>(idx / topk);
+            token_slot_row[idx] = static_cast<std::int32_t>(gr);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(32) mistral5_moe_build_groups_kernel(
     const std::int32_t* __restrict__ topk_ids,
     std::uint32_t* __restrict__ group_expert,
@@ -492,10 +564,17 @@ hipError_t launch_moe_routed_mxfp4_forward(
     const std::uint32_t group_cap = rows * topk;
     const std::uint32_t group_rows_total = group_cap * 16u;
 
-    hipLaunchKernelGGL(
-        mistral5_moe_build_groups_kernel, dim3(1u), dim3(32u), 0u, stream,
-        topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
-        ws.moe_w1_row_index, ws.moe_token_slot_row, rows, topk, group_cap);
+    if (w1.num_experts <= 1024u) {
+        hipLaunchKernelGGL(
+            mistral5_moe_build_groups_fast_kernel, dim3(1u), dim3(256u), 0u, stream,
+            topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+            ws.moe_w1_row_index, ws.moe_token_slot_row, rows, topk, w1.num_experts, group_cap);
+    } else {
+        hipLaunchKernelGGL(
+            mistral5_moe_build_groups_kernel, dim3(1u), dim3(32u), 0u, stream,
+            topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+            ws.moe_w1_row_index, ws.moe_token_slot_row, rows, topk, group_cap);
+    }
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
 
@@ -629,10 +708,17 @@ hipError_t launch_moe_routed_exl3_forward(
     }
     const std::uint32_t group_cap = rows * topk;
 
-    hipLaunchKernelGGL(
-        mistral5_moe_build_groups_kernel, dim3(1u), dim3(32u), 0u, stream,
-        topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
-        ws.moe_w1_row_index, ws.moe_token_slot_row, rows, topk, group_cap);
+    if (w1.num_experts <= 1024u) {
+        hipLaunchKernelGGL(
+            mistral5_moe_build_groups_fast_kernel, dim3(1u), dim3(256u), 0u, stream,
+            topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+            ws.moe_w1_row_index, ws.moe_token_slot_row, rows, topk, w1.num_experts, group_cap);
+    } else {
+        hipLaunchKernelGGL(
+            mistral5_moe_build_groups_kernel, dim3(1u), dim3(32u), 0u, stream,
+            topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+            ws.moe_w1_row_index, ws.moe_token_slot_row, rows, topk, group_cap);
+    }
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
 

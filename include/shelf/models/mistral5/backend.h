@@ -5,6 +5,7 @@
 #include <shelf/models/mistral5/graph.h>
 #include <shelf/models/mistral5/mtp.h>
 #include <shelf/models/mistral5/residency.h>
+#include <shelf/models/mistral5/slot_pool.h>
 #include <shelf/models/mistral5/tp_team.h>
 #include <shelf/runtime/inference_backend.h>
 #include <shelf/runtime/speculative_budget.h>
@@ -24,6 +25,7 @@ struct BackendConfig {
     std::vector<int> devices;
     std::uint32_t max_seq_len = 2048u;
     std::uint32_t max_batch_rows = 64u;
+    std::uint32_t max_concurrent_requests = 1u;
     std::size_t arena_bytes_per_rank = 0u;
     bool force_bf16_kv = false;
     bool validate_qscales = true;
@@ -37,6 +39,24 @@ struct BackendConfig {
 };
 
 struct SpeculativeRoundResult {
+    std::vector<std::int32_t> emitted_tokens;
+    std::uint32_t planned_k = 0u;
+    std::uint32_t drafted = 0u;
+    std::uint32_t accepted = 0u;
+    bool early_stopped = false;
+};
+
+struct BatchDecodeLaneInput {
+    std::uint32_t slot_id = 0u;
+    std::int32_t pending_token = 0;
+    std::uint32_t max_remaining_tokens = 1u;
+    runtime::SamplingConfig sampling{};
+    std::uint64_t sample_index = 0u;
+    std::uint64_t* rng_state = nullptr;
+};
+
+struct BatchDecodeLaneOutput {
+    std::uint32_t slot_id = 0u;
     std::vector<std::int32_t> emitted_tokens;
     std::uint32_t planned_k = 0u;
     std::uint32_t drafted = 0u;
@@ -76,6 +96,22 @@ public:
         const runtime::SamplingConfig& sampling,
         std::uint64_t base_sample_index);
 
+    std::uint32_t max_concurrent_requests() const noexcept;
+    const SlotPagePool& slot_pool() const noexcept { return slot_pool_; }
+    Result<std::uint32_t> acquire_slot(std::uint32_t prompt_len, std::uint32_t max_new_tokens);
+    Status release_slot(std::uint32_t slot_id);
+    Result<std::int32_t> prefill_slot(
+        std::uint32_t slot_id,
+        std::span<const std::int32_t> prompt,
+        const runtime::SamplingConfig& sampling,
+        std::uint64_t sample_index,
+        std::uint64_t& rng_state,
+        bool sync_mtp);
+    Result<std::vector<BatchDecodeLaneOutput>> batched_ar_decode_step(
+        std::span<const BatchDecodeLaneInput> lanes);
+    Result<std::vector<BatchDecodeLaneOutput>> batched_speculative_decode_round(
+        std::span<const BatchDecodeLaneInput> lanes);
+
     std::uint32_t seq_len() const noexcept;
     std::uint32_t mtp_seq_len() const noexcept;
     const Mistral5Config& config() const noexcept;
@@ -86,12 +122,20 @@ public:
 private:
     explicit Executor(std::unique_ptr<Residency> residency);
     Status validate_tokens(std::span<const std::int32_t> tokens) const;
+    Status sync_page_tables();
     Status forward_chunk(
         std::span<const std::int32_t> chunk,
         bool all_logits = false,
         bool include_argmax = false,
         bool record_gdp_snapshots = false,
-        bool save_target_hidden = false);
+        bool save_target_hidden = false,
+        std::uint32_t slot_id = 0u);
+    Status forward_batch(
+        const Mistral5BatchDescriptor& host_desc,
+        bool all_logits,
+        bool include_argmax,
+        bool record_gdp_snapshots,
+        bool save_target_hidden);
     Status run_rank_chunk(
         std::uint32_t rank,
         std::uint32_t rows,
@@ -102,13 +146,23 @@ private:
         const Mistral5StepDescriptor* step_desc = nullptr,
         bool dcp_sparse_topk = false,
         bool record_gdp_snapshots = false,
-        bool save_target_hidden = false);
+        bool save_target_hidden = false,
+        const Mistral5BatchDescriptor* batch_desc = nullptr,
+        std::uint32_t num_lanes = 1u,
+        std::uint32_t slot_id = 0u);
 
     Status forward_mtp_chunk(
         std::span<const std::int32_t> tokens,
         bool compute_last_logits,
         bool compute_last_top2,
-        bool use_target_readout_as_prev);
+        bool use_target_readout_as_prev,
+        std::uint32_t slot_id = 0u);
+    Status forward_mtp_batch(
+        const Mistral5BatchDescriptor& host_desc,
+        bool compute_last_logits,
+        bool compute_last_top2,
+        bool gather_last_per_lane,
+        bool gather_slot_prev_hidden);
     Status run_mtp_rank_chunk(
         std::uint32_t rank,
         std::uint32_t rows,
@@ -118,7 +172,12 @@ private:
         bool use_target_readout_as_prev,
         bool capturing,
         const Mistral5StepDescriptor* step_desc,
-        bool dcp_sparse_topk);
+        bool dcp_sparse_topk,
+        const Mistral5BatchDescriptor* batch_desc = nullptr,
+        std::uint32_t num_lanes = 1u,
+        std::uint32_t slot_id = 0u,
+        bool gather_last_per_lane = false,
+        bool gather_slot_prev_hidden = false);
 
     Status commit_verify_state(
         std::uint32_t base_pos,
@@ -129,11 +188,16 @@ private:
     std::unique_ptr<Residency> residency_;
     std::unique_ptr<TpTeam> team_;
     std::unique_ptr<Mistral5GraphCache> graph_cache_;
+    SlotPagePool slot_pool_{};
     std::uint32_t resolved_mtp_drafts_ = 0u;
     DynKPolicyConfig dyn_k_policy_{};
     runtime::SpecSessionBudgetState budget_state_{};
     MtpStats mtp_stats_{};
     std::vector<std::int32_t> pending_mtp_tokens_;
+    std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_rb_slots_{};
+    std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_rb_snaps_{};
+    std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_keep_counts_{};
+    std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_gather_rows_{};
     bool mtp_synced_ = false;
     bool shut_down_ = false;
 };

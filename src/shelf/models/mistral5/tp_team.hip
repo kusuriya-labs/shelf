@@ -151,6 +151,38 @@ __global__ void __launch_bounds__(256) mistral5_p2p_reduce2_bf16_vec_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) mistral5_p2p_reduce2_inplace_bf16_vec_kernel(
+    bf16_t* __restrict__ inout,
+    const bf16_t* __restrict__ peer,
+    std::uint64_t count,
+    std::uint32_t aligned16) {
+    const std::uint64_t stride = static_cast<std::uint64_t>(blockDim.x) * gridDim.x;
+    const std::uint64_t vectors = aligned16 != 0u ? (count >> 3u) : 0u;
+    for (std::uint64_t v = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         v < vectors; v += stride) {
+        const uint4 a = reinterpret_cast<const uint4*>(inout)[v];
+        const uint4 b = reinterpret_cast<const uint4*>(peer)[v];
+        const std::uint32_t aw[4] = {a.x, a.y, a.z, a.w};
+        const std::uint32_t bw[4] = {b.x, b.y, b.z, b.w};
+        std::uint32_t rw[4];
+        #pragma unroll
+        for (std::uint32_t w = 0u; w < 4u; ++w) {
+            const float lo = bf16_to_f32_tp(bf16_t{static_cast<std::uint16_t>(aw[w] & 0xffffu)}) +
+                             bf16_to_f32_tp(bf16_t{static_cast<std::uint16_t>(bw[w] & 0xffffu)});
+            const float hi = bf16_to_f32_tp(bf16_t{static_cast<std::uint16_t>(aw[w] >> 16u)}) +
+                             bf16_to_f32_tp(bf16_t{static_cast<std::uint16_t>(bw[w] >> 16u)});
+            rw[w] = static_cast<std::uint32_t>(f32_to_bf16_tp(lo).data) |
+                    (static_cast<std::uint32_t>(f32_to_bf16_tp(hi).data) << 16u);
+        }
+        reinterpret_cast<uint4*>(inout)[v] = make_uint4(rw[0], rw[1], rw[2], rw[3]);
+    }
+    const std::uint64_t tail = vectors << 3u;
+    for (std::uint64_t i = tail + static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        inout[i] = f32_to_bf16_tp(bf16_to_f32_tp(inout[i]) + bf16_to_f32_tp(peer[i]));
+    }
+}
+
 __global__ void __launch_bounds__(256) mistral5_p2p_copy_bf16_vec_kernel(
     const bf16_t* __restrict__ src,
     bf16_t* __restrict__ dst,
@@ -574,12 +606,28 @@ __global__ void __launch_bounds__(256) mistral5_push_kernel(
     if (i < count) dst[i] = src[i];
 }
 
+__global__ void __launch_bounds__(256) mistral5_push_u4_kernel(
+    uint4* __restrict__ dst, const uint4* __restrict__ src, std::size_t vec_count) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < vec_count) dst[i] = src[i];
+}
+
 template<class T>
 hipError_t stage_ring(const std::vector<T*>& ring, std::uint32_t rank, std::size_t offset,
                       const T* src, std::size_t count, hipStream_t stream) {
     if (ring.size() == 2u) {
+        T* dst = ring[rank ^ 1u] + offset;
+        const std::size_t nbytes = count * sizeof(T);
+        if ((nbytes & 15u) == 0u && ptrs_aligned16(dst, src) && nbytes >= 16u) {
+            const std::size_t vecs = nbytes >> 4u;
+            hipLaunchKernelGGL(
+                mistral5_push_u4_kernel, dim3(static_cast<std::uint32_t>((vecs + 255u) / 256u)),
+                dim3(256u), 0u, stream,
+                reinterpret_cast<uint4*>(dst), reinterpret_cast<const uint4*>(src), vecs);
+            return hipGetLastError();
+        }
         hipLaunchKernelGGL((mistral5_push_kernel<T>), dim3((count + 255u) / 256u), dim3(256u),
-                           0u, stream, ring[rank ^ 1u] + offset, src, count);
+                           0u, stream, dst, src, count);
         return hipGetLastError();
     }
     return hipMemcpyAsync(ring[rank] + offset, src, count * sizeof(T), hipMemcpyDeviceToDevice, stream);
@@ -819,24 +867,14 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
         }
 
         if (tp_size_ == 2u) {
-            // 出力と入力が重ならないよう、自ランクの値は既存の作業領域に退避する。
-            bf16_t* own = residency_->p2p_hier_bufs[rank] + slot_off;
-            const hipError_t copy = hipMemcpyAsync(
-                own, data, count * sizeof(bf16_t), hipMemcpyDeviceToDevice, rr.stream);
-            if (copy != hipSuccess) {
-                return Status::hip_error("mistral5: TP local copy failed",
-                                         hipGetErrorString(copy), __FILE__, __LINE__);
-            }
             Status bst = launch_p2p_barrier(rank, 0x3u);
             if (!bst.ok()) return bst;
             const bf16_t* inbox = residency_->p2p_comm_bufs[rank] + slot_off;
-            const bf16_t* p0 = rank == 0u ? own : inbox;
-            const bf16_t* p1 = rank == 1u ? own : inbox;
-            const bool aligned = ptrs_aligned16(p0, p1, data);
+            const bool aligned = ptrs_aligned16(data, inbox);
             hipLaunchKernelGGL(
-                mistral5_p2p_reduce2_bf16_vec_kernel,
+                mistral5_p2p_reduce2_inplace_bf16_vec_kernel,
                 dim3(vec_grid_blocks(count, aligned)), dim3(256u), 0u, rr.stream,
-                p0, p1, data, nullptr, count, aligned ? 1u : 0u);
+                data, inbox, count, aligned ? 1u : 0u);
             const hipError_t kerr = hipGetLastError();
             if (kerr != hipSuccess) {
                 return Status::hip_error("mistral5: P2P 2-GPU reduce kernel failed",

@@ -72,6 +72,7 @@ enum class DynKMode : std::uint8_t {
 inline constexpr std::uint32_t kDcpPageSize = 16u;
 inline constexpr std::uint32_t kMistral5MaxMtpDepth = 3u;
 inline constexpr std::uint32_t kGdpSnapshotSlots = 4u;
+inline constexpr std::uint32_t kMaxTpRanks = 4u;
 
 struct DcpPagePlan {
     bool enabled = false;

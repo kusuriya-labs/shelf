@@ -671,6 +671,7 @@ add_library(shelf_mistral5_model STATIC
     src/shelf/models/mistral5/mtp.hip
     src/shelf/models/mistral5/tp_team.hip
     src/shelf/models/mistral5/graph.cpp
+    src/shelf/models/mistral5/slot_pool.cpp
     src/shelf/models/mistral5/backend.cpp
     src/shelf/models/mistral5/reference_cpu.cpp
 )

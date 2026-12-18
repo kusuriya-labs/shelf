@@ -70,6 +70,15 @@ Status upload_step_descriptor(RankResidency& rr, const Mistral5StepDescriptor& d
     return hip_check(err, "mistral5: upload step descriptor", __FILE__, __LINE__);
 }
 
+Status upload_batch_descriptor(RankResidency& rr, const Mistral5BatchDescriptor& desc) {
+    auto err = hipEventSynchronize(rr.descriptor_uploaded);
+    if (err != hipSuccess) return hip_check(err, "mistral5: wait for batch descriptor", __FILE__, __LINE__);
+    rr.host_batch_desc = desc;
+    err = hipMemcpyAsync(rr.ws.batch_desc, &rr.host_batch_desc, sizeof(desc), hipMemcpyHostToDevice, rr.stream);
+    if (err == hipSuccess) err = hipEventRecord(rr.descriptor_uploaded, rr.stream);
+    return hip_check(err, "mistral5: upload batch descriptor", __FILE__, __LINE__);
+}
+
 class Mistral5BackendImpl final : public runtime::IInferenceBackend {
 public:
     explicit Mistral5BackendImpl(std::unique_ptr<Executor> executor)
@@ -82,11 +91,6 @@ public:
     Result<runtime::BackendRequestId> admit(runtime::GenerationRequest&& req) override {
         if (shut_down_ || executor_ == nullptr) {
             return Status::invalid_state("mistral5 backend is shut down", __FILE__, __LINE__);
-        }
-        if (active_.has_value()) {
-            return Status::unsupported(
-                "mistral5 Stage 1 backend supports one active request at a time",
-                __FILE__, __LINE__);
         }
         const auto& cfg = executor_->config();
         const std::uint32_t max_seq = executor_->residency().ranks[0].state.max_seq_len;
@@ -111,25 +115,40 @@ public:
                 "mistral5: invalid sampling parameters", __FILE__, __LINE__);
         }
 
-        Status rst = executor_->reset();
-        if (!rst.ok()) return rst;
+        if (executor_->max_concurrent_requests() <= 1u) {
+            if (!active_.empty()) {
+                return Status::unsupported(
+                    "mistral5 backend configured for max_concurrent_requests=1",
+                    __FILE__, __LINE__);
+            }
+            Status rst = executor_->reset();
+            if (!rst.ok()) return rst;
+        }
+        auto slot_res = executor_->acquire_slot(
+            static_cast<std::uint32_t>(req.prompt_tokens.size()), req.max_new_tokens);
+        if (!slot_res.ok()) return slot_res.status();
 
         ActiveRequest st{};
         st.id = next_id_++;
+        st.slot_id = slot_res.value();
         st.prompt = std::move(req.prompt_tokens);
         st.max_new_tokens = req.max_new_tokens;
         st.sampling = req.sampling;
         st.rng_state = req.sampling.seed == 0u ? 0x243f6a8885a308d3ull : req.sampling.seed;
         st.sample_index = 0u;
-        active_ = std::move(st);
-        return active_->id;
+        active_.push_back(std::move(st));
+        return active_.back().id;
     }
 
     Status cancel(runtime::BackendRequestId id) override {
-        if (active_.has_value() && active_->id == id) {
-            active_.reset();
-            if (executor_ != nullptr) {
-                return executor_->reset();
+        for (auto it = active_.begin(); it != active_.end(); ++it) {
+            if (it->id == id) {
+                const std::uint32_t slot = it->slot_id;
+                active_.erase(it);
+                if (executor_ != nullptr) {
+                    return executor_->release_slot(slot);
+                }
+                return Status::make_ok();
             }
         }
         return Status::make_ok();
@@ -140,14 +159,13 @@ public:
             return Status::invalid_state("mistral5 backend is shut down", __FILE__, __LINE__);
         }
         runtime::StepEvents out;
-        if (!active_.has_value()) {
+        if (active_.empty()) {
             out.idle = true;
             return out;
         }
-        auto& req = *active_;
         const bool use_mtp = executor_->mtp_enabled();
 
-        auto emit_token = [&](std::int32_t tok) -> bool {
+        auto emit_token = [&](ActiveRequest& req, std::int32_t tok) -> bool {
             req.last_token = tok;
             ++req.generated;
             ++req.sample_index;
@@ -163,61 +181,84 @@ public:
                 ev.finish_reason = runtime::FinishReason::MaxNewTokens;
             }
             out.events.push_back(std::move(ev));
-            if (hit_eos || hit_limit) {
-                active_.reset();
-                out.idle = true;
-                return true;
-            }
-            return false;
+            return hit_eos || hit_limit;
         };
 
-        if (use_mtp) {
+        for (std::size_t i = 0u; i < active_.size();) {
+            auto& req = active_[i];
             if (req.generated == 0u) {
-                auto first_res = executor_->prefill_speculative(
-                    req.prompt, req.sampling, req.sample_index);
+                auto first_res = executor_->prefill_slot(
+                    req.slot_id, req.prompt, req.sampling, req.sample_index, req.rng_state, use_mtp);
                 if (!first_res.ok()) return first_res.status();
-                (void)emit_token(first_res.value());
-                return out;
+                const bool done = emit_token(req, first_res.value());
+                if (done) {
+                    const std::uint32_t slot = req.slot_id;
+                    active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i));
+                    Status rst = executor_->release_slot(slot);
+                    if (!rst.ok()) return rst;
+                    continue;
+                }
+                ++i;
+                if (executor_->max_concurrent_requests() <= 1u) {
+                    out.idle = active_.empty();
+                    return out;
+                }
+            } else {
+                ++i;
             }
-            const std::uint32_t remaining = req.max_new_tokens - req.generated;
-            auto round_res = executor_->speculative_decode_round(
-                req.last_token, remaining, req.sampling, req.sample_index);
-            if (!round_res.ok()) return round_res.status();
-            for (const std::int32_t tok : round_res.value().emitted_tokens) {
-                if (emit_token(tok)) break;
-            }
+        }
+        if (!out.events.empty()) {
+            out.idle = active_.empty();
             return out;
         }
 
-        const std::span<const std::int32_t> step_tokens = req.generated == 0u
-            ? std::span<const std::int32_t>(req.prompt.data(), req.prompt.size())
-            : std::span<const std::int32_t>(&req.last_token, 1u);
+        std::vector<BatchDecodeLaneInput> lanes;
+        lanes.reserve(active_.size());
+        for (auto& req : active_) {
+            BatchDecodeLaneInput in{};
+            in.slot_id = req.slot_id;
+            in.pending_token = req.last_token;
+            in.max_remaining_tokens = req.max_new_tokens - req.generated;
+            in.sampling = req.sampling;
+            in.sample_index = req.sample_index;
+            in.rng_state = &req.rng_state;
+            lanes.push_back(in);
+        }
 
-        std::int32_t next_tok = -1;
-        const bool is_greedy = (req.sampling.temperature == 0.0f);
-        if (is_greedy) {
-            auto r = executor_->forward_last_argmax(step_tokens);
-            if (!r.ok()) return r.status();
-            next_tok = r.value();
-        } else {
-            auto logits_res = executor_->forward_last_logits(step_tokens);
-            if (!logits_res.ok()) return logits_res.status();
-            const auto& logits = logits_res.value();
-            for (const float v : logits) {
-                if (!std::isfinite(v)) {
-                    return Status::invalid_state("mistral5: non-finite logits", __FILE__, __LINE__);
+        auto step_res = use_mtp
+            ? executor_->batched_speculative_decode_round(lanes)
+            : executor_->batched_ar_decode_step(lanes);
+        if (!step_res.ok()) return step_res.status();
+        const auto& lane_outs = step_res.value();
+
+        std::vector<std::uint32_t> finished_slots;
+        std::vector<bool> remove_mask(active_.size(), false);
+        for (std::size_t i = 0u; i < active_.size() && i < lane_outs.size(); ++i) {
+            for (const std::int32_t tok : lane_outs[i].emitted_tokens) {
+                if (emit_token(active_[i], tok)) {
+                    remove_mask[i] = true;
+                    finished_slots.push_back(active_[i].slot_id);
+                    break;
                 }
             }
-            next_tok = sample_logits_cpu(logits, req.sampling, req.rng_state);
         }
-        (void)emit_token(next_tok);
+        for (std::size_t i = active_.size(); i > 0u; --i) {
+            if (remove_mask[i - 1u]) {
+                active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i - 1u));
+            }
+        }
+        for (const std::uint32_t slot : finished_slots) {
+            Status rst = executor_->release_slot(slot);
+            if (!rst.ok()) return rst;
+        }
+        out.idle = active_.empty();
         return out;
     }
 
     runtime::BackendDiagnostics diagnostics() const override {
         runtime::BackendDiagnostics d{};
         d.backend_name = "mistral5";
-        d.active_requests = active_.has_value() ? 1u : 0u;
+        d.active_requests = static_cast<std::uint32_t>(active_.size());
         if (executor_ != nullptr) {
             for (const auto& rr : executor_->residency().ranks) {
                 if (rr.arena != nullptr) {
@@ -232,7 +273,7 @@ public:
     Status shutdown() noexcept override {
         if (shut_down_) return Status::make_ok();
         shut_down_ = true;
-        active_.reset();
+        active_.clear();
         if (executor_ != nullptr) {
             const Status st = executor_->shutdown();
             executor_.reset();
@@ -244,6 +285,7 @@ public:
 private:
     struct ActiveRequest {
         runtime::BackendRequestId id = 0u;
+        std::uint32_t slot_id = 0u;
         std::vector<std::int32_t> prompt;
         std::uint32_t max_new_tokens = 0u;
         std::uint32_t generated = 0u;
@@ -254,7 +296,7 @@ private:
     };
 
     std::unique_ptr<Executor> executor_;
-    std::optional<ActiveRequest> active_;
+    std::vector<ActiveRequest> active_;
     runtime::BackendRequestId next_id_ = 1u;
     bool shut_down_ = false;
 };
@@ -363,7 +405,50 @@ Result<std::unique_ptr<Executor>> Executor::create(std::unique_ptr<Residency> re
     if (residency == nullptr || residency->ranks.empty()) {
         return Status::invalid_argument("mistral5: null residency", __FILE__, __LINE__);
     }
-    return std::unique_ptr<Executor>(new Executor(std::move(residency)));
+    auto ex = std::unique_ptr<Executor>(new Executor(std::move(residency)));
+    const auto& rr0 = ex->residency_->ranks[0];
+    const std::uint32_t dcp_world = ex->residency_->dcp_enabled ? ex->residency_->tp_size : 1u;
+    Status pst = ex->slot_pool_.init(
+        ex->residency_->max_concurrent_requests,
+        rr0.state.max_seq_len,
+        rr0.dcp.page_size,
+        dcp_world,
+        rr0.state.total_local_pages);
+    if (!pst.ok()) return pst;
+    return ex;
+}
+
+std::uint32_t Executor::max_concurrent_requests() const noexcept {
+    return residency_ != nullptr ? residency_->max_concurrent_requests : 1u;
+}
+
+Status Executor::sync_page_tables() {
+    if (residency_ == nullptr || residency_->max_concurrent_requests <= 1u) return Status::make_ok();
+    bool any_dirty = false;
+    for (std::uint32_t r = 0u; r < slot_pool_.dcp_world(); ++r) {
+        if (slot_pool_.page_table_dirty(r)) any_dirty = true;
+    }
+    if (!any_dirty) return Status::make_ok();
+    Status st = team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        if (rr.state.page_table_dev == nullptr) return Status::make_ok();
+        const std::uint32_t pool_rank = rr.dcp.enabled ? rr.dcp.dcp_rank : 0u;
+        if (!slot_pool_.page_table_dirty(pool_rank)) return Status::make_ok();
+        auto err = hipEventSynchronize(rr.descriptor_uploaded);
+        if (err != hipSuccess) return hip_check(err, "mistral5: wait pre page_table upload", __FILE__, __LINE__);
+        slot_pool_.fill_host_page_table(pool_rank, rr.host_page_table);
+        err = hipMemcpyAsync(
+            rr.state.page_table_dev, rr.host_page_table.data(),
+            rr.host_page_table.size() * sizeof(std::int32_t),
+            hipMemcpyHostToDevice, rr.stream);
+        if (err == hipSuccess) err = hipEventRecord(rr.descriptor_uploaded, rr.stream);
+        return hip_check(err, "mistral5: H2D page_table", __FILE__, __LINE__);
+    });
+    if (!st.ok()) return st;
+    for (std::uint32_t r = 0u; r < slot_pool_.dcp_world(); ++r) {
+        slot_pool_.clear_page_table_dirty(r);
+    }
+    return Status::make_ok();
 }
 
 Status Executor::reset() {
@@ -374,6 +459,7 @@ Status Executor::reset() {
     mtp_stats_.reset();
     pending_mtp_tokens_.clear();
     mtp_synced_ = false;
+    slot_pool_.reset_all();
     const auto st = residency_->reset_state();
     if (!st.ok()) return st;
     return graph_cache_->invalidate_and_destroy();
@@ -421,7 +507,10 @@ Status Executor::run_rank_chunk(
     const Mistral5StepDescriptor* step_desc,
     bool dcp_sparse_topk,
     bool record_gdp_snapshots,
-    bool save_target_hidden) {
+    bool save_target_hidden,
+    const Mistral5BatchDescriptor* batch_desc,
+    std::uint32_t num_lanes,
+    std::uint32_t slot_id) {
     const Mistral5Config& cfg = residency_->config;
     RankResidency& rr = residency_->ranks[rank];
     const TpShardPlan& tp = rr.tp;
@@ -430,9 +519,13 @@ Status Executor::run_rank_chunk(
     hipStream_t stream = rr.stream;
     const std::uint32_t D = cfg.dim;
     const std::uint32_t S = cfg.num_streams();
+    const std::int32_t* pt = (state.max_slots > 1u) ? state.page_table_dev : nullptr;
+    const std::uint32_t mlp = state.max_local_pages_per_slot;
     team_->reset_p2p_cursors(rank);
 
-    const std::int32_t* tok_ptr = (step_desc != nullptr) ? step_desc->token_ids : ws.token_ids;
+    const std::int32_t* tok_ptr = batch_desc != nullptr
+        ? batch_desc->token_ids
+        : (step_desc != nullptr ? step_desc->token_ids : ws.token_ids);
     Status st = Status::make_ok();
     if (rr.weights.tok_embeddings.format == MatrixStorageFormat::Int8W32) {
         st = hip_check(
@@ -551,62 +644,129 @@ Status Executor::run_rank_chunk(
             const std::size_t gi = static_cast<std::size_t>(spec.gdp_state_index);
             const bool snap = record_gdp_snapshots && (gi < state.gdp_ssm_snapshots.size()) &&
                               (state.gdp_ssm_snapshots[gi] != nullptr);
-            bf16_t* q_snap = snap ? state.gdp_q_conv_snapshots[gi] : nullptr;
-            bf16_t* k_snap = snap ? state.gdp_k_conv_snapshots[gi] : nullptr;
-            bf16_t* v_snap = snap ? state.gdp_v_conv_snapshots[gi] : nullptr;
-            float* ssm_snap = snap ? state.gdp_ssm_snapshots[gi] : nullptr;
+            if (batch_desc != nullptr) {
+                bf16_t* q_snap = snap ? state.gdp_q_conv_snapshots[gi] : nullptr;
+                bf16_t* k_snap = snap ? state.gdp_k_conv_snapshots[gi] : nullptr;
+                bf16_t* v_snap = snap ? state.gdp_v_conv_snapshots[gi] : nullptr;
+                float* ssm_snap = snap ? state.gdp_ssm_snapshots[gi] : nullptr;
 
-            st = hip_check(launch_gdp_conv1d_silu(ws.gdp_q, static_cast<const bf16_t*>(g.q_conv1d.data), state.gdp_q_conv_states[gi], ws.gdp_q_conv, rows, q_dim, cfg.gdp.conv_kernel_size, stream, q_snap), "mistral5: gdp q_conv", __FILE__, __LINE__);
-            if (!st.ok()) return st;
-            st = hip_check(launch_gdp_conv1d_silu(ws.gdp_k, static_cast<const bf16_t*>(g.k_conv1d.data), state.gdp_k_conv_states[gi], ws.gdp_k_conv, rows, k_dim, cfg.gdp.conv_kernel_size, stream, k_snap), "mistral5: gdp k_conv", __FILE__, __LINE__);
-            if (!st.ok()) return st;
-            st = hip_check(launch_gdp_conv1d_silu(ws.gdp_v, static_cast<const bf16_t*>(g.v_conv1d.data), state.gdp_v_conv_states[gi], ws.gdp_v_conv, rows, v_dim, cfg.gdp.conv_kernel_size, stream, v_snap), "mistral5: gdp v_conv", __FILE__, __LINE__);
-            if (!st.ok()) return st;
-
-            const bool use_fused_decode =
-                (rows <= 16u) && (cfg.gdp.num_householder == 3u) &&
-                (cfg.gdp.qk_head_dim == 128u) && ((cfg.gdp.v_head_dim % 8u) == 0u) &&
-                ((reinterpret_cast<std::uintptr_t>(state.gdp_ssm_states[gi]) % 16u) == 0u) &&
-                (ssm_snap == nullptr || (reinterpret_cast<std::uintptr_t>(ssm_snap) % 16u) == 0u);
-            if (use_fused_decode) {
-                st = hip_check(
-                    launch_gdp_decode_fused_gates(
-                        ws.gdp_q_conv, ws.gdp_k_conv, ws.gdp_v_conv,
-                        ws.gdp_decay_logits, ws.gdp_beta_logits,
-                        static_cast<const float*>(g.a_log.data),
-                        static_cast<const float*>(g.dt_bias.data),
-                        state.gdp_ssm_states[gi], ws.gdp_rec_out,
-                        rows, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
-                        cfg.gdp.num_householder,
-                        cfg.gdp.decay_lower_bound.has_value(),
-                        cfg.gdp.decay_lower_bound.value_or(0.0f),
-                        stream, ssm_snap),
-                    "mistral5: gdp fused decode", __FILE__, __LINE__);
+                st = hip_check(launch_gdp_conv1d_silu_batched(ws.gdp_q, static_cast<const bf16_t*>(g.q_conv1d.data), state.gdp_q_conv_states[gi], state.gdp_q_conv_slot_stride, ws.gdp_q_conv, batch_desc, num_lanes, q_dim, cfg.gdp.conv_kernel_size, stream, q_snap), "mistral5: gdp q_conv batched", __FILE__, __LINE__);
                 if (!st.ok()) return st;
+                st = hip_check(launch_gdp_conv1d_silu_batched(ws.gdp_k, static_cast<const bf16_t*>(g.k_conv1d.data), state.gdp_k_conv_states[gi], state.gdp_k_conv_slot_stride, ws.gdp_k_conv, batch_desc, num_lanes, k_dim, cfg.gdp.conv_kernel_size, stream, k_snap), "mistral5: gdp k_conv batched", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_gdp_conv1d_silu_batched(ws.gdp_v, static_cast<const bf16_t*>(g.v_conv1d.data), state.gdp_v_conv_states[gi], state.gdp_v_conv_slot_stride, ws.gdp_v_conv, batch_desc, num_lanes, v_dim, cfg.gdp.conv_kernel_size, stream, v_snap), "mistral5: gdp v_conv batched", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+
+                const bool use_fused_decode =
+                    (cfg.gdp.num_householder == 3u) &&
+                    (cfg.gdp.qk_head_dim == 128u) && ((cfg.gdp.v_head_dim % 8u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(state.gdp_ssm_states[gi]) % 16u) == 0u) &&
+                    ((state.gdp_ssm_slot_stride * sizeof(float)) % 16u == 0u) &&
+                    (ssm_snap == nullptr || (reinterpret_cast<std::uintptr_t>(ssm_snap) % 16u) == 0u);
+                if (use_fused_decode) {
+                    st = hip_check(
+                        launch_gdp_decode_fused_gates_batched(
+                            ws.gdp_q_conv, ws.gdp_k_conv, ws.gdp_v_conv,
+                            ws.gdp_decay_logits, ws.gdp_beta_logits,
+                            static_cast<const float*>(g.a_log.data),
+                            static_cast<const float*>(g.dt_bias.data),
+                            state.gdp_ssm_states[gi], state.gdp_ssm_slot_stride, ws.gdp_rec_out,
+                            batch_desc, num_lanes, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                            cfg.gdp.num_householder,
+                            cfg.gdp.decay_lower_bound.has_value(),
+                            cfg.gdp.decay_lower_bound.value_or(0.0f),
+                            stream, ssm_snap),
+                        "mistral5: gdp fused decode batched", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+                } else {
+                    st = hip_check(
+                        launch_gdp_gates(
+                            ws.gdp_decay_logits, ws.gdp_beta_logits,
+                            static_cast<const float*>(g.a_log.data),
+                            static_cast<const float*>(g.dt_bias.data),
+                            ws.gdp_log_decay, ws.gdp_beta,
+                            rows, tp.local_gdp_v_heads, cfg.gdp.num_householder,
+                            cfg.gdp.decay_lower_bound.has_value(),
+                            cfg.gdp.decay_lower_bound.value_or(0.0f),
+                            stream),
+                        "mistral5: gdp gates batched", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+                    st = hip_check(
+                        launch_gdp_recurrence_batched(
+                            ws.gdp_q_conv, ws.gdp_k_conv, ws.gdp_v_conv,
+                            ws.gdp_log_decay, ws.gdp_beta,
+                            state.gdp_ssm_states[gi], state.gdp_ssm_slot_stride, ws.gdp_rec_out,
+                            batch_desc, num_lanes, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                            cfg.gdp.num_householder, stream, ssm_snap),
+                        "mistral5: gdp recurrence batched", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+                }
             } else {
-                st = hip_check(
-                    launch_gdp_gates(
-                        ws.gdp_decay_logits, ws.gdp_beta_logits,
-                        static_cast<const float*>(g.a_log.data),
-                        static_cast<const float*>(g.dt_bias.data),
-                        ws.gdp_log_decay, ws.gdp_beta,
-                        rows, tp.local_gdp_v_heads, cfg.gdp.num_householder,
-                        cfg.gdp.decay_lower_bound.has_value(),
-                        cfg.gdp.decay_lower_bound.value_or(0.0f),
-                        stream),
-                    "mistral5: gdp gates", __FILE__, __LINE__);
+                const std::size_t s_off_ssm = static_cast<std::size_t>(slot_id) * state.gdp_ssm_slot_stride;
+                const std::size_t s_off_q = static_cast<std::size_t>(slot_id) * state.gdp_q_conv_slot_stride;
+                const std::size_t s_off_k = static_cast<std::size_t>(slot_id) * state.gdp_k_conv_slot_stride;
+                const std::size_t s_off_v = static_cast<std::size_t>(slot_id) * state.gdp_v_conv_slot_stride;
+                bf16_t* q_st = state.gdp_q_conv_states[gi] + s_off_q;
+                bf16_t* k_st = state.gdp_k_conv_states[gi] + s_off_k;
+                bf16_t* v_st = state.gdp_v_conv_states[gi] + s_off_v;
+                float* ssm_st = state.gdp_ssm_states[gi] + s_off_ssm;
+                bf16_t* q_snap = snap ? (state.gdp_q_conv_snapshots[gi] + s_off_q * kGdpSnapshotSlots) : nullptr;
+                bf16_t* k_snap = snap ? (state.gdp_k_conv_snapshots[gi] + s_off_k * kGdpSnapshotSlots) : nullptr;
+                bf16_t* v_snap = snap ? (state.gdp_v_conv_snapshots[gi] + s_off_v * kGdpSnapshotSlots) : nullptr;
+                float* ssm_snap = snap ? (state.gdp_ssm_snapshots[gi] + s_off_ssm * kGdpSnapshotSlots) : nullptr;
+
+                st = hip_check(launch_gdp_conv1d_silu(ws.gdp_q, static_cast<const bf16_t*>(g.q_conv1d.data), q_st, ws.gdp_q_conv, rows, q_dim, cfg.gdp.conv_kernel_size, stream, q_snap), "mistral5: gdp q_conv", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_gdp_conv1d_silu(ws.gdp_k, static_cast<const bf16_t*>(g.k_conv1d.data), k_st, ws.gdp_k_conv, rows, k_dim, cfg.gdp.conv_kernel_size, stream, k_snap), "mistral5: gdp k_conv", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(launch_gdp_conv1d_silu(ws.gdp_v, static_cast<const bf16_t*>(g.v_conv1d.data), v_st, ws.gdp_v_conv, rows, v_dim, cfg.gdp.conv_kernel_size, stream, v_snap), "mistral5: gdp v_conv", __FILE__, __LINE__);
                 if (!st.ok()) return st;
 
-                st = hip_check(
-                    launch_gdp_recurrence(
-                        ws.gdp_q_conv, ws.gdp_k_conv, ws.gdp_v_conv,
-                        ws.gdp_log_decay, ws.gdp_beta,
-                        state.gdp_ssm_states[gi], ws.gdp_rec_out,
-                        rows, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
-                        cfg.gdp.num_householder, stream,
-                        ws.gdp_wy_workspace, ws.gdp_wy_workspace_floats, ssm_snap),
-                    "mistral5: gdp recurrence", __FILE__, __LINE__);
-                if (!st.ok()) return st;
+                const bool use_fused_decode =
+                    (rows <= 16u) && (cfg.gdp.num_householder == 3u) &&
+                    (cfg.gdp.qk_head_dim == 128u) && ((cfg.gdp.v_head_dim % 8u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(ssm_st) % 16u) == 0u) &&
+                    (ssm_snap == nullptr || (reinterpret_cast<std::uintptr_t>(ssm_snap) % 16u) == 0u);
+                if (use_fused_decode) {
+                    st = hip_check(
+                        launch_gdp_decode_fused_gates(
+                            ws.gdp_q_conv, ws.gdp_k_conv, ws.gdp_v_conv,
+                            ws.gdp_decay_logits, ws.gdp_beta_logits,
+                            static_cast<const float*>(g.a_log.data),
+                            static_cast<const float*>(g.dt_bias.data),
+                            ssm_st, ws.gdp_rec_out,
+                            rows, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                            cfg.gdp.num_householder,
+                            cfg.gdp.decay_lower_bound.has_value(),
+                            cfg.gdp.decay_lower_bound.value_or(0.0f),
+                            stream, ssm_snap),
+                        "mistral5: gdp fused decode", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+                } else {
+                    st = hip_check(
+                        launch_gdp_gates(
+                            ws.gdp_decay_logits, ws.gdp_beta_logits,
+                            static_cast<const float*>(g.a_log.data),
+                            static_cast<const float*>(g.dt_bias.data),
+                            ws.gdp_log_decay, ws.gdp_beta,
+                            rows, tp.local_gdp_v_heads, cfg.gdp.num_householder,
+                            cfg.gdp.decay_lower_bound.has_value(),
+                            cfg.gdp.decay_lower_bound.value_or(0.0f),
+                            stream),
+                        "mistral5: gdp gates", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+
+                    st = hip_check(
+                        launch_gdp_recurrence(
+                            ws.gdp_q_conv, ws.gdp_k_conv, ws.gdp_v_conv,
+                            ws.gdp_log_decay, ws.gdp_beta,
+                            ssm_st, ws.gdp_rec_out,
+                            rows, tp.local_gdp_v_heads, cfg.gdp.qk_head_dim, cfg.gdp.v_head_dim,
+                            cfg.gdp.num_householder, stream,
+                            ws.gdp_wy_workspace, ws.gdp_wy_workspace_floats, ssm_snap),
+                        "mistral5: gdp recurrence", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+                }
             }
 
             st = hip_check(
@@ -677,13 +837,14 @@ Status Executor::run_rank_chunk(
             if (state.fp8_kv_cache) {
                 st = hip_check(launch_kv_write_fp8(
                     ws.attn_k, ws.attn_v, state.mqa_kv_fp8[ai], base_pos, rows,
-                    tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page, step_desc),
+                    tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page,
+                    step_desc, batch_desc, pt, mlp, slot_id),
                     "mistral5: kv_write_fp8", __FILE__, __LINE__);
             } else {
                 st = hip_check(launch_kv_write_bf16(
                     ws.attn_k, ws.attn_v, state.mqa_k_bf16[ai], state.mqa_v_bf16[ai],
                     base_pos, rows, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                    dcp_rank, dcp_world, dcp_page, step_desc),
+                    dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, pt, mlp, slot_id),
                     "mistral5: kv_write_bf16", __FILE__, __LINE__);
             }
             if (!st.ok()) return st;
@@ -718,12 +879,14 @@ Status Executor::run_rank_chunk(
                 if (state.fp8_indexer) {
                     st = hip_check(launch_dsa_k_write_fp8(
                         ws.dsa_k_normed, state.dsa_k_fp8[ai], state.dsa_k_fp8_scales[ai],
-                        base_pos, rows, cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page, step_desc),
+                        base_pos, rows, cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page,
+                        step_desc, batch_desc, pt, mlp, slot_id),
                         "mistral5: dsa_k_write_fp8", __FILE__, __LINE__);
                 } else {
                     st = hip_check(launch_dsa_k_write_bf16(
                         ws.dsa_k_normed, state.dsa_k_bf16[ai], base_pos, rows,
-                        cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page, step_desc),
+                        cfg.dsa.head_dim, stream, dcp_rank, dcp_world, dcp_page,
+                        step_desc, batch_desc, pt, mlp, slot_id),
                         "mistral5: dsa_k_write_bf16", __FILE__, __LINE__);
                 }
                 if (!st.ok()) return st;
@@ -743,7 +906,7 @@ Status Executor::run_rank_chunk(
                                 state.fp8_indexer,
                                 ws.dsa_scores, base_pos + r0, r_cnt, base_pos + rows,
                                 ws.dsa_score_stride, cfg.dsa.n_heads, cfg.dsa.head_dim, stream,
-                                dcp_rank, dcp_world, dcp_page, step_desc),
+                                dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0, pt, mlp, slot_id),
                             "mistral5: dsa_scores", __FILE__, __LINE__);
                         if (!st.ok()) return st;
 
@@ -755,7 +918,7 @@ Status Executor::run_rank_chunk(
                                 (state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts) + r0,
                                 base_pos + r0, r_cnt, ws.dsa_score_stride, topk, stream,
                                 state.dcp.enabled ? (ws.dcp_local_topk_scores + static_cast<std::size_t>(r0) * topk) : nullptr,
-                                dcp_rank, dcp_world, dcp_page, step_desc),
+                                dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0),
                             "mistral5: dsa_topk", __FILE__, __LINE__);
                         if (!st.ok()) return st;
                     }
@@ -787,7 +950,8 @@ Status Executor::run_rank_chunk(
                         dcp_use_owned_topk,
                         nullptr, base_pos, rows, topk,
                         cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                        ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page, step_desc),
+                        ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page,
+                        step_desc, false, batch_desc, pt, mlp, slot_id),
                     "mistral5: dcp sparse_mqa_attention_partial", __FILE__, __LINE__);
                 if (!st.ok()) return st;
 
@@ -809,7 +973,7 @@ Status Executor::run_rank_chunk(
                         ws.attn_out, base_pos, rows, topk,
                         tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
                         ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
-                        use_replicated_tp2_wmma(cfg, tp)),
+                        use_replicated_tp2_wmma(cfg, tp), batch_desc, pt, mlp, slot_id),
                     "mistral5: sparse_mqa_attention", __FILE__, __LINE__);
                 if (!st.ok()) return st;
             }
@@ -1001,22 +1165,39 @@ Status Executor::run_rank_chunk(
         ? ws.final_hidden
         : (ws.final_hidden + static_cast<std::size_t>(rows - 1u) * D);
     const std::uint32_t lm_rows = all_logits ? rows : 1u;
-    if (lm_rows > ws.logits_max_rows) {
+    if (lm_rows <= ws.logits_max_rows) {
+        st = hip_check(
+            launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, lm_rows, ws, stream),
+            "mistral5: lm_head", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        if (include_argmax) {
+            st = hip_check(
+                launch_argmax_f32(
+                    ws.logits_f32, ws.tp_argmax_vals, ws.tp_argmax_ids,
+                    lm_rows, tp.local_vocab_size, tp.vocab_offset, stream),
+                "mistral5: argmax", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+        }
+    } else if (include_argmax) {
+        const std::uint32_t chunk_cap = std::max(1u, ws.logits_max_rows);
+        for (std::uint32_t r0 = 0u; r0 < lm_rows; r0 += chunk_cap) {
+            const std::uint32_t rc = std::min(lm_rows - r0, chunk_cap);
+            st = hip_check(
+                launch_linear_matrix(
+                    rr.weights.output_weight, lm_in + static_cast<std::size_t>(r0) * D,
+                    ws.logits_f32, true, rc, ws, stream),
+                "mistral5: lm_head chunk", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(
+                launch_argmax_f32(
+                    ws.logits_f32, ws.tp_argmax_vals + r0, ws.tp_argmax_ids + r0,
+                    rc, tp.local_vocab_size, tp.vocab_offset, stream),
+                "mistral5: argmax chunk", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+        }
+    } else {
         return Status::invalid_argument(
             "mistral5: lm_head rows exceed bounded logits_max_rows", __FILE__, __LINE__);
-    }
-    st = hip_check(
-        launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, lm_rows, ws, stream),
-        "mistral5: lm_head", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-
-    if (include_argmax) {
-        st = hip_check(
-            launch_argmax_f32(
-                ws.logits_f32, ws.tp_argmax_vals, ws.tp_argmax_ids,
-                lm_rows, tp.local_vocab_size, tp.vocab_offset, stream),
-            "mistral5: argmax", __FILE__, __LINE__);
-        if (!st.ok()) return st;
     }
     return team_->finish_p2p_chunk(rank);
 }
@@ -1026,14 +1207,24 @@ Status Executor::forward_chunk(
     bool all_logits,
     bool include_argmax,
     bool record_gdp_snapshots,
-    bool save_target_hidden) {
+    bool save_target_hidden,
+    std::uint32_t slot_id) {
     const std::uint32_t rows = static_cast<std::uint32_t>(chunk.size());
-    const std::uint32_t base_pos = residency_->ranks[0].state.seq_len;
+    const std::uint32_t base_pos = residency_->max_concurrent_requests > 1u
+        ? slot_pool_.slot(slot_id).seq_len
+        : residency_->ranks[0].state.seq_len;
     const std::uint32_t topk = std::min(
         residency_->config.dsa.topk, residency_->ranks[0].state.max_seq_len);
     const bool dcp_sparse_topk = residency_->dcp_enabled && (base_pos + rows > topk);
 
+    if (residency_->max_concurrent_requests > 1u) {
+        Status sync_st = sync_page_tables();
+        if (!sync_st.ok()) return sync_st;
+    }
+
     const bool can_graph =
+        residency_->max_concurrent_requests == 1u &&
+        slot_id == 0u &&
         residency_->graph_enabled &&
         graph_cache_ != nullptr &&
         !graph_cache_->is_capture_disabled() &&
@@ -1139,10 +1330,123 @@ Status Executor::forward_chunk(
         st = run_rank_chunk(
             rank, rows, base_pos, all_logits, include_argmax,
             false, nullptr, dcp_sparse_topk,
-            record_gdp_snapshots, save_target_hidden);
+            record_gdp_snapshots, save_target_hidden, nullptr, 1u, slot_id);
         if (!st.ok()) return st;
-        rr.state.seq_len = base_pos + rows;
+        if (slot_id == 0u) rr.state.seq_len = base_pos + rows;
         return Status::make_ok();
+    });
+}
+
+Status Executor::forward_batch(
+    const Mistral5BatchDescriptor& host_desc,
+    bool all_logits,
+    bool include_argmax,
+    bool record_gdp_snapshots,
+    bool save_target_hidden) {
+    const std::uint32_t rows = host_desc.num_rows;
+    const std::uint32_t num_lanes = host_desc.num_lanes;
+    if (rows == 0u || num_lanes == 0u || rows > residency_->ranks[0].ws.max_batch_rows ||
+        rows > kMistral5MaxBatchRows || num_lanes > kMistral5MaxConcurrentRequests) {
+        return Status::invalid_argument("mistral5: invalid batch dimensions", __FILE__, __LINE__);
+    }
+    Status sync_st = sync_page_tables();
+    if (!sync_st.ok()) return sync_st;
+
+    const std::uint32_t topk = std::min(
+        residency_->config.dsa.topk, residency_->ranks[0].state.max_seq_len);
+    const bool dcp_sparse_topk = residency_->dcp_enabled && (host_desc.max_row_pos + 1u > topk);
+
+    const bool can_graph =
+        residency_->graph_enabled &&
+        graph_cache_ != nullptr &&
+        !graph_cache_->is_capture_disabled() &&
+        rows <= residency_->ranks[0].ws.dsa_score_rows &&
+        (!all_logits || include_argmax || rows <= residency_->ranks[0].ws.logits_max_rows) &&
+        !(residency_->tp_size > 1u && !residency_->p2p_enabled);
+
+    if (can_graph) {
+        const Mistral5GraphKey key = make_graph_key(
+            rows, all_logits, include_argmax, residency_->dcp_enabled, dcp_sparse_topk,
+            record_gdp_snapshots, false, false, save_target_hidden, num_lanes, true, false);
+        Mistral5GraphEntry* entry = graph_cache_->find(key);
+        if (entry != nullptr) {
+            Status replay_st = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                Status st = upload_batch_descriptor(rr, host_desc);
+                if (!st.ok()) return st;
+                return hip_check(
+                    hipGraphLaunch(entry->exec[rank], rr.stream),
+                    "mistral5: batch hipGraphLaunch replay", __FILE__, __LINE__);
+            });
+            if (!replay_st.ok()) return replay_st;
+            ++entry->launches;
+            graph_cache_->record_replay();
+            return Status::make_ok();
+        }
+
+        graph_cache_->prepare_insert();
+        std::array<hipGraphExec_t, kMaxTpRanks> cap_exec{};
+        std::array<int, kMaxTpRanks> cap_devs{};
+        std::array<bool, kMaxTpRanks> cap_ok{};
+        Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            cap_devs[rank] = rr.device_id;
+            cap_exec[rank] = capture_graph(rr.stream, [&] {
+                return run_rank_chunk(
+                    rank, rows, 0u, all_logits, include_argmax,
+                    true, nullptr, dcp_sparse_topk,
+                    record_gdp_snapshots, save_target_hidden,
+                    rr.ws.batch_desc, num_lanes, 0u);
+            });
+            cap_ok[rank] = cap_exec[rank] != nullptr;
+            return Status::make_ok();
+        });
+
+        bool all_captured = cap_run.ok();
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (!cap_ok[r]) all_captured = false;
+        }
+        if (all_captured) {
+            Mistral5GraphEntry new_entry{};
+            new_entry.key = key;
+            new_entry.exec = cap_exec;
+            new_entry.device_ids = cap_devs;
+            new_entry.tp_size = residency_->tp_size;
+            Mistral5GraphEntry& stored = graph_cache_->insert(std::move(new_entry));
+
+            Status first_launch = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                Status st = upload_batch_descriptor(rr, host_desc);
+                if (!st.ok()) return st;
+                return hip_check(
+                    hipGraphLaunch(stored.exec[rank], rr.stream),
+                    "mistral5: batch hipGraphLaunch initial", __FILE__, __LINE__);
+            });
+            if (!first_launch.ok()) return first_launch;
+            ++stored.launches;
+            return Status::make_ok();
+        }
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (cap_exec[r] != nullptr) {
+                (void)hipSetDevice(cap_devs[r]);
+                (void)hipGraphExecDestroy(cap_exec[r]);
+                cap_exec[r] = nullptr;
+            }
+        }
+        if (!cap_run.ok()) return cap_run;
+        graph_cache_->disable_capture();
+        graph_cache_->record_fallback();
+    }
+
+    return team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        Status st = upload_batch_descriptor(rr, host_desc);
+        if (!st.ok()) return st;
+        return run_rank_chunk(
+            rank, rows, 0u, all_logits, include_argmax,
+            false, nullptr, dcp_sparse_topk,
+            record_gdp_snapshots, save_target_hidden,
+            rr.ws.batch_desc, num_lanes, 0u);
     });
 }
 
@@ -1155,7 +1459,12 @@ Status Executor::run_mtp_rank_chunk(
     bool use_target_readout_as_prev,
     bool capturing,
     const Mistral5StepDescriptor* step_desc,
-    bool dcp_sparse_topk) {
+    bool dcp_sparse_topk,
+    const Mistral5BatchDescriptor* batch_desc,
+    std::uint32_t num_lanes,
+    std::uint32_t slot_id,
+    bool gather_last_per_lane,
+    bool gather_slot_prev_hidden) {
     const Mistral5Config& cfg = residency_->config;
     RankResidency& rr = residency_->ranks[rank];
     const TpShardPlan& tp = rr.tp;
@@ -1164,12 +1473,24 @@ Status Executor::run_mtp_rank_chunk(
     const auto& mtp = rr.weights.mtp;
     hipStream_t stream = rr.stream;
     const std::uint32_t D = cfg.dim;
+    const std::int32_t* pt = state.page_table_dev;
+    const std::uint32_t mlp = state.max_local_pages_per_slot;
     team_->reset_p2p_cursors(rank);
 
-    const std::int32_t* tok_ptr = (step_desc != nullptr) ? step_desc->token_ids : ws.token_ids;
-    const bf16_t* h_prev_ptr = use_target_readout_as_prev ? ws.target_wide_readout : ws.mtp_prev_hidden;
-
     Status st = Status::make_ok();
+    const std::int32_t* tok_ptr = (batch_desc != nullptr)
+        ? batch_desc->token_ids
+        : ((step_desc != nullptr) ? step_desc->token_ids : ws.token_ids);
+    const bf16_t* h_prev_ptr = use_target_readout_as_prev ? ws.target_wide_readout : ws.mtp_prev_hidden;
+    if (batch_desc != nullptr && gather_slot_prev_hidden) {
+        st = hip_check(
+            launch_mtp_gather_slot_prev_hidden_bf16(
+                state.slot_mtp_prev_hidden, batch_desc, ws.mtp_prev_hidden, num_lanes, D, stream),
+            "mistral5: mtp gather_slot_prev_hidden", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        h_prev_ptr = ws.mtp_prev_hidden;
+    }
+
     if (rr.weights.tok_embeddings.format == MatrixStorageFormat::Int8W32) {
         st = hip_check(
             launch_mtp_embed_rmsnorm_concat_int8_w32(
@@ -1232,13 +1553,14 @@ Status Executor::run_mtp_rank_chunk(
         if (state.mtp_fp8_kv_cache) {
             st = hip_check(launch_kv_write_fp8(
                 ws.attn_k, ws.attn_v, state.mtp_mqa_kv_fp8[mi], base_mtp_pos, rows,
-                tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page, step_desc),
+                tp.local_attn_kv_heads, stream, dcp_rank, dcp_world, dcp_page,
+                step_desc, batch_desc, pt, mlp, slot_id),
                 "mistral5: mtp kv_write_fp8", __FILE__, __LINE__);
         } else {
             st = hip_check(launch_kv_write_bf16(
                 ws.attn_k, ws.attn_v, state.mtp_mqa_k_bf16[mi], state.mtp_mqa_v_bf16[mi],
                 base_mtp_pos, rows, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                dcp_rank, dcp_world, dcp_page, step_desc),
+                dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, pt, mlp, slot_id),
                 "mistral5: mtp kv_write_bf16", __FILE__, __LINE__);
         }
         if (!st.ok()) return st;
@@ -1273,12 +1595,14 @@ Status Executor::run_mtp_rank_chunk(
             if (state.mtp_fp8_indexer) {
                 st = hip_check(launch_dsa_k_write_fp8(
                     ws.dsa_k_normed, state.mtp_dsa_k_fp8[mi], state.mtp_dsa_k_fp8_scales[mi],
-                    base_mtp_pos, rows, mdsa.head_dim, stream, dcp_rank, dcp_world, dcp_page, step_desc),
+                    base_mtp_pos, rows, mdsa.head_dim, stream, dcp_rank, dcp_world, dcp_page,
+                    step_desc, batch_desc, pt, mlp, slot_id),
                     "mistral5: mtp dsa_k_write_fp8", __FILE__, __LINE__);
             } else {
                 st = hip_check(launch_dsa_k_write_bf16(
                     ws.dsa_k_normed, state.mtp_dsa_k_bf16[mi], base_mtp_pos, rows,
-                    mdsa.head_dim, stream, dcp_rank, dcp_world, dcp_page, step_desc),
+                    mdsa.head_dim, stream, dcp_rank, dcp_world, dcp_page,
+                    step_desc, batch_desc, pt, mlp, slot_id),
                     "mistral5: mtp dsa_k_write_bf16", __FILE__, __LINE__);
             }
             if (!st.ok()) return st;
@@ -1298,7 +1622,7 @@ Status Executor::run_mtp_rank_chunk(
                             state.mtp_fp8_indexer,
                             ws.dsa_scores, base_mtp_pos + r0, r_cnt, base_mtp_pos + rows,
                             ws.dsa_score_stride, mdsa.n_heads, mdsa.head_dim, stream,
-                            dcp_rank, dcp_world, dcp_page, step_desc),
+                            dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0, pt, mlp, slot_id),
                         "mistral5: mtp dsa_scores", __FILE__, __LINE__);
                     if (!st.ok()) return st;
 
@@ -1310,7 +1634,7 @@ Status Executor::run_mtp_rank_chunk(
                             (state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts) + r0,
                             base_mtp_pos + r0, r_cnt, ws.dsa_score_stride, topk, stream,
                             state.dcp.enabled ? (ws.dcp_local_topk_scores + static_cast<std::size_t>(r0) * topk) : nullptr,
-                            dcp_rank, dcp_world, dcp_page, step_desc),
+                            dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0),
                         "mistral5: mtp dsa_topk", __FILE__, __LINE__);
                     if (!st.ok()) return st;
                 }
@@ -1342,7 +1666,8 @@ Status Executor::run_mtp_rank_chunk(
                     dcp_use_owned_topk,
                     nullptr, base_mtp_pos, rows, topk,
                     cfg.n_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
-                    ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page, step_desc),
+                    ws.dcp_partial_o, ws.dcp_partial_lse, dcp_rank, dcp_world, dcp_page,
+                    step_desc, false, batch_desc, pt, mlp, slot_id),
                 "mistral5: mtp dcp sparse_mqa_attention_partial", __FILE__, __LINE__);
             if (!st.ok()) return st;
 
@@ -1364,7 +1689,7 @@ Status Executor::run_mtp_rank_chunk(
                     ws.attn_out, base_mtp_pos, rows, topk,
                     tp.local_attn_heads, tp.local_attn_kv_heads, cfg.head_dim, stream,
                     ws.dcp_partial_o, ws.dcp_partial_lse, 0u, 1u, dcp_page, step_desc,
-                    use_replicated_tp2_wmma(cfg, tp)),
+                    use_replicated_tp2_wmma(cfg, tp), batch_desc, pt, mlp, slot_id),
                 "mistral5: mtp sparse_mqa_attention", __FILE__, __LINE__);
             if (!st.ok()) return st;
         }
@@ -1523,18 +1848,49 @@ Status Executor::run_mtp_rank_chunk(
     }
 
     if (compute_last_logits) {
-        const bf16_t* last_h = ws.mtp_hidden_out + static_cast<std::size_t>(rows - 1u) * D;
-        st = hip_check(
-            launch_linear_matrix(rr.weights.output_weight, last_h, ws.logits_f32, true, 1u, ws, stream),
-            "mistral5: mtp lm_head", __FILE__, __LINE__);
-        if (!st.ok()) return st;
-        if (compute_last_top2) {
+        if (batch_desc != nullptr && gather_last_per_lane) {
+            const bf16_t* lm_in = ws.mtp_hidden_out;
+            if (rows != num_lanes) {
+                st = hip_check(
+                    launch_mtp_gather_rows_bf16(
+                        ws.mtp_hidden_out, batch_desc->lane_last_row, ws.final_hidden, num_lanes, D, stream),
+                    "mistral5: mtp gather_last_rows", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                lm_in = ws.final_hidden;
+            }
             st = hip_check(
-                launch_top2_f32(
-                    ws.logits_f32, ws.mtp_top2_vals, ws.mtp_top2_ids,
-                    1u, tp.local_vocab_size, tp.vocab_offset, stream),
-                "mistral5: mtp top2", __FILE__, __LINE__);
+                launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, num_lanes, ws, stream),
+                "mistral5: mtp lm_head batched", __FILE__, __LINE__);
             if (!st.ok()) return st;
+            if (compute_last_top2) {
+                st = hip_check(
+                    launch_top2_f32(
+                        ws.logits_f32, ws.mtp_top2_vals, ws.mtp_top2_ids,
+                        num_lanes, tp.local_vocab_size, tp.vocab_offset, stream),
+                    "mistral5: mtp top2 batched", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            } else {
+                st = hip_check(
+                    launch_argmax_f32(
+                        ws.logits_f32, ws.tp_argmax_vals, ws.tp_argmax_ids,
+                        num_lanes, tp.local_vocab_size, tp.vocab_offset, stream),
+                    "mistral5: mtp argmax batched", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
+        } else {
+            const bf16_t* last_h = ws.mtp_hidden_out + static_cast<std::size_t>(rows - 1u) * D;
+            st = hip_check(
+                launch_linear_matrix(rr.weights.output_weight, last_h, ws.logits_f32, true, 1u, ws, stream),
+                "mistral5: mtp lm_head", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            if (compute_last_top2) {
+                st = hip_check(
+                    launch_top2_f32(
+                        ws.logits_f32, ws.mtp_top2_vals, ws.mtp_top2_ids,
+                        1u, tp.local_vocab_size, tp.vocab_offset, stream),
+                    "mistral5: mtp top2", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
         }
     }
     return team_->finish_p2p_chunk(rank);
@@ -1544,13 +1900,20 @@ Status Executor::forward_mtp_chunk(
     std::span<const std::int32_t> tokens,
     bool compute_last_logits,
     bool compute_last_top2,
-    bool use_target_readout_as_prev) {
+    bool use_target_readout_as_prev,
+    std::uint32_t slot_id) {
     const std::uint32_t rows = static_cast<std::uint32_t>(tokens.size());
-    const std::uint32_t base_mtp_pos = residency_->ranks[0].state.mtp_seq_len;
+    const std::uint32_t base_mtp_pos = (slot_id == 0u && residency_->max_concurrent_requests == 1u)
+        ? residency_->ranks[0].state.mtp_seq_len
+        : slot_pool_.slot(slot_id).mtp_seq_len;
     const auto& rr0 = residency_->ranks[0];
     if (tokens.empty() || tokens.size() > rr0.ws.max_batch_rows || base_mtp_pos > rr0.state.max_seq_len ||
         tokens.size() > rr0.state.max_seq_len - base_mtp_pos) {
         return Status::invalid_argument("mistral5: invalid MTP chunk size", __FILE__, __LINE__);
+    }
+    if (residency_->max_concurrent_requests > 1u) {
+        Status sync_st = sync_page_tables();
+        if (!sync_st.ok()) return sync_st;
     }
     const DsaConfig& mdsa = residency_->config.mtp.dsa.enabled
         ? residency_->config.mtp.dsa
@@ -1559,6 +1922,8 @@ Status Executor::forward_mtp_chunk(
     const bool dcp_sparse_topk = residency_->dcp_enabled && (base_mtp_pos + rows > topk);
 
     const bool can_graph =
+        slot_id == 0u &&
+        residency_->max_concurrent_requests == 1u &&
         residency_->graph_enabled &&
         graph_cache_ != nullptr &&
         !graph_cache_->is_capture_disabled() &&
@@ -1660,10 +2025,124 @@ Status Executor::forward_mtp_chunk(
         if (!st.ok()) return st;
         st = run_mtp_rank_chunk(
             rank, rows, base_mtp_pos, compute_last_logits, compute_last_top2,
-            use_target_readout_as_prev, false, nullptr, dcp_sparse_topk);
+            use_target_readout_as_prev, false, nullptr, dcp_sparse_topk,
+            nullptr, 1u, slot_id, false, false);
         if (!st.ok()) return st;
-        rr.state.mtp_seq_len = base_mtp_pos + rows;
+        if (slot_id == 0u) rr.state.mtp_seq_len = base_mtp_pos + rows;
         return Status::make_ok();
+    });
+}
+
+Status Executor::forward_mtp_batch(
+    const Mistral5BatchDescriptor& host_desc,
+    bool compute_last_logits,
+    bool compute_last_top2,
+    bool gather_last_per_lane,
+    bool gather_slot_prev_hidden) {
+    const std::uint32_t rows = host_desc.num_rows;
+    const std::uint32_t num_lanes = host_desc.num_lanes;
+    if (rows == 0u || num_lanes == 0u || rows > residency_->ranks[0].ws.max_batch_rows ||
+        rows > kMistral5MaxBatchRows || num_lanes > kMistral5MaxConcurrentRequests) {
+        return Status::invalid_argument("mistral5: invalid MTP batch dimensions", __FILE__, __LINE__);
+    }
+    Status sync_st = sync_page_tables();
+    if (!sync_st.ok()) return sync_st;
+
+    const DsaConfig& mdsa = residency_->config.mtp.dsa.enabled
+        ? residency_->config.mtp.dsa
+        : residency_->config.dsa;
+    const std::uint32_t topk = std::min(mdsa.topk, residency_->ranks[0].state.max_seq_len);
+    const bool dcp_sparse_topk = residency_->dcp_enabled && (host_desc.max_row_pos + 1u > topk);
+
+    const bool can_graph =
+        residency_->graph_enabled &&
+        graph_cache_ != nullptr &&
+        !graph_cache_->is_capture_disabled() &&
+        rows <= residency_->ranks[0].ws.dsa_score_rows &&
+        !(residency_->tp_size > 1u && !residency_->p2p_enabled);
+
+    if (can_graph) {
+        const Mistral5GraphKey key = make_graph_key(
+            rows, compute_last_logits, gather_slot_prev_hidden, residency_->dcp_enabled, dcp_sparse_topk,
+            false, true, compute_last_top2, false, num_lanes, true, gather_last_per_lane);
+        Mistral5GraphEntry* entry = graph_cache_->find(key);
+        if (entry != nullptr) {
+            Status replay_st = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                Status st = upload_batch_descriptor(rr, host_desc);
+                if (!st.ok()) return st;
+                return hip_check(
+                    hipGraphLaunch(entry->exec[rank], rr.stream),
+                    "mistral5: mtp batch hipGraphLaunch replay", __FILE__, __LINE__);
+            });
+            if (!replay_st.ok()) return replay_st;
+            ++entry->launches;
+            graph_cache_->record_replay();
+            return Status::make_ok();
+        }
+
+        graph_cache_->prepare_insert();
+        std::array<hipGraphExec_t, kMaxTpRanks> cap_exec{};
+        std::array<int, kMaxTpRanks> cap_devs{};
+        std::array<bool, kMaxTpRanks> cap_ok{};
+        Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            cap_devs[rank] = rr.device_id;
+            cap_exec[rank] = capture_graph(rr.stream, [&] {
+                return run_mtp_rank_chunk(
+                    rank, rows, 0u, compute_last_logits, compute_last_top2,
+                    false, true, nullptr, dcp_sparse_topk,
+                    rr.ws.batch_desc, num_lanes, 0u, gather_last_per_lane, gather_slot_prev_hidden);
+            });
+            cap_ok[rank] = cap_exec[rank] != nullptr;
+            return Status::make_ok();
+        });
+
+        bool all_captured = cap_run.ok();
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (!cap_ok[r]) all_captured = false;
+        }
+        if (all_captured) {
+            Mistral5GraphEntry new_entry{};
+            new_entry.key = key;
+            new_entry.exec = cap_exec;
+            new_entry.device_ids = cap_devs;
+            new_entry.tp_size = residency_->tp_size;
+            Mistral5GraphEntry& stored = graph_cache_->insert(std::move(new_entry));
+
+            Status first_launch = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                Status st = upload_batch_descriptor(rr, host_desc);
+                if (!st.ok()) return st;
+                return hip_check(
+                    hipGraphLaunch(stored.exec[rank], rr.stream),
+                    "mistral5: mtp batch hipGraphLaunch initial", __FILE__, __LINE__);
+            });
+            if (!first_launch.ok()) return first_launch;
+            ++stored.launches;
+            return Status::make_ok();
+        }
+
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (cap_exec[r] != nullptr) {
+                (void)hipSetDevice(cap_devs[r]);
+                (void)hipGraphExecDestroy(cap_exec[r]);
+                cap_exec[r] = nullptr;
+            }
+        }
+        if (!cap_run.ok()) return cap_run;
+        graph_cache_->disable_capture();
+        graph_cache_->record_fallback();
+    }
+
+    return team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        Status st = upload_batch_descriptor(rr, host_desc);
+        if (!st.ok()) return st;
+        return run_mtp_rank_chunk(
+            rank, rows, 0u, compute_last_logits, compute_last_top2,
+            false, false, nullptr, dcp_sparse_topk,
+            rr.ws.batch_desc, num_lanes, 0u, gather_last_per_lane, gather_slot_prev_hidden);
     });
 }
 
@@ -2277,6 +2756,856 @@ Result<std::int32_t> Executor::forward_last_argmax(std::span<const std::int32_t>
     return global_id;
 }
 
+Result<std::uint32_t> Executor::acquire_slot(std::uint32_t prompt_len, std::uint32_t max_new_tokens) {
+    if (shut_down_ || residency_ == nullptr) {
+        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
+    }
+    auto slot_res = slot_pool_.acquire_slot(prompt_len, max_new_tokens);
+    if (!slot_res.ok()) return slot_res.status();
+    const std::uint32_t slot_id = slot_res.value();
+    Status st = residency_->reset_slot_state(slot_id);
+    if (!st.ok()) {
+        (void)slot_pool_.release_slot(slot_id);
+        return st;
+    }
+    st = sync_page_tables();
+    if (!st.ok()) {
+        (void)slot_pool_.release_slot(slot_id);
+        return st;
+    }
+    return slot_id;
+}
+
+Status Executor::release_slot(std::uint32_t slot_id) {
+    if (shut_down_ || residency_ == nullptr) {
+        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
+    }
+    Status st = slot_pool_.release_slot(slot_id);
+    if (!st.ok()) return st;
+    return sync_page_tables();
+}
+
+Result<std::int32_t> Executor::prefill_slot(
+    std::uint32_t slot_id,
+    std::span<const std::int32_t> prompt,
+    const runtime::SamplingConfig& sampling,
+    std::uint64_t sample_index,
+    std::uint64_t& rng_state,
+    bool sync_mtp) {
+    if (shut_down_ || residency_ == nullptr) {
+        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
+    }
+    if (slot_id >= slot_pool_.max_slots() || !slot_pool_.slot(slot_id).active) {
+        return Status::invalid_argument("mistral5: slot is not active", __FILE__, __LINE__);
+    }
+    if (prompt.empty()) {
+        return Status::invalid_argument("mistral5: empty prompt", __FILE__, __LINE__);
+    }
+    for (const auto id : prompt) {
+        if (id < 0 || static_cast<std::uint32_t>(id) >= residency_->config.vocab_size) {
+            return Status::invalid_argument("mistral5: token outside vocabulary", __FILE__, __LINE__);
+        }
+    }
+    SlotState& slot = slot_pool_.slot(slot_id);
+    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
+    if (slot.seq_len != 0u || prompt.size() > max_seq) {
+        return Status::invalid_argument("mistral5: invalid slot prefill length", __FILE__, __LINE__);
+    }
+    Status st = slot_pool_.ensure_pages(slot_id, static_cast<std::uint32_t>(prompt.size()));
+    if (!st.ok()) return st;
+    st = sync_page_tables();
+    if (!st.ok()) return st;
+
+    const bool do_mtp = sync_mtp && mtp_enabled();
+    const bool is_greedy = (sampling.temperature <= 0.0f);
+    const std::uint32_t max_rows = residency_->ranks[0].ws.max_batch_rows;
+    const std::uint32_t D = residency_->config.dim;
+
+    std::size_t off = 0u;
+    while (off < prompt.size()) {
+        const std::size_t n = std::min<std::size_t>(max_rows, prompt.size() - off);
+        const bool is_last = (off + n == prompt.size());
+        st = forward_chunk(
+            prompt.subspan(off, n),
+            false,
+            is_last && is_greedy,
+            false,
+            do_mtp,
+            slot_id);
+        if (!st.ok()) return st;
+        slot.seq_len += static_cast<std::uint32_t>(n);
+
+        if (do_mtp) {
+            if (!is_last) {
+                st = forward_mtp_chunk(
+                    prompt.subspan(off + 1u, n), false, false, true, slot_id);
+                if (!st.ok()) return st;
+                slot.mtp_seq_len += static_cast<std::uint32_t>(n);
+            } else {
+                if (n > 1u) {
+                    st = forward_mtp_chunk(
+                        prompt.subspan(off + 1u, n - 1u), false, false, true, slot_id);
+                    if (!st.ok()) return st;
+                    slot.mtp_seq_len += static_cast<std::uint32_t>(n - 1u);
+                }
+                st = team_->run([&](std::uint32_t rank) -> Status {
+                    RankResidency& rr = residency_->ranks[rank];
+                    const bf16_t* src = rr.ws.target_wide_readout + static_cast<std::size_t>(n - 1u) * D;
+                    bf16_t* dst = rr.state.slot_mtp_prev_hidden +
+                        static_cast<std::size_t>(slot_id) * kGdpSnapshotSlots * D;
+                    return hip_check(
+                        hipMemcpyAsync(dst, src, D * sizeof(bf16_t),
+                                       hipMemcpyDeviceToDevice, rr.stream),
+                        "mistral5: D2D slot prefill mtp_prev_hidden", __FILE__, __LINE__);
+                });
+                if (!st.ok()) return st;
+            }
+        }
+        off += n;
+    }
+
+    std::int32_t first_tok = 0;
+    if (is_greedy) {
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            float val = 0.0f;
+            std::int32_t id = 0;
+            Status s = hip_check(hipMemcpyAsync(&val, rr.ws.tp_argmax_vals, sizeof(float), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H slot prefill argmax val", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipMemcpyAsync(&id, rr.ws.tp_argmax_ids, sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream), "mistral5: D2H slot prefill argmax id", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipStreamSynchronize(rr.stream), "mistral5: slot prefill argmax sync", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            std::int32_t out_id = 0;
+            s = team_->all_reduce_argmax(rank, val, id, out_id);
+            if (!s.ok()) return s;
+            if (rank == 0u) first_tok = out_id;
+            return Status::make_ok();
+        });
+        if (!st.ok()) return st;
+    } else {
+        std::vector<float> full_logits(residency_->config.vocab_size, 0.0f);
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            Status s = hip_check(
+                hipMemcpyAsync(full_logits.data() + rr.tp.vocab_offset, rr.ws.logits_f32,
+                               rr.tp.local_vocab_size * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H slot prefill logits", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: slot prefill logits sync", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+        if (do_mtp) {
+            st = runtime::sample_gumbel_coupled_host(
+                full_logits.data(), residency_->config.vocab_size, sampling, sample_index, first_tok);
+            if (!st.ok()) return st;
+        } else {
+            first_tok = sample_logits_cpu(full_logits, sampling, rng_state);
+        }
+    }
+
+    slot.pending_mtp_tokens.clear();
+    if (do_mtp) {
+        slot.pending_mtp_tokens.push_back(first_tok);
+        slot.mtp_synced = true;
+    } else {
+        slot.mtp_synced = false;
+    }
+    return first_tok;
+}
+
+Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
+    std::span<const BatchDecodeLaneInput> lanes) {
+    if (shut_down_ || residency_ == nullptr) {
+        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
+    }
+    const std::uint32_t B = static_cast<std::uint32_t>(lanes.size());
+    if (B == 0u || B > slot_pool_.max_slots() || B > kMistral5MaxConcurrentRequests) {
+        return Status::invalid_argument("mistral5: invalid batch lane count", __FILE__, __LINE__);
+    }
+    const std::uint32_t vocab = residency_->config.vocab_size;
+    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
+    bool all_greedy = true;
+    Mistral5BatchDescriptor desc{};
+    desc.num_rows = B;
+    desc.num_lanes = B;
+    std::uint32_t max_pos = 0u;
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        const auto& in = lanes[l];
+        if (in.slot_id >= slot_pool_.max_slots() || !slot_pool_.slot(in.slot_id).active) {
+            return Status::invalid_argument("mistral5: inactive slot in batch", __FILE__, __LINE__);
+        }
+        if (in.pending_token < 0 || static_cast<std::uint32_t>(in.pending_token) >= vocab) {
+            return Status::invalid_argument("mistral5: token outside vocabulary", __FILE__, __LINE__);
+        }
+        SlotState& slot = slot_pool_.slot(in.slot_id);
+        if (slot.seq_len >= max_seq) {
+            return Status::invalid_argument("mistral5: slot at max_seq_len", __FILE__, __LINE__);
+        }
+        Status st = slot_pool_.ensure_pages(in.slot_id, slot.seq_len + 1u);
+        if (!st.ok()) return st;
+        if (in.sampling.temperature > 0.0f) all_greedy = false;
+        desc.token_ids[l] = in.pending_token;
+        desc.row_slot[l] = in.slot_id;
+        desc.row_pos[l] = slot.seq_len;
+        desc.lane_slot[l] = in.slot_id;
+        desc.lane_row_start[l] = l;
+        desc.lane_row_count[l] = 1u;
+        desc.lane_last_row[l] = l;
+        if (slot.seq_len > max_pos) max_pos = slot.seq_len;
+    }
+    desc.max_row_pos = max_pos;
+
+    Status st = forward_batch(desc, true, all_greedy, false, false);
+    if (!st.ok()) return st;
+
+    std::vector<BatchDecodeLaneOutput> outputs(B);
+    if (all_greedy) {
+        std::array<std::array<float, kMistral5MaxConcurrentRequests>, kMaxTpRanks> r_vals{};
+        std::array<std::array<std::int32_t, kMistral5MaxConcurrentRequests>, kMaxTpRanks> r_ids{};
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            Status s = hip_check(
+                hipMemcpyAsync(r_vals[rank].data(), rr.ws.tp_argmax_vals,
+                               B * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H batch ar argmax vals", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(
+                hipMemcpyAsync(r_ids[rank].data(), rr.ws.tp_argmax_ids,
+                               B * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H batch ar argmax ids", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch ar argmax sync", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            float best_v = r_vals[0][l];
+            std::int32_t best_id = r_ids[0][l];
+            for (std::uint32_t rk = 1u; rk < residency_->tp_size; ++rk) {
+                if (r_vals[rk][l] > best_v || (r_vals[rk][l] == best_v && r_ids[rk][l] < best_id)) {
+                    best_v = r_vals[rk][l];
+                    best_id = r_ids[rk][l];
+                }
+            }
+            outputs[l].slot_id = lanes[l].slot_id;
+            outputs[l].emitted_tokens.push_back(best_id);
+        }
+    } else {
+        std::vector<float> all_logits(static_cast<std::size_t>(B) * vocab, 0.0f);
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            const std::size_t local_v = rr.tp.local_vocab_size;
+            std::vector<float> tmp(static_cast<std::size_t>(B) * local_v, 0.0f);
+            Status s = hip_check(
+                hipMemcpyAsync(tmp.data(), rr.ws.logits_f32, tmp.size() * sizeof(float),
+                               hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H batch ar logits", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch ar logits sync", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            for (std::uint32_t l = 0u; l < B; ++l) {
+                std::copy_n(
+                    tmp.data() + static_cast<std::size_t>(l) * local_v, local_v,
+                    all_logits.data() + static_cast<std::size_t>(l) * vocab + rr.tp.vocab_offset);
+            }
+            return Status::make_ok();
+        });
+        if (!st.ok()) return st;
+
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            const float* row_ptr = all_logits.data() + static_cast<std::size_t>(l) * vocab;
+            std::int32_t tok = 0;
+            if (lanes[l].sampling.temperature <= 0.0f) {
+                tok = static_cast<std::int32_t>(
+                    std::distance(row_ptr, std::max_element(row_ptr, row_ptr + vocab)));
+            } else {
+                std::uint64_t rng = lanes[l].rng_state != nullptr ? *lanes[l].rng_state : lanes[l].sampling.seed;
+                tok = sample_logits_cpu(std::span<const float>(row_ptr, vocab), lanes[l].sampling, rng);
+                if (lanes[l].rng_state != nullptr) *lanes[l].rng_state = rng;
+            }
+            outputs[l].slot_id = lanes[l].slot_id;
+            outputs[l].emitted_tokens.push_back(tok);
+        }
+    }
+
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        slot.seq_len += 1u;
+        slot.mtp_synced = false;
+        slot.pending_mtp_tokens.clear();
+        if (lanes[l].slot_id == 0u) {
+            for (auto& rr : residency_->ranks) rr.state.seq_len = slot.seq_len;
+        }
+    }
+    return outputs;
+}
+
+Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_round(
+    std::span<const BatchDecodeLaneInput> lanes) {
+    if (shut_down_ || residency_ == nullptr) {
+        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
+    }
+    const std::uint32_t B = static_cast<std::uint32_t>(lanes.size());
+    if (B == 0u || B > slot_pool_.max_slots() || B > kMistral5MaxConcurrentRequests) {
+        return Status::invalid_argument("mistral5: invalid batch lane count", __FILE__, __LINE__);
+    }
+    if (!mtp_enabled()) {
+        return batched_ar_decode_step(lanes);
+    }
+
+    const Mistral5Config& cfg = residency_->config;
+    const std::uint32_t vocab = cfg.vocab_size;
+    const std::uint32_t D = cfg.dim;
+    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
+    bool all_greedy = true;
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        const auto& in = lanes[l];
+        if (in.slot_id >= slot_pool_.max_slots() || !slot_pool_.slot(in.slot_id).active) {
+            return Status::invalid_argument("mistral5: inactive slot in speculative batch", __FILE__, __LINE__);
+        }
+        if (in.max_remaining_tokens == 0u) {
+            return Status::invalid_argument("mistral5: zero max_remaining_tokens", __FILE__, __LINE__);
+        }
+        if (in.pending_token < 0 || static_cast<std::uint32_t>(in.pending_token) >= vocab) {
+            return Status::invalid_argument("mistral5: token outside vocabulary", __FILE__, __LINE__);
+        }
+        if (slot_pool_.slot(in.slot_id).seq_len >= max_seq) {
+            return Status::invalid_argument("mistral5: slot at max_seq_len", __FILE__, __LINE__);
+        }
+        if (in.sampling.temperature > 0.0f) all_greedy = false;
+    }
+
+    const std::uint32_t max_verify_rows = all_greedy
+        ? std::min(residency_->ranks[0].ws.max_batch_rows, kMistral5MaxBatchRows)
+        : std::min({residency_->ranks[0].ws.max_batch_rows, kMistral5MaxBatchRows,
+                    residency_->ranks[0].ws.logits_max_rows});
+    const std::uint32_t max_k_by_batch = (max_verify_rows / B > 0u) ? (max_verify_rows / B - 1u) : 0u;
+    std::uint32_t target_k = resolved_mtp_drafts_;
+    if (B >= 2u && dyn_k_policy_.enabled) {
+        target_k = std::min(resolved_mtp_drafts_, 2u);
+    }
+
+    std::array<std::uint32_t, kMistral5MaxConcurrentRequests> lane_k{};
+    std::uint32_t max_lane_k = 0u;
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        std::uint32_t pk = 0u;
+        if (slot.mtp_synced && lanes[l].max_remaining_tokens > 1u && slot.seq_len + 1u < max_seq) {
+            if (B == 1u && dyn_k_policy_.enabled) {
+                const std::array<runtime::SpecSessionBudgetState, 1u> sess_arr{slot.budget_state};
+                pk = plan_mistral5_dyn_k(sess_arr, dyn_k_policy_).per_session_k[0];
+            } else {
+                pk = target_k;
+            }
+            const std::uint32_t max_fit = std::min<std::uint32_t>({
+                resolved_mtp_drafts_,
+                max_k_by_batch,
+                lanes[l].max_remaining_tokens - 1u,
+                max_seq - slot.seq_len - 1u,
+                kMistral5MaxMtpDepth});
+            pk = std::min(pk, max_fit);
+        }
+        lane_k[l] = pk;
+        if (pk > max_lane_k) max_lane_k = pk;
+        Status st = slot_pool_.ensure_pages(lanes[l].slot_id, slot.seq_len + pk + 1u);
+        if (!st.ok()) return st;
+    }
+
+    if (max_lane_k == 0u) {
+        auto ar_res = batched_ar_decode_step(lanes);
+        if (!ar_res.ok()) return ar_res.status();
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            slot_pool_.slot(lanes[l].slot_id).budget_state.observe_round(0u, 0u);
+            mtp_stats_.record_round(0u, 0u, 0u, 1u, false);
+        }
+        return ar_res;
+    }
+
+    auto sample_mtp_lanes = [&](
+        const std::vector<std::uint32_t>& active_lanes,
+        std::uint32_t depth,
+        bool use_top2,
+        std::vector<std::int32_t>& out_toks,
+        std::vector<float>& out_margins) -> Status {
+        const std::uint32_t M = static_cast<std::uint32_t>(active_lanes.size());
+        out_toks.assign(M, 0);
+        out_margins.assign(M, 0.0f);
+        if (use_top2) {
+            std::array<std::array<float, kMistral5MaxConcurrentRequests * 2u>, kMaxTpRanks> rv{};
+            std::array<std::array<std::int32_t, kMistral5MaxConcurrentRequests * 2u>, kMaxTpRanks> ri{};
+            Status st = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                Status s = hip_check(
+                    hipMemcpyAsync(rv[rank].data(), rr.ws.mtp_top2_vals,
+                                   M * 2u * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+                    "mistral5: D2H batch mtp top2 vals", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+                s = hip_check(
+                    hipMemcpyAsync(ri[rank].data(), rr.ws.mtp_top2_ids,
+                                   M * 2u * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
+                    "mistral5: D2H batch mtp top2 ids", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+                return hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch mtp top2 sync", __FILE__, __LINE__);
+            });
+            if (!st.ok()) return st;
+            for (std::uint32_t idx = 0u; idx < M; ++idx) {
+                std::array<float, kMaxTpRanks> v0{}, v1{};
+                std::array<std::int32_t, kMaxTpRanks> i0{}, i1{};
+                for (std::uint32_t rk = 0u; rk < residency_->tp_size; ++rk) {
+                    v0[rk] = rv[rk][idx * 2u + 0u];
+                    v1[rk] = rv[rk][idx * 2u + 1u];
+                    i0[rk] = ri[rk][idx * 2u + 0u];
+                    i1[rk] = ri[rk][idx * 2u + 1u];
+                }
+                float gv0 = 0.0f, gv1 = 0.0f;
+                std::int32_t gi0 = 0, gi1 = 0;
+                merge_tp_top2(
+                    std::span<const float>(v0.data(), residency_->tp_size),
+                    std::span<const std::int32_t>(i0.data(), residency_->tp_size),
+                    std::span<const float>(v1.data(), residency_->tp_size),
+                    std::span<const std::int32_t>(i1.data(), residency_->tp_size),
+                    gv0, gi0, gv1, gi1);
+                out_toks[idx] = gi0;
+                out_margins[idx] = (gi1 >= 0 && std::isfinite(gv0) && std::isfinite(gv1)) ? (gv0 - gv1) : 0.0f;
+            }
+            if (all_greedy) return Status::make_ok();
+        } else if (all_greedy) {
+            std::array<std::array<float, kMistral5MaxConcurrentRequests>, kMaxTpRanks> rv{};
+            std::array<std::array<std::int32_t, kMistral5MaxConcurrentRequests>, kMaxTpRanks> ri{};
+            Status st = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                Status s = hip_check(
+                    hipMemcpyAsync(rv[rank].data(), rr.ws.tp_argmax_vals,
+                                   M * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+                    "mistral5: D2H batch mtp argmax vals", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+                s = hip_check(
+                    hipMemcpyAsync(ri[rank].data(), rr.ws.tp_argmax_ids,
+                                   M * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
+                    "mistral5: D2H batch mtp argmax ids", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+                return hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch mtp argmax sync", __FILE__, __LINE__);
+            });
+            if (!st.ok()) return st;
+            for (std::uint32_t idx = 0u; idx < M; ++idx) {
+                float best_v = rv[0][idx];
+                std::int32_t best_id = ri[0][idx];
+                for (std::uint32_t rk = 1u; rk < residency_->tp_size; ++rk) {
+                    if (rv[rk][idx] > best_v || (rv[rk][idx] == best_v && ri[rk][idx] < best_id)) {
+                        best_v = rv[rk][idx];
+                        best_id = ri[rk][idx];
+                    }
+                }
+                out_toks[idx] = best_id;
+            }
+            return Status::make_ok();
+        }
+
+        std::vector<float> mtp_logits(static_cast<std::size_t>(M) * vocab, 0.0f);
+        Status st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            const std::size_t local_v = rr.tp.local_vocab_size;
+            std::vector<float> tmp(static_cast<std::size_t>(M) * local_v, 0.0f);
+            Status s = hip_check(
+                hipMemcpyAsync(tmp.data(), rr.ws.logits_f32, tmp.size() * sizeof(float),
+                               hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H batch mtp logits", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch mtp logits sync", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            for (std::uint32_t idx = 0u; idx < M; ++idx) {
+                std::copy_n(
+                    tmp.data() + static_cast<std::size_t>(idx) * local_v, local_v,
+                    mtp_logits.data() + static_cast<std::size_t>(idx) * vocab + rr.tp.vocab_offset);
+            }
+            return Status::make_ok();
+        });
+        if (!st.ok()) return st;
+        for (std::uint32_t idx = 0u; idx < M; ++idx) {
+            const std::uint32_t l = active_lanes[idx];
+            const float* row_ptr = mtp_logits.data() + static_cast<std::size_t>(idx) * vocab;
+            if (lanes[l].sampling.temperature <= 0.0f) {
+                out_toks[idx] = static_cast<std::int32_t>(
+                    std::distance(row_ptr, std::max_element(row_ptr, row_ptr + vocab)));
+            } else {
+                Status sst = runtime::sample_gumbel_coupled_host(
+                    row_ptr, vocab, lanes[l].sampling,
+                    runtime::spec_step_sample_index(lanes[l].sample_index, depth),
+                    out_toks[idx]);
+                if (!sst.ok()) return sst;
+            }
+        }
+        return Status::make_ok();
+    };
+
+    std::array<std::vector<std::int32_t>, kMistral5MaxConcurrentRequests> lane_drafts{};
+    std::array<std::uint32_t, kMistral5MaxConcurrentRequests> committed_mtp_len{};
+    std::array<bool, kMistral5MaxConcurrentRequests> lane_early_stopped{};
+    std::vector<std::uint32_t> prev_active_lanes;
+    prev_active_lanes.reserve(B);
+
+    Mistral5BatchDescriptor d1_desc{};
+    std::uint32_t d1_row = 0u;
+    std::uint32_t d1_max_pos = 0u;
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        committed_mtp_len[l] = slot.mtp_seq_len;
+        if (lane_k[l] == 0u) continue;
+        if (slot.pending_mtp_tokens.empty()) {
+            slot.pending_mtp_tokens.push_back(lanes[l].pending_token);
+        } else {
+            slot.pending_mtp_tokens.back() = lanes[l].pending_token;
+        }
+        if (slot.mtp_seq_len > slot.seq_len ||
+            slot.pending_mtp_tokens.size() != slot.seq_len - slot.mtp_seq_len) {
+            return Status::invalid_state("mistral5: slot MTP history is out of sync", __FILE__, __LINE__);
+        }
+        const std::uint32_t cnt = static_cast<std::uint32_t>(slot.pending_mtp_tokens.size());
+        if (d1_row + cnt > kMistral5MaxBatchRows) {
+            return Status::invalid_state("mistral5: MTP batch exceeds max rows", __FILE__, __LINE__);
+        }
+        const std::uint32_t ml = static_cast<std::uint32_t>(prev_active_lanes.size());
+        d1_desc.lane_slot[ml] = lanes[l].slot_id;
+        d1_desc.lane_row_start[ml] = d1_row;
+        d1_desc.lane_row_count[ml] = cnt;
+        d1_desc.lane_last_row[ml] = d1_row + cnt - 1u;
+        for (std::uint32_t t = 0u; t < cnt; ++t) {
+            const std::uint32_t pos = slot.mtp_seq_len + t;
+            d1_desc.token_ids[d1_row + t] = slot.pending_mtp_tokens[t];
+            d1_desc.row_slot[d1_row + t] = lanes[l].slot_id;
+            d1_desc.row_pos[d1_row + t] = pos;
+            if (pos > d1_max_pos) d1_max_pos = pos;
+        }
+        d1_row += cnt;
+        committed_mtp_len[l] = slot.mtp_seq_len + cnt;
+        prev_active_lanes.push_back(l);
+    }
+    const std::uint32_t d1_lanes = static_cast<std::uint32_t>(prev_active_lanes.size());
+    std::uint32_t padded_d1_rows = d1_row;
+    if (d1_lanes >= 2u) {
+        padded_d1_rows = std::min<std::uint32_t>(
+            kMistral5MaxBatchRows,
+            ((d1_row + d1_lanes - 1u) / d1_lanes) * d1_lanes);
+        for (std::uint32_t r = d1_row; r < padded_d1_rows; ++r) {
+            d1_desc.token_ids[r] = 0;
+            d1_desc.row_slot[r] = 0xffffffffu;
+            d1_desc.row_pos[r] = 0u;
+        }
+    }
+    d1_desc.num_rows = padded_d1_rows;
+    d1_desc.num_lanes = d1_lanes;
+    d1_desc.max_row_pos = d1_max_pos;
+
+    const bool use_top2_margin = (B == 1u && dyn_k_policy_.enabled);
+    Status st = forward_mtp_batch(d1_desc, true, use_top2_margin, true, true);
+    if (!st.ok()) return st;
+
+    std::vector<std::int32_t> step_toks;
+    std::vector<float> step_margins;
+    st = sample_mtp_lanes(prev_active_lanes, 0u, use_top2_margin, step_toks, step_margins);
+    if (!st.ok()) return st;
+    for (std::size_t idx = 0u; idx < prev_active_lanes.size(); ++idx) {
+        lane_drafts[prev_active_lanes[idx]].push_back(step_toks[idx]);
+    }
+
+    Mistral5BatchDescriptor prev_mtp_desc = d1_desc;
+    for (std::uint32_t depth = 1u; depth < max_lane_k; ++depth) {
+        if (use_top2_margin && prev_active_lanes.size() == 1u &&
+            should_early_stop_draft_margin(depth, lane_k[prev_active_lanes[0]], step_margins[0], dyn_k_policy_)) {
+            lane_early_stopped[prev_active_lanes[0]] = true;
+            break;
+        }
+        std::vector<std::uint32_t> next_active_lanes;
+        next_active_lanes.reserve(prev_active_lanes.size());
+        std::uint32_t gather_count = 0u;
+        for (std::size_t idx = 0u; idx < prev_active_lanes.size(); ++idx) {
+            const std::uint32_t l = prev_active_lanes[idx];
+            if (depth < lane_k[l]) {
+                host_gather_rows_[gather_count++] = prev_mtp_desc.lane_last_row[idx];
+                next_active_lanes.push_back(l);
+            }
+        }
+        if (next_active_lanes.empty()) break;
+
+        const bool same_lane_set = (next_active_lanes.size() == prev_active_lanes.size());
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            const std::uint32_t* row_idx_dev = rr.ws.batch_desc->lane_last_row;
+            if (!same_lane_set) {
+                Status s = hip_check(
+                    hipMemcpyAsync(rr.state.rollback_snap_idx_dev, host_gather_rows_.data(),
+                                   gather_count * sizeof(std::uint32_t), hipMemcpyHostToDevice, rr.stream),
+                    "mistral5: H2D mtp gather rows", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+                row_idx_dev = rr.state.rollback_snap_idx_dev;
+            }
+            return hip_check(
+                launch_mtp_gather_rows_bf16(
+                    rr.ws.mtp_hidden_out, row_idx_dev, rr.ws.mtp_prev_hidden,
+                    gather_count, D, rr.stream),
+                "mistral5: mtp gather prev_hidden", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+
+        Mistral5BatchDescriptor dk_desc{};
+        dk_desc.num_rows = gather_count;
+        dk_desc.num_lanes = gather_count;
+        std::uint32_t dk_max_pos = 0u;
+        for (std::uint32_t idx = 0u; idx < gather_count; ++idx) {
+            const std::uint32_t l = next_active_lanes[idx];
+            const std::uint32_t pos = committed_mtp_len[l] + (depth - 1u);
+            dk_desc.token_ids[idx] = lane_drafts[l].back();
+            dk_desc.row_slot[idx] = lanes[l].slot_id;
+            dk_desc.row_pos[idx] = pos;
+            dk_desc.lane_slot[idx] = lanes[l].slot_id;
+            dk_desc.lane_row_start[idx] = idx;
+            dk_desc.lane_row_count[idx] = 1u;
+            dk_desc.lane_last_row[idx] = idx;
+            if (pos > dk_max_pos) dk_max_pos = pos;
+        }
+        dk_desc.max_row_pos = dk_max_pos;
+
+        st = forward_mtp_batch(dk_desc, true, use_top2_margin, true, false);
+        if (!st.ok()) return st;
+
+        st = sample_mtp_lanes(next_active_lanes, depth, use_top2_margin, step_toks, step_margins);
+        if (!st.ok()) return st;
+        for (std::size_t idx = 0u; idx < next_active_lanes.size(); ++idx) {
+            lane_drafts[next_active_lanes[idx]].push_back(step_toks[idx]);
+        }
+        prev_active_lanes = std::move(next_active_lanes);
+        prev_mtp_desc = dk_desc;
+    }
+
+    Mistral5BatchDescriptor verify_desc{};
+    std::uint32_t v_row = 0u;
+    std::uint32_t v_max_pos = 0u;
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        const SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        const std::uint32_t n_d = static_cast<std::uint32_t>(lane_drafts[l].size());
+        const std::uint32_t cnt = n_d + 1u;
+        verify_desc.lane_slot[l] = lanes[l].slot_id;
+        verify_desc.lane_row_start[l] = v_row;
+        verify_desc.lane_row_count[l] = cnt;
+        verify_desc.lane_last_row[l] = v_row + n_d;
+        verify_desc.token_ids[v_row] = lanes[l].pending_token;
+        verify_desc.row_slot[v_row] = lanes[l].slot_id;
+        verify_desc.row_pos[v_row] = slot.seq_len;
+        if (slot.seq_len > v_max_pos) v_max_pos = slot.seq_len;
+        for (std::uint32_t d = 0u; d < n_d; ++d) {
+            const std::uint32_t pos = slot.seq_len + 1u + d;
+            verify_desc.token_ids[v_row + 1u + d] = lane_drafts[l][d];
+            verify_desc.row_slot[v_row + 1u + d] = lanes[l].slot_id;
+            verify_desc.row_pos[v_row + 1u + d] = pos;
+            if (pos > v_max_pos) v_max_pos = pos;
+        }
+        v_row += cnt;
+    }
+    verify_desc.num_rows = v_row;
+    verify_desc.num_lanes = B;
+    verify_desc.max_row_pos = v_max_pos;
+
+    st = forward_batch(verify_desc, true, all_greedy, true, true);
+    if (!st.ok()) return st;
+
+    std::vector<BatchDecodeLaneOutput> outputs(B);
+    if (all_greedy) {
+        std::array<std::array<float, kMistral5MaxBatchRows>, kMaxTpRanks> r_vals{};
+        std::array<std::array<std::int32_t, kMistral5MaxBatchRows>, kMaxTpRanks> r_ids{};
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            Status s = hip_check(
+                hipMemcpyAsync(r_vals[rank].data(), rr.ws.tp_argmax_vals,
+                               v_row * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H batch verify argmax vals", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(
+                hipMemcpyAsync(r_ids[rank].data(), rr.ws.tp_argmax_ids,
+                               v_row * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H batch verify argmax ids", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch verify argmax sync", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+
+        std::array<std::int32_t, kMistral5MaxBatchRows> target_toks{};
+        for (std::uint32_t r = 0u; r < v_row; ++r) {
+            float best_v = r_vals[0][r];
+            std::int32_t best_id = r_ids[0][r];
+            for (std::uint32_t rk = 1u; rk < residency_->tp_size; ++rk) {
+                if (r_vals[rk][r] > best_v || (r_vals[rk][r] == best_v && r_ids[rk][r] < best_id)) {
+                    best_v = r_vals[rk][r];
+                    best_id = r_ids[rk][r];
+                }
+            }
+            target_toks[r] = best_id;
+        }
+
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            const std::uint32_t r0 = verify_desc.lane_row_start[l];
+            const std::uint32_t n_d = static_cast<std::uint32_t>(lane_drafts[l].size());
+            std::uint32_t acc = 0u;
+            while (acc < n_d && lane_drafts[l][acc] == target_toks[r0 + acc]) {
+                ++acc;
+            }
+            auto& out = outputs[l];
+            out.slot_id = lanes[l].slot_id;
+            out.planned_k = lane_k[l];
+            out.drafted = n_d;
+            out.accepted = acc;
+            out.early_stopped = lane_early_stopped[l];
+            out.emitted_tokens.reserve(acc + 1u);
+            for (std::uint32_t i = 0u; i < acc; ++i) out.emitted_tokens.push_back(lane_drafts[l][i]);
+            out.emitted_tokens.push_back(target_toks[r0 + acc]);
+        }
+    } else {
+        std::vector<float> all_target_logits(static_cast<std::size_t>(v_row) * vocab, 0.0f);
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            const std::size_t local_v = rr.tp.local_vocab_size;
+            std::vector<float> tmp(static_cast<std::size_t>(v_row) * local_v, 0.0f);
+            Status s = hip_check(
+                hipMemcpyAsync(tmp.data(), rr.ws.logits_f32, tmp.size() * sizeof(float),
+                               hipMemcpyDeviceToHost, rr.stream),
+                "mistral5: D2H batch verify logits", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch verify logits sync", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            for (std::uint32_t r = 0u; r < v_row; ++r) {
+                std::copy_n(
+                    tmp.data() + static_cast<std::size_t>(r) * local_v, local_v,
+                    all_target_logits.data() + static_cast<std::size_t>(r) * vocab + rr.tp.vocab_offset);
+            }
+            return Status::make_ok();
+        });
+        if (!st.ok()) return st;
+
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            const std::uint32_t r0 = verify_desc.lane_row_start[l];
+            const std::uint32_t n_d = static_cast<std::uint32_t>(lane_drafts[l].size());
+            auto& out = outputs[l];
+            out.slot_id = lanes[l].slot_id;
+            out.planned_k = lane_k[l];
+            out.drafted = n_d;
+            out.early_stopped = lane_early_stopped[l];
+            if (lanes[l].sampling.temperature <= 0.0f) {
+                std::uint32_t acc = 0u;
+                std::int32_t bonus = 0;
+                for (std::uint32_t i = 0u; i <= n_d; ++i) {
+                    const float* rp = all_target_logits.data() + static_cast<std::size_t>(r0 + i) * vocab;
+                    const std::int32_t tid = static_cast<std::int32_t>(
+                        std::distance(rp, std::max_element(rp, rp + vocab)));
+                    if (i < n_d && lane_drafts[l][i] == tid) {
+                        ++acc;
+                    } else {
+                        bonus = tid;
+                        break;
+                    }
+                }
+                out.accepted = acc;
+                out.emitted_tokens.reserve(acc + 1u);
+                for (std::uint32_t i = 0u; i < acc; ++i) out.emitted_tokens.push_back(lane_drafts[l][i]);
+                out.emitted_tokens.push_back(bonus);
+            } else {
+                runtime::SpecVerifyResult vres{};
+                st = runtime::verify_gumbel_coupled_chain_host(
+                    lane_drafts[l].data(), n_d,
+                    all_target_logits.data() + static_cast<std::size_t>(r0) * vocab,
+                    vocab, vocab, lanes[l].sampling, lanes[l].sample_index, true, vres);
+                if (!st.ok()) return st;
+                out.accepted = vres.num_accepted_drafts;
+                out.emitted_tokens = std::move(vres.emitted_tokens);
+            }
+        }
+    }
+
+    std::uint32_t rb_count = 0u;
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        const std::uint32_t n_d = outputs[l].drafted;
+        const std::uint32_t acc = outputs[l].accepted;
+        if (cfg.gdp.enabled && acc + 1u < n_d + 1u) {
+            host_rb_slots_[rb_count] = lanes[l].slot_id;
+            host_rb_snaps_[rb_count] = acc;
+            ++rb_count;
+        }
+        host_keep_counts_[l] = acc + 1u;
+    }
+
+    const std::uint32_t hist = cfg.gdp.conv_kernel_size > 1u ? (cfg.gdp.conv_kernel_size - 1u) : 1u;
+    st = team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        if (rb_count > 0u && !rr.state.gdp_ssm_states.empty()) {
+            const std::size_t ssm_elems =
+                static_cast<std::size_t>(rr.tp.local_gdp_v_heads) * cfg.gdp.v_head_dim * cfg.gdp.qk_head_dim;
+            const std::size_t q_elems =
+                static_cast<std::size_t>(rr.tp.local_gdp_qk_heads) * cfg.gdp.qk_head_dim * hist;
+            const std::size_t k_elems = q_elems * cfg.gdp.num_householder;
+            const std::size_t v_elems =
+                static_cast<std::size_t>(rr.tp.local_gdp_v_heads) * cfg.gdp.num_householder * cfg.gdp.v_head_dim * hist;
+            Status s = hip_check(
+                hipMemcpyAsync(rr.state.rollback_slots_dev, host_rb_slots_.data(),
+                               rb_count * sizeof(std::uint32_t), hipMemcpyHostToDevice, rr.stream),
+                "mistral5: H2D rollback slots", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(
+                hipMemcpyAsync(rr.state.rollback_snap_idx_dev, host_rb_snaps_.data(),
+                               rb_count * sizeof(std::uint32_t), hipMemcpyHostToDevice, rr.stream),
+                "mistral5: H2D rollback snaps", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+            s = hip_check(
+                launch_gdp_commit_snapshots_batched(
+                    rr.state.gdp_ssm_snapshots_dev, rr.state.gdp_ssm_states_dev,
+                    rr.state.gdp_q_conv_snapshots_dev, rr.state.gdp_q_conv_states_dev,
+                    rr.state.gdp_k_conv_snapshots_dev, rr.state.gdp_k_conv_states_dev,
+                    rr.state.gdp_v_conv_snapshots_dev, rr.state.gdp_v_conv_states_dev,
+                    rr.state.rollback_slots_dev, rr.state.rollback_snap_idx_dev,
+                    rb_count, static_cast<std::uint32_t>(rr.state.gdp_ssm_states.size()),
+                    ssm_elems, rr.state.gdp_ssm_slot_stride,
+                    q_elems, rr.state.gdp_q_conv_slot_stride,
+                    k_elems, rr.state.gdp_k_conv_slot_stride,
+                    v_elems, rr.state.gdp_v_conv_slot_stride, rr.stream),
+                "mistral5: batch gdp rollback", __FILE__, __LINE__);
+            if (!s.ok()) return s;
+        }
+        Status s = hip_check(
+            hipMemcpyAsync(rr.state.rollback_snap_idx_dev, host_keep_counts_.data(),
+                           B * sizeof(std::uint32_t), hipMemcpyHostToDevice, rr.stream),
+            "mistral5: H2D mtp keep counts", __FILE__, __LINE__);
+        if (!s.ok()) return s;
+        return hip_check(
+            launch_mtp_scatter_slot_prev_hidden_bf16(
+                rr.ws.target_wide_readout,
+                rr.ws.batch_desc->lane_slot,
+                rr.ws.batch_desc->lane_row_start,
+                rr.state.rollback_snap_idx_dev,
+                rr.state.slot_mtp_prev_hidden,
+                B, D, rr.stream),
+            "mistral5: batch scatter mtp_prev_hidden", __FILE__, __LINE__);
+    });
+    if (!st.ok()) return st;
+
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        const std::uint32_t emitted_n = static_cast<std::uint32_t>(outputs[l].emitted_tokens.size());
+        slot.seq_len += emitted_n;
+        slot.mtp_seq_len = committed_mtp_len[l];
+        slot.pending_mtp_tokens = outputs[l].emitted_tokens;
+        slot.mtp_synced = (lane_k[l] > 0u);
+        slot.budget_state.observe_round(outputs[l].accepted, outputs[l].drafted);
+        mtp_stats_.record_round(
+            outputs[l].planned_k, outputs[l].drafted, outputs[l].accepted,
+            emitted_n, outputs[l].early_stopped);
+        if (lanes[l].slot_id == 0u) {
+            for (auto& rr : residency_->ranks) {
+                rr.state.seq_len = slot.seq_len;
+                rr.state.mtp_seq_len = slot.mtp_seq_len;
+            }
+        }
+    }
+    return outputs;
+}
+
 Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     const std::string& model_dir,
     const BackendConfig& config) {
@@ -2284,6 +3613,7 @@ Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
     ropts.devices = config.devices;
     ropts.max_seq_len = config.max_seq_len;
     ropts.max_batch_rows = config.max_batch_rows;
+    ropts.max_concurrent_requests = config.max_concurrent_requests;
     ropts.arena_bytes_per_rank = config.arena_bytes_per_rank;
     ropts.force_bf16_kv = config.force_bf16_kv;
     ropts.validate_qscales = config.validate_qscales;

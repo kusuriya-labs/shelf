@@ -21,8 +21,7 @@ namespace shelf::mistral5 {
 
 inline constexpr std::uint32_t kFp8KvRowBytes = 528u;
 inline constexpr std::uint32_t kFp8KvGroupSize = 128u;
-inline constexpr std::uint32_t kMaxTpRanks = 4u;
-inline constexpr std::uint32_t kMaxLogitsChunkRows = 16u;
+inline constexpr std::uint32_t kMaxLogitsChunkRows = 32u;
 inline constexpr std::uint32_t kGdpWyChunkTokens = 16u;
 
 struct DeviceMatrix {
@@ -212,6 +211,9 @@ struct RankDeviceWeights {
 struct RankStatePool {
     std::uint32_t max_seq_len = 0u;
     std::uint32_t local_max_seq_len = 0u;
+    std::uint32_t max_slots = 1u;
+    std::uint32_t total_local_pages = 0u;
+    std::uint32_t max_local_pages_per_slot = 0u;
     std::uint32_t seq_len = 0u;
     std::uint32_t mtp_seq_len = 0u;
     DcpPagePlan dcp{};
@@ -222,17 +224,34 @@ struct RankStatePool {
     std::uint32_t kv_row_bytes = 0u;
     std::uint32_t indexer_row_bytes = 0u;
 
+    std::size_t gdp_ssm_slot_stride = 0u;
+    std::size_t gdp_q_conv_slot_stride = 0u;
+    std::size_t gdp_k_conv_slot_stride = 0u;
+    std::size_t gdp_v_conv_slot_stride = 0u;
+
     std::vector<float*> gdp_ssm_states;
     std::vector<bf16_t*> gdp_q_conv_states;
     std::vector<bf16_t*> gdp_k_conv_states;
     std::vector<bf16_t*> gdp_v_conv_states;
 
-    // Stage 4: Pre-allocated 4-slot GDP snapshot ring for zero-replay speculative verify rollback.
     std::uint32_t gdp_snapshot_slots = 0u;
     std::vector<float*> gdp_ssm_snapshots;
     std::vector<bf16_t*> gdp_q_conv_snapshots;
     std::vector<bf16_t*> gdp_k_conv_snapshots;
     std::vector<bf16_t*> gdp_v_conv_snapshots;
+
+    float** gdp_ssm_states_dev = nullptr;
+    float** gdp_ssm_snapshots_dev = nullptr;
+    bf16_t** gdp_q_conv_states_dev = nullptr;
+    bf16_t** gdp_q_conv_snapshots_dev = nullptr;
+    bf16_t** gdp_k_conv_states_dev = nullptr;
+    bf16_t** gdp_k_conv_snapshots_dev = nullptr;
+    bf16_t** gdp_v_conv_states_dev = nullptr;
+    bf16_t** gdp_v_conv_snapshots_dev = nullptr;
+    std::uint32_t* rollback_slots_dev = nullptr;
+    std::uint32_t* rollback_snap_idx_dev = nullptr;
+    std::int32_t* page_table_dev = nullptr;
+    bf16_t* slot_mtp_prev_hidden = nullptr;
 
     std::vector<std::uint8_t*> mqa_kv_fp8;
     std::vector<bf16_t*> mqa_k_bf16;
@@ -340,6 +359,7 @@ struct RankWorkspace {
     std::uint32_t mxfp8_max_k = 0u;
 
     Mistral5StepDescriptor* step_desc = nullptr;
+    Mistral5BatchDescriptor* batch_desc = nullptr;
     std::int32_t* token_ids = nullptr;
     bf16_t* final_hidden = nullptr;
     bf16_t* target_wide_readout = nullptr;
@@ -368,6 +388,8 @@ struct RankResidency {
     hipEvent_t aux_done_ev = nullptr;
     hipEvent_t descriptor_uploaded = nullptr;
     Mistral5StepDescriptor host_descriptor{};
+    Mistral5BatchDescriptor host_batch_desc{};
+    std::vector<std::int32_t> host_page_table;
     std::uint32_t* abort_device = nullptr;
     std::uint64_t barrier_timeout_ticks = 0u;
     RankDeviceWeights weights{};
@@ -379,6 +401,7 @@ struct ResidencyOptions {
     std::vector<int> devices;
     std::uint32_t max_seq_len = 2048u;
     std::uint32_t max_batch_rows = 64u;
+    std::uint32_t max_concurrent_requests = 1u;
     std::size_t arena_bytes_per_rank = 0u;
     bool force_bf16_kv = false;
     bool validate_qscales = true;
@@ -392,6 +415,8 @@ struct ResidencyOptions {
 struct Residency {
     Mistral5Config config{};
     std::uint32_t tp_size = 1u;
+    std::uint32_t max_concurrent_requests = 1u;
+    std::uint32_t total_local_pages = 0u;
     bool dcp_enabled = false;
     std::uint32_t dcp_page_size = kDcpPageSize;
     Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
@@ -439,6 +464,7 @@ struct Residency {
 
     ~Residency();
     Status reset_state();
+    Status reset_slot_state(std::uint32_t slot_id);
     Status shutdown() noexcept;
 };
 

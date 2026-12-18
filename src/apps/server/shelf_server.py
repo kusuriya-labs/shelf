@@ -571,14 +571,20 @@ def build_compute_argv(opts) -> list[str]:
     if config.get("model_type") == "mistral5":
         resolved_kv_dtype, _ = resolve_default_kv_cache_dtype(config, opts.kv_cache_dtype)
         max_seq_arg = str(resolve_default_max_seq_len_target(config, opts.max_seq_len)[0])
+        max_conc = int(getattr(opts, "max_concurrent_requests", 1) or 1)
+        mtp_opt = getattr(opts, "mtp", None)
         argv = [
             opts.compute, "mistral5", "serve",
             "--model-dir", opts.model_dir,
             "--device", str(opts.device),
             "--max-seq-len", max_seq_arg,
             "--kv-cache-dtype", resolved_kv_dtype,
-            "--mtp-drafts", "0",
+            "--max-concurrent-requests", str(max_conc),
         ]
+        if mtp_opt is False:
+            argv += ["--mtp-drafts", "0"]
+        elif mtp_opt is True:
+            argv += ["--mtp-drafts", "-1"]
         if opts.arena_gib not in (None, "auto"):
             argv += ["--arena-gib", str(opts.arena_gib)]
         return argv
@@ -1908,15 +1914,16 @@ async def _serve(opts) -> int:
     is_mistral5 = model_type == "mistral5"
     if is_mistral5:
         if (opts.expert_parallel != 1 or opts.pipeline_parallel != 1 or opts.backbone_tp or
-                opts.ngram or opts.mtp is True or opts.mtp_dir or opts.dflash2_model_dir or
+                opts.ngram or opts.mtp_dir or opts.dflash2_model_dir or
                 opts.kv_tier_dir or opts.logit_bias_file or opts.ja_langmix_guard or
                 opts.kv_cache_dtype not in ("auto", "fp8", "bf16") or opts.reasoning_budget_tokens or
                 opts.default_presence_penalty):
             raise SystemExit("Mistral 5 は TP と auto / fp8 / bf16 KV によるテキスト生成に対応します")
-        opts.max_concurrent_requests = 1
+        if opts.max_concurrent_requests > 16:
+            raise SystemExit("Mistral 5 の同時リクエスト数は 16 以下にしてください")
         opts.prefix_cache = 0
         opts.prefix_cache_strategy = "off"
-        opts.mtp = False
+        opts.mtp, opts._mtp_auto = (opts.mtp is not False), (opts.mtp is None)
     if opts.backbone_tp and (is_hy4 or non_reasoning):
         raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4:

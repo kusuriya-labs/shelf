@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <type_traits>
 
 namespace shelf::mistral5 {
 namespace {
@@ -228,12 +230,18 @@ Status allocate_state_pool(
     const TpShardPlan& tp,
     const DcpPagePlan& dcp,
     gpu::GpuArena& arena,
+    hipStream_t stream,
+    std::uint32_t max_slots,
+    std::uint32_t total_local_pages,
     bool force_bf16_kv,
     bool mtp_active,
     RankStatePool& pool) {
     pool.dcp = dcp;
     pool.max_seq_len = dcp.global_max_seq_len;
     pool.local_max_seq_len = dcp.local_max_seq_len;
+    pool.max_slots = std::max(1u, max_slots);
+    pool.max_local_pages_per_slot = std::max(1u, (dcp.local_max_seq_len + dcp.page_size - 1u) / dcp.page_size);
+    pool.total_local_pages = std::max(pool.max_local_pages_per_slot, total_local_pages);
     pool.seq_len = 0u;
     pool.mtp_seq_len = 0u;
     pool.fp8_kv_cache = cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && !force_bf16_kv && (cfg.head_dim == 256u);
@@ -252,6 +260,12 @@ Status allocate_state_pool(
         const std::size_t k_conv_elems = static_cast<std::size_t>(tp.local_gdp_qk_heads) * cfg.gdp.num_householder * cfg.gdp.qk_head_dim * hist;
         const std::size_t v_conv_elems = static_cast<std::size_t>(tp.local_gdp_v_heads) * cfg.gdp.num_householder * cfg.gdp.v_head_dim * hist;
 
+        pool.gdp_ssm_slot_stride = align_up(ssm_elems, 16u);
+        pool.gdp_q_conv_slot_stride = align_up(q_conv_elems, 16u);
+        pool.gdp_k_conv_slot_stride = align_up(k_conv_elems, 16u);
+        pool.gdp_v_conv_slot_stride = align_up(v_conv_elems, 16u);
+
+        const std::size_t slots_n = pool.max_slots;
         pool.gdp_ssm_states.resize(cfg.num_gdp_layers, nullptr);
         pool.gdp_q_conv_states.resize(cfg.num_gdp_layers, nullptr);
         pool.gdp_k_conv_states.resize(cfg.num_gdp_layers, nullptr);
@@ -264,26 +278,26 @@ Status allocate_state_pool(
             pool.gdp_v_conv_snapshots.resize(cfg.num_gdp_layers, nullptr);
         }
         for (std::uint32_t i = 0u; i < cfg.num_gdp_layers; ++i) {
-            auto ssm = alloc_typed<float>(arena, ssm_elems);
+            auto ssm = alloc_typed<float>(arena, slots_n * pool.gdp_ssm_slot_stride);
             if (!ssm.ok()) return ssm.status();
-            auto qc = alloc_typed<bf16_t>(arena, q_conv_elems);
+            auto qc = alloc_typed<bf16_t>(arena, slots_n * pool.gdp_q_conv_slot_stride);
             if (!qc.ok()) return qc.status();
-            auto kc = alloc_typed<bf16_t>(arena, k_conv_elems);
+            auto kc = alloc_typed<bf16_t>(arena, slots_n * pool.gdp_k_conv_slot_stride);
             if (!kc.ok()) return kc.status();
-            auto vc = alloc_typed<bf16_t>(arena, v_conv_elems);
+            auto vc = alloc_typed<bf16_t>(arena, slots_n * pool.gdp_v_conv_slot_stride);
             if (!vc.ok()) return vc.status();
             pool.gdp_ssm_states[i] = ssm.value();
             pool.gdp_q_conv_states[i] = qc.value();
             pool.gdp_k_conv_states[i] = kc.value();
             pool.gdp_v_conv_states[i] = vc.value();
             if (mtp_active) {
-                auto ssm_snap = alloc_typed<float>(arena, ssm_elems * kGdpSnapshotSlots);
+                auto ssm_snap = alloc_typed<float>(arena, slots_n * pool.gdp_ssm_slot_stride * kGdpSnapshotSlots);
                 if (!ssm_snap.ok()) return ssm_snap.status();
-                auto qc_snap = alloc_typed<bf16_t>(arena, q_conv_elems * kGdpSnapshotSlots);
+                auto qc_snap = alloc_typed<bf16_t>(arena, slots_n * pool.gdp_q_conv_slot_stride * kGdpSnapshotSlots);
                 if (!qc_snap.ok()) return qc_snap.status();
-                auto kc_snap = alloc_typed<bf16_t>(arena, k_conv_elems * kGdpSnapshotSlots);
+                auto kc_snap = alloc_typed<bf16_t>(arena, slots_n * pool.gdp_k_conv_slot_stride * kGdpSnapshotSlots);
                 if (!kc_snap.ok()) return kc_snap.status();
-                auto vc_snap = alloc_typed<bf16_t>(arena, v_conv_elems * kGdpSnapshotSlots);
+                auto vc_snap = alloc_typed<bf16_t>(arena, slots_n * pool.gdp_v_conv_slot_stride * kGdpSnapshotSlots);
                 if (!vc_snap.ok()) return vc_snap.status();
                 pool.gdp_ssm_snapshots[i] = ssm_snap.value();
                 pool.gdp_q_conv_snapshots[i] = qc_snap.value();
@@ -291,10 +305,53 @@ Status allocate_state_pool(
                 pool.gdp_v_conv_snapshots[i] = vc_snap.value();
             }
         }
+        auto upload_ptr_vec = [&](const auto& host_vec, auto*& dev_ptr) -> Status {
+            using PtrT = typename std::decay_t<decltype(host_vec)>::value_type;
+            auto r = alloc_typed<PtrT>(arena, host_vec.size());
+            if (!r.ok()) return r.status();
+            dev_ptr = r.value();
+            const hipError_t err = hipMemcpyAsync(
+                dev_ptr, host_vec.data(), host_vec.size() * sizeof(PtrT), hipMemcpyHostToDevice, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("mistral5: upload gdp ptr table", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            return Status::make_ok();
+        };
+        if (mtp_active) {
+            Status st = upload_ptr_vec(pool.gdp_ssm_states, pool.gdp_ssm_states_dev);
+            if (!st.ok()) return st;
+            st = upload_ptr_vec(pool.gdp_ssm_snapshots, pool.gdp_ssm_snapshots_dev);
+            if (!st.ok()) return st;
+            st = upload_ptr_vec(pool.gdp_q_conv_states, pool.gdp_q_conv_states_dev);
+            if (!st.ok()) return st;
+            st = upload_ptr_vec(pool.gdp_q_conv_snapshots, pool.gdp_q_conv_snapshots_dev);
+            if (!st.ok()) return st;
+            st = upload_ptr_vec(pool.gdp_k_conv_states, pool.gdp_k_conv_states_dev);
+            if (!st.ok()) return st;
+            st = upload_ptr_vec(pool.gdp_k_conv_snapshots, pool.gdp_k_conv_snapshots_dev);
+            if (!st.ok()) return st;
+            st = upload_ptr_vec(pool.gdp_v_conv_states, pool.gdp_v_conv_states_dev);
+            if (!st.ok()) return st;
+            st = upload_ptr_vec(pool.gdp_v_conv_snapshots, pool.gdp_v_conv_snapshots_dev);
+            if (!st.ok()) return st;
+            auto rbs = alloc_typed<std::uint32_t>(arena, kMistral5MaxConcurrentRequests);
+            if (!rbs.ok()) return rbs.status();
+            pool.rollback_slots_dev = rbs.value();
+            auto rbi = alloc_typed<std::uint32_t>(arena, kMistral5MaxConcurrentRequests);
+            if (!rbi.ok()) return rbi.status();
+            pool.rollback_snap_idx_dev = rbi.value();
+        }
+    }
+
+    const std::size_t local_slots = static_cast<std::size_t>(pool.total_local_pages) * dcp.page_size;
+    if (cfg.num_attn_layers > 0u || (mtp_active && cfg.mtp.n_layers > 0u)) {
+        auto pt = alloc_typed<std::int32_t>(
+            arena, static_cast<std::size_t>(pool.max_slots) * pool.max_local_pages_per_slot);
+        if (!pt.ok()) return pt.status();
+        pool.page_table_dev = pt.value();
     }
 
     if (cfg.num_attn_layers > 0u) {
-        const std::size_t local_slots = pool.local_max_seq_len;
         const std::size_t kv_tokens = local_slots * tp.local_attn_kv_heads;
         if (pool.fp8_kv_cache) {
             pool.mqa_kv_fp8.resize(cfg.num_attn_layers, nullptr);
@@ -339,7 +396,11 @@ Status allocate_state_pool(
     }
 
     if (mtp_active && cfg.mtp.n_layers > 0u) {
-        const std::size_t local_slots = pool.local_max_seq_len;
+        auto mph = alloc_typed<bf16_t>(
+            arena, static_cast<std::size_t>(pool.max_slots) * kGdpSnapshotSlots * cfg.dim);
+        if (!mph.ok()) return mph.status();
+        pool.slot_mtp_prev_hidden = mph.value();
+
         const std::size_t kv_tokens = local_slots * tp.local_attn_kv_heads;
         if (pool.mtp_fp8_kv_cache) {
             pool.mtp_mqa_kv_fp8.resize(cfg.mtp.n_layers, nullptr);
@@ -658,6 +719,9 @@ Status allocate_workspace(
         auto sd = alloc_typed<Mistral5StepDescriptor>(arena, 1u);
         if (!sd.ok()) return sd.status();
         ws.step_desc = sd.value();
+        auto bd = alloc_typed<Mistral5BatchDescriptor>(arena, 1u);
+        if (!bd.ok()) return bd.status();
+        ws.batch_desc = bd.value();
     }
     st = alloc_i(M, ws.token_ids); if (!st.ok()) return st;
     st = alloc_b(M * D, ws.final_hidden); if (!st.ok()) return st;
@@ -1006,6 +1070,8 @@ Result<std::unique_ptr<Residency>> Residency::load(
 
     if (!options.max_batch_rows || options.max_batch_rows > 65535u || !options.max_seq_len ||
         options.max_seq_len > cfg.max_position_embeddings || options.max_seq_len > 1048576u ||
+        options.max_concurrent_requests == 0u ||
+        options.max_concurrent_requests > kMistral5MaxConcurrentRequests ||
         options.max_batch_rows > 65535u / std::max(1u, cfg.moe.num_experts_per_tok)) {
         return Status::invalid_argument("mistral5: invalid batch or sequence capacity", __FILE__, __LINE__);
     }
@@ -1017,9 +1083,47 @@ Result<std::unique_ptr<Residency>> Residency::load(
     auto dcp0_res = plan_dcp_sharding(
         tp_size, 0u, options.max_seq_len, options.dcp_mode, options.dcp_page_size);
     if (!dcp0_res.ok()) return dcp0_res.status();
+    const std::uint32_t max_slots = options.max_concurrent_requests;
+    const std::uint32_t per_slot_local_pages = std::max(
+        1u, (dcp0_res.value().local_max_seq_len + dcp0_res.value().page_size - 1u) / dcp0_res.value().page_size);
+    std::uint32_t total_local_pages = max_slots * per_slot_local_pages;
+    if (options.arena_bytes_per_rank == 0u && max_slots > 1u) {
+        auto tp0_res = plan_tp_sharding(cfg, tp_size, 0u);
+        if (!tp0_res.ok()) return tp0_res.status();
+        const bool want_mtp0 = options.enable_mtp && cfg.mtp.enabled && cfg.mtp.n_layers > 0u;
+        const auto est_full = estimate_rank_vram_breakdown(
+            cfg, tp0_res.value(), options.max_seq_len, options.max_batch_rows,
+            options.force_bf16_kv, options.dcp_mode, max_slots, want_mtp0,
+            options.dcp_page_size, options.mxfp8_mode);
+        std::size_t min_free = std::numeric_limits<std::size_t>::max();
+        for (const int dev : devs) {
+            auto dg = gpu::ScopedDevice::create(dev);
+            if (!dg.ok()) return dg.status();
+            std::size_t fb = 0u, tb = 0u;
+            const hipError_t me = hipMemGetInfo(&fb, &tb);
+            if (me != hipSuccess) {
+                return Status::hip_error("mistral5: hipMemGetInfo failed", hipGetErrorString(me), __FILE__, __LINE__);
+            }
+            if (fb < min_free) min_free = fb;
+        }
+        const std::size_t full_kv_dsa = est_full.kv_cache_bytes + est_full.dsa_indexer_bytes;
+        const std::size_t bytes_per_local_page =
+            total_local_pages > 0u ? (full_kv_dsa / total_local_pages) : 0u;
+        if (est_full.total_bytes > min_free && bytes_per_local_page > 0u) {
+            const std::size_t excess = est_full.total_bytes - min_free;
+            const std::size_t drop_pages = (excess + bytes_per_local_page - 1u) / bytes_per_local_page;
+            if (total_local_pages > per_slot_local_pages + drop_pages) {
+                total_local_pages -= static_cast<std::uint32_t>(drop_pages);
+            } else {
+                total_local_pages = per_slot_local_pages;
+            }
+        }
+    }
     auto res = std::make_unique<Residency>();
     res->config = cfg;
     res->tp_size = tp_size;
+    res->max_concurrent_requests = max_slots;
+    res->total_local_pages = total_local_pages;
     res->dcp_enabled = dcp0_res.value().enabled;
     res->dcp_page_size = dcp0_res.value().page_size;
     res->mxfp8_mode = options.mxfp8_mode;
@@ -1090,9 +1194,19 @@ Result<std::unique_ptr<Residency>> Residency::load(
         const bool want_mtp = options.enable_mtp && cfg.mtp.enabled && cfg.mtp.n_layers > 0u;
         const auto estimate = estimate_rank_vram_breakdown(
             cfg, tp, options.max_seq_len, options.max_batch_rows,
-            options.force_bf16_kv, options.dcp_mode, 1u, want_mtp,
+            options.force_bf16_kv, options.dcp_mode, max_slots, want_mtp,
             options.dcp_page_size, options.mxfp8_mode);
-        if (arena_bytes == 0u) arena_bytes = estimate.total_bytes - estimate.communication_bytes;
+        if (arena_bytes == 0u) {
+            std::size_t est_arena = estimate.total_bytes - estimate.communication_bytes;
+            const std::uint32_t full_pages = max_slots * per_slot_local_pages;
+            if (total_local_pages < full_pages && full_pages > 0u) {
+                const std::size_t kv_dsa = estimate.kv_cache_bytes + estimate.dsa_indexer_bytes;
+                const std::size_t saved =
+                    kv_dsa * static_cast<std::size_t>(full_pages - total_local_pages) / full_pages;
+                est_arena = est_arena > saved ? (est_arena - saved) : est_arena;
+            }
+            arena_bytes = est_arena;
+        }
         std::size_t free_bytes = 0u;
         std::size_t total_bytes = 0u;
         const hipError_t mem_err = hipMemGetInfo(&free_bytes, &total_bytes);
@@ -1351,8 +1465,12 @@ Result<std::unique_ptr<Residency>> Residency::load(
         }
 
         const bool mtp_active = ckpt.mtp.loaded;
-        st = allocate_state_pool(ckpt.config, tp, dcp, *rr.arena, options.force_bf16_kv, mtp_active, rr.state);
+        st = allocate_state_pool(
+            ckpt.config, tp, dcp, *rr.arena, rr.stream, max_slots, total_local_pages,
+            options.force_bf16_kv, mtp_active, rr.state);
         if (!st.ok()) { (void)res->shutdown(); return st; }
+        rr.host_page_table.assign(
+            static_cast<std::size_t>(rr.state.max_slots) * rr.state.max_local_pages_per_slot, -1);
         st = allocate_workspace(
             ckpt.config, tp, dcp, *rr.arena, options.max_batch_rows,
             res->mxfp8_enabled || (ckpt.stats.mxfp8_matrices_loaded > 0u), mtp_active, rr.ws);
@@ -1579,6 +1697,45 @@ Result<std::unique_ptr<Residency>> Residency::load(
     return res;
 }
 
+Status Residency::reset_slot_state(std::uint32_t slot_id) {
+    if (slot_id >= max_concurrent_requests) {
+        return Status::invalid_argument("mistral5: reset_slot_state out of range", __FILE__, __LINE__);
+    }
+    for (auto& rr : ranks) {
+        auto guard = gpu::ScopedDevice::create(rr.device_id);
+        if (!guard.ok()) return guard.status();
+        if (rr.aux_stream) {
+            const auto err = hipStreamSynchronize(rr.aux_stream);
+            if (err != hipSuccess) return Status::hip_error(
+                "mistral5: reset slot aux stream", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        if (slot_id == 0u) {
+            rr.state.seq_len = 0u;
+            rr.state.mtp_seq_len = 0u;
+        }
+        if (config.gdp.enabled) {
+            const std::size_t ssm_bytes = rr.state.gdp_ssm_slot_stride * sizeof(float);
+            const std::size_t q_bytes = rr.state.gdp_q_conv_slot_stride * sizeof(bf16_t);
+            const std::size_t k_bytes = rr.state.gdp_k_conv_slot_stride * sizeof(bf16_t);
+            const std::size_t v_bytes = rr.state.gdp_v_conv_slot_stride * sizeof(bf16_t);
+            for (std::size_t i = 0u; i < rr.state.gdp_ssm_states.size(); ++i) {
+                if (hipMemsetAsync(rr.state.gdp_ssm_states[i] + static_cast<std::size_t>(slot_id) * rr.state.gdp_ssm_slot_stride, 0, ssm_bytes, rr.stream) != hipSuccess ||
+                    hipMemsetAsync(rr.state.gdp_q_conv_states[i] + static_cast<std::size_t>(slot_id) * rr.state.gdp_q_conv_slot_stride, 0, q_bytes, rr.stream) != hipSuccess ||
+                    hipMemsetAsync(rr.state.gdp_k_conv_states[i] + static_cast<std::size_t>(slot_id) * rr.state.gdp_k_conv_slot_stride, 0, k_bytes, rr.stream) != hipSuccess ||
+                    hipMemsetAsync(rr.state.gdp_v_conv_states[i] + static_cast<std::size_t>(slot_id) * rr.state.gdp_v_conv_slot_stride, 0, v_bytes, rr.stream) != hipSuccess) {
+                    return Status::hip_error("mistral5: gdp slot state reset failed", "hipMemsetAsync", __FILE__, __LINE__);
+                }
+            }
+        }
+        const hipError_t sync_err = hipStreamSynchronize(rr.stream);
+        if (sync_err != hipSuccess) {
+            return Status::hip_error("mistral5: reset_slot_state sync failed",
+                                     hipGetErrorString(sync_err), __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
 Status Residency::reset_state() {
     for (auto& rr : ranks) {
         auto guard = gpu::ScopedDevice::create(rr.device_id);
@@ -1591,15 +1748,11 @@ Status Residency::reset_state() {
         rr.state.seq_len = 0u;
         rr.state.mtp_seq_len = 0u;
         if (config.gdp.enabled) {
-            const std::size_t ssm_bytes =
-                static_cast<std::size_t>(rr.tp.local_gdp_v_heads) *
-                config.gdp.v_head_dim * config.gdp.qk_head_dim * sizeof(float);
-            const std::uint32_t hist = config.gdp.conv_kernel_size > 1u ? (config.gdp.conv_kernel_size - 1u) : 1u;
-            const std::size_t q_bytes =
-                static_cast<std::size_t>(rr.tp.local_gdp_qk_heads) * config.gdp.qk_head_dim * hist * sizeof(bf16_t);
-            const std::size_t k_bytes = q_bytes * config.gdp.num_householder;
-            const std::size_t v_bytes =
-                static_cast<std::size_t>(rr.tp.local_gdp_v_heads) * config.gdp.v_head_dim * config.gdp.num_householder * hist * sizeof(bf16_t);
+            const std::size_t slots_n = rr.state.max_slots;
+            const std::size_t ssm_bytes = slots_n * rr.state.gdp_ssm_slot_stride * sizeof(float);
+            const std::size_t q_bytes = slots_n * rr.state.gdp_q_conv_slot_stride * sizeof(bf16_t);
+            const std::size_t k_bytes = slots_n * rr.state.gdp_k_conv_slot_stride * sizeof(bf16_t);
+            const std::size_t v_bytes = slots_n * rr.state.gdp_v_conv_slot_stride * sizeof(bf16_t);
             for (std::size_t i = 0u; i < rr.state.gdp_ssm_states.size(); ++i) {
                 if (hipMemsetAsync(rr.state.gdp_ssm_states[i], 0, ssm_bytes, rr.stream) != hipSuccess ||
                     hipMemsetAsync(rr.state.gdp_q_conv_states[i], 0, q_bytes, rr.stream) != hipSuccess ||

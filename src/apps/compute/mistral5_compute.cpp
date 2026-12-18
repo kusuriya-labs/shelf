@@ -1,4 +1,5 @@
 #include "device_list.h"
+#include "jsonl_input.h"
 
 #include <shelf/io/token_ids.h>
 #include <shelf/models/mistral5/backend.h>
@@ -11,7 +12,9 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -54,6 +57,7 @@ void print_usage(FILE* f) {
         "  --dcp MODE               auto|on|off Decode Context Parallelism (default: auto)\n"
         "  --mtp-drafts N           Max MTP draft depth 0..3 (-1=auto via SHELF_MISTRAL5_MTP_DRAFTS)\n"
         "  --dyn-k MODE             auto|on|off Unified Host Dyn-K (default: auto)\n"
+        "  --max-concurrent-requests N  Concurrent continuous-batching slots 1..16 (default: 1)\n"
         "  --arena-gib G            Fixed VRAM arena per rank in GiB (0=auto)\n"
         "  --input-ids-file PATH    Prompt token IDs file (single request)\n"
         "  --new-tokens N           Number of tokens to generate (default: 32)\n"
@@ -77,16 +81,118 @@ std::vector<std::int32_t> parse_tokens(const Json& req, std::uint32_t vocab) {
     return ids.get<std::vector<std::int32_t>>();
 }
 
+Json mtp_stats_to_json(const MtpStats& ms) {
+    return {
+        {"rounds", ms.rounds},
+        {"draft_tokens", ms.draft_tokens},
+        {"accepted_tokens", ms.accepted_tokens},
+        {"emitted_tokens", ms.emitted_tokens},
+        {"accept_rate", ms.accept_rate()},
+        {"early_stopped_rounds", ms.early_stopped_rounds},
+        {"avg_accept_len", ms.avg_accept_len()},
+        {"dyn_k_histogram", Json::array({
+            ms.dyn_k_histogram[0], ms.dyn_k_histogram[1],
+            ms.dyn_k_histogram[2], ms.dyn_k_histogram[3]
+        })},
+    };
+}
+
+struct PendingRequest {
+    Json req_id;
+    bool has_request_id = false;
+    std::vector<std::int32_t> prompt;
+    std::uint32_t max_new = 32u;
+    bool ignore_eos = false;
+    runtime::SamplingConfig sampling{};
+    std::uint64_t rng = 0x243f6a8885a308d3ull;
+};
+
+struct ActiveRequest {
+    PendingRequest req;
+    std::uint32_t slot_id = 0u;
+    std::vector<std::int32_t> generated;
+    std::int32_t cur_tok = -1;
+    std::uint64_t sample_idx = 0u;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    MtpStats mtp_stats{};
+};
+
+void emit_token_batch(const std::vector<Json>& token_events, bool batch_frames) {
+    if (token_events.empty()) return;
+    if (batch_frames && token_events.size() > 1u) {
+        Json arr = Json::array();
+        for (const auto& ev : token_events) arr.push_back(ev);
+        reply_json(arr);
+        return;
+    }
+    for (const auto& ev : token_events) reply_json(ev);
+}
+
+Json make_token_event(const PendingRequest& req, std::int32_t tok) {
+    Json ev{{"event", "token"}, {"id", req.req_id}, {"token", tok}, {"token_id", tok}};
+    if (req.has_request_id) ev["request_id"] = req.req_id;
+    return ev;
+}
+
+Json make_done_event(const ActiveRequest& ar, const std::string& finish_reason) {
+    Json ev{
+        {"event", "done"},
+        {"id", ar.req.req_id},
+        {"finish_reason", finish_reason},
+        {"prompt_tokens", ar.req.prompt.size()},
+        {"generated_tokens", ar.generated.size()},
+        {"prefill_ms", ar.prefill_ms},
+        {"decode_ms", ar.decode_ms},
+        {"mtp_stats", mtp_stats_to_json(ar.mtp_stats)},
+    };
+    if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
+    return ev;
+}
+
+Json make_cancelled_pending_event(const PendingRequest& req) {
+    Json ev{
+        {"event", "done"},
+        {"id", req.req_id},
+        {"finish_reason", "cancelled"},
+        {"prompt_tokens", req.prompt.size()},
+        {"generated_tokens", 0u},
+        {"prefill_ms", 0.0},
+        {"decode_ms", 0.0},
+        {"mtp_stats", mtp_stats_to_json(MtpStats{})},
+    };
+    if (req.has_request_id) ev["request_id"] = req.req_id;
+    return ev;
+}
+
 int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
+    const std::uint32_t max_conc = exec.max_concurrent_requests();
+    const bool use_multi_slot = (max_conc > 1u);
+    bool batch_frames = false;
+    bool shutdown_requested = false;
+
+    const int orig_flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (orig_flags >= 0) {
+        (void)::fcntl(STDIN_FILENO, F_SETFL, orig_flags | O_NONBLOCK);
+    }
+    const auto prior_sigpipe = std::signal(SIGPIPE, SIG_IGN);
+    auto restore_io = [&]() {
+        if (orig_flags >= 0) (void)::fcntl(STDIN_FILENO, F_SETFL, orig_flags);
+        if (prior_sigpipe != SIG_ERR) std::signal(SIGPIPE, prior_sigpipe);
+    };
+
     reply_json({
         {"event", "ready"},
         {"protocol_version", 1},
         {"backend", "mistral5"},
         {"vocab_size", exec.config().vocab_size},
         {"max_seq_len", max_seq_len},
+        {"max_concurrent_requests", max_conc},
         {"capabilities", {
             {"prefix_cache", false},
             {"min_p", true},
+            {"batch_frames", true},
+            {"max_concurrent_requests", max_conc},
             {"mtp", exec.mtp_enabled()},
             {"max_mtp_drafts", exec.max_mtp_drafts()},
             {"dyn_k", exec.dyn_k_enabled()},
@@ -94,310 +200,484 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
         }},
     });
 
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) continue;
-        Json req;
-        try {
-            req = Json::parse(line);
-        } catch (const std::exception& e) {
-            reply_json({{"event", "error"}, {"message", std::string("invalid json: ") + e.what()}});
-            continue;
-        }
-        if (!req.is_object() || !req.contains("op") || !req.at("op").is_string()) {
-            reply_json({{"event", "error"}, {"message", "request requires an op string"}});
-            continue;
-        }
-        const std::string op = req.at("op").get<std::string>();
-        const auto req_id = req.contains("request_id") ? req.at("request_id") :
-            (req.contains("id") ? req.at("id") : Json(0));
-        auto reply_request = [&](Json ev) {
-            if (req.contains("request_id")) ev["request_id"] = req_id;
-            if (ev.contains("token")) ev["token_id"] = ev.at("token");
-            reply_json(ev);
-        };
-        if (op == "ping") {
-            reply_json({
-                {"event", "pong"},
-                {"protocol_version", 1},
-                {"capabilities", {{"prefix_cache", false}, {"min_p", true}, {"max_seq_len", max_seq_len}}},
+    shelf::app::JsonlInput input{STDIN_FILENO};
+    std::deque<PendingRequest> queued;
+    std::vector<ActiveRequest> active;
+    active.reserve(max_conc);
+
+    auto emit_stats = [&]() {
+        Json ranks_json = Json::array();
+        std::uint64_t total_arena_used = 0u;
+        std::uint64_t total_arena_cap = 0u;
+        std::uint64_t total_weights = 0u;
+        for (const auto& rr : exec.residency().ranks) {
+            const std::uint64_t used = rr.arena ? rr.arena->used() : 0u;
+            const std::uint64_t cap = rr.arena ? rr.arena->capacity() : 0u;
+            total_arena_used += used;
+            total_arena_cap += cap;
+            total_weights += rr.weights.total_weight_bytes;
+            ranks_json.push_back({
+                {"rank", rr.tp_rank},
+                {"device_id", rr.device_id},
+                {"arena_used_bytes", used},
+                {"arena_capacity_bytes", cap},
+                {"weight_bytes", rr.weights.total_weight_bytes},
+                {"fp8_kv_cache", rr.state.fp8_kv_cache},
+                {"fp8_indexer", rr.state.fp8_indexer},
             });
-            continue;
         }
-        if (op == "shutdown" || op == "quit") {
-            reply_json({{"event", "shutdown"}});
-            return 0;
-        }
-        if (op == "stats") {
-            Json ranks_json = Json::array();
-            std::uint64_t total_arena_used = 0u;
-            std::uint64_t total_arena_cap = 0u;
-            std::uint64_t total_weights = 0u;
-            for (const auto& rr : exec.residency().ranks) {
-                const std::uint64_t used = rr.arena ? rr.arena->used() : 0u;
-                const std::uint64_t cap = rr.arena ? rr.arena->capacity() : 0u;
-                total_arena_used += used;
-                total_arena_cap += cap;
-                total_weights += rr.weights.total_weight_bytes;
-                ranks_json.push_back({
-                    {"rank", rr.tp_rank},
-                    {"device_id", rr.device_id},
-                    {"arena_used_bytes", used},
-                    {"arena_capacity_bytes", cap},
-                    {"weight_bytes", rr.weights.total_weight_bytes},
-                    {"fp8_kv_cache", rr.state.fp8_kv_cache},
-                    {"fp8_indexer", rr.state.fp8_indexer},
-                });
+        const SlotPoolStats ps = exec.slot_pool().stats();
+        const std::uint32_t page_tokens = use_multi_slot ? ps.page_tokens : max_seq_len;
+        const std::uint32_t total_pages = use_multi_slot ? ps.total_pages : 1u;
+        const std::uint32_t used_pages = use_multi_slot ? ps.used_pages : (active.empty() ? 0u : 1u);
+        const std::uint32_t free_pages = use_multi_slot ? ps.free_pages : (active.empty() ? 1u : 0u);
+        const std::uint32_t cap_tokens = use_multi_slot ? (ps.total_pages * ps.page_tokens) : max_seq_len;
+        const std::uint32_t free_tokens = use_multi_slot ? (ps.free_pages * ps.page_tokens) : (active.empty() ? max_seq_len : 0u);
+        reply_json({
+            {"event", "stats"},
+            {"max_concurrent_requests", max_conc},
+            {"slot_tokens", max_seq_len},
+            {"kv", {
+                {"page_tokens", page_tokens},
+                {"total_pages", total_pages},
+                {"used_pages", used_pages},
+                {"free_pages", free_pages},
+                {"capacity_tokens", cap_tokens},
+                {"free_tokens", free_tokens},
+                {"active_requests", active.size()},
+                {"queued_requests", queued.size()},
+                {"overcommit_pages", ps.overcommit_pages},
+                {"banker_safe", ps.banker_safe},
+            }},
+            {"active_requests", active.size()},
+            {"queued_requests", queued.size()},
+            {"tp_size", exec.residency().tp_size},
+            {"dcp_enabled", exec.residency().dcp_enabled},
+            {"dcp_page_size", exec.residency().dcp_page_size},
+            {"p2p_enabled", exec.residency().p2p_enabled},
+            {"mtp_enabled", exec.mtp_enabled()},
+            {"max_mtp_drafts", exec.max_mtp_drafts()},
+            {"dyn_k_enabled", exec.dyn_k_enabled()},
+            {"mtp_stats", mtp_stats_to_json(exec.mtp_stats())},
+            {"arena_used_bytes", total_arena_used},
+            {"arena_capacity_bytes", total_arena_cap},
+            {"weight_bytes", total_weights},
+            {"ranks", ranks_json},
+        });
+    };
+
+    auto cancel_by_id = [&](const Json& target_id) {
+        for (auto it = queued.begin(); it != queued.end(); ++it) {
+            if (it->req_id == target_id) {
+                reply_json(make_cancelled_pending_event(*it));
+                queued.erase(it);
+                return;
             }
-            const auto& ms = exec.mtp_stats();
-            reply_json({
-                {"event", "stats"},
-                {"max_concurrent_requests", 1},
-                {"slot_tokens", max_seq_len},
-                {"kv", {{"page_tokens", max_seq_len}, {"total_pages", 1}, {"used_pages", 0},
-                        {"free_pages", 1}, {"capacity_tokens", max_seq_len}, {"free_tokens", max_seq_len},
-                        {"active_requests", 0}, {"queued_requests", 0}, {"overcommit_pages", 0},
-                        {"banker_safe", true}}},
-                {"active_requests", 0},
-                {"queued_requests", 0},
-                {"tp_size", exec.residency().tp_size},
-                {"dcp_enabled", exec.residency().dcp_enabled},
-                {"dcp_page_size", exec.residency().dcp_page_size},
-                {"p2p_enabled", exec.residency().p2p_enabled},
-                {"mtp_enabled", exec.mtp_enabled()},
-                {"max_mtp_drafts", exec.max_mtp_drafts()},
-                {"dyn_k_enabled", exec.dyn_k_enabled()},
-                {"mtp_stats", {
-                    {"rounds", ms.rounds},
-                    {"draft_tokens", ms.draft_tokens},
-                    {"accepted_tokens", ms.accepted_tokens},
-                    {"emitted_tokens", ms.emitted_tokens},
-                    {"avg_accept_len", ms.avg_accept_len()},
-                    {"accept_rate", ms.accept_rate()},
-                    {"early_stopped_rounds", ms.early_stopped_rounds},
-                    {"dyn_k_histogram", Json::array({
-                        ms.dyn_k_histogram[0], ms.dyn_k_histogram[1],
-                        ms.dyn_k_histogram[2], ms.dyn_k_histogram[3]
-                    })},
-                }},
-                {"arena_used_bytes", total_arena_used},
-                {"arena_capacity_bytes", total_arena_cap},
-                {"weight_bytes", total_weights},
-                {"ranks", ranks_json},
-            });
-            continue;
         }
-        if (op == "forward_logits") {
+        for (auto it = active.begin(); it != active.end(); ++it) {
+            if (it->req.req_id == target_id) {
+                reply_json(make_done_event(*it, "cancelled"));
+                if (use_multi_slot) (void)exec.release_slot(it->slot_id);
+                active.erase(it);
+                return;
+            }
+        }
+    };
+
+    auto drain_stdin = [&](bool block) {
+        shelf::app::jsonl_poll_and_read(input, block);
+        std::string line;
+        while (shelf::app::jsonl_take_line(input, line)) {
+            if (line.empty()) continue;
+            Json req;
             try {
-                std::vector<std::int32_t> prompt = parse_tokens(req, exec.config().vocab_size);
-                const bool all_positions = req.value("all_positions", false);
-                const std::string dump_path = req.value("dump_path", std::string());
-                if (prompt.empty() || prompt.size() > max_seq_len) {
-                    reply_request({{"event", "error"}, {"id", req_id}, {"message", "invalid prompt length"}});
+                req = Json::parse(line);
+            } catch (const std::exception& e) {
+                reply_json({{"event", "error"}, {"message", std::string("invalid json: ") + e.what()}});
+                continue;
+            }
+            if (!req.is_object() || !req.contains("op") || !req.at("op").is_string()) {
+                reply_json({{"event", "error"}, {"message", "request requires an op string"}});
+                continue;
+            }
+            const std::string op = req.at("op").get<std::string>();
+            const bool has_req_id = req.contains("request_id");
+            const Json req_id = has_req_id ? req.at("request_id")
+                : (req.contains("id") ? req.at("id") : Json(0));
+            auto reply_request = [&](Json ev) {
+                if (has_req_id) ev["request_id"] = req_id;
+                if (ev.contains("token")) ev["token_id"] = ev.at("token");
+                reply_json(ev);
+            };
+            if (op == "ping") {
+                if (req.contains("batch_frames") && req.at("batch_frames").is_boolean()) {
+                    batch_frames = req.at("batch_frames").get<bool>();
+                }
+                reply_json({
+                    {"event", "pong"},
+                    {"protocol_version", 1},
+                    {"capabilities", {
+                        {"prefix_cache", false},
+                        {"min_p", true},
+                        {"batch_frames", true},
+                        {"max_seq_len", max_seq_len},
+                        {"max_concurrent_requests", max_conc},
+                    }},
+                });
+                continue;
+            }
+            if (op == "shutdown" || op == "quit") {
+                shutdown_requested = true;
+                break;
+            }
+            if (op == "stats") {
+                emit_stats();
+                continue;
+            }
+            if (op == "cancel") {
+                cancel_by_id(req_id);
+                continue;
+            }
+            if (op == "forward_logits") {
+                if (!active.empty()) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", "forward_logits requires idle server"}});
                     continue;
                 }
-                Status rst = exec.reset();
-                if (!rst.ok()) {
-                    reply_request({{"event", "error"}, {"id", req_id}, {"message", rst.message()}});
-                    continue;
-                }
-                const auto t0 = std::chrono::steady_clock::now();
-                auto lr = all_positions
-                    ? exec.forward_all_logits(prompt)
-                    : exec.forward_last_logits(prompt);
-                const auto t1 = std::chrono::steady_clock::now();
-                if (!lr.ok()) {
-                    reply_request({{"event", "error"}, {"id", req_id}, {"message", lr.status().message()}});
-                    continue;
-                }
-                const auto& logits = lr.value();
-                if (!dump_path.empty()) {
-                    std::ofstream out(dump_path, std::ios::binary);
-                    if (!out.is_open()) {
-                        reply_request({{"event", "error"}, {"id", req_id}, {"message", "cannot open dump_path"}});
+                try {
+                    std::vector<std::int32_t> prompt = parse_tokens(req, exec.config().vocab_size);
+                    const bool all_positions = req.value("all_positions", false);
+                    const std::string dump_path = req.value("dump_path", std::string());
+                    if (prompt.empty() || prompt.size() > max_seq_len) {
+                        reply_request({{"event", "error"}, {"id", req_id}, {"message", "invalid prompt length"}});
                         continue;
                     }
-                    out.write(reinterpret_cast<const char*>(logits.data()),
-                              static_cast<std::streamsize>(logits.size() * sizeof(float)));
-                    out.close();
-                    if (!out) throw std::runtime_error("cannot write dump_path");
+                    Status rst = exec.reset();
+                    if (!rst.ok()) {
+                        reply_request({{"event", "error"}, {"id", req_id}, {"message", rst.message()}});
+                        continue;
+                    }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    auto lr = all_positions
+                        ? exec.forward_all_logits(prompt)
+                        : exec.forward_last_logits(prompt);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    if (!lr.ok()) {
+                        reply_request({{"event", "error"}, {"id", req_id}, {"message", lr.status().message()}});
+                        continue;
+                    }
+                    const auto& logits = lr.value();
+                    if (!dump_path.empty()) {
+                        std::ofstream out(dump_path, std::ios::binary);
+                        if (!out.is_open()) {
+                            reply_request({{"event", "error"}, {"id", req_id}, {"message", "cannot open dump_path"}});
+                            continue;
+                        }
+                        out.write(reinterpret_cast<const char*>(logits.data()),
+                                  static_cast<std::streamsize>(logits.size() * sizeof(float)));
+                        out.close();
+                        if (!out) throw std::runtime_error("cannot write dump_path");
+                    }
+                    const std::size_t vocab = exec.config().vocab_size;
+                    const std::size_t rows_out = all_positions ? prompt.size() : 1u;
+                    const float* last_row = logits.data() + (rows_out - 1u) * vocab;
+                    const std::int32_t last_argmax = static_cast<std::int32_t>(
+                        std::distance(last_row, std::max_element(last_row, last_row + vocab)));
+                    const double elapsed_ms =
+                        std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    reply_request({
+                        {"event", "logits_done"},
+                        {"id", req_id},
+                        {"rows", rows_out},
+                        {"vocab_size", vocab},
+                        {"last_argmax", last_argmax},
+                        {"elapsed_ms", elapsed_ms},
+                    });
+                } catch (const std::exception& e) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", e.what()}});
                 }
-                const std::size_t vocab = exec.config().vocab_size;
-                const std::size_t rows_out = all_positions ? prompt.size() : 1u;
-                const float* last_row = logits.data() + (rows_out - 1u) * vocab;
-                const std::int32_t last_argmax = static_cast<std::int32_t>(
-                    std::distance(last_row, std::max_element(last_row, last_row + vocab)));
-                const double elapsed_ms =
-                    std::chrono::duration<double, std::milli>(t1 - t0).count();
-                reply_request({
-                    {"event", "logits_done"},
-                    {"id", req_id},
-                    {"rows", rows_out},
-                    {"vocab_size", vocab},
-                    {"last_argmax", last_argmax},
-                    {"elapsed_ms", elapsed_ms},
-                });
+                continue;
+            }
+            if (op != "generate") {
+                reply_request({{"event", "error"}, {"message", "unsupported op: " + op}});
+                continue;
+            }
+            try {
+                PendingRequest pr{};
+                pr.req_id = req_id;
+                pr.has_request_id = has_req_id;
+                pr.prompt = parse_tokens(req, exec.config().vocab_size);
+                for (const char* name : {"max_new_tokens", "top_k", "seed"}) {
+                    if (req.contains(name) && (!req.at(name).is_number_unsigned() ||
+                        (std::string_view(name) != "seed" && req.at(name).get<std::uint64_t>() > UINT32_MAX))) {
+                        throw std::invalid_argument("invalid unsigned generation parameter");
+                    }
+                }
+                pr.max_new = req.value("max_new_tokens", 32u);
+                pr.ignore_eos = req.value("ignore_eos", false);
+                pr.sampling.temperature = req.value("temperature", 1.0f);
+                pr.sampling.top_p = req.value("top_p", 1.0f);
+                pr.sampling.min_p = req.value("min_p", 0.005f);
+                pr.sampling.top_k = req.value("top_k", 0u);
+                pr.sampling.seed = req.value("seed", 0ull);
+                pr.rng = pr.sampling.seed == 0u ? 0x243f6a8885a308d3ull : pr.sampling.seed;
+
+                if (!std::isfinite(pr.sampling.temperature) || pr.sampling.temperature < 0.0f ||
+                    !std::isfinite(pr.sampling.top_p) || pr.sampling.top_p <= 0.0f || pr.sampling.top_p > 1.0f ||
+                    !std::isfinite(pr.sampling.min_p) || pr.sampling.min_p < 0.0f || pr.sampling.min_p > 1.0f) {
+                    throw std::invalid_argument("invalid sampling parameters");
+                }
+                if (pr.prompt.empty() || pr.max_new == 0u || pr.prompt.size() + pr.max_new > max_seq_len) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", "invalid prompt or context length"}});
+                    continue;
+                }
+                queued.push_back(std::move(pr));
             } catch (const std::exception& e) {
                 reply_request({{"event", "error"}, {"id", req_id}, {"message", e.what()}});
             }
-            continue;
         }
-        if (op == "cancel") {
-            continue;
-        }
-        if (op != "generate") {
-            reply_request({{"event", "error"}, {"message", "unsupported op: " + op}});
-            continue;
-        }
+    };
 
-        try {
-            std::vector<std::int32_t> prompt = parse_tokens(req, exec.config().vocab_size);
-            for (const char* name : {"max_new_tokens", "top_k", "seed"}) {
-                if (req.contains(name) && (!req.at(name).is_number_unsigned() ||
-                    (std::string_view(name) != "seed" && req.at(name).get<std::uint64_t>() > UINT32_MAX))) {
-                    throw std::invalid_argument("invalid unsigned generation parameter");
+    while (!shutdown_requested && !input.error && !std::ferror(stdout)) {
+        drain_stdin(active.empty() && queued.empty());
+        if (shutdown_requested || input.error || std::ferror(stdout)) break;
+        if (input.eof && active.empty() && queued.empty()) break;
+
+        while (!queued.empty() && active.size() < max_conc && !shutdown_requested) {
+            const PendingRequest& front = queued.front();
+            if (use_multi_slot && !exec.slot_pool().can_admit(
+                    static_cast<std::uint32_t>(front.prompt.size()), front.max_new)) {
+                break;
+            }
+            PendingRequest req = std::move(queued.front());
+            queued.pop_front();
+
+            ActiveRequest ar{};
+            ar.req = std::move(req);
+            ar.generated.reserve(ar.req.max_new);
+
+            if (use_multi_slot) {
+                auto slot_r = exec.acquire_slot(
+                    static_cast<std::uint32_t>(ar.req.prompt.size()), ar.req.max_new);
+                if (!slot_r.ok()) {
+                    Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", slot_r.status().message()}};
+                    if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
+                    reply_json(ev);
+                    continue;
                 }
-            }
-            const std::uint32_t max_new = req.value("max_new_tokens", 32u);
-            const bool ignore_eos = req.value("ignore_eos", false);
-            runtime::SamplingConfig sc{};
-            sc.temperature = req.value("temperature", 1.0f);
-            sc.top_p = req.value("top_p", 1.0f);
-            sc.min_p = req.value("min_p", 0.005f);
-            sc.top_k = req.value("top_k", 0u);
-            sc.seed = req.value("seed", 0ull);
-            std::uint64_t rng = sc.seed == 0u ? 0x243f6a8885a308d3ull : sc.seed;
-
-            if (!std::isfinite(sc.temperature) || sc.temperature < 0.0f ||
-                !std::isfinite(sc.top_p) || sc.top_p <= 0.0f || sc.top_p > 1.0f ||
-                !std::isfinite(sc.min_p) || sc.min_p < 0.0f || sc.min_p > 1.0f) {
-                throw std::invalid_argument("invalid sampling parameters");
-            }
-            if (prompt.empty() || max_new == 0u || prompt.size() + max_new > max_seq_len) {
-                reply_request({{"event", "error"}, {"id", req_id}, {"message", "invalid prompt or context length"}});
-                continue;
-            }
-            Status rst = exec.reset();
-            if (!rst.ok()) {
-                reply_request({{"event", "error"}, {"id", req_id}, {"message", rst.message()}});
-                continue;
-            }
-
-            std::vector<std::int32_t> generated;
-            generated.reserve(max_new);
-            std::string finish_reason = "length";
-            std::int32_t cur_tok = -1;
-            double prefill_ms = 0.0;
-            double decode_ms = 0.0;
-            exec.reset_mtp_stats();
-            if (exec.mtp_enabled()) {
-                std::uint64_t sample_idx = 0u;
+                ar.slot_id = slot_r.value();
                 const auto p_t0 = std::chrono::steady_clock::now();
-                auto first_r = exec.prefill_speculative(prompt, sc, sample_idx);
+                auto first_r = exec.prefill_slot(
+                    ar.slot_id, ar.req.prompt, ar.req.sampling, ar.sample_idx, ar.req.rng, exec.mtp_enabled());
                 const auto p_t1 = std::chrono::steady_clock::now();
-                prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
+                ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
-                    reply_request({{"event", "error"}, {"id", req_id}, {"message", first_r.status().message()}});
-                    finish_reason = "error";
+                    (void)exec.release_slot(ar.slot_id);
+                    Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", first_r.status().message()}};
+                    if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
+                    reply_json(ev);
+                    continue;
+                }
+                ar.cur_tok = first_r.value();
+            } else {
+                Status rst = exec.reset();
+                if (!rst.ok()) {
+                    Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", rst.message()}};
+                    if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
+                    reply_json(ev);
+                    continue;
+                }
+                exec.reset_mtp_stats();
+                const auto p_t0 = std::chrono::steady_clock::now();
+                Result<std::int32_t> first_r = Status::make_ok();
+                if (exec.mtp_enabled()) {
+                    first_r = exec.prefill_speculative(ar.req.prompt, ar.req.sampling, ar.sample_idx);
+                } else if (ar.req.sampling.temperature <= 0.0f) {
+                    first_r = exec.forward_last_argmax(ar.req.prompt);
                 } else {
-                    cur_tok = first_r.value();
-                    ++sample_idx;
-                    generated.push_back(cur_tok);
-                    reply_request({{"event", "token"}, {"id", req_id}, {"token", cur_tok}});
-                    if (!ignore_eos && cur_tok == kMistral5EosTokenId) {
-                        finish_reason = "stop";
+                    auto lr = exec.forward_last_logits(ar.req.prompt);
+                    if (!lr.ok()) {
+                        first_r = lr.status();
+                    } else {
+                        first_r = sample_logits_cpu(lr.value(), ar.req.sampling, ar.req.rng);
                     }
-                    while (finish_reason == "length" && generated.size() < max_new) {
-                        const std::uint32_t rem = max_new - static_cast<std::uint32_t>(generated.size());
-                        const auto d_t0 = std::chrono::steady_clock::now();
-                        auto rr_step = exec.speculative_decode_round(cur_tok, rem, sc, sample_idx);
-                        const auto d_t1 = std::chrono::steady_clock::now();
-                        decode_ms += std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
-                        if (!rr_step.ok()) {
-                            reply_request({{"event", "error"}, {"id", req_id}, {"message", rr_step.status().message()}});
-                            finish_reason = "error";
-                            break;
-                        }
-                        for (const std::int32_t tok : rr_step.value().emitted_tokens) {
-                            cur_tok = tok;
-                            ++sample_idx;
-                            generated.push_back(cur_tok);
-                            reply_request({{"event", "token"}, {"id", req_id}, {"token", cur_tok}});
-                            if (!ignore_eos && cur_tok == kMistral5EosTokenId) {
-                                finish_reason = "stop";
-                                break;
-                            }
-                            if (generated.size() >= max_new) break;
-                        }
-                    }
+                }
+                const auto p_t1 = std::chrono::steady_clock::now();
+                ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
+                if (!first_r.ok()) {
+                    Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", first_r.status().message()}};
+                    if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
+                    reply_json(ev);
+                    continue;
+                }
+                ar.cur_tok = first_r.value();
+            }
+
+            ++ar.sample_idx;
+            ar.generated.push_back(ar.cur_tok);
+            reply_json(make_token_event(ar.req, ar.cur_tok));
+            const bool hit_eos = (!ar.req.ignore_eos && ar.cur_tok == kMistral5EosTokenId);
+            if (hit_eos || ar.generated.size() >= ar.req.max_new) {
+                reply_json(make_done_event(ar, hit_eos ? "stop" : "length"));
+                if (use_multi_slot) (void)exec.release_slot(ar.slot_id);
+            } else {
+                active.push_back(std::move(ar));
+            }
+            drain_stdin(false);
+        }
+
+        if (active.empty() || shutdown_requested) continue;
+
+        if (!use_multi_slot) {
+            ActiveRequest& ar = active[0];
+            const auto d_t0 = std::chrono::steady_clock::now();
+            std::vector<std::int32_t> emitted;
+            Status step_st = Status::make_ok();
+            if (exec.mtp_enabled()) {
+                const std::uint32_t rem = ar.req.max_new - static_cast<std::uint32_t>(ar.generated.size());
+                auto rr_step = exec.speculative_decode_round(ar.cur_tok, rem, ar.req.sampling, ar.sample_idx);
+                if (!rr_step.ok()) {
+                    step_st = rr_step.status();
+                } else {
+                    const auto& sr = rr_step.value();
+                    ar.mtp_stats.record_round(
+                        sr.planned_k, sr.drafted, sr.accepted,
+                        static_cast<std::uint32_t>(sr.emitted_tokens.size()), sr.early_stopped);
+                    emitted = sr.emitted_tokens;
                 }
             } else {
-                for (std::uint32_t step_i = 0u; step_i < max_new; ++step_i) {
-                    const std::span<const std::int32_t> inp = step_i == 0u
-                        ? std::span<const std::int32_t>(prompt.data(), prompt.size())
-                        : std::span<const std::int32_t>(&cur_tok, 1u);
-                    const auto st_t0 = std::chrono::steady_clock::now();
-                    if (sc.temperature <= 0.0f) {
-                        auto r = exec.forward_last_argmax(inp);
-                        if (!r.ok()) {
-                            reply_request({{"event", "error"}, {"id", req_id}, {"message", r.status().message()}});
-                            finish_reason = "error";
-                            break;
-                        }
-                        cur_tok = r.value();
-                    } else {
-                        auto r = exec.forward_last_logits(inp);
-                        if (!r.ok()) {
-                            reply_request({{"event", "error"}, {"id", req_id}, {"message", r.status().message()}});
-                            finish_reason = "error";
-                            break;
-                        }
-                        cur_tok = sample_logits_cpu(r.value(), sc, rng);
-                    }
-                    const auto st_t1 = std::chrono::steady_clock::now();
-                    const double step_ms = std::chrono::duration<double, std::milli>(st_t1 - st_t0).count();
-                    if (step_i == 0u) {
-                        prefill_ms = step_ms;
-                    } else {
-                        decode_ms += step_ms;
-                    }
-                    generated.push_back(cur_tok);
-                    reply_request({{"event", "token"}, {"id", req_id}, {"token", cur_tok}});
-                    if (!ignore_eos && cur_tok == kMistral5EosTokenId) {
-                        finish_reason = "stop";
-                        break;
-                    }
+                const std::array<std::int32_t, 1u> inp{ar.cur_tok};
+                if (ar.req.sampling.temperature <= 0.0f) {
+                    auto r = exec.forward_last_argmax(inp);
+                    if (!r.ok()) step_st = r.status();
+                    else emitted.push_back(r.value());
+                } else {
+                    auto r = exec.forward_last_logits(inp);
+                    if (!r.ok()) step_st = r.status();
+                    else emitted.push_back(sample_logits_cpu(r.value(), ar.req.sampling, ar.req.rng));
                 }
             }
-            if (finish_reason != "error") {
-                const auto& ms = exec.mtp_stats();
-                reply_request({
-                    {"event", "done"},
-                    {"id", req_id},
-                    {"finish_reason", finish_reason},
-                    {"generated_tokens", generated.size()},
-                    {"prefill_ms", prefill_ms},
-                    {"decode_ms", decode_ms},
-                    {"mtp_stats", {
-                        {"rounds", ms.rounds},
-                        {"draft_tokens", ms.draft_tokens},
-                        {"accepted_tokens", ms.accepted_tokens},
-                        {"emitted_tokens", ms.emitted_tokens},
-                        {"accept_rate", ms.accept_rate()},
-                        {"early_stopped_rounds", ms.early_stopped_rounds},
-                        {"avg_accept_len", ms.avg_accept_len()},
-                        {"dyn_k_histogram", Json::array({
-                            ms.dyn_k_histogram[0], ms.dyn_k_histogram[1],
-                            ms.dyn_k_histogram[2], ms.dyn_k_histogram[3]
-                        })},
-                    }},
-                });
+            const auto d_t1 = std::chrono::steady_clock::now();
+            ar.decode_ms += std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
+            if (!step_st.ok()) {
+                Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", step_st.message()}};
+                if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
+                reply_json(ev);
+                active.clear();
+                continue;
             }
-        } catch (const std::exception& e) {
-            reply_request({{"event", "error"}, {"id", req_id}, {"message", e.what()}});
+            std::vector<Json> tok_events;
+            tok_events.reserve(emitted.size());
+            std::string finish_reason;
+            for (const std::int32_t tok : emitted) {
+                ar.cur_tok = tok;
+                ++ar.sample_idx;
+                ar.generated.push_back(tok);
+                tok_events.push_back(make_token_event(ar.req, tok));
+                if (!ar.req.ignore_eos && tok == kMistral5EosTokenId) {
+                    finish_reason = "stop";
+                    break;
+                }
+                if (ar.generated.size() >= ar.req.max_new) {
+                    finish_reason = "length";
+                    break;
+                }
+            }
+            emit_token_batch(tok_events, batch_frames);
+            if (!finish_reason.empty()) {
+                reply_json(make_done_event(ar, finish_reason));
+                active.clear();
+            }
+            continue;
         }
+
+        std::vector<BatchDecodeLaneInput> lanes(active.size());
+        for (std::size_t idx = 0u; idx < active.size(); ++idx) {
+            auto& ar = active[idx];
+            lanes[idx].slot_id = ar.slot_id;
+            lanes[idx].pending_token = ar.cur_tok;
+            lanes[idx].max_remaining_tokens = ar.req.max_new - static_cast<std::uint32_t>(ar.generated.size());
+            lanes[idx].sampling = ar.req.sampling;
+            lanes[idx].sample_index = ar.sample_idx;
+            lanes[idx].rng_state = &ar.req.rng;
+        }
+        const auto d_t0 = std::chrono::steady_clock::now();
+        auto step_r = exec.mtp_enabled()
+            ? exec.batched_speculative_decode_round(lanes)
+            : exec.batched_ar_decode_step(lanes);
+        const auto d_t1 = std::chrono::steady_clock::now();
+        const double step_ms = std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
+        if (!step_r.ok()) {
+            for (const auto& ar : active) {
+                Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", step_r.status().message()}};
+                if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
+                reply_json(ev);
+                (void)exec.release_slot(ar.slot_id);
+            }
+            active.clear();
+            continue;
+        }
+
+        const auto& outs = step_r.value();
+        std::vector<Json> tok_events;
+        std::vector<std::pair<ActiveRequest, std::string>> finished;
+        std::vector<ActiveRequest> still_active;
+        still_active.reserve(active.size());
+        for (std::size_t idx = 0u; idx < active.size(); ++idx) {
+            auto& ar = active[idx];
+            const auto& out = outs[idx];
+            ar.decode_ms += step_ms;
+            if (exec.mtp_enabled()) {
+                ar.mtp_stats.record_round(
+                    out.planned_k, out.drafted, out.accepted,
+                    static_cast<std::uint32_t>(out.emitted_tokens.size()), out.early_stopped);
+            }
+            std::string finish_reason;
+            for (const std::int32_t tok : out.emitted_tokens) {
+                ar.cur_tok = tok;
+                ++ar.sample_idx;
+                ar.generated.push_back(tok);
+                tok_events.push_back(make_token_event(ar.req, tok));
+                if (!ar.req.ignore_eos && tok == kMistral5EosTokenId) {
+                    finish_reason = "stop";
+                    break;
+                }
+                if (ar.generated.size() >= ar.req.max_new) {
+                    finish_reason = "length";
+                    break;
+                }
+            }
+            if (!finish_reason.empty()) {
+                finished.emplace_back(std::move(ar), std::move(finish_reason));
+            } else {
+                still_active.push_back(std::move(ar));
+            }
+        }
+        emit_token_batch(tok_events, batch_frames);
+        for (const auto& [ar, reason] : finished) {
+            reply_json(make_done_event(ar, reason));
+            (void)exec.release_slot(ar.slot_id);
+        }
+        active = std::move(still_active);
     }
-    return 0;
+
+    for (const auto& req : queued) {
+        if (!std::ferror(stdout)) reply_json(make_cancelled_pending_event(req));
+    }
+    queued.clear();
+    for (const auto& ar : active) {
+        if (!std::ferror(stdout)) reply_json(make_done_event(ar, "cancelled"));
+        if (use_multi_slot) (void)exec.release_slot(ar.slot_id);
+    }
+    active.clear();
+    if (shutdown_requested && !std::ferror(stdout)) {
+        reply_json({{"event", "shutdown"}});
+    }
+    restore_io();
+    const SlotPoolStats final_stats = exec.slot_pool().stats();
+    std::fprintf(
+        stderr, "SERVE_POOL_USAGE kv=%u seq=%u gdn=%u\n",
+        final_stats.used_pages, final_stats.active_slots, final_stats.active_slots);
+    return (input.error || std::ferror(stdout)) ? 1 : 0;
 }
 
 }
@@ -415,6 +695,7 @@ int compute(int argc, char** argv) {
     std::string dyn_k_arg = "auto";
     std::int32_t mtp_drafts = -1;
     std::uint32_t max_seq_len = 4096u;
+    std::uint32_t max_concurrent_requests = 1u;
     std::uint32_t new_tokens = 32u;
     float arena_gib = 0.0f;
     runtime::SamplingConfig sc{};
@@ -512,7 +793,12 @@ int compute(int argc, char** argv) {
             if (v == nullptr || !parse_u32(v, requested_tp) || requested_tp == 0u) return 2;
         } else if (arg == "--max-concurrent-requests") {
             const char* v = need("--max-concurrent-requests");
-            if (v == nullptr || std::string_view(v) != "1") return 2;
+            if (v == nullptr || !parse_u32(v, max_concurrent_requests) ||
+                max_concurrent_requests == 0u || max_concurrent_requests > kMistral5MaxConcurrentRequests) {
+                std::fprintf(stderr, "mistral5: --max-concurrent-requests must be in 1..%u\n",
+                             kMistral5MaxConcurrentRequests);
+                return 2;
+            }
         } else {
             std::fprintf(stderr, "mistral5: unknown option %s\n", argv[i]);
             return 2;
@@ -577,6 +863,7 @@ int compute(int argc, char** argv) {
     ropts.devices = devices;
     ropts.max_seq_len = max_seq_len;
     ropts.max_batch_rows = 64u;
+    ropts.max_concurrent_requests = max_concurrent_requests;
     ropts.arena_bytes_per_rank = arena_gib > 0.0f
         ? static_cast<std::size_t>(arena_gib * 1024.0 * 1024.0 * 1024.0)
         : 0u;

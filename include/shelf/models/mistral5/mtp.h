@@ -3,6 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/config.h>
+#include <shelf/models/mistral5/graph.h>
 #include <shelf/runtime/speculative_budget.h>
 
 #include <hip/hip_runtime.h>
@@ -158,6 +159,32 @@ hipError_t launch_top2_f32(
     std::uint32_t rows,
     std::uint32_t local_vocab,
     std::uint32_t vocab_offset,
+    hipStream_t stream);
+
+hipError_t launch_mtp_gather_rows_bf16(
+    const bf16_t* src,
+    const std::uint32_t* row_indices,
+    bf16_t* dst,
+    std::uint32_t num_lanes,
+    std::uint32_t dim,
+    hipStream_t stream);
+
+hipError_t launch_mtp_gather_slot_prev_hidden_bf16(
+    const bf16_t* slot_prev_hidden,
+    const Mistral5BatchDescriptor* batch_desc,
+    bf16_t* dst,
+    std::uint32_t num_lanes,
+    std::uint32_t dim,
+    hipStream_t stream);
+
+hipError_t launch_mtp_scatter_slot_prev_hidden_bf16(
+    const bf16_t* src,
+    const std::uint32_t* lane_slots,
+    const std::uint32_t* lane_row_starts,
+    const std::uint32_t* lane_keep_counts,
+    bf16_t* slot_prev_hidden,
+    std::uint32_t num_lanes,
+    std::uint32_t dim,
     hipStream_t stream);
 
 }  // namespace shelf::mistral5

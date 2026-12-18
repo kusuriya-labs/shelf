@@ -265,6 +265,65 @@ __global__ void __launch_bounds__(256) mistral5_top2_f32_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) mistral5_mtp_gather_rows_bf16_kernel(
+    const bf16_t* __restrict__ src,
+    const std::uint32_t* __restrict__ row_indices,
+    bf16_t* __restrict__ dst,
+    std::uint32_t dim) {
+    const std::uint32_t lane_idx = blockIdx.y;
+    const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    const std::uint32_t src_row = row_indices[lane_idx];
+    dst[static_cast<std::size_t>(lane_idx) * dim + d] =
+        src[static_cast<std::size_t>(src_row) * dim + d];
+}
+
+__global__ void __launch_bounds__(256) mistral5_mtp_gather_slot_prev_hidden_bf16_kernel(
+    const bf16_t* __restrict__ slot_prev_hidden,
+    const Mistral5BatchDescriptor* __restrict__ batch_desc,
+    bf16_t* __restrict__ dst,
+    std::uint32_t dim) {
+    const std::uint32_t lane_idx = blockIdx.y;
+    const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    const std::uint32_t slot = batch_desc->lane_slot[lane_idx];
+    const std::uint32_t r_start = batch_desc->lane_row_start[lane_idx];
+    const std::uint32_t r_count = batch_desc->lane_row_count[lane_idx];
+    const bf16_t* s_base = slot_prev_hidden + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * dim;
+    for (std::uint32_t t = 0u; t < r_count && t < kGdpSnapshotSlots; ++t) {
+        dst[static_cast<std::size_t>(r_start + t) * dim + d] =
+            s_base[static_cast<std::size_t>(t) * dim + d];
+    }
+    if (lane_idx == 0u) {
+        const std::uint32_t n_rows = batch_desc->num_rows;
+        for (std::uint32_t r = 0u; r < n_rows; ++r) {
+            if (batch_desc->row_slot[r] == 0xffffffffu) {
+                dst[static_cast<std::size_t>(r) * dim + d] = bf16_t{0u};
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_mtp_scatter_slot_prev_hidden_bf16_kernel(
+    const bf16_t* __restrict__ src,
+    const std::uint32_t* __restrict__ lane_slots,
+    const std::uint32_t* __restrict__ lane_row_starts,
+    const std::uint32_t* __restrict__ lane_keep_counts,
+    bf16_t* __restrict__ slot_prev_hidden,
+    std::uint32_t dim) {
+    const std::uint32_t lane_idx = blockIdx.y;
+    const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= dim) return;
+    const std::uint32_t slot = lane_slots[lane_idx];
+    const std::uint32_t r_start = lane_row_starts[lane_idx];
+    const std::uint32_t keep = lane_keep_counts[lane_idx];
+    bf16_t* dst_base = slot_prev_hidden + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * dim;
+    for (std::uint32_t t = 0u; t < keep && t < kGdpSnapshotSlots; ++t) {
+        dst_base[static_cast<std::size_t>(t) * dim + d] =
+            src[static_cast<std::size_t>(r_start + t) * dim + d];
+    }
+}
+
 }  // namespace
 
 DynKPlan plan_mistral5_dyn_k(
@@ -476,6 +535,56 @@ hipError_t launch_top2_f32(
         mistral5_top2_f32_kernel,
         dim3(rows), dim3(256u), 0, stream,
         logits, out_vals, out_ids, local_vocab, vocab_offset);
+    return hipGetLastError();
+}
+
+hipError_t launch_mtp_gather_rows_bf16(
+    const bf16_t* src,
+    const std::uint32_t* row_indices,
+    bf16_t* dst,
+    std::uint32_t num_lanes,
+    std::uint32_t dim,
+    hipStream_t stream) {
+    if (num_lanes == 0u || dim == 0u) return hipSuccess;
+    const dim3 grid((dim + 255u) / 256u, num_lanes, 1u);
+    hipLaunchKernelGGL(
+        mistral5_mtp_gather_rows_bf16_kernel,
+        grid, dim3(256u), 0u, stream,
+        src, row_indices, dst, dim);
+    return hipGetLastError();
+}
+
+hipError_t launch_mtp_gather_slot_prev_hidden_bf16(
+    const bf16_t* slot_prev_hidden,
+    const Mistral5BatchDescriptor* batch_desc,
+    bf16_t* dst,
+    std::uint32_t num_lanes,
+    std::uint32_t dim,
+    hipStream_t stream) {
+    if (num_lanes == 0u || dim == 0u) return hipSuccess;
+    const dim3 grid((dim + 255u) / 256u, num_lanes, 1u);
+    hipLaunchKernelGGL(
+        mistral5_mtp_gather_slot_prev_hidden_bf16_kernel,
+        grid, dim3(256u), 0u, stream,
+        slot_prev_hidden, batch_desc, dst, dim);
+    return hipGetLastError();
+}
+
+hipError_t launch_mtp_scatter_slot_prev_hidden_bf16(
+    const bf16_t* src,
+    const std::uint32_t* lane_slots,
+    const std::uint32_t* lane_row_starts,
+    const std::uint32_t* lane_keep_counts,
+    bf16_t* slot_prev_hidden,
+    std::uint32_t num_lanes,
+    std::uint32_t dim,
+    hipStream_t stream) {
+    if (num_lanes == 0u || dim == 0u) return hipSuccess;
+    const dim3 grid((dim + 255u) / 256u, num_lanes, 1u);
+    hipLaunchKernelGGL(
+        mistral5_mtp_scatter_slot_prev_hidden_bf16_kernel,
+        grid, dim3(256u), 0u, stream,
+        src, lane_slots, lane_row_starts, lane_keep_counts, slot_prev_hidden, dim);
     return hipGetLastError();
 }
 

@@ -132,7 +132,10 @@ Mistral5GraphKey make_graph_key(
     bool gdp_snapshot,
     bool mtp_draft,
     bool mtp_top2,
-    bool save_target_hidden) noexcept {
+    bool save_target_hidden,
+    std::uint32_t num_lanes,
+    bool batched,
+    bool mtp_gather_last) noexcept {
     Mistral5GraphKey k{};
     k.rows = rows;
     k.graph_mode = (all_logits ? kGraphModeAllLogitsBit : 0u) |
@@ -141,8 +144,11 @@ Mistral5GraphKey make_graph_key(
                    (gdp_snapshot ? kGraphModeGdpSnapshotBit : 0u) |
                    (mtp_draft ? kGraphModeMtpDraftBit : 0u) |
                    (mtp_top2 ? kGraphModeMtpTop2Bit : 0u) |
-                   (save_target_hidden ? kGraphModeSaveTargetHiddenBit : 0u);
+                   (save_target_hidden ? kGraphModeSaveTargetHiddenBit : 0u) |
+                   (mtp_gather_last ? kGraphModeMtpGatherLastBit : 0u);
     k.dcp_enabled = dcp_enabled;
+    k.num_lanes = num_lanes;
+    k.batched = batched;
     return k;
 }
 
@@ -165,6 +171,7 @@ const Mistral5GraphEntry* Mistral5GraphCache::find(const Mistral5GraphKey& key) 
 }
 
 Mistral5GraphEntry& Mistral5GraphCache::insert(Mistral5GraphEntry&& entry) {
+    constexpr std::size_t kMaxGraphEntries = 96u;
     for (auto& e : entries_) {
         if (e.key == entry.key) {
             for (std::uint32_t r = 0u; r < e.tp_size && r < 4u; ++r) {
@@ -178,6 +185,23 @@ Mistral5GraphEntry& Mistral5GraphCache::insert(Mistral5GraphEntry&& entry) {
             ++captures_;
             return e;
         }
+    }
+    if (entries_.size() >= kMaxGraphEntries) {
+        std::size_t victim = 0u;
+        for (std::size_t i = 1u; i < entries_.size(); ++i) {
+            if (entries_[i].launches < entries_[victim].launches) victim = i;
+        }
+        auto& e = entries_[victim];
+        for (std::uint32_t r = 0u; r < e.tp_size && r < 4u; ++r) {
+            if (e.exec[r] != nullptr) {
+                (void)hipSetDevice(e.device_ids[r]);
+                (void)hipGraphExecDestroy(e.exec[r]);
+                e.exec[r] = nullptr;
+            }
+        }
+        e = std::move(entry);
+        ++captures_;
+        return e;
     }
     entries_.push_back(std::move(entry));
     ++captures_;

@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/config.h>
+#include <shelf/models/mistral5/slot_pool.h>
 
 #include <hip/hip_runtime_api.h>
 
@@ -25,6 +26,25 @@ inline constexpr std::uint32_t kGraphModeGdpSnapshotBit = 1u << 3u;
 inline constexpr std::uint32_t kGraphModeMtpDraftBit = 1u << 4u;
 inline constexpr std::uint32_t kGraphModeMtpTop2Bit = 1u << 5u;
 inline constexpr std::uint32_t kGraphModeSaveTargetHiddenBit = 1u << 6u;
+inline constexpr std::uint32_t kGraphModeMtpGatherLastBit = 1u << 7u;
+
+struct alignas(16) Mistral5BatchDescriptor {
+    std::uint32_t num_rows = 0u;
+    std::uint32_t num_lanes = 0u;
+    std::uint32_t max_row_pos = 0u;
+    std::uint32_t max_local_len = 0u;
+    std::uint32_t graph_mode = 0u;
+    std::uint32_t pad0 = 0u;
+    std::uint32_t pad1 = 0u;
+    std::uint32_t pad2 = 0u;
+    std::int32_t token_ids[kMistral5MaxBatchRows] = {};
+    std::uint32_t row_slot[kMistral5MaxBatchRows] = {};
+    std::uint32_t row_pos[kMistral5MaxBatchRows] = {};
+    std::uint32_t lane_slot[kMistral5MaxConcurrentRequests] = {};
+    std::uint32_t lane_row_start[kMistral5MaxConcurrentRequests] = {};
+    std::uint32_t lane_row_count[kMistral5MaxConcurrentRequests] = {};
+    std::uint32_t lane_last_row[kMistral5MaxConcurrentRequests] = {};
+};
 
 struct alignas(16) Mistral5StepDescriptor {
     std::uint32_t base_pos = 0u;
@@ -65,6 +85,8 @@ struct Mistral5GraphKey {
     std::uint32_t rows = 0u;
     std::uint32_t graph_mode = 0u;
     bool dcp_enabled = false;
+    std::uint32_t num_lanes = 1u;
+    bool batched = false;
 
     bool operator==(const Mistral5GraphKey&) const noexcept = default;
 };
@@ -78,7 +100,10 @@ Mistral5GraphKey make_graph_key(
     bool gdp_snapshot = false,
     bool mtp_draft = false,
     bool mtp_top2 = false,
-    bool save_target_hidden = false) noexcept;
+    bool save_target_hidden = false,
+    std::uint32_t num_lanes = 1u,
+    bool batched = false,
+    bool mtp_gather_last = false) noexcept;
 
 struct Mistral5GraphEntry {
     Mistral5GraphKey key{};

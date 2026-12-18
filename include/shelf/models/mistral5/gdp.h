@@ -2,6 +2,7 @@
 
 #include <shelf/core/memory/types.h>
 #include <shelf/models/mistral5/config.h>
+#include <shelf/models/mistral5/graph.h>
 
 #include <hip/hip_runtime.h>
 
@@ -98,6 +99,82 @@ hipError_t launch_gdp_mamba2_gated_rmsnorm(
     std::uint32_t num_heads,
     std::uint32_t v_head_dim,
     float eps,
+    hipStream_t stream);
+
+hipError_t launch_gdp_conv1d_silu_batched(
+    const bf16_t* input,
+    const bf16_t* weight,
+    bf16_t* conv_state,
+    std::size_t conv_slot_stride,
+    bf16_t* output,
+    const Mistral5BatchDescriptor* batch_desc,
+    std::uint32_t num_lanes,
+    std::uint32_t channels,
+    std::uint32_t kernel_size,
+    hipStream_t stream,
+    bf16_t* conv_snapshots = nullptr);
+
+hipError_t launch_gdp_decode_fused_gates_batched(
+    const bf16_t* q,
+    const bf16_t* k,
+    const bf16_t* v,
+    const bf16_t* decay_logits,
+    const bf16_t* beta_logits,
+    const float* a_log,
+    const float* dt_bias,
+    float* ssm_state,
+    std::size_t ssm_slot_stride,
+    bf16_t* output,
+    const Mistral5BatchDescriptor* batch_desc,
+    std::uint32_t num_lanes,
+    std::uint32_t num_heads,
+    std::uint32_t qk_head_dim,
+    std::uint32_t v_head_dim,
+    std::uint32_t num_householder,
+    bool has_lower_bound,
+    float lower_bound,
+    hipStream_t stream,
+    float* ssm_snapshots = nullptr);
+
+hipError_t launch_gdp_recurrence_batched(
+    const bf16_t* q,
+    const bf16_t* k,
+    const bf16_t* v,
+    const float* log_decay,
+    const float* beta,
+    float* ssm_state,
+    std::size_t ssm_slot_stride,
+    bf16_t* output,
+    const Mistral5BatchDescriptor* batch_desc,
+    std::uint32_t num_lanes,
+    std::uint32_t num_heads,
+    std::uint32_t qk_head_dim,
+    std::uint32_t v_head_dim,
+    std::uint32_t num_householder,
+    hipStream_t stream,
+    float* ssm_snapshots = nullptr);
+
+hipError_t launch_gdp_commit_snapshots_batched(
+    float* const* ssm_snapshots_layers,
+    float* const* ssm_states_layers,
+    bf16_t* const* q_conv_snapshots_layers,
+    bf16_t* const* q_conv_states_layers,
+    bf16_t* const* k_conv_snapshots_layers,
+    bf16_t* const* k_conv_states_layers,
+    bf16_t* const* v_conv_snapshots_layers,
+    bf16_t* const* v_conv_states_layers,
+    const std::uint32_t* rollback_slots,
+    const std::uint32_t* rollback_snap_indices,
+    std::uint32_t num_rollback_lanes,
+    std::uint32_t num_gdp_layers,
+    std::size_t ssm_elems,
+    std::size_t ssm_slot_stride,
+    std::size_t q_conv_elems,
+    std::size_t q_conv_slot_stride,
+    std::size_t k_conv_elems,
+    std::size_t k_conv_slot_stride,
+    std::size_t v_conv_elems,
+    std::size_t v_conv_slot_stride,
     hipStream_t stream);
 
 }

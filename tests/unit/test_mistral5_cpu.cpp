@@ -7,6 +7,7 @@
 #include <shelf/models/mistral5/graph.h>
 #include <shelf/models/mistral5/mtp.h>
 #include <shelf/models/mistral5/reference_cpu.h>
+#include <shelf/models/mistral5/slot_pool.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
@@ -2847,6 +2848,110 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    }
+
+    {
+        SlotPagePool pool;
+        ctx.check(pool.init(8u, 4096u, 64u, 2u, 256u).ok(), "CB SlotPagePool init TP=2 DCP=2");
+        ctx.check(pool.max_slots() == 8u && pool.max_local_pages_per_slot() == 32u &&
+                      pool.total_local_pages() == 256u && pool.active_slots() == 0u,
+                  "CB SlotPagePool geometry");
+
+        std::vector<std::uint32_t> slots;
+        const std::array<std::pair<std::uint32_t, std::uint32_t>, 8u> reqs{{
+            {32u, 64u}, {128u, 128u}, {256u, 64u}, {16u, 256u},
+            {512u, 128u}, {64u, 512u}, {192u, 192u}, {1024u, 256u}
+        }};
+        for (const auto& [plen, mnew] : reqs) {
+            ctx.check(pool.can_admit(plen, mnew), "CB can_admit within pool");
+            auto s = pool.acquire_slot(plen, mnew);
+            ctx.check(s.ok(), "CB acquire_slot succeeds");
+            if (s.ok()) {
+                slots.push_back(s.value());
+                ctx.check(pool.ensure_pages(s.value(), plen + mnew).ok(), "CB ensure_pages ragged");
+            }
+        }
+        ctx.check(!pool.can_admit(16u, 16u), "CB rejects 9th slot when max_slots=8 full");
+        ctx.check(pool.stats().active_slots == 8u && pool.stats().banker_safe, "CB 8 active slots banker_safe");
+
+        for (std::uint32_t rank = 0u; rank < 2u; ++rank) {
+            std::vector<std::int32_t> pt(pool.max_slots() * pool.max_local_pages_per_slot(), -1);
+            pool.fill_host_page_table(rank, pt);
+            std::vector<bool> seen(pool.total_local_pages(), false);
+            bool overlap = false;
+            for (const std::int32_t phys : pt) {
+                if (phys < 0) continue;
+                if (static_cast<std::uint32_t>(phys) >= pool.total_local_pages() || seen[phys]) {
+                    overlap = true;
+                } else {
+                    seen[phys] = true;
+                }
+            }
+            ctx.check(!overlap, "CB zero cross-slot physical page overlap on rank " + std::to_string(rank));
+        }
+
+        for (std::size_t idx : {1u, 3u, 5u, 7u, 0u, 2u}) {
+            ctx.check(pool.release_slot(slots[idx]).ok(), "CB interleaved release/cancel");
+        }
+        ctx.check(pool.active_slots() == 2u, "CB c=8 -> c=2 transition");
+        auto s_re = pool.acquire_slot(64u, 64u);
+        ctx.check(s_re.ok(), "CB re-acquire slot after partial release");
+        if (s_re.ok()) ctx.check(pool.release_slot(s_re.value()).ok(), "CB release re-acquired slot");
+        ctx.check(pool.release_slot(slots[4]).ok(), "CB release slot 4");
+        ctx.check(pool.release_slot(slots[6]).ok(), "CB release slot 6");
+        const SlotPoolStats st_end = pool.stats();
+        ctx.check(st_end.active_slots == 0u && st_end.used_pages == 0u &&
+                      st_end.free_pages == st_end.total_pages && st_end.overcommit_pages == 0u &&
+                      st_end.banker_safe,
+                  "CB zero page leak after c=1->8->2->1->0 transitions");
+
+        SlotPagePool tight;
+        ctx.check(tight.init(4u, 2048u, 64u, 2u, 20u).ok(), "CB tight Banker pool init");
+        auto t0 = tight.acquire_slot(512u, 512u);
+        auto t1 = tight.acquire_slot(512u, 512u);
+        ctx.check(t0.ok() && t1.ok(), "CB Banker admits 2 slots fitting in 20 local pages");
+        ctx.check(!tight.can_admit(512u, 512u), "CB Banker rejects 3rd slot that would overcommit");
+        ctx.check(!tight.acquire_slot(512u, 512u).ok(), "CB acquire_slot enforces Banker admission");
+        if (t0.ok()) ctx.check(tight.release_slot(t0.value()).ok(), "CB tight release 0");
+        ctx.check(tight.can_admit(512u, 512u), "CB Banker admits again after release");
+        if (t1.ok()) ctx.check(tight.release_slot(t1.value()).ok(), "CB tight release 1");
+        ctx.check(tight.stats().used_pages == 0u, "CB tight zero page leak");
+
+        const auto kb_ar2 = make_graph_key(2u, true, true, true, false, false, false, false, false, 2u, true, false);
+        const auto kb_ar8 = make_graph_key(8u, true, true, true, false, false, false, false, false, 8u, true, false);
+        const auto kb_ver8 = make_graph_key(24u, true, true, true, false, true, false, false, true, 8u, true, false);
+        const auto kb_mtp_d1 = make_graph_key(16u, true, true, true, false, false, true, false, false, 8u, true, true);
+        const auto kb_mtp_d2 = make_graph_key(8u, true, false, true, false, false, true, false, false, 8u, true, true);
+        const auto ks_ar1 = make_graph_key(1u, true, true, true, false, false, false, false, false, 1u, false, false);
+        ctx.check(!(kb_ar2 == kb_ar8) && !(kb_ar8 == kb_ver8) && !(kb_mtp_d1 == kb_mtp_d2) && !(kb_ar2 == ks_ar1),
+                  "CB batched graph keys uniquely distinguish lane counts, verify, MTP gather, and legacy single-slot");
+
+        SlotPagePool mtp_pool;
+        ctx.check(mtp_pool.init(4u, 1024u, 64u, 2u, 64u).ok(), "CB MTP slot isolation pool");
+        std::array<std::uint32_t, 4u> mslots{};
+        for (std::uint32_t i = 0u; i < 4u; ++i) {
+            auto r = mtp_pool.acquire_slot(32u + i * 16u, 64u);
+            ctx.check(r.ok(), "CB MTP slot acquire");
+            mslots[i] = r.value();
+            auto& s = mtp_pool.slot(mslots[i]);
+            s.seq_len = 32u + i * 16u;
+            s.mtp_seq_len = s.seq_len - 1u;
+            s.mtp_synced = true;
+            s.pending_mtp_tokens = {static_cast<std::int32_t>(100 + i)};
+        }
+        const std::array<std::uint32_t, 4u> acc_per_lane{0u, 1u, 2u, 3u};
+        for (std::uint32_t i = 0u; i < 4u; ++i) {
+            auto& s = mtp_pool.slot(mslots[i]);
+            const std::uint32_t base_seq = s.seq_len;
+            const std::uint32_t committed_mtp = s.mtp_seq_len + static_cast<std::uint32_t>(s.pending_mtp_tokens.size());
+            ctx.check(committed_mtp == base_seq, "CB MTP committed len equals pre-verify seq_len");
+            s.seq_len = base_seq + acc_per_lane[i] + 1u;
+            s.mtp_seq_len = committed_mtp;
+            s.pending_mtp_tokens.assign(acc_per_lane[i] + 1u, static_cast<std::int32_t>(200 + i));
+            ctx.check(s.seq_len - s.mtp_seq_len == s.pending_mtp_tokens.size(), "CB MTP per-lane rollback invariant");
+        }
+        for (const auto sid : mslots) ctx.check(mtp_pool.release_slot(sid).ok(), "CB MTP slot release");
+        ctx.check(mtp_pool.stats().used_pages == 0u && mtp_pool.stats().active_slots == 0u, "CB MTP zero leak");
     }
 
     return ctx.finish("test_mistral5_cpu");
