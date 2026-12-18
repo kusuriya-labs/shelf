@@ -3054,6 +3054,119 @@ Status Executor::rollback_mtp_seq_len(std::uint32_t committed_mtp_len) {
     return Status::make_ok();
 }
 
+bool Executor::gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) noexcept {
+    if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.0f) return false;
+    if (sampling.temperature == 0.0f) return true;
+    return sampling.top_k == 0u &&
+           std::isfinite(sampling.top_p) && sampling.top_p == 1.0f &&
+           std::isfinite(sampling.min_p) && sampling.min_p >= 0.0f && sampling.min_p <= 1.0f;
+}
+
+Status Executor::sample_rows_gpu_gumbel_coupled(
+    std::uint32_t rows,
+    std::span<const runtime::SamplingConfig> samplings,
+    std::span<const std::uint64_t> sample_indices,
+    std::span<std::int32_t> out_tokens) {
+    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
+        samplings.size() < rows || sample_indices.size() < rows || out_tokens.size() < rows) {
+        return Status::invalid_argument("mistral5: invalid GPU gumbel batch size", __FILE__, __LINE__);
+    }
+
+    // Pass 1: per-rank row max + NaN/+Inf validation (rows * 8 bytes D2H per rank).
+    std::array<std::array<float, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_max{};
+    std::array<std::array<std::int32_t, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_stat{};
+    Status st = team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        Status s = hip_check(
+            launch_row_max_validate_f32(
+                rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                rows, rr.tp.local_vocab_size, rr.stream),
+            "mistral5: row_max_validate_f32", __FILE__, __LINE__);
+        if (!s.ok()) return s;
+        s = hip_check(
+            hipMemcpyAsync(rank_max[rank].data(), rr.ws.tp_argmax_vals,
+                           rows * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+            "mistral5: D2H row max", __FILE__, __LINE__);
+        if (!s.ok()) return s;
+        s = hip_check(
+            hipMemcpyAsync(rank_stat[rank].data(), rr.ws.tp_argmax_ids,
+                           rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
+            "mistral5: D2H row status", __FILE__, __LINE__);
+        if (!s.ok()) return s;
+        return hip_check(hipStreamSynchronize(rr.stream), "mistral5: row max sync", __FILE__, __LINE__);
+    });
+    if (!st.ok()) return st;
+
+    GumbelCoupledBatchParams params{};
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        bool any_fin = false;
+        float gmax = -3.402823466e+38f;
+        for (std::uint32_t rk = 0u; rk < residency_->tp_size; ++rk) {
+            if (rank_stat[rk][r] < 0) {
+                return Status::invalid_argument("NaN or positive infinity in logits", __FILE__, __LINE__);
+            }
+            if (rank_stat[rk][r] > 0) {
+                if (!any_fin || rank_max[rk][r] > gmax) {
+                    gmax = rank_max[rk][r];
+                    any_fin = true;
+                }
+            }
+        }
+        if (!any_fin || !std::isfinite(gmax)) {
+            return Status::invalid_argument("no finite logits available for sampling", __FILE__, __LINE__);
+        }
+        params.lmax[r] = gmax;
+        params.temperature[r] = samplings[r].temperature;
+        params.min_p[r] = samplings[r].min_p;
+        params.seed[r] = samplings[r].seed;
+        params.sample_index[r] = sample_indices[r];
+    }
+
+    // Pass 2: GPU-side coupled Gumbel-Max argmax (rows * 8 bytes D2H per rank).
+    std::array<std::array<float, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_score{};
+    std::array<std::array<std::int32_t, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_id{};
+    st = team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        Status s = hip_check(
+            launch_gumbel_coupled_sample_f32(
+                rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                rows, rr.tp.local_vocab_size, rr.tp.vocab_offset, params, rr.stream),
+            "mistral5: gumbel_coupled_sample_f32", __FILE__, __LINE__);
+        if (!s.ok()) return s;
+        s = hip_check(
+            hipMemcpyAsync(rank_score[rank].data(), rr.ws.tp_argmax_vals,
+                           rows * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
+            "mistral5: D2H gumbel score", __FILE__, __LINE__);
+        if (!s.ok()) return s;
+        s = hip_check(
+            hipMemcpyAsync(rank_id[rank].data(), rr.ws.tp_argmax_ids,
+                           rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
+            "mistral5: D2H gumbel id", __FILE__, __LINE__);
+        if (!s.ok()) return s;
+        return hip_check(hipStreamSynchronize(rr.stream), "mistral5: gumbel sync", __FILE__, __LINE__);
+    });
+    if (!st.ok()) return st;
+
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        float best_s = -3.402823466e+38f;
+        std::int32_t best_id = -1;
+        for (std::uint32_t rk = 0u; rk < residency_->tp_size; ++rk) {
+            const std::int32_t cid = rank_id[rk][r];
+            if (cid < 0) continue;
+            const float cs = rank_score[rk][r];
+            if (best_id < 0 || cs > best_s || (cs == best_s && cid < best_id)) {
+                best_s = cs;
+                best_id = cid;
+            }
+        }
+        if (best_id < 0) {
+            return Status::invalid_state("mistral5: GPU gumbel sampling selected no token", __FILE__, __LINE__);
+        }
+        out_tokens[r] = best_id;
+    }
+    return Status::make_ok();
+}
+
 Result<std::int32_t> Executor::prefill_speculative(
     std::span<const std::int32_t> prompt,
     const runtime::SamplingConfig& sampling,
@@ -3125,6 +3238,13 @@ Result<std::int32_t> Executor::prefill_speculative(
             return Status::make_ok();
         });
         if (!st.ok()) return st;
+    } else if (gpu_gumbel_row_eligible(sampling)) {
+        const std::array<runtime::SamplingConfig, 1u> sc{sampling};
+        const std::array<std::uint64_t, 1u> si{sample_index};
+        std::array<std::int32_t, 1u> out_t{0};
+        Status st = sample_rows_gpu_gumbel_coupled(1u, sc, si, out_t);
+        if (!st.ok()) return st;
+        first_tok = out_t[0];
     } else {
         std::vector<float> full_logits(residency_->config.vocab_size, 0.0f);
         Status st = team_->run([&](std::uint32_t rank) -> Status {
@@ -3217,6 +3337,13 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
                 return Status::make_ok();
             });
             if (!st.ok()) return st;
+        } else if (gpu_gumbel_row_eligible(sampling)) {
+            const std::array<runtime::SamplingConfig, 1u> sc{sampling};
+            const std::array<std::uint64_t, 1u> si{base_sample_index};
+            std::array<std::int32_t, 1u> out_t{0};
+            st = sample_rows_gpu_gumbel_coupled(1u, sc, si, out_t);
+            if (!st.ok()) return st;
+            next_tok = out_t[0];
         } else {
             std::vector<float> full_logits(vocab, 0.0f);
             st = team_->run([&](std::uint32_t rank) -> Status {
@@ -3286,6 +3413,16 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
 
         if (is_greedy) {
             out_tok = gi0;
+            return Status::make_ok();
+        }
+        if (gpu_gumbel_row_eligible(sampling)) {
+            const std::array<runtime::SamplingConfig, 1u> sc{sampling};
+            const std::array<std::uint64_t, 1u> si{
+                runtime::spec_step_sample_index(base_sample_index, draft_idx)};
+            std::array<std::int32_t, 1u> out_t{0};
+            Status gst = sample_rows_gpu_gumbel_coupled(1u, sc, si, out_t);
+            if (!gst.ok()) return gst;
+            out_tok = out_t[0];
             return Status::make_ok();
         }
         std::vector<float> mtp_logits(vocab, 0.0f);
@@ -3398,6 +3535,20 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
             }
             target_toks[r] = best_id;
         }
+        while (accepted < num_drafts && drafts[accepted] == target_toks[accepted]) {
+            ++accepted;
+        }
+        bonus_or_corr = target_toks[accepted];
+    } else if (gpu_gumbel_row_eligible(sampling) && verify_rows <= kMistral5GpuGumbelMaxRows) {
+        std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
+        std::array<std::uint64_t, kMistral5GpuGumbelMaxRows> si{};
+        std::array<std::int32_t, kMistral5GpuGumbelMaxRows> target_toks{};
+        for (std::uint32_t r = 0u; r < verify_rows; ++r) {
+            sc[r] = sampling;
+            si[r] = runtime::spec_step_sample_index(base_sample_index, r);
+        }
+        st = sample_rows_gpu_gumbel_coupled(verify_rows, sc, si, target_toks);
+        if (!st.ok()) return st;
         while (accepted < num_drafts && drafts[accepted] == target_toks[accepted]) {
             ++accepted;
         }
@@ -3728,6 +3879,13 @@ Result<std::int32_t> Executor::prefill_slot(
             return Status::make_ok();
         });
         if (!st.ok()) return st;
+    } else if (do_mtp && gpu_gumbel_row_eligible(sampling)) {
+        const std::array<runtime::SamplingConfig, 1u> sc{sampling};
+        const std::array<std::uint64_t, 1u> si{sample_index};
+        std::array<std::int32_t, 1u> out_t{0};
+        st = sample_rows_gpu_gumbel_coupled(1u, sc, si, out_t);
+        if (!st.ok()) return st;
+        first_tok = out_t[0];
     } else {
         std::vector<float> full_logits(residency_->config.vocab_size, 0.0f);
         st = team_->run([&](std::uint32_t rank) -> Status {
@@ -4048,6 +4206,23 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             return Status::make_ok();
         }
 
+        bool all_gpu_eligible = (M <= kMistral5GpuGumbelMaxRows);
+        for (std::uint32_t idx = 0u; all_gpu_eligible && idx < M; ++idx) {
+            if (!gpu_gumbel_row_eligible(lanes[active_lanes[idx]].sampling)) {
+                all_gpu_eligible = false;
+            }
+        }
+        if (all_gpu_eligible) {
+            std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
+            std::array<std::uint64_t, kMistral5GpuGumbelMaxRows> si{};
+            for (std::uint32_t idx = 0u; idx < M; ++idx) {
+                const std::uint32_t l = active_lanes[idx];
+                sc[idx] = lanes[l].sampling;
+                si[idx] = runtime::spec_step_sample_index(lanes[l].sample_index, depth);
+            }
+            return sample_rows_gpu_gumbel_coupled(M, sc, si, out_toks);
+        }
+
         std::vector<float> mtp_logits(static_cast<std::size_t>(M) * vocab, 0.0f);
         Status st = team_->run([&](std::uint32_t rank) -> Status {
             RankResidency& rr = residency_->ranks[rank];
@@ -4288,6 +4463,43 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             }
             target_toks[r] = best_id;
         }
+
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            const std::uint32_t r0 = verify_desc.lane_row_start[l];
+            const std::uint32_t n_d = static_cast<std::uint32_t>(lane_drafts[l].size());
+            std::uint32_t acc = 0u;
+            while (acc < n_d && lane_drafts[l][acc] == target_toks[r0 + acc]) {
+                ++acc;
+            }
+            auto& out = outputs[l];
+            out.slot_id = lanes[l].slot_id;
+            out.planned_k = lane_k[l];
+            out.drafted = n_d;
+            out.accepted = acc;
+            out.early_stopped = lane_early_stopped[l];
+            out.emitted_tokens.reserve(acc + 1u);
+            for (std::uint32_t i = 0u; i < acc; ++i) out.emitted_tokens.push_back(lane_drafts[l][i]);
+            out.emitted_tokens.push_back(target_toks[r0 + acc]);
+        }
+    } else if (v_row <= kMistral5GpuGumbelMaxRows && [&]() {
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            if (!gpu_gumbel_row_eligible(lanes[l].sampling)) return false;
+        }
+        return true;
+    }()) {
+        std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
+        std::array<std::uint64_t, kMistral5GpuGumbelMaxRows> si{};
+        std::array<std::int32_t, kMistral5GpuGumbelMaxRows> target_toks{};
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            const std::uint32_t r0 = verify_desc.lane_row_start[l];
+            const std::uint32_t n_d = static_cast<std::uint32_t>(lane_drafts[l].size());
+            for (std::uint32_t i = 0u; i <= n_d; ++i) {
+                sc[r0 + i] = lanes[l].sampling;
+                si[r0 + i] = runtime::spec_step_sample_index(lanes[l].sample_index, i);
+            }
+        }
+        st = sample_rows_gpu_gumbel_coupled(v_row, sc, si, target_toks);
+        if (!st.ok()) return st;
 
         for (std::uint32_t l = 0u; l < B; ++l) {
             const std::uint32_t r0 = verify_desc.lane_row_start[l];

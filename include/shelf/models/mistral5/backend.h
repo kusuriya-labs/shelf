@@ -190,6 +190,12 @@ private:
         std::uint32_t total_rows,
         std::uint32_t accepted_drafts);
     Status rollback_mtp_seq_len(std::uint32_t committed_mtp_len);
+    static bool gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) noexcept;
+    Status sample_rows_gpu_gumbel_coupled(
+        std::uint32_t rows,
+        std::span<const runtime::SamplingConfig> samplings,
+        std::span<const std::uint64_t> sample_indices,
+        std::span<std::int32_t> out_tokens);
 
     std::unique_ptr<Residency> residency_;
     std::unique_ptr<TpTeam> team_;
