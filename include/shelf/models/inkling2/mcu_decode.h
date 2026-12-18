@@ -49,6 +49,16 @@ struct Inkling2McuInitDesc {
     float* logits_dev = nullptr;
 };
 
+struct Inkling2McuBurstOptions {
+    uint32_t max_steps = kInkling2McuDefaultBurst;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    uint32_t top_k = 0u;
+    uint64_t seed = 0u;
+    bool stop_on_eos = true;
+    bool stop_on_meta_decision = true;
+};
+
 class Inkling2McuDecodeRuntime {
 public:
     static Result<std::unique_ptr<Inkling2McuDecodeRuntime>> create(
@@ -59,6 +69,14 @@ public:
     Inkling2McuDecodeRuntime& operator=(const Inkling2McuDecodeRuntime&) = delete;
 
     Status run_logits(uint32_t token, uint32_t pos, float* host_logits, hipStream_t stream);
+    Result<std::vector<uint32_t>> run_burst(
+        uint32_t first_token,
+        uint32_t start_pos,
+        const Inkling2McuBurstOptions& options,
+        std::optional<uint32_t> eos_token,
+        uint32_t pos_limit,
+        uint64_t& rng_state,
+        hipStream_t stream);
     Result<std::vector<uint32_t>> run_greedy_burst(
         uint32_t first_token,
         uint32_t start_pos,
@@ -70,9 +88,17 @@ public:
         const Inkling2McuMetaPolicy& policy,
         std::span<const uint32_t> epistemic_token_ids,
         hipStream_t stream);
+    Status configure_mid_probe(
+        std::span<const float> probe_weights,
+        float probe_bias,
+        float probe_threshold,
+        uint32_t min_steps,
+        hipStream_t stream);
     Status reset_meta_guard(hipStream_t stream);
     Inkling2McuMetaState meta_snapshot() const noexcept;
+    Status meta_ring_snapshot(std::vector<Inkling2McuMetaFrame>& out, hipStream_t stream) const;
     bool meta_guard_enabled() const noexcept;
+    bool mid_probe_enabled() const noexcept;
     Status pause() noexcept;
     Status shutdown() noexcept;
     bool valid() const noexcept;

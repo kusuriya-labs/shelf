@@ -25,33 +25,37 @@ namespace {
 
 namespace mcu = ::shelf::runtime::gpu_mcu;
 
-constexpr uint32_t kInklingPlanNodes = 14u;
+constexpr uint32_t kInklingPlanNodes = 24u;
 constexpr uint32_t kInklingVariants = 4u;
-constexpr uint32_t kInklingPtrSlots = 5u;
-constexpr uint32_t kInklingKernargSlots = 16u;
+constexpr uint32_t kInklingPtrSlots = 9u;
+constexpr uint32_t kInklingKernargSlots = 24u;
 constexpr std::size_t kInklingSlotStride = 512u;
 constexpr uint32_t kInklingLogitsStartPc = 0u;
 constexpr uint32_t kInklingBurstStartPc = 3u;
 constexpr uint32_t kInklingLogitsMetaStartPc = 9u;
-constexpr uint32_t kInklingEndPc = 13u;
+constexpr uint32_t kInklingMidBurstStartPc = 13u;
+constexpr uint32_t kInklingEndPc = 23u;
 
 struct alignas(64) Inkling2McuHostShared {
     uint32_t output_ring[kInkling2McuMaxBurst];
     uint32_t steps_done;
     uint32_t error_word;
-    uint32_t pad[2];
+    uint64_t rng_state;
     Inkling2McuMetaState meta;
 };
 
 struct alignas(64) Inkling2McuDevicePayload {
     Inkling2McuDecodeArgs decode_args{};
+    Inkling2McuDecodeArgs decode_front_args{};
+    Inkling2McuDecodeArgs decode_tail_args{};
     Inkling2McuLmHeadArgs lm_args{};
     Inkling2McuLoopStepArgs loop_args{};
     mcu::McuMetaGuardArgs meta_args{};
+    mcu::McuMetaGuardArgs meta_mid_args{};
     Inkling2McuMetaPolicy meta_policy{};
     uint32_t control_dev[2]{};
     uint32_t loop_continue_flag = 0u;
-    uint32_t pad = 0u;
+    uint32_t mid_continue_flag = 1u;
 };
 
 constexpr std::size_t align_up_256(std::size_t v) noexcept {
@@ -173,14 +177,19 @@ struct Inkling2McuDecodeRuntime::Impl {
     uint32_t unpadded_vocab = 0u;
     uint32_t lm_grid = kInkling2McuLmHeadBlocks;
     bool meta_enabled = false;
+    bool mid_probe_enabled = false;
     float* dev_block_z = nullptr;
     float* dev_block_s = nullptr;
     float* dev_meta_h3_cur = nullptr;
+    float* dev_meta_v22_cur = nullptr;
+    float* dev_meta_v40_cur = nullptr;
+    float* dev_mid_probe_w = nullptr;
     float* dev_meta_h3_ring = nullptr;
     float* dev_meta_h3_sum = nullptr;
     uint32_t* dev_meta_tok_hist = nullptr;
     uint32_t* dev_meta_ep_bitmap = nullptr;
     Inkling2McuMetaState* dev_meta_state = nullptr;
+    Inkling2McuMetaFrame* dev_meta_ring = nullptr;
 
     Status init(const Inkling2McuInitDesc& desc, hipStream_t stream) {
         if (initialized) return Status::make_ok();
@@ -291,22 +300,28 @@ struct Inkling2McuDecodeRuntime::Impl {
         const std::size_t off_bz = reserve(kInkling2McuLmHeadBlocks * sizeof(float));
         const std::size_t off_bs = reserve(kInkling2McuLmHeadBlocks * sizeof(float));
         const std::size_t off_mh3 = reserve(kInkling2McuHidden * sizeof(float));
+        const std::size_t off_mv22 = reserve(kInkling2McuHidden * sizeof(float));
+        const std::size_t off_mv40 = reserve(kInkling2McuHidden * sizeof(float));
+        const std::size_t off_mpw = reserve(kInkling2McuHidden * sizeof(float));
         const std::size_t off_mh3r = reserve(kInkling2McuMetaH3Win * kInkling2McuHidden * sizeof(float));
         const std::size_t off_mh3s = reserve(kInkling2McuHidden * sizeof(float));
         const std::size_t off_mhist = reserve(kInkling2McuMetaRepHist * sizeof(uint32_t));
         const std::size_t off_mep = reserve(kInkling2McuMetaBitmapWords * sizeof(uint32_t));
         const std::size_t off_mst = reserve(sizeof(Inkling2McuMetaState));
+        const std::size_t off_mring = reserve(kInkling2McuMetaRingCap * sizeof(Inkling2McuMetaFrame));
         const std::size_t scratch_bytes = cur;
 
         hipError_t err = hipSuccess;
+        const std::size_t lm_cand_cap =
+            static_cast<std::size_t>(kInkling2McuLmHeadBlocks) * kInkling2McuLmTopKPerBlock;
         if ((err = hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(Inkling2McuDevicePayload))) != hipSuccess ||
             (err = hipMalloc(reinterpret_cast<void**>(&dev_ctrl), sizeof(Inkling2McuCtrl))) != hipSuccess ||
             (err = hipMalloc(reinterpret_cast<void**>(&dev_layers), kInkling2McuLayers * sizeof(Inkling2McuLayerDesc))) != hipSuccess ||
             (err = hipMalloc(reinterpret_cast<void**>(&dev_visits), kInkling2McuVisits * sizeof(Inkling2McuVisitDesc))) != hipSuccess ||
             (err = hipMalloc(reinterpret_cast<void**>(&dev_states), kInkling2McuVisits * sizeof(Inkling2McuStateDesc))) != hipSuccess ||
             (err = hipMalloc(reinterpret_cast<void**>(&dev_scratch), scratch_bytes)) != hipSuccess ||
-            (err = hipMalloc(reinterpret_cast<void**>(&dev_block_max_val), kInkling2McuLmHeadBlocks * sizeof(float))) != hipSuccess ||
-            (err = hipMalloc(reinterpret_cast<void**>(&dev_block_max_id), kInkling2McuLmHeadBlocks * sizeof(int32_t))) != hipSuccess ||
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_block_max_val), lm_cand_cap * sizeof(float))) != hipSuccess ||
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_block_max_id), lm_cand_cap * sizeof(int32_t))) != hipSuccess ||
             (err = hipHostMalloc(reinterpret_cast<void**>(&host_shared), sizeof(Inkling2McuHostShared),
                                  hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
             (err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_shared), host_shared, 0u)) != hipSuccess) {
@@ -386,20 +401,40 @@ struct Inkling2McuDecodeRuntime::Impl {
         da.extent = desc.extent;
         da.normalize_values = desc.normalize_values ? 1u : 0u;
         da.unpadded_vocab = desc.unpadded_vocab;
+        da.step_begin = 0u;
+        da.step_end = kInkling2McuTotalBackboneSteps;
         da.meta_h3_cur = nullptr;
+        da.meta_v22_cur = nullptr;
+        da.meta_v40_cur = nullptr;
 
         dev_block_z = static_cast<float*>(ptr_at(off_bz));
         dev_block_s = static_cast<float*>(ptr_at(off_bs));
         dev_meta_h3_cur = static_cast<float*>(ptr_at(off_mh3));
+        dev_meta_v22_cur = static_cast<float*>(ptr_at(off_mv22));
+        dev_meta_v40_cur = static_cast<float*>(ptr_at(off_mv40));
+        dev_mid_probe_w = static_cast<float*>(ptr_at(off_mpw));
         dev_meta_h3_ring = static_cast<float*>(ptr_at(off_mh3r));
         dev_meta_h3_sum = static_cast<float*>(ptr_at(off_mh3s));
         dev_meta_tok_hist = static_cast<uint32_t*>(ptr_at(off_mhist));
         dev_meta_ep_bitmap = static_cast<uint32_t*>(ptr_at(off_mep));
         dev_meta_state = static_cast<Inkling2McuMetaState*>(ptr_at(off_mst));
+        dev_meta_ring = static_cast<Inkling2McuMetaFrame*>(ptr_at(off_mring));
+
+        host_payload.decode_front_args = da;
+        host_payload.decode_front_args.step_begin = 0u;
+        host_payload.decode_front_args.step_end = kInkling2McuMidSplitStep;
+        host_payload.decode_front_args.meta_v22_cur = dev_meta_v22_cur;
+        host_payload.decode_front_args.meta_v40_cur = dev_meta_v40_cur;
+
+        host_payload.decode_tail_args = da;
+        host_payload.decode_tail_args.step_begin = kInkling2McuMidSplitStep;
+        host_payload.decode_tail_args.step_end = kInkling2McuTotalBackboneSteps;
 
         if (hipMemsetAsync(dev_meta_h3_sum, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess ||
+            hipMemsetAsync(dev_mid_probe_w, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess ||
             hipMemsetAsync(dev_meta_ep_bitmap, 0, kInkling2McuMetaBitmapWords * sizeof(uint32_t), cs) != hipSuccess ||
-            hipMemsetAsync(dev_meta_state, 0, sizeof(Inkling2McuMetaState), cs) != hipSuccess) {
+            hipMemsetAsync(dev_meta_state, 0, sizeof(Inkling2McuMetaState), cs) != hipSuccess ||
+            hipMemsetAsync(dev_meta_ring, 0, kInkling2McuMetaRingCap * sizeof(Inkling2McuMetaFrame), cs) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMemsetAsync(inkling2 mcu meta)", "clear failed",
                                      __FILE__, __LINE__);
@@ -429,15 +464,21 @@ struct Inkling2McuDecodeRuntime::Impl {
         lo.steps_done = &dev_shared->steps_done;
         lo.loop_continue_flag = &dev_payload->loop_continue_flag;
         lo.error_word = &dev_shared->error_word;
+        lo.rng_state = &dev_shared->rng_state;
         lo.num_blocks = lm_grid;
         lo.max_steps = 1u;
         lo.eos_token = 0u;
         lo.has_eos = 0u;
         lo.pos_limit = 0u;
         lo.unpadded_vocab = desc.unpadded_vocab;
+        lo.temperature = 0.0f;
+        lo.top_p = 1.0f;
+        lo.top_k = 0u;
+        lo.pad = 0u;
 
         auto& mg = host_payload.meta_args;
         mg.block_max_val = dev_block_max_val;
+        mg.block_second_val = dev_block_max_val + lm_grid;
         mg.block_z = dev_block_z;
         mg.block_s = dev_block_s;
         mg.h3_cur = dev_meta_h3_cur;
@@ -448,13 +489,23 @@ struct Inkling2McuDecodeRuntime::Impl {
         mg.policy = &dev_payload->meta_policy;
         mg.state = dev_meta_state;
         mg.host_mirror = &dev_shared->meta;
+        mg.meta_ring = dev_meta_ring;
         mg.obs_token_ptr = dev_payload->control_dev;
         mg.burst_steps_done = &dev_shared->steps_done;
         mg.burst_output_ring = dev_shared->output_ring;
         mg.loop_continue_flag = &dev_payload->loop_continue_flag;
+        mg.mid_v_prev = dev_meta_v22_cur;
+        mg.mid_v_cur = dev_meta_v40_cur;
+        mg.mid_probe_w = dev_mid_probe_w;
+        mg.mid_continue_flag = &dev_payload->mid_continue_flag;
         mg.hidden_dim = kInkling2McuHidden;
         mg.num_blocks = lm_grid;
         mg.obs_mode = 0u;
+        mg.ring_cap = kInkling2McuMetaRingCap;
+        mg.first_token = 0u;
+
+        host_payload.meta_mid_args = mg;
+        host_payload.meta_mid_args.obs_mode = 2u;
 
         std::array<mcu::McuPtrArg, kInklingPtrSlots> h_ptrs{};
         h_ptrs[0].ptr = reinterpret_cast<uint64_t>(&dev_payload->decode_args);
@@ -462,6 +513,10 @@ struct Inkling2McuDecodeRuntime::Impl {
         h_ptrs[2].ptr = reinterpret_cast<uint64_t>(&dev_payload->loop_args);
         h_ptrs[3].ptr = reinterpret_cast<uint64_t>(&dev_payload->loop_continue_flag);
         h_ptrs[4].ptr = reinterpret_cast<uint64_t>(&dev_payload->meta_args);
+        h_ptrs[5].ptr = reinterpret_cast<uint64_t>(&dev_payload->decode_front_args);
+        h_ptrs[6].ptr = reinterpret_cast<uint64_t>(&dev_payload->meta_mid_args);
+        h_ptrs[7].ptr = reinterpret_cast<uint64_t>(&dev_payload->mid_continue_flag);
+        h_ptrs[8].ptr = reinterpret_cast<uint64_t>(&dev_payload->decode_tail_args);
 
         std::array<mcu::McuPlanNode, kInklingPlanNodes> h_plan{};
         std::array<mcu::McuKernargSourceDesc, kInklingPlanNodes> h_srcs{};
@@ -508,7 +563,18 @@ struct Inkling2McuDecodeRuntime::Impl {
         def(11u, 0u, mcu::kMcuNodeWaitChain, -1, 1u, 12u);
         def(12u, 0u, mcu::kMcuNodeInWgpMetaGuard, 4, 1u, kInklingEndPc);
 
-        for (uint32_t pc = 13u; pc < kInklingPlanNodes; ++pc) {
+        def(13u, 0u, kHwBarSig, 5, active_grid, 14u);
+        def(14u, 0u, mcu::kMcuNodeWaitChain, -1, 1u, 15u);
+        def(15u, 0u, mcu::kMcuNodeInWgpMetaGuard, 6, 1u, 16u);
+        def(16u, 17u, mcu::kMcuNodeMtpLoopBranch, 7, 1u, kInklingEndPc);
+        def(17u, 0u, kHwBar, 8, active_grid, 18u);
+        def(18u, 2u, kHwBar, 1, lm_grid, 19u);
+        def(19u, 3u, kHwBarSig, 2, 1u, 20u);
+        def(20u, 0u, mcu::kMcuNodeWaitChain, -1, 1u, 21u);
+        def(21u, 0u, mcu::kMcuNodeInWgpMetaGuard, 4, 1u, 22u);
+        def(22u, static_cast<uint16_t>(kInklingMidBurstStartPc), mcu::kMcuNodeMtpLoopBranch, 3, 1u, kInklingEndPc);
+
+        for (uint32_t pc = kInklingEndPc; pc < kInklingPlanNodes; ++pc) {
             h_plan[pc].flags = mcu::kMcuNodeEnd;
             h_bind[pc].enabled = 1u;
         }
@@ -716,17 +782,18 @@ Status Inkling2McuDecodeRuntime::run_logits(
     return Status::make_ok();
 }
 
-Result<std::vector<uint32_t>> Inkling2McuDecodeRuntime::run_greedy_burst(
+Result<std::vector<uint32_t>> Inkling2McuDecodeRuntime::run_burst(
     uint32_t first_token,
     uint32_t start_pos,
-    uint32_t max_steps,
+    const Inkling2McuBurstOptions& options,
     std::optional<uint32_t> eos_token,
     uint32_t pos_limit,
+    uint64_t& rng_state,
     hipStream_t stream) {
     if (!impl_ || !impl_->initialized) {
         return Status::invalid_state("inkling2 MCU runtime inactive", __FILE__, __LINE__);
     }
-    if (max_steps == 0u) return std::vector<uint32_t>{};
+    if (options.max_steps == 0u) return std::vector<uint32_t>{};
     if (first_token >= impl_->unpadded_vocab) {
         return Status::invalid_argument("inkling2 MCU token outside unpadded vocabulary",
                                         __FILE__, __LINE__);
@@ -738,26 +805,42 @@ Result<std::vector<uint32_t>> Inkling2McuDecodeRuntime::run_greedy_burst(
     auto scope = gpu::ScopedDevice::create(impl_->device);
     if (!scope.ok()) return scope.status();
     const uint32_t capped = std::min<uint32_t>(
-        max_steps, std::min<uint32_t>(kInkling2McuMaxBurst, pos_limit - start_pos));
+        options.max_steps, std::min<uint32_t>(kInkling2McuMaxBurst, pos_limit - start_pos));
     impl_->host_shared->steps_done = 0u;
     impl_->host_shared->error_word = 0u;
+    impl_->host_shared->rng_state = rng_state;
     impl_->host_payload.control_dev[0] = first_token;
     impl_->host_payload.control_dev[1] = start_pos;
     impl_->host_payload.loop_continue_flag = 0u;
+    impl_->host_payload.mid_continue_flag = 1u;
     impl_->host_payload.loop_args.max_steps = capped;
     impl_->host_payload.loop_args.eos_token = eos_token.value_or(0u);
     impl_->host_payload.loop_args.has_eos = eos_token.has_value() ? 1u : 0u;
     impl_->host_payload.loop_args.pos_limit = pos_limit;
+    impl_->host_payload.loop_args.temperature = options.temperature;
+    impl_->host_payload.loop_args.top_p = options.top_p;
+    impl_->host_payload.loop_args.top_k = options.top_k;
     impl_->host_payload.meta_args.obs_mode = 1u;
+    impl_->host_payload.meta_args.first_token = first_token;
+    impl_->host_payload.meta_mid_args.first_token = first_token;
+    impl_->host_payload.meta_policy.stop_on_decision = options.stop_on_meta_decision ? 1u : 0u;
 
-    const Status st = impl_->launch_epoch(kInklingBurstStartPc, stream, 20000u);
+    const uint32_t start_pc =
+        (impl_->meta_enabled && impl_->mid_probe_enabled) ? kInklingMidBurstStartPc : kInklingBurstStartPc;
+    const uint32_t timeout_ms = std::max<uint32_t>(20000u, capped * 250u);
+    const Status st = impl_->launch_epoch(start_pc, stream, timeout_ms);
     if (!st.ok()) return st;
 
     const uint32_t err = std::atomic_ref<uint32_t>(impl_->host_shared->error_word)
                              .load(std::memory_order_acquire);
     const uint32_t done = std::atomic_ref<uint32_t>(impl_->host_shared->steps_done)
                               .load(std::memory_order_acquire);
-    if (err != 0u || done == 0u || done > capped) {
+    rng_state = impl_->host_shared->rng_state;
+    const bool mid_aborted =
+        impl_->meta_enabled &&
+        impl_->mid_probe_enabled &&
+        (meta_snapshot().decision == kInkling2McuMetaDecisionMidProbeAbort);
+    if (err != 0u || done > capped || (done == 0u && !mid_aborted)) {
         return Status::invalid_state("inkling2 MCU burst produced invalid token or error",
                                      __FILE__, __LINE__);
     }
@@ -766,6 +849,24 @@ Result<std::vector<uint32_t>> Inkling2McuDecodeRuntime::run_greedy_burst(
         out[i] = impl_->host_shared->output_ring[i];
     }
     return out;
+}
+
+Result<std::vector<uint32_t>> Inkling2McuDecodeRuntime::run_greedy_burst(
+    uint32_t first_token,
+    uint32_t start_pos,
+    uint32_t max_steps,
+    std::optional<uint32_t> eos_token,
+    uint32_t pos_limit,
+    hipStream_t stream) {
+    Inkling2McuBurstOptions opts{};
+    opts.max_steps = max_steps;
+    opts.temperature = 0.0f;
+    opts.top_p = 1.0f;
+    opts.top_k = 0u;
+    opts.stop_on_eos = eos_token.has_value();
+    opts.stop_on_meta_decision = true;
+    uint64_t dummy_rng = 0u;
+    return run_burst(first_token, start_pos, opts, eos_token, pos_limit, dummy_rng, stream);
 }
 
 Status Inkling2McuDecodeRuntime::configure_meta_guard(
@@ -796,11 +897,66 @@ Status Inkling2McuDecodeRuntime::configure_meta_guard(
                                  __FILE__, __LINE__);
     }
     impl_->meta_enabled = (policy.enabled != 0u);
+    const uint32_t prev_mid_en = impl_->host_payload.meta_policy.mid_enabled;
+    const uint32_t prev_mid_min = impl_->host_payload.meta_policy.mid_min_t;
+    const float prev_mid_th = impl_->host_payload.meta_policy.mid_probe_th;
+    const float prev_mid_bias = impl_->host_payload.meta_policy.mid_probe_bias;
     impl_->host_payload.meta_policy = policy;
+    if (impl_->mid_probe_enabled && policy.mid_enabled == 0u) {
+        impl_->host_payload.meta_policy.mid_enabled = prev_mid_en;
+        impl_->host_payload.meta_policy.mid_min_t = prev_mid_min;
+        impl_->host_payload.meta_policy.mid_probe_th = prev_mid_th;
+        impl_->host_payload.meta_policy.mid_probe_bias = prev_mid_bias;
+    }
+    if (impl_->meta_enabled && impl_->host_payload.meta_policy.stop_on_decision == 0u) {
+        impl_->host_payload.meta_policy.stop_on_decision = 1u;
+    }
     impl_->host_payload.decode_args.meta_h3_cur = impl_->meta_enabled ? impl_->dev_meta_h3_cur : nullptr;
+    impl_->host_payload.decode_tail_args.meta_h3_cur = impl_->meta_enabled ? impl_->dev_meta_h3_cur : nullptr;
     impl_->host_payload.lm_args.block_z = impl_->meta_enabled ? impl_->dev_block_z : nullptr;
     impl_->host_payload.lm_args.block_s = impl_->meta_enabled ? impl_->dev_block_s : nullptr;
     return reset_meta_guard(cs);
+}
+
+Status Inkling2McuDecodeRuntime::configure_mid_probe(
+    std::span<const float> probe_weights,
+    float probe_bias,
+    float probe_threshold,
+    uint32_t min_steps,
+    hipStream_t stream) {
+    if (!impl_ || !impl_->initialized) {
+        return Status::invalid_state("inkling2 MCU runtime inactive", __FILE__, __LINE__);
+    }
+    auto scope = gpu::ScopedDevice::create(impl_->device);
+    if (!scope.ok()) return scope.status();
+    if (const Status wst = impl_->session.wait_stream(stream, 10000u); !wst.ok()) {
+        return wst;
+    }
+    if (probe_weights.empty()) {
+        impl_->mid_probe_enabled = false;
+        impl_->host_payload.meta_policy.mid_enabled = 0u;
+        impl_->host_payload.meta_policy.mid_min_t = 0u;
+        impl_->host_payload.meta_policy.mid_probe_th = 0.0f;
+        impl_->host_payload.meta_policy.mid_probe_bias = 0.0f;
+        return Status::make_ok();
+    }
+    if (probe_weights.size() != kInkling2McuHidden) {
+        return Status::invalid_argument("inkling2 MCU mid-probe weights size mismatch",
+                                        __FILE__, __LINE__);
+    }
+    hipStream_t cs = impl_->session.copy_stream();
+    if (hipMemcpyAsync(impl_->dev_mid_probe_w, probe_weights.data(),
+                       probe_weights.size() * sizeof(float),
+                       hipMemcpyHostToDevice, cs) != hipSuccess) {
+        return Status::hip_error("hipMemcpyAsync(inkling2 mid probe)", "upload failed",
+                                 __FILE__, __LINE__);
+    }
+    impl_->mid_probe_enabled = true;
+    impl_->host_payload.meta_policy.mid_enabled = 1u;
+    impl_->host_payload.meta_policy.mid_min_t = min_steps;
+    impl_->host_payload.meta_policy.mid_probe_th = probe_threshold;
+    impl_->host_payload.meta_policy.mid_probe_bias = probe_bias;
+    return impl_->session.wait_stream(cs, 10000u);
 }
 
 Status Inkling2McuDecodeRuntime::reset_meta_guard(hipStream_t stream) {
@@ -816,7 +972,8 @@ Status Inkling2McuDecodeRuntime::reset_meta_guard(hipStream_t stream) {
     }
     hipStream_t cs = impl_->session.copy_stream();
     if (hipMemsetAsync(impl_->dev_meta_h3_sum, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess ||
-        hipMemsetAsync(impl_->dev_meta_state, 0, sizeof(Inkling2McuMetaState), cs) != hipSuccess) {
+        hipMemsetAsync(impl_->dev_meta_state, 0, sizeof(Inkling2McuMetaState), cs) != hipSuccess ||
+        hipMemsetAsync(impl_->dev_meta_ring, 0, kInkling2McuMetaRingCap * sizeof(Inkling2McuMetaFrame), cs) != hipSuccess) {
         return Status::hip_error("hipMemsetAsync(inkling2 meta reset)", "clear failed",
                                  __FILE__, __LINE__);
     }
@@ -830,8 +987,48 @@ Inkling2McuMetaState Inkling2McuDecodeRuntime::meta_snapshot() const noexcept {
     return impl_->host_shared->meta;
 }
 
+Status Inkling2McuDecodeRuntime::meta_ring_snapshot(
+    std::vector<Inkling2McuMetaFrame>& out, hipStream_t stream) const {
+    out.clear();
+    if (!impl_ || !impl_->initialized) {
+        return Status::invalid_state("inkling2 MCU runtime inactive", __FILE__, __LINE__);
+    }
+    const Inkling2McuMetaState st = meta_snapshot();
+    const uint32_t wpos = st.ring_write_pos;
+    const uint32_t count = std::min<uint32_t>(wpos, kInkling2McuMetaRingCap);
+    if (count == 0u) return Status::make_ok();
+    auto scope = gpu::ScopedDevice::create(impl_->device);
+    if (!scope.ok()) return scope.status();
+    if (stream != impl_->session.copy_stream()) {
+        if (const Status wst = impl_->session.wait_stream(stream, 10000u); !wst.ok()) {
+            return wst;
+        }
+    }
+    std::vector<Inkling2McuMetaFrame> raw(kInkling2McuMetaRingCap);
+    hipStream_t cs = impl_->session.copy_stream();
+    if (hipMemcpyAsync(raw.data(), impl_->dev_meta_ring,
+                       raw.size() * sizeof(Inkling2McuMetaFrame),
+                       hipMemcpyDeviceToHost, cs) != hipSuccess) {
+        return Status::hip_error("hipMemcpyAsync(inkling2 meta ring)", "download failed",
+                                 __FILE__, __LINE__);
+    }
+    if (const Status wst = impl_->session.wait_stream(cs, 10000u); !wst.ok()) {
+        return wst;
+    }
+    out.resize(count);
+    const uint32_t start = (wpos >= kInkling2McuMetaRingCap) ? (wpos & (kInkling2McuMetaRingCap - 1u)) : 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        out[i] = raw[(start + i) & (kInkling2McuMetaRingCap - 1u)];
+    }
+    return Status::make_ok();
+}
+
 bool Inkling2McuDecodeRuntime::meta_guard_enabled() const noexcept {
     return impl_ && impl_->initialized && impl_->meta_enabled;
+}
+
+bool Inkling2McuDecodeRuntime::mid_probe_enabled() const noexcept {
+    return impl_ && impl_->initialized && impl_->mid_probe_enabled;
 }
 
 Status Inkling2McuDecodeRuntime::pause() noexcept {
