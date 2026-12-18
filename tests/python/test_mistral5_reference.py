@@ -142,14 +142,7 @@ def test_mistral5_server_protocol_defaults(tmp_path: Path):
 
     cfg = shelf_server._load_model_config(model_dir)
     assert cfg.get("model_type") == "mistral5"
-    kv_dtype, is_auto = shelf_server.resolve_default_kv_cache_dtype(cfg, "auto")
-    assert is_auto is True and kv_dtype == "bf16"
 
-    cfg_fp8 = dict(cfg, dsa=dict(cfg["dsa"], fp8_kv_cache=True))
-    kv_dtype_fp8, is_auto_fp8 = shelf_server.resolve_default_kv_cache_dtype(cfg_fp8, "auto")
-    assert is_auto_fp8 is True and kv_dtype_fp8 == "fp8"
-
-    # EXL3-INT8 checkpoint layout: config.json (with mistral5_params) without params.json
     exl3_dir = tmp_path / "mini_m5_exl3_cfg"
     exl3_dir.mkdir()
     exl3_cfg = {
@@ -168,9 +161,14 @@ def test_mistral5_server_protocol_defaults(tmp_path: Path):
         model_dir=str(exl3_dir), compute="shelf-compute", device="0", max_seq_len="auto",
         kv_cache_dtype="auto", arena_gib=None, mtp=False,
     ))
-    assert argv[argv.index("--mtp-drafts") + 1] == "0"
-    kv_exl3, is_auto_exl3 = shelf_server.resolve_default_kv_cache_dtype(loaded_exl3, "auto")
-    assert is_auto_exl3 is True and kv_exl3 == "bf16"
+    assert argv[argv.index("--kv-cache-dtype") + 1] == "auto"
+    assert argv[argv.index("--max-seq-len") + 1] == "auto"
+    assert "--no-mtp" in argv
+    argv_auto = shelf_server.build_compute_argv(SimpleNamespace(
+        model_dir=str(exl3_dir), compute="shelf-compute", device="0", max_seq_len="auto",
+        kv_cache_dtype="auto", arena_gib=None, mtp=None,
+    ))
+    assert "--mtp" not in argv_auto and "--no-mtp" not in argv_auto and "--mtp-drafts" not in argv_auto
 
     req = openai_protocol.parse_chat_request(
         {"model": "mistral5", "messages": [{"role": "user", "content": "hi"}]},

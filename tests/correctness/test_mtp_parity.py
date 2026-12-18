@@ -34,6 +34,7 @@ def run(compute: Path, model_dir: str, ids_path: Path, device: str, extra: list[
         "--input-ids-file", str(ids_path),
         "--max-new-tokens", str(MAX_NEW_TOKENS),
         "--max-seq-len", "4096",
+        "--kv-cache-dtype", os.environ.get("SHELF_KV_CACHE_DTYPE", "bf16"),
         "--device", device,
         "--prefix-cache", "0",
         "--no-ngram",
@@ -107,7 +108,7 @@ def main() -> int:
         ids_path = Path(tmp) / "ids.txt"
         ids_path.write_text("\n".join(str(v) for v in input_ids))
 
-        target, code = run(compute, model_dir, ids_path, device, tp_args)
+        target, code = run(compute, model_dir, ids_path, device, ["--no-mtp", *tp_args])
         if target is None:
             return code
         mtp, code = run(

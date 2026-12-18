@@ -88,6 +88,7 @@ def main() -> int:
             "--tensor-parallel", str(tp),
             "--device", devices,
             "--kv-cache-dtype", "bf16",
+            "--no-mtp",
             "--prefix-cache", "0",
             "--max-concurrent-requests", "1",
             "--working-set-reserve-gib", "1",

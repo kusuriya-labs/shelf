@@ -6,6 +6,7 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/io/token_ids.h>
+#include <shelf/models/model_policy.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/scheduling_types.h>
@@ -56,8 +57,8 @@ struct ComputeOptions {
     std::string model_dir;
     std::string input_ids_file;
     unsigned long max_new_tokens = 32;
-    unsigned long max_seq_len = 512;
-    bool max_seq_len_auto = false;
+    unsigned long max_seq_len = 0;
+    bool max_seq_len_auto = true;
     double arena_gib = 16.0;
     bool arena_gib_auto = true;
     unsigned long page_tokens = 16;
@@ -77,7 +78,8 @@ struct ComputeOptions {
     bool pipeline_parallel_explicit = false;
     bool parallel_auto = false;
     bool resolve_parallel_only = false;
-    std::string kv_cache_dtype = "bf16";
+    std::string kv_cache_dtype = "auto";
+    bool kv_cache_dtype_auto = true;
     unsigned long kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     unsigned long kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
@@ -103,11 +105,13 @@ struct ComputeOptions {
     unsigned long dflash2_tree_budget = 0;
     bool dflash2_tree_budget_auto = false;
     bool dflash2_tree_budget_explicit = false;
+    shelf::models::MtpMode mtp_mode = shelf::models::MtpMode::Auto;
     bool mtp = false;
+    bool mtp_auto = false;
     std::string mtp_dir;
     unsigned long mtp_drafts = 0;
-    // Measured default: the acceptance rate is unchanged at 4K/8K/32K while the MTP
-    // prefill and KV reserve drop sharply. --mtp-window 0 restores the full context.
+    bool mtp_drafts_explicit = false;
+    bool mtp_drafts_zero = false;
     unsigned long mtp_window = 4096;
     unsigned long mtp_sink = 64;
     int mtp_stats = 1;
@@ -171,6 +175,18 @@ int parse_compute_options(int argc, char** argv, ComputeOptions& opt);
 int resolve_compute_parallel_options(ComputeOptions& opt);
 
 int validate_compute_options(const ComputeOptions& opt);
+
+int resolve_compute_defaults(ComputeOptions& opt,
+                             const shelf::models::ResolvedModelOptions& resolved,
+                             std::string* error_out = nullptr);
+
+int resolve_compute_default_options(ComputeOptions& opt,
+                                    shelf::models::ModelRuntimeRequest& requested_out,
+                                    shelf::models::ResolvedModelOptions& resolved_out,
+                                    std::string* error_out = nullptr);
+
+std::string format_kv_cache_dtype(shelf::kernel::KVCacheDType dtype,
+                                  const shelf::kernel::RotG4KVCacheFormat& format);
 
 bool resolve_post_thinking_options(const ComputeOptions& opt,
                                    uint32_t vocab_size,

@@ -851,6 +851,8 @@ def run_compute_once(
     ]
     if enable_mtp:
         cmd.append("--mtp")
+    else:
+        cmd.append("--no-mtp")
     if dump_logits_path is not None:
         cmd.extend(["--dump-logits", str(dump_logits_path)])
     cmd.extend(extra_args)

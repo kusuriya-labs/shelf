@@ -241,7 +241,7 @@ class ComputeHarness:
                  max_num_batched_tokens: int | None = None,
                  prefill_chunk: int | None = None,
                  rope_factor: str | None = None,
-                 mtp: bool = False,
+                 mtp: bool | None = False,
                  mtp_drafts: int = 4,
                  mtp_window: int | None = None,
                  mtp_sink: int | None = None,
@@ -352,11 +352,13 @@ class ComputeHarness:
             argv += ["--ngram", "--ngram-min-match", str(self.ngram_min_match)]
         if self.adaptive_dflash:
             argv += ["--dflash2-adaptive", "--dflash2-max-sessions", str(self.max_concurrent_requests)]
-        if self.mtp:
+        if self.mtp is True:
             argv += ["--mtp", "--mtp-drafts", str(self.mtp_drafts)]
             if self.mtp_window:
                 argv += ["--mtp-window", str(self.mtp_window),
                          "--mtp-sink", str(self.mtp_sink)]
+        elif self.mtp is False:
+            argv.append("--no-mtp")
         env = dict(os.environ)
         if self.batch_trace:
             env["SHELF_BATCH_TRACE"] = "1"
@@ -672,6 +674,8 @@ def cli_generated_ids(messages: list[dict], max_new_tokens: int,
         "--input-ids-file", "/dev/stdin",
         "--max-new-tokens", str(max_new_tokens),
         "--max-seq-len", "512",
+        "--kv-cache-dtype", "bf16",
+        "--no-mtp",
         "--arena-gib", str(test_arena_gib(24)),
         "--device", str(device),
         "--temperature", "0",

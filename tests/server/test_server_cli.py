@@ -124,12 +124,27 @@ def main() -> int:
             "prefix_cache_checkpoints_auto": True,
             "prefix_cache_policy": "geometric",
             "prefix_cache_host_bytes": 2831155200,
+            "kv_cache_dtype": "rotg4:k4v4",
+            "kv_cache_dtype_auto": True,
+            "kv_tier": False,
+            "mtp_enabled": True,
+            "mtp_auto": True,
+            "mtp_drafts": 2,
+            "mtp_c1_auto_drafts": 4,
+            "mtp_c1_dyn_k": True,
+            "spec_mode": "mtp",
+            "spec_drafts": 2,
+            "ngram_enabled": True,
         },
     })
     checker.check("caps-checkpoints", caps.prefix_cache_checkpoints == 36, repr(caps))
     checker.check("caps-checkpoints-auto", caps.prefix_cache_checkpoints_auto is True, repr(caps))
     checker.check("caps-policy", caps.prefix_cache_policy == "geometric", repr(caps))
     checker.check("caps-host-bytes", caps.prefix_cache_host_bytes == 2831155200, repr(caps))
+    checker.check("caps-kv-dtype", caps.kv_cache_dtype == "rotg4:k4v4" and caps.kv_cache_dtype_auto is True, repr(caps))
+    checker.check("caps-mtp", caps.mtp_enabled is True and caps.mtp_auto is True and caps.mtp_drafts == 2, repr(caps))
+    checker.check("caps-c1-dyn-k", caps.mtp_c1_dyn_k is True and caps.mtp_c1_auto_drafts == 4, repr(caps))
+    checker.check("caps-spec-mode", caps.spec_mode == "mtp" and caps.ngram_enabled is True, repr(caps))
 
     chunk = shelf_server.parse_args([
         "--model-dir", "models/unused",
@@ -496,17 +511,16 @@ def main() -> int:
                   [value_of(a, "--device") for a in dp4_argvs] == ["0", "1", "2", "3"],
                   repr([value_of(a, "--device") for a in dp4_argvs]))
 
-    for model_type, expected_drafts in (("qwen4_moe", None), ("qwen3_5_moe", "4")):
+    for model_type in ("qwen4_moe", "qwen3_5_moe"):
         with tempfile.TemporaryDirectory() as model_dir:
             config = {"model_type": model_type, "mtp": {"num_hidden_layers": 1}}
             (Path(model_dir) / "config.json").write_text(json.dumps(config), encoding="utf-8")
             opts = shelf_server.parse_args(["--model-dir", model_dir, "--mtp"])
             drafts = value_of(shelf_server.build_compute_argv(opts), "--mtp-drafts")
-            checker.check(f"mtp-drafts-{model_type}", drafts == expected_drafts, repr(drafts))
-            if model_type == "qwen4_moe":
-                explicit_opts = shelf_server.parse_args(["--model-dir", model_dir, "--mtp", "--mtp-drafts", "2"])
-                explicit_drafts = value_of(shelf_server.build_compute_argv(explicit_opts), "--mtp-drafts")
-                checker.check("mtp-drafts-qwen4_moe-explicit", explicit_drafts == "2", repr(explicit_drafts))
+            checker.check(f"mtp-drafts-{model_type}-delegated", drafts is None, repr(drafts))
+            explicit_opts = shelf_server.parse_args(["--model-dir", model_dir, "--mtp", "--mtp-drafts", "2"])
+            explicit_drafts = value_of(shelf_server.build_compute_argv(explicit_opts), "--mtp-drafts")
+            checker.check(f"mtp-drafts-{model_type}-explicit", explicit_drafts == "2", repr(explicit_drafts))
 
     spec_budget_opts = shelf_server.parse_args([
         "--model-dir", "models/unused", "--mtp",
@@ -620,7 +634,9 @@ def main() -> int:
          "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)"),
         (["--placement", "owners.json", "--kv-tier-dir", "/tmp/tier"],
          "Hy4-flash は --kv-tier-* に対応していません"),
-        (["--mtp-dir", "/tmp/mtp"], "--mtp-dir requires --mtp on one device"),
+        (["--no-mtp", "--mtp-dir", "/tmp/mtp"], "--mtp-dir requires --mtp on one device"),
+        (["--mtp", "--mtp-drafts", "0"], "--mtp and --mtp-drafts 0 are mutually exclusive"),
+        (["--no-mtp", "--mtp-drafts", "2"], "--no-mtp and --mtp-drafts > 0 are mutually exclusive"),
         (["--mtp", "--mtp-dir", ""], "--mtp-dir must be a non-empty path"),
         (["--mtp", "--mtp-dir", "/tmp/mtp", "--tp", "2", "--device", "0,1"],
          "--mtp-dir requires --mtp on one device"),
@@ -632,45 +648,66 @@ def main() -> int:
         check_cli_error(checker, bad_args, expected_err)
 
     mtp_dir_opts = shelf_server.parse_args([
-        "--model-dir", "models/unused", "--device", "0", "--mtp", "--mtp-dir", "/tmp/external_mtp",
+        "--model-dir", "models/unused", "--device", "0", "--mtp-dir", "/tmp/external_mtp",
     ])
     mtp_dir_argv = shelf_server.build_compute_argv(mtp_dir_opts)
+    checker.check("mtp-dir-implies-mtp", "--mtp" in mtp_dir_argv, repr(mtp_dir_argv))
     checker.check("mtp-dir-forwarded",
                   value_of(mtp_dir_argv, "--mtp-dir") == "/tmp/external_mtp", repr(mtp_dir_argv))
     checker.check("mtp-meta-with-dir",
-                  shelf_server.speculative_meta(mtp_dir_opts) == {
-                      "method": "mtp", "drafts": 4, "ngram": True, "mtp_dir": "external_mtp"},
+                  shelf_server.speculative_meta(
+                      mtp_dir_opts,
+                      ComputeCapabilities(spec_mode="mtp", mtp_enabled=True, mtp_drafts=7, ngram_enabled=True),
+                  ) == {"method": "mtp", "drafts": 7, "ngram": True, "mtp_dir": "external_mtp"},
                   repr(shelf_server.speculative_meta(mtp_dir_opts)))
 
-    with tempfile.TemporaryDirectory() as model_dir, patch.dict(os.environ, {}, clear=True):
+    with tempfile.TemporaryDirectory() as model_dir:
         config = {"model_type": "qwen4_moe", "mtp": {"num_hidden_layers": 1}}
         (Path(model_dir) / "config.json").write_text(json.dumps(config), encoding="utf-8")
         mtp_q4 = shelf_server.parse_args(["--model-dir", model_dir, "--mtp"])
+        q4_caps_dyn = ComputeCapabilities(
+            spec_mode="mtp", mtp_enabled=True, mtp_drafts=2,
+            mtp_c1_auto_drafts=4, mtp_c1_dyn_k=True, ngram_enabled=True,
+        )
         checker.check("mtp-meta-qwen4-auto",
-                      shelf_server.speculative_meta(mtp_q4) == {
+                      shelf_server.speculative_meta(mtp_q4, q4_caps_dyn) == {
                           "method": "mtp", "drafts": 2, "ngram": True, "c1_auto_drafts": 4, "c1_dyn_k": True},
-                      repr(shelf_server.speculative_meta(mtp_q4)))
+                      repr(shelf_server.speculative_meta(mtp_q4, q4_caps_dyn)))
         mtp_q4_explicit = shelf_server.parse_args(["--model-dir", model_dir, "--mtp", "--mtp-drafts", "2"])
+        q4_caps_fixed = ComputeCapabilities(
+            spec_mode="mtp", mtp_enabled=True, mtp_drafts=2,
+            mtp_c1_auto_drafts=0, mtp_c1_dyn_k=False, ngram_enabled=True,
+        )
         checker.check("mtp-meta-qwen4-explicit-k2",
-                      shelf_server.speculative_meta(mtp_q4_explicit) == {"method": "mtp", "drafts": 2, "ngram": True},
-                      repr(shelf_server.speculative_meta(mtp_q4_explicit)))
+                      shelf_server.speculative_meta(mtp_q4_explicit, q4_caps_fixed) == {"method": "mtp", "drafts": 2, "ngram": True},
+                      repr(shelf_server.speculative_meta(mtp_q4_explicit, q4_caps_fixed)))
         mtp_q4_no_ngram = shelf_server.parse_args(["--model-dir", model_dir, "--mtp", "--no-ngram"])
+        q4_caps_no_ngram = ComputeCapabilities(
+            spec_mode="mtp", mtp_enabled=True, mtp_drafts=2,
+            mtp_c1_auto_drafts=4, mtp_c1_dyn_k=True, ngram_enabled=False,
+        )
         checker.check("mtp-meta-qwen4-no-ngram",
-                      shelf_server.speculative_meta(mtp_q4_no_ngram) == {
+                      shelf_server.speculative_meta(mtp_q4_no_ngram, q4_caps_no_ngram) == {
                           "method": "mtp", "drafts": 2, "ngram": False, "c1_auto_drafts": 4, "c1_dyn_k": True},
-                      repr(shelf_server.speculative_meta(mtp_q4_no_ngram)))
+                      repr(shelf_server.speculative_meta(mtp_q4_no_ngram, q4_caps_no_ngram)))
         mtp_ep2 = shelf_server.parse_args([
             "--model-dir", model_dir, "--mtp", "--ep", "2", "--device", "0,1",
         ])
+        q4_caps_ep2 = ComputeCapabilities(
+            spec_mode="mtp", mtp_enabled=True, mtp_drafts=2, ngram_enabled=False,
+        )
         checker.check("mtp-meta-ep2-ngram-off",
-                      shelf_server.speculative_meta(mtp_ep2) == {"method": "mtp", "drafts": 2, "ngram": False},
-                      repr(shelf_server.speculative_meta(mtp_ep2)))
+                      shelf_server.speculative_meta(mtp_ep2, q4_caps_ep2) == {"method": "mtp", "drafts": 2, "ngram": False},
+                      repr(shelf_server.speculative_meta(mtp_ep2, q4_caps_ep2)))
         mtp_ep2_ngram = shelf_server.parse_args([
             "--model-dir", model_dir, "--mtp", "--ep", "2", "--device", "0,1", "--ngram",
         ])
+        q4_caps_ep2_ng = ComputeCapabilities(
+            spec_mode="mtp", mtp_enabled=True, mtp_drafts=2, ngram_enabled=True,
+        )
         checker.check("mtp-meta-ep2-ngram-on",
-                      shelf_server.speculative_meta(mtp_ep2_ngram) == {"method": "mtp", "drafts": 2, "ngram": True},
-                      repr(shelf_server.speculative_meta(mtp_ep2_ngram)))
+                      shelf_server.speculative_meta(mtp_ep2_ngram, q4_caps_ep2_ng) == {"method": "mtp", "drafts": 2, "ngram": True},
+                      repr(shelf_server.speculative_meta(mtp_ep2_ngram, q4_caps_ep2_ng)))
 
     standalone_ngram = shelf_server.parse_args(["--model-dir", "models/unused", "--ngram"])
     checker.check("standalone-ngram-meta",

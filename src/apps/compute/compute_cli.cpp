@@ -4,6 +4,7 @@
 #include "sampling_value.h"
 #include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/memory_plan.h>
 #include <shelf/models/model_policy.h>
 
 #include <cerrno>
@@ -138,7 +139,7 @@ void compute_usage(const char* prog) {
     printf("                         shelf_quantization.json) (required)\n");
     printf("  --input-ids-file PATH  whitespace separated or PSKLDTOK binary prompt token ids\n");
     printf("  --max-new-tokens N     max tokens to generate (default 32)\n");
-    printf("  --max-seq-len N|auto   max sequence length or auto (default 512; auto sizes up to 131072 within model/VRAM limits)\n");
+    printf("  --max-seq-len N|auto   max sequence length or auto (default auto: sizes up to 131072 within model/VRAM limits; PLaMo 3: 2048)\n");
     printf("  --arena-gib N|auto|-N  arena GiB: N - 0.3 (N > 0.3); -N = total VRAM\n"
            "                         minus (N + 0.3); auto = free VRAM minus 1.125 GiB\n");
     printf("                         (default auto)\n");
@@ -160,7 +161,7 @@ void compute_usage(const char* prog) {
     printf("  --expert-parallel N    expert parallel degree 1 | 2 | 4 (default 1 outside auto mode, alias --ep)\n");
     printf("  --backbone-tp N        backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n");
     printf("  --pipeline-parallel N  pipeline-parallel stage count (default 1)\n");
-    printf("  --kv-cache-dtype TYPE  auto | bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default bf16)\n");
+    printf("  --kv-cache-dtype TYPE  auto | bf16 | fp8 | rotg4 | rotg4:k4v4 | rotg4:k5v4[:s0|s16] (default auto: rotg4:k4v4 on supported models, rotg4:k4v4:s0 with --kv-tier-dir, bf16 otherwise)\n");
     printf("  --rope-factor MODE     auto | 1 | 2 | 4; static YaRN rope factor\n");
     printf("                         (default auto = model config: native unless the\n");
     printf("                         checkpoint requests yarn)\n");
@@ -213,14 +214,15 @@ void compute_usage(const char* prog) {
     printf("                            min(--max-concurrent-requests, 8)); the rest decode\n");
     printf("                            without speculation\n");
     printf("  --dflash2-stats 0|1    print speculative decode statistics (default 1)\n");
-    printf("  --mtp                  enable the checkpoint's MTP block as the drafter\n");
-    printf("  --no-mtp               disable MTP drafting\n");
-    printf("  --mtp-dir PATH         load the qwen35moe MTP tensors from this checkpoint\n");
+    printf("  --mtp                  force-enable the checkpoint's MTP block as the drafter\n"
+           "                         (default auto: enabled when checkpoint has embedded MTP weights and no competing drafter)\n");
+    printf("  --no-mtp               disable MTP drafting even when embedded MTP weights exist\n");
+    printf("  --mtp-dir PATH         load the qwen35moe MTP tensors from this checkpoint (implies --mtp on one device)\n");
     printf("  --mtp-window N         draft attention window in tokens (0 = full context)\n");
     printf("  --mtp-sink N           attention-sink tokens kept before the window\n");
-    printf("  --mtp-drafts N         speculative draft tokens per round (default auto:\n");
-    printf("                         2 for Qwen4 1-layer MTP with 1-GPU c=1 GPU-MCU K=4+Dyn-K,\n");
-    printf("                         7 otherwise; max %u)\n",
+    printf("  --mtp-drafts N         speculative draft tokens per round (0 disables MTP; 1..%u forces MTP;\n"
+           "                         default auto: 2 for Qwen4 1-layer MTP with 1-GPU c=1 GPU-MCU K=4+Dyn-K,\n"
+           "                         7 otherwise)\n",
            shelf::models::max_mtp_drafts());
     printf("  --mtp-stats 0|1        print MTP speculative decode statistics (default 1)\n");
     printf("  --spec-verify-budget N  total speculative verify row budget per step\n"
@@ -441,6 +443,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr, "bad --kv-cache-dtype: %s\n", kv_cache_dtype.c_str());
                 return kComputeParseError;
             }
+            opt.kv_cache_dtype_auto = (kv_cache_dtype == "auto");
         } else if (std::strcmp(argv[i], "--rope-factor") == 0 && i + 1 < argc) {
             rope_factor = argv[++i];
             if (rope_factor != "auto" && rope_factor != "1" && rope_factor != "2" &&
@@ -563,8 +566,10 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--mtp") == 0) {
+            opt.mtp_mode = shelf::models::MtpMode::ForceOn;
             mtp = true;
         } else if (std::strcmp(argv[i], "--no-mtp") == 0) {
+            opt.mtp_mode = shelf::models::MtpMode::ForceOff;
             mtp = false;
         } else if (std::strcmp(argv[i], "--mtp-dir") == 0 && i + 1 < argc) {
             opt.mtp_dir = argv[++i];
@@ -573,12 +578,14 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--mtp-drafts") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], mtp_drafts) || mtp_drafts == 0 ||
+            if (!parse_uint(argv[++i], mtp_drafts) ||
                 mtp_drafts > shelf::models::max_mtp_drafts()) {
-                fprintf(stderr, "bad --mtp-drafts (expected 1..%u)\n",
+                fprintf(stderr, "bad --mtp-drafts (expected 0..%u)\n",
                         shelf::models::max_mtp_drafts());
                 return kComputeParseError;
             }
+            opt.mtp_drafts_explicit = true;
+            opt.mtp_drafts_zero = (mtp_drafts == 0u);
         } else if (std::strcmp(argv[i], "--mtp-stats") == 0 && i + 1 < argc) {
             mtp_stats = std::atoi(argv[++i]);
             if (mtp_stats != 0 && mtp_stats != 1) {
@@ -882,6 +889,24 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         fprintf(stderr, "--kv-tier-l2-mib / --kv-tier-l3-mib require --kv-tier-dir\n");
         return kComputeParseError;
     }
+    if (opt.mtp_drafts_zero && opt.mtp_mode == shelf::models::MtpMode::ForceOn) {
+        fprintf(stderr, "--mtp and --mtp-drafts 0 are mutually exclusive\n");
+        return kComputeParseError;
+    }
+    if (opt.mtp_drafts_explicit && !opt.mtp_drafts_zero &&
+        opt.mtp_mode == shelf::models::MtpMode::ForceOff) {
+        fprintf(stderr, "--no-mtp and --mtp-drafts > 0 are mutually exclusive\n");
+        return kComputeParseError;
+    }
+    if (opt.mtp_mode == shelf::models::MtpMode::Auto) {
+        if (opt.mtp_drafts_zero) {
+            opt.mtp_mode = shelf::models::MtpMode::ForceOff;
+            opt.mtp = false;
+        } else if (!opt.mtp_dir.empty() || (opt.mtp_drafts_explicit && opt.mtp_drafts > 0u)) {
+            opt.mtp_mode = shelf::models::MtpMode::ForceOn;
+            opt.mtp = true;
+        }
+    }
     return kComputeParseOk;
 }
 
@@ -1049,7 +1074,19 @@ int validate_compute_options(const ComputeOptions& opt) {
             return kComputeParseError;
         }
     }
-    if (!opt.mtp_dir.empty() && (!mtp || tp != 1u || expert_parallel != 1u || pipeline_parallel != 1u)) {
+    const bool mtp_forced_on = opt.mtp_mode == shelf::models::MtpMode::ForceOn || mtp;
+    if (opt.mtp_drafts_zero && opt.mtp_mode == shelf::models::MtpMode::ForceOn) {
+        fprintf(stderr, "--mtp and --mtp-drafts 0 are mutually exclusive\n");
+        return kComputeParseError;
+    }
+    if (opt.mtp_drafts_explicit && !opt.mtp_drafts_zero &&
+        opt.mtp_mode == shelf::models::MtpMode::ForceOff) {
+        fprintf(stderr, "--no-mtp and --mtp-drafts > 0 are mutually exclusive\n");
+        return kComputeParseError;
+    }
+    if (!opt.mtp_dir.empty() &&
+        (opt.mtp_mode == shelf::models::MtpMode::ForceOff || opt.mtp_drafts_zero ||
+         tp != 1u || expert_parallel != 1u || pipeline_parallel != 1u)) {
         fprintf(stderr, "--mtp-dir requires --mtp on one device\n");
         return kComputeParseError;
     }
@@ -1062,11 +1099,11 @@ int validate_compute_options(const ComputeOptions& opt) {
         return kComputeParseError;
     }
     if (!opt.loop_adapter.empty() && (tp != 1 || pipeline_parallel != 1 || expert_parallel != 1 ||
-                                      (mtp && opt.loop_depth != 1u))) {
+                                      (mtp_forced_on && opt.loop_depth != 1u))) {
         fprintf(stderr, "--loop-adapter requires single-GPU dense Qwen3.5 or Qwen3.8-Flash-Next; MTP is unsupported at T > 1\n");
         return kComputeParseError;
     }
-    if (mtp) {
+    if (mtp_forced_on) {
         if (dflash_enabled) {
             fprintf(stderr, "--mtp and --dflash2-model-dir are mutually exclusive\n");
             return kComputeParseError;
@@ -1139,6 +1176,135 @@ int validate_compute_options(const ComputeOptions& opt) {
     }
 
     return kComputeParseOk;
+}
+
+int resolve_compute_defaults(ComputeOptions& opt,
+                             const shelf::models::ResolvedModelOptions& resolved,
+                             std::string* error_out) {
+    auto fail = [&](const std::string& msg) {
+        if (error_out != nullptr) {
+            *error_out = msg;
+        } else {
+            fprintf(stderr, "%s\n", msg.c_str());
+        }
+        return kComputeParseError;
+    };
+
+    opt.kv_cache_dtype_auto = (opt.kv_cache_dtype == "auto");
+    if (opt.kv_cache_dtype == "auto") {
+        if (resolved.supports_rotg4_kv) {
+            opt.kv_cache_dtype = opt.kv_tier_dir.empty() ? "rotg4:k4v4" : "rotg4:k4v4:s0";
+        } else {
+            opt.kv_cache_dtype = "bf16";
+        }
+    }
+
+    if (opt.mtp_mode == shelf::models::MtpMode::ForceOff) {
+        opt.mtp = false;
+        opt.mtp_auto = false;
+    } else if (opt.mtp_mode == shelf::models::MtpMode::ForceOn) {
+        if (!resolved.supports_embedded_mtp) {
+            return fail(resolved.display_family + ": MTP speculative decoding is not supported");
+        }
+        if (opt.mtp_dir.empty() && !resolved.has_embedded_mtp_weights) {
+            return fail("MTP requested (--mtp) but checkpoint has no embedded MTP weights");
+        }
+        opt.mtp = true;
+        opt.mtp_auto = false;
+    } else {
+        opt.mtp_auto = true;
+        const bool competing_spec = compute_dflash_enabled(opt) || opt.ngram ||
+                                    !opt.dump_logits_path.empty() ||
+                                    opt.pipeline_parallel != 1u ||
+                                    (!opt.loop_adapter.empty() && opt.loop_depth != 1u);
+        const bool topology_ok =
+            resolved.supports_embedded_mtp &&
+            (resolved.embedded_mtp_per_rank || (opt.tp == 1u && opt.expert_parallel == 1u));
+        opt.mtp = !competing_spec && topology_ok && resolved.has_embedded_mtp_weights;
+    }
+
+    if (opt.max_seq_len_auto) {
+        uint32_t target_max_seq = shelf::runtime::kDefaultAutoMaxSeqLenCap;
+        if (resolved.native_max_seq_len != 0u) {
+            target_max_seq = std::min(target_max_seq, resolved.native_max_seq_len);
+        }
+        opt.max_seq_len = target_max_seq;
+    }
+    return kComputeParseOk;
+}
+
+int resolve_compute_default_options(ComputeOptions& opt,
+                                    shelf::models::ModelRuntimeRequest& requested_out,
+                                    shelf::models::ResolvedModelOptions& resolved_out,
+                                    std::string* error_out) {
+    auto fail = [&](const std::string& msg) {
+        if (error_out != nullptr) {
+            *error_out = msg;
+        } else {
+            fprintf(stderr, "%s\n", msg.c_str());
+        }
+        return kComputeParseError;
+    };
+
+    shelf::models::ModelRuntimeRequest requested;
+    requested.model_dir = opt.model_dir;
+    requested.rope_factor = opt.rope_factor;
+    requested.max_seq_len = opt.max_seq_len_auto ? 0u : static_cast<uint32_t>(opt.max_seq_len);
+    requested.tensor_parallel = static_cast<uint32_t>(opt.tp);
+    requested.expert_parallel = static_cast<uint32_t>(opt.expert_parallel);
+    requested.pipeline_parallel = static_cast<uint32_t>(opt.pipeline_parallel);
+    requested.mtp = (opt.mtp_mode == shelf::models::MtpMode::ForceOn);
+    requested.mtp_drafts = static_cast<uint32_t>(opt.mtp_drafts);
+    requested.dflash2 = compute_dflash_enabled(opt);
+    requested.dflash2_drafts = static_cast<uint32_t>(opt.dflash2_drafts);
+    if (requested.mtp && opt.tp > 1) {
+        requested.private_target_weights = true;
+        requested.private_target_lm_head = true;
+    }
+    if (compute_dflash_enabled(opt) && opt.tp > 1) {
+        requested.private_target_weights = requested.mtp;
+        requested.private_target_lm_head = requested.mtp;
+    }
+
+    auto resolved_result = shelf::models::resolve_model_options(requested);
+    if (!resolved_result.ok()) {
+        return fail(resolved_result.status().message());
+    }
+    shelf::models::ResolvedModelOptions resolved = resolved_result.release();
+    const int def_rc = resolve_compute_defaults(opt, resolved, error_out);
+    if (def_rc != kComputeParseOk) return def_rc;
+
+    const bool mtp_changed = (requested.mtp != opt.mtp);
+    requested.mtp = opt.mtp;
+    requested.max_seq_len = static_cast<uint32_t>(opt.max_seq_len);
+    if (opt.mtp && opt.tp > 1) {
+        requested.private_target_weights = true;
+        requested.private_target_lm_head = true;
+    } else if (compute_dflash_enabled(opt) && opt.tp > 1) {
+        requested.private_target_weights = false;
+        requested.private_target_lm_head = false;
+    }
+    if (mtp_changed && opt.tp > 1) {
+        auto rerun = shelf::models::resolve_model_options(requested);
+        if (!rerun.ok()) return fail(rerun.status().message());
+        resolved = rerun.release();
+    }
+    resolved.max_seq_len = static_cast<uint32_t>(opt.max_seq_len);
+    requested_out = std::move(requested);
+    resolved_out = std::move(resolved);
+    return kComputeParseOk;
+}
+
+std::string format_kv_cache_dtype(shelf::kernel::KVCacheDType dtype,
+                                  const shelf::kernel::RotG4KVCacheFormat& format) {
+    if (dtype == shelf::kernel::KVCacheDType::FP8_E4M3) return "fp8";
+    if (dtype == shelf::kernel::KVCacheDType::ROTG4) {
+        std::string out = "rotg4:k" + std::to_string(format.k_bits) + "v" +
+                          std::to_string(format.v_bits);
+        if (format.sink_tokens == 0u) out += ":s0";
+        return out;
+    }
+    return "bf16";
 }
 
 bool resolve_post_thinking_options(const ComputeOptions& opt,

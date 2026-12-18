@@ -137,7 +137,11 @@ class ServeController {
     ~ServeController();
 
     bool mtp_enabled() const noexcept;
+    uint32_t mtp_drafts() const noexcept;
+    uint32_t mtp_c1_auto_drafts() const noexcept;
+    bool mtp_c1_dyn_k_active() const noexcept;
     bool dflash_enabled() const noexcept;
+    uint32_t dflash_drafts() const noexcept;
     bool vision_supported() const noexcept;
     bool vision_gpu_active() const noexcept;
     bool has_inflight() const noexcept;

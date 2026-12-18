@@ -78,6 +78,7 @@ struct ComputeConfig {
     uint32_t dflash2_prefill_rows = 0;
     bool dflash2_host_token_ids = false;
     bool mtp = false;
+    bool mtp_auto = false;
     std::string mtp_dir;
     bool mtp_serve = false;
     uint32_t mtp_drafts = 0;
@@ -105,6 +106,7 @@ struct ComputeConfig {
     }
     uint32_t max_seq_len = 512;
     bool max_seq_len_auto = false;
+    bool max_seq_len_requested_auto = false;
     uint32_t max_num_batched_tokens = 0;
     uint32_t max_concurrent_requests = 4;
     uint32_t prefill_decode_interval = 1;
@@ -124,6 +126,7 @@ struct ComputeConfig {
     uint32_t pipeline_parallel = 1;
     kernel::KVCacheDType kv_cache_dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_kv_format{};
+    bool kv_cache_dtype_auto = false;
     uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
     state::FarLruConfig kv_l2_cache = state::default_kv_l2_cache_config();

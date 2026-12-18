@@ -18,7 +18,6 @@ import math
 import os
 import re
 import signal
-import struct
 import subprocess
 import sys
 import time
@@ -103,25 +102,7 @@ def _resolve_compute_binary(explicit: str | None) -> str:
     return "shelf-compute"
 
 
-_QWEN4_MTP_AUTO2_TYPES = (
-    "qwen4_moe",
-    "qwen4_moe_text",
-    "qwen4_moe_vision",
-    "qwen4_exp",
-    "qwen4_exp_text",
-)
-
 _QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
-
-_QWEN35_DENSE_MTP_TYPES = ("qwen3_5", "qwen3_5_text", "qwen3_5_qsa")
-
-_QWEN35_MOE_MTP_TYPES = ("qwen3_5_moe", "qwen3_5_moe_text")
-
-_ROTG4_KV_MODEL_TYPES = (
-    *_QWEN4_MTP_AUTO2_TYPES,
-    *_QWEN35_DENSE_MTP_TYPES,
-    *_QWEN35_MOE_MTP_TYPES,
-)
 
 DEFAULT_AUTO_MAX_SEQ_LEN_CAP = 131072
 
@@ -183,171 +164,6 @@ def resolve_default_parallelism(opts, devices: list[str]) -> tuple[int, int, int
             or ep not in (1, 2, 3, 4) or bb not in (0, 1, 2) or tp * ep != len(devices)):
         raise ValueError("invalid shelf-compute parallel degrees")
     return tp, ep, bb
-
-
-def _qwen_family(config: dict) -> str | None:
-    model_type = config.get("model_type")
-    if model_type not in _ROTG4_KV_MODEL_TYPES:
-        return None
-    text = config.get("text_config") or {}
-    if not isinstance(text, dict):
-        return None
-    if "ple_layer_ids" in text and "hc_count" in text:
-        return "qwen4"
-    experts = text.get("num_experts")
-    if isinstance(experts, int):
-        return "moe" if experts > 0 else "dense"
-    return "moe" if model_type in _QWEN35_MOE_MTP_TYPES else "dense"
-
-
-def _model_supports_rotg4_kv(config: dict) -> bool:
-    text = config.get("text_config", config)
-    return (_qwen_family(config) is not None and isinstance(text, dict)
-            and text.get("head_dim") == 256)
-
-
-def resolve_default_kv_cache_dtype(
-    config: dict,
-    requested: str,
-    *,
-    is_hy4: bool = False,
-    kv_tier_enabled: bool = False,
-) -> tuple[str, bool]:
-    if is_hy4 or config.get("model_type") == "hy_v4_flash":
-        return "octave", requested == "auto"
-    if config.get("model_type") == "mistral5":
-        if requested != "auto":
-            return requested, False
-        dsa = config.get("dsa") or (config.get("mistral5_params") or {}).get("dsa") or {}
-        return ("fp8" if dsa.get("fp8_kv_cache", True) else "bf16"), True
-    if requested != "auto":
-        return requested, False
-    if _model_supports_rotg4_kv(config):
-        return ("rotg4:k4v4:s0" if kv_tier_enabled else "rotg4:k4v4"), True
-    return "bf16", True
-
-
-def _safetensors_names(path: Path) -> set[str]:
-    with path.open("rb") as handle:
-        raw_len = handle.read(8)
-        if len(raw_len) != 8:
-            return set()
-        header_len = struct.unpack("<Q", raw_len)[0]
-        if not 0 < header_len <= 64 * 1024 * 1024:
-            return set()
-        header = json.loads(handle.read(header_len))
-    if not isinstance(header, dict):
-        return set()
-    return {k for k, v in header.items() if isinstance(v, dict) and k != "__metadata__"}
-
-
-def _checkpoint_mtp_names(root: Path) -> set[str]:
-    manifest = root / "shelf_quantization.json"
-    payloads: dict[str, set[str]] = {}
-    if manifest.is_file():
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-        tensors = data.get("tensors") if isinstance(data, dict) else None
-        if not isinstance(tensors, dict):
-            return set()
-        for name, description in tensors.items():
-            if not name.startswith("mtp.") or not isinstance(description, dict):
-                continue
-            refs = description.get("payloads", list(description.values()))
-            if not isinstance(refs, list):
-                return set()
-            payloads[name] = {ref["tensor"] for ref in refs
-                              if isinstance(ref, dict) and isinstance(ref.get("tensor"), str)}
-            if not payloads[name]:
-                return set()
-        if not payloads:
-            return set()
-    index = root / "model.safetensors.index.json"
-    if index.is_file():
-        data = json.loads(index.read_text(encoding="utf-8"))
-        weights = data.get("weight_map") if isinstance(data, dict) else None
-        if not isinstance(weights, dict):
-            return set()
-        wanted = (set().union(*payloads.values()) if payloads else
-                  {key for key in weights if key.startswith("mtp.")})
-        shards: dict[str, set[str]] = {}
-        for name in wanted:
-            shard = weights.get(name)
-            if not isinstance(shard, str) or Path(shard).is_absolute() or ".." in Path(shard).parts:
-                return set()
-            shards.setdefault(shard, set()).add(name)
-        for shard, keys in shards.items():
-            if not keys.issubset(_safetensors_names(root / shard)):
-                return set()
-        names = wanted
-    else:
-        names = _safetensors_names(root / "model.safetensors")
-    if payloads:
-        return {name for name, refs in payloads.items() if refs.issubset(names)}
-    return {name for name in names if name.startswith("mtp.")}
-
-
-def checkpoint_has_embedded_mtp(model_dir, config: dict) -> bool:
-    family = _qwen_family(config)
-    if family is None:
-        return False
-    try:
-        names = _checkpoint_mtp_names(Path(model_dir))
-    except (OSError, ValueError, RecursionError):
-        return False
-    projections = ("fc_hidden", "fc_embedding") if family == "qwen4" else ("fc",)
-    if family == "dense":
-        if any(k.startswith("mtp.layers.") and not k.startswith("mtp.layers.0.") for k in names):
-            return False
-        projections += ("norm", "layers.0.input_layernorm", "layers.0.post_attention_layernorm",
-                        "layers.0.mlp.gate_proj", "layers.0.mlp.up_proj", "layers.0.mlp.down_proj",
-                        "layers.0.self_attn.q_norm", "layers.0.self_attn.k_norm")
-    projections += tuple(f"layers.0.self_attn.{p}_proj" for p in ("q", "k", "v", "o"))
-    return (all(any(f"mtp.{key}.{suffix}" in names for suffix in ("weight", "trellis", "int8_w32"))
-                for key in projections)
-            and "mtp.pre_fc_norm_hidden.weight" in names
-            and "mtp.pre_fc_norm_embedding.weight" in names)
-
-
-def _mistral5_drafts(opts, config: dict) -> int:
-    params = config.get("mistral5_params") or config
-    mtp = params.get("mtp")
-    if getattr(opts, "mtp", None) is False or not isinstance(mtp, dict) or not mtp.get("n_layers", 1):
-        return 0
-    depth = min(3, int(mtp.get("depth", 3)))
-    drafts = getattr(opts, "mtp_drafts", None)
-    if drafts is None:
-        try:
-            drafts = int(os.environ.get("SHELF_MISTRAL5_MTP_DRAFTS", depth))
-        except ValueError:
-            drafts = depth
-    return min(depth, drafts) if drafts >= 0 else depth
-
-
-def resolve_default_mtp(opts, config: dict, *, is_hy4: bool = False) -> tuple[bool, bool]:
-    raw_mtp = getattr(opts, "mtp", None)
-    if config.get("model_type") == "mistral5":
-        return _mistral5_drafts(opts, config) > 0, raw_mtp is None
-    if raw_mtp is True:
-        return True, False
-    if raw_mtp is False:
-        return False, False
-    if (is_hy4 or getattr(opts, "placement", None) or
-            getattr(opts, "engram_dir", None) or getattr(opts, "dfly_dir", None)):
-        return False, True
-    if (getattr(opts, "dflash2_model_dir", None) or getattr(opts, "ngram", False)
-            or getattr(opts, "mtp_dir", None) or getattr(opts, "dump_logits", None)):
-        return False, True
-    if getattr(opts, "pipeline_parallel", 1) != 1:
-        return False, True
-    if getattr(opts, "loop_adapter", None) and getattr(opts, "loop_depth", None) != 1:
-        return False, True
-    family = _qwen_family(config)
-    tp = int(getattr(opts, "tensor_parallel", 1))
-    ep = int(getattr(opts, "expert_parallel", 1))
-    eligible = family == "qwen4" or (family in ("dense", "moe") and tp == ep == 1)
-    if not eligible:
-        return False, True
-    return checkpoint_has_embedded_mtp(opts.model_dir, config), True
 
 
 def _model_native_max_seq_len(config: dict, rope_factor: str = "auto") -> int | None:
@@ -431,59 +247,6 @@ def resolve_default_presence_penalty(
     return QWEN4_DEFAULT_PRESENCE_PENALTY if _is_qwen4_config(config) else 0.0
 
 
-def _is_qwen4_1layer_mtp(model_dir) -> bool:
-    try:
-        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
-        text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
-        mtypes = {cfg.get("model_type"), text.get("model_type")}
-        if _qwen_family(cfg) == "qwen4" or mtypes.intersection(_QWEN4_MTP_AUTO2_TYPES):
-            layers = text.get("mtp_num_hidden_layers")
-            if layers is None and isinstance(text.get("mtp"), dict):
-                layers = text["mtp"].get("num_hidden_layers")
-            if layers is None:
-                layers = cfg.get("mtp_num_hidden_layers")
-            if layers is None and isinstance(cfg.get("mtp"), dict):
-                layers = cfg["mtp"].get("num_hidden_layers")
-            return layers == 1
-    except OSError:
-        pass
-    except ValueError:
-        pass
-    return False
-
-
-def _resolve_server_mtp_drafts(model_dir, mtp_drafts):
-    if mtp_drafts is not None:
-        return int(mtp_drafts)
-    if _is_qwen4_1layer_mtp(model_dir):
-        return 2
-    return 4
-
-
-def _resolve_server_mtp_c1_auto_dyn_k(opts) -> bool:
-    if getattr(opts, "mtp_drafts", None) is not None:
-        return False
-    if (getattr(opts, "tensor_parallel", 1) != 1 or
-            getattr(opts, "expert_parallel", 1) != 1 or
-            getattr(opts, "pipeline_parallel", 1) != 1):
-        return False
-    if not _is_qwen4_1layer_mtp(opts.model_dir):
-        return False
-    spec_budget = int(getattr(opts, "spec_verify_budget", 0) or 0)
-    if 0 < spec_budget < 5:
-        return False
-    dyn_primary = (os.environ.get("SHELF_MCU_MTP_DYN_K") or "").strip()
-    dyn_alias = (os.environ.get("SHELF_MTP_DYN_K") or "").strip()
-    dyn_val = dyn_primary or dyn_alias
-    if dyn_val == "0":
-        return False
-    mcu_mtp = (os.environ.get("SHELF_MCU_MTP") or "").strip()
-    if mcu_mtp:
-        return mcu_mtp == "2"
-    mcu_master = (os.environ.get("SHELF_MCU") or "").strip().lower()
-    return mcu_master in ("", "auto", "1", "on", "true")
-
-
 def partition_replica_devices(devices: list[str], data_parallel: int, replica_width: int) -> list[str]:
     return [
         ",".join(devices[i * replica_width : (i + 1) * replica_width])
@@ -561,6 +324,8 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--placement", opts.placement]
         argv += ["--max-seq-len", max_seq_arg, "--chunk", str(opts.prefill_chunk),
                  "--max-concurrent-requests", str(opts.max_concurrent_requests)]
+        if getattr(opts, "kv_cache_dtype", "auto") != "auto":
+            argv += ["--kv-cache-dtype", opts.kv_cache_dtype]
         if getattr(opts, "moe_cpu", False):
             argv.append("--moe-cpu")
         if getattr(opts, "moe_host_experts", None) is not None:
@@ -586,37 +351,29 @@ def build_compute_argv(opts) -> list[str]:
         return argv
     config = _load_model_config(opts.model_dir)
     if config.get("model_type") == "mistral5":
-        resolved_kv_dtype, _ = resolve_default_kv_cache_dtype(config, opts.kv_cache_dtype)
-        max_seq_arg = str(resolve_default_max_seq_len_target(config, opts.max_seq_len)[0])
+        max_seq_arg = "auto" if opts.max_seq_len in (None, "auto") else str(opts.max_seq_len)
         max_conc = int(getattr(opts, "max_concurrent_requests", 1))
         requested_drafts = getattr(opts, "mtp_drafts", None)
-        if not 1 <= max_conc <= 16 or (requested_drafts is not None and not 1 <= requested_drafts <= 3):
-            raise SystemExit("Mistral 5 の同時要求数は 1〜16、下書き数は 1〜3 で指定してください")
-        drafts = _mistral5_drafts(opts, config)
+        if not 1 <= max_conc <= 16 or (requested_drafts is not None and not 0 <= requested_drafts <= 3):
+            raise SystemExit("Mistral 5 の同時要求数は 1〜16、下書き数は 0〜3 で指定してください")
         argv = [
             opts.compute, "mistral5", "serve",
             "--model-dir", opts.model_dir,
             "--device", str(opts.device),
             "--max-seq-len", max_seq_arg,
-            "--kv-cache-dtype", resolved_kv_dtype,
+            "--kv-cache-dtype", opts.kv_cache_dtype,
             "--max-concurrent-requests", str(max_conc),
         ]
-        argv += ["--mtp-drafts", str(drafts)]
+        if getattr(opts, "mtp", None) is True:
+            argv.append("--mtp")
+        elif getattr(opts, "mtp", None) is False and requested_drafts is None:
+            argv.append("--no-mtp")
+        if requested_drafts is not None:
+            argv += ["--mtp-drafts", str(requested_drafts)]
         if opts.arena_gib not in (None, "auto"):
             argv += ["--arena-gib", str(opts.arena_gib)]
         return argv
-    resolved_kv_dtype, _ = resolve_default_kv_cache_dtype(
-        config,
-        opts.kv_cache_dtype,
-        is_hy4=False,
-        kv_tier_enabled=bool(getattr(opts, "kv_tier_dir", None)),
-    )
-    resolved_mtp, _ = resolve_default_mtp(opts, config, is_hy4=False)
-    is_plamo = config.get("model_type") == "plamo3"
-    if opts.max_seq_len in (None, "auto"):
-        max_seq_arg = str(_model_native_max_seq_len(config)) if is_plamo else "auto"
-    else:
-        max_seq_arg = str(opts.max_seq_len)
+    max_seq_arg = "auto" if opts.max_seq_len in (None, "auto") else str(opts.max_seq_len)
     argv = [
         opts.compute,
         "--model-dir", opts.model_dir,
@@ -625,7 +382,7 @@ def build_compute_argv(opts) -> list[str]:
         "--arena-gib", str(opts.arena_gib),
         "--page-tokens", str(opts.page_tokens),
         "--device", str(opts.device),
-        "--kv-cache-dtype", resolved_kv_dtype,
+        "--kv-cache-dtype", opts.kv_cache_dtype,
         "--kv-l2-cache-mb", str(opts.kv_l2_cache_mb),
         "--max-concurrent-requests", str(opts.max_concurrent_requests),
         "--mtp-window", str(opts.mtp_window),
@@ -669,26 +426,25 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--dflash2-prefill-rows", str(opts.dflash2_prefill_rows)]
         if opts.dflash2_radix_topn is not None:
             argv += ["--dflash2-radix-topn", str(opts.dflash2_radix_topn)]
-    if resolved_mtp:
+    if opts.mtp is True:
         argv.append("--mtp")
-        # 自律ループを使わない構成には従来どおり解決済みの幅を渡す。
-        if not _resolve_server_mtp_c1_auto_dyn_k(opts):
-            argv += ["--mtp-drafts", str(_resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))]
-        if getattr(opts, "mtp_dir", None):
-            argv += ["--mtp-dir", opts.mtp_dir]
+    elif opts.mtp is False and getattr(opts, "mtp_drafts", None) is None:
+        argv.append("--no-mtp")
+    if getattr(opts, "mtp_drafts", None) is not None:
+        argv += ["--mtp-drafts", str(opts.mtp_drafts)]
+    if getattr(opts, "mtp_dir", None):
+        argv += ["--mtp-dir", opts.mtp_dir]
     if getattr(opts, "spec_verify_budget", 0):
         argv += ["--spec-verify-budget", str(opts.spec_verify_budget)]
     if getattr(opts, "spec_budget_policy", "auto") != "auto":
         argv += ["--spec-budget-policy", opts.spec_budget_policy]
-    single_gpu_mtp = (resolved_mtp and opts.tensor_parallel == 1 and
-                      opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
     if resolve_vision_enabled(opts):
         argv.append("--vision")
     elif getattr(opts, "no_vision", False) or os.environ.get("SHELF_DISABLE_VISION") == "1":
         argv.append("--no-vision")
     if opts.no_ngram:
         argv.append("--no-ngram")
-    elif opts.ngram or single_gpu_mtp:
+    else:
         if opts.ngram:
             argv.append("--ngram")
         if opts.ngram or opts.ngram_drafts != 15:
@@ -1356,12 +1112,12 @@ def arena_gib_value(text: str):
 
 
 def kv_cache_dtype_value(text: str):
-    if text in ("auto", "bf16", "fp8", "rotg4"):
+    if text in ("auto", "bf16", "fp8", "octave", "rotg4"):
         return text
     if re.fullmatch(r"rotg4:(?:k[45]v4(?::s(?:0|16))?|s(?:0|16))", text):
         return text
     raise argparse.ArgumentTypeError(
-        "expected auto, bf16, fp8, rotg4, or a valid rotg4[:k4v4|k5v4][:s0|s16] format"
+        "expected auto, bf16, fp8, octave, rotg4, or a valid rotg4[:k4v4|k5v4][:s0|s16] format"
     )
 
 
@@ -1487,7 +1243,7 @@ def parse_args(argv=None):
                              "(default 1)")
     parser.add_argument("--kv-cache-dtype", default="auto",
                         type=kv_cache_dtype_value,
-                        help="KV cache dtype: auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s0|s16] (default auto: rotg4:k4v4 on supported models, rotg4:k4v4:s0 with --kv-tier-dir, bf16 otherwise)")
+                        help="KV cache dtype: auto | bf16 | fp8 | octave | rotg4[:k4v4|k5v4][:s0|s16] (default auto; resolved by shelf-compute)")
     parser.add_argument("--kv-vram-tokens", type=int, default=None,
                         help="cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)")
     parser.add_argument("--kv-vram-sink-tokens", type=int, default=None,
@@ -1546,14 +1302,14 @@ def parse_args(argv=None):
     parser.add_argument("--dflash2-radix-topn", type=int, default=None,
                         help="互換用の引数。現在は実行経路に影響しない")
     parser.add_argument("--mtp", action="store_const", const=True, default=None, dest="mtp",
-                        help="checkpoint の MTP block を drafter として使う"
-                             "（既定: 内蔵 MTP 重みがあり競合設定がない場合は自動有効）")
+                        help="checkpoint の MTP block を drafter として強制有効化する"
+                             "（既定 auto: shelf-compute が内蔵 MTP 重みと競合設定を判定）")
     parser.add_argument("--no-mtp", action="store_const", const=False, dest="mtp",
                         help="MTP 投機デコードを明示的に無効にする（AR 単独実行・開発比較用）")
     parser.add_argument("--mtp-dir", default=None,
-                        help="load the qwen35moe MTP tensors from this checkpoint (requires --mtp on one device)")
+                        help="load the qwen35moe MTP tensors from this checkpoint (implies --mtp on one device)")
     parser.add_argument("--mtp-drafts", type=int, default=None,
-                        help="MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2・単一 GPU c=1 GPU-MCU は K=4+Dyn-K、その他は 4）")
+                        help="MTP の draft tokens per round（0 で MTP 無効、1 以上で MTP 強制有効、未指定時は shelf-compute のモデル既定）")
     parser.add_argument("--spec-verify-budget", type=int, default=0,
                         help="投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動）")
     parser.add_argument("--spec-budget-policy", default="auto",
@@ -1766,12 +1522,25 @@ def parse_args(argv=None):
             parser.error(
                 "--kv-tier-dir requires single-rank single-replica execution "
                 "(--data-parallel 1, --tensor-parallel 1, --expert-parallel 1, --pipeline-parallel 1)")
+    if opts.mtp_drafts is not None and opts.mtp_drafts < 0:
+        parser.error("--mtp-drafts must be >= 0")
+    if opts.mtp_drafts == 0:
+        if opts.mtp is True:
+            parser.error("--mtp and --mtp-drafts 0 are mutually exclusive")
+        opts.mtp = False
+    elif opts.mtp_drafts is not None and opts.mtp_drafts > 0:
+        if opts.mtp is False:
+            parser.error("--no-mtp and --mtp-drafts > 0 are mutually exclusive")
+        if opts.mtp is None:
+            opts.mtp = True
     if opts.mtp_dir is not None and not opts.mtp_dir.strip():
         parser.error("--mtp-dir must be a non-empty path")
-    if opts.mtp_dir is not None and (
-            opts.mtp is not True or opts.data_parallel != 1 or opts.tensor_parallel != 1 or
-            opts.expert_parallel != 1 or opts.pipeline_parallel != 1):
-        parser.error("--mtp-dir requires --mtp on one device")
+    if opts.mtp_dir is not None:
+        if (opts.mtp is False or opts.data_parallel != 1 or opts.tensor_parallel != 1 or
+                opts.expert_parallel != 1 or opts.pipeline_parallel != 1):
+            parser.error("--mtp-dir requires --mtp on one device")
+        if opts.mtp is None:
+            opts.mtp = True
     if not 1 <= opts.dflash2_drafts <= 15:
         parser.error("--dflash2-drafts must be between 1 and 15")
     if opts.dflash2_tree_budget not in (0, "auto") and not (
@@ -1779,8 +1548,6 @@ def parse_args(argv=None):
         parser.error("serve tree budget must include all draft positions and be at most 32")
     if opts.dflash2_model_dir and opts.dflash2_tree_budget == "auto" and opts.dflash2_drafts != 7:
         parser.error("--dflash2-tree-budget auto requires 7 drafts")
-    if opts.mtp_drafts is not None and opts.mtp_drafts < 1:
-        parser.error("--mtp-drafts must be >= 1")
     if opts.spec_verify_budget < 0 or opts.spec_verify_budget > 8192:
         parser.error("--spec-verify-budget must be between 0 and 8192")
     if opts.mtp is True and opts.dflash2_model_dir:
@@ -1890,32 +1657,68 @@ def resolve_vision_enabled(opts) -> bool:
     return getattr(opts, "vision", False) or os.environ.get("SHELF_VISION") == "1"
 
 
-def speculative_meta(opts) -> dict | None:
+def speculative_meta(opts, capabilities=None) -> dict | None:
+    cap_mode = getattr(capabilities, "spec_mode", None) if capabilities is not None else None
+    if isinstance(cap_mode, str) and cap_mode:
+        if cap_mode == "off":
+            return None
+        if cap_mode == "dfly2":
+            drafts = getattr(capabilities, "spec_drafts", None)
+            adaptive = getattr(capabilities, "spec_adaptive", None)
+            return {
+                "method": "dfly2",
+                "drafts": drafts if drafts is not None else opts.dfly_drafts,
+                "adaptive": bool(opts.dfly_adaptive) if adaptive is None else bool(adaptive),
+            }
+        if cap_mode == "dflash2":
+            drafts = getattr(capabilities, "spec_drafts", None)
+            return {
+                "method": "dflash2",
+                "drafts": drafts if drafts is not None else opts.dflash2_drafts,
+            }
+        if cap_mode == "mtp":
+            drafts = getattr(capabilities, "mtp_drafts", None)
+            if drafts is None:
+                drafts = getattr(capabilities, "spec_drafts", None)
+            ngram_on = getattr(capabilities, "ngram_enabled", None)
+            if ngram_on is None:
+                single_gpu = (opts.tensor_parallel == 1 and
+                              opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
+                ngram_on = bool(not getattr(opts, "no_ngram", False) and (
+                    getattr(opts, "ngram", False) or single_gpu))
+            meta: dict = {
+                "method": "mtp",
+                "drafts": int(drafts or 0),
+                "ngram": bool(ngram_on),
+            }
+            c1_auto = getattr(capabilities, "mtp_c1_auto_drafts", None)
+            c1_dyn = getattr(capabilities, "mtp_c1_dyn_k", None)
+            if c1_dyn and c1_auto:
+                meta["c1_auto_drafts"] = int(c1_auto)
+                meta["c1_dyn_k"] = True
+            if getattr(opts, "mtp_dir", None):
+                meta["mtp_dir"] = Path(opts.mtp_dir).name
+            return meta
+        if cap_mode == "ngram":
+            drafts = getattr(capabilities, "spec_drafts", None)
+            return {
+                "method": "ngram",
+                "drafts": drafts if drafts is not None else opts.ngram_drafts,
+            }
     if opts.dfly_dir and (opts.max_concurrent_requests == 1 or os.environ.get("SHELF_HY4_BATCH_DFLY") != "0"):
         return {"method": "dfly2", "drafts": opts.dfly_drafts, "adaptive": bool(opts.dfly_adaptive)}
     if opts.dflash2_model_dir:
         return {"method": "dflash2", "drafts": opts.dflash2_drafts}
-    resolved_mtp = opts.mtp
-    config = _load_model_config(opts.model_dir)
-    if config.get("model_type") == "mistral5":
-        drafts = _mistral5_drafts(opts, config)
-        return {"method": "mtp", "drafts": drafts, "ngram": False} if drafts else None
-    if resolved_mtp is None:
-        resolved_mtp, _ = resolve_default_mtp(
-            opts, config, is_hy4=bool(getattr(opts, "is_hy4", False) or config.get("model_type") == "hy_v4_flash"))
-    if resolved_mtp:
+    if opts.mtp is True:
         single_gpu = (opts.tensor_parallel == 1 and
                       opts.expert_parallel == 1 and opts.pipeline_parallel == 1)
         ngram_on = bool(not getattr(opts, "no_ngram", False) and (
             getattr(opts, "ngram", False) or single_gpu))
-        meta: dict = {
+        meta = {
             "method": "mtp",
-            "drafts": _resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts),
+            "drafts": int(opts.mtp_drafts) if opts.mtp_drafts is not None else 0,
             "ngram": ngram_on,
         }
-        if _resolve_server_mtp_c1_auto_dyn_k(opts):
-            meta["c1_auto_drafts"] = 4
-            meta["c1_dyn_k"] = True
         if getattr(opts, "mtp_dir", None):
             meta["mtp_dir"] = Path(opts.mtp_dir).name
         return meta
@@ -1944,7 +1747,7 @@ async def _serve(opts) -> int:
         opts.prefix_cache = 0
         opts.prefix_cache_strategy = "off"
         if opts.mtp_drafts is not None and opts.mtp_drafts > 3:
-            raise SystemExit("Mistral 5 の下書き数は 1〜3 で指定してください")
+            raise SystemExit("Mistral 5 の下書き数は 0〜3 で指定してください")
     if opts.backbone_tp and (is_hy4 or non_reasoning):
         raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")
     if is_hy4:
@@ -1975,9 +1778,8 @@ async def _serve(opts) -> int:
         if opts.max_concurrent_requests > slot_limit:
             raise SystemExit(f"Hy4-flash の同時リクエスト数は {slot_limit} 以下にしてください")
         opts.max_num_batched_tokens = opts.prefill_chunk
-        opts.kv_cache_dtype, opts._kv_cache_dtype_auto = resolve_default_kv_cache_dtype(
-            config, opts.kv_cache_dtype, is_hy4=True)
-        opts.mtp, opts._mtp_auto = False, (opts.mtp is None)
+        opts._kv_cache_dtype_auto = (opts.kv_cache_dtype == "auto")
+        opts._mtp_auto = (opts.mtp is None)
         if not opts.prefix_cache or opts.prefix_cache_strategy == "off":
             opts.prefix_cache = 0
             opts.prefix_cache_strategy = "off"
@@ -1988,10 +1790,8 @@ async def _serve(opts) -> int:
             opts.prefix_cache_checkpoints = opts.max_concurrent_requests
             opts.prefix_cache_save_interval = 0
     else:
-        opts.kv_cache_dtype, opts._kv_cache_dtype_auto = resolve_default_kv_cache_dtype(
-            config, opts.kv_cache_dtype, is_hy4=False,
-            kv_tier_enabled=bool(opts.kv_tier_dir))
-        opts.mtp, opts._mtp_auto = resolve_default_mtp(opts, config, is_hy4=False)
+        opts._kv_cache_dtype_auto = (opts.kv_cache_dtype == "auto")
+        opts._mtp_auto = (opts.mtp is None)
 
     initial_max_seq_len, opts._max_seq_len_auto = resolve_default_max_seq_len_target(
         config, opts.max_seq_len, is_plamo=is_plamo, rope_factor=opts.rope_factor)
@@ -2057,6 +1857,17 @@ async def _serve(opts) -> int:
         opts.max_seq_len = cap_max_seq if cap_max_seq is not None else initial_max_seq_len
         _sync_processor_max_seq_len(processor, opts.max_seq_len)
         _sync_processor_max_seq_len(prompt_processor, opts.max_seq_len)
+    cap_kv_dtype = getattr(compute.capabilities, "kv_cache_dtype", None)
+    if isinstance(cap_kv_dtype, str) and cap_kv_dtype:
+        opts.kv_cache_dtype = cap_kv_dtype
+    elif is_hy4 and opts.kv_cache_dtype == "auto":
+        opts.kv_cache_dtype = "octave"
+    cap_kv_auto = getattr(compute.capabilities, "kv_cache_dtype_auto", None)
+    if isinstance(cap_kv_auto, bool):
+        opts._kv_cache_dtype_auto = cap_kv_auto
+    cap_mtp_auto = getattr(compute.capabilities, "mtp_auto", None)
+    if isinstance(cap_mtp_auto, bool):
+        opts._mtp_auto = cap_mtp_auto
 
     quant = config.get("quantization_config") or {}
     warm_plamo_exl3 = (is_plamo and config.get("hidden_size") == 2560
@@ -2144,7 +1955,13 @@ async def _serve(opts) -> int:
         else:
             _log(f"PLaMo EXL3 chat warmup: {time.monotonic() - started:.2f}s")
 
-    speculative = speculative_meta(opts)
+    speculative = speculative_meta(opts, compute.capabilities)
+    cap_mtp_enabled = getattr(compute.capabilities, "mtp_enabled", None)
+    resolved_mtp_enabled = (
+        cap_mtp_enabled
+        if isinstance(cap_mtp_enabled, bool)
+        else (speculative is not None and speculative.get("method") == "mtp")
+    )
 
     can_enforce_thinking = (
         not is_hy4
@@ -2334,9 +2151,8 @@ async def _serve(opts) -> int:
     if opts.dflash2_model_dir:
         _log(_banner("Speculative:", f"DFlash2 ({opts.dflash2_drafts} drafts)"))
         _log(_banner("Draft model:", Path(opts.dflash2_model_dir).name))
-    elif opts.mtp:
-        mtp_drafts = (speculative["drafts"] if speculative
-                      else _resolve_server_mtp_drafts(opts.model_dir, opts.mtp_drafts))
+    elif resolved_mtp_enabled:
+        mtp_drafts = speculative["drafts"] if speculative else 0
         parts = [f"{mtp_drafts} drafts"]
         if speculative and speculative.get("c1_dyn_k"):
             parts.append(f"c1={speculative.get('c1_auto_drafts', 4)}(dyn-k)")

@@ -47,6 +47,8 @@ def run_exl3_synthetic_check(build_dir, tmp_prefix, config, tensors_fn, bad_mul1
             '--input-ids-file', str(root / 'input.txt'),
             '--max-new-tokens', '4',
             '--max-seq-len', '128',
+            '--kv-cache-dtype', 'bf16',
+            '--no-mtp',
             '--arena-gib', '2',
             '--device', '0',
             '--temperature', '0',

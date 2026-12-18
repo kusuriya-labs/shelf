@@ -22,12 +22,14 @@ PROMPTS = [
 def run(ids, mode, logits_path=None):
     cmd = [str(compute_binary()), "--model-dir", str(model_dir()),
            "--input-ids-file", "/dev/stdin", "--max-new-tokens", "256",
-           "--max-seq-len", "512", "--arena-gib", "auto", "--device",
+           "--max-seq-len", "512", "--kv-cache-dtype", "bf16", "--arena-gib", "auto", "--device",
            os.environ.get("SHELF_TEST_DEVICE", "0"), "--temperature", "0",
            "--top-p", "1", "--top-k", "0", "--seed", "0"]
     if logits_path is not None:
         cmd += ["--dump-logits", str(logits_path)]
-    if mode != "target":
+    if mode == "target":
+        cmd.append("--no-mtp")
+    else:
         cmd += ["--dflash2-model-dir", os.environ["SHELF_DFLASH2_MODEL_DIR"],
                 "--dflash2-drafts", "7"]
     if mode == "chain":

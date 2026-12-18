@@ -104,7 +104,7 @@ void validate_hy4_serve_request(const Json &request, bool &ignore_eos) {
     }
 }
 
-void serve(Residency &gpu, int chunk, bool prefix_cache) {
+void serve(Residency &gpu, int chunk, bool prefix_cache, bool kv_dtype_auto, bool tokens_auto) {
     struct Interrupted {};
     bool stopping = false;
     Hy4PrefixSlot prefix_slot;
@@ -115,12 +115,24 @@ void serve(Residency &gpu, int chunk, bool prefix_cache) {
     size_t total_draft_rounds = 0, total_k_switches = 0;
     auto control = [&](const Json &request, int active) {
         const auto op = request.at("op").get<std::string>();
-        if (op == "ping")
+        if (op == "ping") {
+            const bool dfly_on = gpu.model.has_draft;
             reply({{"event", "pong"}, {"protocol_version", 1},
                    {"capabilities", {{"prefix_cache", prefix_cache},
                                      {"paged_kv", gpu.kv_pages_total > 0},
-                                     {"max_seq_len", gpu.tokens}}}});
-        else if (op == "stats")
+                                     {"max_seq_len", gpu.tokens},
+                                     {"max_seq_len_auto", tokens_auto},
+                                     {"kv_cache_dtype", "octave"},
+                                     {"kv_cache_dtype_auto", kv_dtype_auto},
+                                     {"kv_tier", false},
+                                     {"mtp_enabled", false},
+                                     {"mtp_auto", false},
+                                     {"mtp_drafts", 0},
+                                     {"spec_mode", dfly_on ? "dfly2" : "off"},
+                                     {"spec_drafts", dfly_on ? gpu.draft_tokens : 0},
+                                     {"spec_adaptive", dfly_on && gpu.adaptive_draft},
+                                     {"ngram_enabled", false}}}});
+        } else if (op == "stats")
             reply_stats(gpu, active >= 0, 0, total_draft_rounds, prefix_stats, last_request.draft_tokens,
                         total_k_switches, last_request.acc_ema);
         else if (op == "shutdown") {
@@ -200,7 +212,8 @@ void serve(Residency &gpu, int chunk, bool prefix_cache) {
         }
     }
 }
-void serve_batch(Residency &gpu, int chunk, bool prefix_cache, int prefill_decode_interval) {
+void serve_batch(Residency &gpu, int chunk, bool prefix_cache, int prefill_decode_interval,
+                 bool kv_dtype_auto, bool tokens_auto) {
     bool stopping = false, eof = false;
     std::string pending;
     Hy4BatchSession *session_ptr = nullptr;
@@ -225,13 +238,25 @@ void serve_batch(Residency &gpu, int chunk, bool prefix_cache, int prefill_decod
         try {
             auto request = Json::parse(line);
             auto op = request.at("op").get<std::string>();
-            if (op == "ping")
+            if (op == "ping") {
+                const bool dfly_on = gpu.model.has_draft && gpu.batch_draft;
                 reply({{"event", "pong"}, {"protocol_version", 1},
                        {"capabilities", {{"prefix_cache", prefix_cache},
                                          {"paged_kv", gpu.kv_pages_total > 0},
                                          {"prefill_decode_interval", session.prefill_decode_interval()},
-                                         {"max_seq_len", gpu.tokens}}}});
-            else if (op == "stats")
+                                         {"max_seq_len", gpu.tokens},
+                                         {"max_seq_len_auto", tokens_auto},
+                                         {"kv_cache_dtype", "octave"},
+                                         {"kv_cache_dtype_auto", kv_dtype_auto},
+                                         {"kv_tier", false},
+                                         {"mtp_enabled", false},
+                                         {"mtp_auto", false},
+                                         {"mtp_drafts", 0},
+                                         {"spec_mode", dfly_on ? "dfly2" : "off"},
+                                         {"spec_drafts", dfly_on ? gpu.draft_tokens : 0},
+                                         {"spec_adaptive", dfly_on && gpu.adaptive_draft},
+                                         {"ngram_enabled", false}}}});
+            } else if (op == "stats")
                 reply_stats(gpu, session.active(), session.queued(), session.draft_rounds(),
                             session.prefix_stats(), session.draft_tokens(), session.k_switches(), session.acceptance_ema(), &session);
             else if (op == "shutdown") { stopping = true; reply({{"event", "shutdown"}}); }
@@ -288,7 +313,7 @@ int compute(int argc, char **argv) {
             puts(
                 "shelf-compute [hy4] [inspect|reserve|generate|serve] --model-dir PATH --engram-dir PATH [--placement "
                 "PATH] [--dfly-dir PATH] [--dfly-drafts N] [--dfly-adaptive] [--moe-cpu] [--moe-host-experts N] "
-                "[--device N|N,M] [--resolve-parallel] [--max-seq-len N|auto] [--kv-pool-tokens N] [--input-ids-file PATH] "
+                "[--device N|N,M] [--resolve-parallel] [--kv-cache-dtype auto|octave] [--max-seq-len N|auto] [--kv-pool-tokens N] [--input-ids-file PATH] "
                 "[--max-new-tokens N] [--chunk N] [--prefill-decode-interval N] [--temperature T] [--seed N] "
                 "[--dump-logits PATH] [--repeats N] [--expert-parallel N] [--tensor-parallel N] "
                 "[--max-concurrent-requests N] [--batch-size N] [--batch-input-files PATH1,PATH2,...] "
@@ -299,8 +324,9 @@ int compute(int argc, char **argv) {
         bool implicit = std::string_view(argv[1]).starts_with("--");
         std::string_view mode = implicit ? "generate" : argv[1];
         Path model, engram, draft, placement;
-        size_t tokens = mode == "reserve" ? 2097152 : 4096;
-        bool tokens_auto = false;
+        size_t tokens = mode == "reserve" ? 2097152 : (mode == "serve" ? 131072 : 4096);
+        bool tokens_auto = (mode == "serve");
+        bool kv_dtype_auto = true;
         size_t kv_pool_tokens = 0;
         Path input, logits_file;
         int count = 32, chunk = 64, repeats = 1, ep = 0, tp = 1, batch_size = 1, max_concurrent = 1,
@@ -329,6 +355,13 @@ int compute(int argc, char **argv) {
                 moe_cpu = true;
                 ++i;
                 continue;
+            }
+            if (key == "--no-mtp") {
+                ++i;
+                continue;
+            }
+            if (key == "--mtp") {
+                throw std::runtime_error("Hy4-flash は --mtp に対応していません（--dfly-dir を使用してください）");
             }
             if (key == "--ja-langmix-guard") {
                 throw std::runtime_error("Hy4-flash は --ja-langmix-guard に対応していません");
@@ -423,7 +456,15 @@ int compute(int argc, char **argv) {
                     throw std::runtime_error("moe-host-experts の値が不正です");
             } else if (key == "--placement")
                 placement = value;
-            else if (key == "--max-seq-len") {
+            else if (key == "--kv-cache-dtype") {
+                if (value == "auto") {
+                    kv_dtype_auto = true;
+                } else if (value == "octave") {
+                    kv_dtype_auto = false;
+                } else {
+                    throw std::runtime_error("Hy4-flash の MLA KV は auto または octave のみ指定できます");
+                }
+            } else if (key == "--max-seq-len") {
                 if (value == "auto") {
                     tokens = 131072;
                     tokens_auto = true;
@@ -560,8 +601,8 @@ int compute(int argc, char **argv) {
                     if (auto profile = std::getenv("SHELF_HY4_PROFILE_EP");
                         profile && std::string_view(profile) == "1")
                         checkpoint.report_engram_residency("ready");
-                    if (max_concurrent == 1) serve(gpu, chunk, prefix_cache != 0);
-                    else serve_batch(gpu, chunk, prefix_cache != 0, prefill_decode_interval);
+                    if (max_concurrent == 1) serve(gpu, chunk, prefix_cache != 0, kv_dtype_auto, tokens_auto);
+                    else serve_batch(gpu, chunk, prefix_cache != 0, prefill_decode_interval, kv_dtype_auto, tokens_auto);
                 } else if (mode == "generate") {
                     gpu.upload();
                     auto populate = std::getenv("SHELF_HY4_ENGRAM_POPULATE");

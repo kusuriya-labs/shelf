@@ -26,6 +26,12 @@ enum class ModelClass : std::uint8_t {
     HunyuanDense,
 };
 
+enum class MtpMode : std::uint8_t {
+    Auto = 0,
+    ForceOn = 1,
+    ForceOff = 2,
+};
+
 struct ModelRuntimeRequest {
     std::string model_dir;
     std::string rope_factor = "auto";
@@ -52,6 +58,9 @@ struct ResolvedModelOptions {
     std::uint32_t max_seq_len = 512;
     std::uint32_t native_max_seq_len = 0;
     bool supports_rotg4_kv = false;
+    bool supports_embedded_mtp = false;
+    bool embedded_mtp_per_rank = false;
+    bool has_embedded_mtp_weights = false;
     bool fixed_auto_context = false;
     bool dflash2_host_token_ids = false;
     bool supports_looped_adapter = false;

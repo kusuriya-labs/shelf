@@ -62,6 +62,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace shelf::models {
@@ -99,6 +101,197 @@ std::string json_string_or(const nlohmann::json& obj, const char* key) {
     auto it = obj.find(key);
     if (it != obj.end() && it->is_string()) return it->get<std::string>();
     return {};
+}
+
+enum class EmbeddedMtpFamily : std::uint8_t {
+    Qwen4,
+    Qwen35Moe,
+    Qwen35Dense,
+};
+
+bool read_safetensors_header_names(const std::filesystem::path& path,
+                                   std::unordered_set<std::string>& out_names) {
+    out_names.clear();
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    std::uint8_t raw_len[8]{};
+    in.read(reinterpret_cast<char*>(raw_len), 8);
+    if (in.gcount() != 8) return false;
+    std::uint64_t header_len = 0u;
+    for (int i = 0; i < 8; ++i) {
+        header_len |= static_cast<std::uint64_t>(raw_len[i]) << (8 * i);
+    }
+    constexpr std::uint64_t kMaxHeaderBytes = 64ull * 1024ull * 1024ull;
+    if (header_len == 0u || header_len > kMaxHeaderBytes) return false;
+    std::string raw(static_cast<std::size_t>(header_len), '\0');
+    in.read(raw.data(), static_cast<std::streamsize>(header_len));
+    if (static_cast<std::uint64_t>(in.gcount()) != header_len) return false;
+    nlohmann::json header = nlohmann::json::parse(raw, nullptr, false);
+    if (header.is_discarded() || !header.is_object()) return false;
+    for (auto it = header.begin(); it != header.end(); ++it) {
+        if (it.key() != "__metadata__" && it.value().is_object()) {
+            out_names.insert(it.key());
+        }
+    }
+    return true;
+}
+
+bool is_safe_relative_shard_path(const std::string& shard) {
+    if (shard.empty()) return false;
+    const std::filesystem::path p(shard);
+    if (p.is_absolute()) return false;
+    for (const auto& part : p) {
+        if (part == "..") return false;
+    }
+    return true;
+}
+
+std::unordered_set<std::string> checkpoint_mtp_names(const std::filesystem::path& root) {
+    std::error_code ec;
+    std::unordered_map<std::string, std::unordered_set<std::string>> payloads;
+    const std::filesystem::path manifest = root / quantization::manifest::kQuantizedMetadataFile;
+    if (std::filesystem::is_regular_file(manifest, ec) && !ec) {
+        std::ifstream mf(manifest);
+        if (!mf.is_open()) return {};
+        nlohmann::json data = nlohmann::json::parse(mf, nullptr, false);
+        if (data.is_discarded() || !data.is_object()) return {};
+        auto tensors_it = data.find("tensors");
+        if (tensors_it == data.end() || !tensors_it->is_object()) return {};
+        for (auto it = tensors_it->begin(); it != tensors_it->end(); ++it) {
+            if (!it.key().starts_with("mtp.") || !it.value().is_object()) continue;
+            const auto& desc = it.value();
+            std::unordered_set<std::string> refs;
+            auto collect_ref = [&](const nlohmann::json& entry) {
+                if (!entry.is_object()) return;
+                auto t_it = entry.find("tensor");
+                if (t_it != entry.end() && t_it->is_string()) {
+                    refs.insert(t_it->get<std::string>());
+                }
+            };
+            auto p_it = desc.find("payloads");
+            if (p_it != desc.end()) {
+                if (!p_it->is_array()) return {};
+                for (const auto& entry : *p_it) collect_ref(entry);
+            } else {
+                for (auto vit = desc.begin(); vit != desc.end(); ++vit) {
+                    collect_ref(vit.value());
+                }
+            }
+            if (refs.empty()) return {};
+            payloads.emplace(it.key(), std::move(refs));
+        }
+        if (payloads.empty()) return {};
+    }
+
+    std::unordered_set<std::string> physical_names;
+    const std::filesystem::path index = root / "model.safetensors.index.json";
+    ec.clear();
+    if (std::filesystem::is_regular_file(index, ec)) {
+        std::ifstream idx(index);
+        if (!idx.is_open()) return {};
+        nlohmann::json data = nlohmann::json::parse(idx, nullptr, false);
+        if (data.is_discarded() || !data.is_object()) return {};
+        auto wm_it = data.find("weight_map");
+        if (wm_it == data.end() || !wm_it->is_object()) return {};
+        std::unordered_set<std::string> wanted;
+        if (!payloads.empty()) {
+            for (const auto& [logical, refs] : payloads) {
+                (void)logical;
+                wanted.insert(refs.begin(), refs.end());
+            }
+        } else {
+            for (auto it = wm_it->begin(); it != wm_it->end(); ++it) {
+                if (it.key().starts_with("mtp.")) wanted.insert(it.key());
+            }
+        }
+        std::unordered_map<std::string, std::unordered_set<std::string>> shards;
+        for (const auto& name : wanted) {
+            auto wit = wm_it->find(name);
+            if (wit == wm_it->end() || !wit->is_string()) return {};
+            const std::string shard = wit->get<std::string>();
+            if (!is_safe_relative_shard_path(shard)) return {};
+            shards[shard].insert(name);
+        }
+        for (const auto& [shard, keys] : shards) {
+            std::unordered_set<std::string> shard_names;
+            if (!read_safetensors_header_names(root / shard, shard_names)) return {};
+            for (const auto& key : keys) {
+                if (shard_names.find(key) == shard_names.end()) return {};
+            }
+        }
+        physical_names = std::move(wanted);
+    } else {
+        if (!read_safetensors_header_names(root / "model.safetensors", physical_names)) {
+            return {};
+        }
+    }
+
+    std::unordered_set<std::string> out;
+    if (!payloads.empty()) {
+        for (const auto& [logical, refs] : payloads) {
+            bool all_present = true;
+            for (const auto& ref : refs) {
+                if (physical_names.find(ref) == physical_names.end()) {
+                    all_present = false;
+                    break;
+                }
+            }
+            if (all_present) out.insert(logical);
+        }
+        return out;
+    }
+    for (const auto& name : physical_names) {
+        if (name.starts_with("mtp.")) out.insert(name);
+    }
+    return out;
+}
+
+bool checkpoint_has_embedded_mtp(const std::string& model_dir, EmbeddedMtpFamily family) {
+    const auto names = checkpoint_mtp_names(std::filesystem::path(model_dir));
+    if (names.find("mtp.pre_fc_norm_hidden.weight") == names.end() ||
+        names.find("mtp.pre_fc_norm_embedding.weight") == names.end()) {
+        return false;
+    }
+    auto has_proj = [&](const char* key) {
+        const std::string prefix = std::string("mtp.") + key;
+        return names.find(prefix + ".weight") != names.end() ||
+               names.find(prefix + ".trellis") != names.end() ||
+               names.find(prefix + ".int8_w32") != names.end();
+    };
+    static constexpr const char* kCommonAttn[] = {
+        "layers.0.self_attn.q_proj",
+        "layers.0.self_attn.k_proj",
+        "layers.0.self_attn.v_proj",
+        "layers.0.self_attn.o_proj",
+    };
+    for (const char* key : kCommonAttn) {
+        if (!has_proj(key)) return false;
+    }
+    if (family == EmbeddedMtpFamily::Qwen4) {
+        return has_proj("fc_hidden") && has_proj("fc_embedding");
+    }
+    if (!has_proj("fc")) return false;
+    if (family == EmbeddedMtpFamily::Qwen35Dense) {
+        for (const auto& name : names) {
+            if (name.starts_with("mtp.layers.") && !name.starts_with("mtp.layers.0.")) {
+                return false;
+            }
+        }
+        static constexpr const char* kDenseRequired[] = {
+            "norm",
+            "layers.0.input_layernorm",
+            "layers.0.post_attention_layernorm",
+            "layers.0.mlp.gate_proj",
+            "layers.0.mlp.up_proj",
+            "layers.0.mlp.down_proj",
+            "layers.0.self_attn.q_norm",
+            "layers.0.self_attn.k_norm",
+        };
+        for (const char* key : kDenseRequired) {
+            if (!has_proj(key)) return false;
+        }
+    }
+    return true;
 }
 
 using ParallelEncoding = quantization::manifest::QuantizedEncoding;
@@ -1612,6 +1805,8 @@ Result<ModelProbeResult> qwen4_probe(const std::string& model_dir, const ConfigJ
     ModelProbeResult res;
     res.capabilities = make_qwen4_capabilities(tc.value(), is_moe_fp8);
     res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
+    res.capabilities.spec.has_embedded_mtp_weights =
+        checkpoint_has_embedded_mtp(model_dir, EmbeddedMtpFamily::Qwen4);
     res.model_class = is_moe_fp8 ? ModelClass::Qwen4Moe : ModelClass::Qwen4Exp;
     res.geometry.hidden_size = tc.value().hidden_size;
     res.geometry.vocab_size = tc.value().vocab_size;
@@ -1752,6 +1947,8 @@ Result<ModelProbeResult> qwen35_moe_probe(const std::string& model_dir, const Co
     ModelProbeResult res;
     res.capabilities = make_qwen35_moe_capabilities(tc.value().tie_word_embeddings);
     res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
+    res.capabilities.spec.has_embedded_mtp_weights =
+        checkpoint_has_embedded_mtp(model_dir, EmbeddedMtpFamily::Qwen35Moe);
     res.model_class = ModelClass::Moe;
     res.geometry.hidden_size = tc.value().hidden_size;
     res.geometry.vocab_size = tc.value().vocab_size;
@@ -1857,6 +2054,8 @@ Result<ModelProbeResult> qwen35_dense_probe(const std::string& model_dir,
     ModelProbeResult res;
     res.capabilities = make_qwen35_dense_capabilities(tc.value().tie_word_embeddings);
     res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
+    res.capabilities.spec.has_embedded_mtp_weights =
+        checkpoint_has_embedded_mtp(model_dir, EmbeddedMtpFamily::Qwen35Dense);
     res.model_class = ModelClass::Dense;
     res.geometry.hidden_size = tc.value().hidden_size;
     res.geometry.vocab_size = tc.value().vocab_size;

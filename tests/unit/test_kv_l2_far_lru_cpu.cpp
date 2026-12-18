@@ -198,8 +198,10 @@ void test_compute_cli_parse() {
                                   "--kv-l2-cache-mb", "64"},
                                  opts);
         check(rc == kComputeParseOk, "cli valid options");
-        check(!opts.mtp && opts.kv_cache_dtype == "bf16" && !opts.max_seq_len_auto &&
-              opts.max_seq_len == 512ul, "compute defaults remain BF16 AR with 512 tokens");
+        check(opts.mtp_mode == shelf::models::MtpMode::Auto && !opts.mtp &&
+              opts.kv_cache_dtype == "auto" && opts.kv_cache_dtype_auto &&
+              opts.max_seq_len_auto && opts.max_seq_len == 0ul,
+              "compute defaults use unified auto KV, auto MTP, and auto max_seq_len");
         check(opts.kv_vram_tokens == 262144ul, "cli kv_vram_tokens");
         check(opts.kv_vram_sink_tokens == 1024ul, "cli kv_vram_sink_tokens");
         check(opts.kv_l2_cache.mode == FarLruMode::FixedMb && opts.kv_l2_cache.max_mb == 64u,

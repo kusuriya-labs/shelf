@@ -75,45 +75,12 @@ int main(int argc, char** argv) {
     }
 
     shelf::models::ModelRuntimeRequest requested;
-    requested.model_dir = opt.model_dir;
-    requested.rope_factor = opt.rope_factor;
-    requested.max_seq_len = opt.max_seq_len_auto ? 0u : static_cast<uint32_t>(opt.max_seq_len);
-    requested.tensor_parallel = static_cast<uint32_t>(opt.tp);
-    requested.expert_parallel = static_cast<uint32_t>(opt.expert_parallel);
-    requested.pipeline_parallel = static_cast<uint32_t>(opt.pipeline_parallel);
-    requested.mtp = opt.mtp;
-    requested.mtp_drafts = static_cast<uint32_t>(opt.mtp_drafts);
-    requested.dflash2 = shelf::app::compute_dflash_enabled(opt);
-    requested.dflash2_drafts = static_cast<uint32_t>(opt.dflash2_drafts);
-    if (opt.mtp && opt.tp > 1) {
-        requested.private_target_weights = true;
-        requested.private_target_lm_head = opt.mtp;
-    }
-    if (shelf::app::compute_dflash_enabled(opt) && opt.tp > 1) {
-        requested.private_target_weights = opt.mtp;
-        requested.private_target_lm_head = opt.mtp;
-    }
-    auto resolved_result = shelf::models::resolve_model_options(requested);
-    if (!resolved_result.ok()) {
-        fprintf(stderr, "%s\n", resolved_result.status().message().c_str());
+    shelf::models::ResolvedModelOptions resolved;
+    std::string resolve_error;
+    if (shelf::app::resolve_compute_default_options(opt, requested, resolved, &resolve_error) !=
+        shelf::app::kComputeParseOk) {
+        fprintf(stderr, "%s\n", resolve_error.c_str());
         return 1;
-    }
-    shelf::models::ResolvedModelOptions resolved = resolved_result.release();
-    if (opt.kv_cache_dtype == "auto") {
-        if (resolved.supports_rotg4_kv) {
-            opt.kv_cache_dtype = opt.kv_tier_dir.empty() ? "rotg4:k4v4" : "rotg4:k4v4:s0";
-        } else {
-            opt.kv_cache_dtype = "bf16";
-        }
-    }
-    if (opt.max_seq_len_auto) {
-        uint32_t target_max_seq = shelf::runtime::kDefaultAutoMaxSeqLenCap;
-        if (resolved.native_max_seq_len != 0u) {
-            target_max_seq = std::min(target_max_seq, resolved.native_max_seq_len);
-        }
-        opt.max_seq_len = target_max_seq;
-        requested.max_seq_len = target_max_seq;
-        resolved.max_seq_len = target_max_seq;
     }
 
     shelf::engine::ComputeConfig config;
@@ -125,13 +92,14 @@ int main(int argc, char** argv) {
         ? opt.dflash2_model_dir : std::string();
     config.enable_vision = shelf::app::compute_vision_enabled(opt);
     config.mtp = opt.mtp;
+    config.mtp_auto = opt.mtp_auto;
     config.mtp_dir = opt.mtp_dir;
     config.mtp_serve = opt.serve_stdio;
     config.sampled_ids_only =
         opt.serve_stdio || ((opt.tp > 1 || opt.expert_parallel > 1) && opt.dump_logits_path.empty());
     config.require_exact_logits = !opt.dump_logits_path.empty();
     config.mtp_drafts = resolved.mtp_drafts;
-    config.mtp_drafts_explicit = opt.mtp_drafts != 0;
+    config.mtp_drafts_explicit = opt.mtp_drafts_explicit && !opt.mtp_drafts_zero;
     config.mtp_window = static_cast<uint32_t>(opt.mtp_window);
     config.mtp_sink = static_cast<uint32_t>(opt.mtp_sink);
     config.spec_verify_budget = static_cast<uint32_t>(opt.spec_verify_budget);
@@ -143,6 +111,7 @@ int main(int argc, char** argv) {
     config.ngram.stats = opt.ngram_stats != 0;
     config.max_seq_len = static_cast<uint32_t>(opt.max_seq_len);
     config.max_seq_len_auto = opt.max_seq_len_auto && !resolved.fixed_auto_context;
+    config.max_seq_len_requested_auto = opt.max_seq_len_auto;
     config.max_concurrent_requests = static_cast<uint32_t>(opt.max_concurrent_requests);
     config.prefill_decode_interval = static_cast<uint32_t>(opt.prefill_decode_interval);
     if (opt.arena_gib_auto) {
@@ -173,6 +142,7 @@ int main(int argc, char** argv) {
             ? shelf::kernel::KVCacheDType::FP8_E4M3
             : shelf::kernel::KVCacheDType::BF16;
     }
+    config.kv_cache_dtype_auto = opt.kv_cache_dtype_auto;
     config.verify_weights = opt.verify_weights != 0;
     config.tp_combine_f32 = static_cast<uint32_t>(opt.tp_combine_f32);
     config.decode_backend = opt.decode_backend;

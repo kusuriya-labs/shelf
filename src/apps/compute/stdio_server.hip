@@ -1,4 +1,5 @@
 #include "stdio_server.h"
+#include "compute_cli.h"
 #include "jsonl_input.h"
 #include "stdio_request_parse.h"
 
@@ -358,6 +359,18 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 if (request.contains("batch_frames") && request["batch_frames"].is_boolean()) {
                     batch_frames = request["batch_frames"].get<bool>();
                 }
+                const auto& cfg = runtime.config();
+                const bool mtp_on = serve->mtp_enabled();
+                const bool dflash_on = serve->dflash_enabled();
+                const bool ngram_on = cfg.ngram.enabled;
+                const char* spec_mode = dflash_on
+                    ? "dflash2"
+                    : (mtp_on ? "mtp" : (ngram_on ? "ngram" : "off"));
+                const uint32_t spec_drafts = dflash_on
+                    ? serve->dflash_drafts()
+                    : (mtp_on ? serve->mtp_drafts()
+                              : (ngram_on ? cfg.ngram.num_drafts : 0u));
+                const uint32_t c1_auto_drafts = serve->mtp_c1_auto_drafts();
                 nlohmann::json capabilities = {
                     {"prefix_cache", runtime.prefix_cache_active()},
                     {"prefix_cache_checkpoints", runtime.prefix_cache_checkpoints()},
@@ -365,7 +378,20 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"prefix_cache_policy",
                      shelf::runtime::prefix_cache_policy_name(runtime.prefix_cache_policy())},
                     {"prefix_cache_host_bytes", runtime.prefix_cache_host_bytes()},
-                    {"max_seq_len", runtime.config().max_seq_len},
+                    {"max_seq_len", cfg.max_seq_len},
+                    {"max_seq_len_auto", cfg.max_seq_len_requested_auto},
+                    {"kv_cache_dtype",
+                     format_kv_cache_dtype(cfg.kv_cache_dtype, cfg.rotg4_kv_format)},
+                    {"kv_cache_dtype_auto", cfg.kv_cache_dtype_auto},
+                    {"kv_tier", runtime.kv_tier_active()},
+                    {"mtp_enabled", mtp_on},
+                    {"mtp_auto", cfg.mtp_auto},
+                    {"mtp_drafts", serve->mtp_drafts()},
+                    {"mtp_c1_auto_drafts", c1_auto_drafts},
+                    {"mtp_c1_dyn_k", c1_auto_drafts > 0u},
+                    {"spec_mode", spec_mode},
+                    {"spec_drafts", spec_drafts},
+                    {"ngram_enabled", ngram_on},
                     {"systemone", runtime.systemone_active()},
                     {"vision_supported", serve->vision_supported()},
                     {"vision_gpu", serve->vision_gpu_active()},

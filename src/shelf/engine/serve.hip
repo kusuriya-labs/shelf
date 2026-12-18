@@ -3428,7 +3428,27 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
 }
 
 bool ServeController::mtp_enabled() const noexcept { return impl_->mtp.enabled; }
+uint32_t ServeController::mtp_drafts() const noexcept {
+    return impl_->mtp.enabled ? impl_->mtp.drafts : 0u;
+}
+uint32_t ServeController::mtp_c1_auto_drafts() const noexcept {
+    if (!impl_->mtp.enabled || !impl_->mtp.c1_auto_candidate ||
+        impl_->state.executor().mcu_mtp_runtime == nullptr) {
+        return 0u;
+    }
+    const uint32_t eff_budget = impl_->mtp_effective_verify_budget();
+    const auto policy = shelf::runtime::gpu_mcu::resolve_mcu_mtp_c1_auto_policy(
+        impl_->mtp.drafts, false, serve_mcu_mtp_mode(),
+        shelf::runtime::gpu_mcu::read_mcu_mtp_dyn_k_env(), eff_budget);
+    return policy.dyn_k ? policy.drafts : 0u;
+}
+bool ServeController::mtp_c1_dyn_k_active() const noexcept {
+    return mtp_c1_auto_drafts() > 0u;
+}
 bool ServeController::dflash_enabled() const noexcept { return impl_->config.dflash_enabled; }
+uint32_t ServeController::dflash_drafts() const noexcept {
+    return impl_->config.dflash_enabled ? impl_->config.dflash_drafts : 0u;
+}
 bool ServeController::vision_supported() const noexcept { return impl_->vision_supported(); }
 bool ServeController::vision_gpu_active() const noexcept { return impl_->vision_gpu_active(); }
 bool ServeController::has_inflight() const noexcept { return !impl_->inflight.empty(); }

@@ -34,6 +34,7 @@ def make_argv() -> list[str]:
         "--page-tokens", "16",
         "--device", os.environ.get("SHELF_TEST_DEVICE", "0"),
         "--kv-cache-dtype", "bf16",
+        "--no-mtp",
     ]
 
 

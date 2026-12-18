@@ -2,6 +2,7 @@
 #include "jsonl_input.h"
 
 #include <shelf/io/token_ids.h>
+#include <shelf/models/model_policy.h>
 #include <shelf/models/mistral5/backend.h>
 #include <shelf/models/mistral5/cli.h>
 #include <shelf/models/mistral5/serve_request.h>
@@ -54,11 +55,13 @@ void print_usage(FILE* f) {
         "usage: shelf-compute mistral5 [serve] --model-dir DIR [options]\n"
         "  --model-dir DIR          Mistral 5 model directory (params.json)\n"
         "  --device LIST            Comma-separated GPU indices (TP=1/2/4)\n"
-        "  --max-seq-len N          Maximum sequence length (default: 4096)\n"
+        "  --max-seq-len N|auto   Maximum sequence length or auto (default: auto, up to 4096)\n"
         "  --max-batch-rows N       Prefill chunk batch rows (default: 512)\n"
         "  --kv-cache-dtype MODE    auto|fp8|bf16 (default: auto)\n"
         "  --dcp MODE               auto|on|off Decode Context Parallelism (default: auto)\n"
         "  --mk MODE                auto|on|off Fused Decode Megakernel (default: auto)\n"
+        "  --mtp                    Force-enable embedded MTP drafter (default: auto)\n"
+        "  --no-mtp                 Disable embedded MTP drafter\n"
         "  --mtp-drafts N           Max MTP draft depth 0..3 (-1=auto via SHELF_MISTRAL5_MTP_DRAFTS)\n"
         "  --dyn-k MODE             auto|on|off Unified Host Dyn-K (default: auto)\n"
         "  --max-concurrent-requests N  Concurrent continuous-batching slots 1..16 (default: 1)\n"
@@ -178,7 +181,22 @@ Json make_cancelled_pending_event(const PendingRequest& req) {
     return ev;
 }
 
-int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
+std::string resolve_mistral5_kv_cache_dtype(const Mistral5Config& cfg,
+                                            std::string_view requested) {
+    if (requested == "bf16") return "bf16";
+    if (requested == "fp8") return "fp8";
+    return (cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && cfg.head_dim == 256u) ? "fp8" : "bf16";
+}
+
+struct Mistral5ServeMeta {
+    std::uint32_t max_seq_len = 4096u;
+    bool max_seq_len_auto = true;
+    bool kv_dtype_auto = true;
+    bool mtp_auto = true;
+};
+
+int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
+    const std::uint32_t max_seq_len = meta.max_seq_len;
     const std::uint32_t max_conc = exec.max_concurrent_requests();
     const bool use_multi_slot = (max_conc > 1u);
     bool batch_frames = false;
@@ -194,6 +212,35 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
         if (prior_sigpipe != SIG_ERR) std::signal(SIGPIPE, prior_sigpipe);
     };
 
+    auto make_capabilities = [&]() -> Json {
+        const bool fp8_kv = !exec.residency().ranks.empty() &&
+                            exec.residency().ranks[0].state.fp8_kv_cache;
+        const bool mtp_on = exec.mtp_enabled();
+        const std::uint32_t mtp_d = mtp_on ? exec.max_mtp_drafts() : 0u;
+        return {
+            {"prefix_cache", false},
+            {"min_p", true},
+            {"batch_frames", true},
+            {"max_seq_len", max_seq_len},
+            {"max_seq_len_auto", meta.max_seq_len_auto},
+            {"max_concurrent_requests", max_conc},
+            {"reconfigure", true},
+            {"kv_cache_dtype", fp8_kv ? "fp8" : "bf16"},
+            {"kv_cache_dtype_auto", meta.kv_dtype_auto},
+            {"kv_tier", false},
+            {"mtp", mtp_on},
+            {"mtp_enabled", mtp_on},
+            {"mtp_auto", meta.mtp_auto},
+            {"mtp_drafts", mtp_d},
+            {"max_mtp_drafts", exec.max_mtp_drafts()},
+            {"dyn_k", exec.dyn_k_enabled()},
+            {"spec_mode", mtp_on ? "mtp" : "off"},
+            {"spec_drafts", mtp_d},
+            {"ngram_enabled", false},
+            {"reasoning_effort", Json::array({"low", "high", "max"})},
+        };
+    };
+
     reply_json({
         {"event", "ready"},
         {"protocol_version", 1},
@@ -201,17 +248,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
         {"vocab_size", exec.config().vocab_size},
         {"max_seq_len", max_seq_len},
         {"max_concurrent_requests", max_conc},
-        {"capabilities", {
-            {"prefix_cache", false},
-            {"min_p", true},
-            {"batch_frames", true},
-            {"max_concurrent_requests", max_conc},
-            {"reconfigure", true},
-            {"mtp", exec.mtp_enabled()},
-            {"max_mtp_drafts", exec.max_mtp_drafts()},
-            {"dyn_k", exec.dyn_k_enabled()},
-            {"reasoning_effort", Json::array({"low", "high", "max"})},
-        }},
+        {"capabilities", make_capabilities()},
     });
 
     shelf::app::JsonlInput input{STDIN_FILENO};
@@ -345,14 +382,7 @@ int run_serve_loop(Executor& exec, std::uint32_t max_seq_len) {
                 reply_json({
                     {"event", "pong"},
                     {"protocol_version", 1},
-                    {"capabilities", {
-                        {"prefix_cache", false},
-                        {"min_p", true},
-                        {"batch_frames", true},
-                        {"max_seq_len", max_seq_len},
-                        {"max_concurrent_requests", max_conc},
-                        {"reconfigure", true},
-                    }},
+                    {"capabilities", make_capabilities()},
                 });
                 continue;
             }
@@ -762,8 +792,11 @@ int compute(int argc, char** argv) {
     std::string dcp_arg = "auto";
     std::string dyn_k_arg = "auto";
     std::string mk_arg = "auto";
+    shelf::models::MtpMode mtp_mode = shelf::models::MtpMode::Auto;
     std::int32_t mtp_drafts = -1;
+    bool mtp_drafts_explicit = false;
     std::uint32_t max_seq_len = 4096u;
+    bool max_seq_len_auto = true;
     std::uint32_t max_batch_rows = kDefaultMistral5MaxBatchRows;
     if (const char* env_br = std::getenv("SHELF_MISTRAL5_MAX_BATCH_ROWS");
         env_br != nullptr && *env_br != '\0') {
@@ -831,6 +864,10 @@ int compute(int argc, char** argv) {
             const char* v = need("--mk");
             if (v == nullptr) return 2;
             mk_arg = v;
+        } else if (arg == "--mtp") {
+            mtp_mode = shelf::models::MtpMode::ForceOn;
+        } else if (arg == "--no-mtp") {
+            mtp_mode = shelf::models::MtpMode::ForceOff;
         } else if (arg == "--mtp-drafts") {
             const char* v = need("--mtp-drafts");
             if (v == nullptr) return 2;
@@ -838,13 +875,20 @@ int compute(int argc, char** argv) {
             const long parsed = std::strtol(v, &end, 10);
             if (end == v || *end != '\0' || parsed < -1 || parsed > 3) return 2;
             mtp_drafts = static_cast<std::int32_t>(parsed);
+            mtp_drafts_explicit = (parsed >= 0);
         } else if (arg == "--dyn-k") {
             const char* v = need("--dyn-k");
             if (v == nullptr) return 2;
             dyn_k_arg = v;
         } else if (arg == "--max-seq-len") {
             const char* v = need("--max-seq-len");
-            if (v == nullptr || !parse_u32(v, max_seq_len) || max_seq_len == 0u) return 2;
+            if (v == nullptr) return 2;
+            if (std::string_view(v) == "auto") {
+                max_seq_len_auto = true;
+            } else {
+                if (!parse_u32(v, max_seq_len) || max_seq_len == 0u) return 2;
+                max_seq_len_auto = false;
+            }
         } else if (arg == "--max-batch-rows") {
             const char* v = need("--max-batch-rows");
             if (v == nullptr || !parse_u32(v, max_batch_rows) || max_batch_rows == 0u) return 2;
@@ -889,10 +933,29 @@ int compute(int argc, char** argv) {
         }
     }
 
+    if (mtp_drafts_explicit && mtp_drafts == 0 && mtp_mode == shelf::models::MtpMode::ForceOn) {
+        std::fprintf(stderr, "mistral5: --mtp and --mtp-drafts 0 are mutually exclusive\n");
+        return 2;
+    }
+    if (mtp_drafts_explicit && mtp_drafts > 0 && mtp_mode == shelf::models::MtpMode::ForceOff) {
+        std::fprintf(stderr, "mistral5: --no-mtp and --mtp-drafts > 0 are mutually exclusive\n");
+        return 2;
+    }
+    if (mtp_mode == shelf::models::MtpMode::ForceOff) {
+        mtp_drafts = 0;
+    } else if (mtp_mode == shelf::models::MtpMode::Auto) {
+        if (mtp_drafts_explicit && mtp_drafts == 0) {
+            mtp_mode = shelf::models::MtpMode::ForceOff;
+        } else if (mtp_drafts_explicit && mtp_drafts > 0) {
+            mtp_mode = shelf::models::MtpMode::ForceOn;
+        }
+    }
+
     if (kv_dtype != "auto" && kv_dtype != "fp8" && kv_dtype != "bf16") {
         std::fprintf(stderr, "mistral5: invalid --kv-cache-dtype\n");
         return 2;
     }
+    const bool kv_dtype_auto = (kv_dtype == "auto");
     if (arena_gib >= static_cast<double>(std::numeric_limits<std::size_t>::max()) / (1ull << 30)) return 2;
     if (model_dir.empty()) {
         print_usage(stderr);
@@ -909,26 +972,37 @@ int compute(int argc, char** argv) {
     for (auto it = devices.begin(); it != devices.end(); ++it) {
         if (std::find(devices.begin(), it, *it) != it) return 2;
     }
-    if (resolve_parallel || kv_dtype == "fp8") {
+    {
         auto cfg_res = read_config(model_dir);
         if (!cfg_res.ok()) {
             std::fprintf(stderr, "%s\n", cfg_res.status().message().c_str());
             return 1;
         }
-        const std::uint32_t tp = static_cast<std::uint32_t>(devices.size());
-        auto plan = plan_tp_sharding(cfg_res.value(), tp, 0u);
-        if (!plan.ok()) {
-            std::fprintf(stderr, "%s\n", plan.status().message().c_str());
-            return 1;
-        }
         const auto& cfg = cfg_res.value();
+        if (resolve_parallel) {
+            const std::uint32_t tp = static_cast<std::uint32_t>(devices.size());
+            auto plan = plan_tp_sharding(cfg, tp, 0u);
+            if (!plan.ok()) {
+                std::fprintf(stderr, "%s\n", plan.status().message().c_str());
+                return 1;
+            }
+            std::printf("{\"tensor_parallel\":%u,\"expert_parallel\":1,\"backbone_tp\":0}\n", tp);
+            return 0;
+        }
         if (kv_dtype == "fp8" && !(cfg.dsa.enabled && cfg.dsa.fp8_kv_cache && cfg.head_dim == 256u)) {
             std::fprintf(stderr, "mistral5: FP8 KV is unavailable for this model\n");
             return 2;
         }
-        if (resolve_parallel) {
-            std::printf("{\"tensor_parallel\":%u,\"expert_parallel\":1,\"backbone_tp\":0}\n", tp);
-            return 0;
+        kv_dtype = resolve_mistral5_kv_cache_dtype(cfg, kv_dtype);
+        if (max_seq_len_auto) {
+            max_seq_len = cfg.max_position_embeddings > 0u
+                ? std::min<std::uint32_t>(cfg.max_position_embeddings, 4096u)
+                : 4096u;
+        }
+        if (mtp_mode == shelf::models::MtpMode::ForceOn &&
+            (!cfg.mtp.enabled || cfg.mtp.n_layers == 0u || cfg.mtp.depth == 0u)) {
+            std::fprintf(stderr, "mistral5: MTP requested (--mtp) but checkpoint has no MTP weights\n");
+            return 1;
         }
     }
 
@@ -957,7 +1031,7 @@ int compute(int argc, char** argv) {
         ? static_cast<std::size_t>(arena_gib * 1024.0 * 1024.0 * 1024.0)
         : 0u;
     ropts.force_bf16_kv = (kv_dtype == "bf16");
-    ropts.enable_mtp = (mtp_drafts != 0);
+    ropts.enable_mtp = (mtp_mode != shelf::models::MtpMode::ForceOff && mtp_drafts != 0);
     ropts.dcp_mode = dcp_mode_res.value();
     ropts.mk_mode = mk_res.value();
 
@@ -982,8 +1056,17 @@ int compute(int argc, char** argv) {
         }
         return rc;
     };
+    if (mtp_mode == shelf::models::MtpMode::ForceOn && !exec->mtp_enabled()) {
+        std::fprintf(stderr, "mistral5: MTP requested (--mtp) but checkpoint has no MTP weights\n");
+        return finish(1);
+    }
     if (serve_mode) {
-        const int rc = run_serve_loop(*exec, max_seq_len);
+        Mistral5ServeMeta serve_meta{};
+        serve_meta.max_seq_len = max_seq_len;
+        serve_meta.max_seq_len_auto = max_seq_len_auto;
+        serve_meta.kv_dtype_auto = kv_dtype_auto;
+        serve_meta.mtp_auto = (mtp_mode == shelf::models::MtpMode::Auto);
+        const int rc = run_serve_loop(*exec, serve_meta);
         return finish(rc);
     }
 

@@ -65,6 +65,7 @@ struct SpecDecodeCapabilities {
     bool dflash2_supports_private_weights = true;
     std::uint32_t dflash2_max_drafts = 0u;
     bool supports_embedded_drafter = false;
+    bool has_embedded_mtp_weights = false;
     std::uint32_t default_mtp_drafts = 7u;
     std::uint32_t embedded_drafter_hidden_width = 0u;
     bool embedded_drafter_per_rank = false;

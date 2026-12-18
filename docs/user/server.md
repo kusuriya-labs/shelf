@@ -8,7 +8,7 @@
     --port 8123
 ```
 
-[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば自動で使う。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力、構造化出力、思考予算、外部の投機モデル、プレフィックスキャッシュには対応しない。
+[Mistral 5](compute.md#mistral-5-のテキスト生成) のチャットには配布の `tekken.json` と Python の `regex` パッケージも必要。例として `build/shelf-server --model-dir /path/to/model --device 0,1 --port 8123` で起動できる。各レプリカの `--max-concurrent-requests` は 1〜16（既定 4）で、自動コンテキスト長の上限は 4096 トークン。内蔵 MTP があれば `shelf-compute` 側の既定解決により自動で使う。`--mtp-drafts` で下書きの上限を 1〜3 に指定し、`--no-mtp` または `--mtp-drafts 0` で無効にできる。Chat Completions の既定値は `temperature=1`、`top_p=1`、`min_p=0.005`、`reasoning_effort=high`（指定可能な値は `low`、`high`、`max`）。画像入力、構造化出力、思考予算、外部の投機モデル、プレフィックスキャッシュには対応しない。
 
 Qwen3.8-Flash-Next EXL3-INT8 の単一 GPU 配信では `--moe-cpu` を指定できる。コールドエキスパートの個数と実行用 VRAM の設定は [shelf-compute](compute.md#qwen38-flash-next--hy4-flash-の-cpu-併用) を参照。
 
@@ -75,7 +75,7 @@ Concurrency:        4
 Token budget:       8192
 KV dtype:           rotg4:k4v4 (auto)
 Prefix cache:       enabled (strategy=radix, policy=geometric, checkpoints=auto -> 16, host_ram=1.20 GiB, save_interval=4096, capabilities.prefix_cache=true)
-Speculative:        MTP (4 drafts, ngram=on, auto)
+Speculative:        MTP (7 drafts, ngram=on, auto)
 Inference budget:   32768 tokens (thinking unlimited, default answer reserve 2048, close=soft)
   prompt > 262144:  65536 tokens (thinking unlimited)
 Presence penalty:   0 (default)
@@ -89,10 +89,10 @@ Structured output:  json_object, json_schema, strict tools (requires xgrammar)
 Ready.
 ```
 
-最小引数起動（`--model-dir` のみ）では、実ユーザー向けの推奨構成を自動適用する。
+最小引数起動（`--model-dir` のみ）では、C++ `shelf-compute` の単一既定解決器（Single Source of Truth）が実ユーザー向けの推奨構成を自動選択し、`shelf-server` は明示上書きのみを転送して `pong.capabilities` から確定値を反映する。
 
-- **KV キャッシュ（`--kv-cache-dtype auto`）**: RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）は `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` は `octave`、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）は `bf16` を自動選択する。
-- **MTP 投機デコード**: チェックポイントに内蔵 MTP 重みが含まれ、競合する投機指定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成（`--pipeline-parallel > 1` 等）がない場合に自動有効化する。
+- **KV キャッシュ（`--kv-cache-dtype auto`）**: `shelf-compute` が RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.6`・`Qwen3.5` の `head_dim=256`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` で `octave`、`Mistral 5` で `fp8`（未対応設定は `bf16`）、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）で `bf16` を自動選択する。
+- **MTP 投機デコード（既定 `auto`）**: `shelf-compute` がチェックポイント内の内蔵 MTP 重みと競合設定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独 / `--pipeline-parallel > 1` 等）を検査し、対応構成で自動有効化する（`--no-mtp` または `--mtp-drafts 0` で無効化、`--mtp` / `--mtp-dir` / `--mtp-drafts N > 0` で強制有効化）。
 - **GPU-MCU（既定は `SHELF_MCU=auto`）** — `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、Linux DRM で画面出力がないと確認できたときに GPU-MCU を有効にする。対象 GPU の PCI BDF と一致する DRM カードで、Writeback を除くコネクタが 1 件以上あり、すべての `enabled` が `disabled` の場合が該当する。画面出力がある場合や判定できない場合は無効にし、標準エラー出力に一度だけ案内を表示する。16 WGP の `gfx1200` では `SHELF_MCU=1` を指定しても起動しない。詳細は [env_vars.md](env_vars.md) を参照。
 - **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。
 - **複数 GPU の並列構成自動選択**: `--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--data-parallel` / `--backbone-tp` をいずれも指定せずに複数 GPU（例: `--device 0,1` や `--device 0,1,2,3`）を渡した場合、モデル、量子化方式、GPU 枚数に応じた並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU では `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU では `TP=4, EP=1`、3 GPU では `EP=3, TP=1`）を自動選択し、起動バナー（`Parallel: ... (auto)`）および `/v1/meta`（`parallel_mode: "auto"`、`backbone_tp`）へ反映する。自動選択には同じ版の `shelf-compute --resolve-parallel` を使い、解決済みの構成で推論プロセスを起動する。並列フラグを明示すると問い合わせを省略する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
@@ -160,7 +160,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--expert-parallel {1,2,3,4}, --ep {1,2,3,4}` | expert parallel size forwarded to compute (default 1; 3 requires a Hy4 placement table) |
 | `--backbone-tp {0,1,2}` | backbone TP size within EP stage (0 = auto, 1, 2) |
 | `--pipeline-parallel {1,2,4}, --pp {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
-| `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s0\|s16] (default auto: rotg4:k4v4 on supported models, rotg4:k4v4:s0 with --kv-tier-dir, bf16 otherwise) |
+| `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| octave \| rotg4[:k4v4\|k5v4][:s0\|s16] (default auto; resolved by shelf-compute) |
 | `--kv-vram-tokens KV_VRAM_TOKENS` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
 | `--kv-vram-sink-tokens KV_VRAM_SINK_TOKENS` | leading sink tokens kept resident in VRAM when L2 offload is active |
 | `--kv-l2-cache-mb KV_L2_CACHE_MB` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
@@ -185,10 +185,10 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--dflash2-max-sessions DFLASH2_MAX_SESSIONS` | requests that may speculate at once; the rest decode without speculation (0 = min(--max-concurrent-requests, 8)) |
 | `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
 | `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | 互換用の引数。現在は実行経路に影響しない |
-| `--mtp` | checkpoint の MTP block を drafter として使う（既定: 内蔵 MTP 重みがあり競合設定がない場合は自動有効） |
+| `--mtp` | checkpoint の MTP block を drafter として強制有効化する（既定 auto: shelf-compute が内蔵 MTP 重みと競合設定を判定） |
 | `--no-mtp` | MTP 投機デコードを明示的に無効にする（AR 単独実行・開発比較用） |
-| `--mtp-dir MTP_DIR` | load the qwen35moe MTP tensors from this checkpoint (requires --mtp on one device) |
-| `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（default 自動: 1 層 Qwen4 は 2・単一 GPU c=1 GPU-MCU は K=4+Dyn-K、その他は 4） |
+| `--mtp-dir MTP_DIR` | load the qwen35moe MTP tensors from this checkpoint (implies --mtp on one device) |
+| `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（0 で MTP 無効、1 以上で MTP 強制有効、未指定時は shelf-compute のモデル既定） |
 | `--spec-verify-budget SPEC_VERIFY_BUDGET` | 投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動） |
 | `--spec-budget-policy {auto,concentrate,balanced}` | Verify 行予算の割当ポリシー: auto \| concentrate \| balanced（既定 auto） |
 | `--ngram` | online n-gram / suffix 投機的デコードを有効にする（単一 GPU の MTP 時は既定有効） |

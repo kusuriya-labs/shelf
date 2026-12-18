@@ -177,7 +177,7 @@ def main() -> int:
     def mode_args(mode: str):
         vw = ["--verify-weights", str(args.verify_weights)] if args.verify_weights else []
         if mode == "ar":
-            return vw, {}
+            return ["--no-mtp", "--kv-cache-dtype", "bf16"] + vw, {}
         if mode == "dflash2_bf16":
             d = require_arg(args.dflash2_bf16, "--dflash2-bf16", mode)
             return ["--dflash2-model-dir", d, "--dflash2-drafts", str(args.drafts)] + vw, {}

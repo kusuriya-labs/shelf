@@ -3,7 +3,7 @@
 単一request推論アプリ。greedy / temperature / top-k / top-p / min-p / presence_penalty デコード。BF16 modelと量子化model
 （`shelf_quantization.json` による自動検出）の両方に対応。
 
-通常の単発実行と `--serve-stdio` は、指定を省略すると BF16 KV、MTP 無効、コンテキスト長 512 で動作する。`--kv-cache-dtype auto` は対応する Qwen で `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、その他で `bf16` を選ぶ。`--max-seq-len auto` はモデルの上限と 131,072 の小さい方を目標とし、KV 容量が足りない場合に縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。標準入出力で接続するクライアントは `pong.capabilities.max_seq_len` で確定値を取得できる。並列フラグ（`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--backbone-tp`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデルと量子化方式に合う並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU は `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU は `TP=4, EP=1`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
+通常の単発実行と `--serve-stdio` は、C++ 側の単一既定解決器（Single Source of Truth）により推奨構成を自動で選択する。`--kv-cache-dtype` の既定は `auto` で、RotG4 対応の Qwen（`head_dim=256`）では `rotg4:k4v4`（`--kv-tier-dir` 併用時は `rotg4:k4v4:s0`）、`Hy4-flash` では `octave`、`Mistral 5` では `fp8`（未対応設定は `bf16`）、その他（`PLaMo 3`・`Hy-MT3`・`head_dim!=256` 等）では `bf16` を選ぶ。`--mtp` / `--no-mtp` の既定も `auto`（3 値: `Auto` / `ForceOn` / `ForceOff`）であり、競合する投機指定（`--dflash2-model-dir` / `--ngram` / `--dump-logits` / `--pipeline-parallel > 1` 等）がなくチェックポイントに有効な内蔵 MTP 重みが含まれる場合に自動で有効化し、重みがない場合はエラーにせず通常生成（AR）へフォールバックする。`--mtp`・`--mtp-dir`・`--mtp-drafts N (N >= 1)` は強制有効（重み欠落時は明確なエラー）、`--no-mtp` または `--mtp-drafts 0` は明示無効（AR 固定）となる。`--max-seq-len` の既定も `auto` で、モデルの上限と 131,072 の小さい方（`PLaMo 3` は 2048、`Mistral 5` は最大 4096）を目標とし、KV 容量が足りない場合に自動縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。無損失 BF16 KV かつ AR 単独で実行したい場合は `--kv-cache-dtype bf16 --no-mtp` を明示する。標準入出力で接続するクライアントは `pong.capabilities` から解決済みの `max_seq_len`・`kv_cache_dtype`・`mtp_enabled`・`mtp_drafts`・`spec_mode`・`kv_tier` 等を取得できる。並列フラグ（`--tensor-parallel` / `--expert-parallel` / `--pipeline-parallel` / `--backbone-tp`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデルと量子化方式に合う並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU は `EP=2 + BB-TP=2`、`Hy4-flash` 4 GPU は `TP=4, EP=1`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 
 PLaMo 3 Translate（**実験的対応**）0.8B / 2B / 8B の BF16 checkpoint は単一 GPU の `shelf-compute` で利用できる。
 2B の EXL3-INT8（mul24）checkpoint も `--model-dir` に指定できる。
@@ -30,7 +30,7 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 `--max-batch-rows N` で入力を一度に処理する行数の上限を指定する。既定は 512。作業領域を節約するには、同時要求数以上の範囲で小さくする。上限とトークンごとの選択エキスパート数の積は 65,535 以下にする。`--mk auto|on|off` はデコード中の演算の融合を制御する。`auto` は既定で有効で、対応する形状だけに適用する。入力処理の WMMA や長文の注意計算は独立して選ぶ。[環境変数](env_vars.md#mistral-5) で個別に切り替えられる。
 
-内蔵 MTP を利用できる場合、`shelf-compute mistral5` と `shelf-compute mistral5 serve` は既定で最大 3 個のトークンを先読みする。`--mtp-drafts 0` で無効化し、1〜3 で上限を指定する。省略時は `SHELF_MISTRAL5_MTP_DRAFTS` とモデルの深さに従う。`--dyn-k off` で受理率や候補の差に応じた個数調整を止める。ロジットを保存する単発実行では先読みを使わない。JSON 応答の `mtp_stats` は検証ラウンドの統計で、`dyn_k_histogram` は計画した下書き数 0〜3 の順に回数を示し、`pos_drafted`・`pos_accepted`・`pos_accept_rate` は先読み位置 1〜3 ごとの下書き数・受理数・受理率を示す。`emitted_tokens` は先頭の生成トークンを除き、EOS で出力を切り詰める前の検証結果を数える。
+内蔵 MTP を利用できる場合、`shelf-compute mistral5` と `shelf-compute mistral5 serve` は既定（`auto`）で最大 3 個のトークンを先読みする。`--no-mtp` または `--mtp-drafts 0` で無効化し、`--mtp` で強制有効（重み欠落時はエラー）、`--mtp-drafts 1..3` で上限を指定する。省略時は `SHELF_MISTRAL5_MTP_DRAFTS` とモデルの深さに従う。`--dyn-k off` で受理率や候補の差に応じた個数調整を止める。ロジットを保存する単発実行では先読みを使わない。JSON 応答の `mtp_stats` は検証ラウンドの統計で、`dyn_k_histogram` は計画した下書き数 0〜3 の順に回数を示し、`pos_drafted`・`pos_accepted`・`pos_accept_rate` は先読み位置 1〜3 ごとの下書き数・受理数・受理率を示す。`emitted_tokens` は先頭の生成トークンを除き、EOS で出力を切り詰める前の検証結果を数える。
 
 標準入出力で複数の要求を処理するときは `shelf-compute mistral5 serve --model-dir /path/to/model --device 0,1 --max-concurrent-requests 8` のように起動する。同時要求数は 1〜16、既定は 1。各行の `generate` に異なる `request_id`（非負整数または空でない文字列）を指定し、取り消すときは同じ ID を `cancel` に渡す。完了前に ID を再利用しない。ページの空きが足りない要求は先着順で待機する。`stats` の `kv.used_pages`、`queued_requests`、`graph_fallbacks` で使用状況を確認できる。
 
@@ -85,7 +85,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--model-dir PATH` | BF16 or quantized model directory (auto-detected via shelf_quantization.json) (required) |
 | `--input-ids-file PATH` | whitespace separated or PSKLDTOK binary prompt token ids |
 | `--max-new-tokens N` | max tokens to generate (default 32) |
-| `--max-seq-len N\|auto` | max sequence length or auto (default 512; auto sizes up to 131072 within model/VRAM limits) |
+| `--max-seq-len N\|auto` | max sequence length or auto (default auto: sizes up to 131072 within model/VRAM limits; PLaMo 3: 2048) |
 | `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 1.125 GiB (default auto) |
 | `--page-tokens N` | paged KV page size in tokens (default 16) |
 | `--max-concurrent-requests N` | max in-flight requests (default 4) |
@@ -100,7 +100,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--expert-parallel N` | expert parallel degree 1 \| 2 \| 4 (default 1 outside auto mode, alias --ep) |
 | `--backbone-tp N` | backbone TP degree within EP stage 0 \| 1 \| 2 (default 0 = auto) |
 | `--pipeline-parallel N` | pipeline-parallel stage count (default 1) |
-| `--kv-cache-dtype TYPE` | auto \| bf16 \| fp8 \| rotg4 \| rotg4:k4v4 \| rotg4:k5v4[:s0\|s16] (default bf16) |
+| `--kv-cache-dtype TYPE` | auto \| bf16 \| fp8 \| rotg4 \| rotg4:k4v4 \| rotg4:k5v4[:s0\|s16] (default auto: rotg4:k4v4 on supported models, rotg4:k4v4:s0 with --kv-tier-dir, bf16 otherwise) |
 | `--rope-factor MODE` | auto \| 1 \| 2 \| 4; static YaRN rope factor (default auto = model config: native unless the checkpoint requests yarn) |
 | `--decode-backend TYPE` | hip (default) |
 | `--verify-weights 0\|1` | verify quantized payload CRC32 on load (default 0) |
@@ -144,12 +144,12 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--dflash2-radix-topn N` | reserved for compatibility (no effect) |
 | `--dflash2-max-sessions N` | requests that may speculate at once (serve; default min(--max-concurrent-requests, 8)); the rest decode without speculation |
 | `--dflash2-stats 0\|1` | print speculative decode statistics (default 1) |
-| `--mtp` | enable the checkpoint's MTP block as the drafter |
-| `--no-mtp` | disable MTP drafting |
-| `--mtp-dir PATH` | load the qwen35moe MTP tensors from this checkpoint |
+| `--mtp` | force-enable the checkpoint's MTP block as the drafter (default auto: enabled when checkpoint has embedded MTP weights and no competing drafter) |
+| `--no-mtp` | disable MTP drafting even when embedded MTP weights exist |
+| `--mtp-dir PATH` | load the qwen35moe MTP tensors from this checkpoint (implies --mtp on one device) |
 | `--mtp-window N` | draft attention window in tokens (0 = full context) |
 | `--mtp-sink N` | attention-sink tokens kept before the window |
-| `--mtp-drafts N` | speculative draft tokens per round (default auto: 2 for Qwen4 1-layer MTP with 1-GPU c=1 GPU-MCU K=4+Dyn-K, 7 otherwise; max 31) |
+| `--mtp-drafts N` | speculative draft tokens per round (0 disables MTP; 1..31 forces MTP; default auto: 2 for Qwen4 1-layer MTP with 1-GPU c=1 GPU-MCU K=4+Dyn-K, 7 otherwise) |
 | `--mtp-stats 0\|1` | print MTP speculative decode statistics (default 1) |
 | `--spec-verify-budget N` | total speculative verify row budget per step limiting sum(1 + K_i) <= N across active sessions (default 0 = auto) |
 | `--spec-budget-policy MODE` | speculative verify budget allocation policy: auto \| concentrate \| balanced (default auto) |
