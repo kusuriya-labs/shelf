@@ -1,0 +1,727 @@
+#include <shelf/models/inkling2/mcu_decode.h>
+
+#include <shelf/core/gpu/scoped_device.h>
+#include <shelf/components/gpu_mcu/execution/persistent_session.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/components/gpu_mcu/mcu_policy.h>
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+
+namespace shelf::inkling2 {
+namespace {
+
+namespace mcu = ::shelf::runtime::gpu_mcu;
+
+constexpr uint32_t kInklingPlanNodes = 10u;
+constexpr uint32_t kInklingVariants = 4u;
+constexpr uint32_t kInklingPtrSlots = 4u;
+constexpr uint32_t kInklingKernargSlots = 16u;
+constexpr std::size_t kInklingSlotStride = 512u;
+constexpr uint32_t kInklingLogitsStartPc = 0u;
+constexpr uint32_t kInklingBurstStartPc = 3u;
+constexpr uint32_t kInklingEndPc = 9u;
+
+struct alignas(64) Inkling2McuHostShared {
+    uint32_t output_ring[kInkling2McuMaxBurst];
+    uint32_t steps_done;
+    uint32_t error_word;
+    uint32_t pad[2];
+};
+
+struct alignas(64) Inkling2McuDevicePayload {
+    Inkling2McuDecodeArgs decode_args{};
+    Inkling2McuLmHeadArgs lm_args{};
+    Inkling2McuLoopStepArgs loop_args{};
+    uint32_t control_dev[2]{};
+    uint32_t loop_continue_flag = 0u;
+    uint32_t pad = 0u;
+};
+
+constexpr std::size_t align_up_256(std::size_t v) noexcept {
+    return (v + 255u) & ~std::size_t{255u};
+}
+
+bool parse_bool_env(const char* raw, bool& out) noexcept {
+    if (raw == nullptr || raw[0] == '\0') return false;
+    std::string s(raw);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) s.pop_back();
+    if (s.empty()) return false;
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (s == "1" || s == "on" || s == "true") {
+        out = true;
+        return true;
+    }
+    if (s == "0" || s == "off" || s == "false") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+std::atomic<uint32_t>* active_fsms_for_device(int device) noexcept {
+    static std::array<std::atomic<uint32_t>, 64u> per_device{};
+    static std::atomic<uint32_t> overflow_device{};
+    if (device >= 0 && static_cast<std::size_t>(device) < per_device.size()) {
+        return &per_device[static_cast<std::size_t>(device)];
+    }
+    return &overflow_device;
+}
+
+bool validate_init_desc(const Inkling2McuInitDesc& desc) noexcept {
+    if (desc.device < 0 ||
+        desc.layers == nullptr || desc.visits == nullptr || desc.states == nullptr ||
+        desc.embed_norm == nullptr || desc.final_norm == nullptr || desc.output_query == nullptr ||
+        desc.unembed_trellis == nullptr || desc.unembed_suh == nullptr ||
+        desc.unembed_svh == nullptr || desc.logits_dev == nullptr) {
+        return false;
+    }
+    const bool has_bf16_embed = desc.embed_bf16 != nullptr;
+    const bool has_i8_embed = desc.embed_codes != nullptr && desc.embed_scales != nullptr;
+    if (!has_bf16_embed && !has_i8_embed) return false;
+    if (desc.vocab == 0u || (desc.vocab % 128u) != 0u ||
+        desc.unpadded_vocab == 0u || desc.unpadded_vocab > desc.vocab) {
+        return false;
+    }
+    if (desc.kernel_size != static_cast<int32_t>(kInkling2McuTaps) ||
+        desc.window <= 0 || desc.extent <= 0 ||
+        !std::isfinite(desc.norm_eps) || !(desc.norm_eps > 0.0f) ||
+        !std::isfinite(desc.logit_softcap) || !(desc.logit_softcap > 0.0f) ||
+        !std::isfinite(desc.gate_softcap) || !(desc.gate_softcap > 0.0f) ||
+        !std::isfinite(desc.up_softcap) || !(desc.up_softcap > 0.0f) ||
+        !std::isfinite(desc.log_scaling_floor) || !(desc.log_scaling_floor > 0.0f)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < kInkling2McuVisits; ++i) {
+        const auto& v = desc.visits[i];
+        if (v.physical >= kInkling2McuLayers || v.cache_slot >= kInkling2McuVisits) return false;
+        const auto& st = desc.states[i];
+        if (st.capacity <= 0 || st.key == nullptr || st.value == nullptr ||
+            st.k_conv == nullptr || st.v_conv == nullptr ||
+            st.attn_conv == nullptr || st.mlp_conv == nullptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}
+
+bool inkling2_mcu_decode_enabled(int device) noexcept {
+    bool explicit_val = false;
+    if (parse_bool_env(std::getenv("SHELF_INKLING2_MCU"), explicit_val)) {
+        return explicit_val;
+    }
+    const auto policy = mcu::resolve_runtime_mcu_policy(device, true);
+    return policy.master_enabled || policy.mcu_batch_decode || (policy.mcu_mtp_mode != 0u);
+}
+
+uint32_t inkling2_mcu_burst_cap() noexcept {
+    const char* raw = std::getenv("SHELF_INKLING2_MCU_BURST");
+    if (raw != nullptr && raw[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(raw, &end, 10);
+        if (end != raw && *end == '\0' && v >= 1ul && v <= kInkling2McuMaxBurst) {
+            return static_cast<uint32_t>(v);
+        }
+    }
+    return kInkling2McuDefaultBurst;
+}
+
+struct Inkling2McuDecodeRuntime::Impl {
+    int device = -1;
+    bool initialized = false;
+    mcu::GpuMcuPersistentSession session;
+    mcu::GpuMcuAqlCodeObject mod;
+    mcu::GpuAqlKernelMetadata km_backbone{};
+    mcu::GpuAqlKernelMetadata km_lm_logits{};
+    mcu::GpuAqlKernelMetadata km_lm_argmax{};
+    mcu::GpuAqlKernelMetadata km_loop_step{};
+
+    Inkling2McuDevicePayload* dev_payload = nullptr;
+    Inkling2McuCtrl* dev_ctrl = nullptr;
+    Inkling2McuLayerDesc* dev_layers = nullptr;
+    Inkling2McuVisitDesc* dev_visits = nullptr;
+    Inkling2McuStateDesc* dev_states = nullptr;
+    uint8_t* dev_scratch = nullptr;
+    float* dev_block_max_val = nullptr;
+    int32_t* dev_block_max_id = nullptr;
+    Inkling2McuHostShared* host_shared = nullptr;
+    Inkling2McuHostShared* dev_shared = nullptr;
+
+    Inkling2McuDevicePayload host_payload{};
+    uint32_t unpadded_vocab = 0u;
+    uint32_t lm_grid = kInkling2McuLmHeadBlocks;
+
+    Status init(const Inkling2McuInitDesc& desc, hipStream_t stream) {
+        if (initialized) return Status::make_ok();
+        if (!validate_init_desc(desc)) {
+            return Status::invalid_argument("invalid inkling2 GPU-MCU init descriptor",
+                                            __FILE__, __LINE__);
+        }
+        auto scope = gpu::ScopedDevice::create(desc.device);
+        if (!scope.ok()) return scope.status();
+        device = desc.device;
+        unpadded_vocab = desc.unpadded_vocab;
+        if (!mcu::gpu_mcu_device_supported(device)) {
+            return Status::unsupported("inkling2 GPU-MCU requires supported RDNA4 GPU",
+                                       __FILE__, __LINE__);
+        }
+
+        const mcu::GpuMcuWorkerImage img = mcu::gpu_mcu_inkling2_exl3_decode_image();
+        constexpr std::array coop_syms{
+            kGpuMcuInkling2Exl3BackboneSymbol,
+        };
+        const std::array reqs{
+            mcu::GpuMcuCoopImageRequirement{img, coop_syms},
+        };
+        if (const Status st = session.init_substrate(device, reqs); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+
+        const uint32_t active_grid = session.active_grid();
+        lm_grid = std::min<uint32_t>(kInkling2McuLmHeadBlocks, active_grid);
+        auto& queue = session.queue();
+
+        auto mod_res = mcu::GpuMcuAqlCodeObject::load_memory(
+            queue, img.data, img.bytes, kGpuMcuInkling2Exl3BackboneSymbol);
+        if (!mod_res.ok()) {
+            (void)shutdown();
+            return mod_res.status();
+        }
+        mod = mod_res.release();
+        km_backbone = mod.metadata();
+
+        auto resolve = [&](const char* sym, mcu::GpuAqlKernelMetadata& dst) -> Status {
+            auto r = mod.resolve_symbol(queue, sym);
+            if (!r.ok()) return r.status().with_context(sym);
+            dst = r.value();
+            return Status::make_ok();
+        };
+        if (const Status st = resolve(kGpuMcuInkling2Exl3LmHeadLogitsSymbol, km_lm_logits); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+        if (const Status st = resolve(kGpuMcuInkling2Exl3LmHeadArgmaxSymbol, km_lm_argmax); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+        if (const Status st = resolve(kGpuMcuInkling2Exl3LoopStepSymbol, km_loop_step); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+
+        mcu::GpuMcuSessionTableSpec tspec{};
+        tspec.plan_nodes = kInklingPlanNodes;
+        tspec.variant_count = kInklingVariants;
+        tspec.ptr_slots = kInklingPtrSlots;
+        tspec.kernarg_slots = kInklingKernargSlots;
+        tspec.kernarg_slot_stride = kInklingSlotStride;
+        tspec.completion_count = 4u;
+        if (const Status st = session.allocate_tables(tspec); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+
+        std::size_t cur = 0u;
+        auto reserve = [&](std::size_t bytes) -> std::size_t {
+            const std::size_t off = cur;
+            cur = align_up_256(cur + bytes);
+            return off;
+        };
+        const std::size_t off_stack = reserve(kInkling2McuStackRows * kInkling2McuHidden * sizeof(float));
+        const std::size_t off_prelude = reserve(kInkling2McuHidden * sizeof(float));
+        const std::size_t off_bank = reserve(2u * kInkling2McuHidden * sizeof(float));
+        const std::size_t off_dmixed = reserve(3u * kInkling2McuHidden * sizeof(float));
+        const std::size_t off_dmsg = reserve(3u * kInkling2McuHidden * sizeof(float));
+        const std::size_t off_drank = reserve(3u * kInkling2McuGateRank * sizeof(float));
+        const std::size_t off_dpair = reserve(6u * kInkling2McuHidden * sizeof(bf16_t));
+        const std::size_t off_bdest = reserve(3u * kInkling2McuHidden * sizeof(float));
+        const std::size_t off_attn = reserve(3u * kInkling2McuHidden * sizeof(bf16_t));
+        const std::size_t off_mlp = reserve(kInkling2McuHidden * sizeof(bf16_t));
+        const std::size_t off_q = reserve(kInkling2McuQWidth * sizeof(float));
+        const std::size_t off_k = reserve(kInkling2McuKvWidth * sizeof(float));
+        const std::size_t off_v = reserve(kInkling2McuKvWidth * sizeof(float));
+        const std::size_t off_r = reserve(kInkling2McuQHeads * kInkling2McuDRel * sizeof(float));
+        const std::size_t off_gate = reserve(kInkling2McuQWidth * sizeof(float));
+        const std::size_t off_sink = reserve(kInkling2McuQHeads * sizeof(float));
+        const std::size_t off_ktaps = reserve(kInkling2McuKvHeads * kInkling2McuTaps * sizeof(float));
+        const std::size_t off_vtaps = reserve(kInkling2McuKvHeads * kInkling2McuTaps * sizeof(float));
+        const std::size_t off_ap = reserve(
+            kInkling2McuQHeads * kInkling2McuAttnSplits * (kInkling2McuHeadDim + 2u) * sizeof(float));
+        const std::size_t off_att = reserve(kInkling2McuQWidth * sizeof(bf16_t));
+        const std::size_t off_conv = reserve(kInkling2McuHidden * sizeof(float));
+        const std::size_t off_act = reserve(kInkling2McuTopK * kInkling2McuInter * sizeof(bf16_t));
+        const std::size_t off_eout = reserve(kInkling2McuTopK * kInkling2McuHidden * sizeof(float));
+        const std::size_t off_yprime = reserve(110592u * sizeof(float));
+        const std::size_t off_qc = reserve(160u * 32u * sizeof(uint32_t));
+        const std::size_t off_qs = reserve(160u * sizeof(float));
+        const std::size_t off_hqc = reserve(18u * 32u * sizeof(uint32_t));
+        const std::size_t off_hqs = reserve(18u * sizeof(float));
+        const std::size_t scratch_bytes = cur;
+
+        hipError_t err = hipSuccess;
+        if ((err = hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(Inkling2McuDevicePayload))) != hipSuccess ||
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_ctrl), sizeof(Inkling2McuCtrl))) != hipSuccess ||
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_layers), kInkling2McuLayers * sizeof(Inkling2McuLayerDesc))) != hipSuccess ||
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_visits), kInkling2McuVisits * sizeof(Inkling2McuVisitDesc))) != hipSuccess ||
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_states), kInkling2McuVisits * sizeof(Inkling2McuStateDesc))) != hipSuccess ||
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_scratch), scratch_bytes)) != hipSuccess ||
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_block_max_val), kInkling2McuLmHeadBlocks * sizeof(float))) != hipSuccess ||
+            (err = hipMalloc(reinterpret_cast<void**>(&dev_block_max_id), kInkling2McuLmHeadBlocks * sizeof(int32_t))) != hipSuccess ||
+            (err = hipHostMalloc(reinterpret_cast<void**>(&host_shared), sizeof(Inkling2McuHostShared),
+                                 hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_shared), host_shared, 0u)) != hipSuccess) {
+            (void)shutdown();
+            return Status::hip_error("hipMalloc(inkling2 mcu runtime)", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+
+        hipStream_t cs = session.copy_stream();
+        if (hipMemsetAsync(dev_ctrl, 0, sizeof(Inkling2McuCtrl), cs) != hipSuccess ||
+            hipMemcpyAsync(dev_layers, desc.layers, kInkling2McuLayers * sizeof(Inkling2McuLayerDesc),
+                           hipMemcpyHostToDevice, cs) != hipSuccess ||
+            hipMemcpyAsync(dev_visits, desc.visits, kInkling2McuVisits * sizeof(Inkling2McuVisitDesc),
+                           hipMemcpyHostToDevice, cs) != hipSuccess ||
+            hipMemcpyAsync(dev_states, desc.states, kInkling2McuVisits * sizeof(Inkling2McuStateDesc),
+                           hipMemcpyHostToDevice, cs) != hipSuccess) {
+            (void)shutdown();
+            return Status::hip_error("upload(inkling2 mcu descriptors)", "upload failed",
+                                     __FILE__, __LINE__);
+        }
+        *host_shared = Inkling2McuHostShared{};
+
+        auto ptr_at = [&](std::size_t off) -> void* { return dev_scratch + off; };
+        auto& da = host_payload.decode_args;
+        da.layers = dev_layers;
+        da.visits = dev_visits;
+        da.states = dev_states;
+        da.embed_bf16 = desc.embed_bf16;
+        da.embed_codes = desc.embed_codes;
+        da.embed_scales = desc.embed_scales;
+        da.embed_norm = desc.embed_norm;
+        da.final_norm = desc.final_norm;
+        da.output_query = desc.output_query;
+        da.unembed_suh = desc.unembed_suh;
+        da.control = dev_payload->control_dev;
+        da.ctrl = dev_ctrl;
+
+        da.stack = static_cast<float*>(ptr_at(off_stack));
+        da.prelude = static_cast<float*>(ptr_at(off_prelude));
+        da.bank = static_cast<float*>(ptr_at(off_bank));
+        da.decode_mixed = static_cast<float*>(ptr_at(off_dmixed));
+        da.decode_message = static_cast<float*>(ptr_at(off_dmsg));
+        da.decode_rank = static_cast<float*>(ptr_at(off_drank));
+        da.decode_pair = static_cast<bf16_t*>(ptr_at(off_dpair));
+        da.blend_dest = static_cast<float*>(ptr_at(off_bdest));
+        da.attn = static_cast<bf16_t*>(ptr_at(off_attn));
+        da.mlp = static_cast<bf16_t*>(ptr_at(off_mlp));
+        da.q = static_cast<float*>(ptr_at(off_q));
+        da.k = static_cast<float*>(ptr_at(off_k));
+        da.v = static_cast<float*>(ptr_at(off_v));
+        da.r = static_cast<float*>(ptr_at(off_r));
+        da.gate = static_cast<float*>(ptr_at(off_gate));
+        da.sink = static_cast<float*>(ptr_at(off_sink));
+        da.k_taps = static_cast<float*>(ptr_at(off_ktaps));
+        da.v_taps = static_cast<float*>(ptr_at(off_vtaps));
+        da.attention_partial = static_cast<float*>(ptr_at(off_ap));
+        da.attended = static_cast<bf16_t*>(ptr_at(off_att));
+        da.conv_out = static_cast<float*>(ptr_at(off_conv));
+        da.active = static_cast<bf16_t*>(ptr_at(off_act));
+        da.expert_out = static_cast<float*>(ptr_at(off_eout));
+        da.yprime_split = static_cast<float*>(ptr_at(off_yprime));
+        da.q_codes = static_cast<uint32_t*>(ptr_at(off_qc));
+        da.q_scales = static_cast<float*>(ptr_at(off_qs));
+        da.head_q_codes = static_cast<uint32_t*>(ptr_at(off_hqc));
+        da.head_q_scales = static_cast<float*>(ptr_at(off_hqs));
+
+        da.norm_eps = desc.norm_eps;
+        da.log_scaling_alpha = desc.log_scaling_alpha;
+        da.log_scaling_floor = desc.log_scaling_floor;
+        da.qk_clip = desc.qk_clip;
+        da.rel_clip = desc.rel_clip;
+        da.gate_softcap = desc.gate_softcap;
+        da.up_softcap = desc.up_softcap;
+        da.route_scale = desc.route_scale;
+        da.kernel_size = desc.kernel_size;
+        da.window = desc.window;
+        da.extent = desc.extent;
+        da.normalize_values = desc.normalize_values ? 1u : 0u;
+        da.unpadded_vocab = desc.unpadded_vocab;
+
+        auto& la = host_payload.lm_args;
+        la.trellis = desc.unembed_trellis;
+        la.svh = desc.unembed_svh;
+        la.q_codes = da.head_q_codes;
+        la.q_scales = da.head_q_scales;
+        la.logits_out = desc.logits_dev;
+        la.block_max_val = dev_block_max_val;
+        la.block_max_id = dev_block_max_id;
+        la.vocab = desc.vocab;
+        la.unpadded_vocab = desc.unpadded_vocab;
+        la.hidden = kInkling2McuHidden;
+        la.num_blocks = lm_grid;
+        la.logit_softcap = desc.logit_softcap;
+
+        auto& lo = host_payload.loop_args;
+        lo.block_max_val = dev_block_max_val;
+        lo.block_max_id = dev_block_max_id;
+        lo.control_dev = dev_payload->control_dev;
+        lo.output_ring = dev_shared->output_ring;
+        lo.steps_done = &dev_shared->steps_done;
+        lo.loop_continue_flag = &dev_payload->loop_continue_flag;
+        lo.error_word = &dev_shared->error_word;
+        lo.num_blocks = lm_grid;
+        lo.max_steps = 1u;
+        lo.eos_token = 0u;
+        lo.has_eos = 0u;
+        lo.pos_limit = 0u;
+        lo.unpadded_vocab = desc.unpadded_vocab;
+
+        std::array<mcu::McuPtrArg, kInklingPtrSlots> h_ptrs{};
+        h_ptrs[0].ptr = reinterpret_cast<uint64_t>(&dev_payload->decode_args);
+        h_ptrs[1].ptr = reinterpret_cast<uint64_t>(&dev_payload->lm_args);
+        h_ptrs[2].ptr = reinterpret_cast<uint64_t>(&dev_payload->loop_args);
+        h_ptrs[3].ptr = reinterpret_cast<uint64_t>(&dev_payload->loop_continue_flag);
+
+        std::array<mcu::McuPlanNode, kInklingPlanNodes> h_plan{};
+        std::array<mcu::McuKernargSourceDesc, kInklingPlanNodes> h_srcs{};
+        std::array<mcu::McuRuntimeNodeBinding, kInklingPlanNodes> h_bind{};
+
+        auto set_src = [&](uint32_t pc, uint32_t ptr_idx) {
+            h_srcs[pc] = mcu::McuKernargSourceDesc{
+                reinterpret_cast<uint64_t>(session.ptr_args() + ptr_idx),
+                sizeof(mcu::McuPtrArg), mcu::kMcuKernargSourcePrepared};
+        };
+        const uint32_t kHwBar = mcu::kMcuNodeDispatch | mcu::kMcuNodeForceBarrier;
+        const uint32_t kHwBarSig =
+            mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
+            mcu::kMcuNodeForceBarrier | mcu::kMcuNodeChainSignal;
+
+        auto def = [&](uint32_t pc, uint16_t var_id, uint32_t flags, int32_t ptr_idx,
+                       uint32_t gx, uint16_t next_pc = 0xFFFFu) {
+            h_plan[pc].variant_id = var_id;
+            h_plan[pc].completion_slot = 0u;
+            h_plan[pc].flags = flags;
+            h_plan[pc].next = (next_pc == 0xFFFFu) ? static_cast<uint16_t>(pc + 1u) : next_pc;
+            if (ptr_idx >= 0) set_src(pc, static_cast<uint32_t>(ptr_idx));
+            h_bind[pc].enabled = 1u;
+            h_bind[pc].variant_id = var_id;
+            h_bind[pc].variant_override = 0xFFFFFFFFu;
+            h_bind[pc].workgroup_count_x = gx;
+            h_bind[pc].workgroup_count_y = 1u;
+            h_bind[pc].workgroup_count_z = 1u;
+        };
+
+        def(0u, 0u, kHwBar, 0, active_grid, 1u);
+        def(1u, 1u, kHwBarSig, 1, lm_grid, 2u);
+        def(2u, 0u, mcu::kMcuNodeWaitChain, -1, 1u, kInklingEndPc);
+
+        def(3u, 0u, kHwBar, 0, active_grid, 4u);
+        def(4u, 2u, kHwBar, 1, lm_grid, 5u);
+        def(5u, 3u, kHwBarSig, 2, 1u, 6u);
+        def(6u, 0u, mcu::kMcuNodeWaitChain, -1, 1u, 7u);
+        def(7u, static_cast<uint16_t>(kInklingBurstStartPc), mcu::kMcuNodeMtpLoopBranch, 3, 1u, kInklingEndPc);
+
+        for (uint32_t pc = 8u; pc < kInklingPlanNodes; ++pc) {
+            h_plan[pc].flags = mcu::kMcuNodeEnd;
+            h_bind[pc].enabled = 1u;
+        }
+
+        const mcu::AqlMemoryPolicy wp = mcu::kMcuAgentAqlPolicy;
+        std::array<mcu::McuKernelVariantDesc, kInklingVariants> h_vars{
+            mcu::make_kernel_variant(0u, km_backbone, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(1u, km_lm_logits, 0u, 256u, lm_grid, wp),
+            mcu::make_kernel_variant(2u, km_lm_argmax, 0u, 256u, lm_grid, wp),
+            mcu::make_kernel_variant(3u, km_loop_step, 0u, 256u, 1u, wp),
+        };
+        std::array<mcu::GpuMcuRetainedPacket, kInklingVariants> h_ret{};
+        for (uint32_t i = 0u; i < kInklingVariants; ++i) h_ret[i] = h_vars[i].packet;
+
+        if (const Status st = session.upload_tables(
+                h_ptrs.data(), h_ptrs.size(),
+                h_plan.data(), h_plan.size(),
+                h_vars.data(), h_vars.size(),
+                h_ret.data(), h_ret.size(),
+                h_srcs.data(), h_srcs.size(),
+                h_bind.data(), h_bind.size());
+            !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+
+        if (const Status st = session.wait_stream(cs, 10000u); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+
+        mcu::GpuMcuSessionFsmSpec fspec{};
+        fspec.plan_id = 0x494e4b32u;
+        fspec.variant_count = kInklingVariants;
+        fspec.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        fspec.chain_max_rows = 32u;
+        fspec.queue_ahead_depth = 16u;
+        fspec.doorbell_batch = 8u;
+        fspec.active_fsms = active_fsms_for_device(device);
+        fspec.max_resident_fsms = 1u;
+        if (const Status st = session.create_and_configure_fsm(fspec); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+        if (const Status st = session.ensure_started(stream ? stream : cs); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+        initialized = true;
+        return Status::make_ok();
+    }
+
+    Status launch_epoch(uint32_t start_pc, hipStream_t stream, uint32_t timeout_ms) {
+        if (!initialized) {
+            return Status::invalid_state("inkling2 MCU runtime not initialized", __FILE__, __LINE__);
+        }
+        auto scope = gpu::ScopedDevice::create(device);
+        if (!scope.ok()) return scope.status();
+        if (const Status st = session.wait_stream(stream, 10000u); !st.ok()) {
+            initialized = false;
+            (void)session.stop_resident();
+            return st;
+        }
+        hipStream_t cs = session.copy_stream();
+        if (hipMemcpyAsync(dev_payload, &host_payload, sizeof(host_payload),
+                           hipMemcpyHostToDevice, cs) != hipSuccess) {
+            initialized = false;
+            (void)session.wait_stream(cs, 10000u);
+            return Status::hip_error("hipMemcpyAsync(inkling2 mcu payload)", "upload failed",
+                                     __FILE__, __LINE__);
+        }
+        if (const Status st = session.wait_stream(cs, 10000u); !st.ok()) {
+            initialized = false;
+            (void)session.stop_resident();
+            return st;
+        }
+        if (const Status st = session.ensure_started(cs); !st.ok()) {
+            initialized = false;
+            return st;
+        }
+
+        const uint32_t epoch = session.next_epoch();
+        uint32_t* sig = session.signals_host();
+        sig[3] = 1u;
+        sig[4] = start_pc;
+        sig[5] = kInklingPlanNodes;
+        sig[6] = 0u;
+        std::atomic_ref<uint32_t>(sig[0]).store(epoch, std::memory_order_release);
+
+        if (const Status st = session.wait_epoch_done(epoch, timeout_ms); !st.ok()) {
+            std::fprintf(stderr,
+                         "inkling2 MCU timeout: grid=%u epoch=%u start_pc=%u wait_pc=%u "
+                         "read=%llu write=%llu fault=%u\n",
+                         session.active_grid(), epoch, start_pc, session.fsm().last_wait_pc(),
+                         static_cast<unsigned long long>(session.queue().host_consumed_index()),
+                         static_cast<unsigned long long>(session.queue().host_queued_index()),
+                         static_cast<unsigned>(session.fsm().fault_code()));
+            initialized = false;
+            if (const Status stop_st = session.stop_resident(); !stop_st.ok()) {
+                return stop_st;
+            }
+            return Status::invalid_state("inkling2 MCU decode timed out", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+
+    Status shutdown() noexcept {
+        Status first = Status::make_ok();
+        auto note = [&](Status s) { if (!s.ok() && first.ok()) first = s; };
+        std::optional<gpu::ScopedDevice> scope;
+        if (device >= 0) {
+            auto sc = gpu::ScopedDevice::create(device);
+            if (sc.ok()) {
+                scope.emplace(sc.release());
+            } else {
+                note(sc.status());
+            }
+        }
+        initialized = false;
+        note(session.stop_and_drain_for_shutdown());
+        if (!session.safe_to_free()) return first;
+        auto free_dev = [&](auto*& p) {
+            if (p != nullptr) {
+                if (hipFree(p) != hipSuccess) {
+                    note(Status::hip_error("hipFree(inkling2 mcu)", "free failed",
+                                           __FILE__, __LINE__));
+                }
+                p = nullptr;
+            }
+        };
+        free_dev(dev_payload);
+        free_dev(dev_ctrl);
+        free_dev(dev_layers);
+        free_dev(dev_visits);
+        free_dev(dev_states);
+        free_dev(dev_scratch);
+        free_dev(dev_block_max_val);
+        free_dev(dev_block_max_id);
+        if (host_shared != nullptr) {
+            if (hipHostFree(host_shared) != hipSuccess) {
+                note(Status::hip_error("hipHostFree(inkling2 mcu shared)", "free failed",
+                                       __FILE__, __LINE__));
+            }
+            host_shared = nullptr;
+            dev_shared = nullptr;
+        }
+        note(mod.shutdown());
+        note(session.release_resources());
+        return first;
+    }
+
+    ~Impl() noexcept { (void)shutdown(); }
+};
+
+Inkling2McuDecodeRuntime::Inkling2McuDecodeRuntime(std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+Inkling2McuDecodeRuntime::~Inkling2McuDecodeRuntime() noexcept {
+    (void)shutdown();
+}
+
+Result<std::unique_ptr<Inkling2McuDecodeRuntime>> Inkling2McuDecodeRuntime::create(
+    const Inkling2McuInitDesc& desc, hipStream_t stream) {
+    auto impl = std::make_unique<Impl>();
+    const Status st = impl->init(desc, stream);
+    if (!st.ok()) return st;
+    return std::unique_ptr<Inkling2McuDecodeRuntime>(
+        new Inkling2McuDecodeRuntime(std::move(impl)));
+}
+
+Status Inkling2McuDecodeRuntime::run_logits(
+    uint32_t token, uint32_t pos, float* host_logits, hipStream_t stream) {
+    if (!impl_ || !impl_->initialized) {
+        return Status::invalid_state("inkling2 MCU runtime inactive", __FILE__, __LINE__);
+    }
+    if (token >= impl_->unpadded_vocab) {
+        return Status::invalid_argument("inkling2 MCU token outside unpadded vocabulary",
+                                        __FILE__, __LINE__);
+    }
+    auto scope = gpu::ScopedDevice::create(impl_->device);
+    if (!scope.ok()) return scope.status();
+    impl_->host_payload.control_dev[0] = token;
+    impl_->host_payload.control_dev[1] = pos;
+    impl_->host_payload.loop_continue_flag = 0u;
+    const Status st = impl_->launch_epoch(kInklingLogitsStartPc, stream, 15000u);
+    if (!st.ok()) return st;
+    if (host_logits != nullptr) {
+        hipStream_t cs = impl_->session.copy_stream();
+        if (hipMemcpyAsync(host_logits, impl_->host_payload.lm_args.logits_out,
+                           static_cast<std::size_t>(impl_->unpadded_vocab) * sizeof(float),
+                           hipMemcpyDeviceToHost, cs) != hipSuccess) {
+            impl_->initialized = false;
+            (void)impl_->session.wait_stream(cs, 10000u);
+            return Status::hip_error("hipMemcpyAsync(inkling2 mcu logits)", "download failed",
+                                     __FILE__, __LINE__);
+        }
+        const Status wst = impl_->session.wait_stream(cs, 10000u);
+        if (!wst.ok()) {
+            impl_->initialized = false;
+            return wst;
+        }
+    }
+    return Status::make_ok();
+}
+
+Result<std::vector<uint32_t>> Inkling2McuDecodeRuntime::run_greedy_burst(
+    uint32_t first_token,
+    uint32_t start_pos,
+    uint32_t max_steps,
+    std::optional<uint32_t> eos_token,
+    uint32_t pos_limit,
+    hipStream_t stream) {
+    if (!impl_ || !impl_->initialized) {
+        return Status::invalid_state("inkling2 MCU runtime inactive", __FILE__, __LINE__);
+    }
+    if (max_steps == 0u) return std::vector<uint32_t>{};
+    if (first_token >= impl_->unpadded_vocab) {
+        return Status::invalid_argument("inkling2 MCU token outside unpadded vocabulary",
+                                        __FILE__, __LINE__);
+    }
+    if (start_pos >= pos_limit) {
+        return Status::invalid_argument("inkling2 MCU position exceeds context limit",
+                                        __FILE__, __LINE__);
+    }
+    auto scope = gpu::ScopedDevice::create(impl_->device);
+    if (!scope.ok()) return scope.status();
+    const uint32_t capped = std::min<uint32_t>(
+        max_steps, std::min<uint32_t>(kInkling2McuMaxBurst, pos_limit - start_pos));
+    impl_->host_shared->steps_done = 0u;
+    impl_->host_shared->error_word = 0u;
+    impl_->host_payload.control_dev[0] = first_token;
+    impl_->host_payload.control_dev[1] = start_pos;
+    impl_->host_payload.loop_continue_flag = 0u;
+    impl_->host_payload.loop_args.max_steps = capped;
+    impl_->host_payload.loop_args.eos_token = eos_token.value_or(0u);
+    impl_->host_payload.loop_args.has_eos = eos_token.has_value() ? 1u : 0u;
+    impl_->host_payload.loop_args.pos_limit = pos_limit;
+
+    const Status st = impl_->launch_epoch(kInklingBurstStartPc, stream, 20000u);
+    if (!st.ok()) return st;
+
+    const uint32_t err = std::atomic_ref<uint32_t>(impl_->host_shared->error_word)
+                             .load(std::memory_order_acquire);
+    const uint32_t done = std::atomic_ref<uint32_t>(impl_->host_shared->steps_done)
+                              .load(std::memory_order_acquire);
+    if (err != 0u || done == 0u || done > capped) {
+        return Status::invalid_state("inkling2 MCU burst produced invalid token or error",
+                                     __FILE__, __LINE__);
+    }
+    std::vector<uint32_t> out(done);
+    for (uint32_t i = 0u; i < done; ++i) {
+        out[i] = impl_->host_shared->output_ring[i];
+    }
+    return out;
+}
+
+Status Inkling2McuDecodeRuntime::pause() noexcept {
+    if (!impl_) return Status::make_ok();
+    std::optional<gpu::ScopedDevice> scope;
+    if (impl_->device >= 0) {
+        auto sc = gpu::ScopedDevice::create(impl_->device);
+        if (!sc.ok()) return sc.status();
+        scope.emplace(sc.release());
+    }
+    const Status st = impl_->session.stop_resident();
+    if (!st.ok()) impl_->initialized = false;
+    return st;
+}
+
+Status Inkling2McuDecodeRuntime::shutdown() noexcept {
+    if (!impl_) return Status::make_ok();
+    return impl_->shutdown();
+}
+
+bool Inkling2McuDecodeRuntime::valid() const noexcept {
+    return impl_ && impl_->initialized;
+}
+
+bool Inkling2McuDecodeRuntime::shared_wgp() const noexcept {
+    return impl_ && impl_->session.shared_wgp();
+}
+
+uint32_t Inkling2McuDecodeRuntime::active_grid() const noexcept {
+    return impl_ ? impl_->session.active_grid() : 0u;
+}
+
+}

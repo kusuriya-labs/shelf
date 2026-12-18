@@ -17,6 +17,7 @@
 #include <shelf_gpu_mcu_head_screen_hsaco.inc>
 #include <shelf_gpu_mcu_mtp_batch_ops_hsaco.inc>
 #include <shelf_gpu_mcu_ple_gather_hsaco.inc>
+#include <shelf_gpu_mcu_inkling2_exl3_decode_hsaco.inc>
 
 namespace shelf::runtime::gpu_mcu {
 
@@ -122,6 +123,13 @@ GpuMcuWorkerImage gpu_mcu_ple_gather_image() {
     return GpuMcuWorkerImage{
         reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_ple_gather_hsaco),
         shelf_gpu_mcu_ple_gather_hsaco_len,
+    };
+}
+
+GpuMcuWorkerImage gpu_mcu_inkling2_exl3_decode_image() {
+    return GpuMcuWorkerImage{
+        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_inkling2_exl3_decode_hsaco),
+        shelf_gpu_mcu_inkling2_exl3_decode_hsaco_len,
     };
 }
 

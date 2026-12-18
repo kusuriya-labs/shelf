@@ -442,6 +442,120 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     layout(static_cast<std::byte*>(view.value().data()));
     auto cleared = hip_status(hipMemsetAsync(out.work_.counter, 0, sizeof(unsigned), stream), "inkling2 clear counter");
     if (!cleared.ok()) return cleared;
+    if (c.exl3 && out.decode_ && !out.trace_ && inkling2_mcu_decode_enabled(out.weights_->device())) {
+        const auto& mw_ref = *out.weights_;
+        Inkling2McuInitDesc init{};
+        init.device = mw_ref.device();
+        std::array<Inkling2McuLayerDesc, Config::layers> mcu_layers{};
+        for (std::size_t i = 0; i < Config::layers; ++i) {
+            const auto& src = mw_ref.layers_[i];
+            auto& dst = mcu_layers[i];
+            for (std::size_t s_i = 0; s_i < 3u; ++s_i) {
+                dst.attn_query[s_i] = src.attn_query[s_i];
+                dst.attn_norm[s_i] = src.attn_norm[s_i];
+            }
+            dst.mlp_query = src.mlp_query;
+            dst.attn_message = src.attn_message;
+            dst.kv_message = src.kv_message;
+            dst.router_bias = src.router_bias;
+            dst.mlp_norm = src.mlp_norm;
+            dst.r = src.r;
+            dst.gate = src.gate;
+            dst.gate_codes = src.gate_codes;
+            dst.gate_scales = src.gate_scales;
+            dst.sink = src.sink;
+            dst.q_scale = src.q_scale;
+            dst.r_scale = src.r_scale;
+            dst.relative = src.relative;
+            dst.attn_conv = src.attn_conv;
+            dst.mlp_conv = src.mlp_conv;
+            dst.k_conv = src.k_conv;
+            dst.v_conv = src.v_conv;
+            dst.k_taps = src.k_taps;
+            dst.v_taps = src.v_taps;
+            dst.router = src.router;
+            for (std::size_t c_i = 0; c_i < 4u; ++c_i) dst.controllers[c_i] = src.controllers[c_i];
+            auto fill_dense = [](const weights::MatrixWeight& mw) {
+                return Inkling2McuExl3DenseDesc{
+                    reinterpret_cast<const uint32_t*>(mw.codes.data<std::uint16_t>()),
+                    mw.exl3_suh.data<std::uint16_t>(),
+                    mw.exl3_svh.data<std::uint16_t>(),
+                    mw.rows,
+                    mw.cols,
+                };
+            };
+            dst.proj_q = fill_dense(src.projections[0]);
+            dst.proj_k = fill_dense(src.projections[1]);
+            dst.proj_v = fill_dense(src.projections[2]);
+            dst.proj_o = fill_dense(src.projections[3]);
+            auto fill_exp = [](const gpu_ops::ExpertPlanes& ep) {
+                return Inkling2McuExl3ExpertDesc{
+                    static_cast<const uint32_t*>(ep.trellis),
+                    static_cast<const uint16_t*>(ep.suh),
+                    static_cast<const uint16_t*>(ep.svh),
+                    static_cast<uint64_t>(ep.k) * ep.n / 8u,
+                    ep.n,
+                    ep.k,
+                };
+            };
+            dst.exp_w13 = fill_exp(src.exl_experts[0]);
+            dst.exp_w2 = fill_exp(src.exl_experts[1]);
+        }
+        std::array<Inkling2McuVisitDesc, 48> mcu_visits{};
+        std::array<Inkling2McuStateDesc, 48> mcu_states{};
+        for (std::size_t i = 0; i < 48u; ++i) {
+            const auto& v = out.plan_[i];
+            mcu_visits[i] = Inkling2McuVisitDesc{
+                static_cast<uint32_t>(v.physical),
+                static_cast<uint32_t>(v.pass),
+                static_cast<uint32_t>(v.cache_slot),
+                static_cast<uint8_t>(v.sliding ? 1u : 0u),
+                static_cast<uint8_t>(v.starts_block ? 1u : 0u),
+                static_cast<uint8_t>(v.restart ? 1u : 0u),
+                0u,
+            };
+            const auto& st = out.state_[i];
+            mcu_states[i] = Inkling2McuStateDesc{
+                st.key, st.value, st.k_conv, st.v_conv, st.attn_conv, st.mlp_conv,
+                st.capacity, st.window,
+            };
+        }
+        init.layers = mcu_layers.data();
+        init.visits = mcu_visits.data();
+        init.states = mcu_states.data();
+        if (mw_ref.embedding_.encoding == weights::MatrixEncoding::Int8W32) {
+            init.embed_codes = mw_ref.embedding_.codes.data<std::int8_t>();
+            init.embed_scales = mw_ref.embedding_.scales.data<fp16_t>();
+        } else {
+            init.embed_bf16 = mw_ref.embedding_.bf16.data<bf16_t>();
+        }
+        init.embed_norm = mw_ref.embed_norm_;
+        init.final_norm = mw_ref.norm_;
+        init.output_query = mw_ref.output_query_;
+        init.unembed_trellis = reinterpret_cast<const uint32_t*>(mw_ref.lm_head_.codes.data<std::uint16_t>());
+        init.unembed_suh = mw_ref.lm_head_.exl3_suh.data<std::uint16_t>();
+        init.unembed_svh = mw_ref.lm_head_.exl3_svh.data<std::uint16_t>();
+        init.vocab = mw_ref.lm_head_.rows;
+        init.unpadded_vocab = static_cast<uint32_t>(c.unpadded_vocab);
+        init.norm_eps = c.norm_eps;
+        init.log_scaling_alpha = c.log_scaling_alpha;
+        init.log_scaling_floor = static_cast<float>(c.log_scaling_floor);
+        init.qk_clip = c.qk_clip;
+        init.rel_clip = c.rel_clip;
+        init.gate_softcap = c.gate_softcap;
+        init.up_softcap = c.up_softcap;
+        init.logit_softcap = c.logit_softcap;
+        init.route_scale = c.route_scale;
+        init.kernel_size = static_cast<int32_t>(c.kernel);
+        init.window = static_cast<int32_t>(c.window);
+        init.extent = static_cast<int32_t>(c.extent);
+        init.normalize_values = c.normalize_values;
+        init.logits_dev = out.work_.logits;
+        auto mcu_res = Inkling2McuDecodeRuntime::create(init, stream);
+        if (mcu_res.ok()) {
+            out.mcu_ = mcu_res.release();
+        }
+    }
     return out;
 }
 
@@ -699,6 +813,9 @@ Status Executor::exl_dense(const bf16_t* x, const weights::MatrixWeight& m, floa
 }
 
 Status Executor::decode(std::uint32_t token, int pos, float* logits) {
+    if (mcu_ && mcu_->valid()) {
+        return mcu_->run_logits(token, static_cast<uint32_t>(pos), logits, stream_);
+    }
     const std::array<std::uint32_t, 2> control{token, static_cast<std::uint32_t>(pos)};
     auto status = hip_status(hipMemcpyAsync(work_.control, control.data(), sizeof(control),
                                             hipMemcpyHostToDevice, stream_), "inkling2 upload decode control");
@@ -905,7 +1022,86 @@ Status Executor::record(hipStream_t s) {
 }
 
 Status Executor::shutdown() {
-    return graph_ ? graph_->shutdown() : Status::make_ok();
+    Status st = Status::make_ok();
+    std::optional<gpu::ScopedDevice> scope;
+    if (weights_) {
+        auto sc = gpu::ScopedDevice::create(weights_->device_);
+        if (sc.ok()) {
+            scope.emplace(sc.release());
+        } else {
+            st = sc.status();
+        }
+    }
+    if (mcu_) {
+        Status mcu_st = mcu_->shutdown();
+        if (!mcu_st.ok() && st.ok()) st = mcu_st;
+    }
+    if (graph_) {
+        Status g_st = graph_->shutdown();
+        if (!g_st.ok() && st.ok()) st = g_st;
+    }
+    return st;
+}
+
+Result<std::vector<std::uint32_t>> Executor::decode_greedy_burst(
+    std::uint32_t first_token,
+    std::size_t max_steps,
+    bool stop_on_eos) {
+    if (!weights_ || failed_) {
+        return Status::invalid_state("inkling2: inactive executor", __FILE__, __LINE__);
+    }
+    const auto& c = weights_->config_;
+    if (max_steps == 0u) return std::vector<std::uint32_t>{};
+    if (first_token >= c.unpadded_vocab) {
+        return invalid("inkling2: token outside unpadded vocabulary");
+    }
+    if (position_ >= limit_) {
+        return invalid("inkling2: request exceeds context");
+    }
+    const std::size_t avail = std::min(max_steps, limit_ - position_);
+    auto device = gpu::ScopedDevice::create(weights_->device_);
+    if (!device.ok()) return device.status();
+    if (mcu_ && mcu_->valid() && !trace_) {
+        const auto eos = stop_on_eos ? c.eos_token : std::nullopt;
+        std::vector<std::uint32_t> out;
+        out.reserve(avail);
+        std::uint32_t cur = first_token;
+        while (out.size() < avail) {
+            const std::size_t rem = avail - out.size();
+            const uint32_t chunk = static_cast<uint32_t>(
+                std::min<std::size_t>(rem, kInkling2McuMaxBurst));
+            auto res = mcu_->run_greedy_burst(
+                cur, static_cast<uint32_t>(position_),
+                chunk, eos, static_cast<uint32_t>(limit_), stream_);
+            if (!res.ok()) {
+                failed_ = true;
+                return res.status();
+            }
+            const auto& toks = res.value();
+            position_ += toks.size();
+            out.insert(out.end(), toks.begin(), toks.end());
+            cur = toks.back();
+            if (eos.has_value() && cur == *eos) break;
+        }
+        return out;
+    }
+    std::vector<std::uint32_t> out;
+    out.reserve(avail);
+    std::uint32_t cur = first_token;
+    for (std::size_t i = 0; i < avail; ++i) {
+        auto logits = forward(std::span<const std::uint32_t>(&cur, 1u), Output::Last);
+        if (!logits.ok()) return logits.status();
+        const auto& v = logits.value();
+        if (std::any_of(v.begin(), v.end(), [](float x) { return !std::isfinite(x); })) {
+            return Status::invalid_state("inkling2: non-finite logits", __FILE__, __LINE__);
+        }
+        const auto next = static_cast<std::uint32_t>(
+            std::max_element(v.begin(), v.end()) - v.begin());
+        out.push_back(next);
+        cur = next;
+        if (stop_on_eos && c.eos_token && next == *c.eos_token) break;
+    }
+    return out;
 }
 
 Result<std::vector<float>> Executor::forward(std::span<const std::uint32_t> tokens, Output output) {

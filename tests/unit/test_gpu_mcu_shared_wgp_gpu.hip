@@ -1,5 +1,6 @@
 #include "support/test_harness.h"
 
+#include <shelf/models/inkling2/mcu_decode_abi.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
 #include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
@@ -185,6 +186,13 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                    mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol}, 124u, nullptr),
               "production unified batch decode m16 image passes both shared 128 and isolated 124 gates");
+    ctx.check(mcu::gpu_mcu_coop_image_fits(
+                  0, mcu::gpu_mcu_inkling2_exl3_decode_image(),
+                  {shelf::inkling2::kGpuMcuInkling2Exl3BackboneSymbol}, 128u, &fsm) &&
+              mcu::gpu_mcu_coop_image_fits(
+                  0, mcu::gpu_mcu_inkling2_exl3_decode_image(),
+                  {shelf::inkling2::kGpuMcuInkling2Exl3BackboneSymbol}, 124u, nullptr),
+              "production inkling2 exl3 decode image passes both shared 128 and isolated 124 gates");
     auto inspect_image = [&](const char* tag, const mcu::GpuMcuWorkerImage& img,
                              std::initializer_list<const char*> syms, uint32_t req_grid,
                              bool expect_safe) {
@@ -233,6 +241,9 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                   {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol},
+                  128u, true);
+    inspect_image("inkling2_exl3_decode", mcu::gpu_mcu_inkling2_exl3_decode_image(),
+                  {shelf::inkling2::kGpuMcuInkling2Exl3BackboneSymbol},
                   128u, true);
 }
 

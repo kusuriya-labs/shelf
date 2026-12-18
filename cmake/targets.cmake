@@ -867,6 +867,7 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/gpu_ops.hip
     src/shelf/models/inkling2/decode_ops.hip
     src/shelf/models/inkling2/exl3_decode.hip
+    src/shelf/models/inkling2/mcu_decode.hip
     src/shelf/models/inkling2/dspark.hip
     src/shelf/models/inkling2/executor.cpp
     src/shelf/models/inkling2/runner.cpp
@@ -909,7 +910,7 @@ target_compile_features(shelf_models PRIVATE cxx_std_20)
 target_include_directories(shelf_models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_include_directories(shelf_models SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_hy4_model shelf_mistral5_model shelf_kernels_device shelf_gpu)
+target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_hy4_model shelf_mistral5_model shelf_kernels_device shelf_gpu shelf_gpu_mcu)
 target_compile_options(shelf_models PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
 shelf_set_hip_archs(shelf_models)
 shelf_embed_gpu_mcu_worker_hsaco(
@@ -920,6 +921,17 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/exl3_sdot4_device.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/components/tp/p2p_protocol_contract.h"
+)
+shelf_embed_gpu_mcu_worker_hsaco(
+    inkling2_exl3_decode
+    src/shelf/models/inkling2/mcu_decode_megakernel.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/inkling2/mcu_decode_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/inkling2/gpu_ops.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/linear/exl3_family/fwht.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/quantization/exl3/exl3_int8.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/mcu_chain.h"
 )
 
 # Family-neutral speculative drafter runtime (MTP). The lowering of a family's MTP

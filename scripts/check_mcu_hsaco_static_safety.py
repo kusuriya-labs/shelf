@@ -410,6 +410,7 @@ def infer_residency_requirement(
         or kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_batch_decode_m16_")
         or kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_")
         or kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_")
+        or kernel_name == "shelf_gpu_mcu_inkling2_exl3_decode_backbone"
     )
     if is_unified_qwen4_coop:
         return ResidencyRequirement(

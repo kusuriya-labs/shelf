@@ -190,6 +190,8 @@ add_test(NAME test_inkling2_checkpoint COMMAND python3 "${_SHELF_TESTS_ROOT}/uni
     $<TARGET_FILE:test_inkling2_checkpoint>)
 set_tests_properties(test_inkling2_checkpoint PROPERTIES LABELS "cpu;required" TIMEOUT 60)
 shelf_add_test(NAME test_inkling2_reference SOURCE unit/test_inkling2_reference.cpp LABELS "cpu;required" LIBRARIES shelf_models)
+shelf_add_test(NAME test_inkling2_mcu_cpu SOURCE unit/test_inkling2_mcu_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
+shelf_add_test(NAME test_inkling2_mcu_gpu SOURCE unit/test_inkling2_mcu_gpu.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
 add_executable(test_inkling2_gpu "${_SHELF_TESTS_ROOT}/unit/test_inkling2_gpu.cpp")
 target_sources(test_inkling2_gpu PRIVATE
     unit/inkling2_gpu/fixtures.cpp
@@ -1302,4 +1304,5 @@ set_tests_properties(
     test_qwen4_35b_hc_parity_gpu
     test_serve_c1_mcu_mtp_bridge_gpu
     test_serve_mcu_mtp_coexist_gpu
+    test_inkling2_mcu_gpu
     PROPERTIES RESOURCE_LOCK qwen4_megakernel)

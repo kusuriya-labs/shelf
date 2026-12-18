@@ -3,6 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/models/inkling2/decode_ops.h>
 #include <shelf/models/inkling2/gpu_ops.h>
+#include <shelf/models/inkling2/mcu_decode.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <memory>
@@ -68,6 +69,13 @@ public:
                                    std::size_t max_tokens, hipStream_t stream);
     Result<std::vector<float>> forward(std::span<const std::uint32_t> tokens,
                                        Output output = Output::All);
+    Result<std::vector<std::uint32_t>> decode_greedy_burst(
+        std::uint32_t first_token,
+        std::size_t max_steps,
+        bool stop_on_eos = true);
+    bool mcu_decode() const noexcept { return mcu_ != nullptr && mcu_->valid(); }
+    bool mcu_shared_wgp() const noexcept { return mcu_ != nullptr && mcu_->shared_wgp(); }
+    std::uint32_t mcu_active_grid() const noexcept { return mcu_ != nullptr ? mcu_->active_grid() : 0u; }
     void reset() noexcept { position_ = 0; features_.clear(); }
     // SHELF_INKLING2_FEATURES=1: per position the DSpark taps (partials after visits 4, 22, 40 and the final norm output).
     bool tracing() const noexcept { return host_trace_; }
@@ -146,6 +154,7 @@ private:
     bool failed_ = false, trace_ = false, host_trace_ = false;
     std::vector<std::uint16_t> features_;
     std::unique_ptr<DecodeGraph> graph_;
+    std::unique_ptr<Inkling2McuDecodeRuntime> mcu_;
 };
 
 }
