@@ -656,6 +656,9 @@ Status Executor::run_rank_chunk(
     const std::int32_t* pt = slot_pool_.uses_page_table() ? state.page_table_dev : nullptr;
     const std::uint32_t mlp = state.max_local_pages_per_slot;
     const bool use_mk = residency_->mk_enabled && rows >= 1u && rows <= 4u;
+    const auto use_bf16_fusion = [&](std::uint32_t width) {
+        return use_mk && (batch_desc == nullptr || (width >= 768u && width % 256u == 0u));
+    };
     const bool use_tp2_p2p_wr =
         residency_->tp_size == 2u && residency_->p2p_enabled &&
         rows >= 1u && (rows > 16u || residency_->mk_enabled) &&
@@ -674,7 +677,7 @@ Status Executor::run_rank_chunk(
             if (ferr == hipSuccess) return Status::make_ok();
             if (ferr != hipErrorNotSupported) return hip_check(ferr, label, __FILE__, __LINE__);
         }
-        if (use_mk && mat.format == MatrixStorageFormat::Bf16 && !apply_sqrelu) {
+        if (use_bf16_fusion(mat.cols) && mat.format == MatrixStorageFormat::Bf16 && !apply_sqrelu) {
             const hipError_t berr = launch_bf16_dual_mixed_linear(
                 nullptr, 0u, nullptr,
                 static_cast<const bf16_t*>(mat.data), mat.rows, out,
@@ -925,7 +928,7 @@ Status Executor::run_rank_chunk(
                     if (!st.ok()) return st;
                 }
                 bool gdp_db_done = false;
-                if (use_mk && g.w_decay.format == MatrixStorageFormat::Bf16 &&
+                if (use_bf16_fusion(D) && g.w_decay.format == MatrixStorageFormat::Bf16 &&
                     g.w_beta.format == MatrixStorageFormat::Bf16) {
                     const hipError_t ferr = launch_bf16_dual_small_linear(
                         static_cast<const bf16_t*>(g.w_decay.data), g.w_decay.rows, ws.gdp_decay_logits,
@@ -1631,7 +1634,7 @@ Status Executor::run_rank_chunk(
                 {
                     ProfScope ps(prof, ProfCat::MoeRouter);
                     bool fused_gd_done = false;
-                    if (use_mk && m.gate.format == MatrixStorageFormat::Bf16 &&
+                    if (use_bf16_fusion(m.gate.cols) && m.gate.format == MatrixStorageFormat::Bf16 &&
                         m.down_proj.format == MatrixStorageFormat::Bf16 &&
                         m.gate.cols == m.down_proj.cols) {
                         const hipError_t gerr = launch_bf16_dual_mixed_linear(
@@ -1921,8 +1924,10 @@ Status Executor::run_rank_chunk(
             }
         }
     }
-    st = team_->finish_p2p_chunk(rank);
-    if (!st.ok()) return st;
+    if (needs_p2p_chunk_barrier(residency_->tp_size, batch_desc != nullptr, compute_logits && all_logits)) {
+        st = team_->finish_p2p_chunk(rank);
+        if (!st.ok()) return st;
+    }
     prof.flush(rows, base_pos);
     return Status::make_ok();
 }
@@ -2811,7 +2816,8 @@ Status Executor::run_mtp_rank_chunk(
             }
             if (!mtp_lm_fused) {
                 st = hip_check(
-                    launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, num_lanes, ws, stream),
+                    launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, num_lanes, ws, stream,
+                                         rr.weights.output_weight.format == MatrixStorageFormat::Bf16),
                     "mistral5: mtp lm_head batched", __FILE__, __LINE__);
                 if (!st.ok()) return st;
                 if (compute_last_top2) {
@@ -2861,7 +2867,11 @@ Status Executor::run_mtp_rank_chunk(
             }
         }
     }
-    return team_->finish_p2p_chunk(rank);
+    if (needs_p2p_chunk_barrier(residency_->tp_size, batch_desc != nullptr,
+                                compute_last_logits && gather_last_per_lane)) {
+        return team_->finish_p2p_chunk(rank);
+    }
+    return Status::make_ok();
 }
 
 Status Executor::forward_mtp_chunk(

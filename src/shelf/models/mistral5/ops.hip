@@ -2155,6 +2155,16 @@ hipError_t launch_linear_matrix(
     hipStream_t stream,
     bool batched_target) {
     if (rows == 0u || mat.rows == 0u || mat.cols == 0u) return hipSuccess;
+    if (batched_target && mat.format == MatrixStorageFormat::Bf16 &&
+        rows >= (mat.rows >= kernel::kBf16GemmSmallMWideMinOutFeatures ? 16u : 8u) &&
+        rows <= kMistral5MaxBatchRows && mat.rows >= 512u &&
+        mat.cols >= 768u && mat.cols % kernel::kBf16GemmSmallMKChunk == 0u &&
+        ((reinterpret_cast<std::uintptr_t>(mat.data) | reinterpret_cast<std::uintptr_t>(input)) & 15u) == 0u) {
+        return kernel::launch_gemm_bf16(
+            kernel::bf16_smallm_config(rows, mat.rows), static_cast<const bf16_t*>(mat.data),
+            input, output, output_f32 ? kernel::Bf16GemmOutputDType::F32 : kernel::Bf16GemmOutputDType::BF16,
+            rows, mat.rows, mat.cols, mat.cols, mat.rows, stream);
+    }
     if (batched_target && rows > kernel::kBf16GemmExactRowsKernelMax &&
         mat.format == MatrixStorageFormat::Bf16) {
         constexpr auto cap = kernel::kBf16GemmExactRowsKernelMax;

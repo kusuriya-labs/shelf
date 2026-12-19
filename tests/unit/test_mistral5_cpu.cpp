@@ -28,6 +28,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -2811,6 +2812,32 @@ int main(int argc, char** argv) {
 
         // 8c. Unified Host Dyn-K Budget Scaling (c=1..16), Margin Early-Stop, Top-2 Merge & Graph Keys
         {
+            ctx.check(needs_p2p_chunk_barrier(2, false, true) &&
+                      needs_p2p_chunk_barrier(2, true, false) &&
+                      needs_p2p_chunk_barrier(4, true, true) &&
+                      !needs_p2p_chunk_barrier(2, true, true),
+                      "TP=2 で全ランクの結果を同期取得するバッチだけ末尾バリアを省く");
+            for (unsigned first : {0u, 1u}) {
+                RankBarrier joined(2);
+                std::array<unsigned, 2> inbox{};
+                std::array<bool, 2> valid{true, true};
+                auto rank_step = [&](unsigned rank) {
+                    for (unsigned round = 1; round <= 128; ++round) {
+                        inbox[1 - rank] = round;
+                        if (!joined.arrive_and_wait()) return;
+                        if (rank != first) std::this_thread::yield();
+                        if (inbox[rank] != round) valid[rank] = false;
+                        if (needs_p2p_chunk_barrier(2, true, true)) valid[rank] = false;
+                        if (!joined.arrive_and_wait()) return;
+                    }
+                };
+                std::thread peer(rank_step, 1u);
+                rank_step(0);
+                peer.join();
+                ctx.check(valid[0] && valid[1] && inbox[0] == 128 && inbox[1] == 128,
+                          "両ランクの読出し完了後に次のバッチで受信領域を再利用する");
+            }
+
             DynKPolicyConfig pol{};
             pol.enabled = true;
             pol.max_drafts = 3u;

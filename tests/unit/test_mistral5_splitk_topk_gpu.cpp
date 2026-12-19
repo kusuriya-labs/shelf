@@ -1953,6 +1953,54 @@ int test_router_wave32_and_moe_exl3_paths(TestCtx& ctx, hipStream_t stream) {
 
 }  // namespace
 
+int test_midbatch_bf16(TestCtx& ctx, hipStream_t stream) {
+    constexpr unsigned n = 512, k = 768;
+    std::vector<bf16_t> x(64 * k), w(n * k);
+    std::uint32_t seed = 1543;
+    for (auto& a : x) a = f32_to_bf16(rand_f32(seed, -0.1f, 0.1f));
+    for (auto& a : w) a = f32_to_bf16(rand_f32(seed, -0.1f, 0.1f));
+    DeviceMatrix mat{};
+    mat.rows = n;
+    mat.cols = k;
+    RankWorkspace ws{};
+    bf16_t* dx = nullptr;
+    void* dy = nullptr;
+    HIP_OK(hipMalloc(&mat.data, w.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&dx, x.size() * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&dy, 64 * n * sizeof(float)));
+    HIP_OK(hipMemcpy(mat.data, w.data(), w.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dx, x.data(), x.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+    for (unsigned m : {4u, 7u, 8u, 9u, 16u, 17u, 24u, 27u, 28u, 30u, 32u, 33u, 36u, 39u, 40u, 42u, 44u, 48u, 49u, 64u}) {
+        for (bool fp32 : {false, true}) {
+            std::vector<float> f(m * n);
+            std::vector<bf16_t> b(m * n);
+            HIP_OK(launch_linear_matrix(mat, dx, dy, fp32, m, ws, stream, true));
+            HIP_OK(hipStreamSynchronize(stream));
+            if (fp32) {
+                HIP_OK(hipMemcpy(f.data(), dy, f.size() * sizeof(float), hipMemcpyDeviceToHost));
+            } else {
+                HIP_OK(hipMemcpy(b.data(), dy, b.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            }
+            bool ok = true;
+            for (unsigned row = 0; row < m; ++row) {
+                for (unsigned col : {0u, 15u, 16u, 255u, n - 1}) {
+                    double expected = 0;
+                    for (unsigned i = 0; i < k; ++i)
+                        expected += bf16_to_f32(x[row * k + i]) * bf16_to_f32(w[col * k + i]);
+                    const auto index = row * n + col;
+                    const float got = fp32 ? f[index] : bf16_to_f32(b[index]);
+                    ok &= std::abs(got - expected) <= 2e-6 + (fp32 ? 0.0 : 0.004 * std::abs(expected));
+                }
+            }
+            ctx.check(ok, "バッチ BF16 線形層の端数行と境界列 M=" + std::to_string(m));
+        }
+    }
+    HIP_OK(hipFree(dy));
+    HIP_OK(hipFree(dx));
+    HIP_OK(hipFree(mat.data));
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool run_bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -1969,6 +2017,7 @@ int main(int argc, char** argv) {
     HIP_OK(hipStreamCreate(&stream));
 
     TestCtx ctx;
+    if (test_midbatch_bf16(ctx, stream) != 0) return 1;
     if (test_dual_mixed(ctx, stream) != 0) return 1;
     if (test_router_wave32_and_moe_exl3_paths(ctx, stream) != 0) return 1;
     if (test_and_bench_splitk_mqa(ctx, stream, run_bench) != 0) return 1;

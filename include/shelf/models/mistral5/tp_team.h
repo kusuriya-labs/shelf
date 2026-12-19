@@ -32,6 +32,11 @@ private:
     bool aborted_ = false;
 };
 
+constexpr bool needs_p2p_chunk_barrier(
+    std::uint32_t tp_size, bool batched, bool host_reads_all_ranks) noexcept {
+    return tp_size != 2u || !batched || !host_reads_all_ranks;
+}
+
 struct P2pSplitToken {
     std::uint32_t slot = 0u;
     std::uint32_t barrier_id = 0u;
