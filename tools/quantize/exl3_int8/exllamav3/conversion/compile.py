@@ -1,6 +1,8 @@
 import os
 import shutil
 import json
+import tempfile
+from pathlib import Path
 import torch
 from ..loader.safetensors import SafetensorsCollection
 from ..version import __version__
@@ -16,6 +18,43 @@ def dsize(d):
     size = 0
     for _, v in d.items(): size += tsize(v)
     return size
+
+
+def _atomic_write(path, writer):
+    path = Path(path)
+    path.parent.mkdir(parents = True, exist_ok = True)
+    fd, temporary = tempfile.mkstemp(prefix = f".{path.name}.", suffix = ".tmp", dir = str(path.parent))
+    os.close(fd)
+    temporary_path = Path(temporary)
+    try:
+        writer(str(temporary_path))
+        with temporary_path.open("rb") as f:
+            os.fsync(f.fileno())
+        os.replace(temporary_path, path)
+        directory_fd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _cleanup_stale_shards(out_dir, expected_shards, num_files):
+    root = Path(out_dir)
+    for path in root.glob("model*.safetensors"):
+        if path.name in expected_shards:
+            continue
+        if path.is_symlink():
+            raise ValueError(f"旧シャードにシンボリックリンクは使用できません: {path}")
+        path.unlink()
+    if num_files == 1:
+        index = root / "model.safetensors.index.json"
+        if index.is_symlink():
+            raise ValueError(f"旧索引にシンボリックリンクは使用できません: {index}")
+        index.unlink(missing_ok = True)
+
 
 def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model = None):
 
@@ -143,7 +182,9 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
         total_size += dsize(file_dict)
         for name in file_dict.keys():
             map_dict[name] = filename
-        save_file(file_dict, os.path.join(out_dir, filename))
+        _atomic_write(
+            os.path.join(out_dir, filename), lambda temporary: save_file(file_dict, temporary)
+        )
         if remaining:
             for name in file_dict:
                 source = qtensors_stc.tensor_file_map.get(name)
@@ -220,8 +261,10 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
             },
             "weight_map": map_dict
         }
-        with open(os.path.join(out_dir, "model.safetensors.index.json"), "w") as f:
-            f.write(json.dumps(safetensors_index, indent = 4))
+        _atomic_write(
+            os.path.join(out_dir, "model.safetensors.index.json"),
+            lambda temporary: Path(temporary).write_text(json.dumps(safetensors_index, indent = 4)),
+        )
 
     # Update and write config.json
     print(f" -- Writing config.json")
@@ -298,8 +341,15 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
 
     update_config(config_dict)
     config_dict["quantization_config"] = qcfg
-    with open(os.path.join(out_dir, "config.json"), "w") as f:
-        f.write(json.dumps(config_dict, indent = 4))
+    _atomic_write(
+        os.path.join(out_dir, "config.json"),
+        lambda temporary: Path(temporary).write_text(json.dumps(config_dict, indent = 4)),
+    )
+    if num_files == 1:
+        index = Path(out_dir) / "model.safetensors.index.json"
+        if index.is_symlink():
+            raise ValueError(f"旧索引にシンボリックリンクは使用できません: {index}")
+        index.unlink(missing_ok = True)
 
     # Add extra metadata to quant_config
     print(f" -- Creating quantization_config.json")
@@ -308,5 +358,6 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
         [side for side in (mtp_model, vision_model) if side],
         load_method = getattr(config.stc, "load_method", None),
     )
+    _cleanup_stale_shards(out_dir, set(map_dict.values()), num_files)
 
     print(f" -- Finished compiling model to {out_dir}")

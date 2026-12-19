@@ -407,8 +407,13 @@ def validate(root, *, require_exl3=True):
         weight_map = {name: 'model.safetensors' for name in single}
         if not weight_map:
             raise ValueError('tensor がありません')
+    indexed_shards = set(weight_map.values())
+    auxiliary_shards = {'joint_head.safetensors', 'decision_rows.safetensors'}
     for path in root.rglob('*.safetensors'):
-        if any(name.endswith(('.s0', '.mcg')) for name in shard_tensors(safe_path(root, str(path.relative_to(root))))):
+        relative = path.relative_to(root).as_posix()
+        if relative not in indexed_shards and relative not in auxiliary_shards:
+            print(f'警告: index に含まれない孤立シャードです: {relative}', file=sys.stderr)
+        if any(name.endswith(('.s0', '.mcg')) for name in shard_tensors(safe_path(root, relative))):
             raise ValueError(f'.s0 / .mcg は使用できません: {path}')
     tensors = {}
     for shard in set(weight_map.values()):

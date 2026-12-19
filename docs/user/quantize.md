@@ -46,6 +46,16 @@ python tools/quantize/shelf_quantize.py convert \
 python tools/quantize/shelf_quantize.py validate /path/to/output
 ```
 
+### 中断した変換を再開する
+
+`--work` に保存済みの `args.json` があれば、`--resume` で再開できる。`--model`、`--output`、`--bpw` などを省略しても保存値を継承し、`--seed` も `args.json` に保存されて再現される。入力モデル、bit 幅、量子化レシピ、head／embedding 形式、Cholesky 精度、シードなど本質設定の明示的な変更は拒否される。`--devices` など実行環境の安全な変更は許可され、変更後の設定が保存される。
+
+```bash
+python tools/quantize/shelf_quantize.py convert --resume --work /path/to/work
+```
+
+チェックポイント、テンソル、索引、設定、`quantize_report.json` は同一ディレクトリの一時ファイルから原子的に置き換える。交換中に中断した場合も `ckpt_old` から復旧でき、出力時の索引外の旧シャードは削除される。
+
 ### 複数 GPU で変換する
 
 `convert`（別名 `quantize`）は既定で GPU 0 を使う。`--devices auto` は PyTorch から見える全 GPU を選ぶ。特定の GPU を使う場合は、可視デバイス内の番号を `--devices 1,0` のように指定する。先頭が校正結果を集約する GPU になる。ROCm で上記の単体 GPU 用の環境変数を設定した場合は、使用する全 GPU がプロセスから見えるように設定し直す。異なる GPU アーキテクチャを組み合わせる場合は、それぞれを拡張のビルド対象に含める。例えば V620 と R9700 の組み合わせでは、ビルド時に `PYTORCH_ROCM_ARCH="gfx1030;gfx1201"` を指定する。

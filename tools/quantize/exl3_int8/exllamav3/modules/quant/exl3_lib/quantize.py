@@ -107,6 +107,8 @@ def quantize_tiles(tiles, quant_args: dict):
     tiles = tiles.contiguous()
     assert tiles.shape[1] in (256, 160, 128)
     assert tiles.dtype == torch.float
+    if tiles.shape[0] == 0:
+        return torch.empty_like(tiles), torch.empty_like(tiles, dtype=torch.short)
 
     K = quant_args["K"]
     mcg = "mcg" in quant_args
@@ -212,8 +214,16 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
     on the first device.
     """
     devices = quant_args["devices"]
+    if not devices:
+        raise ValueError("quantize_tiles_multigpu には少なくとも1つの device が必要です")
+    if tiles.shape[0] == 0:
+        return tiles[:0].to(devices[0]), tiles[:0].to(devices[0], dtype=torch.short)
     if len(devices) == 1:
-        return quantize_tiles(tiles, quant_args)
+        try:
+            return quantize_tiles(tiles, quant_args)
+        except BaseException:
+            torch.cuda.synchronize(devices[0])
+            raise
     if getattr(torch.version, "hip", None) is not None:
         return quantize_tiles_multigpu_sync(tiles, quant_args)
 
@@ -353,49 +363,79 @@ def quantize_tiles_multigpu_sync(tiles, quant_args: dict):
     back to the first device. It is easier to reason about than the pinned asynchronous path but offers less overlap.
     """
     devices = quant_args["devices"]
+    if not devices:
+        raise ValueError("quantize_tiles_multigpu_sync には少なくとも1つの device が必要です")
     if len(devices) == 1:
-        return quantize_tiles(tiles, quant_args)
+        try:
+            return quantize_tiles(tiles, quant_args)
+        except BaseException:
+            torch.cuda.synchronize(devices[0])
+            raise
+    if tiles.shape[0] == 0:
+        return tiles[:0].to(devices[0]), tiles[:0].to(devices[0], dtype=torch.short)
 
     tiles = tiles.contiguous()
     ratios = quant_args.get("device_ratios")
-    if ratios and len(ratios) == len(devices):
-        s = sum(ratios)
-        split_sizes = [round((tiles.shape[0] * r / s) / 16) * 16 for r in ratios]
-        split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
-        for i in range(len(split_sizes) - 2, -1, -1):
-            if split_sizes[i + 1] < 0:
-                split_sizes[i] += split_sizes[i + 1]
-                split_sizes[i + 1] = 0
-    else:
-        split_sizes = [tiles.shape[0] // len(devices)] * len(devices)
-        split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
+    drained = False
+    try:
+        if ratios and len(ratios) == len(devices) and sum(ratios) > 0:
+            s = sum(ratios)
+            split_sizes = [round((tiles.shape[0] * r / s) / 16) * 16 for r in ratios]
+            split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
+            for i in range(len(split_sizes) - 2, -1, -1):
+                if split_sizes[i + 1] < 0:
+                    split_sizes[i] += split_sizes[i + 1]
+                    split_sizes[i + 1] = 0
+        else:
+            split_sizes = [tiles.shape[0] // len(devices)] * len(devices)
+            split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
 
-    split_tiles = torch.split(tiles, split_sizes)
-    tiles_per_device = [
-        (chunk.to(device) if chunk.shape[0] > 0 else None)
-        for chunk, device in zip(split_tiles, devices)
-    ]
-    for device in devices:
-        torch.cuda.synchronize(device)
+        split_sizes = [max(0, int(size)) for size in split_sizes]
+        difference = tiles.shape[0] - sum(split_sizes)
+        if difference > 0:
+            split_sizes[-1] += difference
+        elif difference < 0:
+            remaining = -difference
+            for i in range(len(split_sizes) - 1, -1, -1):
+                reduction = min(split_sizes[i], remaining)
+                split_sizes[i] -= reduction
+                remaining -= reduction
+                if remaining == 0:
+                    break
 
-    q_tiles_per_device = []
-    q_idx_per_device = []
-    for dev_tiles, device in zip(tiles_per_device, devices):
-        if dev_tiles is None:
-            continue
-        with torch.cuda.device(device), torch.cuda.stream(get_quant_stream(device)):
-            dev_q_tiles, dev_q_idx = quantize_tiles(dev_tiles, quant_args)
-            q_tiles_per_device.append(dev_q_tiles)
-            q_idx_per_device.append(dev_q_idx)
+        split_tiles = torch.split(tiles, split_sizes)
+        tiles_per_device = [
+            (chunk.to(device) if chunk.shape[0] > 0 else None)
+            for chunk, device in zip(split_tiles, devices)
+        ]
+        for device in devices:
+            torch.cuda.synchronize(device)
 
-    for device in devices:
-        torch.cuda.synchronize(device)
+        q_tiles_per_device = []
+        q_idx_per_device = []
+        for dev_tiles, device in zip(tiles_per_device, devices):
+            if dev_tiles is None:
+                continue
+            with torch.cuda.device(device), torch.cuda.stream(get_quant_stream(device)):
+                dev_q_tiles, dev_q_idx = quantize_tiles(dev_tiles, quant_args)
+                q_tiles_per_device.append(dev_q_tiles)
+                q_idx_per_device.append(dev_q_idx)
 
-    q_tiles_per_device = [x.to(devices[0]) for x in q_tiles_per_device]
-    q_idx_per_device = [x.to(devices[0]) for x in q_idx_per_device]
-    quantized_tiles = torch.cat(q_tiles_per_device, dim = 0)
-    quantized_idx = torch.cat(q_idx_per_device, dim = 0)
-    return quantized_tiles, quantized_idx
+        for device in devices:
+            torch.cuda.synchronize(device)
+
+        q_tiles_per_device = [x.to(devices[0]) for x in q_tiles_per_device]
+        q_idx_per_device = [x.to(devices[0]) for x in q_idx_per_device]
+        if not q_tiles_per_device:
+            raise RuntimeError("マルチ GPU 量子化で空の出力スライスしか生成されませんでした")
+        quantized_tiles = torch.cat(q_tiles_per_device, dim = 0)
+        quantized_idx = torch.cat(q_idx_per_device, dim = 0)
+        drained = True
+        return quantized_tiles, quantized_idx
+    finally:
+        if not drained:
+            for device in devices:
+                torch.cuda.synchronize(device)
 
 
 def preapply_had_l(x: torch.Tensor, had_dim):

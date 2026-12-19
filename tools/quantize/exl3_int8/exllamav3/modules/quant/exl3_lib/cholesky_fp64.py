@@ -123,7 +123,12 @@ def hinv_onepass_fp64(
         max_cond_sqrt=max_cond_sqrt,
         already_damped=already_damped,
     )
-    H_inv = torch.cholesky_inverse(L64, upper=False)
+    if L64.is_cuda and getattr(torch.version, "hip", None) is not None:
+        with _ROCSOLVER_LOCK:
+            H_inv = torch.cholesky_inverse(L64, upper=False)
+            torch.cuda.synchronize(L64.device)
+    else:
+        H_inv = torch.cholesky_inverse(L64, upper=False)
     if not torch.isfinite(torch.stack(torch.aminmax(H_inv))).all().item():
         raise torch.linalg.LinAlgError("逆行列に非有限値が含まれています")
     stats = dict(stats, H_damped=H64)
@@ -167,12 +172,18 @@ def block_ldl_fp64(
             sub_col = L64[r1:, r0:r1]
             if L64.is_cuda and getattr(torch.version, "hip", None) is not None:
                 with _ROCSOLVER_LOCK:
-                    L64[r1:, r0:r1] = torch.linalg.solve_triangular(
+                    solved = torch.linalg.solve_triangular(
                         diag_blk,
                         sub_col,
                         upper=False,
                         left=False,
                     )
+                    torch.cuda.synchronize(L64.device)
+                    if not bool(torch.isfinite(solved).all().item()):
+                        raise torch.linalg.LinAlgError(
+                            f"ブロック LDLQ の三角行列解に非有限値が含まれています: block={i}"
+                        )
+                    L64[r1:, r0:r1] = solved
             else:
                 L64[r1:, r0:r1] = torch.linalg.solve_triangular(
                     diag_blk,

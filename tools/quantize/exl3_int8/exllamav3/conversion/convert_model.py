@@ -27,6 +27,7 @@ from ..modules.quant.exl3_lib.twosided import TWOSIDED_TARGET_MODES, load_h_out_
 from ..loader.safetensors_alt import save_file, safe_open
 import os, shutil
 import json
+import tempfile
 import threading
 from pathlib import Path
 from collections import Counter, deque
@@ -64,6 +65,7 @@ parser.add_argument("-w", "--work_dir", type = str, default = None, help = "Work
 parser.add_argument("-o", "--out_dir", type = str, default = None, help = "Output directory")
 parser.add_argument("-ss", "--shard_size", type = int, help = "Max shard size in MB, default: 8192")
 parser.add_argument("-b", "--bits", type = float, help = "Bits per weight")
+parser.add_argument("--seed", type = int, default = None, help = "Seed for deterministic rotation signs")
 parser.add_argument("--projection-bpw", default=None)
 parser.add_argument("--sigma-reg", type=float, choices=(0.01, 0.025), default=None)
 parser.add_argument("--expert-heat", default=None)
@@ -101,7 +103,7 @@ parser.add_argument("-r", "--resume", action = "store_true", help = "Resume inte
 parser.add_argument("-cd", "--cal_data", type = str, default = None, help = "Calibration data file (safetensors with packed token rows, e.g. from sc_trace.py) used instead of the bundled corpus mix")
 parser.add_argument("-cr", "--cal_rows", type = int, help = "Calibration data size, rows, default: 250")
 parser.add_argument("-cc", "--cal_cols", type = int, help = "Calibration data size, columns, default: 2048")
-parser.add_argument("-cpi", "--checkpoint_interval", type = int, default = 120, help = "Minimum checkpoint interval, in seconds")
+parser.add_argument("-cpi", "--checkpoint_interval", type = int, default = None, help = "Minimum checkpoint interval, in seconds")
 parser.add_argument("--hf-repo", default = None)
 parser.add_argument("--hf-revision", default = None)
 parser.add_argument("--adapter", default = None)
@@ -112,10 +114,10 @@ parser.add_argument("--no-checkpoint", action = "store_true")
 parser.add_argument("--inline-normalize-gdn", action = "store_true")
 parser.add_argument("-lcpi", "--last_checkpoint_index", type = int, default = None, help = "Last module index to checkpoint (for debug purposes)")
 parser.add_argument("-v", "--verbose", action = "store_true", help = "Verbose mode")
-parser.add_argument("-d", "--devices", type = str, default = "0", help = "List of devices to use for quantization, e.g. --devices 0,1,2")
-parser.add_argument("-dr", "--device-ratios", "--device_ratios", dest="device_ratios", type = str, default = "", help = "Split ratio for devices, e.g. --device_ratio 2,2,4")
+parser.add_argument("-d", "--devices", type = str, default = None, help = "List of devices to use for quantization, e.g. --devices 0,1,2")
+parser.add_argument("-dr", "--device-ratios", "--device_ratios", dest="device_ratios", type = str, default = None, help = "Split ratio for devices, e.g. --device_ratio 2,2,4")
 parser.add_argument("-img", "--image_dump", action = "store_true", help = "Save model tensors as images (saved to working directory)")
-parser.add_argument("-cb", "--codebook", type = str, default = "mul1", help = "Codebook: mul1 (default), mcg or 3inst")
+parser.add_argument("-cb", "--codebook", type = str, default = None, help = "Codebook: mul1 (default), mcg or 3inst")
 parser.add_argument("--int8-grid", action = "store_true", default = None, help = "DEPRECATED (rejected): per-tensor s0 int8 grid. Superseded by the fixed grid + mul24 codebook, see doc/exl3_int8.md")
 parser.add_argument("--share-input-su", action = "store_true", default = None, help = "Share one hidden-side input vector across a layer's routed-expert gate/up projections (EXLR8-style shared rotation; default from EXL3_SHARE_INPUT_SU=1)")
 parser.add_argument("-pm", "--parallel_mode", action = "store_true", help = "Deprecated (no-op): parallel mode is now the default; layers with fewer tensors than devices fall back to tile splitting")
@@ -144,10 +146,31 @@ def check_system():
         )
 
 
+def _atomic_write(path, writer):
+    path = Path(path)
+    path.parent.mkdir(parents = True, exist_ok = True)
+    fd, temporary = tempfile.mkstemp(prefix = f".{path.name}.", suffix = ".tmp", dir = str(path.parent))
+    os.close(fd)
+    temporary_path = Path(temporary)
+    try:
+        writer(str(temporary_path))
+        with temporary_path.open("rb") as f:
+            os.fsync(f.fileno())
+        os.replace(temporary_path, path)
+        directory_fd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
 def save_dict(filename, dict_, args):
     path = os.path.join(args["work_dir"], filename)
-    with open(path, "w", encoding = "utf8") as f:
-        f.write(json.dumps(dict_, indent = 4))
+    payload = json.dumps(dict_, indent = 4)
+    _atomic_write(path, lambda temporary: Path(temporary).write_text(payload, encoding = "utf8"))
 
 
 def load_dict(filename, args):
@@ -173,20 +196,19 @@ def load_tensor(filename, args):
 def save_tensor(tensor, filename: str, args):
     path = os.path.join(args["work_dir"], filename)
     if isinstance(tensor, dict):
-        save_file({
-            k: v for k, v in tensor.items()
-        }, path)
+        payload = {k: v for k, v in tensor.items()}
     elif isinstance(tensor, list):
-        save_file({
-            f"tensor.{i}": t for i, t in enumerate(tensor)
-        }, path)
+        payload = {f"tensor.{i}": t for i, t in enumerate(tensor)}
     else:
-        save_file({
-            f"tensor": tensor
-        }, path)
+        payload = {"tensor": tensor}
+    _atomic_write(path, lambda temporary: save_file(payload, temporary))
 
 
 def prepare_env(args):
+    from .low_disk import recover_checkpoint
+    recover_checkpoint(
+        args["work_dir"], model_dir=args.get("in_dir"), out_dir=args.get("out_dir")
+    )
     qtensors_dir = os.path.join(args["work_dir"], "qtensors")
     ckpt_dir = os.path.join(args["work_dir"], "ckpt")
     images_dir = os.path.join(args["work_dir"], "images")
@@ -205,10 +227,12 @@ def prepare(args) -> (dict, dict, bool, str):
         return None, None, False, "Specify either --in_dir to start a new job or --resume to resume an interrupted job"
     if not args.out_dir and not args.resume:
         return None, None, False, "Must specify --out_dir or --resume"
-    if args.codebook != "mul1":
+    if args.codebook is not None and args.codebook != "mul1":
         return None, None, False, "Codebook must be mul1"
     if args.bits is not None and (not math.isfinite(args.bits) or not 1 <= args.bits <= 8):
         return None, None, False, "--bits must be between 1 and 8"
+    if args.seed is not None and args.seed < 0:
+        return None, None, False, "--seed must be non-negative"
     if args.head_bits is not None and (args.head_bits > 8 or args.head_bits < 1) and args.head_bits != 16:
         return None, None, False, "--head_bits must be between 1 and 8, or 16"
     if not args.resume and args.bits is None and not args.recipe:
@@ -320,15 +344,19 @@ def prepare(args) -> (dict, dict, bool, str):
     prepare_env(in_args)
 
     def override(arg, can_override, default):
-        if (arg not in args or vars(args)[arg] is None) and arg not in in_args:
+        if (arg not in args or vars(args)[arg] is None) and (arg not in in_args or in_args[arg] is None):
             if default is not None or arg == "h_out_sigma_reg":
                 in_args[arg] = default
             else:
                 raise ValueError(f" ## Missing required argument: {arg}")
         if arg in args and vars(args)[arg] is not None:
             new = vars(args)[arg]
-            if arg in in_args and in_args[arg] != new:
-                if not new and arg not in ("fast_head_capture", "min_attn_shared_5bit", "svh_refit", "h_out_sigma_reg"):
+            same = arg in in_args and in_args[arg] == new
+            path_args = ("in_dir", "out_dir", "recipe", "h_out", "cal_data", "reuse_exl3", "kl_mask", "self_calib", "sensitivity_file", "expert_heat")
+            if arg in in_args and not same and arg in path_args and in_args[arg] and new:
+                same = Path(in_args[arg]).resolve() == Path(new).resolve()
+            if arg in in_args and not same:
+                if not new and arg not in ("fast_head_capture", "min_attn_shared_5bit", "svh_refit", "h_out_sigma_reg", "seed"):
                     # An unset store_true flag (or a zero default) can't be told from "unspecified":
                     # the resumed job's saved value stands (e.g. --hq stays on when resuming without it)
                     return
@@ -348,10 +376,11 @@ def prepare(args) -> (dict, dict, bool, str):
     prev_devices = in_args.get("devices") if args.resume else None
 
     for arg_, can_override, default in [
-        ("in_dir", True, None),
+        ("in_dir", False, None),
         ("out_dir", True, None),
         ("shard_size", True, 8192),
         ("bits", False, recipe_bits),
+        ("seed", False, int(os.environ.get("SHELF_QUANTIZE_SEED", "0"))),
         ("projection_bpw", False, "{}"),
         ("sigma_reg", False, 0.025),
         ("expert_heat", False, ""),
@@ -394,15 +423,18 @@ def prepare(args) -> (dict, dict, bool, str):
         ("checkpoint_dtype", False, ""),
         ("no_checkpoint", True, False),
         ("inline_normalize_gdn", False, False),
-        ("checkpoint_interval", True, None),
+        ("checkpoint_interval", True, 120),
         ("last_checkpoint_index", True, -1),
-        ("devices", True, None),
-        ("device_ratios", True, None),
+        ("devices", True, "0"),
+        ("device_ratios", True, ""),
         ("codebook", True, "mul1"),
         ("int8_grid", False, os.environ.get("EXL3_INT8_GRID", "0") != "0"),
         ("share_input_su", False, os.environ.get("EXL3_SHARE_INPUT_SU", "0") != "0"),
     ]:
         override(arg_, can_override if not args.override_anyway else True, default)
+
+    if int(in_args.get("seed", 0)) < 0:
+        raise ValueError("seed must be non-negative")
 
     if args.resume and prev_devices != in_args.get("devices") and not args.device_ratios:
         in_args["device_ratios"] = ""
@@ -434,6 +466,7 @@ def prepare(args) -> (dict, dict, bool, str):
 
     if args.resume:
         job_state = load_dict("ckpt/job.json", in_args)
+        save_dict("args.json", in_args, in_args)
         print(f" -- Resuming existing job")
     else:
         print(f" -- Creating new job")
@@ -613,8 +646,10 @@ def get_state_error(x, ref):
      return err.item(), cos, sq
 
 
-def rotation_seed(key, side):
-    data = f"{os.environ.get('SHELF_QUANTIZE_SEED', '0')}/{side}/{key}".encode()
+def rotation_seed(key, side, seed = None):
+    if seed is None:
+        seed = os.environ.get('SHELF_QUANTIZE_SEED', '0')
+    data = f"{seed}/{side}/{key}".encode()
     return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "little")
 
 
@@ -622,8 +657,8 @@ def make_quant_args(args, idx, K, devices, device_ratios = None, key = None, qma
     if K not in (1, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8):
         raise ValueError(f"交互幅トレリスで表現できないレート: {K}")
     quant_args = {
-        "seed": rotation_seed(key or idx, "output"),
-        "input_seed": rotation_seed(qmap or key or idx, "input"),
+        "seed": rotation_seed(key or idx, "output", args.get("seed", 0)),
+        "input_seed": rotation_seed(qmap or key or idx, "input", args.get("seed", 0)),
         "K": int(K),
         "sigma_reg": args.get("sigma_reg", 0.025),
         "fp64_cholesky": args.get("cholesky_precision", "fp64") == "fp64",

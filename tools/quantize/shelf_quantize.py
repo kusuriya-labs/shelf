@@ -280,6 +280,246 @@ def _effective_backend(cli_backend):
     return env_val.strip().lower() if env_val and env_val.strip() else 'auto'
 
 
+_RESUME_METADATA_NAME = 'shelf_quantize_args.json'
+_RESUME_FIELD_MAP = {
+    'model': 'in_dir',
+    'output': 'out_dir',
+    'bpw': 'bits',
+    'calibration': 'cal_data',
+}
+_RESUME_PATH_FIELDS = {
+    'model', 'output', 'calibration', 'reuse_exl3', 'expert_heat', 'sensitivity_file',
+    'h_out', 'kl_mask', 'self_calib',
+}
+_RESUME_FIELDS = (
+    'model', 'output', 'work', 'devices', 'device_ratios', 'bpw', 'head_bits',
+    'lm_head_quant', 'embed_quant', 'hc_quant', 'hc_quant_min_layer', 'hc_no_mixer',
+    'projection_bpw', 'no_min_attn_shared_5bit', 'reuse_exl3', 'rowblk_mixed',
+    'heat_alloc', 'expert_heat', 'sensitivity_file', 'alloc_mode', 'dense_w8',
+    'dense_head_w8', 'ple_q8', 'cholesky_precision', 'svh_refit', 'h_out',
+    'two_sided_targets', 'h_out_sigma_reg', 'pack_mode', 'assistant_only', 'kl_mask',
+    'self_calib', 'self_calib_ratio', 'ngram', 'ngram_model_family', 'threads', 'seed',
+    'calibration', 'cal_rows', 'cal_cols', 'sigma_reg', 'low_disk', 'hf_repo',
+    'hf_revision', 'adapter', 'adapter_revision', 'checkpoint_dtype', 'no_checkpoint',
+    'shard_size',
+)
+_RESUME_ESSENTIAL_FIELDS = {
+    'model', 'bpw', 'head_bits', 'lm_head_quant', 'embed_quant', 'hc_quant',
+    'hc_quant_min_layer', 'hc_no_mixer', 'projection_bpw', 'no_min_attn_shared_5bit',
+    'reuse_exl3', 'rowblk_mixed', 'heat_alloc', 'expert_heat', 'sensitivity_file',
+    'alloc_mode', 'dense_w8', 'dense_head_w8', 'ple_q8', 'cholesky_precision',
+    'svh_refit', 'h_out', 'two_sided_targets', 'h_out_sigma_reg', 'pack_mode',
+    'assistant_only', 'kl_mask', 'self_calib', 'self_calib_ratio', 'ngram',
+    'ngram_model_family', 'seed', 'calibration', 'cal_rows', 'cal_cols', 'sigma_reg',
+    'hf_repo', 'hf_revision', 'adapter', 'adapter_revision', 'checkpoint_dtype',
+}
+_RESUME_MISSING = object()
+_RESUME_WRAPPER_ONLY_FIELDS = {
+    'head_bits', 'lm_head_quant', 'embed_quant', 'hc_quant', 'hc_quant_min_layer',
+    'hc_no_mixer', 'ngram', 'ngram_model_family', 'ple_q8',
+}
+
+
+def _mark_explicit_options(parser):
+    explicit = set()
+    actions = parser._option_string_actions
+    for token in sys.argv[1:]:
+        option = token.split('=', 1)[0]
+        action = actions.get(option)
+        if action is not None:
+            explicit.add(action.dest)
+    return explicit
+
+
+def _json_compatible(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _json_compatible(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_compatible(item) for item in value]
+    return value
+
+
+def _atomic_write_json(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    temporary_path = Path(temporary)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(payload, indent=2, ensure_ascii=False) + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, path)
+        directory_fd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _load_resume_files(work):
+    work = Path(work).resolve()
+    args_path = work / 'args.json'
+    if not args_path.is_file():
+        raise ValueError(f'再開に必要な args.json がありません: {args_path}')
+    saved = json.loads(args_path.read_text(encoding='utf-8'))
+    if not isinstance(saved, dict):
+        raise ValueError(f'args.json が object ではありません: {args_path}')
+    metadata = {}
+    metadata_path = work / _RESUME_METADATA_NAME
+    if metadata_path.is_file():
+        metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
+        if not isinstance(metadata, dict):
+            raise ValueError(f'{metadata_path} が object ではありません')
+    report_path = Path(saved['out_dir']) / 'quantize_report.json' if saved.get('out_dir') else None
+    if report_path is not None and report_path.is_file():
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        report_fields = {
+            'model': 'model', 'output': 'output', 'bpw': 'bpw', 'devices': 'devices',
+            'device_ratios': 'device_ratios', 'head_bits': 'head_bits',
+            'lm_head_quant': 'lm_head_quant', 'embed_quant': 'embed_quant',
+            'hc_quant': 'hc_quant_arg', 'hc_quant_min_layer': 'hc_quant_min_layer',
+            'dense_w8': 'dense_w8', 'dense_head_w8': 'dense_head_w8',
+            'cholesky_precision': 'cholesky_precision', 'svh_refit': 'svh_refit',
+            'sigma_reg': 'sigma_reg', 'seed': 'seed',
+        }
+        for field, key in report_fields.items():
+            if key in report:
+                metadata.setdefault(field, report[key])
+    return saved, metadata
+
+
+def _saved_resume_value(field, saved, metadata):
+    if field in metadata:
+        return metadata[field]
+    key = _RESUME_FIELD_MAP.get(field, field)
+    if key in saved:
+        return saved[key]
+    if field in saved:
+        return saved[field]
+    return _RESUME_MISSING
+
+
+def _coerce_resume_value(field, value):
+    if value is _RESUME_MISSING:
+        return value
+    if field in _RESUME_PATH_FIELDS:
+        if value in (None, ''):
+            return None
+        return Path(value)
+    if field in ('devices', 'device_ratios') and isinstance(value, (list, tuple)):
+        return ','.join(map(str, value)) if value else None
+    if field == 'projection_bpw' and isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    if field == 'projection_bpw' and isinstance(value, dict):
+        return [f'{key}={item}' for key, item in value.items()]
+    if field in ('bpw', 'sigma_reg', 'h_out_sigma_reg', 'self_calib_ratio') and value is not None:
+        return float(value)
+    if field in ('seed', 'head_bits', 'hc_quant_min_layer', 'cal_rows', 'cal_cols', 'shard_size') and value is not None:
+        return int(value)
+    return value
+
+
+def _resume_values_equal(field, old, new):
+    if field in _RESUME_PATH_FIELDS:
+        if old in (None, '') or new in (None, ''):
+            return old == new
+        return Path(old).resolve() == Path(new).resolve()
+    if field in ('bpw', 'sigma_reg', 'h_out_sigma_reg', 'self_calib_ratio', 'seed', 'head_bits',
+                 'hc_quant_min_layer', 'cal_rows', 'cal_cols', 'shard_size'):
+        try:
+            return float(old) == float(new)
+        except (TypeError, ValueError):
+            return old == new
+    return old == new
+
+
+def _effective_head_pair(model_dir, head_bits, lm_head_quant):
+    is_mistral5 = _is_mistral5_model_dir(Path(model_dir)) if model_dir else False
+    if lm_head_quant == 'auto':
+        if is_mistral5 and head_bits is None:
+            return 16, 'int8_w32'
+        if head_bits == 16:
+            return 16, 'bf16'
+        return head_bits, 'exl3'
+    if lm_head_quant in ('int8_w32', 'bf16'):
+        return 16, lm_head_quant
+    return head_bits, lm_head_quant
+
+
+def _apply_resume_args(args):
+    if not getattr(args, 'resume', False):
+        return args
+    if args.work is None:
+        raise ValueError('--resume には --work を指定してください')
+    saved, metadata = _load_resume_files(args.work)
+    explicit = set(getattr(args, '_explicit_options', ()))
+    saved_values = {}
+    for field in _RESUME_FIELDS:
+        if field == 'work':
+            continue
+        value = _saved_resume_value(field, saved, metadata)
+        if value is _RESUME_MISSING:
+            continue
+        saved_values[field] = value
+        if field in explicit:
+            if (field in _RESUME_ESSENTIAL_FIELDS and field not in ('head_bits', 'lm_head_quant')
+                    and not _resume_values_equal(field, value, getattr(args, field))):
+                raise ValueError(
+                    f'--resume で保存済み設定 {field} を変更できません: 保存値={value!r}, 指定値={getattr(args, field)!r}'
+                )
+            continue
+        setattr(args, field, _coerce_resume_value(field, value))
+    if not metadata:
+        missing = sorted(field for field in _RESUME_WRAPPER_ONLY_FIELDS if field not in saved_values)
+        if missing:
+            raise ValueError(
+                '保存済みのラッパー設定を確認できないため --resume を拒否します: ' + ', '.join(missing)
+            )
+    if 'head_bits' in explicit or 'lm_head_quant' in explicit:
+        old_model = saved_values.get('model', saved.get('in_dir'))
+        old_head = saved_values.get('head_bits', getattr(args, 'head_bits'))
+        old_lm = saved_values.get('lm_head_quant', getattr(args, 'lm_head_quant'))
+        old_pair = _effective_head_pair(old_model, old_head, old_lm)
+        new_pair = _effective_head_pair(args.model, args.head_bits, args.lm_head_quant)
+        if old_pair != new_pair:
+            raise ValueError(
+                f'--resume で head／embedding 形式を変更できません: 保存値={old_pair!r}, 指定値={new_pair!r}'
+            )
+    if 'devices' in explicit and 'device_ratios' not in explicit:
+        old_devices = saved_values.get('devices', saved.get('devices'))
+        if not _resume_values_equal('devices', old_devices, args.devices):
+            args.device_ratios = None
+    return args
+
+
+def _wrapper_metadata(args, head_bits, lm_head_quant):
+    metadata = {
+        field: _json_compatible(getattr(args, field))
+        for field in _RESUME_FIELDS if hasattr(args, field)
+    }
+    metadata['head_bits'] = head_bits
+    metadata['lm_head_quant'] = lm_head_quant
+    return metadata
+
+
+def _merge_wrapper_metadata(args, metadata):
+    path = Path(args.work) / 'args.json'
+    if not path.is_file():
+        return
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    saved.update(metadata)
+    _atomic_write_json(path, saved)
+
+
 def _has_exl3_declaration(model_dir: Path) -> bool:
     for fname in ('config.json', 'quantization_config.json'):
         p = model_dir / fname
@@ -370,6 +610,7 @@ def package_decision_head_files(model_dir: Path, output_dir: Path) -> list[str]:
 
 
 def convert(args):
+    _apply_resume_args(args)
     import torch
     raw_reuse = getattr(args, 'reuse_exl3', None)
     reuse_exl3 = raw_reuse if isinstance(raw_reuse, (str, os.PathLike)) else None
@@ -484,7 +725,7 @@ def convert(args):
     env = os.environ.copy()
     env.update(SHELF_QUANTIZE_SEED=str(args.seed), OMP_NUM_THREADS=str(args.threads), EXL3_BACKEND=backend)
     cmd = [sys.executable, EXT / 'convert.py', '-i', args.model, '-o', args.output,
-           '-w', args.work, '-b', args.bpw, '-cb', 'mul1',
+           '-w', args.work, '-b', args.bpw, '-cb', 'mul1', '--seed', str(args.seed),
            '--devices', ','.join(map(str, devices))]
     if ratios is not None:
         cmd.extend(['--device-ratios', ','.join(map(str, ratios))])
@@ -556,7 +797,12 @@ def convert(args):
         cmd.extend(['--alloc-mode', alloc_mode])
     if dense_w8:
         cmd.append('--dense-w8')
+    metadata = _wrapper_metadata(args, head_bits, effective_lm_head_quant)
+    metadata['devices'] = ','.join(map(str, devices))
+    metadata['device_ratios'] = ','.join(map(str, ratios)) if ratios is not None else None
+    _atomic_write_json(Path(args.work) / _RESUME_METADATA_NAME, metadata)
     run(*cmd, env=env)
+    _merge_wrapper_metadata(args, metadata)
     normalize_gdn_weights(args.output)
     if is_mistral5:
         restore_mistral5_bf16_protected(
@@ -640,7 +886,7 @@ def convert(args):
               'pytorch': torch.__version__, 'backend': backend, 'cuda': torch.version.cuda,
               'rocm': torch.version.hip, 'extension': info,
               'started_at': started, 'finished_at': datetime.now(timezone.utc).isoformat()}
-    (args.output / 'quantize_report.json').write_text(json.dumps(report, indent=2, ensure_ascii=False) + '\n')
+    _atomic_write_json(args.output / 'quantize_report.json', report)
 
 
 def quality(args):
@@ -700,10 +946,10 @@ def main():
     c = sub.add_parser('convert', aliases=['quantize'], help='モデルを量子化して検証')
     c.add_argument('--backend', choices=['auto', 'rocm', 'cuda'], default=None)
     for name in ('model', 'output', 'work'):
-        c.add_argument('--' + name, type=Path, required=True)
+        c.add_argument('--' + name, type=Path, required=False)
     c.add_argument('--devices', default='0', help='使用する GPU 番号の一覧または auto（既定は 0）')
     c.add_argument('--device-ratios', help='GPU ごとの相対的な処理速度をカンマ区切りで指定')
-    c.add_argument('--bpw', type=float, required=True)
+    c.add_argument('--bpw', type=float, required=False)
     c.add_argument('--head-bits', type=int, default=None,
                    help='出力層 (lm_head / output) のビット幅 (1〜8 または 16 で BF16 保持、既定: convert.py の 6)')
     c.add_argument('--lm-head-quant', choices=('auto', 'exl3', 'int8_w32', 'bf16'), default='auto',
@@ -839,6 +1085,8 @@ def main():
                     help='model.language_model.hyper_connection_mixer を変換対象から除外')
     qh.add_argument('--no-validate', action='store_true', help='変換後の検証を省略')
     args = p.parse_args()
+    if args.command in ('convert', 'quantize'):
+        args._explicit_options = _mark_explicit_options(c)
     if args.command == 'build-ext':
         requested_backend = _effective_backend(args.backend)
         if requested_backend not in ('auto', 'rocm', 'cuda'):
@@ -853,6 +1101,13 @@ def main():
             val_cmd.append('--allow-non-exl3')
         run(*val_cmd)
     elif args.command in ('convert', 'quantize'):
+        if args.resume:
+            if args.work is None:
+                p.error('--resume には --work を指定してください')
+        else:
+            missing = [name for name in ('model', 'output', 'work', 'bpw') if getattr(args, name) is None]
+            if missing:
+                p.error('convert には --model / --output / --work / --bpw が必要です: ' + ', '.join(missing))
         if args.threads < 1 or args.seed < 0 or (args.shard_size is not None and args.shard_size < 1):
             p.error('threads と shard-size は正数、seed は 0 以上にしてください')
         try:

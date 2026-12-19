@@ -285,14 +285,62 @@ def plan_shards(manager, collection, modules, extra_keys):
     manager.last_use = last
 
 
+def _checkpoint_complete(path: Path) -> bool:
+    return path.is_dir() and all(
+        (path / name).is_file()
+        for name in ('job.json', 'state.safetensors', 'original_input_ids.safetensors')
+    )
+
+
+def recover_checkpoint(work_dir, model_dir=None, out_dir=None):
+    work = Path(work_dir).resolve()
+    current, old, new = (work / name for name in ('ckpt', 'ckpt_old', 'ckpt_new'))
+    current_complete = _checkpoint_complete(current)
+    old_complete = _checkpoint_complete(old)
+    new_complete = _checkpoint_complete(new)
+    if current.exists() and not current_complete:
+        if old_complete or new_complete:
+            safe_rmtree(current, model_dir=model_dir, work_dir=work)
+            if old_complete:
+                old.rename(current)
+                if new.exists():
+                    safe_rmtree(new, model_dir=model_dir, work_dir=work)
+            else:
+                new.rename(current)
+                if old.exists():
+                    safe_rmtree(old, model_dir=model_dir, work_dir=work)
+            return True
+    if not current.exists():
+        if old_complete:
+            old.rename(current)
+            if new.exists():
+                safe_rmtree(new, model_dir=model_dir, work_dir=work)
+            return True
+        if new_complete:
+            new.rename(current)
+            if old.exists():
+                safe_rmtree(old, model_dir=model_dir, work_dir=work)
+            return True
+        if old.exists():
+            raise RuntimeError(f'ckpt_old が不完全なため自動復旧できません: {old}')
+    if current_complete:
+        for stale in (old, new):
+            if stale.exists():
+                safe_rmtree(stale, model_dir=model_dir, work_dir=work)
+    return False
+
+
 def save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_tensor, *, token_masks=None):
     if args.get('no_checkpoint'):
         return False
     validate_conversion_dirs(args.get('in_dir'), args['work_dir'], args.get('out_dir'))
     work = Path(args['work_dir']).resolve()
     current, old, new = (work / name for name in ('ckpt', 'ckpt_old', 'ckpt_new'))
+    recover_checkpoint(work, model_dir=args.get('in_dir'), out_dir=args.get('out_dir'))
     if args.get('low_disk') and old.exists():
         safe_rmtree(old, model_dir=args.get('in_dir'), work_dir=work)
+    if new.exists():
+        safe_rmtree(new, model_dir=args.get('in_dir'), work_dir=work)
     new.mkdir(exist_ok=True)
     dtype = {'fp32': torch.float32, 'bf16': torch.bfloat16, 'fp16': torch.float16}[args.get('checkpoint_dtype', 'fp32')]
     def cast(t):
@@ -305,6 +353,12 @@ def save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_
         save_tensor(token_masks, 'ckpt_new/token_masks.safetensors', args)
     if old.exists():
         safe_rmtree(old, model_dir=args.get('in_dir'), work_dir=work)
-    current.rename(old)
-    new.rename(current)
+    try:
+        if current.exists():
+            current.rename(old)
+        new.rename(current)
+    except BaseException:
+        if not current.exists() and old.exists():
+            old.rename(current)
+        raise
     return True
