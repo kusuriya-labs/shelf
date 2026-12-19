@@ -168,11 +168,13 @@ qwen4exp のように QSA / PLE の per-row state を持つ target は、MTP blo
 draft は depth 単位で request をまとめて 1 forward にする。draft 数 K に対して
 MTP forward は最大 K 回であり、request 数 N に比例しない。
 
-既定の verify は draft 列 `[pending, draft0, ...]` を 1 回の target forward（`K+1` 行）で
-まとめて確認し、最初の不一致までを採用する。target の state は受理した prefix
-だけを進める。`SHELF_MTP_FUSED_VERIFY=0` を指定すると、request ごとに 1 row ずつ
-target の `DECODE` で流す安全側の直列 verify に戻る。直列 verify は GDN history restore /
-compact log replay を必要としない。
+QSA / PLE の per-row state を持つ target では、既定の verify は draft 列
+`[pending, draft0, ...]` を request ごとに 1 row ずつ target の `DECODE` で流す安全側の
+直列 verify にする。`SHELF_MTP_FUSED_VERIFY=1` を明示指定した場合だけ、`K+1` 行を 1 回の
+target forward でまとめて確認し、最初の不一致までを採用する。`SHELF_MTP_FUSED_VERIFY=0`
+は全 target で直列 verify を選択する。直列 verify は GDN history restore / compact log
+replay を必要としない。QSA / PLE を持たない target では、未設定時は従来どおり融合 verify
+を使う。
 `SHELF_MTP_WAVEFRONT=1` では同じ深さの active な request を最大 4 request の
 Wavefront batch にまとめる。Wavefront は forward 数を減らすが、near-tie で
 target-only と分岐する prompt が残るため既定 off である。
@@ -275,8 +277,10 @@ Verify Megakernel の経路では、実行器が返す行予算と commit の 64
 GDN の commit カーネルは `(num_v_heads * vgroups, num_requests, num_gdn_states)` の 3 次元グリッドで全要求を並列に確定し、2 ランク・4 ランクのワンショット AllReduce も `rows <= 64` まで単一カーネルで実行する。
 事前充填を含まない複数要求の疎な QSA 検証は、合計 64 行まで各行のスロットと位置を参照して一括実行する。65 行以上では検証要求ごとに処理範囲を分ける。
 Hyper-Connection の融合 INT8 射影は、gfx1201 で重みの読み出し境界を満たす 3〜16 行に WMMA を使う。W8A8 の Split-K は各区間で 32 要素ごとの整数内積にスケールを掛け、FP32 の部分和を 4 または 8 個保存して合計する。作業領域は出力要素数 × 分割数 × 4 バイト。容量不足の場合は非分割の WMMA を使う。加算順序が異なるため、BF16 出力の丸めが変わることがある。
-qwen4exp の既定経路は融合 verify を使う。`SHELF_MTP_FUSED_VERIFY=0` で 1 request /
-1 行ずつの直列 verify に戻せる。融合 verify の chunk はこの上限で分割する。
+qwen4exp の QSA / PLE target では既定経路は 1 request / 1 行ずつの直列 verify で、
+`SHELF_MTP_FUSED_VERIFY=1` を明示指定したときだけ融合 verify を使う。その他の target では
+未設定時に融合 verify を使う。`SHELF_MTP_FUSED_VERIFY=0` は全 target で直列 verify に戻す。
+融合 verify の chunk はこの上限で分割する。
 
 MTP の batch context 自体は `min(max_num_batched_tokens, 512)` 行まで request を保持でき、
 各要求の検証列を分割せず、要求数と合計行数の両方が上限に収まるようにまとめる。

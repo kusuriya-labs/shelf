@@ -13,11 +13,8 @@
 namespace shelf::models {
 namespace {
 
-bool resolve_mtp_fused_verify() noexcept {
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.mtp_fused_verify.has_value()) return *proc.mtp_fused_verify;
-    const char* fused_env = std::getenv("SHELF_MTP_FUSED_VERIFY");
-    return fused_env == nullptr || (fused_env[0] != '\0' && fused_env[0] != '0');
+bool resolve_mtp_fused_verify(bool qsa_ple = false) noexcept {
+    return ::shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(qsa_ple);
 }
 
 }
@@ -137,8 +134,11 @@ std::size_t mtp_batch_reserve_bytes(
         options.local_kv_heads =
             static_cast<std::uint32_t>(model.context().local_key_value_heads);
     }
-    const bool fused_verify = resolve_mtp_fused_verify();
-    if (model.uses_qsa_state()) {
+    const bool qsa_ple = model.uses_qsa_state() || model.host_ple_table_bytes() != 0u;
+    options.serial_verify = options.serial_verify ||
+        !resolve_mtp_fused_verify(qsa_ple);
+    const bool fused_verify = resolve_mtp_fused_verify(qsa_ple);
+    if (qsa_ple) {
         if (per_rank_mtp || tp_rank == 0u) {
             shelf::weights::Exl3LinearShape mtp_shape = model.mtp_exl3_linear_shape();
             const auto* head = model.lm_head();

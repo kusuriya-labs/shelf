@@ -36,6 +36,9 @@ namespace mtp {
 constexpr uint32_t kMtpMaxDrafts = 31u;
 constexpr uint32_t kMtpMaxPrefillRows = 512u;
 
+int mtp_fused_verify_setting() noexcept;
+bool mtp_fused_verify_enabled_for_target(bool qsa_ple) noexcept;
+
 enum class AsyncVerifyProfile : uint8_t { Standard, Extended, FlashNext };
 
 struct MtpDrafterConfig {

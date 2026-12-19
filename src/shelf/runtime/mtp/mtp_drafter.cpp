@@ -5,6 +5,7 @@
 #include <shelf/runtime/ple_prefetch_worker.h>
 
 #include <shelf/core/gpu/scoped_device.h>
+#include <shelf/core/runtime_tuning.h>
 #include <shelf/kernels/fused/mtp_batch_ops.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/gdn_state_layout.h>
@@ -216,6 +217,19 @@ kernel::KVCacheDType mtp_drafter_kv_dtype(
     return target_kv_dtype;
 }
 
+int mtp_fused_verify_setting() noexcept {
+    const auto& proc = ::shelf::core::process_runtime_tuning();
+    if (proc.mtp_fused_verify.has_value()) return *proc.mtp_fused_verify ? 1 : 0;
+    const char* value = std::getenv("SHELF_MTP_FUSED_VERIFY");
+    if (value == nullptr) return -1;
+    return value[0] != '\0' && value[0] != '0' ? 1 : 0;
+}
+
+bool mtp_fused_verify_enabled_for_target(bool qsa_ple) noexcept {
+    const int setting = mtp_fused_verify_setting();
+    return setting < 0 ? !qsa_ple : setting != 0;
+}
+
 namespace {
 
 constexpr uint32_t kMtpKvLayers = 1u;
@@ -230,11 +244,7 @@ bool mtp_wavefront_enabled() {
 }
 
 bool mtp_fused_verify_enabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHELF_MTP_FUSED_VERIFY");
-        return value == nullptr || (value[0] != '\0' && value[0] != '0');
-    }();
-    return enabled;
+    return mtp_fused_verify_setting() != 0;
 }
 
 uint32_t mtp_head_screen_hot() noexcept {
@@ -2306,9 +2316,10 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
     drafter->wide_hidden = input.wide_hidden;
     drafter->target_pool = &target_gdn_pool;
     drafter->target_stream = stream;
-    drafter->serial_verify =
-        options.serial_verify || ((target->qsa_state_pool != nullptr || target->ple_conv_state_pool != nullptr) &&
-        !mtp_fused_verify_enabled());
+    const bool qsa_ple =
+        target->qsa_state_pool != nullptr || target->ple_conv_state_pool != nullptr;
+    drafter->serial_verify = options.serial_verify ||
+        !mtp_fused_verify_enabled_for_target(qsa_ple);
     const hipError_t device_err = hipGetDevice(&drafter->target_device);
     if (device_err != hipSuccess) {
         return Status::hip_error("hipGetDevice", hipGetErrorString(device_err), __FILE__,
@@ -4919,7 +4930,8 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
             return started;
         }
     }
-    if (context.shared_draft != nullptr && !mtp_fused_verify_enabled()) {
+    if (context.shared_draft != nullptr &&
+        (context.drafters.front()->serial_verify || !mtp_fused_verify_enabled())) {
         MtpGdnRankState rank0;
         rank0.pool = &target_gdn_pool;
         rank0.stream = stream;

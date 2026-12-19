@@ -6,6 +6,26 @@
 
 namespace shelf::models {
 
+namespace {
+
+shelf::runtime::mtp::MtpDrafterConfig mtp_reserve_options(
+    const IModelInstance& instance, const shelf::runtime::mtp::MtpDrafterConfig& options) {
+    auto out = options;
+    bool qsa_ple = false;
+    const auto specs = instance.state_specs(options.max_seq_len == 0u ? 1u : options.max_seq_len);
+    for (const auto& spec : specs) {
+        if (spec.state_id == state::kStateIdQsaKey || spec.state_id == state::kStateIdPleConv) {
+            qsa_ple = true;
+            break;
+        }
+    }
+    if (!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(qsa_ple))
+        out.serial_verify = true;
+    return out;
+}
+
+}
+
 Result<LoadedModel> LoadedModel::load(
     const ModelLoadConfig& config,
     gpu::GpuArena& arena,
@@ -119,13 +139,14 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
 
 std::size_t LoadedModel::mtp_drafter_reserve_bytes(
     const shelf::runtime::mtp::MtpDrafterConfig& options) const {
-    return instance_->mtp_drafter_reserve_bytes(options);
+    return instance_->mtp_drafter_reserve_bytes(mtp_reserve_options(*instance_, options));
 }
 
 std::size_t LoadedModel::mtp_spec_batch_reserve_bytes(
     const shelf::runtime::mtp::MtpDrafterConfig& options,
     std::size_t max_requests) const {
-    return instance_->mtp_spec_batch_reserve_bytes(options, max_requests);
+    return instance_->mtp_spec_batch_reserve_bytes(
+        mtp_reserve_options(*instance_, options), max_requests);
 }
 
 }

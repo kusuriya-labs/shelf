@@ -105,6 +105,9 @@ uint32_t moe_group_rows(const ::shelf::runtime::DispatchBinding& b,
     const ::shelf::runtime::DispatchBinding& b,
     const HostExecutionContext& ctx);
 
+hipError_t make_gpu_weight_slot_for_launch(
+    const ::shelf::runtime::WeightSlot& source, ::shelf::runtime::WeightSlot& destination);
+
 Result<OptimizedLaunchResult> try_launch_moe_router(
     const ::shelf::runtime::Program& program,
     size_t index, size_t end,

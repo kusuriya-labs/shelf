@@ -334,7 +334,8 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 
 - server の MTP は複数 request を同時に保持する。dense など QSA / PLE を持たない
   target は active な request の verify を 4 request / 32 行ずつの chunk にまとめて
-  実行する。qwen4exp は MTP draft を深さ単位でまとめ、既定では複数の候補を一度に検証する。
+  実行する。qwen4exp は MTP draft を深さ単位でまとめる。QSA / PLE を持つ target では既定で
+  候補を 1 行ずつ直列検証し、`SHELF_MTP_FUSED_VERIFY=1` の明示指定で複数候補を一度に検証する。
   `--max-concurrent-requests` が同時に保持する request 数の上限である。
 - qwen4exp で `--tensor-parallel` を使うときは、MTP block を全 rank に分割し、
   drafter は target の語彙分割 lm_head を共用する。routed expert も TP で行列分割されるため、EXL3 INT8 では

@@ -357,11 +357,8 @@ std::optional<bool> resolve_lm_head_int8(const ModelLoadConfig& config) noexcept
     return std::nullopt;
 }
 
-bool resolve_mtp_fused_verify() noexcept {
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.mtp_fused_verify.has_value()) return *proc.mtp_fused_verify;
-    const char* env = std::getenv("SHELF_MTP_FUSED_VERIFY");
-    return env == nullptr || (env[0] != '\0' && env[0] != '0');
+bool resolve_mtp_fused_verify(bool qsa_ple = false) noexcept {
+    return ::shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(qsa_ple);
 }
 
 std::vector<state::StateSpec> make_hybrid_state_specs(
@@ -925,7 +922,9 @@ public:
         const std::size_t shared = runtime::mtp::mtp_shared_draft_reserve_bytes(
             draft_geometry, per_request, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, true, shape, requests, mtp_token_hidden_width(), true);
-        if (!resolve_mtp_fused_verify()) return shared;
+        const auto layouts = shelf::qwen4::qwen4_state_pool_layouts(
+            model_->text_config(), options.max_seq_len + 1u);
+        if (!resolve_mtp_fused_verify(layouts.uses_qsa || layouts.uses_ple_conv)) return shared;
         return shared + runtime::mtp::mtp_batch_rank_state_reserve_bytes(target_gdn, spec_rows) +
                shelf::qwen4::qwen4_spec_state_extra_bytes(
                    model_->text_config(), options.max_seq_len + 1u, spec_rows);
@@ -1142,7 +1141,9 @@ public:
         const std::size_t shared = runtime::mtp::mtp_shared_draft_reserve_bytes(
             draft_geometry, per_request, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, false, shape, requests, mtp_token_hidden_width(), true);
-        if (!resolve_mtp_fused_verify()) return shared;
+        const auto layouts = shelf::qwen4::qwen4_state_pool_layouts(
+            model_->text_config(), options.max_seq_len + 1u);
+        if (!resolve_mtp_fused_verify(layouts.uses_qsa || layouts.uses_ple_conv)) return shared;
         return shared + runtime::mtp::mtp_batch_rank_state_reserve_bytes(target_gdn, spec_rows) +
                shelf::qwen4::qwen4_spec_state_extra_bytes(
                    model_->text_config(), options.max_seq_len + 1u, spec_rows);

@@ -651,6 +651,32 @@ Result<MoePlanView> resolve_moe_plan(const Program& program, const DispatchBindi
     return view;
 }
 
+hipError_t make_gpu_weight_slot_for_launch(const WeightSlot& source, WeightSlot& destination) {
+    destination = source;
+    if (source.residency == ::shelf::weights::ResidencyKind::DeviceVram ||
+        source.format != ::shelf::quantization::WeightFormat::Exl3Mul24)
+        return hipSuccess;
+
+    auto map_pointer = [](const void* src, const void** dst) -> hipError_t {
+        if (src == nullptr) {
+            *dst = nullptr;
+            return hipSuccess;
+        }
+        void* device = nullptr;
+        const hipError_t err = hipHostGetDevicePointer(&device, const_cast<void*>(src), 0u);
+        if (err != hipSuccess || device == nullptr)
+            return err == hipSuccess ? hipErrorInvalidValue : err;
+        *dst = device;
+        return hipSuccess;
+    };
+
+    hipError_t err = map_pointer(source.payload.exl3.codes, &destination.payload.exl3.codes);
+    if (err != hipSuccess) return err;
+    err = map_pointer(source.payload.exl3.suh, &destination.payload.exl3.suh);
+    if (err != hipSuccess) return err;
+    return map_pointer(source.payload.exl3.svh, &destination.payload.exl3.svh);
+}
+
 Result<OptimizedLaunchResult> try_launch_moe_router(const Program& program,
                                                     size_t index, size_t end,
                                                     HostExecutionContext& ctx,
@@ -1388,12 +1414,15 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
                             const uint32_t* group_rows, const uint32_t* group_count,
                             const uint32_t* group_row_base,
                             const uint32_t* expert_group_begin) -> hipError_t {
+        WeightSlot gpu_plane;
+        const hipError_t map_err = make_gpu_weight_slot_for_launch(plane, gpu_plane);
+        if (map_err != hipSuccess) return map_err;
         ::shelf::kernel::Exl3GroupedArgs a = args;
-        a.nmajor = plane.payload.exl3.cpu_nmajor;
-        a.trellis = plane.payload.exl3.codes;
-        a.suh = plane.payload.exl3.suh;
-        a.svh = plane.payload.exl3.svh;
-        a.exl3_mod4_packed = plane.payload.exl3.exl3_mod4_packed;
+        a.nmajor = gpu_plane.payload.exl3.cpu_nmajor;
+        a.trellis = gpu_plane.payload.exl3.codes;
+        a.suh = gpu_plane.payload.exl3.suh;
+        a.svh = gpu_plane.payload.exl3.svh;
+        a.exl3_mod4_packed = gpu_plane.payload.exl3.exl3_mod4_packed;
         a.group_expert = group_expert;
         a.group_rows = group_rows;
         a.group_count = group_count;
@@ -1402,19 +1431,19 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_exl3(const Program& program
         if (pre_codes != nullptr) {
             const hipError_t perr = fused_swiglu
                 ? ::shelf::kernel::launch_exl3_grouped_swiglu_activate(
-                      swiglu.gate, swiglu.up, plane.payload.exl3.suh, pre_codes,
+                      swiglu.gate, swiglu.up, gpu_plane.payload.exl3.suh, pre_codes,
                       pre_scales, group_expert, group_rows, group_count, group_row_base,
                       args.row_token, b.activation_max_rows, e.cols,
                       swiglu.gate_row_stride, swiglu.up_row_stride,
                       swiglu.bf16_intermediate ? 1u : 0u,
-                      plane.payload.exl3.suh_batch_stride_bytes, stream,
-                      plane.payload.exl3.exl3_mod4_packed)
+                      gpu_plane.payload.exl3.suh_batch_stride_bytes, stream,
+                      gpu_plane.payload.exl3.exl3_mod4_packed)
                 : ::shelf::kernel::launch_exl3_grouped_activate(
-                      in.ptr, plane.payload.exl3.suh, pre_codes, pre_scales, group_expert,
+                      in.ptr, gpu_plane.payload.exl3.suh, pre_codes, pre_scales, group_expert,
                       group_rows, group_count, group_row_base, args.row_token,
                       b.activation_max_rows, e.cols, in.row_stride,
-                      plane.payload.exl3.suh_batch_stride_bytes, stream,
-                      plane.payload.exl3.exl3_mod4_packed);
+                      gpu_plane.payload.exl3.suh_batch_stride_bytes, stream,
+                      gpu_plane.payload.exl3.exl3_mod4_packed);
             if (perr != hipSuccess) return perr;
             a.pre_rotated_codes = pre_codes;
             a.pre_rotated_scales = pre_scales;

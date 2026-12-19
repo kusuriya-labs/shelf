@@ -5,12 +5,17 @@
 #include <random>
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/cpu_moe.h>
+#include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/kernels/cpu/moe.h>
 #include <shelf/kernels/fused/exl3/decode.h>
+#include <shelf/kernels/fused/exl3/grouped.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/models/hy4_flash/linear.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
+#include <shelf/weights/pinned_host_arena.h>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -824,15 +829,115 @@ bool check_hy4_multi_expert_split() {
     return nm_vs_km == 0 && km_vs_dec == 0 && cpu_split_err < 1e-3 && rel_l2 < 5e-3;
 }
 
+bool check_gpu_host_weight_slot_mapping() {
+    std::mt19937 rng(7301);
+    constexpr unsigned rows = 64, n = 256, k = 1024, bits = 4;
+    Plane plane(n, k, bits, rng);
+    U16 input(rows * k);
+    for (auto& value : input)
+        value = shelf::f32_to_bf16_rne((int(rng() % 257) - 128) / 128.f);
+    U16 expected;
+    if (!gpu_project(plane, input, rows, expected)) return false;
+
+    shelf::weights::PinnedHostArena arena;
+    void* codes = nullptr;
+    void* suh = nullptr;
+    void* svh = nullptr;
+    auto allocate = [&](const U16& values, void*& pointer) {
+        return arena.allocate(values.size() * sizeof(uint16_t), &pointer, true).ok();
+    };
+    if (!allocate(plane.canonical, codes) || !allocate(plane.suh, suh) ||
+        !allocate(plane.svh, svh))
+        return false;
+    std::memcpy(codes, plane.canonical.data(), plane.canonical.size() * sizeof(uint16_t));
+    std::memcpy(suh, plane.suh.data(), plane.suh.size() * sizeof(uint16_t));
+    std::memcpy(svh, plane.svh.data(), plane.svh.size() * sizeof(uint16_t));
+
+    shelf::runtime::WeightSlot source = weight_slot(plane);
+    source.residency = shelf::weights::ResidencyKind::CpuHostOnly;
+    source.payload.exl3.codes = codes;
+    source.payload.exl3.suh = suh;
+    source.payload.exl3.svh = svh;
+    source.payload.exl3.codes_batch_stride_bytes = plane.canonical.size() * sizeof(uint16_t);
+    source.payload.exl3.suh_batch_stride_bytes = k * sizeof(uint16_t);
+    source.payload.exl3.svh_batch_stride_bytes = n * sizeof(uint16_t);
+    shelf::runtime::WeightSlot mapped;
+    if (shelf::execution::make_gpu_weight_slot_for_launch(source, mapped) != hipSuccess ||
+        source.payload.exl3.codes != codes || source.payload.exl3.suh != suh ||
+        source.payload.exl3.svh != svh || mapped.payload.exl3.codes == nullptr ||
+        mapped.payload.exl3.suh == nullptr || mapped.payload.exl3.svh == nullptr)
+        return false;
+    hipPointerAttribute_t attribute{};
+    if (hipPointerGetAttributes(&attribute, mapped.payload.exl3.suh) != hipSuccess ||
+        (attribute.type != hipMemoryTypeDevice && attribute.type != hipMemoryTypeHost) ||
+        (attribute.devicePointer != mapped.payload.exl3.suh &&
+         attribute.hostPointer != mapped.payload.exl3.suh))
+        return false;
+
+    GpuBuffers mem;
+    auto* device_input = mem.copy(input);
+    auto* device_output = mem.copy(U16(rows * n, 0));
+    auto* device_codes = mem.copy(std::vector<uint8_t>(rows * k, 0));
+    auto* device_scales = mem.copy(std::vector<float>(rows * (k / 128), 0));
+    const unsigned tile = shelf::kernel::kExl3W16A16RowTile;
+    const unsigned groups = (rows + tile - 1) / tile;
+    std::vector<uint32_t> group_rows(groups, tile);
+    group_rows.back() = rows - (groups - 1) * tile;
+    auto* device_expert = mem.copy(std::vector<uint32_t>(groups, 0));
+    auto* device_rows = mem.copy(group_rows);
+    auto* device_count = mem.copy(std::vector<uint32_t>{groups});
+    if (!device_input || !device_output || !device_codes || !device_scales ||
+        !device_expert || !device_rows || !device_count)
+        return false;
+    if (shelf::kernel::launch_exl3_grouped_activate(
+            device_input, mapped.payload.exl3.suh, device_codes, device_scales,
+            device_expert, device_rows, device_count, nullptr, nullptr, rows, k, k,
+            k * sizeof(uint16_t), nullptr) != hipSuccess)
+        return false;
+
+    shelf::kernel::Exl3GroupedArgs args;
+    args.trellis = mapped.payload.exl3.codes;
+    args.suh = mapped.payload.exl3.suh;
+    args.svh = mapped.payload.exl3.svh;
+    args.input = device_input;
+    args.output = device_output;
+    args.input_row_stride = k;
+    args.output_row_stride = n;
+    args.k = k;
+    args.out_features = n;
+    args.ka = bits;
+    args.trellis_batch_stride = plane.canonical.size() * sizeof(uint16_t);
+    args.suh_batch_stride = k * sizeof(uint16_t);
+    args.svh_batch_stride = n * sizeof(uint16_t);
+    args.group_expert = device_expert;
+    args.group_rows = device_rows;
+    args.group_count = device_count;
+    args.group_capacity = groups;
+    args.pre_rotated_codes = device_codes;
+    args.pre_rotated_scales = device_scales;
+    if (shelf::kernel::launch_gemm_exl3_int8_grouped(args, nullptr) != hipSuccess ||
+        hipStreamSynchronize(nullptr) != hipSuccess)
+        return false;
+    U16 actual(rows * n);
+    return hipMemcpy(actual.data(), device_output, actual.size() * sizeof(uint16_t),
+                     hipMemcpyDeviceToHost) == hipSuccess && actual == expected;
+}
+
 int main(int argc, char**) {
-    bool ok = true;
     const bool gpu = argc > 1;
+    if (gpu) {
+        if (setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0) != 0 ||
+            setenv("HSA_USE_SVM", "0", 0) != 0)
+            return 1;
+    }
+    bool ok = true;
     for (unsigned bits : {3u, 4u})
         for (unsigned rows : {1u, 2u, 3u, 7u, 8u, 16u, 37u, 127u, 128u, 129u, 512u, 2048u})
             ok = run(gpu, bits, rows) && ok;
     for (unsigned rows : {1u, 6u, 8u, 37u, 512u})
         ok = check_hy4_swiglu(gpu, 4u, rows) && ok;
     if (gpu)
-        ok = check_hy4_combine() && check_hy4_prefill_nmajor() && check_hy4_multi_expert_split() && ok;
+        ok = check_hy4_combine() && check_hy4_prefill_nmajor() && check_hy4_multi_expert_split() &&
+             check_gpu_host_weight_slot_mapping() && ok;
     return ok ? 0 : 1;
 }
