@@ -24,7 +24,7 @@ shelf_models          shelf_runtime / shelf_inference
   family policy
       ↓
 family層
-  qwen35 (Dense + moe/)   qwen4 (model + moe/ + exp/)   plamo3   hunyuan_dense
+  qwen35 (Dense)          qwen4 (model + moe/ + exp/)   plamo3   hunyuan_dense
       ↓                                            ↓
 shelf_qwen35_runtime                          shelf_mtp
   dense の model adapter / Definition producer /  family中立の MTP drafter runtime

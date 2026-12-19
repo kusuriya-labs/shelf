@@ -346,7 +346,7 @@ INT8 の重み行列は常駐しない。
 - 均一レートの trellis は `<k/16, n/16, 8*rate_x2>` の I16、`suh` は `[k]`、`svh` は `[n]` の
   F16。`k` と `n` は 128 の倍数、`k_padded == k`。
 - 半ビット・行ブロック形式のビット順と表の単位は [canonical_soa_payload.md](canonical_soa_payload.md) に記載する。Qwen の単一 GPU 経路は交互幅の GEMM と RB32 prefill を使う。行ブロックごとの設定はワークグループ内で共通である。
-- Qwen3.5 MoE の GPU 上の expert 群には射影ごと、expert ごとのレートを指定できる。Qwen4Exp のホスト退避・TP 用 expert plane は、射影内で expert の格納長が一定の形式を使う。
+- Qwen4Exp のホスト退避・TP 用 expert plane は、射影内で expert の格納長が一定の形式を使う。
   GPU に渡す引数では可変幅の expert 表を末尾に置き、従来のポインターとストライドの順序・オフセットを保つ。
 - 計算式は `Y = (X diag(suh)) H128 W_hat H128 diag(svh)`（`H128` は 128 要素ブロックの
   正規化 Sylvester Hadamard）。入力回転・INT8 量子化・codebook 復号・出力回転はすべて

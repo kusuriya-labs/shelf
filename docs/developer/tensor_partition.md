@@ -314,7 +314,7 @@ plan から来る。現在も未対応なものは以下。
 - 単一 GPU の weight load path（`load_qwen35_weights_from_*`）は
   `WeightLoadOptions.partition_plan` が非 nullptr なら
   `Status::unsupported` で停止する。partition を受け付けるのは tensor parallel の rank load
-  （`load_qwen35_weights_tensor_parallel_rank`）と MoE の rank load のみ
+  （`load_qwen35_weights_tensor_parallel_rank`）と Qwen4 の MoE rank load のみ
 - `QuantizedModelReader` 側の rank-3 payload（fused expert 平面）は partition descriptor を
   作らない。各行列の分割範囲は plan が決める
 - MTP block は partition しない（plan に entry を作らない）

@@ -55,7 +55,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 | [語彙を分割する Top-K](sampling.md#active-set-top-k-path) | 自動 | 全出力が確率的で同一の `1 <= top_k <= 64` を使い、作業領域に収まるときに 2 カーネルで処理する。語彙数や出力行数ごとの分割方法が変わったときに再評価する | `a299956f`（2026-12-16） |
 | [`SHELF_SPEC_SAMPLING_COUPLING`](sampling.md#投機サンプリングカップリングshelf_spec_sampling_coupling) | `auto` | 単一 GPU・非分割出力層の MTP-2 並列検証および Qwen4-35B-A3B の GPU-MCU 経路（`c=1` 自律ループ MTP・`c=2..16` バッチ MTP）で、バッチ内の全出力要求が同一の `1 <= top_k <= 64` を使う確率的同質バッチに限り、提案と検証で乱数を共有する。Greedy や `K=0`・`K>64`、異種 `K` や Greedy との混在バッチ、事前計算した提案、DFA / DRY 制約、他の提案方式や複数 GPU は既定で対象外とし、経路変更時に適用範囲を再評価する | `25938e73`（2026-12-17） |
 
-### 補足: その他のモデル系統（Qwen3.5 Dense / Qwen3.5 MoE 等）
+### 補足: その他のモデル系統（Qwen3.5 Dense / Qwen4 等）
 
 - `default_mtp_drafts (K)`: `7`（`include/shelf/models/model_descriptor.h:68`）。Qwen4 系統で `mtp_num_hidden_layers != 1` の場合も `7`。
 - `auto_verify_budget (B)`: `0`（`verify_batch_row_budget` フック未登録）。

@@ -170,7 +170,7 @@ external checkpoint と複数 GPU を要求する E2E（`test_qwen35_tp_e2e`、
 
 model invariant・共有 weight load / validation・executor 経路・apps の load 経路を変える変更は、
 統合の前に `test_qwen35_tp_e2e`（TP=1 と TP=2 の greedy 列一致）を実走させて確認する。
-dense / MoE の一方しか通していない変更で既存 family の経路を触った場合は、もう一方の
+Dense と Qwen4 の一方しか通していない変更で既存 family の経路を触った場合は、もう一方の
 実 model E2E も同じ条件で走らせる。実測が未取得なら、その旨を R&D 記録に書いて
 性能主張・正しさの主張をしない。
 

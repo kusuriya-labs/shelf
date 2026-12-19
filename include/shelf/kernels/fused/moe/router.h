@@ -73,7 +73,7 @@ constexpr uint32_t moe_group_row_capacity(uint32_t rows, uint32_t experts,
 }
 
 // A row whose logits hold a value that is not finite (NaN, +INF or -INF) is a numeric
-// anomaly: the Qwen3.5 MoE router puts no -INF mask on its logits, so -INF is an anomaly too.
+// anomaly: the MoE router puts no -INF mask on its logits, so -INF is an anomaly too.
 // The kernel keeps the plan usable in that case (the selected experts stay in
 // [0, experts), the weights stay finite, and a row with no finite logit takes the lowest
 // expert indices with weight 0) and reports the anomaly into error_word with

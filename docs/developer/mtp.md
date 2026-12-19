@@ -499,8 +499,8 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 
 ## 制約
 
-- MTP block を持たない checkpoint では使えない。dense model と Qwen4Exp は block が
-  あれば load される。Qwen3.5 MoE の MTP block は未対応である。
+- MTP block を持たない checkpoint では使えない。dense model と Qwen4Exp / Qwen4Moe は block が
+  あれば load される。
 - `--pipeline-parallel 2` / `--dump-logits` は未対応である。
 - prefix cache は MTP 経路でも使う。target state に加えて、drafter の KV ring、
   hidden cache、last token / position を同じ checkpoint に保存し、復元後は suffix の

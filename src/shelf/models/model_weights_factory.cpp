@@ -177,7 +177,7 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
         return classification;
     }
     if (experts.value()[0] != 0u) {
-        return Status::unsupported("Qwen3.5 MoE checkpoints are not supported", __FILE__, __LINE__);
+        return Status::unsupported("routed-expert checkpoints are not supported", __FILE__, __LINE__);
     }
     classification.architecture = ModelArchitecture::Qwen35;
     classification.ffn = FfnKind::Dense;
