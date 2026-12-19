@@ -87,14 +87,23 @@ public:
                                float probe_bias,
                                float probe_threshold,
                                std::uint32_t min_steps);
+    Status configure_recov_probe(std::span<const float> probe_weights,
+                                 float probe_bias,
+                                 float probe_threshold);
+    Status capture_rewind_snapshot(std::uint32_t slot);
+    Status restore_rewind_snapshot(std::uint32_t slot);
     Status reset_meta_guard();
     Inkling2McuMetaState meta_snapshot() const noexcept;
     Result<std::vector<Inkling2McuMetaFrame>> meta_ring_snapshot() const;
+    Result<std::vector<float>> mid_v40_mean_snapshot() const;
     bool meta_guard_enabled() const noexcept;
     bool mid_probe_enabled() const noexcept;
+    bool recov_probe_enabled() const noexcept;
+    std::uint32_t swa_rewind_margin() const noexcept;
     void reset() noexcept {
         position_ = 0;
         features_.clear();
+        snap_valid_.fill(false);
         if (mcu_ && mcu_->meta_guard_enabled()) (void)mcu_->reset_meta_guard(stream_);
     }
     // SHELF_INKLING2_FEATURES=1: per position the DSpark taps (partials after visits 4, 22, 40 and the final norm output).
@@ -178,6 +187,8 @@ private:
     std::vector<std::uint16_t> features_;
     std::unique_ptr<DecodeGraph> graph_;
     std::unique_ptr<Inkling2McuDecodeRuntime> mcu_;
+    std::array<std::size_t, kInkling2McuMaxSnapshots> snap_positions_{};
+    std::array<bool, kInkling2McuMaxSnapshots> snap_valid_{};
 };
 
 }

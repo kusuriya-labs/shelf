@@ -5,6 +5,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -57,6 +58,9 @@ struct Inkling2McuBurstOptions {
     uint64_t seed = 0u;
     bool stop_on_eos = true;
     bool stop_on_meta_decision = true;
+    std::array<uint32_t, kInkling2McuMaxBranchBan> initial_ban_tokens{};
+    uint32_t initial_ban_count = 0u;
+    float initial_temp_boost = 0.0f;
 };
 
 class Inkling2McuDecodeRuntime {
@@ -94,11 +98,21 @@ public:
         float probe_threshold,
         uint32_t min_steps,
         hipStream_t stream);
+    Status configure_recov_probe(
+        std::span<const float> probe_weights,
+        float probe_bias,
+        float probe_threshold,
+        hipStream_t stream);
+    Status capture_conv_snapshot(uint32_t slot, uint32_t pos, hipStream_t stream);
+    Status restore_conv_snapshot(uint32_t slot, uint32_t pos, hipStream_t stream);
     Status reset_meta_guard(hipStream_t stream);
     Inkling2McuMetaState meta_snapshot() const noexcept;
     Status meta_ring_snapshot(std::vector<Inkling2McuMetaFrame>& out, hipStream_t stream) const;
+    Status mid_v40_mean_snapshot(std::vector<float>& out, hipStream_t stream) const;
     bool meta_guard_enabled() const noexcept;
     bool mid_probe_enabled() const noexcept;
+    bool recov_probe_enabled() const noexcept;
+    uint32_t swa_rewind_margin() const noexcept;
     Status pause() noexcept;
     Status shutdown() noexcept;
     bool valid() const noexcept;

@@ -871,6 +871,7 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/dspark.hip
     src/shelf/models/inkling2/executor.cpp
     src/shelf/models/inkling2/runner.cpp
+    src/shelf/models/inkling2/compute.cpp
     src/shelf/models/common/direct_ops.hip
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/direct_forward.hip

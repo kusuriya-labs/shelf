@@ -1236,6 +1236,156 @@ int main() {
                         snap.last_h, snap.last_margin,
                         snap.h3cos_count ? (snap.h3cos_sum / static_cast<float>(snap.h3cos_count)) : 0.0f,
                         msnap.last_mid_cos, msnap.last_aux, msnap.decision, btoks1.size(), mid_toks.size());
+
+            check_status(rt->configure_mid_probe({}, 0.0f, 0.0f, 0u, nullptr), "disable mid probe for rewind tests");
+            check_status(rt->configure_recov_probe({}, 0.0f, 0.0f, nullptr), "disable recov probe for rewind tests");
+            pol.enabled = 0u;
+            check_status(rt->configure_meta_guard(pol, ep_ids, nullptr), "disable meta guard for raw rewind test");
+            meta_states.reset();
+            auto pre_res = rt->run_greedy_burst(3u, 0u, 6u, std::nullopt, 96u, nullptr);
+            check_status(pre_res.status(), "rewind prefix 6 steps");
+            const uint32_t branch_in_tok = pre_res.value().back();
+            check_status(rt->capture_conv_snapshot(0u, 6u, nullptr), "capture conv snapshot at pos=6");
+            auto orig_long_res = rt->run_greedy_burst(branch_in_tok, 6u, 22u, std::nullopt, 96u, nullptr);
+            check_status(orig_long_res.status(), "orig 22 steps past history_ring");
+            const auto& orig_long = orig_long_res.value();
+            check(orig_long.size() == 22u, "orig 22 steps length");
+
+            check_status(rt->restore_conv_snapshot(0u, 6u, nullptr), "restore conv snapshot at pos=6");
+            auto rewound_res = rt->run_greedy_burst(branch_in_tok, 6u, 22u, std::nullopt, 96u, nullptr);
+            check_status(rewound_res.status(), "rewound 22 steps");
+            check(rewound_res.value() == orig_long,
+                  "conv+kv rewind reproduces 22 steps bit-exactly past history_ring wrap");
+
+            check_status(rt->restore_conv_snapshot(0u, 6u, nullptr), "restore conv snapshot for top2 logits ref");
+            std::vector<float> ref_lg(kUnpaddedVocab);
+            check_status(rt->run_logits(branch_in_tok, 6u, ref_lg.data(), nullptr), "ref logits at branch point");
+            uint32_t ref_top1 = 0u;
+            uint32_t ref_top2 = 0u;
+            float best1 = -1e30f;
+            float best2 = -1e30f;
+            for (uint32_t v = 0u; v < kUnpaddedVocab; ++v) {
+                if (ref_lg[v] > best1) {
+                    best2 = best1;
+                    ref_top2 = ref_top1;
+                    best1 = ref_lg[v];
+                    ref_top1 = v;
+                } else if (ref_lg[v] > best2) {
+                    best2 = ref_lg[v];
+                    ref_top2 = v;
+                }
+            }
+            check(ref_top1 == orig_long[0], "orig branch token matches ref top1");
+
+            check_status(rt->restore_conv_snapshot(0u, 6u, nullptr), "restore conv snapshot for forced branch");
+            Inkling2McuBurstOptions branch_opts{};
+            branch_opts.max_steps = 8u;
+            branch_opts.temperature = 0.0f;
+            branch_opts.stop_on_eos = false;
+            branch_opts.stop_on_meta_decision = false;
+            branch_opts.initial_ban_tokens[0] = orig_long[0];
+            branch_opts.initial_ban_count = 1u;
+            uint64_t br_rng = 0ull;
+            auto forced_res = rt->run_burst(branch_in_tok, 6u, branch_opts, std::nullopt, 96u, br_rng, nullptr);
+            check_status(forced_res.status(), "forced branch burst");
+            check(forced_res.value().size() == 8u && forced_res.value()[0] == ref_top2 &&
+                      forced_res.value()[0] != orig_long[0],
+                  "forced branch selects exact top-2 token and continues");
+
+            Inkling2McuMetaPolicy rpol{};
+            rpol.enabled = 1u;
+            rpol.tok_thinking = 10u;
+            rpol.tok_text = 11u;
+            rpol.tok_end_msg = 12u;
+            rpol.s1_start = 17u;
+            rpol.s1_t_cap = 18u;
+            rpol.s1_rep_cap = 100u;
+            rpol.end_min_t = 100u;
+            rpol.s1_h_th = 0.0f;
+            rpol.s1_h3cos_th = 1.1f;
+            rpol.s1_ep_th = 0.0f;
+            rpol.end_h_th = 0.0f;
+            rpol.end_h3cos_th = 1.1f;
+            rpol.end_ep_th = 0.0f;
+            rpol.stop_on_decision = 1u;
+            rpol.rewind_enabled = 1u;
+            rpol.max_rewinds = 2u;
+            rpol.snap_interval = 10u;
+            rpol.branch_max_ban = 3u;
+            rpol.branch_temp_boost = 0.0f;
+            check_status(rt->configure_meta_guard(rpol, ep_ids, nullptr), "configure autonomous rewind+branch");
+            meta_states.reset();
+            auto auto_rb_res = rt->run_greedy_burst(10u, 0u, 30u, std::nullopt, 96u, nullptr);
+            check_status(auto_rb_res.status(), "autonomous rewind+branch burst");
+            const auto auto_rb_snap = rt->meta_snapshot();
+            check(auto_rb_snap.rewind_count == 2u, "autonomous rewind+branch executed 2 rewinds");
+            check(auto_rb_snap.decision == kInkling2McuMetaDecisionAbstainCap,
+                  "autonomous rewind+branch stops with AbstainCap after max_rewinds");
+            check(auto_rb_res.value().size() == 18u, "autonomous rewind+branch final output length == s1_t_cap");
+            check_status(rt->meta_ring_snapshot(ring, nullptr), "autonomous rewind+branch ring");
+            uint32_t rb_events = 0u;
+            uint32_t snap_events = 0u;
+            for (const auto& fr : ring) {
+                if (fr.decision == kInkling2McuMetaDecisionRewindBranch &&
+                    (fr.flags & ::shelf::runtime::gpu_mcu::kMcuMetaFrameFlagRewindBranch) != 0u) {
+                    ++rb_events;
+                }
+                if ((fr.flags & ::shelf::runtime::gpu_mcu::kMcuMetaFrameFlagSnapshot) != 0u) {
+                    ++snap_events;
+                }
+            }
+            check(rb_events == 2u && snap_events >= 1u, "meta ring records snapshot and 2 RewindBranch events");
+
+            std::vector<float> recov_w(kInkling2McuHidden, 0.0f);
+            for (size_t i = 0u; i < kInkling2McuHidden; ++i) {
+                recov_w[i] = ((i & 1u) == 0u) ? 0.01f : 0.02f;
+            }
+            Inkling2McuMetaPolicy p2pol = rpol;
+            p2pol.s1_start = 100u;
+            p2pol.s1_t_cap = 100u;
+            p2pol.rewind_enabled = 0u;
+            check_status(rt->configure_meta_guard(p2pol, ep_ids, nullptr), "configure 2-axis probe unrecoverable");
+            check_status(rt->configure_mid_probe(mid_w, 10.0f, 0.5f, 4u, nullptr), "2-axis bad high");
+            check_status(rt->configure_recov_probe(recov_w, -10.0f, 0.5f, nullptr), "2-axis recov low");
+            check(rt->recov_probe_enabled(), "recov probe enabled");
+            meta_states.reset();
+            auto p2_abort_res = rt->run_greedy_burst(10u, 0u, 20u, std::nullopt, 96u, nullptr);
+            check_status(p2_abort_res.status(), "2-axis unrecoverable burst");
+            const auto p2_abort_snap = rt->meta_snapshot();
+            check(p2_abort_snap.decision == kInkling2McuMetaDecisionMidProbeAbort &&
+                      p2_abort_snap.rewind_count == 0u && p2_abort_res.value().size() == 4u,
+                  "2-axis (bad high, recov low) -> MidProbeAbort without rewind");
+
+            check_status(rt->configure_meta_guard(p2pol, ep_ids, nullptr), "configure 2-axis probe recoverable host");
+            check_status(rt->configure_mid_probe(mid_w, 10.0f, 0.5f, 4u, nullptr), "2-axis bad high host");
+            check_status(rt->configure_recov_probe(recov_w, 10.0f, 0.5f, nullptr), "2-axis recov high host");
+            meta_states.reset();
+            auto p2_host_res = rt->run_greedy_burst(10u, 0u, 20u, std::nullopt, 96u, nullptr);
+            check_status(p2_host_res.status(), "2-axis recoverable host burst");
+            const auto p2_host_snap = rt->meta_snapshot();
+            check(p2_host_snap.decision == kInkling2McuMetaDecisionRewindBranch &&
+                      p2_host_snap.rewind_count == 0u && p2_host_res.value().size() == 4u,
+                  "2-axis (bad high, recov high, rewind_enabled=0) -> DecisionRewindBranch");
+
+            p2pol.rewind_enabled = 1u;
+            p2pol.max_rewinds = 1u;
+            p2pol.snap_interval = 2u;
+            p2pol.branch_max_ban = 2u;
+            check_status(rt->configure_meta_guard(p2pol, ep_ids, nullptr), "configure 2-axis probe autonomous rewind");
+            check_status(rt->configure_mid_probe(mid_w, 10.0f, 0.5f, 4u, nullptr), "2-axis bad high auto");
+            check_status(rt->configure_recov_probe(recov_w, 10.0f, 0.5f, nullptr), "2-axis recov high auto");
+            meta_states.reset();
+            auto p2_auto_res = rt->run_greedy_burst(10u, 0u, 20u, std::nullopt, 96u, nullptr);
+            check_status(p2_auto_res.status(), "2-axis recoverable autonomous burst");
+            const auto p2_auto_snap = rt->meta_snapshot();
+            check(p2_auto_snap.rewind_count == 1u &&
+                      p2_auto_snap.decision == kInkling2McuMetaDecisionMidProbeAbort,
+                  "2-axis (bad high, recov high, rewind_enabled=1) -> autonomous mid-token rewind then abort");
+            check(std::isfinite(p2_auto_snap.last_recov), "2-axis last_recov finite");
+            std::printf("[rewind_branch+2axis] top1=%u top2=%u auto_rw=%u p2_dec=(%u,%u,%u) p2_rw=%u\n",
+                        ref_top1, ref_top2, auto_rb_snap.rewind_count,
+                        p2_abort_snap.decision, p2_host_snap.decision, p2_auto_snap.decision,
+                        p2_auto_snap.rewind_count);
             check_status(rt->shutdown(), "shutdown meta-guard runtime");
         }
 
