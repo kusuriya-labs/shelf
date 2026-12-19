@@ -32,11 +32,28 @@ __device__ __forceinline__ std::uint16_t f32_to_bf16_fast_dsa(float x) {
 __device__ __forceinline__ uint2 fp8_x4_to_bf16_u2_gfx12(std::uint32_t w, float sc) {
     const float2_t lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, false);
     const float2_t hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, true);
-    const std::uint32_t b0 = f32_to_bf16_fast_dsa(lo[0] * sc);
-    const std::uint32_t b1 = f32_to_bf16_fast_dsa(lo[1] * sc);
-    const std::uint32_t b2 = f32_to_bf16_fast_dsa(hi[0] * sc);
-    const std::uint32_t b3 = f32_to_bf16_fast_dsa(hi[1] * sc);
-    return make_uint2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+    const std::uint32_t u0 = __float_as_uint(lo[0] * sc);
+    const std::uint32_t u1 = __float_as_uint(lo[1] * sc);
+    const std::uint32_t u2 = __float_as_uint(hi[0] * sc);
+    const std::uint32_t u3 = __float_as_uint(hi[1] * sc);
+    const std::uint32_t r0 = u0 + 0x7fffu + ((u0 >> 16u) & 1u);
+    const std::uint32_t r1 = u1 + 0x7fffu + ((u1 >> 16u) & 1u);
+    const std::uint32_t r2 = u2 + 0x7fffu + ((u2 >> 16u) & 1u);
+    const std::uint32_t r3 = u3 + 0x7fffu + ((u3 >> 16u) & 1u);
+    return make_uint2(
+        __builtin_amdgcn_perm(r1, r0, 0x07060302u),
+        __builtin_amdgcn_perm(r3, r2, 0x07060302u));
+}
+
+__device__ __forceinline__ std::uint32_t f32x4_to_fp8_packed_gfx12(
+    float x0, float x1, float x2, float x3) {
+    const float c0 = isnan(x0) ? x0 : __builtin_amdgcn_fmed3f(x0, 448.0f, -448.0f);
+    const float c1 = isnan(x1) ? x1 : __builtin_amdgcn_fmed3f(x1, 448.0f, -448.0f);
+    const float c2 = isnan(x2) ? x2 : __builtin_amdgcn_fmed3f(x2, 448.0f, -448.0f);
+    const float c3 = isnan(x3) ? x3 : __builtin_amdgcn_fmed3f(x3, 448.0f, -448.0f);
+    std::uint32_t packed = __builtin_amdgcn_cvt_pk_fp8_f32(c0, c1, 0u, false);
+    packed = __builtin_amdgcn_cvt_pk_fp8_f32(c2, c3, packed, true);
+    return packed;
 }
 #endif
 
@@ -70,6 +87,21 @@ __device__ __forceinline__ std::uint32_t wave32_sum_u32_dsa(std::uint32_t x) {
     x += __shfl_xor(x, 2, 32);
     x += __shfl_xor(x, 1, 32);
     return x;
+}
+
+__device__ __forceinline__ std::uint32_t wave32_scan_excl_u32_dsa(std::uint32_t x, std::uint32_t lane) {
+    std::uint32_t v = x;
+    std::uint32_t n = __shfl_up(v, 1, 32);
+    if (lane >= 1u) v += n;
+    n = __shfl_up(v, 2, 32);
+    if (lane >= 2u) v += n;
+    n = __shfl_up(v, 4, 32);
+    if (lane >= 4u) v += n;
+    n = __shfl_up(v, 8, 32);
+    if (lane >= 8u) v += n;
+    n = __shfl_up(v, 16, 32);
+    if (lane >= 16u) v += n;
+    return v - x;
 }
 
 __device__ __forceinline__ float wave32_max_dsa(float x) {
@@ -370,82 +402,71 @@ __global__ void __launch_bounds__(128) mistral5_dsa_k_write_bf16_kernel(
         k_normed[static_cast<std::size_t>(row) * head_dim + d];
 }
 
-__global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_vec4_kernel(
-    const bf16_t* __restrict__ q,
-    const bf16_t* __restrict__ weights,
-    const std::uint8_t* __restrict__ k_cache_fp8,
-    const float* __restrict__ k_cache_scales,
-    float* __restrict__ scores,
-    std::uint32_t base_pos,
-    std::uint32_t local_total_len,
-    std::uint32_t score_stride,
-    float weights_scale,
-    std::uint32_t dcp_rank,
-    std::uint32_t dcp_world,
-    std::uint32_t dcp_page_size,
-    const Mistral5StepDescriptor* __restrict__ step_desc,
-    const Mistral5BatchDescriptor* __restrict__ batch_desc,
-    std::uint32_t row_offset,
-    const std::int32_t* __restrict__ page_table,
-    std::uint32_t max_local_pages,
-    std::uint32_t slot_id) {
-    __shared__ float s_q[4][128];
-    __shared__ float s_w[4];
-
-    const std::uint32_t row = blockIdx.y;
-    const std::uint32_t tid = threadIdx.x;
-    const std::uint32_t wave = tid >> 5u;
-    const std::uint32_t lane = tid & 31u;
-
-    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
-    const std::uint32_t q_pos = batch_desc != nullptr ? batch_desc->row_pos[row_offset + row] : (bp + row);
-    const std::uint32_t eff_slot = batch_desc != nullptr ? batch_desc->row_slot[row_offset + row] : slot_id;
-    if (eff_slot == 0xffffffffu) return;
-    const std::uint32_t local_len = batch_desc != nullptr
-        ? dcp_local_valid_len_dev(q_pos + 1u, dcp_rank, dcp_world, dcp_page_size)
-        : (step_desc != nullptr ? step_desc->dcp_owned_tokens : local_total_len);
-
-    const bf16_t* q_row = q + static_cast<std::size_t>(row) * 512u;
-    #pragma unroll
-    for (std::uint32_t h = 0u; h < 4u; ++h) {
-        s_q[h][tid] = bf16_to_f32_dsa(q_row[h * 128u + tid]);
+__device__ __forceinline__ void find_radix_bucket_desc_256(
+    const std::uint32_t* s_hist,
+    std::uint32_t nbuckets,
+    std::uint32_t tid,
+    std::uint32_t wid,
+    std::uint32_t lane,
+    std::uint32_t* s_block,
+    std::uint32_t* s_wave_sum,
+    std::uint32_t remaining,
+    std::uint32_t& out_chosen,
+    std::uint32_t& out_gt,
+    std::uint32_t& out_eq,
+    std::uint32_t& out_rem) {
+    const std::uint32_t grp_size = nbuckets >> 8u;
+    const std::uint32_t gbase = tid * grp_size;
+    std::uint32_t gsum = 0u;
+    for (std::uint32_t k = 0u; k < grp_size; ++k) {
+        gsum += s_hist[gbase + k];
     }
-    if (tid < 4u) {
-        s_w[tid] = bf16_to_f32_dsa(weights[static_cast<std::size_t>(row) * 4u + tid]) * weights_scale;
-    }
+    s_block[tid] = gsum;
+    const std::uint32_t wsum = wave32_sum_u32_dsa(gsum);
+    if (lane == 0u) s_wave_sum[wid] = wsum;
     __syncthreads();
 
-    float* out_row = scores + static_cast<std::size_t>(row) * score_stride;
-    const std::uint32_t d0 = lane * 4u;
-    const std::uint32_t slot_stride = gridDim.x * 4u;
-    for (std::uint32_t lslot = blockIdx.x * 4u + wave; lslot < local_len; lslot += slot_stride) {
-        const std::uint32_t gpos = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
-        if (gpos > q_pos) {
-            if (lane == 0u) out_row[lslot] = -3.402823466e+38f;
-            continue;
+    if (tid == 0u) {
+        std::uint32_t rem = remaining;
+        std::uint32_t gt = 0u;
+        std::uint32_t chosen_w = 0u;
+        for (int w = 7; w >= 0; --w) {
+            const std::uint32_t cnt = s_wave_sum[w];
+            if (rem <= cnt) {
+                chosen_w = static_cast<std::uint32_t>(w);
+                break;
+            }
+            rem -= cnt;
+            gt += cnt;
         }
-
-        const std::uint32_t pslot = paged_phys_slot_dev(page_table, max_local_pages, eff_slot, lslot, dcp_page_size);
-        const float k_scale = k_cache_scales[pslot];
-        const std::uint32_t packed =
-            *reinterpret_cast<const std::uint32_t*>(k_cache_fp8 + static_cast<std::size_t>(pslot) * 128u + d0);
-        const float k0 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>(packed & 0xffu)) * k_scale;
-        const float k1 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 8u) & 0xffu)) * k_scale;
-        const float k2 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 16u) & 0xffu)) * k_scale;
-        const float k3 = e4m3fn_to_f32_dev(static_cast<std::uint8_t>((packed >> 24u) & 0xffu)) * k_scale;
-
-        float total_score = 0.0f;
-        #pragma unroll
-        for (std::uint32_t h = 0u; h < 4u; ++h) {
-            const float4 qv = *reinterpret_cast<const float4*>(&s_q[h][d0]);
-            float dot = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
-            dot = wave32_sum_dsa(dot);
-            const float r = dot > 0.0f ? dot : 0.0f;
-            total_score = fmaf(s_w[h], r, total_score);
+        std::uint32_t chosen_g = chosen_w * 32u;
+        for (int o = 31; o >= 0; --o) {
+            const std::uint32_t g = chosen_w * 32u + static_cast<std::uint32_t>(o);
+            const std::uint32_t cnt = s_block[g];
+            if (rem <= cnt) {
+                chosen_g = g;
+                break;
+            }
+            rem -= cnt;
+            gt += cnt;
         }
-        if (lane == 0u) {
-            out_row[lslot] = total_score;
+        std::uint32_t chosen = chosen_g * grp_size;
+        std::uint32_t eq = 0u;
+        for (int k = static_cast<int>(grp_size) - 1; k >= 0; --k) {
+            const std::uint32_t idx = chosen_g * grp_size + static_cast<std::uint32_t>(k);
+            const std::uint32_t cnt = s_hist[idx];
+            if (rem <= cnt) {
+                chosen = idx;
+                eq = cnt;
+                break;
+            }
+            rem -= cnt;
+            gt += cnt;
         }
+        out_chosen = chosen;
+        out_gt = gt;
+        out_eq = eq;
+        out_rem = rem;
     }
 }
 
@@ -473,11 +494,15 @@ __global__ void __launch_bounds__(128) mistral5_dsa_q_quant_fp8_kernel(
     const float qsc = pow2_ceil_scale(amax);
     const float inv = qsc > 0.0f ? (1.0f / qsc) : 0.0f;
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const std::uint32_t packed_fp8 = f32x4_to_fp8_packed_gfx12(x0 * inv, x1 * inv, x2 * inv, x3 * inv);
+#else
     const std::uint32_t b0 = static_cast<std::uint32_t>(f32_to_e4m3fn_dev(x0 * inv));
     const std::uint32_t b1 = static_cast<std::uint32_t>(f32_to_e4m3fn_dev(x1 * inv));
     const std::uint32_t b2 = static_cast<std::uint32_t>(f32_to_e4m3fn_dev(x2 * inv));
     const std::uint32_t b3 = static_cast<std::uint32_t>(f32_to_e4m3fn_dev(x3 * inv));
     const std::uint32_t packed_fp8 = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+#endif
 
     std::uint8_t* dst = q_fp8_out + (static_cast<std::size_t>(row) * 4u + wave) * 128u;
     *reinterpret_cast<std::uint32_t*>(dst + d0) = packed_fp8;
@@ -485,6 +510,215 @@ __global__ void __launch_bounds__(128) mistral5_dsa_q_quant_fp8_kernel(
         q_wscale_out[static_cast<std::size_t>(row) * 4u + wave] =
             bf16_to_f32_dsa(weights[static_cast<std::size_t>(row) * 4u + wave]) * weights_scale * qsc;
     }
+}
+
+__global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_small_kernel(
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ weights,
+    const std::uint8_t* __restrict__ k_cache_fp8,
+    const float* __restrict__ k_cache_scales,
+    float* __restrict__ scores,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t local_total_len,
+    std::uint32_t score_stride,
+    float weights_scale,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc,
+    const Mistral5BatchDescriptor* __restrict__ batch_desc,
+    std::uint32_t row_offset,
+    const std::int32_t* __restrict__ page_table,
+    std::uint32_t max_local_pages,
+    std::uint32_t slot_id) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    __shared__ union {
+        std::uint8_t q[16][128];
+        std::uint8_t k[64][128];
+    } s_tile;
+    __shared__ float s_Q_wscale[16];
+    __shared__ float s_K_scale[64];
+    __shared__ std::uint32_t s_K_gpos[64];
+
+    const std::uint32_t r_base = blockIdx.y * 4u;
+    if (r_base >= rows) return;
+    const std::uint32_t r_cnt = (rows - r_base < 4u) ? (rows - r_base) : 4u;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+
+    std::uint32_t q_pos[4];
+    std::uint32_t eff_slot[4];
+    std::uint32_t row_len[4];
+    #pragma unroll
+    for (std::uint32_t i = 0u; i < 4u; ++i) {
+        if (i < r_cnt) {
+            const std::uint32_t r = r_base + i;
+            q_pos[i] = batch_desc != nullptr ? batch_desc->row_pos[row_offset + r] : (bp + r);
+            eff_slot[i] = batch_desc != nullptr ? batch_desc->row_slot[row_offset + r] : slot_id;
+            row_len[i] = eff_slot[i] == 0xffffffffu
+                ? 0u
+                : (batch_desc != nullptr
+                    ? dcp_local_valid_len_dev(q_pos[i] + 1u, dcp_rank, dcp_world, dcp_page_size)
+                    : (step_desc != nullptr ? step_desc->dcp_owned_tokens : local_total_len));
+        } else {
+            q_pos[i] = 0u;
+            eff_slot[i] = 0xffffffffu;
+            row_len[i] = 0u;
+        }
+    }
+
+    if ((eff_slot[0] & eff_slot[1] & eff_slot[2] & eff_slot[3]) == 0xffffffffu) return;
+
+    const std::uint32_t d0 = lane * 4u;
+    #pragma unroll
+    for (std::uint32_t qr = 0u; qr < 4u; ++qr) {
+        const std::uint32_t q_row_id = qr * 4u + wave;
+        if (qr < r_cnt && eff_slot[qr] != 0xffffffffu) {
+            const std::uint32_t r = r_base + qr;
+            const bf16_t* qh = q + (static_cast<std::size_t>(r) * 4u + wave) * 128u;
+            const uint2 packed_bf16 = *reinterpret_cast<const uint2*>(qh + d0);
+            const float x0 = bf16_to_f32_dsa(bf16_t{static_cast<std::uint16_t>(packed_bf16.x & 0xffffu)});
+            const float x1 = bf16_to_f32_dsa(bf16_t{static_cast<std::uint16_t>(packed_bf16.x >> 16u)});
+            const float x2 = bf16_to_f32_dsa(bf16_t{static_cast<std::uint16_t>(packed_bf16.y & 0xffffu)});
+            const float x3 = bf16_to_f32_dsa(bf16_t{static_cast<std::uint16_t>(packed_bf16.y >> 16u)});
+            const float amax = wave32_max_dsa(fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
+            const float qsc = pow2_ceil_scale(amax);
+            const float inv = qsc > 0.0f ? (1.0f / qsc) : 0.0f;
+            *reinterpret_cast<std::uint32_t*>(&s_tile.q[q_row_id][d0]) =
+                f32x4_to_fp8_packed_gfx12(x0 * inv, x1 * inv, x2 * inv, x3 * inv);
+            if (lane == 0u) {
+                s_Q_wscale[q_row_id] =
+                    bf16_to_f32_dsa(weights[static_cast<std::size_t>(r) * 4u + wave]) * weights_scale * qsc;
+            }
+        } else {
+            *reinterpret_cast<std::uint32_t*>(&s_tile.q[q_row_id][d0]) = 0u;
+            if (lane == 0u) s_Q_wscale[q_row_id] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    int32x2_t fa[8];
+    #pragma unroll
+    for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+        fa[ks] = *reinterpret_cast<const int32x2_t*>(&s_tile.q[lane_lo][ks * 16u + k_half * 8u]);
+    }
+    const std::uint32_t ra = k_half * 2u;
+    const std::uint32_t rb = ra + 1u;
+    const float wa0 = s_Q_wscale[ra * 4u + 0u];
+    const float wa1 = s_Q_wscale[ra * 4u + 1u];
+    const float wa2 = s_Q_wscale[ra * 4u + 2u];
+    const float wa3 = s_Q_wscale[ra * 4u + 3u];
+    const float wb0 = s_Q_wscale[rb * 4u + 0u];
+    const float wb1 = s_Q_wscale[rb * 4u + 1u];
+    const float wb2 = s_Q_wscale[rb * 4u + 2u];
+    const float wb3 = s_Q_wscale[rb * 4u + 3u];
+    __syncthreads();
+
+    const std::uint32_t k_vec = tid & 7u;
+    const std::uint32_t k_row_off = tid >> 3u;
+    const std::uint32_t row_k = wave * 16u + lane_lo;
+    const std::uint32_t row_k_xor = row_k & 7u;
+    const std::uint32_t kh_swiz = k_half ^ ((row_k >> 3u) & 1u);
+    const std::uint32_t slot_stride = gridDim.x * 64u;
+
+    std::uint32_t visited = 0u;
+    for (std::uint32_t u = 0u; u < r_cnt; ++u) {
+        if ((visited & (1u << u)) != 0u || eff_slot[u] == 0xffffffffu) continue;
+        const std::uint32_t cur_slot = eff_slot[u];
+        std::uint32_t grp_mask = 0u;
+        std::uint32_t max_len = 0u;
+        for (std::uint32_t v = u; v < r_cnt; ++v) {
+            if (eff_slot[v] == cur_slot) {
+                grp_mask |= (1u << v);
+                visited |= (1u << v);
+                if (row_len[v] > max_len) max_len = row_len[v];
+            }
+        }
+        const bool do_a = (grp_mask & (1u << ra)) != 0u;
+        const bool do_b = (grp_mask & (1u << rb)) != 0u;
+        float* out_a = do_a ? (scores + static_cast<std::size_t>(r_base + ra) * score_stride) : nullptr;
+        float* out_b = do_b ? (scores + static_cast<std::size_t>(r_base + rb) * score_stride) : nullptr;
+        const std::uint32_t qp_a = q_pos[ra];
+        const std::uint32_t qp_b = q_pos[rb];
+        const std::uint32_t len_a = row_len[ra];
+        const std::uint32_t len_b = row_len[rb];
+
+        for (std::uint32_t ls_base = blockIdx.x * 64u; ls_base < max_len; ls_base += slot_stride) {
+            #pragma unroll
+            for (std::uint32_t step = 0u; step < 4u; ++step) {
+                const std::uint32_t tk = step * 16u + k_row_off;
+                const std::uint32_t lslot = ls_base + tk;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (lslot < max_len) {
+                    const std::uint32_t pslot = paged_phys_slot_dev(
+                        page_table, max_local_pages, cur_slot, lslot, dcp_page_size);
+                    v = *reinterpret_cast<const uint4*>(
+                        k_cache_fp8 + static_cast<std::size_t>(pslot) * 128u + k_vec * 16u);
+                }
+                if ((tk & 8u) != 0u) {
+                    v = make_uint4(v.z, v.w, v.x, v.y);
+                }
+                *reinterpret_cast<uint4*>(&s_tile.k[tk][(k_vec ^ (tk & 7u)) * 16u]) = v;
+            }
+            if (tid < 64u) {
+                const std::uint32_t lslot = ls_base + tid;
+                if (lslot < max_len) {
+                    const std::uint32_t pslot = paged_phys_slot_dev(
+                        page_table, max_local_pages, cur_slot, lslot, dcp_page_size);
+                    s_K_scale[tid] = k_cache_scales[pslot];
+                    s_K_gpos[tid] = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
+                } else {
+                    s_K_scale[tid] = 0.0f;
+                    s_K_gpos[tid] = 0xffffffffu;
+                }
+            }
+            __syncthreads();
+
+            float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+                const std::uint32_t c16 = ks ^ row_k_xor;
+                const int32x2_t fb = *reinterpret_cast<const int32x2_t*>(
+                    &s_tile.k[row_k][c16 * 16u + kh_swiz * 8u]);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa[ks], fb, acc);
+            }
+
+            const std::uint32_t lslot = ls_base + row_k;
+            if (lslot < max_len) {
+                const float ksc = s_K_scale[row_k];
+                const std::uint32_t gpos = s_K_gpos[row_k];
+                if (do_a && lslot < len_a) {
+                    const float r0 = acc[0] > 0.0f ? acc[0] : 0.0f;
+                    const float r1 = acc[1] > 0.0f ? acc[1] : 0.0f;
+                    const float r2 = acc[2] > 0.0f ? acc[2] : 0.0f;
+                    const float r3 = acc[3] > 0.0f ? acc[3] : 0.0f;
+                    const float s = fmaf(r0, wa0, fmaf(r1, wa1, fmaf(r2, wa2, r3 * wa3)));
+                    out_a[lslot] = (gpos > qp_a) ? -3.402823466e+38f : (s * ksc);
+                }
+                if (do_b && lslot < len_b) {
+                    const float r4 = acc[4] > 0.0f ? acc[4] : 0.0f;
+                    const float r5 = acc[5] > 0.0f ? acc[5] : 0.0f;
+                    const float r6 = acc[6] > 0.0f ? acc[6] : 0.0f;
+                    const float r7 = acc[7] > 0.0f ? acc[7] : 0.0f;
+                    const float s = fmaf(r4, wb0, fmaf(r5, wb1, fmaf(r6, wb2, r7 * wb3)));
+                    out_b[lslot] = (gpos > qp_b) ? -3.402823466e+38f : (s * ksc);
+                }
+            }
+            __syncthreads();
+        }
+    }
+#else
+    (void)q; (void)weights; (void)k_cache_fp8; (void)k_cache_scales; (void)scores;
+    (void)base_pos; (void)rows; (void)local_total_len; (void)score_stride;
+    (void)weights_scale; (void)dcp_rank; (void)dcp_world; (void)dcp_page_size;
+    (void)step_desc; (void)batch_desc; (void)row_offset;
+    (void)page_table; (void)max_local_pages; (void)slot_id;
+#endif
 }
 
 __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_tiled_kernel(
@@ -504,18 +738,19 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_tiled_kernel(
     std::uint32_t max_local_pages,
     std::uint32_t slot_id) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    const std::uint32_t ls_base = blockIdx.x * 64u;
     const std::uint32_t r_base = blockIdx.y * 32u;
-    const std::uint32_t r_end = (r_base + 32u < rows) ? (r_base + 32u) : rows;
     if (r_base >= rows) return;
+    const std::uint32_t r_end = (r_base + 32u < rows) ? (r_base + 32u) : rows;
     const std::uint32_t max_valid_local = dcp_local_valid_len_dev(
         base_pos + r_end, dcp_rank, dcp_world, dcp_page_size);
-    if (ls_base >= max_valid_local) return;
+    const std::uint32_t eff_local_end =
+        (max_valid_local < local_total_len) ? max_valid_local : local_total_len;
+    if (blockIdx.x * 64u >= eff_local_end) return;
 
+    __shared__ std::uint8_t s_Q_fp8[4][32][128];
     __shared__ std::uint8_t s_K_fp8[64][128];
     __shared__ float s_K_scale[64];
     __shared__ std::uint32_t s_K_gpos[64];
-    __shared__ std::uint8_t s_Q_fp8[32][128];
     __shared__ float s_Q_wscale[4][32];
 
     const std::uint32_t tid = threadIdx.x;
@@ -525,32 +760,9 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_tiled_kernel(
     const std::uint32_t wn = wave & 1u;
     const std::uint32_t lane_lo = lane & 15u;
     const std::uint32_t k_half = lane >> 4u;
-
     const std::uint32_t k_vec = tid & 7u;
     const std::uint32_t k_row_off = tid >> 3u;
-    #pragma unroll
-    for (std::uint32_t step = 0u; step < 4u; ++step) {
-        const std::uint32_t tk = step * 16u + k_row_off;
-        const std::uint32_t lslot = ls_base + tk;
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (lslot < local_total_len) {
-            const std::uint32_t pslot = paged_phys_slot_dev(page_table, max_local_pages, slot_id, lslot, dcp_page_size);
-            v = *reinterpret_cast<const uint4*>(
-                k_cache_fp8 + static_cast<std::size_t>(pslot) * 128u + k_vec * 16u);
-        }
-        *reinterpret_cast<uint4*>(&s_K_fp8[tk][k_vec * 16u]) = v;
-    }
-    if (tid < 64u) {
-        const std::uint32_t lslot = ls_base + tid;
-        if (lslot < local_total_len) {
-            const std::uint32_t pslot = paged_phys_slot_dev(page_table, max_local_pages, slot_id, lslot, dcp_page_size);
-            s_K_scale[tid] = k_cache_scales[pslot];
-            s_K_gpos[tid] = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
-        } else {
-            s_K_scale[tid] = 0.0f;
-            s_K_gpos[tid] = 0xffffffffu;
-        }
-    }
+
     {
         const std::uint32_t h = tid >> 5u;
         const std::uint32_t qr = tid & 31u;
@@ -558,10 +770,6 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_tiled_kernel(
         s_Q_wscale[h][qr] = (r < rows) ? q_wscale[static_cast<std::size_t>(r) * 4u + h] : 0.0f;
     }
 
-    float8_t total0 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float8_t total1 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-    #pragma unroll
     for (std::uint32_t h = 0u; h < 4u; ++h) {
         #pragma unroll
         for (std::uint32_t step = 0u; step < 2u; ++step) {
@@ -572,65 +780,453 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_tiled_kernel(
                 v = *reinterpret_cast<const uint4*>(
                     q_fp8 + (static_cast<std::size_t>(r) * 4u + h) * 128u + k_vec * 16u);
             }
-            *reinterpret_cast<uint4*>(&s_Q_fp8[qr][k_vec * 16u]) = v;
+            if ((qr & 8u) != 0u) {
+                v = make_uint4(v.z, v.w, v.x, v.y);
+            }
+            *reinterpret_cast<uint4*>(&s_Q_fp8[h][qr][(k_vec ^ (qr & 7u)) * 16u]) = v;
+        }
+    }
+
+    const std::uint32_t q_row_l = wm * 16u + lane_lo;
+    const std::uint32_t q_xor = q_row_l & 7u;
+    const std::uint32_t q_kh_swiz = k_half ^ ((q_row_l >> 3u) & 1u);
+    const std::uint32_t k_row0 = wn * 32u + lane_lo;
+    const std::uint32_t k_row1 = wn * 32u + 16u + lane_lo;
+    const std::uint32_t k0_xor = k_row0 & 7u;
+    const std::uint32_t k1_xor = k_row1 & 7u;
+    const std::uint32_t k0_kh_swiz = k_half ^ ((k_row0 >> 3u) & 1u);
+    const std::uint32_t k1_kh_swiz = k_half ^ ((k_row1 >> 3u) & 1u);
+    const std::uint32_t slot_stride = gridDim.x * 64u;
+
+    for (std::uint32_t ls_base = blockIdx.x * 64u; ls_base < eff_local_end; ls_base += slot_stride) {
+        #pragma unroll
+        for (std::uint32_t step = 0u; step < 4u; ++step) {
+            const std::uint32_t tk = step * 16u + k_row_off;
+            const std::uint32_t lslot = ls_base + tk;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (lslot < local_total_len) {
+                const std::uint32_t pslot = paged_phys_slot_dev(
+                    page_table, max_local_pages, slot_id, lslot, dcp_page_size);
+                v = *reinterpret_cast<const uint4*>(
+                    k_cache_fp8 + static_cast<std::size_t>(pslot) * 128u + k_vec * 16u);
+            }
+            if ((tk & 8u) != 0u) {
+                v = make_uint4(v.z, v.w, v.x, v.y);
+            }
+            *reinterpret_cast<uint4*>(&s_K_fp8[tk][(k_vec ^ (tk & 7u)) * 16u]) = v;
+        }
+        if (tid < 64u) {
+            const std::uint32_t lslot = ls_base + tid;
+            if (lslot < local_total_len) {
+                const std::uint32_t pslot = paged_phys_slot_dev(
+                    page_table, max_local_pages, slot_id, lslot, dcp_page_size);
+                s_K_scale[tid] = k_cache_scales[pslot];
+                s_K_gpos[tid] = dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size);
+            } else {
+                s_K_scale[tid] = 0.0f;
+                s_K_gpos[tid] = 0xffffffffu;
+            }
         }
         __syncthreads();
 
-        float8_t acc0 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        float8_t acc1 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        const std::uint32_t q_row_l = wm * 16u + lane_lo;
-        const std::uint32_t k_row0 = wn * 32u + lane_lo;
-        const std::uint32_t k_row1 = wn * 32u + 16u + lane_lo;
-        #pragma unroll
-        for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
-            const std::uint32_t k_off = ks * 16u + k_half * 8u;
-            const int32x2_t fa = *reinterpret_cast<const int32x2_t*>(&s_Q_fp8[q_row_l][k_off]);
-            const int32x2_t fb0 = *reinterpret_cast<const int32x2_t*>(&s_K_fp8[k_row0][k_off]);
-            const int32x2_t fb1 = *reinterpret_cast<const int32x2_t*>(&s_K_fp8[k_row1][k_off]);
-            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa, fb0, acc0);
-            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa, fb1, acc1);
+        float8_t total0 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float8_t total1 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        #pragma nounroll
+        for (std::uint32_t h = 0u; h < 4u; ++h) {
+            float8_t acc0 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float8_t acc1 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+                const int32x2_t fa = *reinterpret_cast<const int32x2_t*>(
+                    &s_Q_fp8[h][q_row_l][(ks ^ q_xor) * 16u + q_kh_swiz * 8u]);
+                const int32x2_t fb0 = *reinterpret_cast<const int32x2_t*>(
+                    &s_K_fp8[k_row0][(ks ^ k0_xor) * 16u + k0_kh_swiz * 8u]);
+                const int32x2_t fb1 = *reinterpret_cast<const int32x2_t*>(
+                    &s_K_fp8[k_row1][(ks ^ k1_xor) * 16u + k1_kh_swiz * 8u]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa, fb0, acc0);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa, fb1, acc1);
+            }
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                const float qw = s_Q_wscale[h][wm * 16u + 8u * k_half + e];
+                const float r0 = acc0[e] > 0.0f ? acc0[e] : 0.0f;
+                const float r1 = acc1[e] > 0.0f ? acc1[e] : 0.0f;
+                total0[e] = fmaf(r0, qw, total0[e]);
+                total1[e] = fmaf(r1, qw, total1[e]);
+            }
         }
+
+        const std::uint32_t lslot0 = ls_base + k_row0;
+        const std::uint32_t lslot1 = ls_base + k_row1;
+        const float ksc0 = s_K_scale[k_row0];
+        const float ksc1 = s_K_scale[k_row1];
+        const std::uint32_t gpos0 = s_K_gpos[k_row0];
+        const std::uint32_t gpos1 = s_K_gpos[k_row1];
+        const bool valid0 = (lslot0 < local_total_len);
+        const bool valid1 = (lslot1 < local_total_len);
 
         #pragma unroll
         for (std::uint32_t e = 0u; e < 8u; ++e) {
-            const float qw = s_Q_wscale[h][wm * 16u + 8u * k_half + e];
-            const float r0 = acc0[e] > 0.0f ? acc0[e] : 0.0f;
-            const float r1 = acc1[e] > 0.0f ? acc1[e] : 0.0f;
-            total0[e] = fmaf(r0, qw, total0[e]);
-            total1[e] = fmaf(r1, qw, total1[e]);
-        }
-        if (h + 1u < 4u) __syncthreads();
-    }
-
-    const std::uint32_t tk0 = wn * 32u + lane_lo;
-    const std::uint32_t tk1 = wn * 32u + 16u + lane_lo;
-    const std::uint32_t lslot0 = ls_base + tk0;
-    const std::uint32_t lslot1 = ls_base + tk1;
-    const float ksc0 = s_K_scale[tk0];
-    const float ksc1 = s_K_scale[tk1];
-    const std::uint32_t gpos0 = s_K_gpos[tk0];
-    const std::uint32_t gpos1 = s_K_gpos[tk1];
-    const bool valid0 = (lslot0 < local_total_len);
-    const bool valid1 = (lslot1 < local_total_len);
-
-    #pragma unroll
-    for (std::uint32_t e = 0u; e < 8u; ++e) {
-        const std::uint32_t r = r_base + wm * 16u + 8u * k_half + e;
-        if (r < rows) {
-            const std::uint32_t q_pos = base_pos + r;
-            float* out_row = scores + static_cast<std::size_t>(r) * score_stride;
-            if (valid0) {
-                out_row[lslot0] = (gpos0 > q_pos) ? -3.402823466e+38f : (total0[e] * ksc0);
-            }
-            if (valid1) {
-                out_row[lslot1] = (gpos1 > q_pos) ? -3.402823466e+38f : (total1[e] * ksc1);
+            const std::uint32_t r = r_base + wm * 16u + 8u * k_half + e;
+            if (r < rows) {
+                const std::uint32_t q_pos = base_pos + r;
+                float* out_row = scores + static_cast<std::size_t>(r) * score_stride;
+                if (valid0) {
+                    out_row[lslot0] = (gpos0 > q_pos) ? -3.402823466e+38f : (total0[e] * ksc0);
+                }
+                if (valid1) {
+                    out_row[lslot1] = (gpos1 > q_pos) ? -3.402823466e+38f : (total1[e] * ksc1);
+                }
             }
         }
+        __syncthreads();
     }
 #else
     (void)q_fp8; (void)q_wscale; (void)k_cache_fp8; (void)k_cache_scales; (void)scores;
     (void)base_pos; (void)rows; (void)local_total_len; (void)score_stride;
     (void)dcp_rank; (void)dcp_world; (void)dcp_page_size;
+    (void)page_table; (void)max_local_pages; (void)slot_id;
+#endif
+}
+
+__global__ void __launch_bounds__(128) mistral5_dsa_score_bf16_wmma_small_kernel(
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ weights,
+    const bf16_t* __restrict__ k_cache_bf16,
+    float* __restrict__ scores,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t local_total_len,
+    std::uint32_t score_stride,
+    float weights_scale,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    const Mistral5StepDescriptor* __restrict__ step_desc,
+    const Mistral5BatchDescriptor* __restrict__ batch_desc,
+    std::uint32_t row_offset,
+    const std::int32_t* __restrict__ page_table,
+    std::uint32_t max_local_pages,
+    std::uint32_t slot_id) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    __shared__ union {
+        std::uint16_t q[16][128];
+        std::uint16_t k[64][128];
+    } s_tile;
+    __shared__ float s_Q_wscale[16];
+    __shared__ std::uint32_t s_K_gpos[64];
+
+    const std::uint32_t r_base = blockIdx.y * 4u;
+    if (r_base >= rows) return;
+    const std::uint32_t r_cnt = (rows - r_base < 4u) ? (rows - r_base) : 4u;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
+
+    std::uint32_t q_pos[4];
+    std::uint32_t eff_slot[4];
+    std::uint32_t row_len[4];
+    #pragma unroll
+    for (std::uint32_t i = 0u; i < 4u; ++i) {
+        if (i < r_cnt) {
+            const std::uint32_t r = r_base + i;
+            q_pos[i] = batch_desc != nullptr ? batch_desc->row_pos[row_offset + r] : (bp + r);
+            eff_slot[i] = batch_desc != nullptr ? batch_desc->row_slot[row_offset + r] : slot_id;
+            row_len[i] = eff_slot[i] == 0xffffffffu
+                ? 0u
+                : (batch_desc != nullptr
+                    ? dcp_local_valid_len_dev(q_pos[i] + 1u, dcp_rank, dcp_world, dcp_page_size)
+                    : (step_desc != nullptr ? step_desc->dcp_owned_tokens : local_total_len));
+        } else {
+            q_pos[i] = 0u;
+            eff_slot[i] = 0xffffffffu;
+            row_len[i] = 0u;
+        }
+    }
+
+    if ((eff_slot[0] & eff_slot[1] & eff_slot[2] & eff_slot[3]) == 0xffffffffu) return;
+
+    const std::uint32_t d0 = lane * 4u;
+    #pragma unroll
+    for (std::uint32_t qr = 0u; qr < 4u; ++qr) {
+        const std::uint32_t q_row_id = qr * 4u + wave;
+        if (qr < r_cnt && eff_slot[qr] != 0xffffffffu) {
+            const std::uint32_t r = r_base + qr;
+            const bf16_t* qh = q + (static_cast<std::size_t>(r) * 4u + wave) * 128u;
+            *reinterpret_cast<uint2*>(&s_tile.q[q_row_id][d0]) =
+                *reinterpret_cast<const uint2*>(qh + d0);
+            if (lane == 0u) {
+                s_Q_wscale[q_row_id] =
+                    bf16_to_f32_dsa(weights[static_cast<std::size_t>(r) * 4u + wave]) * weights_scale;
+            }
+        } else {
+            *reinterpret_cast<uint2*>(&s_tile.q[q_row_id][d0]) = make_uint2(0u, 0u);
+            if (lane == 0u) s_Q_wscale[q_row_id] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    short8_t fa[8];
+    #pragma unroll
+    for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+        fa[ks] = __builtin_bit_cast(
+            short8_t, *reinterpret_cast<const uint4*>(&s_tile.q[lane_lo][ks * 16u + k_half * 8u]));
+    }
+    const std::uint32_t ra = k_half * 2u;
+    const std::uint32_t rb = ra + 1u;
+    const float wa0 = s_Q_wscale[ra * 4u + 0u];
+    const float wa1 = s_Q_wscale[ra * 4u + 1u];
+    const float wa2 = s_Q_wscale[ra * 4u + 2u];
+    const float wa3 = s_Q_wscale[ra * 4u + 3u];
+    const float wb0 = s_Q_wscale[rb * 4u + 0u];
+    const float wb1 = s_Q_wscale[rb * 4u + 1u];
+    const float wb2 = s_Q_wscale[rb * 4u + 2u];
+    const float wb3 = s_Q_wscale[rb * 4u + 3u];
+    __syncthreads();
+
+    const std::uint32_t k_vec = tid & 15u;
+    const std::uint32_t k_row_off = tid >> 4u;
+    const std::uint32_t row_k = wave * 16u + lane_lo;
+    const std::uint32_t row_k_xor = row_k & 7u;
+    const std::uint32_t slot_stride = gridDim.x * 64u;
+
+    std::uint32_t visited = 0u;
+    for (std::uint32_t u = 0u; u < r_cnt; ++u) {
+        if ((visited & (1u << u)) != 0u || eff_slot[u] == 0xffffffffu) continue;
+        const std::uint32_t cur_slot = eff_slot[u];
+        std::uint32_t grp_mask = 0u;
+        std::uint32_t max_len = 0u;
+        for (std::uint32_t v = u; v < r_cnt; ++v) {
+            if (eff_slot[v] == cur_slot) {
+                grp_mask |= (1u << v);
+                visited |= (1u << v);
+                if (row_len[v] > max_len) max_len = row_len[v];
+            }
+        }
+        const bool do_a = (grp_mask & (1u << ra)) != 0u;
+        const bool do_b = (grp_mask & (1u << rb)) != 0u;
+        float* out_a = do_a ? (scores + static_cast<std::size_t>(r_base + ra) * score_stride) : nullptr;
+        float* out_b = do_b ? (scores + static_cast<std::size_t>(r_base + rb) * score_stride) : nullptr;
+        const std::uint32_t qp_a = q_pos[ra];
+        const std::uint32_t qp_b = q_pos[rb];
+        const std::uint32_t len_a = row_len[ra];
+        const std::uint32_t len_b = row_len[rb];
+
+        for (std::uint32_t ls_base = blockIdx.x * 64u; ls_base < max_len; ls_base += slot_stride) {
+            #pragma unroll
+            for (std::uint32_t step = 0u; step < 8u; ++step) {
+                const std::uint32_t tk = step * 8u + k_row_off;
+                const std::uint32_t lslot = ls_base + tk;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (lslot < max_len) {
+                    const std::uint32_t pslot = paged_phys_slot_dev(
+                        page_table, max_local_pages, cur_slot, lslot, dcp_page_size);
+                    v = *reinterpret_cast<const uint4*>(
+                        k_cache_bf16 + static_cast<std::size_t>(pslot) * 128u + k_vec * 8u);
+                }
+                *reinterpret_cast<uint4*>(&s_tile.k[tk][(k_vec ^ (tk & 7u)) * 8u]) = v;
+            }
+            if (tid < 64u) {
+                const std::uint32_t lslot = ls_base + tid;
+                s_K_gpos[tid] = (lslot < max_len)
+                    ? dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size)
+                    : 0xffffffffu;
+            }
+            __syncthreads();
+
+            float8_t acc = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+                const std::uint32_t c16 = (ks * 2u + k_half) ^ row_k_xor;
+                const short8_t fb = __builtin_bit_cast(
+                    short8_t, *reinterpret_cast<const uint4*>(&s_tile.k[row_k][c16 * 8u]));
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa[ks], fb, acc);
+            }
+
+            const std::uint32_t lslot = ls_base + row_k;
+            if (lslot < max_len) {
+                const std::uint32_t gpos = s_K_gpos[row_k];
+                if (do_a && lslot < len_a) {
+                    const float r0 = acc[0] > 0.0f ? acc[0] : 0.0f;
+                    const float r1 = acc[1] > 0.0f ? acc[1] : 0.0f;
+                    const float r2 = acc[2] > 0.0f ? acc[2] : 0.0f;
+                    const float r3 = acc[3] > 0.0f ? acc[3] : 0.0f;
+                    const float s = fmaf(r0, wa0, fmaf(r1, wa1, fmaf(r2, wa2, r3 * wa3)));
+                    out_a[lslot] = (gpos > qp_a) ? -3.402823466e+38f : s;
+                }
+                if (do_b && lslot < len_b) {
+                    const float r4 = acc[4] > 0.0f ? acc[4] : 0.0f;
+                    const float r5 = acc[5] > 0.0f ? acc[5] : 0.0f;
+                    const float r6 = acc[6] > 0.0f ? acc[6] : 0.0f;
+                    const float r7 = acc[7] > 0.0f ? acc[7] : 0.0f;
+                    const float s = fmaf(r4, wb0, fmaf(r5, wb1, fmaf(r6, wb2, r7 * wb3)));
+                    out_b[lslot] = (gpos > qp_b) ? -3.402823466e+38f : s;
+                }
+            }
+            __syncthreads();
+        }
+    }
+#else
+    (void)q; (void)weights; (void)k_cache_bf16; (void)scores;
+    (void)base_pos; (void)rows; (void)local_total_len; (void)score_stride;
+    (void)weights_scale; (void)dcp_rank; (void)dcp_world; (void)dcp_page_size;
+    (void)step_desc; (void)batch_desc; (void)row_offset;
+    (void)page_table; (void)max_local_pages; (void)slot_id;
+#endif
+}
+
+__global__ void __launch_bounds__(128) mistral5_dsa_score_bf16_wmma_tiled_kernel(
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ weights,
+    const bf16_t* __restrict__ k_cache_bf16,
+    float* __restrict__ scores,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t local_total_len,
+    std::uint32_t score_stride,
+    float weights_scale,
+    std::uint32_t dcp_rank,
+    std::uint32_t dcp_world,
+    std::uint32_t dcp_page_size,
+    const std::int32_t* __restrict__ page_table,
+    std::uint32_t max_local_pages,
+    std::uint32_t slot_id) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const std::uint32_t r_base = blockIdx.y * 32u;
+    if (r_base >= rows) return;
+    const std::uint32_t r_end = (r_base + 32u < rows) ? (r_base + 32u) : rows;
+    const std::uint32_t max_valid_local = dcp_local_valid_len_dev(
+        base_pos + r_end, dcp_rank, dcp_world, dcp_page_size);
+    const std::uint32_t eff_local_end =
+        (max_valid_local < local_total_len) ? max_valid_local : local_total_len;
+    if (blockIdx.x * 64u >= eff_local_end) return;
+
+    __shared__ std::uint16_t s_Q_bf16[32][128];
+    __shared__ std::uint16_t s_K_bf16[64][128];
+    __shared__ std::uint32_t s_K_gpos[64];
+    __shared__ float s_Q_wscale[4][32];
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t wm = wave >> 1u;
+    const std::uint32_t wn = wave & 1u;
+    const std::uint32_t lane_lo = lane & 15u;
+    const std::uint32_t k_half = lane >> 4u;
+    const std::uint32_t k_vec = tid & 15u;
+    const std::uint32_t k_row_off = tid >> 4u;
+
+    {
+        const std::uint32_t h = tid >> 5u;
+        const std::uint32_t qr = tid & 31u;
+        const std::uint32_t r = r_base + qr;
+        s_Q_wscale[h][qr] = (r < rows)
+            ? (bf16_to_f32_dsa(weights[static_cast<std::size_t>(r) * 4u + h]) * weights_scale)
+            : 0.0f;
+    }
+
+    const std::uint32_t q_row_l = wm * 16u + lane_lo;
+    const std::uint32_t q_xor = q_row_l & 7u;
+    const std::uint32_t k_row0 = wn * 32u + lane_lo;
+    const std::uint32_t k_row1 = wn * 32u + 16u + lane_lo;
+    const std::uint32_t k0_xor = k_row0 & 7u;
+    const std::uint32_t k1_xor = k_row1 & 7u;
+    const std::uint32_t slot_stride = gridDim.x * 64u;
+
+    for (std::uint32_t ls_base = blockIdx.x * 64u; ls_base < eff_local_end; ls_base += slot_stride) {
+        #pragma unroll
+        for (std::uint32_t step = 0u; step < 8u; ++step) {
+            const std::uint32_t tk = step * 8u + k_row_off;
+            const std::uint32_t lslot = ls_base + tk;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (lslot < local_total_len) {
+                const std::uint32_t pslot = paged_phys_slot_dev(
+                    page_table, max_local_pages, slot_id, lslot, dcp_page_size);
+                v = *reinterpret_cast<const uint4*>(
+                    k_cache_bf16 + static_cast<std::size_t>(pslot) * 128u + k_vec * 8u);
+            }
+            *reinterpret_cast<uint4*>(&s_K_bf16[tk][(k_vec ^ (tk & 7u)) * 8u]) = v;
+        }
+        if (tid < 64u) {
+            const std::uint32_t lslot = ls_base + tid;
+            s_K_gpos[tid] = (lslot < local_total_len)
+                ? dcp_global_pos_dev(lslot, dcp_rank, dcp_world, dcp_page_size)
+                : 0xffffffffu;
+        }
+
+        float8_t total0 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float8_t total1 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        #pragma nounroll
+        for (std::uint32_t h = 0u; h < 4u; ++h) {
+            #pragma unroll
+            for (std::uint32_t step = 0u; step < 4u; ++step) {
+                const std::uint32_t qr = step * 8u + k_row_off;
+                const std::uint32_t r = r_base + qr;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (r < rows) {
+                    v = *reinterpret_cast<const uint4*>(
+                        q + (static_cast<std::size_t>(r) * 4u + h) * 128u + k_vec * 8u);
+                }
+                *reinterpret_cast<uint4*>(&s_Q_bf16[qr][(k_vec ^ (qr & 7u)) * 8u]) = v;
+            }
+            __syncthreads();
+
+            float8_t acc0 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float8_t acc1 = float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+                const std::uint32_t c_base = ks * 2u + k_half;
+                const short8_t fa = __builtin_bit_cast(
+                    short8_t, *reinterpret_cast<const uint4*>(&s_Q_bf16[q_row_l][(c_base ^ q_xor) * 8u]));
+                const short8_t fb0 = __builtin_bit_cast(
+                    short8_t, *reinterpret_cast<const uint4*>(&s_K_bf16[k_row0][(c_base ^ k0_xor) * 8u]));
+                const short8_t fb1 = __builtin_bit_cast(
+                    short8_t, *reinterpret_cast<const uint4*>(&s_K_bf16[k_row1][(c_base ^ k1_xor) * 8u]));
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa, fb0, acc0);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa, fb1, acc1);
+            }
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                const float qw = s_Q_wscale[h][wm * 16u + 8u * k_half + e];
+                const float r0 = acc0[e] > 0.0f ? acc0[e] : 0.0f;
+                const float r1 = acc1[e] > 0.0f ? acc1[e] : 0.0f;
+                total0[e] = fmaf(r0, qw, total0[e]);
+                total1[e] = fmaf(r1, qw, total1[e]);
+            }
+            __syncthreads();
+        }
+
+        const std::uint32_t lslot0 = ls_base + k_row0;
+        const std::uint32_t lslot1 = ls_base + k_row1;
+        const std::uint32_t gpos0 = s_K_gpos[k_row0];
+        const std::uint32_t gpos1 = s_K_gpos[k_row1];
+        const bool valid0 = (lslot0 < local_total_len);
+        const bool valid1 = (lslot1 < local_total_len);
+
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t r = r_base + wm * 16u + 8u * k_half + e;
+            if (r < rows) {
+                const std::uint32_t q_pos = base_pos + r;
+                float* out_row = scores + static_cast<std::size_t>(r) * score_stride;
+                if (valid0) {
+                    out_row[lslot0] = (gpos0 > q_pos) ? -3.402823466e+38f : total0[e];
+                }
+                if (valid1) {
+                    out_row[lslot1] = (gpos1 > q_pos) ? -3.402823466e+38f : total1[e];
+                }
+            }
+        }
+    }
+#else
+    (void)q; (void)weights; (void)k_cache_bf16; (void)scores;
+    (void)base_pos; (void)rows; (void)local_total_len; (void)score_stride;
+    (void)weights_scale; (void)dcp_rank; (void)dcp_world; (void)dcp_page_size;
     (void)page_table; (void)max_local_pages; (void)slot_id;
 #endif
 }
@@ -827,7 +1423,6 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_kernel(
     }
 }
 
-// 1-CTA 3-pass (11+11+10) IEEE-754 Radix Select Top-K (fixed grid, HIP Graph ready).
 __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
     const float* __restrict__ scores,
     std::int32_t* __restrict__ topk_indices,
@@ -842,13 +1437,25 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
     const Mistral5StepDescriptor* __restrict__ step_desc,
     const Mistral5BatchDescriptor* __restrict__ batch_desc,
     std::uint32_t row_offset) {
-    __shared__ std::uint32_t s_hist[2048];
+    constexpr std::uint32_t kLdsCandCap = 3584u;
+    __shared__ union {
+        std::uint32_t hist[4096];
+        struct {
+            std::uint32_t idx[kLdsCandCap];
+            std::uint32_t key[kLdsCandCap];
+        } cand;
+    } s_u;
+    __shared__ std::uint32_t s_subhist[256];
     __shared__ std::uint32_t s_block[256];
     __shared__ std::uint32_t s_wave_cnt[8];
     __shared__ std::uint32_t s_wave_off[8];
+    __shared__ std::uint32_t s_b0;
+    __shared__ std::uint32_t s_gt0;
+    __shared__ std::uint32_t s_eq0;
     __shared__ std::uint32_t s_prefix;
     __shared__ std::uint32_t s_remaining;
     __shared__ std::uint32_t s_write_gt;
+    __shared__ std::uint32_t s_write_eq;
     __shared__ std::uint32_t s_tie_written;
 
     const std::uint32_t row = blockIdx.x;
@@ -882,130 +1489,120 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
         return;
     }
 
-    if (tid == 0u) {
-        s_prefix = 0u;
-        s_remaining = topk;
+    for (std::uint32_t b = tid; b < 4096u; b += 256u) {
+        s_u.hist[b] = 0u;
     }
     __syncthreads();
 
-    constexpr std::uint32_t kShifts[3] = {21u, 10u, 0u};
-    constexpr std::uint32_t kBucketMask[3] = {0x7ffu, 0x7ffu, 0x3ffu};
-    constexpr std::uint32_t kPrefixMask[3] = {0u, 0xffe00000u, 0xfffffc00u};
-    constexpr std::uint32_t kBuckets[3] = {2048u, 2048u, 1024u};
-
-    for (std::uint32_t pass = 0u; pass < 3u; ++pass) {
-        const std::uint32_t shift = kShifts[pass];
-        const std::uint32_t bmask = kBucketMask[pass];
-        const std::uint32_t pmask = kPrefixMask[pass];
-        const std::uint32_t nbuckets = kBuckets[pass];
-        for (std::uint32_t b = tid; b < nbuckets; b += 256u) {
-            s_hist[b] = 0u;
+    const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(row_scores) & 15u) == 0u);
+    if (aligned16) {
+        const std::uint32_t vlen = valid_len >> 2u;
+        const float4* __restrict__ vscores = reinterpret_cast<const float4*>(row_scores);
+        for (std::uint32_t v = tid; v < vlen; v += 256u) {
+            const float4 f = vscores[v];
+            atomicAdd(&s_u.hist[float_to_ordered_u32(f.x) >> 20u], 1u);
+            atomicAdd(&s_u.hist[float_to_ordered_u32(f.y) >> 20u], 1u);
+            atomicAdd(&s_u.hist[float_to_ordered_u32(f.z) >> 20u], 1u);
+            atomicAdd(&s_u.hist[float_to_ordered_u32(f.w) >> 20u], 1u);
         }
-        __syncthreads();
-
-        const std::uint32_t cur_prefix = s_prefix;
-        if (pass == 0u) {
-            for (std::uint32_t j = tid; j < valid_len; j += 256u) {
-                const std::uint32_t key = float_to_ordered_u32(row_scores[j]);
-                atomicAdd(&s_hist[key >> 21u], 1u);
-            }
-        } else {
-            for (std::uint32_t j = tid; j < valid_len; j += 256u) {
-                const std::uint32_t key = float_to_ordered_u32(row_scores[j]);
-                if ((key & pmask) == cur_prefix) {
-                    atomicAdd(&s_hist[(key >> shift) & bmask], 1u);
-                }
-            }
+        const std::uint32_t tail = vlen << 2u;
+        if (tail + tid < valid_len) {
+            atomicAdd(&s_u.hist[float_to_ordered_u32(row_scores[tail + tid]) >> 20u], 1u);
         }
-        __syncthreads();
-
-        const std::uint32_t grp_size = nbuckets >> 8u;
-        std::uint32_t gsum = 0u;
-        const std::uint32_t gbase = tid * grp_size;
-        for (std::uint32_t k = 0u; k < grp_size; ++k) {
-            gsum += s_hist[gbase + k];
+    } else {
+        for (std::uint32_t j = tid; j < valid_len; j += 256u) {
+            atomicAdd(&s_u.hist[float_to_ordered_u32(row_scores[j]) >> 20u], 1u);
         }
-        s_block[tid] = gsum;
-        __syncthreads();
-
-        if (tid == 0u) {
-            std::uint32_t rem = s_remaining;
-            std::uint32_t chosen_g = 0u;
-            for (int g = 255; g >= 0; --g) {
-                const std::uint32_t cnt = s_block[g];
-                if (rem <= cnt) {
-                    chosen_g = static_cast<std::uint32_t>(g);
-                    break;
-                }
-                rem -= cnt;
-            }
-            std::uint32_t chosen = chosen_g * grp_size;
-            for (int k = static_cast<int>(grp_size) - 1; k >= 0; --k) {
-                const std::uint32_t idx = chosen_g * grp_size + static_cast<std::uint32_t>(k);
-                const std::uint32_t cnt = s_hist[idx];
-                if (rem <= cnt) {
-                    chosen = idx;
-                    break;
-                }
-                rem -= cnt;
-            }
-            s_prefix = cur_prefix | (chosen << shift);
-            s_remaining = rem;
-        }
-        __syncthreads();
     }
+    __syncthreads();
 
-    const std::uint32_t thresh = s_prefix;
+    find_radix_bucket_desc_256(
+        s_u.hist, 4096u, tid, wid, lane, s_block, s_wave_cnt, topk,
+        s_b0, s_gt0, s_eq0, s_remaining);
     if (tid == 0u) {
+        s_prefix = s_b0 << 20u;
         s_write_gt = 0u;
+        s_write_eq = 0u;
         s_tie_written = 0u;
     }
     __syncthreads();
 
-    for (std::uint32_t chunk = 0u; chunk < valid_len; chunk += 256u) {
-        const std::uint32_t already = s_write_gt;
-        if (already >= topk) break;
-        const std::uint32_t j = chunk + tid;
-        const float sc = (j < valid_len) ? row_scores[j] : 0.0f;
-        const bool is_gt = (j < valid_len) && (float_to_ordered_u32(sc) > thresh);
-        if (__syncthreads_or(is_gt) == 0) continue;
-        const std::uint64_t mask = __ballot(is_gt);
-        const std::uint32_t lane_mask = static_cast<std::uint32_t>(mask & 0xffffffffull);
-        const std::uint32_t w_cnt = __popc(lane_mask);
-        const std::uint32_t lane_off = __popc(lane_mask & ((1u << lane) - 1u));
-        if (lane == 0u) s_wave_cnt[wid] = w_cnt;
-        __syncthreads();
-        if (tid == 0u) {
-            std::uint32_t acc = 0u;
-            for (std::uint32_t w = 0u; w < 8u; ++w) {
-                s_wave_off[w] = acc;
-                acc += s_wave_cnt[w];
+    auto refine_lds_cands = [&](std::uint32_t cand_n, std::uint32_t base_gt, std::uint32_t rem_in,
+                                std::uint32_t start_shift) {
+        if (rem_in == cand_n) {
+            for (std::uint32_t k = tid; k < cand_n; k += 256u) {
+                const std::uint32_t j = s_u.cand.idx[k];
+                const std::uint32_t dst = base_gt + k;
+                if (dst < topk) {
+                    out_idx[dst] = static_cast<std::int32_t>(
+                        dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size));
+                    if (out_sc != nullptr) out_sc[dst] = row_scores[j];
+                }
             }
-            s_write_gt = already + acc;
+            if (tid == 0u) topk_counts[row] = topk;
+            return;
         }
-        __syncthreads();
-        if (is_gt) {
-            const std::uint32_t dst = already + s_wave_off[wid] + lane_off;
-            if (dst < topk) {
-                out_idx[dst] = static_cast<std::int32_t>(
-                    dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size));
-                if (out_sc != nullptr) out_sc[dst] = sc;
-            }
-        }
-        __syncthreads();
-    }
 
-    const std::uint32_t base_written = s_write_gt < topk ? s_write_gt : topk;
-    const std::uint32_t need = topk - base_written;
-    if (need > 0u) {
-        for (std::uint32_t chunk = 0u; chunk < valid_len; chunk += 256u) {
-            const std::uint32_t already = s_tie_written;
-            if (already >= need) break;
-            const std::uint32_t j = chunk + tid;
-            const float sc = (j < valid_len) ? row_scores[j] : 0.0f;
-            const bool is_tie = (j < valid_len) && (float_to_ordered_u32(sc) == thresh);
-            if (__syncthreads_or(is_tie) == 0) continue;
-            const std::uint64_t mask = __ballot(is_tie);
+        std::uint32_t bits_left = start_shift;
+        while (bits_left > 0u) {
+            const std::uint32_t step_bits = (bits_left >= 8u) ? 8u : bits_left;
+            const std::uint32_t shift = bits_left - step_bits;
+            const std::uint32_t nbuckets = 1u << step_bits;
+            const std::uint32_t bmask = nbuckets - 1u;
+            const std::uint32_t pmask = ~((1u << bits_left) - 1u);
+            if (tid < nbuckets) s_subhist[tid] = 0u;
+            __syncthreads();
+            const std::uint32_t cur_prefix = s_prefix;
+            for (std::uint32_t k = tid; k < cand_n; k += 256u) {
+                const std::uint32_t key = s_u.cand.key[k];
+                if ((key & pmask) == cur_prefix) {
+                    atomicAdd(&s_subhist[(key >> shift) & bmask], 1u);
+                }
+            }
+            __syncthreads();
+            if (nbuckets == 256u) {
+                std::uint32_t chosen_loc = 0u, gt_loc = 0u, eq_loc = 0u, rem_loc = 0u;
+                find_radix_bucket_desc_256(
+                    s_subhist, 256u, tid, wid, lane, s_block, s_wave_cnt, s_remaining,
+                    chosen_loc, gt_loc, eq_loc, rem_loc);
+                if (tid == 0u) {
+                    s_prefix = cur_prefix | (chosen_loc << shift);
+                    s_remaining = rem_loc;
+                }
+            } else {
+                if (tid == 0u) {
+                    std::uint32_t rem = s_remaining;
+                    std::uint32_t chosen = 0u;
+                    for (int b = static_cast<int>(nbuckets) - 1; b >= 0; --b) {
+                        const std::uint32_t cnt = s_subhist[b];
+                        if (rem <= cnt) {
+                            chosen = static_cast<std::uint32_t>(b);
+                            break;
+                        }
+                        rem -= cnt;
+                    }
+                    s_prefix = cur_prefix | (chosen << shift);
+                    s_remaining = rem;
+                }
+            }
+            __syncthreads();
+            bits_left = shift;
+        }
+
+        const std::uint32_t thresh = s_prefix;
+        if (tid == 0u) {
+            s_write_gt = 0u;
+            s_tie_written = 0u;
+        }
+        __syncthreads();
+
+        for (std::uint32_t chunk = 0u; chunk < cand_n; chunk += 256u) {
+            const std::uint32_t already = s_write_gt;
+            if (already >= rem_in) break;
+            const std::uint32_t k = chunk + tid;
+            const bool is_gt = (k < cand_n) && (s_u.cand.key[k] > thresh);
+            if (__syncthreads_or(is_gt) == 0) continue;
+            const std::uint64_t mask = __ballot(is_gt);
             const std::uint32_t lane_mask = static_cast<std::uint32_t>(mask & 0xffffffffull);
             const std::uint32_t w_cnt = __popc(lane_mask);
             const std::uint32_t lane_off = __popc(lane_mask & ((1u << lane) - 1u));
@@ -1017,16 +1614,385 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
                     s_wave_off[w] = acc;
                     acc += s_wave_cnt[w];
                 }
+                s_write_gt = already + acc;
+            }
+            __syncthreads();
+            if (is_gt) {
+                const std::uint32_t rel = already + s_wave_off[wid] + lane_off;
+                if (rel < rem_in) {
+                    const std::uint32_t j = s_u.cand.idx[k];
+                    const std::uint32_t dst = base_gt + rel;
+                    out_idx[dst] = static_cast<std::int32_t>(
+                        dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size));
+                    if (out_sc != nullptr) out_sc[dst] = row_scores[j];
+                }
+            }
+            __syncthreads();
+        }
+
+        const std::uint32_t gt_in_b = s_write_gt < rem_in ? s_write_gt : rem_in;
+        const std::uint32_t need = rem_in - gt_in_b;
+        if (need > 0u) {
+            for (std::uint32_t chunk = 0u; chunk < cand_n; chunk += 256u) {
+                const std::uint32_t already = s_tie_written;
+                if (already >= need) break;
+                const std::uint32_t k = chunk + tid;
+                const bool is_tie = (k < cand_n) && (s_u.cand.key[k] == thresh);
+                if (__syncthreads_or(is_tie) == 0) continue;
+                const std::uint64_t mask = __ballot(is_tie);
+                const std::uint32_t lane_mask = static_cast<std::uint32_t>(mask & 0xffffffffull);
+                const std::uint32_t w_cnt = __popc(lane_mask);
+                const std::uint32_t lane_off = __popc(lane_mask & ((1u << lane) - 1u));
+                if (lane == 0u) s_wave_cnt[wid] = w_cnt;
+                __syncthreads();
+                if (tid == 0u) {
+                    std::uint32_t acc = 0u;
+                    for (std::uint32_t w = 0u; w < 8u; ++w) {
+                        s_wave_off[w] = acc;
+                        acc += s_wave_cnt[w];
+                    }
+                    s_tie_written = already + acc;
+                }
+                __syncthreads();
+                if (is_tie) {
+                    const std::uint32_t tie_rank = already + s_wave_off[wid] + lane_off;
+                    if (tie_rank < need) {
+                        const std::uint32_t j = s_u.cand.idx[k];
+                        const std::uint32_t dst = base_gt + gt_in_b + tie_rank;
+                        out_idx[dst] = static_cast<std::int32_t>(
+                            dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size));
+                        if (out_sc != nullptr) out_sc[dst] = row_scores[j];
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (tid == 0u) {
+            topk_counts[row] = base_gt + gt_in_b + (s_tie_written < need ? s_tie_written : need);
+        }
+    };
+
+    auto scatter_and_collect_prefix = [&](std::uint32_t prefix_shift, std::uint32_t target_bucket) {
+        for (std::uint32_t chunk = 0u; chunk < valid_len; chunk += 1024u) {
+            const std::uint32_t j0 = chunk + tid * 4u;
+            float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            std::uint32_t keys[4] = {0u, 0u, 0u, 0u};
+            std::uint32_t gt_mask = 0u;
+            std::uint32_t eq_mask = 0u;
+            if (aligned16 && j0 + 4u <= valid_len) {
+                const float4 f = *reinterpret_cast<const float4*>(row_scores + j0);
+                sc[0] = f.x; sc[1] = f.y; sc[2] = f.z; sc[3] = f.w;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    const std::uint32_t k = float_to_ordered_u32(sc[e]);
+                    keys[e] = k;
+                    const std::uint32_t bk = k >> prefix_shift;
+                    if (bk > target_bucket) gt_mask |= (1u << e);
+                    else if (bk == target_bucket) eq_mask |= (1u << e);
+                }
+            } else {
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    if (j0 + e < valid_len) {
+                        sc[e] = row_scores[j0 + e];
+                        const std::uint32_t k = float_to_ordered_u32(sc[e]);
+                        keys[e] = k;
+                        const std::uint32_t bk = k >> prefix_shift;
+                        if (bk > target_bucket) gt_mask |= (1u << e);
+                        else if (bk == target_bucket) eq_mask |= (1u << e);
+                    }
+                }
+            }
+
+            if (__syncthreads_or(gt_mask != 0u) != 0) {
+                const std::uint32_t already = s_write_gt;
+                const std::uint32_t cnt = __popc(gt_mask);
+                const std::uint32_t loff = wave32_scan_excl_u32_dsa(cnt, lane);
+                const std::uint32_t wtot = __shfl(loff + cnt, 31, 32);
+                if (lane == 0u) s_wave_cnt[wid] = wtot;
+                __syncthreads();
+                if (tid == 0u) {
+                    std::uint32_t acc = 0u;
+                    for (std::uint32_t w = 0u; w < 8u; ++w) {
+                        s_wave_off[w] = acc;
+                        acc += s_wave_cnt[w];
+                    }
+                    s_write_gt = already + acc;
+                }
+                __syncthreads();
+                if (gt_mask != 0u) {
+                    std::uint32_t dst = already + s_wave_off[wid] + loff;
+                    #pragma unroll
+                    for (std::uint32_t e = 0u; e < 4u; ++e) {
+                        if ((gt_mask & (1u << e)) != 0u) {
+                            if (dst < topk) {
+                                out_idx[dst] = static_cast<std::int32_t>(
+                                    dcp_global_pos_dev(j0 + e, dcp_rank, dcp_world, dcp_page_size));
+                                if (out_sc != nullptr) out_sc[dst] = sc[e];
+                            }
+                            ++dst;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (__syncthreads_or(eq_mask != 0u) != 0) {
+                const std::uint32_t already = s_write_eq;
+                const std::uint32_t cnt = __popc(eq_mask);
+                const std::uint32_t loff = wave32_scan_excl_u32_dsa(cnt, lane);
+                const std::uint32_t wtot = __shfl(loff + cnt, 31, 32);
+                if (lane == 0u) s_wave_cnt[wid] = wtot;
+                __syncthreads();
+                if (tid == 0u) {
+                    std::uint32_t acc = 0u;
+                    for (std::uint32_t w = 0u; w < 8u; ++w) {
+                        s_wave_off[w] = acc;
+                        acc += s_wave_cnt[w];
+                    }
+                    s_write_eq = already + acc;
+                }
+                __syncthreads();
+                if (eq_mask != 0u) {
+                    std::uint32_t dst = already + s_wave_off[wid] + loff;
+                    #pragma unroll
+                    for (std::uint32_t e = 0u; e < 4u; ++e) {
+                        if ((eq_mask & (1u << e)) != 0u) {
+                            if (dst < kLdsCandCap) {
+                                s_u.cand.idx[dst] = j0 + e;
+                                s_u.cand.key[dst] = keys[e];
+                            }
+                            ++dst;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    };
+
+    const std::uint32_t b0 = s_b0;
+    const std::uint32_t gt0 = s_gt0;
+    const std::uint32_t eq0 = s_eq0;
+    const std::uint32_t rem0 = s_remaining;
+
+    if (eq0 <= kLdsCandCap) {
+        scatter_and_collect_prefix(20u, b0);
+        refine_lds_cands(eq0, gt0, rem0, 20u);
+        return;
+    }
+
+    for (std::uint32_t b = tid; b < 1024u; b += 256u) {
+        s_u.hist[b] = 0u;
+    }
+    __syncthreads();
+
+    const std::uint32_t prefix0 = s_prefix;
+    if (aligned16) {
+        const std::uint32_t vlen = valid_len >> 2u;
+        const float4* __restrict__ vscores = reinterpret_cast<const float4*>(row_scores);
+        for (std::uint32_t v = tid; v < vlen; v += 256u) {
+            const float4 f = vscores[v];
+            const std::uint32_t k0 = float_to_ordered_u32(f.x);
+            const std::uint32_t k1 = float_to_ordered_u32(f.y);
+            const std::uint32_t k2 = float_to_ordered_u32(f.z);
+            const std::uint32_t k3 = float_to_ordered_u32(f.w);
+            if ((k0 & 0xfff00000u) == prefix0) atomicAdd(&s_u.hist[(k0 >> 10u) & 0x3ffu], 1u);
+            if ((k1 & 0xfff00000u) == prefix0) atomicAdd(&s_u.hist[(k1 >> 10u) & 0x3ffu], 1u);
+            if ((k2 & 0xfff00000u) == prefix0) atomicAdd(&s_u.hist[(k2 >> 10u) & 0x3ffu], 1u);
+            if ((k3 & 0xfff00000u) == prefix0) atomicAdd(&s_u.hist[(k3 >> 10u) & 0x3ffu], 1u);
+        }
+        const std::uint32_t tail = vlen << 2u;
+        if (tail + tid < valid_len) {
+            const std::uint32_t k = float_to_ordered_u32(row_scores[tail + tid]);
+            if ((k & 0xfff00000u) == prefix0) atomicAdd(&s_u.hist[(k >> 10u) & 0x3ffu], 1u);
+        }
+    } else {
+        for (std::uint32_t j = tid; j < valid_len; j += 256u) {
+            const std::uint32_t k = float_to_ordered_u32(row_scores[j]);
+            if ((k & 0xfff00000u) == prefix0) atomicAdd(&s_u.hist[(k >> 10u) & 0x3ffu], 1u);
+        }
+    }
+    __syncthreads();
+
+    {
+        std::uint32_t b1_loc = 0u, gt1_loc = 0u, eq1_loc = 0u, rem1_loc = 0u;
+        find_radix_bucket_desc_256(
+            s_u.hist, 1024u, tid, wid, lane, s_block, s_wave_cnt, s_remaining,
+            b1_loc, gt1_loc, eq1_loc, rem1_loc);
+        if (tid == 0u) {
+            s_prefix = prefix0 | (b1_loc << 10u);
+            s_gt0 = gt0 + gt1_loc;
+            s_eq0 = eq1_loc;
+            s_remaining = rem1_loc;
+        }
+        __syncthreads();
+    }
+
+    const std::uint32_t gt1_tot = s_gt0;
+    const std::uint32_t eq1 = s_eq0;
+    const std::uint32_t rem1 = s_remaining;
+    const std::uint32_t prefix1 = s_prefix;
+
+    if (eq1 <= kLdsCandCap) {
+        scatter_and_collect_prefix(10u, prefix1 >> 10u);
+        refine_lds_cands(eq1, gt1_tot, rem1, 10u);
+        return;
+    }
+
+    for (std::uint32_t b = tid; b < 1024u; b += 256u) {
+        s_u.hist[b] = 0u;
+    }
+    __syncthreads();
+    if (aligned16) {
+        const std::uint32_t vlen = valid_len >> 2u;
+        const float4* __restrict__ vscores = reinterpret_cast<const float4*>(row_scores);
+        for (std::uint32_t v = tid; v < vlen; v += 256u) {
+            const float4 f = vscores[v];
+            const std::uint32_t k0 = float_to_ordered_u32(f.x);
+            const std::uint32_t k1 = float_to_ordered_u32(f.y);
+            const std::uint32_t k2 = float_to_ordered_u32(f.z);
+            const std::uint32_t k3 = float_to_ordered_u32(f.w);
+            if ((k0 & 0xfffffc00u) == prefix1) atomicAdd(&s_u.hist[k0 & 0x3ffu], 1u);
+            if ((k1 & 0xfffffc00u) == prefix1) atomicAdd(&s_u.hist[k1 & 0x3ffu], 1u);
+            if ((k2 & 0xfffffc00u) == prefix1) atomicAdd(&s_u.hist[k2 & 0x3ffu], 1u);
+            if ((k3 & 0xfffffc00u) == prefix1) atomicAdd(&s_u.hist[k3 & 0x3ffu], 1u);
+        }
+        const std::uint32_t tail = vlen << 2u;
+        if (tail + tid < valid_len) {
+            const std::uint32_t k = float_to_ordered_u32(row_scores[tail + tid]);
+            if ((k & 0xfffffc00u) == prefix1) atomicAdd(&s_u.hist[k & 0x3ffu], 1u);
+        }
+    } else {
+        for (std::uint32_t j = tid; j < valid_len; j += 256u) {
+            const std::uint32_t k = float_to_ordered_u32(row_scores[j]);
+            if ((k & 0xfffffc00u) == prefix1) atomicAdd(&s_u.hist[k & 0x3ffu], 1u);
+        }
+    }
+    __syncthreads();
+
+    {
+        std::uint32_t b2_loc = 0u, gt2_loc = 0u, eq2_loc = 0u, rem2_loc = 0u;
+        find_radix_bucket_desc_256(
+            s_u.hist, 1024u, tid, wid, lane, s_block, s_wave_cnt, s_remaining,
+            b2_loc, gt2_loc, eq2_loc, rem2_loc);
+        if (tid == 0u) {
+            s_prefix = prefix1 | b2_loc;
+            s_remaining = rem2_loc;
+            s_write_gt = 0u;
+            s_tie_written = 0u;
+        }
+        __syncthreads();
+    }
+
+    const std::uint32_t thresh = s_prefix;
+    for (std::uint32_t chunk = 0u; chunk < valid_len; chunk += 1024u) {
+        const std::uint32_t already = s_write_gt;
+        if (already >= topk) break;
+        const std::uint32_t j0 = chunk + tid * 4u;
+        float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        std::uint32_t gt_mask = 0u;
+        if (aligned16 && j0 + 4u <= valid_len) {
+            const float4 f = *reinterpret_cast<const float4*>(row_scores + j0);
+            sc[0] = f.x; sc[1] = f.y; sc[2] = f.z; sc[3] = f.w;
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 4u; ++e) {
+                if (float_to_ordered_u32(sc[e]) > thresh) gt_mask |= (1u << e);
+            }
+        } else {
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 4u; ++e) {
+                if (j0 + e < valid_len) {
+                    sc[e] = row_scores[j0 + e];
+                    if (float_to_ordered_u32(sc[e]) > thresh) gt_mask |= (1u << e);
+                }
+            }
+        }
+        if (__syncthreads_or(gt_mask != 0u) == 0) continue;
+        const std::uint32_t cnt = __popc(gt_mask);
+        const std::uint32_t loff = wave32_scan_excl_u32_dsa(cnt, lane);
+        const std::uint32_t wtot = __shfl(loff + cnt, 31, 32);
+        if (lane == 0u) s_wave_cnt[wid] = wtot;
+        __syncthreads();
+        if (tid == 0u) {
+            std::uint32_t acc = 0u;
+            for (std::uint32_t w = 0u; w < 8u; ++w) {
+                s_wave_off[w] = acc;
+                acc += s_wave_cnt[w];
+            }
+            s_write_gt = already + acc;
+        }
+        __syncthreads();
+        if (gt_mask != 0u) {
+            std::uint32_t dst = already + s_wave_off[wid] + loff;
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 4u; ++e) {
+                if ((gt_mask & (1u << e)) != 0u) {
+                    if (dst < topk) {
+                        out_idx[dst] = static_cast<std::int32_t>(
+                            dcp_global_pos_dev(j0 + e, dcp_rank, dcp_world, dcp_page_size));
+                        if (out_sc != nullptr) out_sc[dst] = sc[e];
+                    }
+                    ++dst;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const std::uint32_t base_written = s_write_gt < topk ? s_write_gt : topk;
+    const std::uint32_t need = topk - base_written;
+    if (need > 0u) {
+        for (std::uint32_t chunk = 0u; chunk < valid_len; chunk += 1024u) {
+            const std::uint32_t already = s_tie_written;
+            if (already >= need) break;
+            const std::uint32_t j0 = chunk + tid * 4u;
+            float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            std::uint32_t tie_mask = 0u;
+            if (aligned16 && j0 + 4u <= valid_len) {
+                const float4 f = *reinterpret_cast<const float4*>(row_scores + j0);
+                sc[0] = f.x; sc[1] = f.y; sc[2] = f.z; sc[3] = f.w;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    if (float_to_ordered_u32(sc[e]) == thresh) tie_mask |= (1u << e);
+                }
+            } else {
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    if (j0 + e < valid_len) {
+                        sc[e] = row_scores[j0 + e];
+                        if (float_to_ordered_u32(sc[e]) == thresh) tie_mask |= (1u << e);
+                    }
+                }
+            }
+            if (__syncthreads_or(tie_mask != 0u) == 0) continue;
+            const std::uint32_t cnt = __popc(tie_mask);
+            const std::uint32_t loff = wave32_scan_excl_u32_dsa(cnt, lane);
+            const std::uint32_t wtot = __shfl(loff + cnt, 31, 32);
+            if (lane == 0u) s_wave_cnt[wid] = wtot;
+            __syncthreads();
+            if (tid == 0u) {
+                std::uint32_t acc = 0u;
+                for (std::uint32_t w = 0u; w < 8u; ++w) {
+                    s_wave_off[w] = acc;
+                    acc += s_wave_cnt[w];
+                }
                 s_tie_written = already + acc;
             }
             __syncthreads();
-            if (is_tie) {
-                const std::uint32_t tie_rank = already + s_wave_off[wid] + lane_off;
-                if (tie_rank < need) {
-                    const std::uint32_t dst = base_written + tie_rank;
-                    out_idx[dst] = static_cast<std::int32_t>(
-                        dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size));
-                    if (out_sc != nullptr) out_sc[dst] = sc;
+            if (tie_mask != 0u) {
+                std::uint32_t tie_rank = already + s_wave_off[wid] + loff;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    if ((tie_mask & (1u << e)) != 0u) {
+                        if (tie_rank < need) {
+                            const std::uint32_t dst = base_written + tie_rank;
+                            out_idx[dst] = static_cast<std::int32_t>(
+                                dcp_global_pos_dev(j0 + e, dcp_rank, dcp_world, dcp_page_size));
+                            if (out_sc != nullptr) out_sc[dst] = sc[e];
+                        }
+                        ++tie_rank;
+                    }
                 }
             }
             __syncthreads();
@@ -1034,8 +2000,7 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_kernel(
     }
 
     if (tid == 0u) {
-        const std::uint32_t final_cnt = base_written + (s_tie_written < need ? s_tie_written : need);
-        topk_counts[row] = final_cnt;
+        topk_counts[row] = base_written + (s_tie_written < need ? s_tie_written : need);
     }
 }
 
@@ -1110,21 +2075,40 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_multi_hist_kernel(
     }
     __syncthreads();
 
-    const std::uint32_t chunk = (valid_len + num_ctas - 1u) / num_ctas;
+    const std::uint32_t raw_chunk = (valid_len + num_ctas - 1u) / num_ctas;
+    const std::uint32_t chunk = (raw_chunk + 3u) & ~3u;
     const std::uint32_t j_start = cta * chunk;
     const std::uint32_t j_end = (j_start < valid_len)
         ? ((j_start + chunk < valid_len) ? (j_start + chunk) : valid_len)
         : j_start;
-    for (std::uint32_t j = j_start + tid; j < j_end; j += 256u) {
-        const std::uint32_t key = float_to_ordered_u32(row_scores[j]);
-        atomicAdd(&s_hist[key >> 21u], 1u);
+    const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(row_scores) & 15u) == 0u);
+    if (aligned16 && j_start < j_end) {
+        const std::uint32_t span = j_end - j_start;
+        const std::uint32_t vlen = span >> 2u;
+        const float4* __restrict__ vscores = reinterpret_cast<const float4*>(row_scores + j_start);
+        for (std::uint32_t v = tid; v < vlen; v += 256u) {
+            const float4 f = vscores[v];
+            atomicAdd(&s_hist[float_to_ordered_u32(f.x) >> 21u], 1u);
+            atomicAdd(&s_hist[float_to_ordered_u32(f.y) >> 21u], 1u);
+            atomicAdd(&s_hist[float_to_ordered_u32(f.z) >> 21u], 1u);
+            atomicAdd(&s_hist[float_to_ordered_u32(f.w) >> 21u], 1u);
+        }
+        const std::uint32_t tail = j_start + (vlen << 2u);
+        if (tail + tid < j_end) {
+            atomicAdd(&s_hist[float_to_ordered_u32(row_scores[tail + tid]) >> 21u], 1u);
+        }
+    } else {
+        for (std::uint32_t j = j_start + tid; j < j_end; j += 256u) {
+            const std::uint32_t key = float_to_ordered_u32(row_scores[j]);
+            atomicAdd(&s_hist[key >> 21u], 1u);
+        }
     }
     __syncthreads();
 
     std::uint32_t* dst_hist =
         part_hist + static_cast<std::size_t>(row * num_ctas + cta) * 2048u;
-    for (std::uint32_t b = tid; b < 2048u; b += 256u) {
-        dst_hist[b] = s_hist[b];
+    for (std::uint32_t b = tid; b < 512u; b += 256u) {
+        reinterpret_cast<uint4*>(dst_hist)[b] = reinterpret_cast<const uint4*>(s_hist)[b];
     }
 }
 
@@ -1136,6 +2120,7 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_multi_select_b0_kernel(
     std::uint32_t cand_cap) {
     __shared__ std::uint32_t s_total[2048];
     __shared__ std::uint32_t s_block[256];
+    __shared__ std::uint32_t s_wave_sum[8];
     __shared__ std::uint32_t s_gt_cnt[32];
     __shared__ std::uint32_t s_eq_cnt[32];
     __shared__ std::uint32_t s_b0;
@@ -1148,61 +2133,37 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_multi_select_b0_kernel(
     std::uint32_t* st = state + static_cast<std::size_t>(row) * kDsaTopkMultiCtaStateWords;
     if (st[0] != 0u) return;
 
-    const std::uint32_t* row_hist = part_hist + static_cast<std::size_t>(row * num_ctas) * 2048u;
-    for (std::uint32_t b = tid; b < 2048u; b += 256u) {
-        std::uint32_t sum = 0u;
+    const uint4* row_hist_v = reinterpret_cast<const uint4*>(
+        part_hist + static_cast<std::size_t>(row * num_ctas) * 2048u);
+    for (std::uint32_t bv = tid; bv < 512u; bv += 256u) {
+        std::uint32_t s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
         for (std::uint32_t c = 0u; c < num_ctas; ++c) {
-            sum += row_hist[static_cast<std::size_t>(c) * 2048u + b];
+            const uint4 v = row_hist_v[static_cast<std::size_t>(c) * 512u + bv];
+            s0 += v.x;
+            s1 += v.y;
+            s2 += v.z;
+            s3 += v.w;
         }
-        s_total[b] = sum;
+        reinterpret_cast<uint4*>(s_total)[bv] = make_uint4(s0, s1, s2, s3);
     }
     __syncthreads();
 
-    const std::uint32_t gbase = tid * 8u;
-    std::uint32_t gsum = 0u;
-    #pragma unroll
-    for (std::uint32_t k = 0u; k < 8u; ++k) {
-        gsum += s_total[gbase + k];
-    }
-    s_block[tid] = gsum;
-    __syncthreads();
-
+    std::uint32_t b0_loc = 0u, gt0_loc = 0u, eq0_loc = 0u, rem_loc = 0u;
+    find_radix_bucket_desc_256(
+        s_total, 2048u, tid, wid, lane, s_block, s_wave_sum, topk,
+        b0_loc, gt0_loc, eq0_loc, rem_loc);
     if (tid == 0u) {
-        std::uint32_t rem = topk;
-        std::uint32_t gt0 = 0u;
-        std::uint32_t chosen_g = 0u;
-        for (int g = 255; g >= 0; --g) {
-            const std::uint32_t cnt = s_block[g];
-            if (rem <= cnt) {
-                chosen_g = static_cast<std::uint32_t>(g);
-                break;
-            }
-            rem -= cnt;
-            gt0 += cnt;
-        }
-        std::uint32_t b0 = chosen_g * 8u;
-        std::uint32_t eq0 = 0u;
-        for (int k = 7; k >= 0; --k) {
-            const std::uint32_t idx = chosen_g * 8u + static_cast<std::uint32_t>(k);
-            const std::uint32_t cnt = s_total[idx];
-            if (rem <= cnt) {
-                b0 = idx;
-                eq0 = cnt;
-                break;
-            }
-            rem -= cnt;
-            gt0 += cnt;
-        }
-        s_b0 = b0;
-        st[2] = b0;
-        st[3] = gt0;
-        st[4] = eq0;
-        st[5] = rem;
-        st[6] = (eq0 <= cand_cap) ? 1u : 0u;
+        s_b0 = b0_loc;
+        st[2] = b0_loc;
+        st[3] = gt0_loc;
+        st[4] = eq0_loc;
+        st[5] = rem_loc;
+        st[6] = (eq0_loc <= cand_cap) ? 1u : 0u;
     }
     __syncthreads();
 
     const std::uint32_t b0 = s_b0;
+    const std::uint32_t* row_hist = part_hist + static_cast<std::size_t>(row * num_ctas) * 2048u;
     for (std::uint32_t c = wid; c < num_ctas; c += 8u) {
         const std::uint32_t* ch = row_hist + static_cast<std::size_t>(c) * 2048u;
         std::uint32_t gt_c = 0u;
@@ -1285,78 +2246,108 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_multi_scatter_kernel(
     std::uint32_t* row_cidx = cand_idx + static_cast<std::size_t>(row) * cand_cap;
     std::uint32_t* row_ckey = cand_key + static_cast<std::size_t>(row) * cand_cap;
 
-    const std::uint32_t chunk = (valid_len + num_ctas - 1u) / num_ctas;
+    const std::uint32_t raw_chunk = (valid_len + num_ctas - 1u) / num_ctas;
+    const std::uint32_t chunk = (raw_chunk + 3u) & ~3u;
     const std::uint32_t j_start = cta * chunk;
     const std::uint32_t j_end = (j_start < valid_len)
         ? ((j_start + chunk < valid_len) ? (j_start + chunk) : valid_len)
         : j_start;
+    const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(row_scores) & 15u) == 0u);
 
-    for (std::uint32_t base = j_start; base < j_end; base += 256u) {
-        const std::uint32_t j = base + tid;
-        const bool in_range = (j < j_end);
-        const float sc = in_range ? row_scores[j] : 0.0f;
-        const std::uint32_t key = in_range ? float_to_ordered_u32(sc) : 0u;
-        const std::uint32_t b = key >> 21u;
-
-        if (need_gt) {
-            const bool is_gt = in_range && (b > b0);
-            if (__syncthreads_or(is_gt) != 0) {
-                const std::uint32_t cur = s_gt_cur;
-                const std::uint64_t mask = __ballot(is_gt);
-                const std::uint32_t lane_mask = static_cast<std::uint32_t>(mask & 0xffffffffull);
-                const std::uint32_t w_cnt = __popc(lane_mask);
-                const std::uint32_t lane_off = __popc(lane_mask & ((1u << lane) - 1u));
-                if (lane == 0u) s_wave_cnt[wid] = w_cnt;
-                __syncthreads();
-                if (tid == 0u) {
-                    std::uint32_t acc = 0u;
-                    for (std::uint32_t w = 0u; w < 8u; ++w) {
-                        s_wave_off[w] = acc;
-                        acc += s_wave_cnt[w];
-                    }
-                    s_gt_cur = cur + acc;
+    for (std::uint32_t base = j_start; base < j_end; base += 1024u) {
+        const std::uint32_t j0 = base + tid * 4u;
+        float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        std::uint32_t keys[4] = {0u, 0u, 0u, 0u};
+        std::uint32_t gt_mask = 0u;
+        std::uint32_t eq_mask = 0u;
+        if (aligned16 && j0 + 4u <= j_end) {
+            const float4 f = *reinterpret_cast<const float4*>(row_scores + j0);
+            sc[0] = f.x; sc[1] = f.y; sc[2] = f.z; sc[3] = f.w;
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 4u; ++e) {
+                const std::uint32_t k = float_to_ordered_u32(sc[e]);
+                keys[e] = k;
+                const std::uint32_t bk = k >> 21u;
+                if (need_gt && bk > b0) gt_mask |= (1u << e);
+                else if (need_eq && bk == b0) eq_mask |= (1u << e);
+            }
+        } else {
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 4u; ++e) {
+                if (j0 + e < j_end) {
+                    sc[e] = row_scores[j0 + e];
+                    const std::uint32_t k = float_to_ordered_u32(sc[e]);
+                    keys[e] = k;
+                    const std::uint32_t bk = k >> 21u;
+                    if (need_gt && bk > b0) gt_mask |= (1u << e);
+                    else if (need_eq && bk == b0) eq_mask |= (1u << e);
                 }
-                __syncthreads();
-                if (is_gt) {
-                    const std::uint32_t dst = cur + s_wave_off[wid] + lane_off;
-                    if (dst < topk) {
-                        out_idx[dst] = static_cast<std::int32_t>(
-                            dcp_global_pos_dev(j, dcp_rank, dcp_world, dcp_page_size));
-                        if (out_sc != nullptr) out_sc[dst] = sc;
-                    }
-                }
-                __syncthreads();
             }
         }
 
-        if (need_eq) {
-            const bool is_eq = in_range && (b == b0);
-            if (__syncthreads_or(is_eq) != 0) {
-                const std::uint32_t cur = s_eq_cur;
-                const std::uint64_t mask = __ballot(is_eq);
-                const std::uint32_t lane_mask = static_cast<std::uint32_t>(mask & 0xffffffffull);
-                const std::uint32_t w_cnt = __popc(lane_mask);
-                const std::uint32_t lane_off = __popc(lane_mask & ((1u << lane) - 1u));
-                if (lane == 0u) s_wave_cnt[wid] = w_cnt;
-                __syncthreads();
-                if (tid == 0u) {
-                    std::uint32_t acc = 0u;
-                    for (std::uint32_t w = 0u; w < 8u; ++w) {
-                        s_wave_off[w] = acc;
-                        acc += s_wave_cnt[w];
-                    }
-                    s_eq_cur = cur + acc;
+        if (need_gt && __syncthreads_or(gt_mask != 0u) != 0) {
+            const std::uint32_t cur = s_gt_cur;
+            const std::uint32_t cnt = __popc(gt_mask);
+            const std::uint32_t loff = wave32_scan_excl_u32_dsa(cnt, lane);
+            const std::uint32_t wtot = __shfl(loff + cnt, 31, 32);
+            if (lane == 0u) s_wave_cnt[wid] = wtot;
+            __syncthreads();
+            if (tid == 0u) {
+                std::uint32_t acc = 0u;
+                for (std::uint32_t w = 0u; w < 8u; ++w) {
+                    s_wave_off[w] = acc;
+                    acc += s_wave_cnt[w];
                 }
-                __syncthreads();
-                if (is_eq) {
-                    const std::uint32_t dst = cur + s_wave_off[wid] + lane_off;
-                    if (dst < cand_cap) {
-                        row_cidx[dst] = j;
-                        row_ckey[dst] = key;
-                    }
-                }
-                __syncthreads();
+                s_gt_cur = cur + acc;
             }
+            __syncthreads();
+            if (gt_mask != 0u) {
+                std::uint32_t dst = cur + s_wave_off[wid] + loff;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    if ((gt_mask & (1u << e)) != 0u) {
+                        if (dst < topk) {
+                            out_idx[dst] = static_cast<std::int32_t>(
+                                dcp_global_pos_dev(j0 + e, dcp_rank, dcp_world, dcp_page_size));
+                            if (out_sc != nullptr) out_sc[dst] = sc[e];
+                        }
+                        ++dst;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (need_eq && __syncthreads_or(eq_mask != 0u) != 0) {
+            const std::uint32_t cur = s_eq_cur;
+            const std::uint32_t cnt = __popc(eq_mask);
+            const std::uint32_t loff = wave32_scan_excl_u32_dsa(cnt, lane);
+            const std::uint32_t wtot = __shfl(loff + cnt, 31, 32);
+            if (lane == 0u) s_wave_cnt[wid] = wtot;
+            __syncthreads();
+            if (tid == 0u) {
+                std::uint32_t acc = 0u;
+                for (std::uint32_t w = 0u; w < 8u; ++w) {
+                    s_wave_off[w] = acc;
+                    acc += s_wave_cnt[w];
+                }
+                s_eq_cur = cur + acc;
+            }
+            __syncthreads();
+            if (eq_mask != 0u) {
+                std::uint32_t dst = cur + s_wave_off[wid] + loff;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    if ((eq_mask & (1u << e)) != 0u) {
+                        if (dst < cand_cap) {
+                            row_cidx[dst] = j0 + e;
+                            row_ckey[dst] = keys[e];
+                        }
+                        ++dst;
+                    }
+                }
+            }
+            __syncthreads();
         }
     }
 }
@@ -1460,38 +2451,13 @@ __global__ void __launch_bounds__(256) mistral5_dsa_topk_multi_finalize_kernel(
         }
         __syncthreads();
 
-        const std::uint32_t grp_size = nbuckets >> 8u;
-        std::uint32_t gsum = 0u;
-        const std::uint32_t gbase = tid * grp_size;
-        for (std::uint32_t k = 0u; k < grp_size; ++k) {
-            gsum += s_hist[gbase + k];
-        }
-        s_block[tid] = gsum;
-        __syncthreads();
-
+        std::uint32_t chosen_loc = 0u, gt_loc = 0u, eq_loc = 0u, rem_loc = 0u;
+        find_radix_bucket_desc_256(
+            s_hist, nbuckets, tid, wid, lane, s_block, s_wave_cnt, s_remaining,
+            chosen_loc, gt_loc, eq_loc, rem_loc);
         if (tid == 0u) {
-            std::uint32_t rem = s_remaining;
-            std::uint32_t chosen_g = 0u;
-            for (int g = 255; g >= 0; --g) {
-                const std::uint32_t cnt = s_block[g];
-                if (rem <= cnt) {
-                    chosen_g = static_cast<std::uint32_t>(g);
-                    break;
-                }
-                rem -= cnt;
-            }
-            std::uint32_t chosen = chosen_g * grp_size;
-            for (int k = static_cast<int>(grp_size) - 1; k >= 0; --k) {
-                const std::uint32_t idx = chosen_g * grp_size + static_cast<std::uint32_t>(k);
-                const std::uint32_t cnt = s_hist[idx];
-                if (rem <= cnt) {
-                    chosen = idx;
-                    break;
-                }
-                rem -= cnt;
-            }
-            s_prefix = cur_prefix | (chosen << shift);
-            s_remaining = rem;
+            s_prefix = cur_prefix | (chosen_loc << shift);
+            s_remaining = rem_loc;
         }
         __syncthreads();
     }
@@ -1642,7 +2608,7 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma64_kerne
     std::uint32_t slot_id) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     __shared__ std::uint16_t s_Q[16][264];
-    __shared__ std::uint16_t s_P[16][64];
+    __shared__ std::uint16_t s_P[16][72];
     __shared__ union {
         float s_S[16][66];
         std::uint16_t s_VT[256][40];
@@ -1723,9 +2689,9 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma64_kerne
                 short8_t bf = short8_t{0, 0, 0, 0, 0, 0, 0, 0};
                 if (valid_k) {
                     const uint2 kp = *reinterpret_cast<const uint2*>(kv_row + k_off);
-                    const float ks_cur = (ks < 8u) ? ks0 : ks1;
-                    const uint2 b01 = fp8_x4_to_bf16_u2_gfx12(kp.x, ks_cur);
-                    const uint2 b23 = fp8_x4_to_bf16_u2_gfx12(kp.y, ks_cur);
+                    const float sc = ks < 8u ? ks0 : ks1;
+                    const uint2 b01 = fp8_x4_to_bf16_u2_gfx12(kp.x, sc);
+                    const uint2 b23 = fp8_x4_to_bf16_u2_gfx12(kp.y, sc);
                     bf = __builtin_bit_cast(short8_t, make_uint4(b01.x, b01.y, b23.x, b23.y));
                 }
                 s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, s_acc);
@@ -1965,7 +2931,7 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma64_split
     }
 
     __shared__ std::uint16_t s_Q[16][264];
-    __shared__ std::uint16_t s_P[16][64];
+    __shared__ std::uint16_t s_P[16][72];
     __shared__ union {
         float s_S[16][66];
         std::uint16_t s_VT[256][40];
@@ -2036,9 +3002,9 @@ __global__ void __launch_bounds__(128) mistral5_sparse_mqa_attn_16q_wmma64_split
                 short8_t bf = short8_t{0, 0, 0, 0, 0, 0, 0, 0};
                 if (valid_k) {
                     const uint2 kp = *reinterpret_cast<const uint2*>(kv_row + k_off);
-                    const float ks_cur = (ks < 8u) ? ks0 : ks1;
-                    const uint2 b01 = fp8_x4_to_bf16_u2_gfx12(kp.x, ks_cur);
-                    const uint2 b23 = fp8_x4_to_bf16_u2_gfx12(kp.y, ks_cur);
+                    const float sc = ks < 8u ? ks0 : ks1;
+                    const uint2 b01 = fp8_x4_to_bf16_u2_gfx12(kp.x, sc);
+                    const uint2 b23 = fp8_x4_to_bf16_u2_gfx12(kp.y, sc);
                     bf = __builtin_bit_cast(short8_t, make_uint4(b01.x, b01.y, b23.x, b23.y));
                 }
                 s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, s_acc);
@@ -2707,6 +3673,7 @@ std::uint32_t select_mqa_splitk_count(std::uint32_t rows, std::uint32_t max_slot
     if (rows <= 4u) s = 32u;
     else if (rows <= 16u) s = 16u;
     else if (rows <= 32u) s = 8u;
+    else if (rows <= 64u) s = 4u;
     while (s > 1u && rows * s > max_slots) {
         s >>= 1u;
     }
@@ -2854,35 +3821,68 @@ hipError_t launch_dsa_scores(
     const std::uint32_t fixed_gx = raw_gx == 0u ? 1u : (raw_gx > 512u ? 512u : raw_gx);
     const std::uint32_t gx = use_desc ? fixed_gx : raw_gx;
 
-    if (fp8_indexer && n_heads == 4u && head_dim == 128u) {
-        if (!use_desc && rows >= 16u) {
-            if (q_fp8_scratch != nullptr && q_wscale_scratch != nullptr) {
+    if (n_heads == 4u && head_dim == 128u) {
+        const std::uint32_t raw_k64 = (local_total + 63u) / 64u;
+        const std::uint32_t k64_tiles = raw_k64 == 0u ? 1u : raw_k64;
+        if (fp8_indexer) {
+            if (!use_desc && rows >= 32u) {
+                if (q_fp8_scratch != nullptr && q_wscale_scratch != nullptr) {
+                    hipLaunchKernelGGL(
+                        mistral5_dsa_q_quant_fp8_kernel, dim3(rows), dim3(128u), 0u, stream,
+                        q, weights, q_fp8_scratch, q_wscale_scratch, rows, weights_scale);
+                    const hipError_t qerr = hipGetLastError();
+                    if (qerr != hipSuccess) return qerr;
+                    const std::uint32_t gy = (rows + 31u) / 32u;
+                    const std::uint32_t gx_cap = (512u + gy - 1u) / gy;
+                    const std::uint32_t gx_t = k64_tiles < gx_cap ? k64_tiles : gx_cap;
+                    const dim3 grid(gx_t == 0u ? 1u : gx_t, gy, 1u);
+                    hipLaunchKernelGGL(
+                        mistral5_dsa_score_fp8_wmma_tiled_kernel, grid, dim3(128u), 0u, stream,
+                        q_fp8_scratch, q_wscale_scratch, k_cache_fp8, k_cache_scales, scores,
+                        base_pos, rows, local_total, score_stride, dcp_rank, dcp_world, dcp_page_size,
+                        page_table, max_local_pages, slot_id);
+                    return hipGetLastError();
+                }
+                const dim3 grid((local_total + 15u) / 16u, (rows + 15u) / 16u, 1u);
                 hipLaunchKernelGGL(
-                    mistral5_dsa_q_quant_fp8_kernel, dim3(rows), dim3(128u), 0u, stream,
-                    q, weights, q_fp8_scratch, q_wscale_scratch, rows, weights_scale);
-                const hipError_t qerr = hipGetLastError();
-                if (qerr != hipSuccess) return qerr;
-                const dim3 grid((local_total + 63u) / 64u, (rows + 31u) / 32u, 1u);
-                hipLaunchKernelGGL(
-                    mistral5_dsa_score_fp8_wmma_tiled_kernel, grid, dim3(128u), 0u, stream,
-                    q_fp8_scratch, q_wscale_scratch, k_cache_fp8, k_cache_scales, scores,
-                    base_pos, rows, local_total, score_stride, dcp_rank, dcp_world, dcp_page_size,
-                    page_table, max_local_pages, slot_id);
+                    mistral5_dsa_score_fp8_wmma_kernel, grid, dim3(128u), 0u, stream,
+                    q, weights, k_cache_fp8, k_cache_scales, scores,
+                    base_pos, rows, local_total, score_stride, weights_scale,
+                    dcp_rank, dcp_world, dcp_page_size, page_table, max_local_pages, slot_id);
                 return hipGetLastError();
             }
-            const dim3 grid((local_total + 15u) / 16u, (rows + 15u) / 16u, 1u);
+            const std::uint32_t gy = (rows + 3u) / 4u;
+            const std::uint32_t gx_cap = use_desc ? (256u / gy > 0u ? 256u / gy : 1u) : (256u / gy > 0u ? 256u / gy : 1u);
+            const std::uint32_t gx_s = k64_tiles < gx_cap ? k64_tiles : gx_cap;
+            const dim3 grid(gx_s == 0u ? 1u : gx_s, gy, 1u);
             hipLaunchKernelGGL(
-                mistral5_dsa_score_fp8_wmma_kernel, grid, dim3(128u), 0u, stream,
+                mistral5_dsa_score_fp8_wmma_small_kernel, grid, dim3(128u), 0u, stream,
                 q, weights, k_cache_fp8, k_cache_scales, scores,
+                base_pos, rows, local_total, score_stride, weights_scale,
+                dcp_rank, dcp_world, dcp_page_size, step_desc, batch_desc, row_offset,
+                page_table, max_local_pages, slot_id);
+            return hipGetLastError();
+        }
+        if (!use_desc && rows >= 32u) {
+            const std::uint32_t gy = (rows + 31u) / 32u;
+            const std::uint32_t gx_cap = (512u + gy - 1u) / gy;
+            const std::uint32_t gx_t = k64_tiles < gx_cap ? k64_tiles : gx_cap;
+            const dim3 grid(gx_t == 0u ? 1u : gx_t, gy, 1u);
+            hipLaunchKernelGGL(
+                mistral5_dsa_score_bf16_wmma_tiled_kernel, grid, dim3(128u), 0u, stream,
+                q, weights, k_cache_bf16, scores,
                 base_pos, rows, local_total, score_stride, weights_scale,
                 dcp_rank, dcp_world, dcp_page_size, page_table, max_local_pages, slot_id);
             return hipGetLastError();
         }
-        const dim3 grid(gx, rows, 1u);
+        const std::uint32_t gy = (rows + 3u) / 4u;
+        const std::uint32_t gx_cap = 256u / gy > 0u ? 256u / gy : 1u;
+        const std::uint32_t gx_s = k64_tiles < gx_cap ? k64_tiles : gx_cap;
+        const dim3 grid(gx_s == 0u ? 1u : gx_s, gy, 1u);
         hipLaunchKernelGGL(
-            mistral5_dsa_score_fp8_vec4_kernel, grid, dim3(128u), 0u, stream,
-            q, weights, k_cache_fp8, k_cache_scales, scores,
-            base_pos, local_total, score_stride, weights_scale,
+            mistral5_dsa_score_bf16_wmma_small_kernel, grid, dim3(128u), 0u, stream,
+            q, weights, k_cache_bf16, scores,
+            base_pos, rows, local_total, score_stride, weights_scale,
             dcp_rank, dcp_world, dcp_page_size, step_desc, batch_desc, row_offset,
             page_table, max_local_pages, slot_id);
         return hipGetLastError();
@@ -2930,15 +3930,17 @@ hipError_t launch_dsa_topk(
         multi_cand_key != nullptr &&
         multi_cand_cap > 0u;
     const bool use_desc = (step_desc != nullptr || batch_desc != nullptr);
-    const bool eager_long = !use_desc &&
-        dcp_local_valid_len(base_pos + rows, dcp_rank, dcp_world, dcp_page_size) > topk;
+    const std::uint32_t eager_local_len = !use_desc
+        ? dcp_local_valid_len(base_pos + rows, dcp_rank, dcp_world, dcp_page_size)
+        : 0u;
+    const bool eager_long = !use_desc && eager_local_len > 8192u && eager_local_len > topk;
     const bool use_multi = has_multi_ws &&
         ((force_multicta_mode > 0) ||
          (force_multicta_mode < 0 && env_flag_default_on("SHELF_MISTRAL5_MULTICTA_TOPK") &&
           (use_desc || eager_long)));
 
     if (use_multi) {
-        const std::uint32_t num_ctas = (rows <= 4u) ? 32u : 16u;
+        const std::uint32_t num_ctas = (rows <= 4u) ? 16u : 8u;
         hipLaunchKernelGGL(
             mistral5_dsa_topk_multi_hist_kernel,
             dim3(num_ctas, rows, 1u), dim3(256u), 0u, stream,
