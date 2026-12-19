@@ -45,6 +45,14 @@ __device__ __forceinline__ uint2 fp8_x4_to_bf16_u2_gfx12(std::uint32_t w, float 
         __builtin_amdgcn_perm(r3, r2, 0x07060302u));
 }
 
+__device__ __forceinline__ uint2 fp8_x4_to_bf16_exact_u2_gfx12(std::uint32_t w) {
+    const float2_t lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, false);
+    const float2_t hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, true);
+    return make_uint2(
+        __builtin_amdgcn_perm(__float_as_uint(lo[1]), __float_as_uint(lo[0]), 0x07060302u),
+        __builtin_amdgcn_perm(__float_as_uint(hi[1]), __float_as_uint(hi[0]), 0x07060302u));
+}
+
 __device__ __forceinline__ std::uint32_t f32x4_to_fp8_packed_gfx12(
     float x0, float x1, float x2, float x3) {
     const float c0 = isnan(x0) ? x0 : __builtin_amdgcn_fmed3f(x0, 448.0f, -448.0f);
@@ -555,7 +563,7 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_small_kernel(
     std::uint32_t slot_id) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     __shared__ union alignas(16) {
-        std::uint8_t q[16][128];
+        std::uint16_t q[16][128];
         std::uint8_t k[64][128];
     } s_tile;
     __shared__ float s_Q_wscale[16];
@@ -603,31 +611,24 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_small_kernel(
         if (qr < r_cnt && eff_slot[qr] != 0xffffffffu) {
             const std::uint32_t r = r_base + qr;
             const bf16_t* qh = q + (static_cast<std::size_t>(r) * 4u + wave) * 128u;
-            const uint2 packed_bf16 = *reinterpret_cast<const uint2*>(qh + d0);
-            const float x0 = bf16_to_f32_dsa(bf16_t{static_cast<std::uint16_t>(packed_bf16.x & 0xffffu)});
-            const float x1 = bf16_to_f32_dsa(bf16_t{static_cast<std::uint16_t>(packed_bf16.x >> 16u)});
-            const float x2 = bf16_to_f32_dsa(bf16_t{static_cast<std::uint16_t>(packed_bf16.y & 0xffffu)});
-            const float x3 = bf16_to_f32_dsa(bf16_t{static_cast<std::uint16_t>(packed_bf16.y >> 16u)});
-            const float amax = wave32_max_dsa(fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
-            const float qsc = pow2_ceil_scale(amax);
-            const float inv = qsc > 0.0f ? (1.0f / qsc) : 0.0f;
-            *reinterpret_cast<std::uint32_t*>(&s_tile.q[q_row_id][d0]) =
-                f32x4_to_fp8_packed_gfx12(x0 * inv, x1 * inv, x2 * inv, x3 * inv);
+            *reinterpret_cast<uint2*>(&s_tile.q[q_row_id][d0]) =
+                *reinterpret_cast<const uint2*>(qh + d0);
             if (lane == 0u) {
                 s_Q_wscale[q_row_id] =
-                    bf16_to_f32_dsa(weights[static_cast<std::size_t>(r) * 4u + wave]) * weights_scale * qsc;
+                    bf16_to_f32_dsa(weights[static_cast<std::size_t>(r) * 4u + wave]) * weights_scale;
             }
         } else {
-            *reinterpret_cast<std::uint32_t*>(&s_tile.q[q_row_id][d0]) = 0u;
+            *reinterpret_cast<uint2*>(&s_tile.q[q_row_id][d0]) = make_uint2(0u, 0u);
             if (lane == 0u) s_Q_wscale[q_row_id] = 0.0f;
         }
     }
     __syncthreads();
 
-    int32x2_t fa[8];
+    short8_t fa[8];
     #pragma unroll
     for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
-        fa[ks] = *reinterpret_cast<const int32x2_t*>(&s_tile.q[lane_lo][ks * 16u + k_half * 8u]);
+        fa[ks] = __builtin_bit_cast(
+            short8_t, *reinterpret_cast<const uint4*>(&s_tile.q[lane_lo][ks * 16u + k_half * 8u]));
     }
     const std::uint32_t ra = k_half * 2u;
     const std::uint32_t rb = ra + 1u;
@@ -704,9 +705,13 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_small_kernel(
             #pragma unroll
             for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
                 const std::uint32_t c16 = ks ^ row_k_xor;
-                const int32x2_t fb = *reinterpret_cast<const int32x2_t*>(
+                const uint2 kp = *reinterpret_cast<const uint2*>(
                     &s_tile.k[row_k][c16 * 16u + kh_swiz * 8u]);
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa[ks], fb, acc);
+                const uint2 b01 = fp8_x4_to_bf16_exact_u2_gfx12(kp.x);
+                const uint2 b23 = fp8_x4_to_bf16_exact_u2_gfx12(kp.y);
+                const short8_t fb = __builtin_bit_cast(
+                    short8_t, make_uint4(b01.x, b01.y, b23.x, b23.y));
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa[ks], fb, acc);
             }
 
             const std::uint32_t lslot = ls_base + row_k;
@@ -718,7 +723,7 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_small_kernel(
                     const float r1 = acc[1] > 0.0f ? acc[1] : 0.0f;
                     const float r2 = acc[2] > 0.0f ? acc[2] : 0.0f;
                     const float r3 = acc[3] > 0.0f ? acc[3] : 0.0f;
-                    const float s = fmaf(r0, wa0, fmaf(r1, wa1, fmaf(r2, wa2, r3 * wa3)));
+                    const float s = fmaf(wa3, r3, fmaf(wa2, r2, fmaf(wa1, r1, wa0 * r0)));
                     out_a[lslot] = (gpos > qp_a) ? -3.402823466e+38f : (s * ksc);
                 }
                 if (do_b && lslot < len_b) {
@@ -726,7 +731,7 @@ __global__ void __launch_bounds__(128) mistral5_dsa_score_fp8_wmma_small_kernel(
                     const float r5 = acc[5] > 0.0f ? acc[5] : 0.0f;
                     const float r6 = acc[6] > 0.0f ? acc[6] : 0.0f;
                     const float r7 = acc[7] > 0.0f ? acc[7] : 0.0f;
-                    const float s = fmaf(r4, wb0, fmaf(r5, wb1, fmaf(r6, wb2, r7 * wb3)));
+                    const float s = fmaf(wb3, r7, fmaf(wb2, r6, fmaf(wb1, r5, wb0 * r4)));
                     out_b[lslot] = (gpos > qp_b) ? -3.402823466e+38f : (s * ksc);
                 }
             }
@@ -3862,7 +3867,7 @@ hipError_t launch_dsa_scores(
         const std::uint32_t raw_k64 = (local_total + 63u) / 64u;
         const std::uint32_t k64_tiles = raw_k64 == 0u ? 1u : raw_k64;
         if (fp8_indexer) {
-            if (!use_desc && rows >= 32u) {
+            if (!use_desc && rows >= 16u) {
                 if (q_fp8_scratch != nullptr && q_wscale_scratch != nullptr) {
                     hipLaunchKernelGGL(
                         mistral5_dsa_q_quant_fp8_kernel, dim3(rows), dim3(128u), 0u, stream,
