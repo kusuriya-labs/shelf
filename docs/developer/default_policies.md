@@ -132,7 +132,7 @@ KV キャッシュ、MTP、最大系列長、並列構成の解決は **C++ `she
 | マルチ GPU 並列構成 | `shelf-compute` が自動解決（`shelf-server` は `--resolve-parallel` へ問い合わせ） | 並列フラグがすべて未指定の場合のみ [モデル別の自動選択表](../user/multi-gpu.md#複数-gpu-での自動選択) を適用。サーバーは解決済みの非既定値を子に渡し、再選択を防ぐ。TP、PP、DP のいずれかを明示すると既存の明示指定経路を使う | `src/shelf/models/model_descriptor.cpp`・`src/apps/compute/compute_cli.cpp`・`src/apps/compute/hy4_compute.cpp`・`src/apps/server/shelf_server.py` |
 
 
-HTTP リクエストのサンプリング設定は `shelf-server` が補う。`presence_penalty` の省略時と `null` 時は Qwen4 で `1.5`、その他のモデルで `0.0` を使う。明示した `0.0` は常に優先する。思考終了後の自動切り替えは [サンプリング仕様](sampling.md#presence_penalty) に従う。`shelf-compute` 単体と `shelf-bench` の既定は `0.0` のままとする。
+HTTP リクエストのサンプリング設定は `shelf-server` が補う。`presence_penalty` の省略時と `null` 時は Qwen4・Qwen3.8-Flash-Next で `1.5`、その他のモデルで `0.0` を使う。明示した `0.0` は常に優先する。思考終了後の自動切り替えは [サンプリング仕様](sampling.md#presence_penalty) に従う。`shelf-compute` 単体と `shelf-bench` の既定は `0.0` のままとする。
 
 統一既定解決器（C++ Single Source of Truth）の基準は 2026-12-18（旧最小起動基準 `453f2ea4`・複数 GPU 自動選択基準 `4191e695` を統合）。モデルの重み構成や並列ローダーの対応範囲が変わった場合は自動選択の条件を見直す。MTP の判定は C++ のモデルプローブ（`src/shelf/models/model_descriptor.cpp`）が索引に記載されたシャード、または単一の `model.safetensors` のヘッダーを参照し、量子化マニフェストがある場合は論理名と物理テンソルを照合する。
 

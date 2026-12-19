@@ -165,7 +165,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--inference-budget-tokens INFERENCE_BUDGET_TOKENS` | max generated tokens per request (default 32768) |
 | `--large-context-tokens LARGE_CONTEXT_TOKENS` | prompt tokens above which the larger inference budget applies (default 262144) |
 | `--large-context-inference-budget-tokens LARGE_CONTEXT_INFERENCE_BUDGET_TOKENS` | max generated tokens for a request whose prompt is longer than --large-context-tokens (default 65536) |
-| `--default-presence-penalty DEFAULT_PRESENCE_PENALTY` | default presence_penalty when omitted by client in [-2, 2] (default: 1.5 on Qwen4, 0.0 on other models) |
+| `--default-presence-penalty DEFAULT_PRESENCE_PENALTY` | default presence_penalty when omitted by client in [-2, 2] (default: 1.5 on Qwen4 / Qwen3.8-Flash-Next, 0.0 on other models) |
 | `--reasoning-budget-tokens REASONING_BUDGET_TOKENS` | default max thinking tokens per request; 0 disables forced thinking stop (default 0; values 1..4095 are deprecated) |
 | `--answer-reserve-tokens ANSWER_RESERVE_TOKENS` | default answer token reserve kept when a thinking budget is active (default 2048) |
 | `--reasoning-close-mode {soft,hard}` | how to close thinking at reasoning_budget_tokens: soft or hard (default soft) |
@@ -270,7 +270,7 @@ request 1 個あたりの生成予算（推論予算）は `--inference-budget-t
   判定基準は当該 request の prompt token 数であり、会話の履歴や server 全体の占有ではない。
   この段階が発火するには `--max-seq-len` が `--large-context-tokens` より大きいことが
   必要である（`--max-seq-len 262144` では prompt が閾値を超えられない）。
-- 既定では暗黙の思考強制終了を行わない（`--reasoning-budget-tokens 0`）。モデルは `max_tokens` / `--inference-budget-tokens` の範囲内で自然に `</think>` を閉じる。過思考ループの抑止には `presence_penalty`（Qwen4-35B-A3B は思考中の既定値が `1.5`、回答時は `0.0`。Qwen3.8-Flash-Next の既定値は `0.0`）を推奨する。
+- 既定では暗黙の思考強制終了を行わない（`--reasoning-budget-tokens 0`）。モデルは `max_tokens` / `--inference-budget-tokens` の範囲内で自然に `</think>` を閉じる。過思考ループの抑止には `presence_penalty`（Qwen4-35B-A3B・Qwen3.8-Flash-Next は思考中の既定値が `1.5`、回答時は `0.0`）を推奨する。
 - 明示的に思考上限を設ける場合は、CLI の `--reasoning-budget-tokens N`（またはリクエスト単位の `reasoning_budget_tokens`）と独立した回答予約枠 `--answer-reserve-tokens M`（既定 `2048`、またはリクエスト単位の `answer_reserve_tokens`）を指定する。
 - 回答枠を予約した場合、思考・終了列・回答の合計が生成上限に収まるよう思考予算を切り詰める。まとめフレーズが入らない場合は単一の終了トークンを使う。予約枠の指定を省略した場合、既定値を生成上限の半分までに制限する。思考と終了に各 1 トークンを残せないほど予約枠が大きい場合は、予約枠も縮小する。
 - 思考予算に到達した際の終了方式は `--reasoning-close-mode soft|hard`（またはリクエスト単位の `reasoning_close_mode`、既定 `"soft"`）で選ぶ。`"soft"` ではエンジン内で短いまとめフレーズ＋`</think>` を追加プロンプト再 prefill なしで KV 状態へ逐次注入し、唐突な単一 `</think>` 切断（`"hard"`）による回答精度低下を防ぐ。
@@ -519,7 +519,7 @@ curl http://127.0.0.1:8000/v1/meta
 | `max_seq_len` / `max_seq_len_mode` | 解決済みのコンテキスト上限（`--max-seq-len`）と解決モード（`"auto"` または `"explicit"`） |
 | `max_concurrent_requests` | `--max-concurrent-requests`。最大 in-flight 数 |
 | `inference_budget` | 推論予算。`tokens`（`--inference-budget-tokens`）、`large_context_tokens`、`large_context_inference_budget_tokens`、`reasoning_budget_tokens` / `answer_reserve_tokens` / `thinking_budget_tokens` / `reasoning_close_mode` |
-| `sampling` | サーバー既定の `default_presence_penalty`（Qwen4 は `1.5`、その他は `0.0`）および思考終了後の `default_post_thinking_presence_penalty` |
+| `sampling` | サーバー既定の `default_presence_penalty`（Qwen4・Qwen3.8-Flash-Next は `1.5`、その他は `0.0`）および思考終了後の `default_post_thinking_presence_penalty` |
 | `arena_gib` | `--arena-gib`（`"auto"` または数値 GiB） |
 | `device` / `tensor_parallel` / `pipeline_parallel` | `--device` / `--tensor-parallel` / `--pipeline-parallel` |
 | `kv_cache_dtype` / `kv_cache_dtype_mode` | 解決済みの KV cache dtype と解決モード（`"auto"` または `"explicit"`） |
@@ -590,7 +590,7 @@ n=1 / frequency_penalty=0
 
 `stop` は非空文字列または 1〜4 個の非空文字列の配列を受理する。最初に一致した文字列より前の `content` を返し、生成を cancel して `finish_reason="stop"` とする。stream では一致しうる末尾を保留する。`reasoning_content` と、tools を指定した場合の tool call の markup・引数には適用せず、tool call の前後をまたぐ一致も扱わない。stop の一致時の `completion_tokens` は一致までにサーバが受信した生成 token 数であり、非表示の stop や reasoning を含む。cancel 前に compute が先行生成した token は含まれない場合がある。prefix cache の hit 数は cancel 時には返らない。
 
-Chat では `user`、`metadata`、`service_tier`、`parallel_tool_calls=true` を受理するが、使用しない。`store` は `false` のみ受理し、`true` は拒否する。`frequency_penalty` は未指定または 0 のみ受理する。`presence_penalty` は `[-2.0, 2.0]` の有限数値を受理し、当該リクエストの生成済みトークン（プロンプトは対象外）のロジットから `presence_penalty` を減算する（Hy4-flash では非 0 を HTTP 400 で拒否する）。省略または `null` 時の既定は **Qwen4 系統で `1.5`、その他のモデルで `0.0`**（`--default-presence-penalty` でサーバー全体を上書き可能）であり、リクエストで `presence_penalty: 0.0` を明示指定した場合は常に `0.0` となる。
+Chat では `user`、`metadata`、`service_tier`、`parallel_tool_calls=true` を受理するが、使用しない。`store` は `false` のみ受理し、`true` は拒否する。`frequency_penalty` は未指定または 0 のみ受理する。`presence_penalty` は `[-2.0, 2.0]` の有限数値を受理し、当該リクエストの生成済みトークン（プロンプトは対象外）のロジットから `presence_penalty` を減算する（Hy4-flash では非 0 を HTTP 400 で拒否する）。省略または `null` 時の既定は **Qwen4・Qwen3.8-Flash-Next 系統で `1.5`、その他のモデルで `0.0`**（`--default-presence-penalty` でサーバー全体を上書き可能）であり、リクエストで `presence_penalty: 0.0` を明示指定した場合は常に `0.0` となる。
 
 `top_k` / `min_p` / `post_thinking` は Shelf extension である。指定がない値の既定は
 `temperature=0`（greedy）/ `top_p=1.0` / `min_p=0.0` / `top_k=0` である。`temperature=0` でも、最大値のトークンを選ぶ前に `presence_penalty` を適用する。`presence_penalty` のサーバー既定が非 0（Qwen4 既定 `1.5` 等）かつ thinking 有効時にクライアントが `presence_penalty` および `post_thinking.presence_penalty` を明示指定していない場合、サーバーは回答フェーズの精度劣化（数式記号・変数・コード識別子の再利用阻害）を防ぐため自動的に `post_thinking.presence_penalty=0.0` を適用する。クライアントが `presence_penalty` または `post_thinking.presence_penalty` を明示指定した場合は通常の継承・上書き規則に従う。`seed` を省略または `null` にした場合はリクエストごとにランダムな 63-bit 正整数（`1`〜`2^63 - 1`）を自動発行する（`seed=0` を含む有効整数を明示指定した場合はその値をそのまま使用する）。

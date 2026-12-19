@@ -236,15 +236,16 @@ class ServerPresencePenaltyTest(unittest.TestCase):
             {"model_type": "qwen4_moe_vision"},
             {"text_config": {"model_type": "qwen4_moe_text"}},
             {"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]},
+            {"model_type": "qwen4_exp", "architectures": ["Qwen4ExpForConditionalGeneration"],
+             "text_config": {"model_type": "qwen4_exp_text"}},
+            {"model_type": "qwen4_exp_text"},
+            {"text_config": {"model_type": "qwen4_exp_text"}},
         ):
             self.assertEqual(resolve_default_presence_penalty(cfg, None), 1.5)
             self.assertEqual(resolve_default_presence_penalty(cfg, 0.0), 0.0)
             self.assertEqual(resolve_default_presence_penalty(cfg, 0.5), 0.5)
         for cfg in (
             {"model_type": "qwen3_5"},
-            {"model_type": "qwen4_exp", "architectures": ["Qwen4ExpForConditionalGeneration"],
-             "text_config": {"model_type": "qwen4_exp_text"}},
-            {"model_type": "qwen4_exp_text"},
             {"model_type": "plamo3"},
             {"model_type": "hy_v4_flash"},
             {},

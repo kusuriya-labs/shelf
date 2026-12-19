@@ -12,6 +12,8 @@ namespace shelf::execution {
 
 Status apply_sampling_presence(const HostExecutionContext& ctx, const HostResolvedValue& in,
                                uint32_t vocab, hipStream_t stream);
+Status apply_sampling_ja_langmix_guard(const HostExecutionContext& ctx, const HostResolvedValue& in,
+                                       uint32_t vocab, hipStream_t stream);
 
 SamplingChoice sampling_choice(const HostExecutionContext& ctx, uint32_t vocab);
 

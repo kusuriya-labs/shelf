@@ -64,6 +64,47 @@ Status apply_sampling_presence(const HostExecutionContext& ctx, const HostResolv
     return Status::make_ok();
 }
 
+Status apply_sampling_ja_langmix_guard(const HostExecutionContext& ctx, const HostResolvedValue& in,
+                                       uint32_t vocab, hipStream_t stream) {
+    if (!::shelf::runtime::ja_langmix_guard_enabled()) return Status::make_ok();
+    if (vocab == 0u)
+        return Status::invalid_argument("ja langmix guard vocab is zero", __FILE__, __LINE__);
+
+    const uint8_t* d_classes = ::shelf::runtime::ja_langmix_device_classes();
+    const uint32_t guard_vocab = ::shelf::runtime::ja_langmix_device_vocab_size();
+    const bool table_ready = d_classes != nullptr && guard_vocab >= vocab;
+    const auto plan = ::shelf::runtime::plan_ja_langmix_guard(true, table_ready);
+    if (plan.warn_skipped) {
+        static std::atomic<bool> warned_table_mismatch{false};
+        if (!warned_table_mismatch.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[ja_langmix_guard] WARNING: skipped because device class table is unavailable or smaller than vocab (ptr=%p, guard_vocab=%u, vocab=%u)\n",
+                         static_cast<const void*>(d_classes), guard_vocab, vocab);
+        }
+    }
+    if (!plan.launch) return Status::make_ok();
+
+    const auto& gcfg = ::shelf::runtime::ja_langmix_guard_config();
+    ::shelf::kernel::JaLangMixGuardKernelArgs gargs;
+    gargs.logits = static_cast<float*>(in.ptr);
+    gargs.sampling = ctx.output_sampling_params;
+    gargs.token_classes = d_classes;
+    gargs.outputs = ctx.actual_outputs;
+    gargs.vocab_size = vocab;
+    gargs.logits_row_stride = in.row_stride;
+    gargs.tau_hanzi = gcfg.tau_hanzi;
+    gargs.delta_hanzi = gcfg.delta_hanzi;
+    gargs.tau_other = gcfg.tau_other;
+    gargs.delta_other = gcfg.delta_other;
+    const hipError_t gerr =
+        ::shelf::kernel::launch_apply_ja_langmix_guard_f32(gargs, stream);
+    if (gerr != hipSuccess)
+        return Status::hip_error("ja langmix guard launch",
+                                 hipGetErrorString(gerr), __FILE__, __LINE__);
+    record_physical_launch(1);
+    return Status::make_ok();
+}
+
 namespace {
 
 using ::shelf::runtime::ValueDType;
@@ -121,14 +162,6 @@ Result<OptimizedLaunchResult> resolve_sampling(
             return Status::unsupported("token bitmask requires optimized sampling", __FILE__, __LINE__);
         if (::shelf::runtime::logit_bias_applies_to_vocab(vocab))
             return Status::unsupported("logit bias file requires optimized sampling", __FILE__, __LINE__);
-        if (::shelf::runtime::ja_langmix_guard_enabled()) {
-            static std::atomic<bool> warned_correctness{false};
-            if (!warned_correctness.exchange(true, std::memory_order_relaxed)) {
-                std::fprintf(stderr,
-                             "[ja_langmix_guard] WARNING: skipped on correctness sampling fallback (outputs=%u, vocab=%u)\n",
-                             outputs, vocab);
-            }
-        }
         return kNone;
     }
     if (choice.implementation == SamplingImplementation::StochasticRadixTopK) {
@@ -179,35 +212,8 @@ Result<OptimizedLaunchResult> resolve_sampling(
     }
 
     if (::shelf::runtime::ja_langmix_guard_enabled()) {
-        const uint8_t* d_classes = ::shelf::runtime::ja_langmix_device_classes();
-        const uint32_t guard_vocab = ::shelf::runtime::ja_langmix_device_vocab_size();
-        if (d_classes == nullptr || guard_vocab < vocab) {
-            static std::atomic<bool> warned_table_mismatch{false};
-            if (!warned_table_mismatch.exchange(true, std::memory_order_relaxed)) {
-                std::fprintf(stderr,
-                             "[ja_langmix_guard] WARNING: skipped because device class table is unavailable or smaller than vocab (ptr=%p, guard_vocab=%u, vocab=%u)\n",
-                             static_cast<const void*>(d_classes), guard_vocab, vocab);
-            }
-        } else {
-            const auto& gcfg = ::shelf::runtime::ja_langmix_guard_config();
-            ::shelf::kernel::JaLangMixGuardKernelArgs gargs;
-            gargs.logits = static_cast<float*>(in.ptr);
-            gargs.sampling = ctx.output_sampling_params;
-            gargs.token_classes = d_classes;
-            gargs.outputs = outputs;
-            gargs.vocab_size = vocab;
-            gargs.logits_row_stride = in.row_stride;
-            gargs.tau_hanzi = gcfg.tau_hanzi;
-            gargs.delta_hanzi = gcfg.delta_hanzi;
-            gargs.tau_other = gcfg.tau_other;
-            gargs.delta_other = gcfg.delta_other;
-            const hipError_t gerr =
-                ::shelf::kernel::launch_apply_ja_langmix_guard_f32(gargs, stream);
-            if (gerr != hipSuccess)
-                return Status::hip_error("ja langmix guard launch",
-                                         hipGetErrorString(gerr), __FILE__, __LINE__);
-            record_physical_launch(1);
-        }
+        auto st = apply_sampling_ja_langmix_guard(ctx, in, vocab, stream);
+        if (!st.ok()) return st;
     }
 
     if (choice.implementation == SamplingImplementation::StochasticRadixTopK) {

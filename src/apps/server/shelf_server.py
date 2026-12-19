@@ -102,7 +102,10 @@ def _resolve_compute_binary(explicit: str | None) -> str:
     return "shelf-compute"
 
 
-_QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision")
+_QWEN4_MODEL_TYPES = (
+    "qwen4", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision",
+    "qwen4_exp", "qwen4_exp_text",
+)
 
 DEFAULT_AUTO_MAX_SEQ_LEN_CAP = 131072
 
@@ -1217,7 +1220,7 @@ def parse_args(argv=None):
                              "longer than --large-context-tokens (default 65536)")
     parser.add_argument("--default-presence-penalty", type=float, default=None,
                         help="default presence_penalty when omitted by client in [-2, 2] "
-                             f"(default: {QWEN4_DEFAULT_PRESENCE_PENALTY:g} on Qwen4, 0.0 on other models)")
+                             f"(default: {QWEN4_DEFAULT_PRESENCE_PENALTY:g} on Qwen4 / Qwen3.8-Flash-Next, 0.0 on other models)")
     parser.add_argument("--reasoning-budget-tokens", type=int, default=0,
                         help="default max thinking tokens per request; 0 disables forced thinking stop "
                              "(default 0; values 1..4095 are deprecated)")

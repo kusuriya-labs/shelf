@@ -809,6 +809,12 @@ ScopedJaLangMixTables::ScopedJaLangMixTables(JaLangMixHandle tables) noexcept
     : previous_(std::exchange(active_tables, std::move(tables))) {}
 ScopedJaLangMixTables::~ScopedJaLangMixTables() { active_tables = std::move(previous_); }
 
+JaLangMixGuardPlan plan_ja_langmix_guard(bool enabled, bool table_ready) noexcept {
+    if (!enabled) return {};
+    if (!table_ready) return {false, true};
+    return {true, false};
+}
+
 bool ja_langmix_guard_enabled() noexcept { return bool(active_tables); }
 
 const JaLangMixConfig& ja_langmix_guard_config() {

@@ -389,6 +389,18 @@ void test_optional_vocab_parity() {
     check(mismatches == 0u, "vocab parity with legacy bin after expected reclassifications");
 }
 
+void test_guard_dispatch_plan() {
+    const auto disabled = shelf::runtime::plan_ja_langmix_guard(false, false);
+    check(!disabled.launch && !disabled.warn_skipped, "disabled guard stays untouched");
+
+    const auto missing = shelf::runtime::plan_ja_langmix_guard(true, false);
+    check(!missing.launch && missing.warn_skipped, "missing table warns instead of silent skip");
+
+    const auto ready = shelf::runtime::plan_ja_langmix_guard(true, true);
+    check(ready.launch && !ready.warn_skipped,
+          "correctness fallback applies guard when device table is ready");
+}
+
 void test_logit_bias_file_parser() {
     namespace fs = std::filesystem;
     shelf_test::ScopedTempDir temp_dir("shelf_test_logit_bias_");
@@ -517,6 +529,7 @@ int main() {
     std::printf("ja_langmix_vocab unit tests\n");
     test_token_classification();
     test_tokenizer_load_and_fsm();
+    test_guard_dispatch_plan();
     test_logit_bias_file_parser();
     test_optional_vocab_parity();
     std::printf("%s: %d failures\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);

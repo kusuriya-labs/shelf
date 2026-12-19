@@ -185,10 +185,13 @@ class ServerMtpDefaultTest(unittest.TestCase):
     def test_serve_reads_resolved_capabilities_from_pong(self):
         self._check_serve_capabilities(mistral5=False)
 
+    def test_qwen4_exp_serve_presence_default(self):
+        self._check_serve_capabilities(mistral5=False, model_type="qwen4_exp")
+
     def test_mistral5_serve_reads_kv_formats_from_pong(self):
         self._check_serve_capabilities(mistral5=True)
 
-    def _check_serve_capabilities(self, *, mistral5):
+    def _check_serve_capabilities(self, *, mistral5, model_type="qwen4_moe"):
         from serverlib.compute_client import ComputeCapabilities
 
         captured = {}
@@ -270,9 +273,9 @@ class ServerMtpDefaultTest(unittest.TestCase):
             q4 = self._write_cfg(
                 root, "qwen4",
                 {
-                    "model_type": "qwen4_moe",
+                    "model_type": model_type,
                     "text_config": {
-                        "model_type": "qwen4_moe_text",
+                        "model_type": "qwen4_exp_text" if model_type == "qwen4_exp" else "qwen4_moe_text",
                         "head_dim": 256,
                         "ple_layer_ids": [1],
                         "hc_count": 2,
@@ -332,7 +335,12 @@ class ServerMtpDefaultTest(unittest.TestCase):
                 {"method": "mtp", "drafts": 2, "ngram": True, "c1_auto_drafts": 4, "c1_dyn_k": True},
             )
             self.assertEqual(meta["speculative_mode"], "auto")
+            self.assertEqual(meta["sampling"], {
+                "default_presence_penalty": 1.5,
+                "default_post_thinking_presence_penalty": 0.0,
+            })
             self.assertIn("KV dtype:           rotg4:k4v4 (auto)", log.getvalue())
+            self.assertIn("Presence penalty:   1.5 (default; post_thinking 0.0)", log.getvalue())
             self.assertIn("Speculative:        MTP (2 drafts, c1=4(dyn-k), ngram=on, auto)", log.getvalue())
 
 

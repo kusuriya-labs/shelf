@@ -98,6 +98,12 @@ LangMixTokenClass classify_ja_langmix_token_bytes(std::string_view raw_bytes) no
 Status load_ja_langmix_vocab_from_model_dir(const std::string& model_dir,
                                             JaLangMixConfig& out);
 
+struct JaLangMixGuardPlan {
+    bool launch = false;
+    bool warn_skipped = false;
+};
+
+JaLangMixGuardPlan plan_ja_langmix_guard(bool enabled, bool table_ready) noexcept;
 bool ja_langmix_guard_enabled() noexcept;
 const JaLangMixConfig& ja_langmix_guard_config();
 Status init_ja_langmix_guard(const std::string& model_dir, int device_id = 0);

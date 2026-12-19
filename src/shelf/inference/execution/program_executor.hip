@@ -13,6 +13,7 @@
 #include <shelf/kernels/optimized/attention/qsa_sparse.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/runtime/logit_bias.h>
+#include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -675,11 +676,21 @@ static Result<DispatchStepResult> launch_single_dispatch(
             return DispatchStepResult{false, optimized.value().dispatch_count, SemPath::Optimized, 0};
         }
     }
-    if (binding.kernel_id == ::shelf::runtime::KernelId::SAMPLING && ctx.presence_rows != nullptr) {
+    if (binding.kernel_id == ::shelf::runtime::KernelId::SAMPLING &&
+        (ctx.presence_rows != nullptr || ::shelf::runtime::ja_langmix_guard_enabled())) {
         auto input = resolve_host_value(program, ::shelf::runtime::ValueId{binding.input_slots[0]}, ctx);
         if (!input.ok()) return input.status();
-        auto st = apply_sampling_presence(ctx, input.value(), binding.rotary_dim, stream);
-        if (!st.ok()) return st;
+        if (ctx.presence_rows != nullptr) {
+            auto st = apply_sampling_presence(ctx, input.value(), binding.rotary_dim, stream);
+            if (!st.ok()) return st;
+        }
+        if (::shelf::runtime::ja_langmix_guard_enabled()) {
+            const uint32_t vocab =
+                (binding.rotary_dim != 0u && binding.rotary_dim <= input.value().feature_count)
+                    ? binding.rotary_dim : input.value().feature_count;
+            auto st = apply_sampling_ja_langmix_guard(ctx, input.value(), vocab, stream);
+            if (!st.ok()) return st;
+        }
     }
     const FallbackDomain domain = fallback_domain(program, binding, ctx);
     if (domain.grouped) {
