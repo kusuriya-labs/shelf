@@ -60,6 +60,15 @@ bool load_sidecar_weights(const std::string& path, inkling2::Inkling2McuSidecarW
     return in.gcount() == static_cast<std::streamsize>(sizeof(out));
 }
 
+bool load_sidecar_v5_weights(const std::string& path, inkling2::Inkling2McuSidecarV5Weights& out) {
+    out = inkling2::Inkling2McuSidecarV5Weights{};
+    if (path.empty()) return true;
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    in.read(reinterpret_cast<char*>(&out), static_cast<std::streamsize>(sizeof(out)));
+    return in.gcount() == static_cast<std::streamsize>(sizeof(out));
+}
+
 inkling2::Inkling2McuMetaPolicy parse_policy(const nlohmann::json& j) {
     inkling2::Inkling2McuMetaPolicy pol{};
     if (!j.is_object()) return pol;
@@ -98,6 +107,7 @@ inkling2::Inkling2McuMetaPolicy parse_policy(const nlohmann::json& j) {
     u32("branch_max_ban", pol.branch_max_ban);
     f32("branch_temp_boost", pol.branch_temp_boost);
     u32("anchor_step", pol.anchor_step);
+    u32("branch_boost_steps", pol.branch_boost_steps);
     return pol;
 }
 
@@ -187,6 +197,10 @@ inkling2::Inkling2McuSidecarPolicy parse_sidecar_policy(const nlohmann::json& j)
     f32("th_rewind", sp.th_rewind);
     f32("th_abstain", sp.th_abstain);
     f32("hard_t_cap_ratio", sp.hard_t_cap_ratio);
+    u32("prm_min_t", sp.prm_min_t);
+    u32("prm_max_t", sp.prm_max_t);
+    u32("enable_prm_branch", sp.enable_prm_branch);
+    f32("th_prm_branch", sp.th_prm_branch);
     return sp;
 }
 
@@ -201,6 +215,8 @@ nlohmann::json sidecar_state_to_json(const inkling2::Inkling2McuSidecarState& ss
     j["last_p_stop"] = ss.last_p_stop;
     j["last_p_rewind"] = ss.last_p_rewind;
     j["last_p_abstain"] = ss.last_p_abstain;
+    j["last_p_prm"] = ss.last_p_prm;
+    j["prm_branch_count"] = ss.prm_branch_count;
     j["cos_ema"] = ss.cos_ema;
     j["delta_ema"] = ss.delta_ema;
     j["h_ema"] = ss.h_ema;
@@ -401,6 +417,7 @@ int run_inkling2_meta_batch(int argc, char** argv) {
         const bool think_stop_to_answer = job.value("think_stop_to_answer", false);
         const std::string v40_out_path = job.value("v40_out_path", std::string(""));
         const std::string sidecar_weights_path = job.value("sidecar_weights_path", std::string(""));
+        const std::string sidecar_v5_weights_path = job.value("sidecar_v5_weights_path", std::string(""));
         const std::string sidecar_trace_meta_path = job.value("sidecar_trace_meta_path", std::string(""));
         const std::string sidecar_trace_du_path = job.value("sidecar_trace_du_path", std::string(""));
         const bool include_ring = job.value("include_ring", false);
@@ -437,6 +454,16 @@ int run_inkling2_meta_batch(int argc, char** argv) {
             exit_code = 1;
             break;
         }
+        std::unique_ptr<inkling2::Inkling2McuSidecarV5Weights> scv5w;
+        const bool has_scv5w = !sidecar_v5_weights_path.empty();
+        if (has_scv5w) {
+            scv5w = std::make_unique<inkling2::Inkling2McuSidecarV5Weights>();
+            if (!load_sidecar_v5_weights(sidecar_v5_weights_path, *scv5w)) {
+                std::fprintf(stderr, "inkling2 --meta-batch: failed to load sidecar v5 weights for %s\n", job_id.c_str());
+                exit_code = 1;
+                break;
+            }
+        }
 
         exec.reset();
         Status st = exec.configure_meta_guard(pol, ep_ids);
@@ -458,7 +485,11 @@ int run_inkling2_meta_batch(int argc, char** argv) {
             st = exec.configure_latent_loop(lpol, latent_w);
         }
         if (st.ok()) {
-            st = exec.configure_sidecar(scpol, has_scw ? &scw : nullptr);
+            if (scpol.enabled == 3u) {
+                st = exec.configure_sidecar_v5(scpol, has_scv5w ? scv5w.get() : nullptr);
+            } else {
+                st = exec.configure_sidecar(scpol, has_scw ? &scw : nullptr);
+            }
         }
         if (!st.ok()) {
             std::fprintf(stderr, "inkling2 --meta-batch: config failed on %s: %s\n",
@@ -661,7 +692,7 @@ int run_inkling2_meta_batch(int argc, char** argv) {
             uint32_t think_stop_step = 0u;
             const auto st_after_first = exec.meta_snapshot();
             const bool want_bridge =
-                (scpol.enabled == 2u)
+                (scpol.enabled >= 2u)
                     ? (st_after_first.decision == inkling2::kInkling2McuMetaDecisionStopToAnswer)
                     : (st_after_first.decision != inkling2::kInkling2McuMetaDecisionContinue);
             if (think_stop_to_answer && want_bridge && toks.size() + 4u < max_tokens) {

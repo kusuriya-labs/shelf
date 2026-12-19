@@ -368,6 +368,49 @@ def build_all(seed: int = 20261219) -> None:
             if register("math_lighteval", it):
                 taken += 1
 
+    per_subj_easy_tr = 12
+    per_subj_easy_va = 2
+    mle_tr_idx = 0
+    mle_va_idx = 0
+    for subj in math_subjects:
+        pq_tr = hf_hub_download("DigitalLearningGmbH/MATH-lighteval", f"{subj}/train-00000-of-00001.parquet", repo_type="dataset")
+        rows = pq.read_table(pq_tr).to_pylist()
+        easy_pool = [r for r in rows if str(r.get("level", "")) in ("Level 1", "Level 2")]
+        rng.shuffle(easy_pool)
+        taken_va = 0
+        taken_tr = 0
+        for r in easy_pool:
+            if taken_va >= per_subj_easy_va and taken_tr >= per_subj_easy_tr:
+                break
+            prob = str(r.get("problem", "")).strip()
+            ans = extract_last_boxed(str(r.get("solution", "")))
+            if not prob or not ans:
+                continue
+            sp = "val" if taken_va < per_subj_easy_va else "train"
+            if sp == "val":
+                mle_va_idx += 1
+                qid = f"math_le_easy_val_{mle_va_idx:04d}"
+            else:
+                mle_tr_idx += 1
+                qid = f"math_le_easy_tr_{mle_tr_idx:04d}"
+            it = make_item(
+                qid=qid,
+                source="DigitalLearningGmbH/MATH-lighteval",
+                domain="math",
+                category=str(r.get("type", subj)),
+                difficulty="easy_level1_2",
+                eval_type="math_exact",
+                prompt=format_math_prompt(prob),
+                ground_truth=ans,
+                split=sp,
+                raw_question=prob,
+            )
+            if register("math_lighteval_easy", it):
+                if sp == "val":
+                    taken_va += 1
+                else:
+                    taken_tr += 1
+
     gsm_tr_p = hf_hub_download("openai/gsm8k", "main/train-00000-of-00001.parquet", repo_type="dataset")
     gsm_te_p = hf_hub_download("openai/gsm8k", "main/test-00000-of-00001.parquet", repo_type="dataset")
     gsm_te_rows = pq.read_table(gsm_te_p).to_pylist()
@@ -423,6 +466,56 @@ def build_all(seed: int = 20261219) -> None:
         )
         if register("gsm8k", it):
             gsm_tr_n += 1
+
+    gsm_te_easy = gsm_te_rows[-400:]
+    rng.shuffle(gsm_te_easy)
+    gsm_eva_n = 0
+    for r in gsm_te_easy:
+        if gsm_eva_n >= 18:
+            break
+        q = str(r["question"]).strip()
+        a = str(r["answer"]).split("####")[-1].strip()
+        if not q or not a:
+            continue
+        it = make_item(
+            qid=f"gsm8k_easy_val_{gsm_eva_n+1:04d}",
+            source="openai/gsm8k",
+            domain="math",
+            category="word_problem",
+            difficulty="easy_gsm8k",
+            eval_type="math_exact",
+            prompt=format_math_prompt(q),
+            ground_truth=a,
+            split="val",
+            raw_question=q,
+        )
+        if register("gsm8k_easy", it):
+            gsm_eva_n += 1
+
+    gsm_tr_easy = gsm_tr_rows[-1200:]
+    rng.shuffle(gsm_tr_easy)
+    gsm_etr_n = 0
+    for r in gsm_tr_easy:
+        if gsm_etr_n >= 84:
+            break
+        q = str(r["question"]).strip()
+        a = str(r["answer"]).split("####")[-1].strip()
+        if not q or not a:
+            continue
+        it = make_item(
+            qid=f"gsm8k_easy_tr_{gsm_etr_n+1:04d}",
+            source="openai/gsm8k",
+            domain="math",
+            category="word_problem",
+            difficulty="easy_gsm8k",
+            eval_type="math_exact",
+            prompt=format_math_prompt(q),
+            ground_truth=a,
+            split="train",
+            raw_question=q,
+        )
+        if register("gsm8k_easy", it):
+            gsm_etr_n += 1
 
     lcb_files = ["test.jsonl", "test2.jsonl", "test3.jsonl", "test4.jsonl", "test5.jsonl", "test6.jsonl"]
     lcb_pools: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -718,6 +811,39 @@ def build_all(seed: int = 20261219) -> None:
                 raw_question=q,
             )
             if register("arc_challenge", it):
+                taken += 1
+
+    arce_tr_p = hf_hub_download("allenai/ai2_arc", "ARC-Easy/train-00000-of-00001.parquet", repo_type="dataset")
+    arce_te_p = hf_hub_download("allenai/ai2_arc", "ARC-Easy/test-00000-of-00001.parquet", repo_type="dataset")
+    for sp, path, target_n in (("val", arce_te_p, 18), ("train", arce_tr_p, 82)):
+        rows = pq.read_table(path).to_pylist()
+        rng.shuffle(rows)
+        taken = 0
+        for r in rows:
+            if taken >= target_n:
+                break
+            q = str(r.get("question", "")).strip()
+            ch = r.get("choices", {})
+            texts = [str(x) for x in ch.get("text", [])]
+            raw_labs = [str(x).strip().upper() for x in ch.get("label", [])]
+            ans_k = str(r.get("answerKey", "")).strip().upper()
+            if not q or len(texts) < 2 or ans_k not in raw_labs:
+                continue
+            ans_idx = raw_labs.index(ans_k)
+            labs = list(letters[: len(texts)])
+            it = make_item(
+                qid=f"arc_e_{sp}_{taken+1:04d}",
+                source="allenai/ai2_arc",
+                domain="reasoning",
+                category="science_arc_easy",
+                difficulty="easy",
+                eval_type="mcq_exact",
+                prompt=format_mcq_prompt(q, labs, texts),
+                ground_truth=labs[ans_idx],
+                split=sp,
+                raw_question=q,
+            )
+            if register("arc_easy", it):
                 taken += 1
 
     assert len(train_hashes & val_hashes) == 0, "train/val overlap detected"

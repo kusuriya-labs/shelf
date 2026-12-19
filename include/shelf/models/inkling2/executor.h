@@ -94,6 +94,8 @@ public:
                                  std::span<const float> probe_weights);
     Status configure_sidecar(const Inkling2McuSidecarPolicy& policy,
                              const Inkling2McuSidecarWeights* weights);
+    Status configure_sidecar_v5(const Inkling2McuSidecarPolicy& policy,
+                                const Inkling2McuSidecarV5Weights* weights);
     Status capture_rewind_snapshot(std::uint32_t slot);
     Status restore_rewind_snapshot(std::uint32_t slot);
     Status reset_meta_guard();

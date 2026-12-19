@@ -33,6 +33,11 @@ inline constexpr uint32_t kMcuSidecarOutDim = 4u;
 inline constexpr uint32_t kMcuSidecarHidden = 2304u;
 inline constexpr uint32_t kMcuSidecarTraceCap = 128u;
 inline constexpr uint32_t kMcuSidecarTraceMetaCols = 17u;
+inline constexpr uint32_t kMcuSidecarV5BottleDim = 64u;
+inline constexpr uint32_t kMcuSidecarV5InDim = 80u;
+inline constexpr uint32_t kMcuSidecarV5HidDim = 64u;
+inline constexpr uint32_t kMcuSidecarV5ConvK = 5u;
+inline constexpr uint32_t kMcuSidecarV5OutDim = 5u;
 
 struct alignas(32) McuMetaStateFrame {
     uint32_t step;
@@ -74,7 +79,8 @@ struct alignas(64) McuMetaGuardPolicy {
     uint32_t branch_max_ban;
     float branch_temp_boost;
     uint32_t anchor_step;
-    uint32_t pad[4];
+    uint32_t branch_boost_steps;
+    uint32_t pad[3];
 };
 
 struct alignas(64) McuMetaGuardState {
@@ -175,6 +181,11 @@ struct alignas(64) McuSidecarPolicy {
     float th_rewind;
     float th_abstain;
     float hard_t_cap_ratio;
+    uint32_t prm_min_t;
+    uint32_t prm_max_t;
+    uint32_t enable_prm_branch;
+    float th_prm_branch;
+    uint32_t pad[12];
 };
 
 struct alignas(64) McuSidecarState {
@@ -203,7 +214,11 @@ struct alignas(64) McuSidecarState {
     float last_p_stop;
     float last_p_rewind;
     float last_p_abstain;
-    float pad[7];
+    float last_p_prm;
+    uint32_t v5_hist_pos;
+    uint32_t v5_hist_len;
+    uint32_t prm_branch_count;
+    float pad[3];
 };
 
 struct alignas(64) McuSidecarWeights {
@@ -215,6 +230,26 @@ struct alignas(64) McuSidecarWeights {
     float w2[kMcuSidecarOutDim * kMcuSidecarHidDim];
     float b2[kMcuSidecarOutDim];
     uint32_t pad[12];
+};
+
+struct alignas(64) McuSidecarV5Weights {
+    float in_mean[kMcuSidecarMetaDim];
+    float in_inv_std[kMcuSidecarMetaDim];
+    float w_du[kMcuSidecarV5BottleDim * kMcuSidecarHidden];
+    float b_du[kMcuSidecarV5BottleDim];
+    float ln_du_g[kMcuSidecarV5BottleDim];
+    float ln_du_b[kMcuSidecarV5BottleDim];
+    float w_in[kMcuSidecarV5HidDim * kMcuSidecarV5InDim];
+    float b_in[kMcuSidecarV5HidDim];
+    float ln_in_g[kMcuSidecarV5HidDim];
+    float ln_in_b[kMcuSidecarV5HidDim];
+    float w_conv[kMcuSidecarV5ConvK * kMcuSidecarV5HidDim * kMcuSidecarV5HidDim];
+    float b_conv[kMcuSidecarV5HidDim];
+    float ln_conv_g[kMcuSidecarV5HidDim];
+    float ln_conv_b[kMcuSidecarV5HidDim];
+    float w_out[kMcuSidecarV5OutDim * kMcuSidecarV5HidDim];
+    float b_out[kMcuSidecarV5OutDim];
+    uint32_t pad[11];
 };
 
 struct alignas(64) McuMetaGuardArgs {
@@ -272,6 +307,12 @@ struct alignas(64) McuMetaGuardArgs {
     float* sidecar_u_sum;
     float* sidecar_trace_meta;
     float* sidecar_trace_du;
+    const McuSidecarV5Weights* sidecar_v5_weights;
+    float* sidecar_v5_hist;
+    McuSidecarState* snap_sidecar_state;
+    float* snap_sidecar_u_sum;
+    float* snap_sidecar_v5_hist;
+    uint32_t* branch_boost_rem_ptr;
     uint32_t hidden_dim;
     uint32_t num_blocks;
     uint32_t obs_mode;

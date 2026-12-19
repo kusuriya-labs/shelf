@@ -75,6 +75,7 @@ using Inkling2McuLatentState = ::shelf::runtime::gpu_mcu::McuLatentLoopState;
 using Inkling2McuSidecarPolicy = ::shelf::runtime::gpu_mcu::McuSidecarPolicy;
 using Inkling2McuSidecarState = ::shelf::runtime::gpu_mcu::McuSidecarState;
 using Inkling2McuSidecarWeights = ::shelf::runtime::gpu_mcu::McuSidecarWeights;
+using Inkling2McuSidecarV5Weights = ::shelf::runtime::gpu_mcu::McuSidecarV5Weights;
 
 inline constexpr const char* kGpuMcuInkling2Exl3BackboneSymbol =
     "shelf_gpu_mcu_inkling2_exl3_decode_backbone";
@@ -266,6 +267,7 @@ struct Inkling2McuLoopStepArgs {
     const uint32_t* branch_ban_tokens;
     uint32_t* branch_ban_count;
     float* branch_temp_boost;
+    uint32_t* branch_boost_rem;
     uint32_t* last_input_token;
     uint32_t* last_pos;
     uint32_t num_blocks;

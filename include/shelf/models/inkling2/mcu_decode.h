@@ -111,6 +111,10 @@ public:
         const Inkling2McuSidecarPolicy& policy,
         const Inkling2McuSidecarWeights* weights,
         hipStream_t stream);
+    Status configure_sidecar_v5(
+        const Inkling2McuSidecarPolicy& policy,
+        const Inkling2McuSidecarV5Weights* weights,
+        hipStream_t stream);
     Status capture_conv_snapshot(uint32_t slot, uint32_t pos, hipStream_t stream);
     Status restore_conv_snapshot(uint32_t slot, uint32_t pos, hipStream_t stream);
     Status reset_meta_guard(hipStream_t stream);

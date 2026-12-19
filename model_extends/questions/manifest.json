@@ -1,34 +1,34 @@
 {
   "seed": 20261219,
-  "total": 2831,
-  "train_count": 2413,
-  "val_count": 418,
+  "total": 3131,
+  "train_count": 2663,
+  "val_count": 468,
   "train_val_hash_overlap": 0,
   "train_by_domain": {
-    "code": 662,
-    "math": 661,
-    "reasoning": 556,
-    "factual": 534
+    "math": 829,
+    "reasoning": 638,
+    "factual": 534,
+    "code": 662
   },
   "val_by_domain": {
-    "reasoning": 100,
-    "math": 106,
+    "reasoning": 118,
+    "math": 138,
     "code": 111,
     "factual": 101
   },
   "train_by_eval_type": {
-    "lcb_functional": 193,
-    "unit_test": 312,
-    "math_exact": 655,
-    "mcq_exact": 706,
+    "math_exact": 823,
+    "mcq_exact": 788,
     "exact_match": 362,
+    "unit_test": 312,
     "lcb_stdin": 157,
-    "refusal_or_correction": 21,
-    "llm_judge": 7
+    "lcb_functional": 193,
+    "llm_judge": 7,
+    "refusal_or_correction": 21
   },
   "val_by_eval_type": {
-    "mcq_exact": 120,
-    "math_exact": 100,
+    "mcq_exact": 138,
+    "math_exact": 132,
     "unit_test": 61,
     "lcb_stdin": 25,
     "lcb_functional": 25,
@@ -41,8 +41,15 @@
       "total": 180,
       "train": 150,
       "val": 30,
-      "dedup_skipped": 1,
+      "dedup_skipped": 0,
       "file": "by_source/arc_challenge.jsonl"
+    },
+    "arc_easy": {
+      "total": 100,
+      "train": 82,
+      "val": 18,
+      "dedup_skipped": 0,
+      "file": "by_source/arc_easy.jsonl"
     },
     "gsm8k": {
       "total": 150,
@@ -50,6 +57,13 @@
       "val": 50,
       "dedup_skipped": 0,
       "file": "by_source/gsm8k.jsonl"
+    },
+    "gsm8k_easy": {
+      "total": 102,
+      "train": 84,
+      "val": 18,
+      "dedup_skipped": 0,
+      "file": "by_source/gsm8k_easy.jsonl"
     },
     "humanevalplus": {
       "total": 164,
@@ -79,11 +93,18 @@
       "dedup_skipped": 0,
       "file": "by_source/math_lighteval.jsonl"
     },
+    "math_lighteval_easy": {
+      "total": 98,
+      "train": 84,
+      "val": 14,
+      "dedup_skipped": 0,
+      "file": "by_source/math_lighteval_easy.jsonl"
+    },
     "mbppplus": {
       "total": 186,
       "train": 170,
       "val": 16,
-      "dedup_skipped": 0,
+      "dedup_skipped": 1,
       "file": "by_source/mbppplus.jsonl"
     },
     "mmlu_pro": {
