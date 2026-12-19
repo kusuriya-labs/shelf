@@ -12,6 +12,10 @@ from .openai_protocol import (
     OpenAIProtocolError,
     parse_chat_request,
 )
+from .vision_encoder import (
+    ALLOWED_IMAGE_MEDIA_TYPES,
+    decode_base64_image_bytes,
+)
 
 _ALLOWED_TOP_LEVEL = frozenset({
     "model",
@@ -85,12 +89,47 @@ def _reject(param: str, message: str | None = None) -> None:
 
 
 def parse_anthropic_image_block(block: dict[str, Any], param: str) -> dict[str, Any]:
-    raise OpenAIProtocolError(
-        "image content blocks are not supported yet (vision backend is not enabled)",
-        param=param,
-        code="unsupported_parameter",
-        status=400,
-    )
+    """Anthropic の base64 image ブロックを OpenAI の image_url パートへ変換する。
+
+    SSRF 防止のため ``source.type == "base64"`` のみを許可する。
+    """
+    source = block.get("source")
+    if not isinstance(source, dict):
+        raise OpenAIProtocolError(
+            f"{param}.source must be an object",
+            param=f"{param}.source",
+            status=400,
+        )
+    stype = source.get("type")
+    if stype != "base64":
+        raise OpenAIProtocolError(
+            f"only base64 image sources are supported (got {stype!r}); external URLs are not permitted",
+            param=f"{param}.source.type",
+            code="unsupported_parameter",
+            status=400,
+        )
+    media_type = source.get("media_type")
+    if not isinstance(media_type, str) or media_type.lower() not in ALLOWED_IMAGE_MEDIA_TYPES:
+        raise OpenAIProtocolError(
+            f"unsupported image media_type: {media_type!r}",
+            param=f"{param}.source.media_type",
+            status=400,
+        )
+    data = source.get("data")
+    try:
+        decode_base64_image_bytes(data)
+    except ValueError as exc:
+        raise OpenAIProtocolError(
+            str(exc),
+            param=f"{param}.source.data",
+            status=400,
+        ) from exc
+    return {
+        "type": "image_url",
+        "image_url": {
+            "url": f"data:{media_type.lower()};base64,{data}",
+        },
+    }
 
 
 def _parse_system(value: Any) -> str | None:
@@ -140,7 +179,7 @@ def _parse_tool_result_content(value: Any, param: str) -> str:
                 raise OpenAIProtocolError(f"{p}.text must be a string", param=f"{p}.text")
             parts.append(text)
         elif btype == "image":
-            parse_anthropic_image_block(block, p)
+            _reject(p, "image blocks in tool_result are not supported")
         else:
             _reject(f"{p}.type", f"unsupported tool_result content block type: {btype!r}")
     return "\n".join(parts)
@@ -232,7 +271,10 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                         },
                     })
                 elif btype == "image":
-                    parse_anthropic_image_block(block, bp)
+                    raise OpenAIProtocolError(
+                        "image blocks are only allowed in user messages",
+                        param=bp,
+                    )
                 elif btype == "tool_result":
                     raise OpenAIProtocolError(
                         "tool_result blocks are only allowed in user messages",
@@ -248,15 +290,25 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                 out["tool_calls"] = tool_calls
             messages.append(out)
         else:
-            pending_text: list[str] = []
+            pending_parts: list[dict[str, Any]] = []
             emitted_any = False
 
-            def _flush_user_text() -> None:
+            def _flush_user_parts() -> None:
                 nonlocal emitted_any
-                if pending_text:
-                    messages.append({"role": "user", "content": "".join(pending_text)})
-                    pending_text.clear()
-                    emitted_any = True
+                if not pending_parts:
+                    return
+                if all(part.get("type") == "text" for part in pending_parts):
+                    messages.append({
+                        "role": "user",
+                        "content": "".join(part["text"] for part in pending_parts),
+                    })
+                else:
+                    messages.append({
+                        "role": "user",
+                        "content": list(pending_parts),
+                    })
+                pending_parts.clear()
+                emitted_any = True
 
             for bi, block in enumerate(content):
                 bp = f"{p}.content[{bi}]"
@@ -269,9 +321,9 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                         raise OpenAIProtocolError(f"{bp}.text must be a string", param=f"{bp}.text")
                     if pending_tools:
                         raise OpenAIProtocolError("tool_result must precede text", param=bp)
-                    pending_text.append(text)
+                    pending_parts.append({"type": "text", "text": text})
                 elif btype == "tool_result":
-                    _flush_user_text()
+                    _flush_user_parts()
                     tid = block.get("tool_use_id")
                     if not isinstance(tid, str) or not tid:
                         raise OpenAIProtocolError(
@@ -297,7 +349,9 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
                     })
                     emitted_any = True
                 elif btype == "image":
-                    parse_anthropic_image_block(block, bp)
+                    if pending_tools:
+                        raise OpenAIProtocolError("tool_result must precede image", param=bp)
+                    pending_parts.append(parse_anthropic_image_block(block, bp))
                 elif btype in ("thinking", "tool_use"):
                     raise OpenAIProtocolError(
                         f"{btype} blocks are only allowed in assistant messages",
@@ -308,7 +362,7 @@ def _parse_messages(raw_messages: Any, system_text: str | None) -> list[dict[str
 
             if pending_tools:
                 raise OpenAIProtocolError("missing tool_result after tool_use", param=p)
-            _flush_user_text()
+            _flush_user_parts()
             if not emitted_any:
                 messages.append({"role": "user", "content": ""})
 
