@@ -528,6 +528,8 @@ def convert(args):
         cmd.append('--low-disk')
     if args.no_checkpoint:
         cmd.append('--no-checkpoint')
+    if getattr(args, 'resume', False):
+        cmd.append('--resume')
     if cholesky_precision != 'fp64':
         cmd.extend(['--cholesky-precision', cholesky_precision])
     if not svh_refit:
@@ -773,6 +775,7 @@ def main():
     c.add_argument('--adapter-revision')
     c.add_argument('--checkpoint-dtype', choices=['fp32', 'bf16', 'fp16'])
     c.add_argument('--no-checkpoint', action='store_true')
+    c.add_argument('--resume', action='store_true')
     c.add_argument('--shard-size', type=int)
     d = sub.add_parser('distill', help='Qwen3.5 系の量子化済みモデルのスケールと Norm を KL 蒸留')
     for name in ('model', 'bundle', 'output'):
