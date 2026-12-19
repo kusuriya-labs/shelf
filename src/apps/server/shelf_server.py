@@ -442,8 +442,6 @@ def build_compute_argv(opts) -> list[str]:
         argv.append("--no-mtp")
     if getattr(opts, "mtp_drafts", None) is not None:
         argv += ["--mtp-drafts", str(opts.mtp_drafts)]
-    if getattr(opts, "mtp_dir", None):
-        argv += ["--mtp-dir", opts.mtp_dir]
     if getattr(opts, "spec_verify_budget", 0):
         argv += ["--spec-verify-budget", str(opts.spec_verify_budget)]
     if getattr(opts, "spec_budget_policy", "auto") != "auto":
@@ -1322,8 +1320,6 @@ def parse_args(argv=None):
                              "（既定 auto: shelf-compute が内蔵 MTP 重みと競合設定を判定）")
     parser.add_argument("--no-mtp", action="store_const", const=False, dest="mtp",
                         help="MTP 投機デコードを明示的に無効にする（AR 単独実行・開発比較用）")
-    parser.add_argument("--mtp-dir", default=None,
-                        help="load the qwen35moe MTP tensors from this checkpoint (implies --mtp on one device)")
     parser.add_argument("--mtp-drafts", type=int, default=None,
                         help="MTP の draft tokens per round（0 で MTP 無効、1 以上で MTP 強制有効、未指定時は shelf-compute のモデル既定）")
     parser.add_argument("--spec-verify-budget", type=int, default=0,
@@ -1403,8 +1399,6 @@ def parse_args(argv=None):
         parser.error("Hy4-flash の MLA KV は RotG4 に対応していません")
     if is_hy4_hint and (opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None):
         parser.error("Hy4-flash は --kv-tier-* に対応していません")
-    if is_hy4_hint and opts.mtp_dir is not None:
-        parser.error("Hy4-flash は --mtp-dir に対応していません")
     if is_hy4_hint and not 1 <= opts.prefill_chunk <= 4096:
         parser.error("Hy4 の --prefill-chunk は 1〜4096 で指定してください")
 
@@ -1536,14 +1530,6 @@ def parse_args(argv=None):
             parser.error("--no-mtp and --mtp-drafts > 0 are mutually exclusive")
         if opts.mtp is None:
             opts.mtp = True
-    if opts.mtp_dir is not None and not opts.mtp_dir.strip():
-        parser.error("--mtp-dir must be a non-empty path")
-    if opts.mtp_dir is not None:
-        if (opts.mtp is False or opts.data_parallel != 1 or opts.tensor_parallel != 1 or
-                opts.pipeline_parallel != 1):
-            parser.error("--mtp-dir requires --mtp on one device")
-        if opts.mtp is None:
-            opts.mtp = True
     if not 1 <= opts.dflash2_drafts <= 15:
         parser.error("--dflash2-drafts must be between 1 and 15")
     if opts.dflash2_tree_budget not in (0, "auto") and not (
@@ -1622,12 +1608,6 @@ def _validate_model_dirs(opts) -> None:
             raise SystemExit(f"dflash2 model directory not found: {dflash2_dir}")
         opts.dflash2_model_dir = str(dflash2_dir)
 
-    if opts.mtp_dir:
-        mtp_dir = Path(opts.mtp_dir).resolve()
-        if not mtp_dir.is_dir():
-            raise SystemExit(f"mtp directory not found: {mtp_dir}")
-        opts.mtp_dir = str(mtp_dir)
-
     if opts.kv_tier_dir:
         kv_tier_path = Path(opts.kv_tier_dir).resolve()
         if kv_tier_path.exists() and not kv_tier_path.is_dir():
@@ -1702,8 +1682,6 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
             if c1_dyn and c1_auto:
                 meta["c1_auto_drafts"] = int(c1_auto)
                 meta["c1_dyn_k"] = True
-            if getattr(opts, "mtp_dir", None):
-                meta["mtp_dir"] = Path(opts.mtp_dir).name
             return meta
         if cap_mode == "ngram":
             drafts = getattr(capabilities, "spec_drafts", None)
@@ -1725,8 +1703,6 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
             "drafts": int(opts.mtp_drafts) if opts.mtp_drafts is not None else 0,
             "ngram": ngram_on,
         }
-        if getattr(opts, "mtp_dir", None):
-            meta["mtp_dir"] = Path(opts.mtp_dir).name
         return meta
     if getattr(opts, "ngram", False) and not getattr(opts, "no_ngram", False):
         return {"method": "ngram", "drafts": opts.ngram_drafts}
@@ -1747,7 +1723,7 @@ async def _serve(opts) -> int:
         kv_ok = (opts.kv_cache_dtype in ("auto", "fp8", "bf16") or
                  opts.kv_cache_dtype.startswith("rotg4"))
         if (opts.pipeline_parallel != 1 or
-                opts.ngram or opts.mtp_dir or opts.dflash2_model_dir or
+                opts.ngram or opts.dflash2_model_dir or
                 opts.kv_tier_dir or opts.logit_bias_file or opts.ja_langmix_guard or
                 not kv_ok):
             raise SystemExit("Mistral 5 は TP と auto / fp8 / bf16 / rotg4 KV によるテキスト生成に対応します")
@@ -1776,7 +1752,7 @@ async def _serve(opts) -> int:
     elif opts.placement or opts.dfly_dir or opts.engram_dir:
         raise SystemExit("Hy4-flash 以外では --placement / --dfly-dir / --engram-dir を指定できません")
     if is_hy4:
-        if (opts.ngram or opts.mtp is True or opts.mtp_dir or opts.dflash2_model_dir or
+        if (opts.ngram or opts.mtp is True or opts.dflash2_model_dir or
                 opts.pipeline_parallel != 1 or opts.ja_langmix_guard or opts.logit_bias_file):
             raise SystemExit("Hy4-flash は --dfly-dir に対応します（--ja-langmix-guard / --logit-bias-file は非対応）")
         if opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None:
@@ -2178,8 +2154,6 @@ async def _serve(opts) -> int:
         if opts._mtp_auto:
             parts.append("auto")
         _log(_banner("Speculative:", f"MTP ({', '.join(parts)})"))
-        if getattr(opts, "mtp_dir", None):
-            _log(_banner("MTP drafter:", Path(opts.mtp_dir).name))
     elif speculative and speculative.get("method") == "dfly2":
         adaptive_suffix = ", adaptive" if speculative.get("adaptive") else ""
         _log(_banner("Speculative:", f"DFly2 ({speculative['drafts']} drafts{adaptive_suffix})"))

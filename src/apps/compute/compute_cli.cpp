@@ -215,7 +215,6 @@ void compute_usage(const char* prog) {
     printf("  --mtp                  force-enable the checkpoint's MTP block as the drafter\n"
            "                         (default auto: enabled when checkpoint has embedded MTP weights and no competing drafter)\n");
     printf("  --no-mtp               disable MTP drafting even when embedded MTP weights exist\n");
-    printf("  --mtp-dir PATH         load the qwen35moe MTP tensors from this checkpoint (implies --mtp on one device)\n");
     printf("  --mtp-window N         draft attention window in tokens (0 = full context)\n");
     printf("  --mtp-sink N           attention-sink tokens kept before the window\n");
     printf("  --mtp-drafts N         speculative draft tokens per round (0 disables MTP; 1..%u forces MTP;\n"
@@ -554,12 +553,6 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         } else if (std::strcmp(argv[i], "--no-mtp") == 0) {
             opt.mtp_mode = shelf::models::MtpMode::ForceOff;
             mtp = false;
-        } else if (std::strcmp(argv[i], "--mtp-dir") == 0 && i + 1 < argc) {
-            opt.mtp_dir = argv[++i];
-            if (opt.mtp_dir.find_first_not_of(" \t\r\n") == std::string::npos) {
-                fprintf(stderr, "bad --mtp-dir (expected non-empty path)\n");
-                return kComputeParseError;
-            }
         } else if (std::strcmp(argv[i], "--mtp-drafts") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], mtp_drafts) ||
                 mtp_drafts > shelf::models::max_mtp_drafts()) {
@@ -888,7 +881,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         if (opt.mtp_drafts_zero) {
             opt.mtp_mode = shelf::models::MtpMode::ForceOff;
             opt.mtp = false;
-        } else if (!opt.mtp_dir.empty() || (opt.mtp_drafts_explicit && opt.mtp_drafts > 0u)) {
+        } else if (opt.mtp_drafts_explicit && opt.mtp_drafts > 0u) {
             opt.mtp_mode = shelf::models::MtpMode::ForceOn;
             opt.mtp = true;
         }
@@ -1062,16 +1055,6 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "--no-mtp and --mtp-drafts > 0 are mutually exclusive\n");
         return kComputeParseError;
     }
-    if (!opt.mtp_dir.empty() &&
-        (opt.mtp_mode == shelf::models::MtpMode::ForceOff || opt.mtp_drafts_zero ||
-         tp != 1u || pipeline_parallel != 1u)) {
-        fprintf(stderr, "--mtp-dir requires --mtp on one device\n");
-        return kComputeParseError;
-    }
-    if (!opt.mtp_dir.empty() && !std::filesystem::is_directory(opt.mtp_dir, path_error)) {
-        fprintf(stderr, "mtp directory not found: %s\n", opt.mtp_dir.c_str());
-        return kComputeParseError;
-    }
     if (opt.loop_depth > 1u && opt.loop_adapter.empty()) {
         fprintf(stderr, "--loop-depth > 1 requires --loop-adapter\n");
         return kComputeParseError;
@@ -1188,10 +1171,7 @@ int resolve_compute_defaults(ComputeOptions& opt,
         if (!resolved.supports_embedded_mtp) {
             return fail(resolved.display_family + ": MTP speculative decoding is not supported");
         }
-        if (!opt.mtp_dir.empty() && resolved.model_class != shelf::models::ModelClass::Moe) {
-            return fail("--mtp-dir requires a Qwen3.5 MoE checkpoint");
-        }
-        if (opt.mtp_dir.empty() && !resolved.has_embedded_mtp_weights) {
+        if (!resolved.has_embedded_mtp_weights) {
             return fail("MTP requested (--mtp) but checkpoint has no embedded MTP weights");
         }
         opt.mtp = true;

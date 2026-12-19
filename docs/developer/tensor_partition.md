@@ -300,10 +300,9 @@ local_shape = [256, 1280, 2560]
 
 descriptor と N-D slicing は 3D tensor を扱える
 （`tests/unit/test_canonical_partition.cpp` の 3D case）。
-Qwen の各 TP ランクは全エキスパートの行列を N 軸または K 軸で分割する。Qwen3.5 MoE では `MoeExpertGroupPlan` が各ランクの範囲を決め、行列のタイルを
-`materialize_rank_local_canonical` で canonical から切り出す。
+Qwen4 の各 TP ランクは全エキスパートの行列を N 軸または K 軸で分割する。
 backbone と shared expert、dense FFN は `TensorPartitionPlan` の descriptor を使う
-（正本は [qwen35moe.md](qwen35moe.md) §3「エキスパート行列の分割」）。
+（正本は [multi-gpu.md](multi-gpu.md)）。
 
 ## 11. 現在の runtime で未対応のもの
 

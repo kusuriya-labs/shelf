@@ -1,8 +1,6 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 #include <shelf/models/common/qwen_backbone/weight_slot.h>
-#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
-#include <shelf/models/qwen35/moe/weights/moe_weight_plan.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/weights/matrix_weight.h>
 
@@ -28,21 +26,6 @@ namespace Quant = ::shelf::quantization;
 
 alignas(64) unsigned char g_backing[64];
 const void* g_ptr = g_backing;
-
-shelf::qwen35::moe::Qwen35MoeTextConfig moe_config() {
-    shelf::qwen35::moe::Qwen35MoeTextConfig c;
-    c.vocab_size = 248320;
-    c.hidden_size = 2048;
-    c.num_hidden_layers = 40;
-    c.ffn.num_experts = 256;
-    c.ffn.num_experts_per_tok = 8;
-    c.ffn.moe_intermediate_size = 512;
-    c.ffn.shared_expert_intermediate_size = 512;
-    c.num_attention_heads = 16;
-    c.num_key_value_heads = 2;
-    c.attention_head_dim = 256;
-    return c;
-}
 
 RT::WeightSlot mxfp4_slot(uint32_t rows, uint32_t cols, uint32_t k_padded,
                           uint32_t experts, uint64_t codes_batch,
@@ -106,33 +89,12 @@ MW::MatrixWeight mxfp4_matrix(uint32_t rows, uint32_t cols, uint32_t k_padded,
 }
 
 int main() {
-    const shelf::qwen35::moe::Qwen35MoeTextConfig cfg = moe_config();
-    auto plan = shelf::qwen35::moe::build_moe_expert_group_plan(cfg, 0);
-    if (!plan.ok()) {
-        std::printf("FAIL build_moe_expert_group_plan: %s\n", plan.status().message().c_str());
-        return 1;
-    }
-
-    const auto& pl = plan.value();
-    const uint32_t experts = pl.experts;
-    check(pl.w13_codes_batch_stride_bytes ==
-              Q::mxfp4_native_codes_batch_stride_bytes(pl.w13_rows, pl.w13_k_padded),
-          "w13 codes batch stride comes from the grouped layout helper");
-    check(pl.w13_scales_batch_stride_bytes ==
-              Q::mxfp4_native_scale_batch_stride_bytes(pl.w13_rows, pl.w13_k_padded),
-          "w13 scales batch stride comes from the grouped layout helper");
-    check(pl.w2_codes_batch_stride_bytes ==
-              Q::mxfp4_native_codes_batch_stride_bytes(pl.w2_rows, pl.w2_k_padded),
-          "w2 codes batch stride comes from the grouped layout helper");
-    check(pl.w2_scales_batch_stride_bytes ==
-              Q::mxfp4_native_scale_batch_stride_bytes(pl.w2_rows, pl.w2_k_padded),
-          "w2 scales batch stride comes from the grouped layout helper");
-    check(pl.w13_codes_bytes == pl.w13_codes_batch_stride_bytes * experts &&
-              pl.w13_scales_bytes == pl.w13_scales_batch_stride_bytes * experts,
-          "w13 plane is experts copies of one expert's strides");
-    check(pl.w2_codes_bytes == pl.w2_codes_batch_stride_bytes * experts &&
-              pl.w2_scales_bytes == pl.w2_scales_batch_stride_bytes * experts,
-          "w2 plane is experts copies of one expert's strides");
+    const uint32_t experts = 8u;
+    const uint32_t rows = 1024u;
+    const uint32_t cols = 2048u;
+    const uint32_t kp = 2048u;
+    const uint64_t codes_batch = Q::mxfp4_native_codes_batch_stride_bytes(rows, kp);
+    const uint64_t scales_batch = Q::mxfp4_native_scale_batch_stride_bytes(rows, kp);
 
     auto ok_slot = [&](const RT::WeightSlot& s, const char* what) {
         auto st = shelf::execution::validate_host_weight_slot(s, 0);
@@ -173,29 +135,25 @@ int main() {
         rejected(s, "exl3 slot with zero bit rate and no rate_blocks rejected");
     }
 
-    ok_slot(mxfp4_slot(pl.w13_rows, pl.w13_cols, pl.w13_k_padded, experts,
-                       pl.w13_codes_batch_stride_bytes, pl.w13_scales_batch_stride_bytes),
+    ok_slot(mxfp4_slot(rows, cols, kp, experts,
+                       codes_batch, scales_batch),
           "rank-3 w13 expert plane slot accepted");
-    ok_slot(mxfp4_slot(pl.w2_rows, pl.w2_cols, pl.w2_k_padded, experts,
-                       pl.w2_codes_batch_stride_bytes, pl.w2_scales_batch_stride_bytes),
+    ok_slot(mxfp4_slot(rows, cols, kp, experts,
+                       codes_batch, scales_batch),
           "rank-3 w2 expert plane slot accepted");
 
-    const uint32_t rows = pl.w13_rows;
-    const uint32_t cols = pl.w13_cols;
-    const uint32_t kp = pl.w13_k_padded;
-
-    rejected(mxfp4_slot(rows, cols, kp, 0u, pl.w13_codes_batch_stride_bytes,
-                        pl.w13_scales_batch_stride_bytes),
+    rejected(mxfp4_slot(rows, cols, kp, 0u, codes_batch,
+                        scales_batch),
              "experts 0 rejected");
-    rejected(mxfp4_slot(rows, cols, kp, experts, 0, pl.w13_scales_batch_stride_bytes),
+    rejected(mxfp4_slot(rows, cols, kp, experts, 0, scales_batch),
              "rank-3 with zero codes batch stride rejected");
-    rejected(mxfp4_slot(rows, cols, kp, experts, pl.w13_codes_batch_stride_bytes, 0),
+    rejected(mxfp4_slot(rows, cols, kp, experts, codes_batch, 0),
              "rank-3 with zero scales batch stride rejected");
-    rejected(mxfp4_slot(rows, cols, kp, experts, pl.w13_codes_batch_stride_bytes + 1,
-                        pl.w13_scales_batch_stride_bytes),
+    rejected(mxfp4_slot(rows, cols, kp, experts, codes_batch + 1,
+                        scales_batch),
              "rank-3 with tampered codes batch stride rejected");
-    rejected(mxfp4_slot(rows, cols, kp, experts, pl.w13_codes_batch_stride_bytes,
-                        pl.w13_scales_batch_stride_bytes + 1),
+    rejected(mxfp4_slot(rows, cols, kp, experts, codes_batch,
+                        scales_batch + 1),
              "rank-3 with tampered scales batch stride rejected");
     rejected(mxfp4_slot(rows - 1u, cols, kp, experts,
                         Q::mxfp4_native_codes_batch_stride_bytes(rows - 1u, kp),
@@ -238,13 +196,6 @@ int main() {
         check(s.payload.block.codes_batch_stride_bytes == 0u &&
                   s.payload.block.scales_batch_stride_bytes == 0u,
               "a dense weight slot has no batch stride");
-    }
-
-    {
-        shelf::qwen35::moe::Qwen35MoeTextConfig bad = cfg;
-        bad.hidden_size = 1984;
-        check(!shelf::qwen35::moe::build_moe_expert_group_plan(bad, 0).ok(),
-              "a k_padded that the grouped layout cannot read has no expert group plan");
     }
 
     {

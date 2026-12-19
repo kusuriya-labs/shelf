@@ -921,40 +921,6 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            q35_cfg = {
-                'architectures': ['Qwen3_5MoeForCausalLM'],
-                'model_type': 'qwen3_5_moe',
-                'vocab_size': 1024,
-                'hidden_size': 256,
-                'num_hidden_layers': 4,
-                'full_attention_interval': 4,
-                'num_attention_heads': 4,
-                'num_key_value_heads': 2,
-                'head_dim': 64,
-                'linear_num_key_heads': 2,
-                'linear_num_value_heads': 4,
-                'linear_key_head_dim': 64,
-                'linear_value_head_dim': 64,
-                'linear_conv_kernel_dim': 4,
-                'moe_intermediate_size': 256,
-                'shared_expert_intermediate_size': 256,
-                'num_experts': 4,
-                'num_experts_per_tok': 2,
-                'rms_norm_eps': 1e-6,
-                'tie_word_embeddings': False,
-            }
-            (root / 'config.json').write_text(json.dumps(q35_cfg))
-            save_file({'model.language_model.embed_tokens.weight': torch.zeros((4, 256), dtype=torch.bfloat16)}, str(root / 'model.safetensors'))
-            config = self.Config.from_directory(str(root))
-            model = self.Model.from_config(config, component='text')
-            strat, _ = create_q_strategy(model, None, config, 3.05, 6, 4, False)
-            self.assertGreaterEqual(strat['model.language_model.layers.3.self_attn.q_proj'], 5)
-            self.assertGreaterEqual(strat['model.language_model.layers.0.mlp.shared_expert.gate_proj'], 5)
-            self.assertLess(strat['model.language_model.layers.1.linear_attn.out_proj'], 5)
-            self.assertEqual(strat['model.language_model.layers.1.mlp.experts.0.gate_proj'], 3)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
             qn_cfg = {
                 'architectures': ['Qwen3NextForCausalLM'],
                 'model_type': 'qwen3_next',

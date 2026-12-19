@@ -45,13 +45,11 @@ public:
         gpu::GpuArena& arena,
         hipStream_t stream,
         bool verify_payload_crc = false,
-        bool load_mtp = false,
-        const std::string& mtp_dir = {});
+        bool load_mtp = false);
 
     static LoadedModel from_instance(std::unique_ptr<IModelInstance> instance);
 
     static LoadedModel borrow(const shelf::qwen35::Qwen35Model& model);
-    static LoadedModel borrow(const shelf::qwen35::moe::Qwen35MoeModel& model);
     static LoadedModel borrow(const shelf::qwen4::exp::Qwen4ExpModel& model);
     static LoadedModel borrow(const shelf::qwen4::moe::Qwen4MoeModel& model);
 
@@ -81,9 +79,6 @@ public:
 
     [[nodiscard]] const shelf::qwen35::Qwen35Model* dense_model() const noexcept {
         return instance_ != nullptr ? instance_->dense_model() : nullptr;
-    }
-    [[nodiscard]] const shelf::qwen35::moe::Qwen35MoeModel* moe_model() const noexcept {
-        return instance_ != nullptr ? instance_->moe_model() : nullptr;
     }
     [[nodiscard]] const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const noexcept {
         return instance_ != nullptr ? instance_->qwen4exp_model() : nullptr;

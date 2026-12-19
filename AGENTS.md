@@ -73,7 +73,7 @@
 # サポート対象モデル
 
 コード上の runtime family は `src/shelf/models/` 配下の以下で構成する:
-`qwen4/`（`Qwen4-35B-A3B`・`Qwen3.8-Flash-Next`）、`hy4_flash/`（`Hy4-flash`）、`qwen35/`（`Qwen3.8-27B`・`Qwen3.6-35B-A3B` 等）、`inkling2/`（`Inkling-2-Mini`）、`hunyuan_dense/`（`Hy-MT3`）、`plamo3/`（`PLaMo-3-Translate`）。
+`qwen4/`（`Qwen4-35B-A3B`・`Qwen3.8-Flash-Next`）、`hy4_flash/`（`Hy4-flash`）、`qwen35/`（`Qwen3.8-27B` 等）、`inkling2/`（`Inkling-2-Mini`）、`hunyuan_dense/`（`Hy-MT3`）、`plamo3/`（`PLaMo-3-Translate`）。
 
 現在の主要 performance target は、1〜4× R9700 上での `Qwen4-35B-A3B`・`Qwen3.8-Flash-Next`・`Hy4-flash`（および `Qwen3.8-27B` 等）の EXL3-INT8（`mul24`）実行である。
 投機デコードは MTP / DFlash2 / DFly2 および Online N-gram ハイブリッドに対応する。

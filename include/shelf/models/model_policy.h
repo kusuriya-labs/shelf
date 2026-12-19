@@ -19,7 +19,6 @@ class LoadedModel;
 // The family classification the compute side may see without opening a family header.
 enum class ModelClass : std::uint8_t {
     Dense,
-    Moe,
     Qwen4Exp,
     Qwen4Moe,
     Plamo3,

@@ -78,21 +78,6 @@ std::string qwen35_dense_config_json(std::size_t inter, const std::string& quant
            R"("intermediate_size":)" + std::to_string(inter) + "}" + qblock + "}";
 }
 
-std::string qwen35_moe_config_json(std::size_t moe_inter, const std::string& quant_method) {
-    std::string qblock;
-    if (!quant_method.empty()) {
-        qblock = R"(,"quantization_config":{"quant_method":")" + quant_method + R"("})";
-    }
-    return R"({"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text",)"
-           R"("hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,)"
-           R"("num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,)"
-           R"("linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,)"
-           R"("linear_conv_kernel_dim":4,"vocab_size":248320,"rms_norm_eps":1e-6,)"
-           R"("max_position_embeddings":262144,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],)"
-           R"("num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":)" +
-           std::to_string(moe_inter) + R"(,"shared_expert_intermediate_size":512})" + qblock + "}";
-}
-
 std::string plamo3_config_json() {
     return R"({"model_type":"plamo3","num_hidden_layers":1,"hidden_size":2,)"
            R"("num_attention_heads":1,"num_key_value_heads":1,"head_dim":2,)"
@@ -140,10 +125,6 @@ void test_model_layer(const fs::path& root) {
         qwen4_config_with_quant("qwen4_exp", "qwen4_exp_text", 512, 640, ""));
     const fs::path q38_dense = write_model_dir(
         root, "q38_dense", qwen35_dense_config_json(17408, "exl3"));
-    const fs::path q35_moe = write_model_dir(
-        root, "q35_moe", qwen35_moe_config_json(512, "exl3"));
-    const fs::path q35_moe_640 = write_model_dir(
-        root, "q35_moe_640", qwen35_moe_config_json(640, "exl3"));
     const fs::path plamo = write_model_dir(root, "plamo3", plamo3_config_json());
     const fs::path hy_mt = write_model_dir(root, "hy_mt", hunyuan_dense_config_json());
 
@@ -187,14 +168,6 @@ void test_model_layer(const fs::path& root) {
               "q38_dense 4G -> TP=4");
         auto r3 = shelf::models::resolve_auto_parallel_config(q38_dense.string(), 3u);
         check(!r3.ok(), "q38_dense 3G rejected");
-    }
-    {
-        auto r2 = shelf::models::resolve_auto_parallel_config(q35_moe.string(), 2u);
-        check(!r2.ok(), "q35_moe EXL3 2G rejected");
-        auto r4 = shelf::models::resolve_auto_parallel_config(q35_moe.string(), 4u);
-        check(!r4.ok(), "q35_moe EXL3 4G rejected");
-        auto r640 = shelf::models::resolve_auto_parallel_config(q35_moe_640.string(), 2u);
-        check(!r640.ok(), "q35_moe EXL3 640 rejected");
     }
     check(!shelf::models::resolve_auto_parallel_config(plamo.string(), 2u).ok(), "plamo3 2G rejected");
     check(!shelf::models::resolve_auto_parallel_config(hy_mt.string(), 2u).ok(), "hunyuan_dense 2G rejected");

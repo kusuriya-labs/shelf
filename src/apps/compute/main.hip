@@ -86,7 +86,6 @@ int main(int argc, char** argv) {
     config.enable_vision = shelf::app::compute_vision_enabled(opt);
     config.mtp = opt.mtp;
     config.mtp_auto = opt.mtp_auto;
-    config.mtp_dir = opt.mtp_dir;
     config.mtp_serve = opt.serve_stdio;
     config.sampled_ids_only =
         opt.serve_stdio || (opt.tp > 1 && opt.dump_logits_path.empty());

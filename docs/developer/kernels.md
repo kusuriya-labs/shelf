@@ -211,8 +211,7 @@ activation scale は 128 K ごとの行 scale である。
   （group g は行 [g*16, g*16+16) を占有）。MoE の geometry は out_features が 16 の倍数
   なので column guard は持たず、`group_rows[g]` を超える行は計算するが store しない。
   fold の可否は dense と同じ規則（`weight_ref` を渡すかどうか）で、呼び出し側が
-  `row_ref_exact` から決める。contract と test は
-  [qwen35moe.md](qwen35moe.md) / `test_moe_grouped_linear`。
+  `row_ref_exact` から決める。contract は [multi-gpu.md](multi-gpu.md) を参照。
 
 ### linear / EXL3 family（mul24）
 
@@ -231,8 +230,7 @@ EXL3 カーネル群は通常経路を `src/shelf/kernels/optimized/linear/exl3_
 ### moe / routing・combine
 
 `src/shelf/kernels/fused/moe/router.hip` と `combine.hip` は standalone launcher で、
-まだ `KernelId` も selector も持たない（graph 配線は未実装。
-[qwen35moe.md](qwen35moe.md) を参照）。
+まだ `KernelId` も selector も持たない（graph 配線は未実装）。
 
 - `launch_moe_router`: 1 workgroup = 1 token。f32 softmax → top-k（確率降順、同値は小
   index）→ top-k 合計で renormalize。expert 別件数を token tile 単位の histogram へ

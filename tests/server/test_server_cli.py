@@ -499,7 +499,7 @@ def main() -> int:
                   [value_of(a, "--device") for a in dp4_argvs] == ["0", "1", "2", "3"],
                   repr([value_of(a, "--device") for a in dp4_argvs]))
 
-    for model_type in ("qwen4_moe", "qwen3_5_moe"):
+    for model_type in ("qwen4_moe",):
         with tempfile.TemporaryDirectory() as model_dir:
             config = {"model_type": model_type, "mtp": {"num_hidden_layers": 1}}
             (Path(model_dir) / "config.json").write_text(json.dumps(config), encoding="utf-8")
@@ -609,8 +609,6 @@ def main() -> int:
         (["--kv-tier-l2-mib", "4"], "--kv-tier-l2-mib / --kv-tier-l3-mib require --kv-tier-dir"),
         (["--kv-tier-dir", "tier", "--kv-tier-l3-mib", str(1 << 43)],
          "kv-tier capacity exceeds the signed 64-bit byte range"),
-        (["--mtp", "--mtp-dir", "/tmp/mtp", "--dp", "2", "--device", "0,1"],
-         "--mtp-dir requires --mtp on one device"),
         (["--kv-tier-l2-mib", "0"], "--kv-tier-l2-mib must be >= 1"),
         (["--kv-tier-l3-mib", "0"], "--kv-tier-l3-mib must be >= 1"),
         (["--kv-tier-dir", "/tmp/tier", "--prefix-cache", "0"], "--kv-tier-dir requires --prefix-cache 1"),
@@ -620,30 +618,10 @@ def main() -> int:
          "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --pipeline-parallel 1)"),
         (["--placement", "owners.json", "--kv-tier-dir", "/tmp/tier"],
          "Hy4-flash は --kv-tier-* に対応していません"),
-        (["--no-mtp", "--mtp-dir", "/tmp/mtp"], "--mtp-dir requires --mtp on one device"),
         (["--mtp", "--mtp-drafts", "0"], "--mtp and --mtp-drafts 0 are mutually exclusive"),
         (["--no-mtp", "--mtp-drafts", "2"], "--no-mtp and --mtp-drafts > 0 are mutually exclusive"),
-        (["--mtp", "--mtp-dir", ""], "--mtp-dir must be a non-empty path"),
-        (["--mtp", "--mtp-dir", "/tmp/mtp", "--tp", "2", "--device", "0,1"],
-         "--mtp-dir requires --mtp on one device"),
-        (["--placement", "owners.json", "--mtp", "--mtp-dir", "/tmp/mtp"],
-         "Hy4-flash は --mtp-dir に対応していません"),
     ):
         check_cli_error(checker, bad_args, expected_err)
-
-    mtp_dir_opts = shelf_server.parse_args([
-        "--model-dir", "models/unused", "--device", "0", "--mtp-dir", "/tmp/external_mtp",
-    ])
-    mtp_dir_argv = shelf_server.build_compute_argv(mtp_dir_opts)
-    checker.check("mtp-dir-implies-mtp", "--mtp" in mtp_dir_argv, repr(mtp_dir_argv))
-    checker.check("mtp-dir-forwarded",
-                  value_of(mtp_dir_argv, "--mtp-dir") == "/tmp/external_mtp", repr(mtp_dir_argv))
-    checker.check("mtp-meta-with-dir",
-                  shelf_server.speculative_meta(
-                      mtp_dir_opts,
-                      ComputeCapabilities(spec_mode="mtp", mtp_enabled=True, mtp_drafts=7, ngram_enabled=True),
-                  ) == {"method": "mtp", "drafts": 7, "ngram": True, "mtp_dir": "external_mtp"},
-                  repr(shelf_server.speculative_meta(mtp_dir_opts)))
 
     with tempfile.TemporaryDirectory() as model_dir:
         config = {"model_type": "qwen4_moe", "mtp": {"num_hidden_layers": 1}}
@@ -710,16 +688,6 @@ def main() -> int:
     checker.check("hy4-device-tp2-forwarded",
                   value_of(shelf_server.build_compute_argv(hy4_dev_tp2), "--device") == "2,3",
                   repr(shelf_server.build_compute_argv(hy4_dev_tp2)))
-
-    with tempfile.TemporaryDirectory() as model_dir:
-        missing_mtp = shelf_server.parse_args([
-            "--model-dir", model_dir, "--mtp", "--mtp-dir", str(Path(model_dir) / "missing_mtp"),
-        ])
-        try:
-            shelf_server._validate_model_dirs(missing_mtp)
-            checker.check("validate-missing-mtp-dir-rejected", False, "accepted")
-        except SystemExit as exc:
-            checker.check("validate-missing-mtp-dir-rejected", "mtp directory not found" in str(exc), str(exc))
 
     with tempfile.TemporaryDirectory() as model_dir:
         (Path(model_dir) / "config.json").write_text('{"model_type":"hy_v4_flash"}')

@@ -3,7 +3,7 @@
 単一request推論アプリ。greedy / temperature / top-k / top-p / min-p / presence_penalty デコード。BF16 modelと量子化model
 （`shelf_quantization.json` による自動検出）の両方に対応。
 
-通常の単発実行と `--serve-stdio` は、C++ 側の単一既定解決器（Single Source of Truth）により推奨構成を自動で選択する。`--kv-cache-dtype` の既定は `auto` で、RotG4 対応の Qwen（`head_dim=256`）では `rotg4:k4v4`（`--kv-tier-dir` 併用時も同じ）、`Hy4-flash` では `octave`、`Mistral 5` では `rotg4:k4v4:s16`（非対応の設定では `bf16`）、その他（`PLaMo 3`・`Hy-MT3`・`head_dim!=256` 等）では `bf16` を選ぶ。`--mtp` / `--no-mtp` の既定も `auto`（3 値: `Auto` / `ForceOn` / `ForceOff`）であり、競合する投機指定（`--dflash2-model-dir` / `--ngram` 単独 / `--ngram-cache` / `--dump-logits` / `--pipeline-parallel > 1` 等）がなくチェックポイントに有効な内蔵 MTP 重みが含まれる場合に自動で有効化し、重みがない場合はエラーにせず通常生成（AR）へフォールバックする。`--mtp`・`--mtp-dir`・`--mtp-drafts N (N >= 1)` は強制有効（重み欠落時は明確なエラー）、`--no-mtp` または `--mtp-drafts 0` は MTP のみを無効にする。`--ngram-cache` は N-gram 単独で使い、`--mtp` や `--dflash2-model-dir` と併用するとエラーとなる。`--max-seq-len` の既定も `auto` で、モデルの上限と 131,072 の小さい方（`PLaMo 3` は 2048、`Mistral 5` は最大 4096）を目標とし、KV 容量が足りない場合に自動縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。無損失 BF16 KV かつ AR 単独で実行したい場合は `--kv-cache-dtype bf16 --no-mtp` を明示する。標準入出力で接続するクライアントは `pong.capabilities` から解決済みの `max_seq_len`・`kv_cache_dtype`・`mtp_enabled`・`mtp_drafts`・`spec_mode`・`kv_tier` 等を取得できる。並列フラグ（`--tensor-parallel` / `--pipeline-parallel`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデルと量子化方式に合う並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU は `TP=2`、`Hy4-flash` 4 GPU は `TP=4`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
+通常の単発実行と `--serve-stdio` は、C++ 側の単一既定解決器（Single Source of Truth）により推奨構成を自動で選択する。`--kv-cache-dtype` の既定は `auto` で、RotG4 対応の Qwen（`head_dim=256`）では `rotg4:k4v4`（`--kv-tier-dir` 併用時も同じ）、`Hy4-flash` では `octave`、`Mistral 5` では `rotg4:k4v4:s16`（非対応の設定では `bf16`）、その他（`PLaMo 3`・`Hy-MT3`・`head_dim!=256` 等）では `bf16` を選ぶ。`--mtp` / `--no-mtp` の既定も `auto`（3 値: `Auto` / `ForceOn` / `ForceOff`）であり、競合する投機指定（`--dflash2-model-dir` / `--ngram` 単独 / `--ngram-cache` / `--dump-logits` / `--pipeline-parallel > 1` 等）がなくチェックポイントに有効な内蔵 MTP 重みが含まれる場合に自動で有効化し、重みがない場合はエラーにせず通常生成（AR）へフォールバックする。`--mtp`・`--mtp-drafts N (N >= 1)` は強制有効（重み欠落時は明確なエラー）、`--no-mtp` または `--mtp-drafts 0` は MTP のみを無効にする。`--ngram-cache` は N-gram 単独で使い、`--mtp` や `--dflash2-model-dir` と併用するとエラーとなる。`--max-seq-len` の既定も `auto` で、モデルの上限と 131,072 の小さい方（`PLaMo 3` は 2048、`Mistral 5` は最大 4096）を目標とし、KV 容量が足りない場合に自動縮小する。単発生成では入力と生成指定の合計が確定した上限を超えるとエラーになる。数値を明示した場合は縮小しない。無損失 BF16 KV かつ AR 単独で実行したい場合は `--kv-cache-dtype bf16 --no-mtp` を明示する。標準入出力で接続するクライアントは `pong.capabilities` から解決済みの `max_seq_len`・`kv_cache_dtype`・`mtp_enabled`・`mtp_drafts`・`spec_mode`・`kv_tier` 等を取得できる。並列フラグ（`--tensor-parallel` / `--pipeline-parallel`）を省略して複数 GPU（例: `--device 0,1`、`--device 0,1,2,3`）を指定した場合は、モデルと量子化方式に合う並列構成（`Qwen3.8-Flash-Next` EXL3 2 GPU は `TP=2`、`Hy4-flash` 4 GPU は `TP=4`）を自動選択し、stderr へ `AUTO_PARALLEL:` を出力する。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 
 PLaMo 3 Translate（**実験的対応**）0.8B / 2B / 8B の BF16 checkpoint は単一 GPU の `shelf-compute` で利用できる。
 2B の EXL3-INT8（mul24）checkpoint も `--model-dir` に指定できる。
@@ -162,7 +162,6 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | `--dflash2-stats 0\|1` | print speculative decode statistics (default 1) |
 | `--mtp` | force-enable the checkpoint's MTP block as the drafter (default auto: enabled when checkpoint has embedded MTP weights and no competing drafter) |
 | `--no-mtp` | disable MTP drafting even when embedded MTP weights exist |
-| `--mtp-dir PATH` | load the qwen35moe MTP tensors from this checkpoint (implies --mtp on one device) |
 | `--mtp-window N` | draft attention window in tokens (0 = full context) |
 | `--mtp-sink N` | attention-sink tokens kept before the window |
 | `--mtp-drafts N` | speculative draft tokens per round (0 disables MTP; 1..31 forces MTP; default auto: 2 for Qwen4 1-layer MTP with 1-GPU c=1 GPU-MCU K=4+Dyn-K, 7 otherwise) |
@@ -266,14 +265,7 @@ load した場合はそれを含むため、`KV budget` が rank 間で異なる
 executor の row bucket も決める。prefill は chunk 分割で進むため、prompt が N を
 超えても生成は止まらない。N を小さくすると program workspace（executor の arena 確保の
 大半）が減って KV が増え、大きくすると prefill の step 数が減る代わりに arena を
-多く使う。grouped expert checkpoint（MoE）では 1 step の group 行数が token 数から決まる上限
-（experts 256・top_k 8 で、`token 数 × 8` slot を expert ごとに 16 行 tile へ切った厳密最大値）に
-増える。**MoE の `--max-num-batched-tokens` の上限は 4096**（group 36608 行）で、それを超える
-chunk は allowlist の geometry 外なので実行時点で
-`unsupported: grouped-row dispatch has no correctness path` を返し、誤った値で生成を続けることはない。
-prefill throughput の実測は chunk 2048 が最良で（`shelf-bench pp --prompt-tokens 8192` の
-chunk 1024 / 2048 / 4096 で 3662 / 3807 / 3631 tok/s）、上限を上げる理由にはならない（経緯は
-`docs/research/20261104/moe_group_row_elementwise_envelope.md`）。実測（27B FP8 / TP2 / requests 4 / drafter 込み / `--max-seq-len 262144`）:
+多く使う。実測（27B FP8 / TP2 / requests 4 / drafter 込み / `--max-seq-len 262144`）:
 
 | `--max-num-batched-tokens` | rank の executor 実測 | 結果 |
 | --- | --- | --- |
@@ -353,12 +345,6 @@ dense checkpoint を TP=2 で動かす場合:
   融合 verify では、候補のスコアが近いと通常生成と選択する ID が異なる場合がある。実測値は
   [../perf/current.md](../perf/current.md)、
   経緯は [../research/20261121/mtp_multi_request_verify.md](../research/20261121/mtp_multi_request_verify.md)。
-- qwen35moe の単一 GPU 実行では、EXL3 本体に MTP がない場合に
-  `--mtp --mtp-dir <同じモデルのBF16原本>` でドラフターの重みを指定できる。
-- qwen35moe の greedy MTP / DFlash2 は `K+1` 行を 1 回の verify forward で確認し、
-  GDN は 1 行 decode と同じ FP32 計算を使うため、生成列は非投機 greedy と一致する。
-  `SHELF_MOE_SERIAL_VERIFY=1` で 1 行ずつの直列 verify に戻せる
-  （[env_vars.md](env_vars.md)）。
 
 詳細な round 契約は [../developer/mtp.md](../developer/mtp.md) を参照。
 
@@ -577,7 +563,7 @@ K128 一括セットを要求する量子化方式では、各 TP グループ�
 - 先頭 stage が embedding、最終 stage が final norm と lm_head を持つ。
 - stage 間の hidden は bf16 のまま pinned host 経由で直列に受け渡す。
 - `--pipeline-parallel` は prefix cache、DFlash2、MTP、hidden taps、
-  `--dump-logits` と併用できない。grouped expert checkpoint（Qwen3.6-35B-A3B MoE）も受理する
+  `--dump-logits` と併用できない。Qwen4Exp の grouped expert checkpoint も受理する
   （layer を stage で割り、担当外 layer の expert 平面は読まない）。
 - decode と prefill が同じ batch に混在する実行は未対応である。
   `--max-concurrent-requests 1` で運用するか、phase ごとに batch が分かれる条件で使う。

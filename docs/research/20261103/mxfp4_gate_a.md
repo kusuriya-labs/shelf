@@ -1,7 +1,5 @@
 # Gate A — MXFP4 format 受理と correctness path 実行記録
 
-設計案は [qwen36_moe_mxfp4_contract_design.md](qwen36_moe_mxfp4_contract_design.md)、
-構造実測は [qwen36_35b_a3b_moe_structure.md](qwen36_35b_a3b_moe_structure.md)。
 実装済みの contract は `docs/developer/canonical_soa_payload.md` §6bis と
 `docs/developer/quantization.md` に現在形で移動済みであり、ここには経緯と採否判断だけ残す。
 

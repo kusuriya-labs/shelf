@@ -111,7 +111,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     shelf::runtime::mtp::MtpDrafterConfig drafter_config;
     drafter_config.require_exact_logits = impl.config_.require_exact_logits;
     drafter_config.serial_verify =
-        serial_greedy_verify(executor, impl.model().moe_model() != nullptr, sampling,
+        serial_greedy_verify(executor, impl.model().runs_grouped_experts(), sampling,
                              post_thinking);
     drafter_config.num_drafts = mtp_drafts;
     drafter_config.copy_drafts = impl.config_.mtp_verify_extra_drafts();
@@ -220,7 +220,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
 
     const auto t_prefill_start = std::chrono::steady_clock::now();
     const uint32_t mtp_boundary =
-        (impl.model().moe_model() || executor.config.custom_decode.prefer_full_prefill_without_prefix_cache) && session.prefix_cache_active()
+        (impl.model().runs_grouped_experts() || executor.config.custom_decode.prefer_full_prefill_without_prefix_cache) && session.prefix_cache_active()
         ? runtime::dflash2_prefill_tail_position(prompt_ids.size(), impl.config_.page_tokens) : 0u;
     runtime::SamplingConfig base_sampling = sampling;
     runtime::PostThinkingSamplingState post_state;
@@ -644,7 +644,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     decoder_config.eos_tokens = text_config.stop_tokens;
     decoder_config.host_token_ids = impl.config_.dflash2_host_token_ids;
     decoder_config.serial_verify = !dflash2_tree &&
-        serial_greedy_verify(executor, model.moe_model() != nullptr, sampling, post_thinking);
+        serial_greedy_verify(executor, model.runs_grouped_experts(), sampling, post_thinking);
     auto decoder_result = runtime::create_dflash2_spec_decoder(
         executor, draft, context, sequence, gdn_pool, arena, decoder_config, stream,
         rank_bindings.empty() ? nullptr : &rank_bindings, tp_coord);
@@ -673,7 +673,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
 
     const auto t_prefill_start = std::chrono::steady_clock::now();
     const uint32_t prompt_count = static_cast<uint32_t>(prompt_ids.size());
-    const bool keep_tail = (model.moe_model() || executor.config.custom_decode.prefer_full_prefill_without_prefix_cache)
+    const bool keep_tail = (model.runs_grouped_experts() || executor.config.custom_decode.prefer_full_prefill_without_prefix_cache)
         ? session.prefix_cache_active()
         : (impl.config_.prefix_cache || !impl.config_.ngram.enabled);
     const uint32_t tail_position = keep_tail

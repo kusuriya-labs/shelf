@@ -29,7 +29,7 @@ verify し、一致した prefix だけを commit する。
   適用条件と例外は [kernels.md](kernels.md#optimized) を参照。
   GDN recurrence だけは execution role が Verify のとき serial 系 variant を固定選択する。
   32 行以下の非ツリー verify と exact compact commit は既定で `decode_vec` 互換の
-  純粋 FP32 kernel を使う（`SHELF_GDN_VERIFY_FP32`、[qwen35moe.md](qwen35moe.md#投機-verifymtp--dflash2)）。
+  純粋 FP32 kernel を使う（`SHELF_GDN_VERIFY_FP32`）。
 - drafter は 1 round で anchor 1 row + draft `block_size - 1` row を陽に処理する
   block-parallel 構成である。提案 block 内は非 causal。
 - target 層数・tap 位置などは drafter の config が宣言し、target の層数と shape に

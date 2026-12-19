@@ -241,7 +241,7 @@ class ServerPresencePenaltyTest(unittest.TestCase):
             self.assertEqual(resolve_default_presence_penalty(cfg, 0.0), 0.0)
             self.assertEqual(resolve_default_presence_penalty(cfg, 0.5), 0.5)
         for cfg in (
-            {"model_type": "qwen3_5_moe"},
+            {"model_type": "qwen3_5"},
             {"model_type": "qwen4_exp", "architectures": ["Qwen4ExpForConditionalGeneration"],
              "text_config": {"model_type": "qwen4_exp_text"}},
             {"model_type": "qwen4_exp_text"},
@@ -251,7 +251,7 @@ class ServerPresencePenaltyTest(unittest.TestCase):
         ):
             self.assertEqual(resolve_default_presence_penalty(cfg, None), 0.0)
         self.assertEqual(
-            resolve_default_presence_penalty({"model_type": "qwen3_5_moe"}, 0.75), 0.75
+            resolve_default_presence_penalty({"model_type": "qwen3_5"}, 0.75), 0.75
         )
         self.assertEqual(
             resolve_default_presence_penalty({"model_type": "qwen4_moe"}, None, non_reasoning=True),

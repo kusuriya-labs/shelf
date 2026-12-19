@@ -79,7 +79,6 @@ struct ComputeConfig {
     bool dflash2_host_token_ids = false;
     bool mtp = false;
     bool mtp_auto = false;
-    std::string mtp_dir;
     bool mtp_serve = false;
     uint32_t mtp_drafts = 0;
     bool mtp_drafts_explicit = false;

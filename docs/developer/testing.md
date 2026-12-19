@@ -111,7 +111,7 @@ ASan + UBSan 検証（`test_gpu_mcu_fsm_fault_injection_cpu` / `test_gpu_mcu_bou
 - `tests/quality` — quality regression の runner。`quality` ラベルで選択でき、
   external model を要求する。性能 test とは分離する。
 - `tests/fixtures/` — commit する合成 fixture。fixture ごとに 1 directory を作り
-  （`rope_cap` / `qwen35` / `qwen35moe`）、JSON の `file` のような directory 内相対参照は
+  （`rope_cap` / `qwen35`）、JSON の `file` のような directory 内相対参照は
   basename で解決できる同一 directory に揃える。生成器は `tools/` に置き、再生成コマンドは
   その fixture の contract doc に書く。`*.safetensors` は LFS（`.gitattributes`）。
 
@@ -165,7 +165,7 @@ greedy 生成結果と、不正な mul24 マーカーを渡したときのエラ
 ### required 外の E2E は変更内容で実走を決める
 
 external checkpoint と複数 GPU を要求する E2E（`test_qwen35_tp_e2e`、
-`test_dflash2_tp_e2e`、`test_qwen35moe_model_load_real` など）は `required` 集合に
+`test_dflash2_tp_e2e` など）は `required` 集合に
 含まれない。required acceptance が通っても、これらは自動では走らない。
 
 model invariant・共有 weight load / validation・executor 経路・apps の load 経路を変える変更は、

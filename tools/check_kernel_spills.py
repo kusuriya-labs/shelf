@@ -62,7 +62,6 @@ KERNELS = {
     "src/shelf/models/mistral5/moe.hip": "mistral5_",
     "src/shelf/models/mistral5/tp_team.hip": "mistral5_",
     "src/shelf/models/mistral5/mtp.hip": "mistral5_",
-    "src/shelf/kernels/fused/moe/hybrid_decode.hip": "moe_hybrid_",
     "src/shelf/inference/execution/launch_final_rotate.hip": "final_gather_norm_rotate",
     "src/shelf/inference/state/cold_page_codec.hip": "cold_page_transfer_kernel",
     "src/shelf/kernels/optimized/gdn/recurrence.hip": "shelf_gdn_recurrence_",

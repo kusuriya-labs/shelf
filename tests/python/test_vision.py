@@ -678,7 +678,7 @@ class VisionProtocolAndMathTests(unittest.TestCase):
                 from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
                     Qwen2VLImageProcessor as HFImageProcessor,
                 )
-            from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeModel
+            from transformers.models.qwen2_vl.modeling_qwen2_vl import Qwen2VLForConditionalGeneration
         except Exception as exc:
             if require_hf:
                 raise
@@ -711,8 +711,8 @@ class VisionProtocolAndMathTests(unittest.TestCase):
                     {"vision_config": type("V", (), {"spatial_merge_size": 2})()},
                 )()
 
-            get_vision_position_ids = Qwen3_5MoeModel.get_vision_position_ids
-            get_rope_index = Qwen3_5MoeModel.get_rope_index
+            get_vision_position_ids = Qwen2VLForConditionalGeneration.get_vision_position_ids
+            get_rope_index = Qwen2VLForConditionalGeneration.get_rope_index
 
         ref = _Ref()
         ids = (

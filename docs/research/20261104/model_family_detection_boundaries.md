@@ -31,12 +31,12 @@
 | `partial_rotary_factor` 既定 0.25 | `common/qwen_hybrid/config.h`、`lower_to_primitives.cpp`（0 → 0.25） | key 欠落 = 1/4 rotary | full rotary のモデルで rotary_dim が head_dim/4 になる（silent） |
 | tensor 名 prefix | `common/qwen_hybrid/weight_loader.cpp`（`layer_tensor_prefix`）と、それを使う全 load 経路 | `model.language_model.layers.<l>.` | `model.layers.<l>.` では全 tensor が `tensor not found` / `logical tensor not found` |
 | backbone 名前列挙 | 同上 `hf_quantized_body_names` / `load_hybrid_layer_body_quantized` | GDN 9 名 + full attention 6 名に完全一致 | 融合 QKV（`c_attn`）は q/k/v 名が無く失敗。QK-norm を持たないモデルは `q_norm` / `k_norm` が無く失敗 |
-| FFN 名 | dense `mlp.{gate,up,down}_proj.weight`、MoE `mlp.experts.<E>.*`（split 形） | 名前集合と split 表現 | 融合 `gate_up_proj` や `[E, 2I, H]` の expert 融合形は解決できない（`docs/research/20261103/qwen36_35b_a3b_moe_structure.md` §6 に 2 表現の実測比較） |
+| FFN 名 | dense `mlp.{gate,up,down}_proj.weight`、MoE `mlp.experts.<E>.*`（split 形） | 名前集合と split 表現 | 融合 `gate_up_proj` や `[E, 2I, H]` の expert 融合形は解決できない |
 | topology 規則 | `qhy::layer_is_gdn` / `qhy::count_layer_topology` | ① `layer_types` が層数分あればそれを使う、② interval から導出、③ interval も無ければ `l % 4 < 3` | GDN を持たないモデルで ②③ が発火し、GDN tensor を要求して load 失敗（quantized path）または validation で topology 不一致 |
 | `layer_types` の未知語 | `config.cpp`（未知 → `-1`）、`lower_to_primitives.cpp` | 語彙は `linear_attention` / `full_attention` の 2 つ | `sliding_attention` 等は full attention として load され、lowering まで進んで `unknown Qwen3.5 layer type`（エラーが遅れる） |
 | attention output gate 必須 | `common/qwen_hybrid/attention_lowering.h`（`q_proj_features = 2 * q_features`）、`attention_geometry.h` | gate 込みの q_proj。`attn_output_gate` key は**どこにも無い** | gate 無しモデルは load は通るが `validate_gated_attention_geometry` で失敗 |
 | GDN の特徴分割 | `common/qwen_hybrid/gdn_lowering.h`、`gdn_geometry.h` | `in_proj_qkv = [2*qk + value, hidden]`、q\|k\|v 順固定 | 分割順や gate 混入が違う GDN 系（RWKV / Mamba2 相当）は shape が合っても意味がずれる（silent 危険） |
-| 量子化 dir 認識 | `src/shelf/quantization/bundle/hf_manifest.cpp` | `quant_method ∈ {"fp8","quark"}`、fp8 は `e4m3` + `[128,128]`、quark は `fp4` + `per_group` + `group 32` + `e8m0` + `real_quantized` | GPTQ / AWQ / compressed-tensors / modelopt は量子化 dir と認識されず、plain safetensors 経路に落ちて tensor 名で失敗（`docs/research/20261104/moe_gate_b_weights.md` §8.1 に実測） |
+| 量子化 dir 認識 | `src/shelf/quantization/bundle/hf_manifest.cpp` | `quant_method ∈ {"fp8","quark"}`、fp8 は `e4m3` + `[128,128]`、quark は `fp4` + `per_group` + `group 32` + `e8m0` + `real_quantized` | GPTQ / AWQ / compressed-tensors / modelopt は量子化 dir と認識されず、plain safetensors 経路に落ちて tensor 名で失敗 |
 | BF16 raw path の dtype 未検証 | `src/shelf/weights/weight_loader.cpp`（`load_bf16_matrix_raw`） | rank-2 ことだけを見て raw upload | F32 / F16 checkpoint を BF16 として**そのまま再解釈**できる（silent corruption の可能性）。HF 量子化 path には dtype チェックがある（§8.3 で修正済み） |
 | kernel selector allowlist | `src/shelf/inference/execution/selectors/*`、optimized rope 変種（`head_dim == 256 && rotary_dim == 64`） | 測定済み形状 | 別の head 分割では correctness fallback に落ちる。**下がるのは性能だけ**で、計算の正しさは保たれる |
 
@@ -103,11 +103,7 @@
 
 ## 5. 実際に到達を確認した破綻例
 
-- `docs/research/20261104/moe_gate_b_weights.md` §8.1:
-  MoE checkpoint を `shelf-compute`（dense 入口）で読んだとき
-  `quantized_model_reader.cpp: logical tensor not found`。原因は dense FFN 名前列挙と
-  `architecture` 検査。family 分岐が production 入口に未配線であることを示す実測。
-- 本次（`docs/research/20261104/moe_ffn_architecture_split.md` §11）:
+- 本次:
   BF16 checkpoint が `lm_head.weight`（prefix なし）を持つケースで dense BF16 path が
   失敗。名前の别名 tolerance が `lm_head` にしかないことを示す実測。
 

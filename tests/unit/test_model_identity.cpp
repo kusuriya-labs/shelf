@@ -1,7 +1,7 @@
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
-#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
+#include <shelf/models/qwen4/moe/config.h>
 #include "support/temp_dir.h"
 
 #include <cstdio>
@@ -11,8 +11,6 @@
 
 namespace fs = std::filesystem;
 using shelf::qwen35::read_qwen35_text_config;
-using shelf::qwen35::moe::read_declared_num_experts;
-using shelf::qwen35::moe::read_qwen35_moe_text_config;
 
 namespace {
 
@@ -41,6 +39,9 @@ constexpr const char* kDenseBody =
 constexpr const char* kMoeBody =
     R"json("vocab_size":1024,"hidden_size":256,"num_hidden_layers":2,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":128,"shared_expert_intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64)json";
 
+constexpr const char* kQwen4MoeExtra =
+    R"json(,"hc_count":4,"hc_lowrank":2,"indexer_n_heads":1,"indexer_kv_heads":1,"indexer_head_dim":64,"indexer_budget":64,"indexer_compress_ratio":4,"ple_layer_ids":[1],"ple_embed_dim":64,"ngram_size":3,"heads_per_ngram":2,"ngram_vocab_size_base":1024,"make_ngram_vocab_size_divisible_by":32,"split_ngram_parts":2,"ple_conv_kernel_size":4,"eos_token_id":1)json";
+
 }  // namespace
 
 int main() {
@@ -61,32 +62,7 @@ int main() {
         if (dense.ok()) {
             check(dense.value().declared_model_type == "qwen3_5", "declared identity is kept");
         }
-        auto moe = read_qwen35_moe_text_config((g_root / "dense").string());
-        check(!moe.ok() && holds(moe.status(), "num_experts is required"),
-              "a dense config is refused by the MoE reader");
     }
-    {
-        write_config("moe",
-                     R"json({"model_type":"qwen3_5_moe","text_config":{)json" +
-                         std::string(kMoeBody) + R"json(}})json");
-        auto moe = read_qwen35_moe_text_config((g_root / "moe").string());
-        check(moe.ok(), "qwen3_5_moe identity is accepted by the MoE reader");
-        auto dense = read_qwen35_text_config((g_root / "moe").string());
-        check(!dense.ok() && holds(dense.status(), "intermediate_size"),
-              "the dense reader refuses a MoE config on its structure");
-    }
-    {
-        // The structure here looks dense, and the expert count is spelled in a way this
-        // build does not read. Only the declared identity shows what the checkpoint is.
-        write_config("expert_key_unknown",
-                     R"json({"model_type":"qwen3_5_moe","text_config":{)json" +
-                         std::string(kDenseBody) +
-                         R"json(,"n_routed_experts":256}})json");
-        auto dense = read_qwen35_text_config((g_root / "expert_key_unknown").string());
-        check(!dense.ok() && holds(dense.status(), "routed-expert model"),
-              "a routed-expert identity is refused by the dense reader");
-    }
-
     // A model this build does not implement is named as such, at every config entry
     // point, before any tensor is opened. The keys below follow a real routed checkpoint
     // that declares its expert count under a different name (n_routed_experts) and keeps
@@ -101,12 +77,6 @@ int main() {
         auto dense = read_qwen35_text_config(dir);
         check(!dense.ok() && holds(dense.status(), "unsupported model identity"),
               "an unimplemented architecture is refused by the dense reader");
-        auto moe = read_qwen35_moe_text_config(dir);
-        check(!moe.ok() && holds(moe.status(), "unsupported model identity"),
-              "an unimplemented architecture is refused by the MoE reader");
-        auto probe = read_declared_num_experts(dir);
-        check(!probe.ok() && holds(probe.status(), "mimo_v2"),
-              "the family probe names the rejected identity");
         check(!shelf::qwen_hybrid::check_config_identity(dir).ok(),
               "check_config_identity rejects it standalone");
         auto rope = shelf::qwen35::read_qwen35_rope_parameters(dir);
@@ -140,7 +110,7 @@ int main() {
     // routed experts, the structure says dense.
     {
         write_config("contradicts",
-                     R"json({"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_moe",)json" +
+                     R"json({"model_type":"qwen3_5","text_config":{"model_type":"qwen4_moe",)json" +
                          std::string(kDenseBody) + R"json(}})json");
         auto dense = read_qwen35_text_config((g_root / "contradicts").string());
         check(!dense.ok() && holds(dense.status(), "routed-expert model"),
@@ -152,7 +122,6 @@ int main() {
     {
         const auto& supported = shelf::qwen_hybrid::supported_model_identities();
         check(supported == std::vector<std::string>{"qwen3_5", "qwen3_5_text", "qwen3_5_qsa",
-                                                    "qwen3_5_moe", "qwen3_5_moe_text",
                                                     "qwen4_exp", "qwen4_exp_text",
                                                     "qwen4_moe", "qwen4_moe_text",
                                                     "qwen4_moe_vision"},
@@ -162,26 +131,26 @@ int main() {
     {
         write_config("qwen4_moe_text",
                      R"json({"model_type":"qwen4_moe_text","text_config":{)json" +
-                         std::string(kMoeBody) + R"json(}})json");
+                         std::string(kMoeBody) + kQwen4MoeExtra + R"json(}})json");
         auto st = shelf::qwen_hybrid::check_config_identity((g_root / "qwen4_moe_text").string());
         check(st.ok(), "standalone qwen4_moe_text identity is accepted");
-        auto moe = read_qwen35_moe_text_config((g_root / "qwen4_moe_text").string());
-        check(moe.ok(), "qwen4_moe_text parses through MoE text config");
+        auto moe = shelf::qwen4::moe::read_qwen4_moe_text_config((g_root / "qwen4_moe_text").string());
+        check(moe.ok(), "qwen4_moe_text parses through the Qwen4 MoE config");
     }
     {
         write_config("qwen4_moe_vision_wrap",
                      R"json({"model_type":"qwen4_moe","vision_config":{"model_type":"qwen4_moe_vision"},"text_config":{"model_type":"qwen4_moe_text",)json" +
-                         std::string(kMoeBody) + R"json(}})json");
+                         std::string(kMoeBody) + kQwen4MoeExtra + R"json(}})json");
         auto st =
             shelf::qwen_hybrid::check_config_identity((g_root / "qwen4_moe_vision_wrap").string());
         check(st.ok(), "qwen4_moe wrapper with qwen4_moe_text is accepted");
-        auto moe = read_qwen35_moe_text_config((g_root / "qwen4_moe_vision_wrap").string());
-        check(moe.ok(), "qwen4_moe wrapper parses through MoE text config");
+        auto moe = shelf::qwen4::moe::read_qwen4_moe_text_config((g_root / "qwen4_moe_vision_wrap").string());
+        check(moe.ok(), "qwen4_moe wrapper parses through the Qwen4 MoE config");
     }
     {
         write_config("qwen4_moe_vision_direct",
                      R"json({"model_type":"qwen4_moe_vision","text_config":{"model_type":"qwen4_moe_text",)json" +
-                         std::string(kMoeBody) + R"json(}})json");
+                         std::string(kMoeBody) + kQwen4MoeExtra + R"json(}})json");
         auto st = shelf::qwen_hybrid::check_config_identity(
             (g_root / "qwen4_moe_vision_direct").string());
         check(st.ok(), "qwen4_moe_vision root identity is accepted");

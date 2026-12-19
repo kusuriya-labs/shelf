@@ -105,9 +105,8 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_MOE_TOKEN_ACTIVATE` | `0` | runtime | `1` で grouped EXL3 の入力回転をトークン単位に切り替える。CPU エキスパートや可変ブロック配置を使う場合は対象外 |
 | `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | runtime | `0` で MoE prefill における `down_proj` エピローグの決定論的トークン順パック結合および 2 GPU の `PairIntra` と 4 GPU の 2-Shot `ti8` AllReduce への `moe_combine` 融合を無効化する |
 | `SHELF_DISABLE_MOE_SHARED_OVERLAP` | 未設定 | runtime | `0` 以外の空でない値を設定すると `SHELF_MOE_SHARED_OVERLAP` の指定より優先して共有エキスパート並列実行を無効化する（後方互換） |
-| `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で MoE の単一行 decode 用 Persistent-M1 経路（Qwen3.5 MoE）を無効にする |
+| `SHELF_MOE_PERSISTENT` | `1` | runtime | `0` で MoE の単一行 decode 用 Persistent-M1 経路を無効にする |
 | `SHELF_MOE_B1_OPT` | `1` | runtime | `0` で MoE の B=1 最適化経路を無効にする |
-| `SHELF_QWEN35MOE_FAST_DECODE` | `1` | runtime | 対応形状の Qwen3.5/3.6 MoE EXL3-INT8 で、単一リクエストの AR decode 融合を有効にする。`0` で既存経路に戻す。Persistent-M1 の切り替えとは独立 |
 
 ## 4. HIP Graph・GDN・RotG4 KV・PLaMo 3 制御
 
@@ -151,7 +150,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_MTP_DRAFT_HEAD_SCREEN_HOT` | `16` | compute / server / bench | `bit2` 時の精査ブロック数の上限。十進整数を 8〜64 に制限し、不正な入力は 16 とする。既存のドラフト精査数と語彙ブロック数を超えない |
 | `SHELF_MTP_COARSE_HEAD_KEEP` | 未設定 | compute / server / runtime | 設定時は MTP ドラフト側の 6-bit 精査ブロック数を `SHELF_HEAD_SCREEN_HOT` より優先して上書きする |
 | `SHELF_MTP_KV_DTYPE` | 未設定 | compute / server / runtime | MTP ドラフター専用 KV キャッシュ形式を `bf16` / `fp8` / `rotg4` で上書きする（未設定・空文字・未対応値では target が `rotg4` のとき既定で `fp8`、それ以外は target と同一） |
-| `SHELF_MOE_SERIAL_VERIFY` | `0` | compute | `1` で qwen35moe と Qwen4-35B-A3B の単発 greedy 生成時に、MTP とツリーを使わない DFlash2 の候補を 1 行ずつ検証する。既定では候補をまとめて検証する |
+| `SHELF_MOE_SERIAL_VERIFY` | `0` | compute | `1` で Qwen4-35B-A3B / Qwen4Exp の単発 greedy 生成時に、MTP とツリーを使わない DFlash2 の候補を 1 行ずつ検証する。既定では候補をまとめて検証する |
 | `SHELF_PLAMO_HIP_GRAPH` | `1` | runtime | `0` で PLaMo 3 の c=1 decode HIP graph を無効にする |
 | `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一要求・単一トークン decode を標準経路に戻す。BF16 KV キャッシュのみ対応 |
 | `SHELF_PLAMO3_MEGAKERNEL_DEBUG` | 未設定 | runtime | 設定すると PLaMo 3 persistent decode が適用されなかった理由を stderr へ出力する |
@@ -224,7 +223,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_MOE_CPU_GPU_MIN_ROWS` | `32` | runtime | GPU へ回すホスト側エキスパートの最小ルート数 |
 | `SHELF_MOE_CPU_RESERVE_MIB` | `4096` | loader | 自動配置時に KV・ワークスペース用に残す VRAM（MiB） |
 | `SHELF_MOE_CPU_PROFILE` | `0` | runtime | `1` で CPU 処理時間、GPU の並列区間・待ち時間・直列区間（Doorbell の GPU 時計）、CPU と GPU の担当エキスパート数を集計し、終了時に標準エラーへ出力する |
-| `SHELF_MOE_HOST_EXPERTS` | `0` | compute / server / bench / runtime | 層あたり host メモリに退避する routed expert 数（`--moe-host-experts`、Qwen4Exp / Qwen4Moe / qwen35moe） |
+| `SHELF_MOE_HOST_EXPERTS` | `0` | compute / server / bench / runtime | 層あたり host メモリに退避する routed expert 数（`--moe-host-experts`、Qwen4Exp / Qwen4Moe） |
 | `SHELF_MOE_CACHE_SWAP_BUDGET` | `96` | compute / bench / runtime | expert キャッシュの swap 予算（`--moe-cache-swap-budget`） |
 | `SHELF_MOE_CACHE_MIN_GAIN` | `150` | compute / bench / runtime | swap を発火する最小頻度利得（`--moe-cache-min-gain`） |
 | `SHELF_MOE_CACHE_REBALANCE_STEPS` | `4` | compute / bench / runtime | 再配置の間隔 step 数（`--moe-cache-rebalance-steps`） |

@@ -261,7 +261,6 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/ple_conv.hip
     src/shelf/kernels/fused/ple_gather.hip
     src/shelf/kernels/fused/qsa_key_cache.hip
-    src/shelf/kernels/fused/moe/hybrid_decode.hip
     src/shelf/kernels/fused/mtp_batch_ops.hip
     src/shelf/kernels/fused/silu_scale.hip
     src/shelf/kernels/fused/tp_combine.hip
@@ -483,7 +482,6 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/paged_attention_dispatch.hip
     src/shelf/inference/execution/physical_launch.hip
     src/shelf/inference/execution/program_executor.hip
-    src/shelf/inference/execution/moe_hybrid_decode.hip
     src/shelf/inference/execution/weight_slot_validation.cpp
     src/shelf/inference/execution/rope_dispatch.hip
     src/shelf/inference/execution/sampling_dispatch.hip
@@ -508,18 +506,6 @@ set(
     src/shelf/models/qwen35/model/qwen35_model.cpp
     src/shelf/models/qwen35/model/looped_adapter.cpp
     src/shelf/models/qwen35/model/lower_to_primitives.cpp
-    src/shelf/models/qwen35/moe/model/qwen35moe_config.cpp
-    src/shelf/models/qwen35/moe/model/tensor_parallel_context.cpp
-    src/shelf/models/qwen35/moe/model/lower_to_primitives.cpp
-    src/shelf/models/qwen35/moe/model/executor_footprint.cpp
-    src/shelf/models/qwen35/moe/model/qwen35moe_model.cpp
-    src/shelf/models/qwen35/moe/weights/moe_weight_plan.cpp
-    src/shelf/models/qwen35/moe/weights/moe_expert_load.cpp
-    src/shelf/models/qwen35/moe/weights/moe_tensor_parallel_plan.cpp
-    src/shelf/models/qwen35/moe/weights/qwen35moe_model_load.cpp
-    src/shelf/models/qwen35/moe/weights/tp_rank_model.cpp
-    src/shelf/models/qwen35/moe/weights/pipeline_stage_model.cpp
-    src/shelf/models/qwen35/moe/weights/expert_residency.cpp
 )
 
 # Family-neutral model connection layer: the checkpoint identity gate and the Graph

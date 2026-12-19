@@ -168,19 +168,12 @@ class ServerMtpDefaultTest(unittest.TestCase):
             self.assertIn(expected_flag, argv)
             self.assertIn("--ngram-stats", argv)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            opts = server.parse_args(["--model-dir", str(root), "--mtp-dir", str(root)])
-            argv = server.build_compute_argv(opts)
-            self.assertIn("--mtp", argv)
-            self.assertEqual(argv[argv.index("--mtp-dir") + 1], str(root))
-            for bad in (
-                ["--model-dir", str(root), "--no-mtp", "--mtp-dir", str(root)],
-                ["--model-dir", str(root), "--mtp", "--mtp-drafts", "0"],
-                ["--model-dir", str(root), "--no-mtp", "--mtp-drafts", "2"],
-            ):
-                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    server.parse_args(bad)
+        for bad in (
+            ["--model-dir", "unused", "--mtp", "--mtp-drafts", "0"],
+            ["--model-dir", "unused", "--no-mtp", "--mtp-drafts", "2"],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                server.parse_args(bad)
 
         self.assertEqual(server.resolve_default_max_seq_len_target(
             {"model_type": "plamo3", "window_size": 1024}, "auto", is_plamo=True), (1024, True))

@@ -23,7 +23,7 @@ void check(bool condition, const char* message) {
     }
 }
 
-// Values from the plan contract of docs/developer/qwen35moe.md §6, computed by hand.
+// Values from the grouped-row capacity contract, computed by hand.
 void check_capacity_contract() {
     check(rt::grouped_slot_count(1, {256, 8}) == 8u, "one token selects 8 slots");
     check(rt::grouped_row_tile_count(1, {256, 8}) == 8u,

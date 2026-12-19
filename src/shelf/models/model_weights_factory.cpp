@@ -6,7 +6,6 @@
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
@@ -85,9 +84,7 @@ ModelFamily model_family(const LoadedModelWeights& loaded) noexcept {
     if (std::holds_alternative<shelf::hunyuan_dense::ModelWeights>(loaded))
         return ModelFamily::HunyuanDense;
     if (std::holds_alternative<shelf::plamo3::ModelWeights>(loaded)) return ModelFamily::Plamo3;
-    return std::holds_alternative<shelf::qwen35::moe::Qwen35MoeModelWeights>(loaded)
-        ? ModelFamily::Moe
-        : ModelFamily::Dense;
+    return ModelFamily::Dense;
 }
 
 ModelFamily family_of(const ModelClassification& classification) noexcept {
@@ -96,8 +93,6 @@ ModelFamily family_of(const ModelClassification& classification) noexcept {
             return ModelFamily::Qwen4Exp;
         case CheckpointContract::Qwen4Moe:
             return ModelFamily::Qwen4Moe;
-        case CheckpointContract::Qwen35Moe:
-            return ModelFamily::Moe;
         case CheckpointContract::Plamo3:
             return ModelFamily::Plamo3;
         case CheckpointContract::HunyuanDense:
@@ -152,7 +147,9 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
         classification.ffn = FfnKind::Dense;
         return classification;
     }
-    auto experts = shelf::qwen35::moe::read_declared_num_experts(model_dir);
+    auto identity = check_config_identity(model_dir);
+    if (!identity.ok()) return identity;
+    auto experts = shelf::qwen_hybrid::read_text_config_sizes(model_dir, {"num_experts"});
     if (!experts.ok()) return experts.status();
     auto ple = shelf::qwen_hybrid::has_text_config_key(model_dir, "ple_layer_ids");
     if (!ple.ok()) return ple.status();
@@ -179,10 +176,12 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
         }
         return classification;
     }
+    if (experts.value()[0] != 0u) {
+        return Status::unsupported("Qwen3.5 MoE checkpoints are not supported", __FILE__, __LINE__);
+    }
     classification.architecture = ModelArchitecture::Qwen35;
-    classification.ffn = experts.value() > 0u ? FfnKind::Moe : FfnKind::Dense;
-    classification.checkpoint = experts.value() > 0u ? CheckpointContract::Qwen35Moe
-                                                     : CheckpointContract::Qwen35Dense;
+    classification.ffn = FfnKind::Dense;
+    classification.checkpoint = CheckpointContract::Qwen35Dense;
     return classification;
 }
 
@@ -247,26 +246,6 @@ Result<LoadedModelWeights> load_model_weights(
                 "Qwen4Exp checkpoints use the qwen4exp load path, not the compute "
                 "LoadedModel family",
                 __FILE__, __LINE__);
-        case ModelFamily::Moe: {
-            if (options.stage.enabled) {
-                return Status::unsupported(
-                    "a model with grouped experts has no pipeline stage weight load", __FILE__,
-                    __LINE__);
-            }
-            shelf::qwen35::moe::Qwen35MoeLoadOptions moe_options;
-            static_cast<shelf::weights::ModelLoadOptions&>(moe_options) =
-                static_cast<const shelf::weights::ModelLoadOptions&>(options);
-            moe_options.load_mtp_layers = options.load_mtp_layers;
-            auto config = shelf::qwen35::moe::read_qwen35_moe_text_config(model_dir);
-            if (!config.ok()) return config.status();
-            auto weights = shelf::qwen35::moe::load_qwen35moe_weights(model_dir, arena, stream,
-                                                                    moe_options);
-            if (!weights.ok()) return weights.status();
-            Status valid = shelf::qwen35::moe::validate_qwen35moe_weights(weights.value(),
-                                                                        config.value());
-            if (!valid.ok()) return valid;
-            return LoadedModelWeights{weights.release()};
-        }
         case ModelFamily::Dense: {
             auto config = shelf::qwen35::read_qwen35_text_config(model_dir);
             if (!config.ok()) return config.status();

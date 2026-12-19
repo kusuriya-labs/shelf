@@ -390,7 +390,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     const auto t_load_start = std::chrono::steady_clock::now();
     auto model_result = models::LoadedModel::load(
         state.config_.model_dir, *state.arena_, state.stream_, state.config_.verify_weights,
-        state.config_.mtp, state.config_.mtp_dir);
+        state.config_.mtp);
     if (!model_result.ok()) {
         return model_result.status();
     }

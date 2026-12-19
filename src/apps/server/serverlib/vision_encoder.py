@@ -91,7 +91,6 @@ MAX_VISION_HEAD_DIM = 80
 SUPPORTED_VISION_MODEL_TYPES = frozenset({
     "qwen4_moe_vision",
     "qwen4_vision",
-    "qwen3_5_moe_vision",
     "qwen3_5_vision",
 })
 

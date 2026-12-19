@@ -287,9 +287,9 @@ void test_stop_tokens_over_eight_contracts() {
     {
         std::ofstream cfg(qwen_dir / "config.json");
         cfg << R"({
-  "model_type": "qwen3_5_moe",
+  "model_type": "qwen3_5",
   "text_config": {
-    "model_type": "qwen3_5_moe_text",
+    "model_type": "qwen3_5_text",
     "vocab_size": 4096,
     "hidden_size": 128,
     "num_hidden_layers": 2,

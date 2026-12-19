@@ -728,7 +728,6 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     config.tp = 1u;
     config.pipeline_parallel = 1u;
     config.mtp = sv.mode == ServeMode::Mtp;
-    config.mtp_dir = opts.mtp_dir;
     config.mtp_serve = true;
     config.sampled_ids_only = true;
     config.require_exact_logits = false;
@@ -871,7 +870,7 @@ int run_single_gpu_standard_suite(const SuiteOptions& opts,
 
     const auto load_start = std::chrono::steady_clock::now();
     auto model_result = shelf::models::LoadedModel::load(
-        opts.model_dir, *arena, stream, false, need_mtp_weights, opts.mtp_dir);
+        opts.model_dir, *arena, stream, false, need_mtp_weights);
     if (!model_result.ok()) {
         error = "model load failed: " + model_result.status().message();
         (void)arena->shutdown();
@@ -1224,7 +1223,6 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
     config.tp = static_cast<uint32_t>(opts.tp);
     config.pipeline_parallel = 1u;
     config.mtp = any_mtp;
-    config.mtp_dir = opts.mtp_dir;
     config.mtp_serve = true;
     config.sampled_ids_only = !any_quality;
     config.require_exact_logits = any_quality;

@@ -5,7 +5,6 @@
 #include <shelf/models/inkling2/executor.h>
 #include <shelf/models/plamo3/weights/model_weights.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
-#include <shelf/models/qwen35/moe/weights/qwen35moe_model_load.h>
 
 #include <hip/hip_runtime.h>
 
@@ -36,7 +35,6 @@ enum class FfnKind : std::uint8_t {
 // the runtime, and it says nothing about the weight encoding.
 enum class CheckpointContract : std::uint8_t {
     Qwen35Dense,
-    Qwen35Moe,
     Qwen4Exp,
     Qwen4Moe,
     Plamo3,
@@ -55,7 +53,6 @@ struct ModelClassification {
 // public `LoadedModel::family()` API. New code uses the three axes above.
 enum class ModelFamily : std::uint8_t {
     Dense,
-    Moe,
     Qwen4Exp,
     Qwen4Moe,
     Plamo3,
@@ -66,7 +63,6 @@ enum class ModelFamily : std::uint8_t {
 
 using LoadedModelWeights = std::variant<
     shelf::qwen35::Qwen35ModelWeights,
-    shelf::qwen35::moe::Qwen35MoeModelWeights,
     shelf::plamo3::ModelWeights,
     shelf::hunyuan_dense::ModelWeights,
     shelf::inkling2::ModelWeights>;
@@ -84,10 +80,8 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir);
 Result<ModelFamily> probe_model_dir(const std::string& model_dir);
 
 // Reads config.json, loads with that family's loader, and runs that family's validation.
-// A dense checkpoint is rejected by the MoE loader and an MoE checkpoint by the dense
-// loader, so the probe cannot silently pick the wrong path. The options are the dense
-// ones; a pipeline stage is rejected for a model with grouped experts instead of being
-// ignored. This module does not decide how a model runs on the GPU.
+// The probe rejects unsupported checkpoints instead of silently selecting a dense loader.
+// This module does not decide how a model runs on the GPU.
 Result<LoadedModelWeights> load_model_weights(
     const std::string& model_dir,
     gpu::GpuArena& arena,

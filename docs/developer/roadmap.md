@@ -117,8 +117,6 @@ PP の layer split・host hand-off・E2E は実装済み。以下は未対応ま
 - stage 0 の KV page 数に全 stage を合わせる制約の解消
   （非対称 layer 分割または stage ごとの page 数指定）。
 - dense checkpoint の PP=2 prefill / decode を warmup + 複数 run で測る。
-  grouped expert（Qwen3.6-35B-A3B）の PP=2 は E2E で prompt 512 / 1024 / 1943 token を
-  2 run ずつ測り `docs/perf/current.md` へ記録済み。
 
 ## 10. 階層 KV キャッシュ（`kv-tier` / L3 オフロード）
 

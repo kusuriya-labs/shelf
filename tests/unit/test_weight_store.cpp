@@ -244,7 +244,7 @@ static void test_hf_mxfp4_fused_and_offload(const fs::path& root,
                                             hipStream_t stream) {
     const fs::path dir = root / "hf_mxfp4";
     const std::string cfg =
-        R"({"model_type":"qwen3_5_moe","quantization_config":{"quant_method":"quark","global_quant_config":{"weight":{"dtype":"fp4","qscheme":"per_group","group_size":32,"scale_format":"e8m0","is_dynamic":false}}}})";
+        R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"quark","global_quant_config":{"weight":{"dtype":"fp4","qscheme":"per_group","group_size":32,"scale_format":"e8m0","is_dynamic":false}}}})";
     std::vector<TensorEntry> entries;
     std::vector<std::uint8_t> codes(64u * 64u, 0x22u);
     std::vector<std::uint8_t> scales(64u * 4u, 127u);
@@ -289,7 +289,7 @@ static void test_hf_exl3_and_cpu_nmajor(const fs::path& root,
                                         hipStream_t stream) {
     const fs::path dir = root / "hf_exl3";
     const std::string cfg =
-        R"({"model_type":"qwen3_5_moe","quantization_config":{"quant_method":"exl3"}})";
+        R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"exl3"}})";
     const std::size_t n = 128u;
     const std::size_t k = 128u;
     const std::size_t ka = 4u;

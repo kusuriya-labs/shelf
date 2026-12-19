@@ -1,10 +1,12 @@
 from __future__ import annotations
 from typing_extensions import override
 import os
+import json
 import torch
 
 from ..model.config import Config, no_default
 from ..model.model import Model
+from ..util.rope import RopeStyle
 from ..modules import (
     RMSNorm,
     Embedding,
@@ -21,10 +23,11 @@ from ..modules import (
 from ..modules.gated_rmsnorm import GatedRMSNorm
 from ..modules.qsa_indexer import QSAIndexer
 from ..modules.attn import prepare_for_attn
-from .qwen3_5 import Qwen3_5VLMoeBaseConfig
+from .qwen3_5 import read_qwen3_5_layer_types
+from .qwen3_vl import read_qwen3_vl_vision_config, read_qwen3_vl_pp_config
 from .qwen4_exp_mtp import Qwen4ExpMTPModel
 
-# Qwen3.8-Flash-Next (qwen4_exp): Qwen3.5-MoE lineage with QSA sparse full-attention layers
+# Qwen3.8-Flash-Next (qwen4_exp): QSA sparse full-attention layers
 # (indexer-selected 4-token blocks over standard GQA), low-rank gated-residual hyper-connections
 # in place of input/post layernorms (4 fp32 streams, elementwise mixing), a sigmoid-gated GDN
 # output norm, and a PLE layer injecting hashed n-gram embeddings (51.2B-row table, streamed
@@ -32,7 +35,100 @@ from .qwen4_exp_mtp import Qwen4ExpMTPModel
 # the combine-less hyper_connection_mixer collapses the streams before the head.
 
 
-class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
+class Qwen4ExpBaseConfig(Config):
+
+    def __init__(
+        self,
+        directory: str,
+        text_cfg: str | None = "text_config",
+        text_model = None,
+        vision_model = None,
+        mtp_model = None,
+        **kwargs,
+    ):
+        super().__init__(
+            directory,
+            ({"text": text_model} if text_model else {}) |
+            ({"vision": vision_model} if vision_model else {}) |
+            ({"mtp": mtp_model} if mtp_model else {}),
+            **kwargs
+        )
+
+        def pfx(key):
+            nonlocal text_cfg
+            return key if not text_cfg else f"{text_cfg}->{key}"
+
+        # Attention params
+        self.head_dim = self.read_cfg(int, pfx("head_dim"), None)
+        self.hidden_size = self.read_cfg(int, pfx("hidden_size"), no_default)
+        self.num_q_heads = self.read_cfg(int, pfx("num_attention_heads"), no_default)
+        self.num_kv_heads = self.read_cfg(int, pfx("num_key_value_heads"), self.num_q_heads)
+        self.full_attention_interval = self.read_cfg(int, pfx("full_attention_interval"), 4)
+
+        if not self.head_dim:
+            self.head_dim = self.hidden_size // self.num_q_heads
+
+        # Linear attn params
+        self.linear_conv_kernel_dim = self.read_cfg(int, pfx("linear_conv_kernel_dim"), 4)
+        self.linear_num_key_heads = self.read_cfg(int, pfx("linear_num_key_heads"), 16)
+        self.linear_num_value_heads = self.read_cfg(int, pfx("linear_num_value_heads"), 32)
+        self.linear_key_head_dim = self.read_cfg(int, pfx("linear_key_head_dim"), 128)
+        self.linear_value_head_dim = self.read_cfg(int, pfx("linear_value_head_dim"), 128)
+
+        # MLP params
+        self.assert_cfg(str, pfx("hidden_act"), "silu", True)
+        self.assert_cfg(bool, pfx("norm_topk_prob"), True, True)
+        self.moe_intermediate_size = self.read_cfg(int, pfx("moe_intermediate_size"), no_default)
+        self.num_experts = self.read_cfg(int, pfx("num_experts"), no_default)
+        self.num_experts_per_tok = self.read_cfg(int, pfx("num_experts_per_tok"), no_default)
+        self.shared_expert_intermediate_size = self.read_cfg(int, pfx("shared_expert_intermediate_size"), 512)
+
+        # Norms
+        self.rms_norm_eps = self.read_cfg(float, pfx("rms_norm_eps"), no_default)
+
+        # Layers
+        self.num_hidden_layers = self.read_cfg(int, pfx("num_hidden_layers"), no_default)
+        self.tie_word_embeddings = self.read_cfg(bool, "tie_word_embeddings", False)
+        self.layer_types = read_qwen3_5_layer_types(
+            self,
+            text_cfg,
+            self.num_hidden_layers,
+            self.full_attention_interval,
+        )
+
+        # RoPE
+        self.rope_settings = self.read_rope_settings_default(
+            RopeStyle.NEOX,
+            default_rope_theta = 10000000,
+            config_dict = self.read_cfg(dict, text_cfg, no_default) if text_cfg else None
+        )
+
+        # Vision model settings
+        if vision_model:
+            read_vision_config = self.read_cfg(dict, "vision_config", no_default)
+            self.vision = read_qwen3_vl_vision_config(read_vision_config)
+
+            prep_path = os.path.join(self.directory, "preprocessor_config.json")
+            with open(prep_path, encoding = "utf8") as f:
+                read_prep_config = json.load(f)
+            self.vision_pp = read_qwen3_vl_pp_config(read_prep_config)
+
+            self.vision_start_token_id = self.read_cfg(int, "vision_start_token_id", 151652)
+            self.vision_end_token_id = self.read_cfg(int, "vision_end_token_id", 151653)
+        else:
+            self.vision = None
+            self.vision_pp = None
+
+        # MTP (multi-token prediction) head — informational; head loaded as separate draft model
+        self.mtp_num_hidden_layers = self.read_cfg(int, pfx("mtp_num_hidden_layers"), 0)
+        self.mtp_use_dedicated_embeddings = self.read_cfg(bool, pfx("mtp_use_dedicated_embeddings"), False)
+        if self.mtp_num_hidden_layers == 0:
+            self.model_classes.pop("mtp", None)   # only registered by the configs that pass an mtp_model
+
+        assert not self.mtp_use_dedicated_embeddings, "MTP dedicated embeddings not currently supported"
+
+
+class Qwen4ExpConfig(Qwen4ExpBaseConfig):
     arch_string = "Qwen4ExpForConditionalGeneration"
 
     def __init__(
@@ -42,8 +138,7 @@ class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
         **kwargs,
     ):
         from .qwen3_vl import Qwen3VLVisionModel
-        # Identical tower to Qwen3.5 (HF: Qwen4ExpVisionModel subclasses Qwen3_5MoeVisionModel
-        # with no changes; no deepstack). Text-only checkpoints (converted dirs without a
+        # The vision tower has no deepstack. Text-only checkpoints (converted dirs without a
         # transplanted tower) are detected by the missing preprocessor config
         has_vision = os.path.exists(os.path.join(directory, "preprocessor_config.json"))
         super().__init__(

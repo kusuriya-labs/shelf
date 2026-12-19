@@ -121,17 +121,6 @@ std::string qwen35_dense_cfg_json(std::size_t head_dim) {
            R"("layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}})";
 }
 
-std::string qwen35_moe_cfg_json() {
-    return R"({"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text",)"
-           R"("hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,)"
-           R"("num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,)"
-           R"("linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,)"
-           R"("linear_conv_kernel_dim":4,"vocab_size":248320,"rms_norm_eps":1e-6,)"
-           R"("max_position_embeddings":262144,"num_experts":256,"num_experts_per_tok":8,)"
-           R"("moe_intermediate_size":512,"shared_expert_intermediate_size":512,)"
-           R"("layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}})";
-}
-
 std::string plamo3_cfg_json() {
     return R"({"model_type":"plamo3","num_hidden_layers":1,"hidden_size":2,)"
            R"("num_attention_heads":1,"num_key_value_heads":1,"head_dim":2,)"
@@ -396,22 +385,6 @@ void test_qwen35_manifest_and_other_families(const fs::path& root) {
         write_safetensors_header(q35_manifest / "model.safetensors", {"data0"});
         auto r_stale = run_pipeline({"shelf-compute", "--model-dir", q35_manifest.string()});
         check(r_stale.default_rc == 0 && !r_stale.opt.mtp, "stale manifest-mapped mtp rejected");
-    }
-
-    const fs::path q35_moe = write_cfg(root, "q35_moe", qwen35_moe_cfg_json());
-    write_index(q35_moe, {"model.language_model.embed_tokens.weight"});
-    const fs::path ext_mtp_dir = root / "ext_mtp";
-    fs::create_directories(ext_mtp_dir);
-    {
-        auto r = run_pipeline({"shelf-compute", "--model-dir", q35_moe.string(),
-                               "--mtp-dir", ext_mtp_dir.string()});
-        check(r.default_rc == 0 && r.opt.mtp && !r.opt.mtp_auto &&
-              r.opt.mtp_mode == shelf::models::MtpMode::ForceOn,
-              "--mtp-dir implies ForceOn without explicit --mtp");
-        auto r_no = run_pipeline({"shelf-compute", "--model-dir", q35_moe.string(),
-                                  "--no-mtp", "--mtp-dir", ext_mtp_dir.string()});
-        check(r_no.validate_rc == shelf::app::kComputeParseError,
-              "--no-mtp --mtp-dir rejected");
     }
 
     const fs::path q35_hd128 = write_cfg(root, "q35_hd128", qwen35_dense_cfg_json(128u));

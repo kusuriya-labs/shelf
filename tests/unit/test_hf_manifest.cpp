@@ -134,8 +134,8 @@ static std::string quark_config_json(int64_t group_size = 32,
                                      const char* weight_dtype = "fp4",
                                      const char* qscheme = "per_group",
                                      const char* weight_format = "real_quantized") {
-    std::string json = std::string("{\"model_type\":\"qwen3_5_moe\",\"tie_word_embeddings\":false,")
-        + "\"text_config\":{\"model_type\":\"qwen3_5_moe_text\",\"num_hidden_layers\":2,"
+    std::string json = std::string("{\"model_type\":\"qwen4_moe\",\"tie_word_embeddings\":false,")
+        + "\"text_config\":{\"model_type\":\"qwen4_moe_text\",\"num_hidden_layers\":2,"
         + "\"num_experts\":256,\"moe_intermediate_size\":512},"
         + "\"quantization_config\":{\"quant_method\":\"quark\",\"version\":\"0.13\","
         + "\"global_quant_config\":{\"weight\":{"

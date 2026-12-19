@@ -3,13 +3,11 @@
 checkpoint の MTP block（`mtp.*`）を drafter として使う compute / serve 経路である。
 DFlash2 とは排他的で、`--mtp` を指定したときだけ有効になる。
 
-MTP block は checkpoint が `mtp.*` として持つ tensor から作り、dense model、qwen35moe、Qwen4Exp で
+MTP block は checkpoint が `mtp.*` として持つ tensor から作り、dense model、Qwen4Exp で
 load / lower / 実行できる。MTP block を持たない checkpoint で `--mtp` を指定すると
 `LoadedModel::mtp_drafter_input` が `unsupported` を返す。dense model は
 `--tensor-parallel 2` と併用できる。`--pipeline-parallel 2` と `--dump-logits` との併用は
 起動時に拒否する。
-
-qwen35moe の重みの形式と外部 MTP の読み込みは [qwen35moe.md](qwen35moe.md#mtp-block) を参照。
 
 ## 自律ドラフトの共有メモリ
 
@@ -149,7 +147,7 @@ MTP block 自身の `mtp_exl3_linear_shape` で staging plane を見積もる。
 同じ drafter runtime 予算と共有 GDN history / compact log を計上するため、rank 間で
 予約量の整合が保たれる。
 
-qwen35moe の MTP は単一 GPU 用である。qwen4exp の TP 構成ごとの対応範囲は[マルチ GPU 実行](multi-gpu.md)、実測条件は[性能の記録](../perf/current.md)を参照。
+qwen4exp の TP 構成ごとの対応範囲は[マルチ GPU 実行](multi-gpu.md)、実測条件は[性能の記録](../perf/current.md)を参照。
 
 qwen4exp の単発生成と serve は、分割した MTP block と target の語彙射影を各 rank で共有する。
 各 drafter executor は target と同じ rank の TP コンテキストで実行計画を作り、coordinator の

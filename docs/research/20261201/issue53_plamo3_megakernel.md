@@ -42,7 +42,7 @@ Graph ON のカーネル実行時間合計 4.57 ms/token のうち、`group_gemm
 
 ## 実装
 
-- Qwen3.5 MoE の [Persistent-M1](../20261130/qwen35moe_persistent_m1.md) を参考に、64 CTA × 256 スレッドの cooperative launch に 24 層をまとめた。デバイスの cooperative launch と常駐可能数を確認する。CTA 間同期は到着数と世代番号を使い、両方を各起動前にストリーム上で初期化する。
+- Persistent-M1 の設計を参考に、64 CTA × 256 スレッドの cooperative launch に 24 層をまとめた。デバイスの cooperative launch と常駐可能数を確認する。CTA 間同期は到着数と世代番号を使い、両方を各起動前にストリーム上で初期化する。
 - Q/K/V と Gate/Up は、同じグリッド上で行列ごとにタイルを割り当てる。EXL3 の 4/5 bit と標準経路の split-K、BF16 中間丸めを維持する。Q/K の出力回転・head norm・RoPE、K/V のページ書き込み、Gate/Up の出力回転・SwiGLU・Down の入力回転をそれぞれまとめた。
 - ページ表、KV プール、RoPE の周波数表と YaRN スケールは既存 executor から受け取る。標準の最大文脈長が 2048 トークンなので、範囲内では full/sliding 両層で同じ因果範囲を参照し、RoPE の表とスケールだけが異なる。2048 を超える可視範囲は候補経路に入れない。prefill、複数行、FP8/Octave KV、対象外の重みレイアウトは従来の処理に委ねる。
 - 一時領域は executor の既存 attention partial workspace を再利用する。Graph に取り込むのは固定アドレスで、position と sequence slot は実行時にデバイスから読む。埋め込み、出力 gather、final norm、8 bit LM head、サンプリングは標準経路のまま。

@@ -243,8 +243,6 @@ void check_family_definition_only(const fs::path& root) {
     };
     for (const auto& dir : {root / "include/shelf/models/qwen35",
                             root / "src/shelf/models/qwen35",
-                            root / "include/shelf/models/qwen35/moe",
-                            root / "src/shelf/models/qwen35/moe",
                             root / "include/shelf/models/qwen4",
                             root / "src/shelf/models/qwen4"}) {
         for (const auto& file : scan(dir)) {
@@ -473,8 +471,8 @@ void check_removed_family_surfaces(const fs::path& root) {
              root / "src/shelf/models/qwen4exp",
              root / "include/shelf/models/qwen4moe",
              root / "src/shelf/models/qwen4moe",
-             root / "include/shelf/models/qwen35moe",
-             root / "src/shelf/models/qwen35moe",
+             root / "include/shelf/models/qwen35/moe",
+             root / "src/shelf/models/qwen35/moe",
              root / "include/shelf/models/common/qwen4_hybrid",
              root / "src/shelf/models/common/qwen4_hybrid"}) {
         if (fs::exists(dir)) {
@@ -484,9 +482,8 @@ void check_removed_family_surfaces(const fs::path& root) {
         }
     }
     const std::vector<const char*> forbidden = {
-        "shelf_qwen4_hybrid", "shelf_qwen4exp", "shelf_qwen4moe",
-        "shelf_qwen35moe",
-        "models/qwen4exp/", "models/qwen4moe/", "models/qwen35moe/",
+        "shelf_qwen4_hybrid", "shelf_qwen4exp", "shelf_qwen4moe", "shelf_qwen35moe",
+        "models/qwen4exp/", "models/qwen4moe/", "models/qwen35moe/", "models/qwen35/moe/",
         "models/common/qwen4_hybrid/",
     };
     const std::vector<fs::path> dirs = {
@@ -505,7 +502,7 @@ void check_removed_family_surfaces(const fs::path& root) {
     }
     // The checkpoint identity strings stay valid; only the internal names are removed.
     const std::string identity = read_file(root / "src/shelf/models/common/model_identity.cpp");
-    for (const char* needle : {"\"qwen4_exp\"", "\"qwen4_moe\"", "\"qwen3_5_moe\""}) {
+    for (const char* needle : {"\"qwen4_exp\"", "\"qwen4_moe\""}) {
         if (!contains(identity, needle)) {
             fail(std::string("identity allowlist lost ") + needle);
         } else {

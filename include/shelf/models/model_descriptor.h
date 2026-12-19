@@ -32,9 +32,6 @@ namespace shelf::qwen35 {
 class Qwen35Model;
 struct LoopedAdapterWeights;
 }
-namespace shelf::qwen35::moe {
-class Qwen35MoeModel;
-}
 namespace shelf::qwen4 {
 struct Qwen4LoopedAdapterWeights;
 }
@@ -98,7 +95,6 @@ struct ModelLoadConfig {
     std::string model_dir;
     bool verify_payload_crc = false;
     bool load_embedded_drafter = false;
-    std::string external_drafter_dir;
     std::string loop_adapter_path;
     std::uint32_t loop_depth = 1u;
     std::uint32_t moe_host_experts = 0u;
@@ -191,7 +187,6 @@ public:
     virtual std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept = 0;
 
     virtual const shelf::qwen35::Qwen35Model* dense_model() const noexcept { return nullptr; }
-    virtual const shelf::qwen35::moe::Qwen35MoeModel* moe_model() const noexcept { return nullptr; }
     virtual const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const noexcept { return nullptr; }
     virtual const shelf::qwen4::moe::Qwen4MoeModel* qwen4moe_model() const noexcept { return nullptr; }
     virtual const shelf::qwen35::LoopedAdapterWeights* looped_adapter() const noexcept {
@@ -248,7 +243,6 @@ Status validate_session_config(const ModelCapabilities& caps,
                                const ModelRuntimeRequest& request);
 
 std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen35::Qwen35Model& model);
-std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen35::moe::Qwen35MoeModel& model);
 std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen4::exp::Qwen4ExpModel& model);
 std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen4::moe::Qwen4MoeModel& model);
 

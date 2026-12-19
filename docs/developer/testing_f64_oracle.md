@@ -3,7 +3,7 @@
 ## 概要
 
 - https://github.com/mjsabby/qwen35-f64-oracle
-- Qwen3.5 / Qwen3.6 ファミリー（hybrid GDN + full attention、MoE、MTP 含む）を
+- Qwen3.5 ファミリー（hybrid GDN + full attention、Dense / MTP を含む）を
   純粋 IEEE f64 で実行する自己完結 CPU 実装。tokenizer を除き依存なし
   (safetensors mmap reader / json native、AVX-512 / scalar が同一の固定 reduction 順序)。
 - bf16 checkpoint を f64 へ正確に変換し、norm / RoPE / softmax / DeltaNet scan

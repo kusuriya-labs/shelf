@@ -60,9 +60,8 @@ ContinuousBatcher (global, 1 個)
 - full attention: q/k/v は axis 0、o は axis 1。GQA は q head と KV head の両方を割る。`num_key_value_heads < tp_size` かつ `tp_size % num_key_value_heads == 0` の構成（qwen4exp TP=4 等）では各 KV head を複数ランクへ複製する
 - GDN: in_proj / conv は axis 0、out_proj は axis 1。recurrent state は rank-local
 - routed expert: gate/up は N 軸（axis 0）、down は K 軸（axis 1）。EXL3 TP=2・4 の不均等分割には 128 要素単位の Mod-2 / Mod-4 を使う
-- qwen35moe の shared expert: gate/up は axis 0、down は axis 1
 - qwen4exp / qwen4moe の共有エキスパートは 128 要素単位で全ランクに配分できるときに分割する。分割できないときはランク 0 のみが重みを読み込み、出力を加算する。
-- lm_head: dense は vocab-parallel。qwen35moe は replicated。qwen4exp は
+- lm_head: dense は vocab-parallel。qwen4exp は
   checkpoint の量子化形式が許す場合に vocab-parallel
 - embedding / norm / router は replicated。Qwen4 の `shared_expert_gate` は共有行列の所有ランクが全行を保持する
 
@@ -251,8 +250,6 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 
 - Qwen4Exp の EXL3 TP=4 は KV ヘッド複製と Mod-4 128 要素ブロック分割（`moe_intermediate_size % 128 == 0`）により、`intermediate = 640` / `num_key_value_heads = 2` の checkpoint をそのままロード時シャーディングで実行できる。
 - Qwen4Exp の EXL3 TP=2 は幅 640 を Mod-2 で分割する。Flash-Next でこの構成を使うには `--tensor-parallel 2` を指定する。
-- qwen35moe の MXFP4 routed expert も local の K が native group alignment（128）を
-  満たす必要がある。
 - `--tensor-parallel 1|2|4` は CLI で受け付ける。実際に起動できるかは model の
   head 数、intermediate width、lm_head の分割条件で決まる。
 - dflash2 は drafter を分割せず、target verify のみ TP=2 で実行する。
@@ -277,8 +274,6 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 | `test_tp_transport` | gpu2;optional | `sum_hidden` の CPU reference oracle |
 | `test_qwen35_tp_execution` | gpu2;optional | tiny model の TP 実行、rank 間 logits 一致、layer drift |
 | `test_qwen35_tp_e2e` | gpu2;optional;external_files | 実 model の TP=1 / TP=2 greedy |
-| `test_qwen35moe_tensor_parallel_plan` | cpu;required | MoE の rank plan（routed expert の matrix TP / shared expert / router 非分割） |
-| `test_qwen35moe_tp_execution` | gpu2;optional | MoE fixture の TP 実行、routed expert の N/K 分割、局所 geometry |
 | `test_qwen4exp_load` | gpu2;optional;external_files | EXL3 expert TP の 128 alignment 条件。満たさない checkpoint は load 時に拒否される |
 | `test_moe_router` | gpu1;required | routing / group plan / 非所有 slot |
 

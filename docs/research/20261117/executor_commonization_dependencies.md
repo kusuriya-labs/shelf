@@ -95,7 +95,6 @@ Executor が必要とする `shelf_inference_*` / `shelf_kernels_correctness` /
 | 現状維持 | 依存の実態に合わせて qwen35 配置を維持 | REJECT。plamo3 が別 family として存在する時点で共通化の必要性は確定している |
 | 調査結果のみ記録 | 依存マップと選択肢を残す | ACCEPT（本ファイル） |
 
-`docs/research/20261105/moe_pipeline_parallel.md:28-42` の採否判断と同じく、
 family をまたぐ層は `shelf::models` の interface 経由で注入する方式が
 既に採用されている。Executor 本体もこの方式に合わせ、
 qwen35 固有の lowering / layout / 文字列判定を注入コールバックへ追い出す。

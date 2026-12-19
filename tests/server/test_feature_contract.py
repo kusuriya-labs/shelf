@@ -66,7 +66,6 @@ def test_tier_and_mtp_options():
         (["--kv-tier-l3-mib", str(1 << 43)], "bad --kv-tier-l3-mib"),
         (["--kv-tier-l2-mib", "1024"], "require --kv-tier-dir"),
         (["--kv-tier-dir", __file__], "invalid --kv-tier-dir"),
-        (["--mtp", "--mtp-dir", __file__], "mtp directory not found"),
     ):
         result = run_compute(args)
         check(expected, result.returncode == 2 and expected in result.stderr, result.stderr)

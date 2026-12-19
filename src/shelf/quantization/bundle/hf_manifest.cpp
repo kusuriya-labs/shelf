@@ -329,9 +329,11 @@ Status synthesize_fp8_tensor(
         std::memcpy(staging.data(), scale.data,
                     scale_count * sizeof(float));
     } else {
-        const auto* scale_src = static_cast<const uint16_t*>(scale.data);
+        const auto* scale_src = static_cast<const std::uint8_t*>(scale.data);
         for (std::size_t i = 0; i < scale_count; ++i) {
-            staging[i] = bf16_bits_to_f32(scale_src[i]);
+            std::uint16_t bits = 0;
+            std::memcpy(&bits, scale_src + i * sizeof(bits), sizeof(bits));
+            staging[i] = bf16_bits_to_f32(bits);
         }
     }
 
@@ -674,10 +676,12 @@ Status synthesize_int8_w32_tensor(
         return Status::invalid_argument(
             ("int8_w32 payload byte count mismatch: " + canonical).c_str(), __FILE__, __LINE__);
     }
-    const auto* scale_words = static_cast<const uint16_t*>(scales.data);
+    const auto* scale_src = static_cast<const uint8_t*>(scales.data);
     const std::size_t scale_count = scales.bytes / 2u;
     for (std::size_t i = 0; i < scale_count; ++i) {
-        if (!valid_fp16_nonnegative_finite(scale_words[i])) {
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, scale_src + i * sizeof(bits), sizeof(bits));
+        if (!valid_fp16_nonnegative_finite(bits)) {
             return Status::invalid_argument(
                 ("int8_w32 scale is non-finite or negative: " + scales_name).c_str(),
                 __FILE__, __LINE__);
@@ -737,19 +741,23 @@ Status synthesize_bf16_tensor(
         const std::size_t count = src_bytes / 4u;
         std::vector<uint16_t>& staging = source.bf16_staging[canonical];
         staging.resize(count);
-        const auto* src = static_cast<const float*>(data_result.value());
+        const auto* src = static_cast<const uint8_t*>(data_result.value());
         for (std::size_t i = 0; i < count; ++i) {
-            staging[i] = shelf::f32_to_bf16_rne(src[i]);
+            float value = 0.0f;
+            std::memcpy(&value, src + i * sizeof(value), sizeof(value));
+            staging[i] = shelf::f32_to_bf16_rne(value);
         }
         out.data = make_ref(canonical, "BF16", staging.data(), staging.size() * 2u, with_crc);
     } else if (spec.dtype == shelf::io::SType::F16) {
         const std::size_t count = src_bytes / 2u;
         std::vector<uint16_t>& staging = source.bf16_staging[canonical];
         staging.resize(count);
-        const uint16_t* src = static_cast<const uint16_t*>(data_result.value());
+        const auto* src = static_cast<const uint8_t*>(data_result.value());
         for (std::size_t i = 0; i < count; ++i) {
+            std::uint16_t bits = 0;
+            std::memcpy(&bits, src + i * sizeof(bits), sizeof(bits));
             staging[i] = shelf::f32_to_bf16_rne(
-                quantization::exl3::f32_from_f16_bits(src[i]));
+                quantization::exl3::f32_from_f16_bits(bits));
         }
         out.data = make_ref(canonical, "BF16", staging.data(), staging.size() * 2u, with_crc);
     } else {

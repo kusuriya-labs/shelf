@@ -1099,10 +1099,10 @@ PLaMo 3 の 18 token 目では、基準版で ID 58647 と 61683 の logit が�
 「メモリ消費量が多く」と「より多くのメモリを必要とし」に分かれた。
 
 256 次元 head の回帰確認では、同じ R9700・BF16 KV・pp2048・EXL3 4 bpw で
-Qwen3.8-27B と Qwen3.6-35B-A3B を測定した。5 回計測の初回と逆順で
-Qwen3.8 の基準値が 2,349 / 3,061 tok/s、Qwen3.6 の変更後が 8,876 / 8,552 tok/s
-と動いたため、両版を warmup 6 回・実測 9 回で再測定した。中央値はそれぞれ
-2,983.55 → 2,961.66 tok/s（−0.73%）、8,844.55 → 8,831.34 tok/s（−0.15%）。
+Qwen3.8-27B を測定した。5 回計測の初回と逆順で
+Qwen3.8 の基準値が 2,349 / 3,061 tok/s と動いたため、
+warmup 6 回・実測 9 回で再測定した。中央値は
+2,983.55 → 2,961.66 tok/s（−0.73%）。
 同じ 256 次元・24 query heads / 4 KV heads・2048 行・可視長 2048 の単体計測は
 BF16 KV で 2,922.81 → 2,820.19 µs、FP8 KV で 3,112.71 → 3,087.05 µs
 （warmup 10、15 サンプル、各 5 起動の p50）だった。
@@ -1138,30 +1138,16 @@ R9700 1 枚と Threadripper PRO 3995WX（CPU プール 64 スレッド）で `Hy
 
 同じ配置の `hy4 serve` で prefix cache を無効にし、同じ 64 トークン入力を再送すると、最初の出力から残り 63 トークンまでの速度は 13.10 tok/s だった。このプロセスに初めて送った自然言語 512 トークンの最初の出力までの時間は 11.267 秒、別の 2,048 トークン入力では 4.741 秒だった。これらはそれぞれの入力に必要な Engram ページの読み込みを含む。
 
-## Qwen3.6-35B-A3B EXL3-INT8 の少数行 MoE と spill 修正（2026-12-05）
-
-R9700 1枚、ROCm 10.2、Release、Qwen3.6-35B-A3B EXL3-INT8 4 bpw、BF16 KV。英語散文から256トークンを生成した。`--temperature 0 --prefix-cache 0` で基準版 `255e8dfc` と変更後の版を交互に実行した4組の中央値を示す。DFlash2 は草稿長7。採用した計測の混入フラグはすべて0だった。
-
-| 生成モード | 基準（tok/s） | MoE 融合・spill 修正後（tok/s） | 変化 |
-| --- | ---: | ---: | ---: |
-| DFlash2 BF16 | 120.78 | 140.16 | +16.05% |
-| DFlash2 EXL3 | 124.51 | 145.77 | +17.07% |
-| 逐次生成 | 148.40 | 155.41 | +4.72% |
-
-PLaMo の整数4 bit decode 射影は49〜64行、K=2048 または4096で、カーネル単体の所要時間が11.6〜18.5%（8〜14 µs）増加した。4組すべてで再現した。同じ比較で GDN verify の所要時間は13条件で16〜30%、Hy4 prefill は256行以上で16〜36%短縮した。測定した版と融合単独での比較は[実験記録](../research/20261204/qwen36_exl3_verify_moe_fusion.md)を参照。
-
 ## 現在の状態
 
 **現在の build に対する qualified baseline は、2026-11-03 の long-context prefill、
-2026-11-05 の MTP decode（Qwen3.8-27B MXFP4）・MoE decode / prefill / quality・
-MoE MTP decode（Qwen3.6-35B-A3B MXFP4）・MoE tensor parallel prefill（Qwen3.6-35B-A3B MXFP4）・
-MoE pipeline parallel（Qwen3.6-35B-A3B MXFP4）、
+2026-11-05 の MTP decode（Qwen3.8-27B MXFP4）と
 2026-11-04 の 9B BF16 linear allowlist である。**
 2026-11-06 の model load（Flash Next MXFP4 TP4 / 27B FP8 TP2）と、同じ日の
 BF16 GEMM / TP copy（Flash Next MXFP4 TP4）は reference run として下の節に記録する。
 
 2026-11-23 に MoE の TP semantics を expert-ID split から expert matrix split へ
-変更した。以下の MoE TP（Qwen3.6-35B-A3B MXFP4、Qwen3.8-Flash-Next）の値は
+変更した。以下の MoE TP（Qwen3.8-Flash-Next）の値は
 旧 expert-ID split の測定であり、新しい expert matrix split の性能を表さない。
 再計測するまでは reference としてのみ扱う。
 
@@ -1697,13 +1683,10 @@ prefetch する。変更内容と切り分けは
 | --- | ---: | ---: |
 | Qwen3.8-27B-FP8 / TP=2、1 回目 | 30.08 s | **19.15 s** |
 | Qwen3.8-27B-FP8 / TP=2、2 回目 | 20.91 s | **10.47 s** |
-| Qwen3.6-35B-A3B MXFP4 / TP=2 | 未測 | 18.96 s |
 
 - 27B の command は
   `shelf-compute --model-dir models/Qwen3.8-27B-FP8 --input-ids-file <3 token> --max-new-tokens 1 --max-seq-len 128 --device 0,1 --tensor-parallel 2 --prefix-cache 0 --kv-cache-dtype bf16 --temperature 0`
-- MoE の command は
-  `shelf-compute --model-dir models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4 --input-ids-file <3 token> --max-new-tokens 1 --max-seq-len 512 --device 0,1 --tensor-parallel 2 --prefix-cache 0 --kv-cache-dtype bf16 --temperature 0`
-- いずれも `GENERATED_IDS=1118` で変更前と一致する。
+- 27B は `GENERATED_IDS=1118` で変更前と一致する。
 
 page cache の状態で値が変わるため、cold / warm を混ぜた比較はしない。
 
@@ -2150,77 +2133,6 @@ decode は同じ条件の続きで、context 524,260 / 16 token / warmup 1 の t
 - 16 token の p50。DFlash2 併用時の 32 token E2E は decode 10.20 tok/s で、
   target-only より投機分だけ速い。
 
-## 2026-11-04 Qwen3.6-35B-A3B MoE decode
-
-`models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4`（40 層・experts 256・top_k 8）を TP=1 / bf16 KV で
-計測した。decode の correctness path は `EMBEDDING_LOOKUP`（1 本 / token）だけである。
-
-**生成一致アンカー（`GREEDY_TOKEN_SUM`）は combine の shared expert gate stride 修正で変わった**
-（context 64 で 2199 → 976467）。decode 速度そのものは修正前後で変わらず、修正後の再測は
-[§2026-11-05 MoE combine 修正後の再測](#2026-11-05-moe-combine-修正後の再測)。
-
-| 条件 | 値 |
-| --- | ---: |
-| context tokens | 64 |
-| decode tokens | 32 |
-| warmup | 1 |
-| gpu_ms p50（clean 6 run） | 497.27 |
-| gpu_tokens_per_sec p50 | 64.35 |
-| run 間 | 496.28 / 496.70 / 497.21 / 497.34 / 497.42 / 498.87 ms |
-| 生成一致 anchor | `GREEDY_TOKEN_SUM=2199`（11 run すべて一致） |
-
-- measurement revision: `4b8d413` + `RMS_NORM` @2048（per-feature）と `PAGED_ATTENTION`
-  `(q_heads 16, kv_heads 2, head_dim 256)` の registered 化、split-KV splits 決定の一本化、
-  `EMBEDDING_LOOKUP` @2048 の registered 化、`MOE_COMBINE` の feature 方向分割と
-  `MOE_PLAN_SCAN` の expert 合計 LDS 前段（2026-11-05、
-  [../research/20261105/moe_decode_launch_roofline.md](../research/20261105/moe_decode_launch_roofline.md)）
-- GPU: Radeon AI PRO R9700（`--device 0`、測定時は device 0 / 1 idle）
-- command: `shelf-bench tg --mode greedy --model-dir models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4 --context 64 --tokens 32 --warmup 1`
-- kernel 単位 counter の内訳（`SHELF_QWEN35_PERF_STATS=1`、32 token 区間）:
-  logical_dispatches 43360 = optimized_operations 43360、**correctness_fallbacks 0**
-  （`physical_kernel_launches` 43392 は grouped 系の multi-launch ぶん。`EMBEDDING_LOOKUP`
-  登録前は fallback 32、`RMS_NORM` / `PAGED_ATTENTION` 登録前は 2944）
-- split の on / off は `physical_kernel_launches - logical_dispatches` で見てよい
-  （context 4096 / 8 token で 88 = grouped の 8 + split attention の 80 = 10 層 × 8 decode）。
-  context 64 では 32（grouped のみ）で split は入らない
-- 前の値（同一条件、combine / plan scan 変更前）は `gpu_ms p50` 542.29 / **59.01 tok/s**。
-  その前は `gpu_ms p50` 3128.75 / **10.22 tok/s**（anchor `GREEDY_TOKEN_SUM=2987`）。その前は
-  5512.97 / 5.81 tok/s（anchor 15232）。登録と計測の経緯は
-  [../research/20261104/moe_backbone_linear_allowlist.md](../research/20261104/moe_backbone_linear_allowlist.md) と
-  [../research/20261104/moe_rmsnorm_paged_attention_allowlist.md](../research/20261104/moe_rmsnorm_paged_attention_allowlist.md)
-- `shelf-compute` E2E（prompt 14 token、`--max-num-batched-tokens 64 --max-concurrent-requests 1`、
-  8 decode）は DECODE_TOKENS_PER_SEC 56.52（1 run）。tg とは条件が違うので直接比較しない
-- 長い context（device 1、各 2 run、`--prefill-chunk 2048`）。split-KV 有効後:
-  `--context 4096` は 56.19 / 56.25 tok/s、`--context 2048` は 56.60 / 55.01 tok/s。
-  capability を外した同一 tree の A/B は 51.67 / 51.73 と 55.02 / 55.11 なので、
-  **context 4096 で +8.7 %、context 2048 は差が無い**（visible 2048 は attention が短く、
-  split の効く余地が無い）。`q_per_kv = 8` の split-KV は bf16 で有効（`max_visible_tokens >= 2048`）、
-  fp8 は非 split のまま
-- 同じ条件を MoE combine / plan scan の変更後に測ると `--context 4096` は **58.79 / 61.64**
-  （anchor `GREEDY_TOKEN_SUM=2192` 不変。combine だけの中間測定で 60.40 / 60.43）。
-  context 4096 の run 揺れは 2.9 ms/token（5.3 %）あるので、2 run の差を性能主張に使わない
-- context 2048 は split の on / off で greedy の合計が 745578 → 827368 に変わる
-  （reduction 順序の差。split は softmax を可視域ごとに online で走らせ最後に合成する）。
-  数値品質は context 2048 / 64 positions の A/B で mean KL 0.00623・top-1 一致 0.984・
-  ppl 差 −2.70 %（TP1 と TP2 の差と同じ帯。根拠は research 記録）
-- context 64 は split の閾値（2048）未満なので無変更。3 run で 58.74 / 58.86 / 59.17 tok/s、
-  anchor `GREEDY_TOKEN_SUM=2199`
-- MoE prefill chunk（decode、tg、device 1、各 2 run）: `--prefill-chunk 1024 / 2048 / 4096` の
-  decode は 51.36 / 51.28 / 49.31 tok/s。context 8192 では chunk 4096 が 55.09 / 54.86 tok/s
-  （`GREEDY_TOKEN_SUM=710`）
-- MoE prefill throughput（`shelf-bench pp --prompt-tokens 8192 --runs 3 --warmup 1`、device 1、
-  `LoadedModel` 配線後、group 行数 capacity 厳密化後の tree）:
-  `--prefill-chunk 1024 / 2048 / 4096` で **3662 / 3807 / 3631 tok/s**（chunk 1024 は 2 rep で
-  3662.29 / 3645.01、run 揺れ 0.5 %）。**chunk 2048 が最良**。grouped expert の row bucket は
-  4096 token（group 36608 行）が上限で、
-  chunk 8192 は allowlist 外なので `unsupported`（上限を 8192 に上げたときの値は
-  3569 tok/s で最良より 5.3 % 低く、raise の根拠にはならなかった。
-  経緯は `docs/research/20261104/moe_group_row_elementwise_envelope.md` と
-  `docs/research/20261105/moe_group_row_capacity_exactness.md`）
-- 数値の連続性は teacher-forced A/B（base の生成列をプロンプトへ埋めた 14 token 入力、
-  `--dump-logits` 9 行）で top-1 一致 7/9、入力列が同一だった row 0〜6 はすべて一致。
-  HF との絶対照合は未実施（§8 の 40 層 E2E gate）
-
 ## 2026-11-05 MTP decode（Qwen3.8-27B MXFP4）
 
 `models/Qwen3.8-27B-Quark-AWQ-MXFP4` を TP=1 / BF16 KV で計測した。target-only と
@@ -2249,41 +2161,12 @@ MTP drafter（`--mtp --mtp-drafts 7`）を交互に実行し、各 3 run の p50
 - 旧値（`2c3cdb1`、executor keepalive thread が既定 on だった build、5 run p50）は
   1024 target 26.03 / MTP 56.55（2.17x）、2048 26.25 / 37.91（1.44x）、
   4096 25.93 / 49.46（1.91x）で、**MTP 側は無効**。keepalive thread が verify round に
-  約 1.6 倍の費用を載せていた（切り分けは
-  [../research/20261105/executor_keepalive_thread.md](../research/20261105/executor_keepalive_thread.md)）。
+  約 1.6 倍の費用を載せていた。
   target-only 側は削除前後で同じ帯（26.0–26.3 t/s）
 - 参考: K=4 の 5-run p50 は 1024 41.00、2048 34.95、4096 37.73。計測した範囲では K=7 が上回る
   （K=4 は keepalive on build の実測で、削除後は K の比較を改めてしていない）
 - target の prefill chunk は target-only と同じ `max_batch_rows` を使う。MTP 側の first pass だけ
   512 行以下に分割するため、MTP の prefill は target より長い（上表の prefill 差）
-
-## 2026-11-04 MoE teacher-forced quality（初回）
-
-`shelf-bench quality` を `LoadedModel` 経由にしたことで、grouped expert checkpoint も
-teacher forcing できる。
-
-**この節の数値は combine の shared expert gate stride 欠落のある forward で測ったもので、
-絶対値は無効**（修正後は [§2026-11-05 MoE combine 修正後の再測](#2026-11-05-moe-combine-修正後の再測)）。
-on / off A/B という比較の形自体に関する結論は同じ節の notes を参照。
-
-| 条件 | 値 |
-| --- | ---: |
-| model | Qwen3.6-35B-A3B-Quark-AWQ-MXFP4 / TP=1 / bf16 KV |
-| corpus | `vendor/BetterBench/corpus/v1` を `tools/quality_gate.py corpus`（2191 token、sha256 `9136d38b…`） |
-| context / scored positions | 128 / 64 |
-| `QUALITY_PPL` | 75.146 |
-| 再現性 | 同一条件の self-compare: mean KL 0、top-1 一致 1.000、ppl 差 0（決定論的） |
-
-- **これは HF との絶対照合ではない**。生成列の一致 anchor は `docs/perf/current.md` の MoE
-  decode 節と research 記録にあり、数値の正しさの gate は未実施のまま（§8）
-- split-KV が走る条件（context 2048 / 64 positions / score start 2049）での on / off A/B:
-  ppl 31.754（split）/ 30.896（非 split、−2.70 %）、mean KL 0.00623、top-1 一致 0.984、
-  top-5 overlap 0.966、max abs logit delta 1.216。reduction 順序の差として
-  TP1 と TP2（mean KL 0.00494・top-1 0.9375）と同じ帯
-- 同じ `quality` 経路の dense 側確認（Qwen3.8-27B-FP8、corpus 2203 token、context 128 /
-  positions 32）: TP1 `QUALITY_PPL` 4.3905、TP2 4.5421（+3.45 %）、mean KL 0.00494、
-  top-1 一致 0.9375、top-5 overlap 0.9563。TP1 と TP2 の差は reduction 順序によるもので、
-  `quality` の `LoadedModel` 化で生じた変更ではない（`--tensor-parallel 2` は dense のみ受理）
 
 ## 2026-11-04 Qwen3.5-9B BF16 linear allowlist
 
@@ -2306,241 +2189,6 @@ on / off A/B という比較の形自体に関する結論は同じ節の notes 
   13.62–13.70 で安定。
 - 変更前は `SHELF_LINEAR_DEBUG=1` で 7 shape の `LINEAR_SELECT_MISS` が出ていた。
   変更後は通常 decode で miss が出ない。生成列は correctness mode と一致する。
-
-## 2026-11-05 MoE fp8 KV cache
-
-`models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4`（40 層・experts 256・top_k 8）を TP=1 / device 0 で、
-KV cache を bf16 と fp8 E4M3 で比べた。測定向けに `shelf-bench tg` へ
-`--kv-cache-dtype bf16|fp8` を追加している。fp8 は登録前は `PAGED_ATTENTION` `(16, 2, 256)` と
-`KV_APPEND` `(2, 256)` の rule が無く correctness fallback だった。
-
-| 条件 | fp8 | bf16 |
-| --- | ---: | ---: |
-| `tg --context 64 --tokens 32 --warmup 1`（gpu_ms / tok/s） | 495.81 / **64.54** | 497.27 / 64.35 |
-| `tg --context 4096 --prefill-chunk 2048 --tokens 8` run1 / run2（tok/s） | **62.23 / 62.23** | 62.18 / 62.07 |
-| census（context 4096、fp8） | logical 10840 = optimized 10840、**fallback 0**、physical 10928（split 80 + grouped 8） | 同一内訳 |
-| `quality --context 2048 --positions 64` | ppl 4.4925（bf16 4.5247、**-0.71 %**）、KL 0.00695、top-1 0.9531、top-5 0.9625 | 4.5247 |
-| `quality --context 512 --positions 64` | ppl 27.4009（bf16 29.6400、-7.55 %）、KL 0.07542、top-1 0.7969、top-5 0.8563 | 29.6400 |
-| `quality --context 128 --positions 64` | ppl 94.3507（bf16 75.1460、**+25.56 %**）、KL 0.16576、top-1 0.8125、top-5 0.7781 | 75.1460 |
-| KV 容量（`shelf-compute --max-seq-len 8192`、auto arena） | KV budget 10.07 GiB = **1,039,728 tokens** | 10.07 GiB = **527,968 tokens** |
-
-- **上の quality 3 行と fp8 / bf16 の生成列差は、combine の shared expert gate stride 欠落が
-  入った forward での計測で無効**。修正後は fp8 KV は bf16 と同じ帯に入り、context 128 の
-  ppl 差 +25.56 % は観測されなくなった。修正後の値は
-  [§2026-11-05 MoE combine 修正後の再測](#2026-11-05-moe-combine-修正後の再測)
-
-- measurement revision: `feature/moe-fp8-kv` の fp8 rule 追加後（bf16 側は同 tree の再測）
-- GPU: Radeon AI PRO R9700（`--device 0`、測定中は他の GPU に workload なし）
-- command: `shelf-bench tg --mode greedy --model-dir models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4 --context 64 --tokens 32 --warmup 1 --kv-cache-dtype fp8`
-- 生成一致 anchor: bf16 KV の `GREEDY_TOKEN_SUM` は context 64 で 2199（既存記録）、fp8 KV では
-  **14441**（生成列が変わる）。context 4096 / 8 token は fp8 / bf16 とも `GREEDY_TOKEN_SUM=8`
-  （id 1 の退化列で検出力が無い）
-- dense `Qwen3.8-27B-FP8` の同条件（corpus 2203 token、`--positions 64`）: context 128 で
-  bf16 12.3659 → fp8 11.3385（-8.31 %、KL 0.00504）、context 2048 で bf16 5.8388 → fp8 6.1002
-  （+4.48 %、KL 0.00724）。**fp8 KV の短 context 劣化は dense 側には無い**
-- fp8 KV の decode 速度は bf16 と同等。kernel 単体では可視 16384 で bf16 split 178.74 µs に対し
-  fp8 split 173.85 µs、非 split は bf16 701.17 µs に対し fp8 785.36 µs（fp8 非 split kernel は
-  自分の roofline の 27 %）。経緯と内訳は
-  [../research/20261105/moe_fp8_kv.md](../research/20261105/moe_fp8_kv.md)
-
-## 2026-11-05 MoE MTP speculative decode
-
-`models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4` を TP=1 / bf16 KV / device 0 で、target-only と
-`--mtp` を比べた。prompt は corpus から切った 1600 token、`--max-new-tokens 32`、
-`--max-seq-len 4096`。combine の shared gate stride 修正後、かつ executor の keepalive
-thread を削除した build の実測。
-
-| 条件 | t/s | vs target | rounds | accepted drafts | mean accepted | verify rows | draft ms | verify ms |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| target-only | 61.59 / 60.87 | 1.00x | - | - | - | - | - | - |
-| `--mtp --mtp-drafts 1` | **83.83** | 1.37x | 16 | 14 | 0.875 | 32 | 43.42 | 309.89 |
-| `--mtp --mtp-drafts 4` | **113.18** | **1.85x** | 9 | 22 | 2.444 | 43 | 86.89 | 186.93 |
-| `--mtp --mtp-drafts 7` | 90.93 | 1.49x | 9 | 22 | 2.444 | 63 | 137.08 | 203.71 |
-
-- 生成一致アンカー: 三条件の `GENERATED_IDS` は target-only の greedy 列と**完全一致**
-  （`264,13759,506,3603,440,799,75727,13,561,25786,2942,513,220,16,11,220,17,11,220,20,11,321,220,16,15,4276,13,8771,628,5144,506,2957`）
-- measurement revision: combine の shared gate stride 修正 + executor keepalive thread 削除
-  （`feature-moe-mtp`）
-- 直前 revision（keepalive thread を opt-in にして無効で動かした build）では
-  61.56 / 61.44、84.80、115.83、93.37 t/s だった。削除後 build との差は 1.3〜2.6 % で
-  GPU 共有下の run 間振れの範囲内
-- verify 時間 / round は 2 行 19.4 ms、平均 4.8 行 20.8 ms、7 行 22.6 ms で行数に対して緩やかに増える。
-  同じ model の 2 行 forward 単体（`shelf-bench pp --prefill-chunk 2` = 11.24 ms/token）と同じ帯で、
-  **round に forward 外の費用は载っていない**
-- draft 受理率は dense 対照（accepted/7 = 6.88 = 98 %、§2026-11-05 MTP decode）に対し 2.444 / 7 = 35 % のまま。
-  それでも break-even を超えるため速度上の利点がある。drafts=4 の break-even:
-  round 273.89 / 9 = 30.4 ms ÷ 16.2 ms/token = 1.88 token / round、実測 emitted/round = 3.444
-- weight load 実測（MTP block 込み、`test_qwen35moe_model_load_real`）: load 28.6 s、
-  arena 21.000 GiB（うち MTP expert 平面 0.399 GiB）、peak RSS 22.98 GiB
-- 経緯（受理率の評価、verify round 費用の切り分け）は
-  [../research/20261105/moe_mtp.md](../research/20261105/moe_mtp.md)、
-  round 費用の原因は [../research/20261105/executor_keepalive_thread.md](../research/20261105/executor_keepalive_thread.md)
-- 上記以外の条件（keepalive thread が既定 on だった build、および combine 修正前の forward
-  で測った t/s 28.09 / 45.92 / 41.23 と 22.09 / 17.20 / 15.78）は無効
-## 2026-11-05 MoE combine 修正後の再測
-
-`moe_combine_kernel` が shared expert gate の平面を packed 前提で読み、**2 行目以降の token で
-shared expert の寄与が落ちていた**（原因と修正は
-[../research/20261105/moe_combine_gate_stride.md](../research/20261105/moe_combine_gate_stride.md)）。
-この bug は multi-row forward（= prefill）に入るので、MoE の数値品質の実測と greedy 生成
-アンカーはすべて修正前のものだった。修正後 build（`feature-moe-mtp`）・device 0・TP=1 で
-再測した。corpus は `vendor/BetterBench/corpus/v1` を `tools/quality_gate.py corpus` した
-2191 token（sha256 prefix `9136d38b`）。
-
-`shelf-bench quality --positions 64` の `QUALITY_PPL`:
-
-| context | bf16 KV | fp8 KV | fp8 差 | mean KL | top-1 一致 | top-5 overlap |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 128 | 9.7973 | 9.7530 | **-0.45 %** | 0.008783 | 0.96875 | 0.934375 |
-| 512 | 14.1440 | 14.4508 | +2.17 % | 0.017500 | 0.921875 | 0.921875 |
-| 2048 | 4.1820 | 4.0059 | -4.21 % | 0.006101 | 1.0000 | 0.953125 |
-
-- 修正前の同条件（**無効**）: context 128 で bf16 75.1460 / fp8 94.3507（+25.56 %）、
-  context 512 で 29.6400 / 27.4009、context 2048 で 4.5247 / 4.4925。**fp8 KV の短 context
-  劣化（+25.6 %）は bug の側で、修正後は fp8 は bf16 と同じ帯**に入っている
-- `shelf-bench tg --mode greedy --tokens 32 --warmup 1 --prefill-chunk 2048`（2 run の
-  gpu_ms と `GREEDY_TOKEN_SUM`）:
-
-| context | bf16 KV | fp8 KV |
-| ---: | ---: | ---: |
-| 64 | 494.80 / 495.34 ms、64.67 / 64.60 tok/s、**976467** | 494.01 / 495.10 ms、64.78 / 64.63 tok/s、**976467** |
-| 1024 | 512.99 / 541.72 ms、62.38 / 59.07 tok/s、**975006** | 515.70 / 543.79 ms、62.05 / 58.85 tok/s、**975269** |
-| 2048 | 507.78 / 507.77 ms、63.02 / 63.02 tok/s、**975006** | 507.56 / 507.42 ms、63.05 / 63.06 tok/s、**904565** |
-
-- decode throughput は kernel 作業が変わらないため修正前と同程度（context 64 の clean anchor
-  で 497.27 → 494.80 / 495.34 ms）。**生成アンカーは変わった**（context 64 の
-  `GREEDY_TOKEN_SUM` 2199 → 976467）。fp8 KV は context 64 で bf16 と同一の生成列になった
-  （修正前は 14441 で不一致）
-- 上表は executor の keepalive thread が既定 on だった build の実測。thread を削除した build で
-  同じ条件を再測すると context 64 で 499.63 / 500.15 ms（64.05 / 63.98 tok/s）、context 2048 bf16 で
-  512.11 / 512.04 ms（62.49 / 62.49 tok/s）で、`GREEDY_TOKEN_SUM`（976467 / 975006）を含む
-  生成列は同一だった。差異は 1.0 % で GPU 共有下の run 間振れの範囲内。
-  `shelf-bench pp --prompt-tokens 8192 --prefill-chunk 2048 --runs 3 --warmup 1` も
-  3809.14 / 3762.39 tok/s で、上記の 3807 と同じ
-- context 2048 の fp8 greedy は `GREEDY_FIRST_TOKENS=1,1,1,...`（id 1 の退化列）で検出力が
-  無い。fp8 の比較としては上の quality 表が有効
-- 行数をまたいだ teacher-forced logits の一致（walk 突合）の実測は
-  [../research/20261105/moe_combine_gate_stride.md](../research/20261105/moe_combine_gate_stride.md) §3
-
-## 2026-11-05 MoE tensor parallel（TP=2）
-
-`models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4`（40 層・experts 256・top_k 8・moe_intermediate 512・
-shared 512）を TP=2 / device 0,1 で測った。分割方針と契約は
-[../developer/multi-gpu.md](../developer/multi-gpu.md)、
-expert 軸を選んだ理由・数値破綻の経過・allowlist 登録の内訳は
-[../research/20261105/moe_tp_expert_axis.md](../research/20261105/moe_tp_expert_axis.md) §6 / §7。
-
-### prefill throughput（`shelf-bench pp --prompt-tokens 8192 --runs 3 --warmup 1`、median）
-
-| prefill chunk | TP=1 bf16 KV | TP=2 bf16 KV | TP=2 / TP=1 |
-| ---: | ---: | ---: | ---: |
-| 1024 | 3755.3 | 6204.3 | **1.65 倍** |
-| 2048 | 3782.8 | 6510.8 | **1.72 倍** |
-| 4096 | 3618.7 | 6439.1 | **1.78 倍** |
-
-- fp8 KV（chunk 2048）: TP=1 **3732.6** / TP=2 **6508.7**（1.74 倍）
-- 上の値は `main`（EXL3 W16A16 系）を取り込み、EXL3 の実行 workspace を条件つき確保へ変えた
-  tree の再測（measurement revision: `ef80238` 以降、required 168/168・gpu2 6/6）。同一条件の
-  合体前の値は TP=1 3777.7 / 3785.0 / 3616.7、TP=2 6209.5 / 6543.6 / 6466.5 で、差は run 揺れの
-  範囲（0.6 % 以下）。executor footprint は 1.31 → **1.33 GiB**（scratch 8192 → 3145728 float
-  分）、KV pool は 18.86 → **18.64 GiB**（auto slack 0.20 GiB を確保した分）
-- 上記は TP=2 の rank local shape を registered 側へ載せた後の値。載せる前は chunk 1024 / 2048 /
-  4096 で **123.4 / 152.4 / 151.6 tok/s**（TP=1 の 1/25）で、backbone が correctness path へ
-  落ちていた。kernel 別の倍率と登録した shape は research 記録 §7
-- fallback 数（`SHELF_OP_FALLBACK_DEBUG=1`、`pp --prompt-tokens 512 --prefill-chunk 512 --runs 1`）:
-  bf16 KV で TP=1 **0** / TP=2 **0**、fp8 KV でも TP=1 **0** / TP=2 **0**
-- 上の TP=1 値は `pp` が mode にかかわらず最終 chunk の logits を計算するようになった tree の
-  ものである。同じ tree で logits を計算しなかった測定は 3763.0 / 3740.6 / 3574.1（chunk 1024 /
-  2048 / 4096 の median）で、差は run 揺れの範囲（1 % 未満）。logits 変更前の別 revision の
-  記録値は 3662 / 3807 / 3631（§2026-11-04 Qwen3.6-35B-A3B MoE decode）
-- barrier の費用は kernel 別倍率では読めない。collect 直後の op（`RESIDUAL_ADD`）に peer send /
-  sum の待りが載り、per-rank 6.4 倍に見える（research 記録 §7）
-
-### 数値一致（TP=1 vs TP=2、teacher-forced 4 位置、bf16 KV、同一 tree・同一 corpus）
-
-corpus は `vendor/BetterBench/corpus/v1` を `tools/quality_gate.py corpus` した 2191 token
-（sha256 prefix `9136d38b`）。
-
-| context | 行ごとの最大 KL | top-1 一致 | 非有限 |
-| ---: | ---: | --- | --- |
-| 32 | 1.6e-3 | 4/4 | 0 |
-| 64 | 3.6e-3 | 3/4 | 0 |
-| 96 | 7.7e-3 | 4/4 | 0 |
-| 128 | 1.4e-2 | 4/4 | 0 |
-| 192 | 2.6e-3 | 4/4 | 0 |
-| 256 | 4.9e-3 | 4/4 | 0 |
-
-- 同じ tree で backbone を registered 側に載せる前は、同じ比較で最大 KL が ctx 96 で 8.2e-2、
-  ctx 256 で 3.5e-2、top-1 不一致が 3 あった。**optimized kernel の方が TP=1 と近い**（correctness
-  path は reduction 順序・精度が違い、registered 側は dense TP と同じ丸め経路を通る）
-- 数値破綻（`NUMERIC_ERROR`）を直した直後の測定値と、破綻の切り分け・原因は
-  [../research/20261105/moe_tp_expert_axis.md](../research/20261105/moe_tp_expert_axis.md) §6
-- TP=1 側が prefill chunk を変えたときの KL 幅（1e-4 〜 1.4e-2）と同じ帯に入っている
-
-### decode
-
-- `shelf-bench tg` には `--tensor-parallel` が無いので tg では測れない。TP=1 の tg
-  （`--mode greedy --context 64 --tokens 32 --warmup 1`、2 run）は **63.88 / 64.65 tok/s**、
-  `GREEDY_TOKEN_SUM=976467`（combine gate stride 修正後の現行 anchor と一致）
-- 合体後の tree で teacher-forced の ctx 192 を TP=1 vs TP=2 で測り直すと最大 KL **2.6e-3**・
-  top-1 全一致・非有限 0 で、下表と同一の帯
-- TP=2 の decode は `shelf-compute` E2E で測る（`--tensor-parallel 2` は `--prefix-cache 0` が
-  必須）。prompt は上の corpus の 1200 番地以降 16 token（special token を除いたもの、
-  `/tmp` 上の作業ファイルなので再現には同様のスライスを使う）、
-  `--max-new-tokens 48 --max-num-batched-tokens 1024 --max-concurrent-requests 1 --max-seq-len 512`
-
-| | TP=1 | TP=2 | DECODE_TOKENS |
-| --- | ---: | ---: | ---: |
-| run 1 | 64.76 | 71.39 | 47 |
-| run 2 | 64.79 | 50.46 | 47 |
-| `PREFILL_MS` | 41.8 / 41.8 | 49.0 / 46.5 |  |
-
-  → **DECODE_TOKENS_PER_SEC +10 %**（run 2 の 50.46 は GPU 0 共有時の外れ値。合体前の同条件は
-  TP=1 64.24 / 64.24、TP=2 71.84 / 70.53）。`GENERATED_IDS` は 48 token すべて TP=1 と TP=2 で
-  一致した
-- TP=2 の E2E は auto reserve の slack 修正前（row bucket 16）は
-  `arena capacity exceeded` で起動できなかった。修正の経緯は
-  [../research/20261105/moe_tp_expert_axis.md](../research/20261105/moe_tp_expert_axis.md) §5
-
-## 2026-11-05 MoE pipeline parallel（PP=2）
-
-`models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4`（40 層・experts 256・top_k 8）を device 0,1 の
-PP=2（stage `[0,20)` / `[20,40)`）で測った。分割契約と stage model の interface は
-[../developer/multi-gpu.md](../developer/multi-gpu.md)、
-実装の経過と採否は
-[../research/20261105/moe_pipeline_parallel.md](../research/20261105/moe_pipeline_parallel.md)。
-
-command（`shelf-compute`。PP は `shelf-bench` に無いので E2E で測る。prompt は corpus
-`9136d38b` の 100 番地以降で special token を除いた 512 / 1024 / 1943 token）:
-
-```text
-shelf-compute --model-dir models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4 \\
-  --input-ids-file <prompt N ids> --max-new-tokens 32 --max-seq-len <N+64> \\
-  --max-concurrent-requests 1 [--pipeline-parallel 2 --device 0,1]
-```
-
-| prompt token | prefill ms（PP=1） | prefill ms（PP=2） | decode tok/s（PP=1） | decode tok/s（PP=2） |
-| ---: | ---: | ---: | ---: | ---: |
-| 512 | 142.8 / 142.6 | 148.4 / 145.4 | 63.01 / 62.97 | 57.70 / 57.82 |
-| 1024 | 260.2 / 261.7 | 257.4 / 255.0 | 42.28 / 48.77 | 31.44 / 56.93 |
-| 1943 | 600.2 / 579.0 | **487.3 / 487.3** | 58.63 / 58.66 | 55.13 / 55.11 |
-
-- 生成列は PP=1 と PP=2 で**全 case 一致**（`GENERATED_IDS` 30〜31 token。`DECODE_TOKENS` は
-  31 / 31 / 30）
-- PP=2 の decode は 5〜8 % 遅い。stage 間 hand-off は pinned host 経由の直列で overlap が
-  無い（1 batch を stage 順に通す）ため、1 step の壁時刻は stage 時間の合計になる
-- prefill は 512 / 1024 で等価、1943 で +19 %（487.3 vs 579.0〜600.2 ms）。stage ごとに
-  weight traffic は半分へ寄るが、直列なので上限は出ない。1024 の decode 側 run 値
-  （31.44 / 56.93）は GPU 0 共有の揺れ
-- 容量（1943 token case）: 1 stage あたり weight_bytes **11,003,576,320 B**（checkpoint
-  24,600,713,248 B の layer 分割分）、`KV_POOL_RESERVED_BYTES` **20,746,240,000 B**。
-  PP=1 では同一 GPU に全 weight が入り `KV_POOL_RESERVED_BYTES` **9,750,446,080 B** で、
-  PP=2 は KV pool が **2.13 倍**。`ARENA_USED_GB` 30.157（PP=2、stage 每）/ 30.746（PP=1）、
-  auto reserve 0.78 GiB（row bucket 1944、auto slack 0.20 GiB を含む）
-- measurement revision: `a14a7ce`（stage model interface 導入後）で、required 168/168・
-  gpu2 6/6。dense checkpoint の PP=2 は起動と生成を確認したが warmup + 複数 run の計測は
-  していない
-- 3 stage 以上は未検証（この環境は GPU 2 枚まで）。TP と PP の同時利用は非対応
 
 ## 2026-11-20 Qwen4Exp QSA block-sparse（q_per_kv=12）
 

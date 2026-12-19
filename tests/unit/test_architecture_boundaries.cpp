@@ -87,32 +87,19 @@ int main() {
                          "PagedKVPool::create"});
     }
 
-    // The dense family and the MoE family are siblings: neither names the other. Both use
-    // models/common/qwen_hybrid for what they share, and the choice between the two
-    // loaders lives in models/model_weights_factory, the only target that links both.
+    // The dense family uses models/common/qwen_hybrid for the shared backbone.
     const std::vector<fs::path> qwen35_dirs = {
         root / "include/shelf/models/qwen35",
         root / "src/shelf/models/qwen35",
     };
-    // qwen35/moe is the MoE module of the same family: it may use qwen35's config and
-    // weight vocabulary, but it may not reach into the qwen35 model lowering or the dense
-    // FFN weights.
-    for (const auto& dir : {root / "include/shelf/models/qwen35/moe",
-                            root / "src/shelf/models/qwen35/moe"}) {
-        scan_clean(dir, {"Qwen35TextConfig", "Qwen35MtpWeights", "DenseFfnConfig",
-                         "DenseFfnWeights", "quantized_model_body",
-                         "models/qwen35/model/lower_to_primitives"});
-    }
-
     // A family keeps no runtime/ directory: the Definition producer lives in model/ and the
     // rank / stage loaders in weights/. None of them owns an Executor or a state pool.
     for (const auto& dir : {root / "include/shelf/models/qwen4",
                             root / "src/shelf/models/qwen4",
-                            root / "include/shelf/models/qwen35/moe",
-                            root / "src/shelf/models/qwen35/moe"}) {
+                            root / "include/shelf/models/qwen35"}) {
         for (const auto& file : scan(dir)) {
             const std::string code = code_only(read_file(file));
-            for (const char* needle : {"qwen4/runtime/", "qwen35moe/runtime/",
+            for (const char* needle : {"qwen4/runtime/",
                                        "qwen4moe/runtime/", "SequenceSlotPool::create",
                                        "GdnStatePool::create", "PagedKVPool::create",
                                        "create_executor_from_plan(", "LocalRuntime"}) {
@@ -161,10 +148,10 @@ int main() {
 
     // The hybrid module is the shared part, so it may not reach down into either family.
     scan_clean(root / "include/shelf/models/common/qwen_hybrid",
-               {"Qwen35Moe", "qwen35moe", "Qwen35Text", "Qwen35Layer", "Qwen35Model",
+               {"Qwen35Text", "Qwen35Layer", "Qwen35Model",
                 "MoeExpert", "MoeFfn", "load_qwen35"});
     scan_clean(root / "src/shelf/models/common/qwen_hybrid",
-               {"Qwen35Moe", "qwen35moe", "Qwen35Text", "Qwen35Layer", "Qwen35Model",
+               {"Qwen35Text", "Qwen35Layer", "Qwen35Model",
                 "MoeExpert", "MoeFfn", "load_qwen35"});
 
     scan_clean(root / "include/shelf/models/common/moe", {"qwen", "Qwen"});

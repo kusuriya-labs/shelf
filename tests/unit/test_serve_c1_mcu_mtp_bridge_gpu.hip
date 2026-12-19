@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
     }
     auto arena = std::make_unique<shelf::gpu::GpuArena>(arena_res.release());
 
-    auto model_res = shelf::models::LoadedModel::load(model_dir, *arena, stream, false, true, "");
+    auto model_res = shelf::models::LoadedModel::load(model_dir, *arena, stream, false, true);
     if (!model_res.ok()) {
         std::fprintf(stderr, "LoadedModel::load failed: %s\n", model_res.status().message().c_str());
         (void)arena->shutdown();

@@ -1489,7 +1489,6 @@ void print_suite_usage(FILE* out) {
         "  --tokens-offset N            default corpus offset (default 0)\n"
         "  --decode-backend TYPE        default decode backend: hip (default hip)\n"
         "  --mtp                        preload MTP drafter weights for single-load serve cases\n"
-        "  --mtp-dir PATH               external MTP drafter weights directory\n"
         "  --mtp-drafts N               default MTP draft token count (default 0 = model default)\n"
         "  --mtp-window N               default MTP drafter attention window (default 4096)\n"
         "  --mtp-sink N                 default MTP drafter sink tokens (default 64)\n"
@@ -1756,9 +1755,6 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 opts.mtp = true;
             }
             opts.cli_set.mtp = true;
-        } else if (key == "--mtp-dir") {
-            if (!need_value(opts.mtp_dir)) return false;
-            opts.cli_set.mtp_dir = true;
         } else if (key == "--mtp-drafts") {
             std::string raw;
             if (!need_value(raw) || !parse_int_strict(raw, opts.mtp_drafts) ||
@@ -1985,7 +1981,7 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
         "max_concurrent_requests", "prefill_decode_interval", "prefix_cache",
         "ple_dir",
         "tokens_file", "token_file", "tokens_offset", "decode_backend",
-        "mtp", "mtp_dir", "mtp_drafts", "mtp_window", "mtp_sink",
+        "mtp", "mtp_drafts", "mtp_window", "mtp_sink",
         "ngram", "ngram_drafts", "ngram_min_match", "ngram_max_match",
         "dflash2_model_dir", "dflash2_dir", "dflash2_drafts",
         "dflash2_adaptive", "dflash2_max_sessions",
@@ -2211,13 +2207,6 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
             return false;
         }
         if (!opts.cli_set.mtp) opts.mtp = b;
-    }
-    if (doc.contains("mtp_dir")) {
-        if (!doc["mtp_dir"].is_string()) {
-            error = "spec: 'mtp_dir' must be a string";
-            return false;
-        }
-        if (!opts.cli_set.mtp_dir) opts.mtp_dir = doc["mtp_dir"].get<std::string>();
     }
     if (doc.contains("mtp_drafts")) {
         int v = 0;

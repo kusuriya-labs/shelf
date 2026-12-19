@@ -10,9 +10,6 @@
 namespace shelf {
 namespace qwen35 {
 class Qwen35Model;
-namespace moe {
-class Qwen35MoeModel;
-}  // namespace moe
 }  // namespace qwen35
 namespace qwen4 {
 namespace exp {
@@ -28,7 +25,6 @@ public:
     using shelf::runtime::PipelineStageModel::PipelineStageModel;
 
     virtual const shelf::qwen35::Qwen35Model* dense_model() const { return nullptr; }
-    virtual const shelf::qwen35::moe::Qwen35MoeModel* grouped_model() const { return nullptr; }
     virtual const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const { return nullptr; }
 };
 

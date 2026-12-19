@@ -132,15 +132,6 @@ Qwen3.8-Flash-Next の `pp` では、EXL3 は TP=4、Quark MXFP4 はメモリ容
 CPU 側の区間時間出力（`SHELF_PP_HOST_TIMING=1`）を含む診断用環境変数は
 [env_vars.md](env_vars.md#8-診断計測デバッグ開発者切り分け用) を参照。
 
-Qwen3.6-35B-A3B の MXFP4 は `--tensor-parallel 2` で各 expert の行列を 2 分割する。EXL3 では TP=1 が必要である。rank local shape は
-backbone kernel の allowlist に登録済みで、prefill の throughput は TP=2 が TP=1 の
-1.64〜1.79 倍（bf16 / fp8 KV 双方。値は `docs/perf/current.md`）。MoE の prefill throughput
-（TP=1）は
-`--prompt-tokens 8192 --prefill-chunk 1024 / 2048 / 4096` で 3662 / 3807 / 3631 tok/s
-（既定 2048 が最良。grouped expert の row bucket は 4096 token までなので、
-`--prefill-chunk 8192` は `unsupported: grouped-row dispatch has no correctness path` になる。
-値の根拠は `docs/perf/current.md`）。
-
 ## tg
 
 <!-- cli:bench-tg -->
@@ -291,7 +282,6 @@ byte order は同一ホスト内での比較を前提とする。
 | `--tokens-offset N` | default corpus offset (default 0) |
 | `--decode-backend TYPE` | default decode backend: hip (default hip) |
 | `--mtp` | preload MTP drafter weights for single-load serve cases |
-| `--mtp-dir PATH` | external MTP drafter weights directory |
 | `--mtp-drafts N` | default MTP draft token count (default 0 = model default) |
 | `--mtp-window N` | default MTP drafter attention window (default 4096) |
 | `--mtp-sink N` | default MTP drafter sink tokens (default 64) |
@@ -349,7 +339,7 @@ DFlash2 の適応制御は既定で有効。`--dflash2-drafts` は提案数の�
 
 ### JSON マニフェスト形式
 
-トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `kv_vram_tokens`, `kv_vram_sink_tokens`, `kv_l2_cache_mb`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_dir`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
+トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `kv_vram_tokens`, `kv_vram_sink_tokens`, `kv_l2_cache_mb`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
 
 主なエイリアスと設定:
 - `pp`: `prompt_tokens` / `prompt_len`, `runs` / `repeats`, `tokens_file` / `token_file`, `prefill_chunk`, `ple_prefetch`, `warmup`, `kv_cache_dtype`

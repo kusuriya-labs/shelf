@@ -582,7 +582,7 @@ Result<std::optional<VisionConfig>> detect_vision_config(
     const auto& vc = j["vision_config"];
     const std::string vtype = vc.value("model_type", std::string{});
     if (vtype != "qwen4_moe_vision" && vtype != "qwen4_vision" &&
-        vtype != "qwen3_5_moe_vision" && vtype != "qwen3_5_vision") {
+        vtype != "qwen3_5_vision") {
         return std::optional<VisionConfig>{std::nullopt};
     }
 

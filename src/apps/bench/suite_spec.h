@@ -177,7 +177,6 @@ struct SuiteCliFlags {
     bool prefix_cache = false;
     bool ple_dir = false;
     bool mtp = false;
-    bool mtp_dir = false;
     bool mtp_drafts = false;
     bool mtp_window = false;
     bool mtp_sink = false;
@@ -231,7 +230,6 @@ struct SuiteOptions {
     bool prefix_cache = true;
     std::string ple_dir;
     bool mtp = false;
-    std::string mtp_dir;
     int mtp_drafts = 0;
     int mtp_window = 4096;
     int mtp_sink = 64;

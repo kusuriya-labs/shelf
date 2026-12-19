@@ -3,7 +3,6 @@
 
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
 #include <shelf/models/qwen4/exp/model.h>
 #include <shelf/models/qwen4/moe/model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
@@ -23,7 +22,6 @@ const shelf::qwen_hybrid::QwenHybridConfig* rank_hybrid_config(
     if (concrete == nullptr) return nullptr;
     if (concrete->qwen4moe_model() != nullptr) return &concrete->qwen4moe_model()->text_config();
     if (concrete->qwen4exp_model() != nullptr) return &concrete->qwen4exp_model()->text_config();
-    if (concrete->grouped_model() != nullptr) return &concrete->grouped_model()->text_config();
     if (concrete->dense_model() != nullptr) return &concrete->dense_model()->text_config();
     return nullptr;
 }
@@ -66,7 +64,7 @@ Result<TpGroup> TpGroup::create(const q35r::TpCoordinatorConfig& config_in) {
         return Status::invalid_state("tp rank 0 built no model", __FILE__, __LINE__);
     }
     if (model->qwen4moe_model() == nullptr && model->qwen4exp_model() == nullptr &&
-        model->grouped_model() == nullptr && model->dense_model() == nullptr) {
+        model->dense_model() == nullptr) {
         return Status::invalid_state("tp rank 0's model names no family", __FILE__, __LINE__);
     }
     group.model_.emplace(LoadedModel::borrow_rank_model(*model));

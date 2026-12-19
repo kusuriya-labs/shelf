@@ -21,13 +21,11 @@ Result<LoadedModel> LoadedModel::load(
     gpu::GpuArena& arena,
     hipStream_t stream,
     bool verify_payload_crc,
-    bool load_mtp,
-    const std::string& mtp_dir) {
+    bool load_mtp) {
     ModelLoadConfig config;
     config.model_dir = model_dir;
     config.verify_payload_crc = verify_payload_crc;
     config.load_embedded_drafter = load_mtp;
-    config.external_drafter_dir = mtp_dir;
     return load(config, arena, stream);
 }
 
@@ -38,10 +36,6 @@ LoadedModel LoadedModel::from_instance(std::unique_ptr<IModelInstance> instance)
 }
 
 LoadedModel LoadedModel::borrow(const shelf::qwen35::Qwen35Model& model) {
-    return from_instance(borrow_model_instance(model));
-}
-
-LoadedModel LoadedModel::borrow(const shelf::qwen35::moe::Qwen35MoeModel& model) {
     return from_instance(borrow_model_instance(model));
 }
 
@@ -56,13 +50,11 @@ LoadedModel LoadedModel::borrow(const shelf::qwen4::moe::Qwen4MoeModel& model) {
 LoadedModel LoadedModel::borrow_rank_model(const TpRankModel& model) {
     if (const auto* q4m = model.qwen4moe_model()) return borrow(*q4m);
     if (const auto* q4 = model.qwen4exp_model()) return borrow(*q4);
-    if (const auto* grouped = model.grouped_model()) return borrow(*grouped);
     return borrow(*model.dense_model());
 }
 
 LoadedModel LoadedModel::borrow_stage_model(const PipelineStageModel& model) {
     if (const auto* q4 = model.qwen4exp_model()) return borrow(*q4);
-    if (const auto* grouped = model.grouped_model()) return borrow(*grouped);
     return borrow(*model.dense_model());
 }
 

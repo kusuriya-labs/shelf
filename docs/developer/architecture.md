@@ -89,8 +89,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/models/common/qwen_hybrid/**` | `shelf::qwen_hybrid` |
 | `shelf/models/common/qwen_backbone/**` | `shelf::qwen_backbone` |
 | `shelf/models/common/moe/**` | `shelf::moe` |
-| `shelf/models/qwen35/**` | `shelf::qwen35`（下位: `dflash2`、`moe` は下記） |
-| `shelf/models/qwen35/moe/**` | `shelf::qwen35::moe` |
+| `shelf/models/qwen35/**` | `shelf::qwen35`（下位: `dflash2`） |
 | `shelf/models/qwen4/model/**` | `shelf::qwen4` |
 | `shelf/models/qwen4/weights/**` | `shelf::qwen4` |
 | `shelf/models/qwen4/moe/**` | `shelf::qwen4::moe` |
@@ -159,8 +158,7 @@ Gate 9 で削除した。呼び出し側は共通型の正本を直接 include �
 
 `qwen35::runtime` namespace も廃止し、Dense の builder は `qwen35::build_tp_rank_model` /
 `qwen35::build_pipeline_stage_model` / `qwen35::build_model_definition` を持つ。
-MoE 側は `qwen35::moe::build_tp_rank_model` / `qwen35::moe::build_model_definition` で
-対称である。`qwen35::qwen35_executor_reserve_bytes` だけは config → geometry の
+`qwen35::qwen35_executor_reserve_bytes` だけは config → geometry の
 family adapter として残す（正本は `shelf::runtime::executor_reserve_bytes`）。
 `tests/unit/test_architecture_boundaries.cpp` が facade の再出現を拒否する。
 実装そのものは `runtime/**` に置き、同じ型を 2 箇所で定義しない。
@@ -224,10 +222,6 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   `count_layer_topology`。GDN state pool・KV pool・TP plan・apps は全部これを使う
 - `shelf_qwen35` は dense FFN を持つ Qwen35（config・weight・lowering・TP・MTP）。
   `shelf_qwen_hybrid` と `shelf_dflash2` に依存し、他の family には依存しない
-- `shelf_qwen35/moe` は routed expert を持つ Qwen35 MoE module（config 契約・expert plan・
-  rank-3 expert loader・MoE FFN の weight 保持・routed expert の host offload）。
-  `shelf_qwen35` の source list に含まれ、namespace は `shelf::qwen35::moe`。
-  独立した CMake target を持たない
 - `shelf_moe` は family 中立な routed expert residency cache。model は
   `moe::ExpertResidency` で自分の expert plane（VRAM と pinned host の対）と
   slot map / route freq を記述し、cache は checkpoint の種類を知らずに
@@ -251,8 +245,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_qwen35_runtime` は family 固有の model 接続層である。dense model から共通
   `ModelDefinition` を作る `qwen35::build_model_definition`
   （`model/executor_definition.cpp`）、`qwen35::build_tp_rank_model` /
-  `qwen35::build_pipeline_stage_model`（`weights/`）を持つ。MoE 側は
-  `qwen35::moe::build_tp_rank_model` / `qwen35::moe::build_model_definition` で対称。
+  `qwen35::build_pipeline_stage_model`（`weights/`）を持つ。
   target Executor の compile / pool 生成 / 起動は `shelf_runtime` の `plan_executor` と
   `LocalRuntime` が担う
 - `shelf_mtp` は family 中立な MTP drafter runtime。drafter graph・reserve・
@@ -300,9 +293,9 @@ shelf_model_common   -> shelf_runtime / shelf_weights / shelf_core
 拒否する。
 
 ```text
-    qwen35 (dense FFN)   qwen35/moe (MoE FFN)   qwen4/exp (EXL3/MXFP4)   qwen4/moe (FP8)
-              \                 |                    /                  /
-               v                v                   v                  v
+    qwen35 (dense FFN)             qwen4/exp (EXL3/MXFP4)   qwen4/moe (FP8)
+              \                    /                  /
+               v                    v                  v
                     qwen4 (text config / PLE / body + layer lowering)
                                       |
                                       v
@@ -327,20 +320,20 @@ weight の canonical → partition → preshuffle → upload の順序 contract 
 
 ### family をまたぐ境界
 
-`LoadedModelWeights` は 5 つの family weight 型の `std::variant` で、
-dense / MoE / QSA / Plamo3 / HunyuanDense のいずれか 1 つだけを保持する（`qwen4/exp` は
-load 契約のみで、variant の member を持たない）。
-MoE checkpoint を dense として読むことはできず、アクセスは明示的である
+`LoadedModelWeights` は 4 つの family weight 型の `std::variant` で、
+dense / Plamo3 / HunyuanDense / Inkling2 のいずれか 1 つだけを保持する（`qwen4/exp` と
+`qwen4/moe` は load 契約のみで、variant の member を持たない）。
+unsupported checkpoint は probe で拒否し、loaded weights へのアクセスは明示的である
 （`std::get_if<...>` が他 family では null を返す）。
 
-`ModelFamily` enum は `Dense` / `Moe` / `Qsa` / `Qwen4Exp` / `Plamo3` / `HunyuanDense` の 6 値。
-`probe_model_dir` は config の構造から family を選び、`load_model_weights` は
-config を読み、その family の loader で読み込み、その family の validation を
-実行する。ここでは GPU 上の実行方法を決めない。
+`ModelFamily` enum は `Dense` / `Qwen4Exp` / `Qwen4Moe` / `Plamo3` / `HunyuanDense` /
+`Inkling2` / `Mistral5` の 7 値。`probe_model_dir` は config の構造から family を選び、
+`load_model_weights` は config を読み、その family の loader で読み込み、その family の
+validation を実行する。ここでは GPU 上の実行方法を決めない。
 
 `LoadedModel` は `load` / `borrow`、`family()`、`runs_grouped_experts()`、
 `hybrid_config()`、`embed_tokens()` / `lm_head()`、`build_model_definition()`、および
-`dense_model()` / `moe_model()` / `qwen4exp_model()` / `qwen4moe_model()` を提供する。
+`dense_model()` / `qwen4exp_model()` / `qwen4moe_model()` を提供する。
 family 分岐はここに置き、apps は family を知らない。Executor の compile と確保は
 `runtime::plan_executor` と `LocalRuntime` が担う。
 

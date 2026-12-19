@@ -3,7 +3,6 @@
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
 
 namespace shelf::models {
 namespace {
@@ -51,14 +50,6 @@ ModelInfo make_model_info(const LoadedModel& model) {
     if (const auto* dense = model.dense_model()) {
         info.has_intermediate_size = true;
         info.intermediate_size = dense->text_config().ffn.intermediate_size;
-    }
-    if (const auto* moe = model.moe_model()) {
-        info.has_experts = true;
-        info.num_experts = moe->text_config().ffn.num_experts;
-        info.num_experts_per_tok = moe->text_config().ffn.num_experts_per_tok;
-        info.moe_intermediate_size = moe->text_config().ffn.moe_intermediate_size;
-        info.shared_expert_intermediate_size =
-            moe->text_config().ffn.shared_expert_intermediate_size;
     }
     return info;
 }

@@ -95,7 +95,6 @@ python3 tools/quantize/shelf_quantize.py convert \
 ## 対応モデルと主な機能
 
 - **Qwen3.5 / Qwen3.8 Dense**（`qwen3_5`）: BF16 / HF FP8 / EXL3-INT8（mul24）。DFlash2 / MTP / Online N-gram 投機デコード（`--ngram`、GDN `compact_log`・木検証・L2 共有キャッシュ対応）、chunked GDN prefill、EXL3 `8a8_rb32_gemmd` + プロデューサ融合、後付け中間層ループ（`--loop-adapter`, `loopedqwen v3.1`・`<think>` ゲート付き `LoopCD-Hidden`・DFlash2 並列ツリー Verify）、静的 YaRN、Prefix Cache に対応。
-- **Qwen3.5 / Qwen3.6 MoE**（`qwen3_5_moe`）は Quark MXFP4 や EXL3-INT8 に対応し、単一要求の自己回帰デコードと少数行の投機検証で融合カーネルを使う。単一 GPU では外部 BF16 MTP（`--mtp --mtp-dir`）も利用できる。
 - **Qwen4-35B-A3B**（`qwen4_moe`）は Block FP8、EXL3-INT8、ハイブリッド `Int8W32` HyperConnection、QSA、圧縮 PLE、1 層 MTP（既定 `--mtp-drafts 2`）、DFlash2 と Online N-gram の併用に対応する。単一 GPU、TP=2 では、メガカーネルによるバッチデコードと投機検証の上限は RotG4 でともに 64 行、BF16 でそれぞれ 16 行と 8 行である。
 - **Qwen3.8-Flash-Next**（`qwen4_exp`）は Quark MXFP4、EXL3-INT8、QSA、圧縮 PLE、MTP、DFlash2、`--loop-adapter` に対応する。単一 GPU では AVX2 対応 CPU と MoE の処理を分担できる（`--moe-cpu`）。[マルチ GPU 構成](multi-gpu.md)には 2 GPU の `3.05bpw`（TP=2）、4 GPU の TP=4（永続メガカーネル）がある。
 - **Hy4-flash**: 専用ローダ・MLA / sliding attention・4 GPU `TP=4` 並列・FP8 Engram（`--engram-dir`、`Ngram4` はオフライン評価用）・DFly2 投機デコード（`--dfly-dir` / `--dfly-drafts` / `--dfly-adaptive`）・単一 GPU 向け AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu` / `--moe-host-experts`）対応。[hy4_flash.md](hy4_flash.md)。

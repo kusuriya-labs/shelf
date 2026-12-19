@@ -15,8 +15,6 @@
 | Qwen3.8-Flash-Next EXL3-INT8 | TP=2 | TP=4 |
 | Qwen3.8-Flash-Next Quark MXFP4 | TP=2 | 非対応 |
 | Qwen3.8-27B（EXL3-INT8、Block FP8、MXFP4、BF16） | TP=2 | TP=4 |
-| Qwen3.6-35B-A3B EXL3-INT8 | 非対応 | 非対応 |
-| Qwen3.6-35B-A3B Quark MXFP4 | TP=2 | 非対応 |
 | Hy4-Flash（`--placement` 必須） | TP=2（所有者 0 のみ） | TP=4 |
 
 - 自動選択は 2 枚または 4 枚で使える。3 枚では PP に対応するモデルで `--pipeline-parallel 3` を指定する。Hy4-flash の 4 bpw 本体は 32 GiB の GPU 2 枚には収まらない。

@@ -104,7 +104,6 @@ struct ComputeOptions {
     shelf::models::MtpMode mtp_mode = shelf::models::MtpMode::Auto;
     bool mtp = false;
     bool mtp_auto = false;
-    std::string mtp_dir;
     unsigned long mtp_drafts = 0;
     bool mtp_drafts_explicit = false;
     bool mtp_drafts_zero = false;
