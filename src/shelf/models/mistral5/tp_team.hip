@@ -863,9 +863,9 @@ __global__ void __launch_bounds__(256) mistral5_push_dcp_o_half_vec_kernel(
         reinterpret_cast<uint4*>(peer_dst)[dst_base + tid] =
             reinterpret_cast<const uint4*>(local_full)[src_base + tid];
     }
-    if (peer_lse_dst != nullptr && local_lse != nullptr && blockIdx.x == 0u && threadIdx.x < local_q_heads) {
+    if (tid < local_q_heads) {
         const std::size_t lse_idx =
-            static_cast<std::size_t>(row) * full_q_heads + peer_head_offset + threadIdx.x;
+            static_cast<std::size_t>(row) * full_q_heads + peer_head_offset + tid;
         peer_lse_dst[lse_idx] = local_lse[lse_idx];
     }
 }
@@ -1902,6 +1902,7 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
 
     if (packed_u16f16) {
         auto* dst_packed = static_cast<std::uint32_t*>(staging_buf_a);
+        auto* dst_counts = static_cast<std::uint32_t*>(staging_buf_b);
         const bool aligned = ptrs_aligned16(dst_packed, peer_sc, peer_ps);
         const std::uint64_t work = aligned ? ((elems + 3u) >> 2u) : elems;
         const std::uint64_t raw_b = (work + 255u) >> 8u;
@@ -1910,7 +1911,7 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
             mistral5_p2p_pack_push1_dcp_topk_u16f16_kernel,
             dim3(blocks), dim3(256u), 0u, stream,
             dst_packed, peer_sc, peer_ps, elems, aligned ? 1u : 0u,
-            nullptr, nullptr, 0u);
+            dst_counts, peer_cnt, rows);
         hipError_t err = hipGetLastError();
         if (err != hipSuccess) return err;
 
@@ -1918,7 +1919,7 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
         peers.packed[self_rank] = nullptr;
         peers.counts[self_rank] = self_cnt;
         peers.packed[1u - self_rank] = dst_packed;
-        peers.counts[1u - self_rank] = peer_cnt;
+        peers.counts[1u - self_rank] = dst_counts != nullptr ? dst_counts : peer_cnt;
         hipLaunchKernelGGL(
             mistral5_dcp_topk_merge_p2p_u16f16_kernel,
             dim3(rows), dim3(256u), 0u, stream,

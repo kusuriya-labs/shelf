@@ -1407,7 +1407,7 @@ Status Executor::run_rank_chunk(
                                 ws.dsa_scores, base_pos + r0, r_cnt, base_pos + rows,
                                 ws.dsa_score_stride, cfg.dsa.n_heads, cfg.dsa.head_dim, stream,
                                 dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0, pt, mlp, slot_id,
-                                ws.dsa_q_fp8, ws.dsa_q_wscale),
+                                ws.dsa_q_fp8, ws.dsa_q_wscale, state.max_slots, state.total_local_pages),
                             "mistral5: dsa_scores", __FILE__, __LINE__);
                         if (!st.ok()) return st;
 
@@ -2441,7 +2441,7 @@ Status Executor::run_mtp_rank_chunk(
                             ws.dsa_scores, base_mtp_pos + r0, r_cnt, base_mtp_pos + rows,
                             ws.dsa_score_stride, mdsa.n_heads, mdsa.head_dim, stream,
                             dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0, pt, mlp, slot_id,
-                            ws.dsa_q_fp8, ws.dsa_q_wscale),
+                            ws.dsa_q_fp8, ws.dsa_q_wscale, state.max_slots, state.total_local_pages),
                         "mistral5: mtp dsa_scores", __FILE__, __LINE__);
                     if (!st.ok()) return st;
 

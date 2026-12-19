@@ -538,7 +538,9 @@ int test_and_bench_multicta_topk(TestCtx& ctx, hipStream_t stream, bool run_benc
             }
         }
         HIP_OK(hipMemcpyAsync(d_scores, h_sc.data(), h_sc.size() * sizeof(float), hipMemcpyHostToDevice, stream));
-        const std::uint32_t base_pos = (dcp_world > 1u) ? (L * dcp_world - rows) : (L - rows);
+        // 最後の部分ページを含め、指定ランクの有効長がちょうど L になる位置。
+        const std::uint32_t last = ((L - 1u) / 16u * dcp_world + dcp_rank) * 16u + (L - 1u) % 16u;
+        const std::uint32_t base_pos = last + 1u - rows;
         HIP_OK(launch_dsa_topk(
             d_scores, d_idx_ref, d_cnt_ref, base_pos, rows, L, kTopk, stream,
             dcp_world > 1u ? d_sc_ref : nullptr, dcp_rank, dcp_world, 16u, nullptr, nullptr, 0u,
@@ -639,6 +641,37 @@ int test_and_bench_multicta_topk(TestCtx& ctx, hipStream_t stream, bool run_benc
             if (got_c[r] != kTopk || exp_idx != act_idx) cpu_ok = false;
         }
         ctx.check(cpu_ok, "1-CTA dsa_topk 100% exact CPU nth_element match (smooth + ties + unaligned stride)");
+    }
+
+    // 行境界の超過と、同点・非有限値を含む場合の選択順を独立に検査する。
+    ctx.check(launch_dsa_topk(d_scores, d_idx_ref, d_cnt_ref, 46996u, 4u, 23500u, kTopk,
+                              stream, nullptr, 0u, 2u, 16u) == hipErrorInvalidValue,
+              "DCP の部分ページによる行幅超過を拒否");
+    ctx.check(launch_dsa_topk(d_scores, d_idx_ref, d_cnt_ref, 4096u, 1u, 4097u, 2049u,
+                              stream) == hipErrorInvalidValue, "K の上限を検査");
+    for (const std::uint32_t n : {3584u, 3585u, 8193u}) {
+        std::vector<float> sc(n + 5u, -1.0f);
+        sc[0] = NAN;
+        sc[1] = -INFINITY;
+        sc[2] = -0.0f;
+        sc[3] = 0.0f;
+        sc[4] = INFINITY;
+        const auto len = static_cast<std::uint32_t>(sc.size());
+        HIP_OK(hipMemcpyAsync(d_scores, sc.data(), len * sizeof(float), hipMemcpyHostToDevice, stream));
+        for (const int mode : {0, 1, 2}) {
+            HIP_OK(launch_dsa_topk(d_scores, d_idx_ref, d_cnt_ref, len - 1u, 1u, len, kTopk, stream,
+                nullptr, 0u, 1u, 16u, nullptr, nullptr, 0u, d_part_hist + (mode == 2 ? 1 : 0),
+                d_state, d_cand_idx, d_cand_key, kDsaTopkMultiCtaCandCap, mode));
+            HIP_OK(hipStreamSynchronize(stream));
+            std::vector<std::int32_t> got(kTopk);
+            std::uint32_t count = 0u;
+            HIP_OK(hipMemcpy(got.data(), d_idx_ref, kTopk * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(&count, d_cnt_ref, sizeof(count), hipMemcpyDeviceToHost));
+            std::sort(got.begin(), got.end());
+            bool ok = count == kTopk;
+            for (std::uint32_t i = 0; i < kTopk; ++i) ok &= got[i] == static_cast<std::int32_t>(i + 2u);
+            ctx.check(ok, "同点の先頭位置を選択 n=" + std::to_string(n) + " mode=" + std::to_string(mode));
+        }
     }
 
     // HIP Graph capture/replay verification for Multi-CTA dsa_topk
@@ -759,7 +792,13 @@ int test_and_bench_dcp_packed_merge(TestCtx& ctx, hipStream_t stream, bool run_b
     }
     HIP_OK(hipMemcpyAsync(d_r0_sc, h_r0_sc.data(), entries * sizeof(float), hipMemcpyHostToDevice, stream));
     HIP_OK(hipMemcpyAsync(d_r0_pos, h_r0_pos.data(), entries * sizeof(std::int32_t), hipMemcpyHostToDevice, stream));
+    h_cnt[1] = 0u;
+    h_cnt[2] = kTopk + 1u;
+    h_cnt[3] = 0u;
     HIP_OK(hipMemcpyAsync(d_r0_cnt, h_cnt.data(), kMaxRows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    h_cnt[1] = kTopk;
+    h_cnt[2] = 0u;
     HIP_OK(hipMemcpyAsync(d_r1_sc, h_r1_sc.data(), entries * sizeof(float), hipMemcpyHostToDevice, stream));
     HIP_OK(hipMemcpyAsync(d_r1_pos, h_r1_pos.data(), entries * sizeof(std::int32_t), hipMemcpyHostToDevice, stream));
     HIP_OK(hipMemcpyAsync(d_r1_cnt, h_cnt.data(), kMaxRows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
@@ -785,7 +824,10 @@ int test_and_bench_dcp_packed_merge(TestCtx& ctx, hipStream_t stream, bool run_b
 
         bool exact = true;
         for (std::uint32_t r = 0u; r < test_rows; ++r) {
-            if (crf[r] != cpk[r]) {
+            if (crf[r] != cpk[r] || crf[r] > kTopk ||
+                (r == 1u && cpk[r] != (self_rank == 1u ? kTopk : 0u)) ||
+                (r == 2u && cpk[r] != (self_rank == 0u ? kTopk : 0u)) ||
+                (r == 3u && cpk[r] != 0u)) {
                 exact = false;
                 break;
             }
@@ -800,6 +842,9 @@ int test_and_bench_dcp_packed_merge(TestCtx& ctx, hipStream_t stream, bool run_b
                              std::to_string(self_rank));
     }
 
+    std::fill(h_cnt.begin(), h_cnt.end(), kTopk);
+    HIP_OK(hipMemcpyAsync(d_r0_cnt, h_cnt.data(), kMaxRows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(d_r1_cnt, h_cnt.data(), kMaxRows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream));
     if (run_bench) {
         std::printf("\n=== GPU[1] Microbench: dcp_topk_merge_p2p (topk=2048, TP=2) ===\n");
         std::printf("| rows | Unpacked Bytes | Packed Bytes | Unpacked (us) | Packed (us) | Speedup |\n");
@@ -2502,7 +2547,7 @@ int test_dsa_scores_wmma_parity(TestCtx& ctx, hipStream_t stream) {
     };
 
     for (const bool fp8 : {false, true}) {
-        for (const std::uint32_t rows : {1u, 4u, 16u, 32u, 64u}) {
+        for (const std::uint32_t rows : {1u, 3u, 4u, 5u, 16u, 32u, 33u, 64u}) {
             const std::uint32_t base_pos = kL - rows;
             HIP_OK(launch_dsa_scores(
                 d_q, d_w,
@@ -2534,6 +2579,25 @@ int test_dsa_scores_wmma_parity(TestCtx& ctx, hipStream_t stream) {
                           " rows=" + std::to_string(rows) + " cos=" + std::to_string(m.cos_sim));
         }
 
+        // オフセット付きのステップと短い端数行では、有効長の先を更新しない。
+        Mistral5StepDescriptor sd{};
+        sd.base_pos = 9u;
+        sd.dcp_owned_tokens = 13u;
+        HIP_OK(hipMemcpy(d_sd, &sd, sizeof(sd), hipMemcpyHostToDevice));
+        HIP_OK(hipMemsetAsync(d_scores, 0xff, 3u * 15u * sizeof(float), stream));
+        HIP_OK(launch_dsa_scores(d_q, d_w, d_k_fp8, d_k_scales, d_k_bf16, fp8, d_scores,
+            0u, 3u, 13u, 15u, kHeads, kHeadDim, stream, 0u, 1u, kPageSize, d_sd, nullptr, 1u));
+        HIP_OK(hipStreamSynchronize(stream));
+        float short_scores[45];
+        HIP_OK(hipMemcpy(short_scores, d_scores, sizeof(short_scores), hipMemcpyDeviceToHost));
+        bool short_ok = true;
+        for (std::uint32_t r = 0; r < 3u; ++r) {
+            for (std::uint32_t j = 0; j < 15u; ++j) {
+                const float x = short_scores[r * 15u + j];
+                short_ok &= j >= 13u ? std::isnan(x) : j > 10u + r ? x < -1e30f : std::isfinite(x) && x >= 0.0f;
+            }
+        }
+        ctx.check(short_ok, "ステップの行オフセットと端数のマスク");
         Mistral5BatchDescriptor bd{};
         const std::uint32_t b_rows = 12u;
         const std::uint32_t b_slots[12] = {0u, 0u, 0u, 0u, 1u, 1u, 2u, 0xffffffffu, 3u, 2u, 1u, 0u};
@@ -2545,20 +2609,21 @@ int test_dsa_scores_wmma_parity(TestCtx& ctx, hipStream_t stream) {
         HIP_OK(hipMemcpy(d_bd, &bd, sizeof(bd), hipMemcpyHostToDevice));
 
         HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipMemsetAsync(d_scores, 0xff, b_rows * kL * sizeof(float), stream));
         HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
         const hipError_t cerr = launch_dsa_scores(
             d_q, d_w,
             fp8 ? d_k_fp8 : nullptr, fp8 ? d_k_scales : nullptr, fp8 ? nullptr : d_k_bf16,
             fp8, d_scores, 0u, b_rows, kL, kL, kHeads, kHeadDim, stream,
             0u, 1u, kPageSize, nullptr, d_bd, 0u, d_pt, kPagesPerSlot, 0u,
-            fp8 ? d_q_fp8 : nullptr, fp8 ? d_q_wscale : nullptr);
+            fp8 ? d_q_fp8 : nullptr, fp8 ? d_q_wscale : nullptr, kSlots, kTotalPages);
         hipGraph_t graph = nullptr;
         HIP_OK(hipStreamEndCapture(stream, &graph));
         ctx.check(cerr == hipSuccess && graph != nullptr,
                   "DSA WMMA batch_desc paged HIP Graph capture fp8=" + std::to_string(fp8));
         hipGraphExec_t exec = nullptr;
         HIP_OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
-        HIP_OK(hipGraphLaunch(exec, stream));
+        for (int replay = 0; replay < 4; ++replay) HIP_OK(hipGraphLaunch(exec, stream));
         HIP_OK(hipStreamSynchronize(stream));
         HIP_OK(hipGraphExecDestroy(exec));
         HIP_OK(hipGraphDestroy(graph));
@@ -2567,7 +2632,11 @@ int test_dsa_scores_wmma_parity(TestCtx& ctx, hipStream_t stream) {
         HIP_OK(hipMemcpy(got.data(), d_scores, got.size() * sizeof(float), hipMemcpyDeviceToHost));
         std::vector<float> ref_valid, got_valid;
         for (std::uint32_t r = 0u; r < b_rows; ++r) {
-            if (b_slots[r] == 0xffffffffu) continue;
+            if (b_slots[r] == 0xffffffffu) {
+                ctx.check(std::all_of(got.begin() + r * kL, got.begin() + (r + 1u) * kL,
+                                     [](float x) { return std::isnan(x); }), "パディング行は書き換えない");
+                continue;
+            }
             for (std::uint32_t j = 0u; j <= b_pos[r]; ++j) {
                 const std::uint32_t lpage = j / kPageSize;
                 const std::uint32_t off = j - lpage * kPageSize;
@@ -2581,6 +2650,33 @@ int test_dsa_scores_wmma_parity(TestCtx& ctx, hipStream_t stream) {
         ctx.check(m.cos_sim > cos_min,
                   "DSA WMMA batch_desc paged ragged+MTP4 parity fp8=" + std::to_string(fp8) +
                       " cos=" + std::to_string(m.cos_sim));
+
+        if (fp8) {
+            const float scales[] = {NAN, -INFINITY, INFINITY, -1.0f, 0x1p-149f};
+            HIP_OK(hipMemcpy(d_k_scales, scales, sizeof(scales), hipMemcpyHostToDevice));
+            HIP_OK(launch_dsa_scores(d_q, d_w, d_k_fp8, d_k_scales, nullptr, true, d_scores,
+                4u, 1u, 5u, 5u, kHeads, kHeadDim, stream));
+            HIP_OK(hipStreamSynchronize(stream));
+            HIP_OK(hipMemcpy(got.data(), d_scores, sizeof(scales), hipMemcpyDeviceToHost));
+            ctx.check(std::all_of(got.begin(), got.begin() + 4, [](float x) { return x == 0.0f; }) &&
+                      std::isfinite(got[4]), "非有限・負・非正規化スケールの扱い");
+        }
+        const std::int32_t bad_pages[] = {-1, static_cast<std::int32_t>(kTotalPages)};
+        HIP_OK(hipMemcpy(d_pt, bad_pages, sizeof(bad_pages), hipMemcpyHostToDevice));
+        bd.row_slot[0] = 0u;
+        bd.row_slot[1] = kSlots;
+        bd.row_pos[0] = bd.row_pos[1] = kL + 17u;
+        HIP_OK(hipMemcpy(d_bd, &bd, sizeof(bd), hipMemcpyHostToDevice));
+        HIP_OK(hipMemsetAsync(d_scores, 0, 3u * 35u * sizeof(float), stream));
+        HIP_OK(launch_dsa_scores(d_q, d_w, d_k_fp8, d_k_scales, d_k_bf16, fp8, d_scores,
+            0u, 2u, 35u, 35u, kHeads, kHeadDim, stream, 0u, 1u, kPageSize,
+            nullptr, d_bd, 0u, d_pt, 2u, 0u, nullptr, nullptr, kSlots, kTotalPages));
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipMemcpy(got.data(), d_scores, 105u * sizeof(float), hipMemcpyDeviceToHost));
+        ctx.check(std::all_of(got.begin(), got.begin() + 70, [](float x) { return x < -1e30f; }) &&
+                  std::all_of(got.begin() + 70, got.begin() + 105, [](float x) { return x == 0.0f; }),
+                  "未割り当て・範囲外ページと行幅超過の防止");
+        HIP_OK(hipMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(std::int32_t), hipMemcpyHostToDevice));
     }
 
     (void)hipFree(d_q);

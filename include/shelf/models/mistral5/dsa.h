@@ -126,7 +126,9 @@ hipError_t launch_dsa_scores(
     std::uint32_t max_local_pages = 0u,
     std::uint32_t slot_id = 0u,
     std::uint8_t* q_fp8_scratch = nullptr,
-    float* q_wscale_scratch = nullptr);
+    float* q_wscale_scratch = nullptr,
+    std::uint32_t slot_count = 0u,
+    std::uint32_t physical_pages = 0u);
 
 hipError_t launch_dsa_topk(
     const float* scores,
