@@ -686,7 +686,7 @@ Status Executor::run_rank_chunk(
         rows >= 1u && (rows > 16u || residency_->mk_enabled) &&
         D <= 4096u && (D % 8u == 0u) && S <= 8u &&
         static_cast<std::uint64_t>(rows) * D <= residency_->p2p_comm_slot_elems;
-    team_->reset_p2p_cursors(rank);
+    team_->reset_p2p_cursors(rank, rows);
     ChunkProfiler prof(!capturing && rank == 0u && mistral5_profile_enabled(), stream);
 
     auto run_linear_single = [&](const DeviceMatrix& mat, const bf16_t* in, bf16_t* out,
@@ -891,6 +891,7 @@ Status Executor::run_rank_chunk(
     };
 
     for (std::size_t bi = 0u; bi < blocks.size(); ++bi) {
+        team_->set_p2p_layer(rank, bi);
         const auto& block = blocks[bi];
         const BlockSpec& spec = block.spec;
         bool shortcut_routed_done = false;
@@ -2257,7 +2258,7 @@ Status Executor::run_mtp_rank_chunk(
     const bool use_exl3_fused_group = residency_->mk_enabled && rows >= 1u && rows < 32u;
     const std::size_t exl3_act_codes_cap = static_cast<std::size_t>(ws.max_batch_rows) * ws.exl3_max_k;
     const std::size_t exl3_act_scales_cap = static_cast<std::size_t>(ws.max_batch_rows) * (ws.exl3_max_k >> 7u);
-    team_->reset_p2p_cursors(rank);
+    team_->reset_p2p_cursors(rank, rows, true);
 
     auto run_linear_single = [&](const DeviceMatrix& mat, const bf16_t* in, bf16_t* out,
                                  const char* label, bool apply_sqrelu = false) -> Status {
@@ -2340,6 +2341,7 @@ Status Executor::run_mtp_rank_chunk(
     const std::uint32_t dcp_page = state.dcp.page_size;
 
     for (std::size_t mi = 0u; mi < mtp.layers.size(); ++mi) {
+        team_->set_p2p_layer(rank, mi);
         const auto& ml = mtp.layers[mi];
         const auto& a = ml.attn;
         // Single residual stream: x = ws.mtp_x, shortcut_in = x (pre-attention).

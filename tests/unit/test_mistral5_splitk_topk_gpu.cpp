@@ -3264,7 +3264,8 @@ int test_exl3_moe_wmma_p2p(TestCtx& ctx, hipStream_t stream, bool run_bench) {
             bf16_t *d_nw1 = nullptr, *d_o1 = nullptr, *d_nw2 = nullptr, *d_o2 = nullptr;
             bf16_t *d_ma = nullptr, *d_mnw = nullptr, *d_mres = nullptr, *d_mnout = nullptr;
             float *d_tw = nullptr, *d_rs = nullptr, *d_wl = nullptr, *d_rl = nullptr, *d_r1 = nullptr, *d_r2 = nullptr;
-            std::uint32_t *d_ep = nullptr, *d_fl = nullptr, *d_ab = nullptr;
+            std::uint32_t *d_ep = nullptr, *d_fl = nullptr;
+            P2pAbort* d_ab = nullptr;
 
             HIP_OK(hipMalloc(&d_w2c, h_w2c.size() * sizeof(bf16_t)));
             HIP_OK(hipMalloc(&d_tw, h_tw.size() * sizeof(float)));
@@ -3291,7 +3292,7 @@ int test_exl3_moe_wmma_p2p(TestCtx& ctx, hipStream_t stream, bool run_bench) {
             HIP_OK(hipMalloc(&d_mnout, rows * kD * sizeof(bf16_t)));
             HIP_OK(hipMalloc(&d_ep, 256u * sizeof(std::uint32_t)));
             HIP_OK(hipMalloc(&d_fl, 256u * 4u * sizeof(std::uint32_t)));
-            HIP_OK(hipMalloc(&d_ab, sizeof(std::uint32_t)));
+            HIP_OK(hipMalloc(&d_ab, sizeof(P2pAbort)));
 
             HIP_OK(hipMemcpy(d_w2c, h_w2c.data(), h_w2c.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
             HIP_OK(hipMemcpy(d_tw, h_tw.data(), h_tw.size() * sizeof(float), hipMemcpyHostToDevice));
@@ -3310,7 +3311,7 @@ int test_exl3_moe_wmma_p2p(TestCtx& ctx, hipStream_t stream, bool run_bench) {
             HIP_OK(hipMemcpy(d_mnw, h_mnw.data(), kD * sizeof(bf16_t), hipMemcpyHostToDevice));
             HIP_OK(hipMemsetAsync(d_ep, 0, 256u * sizeof(std::uint32_t), stream));
             HIP_OK(hipMemsetAsync(d_fl, 0, 256u * 4u * sizeof(std::uint32_t), stream));
-            HIP_OK(hipMemsetAsync(d_ab, 0, sizeof(std::uint32_t), stream));
+            HIP_OK(hipMemsetAsync(d_ab, 0, sizeof(P2pAbort), stream));
 
             HIP_OK(launch_p2p_fusion_single_gpu_verify(
                 d_w2c, d_tw, d_lacc, d_pl, d_lnw, d_lnout,

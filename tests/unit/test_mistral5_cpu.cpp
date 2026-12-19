@@ -2812,6 +2812,42 @@ int main(int argc, char** argv) {
 
         // 8c. Unified Host Dyn-K Budget Scaling (c=1..16), Margin Early-Stop, Top-2 Merge & Graph Keys
         {
+            auto completes = [](bool use_tickets) {
+                std::array<std::uint32_t, 2> next{};
+                std::array<std::array<std::uint32_t, kMistral5P2pMaxBarriers>, 2> epochs{};
+                auto flags = epochs;
+                for (auto& e : epochs) e.fill(UINT32_MAX - 1u);
+                flags = epochs;
+                for (unsigned rows : {2u, 1u, 4u, 32u, 64u, 7u, 3u, 16u, 2u}) {
+                    for (unsigned step = 0; step < rows; ++step) {
+                        std::array<unsigned, 2> ids{};
+                        for (unsigned rank : {0u, 1u}) {
+                            const auto block = rank == 0u ? step : rows - 1u - step;
+                            const auto row = use_tickets ? p2p_direct_row(block, rows, [&](unsigned limit) {
+                                const auto ticket = next[rank];
+                                next[rank] = ticket >= limit ? 0u : ticket + 1u;
+                                return ticket;
+                            }) : block;
+                            const auto id = (kMistral5P2pMaxBarriers - 1u + row) % kMistral5P2pMaxBarriers;
+                            ids[rank] = id;
+                            flags[1u - rank][id] = ++epochs[rank][id];
+                        }
+                        for (unsigned rank : {0u, 1u}) {
+                            const auto id = ids[rank];
+                            if (!p2p_epoch_reached(flags[rank][id], epochs[rank][id])) return false;
+                        }
+                    }
+                    if (next[0] || next[1]) return false;
+                }
+                return epochs[0] == epochs[1];
+            };
+            ctx.check(!completes(false), "各ランクで 1 CTA ずつ逆順に実行すると物理行の相互待ちになる");
+            ctx.check(completes(true), "実行順に行を割り当てるとバリア番号と世代の周回後も進行する");
+            ctx.check(!p2p_epoch_reached(UINT32_MAX, 0u) && p2p_epoch_reached(0u, UINT32_MAX),
+                      "世代が周回しても前回の通知を受理しない");
+            ctx.check(!p2p_split_rows_valid(0u) && p2p_split_rows_valid(64u) &&
+                      !p2p_split_rows_valid(65u) && !p2p_split_rows_valid(kMistral5P2pMaxBarriers),
+                      "潜在表現を受信する前の共有出力の送信で同期領域を再利用しない");
             ctx.check(needs_p2p_chunk_barrier(2, false, true) &&
                       needs_p2p_chunk_barrier(2, true, false) &&
                       needs_p2p_chunk_barrier(4, true, true) &&

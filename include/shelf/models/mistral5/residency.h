@@ -19,6 +19,30 @@
 
 namespace shelf::mistral5 {
 
+inline constexpr std::uint32_t kP2pEpochWords = kMistral5P2pMaxBarriers + 1u;
+
+struct P2pWaitInfo {
+    std::uint64_t ticks;
+    std::uint32_t rows;
+    std::uint32_t layer;
+    std::uint32_t cursor;
+    std::uint32_t site;
+    bool mtp;
+};
+
+struct P2pTimeout {
+    P2pWaitInfo wait;
+    std::uint32_t peer;
+    std::uint32_t barrier;
+    std::uint32_t expected;
+    std::uint32_t observed;
+};
+
+struct P2pAbort {
+    std::uint32_t flag;
+    P2pTimeout records[kMaxTpRanks * kMistral5MaxBatchRows];
+};
+
 inline constexpr std::uint32_t kFp8KvRowBytes = 528u;
 inline constexpr std::uint32_t kFp8KvGroupSize = 128u;
 inline constexpr std::uint32_t kMaxLogitsChunkRows = 32u;
@@ -438,7 +462,7 @@ struct RankResidency {
     Mistral5StepDescriptor host_descriptor{};
     Mistral5BatchDescriptor host_batch_desc{};
     std::vector<std::int32_t> host_page_table;
-    std::uint32_t* abort_device = nullptr;
+    P2pAbort* abort_device = nullptr;
     std::uint64_t barrier_timeout_ticks = 0u;
     RankDeviceWeights weights{};
     RankStatePool state{};
@@ -479,7 +503,7 @@ struct Residency {
     Mistral5SwitchTopology4 switch_topology{};
     std::vector<RankResidency> ranks;
     bool p2p_enabled = false;
-    std::uint32_t* abort_host = nullptr;
+    P2pAbort* abort_host = nullptr;
     std::size_t p2p_comm_slot_elems = 0u;
     std::vector<bf16_t*> p2p_comm_bufs;
     std::vector<bf16_t*> p2p_hier_bufs;

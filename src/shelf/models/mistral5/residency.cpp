@@ -1228,7 +1228,7 @@ RankVramBreakdown estimate_rank_vram_breakdown(
             }
         }
         out.communication_bytes = ring * kMistral5P2pRingSlots +
-            (kMistral5P2pMaxBarriers * (kMaxTpRanks + 1u) + kMaxTpRanks) * sizeof(std::uint32_t);
+            (kMistral5P2pMaxBarriers * kMaxTpRanks + kP2pEpochWords + kMaxTpRanks) * sizeof(std::uint32_t);
     }
 
     const auto arena = compute_arena_bytes_for_pages(out, 1u, 1u);
@@ -1747,7 +1747,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
 
             void* ep_ptr = nullptr;
             const std::size_t ep_bytes =
-                static_cast<std::size_t>(kMistral5P2pMaxBarriers) * sizeof(std::uint32_t);
+                kP2pEpochWords * sizeof(std::uint32_t);
             const hipError_t eperr = hipMalloc(&ep_ptr, ep_bytes);
             if (eperr != hipSuccess ||
                 hipMemsetAsync(ep_ptr, 0, ep_bytes, rr.stream) != hipSuccess) {
@@ -1896,11 +1896,11 @@ Result<std::unique_ptr<Residency>> Residency::load(
         }
         if (all_p2p) {
             void* flag = nullptr;
-            all_p2p = hipHostMalloc(&flag, sizeof(std::uint32_t),
+            all_p2p = hipHostMalloc(&flag, sizeof(P2pAbort),
                 hipHostMallocMapped | hipHostMallocPortable | hipHostMallocCoherent) == hipSuccess;
             if (all_p2p) {
-                res->abort_host = static_cast<std::uint32_t*>(flag);
-                *res->abort_host = 0u;
+                res->abort_host = static_cast<P2pAbort*>(flag);
+                res->abort_host->flag = 0u;
                 for (auto& rr : res->ranks) {
                     auto guard = gpu::ScopedDevice::create(rr.device_id);
                     void* mapped = nullptr;
@@ -1910,7 +1910,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
                         all_p2p = false;
                         break;
                     }
-                    rr.abort_device = static_cast<std::uint32_t*>(mapped);
+                    rr.abort_device = static_cast<P2pAbort*>(mapped);
                     rr.barrier_timeout_ticks = static_cast<std::uint64_t>(khz) * 30000u;
                 }
             }

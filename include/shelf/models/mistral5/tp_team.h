@@ -37,6 +37,23 @@ constexpr bool needs_p2p_chunk_barrier(
     return tp_size != 2u || !batched || !host_reads_all_ranks;
 }
 
+template<class Claim>
+__host__ __device__ inline std::uint32_t p2p_direct_row(
+    std::uint32_t block, std::uint32_t rows, Claim claim) {
+    return rows == 1u ? block : claim(rows - 1u);
+}
+
+__host__ __device__ constexpr bool p2p_epoch_reached(std::uint32_t seen, std::uint32_t target) {
+    return static_cast<std::int32_t>(seen - target) >= 0;
+}
+
+constexpr bool p2p_split_rows_valid(std::uint32_t rows) {
+    return rows != 0u && rows <= kMistral5MaxBatchRows;
+}
+
+static_assert(2u * kMistral5MaxBatchRows <= kMistral5P2pMaxBarriers);
+static_assert(kMistral5P2pRingSlots >= 4u && (kMistral5P2pRingSlots & (kMistral5P2pRingSlots - 1u)) == 0u);
+
 struct P2pSplitToken {
     std::uint32_t slot = 0u;
     std::uint32_t barrier_id = 0u;
@@ -54,7 +71,10 @@ public:
     TpTeam& operator=(const TpTeam&) = delete;
 
     Status run(const std::function<Status(std::uint32_t)>& fn);
-    void reset_p2p_cursors(std::uint32_t rank) noexcept;
+    void reset_p2p_cursors(std::uint32_t rank, std::uint32_t rows = 1u, bool mtp = false) noexcept;
+    void set_p2p_layer(std::uint32_t rank, std::uint32_t layer) noexcept {
+        p2p_wait_[rank].layer = layer;
+    }
     void abort_p2p_barriers() noexcept;
     Status finish_p2p_chunk(std::uint32_t rank);
     bool host_barrier_wait();
@@ -152,9 +172,16 @@ public:
         std::int32_t& out_global_id);
 
 private:
+    P2pWaitInfo wait_info(std::uint32_t rank, std::uint32_t site = __builtin_LINE()) const noexcept {
+        auto info = p2p_wait_[rank];
+        info.cursor = p2p_barrier_cursor_[rank];
+        info.site = site;
+        return info;
+    }
     void worker_loop(std::uint32_t rank);
     void shutdown_workers();
-    Status launch_p2p_barrier(std::uint32_t rank, std::uint32_t peer_mask);
+    Status launch_p2p_barrier(std::uint32_t rank, std::uint32_t peer_mask,
+                              std::uint32_t site = __builtin_LINE());
     std::uint32_t next_ring_slot(std::uint32_t rank) noexcept;
 
     Residency* residency_ = nullptr;
@@ -163,6 +190,8 @@ private:
     std::vector<std::thread> workers_;
     std::array<Status, kMaxTpRanks> rank_status_{
         Status::make_ok(), Status::make_ok(), Status::make_ok(), Status::make_ok()};
+    std::array<P2pWaitInfo, kMaxTpRanks> p2p_wait_{};
+    bool timeout_reported_ = false;
     std::array<std::uint32_t, kMaxTpRanks> p2p_barrier_cursor_{};
     std::array<std::uint32_t, kMaxTpRanks> p2p_ring_cursor_{};
     std::array<float, kMaxTpRanks> argmax_vals_{};
@@ -226,7 +255,7 @@ hipError_t launch_p2p_fusion_single_gpu_verify(
     bf16_t* mtp_norm_out,
     std::uint32_t* epoch_buf,
     std::uint32_t* flag_buf,
-    std::uint32_t* abort_buf,
+    P2pAbort* abort_buf,
     std::uint32_t rows,
     std::uint32_t topk,
     std::uint32_t latent_dim,
