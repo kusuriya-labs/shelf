@@ -7,7 +7,6 @@
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/io/token_ids.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/scheduling_types.h>
 #include <shelf/runtime/speculative_budget.h>
@@ -78,8 +77,6 @@ struct ComputeOptions {
     unsigned long kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
     bool kv_l2_cache_set = false;
-    shelf::runtime::DecodeBackend decode_backend =
-        shelf::runtime::DecodeBackend::Hip;
     int verify_weights = 0;
     std::string dump_logits_path;
     std::string hidden_taps;
@@ -161,7 +158,7 @@ inline bool compute_vision_enabled(const ComputeOptions& opt) {
     return enable_env != nullptr && std::strcmp(enable_env, "1") == 0;
 }
 
-void compute_usage(const char* prog);
+void compute_usage(const char* prog, bool all = false);
 
 int parse_compute_options(int argc, char** argv, ComputeOptions& opt);
 

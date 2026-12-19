@@ -1179,8 +1179,56 @@ def power_of_two_value(value: str) -> int:
     return parsed
 
 
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Shelf Server")
+_SERVER_BASIC_OPTIONS = frozenset({
+    "--model-dir", "--model", "--host", "--port", "--api-key",
+    "--vision", "--no-vision", "--max-seq-len", "--max-num-batched-tokens",
+    "--prefill-chunk", "--max-concurrent-requests", "--inference-budget-tokens",
+    "--default-presence-penalty", "--arena-gib", "--device", "--data-parallel",
+    "--tensor-parallel", "--kv-cache-dtype", "--page-tokens", "--prefix-cache",
+    "--mtp", "--no-mtp", "--mtp-drafts", "--spec-verify-budget", "--compute",
+    "--help", "--help-all",
+})
+_SERVER_DEBUG_OPTIONS = frozenset({
+    "--dflash2-radix-topn", "--ngram-stats", "--verify-weights", "--tp-transport",
+    "--pcie-frac", "--pcie-gbps", "--ple-hot-cache-gib", "--loop-cd-alpha",
+    "--ja-langmix-guard",
+})
+_SERVER_TIER_TITLES = {
+    "basic": "Basic options",
+    "advanced": "Advanced options",
+    "debug": "Debug / experimental options",
+}
+
+
+class _ServerArgumentParser(argparse.ArgumentParser):
+    def __init__(self, basic_only: bool):
+        epilog = "Use --help-all to show Basic, Advanced, and Debug / experimental options." if basic_only else None
+        super().__init__(description="Shelf Server", add_help=False, epilog=epilog)
+        self._basic_only = basic_only
+        self._tier_groups = {
+            tier: self.add_argument_group(title)
+            for tier, title in _SERVER_TIER_TITLES.items()
+            if not basic_only or tier == "basic"
+        }
+
+    def add_argument(self, *args, **kwargs):
+        option = next((arg for arg in args if arg.startswith("--")), args[0])
+        if option in _SERVER_BASIC_OPTIONS:
+            tier = "basic"
+        elif option in _SERVER_DEBUG_OPTIONS:
+            tier = "debug"
+        else:
+            tier = "advanced"
+        if self._basic_only and tier != "basic":
+            return None
+        return self._tier_groups[tier].add_argument(*args, **kwargs)
+
+
+def build_server_parser(basic_only: bool = False):
+    parser = _ServerArgumentParser(basic_only=basic_only)
+    parser.add_argument("-h", "--help", action="help", help="show Basic options")
+    if not basic_only:
+        parser.add_argument("--help-all", action="help", help="show all help tiers")
     parser.add_argument("--model-dir", required=True, help="model directory")
     parser.add_argument("--placement", help="Hy4 の expert 配置表")
     parser.add_argument("--engram-dir", help="Hy4 FP8 Engram のディレクトリ")
@@ -1323,7 +1371,7 @@ def parse_args(argv=None):
     parser.add_argument("--dflash2-prefill-rows", type=int, default=None,
                         help="drafter prefill rows（default は model 側）")
     parser.add_argument("--dflash2-radix-topn", type=int, default=None,
-                        help="互換用の引数。現在は実行経路に影響しない")
+                        help="Radix top-n 経路: 0 で無効、非ゼロで有効（既定は自動）")
     parser.add_argument("--mtp", action="store_const", const=True, default=None, dest="mtp",
                         help="checkpoint の MTP block を drafter として強制有効化する"
                              "（既定 auto: shelf-compute が内蔵 MTP 重みと競合設定を判定）")
@@ -1383,7 +1431,19 @@ def parse_args(argv=None):
                         help="`post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off）")
     parser.add_argument("--logit-bias-file", default=None,
                         help="トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止）")
-    opts = parser.parse_args(argv)
+    return parser
+
+
+def parse_args(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--help-all" in args:
+        build_server_parser().print_help()
+        raise SystemExit(0)
+    if "--help" in args or "-h" in args:
+        build_server_parser(basic_only=True).print_help()
+        raise SystemExit(0)
+    parser = build_server_parser()
+    opts = parser.parse_args(args)
     if opts.api_key is not None and not _valid_api_key(opts.api_key):
         parser.error("--api-key / SHELF_API_KEY must contain only visible ASCII characters")
     tp_explicit = opts.tensor_parallel is not None

@@ -93,7 +93,6 @@ void print_usage(FILE* out) {
         "  --tokens-offset N            corpus position to start the prompt (default 0)\n"
         "  --perf-stats-output PATH     (default none; per-kernel dispatch counters JSON,\n"
         "                                needs SHELF_QWEN35_PERF_STATS=1)\n"
-        "  --decode-backend TYPE        hip (default)\n"
 
         "  --output PATH                (default none)\n");
 }
@@ -256,12 +255,6 @@ bool parse_args(int argc, char** argv, PpOptions& opts) {
         } else if (key == "--page-tokens") {
             if (!parse_int(need_value(), opts.page_tokens) || opts.page_tokens < 1) {
                 fprintf(stderr, "invalid --page-tokens\n");
-                return false;
-            }
-        } else if (key == "--decode-backend") {
-            if (!shelf::runtime::parse_decode_backend(
-                    need_value().c_str(), &opts.decode_backend)) {
-                fprintf(stderr, "invalid --decode-backend\n");
                 return false;
             }
         } else if (key == "--arena-gib") {

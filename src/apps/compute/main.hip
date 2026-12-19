@@ -134,7 +134,6 @@ int main(int argc, char** argv) {
     config.kv_cache_dtype_auto = opt.kv_cache_dtype_auto;
     config.verify_weights = opt.verify_weights != 0;
     config.tp_combine_f32 = static_cast<uint32_t>(opt.tp_combine_f32);
-    config.decode_backend = opt.decode_backend;
     config.prefix_cache = opt.prefix_cache_enabled != 0;
     config.prefix_cache_checkpoints =
         static_cast<uint32_t>(opt.prefix_cache_checkpoints);

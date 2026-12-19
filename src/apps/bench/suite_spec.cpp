@@ -1488,7 +1488,6 @@ void print_suite_usage(FILE* out) {
         "  --ple-dir PATH               optional PLE table directory override\n"
         "  --tokens-file PATH           default PSKLDTOK corpus file for cases\n"
         "  --tokens-offset N            default corpus offset (default 0)\n"
-        "  --decode-backend TYPE        default decode backend: hip (default hip)\n"
         "  --mtp                        preload MTP drafter weights for single-load serve cases\n"
         "  --mtp-drafts N               default MTP draft token count (default 0 = model default)\n"
         "  --mtp-window N               default MTP drafter attention window (default 4096)\n"
@@ -1738,14 +1737,6 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.tokens_offset = true;
-        } else if (key == "--decode-backend") {
-            std::string raw;
-            if (!need_value(raw) ||
-                !shelf::runtime::parse_decode_backend(raw.c_str(), &opts.decode_backend)) {
-                if (error.empty()) error = "invalid --decode-backend";
-                return false;
-            }
-            opts.cli_set.decode_backend = true;
         } else if (key == "--mtp") {
             if (has_value) {
                 if (!parse_bool_strict(value, opts.mtp)) {

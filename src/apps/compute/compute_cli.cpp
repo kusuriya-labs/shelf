@@ -1,4 +1,6 @@
 #include "compute_cli.h"
+#include "cli_help.h"
+#include <iterator>
 #include "device_list.h"
 #include "arena_budget.h"
 #include "sampling_value.h"
@@ -130,141 +132,109 @@ bool parse_u64(const char* s, uint64_t& out) {
 
 }  // namespace
 
-void compute_usage(const char* prog) {
-    printf("usage: %s [options]\n", prog);
-    printf("\nShelf inference runtime for Qwen 3.5 dense and grouped-expert models"
-           " on AMD RDNA4\n");
-    printf("options:\n");
-    printf("  --model-dir PATH       BF16 or quantized model directory (auto-detected via\n");
-    printf("                         shelf_quantization.json) (required)\n");
-    printf("  --input-ids-file PATH  whitespace separated or PSKLDTOK binary prompt token ids\n");
-    printf("  --max-new-tokens N     max tokens to generate (default 32)\n");
-    printf("  --max-seq-len N|auto   max sequence length or auto (default auto: sizes up to 131072 within model/VRAM limits; PLaMo 3: 2048)\n");
-    printf("  --arena-gib N|auto|-N  arena GiB: N - 0.3 (N > 0.3); -N = total VRAM\n"
-           "                         minus (N + 0.3); auto = free VRAM minus 1.125 GiB\n");
-    printf("                         (default auto)\n");
-    printf("  --page-tokens N        paged KV page size in tokens (default 16)\n");
-    printf("  --max-concurrent-requests N  max in-flight requests (default 4)\n");
-    printf("  --max-num-batched-tokens N   token budget per scheduled step; also sets\n");
-    printf("                         the executor row bucket (default 2048)\n");
-    printf("  --prefill-chunk N      prompt tokens per prefill step; also caps the row\n"
-           "                         bucket (default 512; serve caps max-num-batched-tokens\n"
-           "                         when given)\n");
-    printf("  --prefill-decode-interval N  prefill が N 回連続したら decode を優先する（既定 1、0 で無効）\n");
-    printf("  --ple-prefetch 0|1      prefetch the next PLE rows during prefill (default 1)\n");
-    printf("  --ple-prefault 0|1      prefault mmap PLE table on load when RAM allows (default 1)\n");
-    printf("  --device N|N,M         distinct GPU indices (default 0); without parallel flags,\n"
-           "                         select TP for supported multi-GPU models\n");
-    printf("  --resolve-parallel     print TP as JSON and exit before GPU initialization\n");
-    printf("  --tensor-parallel N    tensor parallel degree: a power of two (1, 2, 4, 8, ...)\n");
-    printf("                         (default 1 outside auto mode)\n");
-    printf("  --kv-cache-dtype TYPE  auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s16] (default auto: rotg4:k4v4 on supported models, bf16 otherwise)\n");
-    printf("  --rope-factor MODE     auto | 1 | 2 | 4; static YaRN rope factor\n");
-    printf("                         (default auto = model config: native unless the\n");
-    printf("                         checkpoint requests yarn)\n");
-    printf("  --decode-backend TYPE  hip (default)\n");
-    printf("  --verify-weights 0|1      verify quantized payload CRC32 on load (default 0)\n");
-    printf("  --dump-logits PATH      append per-step sampled logits rows (raw f32) to PATH\n");
-    printf("                          row k aligns with GENERATED_IDS[k] (prefill row first)\n");
-    printf("  --hidden-taps LIST      comma separated layer ids (max 8) for intermediate\n");
-    printf("                          hidden capture; dump to SHELF_DEBUG_HIDDEN_FILE\n");
-    printf("  --tensor-parallel-combine-f32 0|1  keep row-parallel combine output in f32 (default 0 =\n");
-    printf("                          bf16 round as today; tp only)\n");
-    printf("  --tp-transport NAME     tensor parallel transport selection\n");
-    printf("  --temperature F        sampling temperature (default 0 = greedy)\n");
-    printf("  --top-p F              nucleus sampling threshold in (0, 1] (default 1)\n");
-    printf("  --min-p F              min-p threshold in [0, 1] (default 0 = disabled)\n");
-    printf("  --presence-penalty F   presence penalty in [-2, 2] (default 0 = disabled)\n");
-    printf("  --top-k N              keep the N highest logits (default 0 = disabled)\n");
-    printf("  --seed N               sampling seed (default 0)\n");
-    printf("  --post-thinking-temperature F  temperature override after thinking close token (opt-in)\n");
-    printf("  --post-thinking-top-p F  top-p override after thinking close token (opt-in)\n");
-    printf("  --post-thinking-min-p F  min-p override after thinking close token (opt-in)\n");
-    printf("  --post-thinking-presence-penalty F  presence penalty override after thinking close token (opt-in)\n");
-    printf("  --post-thinking-top-k N  top-k override after thinking close token (opt-in)\n");
-    printf("  --post-thinking-close-token ID  thinking close token ID for post-thinking override (default auto from tokenizer.json)\n");
-    printf("  --post-thinking-open-token ID   thinking open token ID for post-thinking override (default auto from tokenizer.json)\n");
-    printf("  --moe-cpu               use AVX2 cold experts (single GPU, EXL3)\n");
-    printf("  --moe-host-experts N    routed experts per layer kept in host memory (default 0)\n");
-    printf("  --moe-cache-swap-budget N   expert cache swap budget (default 96)\n");
-    printf("  --moe-cache-min-gain N  minimum frequency gain to swap (default 150)\n");
-    printf("  --moe-cache-rebalance-steps N  rebalance interval in steps (default 4)\n");
-    printf("  --moe-cache-rebalance-routes N  rebalance interval in routes (0 = auto)\n");
-    printf("  --moe-cache-decay N     halve expert frequency at this count (default 4096)\n");
-    printf("  --moe-cache-log-interval N  expert cache hit-rate log interval (default 64)\n");
-    printf("  --moe-cache-oracle 0|1  log cache oracle decisions (default 0)\n");
-    printf("  --ple-hot-cache-gib N   pinned host block cache for PLE; 0 = full resident (default 0)\n");
-    printf("  --lm-head-int8 0|1      quantize the BF16 lm head to INT8 W32 on load (default 1)\n");
-    printf("  --pcie-frac F           share of PCIe the runtime may use (default 0.25)\n");
-    printf("  --pcie-gbps F           assumed PCIe bandwidth in GB/s (default 25)\n");
-    printf("  --dflash2-model-dir PATH  DFlash2 draft model directory; enables\n");
-    printf("                            speculative decoding (greedy / stochastic)\n");
-    printf("  --dflash2-tree-budget N|auto  木検証の行数（既定は 0 で chain を使用）\n");
-    printf("                         auto は生成中の要求が投機中の 1 件だけなら 10 行、それ以外は 8 行\n");
-    printf("  --dflash2-tree-extra B  enable experimental tree verification (B=0,1,2,4)\n");
-    printf("  --dflash2-drafts N     speculative draft tokens per round (default 7)\n");
-    printf("  --dflash2-adaptive     要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON）\n");
-    printf("  --no-dflash2-adaptive  DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する\n");
-    printf("  --dflash2-prefill-rows N  drafter prefill rows (default from the model)\n");
-    printf("  --dflash2-radix-topn N  reserved for compatibility (no effect)\n");
-    printf("  --dflash2-max-sessions N  requests that may speculate at once (serve; default\n");
-    printf("                            min(--max-concurrent-requests, 8)); the rest decode\n");
-    printf("                            without speculation\n");
-    printf("  --dflash2-stats 0|1    print speculative decode statistics (default 1)\n");
-    printf("  --mtp                  force-enable the checkpoint's MTP block as the drafter\n"
-           "                         (default auto: enabled when checkpoint has embedded MTP weights and no competing drafter)\n");
-    printf("  --no-mtp               disable MTP drafting even when embedded MTP weights exist\n");
-    printf("  --mtp-window N         draft attention window in tokens (0 = full context)\n");
-    printf("  --mtp-sink N           attention-sink tokens kept before the window\n");
-    printf("  --mtp-drafts N         speculative draft tokens per round (0 disables MTP; 1..%u forces MTP;\n"
-           "                         default auto: 2 for Qwen4 1-layer MTP with 1-GPU c=1 GPU-MCU K=4+Dyn-K,\n"
-           "                         7 otherwise)\n",
-           shelf::models::max_mtp_drafts());
-    printf("  --mtp-stats 0|1        print MTP speculative decode statistics (default 1)\n");
-    printf("  --spec-verify-budget N  total speculative verify row budget per step\n"
-           "                         limiting sum(1 + K_i) <= N across active sessions\n"
-           "                         (default 0 = auto)\n");
-    printf("  --spec-budget-policy MODE  speculative verify budget allocation policy:\n"
-           "                         auto | concentrate | balanced (default auto)\n");
-    printf("  --ngram-cache          use standalone online n-gram drafting without MTP or DFlash2\n");
-    printf("  --ngram                enable online n-gram / suffix speculative decoding\n");
-    printf("                         (standalone verify when no drafter, or hybrid prompt copy\n");
-    printf("                         with --dflash2-model-dir / --mtp; auto-enabled with --mtp\n");
-    printf("                         on single GPU unless --no-ngram is set)\n");
-    printf("  --no-ngram             disable online n-gram hybrid speculation\n");
-    printf("  --vision               enable native GPU vision encoder (opt-in; also SHELF_VISION=1)\n");
-    printf("  --no-vision            disable native GPU vision encoder (overrides --vision / SHELF_VISION)\n");
-    printf("  --ngram-drafts N       maximum n-gram draft tokens per round (default 15; standalone\n");
-    printf("                         supports 3, 7, or 15 with HIP Graph verify)\n");
-    printf("  --ngram-min-match N    minimum suffix match length (0 = auto: 4 greedy,\n");
-    printf("                         6 stochastic; default 0)\n");
-    printf("  --ngram-max-match N    maximum suffix match length (default 32)\n");
-    printf("  --ngram-stats 0|1      print online n-gram statistics (default 1)\n");
-    printf("  --prefix-cache 0|1     enable prefix cache (default 1)\n");
-    printf("  --working-set-reserve-gib N    arena headroom kept free for the working set\n");
-    printf("                                 (executor workspace allocated after the\n");
-    printf("                                 memory plan; 0 = size it from the row\n");
-    printf("                                 bucket, default 0)\n");
-    printf("  --prefix-cache-checkpoints MODE  stored prefix checkpoints in host memory:\n");
-    printf("                                 auto | 1..65535 (default auto)\n");
-    printf("  --prefix-cache-strategy MODE   radix | slot (default radix)\n");
-    printf("  --prefix-cache-policy MODE     geometric | keep-all | tip-only (default geometric)\n");
-    printf("  --prefix-cache-save-interval N  periodic checkpoint spacing in tokens;\n");
-    printf("                                 0 = disable periodic checkpoints (default 4096)\n");
-    printf("  --kv-tier-dir PATH     optional L2/L3 kv-tier NVMe cache directory (default disabled)\n");
-    printf("  --kv-tier-l2-mib N     kv-tier L2 host RAM capacity in MiB (default 1024)\n");
-    printf("  --kv-tier-l3-mib N     kv-tier L3 NVMe capacity in MiB (default 8192)\n");
-    printf("  --kv-vram-tokens N     cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM)\n");
-    printf("  --kv-vram-sink-tokens N  leading sink tokens kept resident in VRAM when L2 offload is active (default 512)\n");
-    printf("  --kv-l2-cache-mb MODE  persistent far VRAM 8-way LRU cache for L2 Host KV: auto | 0 | N (default auto)\n");
-    printf("  --loop-adapter PATH    retrofitted looped Qwen adapter safetensors or directory\n");
-    printf("  --loop-depth T         recurrent middle-layer loop passes T >= 1 (default 2 with adapter)\n");
-    printf("  --loop-gate MODE       LoopCD-Hidden gate: think | always | off (default think)\n");
-    printf("  --loop-cd-alpha F      LoopCD-Hidden extrapolation alpha (< 0 = auto 0.15 for T >= 3)\n");
-    printf("  --ja-langmix-guard     enable `post-</think>` Japanese mixed-script guard (default off)\n");
-    printf("  --logit-bias-file PATH  optional token logit bias file (text `id:bias` or JSON object, <= -100 bans)\n");
-    printf("  --serve-stdio          serve JSON Lines generation requests on stdin/stdout\n");
-    printf("  --help                 show this help\n");
+void compute_usage(const char* prog, bool all) {
+    static constexpr CliHelpEntry entries[] = {
+        {"--model-dir PATH", "BF16 or quantized model directory (required)", CliHelpTier::Basic},
+        {"--input-ids-file PATH", "whitespace separated or PSKLDTOK binary prompt token ids", CliHelpTier::Basic},
+        {"--max-new-tokens N", "max tokens to generate (default 32)", CliHelpTier::Basic},
+        {"--max-seq-len N|auto", "max sequence length or auto (default auto within model/VRAM limits)", CliHelpTier::Basic},
+        {"--arena-gib N|auto|-N", "arena GiB: N > 0.3 gives N - 0.3; -N = total VRAM minus (N + 0.3), or auto (default auto)", CliHelpTier::Basic},
+        {"--max-concurrent-requests N", "max in-flight requests (default 4)", CliHelpTier::Basic},
+        {"--max-num-batched-tokens N", "token budget per scheduled step and executor row bucket (default 2048)", CliHelpTier::Basic},
+        {"--prefill-chunk N", "prompt tokens per prefill step and row bucket cap (default 512)", CliHelpTier::Basic},
+        {"--device N|N,M", "distinct GPU indices (default 0); select TP for supported multi-GPU models", CliHelpTier::Basic},
+        {"--tensor-parallel N", "tensor parallel degree: a power of two (default 1 outside auto mode)", CliHelpTier::Basic},
+        {"--kv-cache-dtype TYPE", "auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s16] (default auto)", CliHelpTier::Basic},
+        {"--temperature F", "sampling temperature (default 0 = greedy)", CliHelpTier::Basic},
+        {"--top-p F", "nucleus sampling threshold in (0, 1] (default 1)", CliHelpTier::Basic},
+        {"--top-k N", "keep the N highest logits (default 0 = disabled)", CliHelpTier::Basic},
+        {"--seed N", "sampling seed (default 0)", CliHelpTier::Basic},
+        {"--dflash2-model-dir PATH", "DFlash2 draft model directory; enables speculative decoding", CliHelpTier::Basic},
+        {"--mtp", "force-enable the checkpoint MTP block (default auto)", CliHelpTier::Basic},
+        {"--no-mtp", "disable MTP drafting", CliHelpTier::Basic},
+        {"--mtp-drafts N", "speculative draft tokens per round (0 disables MTP)", CliHelpTier::Basic},
+        {"--spec-verify-budget N", "total speculative verify row budget per step (default 0 = auto)", CliHelpTier::Basic},
+        {"--prefix-cache 0|1", "enable prefix cache (default 1)", CliHelpTier::Basic},
+        {"--serve-stdio", "serve JSON Lines generation requests on stdin/stdout", CliHelpTier::Basic},
+        {"-h, --help", "show Basic options", CliHelpTier::Basic},
+        {"--help-all", "show Basic, Advanced, and Debug / experimental options", CliHelpTier::Basic},
+        {"--page-tokens N", "paged KV page size in tokens (default 16)", CliHelpTier::Advanced},
+        {"--prefill-decode-interval N", "prioritize decode after N consecutive prefills (default 1; 0 disables)", CliHelpTier::Advanced},
+        {"--ple-prefetch 0|1", "prefetch the next PLE rows during prefill (default 1)", CliHelpTier::Advanced},
+        {"--ple-prefault 0|1", "prefault mmap PLE table on load when RAM allows (default 1)", CliHelpTier::Advanced},
+        {"--resolve-parallel", "print TP as JSON and exit before GPU initialization", CliHelpTier::Advanced},
+        {"--rope-factor MODE", "auto | 1 | 2 | 4; static YaRN rope factor (default auto)", CliHelpTier::Advanced},
+        {"--verify-weights 0|1", "verify quantized payload CRC32 on load (default 0)", CliHelpTier::Advanced},
+        {"--min-p F", "min-p threshold in [0, 1] (default 0 = disabled)", CliHelpTier::Advanced},
+        {"--presence-penalty F", "presence penalty in [-2, 2] (default 0 = disabled)", CliHelpTier::Advanced},
+        {"--post-thinking-temperature F", "temperature override after thinking close token", CliHelpTier::Advanced},
+        {"--post-thinking-top-p F", "top-p override after thinking close token", CliHelpTier::Advanced},
+        {"--post-thinking-min-p F", "min-p override after thinking close token", CliHelpTier::Advanced},
+        {"--post-thinking-presence-penalty F", "presence penalty override after thinking close token", CliHelpTier::Advanced},
+        {"--post-thinking-top-k N", "top-k override after thinking close token", CliHelpTier::Advanced},
+        {"--post-thinking-close-token ID", "thinking close token ID (default auto from tokenizer.json)", CliHelpTier::Advanced},
+        {"--post-thinking-open-token ID", "thinking open token ID (default auto from tokenizer.json)", CliHelpTier::Advanced},
+        {"--moe-cpu", "use AVX2 cold experts (single GPU, EXL3)", CliHelpTier::Advanced},
+        {"--moe-host-experts N", "routed experts per layer kept in host memory (default 0)", CliHelpTier::Advanced},
+        {"--ple-hot-cache-gib N", "pinned host block cache for PLE; 0 = full resident", CliHelpTier::Advanced},
+        {"--lm-head-int8 0|1", "quantize the BF16 lm head to INT8 W32 on load (default 1)", CliHelpTier::Advanced},
+        {"--pcie-frac F", "share of PCIe the runtime may use (default 0.25)", CliHelpTier::Advanced},
+        {"--pcie-gbps F", "assumed PCIe bandwidth in GB/s (default 25)", CliHelpTier::Advanced},
+        {"--dflash2-tree-budget N|auto", "tree verify rows (default 0 = chain)", CliHelpTier::Advanced},
+        {"--dflash2-drafts N", "speculative draft tokens per round (default 7)", CliHelpTier::Advanced},
+        {"--dflash2-adaptive", "adjust DFlash2 draft count from acceptance and parallelism (default ON)", CliHelpTier::Advanced},
+        {"--no-dflash2-adaptive", "disable dynamic DFlash2 draft count", CliHelpTier::Advanced},
+        {"--dflash2-prefill-rows N", "drafter prefill rows (default from the model)", CliHelpTier::Advanced},
+        {"--dflash2-radix-topn N", "0 disables Radix top-n; nonzero enables it (default auto)", CliHelpTier::Advanced},
+        {"--dflash2-max-sessions N", "requests that may speculate at once (default min(max-concurrent-requests, 8))", CliHelpTier::Advanced},
+        {"--mtp-window N", "draft attention window in tokens (0 = full context)", CliHelpTier::Advanced},
+        {"--mtp-sink N", "attention-sink tokens kept before the window", CliHelpTier::Advanced},
+        {"--spec-budget-policy MODE", "auto | concentrate | balanced (default auto)", CliHelpTier::Advanced},
+        {"--ngram-cache", "use standalone online n-gram drafting without MTP or DFlash2", CliHelpTier::Advanced},
+        {"--ngram", "enable online n-gram / suffix speculative decoding", CliHelpTier::Advanced},
+        {"--no-ngram", "disable online n-gram hybrid speculation", CliHelpTier::Advanced},
+        {"--vision", "enable native GPU vision encoder (also SHELF_VISION=1)", CliHelpTier::Advanced},
+        {"--no-vision", "disable vision and override --vision / SHELF_VISION", CliHelpTier::Advanced},
+        {"--ngram-drafts N", "maximum n-gram draft tokens per round (default 15)", CliHelpTier::Advanced},
+        {"--ngram-min-match N", "minimum suffix match length (0 = auto)", CliHelpTier::Advanced},
+        {"--ngram-max-match N", "maximum suffix match length (default 32)", CliHelpTier::Advanced},
+        {"--working-set-reserve-gib N", "arena headroom reserved for the working set (default 0)", CliHelpTier::Advanced},
+        {"--prefix-cache-checkpoints MODE", "stored host checkpoints: auto | 1..65535 (default auto)", CliHelpTier::Advanced},
+        {"--prefix-cache-strategy MODE", "radix | slot (default radix)", CliHelpTier::Advanced},
+        {"--prefix-cache-policy MODE", "geometric | keep-all | tip-only (default geometric)", CliHelpTier::Advanced},
+        {"--prefix-cache-save-interval N", "periodic checkpoint spacing; 0 disables it (default 4096)", CliHelpTier::Advanced},
+        {"--kv-tier-dir PATH", "optional L2/L3 kv-tier NVMe cache directory", CliHelpTier::Advanced},
+        {"--kv-tier-l2-mib N", "kv-tier L2 host RAM capacity in MiB (default 1024)", CliHelpTier::Advanced},
+        {"--kv-tier-l3-mib N", "kv-tier L3 NVMe capacity in MiB (default 8192)", CliHelpTier::Advanced},
+        {"--kv-vram-tokens N", "cap RotG4 VRAM KV tokens and offload older pages to Host L2", CliHelpTier::Advanced},
+        {"--kv-vram-sink-tokens N", "leading sink tokens kept resident during L2 offload (default 512)", CliHelpTier::Advanced},
+        {"--kv-l2-cache-mb MODE", "far VRAM 8-way LRU cache: auto | 0 | N", CliHelpTier::Advanced},
+        {"--loop-adapter PATH", "retrofitted looped Qwen adapter safetensors or directory", CliHelpTier::Advanced},
+        {"--loop-depth T", "recurrent middle-layer loop passes (default 2 with adapter)", CliHelpTier::Advanced},
+        {"--loop-gate MODE", "LoopCD-Hidden gate: think | always | off (default think)", CliHelpTier::Advanced},
+        {"--logit-bias-file PATH", "optional token logit bias file (id:bias or JSON object)", CliHelpTier::Advanced},
+        {"--dump-logits PATH", "append per-step sampled logits rows (raw f32)", CliHelpTier::Debug},
+        {"--hidden-taps LIST", "comma separated layer ids for intermediate hidden capture", CliHelpTier::Debug},
+        {"--tensor-parallel-combine-f32 0|1", "keep row-parallel combine output in f32 (TP only)", CliHelpTier::Debug},
+        {"--tp-transport NAME", "tensor parallel transport selection", CliHelpTier::Debug},
+        {"--moe-cache-swap-budget N", "expert cache swap budget (default 96)", CliHelpTier::Debug},
+        {"--moe-cache-min-gain N", "minimum frequency gain to swap (default 150)", CliHelpTier::Debug},
+        {"--moe-cache-rebalance-steps N", "rebalance interval in steps (default 4)", CliHelpTier::Debug},
+        {"--moe-cache-rebalance-routes N", "rebalance interval in routes (0 = auto)", CliHelpTier::Debug},
+        {"--moe-cache-decay N", "halve expert frequency at this count (default 4096)", CliHelpTier::Debug},
+        {"--moe-cache-log-interval N", "expert cache hit-rate log interval (default 64)", CliHelpTier::Debug},
+        {"--moe-cache-oracle 0|1", "log cache oracle decisions (default 0)", CliHelpTier::Debug},
+        {"--dflash2-tree-extra B", "experimental tree verification (B=0,1,2,4)", CliHelpTier::Debug},
+        {"--dflash2-stats 0|1", "print speculative decode statistics (default 1)", CliHelpTier::Debug},
+        {"--mtp-stats 0|1", "print MTP speculative decode statistics (default 1)", CliHelpTier::Debug},
+        {"--ngram-stats 0|1", "print online n-gram statistics (default 1)", CliHelpTier::Debug},
+        {"--loop-cd-alpha F", "LoopCD-Hidden extrapolation alpha (< 0 = auto)", CliHelpTier::Debug},
+        {"--ja-langmix-guard", "enable post-thinking Japanese mixed-script guard", CliHelpTier::Debug},
+    };
+    printf("usage: %s [options]\n\n", prog);
+    printf("Shelf inference runtime for Qwen 3.5 dense and grouped-expert models on AMD RDNA4\n");
+    printf("Model-specific help: shelf-compute mistral5|hy4|inkling2 --help-all\n\n");
+    print_cli_help_entries(stdout, entries, std::size(entries), all);
 }
 
 std::size_t safetensors_dir_bytes(const std::string& dir) {
@@ -304,7 +274,6 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
     auto& devices = opt.devices;
     auto& tp = opt.tp;
     auto& kv_cache_dtype = opt.kv_cache_dtype;
-    shelf::runtime::DecodeBackend& decode_backend = opt.decode_backend;
     auto& verify_weights = opt.verify_weights;
     auto& dump_logits_path = opt.dump_logits_path;
     auto& hidden_taps = opt.hidden_taps;
@@ -335,8 +304,11 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
     constexpr uint64_t max_tier_mib = std::numeric_limits<int64_t>::max() >> 20;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--help") == 0 ||
-            (argv[i][0] == '-' && argv[i][1] == 'h' && argv[i][2] == '\0')) {
+        if (std::strcmp(argv[i], "--help-all") == 0) {
+            compute_usage(argv[0], true);
+            return kComputeParseHelp;
+        } else if (std::strcmp(argv[i], "--help") == 0 ||
+                   (argv[i][0] == '-' && argv[i][1] == 'h' && argv[i][2] == '\0')) {
             compute_usage(argv[0]);
             return kComputeParseHelp;
         } else if (std::strcmp(argv[i], "--model-dir") == 0 && i + 1 < argc) {
@@ -426,14 +398,6 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr,
                         "bad --rope-factor: %s (expected auto | 1 | 2 | 4)\n",
                         rope_factor.c_str());
-                return kComputeParseError;
-            }
-        } else if (std::strcmp(argv[i], "--decode-backend") == 0 && i + 1 < argc) {
-            const char* backend_text = argv[++i];
-            if (!shelf::runtime::parse_decode_backend(backend_text,
-                                                          &decode_backend)) {
-                fprintf(stderr, "bad --decode-backend: %s (expected hip)\n",
-                        backend_text);
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--verify-weights") == 0 && i + 1 < argc) {
@@ -802,8 +766,8 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             opt.tuning.dflash2_prefill_rows = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--dflash2-radix-topn") == 0 && i + 1 < argc) {
             unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value == 0u) {
-                fprintf(stderr, "bad --dflash2-radix-topn\n");
+            if (!parse_uint(argv[++i], value) || value > UINT32_MAX) {
+                fprintf(stderr, "bad --dflash2-radix-topn (expected an unsigned integer)\n");
                 return kComputeParseError;
             }
             opt.tuning.dflash2_radix_topn = static_cast<std::uint32_t>(value);
@@ -920,7 +884,6 @@ int validate_compute_options(const ComputeOptions& opt) {
     const auto& max_concurrent_requests = opt.max_concurrent_requests;
     const auto& devices = opt.devices;
     const auto& tp = opt.tp;
-    const shelf::runtime::DecodeBackend& decode_backend = opt.decode_backend;
     const auto& verify_weights = opt.verify_weights;
     const auto& dump_logits_path = opt.dump_logits_path;
     const auto& serve_stdio = opt.serve_stdio;

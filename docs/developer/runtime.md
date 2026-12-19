@@ -55,8 +55,7 @@ enum class DecodeBackend { Hip = 0 };
 ```
 
 - `Executor::config.backend` の既定は `DecodeBackend::Hip`。
-- `--decode-backend` が受理する値は `hip` のみで、それ以外は model load 前に
-  exit 2 で拒否される。
+- 起動オプションとして backend を選択する場合は用意していない。
 
 ## Public API
 

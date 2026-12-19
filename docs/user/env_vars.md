@@ -54,7 +54,6 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_INKLING2_FEATURES` | 未設定 | Inkling `compute` / `bench` | `1` は DSpark 用 4 タップ特徴量をホストへ蓄積、`device` は最新チャンクをデバイスへ保持する |
 | `SHELF_INKLING2_SPEC` | `0` | Inkling `bench` (`tg --mode greedy`) | `1` で同梱 DSpark ドラフタによる 8 行 verify 投機デコードを実行する（`SHELF_INKLING2_FEATURES=device` 必須・BF16 語彙射影ターゲットのみ対応） |
 | `SHELF_INKLING2_TRACE_FILE` | 未設定 | Inkling `bench` (`tg --mode greedy`) | `SHELF_INKLING2_FEATURES=1` 時に特徴量軌跡（`PSFEAT01`）を書き出すファイルパス |
-| `SHELF_KV_POOL_PAGES` | 未設定（自動計算） | compute | 物理 KV pool のページ数を明示指定する |
 | `SHELF_KV_VRAM_TOKENS` | `0` | compute / server / bench / runtime | `--kv-vram-tokens` 未指定時の RotG4 VRAM 常駐 KV トークン上限（0 で Full-VRAM、正値で超過分を Pinned Mapped Host RAM へ無損失退避。1-GPU・TP 対応） |
 | `SHELF_KV_SINK_TOKENS` | `512` | compute / server / bench / runtime | `--kv-vram-sink-tokens` 未指定時にアクティブな退避から保護する先頭トークン数。保護範囲は VRAM ページ数の 4 分の 1 が上限 |
 | `SHELF_KV_L2_CACHE_MB` | `auto` | compute / server / bench / runtime | `--kv-l2-cache-mb` 未指定時の遠方 VRAM 8-way LRU キャッシュ上限（`auto` \| `0` \| `N` MiB） |
@@ -298,6 +297,3 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_LINEAR_DEBUG` / `SHELF_TP_SUM_DEBUG` / `SHELF_PLE_TIMING` | 未設定 | runtime | linear selector・TP reduce・PLE 実行時間の詳細ログ |
 | `SHELF_DISABLE_*` | 未設定 | runtime | 個別の融合カーネルを無効化して切り分ける（`FP8_BOUNDARY`, `FP8_FINAL`, `FP8_SWIGLU`, `MXFP4_PRODUCER`, `EXL3_PRODUCER`, `EXL3_ROW_FUSE`, `EXL3_GROUPED_PREROTATE`, `ATTN_Q_FUSION`, `ATTN_KV_FUSION`, `ATTN_RQ`, `GDN_CONV_FUSE`, `GDN_RQ`, `SWIGLU_RQ`, `FINAL_RQ`, `LUCEBOX_FUSION`, `HC_READ_FUSED`, `RMSNORM_INT8_W8A8`, `HYPER_UP_MIX`, `HYPER_UP_MIX_WIDE`, `MOE_COMBINE_SIGMOID`, `MOE_COMBINE_HYPER_APPLY`, `MOE_SCAN_SCATTER`, `MOE_GROUPED_GATE_UP_SWIGLU`, `MOE_PREFILL_FUSED`, `MOE_SHARED_OVERLAP`, `SWIGLU_MOE_DOWN`, `BOUNDARY_I1`, `BOUNDARY_I8`, `BOUNDARY_I9`。また `SHELF_BOUNDARY_I9_SERIAL` で I9 を直列実行） |
 | `SHELF_DFLASH2_COST_TRACE` / `SHELF_DFLASH2_BATCH_PHASE_TRACE` / `SHELF_DFLASH2_BATCH_PHASE_SYNC` / `SHELF_DFLASH2_VERIFY_TIMING_CSV` / `SHELF_DFLASH_PREFILL_TIMING` / `SHELF_DFLASH2_MEASURE_VERIFY_DRAFTS` / `SHELF_DFLASH2_TREE_*` | 未設定 | runtime | DFlash2 のフェーズ別時間・tree verify 検証・詳細トレース出力 |
-
-> [!NOTE]
-> `SHELF_EXL3_MUL24_FUSED_DECODE` および `SHELF_GDN_RECURRENCE_LOSSY` は現在の `main` のランタイムには存在しない（`SHELF_EXL3_MUL24_FUSED_DECODE` は `tools/quality/kld_vs_bf16.py` に旧バイナリ互換チェックのみ残っている）。

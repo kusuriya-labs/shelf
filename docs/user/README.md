@@ -52,7 +52,7 @@ python3 tools/quantize/shelf_quantize.py convert \
 2. **KV キャッシュの既定値**は `server` では `auto`、`compute` の通常の推論と `suite` では `bf16`。比較するときは共通の形式を明示する。
 3. **実験対応の `gfx1200`** は `-DCMAKE_HIP_ARCHITECTURES=gfx1200` でビルドする。16 WGP では `SHELF_MCU=1` でも GPU-MCU は起動しない。
 4. **モデルごとの制約**は[対応モデルと主な機能](#対応モデルと主な機能)で確認する。専用サブコマンドや配置ファイルが必要な場合がある。
-5. **ビルドしたバージョンのオプション**は `./build/shelf-server --help`、`./build/shelf-compute --help`、`./build/shelf-bench suite --help`、`python3 tools/quantize/shelf_quantize.py convert --help` で確認できる。
+5. **ビルドしたバージョンのオプション**は `./build/shelf-server --help-all`、`./build/shelf-compute --help-all`、`./build/shelf-bench --help-all`、`python3 tools/quantize/shelf_quantize.py convert --help` で確認できる。基本だけを見たい場合は compute / server / bench の `--help` を使う。
 
 ### 目的別の参照先
 

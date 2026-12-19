@@ -1,4 +1,6 @@
 #include "device_list.h"
+#include "cli_help.h"
+#include <iterator>
 #include <shelf/models/hy4_flash/cli.h>
 #include <shelf/models/hy4_flash/residency.h>
 #include <shelf/models/hy4_flash/generate.h>
@@ -307,19 +309,62 @@ void serve_batch(Residency &gpu, int chunk, bool prefix_cache, int prefill_decod
 }
 
 }
+void print_hy4_usage(bool all) {
+    static constexpr shelf::app::CliHelpEntry entries[] = {
+        {"--model-dir PATH", "Hy4-flash model directory", shelf::app::CliHelpTier::Basic},
+        {"--engram-dir PATH", "Hy4-flash FP8 Engram directory", shelf::app::CliHelpTier::Basic},
+        {"--dfly-dir PATH", "Hy4-flash DFly2 draft model directory", shelf::app::CliHelpTier::Basic},
+        {"--dfly-drafts N", "DFly2 draft tokens per round (default 4)", shelf::app::CliHelpTier::Basic},
+        {"--dfly-adaptive", "adaptively adjust DFly2 draft tokens", shelf::app::CliHelpTier::Basic},
+        {"--device N|N,M", "distinct GPU indices", shelf::app::CliHelpTier::Basic},
+        {"--resolve-parallel", "print TP as JSON and exit", shelf::app::CliHelpTier::Basic},
+        {"--kv-cache-dtype auto|octave", "KV cache format (default auto)", shelf::app::CliHelpTier::Basic},
+        {"--max-seq-len N|auto", "maximum sequence length or auto", shelf::app::CliHelpTier::Basic},
+        {"--kv-pool-tokens N", "shared KV page pool capacity", shelf::app::CliHelpTier::Basic},
+        {"--input-ids-file PATH", "prompt token IDs file", shelf::app::CliHelpTier::Basic},
+        {"--max-new-tokens N", "maximum generated tokens", shelf::app::CliHelpTier::Basic},
+        {"--chunk N", "prefill chunk size", shelf::app::CliHelpTier::Basic},
+        {"--temperature T", "sampling temperature", shelf::app::CliHelpTier::Basic},
+        {"--seed N", "sampling seed", shelf::app::CliHelpTier::Basic},
+        {"--tensor-parallel N", "tensor parallel degree", shelf::app::CliHelpTier::Basic},
+        {"--max-concurrent-requests N", "concurrent serving slots", shelf::app::CliHelpTier::Basic},
+        {"--prefix-cache 0|1", "enable prefix cache (default 1)", shelf::app::CliHelpTier::Basic},
+        {"--spec-verify-budget N", "total speculative verify row budget", shelf::app::CliHelpTier::Basic},
+        {"-h, --help", "show Basic options", shelf::app::CliHelpTier::Basic},
+        {"--help-all", "show all help tiers", shelf::app::CliHelpTier::Basic},
+        {"--placement PATH", "Hy4-flash expert placement JSON", shelf::app::CliHelpTier::Advanced},
+        {"--moe-cpu", "use AVX2 cold experts", shelf::app::CliHelpTier::Advanced},
+        {"--moe-host-experts N", "routed experts kept in host memory", shelf::app::CliHelpTier::Advanced},
+        {"--prefill-decode-interval N", "prioritize decode after N consecutive prefills", shelf::app::CliHelpTier::Advanced},
+        {"--spec-budget-policy MODE", "auto | concentrate | balanced", shelf::app::CliHelpTier::Advanced},
+        {"--batch-input-files PATH1,PATH2,...", "batch prompt token ID files", shelf::app::CliHelpTier::Advanced},
+        {"--batch-max-new-tokens N1,N2,...", "per-input generated token limits", shelf::app::CliHelpTier::Advanced},
+        {"--repeats N", "generation repeats", shelf::app::CliHelpTier::Advanced},
+        {"--batch-size N", "batch size", shelf::app::CliHelpTier::Advanced},
+        {"--no-mtp", "disable MTP drafting", shelf::app::CliHelpTier::Advanced},
+        {"--presence-penalty P", "presence penalty (only 0 is supported)", shelf::app::CliHelpTier::Advanced},
+        {"--dump-logits PATH", "dump logits binary to PATH", shelf::app::CliHelpTier::Debug},
+    };
+    std::printf("usage: shelf-compute hy4 [inspect|reserve|generate|serve] --model-dir PATH --engram-dir PATH [options]\n\n");
+    shelf::app::print_cli_help_entries(stdout, entries, std::size(entries), all);
+}
+
 int compute(int argc, char **argv) {
     try {
-        if (argc == 1 || std::string_view(argv[1]) == "--help") {
-            puts(
-                "shelf-compute [hy4] [inspect|reserve|generate|serve] --model-dir PATH --engram-dir PATH [--placement "
-                "PATH] [--dfly-dir PATH] [--dfly-drafts N] [--dfly-adaptive] [--moe-cpu] [--moe-host-experts N] "
-                "[--device N|N,M] [--resolve-parallel] [--kv-cache-dtype auto|octave] [--max-seq-len N|auto] [--kv-pool-tokens N] [--input-ids-file PATH] "
-                "[--max-new-tokens N] [--chunk N] [--prefill-decode-interval N] [--temperature T] [--seed N] "
-                "[--dump-logits PATH] [--repeats N] [--tensor-parallel N] "
-                "[--max-concurrent-requests N] [--batch-size N] [--batch-input-files PATH1,PATH2,...] "
-                "[--batch-max-new-tokens N1,N2,...] [--prefix-cache 0|1] "
-                "[--spec-verify-budget N] [--spec-budget-policy auto|concentrate|balanced]");
+        if (argc == 1) {
+            print_hy4_usage(false);
             return 0;
+        }
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--help-all") {
+                print_hy4_usage(true);
+                return 0;
+            }
+            if (arg == "--help" || arg == "-h") {
+                print_hy4_usage(false);
+                return 0;
+            }
         }
         bool implicit = std::string_view(argv[1]).starts_with("--");
         std::string_view mode = implicit ? "generate" : argv[1];

@@ -267,7 +267,7 @@ sum が 0 の partial を与え、reduce が出力を書かず非有限値も残
 
 ## CLI option 表の同期
 
-`docs/user/` の option 表は `tools/gen_cli_docs.py` が各 entrypoint の `--help` から
+`docs/user/` の option 表は `tools/gen_cli_docs.py` が各 entrypoint の `--help-all`（compute / server）または `--help`（bench サブコマンド）から
 生成する。手で表を編集しない。option を追加・変更したら次を実行する。
 
 ```bash

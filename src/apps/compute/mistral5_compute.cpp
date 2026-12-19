@@ -1,4 +1,6 @@
 #include "device_list.h"
+#include "cli_help.h"
+#include <iterator>
 #include "jsonl_input.h"
 #include "stdio_mask.h"
 #include "stdio_request_parse.h"
@@ -54,41 +56,45 @@ bool parse_f32(const char* s, float& out) {
     return true;
 }
 
-void print_usage(FILE* f) {
-    std::fprintf(
-        f,
-        "usage: shelf-compute mistral5 [serve] --model-dir DIR [options]\n"
-        "  --model-dir DIR          Mistral 5 model directory (params.json)\n"
-        "  --device LIST            Comma-separated GPU indices (one per TP rank)\n"
-        "  --tensor-parallel N      Tensor parallel degree (must match --device count)\n"
-        "  --max-seq-len N|auto   Maximum sequence length or auto (default: auto, up to 4096)\n"
-        "  --max-batch-rows N       Prefill chunk batch rows (default: 1024)\n"
-        "  --kv-cache-dtype MODE    auto|fp8|bf16|rotg4[:k4v4|k5v4][:s16] (default: auto)\n"
-        "  --mtp-kv-cache-dtype MODE auto|fp8|bf16|rotg4[:k4v4|k5v4][:s16] (default: auto)\n"
-        "  --dcp MODE               auto|on|off Decode Context Parallelism (default: auto)\n"
-        "  --mk MODE                auto|on|off Fused Decode Megakernel (default: auto)\n"
-        "  --mtp                    Force-enable embedded MTP drafter (default: auto)\n"
-        "  --no-mtp                 Disable embedded MTP drafter\n"
-        "  --mtp-drafts N           Max MTP draft depth 0..3 (-1=auto via SHELF_MISTRAL5_MTP_DRAFTS)\n"
-        "  --spec-verify-budget N   Total verify rows per step (0..8192, default: 0 = auto)\n"
-        "  --spec-budget-policy P   auto|concentrate|balanced (default: auto)\n"
-        "  --presence-penalty P     Generated-token presence penalty (-2..2, default: 0)\n"
-        "  --dyn-k MODE             auto|on|off Unified Host Dyn-K (default: auto)\n"
-        "  --max-concurrent-requests N  Concurrent continuous-batching slots 1..16 (default: 1)\n"
-        "  --vision                 Accept SHLFMM01 image embeddings in serve mode (default: off)\n"
-        "  --prefix-cache 0|1       Share complete prefix pages in serve mode (default: 1)\n"
-        "  --prefix-cache-save-interval N  Checkpoint interval, multiple of 16 (default: 4096, 0: input tail only)\n"
-        "  --prefix-cache-max-entries N  Maximum host checkpoints (default: 128)\n"
-        "  --arena-gib G            Fixed VRAM arena per rank in GiB (0=auto)\n"
-        "  --input-ids-file PATH    Prompt token IDs file (single request)\n"
-        "  --new-tokens N           Number of tokens to generate (default: 32)\n"
-        "  --temperature T          Sampling temperature (default: 0.0)\n"
-        "  --top-p P                Nucleus sampling top_p (default: 1.0)\n"
-        "  --min-p M                Min-p sampling threshold (default: 0.005)\n"
-        "  --top-k K                Top-k sampling (default: 0)\n"
-        "  --seed S                 RNG seed (default: 0)\n"
-        "  --dump-logits PATH       Dump final float32 logits binary to PATH\n"
-        "  --resolve-parallel       Print resolved TP JSON and exit\n");
+void print_usage(FILE* f, bool all = false) {
+    static constexpr shelf::app::CliHelpEntry entries[] = {
+        {"--model-dir DIR", "Mistral 5 model directory (params.json)", shelf::app::CliHelpTier::Basic},
+        {"--device LIST", "comma-separated GPU indices (one per TP rank)", shelf::app::CliHelpTier::Basic},
+        {"--tensor-parallel N", "tensor parallel degree (must match --device count)", shelf::app::CliHelpTier::Basic},
+        {"--max-seq-len N|auto", "maximum sequence length or auto (default auto, up to 4096)", shelf::app::CliHelpTier::Basic},
+        {"--max-batch-rows N", "prefill chunk batch rows (default: 1024)", shelf::app::CliHelpTier::Basic},
+        {"--kv-cache-dtype MODE", "auto|fp8|bf16|rotg4[:k4v4|k5v4][:s16] (default auto)", shelf::app::CliHelpTier::Basic},
+        {"--dcp MODE", "auto|on|off Decode Context Parallelism (default auto)", shelf::app::CliHelpTier::Basic},
+        {"--mk MODE", "auto|on|off Fused Decode Megakernel (default auto)", shelf::app::CliHelpTier::Basic},
+        {"--mtp", "force-enable embedded MTP drafter (default auto)", shelf::app::CliHelpTier::Basic},
+        {"--no-mtp", "disable embedded MTP drafter", shelf::app::CliHelpTier::Basic},
+        {"--mtp-drafts N", "maximum MTP draft depth 0..3 (-1=auto)", shelf::app::CliHelpTier::Basic},
+        {"--spec-verify-budget N", "total verify rows per step (0..8192, default 0=auto)", shelf::app::CliHelpTier::Basic},
+        {"--presence-penalty P", "generated-token presence penalty (-2..2, default 0)", shelf::app::CliHelpTier::Basic},
+        {"--dyn-k MODE", "auto|on|off Unified Host Dyn-K (default auto)", shelf::app::CliHelpTier::Basic},
+        {"--max-concurrent-requests N", "concurrent continuous-batching slots 1..16 (default 1)", shelf::app::CliHelpTier::Basic},
+        {"--prefix-cache 0|1", "share complete prefix pages in serve mode (default 1)", shelf::app::CliHelpTier::Basic},
+        {"--arena-gib G", "fixed VRAM arena per rank in GiB (0=auto)", shelf::app::CliHelpTier::Basic},
+        {"--input-ids-file PATH", "prompt token IDs file (single request)", shelf::app::CliHelpTier::Basic},
+        {"--new-tokens N", "number of tokens to generate (default 32)", shelf::app::CliHelpTier::Basic},
+        {"--temperature T", "sampling temperature (default 0.0)", shelf::app::CliHelpTier::Basic},
+        {"--top-p P", "nucleus sampling top_p (default 1.0)", shelf::app::CliHelpTier::Basic},
+        {"--min-p M", "min-p sampling threshold (default 0.005)", shelf::app::CliHelpTier::Basic},
+        {"--top-k K", "top-k sampling (default 0)", shelf::app::CliHelpTier::Basic},
+        {"--seed S", "RNG seed (default 0)", shelf::app::CliHelpTier::Basic},
+        {"--serve-stdio", "serve JSON Lines generation requests", shelf::app::CliHelpTier::Basic},
+        {"-h, --help", "show Basic options", shelf::app::CliHelpTier::Basic},
+        {"--help-all", "show all help tiers", shelf::app::CliHelpTier::Basic},
+        {"--mtp-kv-cache-dtype MODE", "MTP KV format: auto|fp8|bf16|rotg4[...] (default auto)", shelf::app::CliHelpTier::Advanced},
+        {"--spec-budget-policy P", "auto|concentrate|balanced (default auto)", shelf::app::CliHelpTier::Advanced},
+        {"--vision", "accept SHLFMM01 image embeddings in serve mode (default off)", shelf::app::CliHelpTier::Advanced},
+        {"--prefix-cache-save-interval N", "checkpoint interval, multiple of 16 (default 4096)", shelf::app::CliHelpTier::Advanced},
+        {"--prefix-cache-max-entries N", "maximum host checkpoints (default 128)", shelf::app::CliHelpTier::Advanced},
+        {"--resolve-parallel", "print resolved TP JSON and exit", shelf::app::CliHelpTier::Advanced},
+        {"--dump-logits PATH", "dump final float32 logits binary to PATH", shelf::app::CliHelpTier::Debug},
+    };
+    std::fprintf(f, "usage: shelf-compute mistral5 [serve] --model-dir DIR [options]\n\n");
+    shelf::app::print_cli_help_entries(f, entries, std::size(entries), all);
 }
 
 std::vector<std::int32_t> parse_tokens(const Json& req, std::uint32_t vocab) {
@@ -973,7 +979,10 @@ int compute(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (arg == "--help" || arg == "-h") {
+        if (arg == "--help-all") {
+            print_usage(stdout, true);
+            return 0;
+        } else if (arg == "--help" || arg == "-h") {
             print_usage(stdout);
             return 0;
         } else if (arg == "--serve-stdio") {

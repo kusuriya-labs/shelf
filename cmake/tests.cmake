@@ -652,24 +652,17 @@ if(SHELF_BUILD_BENCHMARKS)
                          TIMEOUT 1080 SKIP_RETURN_CODE 77)
 endif()
 
-# ---------------------------------------------------------------------------
-# shelf-compute decode backend contract (CPU-only: no GPU, no model).
-# --decode-backend must be decided before any model load: `hip` alone is
-# accepted and every other value is rejected with an explicit error.
-# ---------------------------------------------------------------------------
-add_test(NAME test_compute_decode_backend_hip
-         COMMAND $<TARGET_FILE:shelf-compute> --decode-backend hip)
-set_tests_properties(test_compute_decode_backend_hip PROPERTIES
-                     LABELS "cpu;required"
-                     PASS_REGULAR_EXPRESSION "model-dir required"
-                     FAIL_REGULAR_EXPRESSION "bad --decode-backend")
-
-add_test(NAME test_compute_decode_backend_reject_non_hip
-         COMMAND $<TARGET_FILE:shelf-compute> --decode-backend gpu-mcu)
-set_tests_properties(test_compute_decode_backend_reject_non_hip PROPERTIES
-                     LABELS "cpu;required"
-                     PASS_REGULAR_EXPRESSION "bad --decode-backend"
-                     FAIL_REGULAR_EXPRESSION "model-dir required")
+if(SHELF_BUILD_BENCHMARKS)
+    add_test(NAME test_startup_options_cli
+             COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_startup_options_cli.py"
+                     --compute $<TARGET_FILE:shelf-compute>
+                     --bench $<TARGET_FILE:shelf-bench>
+                     --server "${CMAKE_SOURCE_DIR}/src/apps/server/shelf_server.py")
+    set_tests_properties(test_startup_options_cli PROPERTIES
+                         LABELS "cpu;required"
+                         TIMEOUT 120
+                         ENVIRONMENT "LD_LIBRARY_PATH=${SHELF_LIBCXX_LLVM_ROOT}/lib:${SHELF_ROCM_ROOT}/lib")
+endif()
 
 add_test(NAME test_compute_arena_gib_auto
          COMMAND $<TARGET_FILE:shelf-compute> --arena-gib auto)

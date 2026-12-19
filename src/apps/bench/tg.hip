@@ -89,7 +89,6 @@ void print_usage(FILE* out) {
         "  --perf-stats-output PATH     (default none; per-kernel dispatch counters JSON, needs SHELF_QWEN35_PERF_STATS=1)\n"
         "  --tokens-file PATH           PSKLDTOK corpus file used as the context\n"
         "  --tokens-offset N            corpus position to start the context (default 0)\n"
-        "  --decode-backend TYPE        hip (default)\n"
         "  --loop-adapter PATH          retrofitted looped Qwen adapter safetensors or directory\n"
         "  --loop-depth T               recurrent middle-layer loop passes T >= 1\n"
         "  --loop-gate MODE             LoopCD-Hidden gate: think | always | off (default think)\n"
@@ -293,12 +292,6 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
                 return false;
             } else {
                 opts.arena_auto = false;
-            }
-        } else if (key == "--decode-backend") {
-            if (!shelf::runtime::parse_decode_backend(
-                    need_value().c_str(), &opts.decode_backend)) {
-                fprintf(stderr, "invalid --decode-backend\n");
-                return false;
             }
         } else if (key == "--loop-adapter") {
             opts.loop_adapter = need_value();

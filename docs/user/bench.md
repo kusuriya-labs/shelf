@@ -1,45 +1,22 @@
 # shelf-bench
 
-ベンチマークアプリ。サブコマンドはカテゴリごと:
+ベンチマークアプリ。`--help` は基本のサブコマンドだけを表示し、`--help-all` は Basic / Advanced / Debug / experimental の 3 段階に全サブコマンドを分類します。
 
 ```text
-E2E:
-  pp                 prefill benchmark
-  tg                 decode / token-generation benchmark
-  batch              continuous-batching / prefix-cache benchmark
-  suite              single-load multi-case benchmark suite (pp / tg / batch / quality / serve)
-  kv-tier            KV cache tiering benchmark (Cold / L1 VRAM / L2 RAM / L3 NVMe)
-  multi-turn         multi-turn agentic serving benchmark across KV cache tiers
+Basic:
+  pp / tg / batch / suite / kv-tier / multi-turn
+  gemm / exl3-int8 / quality
 
-Linear:
-  activation-quantize A8 activation quantization micro-benchmark
-  gemm               linear GEMV/GEMM micro-benchmark
-  exl3-int8          EXL3-INT8 decode linear micro-benchmark
+Advanced:
+  rmsnorm / l2-normalize
+  kv-append / paged-attention / rope
 
-Normalization:
-  rmsnorm            RMSNorm micro-benchmark
-  l2-normalize       L2 normalize micro-benchmark
-
-Attention/KV:
-  kv-append          KV append benchmark
-  paged-attention    paged-attention benchmark
-  rope               RoPE micro-benchmark
-
-GDN:
-  gdn-recurrence     GDN recurrence benchmark
-  gdn-conv1d         GDN causal conv1d benchmark
-
-Auxiliary:
-  elementwise        Qwen elementwise benchmark
-  embedding          embedding lookup benchmark
-  sampling           greedy argmax sampling benchmark
-
-Memory:
-  tp-reduce          TP sum_hidden transport microbenchmark
-  gpu-memory         global / LDS crossover sweep
-
-Quality:
-  quality            teacher-forced logits dump / quality comparison
+Debug / experimental:
+  activation-quantize
+  gdn-recurrence / gdn-conv1d
+  elementwise / embedding / sampling
+  qsa-select / qsa-attention / qsa-key-cache
+  tp-reduce / gpu-memory
 ```
 
 `--model-dir` は pp / tg / batch / quality / suite / kv-tier / multi-turn で必須（`suite` は JSON マニフェストの `model_dir` でも指定可）。他は model 不要。
@@ -47,7 +24,7 @@ Quality:
 GEMV/GEMM are compute kinds. WMMA is an internal GEMM implementation
 detail and is not a `--variant` value.
 
-各サブコマンドの全 option は `shelf-bench <sub> --help` を参照。
+各サブコマンドの全 option は `shelf-bench <sub> --help` を参照。トップレベルの `shelf-bench --help-all` は 3 段階のサブコマンド一覧を表示する。
 ベンチマーク実行時は同一 GPU 上で他プロセスと競合しないよう `flock /tmp/r9700.lock` 等の排他ロックを使用する。測定原則は [../perf/methodology.md](../perf/methodology.md)、関連する環境変数の一覧は [env_vars.md](env_vars.md) を参照。
 
 ## batch
@@ -106,7 +83,6 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 | `--tokens-file PATH` | PSKLDTOK corpus file used as the prompt |
 | `--tokens-offset N` | corpus position to start the prompt (default 0) |
 | `--perf-stats-output PATH` | (default none; per-kernel dispatch counters JSON, needs SHELF_QWEN35_PERF_STATS=1) |
-| `--decode-backend TYPE` | hip (default) |
 | `--output PATH` | (default none) |
 <!-- /cli:bench-pp -->
 
@@ -173,7 +149,6 @@ CPU 側の区間時間出力（`SHELF_PP_HOST_TIMING=1`）を含む診断用環�
 | `--perf-stats-output PATH` | (default none; per-kernel dispatch counters JSON, needs SHELF_QWEN35_PERF_STATS=1) |
 | `--tokens-file PATH` | PSKLDTOK corpus file used as the context |
 | `--tokens-offset N` | corpus position to start the context (default 0) |
-| `--decode-backend TYPE` | hip (default) |
 | `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
 | `--loop-depth T` | recurrent middle-layer loop passes T >= 1 |
 | `--loop-gate MODE` | LoopCD-Hidden gate: think \| always \| off (default think) |
@@ -280,7 +255,6 @@ byte order は同一ホスト内での比較を前提とする。
 | `--ple-dir PATH` | optional PLE table directory override |
 | `--tokens-file PATH` | default PSKLDTOK corpus file for cases |
 | `--tokens-offset N` | default corpus offset (default 0) |
-| `--decode-backend TYPE` | default decode backend: hip (default hip) |
 | `--mtp` | preload MTP drafter weights for single-load serve cases |
 | `--mtp-drafts N` | default MTP draft token count (default 0 = model default) |
 | `--mtp-window N` | default MTP drafter attention window (default 4096) |

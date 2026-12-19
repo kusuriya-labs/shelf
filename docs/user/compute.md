@@ -26,7 +26,7 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 `--device` に重複のない 1、2、4 個の番号を指定すると、その台数でテンソル並列を行う。95B の重みは 32 GiB の GPU 1 台には収まらない。入力と生成の合計は `--max-seq-len`（既定は自動で最大 4096、明示指定は最大 8,388,608）以内にする。`--kv-cache-dtype` は `auto`・`fp8`・`bf16`・`rotg4`（`rotg4:k4v4` / `rotg4:k5v4`、先頭 16 トークンは常に保護され、末尾の `:s16` は省略できる）を指定できる。`auto` は DSA が有効で `dsa.fp8_kv_cache=true` かつ `head_dim=256` のとき、主層に `rotg4:k4v4:s16` を選ぶ。それ以外では `bf16` を使う。
 
-`--mtp-kv-cache-dtype` は MTP 層の KV 形式を `auto`・`fp8`・`bf16`・`rotg4[:k4v4|k5v4][:s16]` から選択し、`auto` では主層が `rotg4` のときに自動で `fp8`、主層が `bf16` のときは `bf16`、主層が `fp8` のときは MTP の DSA 設定に従う。主層を FP8、MTP を BF16 に固定するには `--kv-cache-dtype fp8 --mtp-kv-cache-dtype bf16` を指定する。`rotg4` や `bf16` の切り替えは MQA KV のみに適用され、DSA の索引 K（128D）はモデル設定（FP8）を維持する。単発実行の既定は貪欲生成で、EOS（2）または生成上限で止まる。`--dump-logits` は最後の生成に使った FP32 ロジットを書き出す。全オプションは `build/shelf-compute mistral5 --help` で確認できる。
+`--mtp-kv-cache-dtype` は MTP 層の KV 形式を `auto`・`fp8`・`bf16`・`rotg4[:k4v4|k5v4][:s16]` から選択し、`auto` では主層が `rotg4` のときに自動で `fp8`、主層が `bf16` のときは `bf16`、主層が `fp8` のときは MTP の DSA 設定に従う。主層を FP8、MTP を BF16 に固定するには `--kv-cache-dtype fp8 --mtp-kv-cache-dtype bf16` を指定する。`rotg4` や `bf16` の切り替えは MQA KV のみに適用され、DSA の索引 K（128D）はモデル設定（FP8）を維持する。単発実行の既定は貪欲生成で、EOS（2）または生成上限で止まる。`--dump-logits` は最後の生成に使った FP32 ロジットを書き出す。全オプションは `build/shelf-compute mistral5 --help-all` で確認できる。
 
 `--max-seq-len` はリクエストごとの上限で、複数のリクエストは空き VRAM に合わせて確保したページを共有する。`stats` の `kv.capacity_tokens` で合計容量を確認できる。Mistral 5 で `--arena-gib` を正の値に固定した場合はページを自動削減せず、全スロット分の見積もりが指定容量を超えると起動前にエラーを返す。モデルの学習範囲を超える設定での出力品質は保証されない。`pong.capabilities` の `kv_cache_dtype` と `mtp_kv_cache_dtype` は確保済みの形式を返す。MTP 未ロード時は `disabled` と表示する。形式の変更には再起動が必要で、`reconfigure` では下書き数と動的制御のみ変更できる。
 
@@ -97,105 +97,109 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 
 ## options
 
+`--help` は実用で使う基本オプションだけを表示し、末尾に `--help-all` の案内を出します。`--help-all` は Basic / Advanced / Debug / experimental の 3 段階に全オプションを分類します。以下の表も同じ段階を表示します。モデル別の `mistral5` / `hy4` / `inkling2` も `--help-all` を使えます。
+
+`--prefix-cache-max-entries` は Mistral 5 の正準名、`--prefix-cache-checkpoints` はその他のモデル経路の正準名で、互換エイリアスではありません。同様に `--new-tokens` は Mistral 5、`--max-new-tokens` はその他のサブコマンドの正準名です。`--prefill-chunk` と `--max-num-batched-tokens` は prefill の chunk とステップ全体の token 予算を個別に制御します。
+
 <!-- cli:compute -->
-| option | 説明 |
-| --- | --- |
-| `--model-dir PATH` | BF16 or quantized model directory (auto-detected via shelf_quantization.json) (required) |
-| `--input-ids-file PATH` | whitespace separated or PSKLDTOK binary prompt token ids |
-| `--max-new-tokens N` | max tokens to generate (default 32) |
-| `--max-seq-len N\|auto` | max sequence length or auto (default auto: sizes up to 131072 within model/VRAM limits; PLaMo 3: 2048) |
-| `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 1.125 GiB (default auto) |
-| `--page-tokens N` | paged KV page size in tokens (default 16) |
-| `--max-concurrent-requests N` | max in-flight requests (default 4) |
-| `--max-num-batched-tokens N` | token budget per scheduled step; also sets the executor row bucket (default 2048) |
-| `--prefill-chunk N` | prompt tokens per prefill step; also caps the row bucket (default 512; serve caps max-num-batched-tokens when given) |
-| `--prefill-decode-interval N` | prefill が N 回連続したら decode を優先する（既定 1、0 で無効） |
-| `--ple-prefetch 0\|1` | prefetch the next PLE rows during prefill (default 1) |
-| `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
-| `--device N\|N,M` | distinct GPU indices (default 0); without parallel flags, select TP for supported multi-GPU models |
-| `--resolve-parallel` | print TP as JSON and exit before GPU initialization |
-| `--tensor-parallel N` | tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1 outside auto mode) |
-| `--kv-cache-dtype TYPE` | auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] (default auto: rotg4:k4v4 on supported models, bf16 otherwise) |
-| `--rope-factor MODE` | auto \| 1 \| 2 \| 4; static YaRN rope factor (default auto = model config: native unless the checkpoint requests yarn) |
-| `--decode-backend TYPE` | hip (default) |
-| `--verify-weights 0\|1` | verify quantized payload CRC32 on load (default 0) |
-| `--dump-logits PATH` | append per-step sampled logits rows (raw f32) to PATH row k aligns with GENERATED_IDS[k] (prefill row first) |
-| `--hidden-taps LIST` | comma separated layer ids (max 8) for intermediate hidden capture; dump to SHELF_DEBUG_HIDDEN_FILE |
-| `--tensor-parallel-combine-f32 0\|1` | keep row-parallel combine output in f32 (default 0 = bf16 round as today; tp only) |
-| `--tp-transport NAME` | tensor parallel transport selection |
-| `--temperature F` | sampling temperature (default 0 = greedy) |
-| `--top-p F` | nucleus sampling threshold in (0, 1] (default 1) |
-| `--min-p F` | min-p threshold in [0, 1] (default 0 = disabled) |
-| `--presence-penalty F` | presence penalty in [-2, 2] (default 0 = disabled) |
-| `--top-k N` | keep the N highest logits (default 0 = disabled) |
-| `--seed N` | sampling seed (default 0) |
-| `--post-thinking-temperature F` | temperature override after thinking close token (opt-in) |
-| `--post-thinking-top-p F` | top-p override after thinking close token (opt-in) |
-| `--post-thinking-min-p F` | min-p override after thinking close token (opt-in) |
-| `--post-thinking-presence-penalty F` | presence penalty override after thinking close token (opt-in) |
-| `--post-thinking-top-k N` | top-k override after thinking close token (opt-in) |
-| `--post-thinking-close-token ID` | thinking close token ID for post-thinking override (default auto from tokenizer.json) |
-| `--post-thinking-open-token ID` | thinking open token ID for post-thinking override (default auto from tokenizer.json) |
-| `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
-| `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
-| `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
-| `--moe-cache-min-gain N` | minimum frequency gain to swap (default 150) |
-| `--moe-cache-rebalance-steps N` | rebalance interval in steps (default 4) |
-| `--moe-cache-rebalance-routes N` | rebalance interval in routes (0 = auto) |
-| `--moe-cache-decay N` | halve expert frequency at this count (default 4096) |
-| `--moe-cache-log-interval N` | expert cache hit-rate log interval (default 64) |
-| `--moe-cache-oracle 0\|1` | log cache oracle decisions (default 0) |
-| `--ple-hot-cache-gib N` | pinned host block cache for PLE; 0 = full resident (default 0) |
-| `--lm-head-int8 0\|1` | quantize the BF16 lm head to INT8 W32 on load (default 1) |
-| `--pcie-frac F` | share of PCIe the runtime may use (default 0.25) |
-| `--pcie-gbps F` | assumed PCIe bandwidth in GB/s (default 25) |
-| `--dflash2-model-dir PATH` | DFlash2 draft model directory; enables speculative decoding (greedy / stochastic) |
-| `--dflash2-tree-budget N\|auto` | 木検証の行数（既定は 0 で chain を使用） auto は生成中の要求が投機中の 1 件だけなら 10 行、それ以外は 8 行 |
-| `--dflash2-tree-extra B` | enable experimental tree verification (B=0,1,2,4) |
-| `--dflash2-drafts N` | speculative draft tokens per round (default 7) |
-| `--dflash2-adaptive` | 要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON） |
-| `--no-dflash2-adaptive` | DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する |
-| `--dflash2-prefill-rows N` | drafter prefill rows (default from the model) |
-| `--dflash2-radix-topn N` | reserved for compatibility (no effect) |
-| `--dflash2-max-sessions N` | requests that may speculate at once (serve; default min(--max-concurrent-requests, 8)); the rest decode without speculation |
-| `--dflash2-stats 0\|1` | print speculative decode statistics (default 1) |
-| `--mtp` | force-enable the checkpoint's MTP block as the drafter (default auto: enabled when checkpoint has embedded MTP weights and no competing drafter) |
-| `--no-mtp` | disable MTP drafting even when embedded MTP weights exist |
-| `--mtp-window N` | draft attention window in tokens (0 = full context) |
-| `--mtp-sink N` | attention-sink tokens kept before the window |
-| `--mtp-drafts N` | speculative draft tokens per round (0 disables MTP; 1..31 forces MTP; default auto: 2 for Qwen4 1-layer MTP with 1-GPU c=1 GPU-MCU K=4+Dyn-K, 7 otherwise) |
-| `--mtp-stats 0\|1` | print MTP speculative decode statistics (default 1) |
-| `--spec-verify-budget N` | total speculative verify row budget per step limiting sum(1 + K_i) <= N across active sessions (default 0 = auto) |
-| `--spec-budget-policy MODE` | speculative verify budget allocation policy: auto \| concentrate \| balanced (default auto) |
-| `--ngram-cache` | use standalone online n-gram drafting without MTP or DFlash2 |
-| `--ngram` | enable online n-gram / suffix speculative decoding (standalone verify when no drafter, or hybrid prompt copy with --dflash2-model-dir / --mtp; auto-enabled with --mtp on single GPU unless --no-ngram is set) |
-| `--no-ngram` | disable online n-gram hybrid speculation |
-| `--vision` | enable native GPU vision encoder (opt-in; also SHELF_VISION=1) |
-| `--no-vision` | disable native GPU vision encoder (overrides --vision / SHELF_VISION) |
-| `--ngram-drafts N` | maximum n-gram draft tokens per round (default 15; standalone supports 3, 7, or 15 with HIP Graph verify) |
-| `--ngram-min-match N` | minimum suffix match length (0 = auto: 4 greedy, 6 stochastic; default 0) |
-| `--ngram-max-match N` | maximum suffix match length (default 32) |
-| `--ngram-stats 0\|1` | print online n-gram statistics (default 1) |
-| `--prefix-cache 0\|1` | enable prefix cache (default 1) |
-| `--working-set-reserve-gib N` | arena headroom kept free for the working set (executor workspace allocated after the memory plan; 0 = size it from the row bucket, default 0) |
-| `--prefix-cache-checkpoints MODE` | stored prefix checkpoints in host memory: auto \| 1..65535 (default auto) |
-| `--prefix-cache-strategy MODE` | radix \| slot (default radix) |
-| `--prefix-cache-policy MODE` | geometric \| keep-all \| tip-only (default geometric) |
-| `--prefix-cache-save-interval N` | periodic checkpoint spacing in tokens; 0 = disable periodic checkpoints (default 4096) |
-| `--kv-tier-dir PATH` | optional L2/L3 kv-tier NVMe cache directory (default disabled) |
-| `--kv-tier-l2-mib N` | kv-tier L2 host RAM capacity in MiB (default 1024) |
-| `--kv-tier-l3-mib N` | kv-tier L3 NVMe capacity in MiB (default 8192) |
-| `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM) |
-| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM when L2 offload is active (default 512) |
-| `--kv-l2-cache-mb MODE` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
-| `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
-| `--loop-depth T` | recurrent middle-layer loop passes T >= 1 (default 2 with adapter) |
-| `--loop-gate MODE` | LoopCD-Hidden gate: think \| always \| off (default think) |
-| `--loop-cd-alpha F` | LoopCD-Hidden extrapolation alpha (< 0 = auto 0.15 for T >= 3) |
-| `--ja-langmix-guard` | enable `post-</think>` Japanese mixed-script guard (default off) |
-| `--logit-bias-file PATH` | optional token logit bias file (text `id:bias` or JSON object, <= -100 bans) |
-| `--serve-stdio` | serve JSON Lines generation requests on stdin/stdout |
-| `--help` | show this help |
+| tier | option | 説明 |
+| --- | --- | --- |
+| Basic | `--model-dir PATH` | BF16 or quantized model directory (required) |
+| Basic | `--input-ids-file PATH` | whitespace separated or PSKLDTOK binary prompt token ids |
+| Basic | `--max-new-tokens N` | max tokens to generate (default 32) |
+| Basic | `--max-seq-len N\|auto` | max sequence length or auto (default auto within model/VRAM limits) |
+| Basic | `--arena-gib N\|auto\|-N` | arena GiB: N > 0.3 gives N - 0.3; -N = total VRAM minus (N + 0.3), or auto (default auto) |
+| Basic | `--max-concurrent-requests N` | max in-flight requests (default 4) |
+| Basic | `--max-num-batched-tokens N` | token budget per scheduled step and executor row bucket (default 2048) |
+| Basic | `--prefill-chunk N` | prompt tokens per prefill step and row bucket cap (default 512) |
+| Basic | `--device N\|N,M` | distinct GPU indices (default 0); select TP for supported multi-GPU models |
+| Basic | `--tensor-parallel N` | tensor parallel degree: a power of two (default 1 outside auto mode) |
+| Basic | `--kv-cache-dtype TYPE` | auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] (default auto) |
+| Basic | `--temperature F` | sampling temperature (default 0 = greedy) |
+| Basic | `--top-p F` | nucleus sampling threshold in (0, 1] (default 1) |
+| Basic | `--top-k N` | keep the N highest logits (default 0 = disabled) |
+| Basic | `--seed N` | sampling seed (default 0) |
+| Basic | `--dflash2-model-dir PATH` | DFlash2 draft model directory; enables speculative decoding |
+| Basic | `--mtp` | force-enable the checkpoint MTP block (default auto) |
+| Basic | `--no-mtp` | disable MTP drafting |
+| Basic | `--mtp-drafts N` | speculative draft tokens per round (0 disables MTP) |
+| Basic | `--spec-verify-budget N` | total speculative verify row budget per step (default 0 = auto) |
+| Basic | `--prefix-cache 0\|1` | enable prefix cache (default 1) |
+| Basic | `--serve-stdio` | serve JSON Lines generation requests on stdin/stdout |
+| Basic | `-h, --help` | show Basic options |
+| Basic | `--help-all` | show Basic, Advanced, and Debug / experimental options |
+| Advanced | `--page-tokens N` | paged KV page size in tokens (default 16) |
+| Advanced | `--prefill-decode-interval N` | prioritize decode after N consecutive prefills (default 1; 0 disables) |
+| Advanced | `--ple-prefetch 0\|1` | prefetch the next PLE rows during prefill (default 1) |
+| Advanced | `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
+| Advanced | `--resolve-parallel` | print TP as JSON and exit before GPU initialization |
+| Advanced | `--rope-factor MODE` | auto \| 1 \| 2 \| 4; static YaRN rope factor (default auto) |
+| Advanced | `--verify-weights 0\|1` | verify quantized payload CRC32 on load (default 0) |
+| Advanced | `--min-p F` | min-p threshold in [0, 1] (default 0 = disabled) |
+| Advanced | `--presence-penalty F` | presence penalty in [-2, 2] (default 0 = disabled) |
+| Advanced | `--post-thinking-temperature F` | temperature override after thinking close token |
+| Advanced | `--post-thinking-top-p F` | top-p override after thinking close token |
+| Advanced | `--post-thinking-min-p F` | min-p override after thinking close token |
+| Advanced | `--post-thinking-presence-penalty F` | presence penalty override after thinking close token |
+| Advanced | `--post-thinking-top-k N` | top-k override after thinking close token |
+| Advanced | `--post-thinking-close-token ID` | thinking close token ID (default auto from tokenizer.json) |
+| Advanced | `--post-thinking-open-token ID` | thinking open token ID (default auto from tokenizer.json) |
+| Advanced | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
+| Advanced | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
+| Advanced | `--ple-hot-cache-gib N` | pinned host block cache for PLE; 0 = full resident |
+| Advanced | `--lm-head-int8 0\|1` | quantize the BF16 lm head to INT8 W32 on load (default 1) |
+| Advanced | `--pcie-frac F` | share of PCIe the runtime may use (default 0.25) |
+| Advanced | `--pcie-gbps F` | assumed PCIe bandwidth in GB/s (default 25) |
+| Advanced | `--dflash2-tree-budget N\|auto` | tree verify rows (default 0 = chain) |
+| Advanced | `--dflash2-drafts N` | speculative draft tokens per round (default 7) |
+| Advanced | `--dflash2-adaptive` | adjust DFlash2 draft count from acceptance and parallelism (default ON) |
+| Advanced | `--no-dflash2-adaptive` | disable dynamic DFlash2 draft count |
+| Advanced | `--dflash2-prefill-rows N` | drafter prefill rows (default from the model) |
+| Advanced | `--dflash2-radix-topn N` | 0 disables Radix top-n; nonzero enables it (default auto) |
+| Advanced | `--dflash2-max-sessions N` | requests that may speculate at once (default min(max-concurrent-requests, 8)) |
+| Advanced | `--mtp-window N` | draft attention window in tokens (0 = full context) |
+| Advanced | `--mtp-sink N` | attention-sink tokens kept before the window |
+| Advanced | `--spec-budget-policy MODE` | auto \| concentrate \| balanced (default auto) |
+| Advanced | `--ngram-cache` | use standalone online n-gram drafting without MTP or DFlash2 |
+| Advanced | `--ngram` | enable online n-gram / suffix speculative decoding |
+| Advanced | `--no-ngram` | disable online n-gram hybrid speculation |
+| Advanced | `--vision` | enable native GPU vision encoder (also SHELF_VISION=1) |
+| Advanced | `--no-vision` | disable vision and override --vision / SHELF_VISION |
+| Advanced | `--ngram-drafts N` | maximum n-gram draft tokens per round (default 15) |
+| Advanced | `--ngram-min-match N` | minimum suffix match length (0 = auto) |
+| Advanced | `--ngram-max-match N` | maximum suffix match length (default 32) |
+| Advanced | `--working-set-reserve-gib N` | arena headroom reserved for the working set (default 0) |
+| Advanced | `--prefix-cache-checkpoints MODE` | stored host checkpoints: auto \| 1..65535 (default auto) |
+| Advanced | `--prefix-cache-strategy MODE` | radix \| slot (default radix) |
+| Advanced | `--prefix-cache-policy MODE` | geometric \| keep-all \| tip-only (default geometric) |
+| Advanced | `--prefix-cache-save-interval N` | periodic checkpoint spacing; 0 disables it (default 4096) |
+| Advanced | `--kv-tier-dir PATH` | optional L2/L3 kv-tier NVMe cache directory |
+| Advanced | `--kv-tier-l2-mib N` | kv-tier L2 host RAM capacity in MiB (default 1024) |
+| Advanced | `--kv-tier-l3-mib N` | kv-tier L3 NVMe capacity in MiB (default 8192) |
+| Advanced | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 |
+| Advanced | `--kv-vram-sink-tokens N` | leading sink tokens kept resident during L2 offload (default 512) |
+| Advanced | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N |
+| Advanced | `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
+| Advanced | `--loop-depth T` | recurrent middle-layer loop passes (default 2 with adapter) |
+| Advanced | `--loop-gate MODE` | LoopCD-Hidden gate: think \| always \| off (default think) |
+| Advanced | `--logit-bias-file PATH` | optional token logit bias file (id:bias or JSON object) |
+| Debug / experimental | `--dump-logits PATH` | append per-step sampled logits rows (raw f32) |
+| Debug / experimental | `--hidden-taps LIST` | comma separated layer ids for intermediate hidden capture |
+| Debug / experimental | `--tensor-parallel-combine-f32 0\|1` | keep row-parallel combine output in f32 (TP only) |
+| Debug / experimental | `--tp-transport NAME` | tensor parallel transport selection |
+| Debug / experimental | `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
+| Debug / experimental | `--moe-cache-min-gain N` | minimum frequency gain to swap (default 150) |
+| Debug / experimental | `--moe-cache-rebalance-steps N` | rebalance interval in steps (default 4) |
+| Debug / experimental | `--moe-cache-rebalance-routes N` | rebalance interval in routes (0 = auto) |
+| Debug / experimental | `--moe-cache-decay N` | halve expert frequency at this count (default 4096) |
+| Debug / experimental | `--moe-cache-log-interval N` | expert cache hit-rate log interval (default 64) |
+| Debug / experimental | `--moe-cache-oracle 0\|1` | log cache oracle decisions (default 0) |
+| Debug / experimental | `--dflash2-tree-extra B` | experimental tree verification (B=0,1,2,4) |
+| Debug / experimental | `--dflash2-stats 0\|1` | print speculative decode statistics (default 1) |
+| Debug / experimental | `--mtp-stats 0\|1` | print MTP speculative decode statistics (default 1) |
+| Debug / experimental | `--ngram-stats 0\|1` | print online n-gram statistics (default 1) |
+| Debug / experimental | `--loop-cd-alpha F` | LoopCD-Hidden extrapolation alpha (< 0 = auto) |
+| Debug / experimental | `--ja-langmix-guard` | enable post-thinking Japanese mixed-script guard |
 <!-- /cli:compute -->
 
 `--dump-logits` は生成 ID ごとに全語彙の FP32 を 1 行保存する。`LOGITS_STEP_ROWS` は各区間で書いた行数で、prefill の途中は 0、最初の生成 ID に対応する行は prefill 完了時に記録する。
@@ -285,13 +289,6 @@ real-quantized fp8 model dir（`quantization_config` の `quant_method: fp8` か
 > GDN 層の数値は required test `test_qwen35_gdn_gate_reference` が合成 checkpoint の
 > f64 参照で固定しています。実モデルの f64 oracle fixture は `Qwen3.8-27B-FP8` の分が
 > commit 済みです。
-
-### decode backend
-
-`--decode-backend` の既定値は `hip` で、現時点で受理する値は `hip` のみである。
-gfx1201 の HIP kernel で decode を実行する既定構成である。選択結果は
-`DECODE_BACKEND=hip` として stdout に出力する
-（`--serve-stdio` の JSON Lines protocol には混ぜない）。
 
 ### MTP speculative decoding
 

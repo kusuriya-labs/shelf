@@ -16,10 +16,14 @@ bool parse_positive(std::string_view arg, std::size_t& n) {
 }
 
 int run_inkling2_compute(int argc, char** argv) {
-    const bool help = argc == 2 && std::string_view(argv[1]) == "--help";
+    const bool help_all = argc == 2 && std::string_view(argv[1]) == "--help-all";
+    const bool help = argc == 2 && (std::string_view(argv[1]) == "--help" || help_all);
     if (help || argc != 5) {
         std::fprintf(help ? stdout : stderr,
             "usage: shelf-compute inkling2 MODEL_DIR INPUT_IDS_FILE NEW_TOKENS ARENA_MIB\n");
+        if (help_all) {
+            std::fprintf(stdout, "Positional arguments are identical in all help tiers.\n");
+        }
         return help ? 0 : 2;
     }
     constexpr std::size_t mib = 1024 * 1024;

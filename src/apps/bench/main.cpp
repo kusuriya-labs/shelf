@@ -1,4 +1,6 @@
 #include <shelf/inference/state/qsa_state_pool.h>
+#include <apps/compute/cli_help.h>
+#include <iterator>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -31,52 +33,39 @@ int run_gpu_memory(int argc, char** argv);
 
 namespace {
 
-void usage() {
-    std::printf("usage:\n");
-    std::printf("  shelf-bench <subcommand> [options]\n");
-    std::printf("\n");
-    std::printf("E2E:\n");
-    std::printf("  pp                 prefill benchmark\n");
-    std::printf("  tg                 decode / token-generation benchmark\n");
-    std::printf("  batch              continuous-batching / prefix-cache benchmark\n");
-    std::printf("  suite              single-load multi-case benchmark suite (pp / tg / batch / quality / serve)\n");
-    std::printf("  kv-tier            KV cache tiering benchmark (Cold / L1 VRAM / L2 RAM / L3 NVMe)\n");
-    std::printf("  multi-turn         multi-turn agentic serving benchmark across KV cache tiers\n");
-    std::printf("\n");
-    std::printf("Linear:\n");
-    std::printf("  activation-quantize A8 activation quantization micro-benchmark\n");
-    std::printf("  gemm               linear GEMV/GEMM micro-benchmark\n");
-    std::printf("  exl3-int8          EXL3-INT8 decode linear micro-benchmark\n");
-    std::printf("\n");
-    std::printf("Normalization:\n");
-    std::printf("  rmsnorm            RMSNorm micro-benchmark\n");
-    std::printf("  l2-normalize       L2 normalize micro-benchmark\n");
-    std::printf("\n");
-    std::printf("Attention/KV:\n");
-    std::printf("  kv-append          KV append benchmark\n");
-    std::printf("  paged-attention    paged-attention benchmark\n");
-    std::printf("  rope               RoPE micro-benchmark\n");
-    std::printf("\n");
-    std::printf("GDN:\n");
-    std::printf("  gdn-recurrence     GDN recurrence benchmark\n");
-    std::printf("  gdn-conv1d         GDN causal conv1d benchmark\n");
-    std::printf("\n");
-    std::printf("Auxiliary:\n");
-    std::printf("  elementwise        Qwen elementwise benchmark\n");
-    std::printf("  embedding          embedding lookup benchmark\n");
-    std::printf("  sampling           greedy argmax sampling benchmark\n");
-    std::printf("  qsa-select         QSA score / top-k micro-benchmark\n");
-    std::printf("  qsa-attention      QSA sparse attention benchmark\n");
-    std::printf("  qsa-key-cache      QSA key cache benchmark\n");
-    std::printf("\n");
-    std::printf("Memory:\n");
-    std::printf("  tp-reduce            tp sum_hidden transport microbenchmark\n");
-    std::printf("  gpu-memory         global / LDS crossover sweep\n");
-    std::printf("\n");
-    std::printf("Quality:\n");
-    std::printf("  quality            teacher-forced logits dump / quality comparison\n");
-    std::printf("\n");
-    std::printf("run 'shelf-bench <subcommand> --help' for options\n");
+void usage(bool all = false) {
+    static constexpr shelf::app::CliHelpEntry entries[] = {
+        {"pp", "prefill benchmark", shelf::app::CliHelpTier::Basic},
+        {"tg", "decode / token-generation benchmark", shelf::app::CliHelpTier::Basic},
+        {"batch", "continuous-batching / prefix-cache benchmark", shelf::app::CliHelpTier::Basic},
+        {"suite", "single-load multi-case benchmark suite", shelf::app::CliHelpTier::Basic},
+        {"kv-tier", "KV cache tiering benchmark", shelf::app::CliHelpTier::Basic},
+        {"multi-turn", "multi-turn agentic serving benchmark", shelf::app::CliHelpTier::Basic},
+        {"gemm", "linear GEMV/GEMM micro-benchmark", shelf::app::CliHelpTier::Basic},
+        {"exl3-int8", "EXL3-INT8 decode linear micro-benchmark", shelf::app::CliHelpTier::Basic},
+        {"quality", "teacher-forced logits dump / quality comparison", shelf::app::CliHelpTier::Basic},
+        {"-h, --help", "show Basic subcommands", shelf::app::CliHelpTier::Basic},
+        {"--help-all", "show Basic, Advanced, and Debug / experimental subcommands", shelf::app::CliHelpTier::Basic},
+        {"rmsnorm", "RMSNorm micro-benchmark", shelf::app::CliHelpTier::Advanced},
+        {"l2-normalize", "L2 normalize micro-benchmark", shelf::app::CliHelpTier::Advanced},
+        {"kv-append", "KV append benchmark", shelf::app::CliHelpTier::Advanced},
+        {"paged-attention", "paged-attention benchmark", shelf::app::CliHelpTier::Advanced},
+        {"rope", "RoPE micro-benchmark", shelf::app::CliHelpTier::Advanced},
+        {"activation-quantize", "A8 activation quantization micro-benchmark", shelf::app::CliHelpTier::Debug},
+        {"gdn-recurrence", "GDN recurrence benchmark", shelf::app::CliHelpTier::Debug},
+        {"gdn-conv1d", "GDN causal conv1d benchmark", shelf::app::CliHelpTier::Debug},
+        {"elementwise", "Qwen elementwise benchmark", shelf::app::CliHelpTier::Debug},
+        {"embedding", "embedding lookup benchmark", shelf::app::CliHelpTier::Debug},
+        {"sampling", "greedy argmax sampling benchmark", shelf::app::CliHelpTier::Debug},
+        {"qsa-select", "QSA score / top-k micro-benchmark", shelf::app::CliHelpTier::Debug},
+        {"qsa-attention", "QSA sparse attention benchmark", shelf::app::CliHelpTier::Debug},
+        {"qsa-key-cache", "QSA key cache benchmark", shelf::app::CliHelpTier::Debug},
+        {"tp-reduce", "tp sum_hidden transport microbenchmark", shelf::app::CliHelpTier::Debug},
+        {"gpu-memory", "global / LDS crossover sweep", shelf::app::CliHelpTier::Debug},
+    };
+    std::printf("usage:\n  shelf-bench <subcommand> [options]\n\n");
+    shelf::app::print_cli_help_entries(stdout, entries, std::size(entries), all);
+    std::printf("Run 'shelf-bench <subcommand> --help' for subcommand options.\n");
 }
 
 }  // namespace
@@ -92,6 +81,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string sub = argv[1];
+    if (sub == "--help-all") {
+        usage(true);
+        return 0;
+    }
     if (sub == "-h" || sub == "--help") {
         usage();
         return 0;

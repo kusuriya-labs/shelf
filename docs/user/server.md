@@ -139,95 +139,100 @@ SHELF_MCU=1 ./build/shelf-server \
 
 ## options
 
+`--help` は実用で使う基本オプションだけを表示し、末尾に `--help-all` の案内を出します。`--help-all` は Basic / Advanced / Debug / experimental の 3 段階に全オプションを分類します。以下の表も同じ段階を表示します。
+
+`--prefix-cache-max-entries` は Mistral 5 の正準名、`--prefix-cache-checkpoints` はその他のモデル経路の正準名で、互換エイリアスではありません。`--prefill-chunk` と `--max-num-batched-tokens` も別々の制御です。
+
 <!-- cli:server -->
-| option | 説明 |
-| --- | --- |
-| `-h, --help` | show this help message and exit |
-| `--model-dir MODEL_DIR` | model directory |
-| `--placement PLACEMENT` | Hy4 の expert 配置表 |
-| `--engram-dir ENGRAM_DIR` | Hy4 FP8 Engram のディレクトリ |
-| `--dfly-dir DFLY_DIR` | Hy4 DFly2 のディレクトリ |
-| `--dfly-drafts {2,3,4,5}` | Hy4 DFly2 draft tokens per round (default 4) |
-| `--dfly-adaptive` | adaptively adjust Hy4 DFly2 draft tokens per round |
-| `--model MODEL` | model name reported by the API |
-| `--host HOST` | listen address (default 127.0.0.1) |
-| `--port PORT` | listen port (default 8000) |
-| `--api-key API_KEY` | API キー認証を有効にする（環境変数 SHELF_API_KEY より優先） |
-| `--vision` | Qwen4 または Mistral 5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可） |
-| `--no-vision` | Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き） |
-| `--compute COMPUTE` | shelf-compute path |
-| `--max-seq-len N\|auto` | max sequence length: auto \| N (default auto: sizes up to 131072 within model limit and available VRAM; PLaMo 3: 2048) |
-| `--max-num-batched-tokens MAX_NUM_BATCHED_TOKENS` | 1ステップのトークン数の上限。executor の行数もこの値から決まる（既定 8192） |
-| `--prefill-chunk PREFILL_CHUNK` | 1 ステップの prefill token 数と executor の行数上限（既定は 8192、Hy4 は 1024） |
-| `--kv-pool-tokens KV_POOL_TOKENS` | Hy4 共有 KV ページプールの総 token 容量（未指定時は VRAM から自動算出） |
-| `--max-concurrent-requests MAX_CONCURRENT_REQUESTS` | max in-flight requests per replica (default 4) |
-| `--prefill-decode-interval PREFILL_DECODE_INTERVAL` | prefill が N 回連続したら decode を優先する（既定 1、0 で無効） |
-| `--inference-budget-tokens INFERENCE_BUDGET_TOKENS` | max generated tokens per request (default 32768) |
-| `--large-context-tokens LARGE_CONTEXT_TOKENS` | prompt tokens above which the larger inference budget applies (default 262144) |
-| `--large-context-inference-budget-tokens LARGE_CONTEXT_INFERENCE_BUDGET_TOKENS` | max generated tokens for a request whose prompt is longer than --large-context-tokens (default 65536) |
-| `--default-presence-penalty DEFAULT_PRESENCE_PENALTY` | default presence_penalty when omitted by client in [-2, 2] (default: 1.5 on Qwen4 / Qwen3.8-Flash-Next, 0.0 on other models) |
-| `--reasoning-budget-tokens REASONING_BUDGET_TOKENS` | default max thinking tokens per request; 0 disables forced thinking stop (default 0; values 1..4095 are deprecated) |
-| `--answer-reserve-tokens ANSWER_RESERVE_TOKENS` | default answer token reserve kept when a thinking budget is active (default 2048) |
-| `--reasoning-close-mode {soft,hard}` | how to close thinking at reasoning_budget_tokens: soft or hard (default soft) |
-| `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 1.125 GiB (default auto) |
-| `--device DEVICE` | comma separated GPU devices, one per rank; when parallel flags are omitted and multiple GPUs are given, automatically selects TP on supported models; otherwise count must match data_parallel * tensor_parallel (default 0; auto-assigned 0..N-1 when --data-parallel > 1) |
-| `--data-parallel N, --dp N` | number of independent compute replicas routed by prefix affinity and load (default 1) |
-| `--tensor-parallel N, --tp N` | tensor parallel size: a power of two (1, 2, 4, 8, ...); forwarded to compute (default 1; auto on multi-GPU when omitted) |
-| `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| octave \| rotg4[:k4v4\|k5v4][:s16] (default auto; resolved by shelf-compute) |
-| `--mtp-kv-cache-dtype MTP_KV_CACHE_DTYPE` | Mistral 5 MTP KV cache dtype: auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] |
-| `--kv-vram-tokens KV_VRAM_TOKENS` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
-| `--kv-vram-sink-tokens KV_VRAM_SINK_TOKENS` | leading sink tokens kept resident in VRAM when L2 offload is active |
-| `--kv-l2-cache-mb KV_L2_CACHE_MB` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
-| `--kv-tier-dir KV_TIER_DIR` | optional L2/L3 kv-tier NVMe cache directory (default disabled) |
-| `--kv-tier-l2-mib KV_TIER_L2_MIB` | kv-tier L2 host RAM capacity in MiB (default 1024) |
-| `--kv-tier-l3-mib KV_TIER_L3_MIB` | kv-tier L3 NVMe capacity in MiB (default 8192) |
-| `--page-tokens PAGE_TOKENS` | paged KV page size in tokens (default 16) |
-| `--mtp-window MTP_WINDOW` | MTP draft attention window in tokens (0 = full context) |
-| `--mtp-sink MTP_SINK` | MTP draft attention sink tokens kept before the window |
-| `--working-set-reserve-gib WORKING_SET_RESERVE_GIB` | arena headroom kept free for the working set (0 = size it from the row bucket, default 0) |
-| `--rope-factor {auto,1,2,4}` | static YaRN rope factor forwarded to compute (default auto) |
-| `--prefix-cache {0,1}` | enable prefix cache (default 1) |
-| `--prefix-cache-max-entries PREFIX_CACHE_MAX_ENTRIES` | maximum Mistral 5 prefix checkpoints (default 128) |
-| `--prefix-cache-checkpoints auto\|N` | ホストに保存する prefix checkpoint 数: auto \| 1..65535（既定 auto） |
-| `--prefix-cache-strategy {radix,slot,off}` | prefix cache entry strategy (default radix) |
-| `--prefix-cache-policy {geometric,keep-all,tip-only}` | prefix checkpoint retention policy: geometric \| keep-all \| tip-only (default geometric) |
-| `--prefix-cache-save-interval PREFIX_CACHE_SAVE_INTERVAL` | periodic prefix checkpoint spacing in tokens; 0 disables periodic checkpoints (default 4096) |
-| `--dflash2-model-dir DFLASH2_MODEL_DIR` | DFlash2 draft model directory (enables speculative decoding) |
-| `--dflash2-drafts DFLASH2_DRAFTS` | speculative draft tokens per round (default 7) |
-| `--dflash2-tree-budget N\|auto` | tree verify rows: auto uses 10 for one decoding request if speculative, 8 otherwise (default 0; 0 disables) |
-| `--dflash2-adaptive` | 要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON） |
-| `--no-dflash2-adaptive` | DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する |
-| `--dflash2-max-sessions DFLASH2_MAX_SESSIONS` | requests that may speculate at once; the rest decode without speculation (0 = min(--max-concurrent-requests, 8)) |
-| `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
-| `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | 互換用の引数。現在は実行経路に影響しない |
-| `--mtp` | checkpoint の MTP block を drafter として強制有効化する（既定 auto: shelf-compute が内蔵 MTP 重みと競合設定を判定） |
-| `--no-mtp` | MTP 投機デコードを明示的に無効にする（AR 単独実行・開発比較用） |
-| `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（0 で MTP 無効、1 以上で MTP 強制有効、未指定時は shelf-compute のモデル既定） |
-| `--spec-verify-budget SPEC_VERIFY_BUDGET` | 投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動） |
-| `--spec-budget-policy {auto,concentrate,balanced}` | Verify 行予算の割当ポリシー: auto \| concentrate \| balanced（既定 auto） |
-| `--ngram-cache` | MTP や DFlash2 と併用せず、オンライン N-gram 単独で投機する |
-| `--ngram` | online n-gram / suffix 投機的デコードを有効にする（単一 GPU の MTP 時は既定有効） |
-| `--no-ngram` | online n-gram ハイブリッド投機を無効にする |
-| `--ngram-drafts NGRAM_DRAFTS` | n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15） |
-| `--ngram-min-match NGRAM_MIN_MATCH` | 最小一致長（未指定時は自動: greedy 4 / stochastic 6） |
-| `--ngram-max-match NGRAM_MAX_MATCH` | 最大一致長（default 32） |
-| `--ngram-stats {0,1}` | online n-gram 統計出力の有効化 0\|1（default 1） |
-| `--moe-cpu` | EXL3 のコールドエキスパートを CPU で実行する |
-| `--moe-host-experts MOE_HOST_EXPERTS` | 層あたり host に退避する routed expert 数（default 0） |
-| `--lm-head-int8 {0,1}` | lm head を load 時に INT8 W32 へ量子化する（default 1） |
-| `--pcie-frac PCIE_FRAC` | runtime が使ってよい PCIe の割合（default 0.25） |
-| `--pcie-gbps PCIE_GBPS` | 想定する PCIe 帯域 GB/s（default 25） |
-| `--ple-prefetch {0,1}` | prefill 中に次の PLE 行を先読みする（default 1） |
-| `--ple-prefault {0,1}` | 十分な空きホスト RAM がある場合にロード時に mmap PLE テーブルを事前フォールトする（default 1） |
-| `--ple-hot-cache-gib PLE_HOT_CACHE_GIB` | PLE の pinned host ブロックキャッシュ容量 GiB（default 0 = 全量常駐） |
-| `--tp-transport TP_TRANSPORT` | tensor parallel transport の選択 |
-| `--verify-weights` | verify quantized payload CRC32 on load |
-| `--loop-adapter LOOP_ADAPTER` | retrofitted looped Qwen adapter safetensors path or directory |
-| `--loop-depth LOOP_DEPTH` | recurrent middle-layer loop passes T >= 1 |
-| `--loop-gate {think,always,off}` | LoopCD-Hidden gating mode (default think) |
-| `--loop-cd-alpha LOOP_CD_ALPHA` | LoopCD-Hidden extrapolation alpha |
-| `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
-| `--logit-bias-file LOGIT_BIAS_FILE` | トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止） |
+| tier | option | 説明 |
+| --- | --- | --- |
+| Basic | `-h, --help` | show Basic options |
+| Basic | `--help-all` | show all help tiers |
+| Basic | `--model-dir MODEL_DIR` | model directory |
+| Basic | `--model MODEL` | model name reported by the API |
+| Basic | `--host HOST` | listen address (default 127.0.0.1) |
+| Basic | `--port PORT` | listen port (default 8000) |
+| Basic | `--api-key API_KEY` | API キー認証を有効にする（環境変数 SHELF_API_KEY より優先） |
+| Basic | `--vision` | Qwen4 または Mistral 5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可） |
+| Basic | `--no-vision` | Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き） |
+| Basic | `--compute COMPUTE` | shelf-compute path |
+| Basic | `--max-seq-len N\|auto` | max sequence length: auto \| N (default auto: sizes up to 131072 within model limit and available VRAM; PLaMo 3: 2048) |
+| Basic | `--max-num-batched-tokens MAX_NUM_BATCHED_TOKENS` | 1ステップのトークン数の上限。executor の行数もこの値から決まる（既定 8192） |
+| Basic | `--prefill-chunk PREFILL_CHUNK` | 1 ステップの prefill token 数と executor の行数上限（既定は 8192、Hy4 は 1024） |
+| Basic | `--max-concurrent-requests MAX_CONCURRENT_REQUESTS` | max in-flight requests per replica (default 4) |
+| Basic | `--inference-budget-tokens INFERENCE_BUDGET_TOKENS` | max generated tokens per request (default 32768) |
+| Basic | `--default-presence-penalty DEFAULT_PRESENCE_PENALTY` | default presence_penalty when omitted by client in [-2, 2] (default: 1.5 on Qwen4 / Qwen3.8-Flash-Next, 0.0 on other models) |
+| Basic | `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 1.125 GiB (default auto) |
+| Basic | `--device DEVICE` | comma separated GPU devices, one per rank; when parallel flags are omitted and multiple GPUs are given, automatically selects TP on supported models; otherwise count must match data_parallel * tensor_parallel (default 0; auto-assigned 0..N-1 when --data-parallel > 1) |
+| Basic | `--data-parallel N, --dp N` | number of independent compute replicas routed by prefix affinity and load (default 1) |
+| Basic | `--tensor-parallel N, --tp N` | tensor parallel size: a power of two (1, 2, 4, 8, ...); forwarded to compute (default 1; auto on multi-GPU when omitted) |
+| Basic | `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| octave \| rotg4[:k4v4\|k5v4][:s16] (default auto; resolved by shelf-compute) |
+| Basic | `--page-tokens PAGE_TOKENS` | paged KV page size in tokens (default 16) |
+| Basic | `--prefix-cache {0,1}` | enable prefix cache (default 1) |
+| Basic | `--mtp` | checkpoint の MTP block を drafter として強制有効化する（既定 auto: shelf-compute が内蔵 MTP 重みと競合設定を判定） |
+| Basic | `--no-mtp` | MTP 投機デコードを明示的に無効にする（AR 単独実行・開発比較用） |
+| Basic | `--mtp-drafts MTP_DRAFTS` | MTP の draft tokens per round（0 で MTP 無効、1 以上で MTP 強制有効、未指定時は shelf-compute のモデル既定） |
+| Basic | `--spec-verify-budget SPEC_VERIFY_BUDGET` | 投機デコード（MTP / DFlash2 / DFly2）のステップ総 Verify 行予算 sum(1 + K_i) <= N（既定 0 = 自動） |
+| Advanced | `--placement PLACEMENT` | Hy4 の expert 配置表 |
+| Advanced | `--engram-dir ENGRAM_DIR` | Hy4 FP8 Engram のディレクトリ |
+| Advanced | `--dfly-dir DFLY_DIR` | Hy4 DFly2 のディレクトリ |
+| Advanced | `--dfly-drafts {2,3,4,5}` | Hy4 DFly2 draft tokens per round (default 4) |
+| Advanced | `--dfly-adaptive` | adaptively adjust Hy4 DFly2 draft tokens per round |
+| Advanced | `--kv-pool-tokens KV_POOL_TOKENS` | Hy4 共有 KV ページプールの総 token 容量（未指定時は VRAM から自動算出） |
+| Advanced | `--prefill-decode-interval PREFILL_DECODE_INTERVAL` | prefill が N 回連続したら decode を優先する（既定 1、0 で無効） |
+| Advanced | `--large-context-tokens LARGE_CONTEXT_TOKENS` | prompt tokens above which the larger inference budget applies (default 262144) |
+| Advanced | `--large-context-inference-budget-tokens LARGE_CONTEXT_INFERENCE_BUDGET_TOKENS` | max generated tokens for a request whose prompt is longer than --large-context-tokens (default 65536) |
+| Advanced | `--reasoning-budget-tokens REASONING_BUDGET_TOKENS` | default max thinking tokens per request; 0 disables forced thinking stop (default 0; values 1..4095 are deprecated) |
+| Advanced | `--answer-reserve-tokens ANSWER_RESERVE_TOKENS` | default answer token reserve kept when a thinking budget is active (default 2048) |
+| Advanced | `--reasoning-close-mode {soft,hard}` | how to close thinking at reasoning_budget_tokens: soft or hard (default soft) |
+| Advanced | `--mtp-kv-cache-dtype MTP_KV_CACHE_DTYPE` | Mistral 5 MTP KV cache dtype: auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] |
+| Advanced | `--kv-vram-tokens KV_VRAM_TOKENS` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
+| Advanced | `--kv-vram-sink-tokens KV_VRAM_SINK_TOKENS` | leading sink tokens kept resident in VRAM when L2 offload is active |
+| Advanced | `--kv-l2-cache-mb KV_L2_CACHE_MB` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
+| Advanced | `--kv-tier-dir KV_TIER_DIR` | optional L2/L3 kv-tier NVMe cache directory (default disabled) |
+| Advanced | `--kv-tier-l2-mib KV_TIER_L2_MIB` | kv-tier L2 host RAM capacity in MiB (default 1024) |
+| Advanced | `--kv-tier-l3-mib KV_TIER_L3_MIB` | kv-tier L3 NVMe capacity in MiB (default 8192) |
+| Advanced | `--mtp-window MTP_WINDOW` | MTP draft attention window in tokens (0 = full context) |
+| Advanced | `--mtp-sink MTP_SINK` | MTP draft attention sink tokens kept before the window |
+| Advanced | `--working-set-reserve-gib WORKING_SET_RESERVE_GIB` | arena headroom kept free for the working set (0 = size it from the row bucket, default 0) |
+| Advanced | `--rope-factor {auto,1,2,4}` | static YaRN rope factor forwarded to compute (default auto) |
+| Advanced | `--prefix-cache-max-entries PREFIX_CACHE_MAX_ENTRIES` | maximum Mistral 5 prefix checkpoints (default 128) |
+| Advanced | `--prefix-cache-checkpoints auto\|N` | ホストに保存する prefix checkpoint 数: auto \| 1..65535（既定 auto） |
+| Advanced | `--prefix-cache-strategy {radix,slot,off}` | prefix cache entry strategy (default radix) |
+| Advanced | `--prefix-cache-policy {geometric,keep-all,tip-only}` | prefix checkpoint retention policy: geometric \| keep-all \| tip-only (default geometric) |
+| Advanced | `--prefix-cache-save-interval PREFIX_CACHE_SAVE_INTERVAL` | periodic prefix checkpoint spacing in tokens; 0 disables periodic checkpoints (default 4096) |
+| Advanced | `--dflash2-model-dir DFLASH2_MODEL_DIR` | DFlash2 draft model directory (enables speculative decoding) |
+| Advanced | `--dflash2-drafts DFLASH2_DRAFTS` | speculative draft tokens per round (default 7) |
+| Advanced | `--dflash2-tree-budget N\|auto` | tree verify rows: auto uses 10 for one decoding request if speculative, 8 otherwise (default 0; 0 disables) |
+| Advanced | `--dflash2-adaptive` | 要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON） |
+| Advanced | `--no-dflash2-adaptive` | DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する |
+| Advanced | `--dflash2-max-sessions DFLASH2_MAX_SESSIONS` | requests that may speculate at once; the rest decode without speculation (0 = min(--max-concurrent-requests, 8)) |
+| Advanced | `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
+| Advanced | `--spec-budget-policy {auto,concentrate,balanced}` | Verify 行予算の割当ポリシー: auto \| concentrate \| balanced（既定 auto） |
+| Advanced | `--ngram-cache` | MTP や DFlash2 と併用せず、オンライン N-gram 単独で投機する |
+| Advanced | `--ngram` | online n-gram / suffix 投機的デコードを有効にする（単一 GPU の MTP 時は既定有効） |
+| Advanced | `--no-ngram` | online n-gram ハイブリッド投機を無効にする |
+| Advanced | `--ngram-drafts NGRAM_DRAFTS` | n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15） |
+| Advanced | `--ngram-min-match NGRAM_MIN_MATCH` | 最小一致長（未指定時は自動: greedy 4 / stochastic 6） |
+| Advanced | `--ngram-max-match NGRAM_MAX_MATCH` | 最大一致長（default 32） |
+| Advanced | `--moe-cpu` | EXL3 のコールドエキスパートを CPU で実行する |
+| Advanced | `--moe-host-experts MOE_HOST_EXPERTS` | 層あたり host に退避する routed expert 数（default 0） |
+| Advanced | `--lm-head-int8 {0,1}` | lm head を load 時に INT8 W32 へ量子化する（default 1） |
+| Advanced | `--ple-prefetch {0,1}` | prefill 中に次の PLE 行を先読みする（default 1） |
+| Advanced | `--ple-prefault {0,1}` | 十分な空きホスト RAM がある場合にロード時に mmap PLE テーブルを事前フォールトする（default 1） |
+| Advanced | `--loop-adapter LOOP_ADAPTER` | retrofitted looped Qwen adapter safetensors path or directory |
+| Advanced | `--loop-depth LOOP_DEPTH` | recurrent middle-layer loop passes T >= 1 |
+| Advanced | `--loop-gate {think,always,off}` | LoopCD-Hidden gating mode (default think) |
+| Advanced | `--logit-bias-file LOGIT_BIAS_FILE` | トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止） |
+| Debug / experimental | `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | Radix top-n 経路: 0 で無効、非ゼロで有効（既定は自動） |
+| Debug / experimental | `--ngram-stats {0,1}` | online n-gram 統計出力の有効化 0\|1（default 1） |
+| Debug / experimental | `--pcie-frac PCIE_FRAC` | runtime が使ってよい PCIe の割合（default 0.25） |
+| Debug / experimental | `--pcie-gbps PCIE_GBPS` | 想定する PCIe 帯域 GB/s（default 25） |
+| Debug / experimental | `--ple-hot-cache-gib PLE_HOT_CACHE_GIB` | PLE の pinned host ブロックキャッシュ容量 GiB（default 0 = 全量常駐） |
+| Debug / experimental | `--tp-transport TP_TRANSPORT` | tensor parallel transport の選択 |
+| Debug / experimental | `--verify-weights` | verify quantized payload CRC32 on load |
+| Debug / experimental | `--loop-cd-alpha LOOP_CD_ALPHA` | LoopCD-Hidden extrapolation alpha |
+| Debug / experimental | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
 <!-- /cli:server -->
 
 中間層ループの対応モデル、深さ、外挿係数の範囲は [compute の Looped Adapter](compute.md#looped-adapter後付け中間層ループ--loopcd-hidden) を参照。

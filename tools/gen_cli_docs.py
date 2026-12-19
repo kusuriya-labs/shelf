@@ -20,16 +20,17 @@ class Source:
     document: Path
     argv: tuple[str, ...]
     python_entry: bool
+    tiered: bool = False
 
 
 def sources(build_dir: Path) -> list[Source]:
     compute = str(build_dir / "shelf-compute")
     bench = str(build_dir / "shelf-bench")
     return [
-        Source("compute", REPO_ROOT / "docs/user/compute.md", (compute, "--help"), False),
+        Source("compute", REPO_ROOT / "docs/user/compute.md", (compute, "--help-all"), False, True),
         Source("server", REPO_ROOT / "docs/user/server.md",
                (sys.executable, str(REPO_ROOT / "src/apps/server/shelf_server.py"),
-                "--help"), True),
+                "--help-all"), True, True),
         Source("bench-pp", REPO_ROOT / "docs/user/bench.md", (bench, "pp", "--help"), False),
         Source("bench-tg", REPO_ROOT / "docs/user/bench.md", (bench, "tg", "--help"), False),
         Source("bench-suite", REPO_ROOT / "docs/user/bench.md", (bench, "suite", "--help"), False),
@@ -38,16 +39,26 @@ def sources(build_dir: Path) -> list[Source]:
     ]
 
 
-def parse_help(text: str) -> list[tuple[str, str]]:
-    rows: list[tuple[str, str]] = []
+def parse_help(text: str, with_tiers: bool = False) -> list[tuple]:
+    rows: list[tuple] = []
     current: list[str] | None = None
     current_indent = 0
+    current_tier = "Basic"
+    tier_headings = {
+        "Basic options:": "Basic",
+        "Advanced options:": "Advanced",
+        "Debug / experimental options:": "Debug / experimental",
+    }
     for raw in text.splitlines():
         if not raw.strip():
             current = None
             continue
         stripped = raw.strip()
         indent = len(raw) - len(raw.lstrip())
+        if with_tiers and stripped in tier_headings:
+            current_tier = tier_headings[stripped]
+            current = None
+            continue
         if re.match(r"^[A-Za-z0-9][A-Za-z0-9 _/()|-]*:$", stripped):
             current = None
             continue
@@ -60,23 +71,37 @@ def parse_help(text: str) -> list[tuple[str, str]]:
                 continue
             spec = match.group(1).strip()
             description = (match.group(2) or "").strip()
-            row = [spec, description]
-            rows.append((spec, description))
+            row = [current_tier, spec, description] if with_tiers else [spec, description]
+            rows.append(tuple(row))
             current = row
             current_indent = indent
             continue
         if current is not None and indent > current_indent:
-            current[1] = (current[1] + " " + stripped).strip()
-            rows[-1] = (current[0], current[1])
+            description_index = len(current) - 1
+            current[description_index] = (current[description_index] + " " + stripped).strip()
+            rows[-1] = tuple(current)
     return rows
 
 
-def render_table(rows: list[tuple[str, str]]) -> str:
-    lines = ["| option | 説明 |", "| --- | --- |"]
-    for spec, description in rows:
+def render_table(rows: list[tuple]) -> str:
+    tiered = bool(rows and len(rows[0]) == 3)
+    if tiered:
+        lines = ["| tier | option | 説明 |", "| --- | --- | --- |"]
+    else:
+        lines = ["| option | 説明 |", "| --- | --- |"]
+    for row in rows:
+        if tiered:
+            tier, spec, description = row
+            safe_tier = tier.replace("|", r"\|")
+        else:
+            spec, description = row
+            safe_tier = None
         safe_spec = spec.replace("|", r"\|")
         safe_description = description.replace("|", r"\|")
-        lines.append(f"| `{safe_spec}` | {safe_description} |")
+        if safe_tier is None:
+            lines.append(f"| `{safe_spec}` | {safe_description} |")
+        else:
+            lines.append(f"| {safe_tier} | `{safe_spec}` | {safe_description} |")
     return "\n".join(lines)
 
 
@@ -129,7 +154,7 @@ def main(argv=None) -> int:
             failures.append(
                 f"{source.name}: --help failed with exit {result.returncode}")
             continue
-        rows = parse_help(result.stdout)
+        rows = parse_help(result.stdout, with_tiers=source.tiered)
         if not rows:
             failures.append(f"{source.name}: no options parsed from --help")
             continue
