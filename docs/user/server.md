@@ -899,7 +899,8 @@ agent frontend は OpenAI 互換 client として接続する。ユーザーが�
 `shelf-server` だけである。
 
 任意で front に `src/apps/server/webui/shelf_ui_server.py`（SPA + OpenAI 互換透過 +
-`/api/monitor` の 5 項目）を载せられる。起動手順は [webui/README.md](webui/README.md)。
+`/api/monitor` の 5 項目）を追加できる。起動手順は
+[webui/README.md](../../src/apps/server/webui/README.md) を参照。
 
 ### OpenCode
 

@@ -57,7 +57,7 @@
         <div class="chat" id="chat">
           <div class="chat-empty" id="chat-empty">
             <div class="chat-empty__title">Ask anything</div>
-            <div class="chat-empty__sub" id="chat-empty-sub">モデルはこの PC（shelf）の中。何も外に出ません。</div>
+            <div class="chat-empty__sub" id="chat-empty-sub">ローカル資産を配信します。モデル出力の外部リンクや --upstream の設定によっては外部接続があります。</div>
           </div>
         </div>
       </div>
@@ -111,12 +111,16 @@
       <input class="st-slider" type="range" id="s-topk" min="1" max="64" step="1">
     </div>
     <div class="st-field">
+      <label class="st-label" for="s-api-key">API key <span class="muted small">memory only</span></label>
+      <input class="st-input" id="s-api-key" type="password" autocomplete="off" placeholder="Authorization / x-api-key">
+    </div>
+    <div class="st-field">
       <label class="st-label" for="s-max">Max tokens <output>empty = until done</output></label>
       <input class="st-input" id="s-max" type="number" min="1" step="1" placeholder="Until done">
     </div>
     <div class="st-field">
       <label class="st-label" for="s-seed">Seed <output>empty = random</output></label>
-      <input class="st-input" id="s-seed" type="number" min="1" step="1" placeholder="Random">
+      <input class="st-input" id="s-seed" type="number" step="1" placeholder="Random">
     </div>
     <div class="drawer-actions">
       <button class="st-btn st-btn--secondary" id="s-reset" type="button">Reset</button>
