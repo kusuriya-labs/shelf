@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import math
+import threading
 import torch
+
+_ROCSOLVER_LOCK = threading.Lock()
 
 
 def _validate_square_hessian(H: torch.Tensor) -> None:
@@ -64,8 +67,18 @@ def damped_cholesky_fp64(
 
     first_fail_reported = False
     for attempt in range(max_retries + 1):
-        L64, info = torch.linalg.cholesky_ex(H64, check_errors=False)
-        ok = int(info.item()) == 0
+        if H64.is_cuda and getattr(torch.version, "hip", None) is not None:
+            with _ROCSOLVER_LOCK:
+                L64, info = torch.linalg.cholesky_ex(H64, check_errors=False)
+                torch.cuda.synchronize(H64.device)
+        else:
+            L64, info = torch.linalg.cholesky_ex(H64, check_errors=False)
+        ok = int(info.item()) == 0 and bool(torch.isfinite(L64).all().item())
+        if not ok and H64.is_cuda:
+            L64_cpu, info_cpu = torch.linalg.cholesky_ex(H64.cpu(), check_errors=False)
+            if int(info_cpu.item()) == 0 and bool(torch.isfinite(L64_cpu).all().item()):
+                L64 = L64_cpu.to(device=H64.device)
+                ok = True
         cond_sqrt = _cholesky_diag_cond_sqrt(L64) if ok else math.inf
         if ok and cond_sqrt <= max_cond_sqrt:
             return L64, H64, {
@@ -152,12 +165,21 @@ def block_ldl_fp64(
         if r1 < n:
             diag_blk = L64[r0:r1, r0:r1]
             sub_col = L64[r1:, r0:r1]
-            L64[r1:, r0:r1] = torch.linalg.solve_triangular(
-                diag_blk,
-                sub_col,
-                upper=False,
-                left=False,
-            )
+            if L64.is_cuda and getattr(torch.version, "hip", None) is not None:
+                with _ROCSOLVER_LOCK:
+                    L64[r1:, r0:r1] = torch.linalg.solve_triangular(
+                        diag_blk,
+                        sub_col,
+                        upper=False,
+                        left=False,
+                    )
+            else:
+                L64[r1:, r0:r1] = torch.linalg.solve_triangular(
+                    diag_blk,
+                    sub_col,
+                    upper=False,
+                    left=False,
+                )
 
         L64[r0:r1, r0:r1] = eye_b
 

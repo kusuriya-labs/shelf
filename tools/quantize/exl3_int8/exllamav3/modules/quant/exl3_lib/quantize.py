@@ -214,6 +214,8 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
     devices = quant_args["devices"]
     if len(devices) == 1:
         return quantize_tiles(tiles, quant_args)
+    if getattr(torch.version, "hip", None) is not None:
+        return quantize_tiles_multigpu_sync(tiles, quant_args)
 
     # Get pinned buffers
     pin_tiles, pin_q_tiles, pin_q_idx = get_pinned(tiles.shape[0])
@@ -355,17 +357,33 @@ def quantize_tiles_multigpu_sync(tiles, quant_args: dict):
         return quantize_tiles(tiles, quant_args)
 
     tiles = tiles.contiguous()
+    ratios = quant_args.get("device_ratios")
+    if ratios and len(ratios) == len(devices):
+        s = sum(ratios)
+        split_sizes = [round((tiles.shape[0] * r / s) / 16) * 16 for r in ratios]
+        split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
+        for i in range(len(split_sizes) - 2, -1, -1):
+            if split_sizes[i + 1] < 0:
+                split_sizes[i] += split_sizes[i + 1]
+                split_sizes[i + 1] = 0
+    else:
+        split_sizes = [tiles.shape[0] // len(devices)] * len(devices)
+        split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
 
-    split_sizes = [tiles.shape[0] // len(devices)] * len(devices)
-    split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
     split_tiles = torch.split(tiles, split_sizes)
-    tiles_per_device = [chunk.to(device) for chunk, device in zip(split_tiles, devices)]
-    torch.cuda.synchronize()
+    tiles_per_device = [
+        (chunk.to(device) if chunk.shape[0] > 0 else None)
+        for chunk, device in zip(split_tiles, devices)
+    ]
+    for device in devices:
+        torch.cuda.synchronize(device)
 
     q_tiles_per_device = []
     q_idx_per_device = []
     for dev_tiles, device in zip(tiles_per_device, devices):
-        with torch.cuda.stream(get_quant_stream(device)):
+        if dev_tiles is None:
+            continue
+        with torch.cuda.device(device), torch.cuda.stream(get_quant_stream(device)):
             dev_q_tiles, dev_q_idx = quantize_tiles(dev_tiles, quant_args)
             q_tiles_per_device.append(dev_q_tiles)
             q_idx_per_device.append(dev_q_idx)
@@ -1385,6 +1403,17 @@ def regularize(
         if mse_scale is not None: print(f"     - sample mse: {mse_scale.item():.6f}")
         print(f"     - apply_out_scales: {str(apply_out_scales)}")
 
+    if not (torch.isfinite(weight).all().item() and torch.isfinite(su).all().item() and torch.isfinite(sv).all().item()):
+        _w_fin = bool(torch.isfinite(weight).all().item())
+        _su_fin = bool(torch.isfinite(su).all().item())
+        _sv_fin = bool(torch.isfinite(sv).all().item())
+        _ocs_fin = bool(torch.isfinite(out_channel_scales).all().item())
+        raise RuntimeError(
+            f"Non-finite tensor detected in regularize() key={quant_args.get('key')} dev={weight.device} shape={tuple(weight.shape)} "
+            f"out(w={_w_fin},su={_su_fin},sv={_sv_fin},ocs={_ocs_fin}) "
+            f"mean={mean} apply_out={apply_out_scales} shared_su={shared_su is not None} "
+            f"zeros={quant_args.get('zeros')} g_scale={g_scale}"
+        )
     return apply_out_scales, weight, g_scale, su, sv
 
 
@@ -1680,7 +1709,10 @@ class _WeightStager:
 
     def __init__(self, device: torch.device):
         self.device = device
-        self.copy_stream = torch.cuda.Stream(device = device) if device.type == "cuda" else None
+        # On ROCm multi-GPU, side-stream pinned event reuse can corrupt async uploads (e.g. NaN in suh/svh);
+        # use clean synchronous staging on the active stream of self.device instead.
+        use_side_stream = (device.type == "cuda" and getattr(torch.version, "hip", None) is None)
+        self.copy_stream = torch.cuda.Stream(device = device) if use_side_stream else None
         self.slot = 0
         self.pending = {}
 
@@ -1795,9 +1827,21 @@ def quantize_exl3_batch(
             shared_state = None
             if qa.get("share_input_su"):
                 shared_state = H_datas[t].get("shared_su_state")
-            apply_out_scales, weight_r, _, su, sv = regularize(
-                weight, su, sv, qa, verbose, H_diag, None, skip_g_scale = True,
-                shared_su = shared_state)
+            for _attempt in range(3):
+                try:
+                    apply_out_scales, weight_r, _, su, sv = regularize(
+                        weight, su, sv, qa, verbose, H_diag, None, skip_g_scale = True,
+                        shared_su = shared_state)
+                    break
+                except RuntimeError as _reg_err:
+                    if _attempt >= 2 or "Non-finite tensor detected in regularize()" not in str(_reg_err):
+                        raise
+                    print(f" !! Transient regularize() non-finite on attempt {_attempt + 1}, syncing GPU and retrying: {_reg_err}", flush = True)
+                    torch.cuda.synchronize(device)
+                    torch.cuda.empty_cache()
+                    weight = weights[t].to(device = device, dtype = torch.float, copy = True)
+                    su = to_device(finalized[t][2], device)
+                    sv = rotation_signs(weight.shape[1], device, qa.get("seed")).unsqueeze(0)
             if qa.get("share_input_su") and "shared_su_state" not in H_datas[t]:
                 H_datas[t]["shared_su_state"] = {"su": su.clone()}
             regs[t] = [weight_r, su, sv, apply_out_scales]
@@ -1911,6 +1955,8 @@ def quantize_exl3_batch(
 
             suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
             svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
+            if not (torch.isfinite(suh).all().item() and torch.isfinite(svh).all().item()):
+                raise RuntimeError(f"Non-finite suh/svh before pack for {qa.get('key')}")
             trellis = pack_trellis(encodeds[bi].contiguous(), qa)
             encodeds[bi] = None
 
