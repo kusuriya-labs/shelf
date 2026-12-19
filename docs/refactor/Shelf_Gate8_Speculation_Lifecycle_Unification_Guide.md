@@ -94,7 +94,7 @@ ctest --test-dir <baseline-build> -N
 
 - Gate 7 終了コミットで通常 Decode と各 speculative mode の token 列、各 round の proposal/accept/reject、pending、sequence position、verify rows、KV page count、state checksum（有効 state 部分のみ）を記録する。
 - 同じ checkpoint、prompt/tokenizer、seed、sampling、draft 数/tree budget、prefix 条件、TP/EP/PP、batch 構成、KV 形式、環境変数を固定する。CLI/protocol と metrics の正本も保存する。
-- R9700/gfx1201 の同一環境で TTFT、Prefill、Decode tok/s、draft/verify/commit 時間、acceptance、GPU/host memory、launch/copy/sync 回数を記録する。`tools/bench_qwen36_spec.py` 等の既存 harness は現行引数を確認して利用する。
+- R9700/gfx1201 の同一環境で TTFT、Prefill、Decode tok/s、draft/verify/commit 時間、acceptance、GPU/host memory、launch/copy/sync 回数を記録する。現行の benchmark harness と現行引数を確認して利用する。
 
 完了条件: lifecycle 台帳、owner 台帳、対応構成・性能基準が存在する。不明な構成は未検証として残す。
 

@@ -121,7 +121,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 
 以下は標準入出力で通信する実行経路に適用する。位置引数で単発生成する `inkling2` は対象外で、`pong` を返さない。Qwen の内蔵 MTP の判定では、必須テンソルと量子化用の付随データがそろい、ヘッダーに記載された範囲がファイル内に収まることを確認する。
 
-既定構成の解決は **C++ `shelf-compute` を単一の正本（Single Source of Truth）** とし、`shelf-server` はユーザー明示の上書きのみを転送して `pong.capabilities` から解決結果を受け取る薄いパススルーとして動作する。最小引数起動（`--model-dir` のみ）で `shelf-compute`・`shelf-server` とも同一の推奨構成へ解決され、無損失 KV や AR 単独実行が必要な開発・検証・ベンチ比較では `--kv-cache-dtype bf16 --no-mtp`（`--no-mtp` は `--mtp-drafts 0` でも可）で確実に切り替えられる。ベンチマーク用 CLI の `shelf-bench` は従来どおり明示 AR / BF16 互換（`multi-turn` は `--mtp` オプトイン、`pp` / `tg` / `quality` は既定 `bf16`）を維持する。
+KV キャッシュ、MTP、最大系列長、並列構成の解決は **C++ `shelf-compute` を単一の正本（Single Source of Truth）** とし、`shelf-server` はユーザー明示の上書きのみを転送して `pong.capabilities` から解決結果を受け取る薄いパススルーとして動作する。最小引数起動（`--model-dir` のみ）で `shelf-compute`・`shelf-server` とも同一の推奨構成へ解決され、無損失 KV や AR 単独実行が必要な開発・検証・ベンチ比較では `--kv-cache-dtype bf16 --no-mtp`（`--no-mtp` は `--mtp-drafts 0` でも可）で確実に切り替えられる。ベンチマーク用 CLI の `shelf-bench` は従来どおり明示 AR / BF16 互換（`multi-turn` は `--mtp` オプトイン、`pp` / `tg` / `quality` は既定 `bf16`）を維持する。
 
 | 項目 | 統一既定値（`shelf-compute` / `shelf-server`） | 解決ルールと開発者オプトアウト | 参照元 |
 | :--- | :--- | :--- | :--- |
@@ -131,6 +131,8 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 | `--max-seq-len` | **`auto`** | `auto` は `min(モデルネイティブ上限, 131072)` を目標とし（`PLaMo-3` は `2048`、`Mistral 5` は最大 `4096`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小（原則 1024 トークン単位。これ未満はページ単位または残りの範囲内）。明示 `--max-seq-len N` は常に最優先。解決値は `pong.capabilities.max_seq_len` を経由して `/v1/meta`・`/v1/models`・起動バナーへ反映 | `src/apps/compute/compute_cli.cpp`・`src/apps/compute/mistral5_compute.cpp`・`src/apps/compute/hy4_compute.cpp`・`src/shelf/runtime/memory_plan.cpp`・`src/shelf/engine/compute_session.hip` |
 | マルチ GPU 並列構成 | `shelf-compute` が自動解決（`shelf-server` は `--resolve-parallel` へ問い合わせ） | 並列フラグがすべて未指定の場合のみ [モデル別の自動選択表](../user/multi-gpu.md#複数-gpu-での自動選択) を適用。サーバーは解決済みの非既定値を子に渡し、再選択を防ぐ。TP、PP、DP のいずれかを明示すると既存の明示指定経路を使う | `src/shelf/models/model_descriptor.cpp`・`src/apps/compute/compute_cli.cpp`・`src/apps/compute/hy4_compute.cpp`・`src/apps/server/shelf_server.py` |
 
+
+HTTP リクエストのサンプリング設定は `shelf-server` が補う。`presence_penalty` の省略時と `null` 時は Qwen4 で `1.5`、その他のモデルで `0.0` を使う。明示した `0.0` は常に優先する。思考終了後の自動切り替えは [サンプリング仕様](sampling.md#presence_penalty) に従う。`shelf-compute` 単体と `shelf-bench` の既定は `0.0` のままとする。
 
 統一既定解決器（C++ Single Source of Truth）の基準は 2026-12-18（旧最小起動基準 `453f2ea4`・複数 GPU 自動選択基準 `4191e695` を統合）。モデルの重み構成や並列ローダーの対応範囲が変わった場合は自動選択の条件を見直す。MTP の判定は C++ のモデルプローブ（`src/shelf/models/model_descriptor.cpp`）が索引に記載されたシャード、または単一の `model.safetensors` のヘッダーを参照し、量子化マニフェストがある場合は論理名と物理テンソルを照合する。
 

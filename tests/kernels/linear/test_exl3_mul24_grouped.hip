@@ -1447,17 +1447,17 @@ int main() {
     run({"pair-k11-nt2", 2, 1408, 1024, 3, {{0, 16}, {0, 16}, {0, 16}, {0, 9}, {1, 2}},
          true, true, false});
     if (!run_split_case(seed++)) ++failed;
-    const std::vector<Group> q36_verify = {{0, 1}, {1, 1}, {2, 2}, {3, 0}, {4, 3}, {5, 1}};
-    if (!run_gate_up_swiglu_case("gu-swiglu-nt1-b4-bf16", 6, 2048, 512, 4, 1, true, true, true, q36_verify, seed++)) ++failed;
-    if (!run_gate_up_swiglu_case("gu-swiglu-nt2-b4-bf16", 6, 2048, 512, 4, 2, true, true, true, q36_verify, seed++)) ++failed;
-    if (!run_gate_up_swiglu_case("gu-swiglu-nt1-b3-bf16", 6, 256, 512, 3, 1, false, false, true, q36_verify, seed++)) ++failed;
-    if (!run_gate_up_swiglu_case("gu-swiglu-nt2-b3-f32", 6, 1152, 512, 3, 2, true, true, false, q36_verify, seed++)) ++failed;
+    const std::vector<Group> moe_verify = {{0, 1}, {1, 1}, {2, 2}, {3, 0}, {4, 3}, {5, 1}};
+    if (!run_gate_up_swiglu_case("gu-swiglu-nt1-b4-bf16", 6, 2048, 512, 4, 1, true, true, true, moe_verify, seed++)) ++failed;
+    if (!run_gate_up_swiglu_case("gu-swiglu-nt2-b4-bf16", 6, 2048, 512, 4, 2, true, true, true, moe_verify, seed++)) ++failed;
+    if (!run_gate_up_swiglu_case("gu-swiglu-nt1-b3-bf16", 6, 256, 512, 3, 1, false, false, true, moe_verify, seed++)) ++failed;
+    if (!run_gate_up_swiglu_case("gu-swiglu-nt2-b3-f32", 6, 1152, 512, 3, 2, true, true, false, moe_verify, seed++)) ++failed;
     const std::vector<Group> prefill_cap128 = {
         {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16}, {0, 16},
         {0, 7}, {1, 0}, {2, 11}, {3, 16}, {3, 5}};
     for (uint32_t bits : {5u, 6u}) {
         for (uint32_t nt : {1u, 2u})
-            if (!run_gate_up_swiglu_case("gate-up-tail", 6, 1152, 512, bits, nt, true, true, true, q36_verify, seed++)) ++failed;
+            if (!run_gate_up_swiglu_case("gate-up-tail", 6, 1152, 512, bits, nt, true, true, true, moe_verify, seed++)) ++failed;
         for (uint32_t groups : {4u, 6u, 8u})
             if (!run_prefill_fused_up_swiglu_case("prefill-up-tail", 4, 384, 512, bits, prefill_cap128, seed++, groups)) ++failed;
     }

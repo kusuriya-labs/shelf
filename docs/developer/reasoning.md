@@ -92,7 +92,7 @@ Token 列を正本にする。
 
 ## thinking 予算とエンジン内 `soft_close`
 
-既定では thinking の強制終了を行わず（`reasoning_budget_tokens = 0`）、`max_new_tokens`（または `--inference-budget-tokens`）の範囲内でモデル自身の自然な `</think>` に任せる。過思考ループの抑止には、短い思考予算による強制切断ではなく `presence_penalty`（Qwen4 系統の `shelf-server` 既定 `1.0`＋`</think>` 後 `post_thinking.presence_penalty = 0.0`）を第一選択とする。
+既定では thinking の強制終了を行わず（`reasoning_budget_tokens = 0`）、`max_new_tokens`（または `--inference-budget-tokens`）の範囲内でモデル自身の自然な `</think>` に任せる。過思考ループの抑止には、短い思考予算による強制切断ではなく `presence_penalty`（Qwen4 系統の `shelf-server` 既定 `1.5`＋`</think>` 後 `post_thinking.presence_penalty = 0.0`）を第一選択とする。
 
 明示的に思考上限を設ける場合は `reasoning_budget_tokens`（推奨 `>= 4096`、`1..4095` は精度劣化のため非推奨）と独立した `answer_reserve_tokens`（既定 `2048`）および `reasoning_close_mode`（既定 `"soft"`）を指定する。サーバー側の決定規則は [../user/server.md](../user/server.md) 「推論予算」を正本とし、ここには compute 側の contract を書く。
 
@@ -205,7 +205,7 @@ thinking 中に `max_completion_tokens` へ達した要求は `length` であり
 ## 制限
 
 - Chat Completions の `completion_tokens_details.reasoning_tokens` は未実装である。
-- `shelf-server` では Qwen4 系統の既定 `presence_penalty` を `1.0`（思考有効時は `post_thinking.presence_penalty = 0.0` を自動設定）とする。`temperature` / `top_p` / `top_k` の既定値は全モデル共通で `0` / `1.0` / `0` のままである。
+- `shelf-server` では Qwen4 系統の既定 `presence_penalty` を `1.5`（思考有効時は `post_thinking.presence_penalty = 0.0` を自動設定）とする。`temperature` / `top_p` / `top_k` の既定値は全モデル共通で `0` / `1.0` / `0` のままである。
 
 ## 構造化出力との併用
 

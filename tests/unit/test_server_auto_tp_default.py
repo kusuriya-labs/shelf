@@ -101,7 +101,7 @@ def _qwen38_27b_config(*, quant_method: str | None = "exl3", intermediate_size: 
     return cfg
 
 
-def _qwen36_moe_config(*, quant_method: str | None = "exl3", moe_inter: int = 512) -> dict:
+def _qwen35_moe_config(*, quant_method: str | None = "exl3", moe_inter: int = 512) -> dict:
     cfg = {
         "model_type": "qwen3_5_moe",
         "text_config": {
@@ -308,15 +308,15 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             bad_dense = self._write_dir(root, "q38_unaligned", _qwen38_27b_config(quant_method="exl3", intermediate_size=640))
             self._expect_parse_error(["--model-dir", str(bad_dense), "--device", "0,1"], "not compatible with automatic TP")
 
-            moe = self._write_dir(root, "q36_moe", _qwen36_moe_config(quant_method="exl3", moe_inter=512))
+            moe = self._write_dir(root, "q35_moe", _qwen35_moe_config(quant_method="exl3", moe_inter=512))
             self._expect_parse_error(["--model-dir", str(moe), "--device", "0,1"], "automatic TP")
-            mx = self._write_dir(root, "q36_mx", _qwen36_moe_config(quant_method="quark"))
+            mx = self._write_dir(root, "q35_mx", _qwen35_moe_config(quant_method="quark"))
             o = server.parse_args(["--model-dir", str(mx), "--device", "0,1"])
             self.assertEqual(o.tensor_parallel, 2)
             self._expect_parse_error(["--model-dir", str(mx), "--device", "0,1,2,3"], "automatic TP")
-            bf16 = self._write_dir(root, "q36_bf16", _qwen36_moe_config(quant_method=None))
+            bf16 = self._write_dir(root, "q35_bf16", _qwen35_moe_config(quant_method=None))
             self._expect_parse_error(["--model-dir", str(bf16), "--device", "0,1"], "routed experts")
-            moe_unaligned = self._write_dir(root, "q36_moe_640", _qwen36_moe_config(quant_method="exl3", moe_inter=640))
+            moe_unaligned = self._write_dir(root, "q35_moe_640", _qwen35_moe_config(quant_method="exl3", moe_inter=640))
             self._expect_parse_error(["--model-dir", str(moe_unaligned), "--device", "0,1"], "automatic TP")
 
             for mtype in ("plamo3", "hunyuan_v1_dense"):

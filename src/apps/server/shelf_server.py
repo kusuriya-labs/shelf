@@ -106,7 +106,7 @@ _QWEN4_MODEL_TYPES = ("qwen4", "qwen4_moe", "qwen4_moe_text", "qwen4_moe_vision"
 
 DEFAULT_AUTO_MAX_SEQ_LEN_CAP = 131072
 
-QWEN4_DEFAULT_PRESENCE_PENALTY = 1.0
+QWEN4_DEFAULT_PRESENCE_PENALTY = 1.5
 
 
 def _load_model_config(model_dir) -> dict:
@@ -1216,7 +1216,7 @@ def parse_args(argv=None):
                              "longer than --large-context-tokens (default 65536)")
     parser.add_argument("--default-presence-penalty", type=float, default=None,
                         help="default presence_penalty when omitted by client in [-2, 2] "
-                             "(default: 1.0 on Qwen4, 0.0 on other models)")
+                             f"(default: {QWEN4_DEFAULT_PRESENCE_PENALTY:g} on Qwen4, 0.0 on other models)")
     parser.add_argument("--reasoning-budget-tokens", type=int, default=0,
                         help="default max thinking tokens per request; 0 disables forced thinking stop "
                              "(default 0; values 1..4095 are deprecated)")

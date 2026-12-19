@@ -49,7 +49,7 @@ static void test_byte_counts() {
     check(odd == 64u, "mxfp4 padded_k aligns up to 32");
 }
 
-// Sizes measured in models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4 (routed experts) and
+// Sizes measured in the reference Hybrid MoE checkpoint (routed experts) and
 // models/Qwen3.8-27B-Quark-AWQ-MXFP4 (dense FFN).
 static void test_measured_artifact_sizes() {
     struct Case {

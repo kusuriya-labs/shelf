@@ -107,7 +107,7 @@ class ServerThinkingSoftCloseTests(unittest.IsolatedAsyncioTestCase):
             reasoning_open_token=248068,
             reasoning_close_token=248069,
             supports_reasoning=True,
-            default_presence_penalty=1.0,
+            default_presence_penalty=1.5,
             default_reasoning_budget_tokens=0,
             default_answer_reserve_tokens=2048,
             default_reasoning_close_mode="soft",
@@ -144,7 +144,7 @@ class ServerThinkingSoftCloseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.status, 200, await resp.text())
                 await resp.read()
                 wire = self.compute.sent_payloads[-1]
-                self.assertEqual(wire["presence_penalty"], 1.0)
+                self.assertEqual(wire["presence_penalty"], 1.5)
                 self.assertEqual(wire["post_thinking"]["presence_penalty"], 0.0)
                 self.assertNotIn("reasoning_budget_tokens", wire)
                 self.assertNotIn("reasoning_soft_close_tokens", wire)
@@ -189,7 +189,7 @@ class ServerThinkingSoftCloseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(wire["reasoning_budget_tokens"], 4096)
             self.assertEqual(wire["reasoning_close_token"], 248069)
             self.assertEqual(wire["reasoning_soft_close_tokens"], [20, 21, 248069])
-            self.assertEqual(wire["presence_penalty"], 1.0)
+            self.assertEqual(wire["presence_penalty"], 1.5)
             self.assertEqual(wire["post_thinking"]["presence_penalty"], 0.0)
             if endpoint == "/v1/chat/completions":
                 msg = body["choices"][0]["message"]

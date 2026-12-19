@@ -22,7 +22,7 @@ namespace moe = shelf::kernel;
 namespace {
 
 constexpr uint32_t kRowTile = moe::kMxfp4GemmRowTile;
-// Production feature width (Qwen3.6-35B-A3B hidden 2048). The combine kernel splits features
+// Production feature width (Hybrid MoE hidden 2048). The combine kernel splits features
 // over grid.y in kCombineThreads-sized blocks, so this width uses 16 blocks per row.
 constexpr uint32_t kFeatures = 2048u;
 constexpr uint32_t kExperts = 256u;

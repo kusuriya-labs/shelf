@@ -172,7 +172,7 @@ class SyntheticQwen38Processor(_BaseFakeTokenizer):
 
 
 class SyntheticQwen35Processor(_BaseFakeTokenizer):
-    """Mimics Qwen3.5 / Qwen3.6 (thinking on/off, ignores reasoning_effort)."""
+    """Mimics Qwen3.5 (thinking on/off, ignores reasoning_effort)."""
 
     def apply_chat_template(
         self,

@@ -119,7 +119,7 @@ void long_decode() {
     c.visible_override = 2048;
     run_case(c, "bf16 TP2 DECODE qh=12 kvh=2 hd=256 page=64 vis=2048 rows=1");
 
-    // Qwen3.6-35B-A3B MoE local geometry: q_heads=16, kv_heads=2 (q_per_kv 8), head_dim=256.
+    // Hybrid MoE local geometry: q_heads=16, kv_heads=2 (q_per_kv 8), head_dim=256.
     // The split body and the reduce are instantiated per q_per_kv, so this is the case that
     // pairs them for 8; a wrong pairing reads the partials with the wrong stride.
     c = Config{};

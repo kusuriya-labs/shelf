@@ -36,7 +36,7 @@ void check(bool cond, const char* msg) {
     }
 }
 
-// Measured geometry of models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4.
+// Measured geometry of the reference Hybrid MoE checkpoint.
 constexpr uint32_t kExperts = 256u;
 constexpr uint32_t kTopK = 8u;
 constexpr uint32_t kHidden = 2048u;

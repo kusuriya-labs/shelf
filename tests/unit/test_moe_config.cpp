@@ -62,7 +62,7 @@ void expect_moe_error(const std::string& name, const std::string& text) {
     check(!cfg.ok(), name + ": moe config must be rejected");
 }
 
-// Measured values of models/Qwen3.6-35B-A3B-Quark-AWQ-MXFP4 text_config.
+// Measured values of the reference Hybrid MoE checkpoint text_config.
 constexpr const char* kMoeBase =
     R"json("vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256)json";
 

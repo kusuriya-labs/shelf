@@ -237,7 +237,7 @@ class ServerPresencePenaltyTest(unittest.TestCase):
             {"text_config": {"model_type": "qwen4_moe_text"}},
             {"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]},
         ):
-            self.assertEqual(resolve_default_presence_penalty(cfg, None), 1.0)
+            self.assertEqual(resolve_default_presence_penalty(cfg, None), 1.5)
             self.assertEqual(resolve_default_presence_penalty(cfg, 0.0), 0.0)
             self.assertEqual(resolve_default_presence_penalty(cfg, 0.5), 0.5)
         for cfg in (
@@ -273,11 +273,11 @@ class ServerPresencePenaltyTest(unittest.TestCase):
             reasoning_open_token=248068,
             reasoning_close_token=248069,
             supports_reasoning=True,
-            default_presence_penalty=1.0,
+            default_presence_penalty=1.5,
         )
 
-        req_omitted = parse_chat_request(self._chat(), default_presence_penalty=1.0)
-        self.assertEqual(req_omitted.presence_penalty, 1.0)
+        req_omitted = parse_chat_request(self._chat(), default_presence_penalty=1.5)
+        self.assertEqual(req_omitted.presence_penalty, 1.5)
         self.assertFalse(req_omitted.presence_penalty_given)
         prepared = service.prepare(req_omitted)
         self.assertEqual(
@@ -287,29 +287,32 @@ class ServerPresencePenaltyTest(unittest.TestCase):
             ),
         )
         asyncio.run(service.complete(req_omitted))
-        self.assertEqual(compute.generate_calls[-1][1]["presence_penalty"], 1.0)
+        self.assertEqual(compute.generate_calls[-1][1]["presence_penalty"], 1.5)
         self.assertEqual(
             compute.generate_calls[-1][1]["post_thinking"]["presence_penalty"], 0.0
         )
 
         req_null = parse_chat_request(
-            self._chat(presence_penalty=None), default_presence_penalty=1.0
+            self._chat(presence_penalty=None), default_presence_penalty=1.5
         )
         prepared_null = service.prepare(req_null)
-        self.assertEqual(req_null.presence_penalty, 1.0)
+        self.assertEqual(req_null.presence_penalty, 1.5)
         self.assertEqual(prepared_null.post_thinking.presence_penalty, 0.0)
 
         req_explicit_zero = parse_chat_request(
-            self._chat(presence_penalty=0.0), default_presence_penalty=1.0
+            self._chat(presence_penalty=0.0), default_presence_penalty=1.5
         )
         self.assertEqual(req_explicit_zero.presence_penalty, 0.0)
         self.assertTrue(req_explicit_zero.presence_penalty_given)
         prepared_zero = service.prepare(req_explicit_zero)
         self.assertIsNone(prepared_zero.post_thinking)
+        asyncio.run(service.complete(req_explicit_zero))
+        self.assertNotIn("presence_penalty", compute.generate_calls[-1][1])
+        self.assertNotIn("post_thinking", compute.generate_calls[-1][1])
 
         req_pt_temp = parse_chat_request(
             self._chat(temperature=1.0, post_thinking={"temperature": 0.6}),
-            default_presence_penalty=1.0,
+            default_presence_penalty=1.5,
         )
         prepared_pt_temp = service.prepare(req_pt_temp)
         self.assertEqual(prepared_pt_temp.post_thinking.temperature, 0.6)
@@ -317,24 +320,27 @@ class ServerPresencePenaltyTest(unittest.TestCase):
 
         req_pt_explicit_pp = parse_chat_request(
             self._chat(post_thinking={"presence_penalty": 0.5}),
-            default_presence_penalty=1.0,
+            default_presence_penalty=1.5,
         )
         prepared_pt_explicit_pp = service.prepare(req_pt_explicit_pp)
         self.assertEqual(prepared_pt_explicit_pp.post_thinking.presence_penalty, 0.5)
 
         req_explicit_pp_inherit = parse_chat_request(
             self._chat(presence_penalty=1.2, post_thinking={"temperature": 0.6}),
-            default_presence_penalty=1.0,
+            default_presence_penalty=1.5,
         )
         prepared_inherit = service.prepare(req_explicit_pp_inherit)
         self.assertEqual(prepared_inherit.post_thinking.presence_penalty, 1.2)
 
         req_nothink = parse_chat_request(
             self._chat(chat_template_kwargs={"enable_thinking": False}),
-            default_presence_penalty=1.0,
+            default_presence_penalty=1.5,
         )
         prepared_nothink = service.prepare(req_nothink)
-        self.assertEqual(req_nothink.presence_penalty, 1.0)
+        self.assertEqual(req_nothink.temperature, 0.0)
+        asyncio.run(service.complete(req_nothink))
+        self.assertEqual(compute.generate_calls[-1][1]["presence_penalty"], 1.5)
+        self.assertEqual(req_nothink.presence_penalty, 1.5)
         self.assertIsNone(prepared_nothink.post_thinking)
 
 
