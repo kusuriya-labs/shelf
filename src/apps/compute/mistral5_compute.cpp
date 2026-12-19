@@ -59,7 +59,8 @@ void print_usage(FILE* f) {
         f,
         "usage: shelf-compute mistral5 [serve] --model-dir DIR [options]\n"
         "  --model-dir DIR          Mistral 5 model directory (params.json)\n"
-        "  --device LIST            Comma-separated GPU indices (TP=1/2/4)\n"
+        "  --device LIST            Comma-separated GPU indices (one per TP rank)\n"
+        "  --tensor-parallel N      Tensor parallel degree (must match --device count)\n"
         "  --max-seq-len N|auto   Maximum sequence length or auto (default: auto, up to 4096)\n"
         "  --max-batch-rows N       Prefill chunk batch rows (default: 1024)\n"
         "  --kv-cache-dtype MODE    auto|fp8|bf16|rotg4[:k4v4|k5v4][:s16] (default: auto)\n"
@@ -1086,8 +1087,13 @@ int compute(int argc, char** argv) {
             if (parsed.ec != std::errc{} || parsed.ptr != seed.data() + seed.size()) return 2;
         } else if (arg == "--tensor-parallel") {
             const char* v = need("--tensor-parallel");
-            if (v == nullptr || !parse_u32(v, requested_tp) ||
-                !shelf::models::is_power_of_two_degree(requested_tp)) return 2;
+            if (v == nullptr) return 2;
+            if (!parse_u32(v, requested_tp) ||
+                !shelf::models::is_power_of_two_degree(requested_tp)) {
+                std::fprintf(stderr,
+                             "mistral5: --tensor-parallel must be a power of two (1, 2, 4, 8, ...)\n");
+                return 2;
+            }
         } else if (arg == "--max-concurrent-requests") {
             const char* v = need("--max-concurrent-requests");
             if (v == nullptr || !parse_u32(v, max_concurrent_requests) ||
@@ -1160,11 +1166,23 @@ int compute(int argc, char** argv) {
         return 2;
     }
 
-    if (requested_tp != 0u && requested_tp != devices.size()) return 2;
+    if (requested_tp != 0u && requested_tp != devices.size()) {
+        std::fprintf(stderr,
+                     "mistral5: --tensor-parallel %u does not match --device count %zu\n",
+                     requested_tp, devices.size());
+        return 2;
+    }
     if (devices.size() > 1u &&
-        !shelf::models::is_power_of_two_degree(static_cast<std::uint32_t>(devices.size()))) return 2;
+        !shelf::models::is_power_of_two_degree(static_cast<std::uint32_t>(devices.size()))) {
+        std::fprintf(stderr,
+                     "mistral5: --device count must be a power of two (1, 2, 4, 8, ...)\n");
+        return 2;
+    }
     for (auto it = devices.begin(); it != devices.end(); ++it) {
-        if (std::find(devices.begin(), it, *it) != it) return 2;
+        if (std::find(devices.begin(), it, *it) != it) {
+            std::fprintf(stderr, "mistral5: --device entries must be unique\n");
+            return 2;
+        }
     }
     {
         auto cfg_res = read_config(model_dir);

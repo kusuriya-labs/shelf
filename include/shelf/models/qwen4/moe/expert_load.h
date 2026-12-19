@@ -4,6 +4,7 @@
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/models/qwen4/weights/weight_load_helpers.h>
+#include <shelf/runtime/parallel/parallel_topology.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/pinned_host_arena.h>
@@ -47,9 +48,10 @@ Status load_routed_experts(const Qwen4TextConfig& config, std::uint32_t tp_size,
                            std::uint32_t tp_rank,
                            Qwen4MoeWeights& out,
                            PlaneLoader load_plane) {
-    if (tp_size == 0u) {
-        return Status::invalid_argument("Qwen4 routed expert tp_size is zero", __FILE__,
-                                        __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(tp_size)) {
+        return Status::unsupported(
+            "Qwen4 routed expert tp_size must be a power of two (1, 2, 4, 8, ...)",
+            __FILE__, __LINE__);
     }
     const auto experts = static_cast<std::uint32_t>(config.ffn.num_experts);
     if (experts == 0u) return Status::invalid_argument("Qwen4 requires experts", __FILE__, __LINE__);

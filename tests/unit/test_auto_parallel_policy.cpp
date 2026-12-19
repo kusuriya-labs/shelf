@@ -213,6 +213,12 @@ void test_compute_cli(const fs::path& root) {
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1,2",
              "--tensor-parallel", "3"}, opt, p, r, v);
     check(v == shelf::app::kComputeParseError, "cli non-power-of-two TP rejected");
+    for (const char* invalid : {"5", "6", "4294967297", "4294967298"}) {
+        run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0",
+                 "--tensor-parallel", invalid}, opt, p, r, v);
+        check(p == shelf::app::kComputeParseError,
+              std::string("cli out-of-range TP rejected: ") + invalid);
+    }
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1",
              "--pipeline-parallel", "2"}, opt, p, r, v);
     check(p == shelf::app::kComputeParseError, "cli pipeline-parallel option removed");

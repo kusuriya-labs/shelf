@@ -759,6 +759,27 @@ set_tests_properties(test_compute_rejects_tp_abbreviation PROPERTIES
                      LABELS "cpu;required"
                      PASS_REGULAR_EXPRESSION "unknown argument: --tp")
 
+add_test(NAME test_mistral5_rejects_non_power_of_two_tp
+         COMMAND $<TARGET_FILE:shelf-compute> mistral5
+             --model-dir placeholder --device 0,1,2 --tensor-parallel 3)
+set_tests_properties(test_mistral5_rejects_non_power_of_two_tp PROPERTIES
+                     LABELS "cpu;required"
+                     PASS_REGULAR_EXPRESSION "mistral5: --tensor-parallel must be a power of two")
+
+add_test(NAME test_mistral5_rejects_non_power_of_two_device_count
+         COMMAND $<TARGET_FILE:shelf-compute> mistral5
+             --model-dir placeholder --device 0,1,2)
+set_tests_properties(test_mistral5_rejects_non_power_of_two_device_count PROPERTIES
+                     LABELS "cpu;required"
+                     PASS_REGULAR_EXPRESSION "mistral5: --device count must be a power of two")
+
+add_test(NAME test_mistral5_rejects_pipeline_parallel
+         COMMAND $<TARGET_FILE:shelf-compute> mistral5
+             --model-dir placeholder --pipeline-parallel 2)
+set_tests_properties(test_mistral5_rejects_pipeline_parallel PROPERTIES
+                     LABELS "cpu;required"
+                     PASS_REGULAR_EXPRESSION "mistral5: unknown option --pipeline-parallel")
+
 add_test(NAME test_compute_mtp_drafts_reject_over_ceiling
          COMMAND $<TARGET_FILE:shelf-compute>
              --model-dir placeholder --mtp --mtp-drafts 32)

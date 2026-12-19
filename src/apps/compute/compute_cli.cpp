@@ -404,7 +404,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         } else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             if (!parse_devices(argv[++i], devices)) { fprintf(stderr, "bad --device\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--tensor-parallel") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], tp) ||
+            if (!parse_uint(argv[++i], tp) || tp > UINT32_MAX ||
                 !shelf::models::is_power_of_two_degree(static_cast<std::uint32_t>(tp))) {
                 fprintf(stderr, "bad --tensor-parallel (expected a power of two: 1, 2, 4, 8, ...)\n");
                 return kComputeParseError;
@@ -950,7 +950,8 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "model-dir required\n");
         return kComputeParseError;
     }
-    if (!shelf::models::is_power_of_two_degree(static_cast<std::uint32_t>(tp))) {
+    if (tp > UINT32_MAX ||
+        !shelf::models::is_power_of_two_degree(static_cast<std::uint32_t>(tp))) {
         fprintf(stderr, "--tensor-parallel must be a power of two (1, 2, 4, 8, ...)\n");
         return kComputeParseError;
     }

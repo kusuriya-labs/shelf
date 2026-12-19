@@ -3,6 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/runtime/parallel/parallel_topology.h>
 
 #include <cstdint>
 
@@ -45,8 +46,9 @@ inline ::shelf::state::GdnStatePoolLayout make_gdn_state_layout_local(
 
 inline Result<::shelf::state::GdnStatePoolLayout> make_gdn_state_layout_tp(
     const QwenHybridConfig& config, std::uint32_t tp_size) {
-    if (tp_size == 0) {
-        return Status::invalid_argument("tp_size must be at least 1", __FILE__, __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(tp_size)) {
+        return Status::unsupported(
+            "tp_size must be a power of two (1, 2, 4, 8, ...)", __FILE__, __LINE__);
     }
     const ::shelf::state::GdnStatePoolLayout global = make_gdn_state_layout(config);
     if (tp_size == 1) return global;

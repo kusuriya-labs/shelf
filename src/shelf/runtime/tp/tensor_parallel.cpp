@@ -157,8 +157,9 @@ struct TpRankRuntime::PreparedRank {
 
 Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
     const TpRankRuntimeConfig& config) {
-    if (config.tp_size < 1) {
-        return Status::invalid_argument("tp_size must be at least 1", __FILE__, __LINE__);
+    if (!is_power_of_two_degree(config.tp_size)) {
+        return Status::unsupported(
+            "tp_size must be a power of two (1, 2, 4, 8, ...)", __FILE__, __LINE__);
     }
     if (config.tp_rank >= config.tp_size) {
         return Status::invalid_argument("tp_rank out of range", __FILE__, __LINE__);

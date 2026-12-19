@@ -1,4 +1,5 @@
 #include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
+#include <shelf/runtime/parallel/parallel_topology.h>
 
 namespace shelf {
 namespace qwen_hybrid {
@@ -17,8 +18,9 @@ Status require_divisible(std::uint64_t value, std::uint32_t tp_size, const char*
 Result<::shelf::runtime::TensorParallelContext> make_qwen_hybrid_tensor_parallel_context(
     const QwenHybridConfig& config, std::uint32_t tp_size, std::uint32_t tp_rank,
     bool vocab_parallel_lm_head) {
-    if (tp_size == 0) {
-        return Status::invalid_argument("tp_size must be at least 1", __FILE__, __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(tp_size)) {
+        return Status::unsupported(
+            "tp_size must be a power of two (1, 2, 4, 8, ...)", __FILE__, __LINE__);
     }
     if (tp_rank >= tp_size) {
         return Status::invalid_argument("tp_rank out of range", __FILE__, __LINE__);

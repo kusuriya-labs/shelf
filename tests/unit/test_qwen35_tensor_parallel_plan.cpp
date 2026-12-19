@@ -110,6 +110,15 @@ static void test_basic_args() {
     check(!build_qwen35_tensor_partition_plan(c, 2, 2).ok(), "tp_rank>=tp_size rejected");
     check(!build_qwen35_tensor_partition_plan(c, 3, 0).ok(),
           "indivisible geometry rejected");
+    Qwen35TextConfig divisible = mini_config();
+    divisible.vocab_size = 126;
+    divisible.ffn.intermediate_size = 126;
+    divisible.num_attention_heads = 3;
+    divisible.num_key_value_heads = 3;
+    divisible.linear_num_key_heads = 3;
+    divisible.linear_num_value_heads = 6;
+    check(!build_qwen35_tensor_partition_plan(divisible, 3, 0).ok(),
+          "non-power-of-two TP rejected even with divisible geometry");
     Qwen35TextConfig empty = mini_config();
     empty.num_hidden_layers = 0;
     check(!build_qwen35_tensor_partition_plan(empty, 2, 0).ok(),

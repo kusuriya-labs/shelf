@@ -1931,7 +1931,9 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
     }
     const std::size_t parity = static_cast<std::size_t>(barrier_seq_[0] & 1u);
     const bool need_link_staging = !link_staging_.empty();
-    const uint32_t all_peer_mask = (1u << static_cast<uint32_t>(rank_count)) - 1u;
+    const uint32_t all_peer_mask = rank_count < 32u
+        ? (1u << static_cast<uint32_t>(rank_count)) - 1u
+        : UINT32_MAX;
     for (std::size_t r = 0; r < rank_count; ++r) {
         if (r < 4u) ti8_prev_used_[r] = 0u;
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);

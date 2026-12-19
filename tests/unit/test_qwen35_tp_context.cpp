@@ -180,6 +180,18 @@ static void test_context_invalid() {
     zero_vocab.vocab_size = 0;
     check(!make_qwen35_tensor_parallel_context(zero_vocab, 2, 0).ok(),
           "zero vocab_size rejected");
+
+    Qwen35TextConfig divisible = base_config();
+    divisible.vocab_size = 126;
+    divisible.ffn.intermediate_size = 126;
+    divisible.num_attention_heads = 3;
+    divisible.num_key_value_heads = 3;
+    divisible.linear_num_key_heads = 3;
+    divisible.linear_num_value_heads = 6;
+    check(!make_qwen35_tensor_parallel_context(divisible, 3, 0).ok(),
+          "non-power-of-two TP rejected even with divisible geometry");
+    check(!shelf::qwen35::make_qwen35_gdn_state_layout_tp(divisible, 3).ok(),
+          "non-power-of-two GDN TP rejected");
 }
 
 namespace {

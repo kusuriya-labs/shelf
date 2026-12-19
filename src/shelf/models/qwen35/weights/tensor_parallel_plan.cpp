@@ -1,4 +1,5 @@
 #include <shelf/models/qwen35/weights/tensor_parallel_plan.h>
+#include <shelf/runtime/parallel/parallel_topology.h>
 
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
@@ -64,8 +65,9 @@ Result<TensorPartitionPlan> build_qwen35_tensor_partition_plan(
     std::uint32_t tp_size,
     std::uint32_t tp_rank,
     bool shard_lm_head) {
-    if (tp_size < 1) {
-        return Status::invalid_argument("tp_size must be at least 1", __FILE__, __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(tp_size)) {
+        return Status::unsupported(
+            "tp_size must be a power of two (1, 2, 4, 8, ...)", __FILE__, __LINE__);
     }
     if (tp_rank >= tp_size) {
         return Status::invalid_argument("tp_rank out of range", __FILE__, __LINE__);
