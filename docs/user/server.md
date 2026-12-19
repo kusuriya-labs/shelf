@@ -898,8 +898,8 @@ prefix cache の VRAM は `--max-concurrent-requests` で決まり、
 agent frontend は OpenAI 互換 client として接続する。ユーザーが起動するのは
 `shelf-server` だけである。
 
-任意で front に `src/apps/server/webui/shelf_ui_server.py`（SPA + OpenAI 互換透過 +
-`/api/monitor` の 5 項目）を追加できる。起動手順は
+ブラウザでチャットと稼働状況を確認するには、別途ソースから
+`src/apps/server/webui/shelf_ui_server.py` を起動する。設定と利用手順は
 [webui/README.md](../../src/apps/server/webui/README.md) を参照。
 
 ### OpenCode

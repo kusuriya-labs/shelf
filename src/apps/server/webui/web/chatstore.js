@@ -1,4 +1,4 @@
-// serve/web/chatstore.js - the saved chats, kept in this browser (IndexedDB, database "strata", store "chats", one record per
+// serve/web/chatstore.js - the saved chats, kept in this browser (IndexedDB, database "shelf", store "chats", one record per
 // chat). Ported from PR #1787 by Scotty-Hudson. A chat can be several megabytes and localStorage holds about 5 MB for the whole
 // page, so the chats live here and only small keys (which chat is open, the settings) stay in localStorage. Nothing goes to the
 // server: the server has no endpoint for chats and never sees a title.
@@ -7,14 +7,14 @@
 // onProblem(kind) tells the page once: "memory" (no store), "quota" (full), "failed" (a write the browser refused).
 "use strict";
 (function (root) {
-  function createChatStore({indexedDB: idb = root.indexedDB, onProblem = () => {}} = {}) {
+  function createChatStore({indexedDB: idb, onProblem = () => {}} = {}) {
     let db = null, told = false;
     const problem = (kind) => { if (!told) { told = true; onProblem(kind); } };
 
     function open() {
       return new Promise((resolve) => {
         let r;
-        try { r = idb.open("strata", 1); } catch (e) { resolve(null); return; }       // private mode: memory only
+        try { r = (idb === undefined ? root.indexedDB : idb).open("shelf", 1); } catch (e) { resolve(null); return; }       // private mode: memory only
         r.onupgradeneeded = () => {
           const d = r.result;
           if (!d.objectStoreNames.contains("chats")) d.createObjectStore("chats", {keyPath: "id"});

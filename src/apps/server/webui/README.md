@@ -1,66 +1,63 @@
-# shelf-ui（任意の front UI）
+# shelf-ui でチャットと稼働状況を確認する
 
-`shelf-server` に対する薄い chat と monitor のアダプタ。engine と `shelf-server` 本体は変更しない。
-
-- chat: `/v1/chat/completions`、`/v1/models`、`/v1/meta` を upstream へ透過する。SSE もそのまま伝送する。
-- monitor: Speed / GPU load / VRAM / GPU temp / Power の 5 項目。GPU 情報は既定で upstream の `/v1/meta` だけを参照する。
-- 履歴はブラウザ側の IndexedDB。サーバ側にチャット保存 endpoint はない。
-
-## 起動
+起動済みの `shelf-server` にブラウザから接続するための任意のアダプターです。
+ソース一式と Python 3.10 以降、`aiohttp`（`web.AppKey` と `handler_cancellation` を利用）が必要です。
+リポジトリのルートで次のコマンドを実行し、ブラウザで <http://127.0.0.1:8132/> を開きます。
 
 ```bash
 python3 src/apps/server/webui/shelf_ui_server.py \
   --upstream http://127.0.0.1:8000 --port 8132 --webui
 ```
 
-`--upstream` の既定は `shelf-server` と同じ `http://127.0.0.1:8000`、UI の listen port は `8132`。
-`--upstream-connect-timeout` と `--upstream-read-timeout` で connect / read timeout を秒指定できる。
-
-UI（SPA を `/` に配信）は既定で ON。`--no-webui` を付けると `/`、`/web/*`、`/fonts/*`、
-`/api/monitor` をすべて HTTP 410 にする。`/v1/models`、`/v1/meta`、
-`/v1/chat/completions`、`/healthz` は API 面として残る。
+上の引数はすべて既定値です。`--webui` と `--no-webui` はこのアダプターのオプションです。
+`--no-webui` を指定すると、`/`、`/web/*`、`/fonts/*`、`/api/monitor` は HTTP 410 を返します。
+`/healthz` はアダプターの応答を確認するための経路です。上流へ転送するのは
+`/v1/models`、`/v1/meta`、`/v1/chat/completions` です。
 
 ## 認証と接続制限
 
-`--api-key` を指定すると `/v1/*` と `/api/*`（`/api/monitor` を含む）に
-`Authorization: Bearer ...` または `x-api-key` の検証を行う。`/`、静的資産、`/healthz` は公開のまま。
-UI の Settings に入力した API key はメモリ上だけ保持し、本保存も localStorage への保存も行わない。
-アダプタは受信した `Authorization` と `x-api-key` を upstream へ転送するが、Host / Origin / Cookie は転送しない。
+`--api-key` または環境変数 `SHELF_API_KEY` でキーを設定すると、`/v1/*` と `/api/*` で
+`Authorization: Bearer ...` または `x-api-key` を検証します。画面、静的ファイル、`/healthz` は公開のままです。
+上流でも認証する場合は同じキーを設定してください。画面では **Chat settings** の **API key** に入力し、
+**Apply** で反映します。キーはページのメモリにだけ保持します。
 
-listen address は既定で `127.0.0.1`。非 loopback の `--host` を使う場合は、許可する Host を
-`--allowed-host` で少なくとも1つ明示する。Host 検証に加え、Origin と `Sec-Fetch-Site` も検証し、
-クロスオリジンの状態変更要求を拒否する。
+アダプターは受信した認証ヘッダーを上流へ転送し、元の Host、Origin、Cookie は転送しません。
+上流のリダイレクトは追跡しません。信頼できる接続先を指定してください。
+画面のフォントやスクリプトは同梱しています。モデル出力内のリンクを開いた場合や、外部の上流を設定した場合は外部と通信します。
+
+待ち受け先は既定で `127.0.0.1` です。ループバック以外で待ち受ける場合は、
+`--allowed-host` にアクセス時のホスト名を指定します。Host、Origin、Sec-Fetch-Site を検証します。
+アダプターの待ち受けは HTTP です。暗号化されていないネットワークへキーや会話を送らないでください。
 
 ```bash
 python3 src/apps/server/webui/shelf_ui_server.py \
-  --host 0.0.0.0 --allowed-host ui.example.test --api-key ...
+  --host 0.0.0.0 --allowed-host ui.example.test
 ```
 
-## 入力・timeout・キャンセル
+## チャット
 
-JSON は UTF-8 の object に限定し、不正 JSON / array / scalar / 非 boolean の `stream` は HTTP 400。
-request body は `Content-Length` の事前検査と読み込み時の両方で 16 MiB 上限を適用し、超過時は HTTP 413。
-クライアント切断時は aiohttp の `handler_cancellation=True` で upstream の生成タスクをキャンセルする。
+- 履歴はブラウザの IndexedDB に保存します。利用できない場合はページを閉じるまでメモリに保持します。
+  チャットの新規作成、切り替え、削除で進行中の応答を中断します。生成時には直近の最大 24 メッセージを、
+  およそ 1 万文字を目安に送信します。最後のメッセージはこの目安を超えても送信します。
+- 思考の強さは `/v1/meta` の `reasoning.reasoning_efforts` から取得します。
+  `reasoning.enabled=false` の場合は選択欄を隠し、`reasoning_effort` を省略します。
+  `seed` には 0 や負数を含む符号付き 64 ビット整数を指定できます。
+- ツールの作成・実行や `tool_calls` の表示には対応していません。ツールを含む複数ターンの対話には API を直接利用してください。
+- 本文は 16 MiB 以下の UTF-8 JSON オブジェクトに限ります。超過時は HTTP 413、不正な JSON や
+  真偽値以外の `stream` には HTTP 400 を返します。クライアントの切断時には上流への要求を中断します。
+  `--upstream-connect-timeout`（既定 10 秒）と `--upstream-read-timeout`（既定 60 秒）で接続と読み取りの待ち時間を指定できます。
 
-## monitor と speed
+## Monitor
 
-既定では `/api/monitor` が upstream の `/v1/meta` を参照し、その `gpu_cards` / `cards` / `gpu` を表示する。
-現行の `shelf-server` の meta に load / temp / power がない項目は `—` になる。
-`rocm-smi` や amdgpu sysfs を使う場合は `--enable-rocm-smi` / `--enable-sysfs` を明示的に指定する。
-既定では外部コマンドを実行しない。
+Speed は要求ごとに SSE の `usage.completion_tokens` を優先し、得られない場合は文字数から推定して「≈」を付けます。
+GPU 使用率、VRAM、温度、電力は既定で上流の `/v1/meta` の `gpu_cards`、`cards`、`gpu` だけを参照します。
+取得できない項目は「—」です。認証に失敗した場合も別の利用者の監視結果を再利用しません。
 
-Speed は SSE の `usage.completion_tokens` を優先し、なければ文字数からの明示的な推定値を使う。
-速度と進行状態は要求ごと・チャットごとの状態で管理し、複数要求のグローバルな速度状態を共有しない。
+既定では外部コマンドや GPU の sysfs を読みません。`--enable-rocm-smi` と `--enable-sysfs` は
+それぞれの取得方法を明示的に有効にします。高負荷時の SMU への問い合わせを避けるため、通常は両方とも無効のままにしてください。
 
-## UI の対応範囲
+## ライセンス
 
-SSE parser は CRLF、chunk 境界をまたぐ event、複数の `data:` 行、comment / event field、
-UTF-8 の最終 flush と末尾 event に対応する。`seed` は `0` と符号付き 64-bit の負の値も送信できる。
-
-UI は function tool の作成・実行や `tool_calls` の表示に対応しない。既存の raw field を送信しても
-tool calling の多段会話を UI 上で完結できないため、tools / structured multi-turn は直接の API client で利用する。
-
-## 由来と license
-
-UI の土台は Strata（MIT, <https://github.com/Niko1221/Strata>）。
-tokens / components / app の css とクラス名、chatstore.js を移植し、monitor を上の 5 項目に削って置き直している。
+スタイル、アイコン、履歴管理の土台には [Strata](https://github.com/Niko1221/Strata) を使用しています。
+Copyright (c) 2026 Niko1221 and the Strata contributors. [MIT ライセンス全文](LICENSE-Strata)。
+同梱フォント Outfit の利用条件は [SIL Open Font License](web/fonts/OFL.txt) を参照してください。

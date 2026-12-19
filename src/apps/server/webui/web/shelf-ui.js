@@ -1,8 +1,5 @@
 "use strict";
-if (typeof window !== "undefined") window.__shelf_ran = 1;
-
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 const store = {
   get(k, d) { try { const v = localStorage.getItem("shelf." + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -42,22 +39,33 @@ function toast(kind, title, text, ms = 5000) {
   while (box.children.length > 4) box.firstChild.remove();
 }
 
-function md(src) {
-  const parts = String(src).split("```");
-  let out = "";
-  parts.forEach((p, i) => {
+function renderMarkdown(bubble, text) {
+  String(text).split("```").forEach((part, i) => {
     if (i % 2) {
-      const nl = p.indexOf("\n");
-      out += "<pre><code>" + esc(nl >= 0 ? p.slice(nl + 1) : p) + "</code></pre>";
-    } else {
-      out += esc(p)
-        .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-        .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-        .replace(/\n/g, "<br>");
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = part.slice(part.indexOf("\n") + 1);
+      pre.append(code);
+      bubble.append(pre);
+      return;
     }
+    const tokens = /`([^`\n]+)`|\*\*([^*]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|\n/g;
+    let start = 0;
+    for (const match of part.matchAll(tokens)) {
+      bubble.append(part.slice(start, match.index));
+      const [, code, strong, label, href] = match;
+      const node = document.createElement(href ? "a" : code ? "code" : strong ? "strong" : "br");
+      if (href) {
+        node.href = href;
+        node.target = "_blank";
+        node.rel = "noopener noreferrer";
+      }
+      if (label || code || strong) node.textContent = label || code || strong;
+      bubble.append(node);
+      start = match.index + match[0].length;
+    }
+    bubble.append(part.slice(start));
   });
-  return out;
 }
 
 function cancelBusy() {
@@ -71,7 +79,7 @@ function cancelBusy() {
 
 function newChat() {
   cancelBusy();
-  chat = { id: "c" + Date.now().toString(36), title: "", time: Date.now(), messages: [] };
+  chat = { id: "c" + Date.now().toString(36) + Math.random().toString(36).slice(2), title: "", time: Date.now(), messages: [] };
   chats.push(chat);
   chatId = chat.id;
   store.set("chatId", chat.id);
@@ -150,7 +158,8 @@ function renderSidebar() {
     row.append(title, actions);
     box.append(row);
   }
-  $("sidebar-foot").textContent = `${chats.length} chat${chats.length === 1 ? "" : "s"} · kept in this browser`;
+  const location = chatStore?.usable ? "kept in this browser" : "this session only";
+  $("sidebar-foot").textContent = `${chats.length} chat${chats.length === 1 ? "" : "s"} · ${location}`;
 }
 
 function renderChat() {
@@ -175,18 +184,28 @@ function msgEl(m, i) {
   const role = ["user", "assistant", "system"].includes(m.role) ? m.role : "assistant";
   div.className = `st-msg st-msg--${role}`;
   div.dataset.i = i;
-  let inner = "";
   if (m.thinking) {
-    const open = busy && busy.chat === chat && i === chat.messages.length - 1 ? " open" : "";
-    inner += `<details class="st-msg__thinking"${open}><summary>Thinking</summary><pre>${esc(m.thinking)}</pre></details>`;
+    const details = document.createElement("details");
+    details.className = "st-msg__thinking";
+    details.open = !!busy && busy.assistant === m;
+    const summary = document.createElement("summary");
+    summary.textContent = "Thinking";
+    const pre = document.createElement("pre");
+    pre.textContent = m.thinking;
+    details.append(summary, pre);
+    div.append(details);
   }
-  inner += `<div class="st-bubble">${role === "user" ? esc(String(m.text || "")).replace(/\n/g, "<br>") : md(m.text || "")}</div>`;
-  div.innerHTML = inner;
+  const bubble = document.createElement("div");
+  bubble.className = "st-bubble";
+  if (role === "user") bubble.textContent = m.text || "";
+  else renderMarkdown(bubble, m.text || "");
+  div.append(bubble);
   return div;
 }
 
 function paintLive(a, state) {
   if (!state || !state.liveEl) return;
+  if (a.thinking && !state.liveEl.querySelector(".st-msg__thinking")) renderChat();
   const details = state.liveEl.querySelector(".st-msg__thinking");
   if (details) {
     const pre = details.querySelector("pre");
@@ -225,7 +244,7 @@ function seedForRequest(value) {
   const text = String(value);
   if (!validSeed(text)) return null;
   const number = Number(text);
-  return Number.isSafeInteger(number) ? number : text;
+  return Number.isSafeInteger(number) ? number : BigInt(text).toString();
 }
 
 function buildRequestBody(modelName, messages, currentSettings) {
@@ -237,8 +256,8 @@ function buildRequestBody(modelName, messages, currentSettings) {
     temperature: currentSettings.temp,
     top_p: currentSettings.topp,
     top_k: currentSettings.topk,
-    reasoning_effort: currentSettings.thinking,
   };
+  if (currentSettings.thinking) body.reasoning_effort = currentSettings.thinking;
   if (currentSettings.max !== null && currentSettings.max !== "" && currentSettings.max !== undefined) body.max_tokens = Number(currentSettings.max);
   if (currentSettings.seed !== null && currentSettings.seed !== "") {
     const seed = seedForRequest(currentSettings.seed);
@@ -282,33 +301,35 @@ function parseSseData(block) {
 }
 
 function createSseParser(onData) {
-  let buffer = "";
   const decoder = new TextDecoder();
-  const boundary = /\r\n\r\n|\r\n\n|\r\n\r|\n\r\n|\n\n|\n\r|\r\r\n|\r\r/;
-  function dispatch(block) {
-    const data = parseSseData(block);
+  let line = "", afterCR = false;
+  const lines = [];
+  function dispatch() {
+    const data = parseSseData(lines.join("\n"));
+    lines.length = 0;
     if (data !== null) onData(data);
   }
-  function drain(final) {
-    let match;
-    while ((match = buffer.match(boundary))) {
-      const block = buffer.slice(0, match.index);
-      buffer = buffer.slice(match.index + match[0].length);
-      dispatch(block);
-    }
-    if (final && buffer) {
-      dispatch(buffer);
-      buffer = "";
+  function read(text) {
+    for (const ch of text) {
+      if (afterCR && ch === "\n") {
+        afterCR = false;
+        continue;
+      }
+      afterCR = ch === "\r";
+      if (afterCR || ch === "\n") {
+        if (line) lines.push(line);
+        else dispatch();
+        line = "";
+      } else line += ch;
     }
   }
   return {
-    push(value) {
-      buffer += decoder.decode(value, { stream: true });
-      drain(false);
-    },
+    push(value) { read(decoder.decode(value, { stream: true })); },
     flush() {
-      buffer += decoder.decode();
-      drain(true);
+      read(decoder.decode());
+      if (line) lines.push(line);
+      line = "";
+      dispatch();
     },
   };
 }
@@ -317,6 +338,8 @@ function consumeSseData(data, a, state) {
   if (!data || data.trim() === "[DONE]") return;
   let value;
   try { value = JSON.parse(data); } catch (e) { return; }
+  if (!value || typeof value !== "object") return;
+  if (value.error) throw new Error(value.error.message || "Stream failed");
   const now = Date.now();
   if (state.firstAt === null) state.firstAt = now;
   state.lastAt = now;
@@ -355,12 +378,16 @@ function finalizeSpeed(state) {
 async function streamReply(response, a, state) {
   const reader = response.body.getReader();
   const parser = createSseParser((data) => consumeSseData(data, a, state));
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    parser.push(value);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parser.push(value);
+    }
+    parser.flush();
+  } finally {
+    await reader.cancel().catch(() => {});
   }
-  parser.flush();
   finalizeSpeed(state);
 }
 
@@ -372,6 +399,7 @@ async function apiFetch(url, options = {}) {
 
 async function generateReply() {
   const requestChat = chat;
+  const body = buildRequestBody(model, trimmedMessages(), settings);
   const a = { role: "assistant", text: "", thinking: "", time: Date.now() };
   requestChat.messages.push(a);
   const state = {
@@ -391,7 +419,6 @@ async function generateReply() {
   setBusy(true);
   renderChat();
   state.liveEl = $("chat").lastElementChild;
-  const body = buildRequestBody(model, trimmedMessages(), settings);
   try {
     const response = await apiFetch("/v1/chat/completions", {
       method: "POST",
@@ -407,7 +434,7 @@ async function generateReply() {
     await streamReply(response, a, state);
   } catch (e) {
     if (e.name === "AbortError") {
-      a.text += "（止めた）";
+      if (!a.text && !a.thinking) requestChat.messages = requestChat.messages.filter((m) => m !== a);
     } else {
       toast("error", "Request failed", e.message);
       const index = requestChat.messages.indexOf(a);
@@ -416,19 +443,15 @@ async function generateReply() {
   } finally {
     a.time = Date.now();
     const speed = finalizeSpeed(state);
-    if (speed) speedByChat.set(requestChat.id, speed);
+    if (speed && busy === state && chats.includes(requestChat)) speedByChat.set(requestChat.id, speed);
     if (chats.includes(requestChat)) saveChat(requestChat);
     if (busy === state) {
       busy = null;
       state.liveEl = null;
       setBusy(false);
     }
-    if (chat === requestChat) {
-      renderChat();
-      renderSidebar();
-    } else {
-      renderSidebar();
-    }
+    if (chat === requestChat) renderChat();
+    renderSidebar();
   }
 }
 
@@ -493,7 +516,7 @@ function renderMonitor(j, speed) {
     : busy ? "collecting request usage…" : "no request yet";
   const tiles = [
     makeMetricTile("Speed", speedRows, speedSub),
-    makeMetricTile("GPU load", cards.length ? cards.map((c) => [c.name, `${intv(c.mem_busy)}%`]) : [["—", "—"]]),
+    makeMetricTile("GPU load", cards.length ? cards.map((c) => [c.name, typeof c.gpu_busy === "number" ? `${intv(c.gpu_busy)}%` : "—"]) : [["—", "—"]]),
     makeMetricTile("VRAM", cards.length ? cards.map((c) => [c.name, `${gib(c.vram_used)} / ${gib(c.vram_total)} GiB`]) : [["—", "—"]]),
     makeMetricTile("GPU temp", cards.length ? cards.map((c) => [c.name, typeof c.temp_c === "number" ? `${Math.round(c.temp_c)} °C` : "—"]) : [["—", "—"]]),
     makeMetricTile("Power", cards.length ? cards.map((c) => [c.name, typeof c.power_w === "number" ? `${Math.round(c.power_w)} W` : "—"]) : [["—", "—"]]),
@@ -504,10 +527,15 @@ function renderMonitor(j, speed) {
 async function monitorTick() {
   try {
     const response = await apiFetch("/api/monitor", { cache: "no-store" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const j = await response.json();
-    setPill(j.ok ? (j.busy ? "busy" : "idle") : "error", j.ok ? (j.busy ? "Generating" : "Ready") : "shelf down");
-    renderMonitor(j, requestSpeed(busy) || speedByChat.get(chatId));
+    if (response.status === 401 || response.status === 403) {
+      renderMonitor({}, null);
+      setPill("error", "auth required");
+    } else {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const j = await response.json();
+      setPill(j.ok ? (j.busy ? "busy" : "idle") : "error", j.ok ? (j.busy ? "Generating" : "Ready") : "shelf down");
+      renderMonitor(j, busy ? requestSpeed(busy) : speedByChat.get(chatId));
+    }
   } catch (e) {
     setPill("error", "shelf down");
   }
@@ -548,7 +576,8 @@ function renderReasoningEfforts() {
     button.dataset.active = selected ? "true" : "false";
     group.append(button);
   }
-  $("o-thinking").textContent = settings.thinking;
+  group.parentElement.hidden = reasoningEfforts.length === 0;
+  $("o-thinking").textContent = settings.thinking || "";
 }
 
 function drawSampling() {
@@ -577,13 +606,18 @@ function applySampling() {
     max: $("s-max").value ? +$("s-max").value : null,
     seed: rawSeed === "" ? null : rawSeed,
   };
-  uiApiKey = $("s-api-key").value;
+  const key = $("s-api-key").value;
+  if (uiApiKey !== key) {
+    uiApiKey = key;
+    checkShelf();
+  }
   store.set("sampling", settings);
   drawSampling();
 }
 
 function reasoningEffortsFromMeta(meta) {
   const reasoning = meta && meta.reasoning && typeof meta.reasoning === "object" ? meta.reasoning : {};
+  if (reasoning.enabled === false) return [];
   const values = reasoning.reasoning_efforts || reasoning.supported_reasoning_efforts || meta?.reasoning_efforts;
   return Array.isArray(values) && values.length && values.every((value) => typeof value === "string" && value)
     ? values
@@ -599,7 +633,8 @@ function applyReasoningMeta(meta) {
     changed = true;
   }
   const defaultValue = reasoning.default_reasoning_effort || meta?.default_reasoning_effort;
-  if (!reasoningEfforts.includes(settings.thinking)) {
+  if (reasoningEfforts.length === 0) settings.thinking = null;
+  else if (!reasoningEfforts.includes(settings.thinking)) {
     settings.thinking = reasoningEfforts.includes(defaultValue) ? defaultValue : reasoningEfforts[0];
     changed = true;
   }
@@ -621,7 +656,7 @@ function wire() {
   $("sidebar-toggle").onclick = () => {
     const sidebar = $("sidebar");
     sidebar.dataset.open = sidebar.dataset.open === "true" ? "false" : "true";
-    sidebar.hidden = sidebar.dataset.open !== "true";
+    $("sidebar-toggle").setAttribute("aria-expanded", sidebar.dataset.open);
   };
   $("sidebar-list").addEventListener("click", (event) => {
     const row = event.target.closest(".chat-item");
@@ -647,9 +682,8 @@ function wire() {
   $("drawer-close").onclick = () => { applySampling(); openDrawer(false); };
   $("scrim").onclick = () => { applySampling(); openDrawer(false); };
   $("s-apply").onclick = () => { applySampling(); openDrawer(false); };
-  $("s-api-key").addEventListener("input", (event) => { uiApiKey = event.target.value; });
   $("s-reset").onclick = () => {
-    settings = { thinking: reasoningEfforts[0] || "high", temp: 1, topp: 1, topk: 64, max: null, seed: null };
+    settings = { thinking: reasoningEfforts[0] || null, temp: 1, topp: 1, topk: 64, max: null, seed: null };
     store.set("sampling", settings);
     drawSampling();
   };
@@ -685,17 +719,11 @@ async function checkShelf() {
 }
 
 async function boot() {
-  const pill = (value) => { const p = $("pill-text"); if (p) p.textContent = "T:" + value; };
-  pill("boot");
-  wire();
-  pill("wire");
   applyTheme();
   drawSampling();
-  pill("theme");
   if (chatStore) {
     await Promise.race([chatStore.start().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 3000))]);
   }
-  pill("idb");
   try {
     chats = chatStore && chatStore.usable
       ? await Promise.race([chatStore.all(), new Promise((resolve) => setTimeout(() => resolve([]), 4000))])
@@ -704,11 +732,10 @@ async function boot() {
   chats.forEach((c) => { c.messages = c.messages || []; });
   chat = chats.find((c) => c.id === store.get("chatId", "")) || chats[0] || newChat();
   chatId = chat.id;
+  wire();
   renderChat();
   renderSidebar();
-  pill("render");
   checkShelf();
-  pill("check");
   monitorTick();
   setInterval(checkShelf, 15000);
 }

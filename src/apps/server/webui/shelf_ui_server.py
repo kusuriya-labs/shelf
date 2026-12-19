@@ -6,16 +6,19 @@ import argparse
 import asyncio
 import glob
 import hmac
+import io
 import ipaddress
 import json
+import math
 import os
 import re
+import stat
 import subprocess
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, web
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 ROCM_SMI = "/opt/rocm/bin/rocm-smi"
@@ -23,6 +26,14 @@ SYSFS_GLOB = "/sys/class/drm/card?"
 UPSTREAM = "http://127.0.0.1:8000"
 MAX_BODY_BYTES = 16 * 1024 * 1024
 DEFAULT_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+UPSTREAM_KEY = web.AppKey("upstream", str)
+WEBUI_KEY = web.AppKey("webui", bool)
+ENABLE_ROCM_SMI_KEY = web.AppKey("enable_rocm_smi", bool)
+ENABLE_SYSFS_KEY = web.AppKey("enable_sysfs", bool)
+CONNECT_TIMEOUT_KEY = web.AppKey("connect_timeout", float)
+READ_TIMEOUT_KEY = web.AppKey("read_timeout", float)
+SESSION_KEY = web.AppKey("session", ClientSession)
 
 CTYPES = {
     ".html": "text/html; charset=utf-8",
@@ -111,17 +122,14 @@ def rocm_cards() -> dict[int, dict]:
     return found
 
 
-def _host_only(value: str) -> str:
-    value = value.strip().lower()
-    if value.startswith("[") and "]" in value:
-        value = value[1:value.index("]")]
-    elif value.count(":") == 1:
-        value = value.split(":", 1)[0]
-    return value.rstrip(".")
-
-
 def _allowed_hosts(values) -> frozenset[str]:
-    return frozenset(_host_only(str(value)) for value in values if str(value).strip())
+    hosts = set()
+    for value in values:
+        host = _split_host("[::1]" if value == "::1" else value)
+        if host is None:
+            raise ValueError("invalid allowed host")
+        hosts.add(host[0])
+    return frozenset(hosts)
 
 
 def _is_loopback_host(value: str) -> bool:
@@ -135,7 +143,7 @@ def _is_loopback_host(value: str) -> bool:
 
 
 def _split_host(value: str | None) -> tuple[str, int | None] | None:
-    if not value:
+    if not value or not re.fullmatch(r"(?:[a-zA-Z0-9._-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?", value):
         return None
     try:
         parsed = urlsplit("//" + value)
@@ -143,9 +151,9 @@ def _split_host(value: str | None) -> tuple[str, int | None] | None:
         port = parsed.port
     except ValueError:
         return None
-    if not host:
+    if not host or host.startswith(".") or ".." in host:
         return None
-    return host.lower().rstrip("."), port
+    return host.lower(), port
 
 
 def _valid_api_key(value: str) -> bool:
@@ -173,35 +181,32 @@ def _origin_allowed(request: web.Request) -> bool:
         return False
     if origin is None:
         return True
-    if origin == "null":
+    prefix = request.scheme + "://"
+    if not origin.startswith(prefix):
         return False
-    try:
-        parsed = urlsplit(origin)
-        origin_host = parsed.hostname
-        origin_port = parsed.port
-    except ValueError:
+    source = _split_host(origin[len(prefix):])
+    target = _split_host(request.headers.get("Host"))
+    if source is None or target is None:
         return False
-    request_host = _split_host(request.headers.get("Host"))
-    if not origin_host or request_host is None or parsed.scheme != request.scheme:
-        return False
-    if origin_port is None:
-        origin_port = 443 if parsed.scheme == "https" else 80
-    request_port = request_host[1]
-    if request_port is None:
-        request_port = 443 if request.scheme == "https" else 80
-    return origin_host.lower().rstrip(".") == request_host[0] and origin_port == request_port
+    default = 443 if request.scheme == "https" else 80
+    return source[0] == target[0] and (
+        source[1] if source[1] is not None else default
+    ) == (target[1] if target[1] is not None else default)
 
 
 def make_security_middleware(api_key: str | None, allowed_hosts: frozenset[str]):
     @web.middleware
     async def security_middleware(request: web.Request, handler):
+        for header in ("Host", "Origin", "Sec-Fetch-Site", "Authorization", "x-api-key"):
+            if len(request.headers.getall(header, [])) > 1:
+                raise web.HTTPBadRequest(text="duplicate header")
         host = _split_host(request.headers.get("Host"))
         if host is None or host[0] not in allowed_hosts:
             return web.json_response({"error": {"message": "invalid Host header"}}, status=403)
         if not _origin_allowed(request):
             return web.json_response({"error": {"message": "cross-origin request rejected"}}, status=403)
         disabled_ui = request.path in {"/", "/web", "/api/monitor"} or request.path.startswith(("/web/", "/fonts/"))
-        if not request.app["webui"] and disabled_ui:
+        if not request.app[WEBUI_KEY] and disabled_ui:
             return web.json_response({"error": {"message": "webui disabled"}}, status=410)
         if api_key is not None and (request.path.startswith("/v1/") or request.path.startswith("/api/")):
             if not _authorized(request, api_key):
@@ -209,7 +214,13 @@ def make_security_middleware(api_key: str | None, allowed_hosts: frozenset[str])
                     {"error": {"message": "Invalid API key", "code": "invalid_api_key"}},
                     status=401,
                 )
-        return await handler(request)
+        response = await handler(request)
+        if not response.prepared:
+            if request.path.startswith("/v1/"):
+                response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["X-Frame-Options"] = "DENY"
+        return response
 
     return security_middleware
 
@@ -226,7 +237,7 @@ def auth_headers(request: web.Request) -> dict[str, str]:
 def _meta_cards(meta: dict | None) -> list[dict]:
     if not isinstance(meta, dict):
         return []
-    raw = meta.get("gpu_cards", meta.get("cards", []))
+    raw = meta.get("gpu_cards", meta.get("cards"))
     if isinstance(raw, list):
         return [dict(card) for card in raw if isinstance(card, dict)]
     gpu = meta.get("gpu")
@@ -236,76 +247,69 @@ def _meta_cards(meta: dict | None) -> list[dict]:
 
 
 async def _fetch_meta(request: web.Request) -> dict | None:
-    session: ClientSession = request.app["session"]
+    session: ClientSession = request.app[SESSION_KEY]
     try:
         async with session.get(
-            request.app["upstream"] + "/v1/meta",
+            request.app[UPSTREAM_KEY] + "/v1/meta",
+            allow_redirects=False,
             headers=auth_headers(request),
         ) as response:
+            if response.status == 401:
+                raise web.HTTPUnauthorized()
+            if response.status == 403:
+                raise web.HTTPForbidden()
             if response.status != 200:
                 return None
             value = await response.json(content_type=None)
             return value if isinstance(value, dict) else None
-    except asyncio.CancelledError:
+    except web.HTTPException:
         raise
     except Exception:
         return None
 
 
 async def build_monitor(request: web.Request) -> dict:
-    cache = request.app["monitor_cache"]
-    now = time.time()
-    if cache["j"] is not None and now - cache["ts"] < 2.5:
-        return cache["j"]
     meta = await _fetch_meta(request)
-    cards = _meta_cards(meta)
-    if request.app["enable_sysfs"]:
-        cards = await asyncio.to_thread(sysfs_cards)
-        if meta is not None:
-            by_idx = {card.get("idx"): card for card in cards}
-            for card in _meta_cards(meta):
-                idx = card.get("idx")
-                if idx in by_idx:
-                    by_idx[idx].update(card)
-                else:
-                    cards.append(card)
-    if request.app["enable_rocm_smi"]:
-        extra = await asyncio.to_thread(rocm_cards)
-        for card in cards:
-            values = extra.get(card.get("idx"), {})
-            card.update({key: value for key, value in values.items() if key != "name"})
+    cards = {}
+    if request.app[ENABLE_SYSFS_KEY]:
+        cards = {card["idx"]: card for card in await asyncio.to_thread(sysfs_cards)}
+    if request.app[ENABLE_ROCM_SMI_KEY]:
+        for idx, values in (await asyncio.to_thread(rocm_cards)).items():
+            cards.setdefault(idx, {"idx": idx, "name": f"GPU {idx}"}).update(values)
+    for position, card in enumerate(_meta_cards(meta)):
+        idx = card.get("idx", position)
+        if type(idx) is int:
+            cards.setdefault(idx, {"idx": idx, "name": f"GPU {idx}"}).update(card)
     busy = bool(meta and isinstance(meta.get("inflight"), int) and meta["inflight"] > 0)
-    busy = busy or any((card.get("mem_busy") or 0) >= 50 for card in cards)
-    result = {
+    return {
         "ok": meta is not None or bool(cards),
-        "ts": now,
-        "cards": cards,
+        "ts": time.time(),
+        "cards": list(cards.values()),
         "busy": busy,
         "meta": meta,
     }
-    cache["ts"] = now
-    cache["j"] = result
-    return result
 
 
 async def read_limited_body(request: web.Request) -> bytes:
     if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
-        raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY_BYTES)
+        raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY_BYTES, actual_size=request.content_length)
     raw = bytearray()
-    try:
-        async for chunk in request.content.iter_chunked(65536):
-            if len(raw) + len(chunk) > MAX_BODY_BYTES:
-                raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY_BYTES)
-            raw.extend(chunk)
-    except web.HTTPRequestEntityTooLarge:
-        raise
+    async for chunk in request.content.iter_chunked(65536):
+        size = len(raw) + len(chunk)
+        if size > MAX_BODY_BYTES:
+            raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY_BYTES, actual_size=size)
+        raw.extend(chunk)
     return bytes(raw)
+
+
+def _invalid_constant(value: str):
+    raise ValueError(value)
 
 
 async def read_json_request(request: web.Request) -> tuple[bytes, dict]:
     raw = await read_limited_body(request)
     try:
-        value = json.loads(raw.decode("utf-8"))
+        value = json.loads(raw.decode("utf-8"), parse_constant=_invalid_constant)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise web.HTTPBadRequest(text="request body must be a UTF-8 JSON object") from exc
     if not isinstance(value, dict):
@@ -326,7 +330,7 @@ async def _watch_disconnect(request: web.Request, upstream_response) -> None:
 async def chat_completions(request: web.Request) -> web.StreamResponse:
     raw, payload = await read_json_request(request)
     stream = payload.get("stream", False)
-    session: ClientSession = request.app["session"]
+    session: ClientSession = request.app[SESSION_KEY]
     headers = {"Content-Type": "application/json", **auth_headers(request)}
     response = None
     upstream_response = None
@@ -334,8 +338,9 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
     prepared = False
     try:
         async with session.post(
-            request.app["upstream"] + "/v1/chat/completions",
-            data=raw,
+            request.app[UPSTREAM_KEY] + "/v1/chat/completions",
+            allow_redirects=False,
+            data=io.BytesIO(raw) if len(raw) > 1024 * 1024 else raw,
             headers=headers,
         ) as upstream:
             upstream_response = upstream
@@ -353,6 +358,8 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
                 "Content-Type": content_type,
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
             })
             await response.prepare(request)
             prepared = True
@@ -365,16 +372,14 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
             return response
     except asyncio.CancelledError:
         raise
-    except (ConnectionResetError, BrokenPipeError):
-        raise
-    except asyncio.TimeoutError as exc:
+    except asyncio.TimeoutError:
         if prepared:
             raise
-        return web.json_response({"error": {"message": f"upstream timeout: {exc}"}}, status=504)
-    except Exception as exc:
+        return web.json_response({"error": {"message": "upstream timeout"}}, status=504)
+    except Exception:
         if prepared:
             raise
-        return web.json_response({"error": {"message": f"upstream shelf-server unreachable: {exc}"}}, status=502)
+        return web.json_response({"error": {"message": "upstream shelf-server unreachable"}}, status=502)
     finally:
         if watcher is not None:
             watcher.cancel()
@@ -384,24 +389,26 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
 
 
 async def proxy_get(request: web.Request, path: str) -> web.Response:
-    session: ClientSession = request.app["session"]
+    session: ClientSession = request.app[SESSION_KEY]
     try:
         async with session.get(
-            request.app["upstream"] + path,
+            request.app[UPSTREAM_KEY] + path,
+            allow_redirects=False,
             headers=auth_headers(request),
         ) as upstream:
             content_type = upstream.headers.get("Content-Type", "application/json")
             return web.Response(
+                headers={"Cache-Control": "no-store"},
                 body=await upstream.read(),
                 status=upstream.status,
                 content_type=content_type.partition(";")[0].strip(),
             )
     except asyncio.CancelledError:
         raise
-    except asyncio.TimeoutError as exc:
-        return web.json_response({"error": {"message": f"upstream timeout: {exc}"}}, status=504)
-    except Exception as exc:
-        return web.json_response({"error": {"message": f"upstream shelf-server unreachable: {exc}"}}, status=502)
+    except asyncio.TimeoutError:
+        return web.json_response({"error": {"message": "upstream timeout"}}, status=504)
+    except Exception:
+        return web.json_response({"error": {"message": "upstream shelf-server unreachable"}}, status=502)
 
 
 async def models(request: web.Request) -> web.Response:
@@ -416,9 +423,11 @@ def resolve_static_file(root: Path, name: str) -> Path:
     relative = Path(name)
     if relative.is_absolute() or ".." in relative.parts or "\x00" in name:
         raise web.HTTPNotFound(text=name)
-    root = root.resolve()
-    current = root
     try:
+        if root.is_symlink():
+            raise web.HTTPNotFound()
+        root = root.resolve(strict=True)
+        current = root
         for part in relative.parts:
             current = current / part
             if current.is_symlink():
@@ -433,39 +442,50 @@ def resolve_static_file(root: Path, name: str) -> Path:
     return target
 
 
-async def static_file(request: web.Request) -> web.StreamResponse:
-    if not request.app["webui"]:
-        raise web.HTTPGone(text="webui disabled")
-    target = resolve_static_file(WEB_DIR, request.match_info["path"])
-    return web.FileResponse(target, headers={
+def _static_response(name: str, cache_control: str) -> web.Response:
+    target = resolve_static_file(WEB_DIR, name)
+    parts = Path(name).parts
+    try:
+        directory = os.open(WEB_DIR, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise web.HTTPNotFound()
+                body = source.read()
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        raise web.HTTPNotFound() from exc
+    return web.Response(body=body, headers={
         "Content-Type": CTYPES.get(target.suffix, "application/octet-stream"),
-        "Cache-Control": "public, max-age=0",
+        "Cache-Control": cache_control,
     })
 
 
-async def static_fonts(request: web.Request) -> web.StreamResponse:
-    if not request.app["webui"]:
-        raise web.HTTPGone(text="webui disabled")
-    target = resolve_static_file(WEB_DIR / "fonts", request.match_info["path"])
-    return web.FileResponse(target, headers={
-        "Content-Type": CTYPES.get(target.suffix, "application/octet-stream"),
-        "Cache-Control": "public, max-age=86400",
-    })
+async def static_file(request: web.Request) -> web.Response:
+    return await asyncio.to_thread(_static_response, request.match_info["path"], "public, max-age=0")
 
 
-async def index(request: web.Request) -> web.StreamResponse:
-    if not request.app["webui"]:
-        raise web.HTTPGone(text="webui disabled")
-    return web.FileResponse(WEB_DIR / "index.html", headers={
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": "no-cache",
-    })
+async def static_fonts(request: web.Request) -> web.Response:
+    name = request.match_info["path"]
+    if Path(name).is_absolute():
+        raise web.HTTPNotFound()
+    return await asyncio.to_thread(_static_response, "fonts/" + name, "public, max-age=86400")
+
+
+async def index(request: web.Request) -> web.Response:
+    return await asyncio.to_thread(_static_response, "index.html", "no-cache")
 
 
 async def monitor(request: web.Request) -> web.StreamResponse:
-    if not request.app["webui"]:
+    if not request.app[WEBUI_KEY]:
         raise web.HTTPGone(text="webui disabled")
-    return web.json_response(await build_monitor(request))
+    return web.json_response(await build_monitor(request), headers={"Cache-Control": "no-store"})
 
 
 async def healthz(request: web.Request) -> web.Response:
@@ -475,15 +495,15 @@ async def healthz(request: web.Request) -> web.Response:
 async def session_ctx(app: web.Application):
     timeout = ClientTimeout(
         total=None,
-        connect=app["connect_timeout"],
-        sock_connect=app["connect_timeout"],
-        sock_read=app["read_timeout"],
+        connect=app[CONNECT_TIMEOUT_KEY],
+        sock_connect=app[CONNECT_TIMEOUT_KEY],
+        sock_read=app[READ_TIMEOUT_KEY],
     )
-    app["session"] = ClientSession(timeout=timeout)
+    app[SESSION_KEY] = ClientSession(timeout=timeout, cookie_jar=DummyCookieJar())
     try:
         yield
     finally:
-        await app["session"].close()
+        await app[SESSION_KEY].close()
 
 
 def create_app(
@@ -499,20 +519,19 @@ def create_app(
 ) -> web.Application:
     if api_key is not None and not _valid_api_key(api_key):
         raise ValueError("API key must contain only visible ASCII characters without spaces")
+    if any(not math.isfinite(value) or value <= 0 for value in (connect_timeout, read_timeout)):
+        raise ValueError("timeouts must be positive and finite")
     hosts = DEFAULT_ALLOWED_HOSTS if allowed_hosts is None else _allowed_hosts(allowed_hosts)
     app = web.Application(
         client_max_size=MAX_BODY_BYTES,
         middlewares=[make_security_middleware(api_key, hosts)],
     )
-    app["upstream"] = upstream.rstrip("/")
-    app["webui"] = webui
-    app["api_key"] = api_key
-    app["allowed_hosts"] = hosts
-    app["enable_rocm_smi"] = enable_rocm_smi
-    app["enable_sysfs"] = enable_sysfs
-    app["connect_timeout"] = connect_timeout
-    app["read_timeout"] = read_timeout
-    app["monitor_cache"] = {"ts": 0.0, "j": None}
+    app[UPSTREAM_KEY] = upstream.rstrip("/")
+    app[WEBUI_KEY] = webui
+    app[ENABLE_ROCM_SMI_KEY] = enable_rocm_smi
+    app[ENABLE_SYSFS_KEY] = enable_sysfs
+    app[CONNECT_TIMEOUT_KEY] = connect_timeout
+    app[READ_TIMEOUT_KEY] = read_timeout
     app.cleanup_ctx.append(session_ctx)
     app.router.add_get("/", index)
     app.router.add_get(r"/web/{path:.+}", static_file)
@@ -526,7 +545,7 @@ def create_app(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--port", type=int, default=8132)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--upstream", default=UPSTREAM, help="shelf-server base URL")
