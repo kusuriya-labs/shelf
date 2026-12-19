@@ -3094,6 +3094,9 @@ Status TpTeam::all_reduce_argmax(
     std::int32_t local_id,
     std::int32_t& out_global_id) {
     if (tp_size_ <= 1u) {
+        if (local_id < 0 || !std::isfinite(local_val)) {
+            return Status::invalid_argument("mistral5: invalid local argmax", __FILE__, __LINE__);
+        }
         out_global_id = local_id;
         return Status::make_ok();
     }
@@ -3102,9 +3105,11 @@ Status TpTeam::all_reduce_argmax(
     if (!barrier_.arrive_and_wait()) {
         return Status::invalid_state("mistral5: argmax barrier aborted", __FILE__, __LINE__);
     }
+    bool valid = argmax_ids_[0] >= 0 && std::isfinite(argmax_vals_[0]);
     float best_v = argmax_vals_[0];
     std::int32_t best_id = argmax_ids_[0];
     for (std::uint32_t r = 1u; r < tp_size_; ++r) {
+        valid = valid && argmax_ids_[r] >= 0 && std::isfinite(argmax_vals_[r]);
         if (argmax_vals_[r] > best_v ||
             (argmax_vals_[r] == best_v && argmax_ids_[r] < best_id)) {
             best_v = argmax_vals_[r];
@@ -3114,6 +3119,7 @@ Status TpTeam::all_reduce_argmax(
     if (!barrier_.arrive_and_wait()) {
         return Status::invalid_state("mistral5: argmax barrier aborted", __FILE__, __LINE__);
     }
+    if (!valid) return Status::invalid_argument("mistral5: invalid rank argmax", __FILE__, __LINE__);
     out_global_id = best_id;
     return Status::make_ok();
 }

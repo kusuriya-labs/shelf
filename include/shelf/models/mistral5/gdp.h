@@ -112,7 +112,8 @@ hipError_t launch_gdp_conv1d_silu_batched(
     std::uint32_t channels,
     std::uint32_t kernel_size,
     hipStream_t stream,
-    bf16_t* conv_snapshots = nullptr);
+    bf16_t* conv_snapshots = nullptr,
+    bool record_snapshots = false);
 
 hipError_t launch_gdp_decode_fused_gates_batched(
     const bf16_t* q,
@@ -134,7 +135,8 @@ hipError_t launch_gdp_decode_fused_gates_batched(
     bool has_lower_bound,
     float lower_bound,
     hipStream_t stream,
-    float* ssm_snapshots = nullptr);
+    float* ssm_snapshots = nullptr,
+    bool record_snapshots = false);
 
 hipError_t launch_gdp_recurrence_batched(
     const bf16_t* q,
@@ -152,7 +154,8 @@ hipError_t launch_gdp_recurrence_batched(
     std::uint32_t v_head_dim,
     std::uint32_t num_householder,
     hipStream_t stream,
-    float* ssm_snapshots = nullptr);
+    float* ssm_snapshots = nullptr,
+    bool record_snapshots = false);
 
 hipError_t launch_gdp_commit_snapshots_batched(
     float* const* ssm_snapshots_layers,
@@ -246,6 +249,7 @@ hipError_t launch_gdp_decode_mk_batched(
     bf16_t* q_conv_snapshots = nullptr,
     bf16_t* k_conv_snapshots = nullptr,
     bf16_t* v_conv_snapshots = nullptr,
-    float* ssm_snapshots = nullptr);
+    float* ssm_snapshots = nullptr,
+    bool record_snapshots = false);
 
 }

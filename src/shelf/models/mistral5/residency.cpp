@@ -539,9 +539,10 @@ std::uint32_t compute_dsa_score_rows(std::uint32_t max_batch_rows, std::uint32_t
     return std::min(max_batch_rows, std::max(1u, aligned_cap));
 }
 
-std::uint32_t compute_logits_max_rows(std::uint32_t max_batch_rows, std::uint32_t local_vocab_size) noexcept {
+std::uint32_t compute_logits_max_rows(std::uint32_t max_batch_rows, std::uint32_t local_vocab_size,
+                                      std::uint32_t mtp_slots) noexcept {
     if (local_vocab_size < 32768u) return max_batch_rows;
-    return std::min(max_batch_rows, kMaxLogitsChunkRows);
+    return std::min(max_batch_rows, std::max(kMaxLogitsChunkRows, 3u * mtp_slots));
 }
 
 std::size_t compute_gdp_wy_workspace_floats(
@@ -568,6 +569,7 @@ Status allocate_workspace(
     std::uint32_t max_batch_rows,
     bool mxfp8_enabled,
     bool mtp_active,
+    std::uint32_t max_slots,
     RankWorkspace& ws) {
     ws.max_batch_rows = max_batch_rows;
     const std::size_t M = max_batch_rows;
@@ -576,7 +578,7 @@ Status allocate_workspace(
     const std::uint32_t score_stride = dcp.enabled ? dcp.local_max_seq_len : dcp.global_max_seq_len;
     ws.dsa_score_stride = score_stride;
     ws.dsa_score_rows = compute_dsa_score_rows(max_batch_rows, score_stride);
-    ws.logits_max_rows = compute_logits_max_rows(max_batch_rows, tp.local_vocab_size);
+    ws.logits_max_rows = compute_logits_max_rows(max_batch_rows, tp.local_vocab_size, mtp_active ? max_slots : 0u);
 
     auto alloc_f = [&](std::size_t n, float*& out) -> Status {
         auto r = alloc_typed<float>(arena, n);
@@ -1148,7 +1150,8 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     }
     const std::uint32_t score_stride = out.local_max_seq_len;
     const std::uint32_t dsa_score_rows = compute_dsa_score_rows(max_batch_rows, score_stride);
-    const std::uint32_t logits_rows = compute_logits_max_rows(max_batch_rows, tp.local_vocab_size);
+    const std::uint32_t logits_rows = compute_logits_max_rows(
+        max_batch_rows, tp.local_vocab_size, include_mtp_kv && config.mtp.enabled ? conc : 0u);
     const std::size_t moe_groups = config.moe.enabled
         ? static_cast<std::size_t>(moe_max_group_capacity(
               max_batch_rows, std::max(1u, config.moe.num_experts_per_tok),
@@ -1689,7 +1692,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
             static_cast<std::size_t>(rr.state.max_slots) * rr.state.max_local_pages_per_slot, -1);
         st = allocate_workspace(
             ckpt.config, tp, dcp, *rr.arena, options.max_batch_rows,
-            res->mxfp8_enabled || (ckpt.stats.mxfp8_matrices_loaded > 0u), mtp_active, rr.ws);
+            res->mxfp8_enabled || (ckpt.stats.mxfp8_matrices_loaded > 0u), mtp_active, max_slots, rr.ws);
         if (!st.ok()) { (void)res->shutdown(); return st; }
         if (rr.ws.exl3_decode_ctl != nullptr && rr.ws.exl3_decode_ctl_words > 0u) {
             const hipError_t ctl_err = hipMemsetAsync(

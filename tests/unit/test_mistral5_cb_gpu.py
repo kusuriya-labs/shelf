@@ -448,8 +448,8 @@ def test_mistral5_radix_prefix(tmp_path: Path) -> None:
             try:
                 cli.send({"op": "ping"})
                 assert cli.read_event()["capabilities"]["prefix_cache"] == bool(on)
-                for depth in (0, 2):
-                    cli.send({"op": "reconfigure", "id": "mode", "mtp_drafts": depth})
+                for depth in (0, 1, 2, 3):
+                    cli.send({"op": "reconfigure", "id": "mode", "mtp_drafts": depth, "dyn_k": False})
                     assert cli.read_event()["event"] == "reconfigured"
                     assert cli.stats()["kv"]["used_pages"] == 0
                     if on:
@@ -469,6 +469,9 @@ def test_mistral5_radix_prefix(tmp_path: Path) -> None:
                         kld = (ref.exp() * (ref - last)).sum().item()
                         assert abs(kld) < 1e-5, (kv, depth, kld)
                         assert tokens == cold, (kv, depth, tokens, cold)
+                        assert tokens == refs[0][1], (kv, depth, tokens, refs[0][1])
+                        if depth:
+                            assert all(event["mtp_stats"]["draft_tokens"] > 0 for event in done.values())
                         stats = cli.stats()
                         assert stats["prefix_cache_hits"] == 4 and stats["prefix_cache_evictions"] > 0
                         assert stats["prefix_cache_entries"] == 3 and stats["kv"]["banker_safe"]

@@ -1505,6 +1505,21 @@ __global__ void __launch_bounds__(256) mistral5_gdp_commit_snapshot_bf16_kernel(
     }
 }
 
+constexpr std::uint32_t kGdpRingSize = kGdpSnapshotSlots + 1u;
+
+template <typename T>
+__device__ __forceinline__ T* gdp_ring_slot_ptr(
+    T* states_base,
+    T* snaps_base,
+    std::uint32_t slot,
+    std::size_t slot_stride,
+    std::uint32_t ring_idx) {
+    if (ring_idx == 0u || snaps_base == nullptr) {
+        return states_base + static_cast<std::size_t>(slot) * slot_stride;
+    }
+    return snaps_base + (static_cast<std::size_t>(slot) * kGdpSnapshotSlots + (ring_idx - 1u)) * slot_stride;
+}
+
 __global__ void __launch_bounds__(256) mistral5_gdp_conv1d_silu_k4_batched_kernel(
     const bf16_t* __restrict__ input,
     const bf16_t* __restrict__ weight,
@@ -1513,13 +1528,16 @@ __global__ void __launch_bounds__(256) mistral5_gdp_conv1d_silu_k4_batched_kerne
     bf16_t* __restrict__ output,
     const Mistral5BatchDescriptor* __restrict__ batch_desc,
     std::size_t conv_slot_stride,
-    std::uint32_t channels) {
+    std::uint32_t channels,
+    std::uint32_t record_snapshots) {
     const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const std::uint32_t lane_idx = blockIdx.y;
     const std::uint32_t slot = batch_desc->lane_slot[lane_idx];
     const std::uint32_t r_start = batch_desc->lane_row_start[lane_idx];
     const std::uint32_t r_count = batch_desc->lane_row_count[lane_idx];
+    const std::uint32_t ring_in = batch_desc->lane_gdp_ring_idx[lane_idx] % kGdpRingSize;
+    const bool use_ring_snap = (record_snapshots != 0u && conv_snapshots != nullptr);
 
     const bf16_t* w = weight + static_cast<std::size_t>(c) * 4u;
     const float w0 = bf16_to_f32_gdp(w[0]);
@@ -1527,13 +1545,11 @@ __global__ void __launch_bounds__(256) mistral5_gdp_conv1d_silu_k4_batched_kerne
     const float w2 = bf16_to_f32_gdp(w[2]);
     const float w3 = bf16_to_f32_gdp(w[3]);
 
-    bf16_t* st = conv_state + static_cast<std::size_t>(slot) * conv_slot_stride + static_cast<std::size_t>(c) * 3u;
+    bf16_t* st = gdp_ring_slot_ptr(conv_state, conv_snapshots, slot, conv_slot_stride, ring_in) +
+                 static_cast<std::size_t>(c) * 3u;
     float h0 = bf16_to_f32_gdp(st[0]);
     float h1 = bf16_to_f32_gdp(st[1]);
     float h2 = bf16_to_f32_gdp(st[2]);
-    bf16_t* snap_slot_base = conv_snapshots != nullptr
-        ? (conv_snapshots + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * conv_slot_stride)
-        : nullptr;
 
     for (std::uint32_t t = 0u; t < r_count; ++t) {
         const std::uint32_t row = r_start + t;
@@ -1543,8 +1559,9 @@ __global__ void __launch_bounds__(256) mistral5_gdp_conv1d_silu_k4_batched_kerne
         h0 = h1;
         h1 = h2;
         h2 = x;
-        if (snap_slot_base != nullptr && t < kGdpSnapshotSlots) {
-            bf16_t* dst = snap_slot_base + static_cast<std::size_t>(t) * conv_slot_stride +
+        if (use_ring_snap && t < kGdpSnapshotSlots) {
+            const std::uint32_t ring_out = (ring_in + 1u + t) % kGdpRingSize;
+            bf16_t* dst = gdp_ring_slot_ptr(conv_state, conv_snapshots, slot, conv_slot_stride, ring_out) +
                           static_cast<std::size_t>(c) * 3u;
             dst[0] = f32_to_bf16_gdp(h0);
             dst[1] = f32_to_bf16_gdp(h1);
@@ -1552,9 +1569,11 @@ __global__ void __launch_bounds__(256) mistral5_gdp_conv1d_silu_k4_batched_kerne
         }
     }
 
-    st[0] = f32_to_bf16_gdp(h0);
-    st[1] = f32_to_bf16_gdp(h1);
-    st[2] = f32_to_bf16_gdp(h2);
+    if (!use_ring_snap) {
+        st[0] = f32_to_bf16_gdp(h0);
+        st[1] = f32_to_bf16_gdp(h1);
+        st[2] = f32_to_bf16_gdp(h2);
+    }
 }
 
 __global__ void __launch_bounds__(256) mistral5_gdp_conv1d_silu_generic_batched_kernel(
@@ -1566,43 +1585,44 @@ __global__ void __launch_bounds__(256) mistral5_gdp_conv1d_silu_generic_batched_
     const Mistral5BatchDescriptor* __restrict__ batch_desc,
     std::size_t conv_slot_stride,
     std::uint32_t channels,
-    std::uint32_t kernel_size) {
+    std::uint32_t kernel_size,
+    std::uint32_t record_snapshots) {
     const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const std::uint32_t lane_idx = blockIdx.y;
     const std::uint32_t slot = batch_desc->lane_slot[lane_idx];
     const std::uint32_t r_start = batch_desc->lane_row_start[lane_idx];
     const std::uint32_t r_count = batch_desc->lane_row_count[lane_idx];
+    const std::uint32_t ring_in = batch_desc->lane_gdp_ring_idx[lane_idx] % kGdpRingSize;
+    const bool use_ring_snap = (record_snapshots != 0u && conv_snapshots != nullptr);
 
     const std::uint32_t hist = kernel_size > 1u ? (kernel_size - 1u) : 0u;
     const std::uint32_t hist_stride = hist > 0u ? hist : 1u;
     const bf16_t* w = weight + static_cast<std::size_t>(c) * kernel_size;
-    bf16_t* st = conv_state + static_cast<std::size_t>(slot) * conv_slot_stride + static_cast<std::size_t>(c) * hist_stride;
-    bf16_t* snap_slot_base = conv_snapshots != nullptr
-        ? (conv_snapshots + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * conv_slot_stride)
-        : nullptr;
+    bf16_t* cur_st = gdp_ring_slot_ptr(conv_state, conv_snapshots, slot, conv_slot_stride, ring_in) +
+                     static_cast<std::size_t>(c) * hist_stride;
 
     for (std::uint32_t t = 0u; t < r_count; ++t) {
         const std::uint32_t row = r_start + t;
         const float x = bf16_to_f32_gdp(input[static_cast<std::size_t>(row) * channels + c]);
         float y = bf16_to_f32_gdp(w[kernel_size - 1u]) * x;
         for (std::uint32_t j = 0u; j < hist; ++j) {
-            y += bf16_to_f32_gdp(w[j]) * bf16_to_f32_gdp(st[j]);
+            y += bf16_to_f32_gdp(w[j]) * bf16_to_f32_gdp(cur_st[j]);
         }
         output[static_cast<std::size_t>(row) * channels + c] = f32_to_bf16_gdp(silu_gdp(y));
+        bf16_t* dst = cur_st;
+        if (use_ring_snap && t < kGdpSnapshotSlots) {
+            const std::uint32_t ring_out = (ring_in + 1u + t) % kGdpRingSize;
+            dst = gdp_ring_slot_ptr(conv_state, conv_snapshots, slot, conv_slot_stride, ring_out) +
+                  static_cast<std::size_t>(c) * hist_stride;
+        }
         if (hist > 0u) {
             for (std::uint32_t j = 0u; j + 1u < hist; ++j) {
-                st[j] = st[j + 1u];
+                dst[j] = cur_st[j + 1u];
             }
-            st[hist - 1u] = f32_to_bf16_gdp(x);
+            dst[hist - 1u] = f32_to_bf16_gdp(x);
         }
-        if (snap_slot_base != nullptr && t < kGdpSnapshotSlots) {
-            bf16_t* dst = snap_slot_base + static_cast<std::size_t>(t) * conv_slot_stride +
-                          static_cast<std::size_t>(c) * hist_stride;
-            for (std::uint32_t j = 0u; j < hist_stride; ++j) {
-                dst[j] = st[j];
-            }
-        }
+        cur_st = dst;
     }
 }
 
@@ -1624,7 +1644,8 @@ __global__ void __launch_bounds__(128) mistral5_gdp_decode_wave32_nh3_k128_batch
     const Mistral5BatchDescriptor* __restrict__ batch_desc,
     std::size_t ssm_slot_stride,
     std::uint32_t num_heads,
-    std::uint32_t v_head_dim) {
+    std::uint32_t v_head_dim,
+    std::uint32_t record_snapshots) {
     __shared__ float s_k[3][128];
     __shared__ float s_q[128];
     __shared__ float s_v[3][8];
@@ -1637,6 +1658,8 @@ __global__ void __launch_bounds__(128) mistral5_gdp_decode_wave32_nh3_k128_batch
     const std::uint32_t slot = batch_desc->lane_slot[lane_idx];
     const std::uint32_t r_start = batch_desc->lane_row_start[lane_idx];
     const std::uint32_t r_count = batch_desc->lane_row_count[lane_idx];
+    const std::uint32_t ring_in = batch_desc->lane_gdp_ring_idx[lane_idx] % kGdpRingSize;
+    const bool use_ring_snap = (record_snapshots != 0u && ssm_snapshots != nullptr);
 
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t wave = tid >> 5u;
@@ -1646,12 +1669,9 @@ __global__ void __launch_bounds__(128) mistral5_gdp_decode_wave32_nh3_k128_batch
 
     const std::size_t row0_off = (static_cast<std::size_t>(h) * v_head_dim + vi0) * 128u;
     const std::size_t row1_off = (static_cast<std::size_t>(h) * v_head_dim + vi1) * 128u;
-    float* slot_ssm = ssm_state + static_cast<std::size_t>(slot) * ssm_slot_stride;
+    float* slot_ssm = gdp_ring_slot_ptr(ssm_state, ssm_snapshots, slot, ssm_slot_stride, ring_in);
     float* s_row0 = slot_ssm + row0_off;
     float* s_row1 = slot_ssm + row1_off;
-    float* snap_slot_base = ssm_snapshots != nullptr
-        ? (ssm_snapshots + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * ssm_slot_stride)
-        : nullptr;
 
     float4 sA = *reinterpret_cast<const float4*>(s_row0 + lane * 4u);
     float4 sB = *reinterpret_cast<const float4*>(s_row1 + lane * 4u);
@@ -1743,16 +1763,19 @@ __global__ void __launch_bounds__(128) mistral5_gdp_decode_wave32_nh3_k128_batch
             output[th * v_head_dim + vi0] = f32_to_bf16_gdp(outA);
             output[th * v_head_dim + vi1] = f32_to_bf16_gdp(outB);
         }
-        if (snap_slot_base != nullptr && t < kGdpSnapshotSlots) {
-            float* snap_base = snap_slot_base + static_cast<std::size_t>(t) * ssm_slot_stride;
+        if (use_ring_snap && t < kGdpSnapshotSlots) {
+            const std::uint32_t ring_out = (ring_in + 1u + t) % kGdpRingSize;
+            float* snap_base = gdp_ring_slot_ptr(ssm_state, ssm_snapshots, slot, ssm_slot_stride, ring_out);
             *reinterpret_cast<float4*>(snap_base + row0_off + lane * 4u) = sA;
             *reinterpret_cast<float4*>(snap_base + row1_off + lane * 4u) = sB;
         }
         __syncthreads();
     }
 
-    *reinterpret_cast<float4*>(s_row0 + lane * 4u) = sA;
-    *reinterpret_cast<float4*>(s_row1 + lane * 4u) = sB;
+    if (!use_ring_snap) {
+        *reinterpret_cast<float4*>(s_row0 + lane * 4u) = sA;
+        *reinterpret_cast<float4*>(s_row1 + lane * 4u) = sB;
+    }
 }
 
 __global__ void __launch_bounds__(32) mistral5_gdp_recurrence_generic_batched_kernel(
@@ -1769,25 +1792,33 @@ __global__ void __launch_bounds__(32) mistral5_gdp_recurrence_generic_batched_ke
     std::uint32_t num_heads,
     std::uint32_t qk_head_dim,
     std::uint32_t v_head_dim,
-    std::uint32_t num_householder) {
+    std::uint32_t num_householder,
+    std::uint32_t record_snapshots) {
     const std::uint32_t h = blockIdx.y;
     const std::uint32_t vi = blockIdx.x;
     const std::uint32_t lane_idx = blockIdx.z;
     const std::uint32_t slot = batch_desc->lane_slot[lane_idx];
     const std::uint32_t r_start = batch_desc->lane_row_start[lane_idx];
     const std::uint32_t r_count = batch_desc->lane_row_count[lane_idx];
+    const std::uint32_t ring_in = batch_desc->lane_gdp_ring_idx[lane_idx] % kGdpRingSize;
+    const bool use_ring_snap = (record_snapshots != 0u && ssm_snapshots != nullptr);
     const std::uint32_t lane = threadIdx.x;
 
     const std::size_t row_off = (static_cast<std::size_t>(h) * v_head_dim + vi) * qk_head_dim;
-    float* s_row = ssm_state + static_cast<std::size_t>(slot) * ssm_slot_stride + row_off;
-    float* snap_slot_base = ssm_snapshots != nullptr
-        ? (ssm_snapshots + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * ssm_slot_stride)
-        : nullptr;
+    float* cur_row = gdp_ring_slot_ptr(ssm_state, ssm_snapshots, slot, ssm_slot_stride, ring_in) + row_off;
     const float q_scale = rsqrtf(static_cast<float>(qk_head_dim));
     const float l2_eps = 1e-6f;
 
     for (std::uint32_t t = 0u; t < r_count; ++t) {
         const std::uint32_t row = r_start + t;
+        float* s_row = cur_row;
+        if (use_ring_snap && t < kGdpSnapshotSlots) {
+            const std::uint32_t ring_out = (ring_in + 1u + t) % kGdpRingSize;
+            s_row = gdp_ring_slot_ptr(ssm_state, ssm_snapshots, slot, ssm_slot_stride, ring_out) + row_off;
+            for (std::uint32_t ki = lane; ki < qk_head_dim; ki += 32u) {
+                s_row[ki] = cur_row[ki];
+            }
+        }
         const float decay = expf(log_decay[static_cast<std::size_t>(row) * num_heads + h]);
         for (std::uint32_t ki = lane; ki < qk_head_dim; ki += 32u) {
             s_row[ki] *= decay;
@@ -1835,12 +1866,7 @@ __global__ void __launch_bounds__(32) mistral5_gdp_recurrence_generic_batched_ke
             output[(static_cast<std::size_t>(row) * num_heads + h) * v_head_dim + vi] =
                 f32_to_bf16_gdp(out_v);
         }
-        if (snap_slot_base != nullptr && t < kGdpSnapshotSlots) {
-            float* snap_row = snap_slot_base + static_cast<std::size_t>(t) * ssm_slot_stride + row_off;
-            for (std::uint32_t ki = lane; ki < qk_head_dim; ki += 32u) {
-                snap_row[ki] = s_row[ki];
-            }
-        }
+        cur_row = s_row;
     }
 }
 
@@ -1966,7 +1992,8 @@ __global__ void __launch_bounds__(1024) mistral5_gdp_decode_mk_nh3_k128_v64_kern
     std::uint32_t num_heads,
     std::uint32_t has_lower_bound,
     float lower_bound,
-    float norm_eps) {
+    float norm_eps,
+    std::uint32_t record_snapshots) {
     __shared__ float s_q[128];
     __shared__ float s_k[3][128];
     __shared__ float s_v[3][64];
@@ -1982,40 +2009,29 @@ __global__ void __launch_bounds__(1024) mistral5_gdp_decode_mk_nh3_k128_v64_kern
 
     std::uint32_t r_start = 0u;
     std::uint32_t r_count = rows;
+    std::uint32_t slot = 0u;
+    std::uint32_t ring_in = 0u;
     bf16_t* q_st_base = q_conv_state;
     bf16_t* k_st_base = k_conv_state;
     bf16_t* v_st_base = v_conv_state;
     float* s_st_base = ssm_state;
-    bf16_t* q_sn_base = q_conv_snap;
-    bf16_t* k_sn_base = k_conv_snap;
-    bf16_t* v_sn_base = v_conv_snap;
     float* s_sn_base = ssm_snap;
     std::size_t snap_q_stride = static_cast<std::size_t>(num_heads) * 128u * 3u;
     std::size_t snap_k_stride = static_cast<std::size_t>(num_heads) * 384u * 3u;
     std::size_t snap_v_stride = static_cast<std::size_t>(num_heads) * 192u * 3u;
     std::size_t snap_s_stride = static_cast<std::size_t>(num_heads) * 64u * 128u;
+    const bool use_batched_ring = kBatched && (record_snapshots != 0u) && (ssm_snap != nullptr);
     if constexpr (kBatched) {
         const std::uint32_t lane_idx = blockIdx.y;
-        const std::uint32_t slot = batch_desc->lane_slot[lane_idx];
+        slot = batch_desc->lane_slot[lane_idx];
         r_start = batch_desc->lane_row_start[lane_idx];
         r_count = batch_desc->lane_row_count[lane_idx];
         if (r_count == 0u) return;
-        q_st_base = q_conv_state + static_cast<std::size_t>(slot) * q_conv_slot_stride;
-        k_st_base = k_conv_state + static_cast<std::size_t>(slot) * k_conv_slot_stride;
-        v_st_base = v_conv_state + static_cast<std::size_t>(slot) * v_conv_slot_stride;
-        s_st_base = ssm_state + static_cast<std::size_t>(slot) * ssm_slot_stride;
-        if (q_conv_snap != nullptr) {
-            q_sn_base = q_conv_snap + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * q_conv_slot_stride;
-        }
-        if (k_conv_snap != nullptr) {
-            k_sn_base = k_conv_snap + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * k_conv_slot_stride;
-        }
-        if (v_conv_snap != nullptr) {
-            v_sn_base = v_conv_snap + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * v_conv_slot_stride;
-        }
-        if (ssm_snap != nullptr) {
-            s_sn_base = ssm_snap + static_cast<std::size_t>(slot) * kGdpSnapshotSlots * ssm_slot_stride;
-        }
+        ring_in = batch_desc->lane_gdp_ring_idx[lane_idx] % kGdpRingSize;
+        q_st_base = gdp_ring_slot_ptr(q_conv_state, q_conv_snap, slot, q_conv_slot_stride, ring_in);
+        k_st_base = gdp_ring_slot_ptr(k_conv_state, k_conv_snap, slot, k_conv_slot_stride, ring_in);
+        v_st_base = gdp_ring_slot_ptr(v_conv_state, v_conv_snap, slot, v_conv_slot_stride, ring_in);
+        s_st_base = gdp_ring_slot_ptr(ssm_state, ssm_snap, slot, ssm_slot_stride, ring_in);
         snap_q_stride = q_conv_slot_stride;
         snap_k_stride = k_conv_slot_stride;
         snap_v_stride = v_conv_slot_stride;
@@ -2032,73 +2048,101 @@ __global__ void __launch_bounds__(1024) mistral5_gdp_decode_mk_nh3_k128_v64_kern
             s_st_base + head_s_base + static_cast<std::size_t>(vi) * 128u + d0);
     }
 
+    const bf16_t* conv_in_ptr = nullptr;
+    const bf16_t* conv_w_ptr = nullptr;
+    bf16_t* conv_st_base = nullptr;
+    bf16_t* conv_all_states = nullptr;
+    bf16_t* conv_all_snaps = nullptr;
+    std::size_t conv_sn_stride = 0u;
+    std::uint32_t conv_total_ch = 0u;
+    std::uint32_t conv_ch = 0u;
+    float* conv_s_dst = nullptr;
+    float conv_h0 = 0.0f;
+    float conv_h1 = 0.0f;
+    float conv_h2 = 0.0f;
+    float conv_w0 = 0.0f;
+    float conv_w1 = 0.0f;
+    float conv_w2 = 0.0f;
+    float conv_w3 = 0.0f;
+    if (tid < 704u) {
+        if (tid < 128u) {
+            conv_in_ptr = q_in;
+            conv_w_ptr = q_conv_w;
+            conv_st_base = q_st_base;
+            conv_all_states = q_conv_state;
+            conv_all_snaps = q_conv_snap;
+            conv_sn_stride = snap_q_stride;
+            conv_total_ch = num_heads * 128u;
+            conv_ch = h * 128u + tid;
+            conv_s_dst = &s_q[tid];
+        } else if (tid < 512u) {
+            const std::uint32_t idx = tid - 128u;
+            conv_in_ptr = k_in;
+            conv_w_ptr = k_conv_w;
+            conv_st_base = k_st_base;
+            conv_all_states = k_conv_state;
+            conv_all_snaps = k_conv_snap;
+            conv_sn_stride = snap_k_stride;
+            conv_total_ch = num_heads * 384u;
+            conv_ch = h * 384u + idx;
+            conv_s_dst = &s_k[idx >> 7u][idx & 127u];
+        } else {
+            const std::uint32_t idx = tid - 512u;
+            conv_in_ptr = v_in;
+            conv_w_ptr = v_conv_w;
+            conv_st_base = v_st_base;
+            conv_all_states = v_conv_state;
+            conv_all_snaps = v_conv_snap;
+            conv_sn_stride = snap_v_stride;
+            conv_total_ch = num_heads * 192u;
+            conv_ch = h * 192u + idx;
+            conv_s_dst = &s_v[idx >> 6u][idx & 63u];
+        }
+        const bf16_t* w = conv_w_ptr + static_cast<std::size_t>(conv_ch) * 4u;
+        conv_w0 = bf16_to_f32_gdp(w[0]);
+        conv_w1 = bf16_to_f32_gdp(w[1]);
+        conv_w2 = bf16_to_f32_gdp(w[2]);
+        conv_w3 = bf16_to_f32_gdp(w[3]);
+        const bf16_t* st = conv_st_base + static_cast<std::size_t>(conv_ch) * 3u;
+        conv_h0 = bf16_to_f32_gdp(st[0]);
+        conv_h1 = bf16_to_f32_gdp(st[1]);
+        conv_h2 = bf16_to_f32_gdp(st[2]);
+    }
+
     constexpr float kQScale = 0.08838834764831845f;
     constexpr float kL2Eps = 1e-6f;
 
     for (std::uint32_t lt = 0u; lt < r_count; ++lt) {
         const std::uint32_t t = r_start + lt;
         if (tid < 704u) {
-            const bf16_t* in_ptr = nullptr;
-            const bf16_t* w_ptr = nullptr;
-            bf16_t* st_ptr = nullptr;
-            bf16_t* sn_ptr = nullptr;
-            std::size_t sn_stride = 0u;
-            std::uint32_t total_ch = 0u;
-            std::uint32_t ch = 0u;
-            float* s_dst = nullptr;
-            if (tid < 128u) {
-                in_ptr = q_in;
-                w_ptr = q_conv_w;
-                st_ptr = q_st_base;
-                sn_ptr = q_sn_base;
-                sn_stride = snap_q_stride;
-                total_ch = num_heads * 128u;
-                ch = h * 128u + tid;
-                s_dst = &s_q[tid];
-            } else if (tid < 512u) {
-                const std::uint32_t idx = tid - 128u;
-                in_ptr = k_in;
-                w_ptr = k_conv_w;
-                st_ptr = k_st_base;
-                sn_ptr = k_sn_base;
-                sn_stride = snap_k_stride;
-                total_ch = num_heads * 384u;
-                ch = h * 384u + idx;
-                s_dst = &s_k[idx >> 7u][idx & 127u];
-            } else {
-                const std::uint32_t idx = tid - 512u;
-                in_ptr = v_in;
-                w_ptr = v_conv_w;
-                st_ptr = v_st_base;
-                sn_ptr = v_sn_base;
-                sn_stride = snap_v_stride;
-                total_ch = num_heads * 192u;
-                ch = h * 192u + idx;
-                s_dst = &s_v[idx >> 6u][idx & 63u];
-            }
-            const bf16_t* w = w_ptr + static_cast<std::size_t>(ch) * 4u;
-            bf16_t* st = st_ptr + static_cast<std::size_t>(ch) * 3u;
-            const float h0 = bf16_to_f32_gdp(st[0]);
-            const float h1 = bf16_to_f32_gdp(st[1]);
-            const float h2 = bf16_to_f32_gdp(st[2]);
-            const float x = bf16_to_f32_gdp(in_ptr[static_cast<std::size_t>(t) * total_ch + ch]);
-            const float y = bf16_to_f32_gdp(w[0]) * h0 + bf16_to_f32_gdp(w[1]) * h1 +
-                            bf16_to_f32_gdp(w[2]) * h2 + bf16_to_f32_gdp(w[3]) * x;
-            const bf16_t nh0 = f32_to_bf16_gdp(h1);
-            const bf16_t nh1 = f32_to_bf16_gdp(h2);
+            const float x = bf16_to_f32_gdp(conv_in_ptr[static_cast<std::size_t>(t) * conv_total_ch + conv_ch]);
+            const float y = conv_w0 * conv_h0 + conv_w1 * conv_h1 + conv_w2 * conv_h2 + conv_w3 * x;
+            const bf16_t nh0 = f32_to_bf16_gdp(conv_h1);
+            const bf16_t nh1 = f32_to_bf16_gdp(conv_h2);
             const bf16_t nh2 = f32_to_bf16_gdp(x);
-            st[0] = nh0;
-            st[1] = nh1;
-            st[2] = nh2;
-            if (sn_ptr != nullptr && lt < kGdpSnapshotSlots) {
-                bf16_t* dst = sn_ptr +
-                              static_cast<std::size_t>(lt) * sn_stride +
-                              static_cast<std::size_t>(ch) * 3u;
-                dst[0] = nh0;
-                dst[1] = nh1;
-                dst[2] = nh2;
+            conv_h0 = bf16_to_f32_gdp(nh0);
+            conv_h1 = bf16_to_f32_gdp(nh1);
+            conv_h2 = bf16_to_f32_gdp(nh2);
+            if constexpr (kBatched) {
+                if (use_batched_ring && conv_all_snaps != nullptr && lt < kGdpSnapshotSlots) {
+                    const std::uint32_t ring_out = (ring_in + 1u + lt) % kGdpRingSize;
+                    bf16_t* dst = gdp_ring_slot_ptr(conv_all_states, conv_all_snaps, slot, conv_sn_stride, ring_out) +
+                                  static_cast<std::size_t>(conv_ch) * 3u;
+                    dst[0] = nh0;
+                    dst[1] = nh1;
+                    dst[2] = nh2;
+                }
+            } else {
+                if (conv_all_snaps != nullptr && lt < kGdpSnapshotSlots && (lt + 1u < r_count)) {
+                    bf16_t* dst = conv_all_snaps +
+                                  static_cast<std::size_t>(lt) * conv_sn_stride +
+                                  static_cast<std::size_t>(conv_ch) * 3u;
+                    dst[0] = nh0;
+                    dst[1] = nh1;
+                    dst[2] = nh2;
+                }
             }
-            *s_dst = bf16_to_f32_gdp(f32_to_bf16_gdp(silu_gdp(y)));
+            *conv_s_dst = bf16_to_f32_gdp(f32_to_bf16_gdp(silu_gdp(y)));
         }
         if (tid == 704u) {
             const std::size_t th = static_cast<std::size_t>(t) * num_heads + h;
@@ -2165,12 +2209,24 @@ __global__ void __launch_bounds__(1024) mistral5_gdp_decode_mk_nh3_k128_v64_kern
                 s_rec[wave * 2u + r] = bf16_to_f32_gdp(f32_to_bf16_gdp(out_v));
             }
         }
-        if (s_sn_base != nullptr && lt < kGdpSnapshotSlots) {
-            float* sn_base = s_sn_base + static_cast<std::size_t>(lt) * snap_s_stride + head_s_base;
-            #pragma unroll
-            for (std::uint32_t r = 0u; r < 2u; ++r) {
-                const std::uint32_t vi = wave * 2u + r;
-                *reinterpret_cast<float4*>(sn_base + static_cast<std::size_t>(vi) * 128u + d0) = s_reg[r];
+        if constexpr (kBatched) {
+            if (use_batched_ring && lt < kGdpSnapshotSlots) {
+                const std::uint32_t ring_out = (ring_in + 1u + lt) % kGdpRingSize;
+                float* sn_base = gdp_ring_slot_ptr(ssm_state, ssm_snap, slot, snap_s_stride, ring_out) + head_s_base;
+                #pragma unroll
+                for (std::uint32_t r = 0u; r < 2u; ++r) {
+                    const std::uint32_t vi = wave * 2u + r;
+                    *reinterpret_cast<float4*>(sn_base + static_cast<std::size_t>(vi) * 128u + d0) = s_reg[r];
+                }
+            }
+        } else {
+            if (s_sn_base != nullptr && lt < kGdpSnapshotSlots && (lt + 1u < r_count)) {
+                float* sn_base = s_sn_base + static_cast<std::size_t>(lt) * snap_s_stride + head_s_base;
+                #pragma unroll
+                for (std::uint32_t r = 0u; r < 2u; ++r) {
+                    const std::uint32_t vi = wave * 2u + r;
+                    *reinterpret_cast<float4*>(sn_base + static_cast<std::size_t>(vi) * 128u + d0) = s_reg[r];
+                }
             }
         }
         __syncthreads();
@@ -2189,11 +2245,19 @@ __global__ void __launch_bounds__(1024) mistral5_gdp_decode_mk_nh3_k128_v64_kern
         if (lt + 1u < r_count) __syncthreads();
     }
 
-    #pragma unroll
-    for (std::uint32_t r = 0u; r < 2u; ++r) {
-        const std::uint32_t vi = wave * 2u + r;
-        *reinterpret_cast<float4*>(
-            s_st_base + head_s_base + static_cast<std::size_t>(vi) * 128u + d0) = s_reg[r];
+    if (!use_batched_ring) {
+        if (tid < 704u) {
+            bf16_t* st = conv_st_base + static_cast<std::size_t>(conv_ch) * 3u;
+            st[0] = f32_to_bf16_gdp(conv_h0);
+            st[1] = f32_to_bf16_gdp(conv_h1);
+            st[2] = f32_to_bf16_gdp(conv_h2);
+        }
+        #pragma unroll
+        for (std::uint32_t r = 0u; r < 2u; ++r) {
+            const std::uint32_t vi = wave * 2u + r;
+            *reinterpret_cast<float4*>(
+                s_st_base + head_s_base + static_cast<std::size_t>(vi) * 128u + d0) = s_reg[r];
+        }
     }
 }
 
@@ -2438,18 +2502,20 @@ hipError_t launch_gdp_conv1d_silu_batched(
     std::uint32_t channels,
     std::uint32_t kernel_size,
     hipStream_t stream,
-    bf16_t* conv_snapshots) {
+    bf16_t* conv_snapshots,
+    bool record_snapshots) {
     if (num_lanes == 0u || channels == 0u) return hipSuccess;
     if (batch_desc == nullptr) return hipErrorInvalidValue;
     const dim3 grid((channels + 255u) / 256u, num_lanes, 1u);
+    const std::uint32_t rec = record_snapshots ? 1u : 0u;
     if (kernel_size == 4u) {
         hipLaunchKernelGGL(
             mistral5_gdp_conv1d_silu_k4_batched_kernel, grid, dim3(256u), 0u, stream,
-            input, weight, conv_state, conv_snapshots, output, batch_desc, conv_slot_stride, channels);
+            input, weight, conv_state, conv_snapshots, output, batch_desc, conv_slot_stride, channels, rec);
     } else {
         hipLaunchKernelGGL(
             mistral5_gdp_conv1d_silu_generic_batched_kernel, grid, dim3(256u), 0u, stream,
-            input, weight, conv_state, conv_snapshots, output, batch_desc, conv_slot_stride, channels, kernel_size);
+            input, weight, conv_state, conv_snapshots, output, batch_desc, conv_slot_stride, channels, kernel_size, rec);
     }
     return hipGetLastError();
 }
@@ -2474,7 +2540,8 @@ hipError_t launch_gdp_decode_fused_gates_batched(
     bool has_lower_bound,
     float lower_bound,
     hipStream_t stream,
-    float* ssm_snapshots) {
+    float* ssm_snapshots,
+    bool record_snapshots) {
     if (num_lanes == 0u || num_heads == 0u || v_head_dim == 0u) return hipSuccess;
     if (batch_desc == nullptr || num_householder != 3u || qk_head_dim != 128u || (v_head_dim % 8u) != 0u ||
         (reinterpret_cast<std::uintptr_t>(ssm_state) % 16u) != 0u || ((ssm_slot_stride * sizeof(float)) % 16u) != 0u ||
@@ -2486,7 +2553,7 @@ hipError_t launch_gdp_decode_fused_gates_batched(
         mistral5_gdp_decode_wave32_nh3_k128_batched_kernel, grid, dim3(128u), 0u, stream,
         q, k, v, nullptr, nullptr, decay_logits, beta_logits, a_log, dt_bias,
         has_lower_bound ? 1u : 0u, lower_bound, ssm_state, ssm_snapshots, output,
-        batch_desc, ssm_slot_stride, num_heads, v_head_dim);
+        batch_desc, ssm_slot_stride, num_heads, v_head_dim, record_snapshots ? 1u : 0u);
     return hipGetLastError();
 }
 
@@ -2506,9 +2573,11 @@ hipError_t launch_gdp_recurrence_batched(
     std::uint32_t v_head_dim,
     std::uint32_t num_householder,
     hipStream_t stream,
-    float* ssm_snapshots) {
+    float* ssm_snapshots,
+    bool record_snapshots) {
     if (num_lanes == 0u || num_heads == 0u || v_head_dim == 0u) return hipSuccess;
     if (batch_desc == nullptr) return hipErrorInvalidValue;
+    const std::uint32_t rec = record_snapshots ? 1u : 0u;
     if (num_householder == 3u && qk_head_dim == 128u && (v_head_dim % 8u) == 0u &&
         (reinterpret_cast<std::uintptr_t>(ssm_state) % 16u) == 0u && ((ssm_slot_stride * sizeof(float)) % 16u) == 0u &&
         (ssm_snapshots == nullptr || (reinterpret_cast<std::uintptr_t>(ssm_snapshots) % 16u) == 0u)) {
@@ -2516,14 +2585,14 @@ hipError_t launch_gdp_recurrence_batched(
         hipLaunchKernelGGL(
             mistral5_gdp_decode_wave32_nh3_k128_batched_kernel, grid, dim3(128u), 0u, stream,
             q, k, v, log_decay, beta, nullptr, nullptr, nullptr, nullptr, 0u, 0.0f,
-            ssm_state, ssm_snapshots, output, batch_desc, ssm_slot_stride, num_heads, v_head_dim);
+            ssm_state, ssm_snapshots, output, batch_desc, ssm_slot_stride, num_heads, v_head_dim, rec);
         return hipGetLastError();
     }
     const dim3 grid(v_head_dim, num_heads, num_lanes);
     hipLaunchKernelGGL(
         mistral5_gdp_recurrence_generic_batched_kernel, grid, dim3(32u), 0u, stream,
         q, k, v, log_decay, beta, ssm_state, ssm_snapshots, output,
-        batch_desc, ssm_slot_stride, num_heads, qk_head_dim, v_head_dim, num_householder);
+        batch_desc, ssm_slot_stride, num_heads, qk_head_dim, v_head_dim, num_householder, rec);
     return hipGetLastError();
 }
 
@@ -2627,7 +2696,8 @@ hipError_t launch_gdp_decode_mk(
         decay_logits, beta_logits, a_log, dt_bias,
         gate, o_norm_weight, ssm_state, ssm_snapshots, output,
         nullptr, 0u, 0u, 0u, 0u,
-        rows, num_heads, has_lower_bound ? 1u : 0u, lower_bound, norm_eps);
+        rows, num_heads, has_lower_bound ? 1u : 0u, lower_bound, norm_eps,
+        ssm_snapshots != nullptr ? 1u : 0u);
     return hipGetLastError();
 }
 
@@ -2667,7 +2737,8 @@ hipError_t launch_gdp_decode_mk_batched(
     bf16_t* q_conv_snapshots,
     bf16_t* k_conv_snapshots,
     bf16_t* v_conv_snapshots,
-    float* ssm_snapshots) {
+    float* ssm_snapshots,
+    bool record_snapshots) {
     if (num_lanes == 0u || num_heads == 0u) return hipSuccess;
     if (batch_desc == nullptr || num_householder != 3u || qk_head_dim != 128u ||
         v_head_dim != 64u || conv_kernel_size != 4u ||
@@ -2686,7 +2757,8 @@ hipError_t launch_gdp_decode_mk_batched(
         decay_logits, beta_logits, a_log, dt_bias,
         gate, o_norm_weight, ssm_state, ssm_snapshots, output,
         batch_desc, q_conv_slot_stride, k_conv_slot_stride, v_conv_slot_stride, ssm_slot_stride,
-        0u, num_heads, has_lower_bound ? 1u : 0u, lower_bound, norm_eps);
+        0u, num_heads, has_lower_bound ? 1u : 0u, lower_bound, norm_eps,
+        record_snapshots ? 1u : 0u);
     return hipGetLastError();
 }
 

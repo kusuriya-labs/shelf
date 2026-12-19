@@ -169,7 +169,10 @@ hipError_t launch_top2_f32(
     std::uint32_t rows,
     std::uint32_t local_vocab,
     std::uint32_t vocab_offset,
-    hipStream_t stream);
+    hipStream_t stream,
+    void* scratch = nullptr,
+    std::size_t scratch_bytes = 0u,
+    bool validate_finite = true);
 
 hipError_t launch_mtp_gather_rows_bf16(
     const bf16_t* src,

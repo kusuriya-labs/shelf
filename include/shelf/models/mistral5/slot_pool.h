@@ -56,6 +56,7 @@ struct SlotState {
     std::uint32_t mtp_seq_len = 0u;
     std::uint32_t max_new_tokens = 0u;
     bool mtp_synced = false;
+    std::uint8_t gdp_ring_idx = 0u;
     std::vector<std::int32_t> pending_mtp_tokens;
     runtime::SpecSessionBudgetState budget_state{};
     std::array<std::vector<std::int32_t>, kMaxTpRanks> local_pages{};

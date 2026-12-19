@@ -17,7 +17,7 @@ namespace shelf::mistral5 {
 
 inline constexpr std::uint32_t kMistral5GraphMaxRows = 4u;
 inline constexpr std::uint32_t kMistral5P2pRingSlots = 4u;
-inline constexpr std::uint32_t kMistral5P2pMaxBarriers = 2048u;
+inline constexpr std::uint32_t kMistral5P2pMaxBarriers = 4096u;
 
 // 最大の行位置は 0 起算。系列長 65536 以上では従来の転送形式を使う。
 bool use_packed_dcp_topk(bool dcp_enabled, bool sparse, std::uint32_t max_row_pos) noexcept;
@@ -48,6 +48,7 @@ struct alignas(16) Mistral5BatchDescriptor {
     std::uint32_t lane_row_start[kMistral5MaxConcurrentRequests] = {};
     std::uint32_t lane_row_count[kMistral5MaxConcurrentRequests] = {};
     std::uint32_t lane_last_row[kMistral5MaxConcurrentRequests] = {};
+    std::uint32_t lane_gdp_ring_idx[kMistral5MaxConcurrentRequests] = {};
 };
 
 struct alignas(16) Mistral5StepDescriptor {

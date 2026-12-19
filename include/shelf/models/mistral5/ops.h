@@ -136,7 +136,7 @@ hipError_t launch_argmax_f32(
     std::uint32_t vocab_offset,
     hipStream_t stream);
 
-inline constexpr std::uint32_t kMistral5GpuGumbelMaxRows = kMaxLogitsChunkRows;
+inline constexpr std::uint32_t kMistral5GpuGumbelMaxRows = 3u * kMistral5MaxConcurrentRequests;
 
 struct GumbelCoupledBatchParams {
     float lmax[kMistral5GpuGumbelMaxRows];
@@ -152,7 +152,9 @@ hipError_t launch_row_max_validate_f32(
     std::int32_t* out_status,
     std::uint32_t rows,
     std::uint32_t local_vocab,
-    hipStream_t stream);
+    hipStream_t stream,
+    void* scratch = nullptr,
+    std::size_t scratch_bytes = 0u);
 
 hipError_t launch_gumbel_coupled_sample_f32(
     const float* logits,
@@ -162,7 +164,9 @@ hipError_t launch_gumbel_coupled_sample_f32(
     std::uint32_t local_vocab,
     std::uint32_t vocab_offset,
     const GumbelCoupledBatchParams& params,
-    hipStream_t stream);
+    hipStream_t stream,
+    void* scratch = nullptr,
+    std::size_t scratch_bytes = 0u);
 
 struct Exl3FusedGroupItem {
     const DeviceMatrix* mat = nullptr;

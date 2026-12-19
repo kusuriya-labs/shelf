@@ -233,7 +233,8 @@ private:
         std::uint32_t rows,
         std::span<const runtime::SamplingConfig> samplings,
         std::span<const std::uint64_t> sample_indices,
-        std::span<std::int32_t> out_tokens);
+        std::span<std::int32_t> out_tokens,
+        std::span<const float> precomputed_lmax = {});
 
     std::unique_ptr<Residency> residency_;
     std::unique_ptr<TpTeam> team_;
@@ -246,8 +247,6 @@ private:
     runtime::SpecSessionBudgetState budget_state_{};
     MtpStats mtp_stats_{};
     std::vector<std::int32_t> pending_mtp_tokens_;
-    std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_rb_slots_{};
-    std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_rb_snaps_{};
     std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_keep_counts_{};
     std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_gather_rows_{};
     bool mtp_synced_ = false;
