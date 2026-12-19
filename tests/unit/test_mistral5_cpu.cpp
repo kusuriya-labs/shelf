@@ -2512,9 +2512,9 @@ int main(int argc, char** argv) {
             Mistral5GraphEntry e1_dup{};
             e1_dup.key = k1;
             e1_dup.tp_size = 2u;
-            cache.insert(std::move(e1_dup));
+            auto& replacement = cache.insert(std::move(e1_dup));
             ctx.check(cache.size() == 1u && cache.captures() == 2u, "graph cache replaces existing key cleanly");
-            cache.record_replay();
+            cache.record_replay(replacement);
             cache.record_fallback();
             cache.disable_capture();
             ctx.check(cache.replays() == 1u && cache.fallbacks() == 1u && cache.is_capture_disabled(),
@@ -3281,12 +3281,29 @@ int main(int argc, char** argv) {
         for (std::uint32_t i = 0u; i < 100u; ++i) {
             Mistral5GraphEntry entry{};
             entry.key.rows = i + 1u;
-            entry.launches = i;
             cache.insert(std::move(entry));
         }
         ctx.check(cache.size() == 96u && cache.captures() == 100u &&
                   cache.find(Mistral5GraphKey{1u}) == nullptr && cache.find(Mistral5GraphKey{100u}) != nullptr,
                   "CB bounded graph eviction");
+        auto* recent = cache.find(Mistral5GraphKey{5u});
+        ctx.check(recent != nullptr, "最も古いグラフを再利用できる");
+        if (recent != nullptr) cache.record_replay(*recent);
+        for (int round = 0; round < 32; ++round) {
+            for (const auto& key : {kb_mtp_d1, kb_mtp_d2, kb_ver8}) {
+                if (auto* hit = cache.find(key)) {
+                    cache.record_replay(*hit);
+                } else {
+                    Mistral5GraphEntry entry{};
+                    entry.key = key;
+                    cache.insert(std::move(entry));
+                }
+            }
+        }
+        ctx.check(cache.size() == 96u && cache.captures() == 103u &&
+                      cache.find(Mistral5GraphKey{5u}) != nullptr &&
+                      cache.find(Mistral5GraphKey{6u}) == nullptr,
+                  "満杯でも下書きと検証のグラフを一度ずつ記録して再利用する");
         SlotPagePool mtp_pool;
         ctx.check(mtp_pool.init(4u, 1024u, 64u, 2u, 64u).ok(), "CB MTP slot isolation pool");
         std::array<std::uint32_t, 4u> mslots{};

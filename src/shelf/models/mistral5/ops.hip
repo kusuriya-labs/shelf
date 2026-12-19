@@ -2156,6 +2156,7 @@ hipError_t launch_linear_matrix(
     bool batched_target) {
     if (rows == 0u || mat.rows == 0u || mat.cols == 0u) return hipSuccess;
     if (batched_target && mat.format == MatrixStorageFormat::Bf16 &&
+        (output_f32 || rows > 2u * kernel::kBf16GemmExactRowsKernelMax) &&
         rows >= (mat.rows >= kernel::kBf16GemmSmallMWideMinOutFeatures ? 16u : 8u) &&
         rows <= kMistral5MaxBatchRows && mat.rows >= 512u &&
         mat.cols >= 768u && mat.cols % kernel::kBf16GemmSmallMKChunk == 0u &&

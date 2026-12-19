@@ -115,7 +115,7 @@ struct Mistral5GraphEntry {
     std::array<hipGraphExec_t, 4u> exec{};
     std::array<int, 4u> device_ids{};
     std::uint32_t tp_size = 0u;
-    std::uint64_t launches = 0u;
+    std::uint64_t last_use = 0u;
 };
 
 class Mistral5GraphCache {
@@ -138,7 +138,10 @@ public:
     std::uint64_t fallbacks() const noexcept { return fallbacks_; }
     bool is_capture_disabled() const noexcept { return capture_disabled_; }
 
-    void record_replay() noexcept { ++replays_; }
+    void record_replay(Mistral5GraphEntry& entry) noexcept {
+        ++replays_;
+        entry.last_use = captures_ + replays_;
+    }
     void record_fallback() noexcept { ++fallbacks_; }
     void disable_capture() noexcept { capture_disabled_ = true; }
 

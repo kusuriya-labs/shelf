@@ -180,6 +180,7 @@ const Mistral5GraphEntry* Mistral5GraphCache::find(const Mistral5GraphKey& key) 
 
 Mistral5GraphEntry& Mistral5GraphCache::insert(Mistral5GraphEntry&& entry) {
     constexpr std::size_t kMaxGraphEntries = 96u;
+    entry.last_use = captures_ + replays_ + 1u;
     for (auto& e : entries_) {
         if (e.key == entry.key) {
             for (std::uint32_t r = 0u; r < e.tp_size && r < 4u; ++r) {
@@ -197,7 +198,7 @@ Mistral5GraphEntry& Mistral5GraphCache::insert(Mistral5GraphEntry&& entry) {
     if (entries_.size() >= kMaxGraphEntries) {
         std::size_t victim = 0u;
         for (std::size_t i = 1u; i < entries_.size(); ++i) {
-            if (entries_[i].launches < entries_[victim].launches) victim = i;
+            if (entries_[i].last_use < entries_[victim].last_use) victim = i;
         }
         auto& e = entries_[victim];
         for (std::uint32_t r = 0u; r < e.tp_size && r < 4u; ++r) {

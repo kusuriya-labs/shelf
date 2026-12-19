@@ -1988,8 +1988,7 @@ Status Executor::forward_chunk(
                 return Status::make_ok();
             });
             if (!replay_st.ok()) return replay_st;
-            ++entry->launches;
-            graph_cache_->record_replay();
+            graph_cache_->record_replay(*entry);
             return Status::make_ok();
         }
 
@@ -2037,7 +2036,6 @@ Status Executor::forward_chunk(
                 return Status::make_ok();
             });
             if (!first_launch.ok()) return first_launch;
-            ++stored.launches;
             return Status::make_ok();
         }
 
@@ -2114,8 +2112,7 @@ Status Executor::forward_batch(
                     "mistral5: batch hipGraphLaunch replay", __FILE__, __LINE__);
             });
             if (!replay_st.ok()) return replay_st;
-            ++entry->launches;
-            graph_cache_->record_replay();
+            graph_cache_->record_replay(*entry);
             return Status::make_ok();
         }
 
@@ -2158,7 +2155,6 @@ Status Executor::forward_batch(
                     "mistral5: batch hipGraphLaunch initial", __FILE__, __LINE__);
             });
             if (!first_launch.ok()) return first_launch;
-            ++stored.launches;
             return Status::make_ok();
         }
         for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
@@ -2934,8 +2930,7 @@ Status Executor::forward_mtp_chunk(
                 return Status::make_ok();
             });
             if (!replay_st.ok()) return replay_st;
-            ++entry->launches;
-            graph_cache_->record_replay();
+            graph_cache_->record_replay(*entry);
             return Status::make_ok();
         }
 
@@ -2982,7 +2977,6 @@ Status Executor::forward_mtp_chunk(
                 return Status::make_ok();
             });
             if (!first_launch.ok()) return first_launch;
-            ++stored.launches;
             return Status::make_ok();
         }
 
@@ -3062,8 +3056,7 @@ Status Executor::forward_mtp_batch(
                     "mistral5: mtp batch hipGraphLaunch replay", __FILE__, __LINE__);
             });
             if (!replay_st.ok()) return replay_st;
-            ++entry->launches;
-            graph_cache_->record_replay();
+            graph_cache_->record_replay(*entry);
             return Status::make_ok();
         }
 
@@ -3106,7 +3099,6 @@ Status Executor::forward_mtp_batch(
                     "mistral5: mtp batch hipGraphLaunch initial", __FILE__, __LINE__);
             });
             if (!first_launch.ok()) return first_launch;
-            ++stored.launches;
             return Status::make_ok();
         }
 
