@@ -54,6 +54,16 @@ void test_abi_layout() {
     static_assert(sizeof(Inkling2McuMetaPolicy) == 128u);
     static_assert(alignof(Inkling2McuMetaState) == 64u);
     static_assert(sizeof(Inkling2McuMetaState) == 128u);
+    static_assert(alignof(Inkling2McuLatentPolicy) == 64u);
+    static_assert(sizeof(Inkling2McuLatentPolicy) == 64u);
+    static_assert(alignof(Inkling2McuLatentState) == 64u);
+    static_assert(sizeof(Inkling2McuLatentState) == 64u);
+    static_assert(alignof(Inkling2McuSidecarPolicy) == 64u);
+    static_assert(sizeof(Inkling2McuSidecarPolicy) == 64u);
+    static_assert(alignof(Inkling2McuSidecarState) == 64u);
+    static_assert(sizeof(Inkling2McuSidecarState) == 128u);
+    static_assert(alignof(Inkling2McuSidecarWeights) == 64u);
+    static_assert(sizeof(Inkling2McuSidecarWeights) % 64u == 0u);
     static_assert(alignof(Inkling2McuSnapshotMeta) == 64u);
     static_assert(sizeof(Inkling2McuConvSnapArgs) % 4u == 0u);
     static_assert(sizeof(Inkling2McuDecodeArgs) % 4u == 0u);

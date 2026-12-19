@@ -57,15 +57,24 @@ inline constexpr uint32_t kInkling2McuMetaDecisionMidProbeAbort =
     ::shelf::runtime::gpu_mcu::kMcuMetaDecisionMidProbeAbort;
 inline constexpr uint32_t kInkling2McuMetaDecisionRewindBranch =
     ::shelf::runtime::gpu_mcu::kMcuMetaDecisionRewindBranch;
+inline constexpr uint32_t kInkling2McuMetaDecisionStopToAnswer =
+    ::shelf::runtime::gpu_mcu::kMcuMetaDecisionStopToAnswer;
 inline constexpr uint32_t kInkling2McuMidTapVisit0 = 22u;
 inline constexpr uint32_t kInkling2McuMidTapVisit1 = 40u;
 inline constexpr uint32_t kInkling2McuMidSplitStep = (kInkling2McuMidTapVisit1 + 1u) * 4u;
+inline constexpr uint32_t kInkling2McuCorePass2BeginStep = 30u * 4u;
+inline constexpr uint32_t kInkling2McuCoreEndStep = 42u * 4u;
 inline constexpr uint32_t kInkling2McuTotalBackboneSteps = kInkling2McuVisits * 4u + 1u;
 
 using Inkling2McuMetaPolicy = ::shelf::runtime::gpu_mcu::McuMetaGuardPolicy;
 using Inkling2McuMetaState = ::shelf::runtime::gpu_mcu::McuMetaGuardState;
 using Inkling2McuMetaFrame = ::shelf::runtime::gpu_mcu::McuMetaStateFrame;
 using Inkling2McuSnapshotMeta = ::shelf::runtime::gpu_mcu::McuMetaSnapshotMeta;
+using Inkling2McuLatentPolicy = ::shelf::runtime::gpu_mcu::McuLatentLoopPolicy;
+using Inkling2McuLatentState = ::shelf::runtime::gpu_mcu::McuLatentLoopState;
+using Inkling2McuSidecarPolicy = ::shelf::runtime::gpu_mcu::McuSidecarPolicy;
+using Inkling2McuSidecarState = ::shelf::runtime::gpu_mcu::McuSidecarState;
+using Inkling2McuSidecarWeights = ::shelf::runtime::gpu_mcu::McuSidecarWeights;
 
 inline constexpr const char* kGpuMcuInkling2Exl3BackboneSymbol =
     "shelf_gpu_mcu_inkling2_exl3_decode_backbone";

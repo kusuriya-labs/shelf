@@ -23,6 +23,16 @@ inline constexpr uint32_t kMcuMetaDecisionAbstainCap = 1u;
 inline constexpr uint32_t kMcuMetaDecisionAbstainDrift = 2u;
 inline constexpr uint32_t kMcuMetaDecisionMidProbeAbort = 3u;
 inline constexpr uint32_t kMcuMetaDecisionRewindBranch = 4u;
+inline constexpr uint32_t kMcuMetaDecisionStopToAnswer = 5u;
+
+inline constexpr uint32_t kMcuSidecarMetaDim = 16u;
+inline constexpr uint32_t kMcuSidecarProjDim = 4u;
+inline constexpr uint32_t kMcuSidecarInDim = 20u;
+inline constexpr uint32_t kMcuSidecarHidDim = 32u;
+inline constexpr uint32_t kMcuSidecarOutDim = 4u;
+inline constexpr uint32_t kMcuSidecarHidden = 2304u;
+inline constexpr uint32_t kMcuSidecarTraceCap = 128u;
+inline constexpr uint32_t kMcuSidecarTraceMetaCols = 17u;
 
 struct alignas(32) McuMetaStateFrame {
     uint32_t step;
@@ -63,7 +73,8 @@ struct alignas(64) McuMetaGuardPolicy {
     uint32_t snap_interval;
     uint32_t branch_max_ban;
     float branch_temp_boost;
-    uint32_t pad[5];
+    uint32_t anchor_step;
+    uint32_t pad[4];
 };
 
 struct alignas(64) McuMetaGuardState {
@@ -109,6 +120,103 @@ struct alignas(64) McuMetaSnapshotMeta {
     McuMetaGuardState state;
 };
 
+struct alignas(64) McuLatentLoopPolicy {
+    uint32_t mode;
+    uint32_t max_extra_passes;
+    uint32_t think_only;
+    uint32_t min_think_step;
+    uint32_t max_think_step;
+    float start_cos_th;
+    float start_delta_th;
+    float start_h_th;
+    float stop_cos_th;
+    float stop_delta_th;
+    float diverge_ratio;
+    float damp_beta;
+    float loop_cd_alpha;
+    float probe_start_th;
+    float probe_stop_th;
+    float probe_bias;
+};
+
+struct alignas(64) McuLatentLoopState {
+    uint32_t cur_extra;
+    uint32_t total_extra_passes;
+    uint32_t looped_tokens;
+    uint32_t total_tokens;
+    uint32_t stopped_by_converge;
+    uint32_t stopped_by_diverge;
+    uint32_t stopped_by_cap;
+    uint32_t cd_applied_tokens;
+    float prev_delta;
+    float cos_sum;
+    float delta_sum;
+    float extra_cos_sum;
+    float extra_delta_sum;
+    float last_cos;
+    float last_delta;
+    float last_probe;
+};
+
+struct alignas(64) McuSidecarPolicy {
+    uint32_t enabled;
+    uint32_t eval_interval;
+    uint32_t budget_tokens;
+    uint32_t stop_min_t;
+    uint32_t rewind_min_t;
+    uint32_t abstain_min_t;
+    uint32_t enable_alpha;
+    uint32_t enable_stop;
+    uint32_t enable_rewind;
+    uint32_t enable_abstain;
+    float alpha_max;
+    float alpha_ema;
+    float th_stop;
+    float th_rewind;
+    float th_abstain;
+    float hard_t_cap_ratio;
+};
+
+struct alignas(64) McuSidecarState {
+    uint32_t base_count;
+    uint32_t steps_since_progress;
+    uint32_t last_eval_t;
+    uint32_t eval_count;
+    uint32_t trace_count;
+    uint32_t prev_rep8;
+    uint32_t u_count;
+    uint32_t pending_action;
+    float cos_base_sum;
+    float cos_base_sq;
+    float delta_base_sum;
+    float h_base_sum;
+    float h_base_sq;
+    float m_base_sum;
+    float cos_ema;
+    float delta_ema;
+    float h_ema;
+    float m_ema;
+    float h3cos_ema;
+    float h3cos_ema_slow;
+    float alpha_cur;
+    float last_p_alpha;
+    float last_p_stop;
+    float last_p_rewind;
+    float last_p_abstain;
+    float pad[7];
+};
+
+struct alignas(64) McuSidecarWeights {
+    float proj_w[kMcuSidecarProjDim * kMcuSidecarHidden];
+    float in_mean[kMcuSidecarInDim];
+    float in_inv_std[kMcuSidecarInDim];
+    float w1[kMcuSidecarHidDim * kMcuSidecarInDim];
+    float b1[kMcuSidecarHidDim];
+    float w2[kMcuSidecarOutDim * kMcuSidecarHidDim];
+    float b2[kMcuSidecarOutDim];
+    uint32_t pad[12];
+};
+
 struct alignas(64) McuMetaGuardArgs {
     const float* block_max_val;
     const float* block_second_val;
@@ -150,6 +258,20 @@ struct alignas(64) McuMetaGuardArgs {
     float* snap_h3_sum;
     uint32_t* snap_tok_hist;
     float* mid_v40_sum;
+    const McuLatentLoopPolicy* latent_policy;
+    McuLatentLoopState* latent_state;
+    McuLatentLoopState* latent_host_mirror;
+    float* latent_stack_core;
+    const float* latent_bank;
+    const float* latent_probe_w;
+    uint32_t* latent_continue_flag;
+    const McuSidecarPolicy* sidecar_policy;
+    McuSidecarState* sidecar_state;
+    McuSidecarState* sidecar_host_mirror;
+    const McuSidecarWeights* sidecar_weights;
+    float* sidecar_u_sum;
+    float* sidecar_trace_meta;
+    float* sidecar_trace_du;
     uint32_t hidden_dim;
     uint32_t num_blocks;
     uint32_t obs_mode;

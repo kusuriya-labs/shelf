@@ -103,15 +103,31 @@ public:
         float probe_bias,
         float probe_threshold,
         hipStream_t stream);
+    Status configure_latent_loop(
+        const Inkling2McuLatentPolicy& policy,
+        std::span<const float> probe_weights,
+        hipStream_t stream);
+    Status configure_sidecar(
+        const Inkling2McuSidecarPolicy& policy,
+        const Inkling2McuSidecarWeights* weights,
+        hipStream_t stream);
     Status capture_conv_snapshot(uint32_t slot, uint32_t pos, hipStream_t stream);
     Status restore_conv_snapshot(uint32_t slot, uint32_t pos, hipStream_t stream);
     Status reset_meta_guard(hipStream_t stream);
     Inkling2McuMetaState meta_snapshot() const noexcept;
+    Inkling2McuLatentState latent_loop_snapshot() const noexcept;
+    Inkling2McuSidecarState sidecar_snapshot() const noexcept;
+    Status sidecar_trace_snapshot(
+        std::vector<float>& out_meta,
+        std::vector<float>& out_du,
+        hipStream_t stream) const;
     Status meta_ring_snapshot(std::vector<Inkling2McuMetaFrame>& out, hipStream_t stream) const;
     Status mid_v40_mean_snapshot(std::vector<float>& out, hipStream_t stream) const;
     bool meta_guard_enabled() const noexcept;
     bool mid_probe_enabled() const noexcept;
     bool recov_probe_enabled() const noexcept;
+    bool latent_loop_enabled() const noexcept;
+    bool sidecar_enabled() const noexcept;
     uint32_t swa_rewind_margin() const noexcept;
     Status pause() noexcept;
     Status shutdown() noexcept;

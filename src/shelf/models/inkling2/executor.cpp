@@ -846,7 +846,7 @@ Status Executor::exl_dense(const bf16_t* x, const weights::MatrixWeight& m, floa
     const auto* trellis = m.codes.data<std::uint16_t>();
     const auto* svh = m.exl3_svh.data<std::uint16_t>();
     auto err = kernel::launch_exl3_mul24_rotate_quantize(x, k, m.exl3_suh.data<std::uint16_t>(), codes, scales, r, k,
-        layout.code_stride, layout.scale_stride_bytes, s, count);
+        layout.code_stride, layout.scale_stride_bytes, s, count, slots);
     if (err == hipSuccess) err = kernel::launch_exl3_mul24_rowscale_fused(codes, scales, w.exl_rowscale, slots, count,
         codes_f, scales_f, r, cap_rows, k, layout.code_stride, layout.scale_stride_bytes, .5f, s);
     if (err == hipSuccess) err = kernel::launch_exl3_mul24_recon_super64(trellis, m.exl3_ka, w.exl_plane, n, k, s);
@@ -1097,6 +1097,22 @@ Status Executor::configure_recov_probe(std::span<const float> probe_weights,
     return mcu_->configure_recov_probe(probe_weights, probe_bias, probe_threshold, stream_);
 }
 
+Status Executor::configure_latent_loop(const Inkling2McuLatentPolicy& policy,
+                                       std::span<const float> probe_weights) {
+    if (!mcu_ || !mcu_->valid()) {
+        return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);
+    }
+    return mcu_->configure_latent_loop(policy, probe_weights, stream_);
+}
+
+Status Executor::configure_sidecar(const Inkling2McuSidecarPolicy& policy,
+                                   const Inkling2McuSidecarWeights* weights) {
+    if (!mcu_ || !mcu_->valid()) {
+        return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);
+    }
+    return mcu_->configure_sidecar(policy, weights, stream_);
+}
+
 Status Executor::capture_rewind_snapshot(std::uint32_t slot) {
     if (!mcu_ || !mcu_->valid()) {
         return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);
@@ -1146,6 +1162,23 @@ Inkling2McuMetaState Executor::meta_snapshot() const noexcept {
     return mcu_->meta_snapshot();
 }
 
+Inkling2McuLatentState Executor::latent_loop_snapshot() const noexcept {
+    if (!mcu_ || !mcu_->valid()) return Inkling2McuLatentState{};
+    return mcu_->latent_loop_snapshot();
+}
+
+Inkling2McuSidecarState Executor::sidecar_snapshot() const noexcept {
+    if (!mcu_ || !mcu_->valid()) return Inkling2McuSidecarState{};
+    return mcu_->sidecar_snapshot();
+}
+
+Status Executor::sidecar_trace_snapshot(std::vector<float>& out_meta, std::vector<float>& out_du) const {
+    out_meta.clear();
+    out_du.clear();
+    if (!mcu_ || !mcu_->valid()) return Status::make_ok();
+    return mcu_->sidecar_trace_snapshot(out_meta, out_du, stream_);
+}
+
 Result<std::vector<Inkling2McuMetaFrame>> Executor::meta_ring_snapshot() const {
     std::vector<Inkling2McuMetaFrame> out;
     if (!mcu_ || !mcu_->valid()) return out;
@@ -1172,6 +1205,14 @@ bool Executor::mid_probe_enabled() const noexcept {
 
 bool Executor::recov_probe_enabled() const noexcept {
     return mcu_ != nullptr && mcu_->recov_probe_enabled();
+}
+
+bool Executor::latent_loop_enabled() const noexcept {
+    return mcu_ != nullptr && mcu_->latent_loop_enabled();
+}
+
+bool Executor::sidecar_enabled() const noexcept {
+    return mcu_ != nullptr && mcu_->sidecar_enabled();
 }
 
 std::uint32_t Executor::swa_rewind_margin() const noexcept {
