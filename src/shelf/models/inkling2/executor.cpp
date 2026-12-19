@@ -458,7 +458,9 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
             auto& state = out.state_[visit.cache_slot];
             const auto h = visit.sliding ? c.swa : c.full;
             const auto width = h.kv * h.dim;
-            state.capacity = visit.sliding ? std::min(max_tokens, c.window + gpu_ops::history_ring) : max_tokens;
+            state.capacity = visit.sliding
+                ? std::min(max_tokens, c.window + static_cast<std::size_t>(kInkling2SwaRewindMargin))
+                : max_tokens;
             state.window = visit.sliding ? static_cast<int>(std::min(max_tokens, c.window)) : 0;
             const bool use_rot = (!visit.sliding && out.kv_dtype_ == KvCacheDtype::RotG4 && h.dim == 128);
             if (use_rot) {
@@ -1111,6 +1113,54 @@ Status Executor::configure_mid_probe(std::span<const float> probe_weights,
     return mcu_->configure_mid_probe(probe_weights, probe_bias, probe_threshold, min_steps, stream_);
 }
 
+Status Executor::configure_recov_probe(std::span<const float> probe_weights,
+                                       float probe_bias,
+                                       float probe_threshold) {
+    if (!mcu_ || !mcu_->valid()) {
+        return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);
+    }
+    return mcu_->configure_recov_probe(probe_weights, probe_bias, probe_threshold, stream_);
+}
+
+Status Executor::capture_rewind_snapshot(std::uint32_t slot) {
+    if (!mcu_ || !mcu_->valid()) {
+        return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);
+    }
+    if (slot >= kInkling2McuMaxSnapshots) {
+        return invalid("inkling2: snapshot slot out of range");
+    }
+    const Status st = mcu_->capture_conv_snapshot(slot, static_cast<uint32_t>(position_), stream_);
+    if (!st.ok()) return st;
+    snap_positions_[slot] = position_;
+    snap_valid_[slot] = true;
+    return Status::make_ok();
+}
+
+Status Executor::restore_rewind_snapshot(std::uint32_t slot) {
+    if (!mcu_ || !mcu_->valid()) {
+        return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);
+    }
+    if (slot >= kInkling2McuMaxSnapshots || !snap_valid_[slot]) {
+        return invalid("inkling2: snapshot slot invalid or empty");
+    }
+    const std::size_t snap_pos = snap_positions_[slot];
+    if (position_ < snap_pos) {
+        return invalid("inkling2: current position precedes snapshot");
+    }
+    const std::size_t win = weights_->config_.window;
+    const std::size_t swa_cap = std::min(limit_, win + static_cast<std::size_t>(kInkling2SwaRewindMargin));
+    const std::size_t oldest_needed = (snap_pos > win) ? (snap_pos - win) : 0u;
+    if (position_ > oldest_needed + swa_cap) {
+        return Status::invalid_state("inkling2: rewind distance exceeds SWA ring margin",
+                                     __FILE__, __LINE__);
+    }
+    const Status st = mcu_->restore_conv_snapshot(slot, static_cast<uint32_t>(snap_pos), stream_);
+    if (!st.ok()) return st;
+    position_ = snap_pos;
+    if (host_trace_) features_.resize(position_ * 4 * config().hidden);
+    return Status::make_ok();
+}
+
 Status Executor::reset_meta_guard() {
     if (!mcu_ || !mcu_->valid()) return Status::make_ok();
     return mcu_->reset_meta_guard(stream_);
@@ -1129,12 +1179,28 @@ Result<std::vector<Inkling2McuMetaFrame>> Executor::meta_ring_snapshot() const {
     return out;
 }
 
+Result<std::vector<float>> Executor::mid_v40_mean_snapshot() const {
+    std::vector<float> out;
+    if (!mcu_ || !mcu_->valid()) return out;
+    const Status st = mcu_->mid_v40_mean_snapshot(out, stream_);
+    if (!st.ok()) return st;
+    return out;
+}
+
 bool Executor::meta_guard_enabled() const noexcept {
     return mcu_ != nullptr && mcu_->meta_guard_enabled();
 }
 
 bool Executor::mid_probe_enabled() const noexcept {
     return mcu_ != nullptr && mcu_->mid_probe_enabled();
+}
+
+bool Executor::recov_probe_enabled() const noexcept {
+    return mcu_ != nullptr && mcu_->recov_probe_enabled();
+}
+
+std::uint32_t Executor::swa_rewind_margin() const noexcept {
+    return mcu_ != nullptr ? mcu_->swa_rewind_margin() : 0u;
 }
 
 Status Executor::shutdown() {
@@ -1182,9 +1248,15 @@ Result<std::vector<std::uint32_t>> Executor::decode_burst(
         out.reserve(avail);
         std::uint32_t cur = first_token;
         uint64_t rng_state = options.seed;
+        bool first_chunk = true;
         while (out.size() < avail) {
             const std::size_t rem = avail - out.size();
             Inkling2McuBurstOptions chunk_opts = options;
+            if (!first_chunk) {
+                chunk_opts.initial_ban_count = 0u;
+                chunk_opts.initial_temp_boost = 0.0f;
+            }
+            first_chunk = false;
             chunk_opts.max_steps = static_cast<uint32_t>(
                 std::min<std::size_t>(rem, kInkling2McuMaxBurst));
             auto res = mcu_->run_burst(

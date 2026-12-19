@@ -36,6 +36,16 @@ inline constexpr uint32_t kInkling2McuMetaH3Win = ::shelf::runtime::gpu_mcu::kMc
 inline constexpr uint32_t kInkling2McuMetaRepHist = ::shelf::runtime::gpu_mcu::kMcuMetaRepHist;
 inline constexpr uint32_t kInkling2McuMetaBitmapWords = ::shelf::runtime::gpu_mcu::kMcuMetaBitmapWords;
 inline constexpr uint32_t kInkling2McuMetaRingCap = ::shelf::runtime::gpu_mcu::kMcuMetaRingCap;
+inline constexpr uint32_t kInkling2McuMaxSnapshots = ::shelf::runtime::gpu_mcu::kMcuMetaMaxSnapshots;
+inline constexpr uint32_t kInkling2McuMaxBranchBan = ::shelf::runtime::gpu_mcu::kMcuMetaMaxBranchBan;
+inline constexpr uint32_t kInkling2SwaRewindMargin = 256u;
+inline constexpr uint32_t kInkling2McuConvSnapTaps = kInkling2McuTaps - 1u;
+inline constexpr uint32_t kInkling2McuConvSnapRowElems =
+    2u * kInkling2McuKvWidth + 2u * kInkling2McuHidden;
+inline constexpr uint32_t kInkling2McuConvSnapVisitElems =
+    kInkling2McuConvSnapTaps * kInkling2McuConvSnapRowElems;
+inline constexpr uint32_t kInkling2McuConvSnapSlotElems =
+    kInkling2McuVisits * kInkling2McuConvSnapVisitElems;
 
 inline constexpr uint32_t kInkling2McuMetaDecisionContinue =
     ::shelf::runtime::gpu_mcu::kMcuMetaDecisionContinue;
@@ -45,6 +55,8 @@ inline constexpr uint32_t kInkling2McuMetaDecisionAbstainDrift =
     ::shelf::runtime::gpu_mcu::kMcuMetaDecisionAbstainDrift;
 inline constexpr uint32_t kInkling2McuMetaDecisionMidProbeAbort =
     ::shelf::runtime::gpu_mcu::kMcuMetaDecisionMidProbeAbort;
+inline constexpr uint32_t kInkling2McuMetaDecisionRewindBranch =
+    ::shelf::runtime::gpu_mcu::kMcuMetaDecisionRewindBranch;
 inline constexpr uint32_t kInkling2McuMidTapVisit0 = 22u;
 inline constexpr uint32_t kInkling2McuMidTapVisit1 = 40u;
 inline constexpr uint32_t kInkling2McuMidSplitStep = (kInkling2McuMidTapVisit1 + 1u) * 4u;
@@ -53,6 +65,7 @@ inline constexpr uint32_t kInkling2McuTotalBackboneSteps = kInkling2McuVisits * 
 using Inkling2McuMetaPolicy = ::shelf::runtime::gpu_mcu::McuMetaGuardPolicy;
 using Inkling2McuMetaState = ::shelf::runtime::gpu_mcu::McuMetaGuardState;
 using Inkling2McuMetaFrame = ::shelf::runtime::gpu_mcu::McuMetaStateFrame;
+using Inkling2McuSnapshotMeta = ::shelf::runtime::gpu_mcu::McuMetaSnapshotMeta;
 
 inline constexpr const char* kGpuMcuInkling2Exl3BackboneSymbol =
     "shelf_gpu_mcu_inkling2_exl3_decode_backbone";
@@ -62,6 +75,8 @@ inline constexpr const char* kGpuMcuInkling2Exl3LmHeadArgmaxSymbol =
     "shelf_gpu_mcu_inkling2_exl3_lm_head_argmax";
 inline constexpr const char* kGpuMcuInkling2Exl3LoopStepSymbol =
     "shelf_gpu_mcu_inkling2_exl3_loop_step";
+inline constexpr const char* kGpuMcuInkling2Exl3ConvSnapSymbol =
+    "shelf_gpu_mcu_inkling2_exl3_conv_snapshot";
 
 struct Inkling2McuVisitDesc {
     uint32_t physical;
@@ -239,6 +254,11 @@ struct Inkling2McuLoopStepArgs {
     uint32_t* loop_continue_flag;
     uint32_t* error_word;
     uint64_t* rng_state;
+    const uint32_t* branch_ban_tokens;
+    uint32_t* branch_ban_count;
+    float* branch_temp_boost;
+    uint32_t* last_input_token;
+    uint32_t* last_pos;
     uint32_t num_blocks;
     uint32_t max_steps;
     uint32_t eos_token;
@@ -248,6 +268,16 @@ struct Inkling2McuLoopStepArgs {
     float temperature;
     float top_p;
     uint32_t top_k;
+    uint32_t pad;
+};
+
+struct Inkling2McuConvSnapArgs {
+    const Inkling2McuStateDesc* states;
+    bf16_t* snap_conv_buf;
+    const uint32_t* mode_ptr;
+    const uint32_t* slot_ptr;
+    const uint32_t* pos_ptr;
+    uint32_t max_snapshots;
     uint32_t pad;
 };
 

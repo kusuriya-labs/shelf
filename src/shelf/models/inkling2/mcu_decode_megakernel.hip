@@ -2204,22 +2204,53 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
     __shared__ int32_t s_id[8];
     __shared__ float s_cval[kCandCap];
     __shared__ int32_t s_cid[kCandCap];
+    __shared__ uint32_t s_ban[kInkling2McuMaxBranchBan];
+    __shared__ uint32_t s_ban_n;
+    __shared__ float s_eff_temp;
 
     uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t nb = a->num_blocks;
 
-    if (a->temperature <= 0.0f) {
+    if (tid == 0u) {
+        uint32_t bn = (a->branch_ban_count != nullptr) ? *a->branch_ban_count : 0u;
+        if (bn > kInkling2McuMaxBranchBan) bn = kInkling2McuMaxBranchBan;
+        s_ban_n = bn;
+        for (uint32_t k = 0u; k < bn; ++k) {
+            s_ban[k] = (a->branch_ban_tokens != nullptr) ? a->branch_ban_tokens[k] : UINT32_MAX;
+        }
+        const float boost = (bn > 0u && a->branch_temp_boost != nullptr) ? *a->branch_temp_boost : 0.0f;
+        s_eff_temp = a->temperature + (boost > 0.0f ? boost : 0.0f);
+    }
+    lds_barrier();
+
+    const uint32_t ban_n = s_ban_n;
+    const float eff_temp = s_eff_temp;
+
+    auto is_banned = [&](int32_t id) -> bool {
+        if (ban_n == 0u || id < 0) return false;
+        const uint32_t uid = static_cast<uint32_t>(id);
+        for (uint32_t k = 0u; k < ban_n; ++k) {
+            if (s_ban[k] == uid) return true;
+        }
+        return false;
+    };
+
+    if (eff_temp <= 0.0f) {
+        const uint32_t scan_n = (ban_n > 0u)
+            ? min(nb * kInkling2McuLmTopKPerBlock, kCandCap)
+            : nb;
         float bv = -INFINITY;
         int32_t bi = INT32_MAX;
         bool bad = false;
-        for (uint32_t i = tid; i < nb; i += 256u) {
+        for (uint32_t i = tid; i < scan_n; i += 256u) {
             const float v = a->block_max_val[i];
             const int32_t id = a->block_max_id[i];
-            if (isnan(v) || id < 0) {
+            if (i < nb && (isnan(v) || id < 0)) {
                 bad = true;
-            } else if (isfinite(v) && static_cast<uint32_t>(id) < a->unpadded_vocab &&
+            } else if (isfinite(v) && id >= 0 && static_cast<uint32_t>(id) < a->unpadded_vocab &&
+                       !is_banned(id) &&
                        (v > bv || (v == bv && id < bi))) {
                 bv = v;
                 bi = id;
@@ -2260,6 +2291,10 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
                 __scoped_atomic_store_n(a->loop_continue_flag, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             } else {
                 const uint32_t tok = static_cast<uint32_t>(best_id);
+                if (a->last_input_token != nullptr) *a->last_input_token = a->control_dev[0];
+                if (a->last_pos != nullptr) *a->last_pos = a->control_dev[1];
+                if (a->branch_ban_count != nullptr) *a->branch_ban_count = 0u;
+                if (a->branch_temp_boost != nullptr) *a->branch_temp_boost = 0.0f;
                 a->output_ring[step] = tok;
                 const uint32_t next_step = step + 1u;
                 *a->steps_done = next_step;
@@ -2289,7 +2324,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
             if (i < nb && (isnan(v) || id < 0)) {
                 bad = true;
             }
-            if (isfinite(v) && id >= 0 && static_cast<uint32_t>(id) < a->unpadded_vocab) {
+            if (isfinite(v) && id >= 0 && static_cast<uint32_t>(id) < a->unpadded_vocab && !is_banned(id)) {
                 s_cval[i] = v;
                 s_cid[i] = id;
             } else {
@@ -2326,7 +2361,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
     }
 
     const float max_v = s_cval[0];
-    const float inv_t = 1.0f / a->temperature;
+    const float inv_t = 1.0f / eff_temp;
     const uint32_t eff_k = (a->top_k > 0u && a->top_k < total_cands) ? a->top_k : total_cands;
     float local_z = 0.0f;
     for (uint32_t i = tid; i < kCandCap; i += 256u) {
@@ -2386,6 +2421,10 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
                 }
             }
             const uint32_t tok = static_cast<uint32_t>(chosen);
+            if (a->last_input_token != nullptr) *a->last_input_token = a->control_dev[0];
+            if (a->last_pos != nullptr) *a->last_pos = a->control_dev[1];
+            if (a->branch_ban_count != nullptr) *a->branch_ban_count = 0u;
+            if (a->branch_temp_boost != nullptr) *a->branch_temp_boost = 0.0f;
             a->output_ring[step] = tok;
             const uint32_t next_step = step + 1u;
             *a->steps_done = next_step;
@@ -2401,6 +2440,60 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
                 a->loop_continue_flag, cont ? 1u : 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         }
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+}
+
+extern "C" __global__ __launch_bounds__(256) void shelf_gpu_mcu_inkling2_exl3_conv_snapshot(
+    const Inkling2McuConvSnapArgs* a) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
+    if (a != nullptr && a->states != nullptr && a->snap_conv_buf != nullptr &&
+        a->mode_ptr != nullptr && a->slot_ptr != nullptr && a->pos_ptr != nullptr) {
+        const uint32_t mode = *a->mode_ptr;
+        const uint32_t slot = *a->slot_ptr;
+        const uint32_t pos = *a->pos_ptr;
+        if (slot < a->max_snapshots) {
+            constexpr uint32_t kKvU4 = kInkling2McuKvWidth / 8u;
+            constexpr uint32_t kHidU4 = kInkling2McuHidden / 8u;
+            constexpr uint32_t kRowU4 = kInkling2McuConvSnapRowElems / 8u;
+            constexpr uint32_t kTotalTasks = kInkling2McuVisits * kInkling2McuConvSnapTaps;
+            bf16_t* slot_base = a->snap_conv_buf + static_cast<size_t>(slot) * kInkling2McuConvSnapSlotElems;
+            for (uint32_t task = blockIdx.x; task < kTotalTasks; task += gridDim.x) {
+                const uint32_t visit = task / kInkling2McuConvSnapTaps;
+                const uint32_t tap = task - visit * kInkling2McuConvSnapTaps;
+                const int32_t src_pos = static_cast<int32_t>(pos) - 1 - static_cast<int32_t>(tap);
+                if (src_pos < 0) continue;
+                const uint32_t ring_row = static_cast<uint32_t>(src_pos) & (kInkling2McuHistoryRing - 1u);
+                const Inkling2McuStateDesc& st = a->states[visit];
+                uint4* snap_row = reinterpret_cast<uint4*>(
+                    slot_base + static_cast<size_t>(task) * kInkling2McuConvSnapRowElems);
+                uint4* k_ptr = reinterpret_cast<uint4*>(
+                    st.k_conv + static_cast<size_t>(ring_row) * kInkling2McuKvWidth);
+                uint4* v_ptr = reinterpret_cast<uint4*>(
+                    st.v_conv + static_cast<size_t>(ring_row) * kInkling2McuKvWidth);
+                uint4* a_ptr = reinterpret_cast<uint4*>(
+                    st.attn_conv + static_cast<size_t>(ring_row) * kInkling2McuHidden);
+                uint4* m_ptr = reinterpret_cast<uint4*>(
+                    st.mlp_conv + static_cast<size_t>(ring_row) * kInkling2McuHidden);
+                for (uint32_t i = threadIdx.x; i < kRowU4; i += 256u) {
+                    uint4* state_elem = nullptr;
+                    if (i < kKvU4) {
+                        state_elem = k_ptr + i;
+                    } else if (i < 2u * kKvU4) {
+                        state_elem = v_ptr + (i - kKvU4);
+                    } else if (i < 2u * kKvU4 + kHidU4) {
+                        state_elem = a_ptr + (i - 2u * kKvU4);
+                    } else {
+                        state_elem = m_ptr + (i - 2u * kKvU4 - kHidU4);
+                    }
+                    if (mode == 0u) {
+                        snap_row[i] = *state_elem;
+                    } else {
+                        *state_elem = snap_row[i];
+                    }
+                }
+            }
+        }
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
