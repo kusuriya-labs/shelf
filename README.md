@@ -9,7 +9,7 @@ AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`、および実験的・実機未検�
 - **プレフィックスの再利用** — Radix Prefix Cache に加え、単一 GPU・単一レプリカでは、オプションの `kv-tier` で VRAM、ホスト RAM、NVMe の 3 階層に保存できます（`--prefix-cache 1`、`--kv-tier-dir`）。
 - **投機デコード** — 対応する Qwen では MTP や DFlash2 と Online N-gram を併用できます。単一 GPU の MTP では既定で有効です。DFlash2 では `--ngram` を指定します。Hy4-flash では DFly2 を使います。
 - **マルチ GPU と配信** — TP / PP と、複数レプリカによるデータ並列（`--data-parallel`）に対応します。`shelf-server` は Chat Completions、ステートレスな Responses API（`POST /v1/responses`）、ツール呼び出し、構造化出力を提供します。量子化ツールは `tools/quantize/` にあります。
-- **画像入力（Qwen4 Vision）** — 対応モデルを単一 GPU で MTP を有効にして使う場合、`shelf-server` に `--vision` を指定すると、Chat Completions でテキストと画像を一緒に送れます。[設定と画像形式](docs/user/server.md#画像入力qwen4-vision--オプトイン)をご覧ください。
+- **画像入力（Qwen4 / Mistral 5）** — 画像対応のモデルで `shelf-server` に `--vision` を指定すると、Chat Completions と [Anthropic Messages](docs/user/server.md#anthropic-messages-api) でテキストと画像を一緒に送れます。[設定と画像形式](docs/user/server.md#画像入力qwen4-vision--オプトイン)をご覧ください。
 
 ## ベンチマーク・起動例（R9700 / ROCm 10.2）
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import os
 import sys
@@ -400,14 +401,15 @@ class TestAnthropicProtocolParsing(unittest.TestCase):
             ],
         ]
         for messages in bad_cases:
-            with self.subTest(messages=messages), self.assertRaises(OpenAIProtocolError) as ctx:
-                parse_anthropic_request({
-                    "model": "shelf-test",
-                    "max_tokens": 64,
-                    "messages": messages,
-                })
-            self.assertEqual(ctx.exception.status, 400)
-        self.assertIn("image", ctx.exception.message.lower())
+            with self.subTest(messages=messages):
+                with self.assertRaises(OpenAIProtocolError) as ctx:
+                    parse_anthropic_request({
+                        "model": "shelf-test",
+                        "max_tokens": 64,
+                        "messages": messages,
+                    })
+                self.assertEqual(ctx.exception.status, 400)
+                self.assertIn("image", ctx.exception.message.lower())
 
     def test_missing_or_invalid_max_tokens_rejected(self):
         for extra in ({}, {"max_tokens": 0}, {"max_tokens": -5}, {"max_tokens": True}):
@@ -535,7 +537,7 @@ class TestAuthAndAnthropicHTTP(unittest.IsolatedAsyncioTestCase):
 
     async def test_messages_size_error(self):
         client, _, _ = await self._make_client()
-        r = await client.post("/v1/messages", data=b" " * (16 * 1024 * 1024 + 1))
+        r = await client.post("/v1/messages", data=io.BytesIO(b" " * (16 * 1024 * 1024 + 1)))
         self.assertEqual(r.status, 413)
         error = (await r.json())["error"]
         self.assertEqual(error["type"], "request_too_large")

@@ -14,7 +14,7 @@ from .openai_protocol import (
 )
 from .vision_encoder import (
     ALLOWED_IMAGE_MEDIA_TYPES,
-    decode_base64_image_bytes,
+    validate_base64_image_syntax,
 )
 
 _ALLOWED_TOP_LEVEL = frozenset({
@@ -117,7 +117,7 @@ def parse_anthropic_image_block(block: dict[str, Any], param: str) -> dict[str, 
         )
     data = source.get("data")
     try:
-        decode_base64_image_bytes(data)
+        validate_base64_image_syntax(data)
     except ValueError as exc:
         raise OpenAIProtocolError(
             str(exc),

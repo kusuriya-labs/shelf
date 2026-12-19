@@ -89,6 +89,10 @@ Chat Completions、Responses、Messages は本文長が既知で 16 MiB を超�
 
 HTTP サーバーは `handler_cancellation=True` で起動する。SSE の出力待ちでも切断時に生成処理へキャンセルが伝わり、ストリームを `finally` で閉じる。Messages の正常終了は `message_delta` と `message_stop`、配信開始後の異常終了は `error` で通知する。
 
+Messages の `user` に含まれる base64 画像は、テキストとの順序を保って `image_url` に変換する。構文とデコード後のサイズを検査し、`ChatService` の準備時に画像ごとに 1 回デコードして、宣言された MIME と実形式を照合する。
+
+JSON と SSE の両方で `prepare_async` が画像ペイロードを登録する。キャンセル時は登録済みのファイルを回収し、キャンセル後に登録されたファイルは登録時に削除する。SSE では `handle_messages` が準備直後からレプリカの確認、ヘッダー送信、ストリーム終了までを `finally` で囲む。`ChatService.stream` と重複して削除しても、ファイルや専用ディレクトリが既にない場合はエラーにしない。
+
 ## Mistral 5 Vision と stdio ペイロード契約
 
 `--vision` を指定すると、compute は画像構成と全層の重み名を確認し、対応時に `vision_supported=true`、`vision_gpu=false`、`vision_payload_format=SHLFMM01` を通知する。サーバーは Tekken と画像設定の一致、重みの形と型を検査する。テキストのみの起動では画像重みを展開しない。
@@ -224,4 +228,4 @@ compute は request が完了するたびに stderr へ 1 行を出す。server 
 - `Full JSON Schema semantics` は保証しない。非 strict tool の schema は chat template へ
   説明として渡すだけである。strict tool は対応する subset を生成時に制約する。
 - embeddings / audio / realtime API / TLS termination /
-  multi-model hot loading は対象外。Qwen4 Vision は単一 GPU MTP（`TP=1, PP=1`・DFlash2/grammar 非併用・OpenAI Chat Completions の base64 `image_url`）のオプトイン構成のみ対応する。
+  multi-model hot loading は対象外。Qwen4 Vision は単一 GPU MTP（`TP=1, PP=1`・DFlash2/grammar 非併用・Chat Completions または Messages の base64 画像）のオプトイン構成のみ対応する。

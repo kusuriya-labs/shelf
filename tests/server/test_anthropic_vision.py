@@ -4,7 +4,8 @@ import asyncio
 import base64
 import io
 import json
-import os
+import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from PIL import Image
 
@@ -24,9 +25,16 @@ from mistral5_mini_fixture import generate_mini_checkpoint
 from serverlib.chat_service import ChatService
 from serverlib.compute_client import ComputeCapabilities
 from serverlib.mistral5_vision import Mistral5VisionEncoder
-from serverlib.vision_encoder import Qwen4VisionEncoder, VisionConfig
+from serverlib.replica_router import ReplicaRouter
+from serverlib.vision_encoder import (
+    MM_HEADER_STRUCT,
+    MM_HEADER_V2_STRUCT,
+    Qwen4VisionEncoder,
+    VisionConfig,
+    cleanup_mm_payload,
+)
 from shelf_chat.tekken import TekkenV15Tokenizer
-from shelf_server import create_app, handle_messages
+from shelf_server import _http_runner, create_app, handle_messages
 
 
 def _png(color=(255, 0, 0), size=(64, 64)) -> bytes:
@@ -107,11 +115,11 @@ def _qwen_config() -> VisionConfig:
 
 
 class _Compute:
-    def __init__(self, vision_supported: bool = True):
+    def __init__(self, model):
         self.capabilities = ComputeCapabilities(
-            vision_supported=vision_supported,
-            vision_gpu=vision_supported,
-            vision_payload_format="SHLFMM02" if vision_supported else "none",
+            vision_supported=True,
+            vision_gpu=model == "qwen4",
+            vision_payload_format="SHLFMM02" if model == "qwen4" else "SHLFMM01",
         )
         self.inflight = 0
         self.queued = 0
@@ -125,9 +133,19 @@ class _Compute:
 
     def _record(self, prompt_ids, kwargs):
         self.calls.append({"prompt_ids": list(prompt_ids), "kwargs": dict(kwargs)})
-        path = kwargs.get("mm_payload_path")
-        if path:
-            assert Path(path).is_file()
+        path = Path(kwargs["mm_payload_path"])
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        qwen = self.capabilities.vision_gpu
+        header = MM_HEADER_V2_STRUCT if qwen else MM_HEADER_STRUCT
+        with path.open("rb") as payload:
+            magic, version, count, _, length, *_ = header.unpack(payload.read(header.size))
+            assert magic == self.capabilities.vision_payload_format.encode()
+            assert version == (2 if qwen else 1)
+            assert length == len(prompt_ids)
+            positions = [i for i, token in enumerate(prompt_ids) if token == (248056 if qwen else 10)]
+            assert count == len(positions) > 0
+            assert struct.unpack(f"<{count}I", payload.read(4 * count)) == tuple(positions)
 
     async def generate(self, prompt_ids, max_new_tokens, **kwargs):
         self._record(prompt_ids, kwargs)
@@ -151,7 +169,7 @@ def mistral_mini(tmp_path_factory):
 
 
 @pytest.fixture(params=["qwen4", "mistral5"])
-def backend(request, tmp_path):
+def backend(request, tmp_path, monkeypatch):
     if request.param == "qwen4":
         tokenizer = _QwenTokenizer()
         encoder = Qwen4VisionEncoder("/nonexistent", _qwen_config(), gpu_mode=True)
@@ -161,7 +179,7 @@ def backend(request, tmp_path):
         root, tokenizer = request.getfixturevalue("mistral_mini")
         encoder = Mistral5VisionEncoder(root, tokenizer)
         model = "mistral5"
-    compute = _Compute()
+    compute = _Compute(model)
     if model == "mistral5":
         service = ChatService(
             tokenizer,
@@ -182,20 +200,17 @@ def backend(request, tmp_path):
             supports_reasoning=False,
             vision_encoder=encoder,
         )
-    original_write = encoder.expand_prompt_and_write_payload
 
-    def write_in_tmp(ids, encoded, *, shm_dir=None):
-        return original_write(ids, encoded, shm_dir=str(tmp_path))
+    def private_dir(*, prefix, dir):
+        return tempfile.mkdtemp(prefix=prefix, dir=tmp_path)
 
-    encoder.expand_prompt_and_write_payload = write_in_tmp
-    yield SimpleNamespace(
+    monkeypatch.setattr("serverlib.vision_encoder.tempfile", SimpleNamespace(mkdtemp=private_dir))
+    return SimpleNamespace(
         service=service,
         compute=compute,
         encoder=encoder,
-        tokenizer=tokenizer,
         model=model,
         tmp_path=tmp_path,
-        original_write=original_write,
     )
 
 
@@ -226,13 +241,18 @@ def test_anthropic_messages_real_png_stream_modes_and_image_order(backend):
                 body = await response.text()
                 assert response.status == 200, body
                 if stream:
-                    assert "message_start" in body
-                    assert "message_stop" in body
+                    assert response.content_type == "text/event-stream"
+                    assert "event: message_start" in body
+                    assert "event: message_stop" in body
+                    assert "event: error" not in body
                 else:
                     assert json.loads(body)["type"] == "message"
                 assert list(backend.tmp_path.iterdir()) == []
 
-    asyncio.run(check())
+    with mock.patch("serverlib.vision_encoder.base64.b64decode", wraps=base64.b64decode) as decode:
+        asyncio.run(check())
+        assert decode.call_count == 4
+    assert len(backend.compute.calls) == 2
     assert seen == [[first, second], [first, second]]
 
 
@@ -241,6 +261,8 @@ def test_anthropic_messages_reject_svg_mime_spoof_and_bad_base64(backend):
     svg = b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"
     blocks = [
         _image_block(svg, "image/svg+xml"),
+        _image_block(svg, "image/png"),
+        {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
         _image_block(raw, "image/jpeg"),
         {
             "type": "image",
@@ -290,83 +312,156 @@ def test_anthropic_messages_reject_images_when_vision_is_disabled(backend):
     asyncio.run(check())
 
 
-def test_b77_1_cancel_during_prepare_and_response_prepare_failure(tmp_path):
-    tokenizer = _QwenTokenizer()
-    compute = _Compute()
-    encoder = Qwen4VisionEncoder("/nonexistent", _qwen_config(), gpu_mode=True)
-    service = ChatService(
-        tokenizer,
-        compute,
-        "qwen4",
-        max_seq_len=4096,
-        supports_reasoning=False,
-        vision_encoder=encoder,
-    )
-    raw = _png()
-    payload_paths = []
-    original_write = encoder.expand_prompt_and_write_payload
-
-    def recording_write(ids, encoded, *, shm_dir=None):
-        private_dir = tempfile.mkdtemp(
-            prefix=f"shelf_mm_{os.getuid()}_{os.getpid()}_",
-            dir=tmp_path,
-        )
-        result = original_write(ids, encoded, shm_dir=private_dir)
-        payload_paths.append(result[1])
-        return result
-
-    encoder.expand_prompt_and_write_payload = recording_write
-    prepared_ready = threading.Event()
-    release_prepare = threading.Event()
-    prepare_done = threading.Event()
-    original_prepare = service.prepare
-
-    def delayed_prepare(chat, **kwargs):
-        prepared = original_prepare(chat, **kwargs)
-        prepared_ready.set()
-        try:
-            release_prepare.wait(timeout=5)
-        finally:
-            prepare_done.set()
-        return prepared
-
-    service.prepare = delayed_prepare
-    body = _request("qwen4", [raw], True)
+def test_messages_reject_assistant_and_tool_result_images(backend):
+    image = _image_block(_png())
+    user = {"role": "user", "content": "describe"}
+    tool = {"type": "tool_use", "id": "t", "name": "read", "input": {}}
+    result = {"type": "tool_result", "tool_use_id": "t", "content": [image]}
+    cases = [
+        ([user, {"role": "assistant", "content": [image]}, user], "user messages"),
+        ([user, {"role": "assistant", "content": [tool]},
+          {"role": "user", "content": [result]}], "image blocks in tool_result"),
+    ]
 
     async def check():
-        app = create_app(service, compute)
-        request = make_mocked_request("POST", "/v1/messages", app=app)
-        request.read = mock.AsyncMock(return_value=json.dumps(body).encode("utf-8"))
-        task = asyncio.create_task(handle_messages(request))
-        async with asyncio.timeout(5):
-            while not prepared_ready.is_set():
-                await asyncio.sleep(0.005)
-        assert payload_paths
-        assert Path(payload_paths[0]).is_file()
+        app = create_app(backend.service, backend.compute)
+        async with TestClient(TestServer(app)) as client:
+            for messages, reason in cases:
+                for stream in (False, True):
+                    body = _request(backend.model, [], stream)
+                    body["messages"] = messages
+                    response = await client.post("/v1/messages", json=body)
+                    assert response.status == 400
+                    assert reason in (await response.json())["error"]["message"]
+        assert not backend.compute.calls
+        assert not list(backend.tmp_path.iterdir())
+
+    asyncio.run(check())
+
+
+def test_messages_png_body_limit(backend):
+    async def check():
+        app = create_app(backend.service, backend.compute)
+        async with TestClient(TestServer(app)) as client:
+            for stream in (False, True):
+                body = json.dumps(_request(backend.model, [_png()], stream)).encode()
+                limit = body.ljust(16 * 1024 * 1024)
+                response = await client.post("/v1/messages", data=io.BytesIO(limit))
+                assert response.status == 200, await response.text()
+                await response.read()
+                response = await client.post("/v1/messages", data=io.BytesIO(limit + b" "))
+                assert response.status == 413
+                assert (await response.json())["error"]["type"] == "request_too_large"
+        assert len(backend.compute.calls) == 2
+        assert not list(backend.tmp_path.iterdir())
+
+    asyncio.run(check())
+
+
+def _stream_request(backend, compute=None):
+    app = create_app(backend.service, backend.compute if compute is None else compute)
+    request = make_mocked_request("POST", "/v1/messages", app=app)
+    body = _request(backend.model, [_png()], True)
+    request.read = mock.AsyncMock(return_value=json.dumps(body).encode())
+    return request
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_cancel_during_payload_registration(backend, registered):
+    ready = threading.Event()
+    release = threading.Event()
+    prepare = backend.service.prepare
+
+    def delayed_prepare(chat, *, cancel_event, register_mm_path):
+        def register(path):
+            if registered:
+                register_mm_path(path)
+            ready.set()
+            assert release.wait(10)
+            if not registered:
+                register_mm_path(path)
+
+        return prepare(chat, cancel_event=cancel_event, register_mm_path=register)
+
+    backend.service.prepare = delayed_prepare
+
+    async def check():
+        task = asyncio.create_task(handle_messages(_stream_request(backend)))
         try:
+            assert await asyncio.to_thread(ready.wait, 5)
+            path, = backend.tmp_path.glob("*/*.bin")
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+            if registered:
+                assert not path.parent.exists()
         finally:
-            release_prepare.set()
-        assert await asyncio.to_thread(prepare_done.wait, 5)
-        await asyncio.sleep(0.1)
-        assert list(tmp_path.iterdir()) == []
+            release.set()
 
-        service.prepare = original_prepare
-        request = make_mocked_request("POST", "/v1/messages", app=app)
-        request.read = mock.AsyncMock(return_value=json.dumps(body).encode("utf-8"))
-        with mock.patch.object(
-            web.StreamResponse,
-            "prepare",
-            side_effect=ConnectionResetError("client closed"),
-        ):
-            with pytest.raises(ConnectionResetError):
-                await handle_messages(request)
-        assert len(payload_paths) == 2
-        for path in payload_paths:
-            assert not Path(path).exists()
-            assert not Path(path).parent.exists()
-        assert list(tmp_path.iterdir()) == []
+    asyncio.run(check())
+    assert not list(backend.tmp_path.iterdir())
+    assert not backend.compute.calls
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "prepare", "first_write"])
+def test_payload_cleanup_before_stream_iteration(backend, failure):
+    async def check():
+        if failure == "unavailable":
+            router = mock.Mock(spec=ReplicaRouter)
+            router.is_alive.return_value = False
+            request = _stream_request(backend, router)
+            assert (await handle_messages(request)).status == 503
+        elif failure == "prepare":
+            with mock.patch.object(web.StreamResponse, "prepare", side_effect=ConnectionResetError):
+                with pytest.raises(ConnectionResetError):
+                    await handle_messages(_stream_request(backend))
+        else:
+            with (
+                mock.patch.object(web.StreamResponse, "prepare", return_value=None),
+                mock.patch.object(web.StreamResponse, "write", side_effect=BrokenPipeError) as write,
+            ):
+                await handle_messages(_stream_request(backend))
+                write.assert_awaited_once()
+        assert not backend.compute.calls
+        assert not list(backend.tmp_path.iterdir())
+
+    with mock.patch("shelf_server.cleanup_mm_payload", wraps=cleanup_mm_payload) as cleanup:
+        asyncio.run(check())
+        cleanup.assert_called_once()
+        assert cleanup.call_args.args[0]
+
+
+def test_messages_disconnect_waiting_for_first_token(backend):
+    async def check():
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def stalled(prompt_ids, max_new_tokens, **kwargs):
+            backend.compute._record(prompt_ids, kwargs)
+            started.set()
+            try:
+                await asyncio.Future()
+                yield {}
+            finally:
+                cancelled.set()
+
+        backend.compute.generate_stream_batched = stalled
+        runner = _http_runner(create_app(backend.service, backend.compute))
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            url = f"http://127.0.0.1:{runner.addresses[0][1]}/v1/messages"
+            async with ClientSession() as client, asyncio.timeout(5):
+                response = await client.post(url, json=_request(backend.model, [_png()], True))
+                assert response.status == 200
+                await started.wait()
+                path, = backend.tmp_path.glob("*/*.bin")
+                response.close()
+                await cancelled.wait()
+                while path.parent.exists():
+                    await asyncio.sleep(0.01)
+        finally:
+            await runner.cleanup()
+        assert not list(backend.tmp_path.iterdir())
 
     asyncio.run(check())

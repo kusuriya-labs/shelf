@@ -9,7 +9,7 @@ Shelf is a lightweight LLM inference engine built from scratch for AMD RDNA4 GPU
 - **Prefix reuse** — In addition to the radix prefix cache, the optional `kv-tier` backend supports 3 storage tiers (VRAM, host RAM, and NVMe) on a single GPU with one replica (`--prefix-cache 1`, `--kv-tier-dir`).
 - **Speculative decoding** — Supported Qwen models can combine online N-gram speculation with MTP or DFlash2. It is enabled by default for single-GPU MTP. Use `--ngram` with DFlash2. Hy4-flash uses DFly2.
 - **Multi-GPU inference and serving** — Shelf supports TP / PP and data parallelism across replicas (`--data-parallel`). The `shelf-server` API supports Chat Completions, stateless Responses (`POST /v1/responses`), tool calling, and structured outputs. Quantization tools are in `tools/quantize/`.
-- **Image input (Qwen4 Vision)** — On a single GPU with MTP enabled, start `shelf-server` with `--vision` to send images alongside text in Chat Completions. See [setup and supported image formats](docs/user/server.md#画像入力qwen4-vision--オプトイン).
+- **Image input (Qwen4 / Mistral 5)** — Start `shelf-server` with `--vision` and a vision-capable model to send images alongside text in Chat Completions and [Anthropic Messages](docs/user/server.md#anthropic-messages-api). See [setup and supported image formats](docs/user/server.md#画像入力qwen4-vision--オプトイン).
 
 ## Benchmarks & Launch Examples (R9700 / ROCm 10.2)
 

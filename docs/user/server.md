@@ -35,7 +35,7 @@ http://127.0.0.1:8123/v1
 
 各 POST エンドポイントは UTF-8 の JSON を受け付ける。Chat Completions、Responses、Messages の本文は 16 MiB が上限で、超過時は HTTP 413、不正な UTF-8 または JSON には HTTP 400 を返す。SystemOne の上限は 1 MiB で、超過時は HTTP 400 を返す。
 
-embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。画像入力（Qwen4 / Mistral 5）は既定で無効であり、`--vision`（または `SHELF_VISION=1`）で明示的に有効化した場合のみ OpenAI Chat Completions の `image_url`（base64 データ URL のみ）に対応する。
+embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。画像入力（Qwen4 / Mistral 5）は既定で無効であり、`--vision`（または `SHELF_VISION=1`）で有効にすると、OpenAI Chat Completions の `image_url`（base64 データ URL）と [Anthropic Messages](#anthropic-messages-api) の `image` ブロックを利用できる。
 
 依存は Python / `aiohttp` / `transformers==5.14.1` / `jinja2` である。
 構造化出力には `xgrammar==0.2.9` が必要である。未導入でも通常の request は利用できる。
@@ -790,7 +790,9 @@ curl -N http://127.0.0.1:8123/v1/messages \
   -d '{"model":"shelf","max_tokens":256,"stream":true,"messages":[{"role":"user","content":"こんにちは"}]}'
 ```
 
-- `system` は文字列または text ブロックの配列で指定する。画像には対応しない。`stop_sequences` は最大 64 件で、一致すると `stop_reason` が `stop_sequence` になり、停止文字列を返す。
+- Qwen4 と Mistral 5 で `--vision` を有効にすると、JSON と SSE のどちらでも `user` の `content` 配列にテキストと複数の画像を指定できる。画像は `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}` の形で、`data` に画像の base64 文字列だけを入れる。
+- [画像形式とサイズの制限](#画像入力qwen4-vision--オプトイン)は Chat Completions と共通。外部 URL、SVG、実際の形式と異なる MIME、無効な base64、画像入力が無効な構成、`assistant`・`system`・`tool_result` 内の画像は SSE 開始前に HTTP 400 で拒否する。HTTP 本文が 16 MiB を超えると HTTP 413 を返す。
+- `system` は文字列または text ブロックの配列で指定する。`stop_sequences` は最大 64 件で、一致すると `stop_reason` が `stop_sequence` になり、停止文字列を返す。
 - 思考出力は既定で無効である。対応モデルでは `"thinking":{"type":"enabled","budget_tokens":128}` のように指定する。Shelf では `max_tokens` 未満の正の整数を予算に使える。思考ブロックは署名なしで返す。`signature` 付きの履歴、`adaptive`、思考とツール強制の併用には HTTP 400 を返す。
 - カスタムツールは `name` と `input_schema` で定義する。`tool_choice.type` は `auto`、`none`、`any`、`tool`（`name` 必須）に対応する。`strict: true` と `disable_parallel_tool_use: true` は HTTP 400 になる。応答の各 `tool_use.id` に対応する `tool_result.tool_use_id` を次の user メッセージの先頭に 1 件ずつ含める。
 - `metadata`、`anthropic_version`、`service_tier`、ブロックやツールの `cache_control` は推論やキャッシュ制御には使わない。トップレベルの `cache_control` や `output_config` など未対応の項目には HTTP 400 を返す。

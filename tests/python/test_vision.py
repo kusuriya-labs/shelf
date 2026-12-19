@@ -312,6 +312,12 @@ class VisionProtocolAndMathTests(unittest.TestCase):
         finally:
             cleanup_mm_payload(str(path))
         self.assertFalse(path.parent.exists())
+        path = Path(write_mm_payload_v2(**args))
+        path.unlink()
+        with self.assertNoLogs(level="ERROR"):
+            cleanup_mm_payload(str(path))
+            cleanup_mm_payload(str(path))
+        self.assertFalse(path.parent.exists())
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / "shelf_mm_existing.bin.tmp"
             marker.write_bytes(b"keep")

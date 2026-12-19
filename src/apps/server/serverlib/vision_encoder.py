@@ -213,7 +213,7 @@ def dequant_exl3_cpu(
     return w.T.contiguous()
 
 
-def _validate_base64_syntax(data_b64: str) -> str:
+def validate_base64_image_syntax(data_b64: str) -> str:
     if not isinstance(data_b64, str) or not data_b64.strip():
         raise ValueError("base64 image data must be a non-empty string")
     compact = "".join(data_b64.split())
@@ -245,7 +245,7 @@ def validate_data_url_image_syntax(url: str) -> str:
     media_type = match.group(1).lower()
     if media_type not in ALLOWED_IMAGE_MEDIA_TYPES:
         raise ValueError(f"unsupported image media_type: {media_type!r}")
-    _validate_base64_syntax(match.group(2))
+    validate_base64_image_syntax(match.group(2))
     return media_type
 
 
@@ -271,7 +271,7 @@ def parse_data_url_image(url: str) -> tuple[str, bytes]:
 
 def decode_base64_image_bytes(data_b64: str) -> bytes:
     """Decode base64 image bytes with strict size limit."""
-    compact = _validate_base64_syntax(data_b64)
+    compact = validate_base64_image_syntax(data_b64)
     try:
         raw = base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError) as exc:
@@ -730,7 +730,7 @@ def cleanup_mm_payload(path: str | None) -> None:
     try:
         os.unlink(path)
     except FileNotFoundError:
-        return
+        pass
     except OSError:
         logging.exception("画像ペイロードを削除できませんでした")
         return
@@ -738,6 +738,8 @@ def cleanup_mm_payload(path: str | None) -> None:
     if os.path.basename(parent).startswith(_mm_dir_prefix()):
         try:
             os.rmdir(parent)
+        except FileNotFoundError:
+            pass
         except OSError:
             logging.exception("画像の一時ディレクトリを削除できませんでした")
 
