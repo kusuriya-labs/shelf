@@ -51,6 +51,15 @@ bool save_f32_vector(const std::string& path, const std::vector<float>& vec) {
     return out.good();
 }
 
+bool load_sidecar_weights(const std::string& path, inkling2::Inkling2McuSidecarWeights& out) {
+    out = inkling2::Inkling2McuSidecarWeights{};
+    if (path.empty()) return true;
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    in.read(reinterpret_cast<char*>(&out), static_cast<std::streamsize>(sizeof(out)));
+    return in.gcount() == static_cast<std::streamsize>(sizeof(out));
+}
+
 inkling2::Inkling2McuMetaPolicy parse_policy(const nlohmann::json& j) {
     inkling2::Inkling2McuMetaPolicy pol{};
     if (!j.is_object()) return pol;
@@ -88,7 +97,116 @@ inkling2::Inkling2McuMetaPolicy parse_policy(const nlohmann::json& j) {
     u32("snap_interval", pol.snap_interval);
     u32("branch_max_ban", pol.branch_max_ban);
     f32("branch_temp_boost", pol.branch_temp_boost);
+    u32("anchor_step", pol.anchor_step);
     return pol;
+}
+
+inkling2::Inkling2McuLatentPolicy parse_latent_policy(const nlohmann::json& j) {
+    inkling2::Inkling2McuLatentPolicy lp{};
+    lp.start_cos_th = -2.0f;
+    lp.stop_cos_th = 2.0f;
+    if (!j.is_object()) return lp;
+    auto u32 = [&](const char* k, uint32_t& dst) {
+        if (j.contains(k) && j[k].is_number_unsigned()) dst = j[k].get<uint32_t>();
+        else if (j.contains(k) && j[k].is_number_integer()) dst = static_cast<uint32_t>(j[k].get<int64_t>());
+    };
+    auto f32 = [&](const char* k, float& dst) {
+        if (j.contains(k) && j[k].is_number()) dst = j[k].get<float>();
+    };
+    u32("mode", lp.mode);
+    u32("max_extra_passes", lp.max_extra_passes);
+    u32("think_only", lp.think_only);
+    u32("min_think_step", lp.min_think_step);
+    u32("max_think_step", lp.max_think_step);
+    f32("start_cos_th", lp.start_cos_th);
+    f32("start_delta_th", lp.start_delta_th);
+    f32("start_h_th", lp.start_h_th);
+    f32("stop_cos_th", lp.stop_cos_th);
+    f32("stop_delta_th", lp.stop_delta_th);
+    f32("diverge_ratio", lp.diverge_ratio);
+    f32("damp_beta", lp.damp_beta);
+    f32("loop_cd_alpha", lp.loop_cd_alpha);
+    f32("probe_start_th", lp.probe_start_th);
+    f32("probe_stop_th", lp.probe_stop_th);
+    f32("probe_bias", lp.probe_bias);
+    return lp;
+}
+
+nlohmann::json latent_state_to_json(const inkling2::Inkling2McuLatentState& ls) {
+    nlohmann::json j;
+    j["cur_extra"] = ls.cur_extra;
+    j["total_extra_passes"] = ls.total_extra_passes;
+    j["looped_tokens"] = ls.looped_tokens;
+    j["total_tokens"] = ls.total_tokens;
+    j["stopped_by_converge"] = ls.stopped_by_converge;
+    j["stopped_by_diverge"] = ls.stopped_by_diverge;
+    j["stopped_by_cap"] = ls.stopped_by_cap;
+    j["cd_applied_tokens"] = ls.cd_applied_tokens;
+    j["cos_mean"] = ls.total_tokens > 0u ? (ls.cos_sum / static_cast<float>(ls.total_tokens)) : 0.0f;
+    j["delta_mean"] = ls.total_tokens > 0u ? (ls.delta_sum / static_cast<float>(ls.total_tokens)) : 0.0f;
+    j["extra_cos_mean"] = ls.total_extra_passes > 0u
+        ? (ls.extra_cos_sum / static_cast<float>(ls.total_extra_passes)) : 0.0f;
+    j["extra_delta_mean"] = ls.total_extra_passes > 0u
+        ? (ls.extra_delta_sum / static_cast<float>(ls.total_extra_passes)) : 0.0f;
+    j["last_cos"] = ls.last_cos;
+    j["last_delta"] = ls.last_delta;
+    j["last_probe"] = ls.last_probe;
+    return j;
+}
+
+inkling2::Inkling2McuSidecarPolicy parse_sidecar_policy(const nlohmann::json& j) {
+    inkling2::Inkling2McuSidecarPolicy sp{};
+    sp.eval_interval = 16u;
+    sp.budget_tokens = 2048u;
+    sp.alpha_max = 0.08f;
+    sp.alpha_ema = 0.25f;
+    sp.th_stop = 0.5f;
+    sp.th_rewind = 0.5f;
+    sp.th_abstain = 0.5f;
+    if (!j.is_object()) return sp;
+    auto u32 = [&](const char* k, uint32_t& dst) {
+        if (j.contains(k) && j[k].is_number_unsigned()) dst = j[k].get<uint32_t>();
+        else if (j.contains(k) && j[k].is_number_integer()) dst = static_cast<uint32_t>(j[k].get<int64_t>());
+    };
+    auto f32 = [&](const char* k, float& dst) {
+        if (j.contains(k) && j[k].is_number()) dst = j[k].get<float>();
+    };
+    u32("enabled", sp.enabled);
+    u32("eval_interval", sp.eval_interval);
+    u32("budget_tokens", sp.budget_tokens);
+    u32("stop_min_t", sp.stop_min_t);
+    u32("rewind_min_t", sp.rewind_min_t);
+    u32("abstain_min_t", sp.abstain_min_t);
+    u32("enable_alpha", sp.enable_alpha);
+    u32("enable_stop", sp.enable_stop);
+    u32("enable_rewind", sp.enable_rewind);
+    u32("enable_abstain", sp.enable_abstain);
+    f32("alpha_max", sp.alpha_max);
+    f32("alpha_ema", sp.alpha_ema);
+    f32("th_stop", sp.th_stop);
+    f32("th_rewind", sp.th_rewind);
+    f32("th_abstain", sp.th_abstain);
+    f32("hard_t_cap_ratio", sp.hard_t_cap_ratio);
+    return sp;
+}
+
+nlohmann::json sidecar_state_to_json(const inkling2::Inkling2McuSidecarState& ss) {
+    nlohmann::json j;
+    j["eval_count"] = ss.eval_count;
+    j["trace_count"] = ss.trace_count;
+    j["last_eval_t"] = ss.last_eval_t;
+    j["steps_since_progress"] = ss.steps_since_progress;
+    j["alpha_cur"] = ss.alpha_cur;
+    j["last_p_alpha"] = ss.last_p_alpha;
+    j["last_p_stop"] = ss.last_p_stop;
+    j["last_p_rewind"] = ss.last_p_rewind;
+    j["last_p_abstain"] = ss.last_p_abstain;
+    j["cos_ema"] = ss.cos_ema;
+    j["delta_ema"] = ss.delta_ema;
+    j["h_ema"] = ss.h_ema;
+    j["m_ema"] = ss.m_ema;
+    j["h3cos_ema"] = ss.h3cos_ema;
+    return j;
 }
 
 nlohmann::json meta_state_to_json(const inkling2::Inkling2McuMetaState& st) {
@@ -280,7 +398,11 @@ int run_inkling2_meta_batch(int argc, char** argv) {
         const uint32_t top_k = job.value("top_k", 0u);
         const uint64_t seed = job.value("seed", 42ull);
         const bool stop_on_meta = job.value("stop_on_meta_decision", true);
+        const bool think_stop_to_answer = job.value("think_stop_to_answer", false);
         const std::string v40_out_path = job.value("v40_out_path", std::string(""));
+        const std::string sidecar_weights_path = job.value("sidecar_weights_path", std::string(""));
+        const std::string sidecar_trace_meta_path = job.value("sidecar_trace_meta_path", std::string(""));
+        const std::string sidecar_trace_du_path = job.value("sidecar_trace_du_path", std::string(""));
         const bool include_ring = job.value("include_ring", false);
 
         inkling2::Inkling2McuMetaPolicy pol =
@@ -291,11 +413,27 @@ int run_inkling2_meta_batch(int argc, char** argv) {
         }
         std::vector<float> mid_w;
         std::vector<float> recov_w;
+        std::vector<float> latent_w;
         const std::string mid_path = job.value("mid_probe_path", std::string(""));
         const std::string recov_path = job.value("recov_probe_path", std::string(""));
+        const std::string latent_path = job.value("latent_probe_path", std::string(""));
         if (!load_f32_vector(mid_path, inkling2::kInkling2McuHidden, mid_w) ||
-            !load_f32_vector(recov_path, inkling2::kInkling2McuHidden, recov_w)) {
+            !load_f32_vector(recov_path, inkling2::kInkling2McuHidden, recov_w) ||
+            !load_f32_vector(latent_path, inkling2::kInkling2McuHidden, latent_w)) {
             std::fprintf(stderr, "inkling2 --meta-batch: failed to load probe weights for %s\n", job_id.c_str());
+            exit_code = 1;
+            break;
+        }
+        const inkling2::Inkling2McuLatentPolicy lpol =
+            job.contains("latent_loop") ? parse_latent_policy(job["latent_loop"])
+                                        : inkling2::Inkling2McuLatentPolicy{};
+        const inkling2::Inkling2McuSidecarPolicy scpol =
+            job.contains("sidecar") ? parse_sidecar_policy(job["sidecar"])
+                                    : inkling2::Inkling2McuSidecarPolicy{};
+        inkling2::Inkling2McuSidecarWeights scw{};
+        const bool has_scw = !sidecar_weights_path.empty();
+        if (has_scw && !load_sidecar_weights(sidecar_weights_path, scw)) {
+            std::fprintf(stderr, "inkling2 --meta-batch: failed to load sidecar weights for %s\n", job_id.c_str());
             exit_code = 1;
             break;
         }
@@ -316,6 +454,12 @@ int run_inkling2_meta_batch(int argc, char** argv) {
                 st = exec.configure_recov_probe({}, 0.0f, 0.0f);
             }
         }
+        if (st.ok()) {
+            st = exec.configure_latent_loop(lpol, latent_w);
+        }
+        if (st.ok()) {
+            st = exec.configure_sidecar(scpol, has_scw ? &scw : nullptr);
+        }
         if (!st.ok()) {
             std::fprintf(stderr, "inkling2 --meta-batch: config failed on %s: %s\n",
                          job_id.c_str(), st.message().c_str());
@@ -331,8 +475,17 @@ int run_inkling2_meta_batch(int argc, char** argv) {
             exit_code = 1;
             break;
         }
+        const auto& pf_logits = prefill.value();
+        uint32_t pf_bad = 0u;
+        for (float v : pf_logits) {
+            if (!std::isfinite(v)) ++pf_bad;
+        }
+        if (pf_bad > 0u) {
+            std::fprintf(stderr, "inkling2 --meta-batch: prefill non-finite logits=%u/%zu on %s (prompt_len=%zu)\n",
+                         pf_bad, pf_logits.size(), job_id.c_str(), prompt_ids.size());
+        }
         const uint32_t first_tok = select_first_token(
-            prefill.value(), static_cast<uint32_t>(exec.config().unpadded_vocab),
+            pf_logits, static_cast<uint32_t>(exec.config().unpadded_vocab),
             temperature, top_p, top_k, seed);
 
         nlohmann::json res;
@@ -504,11 +657,87 @@ int run_inkling2_meta_batch(int argc, char** argv) {
                 const auto& bt = bres.value();
                 toks.insert(toks.end(), bt.begin(), bt.end());
             }
+            bool think_stopped = false;
+            uint32_t think_stop_step = 0u;
+            const auto st_after_first = exec.meta_snapshot();
+            const bool want_bridge =
+                (scpol.enabled == 2u)
+                    ? (st_after_first.decision == inkling2::kInkling2McuMetaDecisionStopToAnswer)
+                    : (st_after_first.decision != inkling2::kInkling2McuMetaDecisionContinue);
+            if (think_stop_to_answer && want_bridge && toks.size() + 4u < max_tokens) {
+                const bool already_text =
+                    std::find(toks.begin(), toks.end(), pol.tok_text) != toks.end();
+                const bool ended_eos =
+                    (eos_tok.has_value() && !toks.empty() && toks.back() == *eos_tok);
+                if (!already_text && !ended_eos) {
+                    think_stopped = true;
+                    think_stop_step = static_cast<uint32_t>(toks.size());
+                    constexpr uint32_t kTokMessageModel = 200001u;
+                    std::vector<uint32_t> bridge{toks.back()};
+                    if (toks.back() != pol.tok_end_msg) {
+                        bridge.push_back(pol.tok_end_msg);
+                        toks.push_back(pol.tok_end_msg);
+                    }
+                    bridge.push_back(kTokMessageModel);
+                    toks.push_back(kTokMessageModel);
+                    bridge.push_back(pol.tok_text);
+                    toks.push_back(pol.tok_text);
+                    auto bfw = exec.forward(bridge, inkling2::Executor::Output::Last);
+                    if (!bfw.ok()) {
+                        std::fprintf(stderr, "inkling2 --meta-batch: think_stop bridge failed on %s: %s\n",
+                                     job_id.c_str(), bfw.status().message().c_str());
+                        exit_code = 1;
+                        break;
+                    }
+                    const uint32_t ans_first = select_first_token(
+                        bfw.value(), static_cast<uint32_t>(exec.config().unpadded_vocab),
+                        temperature, top_p, top_k, seed + 7919ull);
+                    toks.push_back(ans_first);
+                    const bool ans_eos = (eos_tok.has_value() && ans_first == *eos_tok);
+                    if (!ans_eos && toks.size() < max_tokens) {
+                        inkling2::Inkling2McuBurstOptions bopts2{};
+                        bopts2.max_steps = max_tokens - static_cast<uint32_t>(toks.size());
+                        bopts2.temperature = temperature;
+                        bopts2.top_p = top_p;
+                        bopts2.top_k = top_k;
+                        bopts2.seed = seed + 7919ull;
+                        bopts2.stop_on_eos = true;
+                        bopts2.stop_on_meta_decision = false;
+                        auto bres2 = exec.decode_burst(ans_first, bopts2);
+                        if (!bres2.ok()) {
+                            std::fprintf(stderr, "inkling2 --meta-batch: answer burst failed on %s: %s\n",
+                                         job_id.c_str(), bres2.status().message().c_str());
+                            exit_code = 1;
+                            break;
+                        }
+                        const auto& bt2 = bres2.value();
+                        toks.insert(toks.end(), bt2.begin(), bt2.end());
+                    }
+                }
+            }
             const double ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t0).count();
             res["tokens"] = toks;
             res["meta"] = meta_state_to_json(exec.meta_snapshot());
+            res["latent"] = latent_state_to_json(exec.latent_loop_snapshot());
+            res["sidecar"] = sidecar_state_to_json(exec.sidecar_snapshot());
+            res["think_stopped"] = think_stopped;
+            res["think_stop_step"] = think_stop_step;
             res["elapsed_ms"] = ms;
+            if (!sidecar_trace_meta_path.empty() || !sidecar_trace_du_path.empty()) {
+                std::vector<float> t_meta;
+                std::vector<float> t_du;
+                const Status tst = exec.sidecar_trace_snapshot(t_meta, t_du);
+                if (tst.ok() && !t_meta.empty()) {
+                    const bool ok_m = sidecar_trace_meta_path.empty() || save_f32_vector(sidecar_trace_meta_path, t_meta);
+                    const bool ok_d = sidecar_trace_du_path.empty() || save_f32_vector(sidecar_trace_du_path, t_du);
+                    res["sidecar_trace_saved"] = (ok_m && ok_d);
+                    res["sidecar_trace_rows"] = t_meta.size() / ::shelf::runtime::gpu_mcu::kMcuSidecarTraceMetaCols;
+                } else {
+                    res["sidecar_trace_saved"] = false;
+                    res["sidecar_trace_rows"] = 0u;
+                }
+            }
             if (!v40_out_path.empty()) {
                 auto v40_res = exec.mid_v40_mean_snapshot();
                 if (v40_res.ok() && !v40_res.value().empty()) {

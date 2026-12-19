@@ -90,6 +90,12 @@ __device__ __forceinline__ void mcu_meta_commit_step(
         (__scoped_atomic_load_n(a->loop_continue_flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0u);
     if (a->host_mirror != nullptr && sync_host) {
         *a->host_mirror = *st;
+        if (a->latent_host_mirror != nullptr && a->latent_state != nullptr) {
+            *a->latent_host_mirror = *a->latent_state;
+        }
+        if (a->sidecar_host_mirror != nullptr && a->sidecar_state != nullptr) {
+            *a->sidecar_host_mirror = *a->sidecar_state;
+        }
         __threadfence_system();
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
@@ -182,6 +188,12 @@ __device__ __forceinline__ void mcu_meta_exec_rewind_256(
             a->meta_ring[rslot] = fr;
             st->ring_write_pos = wpos + 1u;
         }
+        if (a->sidecar_state != nullptr) {
+            a->sidecar_state->pending_action = 0u;
+            a->sidecar_state->prev_rep8 = 0u;
+            a->sidecar_state->last_eval_t = 0u;
+            a->sidecar_state->steps_since_progress = 0u;
+        }
         a->control_dev[0] = sn.input_token;
         a->control_dev[1] = sn.pos;
         *a->steps_done_mut = sn.output_step_idx;
@@ -215,6 +227,423 @@ __device__ __forceinline__ void mcu_meta_exec_rewind_256(
     __syncthreads();
 }
 
+__device__ __forceinline__ float mcu_sidecar_sigmoid(float x) {
+    const float c = fminf(fmaxf(x, -20.0f), 20.0f);
+    return 1.0f / (1.0f + expf(-c));
+}
+
+__device__ __forceinline__ void mcu_in_wgp_latent_loop(
+    const McuMetaGuardArgs* a, float* s_red, uint32_t* s_u32, float* s_sc) {
+    const uint32_t tid = threadIdx.x;
+    if (a->latent_policy == nullptr || a->latent_state == nullptr ||
+        a->latent_stack_core == nullptr || a->latent_bank == nullptr ||
+        a->latent_continue_flag == nullptr || a->hidden_dim == 0u) {
+        if (tid == 0u && a->latent_continue_flag != nullptr) {
+            __scoped_atomic_store_n(a->latent_continue_flag, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        }
+        __syncthreads();
+        return;
+    }
+
+    const uint32_t hidden = a->hidden_dim;
+    const uint32_t elems2 = hidden * 2u;
+    const McuLatentLoopPolicy* lp = a->latent_policy;
+    McuLatentLoopState* ls = a->latent_state;
+    const McuMetaGuardPolicy* pol = a->policy;
+    const McuMetaGuardState* st = a->state;
+    const McuSidecarPolicy* sp = a->sidecar_policy;
+    McuSidecarState* sc = a->sidecar_state;
+    const uint32_t lp_mode = lp->mode;
+    const uint32_t sc_mode = (sp != nullptr && sc != nullptr) ? sp->enabled : 0u;
+
+    if (tid == 0u) {
+        const uint32_t cur_extra = ls->cur_extra;
+        const uint32_t in_think =
+            (st->in_thinking != 0u || (st->total_steps == 0u && a->first_token == pol->tok_thinking))
+                ? 1u : 0u;
+        const uint32_t t_step = st->think_steps;
+        uint32_t elig = (lp_mode != 0u) ? 1u : 0u;
+        if (lp->think_only != 0u && in_think == 0u) elig = 0u;
+        if (t_step < lp->min_think_step) elig = 0u;
+        if (lp->max_think_step != 0u && t_step >= lp->max_think_step) elig = 0u;
+        s_u32[0] = cur_extra;
+        s_u32[1] = elig;
+        s_u32[2] = st->total_steps;
+        s_u32[5] = in_think;
+        s_u32[6] = t_step;
+    }
+    __syncthreads();
+    const uint32_t cur_extra = s_u32[0];
+    const uint32_t elig = s_u32[1];
+    const uint32_t total_steps = s_u32[2];
+    const uint32_t in_think = s_u32[5];
+    const uint32_t t_step = s_u32[6];
+
+    float l_dot = 0.0f;
+    float l_nb = 0.0f;
+    float l_ns = 0.0f;
+    float l_diff = 0.0f;
+    float l_ns1 = 0.0f;
+    float l_pdot = 0.0f;
+    for (uint32_t i = tid; i < elems2; i += 256u) {
+        const float bv = a->latent_bank[i];
+        const float sv = a->latent_stack_core[i];
+        const float dv = sv - bv;
+        l_dot += bv * sv;
+        l_nb += bv * bv;
+        l_ns += sv * sv;
+        l_diff += dv * dv;
+        if (i >= hidden) {
+            l_ns1 += sv * sv;
+            if (lp_mode == 3u && a->latent_probe_w != nullptr) {
+                l_pdot += sv * a->latent_probe_w[i - hidden];
+            }
+        }
+    }
+    const float tot_dot = mcu_meta_block_sum_256(l_dot, s_red, tid);
+    const float tot_nb = mcu_meta_block_sum_256(l_nb, s_red, tid);
+    const float tot_ns = mcu_meta_block_sum_256(l_ns, s_red, tid);
+    const float tot_diff = mcu_meta_block_sum_256(l_diff, s_red, tid);
+    const float tot_ns1 = mcu_meta_block_sum_256(l_ns1, s_red, tid);
+    const float cos_p =
+        (tot_nb > 1e-12f && tot_ns > 1e-12f) ? (tot_dot * rsqrtf(tot_nb * tot_ns)) : 1.0f;
+    const float rel_d = (tot_nb > 1e-12f) ? sqrtf(tot_diff / tot_nb) : 0.0f;
+
+    float probe_score = 0.0f;
+    if (lp_mode == 3u && a->latent_probe_w != nullptr) {
+        const float tot_pdot = mcu_meta_block_sum_256(l_pdot, s_red, tid);
+        probe_score =
+            ((tot_ns1 > 1e-12f) ? (tot_pdot * rsqrtf(tot_ns1)) : 0.0f) + lp->probe_bias;
+    }
+
+    if (cur_extra == 0u && sc_mode != 0u && in_think != 0u && a->sidecar_u_sum != nullptr) {
+        const float inv_ns1 = (tot_ns1 > 1e-12f) ? rsqrtf(tot_ns1) : 0.0f;
+        for (uint32_t i = tid; i < hidden; i += 256u) {
+            a->sidecar_u_sum[i] += a->latent_stack_core[hidden + i] * inv_ns1;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            const uint32_t uc = sc->u_count + 1u;
+            sc->u_count = uc;
+            const float lh = (total_steps > 0u) ? st->last_h : 0.5f;
+            const float lm = (total_steps > 0u) ? st->last_margin : 6.0f;
+            const float lh3 = (st->h3_count > 0u) ? st->last_h3cos : 0.6f;
+            if (sc->base_count < 16u) {
+                sc->base_count += 1u;
+                sc->cos_base_sum += cos_p;
+                sc->cos_base_sq += cos_p * cos_p;
+                sc->delta_base_sum += rel_d;
+                sc->h_base_sum += lh;
+                sc->h_base_sq += lh * lh;
+                sc->m_base_sum += lm;
+            }
+            if (uc == 1u) {
+                sc->cos_ema = cos_p;
+                sc->delta_ema = rel_d;
+                sc->h_ema = lh;
+                sc->m_ema = lm;
+                sc->h3cos_ema = lh3;
+                sc->h3cos_ema_slow = lh3;
+            } else {
+                sc->cos_ema = 0.875f * sc->cos_ema + 0.125f * cos_p;
+                sc->delta_ema = 0.875f * sc->delta_ema + 0.125f * rel_d;
+                sc->h_ema = 0.875f * sc->h_ema + 0.125f * lh;
+                sc->m_ema = 0.875f * sc->m_ema + 0.125f * lm;
+                sc->h3cos_ema = 0.875f * sc->h3cos_ema + 0.125f * lh3;
+                sc->h3cos_ema_slow = 0.96875f * sc->h3cos_ema_slow + 0.03125f * lh3;
+            }
+            const float b_cnt = fmaxf(1.0f, static_cast<float>(sc->base_count));
+            const float cos_base = sc->cos_base_sum / b_cnt;
+            const float h_base = sc->h_base_sum / b_cnt;
+            if (cos_p > cos_base && lh < h_base) {
+                sc->steps_since_progress = 0u;
+            } else {
+                sc->steps_since_progress += 1u;
+            }
+            const uint32_t eval_iv = (sp->eval_interval > 0u) ? sp->eval_interval : 16u;
+            const bool rep_jump = (st->rep8_max > sc->prev_rep8 && st->rep8_max >= 3u);
+            const bool hit_iv = (t_step >= 16u && (t_step % eval_iv) == 0u);
+            const bool do_eval = (t_step >= 16u) && (hit_iv || rep_jump) &&
+                                 !(sc->eval_count > 0u && sc->last_eval_t == t_step);
+            s_u32[7] = do_eval ? 1u : 0u;
+            s_u32[8] = uc;
+            if (do_eval) {
+                sc->last_eval_t = t_step;
+                sc->eval_count += 1u;
+                sc->prev_rep8 = st->rep8_max;
+                const float bud = fmaxf(1.0f, static_cast<float>(sp->budget_tokens > 0u ? sp->budget_tokens : 2048u));
+                const float cos_var = fmaxf(0.0f, sc->cos_base_sq / b_cnt - cos_base * cos_base);
+                const float cos_std = sqrtf(cos_var);
+                const float delta_base = sc->delta_base_sum / b_cnt;
+                const float h_var = fmaxf(0.0f, sc->h_base_sq / b_cnt - h_base * h_base);
+                const float h_std = sqrtf(h_var);
+                const float m_base = sc->m_base_sum / b_cnt;
+                s_sc[0] = fminf(static_cast<float>(t_step) / bud, 2.0f);
+                s_sc[1] = logf(1.0f + static_cast<float>(t_step)) / logf(1.0f + bud);
+                s_sc[2] = fminf(static_cast<float>(sc->steps_since_progress) / bud, 2.0f);
+                s_sc[3] = cos_p;
+                s_sc[4] = sc->cos_ema;
+                s_sc[5] = fminf(fmaxf((sc->cos_ema - cos_base) / (cos_std + 0.05f), -5.0f), 5.0f);
+                s_sc[6] = rel_d;
+                s_sc[7] = fminf(fmaxf(sc->delta_ema / (delta_base + 0.05f) - 1.0f, -5.0f), 5.0f);
+                s_sc[8] = sc->h_ema;
+                s_sc[9] = fminf(fmaxf((sc->h_ema - h_base) / (h_std + 0.1f), -5.0f), 5.0f);
+                s_sc[10] = fminf(sc->m_ema * 0.1f, 3.0f);
+                s_sc[11] = fminf(fmaxf(sc->m_ema / (m_base + 0.5f) - 1.0f, -5.0f), 5.0f);
+                s_sc[12] = sc->h3cos_ema;
+                s_sc[13] = fminf(fmaxf((sc->h3cos_ema - sc->h3cos_ema_slow) * 10.0f, -5.0f), 5.0f);
+                s_sc[14] = fminf(static_cast<float>(st->rep8_max) * 0.125f, 2.0f);
+                s_sc[15] = fminf(st->last_ep_rate * 0.1f, 2.0f);
+            }
+        }
+        __syncthreads();
+        if (s_u32[7] != 0u) {
+            const float inv_uc = 1.0f / fmaxf(1.0f, static_cast<float>(s_u32[8]));
+            if (sc_mode == 1u && a->sidecar_trace_meta != nullptr && a->sidecar_trace_du != nullptr) {
+                uint32_t slot = sc->trace_count;
+                if (slot < kMcuSidecarTraceCap) {
+                    if (tid == 0u) {
+                        float* mdst = a->sidecar_trace_meta + static_cast<size_t>(slot) * kMcuSidecarTraceMetaCols;
+                        mdst[0] = static_cast<float>(t_step);
+                        for (uint32_t k = 0u; k < kMcuSidecarMetaDim; ++k) mdst[1u + k] = s_sc[k];
+                    }
+                    float* ddst = a->sidecar_trace_du + static_cast<size_t>(slot) * hidden;
+                    for (uint32_t i = tid; i < hidden; i += 256u) {
+                        const float ut = a->latent_stack_core[hidden + i] * inv_ns1;
+                        ddst[i] = ut - a->sidecar_u_sum[i] * inv_uc;
+                    }
+                    __syncthreads();
+                    if (tid == 0u) sc->trace_count = slot + 1u;
+                }
+            } else if (sc_mode == 2u && a->sidecar_weights != nullptr) {
+                const McuSidecarWeights* sw = a->sidecar_weights;
+                float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                for (uint32_t i = tid; i < hidden; i += 256u) {
+                    const float du = a->latent_stack_core[hidden + i] * inv_ns1 - a->sidecar_u_sum[i] * inv_uc;
+                    p0 += du * sw->proj_w[0u * hidden + i];
+                    p1 += du * sw->proj_w[1u * hidden + i];
+                    p2 += du * sw->proj_w[2u * hidden + i];
+                    p3 += du * sw->proj_w[3u * hidden + i];
+                }
+                const float t0 = mcu_meta_block_sum_256(p0, s_red, tid);
+                const float t1 = mcu_meta_block_sum_256(p1, s_red, tid);
+                const float t2 = mcu_meta_block_sum_256(p2, s_red, tid);
+                const float t3 = mcu_meta_block_sum_256(p3, s_red, tid);
+                if (tid == 0u) {
+                    s_sc[16] = t0;
+                    s_sc[17] = t1;
+                    s_sc[18] = t2;
+                    s_sc[19] = t3;
+                }
+                __syncthreads();
+                if (tid < kMcuSidecarInDim) {
+                    const float v = (s_sc[tid] - sw->in_mean[tid]) * sw->in_inv_std[tid];
+                    s_sc[tid] = fminf(fmaxf(v, -6.0f), 6.0f);
+                }
+                __syncthreads();
+                if (tid < kMcuSidecarHidDim) {
+                    float acc = sw->b1[tid];
+                    const float* row = sw->w1 + tid * kMcuSidecarInDim;
+                    for (uint32_t j = 0u; j < kMcuSidecarInDim; ++j) {
+                        acc += row[j] * s_sc[j];
+                    }
+                    s_sc[20u + tid] = acc * mcu_sidecar_sigmoid(acc);
+                }
+                __syncthreads();
+                if (tid < kMcuSidecarOutDim) {
+                    float acc = sw->b2[tid];
+                    const float* row = sw->w2 + tid * kMcuSidecarHidDim;
+                    for (uint32_t j = 0u; j < kMcuSidecarHidDim; ++j) {
+                        acc += row[j] * s_sc[20u + j];
+                    }
+                    s_sc[52u + tid] = mcu_sidecar_sigmoid(acc);
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    const float pa = s_sc[52];
+                    const float ps = s_sc[53];
+                    const float pr = s_sc[54];
+                    const float pb = s_sc[55];
+                    sc->last_p_alpha = pa;
+                    sc->last_p_stop = ps;
+                    sc->last_p_rewind = pr;
+                    sc->last_p_abstain = pb;
+                    const float a_raw = sp->alpha_max * pa;
+                    const float ema = (sp->alpha_ema > 0.0f && sp->alpha_ema <= 1.0f) ? sp->alpha_ema : 0.25f;
+                    sc->alpha_cur = (sc->eval_count == 1u) ? a_raw : ((1.0f - ema) * sc->alpha_cur + ema * a_raw);
+                    const float bud = fmaxf(1.0f, static_cast<float>(sp->budget_tokens > 0u ? sp->budget_tokens : 2048u));
+                    const bool hard_stop =
+                        (sp->hard_t_cap_ratio > 0.0f && (static_cast<float>(t_step) / bud) >= sp->hard_t_cap_ratio);
+                    uint32_t act = 0u;
+                    if (sp->enable_abstain != 0u && t_step >= sp->abstain_min_t && pb >= sp->th_abstain) {
+                        act = kMcuMetaDecisionAbstainCap;
+                    } else if (sp->enable_rewind != 0u && t_step >= sp->rewind_min_t && pr >= sp->th_rewind) {
+                        act = kMcuMetaDecisionRewindBranch;
+                    } else if (sp->enable_stop != 0u && ((t_step >= sp->stop_min_t && ps >= sp->th_stop) || hard_stop)) {
+                        act = kMcuMetaDecisionStopToAnswer;
+                    }
+                    if (act != 0u) sc->pending_action = act;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const float damp_beta = lp->damp_beta;
+    if (cur_extra >= 1u && damp_beta > 0.0f && damp_beta < 1.0f) {
+        const float one_m = 1.0f - damp_beta;
+        for (uint32_t blk = 0u; blk < 2u; ++blk) {
+            const uint32_t base = blk * hidden;
+            float sq_orig = 0.0f;
+            float sq_new = 0.0f;
+            for (uint32_t i = tid; i < hidden; i += 256u) {
+                const float bv = a->latent_bank[base + i];
+                const float sv = a->latent_stack_core[base + i];
+                const float y = one_m * bv + damp_beta * sv;
+                sq_orig += sv * sv;
+                sq_new += y * y;
+            }
+            const float tot_orig = mcu_meta_block_sum_256(sq_orig, s_red, tid);
+            const float tot_new = mcu_meta_block_sum_256(sq_new, s_red, tid);
+            const float scale =
+                (tot_orig > 1e-12f && tot_new > 1e-12f) ? sqrtf(tot_orig / tot_new) : 1.0f;
+            for (uint32_t i = tid; i < hidden; i += 256u) {
+                const float bv = a->latent_bank[base + i];
+                const float sv = a->latent_stack_core[base + i];
+                a->latent_stack_core[base + i] = (one_m * bv + damp_beta * sv) * scale;
+            }
+            __threadfence();
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0u) {
+        uint32_t want_loop = 0u;
+        uint32_t want_cd = 0u;
+        float use_alpha = lp->loop_cd_alpha;
+        ls->last_cos = cos_p;
+        ls->last_delta = rel_d;
+        ls->last_probe = probe_score;
+        if (cur_extra == 0u) {
+            ls->total_tokens += 1u;
+            ls->cos_sum += cos_p;
+            ls->delta_sum += rel_d;
+            if (sc_mode == 2u && sp->enable_alpha != 0u && in_think != 0u) {
+                use_alpha = sc->alpha_cur;
+                if (fabsf(use_alpha) > 1e-4f) want_cd = 1u;
+            } else if (elig != 0u) {
+                if (lp_mode == 1u) {
+                    want_loop = (lp->max_extra_passes > 0u) ? 1u : 0u;
+                    want_cd = (lp->loop_cd_alpha != 0.0f) ? 1u : 0u;
+                } else if (lp_mode == 2u) {
+                    const bool has_cos = (lp->start_cos_th > -1.5f);
+                    const bool has_del = (lp->start_delta_th > 0.0f);
+                    const bool has_h = (lp->start_h_th > 0.0f);
+                    bool trig = (!has_cos && !has_del && !has_h);
+                    if (has_cos && cos_p < lp->start_cos_th) trig = true;
+                    if (has_del && rel_d > lp->start_delta_th) trig = true;
+                    if (has_h && total_steps > 0u && st->last_h >= lp->start_h_th) trig = true;
+                    if (lp->max_extra_passes > 0u) {
+                        want_loop = trig ? 1u : 0u;
+                    }
+                    if (lp->loop_cd_alpha != 0.0f && trig) {
+                        want_cd = 1u;
+                    }
+                } else if (lp_mode == 3u) {
+                    const bool trig = (probe_score >= lp->probe_start_th);
+                    if (lp->max_extra_passes > 0u) {
+                        want_loop = trig ? 1u : 0u;
+                    }
+                    if (lp->loop_cd_alpha != 0.0f && trig) {
+                        want_cd = 1u;
+                    }
+                }
+                if (want_loop != 0u) {
+                    ls->looped_tokens += 1u;
+                }
+            }
+        } else {
+            ls->extra_cos_sum += cos_p;
+            ls->extra_delta_sum += rel_d;
+            const bool stop_conv =
+                (lp->stop_cos_th < 1.5f && cos_p >= lp->stop_cos_th) ||
+                (lp->stop_delta_th > 0.0f && rel_d <= lp->stop_delta_th) ||
+                (lp_mode == 3u && probe_score <= lp->probe_stop_th);
+            const bool stop_div =
+                (lp->diverge_ratio > 0.0f && ls->prev_delta > 1e-6f &&
+                 rel_d > ls->prev_delta * lp->diverge_ratio);
+            const bool stop_cap = (cur_extra >= lp->max_extra_passes);
+            if (stop_conv) {
+                want_loop = 0u;
+                ls->stopped_by_converge += 1u;
+            } else if (stop_div) {
+                want_loop = 0u;
+                ls->stopped_by_diverge += 1u;
+            } else if (stop_cap) {
+                want_loop = 0u;
+                ls->stopped_by_cap += 1u;
+            } else {
+                want_loop = 1u;
+            }
+            if (want_loop == 0u && elig != 0u && lp->loop_cd_alpha != 0.0f) {
+                want_cd = 1u;
+            }
+        }
+        s_u32[3] = want_loop;
+        s_u32[4] = want_cd;
+        s_red[22] = use_alpha;
+        if (want_loop != 0u) {
+            ls->cur_extra = cur_extra + 1u;
+            ls->total_extra_passes += 1u;
+            ls->prev_delta = rel_d;
+        } else {
+            ls->cur_extra = 0u;
+            ls->prev_delta = 0.0f;
+        }
+    }
+    __syncthreads();
+    const uint32_t want_loop = s_u32[3];
+    const uint32_t want_cd = s_u32[4];
+
+    if (want_loop == 0u && want_cd != 0u) {
+        const float alpha = s_red[22];
+        for (uint32_t blk = 0u; blk < 2u; ++blk) {
+            const uint32_t base = blk * hidden;
+            float sq_orig = 0.0f;
+            float sq_new = 0.0f;
+            for (uint32_t i = tid; i < hidden; i += 256u) {
+                const float bv = a->latent_bank[base + i];
+                const float sv = a->latent_stack_core[base + i];
+                const float y = sv + alpha * (sv - bv);
+                sq_orig += sv * sv;
+                sq_new += y * y;
+            }
+            const float tot_orig = mcu_meta_block_sum_256(sq_orig, s_red, tid);
+            const float tot_new = mcu_meta_block_sum_256(sq_new, s_red, tid);
+            const float scale =
+                (tot_orig > 1e-12f && tot_new > 1e-12f) ? sqrtf(tot_orig / tot_new) : 1.0f;
+            for (uint32_t i = tid; i < hidden; i += 256u) {
+                const float bv = a->latent_bank[base + i];
+                const float sv = a->latent_stack_core[base + i];
+                a->latent_stack_core[base + i] = (sv + alpha * (sv - bv)) * scale;
+            }
+            __threadfence();
+            __syncthreads();
+        }
+        if (tid == 0u) {
+            ls->cd_applied_tokens += 1u;
+        }
+    }
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0u) {
+        __scoped_atomic_store_n(a->latent_continue_flag, want_loop, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    }
+    __syncthreads();
+}
+
 __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
 #if defined(__GFX12__)
@@ -225,6 +654,12 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
 
     __shared__ float s_red[24];
     __shared__ uint32_t s_u32[16];
+    __shared__ float s_sc[56];
+
+    if (a->obs_mode == 3u) {
+        mcu_in_wgp_latent_loop(a, s_red, s_u32, s_sc);
+        return;
+    }
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
@@ -423,7 +858,21 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
         return;
     }
 
-    if (s_u32[0] == 0u || s_u32[2] == 0u) return;
+    if (s_u32[0] == 0u || s_u32[2] == 0u) {
+        if (tid == 0u &&
+            (a->loop_continue_flag == nullptr ||
+             __scoped_atomic_load_n(a->loop_continue_flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0u)) {
+            if (a->latent_host_mirror != nullptr && a->latent_state != nullptr) {
+                *a->latent_host_mirror = *a->latent_state;
+            }
+            if (a->sidecar_host_mirror != nullptr && a->sidecar_state != nullptr) {
+                *a->sidecar_host_mirror = *a->sidecar_state;
+            }
+            __threadfence_system();
+        }
+        __syncthreads();
+        return;
+    }
 
     const McuMetaGuardPolicy pol = *a->policy;
     McuMetaGuardState* st = a->state;
@@ -497,7 +946,8 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
         uint32_t do_save = 0u;
         uint32_t save_slot = 0u;
         uint32_t snap_flag = 0u;
-        if (a->obs_mode == 1u && pol.rewind_enabled != 0u && pol.snap_interval > 0u &&
+        if (a->obs_mode == 1u && pol.rewind_enabled != 0u &&
+            (pol.snap_interval > 0u || pol.anchor_step > 0u) &&
             a->snap_meta != nullptr && a->max_snapshots > 0u &&
             a->snap_h3_ring != nullptr && a->snap_h3_sum != nullptr && a->snap_tok_hist != nullptr &&
             a->last_pos_ptr != nullptr && a->last_input_token_ptr != nullptr) {
@@ -521,8 +971,17 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
                     }
                 }
             }
-            if (!is_revisit && (prev_t == 0u || (prev_t % pol.snap_interval) == 0u)) {
-                save_slot = st->snap_count % a->max_snapshots;
+            const bool hit_anchor = (pol.anchor_step > 0u && prev_t == pol.anchor_step);
+            const bool hit_interval =
+                (pol.snap_interval > 0u && (prev_t == 0u || (prev_t % pol.snap_interval) == 0u));
+            if (!is_revisit && (hit_anchor || hit_interval)) {
+                if (hit_anchor) {
+                    save_slot = 0u;
+                } else if (pol.anchor_step > 0u && a->max_snapshots > 1u) {
+                    save_slot = 1u + (st->snap_count % (a->max_snapshots - 1u));
+                } else {
+                    save_slot = st->snap_count % a->max_snapshots;
+                }
                 McuMetaSnapshotMeta& sn = a->snap_meta[save_slot];
                 sn.valid = 1u;
                 sn.pos = step_pos;
@@ -534,7 +993,9 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
                 sn.ban_tokens[0] = obs_tok;
                 for (uint32_t k = 1u; k < kMcuMetaMaxBranchBan; ++k) sn.ban_tokens[k] = 0u;
                 sn.state = *st;
-                st->active_snap_slot = save_slot;
+                if (hit_anchor || pol.anchor_step == 0u || a->snap_meta[0].valid == 0u) {
+                    st->active_snap_slot = save_slot;
+                }
                 st->snap_count += 1u;
                 if (a->conv_snap_mode_ptr != nullptr) *a->conv_snap_mode_ptr = 0u;
                 if (a->conv_snap_slot_ptr != nullptr) *a->conv_snap_slot_ptr = save_slot;
@@ -722,6 +1183,28 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
                 } else {
                     st->decision = kMcuMetaDecisionAbstainCap;
                 }
+            }
+        }
+        if (trigger_rewind == 0u && st->decision == kMcuMetaDecisionContinue &&
+            a->sidecar_policy != nullptr && a->sidecar_state != nullptr &&
+            a->sidecar_policy->enabled == 2u && a->sidecar_state->pending_action != 0u) {
+            const uint32_t pa = a->sidecar_state->pending_action;
+            a->sidecar_state->pending_action = 0u;
+            if (pa == kMcuMetaDecisionRewindBranch) {
+                const uint32_t cur_pos = (a->last_pos_ptr != nullptr)
+                    ? *a->last_pos_ptr
+                    : ((a->control_dev != nullptr) ? a->control_dev[1] : 0u);
+                if (s_u32[8] == 0u && a->obs_mode == 1u && mcu_meta_can_rewind_now(a, pol, st, cur_pos)) {
+                    trigger_rewind = 1u;
+                    rewind_slot = st->active_snap_slot;
+                } else if (a->sidecar_policy->enable_abstain != 0u &&
+                           a->sidecar_state->last_p_abstain >= a->sidecar_policy->th_abstain) {
+                    st->decision = kMcuMetaDecisionAbstainCap;
+                }
+            } else if (pa == kMcuMetaDecisionStopToAnswer) {
+                st->decision = kMcuMetaDecisionStopToAnswer;
+            } else if (pa == kMcuMetaDecisionAbstainCap) {
+                st->decision = kMcuMetaDecisionAbstainCap;
             }
         }
         s_u32[11] = trigger_rewind;

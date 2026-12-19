@@ -90,21 +90,32 @@ public:
     Status configure_recov_probe(std::span<const float> probe_weights,
                                  float probe_bias,
                                  float probe_threshold);
+    Status configure_latent_loop(const Inkling2McuLatentPolicy& policy,
+                                 std::span<const float> probe_weights);
+    Status configure_sidecar(const Inkling2McuSidecarPolicy& policy,
+                             const Inkling2McuSidecarWeights* weights);
     Status capture_rewind_snapshot(std::uint32_t slot);
     Status restore_rewind_snapshot(std::uint32_t slot);
     Status reset_meta_guard();
     Inkling2McuMetaState meta_snapshot() const noexcept;
+    Inkling2McuLatentState latent_loop_snapshot() const noexcept;
+    Inkling2McuSidecarState sidecar_snapshot() const noexcept;
+    Status sidecar_trace_snapshot(std::vector<float>& out_meta, std::vector<float>& out_du) const;
     Result<std::vector<Inkling2McuMetaFrame>> meta_ring_snapshot() const;
     Result<std::vector<float>> mid_v40_mean_snapshot() const;
     bool meta_guard_enabled() const noexcept;
     bool mid_probe_enabled() const noexcept;
     bool recov_probe_enabled() const noexcept;
+    bool latent_loop_enabled() const noexcept;
+    bool sidecar_enabled() const noexcept;
     std::uint32_t swa_rewind_margin() const noexcept;
     void reset() noexcept {
         position_ = 0;
         features_.clear();
         snap_valid_.fill(false);
-        if (mcu_ && mcu_->meta_guard_enabled()) (void)mcu_->reset_meta_guard(stream_);
+        if (mcu_ && (mcu_->meta_guard_enabled() || mcu_->latent_loop_enabled() || mcu_->sidecar_enabled())) {
+            (void)mcu_->reset_meta_guard(stream_);
+        }
     }
     // SHELF_INKLING2_FEATURES=1: per position the DSpark taps (partials after visits 4, 22, 40 and the final norm output).
     bool tracing() const noexcept { return host_trace_; }
