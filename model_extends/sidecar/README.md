@@ -6,7 +6,7 @@ AMD RDNA4（R9700 / `gfx1201`）上の `shelf-compute inkling2 --meta-batch` GPU
 
 | バージョン | ファイル | サイズ | 構造・特徴 |
 | :--- | :--- | :---: | :--- |
-| **v5（推奨）** | `v5/sidecar_v5_weights.bin`<br>`v5/sidecar_v5_config.json` | `696,000 B`（約 680 KB） | `Δu (2304) → 64` 非線形圧縮＋無次元メタ 16 次元 → Residual Causal 1D-Conv（`K=5, hid=64`）→ 5 出力 `[alpha, stop, rewind, abstain, prm_fail]`。PRM 軌道見切り即ブランチ対応（`sidecar.enabled = 3`） |
+| **v5（推奨）** | `v5/sidecar_v5_weights.bin`<br>`v5/sidecar_v5_config.json`（単発推論向け）<br>`v5/sidecar_v5_harness_config.json`（OpenCode 等のハーネス向け） | `696,000 B`（約 680 KB） | `Δu (2304) → 64` 非線形圧縮＋無次元メタ 16 次元 → Residual Causal 1D-Conv（`K=5, hid=64`）→ 5 出力 `[alpha, stop, rewind, abstain, prm_fail]`。単発推論の PRM 即ブランチと、エージェントハーネス向けの無劣化ガード（`harness_guard`）を同一重みで切替可能 |
 | **v4（超軽量）** | `v4/sidecar_v4_weights.bin`<br>`v4/sidecar_v4_config.json` | `40,320 B`（約 40 KB） | 無次元メタ 16 次元＋`Δu` 4 次元線形射影 → `20→32→4` SiLU MLP。4 出力 `[alpha, stop, rewind, abstain]`（`sidecar.enabled = 2`） |
 
 ## 学習条件
@@ -66,3 +66,25 @@ AMD RDNA4（R9700 / `gfx1201`）上の `shelf-compute inkling2 --meta-batch` GPU
   "sidecar_v5_weights_path": "model_extends/sidecar/v5/sidecar_v5_weights.bin"
 }
 ```
+
+## OpenCode 等のエージェントハーネス向け利用（`shelf-server`）
+
+外部検証器（`pytest` やコンパイラ）を反復実行できる OpenCode ハーネス上では、単発推論用の PRM ランダム温度ブーストを無効化し、**通常生成は無劣化のまま思考自動停止（`StopToAnswer`）と誤前提・知識欠如ガード（`Abstain`）のみを有効にする `harness_guard` プロファイル**（`v5/sidecar_v5_harness_config.json`）が有効である。
+
+```bash
+./build/shelf-server \
+  --model-dir models/kusuriya-labs/Inkling-2-Mini-EXL3-INT8-4bpw \
+  --model inkling2-v5 \
+  --device 0 \
+  --port 8000 \
+  --max-seq-len 32768 \
+  --sidecar-v5 model_extends/sidecar/v5/sidecar_v5_weights.bin \
+  --sidecar-config model_extends/sidecar/v5/sidecar_v5_harness_config.json
+```
+
+### OpenCode ハーネス 14 問実機比較（R9700 単一 GPU）
+
+| 条件 | 全体 PASS | 難問アルゴリズム (6) | 外部誤前提＋仕様矛盾 (4) | 2048 予算重め実装 (4) | 総時間 | 総ターン | 生成トークン | 思考切れ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| オリジナル (`inkling2-orig`) | `6/14` | `1/6` | `3/4` (`335.7s`) | `2/4` | `1,118.5s` | `109` | `64,767` | `3` |
+| **v5 `harness_guard`** | **`10/14`** | **`4/6`** | **`4/4` (`125.6s`)** | `2/4` | **`909.3s` (-18.7%)** | **`95`** | **`50,762` (-21.6%)** | **`1`** |

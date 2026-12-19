@@ -13,7 +13,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -808,16 +810,587 @@ int run_inkling2_meta_batch(int argc, char** argv) {
     return exit_code;
 }
 
+void reply_serve_json(const nlohmann::json& j) {
+    const std::string line = j.dump();
+    std::fwrite(line.data(), 1u, line.size(), stdout);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+}
+
+int run_inkling2_serve(int argc, char** argv) {
+    std::string model_dir;
+    std::string kv_dtype = "auto";
+    std::string sidecar_v5_path;
+    std::string sidecar_config_path;
+    int device_id = 0;
+    std::size_t max_seq_len = 32768u;
+    double arena_gib = 0.0;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--serve-stdio") {
+            continue;
+        } else if (arg == "--model-dir" && i + 1 < argc) {
+            model_dir = argv[++i];
+        } else if (arg == "--device" && i + 1 < argc) {
+            device_id = std::atoi(argv[++i]);
+        } else if (arg == "--max-seq-len" && i + 1 < argc) {
+            const std::string_view v = argv[++i];
+            if (v != "auto") {
+                if (!parse_positive(v, max_seq_len)) {
+                    std::fprintf(stderr, "inkling2 serve: invalid --max-seq-len\n");
+                    return 2;
+                }
+            }
+        } else if (arg == "--arena-gib" && i + 1 < argc) {
+            const std::string_view v = argv[++i];
+            if (v != "auto") {
+                arena_gib = std::atof(argv[i]);
+            }
+        } else if (arg == "--kv-cache-dtype" && i + 1 < argc) {
+            kv_dtype = argv[++i];
+        } else if (arg == "--sidecar-v5" && i + 1 < argc) {
+            sidecar_v5_path = argv[++i];
+        } else if (arg == "--sidecar-config" && i + 1 < argc) {
+            sidecar_config_path = argv[++i];
+        } else if (arg == "--help") {
+            std::printf(
+                "usage: shelf-compute inkling2 serve --model-dir DIR [--device N] "
+                "[--max-seq-len N] [--arena-gib G] [--kv-cache-dtype auto|rotg4|bf16] "
+                "[--sidecar-v5 PATH] [--sidecar-config PATH] [--serve-stdio]\n");
+            return 0;
+        } else {
+            std::fprintf(stderr, "inkling2 serve: unknown option %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (model_dir.empty()) {
+        std::fprintf(stderr, "inkling2 serve: --model-dir is required\n");
+        return 2;
+    }
+    if (sidecar_v5_path.empty()) {
+        if (const char* env_sc = std::getenv("SHELF_INKLING2_SIDECAR_V5");
+            env_sc != nullptr && env_sc[0] != '\0') {
+            sidecar_v5_path = env_sc;
+        }
+    }
+    if (sidecar_config_path.empty()) {
+        if (const char* env_cfg = std::getenv("SHELF_INKLING2_SIDECAR_CONFIG");
+            env_cfg != nullptr && env_cfg[0] != '\0') {
+            sidecar_config_path = env_cfg;
+        }
+    }
+
+    auto dev_res = gpu::ScopedDevice::create(device_id);
+    if (!dev_res.ok()) {
+        std::fprintf(stderr, "%s\n", dev_res.status().message().c_str());
+        return 1;
+    }
+    std::size_t arena_bytes = 0u;
+    if (arena_gib > 0.0) {
+        arena_bytes = static_cast<std::size_t>(arena_gib * 1024.0 * 1024.0 * 1024.0);
+    } else {
+        std::size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || free_b < (4ull << 30u)) {
+            arena_bytes = 24ull << 30u;
+        } else {
+            const std::size_t reserve = std::max<std::size_t>(2ull << 30u, total_b / 12u);
+            arena_bytes = (free_b > reserve) ? (free_b - reserve) : (free_b * 85u / 100u);
+        }
+    }
+    auto arena_res = gpu::GpuArena::create(device_id, arena_bytes);
+    if (!arena_res.ok()) {
+        std::fprintf(stderr, "%s\n", arena_res.status().message().c_str());
+        return 1;
+    }
+    auto arena = arena_res.release();
+    hipStream_t stream = nullptr;
+    if (hipStreamCreate(&stream) != hipSuccess) {
+        (void)arena.shutdown();
+        std::fprintf(stderr, "inkling2 serve: hipStreamCreate failed\n");
+        return 1;
+    }
+    auto weights_res = inkling2::ModelWeights::load(model_dir, arena, stream);
+    if (!weights_res.ok()) {
+        (void)hipStreamDestroy(stream);
+        (void)arena.shutdown();
+        std::fprintf(stderr, "%s\n", weights_res.status().message().c_str());
+        return 1;
+    }
+    auto weights = std::make_shared<const inkling2::ModelWeights>(weights_res.release());
+    const auto kv_enum = (kv_dtype == "bf16")
+        ? inkling2::Executor::KvCacheDtype::Bf16
+        : inkling2::Executor::KvCacheDtype::RotG4;
+    auto exec_res = inkling2::Executor::create(weights, arena, max_seq_len, stream, kv_enum);
+    if (!exec_res.ok()) {
+        (void)hipStreamDestroy(stream);
+        (void)arena.shutdown();
+        std::fprintf(stderr, "%s\n", exec_res.status().message().c_str());
+        return 1;
+    }
+    auto exec = exec_res.release();
+
+    bool sidecar_active = false;
+    inkling2::Inkling2McuMetaPolicy base_meta_pol{};
+    inkling2::Inkling2McuSidecarPolicy base_sc_pol{};
+    std::unique_ptr<inkling2::Inkling2McuSidecarV5Weights> sc_v5_weights;
+    float stop_min_t_ratio = 0.31f;
+    static constexpr std::uint32_t kDefaultEpIds[] = {
+        1800u, 1887u, 2133u, 2617u, 4751u, 4824u, 17193u, 22866u, 33622u, 35252u,
+        44150u, 44858u, 65039u, 70434u, 71364u, 73857u, 73948u, 74485u, 80062u, 82883u,
+        83511u, 89722u, 106509u, 115652u, 124484u, 127752u, 150411u, 150840u, 150918u, 150967u,
+        151344u, 152855u, 153318u, 153831u, 153923u, 154213u, 155087u, 158288u, 159072u, 159309u,
+        159629u, 162387u, 162944u, 167747u, 193224u
+    };
+    static constexpr std::uint32_t kAbstainMsgIds[] = {
+        100303u, 6109u, 14781u, 23536u, 71141u, 131448u, 21443u, 12952u, 5931u, 17784u,
+        74235u, 103241u, 89207u, 6097u, 6120u, 5932u, 6434u, 23484u, 15116u, 69548u,
+        29364u, 3526u, 5944u, 5920u, 23112u, 17478u, 5931u, 115652u, 71141u, 6110u,
+        6125u, 6116u, 6101u, 6434u
+    };
+    std::vector<std::uint32_t> ep_ids(std::begin(kDefaultEpIds), std::end(kDefaultEpIds));
+    const bool abstain_empty = []() {
+        const char* v = std::getenv("SHELF_INKLING2_SIDECAR_ABSTAIN_EMPTY");
+        return v != nullptr && std::string_view(v) == "1";
+    }();
+    const bool serve_trace = []() {
+        const char* v = std::getenv("SHELF_INKLING2_SERVE_TRACE");
+        return v != nullptr && std::string_view(v) == "1";
+    }();
+
+    if (!sidecar_v5_path.empty()) {
+        if (!exec.mcu_decode()) {
+            std::fprintf(stderr, "inkling2 serve: --sidecar-v5 requires GPU-MCU decode\n");
+            (void)exec.shutdown();
+            (void)hipStreamDestroy(stream);
+            (void)arena.shutdown();
+            return 1;
+        }
+        sc_v5_weights = std::make_unique<inkling2::Inkling2McuSidecarV5Weights>();
+        if (!load_sidecar_v5_weights(sidecar_v5_path, *sc_v5_weights)) {
+            std::fprintf(stderr, "inkling2 serve: failed to load sidecar v5 weights: %s\n",
+                         sidecar_v5_path.c_str());
+            (void)exec.shutdown();
+            (void)hipStreamDestroy(stream);
+            (void)arena.shutdown();
+            return 1;
+        }
+        base_meta_pol.enabled = 1u;
+        base_meta_pol.tok_thinking = 200008u;
+        base_meta_pol.tok_text = 200004u;
+        base_meta_pol.tok_end_msg = 200010u;
+        base_meta_pol.s1_start = 999999u;
+        base_meta_pol.s1_t_cap = 999999u;
+        base_meta_pol.s1_rep_cap = 999999u;
+        base_meta_pol.end_min_t = 999999u;
+        base_meta_pol.s1_h_th = 999.0f;
+        base_meta_pol.end_h_th = 999.0f;
+        base_meta_pol.stop_on_decision = 1u;
+        base_meta_pol.rewind_enabled = 1u;
+        base_meta_pol.max_rewinds = 2u;
+        base_meta_pol.anchor_step = 16u;
+        base_meta_pol.branch_max_ban = 4u;
+        base_meta_pol.branch_temp_boost = 0.6f;
+        base_meta_pol.branch_boost_steps = 12u;
+
+        base_sc_pol.enabled = 3u;
+        base_sc_pol.eval_interval = 16u;
+        base_sc_pol.budget_tokens = 2048u;
+        base_sc_pol.stop_min_t = 640u;
+        base_sc_pol.rewind_min_t = 32u;
+        base_sc_pol.abstain_min_t = 32u;
+        base_sc_pol.enable_alpha = 1u;
+        base_sc_pol.enable_stop = 1u;
+        base_sc_pol.enable_rewind = 1u;
+        base_sc_pol.enable_abstain = 1u;
+        base_sc_pol.alpha_max = 0.08f;
+        base_sc_pol.alpha_ema = 0.20f;
+        base_sc_pol.th_stop = 0.90f;
+        base_sc_pol.th_rewind = 0.90f;
+        base_sc_pol.th_abstain = 0.94f;
+        base_sc_pol.hard_t_cap_ratio = 0.78f;
+        base_sc_pol.prm_min_t = 128u;
+        base_sc_pol.prm_max_t = 256u;
+        base_sc_pol.enable_prm_branch = 1u;
+        base_sc_pol.th_prm_branch = 0.85f;
+
+        if (!sidecar_config_path.empty()) {
+            std::ifstream cfg_in(sidecar_config_path);
+            if (cfg_in.is_open()) {
+                try {
+                    const auto cfg_j = nlohmann::json::parse(cfg_in);
+                    if (cfg_j.contains("recommended_policy") && cfg_j["recommended_policy"].is_object()) {
+                        const auto& rp = cfg_j["recommended_policy"];
+                        if (rp.contains("meta_policy") && rp["meta_policy"].is_object()) {
+                            const auto mp = parse_policy(rp["meta_policy"]);
+                            if (rp["meta_policy"].contains("rewind_enabled")) base_meta_pol.rewind_enabled = mp.rewind_enabled;
+                            if (rp["meta_policy"].contains("max_rewinds")) base_meta_pol.max_rewinds = mp.max_rewinds;
+                            if (rp["meta_policy"].contains("anchor_step")) base_meta_pol.anchor_step = mp.anchor_step;
+                            if (rp["meta_policy"].contains("branch_max_ban")) base_meta_pol.branch_max_ban = mp.branch_max_ban;
+                            if (rp["meta_policy"].contains("branch_temp_boost")) base_meta_pol.branch_temp_boost = mp.branch_temp_boost;
+                            if (rp["meta_policy"].contains("branch_boost_steps")) base_meta_pol.branch_boost_steps = mp.branch_boost_steps;
+                        }
+                        if (rp.contains("sidecar_policy") && rp["sidecar_policy"].is_object()) {
+                            base_sc_pol = parse_sidecar_policy(rp["sidecar_policy"]);
+                            if (rp["sidecar_policy"].contains("stop_min_t_ratio") &&
+                                rp["sidecar_policy"]["stop_min_t_ratio"].is_number()) {
+                                stop_min_t_ratio = rp["sidecar_policy"]["stop_min_t_ratio"].get<float>();
+                            }
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "inkling2 serve: warning: failed to parse sidecar config %s: %s\n",
+                                 sidecar_config_path.c_str(), e.what());
+                }
+            }
+        }
+        sidecar_active = true;
+    }
+
+    const std::uint32_t unpadded_vocab = static_cast<std::uint32_t>(exec.config().unpadded_vocab);
+    const auto eos_tok = exec.config().eos_token;
+
+    reply_serve_json({
+        {"event", "ready"},
+        {"protocol_version", 1},
+        {"backend", "inkling2"},
+        {"vocab_size", unpadded_vocab},
+        {"max_seq_len", max_seq_len},
+        {"capabilities", {
+            {"prefix_cache", false},
+            {"min_p", false},
+            {"mcu_decode", exec.mcu_decode()},
+            {"sidecar_v5", sidecar_active},
+            {"reasoning_effort", nlohmann::json::array({"none", "minimal", "low", "medium", "high", "xhigh", "max"})},
+        }},
+    });
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        nlohmann::json req;
+        try {
+            req = nlohmann::json::parse(line);
+        } catch (const std::exception& e) {
+            reply_serve_json({{"event", "error"}, {"message", std::string("invalid json: ") + e.what()}});
+            continue;
+        }
+        if (!req.is_object() || !req.contains("op") || !req.at("op").is_string()) {
+            reply_serve_json({{"event", "error"}, {"message", "request requires an op string"}});
+            continue;
+        }
+        const std::string op = req.at("op").get<std::string>();
+        const auto req_id = req.contains("request_id")
+            ? req.at("request_id")
+            : (req.contains("id") ? req.at("id") : nlohmann::json(0));
+        auto reply_request = [&](nlohmann::json ev) {
+            if (req.contains("request_id")) ev["request_id"] = req_id;
+            if (ev.contains("token")) ev["token_id"] = ev.at("token");
+            reply_serve_json(ev);
+        };
+        if (op == "ping") {
+            reply_serve_json({
+                {"event", "pong"},
+                {"protocol_version", 1},
+                {"capabilities", {
+                    {"prefix_cache", false},
+                    {"min_p", false},
+                    {"max_seq_len", max_seq_len},
+                    {"sidecar_v5", sidecar_active},
+                }},
+            });
+            continue;
+        }
+        if (op == "shutdown" || op == "quit") {
+            reply_serve_json({{"event", "shutdown"}});
+            break;
+        }
+        if (op == "stats") {
+            reply_serve_json({
+                {"event", "stats"},
+                {"max_concurrent_requests", 1},
+                {"slot_tokens", max_seq_len},
+                {"kv", {
+                    {"page_tokens", max_seq_len},
+                    {"total_pages", 1},
+                    {"used_pages", 0},
+                    {"free_pages", 1},
+                    {"capacity_tokens", max_seq_len},
+                    {"free_tokens", max_seq_len},
+                    {"active_requests", 0},
+                    {"queued_requests", 0},
+                    {"overcommit_pages", 0},
+                    {"banker_safe", true},
+                }},
+                {"active_requests", 0},
+                {"queued_requests", 0},
+                {"mcu_decode", exec.mcu_decode()},
+                {"sidecar_v5", sidecar_active},
+                {"arena_used_bytes", arena.used()},
+                {"arena_capacity_bytes", arena.capacity()},
+            });
+            continue;
+        }
+        if (op == "cancel") {
+            continue;
+        }
+        if (op != "generate") {
+            reply_request({{"event", "error"}, {"message", "unsupported op: " + op}});
+            continue;
+        }
+
+        try {
+            const auto& ids_json = req.at("input_ids");
+            if (!ids_json.is_array() || ids_json.empty()) {
+                throw std::invalid_argument("input_ids must be a non-empty array");
+            }
+            std::vector<std::uint32_t> prompt;
+            prompt.reserve(ids_json.size());
+            for (const auto& id : ids_json) {
+                if (!id.is_number_unsigned() || id.get<std::uint64_t>() >= unpadded_vocab) {
+                    throw std::invalid_argument("input_ids contains an invalid token");
+                }
+                prompt.push_back(id.get<std::uint32_t>());
+            }
+            const std::uint32_t max_new = req.value("max_new_tokens", 2048u);
+            const bool ignore_eos = req.value("ignore_eos", false);
+            const float temperature = req.value("temperature", 0.0f);
+            const float top_p = req.value("top_p", 1.0f);
+            const std::uint32_t top_k = req.value("top_k", 0u);
+            const std::uint64_t seed = req.value("seed", 42ull);
+            if (!std::isfinite(temperature) || temperature < 0.0f ||
+                !std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f) {
+                throw std::invalid_argument("invalid sampling parameters");
+            }
+            if (max_new == 0u || prompt.size() + max_new > max_seq_len) {
+                reply_request({{"event", "error"}, {"id", req_id}, {"message", "invalid prompt or context length"}});
+                continue;
+            }
+
+            exec.reset();
+            if (sidecar_active) {
+                auto sc_pol = base_sc_pol;
+                const std::uint32_t bud = std::min<std::uint32_t>(max_new, 4096u);
+                sc_pol.budget_tokens = bud;
+                sc_pol.stop_min_t = std::max<std::uint32_t>(64u, static_cast<std::uint32_t>(bud * stop_min_t_ratio));
+                Status cfg_st = exec.configure_meta_guard(base_meta_pol, ep_ids);
+                if (cfg_st.ok()) {
+                    cfg_st = exec.configure_latent_loop(inkling2::Inkling2McuLatentPolicy{}, {});
+                }
+                if (cfg_st.ok()) {
+                    cfg_st = exec.configure_sidecar_v5(sc_pol, sc_v5_weights.get());
+                }
+                if (!cfg_st.ok()) {
+                    reply_request({{"event", "error"}, {"id", req_id}, {"message", cfg_st.message()}});
+                    continue;
+                }
+            }
+
+            const auto p_t0 = std::chrono::steady_clock::now();
+            auto pf = exec.forward(prompt, inkling2::Executor::Output::Last);
+            const auto p_t1 = std::chrono::steady_clock::now();
+            if (!pf.ok()) {
+                reply_request({{"event", "error"}, {"id", req_id}, {"message", pf.status().message()}});
+                continue;
+            }
+            const double prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
+            const std::uint32_t first_tok = select_first_token(
+                pf.value(), unpadded_vocab, temperature, top_p, top_k, seed);
+
+            std::vector<std::uint32_t> generated;
+            generated.reserve(max_new);
+            generated.push_back(first_tok);
+            std::size_t emitted_n = 0u;
+            auto emit_pending = [&]() {
+                if (emitted_n >= generated.size()) return;
+                const std::size_t count = generated.size() - emitted_n;
+                if (count == 1u) {
+                    const std::uint32_t tok = generated[emitted_n++];
+                    reply_request({{"event", "token"}, {"id", req_id}, {"token", tok}});
+                    return;
+                }
+                nlohmann::json frame = nlohmann::json::array();
+                for (; emitted_n < generated.size(); ++emitted_n) {
+                    nlohmann::json ev = {
+                        {"event", "token"},
+                        {"id", req_id},
+                        {"token", generated[emitted_n]},
+                        {"token_id", generated[emitted_n]},
+                    };
+                    if (req.contains("request_id")) ev["request_id"] = req_id;
+                    frame.push_back(std::move(ev));
+                }
+                reply_serve_json(frame);
+            };
+
+            std::string finish_reason = "length";
+            double decode_ms = 0.0;
+            const bool first_eos = (!ignore_eos && eos_tok.has_value() && first_tok == *eos_tok);
+            if (first_eos) {
+                finish_reason = "stop";
+                emit_pending();
+            } else {
+                const bool defer_first_chunk =
+                    sidecar_active && base_meta_pol.rewind_enabled != 0u && base_meta_pol.max_rewinds > 0u;
+                if (!defer_first_chunk) {
+                    emit_pending();
+                }
+                std::uint32_t cur_tok = first_tok;
+                std::uint64_t burst_seed = seed;
+                bool bridged = false;
+                bool done_loop = false;
+                while (!done_loop && generated.size() < max_new) {
+                    const std::uint32_t rem = max_new - static_cast<std::uint32_t>(generated.size());
+                    const bool in_rewind_window =
+                        defer_first_chunk && !bridged && (generated.size() <= inkling2::kInkling2McuMaxBurst);
+                    const std::uint32_t step_cap = in_rewind_window
+                        ? std::min<std::uint32_t>(rem, inkling2::kInkling2McuMaxBurst)
+                        : std::min<std::uint32_t>(rem, inkling2::inkling2_mcu_burst_cap());
+                    inkling2::Inkling2McuBurstOptions bopts{};
+                    bopts.max_steps = step_cap;
+                    bopts.temperature = temperature;
+                    bopts.top_p = top_p;
+                    bopts.top_k = top_k;
+                    bopts.seed = burst_seed;
+                    bopts.stop_on_eos = !ignore_eos;
+                    bopts.stop_on_meta_decision = sidecar_active && !bridged;
+                    burst_seed += 1315423911ull;
+
+                    const auto d_t0 = std::chrono::steady_clock::now();
+                    auto bres = exec.decode_burst(cur_tok, bopts);
+                    const auto d_t1 = std::chrono::steady_clock::now();
+                    decode_ms += std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
+                    if (!bres.ok()) {
+                        reply_request({{"event", "error"}, {"id", req_id}, {"message", bres.status().message()}});
+                        finish_reason = "error";
+                        break;
+                    }
+                    const auto& bt = bres.value();
+                    if (bt.empty()) {
+                        emit_pending();
+                        break;
+                    }
+                    generated.insert(generated.end(), bt.begin(), bt.end());
+                    cur_tok = generated.back();
+                    emit_pending();
+
+                    if (!ignore_eos && eos_tok.has_value() && cur_tok == *eos_tok) {
+                        finish_reason = "stop";
+                        done_loop = true;
+                        break;
+                    }
+                    if (sidecar_active && !bridged) {
+                        const auto mst = exec.meta_snapshot();
+                        if (mst.decision == inkling2::kInkling2McuMetaDecisionStopToAnswer) {
+                            bridged = true;
+                            const bool has_output_block =
+                                std::find(generated.begin(), generated.end(), 200004u) != generated.end() ||
+                                std::find(generated.begin(), generated.end(), 200049u) != generated.end();
+                            if (!has_output_block && generated.size() + 4u < max_new) {
+                                std::vector<std::uint32_t> bridge{cur_tok};
+                                if (cur_tok != 200010u) {
+                                    bridge.push_back(200010u);
+                                    generated.push_back(200010u);
+                                }
+                                bridge.push_back(200001u);
+                                generated.push_back(200001u);
+                                const auto b_t0 = std::chrono::steady_clock::now();
+                                auto bfw = exec.forward(bridge, inkling2::Executor::Output::Last);
+                                const auto b_t1 = std::chrono::steady_clock::now();
+                                decode_ms += std::chrono::duration<double, std::milli>(b_t1 - b_t0).count();
+                                if (!bfw.ok()) {
+                                    reply_request({{"event", "error"}, {"id", req_id}, {"message", bfw.status().message()}});
+                                    finish_reason = "error";
+                                    break;
+                                }
+                                cur_tok = select_first_token(
+                                    bfw.value(), unpadded_vocab, temperature, top_p, top_k, seed + 7919ull);
+                                generated.push_back(cur_tok);
+                                emit_pending();
+                                if (!ignore_eos && eos_tok.has_value() && cur_tok == *eos_tok) {
+                                    finish_reason = "stop";
+                                    done_loop = true;
+                                    break;
+                                }
+                            }
+                        } else if (mst.decision == inkling2::kInkling2McuMetaDecisionAbstainCap ||
+                                   mst.decision == inkling2::kInkling2McuMetaDecisionAbstainDrift ||
+                                   mst.decision == inkling2::kInkling2McuMetaDecisionMidProbeAbort) {
+                            if (!abstain_empty) {
+                                if (cur_tok != 200010u) generated.push_back(200010u);
+                                generated.push_back(200001u);
+                                generated.push_back(200004u);
+                                for (std::uint32_t tid : kAbstainMsgIds) generated.push_back(tid);
+                                generated.push_back(200010u);
+                                if (eos_tok.has_value()) generated.push_back(*eos_tok);
+                                emit_pending();
+                            }
+                            finish_reason = "stop";
+                            done_loop = true;
+                            break;
+                        }
+                    }
+                }
+                if (finish_reason != "error") {
+                    emit_pending();
+                }
+            }
+
+            if (finish_reason != "error") {
+                nlohmann::json done_ev = {
+                    {"event", "done"},
+                    {"id", req_id},
+                    {"finish_reason", finish_reason},
+                    {"generated_tokens", generated.size()},
+                    {"generated_ids", generated},
+                    {"prefill_ms", prefill_ms},
+                    {"decode_ms", decode_ms},
+                };
+                if (sidecar_active) {
+                    const auto mst = exec.meta_snapshot();
+                    const auto sst = exec.sidecar_snapshot();
+                    done_ev["meta"] = meta_state_to_json(mst);
+                    done_ev["sidecar"] = sidecar_state_to_json(sst);
+                    if (serve_trace) {
+                        std::fprintf(
+                            stderr,
+                            "[inkling2-trace] req=%s gen=%zu fin=%s dec=%u think=%u rw=%u prm=%u evals=%u p_stop=%.3f p_abs=%.3f alpha=%.3f\n",
+                            req_id.dump().c_str(), generated.size(), finish_reason.c_str(),
+                            mst.decision, mst.think_steps, mst.rewind_count, sst.prm_branch_count,
+                            sst.eval_count, sst.last_p_stop, sst.last_p_abstain, sst.alpha_cur);
+                    }
+                } else if (serve_trace) {
+                    std::fprintf(
+                        stderr,
+                        "[inkling2-trace] req=%s gen=%zu fin=%s\n",
+                        req_id.dump().c_str(), generated.size(), finish_reason.c_str());
+                }
+                reply_request(std::move(done_ev));
+            }
+        } catch (const std::exception& e) {
+            reply_request({{"event", "error"}, {"id", req_id}, {"message", e.what()}});
+        }
+    }
+
+    (void)exec.shutdown();
+    (void)hipStreamDestroy(stream);
+    (void)arena.shutdown();
+    return 0;
+}
+
 }
 
 int run_inkling2_compute(int argc, char** argv) {
     if (argc >= 2 && std::string_view(argv[1]) == "--meta-batch") {
         return run_inkling2_meta_batch(argc, argv);
     }
+    if (argc >= 2 && std::string_view(argv[1]) == "serve") {
+        return run_inkling2_serve(argc - 1, argv + 1);
+    }
     const bool help = argc == 2 && std::string_view(argv[1]) == "--help";
     if (help || argc != 5) {
         std::fprintf(help ? stdout : stderr,
             "usage: shelf-compute inkling2 MODEL_DIR INPUT_IDS_FILE NEW_TOKENS ARENA_MIB\n"
+            "       shelf-compute inkling2 serve --model-dir DIR [--device N] [--max-seq-len N] [--sidecar-v5 PATH] [--serve-stdio]\n"
             "       shelf-compute inkling2 --meta-batch MODEL_DIR SPEC_JSONL OUT_JSONL [--arena-mib N] [--max-seq N]\n");
         return help ? 0 : 2;
     }

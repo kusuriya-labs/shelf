@@ -69,6 +69,7 @@ add_custom_command(
         "${SHELF_SERVERLIB_DIR}/systemone_service.py"
         "${SHELF_CHAT_DIR}/__init__.py"
         "${SHELF_CHAT_DIR}/codec.py"
+        "${SHELF_CHAT_DIR}/inkling2.py"
         "${SHELF_CHAT_DIR}/reasoning.py"
         "${SHELF_CHAT_DIR}/tekken.py"
     COMMENT "Staging shelf-server"
