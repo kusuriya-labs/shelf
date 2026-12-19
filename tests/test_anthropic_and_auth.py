@@ -335,20 +335,73 @@ class TestAnthropicProtocolParsing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 encode_anthropic_message(SimpleNamespace(model="shelf-test"), result)
 
-    def test_image_block_hook_returns_400(self):
-        with self.assertRaises(OpenAIProtocolError) as ctx:
-            parse_anthropic_request({
-                "model": "shelf-test",
-                "max_tokens": 64,
-                "messages": [{
-                    "role": "user",
+    def test_image_block_base64_converts_to_image_url_part(self):
+        req = parse_anthropic_request({
+            "model": "shelf-test",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+                    },
+                    {"type": "text", "text": "describe"},
+                ],
+            }],
+        })
+        self.assertEqual(len(req.messages), 1)
+        content = req.messages[0]["content"]
+        self.assertIsInstance(content, list)
+        self.assertEqual(content[0], {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AAAA"},
+        })
+        self.assertEqual(content[1], {"type": "text", "text": "describe"})
+
+    def test_image_block_rejects_url_invalid_media_and_non_user_roles(self):
+        bad_cases = [
+            [{
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": {"type": "url", "url": "https://example.com/a.png"},
+                }],
+            }],
+            [{
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/svg+xml", "data": "AAAA"},
+                }],
+            }],
+            [{
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "!!!not-base64!!!"},
+                }],
+            }],
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
                     "content": [{
                         "type": "image",
                         "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
                     }],
-                }],
-            })
-        self.assertEqual(ctx.exception.status, 400)
+                },
+                {"role": "user", "content": "next"},
+            ],
+        ]
+        for messages in bad_cases:
+            with self.subTest(messages=messages), self.assertRaises(OpenAIProtocolError) as ctx:
+                parse_anthropic_request({
+                    "model": "shelf-test",
+                    "max_tokens": 64,
+                    "messages": messages,
+                })
+            self.assertEqual(ctx.exception.status, 400)
         self.assertIn("image", ctx.exception.message.lower())
 
     def test_missing_or_invalid_max_tokens_rejected(self):
