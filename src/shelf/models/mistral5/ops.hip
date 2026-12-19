@@ -1264,12 +1264,19 @@ __device__ __forceinline__ std::int32_t ops_sudot4(
 #endif
 }
 
+__device__ __forceinline__ float exl3_activation_scale(float peak) {
+    const float scale = peak / 127.0f;
+    const std::uint32_t bits = __float_as_uint(scale);
+    return bits >= 0x00800000u && bits < 0x7f800000u ? scale : 0.0f;
+}
+
 struct Exl3GroupDesc {
     const std::uint32_t* trellis[4];
     const std::uint16_t* suh[4];
     const std::uint16_t* svh[4];
     bf16_t* out[4];
     std::uint32_t nb_end[4];
+    std::uint32_t item_splits[4];
     std::uint32_t n_cols[4];
     std::uint32_t rate_x2[4];
     std::uint32_t num_items;
@@ -1331,7 +1338,7 @@ __global__ void __launch_bounds__(256) mistral5_exl3_nmajor_fused_decode_kernel(
             v3 *= kInvSqrt128;
             float peak = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
             peak = wave32_max_ops(peak);
-            const float sc = peak / 127.0f;
+            const float sc = exl3_activation_scale(peak);
             std::uint32_t packed = 0u;
             if (sc > 0.0f) {
                 const std::int8_t q0 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v0 / sc), -128.0f), 127.0f)));
@@ -1559,7 +1566,7 @@ __global__ void __launch_bounds__(256) mistral5_exl3_nmajor_fused_decode_splitk_
             v3 *= kInvSqrt128;
             float peak = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
             peak = wave32_max_ops(peak);
-            const float sc = peak / 127.0f;
+            const float sc = exl3_activation_scale(peak);
             std::uint32_t packed = 0u;
             if (sc > 0.0f) {
                 const std::int8_t q0 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v0 / sc), -128.0f), 127.0f)));
@@ -1743,6 +1750,384 @@ __global__ void __launch_bounds__(256) mistral5_exl3_nmajor_fused_decode_splitk_
         dst[2] = ep(v2, static_cast<std::uint16_t>(sv.y & 0xffffu));
         dst[3] = ep(v3, static_cast<std::uint16_t>(sv.y >> 16u));
     }
+}
+
+__global__ void __launch_bounds__(256) mistral5_exl3_group_rotate_quantize_kernel(
+    Exl3GroupDesc desc,
+    const bf16_t* __restrict__ input,
+    std::int8_t* __restrict__ act_codes,
+    float* __restrict__ act_scales,
+    std::uint32_t rows,
+    std::uint32_t k) {
+    constexpr float kInvSqrt128 = 0.08838834764831844055f;
+    const std::uint32_t r = blockIdx.x;
+    const std::uint32_t item = blockIdx.y;
+    if (r >= rows || item >= desc.num_items) return;
+    const std::uint32_t wave = threadIdx.x >> 5u;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t groups = k >> 7u;
+    const bf16_t* x_row = input + static_cast<std::size_t>(r) * k;
+    const std::uint16_t* suh = desc.suh[item];
+    const std::size_t out_row = static_cast<std::size_t>(item) * rows + r;
+    std::int8_t* c_dst = act_codes + out_row * k;
+    float* s_dst = act_scales + out_row * groups;
+
+    for (std::uint32_t g = wave; g < groups; g += 8u) {
+        const std::uint32_t c = g * 128u + lane * 4u;
+        const uint2 raw = *reinterpret_cast<const uint2*>(x_row + c);
+        const uint2 hs = *reinterpret_cast<const uint2*>(suh + c);
+        float v0 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(raw.x & 0xffffu)}) *
+                   fp16_bits_to_f32_ops(static_cast<std::uint16_t>(hs.x & 0xffffu));
+        float v1 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(raw.x >> 16u)}) *
+                   fp16_bits_to_f32_ops(static_cast<std::uint16_t>(hs.x >> 16u));
+        float v2 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(raw.y & 0xffffu)}) *
+                   fp16_bits_to_f32_ops(static_cast<std::uint16_t>(hs.y & 0xffffu));
+        float v3 = bf16_to_f32_dev(bf16_t{static_cast<std::uint16_t>(raw.y >> 16u)}) *
+                   fp16_bits_to_f32_ops(static_cast<std::uint16_t>(hs.y >> 16u));
+        ::shelf::kernel::exl3_detail::fwht128(v0, v1, v2, v3, lane);
+        v0 *= kInvSqrt128;
+        v1 *= kInvSqrt128;
+        v2 *= kInvSqrt128;
+        v3 *= kInvSqrt128;
+        float peak = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        peak = wave32_max_ops(peak);
+        const float sc = exl3_activation_scale(peak);
+        std::uint32_t packed = 0u;
+        if (sc > 0.0f) {
+            const std::int8_t q0 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v0 / sc), -128.0f), 127.0f)));
+            const std::int8_t q1 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v1 / sc), -128.0f), 127.0f)));
+            const std::int8_t q2 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v2 / sc), -128.0f), 127.0f)));
+            const std::int8_t q3 = static_cast<std::int8_t>(static_cast<std::int32_t>(fminf(fmaxf(rintf(v3 / sc), -128.0f), 127.0f)));
+            packed = (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q0))) |
+                     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q1)) << 8u) |
+                     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q2)) << 16u) |
+                     (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q3)) << 24u);
+        }
+        *reinterpret_cast<std::uint32_t*>(c_dst + c) = packed;
+        if (lane == 0u) s_dst[g] = sc;
+    }
+}
+
+template <std::uint32_t kMTiles, bool kFastRate12, bool kApplySqRelu, bool kSplitK>
+__global__ void __launch_bounds__(256) mistral5_exl3_nmajor_wmma_group_kernel(
+    Exl3GroupDesc desc,
+    const std::int8_t* __restrict__ act_codes,
+    const float* __restrict__ act_scales,
+    std::uint32_t rows,
+    std::uint32_t k,
+    std::uint32_t split_k,
+    float* __restrict__ splitk_yprime,
+    std::uint32_t* __restrict__ splitk_ctl,
+    float clamp_scale,
+    float inv_clamp_scale) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using int32x2_t = std::int32_t __attribute__((ext_vector_type(2)));
+    using int32x8_t = std::int32_t __attribute__((ext_vector_type(8)));
+    constexpr float kInvSqrt128 = 0.08838834764831844055f;
+    union WmmaGroupSmem {
+        int32x2_t xbuf[kMTiles * 16u * 16u];
+        float acc[16u * 128u];
+    };
+    __shared__ __align__(16) WmmaGroupSmem smem;
+    __shared__ float s_scales[kMTiles * 16u];
+    __shared__ std::uint32_t s_is_last;
+
+    const std::uint32_t g_nb = blockIdx.x;
+    const std::uint32_t sp = kSplitK ? blockIdx.y : 0u;
+    std::uint32_t item = 0u;
+    while (item + 1u < desc.num_items && g_nb >= desc.nb_end[item]) ++item;
+    const std::uint32_t nb_base = item == 0u ? 0u : desc.nb_end[item - 1u];
+    const std::uint32_t nb = g_nb - nb_base;
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t col = lane & 15u;
+    const std::uint32_t half = lane >> 4u;
+
+    const std::uint32_t groups = k >> 7u;
+    const std::uint32_t splits = kSplitK ? desc.item_splits[item] : 1u;
+    if (sp >= splits) return;
+    const std::uint32_t groups_per_split = (groups + splits - 1u) / splits;
+    const std::uint32_t g_begin = sp * groups_per_split;
+    const std::uint32_t g_end = min(groups, g_begin + groups_per_split);
+
+    const std::uint16_t* svh = desc.svh[item];
+    const std::uint32_t* trellis = desc.trellis[item];
+    bf16_t* out_base = desc.out[item];
+    const std::uint32_t out_cols = desc.n_cols[item];
+    const std::int8_t* item_codes = act_codes + static_cast<std::size_t>(item) * rows * k;
+    const float* item_scales = act_scales + static_cast<std::size_t>(item) * rows * groups;
+
+    const std::uint32_t nt = nb * 8u + wave;
+    float accf[kMTiles][8];
+    #pragma unroll
+    for (std::uint32_t mt = 0u; mt < kMTiles; ++mt) {
+        #pragma unroll
+        for (std::uint32_t i = 0u; i < 8u; ++i) accf[mt][i] = 0.0f;
+    }
+
+    const std::uint32_t load_row = tid >> 3u;
+    const std::uint32_t load_sub = tid & 7u;
+    const bool load_valid = (load_row < kMTiles * 16u) && (load_row < rows);
+    const std::uint32_t r_swiz = load_row & 15u;
+    const std::uint32_t q0 = load_sub * 2u;
+
+    if constexpr (kFastRate12) {
+        using namespace ::shelf::kernel::exl3_detail::mul24;
+        constexpr std::uint32_t kWords = 48u;
+        constexpr std::uint32_t kGroupWords = 384u;
+        const std::uint32_t* wp =
+            trellis + (static_cast<std::size_t>(nt) * (k >> 4u) + static_cast<std::size_t>(g_begin) * 8u) * kWords + lane;
+        for (std::uint32_t g = g_begin; g < g_end; ++g) {
+            uint4 raw_x = make_uint4(0u, 0u, 0u, 0u);
+            if (load_valid) {
+                raw_x = *reinterpret_cast<const uint4*>(
+                    item_codes + static_cast<std::size_t>(load_row) * k + g * 128u + load_sub * 16u);
+            }
+            float sc_load = 0.0f;
+            if (tid < kMTiles * 16u && tid < rows) {
+                sc_load = item_scales[static_cast<std::size_t>(tid) * groups + g];
+            }
+            std::uint32_t cf[12];
+            #pragma unroll
+            for (std::uint32_t wi = 0u; wi < 12u; ++wi) {
+                cf[wi] = __builtin_nontemporal_load(wp + wi * 32u);
+            }
+            wp += kGroupWords;
+
+            if (g != g_begin) __syncthreads();
+            if (load_row < kMTiles * 16u) {
+                smem.xbuf[load_row * 16u + (q0 ^ r_swiz)] =
+                    int32x2_t{static_cast<std::int32_t>(raw_x.x), static_cast<std::int32_t>(raw_x.y)};
+                smem.xbuf[load_row * 16u + ((q0 + 1u) ^ r_swiz)] =
+                    int32x2_t{static_cast<std::int32_t>(raw_x.z), static_cast<std::int32_t>(raw_x.w)};
+            }
+            if (tid < kMTiles * 16u) {
+                s_scales[tid] = sc_load;
+            }
+            __syncthreads();
+
+            int32x8_t iacc[kMTiles];
+            #pragma unroll
+            for (std::uint32_t mt = 0u; mt < kMTiles; ++mt) {
+                iacc[mt] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+            }
+            auto mma_tile = [&](std::uint32_t s, fast_i32x2_t bw) {
+                const int32x2_t b{bw[0], bw[1]};
+                const std::uint32_t swiz = (s * 2u + half) ^ col;
+                #pragma unroll
+                for (std::uint32_t mt = 0u; mt < kMTiles; ++mt) {
+                    const int32x2_t a = smem.xbuf[(mt * 16u + col) * 16u + swiz];
+                    iacc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, a, true, b, iacc[mt], false);
+                }
+            };
+            mma_tile(0u, fast_decode_tile_rate12<false, true>(cf[0], cf[1], lane));
+            mma_tile(1u, fast_decode_tile_rate12<true, true>(cf[1], cf[2], lane));
+            mma_tile(2u, fast_decode_tile_rate12<false, true>(cf[3], cf[4], lane));
+            mma_tile(3u, fast_decode_tile_rate12<true, true>(cf[4], cf[5], lane));
+            mma_tile(4u, fast_decode_tile_rate12<false, true>(cf[6], cf[7], lane));
+            mma_tile(5u, fast_decode_tile_rate12<true, true>(cf[7], cf[8], lane));
+            mma_tile(6u, fast_decode_tile_rate12<false, true>(cf[9], cf[10], lane));
+            mma_tile(7u, fast_decode_tile_rate12<true, true>(cf[10], cf[11], lane));
+
+            #pragma unroll
+            for (std::uint32_t mt = 0u; mt < kMTiles; ++mt) {
+                #pragma unroll
+                for (std::uint32_t i = 0u; i < 8u; ++i) {
+                    accf[mt][i] += static_cast<float>(iacc[mt][i]) * s_scales[mt * 16u + half * 8u + i];
+                }
+            }
+        }
+    } else {
+        using namespace ::shelf::kernel::exl3_detail::mul24;
+        const std::uint32_t rate_x2 = desc.rate_x2[item];
+        const std::uint32_t kWords = 4u * rate_x2;
+        const std::uint32_t kBits = 128u * rate_x2;
+        const std::uint32_t base_bit = (lane * 4u * rate_x2 + (rate_x2 >> 1u) + kBits - 16u) % kBits;
+        const std::uint32_t off = base_bit & 31u;
+        const std::uint32_t i0 = base_bit >> 5u;
+        const std::uint32_t i1 = (i0 + 1u) % kWords;
+        const std::uint32_t i2 = (i0 + 2u) % kWords;
+        const std::uint32_t* tile_base = trellis + static_cast<std::size_t>(nt) * (k >> 4u) * kWords;
+
+        for (std::uint32_t g = g_begin; g < g_end; ++g) {
+            uint4 raw_x = make_uint4(0u, 0u, 0u, 0u);
+            if (load_valid) {
+                raw_x = *reinterpret_cast<const uint4*>(
+                    item_codes + static_cast<std::size_t>(load_row) * k + g * 128u + load_sub * 16u);
+            }
+            float sc_load = 0.0f;
+            if (tid < kMTiles * 16u && tid < rows) {
+                sc_load = item_scales[static_cast<std::size_t>(tid) * groups + g];
+            }
+            if (g != g_begin) __syncthreads();
+            if (load_row < kMTiles * 16u) {
+                smem.xbuf[load_row * 16u + (q0 ^ r_swiz)] =
+                    int32x2_t{static_cast<std::int32_t>(raw_x.x), static_cast<std::int32_t>(raw_x.y)};
+                smem.xbuf[load_row * 16u + ((q0 + 1u) ^ r_swiz)] =
+                    int32x2_t{static_cast<std::int32_t>(raw_x.z), static_cast<std::int32_t>(raw_x.w)};
+            }
+            if (tid < kMTiles * 16u) {
+                s_scales[tid] = sc_load;
+            }
+            __syncthreads();
+
+            int32x8_t iacc[kMTiles];
+            #pragma unroll
+            for (std::uint32_t mt = 0u; mt < kMTiles; ++mt) {
+                iacc[mt] = int32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+            }
+            for (std::uint32_t s = 0u; s < 8u; ++s) {
+                const std::uint32_t* tile = tile_base + static_cast<std::size_t>(g * 8u + s) * kWords;
+                const std::uint32_t w0 = tile[i0];
+                const std::uint32_t w1 = tile[i1];
+                const std::uint32_t w2 = load_w2_dynamic(tile, i2, off, rate_x2);
+                const std::uint64_t u01 = prepare_dynamic_u01(w0, w1, w2, off);
+                std::uint32_t p0 = 0u;
+                std::uint32_t p1 = 0u;
+                #pragma unroll
+                for (std::uint32_t i = 0u; i < 4u; ++i) {
+                    const std::uint32_t st = trellis_state_dynamic64(u01, w2, off, rate_x2, i);
+                    const std::uint32_t b3 = __builtin_amdgcn_udot4(__umul24(st, 0xDCD12Du), 0x01010101u, 3u, false);
+                    p0 |= (b3 >> 2u) << (i * 8u);
+                }
+                #pragma unroll
+                for (std::uint32_t i = 0u; i < 4u; ++i) {
+                    const std::uint32_t st = trellis_state_dynamic64(u01, w2, off, rate_x2, i + 4u);
+                    const std::uint32_t b3 = __builtin_amdgcn_udot4(__umul24(st, 0xDCD12Du), 0x01010101u, 3u, false);
+                    p1 |= (b3 >> 2u) << (i * 8u);
+                }
+                const int32x2_t b{
+                    static_cast<std::int32_t>(p0 ^ 0x80808080u),
+                    static_cast<std::int32_t>(p1 ^ 0x80808080u)};
+                const std::uint32_t swiz = (s * 2u + half) ^ col;
+                #pragma unroll
+                for (std::uint32_t mt = 0u; mt < kMTiles; ++mt) {
+                    const int32x2_t a = smem.xbuf[(mt * 16u + col) * 16u + swiz];
+                    iacc[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, a, true, b, iacc[mt], false);
+                }
+            }
+            #pragma unroll
+            for (std::uint32_t mt = 0u; mt < kMTiles; ++mt) {
+                #pragma unroll
+                for (std::uint32_t i = 0u; i < 8u; ++i) {
+                    accf[mt][i] += static_cast<float>(iacc[mt][i]) * s_scales[mt * 16u + half * 8u + i];
+                }
+            }
+        }
+    }
+
+    auto ep = [&](float v, std::uint16_t sv_bits) -> bf16_t {
+        const bf16_t bf = f32_to_bf16_dev(v * kInvSqrt128 * fp16_bits_to_f32_ops(sv_bits));
+        if constexpr (!kApplySqRelu) {
+            return bf;
+        } else {
+            const float x = bf16_to_f32_dev(bf);
+            if (!(x > 0.0f)) return bf16_t{0u};
+            const float c = clamp_scale * tanhf(x * inv_clamp_scale);
+            return f32_to_bf16_dev(c * c);
+        }
+    };
+
+    if constexpr (kSplitK) {
+        float* part_base = splitk_yprime +
+            (static_cast<std::size_t>(g_nb) * split_k + sp) * (static_cast<std::size_t>(rows) * 128u);
+        #pragma unroll
+        for (std::uint32_t mt = 0u; mt < kMTiles; ++mt) {
+            #pragma unroll
+            for (std::uint32_t i = 0u; i < 8u; ++i) {
+                const std::uint32_t r_global = mt * 16u + half * 8u + i;
+                if (r_global < rows) {
+                    part_base[static_cast<std::size_t>(r_global) * 128u + wave * 16u + col] =
+                        accf[mt][i] * ::shelf::quantization::exl3::kExl3Int8GridStep;
+                }
+            }
+        }
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        __syncthreads();
+        if (tid == 0u) {
+            const std::uint32_t done = __hip_atomic_fetch_add(
+                splitk_ctl + g_nb, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            s_is_last = (done == splits - 1u) ? 1u : 0u;
+        }
+        __syncthreads();
+        if (s_is_last == 0u) return;
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        if (tid == 0u) {
+            __hip_atomic_store(splitk_ctl + g_nb, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+
+        const std::uint32_t d = lane * 4u;
+        const std::uint32_t n_off = nb * 128u + d;
+        const uint2 sv = *reinterpret_cast<const uint2*>(svh + n_off);
+        const std::uint16_t sv0 = static_cast<std::uint16_t>(sv.x & 0xffffu);
+        const std::uint16_t sv1 = static_cast<std::uint16_t>(sv.x >> 16u);
+        const std::uint16_t sv2 = static_cast<std::uint16_t>(sv.y & 0xffffu);
+        const std::uint16_t sv3 = static_cast<std::uint16_t>(sv.y >> 16u);
+        for (std::uint32_t r = wave; r < rows; r += 8u) {
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            for (std::uint32_t ksp = 0u; ksp < splits; ++ksp) {
+                const float* p = splitk_yprime +
+                    (static_cast<std::size_t>(g_nb) * split_k + ksp) * (static_cast<std::size_t>(rows) * 128u) +
+                    static_cast<std::size_t>(r) * 128u + d;
+                const float4 fv = *reinterpret_cast<const float4*>(p);
+                v0 += fv.x;
+                v1 += fv.y;
+                v2 += fv.z;
+                v3 += fv.w;
+            }
+            ::shelf::kernel::exl3_detail::fwht128(v0, v1, v2, v3, lane);
+            const std::uint32_t b0 = ep(v0, sv0).data;
+            const std::uint32_t b1 = ep(v1, sv1).data;
+            const std::uint32_t b2 = ep(v2, sv2).data;
+            const std::uint32_t b3 = ep(v3, sv3).data;
+            *reinterpret_cast<uint2*>(out_base + static_cast<std::size_t>(r) * out_cols + n_off) =
+                make_uint2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+        }
+    } else {
+        const std::uint32_t d = lane * 4u;
+        const std::uint32_t n_off = nb * 128u + d;
+        const uint2 sv = *reinterpret_cast<const uint2*>(svh + n_off);
+        const std::uint16_t sv0 = static_cast<std::uint16_t>(sv.x & 0xffffu);
+        const std::uint16_t sv1 = static_cast<std::uint16_t>(sv.x >> 16u);
+        const std::uint16_t sv2 = static_cast<std::uint16_t>(sv.y & 0xffffu);
+        const std::uint16_t sv3 = static_cast<std::uint16_t>(sv.y >> 16u);
+        const std::uint32_t c_store = (wave * 16u + col) ^ (half << 4u);
+
+        #pragma unroll
+        for (std::uint32_t mt = 0u; mt < kMTiles; ++mt) {
+            __syncthreads();
+            #pragma unroll
+            for (std::uint32_t i = 0u; i < 8u; ++i) {
+                smem.acc[(half * 8u + i) * 128u + c_store] =
+                    accf[mt][i] * ::shelf::quantization::exl3::kExl3Int8GridStep;
+            }
+            __syncthreads();
+            #pragma unroll
+            for (std::uint32_t ri = 0u; ri < 2u; ++ri) {
+                const std::uint32_t r_local = wave * 2u + ri;
+                const std::uint32_t r_global = mt * 16u + r_local;
+                if (r_global >= rows) continue;
+                const float4 vv = *reinterpret_cast<const float4*>(
+                    &smem.acc[r_local * 128u + (d ^ ((r_local & 8u) << 1u))]);
+                float v0 = vv.x, v1 = vv.y, v2 = vv.z, v3 = vv.w;
+                ::shelf::kernel::exl3_detail::fwht128(v0, v1, v2, v3, lane);
+                const std::uint32_t b0 = ep(v0, sv0).data;
+                const std::uint32_t b1 = ep(v1, sv1).data;
+                const std::uint32_t b2 = ep(v2, sv2).data;
+                const std::uint32_t b3 = ep(v3, sv3).data;
+                *reinterpret_cast<uint2*>(out_base + static_cast<std::size_t>(r_global) * out_cols + n_off) =
+                    make_uint2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+            }
+        }
+    }
+#else
+    (void)desc; (void)act_codes; (void)act_scales; (void)rows; (void)k;
+    (void)split_k; (void)splitk_yprime; (void)splitk_ctl; (void)clamp_scale; (void)inv_clamp_scale;
+#endif
 }
 
 template <std::uint32_t kRows>
@@ -2877,9 +3262,13 @@ hipError_t launch_exl3_fused_decode_group(
     float* splitk_yprime,
     std::uint32_t* splitk_ctl,
     std::size_t splitk_yprime_floats,
-    std::uint32_t splitk_ctl_words) {
+    std::uint32_t splitk_ctl_words,
+    std::int8_t* act_codes,
+    float* act_scales,
+    std::size_t act_codes_cap,
+    std::size_t act_scales_cap) {
     if (rows == 0u || num_items == 0u) return hipSuccess;
-    if (rows > 4u || num_items > 4u || items == nullptr || input == nullptr ||
+    if (rows > 32u || num_items > 4u || items == nullptr || input == nullptr ||
         (reinterpret_cast<std::uintptr_t>(input) & 7u) != 0u) {
         return hipErrorNotSupported;
     }
@@ -2892,6 +3281,9 @@ hipError_t launch_exl3_fused_decode_group(
         const DeviceMatrix* m = items[i].mat;
         if (m == nullptr || items[i].out == nullptr ||
             m->format != MatrixStorageFormat::Exl3Int8 ||
+            !m->exl3_suh || !m->exl3_svh || !m->exl3_trellis ||
+            !m->cols || !m->rows || m->exl3_ka > 8u ||
+            !quantization::exl3::exl3_valid_rate_x2(2u * m->exl3_ka + (m->exl3_half ? 1u : 0u)) ||
             m->exl3_row_blocks != nullptr ||
             m->exl3_padded_cols != m->cols || m->exl3_padded_rows != m->rows ||
             (m->cols % 128u) != 0u || (m->rows % 128u) != 0u ||
@@ -2899,6 +3291,9 @@ hipError_t launch_exl3_fused_decode_group(
             (reinterpret_cast<std::uintptr_t>(m->exl3_suh) & 7u) != 0u ||
             (reinterpret_cast<std::uintptr_t>(m->exl3_svh) & 7u) != 0u ||
             (reinterpret_cast<std::uintptr_t>(m->exl3_trellis) & 3u) != 0u) {
+            return hipErrorNotSupported;
+        }
+        if (rows > 4u && (reinterpret_cast<std::uintptr_t>(items[i].out) & 7u) != 0u) {
             return hipErrorNotSupported;
         }
         if (i == 0u) {
@@ -2919,6 +3314,68 @@ hipError_t launch_exl3_fused_decode_group(
     }
     const float inv_clamp = clamp_scale != 0.0f ? (1.0f / clamp_scale) : 0.0f;
     const std::uint32_t groups = k >> 7u;
+
+    if (rows > 4u) {
+        const std::size_t need_codes = static_cast<std::size_t>(num_items) * rows * k;
+        const std::size_t need_scales = static_cast<std::size_t>(num_items) * rows * groups;
+        if (act_codes == nullptr || act_scales == nullptr ||
+            (reinterpret_cast<std::uintptr_t>(act_codes) & 15u) != 0u ||
+            need_codes > act_codes_cap || need_scales > act_scales_cap) {
+            return hipErrorNotSupported;
+        }
+        std::uint32_t split_k = 1u;
+        for (std::uint32_t i = 0u; i < num_items; ++i) {
+            const auto n = desc.n_cols[i];
+            const auto scratch_rows = static_cast<std::uint32_t>(splitk_yprime_floats / n);
+            const auto wanted = kernel::exl3_mul24_gemm_splits(rows, n, k, scratch_rows, items[i].mat->exl3_ka);
+            const auto width = (groups + wanted - 1u) / wanted;
+            desc.item_splits[i] = (groups + width - 1u) / width;
+            split_k = std::max(split_k, desc.item_splits[i]);
+        }
+        if (split_k > 1u && (splitk_yprime == nullptr || splitk_ctl == nullptr ||
+            (reinterpret_cast<std::uintptr_t>(splitk_yprime) & 15u) != 0u ||
+            total_nb > splitk_ctl_words ||
+            static_cast<std::size_t>(total_nb) * split_k * rows * 128u > splitk_yprime_floats)) {
+            return hipErrorNotSupported;
+        }
+        hipLaunchKernelGGL(
+            mistral5_exl3_group_rotate_quantize_kernel,
+            dim3(rows, num_items), dim3(256u), 0u, stream,
+            desc, input, act_codes, act_scales, rows, k);
+        const hipError_t rerr = hipGetLastError();
+        if (rerr != hipSuccess) return rerr;
+
+        auto dispatch_wmma = [&](auto mt_tag, auto f_tag, auto a_tag, auto sk_tag) -> hipError_t {
+            constexpr std::uint32_t kMT = decltype(mt_tag)::value;
+            constexpr bool kF12 = decltype(f_tag)::value;
+            constexpr bool kAct = decltype(a_tag)::value;
+            constexpr bool kSk = decltype(sk_tag)::value;
+            const dim3 grid = kSk ? dim3(total_nb, split_k) : dim3(total_nb);
+            hipLaunchKernelGGL(
+                (mistral5_exl3_nmajor_wmma_group_kernel<kMT, kF12, kAct, kSk>),
+                grid, dim3(256u), 0u, stream,
+                desc, act_codes, act_scales, rows, k, split_k,
+                splitk_yprime, splitk_ctl, clamp_scale, inv_clamp);
+            return hipGetLastError();
+        };
+        auto dispatch_sk = [&](auto mt_tag, auto f_tag, auto a_tag) -> hipError_t {
+            return split_k > 1u
+                ? dispatch_wmma(mt_tag, f_tag, a_tag, std::true_type{})
+                : dispatch_wmma(mt_tag, f_tag, a_tag, std::false_type{});
+        };
+        auto dispatch_act = [&](auto mt_tag, auto f_tag) -> hipError_t {
+            return apply_clamped_sqrelu
+                ? dispatch_sk(mt_tag, f_tag, std::true_type{})
+                : dispatch_sk(mt_tag, f_tag, std::false_type{});
+        };
+        auto dispatch_rate = [&](auto mt_tag) -> hipError_t {
+            return all_rate12
+                ? dispatch_act(mt_tag, std::true_type{})
+                : dispatch_act(mt_tag, std::false_type{});
+        };
+        if (rows <= 16u) return dispatch_rate(std::integral_constant<std::uint32_t, 1u>{});
+        return dispatch_rate(std::integral_constant<std::uint32_t, 2u>{});
+    }
     std::uint32_t split_k = 1u;
     if (splitk_yprime != nullptr && splitk_ctl != nullptr &&
         (reinterpret_cast<std::uintptr_t>(splitk_yprime) & 15u) == 0u &&

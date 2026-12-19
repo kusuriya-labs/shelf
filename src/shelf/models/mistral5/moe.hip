@@ -952,9 +952,14 @@ __device__ __forceinline__ MoeTrellisRaw moe_load_exl3_raw(
     if constexpr (RateX2 == 8u) {
         (void)off; (void)i0; (void)i1; (void)i2; (void)rate_x2;
         return MoeTrellisRaw{tile[lane], 0u, 0u};
-    } else if constexpr (RateX2 == 6u || RateX2 == 7u) {
-        (void)lane; (void)off; (void)i2; (void)rate_x2;
-        return MoeTrellisRaw{tile[i0], tile[i1], 0u};
+    } else if constexpr (RateX2 == 6u) {
+        (void)off; (void)i0; (void)i1; (void)i2; (void)rate_x2;
+        const std::uint32_t w = (lane < 24u) ? tile[lane] : 0u;
+        return MoeTrellisRaw{w, 0u, 0u};
+    } else if constexpr (RateX2 == 7u) {
+        (void)off; (void)i0; (void)i1; (void)i2; (void)rate_x2;
+        const std::uint32_t w = (lane < 28u) ? tile[lane] : 0u;
+        return MoeTrellisRaw{w, 0u, 0u};
     } else {
         (void)lane;
         return MoeTrellisRaw{tile[i0], tile[i1], load_w2_dynamic(tile, i2, off, rate_x2)};
@@ -975,41 +980,56 @@ __device__ __forceinline__ int32x2_t moe_decode_exl3_from_raw(
         const auto b = fast_decode_tile_rate8<true>(raw.w0, lane);
         return int32x2_t{b[0], b[1]};
     } else if constexpr (RateX2 == 6u) {
-        (void)lane; (void)i0; (void)i1; (void)rate_x2;
+        (void)lane; (void)rate_x2;
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx1200__) || defined(__gfx1201__)
-        const std::uint32_t u0 = __builtin_amdgcn_alignbit(raw.w0, raw.w1, 32u - off);
-        const std::uint32_t u1 = raw.w1 << off;
-        const std::uint32_t b0 = moe_trellis_byte((u0 >> 16u) & 0xFFFFu);
-        const std::uint32_t b1 = moe_trellis_byte((u0 >> 13u) & 0xFFFFu);
-        const std::uint32_t b2 = moe_trellis_byte((u0 >> 10u) & 0xFFFFu);
-        const std::uint32_t b3 = moe_trellis_byte((u0 >> 7u) & 0xFFFFu);
-        const std::uint32_t b4 = moe_trellis_byte((u0 >> 4u) & 0xFFFFu);
-        const std::uint32_t b5 = moe_trellis_byte((u0 >> 1u) & 0xFFFFu);
-        const std::uint32_t b6 = moe_trellis_byte(__builtin_amdgcn_alignbit(u0, u1, 30u) & 0xFFFFu);
-        const std::uint32_t b7 = moe_trellis_byte(__builtin_amdgcn_alignbit(u0, u1, 27u) & 0xFFFFu);
-        return int32x2_t{
-            moe_pack_4bytes_xor80(b0, b1, b2, b3),
-            moe_pack_4bytes_xor80(b4, b5, b6, b7)};
+        const std::uint32_t w0 = static_cast<std::uint32_t>(
+            __shfl(static_cast<int>(raw.w0), static_cast<int>(i0), 32));
+        const std::uint32_t w1 = static_cast<std::uint32_t>(
+            __shfl(static_cast<int>(raw.w0), static_cast<int>(i1), 32));
+        constexpr std::uint32_t kBiasC = 0x80C0u;
+        const std::uint32_t u0 = __builtin_amdgcn_alignbit(w0, w1, 32u - off);
+        const std::uint32_t u1 = w1 << off;
+        const std::int32_t p0 = fast_pack4_b3_signed(
+            (u0 >> 16u) & 0xFFFFu,
+            (u0 >> 13u) & 0xFFFFu,
+            (u0 >> 10u) & 0xFFFFu,
+            (u0 >> 7u) & 0xFFFFu, kBiasC);
+        const std::int32_t p1 = fast_pack4_b3_signed(
+            (u0 >> 4u) & 0xFFFFu,
+            (u0 >> 1u) & 0xFFFFu,
+            __builtin_amdgcn_alignbit(u0, u1, 30u) & 0xFFFFu,
+            __builtin_amdgcn_alignbit(u0, u1, 27u) & 0xFFFFu, kBiasC);
+        return int32x2_t{p0, p1};
 #else
-        (void)raw; (void)off;
+        (void)raw; (void)off; (void)i0; (void)i1;
         return int32x2_t{0, 0};
 #endif
     } else if constexpr (RateX2 == 7u) {
-        (void)i0; (void)i1; (void)rate_x2;
+        (void)rate_x2;
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx1200__) || defined(__gfx1201__)
+        const std::uint32_t w0 = static_cast<std::uint32_t>(
+            __shfl(static_cast<int>(raw.w0), static_cast<int>(i0), 32));
+        const std::uint32_t w1 = static_cast<std::uint32_t>(
+            __shfl(static_cast<int>(raw.w0), static_cast<int>(i1), 32));
+        constexpr std::uint32_t kBiasC = 0x80C0u;
         std::uint32_t ua = 0u;
         std::uint32_t ub = 0u;
-        prepare_half_windows<7u>(raw.w0, raw.w1, 0u, off, lane, ua, ub);
-        const std::uint32_t b0 = moe_trellis_byte(trellis_state_half7(ua, ub, 0u));
-        const std::uint32_t b1 = moe_trellis_byte(trellis_state_half7(ua, ub, 1u));
-        const std::uint32_t b2 = moe_trellis_byte(trellis_state_half7(ua, ub, 2u));
-        const std::uint32_t b3 = moe_trellis_byte(trellis_state_half7(ua, ub, 3u));
-        const std::uint32_t b4 = moe_trellis_byte(trellis_state_half7(ua, ub, 4u));
-        const std::uint32_t b5 = moe_trellis_byte(trellis_state_half7(ua, ub, 5u));
-        const std::uint32_t b6 = moe_trellis_byte(trellis_state_half7(ua, ub, 6u));
-        const std::uint32_t b7 = moe_trellis_byte(trellis_state_half7(ua, ub, 7u));
-        return int32x2_t{
-            moe_pack_4bytes_xor80(b0, b1, b2, b3),
-            moe_pack_4bytes_xor80(b4, b5, b6, b7)};
+        prepare_half_windows<7u>(w0, w1, 0u, off, lane, ua, ub);
+        const std::int32_t p0 = fast_pack4_b3_signed(
+            trellis_state_half7(ua, ub, 0u),
+            trellis_state_half7(ua, ub, 1u),
+            trellis_state_half7(ua, ub, 2u),
+            trellis_state_half7(ua, ub, 3u), kBiasC);
+        const std::int32_t p1 = fast_pack4_b3_signed(
+            trellis_state_half7(ua, ub, 4u),
+            trellis_state_half7(ua, ub, 5u),
+            trellis_state_half7(ua, ub, 6u),
+            trellis_state_half7(ua, ub, 7u), kBiasC);
+        return int32x2_t{p0, p1};
+#else
+        (void)raw; (void)lane; (void)off; (void)i0; (void)i1;
+        return int32x2_t{0, 0};
+#endif
     } else {
         (void)lane; (void)i0; (void)i1;
         const std::uint64_t u01 = prepare_dynamic_u01(raw.w0, raw.w1, raw.w2, off);
@@ -1139,11 +1159,11 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_sqrelu_rotq_kernel(
 
     const std::uint32_t* tile_base = trellis_e + static_cast<std::size_t>(nt) * kWords;
     float accf = 0.0f;
+    MoeTrellisRaw tw_cur = moe_load_exl3_raw<RateX2>(tile_base, lane, off, i0, i1, i2, rate_x2);
     for (std::uint32_t g = 0u; g < groups; ++g) {
         std::int32_t acc = 0;
         const std::int8_t* x_grp = s_codes + g * 128u + half * 8u;
         const std::uint32_t* kt_ptr = tile_base + static_cast<std::size_t>(g * 8u) * kt_stride;
-        MoeTrellisRaw tw_cur = moe_load_exl3_raw<RateX2>(kt_ptr, lane, off, i0, i1, i2, rate_x2);
         #pragma unroll
         for (std::uint32_t s = 0u; s < 8u; ++s) {
             MoeTrellisRaw tw_next{};
@@ -1151,13 +1171,17 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_sqrelu_rotq_kernel(
                 tw_next = moe_load_exl3_raw<RateX2>(
                     kt_ptr + static_cast<std::size_t>(s + 1u) * kt_stride,
                     lane, off, i0, i1, i2, rate_x2);
+            } else if (g + 1u < groups) {
+                tw_next = moe_load_exl3_raw<RateX2>(
+                    kt_ptr + static_cast<std::size_t>(8u) * kt_stride,
+                    lane, off, i0, i1, i2, rate_x2);
             }
             const int32x2_t bw = moe_decode_exl3_from_raw<RateX2>(tw_cur, lane, off, i0, i1, rate_x2);
             const std::int32_t x0 = *reinterpret_cast<const std::int32_t*>(x_grp + s * 16u + 0u);
             const std::int32_t x1 = *reinterpret_cast<const std::int32_t*>(x_grp + s * 16u + 4u);
             acc = moe_sudot4(x0, bw[0], acc);
             acc = moe_sudot4(x1, bw[1], acc);
-            if (s < 7u) tw_cur = tw_next;
+            tw_cur = tw_next;
         }
         accf += static_cast<float>(acc) * s_scales[g];
     }
@@ -1286,11 +1310,11 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_kernel(
 
     const std::uint32_t* tile_base = trellis_e + static_cast<std::size_t>(nt) * kWords;
     float accf = 0.0f;
+    MoeTrellisRaw tw_cur = moe_load_exl3_raw<RateX2>(tile_base, lane, off, i0, i1, i2, rate_x2);
     for (std::uint32_t g = 0u; g < groups; ++g) {
         std::int32_t acc = 0;
         const std::int8_t* x_grp = s_codes + g * 128u + half * 8u;
         const std::uint32_t* kt_ptr = tile_base + static_cast<std::size_t>(g * 8u) * kt_stride;
-        MoeTrellisRaw tw_cur = moe_load_exl3_raw<RateX2>(kt_ptr, lane, off, i0, i1, i2, rate_x2);
         #pragma unroll
         for (std::uint32_t s = 0u; s < 8u; ++s) {
             MoeTrellisRaw tw_next{};
@@ -1298,13 +1322,17 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_kernel(
                 tw_next = moe_load_exl3_raw<RateX2>(
                     kt_ptr + static_cast<std::size_t>(s + 1u) * kt_stride,
                     lane, off, i0, i1, i2, rate_x2);
+            } else if (g + 1u < groups) {
+                tw_next = moe_load_exl3_raw<RateX2>(
+                    kt_ptr + static_cast<std::size_t>(8u) * kt_stride,
+                    lane, off, i0, i1, i2, rate_x2);
             }
             const int32x2_t bw = moe_decode_exl3_from_raw<RateX2>(tw_cur, lane, off, i0, i1, rate_x2);
             const std::int32_t x0 = *reinterpret_cast<const std::int32_t*>(x_grp + s * 16u + 0u);
             const std::int32_t x1 = *reinterpret_cast<const std::int32_t*>(x_grp + s * 16u + 4u);
             acc = moe_sudot4(x0, bw[0], acc);
             acc = moe_sudot4(x1, bw[1], acc);
-            if (s < 7u) tw_cur = tw_next;
+            tw_cur = tw_next;
         }
         accf += static_cast<float>(acc) * s_scales[g];
     }
@@ -1408,12 +1436,17 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_splitk_kernel(
 
     const std::uint32_t* tile_base = trellis_e + static_cast<std::size_t>(nt) * kWords;
     float accf = 0.0f;
+    MoeTrellisRaw tw_cur{};
+    if (g_cnt > 0u) {
+        tw_cur = moe_load_exl3_raw<RateX2>(
+            tile_base + static_cast<std::size_t>(g_begin * 8u) * kt_stride,
+            lane, off, i0, i1, i2, rate_x2);
+    }
     for (std::uint32_t lg = 0u; lg < g_cnt; ++lg) {
         const std::uint32_t g = g_begin + lg;
         std::int32_t acc = 0;
         const std::int8_t* x_grp = s_codes + lg * 128u + half * 8u;
         const std::uint32_t* kt_ptr = tile_base + static_cast<std::size_t>(g * 8u) * kt_stride;
-        MoeTrellisRaw tw_cur = moe_load_exl3_raw<RateX2>(kt_ptr, lane, off, i0, i1, i2, rate_x2);
         #pragma unroll
         for (std::uint32_t s = 0u; s < 8u; ++s) {
             MoeTrellisRaw tw_next{};
@@ -1421,13 +1454,17 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_splitk_kernel(
                 tw_next = moe_load_exl3_raw<RateX2>(
                     kt_ptr + static_cast<std::size_t>(s + 1u) * kt_stride,
                     lane, off, i0, i1, i2, rate_x2);
+            } else if (lg + 1u < g_cnt) {
+                tw_next = moe_load_exl3_raw<RateX2>(
+                    kt_ptr + static_cast<std::size_t>(8u) * kt_stride,
+                    lane, off, i0, i1, i2, rate_x2);
             }
             const int32x2_t bw = moe_decode_exl3_from_raw<RateX2>(tw_cur, lane, off, i0, i1, rate_x2);
             const std::int32_t x0 = *reinterpret_cast<const std::int32_t*>(x_grp + s * 16u + 0u);
             const std::int32_t x1 = *reinterpret_cast<const std::int32_t*>(x_grp + s * 16u + 4u);
             acc = moe_sudot4(x0, bw[0], acc);
             acc = moe_sudot4(x1, bw[1], acc);
-            if (s < 7u) tw_cur = tw_next;
+            tw_cur = tw_next;
         }
         accf += static_cast<float>(acc) * s_scales[lg];
     }
@@ -2095,6 +2132,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_decode_group_small_kernel(
     __syncthreads();
 
     const std::uint32_t total = rows * topk;
+    const std::uint32_t width = min(rows, 4u);
     for (std::uint32_t idx = tid; idx < total; idx += 256u) {
         const std::uint32_t e = static_cast<std::uint32_t>(topk_ids[idx]);
         if (e < num_experts) {
@@ -2108,7 +2146,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_decode_group_small_kernel(
     #pragma unroll
     for (std::uint32_t q = 0u; q < 4u; ++q) {
         const std::uint32_t e = tid * 4u + q;
-        const std::uint32_t nc = (e < num_experts) ? ((s_cnt[e] + 3u) >> 2u) : 0u;
+        const std::uint32_t nc = (e < num_experts) ? ((s_cnt[e] + width - 1u) / width) : 0u;
         c_loc[q] = nc;
         loc_sum += nc;
     }
@@ -2150,11 +2188,11 @@ __global__ void __launch_bounds__(256) mistral5_moe_decode_group_small_kernel(
         const std::uint32_t cnt = s_cnt[e];
         if (cnt == 0u) continue;
         const std::uint32_t c0 = s_cbegin[e];
-        const std::uint32_t nc = (cnt + 3u) >> 2u;
+        const std::uint32_t nc = (cnt + width - 1u) / width;
         for (std::uint32_t ci = 0u; ci < nc; ++ci) {
             chunk_expert[c0 + ci] = e;
-            const std::uint32_t rem = cnt - ci * 4u;
-            chunk_rows[c0 + ci] = rem < 4u ? rem : 4u;
+            const std::uint32_t rem = cnt - ci * width;
+            chunk_rows[c0 + ci] = min(rem, width);
         }
     }
     __syncthreads();
@@ -2163,70 +2201,49 @@ __global__ void __launch_bounds__(256) mistral5_moe_decode_group_small_kernel(
         const std::uint32_t e = static_cast<std::uint32_t>(topk_ids[idx]);
         if (e >= num_experts) continue;
         const std::uint32_t pos = atomicAdd(&s_off[e], 1u);
-        const std::uint32_t slot = s_cbegin[e] * 4u + pos;
+        const std::uint32_t slot = (s_cbegin[e] + pos / width) * 4u + pos % width;
         chunk_packed_assigns[slot] = static_cast<std::int32_t>((idx << 4u) | (idx / topk));
     }
 }
 
-template <std::uint32_t RateX2>
-__global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_grouped_decode_kernel(
-    const std::uint8_t* __restrict__ w1_trellis_bytes,
+__global__ void __launch_bounds__(256) mistral5_moe_exl3_prerot_w1_grouped_kernel(
     const std::uint8_t* __restrict__ w1_suh_bytes,
-    const std::uint8_t* __restrict__ w1_svh_bytes,
-    const ::shelf::quantization::exl3::RateBlock* __restrict__ w1_expert_rates,
-    std::uint64_t w1_trellis_stride,
     std::uint64_t w1_suh_stride,
-    std::uint64_t w1_svh_stride,
-    const std::uint8_t* __restrict__ w2_suh_bytes,
-    std::uint64_t w2_suh_stride,
     const bf16_t* __restrict__ latent_in,
     const std::uint32_t* __restrict__ chunk_expert,
     const std::uint32_t* __restrict__ chunk_rows,
     const std::uint32_t* __restrict__ chunk_count,
     const std::int32_t* __restrict__ chunk_packed_assigns,
-    std::int8_t* __restrict__ w2_codes_out,
-    float* __restrict__ w2_scales_out,
+    std::int8_t* __restrict__ pre_codes_out,
+    float* __restrict__ pre_scales_out,
     std::uint32_t latent_dim,
-    std::uint32_t local_expert_hidden,
-    std::uint32_t max_m,
-    float clamp_scale,
-    float inv_clamp_scale) {
+    std::uint32_t max_m) {
     constexpr float kInvSqrt128 = 0.08838834764831844055f;
-    extern __shared__ __align__(16) std::uint8_t smem_w1_dec[];
-
-    const std::uint32_t c_idx = blockIdx.y;
+    const std::uint32_t c_idx = blockIdx.x;
     if (c_idx >= chunk_count[0]) return;
     const std::uint32_t expert = __builtin_amdgcn_readfirstlane(chunk_expert[c_idx]);
     const std::uint32_t m_cnt = __builtin_amdgcn_readfirstlane(chunk_rows[c_idx]);
     if (m_cnt == 0u) return;
 
     std::uint32_t src_rows[4];
-    std::uint32_t assigns[4];
     #pragma unroll
     for (std::uint32_t m = 0u; m < 4u; ++m) {
         if (m < m_cnt) {
             const std::uint32_t p = __builtin_amdgcn_readfirstlane(
                 static_cast<std::uint32_t>(chunk_packed_assigns[c_idx * 4u + m]));
             src_rows[m] = p & 0xFu;
-            assigns[m] = p >> 4u;
         } else {
             src_rows[m] = 0u;
-            assigns[m] = 0u;
         }
     }
 
-    const std::uint32_t nb = blockIdx.x;
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
     const std::uint32_t lane = tid & 31u;
     const std::uint32_t groups = latent_dim >> 7u;
-
-    std::int8_t* s_codes = reinterpret_cast<std::int8_t*>(smem_w1_dec);
-    float* s_scales = reinterpret_cast<float*>(smem_w1_dec + static_cast<std::size_t>(max_m) * latent_dim);
-    float* s_y = s_scales + static_cast<std::size_t>(max_m) * groups;
-
     const std::uint16_t* suh1 =
         reinterpret_cast<const std::uint16_t*>(w1_suh_bytes + static_cast<std::uint64_t>(expert) * w1_suh_stride);
+    const std::size_t row_base = static_cast<std::size_t>(c_idx) * max_m;
 
     for (std::uint32_t g = wave; g < groups; g += 8u) {
         const std::uint32_t c = g * 128u + lane * 4u;
@@ -2257,8 +2274,118 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_grouped_decode_kerne
                 };
                 qpacked = q8(v0) | (q8(v1) << 8u) | (q8(v2) << 16u) | (q8(v3) << 24u);
             }
-            *reinterpret_cast<std::uint32_t*>(s_codes + static_cast<std::size_t>(m) * latent_dim + c) = qpacked;
-            if (lane == 0u) s_scales[m * groups + g] = sc;
+            *reinterpret_cast<std::uint32_t*>(pre_codes_out + (row_base + m) * latent_dim + c) = qpacked;
+            if (lane == 0u) pre_scales_out[(row_base + m) * groups + g] = sc;
+        }
+    }
+}
+
+template <std::uint32_t RateX2, std::uint32_t kMaxM>
+__global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_grouped_decode_kernel(
+    const std::uint8_t* __restrict__ w1_trellis_bytes,
+    const std::uint8_t* __restrict__ w1_suh_bytes,
+    const std::uint8_t* __restrict__ w1_svh_bytes,
+    const ::shelf::quantization::exl3::RateBlock* __restrict__ w1_expert_rates,
+    std::uint64_t w1_trellis_stride,
+    std::uint64_t w1_suh_stride,
+    std::uint64_t w1_svh_stride,
+    const std::uint8_t* __restrict__ w2_suh_bytes,
+    std::uint64_t w2_suh_stride,
+    const bf16_t* __restrict__ latent_in,
+    const std::int8_t* __restrict__ pre_codes_in,
+    const float* __restrict__ pre_scales_in,
+    const std::uint32_t* __restrict__ chunk_expert,
+    const std::uint32_t* __restrict__ chunk_rows,
+    const std::uint32_t* __restrict__ chunk_count,
+    const std::int32_t* __restrict__ chunk_packed_assigns,
+    std::int8_t* __restrict__ w2_codes_out,
+    float* __restrict__ w2_scales_out,
+    std::uint32_t latent_dim,
+    std::uint32_t local_expert_hidden,
+    std::uint32_t max_m,
+    float clamp_scale,
+    float inv_clamp_scale) {
+    constexpr float kInvSqrt128 = 0.08838834764831844055f;
+    extern __shared__ __align__(16) std::uint8_t smem_w1_dec[];
+
+    const std::uint32_t c_idx = blockIdx.y;
+    if (c_idx >= chunk_count[0]) return;
+    const std::uint32_t expert = __builtin_amdgcn_readfirstlane(chunk_expert[c_idx]);
+    const std::uint32_t m_cnt = __builtin_amdgcn_readfirstlane(chunk_rows[c_idx]);
+    if (m_cnt == 0u) return;
+
+    std::uint32_t src_rows[kMaxM];
+    std::uint32_t assigns[kMaxM];
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < kMaxM; ++m) {
+        if (m < m_cnt) {
+            const std::uint32_t p = __builtin_amdgcn_readfirstlane(
+                static_cast<std::uint32_t>(chunk_packed_assigns[c_idx * 4u + m]));
+            src_rows[m] = p & 0xFu;
+            assigns[m] = p >> 4u;
+        } else {
+            src_rows[m] = 0u;
+            assigns[m] = 0u;
+        }
+    }
+
+    const std::uint32_t nb = blockIdx.x;
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t groups = latent_dim >> 7u;
+
+    std::int8_t* s_codes = reinterpret_cast<std::int8_t*>(smem_w1_dec);
+    float* s_scales = reinterpret_cast<float*>(smem_w1_dec + static_cast<std::size_t>(max_m) * latent_dim);
+    float* s_y = s_scales + static_cast<std::size_t>(max_m) * groups;
+
+    if (pre_codes_in != nullptr) {
+        const std::size_t row_base = static_cast<std::size_t>(c_idx) * max_m;
+        const std::uint32_t total_u4 = (m_cnt * latent_dim) >> 4u;
+        const uint4* src_v = reinterpret_cast<const uint4*>(pre_codes_in + row_base * latent_dim);
+        uint4* dst_v = reinterpret_cast<uint4*>(s_codes);
+        for (std::uint32_t i = tid; i < total_u4; i += 256u) {
+            dst_v[i] = src_v[i];
+        }
+        const std::uint32_t total_sc = m_cnt * groups;
+        for (std::uint32_t i = tid; i < total_sc; i += 256u) {
+            s_scales[i] = pre_scales_in[row_base * groups + i];
+        }
+    } else {
+        const std::uint16_t* suh1 =
+            reinterpret_cast<const std::uint16_t*>(w1_suh_bytes + static_cast<std::uint64_t>(expert) * w1_suh_stride);
+        for (std::uint32_t g = wave; g < groups; g += 8u) {
+            const std::uint32_t c = g * 128u + lane * 4u;
+            const uint2 raw_s = *reinterpret_cast<const uint2*>(suh1 + c);
+            const float su0 = fp16_bits_to_f32_moe(static_cast<std::uint16_t>(raw_s.x & 0xFFFFu));
+            const float su1 = fp16_bits_to_f32_moe(static_cast<std::uint16_t>(raw_s.x >> 16u));
+            const float su2 = fp16_bits_to_f32_moe(static_cast<std::uint16_t>(raw_s.y & 0xFFFFu));
+            const float su3 = fp16_bits_to_f32_moe(static_cast<std::uint16_t>(raw_s.y >> 16u));
+            for (std::uint32_t m = 0u; m < m_cnt; ++m) {
+                const bf16_t* x_row = latent_in + static_cast<std::size_t>(src_rows[m]) * latent_dim;
+                const uint2 raw_x = *reinterpret_cast<const uint2*>(x_row + c);
+                float v0 = bf16_to_f32_moe(bf16_t{static_cast<std::uint16_t>(raw_x.x & 0xFFFFu)}) * su0;
+                float v1 = bf16_to_f32_moe(bf16_t{static_cast<std::uint16_t>(raw_x.x >> 16u)}) * su1;
+                float v2 = bf16_to_f32_moe(bf16_t{static_cast<std::uint16_t>(raw_x.y & 0xFFFFu)}) * su2;
+                float v3 = bf16_to_f32_moe(bf16_t{static_cast<std::uint16_t>(raw_x.y >> 16u)}) * su3;
+                ::shelf::kernel::exl3_detail::fwht128(v0, v1, v2, v3, lane);
+                v0 *= kInvSqrt128;
+                v1 *= kInvSqrt128;
+                v2 *= kInvSqrt128;
+                v3 *= kInvSqrt128;
+                float peak = wave32_max_moe(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+                const float sc = moe_int8_scale(peak);
+                std::uint32_t qpacked = 0u;
+                if (sc > 0.0f) {
+                    auto q8 = [&](float v) -> std::uint32_t {
+                        const float q = fminf(fmaxf(rintf(v / sc), -128.0f), 127.0f);
+                        return static_cast<std::uint32_t>(static_cast<std::int32_t>(q)) & 0xFFu;
+                    };
+                    qpacked = q8(v0) | (q8(v1) << 8u) | (q8(v2) << 16u) | (q8(v3) << 24u);
+                }
+                *reinterpret_cast<std::uint32_t*>(s_codes + static_cast<std::size_t>(m) * latent_dim + c) = qpacked;
+                if (lane == 0u) s_scales[m * groups + g] = sc;
+            }
         }
     }
     __syncthreads();
@@ -2295,18 +2422,22 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_grouped_decode_kerne
         #pragma unroll
         for (std::uint32_t m = 0u; m < kM; ++m) accf[m] = 0.0f;
 
+        MoeTrellisRaw tw_cur = moe_load_exl3_raw<kR>(tile_base, lane, off, i0, i1, i2, rx);
         for (std::uint32_t g = 0u; g < groups; ++g) {
             std::int32_t acc[kM];
             #pragma unroll
             for (std::uint32_t m = 0u; m < kM; ++m) acc[m] = 0;
             const std::uint32_t* kt_ptr = tile_base + static_cast<std::size_t>(g * 8u) * kt_stride;
-            MoeTrellisRaw tw_cur = moe_load_exl3_raw<kR>(kt_ptr, lane, off, i0, i1, i2, rx);
-            #pragma unroll 1
+            #pragma unroll
             for (std::uint32_t s = 0u; s < 8u; ++s) {
                 MoeTrellisRaw tw_next{};
                 if (s < 7u) {
                     tw_next = moe_load_exl3_raw<kR>(
                         kt_ptr + static_cast<std::size_t>(s + 1u) * kt_stride,
+                        lane, off, i0, i1, i2, rx);
+                } else if (g + 1u < groups) {
+                    tw_next = moe_load_exl3_raw<kR>(
+                        kt_ptr + static_cast<std::size_t>(8u) * kt_stride,
                         lane, off, i0, i1, i2, rx);
                 }
                 const int32x2_t bw = moe_decode_exl3_from_raw<kR>(tw_cur, lane, off, i0, i1, rx);
@@ -2319,7 +2450,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_grouped_decode_kerne
                     acc[m] = moe_sudot4(x0, bw[0], acc[m]);
                     acc[m] = moe_sudot4(x1, bw[1], acc[m]);
                 }
-                if (s < 7u) tw_cur = tw_next;
+                tw_cur = tw_next;
             }
             #pragma unroll
             for (std::uint32_t m = 0u; m < kM; ++m) {
@@ -2335,10 +2466,15 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_grouped_decode_kerne
         }
     };
 
-    if (m_cnt == 1u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 1u>{});
-    else if (m_cnt == 2u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 2u>{});
-    else if (m_cnt == 3u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 3u>{});
-    else run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 4u>{});
+    if constexpr (kMaxM == 2u) {
+        if (m_cnt == 1u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 1u>{});
+        else run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 2u>{});
+    } else {
+        if (m_cnt == 1u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 1u>{});
+        else if (m_cnt == 2u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 2u>{});
+        else if (m_cnt == 3u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 3u>{});
+        else run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 4u>{});
+    }
     __syncthreads();
 
     if (wave < m_cnt) {
@@ -2392,7 +2528,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w1_grouped_decode_kerne
     }
 }
 
-template <std::uint32_t RateX2>
+template <std::uint32_t RateX2, std::uint32_t kMaxM>
 __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_grouped_decode_kernel(
     const std::uint8_t* __restrict__ w2_trellis_bytes,
     const std::uint8_t* __restrict__ w2_svh_bytes,
@@ -2418,9 +2554,9 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_grouped_decode_kerne
     const std::uint32_t m_cnt = __builtin_amdgcn_readfirstlane(chunk_rows[c_idx]);
     if (m_cnt == 0u) return;
 
-    std::uint32_t assigns[4];
+    std::uint32_t assigns[kMaxM];
     #pragma unroll
-    for (std::uint32_t m = 0u; m < 4u; ++m) {
+    for (std::uint32_t m = 0u; m < kMaxM; ++m) {
         if (m < m_cnt) {
             assigns[m] = __builtin_amdgcn_readfirstlane(
                 static_cast<std::uint32_t>(chunk_packed_assigns[c_idx * 4u + m]) >> 4u);
@@ -2485,18 +2621,22 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_grouped_decode_kerne
         #pragma unroll
         for (std::uint32_t m = 0u; m < kM; ++m) accf[m] = 0.0f;
 
+        MoeTrellisRaw tw_cur = moe_load_exl3_raw<kR>(tile_base, lane, off, i0, i1, i2, rx);
         for (std::uint32_t g = 0u; g < groups; ++g) {
             std::int32_t acc[kM];
             #pragma unroll
             for (std::uint32_t m = 0u; m < kM; ++m) acc[m] = 0;
             const std::uint32_t* kt_ptr = tile_base + static_cast<std::size_t>(g * 8u) * kt_stride;
-            MoeTrellisRaw tw_cur = moe_load_exl3_raw<kR>(kt_ptr, lane, off, i0, i1, i2, rx);
-            #pragma unroll 1
+            #pragma unroll
             for (std::uint32_t s = 0u; s < 8u; ++s) {
                 MoeTrellisRaw tw_next{};
                 if (s < 7u) {
                     tw_next = moe_load_exl3_raw<kR>(
                         kt_ptr + static_cast<std::size_t>(s + 1u) * kt_stride,
+                        lane, off, i0, i1, i2, rx);
+                } else if (g + 1u < groups) {
+                    tw_next = moe_load_exl3_raw<kR>(
+                        kt_ptr + static_cast<std::size_t>(8u) * kt_stride,
                         lane, off, i0, i1, i2, rx);
                 }
                 const int32x2_t bw = moe_decode_exl3_from_raw<kR>(tw_cur, lane, off, i0, i1, rx);
@@ -2509,7 +2649,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_grouped_decode_kerne
                     acc[m] = moe_sudot4(x0, bw[0], acc[m]);
                     acc[m] = moe_sudot4(x1, bw[1], acc[m]);
                 }
-                if (s < 7u) tw_cur = tw_next;
+                tw_cur = tw_next;
             }
             #pragma unroll
             for (std::uint32_t m = 0u; m < kM; ++m) {
@@ -2525,10 +2665,15 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_grouped_decode_kerne
         }
     };
 
-    if (m_cnt == 1u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 1u>{});
-    else if (m_cnt == 2u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 2u>{});
-    else if (m_cnt == 3u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 3u>{});
-    else run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 4u>{});
+    if constexpr (kMaxM == 2u) {
+        if (m_cnt == 1u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 1u>{});
+        else run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 2u>{});
+    } else {
+        if (m_cnt == 1u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 1u>{});
+        else if (m_cnt == 2u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 2u>{});
+        else if (m_cnt == 3u) run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 3u>{});
+        else run_k_m(std::integral_constant<std::uint32_t, RateX2>{}, std::integral_constant<std::uint32_t, 4u>{});
+    }
     __syncthreads();
 
     if (wave < m_cnt) {
@@ -3089,8 +3234,8 @@ hipError_t launch_moe_routed_exl3_mk_forward(
 
     if (can_group_decode) {
         const std::uint64_t k_max = w1.num_experts < assign_total ? static_cast<std::uint64_t>(w1.num_experts) : assign_total;
-        const std::uint32_t max_chunks = static_cast<std::uint32_t>((3ull * k_max + assign_total) / 4ull);
-        const std::uint32_t max_m = std::min<std::uint32_t>(4u, static_cast<std::uint32_t>(assign_total));
+        const std::uint32_t max_m = std::min<std::uint32_t>(4u, rows);
+        const std::uint32_t max_chunks = static_cast<std::uint32_t>(((max_m - 1u) * k_max + assign_total) / max_m);
         const std::size_t w1_smem =
             static_cast<std::size_t>(max_m) * latent_dim +
             static_cast<std::size_t>(max_m) * (latent_dim >> 7u) * sizeof(float) +
@@ -3109,21 +3254,57 @@ hipError_t launch_moe_routed_exl3_mk_forward(
             hipError_t err = hipGetLastError();
             if (err != hipSuccess) return err;
 
+            const bool use_prerot_w1 =
+                (local_expert_hidden >> 7u) >= 4u &&
+                ws.exl3_moe_act_codes != nullptr && ws.exl3_moe_act_scales != nullptr &&
+                latent_dim <= ws.exl3_moe_max_k &&
+                ((reinterpret_cast<std::uintptr_t>(ws.exl3_moe_act_codes) & 15u) == 0u) &&
+                static_cast<std::size_t>(max_chunks) * max_m <= max_compact_rows;
+            std::int8_t* pre_codes = use_prerot_w1 ? reinterpret_cast<std::int8_t*>(ws.exl3_moe_act_codes) : nullptr;
+            float* pre_scales = use_prerot_w1 ? ws.exl3_moe_act_scales : nullptr;
+            if (use_prerot_w1) {
+                hipLaunchKernelGGL(
+                    mistral5_moe_exl3_prerot_w1_grouped_kernel,
+                    dim3(max_chunks), dim3(256u), 0u, stream,
+                    reinterpret_cast<const std::uint8_t*>(w1.suh), w1.suh_batch_stride_bytes,
+                    latent_in, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                    ws.moe_w1_row_index, pre_codes, pre_scales, latent_dim, max_m);
+                err = hipGetLastError();
+                if (err != hipSuccess) return err;
+            }
+
             const dim3 g1(local_expert_hidden >> 7u, max_chunks, 1u);
             auto launch_gw1 = [&](auto rate_tag) -> hipError_t {
                 constexpr std::uint32_t kRate = decltype(rate_tag)::value;
-                hipLaunchKernelGGL(
-                    (mistral5_moe_exl3_w1_grouped_decode_kernel<kRate>),
-                    g1, dim3(256u), w1_smem, stream,
-                    reinterpret_cast<const std::uint8_t*>(w1.trellis),
-                    reinterpret_cast<const std::uint8_t*>(w1.suh),
-                    reinterpret_cast<const std::uint8_t*>(w1.svh),
-                    w1.expert_rates, w1.trellis_batch_stride_bytes,
-                    w1.suh_batch_stride_bytes, w1.svh_batch_stride_bytes,
-                    reinterpret_cast<const std::uint8_t*>(w2.suh), w2.suh_batch_stride_bytes,
-                    latent_in, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
-                    ws.moe_w1_row_index, w2_codes, w2_scales,
-                    latent_dim, local_expert_hidden, max_m, clamp_scale, inv_clamp);
+                if (max_m <= 2u) {
+                    hipLaunchKernelGGL(
+                        (mistral5_moe_exl3_w1_grouped_decode_kernel<kRate, 2u>),
+                        g1, dim3(256u), w1_smem, stream,
+                        reinterpret_cast<const std::uint8_t*>(w1.trellis),
+                        reinterpret_cast<const std::uint8_t*>(w1.suh),
+                        reinterpret_cast<const std::uint8_t*>(w1.svh),
+                        w1.expert_rates, w1.trellis_batch_stride_bytes,
+                        w1.suh_batch_stride_bytes, w1.svh_batch_stride_bytes,
+                        reinterpret_cast<const std::uint8_t*>(w2.suh), w2.suh_batch_stride_bytes,
+                        latent_in, pre_codes, pre_scales,
+                        ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                        ws.moe_w1_row_index, w2_codes, w2_scales,
+                        latent_dim, local_expert_hidden, max_m, clamp_scale, inv_clamp);
+                } else {
+                    hipLaunchKernelGGL(
+                        (mistral5_moe_exl3_w1_grouped_decode_kernel<kRate, 4u>),
+                        g1, dim3(256u), w1_smem, stream,
+                        reinterpret_cast<const std::uint8_t*>(w1.trellis),
+                        reinterpret_cast<const std::uint8_t*>(w1.suh),
+                        reinterpret_cast<const std::uint8_t*>(w1.svh),
+                        w1.expert_rates, w1.trellis_batch_stride_bytes,
+                        w1.suh_batch_stride_bytes, w1.svh_batch_stride_bytes,
+                        reinterpret_cast<const std::uint8_t*>(w2.suh), w2.suh_batch_stride_bytes,
+                        latent_in, pre_codes, pre_scales,
+                        ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                        ws.moe_w1_row_index, w2_codes, w2_scales,
+                        latent_dim, local_expert_hidden, max_m, clamp_scale, inv_clamp);
+                }
                 return hipGetLastError();
             };
             if (r1 == 6u) err = launch_gw1(std::integral_constant<std::uint32_t, 6u>{});
@@ -3132,19 +3313,33 @@ hipError_t launch_moe_routed_exl3_mk_forward(
             else err = launch_gw1(std::integral_constant<std::uint32_t, 0u>{});
             if (err != hipSuccess) return err;
 
-            const dim3 g2(latent_dim >> 7u, max_chunks, 1u);
+            const std::uint32_t w2_num_nb = latent_dim >> 7u;
+            const dim3 g2(w2_num_nb, max_chunks, 1u);
             auto launch_gw2 = [&](auto rate_tag) -> hipError_t {
                 constexpr std::uint32_t kRate = decltype(rate_tag)::value;
-                hipLaunchKernelGGL(
-                    (mistral5_moe_exl3_w2_grouped_decode_kernel<kRate>),
-                    g2, dim3(256u), w2_smem, stream,
-                    reinterpret_cast<const std::uint8_t*>(w2.trellis),
-                    reinterpret_cast<const std::uint8_t*>(w2.svh),
-                    w2.expert_rates, w2.trellis_batch_stride_bytes, w2.svh_batch_stride_bytes,
-                    w2_codes, w2_scales,
-                    ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
-                    ws.moe_w1_row_index, ws.moe_w2_out,
-                    local_expert_hidden, latent_dim, max_m);
+                if (max_m <= 2u) {
+                    hipLaunchKernelGGL(
+                        (mistral5_moe_exl3_w2_grouped_decode_kernel<kRate, 2u>),
+                        g2, dim3(256u), w2_smem, stream,
+                        reinterpret_cast<const std::uint8_t*>(w2.trellis),
+                        reinterpret_cast<const std::uint8_t*>(w2.svh),
+                        w2.expert_rates, w2.trellis_batch_stride_bytes, w2.svh_batch_stride_bytes,
+                        w2_codes, w2_scales,
+                        ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                        ws.moe_w1_row_index, ws.moe_w2_out,
+                        local_expert_hidden, latent_dim, max_m);
+                } else {
+                    hipLaunchKernelGGL(
+                        (mistral5_moe_exl3_w2_grouped_decode_kernel<kRate, 4u>),
+                        g2, dim3(256u), w2_smem, stream,
+                        reinterpret_cast<const std::uint8_t*>(w2.trellis),
+                        reinterpret_cast<const std::uint8_t*>(w2.svh),
+                        w2.expert_rates, w2.trellis_batch_stride_bytes, w2.svh_batch_stride_bytes,
+                        w2_codes, w2_scales,
+                        ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                        ws.moe_w1_row_index, ws.moe_w2_out,
+                        local_expert_hidden, latent_dim, max_m);
+                }
                 return hipGetLastError();
             };
             if (r2 == 7u) err = launch_gw2(std::integral_constant<std::uint32_t, 7u>{});

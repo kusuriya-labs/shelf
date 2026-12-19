@@ -674,6 +674,10 @@ Status Executor::run_rank_chunk(
     const std::int32_t* pt = slot_pool_.uses_page_table() ? state.page_table_dev : nullptr;
     const std::uint32_t mlp = state.max_local_pages_per_slot;
     const bool use_mk = residency_->mk_enabled && rows >= 1u && rows <= 4u;
+    const bool use_exl3_fused_group = residency_->mk_enabled && rows >= 1u &&
+        (rows < 32u || (rows == 32u && batch_desc != nullptr));
+    const std::size_t exl3_act_codes_cap = static_cast<std::size_t>(ws.max_batch_rows) * ws.exl3_max_k;
+    const std::size_t exl3_act_scales_cap = static_cast<std::size_t>(ws.max_batch_rows) * (ws.exl3_max_k >> 7u);
     const auto use_bf16_fusion = [&](std::uint32_t width) {
         return use_mk && (batch_desc == nullptr || (width >= 768u && width % 256u == 0u));
     };
@@ -687,11 +691,12 @@ Status Executor::run_rank_chunk(
 
     auto run_linear_single = [&](const DeviceMatrix& mat, const bf16_t* in, bf16_t* out,
                                  const char* label, bool apply_sqrelu = false) -> Status {
-        if (use_mk && mat.format == MatrixStorageFormat::Exl3Int8) {
+        if (use_exl3_fused_group && mat.format == MatrixStorageFormat::Exl3Int8) {
             const Exl3FusedGroupItem item{&mat, out};
             const hipError_t ferr = launch_exl3_fused_decode_group(
                 &item, 1u, in, rows, apply_sqrelu, cfg.squared_relu_tanh_clamp_scale, stream,
-                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                ws.exl3_act_codes, ws.exl3_act_scales, exl3_act_codes_cap, exl3_act_scales_cap);
             if (ferr == hipSuccess) return Status::make_ok();
             if (ferr != hipErrorNotSupported) return hip_check(ferr, label, __FILE__, __LINE__);
         }
@@ -746,6 +751,18 @@ Status Executor::run_rank_chunk(
     }
 
     const auto& blocks = rr.weights.blocks;
+    std::size_t moe_block_count = 0u;
+    for (const auto& blk : blocks) {
+        if (blk.spec.ffn == FfnKind::LatentMoE || blk.spec.ffn == FfnKind::LatentShortcutMoE) {
+            ++moe_block_count;
+        }
+    }
+    const std::uint64_t est_wr_barriers =
+        (blocks.size() * 2u - moe_block_count) * (rows <= 32u ? static_cast<std::uint64_t>(rows) : 1ull) +
+        moe_block_count * 2u * static_cast<std::uint64_t>(rows) + 128ull;
+    const bool allow_shared_p2p_overlap =
+        use_tp2_p2p_wr && (est_wr_barriers <= kMistral5P2pMaxBarriers);
+
     auto launch_wr_transition = [&](
         std::size_t next_bi,
         bf16_t* update,
@@ -753,7 +770,8 @@ Status Executor::run_rank_chunk(
         const float* write_logit,
         const float* retention_logit,
         const char* label,
-        bool fused_all_reduce = false) -> Status {
+        bool fused_all_reduce = false,
+        const P2pSplitToken* pre_pushed_token = nullptr) -> Status {
         ProfScope ps(prof, ProfCat::EmbedWr);
         const float* r1_logit = nullptr;
         const bf16_t* r1_norm = nullptr;
@@ -808,7 +826,7 @@ Status Executor::run_rank_chunk(
                 write_logit, retention_logit, cfg.wide_residual.max_forget,
                 r1_logit, r1_norm, r1_out,
                 r2_logit, r2_norm, r2_out,
-                rows, D, S, cfg.norm_eps);
+                rows, D, S, cfg.norm_eps, pre_pushed_token);
         }
         if (fused_all_reduce && update != nullptr) {
             Status ar_st = team_->all_reduce_bf16(rank, update, static_cast<std::uint64_t>(rows) * D);
@@ -916,7 +934,7 @@ Status Executor::run_rank_chunk(
             {
                 ProfScope ps(prof, ProfCat::GdpLinear);
                 bool gdp_qkvg_done = false;
-                if (use_mk && g.wq.format == MatrixStorageFormat::Exl3Int8 &&
+                if (use_exl3_fused_group && g.wq.format == MatrixStorageFormat::Exl3Int8 &&
                     g.wk.format == MatrixStorageFormat::Exl3Int8 &&
                     g.wv.format == MatrixStorageFormat::Exl3Int8 &&
                     g.wo_gate.format == MatrixStorageFormat::Exl3Int8) {
@@ -928,7 +946,8 @@ Status Executor::run_rank_chunk(
                     }};
                     const hipError_t ferr = launch_exl3_fused_decode_group(
                         items.data(), 4u, ws.mixer_in, rows, false, 0.0f, stream,
-                        ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
+                        ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                        ws.exl3_act_codes, ws.exl3_act_scales, exl3_act_codes_cap, exl3_act_scales_cap);
                     if (ferr == hipSuccess) {
                         gdp_qkvg_done = true;
                     } else if (ferr != hipErrorNotSupported) {
@@ -1283,7 +1302,7 @@ Status Executor::run_rank_chunk(
             {
                 ProfScope ps(prof, ProfCat::AttnLinear);
                 bool attn_qkv_done = false;
-                if (use_mk && a.wq.format == MatrixStorageFormat::Exl3Int8 &&
+                if (use_exl3_fused_group && a.wq.format == MatrixStorageFormat::Exl3Int8 &&
                     a.wk.format == MatrixStorageFormat::Exl3Int8 &&
                     a.wv.format == MatrixStorageFormat::Exl3Int8) {
                     const std::array<Exl3FusedGroupItem, 3u> items{{
@@ -1293,7 +1312,8 @@ Status Executor::run_rank_chunk(
                     }};
                     const hipError_t ferr = launch_exl3_fused_decode_group(
                         items.data(), 3u, ws.mixer_in, rows, false, 0.0f, stream,
-                        ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
+                        ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                        ws.exl3_act_codes, ws.exl3_act_scales, exl3_act_codes_cap, exl3_act_scales_cap);
                     if (ferr == hipSuccess) {
                         attn_qkv_done = true;
                     } else if (ferr != hipErrorNotSupported) {
@@ -1758,6 +1778,7 @@ Status Executor::run_rank_chunk(
                     if (!st.ok()) return st;
                 }
 
+                P2pSplitToken shared_tok{};
                 {
                     ProfScope ps(prof, ProfCat::AllReduce);
                     const bf16_t* norm_w = cfg.moe.expert_latent_rms_norm
@@ -1765,7 +1786,10 @@ Status Executor::run_rank_chunk(
                         : nullptr;
                     bf16_t* norm_dst = cfg.moe.expert_latent_rms_norm ? ws.latent_normed : nullptr;
                     st = team_->p2p_acquire_reduce_rmsnorm_tp2(
-                        rank, split_tok, ws.latent_acc, norm_w, norm_dst, rows, LD, cfg.norm_eps);
+                        rank, split_tok, ws.latent_acc, norm_w, norm_dst, rows, LD, cfg.norm_eps,
+                        allow_shared_p2p_overlap ? ws.shared_out : nullptr,
+                        allow_shared_p2p_overlap ? D : 0u,
+                        allow_shared_p2p_overlap ? &shared_tok : nullptr);
                     if (!st.ok()) return st;
                 }
 
@@ -1780,7 +1804,8 @@ Status Executor::run_rank_chunk(
                     bi + 1u, ws.shared_out, ws.routed_out,
                     static_cast<const float*>(m.connection.write_logit.data),
                     static_cast<const float*>(m.connection.retention_logit.data),
-                    "mistral5: moe wr_write+next_read", true);
+                    "mistral5: moe wr_write+next_read", true,
+                    shared_tok.active ? &shared_tok : nullptr);
                 if (!st.ok()) return st;
             } else {
                 if (!shortcut_routed_done && !mk_routed_ok) {
@@ -2229,15 +2254,19 @@ Status Executor::run_mtp_rank_chunk(
     const std::int32_t* pt = slot_pool_.uses_page_table() ? state.page_table_dev : nullptr;
     const std::uint32_t mlp = state.max_local_pages_per_slot;
     const bool use_mk = residency_->mk_enabled && rows >= 1u && rows <= 4u;
+    const bool use_exl3_fused_group = residency_->mk_enabled && rows >= 1u && rows < 32u;
+    const std::size_t exl3_act_codes_cap = static_cast<std::size_t>(ws.max_batch_rows) * ws.exl3_max_k;
+    const std::size_t exl3_act_scales_cap = static_cast<std::size_t>(ws.max_batch_rows) * (ws.exl3_max_k >> 7u);
     team_->reset_p2p_cursors(rank);
 
     auto run_linear_single = [&](const DeviceMatrix& mat, const bf16_t* in, bf16_t* out,
                                  const char* label, bool apply_sqrelu = false) -> Status {
-        if (use_mk && mat.format == MatrixStorageFormat::Exl3Int8) {
+        if (use_exl3_fused_group && mat.format == MatrixStorageFormat::Exl3Int8) {
             const Exl3FusedGroupItem item{&mat, out};
             const hipError_t ferr = launch_exl3_fused_decode_group(
                 &item, 1u, in, rows, apply_sqrelu, cfg.squared_relu_tanh_clamp_scale, stream,
-                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                ws.exl3_act_codes, ws.exl3_act_scales, exl3_act_codes_cap, exl3_act_scales_cap);
             if (ferr == hipSuccess) return Status::make_ok();
             if (ferr != hipErrorNotSupported) return hip_check(ferr, label, __FILE__, __LINE__);
         }
@@ -2331,7 +2360,7 @@ Status Executor::run_mtp_rank_chunk(
         }
 
         bool mtp_qkv_done = false;
-        if (use_mk && a.wq.format == MatrixStorageFormat::Exl3Int8 &&
+        if (use_exl3_fused_group && a.wq.format == MatrixStorageFormat::Exl3Int8 &&
             a.wk.format == MatrixStorageFormat::Exl3Int8 &&
             a.wv.format == MatrixStorageFormat::Exl3Int8) {
             const std::array<Exl3FusedGroupItem, 3u> items{{
@@ -2341,7 +2370,8 @@ Status Executor::run_mtp_rank_chunk(
             }};
             const hipError_t ferr = launch_exl3_fused_decode_group(
                 items.data(), 3u, ws.mixer_in, rows, false, 0.0f, stream,
-                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words);
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                ws.exl3_act_codes, ws.exl3_act_scales, exl3_act_codes_cap, exl3_act_scales_cap);
             if (ferr == hipSuccess) {
                 mtp_qkv_done = true;
             } else if (ferr != hipErrorNotSupported) {
@@ -2559,19 +2589,33 @@ Status Executor::run_mtp_rank_chunk(
         st = run_linear_single(a.wo, ws.attn_out, ws.mixer_out, "mistral5: mtp attn wo");
         if (!st.ok()) return st;
 
-        st = team_->all_reduce_bf16(rank, ws.mixer_out, static_cast<std::uint64_t>(rows) * D);
-        if (!st.ok()) return st;
+        const bool use_tp2_p2p_mtp =
+            residency_->tp_size == 2u && residency_->p2p_enabled && residency_->mk_enabled &&
+            rows >= 1u && rows <= kMistral5MaxBatchRows &&
+            D <= 4096u && (D % 8u == 0u) &&
+            static_cast<std::uint64_t>(rows) * D <= residency_->p2p_comm_slot_elems &&
+            static_cast<std::uint64_t>(mtp.layers.size()) * 3u * rows + 128u <= kMistral5P2pMaxBarriers;
 
         // residual = x + attn_out; shared_in = RMSNorm(residual, ffn_norm)
         const bf16_t* ffn_norm_w = ml.is_moe
             ? static_cast<const bf16_t*>(ml.moe.ffn_norm.data)
             : static_cast<const bf16_t*>(ml.dense_ffn.ffn_norm.data);
-        st = hip_check(
-            launch_mtp_add_rmsnorm_bf16(
-                ws.mtp_x, ws.mixer_out, nullptr, ffn_norm_w,
-                ws.mtp_residual, ws.ffn_in, rows, D, cfg.norm_eps, stream),
-            "mistral5: mtp residual+ffn_norm", __FILE__, __LINE__);
-        if (!st.ok()) return st;
+        if (use_tp2_p2p_mtp) {
+            st = team_->all_reduce_bf16_mtp_add_rmsnorm_tp2(
+                rank, ws.mixer_out, ws.mtp_x, nullptr, ffn_norm_w,
+                ws.mtp_residual, ws.ffn_in, rows, D, cfg.norm_eps);
+            if (!st.ok()) return st;
+        } else {
+            st = team_->all_reduce_bf16(rank, ws.mixer_out, static_cast<std::uint64_t>(rows) * D);
+            if (!st.ok()) return st;
+
+            st = hip_check(
+                launch_mtp_add_rmsnorm_bf16(
+                    ws.mtp_x, ws.mixer_out, nullptr, ffn_norm_w,
+                    ws.mtp_residual, ws.ffn_in, rows, D, cfg.norm_eps, stream),
+                "mistral5: mtp residual+ffn_norm", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+        }
 
         const bool is_last_layer = (mi + 1u == mtp.layers.size());
         if (ml.is_moe) {
@@ -2642,6 +2686,7 @@ Status Executor::run_mtp_rank_chunk(
                 }
             }
 
+            P2pSplitToken mtp_shared_tok{};
             if (use_split_p2p) {
                 P2pSplitToken split_tok{};
                 if (mk_routed_ok) {
@@ -2680,12 +2725,16 @@ Status Executor::run_mtp_rank_chunk(
                 st = run_linear_single(m.shared_w2, ws.shared_mid, ws.shared_out, "mistral5: mtp shared w2");
                 if (!st.ok()) return st;
 
+                const bool overlap_mtp_shared = is_last_layer && use_tp2_p2p_mtp;
                 const bf16_t* norm_w = cfg.moe.expert_latent_rms_norm
                     ? static_cast<const bf16_t*>(m.latent_norm.data)
                     : nullptr;
                 bf16_t* norm_dst = cfg.moe.expert_latent_rms_norm ? ws.latent_normed : nullptr;
                 st = team_->p2p_acquire_reduce_rmsnorm_tp2(
-                    rank, split_tok, ws.latent_acc, norm_w, norm_dst, rows, LD, cfg.norm_eps);
+                    rank, split_tok, ws.latent_acc, norm_w, norm_dst, rows, LD, cfg.norm_eps,
+                    overlap_mtp_shared ? ws.shared_out : nullptr,
+                    overlap_mtp_shared ? D : 0u,
+                    overlap_mtp_shared ? &mtp_shared_tok : nullptr);
                 if (!st.ok()) return st;
 
                 const bf16_t* up_in = cfg.moe.expert_latent_rms_norm ? ws.latent_normed : ws.latent_acc;
@@ -2766,20 +2815,28 @@ Status Executor::run_mtp_rank_chunk(
                 }
             }
 
-            st = team_->all_reduce_bf16(rank, ws.shared_out, static_cast<std::uint64_t>(rows) * D);
-            if (!st.ok()) return st;
-
-            if (is_last_layer) {
-                st = hip_check(
-                    launch_mtp_add_rmsnorm_bf16(
-                        ws.mtp_residual, ws.routed_out, ws.shared_out,
-                        static_cast<const bf16_t*>(mtp.norm.data),
-                        nullptr, ws.mtp_hidden_out, rows, D, cfg.norm_eps, stream),
-                    "mistral5: mtp final add+rmsnorm", __FILE__, __LINE__);
+            if (is_last_layer && use_tp2_p2p_mtp) {
+                st = team_->all_reduce_bf16_mtp_add_rmsnorm_tp2(
+                    rank, ws.shared_out, ws.mtp_residual, ws.routed_out,
+                    static_cast<const bf16_t*>(mtp.norm.data),
+                    nullptr, ws.mtp_hidden_out, rows, D, cfg.norm_eps,
+                    mtp_shared_tok.active ? &mtp_shared_tok : nullptr);
             } else {
-                st = hip_check(launch_add_bf16(ws.routed_out, ws.shared_out, ws.ffn_out, static_cast<std::uint64_t>(rows) * D, stream), "mistral5: mtp ffn sum", __FILE__, __LINE__);
+                st = team_->all_reduce_bf16(rank, ws.shared_out, static_cast<std::uint64_t>(rows) * D);
                 if (!st.ok()) return st;
-                st = hip_check(launch_add_bf16(ws.mtp_residual, ws.ffn_out, ws.mtp_x, static_cast<std::uint64_t>(rows) * D, stream), "mistral5: mtp layer residual", __FILE__, __LINE__);
+
+                if (is_last_layer) {
+                    st = hip_check(
+                        launch_mtp_add_rmsnorm_bf16(
+                            ws.mtp_residual, ws.routed_out, ws.shared_out,
+                            static_cast<const bf16_t*>(mtp.norm.data),
+                            nullptr, ws.mtp_hidden_out, rows, D, cfg.norm_eps, stream),
+                        "mistral5: mtp final add+rmsnorm", __FILE__, __LINE__);
+                } else {
+                    st = hip_check(launch_add_bf16(ws.routed_out, ws.shared_out, ws.ffn_out, static_cast<std::uint64_t>(rows) * D, stream), "mistral5: mtp ffn sum", __FILE__, __LINE__);
+                    if (!st.ok()) return st;
+                    st = hip_check(launch_add_bf16(ws.mtp_residual, ws.ffn_out, ws.mtp_x, static_cast<std::uint64_t>(rows) * D, stream), "mistral5: mtp layer residual", __FILE__, __LINE__);
+                }
             }
             if (!st.ok()) return st;
         } else {

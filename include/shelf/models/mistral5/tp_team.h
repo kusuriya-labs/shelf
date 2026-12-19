@@ -77,7 +77,20 @@ public:
         std::uint32_t rows,
         std::uint32_t dim,
         std::uint32_t num_streams,
-        float eps);
+        float eps,
+        const P2pSplitToken* pre_pushed_token = nullptr);
+    Status all_reduce_bf16_mtp_add_rmsnorm_tp2(
+        std::uint32_t rank,
+        bf16_t* data,
+        const bf16_t* residual_a,
+        const bf16_t* extra_b,
+        const bf16_t* norm_weight,
+        bf16_t* residual_out,
+        bf16_t* norm_out,
+        std::uint32_t rows,
+        std::uint32_t dim,
+        float eps,
+        const P2pSplitToken* pre_pushed_token = nullptr);
     Status p2p_push_moe_combine_tp2(
         std::uint32_t rank,
         const bf16_t* moe_w2_compact,
@@ -101,7 +114,10 @@ public:
         bf16_t* normed_out,
         std::uint32_t rows,
         std::uint32_t latent_dim,
-        float eps);
+        float eps,
+        const bf16_t* push_data = nullptr,
+        std::uint32_t push_dim = 0u,
+        P2pSplitToken* out_push_token = nullptr);
     Status all_gather_q_bf16(
         std::uint32_t rank,
         const bf16_t* local_q,
@@ -181,6 +197,42 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
     std::uint32_t topk,
     std::uint32_t page_size,
     bool packed_u16f16,
+    hipStream_t stream);
+
+hipError_t launch_p2p_fusion_single_gpu_verify(
+    const bf16_t* moe_w2_compact,
+    const float* topk_weights,
+    bf16_t* latent_acc,
+    bf16_t* peer_latent_inbox,
+    const bf16_t* latent_norm_w,
+    bf16_t* latent_normed_out,
+    const bf16_t* shared_out,
+    const bf16_t* peer_shared_inbox,
+    bf16_t* pushed_shared_out,
+    const bf16_t* routed_out,
+    float* residual_streams,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* read1_logit,
+    const bf16_t* norm1_weight,
+    bf16_t* read1_out,
+    const float* read2_logit,
+    const bf16_t* norm2_weight,
+    bf16_t* read2_out,
+    const bf16_t* mtp_a,
+    const bf16_t* mtp_norm_w,
+    bf16_t* mtp_res_out,
+    bf16_t* mtp_norm_out,
+    std::uint32_t* epoch_buf,
+    std::uint32_t* flag_buf,
+    std::uint32_t* abort_buf,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t latent_dim,
+    std::uint32_t dim,
+    std::uint32_t num_streams,
+    float eps,
     hipStream_t stream);
 
 }  // namespace shelf::mistral5

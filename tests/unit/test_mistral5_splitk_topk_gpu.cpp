@@ -2884,6 +2884,673 @@ int test_midbatch_bf16(TestCtx& ctx, hipStream_t stream) {
     return 0;
 }
 
+int test_exl3_moe_wmma_p2p(TestCtx& ctx, hipStream_t stream, bool run_bench) {
+    std::uint32_t rng = 0xA717CAFEu;
+    auto make_fp16_vec = [&](std::size_t n, float lo, float hi) {
+        std::vector<std::uint16_t> out(n);
+        for (std::size_t i = 0u; i < n; ++i) {
+            const __half h = __float2half(rand_f32(rng, lo, hi));
+            std::uint16_t bits = 0u;
+            std::memcpy(&bits, &h, sizeof(bits));
+            out[i] = bits;
+        }
+        return out;
+    };
+
+    {
+        constexpr std::uint32_t kE = 16u;
+        constexpr std::uint32_t kTopk = 4u;
+        constexpr std::uint32_t kLD = 256u;
+        constexpr std::uint32_t kFE = 2048u;
+        constexpr std::uint32_t kMaxRows = 16u;
+        constexpr float kClamp = 16.0f;
+
+        const std::size_t w1_u16 = static_cast<std::size_t>(kLD / 16u) * (kFE / 16u) * (8u * 6u);
+        const std::size_t w2_u16 = static_cast<std::size_t>(kFE / 16u) * (kLD / 16u) * (8u * 7u);
+        std::vector<std::uint16_t> h_w1_t(kE * w1_u16), h_w2_t(kE * w2_u16);
+        for (auto& v : h_w1_t) v = static_cast<std::uint16_t>(xorshift32(rng));
+        for (auto& v : h_w2_t) v = static_cast<std::uint16_t>(xorshift32(rng));
+        auto h_w1_suh = make_fp16_vec(kE * kLD, 0.5f, 1.5f);
+        auto h_w1_svh = make_fp16_vec(kE * kFE, 0.02f, 0.06f);
+        auto h_w2_suh = make_fp16_vec(kE * kFE, 0.5f, 1.5f);
+        auto h_w2_svh = make_fp16_vec(kE * kLD, 0.02f, 0.06f);
+
+        std::vector<bf16_t> h_in(kMaxRows * kLD);
+        for (auto& v : h_in) v = f32_to_bf16(rand_f32(rng, -1.2f, 1.2f));
+        std::vector<std::int32_t> h_ids(kMaxRows * kTopk);
+        std::vector<float> h_w(kMaxRows * kTopk);
+        for (std::uint32_t r = 0u; r < kMaxRows; ++r) {
+            h_ids[r * kTopk + 0u] = static_cast<std::int32_t>(r % 3u);
+            h_ids[r * kTopk + 1u] = static_cast<std::int32_t>(3u + (r % 5u));
+            h_ids[r * kTopk + 2u] = static_cast<std::int32_t>(8u + (r % 4u));
+            h_ids[r * kTopk + 3u] = static_cast<std::int32_t>(12u + (r % 4u));
+            for (std::uint32_t k = 0u; k < kTopk; ++k) {
+                h_w[r * kTopk + k] = 0.25f + 0.1f * static_cast<float>(k);
+            }
+        }
+
+        Exl3DeviceExpertPlane w1{}, w2{};
+        w1.num_experts = kE; w1.out_features = kFE; w1.in_features = kLD;
+        w1.padded_out = kFE; w1.padded_in = kLD; w1.ka = 3u; w1.half = false;
+        w1.trellis_batch_stride_bytes = w1_u16 * sizeof(std::uint16_t);
+        w1.suh_batch_stride_bytes = kLD * sizeof(std::uint16_t);
+        w1.svh_batch_stride_bytes = kFE * sizeof(std::uint16_t);
+        w2.num_experts = kE; w2.out_features = kLD; w2.in_features = kFE;
+        w2.padded_out = kLD; w2.padded_in = kFE; w2.ka = 3u; w2.half = true;
+        w2.trellis_batch_stride_bytes = w2_u16 * sizeof(std::uint16_t);
+        w2.suh_batch_stride_bytes = kFE * sizeof(std::uint16_t);
+        w2.svh_batch_stride_bytes = kLD * sizeof(std::uint16_t);
+
+        HIP_OK(hipMalloc(&w1.trellis, h_w1_t.size() * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w1.suh, h_w1_suh.size() * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w1.svh, h_w1_svh.size() * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w2.trellis, h_w2_t.size() * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w2.suh, h_w2_suh.size() * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w2.svh, h_w2_svh.size() * sizeof(std::uint16_t)));
+        HIP_OK(hipMemcpy(w1.trellis, h_w1_t.data(), h_w1_t.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(w1.suh, h_w1_suh.data(), h_w1_suh.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(w1.svh, h_w1_svh.data(), h_w1_svh.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(w2.trellis, h_w2_t.data(), h_w2_t.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(w2.suh, h_w2_suh.data(), h_w2_suh.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(w2.svh, h_w2_svh.data(), h_w2_svh.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
+
+        RankWorkspace ws{};
+        ws.max_batch_rows = kMaxRows;
+        ws.moe_group_capacity = 128u;
+        const std::size_t row_cap = static_cast<std::size_t>(ws.moe_group_capacity) * 16u;
+        ws.exl3_moe_max_k = kFE;
+        ws.exl3_yprime_floats = 512u * 1024u;
+        ws.exl3_decode_ctl_words = 512u;
+        HIP_OK(hipMalloc(&ws.moe_group_expert, ws.moe_group_capacity * sizeof(std::uint32_t)));
+        HIP_OK(hipMalloc(&ws.moe_group_rows, ws.moe_group_capacity * sizeof(std::uint32_t)));
+        HIP_OK(hipMalloc(&ws.moe_group_count, sizeof(std::uint32_t)));
+        HIP_OK(hipMalloc(&ws.moe_expert_group_begin, (kE + 1u) * sizeof(std::uint32_t)));
+        HIP_OK(hipMalloc(&ws.moe_w1_row_index, row_cap * sizeof(std::int32_t)));
+        HIP_OK(hipMalloc(&ws.moe_token_slot_row, kMaxRows * kTopk * sizeof(std::int32_t)));
+        HIP_OK(hipMalloc(&ws.exl3_moe_act_codes, row_cap * ws.exl3_moe_max_k));
+        HIP_OK(hipMalloc(&ws.exl3_moe_act_scales, row_cap * (ws.exl3_moe_max_k / 128u) * sizeof(float)));
+        HIP_OK(hipMalloc(&ws.moe_w1_out, row_cap * kFE * sizeof(bf16_t)));
+        HIP_OK(hipMalloc(&ws.moe_w2_out, row_cap * kLD * sizeof(bf16_t)));
+        HIP_OK(hipMalloc(&ws.exl3_yprime, ws.exl3_yprime_floats * sizeof(float)));
+        HIP_OK(hipMalloc(&ws.exl3_decode_ctl, ws.exl3_decode_ctl_words * sizeof(std::uint32_t)));
+        HIP_OK(hipMemsetAsync(ws.exl3_decode_ctl, 0, ws.exl3_decode_ctl_words * sizeof(std::uint32_t), stream));
+
+        bf16_t *d_in = nullptr, *d_ref = nullptr, *d_got = nullptr;
+        std::int32_t* d_ids = nullptr;
+        float* d_w = nullptr;
+        HIP_OK(hipMalloc(&d_in, h_in.size() * sizeof(bf16_t)));
+        HIP_OK(hipMalloc(&d_ref, h_in.size() * sizeof(bf16_t)));
+        HIP_OK(hipMalloc(&d_got, h_in.size() * sizeof(bf16_t)));
+        HIP_OK(hipMalloc(&d_ids, h_ids.size() * sizeof(std::int32_t)));
+        HIP_OK(hipMalloc(&d_w, h_w.size() * sizeof(float)));
+        HIP_OK(hipMemcpy(d_in, h_in.data(), h_in.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(std::int32_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        auto dynamic_w1 = w1;
+        auto dynamic_w2 = w2;
+        using Rate = shelf::quantization::exl3::RateBlock;
+        for (auto* plane : {&dynamic_w1, &dynamic_w2}) {
+            std::vector<Rate> rates(kE);
+            for (std::uint32_t e = 0; e < kE; ++e) {
+                rates[e] = Rate{e * (plane->trellis_batch_stride_bytes / 4u), plane->half ? 7u : 6u};
+            }
+            HIP_OK(hipMalloc(&plane->expert_rates, rates.size() * sizeof(Rate)));
+            HIP_OK(hipMemcpy(plane->expert_rates, rates.data(), rates.size() * sizeof(Rate), hipMemcpyHostToDevice));
+        }
+        for (std::uint32_t rows = 1u; rows <= kMaxRows; ++rows) {
+            HIP_OK(launch_moe_routed_exl3_forward(
+                w1, w2, d_in, d_ids, d_w, d_ref, ws, rows, kTopk, kLD, kFE, kClamp, stream));
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+            HIP_OK(hipMemsetAsync(d_got, 0, static_cast<std::size_t>(rows) * kLD * sizeof(bf16_t), stream));
+            HIP_OK(launch_moe_routed_exl3_mk_forward(
+                w1, w2, d_in, d_ids, d_w, d_got, ws, rows, kTopk, kLD, kFE, kClamp, false, stream));
+            HIP_OK(hipStreamEndCapture(stream, &graph));
+            HIP_OK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            for (int rep = 0; rep < 8; ++rep) HIP_OK(hipGraphLaunch(exec, stream));
+            HIP_OK(hipStreamSynchronize(stream));
+            HIP_OK(hipGraphExecDestroy(exec));
+            HIP_OK(hipGraphDestroy(graph));
+            std::vector<bf16_t> r_bf(rows * kLD), g_bf(rows * kLD);
+            std::vector<std::uint32_t> ctl(ws.exl3_decode_ctl_words, 77u);
+            HIP_OK(hipMemcpy(r_bf.data(), d_ref, r_bf.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(g_bf.data(), d_got, g_bf.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(ctl.data(), ws.exl3_decode_ctl, ctl.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost));
+            std::vector<float> rf(r_bf.size()), gf(g_bf.size());
+            for (std::size_t i = 0u; i < rf.size(); ++i) {
+                rf[i] = bf16_to_f32(r_bf[i]);
+                gf[i] = bf16_to_f32(g_bf[i]);
+            }
+            const ParityMetrics pm = compare_vectors(rf, gf);
+            auto ref_ws = ws;
+            ref_ws.exl3_moe_act_codes = nullptr;
+            HIP_OK(launch_moe_routed_exl3_mk_forward(
+                dynamic_w1, dynamic_w2, d_in, d_ids, d_w, d_ref, ref_ws, rows, kTopk, kLD, kFE, kClamp, false, stream));
+            HIP_OK(hipStreamSynchronize(stream));
+            HIP_OK(hipMemcpy(r_bf.data(), d_ref, r_bf.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            ctx.check(std::memcmp(r_bf.data(), g_bf.data(), r_bf.size() * sizeof(bf16_t)) == 0,
+                      "EXL3 fixed/dynamic rates and rotation rows=" + std::to_string(rows));
+            if (rows >= 2u) {
+                ref_ws.exl3_decode_ctl = nullptr;
+                for (std::uint32_t r = 0; r < rows; ++r) {
+                    HIP_OK(launch_moe_routed_exl3_mk_forward(
+                        dynamic_w1, dynamic_w2, d_in + r * kLD, d_ids + r * kTopk, d_w + r * kTopk,
+                        d_ref + r * kLD, ref_ws, 1u, kTopk, kLD, kFE, kClamp, false, stream));
+                }
+                HIP_OK(hipStreamSynchronize(stream));
+                HIP_OK(hipMemcpy(r_bf.data(), d_ref, r_bf.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+                ctx.check(std::memcmp(r_bf.data(), g_bf.data(), r_bf.size() * sizeof(bf16_t)) == 0,
+                          "EXL3 grouped and unsplit single-row rounding rows=" + std::to_string(rows));
+            }
+            bool ctl_zero = std::all_of(ctl.begin(), ctl.end(), [](std::uint32_t v) { return v == 0u; });
+            ctx.check(pm.cos_sim > 0.99999 && pm.max_abs < 0.03 && ctl_zero,
+                      "moe exl3 mk parity rows=" + std::to_string(rows) +
+                      " cos=" + std::to_string(pm.cos_sim) + " max_abs=" + std::to_string(pm.max_abs) +
+                      " ctl_zero=" + std::to_string(ctl_zero));
+        }
+
+        HIP_OK(hipMemsetAsync(d_ids, 0, 3u * kTopk * sizeof(std::int32_t), stream));
+        for (const auto rows : {2u, 3u}) {
+            HIP_OK(launch_moe_routed_exl3_mk_forward(
+                w1, w2, d_in, d_ids, d_w, d_got, ws, rows, kTopk, kLD, kFE, kClamp, true, stream));
+            HIP_OK(hipStreamSynchronize(stream));
+            std::vector<std::uint32_t> sizes(kTopk);
+            HIP_OK(hipMemcpy(sizes.data(), ws.moe_group_rows, kTopk * sizeof(std::uint32_t), hipMemcpyDeviceToHost));
+            ctx.check(std::all_of(sizes.begin(), sizes.end(), [rows](auto n) { return n == rows; }),
+                      "EXL3 repeated expert chunk width rows=" + std::to_string(rows));
+        }
+        HIP_OK(hipFree(dynamic_w1.expert_rates));
+        HIP_OK(hipFree(dynamic_w2.expert_rates));
+        (void)hipFree(w1.trellis); (void)hipFree(w1.suh); (void)hipFree(w1.svh);
+        (void)hipFree(w2.trellis); (void)hipFree(w2.suh); (void)hipFree(w2.svh);
+        (void)hipFree(ws.moe_group_expert); (void)hipFree(ws.moe_group_rows);
+        (void)hipFree(ws.moe_group_count); (void)hipFree(ws.moe_expert_group_begin);
+        (void)hipFree(ws.moe_w1_row_index); (void)hipFree(ws.moe_token_slot_row);
+        (void)hipFree(ws.exl3_moe_act_codes); (void)hipFree(ws.exl3_moe_act_scales);
+        (void)hipFree(ws.moe_w1_out); (void)hipFree(ws.moe_w2_out);
+        (void)hipFree(ws.exl3_yprime); (void)hipFree(ws.exl3_decode_ctl);
+        (void)hipFree(d_in); (void)hipFree(d_ref); (void)hipFree(d_got);
+        (void)hipFree(d_ids); (void)hipFree(d_w);
+    }
+
+    {
+        constexpr std::uint32_t kK = 3072u;
+        constexpr std::uint32_t kMaxRows = 32u;
+        constexpr std::uint32_t kNs[4] = {512u, 4608u, 2304u, 768u};
+        constexpr float kClamp = 16.0f;
+
+        auto make_exl3_mat = [&](std::uint32_t n, std::uint32_t k, std::uint32_t ka, bool half) {
+            DeviceMatrix m{};
+            m.format = MatrixStorageFormat::Exl3Int8;
+            m.rows = n; m.cols = k;
+            m.exl3_padded_rows = n; m.exl3_padded_cols = k;
+            m.exl3_ka = ka; m.exl3_half = half;
+            const std::uint32_t rx2 = 2u * ka + (half ? 1u : 0u);
+            const std::size_t u16_cnt = static_cast<std::size_t>(n / 16u) * (k / 16u) * (8u * rx2);
+            std::vector<std::uint16_t> ht(u16_cnt);
+            for (auto& v : ht) v = static_cast<std::uint16_t>(xorshift32(rng));
+            auto hsu = make_fp16_vec(k, 0.5f, 1.5f);
+            auto hsv = make_fp16_vec(n, 0.02f, 0.06f);
+            (void)hipMalloc(&m.exl3_trellis, ht.size() * sizeof(std::uint16_t));
+            (void)hipMalloc(&m.exl3_suh, hsu.size() * sizeof(std::uint16_t));
+            (void)hipMalloc(&m.exl3_svh, hsv.size() * sizeof(std::uint16_t));
+            (void)hipMemcpy(m.exl3_trellis, ht.data(), ht.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice);
+            (void)hipMemcpy(m.exl3_suh, hsu.data(), hsu.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice);
+            (void)hipMemcpy(m.exl3_svh, hsv.data(), hsv.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice);
+            return m;
+        };
+        auto free_exl3_mat = [](DeviceMatrix& m) {
+            (void)hipFree(m.exl3_trellis);
+            (void)hipFree(m.exl3_suh);
+            (void)hipFree(m.exl3_svh);
+        };
+
+        std::array<DeviceMatrix, 4> mats{};
+        for (int i = 0; i < 4; ++i) mats[i] = make_exl3_mat(kNs[i], kK, 6u, false);
+        DeviceMatrix mat_r4 = make_exl3_mat(512u, kK, 4u, false);
+
+        std::vector<bf16_t> h_in(kMaxRows * kK);
+        for (auto& v : h_in) v = f32_to_bf16(rand_f32(rng, -1.0f, 1.0f));
+        bf16_t* d_in = nullptr;
+        HIP_OK(hipMalloc(&d_in, h_in.size() * sizeof(bf16_t)));
+        HIP_OK(hipMemcpy(d_in, h_in.data(), h_in.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+
+        std::array<bf16_t*, 4> d_ref{}, d_got{};
+        for (int i = 0; i < 4; ++i) {
+            HIP_OK(hipMalloc(&d_ref[i], kMaxRows * kNs[i] * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_got[i], kMaxRows * kNs[i] * sizeof(bf16_t)));
+        }
+
+        RankWorkspace ws{};
+        ws.max_batch_rows = 128u;
+        ws.exl3_max_k = kK;
+        ws.exl3_yprime_floats = 1024u * 1024u;
+        ws.exl3_decode_ctl_words = 512u;
+        const std::size_t act_codes_cap = static_cast<std::size_t>(ws.max_batch_rows) * ws.exl3_max_k;
+        const std::size_t act_scales_cap = static_cast<std::size_t>(ws.max_batch_rows) * (ws.exl3_max_k >> 7u);
+        HIP_OK(hipMalloc(&ws.exl3_act_codes, act_codes_cap));
+        HIP_OK(hipMalloc(&ws.exl3_act_scales, act_scales_cap * sizeof(float)));
+        HIP_OK(hipMalloc(&ws.exl3_yprime, ws.exl3_yprime_floats * sizeof(float)));
+        HIP_OK(hipMalloc(&ws.exl3_decode_ctl, ws.exl3_decode_ctl_words * sizeof(std::uint32_t)));
+        HIP_OK(hipMemsetAsync(ws.exl3_decode_ctl, 0, ws.exl3_decode_ctl_words * sizeof(std::uint32_t), stream));
+
+        for (std::uint32_t rows = 5u; rows <= kMaxRows; ++rows) {
+            const std::array<Exl3FusedGroupItem, 4u> items{{
+                {&mats[0], d_got[0]}, {&mats[1], d_got[1]}, {&mats[2], d_got[2]}, {&mats[3], d_got[3]}
+            }};
+            for (int i = 0; i < 4; ++i) {
+                HIP_OK(launch_linear_matrix(mats[i], d_in, d_ref[i], false, rows, ws, stream, true));
+            }
+            HIP_OK(launch_exl3_fused_decode_group(
+                items.data(), 4u, d_in, rows, false, 0.0f, stream,
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                ws.exl3_act_codes, ws.exl3_act_scales, act_codes_cap, act_scales_cap));
+            HIP_OK(hipStreamSynchronize(stream));
+            bool ok = true;
+            double worst_abs = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                std::vector<bf16_t> rb(rows * kNs[i]), gb(rows * kNs[i]);
+                HIP_OK(hipMemcpy(rb.data(), d_ref[i], rb.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+                HIP_OK(hipMemcpy(gb.data(), d_got[i], gb.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+                std::vector<float> rf(rb.size()), gf(gb.size());
+                for (std::size_t j = 0u; j < rf.size(); ++j) {
+                    rf[j] = bf16_to_f32(rb[j]);
+                    gf[j] = bf16_to_f32(gb[j]);
+                }
+                const ParityMetrics pm = compare_vectors(rf, gf);
+                worst_abs = std::max(worst_abs, pm.max_abs);
+                ok = ok && std::memcmp(rb.data(), gb.data(), rb.size() * sizeof(bf16_t)) == 0;
+            }
+            HIP_OK(launch_linear_matrix(mats[0], d_in, d_ref[0], false, rows, ws, stream, true));
+            HIP_OK(launch_clamped_relu2_bf16(d_ref[0], d_ref[0], static_cast<std::uint64_t>(rows) * kNs[0], kClamp, stream));
+            const Exl3FusedGroupItem single_sq{&mats[0], d_got[0]};
+            HIP_OK(launch_exl3_fused_decode_group(
+                &single_sq, 1u, d_in, rows, true, kClamp, stream,
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                ws.exl3_act_codes, ws.exl3_act_scales, act_codes_cap, act_scales_cap));
+            HIP_OK(hipStreamSynchronize(stream));
+            std::vector<bf16_t> rb(rows * kNs[0]), gb(rows * kNs[0]);
+            HIP_OK(hipMemcpy(rb.data(), d_ref[0], rb.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(gb.data(), d_got[0], gb.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            std::vector<float> rf(rb.size()), gf(gb.size());
+            for (std::size_t j = 0u; j < rf.size(); ++j) { rf[j] = bf16_to_f32(rb[j]); gf[j] = bf16_to_f32(gb[j]); }
+            const ParityMetrics pm_sq = compare_vectors(rf, gf);
+
+            HIP_OK(launch_linear_matrix(mat_r4, d_in, d_ref[0], false, rows, ws, stream, true));
+            const Exl3FusedGroupItem single_r4{&mat_r4, d_got[0]};
+            HIP_OK(launch_exl3_fused_decode_group(
+                &single_r4, 1u, d_in, rows, false, 0.0f, stream,
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                ws.exl3_act_codes, ws.exl3_act_scales, act_codes_cap, act_scales_cap));
+            HIP_OK(hipStreamSynchronize(stream));
+            HIP_OK(hipMemcpy(rb.data(), d_ref[0], rb.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(gb.data(), d_got[0], gb.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            for (std::size_t j = 0u; j < rf.size(); ++j) { rf[j] = bf16_to_f32(rb[j]); gf[j] = bf16_to_f32(gb[j]); }
+            const ParityMetrics pm_r4 = compare_vectors(rf, gf);
+
+            std::vector<std::uint32_t> ctl(ws.exl3_decode_ctl_words, 55u);
+            HIP_OK(hipMemcpy(ctl.data(), ws.exl3_decode_ctl, ctl.size() * sizeof(std::uint32_t), hipMemcpyDeviceToHost));
+            const bool ctl_zero = std::all_of(ctl.begin(), ctl.end(), [](std::uint32_t v) { return v == 0u; });
+            ctx.check(ok && pm_sq.max_abs == 0.0 && pm_r4.max_abs == 0.0 && ctl_zero,
+                      "exl3 wmma group parity rows=" + std::to_string(rows) +
+                      " worst_abs=" + std::to_string(worst_abs) +
+                      " sq_cos=" + std::to_string(pm_sq.cos_sim) +
+                      " r4_cos=" + std::to_string(pm_r4.cos_sim) +
+                      " ctl_zero=" + std::to_string(ctl_zero));
+        }
+
+        const Exl3FusedGroupItem single{&mats[0], d_got[0]};
+        for (const std::uint16_t bits : {0x7f80u, 0x7fc1u, 0x0001u}) {
+            std::fill(h_in.begin(), h_in.end(), bf16_t{bits});
+            HIP_OK(hipMemcpy(d_in, h_in.data(), h_in.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(launch_exl3_fused_decode_group(
+                &single, 1u, d_in, 5u, true, kClamp, stream,
+                ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                ws.exl3_act_codes, ws.exl3_act_scales, act_codes_cap, act_scales_cap));
+            HIP_OK(hipStreamSynchronize(stream));
+            std::vector<float> scales(5u * (kK >> 7u));
+            std::vector<std::int8_t> codes(5u * kK);
+            HIP_OK(hipMemcpy(scales.data(), ws.exl3_act_scales, scales.size() * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(codes.data(), ws.exl3_act_codes, codes.size(), hipMemcpyDeviceToHost));
+            ctx.check(std::all_of(scales.begin(), scales.end(), [](float x) { return x == 0.0f; }) &&
+                      std::all_of(codes.begin(), codes.end(), [](auto x) { return x == 0; }),
+                      "EXL3 invalid activation scale bits=" + std::to_string(bits));
+        }
+        for (int i = 0; i < 4; ++i) {
+            free_exl3_mat(mats[i]);
+            (void)hipFree(d_ref[i]);
+            (void)hipFree(d_got[i]);
+        }
+        free_exl3_mat(mat_r4);
+        (void)hipFree(d_in);
+        (void)hipFree(ws.exl3_act_codes); (void)hipFree(ws.exl3_act_scales);
+        (void)hipFree(ws.exl3_yprime); (void)hipFree(ws.exl3_decode_ctl);
+    }
+
+    {
+        constexpr std::uint32_t kLD = 768u;
+        constexpr std::uint32_t kD = 3072u;
+        constexpr std::uint32_t kS = 3u;
+        constexpr std::uint32_t kTopk = 10u;
+        constexpr float kEps = 1e-5f;
+        constexpr float kMaxForget = 0.1f;
+
+        for (std::uint32_t rows : {1u, 4u, 8u, 16u, 17u, 32u, 64u}) {
+            std::vector<bf16_t> h_w2c(rows * kTopk * kLD);
+            std::vector<float> h_tw(rows * kTopk);
+            std::vector<bf16_t> h_lnw(kLD), h_sh(rows * kD), h_psh(rows * kD), h_rt(rows * kD);
+            std::vector<float> h_rs(rows * kS * kD);
+            std::vector<float> h_wl = {0.2f, -0.3f, 0.5f};
+            std::vector<float> h_rl = {1.2f, 0.8f, 1.5f};
+            std::vector<float> h_r1 = {0.4f, -0.1f, 0.2f};
+            std::vector<float> h_r2 = {-0.2f, 0.6f, 0.1f};
+            std::vector<bf16_t> h_nw1(kD), h_nw2(kD), h_ma(rows * kD), h_mnw(kD);
+            for (auto& v : h_w2c) v = f32_to_bf16(rand_f32(rng, -0.5f, 0.5f));
+            for (auto& v : h_tw) v = rand_f32(rng, 0.1f, 0.9f);
+            for (auto& v : h_lnw) v = f32_to_bf16(rand_f32(rng, 0.5f, 1.5f));
+            for (auto& v : h_sh) v = f32_to_bf16(rand_f32(rng, -0.4f, 0.4f));
+            for (auto& v : h_psh) v = f32_to_bf16(rand_f32(rng, -0.4f, 0.4f));
+            for (auto& v : h_rt) v = f32_to_bf16(rand_f32(rng, -0.4f, 0.4f));
+            for (auto& v : h_rs) v = rand_f32(rng, -1.0f, 1.0f);
+            for (auto& v : h_nw1) v = f32_to_bf16(rand_f32(rng, 0.5f, 1.5f));
+            for (auto& v : h_nw2) v = f32_to_bf16(rand_f32(rng, 0.5f, 1.5f));
+            for (auto& v : h_ma) v = f32_to_bf16(rand_f32(rng, -0.5f, 0.5f));
+            for (auto& v : h_mnw) v = f32_to_bf16(rand_f32(rng, 0.5f, 1.5f));
+
+            bf16_t *d_w2c = nullptr, *d_lacc = nullptr, *d_pl = nullptr, *d_lnw = nullptr, *d_lnout = nullptr;
+            bf16_t *d_sh = nullptr, *d_psh = nullptr, *d_push_sh = nullptr, *d_rt = nullptr;
+            bf16_t *d_nw1 = nullptr, *d_o1 = nullptr, *d_nw2 = nullptr, *d_o2 = nullptr;
+            bf16_t *d_ma = nullptr, *d_mnw = nullptr, *d_mres = nullptr, *d_mnout = nullptr;
+            float *d_tw = nullptr, *d_rs = nullptr, *d_wl = nullptr, *d_rl = nullptr, *d_r1 = nullptr, *d_r2 = nullptr;
+            std::uint32_t *d_ep = nullptr, *d_fl = nullptr, *d_ab = nullptr;
+
+            HIP_OK(hipMalloc(&d_w2c, h_w2c.size() * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_tw, h_tw.size() * sizeof(float)));
+            HIP_OK(hipMalloc(&d_lacc, rows * kLD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_pl, rows * kLD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_lnw, kLD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_lnout, rows * kLD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_sh, rows * kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_psh, rows * kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_push_sh, rows * kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_rt, rows * kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_rs, h_rs.size() * sizeof(float)));
+            HIP_OK(hipMalloc(&d_wl, kS * sizeof(float)));
+            HIP_OK(hipMalloc(&d_rl, kS * sizeof(float)));
+            HIP_OK(hipMalloc(&d_r1, kS * sizeof(float)));
+            HIP_OK(hipMalloc(&d_r2, kS * sizeof(float)));
+            HIP_OK(hipMalloc(&d_nw1, kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_o1, rows * kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_nw2, kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_o2, rows * kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_ma, rows * kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_mnw, kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_mres, rows * kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_mnout, rows * kD * sizeof(bf16_t)));
+            HIP_OK(hipMalloc(&d_ep, 256u * sizeof(std::uint32_t)));
+            HIP_OK(hipMalloc(&d_fl, 256u * 4u * sizeof(std::uint32_t)));
+            HIP_OK(hipMalloc(&d_ab, sizeof(std::uint32_t)));
+
+            HIP_OK(hipMemcpy(d_w2c, h_w2c.data(), h_w2c.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_tw, h_tw.data(), h_tw.size() * sizeof(float), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_lnw, h_lnw.data(), h_lnw.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_sh, h_sh.data(), h_sh.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_psh, h_psh.data(), h_psh.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_rt, h_rt.data(), h_rt.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_rs, h_rs.data(), h_rs.size() * sizeof(float), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_wl, h_wl.data(), kS * sizeof(float), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_rl, h_rl.data(), kS * sizeof(float), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_r1, h_r1.data(), kS * sizeof(float), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_r2, h_r2.data(), kS * sizeof(float), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_nw1, h_nw1.data(), kD * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_nw2, h_nw2.data(), kD * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_ma, h_ma.data(), h_ma.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_mnw, h_mnw.data(), kD * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemsetAsync(d_ep, 0, 256u * sizeof(std::uint32_t), stream));
+            HIP_OK(hipMemsetAsync(d_fl, 0, 256u * 4u * sizeof(std::uint32_t), stream));
+            HIP_OK(hipMemsetAsync(d_ab, 0, sizeof(std::uint32_t), stream));
+
+            HIP_OK(launch_p2p_fusion_single_gpu_verify(
+                d_w2c, d_tw, d_lacc, d_pl, d_lnw, d_lnout,
+                d_sh, d_psh, d_push_sh, d_rt,
+                d_rs, d_wl, d_rl, kMaxForget,
+                d_r1, d_nw1, d_o1, d_r2, d_nw2, d_o2,
+                d_ma, d_mnw, d_mres, d_mnout,
+                d_ep, d_fl, d_ab,
+                rows, kTopk, kLD, kD, kS, kEps, stream));
+            HIP_OK(hipStreamSynchronize(stream));
+
+            std::vector<bf16_t> g_lnout(rows * kLD), g_push(rows * kD), g_o1(rows * kD), g_o2(rows * kD);
+            std::vector<bf16_t> g_mres(rows * kD), g_mnout(rows * kD);
+            std::uint32_t ab_val = 99u;
+            HIP_OK(hipMemcpy(g_lnout.data(), d_lnout, g_lnout.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(g_push.data(), d_push_sh, g_push.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(g_o1.data(), d_o1, g_o1.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(g_o2.data(), d_o2, g_o2.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(g_mres.data(), d_mres, g_mres.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(g_mnout.data(), d_mnout, g_mnout.size() * sizeof(bf16_t), hipMemcpyDeviceToHost));
+            HIP_OK(hipMemcpy(&ab_val, d_ab, sizeof(ab_val), hipMemcpyDeviceToHost));
+
+            bool push_exact = true;
+            for (std::size_t i = 0u; i < g_push.size(); ++i) {
+                if (g_push[i].data != h_sh[i].data) push_exact = false;
+            }
+            auto sig = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
+            double max_ln = 0.0, max_o1 = 0.0, max_o2 = 0.0, max_mr = 0.0, max_mn = 0.0;
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                std::vector<float> lv(kLD);
+                double ss_l = 0.0;
+                for (std::uint32_t d = 0u; d < kLD; ++d) {
+                    float a = 0.0f;
+                    for (std::uint32_t k = 0u; k < kTopk; ++k) {
+                        a += h_tw[r * kTopk + k] * bf16_to_f32(h_w2c[(r * kTopk + k) * kLD + d]);
+                    }
+                    const bf16_t lb = f32_to_bf16(a);
+                    const bf16_t sum_b = f32_to_bf16(bf16_to_f32(lb) + bf16_to_f32(lb));
+                    lv[d] = bf16_to_f32(sum_b);
+                    ss_l += static_cast<double>(lv[d]) * lv[d];
+                }
+                const float inv_l = 1.0f / std::sqrt(static_cast<float>(ss_l / kLD) + kEps);
+                for (std::uint32_t d = 0u; d < kLD; ++d) {
+                    const float ref = bf16_to_f32(f32_to_bf16(lv[d] * inv_l * bf16_to_f32(h_lnw[d])));
+                    max_ln = std::max(max_ln, std::abs(static_cast<double>(ref - bf16_to_f32(g_lnout[r * kLD + d]))));
+                }
+
+                std::vector<float> x1(kD), x2(kD), ms(kD);
+                double ss1 = 0.0, ss2 = 0.0, ssm = 0.0;
+                for (std::uint32_t d = 0u; d < kD; ++d) {
+                    const bf16_t ar = f32_to_bf16(bf16_to_f32(h_sh[r * kD + d]) + bf16_to_f32(h_psh[r * kD + d]));
+                    const float u = bf16_to_f32(f32_to_bf16(bf16_to_f32(ar) + bf16_to_f32(h_rt[r * kD + d])));
+                    float m1 = 0.0f, m2 = 0.0f;
+                    for (std::uint32_t s = 0u; s < kS; ++s) {
+                        const float ret = 1.0f - kMaxForget * sig(-h_rl[s]);
+                        const float wr = 2.0f * sig(h_wl[s]);
+                        const float rv = h_rs[(r * kS + s) * kD + d] * ret + u * wr;
+                        m1 += sig(h_r1[s]) * rv;
+                        m2 += sig(h_r2[s]) * rv;
+                    }
+                    x1[d] = bf16_to_f32(f32_to_bf16(m1));
+                    x2[d] = bf16_to_f32(f32_to_bf16(m2));
+                    ss1 += static_cast<double>(x1[d]) * x1[d];
+                    ss2 += static_cast<double>(x2[d]) * x2[d];
+
+                    const bf16_t msum = f32_to_bf16(
+                        (bf16_to_f32(h_ma[r * kD + d]) + bf16_to_f32(h_rt[r * kD + d])) + bf16_to_f32(ar));
+                    ms[d] = bf16_to_f32(msum);
+                    ssm += static_cast<double>(ms[d]) * ms[d];
+                    max_mr = std::max(max_mr, std::abs(static_cast<double>(ms[d] - bf16_to_f32(g_mres[r * kD + d]))));
+                }
+                const float inv1 = 1.0f / std::sqrt(static_cast<float>(ss1 / kD) + kEps);
+                const float inv2 = 1.0f / std::sqrt(static_cast<float>(ss2 / kD) + kEps);
+                const float invm = 1.0f / std::sqrt(static_cast<float>(ssm / kD) + kEps);
+                for (std::uint32_t d = 0u; d < kD; ++d) {
+                    const float r1 = bf16_to_f32(f32_to_bf16(x1[d] * inv1 * bf16_to_f32(h_nw1[d])));
+                    const float r2 = bf16_to_f32(f32_to_bf16(x2[d] * inv2 * bf16_to_f32(h_nw2[d])));
+                    const float rm = bf16_to_f32(f32_to_bf16(ms[d] * invm * bf16_to_f32(h_mnw[d])));
+                    max_o1 = std::max(max_o1, std::abs(static_cast<double>(r1 - bf16_to_f32(g_o1[r * kD + d]))));
+                    max_o2 = std::max(max_o2, std::abs(static_cast<double>(r2 - bf16_to_f32(g_o2[r * kD + d]))));
+                    max_mn = std::max(max_mn, std::abs(static_cast<double>(rm - bf16_to_f32(g_mnout[r * kD + d]))));
+                }
+            }
+            ctx.check(ab_val == 0u && push_exact && max_ln < 0.03 && max_o1 < 0.03 && max_o2 < 0.03 &&
+                          max_mr == 0.0 && max_mn < 0.03,
+                      "p2p fusion parity rows=" + std::to_string(rows) +
+                      " ln=" + std::to_string(max_ln) + " o1=" + std::to_string(max_o1) +
+                      " o2=" + std::to_string(max_o2) + " mr=" + std::to_string(max_mr) +
+                      " mn=" + std::to_string(max_mn));
+
+            (void)hipFree(d_w2c); (void)hipFree(d_tw); (void)hipFree(d_lacc); (void)hipFree(d_pl);
+            (void)hipFree(d_lnw); (void)hipFree(d_lnout); (void)hipFree(d_sh); (void)hipFree(d_psh);
+            (void)hipFree(d_push_sh); (void)hipFree(d_rt); (void)hipFree(d_rs); (void)hipFree(d_wl);
+            (void)hipFree(d_rl); (void)hipFree(d_r1); (void)hipFree(d_r2); (void)hipFree(d_nw1);
+            (void)hipFree(d_o1); (void)hipFree(d_nw2); (void)hipFree(d_o2); (void)hipFree(d_ma);
+            (void)hipFree(d_mnw); (void)hipFree(d_mres); (void)hipFree(d_mnout);
+            (void)hipFree(d_ep); (void)hipFree(d_fl); (void)hipFree(d_ab);
+        }
+    }
+
+    if (run_bench) {
+        constexpr std::uint32_t kE = 512u, kTopk = 10u, kLD = 768u, kFE = 2048u, kMaxR = 32u;
+        const std::size_t w1_u16 = static_cast<std::size_t>(kLD / 16u) * (kFE / 16u) * (8u * 6u);
+        const std::size_t w2_u16 = static_cast<std::size_t>(kFE / 16u) * (kLD / 16u) * (8u * 7u);
+        Exl3DeviceExpertPlane w1{}, w2{};
+        w1.num_experts = kE; w1.out_features = kFE; w1.in_features = kLD;
+        w1.padded_out = kFE; w1.padded_in = kLD; w1.ka = 3u; w1.half = false;
+        w1.trellis_batch_stride_bytes = w1_u16 * sizeof(std::uint16_t);
+        w1.suh_batch_stride_bytes = kLD * sizeof(std::uint16_t);
+        w1.svh_batch_stride_bytes = kFE * sizeof(std::uint16_t);
+        w2.num_experts = kE; w2.out_features = kLD; w2.in_features = kFE;
+        w2.padded_out = kLD; w2.padded_in = kFE; w2.ka = 3u; w2.half = true;
+        w2.trellis_batch_stride_bytes = w2_u16 * sizeof(std::uint16_t);
+        w2.suh_batch_stride_bytes = kFE * sizeof(std::uint16_t);
+        w2.svh_batch_stride_bytes = kLD * sizeof(std::uint16_t);
+
+        HIP_OK(hipMalloc(&w1.trellis, static_cast<std::size_t>(kE) * w1_u16 * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w1.suh, static_cast<std::size_t>(kE) * kLD * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w1.svh, static_cast<std::size_t>(kE) * kFE * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w2.trellis, static_cast<std::size_t>(kE) * w2_u16 * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w2.suh, static_cast<std::size_t>(kE) * kFE * sizeof(std::uint16_t)));
+        HIP_OK(hipMalloc(&w2.svh, static_cast<std::size_t>(kE) * kLD * sizeof(std::uint16_t)));
+        HIP_OK(hipMemsetAsync(w1.trellis, 0x5A, static_cast<std::size_t>(kE) * w1_u16 * sizeof(std::uint16_t), stream));
+        HIP_OK(hipMemsetAsync(w2.trellis, 0xA5, static_cast<std::size_t>(kE) * w2_u16 * sizeof(std::uint16_t), stream));
+        HIP_OK(hipMemsetAsync(w1.suh, 0x3C, static_cast<std::size_t>(kE) * kLD * sizeof(std::uint16_t), stream));
+        HIP_OK(hipMemsetAsync(w1.svh, 0x3C, static_cast<std::size_t>(kE) * kFE * sizeof(std::uint16_t), stream));
+        HIP_OK(hipMemsetAsync(w2.suh, 0x3C, static_cast<std::size_t>(kE) * kFE * sizeof(std::uint16_t), stream));
+        HIP_OK(hipMemsetAsync(w2.svh, 0x3C, static_cast<std::size_t>(kE) * kLD * sizeof(std::uint16_t), stream));
+
+        RankWorkspace ws{};
+        ws.max_batch_rows = 64u;
+        ws.moe_group_capacity = 512u;
+        const std::size_t row_cap = static_cast<std::size_t>(ws.moe_group_capacity) * 16u;
+        ws.exl3_moe_max_k = kFE;
+        ws.exl3_max_k = 6144u;
+        ws.exl3_yprime_floats = 1572864u;
+        ws.exl3_decode_ctl_words = 512u;
+        HIP_OK(hipMalloc(&ws.moe_group_expert, ws.moe_group_capacity * sizeof(std::uint32_t)));
+        HIP_OK(hipMalloc(&ws.moe_group_rows, ws.moe_group_capacity * sizeof(std::uint32_t)));
+        HIP_OK(hipMalloc(&ws.moe_group_count, sizeof(std::uint32_t)));
+        HIP_OK(hipMalloc(&ws.moe_expert_group_begin, (kE + 1u) * sizeof(std::uint32_t)));
+        HIP_OK(hipMalloc(&ws.moe_w1_row_index, row_cap * sizeof(std::int32_t)));
+        HIP_OK(hipMalloc(&ws.moe_token_slot_row, kMaxR * kTopk * sizeof(std::int32_t)));
+        HIP_OK(hipMalloc(&ws.exl3_moe_act_codes, row_cap * ws.exl3_moe_max_k));
+        HIP_OK(hipMalloc(&ws.exl3_moe_act_scales, row_cap * (ws.exl3_moe_max_k / 128u) * sizeof(float)));
+        HIP_OK(hipMalloc(&ws.moe_w1_out, row_cap * kFE * sizeof(bf16_t)));
+        HIP_OK(hipMalloc(&ws.moe_w2_out, row_cap * kLD * sizeof(bf16_t)));
+        HIP_OK(hipMalloc(&ws.exl3_act_codes, static_cast<std::size_t>(ws.max_batch_rows) * ws.exl3_max_k));
+        HIP_OK(hipMalloc(&ws.exl3_act_scales, static_cast<std::size_t>(ws.max_batch_rows) * (ws.exl3_max_k / 128u) * sizeof(float)));
+        HIP_OK(hipMalloc(&ws.exl3_yprime, ws.exl3_yprime_floats * sizeof(float)));
+        HIP_OK(hipMalloc(&ws.exl3_decode_ctl, ws.exl3_decode_ctl_words * sizeof(std::uint32_t)));
+        HIP_OK(hipMemsetAsync(ws.exl3_decode_ctl, 0, ws.exl3_decode_ctl_words * sizeof(std::uint32_t), stream));
+
+        bf16_t *d_in = nullptr, *d_out = nullptr;
+        std::int32_t* d_ids = nullptr;
+        float* d_tw = nullptr;
+        HIP_OK(hipMalloc(&d_in, kMaxR * 3072u * sizeof(bf16_t)));
+        HIP_OK(hipMalloc(&d_out, kMaxR * 4608u * sizeof(bf16_t)));
+        HIP_OK(hipMemsetAsync(d_in, 0x3c, kMaxR * 3072u * sizeof(bf16_t), stream));
+        HIP_OK(hipMalloc(&d_ids, kMaxR * kTopk * sizeof(std::int32_t)));
+        HIP_OK(hipMalloc(&d_tw, kMaxR * kTopk * sizeof(float)));
+        std::vector<std::int32_t> h_ids(kMaxR * kTopk);
+        std::vector<float> h_tw(kMaxR * kTopk, 0.316f);
+        for (std::uint32_t r = 0u; r < kMaxR; ++r) {
+            for (std::uint32_t k = 0u; k < kTopk; ++k) {
+                const std::uint32_t base = (k < 3u) ? (k * 3u + (r % 3u)) : ((r * 7u + k * 41u) % kE);
+                h_ids[r * kTopk + k] = static_cast<std::int32_t>(base);
+            }
+        }
+        HIP_OK(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(std::int32_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_tw, h_tw.data(), h_tw.size() * sizeof(float), hipMemcpyHostToDevice));
+
+        for (std::uint32_t rows : {1u, 2u, 3u, 4u, 8u, 12u, 16u}) {
+            const double us_mk = measure_us(stream, 3, 15, [&]() {
+                return launch_moe_routed_exl3_mk_forward(
+                    w1, w2, d_in, d_ids, d_tw, d_out, ws, rows, kTopk, kLD, kFE, 16.0f, true, stream);
+            });
+            std::printf("[BENCH] EXL3 MoE 95B-TP2 [E=512,K=10,LD=768,FE=2048] rows=%2u: %.1f us (28L=%.3f ms)\n",
+                        rows, us_mk, us_mk * 28.0 / 1000.0);
+        }
+
+        constexpr std::uint32_t gNs[4] = {1536u, 4608u, 2304u, 768u};
+        constexpr std::uint32_t gK = 3072u;
+        std::array<DeviceMatrix, 4> gm{};
+        std::array<bf16_t*, 4> go{};
+        for (int i = 0; i < 4; ++i) {
+            gm[i].format = MatrixStorageFormat::Exl3Int8;
+            gm[i].rows = gNs[i]; gm[i].cols = gK;
+            gm[i].exl3_padded_rows = gNs[i]; gm[i].exl3_padded_cols = gK;
+            gm[i].exl3_ka = 6u; gm[i].exl3_half = false;
+            const std::size_t bytes = static_cast<std::size_t>(gNs[i] / 16u) * (gK / 16u) * (8u * 12u) * sizeof(std::uint16_t);
+            HIP_OK(hipMalloc(&gm[i].exl3_trellis, bytes));
+            HIP_OK(hipMalloc(&gm[i].exl3_suh, gK * sizeof(std::uint16_t)));
+            HIP_OK(hipMalloc(&gm[i].exl3_svh, gNs[i] * sizeof(std::uint16_t)));
+            HIP_OK(hipMalloc(&go[i], kMaxR * gNs[i] * sizeof(bf16_t)));
+            HIP_OK(hipMemsetAsync(gm[i].exl3_trellis, 0x33, bytes, stream));
+            HIP_OK(hipMemsetAsync(gm[i].exl3_suh, 0x3C, gK * sizeof(std::uint16_t), stream));
+            HIP_OK(hipMemsetAsync(gm[i].exl3_svh, 0x3C, gNs[i] * sizeof(std::uint16_t), stream));
+        }
+        const std::array<Exl3FusedGroupItem, 4u> gitems{{
+            {&gm[0], go[0]}, {&gm[1], go[1]}, {&gm[2], go[2]}, {&gm[3], go[3]}
+        }};
+        const std::size_t ac_cap = static_cast<std::size_t>(ws.max_batch_rows) * ws.exl3_max_k;
+        const std::size_t as_cap = static_cast<std::size_t>(ws.max_batch_rows) * (ws.exl3_max_k >> 7u);
+        for (std::uint32_t rows : {5u, 8u, 12u, 16u, 24u, 32u}) {
+            const double us_base = measure_us(stream, 3, 15, [&]() {
+                for (int i = 0; i < 4; ++i) {
+                    const hipError_t e = launch_linear_matrix(gm[i], d_in, go[i], false, rows, ws, stream, true);
+                    if (e != hipSuccess) return e;
+                }
+                return hipSuccess;
+            });
+            const double us_fused = measure_us(stream, 3, 15, [&]() {
+                return launch_exl3_fused_decode_group(
+                    gitems.data(), 4u, d_in, rows, false, 0.0f, stream,
+                    ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                    ws.exl3_act_codes, ws.exl3_act_scales, ac_cap, as_cap);
+            });
+            std::printf("[BENCH] GDP-QKVG 95B-TP2 rows=%2u: base=%.1f us (32L=%.3f ms) -> fused=%.1f us (32L=%.3f ms) (%.2fx)\n",
+                        rows, us_base, us_base * 32.0 / 1000.0, us_fused, us_fused * 32.0 / 1000.0, us_base / us_fused);
+        }
+        for (int i = 0; i < 4; ++i) {
+            (void)hipFree(gm[i].exl3_trellis); (void)hipFree(gm[i].exl3_suh);
+            (void)hipFree(gm[i].exl3_svh); (void)hipFree(go[i]);
+        }
+
+        (void)hipFree(w1.trellis); (void)hipFree(w1.suh); (void)hipFree(w1.svh);
+        (void)hipFree(w2.trellis); (void)hipFree(w2.suh); (void)hipFree(w2.svh);
+        (void)hipFree(ws.moe_group_expert); (void)hipFree(ws.moe_group_rows);
+        (void)hipFree(ws.moe_group_count); (void)hipFree(ws.moe_expert_group_begin);
+        (void)hipFree(ws.moe_w1_row_index); (void)hipFree(ws.moe_token_slot_row);
+        (void)hipFree(ws.exl3_moe_act_codes); (void)hipFree(ws.exl3_moe_act_scales);
+        (void)hipFree(ws.moe_w1_out); (void)hipFree(ws.moe_w2_out);
+        (void)hipFree(ws.exl3_act_codes); (void)hipFree(ws.exl3_act_scales);
+        (void)hipFree(ws.exl3_yprime); (void)hipFree(ws.exl3_decode_ctl);
+        (void)hipFree(d_in); (void)hipFree(d_out); (void)hipFree(d_ids); (void)hipFree(d_tw);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool run_bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -2910,6 +3577,7 @@ int main(int argc, char** argv) {
     if (test_gpu_gumbel_coupled_sampling(ctx, stream) != 0) return 1;
     if (test_and_bench_rotg4_mqa(ctx, stream, run_bench) != 0) return 1;
     if (test_mtp_round_kernels(ctx, stream, run_bench) != 0) return 1;
+    if (test_exl3_moe_wmma_p2p(ctx, stream, run_bench) != 0) return 1;
 
     HIP_OK(hipStreamDestroy(stream));
     return ctx.finish("test_mistral5_splitk_topk_gpu");

@@ -184,7 +184,11 @@ hipError_t launch_exl3_fused_decode_group(
     float* splitk_yprime = nullptr,
     std::uint32_t* splitk_ctl = nullptr,
     std::size_t splitk_yprime_floats = 0u,
-    std::uint32_t splitk_ctl_words = 0u);
+    std::uint32_t splitk_ctl_words = 0u,
+    std::int8_t* act_codes = nullptr,
+    float* act_scales = nullptr,
+    std::size_t act_codes_cap = 0u,
+    std::size_t act_scales_cap = 0u);
 
 hipError_t launch_bf16_dual_small_linear(
     const bf16_t* w0,
