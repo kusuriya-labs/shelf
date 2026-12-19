@@ -81,7 +81,7 @@ ROCR_VISIBLE_DEVICES=GPU-0 build/shelf-compute hy4 generate \
     --input-ids-file prompt.ids --max-new-tokens 32
 ```
 
-ホストに置く個数は層ごとに同じである。`--moe-host-experts` を省略すると、共有層のロード後に実行用の VRAM を既定で 4096 MiB 確保できるよう個数を決める。長いコンテキストや同時要求数に応じて `SHELF_MOE_CPU_RESERVE_MIB` を増やせる。512 エキスパートの手動配置は Qwen3.8-Flash-Next では 2〜510、Hy4-flash では 1〜511 の範囲で指定する。例えば `--moe-host-experts 320` は 192 個を VRAM に残す。Hy4-flash の単一 GPU 構成（`--tensor-parallel 1`）では `--moe-cpu` または `--moe-host-experts` 指定時に `--placement` を省略できる。ロード時の `CPU_MOE hot=… cold=…` で各層の配置を確認できる。Hy4-flash 固有の詳細は [Hy4-flash の実行](hy4_flash.md)、スレッド数と計測設定は [環境変数](env_vars.md) を参照。
+ホストに置く個数は層ごとに同じである。`--moe-host-experts` を省略すると、共有層のロード後に実行用の VRAM を既定で 4096 MiB 確保できるよう個数を決める。長いコンテキストや同時要求数に応じて `SHELF_MOE_CPU_RESERVE_MIB` を増やせる。512 エキスパートの手動配置は Qwen3.8-Flash-Next では 2〜510、Hy4-flash では 1〜511 の範囲で指定する。例えば `--moe-host-experts 320` は 192 個を VRAM に残す。Hy4-flash の単一 GPU 構成（`--tensor-parallel 1`）では `--moe-cpu` または `--moe-host-experts` 指定時に `--placement` を省略できる。ロード時の `CPU_MOE hot=… cold=…` で各層の配置を確認できる。Qwen3.8-Flash-Next の内蔵 MTP も同じ規則でホスト退避され、MTP 用の slot map / route frequency 行が追加される。Hy4-flash 固有の詳細は [Hy4-flash の実行](hy4_flash.md)、スレッド数と計測設定は [環境変数](env_vars.md) を参照。
 
 ## EXL3-INT8 prefill
 

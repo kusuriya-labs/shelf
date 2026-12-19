@@ -67,6 +67,7 @@ struct Qwen4MoeRankWeights : Qwen4RankWeights {
     shelf::gpu::Tensor expert_route_freq;
     std::uint32_t vram_experts = 0;
     std::uint32_t host_experts = 0;
+    bool mtp_only = false;
 
     [[nodiscard]] std::uint64_t resident_bytes() const noexcept;
     [[nodiscard]] std::uint64_t host_expert_bytes() const noexcept {

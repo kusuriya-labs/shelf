@@ -1,6 +1,7 @@
 #include "support/qwen4_config_fixture.h"
 #include "support/temp_dir.h"
 #include <shelf/core/memory/types.h>
+#include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/selectors/paged_attention_selector.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/gdn_state_pool.h>
@@ -14,6 +15,7 @@
 #include <shelf/models/model_policy.h>
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/moe/expert_residency.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
@@ -634,6 +636,96 @@ void test_qwen4_35b_full_lowering_and_mtp() {
         check(rt::validate_primitive_graph(mtp_lowered.value().graph).ok(),
               "MTP primitive graph validates");
     }
+
+    auto offloaded = weights;
+    offloaded.host_experts = 2u;
+    offloaded.vram_experts = config.ffn.num_experts - 2u;
+    std::vector<std::uint8_t> host_codes(64u, 0u);
+    std::vector<std::uint16_t> host_meta(64u, 0u);
+    const auto make_host_plane = [&](auto& vram, auto& host, std::uint32_t rows,
+                                     std::uint32_t cols) {
+        vram.experts = offloaded.vram_experts;
+        host = make_experts(rows, cols, 2u);
+        host.host_resident = true;
+        host.host_codes = host_codes.data();
+        host.host_exl3_suh = host_meta.data();
+        host.host_exl3_svh = host_meta.data();
+        host.host_exl3_marker = host_meta.data();
+    };
+    make_host_plane(offloaded.mtp_ffn.gate_experts, offloaded.mtp_ffn.gate_experts_host,
+                    offloaded.mtp_ffn.gate_experts.rows, offloaded.mtp_ffn.gate_experts.cols);
+    make_host_plane(offloaded.mtp_ffn.up_experts, offloaded.mtp_ffn.up_experts_host,
+                    offloaded.mtp_ffn.up_experts.rows, offloaded.mtp_ffn.up_experts.cols);
+    make_host_plane(offloaded.mtp_ffn.down_experts, offloaded.mtp_ffn.down_experts_host,
+                    offloaded.mtp_ffn.down_experts.rows, offloaded.mtp_ffn.down_experts.cols);
+
+    const auto check_offloaded = [&](bool mtp_only, std::size_t rows) {
+        auto w = offloaded;
+        w.mtp_only = mtp_only;
+        const std::size_t experts = config.ffn.num_experts;
+        std::vector<std::int32_t> slots(rows * experts, 0);
+        std::vector<std::int32_t> freq(rows * experts, 0);
+        for (std::size_t row = 0; row < rows; ++row) {
+            for (std::size_t expert = 0; expert < experts; ++expert) {
+                slots[row * experts + expert] = expert < w.vram_experts
+                    ? static_cast<std::int32_t>(expert)
+                    : -1 - static_cast<std::int32_t>(expert - w.vram_experts);
+            }
+        }
+        auto slot_view = shelf::gpu::GpuArena::make_view(
+            slots.data(), slots.size() * sizeof(slots[0]), -1);
+        auto freq_view = shelf::gpu::GpuArena::make_view(
+            freq.data(), freq.size() * sizeof(freq[0]), -1);
+        auto slot_tensor = shelf::gpu::Tensor::create<std::int32_t>(
+            slot_view, {rows, experts}, {experts, 1u});
+        auto freq_tensor = shelf::gpu::Tensor::create<std::int32_t>(
+            freq_view, {rows, experts}, {experts, 1u});
+        check(slot_tensor.ok() && freq_tensor.ok(), "CPU host tensor fixtures");
+        if (!slot_tensor.ok() || !freq_tensor.ok()) return;
+        w.expert_slot_map = slot_tensor.release();
+        w.expert_route_freq = freq_tensor.release();
+        auto lowered_offloaded = shelf::qwen4::lower_qwen4_mtp_to_primitives(
+            config, w, opts);
+        check(lowered_offloaded.ok(), "MTP host expert lowering");
+        if (!lowered_offloaded.ok()) return;
+        const auto& parameters = lowered_offloaded.value().parameters;
+        const std::size_t map_row = mtp_only ? 0u : config.num_hidden_layers;
+        const void* expected_slots =
+            w.expert_slot_map.data<std::int32_t>() + map_row * experts;
+        const void* expected_freq =
+            w.expert_route_freq.data<std::int32_t>() + map_row * experts;
+        std::size_t host_projections = 0u;
+        bool router_binding = false;
+        for (const auto& node : lowered_offloaded.value().graph.nodes) {
+            const auto kind = rt::primitive_kind_of(node.node);
+            if (kind == rt::PrimitiveKind::MOE_GROUPED_LINEAR) {
+                const auto& linear = std::get<rt::MoeGroupedLinearNode>(node.node);
+                if (linear.host_weight_index != UINT32_MAX) ++host_projections;
+            }
+            if (kind == rt::PrimitiveKind::MOE_ROUTER) {
+                const auto& route = std::get<rt::MoeRouterNode>(node.node);
+                if (route.slot_map_parameter_index < parameters.size() &&
+                    route.route_freq_parameter_index < parameters.size()) {
+                    router_binding =
+                        parameters[route.slot_map_parameter_index].device_ptr == expected_slots &&
+                        parameters[route.route_freq_parameter_index].device_ptr == expected_freq &&
+                        parameters[route.slot_map_parameter_index].elements == experts &&
+                        parameters[route.route_freq_parameter_index].elements == experts;
+                }
+            }
+        }
+        check(host_projections == 3u, "MTP gate/up/down host planes are bound");
+        check(router_binding, "MTP slot map and route frequency use the dedicated row");
+        check(rt::validate_primitive_graph(lowered_offloaded.value().graph).ok(),
+              "MTP host expert graph validates");
+        const auto residency = shelf::qwen4::expert_residency(w);
+        check(residency.layers.size() == rows, "MTP residency rows match the slot map");
+        check(!residency.layers.empty() &&
+                  residency.layers.back().planes[0].vram == &w.mtp_ffn.gate_experts,
+              "MTP residency includes the draft expert planes");
+    };
+    check_offloaded(false, config.num_hidden_layers + 1u);
+    check_offloaded(true, 1u);
 
     // Check R9700 32 GB VRAM memory plan: 4.0 bpw full 256E weights + rotg4 KV up to 1M + states
     constexpr std::uint64_t kR9700Vram = 32ull * 1024ull * 1024ull * 1024ull;

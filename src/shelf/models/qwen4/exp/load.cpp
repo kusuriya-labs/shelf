@@ -348,6 +348,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     out.layers.resize(config.num_hidden_layers);
     out.ffn.resize(config.num_hidden_layers);
     out.mtp_split = options.mtp_split;
+    out.mtp_only = options.mtp_only;
 
     const bool shard_shared =
         qwen4_shared_expert_shardable(config.ffn.shared_expert_intermediate_size,
@@ -381,12 +382,21 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     Status st = load_qwen4_rank_body(reader, config, rank_options, weight_options, arena,
                                      stream, out, emit_ffn);
     if (!st.ok()) return st;
+    if (options.mtp_only && !out.mtp.present) return out;
 
-    if (hybrid && !options.mtp_only) {
+    const std::uint32_t local_experts =
+        static_cast<std::uint32_t>(config.ffn.num_experts);
+    if (options.moe_host_experts >= local_experts && options.moe_host_experts != 0u) {
+        return Status::invalid_argument(
+            "Qwen4Exp moe_host_experts must leave at least one VRAM expert", __FILE__,
+            __LINE__);
+    }
+
+    if (hybrid) {
         std::uint64_t slot_bytes = 0;
-        for (std::size_t l = 0; l < config.num_hidden_layers; ++l) {
+        const auto account_slots = [&](const std::string& prefix) -> Status {
             for (auto proj : {"gate_proj", "up_proj", "down_proj"}) {
-                auto sample = reader.resolve(layer_prefix(l) + "mlp.experts.0." + proj + ".weight");
+                auto sample = reader.resolve(prefix + "mlp.experts.0." + proj + ".weight");
                 if (!sample.ok()) return sample.status();
                 const auto& v = sample.value();
                 if (v.encoding != qqm::QuantizedEncoding::Exl3 || v.exl3_half ||
@@ -394,8 +404,19 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
                     return Status::unsupported("CPU MoE requires 3 or 4 bit EXL3 routed experts", __FILE__, __LINE__);
                 slot_bytes += v.codes.size + v.suh.size + v.svh.size + 4;
             }
+            return Status::make_ok();
+        };
+        if (!options.mtp_only) {
+            for (std::size_t l = 0; l < config.num_hidden_layers; ++l) {
+                st = account_slots(layer_prefix(l));
+                if (!st.ok()) return st;
+            }
         }
-        const unsigned total = config.ffn.num_experts;
+        if (out.mtp.present) {
+            st = account_slots("mtp.layers.0.");
+            if (!st.ok()) return st;
+        }
+        const unsigned total = local_experts;
         if (host_experts == 0) {
             const char* reserve_env = std::getenv("SHELF_MOE_CPU_RESERVE_MIB");
             char* end = nullptr;
@@ -414,41 +435,53 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
             return Status::invalid_argument("CPU MoE requires two slots per active tier", __FILE__, __LINE__);
         std::fprintf(stderr, "CPU_MOE hot=%u cold=%u slot_bytes=%llu\n",
                      total - host_experts, host_experts, static_cast<unsigned long long>(slot_bytes));
-        for (std::size_t l = 0; l < config.num_hidden_layers; ++l) {
-            st = load_routed_moe(reader, layer_prefix(l), config, 1, 0, host_experts,
-                                 out.expert_host, arena, stream, out.ffn[l]);
-            if (!st.ok()) return st;
+        const auto load_hybrid = [&](const std::string& prefix, std::uint32_t tp_size,
+                                     std::uint32_t tp_rank, Qwen4ExpMoeWeights& ffn) -> Status {
+            Status loaded = load_routed_moe(reader, prefix, config, tp_size, tp_rank,
+                                            host_experts, out.expert_host, arena, stream, ffn);
+            if (!loaded.ok()) return loaded;
             const auto e = hipStreamSynchronize(stream);
-            if (e != hipSuccess) return Status::hip_error("CPU MoE expert load", hipGetErrorString(e), __FILE__, __LINE__);
+            if (e != hipSuccess)
+                return Status::hip_error("CPU MoE expert load", hipGetErrorString(e),
+                                         __FILE__, __LINE__);
+            return Status::make_ok();
+        };
+        if (!options.mtp_only) {
+            for (std::size_t l = 0; l < config.num_hidden_layers; ++l) {
+                st = load_hybrid(layer_prefix(l), 1u, 0u, out.ffn[l]);
+                if (!st.ok()) return st;
+            }
+        }
+        if (out.mtp.present) {
+            const bool unsplit_mtp = !options.mtp_split;
+            st = load_hybrid("mtp.layers.0.", unsplit_mtp ? 1u : options.tp_size,
+                             unsplit_mtp ? 0u : options.tp_rank, out.mtp_ffn);
+            if (!st.ok()) return st;
         }
     }
-    if (options.mtp_only) {
-        return out;
-    }
 
-    const std::uint32_t local_experts =
-        static_cast<std::uint32_t>(config.ffn.num_experts);
-    if (options.moe_host_experts >= local_experts && options.moe_host_experts != 0u) {
-        return Status::invalid_argument(
-            "Qwen4Exp moe_host_experts must leave at least one VRAM expert", __FILE__,
-            __LINE__);
-    }
     out.host_experts = host_experts;
     out.vram_experts = local_experts - out.host_experts;
+    const std::size_t map_layers =
+        (options.mtp_only ? 0u : config.num_hidden_layers) + (out.mtp.present ? 1u : 0u);
     if (out.host_experts != 0u) {
-        std::vector<std::int32_t> map(
-            static_cast<std::size_t>(config.num_hidden_layers) * local_experts);
-        for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
+        std::vector<std::int32_t> map(map_layers * local_experts);
+        const auto fill_row = [&](std::size_t row) {
             for (std::uint32_t expert = 0; expert < local_experts; ++expert) {
-                map[layer * local_experts + expert] =
+                map[row * local_experts + expert] =
                     expert < out.vram_experts
                         ? static_cast<std::int32_t>(expert)
                         : -1 - static_cast<std::int32_t>(expert - out.vram_experts);
             }
+        };
+        if (!options.mtp_only) {
+            for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
+                fill_row(layer);
+            }
         }
+        if (out.mtp.present) fill_row(map_layers - 1u);
         out.expert_slot_map = qwen4_alloc_i32(
-            map.size(),
-            {config.num_hidden_layers, static_cast<std::size_t>(local_experts)},
+            map.size(), {map_layers, static_cast<std::size_t>(local_experts)},
             {static_cast<std::size_t>(local_experts), 1u}, arena);
         if (out.expert_slot_map.ndim() == 0) {
             return Status::insufficient_memory(
@@ -460,8 +493,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
             "Qwen4Exp expert slot map upload");
         if (!upload.ok()) return upload;
         out.expert_route_freq = qwen4_alloc_i32(
-            map.size(),
-            {config.num_hidden_layers, static_cast<std::size_t>(local_experts)},
+            map.size(), {map_layers, static_cast<std::size_t>(local_experts)},
             {static_cast<std::size_t>(local_experts), 1u}, arena);
         if (out.expert_route_freq.ndim() == 0) {
             return Status::insufficient_memory(
@@ -475,6 +507,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
                                      hipGetErrorString(zero_error), __FILE__, __LINE__);
         }
     }
+    if (options.mtp_only) return out;
 
     Status valid = validate_qwen4exp_rank(out, config, options.tp_size, options.tp_rank,
                                           lm_head_tp_size, lm_head_tp_rank);

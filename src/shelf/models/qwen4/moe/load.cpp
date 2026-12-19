@@ -229,6 +229,7 @@ Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena
     out.layers.resize(config.num_hidden_layers);
     out.ffn.resize(config.num_hidden_layers);
     out.mtp_split = options.mtp_split;
+    out.mtp_only = options.mtp_only;
 
     const bool shard_shared =
         qwen4_shared_expert_shardable(config.ffn.shared_expert_intermediate_size,

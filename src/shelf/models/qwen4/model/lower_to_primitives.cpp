@@ -942,6 +942,15 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
         lowered.parameters.push_back(s);
         return static_cast<std::uint32_t>(lowered.parameters.size() - 1);
     };
+    auto reg_raw_param = [&](const void* ptr, std::uint32_t elements,
+                             RT::ValueDType dtype) -> std::uint32_t {
+        RT::StaticParameterSlot s{};
+        s.device_ptr = ptr;
+        s.elements = elements;
+        s.dtype = dtype;
+        lowered.parameters.push_back(s);
+        return static_cast<std::uint32_t>(lowered.parameters.size() - 1);
+    };
 
     const MatrixWeight& effective_lm_head =
         lm_head_override != nullptr ? *lm_head_override : weights.lm_head;
@@ -968,6 +977,35 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     const std::uint32_t gate_experts = add_weight(ffn.gate_experts);
     const std::uint32_t up_experts = add_weight(ffn.up_experts);
     const std::uint32_t down_experts = add_weight(ffn.down_experts);
+    const std::uint32_t gate_experts_host =
+        weights.host_experts != 0u ? add_weight(ffn.gate_experts_host) : UINT32_MAX;
+    const std::uint32_t up_experts_host =
+        weights.host_experts != 0u ? add_weight(ffn.up_experts_host) : UINT32_MAX;
+    const std::uint32_t down_experts_host =
+        weights.host_experts != 0u ? add_weight(ffn.down_experts_host) : UINT32_MAX;
+
+    std::uint32_t expert_slot_map = UINT32_MAX;
+    std::uint32_t route_freq = UINT32_MAX;
+    if (weights.host_experts != 0u) {
+        const std::size_t map_row = weights.mtp_only
+            ? 0u
+            : static_cast<std::size_t>(config.num_hidden_layers);
+        if (weights.expert_slot_map.ndim() != 2u ||
+            weights.expert_route_freq.ndim() != 2u ||
+            weights.expert_slot_map.dim(0) <= map_row ||
+            weights.expert_route_freq.dim(0) <= map_row ||
+            weights.expert_slot_map.dim(1) != global_experts ||
+            weights.expert_route_freq.dim(1) != global_experts) {
+            return Status::invalid_argument(
+                "Qwen4Exp MTP expert residency map is missing", __FILE__, __LINE__);
+        }
+        expert_slot_map = reg_raw_param(
+            weights.expert_slot_map.data<std::int32_t>() + map_row * global_experts,
+            global_experts, RT::ValueDType::I32);
+        route_freq = reg_raw_param(
+            weights.expert_route_freq.data<std::int32_t>() + map_row * global_experts,
+            global_experts, RT::ValueDType::I32);
+    }
 
     const std::uint32_t attn_hyper_down =
         add_weight(lw.attn_hyper_connection.input_mix_down);
@@ -1119,8 +1157,8 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     layer.moe_weights = weights.mtp_ffn;
     layer.moe_indices = {router, shared_gate, shared_gate_proj, shared_up_proj,
                          shared_down_proj, gate_experts, up_experts, down_experts,
-                         UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
-                         {}, {}, {}, {}};
+                         gate_experts_host, up_experts_host, down_experts_host,
+                         expert_slot_map, route_freq, {}, {}, {}, {}};
 
     // The drafter attention reads a sliding window of the draft KV: the mask marks the
     // attention sink and the recent window, and the drafter rewrites it every step. The

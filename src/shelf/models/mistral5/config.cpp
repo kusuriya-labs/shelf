@@ -71,7 +71,7 @@ Result<std::vector<DsaSharingMode>> parse_dsa_sharing(
 
 Result<DsaConfig> parse_dsa(const Json& dsa_json, std::uint32_t n_layers) {
     DsaConfig dsa{};
-    dsa.enabled = true;
+    dsa.enabled = dsa_json.value("enabled", true);
     dsa.topk = read_u32(dsa_json, "topk", 2048u);
     dsa.n_heads = read_u32(dsa_json, "n_heads", 4u);
     dsa.head_dim = read_u32(dsa_json, "head_dim", 128u);
@@ -643,7 +643,7 @@ Result<Mistral5Config> parse_config_json(const std::string& json_text) try {
 
     if (j.contains("mtp") && j.at("mtp").is_object()) {
         const auto& mtp = j.at("mtp");
-        cfg.mtp.enabled = true;
+        cfg.mtp.enabled = mtp.value("enabled", true);
         cfg.mtp.n_layers = read_u32(mtp, "n_layers", 1u);
         cfg.mtp.depth = read_u32(mtp, "depth", 3u);
         if (cfg.mtp.n_layers > 4096u) {

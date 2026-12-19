@@ -1208,6 +1208,23 @@ int main(int argc, char** argv) {
         bad = params;
         bad.erase("moe");
         ctx.check(!parse_config_json(bad.dump()).ok(), "reject missing experts");
+        auto disabled = params;
+        disabled["dsa"]["enabled"] = false;
+        disabled["mtp"]["enabled"] = false;
+        auto disabled_cfg = parse_config_json(disabled.dump());
+        ctx.check(disabled_cfg.ok() && !disabled_cfg.value().dsa.enabled &&
+                      !disabled_cfg.value().mtp.enabled,
+                  "explicit dsa and MTP enabled=false disables both features");
+        auto default_cfg = parse_config_json(params.dump());
+        ctx.check(default_cfg.ok() && default_cfg.value().dsa.enabled &&
+                      default_cfg.value().mtp.enabled,
+                  "omitted dsa and MTP enabled keys retain the enabled default");
+        auto nested_disabled = params;
+        nested_disabled["mtp"]["dsa"]["enabled"] = false;
+        auto nested_cfg = parse_config_json(nested_disabled.dump());
+        ctx.check(nested_cfg.ok() && !nested_cfg.value().mtp.dsa.enabled &&
+                      nested_cfg.value().mtp.enabled,
+                  "MTP DSA enabled=false is independent of the MTP block");
         auto cfg_res = parse_config_json(build_real_72l_params_json());
         ctx.check(cfg_res.ok(), "parse real 72-layer Mistral 5 params.json");
         if (cfg_res.ok()) {
