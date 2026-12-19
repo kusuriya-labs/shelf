@@ -326,6 +326,14 @@ int main() {
         run_case(64, 64, 256, 256, 64, 0xB1600002u, arena, stream, "rep rows=64 N=64 K=256");
     }
 
+    {
+        for (uint32_t rows : {512u, 513u, 520u, 529u, 545u, 575u, 576u, 577u, 1023u}) {
+            char label[128];
+            std::snprintf(label, sizeof(label), "wide bf16 wmma tail rows=%u N=512 K=16", rows);
+            run_case(rows, 512, 16, 16, 512, 0xA7260000u + rows, arena, stream, label);
+        }
+    }
+
     // Qwen3.8-Flash-Next at tp_size 2: GDN in_proj_z (rank-local value width).
     {
         run_case(1, 3072, 2560, 2560, 3072, 0x4E6A0001u, arena, stream,
@@ -359,7 +367,11 @@ int main() {
         }
     }
 
-    shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
+    const hipError_t stream_cleanup = hipStreamDestroy(stream);
+    const auto arena_cleanup = arena.shutdown();
+    check(stream_cleanup == hipSuccess && arena_cleanup.ok() && arena.used() == 0u &&
+              arena.committed() == 0u,
+          "bf16 wmma cleanup leak 0 B");
     std::printf("\nResults: %d passed, %d failed\n", passed, failed);
     return failed > 0 ? 1 : 0;
 }

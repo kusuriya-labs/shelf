@@ -75,7 +75,7 @@ __device__ __forceinline__ short8_t wide_load_a(
     return assemble_short8(a0, a1);
 }
 
-template <uint32_t kRowTiles, uint32_t kOutTiles>
+template <uint32_t kRowTiles, uint32_t kOutTiles, uint32_t kAccRowTiles = kRowTiles>
 __device__ __forceinline__ void gemm_bf16_wmma_ktiles(
     const shelf::bf16_t* const* wrow,
     const shelf::bf16_t* const* xrow,
@@ -85,6 +85,7 @@ __device__ __forceinline__ void gemm_bf16_wmma_ktiles(
     uint32_t k_tiles,
     uint32_t k,
     uint32_t k_half) {
+    static_assert(kAccRowTiles >= kRowTiles, "bf16 wmma accumulator row stride must cover active tiles");
     for (uint32_t kb = 0; kb < k_tiles; ++kb) {
         const uint32_t ks = kb * 16u;
         short8_t a[kOutTiles];
@@ -101,9 +102,9 @@ __device__ __forceinline__ void gemm_bf16_wmma_ktiles(
             const short8_t b = assemble_short8(b0, b1);
             #pragma unroll
             for (uint32_t ot = 0; ot < kOutTiles; ++ot)
-                acc[ot * kRowTiles + rt] =
+                acc[ot * kAccRowTiles + rt] =
                     __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
-                        a[ot], b, acc[ot * kRowTiles + rt]);
+                        a[ot], b, acc[ot * kAccRowTiles + rt]);
         }
     }
 }
@@ -162,18 +163,18 @@ __device__ __forceinline__ void bf16_wmma_body(
         const uint32_t active = (rows - row_start + kTileRow - 1u) / kTileRow;
         switch (active) {
         case 1u:
-            gemm_bf16_wmma_ktiles<1u, kOutTiles>(wrow, xrow, row_valid, out_valid, &acc[0][0],
-                                                 k_tiles, k, k_half);
+            gemm_bf16_wmma_ktiles<1u, kOutTiles, kRowTiles>(wrow, xrow, row_valid, out_valid,
+                                                            &acc[0][0], k_tiles, k, k_half);
             break;
         case 2u:
             if constexpr (kRowTiles >= 2u)
-                gemm_bf16_wmma_ktiles<2u, kOutTiles>(wrow, xrow, row_valid, out_valid, &acc[0][0],
-                                                     k_tiles, k, k_half);
+                gemm_bf16_wmma_ktiles<2u, kOutTiles, kRowTiles>(wrow, xrow, row_valid, out_valid,
+                                                                &acc[0][0], k_tiles, k, k_half);
             break;
         case 3u:
             if constexpr (kRowTiles >= 3u)
-                gemm_bf16_wmma_ktiles<3u, kOutTiles>(wrow, xrow, row_valid, out_valid, &acc[0][0],
-                                                     k_tiles, k, k_half);
+                gemm_bf16_wmma_ktiles<3u, kOutTiles, kRowTiles>(wrow, xrow, row_valid, out_valid,
+                                                                &acc[0][0], k_tiles, k, k_half);
             break;
         default:
             gemm_bf16_wmma_ktiles<kRowTiles, kOutTiles>(wrow, xrow, row_valid, out_valid,
