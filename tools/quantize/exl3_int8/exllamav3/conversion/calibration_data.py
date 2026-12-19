@@ -131,9 +131,9 @@ def _split_tiny_articles(text: str) -> list[str]:
     return [a.strip() for a in text.split("<|endoftext|>") if a.strip()]
 
 
-def _shuffle_line_articles(text: str) -> list[str]:
+def _shuffle_line_articles(text: str, seed=None) -> list[str]:
     articles = [line for line in text.splitlines() if line.strip()]
-    random.Random(_seed_from_env()).shuffle(articles)
+    random.Random(_seed_from_env() if seed is None else seed).shuffle(articles)
     return articles
 
 
@@ -524,17 +524,23 @@ def load_self_calib_corpus(
     )
 
 
-def _get_bundled_calibration_bundle(rows: int, columns: int, tokenizer, *, pack_mode: str = "concat") -> CalibrationBundle:
+def _get_bundled_calibration_bundle(rows: int, columns: int, tokenizer, *, pack_mode: str = "concat", seed=None) -> CalibrationBundle:
     if pack_mode not in PACK_MODES:
         raise ValueError(f"不正な pack_mode です: {pack_mode}")
     if min(columns, rows) <= 0:
         raise ValueError("校正行数と列数には正の値を指定してください")
 
     data_dir = os.path.join(os.path.dirname(__file__), "standard_cal_data")
+    def shuffled_articles(text):
+        return _shuffle_line_articles(text, seed)
+
+    def shuffled(text, count, width, tok):
+        return split_art(shuffled_articles(text), count, width, tok)
+
     files = [
-        ("c4.utf8", 25, shuffle_lines, _shuffle_line_articles),
+        ("c4.utf8", 25, shuffled, shuffled_articles),
         ("code.utf8", 25, split_raw, _split_raw_articles),
-        ("multilingual.utf8", 15, shuffle_lines, _shuffle_line_articles),
+        ("multilingual.utf8", 15, shuffled, shuffled_articles),
         ("technical.utf8", 15, split_raw, _split_raw_articles),
         ("wiki.utf8", 50, split_wiki, _split_wiki_articles),
         ("tiny.utf8", 5, split_tiny, _split_tiny_articles),
@@ -658,7 +664,7 @@ def get_calibration_bundle(args: dict, tokenizer) -> CalibrationBundle:
                     external_mask=bool(kl_mask_path),
                 )
         else:
-            base_bundle = _get_bundled_calibration_bundle(n_base, columns, tokenizer, pack_mode=pack_mode)
+            base_bundle = _get_bundled_calibration_bundle(n_base, columns, tokenizer, pack_mode=pack_mode, seed=args.get("seed"))
             if assistant_only and not kl_mask_path:
                 base_bundle.kl_masks = [torch.zeros_like(m) for m in base_bundle.attention_masks]
 
@@ -674,7 +680,7 @@ def get_calibration_bundle(args: dict, tokenizer) -> CalibrationBundle:
             external_mask=bool(kl_mask_path),
         )
 
-    bundle = mix_calibration_bundles(base_bundle, self_bundle, seed=_seed_from_env()) if n_self > 0 else base_bundle
+    bundle = mix_calibration_bundles(base_bundle, self_bundle, seed=args["seed"] if "seed" in args else _seed_from_env()) if n_self > 0 else base_bundle
 
     if kl_mask_path:
         loaded_masks = load_kl_mask_file(kl_mask_path, rows, columns)
@@ -690,7 +696,7 @@ def get_calibration_bundle(args: dict, tokenizer) -> CalibrationBundle:
 
 def get_default_calibration(args, tokenizer):
     pack_mode = args.get("pack_mode", "concat")
-    bundle = _get_bundled_calibration_bundle(args["cal_rows"], args["cal_cols"], tokenizer, pack_mode=pack_mode)
+    bundle = _get_bundled_calibration_bundle(args["cal_rows"], args["cal_cols"], tokenizer, pack_mode=pack_mode, seed=args.get("seed"))
     return bundle.rows
 
 

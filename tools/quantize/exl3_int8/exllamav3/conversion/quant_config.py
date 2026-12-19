@@ -1,26 +1,7 @@
 from ..model import Config, Model
 import os, json
-import tempfile
-
-
-def _atomic_write_json(path, payload):
-    path = os.fspath(path)
-    directory = os.path.dirname(path)
-    fd, temporary = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(payload, indent=4))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, path)
-        directory_fd = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+from pathlib import Path
+from .low_disk import atomic_write
 
 
 def update_config(
@@ -84,4 +65,7 @@ def create_quantization_config_json(
     quantization_config["tensor_storage"] = storage_dict
 
     # Write
-    _atomic_write_json(os.path.join(model_dir, "quantization_config.json"), quantization_config)
+    atomic_write(
+        Path(model_dir) / "quantization_config.json",
+        lambda path: Path(path).write_text(json.dumps(quantization_config, indent=4), encoding="utf-8"),
+    )

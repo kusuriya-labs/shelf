@@ -11,7 +11,7 @@ from ....util import cuda_sync_active
 from ....util.tensor import save_tensor_image
 from functools import lru_cache
 import threading
-from .cholesky_fp64 import block_ldl_fp64, damped_cholesky_fp64
+from .cholesky_fp64 import block_ldl_fp64, damped_cholesky_fp64, solver_guard, synchronize_after_error
 from .scale_refit import refit_svh_from_regularized
 from .twosided import ldlq_twosided, prepare_twosided_output_factor
 
@@ -205,6 +205,11 @@ def get_pinned(num_tiles: int):
     return pinned_tiles[:num_tiles, :], pinned_q_tiles[:num_tiles, :], pinned_q_idx[:num_tiles, :]
 
 
+def _drain_failed_devices(devices, error):
+    for device in devices:
+        synchronize_after_error(device, error)
+
+
 def quantize_tiles_multigpu(tiles, quant_args: dict):
     """
     Quantize tiles across multiple GPUs using pinned host memory for asynchronous fan-out/fan-in.
@@ -221,8 +226,8 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
     if len(devices) == 1:
         try:
             return quantize_tiles(tiles, quant_args)
-        except BaseException:
-            torch.cuda.synchronize(devices[0])
+        except BaseException as error:
+            _drain_failed_devices(devices, error)
             raise
     if getattr(torch.version, "hip", None) is not None:
         return quantize_tiles_multigpu_sync(tiles, quant_args)
@@ -368,41 +373,29 @@ def quantize_tiles_multigpu_sync(tiles, quant_args: dict):
     if len(devices) == 1:
         try:
             return quantize_tiles(tiles, quant_args)
-        except BaseException:
-            torch.cuda.synchronize(devices[0])
+        except BaseException as error:
+            _drain_failed_devices(devices, error)
             raise
     if tiles.shape[0] == 0:
         return tiles[:0].to(devices[0]), tiles[:0].to(devices[0], dtype=torch.short)
 
-    tiles = tiles.contiguous()
-    ratios = quant_args.get("device_ratios")
-    drained = False
     try:
-        if ratios and len(ratios) == len(devices) and sum(ratios) > 0:
-            s = sum(ratios)
-            split_sizes = [round((tiles.shape[0] * r / s) / 16) * 16 for r in ratios]
-            split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
-            for i in range(len(split_sizes) - 2, -1, -1):
-                if split_sizes[i + 1] < 0:
-                    split_sizes[i] += split_sizes[i + 1]
-                    split_sizes[i + 1] = 0
-        else:
-            split_sizes = [tiles.shape[0] // len(devices)] * len(devices)
-            split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
-
-        split_sizes = [max(0, int(size)) for size in split_sizes]
-        difference = tiles.shape[0] - sum(split_sizes)
-        if difference > 0:
-            split_sizes[-1] += difference
-        elif difference < 0:
-            remaining = -difference
-            for i in range(len(split_sizes) - 1, -1, -1):
-                reduction = min(split_sizes[i], remaining)
-                split_sizes[i] -= reduction
-                remaining -= reduction
-                if remaining == 0:
-                    break
-
+        tiles = tiles.contiguous()
+        ratios = quant_args.get("device_ratios")
+        if ratios is None:
+            ratios = [1] * len(devices)
+        if len(ratios) != len(devices) or any(not math.isfinite(r) or r < 0 for r in ratios):
+            raise ValueError("デバイスごとに非負の有限な重みが必要です")
+        total = sum(ratios)
+        if total <= 0 or not math.isfinite(total):
+            raise ValueError("デバイスの重みの合計が不正です")
+        boundaries = [0]
+        cumulative = 0
+        for ratio in ratios[:-1]:
+            cumulative += ratio
+            boundaries.append(round(tiles.shape[0] * (cumulative / total)))
+        boundaries.append(tiles.shape[0])
+        split_sizes = [end - start for start, end in zip(boundaries, boundaries[1:])]
         split_tiles = torch.split(tiles, split_sizes)
         tiles_per_device = [
             (chunk.to(device) if chunk.shape[0] > 0 else None)
@@ -430,12 +423,10 @@ def quantize_tiles_multigpu_sync(tiles, quant_args: dict):
             raise RuntimeError("マルチ GPU 量子化で空の出力スライスしか生成されませんでした")
         quantized_tiles = torch.cat(q_tiles_per_device, dim = 0)
         quantized_idx = torch.cat(q_idx_per_device, dim = 0)
-        drained = True
         return quantized_tiles, quantized_idx
-    finally:
-        if not drained:
-            for device in devices:
-                torch.cuda.synchronize(device)
+    except BaseException as error:
+        _drain_failed_devices(devices, error)
+        raise
 
 
 def preapply_had_l(x: torch.Tensor, had_dim):
@@ -526,7 +517,11 @@ def damped_cholesky(H, quant_args, debug_info):
         raise torch.linalg.LinAlgError("Hessian 行列に非有限値が含まれています")
     for attempt in range(11):
         try:
-            return torch.linalg.cholesky(H)
+            with solver_guard(H):
+                factor = torch.linalg.cholesky(H)
+            if not torch.isfinite(factor).all().item():
+                raise torch.linalg.LinAlgError("Cholesky 因子に非有限値が含まれています")
+            return factor
         except torch.linalg.LinAlgError:
             if attempt == 0:
                 mean = H.diagonal().mean() / (1 + sigma)
@@ -603,7 +598,10 @@ def block_ldl(H: torch.Tensor, b: int, quant_args: dict, verbose: bool, debug_in
     # D = DL @ DL.transpose(1, 2)
 
     # Invert each diagonal block
-    DL = torch.linalg.inv(DL)
+    with solver_guard(DL):
+        DL = torch.linalg.inv(DL)
+    if not torch.isfinite(DL).all().item():
+        raise torch.linalg.LinAlgError("対角ブロックの逆行列に非有限値が含まれています")
 
     # Multiply each block's column with its inverse
     L = L.view(n, m, b)
@@ -1680,6 +1678,8 @@ def quantize_exl3(
         # Compile packed tensor
         suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
         svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
+        if not (torch.isfinite(suh).all().item() and torch.isfinite(svh).all().item()):
+            raise RuntimeError(f"Non-finite suh/svh before pack for {quant_args.get('key')}")
         if not row_meta:
             trellis = pack_trellis(encoded_q.to(device), quant_args)
 
@@ -1749,8 +1749,6 @@ class _WeightStager:
 
     def __init__(self, device: torch.device):
         self.device = device
-        # On ROCm multi-GPU, side-stream pinned event reuse can corrupt async uploads (e.g. NaN in suh/svh);
-        # use clean synchronous staging on the active stream of self.device instead.
         use_side_stream = (device.type == "cuda" and getattr(torch.version, "hip", None) is None)
         self.copy_stream = torch.cuda.Stream(device = device) if use_side_stream else None
         self.slot = 0
@@ -1786,7 +1784,7 @@ class _WeightStager:
             # The block belongs to the copy stream's pool; mark its use on the consuming stream
             # so its eventual free isn't recycled under a later async upload
             dev_w.record_stream(torch.cuda.current_stream(self.device))
-        return dev_w.float() if dev_w.dtype != torch.float else dev_w
+        return dev_w.clone() if dev_w is w and w.dtype == torch.float else dev_w.float()
 
 
 def quantize_exl3_batch(

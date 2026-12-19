@@ -370,6 +370,40 @@ def _validate_joint_head(root, tensors, prefixes, int8_prefixes, hidden_size, vo
         check_finite(name, tensors[name])
 
 
+def _validate_mistral5_vision(config, tensors):
+    params = config.get('mistral5_params')
+    if not isinstance(params, dict) and config.get('model_type') != 'mistral5':
+        return
+    vision = (params or {}).get('vision_encoder')
+    names = {key for key in tensors if key.startswith((
+        'vision_encoder.', 'patch_merger.', 'pre_mm_projector_norm.', 'vision_language_adapter.',
+    ))}
+    if vision:
+        layers = vision.get('num_hidden_layers') if isinstance(vision, dict) else None
+        if type(layers) is not int or layers <= 0 or layers > len(names):
+            raise ValueError('Mistral 5 Vision の層数と重みが一致しません')
+        required = {
+            'vision_encoder.patch_conv.weight', 'vision_encoder.ln_pre.weight',
+            'patch_merger.merging_layer.weight', 'vision_language_adapter.w_in.weight',
+            'vision_language_adapter.w_out.weight',
+        }
+        if vision.get('add_pre_mm_projector_layer_norm', True):
+            required.add('pre_mm_projector_norm.weight')
+        required.update(
+            f'vision_encoder.transformer.layers.{i}.{suffix}.weight'
+            for i in range(layers) for suffix in (
+                'attention_norm', 'ffn_norm', 'attention.wq', 'attention.wk', 'attention.wv',
+                'attention.wo', 'feed_forward.w1', 'feed_forward.w2', 'feed_forward.w3',
+            )
+        )
+        if required - names:
+            raise ValueError(f'Mistral 5 Vision の重みが不足しています: {min(required - names)}')
+    for name in names:
+        if tensors[name][0] != 'BF16':
+            raise ValueError(f'Mistral 5 Vision には BF16 が必要です: {name}')
+        check_finite(name, tensors[name])
+
+
 def validate(root, *, require_exl3=True):
     root = Path(root).resolve(strict=True)
     config = read_json(safe_path(root, 'config.json'))
@@ -407,11 +441,15 @@ def validate(root, *, require_exl3=True):
         weight_map = {name: 'model.safetensors' for name in single}
         if not weight_map:
             raise ValueError('tensor がありません')
+    if any(not isinstance(shard, str) or not shard for shard in weight_map.values()):
+        raise ValueError('weight_map のシャード名が不正です')
     indexed_shards = set(weight_map.values())
     auxiliary_shards = {'joint_head.safetensors', 'decision_rows.safetensors'}
     for path in root.rglob('*.safetensors'):
         relative = path.relative_to(root).as_posix()
         if relative not in indexed_shards and relative not in auxiliary_shards:
+            if re.fullmatch(r'model(?:-[0-9]+-of-[0-9]+)?(?:[.]int8_w32(?:_[0-9]+)?)+[.]safetensors', relative):
+                raise ValueError(f'索引に含まれない INT8 シャードです: {relative}')
             print(f'警告: index に含まれない孤立シャードです: {relative}', file=sys.stderr)
         if any(name.endswith(('.s0', '.mcg')) for name in shard_tensors(safe_path(root, relative))):
             raise ValueError(f'.s0 / .mcg は使用できません: {path}')
@@ -426,6 +464,7 @@ def validate(root, *, require_exl3=True):
             tensors[name] = spec
     if set(tensors) != set(weight_map):
         raise ValueError('index と tensor 名が一致しません')
+    _validate_mistral5_vision(config, tensors)
     if any(name.endswith('.s0') for name in tensors):
         raise ValueError('.s0 は使用できません')
     suffixes = ('.trellis', '.suh', '.svh', '.mul1')

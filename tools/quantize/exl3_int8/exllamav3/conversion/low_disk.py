@@ -1,11 +1,15 @@
+from contextlib import contextmanager
+import ctypes
 import json
 import math
 import os
+import re
 import shutil
+import tempfile
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
+from safetensors import SafetensorError, safe_open
 
 
 class LoraAdapter:
@@ -222,6 +226,8 @@ def validate_conversion_dirs(in_dir, work_dir, out_dir=None, reuse_dir=None):
     work_path = Path(work_dir).resolve()
     out_path = Path(out_dir).resolve() if out_dir else None
     reuse_path = Path(reuse_dir).resolve() if reuse_dir else None
+    if out_path is not None and work_path.is_relative_to(out_path):
+        raise ValueError("出力先の中に作業ディレクトリは配置できません")
     if model_path is not None and _paths_overlap(model_path, work_path):
         raise ValueError(f'入力モデルディレクトリ ({model_path}) と work_dir ({work_path}) を重複・包含させることはできません')
     if out_path is not None and model_path is not None and _paths_overlap(model_path, out_path):
@@ -285,49 +291,132 @@ def plan_shards(manager, collection, modules, extra_keys):
     manager.last_use = last
 
 
-def _checkpoint_complete(path: Path) -> bool:
-    return path.is_dir() and all(
-        (path / name).is_file()
-        for name in ('job.json', 'state.safetensors', 'original_input_ids.safetensors')
-    )
+def sync_directory(directory):
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, writer):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    try:
+        writer(temporary)
+        with open(temporary, "rb") as f:
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+        sync_directory(path.parent)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+_MODEL_SHARD = re.compile(r"model(?:-[0-9]+-of-[0-9]+)?(?:[.]int8_w32(?:_[0-9]+)?)*[.]safetensors")
+
+
+@contextmanager
+def staged_output(output):
+    output = Path(output)
+    if output.is_symlink() or (output.exists() and not output.is_dir()):
+        raise ValueError(f"出力先には通常のディレクトリが必要です: {output}")
+    output = output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        for old in output.iterdir():
+            if old.is_symlink() or (old.is_dir() and old.name != "tokenizer-compat"):
+                raise ValueError(f"出力先に別のディレクトリまたはシンボリックリンクがあります: {old}")
+    with tempfile.TemporaryDirectory(prefix=f".{output.name}.", dir=output.parent) as temp:
+        stage = Path(temp)
+        yield stage
+        index = stage / "model.safetensors.index.json"
+        if index.is_file():
+            expected = set(json.loads(index.read_text())["weight_map"].values())
+        else:
+            expected = {"model.safetensors"}
+        for shard in stage.glob("model*.safetensors"):
+            if _MODEL_SHARD.fullmatch(shard.name) and shard.name not in expected:
+                raise ValueError(f"出力の索引に含まれないシャードがあります: {shard.name}")
+        if output.exists():
+            for old in output.iterdir():
+                target = stage / old.name
+                if old.is_symlink():
+                    raise ValueError(f"既存の出力にシンボリックリンクがあります: {old}")
+                if old.is_dir():
+                    if old.name != "tokenizer-compat":
+                        raise ValueError(f"出力先に別のディレクトリがあります: {old}")
+                    shutil.copytree(old, target, symlinks=True, dirs_exist_ok=True,
+                                    copy_function=lambda src, dst: dst if os.path.exists(dst) else os.link(src, dst))
+                elif not old.is_file():
+                    raise ValueError(f"出力先に通常ファイル以外の項目があります: {old}")
+                elif not target.exists() and not _MODEL_SHARD.fullmatch(old.name) and old.name not in (
+                    "model.safetensors.index.json", "quantize_report.json", "SHA256SUMS",
+                    "joint_head.safetensors", "joint_head_config.json", "decision_rows.safetensors",
+                ):
+                    os.link(old, target)
+            stage.chmod(output.stat().st_mode & 0o777)
+        sync_directory(stage)
+        if output.exists():
+            rename = ctypes.CDLL(None, use_errno=True).renameat2
+            rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+            if rename(-100, os.fsencode(stage), -100, os.fsencode(output), 2):
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code), str(output))
+        else:
+            stage.rename(output)
+        sync_directory(output.parent)
+
+
+def checkpoint_complete(path):
+    try:
+        if (path / "job.json").is_symlink():
+            return False
+        job = json.loads((path / "job.json").read_text(encoding="utf-8"))
+        idx = job["next_module_idx"]
+        if type(idx) is not int or idx < 0:
+            return False
+        if idx == 0:
+            return True
+        names = ["state", "original_input_ids"]
+        if job.get("has_token_masks"):
+            names.append("token_masks")
+        rows = None
+        for name in names:
+            tensor_path = path / f"{name}.safetensors"
+            if tensor_path.is_symlink():
+                return False
+            with safe_open(tensor_path, framework="pt", device="cpu") as f:
+                keys = set(f.keys())
+                if keys != {"tensor"} and (not keys or keys != {f"tensor.{i}" for i in range(len(keys))}):
+                    return False
+                if rows is not None and rows != len(keys):
+                    return False
+                rows = len(keys)
+        return True
+    except (OSError, ValueError, TypeError, KeyError, SafetensorError):
+        return False
 
 
 def recover_checkpoint(work_dir, model_dir=None, out_dir=None):
+    validate_conversion_dirs(model_dir, work_dir, out_dir)
     work = Path(work_dir).resolve()
-    current, old, new = (work / name for name in ('ckpt', 'ckpt_old', 'ckpt_new'))
-    current_complete = _checkpoint_complete(current)
-    old_complete = _checkpoint_complete(old)
-    new_complete = _checkpoint_complete(new)
-    if current.exists() and not current_complete:
-        if old_complete or new_complete:
+    current, old, new = (work / name for name in ("ckpt", "ckpt_old", "ckpt_new"))
+    recovered = False
+    if not checkpoint_complete(current):
+        source = next((p for p in (old, new) if checkpoint_complete(p)), None)
+        if source is None:
+            return False
+        if current.exists():
             safe_rmtree(current, model_dir=model_dir, work_dir=work)
-            if old_complete:
-                old.rename(current)
-                if new.exists():
-                    safe_rmtree(new, model_dir=model_dir, work_dir=work)
-            else:
-                new.rename(current)
-                if old.exists():
-                    safe_rmtree(old, model_dir=model_dir, work_dir=work)
-            return True
-    if not current.exists():
-        if old_complete:
-            old.rename(current)
-            if new.exists():
-                safe_rmtree(new, model_dir=model_dir, work_dir=work)
-            return True
-        if new_complete:
-            new.rename(current)
-            if old.exists():
-                safe_rmtree(old, model_dir=model_dir, work_dir=work)
-            return True
-        if old.exists():
-            raise RuntimeError(f'ckpt_old が不完全なため自動復旧できません: {old}')
-    if current_complete:
-        for stale in (old, new):
-            if stale.exists():
-                safe_rmtree(stale, model_dir=model_dir, work_dir=work)
-    return False
+        source.rename(current)
+        sync_directory(work)
+        recovered = True
+    for stale in (old, new):
+        if stale.exists():
+            safe_rmtree(stale, model_dir=model_dir, work_dir=work)
+    return recovered
 
 
 def save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_tensor, *, token_masks=None):
@@ -346,17 +435,19 @@ def save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_
     def cast(t):
         return t.to(dtype) if t.is_floating_point() and dtype != torch.float32 else t
     checkpoint_state = [cast(t) for t in state] if isinstance(state, list) else cast(state)
-    save_dict('ckpt_new/job.json', job_state, args)
     save_tensor(checkpoint_state, 'ckpt_new/state.safetensors', args)
     save_tensor(original_input_ids, 'ckpt_new/original_input_ids.safetensors', args)
     if token_masks is not None:
         save_tensor(token_masks, 'ckpt_new/token_masks.safetensors', args)
+    save_dict('ckpt_new/job.json', dict(job_state, has_token_masks=token_masks is not None), args)
+    sync_directory(new)
     if old.exists():
         safe_rmtree(old, model_dir=args.get('in_dir'), work_dir=work)
     try:
         if current.exists():
             current.rename(old)
         new.rename(current)
+        sync_directory(work)
     except BaseException:
         if not current.exists() and old.exists():
             old.rename(current)

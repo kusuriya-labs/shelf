@@ -1,7 +1,7 @@
 import os
 import shutil
 import json
-import tempfile
+from .low_disk import atomic_write as _atomic_write
 from pathlib import Path
 import torch
 from ..loader.safetensors import SafetensorsCollection
@@ -20,44 +20,16 @@ def dsize(d):
     return size
 
 
-def _atomic_write(path, writer):
-    path = Path(path)
-    path.parent.mkdir(parents = True, exist_ok = True)
-    fd, temporary = tempfile.mkstemp(prefix = f".{path.name}.", suffix = ".tmp", dir = str(path.parent))
-    os.close(fd)
-    temporary_path = Path(temporary)
-    try:
-        writer(str(temporary_path))
-        with temporary_path.open("rb") as f:
-            os.fsync(f.fileno())
-        os.replace(temporary_path, path)
-        directory_fd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        if temporary_path.exists():
-            temporary_path.unlink()
-
-
-def _cleanup_stale_shards(out_dir, expected_shards, num_files):
-    root = Path(out_dir)
-    for path in root.glob("model*.safetensors"):
-        if path.name in expected_shards:
-            continue
-        if path.is_symlink():
-            raise ValueError(f"旧シャードにシンボリックリンクは使用できません: {path}")
-        path.unlink()
-    if num_files == 1:
-        index = root / "model.safetensors.index.json"
-        if index.is_symlink():
-            raise ValueError(f"旧索引にシンボリックリンクは使用できません: {index}")
-        index.unlink(missing_ok = True)
-
-
 def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model = None):
 
+    from .low_disk import staged_output
+    if args.get("_defer_cleanup"):
+        return _compile_model(args, model, config, tokenizer, mtp_model, vision_model)
+    with staged_output(args["out_dir"]) as stage:
+        _compile_model(dict(args, out_dir=str(stage)), model, config, tokenizer, mtp_model, vision_model)
+
+
+def _compile_model(args, model, config, tokenizer, mtp_model, vision_model):
     in_dir = args["in_dir"]
     out_dir = args["out_dir"]
     if args.get("model_stc"):
@@ -153,7 +125,10 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
     # Write model tensors
     map_dict = {}
     remaining = {}
-    keep_for_resume = args.get("reuse_exl3") and not args.get("no_checkpoint")
+    keep_for_resume = (
+        not args.get("model_stc") and not args.get("no_checkpoint")
+        and (Path(args["work_dir"]) / "ckpt/job.json").is_file()
+    )
     if args.get("low_disk") and not args.get("model_stc") and not keep_for_resume:
         for key, filename in qtensors_stc.tensor_file_map.items():
             remaining.setdefault(filename, set()).add(key)
@@ -222,7 +197,7 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
             continue
         if f.endswith(".safetensors"):
             continue
-        if f == "config.json":
+        if f in ("config.json", "quantize_report.json", "quantization_config.json"):
             continue
         if f in ("model.safetensors.index.json", "consolidated.safetensors.index.json", "SHA256SUMS"):
             continue
@@ -345,12 +320,6 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
         os.path.join(out_dir, "config.json"),
         lambda temporary: Path(temporary).write_text(json.dumps(config_dict, indent = 4)),
     )
-    if num_files == 1:
-        index = Path(out_dir) / "model.safetensors.index.json"
-        if index.is_symlink():
-            raise ValueError(f"旧索引にシンボリックリンクは使用できません: {index}")
-        index.unlink(missing_ok = True)
-
     # Add extra metadata to quant_config
     print(f" -- Creating quantization_config.json")
     create_quantization_config_json(
@@ -358,6 +327,5 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
         [side for side in (mtp_model, vision_model) if side],
         load_method = getattr(config.stc, "load_method", None),
     )
-    _cleanup_stale_shards(out_dir, set(map_dict.values()), num_files)
 
     print(f" -- Finished compiling model to {out_dir}")

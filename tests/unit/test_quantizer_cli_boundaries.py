@@ -170,10 +170,13 @@ class QuantizerCliBoundaries(unittest.TestCase):
             cmd = recorded[0]
             self.assertIn("-hb", cmd)
             self.assertEqual(cmd[cmd.index("-hb") + 1], "16")
-            restore_mock.assert_called_once_with(model_dir, out_dir, merged_adapter=False,
+            stage = Path(recorded[-1][-1])
+            self.assertEqual(stage.parent, out_dir.parent)
+            self.assertNotEqual(stage, out_dir)
+            restore_mock.assert_called_once_with(model_dir, stage, merged_adapter=False,
                                                  restore_head=True, restore_mixer=True)
             hc_mock.assert_called_once_with(
-                out_dir, in_place=True, hc_quant_min_layer=20, include_mixer=False
+                stage, in_place=True, hc_quant_min_layer=20, include_mixer=False
             )
             for fname in ("joint_head.safetensors", "joint_head_config.json", "joint_schema_model.py"):
                 self.assertTrue((out_dir / fname).is_file())
@@ -211,7 +214,7 @@ class QuantizerCliBoundaries(unittest.TestCase):
                 cli.main()
             cmd = recorded[0]
             self.assertNotIn("-hb", cmd)
-            hc_mock.assert_called_once_with(out_dir, in_place=True, hc_quant_min_layer=20)
+            hc_mock.assert_called_once_with(Path(recorded[-1][-1]), in_place=True, hc_quant_min_layer=20)
             report = cli.json.loads((out_dir / "quantize_report.json").read_text())
             self.assertIsNone(report["head_bits"])
             self.assertTrue(report["hc_include_mixer"])

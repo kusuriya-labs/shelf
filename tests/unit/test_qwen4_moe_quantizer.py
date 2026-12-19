@@ -487,7 +487,7 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             stopped.set()
 
         with mock.patch.object(torch.cuda, "device", return_value=nullcontext()), \
-             self.assertRaisesRegex(ValueError, "worker failure"):
+             mock.patch.object(torch.cuda, "synchronize"), self.assertRaisesRegex(ValueError, "worker failure"):
             run_device_workers(None, 2, [0, 1], work, [0])
         self.assertTrue(stopped.is_set())
 
@@ -536,9 +536,11 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
                 d.mkdir()
             (work_dir / "ckpt").mkdir()
             (work_dir / "ckpt" / "job.json").write_text(json.dumps({"next_module_idx": 1, "q_strategy": None}))
+            for name in ("state", "original_input_ids"):
+                save_file({"tensor.0": torch.ones(1)}, work_dir / "ckpt" / f"{name}.safetensors")
             saved = {
                 "in_dir": str(model_dir), "out_dir": str(out_dir), "work_dir": str(work_dir),
-                "bits": 4.0, "devices": "0,1", "device_ratios": "2,1",
+                "bits": 4.0, "devices": "0,1", "device_ratios": "2,1", "seed": 0,
                 "checkpoint_interval": 120, "codebook": "mul1",
             }
             (work_dir / "args.json").write_text(json.dumps(saved))
@@ -553,7 +555,10 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             parsed_same = convert.parser.parse_args(["-w", str(work_dir), "--resume", "--devices", "0,1"])
             in_args_same, _, ok_same, err_same = convert.prepare(parsed_same)
             self.assertTrue(ok_same, err_same)
-            self.assertEqual(in_args_same["device_ratios"], "2,1")
+            self.assertEqual(in_args_same["device_ratios"], "")
+            self.assertEqual(json.loads((work_dir / "args.json").read_text())["device_ratios"], "")
+            restored = convert.parser.parse_args(["-w", str(work_dir), "--resume", "--device-ratios", "2,1"])
+            self.assertEqual(convert.prepare(restored)[0]["device_ratios"], "2,1")
 
     def test_cholesky_damping_retry(self):
         from exllamav3.modules.quant.exl3_lib.quantize import damped_cholesky

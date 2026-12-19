@@ -21,7 +21,7 @@ Linux 環境で、R9700（gfx1201 / ROCm + ROCm 対応 PyTorch）または NVIDI
 
 対応モデル系統には Qwen3.5 / Qwen3.8 系、Qwen4-35B-A3B（`Qwen4MoeForConditionalGeneration`）、Hy-MT3（`HunYuanDenseV1ForCausalLM`、post-RoPE QK norm および `ntk_alpha` / `dynamic` RoPE 対応）、Inkling-2-Mini、Mistral 5（`Mistral5ForCausalLM` / `params.json` + オンザフライ MXFP4 復元）等が含まれる。
 
-ROCm 環境では使用する GPU を `rocm-smi --showproductname --showuniqueid` と `rocminfo` で確認し、他の GPU を除外する。以下の UUID は使用する R9700 の値に置き換える。ROCr と `rocm-smi` の番号は同じとは限らない。
+ROCm 環境では、使用する GPU の UUID を `rocminfo` で確認する。以下の UUID は使用する R9700 の値に置き換える。
 
 ```bash
 export ROCR_VISIBLE_DEVICES=GPU-<R9700のUUID>
@@ -48,13 +48,17 @@ python tools/quantize/shelf_quantize.py validate /path/to/output
 
 ### 中断した変換を再開する
 
-`--work` に保存済みの `args.json` があれば、`--resume` で再開できる。`--model`、`--output`、`--bpw` などを省略しても保存値を継承し、`--seed` も `args.json` に保存されて再現される。入力モデル、bit 幅、量子化レシピ、head／embedding 形式、Cholesky 精度、シードなど本質設定の明示的な変更は拒否される。`--devices` など実行環境の安全な変更は許可され、変更後の設定が保存される。
+新規の変換では専用の作業ディレクトリを指定する。中断後は、同じ `--work` に保存された `args.json` とチェックポイントから、最後に保存したモジュールの続きに戻れる。最初のチェックポイントでは校正からやり直す。
 
 ```bash
 python tools/quantize/shelf_quantize.py convert --resume --work /path/to/work
 ```
 
-チェックポイント、テンソル、索引、設定、`quantize_report.json` は同一ディレクトリの一時ファイルから原子的に置き換える。交換中に中断した場合も `ckpt_old` から復旧でき、出力時の索引外の旧シャードは削除される。
+`--model`、`--output`、`--bpw`、`--seed` などは省略できる。入力モデル、ビット幅、出力層や埋め込みの形式、校正条件、Cholesky 分解の精度、シードを変更する場合は新しい作業ディレクトリを使う。GPU 構成は `--devices` で変更できる。変更時に `--device-ratios` を省略すると以前の比率は解除される。作業中に入力ファイルの内容を変更しないこと。
+
+`--no-checkpoint` で始めた変換、ラッパーの設定を保存していない旧形式のジョブ、`--low-disk` で既に正常終了した変換は、このコマンドでは再開できない。
+
+出力先には専用のディレクトリを指定し、作業ディレクトリをその中に置かない。出力先の親ディレクトリに新しいモデルを組み立て、検証とレポート作成が成功してから出力先と切り替える。既存の出力がある場合は新旧両方を保持できる空き容量と、Linux の `renameat2(RENAME_EXCHANGE)` に対応するファイルシステムが必要になる。出力先の直下にシンボリックリンクや `tokenizer-compat` 以外のディレクトリがある場合は別の出力先を使う。旧モデルのシャードや連番付きの INT8 シャードは引き継がない。
 
 ### 複数 GPU で変換する
 
@@ -153,7 +157,7 @@ python tools/quantize/shelf_quantize.py convert \
 
 `convert` サブコマンドは次の省ディスク / クラウド向けオプションをサポートする。
 
-- `--low-disk`: 使用済み作業 `qtensors` / checkpoint を段階的に解放し、出力時に GDN テンソルを正規化する。`--reuse-exl3` で再開用チェックポイントを有効にした場合は、コンパイル成功まで作業テンソルとチェックポイントを保持する。
+- `--low-disk` は出力時に GDN テンソルを正規化し、出力の切り替え後に作業テンソルとチェックポイントを削除する。`--no-checkpoint` を併用すると、シャードの書き出しに合わせて使用済みの作業テンソルを順次削除する。
 - `--hf-repo <repo_id>` / `--hf-revision <rev>`: Hugging Face Hub から shard をオンデマンド取得し、最終使用モジュール通過後にローカルキャッシュから自動解放する（`--ngram` との同時指定は不可。ローカル展開後に `ngram_quantize.py` を使用する）。
 - `--adapter <path_or_repo>` / `--adapter-revision <rev>`: PEFT LoRA アダプター（`lora_A`/`lora_B`/`modules_to_save`）を量子化前にベース重みへオンザフライ合成する。
 - `--checkpoint-dtype fp32|bf16|fp16`: 中間再開 checkpoint の保存 dtype（`--low-disk` 時は既定 `bf16`、通常時は `fp32`）。

@@ -328,9 +328,9 @@ class Qwen4HcInt8W32Test(unittest.TestCase):
                 def fake_run(*cmd, env=None):
                     if len(cmd) >= 2 and str(cmd[1]).endswith('convert.py'):
                         import shutil
-                        if out_dir.exists():
-                            shutil.rmtree(out_dir)
-                        shutil.copytree(src, out_dir)
+                        stage = Path(env['SHELF_QUANTIZE_STAGE'])
+                        self.assertEqual(stage.parent, out_dir.parent)
+                        shutil.copytree(src, stage, dirs_exist_ok=True)
 
                 with mock.patch('torch.cuda.device_count', return_value=1), \
                      mock.patch.object(cli_mod, 'resolve_backend', return_value='rocm'), \

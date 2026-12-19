@@ -371,7 +371,10 @@ class LowDiskTest(unittest.TestCase):
                      '--checkpoint-dtype', 'bf16', '--no-checkpoint', '--shard-size', '2048',
                  ]):
                 q_mod.main()
-            mock_qe.assert_called_once_with(out, in_place=True)
+            stage = Path(calls[-1][-1])
+            self.assertEqual(stage.parent, out.parent)
+            self.assertNotEqual(stage, out)
+            mock_qe.assert_called_once_with(stage, in_place=True)
             convert_cmd = calls[0]
             for flag in ('--low-disk', '--no-checkpoint', '--hf-repo', 'org/repo', '--hf-revision', 'rev1',
                          '--adapter', 'org/lora', '--adapter-revision', 'rev2', '--checkpoint-dtype', 'bf16', '--shard_size', '2048'):

@@ -209,7 +209,9 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
                 return bad, torch.tensor(0, dtype=torch.int32)
             return real_cholesky_ex(mat, check_errors=check_errors)
 
-        with mock.patch.object(torch.linalg, "cholesky_ex", side_effect=fake_cholesky_ex),              mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True),              mock.patch.object(torch.version, "hip", None):
+        with mock.patch.object(torch.linalg, "cholesky_ex", side_effect=fake_cholesky_ex), \
+             mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True), \
+             mock.patch.object(torch.version, "hip", None):
             L64, _, stats = self.cholesky_fp64.damped_cholesky_fp64(H, sigma_reg=0.025, max_retries=0)
         self.assertTrue(torch.isfinite(L64).all().item())
         self.assertGreaterEqual(len(calls), 2)
@@ -230,20 +232,44 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
         tiles = torch.zeros((32, 256), dtype=torch.float32)
         qa = {"devices": ["cuda:0", "cuda:1"]}
         sentinel = (torch.zeros_like(tiles), torch.zeros((32, 256), dtype=torch.int16))
-        with mock.patch.object(torch.version, "hip", "7.2.0"),              mock.patch.object(self.qlib, "quantize_tiles_multigpu_sync", return_value=sentinel) as sync_fn:
+        with mock.patch.object(torch.version, "hip", "7.2.0"), \
+             mock.patch.object(self.qlib, "quantize_tiles_multigpu_sync", return_value=sentinel) as sync_fn:
             out = self.qlib.quantize_tiles_multigpu(tiles, qa)
         sync_fn.assert_called_once_with(tiles, qa)
         self.assertIs(out, sentinel)
 
     def test_weight_stager_disables_side_stream_on_rocm(self):
         with mock.patch.object(torch.version, "hip", "7.2.0"):
-            stager = self.qlib._WeightStager(torch.device("cpu"))
+            stager = self.qlib._WeightStager(torch.device("cuda:1"))
         self.assertIsNone(stager.copy_stream)
 
-    def test_shelf_quantize_cli_forwards_resume_flag(self):
-        src = (ROOT / "tools/quantize/shelf_quantize.py").read_text(encoding="utf-8")
-        self.assertIn("c.add_argument('--resume', action='store_true')", src)
-        self.assertIn("if getattr(args, 'resume', False):", src)
+    def test_solver_exception_still_synchronizes_with_lock_held(self):
+        module = self.cholesky_fp64
+        tensor = types.SimpleNamespace(is_cuda=True, device="cuda:1")
+        events = []
+
+        def sync(device):
+            self.assertTrue(module._ROCSOLVER_LOCK.locked())
+            events.append(device)
+            raise RuntimeError("sync error")
+
+        with mock.patch.object(torch.version, "hip", "test"), \
+             mock.patch.object(torch.cuda, "device", return_value=nullcontext()) as select, \
+             mock.patch.object(torch.cuda, "synchronize", side_effect=sync):
+            with self.assertRaisesRegex(RuntimeError, "solver error") as exc:
+                with module.solver_guard(tensor):
+                    raise RuntimeError("solver error")
+        select.assert_called_once_with("cuda:1")
+        self.assertEqual(events, ["cuda:1"])
+        self.assertIn("sync error", str(exc.exception.__notes__))
+        self.assertFalse(module._ROCSOLVER_LOCK.locked())
+
+    def test_sync_failure_does_not_skip_other_devices(self):
+        failure = ValueError("quantization")
+        with mock.patch.object(torch.cuda, "synchronize", side_effect=[RuntimeError("sync"), None]) as sync:
+            self.qlib._drain_failed_devices([0, 1], failure)
+        self.assertEqual(sync.call_args_list, [mock.call(0), mock.call(1)])
+        self.assertIn("sync", str(failure.__notes__))
 
     def test_rocm_block_solve_syncs_inside_lock_and_rejects_non_finite(self):
         H = torch.eye(32, dtype=torch.float32) * 2.0
@@ -259,6 +285,7 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
 
         with mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True), \
              mock.patch.object(torch.version, "hip", "test"), \
+             mock.patch.object(torch.cuda, "device", return_value=nullcontext()), \
              mock.patch.object(torch.cuda, "synchronize", side_effect=fake_sync), \
              mock.patch.object(torch.linalg, "solve_triangular", side_effect=fake_solve):
             self.cholesky_fp64.block_ldl_fp64(H, b=16)
@@ -270,6 +297,7 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
 
         with mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True), \
              mock.patch.object(torch.version, "hip", "test"), \
+             mock.patch.object(torch.cuda, "device", return_value=nullcontext()), \
              mock.patch.object(torch.cuda, "synchronize") as sync, \
              mock.patch.object(torch.linalg, "solve_triangular", side_effect=non_finite_solve):
             with self.assertRaisesRegex(torch.linalg.LinAlgError, "非有限値"):
@@ -292,6 +320,7 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
         with mock.patch.object(self.cholesky_fp64, "damped_cholesky_fp64", return_value=(L, H, {})), \
              mock.patch.object(torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True), \
              mock.patch.object(torch.version, "hip", "test"), \
+             mock.patch.object(torch.cuda, "device", return_value=nullcontext()), \
              mock.patch.object(torch.cuda, "synchronize", side_effect=fake_sync), \
              mock.patch.object(torch, "cholesky_inverse", side_effect=fake_inverse):
             inverse, _, _ = self.cholesky_fp64.hinv_onepass_fp64(H)
@@ -321,8 +350,8 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
             q_tiles, q_idx = self.qlib.quantize_tiles_multigpu_sync(
                 tiles, {"devices": ["cpu", "cpu", "cpu"], "device_ratios": [1, 0, 1]}
             )
-        self.assertEqual(q_tiles.shape, tiles.shape)
-        self.assertEqual(q_idx.shape, tiles.shape)
+        self.assertTrue(torch.equal(q_tiles, tiles))
+        self.assertTrue(torch.equal(q_idx, tiles.short()))
         self.assertEqual(quantize.call_count, 2)
 
     def test_sync_multigpu_exception_drains_every_device(self):
@@ -363,28 +392,169 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
 
             old = work / "ckpt_old"
             old.mkdir()
-            for name in ("job.json", "state.safetensors", "original_input_ids.safetensors"):
-                (old / name).write_text("{}")
+            convert_model.save_dict("ckpt_old/job.json", {"next_module_idx": 1}, args)
+            for name in ("state", "original_input_ids"):
+                convert_model.save_tensor(torch.ones(2), f"ckpt_old/{name}.safetensors", args)
+            convert_model.save_dict("ckpt/job.json", {"next_module_idx": 2}, args)
+            (work / "ckpt/original_input_ids.safetensors").write_bytes(b"truncated")
             (work / "ckpt_new").mkdir()
             (work / "ckpt_new" / "partial").write_text("partial")
             self.assertTrue(low_disk.recover_checkpoint(work))
-            self.assertTrue((work / "ckpt/job.json").is_file())
+            self.assertEqual(convert_model.load_dict("ckpt/job.json", args)["next_module_idx"], 1)
             self.assertFalse(old.exists())
             self.assertFalse((work / "ckpt_new").exists())
 
+    def test_failed_checkpoint_promotion_restores_previous_generation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            args = {"work_dir": temp, "low_disk": True, "checkpoint_dtype": "bf16"}
+            convert = self.convert_model
+            mask = [torch.tensor([[1.0, 0.0]])]
+            ids = [torch.tensor([[7, 9]])]
+            state = [torch.ones(1, 2, 4)]
+            def save(index):
+                self.low_disk.save_checkpoint(
+                    args, {"next_module_idx": index}, state, ids,
+                    convert.save_dict, convert.save_tensor, token_masks=mask,
+                )
+            save(1)
+            rename = Path.rename
+
+            def fail_new(path, target):
+                if path.name == "ckpt_new":
+                    raise OSError("promotion failed")
+                return rename(path, target)
+
+            with mock.patch.object(Path, "rename", fail_new), self.assertRaisesRegex(OSError, "promotion"):
+                save(2)
+            self.assertEqual(convert.load_dict("ckpt/job.json", args)["next_module_idx"], 1)
+            self.assertTrue(self.low_disk.checkpoint_complete(work / "ckpt"))
+            (work / "ckpt/token_masks.safetensors").unlink()
+            self.assertFalse(self.low_disk.checkpoint_complete(work / "ckpt"))
+            self.assertTrue(self.low_disk.recover_checkpoint(work))
+            self.assertEqual(convert.load_dict("ckpt/job.json", args)["next_module_idx"], 2)
+
+    def test_checkpoint_settings_and_seed_survive_multiple_restarts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            work = root / "work"
+            convert = self.convert_model
+
+            def prepare(*flags):
+                args = convert.parser.parse_args(["-w", str(work), *flags])
+                effective, job, ok, error = convert.prepare(args)
+                self.assertTrue(ok, error)
+                return effective, job
+
+            args, job = prepare("-i", str(root / "model"), "-o", str(root / "out"),
+                                "-b", "4", "--seed", "9007199254740993", "--low-disk",
+                                "--projection-bpw", '{"gate": 4}', "--devices", "0,1")
+            self.assertTrue(args["svh_refit"])
+            self.assertEqual(args["cholesky_precision"], "fp64")
+            job.update(next_module_idx=2, bad_rows=[1], timed_blocks=3, eta_window=[2.5])
+            self.low_disk.save_checkpoint(args, job, [torch.ones(1, 2, 4)], [torch.tensor([[1, 2]])],
+                                          convert.save_dict, convert.save_tensor)
+            with mock.patch.dict(os.environ, {"SHELF_QUANTIZE_SEED": "42"}):
+                for devices in ("0", "0,1"):
+                    effective, progress = prepare("--resume", "--devices", devices)
+                    self.assertEqual(effective["seed"], 9007199254740993)
+                    self.assertEqual(effective["devices"], devices)
+                    self.assertEqual(json.loads(effective["projection_bpw"]), {"gate": 4})
+                    for key, value in job.items():
+                        self.assertEqual(progress[key], value)
+            path = work / "args.json"
+            saved = json.loads(path.read_text())
+            saved["mtp_bits"] = 6
+            path.write_text(json.dumps(saved))
+            with self.assertRaisesRegex(ValueError, "チェックポイントと量子化設定"):
+                prepare("--resume")
+
+    def test_wrapper_restart_after_validation_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            work, output, model = (root / name for name in ("work", "output", "model"))
+            model.mkdir()
+            output.mkdir()
+            (output / "model.safetensors").write_bytes(b"previous")
+            (model / "config.json").write_text(json.dumps({"model_type": "mistral5"}))
+            calls = []
+            convert = self.convert_model
+
+            def run(*cmd, env=None):
+                if env is None:
+                    if len(calls) == 1:
+                        raise RuntimeError("validation failed")
+                    return
+                with mock.patch.dict(os.environ, env):
+                    opts = convert.parser.parse_args([str(x) for x in cmd[2:]])
+                    effective, job, ok, error = convert.prepare(opts)
+                self.assertTrue(ok, error)
+                self.assertEqual(effective["head_bits"], 16)
+                self.assertEqual(effective["seed"], 17)
+                self.assertEqual(json.loads(effective["projection_bpw"]), {"gate": 4})
+                calls.append(job["settings_sha256"])
+                (Path(effective["out_dir"]) / "model.safetensors").write_bytes(b"new")
+
+            base = ["shelf_quantize.py", "convert", "--work", str(work)]
+            initial = base + ["--output", str(output), "--model", str(model), "--bpw", "3.25",
+                              "--low-disk", "--projection-bpw", "gate=4", "--seed", "17"]
+            with mock.patch.object(shelf_quantize, "run", side_effect=run), \
+                 mock.patch.object(shelf_quantize, "resolve_backend", return_value="rocm"), \
+                 mock.patch.object(shelf_quantize, "verify_extension", return_value={}), \
+                 mock.patch.object(shelf_quantize, "normalize_gdn_weights"), \
+                 mock.patch.object(shelf_quantize, "restore_mistral5_bf16_protected"), \
+                 mock.patch.object(shelf_quantize, "inherit_mistral5_artifacts", return_value={}), \
+                 mock.patch.object(shelf_quantize, "quantize_embed_dir"), \
+                 mock.patch.object(shelf_quantize, "quantize_lm_head_dir"), \
+                 mock.patch("torch.cuda.device_count", return_value=2):
+                with mock.patch.object(sys, "argv", initial), self.assertRaisesRegex(RuntimeError, "validation failed"):
+                    shelf_quantize.main()
+                self.assertTrue((work / "ckpt/job.json").is_file())
+                self.assertEqual((output / "model.safetensors").read_bytes(), b"previous")
+                with mock.patch.object(sys, "argv", base + ["--resume", "--devices", "1"]):
+                    shelf_quantize.main()
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], calls[1])
+            self.assertFalse((work / "ckpt").exists())
+            self.assertEqual((output / "model.safetensors").read_bytes(), b"new")
+            report = json.loads((output / "quantize_report.json").read_text())
+            self.assertEqual(report["lm_head_quant"], "int8_w32")
+            self.assertEqual(report["checkpoint_dtype"], "bf16")
+            self.assertEqual(report["devices"], [1])
+
+    def test_validator_rejects_incomplete_or_quantized_vision(self):
+        validate = self.validator._validate_mistral5_vision
+        config = {"model_type": "mistral5", "mistral5_params": {"vision_encoder": {"num_hidden_layers": 1}}}
+        with self.assertRaisesRegex(ValueError, "Vision"):
+            validate(config, {})
+        with self.assertRaisesRegex(ValueError, "BF16"):
+            validate({"model_type": "mistral5"}, {"vision_encoder.patch_conv.weight": ("F16",)})
+
     def test_compile_cleanup_removes_only_stale_model_shards(self):
         with tempfile.TemporaryDirectory() as temp:
-            out = Path(temp)
+            out = Path(temp) / "out"
+            out.mkdir()
             for name in (
                 "model.safetensors", "model-00001-of-00002.safetensors",
                 "model-00002-of-00002.safetensors", "joint_head.safetensors",
-                "decision_rows.safetensors",
+                "decision_rows.safetensors", "model_notes.safetensors",
+                "model-00001-of-00007.int8_w32.safetensors",
+                "model-00001-of-00007.int8_w32_2.safetensors",
             ):
                 (out / name).write_bytes(b"shard")
             (out / "model.safetensors.index.json").write_text("{}")
-            self.compile_model._cleanup_stale_shards(
-                out, {"model.safetensors"}, 1
-            )
+            with self.assertRaisesRegex(RuntimeError, "abort"):
+                with self.low_disk.staged_output(out) as stage:
+                    (stage / "model.safetensors").write_bytes(b"partial")
+                    raise RuntimeError("abort")
+            self.assertEqual((out / "model.safetensors").read_bytes(), b"shard")
+            self.assertTrue((out / "model.safetensors.index.json").exists())
+            with self.low_disk.staged_output(out) as stage:
+                for name in ("model.safetensors", "joint_head.safetensors", "decision_rows.safetensors"):
+                    (stage / name).write_bytes(b"new")
+            self.assertEqual((out / "model.safetensors").read_bytes(), b"new")
+            self.assertTrue((out / "model_notes.safetensors").exists())
+            self.assertFalse(list(out.glob("*.int8_w32*.safetensors")))
             self.assertTrue((out / "model.safetensors").exists())
             self.assertFalse((out / "model-00001-of-00002.safetensors").exists())
             self.assertFalse((out / "model-00002-of-00002.safetensors").exists())
@@ -421,6 +591,9 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
             with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
                 self.assertEqual(self.validator.validate(root), 1)
             self.assertIn("孤立シャード", stderr.getvalue())
+            (root / "model-00002-of-00002.safetensors").rename(root / "model-00001-of-00007.int8_w32_2.safetensors")
+            with self.assertRaisesRegex(ValueError, "INT8"):
+                self.validator.validate(root)
 
     def test_low_level_resume_inherits_seed_devices_and_rejects_mismatch(self):
         convert_model = self.convert_model
@@ -472,13 +645,19 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
             self.assertEqual(effective["devices"], "0")
             self.assertEqual(effective["device_ratios"], "")
 
-            for extra in (["--seed", "0"], ["--bits", "5"], ["--recipe", str(recipe) + ".other"]):
+            recipe.write_text("tensors:\n  x: 5\ntarget_bpw: 5\n")
+            before = (work / "args.json").read_bytes()
+            for extra in (["--seed", "0"], ["--bits", "5"], ["--recipe", str(recipe) + ".other"],
+                          ["--recipe", str(recipe)], ["--mtp_bits", "6"], ["--vision_bits", "8"],
+                          ["--override_anyway", "-b", "5"], ["--cal_rows", "0"], ["-cd", "other"],
+                          ["-hb", "16"], ["-i", str(root / "different")]):
                 with self.subTest(extra=extra):
                     if extra[0] == "--recipe":
                         Path(extra[1]).write_text("tensors:\n  x: 5\ntarget_bpw: 5\n")
                     args = convert_model.parser.parse_args(["--resume", "-w", str(work)] + extra)
                     with self.assertRaises(ValueError):
                         convert_model.prepare(args)
+                    self.assertEqual((work / "args.json").read_bytes(), before)
 
     def _run_wrapper_resume(self, extra=()):
         with tempfile.TemporaryDirectory() as temp:
@@ -498,13 +677,23 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
                 "head_bits": 6, "lm_head_quant": "exl3", "embed_quant": "bf16",
                 "hc_quant": "bf16", "hc_quant_min_layer": 20, "hc_no_mixer": False,
                 "threads": 3, "seed": 123, "sigma_reg": 0.01,
+                "ple_q8": False, "ngram": "none", "ngram_model_family": "auto",
                 "cholesky_precision": "fp32", "svh_refit": False,
             }
             (work / shelf_quantize._RESUME_METADATA_NAME).write_text(json.dumps(metadata))
+            (work / "ckpt").mkdir()
+            (work / "ckpt/job.json").write_text(json.dumps({"next_module_idx": 0}))
             commands = []
 
             def fake_run(*cmd, env=None):
-                commands.append(([str(value) for value in cmd], dict(env or {})))
+                argv = [str(value) for value in cmd]
+                commands.append((argv, dict(env or {})))
+                if env is not None:
+                    with mock.patch.dict(os.environ, env):
+                        parsed = self.convert_model.parser.parse_args(argv[2:])
+                        effective, _, ok, error = self.convert_model.prepare(parsed)
+                        self.assertTrue(ok, error)
+                        self.assertEqual(effective["out_dir"], env["SHELF_QUANTIZE_STAGE"])
 
             def fake_resolve_devices(devices, ratios, count):
                 device_list = [int(value) for value in str(devices).split(",") if value]
@@ -513,7 +702,7 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
 
             with mock.patch.object(sys, "argv", [
                 "shelf_quantize.py", "convert", "--resume", "--work", str(work), *extra,
-            ]), mock.patch.object(shelf_quantize, "_validate_conversion_dirs"), \
+            ]), \
                  mock.patch.object(shelf_quantize, "resolve_backend", return_value="cuda"), \
                  mock.patch.object(shelf_quantize, "verify_extension", return_value={}), \
                  mock.patch.object(shelf_quantize, "resolve_devices", side_effect=fake_resolve_devices), \
@@ -539,6 +728,9 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
         self.assertEqual(report["lm_head_quant"], "exl3")
         self.assertEqual(report["embed_quant"], "bf16")
         convert_cmd, env = commands[0]
+        self.assertIn("--resume", convert_cmd)
+        self.assertIsInstance(saved["projection_bpw"], str)
+        self.assertEqual(json.loads(saved["projection_bpw"]), {})
         self.assertIn("--seed", convert_cmd)
         self.assertEqual(convert_cmd[convert_cmd.index("--seed") + 1], "123")
         self.assertEqual(env["SHELF_QUANTIZE_SEED"], "123")
@@ -547,7 +739,8 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
         self.assertEqual(saved["seed"], 123)
 
     def test_wrapper_resume_rejects_seed_and_bpw_mismatch(self):
-        for extra in (["--seed", "0"], ["--bpw", "4"]):
+        for extra in (["--seed", "0"], ["--bpw", "4"], ["--seed=124"], ["--head-bits", "8"],
+                      ["--no-checkpoint"], ["--svh-refit"], ["--embed-quant", "int8_w32"]):
             with self.subTest(extra=extra):
                 with self.assertRaises(ValueError):
                     self._run_wrapper_resume(extra)
@@ -557,7 +750,7 @@ class TestRocmMultiGpuQuantizerStability(unittest.TestCase):
         self.assertEqual(report["devices"], [0])
         self.assertIsNone(report["device_ratios"])
         self.assertEqual(saved["devices"], "0")
-        self.assertIsNone(saved["device_ratios"])
+        self.assertEqual(saved["device_ratios"], "")
         convert_cmd = commands[0][0]
         self.assertEqual(convert_cmd[convert_cmd.index("--devices") + 1], "0")
         self.assertNotIn("--device-ratios", convert_cmd)

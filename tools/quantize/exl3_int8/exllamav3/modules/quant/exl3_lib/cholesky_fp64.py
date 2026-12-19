@@ -1,10 +1,37 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
 import threading
 import torch
 
 _ROCSOLVER_LOCK = threading.Lock()
+
+
+def synchronize_after_error(device, error):
+    try:
+        torch.cuda.synchronize(device)
+    except Exception as sync_error:
+        message = f"{device} の同期にも失敗しました: {sync_error}"
+        if hasattr(error, "add_note"):
+            error.add_note(message)
+        else:
+            error.__notes__ = [*getattr(error, "__notes__", ()), message]
+
+
+@contextmanager
+def solver_guard(tensor):
+    if not tensor.is_cuda or getattr(torch.version, "hip", None) is None:
+        yield
+        return
+    with _ROCSOLVER_LOCK, torch.cuda.device(tensor.device):
+        try:
+            yield
+        except BaseException as error:
+            synchronize_after_error(tensor.device, error)
+            raise
+        else:
+            torch.cuda.synchronize(tensor.device)
 
 
 def _validate_square_hessian(H: torch.Tensor) -> None:
@@ -67,11 +94,7 @@ def damped_cholesky_fp64(
 
     first_fail_reported = False
     for attempt in range(max_retries + 1):
-        if H64.is_cuda and getattr(torch.version, "hip", None) is not None:
-            with _ROCSOLVER_LOCK:
-                L64, info = torch.linalg.cholesky_ex(H64, check_errors=False)
-                torch.cuda.synchronize(H64.device)
-        else:
+        with solver_guard(H64):
             L64, info = torch.linalg.cholesky_ex(H64, check_errors=False)
         ok = int(info.item()) == 0 and bool(torch.isfinite(L64).all().item())
         if not ok and H64.is_cuda:
@@ -123,11 +146,7 @@ def hinv_onepass_fp64(
         max_cond_sqrt=max_cond_sqrt,
         already_damped=already_damped,
     )
-    if L64.is_cuda and getattr(torch.version, "hip", None) is not None:
-        with _ROCSOLVER_LOCK:
-            H_inv = torch.cholesky_inverse(L64, upper=False)
-            torch.cuda.synchronize(L64.device)
-    else:
+    with solver_guard(L64):
         H_inv = torch.cholesky_inverse(L64, upper=False)
     if not torch.isfinite(torch.stack(torch.aminmax(H_inv))).all().item():
         raise torch.linalg.LinAlgError("逆行列に非有限値が含まれています")
@@ -170,28 +189,18 @@ def block_ldl_fp64(
         if r1 < n:
             diag_blk = L64[r0:r1, r0:r1]
             sub_col = L64[r1:, r0:r1]
-            if L64.is_cuda and getattr(torch.version, "hip", None) is not None:
-                with _ROCSOLVER_LOCK:
-                    solved = torch.linalg.solve_triangular(
-                        diag_blk,
-                        sub_col,
-                        upper=False,
-                        left=False,
-                    )
-                    torch.cuda.synchronize(L64.device)
-                    if not bool(torch.isfinite(solved).all().item()):
-                        raise torch.linalg.LinAlgError(
-                            f"ブロック LDLQ の三角行列解に非有限値が含まれています: block={i}"
-                        )
-                    L64[r1:, r0:r1] = solved
-            else:
-                L64[r1:, r0:r1] = torch.linalg.solve_triangular(
-                    diag_blk,
-                    sub_col,
-                    upper=False,
-                    left=False,
+            with solver_guard(L64):
+                solved = torch.linalg.solve_triangular(diag_blk, sub_col, upper=False, left=False)
+            if not torch.isfinite(solved).all().item():
+                raise torch.linalg.LinAlgError(
+                    f"ブロック LDLQ の三角行列解に非有限値が含まれています: block={i}"
                 )
+            L64[r1:, r0:r1] = solved
 
         L64[r0:r1, r0:r1] = eye_b
 
-    return L64.to(dtype=H.dtype, memory_format=torch.contiguous_format), H_damped, stats
+    factor = L64.to(dtype=H.dtype, memory_format=torch.contiguous_format)
+    for matrix in (factor, H_damped):
+        if not torch.isfinite(torch.stack(torch.aminmax(matrix))).all().item():
+            raise torch.linalg.LinAlgError("ブロック LDLQ の型変換で非有限値が発生しました")
+    return factor, H_damped, stats

@@ -27,7 +27,7 @@ from ..modules.quant.exl3_lib.twosided import TWOSIDED_TARGET_MODES, load_h_out_
 from ..loader.safetensors_alt import save_file, safe_open
 import os, shutil
 import json
-import tempfile
+from .low_disk import atomic_write as _atomic_write
 import threading
 from pathlib import Path
 from collections import Counter, deque
@@ -131,7 +131,7 @@ head_capture.add_argument("--no_fast_head_capture", dest="fast_head_capture", ac
 group = parser.add_mutually_exclusive_group()
 group.add_argument("--out_scales", choices=("always", "never", "auto"), default=None, help = "Enable out channel scales (always/never/auto, default: always)")
 
-parser.add_argument("--override_anyway", action = "store_true", help = "Allow resuming even when overriding settings that will break the existing job.")
+parser.add_argument("--override_anyway", action = "store_true", help = argparse.SUPPRESS)
 
 num_ref_states = 5
 
@@ -144,27 +144,6 @@ def check_system():
             f"script to fail or result in broken models.{col_default}\n"
             "\n"
         )
-
-
-def _atomic_write(path, writer):
-    path = Path(path)
-    path.parent.mkdir(parents = True, exist_ok = True)
-    fd, temporary = tempfile.mkstemp(prefix = f".{path.name}.", suffix = ".tmp", dir = str(path.parent))
-    os.close(fd)
-    temporary_path = Path(temporary)
-    try:
-        writer(str(temporary_path))
-        with temporary_path.open("rb") as f:
-            os.fsync(f.fileno())
-        os.replace(temporary_path, path)
-        directory_fd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        if temporary_path.exists():
-            temporary_path.unlink()
 
 
 def save_dict(filename, dict_, args):
@@ -221,6 +200,8 @@ def prepare_env(args):
 def prepare(args) -> (dict, dict, bool, str):
     check_system()
 
+    if args.resume and (args.override_anyway or args.no_checkpoint):
+        raise ValueError("--resume に --override_anyway または --no-checkpoint は使用できません")
     if not args.work_dir:
         return None, None, False, "Must specify --work_dir"
     if not args.in_dir and not args.resume:
@@ -233,6 +214,10 @@ def prepare(args) -> (dict, dict, bool, str):
         return None, None, False, "--bits must be between 1 and 8"
     if args.seed is not None and args.seed < 0:
         return None, None, False, "--seed must be non-negative"
+    if args.mtp_bits is not None and args.mtp_bits not in (*range(1, 9), 16):
+        raise ValueError("--mtp_bits は 1〜8 または 16 を指定してください")
+    if args.vision_bits is not None and args.vision_bits not in (0, *range(1, 9), 16):
+        raise ValueError("--vision_bits は 0、1〜8 または 16 を指定してください")
     if args.head_bits is not None and (args.head_bits > 8 or args.head_bits < 1) and args.head_bits != 16:
         return None, None, False, "--head_bits must be between 1 and 8, or 16"
     if not args.resume and args.bits is None and not args.recipe:
@@ -305,6 +290,12 @@ def prepare(args) -> (dict, dict, bool, str):
     in_args = { "work_dir": args.work_dir }
     if args.resume:
         in_args = load_dict("args.json", in_args)
+        if in_args.get("no_checkpoint"):
+            raise ValueError("--no-checkpoint で開始した変換は再開できません")
+        if "seed" not in in_args and args.seed is None:
+            raise ValueError("シードを保存していない旧ジョブには元の --seed が必要です")
+        if recipe_tensors is not None and in_args.get("recipe_strategy") != recipe_tensors:
+            raise ValueError("保存済みのレシピとテンソル別のビット幅が一致しません")
         in_args["work_dir"] = args.work_dir
         in_args.setdefault("min_attn_shared_5bit", False)
         in_args.setdefault("reuse_exl3", "")
@@ -341,8 +332,6 @@ def prepare(args) -> (dict, dict, bool, str):
         reuse_dir=args.reuse_exl3 or in_args.get("reuse_exl3") or None,
     )
 
-    prepare_env(in_args)
-
     def override(arg, can_override, default):
         if (arg not in args or vars(args)[arg] is None) and (arg not in in_args or in_args[arg] is None):
             if default is not None or arg == "h_out_sigma_reg":
@@ -352,13 +341,11 @@ def prepare(args) -> (dict, dict, bool, str):
         if arg in args and vars(args)[arg] is not None:
             new = vars(args)[arg]
             same = arg in in_args and in_args[arg] == new
-            path_args = ("in_dir", "out_dir", "recipe", "h_out", "cal_data", "reuse_exl3", "kl_mask", "self_calib", "sensitivity_file", "expert_heat")
+            path_args = ("in_dir", "out_dir", "recipe", "h_out", "cal_data", "reuse_exl3", "kl_mask", "self_calib", "sensitivity_file", "ngram_file")
             if arg in in_args and not same and arg in path_args and in_args[arg] and new:
                 same = Path(in_args[arg]).resolve() == Path(new).resolve()
             if arg in in_args and not same:
-                if not new and arg not in ("fast_head_capture", "min_attn_shared_5bit", "svh_refit", "h_out_sigma_reg", "seed"):
-                    # An unset store_true flag (or a zero default) can't be told from "unspecified":
-                    # the resumed job's saved value stands (e.g. --hq stays on when resuming without it)
+                if new is False and arg in ("hq", "legacy_exl3_ngram", "low_disk", "no_checkpoint", "inline_normalize_gdn"):
                     return
                 if can_override:
                     print(
@@ -375,12 +362,13 @@ def prepare(args) -> (dict, dict, bool, str):
 
     prev_devices = in_args.get("devices") if args.resume else None
 
+    fixed_fields = set()
     for arg_, can_override, default in [
         ("in_dir", False, None),
         ("out_dir", True, None),
         ("shard_size", True, 8192),
         ("bits", False, recipe_bits),
-        ("seed", False, int(os.environ.get("SHELF_QUANTIZE_SEED", "0"))),
+        ("seed", False, int(os.environ.get("SHELF_QUANTIZE_SEED", "0")) if not args.resume and args.seed is None else 0),
         ("projection_bpw", False, "{}"),
         ("sigma_reg", False, 0.025),
         ("expert_heat", False, ""),
@@ -405,8 +393,8 @@ def prepare(args) -> (dict, dict, bool, str):
         ("out_scales", False, "always"),
         ("recipe", False, ""),
         ("head_bits", False, recipe_head_bits or 6),
-        ("mtp_bits", True, 4),
-        ("vision_bits", True, 0),  # 0 = auto: architecture's default_vision_bits cap, or 16
+        ("mtp_bits", False, 4),
+        ("vision_bits", False, 0),  # 0 = auto: architecture's default_vision_bits cap, or 16
         ("hq", False, False),
         ("ngram_bits", False, 0),  # 0 = auto: --bits rounded
         ("ngram_file", False, ""),
@@ -431,9 +419,16 @@ def prepare(args) -> (dict, dict, bool, str):
         ("int8_grid", False, os.environ.get("EXL3_INT8_GRID", "0") != "0"),
         ("share_input_su", False, os.environ.get("EXL3_SHARE_INPUT_SU", "0") != "0"),
     ]:
-        override(arg_, can_override if not args.override_anyway else True, default)
+        override(arg_, can_override, default)
+        if not can_override:
+            fixed_fields.add(arg_)
 
-    if int(in_args.get("seed", 0)) < 0:
+    for key in ("in_dir", "out_dir", "work_dir", "recipe", "h_out", "cal_data", "kl_mask", "self_calib", "sensitivity_file", "ngram_file"):
+        if in_args.get(key):
+            in_args[key] = str(Path(in_args[key]).resolve())
+    if min(in_args["cal_rows"], in_args["cal_cols"], in_args["shard_size"]) <= 0:
+        raise ValueError("校正の行数・列数とシャードサイズは正の値が必要です")
+    if type(in_args.get("seed")) is not int or in_args["seed"] < 0:
         raise ValueError("seed must be non-negative")
 
     if args.resume and prev_devices != in_args.get("devices") and not args.device_ratios:
@@ -464,19 +459,49 @@ def prepare(args) -> (dict, dict, bool, str):
     in_args["apply_out_scales"] = {"always": True, "never": False, "auto": None}[in_args["out_scales"]]
     in_args["max_module"] = args.max_module
 
+    wrapper = os.environ.get("SHELF_QUANTIZE_WRAPPER_ARGS")
+    if wrapper:
+        stage = Path(os.environ["SHELF_QUANTIZE_STAGE"])
+        destination = Path(in_args["out_dir"])
+        if (not stage.is_dir() or stage.is_symlink() or stage.parent != destination.parent
+                or not stage.name.startswith(f".{destination.name}.") or any(stage.iterdir())):
+            raise ValueError("変換用の一時ディレクトリが不正です")
+        validate_conversion_dirs(in_args["in_dir"], in_args["work_dir"], stage, reuse_dir=in_args.get("reuse_exl3") or None)
+        in_args["wrapper_args"] = json.loads(wrapper)
+    fixed = {key: in_args[key] for key in fixed_fields}
+    fixed["recipe_strategy"] = in_args.get("recipe_strategy")
+    fixed["sensitivity_map"] = in_args.get("sensitivity_map")
+    meta = in_args.get("wrapper_args", {})
+    for key in ("lm_head_quant", "embed_quant", "hc_quant", "hc_quant_min_layer", "hc_no_mixer",
+                "ngram", "ngram_model_family", "ple_q8"):
+        fixed[key] = meta.get(key)
+    fingerprint = hashlib.sha256(json.dumps(fixed, sort_keys=True).encode()).hexdigest()
+    if not args.resume and (Path(in_args["work_dir"]) / "args.json").exists():
+        raise ValueError("既存の作業ディレクトリです。--resume または新しい作業ディレクトリを指定してください")
+    prepare_env(in_args)
     if args.resume:
         job_state = load_dict("ckpt/job.json", in_args)
+        if job_state.get("settings_sha256", fingerprint) != fingerprint:
+            raise ValueError("チェックポイントと量子化設定が一致しません")
+        job_state["settings_sha256"] = fingerprint
+        idx = job_state.get("next_module_idx")
+        if type(idx) is not int or idx < 0:
+            raise ValueError("チェックポイントの再開位置が不正です")
+        from .low_disk import checkpoint_complete
+        if not checkpoint_complete(Path(in_args["work_dir"]) / "ckpt"):
+            raise ValueError("チェックポイントが不完全です")
         save_dict("args.json", in_args, in_args)
         print(f" -- Resuming existing job")
     else:
         print(f" -- Creating new job")
         job_state = {
             "next_module_idx": 0,
+            "settings_sha256": fingerprint,
             "q_strategy": None,
         }
-        save_dict("args.json", in_args, in_args)
         if not in_args.get("no_checkpoint"):
             save_dict("ckpt/job.json", job_state, in_args)
+        save_dict("args.json", in_args, in_args)
 
     warn_experimental = False
     print(f"    Input directory: {in_args['in_dir']}")
@@ -514,6 +539,9 @@ def prepare(args) -> (dict, dict, bool, str):
             print(f" !! Deleting {len(clear)} safetensors file(s) from {qt_dir}")
         in_args["clear_files"] = clear
 
+    if wrapper:
+        in_args["out_dir"] = str(stage)
+        in_args["_defer_cleanup"] = True
     return in_args, job_state, True, None
 
 
@@ -599,6 +627,8 @@ def prepare_state_with_masks(args, job_state, config, model, tokenizer):
         or args.get("self_calib")
         or Path(args.get("cal_data") or "").suffix.lower() in (".json", ".jsonl")
     )
+    if idx < 0 or (idx and idx > len(model.modules)):
+        raise ValueError("チェックポイントの再開位置がモデルの範囲外です")
     if idx == 0:
         print(f" -- Preparing input state")
         if use_bundle:
@@ -1100,17 +1130,22 @@ def run_device_workers(title, total, devices, work, progress_count):
             cancelled.set()
             raise
 
-    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
-        try:
-            pending = {pool.submit(worker, i) for i in range(len(devices))}
-            with ProgressBar(title, total) as progress:
-                while pending:
-                    finished, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
-                    for result in finished:
-                        result.result()
-                    progress.update(progress_count[0])
-        finally:
-            cancelled.set()
+    try:
+        with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+            try:
+                pending = {pool.submit(worker, i) for i in range(len(devices))}
+                with ProgressBar(title, total) as progress:
+                    while pending:
+                        finished, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                        for result in finished:
+                            result.result()
+                        progress.update(progress_count[0])
+            finally:
+                cancelled.set()
+    except BaseException as error:
+        from ..modules.quant.exl3_lib.quantize import _drain_failed_devices
+        _drain_failed_devices(devices, error)
+        raise
 
 
 def capture_module_parallel(
@@ -1450,6 +1485,9 @@ def main(args, job_state):
                 last_auto_split[0] = line
                 print(f" -- Auto device split: {line}")
 
+    timed_blocks = job_state.get("timed_blocks", 0)
+    eta_window.clear()
+    eta_window.extend(job_state.get("eta_window", ()))
     last_checkpoint_time = time.time()
 
     # Get model
@@ -1583,11 +1621,15 @@ def main(args, job_state):
         free_mem()
 
         start_module_time = time.time()
-        if idx == model.first_block_idx:
+        if idx == model.first_block_idx and idx >= job_state["next_module_idx"]:
             timed_blocks = 0
+            eta_window.clear()
 
         # If resuming, skip along to checkpoint index
         if idx < job_state["next_module_idx"]:
+            saved_module = Path(args["work_dir"]) / "qtensors" / f"{module.key}.safetensors"
+            if saved_module.is_symlink() or not saved_module.is_file():
+                raise ValueError(f"再開に必要な量子化済みテンソルがありません: {module.key}")
             continue
 
         if args["max_module"] is not None and idx > args["max_module"]:
@@ -1971,6 +2013,8 @@ def main(args, job_state):
             print(f" -- Saving checkpoint")
             from .low_disk import save_checkpoint
             job_state["bad_rows"] = sorted(bad_rows)
+            job_state["timed_blocks"] = timed_blocks
+            job_state["eta_window"] = list(eta_window)
             save_checkpoint(args, job_state, state, original_input_ids, save_dict, save_tensor, token_masks=token_masks)
             last_checkpoint_time = time.time()
 
@@ -2102,7 +2146,7 @@ def main(args, job_state):
 
     # Compile model
     compile_model(args, model, config, tokenizer, mtp_model, vision_model)
-    if args.get("low_disk"):
+    if args.get("low_disk") and not args.get("_defer_cleanup"):
         from .low_disk import safe_rmtree, validate_conversion_dirs
         validate_conversion_dirs(args.get("in_dir"), args["work_dir"], args.get("out_dir"))
         for name in ("ckpt", "ckpt_old", "qtensors"):

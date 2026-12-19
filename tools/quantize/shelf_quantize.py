@@ -61,7 +61,7 @@ def normalize_gdn_weights(output):
                 if name in converted:
                     tensor['dtype'] = 'torch.bfloat16'
                     tensor['n_bytes'] //= 2
-        config_path.write_text(json.dumps(config, indent=4) + '\n')
+        _atomic_write_json(config_path, config)
 
 
 def _find_source_bf16_tensor(model_dir: Path, tensor_name: str):
@@ -173,7 +173,7 @@ def restore_mistral5_bf16_protected(
                     shape = tensor.get('shape')
                     if isinstance(shape, list) and all(isinstance(x, int) for x in shape):
                         tensor['n_bytes'] = math.prod(shape) * 2
-        config_path.write_text(json.dumps(config, indent=4) + '\n', encoding='utf-8')
+        _atomic_write_json(config_path, config)
     return restored
 
 
@@ -269,7 +269,7 @@ def restore_bf16_lm_head(model_dir: Path, output_dir: Path, *, merged_adapter=Fa
                     shape = tensor.get('shape')
                     if isinstance(shape, list) and all(isinstance(x, int) for x in shape):
                         tensor['n_bytes'] = math.prod(shape) * 2
-        config_path.write_text(json.dumps(config, indent=4) + '\n', encoding='utf-8')
+        _atomic_write_json(config_path, config)
     return restored
 
 
@@ -311,7 +311,7 @@ _RESUME_ESSENTIAL_FIELDS = {
     'svh_refit', 'h_out', 'two_sided_targets', 'h_out_sigma_reg', 'pack_mode',
     'assistant_only', 'kl_mask', 'self_calib', 'self_calib_ratio', 'ngram',
     'ngram_model_family', 'seed', 'calibration', 'cal_rows', 'cal_cols', 'sigma_reg',
-    'hf_repo', 'hf_revision', 'adapter', 'adapter_revision', 'checkpoint_dtype',
+    'hf_repo', 'hf_revision', 'adapter', 'adapter_revision', 'checkpoint_dtype', 'low_disk',
 }
 _RESUME_MISSING = object()
 _RESUME_WRAPPER_ONLY_FIELDS = {
@@ -370,31 +370,34 @@ def _load_resume_files(work):
     saved = json.loads(args_path.read_text(encoding='utf-8'))
     if not isinstance(saved, dict):
         raise ValueError(f'args.json が object ではありません: {args_path}')
-    metadata = {}
+    metadata = saved.get('wrapper_args')
     metadata_path = work / _RESUME_METADATA_NAME
-    if metadata_path.is_file():
+    if metadata is None and metadata_path.is_file():
         metadata = json.loads(metadata_path.read_text(encoding='utf-8'))
-        if not isinstance(metadata, dict):
-            raise ValueError(f'{metadata_path} が object ではありません')
-    report_path = Path(saved['out_dir']) / 'quantize_report.json' if saved.get('out_dir') else None
-    if report_path is not None and report_path.is_file():
-        report = json.loads(report_path.read_text(encoding='utf-8'))
-        report_fields = {
-            'model': 'model', 'output': 'output', 'bpw': 'bpw', 'devices': 'devices',
-            'device_ratios': 'device_ratios', 'head_bits': 'head_bits',
-            'lm_head_quant': 'lm_head_quant', 'embed_quant': 'embed_quant',
-            'hc_quant': 'hc_quant_arg', 'hc_quant_min_layer': 'hc_quant_min_layer',
-            'dense_w8': 'dense_w8', 'dense_head_w8': 'dense_head_w8',
-            'cholesky_precision': 'cholesky_precision', 'svh_refit': 'svh_refit',
-            'sigma_reg': 'sigma_reg', 'seed': 'seed',
-        }
-        for field, key in report_fields.items():
-            if key in report:
-                metadata.setdefault(field, report[key])
+    if not isinstance(metadata, dict):
+        raise ValueError('ラッパーの保存設定がないため再開できません')
+    if saved.get('no_checkpoint') or metadata.get('no_checkpoint'):
+        raise ValueError('--no-checkpoint で開始した変換は再開できません')
+    for key in ('in_dir', 'out_dir', 'bits', 'seed'):
+        if saved.get(key) is None:
+            raise ValueError(f'args.json に {key} がありません')
+    for field in ('model', 'bpw', 'seed', 'head_bits', 'cholesky_precision', 'svh_refit',
+                  'sigma_reg', 'calibration', 'cal_rows', 'cal_cols', 'low_disk'):
+        key = _RESUME_FIELD_MAP.get(field, field)
+        if field in metadata and key in saved:
+            value = metadata[field]
+            if value is None:
+                value = {'head_bits': 6, 'cal_rows': 250, 'cal_cols': 2048, 'calibration': ''}.get(field)
+            if not _resume_values_equal(field, saved[key], value):
+                raise ValueError(f'保存済みの設定が一致しません: {field}')
     return saved, metadata
 
 
 def _saved_resume_value(field, saved, metadata):
+    if field in ('devices', 'device_ratios', 'output', 'checkpoint_dtype', 'cal_rows', 'cal_cols', 'shard_size'):
+        key = _RESUME_FIELD_MAP.get(field, field)
+        if key in saved:
+            return saved[key]
     if field in metadata:
         return metadata[field]
     key = _RESUME_FIELD_MAP.get(field, field)
@@ -412,6 +415,8 @@ def _coerce_resume_value(field, value):
         if value in (None, ''):
             return None
         return Path(value)
+    if field == 'device_ratios' and not value:
+        return None
     if field in ('devices', 'device_ratios') and isinstance(value, (list, tuple)):
         return ','.join(map(str, value)) if value else None
     if field == 'projection_bpw' and isinstance(value, str):
@@ -429,16 +434,12 @@ def _coerce_resume_value(field, value):
 
 
 def _resume_values_equal(field, old, new):
+    if old is None and field in ('cal_rows', 'cal_cols', 'checkpoint_dtype'):
+        old = {'cal_rows': 250, 'cal_cols': 2048, 'checkpoint_dtype': 'fp32'}[field]
     if field in _RESUME_PATH_FIELDS:
         if old in (None, '') or new in (None, ''):
-            return old == new
+            return old in (None, '') and new in (None, '')
         return Path(old).resolve() == Path(new).resolve()
-    if field in ('bpw', 'sigma_reg', 'h_out_sigma_reg', 'self_calib_ratio', 'seed', 'head_bits',
-                 'hc_quant_min_layer', 'cal_rows', 'cal_cols', 'shard_size'):
-        try:
-            return float(old) == float(new)
-        except (TypeError, ValueError):
-            return old == new
     return old == new
 
 
@@ -449,14 +450,14 @@ def _effective_head_pair(model_dir, head_bits, lm_head_quant):
             return 16, 'int8_w32'
         if head_bits == 16:
             return 16, 'bf16'
-        return head_bits, 'exl3'
+        return head_bits or 6, 'exl3'
     if lm_head_quant in ('int8_w32', 'bf16'):
         return 16, lm_head_quant
-    return head_bits, lm_head_quant
+    return head_bits or 6, lm_head_quant
 
 
 def _apply_resume_args(args):
-    if not getattr(args, 'resume', False):
+    if getattr(args, 'resume', False) is not True:
         return args
     if args.work is None:
         raise ValueError('--resume には --work を指定してください')
@@ -478,12 +479,11 @@ def _apply_resume_args(args):
                 )
             continue
         setattr(args, field, _coerce_resume_value(field, value))
-    if not metadata:
-        missing = sorted(field for field in _RESUME_WRAPPER_ONLY_FIELDS if field not in saved_values)
-        if missing:
-            raise ValueError(
-                '保存済みのラッパー設定を確認できないため --resume を拒否します: ' + ', '.join(missing)
-            )
+    missing = sorted(_RESUME_WRAPPER_ONLY_FIELDS - saved_values.keys())
+    if missing:
+        raise ValueError('再開に必要な保存設定がありません: ' + ', '.join(missing))
+    if args.no_checkpoint:
+        raise ValueError('--resume と --no-checkpoint は併用できません')
     if 'head_bits' in explicit or 'lm_head_quant' in explicit:
         old_model = saved_values.get('model', saved.get('in_dir'))
         old_head = saved_values.get('head_bits', getattr(args, 'head_bits'))
@@ -506,18 +506,12 @@ def _wrapper_metadata(args, head_bits, lm_head_quant):
         field: _json_compatible(getattr(args, field))
         for field in _RESUME_FIELDS if hasattr(args, field)
     }
+    for field in _RESUME_PATH_FIELDS | {'work'}:
+        if metadata.get(field):
+            metadata[field] = str(Path(metadata[field]).resolve())
     metadata['head_bits'] = head_bits
     metadata['lm_head_quant'] = lm_head_quant
     return metadata
-
-
-def _merge_wrapper_metadata(args, metadata):
-    path = Path(args.work) / 'args.json'
-    if not path.is_file():
-        return
-    saved = json.loads(path.read_text(encoding='utf-8'))
-    saved.update(metadata)
-    _atomic_write_json(path, saved)
 
 
 def _has_exl3_declaration(model_dir: Path) -> bool:
@@ -548,6 +542,7 @@ def _validate_conversion_dirs(model_dir, work_dir, out_dir, reuse_dir=None):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     mod.validate_conversion_dirs(model_dir, work_dir, out_dir, reuse_dir=reuse_dir)
+    return mod
 
 
 def _should_auto_quantize_qwen4_hc(model_dir: Path) -> bool:
@@ -702,7 +697,7 @@ def convert(args):
         raise ValueError('--alloc-mode optimal には感度ファイルまたはルーティング頻度が必要です')
     if alloc_mode not in ('legacy', 'optimal'):
         raise ValueError(f'--alloc-mode は legacy または optimal を指定してください: {alloc_mode}')
-    _validate_conversion_dirs(args.model, args.work, args.output, reuse_dir=reuse_exl3)
+    disk = _validate_conversion_dirs(args.model, args.work, args.output, reuse_dir=reuse_exl3)
     has_head = (args.model / 'joint_head.safetensors').is_file()
     if has_head != (args.model / 'joint_head_config.json').is_file():
         raise ValueError('joint_head.safetensors と joint_head_config.json は両方必要です')
@@ -769,7 +764,7 @@ def convert(args):
         cmd.append('--low-disk')
     if args.no_checkpoint:
         cmd.append('--no-checkpoint')
-    if getattr(args, 'resume', False):
+    if getattr(args, 'resume', False) is True:
         cmd.append('--resume')
     if cholesky_precision != 'fp64':
         cmd.extend(['--cholesky-precision', cholesky_precision])
@@ -800,93 +795,99 @@ def convert(args):
     metadata = _wrapper_metadata(args, head_bits, effective_lm_head_quant)
     metadata['devices'] = ','.join(map(str, devices))
     metadata['device_ratios'] = ','.join(map(str, ratios)) if ratios is not None else None
-    _atomic_write_json(Path(args.work) / _RESUME_METADATA_NAME, metadata)
-    run(*cmd, env=env)
-    _merge_wrapper_metadata(args, metadata)
-    normalize_gdn_weights(args.output)
-    if is_mistral5:
-        restore_mistral5_bf16_protected(
-            args.model,
-            args.output,
-            restore_head=(head_bits == 16),
+    env['SHELF_QUANTIZE_WRAPPER_ARGS'] = json.dumps(metadata)
+    with disk.staged_output(args.output) as stage:
+        env['SHELF_QUANTIZE_STAGE'] = str(stage)
+        run(*cmd, env=env)
+        normalize_gdn_weights(stage)
+        if is_mistral5:
+            restore_mistral5_bf16_protected(
+                args.model,
+                stage,
+                restore_head=(head_bits == 16),
+            )
+        elif head_bits == 16 or hc_no_mixer:
+            restore_bf16_lm_head(args.model, stage, merged_adapter=bool(args.adapter),
+                                 restore_head=head_bits == 16, restore_mixer=hc_no_mixer)
+        if args.embed_quant == 'int8_w32':
+            quantize_embed_dir(stage, in_place=True)
+        if effective_lm_head_quant == 'int8_w32':
+            quantize_lm_head_dir(stage, in_place=True)
+        mistral5_license_info = inherit_mistral5_artifacts(args.model, stage) if is_mistral5 else None
+        hc_quant = getattr(args, 'hc_quant', 'auto')
+        hc_quant_min_layer = getattr(args, 'hc_quant_min_layer', 20)
+        should_quantize_hc = (
+            hc_quant == 'int8_w32'
+            or (hc_quant == 'auto' and _should_auto_quantize_qwen4_hc(stage))
         )
-    elif head_bits == 16 or hc_no_mixer:
-        restore_bf16_lm_head(args.model, args.output, merged_adapter=bool(args.adapter),
-                             restore_head=head_bits == 16, restore_mixer=hc_no_mixer)
-    if args.embed_quant == 'int8_w32':
-        quantize_embed_dir(args.output, in_place=True)
-    if effective_lm_head_quant == 'int8_w32':
-        quantize_lm_head_dir(args.output, in_place=True)
-    mistral5_license_info = inherit_mistral5_artifacts(args.model, args.output) if is_mistral5 else None
-    hc_quant = getattr(args, 'hc_quant', 'auto')
-    hc_quant_min_layer = getattr(args, 'hc_quant_min_layer', 20)
-    should_quantize_hc = (
-        hc_quant == 'int8_w32'
-        or (hc_quant == 'auto' and _should_auto_quantize_qwen4_hc(args.output))
-    )
-    if should_quantize_hc and has_qwen4_hc_tensors(args.output):
-        hc_kwargs = {'in_place': True, 'hc_quant_min_layer': hc_quant_min_layer}
-        if hc_no_mixer:
-            hc_kwargs['include_mixer'] = False
-        quantize_qwen4_hc_dir(args.output, **hc_kwargs)
-        effective_hc_quant = 'int8_w32'
-    else:
-        effective_hc_quant = 'bf16'
-    decision_head_files = package_decision_head_files(args.model, args.output)
-    if ngram_mode != 'none':
-        with tempfile.TemporaryDirectory(prefix='shelf-ngram-', dir=args.work) as temp:
-            target = Path(temp) / 'bundle'
-            run(sys.executable, QUANT / 'ngram_quantize.py', 'convert', args.model, target,
-                '--profile', ngram_mode, '--model-family', args.ngram_model_family, '--threads', args.threads)
-            for item in target.iterdir():
-                dest = args.output / item.name
-                if dest.exists():
-                    raise FileExistsError(dest)
-                shutil.move(str(item), str(dest))
-    run(sys.executable, QUANT / 'validate_exl3.py', args.output)
-    report = {'model': str(args.model.resolve()), 'output': str(args.output.resolve()),
-              'work': str(args.work.resolve()), 'bpw': args.bpw, 'ngram': ngram_mode,
-              'embed_quant': args.embed_quant, 'devices': devices, 'device_ratios': ratios,
-              'hc_quant': effective_hc_quant,
-              'hc_quant_arg': hc_quant,
-              'hc_quant_min_layer': hc_quant_min_layer,
-              'hc_include_mixer': not hc_no_mixer,
-              'head_bits': head_bits,
-              'lm_head_quant': effective_lm_head_quant,
-              'mistral5_license': mistral5_license_info,
-              'dense_w8': dense_w8,
-              'dense_head_w8': dense_head_w8,
-              'ple_q8': ple_q8,
-              'cholesky_precision': cholesky_precision,
-              'svh_refit': svh_refit,
-              'h_out': str(Path(h_out).resolve()) if h_out is not None else None,
-              'two_sided_targets': two_sided_targets if h_out is not None else None,
-              'h_out_sigma_reg': h_out_sigma_reg,
-              'pack_mode': pack_mode,
-              'assistant_only': assistant_only,
-              'kl_mask': str(Path(kl_mask).resolve()) if kl_mask is not None else None,
-              'self_calib': str(Path(self_calib).resolve()) if self_calib is not None else None,
-              'self_calib_ratio': (self_calib_ratio or 0.25) if self_calib is not None else None,
-              'sensitivity_file': str(Path(sensitivity_file).resolve()) if sensitivity_file is not None else None,
-              'alloc_mode': 'optimal' if sensitivity_file else alloc_mode,
-              'decision_head_files': decision_head_files,
-              'sigma_reg': sigma_reg, 'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
-              'min_attn_shared_5bit': not no_min_attn_shared_5bit,
-              'reuse_exl3': str(Path(reuse_exl3).resolve()) if reuse_exl3 is not None else None,
-              'heat_alloc': args.heat_alloc, 'expert_heat': str(args.expert_heat) if args.expert_heat else None,
-              'ngram_model_family': args.ngram_model_family, 'threads': args.threads,
-              'seed': args.seed, 'low_disk': args.low_disk, 'hf_repo': args.hf_repo,
-              'hf_revision': args.hf_revision, 'adapter': args.adapter, 'adapter_revision': args.adapter_revision,
-              'checkpoint_dtype': args.checkpoint_dtype, 'no_checkpoint': args.no_checkpoint,
-              'shard_size': args.shard_size,
-              'calibration': str(args.calibration.resolve()) if args.calibration else 'bundled',
-              'cal_rows': args.cal_rows or 250, 'cal_cols': args.cal_cols or 2048,
-              'shelf_commit': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
-              'source_commit': 'b922ccbd558237b13cc2e3bb25b87bc7cb2cbfe3',
-              'pytorch': torch.__version__, 'backend': backend, 'cuda': torch.version.cuda,
-              'rocm': torch.version.hip, 'extension': info,
-              'started_at': started, 'finished_at': datetime.now(timezone.utc).isoformat()}
-    _atomic_write_json(args.output / 'quantize_report.json', report)
+        if should_quantize_hc and has_qwen4_hc_tensors(stage):
+            hc_kwargs = {'in_place': True, 'hc_quant_min_layer': hc_quant_min_layer}
+            if hc_no_mixer:
+                hc_kwargs['include_mixer'] = False
+            quantize_qwen4_hc_dir(stage, **hc_kwargs)
+            effective_hc_quant = 'int8_w32'
+        else:
+            effective_hc_quant = 'bf16'
+        decision_head_files = package_decision_head_files(args.model, stage)
+        if ngram_mode != 'none':
+            with tempfile.TemporaryDirectory(prefix='shelf-ngram-', dir=args.work) as temp:
+                target = Path(temp) / 'bundle'
+                run(sys.executable, QUANT / 'ngram_quantize.py', 'convert', args.model, target,
+                    '--profile', ngram_mode, '--model-family', args.ngram_model_family, '--threads', args.threads)
+                for item in target.iterdir():
+                    dest = stage / item.name
+                    if dest.exists():
+                        raise FileExistsError(dest)
+                    shutil.move(str(item), str(dest))
+        run(sys.executable, QUANT / 'validate_exl3.py', stage)
+        report = {'model': str(args.model.resolve()), 'output': str(args.output.resolve()),
+                  'work': str(args.work.resolve()), 'bpw': args.bpw, 'ngram': ngram_mode,
+                  'embed_quant': args.embed_quant, 'devices': devices, 'device_ratios': ratios,
+                  'hc_quant': effective_hc_quant,
+                  'hc_quant_arg': hc_quant,
+                  'hc_quant_min_layer': hc_quant_min_layer,
+                  'hc_include_mixer': not hc_no_mixer,
+                  'head_bits': head_bits,
+                  'lm_head_quant': effective_lm_head_quant,
+                  'mistral5_license': mistral5_license_info,
+                  'dense_w8': dense_w8,
+                  'dense_head_w8': dense_head_w8,
+                  'ple_q8': ple_q8,
+                  'cholesky_precision': cholesky_precision,
+                  'svh_refit': svh_refit,
+                  'h_out': str(Path(h_out).resolve()) if h_out is not None else None,
+                  'two_sided_targets': two_sided_targets if h_out is not None else None,
+                  'h_out_sigma_reg': h_out_sigma_reg,
+                  'pack_mode': pack_mode,
+                  'assistant_only': assistant_only,
+                  'kl_mask': str(Path(kl_mask).resolve()) if kl_mask is not None else None,
+                  'self_calib': str(Path(self_calib).resolve()) if self_calib is not None else None,
+                  'self_calib_ratio': (self_calib_ratio or 0.25) if self_calib is not None else None,
+                  'sensitivity_file': str(Path(sensitivity_file).resolve()) if sensitivity_file is not None else None,
+                  'alloc_mode': 'optimal' if sensitivity_file else alloc_mode,
+                  'decision_head_files': decision_head_files,
+                  'sigma_reg': sigma_reg, 'projection_bpw': projections, 'rowblk_mixed': args.rowblk_mixed,
+                  'min_attn_shared_5bit': not no_min_attn_shared_5bit,
+                  'reuse_exl3': str(Path(reuse_exl3).resolve()) if reuse_exl3 is not None else None,
+                  'heat_alloc': args.heat_alloc, 'expert_heat': str(args.expert_heat) if args.expert_heat else None,
+                  'ngram_model_family': args.ngram_model_family, 'threads': args.threads,
+                  'seed': args.seed, 'low_disk': args.low_disk, 'hf_repo': args.hf_repo,
+                  'hf_revision': args.hf_revision, 'adapter': args.adapter, 'adapter_revision': args.adapter_revision,
+                  'checkpoint_dtype': args.checkpoint_dtype or ('bf16' if args.low_disk else 'fp32'),
+                  'no_checkpoint': args.no_checkpoint,
+                  'shard_size': args.shard_size or 8192,
+                  'calibration': str(args.calibration.resolve()) if args.calibration else 'bundled',
+                  'cal_rows': args.cal_rows or 250, 'cal_cols': args.cal_cols or 2048,
+                  'shelf_commit': subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip(),
+                  'source_commit': 'b922ccbd558237b13cc2e3bb25b87bc7cb2cbfe3',
+                  'pytorch': torch.__version__, 'backend': backend, 'cuda': torch.version.cuda,
+                  'rocm': torch.version.hip, 'extension': info,
+                  'started_at': started, 'finished_at': datetime.now(timezone.utc).isoformat()}
+        _atomic_write_json(stage / 'quantize_report.json', report)
+    if args.low_disk:
+        disk.validate_conversion_dirs(args.model, args.work, args.output, reuse_dir=reuse_exl3)
+        for name in ('ckpt', 'ckpt_old', 'ckpt_new', 'qtensors'):
+            disk.safe_rmtree(args.work / name, model_dir=args.model, work_dir=args.work)
 
 
 def quality(args):
@@ -943,7 +944,7 @@ def main():
     sub = p.add_subparsers(dest='command', required=True)
     build = sub.add_parser('build-ext', help='ROCm / CUDA 拡張をビルドして検証')
     build.add_argument('--backend', choices=['auto', 'rocm', 'cuda'], default=None)
-    c = sub.add_parser('convert', aliases=['quantize'], help='モデルを量子化して検証')
+    c = sub.add_parser('convert', aliases=['quantize'], allow_abbrev=False, help='モデルを量子化して検証')
     c.add_argument('--backend', choices=['auto', 'rocm', 'cuda'], default=None)
     for name in ('model', 'output', 'work'):
         c.add_argument('--' + name, type=Path, required=False)
