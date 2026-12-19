@@ -432,6 +432,29 @@ void test_validation_errors() {
     }
 }
 
+void test_high_ar_concurrencies() {
+    SuiteOptions opts;
+    std::string err;
+    check(load_suite_spec_json(
+              R"({"model_dir":"/m","cases":[{"kind":"serve","mode":"ar","concurrencies":[128,256,512,2048,4096,8192]}]})",
+              opts, err),
+          "accept high AR concurrencies");
+    check(opts.cases.size() == 1u && opts.cases[0].serve.concurrencies.size() == 6u &&
+              opts.cases[0].serve.concurrencies[0] == 128 &&
+              opts.cases[0].serve.concurrencies[1] == 256 &&
+              opts.cases[0].serve.concurrencies[2] == 512 &&
+              opts.cases[0].serve.concurrencies[3] == 2048 &&
+              opts.cases[0].serve.concurrencies[4] == 4096 &&
+              opts.cases[0].serve.concurrencies[5] == 8192,
+          "high AR concurrencies values");
+
+    SuiteOptions bad;
+    check(!load_suite_spec_json(
+              R"({"model_dir":"/m","cases":[{"kind":"serve","mode":"ar","concurrencies":[8193]}]})",
+              bad, err) && !err.empty(),
+          "reject concurrency above high AR limit");
+}
+
 void test_sha256_and_early_stop() {
     check(sha256_hex("", 0) ==
               "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -569,6 +592,7 @@ int main() {
     test_serve_spec_and_multigpu();
     test_cli_override_and_shorthand_cases();
     test_validation_errors();
+    test_high_ar_concurrencies();
     test_sha256_and_early_stop();
     test_report_serialization();
     if (g_failures != 0) {

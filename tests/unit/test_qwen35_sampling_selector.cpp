@@ -118,6 +118,23 @@ int main() {
     expect(select_sampling_implementation(mk(248320u, 16, 16, 1000u)), C, 0,
            "allgreedy scratch insufficient");
 
+    expect(select_sampling_implementation(mk(120818u, 65, 65, 0u)), S, 0,
+           "hunyuan allgreedy high batch single block");
+    expect(select_sampling_implementation(mk(120818u, 256, 256, 0u)), S, 0,
+           "hunyuan allgreedy high batch");
+    expect(select_sampling_implementation(mk(120818u, 8192, 8192, 0u)), S, 0,
+           "hunyuan allgreedy high batch max");
+    expect(select_sampling_implementation(mk(120818u, 8193, 8193, 0u)), C, 0,
+           "hunyuan allgreedy above high batch max");
+    expect(select_sampling_implementation(mk(120818u, 128, 64, 0u)), S, 0,
+           "hunyuan mixed high batch single block");
+    expect(select_sampling_implementation(mk(120818u, 8192, 4096, 0u)), S, 0,
+           "hunyuan mixed high batch max");
+    expect(select_sampling_implementation(mk_stochastic(120818u, 8192, 8192, 8192, 0u)), St, 0,
+           "hunyuan stochastic high batch max");
+    expect(select_sampling_implementation(mk_stochastic(120818u, 8193, 8193, 8193, 0u)), C, 0,
+           "hunyuan stochastic above high batch max");
+
     expect(select_sampling_implementation(mk(248320u, 2, 1, 8192u)), P, 64,
            "mixed out=2 sampled=1");
     expect(select_sampling_implementation(mk(248320u, 8, 4, 8192u)), P, 64,

@@ -23,6 +23,8 @@ namespace {
 
 using nlohmann::json;
 
+constexpr int kMaxServeConcurrencies = 8192;
+
 constexpr std::array<uint32_t, 64> kSha256K = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -289,7 +291,7 @@ bool json_get_concurrencies(const json& val, std::vector<int>& out) {
     out.clear();
     if (val.is_number_integer()) {
         int c = 0;
-        if (!json_get_int(val, c) || c < 1 || c > 64) return false;
+        if (!json_get_int(val, c) || c < 1 || c > kMaxServeConcurrencies) return false;
         out = {c};
         return true;
     }
@@ -298,7 +300,7 @@ bool json_get_concurrencies(const json& val, std::vector<int>& out) {
         parsed.reserve(val.size());
         for (const auto& item : val) {
             int c = 0;
-            if (!json_get_int(item, c) || c < 1 || c > 64) return false;
+            if (!json_get_int(item, c) || c < 1 || c > kMaxServeConcurrencies) return false;
             parsed.push_back(c);
         }
         out = std::move(parsed);
@@ -308,7 +310,7 @@ bool json_get_concurrencies(const json& val, std::vector<int>& out) {
         std::vector<int> parsed;
         if (!parse_int_list_string(val.get<std::string>(), parsed)) return false;
         for (int c : parsed) {
-            if (c < 1 || c > 64) return false;
+            if (c < 1 || c > kMaxServeConcurrencies) return false;
         }
         out = std::move(parsed);
         return true;
@@ -1014,7 +1016,8 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
                          : (obj.contains("concurrency") ? "concurrency" : nullptr);
     if (conc_key != nullptr) {
         if (!json_get_concurrencies(obj[conc_key], sv.concurrencies)) {
-            error = ctx + " (serve): invalid '" + conc_key + "' (expected 1..64)";
+            error = ctx + " (serve): invalid '" + conc_key + "' (expected 1.." +
+            std::to_string(kMaxServeConcurrencies) + ")";
             return false;
         }
     }
@@ -1704,8 +1707,8 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
         } else if (key == "--max-concurrent-requests") {
             std::string raw;
             if (!need_value(raw) || !parse_int_strict(raw, opts.max_concurrent_requests) ||
-                opts.max_concurrent_requests < 0 || opts.max_concurrent_requests > 64) {
-                if (error.empty()) error = "invalid --max-concurrent-requests (expected 0..64)";
+                opts.max_concurrent_requests < 0 || opts.max_concurrent_requests > kMaxServeConcurrencies) {
+                if (error.empty()) error = "invalid --max-concurrent-requests (expected 0..8192)";
                 return false;
             }
             opts.cli_set.max_concurrent_requests = true;
@@ -2137,7 +2140,8 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
     }
     if (doc.contains("max_concurrent_requests")) {
         int v = 0;
-        if (!json_get_int(doc["max_concurrent_requests"], v) || v < 0 || v > 64) {
+        if (!json_get_int(doc["max_concurrent_requests"], v) || v < 0 ||
+            v > kMaxServeConcurrencies) {
             error = "spec: invalid 'max_concurrent_requests'";
             return false;
         }
