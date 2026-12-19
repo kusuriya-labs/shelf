@@ -813,11 +813,14 @@ async def handle_messages(request: web.Request) -> web.Response:
                 status=404,
             )
         if chat.stream:
-            prepared = await asyncio.to_thread(service.prepare, chat)
-            compute = request.app.get("compute")
-            if isinstance(compute, ReplicaRouter) and not compute.is_alive():
-                raise ComputeUnavailableError("no healthy compute replicas available")
-            return await stream_anthropic_message(request, service, chat, prepared)
+            prepared = await _prepare_chat(service, chat)
+            try:
+                compute = request.app.get("compute")
+                if isinstance(compute, ReplicaRouter) and not compute.is_alive():
+                    raise ComputeUnavailableError("no healthy compute replicas available")
+                return await stream_anthropic_message(request, service, chat, prepared)
+            finally:
+                cleanup_mm_payload(getattr(prepared, "mm_payload_path", None))
         result = await _complete_watching_disconnect(request, service, chat)
         if result is None:
             return web.Response(status=499)

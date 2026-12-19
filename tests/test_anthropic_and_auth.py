@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -336,6 +337,10 @@ class TestAnthropicProtocolParsing(unittest.TestCase):
                 encode_anthropic_message(SimpleNamespace(model="shelf-test"), result)
 
     def test_image_block_base64_converts_to_image_url_part(self):
+        png_data = base64.b64encode(bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02"
+            "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082"
+        )).decode("ascii")
         req = parse_anthropic_request({
             "model": "shelf-test",
             "max_tokens": 64,
@@ -344,7 +349,7 @@ class TestAnthropicProtocolParsing(unittest.TestCase):
                 "content": [
                     {
                         "type": "image",
-                        "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+                        "source": {"type": "base64", "media_type": "image/png", "data": png_data},
                     },
                     {"type": "text", "text": "describe"},
                 ],
@@ -355,7 +360,7 @@ class TestAnthropicProtocolParsing(unittest.TestCase):
         self.assertIsInstance(content, list)
         self.assertEqual(content[0], {
             "type": "image_url",
-            "image_url": {"url": "data:image/png;base64,AAAA"},
+            "image_url": {"url": f"data:image/png;base64,{png_data}"},
         })
         self.assertEqual(content[1], {"type": "text", "text": "describe"})
 
