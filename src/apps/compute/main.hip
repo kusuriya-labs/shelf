@@ -123,7 +123,6 @@ int main(int argc, char** argv) {
     config.tp = static_cast<uint32_t>(opt.tp);
     config.private_target_weights = resolved.private_target_weights;
     config.private_target_lm_head = resolved.private_target_lm_head;
-    config.pipeline_parallel = static_cast<uint32_t>(opt.pipeline_parallel);
     if (shelf::kernel::parse_rotg4_kv_cache_format(
             opt.kv_cache_dtype, config.rotg4_kv_format)) {
         config.kv_cache_dtype = shelf::kernel::KVCacheDType::ROTG4;
@@ -136,11 +135,7 @@ int main(int argc, char** argv) {
     config.verify_weights = opt.verify_weights != 0;
     config.tp_combine_f32 = static_cast<uint32_t>(opt.tp_combine_f32);
     config.decode_backend = opt.decode_backend;
-    if (opt.pipeline_parallel > 1 && opt.prefix_cache_enabled != 0) {
-        fprintf(stderr, "error: --pipeline-parallel does not support prefix cache\n");
-        return 1;
-    }
-    config.prefix_cache = opt.prefix_cache_enabled != 0 && opt.pipeline_parallel == 1;
+    config.prefix_cache = opt.prefix_cache_enabled != 0;
     config.prefix_cache_checkpoints =
         static_cast<uint32_t>(opt.prefix_cache_checkpoints);
     config.prefix_cache_strategy = opt.prefix_cache_strategy == 1

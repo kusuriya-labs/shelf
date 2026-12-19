@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """共通 runtime の E2E 回帰テスト。
 
-共通層へ移した DFlash2 / PrefixCache / TP / PP / RoPE / request 処理が、
+共通層へ移した DFlash2 / PrefixCache / TP / RoPE / request 処理が、
 モデルと設定をまたいで同じ生成列を返すことを確認する。
 
 3 モデル × (DFlash2 有無 × Prefix 有無) をベースに、

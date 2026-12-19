@@ -6,7 +6,6 @@
 #include <shelf/models/common/qwen_hybrid/layer_weights.h>
 #include <shelf/models/common/qwen_hybrid/model_weights.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
-#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/weights/model_load_options.h>
 #include <shelf/weights/weight_loader.h>
 #include <hip/hip_runtime.h>

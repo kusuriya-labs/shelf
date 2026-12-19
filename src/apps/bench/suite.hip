@@ -707,7 +707,6 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     requested.rope_factor = sv.rope_factor;
     requested.max_seq_len = static_cast<uint32_t>(eff_seq);
     requested.tensor_parallel = 1u;
-    requested.pipeline_parallel = 1u;
     requested.mtp = sv.mode == ServeMode::Mtp;
     requested.mtp_drafts = static_cast<uint32_t>(sv.mtp_drafts);
     requested.dflash2 = sv.mode == ServeMode::DFlash2;
@@ -726,7 +725,6 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     config.resolved_ready = true;
     config.devices = opts.devices;
     config.tp = 1u;
-    config.pipeline_parallel = 1u;
     config.mtp = sv.mode == ServeMode::Mtp;
     config.mtp_serve = true;
     config.sampled_ids_only = true;
@@ -1194,7 +1192,6 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
     requested.rope_factor = rope_factor;
     requested.max_seq_len = static_cast<uint32_t>(max_seq_len);
     requested.tensor_parallel = static_cast<uint32_t>(opts.tp);
-    requested.pipeline_parallel = 1u;
     requested.mtp = any_mtp;
     requested.mtp_drafts = static_cast<uint32_t>(max_mtp_drafts);
     requested.dflash2 = any_dflash2;
@@ -1221,7 +1218,6 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
     config.resolved_ready = true;
     config.devices = opts.devices;
     config.tp = static_cast<uint32_t>(opts.tp);
-    config.pipeline_parallel = 1u;
     config.mtp = any_mtp;
     config.mtp_serve = true;
     config.sampled_ids_only = !any_quality;

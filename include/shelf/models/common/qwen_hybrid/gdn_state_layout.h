@@ -3,44 +3,11 @@
 #include <shelf/core/status.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/runtime/parallel/stage_range.h>
 
 #include <cstdint>
 
 namespace shelf {
 namespace qwen_hybrid {
-
-using ::shelf::runtime::PipelineStage;
-
-inline std::uint32_t stage_layer_count(const QwenHybridConfig& config,
-                                       const PipelineStage& stage) {
-    if (!stage.enabled) return static_cast<std::uint32_t>(config.num_hidden_layers);
-    return stage.layers.layer_count();
-}
-
-inline std::uint32_t stage_gdn_layers(const QwenHybridConfig& config,
-                                      const PipelineStage& stage) {
-    if (!stage.enabled) {
-        return static_cast<std::uint32_t>(count_layer_topology(config).gdn_layers);
-    }
-    std::uint32_t count = 0;
-    for (std::uint32_t l = stage.layers.layer_lo; l < stage.layers.layer_hi; ++l) {
-        if (layer_is_gdn(config, l)) ++count;
-    }
-    return count;
-}
-
-inline std::uint32_t stage_attention_layers(const QwenHybridConfig& config,
-                                            const PipelineStage& stage) {
-    if (!stage.enabled) {
-        return static_cast<std::uint32_t>(count_layer_topology(config).attention_layers);
-    }
-    std::uint32_t count = 0;
-    for (std::uint32_t l = stage.layers.layer_lo; l < stage.layers.layer_hi; ++l) {
-        if (!layer_is_gdn(config, l)) ++count;
-    }
-    return count;
-}
 
 inline ::shelf::state::GdnStatePoolLayout make_gdn_state_layout(
     const QwenHybridConfig& config) {
@@ -74,23 +41,6 @@ inline ::shelf::state::GdnStatePoolLayout make_gdn_state_layout_local(
         gdn_layers == 0u ? 1u : gdn_layers,
         2u * local_key_heads * khd + local_value_heads * vhd, kern - 1u,
         local_value_heads, khd, vhd);
-}
-
-inline Result<::shelf::state::GdnStatePoolLayout> make_gdn_state_layout_stage(
-    const QwenHybridConfig& config, const PipelineStage& stage, std::uint32_t tp_size) {
-    if (tp_size == 0) {
-        return Status::invalid_argument("tp_size must be at least 1", __FILE__, __LINE__);
-    }
-    const std::uint32_t kh = config.linear_num_key_heads != 0
-        ? static_cast<std::uint32_t>(config.linear_num_key_heads) : 16u;
-    const std::uint32_t vh = config.linear_num_value_heads != 0
-        ? static_cast<std::uint32_t>(config.linear_num_value_heads) : 16u;
-    if ((kh % tp_size) != 0 || (vh % tp_size) != 0) {
-        return Status::unsupported(
-            "tp requires GDN head counts divisible by tp_size", __FILE__, __LINE__);
-    }
-    return make_gdn_state_layout_local(config, stage_gdn_layers(config, stage),
-                                       kh / tp_size, vh / tp_size);
 }
 
 inline Result<::shelf::state::GdnStatePoolLayout> make_gdn_state_layout_tp(

@@ -50,8 +50,6 @@ using ::shelf::qwen4::load_qwen4_embedding;
 using ::shelf::qwen4::load_qwen4_layer_body;
 using ::shelf::qwen4::load_qwen4_lm_head;
 using ::shelf::qwen4::load_qwen4_mixer;
-using ::shelf::qwen4::qwen4_layer_range;
-using ::shelf::qwen4::Qwen4LayerRange;
 using ::shelf::qwen4::open_qwen4_rank_reader;
 using ::shelf::qwen4::qwen4_alloc_f32;
 using ::shelf::qwen4::qwen4_alloc_i32;
@@ -290,18 +288,19 @@ static bool cpu_has_f16c() {
 
 std::vector<std::string> qwen4exp_rank_logical_names(
     const Qwen4TextConfig& config, std::uint32_t, std::uint32_t,
-    bool load_mtp, bool mtp_only, const ::shelf::runtime::PipelineStage& stage) {
+    bool load_mtp, bool mtp_only) {
     return ::shelf::qwen4::rank_logical_names_for(
-        config, load_mtp, mtp_only, stage);
+        config, load_mtp, mtp_only);
 }
 
 Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
                                                GpuArena& arena,
                                                hipStream_t stream,
                                                const Qwen4ExpLoadOptions& options) {
-    if (options.tp_size != 1u && options.tp_size != 2u && options.tp_size != 4u) {
-        return Status::unsupported("Qwen4Exp load supports tp_size 1, 2 or 4", __FILE__,
-                                   __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(options.tp_size)) {
+        return Status::unsupported(
+            "Qwen4Exp load supports a power-of-two tp_size (1, 2, 4, 8, ...)", __FILE__,
+            __LINE__);
     }
     if (options.tp_rank >= options.tp_size) {
         return Status::invalid_argument("Qwen4Exp tp_rank out of range", __FILE__, __LINE__);
@@ -312,25 +311,12 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
     const bool hybrid = shelf::core::process_runtime_tuning().moe_cpu ||
         (cpu_mode != nullptr && std::strcmp(cpu_mode, "1") == 0);
-    if (hybrid && (options.tp_size != 1 || options.stage.enabled))
+    if (hybrid && options.tp_size != 1)
         return Status::unsupported("CPU MoE requires single-device execution", __FILE__, __LINE__);
     if (hybrid && (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")
                    || !cpu_has_f16c()))
         return Status::unsupported("CPU MoE requires AVX2, FMA and F16C", __FILE__, __LINE__);
     unsigned host_experts = options.moe_host_experts;
-    if (options.stage.enabled && options.tp_size > 1u) {
-        return Status::unsupported(
-            "a pipeline stage of a Qwen4Exp TP rank is not supported", __FILE__, __LINE__);
-    }
-    if (options.stage.enabled && options.load_mtp) {
-        return Status::unsupported(
-            "a pipeline stage does not accept an MTP block", __FILE__, __LINE__);
-    }
-    if (options.stage.enabled &&
-        (options.stage.layers.layer_lo >= options.stage.layers.layer_hi ||
-         options.stage.layers.layer_hi > config.num_hidden_layers)) {
-        return Status::invalid_argument("invalid pipeline stage range", __FILE__, __LINE__);
-    }
 
     const std::uint32_t lm_head_tp_size = options.lm_head_tp_size != 0u
         ? options.lm_head_tp_size
@@ -352,7 +338,6 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     reader_request.load_mtp = options.load_mtp;
     reader_request.mtp_only = options.mtp_only;
     reader_request.verify_quantized_payload_crc = options.verify_quantized_payload_crc;
-    reader_request.stage = options.stage;
     auto opened =
         open_qwen4_rank_reader(model_dir, config, plan, reader_request);
     if (!opened.ok()) return opened.status();
@@ -392,7 +377,6 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
         options.quantize_lm_head_int8_w32 &&
         !(options.tp_size == 1u && ::shelf::qwen4::clef::has_clef_head_files(model_dir));
     rank_options.tp_rank = options.tp_rank;
-    rank_options.stage = options.stage;
     rank_options.tag = "Qwen4Exp";
     Status st = load_qwen4_rank_body(reader, config, rank_options, weight_options, arena,
                                      stream, out, emit_ffn);
@@ -492,10 +476,8 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
         }
     }
 
-    Status valid = options.stage.enabled
-        ? validate_qwen4exp_stage(out, config, options.stage)
-        : validate_qwen4exp_rank(out, config, options.tp_size, options.tp_rank,
-                                 lm_head_tp_size, lm_head_tp_rank);
+    Status valid = validate_qwen4exp_rank(out, config, options.tp_size, options.tp_rank,
+                                          lm_head_tp_size, lm_head_tp_rank);
     if (!valid.ok()) return valid;
     return out;
 }
@@ -710,9 +692,10 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
                               std::uint32_t tp_rank,
                               std::uint32_t lm_head_tp_size,
                               std::uint32_t lm_head_tp_rank) {
-    if (tp_size != 1u && tp_size != 2u && tp_size != 4u) {
-        return Status::unsupported("Qwen4Exp validation supports tp_size 1, 2 or 4", __FILE__,
-                                   __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(tp_size)) {
+        return Status::unsupported(
+            "Qwen4Exp validation supports a power-of-two tp_size (1, 2, 4, 8, ...)", __FILE__,
+            __LINE__);
     }
     if (tp_rank >= tp_size) {
         return Status::invalid_argument("Qwen4Exp validation tp_rank out of range", __FILE__,
@@ -778,9 +761,10 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
         lm_head_tp_size != 0u ? lm_head_tp_size : tp_size;
     const std::uint32_t eff_lm_head_tp_rank =
         lm_head_tp_size != 0u ? lm_head_tp_rank : tp_rank;
-    if (eff_lm_head_tp_size != 1u && eff_lm_head_tp_size != 2u && eff_lm_head_tp_size != 4u) {
-        return Status::unsupported("Qwen4Exp validation supports lm_head_tp_size 1, 2 or 4",
-                                   __FILE__, __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(eff_lm_head_tp_size)) {
+        return Status::unsupported(
+            "Qwen4Exp validation supports a power-of-two lm_head_tp_size (1, 2, 4, 8, ...)",
+            __FILE__, __LINE__);
     }
     if (eff_lm_head_tp_rank >= eff_lm_head_tp_size) {
         return Status::invalid_argument("Qwen4Exp validation lm_head_tp_rank out of range",
@@ -953,30 +937,6 @@ Status validate_qwen4exp_rank(const Qwen4ExpRankWeights& weights,
     }
     return Status::make_ok();
 }
-
-Status validate_qwen4exp_stage(const Qwen4ExpRankWeights& weights,
-                               const Qwen4TextConfig& config,
-                               const ::shelf::runtime::PipelineStage& stage) {
-    if (weights.layers.size() != config.num_hidden_layers)
-        return Status::invalid_argument("Qwen4Exp stage layer count mismatch", __FILE__,
-                                        __LINE__);
-    const bool load_embed = stage.first();
-    const bool load_final = stage.last(config.num_hidden_layers);
-    if ((weights.embed_tokens.rows != 0u) != load_embed ||
-        (weights.lm_head.rows != 0u) != load_final)
-        return Status::invalid_argument("Qwen4Exp stage head presence mismatch", __FILE__,
-                                        __LINE__);
-    const std::size_t lo = stage.layer_lo();
-    const std::size_t hi = stage.layer_hi();
-    for (std::size_t layer = 0; layer < weights.layers.size(); ++layer) {
-        const bool present = weights.ffn[layer].router.rows != 0u;
-        if (present != (layer >= lo && layer < hi))
-            return Status::invalid_argument("Qwen4Exp stage layer presence mismatch", __FILE__,
-                                            __LINE__);
-    }
-    return Status::make_ok();
-}
-
 
 }  // namespace exp
 }  // namespace qwen4

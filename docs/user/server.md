@@ -55,9 +55,9 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 
 ## 画像入力（Qwen4 Vision / オプトイン）
 
-`--vision`（または環境変数 `SHELF_VISION=1`、`--no-vision` / `SHELF_DISABLE_VISION=1` で明示無効化）を指定し、ビジュアル重み（`model.visual.*`）を持つ Qwen4 系チェックポイントを単一 GPU（`TP=1, PP=1`）・MTP 有効・DFlash2 無効・最適化ディスパッチ有効の構成で起動すると、`POST /v1/chat/completions` の `user` メッセージで `{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,..."}}` を受け付ける。
+`--vision`（または環境変数 `SHELF_VISION=1`、`--no-vision` / `SHELF_DISABLE_VISION=1` で明示無効化）を指定し、ビジュアル重み（`model.visual.*`）を持つ Qwen4 系チェックポイントを単一 GPU（`TP=1`）・MTP 有効・DFlash2 無効・最適化ディスパッチ有効の構成で起動すると、`POST /v1/chat/completions` の `user` メッセージで `{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,..."}}` を受け付ける。
 
-- **機能確認**: `GET /v1/models` の各モデル要素に `capabilities.vision`（compute が実際に画像を受理できるかどうか）を返す。未対応構成（`TP>1`・`PP>1`・DFlash2・非 MTP・grammar/構造化出力併用・テキスト専用モデル）で画像を送ると、SSE ヘッダー送信前に HTTP 400 を返す。
+- **機能確認**: `GET /v1/models` の各モデル要素に `capabilities.vision`（compute が実際に画像を受理できるかどうか）を返す。未対応構成（`TP>1`・DFlash2・非 MTP・grammar/構造化出力併用・テキスト専用モデル）で画像を送ると、SSE ヘッダー送信前に HTTP 400 を返す。
 - **許可形式と安全性**: 外部 URL（`http://` / `https://` / `file://` 等）は SSRF 防止のため拒否する。許可 MIME は `image/png`、`image/jpeg`（`image/jpg`）、`image/webp`、`image/gif`、`image/bmp` で、実際の画像マジック／形式と宣言 MIME が一致しない場合は HTTP 400 で拒否する。アニメーション GIF / WebP は先頭フレーム（frame 0）のみを使用する。
 - **サイズ・展開上限**: HTTP 本文全体の上限は 16 MiB（単一画像のデコード後上限は 20 MiB だが、Base64 膨張により HTTP 経由では約 12 MiB 未満で先に本文上限 413 に達する）。RGB 展開前に画像ヘッダーを検査し、1 リクエストあたり既定で最大 16 枚（`SHELF_VISION_MAX_IMAGES`）、1 枚最大 3,600 万画素（`SHELF_VISION_MAX_IMAGE_SOURCE_PIXELS`）、合計最大 6,400 万画素（`SHELF_VISION_MAX_SOURCE_PIXELS`）、総パッチ数最大 16,384（`SHELF_VISION_MAX_PATCHES`）、および展開後プロンプト長が `max_seq_len` 未満であることを検証する。環境変数で上限を引き上げても、最大 64 枚、総パッチ数 65,536 までとする。上限超過や破損画像（Pillow の過大画像例外を含む）は HTTP 400 を返す。
 - **一時ファイル管理**: 前処理済みペイロードは 要求ごとの専用ディレクトリ（`0700`）内に排他的 `0600` で作成され、応答完了・エラー・クライアント切断・準備中キャンセルのいずれでも即時削除する。
@@ -108,7 +108,7 @@ Ready.
 最小引数起動（`--model-dir` のみ）では、C++ `shelf-compute` の単一既定解決器（Single Source of Truth）が実ユーザー向けの推奨構成を自動選択し、`shelf-server` は明示上書きのみを転送して `pong.capabilities` から確定値を反映する。
 
 - **KV キャッシュ（`--kv-cache-dtype auto`）**: `shelf-compute` が RotG4 対応モデル（`Qwen4`・`Qwen3.8-Flash-Next`・`Qwen3.8`・`Qwen3.5` の `head_dim=256`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時も同じ）、`Hy4-flash` で `octave`、`Mistral 5` で `rotg4:k4v4:s16`（非対応の設定では `bf16`）、非対応モデル（`PLaMo 3`・`Hy-MT3` 等）で `bf16` を自動選択する。
-- **MTP 投機デコード（既定 `auto`）**: `shelf-compute` がチェックポイント内の内蔵 MTP 重みと競合設定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独 / `--ngram-cache` / `--pipeline-parallel > 1` 等）を検査し、対応構成で自動有効化する（`--no-mtp` または `--mtp-drafts 0` で無効化、`--mtp` / `--mtp-drafts N > 0` で強制有効化）。
+- **MTP 投機デコード（既定 `auto`）**: `shelf-compute` がチェックポイント内の内蔵 MTP 重みと競合設定（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独 / `--ngram-cache` 等）を検査し、対応構成で自動有効化する（`--no-mtp` または `--mtp-drafts 0` で無効化、`--mtp` / `--mtp-drafts N > 0` で強制有効化）。
 - **GPU-MCU（既定は `SHELF_MCU=auto`）** — `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、Linux DRM で画面出力がないと確認できたときに GPU-MCU を有効にする。対象 GPU の PCI BDF と一致する DRM カードで、Writeback を除くコネクタが 1 件以上あり、すべての `enabled` が `disabled` の場合が該当する。画面出力がある場合や判定できない場合は無効にし、標準エラー出力に一度だけ案内を表示する。16 WGP の `gfx1200` では `SHELF_MCU=1` を指定しても起動しない。詳細は [env_vars.md](env_vars.md) を参照。
 - **コンテキスト長（`--max-seq-len auto`）**: モデルのネイティブ上限と `131072` の小さい方を目標とし（`PLaMo 3` は `2048`、`Mistral 5` は最大 `4096`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小する。
 - **複数 GPU の自動選択** — 並列フラグを省略すると、同じ版の `shelf-compute --resolve-parallel` に問い合わせ、モデルと GPU 枚数に合う TP 数で子プロセスを起動する。起動バナーと `/v1/meta` の `tensor_parallel`、`parallel_mode` で確認できる。[モデルごとの条件](multi-gpu.md)を参照。
@@ -170,10 +170,9 @@ SHELF_MCU=1 ./build/shelf-server \
 | `--answer-reserve-tokens ANSWER_RESERVE_TOKENS` | default answer token reserve kept when a thinking budget is active (default 2048) |
 | `--reasoning-close-mode {soft,hard}` | how to close thinking at reasoning_budget_tokens: soft or hard (default soft) |
 | `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 1.125 GiB (default auto) |
-| `--device DEVICE` | comma separated GPU devices, one per rank; when parallel flags are omitted and multiple GPUs are given, automatically selects TP on supported models; otherwise count must match data_parallel * pipeline_parallel * tensor_parallel (default 0; auto-assigned 0..N-1 when --data-parallel > 1) |
+| `--device DEVICE` | comma separated GPU devices, one per rank; when parallel flags are omitted and multiple GPUs are given, automatically selects TP on supported models; otherwise count must match data_parallel * tensor_parallel (default 0; auto-assigned 0..N-1 when --data-parallel > 1) |
 | `--data-parallel N, --dp N` | number of independent compute replicas routed by prefix affinity and load (default 1) |
-| `--tensor-parallel {1,2,4}, --tp {1,2,4}` | tensor parallel size forwarded to compute (default 1; auto on multi-GPU when omitted) |
-| `--pipeline-parallel {1,2,4}, --pp {1,2,4}` | pipeline parallel size forwarded to compute (default 1) |
+| `--tensor-parallel N, --tp N` | tensor parallel size: a power of two (1, 2, 4, 8, ...); forwarded to compute (default 1; auto on multi-GPU when omitted) |
 | `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| octave \| rotg4[:k4v4\|k5v4][:s16] (default auto; resolved by shelf-compute) |
 | `--mtp-kv-cache-dtype MTP_KV_CACHE_DTYPE` | Mistral 5 MTP KV cache dtype: auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] |
 | `--kv-vram-tokens KV_VRAM_TOKENS` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
@@ -326,7 +325,7 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 
 ## MTP speculative decoding
 
-内蔵 MTP block（`mtp.*`）を持つ対応モデルでは、競合する投機オプション（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成（`--pipeline-parallel > 1` 等）がなければ起動時に自動有効化される。Qwen3.5 系の Dense はレプリカごとに単一 GPU の場合に限り自動有効化する。`--loop-adapter` を使う場合は `--loop-depth 1` が必要となる。明示的に有効化する場合は `--mtp`、MTP だけを無効にする場合は `--no-mtp` を指定する。`--mtp` と `--dflash2-model-dir` は排他的である。
+内蔵 MTP block（`mtp.*`）を持つ対応モデルでは、競合する投機オプション（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成がなければ起動時に自動有効化される。Qwen3.5 系の Dense はレプリカごとに単一 GPU の場合に限り自動有効化する。`--loop-adapter` を使う場合は `--loop-depth 1` が必要となる。明示的に有効化する場合は `--mtp`、MTP だけを無効にする場合は `--no-mtp` を指定する。`--mtp` と `--dflash2-model-dir` は排他的である。
 
 - server の MTP は複数 request を同時に保持する。dense など QSA / PLE を持たない
   target は active な request の verify を 4 request / 32 行ずつの chunk にまとめて
@@ -440,7 +439,7 @@ Kubernetes の readiness probe などに使う。
 複数の GPU で独立した `shelf-compute` レプリカを並列起動し、単一の HTTP エンドポイントから
 Prefix アフィニティ＋最小負荷ルーティングで振り分ける。
 
-- `--device` の GPU 数は `data_parallel * pipeline_parallel * tensor_parallel` と一致させる（重複不可）。`--data-parallel > 1` で `--device` を省略すると `0..N-1` を自動割り当てする。
+- `--device` の GPU 数は `data_parallel * tensor_parallel` と一致させる（重複不可）。`--data-parallel > 1` で `--device` を省略すると `0..N-1` を自動割り当てする。
 - デバイスは先頭から連続するグループに分割されるため、PCIe スイッチ局所性を維持できる。例: `--data-parallel 2 --tensor-parallel 2 --device 0,1,2,3` ではレプリカ 0 が `0,1`、レプリカ 1 が `2,3` を担当する。
 - `--max-concurrent-requests` は **1 レプリカあたり** の同時実行上限であり、クラスタ全体の上限は `data_parallel * max_concurrent_requests` である。
 - `--spec-verify-budget` と `--spec-budget-policy` は全レプリカに同じ値を渡す。行予算と自動 AR 切り替えの並列数はレプリカごとに計算する。要求数が行予算を上回る場合も各要求のアンカーは 1 行を使い、ドラフトの割り当ては 0 になる。
@@ -521,7 +520,7 @@ curl http://127.0.0.1:8000/v1/meta
 | `inference_budget` | 推論予算。`tokens`（`--inference-budget-tokens`）、`large_context_tokens`、`large_context_inference_budget_tokens`、`reasoning_budget_tokens` / `answer_reserve_tokens` / `thinking_budget_tokens` / `reasoning_close_mode` |
 | `sampling` | サーバー既定の `default_presence_penalty`（Qwen4・Qwen3.8-Flash-Next は `1.5`、その他は `0.0`）および思考終了後の `default_post_thinking_presence_penalty` |
 | `arena_gib` | `--arena-gib`（`"auto"` または数値 GiB） |
-| `device` / `tensor_parallel` / `pipeline_parallel` | `--device` / `--tensor-parallel` / `--pipeline-parallel` |
+| `device` / `tensor_parallel` | `--device` / `--tensor-parallel` |
 | `kv_cache_dtype` / `kv_cache_dtype_mode` | 解決済みの KV cache dtype と解決モード（`"auto"` または `"explicit"`） |
 | `mtp_kv_cache_dtype` | Mistral 5 で確保した MTP KV 形式。MTP 未ロード時は `disabled` |
 | `spec_verify_budget` / `spec_budget_policy` | Mistral 5 のレプリカごとの検証行予算（0 は自動）と割り当て方針 |
@@ -878,7 +877,7 @@ page を refcount 付きで共有し、GDN state だけを page 単位で保持�
 `--prefix-cache` / `--prefix-cache-checkpoints` / `--prefix-cache-strategy` /
 `--prefix-cache-policy` / `--prefix-cache-save-interval`（既定 `4096`）および単一 GPU・単一レプリカ時の
 `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` は `shelf-compute` へ転送される。
-`--kv-tier-dir` は TP、PP、DP がすべて 1 で、プレフィックスキャッシュが有効な場合に使える。Hy4-flash は対象外。
+`--kv-tier-dir` は TP と DP がすべて 1 で、プレフィックスキャッシュが有効な場合に使える。Hy4-flash は対象外。
 容量だけの指定はできない。容量の範囲、ビルドと RotG4 の条件は [compute の設定](compute.md) を参照。
 `GET /v1/meta` の `prefix_cache_strategy` / `prefix_cache_policy` /
 `prefix_cache_checkpoints` / `prefix_cache_checkpoints_mode` /

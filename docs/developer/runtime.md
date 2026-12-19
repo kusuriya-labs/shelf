@@ -80,7 +80,7 @@ shelf::qwen35::execute_batch(executor, batch, stream)
 | `GdnStatePool` | `LocalRuntime` | GDN linear attention state GPU buffer |
 | `SequenceSlotPool` | `LocalRuntime` | sequence slot GPU buffer |
 | `Executor` | `LocalRuntime` | ProgramSet / GPU scratch / submission state。RAII + 明示shutdown |
-| `LocalRuntime` | `ComputeSession` / `TpRankRuntime` / `PipelineStageRuntime` | 物理 GPU ごとの device / arena / stream 借用、3 つの pool、executor、resolved memory plan。copy / move 不可 |
+| `LocalRuntime` | `ComputeSession` / `TpRankRuntime` | 物理 GPU ごとの device / arena / stream 借用、3 つの pool、executor、resolved memory plan。copy / move 不可 |
 | `PrefixCache` | app | compute アプリが所有する radix prefix KV（active KV pool の page sharing）と GDN state / ring の shadow slot。`lookup` / `save_*` / `restore` / 明示 `shutdown` |
 | `DFlash2Executor` / `DFlash2SpecBatchContext` | app | DFlash2 drafter と共有 batch scratch。serve 終了時に明示 shutdown。`ContinuousBatcher` へは非所有ポインタで bind する |
 | `DFlash2ContextState` / `DFlash2SpecDecoder` | `RuntimeRequest`（`ContinuousBatcher`） | DFlash2 request の sequence state と decoder。admission で作成し `finish_request` で解放する |
@@ -89,13 +89,13 @@ shelf::qwen35::execute_batch(executor, batch, stream)
 `PrefixCache` は非所有ポインタ参照である（`set_prefix_cache` で渡し、
 所有権は session に残す）。
 destroy順序は session が決定的に管理する。新規 request を止め、`PrefixCache::shutdown`、
-batcher、TP worker / PP stage、`LocalRuntime::shutdown`、`GpuMemoryManager::shutdown` の順で
+batcher、TP worker、`LocalRuntime::shutdown`、`GpuMemoryManager::shutdown` の順で
 解放する。`PrefixCache::shutdown` は必ず arena より前に実行する。
 
 ## GpuMemoryManager
 
 `GpuMemoryManager` は physical device ごとに 1 つの `GpuArena` と 1 つの
-`hipStream_t` を所有し、PP / TP の実行者へ貸し出す。実行者は arena も stream も
+`hipStream_t` を所有し、TP の実行者へ貸し出す。実行者は arena も stream も
 生成も破棄もしない。
 
 - `GpuMemoryManager::create(devices, capacity_bytes)` が全 device の arena と stream を
@@ -103,8 +103,7 @@ batcher、TP worker / PP stage、`LocalRuntime::shutdown`、`GpuMemoryManager::s
   引いた auto。
 - `arena_for(device)` / `stream_for(device)` は所有権を移さないハンドルを返す。
 - `shutdown()` は stream → arena の順で全リソースを解放し、最初の失敗を返す。
-- `LocalRuntime` / `TpRankRuntime` / `TpCoordinator` / `PipelineStageRuntime` /
-  `PipelineParallelCoordinator` は config で受け取った arena / stream / manager だけを使う。
+- `LocalRuntime` / `TpRankRuntime` / `TpCoordinator` は config で受け取った arena / stream / manager だけを使う。
   `GpuArena::create()` と `hipStreamCreate()` は `GpuMemoryManager` だけが呼ぶ。
 - manager は coordinator と executor より長生きしなければならない。
   compute は全 executor / coordinator を破棄した後に `shutdown()` を呼ぶ。
@@ -121,8 +120,8 @@ batcher、TP worker / PP stage、`LocalRuntime::shutdown`、`GpuMemoryManager::s
 
 `Qwen35RuntimeConfig::arena_bytes == 0` は auto である。compute は起動時に
 `GpuMemoryManager` を作り、manager が device ごとに `hipMemGetInfo` を 1 回呼んで
-空き VRAM から 1.125 GiB（1152 MiB）を引いた値を arena の容量にする。同じ容量が PP / TP の
-全 stage / rank に貸し出される（device ごとの空きが違えば容量も違う）。
+空き VRAM から 1.125 GiB（1152 MiB）を引いた値を arena の容量にする。同じ容量が TP の
+全 rank に貸し出される（device ごとの空きが違えば容量も違う）。
 
 追加の P2P 予約がある場合はその分も差し引く。余白を確保できない場合、追加予約がなければ空き容量の半分を使い、追加予約があればエラーを返す。
 
@@ -180,7 +179,7 @@ MEMORY_PLAN tp rank N executor footprint: xx.xx GiB (reserve xx.xx GiB)
 
 内訳の支配項は program workspace（選択した row bucket の `program.workspace.total_bytes`
 + scratch + attention partials）である。単一 GPU（`ComputeSession::initialize`）・
-TP（`TpRankRuntime::create`）・PP（`PipelineStageRuntime::create`）の各経路は、
+TP（`TpRankRuntime::create`）の各経路は、
 `plan_executor`（host 上の graph lowering + `build_program_set` +
 `build_tp_execution_schedule` + upper-bound `arena_bytes` 計算）を KV pool 確保前に
 実行して実測値 `plan.arena_bytes` を得るため、auto 時の実行時見積もりにヒューリスティック
@@ -188,7 +187,7 @@ TP（`TpRankRuntime::create`）・PP（`PipelineStageRuntime::create`）の各�
 
 `ExecutorPlan::arena_bytes` が executor の必要容量の唯一の正本である。`plan_executor` が
 同じ shape から算出し、`create_executor_from_plan` がその範囲で arena を消費する。
-Single / TP / PP の各経路はこの値だけを使い、family 別の概算式で必要量を計算しない。
+Single / TP の各経路はこの値だけを使い、family 別の概算式で必要量を計算しない。
 
 ### Local runtime lifecycle
 
@@ -204,8 +203,8 @@ Single / TP / PP の各経路はこの値だけを使い、family 別の概算�
 
 Single は GDN pool を drafter reserve の計算に先に必要とするため state pool を prepare 前に
 作成する。`finalize_local_runtime` は既存 pool を再利用し、二重所有しない。
-TP rank と PP stage も同じ 3 関数を使い、`TpCoordinator` / `PipelineParallelCoordinator` は
-rank / stage の実行順序と通信だけを管理する。
+TP rank も同じ 3 関数を使い、`TpCoordinator` は
+rank の実行順序と通信だけを管理する。
 
 ```cpp
 auto prepared = runtime::prepare_local_runtime(std::move(request));
@@ -271,9 +270,8 @@ KV budget、page 数、usable pages / tokens を返す。すでに `arena_used` 
 再度 reserve に足さない。
 
 トポロジ差は `MemoryTopology` の policy だけで表現する。single は明示 workspace と
-compile 済み必要量の大きい方を使い、TP/PP は明示値を優先する。PP だけが
-2 GiB の KV safety margin を持つ。single と PP は明示 page 数をそのまま使い、
-TP だけが budget を超える page 数を拒否する。
+compile 済み必要量の大きい方を使い、TP は明示値を優先する。single は明示 page 数を
+そのまま使い、TP だけが budget を超える page 数を拒否する。
 
 ```cpp
 auto decision = shelf::runtime::plan_memory_budget(inputs, topology);
@@ -302,11 +300,9 @@ auto decision = shelf::runtime::plan_memory_budget(inputs, topology);
 `TpRankMemoryPlan` はこの型の別名であり、`required` / `left` / `prefix cache` の
 計算式を経路ごとに持たない。
 
-分散実行では `topology_capacity` が各 rank / stage の usable 容量を突き合わせ、共有できる
+分散実行では `topology_capacity` が各 rank の usable 容量を突き合わせ、共有できる
 容量を最小値として返す。usable tokens が物理 pages（sink page を除く）と一致しない member は
-`invalid_state` で拒否する。PP の後続 stage は stage 0 の page 数を引き継ぎ、
-`check_inherited_pages` が自分の実 budget（safety margin を除く）に収まるか検証する。
-TP coordinator は `usable_kv_tokens()` で全 rank が共有できる容量を公開する。
+`invalid_state` で拒否する。TP coordinator は `usable_kv_tokens()` で全 rank が共有できる容量を公開する。
 
 auto で `required` が `available` を超えるときは、`runtime workspace` を
 KV と drafter を引いた残りへ縮小する。128 MiB を下回る場合は model load 前に
@@ -362,7 +358,6 @@ Cold 側の mmap 領域はここには含まれない。指定しない場合は
 は `--moe-host-experts` で VRAM から host へ移した冷たい routed expert の plane で、
 rank ごとの合計を出す。`prefix checkpoint` は prefix cache が保持する
 checkpoint の全 rank 分で、`MEMORY_PLAN host memory` の `total` はこれら全項目の合計である。
-pipeline parallel では `MEMORY_PLAN host memory pipeline=N` の見出しで stage ごとに出す。
 
 配置が VRAM 側の項目は `MEMORY_PLAN mode=auto` の表に含まれる。`target weights` は
 weight load 直後の arena 使用量なので、offload と一緒に作られる `expert_slot_map` や

@@ -1,6 +1,7 @@
 #include "suite_spec.h"
 
 #include <shelf/runtime/loop_gate.h>
+#include <shelf/runtime/parallel/parallel_topology.h>
 
 #include <nlohmann/json.hpp>
 
@@ -1470,7 +1471,7 @@ void print_suite_usage(FILE* out) {
         "  --case SPEC                  inline case as JSON object or kind:k=v,... (repeatable)\n"
         "  --json-out PATH              write structured JSON report to PATH (default stdout; - for stdout)\n"
         "  --device LIST                comma separated GPUs, one per TP rank (default 0; e.g. --device 0,1)\n"
-        "  --tensor-parallel N          tensor parallel degree 1 | 2 | 4 (default 1)\n"
+        "  --tensor-parallel N          tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1)\n"
         "  --arena-gib N                VRAM arena limit in GiB or auto (default auto = free VRAM minus 1.125 GiB)\n"
         "  --page-tokens N              default KV page size in tokens (default 16)\n"
         "  --kv-cache-dtype SPEC        default KV cache dtype: bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
@@ -1612,9 +1613,9 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
             opts.cli_set.devices = true;
         } else if (key == "--tensor-parallel" || key == "--tp") {
             std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.tp) ||
-                (opts.tp != 1 && opts.tp != 2 && opts.tp != 4)) {
-                if (error.empty()) error = "invalid --tensor-parallel (expected 1, 2 or 4)";
+            if (!need_value(raw) || !parse_int_strict(raw, opts.tp) || opts.tp < 1 ||
+                !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(opts.tp))) {
+                if (error.empty()) error = "invalid --tensor-parallel (expected a power of two: 1, 2, 4, 8, ...)";
                 return false;
             }
             opts.cli_set.tp = true;
@@ -2026,7 +2027,8 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
                        : (doc.contains("tp") ? "tp" : nullptr);
     if (tp_key != nullptr) {
         int tp = 0;
-        if (!json_get_int(doc[tp_key], tp) || (tp != 1 && tp != 2 && tp != 4)) {
+        if (!json_get_int(doc[tp_key], tp) || tp < 1 ||
+            !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(tp))) {
             error = std::string("spec: invalid '") + tp_key + "'";
             return false;
         }
@@ -2430,8 +2432,9 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
         return false;
     }
     const int world_size = opts.tp;
-    if (world_size < 1 || world_size > 4) {
-        error = "tensor_parallel must be between 1 and 4";
+    if (world_size < 1 ||
+        !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(world_size))) {
+        error = "tensor_parallel must be a power of two (1, 2, 4, 8, ...)";
         return false;
     }
     if (opts.devices.size() != static_cast<std::size_t>(world_size)) {

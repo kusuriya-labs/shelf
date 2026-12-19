@@ -146,9 +146,6 @@ void test_config_and_policy(const fs::path& root) {
               "validate_model_runtime_options accepts 1M + MTP");
         check(resolved.value().mtp_drafts == 2u,
               "Qwen4-35B-A3B 1-layer MTP auto-defaults mtp_drafts to 2");
-        check(shelf::models::pipeline_hidden_width(model_dir.string(),
-                                                   resolved.value().model_class) == 8192u,
-              "pipeline_hidden_width == 4 * 2048 == 8192");
     }
     {
         auto req_explicit = req;

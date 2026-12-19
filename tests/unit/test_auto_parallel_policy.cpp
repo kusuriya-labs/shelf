@@ -194,9 +194,6 @@ void test_compute_cli(const fs::path& root) {
     check(p == 0 && r == 0 && v == shelf::app::kComputeParseError && !opt.parallel_auto,
           "cli explicit --tensor-parallel 1 not overridden");
 
-    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1,2",
-             "--pipeline-parallel", "3"}, opt, p, r, v);
-    check(v == 0 && !opt.parallel_auto && opt.pipeline_parallel == 3, "explicit PP=3");
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", " 02 , 0 "}, opt, p, r, v);
     check(v == 0 && opt.devices == std::vector<int>{2, 0} && opt.tp == 2, "device order and spaces");
     for (const char* invalid : {"-0", "-1", "0,", ",1", "0,,1", "0,  ", "0,+1", "65536", "0,00"}) {
@@ -205,14 +202,20 @@ void test_compute_cli(const fs::path& root) {
     }
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0"}, opt, p, r, v);
     check(v == 0 && !opt.parallel_auto && opt.tp == 1, "single explicit device");
-    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1",
-             "--pipeline-parallel", "2"}, opt, p, r, v);
-    check(v == 0 && !opt.parallel_auto && opt.pipeline_parallel == 2, "explicit PP=2");
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,0"}, opt, p, r, v);
     check(r == shelf::app::kComputeParseError, "cli duplicate devices rejected");
 
     run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1,2"}, opt, p, r, v);
     check(r == shelf::app::kComputeParseError, "cli 3 GPUs rejected");
+    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1,2,3,4,5,6,7",
+             "--tensor-parallel", "8"}, opt, p, r, v);
+    check(v == 0 && opt.tp == 8, "cli power-of-two TP=8 accepted");
+    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1,2",
+             "--tensor-parallel", "3"}, opt, p, r, v);
+    check(v == shelf::app::kComputeParseError, "cli non-power-of-two TP rejected");
+    run_cli({"shelf-compute", "--model-dir", q4.string(), "--device", "0,1",
+             "--pipeline-parallel", "2"}, opt, p, r, v);
+    check(p == shelf::app::kComputeParseError, "cli pipeline-parallel option removed");
 }
 
 void test_hy4_topology() {

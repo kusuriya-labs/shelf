@@ -273,7 +273,6 @@ shelf_add_test(NAME test_canonical_partition SOURCE unit/test_canonical_partitio
 shelf_add_test(NAME test_fp8_frag_layout SOURCE unit/test_fp8_frag_layout.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_quant_format)
 shelf_add_test(NAME test_qwen35_tensor_parallel_plan SOURCE unit/test_qwen35_tensor_parallel_plan.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_qwen35_tp_context SOURCE unit/test_qwen35_tp_context.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
-shelf_add_test(NAME test_qwen35_pipeline_stage SOURCE unit/test_qwen35_pipeline_stage.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_tp_reduction SOURCE unit/test_tp_reduction.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 target_include_directories(test_tp_reduction PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_tp_argmax SOURCE unit/test_tp_argmax.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
@@ -441,7 +440,6 @@ shelf_add_test(NAME test_dflash2_attention_ring SOURCE unit/test_dflash2_attenti
 shelf_add_test(NAME test_dflash2_radix_topn SOURCE unit/test_dflash2_radix_topn.hip LABELS "gpu1;required" TIMEOUT 900 GPU_COUNT 1 GPU_COST_GB 3 LIBRARIES shelf_qwen35_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_qwen35_mtp_lowering SOURCE unit/test_qwen35_mtp_lowering.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35 shelf_qwen35_runtime)
 shelf_add_test(NAME test_qwen35_lowering_contract SOURCE unit/test_qwen35_lowering_contract.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35)
-shelf_add_test(NAME test_qwen35_pipeline_lowering SOURCE unit/test_qwen35_pipeline_lowering.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_qwen35_spec_verify SOURCE unit/test_qwen35_spec_verify.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 
 # 合成 Qwen3.5 checkpoint（output_gate_type 非宣言）の層 0 = GDN を f64 参照で固定する。
@@ -761,13 +759,6 @@ set_tests_properties(test_compute_rejects_tp_abbreviation PROPERTIES
                      LABELS "cpu;required"
                      PASS_REGULAR_EXPRESSION "unknown argument: --tp")
 
-add_test(NAME test_compute_mtp_rejects_pp2
-         COMMAND $<TARGET_FILE:shelf-compute>
-             --model-dir placeholder --mtp --pipeline-parallel 2 --device 0,1)
-set_tests_properties(test_compute_mtp_rejects_pp2 PROPERTIES
-                     LABELS "cpu;required"
-                     PASS_REGULAR_EXPRESSION "requires --pipeline-parallel 1")
-
 add_test(NAME test_compute_mtp_drafts_reject_over_ceiling
          COMMAND $<TARGET_FILE:shelf-compute>
              --model-dir placeholder --mtp --mtp-drafts 32)
@@ -813,13 +804,6 @@ add_test(NAME test_compute_rope_cap_4x_over
 set_tests_properties(test_compute_rope_cap_4x_over PROPERTIES
                      LABELS "cpu;required"
                      PASS_REGULAR_EXPRESSION "exceeds the rope factor limit 1048576")
-
-add_test(NAME test_compute_ngram_rejects_pp2
-         COMMAND $<TARGET_FILE:shelf-compute>
-             --model-dir placeholder --ngram --pipeline-parallel 2 --device 0,1)
-set_tests_properties(test_compute_ngram_rejects_pp2 PROPERTIES
-                     LABELS "cpu;required"
-                     PASS_REGULAR_EXPRESSION "requires --pipeline-parallel 1")
 
 add_test(NAME test_compute_ngram_rejects_max_below_min
          COMMAND $<TARGET_FILE:shelf-compute>

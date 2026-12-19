@@ -4,6 +4,7 @@
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/logical_names.h>
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
+#include <shelf/runtime/parallel/parallel_topology.h>
 #include <shelf/weights/tensor_partition.h>
 
 #include <cstdint>
@@ -103,15 +104,16 @@ inline Result<::shelf::weights::TensorPartitionPlan> build_qwen4_tp_plan(
     ::shelf::weights::TensorPartitionPlan plan;
     plan.tp_size = tp_size;
     plan.tp_rank = tp_rank;
-    if (request.tp_size != 1u && request.tp_size != 2u && request.tp_size != 4u) {
-        return Status::unsupported("Qwen4 routed expert TP supports 1, 2 or 4", __FILE__,
-                                   __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(request.tp_size)) {
+        return Status::unsupported(
+            "Qwen4 routed expert TP must be a power of two (1, 2, 4, 8, ...)", __FILE__,
+            __LINE__);
     }
     if (request.tp_rank >= request.tp_size)
         return Status::invalid_argument("Qwen4 TP rank out of range", __FILE__, __LINE__);
-    if (lm_head_tp_size != 1u && lm_head_tp_size != 2u && lm_head_tp_size != 4u) {
-        return Status::unsupported("Qwen4 lm_head TP supports 1, 2 or 4", __FILE__,
-                                   __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(lm_head_tp_size)) {
+        return Status::unsupported(
+            "Qwen4 lm_head TP must be a power of two (1, 2, 4, 8, ...)", __FILE__, __LINE__);
     }
     if (lm_head_tp_rank >= lm_head_tp_size) {
         return Status::invalid_argument("Qwen4 lm_head tp_rank out of range", __FILE__,

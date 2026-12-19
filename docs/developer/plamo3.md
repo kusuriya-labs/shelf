@@ -3,7 +3,7 @@
 0.8B / 2B / 8B の BF16 checkpoint を単一 GPU の `shelf-compute` で検証した。
 0.8B はサーバー経由でも日英・英日を検証した。2B の EXL3-INT8（mul24）
 loader と実行経路を実 checkpoint でも使用できる。
-TP、pipeline parallel、投機 decoding は未対応。
+TP、投機 decoding は未対応。
 `max_seq_len` の上限は設定の `window_size`、`max_position_embeddings`、実装上限 2048 の最小値とする。この範囲では全層を通常の causal
 attention として計算しても局所窓と一致する。長文用 sliding window の実装ではない。
 

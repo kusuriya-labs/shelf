@@ -23,11 +23,9 @@
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
-#include <shelf/models/qwen35/weights/pipeline_stage_model.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/models/qwen4/exp/looped_adapter.h>
 #include <shelf/models/qwen4/exp/model.h>
-#include <shelf/models/qwen4/exp/pipeline_stage_model.h>
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>
@@ -325,9 +323,9 @@ bool hybrid_heads_divisible(const shelf::qwen_hybrid::QwenHybridConfig& tc,
 
 Status unsupported_auto_device_count(std::uint32_t device_count) {
     const std::string msg =
-        "automatic multi-GPU selection requires 2 or 4 GPUs (got " +
+        "automatic multi-GPU selection requires a power-of-two GPU count (got " +
         std::to_string(device_count) +
-        "); pass 1, 2, or 4 --device entries or specify --tensor-parallel / --pipeline-parallel explicitly";
+        "); pass 1, 2, 4, 8, ... --device entries or specify --tensor-parallel explicitly";
     return Status::invalid_argument(msg.c_str(), __FILE__, __LINE__);
 }
 
@@ -482,7 +480,6 @@ ModelCapabilities make_qwen35_dense_capabilities(bool tie_word_embeddings) {
     caps.family_id = "qwen35_dense";
     caps.display_name = "dense";
     caps.parallel.supports_tp = true;
-    caps.parallel.supports_pp = true;
     caps.parallel.preferred_tp_combine = runtime::TpCombineBackend::StreamSignal;
     caps.spec.supports_dflash2 = true;
     caps.spec.dflash2_requires_host_token_ids = false;
@@ -505,9 +502,6 @@ ModelCapabilities make_qwen4_capabilities(const shelf::qwen4::Qwen4TextConfig& t
     caps.family_id = "qwen4";
     caps.display_name = "moe";
     caps.parallel.supports_tp = true;
-    caps.parallel.supports_pp = !is_qwen4_moe_fp8;
-    caps.parallel.pipeline_hidden_width =
-        static_cast<std::uint32_t>(tc.hc_count * tc.hidden_size);
     caps.parallel.preferred_tp_combine = is_qwen4_moe_fp8
         ? runtime::TpCombineBackend::Event
         : runtime::TpCombineBackend::StreamSignal;
@@ -535,7 +529,6 @@ ModelCapabilities make_plamo3_capabilities() {
     caps.family_id = "plamo3";
     caps.display_name = "plamo3";
     caps.parallel.supports_tp = false;
-    caps.parallel.supports_pp = false;
     caps.spec.supports_dflash2 = false;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
@@ -555,7 +548,6 @@ ModelCapabilities make_hunyuan_dense_capabilities(const shelf::hunyuan_dense::Co
     caps.family_id = "hunyuan_v1_dense";
     caps.display_name = "hunyuan_v1_dense";
     caps.parallel.supports_tp = false;
-    caps.parallel.supports_pp = false;
     caps.spec.supports_dflash2 = false;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
@@ -1253,7 +1245,7 @@ public:
 
     Result<runtime::ModelDefinition> build_model_definition(
         const runtime::ExecutorConfig& config) const override {
-        if (config.tp != nullptr || config.stage.enabled ||
+        if (config.tp != nullptr ||
             config.target_hidden_tap_count != 0u || config.emit_normed_token_hidden ||
             config.external_hidden_input) {
             return Status::unsupported(
@@ -1352,7 +1344,7 @@ public:
 
     Result<runtime::ModelDefinition> build_model_definition(
         const runtime::ExecutorConfig& config) const override {
-        if (config.tp != nullptr || config.stage.enabled ||
+        if (config.tp != nullptr ||
             config.target_hidden_tap_count != 0u || config.emit_normed_token_hidden ||
             config.external_hidden_input) {
             return Status::unsupported(
@@ -1486,11 +1478,6 @@ Status hunyuan_select_tp(const std::string&, runtime::TpCoordinatorConfig&) {
                                __FILE__, __LINE__);
 }
 
-Result<runtime::PipelineStageModelBuilder> hunyuan_select_pp(const std::string&) {
-    return Status::unsupported("hunyuan_v1_dense: runtime path is not connected",
-                               __FILE__, __LINE__);
-}
-
 Result<AutoParallelConfig> hunyuan_resolve_auto_parallel(const std::string&, std::uint32_t) {
     return Status::unsupported(
         "hunyuan_v1_dense does not support multi-GPU TP; use a single --device",
@@ -1560,10 +1547,6 @@ Result<std::unique_ptr<IModelInstance>> plamo3_load(
 }
 
 Status plamo3_select_tp(const std::string&, runtime::TpCoordinatorConfig&) {
-    return Status::unsupported("plamo3: runtime path is not connected", __FILE__, __LINE__);
-}
-
-Result<runtime::PipelineStageModelBuilder> plamo3_select_pp(const std::string&) {
     return Status::unsupported("plamo3: runtime path is not connected", __FILE__, __LINE__);
 }
 
@@ -1654,19 +1637,9 @@ Status qwen4_select_tp(const std::string& model_dir, runtime::TpCoordinatorConfi
     return Status::make_ok();
 }
 
-Result<runtime::PipelineStageModelBuilder> qwen4_select_pp(const std::string& model_dir) {
-    auto cls = classify_model_dir(model_dir);
-    if (!cls.ok()) return cls.status();
-    if (cls.value().checkpoint == CheckpointContract::Qwen4Moe) {
-        return Status::unsupported("qwen4_moe FP8: pipeline parallel is not connected",
-                                   __FILE__, __LINE__);
-    }
-    return &shelf::qwen4::exp::build_pipeline_stage_model;
-}
-
 Result<AutoParallelConfig> qwen4_resolve_auto_parallel(const std::string& model_dir,
                                                        std::uint32_t device_count) {
-    if (device_count != 2u && device_count != 4u) {
+    if (!is_power_of_two_degree(device_count)) {
         return unsupported_auto_device_count(device_count);
     }
     auto cls = classify_model_dir(model_dir);
@@ -1696,7 +1669,7 @@ Result<AutoParallelConfig> qwen4_resolve_auto_parallel(const std::string& model_
     }
     return Status::unsupported(
         "qwen4 geometry is not compatible with automatic TP for this device count; "
-        "specify --tensor-parallel / --pipeline-parallel explicitly",
+        "specify --tensor-parallel explicitly",
         __FILE__, __LINE__);
 }
 
@@ -1757,13 +1730,9 @@ Status qwen35_dense_select_tp(const std::string&, runtime::TpCoordinatorConfig& 
     return Status::make_ok();
 }
 
-Result<runtime::PipelineStageModelBuilder> qwen35_dense_select_pp(const std::string&) {
-    return &shelf::qwen35::build_pipeline_stage_model;
-}
-
 Result<AutoParallelConfig> qwen35_dense_resolve_auto_parallel(const std::string& model_dir,
                                                               std::uint32_t device_count) {
-    if (device_count != 2u && device_count != 4u) {
+    if (!is_power_of_two_degree(device_count)) {
         return unsupported_auto_device_count(device_count);
     }
     auto tc_res = shelf::qwen35::read_qwen35_text_config(model_dir);
@@ -1782,7 +1751,7 @@ Result<AutoParallelConfig> qwen35_dense_resolve_auto_parallel(const std::string&
     }
     return Status::unsupported(
         "qwen35_dense geometry is not compatible with automatic TP for this device count; "
-        "specify --tensor-parallel or --pipeline-parallel explicitly",
+        "specify --tensor-parallel explicitly",
         __FILE__, __LINE__);
 }
 
@@ -1793,7 +1762,6 @@ const ModelDescriptor kHunyuanDenseDescriptor{
     &hunyuan_resolve_rope,
     &hunyuan_load,
     &hunyuan_select_tp,
-    &hunyuan_select_pp,
     &hunyuan_resolve_auto_parallel,
 };
 
@@ -1804,7 +1772,6 @@ const ModelDescriptor kPlamo3Descriptor{
     &plamo3_resolve_rope,
     &plamo3_load,
     &plamo3_select_tp,
-    &plamo3_select_pp,
     &plamo3_resolve_auto_parallel,
 };
 
@@ -1815,7 +1782,6 @@ const ModelDescriptor kQwen4Descriptor{
     &resolve_qwen_rope,
     &qwen4_load,
     &qwen4_select_tp,
-    &qwen4_select_pp,
     &qwen4_resolve_auto_parallel,
 };
 
@@ -1826,7 +1792,6 @@ const ModelDescriptor kQwen35DenseDescriptor{
     &resolve_qwen_rope,
     &qwen35_dense_load,
     &qwen35_dense_select_tp,
-    &qwen35_dense_select_pp,
     &qwen35_dense_resolve_auto_parallel,
 };
 
@@ -1922,10 +1887,6 @@ Status validate_session_config(const ModelCapabilities& caps,
     }
     if (request.tensor_parallel > 1u && !caps.parallel.supports_tp) {
         const std::string msg = caps.display_name + ": parallel execution is not supported";
-        return Status::unsupported(msg.c_str(), __FILE__, __LINE__);
-    }
-    if (request.pipeline_parallel > 1u && !caps.parallel.supports_pp) {
-        const std::string msg = caps.display_name + ": pipeline parallel is not supported";
         return Status::unsupported(msg.c_str(), __FILE__, __LINE__);
     }
     if (request.mtp && !caps.spec.supports_embedded_drafter) {

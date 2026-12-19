@@ -53,7 +53,7 @@ void print_usage(FILE* out) {
         "  --arena-gib N|auto           (default auto = free VRAM minus 1.125 GiB)\n"
         "  --device LIST                comma separated GPUs, one per --tensor-parallel rank\n"
         "                                (default 0; e.g. --device 0,2)\n"
-        "  --tensor-parallel N          1 | 2 | 4 (default 1)\n"
+        "  --tensor-parallel N          a power of two (1, 2, 4, 8, ...) (default 1)\n"
         "  --dump-prefill               prefill の各行も dump（batch 1、TP 1）\n"
         "  --dump PATH                  write teacher-forced logits rows\n"
         "  --compare PATH               compare against a baseline dump\n");
@@ -171,9 +171,9 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
                 return false;
             }
         } else if (key == "--tensor-parallel") {
-            if (!parse_int(need_value(), opts.tp) ||
-                (opts.tp != 1 && opts.tp != 2 && opts.tp != 4)) {
-                fprintf(stderr, "invalid --tensor-parallel (expected 1, 2 or 4)\n");
+            if (!parse_int(need_value(), opts.tp) || opts.tp < 1 ||
+                !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(opts.tp))) {
+                fprintf(stderr, "invalid --tensor-parallel (expected a power of two: 1, 2, 4, 8, ...)\n");
                 return false;
             }
         } else if (key == "--arena-gib") {

@@ -251,8 +251,7 @@ Status validate_gdn_shapes(
 Status validate_geometry(
     const Qwen35TextConfig& config,
     const Qwen35ModelWeights& weights,
-    const Qwen35TensorParallelContext* tp,
-    const PipelineStage& stage) {
+    const Qwen35TensorParallelContext* tp) {
 
     std::uint32_t hidden_size = 0;
     std::uint32_t intermediate_size = 0;
@@ -286,31 +285,16 @@ Status validate_geometry(
     auto embed_status = validate_matrix(
         weights.embed_tokens, RT::MatrixwiseShapeKey{weights.embed_tokens.rows, hidden_size},
         "invalid embedding weight");
-    const bool stage_load = stage.enabled;
-    const bool first = !stage_load || stage.first();
-    const bool last = !stage_load || stage.last(static_cast<std::uint32_t>(config.num_hidden_layers));
-    if (first) {
-        if (!embed_status.ok()) return embed_status;
-    }
-    if (last) {
-        if (!weights.lm_head_tied) {
-            auto lm_status = validate_matrix(
-                weights.lm_head, RT::MatrixwiseShapeKey{weights.lm_head.rows, hidden_size},
-                "invalid lm head weight");
-            if (!lm_status.ok()) return lm_status;
-        }
+    if (!embed_status.ok()) return embed_status;
+    if (!weights.lm_head_tied) {
+        auto lm_status = validate_matrix(
+            weights.lm_head, RT::MatrixwiseShapeKey{weights.lm_head.rows, hidden_size},
+            "invalid lm head weight");
+        if (!lm_status.ok()) return lm_status;
     }
 
-    const std::uint32_t layer_lo = stage_load ? stage.layers.layer_lo : 0u;
-    const std::uint32_t layer_hi = stage_load
-        ? stage.layers.layer_hi
-        : static_cast<std::uint32_t>(config.num_hidden_layers);
-    if (stage_load &&
-        (layer_lo >= layer_hi ||
-         layer_hi > static_cast<std::uint32_t>(config.num_hidden_layers))) {
-        return Status::invalid_argument("invalid pipeline stage range", __FILE__, __LINE__);
-    }
-    for (std::uint32_t layer_index = layer_lo; layer_index < layer_hi; ++layer_index) {
+    for (std::uint32_t layer_index = 0u;
+         layer_index < static_cast<std::uint32_t>(config.num_hidden_layers); ++layer_index) {
 
         const auto& layer_weights = weights.layers[layer_index];
         bool is_gdn = layer_weights.is_gdn;
@@ -365,24 +349,11 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
     const Qwen35TextConfig& config,
     const Qwen35ModelWeights& weights,
     const Qwen35LowerOptions& options) {
-    auto geometry_status = validate_geometry(config, weights, options.tp, options.stage);
+    auto geometry_status = validate_geometry(config, weights, options.tp);
     if (!geometry_status.ok()) return geometry_status;
 
-    const bool stage_load = options.stage.enabled;
     const std::uint32_t num_layers =
         static_cast<std::uint32_t>(config.num_hidden_layers);
-    const std::uint32_t layer_lo = stage_load ? options.stage.layers.layer_lo : 0u;
-    const std::uint32_t layer_hi = stage_load ? options.stage.layers.layer_hi : num_layers;
-    const bool first_stage = !stage_load || options.stage.first();
-    const bool last_stage = !stage_load || options.stage.last(num_layers);
-    if (stage_load && !options.hidden_taps.empty()) {
-        return Status::unsupported(
-            "pipeline stage lowering does not accept hidden taps", __FILE__, __LINE__);
-    }
-    if (stage_load && !options.override_layers.empty()) {
-        return Status::unsupported(
-            "pipeline stage lowering does not accept layer overrides", __FILE__, __LINE__);
-    }
 
     for (std::size_t t = 0; t < options.hidden_taps.size(); ++t) {
         const std::size_t layer = options.hidden_taps[t];
@@ -411,10 +382,9 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
         return static_cast<uint32_t>(weight_pointers.size() - 1);
     };
 
-    const bool embed_loaded = first_stage || (last_stage && weights.lm_head_tied);
-    const uint32_t embed_index = embed_loaded ? add_weight(weights.embed_tokens) : UINT32_MAX;
+    const uint32_t embed_index = add_weight(weights.embed_tokens);
     std::vector<LayerWeightIndices> layer_weights(weights.layers.size());
-    for (std::uint32_t li = layer_lo; li < layer_hi; ++li) {
+    for (std::uint32_t li = 0u; li < num_layers; ++li) {
         const auto& lw = weights.layers[li];
         auto& idx = layer_weights[li];
         if (lw.is_gdn) {
@@ -446,9 +416,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
         (void)add_weight(lw.ffn.down);
     }
     const bool lm_tied = weights.lm_head_tied;
-    const uint32_t lm_index = last_stage
-        ? (lm_tied ? embed_index : add_weight(weights.lm_head))
-        : UINT32_MAX;
+    const uint32_t lm_index = lm_tied ? embed_index : add_weight(weights.lm_head);
 
     uint32_t key_heads = static_cast<uint32_t>(config.linear_num_key_heads);
     uint32_t value_heads = static_cast<uint32_t>(config.linear_num_value_heads);
@@ -496,7 +464,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
     };
     std::vector<LayerParamIndices> layer_params(weights.layers.size());
     {
-        for (std::uint32_t li = layer_lo; li < layer_hi; ++li) {
+        for (std::uint32_t li = 0u; li < num_layers; ++li) {
             const auto& lw = weights.layers[li];
             auto& lp = layer_params[li];
             if (lw.input_layernorm_weight.ndim() > 0)
@@ -514,10 +482,9 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
             }
         }
     }
-    const uint32_t final_norm_param =
-        last_stage && weights.final_norm_weight.ndim() > 0
-            ? reg_param(weights.final_norm_weight)
-            : UINT32_MAX;
+    const uint32_t final_norm_param = weights.final_norm_weight.ndim() > 0
+        ? reg_param(weights.final_norm_weight)
+        : UINT32_MAX;
 
     const LoopedAdapterWeights* adapter = options.looped_adapter;
     const uint32_t loop_depth = (adapter != nullptr && options.loop_depth > 1u)
@@ -526,10 +493,6 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
     if (options.loop_depth > 1u && !use_loop) {
         return Status::invalid_argument(
             "loop_depth > 1 requires a loaded looped adapter", __FILE__, __LINE__);
-    }
-    if (use_loop && stage_load) {
-        return Status::unsupported(
-            "looped adapter does not support pipeline stage lowering", __FILE__, __LINE__);
     }
     if (use_loop && options.tp != nullptr && options.tp->tp_size > 1u) {
         return Status::unsupported(
@@ -669,21 +632,17 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
 
     RT::ValueId tokens{};
     RT::ValueId layer_input = em.value(hidden_size);
-    if (first_stage) {
-        tokens = em.value(0, RT::ValueDType::I32);
-        RT::EmbeddingLookupNode n;
-        n.vocab_size = static_cast<std::uint32_t>(config.vocab_size);
-        n.hidden_size = hidden_size;
-        n.weight_shape =
-            RT::MatrixwiseShapeKey{weights.embed_tokens.rows, weights.embed_tokens.cols};
-        n.weight_index = embed_index;
-        em.emit(RT::PrimitiveNode{n}, {tokens}, {layer_input});
-        pg.nodes.back().debug_name = "embedding";
-        if (weights.embed_tokens.partition.has_value()) pg.nodes.back().tp_combine = 1;
-        pg.external_inputs.push_back(tokens);
-    } else {
-        pg.external_inputs.push_back(layer_input);
-    }
+    tokens = em.value(0, RT::ValueDType::I32);
+    RT::EmbeddingLookupNode n;
+    n.vocab_size = static_cast<std::uint32_t>(config.vocab_size);
+    n.hidden_size = hidden_size;
+    n.weight_shape =
+        RT::MatrixwiseShapeKey{weights.embed_tokens.rows, weights.embed_tokens.cols};
+    n.weight_index = embed_index;
+    em.emit(RT::PrimitiveNode{n}, {tokens}, {layer_input});
+    pg.nodes.back().debug_name = "embedding";
+    if (weights.embed_tokens.partition.has_value()) pg.nodes.back().tp_combine = 1;
+    pg.external_inputs.push_back(tokens);
 
     auto emit_one_layer = [&](std::uint32_t li,
                               bool record_overrides_and_taps,
@@ -834,7 +793,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
     };
 
     if (!use_loop) {
-        for (std::uint32_t li = layer_lo; li < layer_hi; ++li) {
+        for (std::uint32_t li = 0u; li < num_layers; ++li) {
             emit_one_layer(li, true, nullptr, 0u, false, "");
         }
     } else {
@@ -905,9 +864,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
         }
     }
 
-    if (!last_stage) {
-        pg.external_outputs.push_back(layer_input);
-    } else {
+    {
         const MW* lmw = lm_tied ? &weights.embed_tokens : &weights.lm_head;
         const uint64_t global_vocab = config.vocab_size;
         bool vocab_parallel = false;
@@ -960,7 +917,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
         pg.external_outputs.push_back(hidden_tap_values[t]);
     }
 
-    if (last_stage && options.emit_normed_token_hidden) {
+    if (options.emit_normed_token_hidden) {
         RT::RmsNormNode token_rms;
         token_rms.shape = hidden_key;
         token_rms.eps = eps;

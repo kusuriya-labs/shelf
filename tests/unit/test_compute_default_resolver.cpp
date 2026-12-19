@@ -264,10 +264,6 @@ void test_qwen4_defaults_and_overrides(const fs::path& root) {
                                   "--dump-logits", (root / "logits.bin").string()});
         check(r_dl.default_rc == 0 && !r_dl.opt.mtp && r_dl.opt.mtp_auto,
               "auto mtp disabled by --dump-logits");
-        auto r_pp = run_pipeline({"shelf-compute", "--model-dir", q4_with_mtp.string(),
-                                  "--pipeline-parallel", "2", "--device", "0,1", "--prefix-cache", "0"});
-        check(r_pp.default_rc == 0 && !r_pp.opt.mtp && r_pp.opt.mtp_auto,
-              "auto mtp disabled by --pipeline-parallel 2");
         auto r_tp = run_pipeline({"shelf-compute", "--model-dir", q4_with_mtp.string(),
                                   "--tensor-parallel", "2", "--device", "0,1"});
         check(r_tp.default_rc == 0 && r_tp.opt.mtp && r_tp.opt.mtp_auto &&

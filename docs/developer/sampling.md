@@ -323,7 +323,7 @@ sampling 前に logit を `-Inf` にする。`ScheduledRequest::token_bitmask_ro
 は複数出力行（verify など）における行間の word ストライドであり、`0` のときは
 単一 mask を共有する。呼び出し元は語彙数に応じた word 数（`ceil(vocab_size / 32)`）
 と、実行完了までのメモリ寿命を保証する。bitmask がない batch では追加の device kernel
-を起動しない。tensor parallel および pipeline parallel では bitmask を拒否する。
+を起動しない。tensor parallel では bitmask を拒否する。
 
 HIP graph 対応:
 
@@ -389,7 +389,7 @@ OpenAI 互換の生成トークン存在ペナルティ（`[-2.0, 2.0]`）。`sh
 - **GPU スロット管理と HIP Graph / 投機 / 並列対応**:
   - `Executor` は `presence_penalty != 0.0` の初回バッチで `max_sequences × ceil(vocab_size / 32)` の固定アドレス GPU ビットセット（1 スロット約 31 KiB）を遅延確保し、`RequestHandle::generation` の変化を検知してスロット再利用・キャンセル・prefix cache 復元時に自動でゼロ初期化する。
   - 各ステップの Graph 実行前に、未反映の新規確定トークンのみを `mark_presence_tokens_impl` で差分更新し、Graph 内では固定アドレスのビットセットから `apply_presence_penalty_impl`（ビットセットワード走査）で対象トークンのみを更新する。`GraphCacheSlot::has_presence_penalty` および `TpSegmentGraphKey::has_presence_penalty` でキャッシュキーを分離する。
-  - `presence_penalty != 0.0` を含むバッチでは、そのバッチに限り `head_screen`（LM head 候補絞り込み）と TP の `SHELF_TP_ARGMAX` 高速パスをバイパスし、全語彙ロジットに対して正確に適用する。TP=2/4・PP=2/4 では各ランク／最終ステージの `Executor` がホスト側の確定済みトークン列から独立して同期する。
+  - `presence_penalty != 0.0` を含むバッチでは、そのバッチに限り `head_screen`（LM head 候補絞り込み）と TP の `SHELF_TP_ARGMAX` 高速パスをバイパスし、全語彙ロジットに対して正確に適用する。TP では各ランクの `Executor` がホスト側の確定済みトークン列から独立して同期する。
   - MTP・DFlash2（チェーン検証／ツリー検証／逐次検証）・Online N-gram の並列検証では、確定済みビットセット $G$ に加えて、`SPEC_VERIFY` 行 $j \ge 1$ の入力トークン列（チェーンでは `token_ids[row_begin + 1 .. row_begin + j]`、ツリーでは `tree_row_parent` の非ルート祖先列）のうち $G$ 未登録かつ重複しないトークンにも 1 回だけペナルティを適用し、非投機 AR デコードと同じロジット意味論を保つ。次のステップでビットセットに追加するのは、受理トークンとターゲットが確定した補正・ボーナストークンである。並列検証と単一行デコードでターゲットのロジットに数値差がある場合、同じ補正を適用しても選択する ID が異なることがある。
 
 ## 思考終了後のサンプリング

@@ -105,8 +105,6 @@ int main() {
     check(a.external_output_count == b.external_output_count, "external_output_count");
     check(a.rope_half == b.rope_half, "rope_half");
     check(a.rope_table_count == b.rope_table_count, "rope_table_count");
-    check(a.first_stage == b.first_stage, "first_stage");
-    check(a.last_stage == b.last_stage, "last_stage");
     check(a.max_program_workspace_bytes == b.max_program_workspace_bytes,
           "max_program_workspace_bytes");
     check(a.exec_workspace_bytes == b.exec_workspace_bytes, "exec_workspace_bytes");

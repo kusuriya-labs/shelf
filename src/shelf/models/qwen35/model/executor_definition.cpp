@@ -90,7 +90,6 @@ Result<ModelDefinition> build_model_definition(
 
     Qwen35LowerOptions lower_options;
     lower_options.rope_profile = config.rope_profile;
-    lower_options.stage = config.stage;
     lower_options.emit_normed_token_hidden = config.emit_normed_token_hidden;
     lower_options.hidden_taps = std::span<const uint32_t>(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
@@ -125,9 +124,7 @@ Result<ModelDefinition> build_model_definition(
     }
     uint32_t extra_gdn = 0u;
     uint32_t extra_attn = 0u;
-    if (!config.stage.enabled) {
-        count_loop_core_layers(tc, exec_config, extra_gdn, extra_attn);
-    }
+    count_loop_core_layers(tc, exec_config, extra_gdn, extra_attn);
 
     exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
         static_cast<double>(tc.attention_head_dim) * tc.partial_rotary_factor);
@@ -137,7 +134,7 @@ Result<ModelDefinition> build_model_definition(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(tc.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        qwen35_stage_attention_layers(tc, config.stage) + extra_attn;
+        static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(tc).attention_layers) + extra_attn;
     exec_config.gdn_key_heads = tc.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(tc.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = tc.stop_tokens;
@@ -148,7 +145,7 @@ Result<ModelDefinition> build_model_definition(
         identity == "qwen3_5" || identity == "qwen3_5_text";
 
     const uint32_t expected_gdn_layers =
-        qwen35_stage_gdn_layers(tc, config.stage) + extra_gdn;
+        static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(tc).gdn_layers) + extra_gdn;
     const GdnStatePoolLayout expected_gdn = make_qwen35_gdn_state_layout_local(
         tc, expected_gdn_layers,
         config.tp != nullptr ? config.tp->local_gdn_key_heads

@@ -1,6 +1,5 @@
 #include <shelf/models/loaded_model.h>
 
-#include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/tp_rank_model.h>
 
 #include <utility>
@@ -49,11 +48,6 @@ LoadedModel LoadedModel::borrow(const shelf::qwen4::moe::Qwen4MoeModel& model) {
 
 LoadedModel LoadedModel::borrow_rank_model(const TpRankModel& model) {
     if (const auto* q4m = model.qwen4moe_model()) return borrow(*q4m);
-    if (const auto* q4 = model.qwen4exp_model()) return borrow(*q4);
-    return borrow(*model.dense_model());
-}
-
-LoadedModel LoadedModel::borrow_stage_model(const PipelineStageModel& model) {
     if (const auto* q4 = model.qwen4exp_model()) return borrow(*q4);
     return borrow(*model.dense_model());
 }

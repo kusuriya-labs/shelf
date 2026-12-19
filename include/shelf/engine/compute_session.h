@@ -89,7 +89,7 @@ struct ComputeConfig {
     runtime::OnlineNgramConfig ngram{};
     uint32_t hybrid_copy_drafts() const noexcept {
         if (!ngram.enabled || tp != 1u ||
-            pipeline_parallel != 1u || dflash2_tree || dflash2_tree_budget || dflash2_tree_budget_auto)
+            dflash2_tree || dflash2_tree_budget || dflash2_tree_budget_auto)
             return 0u;
         return ngram.num_drafts == 0u || ngram.num_drafts > 15u ? 15u : ngram.num_drafts;
     }
@@ -97,7 +97,7 @@ struct ComputeConfig {
         // モデル既定の 2 と、呼び出し側が明示した 2 を区別する。
         return mtp && !mtp_drafts_explicit && requested.mtp_drafts == 0u &&
                resolved.mtp_drafts == 2u && (mtp_drafts == 0u || mtp_drafts == 2u) &&
-               tp == 1u && pipeline_parallel == 1u;
+               tp == 1u;
     }
     uint32_t mtp_verify_extra_drafts() const noexcept {
         const uint32_t extra = hybrid_copy_drafts();
@@ -120,7 +120,6 @@ struct ComputeConfig {
     uint32_t page_tokens = 16;
     std::vector<int> devices = {0};
     uint32_t tp = 1;
-    uint32_t pipeline_parallel = 1;
     kernel::KVCacheDType kv_cache_dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_kv_format{};
     bool kv_cache_dtype_auto = false;
@@ -329,7 +328,6 @@ class ComputeSession {
     Status release_requests();
     Status initialize_single_gpu_runtime(uint32_t effective_loop_depth);
     Status initialize_tensor_parallel();
-    Status initialize_pipeline_parallel();
     std::size_t drafter_reserve_bytes(const ::shelf::state::GdnStatePoolLayout& layout,
                                      const runtime::ExecutorPlan& target_plan) const;
     std::size_t mtp_batch_requests(uint32_t num_drafts) const;

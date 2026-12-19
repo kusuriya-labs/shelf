@@ -1404,8 +1404,7 @@ Result<StepResult> ContinuousBatcher::step() {
 
     if (!dflash_state.slots.empty()) {
         bool can_mix = dflash2_mixed_batch_enabled() &&
-                       plan.batch.num_decode_requests > 0u &&
-                       !executor_.config.stage.enabled;
+                       plan.batch.num_decode_requests > 0u;
         DFlash2SpecBatchPreview preview{};
         if (can_mix) {
             auto preview_res = dflash2_spec_preview_batch(
@@ -1940,7 +1939,7 @@ Result<StepResult> ContinuousBatcher::step() {
         plan.batch.num_prefill_requests > 0u &&
         plan.batch.num_decode_requests == 0u &&
         plan.batch.num_verify_requests == 0u;
-    const bool ple_on = pure_prefill && !executor_.config.stage.enabled && ple_prefetch_enabled() &&
+    const bool ple_on = pure_prefill && ple_prefetch_enabled() &&
                         executor_.external_input_stateless && executor_.external_prefix_restore;
     std::vector<bf16_t> ple_buf;
     bool have_ple = false;
@@ -2101,7 +2100,6 @@ Result<StepResult> ContinuousBatcher::step() {
         const bool pure_decode_burst_candidate =
             burst_cap >= 2u && !kv_pool_.is_tiered() &&
             config_.sampled_ids_only &&
-            !executor_.config.stage.enabled &&
             executor_.tp_schedules.empty() &&
             tp_batch_hook_ == nullptr &&
             !dflash2_available() &&

@@ -78,7 +78,7 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 | `--gap-keepalive-flags N` | (default hipEventDisableSystemFence; -1 = hipEventCreate) |
 | `--mode forward\|greedy` | (default forward) |
 | `--device LIST` | comma separated GPUs, one per --tensor-parallel rank (default 0; e.g. --device 0,2) |
-| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
+| `--tensor-parallel N` | tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1) |
 | `--model-dir PATH` | (required) |
 | `--page-tokens N` | (default 16) |
 | `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT]` | (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4) |
@@ -110,8 +110,8 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 | `--output PATH` | (default none) |
 <!-- /cli:bench-pp -->
 
-`--tensor-parallel N` は `--device` の N GPU を使用する（N=1 / 2 / 4。例 `--device 0,1`、
-非連続な `--device 0,2` も可。N 個の指定が必須）。`--arena-gib` は rank ごとの容量である。
+`--tensor-parallel N` は `--device` の N GPU を使用する（N は 2 の累乗: 1 / 2 / 4 / 8 / ...。例 `--device 0,1`、
+非連続な `--device 0,2` も可。N 個の指定が必須。モデル固有の対応範囲は別途制約される）。`--arena-gib` は rank ごとの容量である。
 `shelf-bench` では並列度を明示する。Qwen3.8-27B の FP8 は 2 枚なら `--tensor-parallel 2` を指定する。
 Qwen3.8-Flash-Next の `pp` では、EXL3 は TP=4、Quark MXFP4 はメモリ容量が足りる場合に TP=2 を使う。`--mode forward` でも最終 chunk の最終行の logits を計算する
 （lm_head 以降の dispatch は mode と TP で変わらない）。
@@ -144,7 +144,7 @@ CPU 側の区間時間出力（`SHELF_PP_HOST_TIMING=1`）を含む診断用環�
 | `--warmup N` | (default 0) |
 | `--compute-logits 0\|1` | (default 1) |
 | `--device LIST` | comma separated GPUs, one per tensor-parallel rank (default 0) |
-| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
+| `--tensor-parallel N` | tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1) |
 | `--model-dir PATH` | (required) |
 | `--page-tokens N` | (default 16) |
 | `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT]` | (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4) |
@@ -184,7 +184,7 @@ CPU 側の区間時間出力（`SHELF_PP_HOST_TIMING=1`）を含む診断用環�
 
 greedy mode は `--compute-logits 1` が必要。
 
-`--tensor-parallel N`（N=1 / 2 / 4）は backbone と各 routed expert の matrix 軸を
+`--tensor-parallel N`（N は 2 の累乗: 1 / 2 / 4 / 8 / ...）は backbone と各 routed expert の matrix 軸を
 N 枚の GPU に分割する。`--device` には N 個の GPU を指定する。
 TP の decode は rank0 の stream で測り、`tp=` / `devices=` を出力する。
 EXL3 INT8 の routed expert は local の N / K が 128 の倍数でなければならないため、
@@ -216,7 +216,7 @@ N が 2 以上の場合は単一 GPU のみ対応する。
 複数 GPU の `quality` は単独実行と `suite` のどちらでも全語彙の正確な logits を要求し、rank 0 の系列初期化と実行に同じストリームを使う。
 
 `--model-dir` は dense / grouped expert（MoE）/ Qwen4Exp のいずれでもよく、
-`--tensor-parallel 1 / 2 / 4` が使える。Flash-Next EXL3 の 4 GPU 比較では `--tensor-parallel 4 --device 0,1,2,3` を指定する。
+`--tensor-parallel 1 / 2 / 4 / 8 / ...`（2 の累乗）が使える。Flash-Next EXL3 の 4 GPU 比較では `--tensor-parallel 4 --device 0,1,2,3` を指定する。
 
 Qwen4 の QSA が使うブロックマスクは、採点の開始位置と採点する位置数の合計に合わせて確保する。
 
@@ -263,7 +263,7 @@ byte order は同一ホスト内での比較を前提とする。
 | `--case SPEC` | inline case as JSON object or kind:k=v,... (repeatable) |
 | `--json-out PATH` | write structured JSON report to PATH (default stdout; - for stdout) |
 | `--device LIST` | comma separated GPUs, one per TP rank (default 0; e.g. --device 0,1) |
-| `--tensor-parallel N` | tensor parallel degree 1 \| 2 \| 4 (default 1) |
+| `--tensor-parallel N` | tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1) |
 | `--arena-gib N` | VRAM arena limit in GiB or auto (default auto = free VRAM minus 1.125 GiB) |
 | `--page-tokens N` | default KV page size in tokens (default 16) |
 | `--kv-cache-dtype SPEC` | default KV cache dtype: bf16\|fp8\|rotg4[:FORMAT] (default bf16) |

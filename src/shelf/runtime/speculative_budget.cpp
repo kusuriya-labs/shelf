@@ -1,4 +1,5 @@
 #include <shelf/runtime/speculative_budget.h>
+#include <shelf/runtime/parallel/parallel_topology.h>
 
 #include <algorithm>
 #include <array>
@@ -109,11 +110,9 @@ bool spec_auto_ar_fallback_triggered(
 uint32_t default_mtp_auto_verify_budget(
     uint32_t model_verify_row_budget,
     uint32_t tp_size,
-    uint32_t pp_size,
     bool serial_verify) noexcept {
-    if (serial_verify || pp_size != 1u) return 0u;
-    const bool valid_tp = tp_size == 1u || tp_size == 2u || tp_size == 4u;
-    if (!valid_tp) return 0u;
+    if (serial_verify) return 0u;
+    if (!is_power_of_two_degree(tp_size)) return 0u;
     return model_verify_row_budget >= 64u ? model_verify_row_budget : 0u;
 }
 

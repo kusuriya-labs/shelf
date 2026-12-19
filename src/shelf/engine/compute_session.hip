@@ -11,7 +11,6 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/private_target_weights.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/tp_group.h>
@@ -28,7 +27,6 @@
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/spec_decode.h>
-#include <shelf/runtime/tp/pipeline_parallel.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <algorithm>
@@ -199,7 +197,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     }
     if (!config.loop_adapter.empty() &&
         (!state.config_.resolved.supports_looped_adapter ||
-         config.tp != 1u || config.pipeline_parallel != 1u ||
+         config.tp != 1u ||
          (effective_loop_depth > 1u && config.mtp))) {
         return Status::unsupported("looped adapter requires single-GPU dense Qwen or Qwen3.8-Flash-Next without MTP",
                                    __FILE__, __LINE__);
@@ -214,12 +212,9 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         return Status::invalid_argument(
             "max_concurrent_requests must be positive", __FILE__, __LINE__);
     }
-    if (state.config_.tp != 1 && state.config_.tp != 2 && state.config_.tp != 4) {
-        return Status::unsupported("--tensor-parallel supports 1, 2 or 4", __FILE__, __LINE__);
-    }
-    if (state.config_.pipeline_parallel == 0) {
-        return Status::invalid_argument(
-            "pipeline_parallel must be positive", __FILE__, __LINE__);
+    if (!models::is_power_of_two_degree(state.config_.tp)) {
+        return Status::unsupported(
+            "--tensor-parallel must be a power of two (1, 2, 4, 8, ...)", __FILE__, __LINE__);
     }
     if (state.config_.kv_vram_tokens > 0u &&
         state.config_.kv_cache_dtype != kernel::KVCacheDType::ROTG4) {
@@ -249,14 +244,13 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         }
     }
     runtime::ParallelShape topology_shape;
-    topology_shape.pp = state.config_.pipeline_parallel;
     topology_shape.tp = state.config_.tp;
     auto topology_result =
         runtime::ParallelTopology::create(topology_shape, state.config_.devices);
     if (!topology_result.ok()) {
         return Status::invalid_argument(
-            (std::string("--device count must match pipeline_parallel * "
-                         "tensor_parallel: ") + topology_result.status().message()).c_str(),
+            (std::string("--device count must match tensor_parallel: ") +
+             topology_result.status().message()).c_str(),
             __FILE__, __LINE__);
     }
     state.topology_.emplace(topology_result.release());
@@ -297,7 +291,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     }
 
     if (borrowed_model != nullptr) {
-        if (config.tp != 1u || config.pipeline_parallel != 1u ||
+        if (config.tp != 1u ||
             config.devices.size() != 1u || borrowed_arena->device() != config.devices.front() ||
             borrowed_arena->is_shutdown()) {
             return Status::invalid_argument("borrowed session requires the model's single GPU arena",
@@ -341,8 +335,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     }
 
     std::vector<int> memory_devices;
-    if (state.config_.pipeline_parallel > 1u ||
-        state.config_.tp > 1u) {
+    if (state.config_.tp > 1u) {
         memory_devices = state.config_.devices;
     } else {
         memory_devices.push_back(state.config_.devices[0]);
@@ -373,9 +366,6 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     state.startup_available_bytes_ = arena0.value()->capacity();
     fflush(stderr);
 
-    if (state.config_.pipeline_parallel > 1) {
-        return initialize_pipeline_parallel();
-    }
     if (state.config_.tp > 1) {
         return initialize_tensor_parallel();
     }
@@ -905,176 +895,6 @@ std::size_t ComputeSession::mtp_batch_requests(uint32_t num_drafts) const {
     return slots == 0u ? 1u : slots;
 }
 
-Status ComputeSession::initialize_pipeline_parallel() {
-    Impl& state = *impl_;
-    auto config_result = qwen_hybrid::read_qwen_hybrid_config(state.config_.model_dir);
-    if (!config_result.ok()) return config_result.status();
-    const qwen_hybrid::QwenHybridConfig& text_config = config_result.value();
-    auto builder_result = models::select_pipeline_stage_model(state.config_.model_dir);
-    if (!builder_result.ok()) return builder_result.status();
-    const auto ranges = runtime::even_stage_ranges(
-        static_cast<std::uint32_t>(text_config.num_hidden_layers),
-        static_cast<std::uint32_t>(state.config_.pipeline_parallel));
-    if (ranges.size() != state.config_.pipeline_parallel) {
-        return Status::invalid_argument(
-            "--pipeline-parallel must not exceed the model layer count",
-            __FILE__, __LINE__);
-    }
-
-    runtime::PipelineParallelConfig pp_config;
-    pp_config.model_dir = state.config_.model_dir;
-    std::vector<int> stage_devices;
-    stage_devices.reserve(state.config_.pipeline_parallel);
-    for (uint32_t stage = 0; stage < state.config_.pipeline_parallel; ++stage) {
-        const uint32_t rank = state.topology_->rank(runtime::ParallelCoord{stage, 0u});
-        stage_devices.push_back(state.topology_->device(rank));
-    }
-    pp_config.devices = std::move(stage_devices);
-    pp_config.stages = ranges;
-    pp_config.max_batch_rows = state.exec_max_tokens_;
-    pp_config.max_scheduled_requests = state.config_.max_concurrent_requests;
-    pp_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
-    pp_config.max_seq_len = state.config_.max_seq_len;
-    pp_config.allow_auto_shrink_context = can_shrink_context(state.config_);
-    pp_config.page_tokens = state.config_.page_tokens;
-    pp_config.pipeline_hidden_width = models::pipeline_hidden_width(
-        state.config_.model_dir, state.config_.resolved.model_class);
-    pp_config.kv_cache_dtype = state.config_.kv_cache_dtype;
-    pp_config.rotg4_kv_format = state.config_.rotg4_kv_format;
-    pp_config.memory = &*state.memory_;
-    pp_config.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
-    pp_config.kv_vram_tokens = state.config_.kv_vram_tokens;
-    pp_config.kv_vram_sink_tokens = state.config_.kv_vram_sink_tokens;
-    pp_config.kv_l2_cache = state.config_.kv_l2_cache;
-    if (state.config_.rope_profile.has_value()) {
-        pp_config.rope_profile = *state.config_.rope_profile;
-    }
-    pp_config.load_options.verify_quantized_payload_crc = state.config_.verify_weights;
-    pp_config.build_stage_model = builder_result.value();
-
-    if (state.config_.tp > 1u) {
-        pp_config.stage_tp.resize(state.config_.pipeline_parallel);
-        for (std::uint32_t stage = 0; stage < state.config_.pipeline_parallel; ++stage) {
-            runtime::TpCoordinatorConfig tp;
-            tp.model_dir = state.config_.model_dir;
-            tp.pipeline_hidden_width = pp_config.pipeline_hidden_width;
-            tp.tensor_parallel = state.config_.tp;
-            const std::vector<std::uint32_t> stage_ranks = state.topology_->stage_ranks(stage);
-            tp.devices.reserve(stage_ranks.size());
-            for (std::uint32_t rank : stage_ranks) {
-                tp.devices.push_back(state.topology_->device(rank));
-            }
-            tp.max_batch_rows = state.exec_max_tokens_;
-            tp.max_scheduled_requests = state.config_.max_concurrent_requests;
-            tp.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
-            tp.max_seq_len = state.config_.max_seq_len;
-            tp.allow_auto_shrink_context = pp_config.allow_auto_shrink_context;
-            tp.page_tokens = state.config_.page_tokens;
-            tp.kv_cache_dtype = state.config_.kv_cache_dtype;
-            tp.rotg4_kv_format = state.config_.rotg4_kv_format;
-            tp.memory = &*state.memory_;
-            tp.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
-            tp.kv_vram_tokens = state.config_.kv_vram_tokens;
-            tp.kv_vram_sink_tokens = state.config_.kv_vram_sink_tokens;
-            tp.kv_l2_cache = state.config_.kv_l2_cache;
-            tp.prefix_cache = state.config_.prefix_cache;
-            tp.prefix_checkpoints = state.config_.prefix_cache_checkpoints;
-            tp.prefix_spec_ring_bytes = state.config_.prefix_cache_spec_ring_bytes;
-            tp.prefix_strategy = state.config_.prefix_cache_strategy;
-            tp.prefix_policy = state.config_.prefix_cache_policy;
-            tp.prefix_slot_count = state.config_.prefix_cache_slot_count;
-            tp.prefix_save_interval = state.config_.prefix_cache_save_interval;
-            tp.tp_combine_f32 = state.config_.tp_combine_f32;
-            tp.load_options.verify_quantized_payload_crc = state.config_.verify_weights;
-            tp.pipeline_stage.enabled = true;
-            tp.pipeline_stage.layers = ranges[stage];
-            if (const char* env = std::getenv("SHELF_KV_POOL_PAGES")) {
-                tp.kv_pool_pages = static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10));
-            }
-            if (state.config_.rope_profile.has_value()) {
-                tp.rope_profile = *state.config_.rope_profile;
-            }
-            Status selected = models::select_tp_rank_model(tp);
-            if (!selected.ok()) return selected;
-            pp_config.stage_tp[stage] = std::move(tp);
-        }
-    }
-
-    const auto t_load_start = std::chrono::steady_clock::now();
-    auto coordinator_result =
-        runtime::PipelineParallelCoordinator::create(pp_config);
-    if (!coordinator_result.ok()) return coordinator_result.status();
-    state.pp_coordinator_ = coordinator_result.release();
-    const auto t_load_end = std::chrono::steady_clock::now();
-    state.model_load_ms_ =
-        std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
-
-    runtime::PipelineStageRuntime& stage0 = state.pp_coordinator_->stage(0);
-    const shelf::runtime::TpRankModel* tp_rank_model =
-        stage0.tp() != nullptr ? stage0.tp()->rank(0).rank_model() : nullptr;
-    const shelf::models::TpRankModel* concrete_rank =
-        shelf::models::as_model_tp_rank(tp_rank_model);
-    const auto* concrete_stage =
-        dynamic_cast<const shelf::models::PipelineStageModel*>(&stage0.model());
-    if (concrete_rank == nullptr && concrete_stage == nullptr) {
-        return Status::invalid_state("pipeline stage 0 model is unavailable", __FILE__,
-                                     __LINE__);
-    }
-    state.pp_model_ = std::make_unique<models::LoadedModel>(
-        concrete_rank != nullptr
-            ? models::LoadedModel::borrow_rank_model(*concrete_rank)
-            : models::LoadedModel::borrow_stage_model(*concrete_stage));
-    fprintf(stderr,
-            "MEMORY_PLAN mode=%s pipeline=%u arena=%s used=%s available=%s\n",
-            state.auto_arena_ ? "auto" : "fixed",
-            static_cast<unsigned>(state.config_.pipeline_parallel),
-            gpu::format_gib(stage0.arena().capacity()).c_str(),
-            gpu::format_gib(stage0.arena().used()).c_str(),
-            gpu::format_gib(state.startup_available_bytes_).c_str());
-    fflush(stderr);
-    std::fprintf(stderr, "%s", state.pp_coordinator_->debug_report().c_str());
-
-    std::vector<std::size_t> host_embeddings;
-    host_embeddings.reserve(state.pp_coordinator_->stage_count());
-    for (std::size_t index = 0; index < state.pp_coordinator_->stage_count(); ++index) {
-        host_embeddings.push_back(state.pp_coordinator_->stage(index).host_pinned_bytes());
-    }
-    std::size_t pp_host_kv = 0u;
-    for (std::size_t index = 0; index < state.pp_coordinator_->stage_count(); ++index) {
-        auto& st = state.pp_coordinator_->stage(index);
-        if (st.tp() != nullptr) {
-            for (int r = 0; r < st.tp()->tp_size(); ++r) {
-                pp_host_kv += st.tp()->rank(static_cast<std::size_t>(r)).kv_pool().host_reserved_bytes();
-            }
-        } else {
-            pp_host_kv += st.kv_pool().host_reserved_bytes();
-        }
-    }
-    char host_scope[32];
-    std::snprintf(host_scope, sizeof(host_scope), " pipeline=%u",
-                  static_cast<unsigned>(state.config_.pipeline_parallel));
-    print_host_memory(host_embeddings, 0u, 0u, 0u, pp_host_kv, host_scope, "stage");
-
-    Status fit = fit_auto_context(state.config_, state.pp_coordinator_->usable_tokens());
-    if (!fit.ok()) return fit;
-
-    runtime::ContinuousBatcherConfig batcher_config;
-    batcher_config.max_num_batched_tokens = state.exec_max_tokens_;
-    batcher_config.max_scheduled_requests = state.config_.max_concurrent_requests;
-    batcher_config.max_seq_len = state.config_.max_seq_len;
-    batcher_config.page_tokens = state.config_.page_tokens;
-    batcher_config.sampled_ids_only = state.config_.sampled_ids_only && !state.config_.require_exact_logits;
-    batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
-    batcher_config.eos_token_ids = stage0.stop_tokens();
-    batcher_config.ngram = state.config_.ngram;
-
-    state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
-        stage0.executor(), stage0.sequence_pool(), stage0.gdn_pool(), stage0.kv_pool(),
-        batcher_config, stage0.stream());
-    state.batcher_->set_tp_batch_hook(state.pp_coordinator_.get());
-    return Status::make_ok();
-}
-
 Status ComputeSession::initialize_tensor_parallel() {
     Impl& state = *impl_;
     runtime::TpCoordinatorConfig tp_config;
@@ -1124,8 +944,8 @@ Status ComputeSession::initialize_tensor_parallel() {
         tp_config.drafter_sessions = state.config_.dflash2_sessions();
         tp_config.drafter_prefill_rows = state.config_.dflash2_prefill_rows;
     }
-    const bool stage_parallel = state.config_.tp > 1u;
-    if (stage_parallel && state.config_.private_target_weights) {
+    const bool tensor_parallel = state.config_.tp > 1u;
+    if (tensor_parallel && state.config_.private_target_weights) {
         const bool load_lm_head = state.config_.private_target_lm_head;
         const std::string model_dir = state.config_.model_dir;
         tp_config.load_private_weights =
@@ -1147,7 +967,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     }
     tp_config.load_options.verify_quantized_payload_crc = state.config_.verify_weights;
     tp_config.load_mtp_layers = state.config_.mtp;
-    tp_config.mtp_split = state.config_.mtp && stage_parallel;
+    tp_config.mtp_split = state.config_.mtp && tensor_parallel;
     if (state.config_.mtp) {
         const uint32_t num_drafts =
             state.config_.mtp_drafts == 0u ? state.config_.resolved.mtp_drafts
@@ -1578,10 +1398,6 @@ Status ComputeSession::shutdown() {
         state.tp_coordinator_ = nullptr;
         state.borrowed_local_ = nullptr;
         state.tp_group_.reset();
-    }
-    if (state.pp_coordinator_ != nullptr) {
-        state.pp_model_ = nullptr;
-        state.pp_coordinator_.reset();
     }
     if (state.local_.kv_pool_ready() && state.local_.kv_pool().has_far_lru()) {
         const auto lru_res = state.local_.kv_pool().read_far_lru_stats(state.stream_);

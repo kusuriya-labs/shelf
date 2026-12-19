@@ -204,22 +204,12 @@ public:
     int release_calls = 0;
 };
 
-void test_stage_and_tables() {
+void test_tables() {
     shelf_test::ScopedTempDir temp_dir("shelf-rank-models-");
     require(temp_dir.ok(), "model test directory");
     const std::filesystem::path& root = temp_dir.path();
     require(shelf_test::write_text_file(root / "config.json", shelf_test::make_qwen4_35b_config_json()),
             "write qwen4 config");
-    auto arena = take(GpuArena::create(0, 4096));
-    runtime::TpRankRuntimeConfig cfg;
-    cfg.model_dir = root.string();
-    cfg.tp_size = 2;
-    cfg.pipeline_stage.enabled = true;
-    cfg.pipeline_stage.layers.layer_hi = 4;
-    auto model = qwen4::exp::build_qwen4exp_tp_rank_model(cfg, arena, nullptr);
-    require(!model.ok() && model.status().code() == Status::Code::unsupported &&
-            model.status().message().find("pipeline stage") != std::string::npos && arena.used() == 0,
-            "rank builder passes stage restrictions before weight access");
     auto make_vocab = [&](const char* name, int size) {
         const auto dir = root / name;
         require(shelf_test::write_text_file(dir / "config.json", nlohmann::json{{"vocab_size", size}}.dump()),
@@ -569,7 +559,7 @@ int main() try {
     test_ring_and_release();
     test_batch_cleanup();
     test_registration_rollback();
-    test_stage_and_tables();
+    test_tables();
     test_prefix();
     test_codec();
     test_shared_tier();

@@ -1,7 +1,6 @@
 #pragma once
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/runtime/graph/lowered_primitives.h>
-#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/loop_gate.h>
@@ -233,11 +232,6 @@ struct ExecutorConfig {
     EffectiveRopeProfile rope_profile;
     // Empty retains the legacy single-table profile and theta.
     std::vector<EffectiveRopeProfile> rope_profiles;
-    ::shelf::runtime::PipelineStage stage;
-    // Width of the hidden a pipeline stage receives and emits. 0 uses the model's own
-    // hidden size. A family whose stage boundary carries a wider stream (Qwen4Exp's
-    // hyper-connection stack) states it here so the transfer buffers are sized for it.
-    std::uint32_t pipeline_hidden_width = 0;
     bool emit_normed_token_hidden = false;
     bool external_hidden_input = false;
     // 0 means the family's hidden size. Qwen4Exp's MTP block consumes the pre-mixer wide
@@ -647,8 +641,6 @@ struct Executor {
     const void* head_screen_source = nullptr;
     ::shelf::kernel::HeadScreenMode head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
     uint32_t head_screen_hot = 0;
-    gpu::Tensor pipeline_input_hidden;
-    gpu::Tensor pipeline_output_hidden;
     std::array<gpu::Tensor, kMaxTargetHiddenTaps> dflash_target_hidden;
     gpu::Tensor stochastic_topk_ids;
     gpu::Tensor stochastic_topk_logits;
@@ -681,11 +673,8 @@ struct ExecutorPlan {
     std::size_t external_output_count = 0;
     std::size_t external_hidden_width = 0;
     std::size_t normed_token_hidden_width = 0;
-    std::size_t pipeline_hidden_width = 0;
     uint32_t rope_half = 0;
     uint32_t rope_table_count = 0;
-    bool first_stage = true;
-    bool last_stage = true;
 
     bool uses_qsa_state = false;
     std::uint32_t qsa_layers = 0;

@@ -185,8 +185,6 @@ void compare_plans(const rt::ExecutorPlan& a, const rt::ExecutorPlan& b,
     want(a.external_output_count == b.external_output_count, "external_output_count");
     want(a.rope_half == b.rope_half, "rope_half");
     want(a.rope_table_count == b.rope_table_count, "rope_table_count");
-    want(a.first_stage == b.first_stage, "first_stage");
-    want(a.last_stage == b.last_stage, "last_stage");
     want(a.uses_qsa_state == b.uses_qsa_state, "uses_qsa_state");
     want(a.qsa_layers == b.qsa_layers, "qsa_layers");
     want(a.qsa_head_dim == b.qsa_head_dim, "qsa_head_dim");

@@ -45,7 +45,6 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     options.hidden_taps = std::span<const std::uint32_t>(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
     options.expose_wide_hidden = config.emit_normed_token_hidden;
-    options.stage = config.stage;
     options.looped_adapter = model.looped_adapter();
     options.loop_depth = config.loop_depth;
     options.loop_gate = config.loop_gate;
@@ -64,8 +63,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
         exec_config.loop_core_end = model.looped_adapter()->meta.core_end;
         exec_config.loop_think_start_id = model.looped_adapter()->think_start_token_id;
         exec_config.loop_think_end_id = model.looped_adapter()->think_end_token_id;
-        if (!config.stage.enabled &&
-            exec_config.loop_core_end > exec_config.loop_core_start &&
+        if (exec_config.loop_core_end > exec_config.loop_core_start &&
             exec_config.loop_core_end <= cfg.num_hidden_layers) {
             const std::uint32_t extra_passes = config.loop_depth - 1u;
             for (std::uint32_t l = exec_config.loop_core_start;
@@ -90,7 +88,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(cfg.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        ::shelf::qwen_hybrid::stage_attention_layers(cfg, config.stage) + extra_attn;
+        static_cast<std::uint32_t>(qhy::count_layer_topology(cfg).attention_layers) + extra_attn;
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
@@ -145,7 +143,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
         ? cfg.declared_model_type : cfg.declared_text_model_type;
     exec_config.default_verify_graph_cache = identity == "qwen3_5_qsa";
     const auto state_layouts = qwen4::qwen4_state_pool_layouts(
-        cfg, options.max_context_tokens, options.stage, extra_attn);
+        cfg, options.max_context_tokens, extra_attn);
     input.uses_qsa_state = state_layouts.uses_qsa;
     input.qsa_layers = state_layouts.qsa.num_qsa_states;
     input.qsa_head_dim = state_layouts.qsa.head_dim;
@@ -157,7 +155,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
 
     if (config.loop_depth > 1u) {
         const std::uint32_t expected_gdn_layers =
-            ::shelf::qwen_hybrid::stage_gdn_layers(cfg, config.stage) + extra_gdn;
+            static_cast<std::uint32_t>(qhy::count_layer_topology(cfg).gdn_layers) + extra_gdn;
         const auto expected_gdn = ::shelf::qwen_hybrid::make_gdn_state_layout_local(
             cfg, expected_gdn_layers,
             config.tp != nullptr ? config.tp->local_gdn_key_heads

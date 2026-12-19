@@ -16,7 +16,7 @@
 - [architecture.md](architecture.md) — layer 構成と依存ルール、Server を含む責務境界
 - [runtime.md](runtime.md) — execution path と state ownership
 - [default_policies.md](default_policies.md) — モデル系統 × GPU 数 × 並列構成ごとの既定ポリシー正本表（`K`・`B`・Dyn-K・Graph・Megakernel・見直し候補）
-- [multi-gpu.md](multi-gpu.md) — PP / TP の座標、所有構造、collective、比較条件
+- [multi-gpu.md](multi-gpu.md) — TP の座標、所有構造、collective、比較条件
 - [debug-ring.md](debug-ring.md) — GPU 側状態を同期なしで観測する診断 ring
 - [qwen35.md](qwen35.md) — Qwen3.5 runtime family の配線（source path / KernelId / execution order / EXL3 prefill・chunked GDN・`loopedqwen v3.1`・`<think>` ゲート付き `LoopCD-Hidden`）
 - [qwen4exp.md](qwen4exp.md) — Qwen4Exp（Qwen3.8-Flash-Next）および Qwen4-35B-A3B（Block FP8 / EXL3-INT8 / MXFP4・Prefill・Decode / Verify / BatchDecode Megakernel `ROTG4 M <= 64` / `BF16 BatchDecode M <= 16・Verify M <= 8`・QSA バッチ並列 Top-K / 128-CTA・WMMA `qsa_sparse` Prefill・MoE grouped prefill 高再利用タイル・ハイブリッド Int8W32 HyperConnection・2 GPU TP=2 統合 AllReduce・4 GPU 語彙分割・PLE 並列 mmap prefault）の config / PLE / QSA / TP / `Looped-Qwen3.8-Flash-Next (alesha_v3)` / AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）contract

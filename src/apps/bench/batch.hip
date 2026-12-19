@@ -44,7 +44,7 @@ void usage(FILE* f) {
         "  --model-dir PATH       (required)\n"
         "  --device LIST          comma separated GPUs, one per --tensor-parallel rank\n"
         "                         (default 0; e.g. --device 0,2)\n"
-        "  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1)\n"
+        "  --tensor-parallel N    tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1)\n"
         "  --page-tokens N        (default 16)\n"
         "  --kv-cache-dtype SPEC  bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
         "  --rope-factor FACTOR   auto | 1 | 2 | 4 (default auto)\n"
@@ -98,7 +98,7 @@ bool parse_args(int argc, char** argv, BatchOptions& o) {
         };
         if (a == "--model-dir") { const char* v = next("--model-dir"); if (!v) return false; o.model_dir = v; }
         else if (a == "--device") { const char* v = next("--device"); if (!v || !parse_devices(v, o.devices)) return false; }
-        else if (a == "--tensor-parallel") { const char* v = next("--tensor-parallel"); if (!v || !parse_int(v, o.tp) || (o.tp != 1 && o.tp != 2 && o.tp != 4)) return false; }
+        else if (a == "--tensor-parallel") { const char* v = next("--tensor-parallel"); if (!v || !parse_int(v, o.tp) || (o.tp < 1 || !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(o.tp)))) return false; }
         else if (a == "--page-tokens") { const char* v = next("--page-tokens"); if (!v || !parse_int(v, o.page_tokens)) return false; }
         else if (a == "--kv-cache-dtype") {
             const char* v = next("--kv-cache-dtype");

@@ -4,7 +4,6 @@
 #include <shelf/core/status.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/weights.h>
-#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/pinned_host_arena.h>
 
@@ -105,7 +104,6 @@ struct LoadOptions {
     bool mtp_split = false;
     bool mtp_only = false;
     bool quantize_lm_head_int8_w32 = true;
-    shelf::runtime::PipelineStage stage;
 };
 
 // The staging-plane geometry of this rank's linears. The FFN view is added on top of the
@@ -127,8 +125,7 @@ inline shelf::weights::Exl3LinearShape mtp_exl3_linear_shape(
 // Logical checkpoint names this rank asks the HF reader for, excluding the PLE table.
 std::vector<std::string> rank_logical_names(
     const qwen4::Qwen4TextConfig& config, std::uint32_t tp_size,
-    std::uint32_t tp_rank, bool load_mtp = false, bool mtp_only = false,
-    const shelf::runtime::PipelineStage& stage = {});
+    std::uint32_t tp_rank, bool load_mtp = false, bool mtp_only = false);
 
 Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena,
                               hipStream_t stream, const LoadOptions& options = {});

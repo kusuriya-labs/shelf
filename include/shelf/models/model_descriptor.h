@@ -13,7 +13,6 @@
 #include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/rope_profile.h>
-#include <shelf/runtime/tp/pipeline_stage_model.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/pinned_host_arena.h>
@@ -50,8 +49,6 @@ namespace shelf::models {
 
 struct ParallelCapabilities {
     bool supports_tp = false;
-    bool supports_pp = false;
-    std::uint32_t pipeline_hidden_width = 0u;
     runtime::TpCombineBackend preferred_tp_combine = runtime::TpCombineBackend::Event;
 };
 
@@ -217,8 +214,6 @@ struct ModelDescriptor {
     Status (*select_tp_rank_builder)(
         const std::string& model_dir,
         runtime::TpCoordinatorConfig& config) = nullptr;
-    Result<runtime::PipelineStageModelBuilder> (*select_pipeline_stage_builder)(
-        const std::string& model_dir) = nullptr;
     Result<AutoParallelConfig> (*resolve_auto_parallel)(
         const std::string& model_dir,
         std::uint32_t device_count) = nullptr;

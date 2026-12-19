@@ -489,9 +489,9 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
 
 | dtype | code | scale / 構造 | 備考 |
 | --- | --- | --- | --- |
-| `bf16` | bf16 | なし | 既定。全モデル・TP / PP 対応 |
+| `bf16` | bf16 | なし | 既定。全モデル・TP 対応 |
 | `fp8` | fp8_e4m3 | per (token, kv_head) f32 | 長 context decode で split-KV（LDS LUT 経由 dequant） |
-| `rotg4` / `rotg4:k4v4` / `rotg4:k5v4` (`[:s16]`) | RHT-256 + `g=32` 6-bit 階層スケール + Adaptive 2-Mode (`Gauss4`/`MidRise16`) + `Sink-16` | FP16 `s_vec` + 8×6-bit sub-block + 1-bit mode + 先頭 16 トークンを FP16 で保護 (`k_sink_pool`/`v_sink_pool`) | 16B アライン (`K=136/168 B, V=136 B`)。FP16 WMMA attention・TP/PP/QSA/DFlash2/MTP 対応。容量・性能は [../perf/kv-rotg4.md](../perf/kv-rotg4.md) |
+| `rotg4` / `rotg4:k4v4` / `rotg4:k5v4` (`[:s16]`) | RHT-256 + `g=32` 6-bit 階層スケール + Adaptive 2-Mode (`Gauss4`/`MidRise16`) + `Sink-16` | FP16 `s_vec` + 8×6-bit sub-block + 1-bit mode + 先頭 16 トークンを FP16 で保護 (`k_sink_pool`/`v_sink_pool`) | 16B アライン (`K=136/168 B, V=136 B`)。FP16 WMMA attention・TP/QSA/DFlash2/MTP 対応。容量・性能は [../perf/kv-rotg4.md](../perf/kv-rotg4.md) |
 
 RotG4 は head_dim 256 で使う。KV 入力の NaN と無限大はゼロに置き換え、入力と RHT 後の成分を FP16 の有限範囲に収める。Sink スロットとページ対応表は固定予約量に含まれる。空き KV 容量は追加トークンに割り当てられるページ本体のバイト数で表す。
 

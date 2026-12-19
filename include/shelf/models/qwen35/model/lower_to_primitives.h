@@ -26,7 +26,6 @@ struct Qwen35LowerOptions {
     bool tp_combine_f32 = false;
     std::span<const uint32_t> override_layers;
     EffectiveRopeProfile rope_profile;
-    PipelineStage stage;
     bool emit_normed_token_hidden = false;
     const LoopedAdapterWeights* looped_adapter = nullptr;
     uint32_t loop_depth = 1;

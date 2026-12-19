@@ -119,7 +119,6 @@ shelf::Result<ComputeConfig> make_compute_config(
     req.model_dir = opts.model_dir;
     req.max_seq_len = max_seq_len;
     req.tensor_parallel = 1u;
-    req.pipeline_parallel = 1u;
     auto resolved_res = shelf::models::resolve_model_options(req);
     if (!resolved_res.ok()) return resolved_res.status();
     const auto resolved = resolved_res.release();

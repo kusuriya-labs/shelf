@@ -105,7 +105,7 @@ JSON と SSE の両方で `prepare_async` が画像ペイロードを登録す�
 
 Vision は既定で無効であり、`--vision`（または `SHELF_VISION=1`、`--no-vision` / `SHELF_DISABLE_VISION=1` で上書き）で明示的に有効化する。無効時は ViT 重み・作業領域および `DeviceBatchContextStorage.rope_positions` を確保せず、サーバー側も Pillow / NumPy を import しない。
 
-- `ping` 応答の `capabilities` に `vision_supported`（boolean）、`vision_gpu`（boolean）、`vision_payload_format`（`"SHLFMM02"` / `"none"`）を返す。`vision_supported=true` は単一 GPU（`TP=1, PP=1`）・MTP 有効・DFlash2 無効・最適化ディスパッチ有効・GPU ViT ロード済みのすべてを満たす場合のみ通知する。
+- `ping` 応答の `capabilities` に `vision_supported`（boolean）、`vision_gpu`（boolean）、`vision_payload_format`（`"SHLFMM02"` / `"none"`）を返す。`vision_supported=true` は単一 GPU（`TP=1`）・MTP 有効・DFlash2 無効・最適化ディスパッチ有効・GPU ViT ロード済みのすべてを満たす場合のみ通知する。
 - `generate` リクエストのオプション欄として `mm_payload_path`（文字列）と `mrope_delta`（32 ビット符号付き整数）を受け付ける。3 軸の各位置は入力系列長未満とし、最大位置に 1 を足した値は入力系列長と `mrope_delta` の和に一致させる。セクションの合計は回転次元の半分以下とする。未対応構成や grammar 併用時は生成前に `invalid_argument` で拒否し、マルチモーダル系列は単一・複数要求の GPU-MCU 経路から除外する。
 - GPU ViT はパッチ射影の FP32 出力を QKV 用の作業領域に一時保存する。バイアスを加えた射影と補間した位置埋め込みをそれぞれ BF16 に丸めてから加算する。BF16 入力の GEMM が 512 行以上で 64 行の倍数でない場合、64 行単位の部分と末尾を分け、各出力型の要素単位で書き込み位置を進める。
 - `SHLFMM02` バイナリ（48 バイトヘッダー + `embed_positions` + `pos_3d` + `grid_thw` + BF16 `pixel_values`）は確保・H2D・起動前に `load_mm_payload_host` が桁あふれ検査付きで全セクション境界・モデル出力幅・パッチ寸法・グリッド積和・厳密単調増加の位置配列を検証する。サーバーは要求ごとの専用 `0700` ディレクトリに排他的 `0600` で作成し、準備中キャンセルや失敗時を含め単一所有者として確実に削除する。
@@ -228,4 +228,4 @@ compute は request が完了するたびに stderr へ 1 行を出す。server 
 - `Full JSON Schema semantics` は保証しない。非 strict tool の schema は chat template へ
   説明として渡すだけである。strict tool は対応する subset を生成時に制約する。
 - embeddings / audio / realtime API / TLS termination /
-  multi-model hot loading は対象外。Qwen4 Vision は単一 GPU MTP（`TP=1, PP=1`・DFlash2/grammar 非併用・Chat Completions または Messages の base64 画像）のオプトイン構成のみ対応する。
+  multi-model hot loading は対象外。Qwen4 Vision は単一 GPU MTP（`TP=1`・DFlash2/grammar 非併用・Chat Completions または Messages の base64 画像）のオプトイン構成のみ対応する。

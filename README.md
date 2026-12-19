@@ -8,7 +8,7 @@ AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`、および実験的・実機未検�
 - **長文と KV キャッシュ** — PLE テーブルは `Ngram4` / `Ngram5` / `Ngram6` / `Ngram8` で圧縮できます。RotG4 KV（`rotg4:k4v4` / `rotg4:k5v4`）の古いページは、単一 GPU や TP 構成でホスト RAM に退避できます（`--kv-vram-tokens`）。2Mi トークンの利用には、対応するモデルのコンテキスト上限または YaRN の設定と、十分なメモリが必要です。
 - **プレフィックスの再利用** — Radix Prefix Cache に加え、単一 GPU・単一レプリカでは、オプションの `kv-tier` で VRAM、ホスト RAM、NVMe の 3 階層に保存できます（`--prefix-cache 1`、`--kv-tier-dir`）。
 - **投機デコード** — 対応する Qwen では MTP や DFlash2 と Online N-gram を併用できます。単一 GPU の MTP では既定で有効です。DFlash2 では `--ngram` を指定します。Hy4-flash では DFly2 を使います。
-- **マルチ GPU と配信** — TP / PP と、複数レプリカによるデータ並列（`--data-parallel`）に対応します。`shelf-server` は Chat Completions、ステートレスな Responses API（`POST /v1/responses`）、ツール呼び出し、構造化出力を提供します。量子化ツールは `tools/quantize/` にあります。
+- **マルチ GPU と配信** — TP と、複数レプリカによるデータ並列（`--data-parallel`）に対応します。`shelf-server` は Chat Completions、ステートレスな Responses API（`POST /v1/responses`）、ツール呼び出し、構造化出力を提供します。量子化ツールは `tools/quantize/` にあります。
 - **画像入力（Qwen4 / Mistral 5）** — 画像対応のモデルで `shelf-server` に `--vision` を指定すると、Chat Completions と [Anthropic Messages](docs/user/server.md#anthropic-messages-api) でテキストと画像を一緒に送れます。[設定と画像形式](docs/user/server.md#画像入力qwen4-vision--オプトイン)をご覧ください。
 
 ## ベンチマーク・起動例（R9700 / ROCm 10.2）
@@ -75,7 +75,7 @@ AMD RDNA4（Radeon AI PRO R9700 / `gfx1201`、および実験的・実機未検�
 
 ### GPU 枚数 × モデル → 推奨構成（早見表）
 
-複数の GPU を `--device` に並べると、モデルと量子化方式に応じて TP を選びます。`--tensor-parallel`、`--pipeline-parallel`、サーバーの `--data-parallel` のいずれかを指定すると、自動選択は無効になります。[モデル別の条件](docs/user/multi-gpu.md)も確認してください。
+複数の GPU を `--device` に並べると、モデルと量子化方式に応じて TP を選びます。`--tensor-parallel` またはサーバーの `--data-parallel` を指定すると、自動選択は無効になります。[モデル別の条件](docs/user/multi-gpu.md)も確認してください。
 
 | GPU 枚数 | モデル | 自動選択 | 明示指定の例 |
 | --- | --- | --- | --- |
@@ -177,7 +177,7 @@ R9700 × 1 / 2（TP=2）での 1Mi コンテキスト起動例（L2 Host KV オ�
 - [compute.md](docs/user/compute.md) — `shelf-compute`（単発推論・`--serve-stdio`・MTP / DFlash2 / Online N-gram 投機・Prefix Cache・L2 Host KV オフロード `--kv-vram-tokens`・3 階層 `kv-tier` `--kv-tier-dir`）
 - [server.md](docs/user/server.md) — `shelf-server` の Chat Completions・OpenAI Responses API（`/v1/responses`）、最小起動既定値、マルチレプリカ Data Parallel（`--data-parallel` / `ReplicaRouter`）、L2 Host KV オフロード（`--kv-vram-tokens`）と 3 階層 KV Prefix Cache（`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`）
 - [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash の配置・TP=4・Engram・DFly2 投機・CPU 併用 MoE（`--moe-cpu`）
-- [multi-gpu.md](docs/user/multi-gpu.md) — PP / TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
+- [multi-gpu.md](docs/user/multi-gpu.md) — TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
 - [bench.md](docs/user/bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench）
 - [env_vars.md](docs/user/env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）
 
@@ -201,9 +201,9 @@ R9700 × 1 / 2（TP=2）での 1Mi コンテキスト起動例（L2 Host KV オ�
 | モデル系統 | 主な対応モデル | 主な対応機能 |
 |---|---|---|
 | **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8・PLE-`Ngram4` / `Ngram6` / `Ngram8`・MTP / DFlash2 / Online N-gram・L2 Host KV（`--kv-vram-tokens`）・`kv-tier`・1 GPU / 2 GPU（TP）/ 4 GPU（TP・DP） |
-| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8（4bpw / 3.05bpw） / MXFP4・PLE-`Ngram4`・MTP・2× GPU（`3.05bpw` `TP=2`）・4× GPU（`TP=4` 永続 Megakernel / PP）・単一 GPU での CPU 併用 MoE（`--moe-cpu`） |
+| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8（4bpw / 3.05bpw） / MXFP4・PLE-`Ngram4`・MTP・2× GPU（`3.05bpw` `TP=2`）・4× GPU（`TP=4` 永続 Megakernel）・単一 GPU での CPU 併用 MoE（`--moe-cpu`） |
 | **Hy4-Flash** | `Hy4-flash` | EXL3-INT8・FP8 Engram・DFly2（`--dfly-dir`、候補数の自動調整は `--dfly-adaptive`）・4× GPU（`TP=4`）・単一 GPU での CPU 併用 MoE（`--moe-cpu`） |
-| **Qwen3.8 / 3.5** | `Qwen3.8-27B` 等 | EXL3-INT8 / MXFP4・DFlash2 / MTP / Online N-gram・L2 Host KV・`kv-tier`・PP / TP |
+| **Qwen3.8 / 3.5** | `Qwen3.8-27B` 等 | EXL3-INT8 / MXFP4・DFlash2 / MTP / Online N-gram・L2 Host KV・`kv-tier`・TP |
 | **Inkling-2** | `Inkling-2-Mini` | EXL3-INT8 |
 | **翻訳モデル** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`0.8B` / `2B` / `8B`) | BF16・EXL3-INT8（PLaMo は `2B` で検証） |
 

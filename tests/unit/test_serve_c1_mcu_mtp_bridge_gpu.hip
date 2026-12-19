@@ -124,7 +124,6 @@ ComputeConfig make_qwen4_config(const std::string& model_dir, bool mtp_mode,
     requested.model_dir = model_dir;
     requested.max_seq_len = max_seq_len;
     requested.tensor_parallel = 1u;
-    requested.pipeline_parallel = 1u;
     requested.mtp = mtp_mode;
     requested.mtp_drafts = mtp_mode ? mtp_drafts : 0u;
     auto resolved_res = shelf::models::resolve_model_options(requested);
@@ -138,7 +137,6 @@ ComputeConfig make_qwen4_config(const std::string& model_dir, bool mtp_mode,
     }
     cfg.devices = {0};
     cfg.tp = 1u;
-    cfg.pipeline_parallel = 1u;
     cfg.max_seq_len = max_seq_len;
     cfg.max_concurrent_requests = max_conc;
     cfg.page_tokens = 16u;

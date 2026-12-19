@@ -123,7 +123,6 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     req.model_dir = opts.model_dir;
     req.max_seq_len = max_seq_len;
     req.tensor_parallel = 1u;
-    req.pipeline_parallel = 1u;
     req.mtp = opts.mtp;
     req.mtp_drafts = opts.mtp_drafts;
     auto resolved_res = shelf::models::resolve_model_options(req);

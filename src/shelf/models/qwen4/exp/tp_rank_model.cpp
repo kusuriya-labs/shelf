@@ -46,19 +46,18 @@ class Qwen4ExpTpRankModel final : public TpRankModel {
 public:
     Qwen4ExpTpRankModel(Qwen4ExpModel&& model,
                         ::shelf::runtime::TensorParallelContext&& context,
-                        std::uint32_t max_context_tokens,
-                        const ::shelf::runtime::PipelineStage& stage)
+                        std::uint32_t max_context_tokens)
         : model_(std::move(model)), context_(context),
           max_context_tokens_(max_context_tokens) {
         const auto& tc = model_.text_config();
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
-        kv_geometry_.num_attention_layers = qhy::stage_attention_layers(tc, stage);
+        kv_geometry_.num_attention_layers = static_cast<std::uint32_t>(qhy::count_layer_topology(tc).attention_layers);
         kv_geometry_.kv_heads = context_.local_key_value_heads;
         kv_geometry_.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
         gdn_layout_ = qhy::make_gdn_state_layout_local(
-            tc, qhy::stage_gdn_layers(tc, stage), context_.local_gdn_key_heads,
+            tc, static_cast<std::uint32_t>(qhy::count_layer_topology(tc).gdn_layers), context_.local_gdn_key_heads,
             context_.local_gdn_value_heads);
         if (model_.weights().host_experts != 0u) {
             cache_ = shelf::moe::ExpertCache::create(
@@ -306,7 +305,6 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
                (cfg.linear_num_value_heads % d) == 0u;
     };
     Qwen4ExpLoadOptions load_options;
-    load_options.stage = config.pipeline_stage;
     load_options.load_mtp = config.load_mtp_layers;
     load_options.mtp_split =
         config.mtp_split ||
@@ -349,9 +347,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     context.global_num_experts = static_cast<std::uint32_t>(cfg.ffn.num_experts);
     context.local_shared_expert_intermediate_size =
         static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size);
-    const std::size_t first_layer = config.pipeline_stage.enabled
-        ? static_cast<std::size_t>(config.pipeline_stage.layer_lo())
-        : 0u;
+    const std::size_t first_layer = 0u;
     const bool mod4_experts =
         first_layer < model.value().weights().ffn.size() &&
         model.value().weights().ffn[first_layer].gate_experts.exl3_mod4_packed != 0u &&
@@ -369,8 +365,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
 
     return std::unique_ptr<::shelf::runtime::TpRankModel>(
         std::make_unique<Qwen4ExpTpRankModel>(model.release(), std::move(context),
-                                             config.max_seq_len + 1u,
-                                             config.pipeline_stage));
+                                             config.max_seq_len + 1u));
 }
 
 void prefetch_ple_table(const std::string& model_dir) {

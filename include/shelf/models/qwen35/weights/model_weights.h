@@ -3,7 +3,6 @@
 #include <shelf/models/common/qwen_hybrid/layer_weights.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/common/qwen_hybrid/model_weights.h>
-#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/qwen35/weights/dense_ffn_weights.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
@@ -13,8 +12,6 @@
 
 namespace shelf {
 namespace qwen35 {
-
-using ::shelf::runtime::PipelineStage;
 
 // A dense qwen35 layer: the shared hybrid backbone (layernorms and whichever attention
 // the layer carries) plus the dense FFN. The FFN is a member, so a layer of this type
@@ -83,7 +80,6 @@ struct Qwen35LoadOptions : shelf::weights::ModelLoadOptions {
 
     bool load_mtp_layers = false;
     bool vocab_parallel_lm_head = true;
-    PipelineStage stage;
 };
 
 Result<Qwen35ModelWeights> load_qwen35_weights_from_safetensors(

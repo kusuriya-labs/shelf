@@ -2,7 +2,6 @@
 
 #include <shelf/core/status.h>
 #include <shelf/runtime/graph/lowered_primitives.h>
-#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/qwen4/model/looped_adapter_types.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/weights.h>
@@ -29,7 +28,6 @@ struct Qwen4LowerOptions {
     // Expose the pre-mixer wide residual (hc * hidden) after the hidden taps. The MTP
     // drafter consumes it; the Qwen4Exp trunk has no separate post-norm hidden.
     bool expose_wide_hidden = false;
-    shelf::runtime::PipelineStage stage;
     const Qwen4LoopedAdapterWeights* looped_adapter = nullptr;
     std::uint32_t loop_depth = 1u;
     ::shelf::runtime::LoopGateMode loop_gate = ::shelf::runtime::LoopGateMode::Think;

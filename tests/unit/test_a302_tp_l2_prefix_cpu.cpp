@@ -199,8 +199,8 @@ void test_capacity_limits() {
     constexpr std::size_t gib = 1ull << 30;
     rt::HostKVMemoryBudget host;
     check(!host.reserve(1u, 0u).ok(), "unknown available RAM fails closed");
-    check(host.reserve(50u * gib, 100u * gib).ok(), "first pipeline stage fits");
-    check(!host.reserve(41u * gib, 50u * gib).ok(), "cumulative PP budget preserves 10 percent");
+    check(host.reserve(50u * gib, 100u * gib).ok(), "first host KV reservation fits");
+    check(!host.reserve(41u * gib, 50u * gib).ok(), "cumulative host KV budget preserves 10 percent");
     check(host.reserve(40u * gib, 50u * gib).ok(), "exact threshold remains usable");
     check(!host.reserve(SIZE_MAX, 50u * gib).ok(), "aggregate byte overflow rejected");
     setenv(name, "1", 1);

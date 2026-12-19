@@ -130,7 +130,7 @@ Qwen4-35B-A3B の単一 GPU で[バッチ MTP](../developer/gpu_mcu_formal_verif
 
 非投機の `shelf-bench`（`pp` / `tg`）と、投機ありの日常固定チェックを 1 トラックにまとめる。
 
-- **非投機（native）**: `--shelf-bench`（既定 `build/shelf-bench`）、`--model-dir`、`--device`（既定 `0`）、`--tensor-parallel`（`1|2|4`、既定 `1`）、`--tokens-file`（`pp`/`tg` 用 PSKLDTOK）、`--pp-lengths 128,512,2048,8192`、`--contexts 0,2048,8192`、`--tg-tokens 256`、`--repeats 5`、`--warmup 1`。
+- **非投機（native）**: `--shelf-bench`（既定 `build/shelf-bench`）、`--model-dir`、`--device`（既定 `0`）、`--tensor-parallel`（2 の累乗、既定 `1`）、`--tokens-file`（`pp`/`tg` 用 PSKLDTOK）、`--pp-lengths 128,512,2048,8192`、`--contexts 0,2048,8192`、`--tg-tokens 256`、`--repeats 5`、`--warmup 1`。
 - **投機固定チェック**: `--spec-endpoint URL` または `--spec-cmd COMMAND` で追加する（投機のみ実行する場合は `--model-dir` を省略可能）。
   - `temperature=0`、**`--spec-max-tokens` の既定値・下限はともに `1024`**。実測 `completion_tokens` が 1,024 未満または未返却の場合は失敗として記録する。
   - `--spec-cmd` はシェル展開せず起動し、stdin に chat 要求 JSON を渡し、stdout から `output_text`, `completion_tokens`, `decode_tok_s`（および任意の round 統計、または stderr の DFlash2 診断ログ）を受け取る。

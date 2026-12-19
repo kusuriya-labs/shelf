@@ -432,7 +432,7 @@ def main() -> int:
         (["--dp", "2", "--device", "0,,1"], "bad --device: 0,,1"),
         (["--dp", "-1"], "--data-parallel must be >= 1"),
         (["--data-parallel", "2", "--tensor-parallel", "2", "--device", "0,1,2"],
-         "--device expects 4 entries for --data-parallel 2 * --pipeline-parallel 1 * "
+         "--device expects 4 entries for --data-parallel 2 * "
          "--tensor-parallel 2, got 3"),
         (["--data-parallel", "2", "--tensor-parallel", "2", "--device", "0,1,1,2"],
          "--device entries must be unique: 0,1,1,2"),
@@ -467,18 +467,15 @@ def main() -> int:
     check_cli_error(checker, ["--dp", "2", "--spec-verify-budget", "8193"],
                     "--spec-verify-budget must be between 0 and 8192")
 
-    for flag in ("--tp", "--pp"):
-        args = ["--model-dir", "models/unused", "--dp", "2", flag, "2", "--prefix-cache", "0"]
-        if flag == "--tp":
-            args += ["--dflash2-model-dir", "models/draft"]
-        replicas = shelf_server.build_replica_compute_argvs(shelf_server.parse_args(args))
-        checker.check("dp-" + flag[2:] + "-devices",
-                      [value_of(argv, "--device") for argv in replicas] == ["0,1", "2,3"])
-        if flag == "--tp":
-            checker.check("dp-draft-forwarded", all(
-                value_of(argv, "--dflash2-model-dir") == "models/draft" and
-                "--dflash2-adaptive" in argv and
-                "--no-dflash2-adaptive" not in argv for argv in replicas))
+    args = ["--model-dir", "models/unused", "--dp", "2", "--tp", "2",
+            "--prefix-cache", "0", "--dflash2-model-dir", "models/draft"]
+    replicas = shelf_server.build_replica_compute_argvs(shelf_server.parse_args(args))
+    checker.check("dp-tp-devices",
+                  [value_of(argv, "--device") for argv in replicas] == ["0,1", "2,3"])
+    checker.check("dp-draft-forwarded", all(
+        value_of(argv, "--dflash2-model-dir") == "models/draft" and
+        "--dflash2-adaptive" in argv and
+        "--no-dflash2-adaptive" not in argv for argv in replicas))
     df2_off = shelf_server.parse_args([
         "--model-dir", "models/unused", "--dflash2-model-dir", "models/draft",
         "--no-dflash2-adaptive",
@@ -613,9 +610,9 @@ def main() -> int:
         (["--kv-tier-l3-mib", "0"], "--kv-tier-l3-mib must be >= 1"),
         (["--kv-tier-dir", "/tmp/tier", "--prefix-cache", "0"], "--kv-tier-dir requires --prefix-cache 1"),
         (["--kv-tier-dir", "/tmp/tier", "--tp", "2", "--device", "0,1"],
-         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --pipeline-parallel 1)"),
+         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1)"),
         (["--kv-tier-dir", "/tmp/tier", "--dp", "2", "--device", "0,1"],
-         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1, --pipeline-parallel 1)"),
+         "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1)"),
         (["--placement", "owners.json", "--kv-tier-dir", "/tmp/tier"],
          "Hy4-flash は --kv-tier-* に対応していません"),
         (["--mtp", "--mtp-drafts", "0"], "--mtp and --mtp-drafts 0 are mutually exclusive"),

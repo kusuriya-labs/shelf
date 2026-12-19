@@ -92,7 +92,6 @@ struct TpRankRuntimeConfig {
     std::uint32_t max_seq_len = 16;
     bool allow_auto_shrink_context = false;
     std::uint32_t page_tokens = 16;
-    std::uint32_t pipeline_hidden_width = 0;
     KVCacheDType kv_cache_dtype = KVCacheDType::BF16;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     gpu::GpuArena* arena = nullptr;
@@ -125,7 +124,6 @@ struct TpRankRuntimeConfig {
     ::shelf::weights::ModelLoadOptions load_options;
     bool load_mtp_layers = false;
     bool mtp_split = false;
-    ::shelf::runtime::PipelineStage pipeline_stage;
     MtpBatchReserveConfig mtp_batch;
 };
 
@@ -205,7 +203,6 @@ struct TpCoordinatorConfig {
     TpRankModelPrefetch prefetch_rank_model = nullptr;
     TpRankModelRelease release_rank_model = nullptr;
     std::vector<int> devices;
-    std::uint32_t pipeline_rank = 0;
     std::uint32_t tensor_parallel = 0;
     std::uint32_t max_batch_rows = 0;
     std::uint32_t max_scheduled_requests = 0;
@@ -213,11 +210,9 @@ struct TpCoordinatorConfig {
     std::uint32_t max_seq_len = 16;
     bool allow_auto_shrink_context = false;
     std::uint32_t page_tokens = 16;
-    std::uint32_t pipeline_hidden_width = 0;
     KVCacheDType kv_cache_dtype = KVCacheDType::BF16;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     gpu::GpuMemoryManager* memory = nullptr;
-    HostKVMemoryBudget* pipeline_host_budget = nullptr;
     std::size_t working_set_reserve_bytes = 0;
     std::uint32_t kv_pool_pages = 0;
     std::uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
@@ -247,7 +242,6 @@ struct TpCoordinatorConfig {
     ::shelf::weights::ModelLoadOptions load_options;
     bool load_mtp_layers = false;
     bool mtp_split = false;
-    ::shelf::runtime::PipelineStage pipeline_stage;
     MtpBatchReserveConfig mtp_batch;
 };
 

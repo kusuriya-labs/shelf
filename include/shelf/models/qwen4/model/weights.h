@@ -3,7 +3,6 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
-#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/pinned_host_arena.h>
@@ -279,7 +278,6 @@ struct Qwen4LoadOptions {
     std::uint32_t moe_host_experts = 0;
     // Quantize the BF16 lm head to INT8 W32 while loading. Disabled by SHELF_LM_HEAD_INT8=0.
     bool quantize_lm_head_int8_w32 = true;
-    shelf::runtime::PipelineStage stage;
 };
 
 

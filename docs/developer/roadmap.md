@@ -104,20 +104,6 @@ BF16 / FP8 構成でのカテゴリ別計測は未実施であり、`docs/perf/c
   - router 側は decode で 1.73 ms/token（4.5%）。`moe_router` は帯域限界の 3.6 倍、
     `moe_slot_scan` は prefill で 15 倍。融合（router + top-k + slot_scan + scatter）が候補。
 
-## 9. Pipeline parallel
-
-PP の layer split・host hand-off・E2E は実装済み。以下は未対応または未検証。
-
-- DFlash2 speculative decode、prefix cache、hidden taps / `--dump-logits`、MTP block
-  との併用（現行は PP と併用できない）。
-- decode と prefill が同じ batch に混在する実行（§3 の mixed batch と同じ。
-  PP coordinator は現在 `unsupported` を返す）。
-- stage 間 overlap（現行は pinned host 経由の直列 hand-off。性能最適化は未着手）。
-- 3 stage 以上の実機検証（この環境は 2 GPU のため PP=2 のみ実測）。
-- stage 0 の KV page 数に全 stage を合わせる制約の解消
-  （非対称 layer 分割または stage ごとの page 数指定）。
-- dense checkpoint の PP=2 prefill / decode を warmup + 複数 run で測る。
-
 ## 10. 階層 KV キャッシュ（`kv-tier` / L3 オフロード）
 
 現行の `KvTierAdapter`（L2 Host RAM / L3 `io_uring + O_DIRECT`、2 スロット pinned ステージング）と

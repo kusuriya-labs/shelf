@@ -1086,7 +1086,8 @@ int compute(int argc, char** argv) {
             if (parsed.ec != std::errc{} || parsed.ptr != seed.data() + seed.size()) return 2;
         } else if (arg == "--tensor-parallel") {
             const char* v = need("--tensor-parallel");
-            if (v == nullptr || !parse_u32(v, requested_tp) || requested_tp == 0u) return 2;
+            if (v == nullptr || !parse_u32(v, requested_tp) ||
+                !shelf::models::is_power_of_two_degree(requested_tp)) return 2;
         } else if (arg == "--max-concurrent-requests") {
             const char* v = need("--max-concurrent-requests");
             if (v == nullptr || !parse_u32(v, max_concurrent_requests) ||
@@ -1160,6 +1161,8 @@ int compute(int argc, char** argv) {
     }
 
     if (requested_tp != 0u && requested_tp != devices.size()) return 2;
+    if (devices.size() > 1u &&
+        !shelf::models::is_power_of_two_degree(static_cast<std::uint32_t>(devices.size()))) return 2;
     for (auto it = devices.begin(); it != devices.end(); ++it) {
         if (std::find(devices.begin(), it, *it) != it) return 2;
     }

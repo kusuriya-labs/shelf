@@ -4,7 +4,6 @@
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/runtime/parallel/stage_range.h>
 
 #include <cstdint>
 
@@ -22,19 +21,10 @@ struct Qwen4StatePoolLayouts {
 
 inline Qwen4StatePoolLayouts qwen4_state_pool_layouts(
     const Qwen4TextConfig& cfg, std::uint32_t max_context_tokens,
-    const ::shelf::runtime::PipelineStage& stage = {},
     std::uint32_t extra_attention_layers = 0u) {
     const auto counts = ::shelf::qwen_hybrid::count_layer_topology(cfg);
     std::uint32_t attention_layers = counts.attention_layers + extra_attention_layers;
     std::uint32_t ple_layers = static_cast<std::uint32_t>(cfg.ple.layer_ids.size());
-    if (stage.enabled) {
-        attention_layers = 0u;
-        ple_layers = 0u;
-        for (std::uint32_t layer = stage.layer_lo(); layer < stage.layer_hi(); ++layer) {
-            if (!::shelf::qwen_hybrid::layer_is_gdn(cfg, layer)) ++attention_layers;
-            if (cfg.layer_has_ple(layer)) ++ple_layers;
-        }
-    }
     Qwen4StatePoolLayouts layouts;
     layouts.uses_qsa = attention_layers != 0u;
     if (layouts.uses_qsa) {
@@ -52,11 +42,10 @@ inline Qwen4StatePoolLayouts qwen4_state_pool_layouts(
 }
 
 inline std::size_t qwen4_spec_state_extra_bytes(
-    const Qwen4TextConfig& cfg, std::uint32_t max_context_tokens, std::size_t spec_rows,
-    const ::shelf::runtime::PipelineStage& stage = {}) {
+    const Qwen4TextConfig& cfg, std::uint32_t max_context_tokens, std::size_t spec_rows) {
     if (spec_rows == 0u) return 0u;
     const Qwen4StatePoolLayouts layouts =
-        qwen4_state_pool_layouts(cfg, max_context_tokens, stage);
+        qwen4_state_pool_layouts(cfg, max_context_tokens);
     std::size_t extra_bytes = 0u;
     if (layouts.uses_qsa) {
         extra_bytes += static_cast<std::size_t>(layouts.qsa.num_qsa_states) * spec_rows *

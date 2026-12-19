@@ -15,7 +15,6 @@ namespace runtime {
 
 namespace {
 
-constexpr std::size_t kPipelineKvSafetyBytes = 2ull * 1024ull * 1024ull * 1024ull;
 constexpr std::size_t kTpRankSafetyMarginBytes = 16ull * 1024ull * 1024ull;
 
 std::uint64_t ceil_div_u64(std::uint64_t value, std::uint64_t divisor) {
@@ -24,8 +23,8 @@ std::uint64_t ceil_div_u64(std::uint64_t value, std::uint64_t divisor) {
 
 }  // namespace
 
-std::size_t topology_safety_margin(MemoryTopology topology) noexcept {
-    return topology == MemoryTopology::PipelineParallel ? kPipelineKvSafetyBytes : 0u;
+std::size_t topology_safety_margin(MemoryTopology) noexcept {
+    return 0u;
 }
 
 std::size_t tp_rank_safety_margin_bytes() noexcept {
@@ -89,7 +88,7 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
     MemoryBudgetDecision decision;
     decision.arena_free_bytes = free_bytes;
 
-    // The executor requirement is the compiled plan. TP/PP let an explicit reserve override
+    // The executor requirement is the compiled plan. TP lets an explicit reserve override
     // it; Single keeps the larger of the two. That difference exists today and is preserved.
     if (inputs.explicit_workspace_reserve != 0u) {
         decision.executor_reserve_bytes =
@@ -229,8 +228,8 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
         decision.physical_pages = std::min(inputs.explicit_pages, pages_fit);
     } else if (inputs.explicit_pages != 0u) {
         // Only the tensor-parallel launch path validated a requested page count against the
-        // budget. Single and pipeline-parallel kept the caller's count as-is, so a count the
-        // budget cannot hold is left to the pool allocation to reject.
+        // budget. Single kept the caller's count as-is, so a count the budget cannot hold is
+        // left to the pool allocation to reject.
         if (topology == MemoryTopology::TensorParallel && inputs.explicit_pages > pages_fit) {
             return Status::insufficient_memory("requested KV page count exceeds the budget",
                                                __FILE__, __LINE__);
@@ -315,26 +314,6 @@ Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members
     }
     if (!any_tiered) capacity.vram_pages = capacity.physical_pages;
     return capacity;
-}
-
-Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_pages,
-                             std::uint32_t page_tokens, std::uint32_t num_attention_layers,
-                             std::uint32_t kv_heads, std::uint32_t head_dim,
-                             kernel::KVCacheDType dtype,
-                             kernel::RotG4KVCacheFormat rotg4_format) {
-    const std::size_t page = state::PagedKVPool::page_bytes(
-        page_tokens, num_attention_layers, kv_heads, head_dim, dtype, rotg4_format);
-    if (page == 0u) {
-        return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
-    }
-    const std::uint64_t needed =
-        static_cast<std::uint64_t>(inherited_pages) * static_cast<std::uint64_t>(page);
-    if (needed > budget_bytes) {
-        return Status::insufficient_memory(
-            "an inherited KV page count does not fit this member's budget", __FILE__,
-            __LINE__);
-    }
-    return Status::make_ok();
 }
 
 bool host_kv_overcommit_allowed() noexcept {

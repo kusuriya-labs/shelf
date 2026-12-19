@@ -209,7 +209,7 @@ Result<LoadedModelWeights> load_model_weights(
                 "qwen4_moe uses its own rank loader; load_model_weights is not its entry",
                 __FILE__, __LINE__);
         case ModelFamily::Inkling2: {
-            if (options.stage.enabled || options.load_mtp_layers || options.weights.partition_plan ||
+            if (options.load_mtp_layers || options.weights.partition_plan ||
                 !options.load_embedding || !options.load_lm_head || !options.load_final_norm ||
                 options.verify_quantized_payload_crc || options.quantize_lm_head_int8_w32)
                 return Status::unsupported("inkling2: unsupported text weight loading mode", __FILE__, __LINE__);
@@ -218,9 +218,9 @@ Result<LoadedModelWeights> load_model_weights(
             return LoadedModelWeights{weights.release()};
         }
         case ModelFamily::HunyuanDense: {
-            if (options.stage.enabled || options.load_mtp_layers || options.weights.partition_plan ||
+            if (options.load_mtp_layers || options.weights.partition_plan ||
                 !options.load_embedding || !options.load_lm_head || !options.load_final_norm)
-                return Status::unsupported("hunyuan_v1_dense: pipeline, MTP and tensor parallel loading are not supported", __FILE__, __LINE__);
+                return Status::unsupported("hunyuan_v1_dense: MTP and tensor parallel loading are not supported", __FILE__, __LINE__);
             auto config = shelf::hunyuan_dense::read_config(model_dir);
             if (!config.ok()) return config.status();
             shelf::hunyuan_dense::LoadOptions load_opts;
@@ -232,9 +232,9 @@ Result<LoadedModelWeights> load_model_weights(
             return LoadedModelWeights{weights.release()};
         }
         case ModelFamily::Plamo3: {
-            if (options.stage.enabled || options.load_mtp_layers || options.weights.partition_plan ||
+            if (options.load_mtp_layers || options.weights.partition_plan ||
                 !options.load_embedding || !options.load_lm_head || !options.load_final_norm)
-                return Status::unsupported("plamo3: pipeline, MTP and tensor parallel loading are not supported", __FILE__, __LINE__);
+                return Status::unsupported("plamo3: MTP and tensor parallel loading are not supported", __FILE__, __LINE__);
             auto config = shelf::plamo3::read_config(model_dir);
             if (!config.ok()) return config.status();
             auto weights = shelf::plamo3::load_weights(model_dir, config.value(), arena, stream, options.verify_quantized_payload_crc);

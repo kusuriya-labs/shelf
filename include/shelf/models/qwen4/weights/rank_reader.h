@@ -5,7 +5,6 @@
 #include <shelf/models/qwen4/model/logical_names.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
-#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/weights/weight_loader.h>
 
 #include <cstdint>
@@ -34,14 +33,13 @@ struct Qwen4RankReaderRequest {
     bool load_mtp = false;
     bool mtp_only = false;
     bool verify_quantized_payload_crc = false;
-    runtime::PipelineStage stage;
 };
 
 inline Result<Qwen4RankReader> open_qwen4_rank_reader(
     const std::string& model_dir, const Qwen4TextConfig& config,
     const weights::TensorPartitionPlan& plan, const Qwen4RankReaderRequest& request) {
     std::vector<std::string> names =
-        rank_logical_names_for(config, request.load_mtp, request.mtp_only, request.stage);
+        rank_logical_names_for(config, request.load_mtp, request.mtp_only);
     auto reader_result = qwen_hybrid::open_quantized_model_reader(
         model_dir, names, request.verify_quantized_payload_crc);
     if (!reader_result.ok()) return reader_result.status();

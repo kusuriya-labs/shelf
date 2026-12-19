@@ -11,15 +11,11 @@
 namespace shelf {
 namespace runtime {
 
-// Where a memory decision is taken. The topology decides two policies that already differ
-// between the existing launch paths and must stay different:
-//   - an explicit workspace reserve overrides the compiled executor requirement (TP/PP),
-//     while Single takes the larger of the two;
-//   - PP keeps a fixed KV safety margin.
+// Where a memory decision is taken. Single and TensorParallel differ only in how an
+// explicit workspace reserve is reconciled with the compiled executor requirement.
 enum class MemoryTopology : std::uint8_t {
     Single = 0,
     TensorParallel = 1,
-    PipelineParallel = 2,
 };
 
 // Everything a budget decision reads. Bytes already allocated (weights, state pools that were
@@ -137,7 +133,7 @@ std::uint32_t resolve_auto_max_seq_len(
     std::uint32_t usable_kv_tokens,
     std::uint32_t page_tokens) noexcept;
 
-// Pure budget decision shared by Single, TP and PP. It uses PagedKVPool for the physical page
+// Pure budget decision shared by Single and TP. It uses PagedKVPool for the physical page
 // size and the page count, and applies only the policy differences listed on MemoryTopology.
 Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
                                                 MemoryTopology topology);
@@ -183,15 +179,6 @@ struct TopologyCapacity {
 Result<TopologyCapacity> topology_capacity(const TopologyCapacityMember* members,
                                            std::size_t count, std::uint32_t page_tokens);
 
-// Verifies that an inherited page count (a later PP stage reusing stage 0's pages) fits the
-// stage's own allocation budget. The safety margin is a planning heuristic and does not veto
-// an inherited count; only a real budget shortfall does.
-Status check_inherited_pages(std::size_t budget_bytes, std::uint32_t inherited_pages,
-                             std::uint32_t page_tokens, std::uint32_t num_attention_layers,
-                             std::uint32_t kv_heads, std::uint32_t head_dim,
-                             kernel::KVCacheDType dtype,
-                             kernel::RotG4KVCacheFormat rotg4_format);
-
 struct HostKVMemoryBudget {
     std::size_t reserved = 0u;
     std::size_t initial_available = 0u;
@@ -204,7 +191,7 @@ Status check_host_kv_memory_budget(std::size_t requested_bytes,
                                    std::size_t available_host_bytes,
                                    bool allow_overcommit = host_kv_overcommit_allowed());
 
-// The one memory-plan report Single, TP and PP print. It is the only type that carries the
+// The one memory-plan report Single and TP print. It is the only type that carries the
 // log breakdown: the previous engine-local struct and the TP rank struct duplicated it.
 struct MemoryPlanReport {
     bool auto_mode = false;

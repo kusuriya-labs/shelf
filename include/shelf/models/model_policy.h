@@ -13,6 +13,10 @@
 
 namespace shelf::models {
 
+inline bool is_power_of_two_degree(std::uint32_t value) noexcept {
+    return ::shelf::runtime::is_power_of_two_degree(value);
+}
+
 class TpRankModel;
 class LoadedModel;
 
@@ -36,7 +40,6 @@ struct ModelRuntimeRequest {
     std::string rope_factor = "auto";
     std::uint32_t max_seq_len = 512;
     std::uint32_t tensor_parallel = 1;
-    std::uint32_t pipeline_parallel = 1;
     bool mtp = false;
     std::uint32_t mtp_drafts = 0;
     bool dflash2 = false;
@@ -80,9 +83,6 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
 
 Status validate_model_runtime_options(const ModelRuntimeRequest& request,
                                       const ResolvedModelOptions& resolved);
-
-// Family-specific checkpoint reads the execution layer needs but must not name.
-std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass model_class);
 
 std::size_t mtp_batch_reserve_bytes(
     const runtime::TpRankModel& model,

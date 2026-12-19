@@ -41,13 +41,6 @@ def check(name, ok, detail=""):
         raise AssertionError(detail[:500])
 
 
-def test_pp_prefix_cache_rejected():
-    result = run_compute(["--pipeline-parallel", "2", "--prefix-cache", "1"],
-                         device="0,1")
-    ok = result.returncode != 0 and "does not support prefix cache" in result.stderr
-    check("pp + prefix cache is rejected", ok, result.stderr)
-
-
 def test_unknown_quant_method_rejected():
     with tempfile.TemporaryDirectory() as d:
         temp = Path(d)
@@ -72,7 +65,6 @@ def test_tier_and_mtp_options():
 
 
 def main():
-    test_pp_prefix_cache_rejected()
     test_unknown_quant_method_rejected()
     test_tier_and_mtp_options()
     return 0

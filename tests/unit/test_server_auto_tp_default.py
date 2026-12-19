@@ -173,7 +173,7 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             o4.compute = "shelf-compute"
             self.assertEqual(_value_of(server.build_compute_argv(o4), "--tensor-parallel"), "4")
 
-            self._expect_parse_error(["--model-dir", str(q4), "--device", "0,1,2"], "requires 2 or 4 GPUs")
+            self._expect_parse_error(["--model-dir", str(q4), "--device", "0,1,2"], "requires a power-of-two GPU count")
 
             q4_fp8 = self._write_dir(root, "q4_fp8", _qwen4_35b_config(quant_method="fp8"))
             fp8_2 = server.parse_args(["--model-dir", str(q4_fp8), "--device", "0,1"])
@@ -227,7 +227,7 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
                 argv4 = server.build_compute_argv(o4)
                 self.assertEqual(_value_of(argv4, "--tensor-parallel"), "4")
 
-                self._expect_parse_error(["--model-dir", str(mdir), "--device", "0,1,2"], "requires 2 or 4 GPUs")
+                self._expect_parse_error(["--model-dir", str(mdir), "--device", "0,1,2"], "requires a power-of-two GPU count")
 
             fn_mxfp4 = self._write_dir(root, "fn_mxfp4", _flash_next_config(quant_method="quark"))
             m2 = server.parse_args(["--model-dir", str(fn_mxfp4), "--device", "0,1"])
@@ -305,7 +305,7 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             fn = self._write_dir(root, "fn", _flash_next_config(quant_method="exl3"))
 
             with patch.object(server.subprocess, "run", side_effect=AssertionError("unexpected auto resolution")):
-                for flag, degree in (("--tp", "1"), ("--pp", "1"), ("--dp", "1")):
+                for flag, degree in (("--tp", "1"), ("--dp", "1")):
                     self._expect_parse_error(["--model-dir", str(q4), "--device", "0,1", flag, degree],
                                              "--device expects 1")
                 for bad in ("0,00", "0,-1", "0,  ", ",1", "0,", "0,+1", "65536", "-0"):
@@ -313,12 +313,6 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
                 single = server.parse_args(["--model-dir", str(q4), "--device", " 00 "])
                 self.assertFalse(single._parallel_auto)
                 self.assertEqual(single.device, "0")
-            pp2 = server.parse_args([
-                "--model-dir", str(q4), "--device", "0,1", "--pp", "2", "--prefix-cache", "0",
-            ])
-            self.assertEqual((pp2.pipeline_parallel, pp2.tensor_parallel), (2, 1))
-            self.assertFalse(pp2._parallel_auto)
-
             dp2 = server.parse_args(["--model-dir", str(q4), "--device", "0,1", "--dp", "2"])
             self.assertEqual((dp2.data_parallel, dp2.tensor_parallel), (2, 1))
             self.assertFalse(dp2._parallel_auto)
@@ -327,6 +321,19 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
                 ["--model-dir", str(q4), "--device", "0,1", "--tensor-parallel", "1"],
                 "--device expects 1 entries",
             )
+            tp8 = server.parse_args([
+                "--model-dir", str(q4), "--device", "0,1,2,3,4,5,6,7",
+                "--tensor-parallel", "8",
+            ])
+            self.assertEqual(tp8.tensor_parallel, 8)
+            self._expect_parse_error(
+                ["--model-dir", str(q4), "--device", "0,1,2", "--tensor-parallel", "3"],
+                "expected a power of two",
+            )
+            for flag in ("--pipeline-parallel", "--pp"):
+                self._expect_parse_error(
+                    ["--model-dir", str(q4), flag, "2"], "unrecognized arguments",
+                )
             self._expect_parse_error(
                 ["--model-dir", str(q4), "--device", "0,0"],
                 "--device entries must be unique",

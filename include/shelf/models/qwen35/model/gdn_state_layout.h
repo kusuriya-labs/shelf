@@ -5,18 +5,6 @@
 
 namespace shelf::qwen35 {
 
-using ::shelf::runtime::PipelineStage;
-
-inline std::uint32_t qwen35_stage_gdn_layers(
-    const shelf::qwen_hybrid::QwenHybridConfig& tc, const PipelineStage& stage) {
-    return ::shelf::qwen_hybrid::stage_gdn_layers(tc, stage);
-}
-
-inline std::uint32_t qwen35_stage_attention_layers(
-    const shelf::qwen_hybrid::QwenHybridConfig& tc, const PipelineStage& stage) {
-    return ::shelf::qwen_hybrid::stage_attention_layers(tc, stage);
-}
-
 inline ::shelf::state::GdnStatePoolLayout make_qwen35_gdn_state_layout(
     const shelf::qwen_hybrid::QwenHybridConfig& tc) {
     if (tc.declared_model_type == "plamo3" ||

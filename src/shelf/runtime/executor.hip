@@ -130,16 +130,9 @@ Status build_host_execution_context(
         return Status::invalid_state("dispatch staging not allocated", __FILE__, __LINE__);
     }
     auto* token_ids = executor.batch_context_storage.token_ids.data<int32_t>();
-    const bool stage_enabled = executor.config.stage.enabled;
-    const bool first_stage = !stage_enabled || executor.config.stage.first();
-    const bool last_stage = !stage_enabled ||
-        executor.config.stage.last(static_cast<std::uint32_t>(
-            executor.model.geometry.num_layers));
-    auto* pipeline_in = executor.pipeline_input_hidden.data<void>();
     for (uint32_t i = 0; i < program.external_input_count; ++i) {
         if (i == 0u) {
-            ctx.external_input_storage[i] = first_stage ? static_cast<void*>(token_ids)
-                                                       : pipeline_in;
+            ctx.external_input_storage[i] = static_cast<void*>(token_ids);
         } else if (i == 1u) {
             void* hidden_in = executor.input_hidden.data<void>();
             if (hidden_in == nullptr) {
@@ -160,15 +153,6 @@ Status build_host_execution_context(
         }
     }
     for (uint32_t i = 0; i < program.external_output_count; ++i) {
-        if (!last_stage) {
-            if (i != 0u) {
-                return Status::invalid_state(
-                    "pipeline stage has more than one external output",
-                    __FILE__, __LINE__);
-            }
-            ctx.external_output_storage[i] = executor.pipeline_output_hidden.data<void>();
-            continue;
-        }
         if (i == 0u) {
             ctx.external_output_storage[i] = executor.output_hidden.data<void>();
         } else if (i == 1u) {
@@ -776,15 +760,9 @@ static bool attention_plan_key_for(
     const void* inputs[kHostExternalCapacity] = {};
     void* outputs[kHostExternalCapacity] = {};
     auto* token_ids = executor.batch_context_storage.token_ids.data<int32_t>();
-    const bool stage_enabled = executor.config.stage.enabled;
-    const bool first_stage = !stage_enabled || executor.config.stage.first();
-    const bool last_stage = !stage_enabled ||
-        executor.config.stage.last(static_cast<std::uint32_t>(
-            executor.model.geometry.num_layers));
-    auto* pipeline_in = executor.pipeline_input_hidden.data<void>();
     for (uint32_t i = 0; i < program.external_input_count; ++i) {
         if (i == 0u) {
-            inputs[i] = first_stage ? static_cast<const void*>(token_ids) : pipeline_in;
+            inputs[i] = static_cast<const void*>(token_ids);
         } else if (i == 1u) {
             const void* hidden_in = executor.input_hidden.data<void>();
             if (hidden_in == nullptr) return false;
@@ -798,11 +776,6 @@ static bool attention_plan_key_for(
         }
     }
     for (uint32_t i = 0; i < program.external_output_count; ++i) {
-        if (!last_stage) {
-            if (i != 0u) return false;
-            outputs[i] = executor.pipeline_output_hidden.data<void>();
-            continue;
-        }
         if (i == 0u) {
             outputs[i] = executor.output_hidden.data<void>();
         } else if (i == 1u) {
@@ -925,10 +898,6 @@ Result<PendingBatch> submit_co_batch(
                     static_cast<std::size_t>(sslot) *
                         executor.config.max_scheduled_requests * 3u;
     auto* pending_commits = static_cast<PendingRequestCommit*>(executor.host_pending_staging);
-    const bool stage_enabled = executor.config.stage.enabled;
-    const bool last_stage = !stage_enabled ||
-        executor.config.stage.last(static_cast<std::uint32_t>(
-            executor.model.geometry.num_layers));
 
     uint32_t output_count = 0;
     uint32_t sampled_count = 0;
@@ -997,7 +966,7 @@ Result<PendingBatch> submit_co_batch(
     prep.num_sampled_outputs = sampled_count;
     prep.num_stochastic_outputs = stochastic_count;
 
-    prep.has_presence_penalty = last_stage && batch_has_presence_penalty(batch.requests);
+    prep.has_presence_penalty = batch_has_presence_penalty(batch.requests);
     PresenceRow* device_presence_rows = nullptr;
     if (prep.has_presence_penalty && options.mcu_mtp_tail == nullptr) {
         const uint32_t vocab_size =
@@ -1526,19 +1495,12 @@ Result<PendingBatch> submit_co_batch(
     BatchExecutionOutput output;
     output.num_outputs = prep.num_outputs;
     output.num_token_rows = N;
-    if (!last_stage) {
-        if (N > 0) {
-            auto hidden_slice = executor.pipeline_output_hidden.slice(0, 0, N);
-            if (!hidden_slice.ok()) return on_error(Status::invalid_argument(
-                "pipeline_output_hidden slice", __FILE__, __LINE__));
-            output.final_hidden = hidden_slice.release();
-        }
-    } else if (N > 0) {
+    if (N > 0) {
         auto token_hidden_slice = executor.token_hidden.slice(0, 0, N);
         if (!token_hidden_slice.ok()) return on_error(Status::invalid_argument("token_hidden slice", __FILE__, __LINE__));
         output.token_hidden = token_hidden_slice.release();
     }
-    if (last_stage && prep.num_outputs > 0) {
+    if (prep.num_outputs > 0) {
         auto hidden_slice = executor.output_hidden.slice(0, 0, prep.num_outputs);
         if (!hidden_slice.ok()) return on_error(Status::invalid_argument("final_hidden slice", __FILE__, __LINE__));
         if (!batch.sampled_ids_only) {
@@ -1737,14 +1699,10 @@ Result<PendingBatch> submit_co_batch(
     const auto live_stage_key = ::shelf::execution::qsa_two_stage_graph_key(ctx);
     const void* const live_kv_pool_ptr = snapshot_kv_pool_ptr();
     const void* const live_ple_conv_base = ctx.model_state.ple_conv.base;
-    const bool live_first_stage = !stage_enabled || executor.config.stage.first();
-    const bool live_last_stage = last_stage;
     std::array<uint64_t, ::shelf::runtime::kHostExternalValueCapacity> live_ext_in_bytes{};
-    for (uint32_t i = 0u; i < live_ext_in_count; ++i) {
+    for (uint32_t i = 0; i < live_ext_in_count; ++i) {
         if (i == 0u) {
-            live_ext_in_bytes[i] = live_first_stage
-                ? static_cast<uint64_t>(executor.batch_context_storage.token_ids.allocation_bytes())
-                : static_cast<uint64_t>(executor.pipeline_input_hidden.allocation_bytes());
+            live_ext_in_bytes[i] = static_cast<uint64_t>(executor.batch_context_storage.token_ids.allocation_bytes());
         } else if (i == 1u) {
             live_ext_in_bytes[i] = static_cast<uint64_t>(executor.input_hidden.allocation_bytes());
         } else if (i == 2u) {
@@ -1752,13 +1710,8 @@ Result<PendingBatch> submit_co_batch(
         }
     }
     std::array<uint64_t, ::shelf::runtime::kHostExternalValueCapacity> live_ext_out_bytes{};
-    for (uint32_t i = 0u; i < live_ext_out_count; ++i) {
-        if (!live_last_stage) {
-            if (i == 0u) {
-                live_ext_out_bytes[i] =
-                    static_cast<uint64_t>(executor.pipeline_output_hidden.allocation_bytes());
-            }
-        } else if (i == 0u) {
+    for (uint32_t i = 0; i < live_ext_out_count; ++i) {
+        if (i == 0u) {
             live_ext_out_bytes[i] = static_cast<uint64_t>(executor.output_hidden.allocation_bytes());
         } else if (i == 1u) {
             live_ext_out_bytes[i] = static_cast<uint64_t>(executor.logits.allocation_bytes());
@@ -2720,8 +2673,6 @@ Executor::Executor(Executor&& other) noexcept
       head_screen_source(other.head_screen_source),
       head_screen_mode(other.head_screen_mode),
       head_screen_hot(other.head_screen_hot),
-      pipeline_input_hidden(std::move(other.pipeline_input_hidden)),
-      pipeline_output_hidden(std::move(other.pipeline_output_hidden)),
       dflash_target_hidden(std::move(other.dflash_target_hidden)),
       stochastic_topk_ids(std::move(other.stochastic_topk_ids)),
       stochastic_topk_logits(std::move(other.stochastic_topk_logits)),
@@ -2813,8 +2764,6 @@ Executor::Executor(Executor&& other) noexcept
     other.head_screen_source = nullptr;
     other.head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
     other.head_screen_hot = 0;
-    other.pipeline_input_hidden = gpu::Tensor{};
-    other.pipeline_output_hidden = gpu::Tensor{};
     other.dflash_target_hidden = {};
     other.stochastic_topk_ids = gpu::Tensor{};
     other.stochastic_topk_logits = gpu::Tensor{};
@@ -2960,8 +2909,6 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         head_screen_source = other.head_screen_source;
         head_screen_mode = other.head_screen_mode;
         head_screen_hot = other.head_screen_hot;
-        pipeline_input_hidden = std::move(other.pipeline_input_hidden);
-        pipeline_output_hidden = std::move(other.pipeline_output_hidden);
         dflash_target_hidden = std::move(other.dflash_target_hidden);
         stochastic_topk_ids = std::move(other.stochastic_topk_ids);
         stochastic_topk_logits = std::move(other.stochastic_topk_logits);
@@ -3047,8 +2994,6 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.head_screen_source = nullptr;
         other.head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
         other.head_screen_hot = 0;
-        other.pipeline_input_hidden = gpu::Tensor{};
-        other.pipeline_output_hidden = gpu::Tensor{};
         other.dflash_target_hidden = {};
         other.stochastic_topk_ids = gpu::Tensor{};
         other.stochastic_topk_logits = gpu::Tensor{};
@@ -3293,8 +3238,6 @@ Status executor_shutdown(Executor& ex) noexcept {
     ex.head_screen_source = nullptr;
     ex.head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
     ex.head_screen_hot = 0;
-    ex.pipeline_input_hidden = gpu::Tensor{};
-    ex.pipeline_output_hidden = gpu::Tensor{};
     for (auto& tap : ex.dflash_target_hidden) tap = gpu::Tensor{};
     ex.loop_think_state = gpu::Tensor{};
     ex.loop_think_mask = gpu::Tensor{};
@@ -3578,8 +3521,6 @@ Result<ExecutorPlan> plan_executor(
     }
 
     const std::size_t H = input.model.geometry.hidden_size;
-    const std::size_t H_pipeline =
-        config.pipeline_hidden_width != 0u ? config.pipeline_hidden_width : H;
     const std::size_t V = input.model.geometry.vocab_size;
     std::size_t logits_width = V;
     if (input.lowered.graph.external_outputs.size() >= 2u) {
@@ -3602,11 +3543,6 @@ Result<ExecutorPlan> plan_executor(
                       : R;
     if (MO > N) MO = N;
 
-    const bool stage_enabled = config.stage.enabled;
-    const std::uint32_t num_layers = input.model.geometry.num_layers;
-    const bool first_stage = !stage_enabled || config.stage.first();
-    const bool last_stage = !stage_enabled || config.stage.last(num_layers);
-
     ExecutorPlan plan;
     plan.config = config;
     plan.config.max_scheduled_output_rows = MO;
@@ -3622,11 +3558,8 @@ Result<ExecutorPlan> plan_executor(
         config.external_hidden_width != 0u ? config.external_hidden_width : H;
     plan.normed_token_hidden_width =
         config.normed_token_hidden_width != 0u ? config.normed_token_hidden_width : H;
-    plan.pipeline_hidden_width = H_pipeline;
     plan.rope_half = rope_half;
     plan.rope_table_count = rope_table_count;
-    plan.first_stage = first_stage;
-    plan.last_stage = last_stage;
     plan.uses_qsa_state = input.uses_qsa_state;
     plan.qsa_layers = input.qsa_layers;
     plan.qsa_head_dim = input.qsa_head_dim;
@@ -3762,7 +3695,7 @@ Result<ExecutorPlan> plan_executor(
         (qsa_workspace ? ::shelf::kernel::qsa_select_workspace_bytes() : 0u) +
         512u + ((sizeof(::shelf::kernel::MoePersistentCtrl) + 255u) & ~255u) + 256u;
 
-    if (V > 0u && MO > 0u && last_stage) {
+    if (V > 0u && MO > 0u) {
         plan.stochastic_topk_partitions = shelf::kernel::dflash2_radix_default_partitions(V);
         const std::size_t radix_bytes = shelf::kernel::dflash2_radix_topn_scratch_bytes(
             MO, plan.stochastic_topk_partitions, V);
@@ -3773,14 +3706,8 @@ Result<ExecutorPlan> plan_executor(
 
     std::size_t arena_bytes = 0u;
     add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * sizeof(int32_t), 128u);
-    if (!first_stage) {
-        add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * H_pipeline * sizeof(bf16_t), 128u);
-    }
-    if (!last_stage) {
-        add_arena_alloc(arena_bytes, static_cast<std::size_t>(Npad) * H_pipeline * sizeof(bf16_t), 128u);
-    }
     add_arena_alloc(arena_bytes, static_cast<std::size_t>(MO) * sizeof(int32_t), 128u);
-    if (last_stage) {
+    {
         add_arena_alloc(arena_bytes, static_cast<std::size_t>(MO) * H * sizeof(bf16_t), 128u);
         add_arena_alloc(arena_bytes, static_cast<std::size_t>(MO) * logits_width * sizeof(float), 128u);
     }
@@ -3884,7 +3811,7 @@ Result<ExecutorPlan> plan_executor(
     const auto mode = config.mtp_draft
         ? ::shelf::kernel::default_draft_head_screen_mode()
         : ::shelf::kernel::default_head_screen_mode();
-    if (!config.disable_head_screen && config.tp == nullptr && !stage_enabled &&
+    if (!config.disable_head_screen && config.tp == nullptr &&
         mode != ::shelf::kernel::HeadScreenMode::Off && lowered_graph.external_outputs.size() >= 2u) {
         for (const auto& node : lowered_graph.nodes) {
             if (node.outputs.size() != 1u || node.outputs.front() != lowered_graph.external_outputs[1]) continue;
@@ -4011,13 +3938,10 @@ Result<Executor> create_executor_from_plan(
     }
 
     const std::size_t H = plan.model.geometry.hidden_size;
-    const std::size_t H_pipeline = plan.pipeline_hidden_width;
     const std::size_t logits_width = plan.logits_width;
     const uint32_t Npad = plan.max_batch_rows_padded;
     const uint32_t R = plan.max_scheduled_requests;
     const uint32_t MO = plan.max_scheduled_output_rows;
-    const bool first_stage = plan.first_stage;
-    const bool last_stage = plan.last_stage;
 
     Executor ex;
     ex.model = plan.model;
@@ -4029,20 +3953,9 @@ Result<Executor> create_executor_from_plan(
     auto st = allocate_contiguous_tensor<int32_t>(arena, {Npad}, ex.input_ids);
     if (!st.ok()) return st;
 
-    if (!first_stage) {
-        st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, H_pipeline},
-                                                ex.pipeline_input_hidden);
-        if (!st.ok()) return st;
-    }
-    if (!last_stage) {
-        st = allocate_contiguous_tensor<bf16_t>(arena, {Npad, H_pipeline},
-                                                ex.pipeline_output_hidden);
-        if (!st.ok()) return st;
-    }
-
     st = allocate_contiguous_tensor<int32_t>(arena, {MO}, ex.sampled_tokens);
     if (!st.ok()) return st;
-    if (last_stage) {
+    {
         st = allocate_contiguous_tensor<bf16_t>(arena, {MO, H}, ex.output_hidden);
         if (!st.ok()) return st;
         st = allocate_contiguous_tensor<float>(arena, {MO, logits_width}, ex.logits);

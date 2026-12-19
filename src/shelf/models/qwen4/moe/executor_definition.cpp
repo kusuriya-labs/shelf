@@ -37,13 +37,12 @@ Result<runtime::ModelDefinition> build_model_definition(
     options.hidden_taps = std::span<const std::uint32_t>(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
     options.expose_wide_hidden = config.emit_normed_token_hidden;
-    options.stage = config.stage;
     options.enable_cvec = config.loop_depth <= 1u;
     auto lowered = qwen4::lower_qwen4_to_primitives(cfg, model.weights(), options);
     if (!lowered.ok()) return lowered.status();
 
     const auto state_layouts = qwen4::qwen4_state_pool_layouts(
-        model.text_config(), options.max_context_tokens, options.stage);
+        model.text_config(), options.max_context_tokens);
 
     ::shelf::runtime::ExecutorModelInput input;
     input.model.geometry.hidden_size = cfg.hidden_size;
@@ -69,7 +68,7 @@ Result<runtime::ModelDefinition> build_model_definition(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(cfg.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        ::shelf::qwen_hybrid::stage_attention_layers(cfg, config.stage);
+        static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(cfg).attention_layers);
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;

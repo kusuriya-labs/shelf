@@ -5,7 +5,6 @@
 #include <vector>
 
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/runtime/parallel/stage_range.h>
 
 namespace shelf {
 namespace qwen4 {
@@ -112,11 +111,9 @@ inline std::vector<std::string> mtp_names(std::uint32_t local_experts) {
 }
 
 inline std::vector<std::string> rank_logical_names_for(
-    const Qwen4TextConfig& config, bool load_mtp, bool mtp_only,
-    const ::shelf::runtime::PipelineStage& stage) {
-    const bool stage_load = stage.enabled;
-    const bool load_embed = !stage_load || stage.first();
-    const bool load_final = !stage_load || stage.last(config.num_hidden_layers);
+    const Qwen4TextConfig& config, bool load_mtp, bool mtp_only) {
+    const bool load_embed = true;
+    const bool load_final = true;
     std::vector<std::string> names;
     if (load_embed) names.push_back("model.language_model.embed_tokens.weight");
     if (load_final) names.push_back("model.language_model.lm_head.weight");
@@ -137,9 +134,7 @@ inline std::vector<std::string> rank_logical_names_for(
         }
         return names;
     }
-    const std::size_t layer_lo = stage_load ? stage.layer_lo() : 0u;
-    const std::size_t layer_hi = stage_load ? stage.layer_hi() : config.num_hidden_layers;
-    for (std::size_t layer = layer_lo; layer < layer_hi; ++layer) {
+    for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
         const std::string prefix = layer_prefix(layer);
         const std::vector<std::string> hc_attn =
             hyper_names(prefix + "attn_hyper_connection.");

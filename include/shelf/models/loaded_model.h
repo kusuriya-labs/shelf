@@ -19,7 +19,6 @@
 namespace shelf::models {
 
 class TpRankModel;
-class PipelineStageModel;
 
 struct HostMemoryBytes {
     std::uint64_t embedding = 0;
@@ -54,7 +53,6 @@ public:
     static LoadedModel borrow(const shelf::qwen4::moe::Qwen4MoeModel& model);
 
     static LoadedModel borrow_rank_model(const TpRankModel& model);
-    static LoadedModel borrow_stage_model(const PipelineStageModel& model);
 
     [[nodiscard]] const IModelInstance& instance() const noexcept { return *instance_; }
     [[nodiscard]] const ModelCapabilities& capabilities() const noexcept {

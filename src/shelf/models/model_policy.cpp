@@ -109,12 +109,6 @@ Status validate_model_runtime_options(const ModelRuntimeRequest& request,
     return validate_session_config(caps, request);
 }
 
-std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass) {
-    auto probe_res = probe_model(model_dir);
-    if (!probe_res.ok()) return 0u;
-    return probe_res.value().capabilities.parallel.pipeline_hidden_width;
-}
-
 std::size_t mtp_batch_reserve_bytes(
     const runtime::TpRankModel& model,
     const runtime::mtp::MtpDraftGeometry& draft_geometry,

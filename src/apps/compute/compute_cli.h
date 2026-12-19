@@ -69,9 +69,7 @@ struct ComputeOptions {
     unsigned long prefill_decode_interval = 1;
     std::vector<int> devices = {0};
     unsigned long tp = 1;
-    unsigned long pipeline_parallel = 1;
     bool tp_explicit = false;
-    bool pipeline_parallel_explicit = false;
     bool parallel_auto = false;
     bool resolve_parallel_only = false;
     std::string kv_cache_dtype = "auto";
@@ -147,8 +145,7 @@ inline constexpr int kComputeParseHelp = 1;
 inline constexpr int kComputeParseError = 2;
 
 inline bool compute_ngram_enabled(const ComputeOptions& opt) {
-    return opt.ngram || (opt.mtp && !opt.no_ngram && opt.tp == 1 &&
-                         opt.pipeline_parallel == 1);
+    return opt.ngram || (opt.mtp && !opt.no_ngram && opt.tp == 1);
 }
 
 inline bool compute_dflash_enabled(const ComputeOptions& opt) {

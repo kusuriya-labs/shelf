@@ -241,9 +241,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
         if (width != 0u) exec_config.normed_token_hidden_width = width;
     }
     exec_config.max_context_tokens = config.max_seq_len + 1u;
-    exec_config.pipeline_hidden_width = config.pipeline_hidden_width;
     exec_config.rope_profile = config.rope_profile;
-    exec_config.stage = config.pipeline_stage;
     exec_config.tp = &rank->context();
     exec_config.disable_head_screen = config.require_exact_logits || logit_bias_enabled();
     exec_config.exl3_linear_shape = exl3_linear_shape;
@@ -586,6 +584,10 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
     const std::uint32_t tp_size = config.tensor_parallel == 0u
         ? static_cast<std::uint32_t>(devices_.size())
         : config.tensor_parallel;
+    if (!is_power_of_two_degree(tp_size)) {
+        return Status::unsupported(
+            "tensor parallel degree must be a power of two", __FILE__, __LINE__);
+    }
     if (devices_.empty() || devices_.size() != tp_size) {
         return Status::invalid_argument(
             "tp coordinator device count does not match tensor_parallel",
@@ -626,7 +628,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         TpRankRuntimeConfig rank_config;
         rank_config.model_dir = config.model_dir;
         rank_config.tp_size = tp_size;
-        rank_config.tp_rank = static_cast<std::uint32_t>(r % tp_size);
+        rank_config.tp_rank = static_cast<std::uint32_t>(r);
         rank_config.device_id = devices_[r];
         rank_config.max_batch_rows = config.max_batch_rows;
         rank_config.max_scheduled_requests = config.max_scheduled_requests;
@@ -634,7 +636,6 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.max_seq_len = config.max_seq_len;
         rank_config.allow_auto_shrink_context = config.allow_auto_shrink_context;
         rank_config.page_tokens = config.page_tokens;
-        rank_config.pipeline_hidden_width = config.pipeline_hidden_width;
         rank_config.kv_cache_dtype = config.kv_cache_dtype;
         rank_config.rotg4_kv_format = config.rotg4_kv_format;
         rank_config.arena = arenas[r];
@@ -670,7 +671,6 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.load_options = config.load_options;
         rank_config.load_mtp_layers = config.load_mtp_layers;
         rank_config.mtp_split = config.mtp_split;
-        rank_config.pipeline_stage = config.pipeline_stage;
         rank_config.mtp_batch = config.mtp_batch;
         loaders.emplace_back(
             [&slots, r, rank_config = std::move(rank_config)]() {
@@ -745,8 +745,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
                     lru.num_layers, min_far_lru_slots, lru.k_blk_bytes, lru.v_blk_bytes);
             }
         }
-        HostKVMemoryBudget standalone;
-        auto& host = config.pipeline_host_budget ? *config.pipeline_host_budget : standalone;
+        HostKVMemoryBudget host;
         Status host_ok = host.reserve(total_host_kv_bytes, read_available_host_memory_bytes());
         if (!host_ok.ok()) return host_ok;
     }
@@ -787,7 +786,6 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
     }
 
     ParallelShape shape;
-    shape.pp = 1u;
     shape.tp = tp_size;
     auto topology_result = ParallelTopology::create(shape, devices_);
     if (!topology_result.ok()) return topology_result.status();
@@ -821,7 +819,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         return group;
     };
 
-    auto group = make_group(topology_->tp_group(0u));
+    auto group = make_group(topology_->tp_group());
     if (!group.ok()) return group.status();
     tp_groups_.push_back(group.release());
     const bool collective_tp_custom_decode = std::all_of(
@@ -829,7 +827,6 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
             return rank->executor().config.custom_decode.tp_whole_program_dispatch != nullptr;
         });
     for (std::size_t r = 0; r < ranks_.size(); ++r) {
-        const ParallelCoord coord = topology_->coord(static_cast<std::uint32_t>(r));
         auto& executor = ranks_[r]->executor();
         if (!collective_tp_custom_decode) {
             executor.config.custom_decode.tp_whole_program_dispatch = nullptr;
@@ -837,7 +834,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
             executor.config.custom_decode.prefer_full_prefill_without_prefix_cache = false;
         }
         executor.tp_barrier = tp_groups_.front().barrier.get();
-        executor.tp_rank = static_cast<int>(coord.tp);
+        executor.tp_rank = static_cast<int>(r);
     }
 
     // Every rank addresses the same sequence and page numbers, so the launch can only use the
@@ -1021,9 +1018,8 @@ Status TpCoordinator::attach_aux_executor(Executor& executor, std::uint32_t rank
         return Status::invalid_argument("tp aux executor rank out of range", __FILE__,
                                         __LINE__);
     }
-    const ParallelCoord coord = topology_->coord(rank);
     executor.tp_barrier = tp_groups_.front().barrier.get();
-    executor.tp_rank = static_cast<int>(coord.tp);
+    executor.tp_rank = static_cast<int>(rank);
     uint32_t argmax_rows = 0u;
     const std::size_t reserve_bytes = tp_inbox_bytes(executor, argmax_rows);
     auto reserve_group = [&](::shelf::runtime::TpBarrierHook* hook) -> Status {

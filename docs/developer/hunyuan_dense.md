@@ -1,6 +1,6 @@
 # HunYuanDenseV1 (`hunyuan_v1_dense`)
 
-Tencent **Hy-MT3-1.8B / Hy-MT3-7B**（`model_type: "hunyuan_v1_dense"`、`architectures: ["HunYuanDenseV1ForCausalLM"]`）の BF16 および EXL3-INT8（mul24、body 4 bpw・`lm_head` 6 bpw）推論 contract。現在は単一 GPU（TP=1 / PP=1、speculative decode 非対応）の `shelf-compute` / `shelf-bench` / `shelf-server` で動作する。
+Tencent **Hy-MT3-1.8B / Hy-MT3-7B**（`model_type: "hunyuan_v1_dense"`、`architectures: ["HunYuanDenseV1ForCausalLM"]`）の BF16 および EXL3-INT8（mul24、body 4 bpw・`lm_head` 6 bpw）推論 contract。現在は単一 GPU（TP=1、speculative decode 非対応）の `shelf-compute` / `shelf-bench` / `shelf-server` で動作する。
 
 ## 対応形状と config gate
 

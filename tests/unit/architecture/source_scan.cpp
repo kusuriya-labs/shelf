@@ -262,14 +262,14 @@ void check_compute_app_boundaries(const fs::path& root) {
         "shelf/models/qwen35", "shelf/models/qwen4", "shelf/models/plamo3",
         "shelf/models/hunyuan_dense",
         "shelf/models/loaded_model.h",
-        "shelf/models/tp_rank_model.h", "shelf/models/pipeline_stage_model.h",
+        "shelf/models/tp_rank_model.h",
         "shelf/runtime/executor.h", "shelf/runtime/tp/tensor_parallel.h",
     };
     const std::vector<const char*> forbidden_code = {
         "qwen35::", "Qwen35", "qwen4::exp::", "Qwen4Exp", "plamo3::", "Plamo3",
         "hunyuan_dense::", "HunyuanDense",
         "runtime::Executor", "runtime::TpCoordinator",
-        "TpRankRuntime", "PipelineStageRuntime", "LoadedModel", "hipStream_t",
+        "TpRankRuntime", "LoadedModel", "hipStream_t",
         "hipMalloc", "hipMemcpy",
     };
     for (const auto& file : scan(root / "src/apps/compute")) {
@@ -390,10 +390,9 @@ void check_family_include_graph(const fs::path& root) {
                             "shelf/models/common/qwen_backbone",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2", "shelf/models/loaded_model.h",
-                            "shelf/models/tp_rank_model.h",
-                            "shelf/models/pipeline_stage_model.h"});
+                            "shelf/models/tp_rank_model.h"});
     // The engine orchestrates models through the connection layer, so it may use
-    // loaded_model / tp_rank_model / pipeline_stage_model, but never a family header.
+    // loaded_model / tp_rank_model, but never a family header.
     check_include_prefixes({root / "include/shelf/engine", root / "src/shelf/engine"},
                            {"shelf/models/qwen35", "shelf/models/qwen4",
                             "shelf/models/common/qwen_backbone",

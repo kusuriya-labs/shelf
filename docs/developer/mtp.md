@@ -6,8 +6,7 @@ DFlash2 とは排他的で、`--mtp` を指定したときだけ有効になる�
 MTP block は checkpoint が `mtp.*` として持つ tensor から作り、dense model、Qwen4Exp で
 load / lower / 実行できる。MTP block を持たない checkpoint で `--mtp` を指定すると
 `LoadedModel::mtp_drafter_input` が `unsupported` を返す。dense model は
-`--tensor-parallel 2` と併用できる。`--pipeline-parallel 2` と `--dump-logits` との併用は
-起動時に拒否する。
+`--tensor-parallel 2` と併用できる。`--dump-logits` との併用は起動時に拒否する。
 
 ## 自律ドラフトの共有メモリ
 
@@ -501,7 +500,7 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 
 - MTP block を持たない checkpoint では使えない。dense model と Qwen4Exp / Qwen4Moe は block が
   あれば load される。
-- `--pipeline-parallel 2` / `--dump-logits` は未対応である。
+- `--dump-logits` は未対応である。
 - prefix cache は MTP 経路でも使う。target state に加えて、drafter の KV ring、
   hidden cache、last token / position を同じ checkpoint に保存し、復元後は suffix の
   prefill だけを実行する。
@@ -570,4 +569,4 @@ step の先頭で何も draft せず `finished=true`（出力 0 個）を返す�
 
 ## Online N-gram との併用
 
-単一 GPU 構成（`tp == 1 && pp == 1`）では、`--mtp` 指定時に `--no-ngram` が無ければ Online N-gram ハイブリッド投機を既定で有効にする。単一要求時は強一致でのドラフタ省略・末尾連結（最大 15 候補）を行い、2〜4 要求時は全スロットが強一致した場合のみドラフタを省略して検証形状の乱れを抑え、5 要求以上では通常 MTP ドラフトを維持してバッチ処理と HIP Graph 効率を保つ。[照合と検証の仕様](online_ngram.md)
+単一 GPU 構成（`tp == 1`）では、`--mtp` 指定時に `--no-ngram` が無ければ Online N-gram ハイブリッド投機を既定で有効にする。単一要求時は強一致でのドラフタ省略・末尾連結（最大 15 候補）を行い、2〜4 要求時は全スロットが強一致した場合のみドラフタを省略して検証形状の乱れを抑え、5 要求以上では通常 MTP ドラフトを維持してバッチ処理と HIP Graph 効率を保つ。[照合と検証の仕様](online_ngram.md)

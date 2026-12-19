@@ -97,7 +97,6 @@ bool spec_auto_ar_fallback_triggered(
 uint32_t default_mtp_auto_verify_budget(
     uint32_t model_verify_row_budget,
     uint32_t tp_size,
-    uint32_t pp_size,
     bool serial_verify) noexcept;
 
 uint32_t default_dflash2_auto_verify_budget(

@@ -70,27 +70,6 @@ Status load_qwen4_layer_body(const quantization::bundle::QuantizedModelReader& r
     return Status::make_ok();
 }
 
-struct Qwen4LayerRange {
-    std::size_t layer_lo = 0;
-    std::size_t layer_hi = 0;
-    bool load_embed = true;
-    bool load_final = true;
-};
-
-inline Qwen4LayerRange qwen4_layer_range(const Qwen4TextConfig& config,
-                                         const runtime::PipelineStage& stage) {
-    Qwen4LayerRange range;
-    if (stage.enabled) {
-        range.layer_lo = stage.layer_lo();
-        range.layer_hi = stage.layer_hi();
-        range.load_embed = stage.first();
-        range.load_final = stage.last(config.num_hidden_layers);
-    } else {
-        range.layer_hi = config.num_hidden_layers;
-    }
-    return range;
-}
-
 // The resolved fields of a rank-load option struct, independent of either family's option
 // type. `tag` is the diagnostic prefix ("Qwen4Exp" / "qwen4moe").
 struct Qwen4RankLoadOptions {
@@ -99,7 +78,6 @@ struct Qwen4RankLoadOptions {
     bool mtp_split = false;
     bool quantize_lm_head_int8_w32 = true;
     std::uint32_t tp_rank = 0;
-    runtime::PipelineStage stage;
     const char* tag = "qwen4";
 };
 
@@ -157,27 +135,26 @@ Status load_qwen4_rank_body(const quantization::bundle::QuantizedModelReader& re
                             const weights::WeightLoadOptions& weight_options,
                             gpu::GpuArena& arena, hipStream_t stream, moe::Qwen4MoeRankWeights& out,
                             FfnLoader emit_ffn) {
-    const Qwen4LayerRange range = qwen4_layer_range(config, options.stage);
     gpu::ScopedStagedH2DUploader upload_scope;
 
     Status st = Status::make_ok();
-    if (range.load_embed) {
+    {
         st = load_qwen4_embedding(reader, arena, stream, weight_options, out, options.tag);
         if (!st.ok()) return st;
     }
-    if (range.load_final) {
+    {
         st = load_qwen4_lm_head(reader, arena, stream, weight_options,
                                 options.quantize_lm_head_int8_w32, out, options.tag);
         if (!st.ok()) return st;
     }
-    if (range.load_final && !options.mtp_only) {
+    if (!options.mtp_only) {
         st = load_qwen4_mixer(reader, "model.language_model.hyper_connection_mixer.", arena,
                               stream, weight_options, out.mixer, options.tag);
         if (!st.ok()) return st;
     }
 
     if (!options.mtp_only) {
-        for (std::size_t layer = range.layer_lo; layer < range.layer_hi; ++layer) {
+        for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
             st = load_qwen4_layer_body(reader, config, layer, arena, stream, weight_options,
                                        out.layers[layer], out.ffn[layer], options.tag,
                                        emit_ffn);

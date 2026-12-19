@@ -37,7 +37,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 
 ### 自動予算の適用条件
 
-- MTP はモデルの行数フックが 64 以上を返し、`PP=1` で並列検証が有効な場合に適用する。TP は 1、2、4 のいずれかとする。CPU MoE、値のトレース、非 ROTG4 KV は対象外となる。Qwen4-35B-A3B は Verify Megakernel の有効化も必要とする。Flash-Next の 64 行はスケジューラーの予算で、永続カーネルの行数上限とは独立している。
+- MTP はモデルの行数フックが 64 以上を返し、並列検証が有効な場合に適用する。TP は 2 の累乗とする。CPU MoE、値のトレース、非 ROTG4 KV は対象外となる。Qwen4-35B-A3B は Verify Megakernel の有効化も必要とする。Flash-Next の 64 行はスケジューラーの予算で、永続カーネルの行数上限とは独立している。
 - DFlash2 はチェーン検証で Executor が返す行数上限とバッチ上限の最小値（Qwen4 ROTG4 Verify Megakernel 構成では最大 64 行）を自動予算として使う。複数ランクでは TP 実行フックとランク間の共有通信領域が必要となる。TP=4 ではモデルの対応宣言、全ランクの受信領域とフラグ、同期用の連番と中断通知が必要となる。既定でコスト認識 Geometric-MLE Adaptive-K が有効であり、並列度連動の上限 `K_max(c)`（`c=1`: 設定値、`c=2..4`: 最大 `3`、`c >= 5`: 最大 `2`）を適用する。行予算がある場合は、同じバッチで検証する各要求の `1 + K_i` の合計を予算内に収める。実効予算が 0 の場合は予算による自動 AR 移行を行わない。`--no-dflash2-adaptive` で固定幅へ切り替えられる。
 - 正の `--spec-verify-budget` はバッチの上限まで優先する。DFlash2 のチェーン検証では、Executor が正の上限を返す場合、明示予算にもこの上限を適用する。自動 AR 移行には予算指定が 0 かつ `--spec-budget-policy auto` であることが必要となる。
 
@@ -113,7 +113,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 | `KvTierAdapter` pinned 転送バッファ | 2 スロット × 最大 `32 MiB`（遅延確保・復元間再利用、`shutdown()` で解放） | `src/shelf/runtime/kv_tier_adapter.cpp` | 復元ごとのページング可能一時バッファ確保と二重 `lookup_prefix` を排除 |
 | MTP Prefix Cache 併用時 `MtpSnapshotCache` 上限 | 最大 256 件かつ保存データ合計 1 GiB | `src/shelf/engine/serve.hip`・`src/shelf/runtime/mtp/mtp_drafter.cpp` | KV リング、隠れ状態、トークン列の合計で判定する。件数か容量が上限を超えると、最後の参照が古いものから削除する |
 | RotG4 L2 ホスト KV 併用時の Prefix Cache 定期保存 | 通常の `prefix_cache_->save_interval()` に従う | `src/shelf/runtime/continuous_batcher.cpp`・`src/shelf/inference/prefix/prefix_kv_cache.cpp` | ホストへの退避時にキャッシュ索引を更新する。階層 KV の有無で保存間隔を変えない |
-| RotG4 L2 ホスト KV メモリ余裕ガード | `MemAvailable` に対し `max(4 GiB, 10%)` を確保（`SHELF_KV_HOST_ALLOW_OVERCOMMIT=1` で解除可） | `src/shelf/runtime/memory_plan.cpp`・`src/shelf/runtime/tp/tensor_parallel.cpp` | TP 全ランクの合計と PP ステージの累計を検査する。空き容量が不明な場合も確保を拒否する |
+| RotG4 L2 ホスト KV メモリ余裕ガード | `MemAvailable` に対し `max(4 GiB, 10%)` を確保（`SHELF_KV_HOST_ALLOW_OVERCOMMIT=1` で解除可） | `src/shelf/runtime/memory_plan.cpp`・`src/shelf/runtime/tp/tensor_parallel.cpp` | TP 全ランクの合計を検査する。空き容量が不明な場合も確保を拒否する |
 
 ---
 
@@ -127,13 +127,13 @@ KV キャッシュ、MTP、最大系列長、並列構成の解決は **C++ `she
 | :--- | :--- | :--- | :--- |
 | `--kv-cache-dtype` | **`auto`** | `auto` は RotG4 対応かつ `head_dim=256` のモデル（`Qwen4` / `Qwen3.8-Flash-Next` / `Qwen3.8` / `Qwen3.5`）で `rotg4:k4v4`（`--kv-tier-dir` 併用時も同じ）、`Hy4-Flash` で `octave`、`Mistral 5` で `rotg4:k4v4:s16`（DSA 有効かつ `dsa.fp8_kv_cache=true`、`head_dim=256` の場合、それ以外は `bf16`）、非対応モデル（`PLaMo-3` / `Hy-MT3` 等）で `bf16` を選択。オプトアウト: `--kv-cache-dtype bf16` / `fp8` / `rotg4[:...]` を明示。解決値は `pong.capabilities.kv_cache_dtype` へ出力 | `src/apps/compute/compute_cli.cpp`・`src/shelf/models/mistral5/config.cpp`・`src/apps/compute/hy4_compute.cpp`・`src/shelf/models/model_descriptor.cpp` |
 | `--mtp-kv-cache-dtype`（Mistral 5） | **`auto`** | 主層が RotG4 なら FP8、BF16 なら BF16、FP8 なら MTP の DSA 設定に従う。`fp8`、`bf16`、`rotg4[:k4v4\|k5v4][:s16]` で上書き可能。確保した形式は `pong.capabilities.mtp_kv_cache_dtype` で確認できる。 | `src/shelf/models/mistral5/config.cpp` |
-| `--mtp` / `--no-mtp` / `--mtp-drafts` | **`auto`**（3 値: `Auto` / `ForceOn` / `ForceOff`） | `Auto` 時は競合投機（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独 / `--ngram-cache` / `--dump-logits`）および非対応構成（`PP>1` / `loop-depth!=1` / `qwen35` の Dense で TP が 2 以上）でなく、C++ の safetensors / マニフェスト検査で有効な内蔵 MTP 重みを確認できた場合に自動有効化（モデル既定提案数: 1 層 Qwen4 は 2・単一 GPU c=1 GPU-MCU は `K=4+Dyn-K`、その他 Qwen は 7、Mistral 5 は `min(depth, 3)`）。重みがない場合はエラーにせず AR へフォールバック。`ForceOn`（`--mtp` / `--mtp-drafts N > 0`）は重み欠落時に明確なエラーを返す。`ForceOff`（`--no-mtp` / `--mtp-drafts 0`）は内蔵重みがあっても MTP を無効化。解決値は `pong.capabilities`（`mtp_enabled` / `mtp_auto` / `mtp_drafts` / `spec_mode` 等）へ出力 | `src/apps/compute/compute_cli.cpp`・`src/apps/compute/mistral5_compute.cpp`・`src/apps/compute/stdio_server.hip`・`src/shelf/models/model_descriptor.cpp` |
+| `--mtp` / `--no-mtp` / `--mtp-drafts` | **`auto`**（3 値: `Auto` / `ForceOn` / `ForceOff`） | `Auto` 時は競合投機（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独 / `--ngram-cache` / `--dump-logits`）および非対応構成（`loop-depth!=1` / `qwen35` の Dense で TP が 2 以上）でなく、C++ の safetensors / マニフェスト検査で有効な内蔵 MTP 重みを確認できた場合に自動有効化（モデル既定提案数: 1 層 Qwen4 は 2・単一 GPU c=1 GPU-MCU は `K=4+Dyn-K`、その他 Qwen は 7、Mistral 5 は `min(depth, 3)`）。重みがない場合はエラーにせず AR へフォールバック。`ForceOn`（`--mtp` / `--mtp-drafts N > 0`）は重み欠落時に明確なエラーを返す。`ForceOff`（`--no-mtp` / `--mtp-drafts 0`）は内蔵重みがあっても MTP を無効化。解決値は `pong.capabilities`（`mtp_enabled` / `mtp_auto` / `mtp_drafts` / `spec_mode` 等）へ出力 | `src/apps/compute/compute_cli.cpp`・`src/apps/compute/mistral5_compute.cpp`・`src/apps/compute/stdio_server.hip`・`src/shelf/models/model_descriptor.cpp` |
 | `--max-seq-len` | **`auto`** | `auto` は `min(モデルネイティブ上限, 131072)` を目標とし（`PLaMo-3` は `2048`、`Mistral 5` は最大 `4096`）、VRAM 逼迫時は利用可能 KV 容量に収まる範囲へ自動縮小（原則 1024 トークン単位。これ未満はページ単位または残りの範囲内）。明示 `--max-seq-len N` は常に最優先。解決値は `pong.capabilities.max_seq_len` を経由して `/v1/meta`・`/v1/models`・起動バナーへ反映 | `src/apps/compute/compute_cli.cpp`・`src/apps/compute/mistral5_compute.cpp`・`src/apps/compute/hy4_compute.cpp`・`src/shelf/runtime/memory_plan.cpp`・`src/shelf/engine/compute_session.hip` |
-| マルチ GPU 並列構成 | `shelf-compute` が自動解決（`shelf-server` は `--resolve-parallel` へ問い合わせ） | 並列フラグがすべて未指定の場合のみ [モデル別の自動選択表](../user/multi-gpu.md#複数-gpu-での自動選択) を適用。サーバーは解決済みの非既定値を子に渡し、再選択を防ぐ。TP、PP、DP のいずれかを明示すると既存の明示指定経路を使う | `src/shelf/models/model_descriptor.cpp`・`src/apps/compute/compute_cli.cpp`・`src/apps/compute/hy4_compute.cpp`・`src/apps/server/shelf_server.py` |
+| マルチ GPU 並列構成 | `shelf-compute` が自動解決（`shelf-server` は `--resolve-parallel` へ問い合わせ） | 並列フラグがすべて未指定の場合のみ [モデル別の自動選択表](../user/multi-gpu.md#複数-gpu-での自動選択) を適用。サーバーは解決済みの非既定値を子に渡し、再選択を防ぐ。TP、DP のいずれかを明示すると既存の明示指定経路を使う | `src/shelf/models/model_descriptor.cpp`・`src/apps/compute/compute_cli.cpp`・`src/apps/compute/hy4_compute.cpp`・`src/apps/server/shelf_server.py` |
 
 
 HTTP リクエストのサンプリング設定は `shelf-server` が補う。`presence_penalty` の省略時と `null` 時は Qwen4・Qwen3.8-Flash-Next で `1.5`、その他のモデルで `0.0` を使う。明示した `0.0` は常に優先する。思考終了後の自動切り替えは [サンプリング仕様](sampling.md#presence_penalty) に従う。`shelf-compute` 単体と `shelf-bench` の既定は `0.0` のままとする。
 
 統一既定解決器（C++ Single Source of Truth）の基準は 2026-12-18（旧最小起動基準 `453f2ea4`・複数 GPU 自動選択基準 `4191e695` を統合）。モデルの重み構成や並列ローダーの対応範囲が変わった場合は自動選択の条件を見直す。MTP の判定は C++ のモデルプローブ（`src/shelf/models/model_descriptor.cpp`）が索引に記載されたシャード、または単一の `model.safetensors` のヘッダーを参照し、量子化マニフェストがある場合は論理名と物理テンソルを照合する。
 
-通常の KV プールでは予約ページと末尾 1 トークンの余裕を確保する。自動設定の TP は各ランクが確保できるページ数の最小値にそろえる。PP は先頭段から後段へページ番号を複製するため、後段から順に容量を決め、先頭段の割り当てを全段で利用可能な範囲に収める。DP はレプリカごとの確定値の最小値を公開する。RotG4 のホスト退避時は VRAM 枠とホスト容量を別々に検査する。PLaMo 3 ではモデルの窓幅と位置上限を考慮し、最大 2048 の固定枠を確保する。
+通常の KV プールでは予約ページと末尾 1 トークンの余裕を確保する。自動設定の TP は各ランクが確保できるページ数の最小値にそろえる。DP はレプリカごとの確定値の最小値を公開する。RotG4 のホスト退避時は VRAM 枠とホスト容量を別々に検査する。PLaMo 3 ではモデルの窓幅と位置上限を考慮し、最大 2048 の固定枠を確保する。

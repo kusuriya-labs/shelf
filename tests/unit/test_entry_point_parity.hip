@@ -5,11 +5,8 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
-#include <shelf/models/qwen35/weights/pipeline_stage_model.h>
-#include <shelf/runtime/tp/pipeline_parallel.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/tp/tp_rank_model.h>
-#include <shelf/runtime/tp/pipeline_stage_model.h>
 
 #include <hip/hip_runtime.h>
 
@@ -64,8 +61,6 @@ void compare_plans(const rt::ExecutorPlan& a, const rt::ExecutorPlan& b,
     want(a.external_output_count == b.external_output_count, "external_output_count");
     want(a.rope_half == b.rope_half, "rope_half");
     want(a.rope_table_count == b.rope_table_count, "rope_table_count");
-    want(a.first_stage == b.first_stage, "first_stage");
-    want(a.last_stage == b.last_stage, "last_stage");
     want(a.max_program_workspace_bytes == b.max_program_workspace_bytes,
          "max_program_workspace_bytes");
     want(a.exec_workspace_bytes == b.exec_workspace_bytes, "exec_workspace_bytes");
@@ -159,23 +154,7 @@ int main() {
     check(rank_plan.ok(), "rank plan");
     if (!rank_plan.ok()) return 1;
 
-    auto stage_model = shelf::qwen35::build_pipeline_stage_model(
-        root.string(), rt::PipelineStage{}, gpu_arena, stream, {});
-    check(stage_model.ok(), "dense stage model");
-    if (!stage_model.ok()) {
-        std::printf("stage: %s\n", stage_model.status().message().c_str());
-        return 1;
-    }
-    auto stage_definition = stage_model.value()->build_model_definition(exec_config);
-    check(stage_definition.ok(), "stage definition");
-    if (!stage_definition.ok()) return 1;
-    auto stage_plan = rt::plan_executor(std::move(stage_definition.value()), 1u);
-    check(stage_plan.ok(), "stage plan");
-    if (!stage_plan.ok()) return 1;
-
     compare_plans(single_plan.value(), rank_plan.value(), "single-vs-rank");
-    compare_plans(single_plan.value(), stage_plan.value(), "single-vs-stage");
-    compare_plans(rank_plan.value(), stage_plan.value(), "rank-vs-stage");
 
     // Gate 3-B: arena_bytes is the sole source of required executor capacity. Creating the
     // executor from each path's plan must consume no more than the plan says, and the slack
@@ -222,7 +201,6 @@ int main() {
 
     check_actual(single_plan.value(), "single");
     check_actual(rank_plan.value(), "rank");
-    check_actual(stage_plan.value(), "stage");
 
     std::printf("test_entry_point_parity: %s\n", g_failed == 0 ? "PASS" : "FAIL");
     return g_failed == 0 ? 0 : 1;

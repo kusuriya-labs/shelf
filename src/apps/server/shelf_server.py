@@ -163,7 +163,7 @@ def resolve_default_parallelism(opts, devices: list[str]) -> int:
         tp = data["tensor_parallel"]
     except (ValueError, KeyError, TypeError) as exc:
         raise ValueError("invalid shelf-compute --resolve-parallel response") from exc
-    if type(tp) is not int or tp not in (1, 2, 4) or tp != len(devices):
+    if type(tp) is not int or tp < 1 or tp & (tp - 1) or tp != len(devices):
         raise ValueError("invalid shelf-compute parallel degrees")
     return tp
 
@@ -261,7 +261,7 @@ def build_replica_compute_argvs(opts) -> list[list[str]]:
     if dp == 1:
         return [build_compute_argv(opts)]
     devices = [part.strip() for part in str(opts.device).split(",") if part.strip()]
-    replica_width = opts.pipeline_parallel * opts.tensor_parallel
+    replica_width = opts.tensor_parallel
     groups = partition_replica_devices(devices, dp, replica_width)
     argvs: list[list[str]] = []
     for group in groups:
@@ -292,7 +292,7 @@ def _build_compute_client(opts, *, is_hy4: bool):
         )
     argvs = build_replica_compute_argvs(opts)
     devices = [part.strip() for part in str(opts.device).split(",") if part.strip()]
-    replica_width = opts.pipeline_parallel * opts.tensor_parallel
+    replica_width = opts.tensor_parallel
     groups = partition_replica_devices(devices, dp, replica_width)
     shared_ple_fd = _create_shared_ple_fd()
     env = None
@@ -468,8 +468,6 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--ngram-stats", str(opts.ngram_stats)]
     if opts.tensor_parallel > 1:
         argv += ["--tensor-parallel", str(opts.tensor_parallel)]
-    if opts.pipeline_parallel > 1:
-        argv += ["--pipeline-parallel", str(opts.pipeline_parallel)]
     if opts.moe_cpu:
         argv.append("--moe-cpu")
     if opts.moe_host_experts is not None:
@@ -1171,6 +1169,16 @@ def prefix_cache_checkpoints_value(text: str):
     return value
 
 
+def power_of_two_value(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected a positive integer") from exc
+    if parsed < 1 or parsed & (parsed - 1):
+        raise argparse.ArgumentTypeError("expected a power of two: 1, 2, 4, 8, ...")
+    return parsed
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Shelf Server")
     parser.add_argument("--model-dir", required=True, help="model directory")
@@ -1242,18 +1250,16 @@ def parse_args(argv=None):
                         help="comma separated GPU devices, one per rank; when parallel flags "
                              "are omitted and multiple GPUs are given, automatically selects "
                              "TP on supported models; otherwise "
-                             "count must match data_parallel * pipeline_parallel * "
-                             "tensor_parallel (default 0; "
+                             "count must match data_parallel * tensor_parallel "
+                             "(default 0; "
                              "auto-assigned 0..N-1 when --data-parallel > 1)")
     parser.add_argument("--data-parallel", "--dp", dest="data_parallel", type=int, default=None,
                         metavar="N",
                         help="number of independent compute replicas routed by prefix affinity "
                              "and load (default 1)")
-    parser.add_argument("--tensor-parallel", "--tp", type=int, default=None, choices=(1, 2, 4),
-                        help="tensor parallel size forwarded to compute (default 1; auto on multi-GPU when omitted)")
-    parser.add_argument("--pipeline-parallel", "--pp", type=int, default=None, choices=(1, 2, 4),
-                        help="pipeline parallel size forwarded to compute "
-                             "(default 1)")
+    parser.add_argument("--tensor-parallel", "--tp", type=power_of_two_value, default=None,
+                        metavar="N",
+                        help="tensor parallel size: a power of two (1, 2, 4, 8, ...); forwarded to compute (default 1; auto on multi-GPU when omitted)")
     parser.add_argument("--kv-cache-dtype", default="auto",
                         type=kv_cache_dtype_value,
                         help="KV cache dtype: auto | bf16 | fp8 | octave | rotg4[:k4v4|k5v4][:s16] (default auto; resolved by shelf-compute)")
@@ -1381,13 +1387,11 @@ def parse_args(argv=None):
     if opts.api_key is not None and not _valid_api_key(opts.api_key):
         parser.error("--api-key / SHELF_API_KEY must contain only visible ASCII characters")
     tp_explicit = opts.tensor_parallel is not None
-    pp_explicit = opts.pipeline_parallel is not None
     dp_explicit = opts.data_parallel is not None
     opts.tensor_parallel = 1 if opts.tensor_parallel is None else opts.tensor_parallel
-    opts.pipeline_parallel = 1 if opts.pipeline_parallel is None else opts.pipeline_parallel
     opts.data_parallel = 1 if opts.data_parallel is None else opts.data_parallel
     opts._parallel_explicit = (
-        tp_explicit or pp_explicit or dp_explicit
+        tp_explicit or dp_explicit
     )
     opts._parallel_auto = False
     if opts.prefix_cache_strategy == "off":
@@ -1407,7 +1411,7 @@ def parse_args(argv=None):
 
     if opts.data_parallel < 1:
         parser.error("--data-parallel must be >= 1")
-    replica_width = opts.pipeline_parallel * opts.tensor_parallel
+    replica_width = opts.tensor_parallel
     parallel_width = opts.data_parallel * replica_width
     if parallel_width > 65536:
         parser.error("parallel width exceeds the number of distinct --device entries")
@@ -1432,23 +1436,18 @@ def parse_args(argv=None):
             parser.error(str(exc))
         opts.tensor_parallel = auto_tp
         opts._parallel_auto = True
-        replica_width = opts.pipeline_parallel * opts.tensor_parallel
+        replica_width = opts.tensor_parallel
         parallel_width = opts.data_parallel * replica_width
     if len(devices) != parallel_width:
         if opts.data_parallel > 1:
             parser.error(f"--device expects {parallel_width} entries for "
                          f"--data-parallel {opts.data_parallel} * "
-                         f"--pipeline-parallel {opts.pipeline_parallel} * "
                          f"--tensor-parallel {opts.tensor_parallel}, "
                          f"got {len(devices)}")
         parser.error(f"--device expects {parallel_width} entries for "
-                     f"--pipeline-parallel {opts.pipeline_parallel} * "
                      f"--tensor-parallel {opts.tensor_parallel}, "
                      f"got {len(devices)}")
     opts.device = ",".join(devices)
-
-    if opts.pipeline_parallel > 1 and opts.prefix_cache:
-        parser.error("--pipeline-parallel does not support prefix cache")
 
     if opts.max_seq_len != "auto" and opts.max_seq_len is not None and opts.max_seq_len < 1:
         parser.error("--max-seq-len must be >= 1")
@@ -1517,11 +1516,10 @@ def parse_args(argv=None):
     if opts.kv_tier_dir is not None:
         if not opts.prefix_cache:
             parser.error("--kv-tier-dir requires --prefix-cache 1")
-        if (opts.data_parallel != 1 or opts.tensor_parallel != 1 or
-                opts.pipeline_parallel != 1):
+        if opts.data_parallel != 1 or opts.tensor_parallel != 1:
             parser.error(
                 "--kv-tier-dir requires single-rank single-replica execution "
-                "(--data-parallel 1, --tensor-parallel 1, --pipeline-parallel 1)")
+                "(--data-parallel 1, --tensor-parallel 1)")
     if opts.mtp_drafts is not None and opts.mtp_drafts < 0:
         parser.error("--mtp-drafts must be >= 0")
     if opts.mtp_drafts == 0:
@@ -1559,8 +1557,6 @@ def parse_args(argv=None):
         parser.error("--ngram-max-match must be >= --ngram-min-match")
     if opts.ngram and opts.no_ngram:
         parser.error("--ngram and --no-ngram are mutually exclusive")
-    if opts.ngram and opts.pipeline_parallel > 1:
-        parser.error("--ngram requires --pipeline-parallel 1")
     if opts.loop_cd_alpha is not None and (
             not math.isfinite(opts.loop_cd_alpha) or opts.loop_cd_alpha > 2):
         parser.error("--loop-cd-alpha must be finite and <= 2 (negative selects auto)")
@@ -1570,10 +1566,8 @@ def parse_args(argv=None):
         parser.error("--loop-depth must be between 1 and 32")
     if opts.loop_depth is not None and opts.loop_depth > 1 and not opts.loop_adapter:
         parser.error("--loop-depth > 1 requires --loop-adapter")
-    if opts.loop_adapter and (
-            opts.tensor_parallel != 1 or opts.pipeline_parallel != 1):
-        parser.error(
-            "--loop-adapter requires --tensor-parallel 1 and --pipeline-parallel 1")
+    if opts.loop_adapter and opts.tensor_parallel != 1:
+        parser.error("--loop-adapter requires --tensor-parallel 1")
     if opts.dfly_drafts is None:
         env_drafts = os.environ.get("SHELF_HY4_DFLY_DRAFTS")
         if env_drafts:
@@ -1671,8 +1665,7 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
                 drafts = getattr(capabilities, "spec_drafts", None)
             ngram_on = getattr(capabilities, "ngram_enabled", None)
             if ngram_on is None:
-                single_gpu = (opts.tensor_parallel == 1 and
-                              opts.pipeline_parallel == 1)
+                single_gpu = opts.tensor_parallel == 1
                 ngram_on = bool(not getattr(opts, "no_ngram", False) and (
                     getattr(opts, "ngram", False) or single_gpu))
             meta: dict = {
@@ -1697,8 +1690,7 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
     if opts.dflash2_model_dir:
         return {"method": "dflash2", "drafts": opts.dflash2_drafts}
     if opts.mtp is True:
-        single_gpu = (opts.tensor_parallel == 1 and
-                      opts.pipeline_parallel == 1)
+        single_gpu = opts.tensor_parallel == 1
         ngram_on = bool(not getattr(opts, "no_ngram", False) and (
             getattr(opts, "ngram", False) or single_gpu))
         meta = {
@@ -1725,8 +1717,7 @@ async def _serve(opts) -> int:
     if is_mistral5:
         kv_ok = (opts.kv_cache_dtype in ("auto", "fp8", "bf16") or
                  opts.kv_cache_dtype.startswith("rotg4"))
-        if (opts.pipeline_parallel != 1 or
-                opts.ngram or opts.dflash2_model_dir or
+        if (opts.ngram or opts.dflash2_model_dir or
                 opts.kv_tier_dir or opts.logit_bias_file or opts.ja_langmix_guard or
                 not kv_ok):
             raise SystemExit("Mistral 5 は TP と auto / fp8 / bf16 / rotg4 KV によるテキスト生成に対応します")
@@ -1756,7 +1747,7 @@ async def _serve(opts) -> int:
         raise SystemExit("Hy4-flash 以外では --placement / --dfly-dir / --engram-dir を指定できません")
     if is_hy4:
         if (opts.ngram or opts.mtp is True or opts.dflash2_model_dir or
-                opts.pipeline_parallel != 1 or opts.ja_langmix_guard or opts.logit_bias_file):
+                opts.ja_langmix_guard or opts.logit_bias_file):
             raise SystemExit("Hy4-flash は --dfly-dir に対応します（--ja-langmix-guard / --logit-bias-file は非対応）")
         if opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None:
             raise SystemExit("Hy4-flash は --kv-tier-* に対応していません")
@@ -2050,7 +2041,6 @@ async def _serve(opts) -> int:
         "data_parallel": opts.data_parallel,
         "total_max_concurrent_requests": opts.max_concurrent_requests * opts.data_parallel,
         "tensor_parallel": opts.tensor_parallel,
-        "pipeline_parallel": opts.pipeline_parallel,
         "parallel_mode": "auto" if getattr(opts, "_parallel_auto", False) else "explicit",
         "kv_cache_dtype": opts.kv_cache_dtype,
         **({"mtp_kv_cache_dtype": getattr(compute.capabilities, "mtp_kv_cache_dtype", None),
@@ -2111,11 +2101,9 @@ async def _serve(opts) -> int:
     _log(_banner("Endpoint:", f"{address}/v1"))
     context_display = f"{opts.max_seq_len} (auto)" if opts._max_seq_len_auto else str(opts.max_seq_len)
     _log(_banner("Context:", context_display))
-    replica_width = opts.pipeline_parallel * opts.tensor_parallel
+    replica_width = opts.tensor_parallel
     if replica_width > 1:
         parallel_parts = []
-        if opts.pipeline_parallel > 1:
-            parallel_parts.append(f"PP={opts.pipeline_parallel}")
         if opts.tensor_parallel > 1:
             parallel_parts.append(f"TP={opts.tensor_parallel}")
         parallel_suffix = " (auto)" if getattr(opts, "_parallel_auto", False) else ""

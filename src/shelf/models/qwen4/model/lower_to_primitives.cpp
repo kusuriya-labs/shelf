@@ -111,19 +111,6 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         return Status::invalid_argument("Qwen4Exp lowering layer count mismatch", __FILE__,
                                         __LINE__);
     }
-    const bool stage_load = options.stage.enabled;
-    const std::size_t layer_lo = stage_load ? options.stage.layer_lo() : 0u;
-    const std::size_t layer_hi = stage_load ? options.stage.layer_hi() : weights.layers.size();
-    const bool first_stage = !stage_load || options.stage.first();
-    const bool last_stage = !stage_load || options.stage.last(config.num_hidden_layers);
-    if (stage_load && !options.hidden_taps.empty()) {
-        return Status::unsupported(
-            "pipeline stage lowering does not accept hidden taps", __FILE__, __LINE__);
-    }
-    if (stage_load && (layer_lo >= layer_hi || layer_hi > weights.layers.size())) {
-        return Status::invalid_argument("Qwen4Exp stage layer range mismatch", __FILE__,
-                                        __LINE__);
-    }
 
     const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
     const std::uint32_t hc = static_cast<std::uint32_t>(config.hc_count);
@@ -156,9 +143,9 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
                                         __FILE__, __LINE__);
     }
     if (use_loop) {
-        if (stage_load || tp_size > 1u) {
+        if (tp_size > 1u) {
             return Status::unsupported(
-                "Qwen4Exp looped adapter requires single-GPU execution without pipeline stage",
+                "Qwen4Exp looped adapter requires single-GPU execution",
                 __FILE__, __LINE__);
         }
         if (adapter->meta.core_end > weights.layers.size() ||
@@ -186,7 +173,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         }
     }
     const bool mod4_experts =
-        weights.ffn[layer_lo].gate_experts.exl3_mod4_packed != 0u &&
+        weights.ffn[0].gate_experts.exl3_mod4_packed != 0u &&
         shelf::quantization::exl3::exl3_mod4_needed(intermediate, tp_size);
     if (intermediate == 0u || (!mod4_experts && (intermediate % tp_size) != 0u)) {
         return Status::unsupported(
@@ -222,7 +209,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         "Qwen4Exp linear_num_value_heads must divide by tp_size");
     if (!local_gdn_value_heads.ok()) return local_gdn_value_heads.status();
 
-    for (std::size_t li = layer_lo; li < layer_hi; ++li) {
+    for (std::size_t li = 0u; li < weights.layers.size(); ++li) {
         if (weights.ffn[li].num_experts != global_experts) {
             return Status::invalid_argument(
                 "Qwen4Exp lowering expert count differs from config", __FILE__,
@@ -267,12 +254,12 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         return static_cast<std::uint32_t>(lowered.parameters.size() - 1);
     };
 
-    const std::uint32_t embed_index = first_stage ? add_weight(weights.embed_tokens) : UINT32_MAX;
-    const std::uint32_t lm_index = last_stage ? add_weight(weights.lm_head) : UINT32_MAX;
+    const std::uint32_t embed_index = add_weight(weights.embed_tokens);
+    const std::uint32_t lm_index = add_weight(weights.lm_head);
 
     std::vector<LayerWeightIndices> layer_weights(weights.layers.size());
     std::vector<LayerParamIndices> layer_params(weights.layers.size());
-    for (std::size_t li = layer_lo; li < layer_hi; ++li) {
+    for (std::size_t li = 0u; li < weights.layers.size(); ++li) {
         const auto& lw = weights.layers[li];
         const auto& ffn = weights.ffn[li];
         auto& idx = layer_weights[li];
@@ -341,12 +328,9 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         }
     }
 
-    const std::uint32_t mixer_down =
-        last_stage ? add_weight(weights.mixer.input_mix_down) : UINT32_MAX;
-    const std::uint32_t mixer_up =
-        last_stage ? add_weight(weights.mixer.input_mix_up) : UINT32_MAX;
-    const std::uint32_t mixer_norm =
-        last_stage ? reg_param(weights.mixer.hc_norm) : UINT32_MAX;
+    const std::uint32_t mixer_down = add_weight(weights.mixer.input_mix_down);
+    const std::uint32_t mixer_up = add_weight(weights.mixer.input_mix_up);
+    const std::uint32_t mixer_norm = reg_param(weights.mixer.hc_norm);
 
     struct LoraPairReg {
         std::uint32_t w_a = RT::kNoWeight;
@@ -481,35 +465,30 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
 
     ::shelf::models::Emitter em{pg};
     RT::ValueId hyper;
-    if (first_stage) {
-        RT::ValueId tokens = em.value(0, RT::ValueDType::I32);
-        pg.external_inputs.push_back(tokens);
-        RT::ValueId embedded = em.value(hidden);
-        RT::EmbeddingLookupNode n;
-        n.vocab_size = weights.embed_tokens.rows;
-        n.hidden_size = hidden;
-        n.weight_shape =
-            RT::MatrixwiseShapeKey{weights.embed_tokens.rows, weights.embed_tokens.cols};
-        n.weight_index = embed_index;
-        em.emit(RT::PrimitiveNode{n}, {tokens}, {embedded});
-        pg.nodes.back().debug_name = "embedding";
-        hyper = em.value(stream_width);
-        RT::RepeatStreamsNode rs;
-        rs.shape = RT::RowwiseShapeKey{stream_width};
-        rs.hc = hc;
-        rs.hidden = hidden;
-        em.emit(RT::PrimitiveNode{rs}, {embedded}, {hyper});
-        pg.nodes.back().debug_name = "hc_init";
-    } else {
-        hyper = em.value(stream_width);
-        pg.external_inputs.push_back(hyper);
-    }
+    RT::ValueId tokens = em.value(0, RT::ValueDType::I32);
+    pg.external_inputs.push_back(tokens);
+    RT::ValueId embedded = em.value(hidden);
+    RT::EmbeddingLookupNode n;
+    n.vocab_size = weights.embed_tokens.rows;
+    n.hidden_size = hidden;
+    n.weight_shape =
+        RT::MatrixwiseShapeKey{weights.embed_tokens.rows, weights.embed_tokens.cols};
+    n.weight_index = embed_index;
+    em.emit(RT::PrimitiveNode{n}, {tokens}, {embedded});
+    pg.nodes.back().debug_name = "embedding";
+    hyper = em.value(stream_width);
+    RT::RepeatStreamsNode rs;
+    rs.shape = RT::RowwiseShapeKey{stream_width};
+    rs.hc = hc;
+    rs.hidden = hidden;
+    em.emit(RT::PrimitiveNode{rs}, {embedded}, {hyper});
+    pg.nodes.back().debug_name = "hc_init";
 
     const bool has_ple =
         std::any_of(weights.layers.begin(), weights.layers.end(),
                     [](const Qwen4LayerWeights& lw) { return lw.ple.present; });
     RT::ValueId ple_embeddings{0};
-    if (has_ple && first_stage) {
+    if (has_ple) {
         ple_embeddings = em.value(static_cast<std::uint32_t>(config.ple.embed_dim));
         pg.external_inputs.push_back(ple_embeddings);
     }
@@ -532,7 +511,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
     }
 
     std::vector<LayerWeightIndices> layer_hyper_indices(weights.layers.size());
-    for (std::size_t li = layer_lo; li < layer_hi; ++li) {
+    for (std::size_t li = 0u; li < weights.layers.size(); ++li) {
         const auto& lw = weights.layers[li];
         layer_hyper_indices[li].attn_q = add_weight(lw.attn_hyper_connection.input_mix_down);
         layer_hyper_indices[li].attn_k = add_weight(lw.attn_hyper_connection.input_mix_up);
@@ -728,7 +707,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
     };
 
     if (!use_loop) {
-        for (std::size_t li = layer_lo; li < layer_hi; ++li) {
+        for (std::size_t li = 0u; li < weights.layers.size(); ++li) {
             Status st = emit_one_layer(li, true, nullptr, 0u, false, "");
             if (!st.ok()) return st;
         }
@@ -812,7 +791,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         }
     }
 
-    if (last_stage) {
+    {
         HyperConnectionSiteGeometry mixer_geometry;
         mixer_geometry.hc = hc;
         mixer_geometry.hidden = hidden;
@@ -849,8 +828,6 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             lowered.weights[lm_index].output_col_offset = lm_parallel.col_offset;
             lowered.weights[lm_index].output_col_total = vocab;
         }
-    } else {
-        pg.external_outputs.push_back(hyper);
     }
 
     for (std::size_t t = 0; t < hidden_tap_values.size(); ++t) {

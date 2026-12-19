@@ -19,7 +19,7 @@ shelf_engine
   (request lifecycle, execution mode, resource budget, diagnostics)
       ↓                    ↓
 shelf_models          shelf_runtime / shelf_inference
-  model probe           Executor / Batcher / state / prefix / TP / PP
+  model probe           Executor / Batcher / state / prefix / TP
   weight/load
   family policy
       ↓
@@ -28,12 +28,12 @@ family層
       ↓                                            ↓
 shelf_qwen35_runtime                          shelf_mtp
   dense の model adapter / Definition producer /  family中立の MTP drafter runtime
-  tp_rank_model / pipeline_stage_model            (graph / reserve / snapshot / batch step)
+  tp_rank_model                              (graph / reserve / snapshot / batch step)
       \                                            /
        v                                          v
 shelf_runtime (共通 runtime)
   LocalRuntime / Executor / MemoryPlan / ContinuousBatcher / DFlash2 spec decode / Online N-gram /
-  spec state / request / token budget / prefix cache / decode backend / TP / pipeline parallel /
+  spec state / request / token budget / prefix cache / decode backend / TP /
   graph / program / workspace layout
       ↓
 shelf_dflash2 + shelf_kernels_dflash2
@@ -99,13 +99,13 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/models/inkling2/**` | `shelf::inkling2`（[テキスト実行](inkling2.md)） |
 | `shelf/models/hy4_flash/**` | `shelf::hy4` |
 | `shelf/models/mistral5/**` | `shelf::mistral5` |
-| `shelf/models/{model_weights_factory,loaded_model,tp_rank_model,tp_group,pipeline_stage_model,model_descriptor,backend_factory}.h` | `shelf::models` |
+| `shelf/models/{model_weights_factory,loaded_model,tp_rank_model,tp_group,model_descriptor,backend_factory}.h` | `shelf::models` |
 | `shelf/engine/**` | `shelf::engine` |
 | `src/apps/**` | `shelf::app` / `shelf::bench::quality` |
 
 共通 runtime は `models/common/qwen_hybrid` の family 中立な部品（config /
-stop_tokens / lowered_primitives / stage_range / weight_loader /
-tensor_parallel_context）と `models/tp_rank_model.h` / `models/pipeline_stage_model.h`
+stop_tokens / lowered_primitives / weight_loader /
+tensor_parallel_context）と `models/tp_rank_model.h`
 の family 中立 interface を参照できる。ただし具体 family は参照できない。
 これを `tests/unit/test_architecture_boundaries.cpp` が静的に検証する。
 
@@ -152,12 +152,10 @@ Gate 9 で削除した。呼び出し側は共通型の正本を直接 include �
 | --- | --- |
 | `models/qwen35/runtime/executor.h` | `shelf/runtime/executor.h` ほか |
 | `models/qwen35/runtime/tensor_parallel.h` | `shelf/runtime/tp/tensor_parallel.h` |
-| `models/qwen35/runtime/pipeline_parallel.h` | `shelf/runtime/tp/pipeline_parallel.h` |
 | `models/qwen35/runtime/{dflash2_*,gdn_spec_history,prefix_cache,selector_types,spec_decode,exl3_dense_workspace}.h` | `shelf/runtime/**` |
 | `models/common/qwen_hybrid/{block_lowering,emitter,geometry_check,head_lowering,weight_slot}.h` | `models/common/qwen_backbone/**` または `models/common/emitter.h` |
 
-`qwen35::runtime` namespace も廃止し、Dense の builder は `qwen35::build_tp_rank_model` /
-`qwen35::build_pipeline_stage_model` / `qwen35::build_model_definition` を持つ。
+`qwen35::runtime` namespace も廃止し、Dense の builder は `qwen35::build_tp_rank_model` / `qwen35::build_model_definition` を持つ。
 `qwen35::qwen35_executor_reserve_bytes` だけは config → geometry の
 family adapter として残す（正本は `shelf::runtime::executor_reserve_bytes`）。
 `tests/unit/test_architecture_boundaries.cpp` が facade の再出現を拒否する。
@@ -177,7 +175,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_gpu_mcu` は model 非依存の GPU-MCU 実行基盤。AQL キュー・CU 分割・共有／隔離 WGP 自動選択（`worker_runtime`）・常駐 FSM ライフサイクル共通セッション（`persistent_session`）・P2P リング・実行ポリシー解決（`mcu_policy`）と埋め込み HSACO ビューを持つ（具体 family を参照しない）
 - `shelf_runtime` は model 非依存の共通 runtime。Executor / ContinuousBatcher /
   DFlash2 spec decode / `ISpecDrafter` / spec state 操作 / request 処理 / token budget /
-  prefix cache / decode backend / TP / pipeline parallel / graph / program / `IProgramPass` /
+  prefix cache / decode backend / TP / graph / program / `IProgramPass` /
   workspace layout / TP transport を持つ（`shelf_core` / `shelf_gpu` / `shelf_kernels_fused` に依存）
 - `shelf_kernels_dflash2` は DFlash2 の device kernel（`shelf_kernels_optimized` に依存）
 - `shelf_dflash2` は DFlash2 の runtime（spec batch / session pool / tree /
@@ -244,8 +242,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   （詳細は [qwen4exp.md](qwen4exp.md)）
 - `shelf_qwen35_runtime` は family 固有の model 接続層である。dense model から共通
   `ModelDefinition` を作る `qwen35::build_model_definition`
-  （`model/executor_definition.cpp`）、`qwen35::build_tp_rank_model` /
-  `qwen35::build_pipeline_stage_model`（`weights/`）を持つ。
+  （`model/executor_definition.cpp`）、`qwen35::build_tp_rank_model`（`weights/`）を持つ。
   target Executor の compile / pool 生成 / 起動は `shelf_runtime` の `plan_executor` と
   `LocalRuntime` が担う
 - `shelf_mtp` は family 中立な MTP drafter runtime。drafter graph・reserve・
@@ -253,8 +250,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   family は MTP block を `MtpDrafterInput` へ lowering するだけで、ここでは dense / Qwen4Exp の
   どれも名指ししない
 - `shelf_models` は family 選択と model 接続の入口
-  （`shelf::models::load_model_weights` / `LoadedModel` / `TpRankModel` /
-  `PipelineStageModel`）。`plamo3` と `hunyuan_dense` の source もここに置く。
+  （`shelf::models::load_model_weights` / `LoadedModel` / `TpRankModel`）。`plamo3` と `hunyuan_dense` の source もここに置く。
   全 family の loader を link する唯一の target で、`shelf_qwen35_runtime` も link する。
   family 選択は config の構造だけが決め、identity の判定は `shelf_qwen_hybrid` の
   identity gate が担う（後述「Checkpoint識別」）。
@@ -337,14 +333,12 @@ validation を実行する。ここでは GPU 上の実行方法を決めない�
 family 分岐はここに置き、apps は family を知らない。Executor の compile と確保は
 `runtime::plan_executor` と `LocalRuntime` が担う。
 
-`TpRankModel` と `PipelineStageModel` は仮想 interface で、family をまたぐ唯一の層
+`TpRankModel` は仮想 interface で、family をまたぐ唯一の層
 （`shelf::models`）が実装と選択を担う。dense の実装は
-`shelf_qwen35_runtime` の `weights/tp_rank_model.cpp` / `weights/pipeline_stage_model.cpp`
-（`qwen35::build_tp_rank_model` / `qwen35::build_pipeline_stage_model`）に置き、
-grouped-expert の実装と選択は `models/tp_rank_model.cpp` /
-`models/pipeline_stage_model.cpp` に置く。
-共通 runtime 自身は具体 family を名乗らず、この interface 経由で model を扱う。
-`select_pipeline_stage_model` / `select_tp_rank_model` が checkpoint から builder を選ぶ。
+`shelf_qwen35_runtime` の `weights/tp_rank_model.cpp`
+（`qwen35::build_tp_rank_model`）に置き、grouped-expert の実装と選択は
+`models/tp_rank_model.cpp` に置く。共通 runtime 自身は具体 family を名乗らず、
+この interface 経由で model を扱う。`select_tp_rank_model` が checkpoint から builder を選ぶ。
 
 ## 層間契約（Cold Path / Hot Path 分離）
 
@@ -441,9 +435,9 @@ link することも固定する。
 
 Hot Path に新たな汎用抽象を導入せず、Cold Path の層間接続は上記の契約インターフェース（`ModelDescriptor` / `IInferenceBackend` / `IStatePool` / `ISpecDrafter` / `IProgramPass` / `CustomDecodeHooks`）経由で行う。モデル固有の実装は model-local（`include/shelf/models/<model>/**`, `src/shelf/models/<model>/**`）に置く。
 
-## Tensor Parallel / Pipeline Parallel
+## Tensor Parallel
 
-TP / pipeline の runtime は `shelf_runtime` の `src/shelf/runtime/tp/` に置く。
+TP の runtime は `shelf_runtime` の `src/shelf/runtime/tp/` に置く。
 family 選択は `shelf::models` の interface 経由で注入し、runtime 自身は family を
 知らない。scheduler と rank runtime の関係（TP-Exec-1）:
 
@@ -458,10 +452,6 @@ ContinuousBatcher (global 1個)
 ```
 
 詳細は [multi-gpu.md](multi-gpu.md) を参照。
-
-Pipeline parallel は layer range を stage に分割し、hidden を pinned host 経由で
-直列に hand-off する。stage の選択は `shelf::models` が担う。
-current contract は [multi-gpu.md](multi-gpu.md) を参照。
 
 ## Checkpoint識別（config identity gate）
 

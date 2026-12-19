@@ -1,6 +1,6 @@
 # Multi-GPU Execution
 
-PP / TP の current contract である。weight storage 側の partition
+TP の current contract である。weight storage 側の partition
 （`TensorPartitionDesc` / manifest / materialization）は
 [tensor_partition.md](tensor_partition.md) が正本で、本ドキュメントは runtime の
 座標・所有構造・collective・比較条件を扱う。
@@ -9,9 +9,9 @@ PP / TP の current contract である。weight storage 側の partition
 
 複数 GPU で並列フラグを省略したときの[自動選択条件](../user/multi-gpu.md#複数-gpu-での自動選択)は `shelf-compute` が解決する。サーバーは `--resolve-parallel` の出力を使い、実行時の並列度を明示して子プロセスを起動する。
 
-1 ステージのランク数は `tp`、全ランク数は `pp * tp` となる。`--device` には PP ステージ順に各ステージの TP ランクを並べる。座標 `(p, t)` に対するランク番号は `p * tp + t` で、`ParallelTopology` が座標とデバイス番号を対応付ける。重複したデバイスと台数の不一致は初期化前に拒否する。
+全ランク数は `tp` となる。`--device` には TP ランク順に GPU を並べる。`ParallelTopology` がランク番号とデバイス番号を対応付け、重複したデバイスと台数の不一致は初期化前に拒否する。
 
-`stage_ranks(p)` はステージ内の全ランクを TP 順で返す。`tp_group(p)` は同じ集合をテンソル並列の通信に使う。サーバーのレプリカごとに独立したプロセスとデバイス列がある。
+`tp_group()` は全ランクをテンソル並列の通信に使う。サーバーのレプリカごとに独立したプロセスとデバイス列がある。
 
 ## 2. Execution hierarchy
 
@@ -20,31 +20,25 @@ ContinuousBatcher (global, 1 個)
       |
   ScheduledBatch
       |
-  PipelineParallelCoordinator (PP>1)
-    ├── stage 0: StageRuntime / layers [0, l1) / LocalRuntime or TpCoordinator
-    ├── stage 1: StageRuntime / layers [l1, l2)
-    └── stage K-1: StageRuntime / layers [lK-1, L) / final norm + lm_head
-          |
-        TpCoordinator (ステージ内の TP)
-          ├── worker rank 0 ── TpRankRuntime / LocalRuntime
-          └── worker rank N ── TpRankRuntime / LocalRuntime
+  TpCoordinator
+    ├── worker rank 0 ── TpRankRuntime / LocalRuntime
+    ├── worker rank 1 ── TpRankRuntime / LocalRuntime
+    └── worker rank N ── TpRankRuntime / LocalRuntime
 ```
 
 - 1 rank = 1 device-local runtime。巨大な multi-device Executor は作らない。
-- `PipelinePPCoordinator` は stage の順序と hidden hand-off、sampled token の返却を持つ。
 - `TpCoordinator` は rank runtime 生成、同一 batch の配布、TP reduce、
   rank failure の集約、rank 0 の結果返却を持つ。
 - rank の model は `TpRankModel` interface 経由で注入する。runtime は checkpoint の
   family を知らない。builder の選択は `shelf::models::select_tp_rank_model` が行う。
-- Single GPU（`LoadedModel`）、TP rank（`TpRankModel`）、PP stage（`PipelineStageModel`）は
+- Single GPU（`LoadedModel`）と TP rank（`TpRankModel`）は
   すべて `build_model_definition` で `runtime::ModelDefinition` を作り、共通
   `runtime::plan_executor(ModelDefinition&&, max_sequences)` に渡す。経路ごとの plan
   生成実装を持たない。
 - 物理 GPU ごとの pool と Executor は `runtime::LocalRuntime` が一つだけ所有する。
-  Single は `ComputeSession`、TP は `TpRankRuntime`、PP は `PipelineStageRuntime` が
-  それぞれ一つ保持し、PP 内 TP の stage は先頭 rank の `LocalRuntime` を参照する。
+  Single は `ComputeSession`、TP は `TpRankRuntime` がそれぞれ一つ保持する。
 - 構築は `compile_local_plan` → `prepare_local_runtime` → `finalize_local_runtime` の
-  共通 3 関数を使う。topology 差は `MemoryTopology` と rank / stage 固有の入力だけである。
+  共通 3 関数を使う。topology 差は `MemoryTopology` と rank 固有の入力だけである。
 - `GpuMemoryManager` が device ごとの `GpuArena` と `hipStream_t` を所有し、
   各 runtime は借りるだけである。runtime は arena / stream を生成・破棄しない
   （[runtime.md](runtime.md)）。
@@ -175,31 +169,11 @@ TP の inbox は `TpCoordinator::initialize` で確保する。推論中の `hip
 
 DFlash2 の語彙分割ヘッドは各区間から代表 rank を一つ選び、その rank と先頭 rank の間で往復の peer 書き込みが検証できた場合に使用する。区間の重複数や被覆が不整合の場合、または片方向でもホスト経由を必要とする場合は初期化時にエラーを返す。
 
-## 5. Pipeline parallel
+## 5. TP のメモリと KV
 
-- `--pipeline-parallel K` は `even_stage_ranges(L, K)` で layer を均等に割る。
-- 先頭 stage が embedding、最終 stage が final norm / lm_head / sampling を持つ。
-- stage 間は bf16 の hidden を pinned host 経由で直列に受け渡す。
-- stage 内の TP は stage ごとの `TpCoordinator` が持つ。PP + TP を
-  同時に指定できる。
-- stage 間の hidden 幅は model の hidden と限らない。Qwen4Exp は
-  HyperConnection の stream 全体（`hc_count * hidden_size`）を渡す。
-  `ExecutorConfig::pipeline_hidden_width` が transfer buffer の幅を決める。
-- 最終 stage の sampled token だけを stage 0 の device へ戻す。
-- `PipelineStageRuntime` は arena / stream を所有しない。`GpuMemoryManager` から借り、
-  pool と Executor は `LocalRuntime` が一つだけ持つ。PP 内 TP の stage は
-  `TpCoordinator` が保持する先頭 rank の `LocalRuntime` を参照し、stage 専用の
-  追加 Executor / Pool を作らない。
-- PP ではステージごとに入力を処理する。ランク別の実行オプションを必要とするバッチャーの PLE 先読みは行わない。
-- 各 stage の容量は内部の全 rank で確保できる最小ページ数と最小予算で決まる。要求のミラーは先頭 rank のハンドルをキーに管理し、実行時には所有 rank のハンドルを渡す。
-- KV page 数は stage 0 の auto-fit を全 stage で共有する。block table の page ID を
-  stage 間で一致させるためである。stage 0 より容量の小さい stage が同じ page 数を
-  保持できない場合、`SHELF_KV_POOL_PAGES` で全 stage の page 数を明示する。
-- **TP / PP における RotG4 L2 ホスト KV オフロード（`--kv-vram-tokens`）**:
-  - `TpCoordinatorConfig` / `TpRankRuntimeConfig` / `PipelineParallelConfig` へ `kv_vram_tokens`・`kv_vram_sink_tokens`・`kv_l2_cache`（環境変数 `SHELF_KV_VRAM_TOKENS` / `SHELF_KV_SINK_TOKENS` / `SHELF_KV_L2_CACHE_MB`）を一貫配線し、`shelf-compute`・`shelf-bench`・`shelf_server.py` から全ランク・全ステージへ適用できる。
-  - `TpCoordinator` は全ランクの `prepare` を並列実行した後、全ランクで同一の `vram_pages`・`host_pages`・`min(far_lru_slots_per_layer)` へ揃えてから `finalize` する（`topology_capacity` でも全ランクの階層 KV 容量一致を厳密検証する）。全ランク合計の Pinned Host KV 必要量は `check_host_kv_memory_budget` で `MemAvailable` に対して事前検査する。
-  - PP はステージごとの確保直前の空き RAM と、最初のステージで取得した空き RAM に対する累計の両方を検査する。ステージ間で VRAM、ホスト、各層の Far-LRU の容量が異なる場合は起動を拒否する。
-  - 階層 KV またはページ回収が必要になり得る場合、複数ランク同時実行時の `reserve_sequence_append`（VRAM→Host 退避、Prefix Cache の `reclaim_pages` / `page_migrator_` 更新）は `TpCoordinator::on_execute` / `on_execute_aux` でコーディネータスレッド上に直列化し、ランク間のページ再回収・マイグレーション競合を防止する。予約失敗またはワーカー失敗時には追加ページを逆順に解放し、転送済みの既存ページは移行先に保持する。PP ミラーでは `import_sequence_block_table` が VRAM→Host 退避を後続ステージへ同期する。
+- `TpCoordinatorConfig` / `TpRankRuntimeConfig` へ `kv_vram_tokens`・`kv_vram_sink_tokens`・`kv_l2_cache`（環境変数 `SHELF_KV_VRAM_TOKENS` / `SHELF_KV_SINK_TOKENS` / `SHELF_KV_L2_CACHE_MB`）を一貫配線し、`shelf-compute`・`shelf-bench`・`shelf_server.py` から全ランクへ適用できる。
+- `TpCoordinator` は全ランクの `prepare` を並列実行した後、全ランクで同一の `vram_pages`・`host_pages`・`min(far_lru_slots_per_layer)` へ揃えてから `finalize` する（`topology_capacity` でも全ランクの階層 KV 容量一致を厳密検証する）。全ランク合計の Pinned Host KV 必要量は `check_host_kv_memory_budget` で `MemAvailable` に対して事前検査する。
+- 階層 KV またはページ回収が必要になり得る場合、複数ランク同時実行時の `reserve_sequence_append`（VRAM→Host 退避、Prefix Cache の `reclaim_pages` / `page_migrator_` 更新）は `TpCoordinator::on_execute` / `on_execute_aux` でコーディネータスレッド上に直列化し、ランク間のページ再回収・マイグレーション競合を防止する。予約失敗またはワーカー失敗時には追加ページを逆順に解放し、転送済みの既存ページは移行先に保持する。
 
 ## 6. 比較基準
 
@@ -209,8 +183,6 @@ bit 同一にならない。token 列の完全一致を要求してよいのは�
 
 | 比較 | 判定 |
 | --- | --- |
-| single と PP=2 | token 列の完全一致（PP は層の配置だけを変える） |
-| TP=2 と PP=2 + TP=2 | token 列の完全一致（同じ TP グループ、同じ reduce 順序） |
 | single と TP=2 | 許容誤差。routed expert も matrix 分割されるため、logits の相対誤差・top-1・必要なら KLD で判定し、token 列の完全一致を要求しない |
 
 TP=2 どうしでも、prompt の logits margin が小さい場合は丸め差で greedy token が
@@ -250,13 +222,11 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 
 - Qwen4Exp の EXL3 TP=4 は KV ヘッド複製と Mod-4 128 要素ブロック分割（`moe_intermediate_size % 128 == 0`）により、`intermediate = 640` / `num_key_value_heads = 2` の checkpoint をそのままロード時シャーディングで実行できる。
 - Qwen4Exp の EXL3 TP=2 は幅 640 を Mod-2 で分割する。Flash-Next でこの構成を使うには `--tensor-parallel 2` を指定する。
-- `--tensor-parallel 1|2|4` は CLI で受け付ける。実際に起動できるかは model の
+- `--tensor-parallel` は 2 の累乗（`1, 2, 4, 8, ...`）を CLI で受け付ける。実際に起動できるかは model の
   head 数、intermediate width、lm_head の分割条件で決まる。
 - dflash2 は drafter を分割せず、target verify のみ TP=2 で実行する。
 - Qwen4-35B-A3B の TP=2 単発 MTP は候補を逐次検証する。単発実行時の MTP block は partition しない（`--serve-stdio --mtp` 時のみ backbone と同じ TP 軸で分割する）。
 - `Qwen4-35B-A3B`（`qwen4_moe` EXL3）の `TP=2`（`gfx1201`、2 rank P2P）では、`B=1` decode および複数行 Verify / BatchDecode（`ROTG4` KV は `M <= 64`、`BF16` KV は `BatchDecode M <= 16` / `Verify M <= 8`）をインカーネル細粒度 P2P AllReduce（`hipDeviceMallocFinegrained` で確保した受信バッファと同期フラグを使用）付き融合 Megakernel で実行し、`lm_head` テール以降は `execute_program_tp_ranges` へ接続する（[qwen4exp.md](qwen4exp.md)）。
-- PP + prefix cache、PP + DFlash2、PP + MTP、PP + hidden taps、PP + `--dump-logits`
-  は併用できない。
 - decode と prefill が同じ batch に混在する実行は未対応。
 - 異種 GPU は未サポート（同一 RDNA4 を前提）。
 
@@ -264,7 +234,7 @@ plane の row reference が一致しない。MXFP4 の drift は FP8 と同じ�
 
 | test | label | 内容 |
 | --- | --- | --- |
-| `test_parallel_topology` | cpu;required | PP / TP の座標変換と `tp_group` / `stage_ranks` |
+| `test_parallel_topology` | cpu;required | TP のランクと `tp_group` |
 | `test_qwen35_tp_context` | cpu;required | TP local geometry / schedule / collective boundary |
 | `test_tp_reduction` | cpu;required | f32 accumulate、1 回だけの bf16 丸め |
 | `test_qwen35_tensor_parallel_plan` | cpu;required | Qwen35 matrix partition plan |

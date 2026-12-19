@@ -20,11 +20,7 @@ PLE の n-gram history を復元 prefix で再 seed する。DFlash2 は
 [mtp.md](mtp.md) を参照。routed expert は
 `--tensor-parallel` に従って各行列の軸（gate/up は N、down は K）を分割する。
 
-`--pipeline-parallel` にも対応する。各 stage は担当する層だけをロードし、
-embedding は先頭、final mixer と lm_head は末尾の stage が持つ。stage 間では
-HyperConnection の stream 全体（`hc_count * hidden_size`）を bf16 で受け渡す。
-
-## 2. 重みの形式とロード
+`## 2. 重みの形式とロード
 
 | 領域 | checkpoint の形式 | rank の持ち方 |
 | --- | --- | --- |
@@ -39,11 +35,11 @@ HyperConnection の stream 全体（`hc_count * hidden_size`）を bf16 で受�
 
 - routed expert は `preshuffle_mxfp4_native` で 16 出力 x 32 K の 256 バイト block に
   repack する。E8M0 scale は row-major、row reference は行ごとの最大 E8M0 byte。
-- Qwen4Exp は TP=1 / 2 / 4 を受け付ける。routed expert の matrix 分割は
+- Qwen4Exp は 2 の累乗の TP を受け付ける。routed expert の matrix 分割は
   量子化形式の alignment 条件を満たす必要がある。EXL3 INT8 は各ブロックの N と K が
   128 の倍数である必要がある。幅 640 では、TP=2 は 3+2、TP=4 は 2+1+1+1 のブロックに分け、
   先頭を担当するランクをエキスパートごとに交代する。[分割条件](multi-gpu.md)を参照。
-  TP=1・PP=1 では全層を単一 GPU に配置する。
+  TP=1 では全層を単一 GPU に配置する。
 - lm_head は load 時に BF16 から INT8 W32 へオンライン量子化する
   （`--lm-head-int8 0` / `SHELF_LM_HEAD_INT8=0` で無効化）。量子化すると
   vocab-parallel head は `Int8W32`、DFlash2 の sharded proposal も `Int8W32` 経路で
@@ -392,7 +388,7 @@ expert offload の E2E（TP=2）:
 
 ## 8. Looped Adapter（`alesha_v3` / `ckpt_final.safetensors`）
 
-`sliderforthewin/Looped-Qwen3.8-Flash-Next` などの `version: 3`（`alesha_v3`）アダプタは、`--loop-adapter`・`--loop-depth`・`--loop-gate`・`--loop-cd-alpha` を通じて単一 GPU（`TP=PP=1`、MTP 併用時は `T=1` のみ）で動作する。
+`sliderforthewin/Looped-Qwen3.8-Flash-Next` などの `version: 3`（`alesha_v3`）アダプタは、`--loop-adapter`・`--loop-depth`・`--loop-gate`・`--loop-cd-alpha` を通じて単一 GPU（`TP=1`、MTP 併用時は `T=1` のみ）で動作する。
 
 - **層分割とゼロオーバーヘッド不変条件**:
   - **Prelude** (`L0..15`): PLE 層（`L1`、`ple_layer_ids=[2]`）を含めて 1 回のみ通過し、PLE 参照コストや Conv 状態を増やさない（Core 区間に PLE 層が含まれる構成は拒否）。

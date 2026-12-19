@@ -44,8 +44,6 @@ using ::shelf::qwen4::load_qwen4_embedding;
 using ::shelf::qwen4::load_qwen4_layer_body;
 using ::shelf::qwen4::load_qwen4_lm_head;
 using ::shelf::qwen4::load_qwen4_mixer;
-using ::shelf::qwen4::qwen4_layer_range;
-using ::shelf::qwen4::Qwen4LayerRange;
 using ::shelf::qwen4::open_qwen4_rank_reader;
 using ::shelf::qwen4::qwen4_alloc_f32;
 using ::shelf::qwen4::qwen4_alloc_i32;
@@ -190,9 +188,9 @@ Result<shelf::weights::TensorPartitionPlan> build_tp_plan(
 
 std::vector<std::string> rank_logical_names(
     const qwen4::Qwen4TextConfig& config, std::uint32_t, std::uint32_t,
-    bool load_mtp, bool mtp_only, const shelf::runtime::PipelineStage& stage) {
+    bool load_mtp, bool mtp_only) {
     return ::shelf::qwen4::rank_logical_names_for(
-        config, load_mtp, mtp_only, stage);
+        config, load_mtp, mtp_only);
 }
 
 Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena,
@@ -201,20 +199,14 @@ Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena
     if (!config_result.ok()) return config_result.status();
     const qwen4::Qwen4TextConfig& config = config_result.value();
 
-    if (options.tp_size != 1u && options.tp_size != 2u && options.tp_size != 4u) {
-        return Status::unsupported("qwen4moe load supports tp_size 1, 2 or 4", __FILE__,
-                                   __LINE__);
+    if (!::shelf::runtime::is_power_of_two_degree(options.tp_size)) {
+        return Status::unsupported(
+            "qwen4moe load supports a power-of-two tp_size (1, 2, 4, 8, ...)", __FILE__,
+            __LINE__);
     }
     if (options.tp_rank >= options.tp_size) {
         return Status::invalid_argument("qwen4moe tp_rank out of range", __FILE__, __LINE__);
     }
-    if (options.stage.enabled && options.tp_size > 1u) {
-        return Status::unsupported(
-            "a pipeline stage of a qwen4moe TP rank is not supported", __FILE__,
-            __LINE__);
-    }
-
-
     // The base checkpoint replicates the BF16 lm_head; sharding it is optional and not
     // required for the initial 4-GPU target.
     auto plan_result = build_tp_plan(config, options.tp_size, options.tp_rank,
@@ -226,7 +218,6 @@ Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena
     reader_request.load_mtp = options.load_mtp;
     reader_request.mtp_only = options.mtp_only;
     reader_request.verify_quantized_payload_crc = options.verify_quantized_payload_crc;
-    reader_request.stage = options.stage;
     auto opened =
         open_qwen4_rank_reader(model_dir, config, plan, reader_request);
     if (!opened.ok()) return opened.status();
@@ -265,7 +256,6 @@ Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena
         options.quantize_lm_head_int8_w32 &&
         !(options.tp_size == 1u && ::shelf::qwen4::clef::has_clef_head_files(model_dir));
     rank_options.tp_rank = options.tp_rank;
-    rank_options.stage = options.stage;
     rank_options.tag = "qwen4moe";
     Status st = load_qwen4_rank_body(reader, config, rank_options, weight_options, arena,
                                      stream, out, emit_ffn);
@@ -342,7 +332,7 @@ Status expect_experts(const shelf::weights::MatrixWeight& w, std::uint32_t exper
 Status validate_rank(const RankWeights& weights,
                      const qwen4::Qwen4TextConfig& config,
                      std::uint32_t tp_size, std::uint32_t tp_rank) {
-    if (tp_size == 0u || tp_size > 4u || tp_rank >= tp_size) {
+    if (!::shelf::runtime::is_power_of_two_degree(tp_size) || tp_rank >= tp_size) {
         return Status::invalid_argument("qwen4moe validation tp geometry is invalid",
                                         __FILE__, __LINE__);
     }

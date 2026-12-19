@@ -48,19 +48,18 @@ class Qwen4MoeTpRankModel final : public TpRankModel {
 public:
     Qwen4MoeTpRankModel(Qwen4MoeModel&& model,
                         ::shelf::runtime::TensorParallelContext&& context,
-                        std::uint32_t max_context_tokens,
-                        const ::shelf::runtime::PipelineStage& stage)
+                        std::uint32_t max_context_tokens)
         : model_(std::move(model)), context_(context),
           max_context_tokens_(max_context_tokens) {
         const auto& tc = model_.text_config();
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
-        kv_geometry_.num_attention_layers = qhy::stage_attention_layers(tc, stage);
+        kv_geometry_.num_attention_layers = static_cast<std::uint32_t>(qhy::count_layer_topology(tc).attention_layers);
         kv_geometry_.kv_heads = context_.local_key_value_heads;
         kv_geometry_.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
         gdn_layout_ = qhy::make_gdn_state_layout_local(
-            tc, qhy::stage_gdn_layers(tc, stage), context_.local_gdn_key_heads,
+            tc, static_cast<std::uint32_t>(qhy::count_layer_topology(tc).gdn_layers), context_.local_gdn_key_heads,
             context_.local_gdn_value_heads);}
 
     const ::shelf::runtime::ModelGeometry& geometry() const override { return geometry_; }
@@ -328,8 +327,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
 
     return std::unique_ptr<::shelf::runtime::TpRankModel>(
         std::make_unique<Qwen4MoeTpRankModel>(model.release(), std::move(context),
-                                             config.max_seq_len + 1u,
-                                             config.pipeline_stage));
+                                             config.max_seq_len + 1u));
 }
 
 

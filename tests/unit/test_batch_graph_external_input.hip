@@ -214,7 +214,7 @@ int main() {
     ec.kv.head_dim = static_cast<std::uint32_t>(cfg.attention_head_dim);
     ec.kv.kv_heads = static_cast<std::uint32_t>(cfg.num_key_value_heads);
     ec.kv.num_attention_layers =
-        shelf::qwen35::qwen35_stage_attention_layers(cfg, {});
+        static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(cfg).attention_layers);
 
     auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
                                        kv.value(), arena, ec);

@@ -84,7 +84,7 @@ python3 tools/quantize/shelf_quantize.py convert \
    - [サーバーの起動時の既定値](server.md#起動)はモデルによって異なる。`--kv-cache-dtype auto` は対応する Qwen（`head_dim=256`）で `rotg4:k4v4`、Hy4-flash で `octave`、その他で `bf16` を選ぶ。内蔵 MTP 重みがあり、構成が対応していれば MTP を自動で有効にする。
    - `Qwen4-35B-A3B` を `gfx1201` の GPU 1 枚で実行する場合、GPU-MCU の個別設定がなければ `SHELF_MCU=auto` は画面出力がないと確認できたときだけ GPU-MCU を有効にする。画面出力がある場合や判定できない場合、または `gfx1200` の場合は無効になる。[サーバーの設定例](server.md#起動)と[環境変数の詳細](env_vars.md)を参照。
    - `--max-seq-len auto` はモデルの上限と 131,072 の小さい方（PLaMo 3 は最大 2,048）を目標に、KV 容量に合わせて短縮する。Qwen4 で BF16 KV、MTP 無効、32Ki 固定にするには `--kv-cache-dtype bf16 --no-mtp --max-seq-len 32768` を指定する。
-   - 複数 GPU で並列フラグを省略して `--device 0,1` や `--device 0,1,2,3` を指定すると、モデルと枚数に応じた並列構成（`Qwen3.8-Flash-Next` EXL3 の 2 GPU では `TP=2`、`Hy4-flash` 4 GPU では `TP=4`）を自動選択する。`--tensor-parallel` / `--pipeline-parallel` / `--data-parallel` の明示指定が優先される。詳細は [multi-gpu.md](multi-gpu.md) を参照。
+   - 複数 GPU で並列フラグを省略して `--device 0,1` や `--device 0,1,2,3` を指定すると、モデルと枚数に応じた並列構成（`Qwen3.8-Flash-Next` EXL3 の 2 GPU では `TP=2`、`Hy4-flash` 4 GPU では `TP=4`）を自動選択する。`--tensor-parallel` / `--data-parallel` の明示指定が優先される。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 5. **品質確認とベンチマーク** — [quantize.md](quantize.md#品質確認) / [bench.md](bench.md)
    - 変換したモデルや KV 量子化設定の精度は `shelf_quantize.py quality`・`tools/quality/kld-vs-bf16.sh`・`shelf-bench quality` で BF16 基準との KLD / top-1 一致率を確認する。速度は `shelf-bench suite` / `pp` / `tg` / `kv-tier` / `multi-turn` で測る。
 6. **環境変数とトラブルシュート** — [env_vars.md](env_vars.md) / [build.md](build.md#rocm-バージョンごとの注意とトラブルシュート)
@@ -120,7 +120,7 @@ python3 tools/quantize/shelf_quantize.py convert \
 | --- | --- | --- |
 | **16 GiB VRAM**（表示共有時は実効約 15 GiB） | RX 9070 XT など | Qwen3.8-27B **EXL3-INT8 3.05bpw** + `--kv-cache-dtype rotg4:k5v4` + `--arena-gib 14` + `--prefill-chunk 512` で 128Ki コンテキストを目指す（`shelf-server` では `--no-mtp` を指定。この構成は未検証） |
 | **32 GiB VRAM** | Radeon AI PRO R9700 | `Qwen4-35B-A3B` **EXL3-INT8 4bpw**（内蔵 MTP 重みがあれば、最小構成で `rotg4:k4v4`、MTP、最大 128Ki を自動選択。画面出力がなければ GPU-MCU も自動で有効になる。1Mi も明示指定可）、または `Qwen3.8-27B` **EXL3-INT8 4bpw** + DFlash2 + `rotg4:k5v4` / `rotg4:k4v4` |
-| **マルチ GPU（2 枚または 4 枚）** | R9700 × 2 / 4 | `--device 0,1` / `--device 0,1,2,3` で並列構成を自動選択（`Qwen4-35B-A3B` 2× `TP=2`、`Qwen3.8-Flash-Next` 2× `3.05bpw` `TP=2`・4× `TP=4` 永続 MK、`Hy4-flash` 4× `TP=4` は `--placement` 必須）。DP 構成は `--data-parallel` を明示。詳細は [multi-gpu.md](multi-gpu.md) / [hy4_flash.md](hy4_flash.md) |
+| **マルチ GPU（2 の累乗の枚数）** | R9700 × 2 / 4（代表例） | `--device 0,1` / `--device 0,1,2,3` で並列構成を自動選択（`Qwen4-35B-A3B` 2× `TP=2`、`Qwen3.8-Flash-Next` 2× `3.05bpw` `TP=2`・4× `TP=4` 永続 MK、`Hy4-flash` 4× `TP=4` は `--placement` 必須）。DP 構成は `--data-parallel` を明示。詳細は [multi-gpu.md](multi-gpu.md) / [hy4_flash.md](hy4_flash.md) |
 
 ### 画面出力と兼用する場合
 
@@ -154,5 +154,5 @@ R9700 / RX 9070 XT / RX 9060 XT をデスクトップ表示にも使う場合は
 - [hy4_flash.md](hy4_flash.md) — Hy4-flash の配置・TP=4・Engram・DFly2 投機・CPU 併用 MoE（`--moe-cpu`）
 - [server.md](server.md) — `shelf-server`（最小起動既定値・OpenAI Chat Completions / Responses API `/v1/responses`・マルチレプリカ Data Parallel `--data-parallel` / `ReplicaRouter`・L2 Host KV オフロード `--kv-vram-tokens`・3 階層 `kv-tier` `--kv-tier-dir`・`--ja-langmix-guard`・`post_thinking`・エージェント接続・構造化出力）
 - [bench.md](bench.md) — `shelf-bench`（`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench）
-- [multi-gpu.md](multi-gpu.md) — PP / TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
+- [multi-gpu.md](multi-gpu.md) — TP / DP（`--data-parallel` / `ReplicaRouter`）によるマルチ GPU 実行とモデル別対応（Qwen3.8-Flash-Next 2-GPU `3.05bpw` `TP=2`・4-GPU `TP=4` 永続 Megakernel 含む）
 - [env_vars.md](env_vars.md) — `SHELF_*` 環境変数リファレンス（正本）

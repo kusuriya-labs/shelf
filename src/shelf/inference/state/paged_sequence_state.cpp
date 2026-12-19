@@ -573,7 +573,7 @@ Status import_sequence_block_table(
         }
         for (const auto& p : migrated_pairs) (void)dst.kv_pool_->release(p.second);
         return Status::invalid_state(
-            "pipeline mirror block table diverged from stage0", __FILE__, __LINE__);
+            "mirror block table diverged from source", __FILE__, __LINE__);
     }
     if (!migrated_pairs.empty()) {
         Status ev_st = dst.kv_pool_->evict_pages_to_host(migrated_pairs, stream);

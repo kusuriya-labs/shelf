@@ -16,7 +16,6 @@
 #include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/parallel/parallel_topology.h>
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/runtime/tp/pipeline_parallel.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <memory>
@@ -41,8 +40,6 @@ struct ComputeSession::Impl {
     std::unique_ptr<models::TpGroup> tp_group_;
     std::vector<std::size_t> parallel_case_marks_;
     runtime::TpCoordinator* tp_coordinator_ = nullptr;
-    std::unique_ptr<runtime::PipelineParallelCoordinator> pp_coordinator_;
-    std::unique_ptr<models::LoadedModel> pp_model_;
     runtime::LocalRuntime* borrowed_local_ = nullptr;
 
     hipStream_t stream_ = nullptr;
@@ -57,11 +54,6 @@ struct ComputeSession::Impl {
     std::unique_ptr<models::VisionEncoderSession> vision_encoder_;
 
     runtime::LocalRuntime& local_runtime() {
-        if (pp_coordinator_ != nullptr) {
-            runtime::PipelineStageRuntime& stage = pp_coordinator_->stage(0);
-            if (stage.local() != nullptr) return *stage.local();
-            return stage.tp()->rank(0).local();
-        }
         return borrowed_local_ != nullptr ? *borrowed_local_ : local_;
     }
 
@@ -69,7 +61,6 @@ struct ComputeSession::Impl {
 
     const models::LoadedModel& model() const {
         if (borrowed_model_ != nullptr) return *borrowed_model_;
-        if (pp_model_ != nullptr) return *pp_model_;
         return tp_group_ != nullptr ? tp_group_->model() : *model_;
     }
 

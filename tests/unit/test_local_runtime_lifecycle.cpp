@@ -134,16 +134,11 @@ int main() {
         auto single = compile_and_prepare(64ull * 1024ull * 1024ull);
         auto tp = compile_and_prepare(64ull * 1024ull * 1024ull,
                                       rt::MemoryTopology::TensorParallel);
-        auto pp = compile_and_prepare(6ull * 1024ull * 1024ull * 1024ull,
-                                      rt::MemoryTopology::PipelineParallel);
-        check(single.ok() && tp.ok() && pp.ok(), "all topologies prepare");
-        if (single.ok() && tp.ok() && pp.ok()) {
+        check(single.ok() && tp.ok(), "single and tp prepare");
+        if (single.ok() && tp.ok()) {
             check(single.value().budget.usable_tokens ==
                       tp.value().budget.usable_tokens,
                   "single and tp agree without an explicit reserve");
-            check(pp.value().budget.reserve.safety ==
-                      2ull * 1024ull * 1024ull * 1024ull,
-                  "pp keeps its safety margin in the prepare budget");
         }
     }
 

@@ -313,7 +313,6 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/parallel/parallel_topology.cpp
     src/shelf/runtime/tp/sequence_mirrors.cpp
     src/shelf/runtime/tp/tensor_parallel.cpp
-    src/shelf/runtime/tp/pipeline_parallel.cpp
     src/shelf/runtime/tp/tp_execution.cpp
     src/shelf/runtime/tp/tp_barrier_group.cpp
     src/shelf/runtime/tp/tp_transports.cpp
@@ -605,7 +604,6 @@ set(
     src/shelf/models/qwen4/exp/load.cpp
     src/shelf/models/qwen4/exp/executor_definition.cpp
     src/shelf/models/qwen4/exp/tp_rank_model.cpp
-    src/shelf/models/qwen4/exp/pipeline_stage_model.cpp
     src/shelf/models/qwen4/moe/model.cpp
     src/shelf/models/qwen4/moe/executor_definition.cpp
     src/shelf/models/qwen4/moe/load.cpp
@@ -706,7 +704,6 @@ add_library(shelf_models STATIC
     src/shelf/models/model_info.cpp
     src/shelf/models/model_policy.cpp
     src/shelf/models/private_target_weights.cpp
-    src/shelf/models/pipeline_stage_model.cpp
     src/shelf/models/tp_rank_model.cpp
     src/shelf/models/clef_head.cpp
     src/shelf/models/vision_encoder.cpp)
@@ -741,7 +738,6 @@ shelf_set_hip_archs(shelf_mtp)
 add_library(shelf_qwen35_runtime STATIC
     src/shelf/models/qwen35/model/executor_definition.cpp
     src/shelf/models/qwen35/weights/tp_rank_model.cpp
-    src/shelf/models/qwen35/weights/pipeline_stage_model.cpp
 )
 target_compile_features(shelf_qwen35_runtime PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen35_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

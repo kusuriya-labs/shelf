@@ -8,7 +8,7 @@ Shelf is a lightweight LLM inference engine built from scratch for AMD RDNA4 GPU
 - **Long contexts and KV caching** — Shelf supports `Ngram4`, `Ngram5`, `Ngram6`, and `Ngram8` compression for PLE tables. On a single GPU or with TP, `--kv-vram-tokens` offloads older RotG4 KV pages (`rotg4:k4v4` / `rotg4:k5v4`) to host RAM. A 2Mi-token context requires sufficient memory and a model context limit or YaRN setting that supports that length.
 - **Prefix reuse** — In addition to the radix prefix cache, the optional `kv-tier` backend supports 3 storage tiers (VRAM, host RAM, and NVMe) on a single GPU with one replica (`--prefix-cache 1`, `--kv-tier-dir`).
 - **Speculative decoding** — Supported Qwen models can combine online N-gram speculation with MTP or DFlash2. It is enabled by default for single-GPU MTP. Use `--ngram` with DFlash2. Hy4-flash uses DFly2.
-- **Multi-GPU inference and serving** — Shelf supports TP / PP and data parallelism across replicas (`--data-parallel`). The `shelf-server` API supports Chat Completions, stateless Responses (`POST /v1/responses`), tool calling, and structured outputs. Quantization tools are in `tools/quantize/`.
+- **Multi-GPU inference and serving** — Shelf supports TP and data parallelism across replicas (`--data-parallel`). The `shelf-server` API supports Chat Completions, stateless Responses (`POST /v1/responses`), tool calling, and structured outputs. Quantization tools are in `tools/quantize/`.
 - **Image input (Qwen4 / Mistral 5)** — Start `shelf-server` with `--vision` and a vision-capable model to send images alongside text in Chat Completions and [Anthropic Messages](docs/user/server.md#anthropic-messages-api). See [setup and supported image formats](docs/user/server.md#画像入力qwen4-vision--オプトイン).
 
 ## Benchmarks & Launch Examples (R9700 / ROCm 10.2)
@@ -75,7 +75,7 @@ Code generation used `pp2048 → tg1024` with a 512-token thinking budget for Qw
 
 ### Automatic parallelism by model and GPU count
 
-List the GPUs with `--device` to select TP based on the model and weight format. Setting any of `--tensor-parallel`, `--pipeline-parallel`, or the server's `--data-parallel` disables automatic selection. See the [model-specific requirements](docs/user/multi-gpu.md).
+List the GPUs with `--device` to select TP based on the model and weight format. Setting `--tensor-parallel` or the server's `--data-parallel` disables automatic selection. See the [model-specific requirements](docs/user/multi-gpu.md).
 
 | GPUs | Model | Automatic selection | Explicit option |
 | --- | --- | --- | --- |
@@ -179,7 +179,7 @@ The canonical references for supported features, design specifications, and perf
 - [compute.md](docs/user/compute.md) — `shelf-compute` (single-shot inference, `--serve-stdio`, MTP / DFlash2 / Online N-gram speculation, Prefix Cache, L2 Host KV offload `--kv-vram-tokens`, and 3-tier `kv-tier` `--kv-tier-dir`)
 - [server.md](docs/user/server.md) — `shelf-server` Chat Completions and OpenAI Responses API (`/v1/responses`), minimal-launch defaults, multi-replica Data Parallel (`--data-parallel` / `ReplicaRouter`), L2 Host KV offload (`--kv-vram-tokens`), and 3-tier KV Prefix Cache (`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib`)
 - [hy4_flash.md](docs/user/hy4_flash.md) — Hy4-flash placement, TP=4, Engram, DFly2 speculation, and CPU-hybrid MoE (`--moe-cpu`)
-- [multi-gpu.md](docs/user/multi-gpu.md) — Multi-GPU execution via PP / TP / DP (`--data-parallel` / `ReplicaRouter`) and per-model support (including Qwen3.8-Flash-Next 2-GPU `3.05bpw` `TP=2` and 4-GPU `TP=4` persistent megakernel)
+- [multi-gpu.md](docs/user/multi-gpu.md) — Multi-GPU execution via TP / DP (`--data-parallel` / `ReplicaRouter`) and per-model support (including Qwen3.8-Flash-Next 2-GPU `3.05bpw` `TP=2` and 4-GPU `TP=4` persistent megakernel)
 - [bench.md](docs/user/bench.md) — `shelf-bench` (`pp` / `tg` / `batch` / `suite` / `kv-tier` / `multi-turn` / `quality` / microbench)
 - [env_vars.md](docs/user/env_vars.md) — `SHELF_*` environment variable reference (canonical)
 
@@ -203,9 +203,9 @@ Pre-quantized checkpoints (EXL3-INT8, PLE/Engram Ngram, and DFlash2 / DFly2 draf
 | Model Family | Notable Models | Key Features |
 |---|---|---|
 | **Qwen4** | `Qwen4-35B-A3B` | EXL3-INT8, PLE-`Ngram4` / `Ngram6` / `Ngram8`, MTP / DFlash2 / Online N-gram, L2 Host KV (`--kv-vram-tokens`), `kv-tier`, 1 GPU / 2 GPUs (TP) / 4 GPUs (TP or DP) |
-| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8 (4bpw / 3.05bpw) / MXFP4, PLE-`Ngram4`, MTP, 2× GPU (`3.05bpw` `TP=2`), 4× GPU (`TP=4` Persistent Megakernel / PP), single-GPU MoE with CPU offload (`--moe-cpu`) |
+| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next` | EXL3-INT8 (4bpw / 3.05bpw) / MXFP4, PLE-`Ngram4`, MTP, 2× GPU (`3.05bpw` `TP=2`), 4× GPU (`TP=4` Persistent Megakernel), single-GPU MoE with CPU offload (`--moe-cpu`) |
 | **Hy4-Flash** | `Hy4-flash` | EXL3-INT8, FP8 Engram, DFly2 (`--dfly-dir`, optional adaptive draft count with `--dfly-adaptive`), 4× GPU (`TP=4`), single-GPU MoE with CPU offload (`--moe-cpu`) |
-| **Qwen3.8 / 3.5** | `Qwen3.8-27B`, etc. | EXL3-INT8 / MXFP4, DFlash2 / MTP / Online N-gram, L2 Host KV, `kv-tier`, PP / TP |
+| **Qwen3.8 / 3.5** | `Qwen3.8-27B`, etc. | EXL3-INT8 / MXFP4, DFlash2 / MTP / Online N-gram, L2 Host KV, `kv-tier`, TP |
 | **Inkling-2** | `Inkling-2-Mini` | EXL3-INT8 |
 | **Translation** | `Hy-MT3` (`7B` / `1.8B`), `PLaMo-3-Translate` (`0.8B` / `2B` / `8B`) | BF16 and EXL3-INT8 (verified on `2B` for PLaMo) |
 

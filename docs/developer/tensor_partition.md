@@ -318,7 +318,7 @@ plan から来る。現在も未対応なものは以下。
 - `QuantizedModelReader` 側の rank-3 payload（fused expert 平面）は partition descriptor を
   作らない。各行列の分割範囲は plan が決める
 - MTP block は partition しない（plan に entry を作らない）
-- `TpCoordinator` の TP 幅は CLI の 1 / 2 / 4 に従う。実際に起動できるかは
+- `TpCoordinator` の TP 幅は CLI の 2 の累乗（1 / 2 / 4 / 8 / ...）に従う。実際に起動できるかは
   model の head 数など、rank local geometry の分割条件で決まる
 - embedding と norm、router（`mlp.gate.weight`）、`mlp.shared_expert_gate.weight` は
   replicated（partition plan に entry を作らない）
