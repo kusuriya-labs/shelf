@@ -105,7 +105,8 @@ __device__ __forceinline__ bool mcu_meta_can_rewind_now(
     const McuMetaGuardArgs* a,
     const McuMetaGuardPolicy& pol,
     const McuMetaGuardState* st,
-    uint32_t cur_pos) {
+    uint32_t cur_pos,
+    uint32_t cur_burst_step_idx) {
     if (pol.rewind_enabled == 0u || pol.max_rewinds == 0u || st->rewind_count >= pol.max_rewinds) {
         return false;
     }
@@ -120,6 +121,8 @@ __device__ __forceinline__ bool mcu_meta_can_rewind_now(
     const McuMetaSnapshotMeta& sn = a->snap_meta[slot];
     if (sn.valid == 0u) return false;
     if (cur_pos < sn.pos) return false;
+    if (cur_burst_step_idx < sn.output_step_idx) return false;
+    if ((cur_pos - sn.pos) != (cur_burst_step_idx - sn.output_step_idx)) return false;
     if (cur_pos >= a->swa_capacity && (cur_pos - sn.pos) > a->swa_rewind_margin) return false;
     const uint32_t max_ban =
         (pol.branch_max_ban > 0u && pol.branch_max_ban <= kMcuMetaMaxBranchBan)
@@ -937,7 +940,8 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
             s_u32[8] = 0u;
             if (bad_now && recov_now) {
                 const uint32_t cur_pos = (a->control_dev != nullptr) ? a->control_dev[1] : 0u;
-                if (mcu_meta_can_rewind_now(a, pol, st, cur_pos)) {
+                const uint32_t cur_bstep = (a->steps_done_mut != nullptr) ? *a->steps_done_mut : 0u;
+                if (mcu_meta_can_rewind_now(a, pol, st, cur_pos, cur_bstep)) {
                     s_u32[8] = 1u;
                     s_u32[9] = st->active_snap_slot;
                 } else if (pol.stop_on_decision != 0u) {
@@ -1356,7 +1360,9 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
                 const uint32_t cur_pos = (a->last_pos_ptr != nullptr)
                     ? *a->last_pos_ptr
                     : ((a->control_dev != nullptr) ? a->control_dev[1] : 0u);
-                if (s_u32[8] == 0u && a->obs_mode == 1u && mcu_meta_can_rewind_now(a, pol, st, cur_pos)) {
+                const uint32_t cur_bstep = (burst_step > 0u) ? (burst_step - 1u) : 0u;
+                if (s_u32[8] == 0u && a->obs_mode == 1u &&
+                    mcu_meta_can_rewind_now(a, pol, st, cur_pos, cur_bstep)) {
                     trigger_rewind = 1u;
                     rewind_slot = st->active_snap_slot;
                 } else {
@@ -1373,7 +1379,9 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
                 const uint32_t cur_pos = (a->last_pos_ptr != nullptr)
                     ? *a->last_pos_ptr
                     : ((a->control_dev != nullptr) ? a->control_dev[1] : 0u);
-                if (s_u32[8] == 0u && a->obs_mode == 1u && mcu_meta_can_rewind_now(a, pol, st, cur_pos)) {
+                const uint32_t cur_bstep = (burst_step > 0u) ? (burst_step - 1u) : 0u;
+                if (s_u32[8] == 0u && a->obs_mode == 1u &&
+                    mcu_meta_can_rewind_now(a, pol, st, cur_pos, cur_bstep)) {
                     trigger_rewind = 1u;
                     rewind_slot = st->active_snap_slot;
                 } else if (a->sidecar_policy->enable_abstain != 0u &&

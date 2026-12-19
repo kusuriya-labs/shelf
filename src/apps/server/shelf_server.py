@@ -48,6 +48,7 @@ def _bootstrap_paths() -> None:
 _bootstrap_paths()
 
 from shelf_chat import codec  # noqa: E402
+from shelf_chat import inkling2  # noqa: E402
 from shelf_chat import tekken  # noqa: E402
 
 from serverlib import anthropic_protocol, muse_glimmer, openai_protocol, responses_protocol  # noqa: E402
@@ -210,6 +211,9 @@ def resolve_default_max_seq_len_target(
         if native is None and isinstance(m5_params, dict):
             native = _model_native_max_seq_len(m5_params)
         return min(native or 4096, 4096), True
+    if config.get("model_type") == "inkling2_loop":
+        native = _model_native_max_seq_len(config)
+        return min(native or 32768, 32768), True
     if is_plamo:
         return min(_model_native_max_seq_len(config) or 2048, 2048), True
     native = _model_native_max_seq_len(config, rope_factor=rope_factor)
@@ -387,6 +391,24 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--mtp-kv-cache-dtype", opts.mtp_kv_cache_dtype]
         if opts.arena_gib not in (None, "auto"):
             argv += ["--arena-gib", str(opts.arena_gib)]
+        return argv
+    if config.get("model_type") == "inkling2_loop":
+        resolved_kv_dtype = "rotg4" if opts.kv_cache_dtype == "auto" else opts.kv_cache_dtype
+        max_seq_arg = str(resolve_default_max_seq_len_target(config, opts.max_seq_len)[0])
+        argv = [
+            opts.compute, "inkling2", "serve",
+            "--model-dir", opts.model_dir,
+            "--device", str(opts.device),
+            "--max-seq-len", max_seq_arg,
+            "--kv-cache-dtype", resolved_kv_dtype,
+            "--serve-stdio",
+        ]
+        if opts.arena_gib not in (None, "auto"):
+            argv += ["--arena-gib", str(opts.arena_gib)]
+        if getattr(opts, "sidecar_v5", None):
+            argv += ["--sidecar-v5", opts.sidecar_v5]
+        if getattr(opts, "sidecar_config", None):
+            argv += ["--sidecar-config", opts.sidecar_config]
         return argv
     max_seq_arg = "auto" if opts.max_seq_len in (None, "auto") else str(opts.max_seq_len)
     argv = [
@@ -1353,6 +1375,10 @@ def build_server_parser(basic_only: bool = False):
                         help="`post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off）")
     parser.add_argument("--logit-bias-file", default=None,
                         help="トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止）")
+    parser.add_argument("--sidecar-v5", default=None,
+                        help="Inkling-2 GPU-MCU サイドカー v5 重みファイル（.bin、既定 OFF）")
+    parser.add_argument("--sidecar-config", default=None,
+                        help="Inkling-2 GPU-MCU サイドカー v5 設定 JSON（--sidecar-v5 と併用）")
     return parser
 
 
@@ -1545,6 +1571,20 @@ def _validate_model_dirs(opts) -> None:
             raise SystemExit(f"logit bias file is not readable: {bias_path}")
         opts.logit_bias_file = str(bias_path)
 
+    if opts.sidecar_v5 is not None:
+        sc_path = Path(opts.sidecar_v5).resolve()
+        if not sc_path.is_file():
+            raise SystemExit(f"sidecar v5 weights not found: {sc_path}")
+        opts.sidecar_v5 = str(sc_path)
+
+    if opts.sidecar_config is not None:
+        if opts.sidecar_v5 is None:
+            raise SystemExit("--sidecar-config requires --sidecar-v5")
+        cfg_path = Path(opts.sidecar_config).resolve()
+        if not cfg_path.is_file():
+            raise SystemExit(f"sidecar config not found: {cfg_path}")
+        opts.sidecar_config = str(cfg_path)
+
     if resolve_vision_enabled(opts):
         try:
             require_vision_dependencies(cpu=getattr(opts, "vision_device", "auto") == "cpu")
@@ -1654,6 +1694,19 @@ async def _serve(opts) -> int:
     is_muse_glimmer = muse_glimmer.is_muse_glimmer_config(config)
     if not is_mistral5 and opts.mtp_kv_cache_dtype != "auto":
         raise SystemExit("--mtp-kv-cache-dtype は Mistral 5 専用です")
+    is_inkling2 = model_type == "inkling2_loop"
+    if (opts.sidecar_v5 or opts.sidecar_config) and not is_inkling2:
+        raise SystemExit("--sidecar-v5 / --sidecar-config は Inkling-2 モデル専用です")
+    if is_inkling2:
+        if (opts.tensor_parallel != 1 or opts.ngram or opts.mtp is True or opts.mtp_dir or
+                opts.dflash2_model_dir or opts.kv_tier_dir or opts.logit_bias_file or
+                opts.ja_langmix_guard or opts.kv_cache_dtype not in ("auto", "rotg4", "bf16") or
+                opts.reasoning_budget_tokens or opts.default_presence_penalty):
+            raise SystemExit("Inkling-2 は単一 GPU と auto / rotg4 / bf16 KV によるテキスト・ツール生成に対応します")
+        opts.max_concurrent_requests = 1
+        opts.prefix_cache = 0
+        opts.prefix_cache_strategy = "off"
+        opts.mtp = False
     if is_mistral5:
         kv_ok = (opts.kv_cache_dtype in ("auto", "fp8", "bf16") or
                  opts.kv_cache_dtype.startswith("rotg4"))
@@ -1890,8 +1943,12 @@ async def _serve(opts) -> int:
         default_temperature=(tekken.MISTRAL5_DEFAULT_TEMPERATURE if is_mistral5 else 0.0),
         default_reasoning_effort=(
             str(reasoning_capability.get("default_effort", tekken.MISTRAL5_DEFAULT_REASONING_EFFORT))
-            if is_mistral5 else muse_glimmer.DEFAULT_REASONING_EFFORT if is_muse_glimmer
-            else codec.DEFAULT_REASONING_EFFORT),
+            if is_mistral5
+            else muse_glimmer.DEFAULT_REASONING_EFFORT if is_muse_glimmer
+            else (
+                str(reasoning_capability.get("default_effort", inkling2.INKLING2_DEFAULT_REASONING_EFFORT))
+                if is_inkling2 else codec.DEFAULT_REASONING_EFFORT
+            )),
         default_reasoning_budget_tokens=opts.reasoning_budget_tokens,
         default_answer_reserve_tokens=opts.answer_reserve_tokens,
         default_reasoning_close_mode=opts.reasoning_close_mode,
@@ -2036,6 +2093,7 @@ async def _serve(opts) -> int:
         "prefix_cache_save_interval": opts.prefix_cache_save_interval,
         "vision": bool(getattr(service, "vision_supported", vision_encoder is not None)),
         "vision_backend": vision_backend,
+        "sidecar_v5": bool(getattr(opts, "sidecar_v5", None)),
         "speculative": speculative,
         "speculative_mode": (
             "explicit"
@@ -2181,6 +2239,12 @@ async def _serve(opts) -> int:
                      "Chat Completions, Responses, SSE, translation, sampling, "
                      "concurrency, cancel"))
         _log(_banner("Unsupported:", "structured output, strict tools"))
+    elif is_inkling2:
+        sc_desc = f"enabled ({Path(opts.sidecar_v5).name})" if opts.sidecar_v5 else "off"
+        _log(_banner("Sidecar v5:", sc_desc))
+        _log(_banner("Supported:",
+                     "Chat Completions, Responses, SSE, tools, reasoning, sampling, cancel"))
+        _log(_banner("Unsupported:", "structured output, strict tools, presence_penalty"))
     else:
         _log(_banner("Supported:",
                      "Chat Completions, Responses, SSE, tools, reasoning, sampling, "

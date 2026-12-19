@@ -1,0 +1,57 @@
+{
+  "arch": "ResidualCausalConv1D_v5",
+  "weights_path": "model_extends/sidecar/v5/sidecar_v5_weights.bin",
+  "weights_bytes": 696000,
+  "recommended_policy": {
+    "preset": "harness_guard",
+    "meta_policy": {
+      "rewind_enabled": 0,
+      "max_rewinds": 0,
+      "anchor_step": 16,
+      "branch_max_ban": 4,
+      "branch_temp_boost": 0.0,
+      "branch_boost_steps": 0
+    },
+    "sidecar_policy": {
+      "enabled": 3,
+      "eval_interval": 16,
+      "stop_min_t_ratio": 0.25,
+      "rewind_min_t": 32,
+      "abstain_min_t": 32,
+      "enable_alpha": 0,
+      "enable_stop": 1,
+      "enable_rewind": 0,
+      "enable_abstain": 1,
+      "alpha_max": 0.0,
+      "alpha_ema": 0.2,
+      "th_stop": 0.9,
+      "th_rewind": 0.99,
+      "th_abstain": 0.94,
+      "hard_t_cap_ratio": 0.55,
+      "prm_min_t": 128,
+      "prm_max_t": 256,
+      "enable_prm_branch": 0,
+      "th_prm_branch": 0.99
+    }
+  },
+  "opencode_harness_eval_summary": {
+    "tasks": 14,
+    "baseline": {
+      "pass": 6,
+      "time_s": 1118.5,
+      "turns": 109,
+      "generated_tokens": 64767,
+      "length_cuts": 3,
+      "abstain_hits": 0
+    },
+    "harness_guard": {
+      "pass": 10,
+      "time_s": 909.3,
+      "turns": 95,
+      "generated_tokens": 50762,
+      "length_cuts": 1,
+      "stop_to_answer_hits": 5,
+      "abstain_hits": 3
+    }
+  }
+}
