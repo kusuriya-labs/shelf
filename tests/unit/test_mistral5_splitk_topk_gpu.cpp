@@ -2587,8 +2587,9 @@ int test_dsa_scores_wmma_parity(TestCtx& ctx, hipStream_t stream, bool run_bench
     };
 
     for (const bool fp8 : {false, true}) {
-        for (const std::uint32_t rows : {1u, 3u, 4u, 5u, 15u, 16u, 32u, 33u, 64u}) {
+        for (const std::uint32_t rows : {1u, 3u, 4u, 5u, 15u, 16u, 17u, 24u, 31u, 32u, 33u, 64u}) {
             const std::uint32_t base_pos = kL - rows;
+            if (fp8) HIP_OK(hipMemsetAsync(d_q_wscale, 0xff, h_w.size() * sizeof(float), stream));
             HIP_OK(launch_dsa_scores(
                 d_q, d_w,
                 fp8 ? d_k_fp8 : nullptr, fp8 ? d_k_scales : nullptr, fp8 ? nullptr : d_k_bf16,
@@ -2598,6 +2599,15 @@ int test_dsa_scores_wmma_parity(TestCtx& ctx, hipStream_t stream, bool run_bench
             HIP_OK(hipStreamSynchronize(stream));
             std::vector<float> got(static_cast<std::size_t>(rows) * kL);
             HIP_OK(hipMemcpy(got.data(), d_scores, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+            if (fp8) {
+                std::vector<float> scales(h_w.size());
+                HIP_OK(hipMemcpy(scales.data(), d_q_wscale, scales.size() * sizeof(float), hipMemcpyDeviceToHost));
+                bool ok = true;
+                for (std::size_t i = 0; i < scales.size(); ++i) {
+                    ok &= rows >= 16u && i < rows * kHeads ? std::isfinite(scales[i]) : std::isnan(scales[i]);
+                }
+                ctx.check(ok, "FP8 索引のクエリ量子化と作業領域の境界 rows=" + std::to_string(rows));
+            }
             std::vector<float> ref_valid, ref_fp8k_valid, got_valid;
             bool mask_ok = true;
             for (std::uint32_t r = 0u; r < rows; ++r) {
@@ -2605,7 +2615,7 @@ int test_dsa_scores_wmma_parity(TestCtx& ctx, hipStream_t stream, bool run_bench
                 for (std::uint32_t j = 0u; j < kL; ++j) {
                     const float g = got[static_cast<std::size_t>(r) * kL + j];
                     if (j > qp) {
-                        if (g > -1e30f) mask_ok = false;
+                        if (!(g < -1e30f)) mask_ok = false;
                     } else {
                         ref_valid.push_back(cpu_score(r, j));
                         if (fp8 && rows < 16u) ref_fp8k_valid.push_back(cpu_score_fp8k(r, j));
@@ -2731,6 +2741,38 @@ int test_dsa_scores_wmma_parity(TestCtx& ctx, hipStream_t stream, bool run_bench
                   std::all_of(got.begin() + 70, got.begin() + 105, [](float x) { return x == 0.0f; }),
                   "未割り当て・範囲外ページと行幅超過の防止");
         HIP_OK(hipMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(std::int32_t), hipMemcpyHostToDevice));
+    }
+
+    {
+        constexpr std::uint32_t n = 256u;
+        std::vector<std::uint8_t> codes((n + 1u) * kHeadDim);
+        std::vector<float> scales(n + 1u, 1.0f), scores(2u * (n + 1u));
+        std::vector<bf16_t> q(2u * kHeads * kHeadDim, f32_to_bf16(0.0f));
+        std::vector<bf16_t> w(2u * kHeads, f32_to_bf16(1.0f));
+        for (std::uint32_t i = 0; i < n; ++i) {
+            codes[i * kHeadDim + i % kHeadDim] = static_cast<std::uint8_t>(i);
+        }
+        for (std::uint32_t d = 0; d < kHeadDim; ++d) {
+            q[d] = f32_to_bf16(1.0f);
+            q[kHeads * kHeadDim + d] = f32_to_bf16(-1.0f);
+        }
+        HIP_OK(hipMemcpy(d_q, q.data(), q.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_w, w.data(), w.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_k_fp8, codes.data(), codes.size(), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_k_scales, scales.data(), scales.size() * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(launch_dsa_scores(d_q, d_w, d_k_fp8, d_k_scales, nullptr, true, d_scores,
+            n - 1u, 2u, n + 1u, n + 1u, kHeads, kHeadDim, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipMemcpy(scores.data(), d_scores, scores.size() * sizeof(float), hipMemcpyDeviceToHost));
+        bool exact = true;
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const float x = decode_e4m3fn(static_cast<std::uint8_t>(i));
+            exact &= scores[i] == (x > 0.0f ? x * wscale : 0.0f);
+            exact &= scores[n + 1u + i] == (x < 0.0f ? -x * wscale : 0.0f);
+        }
+        ctx.check(exact, "FP8 E4M3FN 全符号の BF16 展開と正負のスコア");
+        HIP_OK(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
     }
 
     if (run_bench) {
