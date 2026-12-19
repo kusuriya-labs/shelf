@@ -155,6 +155,19 @@ __device__ __forceinline__ void mcu_meta_exec_rewind_256(
     for (uint32_t i = tid; i < kMcuMetaRepHist; i += 256u) {
         a->tok_hist[i] = src_hist[i];
     }
+    if (a->sidecar_u_sum != nullptr && a->snap_sidecar_u_sum != nullptr) {
+        const float* src_u = a->snap_sidecar_u_sum + static_cast<size_t>(slot) * hidden;
+        for (uint32_t i = tid; i < hidden; i += 256u) {
+            a->sidecar_u_sum[i] = src_u[i];
+        }
+    }
+    if (a->sidecar_v5_hist != nullptr && a->snap_sidecar_v5_hist != nullptr) {
+        constexpr uint32_t kV5HistElems = kMcuSidecarV5ConvK * kMcuSidecarV5HidDim;
+        const float* src_vh = a->snap_sidecar_v5_hist + static_cast<size_t>(slot) * kV5HistElems;
+        for (uint32_t i = tid; i < kV5HistElems; i += 256u) {
+            a->sidecar_v5_hist[i] = src_vh[i];
+        }
+    }
     __syncthreads();
     if (tid == 0u) {
         const McuMetaSnapshotMeta& sn = a->snap_meta[slot];
@@ -189,6 +202,13 @@ __device__ __forceinline__ void mcu_meta_exec_rewind_256(
             st->ring_write_pos = wpos + 1u;
         }
         if (a->sidecar_state != nullptr) {
+            if (a->snap_sidecar_state != nullptr) {
+                const uint32_t old_evals = a->sidecar_state->eval_count;
+                const uint32_t old_prm_b = a->sidecar_state->prm_branch_count;
+                *a->sidecar_state = a->snap_sidecar_state[slot];
+                a->sidecar_state->eval_count = old_evals;
+                a->sidecar_state->prm_branch_count = old_prm_b;
+            }
             a->sidecar_state->pending_action = 0u;
             a->sidecar_state->prev_rep8 = 0u;
             a->sidecar_state->last_eval_t = 0u;
@@ -203,6 +223,12 @@ __device__ __forceinline__ void mcu_meta_exec_rewind_256(
         *a->branch_ban_count = sn.ban_count;
         if (a->branch_temp_boost_ptr != nullptr) {
             *a->branch_temp_boost_ptr = pol.branch_temp_boost;
+        }
+        if (a->branch_boost_rem_ptr != nullptr) {
+            *a->branch_boost_rem_ptr =
+                (pol.branch_temp_boost > 0.0f)
+                    ? ((pol.branch_boost_steps > 0u) ? pol.branch_boost_steps : 1u)
+                    : 0u;
         }
         if (a->conv_snap_mode_ptr != nullptr) *a->conv_snap_mode_ptr = 1u;
         if (a->conv_snap_slot_ptr != nullptr) *a->conv_snap_slot_ptr = slot;
@@ -230,6 +256,35 @@ __device__ __forceinline__ void mcu_meta_exec_rewind_256(
 __device__ __forceinline__ float mcu_sidecar_sigmoid(float x) {
     const float c = fminf(fmaxf(x, -20.0f), 20.0f);
     return 1.0f / (1.0f + expf(-c));
+}
+
+__device__ __forceinline__ void mcu_sidecar_ln64_silu_256(
+    float* vec, const float* g, const float* b, float* s_red, uint32_t tid) {
+    float v = (tid < 64u) ? vec[tid] : 0.0f;
+    float s = v;
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+        s += __shfl_xor(s, off, 32);
+    }
+    if (tid == 0u) s_red[0] = s;
+    if (tid == 32u) s_red[1] = s;
+    __syncthreads();
+    const float mean = (s_red[0] + s_red[1]) * (1.0f / 64.0f);
+    const float d = (tid < 64u) ? (v - mean) : 0.0f;
+    float sq = d * d;
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+        sq += __shfl_xor(sq, off, 32);
+    }
+    if (tid == 0u) s_red[0] = sq;
+    if (tid == 32u) s_red[1] = sq;
+    __syncthreads();
+    const float inv_std = rsqrtf((s_red[0] + s_red[1]) * (1.0f / 64.0f) + 1e-5f);
+    if (tid < 64u) {
+        const float y = d * inv_std * g[tid] + b[tid];
+        vec[tid] = y * mcu_sidecar_sigmoid(y);
+    }
+    __syncthreads();
 }
 
 __device__ __forceinline__ void mcu_in_wgp_latent_loop(
@@ -484,6 +539,114 @@ __device__ __forceinline__ void mcu_in_wgp_latent_loop(
                     }
                     if (act != 0u) sc->pending_action = act;
                 }
+            } else if (sc_mode == 3u && a->sidecar_v5_weights != nullptr && a->sidecar_v5_hist != nullptr) {
+                const McuSidecarV5Weights* sw5 = a->sidecar_v5_weights;
+                if (tid == 0u) {
+                    s_u32[9] = sc->v5_hist_pos;
+                    s_u32[10] = (sc->v5_hist_len < kMcuSidecarV5ConvK) ? (sc->v5_hist_len + 1u) : kMcuSidecarV5ConvK;
+                }
+                if (tid < kMcuSidecarMetaDim) {
+                    const float v = (s_sc[tid] - sw5->in_mean[tid]) * sw5->in_inv_std[tid];
+                    s_sc[tid] = fminf(fmaxf(v, -6.0f), 6.0f);
+                }
+                __syncthreads();
+                const uint32_t row = tid >> 2u;
+                const uint32_t lane4 = tid & 3u;
+                {
+                    float acc = 0.0f;
+                    const float* wrow = sw5->w_du + static_cast<size_t>(row) * hidden;
+                    for (uint32_t i = lane4; i < hidden; i += 4u) {
+                        const float du = a->latent_stack_core[hidden + i] * inv_ns1 - a->sidecar_u_sum[i] * inv_uc;
+                        acc += du * wrow[i];
+                    }
+                    acc += __shfl_xor(acc, 1, 32);
+                    acc += __shfl_xor(acc, 2, 32);
+                    if (lane4 == 0u) s_sc[16u + row] = acc + sw5->b_du[row];
+                }
+                __syncthreads();
+                mcu_sidecar_ln64_silu_256(s_sc + 16u, sw5->ln_du_g, sw5->ln_du_b, s_red, tid);
+                {
+                    float acc = 0.0f;
+                    const float* wrow = sw5->w_in + static_cast<size_t>(row) * kMcuSidecarV5InDim;
+                    for (uint32_t j = lane4; j < kMcuSidecarV5InDim; j += 4u) {
+                        acc += s_sc[j] * wrow[j];
+                    }
+                    acc += __shfl_xor(acc, 1, 32);
+                    acc += __shfl_xor(acc, 2, 32);
+                    if (lane4 == 0u) s_sc[80u + row] = acc + sw5->b_in[row];
+                }
+                __syncthreads();
+                mcu_sidecar_ln64_silu_256(s_sc + 80u, sw5->ln_in_g, sw5->ln_in_b, s_red, tid);
+                const uint32_t hist_slot = s_u32[9];
+                const uint32_t new_len = s_u32[10];
+                if (tid < kMcuSidecarV5HidDim) {
+                    a->sidecar_v5_hist[hist_slot * kMcuSidecarV5HidDim + tid] = s_sc[80u + tid];
+                }
+                __syncthreads();
+                {
+                    float acc = 0.0f;
+                    for (uint32_t d = 0u; d < new_len; ++d) {
+                        const uint32_t sl = (hist_slot + kMcuSidecarV5ConvK - d) % kMcuSidecarV5ConvK;
+                        const float* hrow = a->sidecar_v5_hist + sl * kMcuSidecarV5HidDim;
+                        const float* wrow = sw5->w_conv + (d * kMcuSidecarV5HidDim + row) * kMcuSidecarV5HidDim;
+                        for (uint32_t j = lane4; j < kMcuSidecarV5HidDim; j += 4u) {
+                            acc += hrow[j] * wrow[j];
+                        }
+                    }
+                    acc += __shfl_xor(acc, 1, 32);
+                    acc += __shfl_xor(acc, 2, 32);
+                    if (lane4 == 0u) s_sc[16u + row] = acc + sw5->b_conv[row];
+                }
+                __syncthreads();
+                mcu_sidecar_ln64_silu_256(s_sc + 16u, sw5->ln_conv_g, sw5->ln_conv_b, s_red, tid);
+                if (tid < kMcuSidecarV5HidDim) {
+                    s_sc[80u + tid] += s_sc[16u + tid];
+                }
+                __syncthreads();
+                if (tid < kMcuSidecarV5OutDim) {
+                    float acc = sw5->b_out[tid];
+                    const float* wrow = sw5->w_out + tid * kMcuSidecarV5HidDim;
+                    for (uint32_t j = 0u; j < kMcuSidecarV5HidDim; ++j) {
+                        acc += s_sc[80u + j] * wrow[j];
+                    }
+                    s_sc[144u + tid] = mcu_sidecar_sigmoid(acc);
+                }
+                __syncthreads();
+                if (tid == 0u) {
+                    const float pa = s_sc[144];
+                    const float ps = s_sc[145];
+                    const float pr = s_sc[146];
+                    const float pb = s_sc[147];
+                    const float p_prm = s_sc[148];
+                    sc->last_p_alpha = pa;
+                    sc->last_p_stop = ps;
+                    sc->last_p_rewind = pr;
+                    sc->last_p_abstain = pb;
+                    sc->last_p_prm = p_prm;
+                    sc->v5_hist_pos = (hist_slot + 1u) % kMcuSidecarV5ConvK;
+                    sc->v5_hist_len = new_len;
+                    const float a_raw = sp->alpha_max * pa;
+                    const float ema = (sp->alpha_ema > 0.0f && sp->alpha_ema <= 1.0f) ? sp->alpha_ema : 0.25f;
+                    sc->alpha_cur = (sc->eval_count == 1u) ? a_raw : ((1.0f - ema) * sc->alpha_cur + ema * a_raw);
+                    const float bud = fmaxf(1.0f, static_cast<float>(sp->budget_tokens > 0u ? sp->budget_tokens : 2048u));
+                    const bool hard_stop =
+                        (sp->hard_t_cap_ratio > 0.0f && (static_cast<float>(t_step) / bud) >= sp->hard_t_cap_ratio);
+                    const bool prm_hit =
+                        (sp->enable_prm_branch != 0u &&
+                         t_step >= sp->prm_min_t &&
+                         (sp->prm_max_t == 0u || t_step <= sp->prm_max_t) &&
+                         p_prm >= sp->th_prm_branch);
+                    uint32_t act = 0u;
+                    if (sp->enable_abstain != 0u && t_step >= sp->abstain_min_t && pb >= sp->th_abstain) {
+                        act = kMcuMetaDecisionAbstainCap;
+                    } else if ((sp->enable_rewind != 0u && t_step >= sp->rewind_min_t && pr >= sp->th_rewind) || prm_hit) {
+                        act = kMcuMetaDecisionRewindBranch;
+                        if (prm_hit) sc->prm_branch_count += 1u;
+                    } else if (sp->enable_stop != 0u && ((t_step >= sp->stop_min_t && ps >= sp->th_stop) || hard_stop)) {
+                        act = kMcuMetaDecisionStopToAnswer;
+                    }
+                    if (act != 0u) sc->pending_action = act;
+                }
             }
             __syncthreads();
         }
@@ -528,7 +691,7 @@ __device__ __forceinline__ void mcu_in_wgp_latent_loop(
             ls->total_tokens += 1u;
             ls->cos_sum += cos_p;
             ls->delta_sum += rel_d;
-            if (sc_mode == 2u && sp->enable_alpha != 0u && in_think != 0u) {
+            if ((sc_mode == 2u || sc_mode == 3u) && sp->enable_alpha != 0u && in_think != 0u) {
                 use_alpha = sc->alpha_cur;
                 if (fabsf(use_alpha) > 1e-4f) want_cd = 1u;
             } else if (elig != 0u) {
@@ -654,7 +817,7 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
 
     __shared__ float s_red[24];
     __shared__ uint32_t s_u32[16];
-    __shared__ float s_sc[56];
+    __shared__ float s_sc[160];
 
     if (a->obs_mode == 3u) {
         mcu_in_wgp_latent_loop(a, s_red, s_u32, s_sc);
@@ -1028,6 +1191,22 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
         for (uint32_t i = tid; i < kMcuMetaRepHist; i += 256u) {
             dst_hist[i] = a->tok_hist[i];
         }
+        if (a->sidecar_u_sum != nullptr && a->snap_sidecar_u_sum != nullptr) {
+            float* dst_u = a->snap_sidecar_u_sum + static_cast<size_t>(save_slot) * hidden;
+            for (uint32_t i = tid; i < hidden; i += 256u) {
+                dst_u[i] = a->sidecar_u_sum[i];
+            }
+        }
+        if (a->sidecar_v5_hist != nullptr && a->snap_sidecar_v5_hist != nullptr) {
+            constexpr uint32_t kV5HistElems = kMcuSidecarV5ConvK * kMcuSidecarV5HidDim;
+            float* dst_vh = a->snap_sidecar_v5_hist + static_cast<size_t>(save_slot) * kV5HistElems;
+            for (uint32_t i = tid; i < kV5HistElems; i += 256u) {
+                dst_vh[i] = a->sidecar_v5_hist[i];
+            }
+        }
+        if (tid == 0u && a->sidecar_state != nullptr && a->snap_sidecar_state != nullptr) {
+            a->snap_sidecar_state[save_slot] = *a->sidecar_state;
+        }
         __syncthreads();
     }
 
@@ -1187,7 +1366,7 @@ __device__ __noinline__ void mcu_in_wgp_meta_guard(McuWgpMailbox* mb) {
         }
         if (trigger_rewind == 0u && st->decision == kMcuMetaDecisionContinue &&
             a->sidecar_policy != nullptr && a->sidecar_state != nullptr &&
-            a->sidecar_policy->enabled == 2u && a->sidecar_state->pending_action != 0u) {
+            a->sidecar_policy->enabled >= 2u && a->sidecar_state->pending_action != 0u) {
             const uint32_t pa = a->sidecar_state->pending_action;
             a->sidecar_state->pending_action = 0u;
             if (pa == kMcuMetaDecisionRewindBranch) {

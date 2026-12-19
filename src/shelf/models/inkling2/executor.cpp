@@ -1113,6 +1113,14 @@ Status Executor::configure_sidecar(const Inkling2McuSidecarPolicy& policy,
     return mcu_->configure_sidecar(policy, weights, stream_);
 }
 
+Status Executor::configure_sidecar_v5(const Inkling2McuSidecarPolicy& policy,
+                                      const Inkling2McuSidecarV5Weights* weights) {
+    if (!mcu_ || !mcu_->valid()) {
+        return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);
+    }
+    return mcu_->configure_sidecar_v5(policy, weights, stream_);
+}
+
 Status Executor::capture_rewind_snapshot(std::uint32_t slot) {
     if (!mcu_ || !mcu_->valid()) {
         return Status::invalid_state("inkling2: GPU-MCU decode inactive", __FILE__, __LINE__);

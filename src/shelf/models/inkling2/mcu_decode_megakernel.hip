@@ -2206,6 +2206,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
     __shared__ int32_t s_cid[kCandCap];
     __shared__ uint32_t s_ban[kInkling2McuMaxBranchBan];
     __shared__ uint32_t s_ban_n;
+    __shared__ uint32_t s_boost_rem;
     __shared__ float s_eff_temp;
 
     uint32_t tid = threadIdx.x;
@@ -2220,12 +2221,15 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
         for (uint32_t k = 0u; k < bn; ++k) {
             s_ban[k] = (a->branch_ban_tokens != nullptr) ? a->branch_ban_tokens[k] : UINT32_MAX;
         }
-        const float boost = (bn > 0u && a->branch_temp_boost != nullptr) ? *a->branch_temp_boost : 0.0f;
+        const uint32_t brem = (a->branch_boost_rem != nullptr) ? *a->branch_boost_rem : 0u;
+        s_boost_rem = brem;
+        const float boost = ((bn > 0u || brem > 0u) && a->branch_temp_boost != nullptr) ? *a->branch_temp_boost : 0.0f;
         s_eff_temp = a->temperature + (boost > 0.0f ? boost : 0.0f);
     }
     lds_barrier();
 
     const uint32_t ban_n = s_ban_n;
+    const uint32_t boost_rem = s_boost_rem;
     const float eff_temp = s_eff_temp;
 
     auto is_banned = [&](int32_t id) -> bool {
@@ -2294,7 +2298,12 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
                 if (a->last_input_token != nullptr) *a->last_input_token = a->control_dev[0];
                 if (a->last_pos != nullptr) *a->last_pos = a->control_dev[1];
                 if (a->branch_ban_count != nullptr) *a->branch_ban_count = 0u;
-                if (a->branch_temp_boost != nullptr) *a->branch_temp_boost = 0.0f;
+                if (a->branch_boost_rem != nullptr && boost_rem > 1u) {
+                    *a->branch_boost_rem = boost_rem - 1u;
+                } else {
+                    if (a->branch_boost_rem != nullptr) *a->branch_boost_rem = 0u;
+                    if (a->branch_temp_boost != nullptr) *a->branch_temp_boost = 0.0f;
+                }
                 a->output_ring[step] = tok;
                 const uint32_t next_step = step + 1u;
                 *a->steps_done = next_step;
@@ -2362,7 +2371,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
 
     const float max_v = s_cval[0];
     const float inv_t = 1.0f / eff_temp;
-    const uint32_t eff_k = (a->top_k > 0u && a->top_k < total_cands) ? a->top_k : total_cands;
+    const uint32_t base_k = (a->top_k > 0u) ? a->top_k : ((a->temperature <= 0.0f && (ban_n > 0u || boost_rem > 0u)) ? 16u : total_cands);
+    const uint32_t eff_k = (base_k < total_cands) ? base_k : total_cands;
     float local_z = 0.0f;
     for (uint32_t i = tid; i < kCandCap; i += 256u) {
         float w = 0.0f;
@@ -2424,7 +2434,12 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_inkling2_exl3
             if (a->last_input_token != nullptr) *a->last_input_token = a->control_dev[0];
             if (a->last_pos != nullptr) *a->last_pos = a->control_dev[1];
             if (a->branch_ban_count != nullptr) *a->branch_ban_count = 0u;
-            if (a->branch_temp_boost != nullptr) *a->branch_temp_boost = 0.0f;
+            if (a->branch_boost_rem != nullptr && boost_rem > 1u) {
+                *a->branch_boost_rem = boost_rem - 1u;
+            } else {
+                if (a->branch_boost_rem != nullptr) *a->branch_boost_rem = 0u;
+                if (a->branch_temp_boost != nullptr) *a->branch_temp_boost = 0.0f;
+            }
             a->output_ring[step] = tok;
             const uint32_t next_step = step + 1u;
             *a->steps_done = next_step;

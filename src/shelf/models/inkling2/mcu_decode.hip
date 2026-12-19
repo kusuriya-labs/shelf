@@ -71,6 +71,7 @@ struct alignas(64) Inkling2McuDevicePayload {
     uint32_t branch_ban_tokens[kInkling2McuMaxBranchBan]{};
     uint32_t branch_ban_count = 0u;
     float branch_temp_boost = 0.0f;
+    uint32_t branch_boost_rem = 0u;
     uint32_t last_input_token = 0u;
     uint32_t last_pos = 0u;
     uint32_t conv_snap_req_flag = 0u;
@@ -229,9 +230,14 @@ struct Inkling2McuDecodeRuntime::Impl {
     float* dev_mid_v40_sum = nullptr;
     Inkling2McuSidecarState* dev_sidecar_state = nullptr;
     Inkling2McuSidecarWeights* dev_sidecar_weights = nullptr;
+    Inkling2McuSidecarV5Weights* dev_sidecar_v5_weights = nullptr;
     float* dev_sidecar_u_sum = nullptr;
     float* dev_sidecar_trace_meta = nullptr;
     float* dev_sidecar_trace_du = nullptr;
+    float* dev_sidecar_v5_hist = nullptr;
+    Inkling2McuSidecarState* dev_snap_sidecar_state = nullptr;
+    float* dev_snap_sidecar_u_sum = nullptr;
+    float* dev_snap_sidecar_v5_hist = nullptr;
 
     Status init(const Inkling2McuInitDesc& desc, hipStream_t stream) {
         if (initialized) return Status::make_ok();
@@ -392,6 +398,15 @@ struct Inkling2McuDecodeRuntime::Impl {
             static_cast<std::size_t>(mcu::kMcuSidecarTraceCap) * mcu::kMcuSidecarTraceMetaCols * sizeof(float));
         const std::size_t off_sctd = reserve(
             static_cast<std::size_t>(mcu::kMcuSidecarTraceCap) * kInkling2McuHidden * sizeof(float));
+        const std::size_t off_scv5w = reserve(sizeof(Inkling2McuSidecarV5Weights));
+        const std::size_t off_scv5h = reserve(
+            static_cast<std::size_t>(mcu::kMcuSidecarV5ConvK) * mcu::kMcuSidecarV5HidDim * sizeof(float));
+        const std::size_t off_sscst = reserve(
+            static_cast<std::size_t>(kInkling2McuMaxSnapshots) * sizeof(Inkling2McuSidecarState));
+        const std::size_t off_sscus = reserve(
+            static_cast<std::size_t>(kInkling2McuMaxSnapshots) * kInkling2McuHidden * sizeof(float));
+        const std::size_t off_sscvh = reserve(
+            static_cast<std::size_t>(kInkling2McuMaxSnapshots) * mcu::kMcuSidecarV5ConvK * mcu::kMcuSidecarV5HidDim * sizeof(float));
         const std::size_t scratch_bytes = cur;
 
         hipError_t err = hipSuccess;
@@ -516,6 +531,11 @@ struct Inkling2McuDecodeRuntime::Impl {
         dev_sidecar_u_sum = static_cast<float*>(ptr_at(off_scus));
         dev_sidecar_trace_meta = static_cast<float*>(ptr_at(off_sctm));
         dev_sidecar_trace_du = static_cast<float*>(ptr_at(off_sctd));
+        dev_sidecar_v5_weights = static_cast<Inkling2McuSidecarV5Weights*>(ptr_at(off_scv5w));
+        dev_sidecar_v5_hist = static_cast<float*>(ptr_at(off_scv5h));
+        dev_snap_sidecar_state = static_cast<Inkling2McuSidecarState*>(ptr_at(off_sscst));
+        dev_snap_sidecar_u_sum = static_cast<float*>(ptr_at(off_sscus));
+        dev_snap_sidecar_v5_hist = static_cast<float*>(ptr_at(off_sscvh));
 
         host_payload.decode_front_args = da;
         host_payload.decode_front_args.step_begin = 0u;
@@ -551,7 +571,12 @@ struct Inkling2McuDecodeRuntime::Impl {
             hipMemsetAsync(dev_mid_v40_sum, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess ||
             hipMemsetAsync(dev_sidecar_state, 0, sizeof(Inkling2McuSidecarState), cs) != hipSuccess ||
             hipMemsetAsync(dev_sidecar_weights, 0, sizeof(Inkling2McuSidecarWeights), cs) != hipSuccess ||
-            hipMemsetAsync(dev_sidecar_u_sum, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess) {
+            hipMemsetAsync(dev_sidecar_v5_weights, 0, sizeof(Inkling2McuSidecarV5Weights), cs) != hipSuccess ||
+            hipMemsetAsync(dev_sidecar_u_sum, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess ||
+            hipMemsetAsync(dev_sidecar_v5_hist, 0,
+                           static_cast<std::size_t>(mcu::kMcuSidecarV5ConvK) * mcu::kMcuSidecarV5HidDim * sizeof(float), cs) != hipSuccess ||
+            hipMemsetAsync(dev_snap_sidecar_state, 0,
+                           static_cast<std::size_t>(kInkling2McuMaxSnapshots) * sizeof(Inkling2McuSidecarState), cs) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMemsetAsync(inkling2 mcu meta)", "clear failed",
                                      __FILE__, __LINE__);
@@ -585,6 +610,7 @@ struct Inkling2McuDecodeRuntime::Impl {
         lo.branch_ban_tokens = dev_payload->branch_ban_tokens;
         lo.branch_ban_count = &dev_payload->branch_ban_count;
         lo.branch_temp_boost = &dev_payload->branch_temp_boost;
+        lo.branch_boost_rem = &dev_payload->branch_boost_rem;
         lo.last_input_token = &dev_payload->last_input_token;
         lo.last_pos = &dev_payload->last_pos;
         lo.num_blocks = lm_grid;
@@ -662,6 +688,12 @@ struct Inkling2McuDecodeRuntime::Impl {
         mg.sidecar_u_sum = dev_sidecar_u_sum;
         mg.sidecar_trace_meta = dev_sidecar_trace_meta;
         mg.sidecar_trace_du = dev_sidecar_trace_du;
+        mg.sidecar_v5_weights = dev_sidecar_v5_weights;
+        mg.sidecar_v5_hist = dev_sidecar_v5_hist;
+        mg.snap_sidecar_state = dev_snap_sidecar_state;
+        mg.snap_sidecar_u_sum = dev_snap_sidecar_u_sum;
+        mg.snap_sidecar_v5_hist = dev_snap_sidecar_v5_hist;
+        mg.branch_boost_rem_ptr = &dev_payload->branch_boost_rem;
         mg.hidden_dim = kInkling2McuHidden;
         mg.num_blocks = lm_grid;
         mg.obs_mode = 0u;
@@ -1032,6 +1064,7 @@ Result<std::vector<uint32_t>> Inkling2McuDecodeRuntime::run_burst(
         impl_->host_payload.branch_ban_tokens[i] = options.initial_ban_tokens[i];
     }
     impl_->host_payload.branch_temp_boost = init_ban_n > 0u ? options.initial_temp_boost : 0.0f;
+    impl_->host_payload.branch_boost_rem = (init_ban_n > 0u && options.initial_temp_boost > 0.0f) ? 1u : 0u;
     impl_->host_payload.loop_args.max_steps = capped;
     impl_->host_payload.loop_args.eos_token = eos_token.value_or(0u);
     impl_->host_payload.loop_args.has_eos = eos_token.has_value() ? 1u : 0u;
@@ -1306,6 +1339,39 @@ Status Inkling2McuDecodeRuntime::configure_sidecar(
     return impl_->session.wait_stream(cs, 10000u);
 }
 
+Status Inkling2McuDecodeRuntime::configure_sidecar_v5(
+    const Inkling2McuSidecarPolicy& policy,
+    const Inkling2McuSidecarV5Weights* weights,
+    hipStream_t stream) {
+    if (!impl_ || !impl_->initialized) {
+        return Status::invalid_state("inkling2 MCU runtime inactive", __FILE__, __LINE__);
+    }
+    auto scope = gpu::ScopedDevice::create(impl_->device);
+    if (!scope.ok()) return scope.status();
+    if (const Status wst = impl_->session.wait_stream(stream, 10000u); !wst.ok()) {
+        return wst;
+    }
+    hipStream_t cs = impl_->session.copy_stream();
+    if (weights != nullptr) {
+        if (hipMemcpyAsync(impl_->dev_sidecar_v5_weights, weights, sizeof(Inkling2McuSidecarV5Weights),
+                           hipMemcpyHostToDevice, cs) != hipSuccess) {
+            return Status::hip_error("hipMemcpyAsync(inkling2 sidecar v5 weights)", "upload failed",
+                                     __FILE__, __LINE__);
+        }
+    }
+    impl_->host_payload.sidecar_policy = policy;
+    impl_->sidecar_enabled = (policy.enabled != 0u);
+    if (hipMemsetAsync(impl_->dev_sidecar_state, 0, sizeof(Inkling2McuSidecarState), cs) != hipSuccess ||
+        hipMemsetAsync(impl_->dev_sidecar_u_sum, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess ||
+        hipMemsetAsync(impl_->dev_sidecar_v5_hist, 0,
+                       static_cast<std::size_t>(mcu::kMcuSidecarV5ConvK) * mcu::kMcuSidecarV5HidDim * sizeof(float), cs) != hipSuccess) {
+        return Status::hip_error("hipMemsetAsync(inkling2 sidecar v5 reset)", "clear failed",
+                                 __FILE__, __LINE__);
+    }
+    impl_->host_shared->sidecar = Inkling2McuSidecarState{};
+    return impl_->session.wait_stream(cs, 10000u);
+}
+
 Status Inkling2McuDecodeRuntime::capture_conv_snapshot(
     uint32_t slot, uint32_t pos, hipStream_t stream) {
     if (!impl_ || !impl_->initialized) {
@@ -1406,7 +1472,9 @@ Status Inkling2McuDecodeRuntime::reset_meta_guard(hipStream_t stream) {
         hipMemsetAsync(impl_->dev_snap_meta, 0, kInkling2McuMaxSnapshots * sizeof(Inkling2McuSnapshotMeta), cs) != hipSuccess ||
         hipMemsetAsync(impl_->dev_mid_v40_sum, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess ||
         hipMemsetAsync(impl_->dev_sidecar_state, 0, sizeof(Inkling2McuSidecarState), cs) != hipSuccess ||
-        hipMemsetAsync(impl_->dev_sidecar_u_sum, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess) {
+        hipMemsetAsync(impl_->dev_sidecar_u_sum, 0, kInkling2McuHidden * sizeof(float), cs) != hipSuccess ||
+        hipMemsetAsync(impl_->dev_sidecar_v5_hist, 0,
+                       static_cast<std::size_t>(mcu::kMcuSidecarV5ConvK) * mcu::kMcuSidecarV5HidDim * sizeof(float), cs) != hipSuccess) {
         return Status::hip_error("hipMemsetAsync(inkling2 meta reset)", "clear failed",
                                  __FILE__, __LINE__);
     }
