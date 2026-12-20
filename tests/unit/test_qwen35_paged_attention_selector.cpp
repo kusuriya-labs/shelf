@@ -49,6 +49,10 @@ int main() {
                   PagedAttentionImplementation::Optimized, "PLaMo prefill geometry");
         check(sel(KVCacheDType::BF16, ValueDType::BF16, qh, kvh, 128, 16, 1, 2049) ==
                   PagedAttentionImplementation::Optimized, "hd128 visible within 1M limit");
+        check(sel(KVCacheDType::FP8_E4M3, ValueDType::BF16, qh, kvh, 128, 16, 1, 2048) ==
+                  PagedAttentionImplementation::Optimized, "hd128 fp8 kv -> Optimized");
+        check(sel(KVCacheDType::FP8_E4M3, ValueDType::BF16, qh, kvh, 128, 16, 2048, 2048) ==
+                  PagedAttentionImplementation::Optimized, "hd128 fp8 kv high batch -> Optimized");
     }
     check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 256, 16, 1, 1) ==
               PagedAttentionImplementation::Optimized,

@@ -14,7 +14,9 @@ struct FinalProducer {
     uint32_t gathered_stride;
     float eps;
     uint32_t features;
+    bool zero_offset = false;
 };
 hipError_t launch_final_gather_norm_rotate(const FinalProducer&, const uint16_t*, int8_t*, float*,
-                                          uint32_t, uint32_t, uint32_t, hipStream_t);
+                                          uint32_t, uint32_t, uint32_t, hipStream_t,
+                                          uint32_t* reset_ctl = nullptr, uint32_t reset_ctl_words = 0u);
 }

@@ -32,7 +32,11 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
     resolved.gdn_key_heads = 16u;
     resolved.stop_tokens = config.stop_tokens;
+    resolved.custom_decode.dispatch_tag = 4u;
     resolved.custom_decode.layer_dispatch = &try_hunyuan_decode;
+    resolved.custom_decode.whole_program_dispatch = &try_hunyuan_megakernel;
+    resolved.custom_decode.whole_program_eligible = &hunyuan_decode_graph_eligible;
+    resolved.custom_decode.max_decode_graph_requests = 2048u;
     return definition;
 }
 

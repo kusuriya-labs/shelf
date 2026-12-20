@@ -63,6 +63,10 @@ int main() {
           "bf16 PLaMo head_dim 128 -> Optimized");
     check(sel(KVCacheDType::BF16, 1, 128, 16, 1) == KvAppendImplementation::Optimized,
           "bf16 PLaMo single KV head -> Optimized");
+    check(sel(KVCacheDType::FP8_E4M3, 4, 128, 16, 1) == KvAppendImplementation::Optimized,
+          "fp8 Hy-MT3 head_dim 128 -> Optimized");
+    check(sel(KVCacheDType::FP8_E4M3, 4, 128, 16, 2048) == KvAppendImplementation::Optimized,
+          "fp8 Hy-MT3 head_dim 128 rows=2048 -> Optimized");
     check(sel(KVCacheDType::BF16, 4, 64, 16, 1) == KvAppendImplementation::Correctness,
           "bf16 unknown head_dim -> Correctness");
     check(sel(KVCacheDType::BF16, 4, 256, 32, 1) == KvAppendImplementation::Correctness,

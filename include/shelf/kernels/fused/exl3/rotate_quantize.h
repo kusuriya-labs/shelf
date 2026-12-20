@@ -43,7 +43,8 @@ hipError_t launch_exl3_norm_rotate_quantize_multi(
     uint32_t rows, uint32_t k, uint32_t code_row_stride_bytes,
     uint32_t scale_row_stride_bytes, hipStream_t stream,
     uint32_t* reset_ctl = nullptr, uint32_t reset_ctl_words = 0u,
-    ::shelf::bf16_t* norm_out = nullptr, uint32_t norm_out_stride = 0u);
+    ::shelf::bf16_t* norm_out = nullptr, uint32_t norm_out_stride = 0u,
+    bool zero_offset = false);
 
 hipError_t launch_exl3_gdn_norm_gate_rotate_quantize_f4(
     const float* input, uint32_t input_stride,

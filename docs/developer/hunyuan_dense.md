@@ -30,14 +30,18 @@ Tencent **Hy-MT3-1.8B / Hy-MT3-7B**（`model_type: "hunyuan_v1_dense"`、`archit
    - EXL3-INT8 チェックポイントは `config.json` に `tie_word_embeddings: true` を残したまま独立した 6 bpw の `lm_head.{trellis,suh,svh,mul1}` を持ち、EXL3 制約のため出力次元が 128 の倍数へパディングされている。
    - Loader は `lm_head.trellis`・`lm_head.int8_w32`・`lm_head.weight` が存在する場合は独立した重みとして優先ロードし（無い場合のみ `tie_word_embeddings` に従い `model.embed_tokens` を共有し、既に `Int8W32` なら再量子化なしで直接共有する）、行数が `vocab_size` または `[vocab_size, vocab_size + 128)` の 128 倍数であることを検証する。
    - Graph lowering は `LinearNode` 出力幅を `w.lm_head.rows`（パディング済み次元）で確保しつつ、`SamplingNode` の有効語彙幅に `c.vocab_size` を渡す。`Executor::logits` の行ストライドは `program.cpp` と同じ 16 バイト境界に揃え、`ComputeSession::copy_logits` および `shelf-bench quality` は先頭 `vocab_size` 列だけをホストへコピーする。これにより argmax / stochastic sampling / KLD 評価でパディング領域 `[vocab_size, padded_vocab)` は一切参照されない。
-4. **EXL3-INT8 実行と最適化パス**
-   - Layer 線形重み（`q_proj` / `k_proj` / `v_proj` / `o_proj` / `gate_proj` / `up_proj` / `down_proj`）は Qwen3.5 系の標準 EXL3-INT8 mul24 経路と融合 SwiGLU / decode GEMV / HIP Graph を使用する（`plamo_exl3_linear` は無効）。
+4. **EXL3-INT8 実行と高並列バッチ最適化パス**
+   - Layer 線形重み（`q_proj` / `k_proj` / `v_proj` / `o_proj` / `gate_proj` / `up_proj` / `down_proj`）は EXL3-INT8 mul24 経路と融合 `RMS_NORM`（`OFFSET_BF16`, `weight_offset = 0.0f` 対応）・融合 `SWIGLU` + EXL3 入力回転（`rows >= 64`）・HIP Graph（`max_graph_batch = 2048`）を使用する（`plamo_exl3_linear` は無効）。
+   - `rows >= 64`（`SHELF_EXL3_RB32_MIN_ROWS`、既定 `64`）では `exl3_mul24_prefill_8a8_rb32_gemmd`（`64..128` 行は `PTA=1` / `kPBM=32`、それ以上は `PTA=2` / `kPBM=64`）を使用し、6 bit F32 `lm_head` も `OutF32=true` により 32 行チャンク分割・別段 `rotate_out` 無しの 1 パス投影を実行する。
+   - `rows >= 2` の prefill / バッチ decode では `hymt_qk_rope_norm_kv_append_kernel` により Q/K の BF16 RoPE・128 次元 Post-RoPE QK-Norm・BF16/FP8 KV-Append を融合する（メモリプランナの workspace エイリアス検知時は安全に KV→Q の 2 段または標準経路へフォールバック）。
+   - PagedAttention では `head_dim = 128` かつ GQA 4:1（`q_heads = 4 * kv_heads`）の BF16 KV / FP8 E4M3 KV decode に専用協調カーネル（`attention_paged_bf16_gqa4_d128_kernel` / `attention_paged_fp8_gqa4_d128_kernel`）を使用し、4 つの Q head が 1 回の K/V ページ読込を LDS で共有して KV 帯域を 1/4 に削減する。
    - GDN 状態を持たないため `make_gdn_state_layout` は `declared_model_type == "hunyuan_v1_dense"` に対して空レイアウトを返す。
-5. **B=1 decode 層内融合**
-   - Hy-MT3-1.8B（`hidden=2048, intermediate=6144`）および Hy-MT3-7B（`hidden=4096, intermediate=14336`）の EXL3-INT8（body 4 bit）・BF16 KV・単一要求 1 行 decode（`actual_rows == 1`、`num_requests == 1`）では、`src/shelf/models/hunyuan_dense/model/decode_dispatch.hip`（`try_hunyuan_decode`）および `src/shelf/kernels/fused/hunyuan_dense/decode.hip` の専用カーネル列（`hymt_norm_rotate` / `hymt_gemm` / `hymt_attention` / `hymt_residual` / `hymt_swiglu`）により、1 層（18 論理 dispatch）を 10 起動へ融合する。
-   - 層内の構成は「入力 RMSNorm + Q/K/V 入力回転量子化 → Q/K/V グループ GEMM → Q/K/V 出力回転 + BF16 RoPE + 128 次元 Post-RoPE Q/K-Norm + KV append + paged attention + `o_proj` 入力回転量子化（1 起動）→ `o_proj` GEMM → 出力回転 + 残差加算 → post-attention RMSNorm + gate/up 入力回転量子化 → gate/up グループ GEMM → 出力回転 + BF16 中間値 SwiGLU + `down_proj` 入力回転量子化 → `down_proj` GEMM → 出力回転 + 残差加算」である。
-   - `hymt_attention` では Q head ごとの CTA が現在位置の K/V を LDS から参照し、KV head を共有する 4 CTA のうち 1 CTA が現在位置をページ表へ追記する。position と sequence slot は実行時にデバイスから読むため HIP Graph と併用できる。追加の GPU アロケーションは行わず、executor の既存 scratch / EXL3 ワークスペースを再利用する。final gather・final norm・6 bit `lm_head`・sampling は標準経路を使う。
-   - prefill、複数行、FP8 KV、BF16 重み、値トレースやデバッグ指定時は標準経路を使う。`SHELF_HUNYUAN_DENSE_MEGAKERNEL=0` で無効化できる。計測・検証記録は [../research/20261201/issue54_hymt3_megakernel.md](../research/20261201/issue54_hymt3_megakernel.md) を参照。
+5. **B=1 decode 永続協調 Megakernel および層内融合**
+   - Hy-MT3-1.8B（`hidden=2048, intermediate=6144`）および Hy-MT3-7B（`hidden=4096, intermediate=14336`）の EXL3-INT8（body 4 bit）・BF16 または FP8 E4M3 KV・単一要求 1 行 decode（`actual_rows == 1`、`num_requests == 1`）では、`src/shelf/models/hunyuan_dense/model/decode_dispatch.hip`（`try_hunyuan_decode`）が全 32 層を 1 回の協調カーネル起動へ統合する **`hunyuan_persistent_decode_kernel`**（`src/shelf/kernels/fused/hunyuan_dense/decode.hip`、RDNA4 128 CTA・`WG=256`・`occ=8.0`・0 スピル・0 Waterfall）を既定有効で実行する。
+   - 4 bit EXL3 M=1 行列ベクトル積は `gemv_exl3_4bit_m1` により、16 行 WMMA ではなく RDNA4 `v_dot4_i32_iu8`（`__builtin_amdgcn_sudot4`）＋ `fast_pack4_b3_signed`（`0x80C0` バイアス融合）＋ 4 ワード 2 段ソフトウェアパイプライン＋ `address_space(1)` `global_load_b32` へ置き換え、高 VGPR 消費と WMMA パイプライン遅延を排除している。グリッド同期バリアは `arrival`/`epoch` を別 128 B キャッシュラインへ分離し、relaxed スピン＋デバイススコープ release/acquire フェンスで同期する。Attention は短文（`pos < 32`）を単一パス、長文（`pos >= 32`）を中間バリア無し split-K（`long_split_k = 8`）で処理する。
+   - 協調グリッドが確保できない環境や `SHELF_HUNYUAN_DENSE_PERSISTENT=0` 指定時（BF16 KV）は、従来の層内 10 起動融合（`hymt_norm_rotate` / `sdot4` 版 `hymt_gemm` / `hymt_attention` / `hymt_residual` / `hymt_swiglu`）へフォールバックする。
+   - position と sequence slot は実行時にデバイスから読むため HIP Graph と併用でき、追加の GPU アロケーションは行わず executor の既存 scratch / EXL3 ワークスペースを再利用する。final gather・final norm・6 bit `lm_head`・sampling は標準経路を使う。
+   - prefill、複数行、BF16 重み、値トレースやデバッグ指定時は標準経路（およびバッチ QK 融合）を使う。`SHELF_HUNYUAN_DENSE_MEGAKERNEL=0` で B=1 融合全体を無効化でき、`SHELF_HUNYUAN_DENSE_PERSISTENT=0`・`SHELF_HUNYUAN_DENSE_QK_FUSION=0`・`SHELF_HUNYUAN_DENSE_HIP_GRAPH=0` で個別に制御できる。
 
 ## executor 定義
 

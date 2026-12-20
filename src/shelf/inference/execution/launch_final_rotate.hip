@@ -14,7 +14,11 @@ using namespace ::shelf::kernel::exl3_detail::mul24;
 template<uint32_t K, uint32_t GroupsPerBlock, bool WithNorm>
 __global__ void final_gather_norm_rotate(FinalProducer p, const uint16_t* suh,
                                          int8_t* codes, float* scales,
-                                         uint32_t code_stride, uint32_t scale_stride) {
+                                         uint32_t code_stride, uint32_t scale_stride,
+                                         uint32_t* reset_ctl, uint32_t reset_ctl_words) {
+    if (reset_ctl != nullptr && blockIdx.x == 0u && blockIdx.y == 0u) {
+        for (uint32_t i = threadIdx.x; i < reset_ctl_words; i += 256u) reset_ctl[i] = 0u;
+    }
     __shared__ float sums[8];
     __shared__ float smem[256];
     __shared__ float peaks[8];
@@ -46,8 +50,13 @@ __global__ void final_gather_norm_rotate(FinalProducer p, const uint16_t* suh,
         }
         __syncthreads();
         const auto* weight = reinterpret_cast<const bf16*>(p.weight);
-        float norm = __bfloat162float(input[col]) * sums[0];
-        norm *= 1.f + __bfloat162float(weight[col]);
+        float norm;
+        if (p.zero_offset) {
+            const float nr = __bfloat162float(__float2bfloat16(__bfloat162float(input[col]) * sums[0]));
+            norm = nr * __bfloat162float(weight[col]);
+        } else {
+            norm = __bfloat162float(input[col]) * sums[0] * (1.f + __bfloat162float(weight[col]));
+        }
         const bf16 rounded = __float2bfloat16(norm);
         v = __bfloat162float(rounded) * f16_bits_to_f32(suh[col]);
     } else {
@@ -70,26 +79,27 @@ __global__ void final_gather_norm_rotate(FinalProducer p, const uint16_t* suh,
 }
 hipError_t launch_final_gather_norm_rotate(const FinalProducer& producer, const uint16_t* suh,
                                           int8_t* codes, float* scales, uint32_t rows,
-                                          uint32_t code_stride, uint32_t scale_stride_bytes, hipStream_t stream) {
+                                          uint32_t code_stride, uint32_t scale_stride_bytes, hipStream_t stream,
+                                          uint32_t* reset_ctl, uint32_t reset_ctl_words) {
     if (producer.features == 2048u) {
         if (producer.weight != nullptr) {
             final_gather_norm_rotate<2048u, 2u, true><<<dim3(rows, 8u), 256, 0, stream>>>(
-                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u);
+                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u, reset_ctl, reset_ctl_words);
         } else {
             final_gather_norm_rotate<2048u, 2u, false><<<dim3(rows, 8u), 256, 0, stream>>>(
-                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u);
+                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u, reset_ctl, reset_ctl_words);
         }
     } else if (producer.features == 2560u) {
         if (producer.weight != nullptr) {
             final_gather_norm_rotate<2560u, 2u, true><<<dim3(rows, 10u), 256, 0, stream>>>(
-                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u);
+                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u, reset_ctl, reset_ctl_words);
         } else {
             final_gather_norm_rotate<2560u, 2u, false><<<dim3(rows, 10u), 256, 0, stream>>>(
-                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u);
+                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u, reset_ctl, reset_ctl_words);
         }
     } else if (producer.features == 5120u && producer.weight != nullptr) {
         final_gather_norm_rotate<5120u, 1u, true><<<dim3(rows, 40u), 256, 0, stream>>>(
-            producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u);
+            producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u, reset_ctl, reset_ctl_words);
     } else {
         return hipErrorInvalidValue;
     }

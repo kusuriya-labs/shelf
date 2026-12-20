@@ -21,7 +21,8 @@ select_paged_attention_implementation(const PagedAttentionSelectorInput& input) 
         return PagedAttentionImplementation::Correctness;
 
     if (input.head_dim == 128u) {
-        if (input.kv_dtype == ::shelf::kernel::KVCacheDType::BF16 &&
+        if ((input.kv_dtype == ::shelf::kernel::KVCacheDType::BF16 ||
+             input.kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3) &&
             input.output_dtype == ::shelf::runtime::ValueDType::BF16) {
             return PagedAttentionImplementation::Optimized;
         }

@@ -303,7 +303,8 @@ __device__ __forceinline__ float x16_g(float v) {
 template <uint32_t RateX2 = 8u>
 __device__ __forceinline__ void wdec_strip_g(
     const uint32_t* __restrict__ trellis, int8_t* __restrict__ dense,
-    uint32_t rt, uint32_t k, uint32_t wave, uint32_t lane, const ::shelf::quantization::exl3::RateBlock* blocks = nullptr) {
+    uint32_t rt, uint32_t dst_rt, uint32_t k, uint32_t wave, uint32_t lane,
+    const ::shelf::quantization::exl3::RateBlock* blocks = nullptr) {
     const uint32_t rate = RateX2 ? RateX2 : blocks[rt / 8u].rate_x2;
     const uint32_t kWords = 4u * rate, kBits = 128u * rate;
     const uint32_t ksuper = k >> 6u;
@@ -312,7 +313,7 @@ __device__ __forceinline__ void wdec_strip_g(
     const uint32_t i0 = base_bit >> 5u;
     if constexpr (!RateX2) trellis += blocks[rt / 8u].word_offset;
     const uint32_t* const t_row = trellis + static_cast<size_t>(RateX2 ? rt : rt % 8u) * (k >> 4u) * kWords;
-    int8_t* const d_row = dense + static_cast<size_t>(rt) * ksuper * 1024u + static_cast<size_t>(lane) * 32u;
+    int8_t* const d_row = dense + static_cast<size_t>(dst_rt) * ksuper * 1024u + static_cast<size_t>(lane) * 32u;
     for (uint32_t ks = wave; ks < ksuper; ks += 8u) {
         const uint32_t* const tile0 = t_row + static_cast<size_t>(ks * 4u) * kWords;
         int8_t* const dst = d_row + static_cast<size_t>(ks) * 1024u;
@@ -398,7 +399,7 @@ __global__ void __launch_bounds__(kThreads) exl3_mul24_prefill_super64_gemmd_ker
             const uint32_t st = __builtin_amdgcn_readfirstlane(s_v);
             ::shelf::kernel::detail::lds_barrier();
             if (st >= 16u) break;
-            wdec_strip_g(trellis, wshuf, (n0 / 16u) + st, k, wave, lane);
+            wdec_strip_g(trellis, wshuf, (n0 / 16u) + st, (n0 / 16u) + st, k, wave, lane);
             __threadfence();
             __syncthreads();
             if (tid == 0u) __hip_atomic_fetch_add(c + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -540,6 +541,9 @@ __device__ __forceinline__ void stage4_store(uint8_t* __restrict__ lds, uint32_t
     *(uint2*)(lds + (size_t)row * kP + k0 + 0u) = make_uint2(v.x, v.y);
     *(uint2*)(lds + (size_t)row * kP + k0 + 8u) = make_uint2(v.z, v.w);
 }
+__device__ __forceinline__ void stage2_store(uint8_t* __restrict__ lds, uint32_t row, uint32_t k0, uint2 v) {
+    *(uint2*)(lds + (size_t)row * kP + k0) = v;
+}
 __device__ __forceinline__ i2v frag_lds(const uint8_t* __restrict__ lds, uint32_t row0, uint32_t k0, uint32_t lane) {
     const uint2 v = *(const uint2*)(lds + (size_t)(row0 + (lane & 15u)) * kP + k0 + (lane >> 4u) * 8u);
     return i2v{ (int)v.x, (int)v.y };
@@ -549,18 +553,19 @@ __device__ __forceinline__ f8v mma8(i2v a, i2v b, f8v c) {
         true, a, true, b, __builtin_bit_cast(i8v, c), false));
 }
 
-template <int WPE, int GROUP_M, uint32_t RB_FLUSH, uint32_t RateX2, bool PeerOut = false, uint32_t PTA = 4u>
+template <int WPE, int GROUP_M, uint32_t RB_FLUSH, uint32_t RateX2, bool PeerOut = false, uint32_t PTA = 4u, bool OutF32 = false>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE, WPE)))
 exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     const uint8_t* __restrict__ A, const float* __restrict__ Sa,
     uint32_t a_stride, uint32_t sa_stride_f,
     const uint32_t* __restrict__ trellis, int8_t* __restrict__ W,
-    const uint16_t* __restrict__ svh, uint16_t* __restrict__ y, uint32_t y_stride,
+    const uint16_t* __restrict__ svh, void* __restrict__ y_raw, uint32_t y_stride,
     uint32_t* __restrict__ ctl, uint32_t M, uint32_t N, uint32_t K,
     uint32_t c0, float C, const ::shelf::quantization::exl3::RateBlock* rate_blocks,
     uint16_t* __restrict__ peer_y) {
     (void)N;
-    static_assert(PTA == 2u || PTA == 4u);
+    static_assert(PTA == 1u || PTA == 2u || PTA == 4u);
+    static_assert(!(OutF32 && PeerOut));
     constexpr uint32_t kPBM = PTA * 32u;
     uint32_t bm = blockIdx.x, bn = blockIdx.y;
     if (gridDim.x > GROUP_M) {
@@ -573,7 +578,7 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     const uint32_t m0 = bm * kPBM, n0 = c0 + bn * kPBN;
 
     {
-        uint32_t* const c = ctl + 3u * (n0 / 128u);
+        uint32_t* const c = ctl + 3u * bn;
         __shared__ uint32_t s_v;
         for (;;) {
             if (tid == 0u) {
@@ -586,7 +591,7 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
             const uint32_t st = __builtin_amdgcn_readfirstlane(s_v);
             ::shelf::kernel::detail::lds_barrier();
             if (st >= 8u) break;
-            wdec_strip_g<RateX2>(trellis, W, (n0 / 16u) + st, K, wave, lane, rate_blocks);
+            wdec_strip_g<RateX2>(trellis, W, (n0 / 16u) + st, bn * 8u + st, K, wave, lane, rate_blocks);
             __threadfence();
             __syncthreads();
             if (tid == 0u) __hip_atomic_fetch_add(c + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -605,11 +610,11 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     __shared__ float s_as[2][kPBM];
     const uint32_t ww = wave % kPWW, wa = wave / kPWW;
     const uint32_t ksuper = K / 64u, nkb = K / 128u;
-    const uint32_t sr = PTA == 4u ? (tid / 2u) : (tid / 4u);
-    const uint32_t sc = PTA == 4u ? ((tid % 2u) * 32u) : ((tid % 4u) * 16u);
+    const uint32_t sr = PTA == 4u ? (tid / 2u) : (PTA == 2u ? (tid / 4u) : (tid / 8u));
+    const uint32_t sc = PTA == 4u ? ((tid % 2u) * 32u) : (PTA == 2u ? ((tid % 4u) * 16u) : ((tid % 8u) * 8u));
     const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * a_stride + sc;
     const float* const ssrc = Sa + (size_t)min(m0 + (tid % kPBM), M - 1u) * sa_stride_f;
-    const uint32_t wt0 = n0 / 16u + ww * kPTW;
+    const uint32_t wt0 = bn * 8u + ww * kPTW;
     const uint8_t* const wsrc = (const uint8_t*)W + (size_t)wt0 * ksuper * 1024u + lane * 32u;
     const uint32_t arow = wa * PTA * 16u;
 
@@ -623,14 +628,16 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
 #pragma unroll
     for (uint32_t j = 0; j < PTA; ++j) corr[j] = 0.0f;
 
-    using PaType = std::conditional_t<PTA == 4u, Stage8, uint4>;
+    using PaType = std::conditional_t<PTA == 4u, Stage8, std::conditional_t<PTA == 2u, uint4, uint2>>;
     auto load_pa = [&](const uint8_t* p) -> PaType {
         if constexpr (PTA == 4u) return stage8_load(p);
-        else return *reinterpret_cast<const uint4*>(p);
+        else if constexpr (PTA == 2u) return *reinterpret_cast<const uint4*>(p);
+        else return *reinterpret_cast<const uint2*>(p);
     };
     auto store_pa = [&](uint32_t half, const PaType& v) {
         if constexpr (PTA == 4u) stage8_store(smem.s_a[half], sr, sc, v);
-        else stage4_store(smem.s_a[half], sr, sc, v);
+        else if constexpr (PTA == 2u) stage4_store(smem.s_a[half], sr, sc, v);
+        else stage2_store(smem.s_a[half], sr, sc, v);
     };
 
     PaType pa = load_pa(asrc);
@@ -746,20 +753,32 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
                     o[2 * q]     = (r[2 * q]     * C) * s0;
                     o[2 * q + 1] = (r[2 * q + 1] * C) * s1;
                 }
-                const uint4 out_v = make_uint4(
-                    bf16x2_rne_g(o[0], o[1]), bf16x2_rne_g(o[2], o[3]),
-                    bf16x2_rne_g(o[4], o[5]), bf16x2_rne_g(o[6], o[7]));
-                if ((y_stride & 7u) == 0u && (reinterpret_cast<uintptr_t>(y) & 15u) == 0u) {
-                    *(uint4*)(y + (size_t)m * y_stride + col) = out_v;
-                    if constexpr (PeerOut) {
-                        *(uint4*)(peer_y + (size_t)m * y_stride + col) = out_v;
+                if constexpr (OutF32) {
+                    float* const y_f32 = reinterpret_cast<float*>(y_raw) + (size_t)m * y_stride + col;
+                    if ((y_stride & 3u) == 0u && (reinterpret_cast<uintptr_t>(y_raw) & 15u) == 0u) {
+                        *(float4*)(y_f32 + 0u) = make_float4(o[0], o[1], o[2], o[3]);
+                        *(float4*)(y_f32 + 4u) = make_float4(o[4], o[5], o[6], o[7]);
+                    } else {
+#pragma unroll
+                        for (int q = 0; q < 8; ++q) y_f32[q] = o[q];
                     }
                 } else {
-                    uint32_t* const d32 = reinterpret_cast<uint32_t*>(y + (size_t)m * y_stride + col);
-                    d32[0] = out_v.x; d32[1] = out_v.y; d32[2] = out_v.z; d32[3] = out_v.w;
-                    if constexpr (PeerOut) {
-                        uint32_t* const p32 = reinterpret_cast<uint32_t*>(peer_y + (size_t)m * y_stride + col);
-                        p32[0] = out_v.x; p32[1] = out_v.y; p32[2] = out_v.z; p32[3] = out_v.w;
+                    uint16_t* const y = reinterpret_cast<uint16_t*>(y_raw);
+                    const uint4 out_v = make_uint4(
+                        bf16x2_rne_g(o[0], o[1]), bf16x2_rne_g(o[2], o[3]),
+                        bf16x2_rne_g(o[4], o[5]), bf16x2_rne_g(o[6], o[7]));
+                    if ((y_stride & 7u) == 0u && (reinterpret_cast<uintptr_t>(y) & 15u) == 0u) {
+                        *(uint4*)(y + (size_t)m * y_stride + col) = out_v;
+                        if constexpr (PeerOut) {
+                            *(uint4*)(peer_y + (size_t)m * y_stride + col) = out_v;
+                        }
+                    } else {
+                        uint32_t* const d32 = reinterpret_cast<uint32_t*>(y + (size_t)m * y_stride + col);
+                        d32[0] = out_v.x; d32[1] = out_v.y; d32[2] = out_v.z; d32[3] = out_v.w;
+                        if constexpr (PeerOut) {
+                            uint32_t* const p32 = reinterpret_cast<uint32_t*>(peer_y + (size_t)m * y_stride + col);
+                            p32[0] = out_v.x; p32[1] = out_v.y; p32[2] = out_v.z; p32[3] = out_v.w;
+                        }
                     }
                 }
             }
@@ -767,7 +786,7 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
         ::shelf::kernel::detail::lds_barrier();
     }
     {
-        uint32_t* const c = ctl + 3u * (n0 / 128u);
+        uint32_t* const c = ctl + 3u * bn;
         __syncthreads();
         if (tid == 0u && __hip_atomic_fetch_add(c + 2, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
             __hip_atomic_store(c, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -815,7 +834,7 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
     const uint16_t* trellis, uint32_t bits, int8_t* weights_dense, uint32_t* ctl,
     const uint16_t* svh, void* out, uint32_t out_row_stride, uint32_t rows, uint32_t n,
     uint32_t k, hipStream_t stream, bool split_cols, bool half, const ::shelf::quantization::exl3::RateBlock* rate_blocks,
-    void* peer_out) {
+    void* peer_out, bool out_f32, uint64_t dense_bytes) {
     if (rows == 0u) return hipSuccess;
     if (!codes || !scales || !trellis || !weights_dense || !ctl || !svh || !out)
         return hipErrorInvalidValue;
@@ -823,7 +842,8 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
         (rate_blocks ? bits != 0u || half : (half ? bits < 2u || bits > 4u : (bits != 4u && bits != 5u && bits != 6u))) ||
         (n % 128u) != 0u || (k % 128u) != 0u ||
         (code_stride % 16u) != 0u || (scale_stride_bytes % 4u) != 0u || scale_stride_bytes / 4u < k / 128u ||
-        (out_row_stride % 2u) != 0u)
+        (!out_f32 && (out_row_stride % 2u) != 0u) ||
+        (out_f32 && (peer_out != nullptr || rate_blocks != nullptr || half || (bits != 4u && bits != 6u))))
         return hipErrorInvalidValue;
     if (((reinterpret_cast<uintptr_t>(codes) | reinterpret_cast<uintptr_t>(weights_dense) |
           reinterpret_cast<uintptr_t>(svh)) & 15u) != 0u ||
@@ -838,46 +858,85 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
     const uint32_t sa_stride_f = scale_stride_bytes >> 2u;
     const float C = prefill_gemmd_detail::kGridStepG * prefill_gemmd_detail::kInvSqrt128G;
     const uint32_t* const trellis32 = reinterpret_cast<const uint32_t*>(trellis);
-    uint16_t* const out16 = reinterpret_cast<uint16_t*>(out);
     uint16_t* const peer16 = reinterpret_cast<uint16_t*>(peer_out);
     uint32_t parts = 1u;
     if (split_cols) {
         parts = static_cast<uint32_t>(fminf(static_cast<float>(gm) * (n / 256u) * k * 3.0e-7f / 0.84f, 15.0f)) + 1u;
     }
-    const uint32_t nbp = (nb + parts - 1u) / parts;
+    uint32_t nbp = (nb + parts - 1u) / parts;
+    if (dense_bytes != 0u) {
+        const uint64_t bytes_per_nb = 128ull * static_cast<uint64_t>(k);
+        const uint32_t max_nbc = static_cast<uint32_t>(std::min<uint64_t>(nb, dense_bytes / bytes_per_nb));
+        if (max_nbc == 0u) return hipErrorInvalidValue;
+        if (nbp > max_nbc) nbp = max_nbc;
+    }
     for (uint32_t b0 = 0u; b0 < nb; b0 += nbp) {
         const uint32_t nbc = nb - b0 < nbp ? nb - b0 : nbp;
-        const bool use_m64 = nbc <= 4u && rows > 64u;
-        const uint32_t gm_launch = use_m64 ? (1u + (rows - 1u) / 64u) : gm;
-        auto launch = [&]<uint32_t RateX2>() {
-            if (use_m64) {
+        const uint32_t pta = (rows <= 64u) ? (nbc <= 32u ? 1u : 2u)
+                           : (rows <= 128u ? (nbc <= 16u ? 1u : 2u)
+                                           : (rows <= 256u ? (nbc <= 16u ? 2u : 4u)
+                                                           : (nbc <= 4u ? 2u : 4u)));
+        const uint32_t gm_launch = pta == 1u ? (1u + (rows - 1u) / 32u)
+                                 : (pta == 2u ? (1u + (rows - 1u) / 64u) : gm);
+        auto launch_bf16 = [&]<uint32_t RateX2>() {
+            if (pta == 1u) {
                 if (peer16 != nullptr) {
-                    prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, true, 2u><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                    prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, true, 1u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
                         reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
-                        trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, peer16);
+                        trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, peer16);
                 } else {
-                    prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 2u><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                    prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 1u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
                         reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
-                        trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, nullptr);
+                        trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, nullptr);
+                }
+            } else if (pta == 2u) {
+                if (peer16 != nullptr) {
+                    prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, true, 2u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                        reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
+                        trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, peer16);
+                } else {
+                    prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 2u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                        reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
+                        trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, nullptr);
                 }
             } else if (peer16 != nullptr) {
-                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, true, 4u><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, true, 4u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
-                    trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, peer16);
+                    trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, peer16);
             } else {
-                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 4u><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 4u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
-                    trellis32, weights_dense, svh, out16, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, nullptr);
+                    trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, nullptr);
             }
         };
-        switch (rate_blocks ? 0u : 2u * bits + half) {
-            case 0u: launch.template operator()<0u>(); break;
-            case 5u: launch.template operator()<5u>(); break;
-            case 7u: launch.template operator()<7u>(); break;
-            case 8u: launch.template operator()<8u>(); break;
-            case 9u: launch.template operator()<9u>(); break;
-            case 10u: launch.template operator()<10u>(); break;
-            case 12u: launch.template operator()<12u>(); break;
+        auto launch_f32 = [&]<uint32_t RateX2>() {
+            if (pta == 1u) {
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 1u, true><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
+                    trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, nullptr, nullptr);
+            } else if (pta == 2u) {
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 2u, true><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
+                    trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, nullptr, nullptr);
+            } else {
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 4u, true><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
+                    trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, nullptr, nullptr);
+            }
+        };
+        if (out_f32) {
+            if (bits == 6u) launch_f32.template operator()<12u>();
+            else launch_f32.template operator()<8u>();
+        } else {
+            switch (rate_blocks ? 0u : 2u * bits + half) {
+                case 0u: launch_bf16.template operator()<0u>(); break;
+                case 5u: launch_bf16.template operator()<5u>(); break;
+                case 7u: launch_bf16.template operator()<7u>(); break;
+                case 8u: launch_bf16.template operator()<8u>(); break;
+                case 9u: launch_bf16.template operator()<9u>(); break;
+                case 10u: launch_bf16.template operator()<10u>(); break;
+                case 12u: launch_bf16.template operator()<12u>(); break;
+            }
         }
         const hipError_t err = hipGetLastError();
         if (err != hipSuccess) return err;

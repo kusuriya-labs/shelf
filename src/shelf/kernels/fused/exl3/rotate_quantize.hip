@@ -282,7 +282,7 @@ __global__ void __launch_bounds__(256) exl3_mul24_swiglu_rotate_f4_kernel(
         lane);
 }
 
-template <int PLANES, bool HAS_RESIDUAL>
+template <int PLANES, bool HAS_RESIDUAL, bool ZERO_OFFSET = false>
 __global__ void __launch_bounds__(256) exl3_mul24_norm_rotate_multi_kernel(
     const uint16_t* a, uint32_t a_stride,
     const uint16_t* b, uint32_t b_stride,
@@ -341,10 +341,18 @@ __global__ void __launch_bounds__(256) exl3_mul24_norm_rotate_multi_kernel(
     for (uint32_t base = tid * 4u; base < k; base += 1024u) {
         const uint2 xr = *reinterpret_cast<const uint2*>(s_x + base);
         const uint2 wt = *reinterpret_cast<const uint2*>(weight + base);
-        const uint16_t y0 = f32_to_bf16_bits_p(bf16_bits_to_f32_p(xr.x & 0xFFFFu) * inv * (1.0f + bf16_bits_to_f32_p(wt.x & 0xFFFFu)));
-        const uint16_t y1 = f32_to_bf16_bits_p(bf16_bits_to_f32_p(xr.x >> 16u) * inv * (1.0f + bf16_bits_to_f32_p(wt.x >> 16u)));
-        const uint16_t y2 = f32_to_bf16_bits_p(bf16_bits_to_f32_p(xr.y & 0xFFFFu) * inv * (1.0f + bf16_bits_to_f32_p(wt.y & 0xFFFFu)));
-        const uint16_t y3 = f32_to_bf16_bits_p(bf16_bits_to_f32_p(xr.y >> 16u) * inv * (1.0f + bf16_bits_to_f32_p(wt.y >> 16u)));
+        auto norm_one = [&](uint16_t xb, uint16_t wb) -> uint16_t {
+            if constexpr (ZERO_OFFSET) {
+                const float nr = bf16_bits_to_f32_p(f32_to_bf16_bits_p(bf16_bits_to_f32_p(xb) * inv));
+                return f32_to_bf16_bits_p(nr * bf16_bits_to_f32_p(wb));
+            } else {
+                return f32_to_bf16_bits_p(bf16_bits_to_f32_p(xb) * inv * (1.0f + bf16_bits_to_f32_p(wb)));
+            }
+        };
+        const uint16_t y0 = norm_one(static_cast<uint16_t>(xr.x & 0xFFFFu), static_cast<uint16_t>(wt.x & 0xFFFFu));
+        const uint16_t y1 = norm_one(static_cast<uint16_t>(xr.x >> 16u), static_cast<uint16_t>(wt.x >> 16u));
+        const uint16_t y2 = norm_one(static_cast<uint16_t>(xr.y & 0xFFFFu), static_cast<uint16_t>(wt.y & 0xFFFFu));
+        const uint16_t y3 = norm_one(static_cast<uint16_t>(xr.y >> 16u), static_cast<uint16_t>(wt.y >> 16u));
         const uint2 yv = make_uint2(
             static_cast<uint32_t>(y0) | (static_cast<uint32_t>(y1) << 16u),
             static_cast<uint32_t>(y2) | (static_cast<uint32_t>(y3) << 16u));
@@ -502,7 +510,8 @@ hipError_t launch_exl3_norm_rotate_quantize_multi(
     uint32_t rows, uint32_t k, uint32_t code_row_stride_bytes,
     uint32_t scale_row_stride_bytes, hipStream_t stream,
     uint32_t* reset_ctl, uint32_t reset_ctl_words,
-    ::shelf::bf16_t* norm_out, uint32_t norm_out_stride) {
+    ::shelf::bf16_t* norm_out, uint32_t norm_out_stride,
+    bool zero_offset) {
     if (rows == 0u) return hipSuccess;
     if (!a || !weight || !planes || plane_count == 0u || plane_count > 3u ||
         k == 0u || k > 8192u || (k % kBlock) != 0u ||
@@ -529,32 +538,26 @@ hipError_t launch_exl3_norm_rotate_quantize_multi(
     uint16_t* r16 = reinterpret_cast<uint16_t*>(residual);
     const uint16_t* w16 = reinterpret_cast<const uint16_t*>(weight);
     uint16_t* no16 = reinterpret_cast<uint16_t*>(norm_out);
+    auto dispatch = [&]<bool HAS_RES, bool ZERO_OFF>() {
+        if (plane_count == 1u)
+            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<1, HAS_RES, ZERO_OFF><<<rows, 256, 0, stream>>>(
+                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
+                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
+        else if (plane_count == 2u)
+            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<2, HAS_RES, ZERO_OFF><<<rows, 256, 0, stream>>>(
+                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
+                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
+        else
+            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<3, HAS_RES, ZERO_OFF><<<rows, 256, 0, stream>>>(
+                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
+                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
+    };
     if (b != nullptr) {
-        if (plane_count == 1u)
-            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<1, true><<<rows, 256, 0, stream>>>(
-                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
-                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
-        else if (plane_count == 2u)
-            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<2, true><<<rows, 256, 0, stream>>>(
-                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
-                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
-        else
-            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<3, true><<<rows, 256, 0, stream>>>(
-                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
-                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
+        if (zero_offset) dispatch.template operator()<true, true>();
+        else dispatch.template operator()<true, false>();
     } else {
-        if (plane_count == 1u)
-            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<1, false><<<rows, 256, 0, stream>>>(
-                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
-                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
-        else if (plane_count == 2u)
-            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<2, false><<<rows, 256, 0, stream>>>(
-                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
-                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
-        else
-            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<3, false><<<rows, 256, 0, stream>>>(
-                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
-                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
+        if (zero_offset) dispatch.template operator()<false, true>();
+        else dispatch.template operator()<false, false>();
     }
     return hipGetLastError();
 }
