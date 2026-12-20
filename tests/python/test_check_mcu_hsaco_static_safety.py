@@ -208,6 +208,19 @@ amdhsa.kernels:
         self.assertEqual(kernels[0].vgpr_count, 120)
         self.assertEqual(kernels[0].lds_size, 12360)
 
+    def test_hunyuan_standalone_residency(self):
+        self.assertIn("src/shelf/kernels/fused/hunyuan_dense/decode.hip", checker.COOP_ELF_SOURCES)
+        name = "hunyuan_persistent_decode_kernel"
+        for target, count in (("gfx1201", 128), ("gfx1200", 64)):
+            arch = checker.ARCH_PROFILES[target]
+            req = checker.infer_residency_requirement(name, arch)
+            self.assertEqual(req.mode, "standalone")
+            self.assertEqual(req.required_ctas, count)
+            good, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=169), arch, req)
+            self.assertEqual(good, [])
+            bad, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=217), arch, req)
+            self.assertTrue(bad)
+
     def test_unified_dynamic_grid_qwen4_coop_residency(self):
         arch = checker.ARCH_PROFILES["gfx1201"]
         for sym in (

@@ -114,6 +114,7 @@ COOP_ELF_SOURCES = (
     "src/shelf/kernels/fused/qwen4_flashnext/megakernel.hip",
     "src/shelf/kernels/fused/qwen4_flashnext/verify_megakernel.hip",
     "src/shelf/kernels/fused/plamo3/megakernel.hip",
+    "src/shelf/kernels/fused/hunyuan_dense/decode.hip",
     "src/shelf/kernels/fused/moe/persistent_m1.hip",
 )
 
@@ -352,6 +353,7 @@ def infer_residency_requirement(
         or "qwen4_35b_verify_megakernel" in kernel_name
         or "qwen4_flashnext_decode_megakernel" in kernel_name
         or "qwen4_flashnext_verify_megakernel" in kernel_name
+        or "hunyuan_persistent_decode_kernel" in kernel_name
         or "moe_b1_persistent_kernel" in kernel_name
     ):
         return ResidencyRequirement(mode="standalone", required_ctas=128 // scale)
