@@ -177,12 +177,12 @@ class ReplicaRouter:
         return getattr(client, "fatal_error", None) is None and client.is_alive()
 
     def is_alive(self) -> bool:
-        if self.fatal_error is not None:
-            return False
         return any(state.ready and self._replica_alive(state.client) for state in self._states)
 
     @property
     def fatal_error(self) -> Optional[BaseException]:
+        if self.is_alive():
+            return None
         for state in self._states:
             error = getattr(state.client, "fatal_error", None)
             if error is not None:

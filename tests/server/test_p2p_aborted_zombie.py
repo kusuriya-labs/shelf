@@ -25,6 +25,7 @@ from serverlib.compute_client import (
     AsyncComputeClient,
     ComputeCapabilities,
     ComputeFatalError,
+    ComputeInvalidArgument,
 )
 from serverlib.replica_router import ReplicaRouter
 
@@ -95,6 +96,63 @@ for line in sys.stdin:
 '''
 
 
+ORDINARY_ERROR_COMPUTE = r'''
+import json
+import sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    op = request.get("op")
+    if op == "ping":
+        event = {"event": "pong", "capabilities": {"prefix_cache": False}}
+    elif op == "generate":
+        event = {
+            "event": "error",
+            "request_id": request["request_id"],
+            "code": "context_length_exceeded",
+            "message": "invalid prompt or context length",
+        }
+    elif op == "shutdown":
+        event = {"event": "shutdown"}
+    else:
+        continue
+    sys.stdout.write(json.dumps(event) + "\n")
+    sys.stdout.flush()
+    if op == "shutdown":
+        break
+'''
+
+
+HUNG_FATAL_COMPUTE = r'''
+import json
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, lambda signum, frame: None)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    op = request.get("op")
+    if op == "ping":
+        event = {"event": "pong", "capabilities": {"prefix_cache": False}}
+    elif op == "generate":
+        event = {
+            "event": "error",
+            "request_id": request["request_id"],
+            "message": "mistral5: P2P team aborted",
+        }
+    elif op == "shutdown":
+        event = {"event": "shutdown"}
+    else:
+        continue
+    sys.stdout.write(json.dumps(event) + "\n")
+    sys.stdout.flush()
+    if op == "generate":
+        time.sleep(60)
+'''
+
+
 class P2PAbortedZombieTests(unittest.IsolatedAsyncioTestCase):
     async def test_fatal_event_makes_health_unhealthy(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,6 +211,43 @@ class P2PAbortedZombieTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await compute.shutdown()
 
+    async def test_ordinary_request_error_is_not_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "fake_compute.py"
+            script.write_text(ORDINARY_ERROR_COMPUTE, encoding="utf-8")
+            compute = AsyncComputeClient(
+                [sys.executable, "-I", str(script)], startup_timeout=2.0)
+            await compute.start()
+            try:
+                with self.assertRaises(ComputeInvalidArgument):
+                    await compute.generate([1, 2, 3], 1)
+                self.assertIsNone(compute.fatal_error)
+                self.assertTrue(compute.is_alive())
+                self.assertEqual((await compute.ping())["event"], "pong")
+            finally:
+                await compute.shutdown()
+
+    async def test_fatal_shutdown_escalates_to_sigkill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "fake_compute.py"
+            script.write_text(HUNG_FATAL_COMPUTE, encoding="utf-8")
+            compute = AsyncComputeClient(
+                [sys.executable, "-I", str(script)], startup_timeout=2.0)
+            await compute.start()
+            proc = compute._proc
+            self.assertIsNotNone(proc)
+            try:
+                with self.assertRaises(ComputeFatalError):
+                    await compute.generate([1, 2, 3], 1)
+                await asyncio.wait_for(compute.shutdown(timeout=0.2), timeout=2.0)
+                self.assertIsNotNone(proc.returncode)
+                self.assertEqual(proc.returncode, -9)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                await compute.shutdown()
+
     async def test_serve_exits_and_cleans_up_after_compute_failure(self):
         compute = _FakeCompute()
         runner = _FakeRunner()
@@ -200,11 +295,34 @@ class P2PAbortedZombieTests(unittest.IsolatedAsyncioTestCase):
         router = ReplicaRouter([fatal, healthy])
         for state in router._states:
             state.ready = True
-        self.assertFalse(router.is_alive())
+        self.assertTrue(router.is_alive())
+        self.assertIsNone(router.fatal_error)
         selected, _, _ = router._select_replica([1, 2, 3])
         self.assertEqual(selected.replica_id, 1)
         self.assertFalse(router.health_summary()[0]["healthy"])
         self.assertTrue(router.health_summary()[1]["healthy"])
+        healthy.fatal_error = ComputeFatalError("mistral5: P2P team aborted")
+        self.assertFalse(router.is_alive())
+        self.assertIsInstance(router.fatal_error, ComputeFatalError)
+
+    async def test_dp_health_is_503_only_when_no_replica_is_healthy(self):
+        fatal = _FakeCompute()
+        healthy = _FakeCompute()
+        fatal.fatal_error = ComputeFatalError("mistral5: P2P team aborted")
+        router = ReplicaRouter([fatal, healthy])
+        for state in router._states:
+            state.ready = True
+        app = shelf_server.create_app(_FakeService(), router)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/health")
+            self.assertEqual(response.status, 200)
+            body = await response.json()
+            self.assertEqual(body["healthy_replicas"], 1)
+            self.assertFalse(body["replicas"][0]["healthy"])
+            self.assertEqual((await client.get("/readiness")).status, 200)
+            healthy.fatal_error = ComputeFatalError("mistral5: P2P team aborted")
+            self.assertEqual((await client.get("/health")).status, 503)
+            self.assertEqual((await client.get("/readiness")).status, 503)
 
 
 class _FakeCompute:
