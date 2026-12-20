@@ -89,6 +89,7 @@ void print_usage(FILE* f, bool all = false) {
         {"--mtp-kv-cache-dtype MODE", "MTP KV format: auto|fp8|bf16|rotg4[...] (default auto)", shelf::app::CliHelpTier::Advanced},
         {"--spec-budget-policy P", "auto|concentrate|balanced (default auto)", shelf::app::CliHelpTier::Advanced},
         {"--vision", "accept SHLFMM01 image embeddings in serve mode (default off)", shelf::app::CliHelpTier::Advanced},
+        {"--vision-device auto|cpu", "Vision device selection (Mistral 5 uses CPU SHLFMM01)", shelf::app::CliHelpTier::Advanced},
         {"--prefix-cache-save-interval N", "checkpoint interval, multiple of 16 (default 4096)", shelf::app::CliHelpTier::Advanced},
         {"--prefix-cache-max-entries N", "maximum host checkpoints (default 128)", shelf::app::CliHelpTier::Advanced},
         {"--resolve-parallel", "print resolved TP JSON and exit", shelf::app::CliHelpTier::Advanced},
@@ -1011,6 +1012,8 @@ int compute(int argc, char** argv) {
         }
     }
     bool vision = false;
+    const char* vision_device_env = std::getenv("SHELF_VISION_DEVICE");
+    std::string vision_device = vision_device_env != nullptr ? vision_device_env : "auto";
     std::uint32_t max_concurrent_requests = 1u;
     std::uint32_t new_tokens = 32u;
     float arena_gib = 0.0f;
@@ -1113,6 +1116,15 @@ int compute(int argc, char** argv) {
             }
         } else if (arg == "--vision") {
             vision = true;
+        } else if (arg == "--vision-device") {
+            const char* value = need("--vision-device");
+            if (value == nullptr) return 2;
+            if (std::string_view(value) == "gpu") {
+                std::fprintf(stderr, "mistral5: --vision-device gpu is unsupported; use cpu or auto\n");
+                return 2;
+            }
+            if (std::string_view(value) != "auto" && std::string_view(value) != "cpu") return 2;
+            vision_device = value;
         } else if (arg == "--prefix-cache") {
             const char* v = need("--prefix-cache");
             if (!v || !parse_u32(v, enable_cache) || enable_cache > 1) return 2;
@@ -1220,6 +1232,10 @@ int compute(int argc, char** argv) {
     const bool kv_dtype_auto = (kv_dtype == "auto");
     if (arena_gib >= static_cast<double>(std::numeric_limits<std::size_t>::max()) / (1ull << 30)) return 2;
     if (vision && !serve_mode) return 2;
+    if (vision && vision_device != "auto" && vision_device != "cpu") {
+        std::fprintf(stderr, "mistral5: Vision requires --vision-device auto or cpu\n");
+        return 2;
+    }
     if (model_dir.empty()) {
         print_usage(stderr);
         return 2;

@@ -6,6 +6,7 @@ import io
 import json
 import struct
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,7 @@ from mistral5_mini_fixture import generate_mini_checkpoint, load_all_tensors
 from serverlib.chat_service import ChatService
 from serverlib.compute_client import ComputeCapabilities
 from serverlib.mistral5_vision import Mistral5VisionEncoder, PixtralConfig, encode_pixels
-from serverlib.vision_encoder import cleanup_mm_payload
+from serverlib.vision_encoder import BlockPerChannelInt8Linear, cleanup_mm_payload
 from shelf_chat.tekken import TekkenV15Tokenizer, expand_image_tokens
 from shelf_server import create_app
 
@@ -95,6 +96,43 @@ def test_pixtral_reference(mini):
     ref = x @ w["vision_language_adapter.w_out.weight"].T
     print("Pixtral max_abs_diff", float((actual - ref).abs().max()))
     torch.testing.assert_close(actual, ref, atol=4e-6, rtol=2e-5)
+
+
+def test_int8_bf16_parity_and_speed(mini):
+    root, tok = mini
+    cfg = PixtralConfig.read(root, tok)
+    weights = {k: v.float() for k, v in load_all_tensors(root).items()}
+    pixels = torch.randn(3, 56, 84, generator=torch.Generator().manual_seed(11))
+    reference = encode_pixels(pixels, cfg, weights)
+    linears = {}
+    nonlinear = {}
+    for key, value in weights.items():
+        if value.ndim == 2:
+            linears[key.replace(".", "_")] = BlockPerChannelInt8Linear(value, block_size=128)
+        else:
+            nonlinear[key] = value
+    quantized = encode_pixels(pixels, cfg, nonlinear, linears)
+    cosine = torch.nn.functional.cosine_similarity(
+        reference.flatten(), quantized.flatten(), dim=0).item()
+    rmse = (reference - quantized).square().mean().sqrt().item()
+    assert cosine >= 0.995
+    assert rmse < 0.1
+    bf16_weights = {k: v.bfloat16() for k, v in weights.items()}
+    bf16 = encode_pixels(pixels.bfloat16(), cfg, bf16_weights)
+    bf16_cosine = torch.nn.functional.cosine_similarity(
+        reference.flatten(), bf16.float().flatten(), dim=0).item()
+    assert bf16_cosine >= 0.995
+    timings = {}
+    for name, fn in (("fp32", lambda: encode_pixels(pixels, cfg, weights)),
+                     ("int8", lambda: encode_pixels(pixels, cfg, nonlinear, linears))):
+        for _ in range(2):
+            fn()
+        started = time.perf_counter()
+        for _ in range(5):
+            fn()
+        timings[name] = (time.perf_counter() - started) * 200.0
+    print("Mistral5 mini ViT fp32_ms=%.3f int8_ms=%.3f cos=%.6f rmse=%.6f bf16_cos=%.6f" % (
+        timings["fp32"], timings["int8"], cosine, rmse, bf16_cosine))
 
 
 def test_pixels_and_payload(mini, tmp_path):

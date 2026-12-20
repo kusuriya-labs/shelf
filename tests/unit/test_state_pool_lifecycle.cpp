@@ -240,15 +240,18 @@ void test_registration_rollback() {
     auto slots0 = take(SequenceSlotPool::create(arena, 1, 4));
     auto slots1 = take(SequenceSlotPool::create(arena, 1, 4));
     auto slots2 = take(SequenceSlotPool::create(arena, 1, 4));
+    auto slots3 = take(SequenceSlotPool::create(arena, 1, 4));
     auto g0 = take(GdnStatePool::create(arena, 1, {}));
     auto g1 = take(GdnStatePool::create(arena, 1, {}));
     auto g2 = take(GdnStatePool::create(arena, 1, {}));
+    auto g3 = take(GdnStatePool::create(arena, 1, {}));
     auto leader = take(create_paged_sequence_state(slots0, g0, kv, 4, nullptr));
     auto busy = take(slots2.allocate_handle());
     SampleBatch child({});
     runtime::MirrorRankPools ranks[] = {{0, nullptr, slots0, g0, kv, &child},
                                         {0, nullptr, slots1, g1, kv, &child},
-                                        {0, nullptr, slots2, g2, kv}};
+                                        {0, nullptr, slots2, g2, kv},
+                                        {0, nullptr, slots3, g3, kv}};
     runtime::SequenceMirrorMap mirrors;
     child.fail_release = true;
     require(!runtime::register_sequence_mirrors(mirrors, ranks, leader).ok() && mirrors.size() == 1 &&
@@ -256,9 +259,14 @@ void test_registration_rollback() {
     require(runtime::release_sequence_mirrors(mirrors, ranks, leader).ok() && mirrors.empty() &&
             slots1.num_used_slots() == 0 && child.release_calls == 3, "retry releases remaining child and mirror");
     require(slots2.release_handle(busy).ok(), "release unavailable rank");
+    leader.has_multimodal = true;
+    leader.mrope_delta = -2;
     require(runtime::register_sequence_mirrors(mirrors, ranks, leader).ok(), "register again using original handle");
     auto& states = mirrors.at(runtime::request_handle_key(leader.request_handle())).states;
-    require(states.size() == 2 && states[0].generation != leader.generation, "independent mirror generation");
+    for (const auto& replica : states) {
+        require(replica.has_multimodal && replica.mrope_delta == -2, "multimodal metadata on every TP rank");
+    }
+    require(states.size() == 3 && states[0].generation != leader.generation, "independent mirror generation");
     require(runtime::release_sequence_mirrors(mirrors, ranks, leader).ok() &&
             release_paged_sequence_state(leader, nullptr).ok(), "all registration resources released");
 }
@@ -428,6 +436,7 @@ void test_codec() {
 }
 
 extern "C" {
+hipError_t hipDeviceGetPCIBusId(char*, int, int) { return hipErrorInvalidDevice; }
 hipError_t hipGetDeviceCount(int* count) { *count = 1; return fail_device ? hipErrorUnknown : hipSuccess; }
 hipError_t hipGetDevicePropertiesR0600(hipDeviceProp_t* props, int) {
     std::strcpy(props->gcnArchName, "gfx1201");

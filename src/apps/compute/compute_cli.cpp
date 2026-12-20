@@ -193,8 +193,9 @@ void compute_usage(const char* prog, bool all) {
         {"--ngram-cache", "use standalone online n-gram drafting without MTP or DFlash2", CliHelpTier::Advanced},
         {"--ngram", "enable online n-gram / suffix speculative decoding", CliHelpTier::Advanced},
         {"--no-ngram", "disable online n-gram hybrid speculation", CliHelpTier::Advanced},
-        {"--vision", "enable native GPU vision encoder (also SHELF_VISION=1)", CliHelpTier::Advanced},
+        {"--vision", "enable vision input (also SHELF_VISION=1)", CliHelpTier::Advanced},
         {"--no-vision", "disable vision and override --vision / SHELF_VISION", CliHelpTier::Advanced},
+        {"--vision-device auto|gpu|cpu", "Vision execution device (default auto; SHELF_VISION_DEVICE=cpu)", CliHelpTier::Advanced},
         {"--ngram-drafts N", "maximum n-gram draft tokens per round (default 15)", CliHelpTier::Advanced},
         {"--ngram-min-match N", "minimum suffix match length (0 = auto)", CliHelpTier::Advanced},
         {"--ngram-max-match N", "maximum suffix match length (default 32)", CliHelpTier::Advanced},
@@ -536,6 +537,14 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             opt.vision = true;
         } else if (std::strcmp(argv[i], "--no-vision") == 0) {
             opt.no_vision = true;
+        } else if (std::strcmp(argv[i], "--vision-device") == 0 && i + 1 < argc) {
+            const char* value = argv[++i];
+            if (std::strcmp(value, "auto") != 0 && std::strcmp(value, "gpu") != 0 &&
+                std::strcmp(value, "cpu") != 0) {
+                fprintf(stderr, "bad --vision-device (expected auto, gpu, or cpu)\n");
+                return kComputeParseError;
+            }
+            opt.vision_device = value;
         } else if (std::strcmp(argv[i], "--ngram-drafts") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], ngram_drafts) || ngram_drafts == 0 ||
                 ngram_drafts > 64) {
@@ -875,6 +884,13 @@ int resolve_compute_parallel_options(ComputeOptions& opt) {
 }
 
 int validate_compute_options(const ComputeOptions& opt) {
+    if (compute_vision_enabled(opt) && opt.vision_device.empty()) {
+        const char* device = std::getenv("SHELF_VISION_DEVICE");
+        if (device && std::strcmp(device, "auto") && std::strcmp(device, "gpu") && std::strcmp(device, "cpu")) {
+            fprintf(stderr, "bad SHELF_VISION_DEVICE (expected auto, gpu, or cpu)\n");
+            return kComputeParseError;
+        }
+    }
     const auto& model_dir = opt.model_dir;
     const auto& input_ids_file = opt.input_ids_file;
     const auto& max_new_tokens = opt.max_new_tokens;

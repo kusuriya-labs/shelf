@@ -245,6 +245,8 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_SERVER_REQUEST_LOG` | 未設定 | server | 受信した HTTP リクエストログを書き出すファイルパス |
 | `SHELF_SERVER_TOKEN_LOG` | 未設定 | server | 生成トークンログを書き出すファイルパス |
 | `SHELF_VISION` | 未設定 | compute / server | `1` で Qwen4 Vision（画像入力）を有効化する（既定は OFF、`--no-vision` / `SHELF_DISABLE_VISION=1` が優先） |
+| `SHELF_VISION_DEVICE` | `auto` | compute / server | `cpu` で GPU ViT を使わずサーバーの CPU ViT と SHLFMM01 を使う。Qwen4 の `auto` と `gpu` は GPU 経路。Mistral 5 は `auto` と `cpu` のみ対応 |
+| `SHELF_VISION_CPU_DTYPE` | `auto` | server | CPU ViT の `auto\|fp32\|int8\|bf16` を指定する。`auto` は Mistral 5 では FP32、Qwen4 では AVX-512 BF16 対応時に BF16、それ以外は FP32 |
 | `SHELF_DISABLE_VISION` | 未設定 | compute / server | `1` で Vision を明示的に無効化する（`--vision` と `SHELF_VISION=1` を上書き） |
 | `SHELF_VISION_MAX_PIXELS` | `1003520` | server | Vision 前処理リサイズ後の 1 枚あたり最大画素数 |
 | `SHELF_VISION_MAX_IMAGES` | `16` | server | 1 リクエストあたりの最大画像枚数（上限 64） |

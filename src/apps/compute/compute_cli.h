@@ -113,6 +113,7 @@ struct ComputeOptions {
     bool no_ngram = false;
     bool vision = false;
     bool no_vision = false;
+    std::string vision_device;
     unsigned long ngram_drafts = 15;
     unsigned long ngram_min_match = 0;
     unsigned long ngram_max_match = 32;
@@ -156,6 +157,12 @@ inline bool compute_vision_enabled(const ComputeOptions& opt) {
     if (opt.vision) return true;
     const char* enable_env = std::getenv("SHELF_VISION");
     return enable_env != nullptr && std::strcmp(enable_env, "1") == 0;
+}
+
+inline bool compute_vision_cpu_enabled(const ComputeOptions& opt) {
+    if (!opt.vision_device.empty()) return opt.vision_device == "cpu";
+    const char* device_env = std::getenv("SHELF_VISION_DEVICE");
+    return device_env != nullptr && std::strcmp(device_env, "cpu") == 0;
 }
 
 void compute_usage(const char* prog, bool all = false);

@@ -49,9 +49,15 @@ def require_pil():
         raise RuntimeError("Pillow package is required when --vision is enabled") from exc
 
 
-def require_vision_dependencies() -> None:
+def require_vision_dependencies(*, cpu: bool = False) -> None:
     require_pil()
     _require_numpy()
+    if cpu:
+        try:
+            _require_torch()
+        except ImportError as exc:
+            raise RuntimeError("PyTorch is required for CPU vision") from exc
+        _require_safetensors()
 
 
 def _require_torch():
@@ -67,6 +73,102 @@ def _require_safetensors():
         return safe_open, save_safetensors
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("safetensors package is required for CPU Qwen4 vision fallback") from exc
+
+
+class PerChannelInt8Linear:
+    def __init__(self, weight, bias=None):
+        torch, _ = _require_torch()
+        w = weight.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if w.ndim != 2:
+            raise ValueError(f"INT8 linear weight must be 2D, got {tuple(w.shape)}")
+        scale = w.abs().amax(dim=1) / 127.0
+        scale = torch.where(scale > 0, scale, torch.ones_like(scale))
+        zero_points = torch.zeros(w.shape[0], dtype=torch.int64)
+        qweight = torch.quantize_per_channel(
+            w, scale, zero_points, dtype=torch.qint8, axis=0)
+        b = None if bias is None else bias.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        self.packed_params = torch.ops.quantized.linear_prepack(qweight, b)
+        self.in_features = int(w.shape[1])
+        self.out_features = int(w.shape[0])
+
+    def __call__(self, x):
+        torch, _ = _require_torch()
+        if x.shape[-1] != self.in_features:
+            raise ValueError(f"INT8 linear input has {x.shape[-1]} features, expected {self.in_features}")
+        leading = tuple(x.shape[:-1])
+        xf = x.to(device="cpu", dtype=torch.float32).reshape(-1, self.in_features).contiguous()
+        max_abs = xf.abs().amax(dim=1)
+        _, exponents = torch.frexp(max_abs)
+        min_exponent = int(exponents.min().item())
+        exponent_range = max(1, int(exponents.max().item()) - min_exponent + 1)
+        buckets = (exponents - min_exponent) * 32 // exponent_range
+        out = torch.empty((xf.shape[0], self.out_features), dtype=torch.float32)
+        for bucket in torch.unique(buckets):
+            indices = (buckets == bucket).nonzero().flatten()
+            grouped = xf.index_select(0, indices).contiguous()
+            out.index_copy_(
+                0, indices,
+                torch.ops.quantized.linear_dynamic(grouped, self.packed_params, reduce_range=False))
+        return out.reshape(*leading, self.out_features)
+
+
+class BlockPerChannelInt8Linear:
+    def __init__(self, weight, bias=None, block_size=256):
+        torch, _ = _require_torch()
+        w = weight.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if w.ndim != 2:
+            raise ValueError(f"INT8 linear weight must be 2D, got {tuple(w.shape)}")
+        if block_size <= 0:
+            raise ValueError("INT8 block size must be positive")
+        self.parts = []
+        self.bias = None if bias is None else bias.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        self.in_features = int(w.shape[1])
+        self.out_features = int(w.shape[0])
+        for start in range(0, self.in_features, block_size):
+            part = w[:, start:start + block_size]
+            scale = part.abs().amax(dim=1) / 127.0
+            scale = torch.where(scale > 0, scale, torch.ones_like(scale))
+            qweight = torch.round(part / scale[:, None]).clamp(-127, 127).to(torch.int8)
+            self.parts.append((qweight.t().contiguous(), scale.contiguous(), start, start + part.shape[1]))
+
+    def __call__(self, x):
+        torch, _ = _require_torch()
+        if x.shape[-1] != self.in_features:
+            raise ValueError(f"INT8 linear input has {x.shape[-1]} features, expected {self.in_features}")
+        leading = tuple(x.shape[:-1])
+        xf = x.to(device="cpu", dtype=torch.float32).reshape(-1, self.in_features).contiguous()
+        out = torch.zeros((xf.shape[0], self.out_features), dtype=torch.float32)
+        for qweight, scale, start, end in self.parts:
+            block = xf[:, start:end]
+            block_scale = block.abs().amax(dim=1) / 127.0
+            block_scale = torch.where(block_scale > 0, block_scale, torch.ones_like(block_scale))
+            qx = torch.round(block / block_scale[:, None]).clamp(-127, 127).to(torch.int8).contiguous()
+            out += torch.ops.aten._int_mm(qx, qweight).to(torch.float32) * (
+                block_scale[:, None] * scale[None, :])
+        if self.bias is not None:
+            out = out + self.bias[None, :]
+        return out.reshape(*leading, self.out_features)
+
+
+def resolve_vision_cpu_dtype(mode: str = "auto", *, mistral5: bool = False) -> str:
+    value = (mode or "auto").lower()
+    if value not in ("auto", "fp32", "float32", "f32", "int8", "bf16"):
+        raise ValueError(f"unsupported vision CPU dtype: {mode}")
+    if value == "int8":
+        return "int8"
+    if value in ("fp32", "float32", "f32"):
+        return "fp32"
+    if value == "bf16":
+        return "bf16"
+    if mistral5:
+        return "fp32"
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8")
+    except OSError:
+        cpuinfo = ""
+    flags = [set(line.partition(":")[2].split()) for line in cpuinfo.splitlines()
+             if line.partition(":")[0].strip() == "flags"]
+    return "bf16" if flags and all(f & {"avx512_bf16", "avx512bf16"} for f in flags) else "fp32"
 
 
 MM_PAYLOAD_MAGIC = b"SHLFMM01"
@@ -1027,11 +1129,15 @@ def _find_visual_shard_paths(model_dir: str) -> dict[str, Path]:
         try:
             idx = json.loads(index_path.read_text(encoding="utf-8"))
             wmap = idx.get("weight_map") or {}
-            found = {
-                k: root / fname
-                for k, fname in wmap.items()
-                if k.startswith("model.visual.") and (root / fname).is_file()
-            }
+            found = {}
+            for k, fname in wmap.items():
+                if not k.startswith("model.visual."):
+                    continue
+                path = Path(fname)
+                if path.is_absolute() or ".." in path.parts:
+                    return {}
+                if (root / path).is_file():
+                    found[k] = root / path
             if found:
                 return found
         except Exception:
@@ -1064,7 +1170,7 @@ def _vision_cache_path(model_dir: str, shard_paths: Sequence[Path]) -> Path:
     h.update(os.path.realpath(model_dir).encode("utf-8"))
     for p in sorted(set(shard_paths)):
         st = p.stat()
-        h.update(f"|{p.name}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
+        h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
     return cache_root / f"qwen4_vision_bf16_{h.hexdigest()[:16]}.safetensors"
 
 
@@ -1184,9 +1290,12 @@ def extract_or_load_vision_weights(
         out["merger.linear_fc2.bias"] = m2b
 
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_suffix(f".{os.getpid()}.tmp")
-        save_safetensors(out, str(tmp_path))
-        os.replace(tmp_path, cache_path)
+        tmp_path = cache_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        try:
+            save_safetensors(out, str(tmp_path))
+            os.replace(tmp_path, cache_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
         return out
     finally:
         handles.clear()
@@ -1285,8 +1394,18 @@ class _Qwen4VisionTower:
 
     def __init__(self, vcfg: VisionConfig, weights: dict[str, Any], dtype):
         torch, _ = _require_torch()
+        quantized = isinstance(dtype, str) and dtype.lower() == "int8"
         self.vcfg = vcfg
-        self.dtype = dtype
+        self.dtype = torch.float32 if quantized else dtype
+        self.int8_linears: dict[str, PerChannelInt8Linear] | None = {} if quantized else None
+        self.fp32_linears: dict[str, tuple[Any, Any]] = {}
+        fp32_keys: set[str] = set()
+        if quantized:
+            fp32_keys.add("patch")
+            fp32_blocks = min(8 if vcfg.depth >= 8 else 4, vcfg.depth)
+            for block_index in range(fp32_blocks):
+                for suffix in ("qkv", "proj", "fc1", "fc2"):
+                    fp32_keys.add(f"block_{block_index}_{suffix}")
         self.num_heads = vcfg.num_heads
         self.head_dim = vcfg.hidden_size // vcfg.num_heads
         self.num_grid_per_side = int(round(vcfg.num_position_embeddings ** 0.5))
@@ -1295,33 +1414,74 @@ class _Qwen4VisionTower:
         rot_dim = self.head_dim // 2
         self.inv_freq = 1.0 / (10000.0 ** (torch.arange(0, rot_dim, 2, dtype=torch.float32) / rot_dim))
 
-        self.patch_w = weights["patch_embed.proj.weight"].reshape(vcfg.hidden_size, -1).to(dtype).contiguous()
-        self.patch_b = weights["patch_embed.proj.bias"].to(dtype).contiguous()
-        self.pos_embed = weights["pos_embed.weight"].to(dtype).contiguous()
+        def add_int8(key, weight, bias=None):
+            if not quantized:
+                return
+            if key in fp32_keys:
+                self.fp32_linears[key] = (
+                    weight.detach().to(dtype=torch.float32).contiguous(),
+                    None if bias is None else bias.detach().to(dtype=torch.float32).contiguous(),
+                )
+            else:
+                self.int8_linears[key] = PerChannelInt8Linear(weight, bias)
+
+        patch_weight = weights["patch_embed.proj.weight"].reshape(vcfg.hidden_size, -1)
+        patch_bias = weights["patch_embed.proj.bias"]
+        add_int8("patch", patch_weight, patch_bias)
+        if quantized:
+            self.patch_w = None
+            self.patch_b = None
+        else:
+            self.patch_w = patch_weight.to(dtype).contiguous()
+            self.patch_b = patch_bias.to(dtype).contiguous()
+        self.pos_embed = weights["pos_embed.weight"].to(self.dtype).contiguous()
 
         self.blocks: list[dict[str, Any]] = []
         for i in range(vcfg.depth):
-            self.blocks.append({
-                "norm1_w": weights[f"blocks.{i}.norm1.weight"].to(dtype).contiguous(),
-                "norm1_b": weights[f"blocks.{i}.norm1.bias"].to(dtype).contiguous(),
-                "norm2_w": weights[f"blocks.{i}.norm2.weight"].to(dtype).contiguous(),
-                "norm2_b": weights[f"blocks.{i}.norm2.bias"].to(dtype).contiguous(),
-                "qkv_w": weights[f"blocks.{i}.attn.qkv.weight"].to(dtype).contiguous(),
-                "qkv_b": weights[f"blocks.{i}.attn.qkv.bias"].to(dtype).contiguous(),
-                "proj_w": weights[f"blocks.{i}.attn.proj.weight"].to(dtype).contiguous(),
-                "proj_b": weights[f"blocks.{i}.attn.proj.bias"].to(dtype).contiguous(),
-                "fc1_w": weights[f"blocks.{i}.mlp.linear_fc1.weight"].to(dtype).contiguous(),
-                "fc1_b": weights[f"blocks.{i}.mlp.linear_fc1.bias"].to(dtype).contiguous(),
-                "fc2_w": weights[f"blocks.{i}.mlp.linear_fc2.weight"].to(dtype).contiguous(),
-                "fc2_b": weights[f"blocks.{i}.mlp.linear_fc2.bias"].to(dtype).contiguous(),
-            })
+            block = {
+                "norm1_w": weights[f"blocks.{i}.norm1.weight"].to(self.dtype).contiguous(),
+                "norm1_b": weights[f"blocks.{i}.norm1.bias"].to(self.dtype).contiguous(),
+                "norm2_w": weights[f"blocks.{i}.norm2.weight"].to(self.dtype).contiguous(),
+                "norm2_b": weights[f"blocks.{i}.norm2.bias"].to(self.dtype).contiguous(),
+            }
+            if quantized:
+                add_int8(f"block_{i}_qkv", weights[f"blocks.{i}.attn.qkv.weight"],
+                         weights[f"blocks.{i}.attn.qkv.bias"])
+                add_int8(f"block_{i}_proj", weights[f"blocks.{i}.attn.proj.weight"],
+                         weights[f"blocks.{i}.attn.proj.bias"])
+                add_int8(f"block_{i}_fc1", weights[f"blocks.{i}.mlp.linear_fc1.weight"],
+                         weights[f"blocks.{i}.mlp.linear_fc1.bias"])
+                add_int8(f"block_{i}_fc2", weights[f"blocks.{i}.mlp.linear_fc2.weight"],
+                         weights[f"blocks.{i}.mlp.linear_fc2.bias"])
+            else:
+                block.update({
+                    "qkv_w": weights[f"blocks.{i}.attn.qkv.weight"].to(dtype).contiguous(),
+                    "qkv_b": weights[f"blocks.{i}.attn.qkv.bias"].to(dtype).contiguous(),
+                    "proj_w": weights[f"blocks.{i}.attn.proj.weight"].to(dtype).contiguous(),
+                    "proj_b": weights[f"blocks.{i}.attn.proj.bias"].to(dtype).contiguous(),
+                    "fc1_w": weights[f"blocks.{i}.mlp.linear_fc1.weight"].to(dtype).contiguous(),
+                    "fc1_b": weights[f"blocks.{i}.mlp.linear_fc1.bias"].to(dtype).contiguous(),
+                    "fc2_w": weights[f"blocks.{i}.mlp.linear_fc2.weight"].to(dtype).contiguous(),
+                    "fc2_b": weights[f"blocks.{i}.mlp.linear_fc2.bias"].to(dtype).contiguous(),
+                })
+            self.blocks.append(block)
 
-        self.merger_norm_w = weights["merger.norm.weight"].to(dtype).contiguous()
-        self.merger_norm_b = weights["merger.norm.bias"].to(dtype).contiguous()
-        self.merger_fc1_w = weights["merger.linear_fc1.weight"].to(dtype).contiguous()
-        self.merger_fc1_b = weights["merger.linear_fc1.bias"].to(dtype).contiguous()
-        self.merger_fc2_w = weights["merger.linear_fc2.weight"].to(dtype).contiguous()
-        self.merger_fc2_b = weights["merger.linear_fc2.bias"].to(dtype).contiguous()
+        self.merger_norm_w = weights["merger.norm.weight"].to(self.dtype).contiguous()
+        self.merger_norm_b = weights["merger.norm.bias"].to(self.dtype).contiguous()
+        add_int8("merger_fc1", weights["merger.linear_fc1.weight"],
+                 weights["merger.linear_fc1.bias"])
+        add_int8("merger_fc2", weights["merger.linear_fc2.weight"],
+                 weights["merger.linear_fc2.bias"])
+        if quantized:
+            self.merger_fc1_w = None
+            self.merger_fc1_b = None
+            self.merger_fc2_w = None
+            self.merger_fc2_b = None
+        else:
+            self.merger_fc1_w = weights["merger.linear_fc1.weight"].to(dtype).contiguous()
+            self.merger_fc1_b = weights["merger.linear_fc1.bias"].to(dtype).contiguous()
+            self.merger_fc2_w = weights["merger.linear_fc2.weight"].to(dtype).contiguous()
+            self.merger_fc2_b = weights["merger.linear_fc2.bias"].to(dtype).contiguous()
 
     def __call__(self, pixel_values, grid_thw: Sequence[tuple[int, int, int]]):
         return self.forward(pixel_values, grid_thw)
@@ -1336,7 +1496,15 @@ class _Qwen4VisionTower:
             return self._forward_impl(pixel_values, grid_thw, torch, F)
 
     def _forward_impl(self, pixel_values, grid_thw, torch, F):
-        hidden_states = F.linear(pixel_values.to(self.dtype), self.patch_w, self.patch_b)
+        def linear(key, x, weight=None, bias=None):
+            if key in self.fp32_linears:
+                fp32_weight, fp32_bias = self.fp32_linears[key]
+                return F.linear(x, fp32_weight, fp32_bias)
+            if self.int8_linears is not None:
+                return self.int8_linears[key](x)
+            return F.linear(x, weight, bias)
+
+        hidden_states = linear("patch", pixel_values.to(self.dtype), self.patch_w, self.patch_b)
 
         b_idx, b_w = _vision_bilinear_indices_and_weights(
             grid_thw, self.num_grid_per_side, self.vcfg.spatial_merge_size
@@ -1354,9 +1522,9 @@ class _Qwen4VisionTower:
         seq_len = hidden_states.shape[0]
         h_dim = self.vcfg.hidden_size
 
-        for blk in self.blocks:
+        for i, blk in enumerate(self.blocks):
             normed = F.layer_norm(hidden_states, (h_dim,), blk["norm1_w"], blk["norm1_b"], eps=1e-6)
-            qkv = F.linear(normed, blk["qkv_w"], blk["qkv_b"])
+            qkv = linear(f"block_{i}_qkv", normed, blk.get("qkv_w"), blk.get("qkv_b"))
             q, k, v = (
                 qkv.reshape(seq_len, 3, self.num_heads, self.head_dim)
                 .permute(1, 0, 2, 3)
@@ -1382,18 +1550,21 @@ class _Qwen4VisionTower:
                     dim=2,
                 )
             attn_out = attn_out.squeeze(0).transpose(0, 1).reshape(seq_len, h_dim)
-            hidden_states = hidden_states + F.linear(attn_out, blk["proj_w"], blk["proj_b"])
+            hidden_states = hidden_states + linear(
+                f"block_{i}_proj", attn_out, blk.get("proj_w"), blk.get("proj_b"))
 
             normed2 = F.layer_norm(hidden_states, (h_dim,), blk["norm2_w"], blk["norm2_b"], eps=1e-6)
-            mlp_h = F.gelu(F.linear(normed2, blk["fc1_w"], blk["fc1_b"]), approximate="tanh")
-            hidden_states = hidden_states + F.linear(mlp_h, blk["fc2_w"], blk["fc2_b"])
+            mlp_h = F.gelu(linear(
+                f"block_{i}_fc1", normed2, blk.get("fc1_w"), blk.get("fc1_b")), approximate="tanh")
+            hidden_states = hidden_states + linear(
+                f"block_{i}_fc2", mlp_h, blk.get("fc2_w"), blk.get("fc2_b"))
 
         merged = F.layer_norm(
             hidden_states, (h_dim,), self.merger_norm_w, self.merger_norm_b, eps=1e-6
         ).reshape(-1, self.merged_dim)
-        merged = F.linear(merged, self.merger_fc1_w, self.merger_fc1_b)
+        merged = linear("merger_fc1", merged, self.merger_fc1_w, self.merger_fc1_b)
         merged = F.gelu(merged, approximate="none")
-        merged = F.linear(merged, self.merger_fc2_w, self.merger_fc2_b)
+        merged = linear("merger_fc2", merged, self.merger_fc2_w, self.merger_fc2_b)
         return merged.to(torch.bfloat16).contiguous()
 
 
@@ -1416,11 +1587,13 @@ class Qwen4VisionEncoder:
         dtype=None,
         *,
         gpu_mode: bool = False,
+        cpu_dtype: str = "auto",
     ):
         self.model_dir = model_dir
         self.config = config
         self.gpu_mode = bool(gpu_mode)
         self._explicit_dtype = dtype
+        self.cpu_dtype = cpu_dtype
         self._lock = threading.Lock()
         self._tower: _Qwen4VisionTower | None = None
 
@@ -1431,9 +1604,20 @@ class Qwen4VisionEncoder:
             if self._tower is None:
                 torch, _ = _require_torch()
                 dt = self._explicit_dtype
-                if dt is None:
-                    env_dt = (os.environ.get("SHELF_VISION_DTYPE") or "bf16").lower()
-                    dt = torch.float32 if env_dt in ("fp32", "float32", "f32") else torch.bfloat16
+                if isinstance(dt, str):
+                    mode = dt
+                elif dt is None:
+                    mode = self.cpu_dtype
+                    if mode == "auto" and os.environ.get("SHELF_VISION_DTYPE"):
+                        mode = os.environ["SHELF_VISION_DTYPE"]
+                else:
+                    mode = None
+                if mode is not None:
+                    resolved = resolve_vision_cpu_dtype(mode)
+                    if resolved == "int8":
+                        dt = "int8"
+                    else:
+                        dt = torch.bfloat16 if resolved == "bf16" else torch.float32
                 weights = extract_or_load_vision_weights(self.model_dir, self.config)
                 self._tower = _Qwen4VisionTower(self.config, weights, dt)
         return self._tower

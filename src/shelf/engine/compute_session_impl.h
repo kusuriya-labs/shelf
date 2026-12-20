@@ -52,6 +52,7 @@ struct ComputeSession::Impl {
     std::string prefix_cache_error_;
     std::unique_ptr<models::ClefHeadSession> clef_head_;
     std::unique_ptr<models::VisionEncoderSession> vision_encoder_;
+    bool vision_available_ = false;
 
     runtime::LocalRuntime& local_runtime() {
         return borrowed_local_ != nullptr ? *borrowed_local_ : local_;

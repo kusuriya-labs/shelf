@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cstring>
-#include <fstream>
+#include <cstdio>
+#include <fcntl.h>
+#include <memory>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <limits>
 
 namespace shelf::engine {
@@ -78,25 +82,37 @@ bool load_mm_payload_host(
         return false;
     }
 
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) {
+    const int fd = path.find('\0') == std::string::npos
+        ? ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
+    if (fd < 0) {
         error_out = "failed to open mm_payload_path";
         return false;
     }
-    const std::streamoff total_off = f.tellg();
-    if (total_off < 40) {
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(::fdopen(fd, "rb"), std::fclose);
+    if (!file) {
+        ::close(fd);
+        error_out = "failed to open mm_payload stream";
+        return false;
+    }
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+        error_out = "mm_payload must be a regular file";
+        return false;
+    }
+    if (info.st_size < 40) {
         error_out = "mm_payload file truncated (header)";
         return false;
     }
-    const uint64_t total_bytes = static_cast<uint64_t>(total_off);
+    const uint64_t total_bytes = static_cast<uint64_t>(info.st_size);
     if (expected.max_payload_bytes > 0u && total_bytes > expected.max_payload_bytes) {
         error_out = "mm_payload exceeds maximum allowed byte size";
         return false;
     }
-
-    f.seekg(0);
+    const auto read_bytes = [&](void* dst, std::size_t size) {
+        return std::fread(dst, 1, size, file.get()) == size;
+    };
     char magic[8]{};
-    if (!f.read(magic, 8)) {
+    if (!read_bytes(magic, 8)) {
         error_out = "failed reading mm_payload magic";
         return false;
     }
@@ -111,7 +127,7 @@ bool load_mm_payload_host(
     if (is_v1) {
         constexpr uint64_t kHeaderBytes = 40u;
         uint32_t hdr[8]{};
-        if (!f.read(reinterpret_cast<char*>(hdr), 32)) {
+        if (!read_bytes(hdr, 32)) {
             error_out = "failed reading mm_payload header";
             return false;
         }
@@ -172,8 +188,7 @@ bool load_mm_payload_host(
         out.needs_gpu_encode = false;
 
         out.embed_positions.resize(num_embeds);
-        if (!f.read(reinterpret_cast<char*>(out.embed_positions.data()),
-                    static_cast<std::streamsize>(pos_bytes))) {
+        if (!read_bytes(out.embed_positions.data(), pos_bytes)) {
             error_out = "failed reading mm_payload embed_positions";
             return false;
         }
@@ -183,11 +198,14 @@ bool load_mm_payload_host(
 
         out.pos_3d.resize(static_cast<std::size_t>(mrope_elems));
         out.embeds_bf16.resize(static_cast<std::size_t>(emb_elems));
-        if (!f.read(reinterpret_cast<char*>(out.pos_3d.data()),
-                    static_cast<std::streamsize>(mrope_bytes)) ||
-            !f.read(reinterpret_cast<char*>(out.embeds_bf16.data()),
-                    static_cast<std::streamsize>(emb_bytes))) {
+        if (!read_bytes(out.pos_3d.data(), mrope_bytes) ||
+            !read_bytes(out.embeds_bf16.data(), emb_bytes)) {
             error_out = "failed reading mm_payload body";
+            return false;
+        }
+        if (std::any_of(out.embeds_bf16.begin(), out.embeds_bf16.end(),
+                        [](bf16_t value) { return (value.data & 0x7f80u) == 0x7f80u; })) {
+            error_out = "mm_payload non-finite embedding";
             return false;
         }
         return validate_mrope_positions(out, error_out);
@@ -203,7 +221,7 @@ bool load_mm_payload_host(
         return false;
     }
     uint32_t hdr[10]{};
-    if (!f.read(reinterpret_cast<char*>(hdr), 40)) {
+    if (!read_bytes(hdr, 40)) {
         error_out = "failed reading mm_payload v2 header";
         return false;
     }
@@ -300,8 +318,7 @@ bool load_mm_payload_host(
     out.patch_dim = patch_dim;
 
     out.embed_positions.resize(num_embeds);
-    if (!f.read(reinterpret_cast<char*>(out.embed_positions.data()),
-                static_cast<std::streamsize>(pos_bytes))) {
+    if (!read_bytes(out.embed_positions.data(), pos_bytes)) {
         error_out = "failed reading mm_payload v2 embed_positions";
         return false;
     }
@@ -310,8 +327,7 @@ bool load_mm_payload_host(
     }
 
     out.pos_3d.resize(static_cast<std::size_t>(mrope_elems));
-    if (!f.read(reinterpret_cast<char*>(out.pos_3d.data()),
-                static_cast<std::streamsize>(mrope_bytes))) {
+    if (!read_bytes(out.pos_3d.data(), mrope_bytes)) {
         error_out = "failed reading mm_payload v2 pos_3d";
         return false;
     }
@@ -319,8 +335,7 @@ bool load_mm_payload_host(
     if (!validate_mrope_positions(out, error_out)) return false;
 
     out.grid_thw.resize(static_cast<std::size_t>(grid_elems));
-    if (!f.read(reinterpret_cast<char*>(out.grid_thw.data()),
-                static_cast<std::streamsize>(grid_bytes))) {
+    if (!read_bytes(out.grid_thw.data(), grid_bytes)) {
         error_out = "failed reading mm_payload v2 grid_thw";
         return false;
     }
@@ -359,8 +374,7 @@ bool load_mm_payload_host(
     }
 
     out.pixel_values_bf16.resize(static_cast<std::size_t>(pix_elems));
-    if (!f.read(reinterpret_cast<char*>(out.pixel_values_bf16.data()),
-                static_cast<std::streamsize>(pix_bytes))) {
+    if (!read_bytes(out.pixel_values_bf16.data(), pix_bytes)) {
         error_out = "failed reading mm_payload v2 pixel_values";
         return false;
     }

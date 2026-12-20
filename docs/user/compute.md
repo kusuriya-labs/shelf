@@ -32,6 +32,8 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 画像重みを含むモデルで `mistral5 serve --vision` を指定すると、`generate` の `mm_payload_path` に [サーバー](server.md)が作成した SHLFMM01 ファイルを渡せる。`ready` と `pong` の `capabilities.vision_supported` が有効な場合に限る。入力 ID のうち `[IMG]`（10）の全位置に対応する BF16 埋め込みが必要で、区切りの 12 と 13 は置換しない。ファイルは要求完了まで保持する。画像付き要求はプレフィックスの検索と保存を行わない。単発実行と `forward_logits` はテキスト専用。
 
+Qwen4 の画像入力を `--vision` で有効にすると、 `--vision-device auto|gpu|cpu` を指定できる。既定の `auto`/`gpu` は rank 0 の GPU ViT と SHLFMM02 を使い、TP=1/2/4 で出力埋め込みを全ランクへ供給する。`cpu`（または `SHELF_VISION_DEVICE=cpu`）では GPU ViT を予約・ロードせず、サーバーが作成した SHLFMM01 を TP=1/2/4 で受理する。サーバー側の CPU 計算形式は `--vision-cpu-dtype auto|fp32|int8|bf16` で指定する。
+
 `mistral5 serve` は同じプロセスに続けて送った入力の先頭が一致すると、16 トークン単位で保存した状態を再利用する。既定は `--prefix-cache 1`。無効にするには `--prefix-cache 0` を指定する。`--prefix-cache-save-interval` は 0〜65536 の 16 の倍数（既定 4096）で、0 では入力末尾のページ境界だけに保存する。`--prefix-cache-max-entries` は 1〜65535（既定 128）。ホストメモリの上限は [環境変数](env_vars.md#mistral-5)で変更できる。
 
 `done` は要求ごとに、`stats` は生成要求の累計で、再利用したトークン数 `prefix_cache_hit_tokens`、新たに処理した数 `prefix_cache_miss_tokens`、ヒットした要求数 `prefix_cache_hits` を返す。`stats` の `prefix_cache_entries`、`prefix_cache_bytes`、`prefix_cache_evictions` は保持件数、ホスト側の計上量、退避した件数を示す。`kv.used_pages` には待機中のキャッシュも含み、そのうち実行中の要求が参照していないページ数を `kv.cached_pages` で確認できる。`reconfigure` は状態と累計を消去する。単発実行では再利用しない。
@@ -165,8 +167,9 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | Advanced | `--ngram-cache` | use standalone online n-gram drafting without MTP or DFlash2 |
 | Advanced | `--ngram` | enable online n-gram / suffix speculative decoding |
 | Advanced | `--no-ngram` | disable online n-gram hybrid speculation |
-| Advanced | `--vision` | enable native GPU vision encoder (also SHELF_VISION=1) |
+| Advanced | `--vision` | enable vision input (also SHELF_VISION=1) |
 | Advanced | `--no-vision` | disable vision and override --vision / SHELF_VISION |
+| Advanced | `--vision-device auto\|gpu\|cpu` | Vision execution device (default auto; SHELF_VISION_DEVICE=cpu) |
 | Advanced | `--ngram-drafts N` | maximum n-gram draft tokens per round (default 15) |
 | Advanced | `--ngram-min-match N` | minimum suffix match length (0 = auto) |
 | Advanced | `--ngram-max-match N` | maximum suffix match length (default 32) |

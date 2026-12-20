@@ -4,6 +4,7 @@
 #include "compute_session_impl.h"
 
 #include <shelf/models/loaded_model.h>
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
 #include <shelf/runtime/gpu_mcu/mcu_policy.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
@@ -350,8 +351,18 @@ struct MtpRequest {
 
 struct ScopedDeviceBuffer {
     void* ptr = nullptr;
+    int device_id = -1;
     ~ScopedDeviceBuffer() {
         if (ptr != nullptr) {
+            std::optional<shelf::gpu::ScopedDevice> device;
+            if (device_id >= 0) {
+                auto scope = shelf::gpu::ScopedDevice::create(device_id);
+                if (!scope.ok()) {
+                    std::fprintf(stderr, "VISION_BUFFER_DEVICE_ERROR: %s\n", scope.status().message().c_str());
+                    return;
+                }
+                device.emplace(scope.release());
+            }
             if (const hipError_t err = hipFree(ptr); err != hipSuccess) {
                 std::fprintf(stderr, "VISION_BUFFER_FREE_ERROR: %s\n", hipGetErrorString(err));
             }
@@ -1215,7 +1226,7 @@ struct ServeController::Impl {
         auto* tp = state.tp_coordinator_;
         std::vector<bf16_t> ple_buf;
         bool have_ple = false;
-        const bool ple_on = shelf::runtime::ple_prefetch_enabled() &&
+        const bool ple_on = !batch_has_mm && shelf::runtime::ple_prefetch_enabled() &&
                             target.external_input_stateless && target.external_prefix_restore;
         auto restore_ple_history = [&](MtpPendingPrefill& req, uint32_t count) -> shelf::Status {
             const std::span<const int32_t> span(req.input_tokens.data(), count);
@@ -1262,6 +1273,7 @@ struct ServeController::Impl {
                 const MtpPendingPrefill& req = *mtp.pending_prefill[idx];
                 const uint32_t prompt_len = static_cast<uint32_t>(req.input_tokens.size());
                 if (sim_pos[idx] >= prompt_len) continue;
+                if (req.mm_payload != nullptr) break;
                 const uint32_t next_end = shelf::runtime::mtp::mtp_prefill_chunk_end(
                     sim_pos[idx], prompt_len, next_budget,
                     req.tail_position, req.junction_position, req.hint_position);
@@ -1309,12 +1321,153 @@ struct ServeController::Impl {
         ScopedDeviceBuffer mm_rows_dev;
         ScopedDeviceBuffer mm_embeds_dev;
         ScopedDeviceBuffer mm_mrope_dev;
+        std::vector<std::unique_ptr<ScopedDeviceBuffer>> tp_mm_rows;
+        std::vector<std::unique_ptr<ScopedDeviceBuffer>> tp_mm_embeds;
+        std::vector<std::unique_ptr<ScopedDeviceBuffer>> tp_mm_mrope;
+        std::vector<shelf::runtime::ExecuteBatchOptions> tp_mm_opts;
         bool have_mm = false;
         if (exec_status.ok() && batch_has_mm) {
-            if (tp != nullptr || items.size() != 1u) {
+            if (items.size() != 1u) {
                 exec_status = shelf::Status::unsupported(
-                    "multimodal prefill requires single-GPU single-request batch",
+                    "multimodal prefill requires a single-request batch",
                     __FILE__, __LINE__);
+            } else if (tp != nullptr) {
+                const PrefillItem& mm_item = items[0];
+                MtpPendingPrefill& mm_req = *mtp.pending_prefill[mm_item.pending_idx];
+                MmPrefillPayload& pl = *mm_req.mm_payload;
+                MmPayloadHostData& hpl = pl.host;
+                auto& vision_rank0 = tp->rank(0);
+                if (hpl.needs_gpu_encode) {
+                    if (state.vision_encoder_ == nullptr) {
+                        exec_status = shelf::Status::unsupported(
+                            "SHLFMM02 payload requires native GPU vision encoder", __FILE__, __LINE__);
+                    } else {
+                        auto device_scope = shelf::gpu::ScopedDevice::create(vision_rank0.device_id());
+                        if (!device_scope.ok()) {
+                            exec_status = device_scope.status();
+                        } else {
+                            const std::size_t out_bytes =
+                                static_cast<std::size_t>(hpl.num_embeds) * hpl.hidden_size * sizeof(bf16_t);
+                            pl.embeds_bf16_dev.device_id = vision_rank0.device_id();
+                            hipError_t alloc_err = hipMalloc(&pl.embeds_bf16_dev.ptr, out_bytes);
+                            if (alloc_err != hipSuccess) {
+                                exec_status = shelf::Status::hip_error(
+                                    "vision output alloc", hipGetErrorString(alloc_err), __FILE__, __LINE__);
+                            } else {
+                                double vit_ms = 0.0;
+                                exec_status = state.vision_encoder_->encode(
+                                    hpl.pixel_values_bf16.data(), hpl.num_patches,
+                                    hpl.grid_thw.data(), hpl.num_images,
+                                    static_cast<bf16_t*>(pl.embeds_bf16_dev.ptr),
+                                    hpl.num_embeds, vision_rank0.stream(), &vit_ms);
+                                if (exec_status.ok()) {
+                                    fprintf(stderr,
+                                            "VISION_GPU_ENCODE rank=0 images=%u patches=%u embeds=%u encode_ms=%.2f\n",
+                                            hpl.num_images, hpl.num_patches, hpl.num_embeds, vit_ms);
+                                    fflush(stderr);
+                                    hipError_t sync_err = hipStreamSynchronize(vision_rank0.stream());
+                                    if (sync_err != hipSuccess) {
+                                        exec_status = shelf::Status::hip_error(
+                                            "vision output sync", hipGetErrorString(sync_err), __FILE__, __LINE__);
+                                    } else {
+                                        hpl.embeds_bf16.resize(
+                                            static_cast<std::size_t>(hpl.num_embeds) * hpl.hidden_size);
+                                        hipError_t copy_err = hipMemcpy(
+                                            hpl.embeds_bf16.data(), pl.embeds_bf16_dev.ptr, out_bytes,
+                                            hipMemcpyDeviceToHost);
+                                        if (copy_err != hipSuccess) {
+                                            exec_status = shelf::Status::hip_error(
+                                                "vision output broadcast copy", hipGetErrorString(copy_err),
+                                                __FILE__, __LINE__);
+                                        } else {
+                                            hpl.needs_gpu_encode = false;
+                                            std::vector<bf16_t>().swap(hpl.pixel_values_bf16);
+                                        }
+                                    }
+                                }
+                                hipError_t free_err = hipFree(pl.embeds_bf16_dev.ptr);
+                                pl.embeds_bf16_dev.ptr = nullptr;
+                                if (exec_status.ok() && free_err != hipSuccess) {
+                                    exec_status = shelf::Status::hip_error(
+                                        "vision output free", hipGetErrorString(free_err), __FILE__, __LINE__);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (exec_status.ok()) {
+                    const uint32_t take = mm_item.prompt_end - mm_item.prompt_begin;
+                    std::vector<uint32_t> chunk_rows;
+                    std::size_t first_embed = 0u;
+                    for (uint32_t ei = 0u; ei < hpl.num_embeds; ++ei) {
+                        const uint32_t p = hpl.embed_positions[ei];
+                        if (p >= mm_item.prompt_begin && p < mm_item.prompt_end) {
+                            if (chunk_rows.empty()) first_embed = static_cast<std::size_t>(ei) * hpl.hidden_size;
+                            chunk_rows.push_back(p - mm_item.prompt_begin);
+                        }
+                    }
+                    std::vector<uint32_t> chunk_mrope(static_cast<std::size_t>(3u) * take, 0u);
+                    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                        const uint32_t* src = hpl.pos_3d.data() +
+                            static_cast<std::size_t>(axis) * hpl.seq_len + mm_item.prompt_begin;
+                        std::memcpy(chunk_mrope.data() + static_cast<std::size_t>(axis) * take,
+                                    src, static_cast<std::size_t>(take) * sizeof(uint32_t));
+                    }
+                    const std::size_t mrope_bytes = chunk_mrope.size() * sizeof(uint32_t);
+                    tp_mm_opts.assign(static_cast<std::size_t>(tp->tp_size()), exec_opt);
+                    for (int r = 0; r < tp->tp_size(); ++r) {
+                        auto& rank = tp->rank(static_cast<std::size_t>(r));
+                        auto device_scope = shelf::gpu::ScopedDevice::create(rank.device_id());
+                        if (!device_scope.ok()) {
+                            exec_status = device_scope.status();
+                            break;
+                        }
+                        tp_mm_mrope.emplace_back(std::make_unique<ScopedDeviceBuffer>());
+                        tp_mm_mrope.back()->device_id = rank.device_id();
+                        tp_mm_rows.emplace_back(std::make_unique<ScopedDeviceBuffer>());
+                        tp_mm_rows.back()->device_id = rank.device_id();
+                        tp_mm_embeds.emplace_back(std::make_unique<ScopedDeviceBuffer>());
+                        tp_mm_embeds.back()->device_id = rank.device_id();
+                        hipError_t herr = hipMalloc(&tp_mm_mrope.back()->ptr, mrope_bytes);
+                        if (herr == hipSuccess) {
+                            herr = hipMemcpy(tp_mm_mrope.back()->ptr, chunk_mrope.data(), mrope_bytes,
+                                             hipMemcpyHostToDevice);
+                        }
+                        if (herr == hipSuccess && !chunk_rows.empty()) {
+                            const std::size_t rbytes = chunk_rows.size() * sizeof(uint32_t);
+                            herr = hipMalloc(&tp_mm_rows.back()->ptr, rbytes);
+                            if (herr == hipSuccess) {
+                                herr = hipMemcpy(tp_mm_rows.back()->ptr, chunk_rows.data(), rbytes,
+                                                 hipMemcpyHostToDevice);
+                            }
+                            if (herr == hipSuccess) {
+                                const auto bytes = chunk_rows.size() * hpl.hidden_size * sizeof(bf16_t);
+                                herr = hipMalloc(&tp_mm_embeds.back()->ptr, bytes);
+                                if (herr == hipSuccess) {
+                                    herr = hipMemcpy(tp_mm_embeds.back()->ptr, hpl.embeds_bf16.data() + first_embed,
+                                                     bytes, hipMemcpyHostToDevice);
+                                }
+                            }
+                        }
+                        if (herr != hipSuccess) {
+                            exec_status = shelf::Status::hip_error(
+                                "mm prefill TP upload", hipGetErrorString(herr), __FILE__, __LINE__);
+                            break;
+                        }
+                        auto& opt = tp_mm_opts[static_cast<std::size_t>(r)];
+                        opt.mrope_pos_3d = static_cast<const uint32_t*>(tp_mm_mrope.back()->ptr);
+                        opt.mrope_section[0] = hpl.mrope_section[0];
+                        opt.mrope_section[1] = hpl.mrope_section[1];
+                        opt.mrope_section[2] = hpl.mrope_section[2];
+                        if (!chunk_rows.empty()) {
+                            opt.mm_embed_rows = static_cast<const uint32_t*>(tp_mm_rows.back()->ptr);
+                            opt.mm_embeds = static_cast<const bf16_t*>(tp_mm_embeds.back()->ptr);
+                            opt.mm_embed_count = static_cast<uint32_t>(chunk_rows.size());
+                            opt.mm_embed_hidden = hpl.hidden_size;
+                        }
+                    }
+                    if (exec_status.ok()) have_mm = true;
+                }
             } else {
                 const PrefillItem& mm_item = items[0];
                 MtpPendingPrefill& mm_req = *mtp.pending_prefill[mm_item.pending_idx];
@@ -1478,7 +1631,8 @@ struct ServeController::Impl {
         } else if (exec_status.ok()) {
             std::vector<shelf::runtime::ExecuteBatchOptions> per_rank_opts;
             if (use_exec_opt && tp != nullptr) {
-                per_rank_opts.assign(std::max<uint32_t>(1u, tp->on_prefix_rank_count()), exec_opt);
+                if (have_mm) per_rank_opts = std::move(tp_mm_opts);
+                else per_rank_opts.assign(static_cast<std::size_t>(tp->tp_size()), exec_opt);
             }
             auto executed = tp != nullptr
                 ? (use_exec_opt ? tp->on_execute(batch, per_rank_opts.data()) : tp->on_execute(batch))
@@ -2476,22 +2630,12 @@ struct ServeController::Impl {
         auto sequence = std::make_unique<shelf::state::PagedSequenceState>(
             sequence_result.release());
         auto* tp = state.tp_coordinator_;
-        if (tp != nullptr) {
-            const shelf::Status mirror = tp->on_sequence_created(*sequence);
-            if (!mirror.ok()) {
-                outcome.code = "internal";
-                outcome.message = "tp mirror create failed: " + mirror.message();
-                (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
-                return outcome;
-            }
-        }
         const bool is_multimodal = !request.mm_payload_path.empty();
         std::unique_ptr<MmPrefillPayload> mm_payload;
         if (is_multimodal) {
             if (!vision_supported()) {
                 outcome.code = "invalid_argument";
                 outcome.message = "multimodal image requests are not supported in this configuration";
-                if (tp != nullptr) (void)tp->on_sequence_released(*sequence);
                 (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
                 return outcome;
             }
@@ -2499,7 +2643,7 @@ struct ServeController::Impl {
             MmPayloadExpectation expect{};
             expect.seq_len = static_cast<uint32_t>(request.input_ids.size());
             expect.hidden_size = state.executor().model.geometry.hidden_size;
-            expect.allow_v2 = (state.vision_encoder_ != nullptr);
+            expect.allow_v2 = (!state.config_.vision_cpu && state.vision_encoder_ != nullptr);
             expect.max_mrope_section_sum = state.executor().config.rope.rotary_dim / 2u;
             if (state.vision_encoder_ != nullptr) {
                 expect.expected_patch_dim = state.vision_encoder_->patch_dim();
@@ -2511,7 +2655,6 @@ struct ServeController::Impl {
                     request.mm_payload_path, expect, mm_payload->host, mm_err)) {
                 outcome.code = "invalid_argument";
                 outcome.message = mm_err;
-                if (tp != nullptr) (void)tp->on_sequence_released(*sequence);
                 (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
                 return outcome;
             }
@@ -2526,6 +2669,15 @@ struct ServeController::Impl {
             }
             sequence->mrope_delta = request.mrope_delta;
             sequence->has_multimodal = true;
+        }
+        if (tp != nullptr) {
+            const shelf::Status mirror = tp->on_sequence_created(*sequence);
+            if (!mirror.ok()) {
+                outcome.code = "internal";
+                outcome.message = "tp mirror create failed: " + mirror.message();
+                (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
+                return outcome;
+            }
         }
         uint32_t restored_tokens = 0u;
         uint8_t restore_tier = 0u;
@@ -2652,6 +2804,13 @@ struct ServeController::Impl {
             drafter.sequence->mrope_delta = request.mrope_delta;
             drafter.sequence->has_multimodal = is_multimodal;
         }
+        if (is_multimodal) {
+            for (auto& peer : drafter.peers) {
+                if (peer.sequence == nullptr) continue;
+                peer.sequence->mrope_delta = request.mrope_delta;
+                peer.sequence->has_multimodal = true;
+            }
+        }
         auto pending = std::make_unique<MtpPendingPrefill>();
         pending->external_id = external_request_id;
         pending->sequence = std::move(sequence);
@@ -2703,13 +2862,18 @@ struct ServeController::Impl {
     }
 
     bool vision_supported() const noexcept {
-        if (state.tp_coordinator_ != nullptr || state.config_.tp != 1u) {
+        const uint32_t tp_size = state.tp_coordinator_ != nullptr
+            ? static_cast<uint32_t>(state.tp_coordinator_->tp_size())
+            : state.config_.tp;
+        if (tp_size != 1u && tp_size != 2u && tp_size != 4u) {
             return false;
         }
         if (!mtp.enabled || config.dflash_enabled) {
             return false;
         }
-        if (state.vision_encoder_ == nullptr) {
+        if (state.config_.vision_cpu) {
+            if (!state.vision_available_) return false;
+        } else if (state.vision_encoder_ == nullptr) {
             return false;
         }
         const auto km = shelf::runtime::read_kernel_mode();
@@ -2720,13 +2884,16 @@ struct ServeController::Impl {
     }
 
     bool vision_gpu_active() const noexcept {
-        return vision_supported() && state.vision_encoder_ != nullptr;
+        return vision_supported() && !state.config_.vision_cpu && state.vision_encoder_ != nullptr;
     }
 
     shelf::Result<ServeAdmitResult> admit(const ServeRequestSpec& request,
                                            const ServePrefillHooks& hooks,
                                            std::vector<ServeEvent>& events) {
         ServeAdmitResult outcome;
+        const uint32_t vision_tp_size = state.tp_coordinator_ != nullptr
+            ? static_cast<uint32_t>(state.tp_coordinator_->tp_size())
+            : state.config_.tp;
         if (request.prefix_cache_save_hint != 0u &&
             request.prefix_cache_save_hint >= request.input_ids.size()) {
             outcome.code = "invalid_argument";
@@ -2746,8 +2913,8 @@ struct ServeController::Impl {
             }
             if (!vision_supported()) {
                 outcome.code = "invalid_argument";
-                if (state.tp_coordinator_ != nullptr || state.config_.tp != 1u) {
-                    outcome.message = "multimodal image requests require single-GPU (TP=1) serve mode";
+                if (vision_tp_size != 1u && vision_tp_size != 2u && vision_tp_size != 4u) {
+                    outcome.message = "multimodal image requests require TP=1, TP=2, or TP=4 serve mode";
                 } else if (config.dflash_enabled) {
                     outcome.message = "multimodal image requests are not supported with DFlash2";
                 } else if (!mtp.enabled) {

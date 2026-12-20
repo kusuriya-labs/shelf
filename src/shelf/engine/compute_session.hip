@@ -479,6 +479,8 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
                 state.config_.model_dir, text_config.hidden_size);
             if (!vplan_res.ok()) return vplan_res.status();
             vision_plan = vplan_res.value();
+            state.vision_available_ = vision_plan.enabled;
+            if (state.config_.vision_cpu) vision_plan.reserve_bytes = 0u;
         }
     }
 
@@ -582,6 +584,9 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     const std::size_t clef_reserve_bytes = clef_plan.reserve_bytes;
     const std::size_t vision_reserve_bytes = vision_plan.reserve_bytes;
 
+    if (vision_plan.enabled) {
+        fprintf(stderr, "MEMORY_PLAN vision_reserve_bytes=%zu\n", vision_reserve_bytes);
+    }
     if (auto_arena) {
         const std::size_t arena_free_now = state.arena_->capacity() - state.arena_->used();
         const std::size_t fixed_bytes =
@@ -757,7 +762,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         state.clef_head_ = clef_res.release();
     }
 
-    if (vision_plan.enabled) {
+    if (vision_plan.enabled && !state.config_.vision_cpu) {
         const auto v_t0 = std::chrono::steady_clock::now();
         auto venc_res = models::VisionEncoderSession::create(
             state.config_.model_dir, *state.arena_, state.stream(), text_config.hidden_size);
@@ -776,6 +781,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
 
     MemoryPlan final_plan = make_plan(
         state.local_.kv_pool().reserved_bytes(), physical_capacity_tokens);
+    final_plan.workspace += vision_reserve_bytes;
     final_plan.kv_vram_tokens =
         (state.local_.kv_pool().vram_num_pages() > 0u
              ? state.local_.kv_pool().vram_num_pages() - 1u
@@ -898,6 +904,19 @@ std::size_t ComputeSession::mtp_batch_requests(uint32_t num_drafts) const {
 Status ComputeSession::initialize_tensor_parallel() {
     Impl& state = *impl_;
     runtime::TpCoordinatorConfig tp_config;
+    uint32_t vision_hidden_size = 0u;
+    const char* vision_disable_env = state.config_.enable_vision ? std::getenv("SHELF_DISABLE_VISION") : nullptr;
+    const bool tp_vision_requested = state.borrowed_model_ == nullptr &&
+        state.config_.enable_vision &&
+        !(vision_disable_env != nullptr && std::strcmp(vision_disable_env, "1") == 0);
+    if (tp_vision_requested) {
+        auto vision_plan = models::VisionEncoderSession::plan_reserve(state.config_.model_dir);
+        if (!vision_plan.ok()) return vision_plan.status();
+        tp_config.enable_vision = vision_plan.value().enabled;
+        state.vision_available_ = tp_config.enable_vision;
+        vision_hidden_size = vision_plan.value().out_hidden_size;
+        if (!state.config_.vision_cpu) tp_config.vision_reserve_bytes = vision_plan.value().reserve_bytes;
+    }
     tp_config.model_dir = state.config_.model_dir;
     tp_config.devices = state.config_.devices;
     tp_config.tensor_parallel = state.config_.tp;
@@ -1024,6 +1043,28 @@ Status ComputeSession::initialize_tensor_parallel() {
 
     runtime::TpRankRuntime& rank0 = state.tp_coordinator_->rank(0);
     state.borrowed_local_ = &rank0.local();
+    if (tp_config.enable_vision && vision_hidden_size != rank0.geometry().hidden_size) {
+        return Status::unsupported("vision output width differs from text hidden size", __FILE__, __LINE__);
+    }
+    if (tp_config.enable_vision && !state.config_.vision_cpu) {
+        auto device_scope = shelf::gpu::ScopedDevice::create(rank0.device_id());
+        if (!device_scope.ok()) return device_scope.status();
+        const auto v_t0 = std::chrono::steady_clock::now();
+        auto venc_res = models::VisionEncoderSession::create(
+            state.config_.model_dir, rank0.arena(), rank0.stream(),
+            rank0.geometry().hidden_size);
+        if (!venc_res.ok()) return venc_res.status();
+        state.vision_encoder_ = venc_res.release();
+        const auto v_t1 = std::chrono::steady_clock::now();
+        const double v_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
+        fprintf(stderr,
+                "VISION_GPU_READY rank=0 weights_mib=%.2f workspace_mib=%.2f total_mib=%.2f load_ms=%.1f\n",
+                static_cast<double>(state.vision_encoder_->weights_arena_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(state.vision_encoder_->workspace_arena_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(state.vision_encoder_->total_arena_bytes()) / (1024.0 * 1024.0),
+                v_ms);
+        fflush(stderr);
+    }
 
     for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
         runtime::TpRankRuntime& rank =
@@ -1367,6 +1408,8 @@ Status ComputeSession::shutdown() {
         if (!st.ok()) return st;
     }
     first_error = release_requests();
+    state.vision_encoder_.reset();
+    state.vision_available_ = false;
 
     if (state.tp_coordinator_ != nullptr) {
         for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {

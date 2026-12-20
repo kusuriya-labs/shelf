@@ -115,12 +115,19 @@ def _pixels(image, size):
     return torch.from_numpy(rgb).permute(2, 0, 1).contiguous()
 
 
-def encode_pixels(pixels, c, weights):
+def encode_pixels(pixels, c, weights, linears=None):
     import torch
     import torch.nn.functional as F
 
     def norm(x, key):
         return F.rms_norm(x, (c.hidden_size,), weights[key + ".weight"], eps=1e-5)
+
+    def linear(key, x):
+        if linears is not None:
+            module = linears.get(key.replace(".", "_"))
+            if module is not None:
+                return module(x)
+        return F.linear(x, weights[key])
 
     patches = F.conv2d(pixels.unsqueeze(0), weights["vision_encoder.patch_conv.weight"], stride=c.patch_size)
     height, width = patches.shape[-2:]
@@ -134,39 +141,43 @@ def encode_pixels(pixels, c, weights):
     phase = torch.polar(torch.ones_like(angles), angles)
 
     def rotate(t):
-        pairs = torch.view_as_complex(t.reshape(-1, heads, dim // 2, 2))
-        return torch.view_as_real(pairs * phase[:, None]).flatten(2).transpose(0, 1)
+        pairs = torch.view_as_complex(t.to(torch.float32).reshape(-1, heads, dim // 2, 2))
+        return torch.view_as_real(pairs * phase[:, None]).flatten(2).transpose(0, 1).to(t.dtype)
 
     for i in range(c.num_hidden_layers):
         prefix = f"vision_encoder.transformer.layers.{i}."
         h = norm(x, prefix + "attention_norm")
         att = prefix + "attention."
-        q, k, v = (F.linear(h, weights[att + key + ".weight"]) for key in ("wq", "wk", "wv"))
+        q, k, v = (linear(att + key + ".weight", h) for key in ("wq", "wk", "wv"))
         v = v.view(-1, heads, dim).transpose(0, 1)
         a = F.scaled_dot_product_attention(rotate(q)[None], rotate(k)[None], v[None])
-        x = x + F.linear(a[0].transpose(0, 1).flatten(1), weights[att + "wo.weight"])
+        x = x + linear(att + "wo.weight", a[0].transpose(0, 1).flatten(1))
         h = norm(x, prefix + "ffn_norm")
         ff = prefix + "feed_forward."
-        gated = F.silu(F.linear(h, weights[ff + "w1.weight"])) * F.linear(h, weights[ff + "w3.weight"])
-        x = x + F.linear(gated, weights[ff + "w2.weight"])
+        gated = F.silu(linear(ff + "w1.weight", h)) * linear(ff + "w3.weight", h)
+        x = x + linear(ff + "w2.weight", gated)
 
     m = c.spatial_merge_size
     x = norm(x, "pre_mm_projector_norm").T.reshape(1, c.hidden_size, height, width)
     x = F.unfold(x, kernel_size=m, stride=m)[0].T
-    x = F.linear(x, weights["patch_merger.merging_layer.weight"])
-    x = F.gelu(F.linear(x, weights["vision_language_adapter.w_in.weight"]), approximate="tanh")
-    return F.linear(x, weights["vision_language_adapter.w_out.weight"])
+    x = linear("patch_merger.merging_layer.weight", x)
+    x = F.gelu(linear("vision_language_adapter.w_in.weight", x), approximate="tanh")
+    return linear("vision_language_adapter.w_out.weight", x)
 
 
 class Mistral5VisionEncoder:
-    def __init__(self, model_dir, tokenizer):
+    def __init__(self, model_dir, tokenizer, cpu_dtype="auto"):
         import cv2
         import torch
 
         root = Path(model_dir)
         self.config = PixtralConfig.read(root, tokenizer)
         self._files = _weight_paths(root, self.config)
+        self.cpu_dtype = vision.resolve_vision_cpu_dtype(cpu_dtype, mistral5=True)
+        self._int8_fp32_layers = (
+            1 if self.cpu_dtype == "int8" and self.config.num_hidden_layers >= 8 else 0)
         self._weights = None
+        self._linears = None
         self._lock = threading.Lock()
 
     def inspect_images(self, raw_images):
@@ -186,16 +197,33 @@ class Mistral5VisionEncoder:
         with self._lock, torch.inference_mode():
             if self._weights is None:
                 weights = {}
+                linears = {} if self.cpu_dtype == "int8" else None
                 for path, keys in self._files.items():
                     with safe_open(path, framework="pt", device="cpu") as shard:
                         for key in keys:
-                            weights[key] = shard.get_tensor(key).float()
+                            tensor = shard.get_tensor(key).to(
+                                torch.bfloat16 if self.cpu_dtype == "bf16" else torch.float32)
+                            if linears is not None and tensor.ndim == 2:
+                                layer_index = None
+                                marker = "vision_encoder.transformer.layers."
+                                if key.startswith(marker):
+                                    layer_index = int(key[len(marker):].split(".", 1)[0])
+                                if layer_index is not None and layer_index < self._int8_fp32_layers:
+                                    weights[key] = tensor
+                                else:
+                                    linears[key.replace(".", "_")] = vision.BlockPerChannelInt8Linear(
+                                        tensor, block_size=128)
+                            else:
+                                weights[key] = tensor
                 self._weights = weights
+                self._linears = linears
             outputs = []
             for item, size in zip(raw_images, plan.target_sizes, strict=True):
                 mime, raw = vision._normalize_image_item(item)
                 image = vision.decode_pil_image(raw, declared_media_type=mime, white_background=True)
-                outputs.append(encode_pixels(_pixels(image, size), self.config, self._weights))
+                pixels = _pixels(image, size).to(
+                    torch.bfloat16 if self.cpu_dtype == "bf16" else torch.float32)
+                outputs.append(encode_pixels(pixels, self.config, self._weights, self._linears))
             return vision.EncodedVisionResult(torch.cat(outputs), plan.grids, plan.tokens_per_image,
                                               (time.monotonic() - start) * 1000)
 

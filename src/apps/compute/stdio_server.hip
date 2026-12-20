@@ -358,7 +358,9 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"systemone", runtime.systemone_active()},
                     {"vision_supported", serve->vision_supported()},
                     {"vision_gpu", serve->vision_gpu_active()},
-                    {"vision_payload_format", serve->vision_gpu_active() ? "SHLFMM02" : "none"},
+                    {"vision_payload_format",
+                     serve->vision_gpu_active() ? "SHLFMM02"
+                                                : (serve->vision_supported() ? "SHLFMM01" : "none")},
                     {"batch_frames", true},
                 };
                 if (runtime.systemone_active()) {

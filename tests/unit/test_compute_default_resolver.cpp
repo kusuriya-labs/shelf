@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -413,12 +414,37 @@ void test_qwen35_manifest_and_other_families(const fs::path& root) {
     }
 }
 
+void test_vision_device_options() {
+    shelf::app::ComputeOptions opt{};
+    std::vector<char*> argv{
+        const_cast<char*>("shelf-compute"), const_cast<char*>("--vision-device"),
+        const_cast<char*>("cpu")};
+    check(shelf::app::parse_compute_options(3, argv.data(), opt) == shelf::app::kComputeParseOk,
+          "vision-device cpu parses");
+    check(shelf::app::compute_vision_cpu_enabled(opt), "vision-device cpu selects CPU");
+    opt.vision_device = "gpu";
+    check(!shelf::app::compute_vision_cpu_enabled(opt), "vision-device gpu selects GPU");
+    setenv("SHELF_VISION_DEVICE", "cpu", 1);
+    opt = shelf::app::ComputeOptions{};
+    check(shelf::app::compute_vision_cpu_enabled(opt), "SHELF_VISION_DEVICE=cpu selects CPU");
+    opt.vision_device = "auto";
+    check(!shelf::app::compute_vision_cpu_enabled(opt), "explicit auto overrides environment");
+    unsetenv("SHELF_VISION_DEVICE");
+    std::vector<char*> bad{
+        const_cast<char*>("shelf-compute"), const_cast<char*>("--vision-device"),
+        const_cast<char*>("invalid")};
+    shelf::app::ComputeOptions bad_opt{};
+    check(shelf::app::parse_compute_options(3, bad.data(), bad_opt) == shelf::app::kComputeParseError,
+          "vision-device rejects invalid value");
+}
+
 }
 
 int main() {
     shelf_test::ScopedTempDir temp_dir("shelf-compute-defaults-");
     if (!temp_dir.ok()) return 1;
     test_format_kv_dtype();
+    test_vision_device_options();
     test_qwen4_defaults_and_overrides(temp_dir.path());
     test_incomplete_checkpoints(temp_dir.path());
     test_qwen35_manifest_and_other_families(temp_dir.path());

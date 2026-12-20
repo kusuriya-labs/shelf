@@ -352,7 +352,10 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--prefill-decode-interval", str(opts.prefill_decode_interval)]
         return argv
     config = _load_model_config(opts.model_dir)
+    vision_device = getattr(opts, "vision_device", os.environ.get("SHELF_VISION_DEVICE", "auto"))
     if config.get("model_type") == "mistral5":
+        if resolve_vision_enabled(opts) and vision_device == "gpu":
+            raise SystemExit("Mistral 5 Vision は CPU / SHLFMM01 のみ対応です")
         max_seq_arg = "auto" if opts.max_seq_len in (None, "auto") else str(opts.max_seq_len)
         max_conc = int(getattr(opts, "max_concurrent_requests", 1))
         requested_drafts = getattr(opts, "mtp_drafts", None)
@@ -371,6 +374,7 @@ def build_compute_argv(opts) -> list[str]:
         ]
         if resolve_vision_enabled(opts):
             argv.append("--vision")
+            argv += ["--vision-device", vision_device]
         if getattr(opts, "mtp", None) is True:
             argv.append("--mtp")
         elif getattr(opts, "mtp", None) is False and requested_drafts is None:
@@ -451,6 +455,7 @@ def build_compute_argv(opts) -> list[str]:
         argv += ["--spec-budget-policy", opts.spec_budget_policy]
     if resolve_vision_enabled(opts):
         argv.append("--vision")
+        argv += ["--vision-device", vision_device]
     elif getattr(opts, "no_vision", False) or os.environ.get("SHELF_DISABLE_VISION") == "1":
         argv.append("--no-vision")
     if opts.no_ngram:
@@ -1181,7 +1186,7 @@ def power_of_two_value(value: str) -> int:
 
 _SERVER_BASIC_OPTIONS = frozenset({
     "--model-dir", "--model", "--host", "--port", "--api-key",
-    "--vision", "--no-vision", "--max-seq-len", "--max-num-batched-tokens",
+    "--vision", "--no-vision", "--vision-device", "--max-seq-len", "--max-num-batched-tokens",
     "--prefill-chunk", "--max-concurrent-requests", "--inference-budget-tokens",
     "--default-presence-penalty", "--arena-gib", "--device", "--data-parallel",
     "--tensor-parallel", "--kv-cache-dtype", "--page-tokens", "--prefix-cache",
@@ -1268,6 +1273,12 @@ def build_server_parser(basic_only: bool = False):
                         help="Qwen4 または Mistral 5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可）")
     parser.add_argument("--no-vision", action="store_true",
                         help="Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き）")
+    parser.add_argument("--vision-device", choices=("auto", "gpu", "cpu"),
+                        default=os.environ.get("SHELF_VISION_DEVICE", "auto"),
+                        help="Vision 実行場所: auto | gpu | cpu（既定 auto、SHELF_VISION_DEVICE も可）")
+    parser.add_argument("--vision-cpu-dtype", choices=("auto", "fp32", "int8", "bf16"),
+                        default=os.environ.get("SHELF_VISION_CPU_DTYPE", "auto"),
+                        help="CPU ViT の計算形式: auto | fp32 | int8 | bf16（既定 auto）")
     parser.add_argument("--compute", default=None, help="shelf-compute path")
 
     parser.add_argument("--max-seq-len", type=max_seq_len_value, default="auto",
@@ -1457,6 +1468,11 @@ def parse_args(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     parser = build_server_parser()
     opts = parser.parse_args(args)
+    if resolve_vision_enabled(opts):
+        if opts.vision_device not in ("auto", "gpu", "cpu"):
+            parser.error("SHELF_VISION_DEVICE must be auto, gpu, or cpu")
+        if opts.vision_cpu_dtype not in ("auto", "fp32", "int8", "bf16"):
+            parser.error("SHELF_VISION_CPU_DTYPE must be auto, fp32, int8, or bf16")
     if opts.api_key is not None and not _valid_api_key(opts.api_key):
         parser.error("--api-key / SHELF_API_KEY must contain only visible ASCII characters")
     tp_explicit = opts.tensor_parallel is not None
@@ -1704,7 +1720,7 @@ def _validate_model_dirs(opts) -> None:
 
     if resolve_vision_enabled(opts):
         try:
-            require_vision_dependencies()
+            require_vision_dependencies(cpu=getattr(opts, "vision_device", "auto") == "cpu")
         except RuntimeError as exc:
             raise SystemExit(str(exc)) from exc
 
@@ -1969,7 +1985,9 @@ async def _serve(opts) -> int:
         if is_mistral5 and compute.capabilities.vision_supported:
             from serverlib.mistral5_vision import Mistral5VisionEncoder
             try:
-                vision_encoder = await asyncio.to_thread(Mistral5VisionEncoder, opts.model_dir, processor)
+                vision_encoder = await asyncio.to_thread(
+                    Mistral5VisionEncoder, opts.model_dir, processor,
+                    getattr(opts, "vision_cpu_dtype", "auto"))
             except Exception:
                 await compute.shutdown()
                 raise
@@ -1979,7 +1997,9 @@ async def _serve(opts) -> int:
             vcfg = detect_vision_config(opts.model_dir)
             if vcfg is not None:
                 vision_gpu = bool(getattr(compute.capabilities, "vision_gpu", False))
-                vision_encoder = Qwen4VisionEncoder(opts.model_dir, vcfg, gpu_mode=vision_gpu)
+                vision_encoder = Qwen4VisionEncoder(
+                    opts.model_dir, vcfg, gpu_mode=vision_gpu,
+                    cpu_dtype=getattr(opts, "vision_cpu_dtype", "auto"))
                 vision_backend = "gpu_hip" if vision_gpu else "cpu"
                 _log(
                     f"Vision enabled ({vision_backend}, max_pixels={vcfg.max_pixels}, "

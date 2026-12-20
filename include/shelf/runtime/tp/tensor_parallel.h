@@ -120,6 +120,8 @@ struct TpRankRuntimeConfig {
     std::uint32_t target_hidden_tap_count = 0;
     std::uint32_t tp_combine_f32 = 0;
     bool emit_normed_token_hidden = false;
+    bool enable_vision = false;
+    std::size_t vision_reserve_bytes = 0u;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
     ::shelf::weights::ModelLoadOptions load_options;
     bool load_mtp_layers = false;
@@ -238,6 +240,8 @@ struct TpCoordinatorConfig {
     std::uint32_t tp_combine_f32 = 0;
     TpCombineBackend combine_backend = TpCombineBackend::Event;
     bool emit_normed_token_hidden = false;
+    bool enable_vision = false;
+    std::size_t vision_reserve_bytes = 0u;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
     ::shelf::weights::ModelLoadOptions load_options;
     bool load_mtp_layers = false;

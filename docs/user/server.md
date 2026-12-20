@@ -43,7 +43,7 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 
 ## Mistral 5 の画像入力
 
-画像重みを含む NemoChonk の配布版または [EXL3-INT8 版](quantize.md)で、`build/shelf-server --model-dir /path/to/model --device 0,1 --vision` のように起動する。Pillow、NumPy、`opencv-python-headless`、PyTorch（CPU 版で可）、`safetensors` が必要。画像重みは最初の画像要求で CPU に読み込み、FP32 で保持する。TP は 1、2、4 に対応し、内蔵 MTP の有無を問わない。
+画像重みを含む NemoChonk の配布版または [EXL3-INT8 版](quantize.md)で、`build/shelf-server --model-dir /path/to/model --device 0,1 --vision` のように起動する。Pillow、NumPy、`opencv-python-headless`、PyTorch（CPU 版で可）、`safetensors` が必要。実行場所は `--vision-device auto` または `cpu` を指定する。`gpu` には対応しない。画像重みは最初の画像要求で CPU に読み込み、`--vision-cpu-dtype auto|fp32|int8|bf16` で計算形式を選べる。`auto` は従来の FP32 を維持し、`int8` は 8 層以上のモデルで先頭 1 層を FP32 に残し、残りの linear weights を block size 128 の per-channel INT8 へ動的にパックする。INT8 はメモリ消費を抑えられるが、CPU によっては FP32 より遅くなる。TP は 1、2、4 に対応し、内蔵 MTP の有無を問わない。
 
 `GET /v1/meta` の `vision_supported` が `true` のとき、Chat Completions で次のように指定する。複数の画像とテキストを同じ配列に入れられる。URL の形式、画像形式、枚数と画素数の上限は下記の Qwen4 と共通。画像重みがない場合、画像入力が無効な場合、構造化出力の文法と併用する場合は HTTP 400 が返る。
 
@@ -55,9 +55,11 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 
 ## 画像入力（Qwen4 Vision / オプトイン）
 
-`--vision`（または環境変数 `SHELF_VISION=1`、`--no-vision` / `SHELF_DISABLE_VISION=1` で明示無効化）を指定し、ビジュアル重み（`model.visual.*`）を持つ Qwen4 系チェックポイントを単一 GPU（`TP=1`）・MTP 有効・DFlash2 無効・最適化ディスパッチ有効の構成で起動すると、`POST /v1/chat/completions` の `user` メッセージで `{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,..."}}` を受け付ける。
+`--vision`（または環境変数 `SHELF_VISION=1`、`--no-vision` / `SHELF_DISABLE_VISION=1` で明示無効化）を指定し、ビジュアル重み（`model.visual.*`）を持つ Qwen4 系チェックポイントを TP=1、2、4・MTP 有効・DFlash2 無効・最適化ディスパッチ有効の構成で起動すると、`POST /v1/chat/completions` の `user` メッセージで `{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,..."}}` を受け付ける。
 
-- **機能確認**: `GET /v1/models` の各モデル要素に `capabilities.vision`（compute が実際に画像を受理できるかどうか）を返す。未対応構成（`TP>1`・DFlash2・非 MTP・grammar/構造化出力併用・テキスト専用モデル）で画像を送ると、SSE ヘッダー送信前に HTTP 400 を返す。
+`--vision-device auto|gpu|cpu`（環境変数 `SHELF_VISION_DEVICE=cpu` も可）で実行場所を選べる。既定は GPU ViT で、TP=2/4 では rank 0 だけが ViT を保持して符号化し、BF16 の出力埋め込みを全ランクへ供給する。`cpu` では compute 側の GPU ViT を予約・ロードせず、サーバーの CPU ViT が SHLFMM01 の埋め込みを全ランクへ渡す。CPU 経路には PyTorch（CPU 版で可）と `safetensors` も必要。CPU の `--vision-cpu-dtype` は `auto|fp32|int8|bf16` で、AVX-512 BF16 非対応 CPU の `auto` は FP32 に切り替わる。INT8 はパッチ射影と先頭の transformer 層を FP32 に残し、残りを per-channel 量子化する。
+
+- **機能確認**: `GET /v1/models` の各モデル要素に `capabilities.vision`（compute が実際に画像を受理できるかどうか）を返す。未対応構成（`TP>4`・DFlash2・非 MTP・grammar/構造化出力併用・テキスト専用モデル）で画像を送ると、SSE ヘッダー送信前に HTTP 400 を返す。
 - **許可形式と安全性**: 外部 URL（`http://` / `https://` / `file://` 等）は SSRF 防止のため拒否する。許可 MIME は `image/png`、`image/jpeg`（`image/jpg`）、`image/webp`、`image/gif`、`image/bmp` で、実際の画像マジック／形式と宣言 MIME が一致しない場合は HTTP 400 で拒否する。アニメーション GIF / WebP は先頭フレーム（frame 0）のみを使用する。
 - **サイズ・展開上限**: HTTP 本文全体の上限は 16 MiB（単一画像のデコード後上限は 20 MiB だが、Base64 膨張により HTTP 経由では約 12 MiB 未満で先に本文上限 413 に達する）。RGB 展開前に画像ヘッダーを検査し、1 リクエストあたり既定で最大 16 枚（`SHELF_VISION_MAX_IMAGES`）、1 枚最大 3,600 万画素（`SHELF_VISION_MAX_IMAGE_SOURCE_PIXELS`）、合計最大 6,400 万画素（`SHELF_VISION_MAX_SOURCE_PIXELS`）、総パッチ数最大 16,384（`SHELF_VISION_MAX_PATCHES`）、および展開後プロンプト長が `max_seq_len` 未満であることを検証する。環境変数で上限を引き上げても、最大 64 枚、総パッチ数 65,536 までとする。上限超過や破損画像（Pillow の過大画像例外を含む）は HTTP 400 を返す。
 - **一時ファイル管理**: 前処理済みペイロードは 要求ごとの専用ディレクトリ（`0700`）内に排他的 `0600` で作成され、応答完了・エラー・クライアント切断・準備中キャンセルのいずれでも即時削除する。
@@ -155,6 +157,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | Basic | `--api-key API_KEY` | API キー認証を有効にする（環境変数 SHELF_API_KEY より優先） |
 | Basic | `--vision` | Qwen4 または Mistral 5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可） |
 | Basic | `--no-vision` | Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き） |
+| Basic | `--vision-device {auto,gpu,cpu}` | Vision 実行場所: auto \| gpu \| cpu（既定 auto、SHELF_VISION_DEVICE も可） |
 | Basic | `--compute COMPUTE` | shelf-compute path |
 | Basic | `--max-seq-len N\|auto` | max sequence length: auto \| N (default auto: sizes up to 131072 within model limit and available VRAM; PLaMo 3: 2048) |
 | Basic | `--max-num-batched-tokens MAX_NUM_BATCHED_TOKENS` | 1ステップのトークン数の上限。executor の行数もこの値から決まる（既定 8192） |
@@ -178,6 +181,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--dfly-dir DFLY_DIR` | Hy4 DFly2 のディレクトリ |
 | Advanced | `--dfly-drafts {2,3,4,5}` | Hy4 DFly2 draft tokens per round (default 4) |
 | Advanced | `--dfly-adaptive` | adaptively adjust Hy4 DFly2 draft tokens per round |
+| Advanced | `--vision-cpu-dtype {auto,fp32,int8,bf16}` | CPU ViT の計算形式: auto \| fp32 \| int8 \| bf16（既定 auto） |
 | Advanced | `--kv-pool-tokens KV_POOL_TOKENS` | Hy4 共有 KV ページプールの総 token 容量（未指定時は VRAM から自動算出） |
 | Advanced | `--prefill-decode-interval PREFILL_DECODE_INTERVAL` | prefill が N 回連続したら decode を優先する（既定 1、0 で無効） |
 | Advanced | `--large-context-tokens LARGE_CONTEXT_TOKENS` | prompt tokens above which the larger inference budget applies (default 262144) |

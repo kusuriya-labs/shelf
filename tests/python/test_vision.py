@@ -50,6 +50,7 @@ from serverlib.vision_encoder import (  # noqa: E402
     MM_PAYLOAD_VERSION,
     Qwen4VisionEncoder,
     VisionConfig,
+    _Qwen4VisionTower,
     cleanup_mm_payload,
     compute_mrope_positions,
     detect_vision_config,
@@ -59,6 +60,7 @@ from serverlib.vision_encoder import (  # noqa: E402
     preprocess_image_bytes_numpy,
     preprocess_images,
     preprocess_images_numpy,
+    resolve_vision_cpu_dtype,
     smart_resize,
     write_mm_payload,
     write_mm_payload_v2,
@@ -553,6 +555,14 @@ class VisionProtocolAndMathTests(unittest.TestCase):
                 self.assertFalse(shelf_server.resolve_vision_enabled(opts_default))
                 argv_default = shelf_server.build_compute_argv(opts_default)
                 self.assertNotIn("--vision", argv_default)
+                self.assertNotIn("--vision-device", argv_default)
+                for key in ("SHELF_VISION_DEVICE", "SHELF_VISION_CPU_DTYPE"):
+                    with mock.patch.dict(os.environ, {key: "invalid"}), self.assertRaises(SystemExit):
+                        shelf_server.parse_args(["--model-dir", mdir, "--vision"])
+                with mock.patch.dict(os.environ, {"SHELF_VISION_DEVICE": "cpu"}):
+                    cpu = shelf_server.parse_args(["--model-dir", mdir, "--vision"])
+                    with mock.patch.dict(sys.modules, {"torch": None}), self.assertRaisesRegex(SystemExit, "PyTorch"):
+                        shelf_server._validate_model_dirs(cpu)
 
                 opts_on = shelf_server.parse_args(["--model-dir", mdir, "--vision"])
                 self.assertTrue(shelf_server.resolve_vision_enabled(opts_on))
@@ -733,6 +743,98 @@ class VisionProtocolAndMathTests(unittest.TestCase):
         np.testing.assert_array_equal(our_pos, hf_pos[:, 0, :].numpy().astype(np.uint32))
         self.assertEqual(our_delta, int(hf_delta.item()))
         self.assertEqual(len(embed_positions), 256 + 96)
+
+    def test_qwen4_cpu_int8_parity_speed_and_cli(self):
+        torch.manual_seed(3)
+        hidden = 8
+        intermediate = 16
+        side = 4
+        merged = hidden * 4
+        cfg = VisionConfig(
+            depth=1, hidden_size=hidden, intermediate_size=intermediate, num_heads=2,
+            num_position_embeddings=side * side, out_hidden_size=hidden, patch_size=2,
+            spatial_merge_size=2, temporal_patch_size=1, in_channels=3,
+            image_token_id=10, vision_start_token_id=11, vision_end_token_id=12,
+            mrope_section=(1, 1, 0), min_pixels=1, max_pixels=100,
+            image_mean=(0.5, 0.5, 0.5), image_std=(0.5, 0.5, 0.5),
+        )
+
+        def linear(out_features, in_features):
+            return torch.randn(out_features, in_features) * 0.08, torch.randn(out_features) * 0.08
+
+        weights = {}
+        weights["patch_embed.proj.weight"], weights["patch_embed.proj.bias"] = linear(hidden, 12)
+        weights["pos_embed.weight"] = torch.randn(side * side, hidden) * 0.08
+        for name in ("norm1", "norm2"):
+            weights[f"blocks.0.{name}.weight"] = torch.ones(hidden)
+            weights[f"blocks.0.{name}.bias"] = torch.zeros(hidden)
+        for prefix, out_features, in_features in (
+            ("attn.qkv", 3 * hidden, hidden), ("attn.proj", hidden, hidden),
+            ("mlp.linear_fc1", intermediate, hidden), ("mlp.linear_fc2", hidden, intermediate),
+        ):
+            weights[f"blocks.0.{prefix}.weight"], weights[f"blocks.0.{prefix}.bias"] = linear(
+                out_features, in_features)
+        weights["merger.norm.weight"] = torch.ones(hidden)
+        weights["merger.norm.bias"] = torch.zeros(hidden)
+        weights["merger.linear_fc1.weight"], weights["merger.linear_fc1.bias"] = linear(merged, merged)
+        weights["merger.linear_fc2.weight"], weights["merger.linear_fc2.bias"] = linear(hidden, merged)
+        pixels = torch.randn(side * side, 12)
+        grids = [(1, side, side)]
+        reference = _Qwen4VisionTower(cfg, weights, torch.float32)(pixels, grids).float()
+        quantized = _Qwen4VisionTower(cfg, weights, "int8")(pixels, grids).float()
+        cosine = torch.nn.functional.cosine_similarity(
+            reference.flatten(), quantized.flatten(), dim=0).item()
+        rmse = (reference - quantized).square().mean().sqrt().item()
+        self.assertGreaterEqual(cosine, 0.995)
+        self.assertLess(rmse, 0.05)
+        timings = {}
+        for name, tower in (("fp32", _Qwen4VisionTower(cfg, weights, torch.float32)),
+                            ("int8", _Qwen4VisionTower(cfg, weights, "int8"))):
+            for _ in range(3):
+                tower(pixels, grids)
+            started = time.perf_counter()
+            for _ in range(10):
+                tower(pixels, grids)
+            timings[name] = (time.perf_counter() - started) * 100.0
+        print("Qwen4 tiny ViT fp32_ms=%.3f int8_ms=%.3f cos=%.6f rmse=%.6f" % (
+            timings["fp32"], timings["int8"], cosine, rmse))
+
+        with tempfile.TemporaryDirectory() as model_dir:
+            (Path(model_dir) / "config.json").write_text(
+                json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+            opts = shelf_server.parse_args([
+                "--model-dir", model_dir, "--vision", "--vision-device", "cpu",
+                "--vision-cpu-dtype", "int8",
+            ])
+            argv = shelf_server.build_compute_argv(opts)
+            self.assertIn("--vision-device", argv)
+            self.assertEqual(argv[argv.index("--vision-device") + 1], "cpu")
+
+    def test_vision_cpu_dtype_resolution_and_mistral5_device_argv(self):
+        with mock.patch("serverlib.vision_encoder.Path.read_text", return_value="flags: avx512bf16"):
+            self.assertEqual(resolve_vision_cpu_dtype("auto"), "bf16")
+        with mock.patch("serverlib.vision_encoder.Path.read_text", return_value="flags: avx512_bf16"):
+            self.assertEqual(resolve_vision_cpu_dtype("auto"), "bf16")
+        for flags in ("flags: avx512_bf16\nflags: avx2", "flags: avx512_vnni", "flags: avx2"):
+            with mock.patch("serverlib.vision_encoder.Path.read_text", return_value=flags):
+                self.assertEqual(resolve_vision_cpu_dtype("auto"), "fp32")
+        with mock.patch("serverlib.vision_encoder.Path.read_text", return_value="flags: avx512f"):
+            self.assertEqual(resolve_vision_cpu_dtype("auto"), "fp32")
+        self.assertEqual(resolve_vision_cpu_dtype("auto", mistral5=True), "fp32")
+
+        with tempfile.TemporaryDirectory() as model_dir:
+            (Path(model_dir) / "config.json").write_text(
+                json.dumps({"model_type": "mistral5"}), encoding="utf-8")
+            opts = shelf_server.parse_args([
+                "--model-dir", model_dir, "--vision", "--vision-device", "cpu",
+            ])
+            argv = shelf_server.build_compute_argv(opts)
+            self.assertEqual(argv[argv.index("--vision-device") + 1], "cpu")
+            gpu_opts = shelf_server.parse_args([
+                "--model-dir", model_dir, "--vision", "--vision-device", "gpu",
+            ])
+            with self.assertRaises(SystemExit):
+                shelf_server.build_compute_argv(gpu_opts)
 
 
 if __name__ == "__main__":

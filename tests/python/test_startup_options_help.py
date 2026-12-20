@@ -57,7 +57,10 @@ class TestStartupOptionsHelp(unittest.TestCase):
         basic = [action for action in groups["Basic options"]._group_actions
                  if action.dest not in ("help", "help_all")]
         debug = groups["Debug / experimental options"]._group_actions
-        self.assertEqual(len(basic), 25)
+        self.assertEqual(len(basic), 26)
+        self.assertIn("vision_device", {action.dest for action in basic})
+        advanced = groups["Advanced options"]._group_actions
+        self.assertIn("vision_cpu_dtype", {action.dest for action in advanced})
         self.assertEqual(len(debug), 9)
         opts = shelf_server.parse_args([
             "--model-dir", "models/unused", "--device", "0,1", "--dp", "1", "--tp", "2",

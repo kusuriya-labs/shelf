@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
     config.dflash2_model_dir = shelf::app::compute_dflash_enabled(opt)
         ? opt.dflash2_model_dir : std::string();
     config.enable_vision = shelf::app::compute_vision_enabled(opt);
+    config.vision_cpu = config.enable_vision && shelf::app::compute_vision_cpu_enabled(opt);
     config.mtp = opt.mtp;
     config.mtp_auto = opt.mtp_auto;
     config.mtp_serve = opt.serve_stdio;

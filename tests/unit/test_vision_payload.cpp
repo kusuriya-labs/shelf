@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -204,6 +205,21 @@ void test_payloads(const fs::path& tmp) {
         bool ok = load_mm_payload_host(p, exp, out, err);
         check(ok, "v1_valid", err);
         check(!out.needs_gpu_encode && out.num_embeds == 2u, "v1_valid_fields");
+        fs::create_symlink(p, tmp / "link");
+        check(!load_mm_payload_host(tmp / "link", exp, out, err), "v1_reject_symlink");
+        check(::mkfifo((tmp / "fifo").c_str(), 0600) == 0 &&
+              !load_mm_payload_host(tmp / "fifo", exp, out, err), "v1_reject_fifo");
+        auto limits = exp;
+        limits.max_payload_bytes = raw.size() - 1u;
+        check(!load_mm_payload_host(p, limits, out, err), "v1_reject_byte_limit");
+        raw.back() = 0x7fu;
+        raw[raw.size() - 2u] = 0x80u;
+        check(!load_mm_payload_host(write_temp_file(tmp, "v1_inf.bin", raw), exp, out, err),
+              "v1_reject_nonfinite");
+        raw.back() = 0u;
+        raw[40u + 8u + 23u * 4u] = 8u;
+        check(!load_mm_payload_host(write_temp_file(tmp, "v1_bad_axis.bin", raw), exp, out, err),
+              "v1_reject_bad_last_axis");
     }
 
     {

@@ -212,6 +212,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
         if (!private_status.ok()) return private_status;
     }
     const std::size_t used_after_weights = rank->arena().used();
+    const std::size_t vision_reserve_bytes = config.tp_rank == 0u ? config.vision_reserve_bytes : 0u;
     TpRankMemoryPlan plan;
     plan.target_weights = used_after_weights;
     plan.draft_weights = config.drafter_weights_bytes;
@@ -237,6 +238,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
     exec_config.target_hidden_tap_count = config.target_hidden_tap_count;
     exec_config.tp_combine_f32 = config.tp_combine_f32;
     exec_config.emit_normed_token_hidden = config.emit_normed_token_hidden;
+    exec_config.allocate_rope_positions = config.enable_vision;
     if (config.emit_normed_token_hidden) {
         const std::uint32_t width = rank->rank_model()->normed_token_hidden_width();
         if (width != 0u) exec_config.normed_token_hidden_width = width;
@@ -265,6 +267,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
                      gpu::format_gib(reserved).c_str(),
                      static_cast<unsigned>(exec_tokens));
     }
+    reserved += vision_reserve_bytes;
     plan.workspace = reserved;
     if (config.prefix_cache) {
         PrefixCacheConfig prefix_config;
@@ -414,6 +417,11 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
     budget_inputs.prefix_capture_bytes = plan.prefix_capture;
     budget_inputs.draft_runtime_bytes = plan.draft_runtime + plan.draft_weights;
     budget_inputs.mtp_reserve_bytes = plan.draft_runtime_mtp;
+    budget_inputs.optional_reserve_bytes = vision_reserve_bytes;
+    if (config.enable_vision) {
+        std::fprintf(stderr, "MEMORY_PLAN tp rank %u vision_reserve_bytes=%zu\n",
+                     static_cast<unsigned>(config.tp_rank), vision_reserve_bytes);
+    }
     if (budget_inputs.safety_margin_bytes == 0u) {
         budget_inputs.safety_margin_bytes = tp_rank_safety_margin_bytes();
     }
@@ -666,6 +674,8 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.target_hidden_taps = config.target_hidden_taps;
         rank_config.target_hidden_tap_count = config.target_hidden_tap_count;
         rank_config.emit_normed_token_hidden = config.emit_normed_token_hidden;
+        rank_config.enable_vision = config.enable_vision;
+        rank_config.vision_reserve_bytes = config.vision_reserve_bytes;
         rank_config.tp_combine_f32 = config.tp_combine_f32;
         rank_config.rope_profile = config.rope_profile;
         rank_config.build_rank_model = config.build_rank_model;

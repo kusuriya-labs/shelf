@@ -19,7 +19,7 @@ shelf-server
     ├── anthropic_protocol.py   Messages の入力検証と JSON 応答の変換
     ├── anthropic_service.py    Messages の SSE イベント生成
     ├── mistral5_vision.py      Pixtral の前処理・CPU 推論・SHLFMM01 書き込み
-    ├── vision_encoder.py       Qwen4 Vision 検証・前処理・3D M-RoPE・SHLFMM02 書込み
+    ├── vision_encoder.py       Qwen4 Vision 検証・前処理・3D M-RoPE・SHLFMM01/02 書き込み
     ├── chat_service.py         HF messages -> chat template -> compute -> response parser
     ├── replica_router.py       multi-replica DP router (prefix affinity + load balance)
     └── compute_client.py       asyncio native JSONL client
@@ -96,7 +96,7 @@ JSON と SSE の両方で `prepare_async` が画像ペイロードを登録す�
 
 ## Mistral 5 Vision と stdio ペイロード契約
 
-`--vision` を指定すると、compute は画像構成と全層の重み名を確認し、対応時に `vision_supported=true`、`vision_gpu=false`、`vision_payload_format=SHLFMM01` を通知する。サーバーは Tekken と画像設定の一致、重みの形と型を検査する。テキストのみの起動では画像重みを展開しない。
+`--vision` を指定すると、compute は画像構成と全層の重み名を確認し、対応時に `vision_supported=true`、`vision_gpu=false`、`vision_payload_format=SHLFMM01` を通知する。サーバーは Tekken と画像設定の一致、重みの形と型を検査する。`--vision-cpu-dtype` で FP32・BF16・per-channel INT8 を選択でき、テキストのみの起動では画像重みを展開しない。
 
 - Tekken v15 はテキストの後に画像が 1 枚だけある場合に画像を先頭へ移す。複数画像では入力順を維持する。画像ごとに、統合後の列数の `[IMG]`（10）と行末の `[IMG_BREAK]`（12）を繰り返し、最後の区切りを `[IMG_END]`（13）に替える。事前の長さ検査には区切りを含める。
 - 白背景の RGB を OpenCV の面積補間で変換する。各成分を 255 で割り、平均 (0.48145466, 0.4578275, 0.40821073)、標準偏差 (0.26862954, 0.26130258, 0.27577711) で正規化する。各画像を独立に処理し、2 次元 RoPE では偶数番の周波数を行、奇数番を列に割り当てる。正規化後にチャネルごとに 2 × 2 パッチをまとめ、線形射影と tanh 近似の GELU を使うアダプターを通す。
@@ -106,10 +106,13 @@ JSON と SSE の両方で `prepare_async` が画像ペイロードを登録す�
 
 Vision は既定で無効であり、`--vision`（または `SHELF_VISION=1`、`--no-vision` / `SHELF_DISABLE_VISION=1` で上書き）で明示的に有効化する。無効時は ViT 重み・作業領域および `DeviceBatchContextStorage.rope_positions` を確保せず、サーバー側も Pillow / NumPy を import しない。
 
-- `ping` 応答の `capabilities` に `vision_supported`（boolean）、`vision_gpu`（boolean）、`vision_payload_format`（`"SHLFMM02"` / `"none"`）を返す。`vision_supported=true` は単一 GPU（`TP=1`）・MTP 有効・DFlash2 無効・最適化ディスパッチ有効・GPU ViT ロード済みのすべてを満たす場合のみ通知する。
+- `ping` 応答の `capabilities` に `vision_supported`（boolean）、`vision_gpu`（boolean）、`vision_payload_format`（`"SHLFMM02"` / `"SHLFMM01"` / `"none"`）を返す。`vision_supported=true` は TP=1/2/4・MTP 有効・DFlash2 無効・最適化ディスパッチ有効で、GPU 経路では GPU ViT ロード済み、CPU 経路では対応する Vision 設定が検出された場合に通知する。
+- `--vision-device cpu` では compute 側の GPU ViT アリーナを確保せず、SHLFMM01 の BF16 埋め込みを全ランクで受理する。GPU 経路の TP=2/4 では rank 0 だけが ViT を保持し、符号化後の BF16 埋め込みをホスト経由で各ランクのデバイスバッファへ供給する。他ランクに ViT 重みは配置しない。画像の prefill は要求ごとに分け、各チャンクの画像行と 3 軸の位置を切り出す。検証した `mrope_delta` と画像フラグは全ランクのシーケンスと MTP ドラフターに引き継ぐ。
+- CPU ViT の `--vision-cpu-dtype` は `auto|fp32|int8|bf16` を共通指定する。Qwen4 の `auto` は AVX-512 BF16 非対応 CPU で FP32 を選択する。Qwen4 の INT8 はパッチ射影と、深さ 8 以上では先頭 8 層・未満では先頭 4 層（層数を超えない）を FP32 に残し、残りの linear を per-channel 重み＋動的活性化量子化で実行する。Mistral 5 の `auto` は既存の FP32 を維持し、8 層以上のモデルの INT8 では先頭 1 層を FP32 に残し、残りの linear weights を block size 128 の per-channel INT8 に pack する。
 - `generate` リクエストのオプション欄として `mm_payload_path`（文字列）と `mrope_delta`（32 ビット符号付き整数）を受け付ける。3 軸の各位置は入力系列長未満とし、最大位置に 1 を足した値は入力系列長と `mrope_delta` の和に一致させる。セクションの合計は回転次元の半分以下とする。未対応構成や grammar 併用時は生成前に `invalid_argument` で拒否し、マルチモーダル系列は単一・複数要求の GPU-MCU 経路から除外する。
 - GPU ViT はパッチ射影の FP32 出力を QKV 用の作業領域に一時保存する。バイアスを加えた射影と補間した位置埋め込みをそれぞれ BF16 に丸めてから加算する。BF16 入力の GEMM が 512 行以上で 64 行の倍数でない場合、64 行単位の部分と末尾を分け、各出力型の要素単位で書き込み位置を進める。
 - `SHLFMM02` バイナリ（48 バイトヘッダー + `embed_positions` + `pos_3d` + `grid_thw` + BF16 `pixel_values`）は確保・H2D・起動前に `load_mm_payload_host` が桁あふれ検査付きで全セクション境界・モデル出力幅・パッチ寸法・グリッド積和・厳密単調増加の位置配列を検証する。サーバーは要求ごとの専用 `0700` ディレクトリに排他的 `0600` で作成し、準備中キャンセルや失敗時を含め単一所有者として確実に削除する。
+- `SHLFMM01` は CPU ViT が生成した `[num_vision_tokens, hidden_size]` の BF16 埋め込みと 3D M-RoPE を格納する。読み込み時は通常ファイルに限定し、末尾のシンボリックリンクと非有限の埋め込みを拒否する。CPU オフロードでは V2 を受理せず、TP=1/2/4 の各ランクが同じ埋め込みを自分の作業領域へアップロードする。画像付き要求はプレフィックスキャッシュを利用せず、テキスト専用起動ではペイロードと RoPE 作業領域を確保しない。
 
 ## Unsupported
 
@@ -229,4 +232,4 @@ compute は request が完了するたびに stderr へ 1 行を出す。server 
 - `Full JSON Schema semantics` は保証しない。非 strict tool の schema は chat template へ
   説明として渡すだけである。strict tool は対応する subset を生成時に制約する。
 - embeddings / audio / realtime API / TLS termination /
-  multi-model hot loading は対象外。Qwen4 Vision は単一 GPU MTP（`TP=1`・DFlash2/grammar 非併用・Chat Completions または Messages の base64 画像）のオプトイン構成のみ対応する。
+  multi-model hot loading は対象外。Qwen4 Vision は MTP 有効（`TP=1/2/4`・DFlash2/grammar 非併用・Chat Completions または Messages の base64 画像）のオプトイン構成のみ対応する。
