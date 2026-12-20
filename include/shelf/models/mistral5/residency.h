@@ -448,6 +448,8 @@ struct RankWorkspace {
     bf16_t* mtp_x = nullptr;
     bf16_t* mtp_residual = nullptr;
     bf16_t* mtp_hidden_out = nullptr;
+    bf16_t* mtp_proposal_q = nullptr;
+    Mistral5BatchDescriptor* mtp_proposal_desc = nullptr;
     float* logits_f32 = nullptr;
     bf16_t* tp_reduce_buf = nullptr;
     float* tp_argmax_vals = nullptr;
@@ -601,6 +603,8 @@ KvAutoTrimPlan plan_rank_kv_pages_and_arena(
     std::uint32_t per_slot_local_pages,
     std::size_t free_vram_bytes,
     std::uint32_t tp_size) noexcept;
+
+std::uint32_t compute_dsa_score_rows(std::uint32_t max_batch_rows, std::uint32_t score_stride) noexcept;
 
 RankVramBreakdown estimate_rank_vram_breakdown(
     const Mistral5Config& config,

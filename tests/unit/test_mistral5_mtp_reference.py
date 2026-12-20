@@ -154,6 +154,41 @@ def test_mistral5_cpp_vs_pytorch_target_and_mtp_depth3_parity(tmp_path: Path) ->
     assert proc_sp.returncode == 0, f"Sparse MTP depth=1..3 parity failed:\n{proc_sp.stdout}\n{proc_sp.stderr}"
 
 
+def test_mistral5_mtp_history_pruning_reference_matrix(tmp_path: Path) -> None:
+    model_dir = tmp_path / "mini_mtp_history_pruning"
+    m5fix.generate_mini_checkpoint(model_dir, seed=123, include_mtp=True, dsa_topk=4)
+    for total_rows in (1, 2, 4, 8, 32, 128):
+        tokens = [1] + [65 + (i % 20) for i in range(total_rows - 1)]
+        full = m5fix.reference_forward_with_mtp(model_dir, tokens, depth=3, return_history=True)
+        for proposal_rows in range(0, min(3, total_rows) + 1):
+            pruned = m5fix.reference_forward_with_mtp(
+                model_dir,
+                tokens,
+                depth=3,
+                history_proposal_rows=proposal_rows,
+                return_history=True,
+            )
+            torch.testing.assert_close(pruned["target_logits"], full["target_logits"], atol=1e-5, rtol=1e-5)
+            assert pruned["first_token"] == full["first_token"]
+            for key in ("core_k", "core_v", "index_k"):
+                torch.testing.assert_close(
+                    pruned["history"][key], full["history"][key], atol=1e-5, rtol=1e-5
+                )
+            if proposal_rows == 0:
+                assert pruned["mtp_logits"] == [] and pruned["mtp_tokens"] == []
+                continue
+            torch.testing.assert_close(
+                pruned["history"]["hidden_out"][-proposal_rows:],
+                full["history"]["hidden_out"][-proposal_rows:],
+                atol=2e-5,
+                rtol=2e-5,
+            )
+            assert len(pruned["mtp_logits"]) == len(full["mtp_logits"]) == 3
+            assert pruned["mtp_tokens"] == full["mtp_tokens"]
+            for pruned_logits, full_logits in zip(pruned["mtp_logits"], full["mtp_logits"]):
+                torch.testing.assert_close(pruned_logits, full_logits, atol=2e-4, rtol=2e-4)
+
+
 def test_mistral5_mtp_feeds_post_norm_final_hidden(tmp_path: Path) -> None:
     cpu_bin = _find_mistral5_cpu_binary()
     if cpu_bin is None:

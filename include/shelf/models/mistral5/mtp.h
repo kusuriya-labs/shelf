@@ -186,6 +186,33 @@ hipError_t launch_mtp_gather_rows_bf16(
     std::uint32_t dim,
     hipStream_t stream);
 
+hipError_t launch_mtp_gather_tail_rows_bf16(
+    const bf16_t* src,
+    bf16_t* dst,
+    std::uint32_t num_rows,
+    std::uint32_t first_row,
+    std::uint32_t dim,
+    hipStream_t stream);
+
+hipError_t launch_mtp_scatter_rows_bf16(
+    const bf16_t* src,
+    const std::uint32_t* row_indices,
+    std::uint32_t first_row,
+    bf16_t* dst,
+    std::uint32_t num_rows,
+    std::uint32_t dim,
+    hipStream_t stream);
+
+hipError_t launch_mtp_make_proposal_desc(
+    const Mistral5BatchDescriptor* src_batch,
+    const std::int32_t* token_ids,
+    std::uint32_t base_pos,
+    std::uint32_t rows,
+    std::uint32_t num_lanes,
+    std::uint32_t slot_id,
+    Mistral5BatchDescriptor* dst,
+    hipStream_t stream);
+
 hipError_t launch_mtp_gather_slot_prev_hidden_bf16(
     const bf16_t* slot_prev_hidden,
     const Mistral5BatchDescriptor* batch_desc,

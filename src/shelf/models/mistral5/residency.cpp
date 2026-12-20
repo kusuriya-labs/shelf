@@ -526,16 +526,16 @@ Status allocate_state_pool(
     return Status::make_ok();
 }
 
-std::uint32_t compute_dsa_score_rows(std::uint32_t max_batch_rows, std::uint32_t score_stride) noexcept {
+std::uint32_t compute_dsa_score_rows_impl(std::uint32_t max_batch_rows, std::uint32_t score_stride) noexcept {
     if (score_stride == 0u) return max_batch_rows;
-    constexpr std::size_t kMaxScoreFloats = 8u * 1024u * 1024u;
+    constexpr std::size_t kMaxScoreFloats = 16u * 1024u * 1024u;
+    if (score_stride > kMaxScoreFloats) return 0u;
     if (static_cast<std::size_t>(max_batch_rows) * score_stride <= kMaxScoreFloats) {
         return max_batch_rows;
     }
-    const std::uint32_t raw_cap = static_cast<std::uint32_t>(
-        std::max<std::size_t>(1u, kMaxScoreFloats / score_stride));
-    const std::uint32_t aligned_cap = raw_cap >= 32u ? (raw_cap & ~31u)
-        : (raw_cap >= 16u ? (raw_cap & ~15u) : raw_cap);
+    const std::uint32_t raw_cap = static_cast<std::uint32_t>(kMaxScoreFloats / score_stride);
+    const std::uint32_t aligned_cap = raw_cap >= 64u ? (raw_cap & ~63u)
+        : (raw_cap >= 32u ? (raw_cap & ~31u) : (raw_cap >= 16u ? (raw_cap & ~15u) : raw_cap));
     return std::min(max_batch_rows, std::max(1u, aligned_cap));
 }
 
@@ -651,6 +651,9 @@ Status allocate_workspace(
         const std::uint32_t dsa_topk_cfg = std::max(cfg.dsa.topk, cfg.mtp.dsa.topk);
         const std::size_t topk = std::min<std::size_t>(dsa_topk_cfg, dcp.global_max_seq_len);
         if (eff_dsa.enabled) {
+            if (ws.dsa_score_rows == 0u) {
+                return Status::invalid_argument("mistral5: DSA score stride exceeds the 64 MiB slice limit", __FILE__, __LINE__);
+            }
             st = alloc_b(M * D, ws.dsa_q_normed); if (!st.ok()) return st;
             st = alloc_b(M * dsa_n_heads * dsa_head_dim, ws.dsa_q); if (!st.ok()) return st;
             st = alloc_b(M * dsa_head_dim, ws.dsa_k); if (!st.ok()) return st;
@@ -885,6 +888,10 @@ Status allocate_workspace(
         st = alloc_b(M * D, ws.mtp_x); if (!st.ok()) return st;
         st = alloc_b(M * D, ws.mtp_residual); if (!st.ok()) return st;
         st = alloc_b(M * D, ws.mtp_hidden_out); if (!st.ok()) return st;
+        st = alloc_b(M * tp.local_attn_heads * cfg.head_dim, ws.mtp_proposal_q); if (!st.ok()) return st;
+        auto proposal_desc = alloc_typed<Mistral5BatchDescriptor>(arena, 1u);
+        if (!proposal_desc.ok()) return proposal_desc.status();
+        ws.mtp_proposal_desc = proposal_desc.value();
         st = alloc_f(M * 2u, ws.mtp_top2_vals); if (!st.ok()) return st;
         st = alloc_i(M * 2u, ws.mtp_top2_ids); if (!st.ok()) return st;
     }
@@ -915,6 +922,10 @@ std::size_t estimate_mxfp8_matrix_bytes(std::size_t rows, std::size_t cols) noex
     return rp * kp + rows * (kp / 32u + 1u);
 }
 
+}
+
+std::uint32_t compute_dsa_score_rows(std::uint32_t max_batch_rows, std::uint32_t score_stride) noexcept {
+    return compute_dsa_score_rows_impl(max_batch_rows, score_stride);
 }
 
 RankVramBreakdown estimate_rank_vram_breakdown(
@@ -1175,6 +1186,8 @@ RankVramBreakdown estimate_rank_vram_breakdown(
         config.dsa.enabled ? config.dsa.topk : 0u, mtp_active && config.mtp.dsa.enabled ? config.mtp.dsa.topk : 0u));
     if (mtp_active) {
         ws_est += static_cast<std::size_t>(max_batch_rows) * (6u * D * sizeof(bf16_t) + 16u);
+        ws_est += static_cast<std::size_t>(max_batch_rows) * tp.local_attn_heads * config.head_dim * sizeof(bf16_t);
+        ws_est += sizeof(Mistral5BatchDescriptor);
         ws_est += static_cast<std::size_t>(conc) * kGdpSnapshotSlots * D * sizeof(bf16_t);
     }
     if (config.num_attn_layers > 0u || mtp_active) {
@@ -1216,6 +1229,11 @@ RankVramBreakdown estimate_rank_vram_breakdown(
                                static_cast<std::size_t>(tp.local_shared_hidden)}), 32u));
         ws_est += kernel::mxfp8_act_codes_bytes(max_batch_rows, max_k) +
                   kernel::mxfp8_act_scales_bytes(max_batch_rows, max_k);
+    }
+    if (has_index && score_stride != 0u && dsa_score_rows == 0u) {
+        out.workspace_bytes = SIZE_MAX;
+        out.total_bytes = SIZE_MAX;
+        return out;
     }
     out.workspace_bytes = ws_est + sizeof(BatchArgmax);
     if (tp.tp_size > 1u) {

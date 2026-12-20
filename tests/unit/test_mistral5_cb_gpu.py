@@ -30,7 +30,7 @@ def _find_shelf_compute_binary() -> Path | None:
 
 
 class _ServeSession:
-    def __init__(self, binary: Path, model_dir: Path, extra_args: list[str]) -> None:
+    def __init__(self, binary: Path, model_dir: Path, extra_args: list[str], env: dict[str, str] | None = None) -> None:
         cmd = [
             str(binary),
             "mistral5",
@@ -52,6 +52,7 @@ class _ServeSession:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            env={**os.environ, **(env or {})},
         )
         self._buf = b""
         ev = self.read_event()
@@ -332,6 +333,57 @@ def test_mistral5_cb_mxfp4_single_and_batch_greedy(tmp_path: Path) -> None:
     os.environ.get("SHELF_RUN_MISTRAL5_GPU_TESTS") != "1",
     reason="GPU スケジューラー経由で SHELF_RUN_MISTRAL5_GPU_TESTS=1 を指定する",
 )
+def test_mistral5_mtp_pruning_full_parity(tmp_path: Path) -> None:
+    binary = _find_shelf_compute_binary()
+    if binary is None:
+        pytest.skip("shelf-compute が未ビルド")
+    model_dir = tmp_path / "mini_mtp_pruning_parity"
+    params = m5fix.generate_mini_checkpoint(
+        model_dir, seed=123, include_mtp=True, dsa_topk=16,
+        expert_latent_dim=128, expert_hidden_dim=128,
+    )
+    vocab = int(params["vocab_size"])
+    scenarios = [
+        ("single", 1, [{
+            "op": "generate", "id": "single", "temperature": 0.0, "ignore_eos": True,
+            "input_ids": [1] + [(11 * j + 3) % (vocab - 8) + 4 for j in range(31)],
+            "max_new_tokens": 20,
+        }]),
+        ("batch", 4, [{
+            "op": "generate", "id": f"batch-{i}", "temperature": 0.0, "ignore_eos": True,
+            "input_ids": [1] + [(19 * i + 5 * j) % (vocab - 8) + 4 for j in range(23 + (i % 3) * 5)],
+            "max_new_tokens": 20,
+        } for i in range(4)]),
+    ]
+    for name, concurrency, requests in scenarios:
+        observed = {}
+        for mode in ("on", "off"):
+            cli = _ServeSession(
+                binary, model_dir,
+                ["--max-concurrent-requests", str(concurrency), "--mtp-drafts", "3", "--dyn-k", "off"],
+                env={"SHELF_MISTRAL5_MTP_PRUNING": mode},
+            )
+            try:
+                tokens, dones = cli.run_batch(requests)
+                observed[mode] = (tokens, dones)
+            finally:
+                stderr = cli.close()
+            assert "SERVE_POOL_USAGE kv=0 seq=0 gdn=0" in stderr
+        assert observed["on"][0] == observed["off"][0], f"{name}: target tokens differ"
+        for request in requests:
+            rid = request["id"]
+            on_stats = observed["on"][1][rid]["mtp_stats"]
+            off_stats = observed["off"][1][rid]["mtp_stats"]
+            for key in ("draft_tokens", "accepted_tokens"):
+                assert on_stats[key] == off_stats[key], (
+                    f"{name}/{rid}: {key} differs: on={on_stats[key]} off={off_stats[key]}"
+                )
+
+
+@pytest.mark.skipif(
+    os.environ.get("SHELF_RUN_MISTRAL5_GPU_TESTS") != "1",
+    reason="GPU スケジューラー経由で SHELF_RUN_MISTRAL5_GPU_TESTS=1 を指定する",
+)
 def test_mistral5_rotg4_and_mtp_fp8_e2e(tmp_path: Path) -> None:
     binary = _find_shelf_compute_binary()
     if binary is None:
@@ -361,11 +413,11 @@ def test_mistral5_rotg4_and_mtp_fp8_e2e(tmp_path: Path) -> None:
         for i in range(16)
     ]
     modes = [
-        ([], "rotg4:k4v4:s16", "fp8"),
+        ([], "rotg4:k4v4:s16", "bf16"),
         (["--kv-cache-dtype", "auto", "--mtp-kv-cache-dtype", "bf16"], "rotg4:k4v4:s16", "bf16"),
         (["--kv-cache-dtype", "fp8"], "fp8", "bf16"),
-        (["--kv-cache-dtype", "rotg4:k4v4"], "rotg4:k4v4:s16", "fp8"),
-        (["--kv-cache-dtype", "rotg4:k5v4:s16"], "rotg4:k5v4:s16", "fp8"),
+        (["--kv-cache-dtype", "rotg4:k4v4"], "rotg4:k4v4:s16", "bf16"),
+        (["--kv-cache-dtype", "rotg4:k5v4:s16"], "rotg4:k5v4:s16", "bf16"),
         (["--kv-cache-dtype", "rotg4:k4v4", "--mtp-kv-cache-dtype", "rotg4:k4v4"], "rotg4:k4v4:s16", "rotg4:k4v4:s16"),
         (["--kv-cache-dtype", "fp8", "--mtp-kv-cache-dtype", "fp8"], "fp8", "fp8"),
         (["--kv-cache-dtype", "rotg4", "--mtp-kv-cache-dtype", "bf16"], "rotg4:k4v4:s16", "bf16"),

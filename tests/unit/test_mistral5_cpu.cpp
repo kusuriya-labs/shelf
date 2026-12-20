@@ -1408,6 +1408,78 @@ int main(int argc, char** argv) {
     }
 
     {
+        ctx.check(compute_dsa_score_rows(64u, 1048576u) == 16u,
+                  "64 MiB DSA slice doubles the 1M-context row capacity");
+        ctx.check(compute_dsa_score_rows(128u, 131072u) == 128u &&
+                      compute_dsa_score_rows(128u, 262144u) == 64u &&
+                      compute_dsa_score_rows(128u, 200000u) == 64u,
+                  "DSA score slice honors the 64-row alignment and exact budget boundary");
+        ctx.check(compute_dsa_score_rows(128u, 8192u) == 128u &&
+                      compute_dsa_score_rows(128u, 0u) == 128u &&
+                      compute_dsa_score_rows(1u, 16777217u) == 0u,
+                  "DSA score slice preserves short inputs and rejects an unsupported stride");
+        for (const std::uint32_t r : {1u, 32u, 64u, 128u}) {
+            ctx.check(compute_dsa_score_rows(r, 8192u) == r &&
+                          compute_dsa_score_rows(r, 131072u) == r &&
+                          compute_dsa_score_rows(r, 1048576u) == std::min(r, 16u) &&
+                          compute_dsa_score_rows(r, 262144u) == std::min(r, 64u),
+                      "DSA 64 MiB boundary matrix C/R=" + std::to_string(r));
+        }
+
+        const std::uint32_t rows = 65u;
+        const std::uint32_t stride = 257u;
+        const std::uint32_t nh = 2u;
+        const std::uint32_t hd = 8u;
+        const std::uint32_t topk = 17u;
+        std::vector<float> q(rows * nh * hd);
+        std::vector<float> w(rows * nh);
+        std::vector<float> k(stride * hd);
+        for (std::uint32_t i = 0u; i < q.size(); ++i) {
+            q[i] = static_cast<float>((i * 17u + 3u) % 29u) * 0.25f - 2.0f;
+        }
+        for (std::uint32_t i = 0u; i < w.size(); ++i) {
+            w[i] = static_cast<float>((i * 11u) % 13u) * 0.125f;
+        }
+        for (std::uint32_t i = 0u; i < k.size(); ++i) {
+            k[i] = static_cast<float>((i * 7u + 5u) % 31u) * 0.5f - 3.0f;
+        }
+        for (std::uint32_t d = 0u; d < hd; ++d) {
+            k[33u * hd + d] = k[17u * hd + d];
+            k[49u * hd + d] = k[17u * hd + d];
+        }
+        std::vector<float> ref_scores;
+        std::vector<std::int32_t> ref_indices;
+        std::vector<std::uint32_t> ref_counts;
+        cpu_ref::dsa_scores_and_topk(q.data(), w.data(), k.data(), 0u, rows, nh, hd, topk,
+                                     ref_scores, ref_indices, ref_counts);
+        std::vector<std::int32_t> chunk_indices(rows * topk, -1);
+        std::vector<std::uint32_t> chunk_counts(rows, 0u);
+        bool scores_match = true;
+        for (std::uint32_t r0 = 0u; r0 < rows; r0 += 7u) {
+            const std::uint32_t count = std::min(7u, rows - r0);
+            std::vector<float> scores;
+            std::vector<std::int32_t> indices;
+            std::vector<std::uint32_t> counts;
+            cpu_ref::dsa_scores_and_topk(q.data() + static_cast<std::size_t>(r0) * nh * hd,
+                                         w.data() + static_cast<std::size_t>(r0) * nh,
+                                         k.data(), r0, count, nh, hd, topk, scores, indices, counts);
+            for (std::uint32_t r = 0u; r < count; ++r) {
+                chunk_counts[r0 + r] = counts[r];
+                for (std::uint32_t m = 0u; m < topk; ++m) {
+                    chunk_indices[(r0 + r) * topk + m] = indices[r * topk + m];
+                }
+                for (std::uint32_t j = 0u; j < r0 + r + 1u; ++j) {
+                    const float a = ref_scores[(r0 + r) * rows + j];
+                    const float b = scores[r * (r0 + count) + j];
+                    if (a != b) scores_match = false;
+                }
+            }
+        }
+        ctx.check(chunk_counts == ref_counts && chunk_indices == ref_indices && scores_match,
+                  "chunked DSA scoring and top-k exactly match the monolithic reference");
+    }
+
+    {
         TempDir td("mini_tp");
         write_synthetic_mini_checkpoint(td.path, false);
 
@@ -3217,8 +3289,10 @@ int main(int argc, char** argv) {
                     const auto scalar = estimate_rank_vram_breakdown(
                         other, plan, 4096u, 64u, false, DcpMode::Off, 1u, true);
                     ctx.check(!use_replicated_tp2_wmma(other, plan) &&
-                              split.workspace_bytes == scalar.workspace_bytes + 64u * 16u * 257u * sizeof(float),
-                              "TP=2 replicated MQA reserves both partial outputs and LSE");
+                              split.workspace_bytes == scalar.workspace_bytes +
+                                  64u * 16u * 257u * sizeof(float) +
+                                  64u * plan.local_attn_heads * (256u - 128u) * sizeof(shelf::bf16_t),
+                              "TP=2 replicated MQA reserves partial outputs, LSE, and proposal Q");
                     for (const std::uint32_t seq : {262144u, 524288u, 1048576u}) {
                         const auto br = estimate_rank_vram_breakdown(
                             exl3_325, tp2.value(), seq, 64u, false, DcpMode::On, 1u, /*include_mtp_kv=*/true);
@@ -3735,11 +3809,16 @@ int main(int argc, char** argv) {
                 ctx.check(mtp.ok() && format_kv_cache_dtype(mtp.value()) == mtp_dtype,
                           std::string("MTP の KV 形式は ") + mtp_dtype);
             };
-            check_formats(cfg95, p_auto.value(), false, "rotg4:k4v4:s16", "fp8");
+            check_formats(cfg95, p_auto.value(), false, "rotg4:k4v4:s16", "bf16");
             check_formats(cfg95, p_auto.value(), true, "bf16", "bf16");
             check_formats(cfg95, p_fp8.value(), false, "fp8", "bf16");
             check_formats(cfg95, p_bf16.value(), false, "bf16", "bf16");
-            check_formats(cfg95, p_r5.value(), false, "rotg4:k5v4:s16", "fp8");
+            check_formats(cfg95, p_r5.value(), false, "rotg4:k5v4:s16", "bf16");
+            Mistral5Config cfg95_mtp_fp8 = cfg95;
+            cfg95_mtp_fp8.mtp.dsa.fp8_kv_cache = true;
+            check_formats(cfg95_mtp_fp8, p_auto.value(), false, "rotg4:k4v4:s16", "fp8");
+            check_formats(cfg95_mtp_fp8, p_r4.value(), false, "rotg4:k4v4:s16", "fp8");
+            check_formats(cfg95_mtp_fp8, p_bf16.value(), false, "bf16", "fp8");
             auto override_mtp = p_auto.value();
             ctx.check(!parse_kv_cache_dtype("rotg4:s0").ok() &&
                       !parse_mtp_kv_cache_dtype("rotg4:k5v4:s0", override_mtp).ok(),
@@ -3764,10 +3843,15 @@ int main(int argc, char** argv) {
             const auto m_k4 = resolve_main_kv_format(cfg95, p_r4.value(), false);
             const auto mtp_k4_auto = resolve_mtp_kv_format(cfg95, p_r4.value(), false, m_k4.value());
             ctx.check(m_k4.ok() && m_k4.value().dtype == shelf::kernel::KVCacheDType::ROTG4 &&
-                          mtp_k4_auto.ok() && mtp_k4_auto.value().dtype == shelf::kernel::KVCacheDType::FP8_E4M3 &&
+                          mtp_k4_auto.ok() && mtp_k4_auto.value().dtype == shelf::kernel::KVCacheDType::BF16 &&
                           format_kv_cache_dtype(m_k4.value()) == "rotg4:k4v4:s16" &&
-                          format_kv_cache_dtype(mtp_k4_auto.value()) == "fp8",
-                      "rotg4:k4v4 auto-enables MTP FP8");
+                          format_kv_cache_dtype(mtp_k4_auto.value()) == "bf16",
+                      "main RotG4 alone does not auto-enable MTP FP8");
+            const auto m_k4_fp8 = resolve_main_kv_format(cfg95_mtp_fp8, p_r4.value(), false);
+            const auto mtp_k4_auto_fp8 = resolve_mtp_kv_format(cfg95_mtp_fp8, p_r4.value(), false, m_k4_fp8.value());
+            ctx.check(m_k4_fp8.ok() && mtp_k4_auto_fp8.ok() &&
+                          mtp_k4_auto_fp8.value().dtype == shelf::kernel::KVCacheDType::FP8_E4M3,
+                      "MTP DSA FP8 setting independently enables MTP FP8");
 
             KvCacheSpec all9_spec = p_r4.value();
             ctx.check(parse_mtp_kv_cache_dtype("rotg4:k4v4", all9_spec).ok(), "parse mtp rotg4:k4v4");
@@ -3782,6 +3866,11 @@ int main(int argc, char** argv) {
                 cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_fp8.value());
             const auto v_k4 = estimate_rank_vram_breakdown(
                 cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r4.value());
+            const auto v_k4_fp8 = estimate_rank_vram_breakdown(
+                cfg95_mtp_fp8, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r4.value());
+            const std::size_t mtp_slots_4m =
+                ((static_cast<std::size_t>(dcp_local_max_seq_len(k4Mi, 2u, kDcpPageSize)) + kDcpPageSize - 1u) /
+                 kDcpPageSize) * kDcpPageSize;
             const auto v_k5 = estimate_rank_vram_breakdown(
                 cfg95, tp2, k4Mi, 512u, false, DcpMode::On, 1u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r5.value());
             const auto v_all9 = estimate_rank_vram_breakdown(
@@ -3791,10 +3880,17 @@ int main(int argc, char** argv) {
             ctx.check(v_auto.total_bytes == v_k4.total_bytes && v_auto.kv_sink_bytes == v_k4.kv_sink_bytes &&
                           v_auto.mtp_kv_dsa_bytes == v_k4.mtp_kv_dsa_bytes,
                       "自動選択時の容量は主層 RotG4 と MTP FP8 の明示指定と一致する");
-            ctx.check(std::fabs(v_k4.kv_dsa_bytes_per_token_per_rank - 1946.0) < 1e-6,
-                      "RotG4:k4v4+MTP-FP8 = 1946 B/tok/rank");
-            ctx.check(std::fabs(v_k5.kv_dsa_bytes_per_token_per_rank - 2074.0) < 1e-6,
-                      "RotG4:k5v4+MTP-FP8 = 2074 B/tok/rank");
+            ctx.check(std::fabs(
+                          (v_k4.kv_dsa_bytes_per_token_per_rank - v_k4_fp8.kv_dsa_bytes_per_token_per_rank) -
+                          496.0 * cfg95.mtp.n_layers * tp2.local_attn_kv_heads / v_k4.dcp_world) < 1e-6,
+                      "MTP BF16 preserves the 496 B/token/local-KV-head VRAM difference");
+            ctx.check(v_k4.kv_cache_bytes - v_k4_fp8.kv_cache_bytes ==
+                          mtp_slots_4m * cfg95.mtp.n_layers * tp2.local_attn_kv_heads * 496u &&
+                          v_k4.dsa_indexer_bytes == v_k4_fp8.dsa_indexer_bytes,
+                      "MTP core BF16 changes only core KV bytes and leaves indexer FP8 independent");
+            ctx.check(v_k5.mtp_kv_dsa_bytes == v_k4.mtp_kv_dsa_bytes &&
+                          v_k5.kv_dsa_bytes_per_token_per_rank > v_k4.kv_dsa_bytes_per_token_per_rank,
+                      "MTP remains BF16 for both main RotG4 variants");
             ctx.check(v_k5.kv_sink_bytes == v_k4.kv_sink_bytes &&
                           v_all9.kv_sink_bytes == v_k4.kv_sink_bytes + 16u * 256u * 4u,
                       "主層の K4/K5 と MTP の FP16 保護領域を層ごとに計上する");
@@ -3809,6 +3905,7 @@ int main(int argc, char** argv) {
                       "SlotPagePool accepts 4Mi max_seq_len");
 
             Mistral5Config cfg95_real = cfg95;
+            cfg95_real.mtp.dsa.fp8_kv_cache = true;
             cfg95_real.exl3.routed_w1_bpw = 3.0f;
             cfg95_real.exl3.routed_w2_bpw = 3.5f;
             constexpr std::size_t kFreeR9700Bytes = 32548ull * 1024ull * 1024ull;

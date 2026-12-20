@@ -960,6 +960,7 @@ Result<ResolvedKvCacheFormat> resolve_mtp_kv_format(
     bool force_bf16_kv,
     const ResolvedKvCacheFormat& main_fmt) {
     ResolvedKvCacheFormat out{};
+    (void)main_fmt;
     const DsaConfig& mdsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
     KvCachePolicy pol = spec.mtp_policy;
     if (pol == KvCachePolicy::Auto && force_bf16_kv) {
@@ -984,11 +985,7 @@ Result<ResolvedKvCacheFormat> resolve_mtp_kv_format(
         out.rotg4 = spec.mtp_rotg4;
         return out;
     }
-    if (main_fmt.dtype == kernel::KVCacheDType::ROTG4 && cfg.head_dim == 256u) {
-        out.dtype = kernel::KVCacheDType::FP8_E4M3;
-        return out;
-    }
-    if (main_fmt.dtype != kernel::KVCacheDType::BF16 && mdsa.enabled && mdsa.fp8_kv_cache && cfg.head_dim == 256u) {
+    if (mdsa.enabled && mdsa.fp8_kv_cache && cfg.head_dim == 256u) {
         out.dtype = kernel::KVCacheDType::FP8_E4M3;
     } else {
         out.dtype = kernel::KVCacheDType::BF16;

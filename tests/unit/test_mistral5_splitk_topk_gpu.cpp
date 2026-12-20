@@ -2269,6 +2269,143 @@ int test_router_wave32_and_moe_exl3_paths(TestCtx& ctx, hipStream_t stream) {
     return 0;
 }
 
+int test_mtp_row_gather_scatter_regression(TestCtx& ctx, hipStream_t stream) {
+    constexpr std::uint32_t kRows = 7u;
+    constexpr std::uint32_t kNumRows = 3u;
+    constexpr std::uint32_t kFirstRow = 4u;
+    constexpr std::uint32_t kDim = 263u;
+    const std::size_t matrix_elems = static_cast<std::size_t>(kRows) * kDim;
+
+    std::vector<bf16_t> h_src(matrix_elems);
+    for (std::size_t i = 0u; i < h_src.size(); ++i) {
+        h_src[i] = bf16_t{static_cast<std::uint16_t>(i * 37u + 11u)};
+    }
+    const bf16_t packed_sentinel{0xa55au};
+    const bf16_t scattered_sentinel{0x5aa5u};
+    const std::vector<bf16_t> h_packed_initial(matrix_elems, packed_sentinel);
+    const std::vector<bf16_t> h_scattered_initial(matrix_elems, scattered_sentinel);
+    const std::vector<std::uint32_t> h_indices{6u, 1u, 4u};
+
+    auto copy_row = [&](std::vector<bf16_t>& dst, std::uint32_t dst_row,
+                        const std::vector<bf16_t>& src, std::uint32_t src_row) {
+        std::copy_n(src.begin() + static_cast<std::size_t>(src_row) * kDim, kDim,
+                    dst.begin() + static_cast<std::size_t>(dst_row) * kDim);
+    };
+
+    bf16_t* d_src = nullptr;
+    bf16_t* d_packed = nullptr;
+    bf16_t* d_scattered = nullptr;
+    std::uint32_t* d_indices = nullptr;
+    HIP_OK(hipMalloc(&d_src, matrix_elems * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_packed, matrix_elems * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_scattered, matrix_elems * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_indices, h_indices.size() * sizeof(std::uint32_t)));
+    HIP_OK(hipMemcpy(d_src, h_src.data(), matrix_elems * sizeof(bf16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_packed, h_packed_initial.data(), matrix_elems * sizeof(bf16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_scattered, h_scattered_initial.data(), matrix_elems * sizeof(bf16_t), hipMemcpyHostToDevice));
+
+    HIP_OK(launch_mtp_gather_tail_rows_bf16(
+        d_src, d_packed, kNumRows, kFirstRow, kDim, stream));
+    HIP_OK(launch_mtp_scatter_rows_bf16(
+        d_packed, nullptr, kFirstRow, d_scattered, kNumRows, kDim, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+
+    std::vector<bf16_t> h_packed(matrix_elems);
+    std::vector<bf16_t> h_scattered(matrix_elems);
+    HIP_OK(hipMemcpy(h_packed.data(), d_packed, matrix_elems * sizeof(bf16_t), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(h_scattered.data(), d_scattered, matrix_elems * sizeof(bf16_t), hipMemcpyDeviceToHost));
+
+    std::vector<bf16_t> expected_packed = h_packed_initial;
+    std::vector<bf16_t> expected_scattered = h_scattered_initial;
+    for (std::uint32_t lane = 0u; lane < kNumRows; ++lane) {
+        copy_row(expected_packed, lane, h_src, kFirstRow + lane);
+        copy_row(expected_scattered, kFirstRow + lane, h_src, kFirstRow + lane);
+    }
+    ctx.check(std::memcmp(h_packed.data(), expected_packed.data(), matrix_elems * sizeof(bf16_t)) == 0,
+              "MTP contiguous tail gather bit-exact; non-tail rows unchanged");
+    ctx.check(std::memcmp(h_scattered.data(), expected_scattered.data(), matrix_elems * sizeof(bf16_t)) == 0,
+              "MTP contiguous tail scatter bit-exact; non-tail rows unchanged");
+
+    HIP_OK(hipMemcpy(d_indices, h_indices.data(), h_indices.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_packed, h_packed_initial.data(), matrix_elems * sizeof(bf16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_scattered, h_scattered_initial.data(), matrix_elems * sizeof(bf16_t), hipMemcpyHostToDevice));
+    HIP_OK(launch_mtp_gather_rows_bf16(
+        d_src, d_indices, d_packed, kNumRows, kDim, stream));
+    HIP_OK(launch_mtp_scatter_rows_bf16(
+        d_packed, d_indices, kFirstRow, d_scattered, kNumRows, kDim, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    HIP_OK(hipMemcpy(h_packed.data(), d_packed, matrix_elems * sizeof(bf16_t), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(h_scattered.data(), d_scattered, matrix_elems * sizeof(bf16_t), hipMemcpyDeviceToHost));
+
+    expected_packed = h_packed_initial;
+    expected_scattered = h_scattered_initial;
+    for (std::uint32_t lane = 0u; lane < kNumRows; ++lane) {
+        copy_row(expected_packed, lane, h_src, h_indices[lane]);
+        copy_row(expected_scattered, h_indices[lane], h_src, h_indices[lane]);
+    }
+    ctx.check(std::memcmp(h_packed.data(), expected_packed.data(), matrix_elems * sizeof(bf16_t)) == 0,
+              "MTP arbitrary row gather bit-exact; non-tail rows unchanged");
+    ctx.check(std::memcmp(h_scattered.data(), expected_scattered.data(), matrix_elems * sizeof(bf16_t)) == 0,
+              "MTP arbitrary row gather/scatter round trip; non-indexed rows unchanged");
+
+    Mistral5BatchDescriptor h_src_desc{};
+    h_src_desc.num_rows = kRows;
+    h_src_desc.num_lanes = kNumRows;
+    h_src_desc.max_row_pos = 16u;
+    h_src_desc.max_local_len = kRows;
+    std::vector<std::int32_t> h_tokens(kRows);
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        h_tokens[r] = static_cast<std::int32_t>(100 + r);
+        h_src_desc.token_ids[r] = h_tokens[r];
+        h_src_desc.row_slot[r] = 200u + r;
+        h_src_desc.row_pos[r] = 10u + r;
+        h_src_desc.lane_slot[r] = 300u + r;
+    }
+    for (std::uint32_t lane = 0u; lane < kNumRows; ++lane) {
+        h_src_desc.lane_last_row[lane] = h_indices[lane];
+    }
+    Mistral5BatchDescriptor* d_src_desc = nullptr;
+    Mistral5BatchDescriptor* d_dst_desc = nullptr;
+    std::int32_t* d_tokens = nullptr;
+    HIP_OK(hipMalloc(&d_src_desc, sizeof(Mistral5BatchDescriptor)));
+    HIP_OK(hipMalloc(&d_dst_desc, sizeof(Mistral5BatchDescriptor)));
+    HIP_OK(hipMalloc(&d_tokens, h_tokens.size() * sizeof(std::int32_t)));
+    HIP_OK(hipMemcpy(d_src_desc, &h_src_desc, sizeof(h_src_desc), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_tokens, h_tokens.data(), h_tokens.size() * sizeof(std::int32_t), hipMemcpyHostToDevice));
+    HIP_OK(launch_mtp_make_proposal_desc(
+        d_src_desc, d_tokens, 0u, kRows, kNumRows, 0u, d_dst_desc, stream));
+    Mistral5BatchDescriptor h_dst_desc{};
+    HIP_OK(hipMemcpy(&h_dst_desc, d_dst_desc, sizeof(h_dst_desc), hipMemcpyDeviceToHost));
+    bool desc_ok = h_dst_desc.num_rows == kNumRows && h_dst_desc.num_lanes == kNumRows;
+    for (std::uint32_t lane = 0u; lane < kNumRows; ++lane) {
+        const std::uint32_t src = h_indices[lane];
+        desc_ok = desc_ok && h_dst_desc.token_ids[lane] == h_tokens[src] &&
+            h_dst_desc.row_slot[lane] == 200u + src && h_dst_desc.row_pos[lane] == 10u + src &&
+            h_dst_desc.lane_slot[lane] == 300u + lane && h_dst_desc.lane_row_start[lane] == lane &&
+            h_dst_desc.lane_row_count[lane] == 1u && h_dst_desc.lane_last_row[lane] == lane;
+    }
+    ctx.check(desc_ok, "MTP proposal descriptor preserves uneven batch row mapping");
+
+    HIP_OK(launch_mtp_make_proposal_desc(
+        nullptr, d_tokens, 20u, kRows, 1u, 9u, d_dst_desc, stream));
+    HIP_OK(hipMemcpy(&h_dst_desc, d_dst_desc, sizeof(h_dst_desc), hipMemcpyDeviceToHost));
+    ctx.check(h_dst_desc.num_rows == 1u && h_dst_desc.num_lanes == 1u &&
+                  h_dst_desc.token_ids[0] == h_tokens[kRows - 1u] &&
+                  h_dst_desc.row_pos[0] == 20u + kRows - 1u && h_dst_desc.row_slot[0] == 9u &&
+                  h_dst_desc.lane_slot[0] == 9u && h_dst_desc.lane_row_start[0] == 0u &&
+                  h_dst_desc.lane_row_count[0] == 1u && h_dst_desc.lane_last_row[0] == 0u,
+              "MTP proposal descriptor maps a single tail row");
+
+    (void)hipFree(d_src_desc);
+    (void)hipFree(d_dst_desc);
+    (void)hipFree(d_tokens);
+    (void)hipFree(d_src);
+    (void)hipFree(d_packed);
+    (void)hipFree(d_scattered);
+    (void)hipFree(d_indices);
+    return 0;
+}
+
 int test_mtp_round_kernels(TestCtx& ctx, hipStream_t stream, bool run_bench) {
     std::uint32_t rng = 0xA711BEEFu;
 
@@ -3807,6 +3944,7 @@ int main(int argc, char** argv) {
     if (test_wide_top_p(ctx, stream) != 0) return 1;
     if (test_gpu_top_p_sampling(ctx, stream) != 0) return 1;
     if (test_and_bench_rotg4_mqa(ctx, stream, run_bench) != 0) return 1;
+    if (test_mtp_row_gather_scatter_regression(ctx, stream) != 0) return 1;
     if (test_mtp_round_kernels(ctx, stream, run_bench) != 0) return 1;
     if (test_exl3_moe_wmma_p2p(ctx, stream, run_bench) != 0) return 1;
 

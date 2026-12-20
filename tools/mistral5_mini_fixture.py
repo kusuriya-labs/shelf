@@ -854,6 +854,8 @@ def reference_forward_with_mtp(
     model_dir: str | Path,
     token_ids: list[int],
     depth: int = 3,
+    history_proposal_rows: int | None = None,
+    return_history: bool = False,
 ) -> dict[str, Any]:
     """Independent PyTorch reference forward for Target + autoregressive MTP (depth=1..3)."""
     root = Path(model_dir)
@@ -1055,7 +1057,9 @@ def reference_forward_with_mtp(
     mtp_v_cache: list[torch.Tensor] = []
     mtp_dsa_k_cache: list[torch.Tensor] = []
 
-    def run_mtp_tokens(toks_seq: list[int], h_seq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def run_mtp_tokens(
+        toks_seq: list[int], h_seq: torch.Tensor, proposal_rows: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         n_rows = len(toks_seq)
         e_raw = emb[torch.tensor(toks_seq, dtype=torch.long)]
         e_in = _rms_norm(e_raw, tensors["mtp_norm_e.weight"], eps)
@@ -1074,51 +1078,61 @@ def reference_forward_with_mtp(
         k_all = torch.stack(mtp_k_cache, dim=0)
         v_all = torch.stack(mtp_v_cache, dim=0)
 
+        if proposal_rows is not None and not 0 <= proposal_rows <= n_rows:
+            raise ValueError("proposal_rows must be between zero and the history length")
+        active = torch.arange(n_rows) if proposal_rows is None else torch.arange(n_rows - proposal_rows, n_rows)
+        active_rows = active.numel()
+
         ip = f"{mp}.attention.indexer"
         ieps = float(mdsa["norm_eps"])
-        qn = _bf16_rt(F.layer_norm(
-            min_in, (D,), tensors[f"{ip}.q_input_norm.weight"].to(torch.float32),
-            tensors[f"{ip}.q_input_norm.bias"].to(torch.float32), ieps,
-        ))
-        dq = _bf16_rt(qn @ tensors[f"{ip}.wq_b.weight"].to(torch.float32).t()).view(n_rows, mdsa["n_heads"], mdsa["head_dim"])
         dk = _bf16_rt(min_in @ tensors[f"{ip}.wk.weight"].to(torch.float32).t())
         dkn = _bf16_rt(F.layer_norm(
             dk, (mdsa["head_dim"],), tensors[f"{ip}.k_norm.weight"].to(torch.float32),
             tensors[f"{ip}.k_norm.bias"].to(torch.float32), ieps,
         ))
-        dw = _bf16_rt(min_in @ tensors[f"{ip}.weights_proj.weight"].to(torch.float32).t())
         for r in range(n_rows):
             mtp_dsa_k_cache.append(dkn[r])
         dkn_all = torch.stack(mtp_dsa_k_cache, dim=0)
+        if proposal_rows == 0:
+            return torch.zeros_like(x), torch.empty((0,), dtype=torch.float32), (k_all, v_all, dkn_all)
 
+        qn = _bf16_rt(F.layer_norm(
+            min_in[active], (D,), tensors[f"{ip}.q_input_norm.weight"].to(torch.float32),
+            tensors[f"{ip}.q_input_norm.bias"].to(torch.float32), ieps,
+        ))
+        dq = _bf16_rt(qn @ tensors[f"{ip}.wq_b.weight"].to(torch.float32).t()).view(
+            active_rows, mdsa["n_heads"], mdsa["head_dim"]
+        )
+        dw = _bf16_rt(min_in[active] @ tensors[f"{ip}.weights_proj.weight"].to(torch.float32).t())
         w_scale = (mdsa["n_heads"] * mdsa["head_dim"]) ** -0.5
         topk = int(mdsa["topk"])
-        attn_out = torch.zeros((n_rows, nh_q, hd), dtype=torch.float32)
+        attn_out = torch.zeros((active_rows, nh_q, hd), dtype=torch.float32)
         scale = hd ** -0.5
-        for r in range(n_rows):
+        for active_row in range(active_rows):
+            r = int(active[active_row].item())
             valid = base_pos + r + 1
             if valid <= topk:
                 idxs = list(range(valid))
             else:
-                dots = torch.einsum("hd,jd->hj", dq[r], dkn_all[:valid])
-                scores = ((dw[r] * w_scale)[:, None] * F.relu(dots)).sum(dim=0)
+                dots = torch.einsum("hd,jd->hj", dq[active_row], dkn_all[:valid])
+                scores = ((dw[active_row] * w_scale)[:, None] * F.relu(dots)).sum(dim=0)
                 pairs = sorted([(-float(scores[j].item()), j) for j in range(valid)])
                 idxs = [j for _, j in pairs[:topk]]
             logits_t = (q[r] @ k_all[idxs, 0, :].t()) * scale
-            attn_out[r] = _bf16_rt(F.softmax(logits_t, dim=-1) @ v_all[idxs, 0, :])
+            attn_out[active_row] = _bf16_rt(F.softmax(logits_t, dim=-1) @ v_all[idxs, 0, :])
 
-        mixer_out = _bf16_rt(attn_out.reshape(n_rows, nh_q * hd) @ tensors[f"{mp}.attention.wo.weight"].to(torch.float32).t())
-        residual = _bf16_rt(x + mixer_out)
-        routed_in = _rms_norm(shortcut_raw, tensors[f"{mp}.shortcut_moe_pre_norm.weight"], eps)
-        shared_in = _rms_norm(residual, tensors[f"{mp}.ffn_norm.weight"], eps)
+        mixer_out = _bf16_rt(attn_out.reshape(active_rows, nh_q * hd) @ tensors[f"{mp}.attention.wo.weight"].to(torch.float32).t())
+        residual_active = _bf16_rt(x[active] + mixer_out)
+        routed_in = _rms_norm(shortcut_raw[active], tensors[f"{mp}.shortcut_moe_pre_norm.weight"], eps)
+        shared_in = _rms_norm(residual_active, tensors[f"{mp}.ffn_norm.weight"], eps)
 
         r_logits = routed_in @ tensors[f"{mp}.gate.weight"].to(torch.float32).t()
         keys = torch.sigmoid(r_logits) + tensors[f"{mp}.router_biases"].to(torch.float32)[None, :]
         k_exp = int(moe["num_experts_per_tok"])
         LD = int(moe["expert_latent_dim"])
         latent_in = _bf16_rt(routed_in @ tensors[f"{mp}.routed_expert_down_proj.weight"].to(torch.float32).t())
-        latent_acc = torch.zeros((n_rows, LD), dtype=torch.float32)
-        for r in range(n_rows):
+        latent_acc = torch.zeros((active_rows, LD), dtype=torch.float32)
+        for r in range(active_rows):
             order = sorted([(-float(keys[r, e].item()), e) for e in range(moe["num_experts"])])
             chosen = [e for _, e in order[:k_exp]]
             ws = torch.sigmoid(r_logits[r, chosen])
@@ -1138,32 +1152,55 @@ def reference_forward_with_mtp(
         routed_out = _bf16_rt(latent_normed @ tensors[f"{mp}.routed_expert_up_proj.weight"].to(torch.float32).t())
         s_mid = _clamped_relu2(_bf16_rt(shared_in @ tensors[f"{mp}.shared_experts.w1.weight"].to(torch.float32).t()), clamp_scale)
         shared_out = _bf16_rt(s_mid @ tensors[f"{mp}.shared_experts.w2.weight"].to(torch.float32).t())
-        h_out = _rms_norm(_bf16_rt(residual + routed_out + shared_out), tensors["mtp_norm.weight"], eps)
-        out_logits = h_out[-1] @ tensors["output.weight"].to(torch.float32).t()
-        return h_out, out_logits
+        h_out_active = _rms_norm(
+            _bf16_rt(residual_active + routed_out + shared_out), tensors["mtp_norm.weight"], eps
+        )
+        h_out = torch.zeros_like(x)
+        h_out[active] = h_out_active
+        out_logits = h_out_active[-1] @ tensors["output.weight"].to(torch.float32).t()
+        return h_out, out_logits, (k_all, v_all, dkn_all)
 
     depth_logits: list[torch.Tensor] = []
     depth_tokens: list[int] = []
     seq_toks_1 = token_ids[1:] + [first_tok]
-    h_out, l1 = run_mtp_tokens(seq_toks_1, final_h)
+    h_out, l1, history = run_mtp_tokens(seq_toks_1, final_h, history_proposal_rows)
+    history_hidden = h_out
+    result: dict[str, Any] = {
+        "target_logits": target_logits,
+        "first_token": first_tok,
+        "mtp_logits": depth_logits,
+        "mtp_tokens": depth_tokens,
+    }
+    if history_proposal_rows == 0:
+        if return_history:
+            result["history"] = {
+                "core_k": history[0],
+                "core_v": history[1],
+                "index_k": history[2],
+                "hidden_out": history_hidden,
+            }
+        return result
+
     d_tok = int(torch.argmax(l1).item())
     depth_logits.append(l1)
     depth_tokens.append(d_tok)
     cur_h = h_out[-1:]
 
     for _ in range(1, depth):
-        h_out, lk = run_mtp_tokens([d_tok], cur_h)
+        h_out, lk, _ = run_mtp_tokens([d_tok], cur_h)
         d_tok = int(torch.argmax(lk).item())
         depth_logits.append(lk)
         depth_tokens.append(d_tok)
         cur_h = h_out[-1:]
 
-    return {
-        "target_logits": target_logits,
-        "first_token": first_tok,
-        "mtp_logits": depth_logits,
-        "mtp_tokens": depth_tokens,
-    }
+    if return_history:
+        result["history"] = {
+            "core_k": history[0],
+            "core_v": history[1],
+            "index_k": history[2],
+            "hidden_out": history_hidden,
+        }
+    return result
 
 
 def main() -> int:
