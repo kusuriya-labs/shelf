@@ -569,7 +569,7 @@ bool test_persistent_and_qk_fusion(uint32_t h, uint32_t f, bool fp8_kv) {
     for (size_t i = 0; i < R * h; ++i)
         q_max_abs = std::max(q_max_abs, std::fabs(host_bf16_to_f32(qg[i]) -
                                                   host_bf16_to_f32(qr[i])));
-    if (q_max_abs > 1e-2f) {
+    if ((fp8_kv && !same(q_got, q_ref, R * h)) || q_max_abs > 1e-2f) {
         std::fprintf(stderr, "qk_fusion h=%u fp8=%d q_max_abs=%.6f\n", h, int(fp8_kv), q_max_abs);
         return false;
     }

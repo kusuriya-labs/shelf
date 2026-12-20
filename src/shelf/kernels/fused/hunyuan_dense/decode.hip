@@ -432,11 +432,26 @@ __global__ __launch_bounds__(128) void hymt_qk_rope_norm_kv_append_kernel(
     const float lhs = rounded(s_x[tid] * s_cs[tid & 63u]);
     const float rhs = rounded(s_x[tid ^ 64u] * s_sn[tid & 63u]);
     const float rot = rounded(tid < 64u ? (lhs - rhs) : (lhs + rhs));
-    const float wsum = wave_sum_f32(rot * rot);
-    if (lane == 0u) s_sum[wave] = wsum;
-    __syncthreads();
-
-    const float s_inv = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / 128.0f + a.eps);
+    float s_inv;
+    if constexpr (FP8_KV) {
+        // FP8 の量子化境界がずれないように、標準の 128 要素 RMSNorm と加算順をそろえる。
+        // RoPE の相手側の読み取りが済んでから LDS を再利用する。
+        __syncthreads();
+        s_x[tid] = rot;
+        __syncthreads();
+        if (tid == 0u) {
+            float sum = 0.0f;
+            for (uint32_t i = 0u; i < 128u; ++i) sum += s_x[i] * s_x[i];
+            s_sum[0] = rsqrtf(sum / 128.0f + a.eps);
+        }
+        __syncthreads();
+        s_inv = s_sum[0];
+    } else {
+        const float wsum = wave_sum_f32(rot * rot);
+        if (lane == 0u) s_sum[wave] = wsum;
+        __syncthreads();
+        s_inv = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / 128.0f + a.eps);
+    }
     const bf16_t* norm_w = is_q ? a.q_norm : a.k_norm;
     const float norm_val = rounded(rounded(rot * s_inv) * bf16_to_f32(norm_w[tid]));
     const bf16_t norm_bf16{f32_to_bf16_rne_device(norm_val)};

@@ -33,7 +33,7 @@ Tencent **Hy-MT3-1.8B / Hy-MT3-7B**（`model_type: "hunyuan_v1_dense"`、`archit
 4. **EXL3-INT8 実行と高並列バッチ最適化パス**
    - Layer 線形重み（`q_proj` / `k_proj` / `v_proj` / `o_proj` / `gate_proj` / `up_proj` / `down_proj`）は EXL3-INT8 mul24 経路と融合 `RMS_NORM`（`OFFSET_BF16`, `weight_offset = 0.0f` 対応）・融合 `SWIGLU` + EXL3 入力回転（`rows >= 64`）・HIP Graph（`max_graph_batch = 2048`）を使用する（`plamo_exl3_linear` は無効）。
    - Hy-MT3 の単一 GPU 実行では、既定で 64 行以上を対象に `rb32_gemmd` を選択する。行数と作業領域に収まる 128 列ブロック数に応じて `PTA=1/2/4`（32/64/128 行）を選び、必要なら列方向に分割する。対応する 4・6 bit の F32 出力は `OutF32=true` で直接書き出す。1.8B の 6 bit `lm_head` では、出力数と入力行数が一致する decode で gather・標準 RMSNorm・入力回転を融合できる。
-   - `rows >= 2` の prefill / バッチ decode では `hymt_qk_rope_norm_kv_append_kernel` により Q/K の BF16 RoPE・128 次元 Post-RoPE QK-Norm・BF16/FP8 KV-Append を融合する（メモリプランナの workspace エイリアス検知時は安全に KV→Q の 2 段または標準経路へフォールバック）。
+   - `rows >= 2` の prefill / バッチ decode では `hymt_qk_rope_norm_kv_append_kernel` により Q/K の BF16 RoPE・128 次元 Post-RoPE QK-Norm・BF16/FP8 KV-Append を融合する。FP8 KV では標準の 128 要素 RMSNorm と同じ順序で二乗和を計算する（メモリプランナの workspace エイリアス検知時は安全に KV→Q の 2 段または標準経路へフォールバック）。
    - 16 トークンのページを用いる `head_dim=128` の GQA 4:1 では、4 個の Q ヘッドが LDS 上の K/V を共有する。マスクと木構造のない 4 行以上の decode が対象で、BF16 はさらに `rows × kv_heads >= 128` が必要。これに満たない場合は Q ヘッドごとに CTA を割り当てる。
    - GDN 状態を持たないため `make_gdn_state_layout` は `declared_model_type == "hunyuan_v1_dense"` に対して空レイアウトを返す。
 5. **B=1 decode 永続協調 Megakernel および層内融合**
