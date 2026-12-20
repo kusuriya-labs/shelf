@@ -2102,7 +2102,8 @@ Result<StepResult> ContinuousBatcher::step() {
         const bool tp2_burst_candidate =
             tp_batch_hook_ != nullptr &&
             executor_.config.tp != nullptr &&
-            executor_.config.tp->tp_size == 2u;
+            executor_.config.tp->tp_size == 2u &&
+            gpu_mcu::mcu_tp2_burst_ready(active_requests.size(), nreq, decode_interrupt);
         const bool pure_decode_burst_candidate =
             burst_cap >= 2u && !kv_pool_.is_tiered() &&
             config_.sampled_ids_only &&

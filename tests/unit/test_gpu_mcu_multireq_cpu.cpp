@@ -295,6 +295,10 @@ int main(int argc, char** argv) {
     ctx.check(fin.tp_size == 1u && fin.vocab_col_offset == 0u, "finalize default tp_size=1");
     ctx.check(ls.tp_size == 1u && ls.vocab_col_offset == 0u, "loop step default tp_size=1");
 
+    ctx.check(!mcu::mcu_tp2_burst_ready(16u, 4u, true), "prefill interrupt must yield after one step");
+    ctx.check(!mcu::mcu_tp2_burst_ready(16u, 4u, false), "unscheduled requests prevent a burst");
+    ctx.check(!mcu::mcu_tp2_burst_ready(4u, 4u, true), "interrupt takes precedence over row count");
+    ctx.check(mcu::mcu_tp2_burst_ready(16u, 16u, false), "all decode rows can advance together");
     mcu::McuMultiReqBurstContext a{}, b{};
     a.executed = b.executed = true;
     a.max_burst_steps = b.max_burst_steps = mcu::kMultiReqMaxBurstSteps;

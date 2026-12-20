@@ -46,6 +46,10 @@ inline uint32_t mcu_batch_decode_min_rows() noexcept {
     return 2u;
 }
 
+inline bool mcu_tp2_burst_ready(std::size_t active, uint32_t scheduled, bool decode_interrupt) noexcept {
+    return !decode_interrupt && scheduled != 0u && active == scheduled;
+}
+
 inline uint32_t mcu_batch_decode_burst_cap() noexcept {
     const char* env = std::getenv("SHELF_MCU_BATCH_BURST");
     if (env != nullptr && env[0] != '\0') {
