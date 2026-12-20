@@ -285,7 +285,9 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
             "create_dflash2_spec_decoder: draft is missing target embed_tokens/lm_head",
             __FILE__, __LINE__);
     }
-    if (draft.target_lm_head->rows != draft.local_vocab ||
+    const uint32_t expected_lm_rows =
+        draft.lm_head_rows != 0u ? draft.lm_head_rows : draft.local_vocab;
+    if (draft.target_lm_head->rows != expected_lm_rows ||
         draft.target_lm_head->cols != dcfg.hidden_size) {
         return Status::invalid_argument(
             "create_dflash2_spec_decoder: target lm_head shape mismatch", __FILE__, __LINE__);

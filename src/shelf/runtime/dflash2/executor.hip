@@ -340,11 +340,21 @@ Result<DFlash2Executor> create_dflash2_executor(
         return Status::invalid_argument("dflash2 vocab shard exceeds the checkpoint vocabulary",
                                         __FILE__, __LINE__);
     }
-    if (ex.target_lm_head != nullptr &&
-        (ex.target_lm_head->rows != ex.local_vocab ||
-         ex.target_lm_head->cols != config.hidden_size)) {
-        return Status::invalid_argument("dflash2 target lm_head does not match the vocab shard",
-                                        __FILE__, __LINE__);
+    if (ex.target_lm_head != nullptr) {
+        const bool valid_exact = (ex.target_lm_head->rows == ex.local_vocab);
+        const bool valid_padded =
+            exec_config.proposal_distributor == nullptr && ex.vocab_offset == 0u &&
+            ex.target_lm_head->rows > ex.local_vocab &&
+            (ex.target_lm_head->rows % 128u) == 0u &&
+            (ex.target_lm_head->rows - ex.local_vocab) < 128u;
+        if ((!valid_exact && !valid_padded) ||
+            ex.target_lm_head->cols != config.hidden_size) {
+            return Status::invalid_argument("dflash2 target lm_head does not match the vocab shard",
+                                            __FILE__, __LINE__);
+        }
+        ex.lm_head_rows = ex.target_lm_head->rows;
+    } else {
+        ex.lm_head_rows = ex.local_vocab;
     }
     ex.proposal_distributor = exec_config.proposal_distributor;
     ex.proposal_sharded = exec_config.proposal_distributor != nullptr;
@@ -356,6 +366,17 @@ Result<DFlash2Executor> create_dflash2_executor(
         ? config.final_logit_softcapping
         : exec_config.target_final_logit_softcapping;
     ex.selector_softcap_after_correction = config.selector_softcap_after_correction;
+    if (ex.selector_softcap_after_correction && ex.final_logit_softcapping > 0.0f) {
+        return Status::unsupported(
+            "dflash2: selector_softcap_mode after_correction is not supported",
+            __FILE__, __LINE__);
+    }
+    if (ex.proposal_distributor != nullptr &&
+        (ex.output_multiplier != 1.0f || ex.final_logit_softcapping > 0.0f)) {
+        return Status::unsupported(
+            "dflash2: target output_multiplier/softcap is not supported with distributed proposal",
+            __FILE__, __LINE__);
+    }
 
     const std::size_t rows = ex.max_rows;
     const std::size_t ctx_rows = ex.max_context_rows;
@@ -450,7 +471,7 @@ Result<DFlash2Executor> create_dflash2_executor(
 
     st = alloc({draft, config.selector_rank}, ex.selector_hidden_proj);
     if (!st.ok()) return st;
-    st = allocate_contiguous_tensor<float>(arena, {draft, ex.local_vocab},
+    st = allocate_contiguous_tensor<float>(arena, {draft, ex.lm_head_rows},
                                            ex.proposal_logits);
     if (!st.ok()) return st;
     st = allocate_contiguous_tensor<float>(arena, {draft, 2u}, ex.proposal_vocab_stats);
@@ -484,7 +505,7 @@ Result<DFlash2Executor> create_dflash2_executor(
     if (!st.ok()) return st;
     if (exec_config.target_lm_head != nullptr &&
         exec_config.target_lm_head->quant_spec == quantization::QuantSpecId::EXL3_MUL24_INT8_V1) {
-        st = allocate_contiguous_tensor<float>(arena, {draft, ex.local_vocab},
+        st = allocate_contiguous_tensor<float>(arena, {draft, ex.lm_head_rows},
                                                 ex.exl3_lm_head_accum);
         if (!st.ok()) return st;
     }
@@ -492,14 +513,16 @@ Result<DFlash2Executor> create_dflash2_executor(
     bool quantized_linear = weights.fc.encoding != shelf::weights::MatrixEncoding::Bf16;
     for (const auto& layer : weights.layers) {
         for (const auto* w : {&layer.attn_q_proj, &layer.attn_k_proj, &layer.attn_v_proj,
-                              &layer.attn_o_proj, &layer.mlp_gate_proj, &layer.mlp_up_proj,
-                              &layer.mlp_down_proj})
+                              &layer.attn_o_proj, &layer.attention_conv_kernel_projection,
+                              &layer.mlp_conv_kernel_projection, &layer.mlp_gate_proj,
+                              &layer.mlp_up_proj, &layer.mlp_down_proj})
             quantized_linear |= w->encoding != shelf::weights::MatrixEncoding::Bf16;
     }
     if (quantized_linear) {
         const auto workspace_rows = std::max(rows, ctx_rows);
         const auto max_k = std::max({hidden, intermediate, config.tap_feature_size()});
-        const auto max_n = std::max({hidden, intermediate, q_features, kv_features});
+        const auto max_n = std::max(
+            {hidden, intermediate, q_features, kv_features, config.conv_projection_rows()});
         const auto layout = shelf::runtime::Int8ActivationWorkspaceLayout::make(
             static_cast<uint32_t>(max_k), static_cast<uint32_t>(workspace_rows));
         st = allocate_contiguous_tensor<int8_t>(arena, {layout.codes_bytes()}, ex.linear_workspace.codes);
@@ -558,7 +581,7 @@ Result<DFlash2Executor> create_dflash2_executor(
         ex.head_screen_codes_ptr = exec_config.shared_head_screen_codes;
         ex.head_screen_scales_ptr = exec_config.shared_head_screen_scales;
         ex.head_screen_mode = exec_config.shared_head_screen_mode;
-        ex.head_screen_hot = std::min(exec_config.shared_head_screen_hot, ex.local_vocab / 128u);
+        ex.head_screen_hot = std::min(exec_config.shared_head_screen_hot, ex.lm_head_rows / 128u);
     } else if (exec_config.coarse_head_bytes && !ex.proposal_sharded && ex.target_lm_head &&
                exec_config.coarse_head_bytes == dflash2_coarse_head_bytes(*ex.target_lm_head) &&
                ex.target_lm_head->codes.ndim() != 0 &&
@@ -568,9 +591,9 @@ Result<DFlash2Executor> create_dflash2_executor(
             const auto start = std::chrono::steady_clock::now();
             const auto used = arena.used();
             const std::size_t codes_bytes =
-                shelf::kernel::head_screen_codes_bytes(ex.local_vocab, hidden, mode);
+                shelf::kernel::head_screen_codes_bytes(ex.lm_head_rows, hidden, mode);
             const std::size_t scales_bytes =
-                shelf::kernel::head_screen_scales_bytes(ex.local_vocab, hidden);
+                shelf::kernel::head_screen_scales_bytes(ex.lm_head_rows, hidden);
             st = allocate_contiguous_tensor<uint32_t>(
                 arena, {codes_bytes / sizeof(uint32_t)}, ex.head_screen_codes);
             if (st.ok()) {
@@ -583,14 +606,14 @@ Result<DFlash2Executor> create_dflash2_executor(
                     ex.target_lm_head->exl3_svh.data<uint16_t>(),
                     ex.head_screen_codes.data<void>(),
                     ex.head_screen_scales.data<uint16_t>(),
-                    ex.local_vocab, hidden, mode, exec_config.init_stream);
+                    ex.lm_head_rows, hidden, mode, exec_config.init_stream);
                 if (err == hipSuccess) err = hipStreamSynchronize(exec_config.init_stream);
                 if (err != hipSuccess)
                     return Status::hip_error("build drafter head screen", hipGetErrorString(err), __FILE__, __LINE__);
                 ex.head_screen_codes_ptr = ex.head_screen_codes.data<void>();
                 ex.head_screen_scales_ptr = ex.head_screen_scales.data<uint16_t>();
                 ex.head_screen_mode = mode;
-                ex.head_screen_hot = std::min(shelf::kernel::default_head_screen_hot(), ex.local_vocab / 128u);
+                ex.head_screen_hot = std::min(shelf::kernel::default_head_screen_hot(), ex.lm_head_rows / 128u);
                 std::fprintf(stderr, "DFLASH2_HEAD_SCREEN mode=%ubit bytes=%zu build_ms=%.3f\n",
                     static_cast<unsigned>(mode), arena.used() - used,
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -671,6 +694,7 @@ Status dflash2_executor_shutdown(DFlash2Executor& executor) noexcept {
     executor.target_embed_shards = shelf::kernel::EmbeddingShardTable{};
     executor.vocab_offset = 0;
     executor.local_vocab = 0;
+    executor.lm_head_rows = 0;
     executor.proposal_sharded = false;
     executor.proposal_distributor = nullptr;
     executor.draft_rows = 0;
@@ -1242,7 +1266,7 @@ Status lm_head_validate(
         return Status::unsupported("dflash2 target lm_head encoding unsupported", __FILE__,
                                    __LINE__);
     }
-    if (weight.rows != executor.local_vocab || weight.cols != config.hidden_size) {
+    if (weight.rows != executor.lm_head_rows || weight.cols != config.hidden_size) {
         return Status::invalid_argument("dflash2 target lm_head shape mismatch", __FILE__,
                                         __LINE__);
     }
@@ -1466,6 +1490,7 @@ Status lm_head_gemm(
 
 Status draft_topk(DFlash2Executor& executor, uint32_t rows, hipStream_t stream) {
     const uint32_t vocab = executor.local_vocab;
+    const uint32_t stride = executor.lm_head_rows != 0u ? executor.lm_head_rows : vocab;
     const uint32_t top_k = executor.config->selector_top_k;
     const auto vocab_offset = static_cast<int32_t>(executor.vocab_offset);
     const float* logits = executor.proposal_logits.data<float>();
@@ -1474,14 +1499,14 @@ Status draft_topk(DFlash2Executor& executor, uint32_t rows, hipStream_t stream) 
         topk_reference_enabled() || top_k != shelf::kernel::kDflash2TopKMaxK;
     if (use_reference) {
         err = shelf::kernel::launch_dflash2_topk_f32(
-            logits, rows, vocab, vocab, top_k,
+            logits, rows, vocab, stride, top_k,
             executor.proposal_topk_ids.data<int32_t>(),
             executor.proposal_topk_logits.data<float>(),
             executor.topk_scratch_ids.data<int32_t>(),
             executor.topk_scratch_logits.data<float>(), vocab_offset, stream);
     } else {
         err = shelf::kernel::launch_dflash2_topk_f32_optimized(
-            logits, rows, vocab, vocab, top_k,
+            logits, rows, vocab, stride, top_k,
             executor.proposal_topk_ids.data<int32_t>(),
             executor.proposal_topk_logits.data<float>(),
             executor.topk_scratch_ids.data<int32_t>(),
@@ -1675,8 +1700,9 @@ Status dflash2_select_draft_tokens(
             executor.proposal_topk_logits.data<float>(), draft, anchor_token,
             output_draft_tokens, stream, sampling);
     }
+    const uint32_t head_rows = executor.lm_head_rows != 0u ? executor.lm_head_rows : vocab;
     st = lm_head_logits(executor, draft_head, draft_hidden, draft,
-                        executor.proposal_logits.data<float>(), vocab, stream, true);
+                        executor.proposal_logits.data<float>(), head_rows, stream, true);
     if (!st.ok()) return st;
 
     st = draft_topk(executor, draft, stream);
@@ -2251,8 +2277,9 @@ Status dflash2_select_draft_tokens_batch(
             stream);
         if (!st.ok()) return st;
     } else {
+        const uint32_t head_rows = executor.lm_head_rows != 0u ? executor.lm_head_rows : local_vocab;
         st = lm_head_logits(executor, *executor.target_lm_head, select_hidden, total_rows,
-                            executor.proposal_logits.data<float>(), local_vocab, stream, true);
+                            executor.proposal_logits.data<float>(), head_rows, stream, true);
         if (!st.ok()) return st;
     }
 

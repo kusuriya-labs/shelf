@@ -1609,6 +1609,13 @@ Result<AutoParallelConfig> hunyuan_resolve_auto_parallel(const std::string&, std
 }
 
 bool muse_glimmer_matches(const ConfigJsonDocument& doc) {
+    if (doc.root.contains("architectures") && doc.root["architectures"].is_array()) {
+        for (const auto& item : doc.root["architectures"]) {
+            if (item.is_string() && item.get<std::string>() == "DFlash2DraftModel") {
+                return false;
+            }
+        }
+    }
     const std::string mt = json_string_or(doc.root, "model_type");
     if (mt == "muse_glimmer" || mt == "muse_glimmer_text") return true;
     if (doc.root.contains("text_config") && doc.root["text_config"].is_object()) {

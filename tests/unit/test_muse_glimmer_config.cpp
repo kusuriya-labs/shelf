@@ -327,6 +327,94 @@ int main() {
         }
     }
 
+    const fs::path real_draft_exl3 =
+        "/home/homelab1/datapool/ai_models/exl3/Muse-Glimmer-1.5-30B-assistant-exl3-int8-4bpw";
+    if (fs::exists(real_draft_exl3 / "config.json")) {
+        auto dcfg = shelf::runtime::read_dflash2_config(real_draft_exl3.string());
+        if (!dcfg.ok()) {
+            std::fprintf(stderr, "real EXL3 DFlash2 read_dflash2_config failed: %s\n",
+                         dcfg.status().message().c_str());
+            return 1;
+        }
+        auto expected = shelf::runtime::dflash2::dflash2_expected_tensors(dcfg.value());
+        if (expected.size() != 81u) {
+            std::fprintf(stderr, "real EXL3 DFlash2 expected tensor count %zu != 81\n",
+                         expected.size());
+            return 1;
+        }
+        auto contract = shelf::runtime::dflash2::validate_dflash2_tensor_contract(
+            real_draft_exl3.string(), dcfg.value());
+        if (!contract.ok()) {
+            std::fprintf(stderr, "real EXL3 DFlash2 tensor contract failed: %s\n",
+                         contract.message().c_str());
+            return 1;
+        }
+    }
+
+    const fs::path dflash_muse_type = root / "dflash_muse_type";
+    fs::create_directories(dflash_muse_type);
+    if (!write_text(dflash_muse_type / "config.json", R"({
+  "architectures": ["DFlash2DraftModel"],
+  "model_type": "muse_glimmer",
+  "hidden_size": 6656,
+  "num_hidden_layers": 5,
+  "num_attention_heads": 32,
+  "num_key_value_heads": 8,
+  "head_dim": 128,
+  "intermediate_size": 19968,
+  "vocab_size": 202048,
+  "sliding_window": 2048,
+  "block_size": 16,
+  "mask_token_id": 201818,
+  "target_layer_ids": [1, 13, 25, 37, 49]
+})")) {
+        return 1;
+    }
+    if (shelf::models::probe_model(dflash_muse_type.string()).ok()) {
+        std::fprintf(stderr, "DFlash2DraftModel with model_type=muse_glimmer must not match\n");
+        return 1;
+    }
+
+    const char* bad_dflash_cases[] = {
+        R"("selector_softcap_mode": "after_correction")",
+        R"("final_logit_softcapping": -1.0)",
+        R"("output_multiplier": 0.0)",
+    };
+    for (std::size_t i = 0; i < sizeof(bad_dflash_cases) / sizeof(bad_dflash_cases[0]); ++i) {
+        const fs::path bad_df = root / ("bad_dflash_" + std::to_string(i));
+        fs::create_directories(bad_df);
+        std::string json = R"({
+  "architectures": ["DFlash2DraftModel"],
+  "model_type": "qwen3",
+  "hidden_size": 8,
+  "num_hidden_layers": 1,
+  "num_attention_heads": 2,
+  "num_key_value_heads": 1,
+  "head_dim": 4,
+  "intermediate_size": 16,
+  "num_target_layers": 4,
+  "vocab_size": 32,
+  "sliding_window": 8,
+  "is_causal": false,
+  "tie_word_embeddings": false,
+  "layer_types": ["sliding_attention"],
+  "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+  "dflash_config": {
+    "block_size": 4,
+    "conv_group_size": 2,
+    "conv_kernel_size": 2,
+    "mask_token_id": 7,
+    "selector_rank": 4,
+    "selector_top_k": 2,
+    "target_layer_ids": [1, 2],
+    )" + std::string(bad_dflash_cases[i]) + "\n  }\n}\n";
+        if (!write_text(bad_df / "config.json", json)) return 1;
+        if (shelf::runtime::read_dflash2_config(bad_df.string()).ok()) {
+            std::fprintf(stderr, "bad dflash case %zu unexpectedly succeeded\n", i);
+            return 1;
+        }
+    }
+
     std::printf("test_muse_glimmer_config: PASS\n");
     return 0;
 }

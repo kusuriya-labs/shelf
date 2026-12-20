@@ -381,7 +381,7 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
 
 def _run_compute(binary: Path, model_dir: Path, prompt: list[int], steps: int, kv_dtype: str,
                  extra_args: list[str] | None = None, dump_logits: Path | None = None,
-                 vocab_size: int = 256) -> tuple[list[int], np.ndarray | None, str, str]:
+                 vocab_size: int = 256, max_seq_len: int = 128) -> tuple[list[int], np.ndarray | None, str, str]:
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
         tf.write(" ".join(str(x) for x in prompt))
         prompt_path = Path(tf.name)
@@ -391,7 +391,7 @@ def _run_compute(binary: Path, model_dir: Path, prompt: list[int], steps: int, k
             "--model-dir", str(model_dir),
             "--input-ids-file", str(prompt_path),
             "--max-new-tokens", str(steps),
-            "--max-seq-len", "128",
+            "--max-seq-len", str(max_seq_len),
             "--kv-cache-dtype", kv_dtype,
             "--no-mtp",
             "--arena-gib", "2",
@@ -562,6 +562,64 @@ def main():
 
         _run_serve_leak_check(binary, bf16_dir, draft_dir, prompt, ref_ids)
         print("[Serve + DFlash2 pool leak check] SERVE_POOL_USAGE kv=0 seq=0 gdn=0 PASS")
+
+        long_prompt = [int((i * 37 + 11) % 240) for i in range(136)]
+        long_steps = 3
+        long_ref_ids, long_ref_logits = _reference_greedy(config, bf16_tensors, long_prompt, long_steps)
+        long_margins = [
+            float(np.sort(long_ref_logits[s])[-1] - np.sort(long_ref_logits[s])[-2])
+            for s in range(long_steps)
+        ]
+        for kv_mode in ("bf16", "fp8"):
+            lp_ids, lp_logits, _, _ = _run_compute(
+                binary, bf16_dir, long_prompt, long_steps, kv_mode,
+                dump_logits=logits_path, vocab_size=vocab, max_seq_len=256,
+            )
+            assert lp_logits is not None and np.all(np.isfinite(lp_logits))
+            lp_teacher = np.stack([
+                _reference_forward(config, bf16_tensors, long_prompt + lp_ids[:s])[-1].numpy().astype(np.float32)
+                for s in range(long_steps)
+            ], axis=0)
+            cos_p0 = _cosine(lp_logits[0], lp_teacher[0])
+            cos_d1 = _cosine(lp_logits[1], lp_teacher[1])
+            cos_all = _cosine(lp_logits, lp_teacher)
+            max_p0 = float(np.max(np.abs(lp_logits[0] - lp_teacher[0])))
+            max_all = float(np.max(np.abs(lp_logits - lp_teacher)))
+            print(f"[Long prefill 136 qks=3.87 KV {kv_mode}] ids={lp_ids} ref={long_ref_ids} margins={[round(m,4) for m in long_margins]} cos_p0={cos_p0:.6f} cos_d1={cos_d1:.6f} cos_all={cos_all:.6f} max_p0={max_p0:.5f} max_all={max_all:.5f}")
+            assert lp_ids[0] == long_ref_ids[0], f"Long prefill {kv_mode} step-0 mismatch: {lp_ids[0]} != {long_ref_ids[0]}"
+            if kv_mode == "bf16":
+                assert cos_all > 0.999 and max_all < 0.25, f"Long prefill bf16 parity failed: cos={cos_all} max={max_all}"
+            else:
+                assert cos_p0 > 0.993 and cos_d1 > 0.993 and cos_all > 0.993, f"Long prefill {kv_mode} parity failed: cos_p0={cos_p0} cos_d1={cos_d1} cos_all={cos_all}"
+
+        cfg_rot_pf = json.loads(json.dumps(config))
+        cfg_rot_pf["text_config"]["qk_scale_factor"] = 1.0
+        rot_pf_dir = root / "bf16_qks1"
+        rot_pf_tensors = _build_bf16_checkpoint(rot_pf_dir, cfg_rot_pf)
+        rot_pf_ref_ids, rot_pf_ref_logits = _reference_greedy(cfg_rot_pf, rot_pf_tensors, long_prompt, 2)
+        for kv_mode in ("bf16", "fp8", "rotg4:k4v4", "rotg4:k5v4"):
+            rp_ids, rp_logits, _, _ = _run_compute(
+                binary, rot_pf_dir, long_prompt, 2, kv_mode,
+                dump_logits=logits_path, vocab_size=vocab, max_seq_len=256,
+            )
+            assert rp_logits is not None and np.all(np.isfinite(rp_logits))
+            rp_teacher = np.stack([
+                _reference_forward(cfg_rot_pf, rot_pf_tensors, long_prompt + rp_ids[:s])[-1].numpy().astype(np.float32)
+                for s in range(2)
+            ], axis=0)
+            cos_p0 = _cosine(rp_logits[0], rp_teacher[0])
+            cos_d1 = _cosine(rp_logits[1], rp_teacher[1])
+            max_p0 = float(np.max(np.abs(rp_logits[0] - rp_teacher[0])))
+            print(f"[Long prefill 136 qks=1.0 KV {kv_mode}] ids={rp_ids} ref={rot_pf_ref_ids} cos_p0={cos_p0:.6f} cos_d1={cos_d1:.6f} max_p0={max_p0:.5f}")
+            assert rp_ids[0] == rot_pf_ref_ids[0], f"Long prefill qks=1.0 {kv_mode} step-0 mismatch: {rp_ids[0]} != {rot_pf_ref_ids[0]}"
+            if kv_mode == "bf16":
+                assert cos_p0 > 0.9995 and cos_d1 > 0.9995 and max_p0 < 0.15
+            elif kv_mode == "fp8":
+                assert cos_p0 > 0.995 and cos_d1 > 0.995
+            elif kv_mode == "rotg4:k4v4":
+                assert cos_p0 > 0.990 and cos_d1 > 0.990
+            else:
+                assert cos_p0 > 0.993 and cos_d1 > 0.993
 
         bad_exl3_dir = root / "exl3_bad_mul1"
         bad_exl3_dir.mkdir()

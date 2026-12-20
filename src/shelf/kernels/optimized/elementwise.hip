@@ -185,6 +185,7 @@ void shelf_scale_softcap_f32(ElementwiseArgs args) {
     const float scale = args.scalar_a;
     const float softcap = args.scalar_b;
     const float inv_softcap = 1.0f / softcap;
+    const bool use_inv = isfinite(inv_softcap);
     const uint32_t row = elementwise_row();
     if (row >= args.rows) return;
     const uint32_t col0 = (blockIdx.x * blockDim.x + threadIdx.x) * kVec;
@@ -194,16 +195,17 @@ void shelf_scale_softcap_f32(ElementwiseArgs args) {
     if (col0 + kVec - 1u < features && aligned16(in_row + col0) && aligned16(out_row + col0)) {
         const F4 x = load_f32x4(in_row + col0);
         F4 y;
-        y.v[0] = softcap * tanhf((x.v[0] * scale) * inv_softcap);
-        y.v[1] = softcap * tanhf((x.v[1] * scale) * inv_softcap);
-        y.v[2] = softcap * tanhf((x.v[2] * scale) * inv_softcap);
-        y.v[3] = softcap * tanhf((x.v[3] * scale) * inv_softcap);
+        y.v[0] = softcap * tanhf(use_inv ? (x.v[0] * scale) * inv_softcap : (x.v[0] * scale) / softcap);
+        y.v[1] = softcap * tanhf(use_inv ? (x.v[1] * scale) * inv_softcap : (x.v[1] * scale) / softcap);
+        y.v[2] = softcap * tanhf(use_inv ? (x.v[2] * scale) * inv_softcap : (x.v[2] * scale) / softcap);
+        y.v[3] = softcap * tanhf(use_inv ? (x.v[3] * scale) * inv_softcap : (x.v[3] * scale) / softcap);
         store_f32x4(out_row + col0, y);
     } else {
         for (uint32_t i = 0u; i < kVec; ++i) {
             const uint32_t c = col0 + i;
             if (c >= features) break;
-            out_row[c] = softcap * tanhf((in_row[c] * scale) * inv_softcap);
+            const float scaled = in_row[c] * scale;
+            out_row[c] = softcap * tanhf(use_inv ? scaled * inv_softcap : scaled / softcap);
         }
     }
 }
@@ -320,6 +322,7 @@ hipError_t launch_scale_f32(
     float softcap) {
     if (rows == 0u || features == 0u) return hipErrorInvalidValue;
     if (input == nullptr || output == nullptr) return hipErrorInvalidValue;
+    if (!std::isfinite(softcap) || softcap < 0.0f) return hipErrorInvalidValue;
     ElementwiseArgs args{};
     args.in0 = input;
     args.in0_row_stride = input_row_stride;

@@ -199,7 +199,8 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
         4u * bf16_bytes(ctx_rows * kv_features) + 3u * bf16_bytes(rows * intermediate) +
         bf16_bytes(rows * config.conv_projection_rows()) + bf16_bytes(draft * config.selector_rank);
 
-    const std::size_t logits_bytes = tensor_bytes(draft * config.vocab_size * sizeof(float));
+    const std::size_t padded_vocab = ((config.vocab_size + 127u) / 128u) * 128u;
+    const std::size_t logits_bytes = tensor_bytes(draft * padded_vocab * sizeof(float));
     total += logits_bytes;
     if (exl3_mul24_head) total += logits_bytes;
     total += tensor_bytes(draft * 2u * sizeof(float));
@@ -220,7 +221,8 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
             static_cast<uint32_t>(linear_rows));
         total += tensor_bytes(linear_layout.codes_bytes()) + tensor_bytes(linear_layout.scales_bytes());
         total += tensor_bytes(std::max(rows * 4u, ctx_rows) *
-                          std::max({hidden, intermediate, q_features, kv_features}) * sizeof(float));
+                          std::max({hidden, intermediate, q_features, kv_features,
+                                    config.conv_projection_rows()}) * sizeof(float));
     }
 
     total += tensor_bytes(rows * sizeof(uint32_t)) + tensor_bytes(rows * sizeof(int32_t)) +

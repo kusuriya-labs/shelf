@@ -1,4 +1,5 @@
 #include <shelf/runtime/dflash2_config.h>
+#include <cmath>
 #include <fstream>
 #include <nlohmann/json.hpp>
 
@@ -257,15 +258,24 @@ Result<DFlash2Config> read_dflash2_config(const std::string& model_dir) {
             return config_error(std::string(kWhere) + ": key '" + key + "' is not a number");
         }
         out = src->get<float>();
+        if (!std::isfinite(out)) {
+            return config_error(std::string(kWhere) + ": key '" + key + "' must be finite");
+        }
         present = true;
         return Status::make_ok();
     };
     {
         Status st = read_opt_float("output_multiplier", c.output_multiplier, c.has_output_multiplier);
         if (!st.ok()) return st;
+        if (c.has_output_multiplier && !(c.output_multiplier > 0.0f)) {
+            return config_error("read_dflash2_config: output_multiplier must be positive");
+        }
         st = read_opt_float("final_logit_softcapping", c.final_logit_softcapping,
                             c.has_final_logit_softcapping);
         if (!st.ok()) return st;
+        if (c.has_final_logit_softcapping && c.final_logit_softcapping < 0.0f) {
+            return config_error("read_dflash2_config: final_logit_softcapping must be non-negative");
+        }
         const nlohmann::json* mode_src = nullptr;
         if (dc.contains("selector_softcap_mode") && !dc.at("selector_softcap_mode").is_null()) {
             mode_src = &dc.at("selector_softcap_mode");
@@ -279,7 +289,9 @@ Result<DFlash2Config> read_dflash2_config(const std::string& model_dir) {
             }
             const std::string mode = mode_src->get<std::string>();
             if (mode == "after_correction") {
-                c.selector_softcap_after_correction = true;
+                return Status::unsupported(
+                    "read_dflash2_config: selector_softcap_mode 'after_correction' is not supported",
+                    __FILE__, __LINE__);
             } else if (mode == "before_correction") {
                 c.selector_softcap_after_correction = false;
             } else {

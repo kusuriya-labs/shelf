@@ -90,6 +90,7 @@ struct DFlash2Executor {
     uint32_t max_context_rows = 0;
     uint32_t vocab_offset = 0;
     uint32_t local_vocab = 0;
+    uint32_t lm_head_rows = 0;
     bool proposal_sharded = false;
     bool need_proposal_normalizers = true;
     float output_multiplier = 1.0f;

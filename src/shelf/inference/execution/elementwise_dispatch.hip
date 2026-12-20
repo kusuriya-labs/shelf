@@ -1,4 +1,5 @@
 #include <shelf/inference/execution/elementwise_dispatch.h>
+#include <cmath>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/moe_dispatch.h>
@@ -261,6 +262,8 @@ Result<PhysicalResolveStatus> resolve_unary_f32_scale(
     if (rows == 0u) return PhysicalResolveStatus::NotApplicable;
     const ByteRange ranges[2] = {value_range(in, rows), value_range(dst, rows)};
     if (!all_alias_ok(ranges, 2)) return PhysicalResolveStatus::NotApplicable;
+    if (!std::isfinite(b.scalar_b) || b.scalar_b < 0.0f)
+        return PhysicalResolveStatus::NotApplicable;
     out.profile = ElementwiseProfile::ScaleF32;
     out.in0 = reinterpret_cast<uint64_t>(in.ptr);
     out.in0_stride = in.row_stride;
@@ -685,7 +688,7 @@ Result<PhysicalResolveStatus> resolve_elementwise_physical(
             auto in_res =
                 resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
             if (in_res.ok() && in_res.value().dtype == ValueDType::BF16) {
-                if (b.scalar_b > 0.0f) return PhysicalResolveStatus::NotApplicable;
+                if (b.scalar_b != 0.0f) return PhysicalResolveStatus::NotApplicable;
                 auto dst = resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
                 if (dst.ok() && dst.value().dtype == ValueDType::F32) {
                     auto result = resolve_unary_bf16_to_f32(program, b, ctx,

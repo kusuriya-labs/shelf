@@ -611,7 +611,7 @@ PhysicalResolveStatus append_decode_region(
         reduce.q_per_kv = q_per_kv;
         reduce.rotg4_format = a.rotg4_format;
         reduce.grid = region.rows * region.q_heads;
-        reduce.workgroup = 256u;
+        reduce.workgroup = region.head_dim == 128u ? 128u : 256u;
         return PhysicalResolveStatus::Applicable;
     }
 

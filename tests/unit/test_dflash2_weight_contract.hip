@@ -772,12 +772,57 @@ int main() {
         }
     }
 
-    shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     {
         const shelf::Status shutdown = arena.shutdown();
         check(shutdown.ok(), "arena shutdown: " + shutdown.message());
         check(arena.is_shutdown(), "arena reports shutdown");
     }
+
+    const fs::path real_muse_draft =
+        "/home/homelab1/datapool/ai_models/exl3/Muse-Glimmer-1.5-30B-assistant-exl3-int8-4bpw";
+    if (fs::exists(real_muse_draft / "config.json")) {
+        auto real_cfg = read_dflash2_config(real_muse_draft.string());
+        check(real_cfg.ok(), "real muse exl3 read_dflash2_config");
+        if (real_cfg.ok()) {
+            const auto contract =
+                validate_dflash2_tensor_contract(real_muse_draft.string(), real_cfg.value());
+            check(contract.ok(), "real muse exl3 contract: " + contract.message());
+            auto big_arena_res = shelf::gpu::GpuArena::create(0, 2ull * 1024ull * 1024ull * 1024ull);
+            if (big_arena_res.ok()) {
+                shelf::gpu::GpuArena big_arena = big_arena_res.release();
+                auto loaded = load_dflash2_weights(
+                    real_muse_draft.string(), real_cfg.value(), big_arena, stream);
+                check(loaded.ok(), "real muse exl3 load_dflash2_weights: " +
+                                       (loaded.ok() ? "" : loaded.status().message()));
+                if (loaded.ok()) {
+                    const auto& w = loaded.value();
+                    check(w.fc.encoding == shelf::weights::MatrixEncoding::Exl3 &&
+                              w.fc.quant_spec == shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1,
+                          "real muse exl3 fc mul24");
+                    check(w.layers.size() == 5u, "real muse exl3 5 layers");
+                    for (std::size_t i = 0; i < w.layers.size(); ++i) {
+                        const auto& l = w.layers[i];
+                        check(l.attention_conv_kernel_projection.encoding ==
+                                      shelf::weights::MatrixEncoding::Exl3 &&
+                                  l.attention_conv_kernel_projection.quant_spec ==
+                                      shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1,
+                              "real muse exl3 attn conv kernel_projection mul24");
+                        check(l.mlp_conv_kernel_projection.encoding ==
+                                      shelf::weights::MatrixEncoding::Exl3 &&
+                                  l.mlp_conv_kernel_projection.quant_spec ==
+                                      shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1,
+                              "real muse exl3 mlp conv kernel_projection mul24");
+                    }
+                }
+                const shelf::Status bshut = big_arena.shutdown();
+                check(bshut.ok(), "real muse exl3 arena shutdown: " + bshut.message());
+            } else {
+                check(false, "real muse exl3 arena create: " + big_arena_res.status().message());
+            }
+        }
+    }
+
+    shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
 
     std::printf("test_dflash2_weight_contract: failed=%d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
