@@ -744,21 +744,29 @@ static bool attention_plan_key_for(
     bool use_prefill, uint32_t num_verify_requests,
     bool mask_all_ones,
     uint32_t& out_key) {
-    size_t attention_index = program.dispatches.size();
-    size_t second_attention_index = program.dispatches.size();
-    uint32_t first_window = 0u;
+    constexpr size_t kMaxDistinctWindows = 8u;
+    size_t attention_indices[kMaxDistinctWindows]{};
+    uint32_t seen_windows[kMaxDistinctWindows]{};
+    size_t seen_count = 0u;
     for (size_t i = 0; i < program.dispatches.size(); ++i) {
         if (program.dispatches[i].kernel_id == ::shelf::runtime::KernelId::PAGED_ATTENTION) {
-            if (attention_index == program.dispatches.size()) {
-                attention_index = i;
-                first_window = program.dispatches[i].flags;
-            } else if ((program.dispatches[i].flags == 0u) != (first_window == 0u)) {
-                second_attention_index = i;
-                break;
+            const uint32_t win = program.dispatches[i].flags;
+            bool found = false;
+            for (size_t w = 0u; w < seen_count; ++w) {
+                if (seen_windows[w] == win) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (seen_count >= kMaxDistinctWindows) return false;
+                seen_windows[seen_count] = win;
+                attention_indices[seen_count] = i;
+                ++seen_count;
             }
         }
     }
-    if (attention_index == program.dispatches.size()) {
+    if (seen_count == 0u) {
         out_key = 0u;
         return true;
     }
@@ -821,15 +829,12 @@ static bool attention_plan_key_for(
     ctx.block_mask_all_ones = mask_all_ones;
     ctx.batch_context = executor.batch_context;
     ctx.cvec = executor.cvec_device.view();
-    auto sig = runtime::paged_attention_plan_signature(
-        program, attention_index, ctx, use_prefill);
-    if (!sig.ok()) return false;
-    uint32_t key = sig.value();
-    if (second_attention_index < program.dispatches.size()) {
-        auto sig2 = runtime::paged_attention_plan_signature(
-            program, second_attention_index, ctx, use_prefill);
-        if (!sig2.ok()) return false;
-        key ^= (sig2.value() * 2654435761u);
+    uint32_t key = 0u;
+    for (size_t k = 0; k < seen_count; ++k) {
+        auto sig = runtime::paged_attention_plan_signature(
+            program, attention_indices[k], ctx, use_prefill);
+        if (!sig.ok()) return false;
+        key = k == 0u ? sig.value() : (key ^ (sig.value() * 2654435761u + static_cast<uint32_t>(k)));
     }
     out_key = key;
     return true;
@@ -3832,7 +3837,9 @@ Result<ExecutorPlan> plan_executor(
         for (const auto& node : lowered_graph.nodes) {
             if (node.outputs.size() != 1u || node.outputs.front() != head_value) continue;
             if (const auto* sc = std::get_if<ScaleNode>(&node.node)) {
-                if (sc->scale > 0.0f && node.inputs.size() == 1u) {
+                if (std::isfinite(sc->scale) && sc->scale > 0.0f &&
+                    std::isfinite(sc->softcap) && sc->softcap >= 0.0f &&
+                    node.inputs.size() == 1u) {
                     head_value = node.inputs.front();
                 }
             }

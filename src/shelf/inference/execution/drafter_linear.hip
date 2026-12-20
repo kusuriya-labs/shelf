@@ -252,6 +252,8 @@ Status quantized_linear_exl3_multi(const weights::MatrixWeight* const* weights,
         }
     }
     for (uint32_t i = 0u; i < count; ++i) {
+        if (!weights[i] || !outputs[i])
+            return Status::invalid_argument("drafter exl3 multi: invalid arguments", __FILE__, __LINE__);
         Status st = quantized_linear(*weights[i], input, input_stride, outputs[i],
                                      output_strides[i], rows, workspace, stream);
         if (!st.ok()) return st;

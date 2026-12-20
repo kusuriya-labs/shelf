@@ -1964,7 +1964,7 @@ Result<OptimizedLaunchResult> try_launch_weightless_qk_norm_rope(
     static const bool enabled = std::getenv("SHELF_DISABLE_QK_NORM_ROPE") == nullptr &&
         std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
     if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
-        i + 1u >= end) return miss;
+        ctx.mrope_pos_3d != nullptr || i + 1u >= end) return miss;
     const auto& qn_d = program.dispatches[i];
     const auto& kn_d = program.dispatches[i + 1u];
     if (qn_d.kernel_id != KernelId::RMS_NORM || kn_d.kernel_id != KernelId::RMS_NORM ||
@@ -1986,6 +1986,25 @@ Result<OptimizedLaunchResult> try_launch_weightless_qk_norm_rope(
         kn.output_dtype != qn.output_dtype ||
         kn.group_size != 128u || kn.features == 0u || (kn.features % 128u) != 0u ||
         kn.rows != qn.rows || kn.eps != qn.eps) return miss;
+
+    auto span_overlap = [](uint64_t p0, uint32_t s0, uint32_t f0,
+                           uint64_t p1, uint32_t s1, uint32_t f1, uint32_t rows) {
+        const uint64_t e0 = p0 + (static_cast<uint64_t>(rows - 1u) * s0 + f0) * 2u;
+        const uint64_t e1 = p1 + (static_cast<uint64_t>(rows - 1u) * s1 + f1) * 2u;
+        return p0 < e1 && p1 < e0;
+    };
+    auto io_safe = [&](uint64_t qi, uint32_t qis, uint64_t qo, uint32_t qos,
+                       uint64_t ki, uint32_t kis, uint64_t ko, uint32_t kos) {
+        if (qi == 0u || qo == 0u || ki == 0u || ko == 0u) return false;
+        const bool q_ok = !span_overlap(qo, qos, qn.features, qi, qis, qn.features, qn.rows) ||
+            (qo == qi && qos == qis);
+        const bool k_ok = !span_overlap(ko, kos, kn.features, ki, kis, kn.features, kn.rows) ||
+            (ko == ki && kos == kis);
+        return q_ok && k_ok &&
+            !span_overlap(qo, qos, qn.features, ki, kis, kn.features, qn.rows) &&
+            !span_overlap(ko, kos, kn.features, qi, qis, qn.features, kn.rows) &&
+            !span_overlap(qo, qos, qn.features, ko, kos, kn.features, qn.rows);
+    };
 
     if (qn.output_dtype == ::shelf::kernel::RmsNormDataType::F32 &&
         i + 3u < end &&
@@ -2013,7 +2032,10 @@ Result<OptimizedLaunchResult> try_launch_weightless_qk_norm_rope(
                 qr.rotary_dim == 128u && kr.rotary_dim == 128u &&
                 qr.features == qn.features && kr.features == kn.features &&
                 qr.positions == kr.positions && qr.inv_freq == kr.inv_freq &&
-                qr.theta == kr.theta && qr.attention_factor == kr.attention_factor) {
+                qr.theta == kr.theta && qr.attention_factor == kr.attention_factor &&
+                qr.output_row_stride >= qn.features && kr.output_row_stride >= kn.features &&
+                io_safe(qn.input, qn.input_row_stride, qr.output, qr.output_row_stride,
+                        kn.input, kn.input_row_stride, kr.output, kr.output_row_stride)) {
                 const hipError_t err = ::shelf::kernel::launch_weightless_qk_norm_rope_d128_bf16(
                     reinterpret_cast<const ::shelf::bf16_t*>(qn.input), qn.input_row_stride,
                     reinterpret_cast<::shelf::bf16_t*>(qr.output), qr.output_row_stride,
@@ -2034,7 +2056,9 @@ Result<OptimizedLaunchResult> try_launch_weightless_qk_norm_rope(
         return miss;
     }
 
-    if (qn.output_dtype == ::shelf::kernel::RmsNormDataType::BF16) {
+    if (qn.output_dtype == ::shelf::kernel::RmsNormDataType::BF16 &&
+        io_safe(qn.input, qn.input_row_stride, qn.output, qn.output_row_stride,
+                kn.input, kn.input_row_stride, kn.output, kn.output_row_stride)) {
         const hipError_t err = ::shelf::kernel::launch_weightless_qk_norm_rope_d128_bf16(
             reinterpret_cast<const ::shelf::bf16_t*>(qn.input), qn.input_row_stride,
             reinterpret_cast<::shelf::bf16_t*>(qn.output), qn.output_row_stride,
