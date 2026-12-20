@@ -49,6 +49,12 @@ inline constexpr uint64_t plamo3_megakernel_workspace_bytes(const Plamo3Geometry
     return 0u;
 }
 
+inline constexpr uint32_t plamo3_megakernel_accum_floats(const Plamo3Geometry& g) {
+    if (g == kPlamo3Geometry08 || g == kPlamo3Geometry8b) return 32u * g.intermediate;
+    if (g == kPlamo3Geometry2b) return 65536u;
+    return 0u;
+}
+
 inline constexpr uint32_t kPlamo3Bf16 = 1u << 0u;
 
 enum Plamo3Projection { PlamoQ, PlamoK, PlamoV, PlamoO, PlamoGate, PlamoUp, PlamoDown };

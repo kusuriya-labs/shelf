@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 
 namespace shelf::kernel {
@@ -16,6 +17,8 @@ using namespace exl3_detail::mul24;
 
 constexpr uint32_t kGrid = 64;
 constexpr uint32_t kThreads = 256;
+static_assert((kGrid & (kGrid - 1u)) == 0u);
+static_assert(kThreads == 8u * 32u);
 
 template <uint32_t kHidden, uint32_t kQuery, uint32_t kKv, uint32_t kInter>
 struct Plamo3Traits {
@@ -601,8 +604,8 @@ bool valid_plamo3_args(const Plamo3MegakernelArgs& a) {
     using Traits = Plamo3Traits<kHidden, kQuery, kKv, kInter>;
     const Plamo3Geometry expected{kHidden, kQuery, kKv, kInter};
     if (a.geometry != expected || a.layer_count == 0u || a.layer_count > kPlamo3MaxLayers ||
-        a.layer_count > a.kv.num_attention_layers || !a.workspace ||
-        a.workspace_bytes < plamo3_megakernel_workspace_bytes(expected) || !a.weights ||
+        a.layer_count > a.kv.num_attention_layers || a.kv.num_attention_layers > kPlamo3MaxLayers ||
+        !a.workspace || a.workspace_bytes < plamo3_megakernel_workspace_bytes(expected) || !a.weights ||
         !a.params || !a.input || !a.output || !a.positions || !a.slots ||
         !a.table.block_tables || !a.table.max_sequences || !a.table.block_table_stride ||
         !a.kv.num_pages || a.kv.num_attention_layers == 0u ||
@@ -629,14 +632,14 @@ bool valid_plamo3_args(const Plamo3MegakernelArgs& a) {
                 if ((l.bits[p] != 4u && l.bits[p] != 5u) || l.splits[p] == 0u ||
                     l.splits[p] > 16u)
                     return false;
-            const uint32_t qkv = Traits::proj_n[PlamoQ] * l.splits[PlamoQ] +
-                                 Traits::proj_n[PlamoK] * l.splits[PlamoK] +
-                                 Traits::proj_n[PlamoV] * l.splits[PlamoV];
-            const uint32_t gate_up = Traits::proj_n[PlamoGate] * l.splits[PlamoGate] +
-                                     Traits::proj_n[PlamoUp] * l.splits[PlamoUp];
+            const uint64_t qkv = uint64_t(Traits::proj_n[PlamoQ]) * l.splits[PlamoQ] +
+                                 uint64_t(Traits::proj_n[PlamoK]) * l.splits[PlamoK] +
+                                 uint64_t(Traits::proj_n[PlamoV]) * l.splits[PlamoV];
+            const uint64_t gate_up = uint64_t(Traits::proj_n[PlamoGate]) * l.splits[PlamoGate] +
+                                     uint64_t(Traits::proj_n[PlamoUp]) * l.splits[PlamoUp];
             if (qkv > Traits::kAccum || gate_up > Traits::kAccum ||
-                Traits::proj_n[PlamoO] * l.splits[PlamoO] > Traits::kAccum ||
-                Traits::proj_n[PlamoDown] * l.splits[PlamoDown] > Traits::kAccum)
+                uint64_t(Traits::proj_n[PlamoO]) * l.splits[PlamoO] > Traits::kAccum ||
+                uint64_t(Traits::proj_n[PlamoDown]) * l.splits[PlamoDown] > Traits::kAccum)
                 return false;
         }
     }
@@ -646,8 +649,18 @@ bool valid_plamo3_args(const Plamo3MegakernelArgs& a) {
 template <uint32_t kHidden, uint32_t kQuery, uint32_t kKv, uint32_t kInter>
 hipError_t launch_plamo3_geometry(const Plamo3MegakernelArgs& a, hipStream_t stream) {
     using W = Workspace<kHidden, kQuery, kKv, kInter>;
-    static_assert(sizeof(W) <= plamo3_megakernel_workspace_bytes(
-        Plamo3Geometry{kHidden, kQuery, kKv, kInter}));
+    using Traits = Plamo3Traits<kHidden, kQuery, kKv, kInter>;
+    constexpr Plamo3Geometry expected{kHidden, kQuery, kKv, kInter};
+    static_assert(alignof(W) == 256u);
+    static_assert(offsetof(W, arrival) == 0u);
+    static_assert(offsetof(W, epoch) == 4u);
+    static_assert(kHidden % 256u == 0u && kQuery % 256u == 0u &&
+                  kKv % 128u == 0u && kInter % 256u == 0u && kQuery % kKv == 0u);
+    static_assert(Traits::kAccum == plamo3_megakernel_accum_floats(expected));
+    static_assert((kQuery + 2u * kKv) * sizeof(bf16_t) <= Traits::kAccum * sizeof(float));
+    static_assert(2u * kInter * sizeof(bf16_t) <= Traits::kAccum * sizeof(float));
+    static_assert(kInter * sizeof(bf16_t) <= 3u * kInter * sizeof(int8_t));
+    static_assert(sizeof(W) <= plamo3_megakernel_workspace_bytes(expected));
     if (!valid_plamo3_args<kHidden, kQuery, kKv, kInter>(a)) return hipErrorInvalidValue;
     const hipError_t reset = hipMemsetAsync(a.workspace, 0, 2u * sizeof(uint32_t), stream);
     if (reset != hipSuccess) return reset;

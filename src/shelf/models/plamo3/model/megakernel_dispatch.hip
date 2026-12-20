@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -61,7 +62,11 @@ bool linear_args(const DispatchBinding& op, const HostExecutionContext& ctx, uin
     if (op.kernel_id != KernelId::LINEAR_EXL3_INT8 ||
         w.format != quantization::WeightFormat::Exl3Mul24 || !w.has_exl3_linear_dense2b() ||
         !w.payload.exl3.codes || !w.payload.exl3.suh || !w.payload.exl3.svh ||
-        w.payload.exl3.half_rate || (w.payload.exl3.ka != 4u && w.payload.exl3.ka != 5u))
+        w.exl3_rate_blocks() || w.payload.exl3.cpu_nmajor || w.payload.exl3.exl3_mod4_packed != 0u ||
+        w.payload.exl3.half_rate || (w.payload.exl3.ka != 4u && w.payload.exl3.ka != 5u) ||
+        (reinterpret_cast<uintptr_t>(w.payload.exl3.codes) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(w.payload.exl3.suh) & 1u) != 0u ||
+        (reinterpret_cast<uintptr_t>(w.payload.exl3.svh) & 1u) != 0u)
         return false;
     if (!ctx.exl3_accum || ctx.exl3_accum_bytes == 0u) return false;
     const auto scratch = static_cast<uint32_t>(std::min<uint64_t>(
@@ -77,8 +82,8 @@ bool norm_args(const DispatchBinding& op, const HostExecutionContext& ctx, uint3
                uint32_t width, float eps, float offset, Plamo3Layer& dst) {
     if (op.kernel_id != KernelId::RMS_NORM || op.input_count != 1u || op.output_count != 1u ||
         op.group_size != width || op.scalar_a != eps || op.scalar_b != offset ||
-        op.parameter_index0 >= ctx.host_parameter_count || op.parameter_index0 > UINT16_MAX ||
-        !ctx.host_parameters)
+        op.parameter_index0 >= ctx.parameter_count || op.parameter_index0 >= ctx.host_parameter_count ||
+        op.parameter_index0 > UINT16_MAX || !ctx.host_parameters)
         return false;
     const bool small_group = norm == PlamoQNorm || norm == PlamoKNorm;
     const uint32_t mode = static_cast<uint32_t>(RmsNormWeightMode::OFFSET_BF16);
@@ -194,17 +199,19 @@ bool layer_args(const Program& program, const DispatchBinding* op, size_t availa
         op[6].flags != 1u || op[7].flags != 1u || op[6].group_size != 128u ||
         op[7].group_size != 128u || op[6].rotary_dim != 128u || op[7].rotary_dim != 128u ||
         op[6].rope_table_index != op[7].rope_table_index || op[6].scalar_a != op[7].scalar_a ||
-        op[6].rope_table_index >= ctx.rope_table_count || op[6].scalar_a <= 0.f ||
+        op[6].scalar_b != op[7].scalar_b || op[6].rope_table_index >= ctx.rope_table_count ||
+        !std::isfinite(op[6].scalar_a) || op[6].scalar_a <= 0.f ||
+        !std::isfinite(op[6].scalar_b) || op[6].scalar_b <= 0.f ||
         !ctx.rope_inv_freq || ctx.rope_table_stride < 64u)
         return false;
-    dst.rope = ctx.rope_inv_freq + op[6].rope_table_index * ctx.rope_table_stride;
+    dst.rope = ctx.rope_inv_freq + static_cast<size_t>(op[6].rope_table_index) * ctx.rope_table_stride;
     dst.rope_scale = op[6].scalar_a;
 
     if (!io(op, 8u, KernelId::KV_APPEND, 2u, 0u, available) ||
         op[8].input_slots[0] != kr || op[8].input_slots[1] != vraw ||
         op[8].group_size != 128u || !valid_state(program, op[8], layer) ||
         !io(op, 9u, KernelId::PAGED_ATTENTION, 1u, 1u, available) ||
-        op[9].input_slots[0] != qr || op[9].group_size != 128u ||
+        op[9].input_slots[0] != qr || op[9].group_size != 128u || op[9].rotary_dim != 0u ||
         op[9].scalar_a != 0.0883883461356163f || !valid_state(program, op[9], layer))
         return false;
     const uint32_t context = op[9].output_slots[0];
@@ -278,6 +285,19 @@ bool layer_args(const Program& program, const DispatchBinding* op, size_t availa
             return false;
         consumed = 20u;
     }
+    if (!bf16) {
+        const uint32_t widths[7] = {q, k, k, h, f, f, h};
+        const uint32_t cap = plamo3_megakernel_accum_floats(geometry);
+        const uint64_t qkv = uint64_t(widths[PlamoQ]) * dst.splits[PlamoQ] +
+                             uint64_t(widths[PlamoK]) * dst.splits[PlamoK] +
+                             uint64_t(widths[PlamoV]) * dst.splits[PlamoV];
+        const uint64_t gate_up = uint64_t(widths[PlamoGate]) * dst.splits[PlamoGate] +
+                                 uint64_t(widths[PlamoUp]) * dst.splits[PlamoUp];
+        if (cap == 0u || qkv > cap || gate_up > cap ||
+            uint64_t(widths[PlamoO]) * dst.splits[PlamoO] > cap ||
+            uint64_t(widths[PlamoDown]) * dst.splits[PlamoDown] > cap)
+            return false;
+    }
     return consumed != 0u;
 }
 
@@ -289,8 +309,26 @@ bool plamo3_megakernel_eligible(const HostExecutionContext& ctx) {
         std::getenv("SHELF_LINEAR_INPUT_DUMP") ||
         std::getenv("SHELF_EXL3_INT8_DENSE") || std::getenv("SHELF_EXL3_INT8_ROTATE_F4");
     const char* kernel_mode = std::getenv("SHELF_QWEN35_KERNEL_MODE");
-    return !debug && enabled("SHELF_PLAMO3_MEGAKERNEL") && enabled("SHELF_PLAMO_EXL3_LINEAR") &&
-        enabled("SHELF_PLAMO_EXL3_NORM_ROTATE") && enabled("SHELF_PLAMO_EXL3_PRODUCER_ROTATE") &&
+    const bool plain_decode =
+        ctx.prefix_capture_count == 0u && ctx.prefix_capture_targets == nullptr &&
+        ctx.mcu_mtp_tail == nullptr && ctx.cpu_moe == nullptr &&
+        ctx.mm_embed_count == 0u && ctx.mm_embed_rows == nullptr && ctx.mm_embeds == nullptr &&
+        ctx.mrope_pos_3d == nullptr && ctx.tp_size <= 1u &&
+        ctx.spec.qsa_replay.rows == 0u && ctx.spec.qsa_replay.row_map == nullptr &&
+        ctx.spec.qsa_replay.positions == nullptr &&
+        ctx.spec.gdn_spec_history.conv_history == nullptr &&
+        ctx.spec.gdn_spec_history.recurrent_history == nullptr &&
+        ctx.spec.gdn_spec_history.recurrent_capture_mask == nullptr &&
+        ctx.spec.gdn_spec_history.capture_rows == 0u &&
+        ctx.spec.gdn_compact.delta == nullptr && ctx.spec.gdn_compact.k == nullptr &&
+        ctx.spec.gdn_compact.a == nullptr && ctx.spec.gdn_compact.defer_state_store == 0u &&
+        ctx.spec.gdn_compact.force_tree_chunk == 0u &&
+        ctx.spec.qsa_spec_history.partial == nullptr && ctx.spec.qsa_spec_history.counts == nullptr &&
+        ctx.spec.qsa_spec_history.key_journal == nullptr && ctx.spec.qsa_spec_history.rows == 0u &&
+        ctx.spec.ple_conv_history.store == nullptr && ctx.spec.ple_conv_history.rows == 0u;
+    return plain_decode && !debug && enabled("SHELF_PLAMO3_MEGAKERNEL") &&
+        enabled("SHELF_PLAMO_EXL3_LINEAR") && enabled("SHELF_PLAMO_EXL3_NORM_ROTATE") &&
+        enabled("SHELF_PLAMO_EXL3_PRODUCER_ROTATE") &&
         (kernel_mode == nullptr || kernel_mode[0] == '\0' || std::strcmp(kernel_mode, "auto") == 0) &&
         ctx.role == runtime::ExecutionRole::Decode && ctx.actual_rows == 1u && ctx.num_requests == 1u &&
         ctx.num_decode_requests == 1u && ctx.num_verify_requests == 0u && ctx.num_prefill_requests == 0u &&
@@ -386,6 +424,9 @@ Result<bool> try_plamo3_megakernel(const runtime::Program& program, HostExecutio
     auto status = execute_program_range(program, ctx, stream, 0u, kBegin);
     if (!status.ok()) return status;
     const hipError_t err = launch_plamo3_megakernel(args, stream);
+    if (err == hipErrorInvalidValue || err == hipErrorNotSupported ||
+        err == hipErrorCooperativeLaunchTooLarge || err == hipErrorLaunchOutOfResources)
+        return miss("cooperative launch unavailable", static_cast<size_t>(err));
     if (err != hipSuccess)
         return Status::hip_error("PLaMo-3 persistent decode", hipGetErrorString(err), __FILE__, __LINE__);
     record_physical_launch(1);

@@ -14,12 +14,16 @@ int main() {
     static_assert(plamo3_geometry_index(kPlamo3Geometry08) == 0u);
     static_assert(plamo3_geometry_index(kPlamo3Geometry2b) == 1u);
     static_assert(plamo3_geometry_index(kPlamo3Geometry8b) == 2u);
+    static_assert(plamo3_megakernel_accum_floats(kPlamo3Geometry08) == 32u * 6144u);
+    static_assert(plamo3_megakernel_accum_floats(kPlamo3Geometry2b) == 65536u);
+    static_assert(plamo3_megakernel_accum_floats(kPlamo3Geometry8b) == 32u * 16384u);
     static_assert(kPlamo3MaxLayers == 32u);
     static_assert(kPlamo3MaxVisible == 2048u);
     const Plamo3Geometry unsupported{1536u, 2048u, 256u, 6144u};
     if (plamo3_geometry_supported(unsupported) ||
         plamo3_geometry_index(unsupported) != UINT32_MAX ||
-        plamo3_megakernel_workspace_bytes(unsupported) != 0u)
+        plamo3_megakernel_workspace_bytes(unsupported) != 0u ||
+        plamo3_megakernel_accum_floats(unsupported) != 0u)
         return 1;
     if (plamo3_megakernel_workspace_bytes(kPlamo3Geometry08) != kPlamo3MegakernelWorkspaceBytes08 ||
         plamo3_megakernel_workspace_bytes(kPlamo3Geometry2b) != kPlamo3MegakernelWorkspaceBytes2b ||
