@@ -38,6 +38,7 @@ struct Config {
     // Zero disables the mask.
     uint32_t mask_blocks = 0;
     uint32_t mask_block_shift = 0;
+    uint32_t sliding_window = 0;
 };
 
 bool run_case(const Config& cfg, const char* label);

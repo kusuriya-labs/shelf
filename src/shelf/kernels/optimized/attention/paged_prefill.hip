@@ -131,6 +131,35 @@ __device__ __forceinline__ wbf8_t pack_frag(uint2 a, uint2 b) {
     return u.f;
 }
 
+__device__ __forceinline__ uint2 fp8_x4_to_bf16_exact_u2(uint32_t w) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using float2_t = float __attribute__((ext_vector_type(2)));
+    const float2_t lo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), false);
+    const float2_t hi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), true);
+    return make_uint2(
+        __builtin_amdgcn_perm(__float_as_uint(lo[1]), __float_as_uint(lo[0]), 0x07060302u),
+        __builtin_amdgcn_perm(__float_as_uint(hi[1]), __float_as_uint(hi[0]), 0x07060302u));
+#else
+    const uint32_t b0 = __float_as_uint(::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(w & 0xFFu))) >> 16u;
+    const uint32_t b1 = __float_as_uint(::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 8u) & 0xFFu))) >> 16u;
+    const uint32_t b2 = __float_as_uint(::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 16u) & 0xFFu))) >> 16u;
+    const uint32_t b3 = __float_as_uint(::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(w >> 24u))) >> 16u;
+    return make_uint2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+#endif
+}
+
+__device__ __forceinline__ wbf8_t frag_nk_fp8_to_bf16(
+    const uint8_t* src, uint32_t pitch, uint32_t kbase, uint32_t lane, uint32_t tokens_here) {
+    const uint32_t tok = lane & 15u;
+    if (tok >= tokens_here) {
+        return pack_frag(make_uint2(0u, 0u), make_uint2(0u, 0u));
+    }
+    const uint8_t* p = src + static_cast<size_t>(tok) * pitch + 4u * (lane >> 4u) + kbase;
+    const uint32_t w0 = *reinterpret_cast<const uint32_t*>(p);
+    const uint32_t w1 = *reinterpret_cast<const uint32_t*>(p + 8u);
+    return pack_frag(fp8_x4_to_bf16_exact_u2(w0), fp8_x4_to_bf16_exact_u2(w1));
+}
+
 __device__ __forceinline__ wbf8_t frag_nk(
     const unsigned short* src, uint32_t pitch, uint32_t base, uint32_t kbase, uint32_t lane) {
     const unsigned short* p = src + static_cast<size_t>(base + (lane & 15u)) * pitch
@@ -197,6 +226,13 @@ struct PrefillSharedV0
 };
 
 template <uint32_t kHeadDim, uint32_t kTileRows>
+struct PrefillSharedFp8
+    : PrefillSharedV0<kHeadDim, kTileRows> {
+    float k_scale[kPageTokens];
+    float v_scale[kPageTokens];
+};
+
+template <uint32_t kHeadDim, uint32_t kTileRows>
 struct PrefillSharedKV
     : PrefillSharedBase<kTileRows> {
     unsigned short k_page[kPageTokens][kHeadDim + 8u];
@@ -227,7 +263,9 @@ void attention_paged_prefill_bf16_body(
     const uint8_t* k_host_pool = nullptr,
     const uint8_t* v_host_pool = nullptr,
     uint32_t vram_num_pages = 0u,
-    uint32_t host_num_pages = 0u) {
+    uint32_t host_num_pages = 0u,
+    const float* fp8_k_scale = nullptr,
+    const float* fp8_v_scale = nullptr) {
     constexpr uint32_t kMTiles = kTileRows / 16u;
     constexpr uint32_t kDimSplits = kWaves / kMTiles;
     constexpr uint32_t kDimsPerSplit = kHeadDim / kDimSplits;
@@ -260,7 +298,10 @@ void attention_paged_prefill_bf16_body(
     using PrefillShared = std::conditional_t<
         kMode == 0u,
         PrefillSharedV0<kHeadDim, kTileRows>,
-        PrefillSharedKV<kHeadDim, kTileRows>>;
+        std::conditional_t<
+            kMode == 1u,
+            PrefillSharedFp8<kHeadDim, kTileRows>,
+            PrefillSharedKV<kHeadDim, kTileRows>>>;
     __shared__ PrefillShared s;
 
     if (tid == 0u) {
@@ -385,6 +426,8 @@ void attention_paged_prefill_bf16_body(
             ? (row0_vis - a.sliding_window)
             : 0u;
     const uint32_t page_begin_idx = (kMode == 3u) ? 0u : (min_pos_tile / kPageTokens);
+    const size_t fp8_scale_layer_base =
+        static_cast<size_t>(a.layer) * a.num_pages * kPageTokens * a.kv_heads;
     uint32_t vbuf_toggle = 0u;
 
     for (uint32_t page_index = page_begin_idx; page_index < page_count; ++page_index) {
@@ -407,29 +450,52 @@ void attention_paged_prefill_bf16_body(
             ? static_cast<uint64_t>(page_index) * kPageTokens *
                   a.elems_per_token
             : layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
-        const bf16* k_src = kMode == 2u ? nullptr : k_pool + page_base + head_off;
-        const bf16* v_src = kMode == 2u ? nullptr : v_pool + page_base + head_off;
+        const bf16* k_src = (kMode == 2u || kMode == 1u) ? nullptr : k_pool + page_base + head_off;
+        const bf16* v_src = (kMode == 2u || kMode == 1u) ? nullptr : v_pool + page_base + head_off;
+        const uint8_t* k_fp8_src = (kMode == 1u) ? (k_code_pool + page_base + head_off) : nullptr;
+        const uint8_t* v_fp8_src = (kMode == 1u) ? (v_code_pool + page_base + head_off) : nullptr;
         if constexpr (kMode != 0u) {
             (void)k_src;
             (void)v_src;
         } else {
             (void)k_code_pool; (void)v_code_pool; (void)k_scale_pool; (void)v_scale_pool;
-            (void)blocks_per_head;
+            (void)blocks_per_head; (void)fp8_k_scale; (void)fp8_v_scale;
         }
-        const uint32_t vbuf = (kMode == 0u) ? vbuf_toggle : 0u;
+        const uint32_t vbuf = (kMode == 0u || kMode == 1u) ? vbuf_toggle : 0u;
         vbuf_toggle ^= 1u;
-        auto store_chunk = [&](uint32_t t, uint32_t c) {
-            uint4 kv;
-            uint4 vv;
-            {
-                const size_t off = static_cast<size_t>(t) * a.elems_per_token + c * 8u;
-                vv = *reinterpret_cast<const uint4*>(v_src + off);
-                if constexpr (kMode != 0u)
-                    kv = *reinterpret_cast<const uint4*>(k_src + off);
+        if constexpr (kMode == 1u) {
+            if (tid < kPageTokens) {
+                if (tid < tokens_here) {
+                    const size_t si = fp8_scale_layer_base +
+                        (static_cast<size_t>(page) * kPageTokens + tid) * kv_heads + kv_head;
+                    s.k_scale[tid] = fp8_k_scale[si];
+                    s.v_scale[tid] = fp8_v_scale[si];
+                } else {
+                    s.k_scale[tid] = 0.0f;
+                    s.v_scale[tid] = 0.0f;
+                }
             }
-            if constexpr (kMode != 0u)
-                *reinterpret_cast<uint4*>(&s.k_page[t][c * 8u]) = kv;
-            *reinterpret_cast<uint4*>(&s.v_page[vbuf][t][c * 8u]) = vv;
+        }
+        auto store_chunk = [&](uint32_t t, uint32_t c) {
+            if constexpr (kMode == 1u) {
+                const size_t off = static_cast<size_t>(t) * a.elems_per_token + c * 8u;
+                const uint2 v8 = *reinterpret_cast<const uint2*>(v_fp8_src + off);
+                const uint2 lo = fp8_x4_to_bf16_exact_u2(v8.x);
+                const uint2 hi = fp8_x4_to_bf16_exact_u2(v8.y);
+                *reinterpret_cast<uint4*>(&s.v_page[vbuf][t][c * 8u]) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            } else {
+                uint4 kv;
+                uint4 vv;
+                {
+                    const size_t off = static_cast<size_t>(t) * a.elems_per_token + c * 8u;
+                    vv = *reinterpret_cast<const uint4*>(v_src + off);
+                    if constexpr (kMode != 0u)
+                        kv = *reinterpret_cast<const uint4*>(k_src + off);
+                }
+                if constexpr (kMode != 0u)
+                    *reinterpret_cast<uint4*>(&s.k_page[t][c * 8u]) = kv;
+                *reinterpret_cast<uint4*>(&s.v_page[vbuf][t][c * 8u]) = vv;
+            }
         };
         if constexpr (kMode == 2u) {
             const uint32_t k_slot_bytes = rotg4_k_slot_bytes(rotg4_format, kHeadDim);
@@ -519,7 +585,7 @@ void attention_paged_prefill_bf16_body(
                 if (t < tokens_here) {
                     store_chunk(t, c);
                 } else {
-                    if constexpr (kMode != 0u)
+                    if constexpr (kMode != 0u && kMode != 1u)
                         *reinterpret_cast<uint4*>(&s.k_page[t][c * 8u]) = make_uint4(0u, 0u, 0u, 0u);
                     *reinterpret_cast<uint4*>(&s.v_page[vbuf][t][c * 8u]) = make_uint4(0u, 0u, 0u, 0u);
                 }
@@ -535,6 +601,8 @@ void attention_paged_prefill_bf16_body(
                 wbf8_t fb;
                 if constexpr (kMode == 0u)
                     fb = frag_nk(reinterpret_cast<const unsigned short*>(k_src), a.elems_per_token, 0u, k0, lane);
+                else if constexpr (kMode == 1u)
+                    fb = frag_nk_fp8_to_bf16(k_fp8_src, a.elems_per_token, k0, lane, tokens_here);
                 else
                     fb = frag_nk(&s.k_page[0][0], kPitch, 0u, k0, lane);
                 c = wmma_bf16(q_frag[ks], fb, c);
@@ -573,8 +641,13 @@ void attention_paged_prefill_bf16_body(
                 const bool vb = tok_b < visr && tok_b >= min_pos_r &&
                     paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
                                         a.mask_block_shift, mask_row, tok_b);
-                sa = va ? sa * scale : -FLT_MAX;
-                sb = vb ? sb * scale : -FLT_MAX;
+                if constexpr (kMode == 1u) {
+                    sa = va ? sa * (scale * s.k_scale[ta]) : -FLT_MAX;
+                    sb = vb ? sb * (scale * s.k_scale[tb]) : -FLT_MAX;
+                } else {
+                    sa = va ? sa * scale : -FLT_MAX;
+                    sb = vb ? sb * scale : -FLT_MAX;
+                }
                 const float pmax = group_max8(fmaxf(sa, sb));
                 const float m_old = s.row_max[r];
                 const float m_new = fmaxf(m_old, pmax);
@@ -582,12 +655,18 @@ void attention_paged_prefill_bf16_body(
                 const float pa = va ? __expf(sa - m_new) : 0.0f;
                 const float pb = vb ? __expf(sb - m_new) : 0.0f;
                 const float psum = group_sum8(pa + pb);
-                const unsigned short phi = f2bf(pa);
+                float pva = pa;
+                float pvb = pb;
+                if constexpr (kMode == 1u) {
+                    pva = va ? (pa * s.v_scale[ta]) : 0.0f;
+                    pvb = vb ? (pb * s.v_scale[tb]) : 0.0f;
+                }
+                const unsigned short phi = f2bf(pva);
                 const unsigned short plo =
-                    f2bf(pa - __bfloat162float(__ushort_as_bfloat16(phi)));
-                const unsigned short pphi = f2bf(pb);
+                    f2bf(pva - __bfloat162float(__ushort_as_bfloat16(phi)));
+                const unsigned short pphi = f2bf(pvb);
                 const unsigned short pplo =
-                    f2bf(pb - __bfloat162float(__ushort_as_bfloat16(pphi)));
+                    f2bf(pvb - __bfloat162float(__ushort_as_bfloat16(pphi)));
                 s.p_tile[r][ta] = phi;
                 s.p_tile_lo[r][ta] = plo;
                 s.p_tile[r][tb] = pphi;
@@ -617,7 +696,7 @@ void attention_paged_prefill_bf16_body(
                 oacc[nt] = wmma_bf16(fa_lo, fb, oacc[nt]);
             }
         }
-        if constexpr (kMode != 0u) detail::lds_barrier();
+        if constexpr (kMode != 0u && kMode != 1u) detail::lds_barrier();
     }
 
     if (s.invalid != 0u) return;
@@ -681,12 +760,15 @@ void attention_paged_prefill_bf16_impl(
     const uint8_t* k_host_pool = nullptr,
     const uint8_t* v_host_pool = nullptr,
     uint32_t vram_num_pages = 0u,
-    uint32_t host_num_pages = 0u) {
+    uint32_t host_num_pages = 0u,
+    const float* fp8_k_scale = nullptr,
+    const float* fp8_v_scale = nullptr) {
     attention_paged_prefill_bf16_body<kMode, kHeadDim, kTileRows>(
         a, k_pool, v_pool, k_code_pool, v_code_pool, k_scale_pool, v_scale_pool,
         blocks_per_head, k_sink_pool, v_sink_pool, page_sink_ids, sink_slots,
         sink_slot_tokens, rotg4_format, out_base, kv_block_start, state_max,
-        state_sum, k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
+        state_sum, k_host_pool, v_host_pool, vram_num_pages, host_num_pages,
+        fp8_k_scale, fp8_v_scale);
 }
 
 template <bool kMasked>
@@ -2074,10 +2156,32 @@ hipError_t launch_attention_paged_prefill_fp8_e4m3(
                     a, k_pool, v_pool, k_scale_pool, v_scale_pool, common.output);
         }
     };
-    if (common.head_dim == 128u)
+    if (common.head_dim == 128u) {
+        if ((common.elems_per_page % 8u) == 0u && (common.elems_per_layer % 8u) == 0u &&
+            (common.elems_per_token % 8u) == 0u &&
+            (reinterpret_cast<uintptr_t>(k_pool) & 7u) == 0u &&
+            (reinterpret_cast<uintptr_t>(v_pool) & 7u) == 0u) {
+            const auto launch_d128 = [&]<uint32_t TileRows>() {
+                const uint32_t d128_tiles = (common.rows - 1u) / TileRows + 1u;
+                v_prefill_bf16::attention_paged_prefill_bf16_impl<1u, 128u, TileRows>
+                    <<<dim3(d128_tiles, common.q_heads), v_prefill_bf16::kThreads, 0, stream>>>(
+                        a, nullptr, nullptr,
+                        reinterpret_cast<const uint8_t*>(k_pool),
+                        reinterpret_cast<const uint8_t*>(v_pool),
+                        nullptr, nullptr, 0u, nullptr, nullptr, nullptr, 0u, 0u, {},
+                        common.output, 0u, nullptr, nullptr, nullptr, nullptr, 0u, 0u,
+                        k_scale_pool, v_scale_pool);
+            };
+            if (common.rows <= 128u)
+                launch_d128.operator()<32u>();
+            else
+                launch_d128.operator()<64u>();
+            return hipGetLastError();
+        }
         launch.operator()<128u>();
-    else
+    } else {
         launch.operator()<256u>();
+    }
     return hipGetLastError();
 }
 

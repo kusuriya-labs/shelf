@@ -852,7 +852,9 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
         mode == PagedAttentionResolveMode::StaticPrefill;
     const bool per_row = ctx.num_prefill_requests == 0u && ctx.num_requests > 1u &&
         a.common.head_dim < ::shelf::kernel::kPagedAttentionHeadLimit &&
-        a.common.block_mask == nullptr && a.kv_dtype == ::shelf::kernel::KVCacheDType::BF16;
+        a.common.block_mask == nullptr &&
+        (a.kv_dtype == ::shelf::kernel::KVCacheDType::BF16 ||
+         a.kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3);
     if (!static_plan && (ctx.staged_requests == nullptr || ctx.staged_request_count != ctx.num_requests)) {
         return Status::invalid_state("paged-attention: missing host request descriptors", __FILE__, __LINE__);
     }

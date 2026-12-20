@@ -312,6 +312,8 @@ Result<bool> try_hunyuan_megakernel(
     } else {
         const auto& k = args.kv_fp8;
         if (k.head_dim != 128u || k.kv_heads * 128u != kv || !k.k_pool || !k.v_pool ||
+            (reinterpret_cast<uintptr_t>(k.k_pool) & 3u) != 0u ||
+            (reinterpret_cast<uintptr_t>(k.v_pool) & 3u) != 0u ||
             !k.k_scale_pool || !k.v_scale_pool || !k.page_tokens || !k.num_pages ||
             k.elems_per_token != kv || uint64_t(kv) * k.page_tokens != k.elems_per_page ||
             uint64_t(k.elems_per_page) * k.num_pages != k.elems_per_layer)

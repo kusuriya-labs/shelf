@@ -509,7 +509,8 @@ hipError_t launch_attention_paged_bf16(
     const PagedAttentionCommonArgs a = common;
     if (common.head_dim == 128u && common.q_heads == common.kv_heads * 4u &&
         common.page_tokens == 16u && common.tree_anc_offsets == nullptr &&
-        common.block_mask == nullptr && common.rows >= 4u &&
+        common.block_mask == nullptr && common.sliding_window == 0u &&
+        common.rows >= 4u &&
         // 小バッチでは Q ヘッド単位の並列度を保つ。
         uint64_t(common.rows) * common.kv_heads >= 128u &&
         (common.elems_per_page % 8u) == 0u && (common.elems_per_layer % 8u) == 0u &&
@@ -1282,12 +1283,24 @@ namespace { namespace v_decode_fp8 {
 using bf16 = __hip_bfloat16;
 using fp8 = ::shelf::kernel::fp8e4m3_storage_t;
 using ::shelf::quantization::codec::device::e4m3_decode_f32;
+using float2_t = float __attribute__((ext_vector_type(2)));
 
 constexpr uint32_t kWaves = 8u;
 constexpr uint32_t kThreads = kWaves * 32u;
 constexpr uint32_t kHeadLimit = 256u;
 constexpr uint32_t kElemsPerLane = kHeadLimit / 32u;
 constexpr uint32_t kPageBitmapWords = 1024u;
+constexpr float kLog2E = 1.4426950408889634f;
+
+__device__ __forceinline__ float fp8_fast_exp2(float x) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    float y;
+    asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+    return y;
+#else
+    return exp2f(x);
+#endif
+}
 
 __device__ __forceinline__ float warp_sum_all(float x) {
     x += __shfl_xor(x, 16, 32);
@@ -1307,14 +1320,26 @@ __device__ __forceinline__ float warp_max_all(float x) {
     return x;
 }
 
-__device__ __forceinline__ unsigned short f2bf_p8(float f) {
-    return static_cast<unsigned short>(
-        (__builtin_bit_cast(unsigned, f) + 0x8000u) >> 16u);
+__device__ __forceinline__ float fp8_decode_one(fp8 code) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_cvt_f32_fp8(static_cast<int>(code), 0);
+#else
+    return e4m3_decode_f32(code);
+#endif
 }
 
-__device__ __forceinline__ float fp8_lut_value(
-    const unsigned short* lut, fp8 code) {
-    return __bfloat162float(__ushort_as_bfloat16(lut[code]));
+__device__ __forceinline__ float4 fp8_decode_x4(uint32_t w) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const float2_t lo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), false);
+    const float2_t hi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), true);
+    return make_float4(lo[0], lo[1], hi[0], hi[1]);
+#else
+    return make_float4(
+        e4m3_decode_f32(static_cast<uint8_t>(w & 0xFFu)),
+        e4m3_decode_f32(static_cast<uint8_t>((w >> 8u) & 0xFFu)),
+        e4m3_decode_f32(static_cast<uint8_t>((w >> 16u) & 0xFFu)),
+        e4m3_decode_f32(static_cast<uint8_t>(w >> 24u)));
+#endif
 }
 
 template <bool kFullHead>
@@ -1351,13 +1376,9 @@ void attention_paged_fp8_impl(
     __shared__ uint32_t visible_shared;
     __shared__ uint32_t invalid_shared;
     __shared__ const uint32_t* block_table_shared;
-    __shared__ unsigned short decode_lut[256];
     __shared__ uint32_t anc_base_shared;
     __shared__ uint32_t anc_count_shared;
     __shared__ uint32_t page_bits[1024];
-
-    for (uint32_t i = tid; i < 256u; i += kThreads)
-        decode_lut[i] = f2bf_p8(e4m3_decode_f32(static_cast<uint8_t>(i)));
 
     if (tid == 0u) {
         const uint32_t slot = a.row_sequence_slots[row];
@@ -1523,7 +1544,7 @@ void attention_paged_fp8_impl(
             float partial = 0.0f;
             #pragma unroll
             for (uint32_t j = 0u; j < kElemsPerLane; ++j)
-                partial += q_reg[j] * fp8_lut_value(decode_lut, k_reg[j]);
+                partial += q_reg[j] * fp8_decode_one(k_reg[j]);
             const float score = warp_sum_all(partial) * k_scale * scale;
             const float next_max = fmaxf(run_max, score);
             const float alpha = __expf(run_max - next_max);
@@ -1533,7 +1554,7 @@ void attention_paged_fp8_impl(
             run_max = next_max;
             #pragma unroll
             for (uint32_t j = 0u; j < kElemsPerLane; ++j)
-                acc[j] = acc[j] * alpha + v_weight * fp8_lut_value(decode_lut, v_reg[j]);
+                acc[j] = acc[j] * alpha + v_weight * fp8_decode_one(v_reg[j]);
         }
     }
 
@@ -1577,7 +1598,7 @@ void attention_paged_fp8_impl(
             float partial = 0.0f;
             #pragma unroll
             for (uint32_t j = 0u; j < kElemsPerLane; ++j)
-                partial += q_reg[j] * fp8_lut_value(decode_lut, k_reg[j]);
+                partial += q_reg[j] * fp8_decode_one(k_reg[j]);
             const float score = warp_sum_all(partial) * k_scale * scale;
             const float next_max = fmaxf(run_max, score);
             const float alpha = __expf(run_max - next_max);
@@ -1587,7 +1608,7 @@ void attention_paged_fp8_impl(
             run_max = next_max;
             #pragma unroll
             for (uint32_t j = 0u; j < kElemsPerLane; ++j)
-                acc[j] = acc[j] * alpha + v_weight * fp8_lut_value(decode_lut, v_reg[j]);
+                acc[j] = acc[j] * alpha + v_weight * fp8_decode_one(v_reg[j]);
         }
     }
 
@@ -1631,6 +1652,186 @@ void attention_paged_fp8_impl(
     }
 }
 
+__global__ __launch_bounds__(256) void attention_paged_fp8_d128_kernel(
+    PagedAttentionCommonArgs a,
+    const fp8* __restrict__ k_pool,
+    const fp8* __restrict__ v_pool,
+    const float* __restrict__ k_scale_pool,
+    const float* __restrict__ v_scale_pool,
+    void* __restrict__ out_base) {
+    const uint32_t q_heads = a.q_heads;
+    const uint32_t kv_heads = a.kv_heads;
+    const uint32_t page_tokens = a.page_tokens;
+    const uint32_t q_per_kv = q_heads / kv_heads;
+    const uint32_t task = blockIdx.x;
+    const uint32_t row = task / q_heads;
+    const uint32_t q_head = task % q_heads;
+    const uint32_t kv_head = q_head / q_per_kv;
+    if (row >= a.rows) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+
+    __shared__ float merge_max_shared[kWaves];
+    __shared__ float merge_sum_shared[kWaves];
+    __shared__ alignas(16) float acc_shared[kWaves][128];
+    __shared__ uint32_t row_valid_shared;
+    __shared__ uint32_t visible_shared;
+    __shared__ uint32_t invalid_shared;
+    __shared__ const uint32_t* block_table_shared;
+
+    if (tid == 0u) {
+        const uint32_t slot = a.row_sequence_slots[row];
+        uint32_t valid = 1u;
+        uint32_t visible = 0u;
+        if (slot >= a.max_sequences) {
+            valid = 0u;
+        } else {
+            const uint64_t v64 = static_cast<uint64_t>(a.row_positions[row]) + 1u;
+            const uint64_t cap = static_cast<uint64_t>(a.block_table_stride) * page_tokens;
+            if (v64 > cap) valid = 0u;
+            else visible = static_cast<uint32_t>(v64);
+        }
+        row_valid_shared = valid;
+        visible_shared = visible;
+        invalid_shared = 0u;
+        block_table_shared = a.block_tables
+            + static_cast<size_t>(valid != 0u ? slot : 0u) * a.block_table_stride;
+    }
+    detail::lds_barrier();
+    if (row_valid_shared == 0u) return;
+
+    const uint32_t visible = visible_shared;
+    const uint32_t* block_table = block_table_shared;
+    const bf16* q_ptr = reinterpret_cast<const bf16*>(a.q)
+        + static_cast<size_t>(row) * a.q_row_stride
+        + static_cast<size_t>(q_head) * 128u + lane * 4u;
+    float q0, q1, q2, q3;
+    if ((reinterpret_cast<uintptr_t>(q_ptr) & 7u) == 0u) {
+        const uint2 qr = *reinterpret_cast<const uint2*>(q_ptr);
+        q0 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(qr.x & 0xFFFFu)));
+        q1 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(qr.x >> 16u)));
+        q2 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(qr.y & 0xFFFFu)));
+        q3 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(qr.y >> 16u)));
+    } else {
+        q0 = __bfloat162float(q_ptr[0]);
+        q1 = __bfloat162float(q_ptr[1]);
+        q2 = __bfloat162float(q_ptr[2]);
+        q3 = __bfloat162float(q_ptr[3]);
+    }
+
+    const uint64_t head_off = static_cast<uint64_t>(kv_head) * 128u + lane * 4u;
+    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer + head_off;
+    const size_t scale_layer_base =
+        static_cast<size_t>(a.layer) * a.num_pages * page_tokens * kv_heads;
+    const uint32_t page_count = (visible + page_tokens - 1u) / page_tokens;
+    const float scale_log2e = a.scale * kLog2E;
+    q0 *= scale_log2e;
+    q1 *= scale_log2e;
+    q2 *= scale_log2e;
+    q3 *= scale_log2e;
+
+    float run_max = -FLT_MAX;
+    float run_sum = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    uint32_t bad = 0u;
+
+    for (uint32_t page_index = 0u; page_index < page_count; ++page_index) {
+        const uint32_t page = block_table[page_index];
+        if (page >= a.num_pages) {
+            bad = 1u;
+            break;
+        }
+        const uint64_t page_base =
+            layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
+        const size_t page_scale_base =
+            scale_layer_base + static_cast<size_t>(page) * page_tokens * kv_heads;
+        const uint32_t page_start = page_index * page_tokens;
+        const uint32_t tokens_here =
+            (visible - page_start < page_tokens) ? (visible - page_start) : page_tokens;
+        for (uint32_t off = wave; off < tokens_here; off += kWaves) {
+            const uint64_t elem = page_base + static_cast<uint64_t>(off) * a.elems_per_token;
+            const size_t si = page_scale_base + static_cast<size_t>(off) * kv_heads + kv_head;
+            const uint32_t k4 = *reinterpret_cast<const uint32_t*>(k_pool + elem);
+            const uint32_t v4 = *reinterpret_cast<const uint32_t*>(v_pool + elem);
+            const float k_scale = k_scale_pool[si];
+            const float v_scale = v_scale_pool[si];
+            const float4 kv = fp8_decode_x4(k4);
+            const float4 vv = fp8_decode_x4(v4);
+            const float dot = q0 * kv.x + q1 * kv.y + q2 * kv.z + q3 * kv.w;
+            const float score = warp_sum_all(dot) * k_scale;
+            const float next_max = fmaxf(run_max, score);
+            const float alpha = fp8_fast_exp2(run_max - next_max);
+            const float weight = fp8_fast_exp2(score - next_max);
+            const float vw = weight * v_scale;
+            run_sum = fmaf(run_sum, alpha, weight);
+            run_max = next_max;
+            acc0 = fmaf(vw, vv.x, acc0 * alpha);
+            acc1 = fmaf(vw, vv.y, acc1 * alpha);
+            acc2 = fmaf(vw, vv.z, acc2 * alpha);
+            acc3 = fmaf(vw, vv.w, acc3 * alpha);
+        }
+    }
+
+    if (lane == 0u) {
+        merge_max_shared[wave] = run_max;
+        merge_sum_shared[wave] = run_sum;
+        if (bad != 0u) invalid_shared = 1u;
+    }
+    *reinterpret_cast<float4*>(&acc_shared[wave][lane * 4u]) = make_float4(acc0, acc1, acc2, acc3);
+    detail::lds_barrier();
+    if (invalid_shared != 0u) return;
+
+    if (wave == 0u) {
+        const float global_max =
+            warp_max_all((lane < kWaves) ? merge_max_shared[lane] : -FLT_MAX);
+        float sum_total = 0.0f;
+        float4 total = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (uint32_t w = 0u; w < kWaves; ++w) {
+            const float wt = fp8_fast_exp2(merge_max_shared[w] - global_max);
+            sum_total += merge_sum_shared[w] * wt;
+            const float4 aw = *reinterpret_cast<const float4*>(&acc_shared[w][lane * 4u]);
+            total.x = fmaf(aw.x, wt, total.x);
+            total.y = fmaf(aw.y, wt, total.y);
+            total.z = fmaf(aw.z, wt, total.z);
+            total.w = fmaf(aw.w, wt, total.w);
+        }
+        if (sum_total > 0.0f) {
+            const float inv = 1.0f / sum_total;
+            const float r0 = total.x * inv, r1 = total.y * inv;
+            const float r2 = total.z * inv, r3 = total.w * inv;
+            const size_t out_off = static_cast<size_t>(row) * a.output_row_stride
+                                 + static_cast<size_t>(q_head) * 128u + lane * 4u;
+            if (a.output_dtype == PagedAttentionOutputDType::F32) {
+                float* dst = reinterpret_cast<float*>(out_base) + out_off;
+                if ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+                    *reinterpret_cast<float4*>(dst) = make_float4(r0, r1, r2, r3);
+                } else {
+                    dst[0] = r0; dst[1] = r1; dst[2] = r2; dst[3] = r3;
+                }
+            } else {
+                bf16* dst = reinterpret_cast<bf16*>(out_base) + out_off;
+                const uint16_t b0 = __bfloat16_as_ushort(__float2bfloat16(r0));
+                const uint16_t b1 = __bfloat16_as_ushort(__float2bfloat16(r1));
+                const uint16_t b2 = __bfloat16_as_ushort(__float2bfloat16(r2));
+                const uint16_t b3 = __bfloat16_as_ushort(__float2bfloat16(r3));
+                if ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u) {
+                    *reinterpret_cast<uint2*>(dst) = make_uint2(
+                        static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16u),
+                        static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16u));
+                } else {
+                    dst[0] = __ushort_as_bfloat16(b0);
+                    dst[1] = __ushort_as_bfloat16(b1);
+                    dst[2] = __ushort_as_bfloat16(b2);
+                    dst[3] = __ushort_as_bfloat16(b3);
+                }
+            }
+        }
+    }
+}
+
 __global__ __launch_bounds__(128) void attention_paged_fp8_gqa4_d128_kernel(
     PagedAttentionCommonArgs a,
     const fp8* __restrict__ k_pool,
@@ -1651,14 +1852,11 @@ __global__ __launch_bounds__(128) void attention_paged_fp8_gqa4_d128_kernel(
     __shared__ uint32_t row_valid_shared;
     __shared__ uint32_t visible_shared;
     __shared__ const uint32_t* block_table_shared;
-    __shared__ float decode_lut[256];
-    __shared__ __align__(16) uint8_t s_k[16][128];
-    __shared__ __align__(16) uint8_t s_v[16][128];
-    __shared__ float s_ks[16];
-    __shared__ float s_vs[16];
+    __shared__ __align__(16) uint8_t s_k[2][16][128];
+    __shared__ __align__(16) uint8_t s_v[2][16][128];
+    __shared__ float s_ks[2][16];
+    __shared__ float s_vs[2][16];
 
-    decode_lut[tid] = e4m3_decode_f32(static_cast<uint8_t>(tid));
-    decode_lut[tid + 128u] = e4m3_decode_f32(static_cast<uint8_t>(tid + 128u));
     if (tid == 0u) {
         const uint32_t slot = a.row_sequence_slots[row];
         uint32_t valid = 1u;
@@ -1704,56 +1902,129 @@ __global__ __launch_bounds__(128) void attention_paged_fp8_gqa4_d128_kernel(
     const uint32_t page_count = (visible + 15u) >> 4u;
     const uint32_t tok_ld = tid >> 3u;
     const uint32_t vec_d = (tid & 7u) * 16u;
-    const float scale = a.scale;
+    const float scale_log2e = a.scale * kLog2E;
 
     float run_max = -FLT_MAX;
     float run_sum = 0.0f;
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     bool bad = false;
 
-    for (uint32_t page_index = 0u; page_index < page_count; ++page_index) {
-        const uint32_t page = block_table[page_index];
-        if (page >= a.num_pages) {
+    if (page_count > 0u) {
+        const uint32_t page0 = block_table[0];
+        if (page0 >= a.num_pages) {
             bad = true;
-            break;
-        }
-        const uint64_t page_base = layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
-        const uint32_t page_start = page_index * 16u;
-        const uint32_t tokens_here = (visible - page_start < 16u) ? (visible - page_start) : 16u;
+        } else {
+            const uint32_t tokens0 = (visible < 16u) ? visible : 16u;
+            const uint64_t page_base0 = layer_base + static_cast<uint64_t>(page0) * a.elems_per_page;
+            if (tok_ld < tokens0) {
+                const uint64_t elem = page_base0 + static_cast<uint64_t>(tok_ld) * a.elems_per_token + vec_d;
+                *reinterpret_cast<uint4*>(&s_k[0][tok_ld][vec_d]) = *reinterpret_cast<const uint4*>(k_pool + elem);
+                *reinterpret_cast<uint4*>(&s_v[0][tok_ld][vec_d]) = *reinterpret_cast<const uint4*>(v_pool + elem);
+            }
+            if (tid < tokens0) {
+                const size_t si = scale_layer_base + (static_cast<size_t>(page0) * 16u + tid) * kv_heads + kv_head;
+                s_ks[0][tid] = k_scale_pool[si] * scale_log2e;
+                s_vs[0][tid] = v_scale_pool[si];
+            }
+            detail::lds_barrier();
 
-        if (tok_ld < tokens_here) {
-            const uint64_t elem = page_base + static_cast<uint64_t>(tok_ld) * a.elems_per_token + vec_d;
-            *reinterpret_cast<uint4*>(&s_k[tok_ld][vec_d]) = *reinterpret_cast<const uint4*>(k_pool + elem);
-            *reinterpret_cast<uint4*>(&s_v[tok_ld][vec_d]) = *reinterpret_cast<const uint4*>(v_pool + elem);
-        }
-        if (tid < tokens_here) {
-            const size_t si = scale_layer_base + (static_cast<size_t>(page) * 16u + tid) * kv_heads + kv_head;
-            s_ks[tid] = k_scale_pool[si];
-            s_vs[tid] = v_scale_pool[si];
-        }
-        detail::lds_barrier();
+            for (uint32_t page_index = 0u; page_index < page_count; ++page_index) {
+                const uint32_t cur = page_index & 1u;
+                const uint32_t nxt = cur ^ 1u;
+                const uint32_t page_start = page_index * 16u;
+                const uint32_t tokens_here = (visible - page_start < 16u) ? (visible - page_start) : 16u;
 
-        for (uint32_t tok = 0u; tok < tokens_here; ++tok) {
-            const uint32_t k4 = *reinterpret_cast<const uint32_t*>(&s_k[tok][lane * 4u]);
-            const float k0 = decode_lut[k4 & 0xFFu];
-            const float k1 = decode_lut[(k4 >> 8u) & 0xFFu];
-            const float k2 = decode_lut[(k4 >> 16u) & 0xFFu];
-            const float k3 = decode_lut[k4 >> 24u];
-            const float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
-            const float score = warp_sum_all(dot) * s_ks[tok] * scale;
-            const float next_max = fmaxf(run_max, score);
-            const float alpha = __expf(run_max - next_max);
-            const float weight = __expf(score - next_max);
-            const float vw = weight * s_vs[tok];
-            run_sum = run_sum * alpha + weight;
-            run_max = next_max;
-            const uint32_t v4 = *reinterpret_cast<const uint32_t*>(&s_v[tok][lane * 4u]);
-            acc0 = acc0 * alpha + vw * decode_lut[v4 & 0xFFu];
-            acc1 = acc1 * alpha + vw * decode_lut[(v4 >> 8u) & 0xFFu];
-            acc2 = acc2 * alpha + vw * decode_lut[(v4 >> 16u) & 0xFFu];
-            acc3 = acc3 * alpha + vw * decode_lut[v4 >> 24u];
+                const bool has_next = (page_index + 1u) < page_count;
+                bool next_bad = false;
+                uint4 next_k = make_uint4(0u, 0u, 0u, 0u);
+                uint4 next_v = make_uint4(0u, 0u, 0u, 0u);
+                float next_ks = 0.0f;
+                float next_vs = 0.0f;
+                uint32_t next_tokens = 0u;
+                if (has_next) {
+                    const uint32_t next_page = block_table[page_index + 1u];
+                    if (next_page >= a.num_pages) {
+                        next_bad = true;
+                    } else {
+                        const uint32_t next_start = (page_index + 1u) * 16u;
+                        next_tokens = (visible - next_start < 16u) ? (visible - next_start) : 16u;
+                        const uint64_t next_base = layer_base + static_cast<uint64_t>(next_page) * a.elems_per_page;
+                        if (tok_ld < next_tokens) {
+                            const uint64_t elem = next_base + static_cast<uint64_t>(tok_ld) * a.elems_per_token + vec_d;
+                            next_k = *reinterpret_cast<const uint4*>(k_pool + elem);
+                            next_v = *reinterpret_cast<const uint4*>(v_pool + elem);
+                        }
+                        if (tid < next_tokens) {
+                            const size_t si = scale_layer_base + (static_cast<size_t>(next_page) * 16u + tid) * kv_heads + kv_head;
+                            next_ks = k_scale_pool[si] * scale_log2e;
+                            next_vs = v_scale_pool[si];
+                        }
+                    }
+                }
+
+                uint32_t tok = 0u;
+                for (; tok + 1u < tokens_here; tok += 2u) {
+                    const uint32_t k4a = *reinterpret_cast<const uint32_t*>(&s_k[cur][tok][lane * 4u]);
+                    const uint32_t k4b = *reinterpret_cast<const uint32_t*>(&s_k[cur][tok + 1u][lane * 4u]);
+                    const uint32_t v4a = *reinterpret_cast<const uint32_t*>(&s_v[cur][tok][lane * 4u]);
+                    const uint32_t v4b = *reinterpret_cast<const uint32_t*>(&s_v[cur][tok + 1u][lane * 4u]);
+                    const float4 ka = fp8_decode_x4(k4a);
+                    const float4 kb = fp8_decode_x4(k4b);
+                    const float dota = q0 * ka.x + q1 * ka.y + q2 * ka.z + q3 * ka.w;
+                    const float dotb = q0 * kb.x + q1 * kb.y + q2 * kb.z + q3 * kb.w;
+                    const float scorea = warp_sum_all(dota) * s_ks[cur][tok];
+                    const float scoreb = warp_sum_all(dotb) * s_ks[cur][tok + 1u];
+                    const float next_max = fmaxf(run_max, fmaxf(scorea, scoreb));
+                    const float alpha = fp8_fast_exp2(run_max - next_max);
+                    const float wa = fp8_fast_exp2(scorea - next_max);
+                    const float wb = fp8_fast_exp2(scoreb - next_max);
+                    const float vwa = wa * s_vs[cur][tok];
+                    const float vwb = wb * s_vs[cur][tok + 1u];
+                    run_sum = fmaf(run_sum, alpha, wa + wb);
+                    run_max = next_max;
+                    const float4 va = fp8_decode_x4(v4a);
+                    const float4 vb = fp8_decode_x4(v4b);
+                    acc0 = fmaf(vwb, vb.x, fmaf(vwa, va.x, acc0 * alpha));
+                    acc1 = fmaf(vwb, vb.y, fmaf(vwa, va.y, acc1 * alpha));
+                    acc2 = fmaf(vwb, vb.z, fmaf(vwa, va.z, acc2 * alpha));
+                    acc3 = fmaf(vwb, vb.w, fmaf(vwa, va.w, acc3 * alpha));
+                }
+                if (tok < tokens_here) {
+                    const uint32_t k4 = *reinterpret_cast<const uint32_t*>(&s_k[cur][tok][lane * 4u]);
+                    const uint32_t v4 = *reinterpret_cast<const uint32_t*>(&s_v[cur][tok][lane * 4u]);
+                    const float4 kv = fp8_decode_x4(k4);
+                    const float dot = q0 * kv.x + q1 * kv.y + q2 * kv.z + q3 * kv.w;
+                    const float score = warp_sum_all(dot) * s_ks[cur][tok];
+                    const float next_max = fmaxf(run_max, score);
+                    const float alpha = fp8_fast_exp2(run_max - next_max);
+                    const float weight = fp8_fast_exp2(score - next_max);
+                    const float vw = weight * s_vs[cur][tok];
+                    run_sum = fmaf(run_sum, alpha, weight);
+                    run_max = next_max;
+                    const float4 vv = fp8_decode_x4(v4);
+                    acc0 = fmaf(vw, vv.x, acc0 * alpha);
+                    acc1 = fmaf(vw, vv.y, acc1 * alpha);
+                    acc2 = fmaf(vw, vv.z, acc2 * alpha);
+                    acc3 = fmaf(vw, vv.w, acc3 * alpha);
+                }
+
+                if (has_next) {
+                    if (next_bad) {
+                        bad = true;
+                        break;
+                    }
+                    if (tok_ld < next_tokens) {
+                        *reinterpret_cast<uint4*>(&s_k[nxt][tok_ld][vec_d]) = next_k;
+                        *reinterpret_cast<uint4*>(&s_v[nxt][tok_ld][vec_d]) = next_v;
+                    }
+                    if (tid < next_tokens) {
+                        s_ks[nxt][tid] = next_ks;
+                        s_vs[nxt][tid] = next_vs;
+                    }
+                    detail::lds_barrier();
+                }
+            }
         }
-        detail::lds_barrier();
     }
 
     if (!bad && run_sum > 0.0f) {
@@ -1814,7 +2085,9 @@ hipError_t launch_attention_paged_fp8_e4m3(
     const PagedAttentionCommonArgs a = common;
     if (common.head_dim == 128u && common.q_heads == common.kv_heads * 4u &&
         common.page_tokens == 16u && common.tree_anc_offsets == nullptr &&
-        common.block_mask == nullptr && common.rows >= 4u &&
+        common.block_mask == nullptr && common.sliding_window == 0u &&
+        common.rows >= 4u &&
+        uint64_t(common.rows) * common.kv_heads >= 128u &&
         (common.elems_per_page % 16u) == 0u && (common.elems_per_layer % 16u) == 0u &&
         (common.elems_per_token % 16u) == 0u &&
         (reinterpret_cast<uintptr_t>(k_pool) & 15u) == 0u &&
@@ -1826,6 +2099,17 @@ hipError_t launch_attention_paged_fp8_e4m3(
         return hipGetLastError();
     }
     const dim3 grid(static_cast<uint32_t>(grid_x));
+    if (common.head_dim == 128u && common.tree_anc_offsets == nullptr &&
+        common.block_mask == nullptr && common.sliding_window == 0u &&
+        (common.elems_per_page % 4u) == 0u && (common.elems_per_layer % 4u) == 0u &&
+        (common.elems_per_token % 4u) == 0u &&
+        (reinterpret_cast<uintptr_t>(k_pool) & 3u) == 0u &&
+        (reinterpret_cast<uintptr_t>(v_pool) & 3u) == 0u) {
+        attention_paged_fp8_d128_kernel<<<grid, kThreads, 0, stream>>>(
+            a, reinterpret_cast<const fp8*>(k_pool), reinterpret_cast<const fp8*>(v_pool),
+            k_scale_pool, v_scale_pool, common.output);
+        return hipGetLastError();
+    }
     if (common.head_dim == kHeadLimit) {
         attention_paged_fp8_impl<true><<<grid, kThreads, 0, stream>>>(
             a, reinterpret_cast<const fp8*>(k_pool), reinterpret_cast<const fp8*>(v_pool),
@@ -1882,10 +2166,6 @@ __device__ __forceinline__ void attention_paged_split_fp8_body(
     __shared__ uint32_t page_begin_shared;
     __shared__ uint32_t page_end_shared;
     __shared__ const uint32_t* block_table_shared;
-    __shared__ unsigned short decode_lut[256];
-
-    for (uint32_t i = tid; i < 256u; i += kSplitThreads)
-        decode_lut[i] = f2bf_p8(e4m3_decode_f32(static_cast<uint8_t>(i)));
 
     if (tid == 0u) {
         const uint32_t slot = a.row_sequence_slots[row];
@@ -1994,8 +2274,8 @@ __device__ __forceinline__ void attention_paged_split_fp8_body(
             for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
                 const uint32_t d = lane + 32u * j;
                 if (kFullHead || d < head_dim) {
-                    kf[j] = fp8_lut_value(decode_lut, k_head[d]);
-                    vf[j] = fp8_lut_value(decode_lut, v_head[d]);
+                    kf[j] = fp8_decode_one(k_head[d]);
+                    vf[j] = fp8_decode_one(v_head[d]);
                 } else {
                     kf[j] = 0.0f;
                     vf[j] = 0.0f;

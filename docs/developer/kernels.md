@@ -281,14 +281,14 @@ gfx1201 では両側に `global_inv scope:SCOPE_SE` が emit される。これ�
 
 ## paged attention の不変条件
 
-Hy-MT3 と PLaMo 3 の 128 次元 head では、BF16 KV・BF16 出力・16 token/page の
+Hy-MT3 と PLaMo 3 の 128 次元 head では、BF16 / FP8 KV・BF16 出力・16 token/page の
 登録済み形状に対して WMMA prefill を選択する。単一要求と mixed batch 内の
 各 prefill 領域で、マスクなしは 128 行、block mask ありは 256 行を下限とする。
-tree の祖先情報が付いた領域は専用の可視性判定を使う。BF16 タイルは 128 行以下で
-32 行、それを超えると 64 行を処理する。端数タイルの Q 読み出しは同じ領域内に収め、
-マスクでページを飛ばした場合も処理したページごとに V の LDS バッファを交互に使う。
-FP8 KV の 128 次元タイルは低レベルの kernel 試験と `shelf-bench paged-attention`
-から呼び出せる。モデルの実行時に登録されている 128 次元の形状は BF16 KV に限られる。
+tree の祖先情報が付いた領域は専用の可視性判定を使う。128 次元タイルは BF16 / FP8 とも
+128 行以下で 32 行、それを超えると 64 行を処理する（FP8 の 8 バイト整列入力では
+`cvt_pk_f32_fp8` で K/V を BF16 へ厳密展開して BF16 WMMA + 分割 P タイルで計算する）。
+端数タイルの Q 読み出しは同じ領域内に収め、マスクでページを飛ばした場合も処理した
+ページごとに V の LDS バッファを交互に使う。
 
 単一要求の直列 verify で、2〜16 行が同じページ表を共有し、可視位置が行順に増える場合、
 24 query head・4 KV head・head dimension 256・16 token/page・F32 出力の長文経路は

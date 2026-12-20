@@ -139,8 +139,131 @@ __device__ __forceinline__ float wave_reduce_max(float x) {
     return x;
 }
 
+__device__ __forceinline__ float wave_reduce_max_xor(float x) {
+    x = fmaxf(x, __shfl_xor(x, 16, 32));
+    x = fmaxf(x, __shfl_xor(x, 8, 32));
+    x = fmaxf(x, __shfl_xor(x, 4, 32));
+    x = fmaxf(x, __shfl_xor(x, 2, 32));
+    x = fmaxf(x, __shfl_xor(x, 1, 32));
+    return x;
+}
+
 __device__ __forceinline__ fp8 cvt_fp8(float v) {
     return __hip_cvt_float_to_fp8(v, __HIP_SATFINITE, __HIP_E4M3);
+}
+
+__device__ __forceinline__ uint32_t cvt_fp8x4_packed(float x0, float x1, float x2, float x3) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    auto sat = [](float x) -> float {
+        const uint32_t bits = __float_as_uint(x);
+        const bool is_nan = (bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u;
+        return is_nan ? x : __builtin_amdgcn_fmed3f(x, kFp8E4M3Max, -kFp8E4M3Max);
+    };
+    uint32_t packed = __builtin_amdgcn_cvt_pk_fp8_f32(sat(x0), sat(x1), 0u, false);
+    packed = __builtin_amdgcn_cvt_pk_fp8_f32(sat(x2), sat(x3), packed, true);
+    return packed;
+#else
+    return static_cast<uint32_t>(cvt_fp8(x0)) |
+           (static_cast<uint32_t>(cvt_fp8(x1)) << 8u) |
+           (static_cast<uint32_t>(cvt_fp8(x2)) << 16u) |
+           (static_cast<uint32_t>(cvt_fp8(x3)) << 24u);
+#endif
+}
+
+__global__ __launch_bounds__(32)
+void impl_d128(const KvAppendCommonArgs a, fp8* __restrict__ k_pool, fp8* __restrict__ v_pool,
+               float* __restrict__ k_scale_pool, float* __restrict__ v_scale_pool) {
+    const uint32_t row = blockIdx.x / a.kv_heads;
+    const uint32_t head = blockIdx.x % a.kv_heads;
+    const uint32_t lane = threadIdx.x;
+
+    uint32_t valid = 0u;
+    uint32_t base_lo = 0u, base_hi = 0u;
+    uint32_t si_lo = 0u, si_hi = 0u;
+    if (lane == 0u) {
+        const uint32_t slot = a.row_sequence_slots[row];
+        if (slot < a.max_sequences) {
+            const uint32_t pos = a.row_positions[row];
+            const uint32_t logical_block = pos / a.page_tokens;
+            const uint32_t off = pos % a.page_tokens;
+            if (logical_block < a.block_table_stride) {
+                const uint32_t pg = a.block_tables[static_cast<size_t>(slot) * a.block_table_stride + logical_block];
+                if (pg < a.num_pages) {
+                    valid = 1u;
+                    const uint64_t dst_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer
+                                            + static_cast<uint64_t>(pg) * a.elems_per_page
+                                            + static_cast<uint64_t>(off) * a.elems_per_token
+                                            + static_cast<uint64_t>(head) * 128u;
+                    const uint64_t si = ((static_cast<uint64_t>(a.layer) * a.num_pages + pg) * a.page_tokens + off) * a.kv_heads + head;
+                    base_lo = static_cast<uint32_t>(dst_base);
+                    base_hi = static_cast<uint32_t>(dst_base >> 32u);
+                    si_lo = static_cast<uint32_t>(si);
+                    si_hi = static_cast<uint32_t>(si >> 32u);
+                }
+            }
+        }
+    }
+    valid = __shfl(valid, 0, 32);
+    if (valid == 0u) return;
+    const uint64_t dst_base = static_cast<uint64_t>(__shfl(base_lo, 0, 32)) |
+                              (static_cast<uint64_t>(__shfl(base_hi, 0, 32)) << 32u);
+    const uint64_t si = static_cast<uint64_t>(__shfl(si_lo, 0, 32)) |
+                        (static_cast<uint64_t>(__shfl(si_hi, 0, 32)) << 32u);
+
+    const uint32_t col = lane << 2u;
+    const bf16* k_src = reinterpret_cast<const bf16*>(a.k_input) + static_cast<size_t>(row) * a.k_row_stride + static_cast<size_t>(head) * 128u + col;
+    const bf16* v_src = reinterpret_cast<const bf16*>(a.v_input) + static_cast<size_t>(row) * a.v_row_stride + static_cast<size_t>(head) * 128u + col;
+    float kf0, kf1, kf2, kf3;
+    float vf0, vf1, vf2, vf3;
+    if ((reinterpret_cast<uintptr_t>(k_src) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(v_src) & 7u) == 0u) {
+        const uint2 kr = *reinterpret_cast<const uint2*>(k_src);
+        const uint2 vr = *reinterpret_cast<const uint2*>(v_src);
+        kf0 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(kr.x & 0xFFFFu)));
+        kf1 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(kr.x >> 16u)));
+        kf2 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(kr.y & 0xFFFFu)));
+        kf3 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(kr.y >> 16u)));
+        vf0 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(vr.x & 0xFFFFu)));
+        vf1 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(vr.x >> 16u)));
+        vf2 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(vr.y & 0xFFFFu)));
+        vf3 = __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(vr.y >> 16u)));
+    } else {
+        kf0 = __bfloat162float(k_src[0]); kf1 = __bfloat162float(k_src[1]);
+        kf2 = __bfloat162float(k_src[2]); kf3 = __bfloat162float(k_src[3]);
+        vf0 = __bfloat162float(v_src[0]); vf1 = __bfloat162float(v_src[1]);
+        vf2 = __bfloat162float(v_src[2]); vf3 = __bfloat162float(v_src[3]);
+    }
+
+    const float kpeak = wave_reduce_max_xor(fmaxf(fmaxf(fabsf(kf0), fabsf(kf1)), fmaxf(fabsf(kf2), fabsf(kf3))));
+    const float vpeak = wave_reduce_max_xor(fmaxf(fmaxf(fabsf(vf0), fabsf(vf1)), fmaxf(fabsf(vf2), fabsf(vf3))));
+    float k_scale = kpeak / kFp8E4M3Max;
+    float v_scale = vpeak / kFp8E4M3Max;
+    if (k_scale == 0.0f) k_scale = 1.0f;
+    if (v_scale == 0.0f) v_scale = 1.0f;
+
+    if (lane == 0u) {
+        k_scale_pool[si] = k_scale;
+        v_scale_pool[si] = v_scale;
+    }
+
+    const uint32_t kp = cvt_fp8x4_packed(kf0 / k_scale, kf1 / k_scale, kf2 / k_scale, kf3 / k_scale);
+    const uint32_t vp = cvt_fp8x4_packed(vf0 / v_scale, vf1 / v_scale, vf2 / v_scale, vf3 / v_scale);
+    fp8* k_dst = k_pool + dst_base + col;
+    fp8* v_dst = v_pool + dst_base + col;
+    if ((reinterpret_cast<uintptr_t>(k_dst) & 3u) == 0u &&
+        (reinterpret_cast<uintptr_t>(v_dst) & 3u) == 0u) {
+        *reinterpret_cast<uint32_t*>(k_dst) = kp;
+        *reinterpret_cast<uint32_t*>(v_dst) = vp;
+    } else {
+        k_dst[0] = static_cast<fp8>(kp & 0xFFu);
+        k_dst[1] = static_cast<fp8>((kp >> 8u) & 0xFFu);
+        k_dst[2] = static_cast<fp8>((kp >> 16u) & 0xFFu);
+        k_dst[3] = static_cast<fp8>(kp >> 24u);
+        v_dst[0] = static_cast<fp8>(vp & 0xFFu);
+        v_dst[1] = static_cast<fp8>((vp >> 8u) & 0xFFu);
+        v_dst[2] = static_cast<fp8>((vp >> 16u) & 0xFFu);
+        v_dst[3] = static_cast<fp8>(vp >> 24u);
+    }
 }
 
 __global__ __launch_bounds__(256)
@@ -288,11 +411,17 @@ hipError_t launch_kv_append_fp8_e4m3(const KvAppendCommonArgs& common,
         return hipErrorInvalidValue;
     const uint64_t grid_x = static_cast<uint64_t>(common.rows) * common.kv_heads;
     if (grid_x == 0u) return hipErrorInvalidValue;
+    const KvAppendCommonArgs a = common;
+    if (common.head_dim == 128u) {
+        op_kv_append_fp8::impl_d128<<<dim3(static_cast<uint32_t>(grid_x)), 32u, 0, stream>>>(
+            a, reinterpret_cast<op_kv_append_fp8::fp8*>(k_pool),
+            reinterpret_cast<op_kv_append_fp8::fp8*>(v_pool), k_scale_pool, v_scale_pool);
+        return hipGetLastError();
+    }
     const uint32_t block = common.head_dim <= 128u ? 32u
                         : common.head_dim <= 256u ? 64u
                         : common.head_dim <= 512u ? 128u
                         : 256u;
-    const KvAppendCommonArgs a = common;
     op_kv_append_fp8::impl<<<dim3(static_cast<uint32_t>(grid_x)), block, 0, stream>>>(
         a, reinterpret_cast<op_kv_append_fp8::fp8*>(k_pool),
         reinterpret_cast<op_kv_append_fp8::fp8*>(v_pool), k_scale_pool, v_scale_pool);

@@ -280,8 +280,12 @@ bool run_case(const Config& cfg, const char* label) {
                 keys.push_back(anc_positions[i]);
         } else {
             const uint32_t visible = row_pos[r] + 1;
-            keys.reserve(visible);
-            for (uint32_t p = 0; p < visible; ++p) {
+            const uint32_t min_pos =
+                (cfg.sliding_window != 0u && visible > cfg.sliding_window)
+                    ? (visible - cfg.sliding_window)
+                    : 0u;
+            keys.reserve(visible - min_pos);
+            for (uint32_t p = min_pos; p < visible; ++p) {
                 if (cfg.mask_blocks != 0u && !mask_visible(cfg, mask, r, p)) continue;
                 keys.push_back(p);
             }
@@ -293,7 +297,7 @@ bool run_case(const Config& cfg, const char* label) {
             std::vector<float> qv(cfg.head_dim);
             for (uint32_t d = 0; d < cfg.head_dim; ++d)
                 qv[d] = shelf_test::bf16_to_f32(q[static_cast<size_t>(r) * q_features + qh * cfg.head_dim + d]);
-            if (cfg.fp8 && cfg.prefill) {
+            if (cfg.fp8 && cfg.prefill && cfg.head_dim != 128u) {
                 float q_amax = 0.0f;
                 for (uint32_t d = 0; d < cfg.head_dim; ++d)
                     q_amax = std::fmax(q_amax, std::fabs(qv[d]));
@@ -437,6 +441,7 @@ bool run_case(const Config& cfg, const char* label) {
     c.elems_per_page = epp;
     c.elems_per_layer = epl;
     c.scale = cfg.scale;
+    c.sliding_window = cfg.sliding_window;
     if (cfg.mask_blocks != 0u) {
         c.block_mask = static_cast<const uint8_t*>(d.mask);
         c.mask_stride = mask_stride;
@@ -634,7 +639,7 @@ bool run_case(const Config& cfg, const char* label) {
             ok = false;
         }
     }
-    if (cfg.prefill && cfg.fp8) {
+    if (cfg.prefill && cfg.fp8 && cfg.head_dim != 128u) {
         double row_rel_sum = 0.0;
         double row_rel_max = 0.0;
         size_t row_count = 0;

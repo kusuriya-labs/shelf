@@ -322,6 +322,87 @@ int main() {
     c.fp8 = true;
     run_case(c, "fp8 decode rows=1");
     c = Config{};
+    c.rows = 8;
+    c.kv_heads = 4;
+    c.head_dim = 128;
+    c.fp8 = true;
+    run_case(c, "fp8 hd=128 rows=8 multi-seq");
+    c = Config{};
+    c.rows = 1;
+    c.kv_heads = 4;
+    c.head_dim = 128;
+    c.fp8 = true;
+    run_case(c, "fp8 hd=128 decode rows=1");
+    {
+        constexpr uint32_t kD = 128u, kKvH = 1u, kPt = 16u, kNp = 1u;
+        std::vector<uint16_t> kh(kD, 0x0001u), vh(kD, 0x0000u);
+        kh[1] = 0x8001u;
+        vh[0] = 0x8000u;
+        uint32_t slot = 0u, pos = 0u, bt = 0u;
+        void *dk = nullptr, *dv = nullptr, *ds = nullptr, *dp = nullptr, *dbt = nullptr;
+        void *dkp = nullptr, *dvp = nullptr, *dks = nullptr, *dvs = nullptr;
+        auto alloc_ok =
+            hipMalloc(&dk, kD * 2) == hipSuccess &&
+            hipMalloc(&dv, kD * 2) == hipSuccess &&
+            hipMalloc(&ds, 4) == hipSuccess &&
+            hipMalloc(&dp, 4) == hipSuccess &&
+            hipMalloc(&dbt, 4) == hipSuccess &&
+            hipMalloc(&dkp, kPt * kD) == hipSuccess &&
+            hipMalloc(&dvp, kPt * kD) == hipSuccess &&
+            hipMalloc(&dks, kPt * 4) == hipSuccess &&
+            hipMalloc(&dvs, kPt * 4) == hipSuccess;
+        check(alloc_ok, "fp8 hd=128 subnormal alloc");
+        if (alloc_ok) {
+            (void)hipMemcpy(dk, kh.data(), kD * 2, hipMemcpyHostToDevice);
+            (void)hipMemcpy(dv, vh.data(), kD * 2, hipMemcpyHostToDevice);
+            (void)hipMemcpy(ds, &slot, 4, hipMemcpyHostToDevice);
+            (void)hipMemcpy(dp, &pos, 4, hipMemcpyHostToDevice);
+            (void)hipMemcpy(dbt, &bt, 4, hipMemcpyHostToDevice);
+            (void)hipMemset(dkp, 0xFF, kPt * kD);
+            (void)hipMemset(dvp, 0xFF, kPt * kD);
+            (void)hipMemset(dks, 0, kPt * 4);
+            (void)hipMemset(dvs, 0, kPt * 4);
+            shelf::kernel::KvAppendCommonArgs args{};
+            args.k_input = static_cast<const bf16t*>(dk); args.v_input = static_cast<const bf16t*>(dv);
+            args.k_row_stride = kD; args.v_row_stride = kD;
+            args.row_sequence_slots = static_cast<const uint32_t*>(ds);
+            args.row_positions = static_cast<const uint32_t*>(dp);
+            args.block_tables = static_cast<const uint32_t*>(dbt);
+            args.block_table_stride = 1u; args.max_sequences = 1u;
+            args.rows = 1u; args.layer = 0u; args.page_tokens = kPt;
+            args.num_pages = kNp; args.num_attention_layers = 1u;
+            args.kv_heads = kKvH; args.head_dim = kD;
+            args.elems_per_token = kD; args.elems_per_page = kPt * kD;
+            args.elems_per_layer = kPt * kD;
+            auto err = shelf::kernel::launch_kv_append_fp8_e4m3(
+                args, static_cast<fp8*>(dkp), static_cast<fp8*>(dvp),
+                static_cast<float*>(dks), static_cast<float*>(dvs), 0);
+            check(err == hipSuccess && hipDeviceSynchronize() == hipSuccess,
+                  "fp8 hd=128 subnormal launch");
+            std::vector<uint8_t> kout(kD), vout(kD);
+            float ks = 0.f, vs = 0.f;
+            (void)hipMemcpy(kout.data(), dkp, kD, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(vout.data(), dvp, kD, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(&ks, dks, 4, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(&vs, dvs, 4, hipMemcpyDeviceToHost);
+            bool finite_ok = std::isfinite(ks) && ks > 0.0f && std::isfinite(vs) && vs == 1.0f;
+            for (uint32_t d = 0u; d < kD; ++d)
+                if ((kout[d] & 0x7Fu) == 0x7Fu || (vout[d] & 0x7Fu) == 0x7Fu) finite_ok = false;
+            std::printf("  [diag] fp8 hd=128 subnormal: ks=%.6e vs=%.6e kout[0]=0x%02x kout[1]=0x%02x vout[0]=0x%02x\n",
+                        ks, vs, kout[0], kout[1], vout[0]);
+            check(finite_ok, "fp8 hd=128 subnormal scale produces finite non-NaN output");
+        }
+        if (dk) (void)hipFree(dk);
+        if (dv) (void)hipFree(dv);
+        if (ds) (void)hipFree(ds);
+        if (dp) (void)hipFree(dp);
+        if (dbt) (void)hipFree(dbt);
+        if (dkp) (void)hipFree(dkp);
+        if (dvp) (void)hipFree(dvp);
+        if (dks) (void)hipFree(dks);
+        if (dvs) (void)hipFree(dvs);
+    }
+    c = Config{};
     c.kv_heads = 2;
     c.rows = 1;
     run_case(c, "27b tp2 bf16 decode kv_heads=2 rows=1");

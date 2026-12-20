@@ -15,7 +15,60 @@ namespace {
 using namespace exl3_detail::mul24;
 
 constexpr float kFp8Max = 448.0f;
+constexpr float kInvFp8Max = 1.0f / 448.0f;
+constexpr float kLog2E = 1.4426950408889634f;
 constexpr uint32_t kMegaThreads = 256u;
+
+__device__ __forceinline__ float mega_fast_exp2(float x) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    float y;
+    asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+    return y;
+#else
+    return exp2f(x);
+#endif
+}
+
+__device__ __forceinline__ float mega_fast_rcp(float x) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_rcpf(x);
+#else
+    return 1.0f / x;
+#endif
+}
+
+__device__ __forceinline__ uint32_t mega_fp8_encode_x4(float x0, float x1, float x2, float x3) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    auto sat = [](float x) -> float {
+        const uint32_t bits = __float_as_uint(x);
+        const bool is_nan = (bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0u;
+        return is_nan ? x : __builtin_amdgcn_fmed3f(x, kFp8Max, -kFp8Max);
+    };
+    uint32_t packed = __builtin_amdgcn_cvt_pk_fp8_f32(sat(x0), sat(x1), 0u, false);
+    packed = __builtin_amdgcn_cvt_pk_fp8_f32(sat(x2), sat(x3), packed, true);
+    return packed;
+#else
+    return static_cast<uint32_t>(::shelf::quantization::codec::device::e4m3_encode_u8(x0)) |
+           (static_cast<uint32_t>(::shelf::quantization::codec::device::e4m3_encode_u8(x1)) << 8u) |
+           (static_cast<uint32_t>(::shelf::quantization::codec::device::e4m3_encode_u8(x2)) << 16u) |
+           (static_cast<uint32_t>(::shelf::quantization::codec::device::e4m3_encode_u8(x3)) << 24u);
+#endif
+}
+
+__device__ __forceinline__ float4 mega_fp8_decode_x4(uint32_t w) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using float2_t = float __attribute__((ext_vector_type(2)));
+    const float2_t lo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), false);
+    const float2_t hi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), true);
+    return make_float4(lo[0], lo[1], hi[0], hi[1]);
+#else
+    return make_float4(
+        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(w & 0xFFu)),
+        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 8u) & 0xFFu)),
+        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 16u) & 0xFFu)),
+        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(w >> 24u)));
+#endif
+}
 
 template <class T>
 __device__ __forceinline__ T vector_live(T value) {
@@ -568,8 +621,8 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
     const uint32_t grid_size = a.grid_size;
     const uint32_t pos = vector_live(*a.positions);
     const uint32_t slot = *a.slots;
-    const uint32_t page_tokens = FP8_KV ? a.kv_fp8.page_tokens : a.kv_bf16.page_tokens;
-    const uint32_t num_pages = FP8_KV ? a.kv_fp8.num_pages : a.kv_bf16.num_pages;
+    const uint32_t page_tokens = vector_live(FP8_KV ? a.kv_fp8.page_tokens : a.kv_bf16.page_tokens);
+    const uint32_t num_pages = vector_live(FP8_KV ? a.kv_fp8.num_pages : a.kv_bf16.num_pages);
     if (slot >= a.table.max_sequences || pos == UINT32_MAX || pos / page_tokens >= a.table.block_table_stride) {
         if (b == 0u && tid == 0u && a.error_word) atomicOr(a.error_word, 1u);
         return;
@@ -605,16 +658,9 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
             float sn[64];
             float sums[8];
             float maxima[8];
-            float kmax[4];
-            float vmax[4];
         } attn;
     } smem;
-    __shared__ float decode_lut[FP8_KV ? 256 : 1];
     __shared__ float s_wsum[8];
-    if constexpr (FP8_KV) {
-        decode_lut[tid] = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(tid));
-        __syncthreads();
-    }
 
     const auto* weights = vector_live(a.weights);
     const auto* params = vector_live(a.params);
@@ -622,7 +668,7 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
     auto* const error_word = vector_live(a.error_word);
     const float eps = vector_live(a.eps);
     const float scale = vector_live(a.scale);
-    const uint32_t layer_count = a.layer_count;
+    const uint32_t layer_count = vector_live(a.layer_count);
     uint32_t epoch = 0u;
 
     auto w_trellis = [&](uint16_t idx) { return reinterpret_cast<const uint32_t*>(weights[idx].payload.exl3.codes); };
@@ -773,31 +819,36 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                                 a.kv_bf16.v_pool[dst].data = f32_to_bf16_rne_device(smem.attn.v[tid]);
                             }
                         } else {
-                            if (tid < 128u) {
-                                const float km = wave_max_f32(fabsf(smem.attn.k[tid]));
-                                const float vm = wave_max_f32(fabsf(smem.attn.v[tid]));
-                                if (lane == 0u) { smem.attn.kmax[wave] = km; smem.attn.vmax[wave] = vm; }
-                            }
-                            __syncthreads();
-                            if (tid < 128u) {
-                                const float kpeak = fmaxf(fmaxf(smem.attn.kmax[0], smem.attn.kmax[1]),
-                                                          fmaxf(smem.attn.kmax[2], smem.attn.kmax[3]));
-                                const float vpeak = fmaxf(fmaxf(smem.attn.vmax[0], smem.attn.vmax[1]),
-                                                          fmaxf(smem.attn.vmax[2], smem.attn.vmax[3]));
-                                const float cur_ks = (kpeak == 0.0f) ? 1.0f : (kpeak / kFp8Max);
-                                const float cur_vs = (vpeak == 0.0f) ? 1.0f : (vpeak / kFp8Max);
-                                const uint8_t cur_kq = ::shelf::quantization::codec::device::e4m3_encode_u8(smem.attn.k[tid] / cur_ks);
-                                const uint8_t cur_vq = ::shelf::quantization::codec::device::e4m3_encode_u8(smem.attn.v[tid] / cur_vs);
-                                smem.attn.k[tid] = decode_lut[cur_kq] * cur_ks;
-                                smem.attn.v[tid] = decode_lut[cur_vq] * cur_vs;
+                            if (wave == 0u) {
+                                const float4 kv4 = *reinterpret_cast<const float4*>(smem.attn.k + lane * 4u);
+                                const float4 vv4 = *reinterpret_cast<const float4*>(smem.attn.v + lane * 4u);
+                                const float kpeak = wave_max_f32(fmaxf(fmaxf(fabsf(kv4.x), fabsf(kv4.y)),
+                                                                       fmaxf(fabsf(kv4.z), fabsf(kv4.w))));
+                                const float vpeak = wave_max_f32(fmaxf(fmaxf(fabsf(vv4.x), fabsf(vv4.y)),
+                                                                       fmaxf(fabsf(vv4.z), fabsf(vv4.w))));
+                                constexpr float kMinFp8ScalePeak = kFp8Max * 1.17549435e-38f;
+                                const float cur_ks = (kpeak < kMinFp8ScalePeak) ? 1.0f : (kpeak * kInvFp8Max);
+                                const float cur_vs = (vpeak < kMinFp8ScalePeak) ? 1.0f : (vpeak * kInvFp8Max);
+                                const float inv_ks = (kpeak < kMinFp8ScalePeak) ? 1.0f : (kFp8Max * mega_fast_rcp(kpeak));
+                                const float inv_vs = (vpeak < kMinFp8ScalePeak) ? 1.0f : (kFp8Max * mega_fast_rcp(vpeak));
+                                const uint32_t kq4 = mega_fp8_encode_x4(
+                                    kv4.x * inv_ks, kv4.y * inv_ks, kv4.z * inv_ks, kv4.w * inv_ks);
+                                const uint32_t vq4 = mega_fp8_encode_x4(
+                                    vv4.x * inv_vs, vv4.y * inv_vs, vv4.z * inv_vs, vv4.w * inv_vs);
+                                const float4 dk = mega_fp8_decode_x4(kq4);
+                                const float4 dv = mega_fp8_decode_x4(vq4);
+                                *reinterpret_cast<float4*>(smem.attn.k + lane * 4u) =
+                                    make_float4(dk.x * cur_ks, dk.y * cur_ks, dk.z * cur_ks, dk.w * cur_ks);
+                                *reinterpret_cast<float4*>(smem.attn.v + lane * 4u) =
+                                    make_float4(dv.x * cur_vs, dv.y * cur_vs, dv.z * cur_vs, dv.w * cur_vs);
                                 if ((h & 3u) == 0u) {
                                     const size_t dst = static_cast<size_t>(layer) * a.kv_fp8.elems_per_layer +
                                                        static_cast<size_t>(last_page) * a.kv_fp8.elems_per_page +
                                                        static_cast<size_t>(pos % page_tokens) * a.kv_fp8.elems_per_token +
-                                                       kh * 128u + tid;
-                                    a.kv_fp8.k_pool[dst] = cur_kq;
-                                    a.kv_fp8.v_pool[dst] = cur_vq;
-                                    if (tid == 0u) {
+                                                       kh * 128u + lane * 4u;
+                                    *reinterpret_cast<uint32_t*>(a.kv_fp8.k_pool + dst) = kq4;
+                                    *reinterpret_cast<uint32_t*>(a.kv_fp8.v_pool + dst) = vq4;
+                                    if (lane == 0u) {
                                         const size_t si = (static_cast<size_t>(layer) * num_pages * page_tokens +
                                             static_cast<size_t>(last_page) * page_tokens + (pos % page_tokens)) * kKvHeads + kh;
                                         a.kv_fp8.k_scale_pool[si] = cur_ks;
@@ -809,7 +860,11 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                         }
                     }
 
-                    const float4 qr = *reinterpret_cast<const float4*>(smem.attn.q + lane * 4u);
+                    float4 qr = *reinterpret_cast<const float4*>(smem.attn.q + lane * 4u);
+                    if constexpr (FP8_KV) {
+                        const float sl = scale * kLog2E;
+                        qr.x *= sl; qr.y *= sl; qr.z *= sl; qr.w *= sl;
+                    }
                     float sum = 0.0f, mx = -FLT_MAX;
                     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
                     for (int32_t logical_i = static_cast<int32_t>(last_logical - sp);
@@ -876,23 +931,23 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                                     const size_t si = scale_layer + (static_cast<size_t>(page) * page_tokens + off) * kKvHeads + kh;
                                     ks_tok = a.kv_fp8.k_scale_pool[si];
                                     vs_tok = a.kv_fp8.v_scale_pool[si];
-                                    k0 = decode_lut[k4 & 0xFFu]; k1 = decode_lut[(k4 >> 8u) & 0xFFu];
-                                    k2 = decode_lut[(k4 >> 16u) & 0xFFu]; k3 = decode_lut[k4 >> 24u];
-                                    v0 = decode_lut[v4 & 0xFFu]; v1 = decode_lut[(v4 >> 8u) & 0xFFu];
-                                    v2 = decode_lut[(v4 >> 16u) & 0xFFu]; v3 = decode_lut[v4 >> 24u];
+                                    const float4 kf = mega_fp8_decode_x4(k4);
+                                    const float4 vf = mega_fp8_decode_x4(v4);
+                                    k0 = kf.x; k1 = kf.y; k2 = kf.z; k3 = kf.w;
+                                    v0 = vf.x; v1 = vf.y; v2 = vf.z; v3 = vf.w;
                                 }
                                 const float dot = qr.x * k0 + qr.y * k1 + qr.z * k2 + qr.w * k3;
-                                const float score = wave_sum_f32(dot) * ks_tok * scale;
+                                const float score = wave_sum_f32(dot) * ks_tok;
                                 const float next = fmaxf(mx, score);
-                                const float alpha = __expf(mx - next);
-                                const float wt = __expf(score - next);
+                                const float alpha = mega_fast_exp2(mx - next);
+                                const float wt = mega_fast_exp2(score - next);
                                 const float vw = wt * vs_tok;
-                                sum = sum * alpha + wt;
+                                sum = fmaf(sum, alpha, wt);
                                 mx = next;
-                                acc0 = acc0 * alpha + vw * v0;
-                                acc1 = acc1 * alpha + vw * v1;
-                                acc2 = acc2 * alpha + vw * v2;
-                                acc3 = acc3 * alpha + vw * v3;
+                                acc0 = fmaf(vw, v0, acc0 * alpha);
+                                acc1 = fmaf(vw, v1, acc1 * alpha);
+                                acc2 = fmaf(vw, v2, acc2 * alpha);
+                                acc3 = fmaf(vw, v3, acc3 * alpha);
                             }
                         }
                     }
@@ -908,7 +963,9 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                         float denom = 0.0f;
 #pragma unroll
                         for (uint32_t ww = 0u; ww < 8u; ++ww) {
-                            const float wt = smem.attn.sums[ww] > 0.0f ? __expf(smem.attn.maxima[ww] - m) : 0.0f;
+                            const float wt = smem.attn.sums[ww] > 0.0f
+                                ? (FP8_KV ? mega_fast_exp2(smem.attn.maxima[ww] - m) : __expf(smem.attn.maxima[ww] - m))
+                                : 0.0f;
                             denom += smem.attn.sums[ww] * wt;
                             const float4 av = *reinterpret_cast<const float4*>(smem.attn.acc[ww] + lane * 4u);
                             r.x += av.x * wt; r.y += av.y * wt; r.z += av.z * wt; r.w += av.w * wt;
@@ -943,7 +1000,8 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                             const uint32_t idx = sp * kQHeads + b;
                             const float sd = w.attn_partials[idx].denominator;
                             if (sd <= 0.0f) continue;
-                            const float wt = __expf(w.attn_partials[idx].maximum - m);
+                            const float wt = FP8_KV ? mega_fast_exp2(w.attn_partials[idx].maximum - m)
+                                                    : __expf(w.attn_partials[idx].maximum - m);
                             denom += sd * wt;
                             const float4 av = w.attn_partials[idx].values[lane];
                             r.x += av.x * wt; r.y += av.y * wt; r.z += av.z * wt; r.w += av.w * wt;
