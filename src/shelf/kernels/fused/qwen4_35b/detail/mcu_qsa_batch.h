@@ -606,7 +606,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
             args, ld, shared_idx_q, ts_scores_buf, ts_row_stride,
             ts_lo, 0ull, 0u, ts_wave0_n, cta - kv_ctas, active_grid() - kv_ctas, s, tid);
     } else if (overlap_os) {
-        qsa_score_rows_parallel<kTreeM13>(
+        qsa_score_grouped_rows_parallel<kTreeM13>(
             args, ld, shared_idx_q, os_scores_buf, os_row_stride,
             os_lo, 0ull, 0u, os_wave0_n, cta - kv_ctas, active_grid() - kv_ctas, s, tid);
     }
@@ -641,12 +641,12 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
 
     if (os_wave0_n > 0u) {
         if (!overlap_os) {
-            qsa_score_rows_parallel<kTreeM13>(
+            qsa_score_grouped_rows_parallel<kTreeM13>(
                 args, ld, shared_idx_q, os_scores_buf, os_row_stride,
                 os_lo, 0ull, 0u, os_wave0_n, cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
         }
-        if (os_max_vis > 2048u) {
+        if (os_max_vis > 4096u || (os_max_vis > 2048u && os_wave0_n < 2u)) {
             qsa_multi_cta_topk_wave<0u, kTreeM13>(
                 args, os_scores_buf, os_row_stride, topk_ws,
                 os_lo, 0ull, 0u, os_wave0_n, args.qsa_top_k, next_epoch, s, cta, tid);
@@ -679,11 +679,11 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         const uint32_t step = os_wave_cap > 0u ? os_wave_cap : 1u;
         for (uint32_t w0 = os_wave0_n; w0 < os_cnt; w0 += step) {
             const uint32_t wn = (os_cnt - w0) < step ? (os_cnt - w0) : step;
-            qsa_score_rows_parallel<kTreeM13>(
+            qsa_score_grouped_rows_parallel<kTreeM13>(
                 args, ld, shared_idx_q, os_scores_buf, os_row_stride,
                 os_lo, 0ull, w0, wn, cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
-            if (os_max_vis > 2048u) {
+            if (os_max_vis > 4096u || (os_max_vis > 2048u && wn < 2u)) {
                 qsa_multi_cta_topk_wave<0u, kTreeM13>(
                     args, os_scores_buf, os_row_stride, topk_ws,
                     os_lo, 0ull, w0, wn, args.qsa_top_k, next_epoch, s, cta, tid);

@@ -1548,7 +1548,24 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                                  static_cast<uint64_t>(sl.sequence->max_seq_len),
                                  static_cast<uint64_t>(dr.sequence->max_seq_len)});
         if (dr.ring_pages != 0u) {
-            lim = std::min(lim, static_cast<uint64_t>(dr.ring_pages) * draft_page_tokens);
+            const uint32_t logical_pages =
+                (dr.max_seq_len + draft_page_tokens - 1u) / draft_page_tokens;
+            if (dr.ring_pages < logical_pages) {
+                const uint64_t sink_rows = ((static_cast<uint64_t>(dr.sink_tokens) + 3u) / 4u) * 4u;
+                const uint32_t pinned_pages = static_cast<uint32_t>(std::min<uint64_t>(
+                    dr.ring_pages, (sink_rows + draft_page_tokens - 1u) / draft_page_tokens));
+                const uint32_t rolling_pages =
+                    dr.ring_pages > pinned_pages ? (dr.ring_pages - pinned_pages) : 0u;
+                const uint32_t max_offset =
+                    draft_page_tokens - std::min<uint32_t>(draft_page_tokens, 4u);
+                const uint32_t lookahead = std::max(slot_prefix_rows[s], verify_stride);
+                const uint64_t need_rolling =
+                    (static_cast<uint64_t>(max_offset) + dr.window_tokens + lookahead + 3u) /
+                        draft_page_tokens + 1u;
+                if (dr.window_tokens == 0u || rolling_pages < need_rolling) {
+                    lim = std::min(lim, static_cast<uint64_t>(dr.ring_pages) * draft_page_tokens);
+                }
+            }
         }
         const uint64_t t_avail =
             (static_cast<uint64_t>(sl.sequence->block_table.size()) + free_target_pages_per_slot) *

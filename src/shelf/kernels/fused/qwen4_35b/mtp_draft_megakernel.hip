@@ -37,30 +37,20 @@ __device__ __forceinline__ uint8_t mtp_cvt_fp8(float v) {
     return static_cast<uint8_t>(__hip_cvt_float_to_fp8(v, __HIP_SATFINITE, __HIP_E4M3));
 }
 
-__device__ __forceinline__ unsigned short mtp_f2bf_bits(float f) {
-    return static_cast<unsigned short>((__builtin_bit_cast(unsigned, f) + 0x8000u) >> 16u);
-}
-
-__device__ __forceinline__ float mtp_fp8_lut_val(const unsigned short* lut, uint8_t code) {
-    return __bfloat162float(__ushort_as_bfloat16(lut[code]));
-}
-
-__device__ __forceinline__ bool mtp_window_visible(
-    uint32_t pos,
-    uint32_t t,
-    uint32_t sink_tokens,
-    uint32_t window_tokens,
-    uint32_t kv_valid_from,
-    uint32_t sink_valid) {
-    if (t > pos) return false;
-    if (window_tokens == 0u) return true;
-    const uint32_t sink_end = sink_valid != 0u ? ((sink_tokens + 3u) & ~3u) : 0u;
-    if (t < sink_end) return true;
-    uint32_t first_tok = (pos + 1u > window_tokens) ? (pos + 1u - window_tokens) : 0u;
-    if (kv_valid_from > first_tok) first_tok = kv_valid_from;
-    if (first_tok > pos) first_tok = pos;
-    const uint32_t first_aligned = first_tok & ~3u;
-    return t >= first_aligned;
+__device__ __forceinline__ void mtp_unpack_fp8_4(uint32_t w, float& f0, float& f1, float& f2, float& f3) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const auto p0 = __builtin_amdgcn_cvt_pk_f32_fp8(w, false);
+    const auto p1 = __builtin_amdgcn_cvt_pk_f32_fp8(w, true);
+    f0 = p0[0];
+    f1 = p0[1];
+    f2 = p1[0];
+    f3 = p1[1];
+#else
+    f0 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(w & 0xFFu));
+    f1 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 8u) & 0xFFu));
+    f2 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 16u) & 0xFFu));
+    f3 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 24u) & 0xFFu));
+#endif
 }
 
 __device__ __forceinline__ void mtp_rmsnorm_groups_m(
@@ -651,7 +641,6 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
     const uint32_t lane = tid & 31u;
 
     __shared__ Qwen4VerifySharedMem s;
-    __shared__ unsigned short s_fp8_lut[256];
     if (tid == 0u) {
         s.base_epoch = __scoped_atomic_load_n(&in_args.ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
     }
@@ -1022,12 +1011,11 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
 
     // 6. Split-K FP8 Sliding-Window Paged Attention + Gate Sigmoid Multiply -> AttnGated
     {
-        const uint32_t splits = (m_count == 1u) ? 7u : ((m_count == 2u) ? 3u : 1u);
+        const uint32_t splits =
+            (m_count == 1u) ? ((in_args.positions[0] < 64u) ? 1u : 7u)
+                            : ((m_count == 2u) ? 3u : ((m_count <= 4u) ? 2u : 1u));
         const uint32_t total_attn = m_count * kMtpQHeads * splits;
         float* partials = sc_f32(kQwen4_35bMtpAttnOffPartials);
-        unsigned short* lut = s_fp8_lut;
-        lut[tid] = mtp_f2bf_bits(::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(tid)));
-        lds_barrier();
 
         const float attn_scale = 0.0625f;
         for (uint32_t idx = cta; idx < total_attn; idx += active_grid()) {
@@ -1039,24 +1027,35 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
             const uint32_t pos = in_args.positions[m];
             const uint32_t visible = pos + 1u;
 
-            const bf16_t* q_ptr = sc_bf16(kQwen4_35bMtpAttnOffQrot) + m * 4096u + qh * kMtpHeadDim;
+            const bf16_t* q_ptr = sc_bf16(kQwen4_35bMtpAttnOffQrot) + m * 4096u + qh * kMtpHeadDim + lane * 8u;
             float q_reg[8];
 #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) q_reg[j] = bf16_ptr(q_ptr + lane + j * 32u);
+            for (uint32_t j = 0u; j < 8u; ++j) q_reg[j] = bf16_ptr(q_ptr + j);
 
             float run_max = -INFINITY;
             float run_sum = 0.0f;
             float acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-            const uint32_t tok_per_split = (visible + splits - 1u) / splits;
-            const uint32_t t_beg = sp * tok_per_split;
-            const uint32_t t_end = (t_beg + tok_per_split < visible) ? (t_beg + tok_per_split) : visible;
+            uint32_t sink_len = 0u;
+            uint32_t win_beg = 0u;
+            if (in_args.window_tokens != 0u) {
+                const uint32_t sink_end =
+                    in_args.sink_valid != 0u ? ((in_args.sink_tokens + 3u) & ~3u) : 0u;
+                sink_len = sink_end < visible ? sink_end : visible;
+                uint32_t first_tok =
+                    (visible > in_args.window_tokens) ? (visible - in_args.window_tokens) : 0u;
+                if (in_args.kv_valid_from > first_tok) first_tok = in_args.kv_valid_from;
+                if (first_tok > pos) first_tok = pos;
+                const uint32_t first_aligned = first_tok & ~3u;
+                win_beg = first_aligned > sink_len ? first_aligned : sink_len;
+            }
+            const uint32_t vis_count = sink_len + (visible - win_beg);
+            const uint32_t tok_per_split = (vis_count + splits - 1u) / splits;
+            const uint32_t u_beg = sp * tok_per_split;
+            const uint32_t u_end = (u_beg + tok_per_split < vis_count) ? (u_beg + tok_per_split) : vis_count;
 
-            for (uint32_t t = t_beg + warp; t < t_end; t += 8u) {
-                if (!mtp_window_visible(pos, t, in_args.sink_tokens, in_args.window_tokens,
-                                        in_args.kv_valid_from, in_args.sink_valid)) {
-                    continue;
-                }
+            for (uint32_t u = u_beg + warp; u < u_end; u += 8u) {
+                const uint32_t t = (u < sink_len) ? u : (win_beg + (u - sink_len));
                 const uint8_t* kp = nullptr;
                 const uint8_t* vp = nullptr;
                 float ks = 1.0f;
@@ -1086,14 +1085,13 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                     kp = in_args.fp8_k_pool + elem;
                     vp = in_args.fp8_v_pool + elem;
                 }
-                float dot = 0.0f;
-                uint8_t vr[8];
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    const uint32_t d = lane + j * 32u;
-                    dot += q_reg[j] * mtp_fp8_lut_val(lut, kp[d]);
-                    vr[j] = vp[d];
-                }
+                const uint2 kw = *reinterpret_cast<const uint2*>(kp + lane * 8u);
+                const uint2 vw_raw = *reinterpret_cast<const uint2*>(vp + lane * 8u);
+                float k0, k1, k2, k3, k4, k5, k6, k7;
+                mtp_unpack_fp8_4(kw.x, k0, k1, k2, k3);
+                mtp_unpack_fp8_4(kw.y, k4, k5, k6, k7);
+                float dot = q_reg[0] * k0 + q_reg[1] * k1 + q_reg[2] * k2 + q_reg[3] * k3 +
+                            q_reg[4] * k4 + q_reg[5] * k5 + q_reg[6] * k6 + q_reg[7] * k7;
 #pragma unroll
                 for (uint32_t off_s = 16u; off_s > 0u; off_s >>= 1u) dot += __shfl_xor(dot, off_s, 32);
                 const float score = dot * ks * attn_scale;
@@ -1103,10 +1101,17 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
                 const float vw = w * vs;
                 run_sum = run_sum * alpha + w;
                 run_max = next_max;
-#pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    acc[j] = acc[j] * alpha + vw * mtp_fp8_lut_val(lut, vr[j]);
-                }
+                float v0, v1, v2, v3, v4, v5, v6, v7;
+                mtp_unpack_fp8_4(vw_raw.x, v0, v1, v2, v3);
+                mtp_unpack_fp8_4(vw_raw.y, v4, v5, v6, v7);
+                acc[0] = acc[0] * alpha + vw * v0;
+                acc[1] = acc[1] * alpha + vw * v1;
+                acc[2] = acc[2] * alpha + vw * v2;
+                acc[3] = acc[3] * alpha + vw * v3;
+                acc[4] = acc[4] * alpha + vw * v4;
+                acc[5] = acc[5] * alpha + vw * v5;
+                acc[6] = acc[6] * alpha + vw * v6;
+                acc[7] = acc[7] * alpha + vw * v7;
             }
 
             if (lane == 0u) {
@@ -1115,7 +1120,7 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
             }
             float* acc_lds = s.u.exl3.accum;
 #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) acc_lds[warp * 256u + lane + j * 32u] = acc[j];
+            for (uint32_t j = 0u; j < 8u; ++j) acc_lds[warp * 256u + lane * 8u + j] = acc[j];
             lds_barrier();
 
             float gmax = -INFINITY;

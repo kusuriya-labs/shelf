@@ -348,6 +348,7 @@ MTP 層は target とは独立した KV pool を持つ。
   physical page を release も truncate もせず `position` だけを戻す。ring を使わない
   ときは必要な page 数を残して余剰 page を release する。
 - sequence の release は block table の alias を dedupe し、ring page を 1 回ずつ返す。
+- GPU-MCU MTP（`mtp_spec_step_autonomous`・`mcu_batch_mtp`）もリング折り返し後の位置で動作する。`draft_ring_wraps` 時は固定 `ring_pages * page_tokens` で打ち切らず、ローリング領域の物理ページ数が `window_tokens + lookahead` を衝突なく収容できるか fail-closed 判定し、`block_table_stride * page_tokens` まで有効化する（余裕が狭い場合は `max_verify_rows` を安全側へ自動縮小する）。ドラフト側の FP8 窓注意（`mtp_draft_megakernel`・`mcu_batch_mtp_draft`）は `[0, sink_len) ∪ [win_beg, visible)` の 2 区間均等 split-K と `uint2` コアレス読込＋RDNA4 ハードウェア `v_cvt_pk_f32_fp8` 復号を用いる。
 - `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ（`tp_rank_model.cpp` の `load_mtp_layers` 有効時、Qwen4-35B の `TP=2` で各ヘッド数が 2 で割り切れる場合に既定で有効）。
   leader の `MtpDrafter` は peer の executor と sequence を保持し、既定の非同期マルチランク経路
   （`SHELF_MTP_MULTI_RANK_ASYNC=1`、既定有効。`0` で従来の同期フォールバックへ切替可能）では、

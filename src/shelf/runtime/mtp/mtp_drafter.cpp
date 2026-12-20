@@ -4243,8 +4243,32 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     if (target_page_tokens == 0u || draft_page_tokens == 0u) return out;
     uint32_t limit = std::min({drafter.max_seq_len, target_sequence.max_seq_len,
                                drafter.sequence->max_seq_len});
-    if (drafter.ring_pages != 0u) {
-        limit = std::min<uint64_t>(limit, uint64_t{drafter.ring_pages} * draft_page_tokens);
+    const auto dtab_pre = draft_exec.sequence_pool->device_view();
+    limit = std::min<uint64_t>(limit, uint64_t{dtab_pre.block_table_stride} * draft_page_tokens);
+    const uint32_t logical_draft_pages =
+        ::shelf::runtime::kv_pages_for_context(drafter.max_seq_len, draft_page_tokens);
+    const bool draft_ring_wraps =
+        drafter.ring_pages != 0u && drafter.ring_pages < logical_draft_pages;
+    const uint32_t draft_pinned_pages = draft_ring_wraps
+        ? draft_sink_pages(drafter.sink_tokens, draft_page_tokens, drafter.ring_pages, draft_kv.dtype())
+        : 0u;
+    const uint32_t draft_rolling_pages =
+        (draft_ring_wraps && drafter.ring_pages > draft_pinned_pages)
+            ? (drafter.ring_pages - draft_pinned_pages)
+            : 0u;
+    const auto ring_rolling_pages_needed = [&](uint32_t lookahead) noexcept -> uint64_t {
+        const uint32_t max_offset =
+            draft_page_tokens - std::min(draft_page_tokens, kDraftWindowBlockTokens);
+        return (uint64_t{max_offset} + drafter.window_tokens + lookahead +
+                kDraftWindowBlockTokens - 1u) / draft_page_tokens + 1u;
+    };
+    const uint64_t linear_ring_cap = uint64_t{drafter.ring_pages} * draft_page_tokens;
+    if (draft_ring_wraps) {
+        const uint32_t min_lookahead = std::max(prefix_rows, verify_count);
+        if (drafter.window_tokens == 0u ||
+            draft_rolling_pages < ring_rolling_pages_needed(min_lookahead)) {
+            limit = std::min<uint64_t>(limit, linear_ring_cap);
+        }
     }
     const auto available = [](const state::PagedSequenceState& seq, uint32_t page_tokens) {
         return (uint64_t{seq.block_table.size()} + seq.kv_pool()->num_free_pages()) * page_tokens;
@@ -4267,9 +4291,16 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     const uint32_t target_cap_rows =
         target.config.max_batch_rows != 0u ? target.config.max_batch_rows : hidden_cap_rows;
     const uint32_t room_cap_rows = limit - pos;
-    const uint32_t max_verify_rows = std::min({
+    uint32_t max_verify_rows = std::min({
         verify_row_budget == 0u ? 16u : std::min(16u, verify_row_budget),
         hidden_cap_rows, spec_cap_rows, gdn_cap_rows, target_cap_rows, room_cap_rows});
+    if (draft_ring_wraps && pos + max_verify_rows > linear_ring_cap) {
+        while (max_verify_rows > verify_count &&
+               draft_rolling_pages <
+                   ring_rolling_pages_needed(std::max(prefix_rows, max_verify_rows))) {
+            --max_verify_rows;
+        }
+    }
     if (max_verify_rows < verify_count) return out;
     const char* ngram_env = std::getenv("SHELF_MCU_MTP_NGRAM");
     const bool effective_ngram =

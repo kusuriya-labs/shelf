@@ -392,7 +392,7 @@ struct alignas(16) Qwen4VerifySharedMem {
             float pooled_norm[128];
         } rope;
         alignas(16) bf16_t idx_q[512];
-        alignas(16) bf16_t idx_q_grp[4][512];
+        alignas(16) bf16_t idx_q_grp[8][512];
         struct {
             uint32_t hist[2048];
         } sel;
@@ -6030,6 +6030,122 @@ __device__ __forceinline__ void qsa_score_rows_parallel(
 }
 
 template <bool kTreeM13 = false>
+__device__ __forceinline__ void qsa_score_grouped_rows_parallel(
+    const Qwen4_35bMegakernelArgs& args,
+    const Qwen4_35bLayerDesc& ld,
+    const bf16_t* shared_idx_q,
+    uint32_t* scores_base,
+    uint32_t row_stride,
+    uint64_t sparse_lo,
+    uint64_t sparse_hi,
+    uint32_t w0,
+    uint32_t wave_n,
+    uint32_t scta,
+    uint32_t sgrid,
+    Qwen4VerifySharedMem& s,
+    uint32_t tid) {
+    if (scta >= sgrid || wave_n == 0u) return;
+    bool all_same = (wave_n <= 8u);
+    const uint32_t m0 = unpack_qsa_active_m(sparse_lo, sparse_hi, w0);
+    const uint32_t slot0 = args.slots != nullptr ? args.slots[m0] : 0u;
+    if (all_same && wave_n > 1u) {
+        for (uint32_t wi = 1u; wi < wave_n; ++wi) {
+            const uint32_t m = unpack_qsa_active_m(sparse_lo, sparse_hi, w0 + wi);
+            const uint32_t sl = args.slots != nullptr ? args.slots[m] : 0u;
+            if (sl != slot0) {
+                all_same = false;
+                break;
+            }
+        }
+    }
+    if (!all_same) {
+        qsa_score_rows_parallel<kTreeM13>(
+            args, ld, shared_idx_q, scores_base, row_stride,
+            sparse_lo, sparse_hi, w0, wave_n, scta, sgrid, s, tid);
+        return;
+    }
+
+    uint32_t max_vis = 0u;
+    for (uint32_t wi = 0u; wi < wave_n; ++wi) {
+        const uint32_t m = unpack_qsa_active_m(sparse_lo, sparse_hi, w0 + wi);
+        const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
+        const uint32_t comp = kTreeM13
+            ? tree_m13_base_complete(args)
+            : ((pos + 1u) / args.qsa_compress_ratio);
+        const uint32_t vis = comp < args.qsa_max_blocks ? comp : args.qsa_max_blocks;
+        if (vis > max_vis) max_vis = vis;
+        if (tid == 0u) s.red[wi] = __uint_as_float(vis);
+        const bf16_t* const idx_q = shared_idx_q + m * 512u;
+        __builtin_memcpy(s.u.idx_q_grp[wi] + tid * 2u, idx_q + tid * 2u, 2u * sizeof(bf16_t));
+    }
+    lds_barrier();
+
+    uint32_t nq = wave_n;
+    uint32_t idx_dt = static_cast<uint32_t>(args.qsa_state.index_dtype);
+    asm("" : "+v"(idx_dt), "+v"(nq), "+v"(max_vis));
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gw = scta * 8u + warp;
+    const uint32_t gstride = sgrid * 8u;
+    uint64_t blk_base =
+        (static_cast<uint64_t>(slot0) * args.qsa_state.num_qsa_states + ld.state_index) *
+        args.qsa_state.max_blocks;
+    asm("" : "+v"(blk_base));
+    const uint8_t* pooled_layer =
+        reinterpret_cast<const uint8_t*>(args.qsa_state.pooled_base) +
+        blk_base * (idx_dt == detail::qsa::kQsaIndexBf16 ? 256u : 128u);
+    asm("" : "+v"(pooled_layer));
+
+    for (uint32_t blk = gw; blk < max_vis; blk += gstride) {
+        uint16_t raw_scale = 0u;
+        if (idx_dt == detail::qsa::kQsaIndexInt8Scaled && lane == 0u) {
+            const uint16_t* sp = args.qsa_state.pooled_scales_base + blk_base + blk;
+            asm("" : "+v"(sp));
+            raw_scale = *sp;
+        }
+        float k0, k1, k2, k3;
+        if (idx_dt == detail::qsa::kQsaIndexBf16) {
+            const short4_t kv = *reinterpret_cast<const short4_t*>(
+                pooled_layer + static_cast<uint64_t>(blk) * 256u + lane * 8u);
+            k0 = bf16_short(kv[0]);
+            k1 = bf16_short(kv[1]);
+            k2 = bf16_short(kv[2]);
+            k3 = bf16_short(kv[3]);
+        } else {
+            const uint32_t packed = *reinterpret_cast<const uint32_t*>(
+                pooled_layer + static_cast<uint64_t>(blk) * 128u + lane * 4u);
+            detail::qsa::qsa_decode_int8_x4(packed, k0, k1, k2, k3);
+        }
+        const float eff_scale = (idx_dt == detail::qsa::kQsaIndexInt8Scaled)
+            ? (args.qsa_scale * __half2float(__ushort_as_half(raw_scale)))
+            : args.qsa_scale;
+        for (uint32_t qi = 0u; qi < nq; ++qi) {
+            const uint32_t qvis = __float_as_uint(s.red[qi]);
+            if (blk >= qvis) continue;
+            float total = 0.0f;
+#pragma unroll
+            for (uint32_t h = 0u; h < 4u; ++h) {
+                short4_t qv;
+                __builtin_memcpy(&qv, s.u.idx_q_grp[qi] + h * 128u + lane * 4u, sizeof(qv));
+                float dot = bf16_short(qv[0]) * k0 + bf16_short(qv[1]) * k1 +
+                            bf16_short(qv[2]) * k2 + bf16_short(qv[3]) * k3;
+                dot += __shfl_xor(dot, 16u);
+                dot += __shfl_xor(dot, 8u);
+                dot += __shfl_xor(dot, 4u);
+                dot += __shfl_xor(dot, 2u);
+                dot += __shfl_xor(dot, 1u);
+                total += fmaxf(dot, 0.0f);
+            }
+            if (lane == 0u) {
+                const float sc_val = total * eff_scale;
+                scores_base[static_cast<size_t>(qi) * row_stride + blk] =
+                    sc_val > 0.0f ? __float_as_uint(sc_val) : 0u;
+            }
+        }
+    }
+}
+
+template <bool kTreeM13 = false>
 __device__ __forceinline__ void qsa_coarse_score_rows_parallel(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -7198,7 +7314,7 @@ __device__ __forceinline__ void run_qsa_core_batch(
             ts_lo, ts_hi, 0u, ts_wave0_n,
             cta - kv_ctas, active_grid() - kv_ctas, s, tid);
     } else if (overlap_os) {
-        qsa_score_rows_parallel(
+        qsa_score_grouped_rows_parallel(
             args, ld, shared_idx_q, os_scores_buf, os_row_stride,
             os_lo, os_hi, 0u, os_wave0_n,
             cta - kv_ctas, active_grid() - kv_ctas, s, tid);
@@ -7237,12 +7353,12 @@ __device__ __forceinline__ void run_qsa_core_batch(
 
     if (os_wave0_n > 0u) {
         if (!overlap_os) {
-            qsa_score_rows_parallel(
+            qsa_score_grouped_rows_parallel(
                 args, ld, shared_idx_q, os_scores_buf, os_row_stride,
                 os_lo, os_hi, 0u, os_wave0_n, cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
         }
-        if (os_max_vis > 2048u) {
+        if (os_max_vis > 4096u || (os_max_vis > 2048u && os_wave0_n < 2u)) {
             qsa_multi_cta_topk_wave<0u>(
                 args, os_scores_buf, os_row_stride, topk_ws,
                 os_lo, os_hi, 0u, os_wave0_n, args.qsa_top_k, next_epoch, s, cta, tid);
@@ -7265,11 +7381,11 @@ __device__ __forceinline__ void run_qsa_core_batch(
         const uint32_t step = os_wave_cap > 0u ? os_wave_cap : 1u;
         for (uint32_t w0 = os_wave0_n; w0 < os_cnt; w0 += step) {
             const uint32_t wn = (os_cnt - w0) < step ? (os_cnt - w0) : step;
-            qsa_score_rows_parallel(
+            qsa_score_grouped_rows_parallel(
                 args, ld, shared_idx_q, os_scores_buf, os_row_stride,
                 os_lo, os_hi, w0, wn, cta, active_grid(), s, tid);
             grid_barrier(args.ctrl, next_epoch, tid);
-            if (os_max_vis > 2048u) {
+            if (os_max_vis > 4096u || (os_max_vis > 2048u && wn < 2u)) {
                 qsa_multi_cta_topk_wave<0u>(
                     args, os_scores_buf, os_row_stride, topk_ws,
                     os_lo, os_hi, w0, wn, args.qsa_top_k, next_epoch, s, cta, tid);

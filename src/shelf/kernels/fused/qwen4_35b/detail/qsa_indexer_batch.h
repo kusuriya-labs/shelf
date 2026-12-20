@@ -79,8 +79,14 @@ __device__ __forceinline__ void qsa_cta_local_topk_fast(
             s.u.sel_fast.pick_rem = rem - after;
         }
         lds_barrier();
-        prefix |= (s.u.sel_fast.pick_bin << shift);
+        const uint32_t pbin = s.u.sel_fast.pick_bin;
+        prefix |= (pbin << shift);
         rem = s.u.sel_fast.pick_rem;
+        if (pass < 3u && prefix > 0u && s.u.sel_fast.hist[pbin] == rem) {
+            prefix -= 1u;
+            rem = 0u;
+            break;
+        }
     }
 
     const uint32_t thresh = prefix;
@@ -132,6 +138,7 @@ __device__ __forceinline__ void qsa_cta_local_topk_fast(
         out_base += chunk_gt + chunk_eq_taken;
         eq_left -= chunk_eq_taken;
         lds_barrier();
+        if (out_base >= eff_top_k) break;
     }
     if (tid == 0u) {
         uint32_t sel_cnt = eff_top_k;
@@ -848,7 +855,7 @@ __device__ __forceinline__ void qsa_batch_prepare_and_index(
                     }
                 }
                 grid_barrier(args.ctrl, next_epoch, tid);
-            } else if (os_cnt > 16u) {
+            } else if (os_cnt > 16u || (os_max_vis <= 4096u && os_cnt >= 2u)) {
                 if (cta < os_cnt) {
                     const uint32_t m = static_cast<uint32_t>(os_rows[cta]);
                     const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;

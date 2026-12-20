@@ -537,6 +537,104 @@ void test_mtp_draft_m16_scratch_bounds_and_parity(int dev) {
         check(max_final_abs <= 0.15, "batch final_hidden_out matches sequential m=1 reference");
     }
 
+    {
+        constexpr uint32_t kRingLogicalBlocks = 24u;
+        constexpr uint32_t kRingM = 3u;
+        constexpr uint32_t kRingPosBase = 320u;
+        auto* d_bt_ring = static_cast<uint32_t*>(dev_alloc(kRingLogicalBlocks * sizeof(uint32_t)));
+        check(d_bt_ring != nullptr, "allocate ring block table");
+        if (d_bt_ring != nullptr) {
+            std::array<uint32_t, kRingLogicalBlocks> h_bt_ring{};
+            h_bt_ring[0] = 0u;
+            for (uint32_t lb = 1u; lb < kRingLogicalBlocks; ++lb) {
+                h_bt_ring[lb] = 1u;
+            }
+            check(hipMemcpy(d_bt_ring, h_bt_ring.data(), sizeof(h_bt_ring), hipMemcpyHostToDevice) == hipSuccess,
+                  "upload ring block table");
+
+            std::vector<uint8_t> init_k(kv_elems);
+            std::vector<uint8_t> init_v(kv_elems);
+            std::vector<float> init_ks(kv_scales, 0.05f);
+            std::vector<float> init_vs(kv_scales, 0.05f);
+            for (std::size_t i = 0u; i < kv_elems; ++i) {
+                init_k[i] = static_cast<uint8_t>((i * 37u + 11u) & 0x3Fu);
+                init_v[i] = static_cast<uint8_t>((i * 53u + 7u) & 0x3Fu);
+            }
+            auto upload_ring_kv = [&]() {
+                check(hipMemcpy(d_k_pool, init_k.data(), kv_elems, hipMemcpyHostToDevice) == hipSuccess &&
+                      hipMemcpy(d_v_pool, init_v.data(), kv_elems, hipMemcpyHostToDevice) == hipSuccess &&
+                      hipMemcpy(d_ks_pool, init_ks.data(), kv_scales * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                      hipMemcpy(d_vs_pool, init_vs.data(), kv_scales * sizeof(float), hipMemcpyHostToDevice) == hipSuccess,
+                      "upload ring initial FP8 KV");
+            };
+
+            auto make_ring_args = [&]() -> krn::Qwen4_35bMtpDraftArgs {
+                krn::Qwen4_35bMtpDraftArgs a = make_base_args();
+                a.block_table = d_bt_ring;
+                a.block_table_stride = kRingLogicalBlocks;
+                a.num_pages = kNumPages;
+                a.sink_tokens = 16u;
+                a.window_tokens = 16u;
+                a.kv_valid_from = kRingPosBase;
+                a.sink_valid = 1u;
+                return a;
+            };
+
+            upload_ring_kv();
+            std::vector<::shelf::bf16_t> ring_ref_wide(static_cast<std::size_t>(kRingM) * kW);
+            std::vector<::shelf::bf16_t> ring_ref_final(kH);
+            for (uint32_t m = 0u; m < kRingM; ++m) {
+                int32_t tok = h_toks[m];
+                uint32_t pos = kRingPosBase + m;
+                check(hipMemcpy(d_toks, &tok, sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                      hipMemcpy(d_pos, &pos, sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess,
+                      "upload ring seq m=1");
+                krn::Qwen4_35bMtpDraftArgs a = make_ring_args();
+                a.rows = 1u;
+                a.hidden_in = d_hidden_in + static_cast<std::size_t>(m) * kW;
+                const LaunchOutcome lo = launch_draft(a);
+                check(lo.corrupted_guard_bytes == 0u, "ring m=1 guard intact");
+                check(hipMemcpy(ring_ref_wide.data() + static_cast<std::size_t>(m) * kW, d_wide_out,
+                                kW * sizeof(::shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                      "readback ring m=1 wide");
+                if (m + 1u == kRingM) {
+                    check(hipMemcpy(ring_ref_final.data(), d_final_out,
+                                    kH * sizeof(::shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                          "readback ring m=1 final");
+                }
+            }
+
+            upload_ring_kv();
+            std::array<uint32_t, kRingM> rpos{kRingPosBase, kRingPosBase + 1u, kRingPosBase + 2u};
+            check(hipMemcpy(d_toks, h_toks.data(), kRingM * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_pos, rpos.data(), kRingM * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess,
+                  "upload ring batch tokens/positions");
+            krn::Qwen4_35bMtpDraftArgs a = make_ring_args();
+            a.rows = kRingM;
+            const LaunchOutcome lo = launch_draft(a);
+            std::vector<::shelf::bf16_t> ring_got_wide(static_cast<std::size_t>(kRingM) * kW);
+            std::vector<::shelf::bf16_t> ring_got_final(kH);
+            check(hipMemcpy(ring_got_wide.data(), d_wide_out,
+                            ring_got_wide.size() * sizeof(::shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess &&
+                  hipMemcpy(ring_got_final.data(), d_final_out,
+                            kH * sizeof(::shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess,
+                  "readback ring batch outputs");
+            double r_wide_abs = 0.0;
+            double r_final_abs = 0.0;
+            for (std::size_t i = 0u; i < ring_got_wide.size(); ++i) {
+                r_wide_abs = std::max(r_wide_abs, static_cast<double>(std::fabs(bf2f(ring_got_wide[i]) - bf2f(ring_ref_wide[i]))));
+            }
+            for (std::size_t i = 0u; i < kH; ++i) {
+                r_final_abs = std::max(r_final_abs, static_cast<double>(std::fabs(bf2f(ring_got_final[i]) - bf2f(ring_ref_final[i]))));
+            }
+            std::printf("mtp_draft ring_wrap m=%u wide_max_abs=%.6f final_max_abs=%.6f\n",
+                        kRingM, r_wide_abs, r_final_abs);
+            check(lo.corrupted_guard_bytes == 0u, "ring batch guard intact");
+            check(r_wide_abs <= 0.15, "ring batch wide_hidden_out matches sequential m=1 reference");
+            check(r_final_abs <= 0.15, "ring batch final_hidden_out matches sequential m=1 reference");
+        }
+    }
+
     cleanup();
 }
 
