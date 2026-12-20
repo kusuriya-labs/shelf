@@ -950,7 +950,7 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         "prompt_tokens", "prompt_len", "max_new_tokens", "gen",
         "prompt_file", "input_ids_file", "tokens_file", "token_file", "tokens_offset",
         "unique_prompts", "warmup", "repeats", "runs", "min_tok_s_per_user",
-        "temperature", "top_p", "top_k", "seed", "ignore_eos",
+        "temperature", "top_p", "min_p", "top_k", "seed", "ignore_eos",
         "prefill_chunk", "max_seq_len", "max_num_batched_tokens",
         "prefill_decode_interval", "prefix_cache",
         "mtp_drafts", "mtp_window", "mtp_sink",
@@ -1108,6 +1108,14 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
             return false;
         }
         sv.top_p = static_cast<float>(p);
+    }
+    if (obj.contains("min_p")) {
+        double p = 0.0;
+        if (!json_get_double(obj["min_p"], p) || p < 0.0 || p > 1.0) {
+            error = ctx + " (serve): invalid 'min_p'";
+            return false;
+        }
+        sv.min_p = static_cast<float>(p);
     }
     if (obj.contains("top_k")) {
         if (!json_get_int(obj["top_k"], sv.top_k) || sv.top_k < 0) {
@@ -1329,7 +1337,7 @@ bool parse_shorthand_to_json(const std::string& raw, json& out, std::string& err
                 "dflash2_adaptive", "dfly_adaptive"
             };
             static const std::set<std::string> kDoubleKeys = {
-                "loop_cd_alpha", "min_tok_s_per_user", "temperature", "top_p"
+                "loop_cd_alpha", "min_tok_s_per_user", "temperature", "top_p", "min_p"
             };
             if (key == "concurrencies") {
                 std::vector<int> list;

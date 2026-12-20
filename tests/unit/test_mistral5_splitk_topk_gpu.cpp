@@ -1106,6 +1106,155 @@ int test_gpu_gumbel_coupled_sampling(TestCtx& ctx, hipStream_t stream) {
     return 0;
 }
 
+int test_gpu_top_p_sampling(TestCtx& ctx, hipStream_t stream) {
+    constexpr std::uint32_t kRows = 10u;
+    constexpr std::uint32_t kVocab = 262144u;
+    std::vector<float> h_logits(static_cast<std::size_t>(kRows) * kVocab, -14.0f);
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        float* row = h_logits.data() + static_cast<std::size_t>(r) * kVocab;
+        for (std::uint32_t v = 0u; v < kVocab; ++v) {
+            if ((v & 4095u) == 11u) {
+                row[v] = -std::numeric_limits<float>::infinity();
+            } else {
+                const std::uint32_t h = ((v + r * 997u) * 2654435761u) >> 16u;
+                row[v] = -14.0f + static_cast<float>(h & 255u) * 0.035f;
+            }
+        }
+        if (r == 8u || r == 9u) {
+            std::fill(row, row + kVocab, -std::numeric_limits<float>::infinity());
+            if (r == 8u) {
+                row[100] = 1.0f;
+                row[101] = 0.0f;
+                row[102] = -0.0f;
+                row[103] = -0.0f;
+                row[104] = -1.0f;
+                row[105] = -2.0f;
+                row[106] = -3.0f;
+            } else {
+                row[200] = -1.0f;
+                row[201] = -2.0f;
+                row[202] = -3.0f;
+                row[203] = -4.0f;
+                row[204] = -5.0f;
+            }
+            continue;
+        }
+        row[1000u + r * 13u] = 14.5f;
+        row[5000u + r * 17u] = 14.0f;
+        row[10000u + r * 19u] = 13.5f;
+        row[20000u + r * 23u] = 13.0f;
+        row[30000u + r * 29u] = 12.0f;
+        if (r == 2u) {
+            row[100] = 16.0f;
+            row[200] = 16.0f;
+            row[300] = 15.9f;
+            row[400] = 15.8f;
+        } else if (r == 4u) {
+            row[500] = 16.0f;
+            row[600] = 16.0f;
+            row[700] = 15.5f;
+        }
+    }
+
+    const std::array<float, kRows> temperatures{1.0f, 0.7f, 1.0f, 0.5f, 1.0f, 2.0f, 1.0f, 0.7f, 1.0f, 0.7f};
+    const std::array<float, kRows> top_ps{0.95f, 0.01f, 0.8f, 0.5f, 0.99f, 0.2f, 0.95f, 0.01f, 0.65f, 0.99f};
+    const std::array<float, kRows> min_ps{0.0f, 0.0f, 0.5f, 0.05f, 1.0f, 0.0f, 0.005f, 0.5f, 0.0f, 0.05f};
+    std::array<shelf::scheduling::SamplingConfig, kRows> configs{};
+    TopPSamplingBatchParams params{};
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        configs[r].temperature = temperatures[r];
+        configs[r].top_p = top_ps[r];
+        configs[r].min_p = min_ps[r];
+        configs[r].top_k = 0u;
+        configs[r].seed = 42u + r * 101u;
+        const float* row = h_logits.data() + static_cast<std::size_t>(r) * kVocab;
+        float lmax = -std::numeric_limits<float>::infinity();
+        std::int32_t first = -1;
+        for (std::uint32_t v = 0u; v < kVocab; ++v) {
+            if (!std::isfinite(row[v])) continue;
+            if (first < 0 || row[v] > lmax) {
+                lmax = row[v];
+                first = static_cast<std::int32_t>(v);
+            }
+        }
+        params.lmax[r] = lmax;
+        params.first_id[r] = first;
+        params.temperature[r] = configs[r].temperature;
+        params.top_p[r] = configs[r].top_p;
+        params.min_p[r] = configs[r].min_p;
+        params.seed[r] = configs[r].seed;
+        params.sample_index[r] = r;
+    }
+
+    float* d_logits = nullptr;
+    float* d_vals = nullptr;
+    std::int32_t* d_ids = nullptr;
+    HIP_OK(hipMalloc(&d_logits, h_logits.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&d_vals, kRows * sizeof(float)));
+    HIP_OK(hipMalloc(&d_ids, kRows * sizeof(std::int32_t)));
+    HIP_OK(hipMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(launch_top_p_sample_f32(d_logits, d_vals, d_ids, kRows, kVocab, params, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    std::array<float, kRows> gpu_vals{};
+    std::array<std::int32_t, kRows> gpu_ids{};
+    HIP_OK(hipMemcpy(gpu_vals.data(), d_vals, sizeof(gpu_vals), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(gpu_ids.data(), d_ids, sizeof(gpu_ids), hipMemcpyDeviceToHost));
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        std::int32_t expected = -1;
+        const auto status = shelf::runtime::sample_gumbel_coupled_host(
+            h_logits.data() + static_cast<std::size_t>(r) * kVocab,
+            kVocab, configs[r], r, expected);
+        ctx.check(status.ok(), "Top-P CPU reference succeeds row=" + std::to_string(r));
+        ctx.check(gpu_ids[r] == expected,
+                  "Top-P GPU matches CPU row=" + std::to_string(r) +
+                  " got=" + std::to_string(gpu_ids[r]) + " expected=" + std::to_string(expected));
+        ctx.check(std::isfinite(gpu_vals[r]), "Top-P GPU score is finite row=" + std::to_string(r));
+    }
+    HIP_OK(launch_argmax_f32(d_logits, d_vals, d_ids, kRows, kVocab, 0u, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    HIP_OK(hipMemcpy(gpu_ids.data(), d_ids, sizeof(gpu_ids), hipMemcpyDeviceToHost));
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        const float* row = h_logits.data() + static_cast<std::size_t>(r) * kVocab;
+        std::int32_t expected = -1;
+        float max = -std::numeric_limits<float>::infinity();
+        for (std::uint32_t v = 0u; v < kVocab; ++v) {
+            if (!std::isfinite(row[v])) continue;
+            if (expected < 0 || row[v] > max) {
+                max = row[v];
+                expected = static_cast<std::int32_t>(v);
+            }
+        }
+        ctx.check(gpu_ids[r] == expected,
+                  "Top-P argmax ignores negative-infinity masks row=" + std::to_string(r));
+    }
+    for (std::uint64_t sample = 0u; sample < 16u; ++sample) {
+        params.sample_index[8] = sample;
+        params.sample_index[9] = sample + 1000u;
+        HIP_OK(launch_top_p_sample_f32(d_logits, d_vals, d_ids, kRows, kVocab, params, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipMemcpy(gpu_ids.data(), d_ids, sizeof(gpu_ids), hipMemcpyDeviceToHost));
+        for (std::uint32_t r = 8u; r < kRows; ++r) {
+            std::int32_t expected = -1;
+            const auto status = shelf::runtime::sample_gumbel_coupled_host(
+                h_logits.data() + static_cast<std::size_t>(r) * kVocab,
+                kVocab, configs[r], params.sample_index[r], expected);
+            ctx.check(status.ok(), "Top-P edge CPU reference succeeds row=" + std::to_string(r));
+            ctx.check(gpu_ids[r] == expected,
+                      "Top-P signed-zero/negative parity row=" + std::to_string(r) +
+                      " sample=" + std::to_string(sample) +
+                      " got=" + std::to_string(gpu_ids[r]) + " expected=" + std::to_string(expected));
+        }
+    }
+    ctx.check(launch_top_p_sample_f32(
+                  d_logits, d_vals, d_ids, kMistral5GpuGumbelMaxRows + 1u,
+                  kVocab, params, stream) == hipErrorInvalidValue,
+              "Top-P rejects rows above the batch contract");
+    HIP_OK(hipFree(d_logits));
+    HIP_OK(hipFree(d_vals));
+    HIP_OK(hipFree(d_ids));
+    return 0;
+}
+
 int test_and_bench_rotg4_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) {
     constexpr std::uint32_t kHeads = 16u;
     constexpr std::uint32_t kDim = 256u;
@@ -3576,6 +3725,7 @@ int main(int argc, char** argv) {
     if (test_and_bench_multicta_topk(ctx, stream, run_bench) != 0) return 1;
     if (test_and_bench_dcp_packed_merge(ctx, stream, run_bench) != 0) return 1;
     if (test_gpu_gumbel_coupled_sampling(ctx, stream) != 0) return 1;
+    if (test_gpu_top_p_sampling(ctx, stream) != 0) return 1;
     if (test_and_bench_rotg4_mqa(ctx, stream, run_bench) != 0) return 1;
     if (test_mtp_round_kernels(ctx, stream, run_bench) != 0) return 1;
     if (test_exl3_moe_wmma_p2p(ctx, stream, run_bench) != 0) return 1;

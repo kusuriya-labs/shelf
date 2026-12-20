@@ -3277,13 +3277,23 @@ Status Executor::rollback_mtp_seq_len(std::uint32_t committed_mtp_len) {
     return Status::make_ok();
 }
 
-bool Executor::gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) noexcept {
+bool gpu_gumbel_row_eligible_for_topology(
+    const runtime::SamplingConfig& sampling,
+    std::uint32_t tp_size,
+    bool p2p_enabled) noexcept {
     if (sampling.presence_penalty != 0.0f) return false;
     if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.0f) return false;
     if (sampling.temperature == 0.0f) return true;
+    if (sampling.top_p < 1.0f && tp_size > 1u && !p2p_enabled) return false;
     return sampling.top_k == 0u &&
-           std::isfinite(sampling.top_p) && sampling.top_p == 1.0f &&
+           std::isfinite(sampling.top_p) && sampling.top_p > 0.0f && sampling.top_p <= 1.0f &&
            std::isfinite(sampling.min_p) && sampling.min_p >= 0.0f && sampling.min_p <= 1.0f;
+}
+
+bool Executor::gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) noexcept {
+    if (residency_ == nullptr) return false;
+    return gpu_gumbel_row_eligible_for_topology(
+        sampling, residency_->tp_size, residency_->p2p_enabled);
 }
 
 Status Executor::sample_rows_gpu_gumbel_coupled(
@@ -3292,7 +3302,251 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
     std::span<const std::uint64_t> sample_indices,
     std::span<std::int32_t> out_tokens,
     std::span<const float> precomputed_lmax) {
-    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows || rows > residency_->ranks[0].ws.logits_max_rows ||
+    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
+        samplings.size() < rows || sample_indices.size() < rows || out_tokens.size() < rows ||
+        (!precomputed_lmax.empty() && precomputed_lmax.size() != rows)) {
+        return sample_rows_gpu_gumbel_coupled_legacy(
+            rows, samplings, sample_indices, out_tokens, precomputed_lmax);
+    }
+    bool need_top_p = false;
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        if (samplings[r].temperature > 0.0f && samplings[r].top_p < 1.0f) {
+            need_top_p = true;
+            break;
+        }
+    }
+    if (!need_top_p) {
+        return sample_rows_gpu_gumbel_coupled_legacy(
+            rows, samplings, sample_indices, out_tokens, precomputed_lmax);
+    }
+
+    auto run_runs = [&](bool top_p_rows) -> Status {
+        std::vector<std::uint32_t> run;
+        auto flush = [&]() -> Status {
+            if (run.empty()) return Status::make_ok();
+            const std::uint32_t count = static_cast<std::uint32_t>(run.size());
+            const std::uint32_t row_offset = run.front();
+            std::vector<runtime::SamplingConfig> configs;
+            std::vector<std::uint64_t> indices;
+            std::vector<std::int32_t> tokens(count);
+            std::vector<float> lmax;
+            configs.reserve(count);
+            indices.reserve(count);
+            if (!precomputed_lmax.empty()) lmax.reserve(count);
+            for (const std::uint32_t r : run) {
+                configs.push_back(samplings[r]);
+                indices.push_back(sample_indices[r]);
+                if (!precomputed_lmax.empty()) lmax.push_back(precomputed_lmax[r]);
+            }
+            Status st = top_p_rows
+                ? sample_rows_gpu_top_p(count, configs, indices, tokens, row_offset)
+                : sample_rows_gpu_gumbel_coupled_legacy(
+                      count, configs, indices, tokens,
+                      precomputed_lmax.empty() ? std::span<const float>{} : std::span<const float>(lmax),
+                      row_offset);
+            if (!st.ok()) return st;
+            for (std::size_t i = 0u; i < run.size(); ++i) out_tokens[run[i]] = tokens[i];
+            run.clear();
+            return Status::make_ok();
+        };
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            const bool selected = (samplings[r].temperature > 0.0f && samplings[r].top_p < 1.0f) == top_p_rows;
+            if (!selected) continue;
+            if (!run.empty() && r != run.back() + 1u) {
+                Status st = flush();
+                if (!st.ok()) return st;
+            }
+            run.push_back(r);
+        }
+        return flush();
+    };
+
+    Status st = run_runs(false);
+    if (!st.ok()) return st;
+    return run_runs(true);
+}
+
+Status Executor::ensure_top_p_workspace(std::uint32_t rows) {
+    if (residency_->tp_size == 1u) return Status::make_ok();
+    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
+        rows > residency_->ranks[0].ws.max_batch_rows) {
+        return Status::invalid_argument("mistral5: invalid Top-P workspace rows", __FILE__, __LINE__);
+    }
+    if (residency_->top_p_logits_f32 != nullptr && residency_->top_p_logits_rows >= rows) {
+        return Status::make_ok();
+    }
+    RankResidency& rr = residency_->ranks[0];
+    Status st = hip_check(hipSetDevice(rr.device_id), "mistral5: Top-P device select", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    st = hip_check(hipStreamSynchronize(rr.stream), "mistral5: Top-P workspace drain", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    const std::size_t bytes = static_cast<std::size_t>(rows) * residency_->config.vocab_size * sizeof(float);
+    void* allocation = nullptr;
+    const hipError_t alloc_err = hipMalloc(&allocation, bytes);
+    if (alloc_err != hipSuccess) {
+        return Status::hip_error("mistral5: hipMalloc Top-P logits failed", hipGetErrorString(alloc_err), __FILE__, __LINE__);
+    }
+    if (residency_->top_p_logits_f32 != nullptr) {
+        const hipError_t free_err = hipFree(residency_->top_p_logits_f32);
+        if (free_err != hipSuccess) {
+            (void)hipFree(allocation);
+            return Status::hip_error("mistral5: hipFree old Top-P logits failed", hipGetErrorString(free_err), __FILE__, __LINE__);
+        }
+    }
+    residency_->top_p_logits_f32 = static_cast<float*>(allocation);
+    residency_->top_p_logits_rows = rows;
+    return Status::make_ok();
+}
+
+Status Executor::sample_rows_gpu_top_p(
+    std::uint32_t rows,
+    std::span<const runtime::SamplingConfig> samplings,
+    std::span<const std::uint64_t> sample_indices,
+    std::span<std::int32_t> out_tokens,
+    std::uint32_t row_offset) {
+    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
+        row_offset > residency_->ranks[0].ws.logits_max_rows ||
+        rows > residency_->ranks[0].ws.logits_max_rows - row_offset ||
+        samplings.size() < rows || sample_indices.size() < rows || out_tokens.size() < rows) {
+        return Status::invalid_argument("mistral5: invalid GPU Top-P batch size", __FILE__, __LINE__);
+    }
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        const auto& sampling = samplings[r];
+        if (!(sampling.temperature > 0.0f) || !std::isfinite(sampling.temperature) ||
+            sampling.top_k != 0u || !(sampling.top_p > 0.0f && sampling.top_p < 1.0f) ||
+            !std::isfinite(sampling.top_p) || !std::isfinite(sampling.min_p) ||
+            sampling.min_p < 0.0f || sampling.min_p > 1.0f) {
+            return Status::invalid_argument("mistral5: invalid GPU Top-P sampling config", __FILE__, __LINE__);
+        }
+    }
+
+    RankResidency& rr0 = residency_->ranks[0];
+    Status st = Status::make_ok();
+    if (residency_->tp_size > 1u) {
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: Top-P rank drain", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+        st = ensure_top_p_workspace(rows);
+        if (!st.ok()) return st;
+        st = hip_check(hipSetDevice(rr0.device_id), "mistral5: Top-P rank 0 device", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        float* full = residency_->top_p_logits_f32;
+        const std::size_t full_vocab = residency_->config.vocab_size;
+        // Rank shards are [row][local_vocab], but the gather buffer is [row][full_vocab].
+        // Copy each row separately so rank shards cannot overwrite the next row.  Peer
+        // ranks push from their own stream: destination-side hipMemcpyPeerAsync can
+        // stall the R9700 ring, while the existing P2P push kernels are the supported path.
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            const std::size_t bytes = static_cast<std::size_t>(rr.tp.local_vocab_size) * sizeof(float);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                const float* src = rr.ws.logits_f32 +
+                    static_cast<std::size_t>(row_offset + r) * rr.tp.local_vocab_size;
+                float* dst = full + static_cast<std::size_t>(r) * full_vocab + rr.tp.vocab_offset;
+                const hipError_t err = rank == 0u
+                    ? hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, rr.stream)
+                    : launch_p2p_copy_bytes(dst, src, bytes, rr.stream);
+                Status s = hip_check(err, "mistral5: Top-P gather logits", __FILE__, __LINE__);
+                if (!s.ok()) return s;
+            }
+            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: Top-P gather sync", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+    }
+
+    const std::uint32_t vocab = residency_->config.vocab_size;
+    if (residency_->tp_size == 1u && rr0.tp.local_vocab_size != vocab) {
+        return Status::invalid_state("mistral5: Top-P requires a full vocabulary shard", __FILE__, __LINE__);
+    }
+    const float* full_logits = residency_->tp_size == 1u
+        ? rr0.ws.logits_f32 + static_cast<std::size_t>(row_offset) * vocab
+        : residency_->top_p_logits_f32;
+    st = hip_check(hipSetDevice(rr0.device_id), "mistral5: Top-P sample device", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    const std::size_t scratch_bytes =
+        static_cast<std::size_t>(rr0.ws.max_batch_rows) *
+        std::max<std::size_t>(residency_->config.dim, residency_->config.moe.expert_latent_dim) *
+        sizeof(bf16_t);
+    float* max_vals = rr0.ws.tp_argmax_vals;
+    std::int32_t* status = rr0.ws.tp_argmax_ids;
+    st = hip_check(
+        launch_row_max_validate_f32(
+            full_logits, max_vals, status, rows, vocab, rr0.stream,
+            rr0.ws.tp_reduce_buf, scratch_bytes),
+        "mistral5: Top-P row max", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    float* argmax_vals = reinterpret_cast<float*>(rr0.ws.tp_reduce_buf);
+    std::int32_t* argmax_ids = reinterpret_cast<std::int32_t*>(argmax_vals + rows);
+    st = hip_check(
+        launch_argmax_f32(full_logits, argmax_vals, argmax_ids, rows, vocab, 0u, rr0.stream),
+        "mistral5: Top-P first id", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+
+    std::vector<float> host_max(rows);
+    std::vector<std::int32_t> host_status(rows);
+    std::vector<std::int32_t> host_first(rows);
+    st = hip_check(
+        hipMemcpyAsync(host_max.data(), max_vals, rows * sizeof(float), hipMemcpyDeviceToHost, rr0.stream),
+        "mistral5: Top-P D2H max", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    st = hip_check(
+        hipMemcpyAsync(host_status.data(), status, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr0.stream),
+        "mistral5: Top-P D2H status", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    st = hip_check(
+        hipMemcpyAsync(host_first.data(), argmax_ids, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr0.stream),
+        "mistral5: Top-P D2H first", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    st = hip_check(hipStreamSynchronize(rr0.stream), "mistral5: Top-P prepare sync", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        if (host_status[r] < 0 || host_status[r] == 0 || !std::isfinite(host_max[r]) || host_first[r] < 0) {
+            return Status::invalid_argument("no finite logits available for Top-P sampling", __FILE__, __LINE__);
+        }
+    }
+
+    TopPSamplingBatchParams params{};
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        params.lmax[r] = host_max[r];
+        params.first_id[r] = host_first[r];
+        params.temperature[r] = samplings[r].temperature;
+        params.top_p[r] = samplings[r].top_p;
+        params.min_p[r] = samplings[r].min_p;
+        params.seed[r] = samplings[r].seed;
+        params.sample_index[r] = sample_indices[r];
+    }
+    st = hip_check(
+        launch_top_p_sample_f32(full_logits, max_vals, status, rows, vocab, params, rr0.stream),
+        "mistral5: Top-P sample kernel", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    std::vector<std::int32_t> gpu_ids(rows);
+    st = hip_check(
+        hipMemcpyAsync(gpu_ids.data(), status, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr0.stream),
+        "mistral5: Top-P D2H ids", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    st = hip_check(hipStreamSynchronize(rr0.stream), "mistral5: Top-P sample sync", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        if (gpu_ids[r] < 0 || gpu_ids[r] >= static_cast<std::int32_t>(vocab)) {
+            return Status::invalid_state("mistral5: GPU Top-P sampling selected no token", __FILE__, __LINE__);
+        }
+        out_tokens[r] = gpu_ids[r];
+    }
+    return Status::make_ok();
+}
+
+Status Executor::sample_rows_gpu_gumbel_coupled_legacy(
+    std::uint32_t rows,
+    std::span<const runtime::SamplingConfig> samplings,
+    std::span<const std::uint64_t> sample_indices,
+    std::span<std::int32_t> out_tokens,
+    std::span<const float> precomputed_lmax,
+    std::uint32_t row_offset) {
+    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
+        row_offset > residency_->ranks[0].ws.logits_max_rows ||
+        rows > residency_->ranks[0].ws.logits_max_rows - row_offset ||
         samplings.size() < rows || sample_indices.size() < rows || out_tokens.size() < rows) {
         return Status::invalid_argument("mistral5: invalid GPU gumbel batch size", __FILE__, __LINE__);
     }
@@ -3318,9 +3572,11 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
         std::array<std::array<std::int32_t, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_stat{};
         Status st = team_->run([&](std::uint32_t rank) -> Status {
             RankResidency& rr = residency_->ranks[rank];
+            const float* logits = rr.ws.logits_f32 +
+                static_cast<std::size_t>(row_offset) * rr.tp.local_vocab_size;
             Status s = hip_check(
                 launch_row_max_validate_f32(
-                    rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                    logits, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
                     rows, rr.tp.local_vocab_size, rr.stream, rr.ws.tp_reduce_buf, scratch_bytes),
                 "mistral5: row_max_validate_f32", __FILE__, __LINE__);
             if (!s.ok()) return s;
@@ -3371,9 +3627,11 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
     std::array<std::array<std::int32_t, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_id{};
     Status st = team_->run([&](std::uint32_t rank) -> Status {
         RankResidency& rr = residency_->ranks[rank];
+        const float* logits = rr.ws.logits_f32 +
+            static_cast<std::size_t>(row_offset) * rr.tp.local_vocab_size;
         Status s = hip_check(
             launch_gumbel_coupled_sample_f32(
-                rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                logits, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
                 rows, rr.tp.local_vocab_size, rr.tp.vocab_offset, params, rr.stream,
                 rr.ws.tp_reduce_buf, scratch_bytes),
             "mistral5: gumbel_coupled_sample_f32", __FILE__, __LINE__);
@@ -3548,7 +3806,8 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     std::uint32_t planned_k = 0u;
     if (mtp_enabled() && mtp_synced_ && max_remaining_tokens > 1u && cur_seq + 1u < max_seq) {
         const std::array<runtime::SpecSessionBudgetState, 1u> sess_arr{budget_state_};
-        const DynKPlan plan = plan_mistral5_dyn_k(sess_arr, dyn_k_policy_);
+        const DynKPlan plan = plan_mistral5_dyn_k(
+            sess_arr, dyn_k_policy_, residency_->ranks[0].ws.logits_max_rows);
         planned_k = plan.per_session_k[0];
         const std::uint32_t max_fit = std::min<std::uint32_t>({
             resolved_mtp_drafts_,
@@ -4424,7 +4683,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
             outputs[l].emitted_tokens.push_back(best_id);
         }
     } else if (B <= kMistral5GpuGumbelMaxRows &&
-               std::all_of(lanes.begin(), lanes.end(), [](const auto& lane) {
+               std::all_of(lanes.begin(), lanes.end(), [this](const auto& lane) {
                    return lane.context.mask.empty() && gpu_gumbel_row_eligible(lane.sampling);
                })) {
         std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
@@ -4526,11 +4785,12 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         ? std::min(residency_->ranks[0].ws.max_batch_rows, kMistral5MaxBatchRows)
         : std::min({residency_->ranks[0].ws.max_batch_rows, kMistral5MaxBatchRows,
                     residency_->ranks[0].ws.logits_max_rows});
-    const std::uint32_t max_k_by_batch = (max_verify_rows / B > 0u) ? (max_verify_rows / B - 1u) : 0u;
+    const std::uint32_t max_k_by_batch = mistral5_draft_k_cap(B, max_verify_rows);
     std::uint32_t target_k = resolved_mtp_drafts_;
     if (B >= 2u && dyn_k_policy_.enabled) {
         target_k = std::min(resolved_mtp_drafts_, (B == 2u || (B >= 6u && B <= 8u)) ? 1u : 2u);
     }
+    target_k = std::min(target_k, max_k_by_batch);
 
     std::array<std::uint32_t, kMistral5MaxConcurrentRequests> lane_k{};
     std::uint32_t max_lane_k = 0u;
@@ -4540,7 +4800,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         if (slot.mtp_synced && lanes[l].context.mask.empty() && lanes[l].max_remaining_tokens > 1u && slot.seq_len + 1u < max_seq) {
             if (B == 1u && dyn_k_policy_.enabled) {
                 const std::array<runtime::SpecSessionBudgetState, 1u> sess_arr{slot.budget_state};
-                pk = plan_mistral5_dyn_k(sess_arr, dyn_k_policy_).per_session_k[0];
+                pk = plan_mistral5_dyn_k(sess_arr, dyn_k_policy_, max_verify_rows).per_session_k[0];
             } else {
                 pk = target_k;
             }
@@ -4578,7 +4838,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         if (!st.ok()) return st;
     }
 
-    if (max_lane_k == 0u && (all_greedy || verify_budget_) &&
+    if (max_lane_k == 0u &&
         std::none_of(catch_up.begin(), catch_up.end(), [](bool v) { return v; })) {
         auto ar_res = batched_ar_decode_step(lanes);
         if (!ar_res.ok()) return ar_res.status();

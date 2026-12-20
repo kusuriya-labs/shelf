@@ -434,6 +434,7 @@ bool run_serve_batch_standard(shelf::engine::ComputeSession& session,
         req.ignore_eos = sv.ignore_eos;
         req.sampling.temperature = sv.temperature;
         req.sampling.top_p = sv.top_p;
+        req.sampling.min_p = sv.min_p;
         req.sampling.top_k = static_cast<uint32_t>(sv.top_k);
         req.sampling.seed = sv.seed;
         lane.submitted_at = Clock::now();

@@ -98,10 +98,14 @@ class ServerMtpDefaultTest(unittest.TestCase):
             model = self._write_cfg(Path(tmp), "m5", {
                 "model_type": "mistral5", "mtp": {"n_layers": 1, "depth": 3},
             })
-            default_opts = server.parse_args(["--model-dir", str(model), "--max-concurrent-requests", "16"])
+            default_opts = server.parse_args(["--model-dir", str(model), "--max-concurrent-requests", "32"])
             default_opts.compute = "shelf-compute"
             default_argv = server.build_compute_argv(default_opts)
-            self.assertEqual(default_argv[default_argv.index("--max-concurrent-requests") + 1], "16")
+            self.assertEqual(default_argv[default_argv.index("--max-concurrent-requests") + 1], "32")
+            too_many = server.parse_args(["--model-dir", str(model), "--max-concurrent-requests", "33"])
+            too_many.compute = "shelf-compute"
+            with self.assertRaisesRegex(SystemExit, "1〜32"):
+                server.build_compute_argv(too_many)
             self.assertEqual(default_argv[default_argv.index("--kv-cache-dtype") + 1], "auto")
             self.assertEqual(default_argv[default_argv.index("--max-seq-len") + 1], "auto")
             self.assertNotIn("--mtp", default_argv)
@@ -149,7 +153,7 @@ class ServerMtpDefaultTest(unittest.TestCase):
             self.assertIn("--mtp", k2_argv)
             self.assertEqual(k2_argv[k2_argv.index("--mtp-drafts") + 1], "2")
 
-            default_opts.max_concurrent_requests = 17
+            default_opts.max_concurrent_requests = 33
             with self.assertRaises(SystemExit):
                 server.build_compute_argv(default_opts)
             default_opts.max_concurrent_requests = 1

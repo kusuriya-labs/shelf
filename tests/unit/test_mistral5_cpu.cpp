@@ -2922,6 +2922,93 @@ int main(int argc, char** argv) {
             ctx.check(p16.ar_fallback && sum16 == 0u,
                       "S4 Dyn-K c=16 cleanly falls back to AR (K=0, zero overhead)");
 
+            std::vector<shelf::runtime::SpecSessionBudgetState> s17(17u);
+            const auto p17 = plan_mistral5_dyn_k(s17, pol);
+            std::uint64_t sum17 = 0u;
+            for (const auto k : p17.per_session_k) sum17 += k;
+            ctx.check(!p17.ar_fallback && sum17 == 34u && p17.budget_plan.total_rows == 51u,
+                      "S4 Dyn-K c=17 keeps K=2 within 64 rows");
+
+            std::vector<shelf::runtime::SpecSessionBudgetState> s32(32u);
+            const auto p32 = plan_mistral5_dyn_k(s32, pol);
+            std::uint64_t sum32 = 0u;
+            for (const auto k : p32.per_session_k) sum32 += k;
+            ctx.check(!p32.ar_fallback && sum32 == 32u && p32.budget_plan.total_rows == 64u &&
+                      std::all_of(p32.per_session_k.begin(), p32.per_session_k.end(),
+                                  [](std::uint32_t k) { return k == 1u; }),
+                      "S4 Dyn-K c=32 uses K=1 and exactly 64 verify rows");
+            auto fixed_pol = pol;
+            fixed_pol.enabled = false;
+            const auto fixed32 = plan_mistral5_dyn_k(s32, fixed_pol);
+            ctx.check(fixed32.budget_plan.total_rows == 64u &&
+                      std::all_of(fixed32.per_session_k.begin(), fixed32.per_session_k.end(),
+                                  [](std::uint32_t k) { return k == 1u; }),
+                      "S4 fixed K c=32 is capped at K=1 without AR fallback");
+            ctx.check(mistral5_draft_k_cap(16u, 17u) == 0u &&
+                      mistral5_draft_k_cap(16u, 64u) == 3u &&
+                      mistral5_draft_k_cap(17u, 64u) == 2u &&
+                      mistral5_draft_k_cap(32u, 64u) == 1u &&
+                      mistral5_draft_k_cap(33u, 64u) == 0u,
+                      "S4 row-budget cap applies to every batch size");
+            const auto fixed16_limited = plan_mistral5_dyn_k(s16, fixed_pol, 17u);
+            ctx.check(fixed16_limited.ar_fallback && fixed16_limited.budget_plan.total_rows == 16u &&
+                      std::all_of(fixed16_limited.per_session_k.begin(), fixed16_limited.per_session_k.end(),
+                                  [](std::uint32_t k) { return k == 0u; }),
+                      "S4 fixed K c=16 with 17 rows falls back instead of zero-draft verify");
+            const auto fixed16_full = plan_mistral5_dyn_k(s16, fixed_pol, 64u);
+            ctx.check(!fixed16_full.ar_fallback && fixed16_full.budget_plan.total_rows == 64u &&
+                      std::all_of(fixed16_full.per_session_k.begin(), fixed16_full.per_session_k.end(),
+                                  [](std::uint32_t k) { return k == 3u; }),
+                      "S4 fixed K c=16 retains K=3 with 64 rows");
+            const auto dyn16_limited = plan_mistral5_dyn_k(s16, pol, 17u);
+            ctx.check(dyn16_limited.ar_fallback &&
+                      std::all_of(dyn16_limited.per_session_k.begin(), dyn16_limited.per_session_k.end(),
+                                  [](std::uint32_t k) { return k == 0u; }),
+                      "S4 Dyn-K c=16 with 17 rows is consistent AR fallback");
+            std::vector<shelf::runtime::SpecSessionBudgetState> s33(33u);
+            const auto fixed33 = plan_mistral5_dyn_k(s33, fixed_pol);
+            ctx.check(fixed33.ar_fallback && fixed33.budget_plan.total_rows == 33u &&
+                      fixed33.budget_plan.speculating_sessions == 0u &&
+                      std::all_of(fixed33.per_session_k.begin(), fixed33.per_session_k.end(),
+                                  [](std::uint32_t k) { return k == 0u; }),
+                      "S4 fixed K cap=0 is consistent AR fallback");
+            std::vector<shelf::runtime::SpecSessionBudgetState> s64(64u);
+            const auto fixed64 = plan_mistral5_dyn_k(s64, fixed_pol);
+            ctx.check(fixed64.ar_fallback && fixed64.budget_plan.total_rows == 64u &&
+                      fixed64.budget_plan.speculating_sessions == 0u,
+                      "S4 fixed K cap=0 also falls back at 64 sessions");
+            auto no_draft_pol = fixed_pol;
+            no_draft_pol.max_drafts = 0u;
+            const auto no_draft = plan_mistral5_dyn_k(s32, no_draft_pol);
+            ctx.check(no_draft.ar_fallback && no_draft.budget_plan.total_rows == 32u &&
+                      no_draft.budget_plan.speculating_sessions == 0u,
+                      "S4 zero-draft plan is consistent AR fallback");
+            shelf::runtime::SamplingConfig topology{};
+            topology.temperature = 1.0f;
+            topology.top_p = 0.95f;
+            topology.min_p = 0.05f;
+            ctx.check(gpu_gumbel_row_eligible_for_topology(topology, 2u, true) &&
+                      !gpu_gumbel_row_eligible_for_topology(topology, 2u, false) &&
+                      gpu_gumbel_row_eligible_for_topology(topology, 1u, false),
+                      "S4 Top-P requires P2P only for multi-rank GPU gather");
+            Mistral5BatchDescriptor wide_desc{};
+            wide_desc.token_ids[kMistral5MaxBatchRows - 1u] = 7;
+            wide_desc.row_slot[kMistral5MaxBatchRows - 1u] = 31u;
+            wide_desc.lane_slot[kMistral5MaxConcurrentRequests - 1u] = 31u;
+            P2pAbort wide_abort{};
+            wide_abort.records[kMaxTpRanks * kMistral5MaxBatchRows - 1u].peer = 1u;
+            ctx.check(wide_desc.token_ids[kMistral5MaxBatchRows - 1u] == 7 &&
+                      wide_desc.row_slot[kMistral5MaxBatchRows - 1u] == 31u &&
+                      wide_desc.lane_slot[kMistral5MaxConcurrentRequests - 1u] == 31u &&
+                      wide_abort.records[kMaxTpRanks * kMistral5MaxBatchRows - 1u].peer == 1u,
+                      "S4 c=32 descriptors and abort records cover the full hardware boundary");
+            ctx.check(launch_p2p_copy_bytes(nullptr, nullptr, 0u, nullptr) == hipSuccess &&
+                      launch_p2p_copy_bytes(nullptr, nullptr, 16u, nullptr) == hipErrorInvalidValue,
+                      "S4 P2P copy validates empty and null buffers without launching a kernel");
+            const auto p33 = plan_mistral5_dyn_k(s33, pol);
+            ctx.check(p33.ar_fallback && p33.budget_plan.total_rows == 33u,
+                      "S4 Dyn-K rejects rows above the 64-row hardware contract");
+
             std::vector<shelf::runtime::SpecSessionBudgetState> cold(1u);
             cold[0].observe_round(0u, 3u);
             cold[0].observe_round(0u, 3u);
@@ -3297,6 +3384,23 @@ int main(int argc, char** argv) {
         ctx.check(!bounded.uses_page_table() && bounded.stats().used_pages == 0u, "CB reset returns to idle");
         ctx.check(bounded.init(1u, 64u, 16u, 1u, 4u).ok() && bounded.acquire_slot(1u, 1u).ok() &&
                   !bounded.uses_page_table(), "CB single-slot MTP uses contiguous addresses");
+        SlotPagePool wide;
+        ctx.check(!wide.init(33u, 4096u, 64u, 2u, 2048u).ok() &&
+                  wide.init(32u, 4096u, 64u, 2u, 2048u).ok() && wide.max_slots() == 32u,
+                  "CB accepts exactly 32 slots and rejects 33");
+        std::vector<std::uint32_t> wide_slots;
+        for (std::uint32_t i = 0u; i < 32u; ++i) {
+            auto slot = wide.acquire_slot(16u, 16u);
+            ctx.check(slot.ok(), "CB c=32 slot allocation");
+            if (slot.ok()) wide_slots.push_back(slot.value());
+        }
+        ctx.check(wide.active_slots() == 32u && wide_slots.size() == 32u &&
+                  !wide.can_admit(16u, 16u) && wide.slot(31u).active,
+                  "CB c=32 fills every lane without exceeding the slot pool");
+        for (const auto slot : wide_slots) ctx.check(wide.release_slot(slot).ok(), "CB c=32 release");
+        ctx.check(wide.stats().active_slots == 0u && wide.stats().used_pages == 0u,
+                  "CB c=32 releases all KV pages");
+
         ctx.check(valid_request_id(Json(0u)) && valid_request_id(Json("lane")) &&
                   !valid_request_id(Json(false)) && !valid_request_id(Json(-1)) && !valid_request_id(Json("")),
                   "CB route only valid request ids");

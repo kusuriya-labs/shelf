@@ -146,6 +146,16 @@ struct GumbelCoupledBatchParams {
     std::uint64_t sample_index[kMistral5GpuGumbelMaxRows];
 };
 
+struct TopPSamplingBatchParams {
+    float lmax[kMistral5GpuGumbelMaxRows];
+    std::int32_t first_id[kMistral5GpuGumbelMaxRows];
+    float temperature[kMistral5GpuGumbelMaxRows];
+    float top_p[kMistral5GpuGumbelMaxRows];
+    float min_p[kMistral5GpuGumbelMaxRows];
+    std::uint64_t seed[kMistral5GpuGumbelMaxRows];
+    std::uint64_t sample_index[kMistral5GpuGumbelMaxRows];
+};
+
 hipError_t launch_row_max_validate_f32(
     const float* logits,
     float* out_max,
@@ -167,6 +177,15 @@ hipError_t launch_gumbel_coupled_sample_f32(
     hipStream_t stream,
     void* scratch = nullptr,
     std::size_t scratch_bytes = 0u);
+
+hipError_t launch_top_p_sample_f32(
+    const float* logits,
+    float* out_vals,
+    std::int32_t* out_ids,
+    std::uint32_t rows,
+    std::uint32_t vocab_size,
+    const TopPSamplingBatchParams& params,
+    hipStream_t stream);
 
 struct Exl3FusedGroupItem {
     const DeviceMatrix* mat = nullptr;

@@ -162,6 +162,7 @@ void test_serve_spec_and_multigpu() {
                 "prompt_tokens": 2048,
                 "max_new_tokens": 256,
                 "min_tok_s_per_user": 10.0,
+                "min_p": 0.05,
                 "ignore_eos": true
             },
             {
@@ -201,6 +202,7 @@ void test_serve_spec_and_multigpu() {
           opts.cases[0].serve.concurrencies[2] == 8 &&
           std::fabs(opts.cases[0].serve.min_tok_s_per_user - 10.0) < 1e-9 &&
           opts.cases[0].serve.ignore_eos &&
+          std::fabs(opts.cases[0].serve.min_p - 0.05f) < 1e-9 &&
           !opts.cases[0].serve.prefix_cache,
           "serve ar sweep parsed");
     check(opts.cases[1].kind == SuiteCaseKind::Serve &&
@@ -228,13 +230,15 @@ void test_serve_spec_and_multigpu() {
         "--mtp", "--mtp-drafts", "2", "--no-ngram",
         "--ple-dir", "/models/flashnext-ple",
         "--case", "serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64",
-        "--case", "serve:mode=mtp,concurrencies=1+4,prompt_tokens=512,gen=64,min_tok_s_per_user=10.0"
+        "--case", "serve:mode=mtp,concurrencies=1+4,prompt_tokens=512,gen=64,min_tok_s_per_user=10.0,min_p=0.05"
     }, tp4, help, err) && !help, "parse tp4 cli");
     check(parse_suite_cli_cases(tp4, err), "parse tp4 cli cases");
     check(finalize_suite_options(tp4, err), "finalize tp4");
     check(tp4.tp == 4 && tp4.devices.size() == 4u, "tp4 values");
     check(tp4.cases.size() == 2u && tp4.cases[1].serve.concurrencies.size() == 2u &&
-          tp4.cases[1].serve.concurrencies[1] == 4, "shorthand concurrencies list parsed");
+          tp4.cases[1].serve.concurrencies[1] == 4 &&
+          std::fabs(tp4.cases[1].serve.min_p - 0.05f) < 1e-9,
+          "shorthand concurrencies and min_p parsed");
 
     SuiteOptions hy4;
     check(parse_cli_vec({

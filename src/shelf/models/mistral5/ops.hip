@@ -769,6 +769,13 @@ __global__ void __launch_bounds__(256) mistral5_bf16_linear_generic_kernel(
     }
 }
 
+__device__ __forceinline__ bool mistral5_argmax_better(
+    float av, std::int32_t ai, float bv, std::int32_t bi) {
+    if (ai < 0) return false;
+    if (bi < 0) return true;
+    return av > bv || (av == bv && ai < bi);
+}
+
 __global__ void __launch_bounds__(256) mistral5_argmax_f32_kernel(
     const float* __restrict__ logits,
     float* __restrict__ out_vals,
@@ -780,12 +787,17 @@ __global__ void __launch_bounds__(256) mistral5_argmax_f32_kernel(
     const std::uint32_t row = blockIdx.x;
     const float* row_ptr = logits + static_cast<std::size_t>(row) * local_vocab;
 
-    float best_v = -3.402823466e+38f;
-    std::int32_t best_i = 0x7fffffff;
+    const float neg_inf = -__uint_as_float(0x7f800000u);
+    float best_v = neg_inf;
+    std::int32_t best_i = -1;
     for (std::uint32_t i = threadIdx.x; i < local_vocab; i += blockDim.x) {
-        const float v = isfinite(row_ptr[i]) ? row_ptr[i] : __uint_as_float(0x7f800000u);
+        const float raw = row_ptr[i];
+        // Negative infinity is a masked entry, not a candidate.  NaN and
+        // positive infinity retain the existing invalid-argmax behaviour.
+        if (raw == neg_inf) continue;
+        const float v = isfinite(raw) ? raw : __uint_as_float(0x7f800000u);
         const std::int32_t gi = static_cast<std::int32_t>(vocab_offset + i);
-        if (v > best_v || (v == best_v && gi < best_i)) {
+        if (mistral5_argmax_better(v, gi, best_v, best_i)) {
             best_v = v;
             best_i = gi;
         }
@@ -794,7 +806,7 @@ __global__ void __launch_bounds__(256) mistral5_argmax_f32_kernel(
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_xor(best_v, off, 32);
         const std::int32_t oi = __shfl_xor(best_i, off, 32);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
+        if (mistral5_argmax_better(ov, oi, best_v, best_i)) {
             best_v = ov;
             best_i = oi;
         }
@@ -807,12 +819,12 @@ __global__ void __launch_bounds__(256) mistral5_argmax_f32_kernel(
     }
     __syncthreads();
     if (wid == 0u) {
-        best_v = (lane < 8u) ? s_val[lane] : -3.402823466e+38f;
-        best_i = (lane < 8u) ? s_id[lane] : 0x7fffffff;
+        best_v = (lane < 8u) ? s_val[lane] : neg_inf;
+        best_i = (lane < 8u) ? s_id[lane] : -1;
         for (int off = 4; off > 0; off >>= 1) {
             const float ov = __shfl_xor(best_v, off, 32);
             const std::int32_t oi = __shfl_xor(best_i, off, 32);
-            if (ov > best_v || (ov == best_v && oi < best_i)) {
+            if (mistral5_argmax_better(ov, oi, best_v, best_i)) {
                 best_v = ov;
                 best_i = oi;
             }
@@ -1235,6 +1247,231 @@ __global__ void __launch_bounds__(64) mistral5_gumbel_coupled_sample_f32_stage2_
         }
         out_vals[row] = best_v;
         out_ids[row] = best_i;
+    }
+}
+
+__device__ __forceinline__ std::uint32_t mistral5_sampling_key(float x) {
+    const std::uint32_t bits = x == 0.0f ? 0u : __float_as_uint(x);
+    return (bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u;
+}
+
+__device__ __forceinline__ float mistral5_sampling_key_value(std::uint32_t key) {
+    return __uint_as_float((key & 0x80000000u) ? key ^ 0x80000000u : ~key);
+}
+
+__device__ __forceinline__ double mistral5_sampling_weight(
+    float value, float lmax, float temperature) {
+    const double inv_temp = 1.0 / static_cast<double>(temperature);
+    return exp(static_cast<double>(value - lmax) * inv_temp);
+}
+
+__global__ void __launch_bounds__(256) mistral5_top_p_sample_f32_kernel(
+    const float* __restrict__ logits,
+    float* __restrict__ out_vals,
+    std::int32_t* __restrict__ out_ids,
+    std::uint32_t vocab_size,
+    TopPSamplingBatchParams params) {
+    __shared__ double s_mass[256];
+    __shared__ std::uint32_t s_count[256];
+    __shared__ std::uint32_t s_prefix;
+    __shared__ std::uint32_t s_id_prefix;
+    __shared__ std::uint32_t s_needed;
+    __shared__ double s_remaining;
+    __shared__ std::uint32_t s_bad;
+    __shared__ float s_val[8];
+    __shared__ std::int32_t s_id[8];
+
+    const std::uint32_t row = blockIdx.x;
+    const std::uint32_t tid = threadIdx.x;
+    const float* row_ptr = logits + static_cast<std::size_t>(row) * vocab_size;
+    const float lmax = params.lmax[row];
+    const float temperature = params.temperature[row];
+    const float top_p = params.top_p[row];
+    const float min_p = params.min_p[row];
+    const std::int32_t first_id = params.first_id[row];
+
+    if (tid == 0u) {
+        out_vals[row] = -3.402823466e+38f;
+        out_ids[row] = -1;
+        s_prefix = 0u;
+        s_id_prefix = 0u;
+        s_needed = 0u;
+        s_remaining = 0.0;
+        s_bad = 0u;
+    }
+    __syncthreads();
+
+    for (std::uint32_t pass = 0u; pass < 4u; ++pass) {
+        const std::uint32_t shift = 24u - pass * 8u;
+        const std::uint32_t mask = pass == 0u ? 0u : (0xffffffffu << (32u - pass * 8u));
+        s_mass[tid] = 0.0;
+        s_count[tid] = 0u;
+        __syncthreads();
+        for (std::uint32_t v = tid; v < vocab_size; v += blockDim.x) {
+            const float value = row_ptr[v];
+            if (!isfinite(value)) continue;
+            const std::uint32_t key = mistral5_sampling_key(value);
+            if ((key & mask) != s_prefix) continue;
+            const std::uint32_t digit = (key >> shift) & 255u;
+            atomicAdd(&s_mass[digit], mistral5_sampling_weight(value, lmax, temperature));
+        }
+        __syncthreads();
+        if (pass == 0u && tid == 0u) {
+            double z = 0.0;
+            for (std::uint32_t d = 0u; d < 256u; ++d) z += s_mass[d];
+            s_remaining = static_cast<double>(top_p) * z;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            double acc = 0.0;
+            double before = 0.0;
+            int selected = -1;
+            for (int d = 255; d >= 0; --d) {
+                const double mass = s_mass[d];
+                if (!(mass > 0.0)) continue;
+                if (acc + mass >= s_remaining) {
+                    selected = d;
+                    before = acc;
+                    break;
+                }
+                acc += mass;
+            }
+            if (selected < 0) {
+                acc = 0.0;
+                for (int d = 255; d >= 0; --d) {
+                    if (!(s_mass[d] > 0.0)) continue;
+                    selected = d;
+                    before = acc;
+                    break;
+                    acc += s_mass[d];
+                }
+            }
+            if (selected < 0) {
+                s_bad = 1u;
+            } else {
+                s_prefix |= static_cast<std::uint32_t>(selected) << shift;
+                s_remaining -= before;
+            }
+        }
+        __syncthreads();
+        if (s_bad) return;
+    }
+
+    if (tid == 0u) s_needed = 0u;
+    __syncthreads();
+    for (std::uint32_t v = tid; v < vocab_size; v += blockDim.x) {
+        const float value = row_ptr[v];
+        if (isfinite(value) && mistral5_sampling_key(value) == s_prefix) {
+            atomicAdd(&s_needed, 1u);
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        const std::uint32_t equal_count = s_needed;
+        const float cutoff = mistral5_sampling_key_value(s_prefix);
+        const double weight = mistral5_sampling_weight(cutoff, lmax, temperature);
+        std::uint32_t needed = 1u;
+        if (equal_count == 0u) {
+            s_bad = 1u;
+        } else if (s_remaining > 0.0 && weight > 0.0) {
+            const double raw = ceil(s_remaining / weight);
+            needed = raw <= 1.0 ? 1u : (raw >= static_cast<double>(equal_count)
+                ? equal_count : static_cast<std::uint32_t>(raw));
+        } else if (s_remaining > 0.0) {
+            needed = equal_count;
+        }
+        s_needed = needed;
+        s_id_prefix = 0u;
+    }
+    __syncthreads();
+    if (s_bad) return;
+
+    for (std::uint32_t pass = 0u; pass < 4u; ++pass) {
+        const std::uint32_t shift = 24u - pass * 8u;
+        const std::uint32_t mask = pass == 0u ? 0u : (0xffffffffu << (32u - pass * 8u));
+        s_count[tid] = 0u;
+        __syncthreads();
+        for (std::uint32_t v = tid; v < vocab_size; v += blockDim.x) {
+            const float value = row_ptr[v];
+            if (!isfinite(value) || mistral5_sampling_key(value) != s_prefix) continue;
+            if ((v & mask) != s_id_prefix) continue;
+            const std::uint32_t digit = (v >> shift) & 255u;
+            atomicAdd(&s_count[digit], 1u);
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            std::uint32_t acc = 0u;
+            int selected = -1;
+            for (std::uint32_t d = 0u; d < 256u; ++d) {
+                if (s_count[d] == 0u) continue;
+                if (acc + s_count[d] >= s_needed) {
+                    selected = static_cast<int>(d);
+                    break;
+                }
+                acc += s_count[d];
+            }
+            if (selected < 0) {
+                s_bad = 1u;
+            } else {
+                s_id_prefix |= static_cast<std::uint32_t>(selected) << shift;
+                s_needed -= acc;
+            }
+        }
+        __syncthreads();
+        if (s_bad) return;
+    }
+
+    float best_v = -3.402823466e+38f;
+    std::int32_t best_i = -1;
+    for (std::uint32_t v = tid; v < vocab_size; v += blockDim.x) {
+        const float value = row_ptr[v];
+        if (!isfinite(value)) continue;
+        const std::uint32_t key = mistral5_sampling_key(value);
+        const bool in_top_p = static_cast<std::int32_t>(v) == first_id ||
+            key > s_prefix || (key == s_prefix && v <= s_id_prefix);
+        if (!in_top_p) continue;
+        const double weight = mistral5_sampling_weight(value, lmax, temperature);
+        if (static_cast<std::int32_t>(v) != first_id && min_p > 0.0f &&
+            static_cast<float>(weight) < min_p) continue;
+        const float u = ::shelf::kernel::sampling_uniform(
+            params.seed[row], params.sample_index[row], 0u, static_cast<std::uint64_t>(v));
+        const float score = ((value - lmax) / temperature) +
+            ::shelf::kernel::sampling_gumbel(u);
+        if (gumbel_cand_better(score, static_cast<std::int32_t>(v), best_v, best_i)) {
+            best_v = score;
+            best_i = static_cast<std::int32_t>(v);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best_v, off, 32);
+        const std::int32_t oi = __shfl_xor(best_i, off, 32);
+        if (gumbel_cand_better(ov, oi, best_v, best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    const std::uint32_t wid = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    if (lane == 0u) {
+        s_val[wid] = best_v;
+        s_id[wid] = best_i;
+    }
+    __syncthreads();
+    if (wid == 0u) {
+        best_v = lane < 8u ? s_val[lane] : -3.402823466e+38f;
+        best_i = lane < 8u ? s_id[lane] : -1;
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const std::int32_t oi = __shfl_xor(best_i, off, 32);
+            if (gumbel_cand_better(ov, oi, best_v, best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_vals[row] = best_v;
+            out_ids[row] = best_i;
+        }
     }
 }
 
@@ -3248,6 +3485,25 @@ hipError_t launch_gumbel_coupled_sample_f32(
     hipLaunchKernelGGL(
         mistral5_gumbel_coupled_sample_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
         logits, out_vals, out_ids, local_vocab, vocab_offset, params);
+    return hipGetLastError();
+}
+
+hipError_t launch_top_p_sample_f32(
+    const float* logits,
+    float* out_vals,
+    std::int32_t* out_ids,
+    std::uint32_t rows,
+    std::uint32_t vocab_size,
+    const TopPSamplingBatchParams& params,
+    hipStream_t stream) {
+    if (rows == 0u || vocab_size == 0u) return hipSuccess;
+    if (rows > kMistral5GpuGumbelMaxRows || vocab_size > 0x7fffffffu ||
+        logits == nullptr || out_vals == nullptr || out_ids == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    hipLaunchKernelGGL(
+        mistral5_top_p_sample_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
+        logits, out_vals, out_ids, vocab_size, params);
     return hipGetLastError();
 }
 

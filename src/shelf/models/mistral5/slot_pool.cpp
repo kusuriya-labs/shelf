@@ -12,7 +12,7 @@ Status SlotPagePool::init(
     std::uint32_t dcp_world,
     std::uint32_t total_local_pages_per_rank) {
     if (max_slots == 0u || max_slots > kMistral5MaxConcurrentRequests) {
-        return Status::invalid_argument("mistral5: max_concurrent_requests must be in 1..16", __FILE__, __LINE__);
+        return Status::invalid_argument("mistral5: max_concurrent_requests must be in 1..32", __FILE__, __LINE__);
     }
     if (max_seq_len == 0u || max_seq_len > kMistral5MaxSeqLenCap || page_size > kMistral5MaxSeqLenCap || page_size == 0u || (page_size & (page_size - 1u)) != 0u) {
         return Status::invalid_argument("mistral5: invalid slot pool sequence/page size", __FILE__, __LINE__);

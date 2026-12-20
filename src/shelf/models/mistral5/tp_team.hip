@@ -2031,6 +2031,20 @@ bool ptrs_aligned16(const void* a, const void* b, const void* c = nullptr, const
 
 }  // namespace
 
+hipError_t launch_p2p_copy_bytes(
+    void* dst, const void* src, std::size_t bytes, hipStream_t stream) {
+    if (bytes == 0u) return hipSuccess;
+    if (dst == nullptr || src == nullptr) return hipErrorInvalidValue;
+    const bool aligned = ptrs_aligned16(dst, src);
+    hipLaunchKernelGGL(
+        mistral5_p2p_push1_bytes_kernel,
+        dim3(vec_grid_blocks(bytes, aligned)), dim3(256u), 0u, stream,
+        reinterpret_cast<std::uint8_t*>(dst),
+        reinterpret_cast<const std::uint8_t*>(src),
+        static_cast<std::uint64_t>(bytes), aligned ? 1u : 0u);
+    return hipGetLastError();
+}
+
 hipError_t launch_tp2_local_merge(
     const float* partial_o, const float* partial_lse, bf16_t* output,
     std::uint32_t rows, hipStream_t stream) {

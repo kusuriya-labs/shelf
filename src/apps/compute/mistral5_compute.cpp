@@ -73,7 +73,7 @@ void print_usage(FILE* f, bool all = false) {
         {"--spec-verify-budget N", "total verify rows per step (0..8192, default 0=auto)", shelf::app::CliHelpTier::Basic},
         {"--presence-penalty P", "generated-token presence penalty (-2..2, default 0)", shelf::app::CliHelpTier::Basic},
         {"--dyn-k MODE", "auto|on|off Unified Host Dyn-K (default auto)", shelf::app::CliHelpTier::Basic},
-        {"--max-concurrent-requests N", "concurrent continuous-batching slots 1..16 (default 1)", shelf::app::CliHelpTier::Basic},
+        {"--max-concurrent-requests N", "concurrent continuous-batching slots 1..32 (default 1)", shelf::app::CliHelpTier::Basic},
         {"--prefix-cache 0|1", "share complete prefix pages in serve mode (default 1)", shelf::app::CliHelpTier::Basic},
         {"--arena-gib G", "fixed VRAM arena per rank in GiB (0=auto)", shelf::app::CliHelpTier::Basic},
         {"--input-ids-file PATH", "prompt token IDs file (single request)", shelf::app::CliHelpTier::Basic},

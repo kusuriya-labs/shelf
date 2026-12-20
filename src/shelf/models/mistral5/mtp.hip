@@ -464,21 +464,48 @@ __global__ void __launch_bounds__(256) mistral5_mtp_scatter_slot_prev_hidden_bf1
 
 }  // namespace
 
+std::uint32_t mistral5_draft_k_cap(
+    std::uint32_t session_count, std::uint32_t max_batch_rows) noexcept {
+    if (session_count == 0u || max_batch_rows == 0u) return 0u;
+    const std::uint32_t rows_per_session = max_batch_rows / session_count;
+    return rows_per_session > 0u ? rows_per_session - 1u : 0u;
+}
+
 DynKPlan plan_mistral5_dyn_k(
     std::span<const runtime::SpecSessionBudgetState> sessions,
-    const DynKPolicyConfig& policy) {
+    const DynKPolicyConfig& policy,
+    std::uint32_t max_batch_rows) {
     DynKPlan out{};
     out.per_session_k.assign(sessions.size(), 0u);
-    if (sessions.empty() || policy.max_drafts == 0u) {
+    if (sessions.empty()) return out;
+    if (policy.max_drafts == 0u) {
+        out.ar_fallback = true;
+        out.budget_plan.total_rows = static_cast<std::uint32_t>(sessions.size());
         return out;
     }
-    const std::uint32_t cap = std::min(policy.max_drafts, kMistral5MaxMtpDepth);
+    const std::uint32_t row_limit = std::min(max_batch_rows, kMistral5MaxBatchRows);
+    if (row_limit == 0u || sessions.size() > row_limit) {
+        out.ar_fallback = true;
+        out.budget_plan.total_rows = sessions.size();
+        return out;
+    }
+    const bool wide_batch = sessions.size() > 16u;
+    std::uint32_t cap = std::min(policy.max_drafts, kMistral5MaxMtpDepth);
+    cap = std::min(cap, mistral5_draft_k_cap(
+        static_cast<std::uint32_t>(sessions.size()), row_limit));
     if (!policy.enabled) {
+        const bool no_verify_rows = cap == 0u;
         std::fill(out.per_session_k.begin(), out.per_session_k.end(), cap);
-        out.budget_plan.effective_budget =
-            static_cast<std::uint32_t>(sessions.size()) * (cap + 1u);
-        out.budget_plan.total_rows = out.budget_plan.effective_budget;
-        out.budget_plan.speculating_sessions = static_cast<std::uint32_t>(sessions.size());
+        out.ar_fallback = no_verify_rows;
+        out.budget_plan.effective_budget = no_verify_rows
+            ? 0u
+            : static_cast<std::uint32_t>(sessions.size()) * (cap + 1u);
+        out.budget_plan.total_rows = no_verify_rows
+            ? static_cast<std::uint32_t>(sessions.size())
+            : out.budget_plan.effective_budget;
+        out.budget_plan.speculating_sessions = no_verify_rows
+            ? 0u
+            : static_cast<std::uint32_t>(sessions.size());
         return out;
     }
 
@@ -511,15 +538,18 @@ DynKPlan plan_mistral5_dyn_k(
     }
 
     runtime::SpecBudgetConfig bcfg{};
-    bcfg.verify_row_budget = policy.verify_row_budget;
+    bcfg.verify_row_budget = wide_batch
+        ? static_cast<std::uint32_t>(sessions.size()) * (cap + 1u)
+        : policy.verify_row_budget;
     bcfg.policy = policy.budget_policy;
     bcfg.engine = runtime::SpecEngineKind::Mtp;
-    bcfg.auto_ar_fallback = true;
+    bcfg.auto_ar_fallback = !wide_batch || cap == 0u;
 
     out.ar_fallback = runtime::spec_auto_ar_fallback_triggered(
         static_cast<std::uint32_t>(sessions.size()),
-        policy.verify_row_budget,
+        bcfg.verify_row_budget,
         runtime::SpecEngineKind::Mtp);
+    if (cap == 0u) out.ar_fallback = true;
     out.budget_plan = runtime::allocate_spec_draft_budget(reqs, bcfg, out.per_session_k);
     for (std::uint32_t& k : out.per_session_k) {
         if (k > cap) k = cap;

@@ -359,8 +359,8 @@ def build_compute_argv(opts) -> list[str]:
         max_seq_arg = "auto" if opts.max_seq_len in (None, "auto") else str(opts.max_seq_len)
         max_conc = int(getattr(opts, "max_concurrent_requests", 1))
         requested_drafts = getattr(opts, "mtp_drafts", None)
-        if not 1 <= max_conc <= 16 or (requested_drafts is not None and not 0 <= requested_drafts <= 3):
-            raise SystemExit("Mistral 5 の同時要求数は 1〜16、下書き数は 0〜3 で指定してください")
+        if not 1 <= max_conc <= 32 or (requested_drafts is not None and not 0 <= requested_drafts <= 3):
+            raise SystemExit("Mistral 5 の同時要求数は 1〜32、下書き数は 0〜3 で指定してください")
         argv = [
             opts.compute, "mistral5", "serve",
             "--model-dir", opts.model_dir,
@@ -1835,8 +1835,8 @@ async def _serve(opts) -> int:
                 opts.kv_tier_dir or opts.logit_bias_file or opts.ja_langmix_guard or
                 not kv_ok):
             raise SystemExit("Mistral 5 は TP と auto / fp8 / bf16 / rotg4 KV によるテキスト生成に対応します")
-        if opts.max_concurrent_requests > 16:
-            raise SystemExit("Mistral 5 の同時リクエスト数は 16 以下にしてください")
+        if opts.max_concurrent_requests > 32:
+            raise SystemExit("Mistral 5 の同時リクエスト数は 32 以下にしてください")
         if opts.prefix_cache_save_interval % 16:
             raise SystemExit("Mistral 5 の保存間隔は 16 の倍数にしてください")
         if opts.prefix_cache and opts.prefix_cache_strategy != "radix":

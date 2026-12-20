@@ -94,9 +94,13 @@ struct DynKPlan {
     bool ar_fallback = false;
 };
 
+std::uint32_t mistral5_draft_k_cap(
+    std::uint32_t session_count, std::uint32_t max_batch_rows) noexcept;
+
 DynKPlan plan_mistral5_dyn_k(
     std::span<const runtime::SpecSessionBudgetState> sessions,
-    const DynKPolicyConfig& policy);
+    const DynKPolicyConfig& policy,
+    std::uint32_t max_batch_rows = kMistral5MaxBatchRows);
 
 bool should_early_stop_draft_margin(
     std::uint32_t completed_drafts,

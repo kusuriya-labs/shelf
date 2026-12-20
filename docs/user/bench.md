@@ -325,7 +325,7 @@ DFlash2 の適応制御は既定で有効。`--dflash2-drafts` は提案数の�
   - `concurrencies`（配列 `[1, 2, 4, 8, 16]`、CLI 短縮指定は `concurrencies=1+2+4`）または単一の `concurrency` を 1〜8192 の範囲で指定する。`max_concurrent_requests` は 0〜8192 を受け付ける。実際に利用できる並列度はモデルとメモリ容量に依存する。
   - `prompt_tokens` / `prompt_len`、`max_new_tokens` / `gen`、`prompt_file` / `input_ids_file`、`tokens_file` / `token_file`、`tokens_offset`、`unique_prompts`、`warmup`、`repeats` / `runs`
   - `min_tok_s_per_user`: 既定は `0`。ゼロ以下で打切を無効にする。正の指定値未満になった時点で以降のより高い同時接続数を自動スキップする
-  - `temperature`, `top_p`, `top_k`, `seed`, `ignore_eos`, `prefix_cache`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `prefill_decode_interval`
+  - `temperature`, `top_p`, `min_p`, `top_k`, `seed`, `ignore_eos`, `prefix_cache`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `prefill_decode_interval`
   - 方式別オプション: `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`
   - `vram_peak_gib` は、要求投入前と完了直後に各 GPU で測った VRAM 使用量の最大値。
   - `decode_tok_s_per_user` は各要求について最初のトークンを除く生成数をデコード秒数で割った値の算術平均。複数回の測定では、この値で並べた中央の測定（偶数回なら上側）の各指標を返す。

@@ -510,6 +510,8 @@ struct Residency {
     std::vector<std::uint32_t*> p2p_signal_flags;
     std::vector<std::uint32_t*> p2p_epoch_counters;
     std::vector<bf16_t*> host_reduce_staging;
+    float* top_p_logits_f32 = nullptr;
+    std::uint32_t top_p_logits_rows = 0u;
 
     // S3-F DCP cross-rank staging buffers (allocated when dcp_enabled).
     std::size_t dcp_p2p_q_slot_elems = 0u;

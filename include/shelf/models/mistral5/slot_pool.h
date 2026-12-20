@@ -12,7 +12,7 @@
 
 namespace shelf::mistral5 {
 
-inline constexpr std::uint32_t kMistral5MaxConcurrentRequests = 16u;
+inline constexpr std::uint32_t kMistral5MaxConcurrentRequests = 32u;
 inline constexpr std::uint32_t kMistral5MaxBatchRows = 64u;
 
 struct SlotPoolStats {

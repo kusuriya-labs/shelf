@@ -44,7 +44,7 @@ Qwen4 の画像入力を `--vision` で有効にすると、 `--vision-device au
 
 内蔵 MTP を利用できる場合、`shelf-compute mistral5` と `shelf-compute mistral5 serve` は既定（`auto`）で最大 3 個のトークンを先読みする。`--no-mtp` または `--mtp-drafts 0` で無効化し、`--mtp` で強制有効（重み欠落時はエラー）、`--mtp-drafts 1..3` で上限を指定する。省略時は `SHELF_MISTRAL5_MTP_DRAFTS` とモデルの深さに従う。`--dyn-k off` で受理率や候補の差に応じた個数調整を止める。ロジットを保存する単発実行では先読みを使わない。JSON 応答の `mtp_stats` は検証ラウンドの統計で、`dyn_k_histogram` は計画した下書き数 0〜3 の順に回数を示し、`pos_drafted`・`pos_accepted`・`pos_accept_rate` は先読み位置 1〜3 ごとの下書き数・受理数・受理率を示す。`emitted_tokens` は先頭の生成トークンを除き、EOS で出力を切り詰める前の検証結果を数える。
 
-標準入出力で複数の要求を処理するときは `shelf-compute mistral5 serve --model-dir /path/to/model --device 0,1 --max-concurrent-requests 8` のように起動する。同時要求数は 1〜16、既定は 1。各行の `generate` に異なる `request_id`（非負整数または空でない文字列）を指定し、取り消すときは同じ ID を `cancel` に渡す。完了前に ID を再利用しない。ページの空きが足りない要求は先着順で待機する。`stats` の `kv.used_pages`、`queued_requests`、`graph_fallbacks` で使用状況を確認できる。
+標準入出力で複数の要求を処理するときは `shelf-compute mistral5 serve --model-dir /path/to/model --device 0,1 --max-concurrent-requests 8` のように起動する。同時要求数は 1〜32、既定は 1。各行の `generate` に異なる `request_id`（非負整数または空でない文字列）を指定し、取り消すときは同じ ID を `cancel` に渡す。完了前に ID を再利用しない。ページの空きが足りない要求は先着順で待機する。`stats` の `kv.used_pages`、`queued_requests`、`graph_fallbacks` で使用状況を確認できる。
 
 `P2P team aborted` または `P2P barrier timed out` が発生した場合は回復不能な致命エラーとして、未完了要求へ `error` を返した後にプロセスを非ゼロ終了する。後続の要求を処理したり、同じプロセスを再利用したりしない。
 
@@ -56,7 +56,7 @@ Qwen4 の画像入力を `--vision` で有効にすると、 `--vision-device au
 
 文法を使う場合は `grammar=true` と最初の `bitmask` を渡す。許可する ID に対応するビットを 1 にしたリトルエンディアンの 32 ビット列を Base64 にする。語彙数 131072 では変換前に 16384 バイト、262144 では 32768 バイトになる。`grammar_after_reasoning=true` なら思考を閉じた後から制約する。`token` の `need_mask=true` ごとに同じ `request_id` の `op=mask` と次の `bitmask` を送る。全ビットが 0 のマスクは拒否する。文法を使う場合は `ignore_eos=true` を指定できない。スキーマからのマスク生成には [shelf-server](server.md) を使える。
 
-MTP と Dyn-K は起動時に指定する。Dyn-K 有効時に同時にデコードする要求が 2 件以上になると、下書きは最大 2 個に固定する。設定した上限と残りの生成長が優先される。要求ごとの `mtp_drafts` と `dyn_k` は指定できない。
+MTP と Dyn-K は起動時に指定する。Dyn-K 有効時に同時にデコードする要求が 2 件以上になると、下書きは最大 2 個に固定する。17 件以上では検証行数 64 に収まる範囲で K を縮小し、17 件で最大 2 個、32 件で 1 個にする。固定 K でも同じ行予算の上限を適用し、予算が足りない場合は通常の自己回帰生成へ切り替える。設定した上限と残りの生成長が優先される。要求ごとの `mtp_drafts` と `dyn_k` は指定できない。
 
 実行中と待機中の要求がともに 0 件のときは、重みを再読み込みせずに `{"op":"reconfigure","id":"r1","mtp_drafts":2,"dyn_k":false}` で設定を切り替えられる。`"type":"reconfigure"` も使える。`mtp_drafts`（整数 0〜3）と `dyn_k`（真偽値または `"auto"`、`"on"`、`"off"`）の少なくとも一方を指定する。省略した設定は維持される。成功時は MTP 統計をリセットして `reconfigured` を返す。処理中や待機中の要求がある場合、不正な値を指定した場合、MTP 重みを読み込まずに起動して MTP または Dyn-K を有効にしようとした場合は、設定を変更せずに `error` を返す。
 

@@ -41,6 +41,11 @@ struct ImageRows {
     }
 };
 
+bool gpu_gumbel_row_eligible_for_topology(
+    const runtime::SamplingConfig& sampling,
+    std::uint32_t tp_size,
+    bool p2p_enabled) noexcept;
+
 struct BackendConfig {
     std::vector<int> devices;
     std::uint32_t max_seq_len = 2048u;
@@ -229,13 +234,27 @@ private:
         std::uint32_t total_rows,
         std::uint32_t accepted_drafts);
     Status rollback_mtp_seq_len(std::uint32_t committed_mtp_len);
-    static bool gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) noexcept;
+    bool gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) noexcept;
     Status sample_rows_gpu_gumbel_coupled(
         std::uint32_t rows,
         std::span<const runtime::SamplingConfig> samplings,
         std::span<const std::uint64_t> sample_indices,
         std::span<std::int32_t> out_tokens,
         std::span<const float> precomputed_lmax = {});
+    Status sample_rows_gpu_gumbel_coupled_legacy(
+        std::uint32_t rows,
+        std::span<const runtime::SamplingConfig> samplings,
+        std::span<const std::uint64_t> sample_indices,
+        std::span<std::int32_t> out_tokens,
+        std::span<const float> precomputed_lmax = {},
+        std::uint32_t row_offset = 0u);
+    Status sample_rows_gpu_top_p(
+        std::uint32_t rows,
+        std::span<const runtime::SamplingConfig> samplings,
+        std::span<const std::uint64_t> sample_indices,
+        std::span<std::int32_t> out_tokens,
+        std::uint32_t row_offset = 0u);
+    Status ensure_top_p_workspace(std::uint32_t rows);
 
     std::unique_ptr<Residency> residency_;
     std::unique_ptr<TpTeam> team_;

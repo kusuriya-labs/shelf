@@ -209,6 +209,11 @@ private:
 
 bool probe_p2p_reduce(Residency& residency) noexcept;
 
+// Source-side peer push.  Avoid hipMemcpyPeerAsync on R9700, where the
+// destination-side SDMA PULL path can stall the GPU ring.
+hipError_t launch_p2p_copy_bytes(
+    void* dst, const void* src, std::size_t bytes, hipStream_t stream);
+
 // Single-GPU parity & microbenchmark entry point for packed (uint16+fp16, 4 B/entry)
 // vs unpacked (int32+fp32, 8 B/entry) DCP Top-K staging + merge.
 hipError_t launch_dcp_topk_merge_single_gpu_bench(

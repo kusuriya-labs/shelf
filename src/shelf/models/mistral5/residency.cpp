@@ -2047,6 +2047,16 @@ Status Residency::shutdown() noexcept {
         vec.clear();
     };
 
+    if (top_p_logits_f32 != nullptr) {
+        if (!ranks.empty()) (void)hipSetDevice(ranks[0].device_id);
+        const hipError_t err = hipFree(top_p_logits_f32);
+        if (err != hipSuccess && first_err.ok()) {
+            first_err = Status::hip_error("mistral5: hipFree top_p logits failed", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        top_p_logits_f32 = nullptr;
+        top_p_logits_rows = 0u;
+    }
+
     free_dev_vec(p2p_comm_bufs, "mistral5: hipFree p2p_comm_buf failed");
     free_dev_vec(p2p_hier_bufs, "mistral5: hipFree p2p_hier_buf failed");
     free_dev_vec(p2p_signal_flags, "mistral5: hipFree p2p_signal_flags failed");

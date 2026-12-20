@@ -59,6 +59,7 @@ struct ServeCaseOptions {
     double min_tok_s_per_user = 0.0;
     float temperature = 0.0f;
     float top_p = 1.0f;
+    float min_p = 0.0f;
     int top_k = 0;
     uint64_t seed = 0;
     bool ignore_eos = false;
