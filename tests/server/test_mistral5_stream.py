@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / p) for p in ("src/apps/server", "src/apps/common", "tools")]
 from mistral5_mini_fixture import build_synthetic_tekken_json
 from serverlib.chat_service import (
-    ChatService, ContentDelta, PreparedChat, ReasoningDelta, StreamDone, ToolCallDelta)
+    ChatService, ChatServiceError, ContentDelta, PreparedChat, ReasoningDelta,
+    StreamDone, ToolCallDelta)
 from serverlib.openai_protocol import parse_chat_request
 from shelf_chat.tekken import TekkenV15Tokenizer
 from shelf_server import build_compute_argv, create_app, parse_args
@@ -218,6 +219,61 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
                 done = next(event for event in events if isinstance(event, StreamDone))
                 self.assertEqual(done.reasoning_tokens, 0)
 
+    async def test_forced_prefix_suppresses_early_and_tail_region_chunks(self):
+        self.body.update(
+            tool_choice={"type": "function", "function": {"name": "read"}},
+            enable_thinking=True, reasoning_effort="high")
+        request = parse_chat_request(
+            self.body, supported_efforts=self.tok.reasoning_efforts,
+            default_reasoning_effort="high")
+        self.compute.ids = self.tok.encode("[THINK]secret[/THINK]")
+        self.compute.width = 1
+        self.compute.tail = 0
+        prepared_with_tools = PreparedChat(
+            prompt_ids=self.tok.encode(""), tools=self.body["tools"], max_new_tokens=2048,
+            enable_thinking=True, tool_prefix="[TOOL_CALLS]read[ARGS]")
+        prepared_no_tools = PreparedChat(
+            prompt_ids=self.tok.encode(""), tools=[], max_new_tokens=2048,
+            enable_thinking=True, tool_prefix="[TOOL_CALLS]read[ARGS]")
+        for label, prepared in (("think_tokens", prepared_with_tools), ("no_tools", prepared_no_tools)):
+            for finish in ("length", "stop"):
+                with self.subTest(case=label, finish=finish):
+                    self.compute.finish = finish
+                    for tail in (0, len(self.compute.ids)):
+                        self.compute.tail = tail
+                        events = []
+                        if finish == "stop":
+                            with self.assertRaises(ChatServiceError) as ctx:
+                                async for event in self.service.stream(request, prepared):
+                                    events.append(event)
+                            self.assertEqual(ctx.exception.code, "tool_parse_failure")
+                            self.assertFalse(any(
+                                isinstance(event, (ContentDelta, ReasoningDelta, ToolCallDelta))
+                                for event in events))
+                        else:
+                            events = [event async for event in self.service.stream(request, prepared)]
+                            self.assertFalse(any(
+                                isinstance(event, (ContentDelta, ReasoningDelta, ToolCallDelta))
+                                for event in events))
+                            done = next(event for event in events if isinstance(event, StreamDone))
+                            self.assertEqual(done.finish_reason, "length")
+                            self.assertEqual(done.reasoning_tokens, 0)
+
+        # Strict mode (empty tool_prefix): forced empty tool calls strip tail content while keeping reasoning.
+        self.compute.finish = "length"
+        self.compute.ids = self.tok.encode("検討[/THINK]前置き")
+        self.compute.tail = len(self.compute.ids)
+        prepared_strict = PreparedChat(
+            prompt_ids=self.tok.encode(""), tools=self.body["tools"], max_new_tokens=2048,
+            enable_thinking=True, tool_prefix="")
+        events = [event async for event in self.service.stream(request, prepared_strict)]
+        self.assertEqual(
+            "".join(e.text for e in events if isinstance(e, ReasoningDelta)), "検討")
+        self.assertFalse(any(isinstance(e, (ContentDelta, ToolCallDelta)) for e in events))
+        done = next(e for e in events if isinstance(e, StreamDone))
+        self.assertEqual(done.finish_reason, "length")
+        self.assertGreater(done.reasoning_tokens, 0)
+
     async def test_malformed_and_truncated(self):
         self.body["enable_thinking"] = False
         for finish, args in (("stop", "[]"), ("stop", "{oops}"), ("length", '{"key":"')):
@@ -259,6 +315,16 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
                 self.body["tool_choice"] = mode
                 self.compute.ids = self.tok.encode(generated)
                 await self._check(calls=calls)
+                request = parse_chat_request(
+                    self.body, supported_efforts=self.tok.reasoning_efforts,
+                    default_reasoning_effort="high")
+                result = await self.service.complete(request)
+                self.assertEqual(result.reasoning_tokens, 0)
+                self.assertEqual(result.reasoning_content, "")
+                events = [event async for event in self.service.stream(request)]
+                done = next(event for event in events if isinstance(event, StreamDone))
+                self.assertEqual(done.reasoning_tokens, 0)
+                self.assertFalse(any(isinstance(event, (ContentDelta, ReasoningDelta)) for event in events))
 
     async def test_forced_nonstream_dispatch(self):
         self.body["tool_choice"] = "required"

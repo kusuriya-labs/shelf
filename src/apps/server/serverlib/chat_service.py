@@ -1067,15 +1067,17 @@ class ChatService:
         return self._tekken.get_response_parser(
             prefix=prepared.tool_prefix,
             thinking=prepared.enable_thinking and not prepared.tool_prefix,
-            parse_tools=bool(prepared.tools), ignore_eos=request.ignore_eos)
+            parse_tools=bool(prepared.tools or prepared.tool_prefix),
+            ignore_eos=request.ignore_eos)
 
-    def _finalize_tekken(self, parser, request: ChatRequest, done: dict):
-        message, events = parser.finalize()
+    def _finalize_tekken(self, parser, request: ChatRequest, done: dict, events=()):
+        message, final_events = parser.finalize()
         self._validate_forced_calls(request, message["tool_calls"], done.get("finish_reason"))
+        all_events = list(events) + final_events
         if request.tool_choice in ("required", "named") and not message["tool_calls"]:
             message["content"] = ""
-            events = [event for event in events if event.get("field") != "content"]
-        return message, events
+            all_events = [event for event in all_events if event.get("field") != "content"]
+        return message, all_events
 
     async def _stream_tools(self, prepared: PreparedChat,
                             request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
@@ -1098,8 +1100,9 @@ class ChatService:
                     if self._tekken is not None:
                         events = parser.feed_ids(batch)
                         tracker["reasoning_tokens"] = parser.reasoning_tokens
-                        for item in self._feed_parser(parser, "", state, events):
-                            yield item
+                        if not prepared.tool_prefix:
+                            for item in self._feed_parser(parser, "", state, events):
+                                yield item
                         continue
                     for delta in regions.feed(batch):
                         tracker["reasoning_tokens"] = regions.reasoning_tokens
@@ -1115,9 +1118,9 @@ class ChatService:
                             raise ChatServiceError("compute token stream diverged from done.generated_ids",
                                                    code="compute_error")
                         events = parser.feed_ids(final_ids[len(generated):])
-                        message, final_events = self._finalize_tekken(parser, request, done)
+                        message, final_events = self._finalize_tekken(parser, request, done, events)
                         reasoning_tokens = tracker["reasoning_tokens"] = parser.reasoning_tokens
-                        for item in self._feed_parser(parser, "", state, events + final_events):
+                        for item in self._feed_parser(parser, "", state, final_events):
                             yield item
                         for item in self._finalize_tool_calls(message, state):
                             yield item
