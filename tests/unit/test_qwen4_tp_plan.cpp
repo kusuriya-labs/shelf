@@ -598,6 +598,103 @@ void test_tp2_exl3_mod2_and_schedule() {
     }
 }
 
+void test_tp2_sequence_parallel_schedule() {
+    check(rt::tp2_sp_split_row(128u) == 64u, "sp split 128");
+    check(rt::tp2_sp_split_row(129u) == 64u, "sp split 129");
+    check(rt::tp2_sp_split_row(512u) == 256u, "sp split 512");
+    check(rt::tp2_sp_split_row(513u) == 256u, "sp split 513");
+    check(rt::tp2_sp_split_row(2048u) == 1024u, "sp split 2048");
+    check(rt::tp2_sp_split_row(2049u) == 1024u, "sp split 2049");
+    check(rt::tp2_sp_split_row(8192u) == 4096u, "sp split 8192");
+
+    auto cfg = make_flashnext_like_config();
+    cfg.num_hidden_layers = 4u;
+    cfg.layer_types = {0u, 0u, 0u, 1u};
+    cfg.hc_count = 4u;
+    cfg.hidden_size = 256u;
+    cfg.hc_lowrank = 64u;
+    cfg.num_attention_heads = 4u;
+    cfg.num_key_value_heads = 4u;
+    cfg.linear_num_key_heads = 4u;
+    cfg.linear_num_value_heads = 4u;
+    cfg.ffn.num_experts = 8u;
+    cfg.ffn.moe_intermediate_size = 512u;
+    cfg.ffn.shared_expert_intermediate_size = 256u;
+    cfg.ple.layer_ids = {2u};
+    cfg.ple.embed_dim = 256u;
+    cfg.ple.conv_kernel_size = 4u;
+
+    auto run_case = [&](bool expose_wide, uint32_t tp_size) {
+        auto w = make_rank_weights(cfg, tp_size, tp_size, 0u);
+        const uint32_t local_inter = static_cast<uint32_t>(cfg.ffn.moe_intermediate_size / tp_size);
+        const uint32_t h = static_cast<uint32_t>(cfg.hidden_size);
+        for (std::size_t li = 0u; li < cfg.num_hidden_layers; ++li) {
+            w.ffn[li].gate_experts = ex_mat(local_inter, h, 8u);
+            w.ffn[li].up_experts = ex_mat(local_inter, h, 8u);
+            w.ffn[li].down_experts = ex_mat(h, local_inter, 8u);
+            w.ffn[li].gate_experts_host = host_empty(local_inter, h);
+            w.ffn[li].up_experts_host = host_empty(local_inter, h);
+            w.ffn[li].down_experts_host = host_empty(h, local_inter);
+        }
+        w.layers[2].ple.present = true;
+        w.layers[2].ple.key_proj = mat(1024u, 256u);
+        w.layers[2].ple.value_proj = mat(256u, 256u);
+        shelf::qwen4::Qwen4LowerOptions opts;
+        opts.max_context_tokens = 64u;
+        opts.tp_size = tp_size;
+        opts.tp_rank = 0u;
+        opts.lm_head_tp_size = tp_size;
+        opts.lm_head_tp_rank = 0u;
+        opts.expose_wide_hidden = expose_wide;
+        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, opts);
+        check(lowered.ok(), "SP schedule lowering succeeds");
+        rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
+        rt::ProgramBuildOptions bopts{};
+        bopts.max_output_rows = 4u;
+        auto prog = rt::build_program(lowered.value().graph, wview, rt::RowBucket::R256,
+                                      rt::ExecutionClass::PREFILL, bopts);
+        check(prog.ok(), "SP schedule program builds");
+        auto sched = rt::build_tp_execution_schedule(lowered.value().graph, prog.value(), tp_size);
+        check(sched.ok(), "SP schedule builds");
+        return sched.release();
+    };
+
+    const auto s2 = run_case(false, 2u);
+    check(s2.sp_enabled, "TP2 SP enabled on Qwen4 with PLE");
+    check(s2.segments.size() == 10u, "4 layers + vocab-parallel head -> 10 TP segments");
+    if (s2.segments.size() == 10u) {
+        check(!s2.segments[0].sp_in && s2.segments[0].sp_reduce_scatter && !s2.segments[0].sp_exit_allgather,
+              "L0 attn enters SP");
+        check(s2.segments[1].sp_in && s2.segments[1].sp_reduce_scatter && !s2.segments[1].sp_exit_allgather,
+              "L0 moe stays in SP");
+        check(s2.segments[2].sp_in && s2.segments[2].sp_reduce_scatter && !s2.segments[2].sp_exit_allgather,
+              "L1 attn stays in SP");
+        check(s2.segments[3].sp_in && s2.segments[3].sp_reduce_scatter && s2.segments[3].sp_exit_allgather,
+              "L1 moe exits SP before L2 PLE");
+        check(!s2.segments[4].sp_in && s2.segments[4].sp_reduce_scatter && !s2.segments[4].sp_exit_allgather,
+              "L2 PLE runs non-SP then L2 attn re-enters SP");
+        check(s2.segments[7].sp_in && s2.segments[7].sp_reduce_scatter && !s2.segments[7].sp_exit_allgather,
+              "L3 moe enters SP for final mixer when wide hidden not exposed");
+        check(s2.segments[8].sp_in && !s2.segments[8].sp_reduce_scatter,
+              "Final mixer runs in SP and gathers before head");
+        check(!s2.segments[9].sp_in && !s2.segments[9].sp_reduce_scatter,
+              "Sampling tail is non-SP");
+    }
+
+    const auto s2_wide = run_case(true, 2u);
+    check(s2_wide.sp_enabled, "TP2 SP enabled with expose_wide_hidden");
+    if (s2_wide.segments.size() == 10u) {
+        check(s2_wide.segments[7].sp_in && s2_wide.segments[7].sp_reduce_scatter &&
+                  s2_wide.segments[7].sp_exit_allgather,
+              "L3 moe exits SP via allgather when expose_wide_hidden is true");
+        check(!s2_wide.segments[8].sp_in && !s2_wide.segments[8].sp_reduce_scatter,
+              "Final mixer runs non-SP when expose_wide_hidden is true");
+    }
+
+    const auto s4 = run_case(false, 4u);
+    check(!s4.sp_enabled, "TP4 does not enable TP2 SP");
+}
+
 }
 
 int main() {
@@ -607,6 +704,7 @@ int main() {
     test_tp4_moe_workspace_alias();
     test_tp4_kv_replication_mod4_and_schedule();
     test_tp2_exl3_mod2_and_schedule();
+    test_tp2_sequence_parallel_schedule();
     std::printf("%s (%d passed, %d failed)\n", g_failed == 0 ? "PASS" : "FAIL",
                 g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

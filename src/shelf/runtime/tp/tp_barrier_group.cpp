@@ -290,6 +290,27 @@ bool TpBarrierGroup::supports_fused_moe_twoshot() const noexcept {
     return transport_ != nullptr && transport_->supports_fused_moe_twoshot();
 }
 
+bool TpBarrierGroup::supports_sp_prefill() const noexcept {
+    return transport_ != nullptr && transport_->supports_sp_prefill();
+}
+
+Status TpBarrierGroup::allgather_bf16(int rank, void* ptr, uint32_t rows, uint32_t split_row,
+                                      uint32_t features, uint32_t row_stride, hipStream_t stream) {
+    if (rank < 0 || rank >= rank_count_) {
+        return Status::invalid_argument("tp barrier rank out of range", __FILE__, __LINE__);
+    }
+    if (aborted_flag_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return abort_status_;
+    }
+    if (transport_ == nullptr) {
+        return Status::invalid_state("tp barrier group has no transport", __FILE__, __LINE__);
+    }
+    Status st = transport_->allgather_bf16(rank, ptr, rows, split_row, features, row_stride, stream);
+    if (!st.ok()) abort(st);
+    return st;
+}
+
 Status TpBarrierGroup::peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
                                          void*& peer_out) {
     if (rank < 0 || rank >= rank_count_) {

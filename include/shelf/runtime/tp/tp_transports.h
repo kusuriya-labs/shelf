@@ -52,6 +52,9 @@ public:
     bool supports_combine_fusion() const noexcept override;
     bool supports_fused_moe_oneshot() const noexcept override;
     bool supports_fused_moe_twoshot() const noexcept override;
+    bool supports_sp_prefill() const noexcept override;
+    Status allgather_bf16(int rank, void* ptr, uint32_t rows, uint32_t split_row,
+                          uint32_t features, uint32_t row_stride, hipStream_t stream) override;
     std::size_t inbox_capacity() const noexcept override;
     void advance_barrier(int rank) override;
     bool stream_signal_ready() const noexcept override;
@@ -137,6 +140,7 @@ private:
         ValueDType dtype;
         TpCombineFusion fusion;
         bool moe_combine_active;
+        uint32_t sp_split_row;
         bool operator==(const DirectShape&) const = default;
     };
     struct alignas(64) DirectVote {
@@ -144,6 +148,19 @@ private:
         std::atomic<uint64_t> published{0};
     };
     std::array<DirectVote, 4> direct_votes_{};
+    struct AllGatherVoteData {
+        void* ptr = nullptr;
+        uint32_t rows = 0u;
+        uint32_t split_row = 0u;
+        uint32_t features = 0u;
+        uint32_t row_stride = 0u;
+    };
+    struct alignas(64) AllGatherVote {
+        AllGatherVoteData data[2]{};
+        std::atomic<uint64_t> published{0};
+    };
+    std::array<AllGatherVote, 2> ag_votes_{};
+    std::array<uint32_t, 2> ag_seq_{{0u, 0u}};
     std::array<std::array<uint32_t, 2>, 4> hier_parity_epoch_{};
     std::array<std::array<uint8_t, 2>, 4> hier_parity_active_{};
     std::array<uint32_t*, 4> ti8_flags_{{nullptr, nullptr, nullptr, nullptr}};

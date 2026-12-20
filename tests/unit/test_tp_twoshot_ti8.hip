@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace {
@@ -680,6 +681,287 @@ void run_simulated_2rank(std::uint32_t rows, std::uint32_t hidden,
     (void)hipFree(d_abort);
 }
 
+void run_simulated_2rank_sp(std::uint32_t rows, std::uint32_t hidden,
+                            shelf::kernel::Tp4OneShotMode mode, bool has_moe) {
+    constexpr std::uint32_t kHc = 4u;
+    constexpr std::uint32_t kTopK = 4u;
+    const std::uint32_t split = (rows >> 1u) >= 16u ? ((rows >> 1u) & ~15u) : ((rows >> 1u) & ~1u);
+    const std::size_t elems = static_cast<std::size_t>(rows) * hidden;
+    const std::size_t wide_elems = elems * kHc;
+    const std::size_t recv_bytes = elems * sizeof(shelf::bf16_t);
+    const std::size_t kFlagWords =
+        2u * 3u * shelf::kernel::kTp4TwoShotMaxTiles * shelf::kernel::kTp4TwoShotFlagStride;
+
+    std::mt19937 rng(20261220u + rows * 31u + hidden + static_cast<std::uint32_t>(mode) * 7u +
+                     (has_moe ? 111u : 0u));
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+    std::vector<shelf::bf16_t> h_own[2];
+    std::vector<shelf::bf16_t> h_exp[2];
+    std::vector<shelf::bf16_t> h_shared[2];
+    std::vector<float> h_gate(rows);
+    std::vector<float> h_sel_w(static_cast<std::size_t>(rows) * kTopK);
+    std::vector<std::int32_t> h_slot_row(static_cast<std::size_t>(rows) * kTopK);
+    const std::uint32_t exp_rows = rows * 2u;
+    for (int r = 0; r < 2; ++r) {
+        h_own[r].resize(elems);
+        for (std::size_t i = 0u; i < elems; ++i) h_own[r][i] = to_bf16(dist(rng));
+        if (has_moe) {
+            h_exp[r].resize(static_cast<std::size_t>(exp_rows) * hidden);
+            for (std::size_t i = 0u; i < h_exp[r].size(); ++i) h_exp[r][i] = to_bf16(dist(rng));
+            h_shared[r].resize(elems);
+            for (std::size_t i = 0u; i < elems; ++i) h_shared[r][i] = to_bf16(dist(rng));
+        }
+    }
+    for (std::uint32_t i = 0u; i < rows; ++i) {
+        h_gate[i] = dist(rng);
+        for (std::uint32_t k = 0u; k < kTopK; ++k) {
+            h_sel_w[static_cast<std::size_t>(i) * kTopK + k] = 0.25f * (1.0f + 0.1f * k);
+            h_slot_row[static_cast<std::size_t>(i) * kTopK + k] =
+                static_cast<std::int32_t>((i * 3u + k * 7u) % exp_rows);
+        }
+    }
+    std::vector<shelf::bf16_t> h_raw(wide_elems);
+    std::vector<shelf::bf16_t> h_inj(static_cast<std::size_t>(rows) * kHc);
+    std::vector<shelf::bf16_t> h_nw(static_cast<std::size_t>(kHc) * hidden);
+    for (auto& v : h_raw) v = to_bf16(dist(rng));
+    for (auto& v : h_inj) v = to_bf16(dist(rng));
+    for (auto& v : h_nw) v = to_bf16(dist(rng));
+
+    auto run_variant = [&](std::uint32_t rs_split,
+                           std::vector<shelf::bf16_t> (&out_host)[2],
+                           std::vector<shelf::bf16_t> (&nout_host)[2]) {
+        shelf::bf16_t* d_own[2]{};
+        shelf::bf16_t* d_raw[2]{};
+        shelf::bf16_t* d_inj[2]{};
+        shelf::bf16_t* d_out[2]{};
+        shelf::bf16_t* d_nw[2]{};
+        shelf::bf16_t* d_nout[2]{};
+        shelf::bf16_t* d_exp[2]{};
+        shelf::bf16_t* d_shared[2]{};
+        float* d_gate[2]{};
+        float* d_sel_w[2]{};
+        std::int32_t* d_slot_row[2]{};
+        std::uint8_t* d_recv[2]{};
+        std::uint32_t* d_flags[2]{};
+        std::uint32_t* d_cnt[2]{};
+        std::uint32_t* d_done = alloc_fg<std::uint32_t>(4u);
+        std::uint32_t* d_abort = alloc_fg<std::uint32_t>(4u);
+        hipStream_t st[2]{};
+        for (int r = 0; r < 2; ++r) {
+            check(hipStreamCreate(&st[r]) == hipSuccess, "sp stream create");
+            d_own[r] = alloc_dev<shelf::bf16_t>(elems);
+            d_raw[r] = alloc_dev<shelf::bf16_t>(wide_elems);
+            d_inj[r] = alloc_dev<shelf::bf16_t>(h_inj.size());
+            d_out[r] = alloc_dev<shelf::bf16_t>(wide_elems);
+            d_nw[r] = alloc_dev<shelf::bf16_t>(h_nw.size());
+            d_nout[r] = alloc_dev<shelf::bf16_t>(wide_elems);
+            d_recv[r] = alloc_dev<std::uint8_t>(recv_bytes);
+            d_flags[r] = alloc_fg<std::uint32_t>(kFlagWords);
+            d_cnt[r] = alloc_fg<std::uint32_t>(32u);
+            upload(d_own[r], h_own[r]);
+            upload(d_raw[r], h_raw);
+            upload(d_inj[r], h_inj);
+            upload(d_nw[r], h_nw);
+            if (has_moe) {
+                d_exp[r] = alloc_dev<shelf::bf16_t>(h_exp[r].size());
+                d_shared[r] = alloc_dev<shelf::bf16_t>(elems);
+                d_gate[r] = alloc_dev<float>(rows);
+                d_sel_w[r] = alloc_dev<float>(h_sel_w.size());
+                d_slot_row[r] = alloc_dev<std::int32_t>(h_slot_row.size());
+                upload(d_exp[r], h_exp[r]);
+                upload(d_shared[r], h_shared[r]);
+                upload(d_gate[r], h_gate);
+                upload(d_sel_w[r], h_sel_w);
+                upload(d_slot_row[r], h_slot_row);
+            }
+        }
+        for (int r = 0; r < 2; ++r) {
+            shelf::kernel::Tp2IntraArArgs args{};
+            args.self_rank = static_cast<std::uint32_t>(r);
+            args.peer_written = false;
+            args.mode = mode;
+            args.rows = rows;
+            args.rs_split_row = rs_split;
+            args.hidden = hidden;
+            args.hc = kHc;
+            args.own_stride = hidden;
+            args.raw_stride = (mode == shelf::kernel::Tp4OneShotMode::ResidualAdd) ? hidden : hidden * kHc;
+            args.injection_stride = kHc;
+            args.output_stride = args.raw_stride;
+            args.norm_output_stride = hidden * kHc;
+            args.seq = 1u;
+            args.parity = 0u;
+            args.done_epoch = 1u;
+            args.eps = 1e-6f;
+            args.my_recv = d_recv[r];
+            args.peer_recv = d_recv[1 - r];
+            args.my_flags = d_flags[r];
+            args.peer_flags = d_flags[1 - r];
+            args.my_done_counter = d_cnt[r];
+            args.done_slot = d_done;
+            args.aborted = d_abort;
+            args.own = d_own[r];
+            args.plain_out = d_own[r];
+            args.raw = d_raw[r];
+            args.injection = d_inj[r];
+            args.out = d_out[r];
+            args.norm_weight = d_nw[r];
+            args.norm_out = d_nout[r];
+            if (has_moe) {
+                args.has_moe_combine = true;
+                args.moe_include_experts = true;
+                args.moe_gate_sigmoid = true;
+                args.moe_expert_rows = exp_rows;
+                args.moe_top_k = kTopK;
+                args.moe_expert_row_stride = hidden;
+                args.moe_shared_row_stride = hidden;
+                args.moe_shared_gate_row_stride = 1u;
+                args.moe_expert_output = d_exp[r];
+                args.moe_sel_weight = d_sel_w[r];
+                args.moe_slot_row_of = d_slot_row[r];
+                args.moe_shared_output = d_shared[r];
+                args.moe_shared_gate_weight = d_gate[r];
+            }
+            check(shelf::kernel::launch_tp2_intra_ar_bf16(args, st[r]) == hipSuccess,
+                  "tp2 rs/ar launch");
+        }
+        for (int r = 0; r < 2; ++r) check(hipStreamSynchronize(st[r]) == hipSuccess, "sp sync");
+        const std::size_t out_n = (mode == shelf::kernel::Tp4OneShotMode::Plain ||
+                                   mode == shelf::kernel::Tp4OneShotMode::ResidualAdd)
+                                      ? elems : wide_elems;
+        for (int r = 0; r < 2; ++r) {
+            out_host[r].resize(out_n);
+            download(out_host[r], mode == shelf::kernel::Tp4OneShotMode::Plain ? d_own[r] : d_out[r]);
+            if (mode == shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm) {
+                nout_host[r].resize(wide_elems);
+                download(nout_host[r], d_nout[r]);
+            }
+            (void)hipStreamDestroy(st[r]);
+            (void)hipFree(d_own[r]);
+            (void)hipFree(d_raw[r]);
+            (void)hipFree(d_inj[r]);
+            (void)hipFree(d_out[r]);
+            (void)hipFree(d_nw[r]);
+            (void)hipFree(d_nout[r]);
+            (void)hipFree(d_recv[r]);
+            (void)hipFree(d_flags[r]);
+            (void)hipFree(d_cnt[r]);
+            if (has_moe) {
+                (void)hipFree(d_exp[r]);
+                (void)hipFree(d_shared[r]);
+                (void)hipFree(d_gate[r]);
+                (void)hipFree(d_sel_w[r]);
+                (void)hipFree(d_slot_row[r]);
+            }
+        }
+        (void)hipFree(d_done);
+        (void)hipFree(d_abort);
+    };
+
+    std::vector<shelf::bf16_t> ref_out[2], ref_nout[2], rs_out[2], rs_nout[2];
+    run_variant(0u, ref_out, ref_nout);
+    run_variant(split, rs_out, rs_nout);
+
+    const std::size_t row_w = (mode == shelf::kernel::Tp4OneShotMode::Plain ||
+                               mode == shelf::kernel::Tp4OneShotMode::ResidualAdd)
+                                  ? hidden : static_cast<std::size_t>(hidden) * kHc;
+    bool exact_out = true;
+    bool exact_norm = true;
+    for (std::uint32_t row = 0u; row < rows; ++row) {
+        const int owner = row < split ? 0 : 1;
+        const std::size_t base = static_cast<std::size_t>(row) * row_w;
+        for (std::size_t c = 0u; c < row_w; ++c) {
+            if (rs_out[owner][base + c].data != ref_out[owner][base + c].data) exact_out = false;
+            if (mode == shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm &&
+                rs_nout[owner][base + c].data != ref_nout[owner][base + c].data) {
+                exact_norm = false;
+            }
+        }
+    }
+    check(exact_out, "tp2 reduce-scatter out bit-exact vs allreduce");
+    check(exact_norm, "tp2 reduce-scatter norm bit-exact vs allreduce");
+}
+
+void run_simulated_2rank_allgather(std::uint32_t rows, std::uint32_t features,
+                                   std::uint32_t row_stride) {
+    const std::uint32_t split = (rows >> 1u) >= 16u ? ((rows >> 1u) & ~15u) : ((rows >> 1u) & ~1u);
+    const std::size_t elems = static_cast<std::size_t>(rows) * row_stride;
+    const std::size_t kFlagWords =
+        2u * 3u * shelf::kernel::kTp4TwoShotMaxTiles * shelf::kernel::kTp4TwoShotFlagStride;
+
+    std::vector<shelf::bf16_t> h_ref(elems);
+    std::vector<shelf::bf16_t> h_r0(elems, shelf::bf16_t{0u});
+    std::vector<shelf::bf16_t> h_r1(elems, shelf::bf16_t{0u});
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        for (std::uint32_t c = 0u; c < features; ++c) {
+            const shelf::bf16_t v = to_bf16(static_cast<float>((r * 17u + c * 3u) % 251u) * 0.03125f - 2.0f);
+            const std::size_t idx = static_cast<std::size_t>(r) * row_stride + c;
+            h_ref[idx] = v;
+            if (r < split) h_r0[idx] = v;
+            else h_r1[idx] = v;
+        }
+    }
+
+    shelf::bf16_t* d_buf[2]{};
+    std::uint32_t* d_flags[2]{};
+    std::uint32_t* d_abort = alloc_fg<std::uint32_t>(4u);
+    hipStream_t st[2]{};
+    for (int r = 0; r < 2; ++r) {
+        check(hipStreamCreate(&st[r]) == hipSuccess, "ag stream create");
+        d_buf[r] = alloc_dev<shelf::bf16_t>(elems);
+        d_flags[r] = alloc_fg<std::uint32_t>(kFlagWords);
+        upload(d_buf[r], r == 0 ? h_r0 : h_r1);
+    }
+
+    shelf::kernel::Tp2AllGatherArgs invalid{};
+    check(shelf::kernel::launch_tp2_sp_allgather_bf16(invalid, st[0]) == hipErrorInvalidValue,
+          "ag rejects invalid args");
+
+    for (std::uint32_t round = 1u; round <= 3u; ++round) {
+        for (int r = 0; r < 2; ++r) {
+            shelf::kernel::Tp2AllGatherArgs args{};
+            args.self_rank = static_cast<std::uint32_t>(r);
+            args.rows = rows;
+            args.split_row = split;
+            args.features = features;
+            args.row_stride = row_stride;
+            args.seq = round;
+            args.parity = round & 1u;
+            args.my_buf = d_buf[r];
+            args.peer_buf = d_buf[1 - r];
+            args.my_flags = d_flags[r];
+            args.peer_flags = d_flags[1 - r];
+            args.aborted = d_abort;
+            check(shelf::kernel::launch_tp2_sp_allgather_bf16(args, st[r]) == hipSuccess,
+                  "tp2 sp allgather launch");
+        }
+        for (int r = 0; r < 2; ++r) check(hipStreamSynchronize(st[r]) == hipSuccess, "ag sync");
+    }
+
+    std::vector<shelf::bf16_t> g0(elems), g1(elems);
+    download(g0, d_buf[0]);
+    download(g1, d_buf[1]);
+    bool exact = true;
+    for (std::uint32_t r = 0u; r < rows && exact; ++r) {
+        for (std::uint32_t c = 0u; c < features; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(r) * row_stride + c;
+            if (g0[idx].data != h_ref[idx].data || g1[idx].data != h_ref[idx].data) {
+                exact = false;
+                break;
+            }
+        }
+    }
+    check(exact, "tp2 sp allgather bit-exact on both ranks");
+
+    for (int r = 0; r < 2; ++r) {
+        (void)hipStreamDestroy(st[r]);
+        (void)hipFree(d_buf[r]);
+        (void)hipFree(d_flags[r]);
+    }
+    (void)hipFree(d_abort);
+}
+
 }
 
 int main() {
@@ -700,6 +982,23 @@ int main() {
     run_simulated_2rank(23u, 2560u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm);
     run_simulated_4rank(21u, 288u, shelf::kernel::Tp4OneShotMode::ResidualAdd, 0u, 3u, true);
     run_simulated_2rank(65u, 264u, shelf::kernel::Tp4OneShotMode::Plain, true);
+    run_simulated_2rank_sp(128u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
+    run_simulated_2rank_sp(129u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
+    run_simulated_2rank_sp(256u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, true);
+    run_simulated_2rank_sp(129u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApply, true);
+    run_simulated_2rank_sp(131u, 512u, shelf::kernel::Tp4OneShotMode::ResidualAdd, false);
+    run_simulated_2rank_sp(133u, 512u, shelf::kernel::Tp4OneShotMode::Plain, true);
+    run_simulated_2rank_sp(512u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
+    run_simulated_2rank_sp(513u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, true);
+    run_simulated_2rank_sp(1024u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApply, false);
+    run_simulated_2rank_sp(1025u, 2048u, shelf::kernel::Tp4OneShotMode::ResidualAdd, true);
+    run_simulated_2rank_sp(2048u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
+    run_simulated_2rank_sp(2049u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, true);
+    run_simulated_2rank_allgather(128u, 2048u, 2048u);
+    run_simulated_2rank_allgather(129u, 2048u, 2048u);
+    run_simulated_2rank_allgather(257u, 8192u, 8192u);
+    run_simulated_2rank_allgather(2048u, 2048u, 2048u);
+    run_simulated_2rank_allgather(2049u, 2048u, 2048u);
     test_abort_exits_cleanly();
     if (g_fail != 0) {
         std::printf("FAILED %d checks\n", g_fail);

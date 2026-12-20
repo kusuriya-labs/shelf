@@ -49,13 +49,24 @@ struct TpProgramSegment {
     uint32_t producer_moe_sigmoid_dispatch = UINT32_MAX;
     ValueId argmax_output{};
     uint32_t argmax_dispatch = UINT32_MAX;
+    bool sp_in = false;
+    bool sp_reduce_scatter = false;
+    bool sp_exit_allgather = false;
+    uint32_t sp_prefix_end = 0;
+    ValueId sp_gather_value{};
 };
 
 struct TpExecutionSchedule {
     std::vector<TpProgramSegment> segments;
+    bool sp_enabled = false;
 
     bool active() const noexcept { return !segments.empty(); }
 };
+
+inline uint32_t tp2_sp_split_row(uint32_t rows) noexcept {
+    const uint32_t half = rows >> 1u;
+    return half >= 16u ? (half & ~15u) : (half & ~1u);
+}
 
 Result<TpExecutionSchedule> build_tp_execution_schedule(
     const PrimitiveGraph& graph,
@@ -98,6 +109,7 @@ struct TpSumTarget {
     void* norm_output = nullptr;
     uint32_t norm_output_row_stride = 0;
     float norm_eps = 1e-6f;
+    uint32_t sp_split_row = 0u;
     TpMoeCombineSource moe_combine{};
 };
 
@@ -177,6 +189,20 @@ public:
     virtual bool supports_fused_moe_oneshot() const noexcept { return false; }
 
     virtual bool supports_fused_moe_twoshot() const noexcept { return false; }
+
+    virtual bool supports_sp_prefill() const noexcept { return false; }
+
+    virtual Status allgather_bf16(int rank, void* ptr, uint32_t rows, uint32_t split_row,
+                                  uint32_t features, uint32_t row_stride, hipStream_t stream) {
+        (void)rank;
+        (void)ptr;
+        (void)rows;
+        (void)split_row;
+        (void)features;
+        (void)row_stride;
+        (void)stream;
+        return Status::unsupported("tp allgather is not supported", __FILE__, __LINE__);
+    }
 
     virtual Status peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
                                      void*& peer_out) {
@@ -283,6 +309,20 @@ public:
     virtual bool supports_fused_moe_oneshot() const noexcept { return false; }
 
     virtual bool supports_fused_moe_twoshot() const noexcept { return false; }
+
+    virtual bool supports_sp_prefill() const noexcept { return false; }
+
+    virtual Status allgather_bf16(int rank, void* ptr, uint32_t rows, uint32_t split_row,
+                                  uint32_t features, uint32_t row_stride, hipStream_t stream) {
+        (void)rank;
+        (void)ptr;
+        (void)rows;
+        (void)split_row;
+        (void)features;
+        (void)row_stride;
+        (void)stream;
+        return Status::unsupported("tp allgather is not supported", __FILE__, __LINE__);
+    }
 
     virtual Status reserve(std::size_t bytes) {
         (void)bytes;

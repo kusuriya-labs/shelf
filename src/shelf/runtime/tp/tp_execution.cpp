@@ -1,6 +1,8 @@
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/runtime/cvec.h>
 
+#include <algorithm>
+
 namespace shelf::runtime {
 
 bool tp_bf16_views_disjoint(const void* a, uint64_t a_rows, uint64_t a_stride,
@@ -248,6 +250,214 @@ void try_bind_argmax_consumer(const Program& program,
     segment.argmax_dispatch = group_end;
 }
 
+bool is_sp_prefix_kernel(KernelId k) noexcept {
+    switch (k) {
+        case KernelId::LINEAR_BF16:
+        case KernelId::LINEAR_INT8_W32:
+        case KernelId::SILU:
+        case KernelId::HYPER_MIX:
+        case KernelId::HYPER_INJECT:
+        case KernelId::RMS_NORM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_external_output_id(const PrimitiveGraph& graph, uint32_t vid) noexcept {
+    for (const ValueId out : graph.external_outputs) {
+        if (out.id == vid) return true;
+    }
+    return false;
+}
+
+bool is_view_base_id(const PrimitiveGraph& graph, uint32_t vid) noexcept {
+    for (const PrimitiveValueView& view : graph.views) {
+        if (view.base.id == vid) return true;
+    }
+    return false;
+}
+
+bool is_aligned_bf16_token_binding(const ValueBinding* b, bool allow_external_out) noexcept {
+    if (b == nullptr) return false;
+    if (b->dtype != ValueDType::BF16 || b->row_domain != ValueRowDomain::TOKEN_ROWS) return false;
+    if (b->storage != ValueStorage::WORKSPACE &&
+        (!allow_external_out || b->storage != ValueStorage::EXTERNAL_OUTPUT)) {
+        return false;
+    }
+    return b->feature_count != 0u && (b->feature_count & 7u) == 0u &&
+           b->row_stride >= b->feature_count && (b->row_stride & 7u) == 0u;
+}
+
+bool try_plan_sp_window(const PrimitiveGraph& graph, const Program& program,
+                        const TpProgramSegment& prev_seg, const TpProgramSegment& seg,
+                        uint32_t& sp_prefix_end, ValueId& gather_value,
+                        bool& carries_sharded_residual) {
+    sp_prefix_end = 0u;
+    gather_value = ValueId{};
+    carries_sharded_residual = false;
+
+    if (prev_seg.barrier_after != TpBarrierKind::SumHidden ||
+        prev_seg.combine_local_cols != 0u ||
+        prev_seg.fusion != TpCombineFusion::HyperApplyRmsNorm ||
+        prev_seg.fusion_norm_dispatch >= program.dispatches.size()) {
+        return false;
+    }
+    const auto* prev_comb = program.find_value(prev_seg.combine_value);
+    const auto* hyper_b = program.find_value(prev_seg.fusion_output);
+    const auto& norm_d = program.dispatches[prev_seg.fusion_norm_dispatch];
+    if (norm_d.output_count != 1u) return false;
+    const ValueId normed_id{norm_d.output_slots[0]};
+    const auto* normed_b = program.find_value(normed_id);
+    if (!is_aligned_bf16_token_binding(prev_comb, false) ||
+        !is_aligned_bf16_token_binding(hyper_b, false) ||
+        !is_aligned_bf16_token_binding(normed_b, false)) {
+        return false;
+    }
+    if (is_external_output_id(graph, prev_seg.fusion_output.id) ||
+        is_view_base_id(graph, prev_seg.fusion_output.id) ||
+        is_external_output_id(graph, normed_id.id) ||
+        is_view_base_id(graph, normed_id.id)) {
+        return false;
+    }
+
+    const uint32_t seg_limit = seg.barrier_after != TpBarrierKind::None ? seg.producer_end : seg.dispatch_end;
+    if (seg.dispatch_begin >= seg_limit || seg_limit > program.dispatches.size()) return false;
+
+    uint32_t mix_d = UINT32_MAX;
+    const uint32_t scan_limit = std::min(seg_limit, seg.dispatch_begin + 8u);
+    for (uint32_t d = seg.dispatch_begin; d < scan_limit; ++d) {
+        const auto& b = program.dispatches[d];
+        if (!is_sp_prefix_kernel(b.kernel_id)) return false;
+        if (b.kernel_id == KernelId::HYPER_MIX) {
+            mix_d = d;
+            break;
+        }
+    }
+    if (mix_d == UINT32_MAX) return false;
+    const auto& mix_b = program.dispatches[mix_d];
+    if (mix_b.output_count != 1u) return false;
+    const ValueId mixed_id{mix_b.output_slots[0]};
+    const auto* mixed_b = program.find_value(mixed_id);
+    if (!is_aligned_bf16_token_binding(mixed_b, true)) return false;
+
+    uint32_t end_d = mix_d + 1u;
+    ValueId inject_id{};
+    if (end_d < seg_limit && program.dispatches[end_d].kernel_id == KernelId::HYPER_INJECT) {
+        const auto& inj_b = program.dispatches[end_d];
+        if (inj_b.output_count != 1u) return false;
+        inject_id = ValueId{inj_b.output_slots[0]};
+        ++end_d;
+    }
+
+    std::vector<uint32_t> sharded_ids;
+    sharded_ids.reserve(12u);
+    auto add_sharded = [&](uint32_t vid) {
+        if (std::find(sharded_ids.begin(), sharded_ids.end(), vid) == sharded_ids.end()) {
+            sharded_ids.push_back(vid);
+        }
+    };
+    add_sharded(prev_seg.fusion_output.id);
+    add_sharded(normed_id.id);
+
+    for (uint32_t d = seg.dispatch_begin; d < end_d; ++d) {
+        const auto& b = program.dispatches[d];
+        if (!is_sp_prefix_kernel(b.kernel_id)) return false;
+        for (uint32_t i = 0u; i < b.input_count; ++i) {
+            const uint32_t in_id = b.input_slots[i];
+            const auto* ib = program.find_value(ValueId{in_id});
+            if (ib == nullptr || ib->row_domain != ValueRowDomain::TOKEN_ROWS ||
+                ib->storage != ValueStorage::WORKSPACE) {
+                return false;
+            }
+            if (std::find(sharded_ids.begin(), sharded_ids.end(), in_id) == sharded_ids.end()) {
+                return false;
+            }
+        }
+        for (uint32_t o = 0u; o < b.output_count; ++o) {
+            const uint32_t out_id = b.output_slots[o];
+            const auto* ob = program.find_value(ValueId{out_id});
+            const bool is_mixed = out_id == mixed_id.id;
+            if (ob == nullptr || ob->row_domain != ValueRowDomain::TOKEN_ROWS) return false;
+            if (ob->storage != ValueStorage::WORKSPACE &&
+                (!is_mixed || ob->storage != ValueStorage::EXTERNAL_OUTPUT)) {
+                return false;
+            }
+            if (!is_mixed) add_sharded(out_id);
+        }
+    }
+
+    const bool seg_can_consume_sharded =
+        seg.barrier_after == TpBarrierKind::SumHidden &&
+        seg.combine_local_cols == 0u &&
+        (seg.fusion == TpCombineFusion::HyperApply ||
+         seg.fusion == TpCombineFusion::HyperApplyRmsNorm) &&
+        seg.producer_end < program.dispatches.size() &&
+        is_aligned_bf16_token_binding(program.find_value(seg.combine_value), false) &&
+        is_aligned_bf16_token_binding(program.find_value(seg.fusion_output), true);
+
+    bool residual_consumed_by_seg = false;
+    for (const uint32_t vid : sharded_ids) {
+        if (is_external_output_id(graph, vid) || is_view_base_id(graph, vid)) {
+            return false;
+        }
+    }
+
+    for (uint32_t d = 0u; d < program.dispatches.size(); ++d) {
+        if (d == prev_seg.fusion_norm_dispatch) continue;
+        if (d >= seg.dispatch_begin && d < end_d) continue;
+        const auto& b = program.dispatches[d];
+        for (uint32_t i = 0u; i < b.input_count; ++i) {
+            const uint32_t in_id = b.input_slots[i];
+            if (std::find(sharded_ids.begin(), sharded_ids.end(), in_id) == sharded_ids.end()) {
+                continue;
+            }
+            const bool is_seg_apply =
+                seg_can_consume_sharded && d == seg.producer_end &&
+                ((in_id == prev_seg.fusion_output.id && seg.fusion_residual.id == in_id) ||
+                 (inject_id.id != 0u && in_id == inject_id.id && seg.fusion_injection.id == in_id));
+            if (!is_seg_apply) return false;
+            if (in_id == prev_seg.fusion_output.id) residual_consumed_by_seg = true;
+        }
+    }
+
+    if (inject_id.id != 0u && !residual_consumed_by_seg) return false;
+    sp_prefix_end = end_d;
+    gather_value = mixed_id;
+    carries_sharded_residual = residual_consumed_by_seg;
+    return true;
+}
+
+void plan_tp2_sequence_parallel(const PrimitiveGraph& graph, const Program& program,
+                                TpExecutionSchedule& schedule) {
+    const std::size_t n = schedule.segments.size();
+    bool currently_in_sp = false;
+    for (std::size_t s = 0u; s < n; ++s) {
+        auto& seg = schedule.segments[s];
+        uint32_t sp_end = 0u;
+        ValueId gather_val{};
+        bool carries = false;
+        const bool can_enter =
+            (s + 1u < n) &&
+            try_plan_sp_window(graph, program, seg, schedule.segments[s + 1u],
+                               sp_end, gather_val, carries);
+        if (can_enter) {
+            seg.sp_reduce_scatter = true;
+            seg.sp_exit_allgather = false;
+            auto& next = schedule.segments[s + 1u];
+            next.sp_in = true;
+            next.sp_prefix_end = sp_end;
+            next.sp_gather_value = gather_val;
+            schedule.sp_enabled = true;
+            currently_in_sp = carries;
+        } else if (currently_in_sp) {
+            seg.sp_reduce_scatter = true;
+            seg.sp_exit_allgather = true;
+            currently_in_sp = false;
+        }
+    }
+}
+
 }  // namespace
 
 Result<TpExecutionSchedule> build_tp_execution_schedule(
@@ -347,6 +557,9 @@ Result<TpExecutionSchedule> build_tp_execution_schedule(
     if (current.dispatch_begin < program.dispatches.size()) {
         current.dispatch_end = static_cast<uint32_t>(program.dispatches.size());
         schedule.segments.push_back(current);
+    }
+    if (tp_size == 2u) {
+        plan_tp2_sequence_parallel(graph, program, schedule);
     }
     return schedule;
 }

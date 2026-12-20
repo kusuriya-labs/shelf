@@ -47,6 +47,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 | 設定 | 既定値 | 適用条件 | 最終調整 |
 | --- | --- | --- | --- |
 | `SHELF_TP_PREFILL_TI8` | `1` | 全方向 P2P、BF16、65 行以上。4 ランクは対称な 2 ペア間で ti8 圧縮、2 ランクは非圧縮。[通信条件](multi-gpu.md) | `af4abb96`（2026-12-13） |
+| `SHELF_TP_PREFILL_SP` | `1` | 2 ランク全方向 P2P の事前充填で、既定 1,024 行以上（`SHELF_TP_PREFILL_SP_MIN_ROWS` で下限 65 以上に変更可）のトークン独立領域（Hyper-Connection 混合・RMSNorm 等）を ReduceScatter + AllGather で 2 GPU に分割実行する。Decode 経路（小バッチ）と非対応構成は自動フォールバック。[通信条件](multi-gpu.md) | `feat/a823`（2026-12-20） |
 | `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | [EXL3 grouped の出力領域再利用](quantization.md)と、4 ランクの 2-Shot および 2 ランクの `PairIntra` への MoE 入力融合。PairIntra では 65 行以上で、ローカルの部分和領域がエキスパート出力、共有出力、ゲート、選択重み、行番号と重ならない場合に融合する | `c6bd9f73` / 2026-12-13 |
 
 ### 確率的サンプリング

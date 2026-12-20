@@ -981,7 +981,7 @@ int run_quality(int argc, char** argv) {
     }
     auto tp_memory = std::make_unique<shelf::gpu::GpuMemoryManager>(memory_result.release());
     tp_cfg.memory = tp_memory.get();
-    tp_cfg.working_set_reserve_bytes = 1ull * 1024ull * 1024ull * 1024ull;
+    tp_cfg.working_set_reserve_bytes = 0u;
     shelf::Status sel = shelf::models::select_tp_rank_model(tp_cfg);
     if (!sel.ok()) {
         fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());

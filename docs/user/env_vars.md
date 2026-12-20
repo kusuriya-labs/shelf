@@ -78,6 +78,8 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_TP_HIER` | `1` | runtime | `0` で 4 GPU のイベント経路で、全方向 P2P を利用する階層通信を無効にする |
 | `SHELF_TP_HIER_MIN_BYTES` | `262144` | runtime | 4 GPU の階層通信を選ぶ最小入力サイズ。各 rank の行数 × 行ストライド × 2 バイトで判定する |
 | `SHELF_TP_PREFILL_TI8` | `1` | runtime | 65 行以上の事前充填で 4 GPU の 2-Shot AllReduce を使う。`1` はスイッチ間の部分和を非可逆圧縮し、`fp32` は非圧縮で交換する。どちらも加算順序の違いで生成結果が変わり得る。2 GPU では両設定とも非圧縮。`0` で従来の通信経路に戻す。[適用条件](../developer/multi-gpu.md) |
+| `SHELF_TP_PREFILL_SP` | `1` | runtime | 2 GPU 全方向 P2P の事前充填で、トークン独立の非 GEMM 領域（Hyper-Connection 混合・RMSNorm 等）を ReduceScatter + AllGather による Sequence Parallelism で 2 分割する。`0` で従来の複製経路に戻す。[適用条件](../developer/multi-gpu.md) |
+| `SHELF_TP_PREFILL_SP_MIN_ROWS` | `1024` | runtime | `SHELF_TP_PREFILL_SP=1` を適用する最小トークン行数（下限 `65`）。未満のバッチ・Decode は既存の TP 経路を維持する |
 | `SHELF_TP_SIGNAL_BARRIER` | 未設定 | compute / server / bench / tests | `1` で StreamSignal を強制、`0` で Event に固定する |
 | `SHELF_TP_DEBUG` | 未設定 | runtime | `1` で TP workspace の reserve / 拡張ログを stderr に出す |
 | `SHELF_PCIE_FRAC` | `0.25` | compute / server / bench | ランタイムが使用してよい PCIe 帯域の割合（`--pcie-frac` と同等） |

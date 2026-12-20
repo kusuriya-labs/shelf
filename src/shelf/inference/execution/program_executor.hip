@@ -143,17 +143,22 @@ Result<HostResolvedValue> resolve_host_value(
         if (found->slot >= ctx.external_input_count || ctx.external_inputs == nullptr)
             return Status::invalid_argument("external input slot out of range", __FILE__, __LINE__);
         out.ptr = const_cast<void*>(ctx.external_inputs[found->slot]);
-        return out;
-    }
-    if (found->storage == ::shelf::runtime::ValueStorage::EXTERNAL_OUTPUT) {
+    } else if (found->storage == ::shelf::runtime::ValueStorage::EXTERNAL_OUTPUT) {
         if (found->slot >= ctx.external_output_count || ctx.external_outputs == nullptr)
             return Status::invalid_argument("external output slot out of range", __FILE__, __LINE__);
         out.ptr = ctx.external_outputs[found->slot];
-        return out;
+    } else {
+        if (ctx.workspace == nullptr)
+            return Status::invalid_state("workspace not bound", __FILE__, __LINE__);
+        out.ptr = ctx.workspace + found->offset;
     }
-    if (ctx.workspace == nullptr)
-        return Status::invalid_state("workspace not bound", __FILE__, __LINE__);
-    out.ptr = ctx.workspace + found->offset;
+    if (ctx.sp_row_offset != 0u &&
+        out.row_domain == ::shelf::runtime::ValueRowDomain::TOKEN_ROWS &&
+        out.ptr != nullptr) {
+        const std::size_t elem = ::shelf::runtime::value_dtype_bytes(out.dtype);
+        out.ptr = static_cast<uint8_t*>(out.ptr) +
+                  static_cast<std::size_t>(ctx.sp_row_offset) * out.row_stride * elem;
+    }
     return out;
 }
 
@@ -294,6 +299,11 @@ Status launch_host_binding(
     const ::shelf::runtime::Program& program,
     HostExecutionContext& ctx,
     hipStream_t stream) {
+    if (ctx.sp_row_offset != 0u) {
+        return Status::invalid_state(
+            "sequence-parallel dispatch fell back to correctness interpreter",
+            __FILE__, __LINE__);
+    }
     const bool sync_each_op = g_op_dump_enabled || g_op_sync_enabled;
     if (ctx.batch_context == nullptr)
         return Status::invalid_state("batch context not bound", __FILE__, __LINE__);
@@ -1866,6 +1876,77 @@ Status execute_program_tp_ranges(
         if (continuous_ran) return Status::make_ok();
     }
 #endif
+    struct SpScopeGuard {
+        uint32_t& actual_rows;
+        uint32_t& sp_row_offset;
+        uint32_t saved_rows;
+        uint32_t saved_offset;
+        SpScopeGuard(HostExecutionContext& c, uint32_t rows, uint32_t offset)
+            : actual_rows(c.actual_rows),
+              sp_row_offset(c.sp_row_offset),
+              saved_rows(c.actual_rows),
+              saved_offset(c.sp_row_offset) {
+            actual_rows = rows;
+            sp_row_offset = offset;
+        }
+        ~SpScopeGuard() {
+            actual_rows = saved_rows;
+            sp_row_offset = saved_offset;
+        }
+    };
+    const auto sp_env_enabled = []() noexcept -> bool {
+        const char* env = std::getenv("SHELF_TP_PREFILL_SP");
+        return env == nullptr || env[0] == '\0' || env[0] != '0';
+    };
+    const auto sp_env_min_rows = []() noexcept -> uint32_t {
+        const char* env = std::getenv("SHELF_TP_PREFILL_SP_MIN_ROWS");
+        if (env != nullptr && env[0] != '\0') {
+            const unsigned long v = std::strtoul(env, nullptr, 10);
+            if (v >= 65ul && v <= UINT32_MAX) return static_cast<uint32_t>(v);
+        }
+        return 1024u;
+    };
+    const uint32_t sp_total_rows = ctx.actual_rows;
+    bool sp_run =
+        sp_env_enabled() &&
+        schedule.sp_enabled &&
+        begin_dispatch == 0u &&
+        ctx.tp_size == 2u &&
+        (rank == 0 || rank == 1) &&
+        sp_total_rows >= sp_env_min_rows() &&
+        ctx.value_trace == nullptr &&
+        ctx.layer_override_count == 0u &&
+        ctx.prefix_capture_count == 0u &&
+        ctx.cpu_moe == nullptr &&
+        ctx.cpu_projection == 0u &&
+        !ctx.capturing_graph &&
+        ctx.tp_graph_policy == TpGraphPolicy::Disabled &&
+        barrier->rank_count() == 2u &&
+        barrier->supports_combine_fusion() &&
+        barrier->supports_sp_prefill();
+    const uint32_t sp_split_row =
+        sp_run ? ::shelf::runtime::tp2_sp_split_row(sp_total_rows) : 0u;
+    if (sp_run && (sp_split_row == 0u || sp_split_row >= sp_total_rows)) {
+        sp_run = false;
+    }
+    if (sp_run) {
+        const std::size_t inbox_cap = barrier->graph_inbox_capacity();
+        const uint64_t max_half =
+            std::max<uint64_t>(sp_split_row, sp_total_rows - sp_split_row);
+        for (const auto& seg : schedule.segments) {
+            if (!seg.sp_reduce_scatter) continue;
+            const auto* vb = program.find_value(seg.combine_value);
+            if (vb == nullptr || vb->dtype != ::shelf::runtime::ValueDType::BF16 ||
+                max_half * vb->feature_count * sizeof(uint16_t) > inbox_cap) {
+                sp_run = false;
+                break;
+            }
+        }
+    }
+    const uint32_t sp_my_base = (sp_run && rank == 1) ? sp_split_row : 0u;
+    const uint32_t sp_my_rows =
+        sp_run ? (rank == 0 ? sp_split_row : (sp_total_rows - sp_split_row)) : 0u;
+
     uint32_t next_begin = 0;
     for (std::size_t segment_index = 0; segment_index < schedule.segments.size();
          ++segment_index) {
@@ -1880,15 +1961,37 @@ Status execute_program_tp_ranges(
         if (static_cast<size_t>(segment.dispatch_end) <= begin_dispatch) {
             continue;
         }
-        const uint32_t seg_begin =
+        uint32_t seg_begin =
             (static_cast<size_t>(segment.dispatch_begin) < begin_dispatch)
                 ? static_cast<uint32_t>(begin_dispatch)
                 : segment.dispatch_begin;
         const bool combines = segment.barrier_after != ::shelf::runtime::TpBarrierKind::None;
+        const bool seg_sp_rs = sp_run && segment.sp_reduce_scatter;
         auto* active_barrier = barrier;
         const int active_rank = rank;
         if (combines && active_barrier == nullptr) {
             return Status::invalid_state("tp barrier hook not bound", __FILE__, __LINE__);
+        }
+        if (sp_run && segment.sp_in) {
+            if (segment.sp_prefix_end <= seg_begin ||
+                segment.sp_prefix_end > segment.dispatch_end) {
+                return Status::invalid_state("tp sp prefix range is invalid",
+                                             __FILE__, __LINE__);
+            }
+            {
+                SpScopeGuard sp_guard(ctx, sp_my_rows, sp_my_base);
+                Status sp_st = execute_program_range(
+                    program, ctx, stream, seg_begin, segment.sp_prefix_end);
+                if (!sp_st.ok()) return sp_st;
+            }
+            auto gather_res = resolve_host_value(program, segment.sp_gather_value, ctx);
+            if (!gather_res.ok()) return gather_res.status();
+            const HostResolvedValue& gv = gather_res.value();
+            Status ag_st = active_barrier->allgather_bf16(
+                active_rank, gv.ptr, sp_total_rows, sp_split_row,
+                gv.feature_count, gv.row_stride, stream);
+            if (!ag_st.ok()) return ag_st;
+            seg_begin = segment.sp_prefix_end;
         }
         HostResolvedValue value{};
         uint32_t producer_begin = seg_begin;
@@ -1912,7 +2015,7 @@ Status execute_program_tp_ranges(
             const uint64_t arm_bytes = arm_rows * static_cast<uint64_t>(value.row_stride) *
                                        ::shelf::runtime::value_dtype_bytes(value.dtype);
             const bool allow_peer_write =
-                arm_bytes != 0 && !use_argmax && segment.combine_local_cols == 0u &&
+                !seg_sp_rs && arm_bytes != 0 && !use_argmax && segment.combine_local_cols == 0u &&
                 (begin_dispatch != 0u || !tp_segment_graph_may_run(program, ctx, segment_index));
             if (allow_peer_write) {
                 void* peer = nullptr;
@@ -2006,15 +2109,23 @@ Status execute_program_tp_ranges(
                     }
                 }
                 if (segment.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm) {
-                    auto bound = bind_tp_rmsnorm(program, ctx, segment, target);
-                    if (!bound.ok()) return bound.status();
-                    if (!bound.value()) {
+                    if (seg_sp_rs && segment.sp_exit_allgather) {
                         target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
                         post_barrier_begin = segment.fusion_norm_dispatch;
+                    } else {
+                        auto bound = bind_tp_rmsnorm(program, ctx, segment, target);
+                        if (!bound.ok()) return bound.status();
+                        if (!bound.value()) {
+                            target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+                            post_barrier_begin = segment.fusion_norm_dispatch;
+                        }
                     }
                 }
             } else if (segment.fusion != ::shelf::runtime::TpCombineFusion::None) {
                 post_barrier_begin = segment.producer_end;
+            }
+            if (seg_sp_rs) {
+                target.sp_split_row = sp_split_row;
             }
             if (!use_argmax) {
                 auto moe_bound = try_bind_tp_moe_combine(
@@ -2070,7 +2181,20 @@ Status execute_program_tp_ranges(
             if (!direct.ok()) {
                 st = direct.status();
             } else if (!direct.value()) {
-                st = active_barrier->arrive(active_rank, target, stream, peer_written);
+                if (seg_sp_rs) {
+                    st = Status::invalid_state(
+                        "tp2 sp reduce-scatter direct path declined", __FILE__, __LINE__);
+                    active_barrier->abort(st);
+                } else {
+                    st = active_barrier->arrive(active_rank, target, stream, peer_written);
+                }
+            } else if (seg_sp_rs && segment.sp_exit_allgather) {
+                const uint32_t gather_features = target.hc != 0u
+                    ? target.hc * target.hidden
+                    : target.feature_count;
+                st = active_barrier->allgather_bf16(
+                    active_rank, target.fusion_output, sp_total_rows, sp_split_row,
+                    gather_features, target.output_row_stride, stream);
             }
         }
         ctx.tp_peer_armed = false;
@@ -2079,10 +2203,18 @@ Status execute_program_tp_ranges(
         ctx.tp_peer_value = 0;
         if (!st.ok()) return st;
         if (post_barrier_begin < segment.dispatch_end) {
-            Status consumer = execute_program_range(program, ctx, stream,
-                                                    post_barrier_begin,
-                                                    segment.dispatch_end);
-            if (!consumer.ok()) return consumer;
+            if (seg_sp_rs && !segment.sp_exit_allgather) {
+                SpScopeGuard sp_guard(ctx, sp_my_rows, sp_my_base);
+                Status consumer = execute_program_range(program, ctx, stream,
+                                                        post_barrier_begin,
+                                                        segment.dispatch_end);
+                if (!consumer.ok()) return consumer;
+            } else {
+                Status consumer = execute_program_range(program, ctx, stream,
+                                                        post_barrier_begin,
+                                                        segment.dispatch_end);
+                if (!consumer.ok()) return consumer;
+            }
         }
     }
     return Status::make_ok();

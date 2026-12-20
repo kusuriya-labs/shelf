@@ -2311,6 +2311,149 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_ar_bf16_kernel(
     }
 }
 
+using Tp2V4u32 = uint32_t __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ void tp2_store_nt_u4(uint4* dst, uint4 v) {
+    const Tp2V4u32 vec = {v.x, v.y, v.z, v.w};
+    __builtin_nontemporal_store(vec, reinterpret_cast<Tp2V4u32*>(dst));
+}
+
+template <Tp4OneShotMode kMode, bool kHasMoe>
+__global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_rs_bf16_kernel(
+    Tp2IntraArArgs args) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t b = blockIdx.x;
+    const uint32_t tiles = gridDim.x;
+
+    __shared__ uint32_t s_aborted;
+    __shared__ float wave_sums[8];
+    __shared__ float s_inv;
+    __shared__ uint32_t s_rescale;
+    __shared__ float s_scale;
+    __shared__ int32_t s_row[16];
+    __shared__ float s_weight[16];
+    __shared__ float s_gate;
+    if (tid == 0u) s_aborted = 0u;
+    __syncthreads();
+
+    const uint32_t split = args.rs_split_row;
+    const uint32_t my_base = args.self_rank == 0u ? 0u : split;
+    const uint32_t my_rows = args.self_rank == 0u ? split : (args.rows - split);
+    const uint32_t peer_base = args.self_rank == 0u ? split : 0u;
+    const uint32_t peer_rows = args.self_rank == 0u ? (args.rows - split) : split;
+    const uint32_t pr0 = static_cast<uint32_t>((static_cast<uint64_t>(peer_rows) * b) / tiles);
+    const uint32_t pr1 = static_cast<uint32_t>((static_cast<uint64_t>(peer_rows) * (b + 1u)) / tiles);
+    const uint32_t mr0 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * b) / tiles);
+    const uint32_t mr1 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * (b + 1u)) / tiles);
+    const uint32_t vec8_per_row = args.hidden >> 3u;
+    uint4* peer_dst = static_cast<uint4*>(args.peer_recv);
+
+    if constexpr (kHasMoe) {
+        for (uint32_t lr = pr0; lr < pr1; ++lr) {
+            if (lr != pr0) __syncthreads();
+            const uint32_t row = peer_base + lr;
+            ti8_prepare_moe_row(args, row, tid, s_row, s_weight, s_gate);
+            const float gate = s_gate;
+            uint4* dst = peer_dst + static_cast<uint64_t>(lr) * vec8_per_row;
+            for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
+                tp2_store_nt_u4(dst + v, ti8_compute_moe_vec8(args, row, v << 3u, s_row, s_weight, gate));
+            }
+        }
+    } else {
+        const uint16_t* own_base = static_cast<const uint16_t*>(args.own);
+        for (uint32_t lr = pr0; lr < pr1; ++lr) {
+            const uint32_t row = peer_base + lr;
+            const uint4* src = reinterpret_cast<const uint4*>(
+                own_base + static_cast<uint64_t>(row) * args.own_stride);
+            uint4* dst = peer_dst + static_cast<uint64_t>(lr) * vec8_per_row;
+            for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
+                tp2_store_nt_u4(dst + v, src[v]);
+            }
+        }
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __syncthreads();
+    if (tid == 0u) {
+        __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+
+    if constexpr (kHasMoe) {
+        uint16_t* own_mut = static_cast<uint16_t*>(args.plain_out);
+        for (uint32_t lr = mr0; lr < mr1; ++lr) {
+            __syncthreads();
+            const uint32_t row = my_base + lr;
+            ti8_prepare_moe_row(args, row, tid, s_row, s_weight, s_gate);
+            const float gate = s_gate;
+            uint4* own_dst = reinterpret_cast<uint4*>(
+                own_mut + static_cast<uint64_t>(row) * args.own_stride);
+            for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
+                own_dst[v] = ti8_compute_moe_vec8(args, row, v << 3u, s_row, s_weight, gate);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,
+                       args.aborted, s_aborted)) {
+        return;
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+
+    ti8_apply_epilogue_rows<kMode>(
+        args, args.my_recv, my_base, mr0, mr1, wave_sums, s_inv, s_rescale, s_scale);
+
+    __syncthreads();
+    if (tid == 0u && args.my_done_counter != nullptr && args.done_slot != nullptr) {
+        uint32_t* cnt = args.my_done_counter + static_cast<uint64_t>(args.parity) * 16u;
+        const uint32_t prev = __hip_atomic_fetch_add(cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (prev + 1u == tiles) {
+            __hip_atomic_store(cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __threadfence_system();
+            __hip_atomic_store(args.done_slot + args.self_rank, args.done_epoch,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+__global__ __launch_bounds__(kTwoShotThreads) void tp2_sp_allgather_bf16_kernel(
+    Tp2AllGatherArgs args) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t b = blockIdx.x;
+    const uint32_t tiles = gridDim.x;
+
+    __shared__ uint32_t s_aborted;
+    if (tid == 0u) s_aborted = 0u;
+    __syncthreads();
+
+    const uint32_t my_base = args.self_rank == 0u ? 0u : args.split_row;
+    const uint32_t my_rows = args.self_rank == 0u ? args.split_row : (args.rows - args.split_row);
+    const uint32_t r0 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * b) / tiles);
+    const uint32_t r1 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * (b + 1u)) / tiles);
+    const uint32_t vec8_per_row = args.features >> 3u;
+    const uint16_t* src_base = static_cast<const uint16_t*>(args.my_buf);
+    uint16_t* dst_base = static_cast<uint16_t*>(args.peer_buf);
+    for (uint32_t lr = r0; lr < r1; ++lr) {
+        const uint64_t row_off = static_cast<uint64_t>(my_base + lr) * args.row_stride;
+        const uint4* src = reinterpret_cast<const uint4*>(src_base + row_off);
+        uint4* dst = reinterpret_cast<uint4*>(dst_base + row_off);
+        for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
+            tp2_store_nt_u4(dst + v, src[v]);
+        }
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __syncthreads();
+    if (tid == 0u) {
+        __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 2u, b), args.seq,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 2u, b), args.seq,
+                       args.aborted, s_aborted)) {
+        return;
+    }
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
 __global__ __launch_bounds__(kTwoShotThreads) void tp_ti8_roundtrip_bf16_kernel(
     const uint4* __restrict__ src, uint8_t* __restrict__ wire, uint4* __restrict__ dst,
     uint64_t total_vec8) {
@@ -2516,6 +2659,37 @@ hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stre
             }
         }
     }
+    if (args.rs_split_row != 0u) {
+        if (args.peer_written || args.rs_split_row >= args.rows) {
+            return hipErrorInvalidValue;
+        }
+        const uint32_t other_half = args.rows - args.rs_split_row;
+        const uint32_t min_half = args.rs_split_row < other_half ? args.rs_split_row : other_half;
+        const uint32_t rs_grid = min_half < kTp4TwoShotMaxTiles ? min_half : kTp4TwoShotMaxTiles;
+        auto launch_rs = [&]<bool kHasMoe>() -> hipError_t {
+            switch (args.mode) {
+                case Tp4OneShotMode::Plain:
+                    tp2_intra_rs_bf16_kernel<Tp4OneShotMode::Plain, kHasMoe>
+                        <<<rs_grid, kTwoShotThreads, 0, stream>>>(args);
+                    return hipGetLastError();
+                case Tp4OneShotMode::ResidualAdd:
+                    tp2_intra_rs_bf16_kernel<Tp4OneShotMode::ResidualAdd, kHasMoe>
+                        <<<rs_grid, kTwoShotThreads, 0, stream>>>(args);
+                    return hipGetLastError();
+                case Tp4OneShotMode::HyperApply:
+                    tp2_intra_rs_bf16_kernel<Tp4OneShotMode::HyperApply, kHasMoe>
+                        <<<rs_grid, kTwoShotThreads, 0, stream>>>(args);
+                    return hipGetLastError();
+                case Tp4OneShotMode::HyperApplyRmsNorm:
+                    tp2_intra_rs_bf16_kernel<Tp4OneShotMode::HyperApplyRmsNorm, kHasMoe>
+                        <<<rs_grid, kTwoShotThreads, 0, stream>>>(args);
+                    return hipGetLastError();
+            }
+            return hipErrorInvalidValue;
+        };
+        return args.has_moe_combine ? launch_rs.template operator()<true>()
+                                    : launch_rs.template operator()<false>();
+    }
     const uint32_t grid = args.rows < kTp4TwoShotMaxTiles ? args.rows : kTp4TwoShotMaxTiles;
     auto launch_tp2 = [&]<bool kPeerWritten, bool kHasMoe>() -> hipError_t {
         switch (args.mode) {
@@ -2541,6 +2715,26 @@ hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stre
     if (args.has_moe_combine) return launch_tp2.template operator()<false, true>();
     return args.peer_written ? launch_tp2.template operator()<true, false>()
                              : launch_tp2.template operator()<false, false>();
+}
+
+hipError_t launch_tp2_sp_allgather_bf16(const Tp2AllGatherArgs& args, hipStream_t stream) {
+    if (args.self_rank >= 2u || args.parity > 1u || args.rows < 2u ||
+        args.split_row == 0u || args.split_row >= args.rows ||
+        args.features == 0u || (args.features & 7u) != 0u ||
+        args.row_stride < args.features || (args.row_stride & 7u) != 0u ||
+        args.seq == 0u || args.my_buf == nullptr || args.peer_buf == nullptr ||
+        args.my_flags == nullptr || args.peer_flags == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (((reinterpret_cast<uintptr_t>(args.my_buf) |
+          reinterpret_cast<uintptr_t>(args.peer_buf)) & 15u) != 0u) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t other_half = args.rows - args.split_row;
+    const uint32_t min_half = args.split_row < other_half ? args.split_row : other_half;
+    const uint32_t grid = min_half < 32u ? min_half : 32u;
+    tp2_sp_allgather_bf16_kernel<<<grid, kTwoShotThreads, 0, stream>>>(args);
+    return hipGetLastError();
 }
 
 hipError_t launch_tp_ti8_roundtrip_bf16(const void* src, void* wire, void* dst,

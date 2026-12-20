@@ -385,6 +385,7 @@ struct HostExecutionContext {
     uint64_t staging_bytes = 0;
     void* host_staging = nullptr;
     uint32_t actual_rows = 0;
+    uint32_t sp_row_offset = 0;
     uint32_t actual_outputs = 0;
     uint32_t actual_sampled_outputs = 0;
     uint32_t actual_stochastic_outputs = 0;

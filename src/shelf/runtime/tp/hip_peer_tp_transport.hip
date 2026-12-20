@@ -1678,8 +1678,13 @@ Result<bool> HipPeerTpTransport::try_direct_sum(int rank, const TpSumTarget& tar
     const std::size_t inbox_cap = inbox_bytes_.load(std::memory_order_acquire);
     DirectPath path = DirectPath::Fallback;
     if (bytes != 0u && validate_tp_sum_target(target).ok()) {
-        if ((rank_count == 2u || rank_count == 4u) && !peer_written && fg4_oneshot_ready() &&
-            tp4_oneshot_target_eligible(target)) {
+        if (target.sp_split_row != 0u) {
+            if (rank_count == 2u && !peer_written && pair_intra_ready() &&
+                pair_intra_eligible(target, bytes)) {
+                path = DirectPath::PairIntra;
+            }
+        } else if ((rank_count == 2u || rank_count == 4u) && !peer_written && fg4_oneshot_ready() &&
+                   tp4_oneshot_target_eligible(target)) {
             path = DirectPath::OneShot;
         } else if (rank_count == 4u && !peer_written && bytes <= inbox_cap &&
                    ti8_twoshot_ready() && ti8_twoshot_eligible(target, bytes)) {
@@ -1704,7 +1709,8 @@ Result<bool> HipPeerTpTransport::try_direct_sum(int rank, const TpSumTarget& tar
     const uint64_t epoch = vote.published.load(std::memory_order_relaxed) + 1u;
     const auto slot = static_cast<std::size_t>(epoch & 1u);
     const DirectShape shape{path, target.rows, target.row_stride, target.feature_count,
-                            target.dtype, target.fusion, target.moe_combine.active};
+                            target.dtype, target.fusion, target.moe_combine.active,
+                            target.sp_split_row};
     vote.shape[slot] = shape;
     vote.published.store(epoch, std::memory_order_release);
     bool agreed = true;
@@ -2517,6 +2523,80 @@ bool HipPeerTpTransport::supports_fused_moe_twoshot() const noexcept {
     return ti8_twoshot_ready() || pair_intra_ready();
 }
 
+bool HipPeerTpTransport::supports_sp_prefill() const noexcept {
+    return pair_intra_ready();
+}
+
+Status HipPeerTpTransport::allgather_bf16(int rank, void* ptr, uint32_t rows, uint32_t split_row,
+                                          uint32_t features, uint32_t row_stride,
+                                          hipStream_t stream) {
+    if (rank < 0 || rank >= 2 || devices_.size() != 2u) {
+        return Status::invalid_argument("tp2 allgather rank out of range", __FILE__, __LINE__);
+    }
+    if (!pair_intra_ready()) {
+        return Status::unsupported("tp2 allgather requires intra-node pair p2p", __FILE__,
+                                   __LINE__);
+    }
+    if (graph_waits_aborted()) {
+        return Status::invalid_state("tp device barrier aborted", __FILE__, __LINE__);
+    }
+    if (ptr == nullptr || rows < 2u || split_row == 0u || split_row >= rows ||
+        features == 0u || (features & 7u) != 0u ||
+        row_stride < features || (row_stride & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(ptr) & 15u) != 0u) {
+        return Status::invalid_argument("tp2 allgather invalid arguments", __FILE__, __LINE__);
+    }
+    const std::size_t r = static_cast<std::size_t>(rank);
+    const std::size_t peer = 1u - r;
+    AllGatherVote& vote = ag_votes_[r];
+    const uint64_t epoch = vote.published.load(std::memory_order_relaxed) + 1u;
+    const auto slot = static_cast<std::size_t>(epoch & 1u);
+    vote.data[slot] = AllGatherVoteData{ptr, rows, split_row, features, row_stride};
+    vote.published.store(epoch, std::memory_order_release);
+
+    const AllGatherVote& other = ag_votes_[peer];
+    while (other.published.load(std::memory_order_acquire) - epoch > UINT64_MAX / 2u) {
+        if (std::atomic_ref<uint32_t>(graph_sync_host_[kGraphAbortOffset])
+                .load(std::memory_order_acquire)) {
+            return Status::invalid_state("tp2 allgather aborted", __FILE__, __LINE__);
+        }
+        std::this_thread::yield();
+    }
+    const AllGatherVoteData peer_data = other.data[slot];
+    if (peer_data.ptr == nullptr || peer_data.rows != rows || peer_data.split_row != split_row ||
+        peer_data.features != features || peer_data.row_stride != row_stride) {
+        return Status::invalid_state("tp2 allgather peer shape mismatch", __FILE__, __LINE__);
+    }
+
+    auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+    if (!scope.ok()) return scope.status();
+
+    uint32_t next_seq = ag_seq_[r] + 1u;
+    if (next_seq == 0u) next_seq = 1u;
+    ag_seq_[r] = next_seq;
+
+    ::shelf::kernel::Tp2AllGatherArgs args{};
+    args.self_rank = static_cast<uint32_t>(r);
+    args.rows = rows;
+    args.split_row = split_row;
+    args.features = features;
+    args.row_stride = row_stride;
+    args.seq = next_seq;
+    args.parity = next_seq & 1u;
+    args.my_buf = ptr;
+    args.peer_buf = peer_data.ptr;
+    args.my_flags = ti8_flags_[r];
+    args.peer_flags = ti8_flags_[peer];
+    args.aborted = graph_sync_dev_[r] + kGraphAbortOffset;
+
+    const hipError_t err = ::shelf::kernel::launch_tp2_sp_allgather_bf16(args, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("tp2 sp allgather launch", hipGetErrorString(err), __FILE__,
+                                 __LINE__);
+    }
+    return Status::make_ok();
+}
+
 Status HipPeerTpTransport::ensure_ti8_p2p_buffers() {
     const std::size_t rank_count = devices_.size();
     if (!tp_prefill_ti8_enabled() || (rank_count == 4u && !hier_topo_.symmetric) ||
@@ -2742,9 +2822,11 @@ bool HipPeerTpTransport::pair_intra_ready() const noexcept {
 bool HipPeerTpTransport::pair_intra_eligible(const TpSumTarget& target,
                                              std::size_t bytes) const noexcept {
     if (target.dtype != ValueDType::BF16) return false;
+    if (target.sp_split_row != 0u && target.sp_split_row >= target.rows) return false;
     const std::size_t inbox_cap = inbox_bytes_.load(std::memory_order_acquire);
     if (target.moe_combine.active) {
-        return bytes <= inbox_cap && tp2_pair_moe_target_eligible(target, inbox_cap);
+        return (target.sp_split_row != 0u || bytes <= inbox_cap) &&
+               tp2_pair_moe_target_eligible(target, inbox_cap);
     }
     if (target.rows <= 64u || target.rows > UINT32_MAX) return false;
     if (target.feature_count == 0u || (target.feature_count & 7u) != 0u) return false;
@@ -2784,8 +2866,11 @@ bool HipPeerTpTransport::pair_intra_eligible(const TpSumTarget& target,
             }
         }
     }
-    const uint64_t packed_bytes = target.rows * target.feature_count * sizeof(uint16_t);
-    return bytes <= inbox_cap && packed_bytes <= inbox_cap;
+    const uint64_t exchange_rows = target.sp_split_row != 0u
+        ? std::max<uint64_t>(target.sp_split_row, target.rows - target.sp_split_row)
+        : target.rows;
+    const uint64_t packed_bytes = exchange_rows * target.feature_count * sizeof(uint16_t);
+    return (target.sp_split_row != 0u || bytes <= inbox_cap) && packed_bytes <= inbox_cap;
 }
 
 Status HipPeerTpTransport::launch_pair_intra_2_rank(std::size_t r, std::size_t parity,
@@ -2805,7 +2890,7 @@ Status HipPeerTpTransport::launch_pair_intra_2_rank(std::size_t r, std::size_t p
     }
 
     const std::size_t peer = 1u - r;
-    uint32_t next_seq = ti8_seq_[r] + 1u;
+    uint32_t next_seq = (ti8_seq_[r] + 1u) & 0x0FFFFFFFu;
     if (next_seq == 0u) next_seq = 1u;
     ti8_seq_[r] = next_seq;
 
@@ -2830,6 +2915,7 @@ Status HipPeerTpTransport::launch_pair_intra_2_rank(std::size_t r, std::size_t p
             break;
     }
     args.rows = static_cast<uint32_t>(target.rows);
+    args.rs_split_row = target.sp_split_row;
     args.hidden = target.feature_count;
     args.hc = target.hc;
     args.own_stride = target.row_stride;
