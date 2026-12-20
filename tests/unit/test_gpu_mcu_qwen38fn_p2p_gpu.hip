@@ -787,6 +787,8 @@ void test_single_gpu_parity_and_burst(int dev) {
         }
         std::size_t free1 = 0u, total1 = 0u;
         check(hipMemGetInfo(&free1, &total1) == hipSuccess, "hipMemGetInfo after");
+        std::printf("  [1-GPU] steady-state free_before=%zu free_after=%zu delta=%lld B\n",
+                    free0, free1, static_cast<long long>(free0) - static_cast<long long>(free1));
         check(free0 == free1, "TP1 steady-state VRAM leak == 0 B (delta=" +
               std::to_string(static_cast<long long>(free0) - static_cast<long long>(free1)) + ")");
     }

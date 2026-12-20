@@ -784,7 +784,7 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
     }
 
     if (stream != nullptr) {
-        const Status synced = mcu::gpu_mcu_wait_stream_bounded(stream, mcu_flashnext_timeout_ms());
+        const Status synced = rt->session.wait_stream(stream, mcu_flashnext_timeout_ms());
         if (!synced.ok()) return synced;
     }
 
@@ -1111,7 +1111,7 @@ Result<uint32_t> submit_qwen4_flashnext_mcu_mtp_batch_commit(
     if (!scope.ok()) return scope.status();
 
     if (req.stream != nullptr) {
-        const Status synced = mcu::gpu_mcu_wait_stream_bounded(req.stream, mcu_flashnext_timeout_ms());
+        const Status synced = rt->session.wait_stream(req.stream, mcu_flashnext_timeout_ms());
         if (!synced.ok()) return synced;
     }
 
