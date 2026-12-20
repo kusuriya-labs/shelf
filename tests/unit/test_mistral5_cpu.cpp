@@ -1,4 +1,5 @@
 #include "support/test_harness.h"
+#include "support/mistral5_gather_fixture.h"
 
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/models/mistral5/backend.h>
@@ -3856,5 +3857,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    for (unsigned width : shelf_test::Mistral5GatherFixture::widths) {
+        shelf_test::Mistral5GatherFixture(width).reference(ctx);
+    }
     return ctx.finish("test_mistral5_cpu");
 }

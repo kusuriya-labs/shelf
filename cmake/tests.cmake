@@ -473,6 +473,7 @@ shelf_add_test(NAME test_mistral5_cpu SOURCE unit/test_mistral5_cpu.cpp LABELS "
 target_include_directories(test_mistral5_cpu SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_mistral5_p2p_abort_cpu SOURCE unit/test_mistral5_p2p_abort_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_mistral5_model)
 shelf_add_test(NAME test_mistral5_p2p_gpu SOURCE unit/test_mistral5_p2p_gpu.cpp LABELS "gpu2;required" TIMEOUT 60 GPU_COUNT 2 GPU_COST_GB 1 LIBRARIES shelf_mistral5_model)
+shelf_add_test(NAME test_mistral5_gather_topp_tp2_gpu SOURCE unit/test_mistral5_gather_topp_tp2_gpu.cpp LABELS "gpu2;required" TIMEOUT 30 GPU_COUNT 2 GPU_COST_GB 1 LIBRARIES shelf_mistral5_model)
 shelf_add_test(NAME test_mistral5_splitk_topk_gpu SOURCE unit/test_mistral5_splitk_topk_gpu.cpp LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_mistral5_model)
 shelf_add_test(NAME test_gpu_mcu_verified_control_plane SOURCE unit/test_gpu_mcu_verified_control_plane.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
 shelf_add_test(NAME test_gpu_mcu_chain_contract SOURCE unit/test_gpu_mcu_chain_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_gpu_mcu)

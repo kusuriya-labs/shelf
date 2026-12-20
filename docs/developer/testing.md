@@ -52,6 +52,7 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
 
 ### 実行状態とワークスペースの回帰試験
 
+- Mistral 5 の `test_mistral5_gather_topp_tp2_gpu` は P2P 対応の GPU 2 台で、各ランクのストリームからランク 0 の受信領域に語彙の半分ずつを書き込む。外部モデルは不要。514 語と 262,144 語で 1・17・31・32・63・64 行を処理し、受信領域の再利用、前後の番兵、全要素のビット一致、非有限値の扱い、Top-P / Min-P の選択 ID、テストが所有する GPU 資源の解放を検査する。`test_mistral5_cpu` は同じ入力で参照値を検査する。2 GPU の割り当て後に単独で実行する場合は `ctest --test-dir build -L '^gpu2$' -R '^test_mistral5_gather_topp_tp2_gpu$' -j 1 --no-tests=error --output-on-failure` を使う。
 - `test_pillar_b_workspace_lifetime_cpu` は同じ命令で終了・開始する領域を同時に生存すると扱い、ビューの参照元、融合列、MoE の計画領域を検査する。融合候補の量子化領域は先頭の演算から線形演算まで確保する。
 - `test_pillar_b_p2p_protocol_cpu` は反転符号とゼロの位置を示すマスクの全到着順、世代番号の周回、MTP の値と ID の世代一致を検査する。
 - `test_pillar_a_state_rollback_gpu` は合成モデルの投機実行を逐次実行と照合し、QSA の状態を別途検査する。HIP Graph 有効時には複数要求の再生を確認する。L3 のヘッダーと CRC の検査は外部ストレージを必要としない。既存の保存形式とのバイト単位の互換性は `test_kv_tier_adapter` でも検査する。
