@@ -1065,7 +1065,8 @@ class ChatService:
 
     def _tekken_parser(self, prepared: PreparedChat, request: ChatRequest):
         return self._tekken.get_response_parser(
-            prefix=prepared.tool_prefix, thinking=prepared.enable_thinking,
+            prefix=prepared.tool_prefix,
+            thinking=prepared.enable_thinking and not prepared.tool_prefix,
             parse_tools=bool(prepared.tools), ignore_eos=request.ignore_eos)
 
     def _finalize_tekken(self, parser, request: ChatRequest, done: dict):

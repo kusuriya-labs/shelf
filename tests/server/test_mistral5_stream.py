@@ -13,7 +13,9 @@ from aiohttp.test_utils import TestClient, TestServer
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / p) for p in ("src/apps/server", "src/apps/common", "tools")]
 from mistral5_mini_fixture import build_synthetic_tekken_json
-from serverlib.chat_service import ChatService
+from serverlib.chat_service import (
+    ChatService, ContentDelta, PreparedChat, ReasoningDelta, StreamDone, ToolCallDelta)
+from serverlib.openai_protocol import parse_chat_request
 from shelf_chat.tekken import TekkenV15Tokenizer
 from shelf_server import build_compute_argv, create_app, parse_args
 from serverlib.compute_client import ComputeCapabilities
@@ -55,11 +57,12 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tok = TekkenV15Tokenizer(build_synthetic_tekken_json())
         self.compute = Compute()
-        service = ChatService(self.tok, self.compute, "shelf", 8192,
-                              supported_reasoning_efforts=self.tok.reasoning_efforts,
-                              default_reasoning_effort="high", reasoning_close_token=35,
-                              reasoning_open_token=34, vocab_size=self.tok.vocab_size)
-        self.client = TestClient(TestServer(create_app(service, self.compute)))
+        self.service = ChatService(
+            self.tok, self.compute, "shelf", 8192,
+            supported_reasoning_efforts=self.tok.reasoning_efforts,
+            default_reasoning_effort="high", reasoning_close_token=35,
+            reasoning_open_token=34, vocab_size=self.tok.vocab_size)
+        self.client = TestClient(TestServer(create_app(self.service, self.compute)))
         await self.client.start_server()
         self.body = {
             "model": "shelf", "messages": [{"role": "user", "content": "実行"}],
@@ -135,20 +138,85 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
                 await self._check("本文", "考察[TOOL_CALLS]", [("write_file", args), ("read", {"n": 1})])
 
     async def test_forced_prefix(self):
-        named = {"type": "function", "function": {"name": "write_file"}}
+        named_write = {"type": "function", "function": {"name": "write_file"}}
+        named_read = {"type": "function", "function": {"name": "read"}}
         tools = self.body["tools"]
-        for choice, candidates, prefix, generated in (
-            ("required", tools, "[TOOL_CALLS]", "write_file[ARGS]{}"),
-            ("required", tools[1:], "[TOOL_CALLS]write_file[ARGS]", "{}"),
-            (named, tools, "[TOOL_CALLS]write_file[ARGS]", "{}"),
+        for choice, candidates, prefix, generated, name in (
+            ("required", tools, "[TOOL_CALLS]", "write_file[ARGS]{}", "write_file"),
+            ("required", tools[1:], "[TOOL_CALLS]write_file[ARGS]", "{}", "write_file"),
+            (named_write, tools, "[TOOL_CALLS]write_file[ARGS]", "{}", "write_file"),
+            (named_read, tools, "[TOOL_CALLS]read[ARGS]", "{}", "read"),
         ):
             for thinking in (False, True):
                 with self.subTest(choice=choice, thinking=thinking, prefix=prefix):
                     self.body.update(tool_choice=choice, tools=candidates, enable_thinking=thinking)
                     self.compute.ids = self.tok.encode(generated)
-                    await self._check(calls=[("write_file", {})])
+                    await self._check(calls=[(name, {})])
                     suffix = [34, 35] + self.tok.encode(prefix)
                     self.assertEqual(self.compute.prompt[-len(suffix):], suffix)
+
+    def test_forced_prefix_parser_closes_thinking(self):
+        self.body.update(tool_choice="required", enable_thinking=True, reasoning_effort="high")
+        request = parse_chat_request(
+            self.body, supported_efforts=self.tok.reasoning_efforts,
+            default_reasoning_effort="high")
+        prepared = PreparedChat(
+            prompt_ids=self.tok.encode(""), tools=self.body["tools"], max_new_tokens=2048,
+            enable_thinking=True, tool_prefix="[TOOL_CALLS]read[ARGS]")
+        parser = self.service._tekken_parser(prepared, request)
+        events = parser.feed_ids(self.tok.encode('{"path":"/tmp/a"}'))
+        message, final_events = parser.finalize()
+        self.assertEqual(message["tool_calls"], [{
+            "type": "function",
+            "function": {"name": "read", "arguments": {"path": "/tmp/a"}},
+        }])
+        self.assertEqual(message["reasoning_content"], "")
+        self.assertEqual(parser.reasoning_tokens, 0)
+        self.assertEqual(events + final_events, [])
+
+    async def test_forced_prefix_stream_closes_thinking(self):
+        self.body.update(
+            tool_choice={"type": "function", "function": {"name": "read"}},
+            enable_thinking=True, reasoning_effort="high")
+        request = parse_chat_request(
+            self.body, supported_efforts=self.tok.reasoning_efforts,
+            default_reasoning_effort="high")
+        prepared = PreparedChat(
+            prompt_ids=self.tok.encode(""), tools=self.body["tools"], max_new_tokens=2048,
+            enable_thinking=True, tool_prefix="[TOOL_CALLS]read[ARGS]")
+        self.compute.ids = self.tok.encode('{"x":1}')
+        events = [event async for event in self.service.stream(request, prepared)]
+        self.assertFalse(any(isinstance(event, (ContentDelta, ReasoningDelta)) for event in events))
+        calls = [event for event in events if isinstance(event, ToolCallDelta)]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "read")
+        self.assertEqual(json.loads(calls[0].arguments), {"x": 1})
+        done = next(event for event in events if isinstance(event, StreamDone))
+        self.assertEqual(done.reasoning_tokens, 0)
+
+    async def test_forced_prefix_thinking_reasoning_tokens(self):
+        named_read = {"type": "function", "function": {"name": "read"}}
+        for choice, generated in (("required", "read[ARGS]{}"), (named_read, "{}")):
+            with self.subTest(choice=choice):
+                self.body.update(
+                    tool_choice=choice, enable_thinking=True, reasoning_effort="high")
+                self.compute.ids = self.tok.encode(generated)
+                request = parse_chat_request(
+                    self.body, supported_efforts=self.tok.reasoning_efforts,
+                    default_reasoning_effort="high")
+                result = await self.service.complete(request)
+                self.assertEqual(result.reasoning_content, "")
+                self.assertEqual(result.reasoning_tokens, 0)
+                self.assertEqual(
+                    [(call["function"]["name"], call["function"]["arguments"])
+                     for call in result.tool_calls], [("read", {})])
+                events = [event async for event in self.service.stream(request)]
+                self.assertFalse(any(
+                    isinstance(event, (ContentDelta, ReasoningDelta)) for event in events))
+                calls = [event for event in events if isinstance(event, ToolCallDelta)]
+                self.assertEqual([call.name for call in calls], ["read"])
+                done = next(event for event in events if isinstance(event, StreamDone))
+                self.assertEqual(done.reasoning_tokens, 0)
 
     async def test_malformed_and_truncated(self):
         self.body["enable_thinking"] = False
@@ -160,6 +228,7 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
                 await self._check(content=text)
 
     async def test_forced_invalid_calls(self):
+        self.body.update(enable_thinking=True, reasoning_effort="high")
         named = {"type": "function", "function": {"name": "read"}}
         for mode, generated, finish in (
             ("required", "", "stop"),
@@ -177,6 +246,7 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
                     await self._assert_tool_parse_failure(stream)
 
     async def test_forced_length(self):
+        self.body.update(enable_thinking=True, reasoning_effort="high")
         named = {"type": "function", "function": {"name": "read"}}
         self.compute.finish = "length"
         for mode, generated, calls in (
