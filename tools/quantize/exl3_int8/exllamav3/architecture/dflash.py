@@ -56,6 +56,7 @@ class DFlashConfig(Config):
         # self.num_target_layers = self.read_cfg(int, "num_target_layers", no_default)
         self.layer_types = self.read_cfg(list, "layer_types", ["full_attention"] * self.num_hidden_layers)
         self.sliding_window = self.read_cfg(int, "sliding_window", 2048)
+        self.is_causal = self.read_cfg(bool, ["is_causal", "dflash_config->is_causal"], None)
 
         # DFlash. Config keys live under dflash_config-> in the original release, at the top
         # level in later ones (MuseGlimmerAssistant)
@@ -74,6 +75,13 @@ class DFlashConfig(Config):
 
         # Vision placeholders
         self.vision = None
+
+    def block_window(self, idx: int) -> tuple[int, int]:
+        if self.layer_types[idx] != "sliding_attention":
+            return -1, 0
+        window = self.sliding_window - 1
+        causal = True if self.is_causal is None else self.is_causal
+        return window, 0 if causal else window
 
 
 class DFlashModel(Model):
@@ -107,7 +115,7 @@ class DFlashModel(Model):
         self.attn_modules = []
 
         for idx in range(config.num_hidden_layers):
-            is_swa = config.layer_types[idx] == "sliding_attention"
+            window_left, window_right = config.block_window(idx)
 
             attn = Attention(
                 config = config,
@@ -123,7 +131,8 @@ class DFlashModel(Model):
                 key_v = "v_proj",
                 key_o = "o_proj",
                 qmap = "block.attn",
-                sliding_window = config.sliding_window if is_swa else -1,
+                sliding_window = window_left,
+                window_right = window_right,
                 q_norm = RMSNorm(
                     config = config,
                     key = f"layers.{idx}.self_attn.q_norm",
@@ -232,9 +241,7 @@ class DFlashModel(Model):
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
-        # The draft block attends to itself bidirectionally; causality on the sliding-window
-        # layers is expressed through their window (left sw, right 0) instead
-        params["causal"] = False
+        params["causal"] = self.config.is_causal is True
         input_ids = prepare_for_attn(input_ids, params)
         return input_ids
 

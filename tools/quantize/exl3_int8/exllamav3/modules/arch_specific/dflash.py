@@ -23,6 +23,7 @@ class DFlashInputLayer(Module):
         qmap: str | None = None,
         key_aux_norms: str | None = None,
         num_aux_norms: int = 0,
+        input_embedding_scale: float = 1.0,
     ):
         super().__init__(config, key, None)
         self.module_name = "DFlashInputLayer"
@@ -68,6 +69,7 @@ class DFlashInputLayer(Module):
                 self.register_submodule(aux_norm)
 
         self.mask_token_id = mask_token_id
+        self.input_embedding_scale = input_embedding_scale
 
         # Populated by attach_to()
         self.attached_model = None
@@ -95,7 +97,12 @@ class DFlashInputLayer(Module):
         out_dtype: torch.dtype | None = None
     ):
         bsz, seqlen = x.shape
-        noise_mask = torch.full((bsz, self.native_draft_len - 1), self.mask_token_id, dtype = torch.long)
+        noise_mask = torch.full(
+            (bsz, self.native_draft_len - 1), self.mask_token_id,
+            dtype = torch.long, device = x.device,
+        )
         x = torch.cat((x, noise_mask), dim = -1)
         x = self.attached_model().modules[0].forward(x, params)
+        if self.input_embedding_scale != 1.0:
+            x = x * self.input_embedding_scale
         return x

@@ -397,7 +397,7 @@ class RoPE:
             k_ = k
 
         q = q.float()
-        k = k.float()
+        k = k.float() if k is not None else k
 
         if len(q.shape) == 3:
             q = q.unsqueeze(0)
@@ -441,11 +441,12 @@ class RoPE:
             k = k.squeeze(0) if k is not None else k
 
         q = q.half()
-        k = k.half()
+        k = k.half() if k is not None else k
 
         if in_place:
             q_.copy_(q)
-            k_.copy_(k)
+            if k is not None:
+                k_.copy_(k)
             return q_, k_
         else:
             return q, k
@@ -486,6 +487,84 @@ class RoPE:
         return freqs_t.contiguous(), next_pos_idx
 
 
+    def _apply_cpu(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        position: int,
+        positions: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        in_place: bool,
+        q_norm: torch.Tensor | None,
+        k_norm: torch.Tensor | None,
+        norm_eps: float,
+        norm_constant_bias: float,
+        inv_freq: torch.Tensor | None,
+    ):
+        q_in, k_in = q, k
+
+        def apply_norm(x, weight):
+            if weight is None:
+                return x
+            xf = x.float()
+            w = weight.float()
+            if norm_constant_bias != 0.0:
+                w = w + norm_constant_bias
+            var = xf.pow(2).mean(dim=-1, keepdim=True)
+            return (xf * torch.rsqrt(var + norm_eps) * w).to(x.dtype)
+
+        q = apply_norm(q, q_norm)
+        if k is not None:
+            k = apply_norm(k, k_norm)
+        if inv_freq is not None and inv_freq.ndim == 2:
+            squeeze = q.ndim == 3
+            if squeeze:
+                q = q.unsqueeze(0)
+                if k is not None:
+                    k = k.unsqueeze(0)
+            if position_ids is not None:
+                if position_ids.ndim == 1:
+                    position_ids = position_ids.unsqueeze(0)
+                freq = inv_freq[position_ids]
+            elif positions is not None:
+                base = torch.arange(q.shape[1], device=q.device).unsqueeze(0) + positions.unsqueeze(1)
+                freq = inv_freq[base]
+            else:
+                freq = inv_freq[position:position + q.shape[1]].unsqueeze(0)
+            sin = freq.sin()
+            cos = freq.cos()
+            if self.rope_settings.rope_style == RopeStyle.NEOX:
+                sin = torch.cat((sin, sin), dim=-1)
+                cos = torch.cat((cos, cos), dim=-1)
+            else:
+                sin = torch.repeat_interleave(sin, 2, dim=-1)
+                cos = torch.repeat_interleave(cos, 2, dim=-1)
+            if k is not None:
+                if self.rope_settings.rope_style == RopeStyle.NEOX:
+                    q, k = _apply_rope_embed_qk_neox(q.float(), k.float(), sin, cos)
+                else:
+                    q, k = _apply_rope_embed_qk_gptj(q.float(), k.float(), sin, cos)
+            else:
+                if self.rope_settings.rope_style == RopeStyle.NEOX:
+                    q = _apply_rope_embed_q_neox(q.float(), sin, cos)
+                else:
+                    q = _apply_rope_embed_q_gptj(q.float(), sin, cos)
+            q = q.half()
+            if k is not None:
+                k = k.half()
+            if squeeze:
+                q = q.squeeze(0)
+                if k is not None:
+                    k = k.squeeze(0)
+        else:
+            q, k = self.apply_torch(q, k, position, positions, position_ids, False)
+        if in_place:
+            q_in.copy_(q)
+            if k_in is not None:
+                k_in.copy_(k)
+            return q_in, k_in
+        return q, k
+
     def apply(
         self,
         q: torch.Tensor,
@@ -504,6 +583,11 @@ class RoPE:
         if k is not None: k = k.contiguous()
         if positions is not None: positions = positions.contiguous()
         if position_ids is not None: position_ids = position_ids.contiguous()
+        if not q.is_cuda:
+            return self._apply_cpu(
+                q, k, position, positions, position_ids, in_place,
+                q_norm, k_norm, norm_eps, norm_constant_bias, inv_freq,
+            )
 
         if len(q.shape) == 3:
             q = q.unsqueeze(0)

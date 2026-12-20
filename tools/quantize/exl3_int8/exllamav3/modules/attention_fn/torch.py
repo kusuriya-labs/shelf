@@ -24,7 +24,71 @@ def _warn_sdpa_fallback():
     has_warned_sdpa_fallback = True
 
 
+def _fn_torch_cpu_nocache(args: AttnArgs) -> torch.Tensor | None:
+    if args.has_kv_cache() or args.non_causal_spans or args.sinks is not None:
+        return None
+    q = args.q
+    k = args.k
+    v = args.v
+    bsz, q_len, num_q_heads, dim = q.shape
+    _, kv_len, num_kv_heads, _ = k.shape
+    if num_q_heads % num_kv_heads != 0:
+        return None
+    group = num_q_heads // num_kv_heads
+    out_dtype = q.dtype
+    qf = q.float().transpose(1, 2)
+    kf = k.float().transpose(1, 2).repeat_interleave(group, dim=1)
+    vf = v.float().transpose(1, 2).repeat_interleave(group, dim=1)
+    scale = args.sm_scale if args.sm_scale is not None else dim ** (-0.5)
+    scores = torch.matmul(qf, kf.transpose(-1, -2)) * scale
+    if args.softcap != 0.0:
+        scores = args.softcap * torch.tanh(scores / args.softcap)
+    mask = torch.zeros((bsz, q_len, kv_len), dtype=torch.bool, device=q.device)
+    window = args.window_size
+    if window is None or window == -1:
+        left = right = -1
+    elif isinstance(window, (tuple, list)):
+        left, right = window
+    else:
+        left, right = window, args.window_right
+    if args.cu_seqlens is None:
+        q_pos = torch.arange(q_len, device=q.device) + kv_len - q_len
+        k_pos = torch.arange(kv_len, device=q.device)
+        valid = torch.ones((q_len, kv_len), dtype=torch.bool, device=q.device)
+        if args.causal:
+            valid &= k_pos[None, :] <= q_pos[:, None]
+        if left >= 0:
+            valid &= k_pos[None, :] >= q_pos[:, None] - left
+        if right >= 0:
+            valid &= k_pos[None, :] <= q_pos[:, None] + right
+        mask[:] = valid.unsqueeze(0)
+    else:
+        cu = [int(x) for x in args.cu_seqlens.tolist()]
+        for start, end in zip(cu[:-1], cu[1:]):
+            q_end = min(end, q_len)
+            k_end = min(end, kv_len)
+            if start >= q_end or start >= k_end:
+                continue
+            q_pos = torch.arange(start, q_end, device=q.device)
+            k_pos = torch.arange(start, k_end, device=q.device)
+            valid = torch.ones((q_end - start, k_end - start), dtype=torch.bool, device=q.device)
+            if args.causal:
+                valid &= k_pos[None, :] <= q_pos[:, None]
+            if left >= 0:
+                valid &= k_pos[None, :] >= q_pos[:, None] - left
+            if right >= 0:
+                valid &= k_pos[None, :] <= q_pos[:, None] + right
+            mask[:, start:q_end, start:k_end] = valid.unsqueeze(0)
+    scores = scores.masked_fill(~mask.unsqueeze(1), float("-inf"))
+    probs = torch.softmax(scores, dim=-1)
+    probs = torch.nan_to_num(probs, nan=0.0)
+    out = torch.matmul(probs, vf).transpose(1, 2)
+    return out.to(out_dtype)
+
+
 def fn_torch_sdpa_fallback_nocache(args: AttnArgs) -> torch.Tensor | None:
+    if args.q.device.type == "cpu":
+        return _fn_torch_cpu_nocache(args)
     if (
         args.has_kv_cache() or
         args.is_swa() or

@@ -75,6 +75,7 @@ def attn_dispatch(
     sinks: torch.Tensor | None = None,
     dispatch_cache: dict | None = None,
     max_kv_len: int | None = None,
+    window_right: int = 0,
 ):
     if cache is not None:
         raise NotImplementedError("KV-cache inference attention is not included in the quantizer build.")
@@ -100,7 +101,11 @@ def attn_dispatch(
         None,
         sinks,
         max_kv_len = max_kv_len,
+        window_right = window_right,
     )
+    if q.device.type == "cpu":
+        return fn_torch_sdpa_fallback_nocache(args)
+
     candidates = attn_fns
     if _is_pre_ampere_cuda(q.device):
         candidates = [fn_torch_sdpa_fallback_nocache] + [f for f in candidates if f is not fn_torch_sdpa_fallback_nocache]

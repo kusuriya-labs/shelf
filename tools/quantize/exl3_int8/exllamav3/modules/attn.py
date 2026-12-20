@@ -51,6 +51,7 @@ class Attention(Module):
         qmap: str | None = None,
         out_dtype: torch.dtype | None = None,
         sliding_window: int = -1,
+        window_right: int = 0,
         logit_softcapping: float = 0.0,
         q_norm: RMSNorm | LayerNorm | None = None,
         k_norm: RMSNorm | LayerNorm | None = None,
@@ -72,6 +73,7 @@ class Attention(Module):
         qbits_key: str = "bits",
         qsa_indexer: Module | None = None,
         post_rope_norm: bool = False,
+        cu_seqlens_key: str = "cu_seqlens",
     ):
         super().__init__(config, key, None)
 
@@ -89,9 +91,11 @@ class Attention(Module):
         self.register_submodule(qsa_indexer)
         self.out_dtype = out_dtype
         self.sliding_window = sliding_window
+        self.window_right = window_right
         self.logit_softcapping = logit_softcapping
         self.interleaved_gate = interleaved_gate
         self.use_cu_seqlens = use_cu_seqlens
+        self.cu_seqlens_key = cu_seqlens_key
         self.tp_split_norm = tp_split_norm
         self.use_k_as_v = use_k_as_v
         self.full_gate = full_gate
@@ -531,7 +535,7 @@ class Attention(Module):
         positions = get_for_device(params, "positions", self.device, None)
         position_ids = get_for_device(params, "position_ids", self.device, None)
         inv_freq = get_for_device(params, "inv_freq", self.device, None)
-        cu_seqlens = get_for_device(params, "cu_seqlens", self.device, None) if self.use_cu_seqlens else None
+        cu_seqlens = get_for_device(params, self.cu_seqlens_key, self.device, None) if self.use_cu_seqlens else None
         max_seqlen = params["max_seqlen"] if cu_seqlens is not None else None
         if params.get("sim_kvq"):
             raise ValueError("量子化器では KV キャッシュをシミュレートできません")
@@ -564,16 +568,26 @@ class Attention(Module):
                 causal = causal,
                 sm_scale = self.sm_scale,
                 window_size = self.sliding_window,
+                window_right = self.window_right,
                 softcap = self.logit_softcapping,
                 sinks = self.sinks,
                 dispatch_cache = self.dispatch_cache,
             )
 
         if self.headwise_gate:
-            if self.gate_softplus: ext.mul_softplus_broadcast_(o, g)
-            else: ext.mul_sigmoid_broadcast_(o, g)
+            if o.is_cuda:
+                if self.gate_softplus: ext.mul_softplus_broadcast_(o, g)
+                else: ext.mul_sigmoid_broadcast_(o, g)
+            elif self.gate_softplus:
+                o = o * torch.nn.functional.softplus(g.float()).to(o.dtype).unsqueeze(-1)
+            else:
+                o = o * g.sigmoid().unsqueeze(-1)
         o = o.reshape((bsz, seqlen, self.num_q_heads * self.head_dim))
-        if self.full_gate or self.interleaved_gate: ext.mul_sigmoid_(o, g)
+        if self.full_gate or self.interleaved_gate:
+            if o.is_cuda:
+                ext.mul_sigmoid_(o, g)
+            else:
+                o = o * g.sigmoid()
 
         o = self.project_o(o, bsz, seqlen, params)
         return o

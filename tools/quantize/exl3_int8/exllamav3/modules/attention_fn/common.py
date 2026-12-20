@@ -30,6 +30,7 @@ class AttnArgs(NamedTuple):
     i8f8_cache: tuple | None = None # packed CacheLayer_i8f8 tensors (kq, ksc, kmu, vq, vsc,
                                     # kst, vst, slen): new rows already written by
                                     # update_kv_direct, kernel is a pure reader
+    window_right: int = 0
 
     def sanity_check(self):
         # Cache must be paged
@@ -73,7 +74,7 @@ class AttnArgs(NamedTuple):
     def get_window_size(self):
         if self.window_size is None or self.window_size == -1:
             return -1, -1
-        return self.window_size, 0
+        return self.window_size, self.window_right
 
     def is_swa(self):
         return self.window_size is not None and self.window_size != -1
