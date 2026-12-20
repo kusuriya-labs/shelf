@@ -1106,6 +1106,85 @@ int test_gpu_gumbel_coupled_sampling(TestCtx& ctx, hipStream_t stream) {
     return 0;
 }
 
+int test_wide_top_p(TestCtx& ctx, hipStream_t stream) {
+    constexpr unsigned rows = 64, shard = 257, vocab = shard * 2;
+    constexpr float guard = -12345.0f;
+    const float inf = std::numeric_limits<float>::infinity();
+    std::vector<float> expected(rows * vocab + 2, guard);
+    std::vector<float> source(2 * (rows + 1) * shard, guard);
+    TopPSamplingBatchParams params{};
+    for (unsigned r = 0; r < rows; ++r) {
+        auto* row = expected.data() + 1 + r * vocab;
+        for (unsigned v = 0; v < vocab; ++v) {
+            row[v] = r % 4 == 0 ? 0.0f : -static_cast<float>((v * 23 + r) % 37) / 5.0f;
+        }
+        if (r % 4 == 1) std::fill_n(row, shard, -inf);
+        row[shard] = 0;
+        if (r % 4 == 2) row[shard - 1] = 0;
+        if (r % 4 == 3) row[vocab - 1] = 1;
+        for (unsigned rank = 0; rank < 2; ++rank) {
+            std::copy_n(row + rank * shard, shard,
+                        source.data() + (rank * (rows + 1) + r + 1) * shard);
+        }
+        const auto first = std::max_element(row, row + vocab);
+        params.first_id[r] = first - row;
+        params.lmax[r] = *first;
+        params.temperature[r] = 1.0f;
+        params.top_p[r] = r % 4 == 0 ? 0.5f : 0.95f;
+        params.min_p[r] = r % 3 == 0 ? 1.0f : 0.0f;
+        params.seed[r] = 31 + r;
+        params.sample_index[r] = r;
+    }
+    float *src = nullptr, *dst = nullptr, *values = nullptr;
+    std::int32_t* ids = nullptr;
+    HIP_OK(hipMalloc(&src, source.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&dst, expected.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&values, rows * sizeof(float)));
+    HIP_OK(hipMalloc(&ids, rows * sizeof(std::int32_t)));
+    HIP_OK(hipMemcpy(src, source.data(), source.size() * sizeof(float), hipMemcpyHostToDevice));
+    std::vector<float> actual(expected.size(), guard);
+    HIP_OK(hipMemcpy(dst, actual.data(), actual.size() * sizeof(float), hipMemcpyHostToDevice));
+    for (unsigned rank = 0; rank < 2; ++rank) {
+        HIP_OK(launch_gather_logits(dst + 1, src + rank * (rows + 1) * shard, rows, 1,
+                                    rows + 1, rows, vocab, shard, rank * shard, stream));
+    }
+    HIP_OK(hipStreamSynchronize(stream));
+    HIP_OK(hipMemcpy(actual.data(), dst, actual.size() * sizeof(float), hipMemcpyDeviceToHost));
+    ctx.check(actual == expected, "64 行の語彙集約で各行と前後の番兵が一致する");
+    std::array<std::int32_t, rows> result{};
+    for (unsigned n : {1u, 17u, 31u, 32u, 63u, rows}) {
+        HIP_OK(launch_top_p_sample_f32(dst + 1, values, ids, n, vocab, params, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        HIP_OK(hipMemcpy(result.data(), ids, n * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+        for (unsigned r = 0; r < n; ++r) {
+            shelf::scheduling::SamplingConfig cfg{};
+            cfg.temperature = params.temperature[r];
+            cfg.top_p = params.top_p[r];
+            cfg.min_p = params.min_p[r];
+            cfg.seed = params.seed[r];
+            cfg.top_k = 0;
+            std::int32_t token = -1;
+            const auto st = shelf::runtime::sample_gumbel_coupled_host(
+                expected.data() + 1 + r * vocab, vocab, cfg, r, token);
+            ctx.check(st.ok() && result[r] == token, "Top-P / Min-P の参照 ID と一致 " +
+                      std::to_string(r) + "/" + std::to_string(n));
+        }
+    }
+    std::fill_n(actual.data(), vocab * 3, -inf);
+    actual[vocab] = std::numeric_limits<float>::quiet_NaN();
+    actual[2 * vocab] = inf;
+    HIP_OK(hipMemcpy(dst, actual.data(), vocab * 3 * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(launch_row_max_validate_f32(dst, values, ids, 3, vocab, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    HIP_OK(hipMemcpy(result.data(), ids, 3 * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+    ctx.check(result[0] == 0 && result[1] == -1 && result[2] == -1, "有限値なし、NaN、正の無限大を検出する");
+    HIP_OK(hipFree(ids));
+    HIP_OK(hipFree(values));
+    HIP_OK(hipFree(dst));
+    HIP_OK(hipFree(src));
+    return 0;
+}
+
 int test_gpu_top_p_sampling(TestCtx& ctx, hipStream_t stream) {
     constexpr std::uint32_t kRows = 10u;
     constexpr std::uint32_t kVocab = 262144u;
@@ -3725,6 +3804,7 @@ int main(int argc, char** argv) {
     if (test_and_bench_multicta_topk(ctx, stream, run_bench) != 0) return 1;
     if (test_and_bench_dcp_packed_merge(ctx, stream, run_bench) != 0) return 1;
     if (test_gpu_gumbel_coupled_sampling(ctx, stream) != 0) return 1;
+    if (test_wide_top_p(ctx, stream) != 0) return 1;
     if (test_gpu_top_p_sampling(ctx, stream) != 0) return 1;
     if (test_and_bench_rotg4_mqa(ctx, stream, run_bench) != 0) return 1;
     if (test_mtp_round_kernels(ctx, stream, run_bench) != 0) return 1;

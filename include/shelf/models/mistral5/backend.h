@@ -41,6 +41,12 @@ struct ImageRows {
     }
 };
 
+constexpr bool mistral5_mtp_history_fits(
+    std::uint32_t used, std::size_t pending, std::uint32_t capacity) noexcept {
+    if (capacity > kMistral5MaxBatchRows) capacity = kMistral5MaxBatchRows;
+    return used < capacity && pending <= capacity - used && pending <= kGdpSnapshotSlots;
+}
+
 bool gpu_gumbel_row_eligible_for_topology(
     const runtime::SamplingConfig& sampling,
     std::uint32_t tp_size,

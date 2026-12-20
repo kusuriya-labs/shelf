@@ -542,7 +542,7 @@ std::uint32_t compute_dsa_score_rows(std::uint32_t max_batch_rows, std::uint32_t
 std::uint32_t compute_logits_max_rows(std::uint32_t max_batch_rows, std::uint32_t local_vocab_size,
                                       std::uint32_t mtp_slots) noexcept {
     if (local_vocab_size < 32768u) return max_batch_rows;
-    return std::min(max_batch_rows, std::max(kMaxLogitsChunkRows, 3u * mtp_slots));
+    return std::min(max_batch_rows, std::max(kMaxLogitsChunkRows, std::min(kMistral5MaxBatchRows, 3u * mtp_slots)));
 }
 
 std::size_t compute_gdp_wy_workspace_floats(

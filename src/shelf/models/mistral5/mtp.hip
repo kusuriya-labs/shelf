@@ -489,7 +489,6 @@ DynKPlan plan_mistral5_dyn_k(
         out.budget_plan.total_rows = sessions.size();
         return out;
     }
-    const bool wide_batch = sessions.size() > 16u;
     std::uint32_t cap = std::min(policy.max_drafts, kMistral5MaxMtpDepth);
     cap = std::min(cap, mistral5_draft_k_cap(
         static_cast<std::uint32_t>(sessions.size()), row_limit));
@@ -538,12 +537,10 @@ DynKPlan plan_mistral5_dyn_k(
     }
 
     runtime::SpecBudgetConfig bcfg{};
-    bcfg.verify_row_budget = wide_batch
-        ? static_cast<std::uint32_t>(sessions.size()) * (cap + 1u)
-        : policy.verify_row_budget;
+    bcfg.verify_row_budget = std::min(policy.verify_row_budget, row_limit);
     bcfg.policy = policy.budget_policy;
     bcfg.engine = runtime::SpecEngineKind::Mtp;
-    bcfg.auto_ar_fallback = !wide_batch || cap == 0u;
+    bcfg.auto_ar_fallback = true;
 
     out.ar_fallback = runtime::spec_auto_ar_fallback_triggered(
         static_cast<std::uint32_t>(sessions.size()),

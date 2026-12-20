@@ -136,7 +136,7 @@ hipError_t launch_argmax_f32(
     std::uint32_t vocab_offset,
     hipStream_t stream);
 
-inline constexpr std::uint32_t kMistral5GpuGumbelMaxRows = 3u * kMistral5MaxConcurrentRequests;
+inline constexpr std::uint32_t kMistral5GpuGumbelMaxRows = kMistral5MaxBatchRows;
 
 struct GumbelCoupledBatchParams {
     float lmax[kMistral5GpuGumbelMaxRows];

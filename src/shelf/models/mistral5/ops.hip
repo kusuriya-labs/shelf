@@ -792,8 +792,6 @@ __global__ void __launch_bounds__(256) mistral5_argmax_f32_kernel(
     std::int32_t best_i = -1;
     for (std::uint32_t i = threadIdx.x; i < local_vocab; i += blockDim.x) {
         const float raw = row_ptr[i];
-        // Negative infinity is a masked entry, not a candidate.  NaN and
-        // positive infinity retain the existing invalid-argmax behaviour.
         if (raw == neg_inf) continue;
         const float v = isfinite(raw) ? raw : __uint_as_float(0x7f800000u);
         const std::int32_t gi = static_cast<std::int32_t>(vocab_offset + i);
@@ -1271,7 +1269,7 @@ __global__ void __launch_bounds__(256) mistral5_top_p_sample_f32_kernel(
     std::int32_t* __restrict__ out_ids,
     std::uint32_t vocab_size,
     TopPSamplingBatchParams params) {
-    __shared__ double s_mass[256];
+    __shared__ double s_mass[8][256];
     __shared__ std::uint32_t s_count[256];
     __shared__ std::uint32_t s_prefix;
     __shared__ std::uint32_t s_id_prefix;
@@ -1304,21 +1302,35 @@ __global__ void __launch_bounds__(256) mistral5_top_p_sample_f32_kernel(
     for (std::uint32_t pass = 0u; pass < 4u; ++pass) {
         const std::uint32_t shift = 24u - pass * 8u;
         const std::uint32_t mask = pass == 0u ? 0u : (0xffffffffu << (32u - pass * 8u));
-        s_mass[tid] = 0.0;
-        s_count[tid] = 0u;
+        for (unsigned w = 0; w < 8u; ++w) s_mass[w][tid] = 0.0;
         __syncthreads();
-        for (std::uint32_t v = tid; v < vocab_size; v += blockDim.x) {
-            const float value = row_ptr[v];
-            if (!isfinite(value)) continue;
-            const std::uint32_t key = mistral5_sampling_key(value);
-            if ((key & mask) != s_prefix) continue;
-            const std::uint32_t digit = (key >> shift) & 255u;
-            atomicAdd(&s_mass[digit], mistral5_sampling_weight(value, lmax, temperature));
+        const unsigned wave = tid >> 5u;
+        const unsigned lane = tid & 31u;
+        for (unsigned base = wave * 32u; base < vocab_size; base += 256u) {
+            const unsigned v = base + lane;
+            const float value = v < vocab_size ? row_ptr[v] : 0.0f;
+            const unsigned key = mistral5_sampling_key(value);
+            const bool active = v < vocab_size && isfinite(value) && (key & mask) == s_prefix;
+            const unsigned digit = (key >> shift) & 255u;
+            const double weight = active ? mistral5_sampling_weight(value, lmax, temperature) : 0.0;
+            unsigned pending = static_cast<unsigned>(__ballot(active));
+            for (unsigned group = 0; group < 32u && pending; ++group) {
+                const unsigned bucket = __shfl(digit, __ffs(pending) - 1, 32);
+                const bool match = digit == bucket;
+                pending &= ~static_cast<unsigned>(__ballot(match));
+                double mass = match ? weight : 0.0;
+                for (int off = 16; off > 0; off >>= 1) mass += __shfl_down(mass, off, 32);
+                if (lane == 0u) s_mass[wave][bucket] += mass;
+            }
         }
+        __syncthreads();
+        double total = s_mass[0][tid];
+        for (unsigned w = 1; w < 8u; ++w) total += s_mass[w][tid];
+        s_mass[0][tid] = total;
         __syncthreads();
         if (pass == 0u && tid == 0u) {
             double z = 0.0;
-            for (std::uint32_t d = 0u; d < 256u; ++d) z += s_mass[d];
+            for (std::uint32_t d = 0u; d < 256u; ++d) z += s_mass[0][d];
             s_remaining = static_cast<double>(top_p) * z;
         }
         __syncthreads();
@@ -1327,24 +1339,12 @@ __global__ void __launch_bounds__(256) mistral5_top_p_sample_f32_kernel(
             double before = 0.0;
             int selected = -1;
             for (int d = 255; d >= 0; --d) {
-                const double mass = s_mass[d];
+                const double mass = s_mass[0][d];
                 if (!(mass > 0.0)) continue;
-                if (acc + mass >= s_remaining) {
-                    selected = d;
-                    before = acc;
-                    break;
-                }
+                selected = d;
+                before = acc;
                 acc += mass;
-            }
-            if (selected < 0) {
-                acc = 0.0;
-                for (int d = 255; d >= 0; --d) {
-                    if (!(s_mass[d] > 0.0)) continue;
-                    selected = d;
-                    before = acc;
-                    break;
-                    acc += s_mass[d];
-                }
+                if (acc >= s_remaining) break;
             }
             if (selected < 0) {
                 s_bad = 1u;
@@ -3500,6 +3500,13 @@ hipError_t launch_top_p_sample_f32(
     if (rows > kMistral5GpuGumbelMaxRows || vocab_size > 0x7fffffffu ||
         logits == nullptr || out_vals == nullptr || out_ids == nullptr) {
         return hipErrorInvalidValue;
+    }
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        if (!std::isfinite(params.lmax[r]) || params.first_id[r] < 0 ||
+            static_cast<std::uint32_t>(params.first_id[r]) >= vocab_size ||
+            !std::isfinite(params.temperature[r]) || !(params.temperature[r] > 0.0f) ||
+            !(params.top_p[r] > 0.0f && params.top_p[r] < 1.0f) ||
+            !(params.min_p[r] >= 0.0f && params.min_p[r] <= 1.0f)) return hipErrorInvalidValue;
     }
     hipLaunchKernelGGL(
         mistral5_top_p_sample_f32_kernel, dim3(rows), dim3(256u), 0u, stream,

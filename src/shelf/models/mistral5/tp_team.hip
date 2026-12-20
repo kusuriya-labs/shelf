@@ -187,6 +187,17 @@ __device__ __forceinline__ void tp_p2p_signal_and_wait_peer(
     tp_p2p_wait_peer_epoch(epoch, local_flags, peer_rank, barrier_id, abort_state, wait);
 }
 
+__global__ void __launch_bounds__(256) mistral5_gather_logits_kernel(
+    float* __restrict__ dst, const float* __restrict__ src,
+    std::uint32_t vocab, std::uint32_t local_vocab, std::uint32_t vocab_offset) {
+    const std::size_t row = blockIdx.y;
+    const std::size_t col = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col < local_vocab) {
+        __hip_atomic_store(dst + row * vocab + vocab_offset + col,
+                           src[row * local_vocab + col], __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
 __global__ void __launch_bounds__(256) mistral5_p2p_push1_bytes_kernel(
     std::uint8_t* __restrict__ dst,
     const std::uint8_t* __restrict__ src,
@@ -2031,17 +2042,19 @@ bool ptrs_aligned16(const void* a, const void* b, const void* c = nullptr, const
 
 }  // namespace
 
-hipError_t launch_p2p_copy_bytes(
-    void* dst, const void* src, std::size_t bytes, hipStream_t stream) {
-    if (bytes == 0u) return hipSuccess;
-    if (dst == nullptr || src == nullptr) return hipErrorInvalidValue;
-    const bool aligned = ptrs_aligned16(dst, src);
+hipError_t launch_gather_logits(
+    float* dst, const float* src, std::uint32_t rows, std::uint32_t row_offset,
+    std::uint32_t src_rows, std::uint32_t dst_rows, std::uint32_t vocab,
+    std::uint32_t local_vocab, std::uint32_t vocab_offset, hipStream_t stream) {
+    if (rows == 0u) return hipSuccess;
+    if (!dst || !src || rows > kMistral5MaxBatchRows || rows > dst_rows ||
+        row_offset > src_rows || rows > src_rows - row_offset ||
+        local_vocab == 0u || vocab_offset > vocab || local_vocab > vocab - vocab_offset ||
+        vocab > 0x7fffffffu) return hipErrorInvalidValue;
     hipLaunchKernelGGL(
-        mistral5_p2p_push1_bytes_kernel,
-        dim3(vec_grid_blocks(bytes, aligned)), dim3(256u), 0u, stream,
-        reinterpret_cast<std::uint8_t*>(dst),
-        reinterpret_cast<const std::uint8_t*>(src),
-        static_cast<std::uint64_t>(bytes), aligned ? 1u : 0u);
+        mistral5_gather_logits_kernel, dim3((local_vocab + 255u) / 256u, rows),
+        dim3(256u), 0u, stream, dst, src + static_cast<std::size_t>(row_offset) * local_vocab,
+        vocab, local_vocab, vocab_offset);
     return hipGetLastError();
 }
 

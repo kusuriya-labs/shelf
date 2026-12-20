@@ -7,6 +7,7 @@
 #include <shelf/models/mistral5/graph.h>
 #include <shelf/models/mistral5/moe.h>
 #include <shelf/models/mistral5/mtp.h>
+#include <shelf/models/mistral5/ops.h>
 #include <shelf/models/mistral5/reference_cpu.h>
 #include <shelf/models/mistral5/slot_pool.h>
 #include <shelf/models/mistral5/serve_request.h>
@@ -2923,14 +2924,18 @@ int main(int argc, char** argv) {
                       "S4 Dyn-K c=16 cleanly falls back to AR (K=0, zero overhead)");
 
             std::vector<shelf::runtime::SpecSessionBudgetState> s17(17u);
-            const auto p17 = plan_mistral5_dyn_k(s17, pol);
+            auto wide_policy = pol;
+            wide_policy.verify_row_budget = 0u;
+            ctx.check(plan_mistral5_dyn_k(s17, pol).ar_fallback,
+                      "17 件でも明示した 12 行の予算を無視しない");
+            const auto p17 = plan_mistral5_dyn_k(s17, wide_policy);
             std::uint64_t sum17 = 0u;
             for (const auto k : p17.per_session_k) sum17 += k;
             ctx.check(!p17.ar_fallback && sum17 == 34u && p17.budget_plan.total_rows == 51u,
                       "S4 Dyn-K c=17 keeps K=2 within 64 rows");
 
             std::vector<shelf::runtime::SpecSessionBudgetState> s32(32u);
-            const auto p32 = plan_mistral5_dyn_k(s32, pol);
+            const auto p32 = plan_mistral5_dyn_k(s32, wide_policy);
             std::uint64_t sum32 = 0u;
             for (const auto k : p32.per_session_k) sum32 += k;
             ctx.check(!p32.ar_fallback && sum32 == 32u && p32.budget_plan.total_rows == 64u &&
@@ -3002,9 +3007,66 @@ int main(int argc, char** argv) {
                       wide_desc.lane_slot[kMistral5MaxConcurrentRequests - 1u] == 31u &&
                       wide_abort.records[kMaxTpRanks * kMistral5MaxBatchRows - 1u].peer == 1u,
                       "S4 c=32 descriptors and abort records cover the full hardware boundary");
-            ctx.check(launch_p2p_copy_bytes(nullptr, nullptr, 0u, nullptr) == hipSuccess &&
-                      launch_p2p_copy_bytes(nullptr, nullptr, 16u, nullptr) == hipErrorInvalidValue,
-                      "S4 P2P copy validates empty and null buffers without launching a kernel");
+            float dummy = 0;
+            ctx.check(launch_gather_logits(nullptr, nullptr, 0, 0, 0, 0, 0, 0, 0, nullptr) == hipSuccess &&
+                      launch_gather_logits(nullptr, &dummy, 1, 0, 1, 1, 514, 257, 0, nullptr) == hipErrorInvalidValue &&
+                      launch_gather_logits(&dummy, &dummy, 64, 1, 64, 64, 514, 257, 0, nullptr) == hipErrorInvalidValue &&
+                      launch_gather_logits(&dummy, &dummy, 64, 0, 64, 63, 514, 257, 0, nullptr) == hipErrorInvalidValue &&
+                      launch_gather_logits(&dummy, &dummy, 64, 0, 64, 64, 514, 257, 258, nullptr) == hipErrorInvalidValue &&
+                      launch_gather_logits(&dummy, &dummy, 65, 0, 65, 65, 514, 257, 0, nullptr) == hipErrorInvalidValue,
+                      "集約先・送信元・語彙境界の超過は起動前に拒否する");
+            ctx.check(mistral5_mtp_history_fits(60, 4, 1024) &&
+                      !mistral5_mtp_history_fits(64, 1, 1024) &&
+                      !mistral5_mtp_history_fits(61, 4, 64) &&
+                      !mistral5_mtp_history_fits(31, 2, 32) &&
+                      !mistral5_mtp_history_fits(0, 5, 64),
+                      "16 件で各 4 行を受理した直後の新規レーンと履歴境界を検査する");
+            bool bounded = true;
+            for (unsigned n = 1; n <= 32; ++n) {
+                std::vector<shelf::runtime::SpecSessionBudgetState> sessions(n);
+                for (unsigned limit = n; limit <= 64; ++limit) {
+                    for (auto policy : {wide_policy, fixed_pol}) {
+                        const auto plan = plan_mistral5_dyn_k(sessions, policy, limit);
+                        unsigned total = n;
+                        for (auto k : plan.per_session_k) total += k;
+                        bounded &= total <= limit && total == plan.budget_plan.total_rows &&
+                                   plan.ar_fallback == (total == n);
+                    }
+                }
+            }
+            ctx.check(bounded, "1〜32 件の全行数上限で固定 K と Dyn-K が検証領域に収まる");
+            const float inf = std::numeric_limits<float>::infinity();
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            std::vector<float> scores(514, -inf);
+            std::int32_t token = -1;
+            auto sample = [&] {
+                return shelf::runtime::sample_gumbel_coupled_host(
+                    scores.data(), scores.size(), topology, 0u, token).ok();
+            };
+            ctx.check(!sample(), "全語彙が負の無限大の行を拒否する");
+            scores[257] = 4.0f;
+            ctx.check(sample() && token == 257 && !gpu_gumbel_row_eligible_for_topology(topology, 4, true),
+                      "片側だけに有効な語彙がある場合と TP=4 の経路選択");
+            for (float invalid : {inf, nan}) {
+                scores[256] = invalid;
+                ctx.check(!sample(), "NaN と正の無限大を拒否する");
+            }
+            scores[256] = 4.0f;
+            for (float invalid : {-0.1f, 0.0f, 1.1f, nan}) {
+                topology.top_p = invalid;
+                ctx.check(!sample() && !gpu_gumbel_row_eligible_for_topology(topology, 2, true),
+                          "無効な Top-P を拒否する");
+            }
+            topology.top_p = 1.0f;
+            for (float invalid : {-0.1f, 1.1f, nan}) {
+                topology.min_p = invalid;
+                ctx.check(!sample() && !gpu_gumbel_row_eligible_for_topology(topology, 2, true),
+                          "無効な Min-P を拒否する");
+            }
+            topology.temperature = 0.0f;
+            topology.min_p = 1.0f;
+            ctx.check(sample() && token == 256 && gpu_gumbel_row_eligible_for_topology(topology, 2, false),
+                      "温度 0 では語彙境界の同点を小さい ID で解決する");
             const auto p33 = plan_mistral5_dyn_k(s33, pol);
             ctx.check(p33.ar_fallback && p33.budget_plan.total_rows == 33u,
                       "S4 Dyn-K rejects rows above the 64-row hardware contract");
@@ -3400,6 +3462,33 @@ int main(int argc, char** argv) {
         for (const auto slot : wide_slots) ctx.check(wide.release_slot(slot).ok(), "CB c=32 release");
         ctx.check(wide.stats().active_slots == 0u && wide.stats().used_pages == 0u,
                   "CB c=32 releases all KV pages");
+        ctx.check(wide.init(32, 4096, 64, 2, 1024).ok(), "32 件分の KV 予約上限");
+        wide.configure_prefix_cache({2, 128, 4096});
+        std::vector<std::int32_t> shared_prompt(129, 7);
+        for (unsigned i = 0; i < 32; ++i) {
+            const auto id = wide.acquire_slot(129, 4096 - 129);
+            ctx.check(id.ok() && id.value() == i, "32 件の共有プレフィックスを予約する");
+            if (!id.ok()) continue;
+            if (i == 0) {
+                ctx.check(wide.ensure_pages(i, 128).ok(), "両ランクの共有ページを確保する");
+                wide.slot(i).seq_len = 128;
+                wide.save_prefix(i, std::span(shared_prompt).first(128), 7, {std::byte{1}});
+            } else {
+                ctx.check(wide.attach_prefix(i, shared_prompt) != nullptr, "両ランクのページを共有する");
+            }
+            ctx.check(wide.ensure_pages(i, 4096).ok() && !wide.ensure_pages(i, 4097).ok(),
+                      "最終 KV ページまで許可し、超過を拒否する");
+        }
+        for (unsigned rank = 0; rank < 2; ++rank) {
+            std::vector<std::int32_t> table(1025, -9);
+            wide.fill_host_page_table(rank, table);
+            ctx.check(table[0] == table[31 * 32] && table[1024] == -9 &&
+                      std::all_of(table.begin(), table.end() - 1, [](int v) { return v >= 0 && v < 1024; }),
+                      "スロット 31 の末尾までのページ表と番兵が正しい");
+        }
+        wide.clear_prefix_cache();
+        for (unsigned i = 0; i < 32; ++i) ctx.check(wide.release_slot(i).ok(), "共有ページを返却する");
+        ctx.check(wide.stats().used_pages == 0, "32 件分の共有参照をすべて解放する");
 
         ctx.check(valid_request_id(Json(0u)) && valid_request_id(Json("lane")) &&
                   !valid_request_id(Json(false)) && !valid_request_id(Json(-1)) && !valid_request_id(Json("")),
