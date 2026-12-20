@@ -2386,9 +2386,9 @@ Result<StepResult> ContinuousBatcher::step() {
         schedule_next_ple_prefetch();
         if (tp_batch_hook_ != nullptr) {
             if (armed_burst != nullptr) {
-                ExecuteBatchOptions burst_opt{};
-                burst_opt.mcu_batch_burst = armed_burst;
-                return tp_batch_hook_->on_execute(plan.batch, &burst_opt);
+                std::array<ExecuteBatchOptions, 2u> burst_opts{};
+                burst_opts[0].mcu_batch_burst = armed_burst;
+                return tp_batch_hook_->on_execute(plan.batch, burst_opts.data());
             }
             return verify_options.empty() ? tp_batch_hook_->on_execute(plan.batch)
                                           : tp_batch_hook_->on_execute(plan.batch, verify_options.data());

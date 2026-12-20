@@ -4,6 +4,7 @@
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/gpu_mcu/mcu_policy.h>
+#include <shelf/runtime/tp/p2p_protocol_contract.h>
 #include <shelf/kernels/fused/looped_qwen.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/runtime/stream_bridge.h>
@@ -3865,9 +3866,9 @@ Result<ExecutorPlan> plan_executor(
                 slot.output_col_total == 0u && slot.rows == V;
             const bool tp2_sharded_vocab_ok =
                 tp2_mcu_head_screen &&
-                ((!slot.vocab_sharded && slot.output_col_total == 0u && slot.rows == V) ||
-                 (slot.output_col_total == V && slot.rows != 0u && (slot.rows % 128u) == 0u &&
-                  (!slot.vocab_sharded || slot.vocab_offset == slot.output_col_offset)));
+                slot.output_col_total == V && (slot.rows % 128u) == 0u &&
+                (!slot.vocab_sharded || slot.vocab_offset == slot.output_col_offset) &&
+                mcu_tp2_vocab_partition(config.tp->tp_rank, slot.rows, slot.output_col_offset, V);
             if (slot.format == quantization::WeightFormat::Exl3Mul24 &&
                 slot.exl3_layout_flags == kExl3LayoutNone &&
                 (single_vocab_ok || tp2_sharded_vocab_ok) && slot.cols == H &&

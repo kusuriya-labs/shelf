@@ -282,6 +282,23 @@ int main(int argc, char** argv) {
     ctx.check(fin.tp_size == 1u && fin.vocab_col_offset == 0u, "finalize default tp_size=1");
     ctx.check(ls.tp_size == 1u && ls.vocab_col_offset == 0u, "loop step default tp_size=1");
 
+    mcu::McuMultiReqBurstContext a{}, b{};
+    a.executed = b.executed = true;
+    a.max_burst_steps = b.max_burst_steps = mcu::kMultiReqMaxBurstSteps;
+    a.steps_executed = b.steps_executed = mcu::kMultiReqMaxBurstSteps;
+    for (uint32_t rows = 1u; rows <= mcu::kMultiReqPrimaryMaxConcurrency; ++rows) {
+        ctx.check(mcu::mcu_tp2_burst_matches(a, b, rows), "TP2 matching burst");
+        auto& last = b.step_tokens[b.steps_executed - 1u][rows - 1u];
+        last = 1;
+        ctx.check(!mcu::mcu_tp2_burst_matches(a, b, rows), "TP2 final token mismatch");
+        last = 0;
+    }
+    b.executed = false;
+    ctx.check(!mcu::mcu_tp2_burst_matches(a, b, 1u), "TP2 asymmetric burst");
+    b.executed = true;
+    a.steps_executed = b.steps_executed = mcu::kMultiReqMaxBurstSteps + 1u;
+    ctx.check(!mcu::mcu_tp2_burst_matches(a, b, 1u), "TP2 invalid burst length");
+
     if (argc == 3 && std::strcmp(argv[1], "--dump-plans") == 0) {
         const std::string dir = argv[2];
         ctx.check(write_text(dir + "/plan_c4_init.json", mcu::format_multireq_plan_json(c4)), "dump c4 plan");

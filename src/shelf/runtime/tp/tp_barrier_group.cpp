@@ -104,11 +104,12 @@ Status TpBarrierGroup::abort_status() const noexcept {
     return abort_status_;
 }
 
-Result<bool> TpBarrierGroup::agree_on_megakernel(bool eligible) {
+Result<bool> TpBarrierGroup::agree_on_megakernel(bool eligible, TpMegakernelPlan plan) {
     std::unique_lock<std::mutex> lock(mutex_);
     if (aborted_) return abort_status_;
     const uint64_t epoch = open_barrier_;
-    all_eligible_ = all_eligible_ && eligible;
+    if (arrived_ == 0) pending_plan_ = plan;
+    all_eligible_ = all_eligible_ && eligible && pending_plan_ == plan;
     if (++arrived_ == rank_count_) {
         agreed_eligible_ = all_eligible_;
         all_eligible_ = true;

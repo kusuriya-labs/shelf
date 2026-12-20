@@ -17,7 +17,7 @@
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/kv_pages.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
 #include <shelf/runtime/prefix_cache.h>
 
 #include <algorithm>
@@ -1248,6 +1248,11 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
             first_error = worker->status;
         }
         if (r == 0) rank0_output = std::move(worker->output);
+    }
+    if (first_error.ok() && burst_active &&
+        !gpu_mcu::mcu_tp2_burst_matches(*per_rank[0].mcu_batch_burst, burst_rank_ctxs[0],
+                                       rank_batches[1].requests.size())) {
+        first_error = Status::invalid_state("MCU TP2 burst rank mismatch", __FILE__, __LINE__);
     }
     if (!first_error.ok()) {
         abort(first_error);

@@ -13,6 +13,7 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/runtime/gpu_mcu/mcu_policy.h>
+#include <shelf/runtime/tp/p2p_protocol_contract.h>
 #include <shelf/runtime/gpu_mcu/sampling/in_wgp_presence_penalty.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/runtime/ja_langmix_guard.h>
@@ -1950,9 +1951,8 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             return res;
         }
         if (tp_size == 2u) {
-            if (r == 0u && lmw.output_col_offset != 0u) return res;
-            if (r == 1u && lmw.output_col_offset != local_vocab) return res;
-            if (local_vocab * 2u != global_vocab) return res;
+            if (lmw.output_col_total != global_vocab ||
+                !rt_ns::mcu_tp2_vocab_partition(r, local_vocab, lmw.output_col_offset, global_vocab)) return res;
         }
     }
     for (const auto& sl : slots) {
@@ -2983,6 +2983,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         }
     };
     auto invalid_result = [&](Status error) -> Result<mtp_ns::MtpBatchStepResult> {
+        if (tp_size == 2u) targets[0]->tp_barrier->abort(error);
         auto result = fail(error);
         invalidate();
         return result;
@@ -3113,7 +3114,19 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             if (aout1.slot_emitted_count[s] != aout.slot_emitted_count[s] ||
                 aout1.slot_final_target_pos[s] != aout.slot_final_target_pos[s] ||
                 aout1.slot_final_last_pos[s] != aout.slot_final_last_pos[s] ||
-                aout1.slot_final_last_len[s] != aout.slot_final_last_len[s]) {
+                aout1.slot_final_last_len[s] != aout.slot_final_last_len[s] ||
+                aout.slot_final_last_len[s] > verify_stride ||
+                aout1.slot_pending_token[s] != aout.slot_pending_token[s] ||
+                aout1.slot_finished[s] != aout.slot_finished[s] ||
+                aout1.slot_accepted_drafts[s] != aout.slot_accepted_drafts[s] ||
+                aout1.slot_verify_rows[s] != aout.slot_verify_rows[s] ||
+                aout1.slot_ngram_total_tokens[s] != aout.slot_ngram_total_tokens[s] ||
+                aout1.slot_ngram_copy_mode[s] != aout.slot_ngram_copy_mode[s] ||
+                aout1.slot_ngram_copy_streak[s] != aout.slot_ngram_copy_streak[s] ||
+                aout1.slot_ngram_fail_streak[s] != aout.slot_ngram_fail_streak[s] ||
+                !std::equal(aout.slot_final_last_tokens[s],
+                            aout.slot_final_last_tokens[s] + aout.slot_final_last_len[s],
+                            aout1.slot_final_last_tokens[s])) {
                 return invalid_result(Status::invalid_state("mcu batch mtp tp2 slot mismatch", __FILE__, __LINE__));
             }
             const uint32_t ec = std::min(aout.slot_emitted_count[s], mcu::kBatchMtpEmittedCap);

@@ -800,7 +800,7 @@ __device__ __forceinline__ bool tp_mcu_aux_exchange_argmax(
             ? (tp_ld32_sys(&my_flags[::shelf::runtime::kMcuTpAuxSeqFlagIndex]) + 1u)
             : 0u;
         sh_ok = (my_aux_void != nullptr && peer_aux_void != nullptr &&
-                 my_flags != nullptr && count <= ::shelf::runtime::kMcuTpAuxMaxRows) ? 1u : 0u;
+                 my_flags != nullptr && count != 0u && count <= ::shelf::runtime::kMcuTpAuxMaxRows) ? 1u : 0u;
     }
     __syncthreads();
     if (sh_ok == 0u) return false;
@@ -829,7 +829,12 @@ __device__ __forceinline__ bool tp_mcu_aux_exchange_argmax(
         uint64_t start_ts = 0ull;
         for (uint32_t spins = 1u;; ++spins) {
             const uint32_t seen = tp_ld32_sys(&my_slot->ready_seq);
-            if (::shelf::runtime::p2p_generation_reached(seen, seq)) break;
+            if (::shelf::runtime::p2p_generation_reached(seen, seq)) {
+                if (!::shelf::runtime::mcu_tp_aux_matches(seen, seq, tp_ld32_sys(&my_slot->count), count)) {
+                    sh_ok = 0u;
+                }
+                break;
+            }
             if ((spins & 255u) == 0u) {
                 bool timed_out = false;
                 if (start_ts == 0ull) {
@@ -838,19 +843,19 @@ __device__ __forceinline__ bool tp_mcu_aux_exchange_argmax(
                     timed_out = true;
                 }
                 if (timed_out || (aborted_ptr != nullptr && tp_ld32_sys(aborted_ptr) != 0u)) {
-                    if (timed_out && aborted_ptr != nullptr) {
-                        tp_st32_sys(aborted_ptr, 1u);
-                    }
-                    if (error_word != nullptr) {
-                        tp_st32_sys(error_word,
-                                    static_cast<uint32_t>(::shelf::runtime::ProgramStatus::INVALID_BINDING));
-                    }
                     sh_ok = 0u;
                     break;
                 }
             }
         }
-        tp_st32_sys(&my_flags[::shelf::runtime::kMcuTpAuxSeqFlagIndex], seq);
+        if (sh_ok == 0u) {
+            if (aborted_ptr) tp_st32_sys(aborted_ptr, 1u);
+            if (error_word) {
+                tp_st32_sys(error_word, static_cast<uint32_t>(::shelf::runtime::ProgramStatus::INVALID_BINDING));
+            }
+        } else {
+            tp_st32_sys(&my_flags[::shelf::runtime::kMcuTpAuxSeqFlagIndex], seq);
+        }
         tp_wait_stores();
     }
     __syncthreads();

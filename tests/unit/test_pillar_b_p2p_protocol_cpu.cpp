@@ -327,9 +327,22 @@ void test_mcu_tp_aux_argmax_contract() {
     check(rt::p2p_argmax_peer_wins(nan_v, 10, -1.0f, 124160), "finite peer beats local NaN");
     check(!rt::p2p_argmax_peer_wins(-1.0f, 10, nan_v, 124160), "finite local beats peer NaN");
     check(!rt::p2p_argmax_peer_wins(nan_v, 10, nan_v, 124160), "dual NaN stays deterministic");
+    check(rt::p2p_argmax_peer_wins(nan_v, 124160, nan_v, 10), "dual NaN agrees across ranks");
+    check(!rt::p2p_argmax_peer_wins(-std::numeric_limits<float>::infinity(), 42, -std::numeric_limits<float>::infinity(), -1), "invalid id loses tie");
+    check(rt::mcu_tp2_vocab_partition(0, 124160, 0, 248320), "first shard");
+    check(rt::mcu_tp2_vocab_partition(1, 124160, 124160, 248320), "last shard");
+    check(!rt::mcu_tp2_vocab_partition(1, 124160, 124159, 248320), "overlap");
+    check(!rt::mcu_tp2_vocab_partition(1, 124160, 124160, 248321), "uncovered tail");
+    check(!rt::mcu_tp2_vocab_partition(1, 124032, 124288, 248320), "uneven shards");
+    check(!rt::mcu_tp2_vocab_partition(1, 0x80000000u, 0x80000000u, 0), "overflow");
+    check(rt::mcu_tp_aux_matches(0, 0, 64, 64), "generation wrap");
+    check(!rt::mcu_tp_aux_matches(0xfffffffeu, 0, 64, 64), "previous slot generation");
+    check(!rt::mcu_tp_aux_matches(2, 0, 64, 64), "future generation");
+    check(!rt::mcu_tp_aux_matches(0, 0, 3, 4), "peer count mismatch");
+    check(!rt::mcu_tp_aux_matches(0, 0, 65, 65), "too many rows");
     struct Pair { float v; int32_t id; };
-    const std::array<Pair, 4> cases{{
-        {5.25f, 12}, {5.25f, 124200}, {-10.0f, 999}, {0.0f, 124160}
+    const std::array<Pair, 6> cases{{
+        {5.25f, 12}, {5.25f, 124200}, {-10.0f, 999}, {0.0f, 124160}, {nan_v, 8}, {nan_v, 40}
     }};
     for (const auto& a : cases) {
         for (const auto& b : cases) {

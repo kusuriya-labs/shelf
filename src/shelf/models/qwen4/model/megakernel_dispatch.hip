@@ -2190,6 +2190,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         if (!mcu_res.ok() || !mcu_res.value()) {
             if (const auto st = release_batch(); !st.ok()) return st;
             if (!mcu_res.ok()) return mcu_res.status();
+            if (group != nullptr) return false;
         }
         if (mcu_res.value()) {
             const uint32_t burst_steps =

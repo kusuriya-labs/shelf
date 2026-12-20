@@ -8,6 +8,23 @@
 
 namespace shelf::runtime::gpu_mcu {
 
+inline bool mcu_tp2_burst_matches(const McuMultiReqBurstContext& a,
+                                  const McuMultiReqBurstContext& b,
+                                  std::size_t rows) noexcept {
+    if (rows == 0u || rows > kMultiReqPrimaryMaxConcurrency || a.executed != b.executed) return false;
+    if (!a.executed) return true;
+    if (a.steps_executed == 0u || a.steps_executed > kMultiReqMaxBurstSteps ||
+        a.steps_executed > a.max_burst_steps || a.steps_executed > b.max_burst_steps ||
+        a.steps_executed != b.steps_executed || a.stop_reason != b.stop_reason ||
+        (a.eos_mask != 0u) != (b.eos_mask != 0u) || (a.max_tok_mask != 0u) != (b.max_tok_mask != 0u)) return false;
+    for (uint32_t step = 0u; step < a.steps_executed; ++step) {
+        for (std::size_t row = 0u; row < rows; ++row) {
+            if (a.step_tokens[step][row] != b.step_tokens[step][row]) return false;
+        }
+    }
+    return true;
+}
+
 inline bool mcu_batch_decode_enabled() noexcept {
     return mcu_batch_decode_resolved_enabled();
 }

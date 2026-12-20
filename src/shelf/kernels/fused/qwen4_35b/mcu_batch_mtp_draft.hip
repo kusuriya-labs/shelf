@@ -6104,9 +6104,12 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_step(const mcu::McuBatchMtpDraftSte
     }
     lds_barrier();
     if (a->tp_size == 2u && a->sampled_tokens == nullptr) {
-        tp_mcu_aux_exchange_argmax(
-            a->active_slots, sh_vals, sh_ids,
-            a->tp_my_aux, a->tp_peer_aux, a->tp_my_flags, a->tp_aborted, a->error_word, tid);
+        if (!tp_mcu_aux_exchange_argmax(
+                a->active_slots, sh_vals, sh_ids,
+                a->tp_my_aux, a->tp_peer_aux, a->tp_my_flags, a->tp_aborted, a->error_word, tid)) {
+            if (tid < a->active_slots) sh_ids[tid] = -1;
+            lds_barrier();
+        }
     }
     for (uint32_t s = warp; s < a->active_slots; s += 8u) {
         const int32_t tok_raw = sh_ids[s];

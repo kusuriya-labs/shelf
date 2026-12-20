@@ -15,6 +15,7 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/runtime/gpu_mcu/mcu_policy.h>
+#include <shelf/runtime/tp/p2p_protocol_contract.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/runtime/request_handle.h>
 #include <shelf/runtime/tp/tp_argmax.h>
@@ -780,11 +781,6 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         if (group != nullptr) (void)group->agree_on_megakernel(false);
         return Status::invalid_state("invalid mcu batch runtime", __FILE__, __LINE__);
     }
-    if (group != nullptr) {
-        auto agreed = group->agree_on_megakernel(true);
-        if (!agreed.ok() || !agreed.value()) return agreed;
-    }
-
     const uint32_t decode_grid = rt->session.active_grid();
     const WeightSlot* lm_w = nullptr;
     uint32_t vocab = 0u;
@@ -815,7 +811,8 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
                   lm_w->output_col_total == 0u) ||
                  (base_args.tp_size == 2u &&
                   (!lm_w->vocab_sharded || lm_w->vocab_offset == lm_w->output_col_offset) &&
-                  lm_w->output_col_offset <= INT32_MAX &&
+                  ::shelf::runtime::mcu_tp2_vocab_partition(
+                      base_args.tp_rank, lm_w->rows, lm_w->output_col_offset, lm_w->output_col_total) &&
                   ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr &&
                   ctx.tp_fg_my_flags != nullptr));
             if (lm_w != nullptr && lm_w->payload.exl3.ka == 6u && lm_w->payload.exl3.half_rate == 0u &&
@@ -848,7 +845,8 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
                          !w.output_col_offset && !w.output_col_total) ||
                         (base_args.tp_size == 2u &&
                          (!w.vocab_sharded || w.vocab_offset == w.output_col_offset) &&
-                         w.output_col_offset <= INT32_MAX &&
+                         ::shelf::runtime::mcu_tp2_vocab_partition(
+                             base_args.tp_rank, w.rows, w.output_col_offset, w.output_col_total) &&
                          ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr &&
                          ctx.tp_fg_my_flags != nullptr);
                     if (w.rows != 0u && w.rows <= INT32_MAX && w.cols == krn::kQwen4_35bHidden && (w.cols % 128u) == 0u &&
@@ -908,6 +906,12 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
                 ple_blocks = std::max(1u, (total_pairs + 63u) >> 6u);
             }
         }
+    }
+
+    if (group != nullptr) {
+        auto agreed = group->agree_on_megakernel(
+            true, {decode_grid, eff_steps, full_mcu_tail, use_ple_gather});
+        if (!agreed.ok() || !agreed.value()) return agreed;
     }
 
     McuBatchDecodePayload p{};

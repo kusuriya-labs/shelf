@@ -285,12 +285,21 @@ protected:
     TpTransport() = default;
 };
 
+struct TpMegakernelPlan {
+    uint32_t mcu_grid = 0u;
+    uint32_t burst_steps = 0u;
+    bool mcu_tail = false;
+    bool ple_gather = false;
+
+    bool operator==(const TpMegakernelPlan&) const = default;
+};
+
 class TpBarrierHook {
 public:
     virtual ~TpBarrierHook() = default;
     virtual void abort(const Status&) noexcept {}
 
-    virtual Result<bool> agree_on_megakernel(bool) { return false; }
+    virtual Result<bool> agree_on_megakernel(bool, TpMegakernelPlan = {}) { return false; }
 
     virtual Result<bool> agree_on_continuous_graph(bool) { return false; }
 

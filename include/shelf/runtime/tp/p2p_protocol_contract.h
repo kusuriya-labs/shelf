@@ -88,11 +88,23 @@ struct alignas(64) McuTpAuxSlot {
 static_assert(sizeof(McuTpAuxSlot) * kMcuTpAuxSlots <= kMcuTpAuxBytes,
               "McuTpAuxSlot double buffer must fit within kMcuTpAuxBytes");
 
+SHELF_P2P_HD constexpr bool mcu_tp2_vocab_partition(
+    std::uint32_t rank, std::uint32_t rows, std::uint32_t offset, std::uint32_t total) noexcept {
+    return rank < 2u && rows != 0u && total <= 0x7fffffffu &&
+           total % 2u == 0u && rows == total / 2u && offset == rank * rows;
+}
+
+SHELF_P2P_HD constexpr bool mcu_tp_aux_matches(
+    std::uint32_t seen, std::uint32_t seq, std::uint32_t received, std::uint32_t expected) noexcept {
+    return seen == seq && received == expected && expected != 0u && expected <= kMcuTpAuxMaxRows;
+}
+
 SHELF_P2P_HD constexpr bool p2p_argmax_peer_wins(
     float my_val, std::int32_t my_id, float peer_val, std::int32_t peer_id) noexcept {
     const bool my_nan = !(my_val == my_val);
     const bool peer_nan = !(peer_val == peer_val);
-    if (peer_nan) return false;
+    if ((my_id < 0) != (peer_id < 0)) return my_id < 0;
+    if (peer_nan) return my_nan && peer_id < my_id;
     if (my_nan) return true;
     return (peer_val > my_val) || (peer_val == my_val && peer_id < my_id);
 }

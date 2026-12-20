@@ -23,7 +23,7 @@ public:
     bool aborted() const noexcept;
     Status abort_status() const noexcept;
 
-    Result<bool> agree_on_megakernel(bool eligible) override;
+    Result<bool> agree_on_megakernel(bool eligible, TpMegakernelPlan plan = {}) override;
     Result<bool> agree_on_continuous_graph(bool eligible) override;
     Status arrive(int rank, const TpSumTarget& target, hipStream_t stream,
                     bool peer_written) override;
@@ -68,6 +68,7 @@ private:
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
+    TpMegakernelPlan pending_plan_{};
     bool all_eligible_ = true;
     bool agreed_eligible_ = false;
     int arrived_ = 0;
