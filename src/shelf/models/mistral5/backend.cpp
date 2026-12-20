@@ -2570,8 +2570,8 @@ Status Executor::run_mtp_rank_chunk(
         if (prune_downstream) {
             st = hip_check(
                 launch_mtp_make_proposal_desc(
-                    batch_desc, tok_ptr, step_desc != nullptr ? step_desc->base_pos : base_mtp_pos,
-                    rows, num_lanes, slot_id, ws.mtp_proposal_desc, stream),
+                    batch_desc, tok_ptr, base_mtp_pos,
+                    rows, num_lanes, slot_id, ws.mtp_proposal_desc, stream, step_desc),
                 "mistral5: mtp proposal descriptor", __FILE__, __LINE__);
             if (!st.ok()) return st;
             auto gather_proposal = [&](const bf16_t* src, bf16_t* dst, std::uint32_t width) -> Status {

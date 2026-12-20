@@ -445,6 +445,7 @@ __global__ void __launch_bounds__(256) mistral5_mtp_scatter_rows_bf16_kernel(
 
 __global__ void mistral5_mtp_make_proposal_desc_kernel(
     const Mistral5BatchDescriptor* __restrict__ src_batch,
+    const Mistral5StepDescriptor* __restrict__ step_desc,
     const std::int32_t* __restrict__ token_ids,
     std::uint32_t base_pos,
     std::uint32_t rows,
@@ -454,15 +455,25 @@ __global__ void mistral5_mtp_make_proposal_desc_kernel(
     if (blockIdx.x != 0u || threadIdx.x != 0u || dst == nullptr) return;
     *dst = Mistral5BatchDescriptor{};
     const std::uint32_t count = src_batch != nullptr ? num_lanes : 1u;
+    if (count == 0u || count > kMistral5MaxConcurrentRequests) return;
+    const std::uint32_t bp = step_desc != nullptr ? step_desc->base_pos : base_pos;
     dst->num_rows = count;
     dst->num_lanes = count;
-    dst->max_row_pos = src_batch != nullptr ? src_batch->max_row_pos : base_pos + rows - 1u;
+    dst->max_row_pos = src_batch != nullptr ? src_batch->max_row_pos : bp + rows - 1u;
     dst->max_local_len = src_batch != nullptr ? src_batch->max_local_len : 0u;
     for (std::uint32_t lane = 0u; lane < count; ++lane) {
         const std::uint32_t src_row = src_batch != nullptr ? src_batch->lane_last_row[lane] : rows - 1u;
+        if (src_batch != nullptr && (src_row >= src_batch->num_rows || src_row >= kMistral5MaxBatchRows)) {
+            dst->row_slot[lane] = 0xffffffffu;
+            dst->lane_slot[lane] = 0xffffffffu;
+            dst->lane_row_start[lane] = lane;
+            dst->lane_row_count[lane] = 0u;
+            dst->lane_last_row[lane] = lane;
+            continue;
+        }
         dst->token_ids[lane] = token_ids[src_row];
         dst->row_slot[lane] = src_batch != nullptr ? src_batch->row_slot[src_row] : slot_id;
-        dst->row_pos[lane] = src_batch != nullptr ? src_batch->row_pos[src_row] : base_pos + src_row;
+        dst->row_pos[lane] = src_batch != nullptr ? src_batch->row_pos[src_row] : bp + src_row;
         dst->lane_slot[lane] = src_batch != nullptr ? src_batch->lane_slot[lane] : slot_id;
         dst->lane_row_start[lane] = lane;
         dst->lane_row_count[lane] = 1u;
@@ -829,12 +840,15 @@ hipError_t launch_mtp_make_proposal_desc(
     std::uint32_t num_lanes,
     std::uint32_t slot_id,
     Mistral5BatchDescriptor* dst,
-    hipStream_t stream) {
-    if (dst == nullptr || token_ids == nullptr || rows == 0u || num_lanes == 0u) return hipErrorInvalidValue;
+    hipStream_t stream,
+    const Mistral5StepDescriptor* step_desc) {
+    if (dst == nullptr || token_ids == nullptr || rows == 0u || num_lanes == 0u ||
+        num_lanes > kMistral5MaxConcurrentRequests ||
+        (src_batch != nullptr && rows > kMistral5MaxBatchRows)) return hipErrorInvalidValue;
     hipLaunchKernelGGL(
         mistral5_mtp_make_proposal_desc_kernel,
         dim3(1u), dim3(1u), 0u, stream,
-        src_batch, token_ids, base_pos, rows, num_lanes, slot_id, dst);
+        src_batch, step_desc, token_ids, base_pos, rows, num_lanes, slot_id, dst);
     return hipGetLastError();
 }
 

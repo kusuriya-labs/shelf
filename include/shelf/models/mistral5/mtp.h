@@ -211,7 +211,8 @@ hipError_t launch_mtp_make_proposal_desc(
     std::uint32_t num_lanes,
     std::uint32_t slot_id,
     Mistral5BatchDescriptor* dst,
-    hipStream_t stream);
+    hipStream_t stream,
+    const Mistral5StepDescriptor* step_desc = nullptr);
 
 hipError_t launch_mtp_gather_slot_prev_hidden_bf16(
     const bf16_t* slot_prev_hidden,

@@ -2396,6 +2396,23 @@ int test_mtp_row_gather_scatter_regression(TestCtx& ctx, hipStream_t stream) {
                   h_dst_desc.lane_row_count[0] == 1u && h_dst_desc.lane_last_row[0] == 0u,
               "MTP proposal descriptor maps a single tail row");
 
+    Mistral5StepDescriptor h_step_desc{};
+    h_step_desc.base_pos = 42u;
+    Mistral5StepDescriptor* d_step_desc = nullptr;
+    HIP_OK(hipMalloc(&d_step_desc, sizeof(Mistral5StepDescriptor)));
+    HIP_OK(hipMemcpy(d_step_desc, &h_step_desc, sizeof(h_step_desc), hipMemcpyHostToDevice));
+    HIP_OK(launch_mtp_make_proposal_desc(
+        nullptr, d_tokens, 0u, kRows, 1u, 7u, d_dst_desc, stream, d_step_desc));
+    HIP_OK(hipMemcpy(&h_dst_desc, d_dst_desc, sizeof(h_dst_desc), hipMemcpyDeviceToHost));
+    ctx.check(h_dst_desc.row_pos[0] == 42u + kRows - 1u &&
+                  h_dst_desc.max_row_pos == 42u + kRows - 1u &&
+                  h_dst_desc.row_slot[0] == 7u &&
+                  launch_mtp_make_proposal_desc(
+                      d_src_desc, d_tokens, 0u, kRows, kMistral5MaxConcurrentRequests + 1u, 0u,
+                      d_dst_desc, stream) == hipErrorInvalidValue,
+              "MTP proposal descriptor reads device step_desc base_pos and rejects oversized lane counts");
+
+    (void)hipFree(d_step_desc);
     (void)hipFree(d_src_desc);
     (void)hipFree(d_dst_desc);
     (void)hipFree(d_tokens);
