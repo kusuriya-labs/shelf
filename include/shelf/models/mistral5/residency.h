@@ -321,6 +321,13 @@ struct RankStatePool {
     std::vector<bf16_t*> mtp_dsa_k_bf16;
 };
 
+struct BatchArgmax {
+    float values[kMistral5MaxBatchRows];
+    std::int32_t ids[kMistral5MaxBatchRows];
+};
+
+static_assert(sizeof(BatchArgmax) == 2 * kMistral5MaxBatchRows * sizeof(float));
+
 struct RankWorkspace {
     std::uint32_t max_batch_rows = 0u;
     std::uint32_t dsa_score_rows = 0u;
@@ -433,6 +440,7 @@ struct RankWorkspace {
 
     Mistral5StepDescriptor* step_desc = nullptr;
     Mistral5BatchDescriptor* batch_desc = nullptr;
+    BatchArgmax* batch_argmax = nullptr;
     std::int32_t* token_ids = nullptr;
     bf16_t* final_hidden = nullptr;
     bf16_t* mtp_prev_hidden = nullptr;
@@ -461,6 +469,7 @@ struct RankResidency {
     hipEvent_t descriptor_uploaded = nullptr;
     Mistral5StepDescriptor host_descriptor{};
     Mistral5BatchDescriptor host_batch_desc{};
+    BatchArgmax host_batch_argmax{};
     std::vector<std::int32_t> host_page_table;
     P2pAbort* abort_device = nullptr;
     std::uint64_t barrier_timeout_ticks = 0u;

@@ -873,6 +873,9 @@ Status allocate_workspace(
         auto bd = alloc_typed<Mistral5BatchDescriptor>(arena, 1u);
         if (!bd.ok()) return bd.status();
         ws.batch_desc = bd.value();
+        auto result = alloc_typed<BatchArgmax>(arena, 1u);
+        if (!result.ok()) return result.status();
+        ws.batch_argmax = result.value();
     }
     st = alloc_i(M, ws.token_ids); if (!st.ok()) return st;
     st = alloc_b(M * D, ws.final_hidden); if (!st.ok()) return st;
@@ -1214,7 +1217,7 @@ RankVramBreakdown estimate_rank_vram_breakdown(
         ws_est += kernel::mxfp8_act_codes_bytes(max_batch_rows, max_k) +
                   kernel::mxfp8_act_scales_bytes(max_batch_rows, max_k);
     }
-    out.workspace_bytes = ws_est;
+    out.workspace_bytes = ws_est + sizeof(BatchArgmax);
     if (tp.tp_size > 1u) {
         const std::size_t rows = max_batch_rows;
         std::size_t ring = 2u * align_up(rows * std::max(config.dim, config.moe.expert_latent_dim), 16u) * sizeof(bf16_t);
@@ -1694,6 +1697,11 @@ Result<std::unique_ptr<Residency>> Residency::load(
             ckpt.config, tp, dcp, *rr.arena, options.max_batch_rows,
             res->mxfp8_enabled || (ckpt.stats.mxfp8_matrices_loaded > 0u), mtp_active, max_slots, rr.ws);
         if (!st.ok()) { (void)res->shutdown(); return st; }
+        const hipError_t clear = hipMemsetAsync(rr.ws.batch_argmax, 0, sizeof(BatchArgmax), rr.stream);
+        if (clear != hipSuccess) {
+            (void)res->shutdown();
+            return Status::hip_error("mistral5: clear batch argmax", hipGetErrorString(clear), __FILE__, __LINE__);
+        }
         if (rr.ws.exl3_decode_ctl != nullptr && rr.ws.exl3_decode_ctl_words > 0u) {
             const hipError_t ctl_err = hipMemsetAsync(
                 rr.ws.exl3_decode_ctl, 0,

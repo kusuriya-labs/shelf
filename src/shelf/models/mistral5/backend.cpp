@@ -26,13 +26,23 @@ Status hip_check(hipError_t err, const char* what, const char* file, int line) {
     return Status::hip_error(what, hipGetErrorString(err), file, line);
 }
 
-Status merge_rank_argmax(const auto& values, const auto& ids, std::uint32_t ranks,
-                         std::uint32_t row, std::int32_t& winner) {
+Status finish_batch(TpTeam& team, RankResidency& rr, bool greedy, Status st) {
+    if (!st.ok() || !greedy) return st;
+    if (!team.host_barrier_wait()) {
+        return Status::invalid_state("mistral5: batch argmax submission aborted", __FILE__, __LINE__);
+    }
+    st = hip_check(hipMemcpyAsync(&rr.host_batch_argmax, rr.ws.batch_argmax, sizeof(BatchArgmax),
+                                  hipMemcpyDeviceToHost, rr.stream),
+                   "mistral5: read batch argmax", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    return hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch argmax sync", __FILE__, __LINE__);
+}
+
+Status merge_rank_argmax(std::uint32_t ranks, std::int32_t& winner, const auto& candidate) {
     winner = -1;
     float best = 0.0f;
     for (std::uint32_t rank = 0; rank < ranks; ++rank) {
-        const float score = values[rank][row];
-        const auto id = ids[rank][row];
+        const auto [score, id] = candidate(rank);
         if (id == -1 && score == -std::numeric_limits<float>::infinity()) continue;
         if (!std::isfinite(score) || id < 0) {
             return Status::invalid_argument("mistral5: invalid argmax logits", __FILE__, __LINE__);
@@ -44,6 +54,13 @@ Status merge_rank_argmax(const auto& values, const auto& ids, std::uint32_t rank
     }
     if (winner < 0) return Status::invalid_argument("mistral5: no finite argmax logits", __FILE__, __LINE__);
     return Status::make_ok();
+}
+
+Status merge_batch_argmax(const Residency& res, std::uint32_t row, std::int32_t& winner) {
+    return merge_rank_argmax(res.tp_size, winner, [&](std::uint32_t rank) {
+        const auto& result = res.ranks[rank].host_batch_argmax;
+        return std::pair{result.values[row], result.ids[row]};
+    });
 }
 
 Status replace_image_rows(RankResidency& rr, const Mistral5Config& cfg, ImageRows images,
@@ -1926,13 +1943,15 @@ Status Executor::run_rank_chunk(
             ? ws.final_hidden
             : (ws.final_hidden + static_cast<std::size_t>(rows - 1u) * D);
         const std::uint32_t lm_rows = all_logits ? rows : 1u;
+        auto* vals = batch_desc ? ws.batch_argmax->values : ws.tp_argmax_vals;
+        auto* ids = batch_desc ? ws.batch_argmax->ids : ws.tp_argmax_ids;
         bool lm_fused_done = false;
         if (include_argmax && residency_->mk_enabled && lm_rows >= 1u && lm_rows <= kMistral5MaxBatchRows) {
             const std::size_t scratch_floats =
                 static_cast<std::size_t>(ws.logits_max_rows) * tp.local_vocab_size;
             const hipError_t lm_err = launch_lm_head_fused_top2(
                 rr.weights.output_weight, lm_in, ws.logits_f32, scratch_floats,
-                ws.tp_argmax_vals, ws.tp_argmax_ids, lm_rows, tp.vocab_offset, false, stream);
+                vals, ids, lm_rows, tp.vocab_offset, false, stream);
             if (lm_err == hipSuccess) {
                 lm_fused_done = true;
             } else if (lm_err != hipErrorNotSupported) {
@@ -1948,7 +1967,7 @@ Status Executor::run_rank_chunk(
                 if (include_argmax) {
                     st = hip_check(
                         launch_argmax_f32(
-                            ws.logits_f32, ws.tp_argmax_vals, ws.tp_argmax_ids,
+                            ws.logits_f32, vals, ids,
                             lm_rows, tp.local_vocab_size, tp.vocab_offset, stream),
                         "mistral5: argmax", __FILE__, __LINE__);
                     if (!st.ok()) return st;
@@ -1965,7 +1984,7 @@ Status Executor::run_rank_chunk(
                     if (!st.ok()) return st;
                     st = hip_check(
                         launch_argmax_f32(
-                            ws.logits_f32, ws.tp_argmax_vals + r0, ws.tp_argmax_ids + r0,
+                            ws.logits_f32, vals + r0, ids + r0,
                             rc, tp.local_vocab_size, tp.vocab_offset, stream),
                         "mistral5: argmax chunk", __FILE__, __LINE__);
                     if (!st.ok()) return st;
@@ -2159,9 +2178,10 @@ Status Executor::forward_batch(
                 RankResidency& rr = residency_->ranks[rank];
                 Status st = upload_batch_descriptor(rr, host_desc);
                 if (!st.ok()) return st;
-                return hip_check(
+                st = hip_check(
                     hipGraphLaunch(entry->exec[rank], rr.stream),
                     "mistral5: batch hipGraphLaunch replay", __FILE__, __LINE__);
+                return finish_batch(*team_, rr, include_argmax, std::move(st));
             });
             if (!replay_st.ok()) return replay_st;
             graph_cache_->record_replay(*entry);
@@ -2202,9 +2222,10 @@ Status Executor::forward_batch(
                 RankResidency& rr = residency_->ranks[rank];
                 Status st = upload_batch_descriptor(rr, host_desc);
                 if (!st.ok()) return st;
-                return hip_check(
+                st = hip_check(
                     hipGraphLaunch(stored.exec[rank], rr.stream),
                     "mistral5: batch hipGraphLaunch initial", __FILE__, __LINE__);
+                return finish_batch(*team_, rr, include_argmax, std::move(st));
             });
             if (!first_launch.ok()) return first_launch;
             return Status::make_ok();
@@ -2225,11 +2246,12 @@ Status Executor::forward_batch(
         RankResidency& rr = residency_->ranks[rank];
         Status st = upload_batch_descriptor(rr, host_desc);
         if (!st.ok()) return st;
-        return run_rank_chunk(
+        st = run_rank_chunk(
             rank, rows, 0u, all_logits, include_argmax,
             false, nullptr, sparse_topk_active,
             record_gdp_snapshots,
             rr.ws.batch_desc, num_lanes, 0u, true, dcp_packed_topk);
+        return finish_batch(*team_, rr, include_argmax, std::move(st));
     });
 }
 
@@ -2885,8 +2907,8 @@ Status Executor::run_mtp_rank_chunk(
             if (skip_logits_store && residency_->mk_enabled && num_lanes >= 1u && num_lanes <= kMistral5MaxConcurrentRequests) {
                 const std::size_t scratch_floats =
                     static_cast<std::size_t>(ws.logits_max_rows) * tp.local_vocab_size;
-                float* dst_vals = compute_last_top2 ? ws.mtp_top2_vals : ws.tp_argmax_vals;
-                std::int32_t* dst_ids = compute_last_top2 ? ws.mtp_top2_ids : ws.tp_argmax_ids;
+                float* dst_vals = compute_last_top2 ? ws.mtp_top2_vals : ws.batch_argmax->values;
+                std::int32_t* dst_ids = compute_last_top2 ? ws.mtp_top2_ids : ws.batch_argmax->ids;
                 const hipError_t lm_err = launch_lm_head_fused_top2(
                     rr.weights.output_weight, lm_in, ws.logits_f32, scratch_floats,
                     dst_vals, dst_ids, num_lanes, tp.vocab_offset, compute_last_top2, stream);
@@ -2916,7 +2938,7 @@ Status Executor::run_mtp_rank_chunk(
                 } else {
                     st = hip_check(
                         launch_argmax_f32(
-                            ws.logits_f32, ws.tp_argmax_vals, ws.tp_argmax_ids,
+                            ws.logits_f32, ws.batch_argmax->values, ws.batch_argmax->ids,
                             num_lanes, tp.local_vocab_size, tp.vocab_offset, stream),
                         "mistral5: mtp argmax batched", __FILE__, __LINE__);
                     if (!st.ok()) return st;
@@ -3145,9 +3167,10 @@ Status Executor::forward_mtp_batch(
                 RankResidency& rr = residency_->ranks[rank];
                 Status st = upload_batch_descriptor(rr, host_desc);
                 if (!st.ok()) return st;
-                return hip_check(
+                st = hip_check(
                     hipGraphLaunch(entry->exec[rank], rr.stream),
                     "mistral5: mtp batch hipGraphLaunch replay", __FILE__, __LINE__);
+                return finish_batch(*team_, rr, skip_logits_store && !compute_last_top2, std::move(st));
             });
             if (!replay_st.ok()) return replay_st;
             graph_cache_->record_replay(*entry);
@@ -3188,9 +3211,10 @@ Status Executor::forward_mtp_batch(
                 RankResidency& rr = residency_->ranks[rank];
                 Status st = upload_batch_descriptor(rr, host_desc);
                 if (!st.ok()) return st;
-                return hip_check(
+                st = hip_check(
                     hipGraphLaunch(stored.exec[rank], rr.stream),
                     "mistral5: mtp batch hipGraphLaunch initial", __FILE__, __LINE__);
+                return finish_batch(*team_, rr, skip_logits_store && !compute_last_top2, std::move(st));
             });
             if (!first_launch.ok()) return first_launch;
             return Status::make_ok();
@@ -3212,11 +3236,12 @@ Status Executor::forward_mtp_batch(
         RankResidency& rr = residency_->ranks[rank];
         Status st = upload_batch_descriptor(rr, host_desc);
         if (!st.ok()) return st;
-        return run_mtp_rank_chunk(
+        st = run_mtp_rank_chunk(
             rank, rows, 0u, compute_last_logits, compute_last_top2,
             false, false, nullptr, sparse_topk_active,
             rr.ws.batch_desc, num_lanes, 0u, gather_last_per_lane, gather_slot_prev_hidden,
             skip_logits_store, dcp_packed_topk);
+        return finish_batch(*team_, rr, skip_logits_store && !compute_last_top2, std::move(st));
     });
 }
 
@@ -4012,7 +4037,9 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
         std::array<std::int32_t, kMistral5GraphMaxRows> target_toks{};
         for (std::uint32_t r = 0u; r < verify_rows; ++r) {
             std::int32_t best_id;
-            st = merge_rank_argmax(r_vals, r_ids, residency_->tp_size, r, best_id);
+            st = merge_rank_argmax(residency_->tp_size, best_id, [&](std::uint32_t rank) {
+                return std::pair{r_vals[rank][r], r_ids[rank][r]};
+            });
             if (!st.ok()) return st;
             target_toks[r] = best_id;
         }
@@ -4622,27 +4649,9 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
 
     std::vector<BatchDecodeLaneOutput> outputs(B);
     if (all_greedy) {
-        std::array<std::array<float, kMistral5MaxConcurrentRequests>, kMaxTpRanks> r_vals{};
-        std::array<std::array<std::int32_t, kMistral5MaxConcurrentRequests>, kMaxTpRanks> r_ids{};
-        st = team_->run([&](std::uint32_t rank) -> Status {
-            RankResidency& rr = residency_->ranks[rank];
-            Status s = hip_check(
-                hipMemcpyAsync(r_vals[rank].data(), rr.ws.tp_argmax_vals,
-                               B * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
-                "mistral5: D2H batch ar argmax vals", __FILE__, __LINE__);
-            if (!s.ok()) return s;
-            s = hip_check(
-                hipMemcpyAsync(r_ids[rank].data(), rr.ws.tp_argmax_ids,
-                               B * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
-                "mistral5: D2H batch ar argmax ids", __FILE__, __LINE__);
-            if (!s.ok()) return s;
-            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch ar argmax sync", __FILE__, __LINE__);
-        });
-        if (!st.ok()) return st;
-
         for (std::uint32_t l = 0u; l < B; ++l) {
             std::int32_t best_id;
-            st = merge_rank_argmax(r_vals, r_ids, residency_->tp_size, l, best_id);
+            st = merge_batch_argmax(*residency_, l, best_id);
             if (!st.ok()) return st;
             outputs[l].slot_id = lanes[l].slot_id;
             outputs[l].emitted_tokens.push_back(best_id);
@@ -4882,26 +4891,9 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             }
             if (all_greedy) return Status::make_ok();
         } else if (all_greedy) {
-            std::array<std::array<float, kMistral5MaxConcurrentRequests>, kMaxTpRanks> rv{};
-            std::array<std::array<std::int32_t, kMistral5MaxConcurrentRequests>, kMaxTpRanks> ri{};
-            Status st = team_->run([&](std::uint32_t rank) -> Status {
-                RankResidency& rr = residency_->ranks[rank];
-                Status s = hip_check(
-                    hipMemcpyAsync(rv[rank].data(), rr.ws.tp_argmax_vals,
-                                   M * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
-                    "mistral5: D2H batch mtp argmax vals", __FILE__, __LINE__);
-                if (!s.ok()) return s;
-                s = hip_check(
-                    hipMemcpyAsync(ri[rank].data(), rr.ws.tp_argmax_ids,
-                                   M * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
-                    "mistral5: D2H batch mtp argmax ids", __FILE__, __LINE__);
-                if (!s.ok()) return s;
-                return hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch mtp argmax sync", __FILE__, __LINE__);
-            });
-            if (!st.ok()) return st;
             for (std::uint32_t idx = 0u; idx < M; ++idx) {
                 std::int32_t best_id;
-                st = merge_rank_argmax(rv, ri, residency_->tp_size, idx, best_id);
+                const auto st = merge_batch_argmax(*residency_, idx, best_id);
                 if (!st.ok()) return st;
                 out_toks[idx] = best_id;
             }
@@ -5157,28 +5149,10 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         }
     };
     if (all_greedy) {
-        std::array<std::array<float, kMistral5MaxBatchRows>, kMaxTpRanks> r_vals{};
-        std::array<std::array<std::int32_t, kMistral5MaxBatchRows>, kMaxTpRanks> r_ids{};
-        st = team_->run([&](std::uint32_t rank) -> Status {
-            RankResidency& rr = residency_->ranks[rank];
-            Status s = hip_check(
-                hipMemcpyAsync(r_vals[rank].data(), rr.ws.tp_argmax_vals,
-                               v_row * sizeof(float), hipMemcpyDeviceToHost, rr.stream),
-                "mistral5: D2H batch verify argmax vals", __FILE__, __LINE__);
-            if (!s.ok()) return s;
-            s = hip_check(
-                hipMemcpyAsync(r_ids[rank].data(), rr.ws.tp_argmax_ids,
-                               v_row * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr.stream),
-                "mistral5: D2H batch verify argmax ids", __FILE__, __LINE__);
-            if (!s.ok()) return s;
-            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: batch verify argmax sync", __FILE__, __LINE__);
-        });
-        if (!st.ok()) return st;
-
         std::array<std::int32_t, kMistral5MaxBatchRows> target_toks{};
         for (std::uint32_t r = 0u; r < v_row; ++r) {
             std::int32_t best_id;
-            st = merge_rank_argmax(r_vals, r_ids, residency_->tp_size, r, best_id);
+            st = merge_batch_argmax(*residency_, r, best_id);
             if (!st.ok()) return st;
             target_toks[r] = best_id;
         }
