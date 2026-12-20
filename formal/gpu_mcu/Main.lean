@@ -5,6 +5,7 @@ import ShelfMcu.MultiReqSlotSafety
 import ShelfMcu.InWgpSamplingSafety
 import ShelfMcu.PersistentFsmLifecycle
 import ShelfMcu.PlanAndAbiChecker
+import ShelfMcu.Codegen
 
 /-!
 # Main (`shelf-mcu-cert`)
@@ -21,6 +22,7 @@ Lean 4 で健全性が機械証明された Stage A (`checkPlan`)、Stage B
 - `shelf-mcu-cert check-sampling <sampling.json | ->`
 - `shelf-mcu-cert check-fsm-lifecycle <trace.json | ->`
 - `shelf-mcu-cert constants` (Lean 側 ABI / Stage B 定数を JSON 出力)
+- `shelf-mcu-cert codegen [--repo-root PATH] [--output PATH] [--check]` (証明済み制御プレーンの生成・ drift 検査)
 -/
 
 open Lean
@@ -556,6 +558,7 @@ private def printUsage : IO Unit := do
   IO.eprintln "  shelf-mcu-cert check-sampling <sampling.json | ->"
   IO.eprintln "  shelf-mcu-cert check-fsm-lifecycle <trace.json | ->"
   IO.eprintln "  shelf-mcu-cert constants"
+  IO.eprintln "  shelf-mcu-cert codegen [--repo-root PATH] [--output PATH] [--check]"
 
 def main (args : List String) : IO UInt32 := do
   match args with
@@ -582,6 +585,8 @@ def main (args : List String) : IO UInt32 := do
     checkFsmLifecycleOne path
   | ["constants"] =>
     printConstants
+  | "codegen" :: rest =>
+    ShelfMcu.Codegen.mainImpl rest
   | _ =>
     printUsage
     return 2

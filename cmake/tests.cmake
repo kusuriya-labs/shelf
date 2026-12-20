@@ -464,12 +464,16 @@ shelf_add_test(NAME test_mistral5_cpu SOURCE unit/test_mistral5_cpu.cpp LABELS "
 target_include_directories(test_mistral5_cpu SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_mistral5_p2p_gpu SOURCE unit/test_mistral5_p2p_gpu.cpp LABELS "gpu2;required" TIMEOUT 60 GPU_COUNT 2 GPU_COST_GB 1 LIBRARIES shelf_mistral5_model)
 shelf_add_test(NAME test_mistral5_splitk_topk_gpu SOURCE unit/test_mistral5_splitk_topk_gpu.cpp LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_mistral5_model)
+shelf_add_test(NAME test_gpu_mcu_verified_control_plane SOURCE unit/test_gpu_mcu_verified_control_plane.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
 shelf_add_test(NAME test_gpu_mcu_chain_contract SOURCE unit/test_gpu_mcu_chain_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_gpu_mcu)
 shelf_add_test(NAME test_gpu_mcu_in_wgp_sampling_cpu SOURCE unit/test_gpu_mcu_in_wgp_sampling_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_gpu_mcu)
 shelf_add_test(NAME test_gpu_mcu_in_wgp_sampling_gpu SOURCE unit/test_gpu_mcu_in_wgp_sampling_gpu.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu_mcu)
 add_test(NAME test_gpu_mcu_lean_static
     COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_gpu_mcu_lean_verify.py" --static-only)
 set_tests_properties(test_gpu_mcu_lean_static PROPERTIES LABELS "cpu;required" TIMEOUT 30)
+add_test(NAME test_mcu_verification_manifest_unit
+    COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_mcu_verification_manifest.py")
+set_tests_properties(test_mcu_verification_manifest_unit PROPERTIES LABELS "cpu;required" TIMEOUT 30)
 find_program(SHELF_LAKE_EXECUTABLE lake NO_CACHE)
 find_program(SHELF_LEAN_EXECUTABLE lean NO_CACHE)
 if(SHELF_LAKE_EXECUTABLE AND SHELF_LEAN_EXECUTABLE AND EXISTS "${SHELF_LAKE_EXECUTABLE}" AND EXISTS "${SHELF_LEAN_EXECUTABLE}")
@@ -479,6 +483,18 @@ if(SHELF_LAKE_EXECUTABLE AND SHELF_LEAN_EXECUTABLE AND EXISTS "${SHELF_LAKE_EXEC
         LABELS "cpu;required;formal"
         TIMEOUT 120
         ENVIRONMENT "SHELF_LAKE_EXECUTABLE=${SHELF_LAKE_EXECUTABLE}")
+    add_test(NAME test_verified_control_plane_codegen
+        COMMAND "${SHELF_LAKE_EXECUTABLE}" exe shelf-mcu-cert codegen --check
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/formal/gpu_mcu")
+    set_tests_properties(test_verified_control_plane_codegen PROPERTIES
+        LABELS "cpu;required;formal" TIMEOUT 120)
+    add_test(NAME test_verified_control_plane_drift
+        COMMAND python3 "${_SHELF_TESTS_ROOT}/unit/test_verified_control_plane_codegen.py")
+    set_tests_properties(test_verified_control_plane_drift PROPERTIES
+        LABELS "cpu;required;formal" TIMEOUT 120
+        ENVIRONMENT "SHELF_LAKE_EXECUTABLE=${SHELF_LAKE_EXECUTABLE}")
+    set_tests_properties(test_gpu_mcu_lean_verify test_verified_control_plane_codegen
+        test_verified_control_plane_drift PROPERTIES RESOURCE_LOCK shelf_mcu_lake)
 endif()
 shelf_add_test(NAME test_gpu_mcu_chained_launch SOURCE unit/test_gpu_mcu_chained_launch.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu_mcu)
 shelf_add_test(NAME test_gpu_mcu_doorbell_coalesce SOURCE unit/test_gpu_mcu_doorbell_coalesce.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu_mcu)

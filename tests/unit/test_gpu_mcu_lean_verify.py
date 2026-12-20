@@ -7,6 +7,7 @@ Lean がない環境でも静的検査を実施する。--require-lake では全
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -56,13 +57,45 @@ def _extract_int(path: Path, pattern: str) -> int:
     return int(matches[0], 0)
 
 
+def parse_generated_mcu_constants() -> dict[str, int]:
+    generated = REPO_ROOT / "include/shelf/runtime/gpu_mcu/generated/verified_control_plane.h"
+    text = _cpp_source(generated)
+    values = re.findall(
+        r"inline constexpr (?:std::)?u?int(?:32|64)_t\s+(kVerified\w+)\s*=\s*"
+        r"(0x[0-9a-fA-F]+|\d+)(?:ull|u)?;", text)
+    if not values:
+        raise AssertionError("No constants found in verified_control_plane.h")
+    if len(dict(values)) != len(values):
+        raise AssertionError("Duplicate generated constant")
+    return {name: int(value, 0) for name, value in values}
+
+
 def parse_cpp_mcu_constants() -> dict[str, int]:
     """C++ のヘッダと実装から Lean に対応する定数を抽出する。"""
+    generated = parse_generated_mcu_constants()
+
+    def generated_value(name: str) -> int:
+        return generated["kVerified" + name[1:]]
+
     mcu_chain_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h"
     micro_fsm_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
     fsm_contract_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/fsm_contract.h"
     cu_partition_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/infrastructure/cu_partition.h"
     p2p_contract_h = REPO_ROOT / "include/shelf/runtime/tp/p2p_protocol_contract.h"
+
+    for header, names in (
+        (mcu_chain_h, ["McuChainRecOffset", "McuChainRecBytes", "McuChainRecAlign"]),
+        (micro_fsm_h, ["McuMaxNodes", "McuMaxVariants", "McuMaxCompletionSlots"]),
+        (fsm_contract_h, ["McuNoNext"]),
+        (cu_partition_h, ["GpuMcuCusPerWgp"]),
+        (p2p_contract_h, ["P2pGenerationWrapHalf"]),
+    ):
+        for name in names:
+            lhs = {"McuChainRecBytes": r"sizeof\(McuChainRec\)",
+                   "McuChainRecAlign": r"alignof\(McuChainRec\)"}.get(name, "k" + name)
+            pattern = rf"\b{lhs}\s*={{1,2}}\s*(?:gpu_mcu::)?verified::kVerified{name}\b"
+            if len(re.findall(pattern, _cpp_source(header))) != 1:
+                raise AssertionError(f"Missing or duplicate generated binding: {header}: {name}")
 
     transport = REPO_ROOT / "src/shelf/runtime/tp/hip_peer_tp_transport.hip"
     sampling = REPO_ROOT / "include/shelf/inference/scheduling/sampling_params.h"
@@ -73,33 +106,15 @@ def parse_cpp_mcu_constants() -> dict[str, int]:
     return {
         "kMaxPresencePenaltyMilli": int(float(dict(limits)["Max"]) * 1000),
         "kP2pMaxRanks": _extract_int(transport, r"constexpr\s+uint32_t\s+kMaxGraphRanks\s*=\s*(\d+)u?;"),
-        "kMcuChainRecOffset": _extract_int(
-            mcu_chain_h, r"constexpr\s+uint32_t\s+kMcuChainRecOffset\s*=\s*(0x[0-9a-fA-F]+|\d+)u?;"
-        ),
-        "kMcuChainRecBytes": _extract_int(
-            mcu_chain_h, r"static_assert\(sizeof\(McuChainRec\)\s*==\s*(\d+)\);"
-        ),
-        "kMcuChainRecAlign": _extract_int(
-            mcu_chain_h, r"static_assert\(alignof\(McuChainRec\)\s*==\s*(\d+)\);"
-        ),
-        "kMcuMaxNodes": _extract_int(
-            micro_fsm_h, r"constexpr\s+uint32_t\s+kMcuMaxNodes\s*=\s*(\d+)u?;"
-        ),
-        "kMcuMaxVariants": _extract_int(
-            micro_fsm_h, r"constexpr\s+uint32_t\s+kMcuMaxVariants\s*=\s*(\d+)u?;"
-        ),
-        "kMcuMaxCompletionSlots": _extract_int(
-            micro_fsm_h, r"constexpr\s+uint32_t\s+kMcuMaxCompletionSlots\s*=\s*(\d+)u?;"
-        ),
-        "kMcuNoNext": _extract_int(
-            fsm_contract_h, r"kMcuNoNext\s*=\s*(0x[0-9a-fA-F]+|\d+)u?,"
-        ),
-        "kGpuMcuCusPerWgp": _extract_int(
-            cu_partition_h, r"constexpr\s+uint32_t\s+kGpuMcuCusPerWgp\s*=\s*(\d+)u?;"
-        ),
-        "kP2pGenerationWrapHalf": _extract_int(
-            p2p_contract_h, r"constexpr\s+std::uint32_t\s+kP2pGenerationWrapHalf\s*=\s*(0x[0-9a-fA-F]+|\d+)u?;"
-        ),
+        "kMcuChainRecOffset": generated_value("kMcuChainRecOffset"),
+        "kMcuChainRecBytes": generated_value("kMcuChainRecBytes"),
+        "kMcuChainRecAlign": generated_value("kMcuChainRecAlign"),
+        "kMcuMaxNodes": generated_value("kMcuMaxNodes"),
+        "kMcuMaxVariants": generated_value("kMcuMaxVariants"),
+        "kMcuMaxCompletionSlots": generated_value("kMcuMaxCompletionSlots"),
+        "kMcuNoNext": generated_value("kMcuNoNext"),
+        "kGpuMcuCusPerWgp": generated_value("kGpuMcuCusPerWgp"),
+        "kP2pGenerationWrapHalf": generated_value("kP2pGenerationWrapHalf"),
     }
 
 
@@ -117,6 +132,15 @@ def parse_lean_constants() -> dict[str, int]:
 
 class TestGpuMcuLeanStatic(unittest.TestCase):
     """Static checks that run on any CPU host even without `lean`/`lake`."""
+
+    def test_codegen_source_digests(self) -> None:
+        header = REPO_ROOT / "include/shelf/runtime/gpu_mcu/generated/verified_control_plane.h"
+        entries = re.findall(r"^//   (formal/gpu_mcu/\S+\.lean)  ([0-9a-f]{64})$",
+                             header.read_text(), re.M)
+        self.assertIn("formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean", dict(entries))
+        self.assertIn("formal/gpu_mcu/ShelfMcu/Codegen.lean", dict(entries))
+        for name, digest in entries:
+            self.assertEqual(hashlib.sha256((REPO_ROOT / name).read_bytes()).hexdigest(), digest, name)
 
     def test_header_extraction_requires_unique_definition(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

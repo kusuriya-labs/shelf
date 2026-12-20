@@ -1,13 +1,15 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include <shelf/runtime/gpu_mcu/generated/verified_control_plane.h>
 
 #include <cstddef>
 #include <cstdint>
 
 namespace shelf::runtime::gpu_mcu {
 
-constexpr uint32_t kMcuChainRecOffset = 384u;
+constexpr uint32_t kMcuChainRecOffset =
+    verified::kVerifiedMcuChainRecOffset;
 constexpr uint64_t kMcuChainMagic = 0x5053434841494E31ull;
 constexpr uint64_t kMcuChainCheckSalt = 0x9E3779B97F4A7C15ull;
 constexpr uint32_t kMcuChainDefaultMaxRows = 32u;
@@ -23,9 +25,12 @@ struct alignas(16) McuChainRec {
     uint64_t check = 0;
 };
 
-static_assert(sizeof(McuChainRec) == 32);
-static_assert(alignof(McuChainRec) == 16);
-static_assert((kMcuChainRecOffset % 16u) == 0u);
+static_assert(sizeof(McuChainRec) == verified::kVerifiedMcuChainRecBytes);
+static_assert(alignof(McuChainRec) == verified::kVerifiedMcuChainRecAlign);
+static_assert((kMcuChainRecOffset % alignof(McuChainRec)) == 0u);
+static_assert(kMcuChainRecOffset + sizeof(McuChainRec) == verified::kVerifiedMcuChainSlotMinStride);
+static_assert(offsetof(McuChainRec, magic) == 0 && offsetof(McuChainRec, target) == 8);
+static_assert(offsetof(McuChainRec, ctr) == 16 && offsetof(McuChainRec, check) == 24);
 
 __host__ __device__ inline uint64_t mcu_chain_compute_check(
     uint64_t magic,
@@ -35,7 +40,7 @@ __host__ __device__ inline uint64_t mcu_chain_compute_check(
 }
 
 __host__ __device__ constexpr bool mcu_chain_pending(uint64_t completed, uint64_t target) noexcept {
-    return (completed - target) >> 63u;
+    return verified::mcuChainPending(completed, target);
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)

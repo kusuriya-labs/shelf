@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/runtime/gpu_mcu/infrastructure/retained_packet.h>
+#include <shelf/runtime/gpu_mcu/generated/verified_control_plane.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -127,7 +128,7 @@ static_assert(sizeof(McuDispatchRecord) == 48);
 static_assert(alignof(McuDispatchRecord) == 16);
 
 enum : uint16_t {
-    kMcuNoNext = 0xffffu,
+    kMcuNoNext = verified::kVerifiedMcuNoNext,
     kMcuNoInput = 0xffffu,
 };
 

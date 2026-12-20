@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <shelf/runtime/gpu_mcu/generated/verified_control_plane.h>
 
 namespace shelf::runtime {
 
@@ -11,7 +12,8 @@ namespace shelf::runtime {
 #endif
 
 inline constexpr std::uint32_t kP2pLlMaskFlag = 0x80000000u;
-inline constexpr std::uint32_t kP2pGenerationWrapHalf = 0x80000000u;
+inline constexpr std::uint32_t kP2pGenerationWrapHalf =
+    gpu_mcu::verified::kVerifiedP2pGenerationWrapHalf;
 
 SHELF_P2P_HD constexpr std::uint32_t p2p_zero_lane_mask(
     std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) noexcept {
@@ -49,7 +51,7 @@ SHELF_P2P_HD constexpr bool p2p_ll_is_complete(
 
 SHELF_P2P_HD constexpr bool p2p_generation_reached(
     std::uint32_t seen, std::uint32_t expected) noexcept {
-    return static_cast<std::uint32_t>(seen - expected) < kP2pGenerationWrapHalf;
+    return gpu_mcu::verified::p2pGenReached32(seen, expected);
 }
 
 SHELF_P2P_HD constexpr std::uint32_t mtp_sharded_argmax_slot(std::uint32_t seq) noexcept {

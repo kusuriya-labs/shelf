@@ -8,6 +8,9 @@ import ShelfMcu.MultiReqSlotSafety
 import ShelfMcu.InWgpSamplingSafety
 import ShelfMcu.PersistentFsmLifecycle
 import ShelfMcu.PlanAndAbiChecker
+import ShelfMcu.VerifiedControlPlane
+import ShelfMcu.Sha256
+import ShelfMcu.Codegen
 
 namespace ShelfMcu.AxiomAudit
 

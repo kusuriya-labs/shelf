@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/runtime/tp/p2p_protocol_contract.h>
+#include <shelf/runtime/gpu_mcu/generated/verified_control_plane.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -15,13 +16,13 @@ namespace shelf::runtime::gpu_mcu {
 #define SHELF_MCU_P2P_HD inline
 #endif
 
-inline constexpr uint32_t kMcuP2pMaxRanks = 4u;
+inline constexpr uint32_t kMcuP2pMaxRanks = verified::kVerifiedP2pMaxRanks;
 inline constexpr uint32_t kMcuP2pDefaultSlots = 2u;
 inline constexpr uint32_t kMcuP2pMaxRows = 4u;
 inline constexpr uint32_t kMcuP2pHidden = 2048u;
 inline constexpr uint32_t kMcuP2pMaxSlotBytes = kMcuP2pMaxRows * kMcuP2pHidden * sizeof(uint16_t);
-inline constexpr uint32_t kMcuP2pGenWrapHalf32 = ::shelf::runtime::kP2pGenerationWrapHalf;
-inline constexpr uint64_t kMcuP2pGenWrapHalf64 = (1ull << 63u);
+inline constexpr uint32_t kMcuP2pGenWrapHalf32 = verified::kVerifiedP2pGenerationWrapHalf;
+inline constexpr uint64_t kMcuP2pGenWrapHalf64 = verified::kVerifiedChainHalfModulus;
 inline constexpr uint32_t kMcuP2pDefaultTimeoutPolls = 100000000u;
 inline constexpr uint32_t kMcuP2pAbortCheckMask = 63u;
 inline constexpr uint32_t kMcuP2pCacheLineWords = 16u;
@@ -61,19 +62,17 @@ SHELF_MCU_P2P_HD constexpr bool mcu_p2p_valid_tp_ranks(uint32_t tp_ranks) noexce
 
 SHELF_MCU_P2P_HD constexpr bool mcu_p2p_gen_reached32(
     uint32_t seen, uint32_t expected) noexcept {
-    return ::shelf::runtime::p2p_generation_reached(seen, expected);
+    return verified::p2pGenReached32(seen, expected);
 }
 
 SHELF_MCU_P2P_HD constexpr bool mcu_p2p_gen_reached64(
     uint64_t seen, uint64_t expected) noexcept {
-    return static_cast<uint64_t>(seen - expected) < kMcuP2pGenWrapHalf64;
+    return verified::p2pGenReached64(seen, expected);
 }
 
 SHELF_MCU_P2P_HD constexpr uint32_t mcu_p2p_slot_for_epoch(
     uint64_t epoch, uint32_t buffer_slots) noexcept {
-    return buffer_slots == 2u
-        ? static_cast<uint32_t>(epoch & 1ull)
-        : static_cast<uint32_t>(epoch % static_cast<uint64_t>(buffer_slots));
+    return verified::p2pSlotForEpoch(epoch, buffer_slots);
 }
 
 SHELF_MCU_P2P_HD constexpr bool mcu_p2p_region_overflows(

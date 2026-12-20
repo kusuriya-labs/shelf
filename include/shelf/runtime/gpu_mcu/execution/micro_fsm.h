@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/runtime/gpu_mcu/generated/verified_control_plane.h>
 #include <shelf/runtime/gpu_mcu/binding/kernarg_source_contract.h>
 #include <shelf/runtime/gpu_mcu/binding/plan_binding_contract.h>
 #include <shelf/runtime/gpu_mcu/execution/fsm_contract.h>
@@ -19,9 +20,9 @@
 
 namespace shelf::runtime::gpu_mcu {
 
-constexpr uint32_t kMcuMaxNodes = 16384;
-constexpr uint32_t kMcuMaxVariants = 64;
-constexpr uint32_t kMcuMaxCompletionSlots = 32;
+constexpr uint32_t kMcuMaxNodes = verified::kVerifiedMcuMaxNodes;
+constexpr uint32_t kMcuMaxVariants = verified::kVerifiedMcuMaxVariants;
+constexpr uint32_t kMcuMaxCompletionSlots = verified::kVerifiedMcuMaxCompletionSlots;
 constexpr uint32_t kMcuMaxKernargSlots = kMcuMaxNodes;
 constexpr uint32_t kMcuMaxTiming = 4096;
 constexpr uint32_t kMcuMaxDebugRecords = 4096;
@@ -263,7 +264,7 @@ McuKernelVariantDesc make_probe_variant(
 
 #if !defined(SHELF_GPU_MCU_HSACO)
 constexpr uint32_t gpu_mcu_next_nonzero_generation(uint32_t current) noexcept {
-    return current == 0xFFFFFFFFu ? 1u : (current + 1u);
+    return verified::nextNonzeroGeneration(current);
 }
 
 struct GpuMcuFsmHostOps {

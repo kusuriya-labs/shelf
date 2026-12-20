@@ -10,6 +10,7 @@
 
 # Build Artifacts
 /build*/
+/verification_manifest*.json
 /Testing/
 /worktrees/
 /.worktrees/

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/runtime/gpu_mcu/generated/verified_control_plane.h>
 
 #include <hip/hip_runtime.h>
 
@@ -114,11 +115,11 @@ constexpr uint32_t kAqlHardwareDoorbellBytes = sizeof(uint64_t);
 
 __host__ __device__ constexpr bool aql_has_packet_space(
     uint64_t write, uint64_t read, uint32_t count, uint32_t size) noexcept {
-    return count != 0u && count <= size && write - read <= size - count;
+    return verified::aqlHasPacketSpace(write, read, count, size);
 }
 
 __host__ __device__ constexpr bool aql_index_reached(uint64_t read, uint64_t target) noexcept {
-    return read - target < (uint64_t{1} << 63u);
+    return verified::aqlIndexReached(read, target);
 }
 
 __host__ __device__ constexpr bool aql_pending_doorbell_value(
@@ -133,11 +134,7 @@ __host__ __device__ constexpr bool aql_pending_doorbell_value(
 }
 
 constexpr uint32_t aql_ring_slot_index(uint64_t slot, uint32_t ring_size) noexcept {
-    if (ring_size == 0u) return 0u;
-    if ((ring_size & (ring_size - 1u)) == 0u) {
-        return static_cast<uint32_t>(slot & static_cast<uint64_t>(ring_size - 1u));
-    }
-    return static_cast<uint32_t>(slot % ring_size);
+    return verified::aqlRingSlotIndex(slot, ring_size);
 }
 
 struct AqlCuMaskView {
@@ -219,12 +216,14 @@ struct alignas(16) AqlPacketBodyBundle {
 
 AqlPacketBodyBundle make_body_bundle(const std::byte image[kAqlPacketBytes]);
 
+static_assert(sizeof(std::size_t) == sizeof(uint64_t));
+
 constexpr std::size_t aql_launch_metadata_offset(std::size_t kernarg_segment_size) noexcept {
-    return (kernarg_segment_size + 15u) / 16u * 16u;
+    return static_cast<std::size_t>(verified::aqlLaunchMetadataOffset(kernarg_segment_size));
 }
 
 constexpr std::size_t aql_kernarg_slot_stride(std::size_t kernarg_segment_size) noexcept {
-    return aql_launch_metadata_offset(kernarg_segment_size) + 16u;
+    return static_cast<std::size_t>(verified::aqlKernargSlotStride(kernarg_segment_size));
 }
 
 constexpr uint32_t kAqlMetadataWorkgroupCountX = 0;
@@ -598,7 +597,8 @@ struct GpuAqlKernelMetadata {
     uint32_t kernarg_segment_size = 0;
 };
 
-constexpr std::size_t kAqlChainedKernargMinBytes = 416u;
+constexpr std::size_t kAqlChainedKernargMinBytes =
+    verified::kVerifiedMcuChainSlotMinStride;
 
 inline std::size_t aql_required_kernarg_bytes(
     const GpuAqlKernelMetadata& meta,

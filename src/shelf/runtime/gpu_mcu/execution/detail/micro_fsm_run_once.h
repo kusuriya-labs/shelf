@@ -934,16 +934,12 @@ __device__ __forceinline__ uint32_t mcu_run_once(
 
                 if (mcu_control_predicate(pending_doorbell != 0u &&
                     doorbell_mode == McuDoorbellMode::coalesce)) {
-                    const uint64_t eff_limit =
-                        queue_ahead_depth != 0u
-                            ? static_cast<uint64_t>(queue_ahead_depth)
-                            : static_cast<uint64_t>(
-                                  queue.size > 1u ? queue.size - 1u : 1u);
-                    if (mcu_control_predicate((queue_slot - cached_read) >= eff_limit)) {
+                    const uint64_t eff_limit = verified::aqlFlushLimit(queue.size, queue_ahead_depth);
+                    if (mcu_control_predicate(verified::aqlInFlight(queue_slot, cached_read) >= eff_limit)) {
                         cached_read = mcu_read_index(queue);
-                        if (mcu_control_predicate((queue_slot - cached_read) >= eff_limit &&
+                        if (mcu_control_predicate(verified::aqlInFlight(queue_slot, cached_read) >= eff_limit &&
                             (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
-                             aql_index_reached(cached_read, queue_slot - pending_doorbell)))) {
+                             aql_index_reached(cached_read, verified::aqlDoorbellIdx(queue_slot, pending_doorbell))))) {
                             mcu_flush_doorbell(host_state, log_enabled, queue, pc,
                                                last_published_slot,
                                                pending_doorbell, run_doorbell,
@@ -987,7 +983,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         static_cast<uint64_t>(kernarg_slot) * kernarg_stride);
                 if (mcu_control_predicate(debug_on)) {
                     const uint64_t read_after = mcu_read_index(queue);
-                    const uint64_t occupancy = queue_slot + 1u - read_after;
+                    const uint64_t occupancy = verified::aqlInFlight(verified::aqlNextWriteIndex(queue_slot), read_after);
                     if (mcu_control_predicate(occupancy > run_max_ahead)) run_max_ahead = occupancy;
                 }
             }
@@ -1038,7 +1034,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     (static_cast<uint32_t>(AqlFenceScope::System) << kAqlDw0AcquireBit);
             }
             const uint64_t commit_start = wall_clock64();
-            (void)gpu_mcu_aql_commit_packet(queue, staged, queue_slot + 1u,
+            (void)gpu_mcu_aql_commit_packet(queue, staged, verified::aqlNextWriteIndex(queue_slot),
                                             true, commit_barrier, ring);
             const uint64_t publish_ts = wall_clock64();
             if (mcu_control_predicate(timing != nullptr && timing_index != 0xffffffffu)) {
@@ -1226,16 +1222,12 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     const uint64_t next_slot = ctx.write_base + ctx.dispatch_seq;
                     if (mcu_control_predicate(pending_doorbell != 0u &&
                         doorbell_mode == McuDoorbellMode::coalesce)) {
-                        const uint64_t eff_limit =
-                            queue_ahead_depth != 0u
-                                ? static_cast<uint64_t>(queue_ahead_depth)
-                                : static_cast<uint64_t>(
-                                      queue.size > 1u ? queue.size - 1u : 1u);
-                        if (mcu_control_predicate((next_slot - cached_read) >= eff_limit)) {
+                        const uint64_t eff_limit = verified::aqlFlushLimit(queue.size, queue_ahead_depth);
+                        if (mcu_control_predicate(verified::aqlInFlight(next_slot, cached_read) >= eff_limit)) {
                             cached_read = mcu_read_index(queue);
-                            if (mcu_control_predicate((next_slot - cached_read) >= eff_limit &&
+                            if (mcu_control_predicate(verified::aqlInFlight(next_slot, cached_read) >= eff_limit &&
                                 (static_cast<uint64_t>(pending_doorbell) >= eff_limit ||
-                                 aql_index_reached(cached_read, next_slot - pending_doorbell)))) {
+                                 aql_index_reached(cached_read, verified::aqlDoorbellIdx(next_slot, pending_doorbell))))) {
                                 mcu_flush_doorbell(host_state, log_enabled, queue, next_pc_dispatch,
                                                    last_published_slot,
                                                    pending_doorbell, run_doorbell,

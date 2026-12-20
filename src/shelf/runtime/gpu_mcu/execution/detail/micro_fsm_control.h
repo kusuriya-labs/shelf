@@ -186,7 +186,7 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
                 : mcu_write_index(cfg->queue);
             bool has_space = false;
             for (uint32_t spins = 0u; spins < 100000u; ++spins) {
-                if (aql_has_packet_space(slot, mcu_read_index(cfg->queue), 1u, cfg->queue.size)) {
+                if (verified::aqlHasPacketSpace(slot, mcu_read_index(cfg->queue), 1u, cfg->queue.size)) {
                     has_space = true;
                     break;
                 }
@@ -202,9 +202,9 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
                 *reinterpret_cast<uint64_t*>(pkt + kAqlOffCompletionSignal) = stop_sig;
                 aql_publish_dw0(
                     pkt, make_barrier_and_dw0(AqlFenceScope::System, AqlFenceScope::System));
-                aql_store_write_index(cfg->queue.write_index, slot + 1u);
+                aql_store_write_index(cfg->queue.write_index, verified::aqlNextWriteIndex(slot));
                 ring_aql_doorbell(cfg->queue, slot);
-                mcu_publish_counter(&host_state->stop_barrier_target, slot + 1u);
+                mcu_publish_counter(&host_state->stop_barrier_target, verified::aqlNextWriteIndex(slot));
                 __scoped_atomic_store_n(&host_state->stop_barrier_submitted, 1u,
                                         __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
             }

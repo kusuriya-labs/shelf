@@ -65,16 +65,12 @@ __device__ __forceinline__ McuQueueSpace mcu_make_queue_space(
     uint64_t& cached_read,
     const volatile uint32_t* stop_requested) {
     if (queue.read_index == nullptr || queue.size == 0u) return McuQueueSpace::timeout;
-    uint64_t effective = limit == 0u
-                             ? static_cast<uint64_t>(queue.size > 1u ? queue.size - 1u
-                                                                     : 1u)
-                             : static_cast<uint64_t>(limit);
-    if (effective == 0u) effective = 1u;
-    if (effective > queue.size) effective = queue.size;
-    if ((write_cursor - cached_read) < effective) return McuQueueSpace::ready;
+    if (verified::aqlHasQueueSpace(write_cursor, cached_read, queue.size, limit)) {
+        return McuQueueSpace::ready;
+    }
     cached_read = mcu_read_index(queue);
     uint32_t spins = 0u;
-    while ((write_cursor - cached_read) >= effective) {
+    while (!verified::aqlHasQueueSpace(write_cursor, cached_read, queue.size, limit)) {
         if (++spins >= kMcuCompletionSpinLimit) return McuQueueSpace::timeout;
         __builtin_amdgcn_s_sleep(8);
         cached_read = mcu_read_index(queue);

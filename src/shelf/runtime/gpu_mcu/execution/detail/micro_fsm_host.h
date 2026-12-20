@@ -445,14 +445,16 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
 }
 
 Status GpuMcuFsm::start() {
-    if (host_state_ == nullptr) {
-        return Status::invalid_state("fsm not created", __FILE__, __LINE__);
-    }
-    if (launched_) {
-        return Status::invalid_state("fsm already started", __FILE__, __LINE__);
-    }
-    if (poisoned_) {
-        return Status::invalid_state("fsm is poisoned", __FILE__, __LINE__);
+    using verified::FsmPhase;
+    const auto phase = host_state_ == nullptr ? FsmPhase::uninitialized
+                     : launched_ ? FsmPhase::running
+                     : poisoned_ ? FsmPhase::poisoned : FsmPhase::initialized_idle;
+    FsmPhase next{};
+    if (!verified::fsmPhaseStep(phase, verified::FsmAction::begin_start, next) ||
+        next != FsmPhase::starting) {
+        const char* reason = host_state_ == nullptr ? "fsm not created"
+                           : launched_ ? "fsm already started" : "fsm is poisoned";
+        return Status::invalid_state(reason, __FILE__, __LINE__);
     }
     auto* s = host_state_;
     std::atomic_ref<uint32_t>(s->stop_requested).store(0u, std::memory_order_relaxed);
@@ -981,7 +983,7 @@ Status GpuMcuFsmResidentController::verify_monotonic_generation(
         return Status::make_ok();
     }
     const uint32_t delta = candidate_generation - generation_;
-    if (delta == 0u || delta >= 0x80000000u) {
+    if (delta == 0u || !verified::p2pGenReached32(candidate_generation, generation_)) {
         return Status::invalid_state("non-monotonic or reset generation rejected",
                                      __FILE__, __LINE__);
     }

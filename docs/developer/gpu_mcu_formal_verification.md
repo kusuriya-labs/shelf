@@ -13,6 +13,7 @@ Stage A は AQL リング、完了番号の周回、協調起動の容量、連�
 ```bash
 (cd formal/gpu_mcu && lake clean && lake build)
 python3 tools/check_lean_hygiene.py --axioms --verbose
+(cd formal/gpu_mcu && lake exe shelf-mcu-cert codegen --check)
 cert=formal/gpu_mcu/.lake/build/bin/shelf-mcu-cert
 "$cert" constants
 "$cert" verify formal/gpu_mcu/fixtures/qwen4_35b_mtp_k2_valid.json
@@ -123,6 +124,36 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 - 状態遷移は `Uninitialized → InitializedIdle → Starting → Running → StopRequested → CtaStopped → CtrlBarrierDone → WorkerBarrierDone → InitializedIdle`（再利用）および `InitializedIdle → Destroyed`（`free_gpu_resources`）を強制する。タイムアウト系イベントで `Poisoned` に遷移した後は、再起動・再利用・資源解放を含む一切のアクションを拒否し、`gpu_resources_held=true` を保持させる。
 - 早期解放（両キュー AQL バリア完了前または `Poisoned` 中の `free_gpu_resources`）、`active_fsms` の二重減算・不一致、初期化後の世代番号 `0`、2 回目の `init` / `aql_create` はすべて終了コード 1 (`REJECTED`) で拒否する。
 
+## Proof-to-Code の単一ソース
+
+`ShelfMcu/VerifiedControlPlane.lean` の型付き式を `Expr.eval` が Lean の `UInt32`、`UInt64`、`Bool` で評価し、`Codegen.cpp` が同じ式を C++/HIP に変換する。AQL の使用数は 64 ビットの符号なし差で求める。空き判定と通知の上限は別々に扱う。P2P と AQL のスロット数が 0 なら添字関数は 0 を返す。これは不正な構成でのアクセスを許可するものではない。引数領域の自然数モデルとの一致は、実際のメタデータに格納できる 32 ビットのサイズについて証明する。
+
+FSM の遷移表は完全な状態遷移からフェーズだけを取り出したものである。成功するすべての遷移が表に含まれ、表の各遷移に対応する状態が存在する。ホストの `GpuMcuFsm::start` は起動の可否をこの表で判定する。資源の保持、常駐数、バリアの通過などの条件はフェーズだけでは判定できない。世代更新は起動判定から独立している。
+
+仕様を変更するときは次の順で再生成して差分を確認する。通常の検査では `--check` だけを使う。
+
+```bash
+(cd formal/gpu_mcu && lake exe shelf-mcu-cert codegen)
+(cd formal/gpu_mcu && lake exe shelf-mcu-cert codegen --check)
+```
+
+生成先の `include/shelf/runtime/gpu_mcu/generated/verified_control_plane.h` は Git で管理する。先頭に生成に使うソースの SHA-256 を記録し、`--check` で全バイトを照合する。生成器、C++ の関数宣言、コンパイラ、実機での実行は Lean の証明の対象外である。ABI の静的検査、境界値テスト、生成ヘッダの改変検出、HSACO の静的検査を併用する。
+
+## 検証証明書
+
+追跡ファイルが HEAD と一致する状態で、対象コミットから単一アーキテクチャの Release ビルドを完了してから実行する。アーキテクチャごとにビルドディレクトリを分ける。
+
+```bash
+python3 tools/generate_mcu_verification_manifest.py --build-dir build-gfx1201 --arch gfx1201
+python3 tools/generate_mcu_verification_manifest.py --build-dir build-gfx1200 --arch gfx1200
+python3 tools/generate_mcu_verification_manifest.py --verify --build-dir build-gfx1201 --arch gfx1201
+python3 tools/generate_mcu_verification_manifest.py --verify --build-dir build-gfx1200 --arch gfx1200
+```
+
+各ビルドディレクトリの `verification_manifest.json` はビルド成果物として保存し、Git では追跡しない。通常の CTest は保存済みの証明書に依存しない。証明書には HEAD、アーキテクチャ、Lean のツールチェーンとソース、生成ヘッダ、CMake の `gpu_mcu_images.txt` に列挙した HSACO の SHA-256、各検査の結果を記録する。別のコミットやビルドに対しては生成し直す。
+
+`--verify` は HEAD とファイルを照合し、Lean のビルド、公理監査、生成ヘッダの照合、スピル・Waterfall・HSACO の静的検査を再実行して証明書全体を比較する。`--verify --quick` は自己ハッシュ、HEAD、対象ファイルと生成ヘッダを照合する。検査結果の再計算は省くため、公開判定には完全検証を使う。`certificate_sha256` は自己ハッシュであり、発行元の認証や、ソースからの再現ビルドを保証しない。
+
 ## 証明の範囲
 
 | モジュール | 公開定理数 | 主な保証 |
@@ -136,6 +167,7 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 | `InWgpSamplingSafety` | 16 | LDS と遷移表の境界、有限候補の保存、DFA の遷移先と候補の検査、ホストへの退避、`checkSamplingPlan_sound`。 |
 | `PersistentFsmLifecycle` | 24 | 早期解放禁止（No UAF）、`Poisoned` 吸収性と資源保持、`active_fsms` 単一減算・非負不変条件、非ゼロ 32-bit 世代周回、再利用時 AQL 再確保ゼロ、停止→制御/ワーカー AQL バリア順序、`checkFsmLifecycleTrace_sound`。 |
 | `PlanAndAbiChecker` | 11 | Stage A の `checkPlan_sound`、連鎖カウンタの保存、Stage B の `checkStageB_sound`、Stage C の `checkStageC_sound`。 |
+| `VerifiedControlPlane` | 15 | AQL の空き容量と周回境界、引数領域、P2P 世代判定、非ゼロ世代、FSM の遷移表と状態モデルの対応。 |
 
 `p2p_forward_step_exists` は、世代がそろっていない場合も含め、健全な未アボート状態では少なくとも一つの通常遷移が可能であることを示す。全ランクが同じ世代なら、ランク数を R として高々 4R ステップで次世代へ進む経路が存在する。モデルでは最初のアボートが全ランクに見えた時点から停止処理を優先する。`p2p_abort_all_paths_bounded` と `p2p_abort_terminal_iff` により、その後のどの経路も高々 R − 1 ステップで、終端では全ランクが停止する。ポーリングの回数とモデルのステップ数は別であり、フラグの伝播や実機でのタイムアウト発火は仮定する。
 
@@ -145,13 +177,13 @@ INT8-W32 のブロック数は実機の常駐上限から後続の 1 ブロッ�
 
 ## 監査と信頼境界
 
-`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 135 件を `#print axioms` で個別に照合する。
+`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 150 件を `#print axioms` で個別に照合する。
 
 Lean のカーネルと許可公理が証明の信頼基盤である。CLI の判定にはコンパイラ、ランタイム、JSON から各仕様構造体への変換も関わる。入力した機器構成や実効フラグが実機と一致すること、各ブロックがちょうど 1 回完了を通知すること、有限性の申告が実際の値と一致することは仮定する。C++ 全体との同値性、分岐や複数レーン、完了スロットの識別、実アドレスや HSACO、GPU のメモリ順序、スケジューリングや実行完了時間は検証範囲外である。
 
 CPU 必須テスト `test_gpu_mcu_lean_static` は禁止構文と `unsafe`、`implemented_by`、`extern` の混入を検査し、公開定理数も照合する。C++ と照合する Lean 定数は GPU-MCU の 8 件、P2P の半周境界とランク上限、正負のペナルティ上限から求めた絶対値の計 11 件である。32 WGP、既定のワーカー 62 CU、協調起動 124 ブロック、LDS 128 KiB は R9700 向けモデルの条件である。16 スロットと `kMaxBatchRows = 64` は Stage B の検証上限である。
 
-`lake` と `lean` の両方が CMake 構成時に見つかる場合に限り、`test_gpu_mcu_lean_verify`（CPU・必須・formal）を追加する。単独実行には次のコマンドを使う。
+`lake` と `lean` の両方が CMake 構成時に見つかる場合に限り、`test_gpu_mcu_lean_verify`、`test_verified_control_plane_codegen`、`test_verified_control_plane_drift`（CPU・必須・formal）を追加する。証明書の一時生成と改変拒否は Lean がない環境でも `test_mcu_verification_manifest_unit` で検査する。単独実行には次のコマンドを使う。
 
 ```bash
 python3 tests/unit/test_gpu_mcu_lean_verify.py --static-only
