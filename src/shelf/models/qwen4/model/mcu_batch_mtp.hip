@@ -1502,6 +1502,18 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     }
 
     const uint32_t active_slots = static_cast<uint32_t>(slots.size());
+    if (tp_size == 2u) {
+        uint32_t tp2_max_slots = 4u;
+        if (const char* env = std::getenv("SHELF_MCU_BATCH_MTP_TP2_MAX_SLOTS");
+            env != nullptr && env[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long v = std::strtoul(env, &end, 10);
+            if (end != env && *end == '\0' && v >= 1ul && v <= mcu::kBatchMtpMaxSlots) {
+                tp2_max_slots = static_cast<uint32_t>(v);
+            }
+        }
+        if (active_slots > tp2_max_slots) return res;
+    }
     const int ngram_override = mcu::batch_mtp_env_ngram_override();
     uint32_t drafts = 0u;
     uint32_t long_copy_ready_slots = 0u;

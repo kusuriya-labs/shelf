@@ -1487,9 +1487,64 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     gemm_mode = kGemmLinear;
                     break;
                 case 10u: {
-                    float* const ar_f32_10 =
+                    float* ar_f32_10 =
                         reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
-                    if constexpr (kTpSize > 1u) {
+                    if constexpr (kTpSize == 2u) {
+                        if (s.fused_o_proj_splits > 1u) {
+                            ar_f32_10 = reinterpret_cast<float*>(
+                                args.scratch + kQwen4_35bVerifyOffQCodes);
+                            const uint32_t seq = s.tp_seq + 1u;
+                            const uint32_t slot_ar = seq & 1u;
+                            const uint32_t nsp = s.fused_o_proj_splits;
+                            const uint16_t* const svh = static_cast<const uint16_t*>(
+                                args.weights[s.fused_o_proj_w].payload.exl3.svh);
+                            const float* const yps_base = reinterpret_cast<const float*>(
+                                args.scratch + kQwen4_35bVerifyOffYprime);
+                            uint4* peer_w = nullptr;
+                            uint32_t* peer_m = nullptr;
+                            uint4* my_w = nullptr;
+                            uint32_t* my_m = nullptr;
+                            tp_fg_slot_ptrs(args, slot_ar, peer_w, peer_m, my_w, my_m);
+                            const uint32_t total_tiles = m_p * 16u;
+                            for (uint32_t tile = cta; tile < total_tiles; tile += active_grid()) {
+                                const uint32_t tm = tile >> 4u;
+                                const uint32_t nb = tile & 15u;
+                                if (p_tid < 128u) {
+                                    const float* const yp =
+                                        yps_base + static_cast<size_t>(tm) * 16384u +
+                                        nb * 128u + p_tid;
+                                    float sum = 0.0f;
+                                    for (uint32_t sp = 0u; sp < nsp; ++sp) sum += yp[sp * kH];
+                                    s.u.exl3.accum[p_tid] = sum;
+                                }
+                                lds_barrier();
+                                rotate_out_128_bf16(
+                                    s.u.exl3.accum, svh + nb * 128u,
+                                    reinterpret_cast<bf16_t*>(s.red), p_tid);
+                                if (p_tid < 16u) {
+                                    const uint4 local_u4 =
+                                        reinterpret_cast<const uint4*>(s.red)[p_tid];
+                                    const uint32_t word_idx = tile * 16u + p_tid;
+                                    tp_ll_send(peer_w, peer_m, word_idx, local_u4);
+                                    const uint4 peer_u4 = tp_ll_recv(args, my_w, my_m, word_idx);
+                                    tp_allreduce_store_f32(
+                                        reinterpret_cast<float4*>(ar_f32_10),
+                                        word_idx, local_u4, peer_u4);
+                                }
+                                lds_barrier();
+                            }
+                            tp_wait_stores();
+                            if (p_tid == 0u) {
+                                s.tp_seq = seq;
+                                s.fused_o_proj_splits = 0u;
+                            }
+                            grid_barrier(args.ctrl, s.base_epoch, p_tid);
+                        } else {
+                            tp_allreduce_bf16_rows_f32(
+                                args, sc_bf16(kQwen4_35bVerifyOffSublayer), ar_f32_10, m_p, s.base_epoch,
+                                s, cta, p_tid);
+                        }
+                    } else if constexpr (kTpSize > 1u) {
                         tp_allreduce_bf16_rows_f32(
                             args, sc_bf16(kQwen4_35bVerifyOffSublayer), ar_f32_10, m_p, s.base_epoch,
                             s, cta, p_tid);
@@ -2572,7 +2627,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                     const uint32_t r_out_stride = s.cfg_lin_out_m_stride;
                     bf16_t* r_lin_out = (r_out_off == kExtFinalOut) ? args.final_hidden_out : sc_bf16(r_out_off);
                     bool did_fuse = false;
-                    if constexpr (kTpSize == 1u) {
+                    if constexpr (kTpSize == 1u || kTpSize == 2u) {
                         if (pc == 9u && r_lin_n == kH) {
                             did_fuse = true;
                             if (p_tid == 0u) {

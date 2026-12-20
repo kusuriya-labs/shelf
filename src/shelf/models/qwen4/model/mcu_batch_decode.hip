@@ -813,7 +813,8 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
                 lm_w != nullptr &&
                 ((base_args.tp_size <= 1u && !lm_w->vocab_sharded && !lm_w->vocab_offset &&
                   lm_w->output_col_total == 0u) ||
-                 (base_args.tp_size == 2u && !lm_w->vocab_sharded && !lm_w->vocab_offset &&
+                 (base_args.tp_size == 2u &&
+                  (!lm_w->vocab_sharded || lm_w->vocab_offset == lm_w->output_col_offset) &&
                   lm_w->output_col_offset <= INT32_MAX &&
                   ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr &&
                   ctx.tp_fg_my_flags != nullptr));
@@ -845,7 +846,8 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
                     const bool int8_tp_ok =
                         (base_args.tp_size <= 1u && !w.vocab_sharded && w.vocab_offset == 0u &&
                          !w.output_col_offset && !w.output_col_total) ||
-                        (base_args.tp_size == 2u && !w.vocab_sharded && w.vocab_offset == 0u &&
+                        (base_args.tp_size == 2u &&
+                         (!w.vocab_sharded || w.vocab_offset == w.output_col_offset) &&
                          w.output_col_offset <= INT32_MAX &&
                          ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr &&
                          ctx.tp_fg_my_flags != nullptr);

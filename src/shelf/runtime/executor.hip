@@ -3861,13 +3861,15 @@ Result<ExecutorPlan> plan_executor(
                 linear->weight_index >= plan.host_weight_slots.size()) break;
             const auto& slot = plan.host_weight_slots[linear->weight_index];
             const bool single_vocab_ok =
-                config.tp == nullptr && slot.output_col_total == 0u && slot.rows == V;
+                config.tp == nullptr && !slot.vocab_sharded &&
+                slot.output_col_total == 0u && slot.rows == V;
             const bool tp2_sharded_vocab_ok =
                 tp2_mcu_head_screen &&
-                ((slot.output_col_total == 0u && slot.rows == V) ||
-                 (slot.output_col_total == V && slot.rows != 0u && (slot.rows % 128u) == 0u));
+                ((!slot.vocab_sharded && slot.output_col_total == 0u && slot.rows == V) ||
+                 (slot.output_col_total == V && slot.rows != 0u && (slot.rows % 128u) == 0u &&
+                  (!slot.vocab_sharded || slot.vocab_offset == slot.output_col_offset)));
             if (slot.format == quantization::WeightFormat::Exl3Mul24 &&
-                slot.exl3_layout_flags == kExl3LayoutNone && !slot.vocab_sharded &&
+                slot.exl3_layout_flags == kExl3LayoutNone &&
                 (single_vocab_ok || tp2_sharded_vocab_ok) && slot.cols == H &&
                 slot.k_padded == slot.cols && slot.payload.exl3.codes != nullptr &&
                 slot.payload.exl3.svh != nullptr && slot.payload.exl3.ka == 6u &&
