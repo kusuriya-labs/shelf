@@ -599,6 +599,12 @@ void test_tp2_exl3_mod2_and_schedule() {
 }
 
 void test_tp2_sequence_parallel_schedule() {
+    check(rt::tp2_sp_split_row(0u) == 0u, "sp empty");
+    check(rt::tp2_sp_split_row(1u) == 0u, "sp single row");
+    check(rt::tp2_sp_split_row(65u) == 32u, "sp minimum");
+    check(rt::tp2_sp_split_row(1023u) == 496u, "sp below threshold");
+    check(rt::tp2_sp_split_row(1024u) == 512u, "sp threshold");
+    check(rt::tp2_sp_split_row(1025u) == 512u, "sp odd threshold");
     check(rt::tp2_sp_split_row(128u) == 64u, "sp split 128");
     check(rt::tp2_sp_split_row(129u) == 64u, "sp split 129");
     check(rt::tp2_sp_split_row(512u) == 256u, "sp split 512");
@@ -659,6 +665,7 @@ void test_tp2_sequence_parallel_schedule() {
         return sched.release();
     };
 
+    check(!run_case(false, 1u).sp_enabled, "TP1 does not enable TP2 SP");
     const auto s2 = run_case(false, 2u);
     check(s2.sp_enabled, "TP2 SP enabled on Qwen4 with PLE");
     check(s2.segments.size() == 10u, "4 layers + vocab-parallel head -> 10 TP segments");

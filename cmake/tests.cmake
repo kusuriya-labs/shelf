@@ -1029,6 +1029,12 @@ if(SHELF_BUILD_OPTIONAL_TESTS)
     set_tests_properties(test_staged_upload_two_devices PROPERTIES
         LABELS "gpu2;optional" TIMEOUT 1080 SKIP_RETURN_CODE 77)
 
+    add_test(NAME test_tp2_sp_p2p COMMAND shelf-gpu-test-runner
+        --gpu-count 2 --cost-gb 1 --timeout 180 --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+        -- $<TARGET_FILE:test_tp_twoshot_ti8> --p2p)
+    set_tests_properties(test_tp2_sp_p2p PROPERTIES
+        LABELS "gpu2;optional" TIMEOUT 1080 SKIP_RETURN_CODE 77)
+
     foreach(ranks IN ITEMS 2 4)
         add_test(NAME test_tp_argmax_physical_${ranks} COMMAND shelf-gpu-test-runner
             --gpu-count ${ranks} --cost-gb 1 --timeout 120

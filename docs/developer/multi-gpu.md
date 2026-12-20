@@ -81,11 +81,14 @@ ContinuousBatcher (global, 1 個)
     HyperApply 後の RMSNorm は通常の 2 ランク経路と同じ 4 要素単位で二乗和を求める。
     隠れ幅が 4,096 を超える場合は HyperApply の出力を同期後に読み直して正規化する。
     さらに `SHELF_TP_PREFILL_SP=1`（既定）かつ行数が `SHELF_TP_PREFILL_SP_MIN_ROWS`（既定 1,024、下限 65）以上の場合、
+    Decode・投機検証を含まず、グラフの記録・再生を使わない事前充填に限り、
     静的スケジュールがトークン独立性を検証できた区間に対して `tp2_intra_rs_bf16_kernel`（16 行境界で二分した担当半分の ReduceScatter＋非時間的 P2P 書き込み）で
     Hyper-Connection 混合等の非 GEMM 前置処理を 2 ランクに分割し、次の分割済み GEMM／Attention／PLE 境界で
     `tp2_sp_allgather_bf16_kernel`（直接 P2P 非時間的書き込みによるゼロコピー AllGather）で全行へ復元する。
+    AllGather では両ランクの先行処理が終わったことをタイルごとに確認してから相手の領域に書き込む。到着と転送完了には別々のフラグを使う。
     Attention 側も SP ReduceScatter 区間では散発的な `peer_write` を抑止しローカル書き出し＋連続半量 ReduceScatter に切り替える。
-    加算順序は rank 0 + rank 1 を維持するため、SP=0 とビット一致する。
+    加算順序は rank 0 + rank 1 を維持する。`SHELF_TP_SUM_DEBUG` の `sp_split` は分割位置（複製時は 0）を示す。
+    実機の 2 GPU では `test_tp_twoshot_ti8 --p2p` で奇数行、パディング、受信領域の連続再利用を検査できる。
   - 同期にはランクごとに到着フラグ 24 KiB と完了カウンター 128 バイトを確保する。各段階で全スレッドが
     システムスコープの release フェンスを通過してからタイルの世代を公開し、受信側は acquire で確認してフラグを 0 に戻す。
     世代は 0 を飛ばして周回する。交互の受信領域を連続使用する場合を除き、再利用前に直前の完了世代を待つ。

@@ -1901,15 +1901,21 @@ Status execute_program_tp_ranges(
     const auto sp_env_min_rows = []() noexcept -> uint32_t {
         const char* env = std::getenv("SHELF_TP_PREFILL_SP_MIN_ROWS");
         if (env != nullptr && env[0] != '\0') {
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            if (v >= 65ul && v <= UINT32_MAX) return static_cast<uint32_t>(v);
+            char* end = nullptr;
+            const unsigned long v = std::strtoul(env, &end, 10);
+            if (*env >= '0' && *env <= '9' && *end == '\0' && v >= 65ul && v <= UINT32_MAX)
+                return static_cast<uint32_t>(v);
         }
         return 1024u;
     };
     const uint32_t sp_total_rows = ctx.actual_rows;
     bool sp_run =
-        sp_env_enabled() &&
         schedule.sp_enabled &&
+        ctx.role == ::shelf::runtime::ExecutionRole::Prefill &&
+        ctx.num_prefill_requests != 0u &&
+        ctx.num_decode_requests == 0u &&
+        ctx.num_verify_requests == 0u &&
+        sp_env_enabled() &&
         begin_dispatch == 0u &&
         ctx.tp_size == 2u &&
         (rank == 0 || rank == 1) &&
@@ -2147,12 +2153,12 @@ Status execute_program_tp_ranges(
         if (std::getenv("SHELF_TP_SUM_DEBUG") != nullptr) {
             std::fprintf(stderr,
                          "SUM rank=%d id=%u ptr=%p rows=%llu stride=%u feat=%u dtype=%d "
-                         "actual_rows=%u actual_out=%u\n",
+                         "actual_rows=%u actual_out=%u sp_split=%u\n",
                          active_rank, segment.combine_value.id, target.ptr,
                          static_cast<unsigned long long>(target.rows),
                          target.row_stride, target.feature_count,
                          static_cast<int>(target.dtype), ctx.actual_rows,
-                         ctx.actual_outputs);
+                         ctx.actual_outputs, target.sp_split_row);
         }
         if (use_argmax) {
             auto sampled = resolve_host_value(program, segment.argmax_output, ctx);

@@ -2572,7 +2572,7 @@ Status HipPeerTpTransport::allgather_bf16(int rank, void* ptr, uint32_t rows, ui
     if (!scope.ok()) return scope.status();
 
     uint32_t next_seq = ag_seq_[r] + 1u;
-    if (next_seq == 0u) next_seq = 1u;
+    if (next_seq == 0u) next_seq = 2u;
     ag_seq_[r] = next_seq;
 
     ::shelf::kernel::Tp2AllGatherArgs args{};
@@ -2890,7 +2890,7 @@ Status HipPeerTpTransport::launch_pair_intra_2_rank(std::size_t r, std::size_t p
     }
 
     const std::size_t peer = 1u - r;
-    uint32_t next_seq = (ti8_seq_[r] + 1u) & 0x0FFFFFFFu;
+    uint32_t next_seq = ti8_seq_[r] + 1u;
     if (next_seq == 0u) next_seq = 1u;
     ti8_seq_[r] = next_seq;
 

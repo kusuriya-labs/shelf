@@ -681,7 +681,26 @@ void run_simulated_2rank(std::uint32_t rows, std::uint32_t hidden,
     (void)hipFree(d_abort);
 }
 
-void run_simulated_2rank_sp(std::uint32_t rows, std::uint32_t hidden,
+bool use_peer_devices = false;
+
+void select_rank(int rank) {
+    if (use_peer_devices && hipSetDevice(rank) != hipSuccess) {
+        std::printf("FAIL select device %d\n", rank);
+        std::exit(1);
+    }
+}
+
+void sync_ranks(hipStream_t (&streams)[2], std::uint32_t* (&aborted)[2]) {
+    for (int r = 0; r < 2; ++r) {
+        select_rank(r);
+        check(hipStreamSynchronize(streams[r]) == hipSuccess, "sp sync");
+        std::vector<std::uint32_t> flag(1);
+        download(flag, aborted[r]);
+        check(flag[0] == 0u, "sp did not time out");
+    }
+}
+
+void run_2rank_sp(std::uint32_t rows, std::uint32_t hidden,
                             shelf::kernel::Tp4OneShotMode mode, bool has_moe) {
     constexpr std::uint32_t kHc = 4u;
     constexpr std::uint32_t kTopK = 4u;
@@ -745,10 +764,13 @@ void run_simulated_2rank_sp(std::uint32_t rows, std::uint32_t hidden,
         std::uint8_t* d_recv[2]{};
         std::uint32_t* d_flags[2]{};
         std::uint32_t* d_cnt[2]{};
-        std::uint32_t* d_done = alloc_fg<std::uint32_t>(4u);
-        std::uint32_t* d_abort = alloc_fg<std::uint32_t>(4u);
+        std::uint32_t* d_done[2]{};
+        std::uint32_t* d_abort[2]{};
         hipStream_t st[2]{};
         for (int r = 0; r < 2; ++r) {
+            select_rank(r);
+            d_abort[r] = alloc_fg<std::uint32_t>(1u);
+            d_done[r] = alloc_fg<std::uint32_t>(4u);
             check(hipStreamCreate(&st[r]) == hipSuccess, "sp stream create");
             d_own[r] = alloc_dev<shelf::bf16_t>(elems);
             d_raw[r] = alloc_dev<shelf::bf16_t>(wide_elems);
@@ -777,6 +799,7 @@ void run_simulated_2rank_sp(std::uint32_t rows, std::uint32_t hidden,
             }
         }
         for (int r = 0; r < 2; ++r) {
+            select_rank(r);
             shelf::kernel::Tp2IntraArArgs args{};
             args.self_rank = static_cast<std::uint32_t>(r);
             args.peer_written = false;
@@ -799,8 +822,8 @@ void run_simulated_2rank_sp(std::uint32_t rows, std::uint32_t hidden,
             args.my_flags = d_flags[r];
             args.peer_flags = d_flags[1 - r];
             args.my_done_counter = d_cnt[r];
-            args.done_slot = d_done;
-            args.aborted = d_abort;
+            args.done_slot = d_done[r];
+            args.aborted = d_abort[r];
             args.own = d_own[r];
             args.plain_out = d_own[r];
             args.raw = d_raw[r];
@@ -826,11 +849,14 @@ void run_simulated_2rank_sp(std::uint32_t rows, std::uint32_t hidden,
             check(shelf::kernel::launch_tp2_intra_ar_bf16(args, st[r]) == hipSuccess,
                   "tp2 rs/ar launch");
         }
-        for (int r = 0; r < 2; ++r) check(hipStreamSynchronize(st[r]) == hipSuccess, "sp sync");
+        sync_ranks(st, d_abort);
         const std::size_t out_n = (mode == shelf::kernel::Tp4OneShotMode::Plain ||
                                    mode == shelf::kernel::Tp4OneShotMode::ResidualAdd)
                                       ? elems : wide_elems;
         for (int r = 0; r < 2; ++r) {
+            select_rank(r);
+            (void)hipFree(d_done[r]);
+            (void)hipFree(d_abort[r]);
             out_host[r].resize(out_n);
             download(out_host[r], mode == shelf::kernel::Tp4OneShotMode::Plain ? d_own[r] : d_out[r]);
             if (mode == shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm) {
@@ -855,8 +881,6 @@ void run_simulated_2rank_sp(std::uint32_t rows, std::uint32_t hidden,
                 (void)hipFree(d_slot_row[r]);
             }
         }
-        (void)hipFree(d_done);
-        (void)hipFree(d_abort);
     };
 
     std::vector<shelf::bf16_t> ref_out[2], ref_nout[2], rs_out[2], rs_nout[2];
@@ -883,7 +907,7 @@ void run_simulated_2rank_sp(std::uint32_t rows, std::uint32_t hidden,
     check(exact_norm, "tp2 reduce-scatter norm bit-exact vs allreduce");
 }
 
-void run_simulated_2rank_allgather(std::uint32_t rows, std::uint32_t features,
+void run_2rank_allgather(std::uint32_t rows, std::uint32_t features,
                                    std::uint32_t row_stride) {
     const std::uint32_t split = (rows >> 1u) >= 16u ? ((rows >> 1u) & ~15u) : ((rows >> 1u) & ~1u);
     const std::size_t elems = static_cast<std::size_t>(rows) * row_stride;
@@ -905,9 +929,11 @@ void run_simulated_2rank_allgather(std::uint32_t rows, std::uint32_t features,
 
     shelf::bf16_t* d_buf[2]{};
     std::uint32_t* d_flags[2]{};
-    std::uint32_t* d_abort = alloc_fg<std::uint32_t>(4u);
+    std::uint32_t* d_abort[2]{};
     hipStream_t st[2]{};
     for (int r = 0; r < 2; ++r) {
+        select_rank(r);
+        d_abort[r] = alloc_fg<std::uint32_t>(1u);
         check(hipStreamCreate(&st[r]) == hipSuccess, "ag stream create");
         d_buf[r] = alloc_dev<shelf::bf16_t>(elems);
         d_flags[r] = alloc_fg<std::uint32_t>(kFlagWords);
@@ -918,8 +944,15 @@ void run_simulated_2rank_allgather(std::uint32_t rows, std::uint32_t features,
     check(shelf::kernel::launch_tp2_sp_allgather_bf16(invalid, st[0]) == hipErrorInvalidValue,
           "ag rejects invalid args");
 
-    for (std::uint32_t round = 1u; round <= 3u; ++round) {
+    select_rank(0);
+    for (std::uint32_t round = 1u; round <= 4u; ++round) {
         for (int r = 0; r < 2; ++r) {
+            select_rank(r);
+            const std::size_t begin = r == 0 ? split : 0u;
+            const std::size_t count = r == 0 ? rows - split : split;
+            check(hipMemsetAsync(d_buf[r] + begin * row_stride, 0xff,
+                                 count * row_stride * sizeof(shelf::bf16_t), st[r]) == hipSuccess,
+                  "overwrite reused destination before allgather");
             shelf::kernel::Tp2AllGatherArgs args{};
             args.self_rank = static_cast<std::uint32_t>(r);
             args.rows = rows;
@@ -932,15 +965,26 @@ void run_simulated_2rank_allgather(std::uint32_t rows, std::uint32_t features,
             args.peer_buf = d_buf[1 - r];
             args.my_flags = d_flags[r];
             args.peer_flags = d_flags[1 - r];
-            args.aborted = d_abort;
+            args.aborted = d_abort[r];
+            if (round == 1u) {
+                for (auto boundary : {0u, rows}) {
+                    auto empty = args;
+                    empty.split_row = boundary;
+                    check(shelf::kernel::launch_tp2_sp_allgather_bf16(empty, st[r]) ==
+                              hipErrorInvalidValue,
+                          "ag rejects an empty rank");
+                }
+            }
             check(shelf::kernel::launch_tp2_sp_allgather_bf16(args, st[r]) == hipSuccess,
                   "tp2 sp allgather launch");
         }
-        for (int r = 0; r < 2; ++r) check(hipStreamSynchronize(st[r]) == hipSuccess, "ag sync");
     }
+    sync_ranks(st, d_abort);
 
     std::vector<shelf::bf16_t> g0(elems), g1(elems);
+    select_rank(0);
     download(g0, d_buf[0]);
+    select_rank(1);
     download(g1, d_buf[1]);
     bool exact = true;
     for (std::uint32_t r = 0u; r < rows && exact; ++r) {
@@ -955,20 +999,42 @@ void run_simulated_2rank_allgather(std::uint32_t rows, std::uint32_t features,
     check(exact, "tp2 sp allgather bit-exact on both ranks");
 
     for (int r = 0; r < 2; ++r) {
+        select_rank(r);
+        (void)hipFree(d_abort[r]);
         (void)hipStreamDestroy(st[r]);
         (void)hipFree(d_buf[r]);
         (void)hipFree(d_flags[r]);
     }
-    (void)hipFree(d_abort);
 }
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {
+        if (argc > 1) return 1;
         std::printf("SKIP no HIP device\n");
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--p2p") == 0) {
+        if (count != 2) return 1;
+        use_peer_devices = true;
+        for (int r = 0; r < 2; ++r) {
+            select_rank(r);
+            if (hipDeviceEnablePeerAccess(1 - r, 0) != hipSuccess) return 1;
+        }
+        for (auto rows : {65u, 1024u, 1025u, 2049u, 8192u}) {
+            run_2rank_sp(rows, 256u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm,
+                                   (rows & 1u) != 0u);
+            run_2rank_allgather(rows, 256u, 264u);
+        }
+        for (int r = 0; r < 2; ++r) {
+            select_rank(r);
+            check(hipDeviceDisablePeerAccess(1 - r) == hipSuccess, "disable peer access");
+        }
+        if (g_fail) return 1;
+        std::printf("PASS TP2 P2P ReduceScatter + AllGather\n");
         return 0;
     }
     test_ti8_roundtrip_tiers_and_edges();
@@ -982,23 +1048,23 @@ int main() {
     run_simulated_2rank(23u, 2560u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm);
     run_simulated_4rank(21u, 288u, shelf::kernel::Tp4OneShotMode::ResidualAdd, 0u, 3u, true);
     run_simulated_2rank(65u, 264u, shelf::kernel::Tp4OneShotMode::Plain, true);
-    run_simulated_2rank_sp(128u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
-    run_simulated_2rank_sp(129u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
-    run_simulated_2rank_sp(256u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, true);
-    run_simulated_2rank_sp(129u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApply, true);
-    run_simulated_2rank_sp(131u, 512u, shelf::kernel::Tp4OneShotMode::ResidualAdd, false);
-    run_simulated_2rank_sp(133u, 512u, shelf::kernel::Tp4OneShotMode::Plain, true);
-    run_simulated_2rank_sp(512u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
-    run_simulated_2rank_sp(513u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, true);
-    run_simulated_2rank_sp(1024u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApply, false);
-    run_simulated_2rank_sp(1025u, 2048u, shelf::kernel::Tp4OneShotMode::ResidualAdd, true);
-    run_simulated_2rank_sp(2048u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
-    run_simulated_2rank_sp(2049u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, true);
-    run_simulated_2rank_allgather(128u, 2048u, 2048u);
-    run_simulated_2rank_allgather(129u, 2048u, 2048u);
-    run_simulated_2rank_allgather(257u, 8192u, 8192u);
-    run_simulated_2rank_allgather(2048u, 2048u, 2048u);
-    run_simulated_2rank_allgather(2049u, 2048u, 2048u);
+    run_2rank_sp(128u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
+    run_2rank_sp(129u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
+    run_2rank_sp(256u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, true);
+    run_2rank_sp(129u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApply, true);
+    run_2rank_sp(131u, 512u, shelf::kernel::Tp4OneShotMode::ResidualAdd, false);
+    run_2rank_sp(133u, 512u, shelf::kernel::Tp4OneShotMode::Plain, true);
+    run_2rank_sp(512u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
+    run_2rank_sp(513u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, true);
+    run_2rank_sp(1024u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApply, false);
+    run_2rank_sp(1025u, 2048u, shelf::kernel::Tp4OneShotMode::ResidualAdd, true);
+    run_2rank_sp(2048u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, false);
+    run_2rank_sp(2049u, 2048u, shelf::kernel::Tp4OneShotMode::HyperApplyRmsNorm, true);
+    run_2rank_allgather(128u, 2048u, 2048u);
+    run_2rank_allgather(129u, 2048u, 2048u);
+    run_2rank_allgather(257u, 8192u, 8192u);
+    run_2rank_allgather(2048u, 2048u, 2048u);
+    run_2rank_allgather(2049u, 2048u, 2048u);
     test_abort_exits_cleanly();
     if (g_fail != 0) {
         std::printf("FAILED %d checks\n", g_fail);

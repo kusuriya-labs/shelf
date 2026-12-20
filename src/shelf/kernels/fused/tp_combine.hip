@@ -2371,7 +2371,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_rs_bf16_kernel(
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,
@@ -2398,7 +2398,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_rs_bf16_kernel(
                        args.aborted, s_aborted)) {
         return;
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 
     ti8_apply_epilogue_rows<kMode>(
         args, args.my_recv, my_base, mr0, mr1, wave_sums, s_inv, s_rescale, s_scale);
@@ -2426,6 +2426,16 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_sp_allgather_bf16_kernel(
     if (tid == 0u) s_aborted = 0u;
     __syncthreads();
 
+    if (tid == 0u) {
+        __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 1u, b), args.seq,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 1u, b), args.seq,
+                       args.aborted, s_aborted)) {
+        return;
+    }
+
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint32_t my_base = args.self_rank == 0u ? 0u : args.split_row;
     const uint32_t my_rows = args.self_rank == 0u ? args.split_row : (args.rows - args.split_row);
     const uint32_t r0 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * b) / tiles);
@@ -2441,7 +2451,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_sp_allgather_bf16_kernel(
             tp2_store_nt_u4(dst + v, src[v]);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 2u, b), args.seq,
@@ -2451,7 +2461,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_sp_allgather_bf16_kernel(
                        args.aborted, s_aborted)) {
         return;
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 }
 
 __global__ __launch_bounds__(kTwoShotThreads) void tp_ti8_roundtrip_bf16_kernel(
