@@ -18,7 +18,7 @@
 | 今回実施 | 今回実施しない |
 |---|---|
 | GPU ごとの実行リソースと生成手順を一本化 | 新しい分散実行アルゴリズムや通信方式 |
-| Single、TP/EP rank、PP stage の共通構築・破棄 | family 別ロード/Definition adapter の最終整理（Gate 5） |
+| Single、TP rank、PP stage の共通構築・破棄 | family 別ロード/Definition adapter の最終整理（Gate 5） |
 | 共通 MemoryPlan の利用、必要に応じた prepare / finalize | MemoryPlan の再設計、予約式の無断変更（Gate 3 の成果を使用） |
 | 容量、owner、borrow、部分失敗時の解放の整合 | Qwen family/backbone のディレクトリ再編（Gate 6/7） |
 | Session から共通ローカル実行単位を参照 | 投機推論アルゴリズムや方式別 lifecycle の統合（Gate 8） |
@@ -33,7 +33,7 @@ engine / model factory
   ├─ GpuMemoryManager（device ごとの Arena / stream を所有）
   └─ runtime orchestration
        ├─ Single: LocalRuntime を直接所有して実行
-       ├─ TP/EP: TpCoordinator ─ LocalRuntime × ranks
+       ├─ TP: TpCoordinator ─ LocalRuntime × ranks
        └─ PP: PipelineParallelCoordinator
               ├─ stage A: LocalRuntime または TpCoordinator
               └─ stage B: LocalRuntime または TpCoordinator
@@ -68,7 +68,7 @@ Runtime は具体 family、`LoadedModel` の実装、checkpoint の `model_type`
 
 元 ZIP では TP rank と PP stage の両方が SequenceSlotPool、GdnStatePool、PagedKVPool、Executor を所有している。Single も `ComputeSession::Impl` 内に別の実体を持つ。PP 内 TP では stage が `TpCoordinator` を保持し、先頭 rank を代表とする。これらを同じ構築機構に寄せる。
 
-元 ZIP の TP は rank ごとに loader thread を起動し、PLE prefetch thread と join/release を組み合わせる。TP/EP group の transport 検証と fallback、workspace reserve、worker 起動は rank 作成後に行われる。PP は先頭 stage で決めた KV pages を後段へ引き継ぐ。後段の容量差、混合 TP stage の容量が Gate 3 でどこまで解消されたかを確認する。
+元 ZIP の TP は rank ごとに loader thread を起動し、PLE prefetch thread と join/release を組み合わせる。TP group の transport 検証と fallback、workspace reserve、worker 起動は rank 作成後に行われる。PP は先頭 stage で決めた KV pages を後段へ引き継ぐ。後段の容量差、混合 TP stage の容量が Gate 3 でどこまで解消されたかを確認する。
 
 ### 2.2 調査コマンド例
 
@@ -85,7 +85,7 @@ rg -n 'MemoryPlan|kv_pool_pages|kv_pages_for_context|pages_for_budget' src/shelf
 
 ### 2.3 作成する台帳
 
-各経路（Single、TP、EP、PP non-TP、PP 内 TP）について、以下を記録する。
+各経路（Single、TP、PP non-TP、PP 内 TP）について、以下を記録する。
 
 | リソース | 現 owner | 借用元/参照先 | 確保時点 | device/stream | 失敗時の解放 | 最終 owner |
 |---|---|---|---|---|---|---|
@@ -128,7 +128,7 @@ prepare/finalize に別々の public owner 型を無条件に追加しない。�
 
 | 共通入力 | Topology 固有の入力 |
 |---|---|
-| device、借用 Arena/stream、max rows/requests/context、page_tokens、KV dtype/format | rank/stage 座標、layer range、TP/EP 分割・通信要件、PP I/O 幅 |
+| device、借用 Arena/stream、max rows/requests/context、page_tokens、KV dtype/format | rank/stage 座標、layer range、TP 分割・通信要件、PP I/O 幅 |
 | Gate 2 の Definition producer、Gate 3 の MemoryPlan 入力、既存 ExecutorConfig | private weights の担当 rank、transport reserve、shared capacity policy |
 | 必要な state layout、初期化 hook、安定した重み owner | loader/prefetch の戦略、mirror、worker、stage 間転送 |
 
@@ -151,7 +151,7 @@ prepare/finalize に別々の public owner 型を無条件に追加しない。�
 
 1. device/arena/stream、rows、requests、context、stage range 等を検証する。Gate 1/2 の unsupported 条件を維持する。
 2. `ScopedDevice` を有効にし、注入された builder で既存のモデルを一度だけロードする。既にロード済みの owner を受け取る場合は再ロードしない。loop adapter、private weights、PLE table、MTP block の現行条件を保存する。
-3. 解決済み model definition を生成し、既存 `plan_executor` を一度呼び出す。`max_context_tokens`、row bucket、TP/EP/stage、RoPE、draft tap、I/O 幅を既存と一致させる。
+3. 解決済み model definition を生成し、既存 `plan_executor` を一度呼び出す。`max_context_tokens`、row bucket、TP/stage、RoPE、draft tap、I/O 幅を既存と一致させる。
 4. Gate 3 の MemoryPlan に実際の arena snapshot と未割当 reserve を渡す。Sequence/GDN が先行確保される現行経路を共通化する場合は、計上済み/未割当の分類を維持する。既存の作成順序を変えるなら plan と actual の差を検証する。
 5. topology の確定前に巨大な KV Pool や Executor workspace を試しに確保して破棄しない。prepare では必要な容量・候補ページ数・最小 context・slot 要件を得る。
 6. すべての参照が有効な owner と未消費の Plan を保持する。作業用 stack の pointer を残さない。
@@ -186,13 +186,13 @@ Arena が一括解放を前提とする場合、Pool の destructor だけで us
 
 **完了条件:** Single の API と性能が維持され、共通 LocalRuntime 以外に同じ Pool/Executor を所有する実体がない。追加の thread/同期/コピー/launch がない。
 
-## 6. G4-E: TP / EP rank を移行する
+## 6. G4-E: TP rank を移行する
 
 対象は `TpRankRuntime::create`、`TpCoordinator::initialize`、`TpRankRuntime` の accessor、`TpCoordinator::shutdown`。Gate 1/2 の builder と Gate 3 の予算計算を利用する。
 
 ### 6.1 既存機能を保存する
 
-- `ParallelTopology` / `ParallelShape` の device mapping、`r % tp_size` / `r / tp_size` に対応する rank 配置、ExpertPartitionMode、EP の group、`axes_overlap_` を維持する。現在の意味を確認し、rank 順を変えない。
+- `ParallelTopology` / `ParallelShape` の device mapping、`r % tp_size` / `r / tp_size` に対応する rank 配置、`axes_overlap_` を維持する。現在の意味を確認し、rank 順を変えない。
 - `load_private_weights` の担当 rank と `private_lm_head` / `private_embed_tokens` の寿命を維持する。通常の sharded weight を private weight に置換しない。
 - MTP split/batched reserve、DFlash2 proposal shard、Prefix capture、hidden taps、EXL3 staging、FP8 grouped dispatch、CPU Expert Cache の既存分岐を保存する。
 - Qwen4 PLE の `prefetch_rank_model` / `release_rank_model` は loader と共有データの寿命に結び付ける。prefetch と loader の並列性を維持し、全 loader が参照し終える前に release しない。
@@ -205,7 +205,7 @@ Arena が一括解放を前提とする場合、Pool の destructor だけで us
 4. 同じ sequence/page 番号空間を共有する rank では、全 rank が保持可能な slot/usable page/token 容量を決める。rank ごとに独立 namespace を持つ場合は機械的に同じ pages にしない。
 5. 確定した計画で finalize を呼ぶ。各 rank の pool と Executor を一組だけ作る。必要に応じて並列 finalize を維持する。
 6. 全 rank が ready になった後、既存 transport / barrier の生成・検証・host-mediated fallback を行い、既存 `tp_inbox_bytes` / argmax reserve を接続する。通信 buffer の実メモリは Gate 3 の分類に従う。
-7. `tp_barrier`/`ep_barrier`、rank、group を従来通り設定し、worker を起動する。aux executor の attach 先を変えない。failure 時は既に起動した worker も止める。
+7. `tp_barrier`、rank、group を従来通り設定し、worker を起動する。aux executor の attach 先を変えない。failure 時は既に起動した worker も止める。
 
 ### 6.3 容量変更の扱い
 
@@ -213,7 +213,7 @@ Arena が一括解放を前提とする場合、Pool の destructor だけで us
 
 `on_sequence_created`/`on_sequence_released`/`on_prefix_restored`/`sync_mirror_state`、`on_execute`/`on_execute_aux`/`draft_sum`、worker loop の既存通信・同期を変更しない。複製リソースの生成だけを共通化する。
 
-**完了条件:** TP/EP の全 rank が Single と同じ LocalRuntime 構築本体を使い、既存の transport backend と実行順序を維持する。初期化失敗で worker/transport/owner が残らない。
+**完了条件:** TP の全 rank が Single と同じ LocalRuntime 構築本体を使い、既存の transport backend と実行順序を維持する。初期化失敗で worker/transport/owner が残らない。
 
 ## 7. G4-F: PP と PP 内 TP を移行する
 
@@ -235,7 +235,7 @@ Arena が一括解放を前提とする場合、Pool の destructor だけで us
 
 `ComputeSession::Impl` は Single の owner、TP group、PP group の所有を必要な範囲で保持してよいが、`tp_executor_`、`tp_slots_`、`tp_gdn_`、`tp_kv_`、`tp_arena_`、`tp_stream_` と個別の選択処理を重ねない。代表 LocalRuntime への一つの非所有 view/accessor を正本にする。Single/TP/PP の owner はいずれか一つが有効であることを保証する。TP/PP の `LoadedModel::borrow_*` 等は Gate 5 のモデル接続整理まで必要なら残す。
 
-Batcher の config 生成、PrefixCache の base binding、基本的な request 設定は実際に一致する範囲だけ共通化する。TP/EP の rank binding、PP の既存制約、KV tier、DFlash2/MTP の特定経路は差分として明示する。全 topology に機能を強制的に有効化しない。`TpBatchHook` の API は変更せず、Single に不要な hook を追加しない。
+Batcher の config 生成、PrefixCache の base binding、基本的な request 設定は実際に一致する範囲だけ共通化する。TP の rank binding、PP の既存制約、KV tier、DFlash2/MTP の特定経路は差分として明示する。全 topology に機能を強制的に有効化しない。`TpBatchHook` の API は変更せず、Single に不要な hook を追加しない。
 
 ### 8.2 破棄順序を依存関係から確定する
 
@@ -292,7 +292,7 @@ ctest --test-dir build-gate4 -R '^test_architecture_boundaries$' --output-on-fai
 | 分類 | テスト |
 |---|---|
 | topology / state / memory | `test_parallel_topology`、`test_qwen35_pipeline_stage`、`test_qwen35_tp_context`、`test_arena_budget`、`test_gpu_memory_manager`、`test_gpu_arena_vmm`、`test_kv_pages`、`test_executor_state_reserve` |
-| TP/EP | `test_tp_barrier_group`、`test_tp_transport`、`test_tp_argmax`、`test_tp_reduction`、`test_qwen35_tp_execution`、`test_qwen35moe_tp_execution`、`test_qwen35_tp_e2e` |
+| TP | `test_tp_barrier_group`、`test_tp_transport`、`test_tp_argmax`、`test_tp_reduction`、`test_qwen35_tp_execution`、`test_qwen35moe_tp_execution`、`test_qwen35_tp_e2e` |
 | PP | `test_qwen35_pipeline_lowering`、現行の PP/PP 内 TP E2E/bench（登録名は現行 `ctest -N` で確認） |
 | session / executor / cache | `test_executor_move_assignment`、`test_prefix_cache`、`test_prefix_cache_batcher`、`test_serve_host_memory`、`test_kv_tier_adapter` |
 | spec / MoE / Qwen4 | `test_dflash2_tp_e2e`、`test_mtp_parity_tp2`、`test_qwen35moe_spec_verify_rollback`、`test_qwen4exp_load`、`test_qwen4moe_load`、`test_qwen4exp_ple_prefetch` |
@@ -309,7 +309,7 @@ ctest --test-dir build-gate4 -R '^test_architecture_boundaries$' --output-on-fai
 
 ### 10.4 性能・正しさ
 
-Gate 0/3 と同じ checkpoint・prompt・seed・rows・context・sampling・GPU/clock・CLI 設定を使う。現行サポートが確認できる範囲で Single、TP2/4、EP、PP、PP 内 TP を測る。未対応の構成は unsupported として記録する。
+Gate 0/3 と同じ checkpoint・prompt・seed・rows・context・sampling・GPU/clock・CLI 設定を使う。現行サポートが確認できる範囲で Single、TP2/4、PP、PP 内 TP を測る。未対応の構成は unsupported として記録する。
 
 比較対象: Token/Logits、必要なら層 trace、state 更新、KV/slot 使用、Prefill tok/s、Decode tok/s、Verify tok/s、TTFT、startup 時間、peak/resident VRAM、arena used/committed、host pinned bytes、launch/同期/コピー/通信量、worker 数。決定論的経路は既存の一致基準、非決定論的経路は既存許容誤差を使用する。
 
@@ -322,7 +322,7 @@ Gate 0/3 と同じ checkpoint・prompt・seed・rows・context・sampling・GPU/
 | G4-A | baseline、所有権台帳、経路・容量契約の記録 |
 | G4-B/C | 共通 local owner と prepare/finalize、最小 lifecycle test |
 | G4-D | Single 移行、旧 Single 生成削除 |
-| G4-E | TP/EP 移行、並列 prepare/確定、失敗 cleanup |
+| G4-E | TP 移行、並列 prepare/確定、失敗 cleanup |
 | G4-F | PP/PP 内 TP 移行、stage 容量整合 |
 | G4-G | Session/Batcher 接続と shutdown 順序の整理 |
 | G4-H/I | 旧実装・境界・文書、回帰/性能結果 |
@@ -334,7 +334,7 @@ Gate 0/3 と同じ checkpoint・prompt・seed・rows・context・sampling・GPU/
 - base commit / final commit:
 - Gate 1〜3 の正本と再利用範囲:
 - 共通 owner / prepare / finalize / shutdown の実装場所:
-- Single / TP / EP / PP / PP 内 TP の owner 構成:
+- Single / TP / PP / PP 内 TP の owner 構成:
 - 変更前後の Pool/Executor の生成箇所・実行回数:
 - topology ごとの容量、plan/actual、transport、startup、性能:
 - 部分失敗・shutdown・再作成のテスト結果:
@@ -347,12 +347,12 @@ Gate 0/3 と同じ checkpoint・prompt・seed・rows・context・sampling・GPU/
 ### 最終チェックリスト
 
 - [ ] 物理 GPU ごとの共通 target Executor / Pool owner が一つ。
-- [ ] Single/TP/EP/PP で共通 prepare/finalize/計画を使用し、重複実装がない。
+- [ ] Single/TP/PP で共通 prepare/finalize/計画を使用し、重複実装がない。
 - [ ] `GpuMemoryManager` と借用者の寿命、全 device の cleanup が明確。
 - [ ] 重み/Definition/Plan/hook/parallel context の参照が有効。
 - [ ] 分散容量が整合し、明示指定と auto の既存 policy が維持される。
 - [ ] PP 内 TP に追加の Executor/Pool がない。
-- [ ] TP/EP/PP の通信・同期・fallback・worker・mirror が従来通り。
+- [ ] TP/PP の通信・同期・fallback・worker・mirror が従来通り。
 - [ ] Single に worker/barrier/コピー/同期の増加がない。
 - [ ] 部分失敗、cancel、shutdown、再作成、spec/prefix の整合性を検証した。
 - [ ] family への逆依存や第二の Runtime がない。

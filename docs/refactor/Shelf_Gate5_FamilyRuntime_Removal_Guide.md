@@ -154,7 +154,7 @@ Definition の graph/weight binding はモデル owner を借用する。モデ�
 1. `qwen35moe/runtime/tp_rank_model.cpp` の `plan_executor_impl` / `plan_moe_model_executor` / `create_moe_model_executor` の残存部分を分類する。MoE graph、expert range、grouped rows の定義は family の producer。共通の plan/生成・budget は削除する。
 2. `MoeTpRankModel` / `Qwen35MoePipelineStageModel` は loader と分割済み owner の必要部分のみ残す。Dense と同じ意味の `lm_head`、`embed_tokens`、host memory、state、metadata accessor は既存共通契約へ接続する。
 3. `executor_footprint.cpp` の残存計算は Gate 3 の台帳で照合する。正確な必要量を共通 ExecutorPlan から取得できる consumer に重複概算を残さない。ロード前の必要な保守的 estimate が残る場合は、用途と caller を記録し、中立な演算 geometry を入力とする正本を使用する。
-4. grouped expert dispatch、Router/Top-K、shared experts、EXL3、FP8、expert partition / EP、CPU offload の既存挙動を維持する。MoE の数学的構造を Runtime 側に移さない。
+4. grouped expert dispatch、Router/Top-K、shared experts、EXL3、FP8、expert partition、CPU offload の既存挙動を維持する。MoE の数学的構造を Runtime 側に移さない。
 
 ### 4.3 検証
 
@@ -169,7 +169,7 @@ Dense/MoE の Model Definition parity、local geometry、各 rank/stage の weig
 ### 5.1 Qwen4Exp
 
 - `Qwen4ExpTpRankModel`、`Qwen4ExpPipelineStageModel`、`plan_qwen4exp_model_executor`、`create_qwen4exp_model_executor` の残存責務を分離する。
-- `Qwen4ExpStatePoolLayouts` 等のモデル固有 state 要求は Definition producer に残し、Pool の容量決定と生成は Gate 3/4 を利用する。QSA/PleConv/HyperConnection、pipeline_hidden_width、Looped による追加 state、EXL3 shape、EP local experts の情報を欠落させない。
+- `Qwen4ExpStatePoolLayouts` 等のモデル固有 state 要求は Definition producer に残し、Pool の容量決定と生成は Gate 3/4 を利用する。QSA/PleConv/HyperConnection、pipeline_hidden_width、Looped による追加 state、EXL3 shape の情報を欠落させない。
 - 元 ZIP の `Qwen4ExpTpRankModel` は `host_experts` がある場合に `ExpertCache::create` し、plan/create で hook を接続する。Gate 2 の hook 移送を調査し、cache owner、rank ごとの residency、step/after_batch の登録先、終了時の lifetime を維持する。
 - `LoadedModel` の Single Exp にある `moe_cache_` と rank の cache owner を二重に作らない。既存と同じ物理 cache 数を維持する。共通の cache 管理は既存共通 MoE 機構を使い、family は expert residency と必要な接続情報を定義する。
 - MTP block の Lowering / `MtpDrafterInput` は model-specific producer として保持する。MTP split、EXL3 staging、hidden width、draft input の既存契約を維持する。drafter の方式統合は行わない。
@@ -193,7 +193,7 @@ Dense/MoE の Model Definition parity、local geometry、各 rank/stage の weig
 
 ### 5.4 検証
 
-Exp/MoE の Single/TP/EP/既存 PP を区別し、EXL3/MXFP4/FP8 の実際の checkpoint 対応範囲、cache/offload、QSA/PLE、HyperConnection、prefix restore、loop/MTP の既存テストを維持する。
+Exp/MoE の Single/TP/既存 PP を区別し、EXL3/MXFP4/FP8 の実際の checkpoint 対応範囲、cache/offload、QSA/PLE、HyperConnection、prefix restore、loop/MTP の既存テストを維持する。
 
 **完了条件:** Qwen4Exp/MoE が共通 Runtime の plan/create を使い、family の残存コードはモデル定義・重み・入力補助に限定される。hook/cache/table の所有・数・呼出し順序が従来と一致する。
 
@@ -331,7 +331,7 @@ source 移動・target 削除後は clean build を実施し、旧 object や st
 
 ### 9.4 E2E / 性能
 
-Gate 0/4 と同条件で対象 checkpoint（既存の Dense、MoE、Qwen4Exp、Qwen4MoE、非 Qwen）、利用できる Single/TP/EP/PP/混合 topology、BF16/FP8/EXL3/MXFP4、既存 spec/loop/cache の組み合わせを比較する。実際に対応している組み合わせだけを受入対象とする。未対応と未検証は区別する。
+Gate 0/4 と同条件で対象 checkpoint（既存の Dense、MoE、Qwen4Exp、Qwen4MoE、非 Qwen）、利用できる Single/TP/PP/混合 topology、BF16/FP8/EXL3/MXFP4、既存 spec/loop/cache の組み合わせを比較する。実際に対応している組み合わせだけを受入対象とする。未対応と未検証は区別する。
 
 Token/Logits/層 trace、State Commit/Rollback、KV pages/slots、Prefill/Decode/Verify tok/s、TTFT、model load/compile/初期化時間、VRAM resident/peak、Arena used/committed、host pinned/PLE/expert bytes、kernel launch/同期/通信、hook 回数を記録する。CPU/GPU 両方の回帰を調べる。性能劣化ゼロを目標とし、Gate 4 と同じばらつき・要調査閾値を使用する。有意な劣化は原因解消まで完了としない。
 

@@ -23,7 +23,7 @@ OpenCode 向け実施手順書 | Runtime Architecture Refactoring | Gate 7 / 10
 - Qwen4 Dense の未公開仕様を想像して config/loader/演算を追加する。新しい identity を allowlist へ推測登録する。
 - FP8 / EXL3 / MXFP4 を family の区別として残す、または新設する。
 - Qwen4Exp から Qwen4MoE を呼ぶなど、片方の具体 checkpoint 実装を他方の基底とする。
-- 既存 unsupported 条件の緩和、量子化形式変換、TP/EP 通信順序・kernel・memory plan の変更。
+- 既存 unsupported 条件の緩和、量子化形式変換、TP 通信順序・kernel・memory plan の変更。
 - Runtime 内への family 判定の再導入、巨大な BaseModel/Config、毎トークンの仮想関数や `std::visit`。
 - Gate 8 の投機推論方式間の統合を先行して行う。
 
@@ -69,7 +69,7 @@ src/shelf/
 | FFN topology | Dense, Moe | `num_experts` と構造検証 / config load |
 | checkpoint 契約 | qwen4_exp, qwen4_moe 等 | identity allowlist と checkpoint adapter |
 | weight encoding | BF16, FP8, EXL3, MXFP4 | reader metadata / MatrixWeight / load planning |
-| 分散実行 | Single, TP, EP, PP | 既存 topology / local definition / runtime |
+| 分散実行 | Single, TP, PP | 既存 topology / local definition / runtime |
 | 機能・制約 | MTP, Looped, PLE, Offload 等 | 意味的な実行要件、既存対応条件 |
 
 実装例（名前は候補であり、新型の追加を強制しない）:
@@ -98,7 +98,7 @@ flowchart TD
     M4 --> G
 ```
 
-family 内の MoE module は家族内の基礎型・backbone を利用してよい。ただし family の全 loader/Factory を逆に参照して循環させない。CMake で分割する場合は `base/component -> ...` の低層契約と上位の構築 orchestration を区別する。qwen35 と qwen4 の直接 include/link は禁止。MoE の汎用 Expert Cache / EP 通信 / Grouped GEMM / codec は共通層。
+family 内の MoE module は家族内の基礎型・backbone を利用してよい。ただし family の全 loader/Factory を逆に参照して循環させない。CMake で分割する場合は `base/component -> ...` の低層契約と上位の構築 orchestration を区別する。qwen35 と qwen4 の直接 include/link は禁止。MoE の汎用 Expert Cache / Grouped GEMM / codec は共通層。
 
 ## 2. G7-A — 棚卸しと互換性基準の固定
 
@@ -132,7 +132,7 @@ Gate 6 後に残る実ファイル・型へ読み替えて台帳にする。フ�
 各 checkpoint について以下を記録する。Gate 0〜6 の結果を再利用する。
 
 - root/text `model_type`、`architectures`、config topology、`num_experts`、各種 tensor 名、shape、encoding metadata、source の形式。
-- Single / TP / EP / PP / PP×TP の実対応と拒否条件（実行経路・loader・capability ごと）。MTP split/only、private weights、Looped、QSA、PLE、CPU MoE、host expert offload、lm_head sharding/int8、CRC、tied embedding。
+- Single / TP / PP / PP×TP の実対応と拒否条件（実行経路・loader・capability ごと）。MTP split/only、private weights、Looped、QSA、PLE、CPU MoE、host expert offload、lm_head sharding/int8、CRC、tied embedding。
 - 論理 tensor 名リスト（順序も保存）、partition range/stride/replication、expert global/local ID、重みの layout、pinned host bytes、reader の ownership、error status。
 - Graph/WeightSlot/State/Program、Token/Logits/Layer trace、性能、KV 容量、VRAM、host allocation、startup の baseline。
 
@@ -208,9 +208,9 @@ Qwen4 の既存 `model_type == "qwen4_moe"` 分岐（元 `probe_model_dir()`）�
 
 - 共通の input norm / attention / residual / head を Gate 6 の部品から組み立てる。slot/parameter binding、tap、trace、state index が一致する処理のみ共有する。
 - FFN emit を load/lower 時に typed な関数または局所的な dispatch で選択する。必要なら共通 layer orchestration に FFN emit 関数を渡すが、汎用 `Transformer` / 巨大 callback framework は作らない。
-- Dense gate/up/down と MoE router/top-k/shared expert/routed expert/combine の各演算を変更しない。MoE fusion、route freq、grouped layout、CPU/GPU への重み配置、TP/EP 通信の契約を維持する。
+- Dense gate/up/down と MoE router/top-k/shared expert/routed expert/combine の各演算を変更しない。MoE fusion、route freq、grouped layout、CPU/GPU への重み配置、TP 通信の契約を維持する。
 - MTP target/draft の各 Lowering と rank/shard、private weights、Looped の existing capability を維持。方式固有 lifecycle は Gate 8 へ。
-- 既存の dense/moe TP plan の共有 body は統一し、expert axis の規則は MoE に残す。対応していない PP/TP/EP 組合せを受理しない。
+- 既存の dense/moe TP plan の共有 body は統一し、expert axis の規則は MoE に残す。対応していない PP/TP 組合せを受理しない。
 
 **完了条件 G7-C:** Qwen35 の family が一つになり、MoE は配下の構造差分となる。旧 `qwen35moe` 独立実装/target は削除または必要な内部 target に再編済み。既存 Dense/MoE の Loader/Graph/Program/実行結果が一致する。
 
@@ -261,7 +261,7 @@ lower_qwen4_to_primitives() / lower_qwen4_mtp_to_primitives()
 
 ### 6.1 現状と抽出順序
 
-元 ZIP の `qwen4exp/weights/qwen4exp_load.cpp` は約 2,158 行、`qwen4moe/weights/qwen4moe_load.cpp` は約 1,077 行。両者は同じ `QuantizedModelReader`、`MatrixWeight`、共通 rank weights を利用し、多数の tensor 名・load/validate helper を重複している。一方で routed expert の物理 encoding、host/CPU 処理、lm_head shard、TP/EP/PP の対応範囲に実際の差がある。全体を単純に片方へ吸収してはいけない。
+元 ZIP の `qwen4exp/weights/qwen4exp_load.cpp` は約 2,158 行、`qwen4moe/weights/qwen4moe_load.cpp` は約 1,077 行。両者は同じ `QuantizedModelReader`、`MatrixWeight`、共通 rank weights を利用し、多数の tensor 名・load/validate helper を重複している。一方で routed expert の物理 encoding、host/CPU 処理、lm_head shard、TP/PP の対応範囲に実際の差がある。全体を単純に片方へ吸収してはいけない。
 
 以下の順に、共通処理を一つずつ抽出し、両方の呼び出し元を差し替えてから重複を削除する。旧 loader をコピーした第三の loader を作らない。
 
@@ -269,7 +269,7 @@ lower_qwen4_to_primitives() / lower_qwen4_mtp_to_primitives()
 |---|---|---|
 | 1 | `layer_prefix`, `hyper_names`, `attention_names`, `moe_names`, `ple_names`, `mtp_names` | 名称・順序・expert範囲・MTP名 |
 | 2 | `load_matrix`, `load_small`, `load_hyper`, `load_mixer`, `load_attention`, `load_ple`, `load_shared_moe` | dtype、partition options、slot、stream、エラー |
-| 3 | `build_tp_plan`, `rank_logical_names` / `qwen4exp_rank_logical_names` | TP/EP/PP、lm_head、MTPの差分 |
+| 3 | `build_tp_plan`, `rank_logical_names` / `qwen4exp_rank_logical_names` | TP/PP、lm_head、MTPの差分 |
 | 4 | `expect_matrix`, `expect_tensor_1d`, `expect_conv`, `expect_hyper`, `expect_experts` | 物理encoding検査とshape検査の分離 |
 | 5 | `load_rank` / `load_qwen4exp_rank`, `load_mtp`, `load_moe` | 1つの共通 orchestration、方式固有hook |
 | 6 | resident bytes / EXL3 shape / residency descriptor の重複 | Gate 3 の計画と実割当の一致 |
@@ -323,8 +323,6 @@ flowchart TD
 
 | 項目 | Exp 側の元実装 | MoE 側の元実装 / 注意 |
 |---|---|---|
-| EP size | default 0 を 1 に正規化 | default 1（0 も 1 に正規化）。ep_enabled の意味も確認 |
-| Routed expert TP / backbone TP | 別の size/rank を持つ | 同様。EP が backbone TP を担う構成の意味を保つ |
 | LM head | quantized metadata で shard 可否を調査 | 元 load path は replicated head を指定。統合で勝手に shard しない |
 | Host experts | `moe_host_experts` と pinned host 支援 | 元 FP8 options に同じ機能なし。設定された場合の既存拒否・対応を維持 |
 | CPU MoE | `SHELF_MOE_CPU` と CPU/encoding 制限 | 元接続層の対応範囲を拡大しない |
@@ -332,7 +330,7 @@ flowchart TD
 | Vision | Exp options に `load_vision` が存在 | 未実装 vision を受理しない。現行動作を確認 |
 | Validation | `validate_qwen4exp_rank` / `validate_qwen4exp_stage` | `validate_rank`。stage の欠けた重みを full rank として検査しない |
 
-`build_tp_plan()` の共通 body projection と local expert partition は、差分パラメータを現行 topology から明示的に解決して抽出する。`num_experts % ep_size`、TP サイズ 1/2/4、rank range、divisibility、alignment、QSA indexer replication、shared expert、backbone TP、MTP split の検査を残す。Encoding 固有の align を architecture 規則として共通化しない。
+`build_tp_plan()` の共通 body projection は、差分パラメータを現行 topology から明示的に解決して抽出する。TP サイズ 1/2/4、rank range、divisibility、alignment、QSA indexer replication、shared expert、MTP split の検査を残す。Encoding 固有の align を architecture 規則として共通化しない。
 
 Validation は共通の logical shape/semantic checks と encoding-specific physical checks に分離する。`experts` の合計、global/local range、host planes、row/batch stride、scale/marker/row_ref、resident bytes、embedding/final/mtp/stage presence を全て検証。既存 validation の片方を削除する前に、両方の成功・失敗ケースを fixture で比較する。
 
@@ -402,8 +400,8 @@ clean build で旧 object/header がなくても成功することを確認。GP
 | Identity | root allowlist、未知 wrapper、内側のみ既知、MoE identity で experts 欠落を拒否。tensor open 前に判定 |
 | 分類 | Qwen35 Dense/MoE は同 family/別 FFN、Qwen4Exp/MoE は同 family/別 checkpoint 契約。encoding は別軸 |
 | 未公開 Dense | 未知 Qwen4 Dense を受理・広告しない。共通 HC/GDN/QSA/PLE 部品は MoE config なしで構築可能 |
-| Logical names | 変更前後で rank/stage/MTP/EP ごとの name list が一致。expert begin/end と順序を保持 |
-| Partition | tensor range/offset/local shape、replication、LM head、shared expert、MTP split と invalid TP/EP を保持 |
+| Logical names | 変更前後で rank/stage/MTP ごとの name list が一致。expert begin/end と順序を保持 |
+| Partition | tensor range/offset/local shape、replication、LM head、shared expert、MTP split と invalid TP を保持 |
 | Encoding | EXL3/MXFP4/FP8 の codes/scale/marker/row_ref/stride/packing、alignment と invalid metadata の拒否を保持 |
 | Weight owner | pinned host、cold/hot experts、PLE table、tied embedding、rank/stage lifetime、partial failure 時解放を維持 |
 | Lowering | Graph/Program/State/Weight slot/trace/tap、Qwen4 MTP dense attention、MoE fusion、Looped parity |
@@ -458,7 +456,7 @@ Gate 0/6 と同一 checkpoint/encoding/topology/clock/seed/入力/context/batch/
 - [ ] checkpoint identity と FFN topology、encoding、parallel の分類が独立し、既存の拒否条件を維持。
 - [ ] Qwen4 Config/Lowering/body mapping/Loader の正本が一つ。Exp/MoE の実際の物理・schema 差分だけが残る。
 - [ ] Qwen4 の MoE 固有情報は MoE module に隔離され、将来 Dense FFN の追加を阻害しない。未公開 Dense の実装/受理なし。
-- [ ] 既存の TP/EP/PP、MTP、QSA、PLE、HC、Looped、offload、prefix/cache、private weights の動作・capability を維持。
+- [ ] 既存の TP/PP、MTP、QSA、PLE、HC、Looped、offload、prefix/cache、private weights の動作・capability を維持。
 - [ ] Runtime/MemoryPlan/LocalRuntime の正本を再実装していない。新規ホットパス family 分岐なし。
 - [ ] 重複する名前表、load/validate/plan の実装を実際に削除した。未使用 alias/forwarding を増やしていない。
 - [ ] clean build、依存テスト、既存 correctness、性能・メモリ検証が完了。skip/未検証を PASS にしていない。

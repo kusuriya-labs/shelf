@@ -79,7 +79,7 @@ src/shelf/
 │   ├── program/                   # Program生成、最適化、実行計画への変換
 │   ├── planning/                  # 状態、メモリ、実行計画
 │   ├── executor/                  # ローカル実行単位、リソース所有、HIP Graph
-│   ├── parallel/                  # TP、EP、PP、Topology、通信
+│   ├── parallel/                  # TP、PP、Topology、通信
 │   └── speculation/               # 投機推論の共通実行管理・方式別戦略
 ├── inference/
 │   ├── execution/                 # Kernel選択、Dispatch、演算実行
@@ -132,7 +132,7 @@ Family はアーキテクチャの分類とし、Dense / MoE はその内部の 
 | Checkpoint 契約 | Qwen4Exp、Qwen4MoE 等 | family の weights / checkpoint adapter |
 | Weight Encoding | BF16、FP8、EXL3、MXFP4 | MatrixWeight、weights、quantization |
 | Execution Strategy | Prefill、Decode、Verify | Runtime Compiler / Executor |
-| Parallel Strategy | Single GPU、TP、EP、PP | Runtime の Topology / Planning |
+| Parallel Strategy | Single GPU、TP、PP | Runtime の Topology / Planning |
 
 既存の `num_experts` による Dense / MoE 判定を維持する。将来 Dense と MoE がレイヤー単位で混在する場合も、レイヤー構造として表現できる設計とするが、未公開仕様を推測した先行実装は行わない。
 
@@ -194,7 +194,7 @@ Prefill、Decode、Verify は可能な限り同じ実行基盤を利用する。
 
 既存の `inference` は Program 実行や Kernel Dispatch、状態・スケジューリング等の低位機構を提供する。`runtime` はこれらを組み立てて実行計画とリソースのライフサイクルを管理する。同じ機能を両方のディレクトリに実装しない。
 
-## 7. Single GPU / TP / EP / PP のローカル実行単位を共通化する
+## 7. Single GPU / TP / PP のローカル実行単位を共通化する
 
 既存の `ParallelTopology` / `ParallelShape` を活用し、Single GPU を特別な別 Runtime として扱わない。
 
@@ -214,7 +214,6 @@ Runtime Coordinator
 |---|---|
 | Single GPU | 1 rank / 1 stage。通信不要 |
 | TP | Tensor の分割、Collective、rank 間同期 |
-| EP | Expert の配置、Routing に伴う通信、必要な residency 管理 |
 | PP | Stage 範囲、Stage 間の activation 転送、実行順序 |
 | 混合構成 | 既存の対応範囲内で上記を組み合わせる |
 
@@ -224,7 +223,7 @@ Single GPU、TP、PP の初期化で重複する、ExecutorPlan、メモリ予�
 
 Single GPU では不要な Coordinator の通信経路、ワーカースレッド、バリア、GPU 同期を追加しない。全 Topology で完全に同じ実行経路を使うことよりも、共通の構築機構と契約を使うことを優先する。
 
-新たな TP / EP / PP 組み合わせのサポートを本リファクタリングの必須要件としない。
+新たな TP / PP 組み合わせのサポートを本リファクタリングの必須要件としない。
 
 ## 8. メモリ計画と所有権の正本
 
@@ -263,7 +262,6 @@ Topology全体の整合性を確認
 | Expert のロード、量子化された重みの表現、分割 | Weights / Quantization |
 | Grouped GEMM、Routing / Combine 等の GPU 演算 | Kernels |
 | Expert Cache、Residency、CPU Offload の実行管理 | Runtime / Inference |
-| Expert Parallel の通信・配置計画 | Runtime / Parallel |
 
 モデルごとの MoE Executor を作らず、モデル固有の演算グラフと汎用実行機構を分離する。必要な MoE 専用 Kernel や最適化された実行経路は維持する。
 
@@ -329,7 +327,7 @@ engine / model factory（具体familyとRuntimeを接続）
 | 1 | Runtime のモデル固有型への依存除去 | QwenHybridConfig 等を Runtime の契約から排除 |
 | 2 | Model Definition / Lowering 契約の統一 | 既存の共通 Executor 対応モデルが同じ契約を利用 |
 | 3 | ExecutorPlan / MemoryPlan の正本化 | 重複する容量計算・リソース計画を整理 |
-| 4 | ローカル実行単位の共通化 | Single GPU、TP、PP の重複する初期化処理を共通化。既存 EP も整合させる |
+| 4 | ローカル実行単位の共通化 | Single GPU、TP、PP の重複する初期化処理を共通化する。 |
 | 5 | Family 別 Runtime の整理 | 共通化対象の family 別 Executor 生成・管理を廃止 |
 | 6 | 共通 Qwen Backbone の確立 | 部品が具体 family に依存しない |
 | 7 | Qwen35 / Qwen4 / MoE / Loader の整理 | 兄弟 family の直接依存をなくし、checkpoint 差分を限定 |

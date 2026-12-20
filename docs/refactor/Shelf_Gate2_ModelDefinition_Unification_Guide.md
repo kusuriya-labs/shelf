@@ -79,7 +79,7 @@ if (!plan.ok()) return plan.status();
 | layer output / trace / override mapping | family Lowering と共通 resolver | plan_executor | trace 名や ID 解決順序を維持 |
 | global/local geometry、GDN/KV/QSA/PLE layout | family | runtime / pool planner | 同じ定義から取得。コピーされた Config を解釈しない |
 | RoPE profile、stage、pipeline/external/draft hidden 幅 | family が確定 | compiler | global hidden と wide residual 等を混同しない |
-| partition / Collective の要件 | family の分割規則と runtime の topology | compiler | TP/EP rank、stage 範囲の意味を維持 |
+| partition / Collective の要件 | family の分割規則と runtime の topology | compiler | TP rank、stage 範囲の意味を維持 |
 | max rows / max outputs / max sequences、backend | runtime options | compiler | CLI・環境変数と既存優先順位を維持 |
 | 特殊化条件、Looped 実行条件 | family が解決した中立契約 | compiler / executor | モデル名の判定を復活させない |
 | 初期化 hook と外部入力契約 | family または model adapter | create_executor_from_plan | 安定した owner を保持し、一度だけ登録 |
@@ -182,7 +182,7 @@ ZIP では Qwen4Exp/4MoE が plan 作成後に `ExecutorPlan::post_create` を�
 
 旧 `qwen35moe/runtime/tp_rank_model.cpp::plan_executor_impl` を定義生成の正本にする。`Qwen35MoeLowerOptions` と `lower_qwen35_moe_to_primitives` を維持する。
 
-- TP size/rank、EP size/rank/enabled、stage、RoPE attention factor、hidden tap、override layers を欠落させない。
+- TP size/rank、stage、RoPE attention factor、hidden tap、override layers を欠落させない。
 - grouped expert の `global_num_experts` / expert range 契約、MTP と TP の既存非対応条件を維持する。
 - shared expert、routed expert、vocab の replicated/sharded 契約を変更しない。
 - `LoadedModel` と MoE rank/stage が同じ producer を使用する。Dense 用 Lowering へ無理に統合しない。
@@ -191,7 +191,7 @@ ZIP では Qwen4Exp/4MoE が plan 作成後に `ExecutorPlan::post_create` を�
 
 ### 4.3 検証
 
-旧 producer と新 producer で Graph/Program、workspace、weight binding、GDN/KV layout、loop、TP/EP communication、trace、external I/O を比較する。テスト用の旧関数は差分検証後に消し、二重実装を残さない。
+旧 producer と新 producer で Graph/Program、workspace、weight binding、GDN/KV layout、loop、TP communication、trace、external I/O を比較する。テスト用の旧関数は差分検証後に消し、二重実装を残さない。
 
 **完了条件:** 各 Dense/MoE の定義生成が一箇所。Single/rank/stage は定義を生成して共通 compile に渡す。従来の対応範囲と性能が維持される。
 
@@ -203,7 +203,7 @@ Gate 2 では family ディレクトリの統合を行わない。既存 `common
 
 旧 `plan_qwen4exp_model_executor`（`qwen4exp/runtime/tp_rank_model.cpp`）から次の処理を定義生成へ切り出す。
 
-- `Qwen4LowerOptions` の組立て（context、TP/EP、stage、hidden tap、normed hidden、loop など現行全項目）。
+- `Qwen4LowerOptions` の組立て（context、TP、stage、hidden tap、normed hidden、loop など現行全項目）。
 - `qwen4exp_state_pool_layouts` の解決済み QSA/PLE layout（attention layer 数、loop による追加 state、compress ratio、max blocks、PLE channel）。
 - `Qwen4TextConfig` の内容を中立型へ解決する Gate 1 のコード。
 - `validate_geometry` の loop 有効時の挙動。
@@ -217,7 +217,7 @@ Gate 2 では family ディレクトリの統合を行わない。既存 `common
 旧 `qwen4moe/runtime/executor.cpp::plan_model_executor` について同様に分離する。
 
 - `state_pool_layouts` の stage 範囲、attention/PLE layer 数と `max_context_tokens` の fallback（ZIP では 512）を維持する。
-- QSA の block 算出、PLE `hc_count * hidden_size` の幅、PLE hooks、FP8 weight binding と EP 条件を維持する。
+- QSA の block 算出、PLE `hc_count * hidden_size` の幅、PLE hooks、FP8 weight binding を維持する。
 - Exp にのみある loop/cache 等を MoE 側へ無断で移植しない。
 
 ### 5.3 実際に同じコードだけ共通化する
@@ -322,12 +322,12 @@ ctest --test-dir build-gate2 -L '^cpu$' --output-on-failure
 | D5 | hook のエラー | 元の Status を伝播し、後続 hook 未実行、既存 shutdown を維持 |
 | D6 | move/lifetime | input/plan move 後に weight/context/table が有効。GPU 同期やコピーを増やさない |
 | D7 | unsupported | 未対応 identity/TP/PP/Looped/hidden mode が以前と同様に拒否される |
-| D8 | Looped/QSA/PLE/TP/EP | layer/state slot 数、境界 hidden 幅、MTP tap 数を baseline と比較 |
+| D8 | Looped/QSA/PLE/TP | layer/state slot 数、境界 hidden 幅、MTP tap 数を baseline と比較 |
 | D9 | Graph/Program 構築回数 | 同一 executor の通常構築で余分な Lowering/compile が発生しない |
 
 ### 8.4 E2E / 性能
 
-Gate 0/1 と同じ代表チェックポイント、token 列、並列構成、量子化方式で Prefill/Decode/Verify を測定。Qwen35 Dense/BF16/FP8/EXL3、Qwen35 MoE、Qwen4Exp EXL3/MXFP4、Qwen4MoE FP8、PLaMo3/Hunyuan、既存対応の TP/EP/PP、Looped、MTP/DFlash2、prefix cache を対象にする。モデル×形式×構成の未対応直積はテスト対象にしない。
+Gate 0/1 と同じ代表チェックポイント、token 列、並列構成、量子化方式で Prefill/Decode/Verify を測定。Qwen35 Dense/BF16/FP8/EXL3、Qwen35 MoE、Qwen4Exp EXL3/MXFP4、Qwen4MoE FP8、PLaMo3/Hunyuan、既存対応の TP/PP、Looped、MTP/DFlash2、prefix cache を対象にする。モデル×形式×構成の未対応直積はテスト対象にしない。
 
 決定論的条件では token、logits、state 更新を比較する。ビット一致できない既存演算は既存基準と差分を記録する。TTFT、Prefill t/s、Decode t/s、Verify、launch 数、GPU allocation/peak、Graph capture、初期化時間、通信を比較する。旧 Gate の 2% は調査開始の暫定閾値であり許容劣化ではない。測定ばらつき以上の劣化は原因を解消するまで未完了。
 

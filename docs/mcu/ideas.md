@@ -25,7 +25,7 @@
 | **D. 生成品質・推論精度・探索アルゴリズム** | 確率サンプリング解放・Thinking 制御・ハルシネーション抑止・高精度ルーティング・自律巻き戻し | 0 件 | 8 件 | P1: 2 |
 | **E. 構造化出力・Tool Calling・制約生成** | JSON Schema / Regex 一般化・強制注入・ノー・ドラフト多択投機 | 0 件 | 3 件 | — |
 | **F. サービング・マルチリクエスト・バッチ制御** | `shelf-server` の SSE 低遅延・無停止バッチ・KV オンデマンド確保・小バッチ投機・MLFQ 優先制御 | 2 件 | 7 件 | P1: 2 |
-| **G. マルチ GPU・大容量モデルオフロード** | TP / EP の通信完全隠蔽・32 GB 超モデルの PCIe ゼロコピー先読み | 0 件 | 2 件 | — |
+| **G. マルチ GPU・大容量モデルオフロード** | TP の通信完全隠蔽・32 GB 超モデルの PCIe ゼロコピー先読み | 0 件 | 2 件 | — |
 
 ### 優先度クイックガイド（残 P0 / P1 着手候補）
 
@@ -543,22 +543,20 @@
 
 ---
 
-## G. マルチ GPU・大容量モデルオフロード（TP / EP / PCIe）
+## G. マルチ GPU・大容量モデルオフロード（TP / PCIe）
 
 | ID | Priority | 状態 | テーマ | 対象構成 / 主な対象ファイル | 難易度 | 期待インパクト・効果 |
 | :--- | :---: | :--- | :--- | :--- | :---: | :--- |
-| **G-1** | **P2** | 一部実装（TP=2 P2P AllReduce 済） | 0-Host P2P Tensor / Expert Parallel の高度化 | マルチ GPU / `p2p_allreduce_mcu.hip`, `mcu_tp_p2p.hip` | 高 | 独立ブランチ裏での通信隠蔽・動的 EP 展開（マルチ GPU で特大） |
+| **G-1** | **P2** | 一部実装（TP=2 P2P AllReduce 済） | 0-Host P2P Tensor Parallel の高度化 | マルチ GPU / `p2p_allreduce_mcu.hip`, `mcu_tp_p2p.hip` | 高 | 独立ブランチ裏での通信隠蔽（マルチ GPU で特大） |
 | **G-2** | **P3** | 未着手 | PLE / Cold Expert の PCIe ゼロコピー先読み | 1 GPU〜 / Pinned Host 連携経路 | 高 | 32 GB 超モデルのオフロード遅延隠蔽（特定用途で大） |
 
-### G-1. `[P2]` 0-Host P2P Tensor / Expert Parallel の高度化
+### G-1. `[P2]` 0-Host P2P Tensor Parallel の高度化
 
 - **課題**: 通常のマルチ GPU Tensor Parallel（TP）は、40 層 × 2 回 = 80 回/step の RCCL 起動・ストリーム同期が発生し、小バッチ推論ではホスト起動ジッタと同期レイテンシが支配的になる。
 - [x] **0-Host P2P AllReduce（実装済み）**
   - `M=3..4, H=2048` の FP16 ペイロード（**12〜16 KB**）を、各 GPU の MCU WGP が相手 GPU の P2P マップ領域（BAR1 直接書込 / fine-grained P2P）経由でスピン待ち → In-WGP SIMD で Reduce → 次層 AQL 即起動する経路を実装済み（TP=2 選択式融合経路 `SHELF_MCU_TP_P2P=1`、`p2p_allreduce_mcu.hip` / `mcu_tp_p2p.hip`）。
 - [ ] **独立ブランチ裏での通信完全隠蔽**
   - `Qwen4-35B-A3B` は各層に Routed MoE と独立した `Shared Expert` や `hc` 経路を持つ。Worker がローカル完結ブランチを計算している裏で MCU WGP だけが相手 GPU の部分和を回収・加算し、TP の通信レイテンシを見かけ上ほぼ消滅させる。
-- [ ] **動的 Expert Parallel（EP）への展開**
-  - ルーター結果が確定した瞬間に MCU がリモート GPU 向けトークンだけを P2P プッシュし、Worker 側の計算 occupancy を一切削らずに EP 通信を捌く。
 
 ### G-2. `[P3]` PLE / Cold Expert の PCIe ゼロコピー先読み
 

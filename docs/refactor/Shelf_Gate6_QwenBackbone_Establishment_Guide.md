@@ -322,7 +322,7 @@ source move 後は clean build を行う。GPU test はリポジトリの GPU fi
 
 ### 9.4 実モデルの比較
 
-Gate 0/5 と同一 checkpoint、量子化、GPU、clock、batch、prompt、context、topology、spec 条件で比較する。Qwen35 Dense（既存 QSA 含む）、Qwen35 MoE、Qwen4Exp、Qwen4MoE の利用可能な BF16/FP8/EXL3/MXFP4、Single/TP/EP/PP、PLE/MTP/Looped の既存対応組合せを確認。未対応の組合せを無理に増やさない。
+Gate 0/5 と同一 checkpoint、量子化、GPU、clock、batch、prompt、context、topology、spec 条件で比較する。Qwen35 Dense（既存 QSA 含む）、Qwen35 MoE、Qwen4Exp、Qwen4MoE の利用可能な BF16/FP8/EXL3/MXFP4、Single/TP/PP、PLE/MTP/Looped の既存対応組合せを確認。未対応の組合せを無理に増やさない。
 
 正しさ（Token、Logits、Layer trace、状態）、VRAM/host memory、KV capacity、startup/compile、Prefill/Decode/Verify、TTFT、Kernel launch、HIP Graph、通信、copy、PLE table 共有を比較。性能劣化ゼロを目標とし、Gate 5 の要調査閾値・測定手順を引き継ぐ。測定誤差を理由に有意な劣化を無視しない。
 
@@ -371,6 +371,6 @@ Gate 0/5 と同一 checkpoint、量子化、GPU、clock、batch、prompt、conte
 
 ## 11. Gate 7 への引継ぎ
 
-Qwen35 Dense/MoE の Config・FFN・weight owner・layer 配線と、Qwen4Exp/MoE の Config・rank weights・tensor names・load/validate/partition・MTP/Looped・PLE table loader の残存重複を列挙する。特に Qwen4 Loader の EXL3/MXFP4/FP8、TP/EP/PP、CPU/host offload の実際の対応範囲と制約を保存する。
+Qwen35 Dense/MoE の Config・FFN・weight owner・layer 配線と、Qwen4Exp/MoE の Config・rank weights・tensor names・load/validate/partition・MTP/Looped・PLE table loader の残存重複を列挙する。特に Qwen4 Loader の EXL3/MXFP4/FP8、TP/PP、CPU/host offload の実際の対応範囲と制約を保存する。
 
 Gate 6 の成功条件は全体モデルが一つの superclass になったことではない。**部品の共有と family の組み合わせ責務が分離できたこと**である。Gate 7 の family 統合には、本 Gate の完了確認後に着手する。

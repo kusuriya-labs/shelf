@@ -27,7 +27,7 @@
 | MTP / DFlash2 の入力と予算計算の型の中立化 | 投機推論アルゴリズムと Commit/Rollback の共通化（Gate 8） |
 | 依存解消に必要な既存型の移動、alias の削除、境界テスト | 全 repository の不要 alias やディレクトリの一括整理（Gate 9） |
 
-Qwen4 Dense の新規実装、未知の checkpoint の受入条件の緩和、対応していない TP/EP/PP 構成の新規対応、Kernel や量子化アルゴリズムの改変は行わない。Inkling2 の独自 Executor を強制統合しない。
+Qwen4 Dense の新規実装、未知の checkpoint の受入条件の緩和、対応していない TP/PP 構成の新規対応、Kernel や量子化アルゴリズムの改変は行わない。Inkling2 の独自 Executor を強制統合しない。
 
 ### 0.2 到達状態
 
@@ -112,7 +112,7 @@ rg -n 'target_link_libraries|add_library|SHELF_QWEN.*SOURCES' cmake/targets.cmak
 | G1-C | Executor 契約・全 producer の移行 | `RuntimeModelView` 等に Qwen Config が存在しない |
 | G1-D | モデル名による実行ポリシーの除去 | Graph・融合・N-gram の判定が構造・能力・実行条件のみ |
 | G1-E | MTP/DFlash2・reserve の中立化 | 投機推論側が Qwen Config を所有しない |
-| G1-F | TP/EP/PP 接続の中立化 | rank/stage の runtime 契約から具体モデル型が消える |
+| G1-F | TP/PP 接続の中立化 | rank/stage の runtime 契約から具体モデル型が消える |
 | G1-G | CMake・include 境界の強制 | Runtime の直接・推移的な family 依存がない |
 | G1-H | 回帰・性能・所有権確認 | Gate 1 の受入表を埋め、未検証を明示する |
 
@@ -141,7 +141,7 @@ G1-B〜C、G1-E〜F は同じ API に触れる。G1-B で中立な値型・変�
 2. 正本を移動し、include と namespace を変更する。既存 `runtime::TensorParallelContext` alias 等は正本そのものに置き換える。
 3. 旧 namespace に同じ構造体をコピーしない。新旧間の値コピー adapter を恒久化しない。
 4. `StopTokens` は複数 EOS、負の token ID、先頭 EOS の意味を保持する。Qwen 固有の説明ではなく一般の生成停止契約として扱う。
-5. `TensorParallelContext` の TP/EP/overlap、expert TP、local/global 幅、vocab 分割、expert 範囲を変更しない。Qwen の分割ルールを Runtime に移動しない。
+5. `TensorParallelContext` の TP/overlap、local/global 幅、vocab 分割、expert 範囲を変更しない。Qwen の分割ルールを Runtime に移動しない。
 6. 共有 Linear の移動はカーネル起動・引数・workspace・stream を変更しない。既存 DFlash2/MTP のリンク先から両方使えるようにし、同一 `.hip` を二重コンパイルしない。
 7. 旧ヘッダ・不要 alias の削除は参照が無くなったことを確認して行う。独立した Qwen API として意味のある関数は残す。
 
@@ -427,7 +427,7 @@ hidden tap の個数・順序、embedding shards の vocab 全域、target head 
 - 旧 reserve 値を同じ入力で再現する。draft/target の形状、EOS、greedy token、Verify の受理長、Commit/Rollback の状態が既存契約に一致する。
 - `shelf_mtp` が `shelf_qwen_hybrid` に依存しなくてもビルド・リンクできる（G1-G で確認）。
 
-## 8. G1-F：TP / EP / PP のモデル接続を切り離す
+## 8. G1-F：TP / PP のモデル接続を切り離す
 
 ### 8.1 原則
 
@@ -478,7 +478,7 @@ Runtime の public header に具体モデルの forward declaration を残して
 
 DFlash2 head の例は注意が必要。現行コードは Qwen4Exp の場合に `weights().lm_head` を、それ以外では `private_lm_head()` を用いて `k_padded` と EXL3 format を判定する。これを無条件に `lm_head()` へ置き換えると、rank-private/replicated/vocab-shard の選択が変わり得る。既存の head 選択をモデル側の意味的な契約に変換してから中立化する。reserve に使う head と実行に使う head の整合をテストする。
 
-TP/EP については `tp_size`、`ep_size`、`axes_overlap`、expert TP、collective、barrier、vocab shard、rank-local vs global の扱いを維持する。メモリ見積りの統合や EP の新規構成は対象外である。
+TP については `tp_size`、`axes_overlap`、collective、barrier、vocab shard、rank-local vs global の扱いを維持する。メモリ見積りの統合は対象外である。
 
 ### 8.4 PP の実コードに対する変更
 
@@ -633,9 +633,9 @@ ctest --test-dir build-gate1 -L '^cpu$' --output-on-failure
 | モデル群 | 実行条件の観点 |
 |---|---|
 | Qwen3.5 / Qwen3.8 系 Dense | BF16/FP8/EXL3 の既存対応、Single/TP/PP、QSA、loop、DFlash2、MTP、N-gram |
-| Qwen3.5 MoE | 既存 TP/EP/PP、expert 分割、grouped FFN、対応する投機方式 |
-| Qwen4Exp | 既存 EXL3/MXFP4 等、QSA/PLE/HyperConnection、wide hidden、EP/TP、loop、expert residency、既存投機方式 |
-| Qwen4MoE | FP8、既存 TP/EP/CPU offload/residency、QSA/PLE 等、対応する投機方式 |
+| Qwen3.5 MoE | 既存 TP/PP、expert 分割、grouped FFN、対応する投機方式 |
+| Qwen4Exp | 既存 EXL3/MXFP4 等、QSA/PLE/HyperConnection、wide hidden、TP、loop、expert residency、既存投機方式 |
+| Qwen4MoE | FP8、既存 TP/CPU offload/residency、QSA/PLE 等、対応する投機方式 |
 | PLaMo3 | 既存 megakernel、HIP graph ON/OFF、空 GDN layout |
 | Hunyuan | 既存 decode fusion、空 GDN layout |
 | その他 | Gate 1 の変更が及ぶ既存共通 Executor 対応モデル。Inkling2 は独自経路の退行がないこと |
@@ -724,7 +724,7 @@ PASS / FAIL / BLOCKED とその根拠。
 - [ ] GDN/KV/RoPE/loop layout の既存値と既存エラー条件を保持した。
 - [ ] Hunyuan/PLaMo の融合、DFlash2 Verify graph、N-gram tree の既存適用条件と性能を保持した。
 - [ ] MTP/DFlash2 の Config 依存を解消し、reserve、history、state の契約を保持した。
-- [ ] TP/EP/PP runtime から具体 family accessor とモデル選択がなくなった。
+- [ ] TP/PP runtime から具体 family accessor とモデル選択がなくなった。
 - [ ] `shelf_mtp` と共通 Runtime の直接・推移的なモデル定義 target 依存がない。
 - [ ] 移行用の旧 alias・二重契約・別実行器を残していない。
 - [ ] 既存 required tests、重点 E2E、性能、リソース管理が受入条件を満たす（不足時は BLOCKED）。

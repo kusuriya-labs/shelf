@@ -93,7 +93,7 @@ rg -n 'allocate_aligned|add_arena_alloc|arena.*used\(|hipMemGetInfo|committed' s
 - target weight ロード後、slot/GDN pool 後、KV pool 後、Executor 後、Prefix/MTP/DFlash2 初期化後、Graph capture 後、終了後の各スナップショット。
 - `ExecutorPlan::arena_bytes`、workspace、staging、各 pool の要求 bytes、reserve の内訳、実測増分、peak。
 - max context、row bucket、max output rows、max concurrent、physical pages、sink page、usable pages、scheduler が認識する容量。
-- Single/TP/PP/EP の現行対応組合せ、auto/fixed/margin arena、明示 workspace/KV pages、prefix mode、drafter の有無。
+- Single/TP/PP の現行対応組合せ、auto/fixed/margin arena、明示 workspace/KV pages、prefix mode、drafter の有無。
 - host pinned / offloaded experts / shared PLE table の host 側容量。GPU arena の予算へ足さない。
 
 計測は初期化時のデバッグ・テストに限定し、毎 batch の同期・allocation・ログを増やさない。
@@ -159,7 +159,7 @@ estimate と plan を同じ領域に両方加算しない。estimate を消す�
 ### 4.2 Family 固有の予約 API の処置
 
 - `LoadedModel::executor_reserve_bytes` の実 caller を確認する。Target compile 後の容量決定なら ExecutorPlan へ切替。ロード前概算に必要なら薄い geometry 変換に限定する。
-- Qwen4Exp/Qwen4MoE では、旧 `LoadedModel` が `Qwen35MoeTextConfig` を組み立てて `moe_executor_grouped_bytes` を呼んでいる。中立な grouped geometry（実際の rows、top-k、hidden、中間幅、TP/EP 分割、dtype 等）を引数とする既存/抽出 helper に変更する。family Config を偽造しない。
+- Qwen4Exp/Qwen4MoE では、旧 `LoadedModel` が `Qwen35MoeTextConfig` を組み立てて `moe_executor_grouped_bytes` を呼んでいる。中立な grouped geometry（実際の rows、top-k、hidden、中間幅、TP 分割、dtype 等）を引数とする既存/抽出 helper に変更する。family Config を偽造しない。
 - `TpRankModel` / `PipelineStageModel` の `token_row_ffn_size`、`ffn_workspace_reserve_bytes`、`uses_exl3_linear`、`executor_state_reserve_bytes`、`mtp_grouped_reserve_bytes` は caller ごとに要否を判定する。使われなくなった仮想関数を削除する。必要な物理要件だけ残す。
 - `prefix_capture_state_bytes` は ZIP の `LoadedModel` では 0 を返す。無条件に TP の値を足さない。実際の Prefix Cache allocation と合致するか検証する。
 - `model_policy.cpp` と `mtp_drafter.cpp` の shared/grouped reserve は、既存の方式・partition を維持したまま物理計算だけ共通化する。

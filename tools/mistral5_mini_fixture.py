@@ -229,8 +229,6 @@ def build_mini_params(
             "fp8_kv_cache": fp8_kv_cache,
         },
         "moe": {
-            "expert_parallel": 1,
-            "expert_model_parallel": 1,
             "route_every_n": 1,
             "first_k_dense_replace": 0,
             "num_experts": num_experts,
