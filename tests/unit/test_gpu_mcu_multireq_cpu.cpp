@@ -65,7 +65,13 @@ int main(int argc, char** argv) {
     unsetenv("SHELF_MCU_BATCH_BURST");
     ctx.check(!mcu::mcu_batch_decode_enabled() && mcu::mcu_batch_decode_min_rows() == 2u &&
               mcu::mcu_batch_decode_burst_cap() == 16u, "default batch options under SHELF_MCU=0");
+    setenv("SHELF_MCU", "1", 1);
+    ctx.check(!mcu::mcu_batch_decode_enabled(true), "TP2 FP8 requires explicit batch decode");
+    setenv("SHELF_MCU_BATCH_DECODE", "0", 1);
+    ctx.check(!mcu::mcu_batch_decode_enabled(true), "TP2 FP8 disabled");
+    setenv("SHELF_MCU", "0", 1);
     setenv("SHELF_MCU_BATCH_DECODE", "1", 1);
+    ctx.check(mcu::mcu_batch_decode_enabled(true), "TP2 FP8 explicit batch decode");
     setenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS", "1", 1);
     ctx.check(mcu::mcu_batch_decode_enabled() && mcu::mcu_batch_decode_min_rows() == 1u,
               "explicit single request");
@@ -270,7 +276,6 @@ int main(int argc, char** argv) {
     ctx.check(j4.find("\"worker_cus_used\": 62") != std::string::npos, "json has worker_cus_used=62");
     ctx.check(j4.find("\"worker_grid_blocks\": 124") != std::string::npos, "json has worker_grid_blocks=124");
 
-    ctx.check(sizeof(mcu::McuMultiReqFinalizeArgs) <= 576u, "McuMultiReqFinalizeArgs fits kernarg slot");
     ctx.check(std::strcmp(mcu::kGpuMcuQwen4BatchDecodeTp2SingleRotG4Symbol,
                           "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_single_rotg4") == 0,
               "TP=2 single rotg4 symbol");

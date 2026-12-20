@@ -164,7 +164,7 @@ struct alignas(16) McuMultiReqFinalizeArgs {
 };
 
 static_assert(alignof(McuMultiReqFinalizeArgs) == 16);
-static_assert(sizeof(McuMultiReqFinalizeArgs) <= 576);
+static_assert(sizeof(McuMultiReqFinalizeArgs) <= 512);
 
 struct alignas(16) McuMultiReqInt8LmHeadArgs {
     const uint16_t* hidden = nullptr;

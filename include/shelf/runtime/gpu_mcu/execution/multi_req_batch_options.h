@@ -25,7 +25,11 @@ inline bool mcu_tp2_burst_matches(const McuMultiReqBurstContext& a,
     return true;
 }
 
-inline bool mcu_batch_decode_enabled() noexcept {
+inline bool mcu_batch_decode_enabled(bool tp2_fp8 = false) noexcept {
+    if (tp2_fp8) {
+        const char* opt = std::getenv("SHELF_MCU_BATCH_DECODE");
+        if (!opt || !*opt) return false;
+    }
     return mcu_batch_decode_resolved_enabled();
 }
 

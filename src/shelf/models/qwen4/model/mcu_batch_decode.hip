@@ -638,7 +638,9 @@ bool mcu_batch_decode_eligible(const HostExecutionContext& ctx) noexcept {
         ctx.tp_fg4_aborted != nullptr &&
         ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr;
     const bool tp_ok = (ctx.tp_size <= 1u && !ctx.tp_active) || tp2_ok;
-    if (!mcu::mcu_batch_decode_enabled() || !ctx.scheduled_requests || ctx.capturing_graph ||
+    const bool tp2_fp8 = ctx.tp_size == 2u &&
+        ctx.model_state.kv_dtype == static_cast<uint32_t>(krn::KVCacheDType::FP8_E4M3);
+    if (!mcu::mcu_batch_decode_enabled(tp2_fp8) || !ctx.scheduled_requests || ctx.capturing_graph ||
         ctx.cvec.valid() || !tp_ok ||
         mcu_mtp_verify_resident_active() || ::shelf::execution::mcu_moe_dynamic_enabled() ||
         (ctx.moe_aux && ctx.moe_aux->mcu_runtime) ||
