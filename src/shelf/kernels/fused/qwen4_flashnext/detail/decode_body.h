@@ -46,9 +46,6 @@ __device__ __forceinline__ void qwen4_flashnext_decode_body(
     if (tid == 0u) {
         *reinterpret_cast<Qwen4FlashNextMegakernelArgs*>(s.args_buf) = in_args;
         s.base_epoch = __scoped_atomic_load_n(&in_args.ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
-        s.tp_ar_target = __scoped_atomic_load_n(&in_args.ctrl->tp_ar_arrived, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
-        s.tp_ar_send_target = __scoped_atomic_load_n(&in_args.ctrl->tp_ar_send_arrived, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
-        s.tp_ar_peer_epoch = __scoped_atomic_load_n(&in_args.ctrl->tp_ar_peer_ready, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
         s.cta_lds = blockIdx.x;
         if (blockIdx.x == 0u) {
             __scoped_atomic_store_n(&in_args.ctrl->aborted, 0u, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);

@@ -147,9 +147,11 @@ struct alignas(16) FlashNextSharedMem {
     alignas(16) uint8_t args_buf[sizeof(Qwen4FlashNextMegakernelArgs)];
     alignas(16) uint8_t ld_buf[sizeof(Qwen4FlashNextLayerDesc)];
     uint64_t base_epoch;
+#if defined(SHELF_GPU_MCU_HSACO)
     uint64_t tp_ar_target;
     uint64_t tp_ar_send_target;
     uint64_t tp_ar_peer_epoch;
+#endif
     uint32_t cta_lds;
     uint32_t tile;
     uint32_t aborted;
@@ -607,6 +609,7 @@ __device__ __forceinline__ void fn_set_error_word(uint32_t* error_word,
     atomicCAS(error_word, err_ok, err_st);
 }
 
+#if defined(SHELF_GPU_MCU_HSACO)
 __device__ __forceinline__ bool tp4_wait_aborted(
     const Qwen4FlashNextMegakernelArgs& args, uint32_t spin) {
     if (spin >= (1u << 25u)) {
@@ -1077,6 +1080,431 @@ __device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
     grid_barrier(args.ctrl, next_epoch, tid);
     return __scoped_atomic_load_n(&as_global(args.ctrl)->aborted, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0u;
 }
+
+#else
+__device__ __forceinline__ bool tp4_wait_aborted(
+    const Qwen4FlashNextMegakernelArgs& args, uint32_t spin) {
+    if (spin >= (1u << 25u)) {
+        __hip_atomic_store(args.fg4_aborted, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else if (__hip_atomic_load(args.fg4_aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == 0u) {
+        return false;
+    }
+    if (args.error_word != nullptr) {
+        atomicCAS(args.error_word, static_cast<uint32_t>(runtime::ProgramStatus::COMPLETE),
+                  static_cast<uint32_t>(runtime::ProgramStatus::DISPATCH_FAILED));
+    }
+    return true;
+}
+
+template <uint32_t kTpSize = 4u, typename SmemT>
+__device__ __forceinline__ bool tp4_allreduce_bf16_rows(
+    const Qwen4FlashNextMegakernelArgs& args,
+    bf16_t* buf,
+    float* out_f32_opt,
+    uint32_t rows,
+    uint32_t w_pf0,
+    uint32_t w_pf1,
+    uint64_t& next_epoch,
+    SmemT& s,
+    uint32_t cta,
+    uint32_t tid) {
+    if constexpr (kTpSize <= 1u) return true;
+    static_assert(kH % 8u == 0u && kH / 8u <= 512u && kQwen4FlashNextVerifyMaxM <= 64u);
+    constexpr uint32_t kRowU4 = kH / 8u;
+    constexpr uint64_t kSlotStrideU4 = static_cast<uint64_t>(kTpSize) * 64ull * 512ull;
+    constexpr uint64_t kRankStrideU4 = 64ull * 512ull;
+    constexpr uint64_t kRowStrideU4 = 512ull;
+
+    if (cta < rows) {
+        const uint32_t row = cta;
+        const uint32_t self_rank = args.tp_rank;
+        if (tid == 0u) {
+            s.tile = args.fg4_seq[row] + 1u;
+            s.aborted = 0u;
+        }
+        __syncthreads();
+        const uint32_t seq = s.tile;
+        const uint32_t slot = seq & 3u;
+
+        const uint4* src_row = reinterpret_cast<const uint4*>(buf + static_cast<size_t>(row) * kH);
+        const uint64_t dst_base_u4 = static_cast<uint64_t>(slot) * kSlotStrideU4 +
+                                     static_cast<uint64_t>(self_rank) * kRankStrideU4 +
+                                     static_cast<uint64_t>(row) * kRowStrideU4;
+        uint4 local0 = src_row[tid];
+        uint4 local1 = (tid + kThreads < kRowU4) ? src_row[tid + kThreads]
+                                                 : make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (kTpSize == 2u) {
+            const uint32_t peer = self_rank ^ 1u;
+            uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[peer]) + dst_base_u4;
+            dst_peer[tid] = local0;
+            if (tid + kThreads < kRowU4) dst_peer[tid + kThreads] = local1;
+        } else {
+#pragma clang loop unroll(disable)
+            for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                if (rk == self_rank) continue;
+                uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[rk]) + dst_base_u4;
+                dst_peer[tid] = local0;
+                if (tid + kThreads < kRowU4) dst_peer[tid + kThreads] = local1;
+            }
+        }
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        __syncthreads();
+        if (tid == 0u) {
+            const uint64_t row_slot_base = (static_cast<uint64_t>(row) * 4u + slot) * kTpSize;
+            const uint64_t send_flag_idx = (row_slot_base + self_rank) * 16u;
+            if constexpr (kTpSize == 2u) {
+                const uint32_t peer = self_rank ^ 1u;
+                __hip_atomic_store(args.fg4_flags[peer] + send_flag_idx, seq,
+                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                uint32_t spin = 0u;
+                uint32_t* fptr = args.fg4_flags[self_rank] + (row_slot_base + peer) * 16u;
+                while (__hip_atomic_load(fptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+                    if ((++spin & 63u) == 0u && tp4_wait_aborted(args, spin)) {
+                        s.aborted = 1u;
+                        __scoped_atomic_store_n(&args.ctrl->aborted, 1u,
+                                                __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                        break;
+                    }
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            } else {
+#pragma clang loop unroll(disable)
+                for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                    if (rk == self_rank) continue;
+                    __hip_atomic_store(args.fg4_flags[rk] + send_flag_idx, seq,
+                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+                uint32_t spin = 0u;
+                uint32_t* my_flags = args.fg4_flags[self_rank];
+#pragma clang loop unroll(disable)
+                for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                    if (rk == self_rank) continue;
+                    uint32_t* fptr = my_flags + (row_slot_base + rk) * 16u;
+                    while (__hip_atomic_load(fptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+                        if ((++spin & 63u) == 0u && tp4_wait_aborted(args, spin)) {
+                            s.aborted = 1u;
+                            __scoped_atomic_store_n(&args.ctrl->aborted, 1u,
+                                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                            break;
+                        }
+                        __builtin_amdgcn_s_sleep(1);
+                    }
+                    if (s.aborted != 0u) break;
+                }
+            }
+            if (s.aborted == 0u) {
+                args.fg4_seq[row] = seq;
+            }
+        }
+        __syncthreads();
+        if (s.aborted == 0u) {
+            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+            const uint4* my_inbox4 = reinterpret_cast<const uint4*>(args.fg4_inbox[self_rank]);
+            const uint64_t base_slot_u4 = static_cast<uint64_t>(slot) * kSlotStrideU4 +
+                                          static_cast<uint64_t>(row) * kRowStrideU4;
+            auto reduce_u4 = [&](uint32_t idx, uint4 loc) {
+                float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                if constexpr (kTpSize == 2u) {
+                    const uint32_t peer = self_rank ^ 1u;
+                    const uint4 pv = load_nt_u4(
+                        my_inbox4 + base_slot_u4 + static_cast<uint64_t>(peer) * kRankStrideU4 + idx);
+                    add_u4_bf16x8(loc, yv);
+                    add_u4_bf16x8(pv, yv);
+                } else {
+#pragma clang loop unroll(disable)
+                    for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                        const uint4 pv = (rk == self_rank)
+                            ? loc
+                            : load_nt_u4(my_inbox4 + base_slot_u4 +
+                                         static_cast<uint64_t>(rk) * kRankStrideU4 + idx);
+                        add_u4_bf16x8(pv, yv);
+                    }
+                }
+                if (out_f32_opt != nullptr) {
+                    float4* dst4 = reinterpret_cast<float4*>(
+                        out_f32_opt + static_cast<size_t>(row) * kH + idx * 8u);
+                    dst4[0] = make_float4(yv[0], yv[1], yv[2], yv[3]);
+                    dst4[1] = make_float4(yv[4], yv[5], yv[6], yv[7]);
+                } else {
+                    uint4* dst_row = reinterpret_cast<uint4*>(buf + static_cast<size_t>(row) * kH);
+                    dst_row[idx] = pack_u4_bf16x8(yv);
+                }
+            };
+            reduce_u4(tid, local0);
+            if (tid + kThreads < kRowU4) reduce_u4(tid + kThreads, local1);
+        }
+    } else if (args.prefetch_enabled != 0u && cta >= rows) {
+        const uint32_t pf_ctas = kGrid - rows;
+        uint32_t pf_cta = cta - rows;
+        asm("" : "+v"(pf_cta));
+        uint32_t sink = 0u;
+        if (w_pf0 != runtime::kNoWeight) {
+            prefetch_weight_to_l3(args.weights[w_pf0], pf_cta, pf_ctas, tid, sink);
+        }
+        (void)w_pf1;
+        if (cta == kGrid - 1u && tid == 0u) {
+            args.ctrl->prefetch_sink = sink;
+        }
+    }
+    grid_barrier(args.ctrl, next_epoch, tid);
+    return __scoped_atomic_load_n(&args.ctrl->aborted, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) == 0u;
+}
+
+template <typename SharedT>
+__device__ __forceinline__ void rmsnorm_2560_from_regs(
+    const float xv0[4], const float xv1[4], const float xv2[2],
+    short4_t wv0, short4_t wv1, short2_t wv2,
+    bf16_t* normed, uint32_t b0, uint32_t b1, uint32_t b2,
+    float eps, SharedT& s, uint32_t tid);
+
+template <bool kDoMoeCombine, uint32_t kTpSize = 4u>
+__device__ __forceinline__ bool tp4_allreduce_m1_hyper_apply_rmsnorm(
+    const Qwen4FlashNextMegakernelArgs& args,
+    bf16_t* sublayer,
+    const bf16_t* routed_out,
+    const bf16_t* shared_out,
+    bool has_shared,
+    const bf16_t* h_cur,
+    bf16_t* h_nxt,
+    bf16_t* wide_out_opt,
+    const bf16_t* inj,
+    const bf16_t* norm_w,
+    bf16_t* normed_out,
+    uint32_t w_pf0,
+    uint64_t& next_epoch,
+    FlashNextSharedMem& s,
+    uint32_t cta,
+    uint32_t tid) {
+    static_assert(kH % 8u == 0u && kH / 8u <= 512u && kQwen4FlashNextVerifyMaxM <= 64u);
+    constexpr uint32_t kRowU4 = kH / 8u;
+    constexpr uint64_t kSlotStrideU4 = static_cast<uint64_t>(kTpSize) * 64ull * 512ull;
+    constexpr uint64_t kRankStrideU4 = 64ull * 512ull;
+
+    uint32_t seq_saved = 0u;
+    if (cta < kHc) {
+        const uint32_t self_rank = args.tp_rank;
+        if (tid == 0u) {
+            s.tile = args.fg4_seq[0] + 1u;
+            s.aborted = 0u;
+        }
+        __syncthreads();
+        const uint32_t seq = s.tile;
+        seq_saved = seq;
+        const uint32_t slot = seq & 3u;
+        const uint64_t row_slot_base = static_cast<uint64_t>(slot) * kTpSize;
+
+        if (cta == 0u) {
+            uint4 local0, local1;
+            if constexpr (kDoMoeCombine) {
+                const float sg = has_shared ? (1.0f / (1.0f + __expf(-args.ctrl->shared_logit))) : 0.0f;
+                auto combine_u4 = [&](uint32_t u4_idx) -> uint4 {
+                    const uint32_t f0 = u4_idx * 8u;
+                    float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    for (uint32_t ls = 0u; ls < kTopK; ++ls) {
+                        const float sw = args.ctrl->sel_weight[ls];
+                        const short8_t rv = *reinterpret_cast<const short8_t*>(
+                            routed_out + ls * kH + f0);
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j)
+                            yv[j] = __fmaf_rn(sw, bf16_short(rv[j]), yv[j]);
+                    }
+                    if (has_shared) {
+                        const short8_t sv = *reinterpret_cast<const short8_t*>(shared_out + f0);
+#pragma unroll
+                        for (uint32_t j = 0u; j < 8u; ++j)
+                            yv[j] = __fmaf_rn(sg, bf16_short(sv[j]), yv[j]);
+                    }
+                    return pack_u4_bf16x8(yv);
+                };
+                local0 = combine_u4(tid);
+                uint4* sub_u4 = reinterpret_cast<uint4*>(sublayer);
+                sub_u4[tid] = local0;
+                if (tid + kThreads < kRowU4) {
+                    local1 = combine_u4(tid + kThreads);
+                    sub_u4[tid + kThreads] = local1;
+                } else {
+                    local1 = make_uint4(0u, 0u, 0u, 0u);
+                }
+            } else {
+                const uint4* src_row = reinterpret_cast<const uint4*>(sublayer);
+                local0 = src_row[tid];
+                local1 = (tid + kThreads < kRowU4) ? src_row[tid + kThreads]
+                                                   : make_uint4(0u, 0u, 0u, 0u);
+            }
+            const uint64_t dst_base_u4 = static_cast<uint64_t>(slot) * kSlotStrideU4 +
+                                         static_cast<uint64_t>(self_rank) * kRankStrideU4;
+            if constexpr (kTpSize == 2u) {
+                const uint32_t peer = self_rank ^ 1u;
+                uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[peer]) + dst_base_u4;
+                dst_peer[tid] = local0;
+                if (tid + kThreads < kRowU4) dst_peer[tid + kThreads] = local1;
+            } else {
+#pragma clang loop unroll(disable)
+                for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                    if (rk == self_rank) continue;
+                    uint4* dst_peer = reinterpret_cast<uint4*>(args.fg4_inbox[rk]) + dst_base_u4;
+                    dst_peer[tid] = local0;
+                    if (tid + kThreads < kRowU4) dst_peer[tid + kThreads] = local1;
+                }
+            }
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+            __syncthreads();
+            if (tid == 0u) {
+                const uint64_t send_flag_idx = (row_slot_base + self_rank) * 16u;
+                if constexpr (kTpSize == 2u) {
+                    const uint32_t peer = self_rank ^ 1u;
+                    __hip_atomic_store(args.fg4_flags[peer] + send_flag_idx, seq,
+                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                } else {
+#pragma clang loop unroll(disable)
+                    for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                        if (rk == self_rank) continue;
+                        __hip_atomic_store(args.fg4_flags[rk] + send_flag_idx, seq,
+                                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    }
+                }
+                if constexpr (kDoMoeCombine) {
+                    __scoped_atomic_store_n(&args.ctrl->local_ready, next_epoch + 1ull,
+                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+            }
+        }
+
+        if (tid == 0u) {
+            uint32_t spin = 0u;
+            uint32_t* my_flags = args.fg4_flags[self_rank];
+#pragma clang loop unroll(disable)
+            for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                if (rk == self_rank && (!kDoMoeCombine || cta == 0u)) continue;
+                uint32_t* fptr = my_flags + (row_slot_base + rk) * 16u;
+                while (rk == self_rank
+                           ? __scoped_atomic_load_n(&args.ctrl->local_ready, __ATOMIC_ACQUIRE,
+                                                    __MEMORY_SCOPE_DEVICE) != next_epoch + 1ull
+                           : __hip_atomic_load(fptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+                    if ((++spin & 63u) == 0u && tp4_wait_aborted(args, spin)) {
+                        s.aborted = 1u;
+                        __scoped_atomic_store_n(&args.ctrl->aborted, 1u,
+                                                __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                        break;
+                    }
+                    __builtin_amdgcn_s_sleep(1);
+                }
+                if (s.aborted != 0u) break;
+            }
+        }
+        __syncthreads();
+
+        if (s.aborted == 0u) {
+            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+            const uint8_t* my_inbox8 = reinterpret_cast<const uint8_t*>(args.fg4_inbox[self_rank]);
+            const uint32_t* sub32 = reinterpret_cast<const uint32_t*>(sublayer);
+            const uint64_t base_slot_u32 = static_cast<uint64_t>(slot) * kSlotStrideU4 * 4ull;
+            constexpr uint64_t kRankStrideU32 = kRankStrideU4 * 4ull;
+
+            const uint32_t h = cta;
+            const uint32_t b0 = tid * 4u;
+            const uint32_t b1 = b0 + kThreads * 4u;
+            const uint32_t b2 = 2048u + tid * 2u;
+
+            float sub0_f[4] = {0.f, 0.f, 0.f, 0.f};
+            float sub1_f[4] = {0.f, 0.f, 0.f, 0.f};
+            float sub2_f[2] = {0.f, 0.f};
+#pragma clang loop unroll(disable)
+            for (uint32_t rk = 0u; rk < kTpSize; ++rk) {
+                uint32_t w00, w01, w10, w11, w20;
+                if (rk == self_rank) {
+                    w00 = sub32[tid * 2u + 0u];
+                    w01 = sub32[tid * 2u + 1u];
+                    w10 = sub32[512u + tid * 2u + 0u];
+                    w11 = sub32[512u + tid * 2u + 1u];
+                    w20 = sub32[1024u + tid];
+                } else {
+                    const uint64_t rbase = base_slot_u32 + static_cast<uint64_t>(rk) * kRankStrideU32;
+                    const uint2 v0 = load_nt_u2(as_global(my_inbox8 + (rbase + tid * 2u) * 4ull));
+                    const uint2 v1 = load_nt_u2(as_global(my_inbox8 + (rbase + 512u + tid * 2u) * 4ull));
+                    w00 = v0.x;
+                    w01 = v0.y;
+                    w10 = v1.x;
+                    w11 = v1.y;
+                    w20 = load_nt_u32(as_global(reinterpret_cast<const uint32_t*>(my_inbox8) + rbase + 1024u + tid));
+                }
+                sub0_f[0] += __uint_as_float((w00 & 0xFFFFu) << 16u);
+                sub0_f[1] += __uint_as_float(w00 & 0xFFFF0000u);
+                sub0_f[2] += __uint_as_float((w01 & 0xFFFFu) << 16u);
+                sub0_f[3] += __uint_as_float(w01 & 0xFFFF0000u);
+                sub1_f[0] += __uint_as_float((w10 & 0xFFFFu) << 16u);
+                sub1_f[1] += __uint_as_float(w10 & 0xFFFF0000u);
+                sub1_f[2] += __uint_as_float((w11 & 0xFFFFu) << 16u);
+                sub1_f[3] += __uint_as_float(w11 & 0xFFFF0000u);
+                sub2_f[0] += __uint_as_float((w20 & 0xFFFFu) << 16u);
+                sub2_f[1] += __uint_as_float(w20 & 0xFFFF0000u);
+            }
+
+            const bf16_t* raw = h_cur + h * kH;
+            bf16_t* nxt = h_nxt + h * kH;
+            const bf16_t* nw = norm_w + h * kH;
+            bf16_t* normed = normed_out + h * kH;
+            const float inj_h = bf16_ptr(inj + h);
+            const short4_t raw0 = *reinterpret_cast<const short4_t*>(raw + b0);
+            const short4_t raw1 = *reinterpret_cast<const short4_t*>(raw + b1);
+            const short2_t raw2 = *reinterpret_cast<const short2_t*>(raw + b2);
+            const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
+            const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
+            const short2_t wv2 = *reinterpret_cast<const short2_t*>(nw + b2);
+            float xv0[4], xv1[4], xv2[2];
+            short4_t n0, n1;
+            short2_t n2;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const bf16_t a0 = to_bf16(bf16_short(raw0[j]) + sub0_f[j] * inj_h);
+                const bf16_t a1 = to_bf16(bf16_short(raw1[j]) + sub1_f[j] * inj_h);
+                n0[j] = static_cast<short>(a0.data);
+                n1[j] = static_cast<short>(a1.data);
+                xv0[j] = bf16_ptr(&a0);
+                xv1[j] = bf16_ptr(&a1);
+            }
+            {
+                const bf16_t a20 = to_bf16(bf16_short(raw2[0]) + sub2_f[0] * inj_h);
+                const bf16_t a21 = to_bf16(bf16_short(raw2[1]) + sub2_f[1] * inj_h);
+                n2[0] = static_cast<short>(a20.data);
+                n2[1] = static_cast<short>(a21.data);
+                xv2[0] = bf16_ptr(&a20);
+                xv2[1] = bf16_ptr(&a21);
+            }
+            *reinterpret_cast<short4_t*>(nxt + b0) = n0;
+            *reinterpret_cast<short4_t*>(nxt + b1) = n1;
+            *reinterpret_cast<short2_t*>(nxt + b2) = n2;
+            if (wide_out_opt != nullptr) {
+                *reinterpret_cast<short4_t*>(wide_out_opt + h * kH + b0) = n0;
+                *reinterpret_cast<short4_t*>(wide_out_opt + h * kH + b1) = n1;
+                *reinterpret_cast<short2_t*>(wide_out_opt + h * kH + b2) = n2;
+            }
+            rmsnorm_2560_from_regs(xv0, xv1, xv2, wv0, wv1, wv2,
+                                   normed, b0, b1, b2, args.eps, s, tid);
+        }
+    } else if (args.prefetch_enabled != 0u) {
+        const uint32_t pf_ctas = kGrid - kHc;
+        uint32_t pf_cta = cta - kHc;
+        asm("" : "+v"(pf_cta));
+        uint32_t sink = 0u;
+        if (w_pf0 != runtime::kNoWeight) {
+            prefetch_weight_to_l3(args.weights[w_pf0], pf_cta, pf_ctas, tid, sink);
+        }
+        if (cta == kGrid - 1u && tid == 0u) {
+            args.ctrl->prefetch_sink = sink;
+        }
+    }
+    grid_barrier(args.ctrl, next_epoch, tid);
+    if (__scoped_atomic_load_n(&args.ctrl->aborted, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) != 0u) {
+        return false;
+    }
+    if (cta == 0u && tid == 0u) {
+        args.fg4_seq[0] = seq_saved;
+    }
+    return true;
+}
+
+#endif
 
 __device__ __forceinline__ int32x2_t decode_exl3_tile_a(
     ConstGlobalPtr<uint32_t> tile, uint32_t rate_x2, uint32_t lane) {
