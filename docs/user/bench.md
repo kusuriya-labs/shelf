@@ -184,7 +184,7 @@ dump する。`--compare` で baseline dump と突き合わせ、perplexity / me
 top-1 一致率 / top-5 overlap を出力する。性能ではなく品質の測定であり、
 `shelf-bench pp/tg` の数値とは混ぜない。
 
-`--batch-size N`（既定 1、最大 64）は同じ token 列を N 個の独立した sequence に
+`--batch-size N`（既定 1、最大 128）は同じ token 列を N 個の独立した sequence に
 与え、最初の sequence の logits を dump・比較する。batch 用 kernel の数値確認に使える。
 N が 2 以上の場合は単一 GPU のみ対応する。
 
@@ -322,7 +322,7 @@ DFlash2 の適応制御は既定で有効。`--dflash2-drafts` は提案数の�
 - `quality`: `tokens_file` / `token_file`, `context` / `ctx`, `score_start_position` / `score_start`, `positions` / `gen`, `batch_size` / `concurrency`, `dump` / `dump_logits`, `compare` / `reference_logits`, `dump_prefill`, `prefill_chunk`, `kv_cache_dtype`
 - `serve`（エイリアス `spec` / `concurrency`）:
   - `mode`: `ar` / `mtp` / `dflash2` / `dfly2`
-  - `concurrencies`（配列 `[1, 2, 4, 8, 16]`、CLI 短縮指定は `concurrencies=1+2+4`）または単一の `concurrency`
+  - `concurrencies`（配列 `[1, 2, 4, 8, 16]`、CLI 短縮指定は `concurrencies=1+2+4`）または単一の `concurrency` を 1〜8192 の範囲で指定する。`max_concurrent_requests` は 0〜8192 を受け付ける。実際に利用できる並列度はモデルとメモリ容量に依存する。
   - `prompt_tokens` / `prompt_len`、`max_new_tokens` / `gen`、`prompt_file` / `input_ids_file`、`tokens_file` / `token_file`、`tokens_offset`、`unique_prompts`、`warmup`、`repeats` / `runs`
   - `min_tok_s_per_user`: 既定は `0`。ゼロ以下で打切を無効にする。正の指定値未満になった時点で以降のより高い同時接続数を自動スキップする
   - `temperature`, `top_p`, `top_k`, `seed`, `ignore_eos`, `prefix_cache`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `prefill_decode_interval`

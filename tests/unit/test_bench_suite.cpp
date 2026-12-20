@@ -391,8 +391,8 @@ void test_validation_errors() {
                      "reject quality without dump or compare");
     expect_json_fail(R"({"cases": [{"kind": "quality", "tokens_file": "/t.psktok", "context": 128, "score_start": 128, "dump": "/d.psq"}]})",
                      "reject quality score_start <= context");
-    expect_json_fail(R"({"cases": [{"kind": "quality", "tokens_file": "/t.psktok", "batch_size": 65, "dump": "/d.psq"}]})",
-                     "reject quality batch_size > 64");
+    expect_json_fail(R"({"cases": [{"kind": "quality", "tokens_file": "/t.psktok", "batch_size": 129, "dump": "/d.psq"}]})",
+                     "reject quality batch_size > 128");
     expect_json_fail(R"({"tp": 2, "devices": [0], "cases": [{"kind": "pp"}]})",
                      "reject tp2 with single device");
     expect_json_fail(R"({"tp": 2, "devices": [0, 0], "cases": [{"kind": "pp"}]})",
@@ -448,6 +448,11 @@ void test_high_ar_concurrencies() {
               opts.cases[0].serve.concurrencies[5] == 8192,
           "high AR concurrencies values");
 
+    SuiteOptions quality;
+    check(load_suite_spec_json(
+              R"({"model_dir":"/m","cases":[{"kind":"quality","tokens_file":"/t.psktok","batch_size":128,"dump":"/d.psq"}]})",
+              quality, err) && quality.cases[0].quality.batch_size == 128,
+          "accept 128 teacher-forced sequences");
     SuiteOptions bad;
     check(!load_suite_spec_json(
               R"({"model_dir":"/m","cases":[{"kind":"serve","mode":"ar","concurrencies":[8193]}]})",

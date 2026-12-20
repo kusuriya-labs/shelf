@@ -894,8 +894,8 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         const char* bs_key = obj.contains("batch_size") ? "batch_size"
                            : (obj.contains("concurrency") ? "concurrency" : nullptr);
         if (bs_key != nullptr) {
-            if (!json_get_int(obj[bs_key], q.batch_size) || q.batch_size < 1 || q.batch_size > 64) {
-                error = ctx + " (quality): invalid '" + bs_key + "' (expected 1..64)";
+            if (!json_get_int(obj[bs_key], q.batch_size) || q.batch_size < 1 || q.batch_size > 128) {
+                error = ctx + " (quality): invalid '" + bs_key + "' (expected 1..128)";
                 return false;
             }
         }
@@ -1017,7 +1017,7 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
     if (conc_key != nullptr) {
         if (!json_get_concurrencies(obj[conc_key], sv.concurrencies)) {
             error = ctx + " (serve): invalid '" + conc_key + "' (expected 1.." +
-            std::to_string(kMaxServeConcurrencies) + ")";
+                    std::to_string(kMaxServeConcurrencies) + ")";
             return false;
         }
     }

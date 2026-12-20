@@ -46,7 +46,7 @@ void print_usage(FILE* out) {
         "                                (default context+1; must be > context)\n"
         "  --positions N                scored positions (default 0 = to end, max 2048)\n"
         "  --prefill-chunk N            prefill chunk size (default 2048)\n"
-        "  --batch-size N               identical teacher-forced sequences (default 1, max 64)\n"
+        "  --batch-size N               identical teacher-forced sequences (default 1, max 128)\n"
         "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT] (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
         "  --rope-factor auto | 1 | 2 | 4 (default auto)\n"
         "  --page-tokens N              (default 16)\n"
@@ -142,7 +142,7 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
                 return false;
             }
         } else if (key == "--batch-size") {
-            if (!parse_int(need_value(), opts.batch_size) || opts.batch_size < 1 || opts.batch_size > 64) {
+            if (!parse_int(need_value(), opts.batch_size) || opts.batch_size < 1 || opts.batch_size > 128) {
                 fprintf(stderr, "invalid --batch-size\n");
                 return false;
             }
