@@ -1877,9 +1877,8 @@ bool qwen4_flashnext_megakernel_eligible(const HostExecutionContext& ctx) {
             ctx.spec.qsa_spec_history.rows != 0u ||
             ctx.spec.ple_conv_history.store != nullptr ||
             ctx.spec.ple_conv_history.rows != 0u;
-        const bool mcu_on = !ctx.capturing_graph && mcu_flashnext_eligible(ctx);
         const uint32_t max_batch_rows =
-            (ctx.tp_size == 2u && !mcu_on) ? 3u : kQwen4FlashNextVerifyMaxM;
+            (ctx.tp_size == 2u) ? 3u : kQwen4FlashNextVerifyMaxM;
         return !has_spec_history &&
                ctx.actual_rows >= 1u &&
                ctx.num_decode_requests == ctx.actual_rows &&

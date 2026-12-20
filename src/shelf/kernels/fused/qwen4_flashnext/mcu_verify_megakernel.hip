@@ -33,15 +33,15 @@ void name(const Qwen4FlashNextMegakernelArgs* in_args) { \
     mcu_qwen4_flashnext_verify_dispatch<kv, tp>(in_args); \
 }
 
-SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_bf16_tp1, KVCacheDType::BF16, 1u, 8)
-SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_rotg4_tp1, KVCacheDType::ROTG4, 1u, 8)
-SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_fp8_tp1, KVCacheDType::FP8_E4M3, 1u, 8)
-SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_bf16_tp2, KVCacheDType::BF16, 2u, 8)
-SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_rotg4_tp2, KVCacheDType::ROTG4, 2u, 8)
-SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_fp8_tp2, KVCacheDType::FP8_E4M3, 2u, 8)
-SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_bf16_tp4, KVCacheDType::BF16, 4u, 8)
-SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_rotg4_tp4, KVCacheDType::ROTG4, 4u, 8)
-SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_fp8_tp4, KVCacheDType::FP8_E4M3, 4u, 8)
+SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_bf16_tp1, KVCacheDType::BF16, 1u, 12)
+SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_rotg4_tp1, KVCacheDType::ROTG4, 1u, 12)
+SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_fp8_tp1, KVCacheDType::FP8_E4M3, 1u, 12)
+SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_bf16_tp2, KVCacheDType::BF16, 2u, 12)
+SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_rotg4_tp2, KVCacheDType::ROTG4, 2u, 12)
+SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_fp8_tp2, KVCacheDType::FP8_E4M3, 2u, 12)
+SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_bf16_tp4, KVCacheDType::BF16, 4u, 12)
+SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_rotg4_tp4, KVCacheDType::ROTG4, 4u, 12)
+SHELF_FN_MCU_VER_ENTRY(shelf_gpu_mcu_qwen4_flashnext_verify_fp8_tp4, KVCacheDType::FP8_E4M3, 4u, 12)
 
 #undef SHELF_FN_MCU_VER_ENTRY
 

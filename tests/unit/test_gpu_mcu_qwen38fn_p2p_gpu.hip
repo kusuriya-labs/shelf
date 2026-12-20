@@ -825,6 +825,8 @@ void test_multi_gpu_p2p(const std::vector<int>& devs) {
     if (h_aborted) *h_aborted = 0u;
 
     const std::size_t inbox_bytes = krn::qwen4_flashnext_mcu_inbox_bytes(tp);
+    const std::size_t flags_bytes = 64ull * 4ull * tp * 16ull * sizeof(uint32_t);
+    const std::size_t seq_bytes = 64ull * sizeof(uint32_t);
 
     for (uint32_t r = 0u; r < tp; ++r) {
         auto scope = shelf::gpu::ScopedDevice::create(devs[r]);
@@ -838,10 +840,11 @@ void test_multi_gpu_p2p(const std::vector<int>& devs) {
         check(ranks[r].init(devs[r], tp, r, kRows, /*qsa_layer=*/true, krn::KVCacheDType::FP8_E4M3),
               "init tp rank");
         check(hipMalloc(&inboxes[r], inbox_bytes) == hipSuccess, "alloc inbox");
-        check(hipMalloc(&flags[r], 4u * 128u * sizeof(uint32_t)) == hipSuccess, "alloc flags");
-        check(hipMemset(flags[r], 0, 4u * 128u * sizeof(uint32_t)) == hipSuccess, "zero flags");
-        check(hipMalloc(&seqs[r], sizeof(uint32_t)) == hipSuccess, "alloc seq");
-        check(hipMemset(seqs[r], 0, sizeof(uint32_t)) == hipSuccess, "zero seq");
+        check(hipMalloc(&flags[r], flags_bytes) == hipSuccess, "alloc flags");
+        check(hipMemset(flags[r], 0, flags_bytes) == hipSuccess, "zero flags");
+        check(hipMalloc(&seqs[r], seq_bytes) == hipSuccess, "alloc seq");
+        check(hipMemset(seqs[r], 0, seq_bytes) == hipSuccess, "zero seq");
+        check(hipDeviceSynchronize() == hipSuccess, "sync tp init");
     }
 
     auto make_tp_args = [&](uint32_t r) {
@@ -880,8 +883,9 @@ void test_multi_gpu_p2p(const std::vector<int>& devs) {
     for (uint32_t r = 0u; r < tp; ++r) {
         auto scope = shelf::gpu::ScopedDevice::create(devs[r]);
         check(ranks[r].reset_state(), "reset tp rank");
-        check(hipMemset(flags[r], 0, 4u * 128u * sizeof(uint32_t)) == hipSuccess, "zero flags");
-        check(hipMemset(seqs[r], 0, sizeof(uint32_t)) == hipSuccess, "zero seq");
+        check(hipMemset(flags[r], 0, flags_bytes) == hipSuccess, "zero flags");
+        check(hipMemset(seqs[r], 0, seq_bytes) == hipSuccess, "zero seq");
+        check(hipDeviceSynchronize() == hipSuccess, "sync tp reset");
     }
 
     // 2. GPU-MCU TP=2 autonomous multi-step burst (4 steps, 2 rows)
@@ -907,8 +911,9 @@ void test_multi_gpu_p2p(const std::vector<int>& devs) {
 
                 sync_bar.arrive_and_wait();
                 check(ranks[r].reset_state(), "reset tp burst");
-                check(hipMemset(flags[r], 0, 4u * 128u * sizeof(uint32_t)) == hipSuccess, "zero flags");
-                check(hipMemset(seqs[r], 0, sizeof(uint32_t)) == hipSuccess, "zero seq");
+                check(hipMemset(flags[r], 0, flags_bytes) == hipSuccess, "zero flags");
+                check(hipMemset(seqs[r], 0, seq_bytes) == hipSuccess, "zero seq");
+                check(hipDeviceSynchronize() == hipSuccess, "sync tp burst reset");
                 sync_bar.arrive_and_wait();
 
                 auto& b = bursts[r];

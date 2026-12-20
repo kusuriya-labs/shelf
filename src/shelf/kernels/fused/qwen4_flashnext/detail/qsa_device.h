@@ -3629,7 +3629,12 @@ __device__ __forceinline__ void run_qsa_core_batch(
     const float attn_scale = 1.0f / sqrtf(256.0f);
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
-    if constexpr (kTpSize == 4u && kKvDType == KVCacheDType::ROTG4) {
+#if defined(SHELF_GPU_MCU_HSACO)
+    constexpr bool kUseTp4Rotg4DualHead = false;
+#else
+    constexpr bool kUseTp4Rotg4DualHead = (kTpSize == 4u && kKvDType == KVCacheDType::ROTG4);
+#endif
+    if constexpr (kUseTp4Rotg4DualHead) {
 
         if (cta < primary_ctas) {
             const uint32_t b = q_sp;

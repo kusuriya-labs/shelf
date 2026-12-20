@@ -169,7 +169,12 @@ __device__ __forceinline__ void qwen4_flashnext_decode_body(
         bool qsa_tp4_split = false;
 
         for (;;) {
+#if defined(SHELF_GPU_MCU_HSACO)
+            asm volatile("" ::: "memory");
+            const uint32_t cta = scalar_live_u32(s.cta_lds);
+#else
             const uint32_t cta = vector_live_u32(s.cta_lds);
+#endif
             const uint32_t tid_pc = vector_live_u32(tid);
             {
             const uint32_t tid = tid_pc;
@@ -1222,6 +1227,45 @@ __device__ __forceinline__ void qwen4_flashnext_decode_body(
                     (loop_tasks > grid_n_gemm);
                 const uint32_t iter_end = is_looped ? loop_tasks : (cta + 1u);
 
+#if defined(SHELF_GPU_MCU_HSACO)
+                if (tid == 0u) {
+                    s.cfg_w = w_idx;
+                    s.cfg_nb = lin_nblocks;
+                    s.cfg_kc = lin_kchunks;
+                    s.cfg_ks = lin_ksplits;
+                    s.cfg_ln = lin_n;
+                    s.cfg_in_o = lin_in_off;
+                    s.cfg_out_o = lin_out_off;
+                    s.cfg_iter_end = iter_end;
+                    s.cfg_total_blk = total_blk_cur;
+                    s.cfg_routed_stride = routed_stride_cur;
+                    s.cfg_p1_splits = p1_splits_cur;
+                    s.cfg_flags = static_cast<uint32_t>(gemm_mode) |
+                                  (routed_exl3_cur ? 0x100u : 0u);
+                }
+                lds_barrier();
+                asm volatile("" ::: "memory");
+                for (uint32_t t_idx = cta; t_idx < uniform_u32(s.cfg_iter_end); t_idx += active_grid_size()) {
+                    const uint32_t cfg_w = uniform_u32(s.cfg_w);
+                    const uint32_t cfg_nb = uniform_u32(s.cfg_nb);
+                    const uint32_t cfg_kc = uniform_u32(s.cfg_kc);
+                    const uint32_t cfg_ks = uniform_u32(s.cfg_ks);
+                    const uint32_t cfg_ln = uniform_u32(s.cfg_ln);
+                    const uint32_t cfg_in_o = uniform_u32(s.cfg_in_o);
+                    const uint32_t cfg_out_o = uniform_u32(s.cfg_out_o);
+                    const uint32_t total_blk_cur = uniform_u32(s.cfg_total_blk);
+                    const uint32_t routed_stride_cur = uniform_u32(s.cfg_routed_stride);
+                    const uint32_t p1_splits_cur = uniform_u32(s.cfg_p1_splits);
+                    const uint32_t cfg_fl = uniform_u32(s.cfg_flags);
+                    const uint32_t cfg_m = cfg_fl & 0xFFu;
+                    const bool is_linear = (cfg_m == kGemmLinear);
+                    const bool is_linear_pack = (cfg_m == kGemmLinearPack);
+                    const bool is_moe_shared_p1 = (cfg_m == kGemmMoeSharedP1);
+                    const bool is_moe_p1 = (cfg_m == kGemmMoeP1);
+                    const bool is_moe_p2 = (cfg_m == kGemmMoeP2);
+                    const bool routed_exl3_cur = (cfg_fl & 0x100u) != 0u;
+                    const uint32_t iter_end_u = uniform_u32(s.cfg_iter_end);
+#else
                 const uint32_t iter_end_u = iter_end;
                 for (uint32_t t_idx = cta; t_idx < iter_end_u; t_idx += active_grid_size()) {
                     const uint32_t cfg_w = w_idx;
@@ -1231,6 +1275,7 @@ __device__ __forceinline__ void qwen4_flashnext_decode_body(
                     const uint32_t cfg_ln = lin_n;
                     const uint32_t cfg_in_o = lin_in_off;
                     const uint32_t cfg_out_o = lin_out_off;
+#endif
                     uint32_t task_w = cfg_w;
                     uint32_t task_exp = 0u;
                     uint32_t task_nb = 0u;
@@ -1570,12 +1615,21 @@ __device__ __forceinline__ void qwen4_flashnext_decode_body(
 
                 grid_barrier(args.ctrl, s.base_epoch, tid);
 
+#if defined(SHELF_GPU_MCU_HSACO)
+                const uint32_t post_ks = uniform_u32(s.cfg_ks);
+                if ((uniform_u32(s.cfg_flags) & 0xFFu) == kGemmLinear && post_ks > 1u) {
+                    const uint32_t post_nb = uniform_u32(s.cfg_nb);
+                    const uint32_t post_ln = uniform_u32(s.cfg_ln);
+                    const uint32_t post_w = uniform_u32(s.cfg_w);
+                    const uint32_t post_out_o = uniform_u32(s.cfg_out_o);
+#else
                 const uint32_t post_ks = lin_ksplits;
                 if (is_linear && post_ks > 1u) {
                     const uint32_t post_nb = lin_nblocks;
                     const uint32_t post_ln = lin_n;
                     const uint32_t post_w = w_idx;
                     const uint32_t post_out_o = lin_out_off;
+#endif
                     bf16_t* post_out = (post_out_o == kExtFinalOut) ? args.final_hidden_out : sc_bf16(post_out_o);
                     if (cta < post_nb) {
                         if (tid < 128u) {

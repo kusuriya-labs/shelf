@@ -153,6 +153,20 @@ struct alignas(16) FlashNextSharedMem {
     uint32_t cta_lds;
     uint32_t tile;
     uint32_t aborted;
+#if defined(SHELF_GPU_MCU_HSACO)
+    uint32_t cfg_w;
+    uint32_t cfg_nb;
+    uint32_t cfg_kc;
+    uint32_t cfg_ks;
+    uint32_t cfg_ln;
+    uint32_t cfg_in_o;
+    uint32_t cfg_out_o;
+    uint32_t cfg_iter_end;
+    uint32_t cfg_total_blk;
+    uint32_t cfg_routed_stride;
+    uint32_t cfg_p1_splits;
+    uint32_t cfg_flags;
+#endif
     int32_t sel_expert[kTopK];
     alignas(16) float red[256];
     union {
@@ -286,6 +300,20 @@ struct alignas(16) FlashNextVerifySharedMem {
     uint32_t cta_lds;
     uint32_t tile;
     uint32_t aborted;
+#if defined(SHELF_GPU_MCU_HSACO)
+    uint32_t cfg_w;
+    uint32_t cfg_nb;
+    uint32_t cfg_kc;
+    uint32_t cfg_ks;
+    uint32_t cfg_in_o;
+    uint32_t cfg_out_o;
+    uint32_t cfg_in_ms;
+    uint32_t cfg_out_ms;
+    uint32_t cfg_flags;
+    uint32_t cfg_total_tasks;
+    uint32_t cfg_p1_blk;
+    uint32_t cfg_p1_sp;
+#endif
     alignas(16) float red[256];
     union {
         struct {

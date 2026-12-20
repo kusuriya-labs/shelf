@@ -349,9 +349,10 @@ struct McuFlashNextRuntime {
         std::array<mcu::McuPlanNode, krn::kQwen4FlashNextMcuPlanNodes> h_plan{};
         std::array<mcu::McuKernargSourceDesc, krn::kQwen4FlashNextMcuPlanNodes> h_srcs{};
 
-        const uint32_t kHwBar =
-            mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable | mcu::kMcuNodeForceBarrier;
-        const uint32_t kHwBarSig = kHwBar | mcu::kMcuNodeChainSignal;
+        const uint32_t kHwBar = mcu::kMcuNodeDispatch;
+        const uint32_t kHwBarSig =
+            mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable |
+            mcu::kMcuNodeForceBarrier | mcu::kMcuNodeChainSignal;
         const uint32_t kChain = mcu::kMcuNodeDispatch | mcu::kMcuNodeChainCapable;
         const uint32_t kChainSig = kChain | mcu::kMcuNodeChainSignal;
 
@@ -464,7 +465,7 @@ struct McuFlashNextRuntime {
         fspec.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
         fspec.chain_max_rows = 32u;
         fspec.queue_ahead_depth = 32u;
-        fspec.doorbell_batch = 1u;
+        fspec.doorbell_batch = 8u;
         if (const Status st = session.create_and_configure_fsm(fspec); !st.ok()) {
             (void)shutdown();
             return st;
@@ -811,12 +812,19 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
 
     const bool burst_has_ctx_slots =
         (burst_ctx != nullptr && burst_ctx->scheduled_requests != nullptr);
+    const bool burst_identity_ok =
+        (burst_ctx == nullptr)
+            ? (chained_lm_head != nullptr &&
+               chained_lm_head->output_row_indices == nullptr &&
+               chained_lm_head->output_hidden_out == nullptr)
+            : (burst_ctx->role == ExecutionRole::Decode &&
+               burst_ctx->actual_rows == args.rows &&
+               burst_ctx->actual_outputs == args.rows);
     if (use_chain && burst != nullptr &&
         (burst_has_ctx_slots || args.slots != nullptr) &&
         burst->max_burst_steps >= 2u &&
         args.rows == chained_lm_head->rows &&
-        chained_lm_head->output_row_indices == nullptr &&
-        chained_lm_head->output_hidden_out == nullptr) {
+        burst_identity_ok) {
         const uint32_t rows = args.rows;
         const bool need_ple = (args.ple_external != nullptr);
         bool ple_ok = !need_ple;
@@ -920,8 +928,8 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
             auto& ex = rt->host_args->lm_exl3_args;
             ex = krn::Qwen4FlashNextMcuLmHeadExl3Args{};
             ex.hidden = chained_lm_head->hidden;
-            ex.output_hidden_out = chained_lm_head->output_hidden_out;
-            ex.output_row_indices = chained_lm_head->output_row_indices;
+            ex.output_hidden_out = use_burst ? nullptr : chained_lm_head->output_hidden_out;
+            ex.output_row_indices = use_burst ? nullptr : chained_lm_head->output_row_indices;
             ex.trellis = chained_lm_head->trellis;
             ex.suh = chained_lm_head->suh;
             ex.svh = chained_lm_head->svh;
@@ -942,10 +950,10 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
             auto& lm = rt->host_args->lm_args;
             lm = krn::Qwen4FlashNextMcuLmHeadArgs{};
             lm.hidden = chained_lm_head->hidden;
-            lm.output_hidden_out = chained_lm_head->output_hidden_out;
+            lm.output_hidden_out = use_burst ? nullptr : chained_lm_head->output_hidden_out;
             lm.codes = chained_lm_head->codes;
             lm.scales = chained_lm_head->scales;
-            lm.output_row_indices = chained_lm_head->output_row_indices;
+            lm.output_row_indices = use_burst ? nullptr : chained_lm_head->output_row_indices;
             lm.block_max_val = rt->dev_lm_block_val;
             lm.block_max_id = rt->dev_lm_block_id;
             lm.rows = chained_lm_head->rows;

@@ -12,8 +12,14 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     set(_inc "${CMAKE_CURRENT_BINARY_DIR}/gen/shelf_gpu_mcu_${name}_hsaco.inc")
     set_property(GLOBAL APPEND PROPERTY SHELF_MCU_IMAGES "${_hsaco}")
     set(_optimization -O3)
+    set(_extra_flags "")
     if(name STREQUAL "micro_fsm")
         set(_optimization -Os)
+    elseif(name STREQUAL "qwen4_flashnext_verify")
+        # Prevent MachineLICM from hoisting constant LDS addresses out of the
+        # 48-layer persistent switch(pc) loop so all 9 variants stay at
+        # VGPR<=120 (12 waves/EU, shared_wgp=1, active_grid=128) with 0 spill.
+        list(APPEND _extra_flags -mllvm -disable-machine-licm=true)
     endif()
     if("${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h" IN_LIST ARGN)
         list(APPEND ARGN "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h")
@@ -25,6 +31,7 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
             --cuda-device-only
             --no-gpu-bundle-output
             ${_optimization}
+            ${_extra_flags}
             -DNDEBUG
             -DSHELF_GPU_MCU_HSACO=1
             -std=c++20

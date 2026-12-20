@@ -403,16 +403,20 @@ __device__ __forceinline__ void hc_down_wmma_m(
                 d1[0] = w1.x; d1[1] = w1.y;
                 __builtin_amdgcn_wave_barrier();
                 const uint8_t* wl_row = wc_lds + lane_low4 * kWLdsStride;
-                const short8_t aw0 = load_i8_as_bf16_wmma_frag(wl_row, 0u, k_half);
-                const short8_t aw1 = load_i8_as_bf16_wmma_frag(wl_row, 16u, k_half);
                 const float sw = f16_bits_to_f32(ws_row[g]);
-                const short8_t bx0 = m_ok ? load_bf16_wmma_frag_g(xrow, ks0, k_half)
-                                          : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
-                const short8_t bx1 = m_ok ? load_bf16_wmma_frag_g(xrow, ks1, k_half)
-                                          : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
                 f32x8_t ga{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx0, aw0, ga);
-                ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx1, aw1, ga);
+                {
+                    const short8_t aw0 = load_i8_as_bf16_wmma_frag(wl_row, 0u, k_half);
+                    const short8_t bx0 = m_ok ? load_bf16_wmma_frag_g(xrow, ks0, k_half)
+                                              : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx0, aw0, ga);
+                }
+                {
+                    const short8_t aw1 = load_i8_as_bf16_wmma_frag(wl_row, 16u, k_half);
+                    const short8_t bx1 = m_ok ? load_bf16_wmma_frag_g(xrow, ks1, k_half)
+                                              : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx1, aw1, ga);
+                }
 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j) acc[j] += ga[j] * sw;
             }
@@ -535,16 +539,20 @@ __device__ __forceinline__ void hc_up_mix_wmma_m(
                 d1[0] = w1.x; d1[1] = w1.y;
                 __builtin_amdgcn_wave_barrier();
                 const uint8_t* wl_row = wc_lds + lane_low4 * kWLdsStride;
-                const short8_t aw0 = load_i8_as_bf16_wmma_frag(wl_row, 0u, k_half);
-                const short8_t aw1 = load_i8_as_bf16_wmma_frag(wl_row, 16u, k_half);
                 const float sw = f16_bits_to_f32(ws_row[g]);
-                const short8_t bx0 = m_ok ? load_bf16_wmma_frag_g(xrow, ks0, k_half)
-                                          : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
-                const short8_t bx1 = m_ok ? load_bf16_wmma_frag_g(xrow, ks1, k_half)
-                                          : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
                 f32x8_t ga{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-                ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx0, aw0, ga);
-                ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx1, aw1, ga);
+                {
+                    const short8_t aw0 = load_i8_as_bf16_wmma_frag(wl_row, 0u, k_half);
+                    const short8_t bx0 = m_ok ? load_bf16_wmma_frag_g(xrow, ks0, k_half)
+                                              : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx0, aw0, ga);
+                }
+                {
+                    const short8_t aw1 = load_i8_as_bf16_wmma_frag(wl_row, 16u, k_half);
+                    const short8_t bx1 = m_ok ? load_bf16_wmma_frag_g(xrow, ks1, k_half)
+                                              : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx1, aw1, ga);
+                }
 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j) acc[j] += ga[j] * sw;
             }
@@ -1246,38 +1254,46 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
     }
     grid_barrier(args.ctrl, s.base_epoch, tid);
 
-    uint32_t h_phase = 0u;
+    // Bitmask: bit0=h_phase, bit1=skip_next_hc_rmsnorm, bit2=skip_hc_mix,
+    // bit3=skip_mlp_rmsnorm, bit4=gdn_tp4_split4, bit5=qsa_tp4_split, bit6=shared_split10.
+    uint32_t loop_flags = 0u;
     auto h_cur_off = [&]() -> size_t {
-        return (h_phase == 0u) ? kQwen4FlashNextVerifyOffHyperA : kQwen4FlashNextVerifyOffHyperB;
+        return ((loop_flags & 1u) == 0u) ? kQwen4FlashNextVerifyOffHyperA : kQwen4FlashNextVerifyOffHyperB;
     };
     auto h_nxt_off = [&]() -> size_t {
-        return (h_phase == 0u) ? kQwen4FlashNextVerifyOffHyperB : kQwen4FlashNextVerifyOffHyperA;
+        return ((loop_flags & 1u) == 0u) ? kQwen4FlashNextVerifyOffHyperB : kQwen4FlashNextVerifyOffHyperA;
     };
-    bool skip_next_hc_rmsnorm = false;
+    auto flg = [&](uint32_t bit) -> bool { return (loop_flags & bit) != 0u; };
+    auto set_flg = [&](uint32_t bit, bool v) {
+        if (v) loop_flags |= bit;
+        else loop_flags &= ~bit;
+    };
     constexpr uint32_t kExtPleIn = 0xFFFFFFFEu;
 
     for (uint32_t li = 0u; li <= args.layer_count; ++li) {
-        const bool is_final_mixer = (li == args.layer_count);
         const uint32_t layer_tid = (kKvDType == KVCacheDType::ROTG4) ? vector_live_u32(tid) : tid;
         if (layer_tid < sizeof(Qwen4FlashNextLayerDesc) / 4u) {
             const uint32_t* src_ld = reinterpret_cast<const uint32_t*>(
-                args.layers + (is_final_mixer ? 0u : li));
+                args.layers + ((li == args.layer_count) ? 0u : li));
             reinterpret_cast<uint32_t*>(s.ld_buf)[layer_tid] = src_ld[layer_tid];
         }
         if (tid == 0u) s.cta_lds = blockIdx.x;
         lds_barrier();
 
-        uint32_t pc = is_final_mixer ? 11u
+        uint32_t pc = (li == args.layer_count) ? 11u
             : (ld.has_ple != 0u && args.ple_external != nullptr ? 0u : 3u);
-        bool skip_hc_mix = false;
-        bool skip_mlp_rmsnorm = false;
-        bool gdn_tp4_split4 = false;
-        bool qsa_tp4_split = false;
-        bool shared_split10 = false;
+        loop_flags &= 3u;
 
         for (;;) {
+#if defined(SHELF_GPU_MCU_HSACO)
+            asm volatile("" ::: "memory");
+            const uint32_t cta = scalar_live_u32(s.cta_lds);
+            const uint32_t m_p = scalar_live_u32(args.rows);
+#else
             const uint32_t cta = scalar_live_u32(s.cta_lds);
             const uint32_t m_p = scalar_live_u32(m_count);
+#endif
+            const bool is_final_mixer = (li == args.layer_count);
             const uint32_t p_tid = vector_live_u32(tid);
             GemmMode gemm_mode = kGemmNone;
             uint32_t w_idx = runtime::kNoWeight;
@@ -1296,19 +1312,19 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                 case 2u:
                     run_ple_tail_verify(args, ld, sc_bf16(h_cur_off()), sc_bf16(h_nxt_off()),
                                         m_p, s.base_epoch, s, cta, p_tid);
-                    h_phase ^= 1u;
-                    skip_next_hc_rmsnorm = false;
+                    loop_flags ^= 1u;
+                    set_flg(2u, false);
                     pc = 3u;
                     continue;
                 case 3u:
-                    if (!skip_next_hc_rmsnorm) {
+                    if (!flg(2u)) {
                         rmsnorm_strided_groups_m(
                             sc_bf16(h_cur_off()), kW,
                             static_cast<const bf16_t*>(args.params[ld.p_attn_hc_norm].device_ptr),
                             sc_bf16(kQwen4FlashNextVerifyOffNormed), kW,
                             m_p, kHc, kH, args.eps, args.ctrl, s.base_epoch, s, cta, p_tid);
                     }
-                    skip_next_hc_rmsnorm = false;
+                    set_flg(2u, false);
                     w_idx = ld.w_attn_hc_down;
                     if (!is_hc_fast_enc(args.weights[w_idx].format)) {
                         hc_inject_direct_m(args.weights[ld.w_attn_hc_inject],
@@ -1332,7 +1348,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                     gemm_mode = kGemmLinear;
                     break;
                 case 5u: {
-                    if (!skip_hc_mix) {
+                    if (!flg(4u)) {
                         for (uint32_t idx = cta; idx < m_p * 10u; idx += active_grid_size()) {
                             const uint32_t m = idx / 10u;
                             const uint32_t i = (idx - m * 10u) * kThreads + p_tid;
@@ -1348,7 +1364,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                         }
                         grid_barrier(args.ctrl, s.base_epoch, p_tid);
                     }
-                    skip_hc_mix = false;
+                    set_flg(4u, false);
                     lin_in_off = kQwen4FlashNextVerifyOffMixed;
                     if (ld.is_gdn) {
 
@@ -1385,7 +1401,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                             }
                         }
                         pq_count = 40u * m_p;
-                        gdn_tp4_split4 =
+                        const bool gdn_s4_v =
                             (kTpSize == 4u || kTpSize == 2u) &&
                             args.weights[ld.w_attn0].format != kEncBf16 &&
                             args.weights[ld.w_attn1].format != kEncBf16 &&
@@ -1393,9 +1409,10 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                             args.weights[ld.w_attn1].rows == (kTpSize == 4u ? 1536u : 3072u) &&
                             args.weights[ld.w_attn0].cols == kH &&
                             args.weights[ld.w_attn1].cols == kH;
+                        set_flg(16u, gdn_s4_v);
                     } else {
                         pq_count = 80u * m_p;
-                        qsa_tp4_split =
+                        const bool qsa_sp_v =
                             (kTpSize == 4u || kTpSize == 2u) &&
                             args.weights[ld.w_attn0].format != kEncBf16 &&
                             args.weights[ld.w_attn1].format != kEncBf16 &&
@@ -1409,12 +1426,16 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                             args.weights[ld.w_attn1].cols == kH &&
                             args.weights[ld.w_attn2].cols == kH &&
                             args.weights[ld.w_attn4].cols == kH;
+                        set_flg(32u, qsa_sp_v);
                     }
                     gemm_mode = kGemmLinearPack;
                     break;
                 }
                 case 9u:
                     if (ld.is_gdn) {
+#if defined(SHELF_GPU_MCU_HSACO)
+                        asm volatile("" ::: "memory");
+#endif
                         run_gdn_core_verify<kTpSize>(
                             args, ld, m_p, s.base_epoch, s,
                             scalar_live_u32(cta), vector_live_u32(p_tid));
@@ -1422,7 +1443,9 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                         lin_in_off = kQwen4FlashNextVerifyOffUnion + kQwen4FlashNextVerifyGdnOffGated;
                         lin_in_m_stride = static_cast<uint32_t>(kQwen4FlashNextVerifyGdnTokStride / 2u);
                     } else {
-
+#if defined(SHELF_GPU_MCU_HSACO)
+                        asm volatile("" ::: "memory");
+#endif
                         uint64_t active_lo = 0ull, active_hi = 0ull;
                         for (uint32_t m = 0u; m < m_p; ++m) {
                             if (m < 8u) active_lo |= static_cast<uint64_t>(m) << (m * 8u);
@@ -1516,13 +1539,13 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                                                normed, b0, b1, b2, args.eps, s, p_tid);
                     }
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
-                    h_phase ^= 1u;
-                    skip_mlp_rmsnorm = true;
+                    loop_flags ^= 1u;
+                    set_flg(8u, true);
                     pc = 11u;
                     continue;
                 }
                 case 11u: {
-                    if (is_final_mixer && args.wide_hidden_out != nullptr && !skip_next_hc_rmsnorm) {
+                    if (is_final_mixer && args.wide_hidden_out != nullptr && !flg(2u)) {
                         for (uint32_t idx = cta; idx < m_p * 40u; idx += active_grid_size()) {
                             const uint32_t m = idx / 40u;
                             const uint32_t c = (idx - m * 40u) * kThreads + p_tid;
@@ -1530,15 +1553,15 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                         }
                     }
                     const uint32_t pn = is_final_mixer ? args.p_mixer_norm : ld.p_mlp_hc_norm;
-                    if (!skip_mlp_rmsnorm && !skip_next_hc_rmsnorm) {
+                    if (!flg(8u) && !flg(2u)) {
                         rmsnorm_strided_groups_m(
                             sc_bf16(h_cur_off()), kW,
                             static_cast<const bf16_t*>(args.params[pn].device_ptr),
                             sc_bf16(kQwen4FlashNextVerifyOffNormed), kW,
                             m_p, kHc, kH, args.eps, args.ctrl, s.base_epoch, s, cta, p_tid);
                     }
-                    skip_mlp_rmsnorm = false;
-                    skip_next_hc_rmsnorm = false;
+                    set_flg(8u, false);
+                    set_flg(2u, false);
                     w_idx = is_final_mixer ? args.w_mixer_down : ld.w_mlp_hc_down;
                     if (!is_final_mixer && !is_hc_fast_enc(args.weights[w_idx].format)) {
                         hc_inject_direct_m(args.weights[ld.w_mlp_hc_inject],
@@ -1563,7 +1586,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                     gemm_mode = kGemmLinear;
                     break;
                 case 13u: {
-                    if (!skip_hc_mix) {
+                    if (!flg(4u)) {
                         bf16_t* mixed_dst = is_final_mixer
                             ? args.final_hidden_out
                             : sc_bf16(kQwen4FlashNextVerifyOffMixed);
@@ -1581,7 +1604,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                         }
                         grid_barrier(args.ctrl, s.base_epoch, p_tid);
                     }
-                    skip_hc_mix = false;
+                    set_flg(4u, false);
                     if (is_final_mixer) {
                         pc = 99u;
                         break;
@@ -1679,7 +1702,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                         }
                     }
 
-                    if (shared_split10) {
+                    if (flg(64u)) {
                         const uint32_t sh_rows = args.weights[ld.w_shared_gate_proj].rows;
                         const uint32_t sh_nb = sh_rows >> 7u;
                         if (cta < 2u * sh_nb) {
@@ -1711,7 +1734,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                                 s.u.exl3.accum, 128u, svh + nb * 128u, dst_sh, nb << 7u, m_p, s, p_tid);
                         }
                     }
-                    shared_split10 = false;
+                    set_flg(64u, false);
                     (void)ucnt;
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
                     gemm_mode = kGemmMoeP1;
@@ -1902,7 +1925,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                             }
                         }
                     }
-                    skip_next_hc_rmsnorm = !next_has_ple;
+                    set_flg(2u, !next_has_ple);
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
                     if (ld.tap_index < kQwen4FlashNextMaxTaps &&
                         args.tap_outputs[ld.tap_index] != nullptr) {
@@ -1918,7 +1941,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                         }
                         grid_barrier(args.ctrl, s.base_epoch, p_tid);
                     }
-                    h_phase ^= 1u;
+                    loop_flags ^= 1u;
                     pc = 99u;
                     break;
                 }
@@ -1971,6 +1994,9 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                 grid_barrier(args.ctrl, s.base_epoch, p_tid);
             }
 
+#if defined(SHELF_GPU_MCU_HSACO)
+            asm volatile("" ::: "memory");
+#endif
             if (is_linear && is_hc_fast_enc(args.weights[w_idx].format)) {
                 const auto& lw = args.weights[w_idx];
                 if (lw.rows == kLow && lw.cols == kW) {
@@ -1989,7 +2015,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                         : sc_bf16(kQwen4FlashNextVerifyOffMixed);
                     hc_up_mix_wmma_m(lw, lin_in, sc_bf16(kQwen4FlashNextVerifyOffNormed),
                                      mixed_out, m_p, s, cta, p_tid);
-                    skip_hc_mix = true;
+                    set_flg(4u, true);
                     grid_barrier(args.ctrl, s.base_epoch, p_tid);
                     if (pc == 12u && is_final_mixer) {
                         pc = 99u;
@@ -2006,7 +2032,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
 
                 const bool has_sh = (ld.w_shared_gate_proj != runtime::kNoWeight);
                 const uint32_t sh_rows = has_sh ? args.weights[ld.w_shared_gate_proj].rows : 0u;
-                shared_split10 =
+                const bool sh_sp10_v =
                     has_sh &&
                     args.weights[ld.w_shared_gate_proj].format != kEncBf16 &&
                     args.weights[ld.w_shared_up_proj].format != kEncBf16 &&
@@ -2014,10 +2040,11 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                     args.weights[ld.w_shared_gate_proj].cols == kH &&
                     args.weights[ld.w_shared_up_proj].rows == sh_rows &&
                     args.weights[ld.w_shared_up_proj].cols == kH;
+                set_flg(64u, sh_sp10_v);
                 if (cta == 0u) {
                     group_verify_routes(*args.verify_ctrl, s.u.routes,
                                         args.weights[ld.w_gate_experts], m_p, p_tid);
-                } else if (has_sh && shared_split10) {
+                } else if (has_sh && flg(64u)) {
                     const uint32_t sh_nb = sh_rows >> 7u;
                     const uint32_t half_sh = 10u * sh_nb;
                     if (cta <= 2u * half_sh) {
@@ -2108,8 +2135,8 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                 const uint32_t moe_p1_splits = routed_p1_exl3
                     ? ((p1_tot_blk <= 16u) ? 4u : ((p1_tot_blk <= 32u) ? 2u : 1u))
                     : 1u;
-                const bool pack_gdn_s4 = (is_linear_pack && pc == 5u && ld.is_gdn && gdn_tp4_split4);
-                const bool pack_qsa_sp = (is_linear_pack && pc == 5u && !ld.is_gdn && qsa_tp4_split);
+                const bool pack_gdn_s4 = (is_linear_pack && pc == 5u && ld.is_gdn && flg(16u));
+                const bool pack_qsa_sp = (is_linear_pack && pc == 5u && !ld.is_gdn && flg(32u));
                 if (is_linear) {
                     lin_nblocks = args.weights[w_idx].rows >> 7u;
                     lin_kchunks = args.weights[w_idx].cols >> 7u;
@@ -2137,6 +2164,40 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                     total_tasks = args.verify_ctrl->unique_count * 20u + sh_tasks;
                 }
 
+#if defined(SHELF_GPU_MCU_HSACO)
+                if (p_tid == 0u) {
+                    s.cfg_w = w_idx;
+                    s.cfg_nb = lin_nblocks;
+                    s.cfg_kc = lin_kchunks;
+                    s.cfg_ks = lin_ksplits;
+                    s.cfg_in_o = lin_in_off;
+                    s.cfg_out_o = lin_out_off;
+                    s.cfg_in_ms = lin_in_m_stride;
+                    s.cfg_out_ms = lin_out_m_stride;
+                    s.cfg_flags = static_cast<uint32_t>(gemm_mode) |
+                                  (pack_gdn_s4 ? 0x100u : 0u) |
+                                  (pack_qsa_sp ? 0x200u : 0u);
+                    s.cfg_total_tasks = total_tasks;
+                    s.cfg_p1_blk = p1_tot_blk;
+                    s.cfg_p1_sp = moe_p1_splits;
+                }
+                lds_barrier();
+                asm volatile("" ::: "memory");
+                for (uint32_t t_idx = cta; t_idx < uniform_u32(s.cfg_total_tasks); t_idx += active_grid_size()) {
+                    const uint32_t cfg_w = uniform_u32(s.cfg_w);
+                    const uint32_t cfg_nb = uniform_u32(s.cfg_nb);
+                    const uint32_t cfg_kc = uniform_u32(s.cfg_kc);
+                    const uint32_t cfg_ks = uniform_u32(s.cfg_ks);
+                    const uint32_t cfg_in_o = uniform_u32(s.cfg_in_o);
+                    const uint32_t cfg_out_o = uniform_u32(s.cfg_out_o);
+                    const uint32_t cfg_in_ms = uniform_u32(s.cfg_in_ms);
+                    const uint32_t cfg_out_ms = uniform_u32(s.cfg_out_ms);
+                    const uint32_t cfg_flags = uniform_u32(s.cfg_flags);
+                    const uint32_t cfg_mode = cfg_flags & 0xFFu;
+                    const uint32_t p1_tot_blk = uniform_u32(s.cfg_p1_blk);
+                    const uint32_t moe_p1_splits = uniform_u32(s.cfg_p1_sp);
+                    const uint32_t total_tasks_u = uniform_u32(s.cfg_total_tasks);
+#else
                 const uint32_t total_tasks_u = total_tasks;
                 for (uint32_t t_idx = cta; t_idx < total_tasks_u; t_idx += active_grid_size()) {
                     const uint32_t cfg_w = w_idx;
@@ -2151,6 +2212,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                                                (pack_gdn_s4 ? 0x100u : 0u) |
                                                (pack_qsa_sp ? 0x200u : 0u);
                     const uint32_t cfg_mode = static_cast<uint32_t>(gemm_mode);
+#endif
                     uint32_t task_w = cfg_w;
                     uint32_t task_exp = 0u;
                     uint32_t task_nb = 0u;
@@ -2502,6 +2564,18 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                 }
                 grid_barrier(args.ctrl, s.base_epoch, p_tid);
 
+#if defined(SHELF_GPU_MCU_HSACO)
+                const uint32_t post_ks = uniform_u32(s.cfg_ks);
+                const uint32_t post_flags = uniform_u32(s.cfg_flags);
+                const uint32_t post_mode = post_flags & 0xFFu;
+                const uint32_t post_p1_blk = uniform_u32(s.cfg_p1_blk);
+                const uint32_t post_p1_sp = uniform_u32(s.cfg_p1_sp);
+                if (post_mode == kGemmLinear && post_ks > 1u) {
+                    const uint32_t post_nb = uniform_u32(s.cfg_nb);
+                    const uint32_t post_out_ms = uniform_u32(s.cfg_out_ms);
+                    const uint32_t post_w = uniform_u32(s.cfg_w);
+                    bf16_t* post_out = sc_bf16(uniform_u32(s.cfg_out_o));
+#else
                 const uint32_t post_ks = lin_ksplits;
                 const uint32_t post_flags = static_cast<uint32_t>(gemm_mode) |
                                             (pack_gdn_s4 ? 0x100u : 0u) |
@@ -2514,6 +2588,7 @@ __device__ __forceinline__ void qwen4_flashnext_verify_body(
                     const uint32_t post_out_ms = lin_out_m_stride;
                     const uint32_t post_w = w_idx;
                     bf16_t* post_out = sc_bf16(lin_out_off);
+#endif
                     if (cta < post_nb) {
                         const uint32_t warp = p_tid >> 5u;
                         const uint32_t lane = p_tid & 31u;

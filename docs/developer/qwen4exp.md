@@ -486,12 +486,15 @@ M はバッチ内の総トークン行数で、投機検証では要求ごとに
   - `gpu_mcu_qwen4_flashnext_decode.elf.hsaco`（9 バリアント: `BF16` / `ROTG4` / `FP8_E4M3` × `TP=1/2/4`）
   - `gpu_mcu_qwen4_flashnext_verify.elf.hsaco`（9 バリアント: `BF16` / `ROTG4` / `FP8_E4M3` × `TP=1/2/4`）
   - `gpu_mcu_qwen4_flashnext_aux.elf.hsaco`（8 バリアント: `lm_head_int8_w32`・`lm_head_exl3`・`tp_argmax_p2p`・`mtp_batch_rollback`・`mtp_batch_gdn_commit`・`mtp_batch_copy_hidden`・`ple_gather`・`ar_loop_step`）
-- **SE バランス協調グリッド**:
-  - RDNA4（`gfx1201`・32 WGP = 4 SE × 8 WGP）の isolated モードでは SE0 が 7 ワーカー WGP となるため、`gpu_mcu_query_hsaco_kernel_resource` で全 18 協調バリアントの最小 `max_blocks_per_wgp`（4 blocks/WGP）を取得し、`min(session.active_grid(), 4 * 7 * min_blocks_per_wgp) = 112` CTA へ自動整合してデッドロックを防止する。
+- **共有 WGP 128-CTA 協調実行と SE バランス隔離フォールバック**:
+  - MCU 専用 HSACO（`decode` 9 バリアント・`verify` 9 バリアント）は `amdgpu_waves_per_eu(12, 12)` と LDS ステージングにより全 18 バリアントとも `VGPR <= 120`（`12 waves/EU`、`5 blocks/WGP`）・`spill = 0`・`private = 0`・`waterfall = 0`（`gfx1201`/`gfx1200` 両対応、スタンドアロン `SHELF_MCU=0` 経路のカーネルは非変更）を満たし、共有 WGP モード（既定 `SHELF_MCU_SHARED_WGP=1`、`cap = 31*5 + 3 = 158 >= 128`）で全 32 WGP / 64 CU を使う `active_grid = 128` CTA 協調起動を行う。これにより `SHELF_MCU=0`（128 CTA）と同一の split-K 分割および還元順序を保つ。
+  - `SHELF_MCU_SHARED_WGP=0` による専有 1 WGP 隔離モード時は、SE0 が 7 ワーカー WGP となるため `gpu_mcu_query_hsaco_kernel_resource` で全 18 協調バリアントの最小 `max_blocks_per_wgp` を取得し、`min(session.active_grid(), 4 * 7 * min_blocks_per_wgp)` へ自動整合してデッドロックを防止する。
+- **TP=2 行数カットオフの共通化**:
+  - `TP=2` では `SHELF_MCU=0`/`1` 共通で Decode `M <= 3`・Verify `M <= 6` に Megakernel / GPU-MCU を適用し、それ以上の並列バッチ（`c >= 4` Decode 等）は TP Segment Graph 経路へ自動的に切り替える。
 - **4 実行経路**:
   - Path 0（PC 0〜1）: バックボーン単体（非 Greedy・確率サンプリング等）
   - Path 1（PC 2〜6）: 単一ステップ連鎖（バックボーン → `lm_head_int8_w32`/`lm_head_exl3` → `tp_argmax_p2p`）
-  - Path 2（PC 7〜14）: 自律マルチステップ AR バースト（GPU 内 `ple_gather` → バックボーン → 語彙射影 → `tp_argmax_p2p` → `ar_loop_step` → `MtpLoopBranch`）
+  - Path 2（PC 7〜14）: 自律マルチステップ AR バースト（GPU 内 `ple_gather` → バックボーン → 語彙射影 → `tp_argmax_p2p` → `ar_loop_step` → `MtpLoopBranch`、doorbell バッチ `8`）
   - Path 3（PC 15〜18）: 単一およびバッチ MTP 確定（`mtp_batch_rollback` → `mtp_batch_gdn_commit` → `mtp_batch_copy_hidden`）
 
 検証コマンド:

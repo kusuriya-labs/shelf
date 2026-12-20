@@ -28,7 +28,7 @@ __device__ __forceinline__ void mcu_qwen4_flashnext_decode_dispatch(
 }
 
 #define SHELF_FN_MCU_DEC_ENTRY(name, kv, tp) \
-extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8, 12))) \
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12))) \
 void name(const Qwen4FlashNextMegakernelArgs* in_args) { \
     mcu_qwen4_flashnext_decode_dispatch<kv, tp>(in_args); \
 }
