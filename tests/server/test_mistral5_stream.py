@@ -25,6 +25,7 @@ class Compute:
     ids = []
     width = 1
     tail = 0
+    stream_requests = 0
 
     async def shutdown(self):
         pass
@@ -34,6 +35,7 @@ class Compute:
         return {"generated_ids": self.ids, "finish_reason": self.finish}
 
     async def generate_stream(self, prompt, *args, **kwargs):
+        self.stream_requests += 1
         self.options = kwargs
         grammar = kwargs.get("grammar")
         if grammar is not None:
@@ -88,10 +90,11 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
         if stream:
             self.assertEqual(response.status, 200, text)
             lines = [line for line in text.splitlines() if line]
+            self.assertEqual(len(lines), 2, text)
             self.assertEqual(lines[-1], "data: [DONE]")
             payload = json.loads(lines[0].removeprefix("data: "))
         else:
-            self.assertNotEqual(response.status, 200, text)
+            self.assertEqual(response.status, 500, text)
             payload = json.loads(text)
         self.assertEqual(payload["error"]["code"], "tool_parse_failure")
 
@@ -155,28 +158,63 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
                 text = "[TOOL_CALLS]read[ARGS]" + args
                 self.compute.ids = self.tok.encode(text)
                 await self._check(content=text)
-        self.body["tool_choice"] = "required"
-        self.compute.finish = "stop"
-        self.compute.ids = self.tok.encode("read[ARGS]{oops}")
-        for stream in (True, False):
-            with self.subTest(finish="stop", stream=stream):
-                await self._assert_tool_parse_failure(stream)
 
-    async def test_forced_prefix_truncated_nonstream_content_empty(self):
-        self.body.update(tool_choice="required", enable_thinking=False)
+    async def test_forced_invalid_calls(self):
+        named = {"type": "function", "function": {"name": "read"}}
+        for mode, generated, finish in (
+            ("required", "", "stop"),
+            ("required", "read[ARGS]{oops}", "stop"),
+            ("required", "other[ARGS]{}", "stop"),
+            ("required", "other[ARGS]{}", "length"),
+            (named, "[]", "stop"),
+            (named, "{}[TOOL_CALLS]write_file[ARGS]{}", "stop"),
+        ):
+            self.body["tool_choice"] = mode
+            self.compute.ids = self.tok.encode(generated)
+            self.compute.finish = finish
+            for stream in (True, False):
+                with self.subTest(mode=mode, generated=generated, finish=finish, stream=stream):
+                    await self._assert_tool_parse_failure(stream)
+
+    async def test_forced_length(self):
+        named = {"type": "function", "function": {"name": "read"}}
         self.compute.finish = "length"
-        self.compute.ids = self.tok.encode("read[ARGS]{")
-        choice = await self._post(False)
-        content = choice["message"].get("content") or ""
-        self.assertEqual(content, "")
-        self.assertNotIn("[TOOL_CALLS]", content)
+        for mode, generated, calls in (
+            ("required", "", []),
+            ("required", "read[ARGS]{", []),
+            (named, '{"x":', []),
+            (named, '{"x":1}', [("read", {"x": 1})]),
+        ):
+            with self.subTest(mode=mode, generated=generated):
+                self.body["tool_choice"] = mode
+                self.compute.ids = self.tok.encode(generated)
+                await self._check(calls=calls)
 
-    async def test_required_rejects_unknown_name(self):
+    async def test_forced_nonstream_dispatch(self):
         self.body["tool_choice"] = "required"
-        self.compute.ids = self.tok.encode("other[ARGS]{}")
-        for stream in (True, False):
-            with self.subTest(stream=stream):
-                await self._assert_tool_parse_failure(stream)
+        self.compute.ids = self.tok.encode("read[ARGS]{")
+        self.compute.finish = "length"
+        for stop, expected_streams in ((None, 0), ("[TOOL_CALLS]", 1)):
+            with self.subTest(stop=stop):
+                if stop:
+                    self.body["stop"] = stop
+                choice = await self._post(False)
+                self.assertEqual(self.compute.stream_requests, expected_streams)
+                self.assertEqual(choice["finish_reason"], "length")
+                self.assertEqual(choice["message"]["content"], "")
+
+    @unittest.skipUnless(importlib.util.find_spec("xgrammar"), "xgrammar が必要")
+    async def test_strict_forced_truncation_keeps_reasoning(self):
+        self.body.update(tool_choice="required", enable_thinking=True)
+        for tool in self.body["tools"]:
+            tool["function"]["strict"] = True
+            tool["function"]["parameters"]["additionalProperties"] = False
+        self.compute.finish = "length"
+        self.compute.ids = self.tok.encode("検討[/THINK][TOOL_CALLS]read[ARGS]{")
+        for tail in (0, len(self.compute.ids)):
+            with self.subTest(tail=tail):
+                self.compute.tail = tail
+                await self._check(reasoning="検討")
 
     async def test_none_keeps_markers_as_text(self):
         self.body.update(tool_choice="none", enable_thinking=False)

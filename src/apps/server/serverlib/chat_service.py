@@ -714,10 +714,7 @@ class ChatService:
         if self._tekken is not None:
             parser = self._tekken_parser(prepared, request)
             parser.feed_ids(generated_ids)
-            message, _ = parser.finalize()
-            self._validate_forced_calls(request, message["tool_calls"], done.get("finish_reason"))
-            if prepared.tool_prefix:
-                message["content"] = ""
+            message, _ = self._finalize_tekken(parser, request, done)
             return AssistantResult(
                 content=message["content"], tool_calls=message["tool_calls"],
                 finish_reason=map_finish_reason(
@@ -1071,6 +1068,14 @@ class ChatService:
             prefix=prepared.tool_prefix, thinking=prepared.enable_thinking,
             parse_tools=bool(prepared.tools), ignore_eos=request.ignore_eos)
 
+    def _finalize_tekken(self, parser, request: ChatRequest, done: dict):
+        message, events = parser.finalize()
+        self._validate_forced_calls(request, message["tool_calls"], done.get("finish_reason"))
+        if request.tool_choice in ("required", "named") and not message["tool_calls"]:
+            message["content"] = ""
+            events = [event for event in events if event.get("field") != "content"]
+        return message, events
+
     async def _stream_tools(self, prepared: PreparedChat,
                             request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
         if self._tekken is not None:
@@ -1109,14 +1114,10 @@ class ChatService:
                             raise ChatServiceError("compute token stream diverged from done.generated_ids",
                                                    code="compute_error")
                         events = parser.feed_ids(final_ids[len(generated):])
-                        message, final_events = parser.finalize()
+                        message, final_events = self._finalize_tekken(parser, request, done)
                         reasoning_tokens = tracker["reasoning_tokens"] = parser.reasoning_tokens
-                        self._validate_forced_calls(request, message["tool_calls"], done.get("finish_reason"))
-                        if not prepared.tool_prefix:
-                            for item in self._feed_parser(parser, "", state, events + final_events):
-                                yield item
-                        else:
-                            message["content"] = ""
+                        for item in self._feed_parser(parser, "", state, events + final_events):
+                            yield item
                         for item in self._finalize_tool_calls(message, state):
                             yield item
                         break
