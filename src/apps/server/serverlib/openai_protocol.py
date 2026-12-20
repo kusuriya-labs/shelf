@@ -104,6 +104,7 @@ class ChatRequest:
     effort_given: bool = False
     post_thinking: PostThinkingSampling | None = None
     post_thinking_presence_penalty_given: bool = False
+    response_format: dict | None = None
 
 
 def error_body(message: str, *, param: str | None = None,
@@ -250,7 +251,7 @@ def parse_reasoning_close_mode(body: dict) -> str | None:
     return value
 
 
-def parse_tool_choice(value) -> tuple[str, str | None]:
+def parse_tool_choice(value, *, allow_namespaces: bool = False) -> tuple[str, str | None]:
     if value is None:
         return "auto", None
     if isinstance(value, str) and value in ("auto", "none", "required"):
@@ -258,74 +259,87 @@ def parse_tool_choice(value) -> tuple[str, str | None]:
     if isinstance(value, dict) and set(value) == {"type", "function"} and value.get("type") == "function":
         function = value.get("function")
         if isinstance(function, dict) and set(function) == {"name"} and isinstance(function["name"], str) and function["name"]:
-            return "named", function["name"]
+            name = function["name"]
+            pattern = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*" if allow_namespaces else r"[A-Za-z0-9_-]{1,64}"
+            if re.fullmatch(pattern, name):
+                return "named", name
     raise OpenAIProtocolError("invalid tool_choice", param="tool_choice")
 
 
-def normalize_tools(raw_tools, *, required=False) -> list[dict] | None:
+def tool_function_entries(tools) -> list[tuple[str, dict]]:
+    entries = []
+    for tool in tools or []:
+        if tool.get("type") == "namespace":
+            for member in tool.get("tools") or []:
+                function = member.get("function") if isinstance(member, dict) and "function" in member else member
+                if isinstance(function, dict) and isinstance(function.get("name"), str):
+                    entries.append((f"{tool.get('name', '')}.{function['name']}", function))
+        elif isinstance(tool.get("function"), dict) and isinstance(tool["function"].get("name"), str):
+            entries.append((tool["function"]["name"], tool["function"]))
+    return entries
+
+
+def _normalize_function(tool, index: int, *, namespaces: bool = False):
+    fn = tool.get("function") if isinstance(tool, dict) and "function" in tool else tool
+    if fn is tool and isinstance(fn, dict):
+        fn = {key: value for key, value in fn.items() if key != "type"}
+    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+        raise OpenAIProtocolError("tool function name is required", param=f"tools[{index}].function.name")
+    if fn.get("strict") is not None and not isinstance(fn.get("strict"), bool):
+        raise OpenAIProtocolError("strict must be a boolean", param=f"tools[{index}].function.strict",
+                                  code="unsupported_parameter")
+    normalized = {"type": "function", "function": dict(fn)}
+    if fn.get("strict") is True:
+        from .structured_output import validate_tool_schema
+        pattern = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*" if namespaces else r"[A-Za-z0-9_-]{1,64}"
+        if re.fullmatch(pattern, fn["name"]) is None:
+            raise OpenAIProtocolError("invalid function name", param=f"tools[{index}].function.name")
+        validate_tool_schema(fn.get("parameters"), f"tools[{index}].function.parameters")
+    else:
+        normalized["function"].pop("strict", None)
+    return normalized
+
+
+def normalize_tools(raw_tools, *, required=False, allow_namespaces: bool = False) -> list[dict] | None:
     if raw_tools is None:
         return None
-
     if not isinstance(raw_tools, list):
-        raise OpenAIProtocolError(
-            "tools must be an array",
-            param="tools",
-        )
-
+        raise OpenAIProtocolError("tools must be an array", param="tools")
     result = []
-
     for index, tool in enumerate(raw_tools):
         if not isinstance(tool, dict):
-            raise OpenAIProtocolError(
-                "tool must be an object",
-                param=f"tools[{index}]",
-            )
-
+            raise OpenAIProtocolError("tool must be an object", param=f"tools[{index}]")
+        if tool.get("type") == "namespace" and allow_namespaces:
+            name = tool.get("name")
+            members = tool.get("tools")
+            if not isinstance(name, str) or not name or not isinstance(members, list) or not members:
+                raise OpenAIProtocolError("invalid namespace tool", param=f"tools[{index}]")
+            if tool.get("description") is not None and not isinstance(tool["description"], str):
+                raise OpenAIProtocolError("namespace description must be a string", param=f"tools[{index}].description")
+            if tool.get("defer_loading") is not None and not isinstance(tool["defer_loading"], bool):
+                raise OpenAIProtocolError("defer_loading must be a boolean", param=f"tools[{index}].defer_loading")
+            normalized_members = []
+            for member in members:
+                if not isinstance(member, dict):
+                    raise OpenAIProtocolError("namespace member must be an object", param=f"tools[{index}].tools")
+                normalized_members.append(_normalize_function(member, index, namespaces=True))
+            normalized = {"type": "namespace", "name": name, "tools": normalized_members}
+            for key in ("description", "defer_loading"):
+                if key in tool:
+                    normalized[key] = tool[key]
+            result.append(normalized)
+            continue
         if tool.get("type") != "function":
-            raise OpenAIProtocolError(
-                "only function tools are supported",
-                param=f"tools[{index}].type",
-            )
-
-        fn = tool.get("function")
-        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
-            raise OpenAIProtocolError(
-                "tool function name is required",
-                param=f"tools[{index}].function.name",
-            )
-
-        if fn.get("strict") is not None and not isinstance(fn.get("strict"), bool):
-            raise OpenAIProtocolError(
-                "strict must be a boolean",
-                param=f"tools[{index}].function.strict",
-                code="unsupported_parameter",
-            )
-
-        normalized = {
-            "type": "function",
-            "function": dict(fn),
-        }
-        if fn.get("strict") is True:
-            from .structured_output import validate_tool_schema
-            name = fn["name"]
-            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None:
-                raise OpenAIProtocolError("invalid function name", param=f"tools[{index}].function.name")
-            validate_tool_schema(fn.get("parameters"), f"tools[{index}].function.parameters")
-        else:
-            normalized["function"].pop("strict", None)
-        result.append(normalized)
-
+            raise OpenAIProtocolError("only function tools are supported", param=f"tools[{index}].type")
+        result.append(_normalize_function(tool, index))
     if not result:
-        raise OpenAIProtocolError(
-            "tools must not be empty",
-            param="tools",
-        )
-
-    if required or any(t["function"].get("strict") for t in result):
-        names = [t["function"]["name"] for t in result]
-        if (any(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None for name in names)
-                or len(set(names)) != len(names)):
-            raise OpenAIProtocolError("function names must be unique and match [A-Za-z0-9_-]{1,64}", param="tools", code="unsupported_parameter")
+        raise OpenAIProtocolError("tools must not be empty", param="tools")
+    entries = tool_function_entries(result)
+    if required or any(function.get("strict") for _, function in entries):
+        pattern = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*" if allow_namespaces else r"[A-Za-z0-9_-]{1,64}"
+        names = [name for name, _ in entries]
+        if any(re.fullmatch(pattern, name) is None for name in names) or len(set(names)) != len(names):
+            raise OpenAIProtocolError("function names must be unique and valid", param="tools", code="unsupported_parameter")
     return result
 
 
@@ -588,7 +602,8 @@ def parse_chat_request(body: Any,
                        default_presence_penalty: float = 0.0,
                        default_min_p: float = 0.0,
                        default_temperature: float = 0.0,
-                       default_reasoning_effort: str = DEFAULT_REASONING_EFFORT) -> ChatRequest:
+                       default_reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+                       allow_namespaces: bool = False) -> ChatRequest:
     if not isinstance(body, dict):
         raise OpenAIProtocolError("request body must be a JSON object")
 
@@ -622,13 +637,15 @@ def parse_chat_request(body: Any,
     if not isinstance(stream, bool):
         raise OpenAIProtocolError("stream must be a boolean", param="stream")
 
-    tool_choice, forced_tool_name = parse_tool_choice(body.get("tool_choice"))
-    tools = normalize_tools(body.get("tools"), required=tool_choice == "required")
+    tool_choice, forced_tool_name = parse_tool_choice(body.get("tool_choice"), allow_namespaces=allow_namespaces)
+    tools = normalize_tools(body.get("tools"), required=tool_choice == "required", allow_namespaces=allow_namespaces)
     if tool_choice in ("required", "named"):
-        if not tools or (forced_tool_name is not None and forced_tool_name not in {tool["function"]["name"] for tool in tools}):
+        available_names = {name for name, _ in tool_function_entries(tools)}
+        if not tools or (forced_tool_name is not None and forced_tool_name not in available_names):
             raise OpenAIProtocolError("tool_choice requires a matching function in tools", param="tool_choice", code="unsupported_parameter")
         if forced_tool_name is not None:
-            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", forced_tool_name) is None:
+            pattern = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*" if allow_namespaces else r"[A-Za-z0-9_-]{1,64}"
+            if re.fullmatch(pattern, forced_tool_name) is None:
                 raise OpenAIProtocolError("invalid function name", param="tool_choice")
     max_new_tokens = _max_new_tokens(body, inference_budget_tokens)
 
@@ -750,6 +767,7 @@ def parse_chat_request(body: Any,
         preserve_thinking=preserve_thinking,
         response_schema=response_schema,
         template_kwargs=template_kwargs,
+        response_format=fmt,
     )
 
 

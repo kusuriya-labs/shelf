@@ -2,7 +2,7 @@
 
 Shelf Server の Chat Completions は、Qwen3.8 系 chat template の thinking を
 既定で有効にし、思考と回答を別の field で返す。この文書が reasoning の current contract の
-正本である。API 例は [../user/server.md](../user/server.md) に置く。
+正本である。API 例は [../user/server.md](../user/server.md) に置く。MuseGlimmer のチャネル固有 contract は [museglimmer.md](museglimmer.md) を参照する。
 
 ```text
 HTTP request

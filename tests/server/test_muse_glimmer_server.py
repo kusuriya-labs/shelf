@@ -1,0 +1,610 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sys
+from pathlib import Path
+
+import pytest
+from jinja2 import Environment, nodes
+from jinja2.ext import Extension
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "src/apps/server"), str(ROOT / "src/apps/common")]
+
+from serverlib import muse_glimmer as mg
+from serverlib.chat_service import (
+    ChatService, ContentDelta, ReasoningDelta, StreamDone, ToolCallDelta,
+)
+from serverlib.compute_client import ComputeCapabilities
+from serverlib.openai_protocol import (
+    ChatServiceError, OpenAIProtocolError, encode_chat_completion, parse_chat_request,
+)
+
+MODEL_DIR = Path("/home/homelab1/datapool/ai_models/safetensors/Muse-Glimmer-1.5-30B")
+SPECIAL = {
+    "<|begin_of_text|>": 200000,
+    "<|end_of_text|>": 200001,
+    "<|eom|>": 200007,
+    "<|eot|>": 200008,
+    "<|start|>": 200022,
+    "<|message|>": 200023,
+    "<|image|>": 200090,
+    "<|video|>": 200091,
+    "<|patch|>": 200092,
+}
+REVERSE = {value: key for key, value in SPECIAL.items()}
+
+
+class GenerationExtension(Extension):
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(["name:endgeneration"])
+        parser.stream.expect("name:endgeneration")
+        return nodes.CallBlock(self.call_method("_render"), [], [], body).set_lineno(lineno)
+
+    def _render(self, caller):
+        return caller()
+
+
+def _raise_exception(message):
+    raise ValueError(message)
+
+
+def _template_environment():
+    environment = Environment(extensions=[GenerationExtension])
+    environment.globals["raise_exception"] = _raise_exception
+    return environment
+
+
+_TEMPLATE = _template_environment().from_string(
+    (MODEL_DIR / "chat_template.jinja").read_text(encoding="utf-8")
+) if (MODEL_DIR / "chat_template.jinja").is_file() else None
+
+
+class FakeProcessor:
+    _shelf_muse_glimmer = True
+    model_type = "muse_glimmer"
+    vocab_size = 202048
+    model_max_length = 1048576
+    eos_token_id = 200001
+    chat_template = "<atem:function_calls> to=self"
+    config = {"model_type": "muse_glimmer", "architectures": [mg.ARCHITECTURE]}
+
+    def __init__(self, real_template=False):
+        self.real_template = real_template
+        self.last_kwargs = None
+
+    def encode(self, text, add_special_tokens=False):
+        result = []
+        for part in re.split(r"(<\|[^>]+\|>)", text):
+            if part in SPECIAL:
+                result.append(SPECIAL[part])
+            else:
+                result.extend(300000 + ord(char) for char in part)
+        return result
+
+    def decode(self, ids, skip_special_tokens=False):
+        result = []
+        for token in ids:
+            token = int(token)
+            if token in REVERSE and not skip_special_tokens:
+                result.append(REVERSE[token])
+            elif token >= 300000:
+                result.append(chr(token - 300000))
+        return "".join(result)
+
+    def apply_chat_template(self, messages, **kwargs):
+        self.last_kwargs = kwargs
+        if not self.real_template or _TEMPLATE is None:
+            rendered = "<|start|>assistant"
+        else:
+            values = dict(kwargs)
+            values.pop("tokenize", None)
+            values.setdefault("current_date", "2026-12-20")
+            values["bos_token"] = "<|begin_of_text|>"
+            rendered = _TEMPLATE.render(messages=messages, **values)
+        return rendered if not kwargs.get("tokenize", True) else self.encode(rendered)
+
+
+class FakeCompute:
+    def __init__(self, ids, finish="stop", width=1):
+        self.ids = list(ids)
+        self.finish = finish
+        self.width = width
+        self.capabilities = ComputeCapabilities(prefix_cache=False)
+        self.prompt = None
+        self.options = None
+
+    async def shutdown(self):
+        pass
+
+    async def generate(self, prompt, *args, **kwargs):
+        self.prompt = prompt
+        self.options = kwargs
+        return {"generated_ids": self.ids, "finish_reason": self.finish}
+
+    async def generate_stream(self, prompt, *args, **kwargs):
+        self.prompt = prompt
+        self.options = kwargs
+        for offset in range(0, len(self.ids), self.width):
+            batch = self.ids[offset:offset + self.width]
+            if self.width == 1:
+                yield {"token_id": batch[0]}
+            else:
+                yield {"token_ids": tuple(batch)}
+        yield {"done": await self.generate(prompt)}
+
+
+def make_service(ids, *, finish="stop", width=1, real_template=False):
+    processor = FakeProcessor(real_template=real_template)
+    compute = FakeCompute(ids, finish=finish, width=width)
+    service = ChatService(
+        processor, compute, "shelf", 8192, vocab_size=202048,
+        supported_reasoning_efforts=mg.REASONING_EFFORTS, muse_glimmer=True,
+    )
+    return service, compute, processor
+
+
+def request(body, *, allow_namespaces=False):
+    return parse_chat_request(body, supported_efforts=mg.REASONING_EFFORTS,
+                              allow_namespaces=allow_namespaces)
+
+
+def complete(service, body, *, allow_namespaces=False):
+    return asyncio.run(service.complete(request(body, allow_namespaces=allow_namespaces)))
+
+
+def stream(service, body):
+    async def collect():
+        return [event async for event in service.stream(request(body))]
+    return asyncio.run(collect())
+
+
+def base_body(**updates):
+    body = {"model": "shelf", "messages": [{"role": "user", "content": "hello"}]}
+    body.update(updates)
+    return body
+
+
+def tool(name="read", **arguments):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+
+def atem_call(name, arguments):
+    values = []
+    for key, value in arguments.items():
+        if isinstance(value, (dict, list)):
+            rendered = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        elif value is True:
+            rendered = "true"
+        elif value is False:
+            rendered = "false"
+        elif value is None:
+            rendered = "null"
+        else:
+            rendered = str(value)
+        values.append(f'<atem:parameter name="{key}">{rendered}</atem:parameter>\n')
+    return (
+        f" to={name}<|message|><atem:function_calls>\n"
+        f'<atem:invoke name="{name}">\n' + "".join(values)
+        + "</atem:invoke>\n</atem:function_calls><|eom|>"
+    )
+
+
+def parse_text(text, *, tools=None, chunks="chars", finish="stop", **kwargs):
+    processor = FakeProcessor()
+    parser = mg.MuseGlimmerParser(processor, tools=tools, **kwargs)
+    events = []
+    if chunks == "chars":
+        for char in text:
+            events.extend(parser.feed(char))
+    else:
+        events.extend(parser.feed_ids(processor.encode(text)))
+    message, final_events = parser.finalize(finish_reason=finish)
+    events.extend(final_events)
+    return message, parser.reasoning_tokens, events
+
+
+def event_text(events, field):
+    return "".join(event.get("text", "") for event in events
+                   if event.get("type") == "region_chunk" and event.get("field") == field)
+
+
+def test_model_detection_and_real_template_efforts():
+    assert mg.is_muse_glimmer_config({"model_type": "muse_glimmer"})
+    assert mg.is_muse_glimmer_config({"architectures": [mg.ARCHITECTURE]})
+    assert not mg.is_muse_glimmer_config({"model_type": "qwen3", "architectures": ["DFlash2DraftModel"]})
+    processor = FakeProcessor(real_template=True)
+    for effort, number in mg.REASONING_EFFORT_MAP.items():
+        ids = mg.prompt_ids(processor, [{"role": "user", "content": "hello"}], reasoning_effort=effort)
+        rendered = processor.decode(ids)
+        assert f"Reasoning strength: {number}." in rendered
+        assert rendered.endswith("<|start|>assistant")
+    with pytest.raises(ValueError):
+        mg.prompt_ids(processor, [{"role": "user", "content": "hello"}], reasoning_effort="invalid")
+    disabled = mg.prompt_ids(processor, [{"role": "user", "content": "hello"}], enable_thinking=False)
+    assert processor.decode(disabled).endswith("<|start|>assistant")
+
+
+def test_real_template_tool_definitions_and_tool_result_roundtrip():
+    processor = FakeProcessor(real_template=True)
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "read", "description": "Read a file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+        },
+    }]
+    messages = [
+        {"role": "user", "content": "read it"},
+        {"role": "assistant", "reasoning_content": "think", "content": "update",
+         "tool_calls": [{"type": "function", "function": {"name": "read", "arguments": {"path": "a"}}}]},
+        {"role": "tool", "name": "read", "content": "result"},
+    ]
+    ids = mg.prompt_ids(processor, messages, tools=tools)
+    rendered = processor.decode(ids)
+    assert "<atem:function_calls>" in rendered
+    assert "<|start|>assistant to=self<|message|>think<|eom|>" in rendered
+    assert "<|start|>assistant to=commentary<|message|>update<|eom|>" in rendered
+    assert '<atem:invoke name="read">' in rendered
+    assert '<|start|>tool read<|message|><tool_output name="read">' in rendered
+    assert "result\n</tool_output><|eot|>" in rendered
+
+
+def test_channels_and_reasoning_tokens_match_for_chars_and_ids():
+    text = (
+        " to=self<|message|>think<|eom|>"
+        " to=commentary<|message|>update<|eom|>"
+        " to=user<|message|>done<|eot|>"
+    )
+    char_message, _, char_events = parse_text(text)
+    id_message, id_tokens, id_events = parse_text(text, chunks="ids")
+    assert char_message == id_message
+    assert char_message["reasoning_content"] == "think"
+    assert char_message["commentary_content"] == "update"
+    assert char_message["content"] == "updatedone"
+    assert id_tokens == len(FakeProcessor().encode("think"))
+    assert event_text(char_events, "reasoning_content") == "think"
+    assert event_text(id_events, "content") == "updatedone"
+    assert "<|" not in event_text(char_events, "content")
+    assert "<|" not in event_text(char_events, "reasoning_content")
+
+
+def test_atem_single_multiple_nested_json_and_parity():
+    tools = [tool("read"), tool("write")]
+    text = (
+        atem_call("read", {"path": " a ", "count": 2, "enabled": True, "nothing": None})
+        + atem_call("write", {"nested": {"items": [True, None, 3], "text": "x"}})
+        + " to=user<|message|>done<|eot|>"
+    )
+    char_message, _, char_events = parse_text(text, tools=tools)
+    id_message, _, id_events = parse_text(text, tools=tools, chunks="ids")
+    assert char_message == id_message
+    calls = char_message["tool_calls"]
+    assert [call["function"]["name"] for call in calls] == ["read", "write"]
+    assert calls[0]["function"]["arguments"] == {
+        "path": " a ", "count": 2, "enabled": True, "nothing": None,
+    }
+    assert calls[1]["function"]["arguments"]["nested"] == {"items": [True, None, 3], "text": "x"}
+    assert len([event for event in char_events if event.get("field") == "tool_calls"]) == 2
+    assert len([event for event in id_events if event.get("field") == "tool_calls"]) == 2
+
+
+def test_truncated_and_malformed_tool_calls_are_safe():
+    tools = [tool("read")]
+    incomplete = " to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"x\">{"
+    message, _, events = parse_text(incomplete, tools=tools, finish="length")
+    assert message["tool_calls"] == []
+    assert message["content"] == ""
+    assert not any("<atem:" in event.get("text", "") for event in events)
+    with pytest.raises(mg.ToolParseError):
+        parse_text(incomplete, tools=tools, finish="stop")
+    malformed = atem_call("read", {"x": 1}).replace("</atem:invoke>", "")
+    with pytest.raises(mg.ToolParseError):
+        parse_text(malformed, tools=tools, finish="stop")
+    message, _, _ = parse_text(malformed, tools=tools, finish="length")
+    assert message["tool_calls"] == []
+
+
+def test_service_stream_and_nonstream_parity_and_wire_encoding():
+    text = (
+        " to=self<|message|>think<|eom|>"
+        " to=commentary<|message|>update<|eom|>"
+        + atem_call("read", {"x": 1})
+        + " to=user<|message|>done<|eot|>"
+    )
+    tools = [tool("read")]
+    service, compute, _ = make_service(FakeProcessor().encode(text), width=1)
+    body = base_body(tools=tools)
+    result = complete(service, body)
+    events = stream(service, body)
+    assert result.content == "updatedone"
+    assert result.reasoning_content == "think"
+    assert result.reasoning_tokens == len(FakeProcessor().encode("think"))
+    assert result.finish_reason == "tool_calls"
+    assert "".join(event.text for event in events if isinstance(event, ContentDelta)) == result.content
+    assert "".join(event.text for event in events if isinstance(event, ReasoningDelta)) == result.reasoning_content
+    streamed_calls = [event for event in events if isinstance(event, ToolCallDelta)]
+    assert len(streamed_calls) == 1
+    assert json.loads(streamed_calls[0].arguments) == {"x": 1}
+    assert events[-1].reasoning_tokens == result.reasoning_tokens
+    wire = encode_chat_completion(request(body), result, completion_id="id", created=1)
+    message = wire["choices"][0]["message"]
+    assert message["reasoning_content"] == "think"
+    assert message["tool_calls"][0]["function"]["name"] == "read"
+    assert "<|" not in message["content"]
+
+
+def test_forced_tool_choice_and_no_prefix_leakage():
+    tools = [tool("read"), tool("write")]
+    continuation = '<atem:parameter name="x">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>'
+    for choice in ("required", {"type": "function", "function": {"name": "read"}}):
+        service, compute, processor = make_service(FakeProcessor().encode(continuation))
+        body = base_body(tools=tools, tool_choice=choice)
+        req = request(body)
+        prepared = asyncio.run(service.prepare_async(req))
+        if choice == "required":
+            generated = atem_call("read", {"x": 1})
+            compute.ids = FakeProcessor().encode(generated)
+        result = complete(service, body)
+        events = stream(service, body)
+        assert [call["function"]["name"] for call in result.tool_calls] == ["read"]
+        assert not any(isinstance(event, ContentDelta) and prepared.tool_prefix in event.text for event in events)
+        assert not any(isinstance(event, ContentDelta) and "<atem:" in event.text for event in events)
+        if choice != "required":
+            assert prepared.tool_prefix.startswith(" to=read<|message|>")
+            assert processor.decode(compute.prompt).endswith(prepared.tool_prefix)
+
+
+def test_forced_tool_validation_and_length_truncation():
+    tools = [tool("read"), tool("write")]
+    for finish in ("stop", "length"):
+        service, compute, _ = make_service(FakeProcessor().encode(""), finish=finish)
+        body = base_body(tools=tools, tool_choice="required")
+        if finish == "stop":
+            with pytest.raises(ChatServiceError) as error:
+                complete(service, body)
+            assert error.value.code == "tool_parse_failure"
+            with pytest.raises(ChatServiceError):
+                stream(service, body)
+        else:
+            result = complete(service, body)
+            assert result.finish_reason == "length"
+            assert result.tool_calls == []
+            assert result.content == ""
+
+
+def test_tool_choice_none_and_thinking_disabled():
+    text = atem_call("read", {"x": 1}) + " to=user<|message|>ok<|eot|>"
+    service, _, _ = make_service(FakeProcessor().encode(text))
+    body = base_body(tools=[tool("read")], tool_choice="none", enable_thinking=False)
+    result = complete(service, body)
+    assert result.tool_calls == []
+    assert "<atem:" in result.content
+    plain_service, compute, _ = make_service(FakeProcessor().encode("answer<|eot|>"))
+    plain = complete(plain_service, base_body(enable_thinking=False))
+    prepared = asyncio.run(plain_service.prepare_async(request(base_body(enable_thinking=False))))
+    assert prepared.channel_prefix == mg.USER_CHANNEL_PREFIX
+    assert plain.content == "answer"
+    assert plain.reasoning_content == ""
+
+
+def test_strict_tool_schema_validation():
+    strict_tool = tool("read")
+    strict_tool["function"].update({
+        "strict": True,
+        "parameters": {
+            "type": "object", "properties": {"x": {"type": "integer"}},
+            "required": ["x"], "additionalProperties": False,
+        },
+    })
+    text = atem_call("read", {"x": "not-an-integer"})
+    service, _, _ = make_service(FakeProcessor().encode(text))
+    with pytest.raises(ChatServiceError) as error:
+        complete(service, base_body(tools=[strict_tool]))
+    assert error.value.code == "tool_parse_failure"
+
+
+class FakeGrammar:
+    def __init__(self):
+        self.after_reasoning = True
+
+
+class FakeGrammarFactory:
+    def __init__(self):
+        self.schemas = []
+
+    def create(self, schema):
+        self.schemas.append(schema)
+        return FakeGrammar()
+
+
+def test_structured_output_requires_nonthinking_user_channel():
+    service, compute, processor = make_service(FakeProcessor().encode('{"x":1}<|eot|>'))
+    factory = FakeGrammarFactory()
+    service._grammar_factory = factory
+    schema = {
+        "type": "object", "properties": {"x": {"type": "integer"}},
+        "required": ["x"], "additionalProperties": False,
+    }
+    for response_format in (
+        {"type": "json_object"},
+        {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}},
+        {"type": "json_schema", "json_schema": {"name": "empty", "schema": {"type": "object"}}},
+    ):
+        body = base_body(response_format=response_format, enable_thinking=False)
+        result = complete(service, body)
+        assert result.content == '{"x":1}'
+        prepared = asyncio.run(service.prepare_async(request(body)))
+        assert prepared.channel_prefix == mg.USER_CHANNEL_PREFIX
+        assert prepared.grammar.after_reasoning is False
+        assert factory.schemas
+        assert processor.last_kwargs["response_format"]["type"] == response_format["type"]
+    with pytest.raises(OpenAIProtocolError) as error:
+        complete(service, base_body(
+            response_format={"type": "json_object"}, enable_thinking=True))
+    assert error.value.param == "response_format"
+
+
+def test_eom_changes_channel_but_eot_ends_generation():
+    text = (
+        " to=self<|message|>private<|eom|>"
+        " to=commentary<|message|>visible<|eom|>"
+        " to=user<|message|>final<|eot|>"
+        " to=self<|message|>not-emitted<|eom|>"
+    )
+    message, _, events = parse_text(text)
+    assert message["reasoning_content"] == "private"
+    assert message["content"] == "visiblefinal"
+    assert "not-emitted" not in message["content"]
+    assert event_text(events, "content") == "visiblefinal"
+
+
+def test_bare_atem_and_arbitrary_chunk_boundaries():
+    text = (
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        '<atem:parameter name="x">{"a":[1,2]}</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls><|eom|>"
+    )
+    for chunks in ("chars", "ids"):
+        message, _, events = parse_text(text, tools=[tool("read")], chunks=chunks)
+        assert message["tool_calls"][0]["function"]["arguments"] == {"x": {"a": [1, 2]}}
+        assert not any("<atem:" in event.get("text", "") for event in events)
+
+
+def test_tool_result_history_is_preserved_for_next_prompt():
+    service, compute, processor = make_service([])
+    body = base_body(messages=[
+        {"role": "user", "content": "read"},
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_0", "type": "function",
+            "function": {"name": "read", "arguments": "{\"path\":\"a\"}"},
+        }]},
+        {"role": "tool", "tool_call_id": "call_0", "content": "result"},
+    ], tools=[tool("read")])
+    asyncio.run(service.prepare_async(request(body)))
+    assert compute.prompt is None
+    assert processor.last_kwargs["tools"][0]["function"]["name"] == "read"
+
+
+def test_namespace_tools_are_rendered_and_addressed():
+    namespace = {
+        "type": "namespace", "name": "files", "description": "file tools",
+        "tools": [{"type": "function", "function": {
+            "name": "read", "parameters": {"type": "object"},
+        }}],
+    }
+    body = base_body(tools=[namespace])
+    req = request(body, allow_namespaces=True)
+    assert req.tools[0]["type"] == "namespace"
+    processor = FakeProcessor(real_template=True)
+    ids = mg.prompt_ids(processor, body["messages"], tools=req.tools)
+    assert "files.read" in processor.decode(ids)
+    service, _, _ = make_service(FakeProcessor().encode(atem_call("files.read", {"x": 1})))
+    result = complete(service, body, allow_namespaces=True)
+    assert result.tool_calls[0]["function"]["name"] == "files.read"
+
+
+def test_bare_invoke_and_ignore_eos():
+    text = '<atem:invoke name="read"><atem:parameter name="x">1</atem:parameter></atem:invoke><|eom|>'
+    message, _, _ = parse_text(text, tools=[tool("read")])
+    assert message["tool_calls"][0]["function"]["arguments"] == {"x": 1}
+    continued = " to=user<|message|>first<|eot|> to=user<|message|>second<|eot|>"
+    message, _, _ = parse_text(continued, ignore_eos=True)
+    assert message["content"] == "firstsecond"
+
+
+def test_disabled_thinking_discards_self_channel():
+    text = " to=self<|message|>secret<|eom|> to=user<|message|>answer<|eot|>"
+    message, tokens, _ = parse_text(text, enable_thinking=False)
+    assert message["reasoning_content"] == ""
+    assert message["content"] == "answer"
+    assert tokens == 0
+
+
+def test_named_forced_truncation_does_not_emit_prefix_or_partial_call():
+    tools = [tool("read"), tool("write")]
+    continuation = '<atem:parameter name="x">{"unterminated":'
+    service, _, _ = make_service(FakeProcessor().encode(continuation), finish="length")
+    body = base_body(tools=tools, tool_choice={"type": "function", "function": {"name": "read"}})
+    result = complete(service, body)
+    assert result.finish_reason == "length"
+    assert result.tool_calls == []
+    assert result.content == ""
+    events = stream(service, body)
+    assert not any(isinstance(event, (ContentDelta, ReasoningDelta, ToolCallDelta)) for event in events)
+
+
+def test_forced_invalid_content_is_not_streamed():
+    tools = [tool("read"), tool("write")]
+    for finish in ("stop", "length"):
+        service, _, _ = make_service(FakeProcessor().encode("ordinary answer"), finish=finish)
+        body = base_body(tools=tools, tool_choice="required")
+        events = []
+        try:
+            async def collect():
+                async for event in service.stream(request(body)):
+                    events.append(event)
+            asyncio.run(collect())
+        except ChatServiceError:
+            pass
+        assert not any(isinstance(event, (ContentDelta, ReasoningDelta, ToolCallDelta)) for event in events)
+
+
+def test_forced_nonstream_stop_still_validates():
+    tools = [tool("read"), tool("write")]
+    service, _, _ = make_service(FakeProcessor().encode("ordinary answer"))
+    body = base_body(tools=tools, tool_choice="required", stop="answer")
+    with pytest.raises(ChatServiceError) as error:
+        complete(service, body)
+    assert error.value.code == "tool_parse_failure"
+
+
+def test_service_multiple_parallel_tool_calls():
+    text = atem_call("read", {"x": 1}) + atem_call("write", {"x": 2})
+    service, _, _ = make_service(FakeProcessor().encode(text), width=2)
+    body = base_body(tools=[tool("read"), tool("write")])
+    result = complete(service, body)
+    events = stream(service, body)
+    assert [call["function"]["name"] for call in result.tool_calls] == ["read", "write"]
+    streamed = [event for event in events if isinstance(event, ToolCallDelta)]
+    assert [event.index for event in streamed] == [0, 1]
+    assert [json.loads(event.arguments) for event in streamed] == [{"x": 1}, {"x": 2}]
+
+
+def test_http_chat_completions_and_sse():
+    async def run():
+        from aiohttp.test_utils import TestClient, TestServer
+        from shelf_server import create_app
+
+        text = " to=self<|message|>think<|eom|>" + atem_call("read", {"x": 1})
+        service, compute, _ = make_service(FakeProcessor().encode(text))
+        client = TestClient(TestServer(create_app(service, compute)))
+        await client.start_server()
+        try:
+            body = base_body(tools=[tool("read")])
+            response = await client.post("/v1/chat/completions", json=body)
+            payload = await response.json()
+            assert response.status == 200
+            message = payload["choices"][0]["message"]
+            assert message["reasoning_content"] == "think"
+            assert message["tool_calls"][0]["function"]["name"] == "read"
+            response = await client.post("/v1/chat/completions", json={**body, "stream": True})
+            text = await response.text()
+            assert response.status == 200
+            assert "reasoning_content" in text
+            assert "tool_calls" in text
+            assert text.rstrip().endswith("data: [DONE]")
+        finally:
+            await client.close()
+    asyncio.run(run())

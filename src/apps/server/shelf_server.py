@@ -50,7 +50,7 @@ _bootstrap_paths()
 from shelf_chat import codec  # noqa: E402
 from shelf_chat import tekken  # noqa: E402
 
-from serverlib import anthropic_protocol, openai_protocol, responses_protocol  # noqa: E402
+from serverlib import anthropic_protocol, muse_glimmer, openai_protocol, responses_protocol  # noqa: E402
 from serverlib.anthropic_service import stream_anthropic_message  # noqa: E402
 from serverlib.vision_encoder import (  # noqa: E402
     Qwen4VisionEncoder,
@@ -654,7 +654,8 @@ async def handle_chat_completions(request: web.Request) -> web.Response:
             default_min_p=getattr(service, "default_min_p", 0.0),
             default_temperature=getattr(service, "default_temperature", 0.0),
             default_reasoning_effort=getattr(
-                service, "default_reasoning_effort", codec.DEFAULT_REASONING_EFFORT))
+                service, "default_reasoning_effort", codec.DEFAULT_REASONING_EFFORT),
+            allow_namespaces=getattr(service, "muse_glimmer", False))
 
         if chat.model != service.model_name:
             raise OpenAIProtocolError(
@@ -1824,6 +1825,7 @@ async def _serve(opts) -> int:
     non_reasoning = is_plamo or is_hunyuan_dense
     is_hy4 = model_type == "hy_v4_flash"
     is_mistral5 = model_type == "mistral5"
+    is_muse_glimmer = muse_glimmer.is_muse_glimmer_config(config)
     if not is_mistral5 and opts.mtp_kv_cache_dtype != "auto":
         raise SystemExit("--mtp-kv-cache-dtype は Mistral 5 専用です")
     if is_mistral5:
@@ -1893,6 +1895,8 @@ async def _serve(opts) -> int:
         return 2
     processor = await asyncio.to_thread(
         codec.load_processor, opts.model_dir, max_seq_len=initial_max_seq_len)
+    if is_muse_glimmer:
+        processor._shelf_muse_glimmer = True
     if is_hy4:
         processor._shelf_hy4 = True
         close_ids = processor.encode("</think:opensource>", add_special_tokens=False)
@@ -1900,6 +1904,8 @@ async def _serve(opts) -> int:
             raise SystemExit("Hy4 の思考終了 token が見つかりません")
         processor._shelf_reasoning_close_ids = tuple(close_ids)
         reasoning_capability = {"thinking": True, "effort": True, "close_token": -1}
+    elif is_muse_glimmer:
+        reasoning_capability = muse_glimmer.reasoning_capability()
     elif non_reasoning:
         reasoning_capability = {"thinking": False, "effort": False, "close_token": -1}
     else:
@@ -1929,6 +1935,8 @@ async def _serve(opts) -> int:
         codec.load_processor, opts.model_dir, max_seq_len=initial_max_seq_len)
     if is_hy4:
         prompt_processor._shelf_hy4 = True
+    if is_muse_glimmer:
+        prompt_processor._shelf_muse_glimmer = True
     for attr in ("_shelf_reasoning_capability", "_shelf_reasoning_close_ids", "_shelf_reasoning_soft_close_ids"):
         cached = getattr(processor, attr, None)
         if cached is not None and codec.supports_parallel_prepare(prompt_processor):
@@ -2025,6 +2033,7 @@ async def _serve(opts) -> int:
         supports_reasoning=not non_reasoning,
         vocab_size=int(config.get("text_config", config).get("vocab_size", 0)),
         supported_reasoning_efforts=(
+            muse_glimmer.REASONING_EFFORTS if is_muse_glimmer else
             codec.accepted_reasoning_efforts(processor)
             if not non_reasoning and not is_hy4 else codec.REASONING_EFFORTS),
         default_presence_penalty=default_presence_penalty,
@@ -2032,12 +2041,14 @@ async def _serve(opts) -> int:
         default_temperature=(tekken.MISTRAL5_DEFAULT_TEMPERATURE if is_mistral5 else 0.0),
         default_reasoning_effort=(
             str(reasoning_capability.get("default_effort", tekken.MISTRAL5_DEFAULT_REASONING_EFFORT))
-            if is_mistral5 else codec.DEFAULT_REASONING_EFFORT),
+            if is_mistral5 else muse_glimmer.DEFAULT_REASONING_EFFORT if is_muse_glimmer
+            else codec.DEFAULT_REASONING_EFFORT),
         default_reasoning_budget_tokens=opts.reasoning_budget_tokens,
         default_answer_reserve_tokens=opts.answer_reserve_tokens,
         default_reasoning_close_mode=opts.reasoning_close_mode,
         reasoning_soft_close_tokens=soft_close_tokens,
         vision_encoder=vision_encoder,
+        muse_glimmer=is_muse_glimmer,
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:
@@ -2068,6 +2079,7 @@ async def _serve(opts) -> int:
 
     can_enforce_thinking = (
         not is_hy4
+        and not is_muse_glimmer
         and not non_reasoning
         and bool(reasoning_capability["thinking"])
         and reasoning_capability["close_token"] >= 0
