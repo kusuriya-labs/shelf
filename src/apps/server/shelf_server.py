@@ -1200,6 +1200,25 @@ _SERVER_TIER_TITLES = {
 }
 
 
+class _ServerHelpAction(argparse.Action):
+    def __init__(self, option_strings, dest, all_tiers: bool = False, **kwargs):
+        kwargs.setdefault("default", argparse.SUPPRESS)
+        super().__init__(option_strings, dest, nargs=0, **kwargs)
+        self.all_tiers = all_tiers
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if self.all_tiers:
+            if parser._basic_only:
+                build_server_parser().print_help()
+            else:
+                parser.print_help()
+        elif parser._basic_only:
+            parser.print_help()
+        else:
+            build_server_parser(basic_only=True).print_help()
+        parser.exit()
+
+
 class _ServerArgumentParser(argparse.ArgumentParser):
     def __init__(self, basic_only: bool):
         epilog = "Use --help-all to show Basic, Advanced, and Debug / experimental options." if basic_only else None
@@ -1226,9 +1245,9 @@ class _ServerArgumentParser(argparse.ArgumentParser):
 
 def build_server_parser(basic_only: bool = False):
     parser = _ServerArgumentParser(basic_only=basic_only)
-    parser.add_argument("-h", "--help", action="help", help="show Basic options")
-    if not basic_only:
-        parser.add_argument("--help-all", action="help", help="show all help tiers")
+    parser.add_argument("-h", "--help", action=_ServerHelpAction, help="show Basic options")
+    parser.add_argument("--help-all", action=_ServerHelpAction, all_tiers=True,
+                        help="show all help tiers")
     parser.add_argument("--model-dir", required=True, help="model directory")
     parser.add_argument("--placement", help="Hy4 の expert 配置表")
     parser.add_argument("--engram-dir", help="Hy4 FP8 Engram のディレクトリ")
@@ -1436,12 +1455,6 @@ def build_server_parser(basic_only: bool = False):
 
 def parse_args(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    if "--help-all" in args:
-        build_server_parser().print_help()
-        raise SystemExit(0)
-    if "--help" in args or "-h" in args:
-        build_server_parser(basic_only=True).print_help()
-        raise SystemExit(0)
     parser = build_server_parser()
     opts = parser.parse_args(args)
     if opts.api_key is not None and not _valid_api_key(opts.api_key):
@@ -1555,6 +1568,8 @@ def parse_args(argv=None):
         parser.error("--dflash2-tree-budget must be between 0 and 512")
     if opts.dflash2_tree_budget not in (0, "auto") and not opts.dflash2_model_dir:
         parser.error("--dflash2-tree-budget requires --dflash2-model-dir")
+    if opts.dflash2_radix_topn is not None and not 0 <= opts.dflash2_radix_topn <= (1 << 32) - 1:
+        parser.error("--dflash2-radix-topn must be between 0 and 4294967295")
     if opts.prefix_cache_checkpoints != "auto" and not 1 <= opts.prefix_cache_checkpoints <= 65535:
         parser.error("--prefix-cache-checkpoints must be auto or between 1 and 65535")
     if not 1 <= opts.prefix_cache_max_entries <= 65535:

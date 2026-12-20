@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import importlib.util
 from pathlib import Path
@@ -37,7 +37,7 @@ class TestStartupOptionsHelp(unittest.TestCase):
     def test_server_basic_help(self):
         text = server_help("--help")
         self.assertIn("Basic options:", text)
-        self.assertIn("--help-all", text)
+        self.assertIn("  --help-all", text)
         self.assertIn("--model-dir", text)
         self.assertNotIn("Advanced options:", text)
         self.assertNotIn("--loop-adapter", text)
@@ -64,6 +64,34 @@ class TestStartupOptionsHelp(unittest.TestCase):
         ])
         self.assertEqual(opts.data_parallel, 1)
         self.assertEqual(opts.tensor_parallel, 2)
+
+    def test_help_flag_does_not_replace_missing_option_value(self):
+        for flag in ("--help", "--help-all"):
+            with redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    shelf_server.parse_args(["--model-dir", flag])
+            self.assertEqual(raised.exception.code, 2)
+
+    def test_server_radix_topn_bounds_and_forwarding(self):
+        for value in ("0", "1", "4294967295"):
+            opts = shelf_server.parse_args([
+                "--model-dir", "models/unused",
+                "--dflash2-model-dir", "draft/unused",
+                "--dflash2-radix-topn", value,
+            ])
+            self.assertEqual(opts.dflash2_radix_topn, int(value))
+            argv = shelf_server.build_compute_argv(opts)
+            index = argv.index("--dflash2-radix-topn")
+            self.assertEqual(argv[index + 1], value)
+
+        for value in ("-1", "4294967296", "abc", "1.0"):
+            with redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    shelf_server.parse_args([
+                        "--model-dir", "models/unused",
+                        "--dflash2-radix-topn", value,
+                    ])
+            self.assertEqual(raised.exception.code, 2)
 
     def test_doc_parser_preserves_tiers(self):
         sample = """Basic options:

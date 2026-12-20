@@ -342,6 +342,7 @@ void print_hy4_usage(bool all) {
         {"--repeats N", "generation repeats", shelf::app::CliHelpTier::Advanced},
         {"--batch-size N", "batch size", shelf::app::CliHelpTier::Advanced},
         {"--no-mtp", "disable MTP drafting", shelf::app::CliHelpTier::Advanced},
+        {"--mtp-drafts 0", "disable automatic MTP drafting (only 0 is supported)", shelf::app::CliHelpTier::Advanced},
         {"--presence-penalty P", "presence penalty (only 0 is supported)", shelf::app::CliHelpTier::Advanced},
         {"--dump-logits PATH", "dump logits binary to PATH", shelf::app::CliHelpTier::Debug},
     };
@@ -354,17 +355,6 @@ int compute(int argc, char **argv) {
         if (argc == 1) {
             print_hy4_usage(false);
             return 0;
-        }
-        for (int i = 1; i < argc; ++i) {
-            const std::string_view arg(argv[i]);
-            if (arg == "--help-all") {
-                print_hy4_usage(true);
-                return 0;
-            }
-            if (arg == "--help" || arg == "-h") {
-                print_hy4_usage(false);
-                return 0;
-            }
         }
         bool implicit = std::string_view(argv[1]).starts_with("--");
         std::string_view mode = implicit ? "generate" : argv[1];
@@ -387,6 +377,14 @@ int compute(int argc, char **argv) {
         uint64_t seed = 0;
         for (int i = implicit ? 1 : 2; i < argc;) {
             std::string_view key = argv[i];
+            if (key == "--help-all") {
+                print_hy4_usage(true);
+                return 0;
+            }
+            if (key == "--help" || key == "-h") {
+                print_hy4_usage(false);
+                return 0;
+            }
             if (key == "--resolve-parallel") {
                 resolve_only = true;
                 ++i;

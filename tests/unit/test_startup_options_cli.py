@@ -55,6 +55,10 @@ def main() -> int:
     hy4_all = run([compute, "hy4", "--help-all"])
     check_help(hy4_all, True)
     require("--dump-logits" in hy4_all.stdout, hy4_all.stdout)
+    require("--mtp-drafts 0" in hy4_all.stdout, hy4_all.stdout)
+    hy4_value_help = run([compute, "hy4", "--model-dir", "--help"])
+    require(hy4_value_help.returncode != 0 and "Basic options:" not in hy4_value_help.stdout,
+            hy4_value_help.stdout)
     inkling = run([compute, "inkling2", "--help-all"])
     require(inkling.returncode == 0 and "Positional arguments" in inkling.stdout,
             inkling.stdout)
@@ -81,9 +85,14 @@ def main() -> int:
         require(result.returncode != 0, f"accepted removed option: {command}\n{result.stdout}")
         require("decode-backend" in result.stdout, result.stdout)
 
-    for value in ("0", "1"):
+    for value in ("0", "1", "4294967295"):
         result = run([compute, "--dflash2-radix-topn", value])
         require(result.returncode == 2 and "model-dir required" in result.stdout,
+                result.stdout)
+
+    for value in ("-1", "4294967296", "abc", "1.0", ""):
+        result = run([compute, "--dflash2-radix-topn", value])
+        require(result.returncode == 2 and "bad --dflash2-radix-topn" in result.stdout,
                 result.stdout)
 
     print("startup options CLI tests passed")

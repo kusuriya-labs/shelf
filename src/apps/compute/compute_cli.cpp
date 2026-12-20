@@ -765,12 +765,12 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
             opt.tuning.dflash2_prefill_rows = static_cast<std::uint32_t>(value);
         } else if (std::strcmp(argv[i], "--dflash2-radix-topn") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value > UINT32_MAX) {
+            std::uint32_t value = 0;
+            if (!parse_nonnegative_integer(argv[++i], value)) {
                 fprintf(stderr, "bad --dflash2-radix-topn (expected an unsigned integer)\n");
                 return kComputeParseError;
             }
-            opt.tuning.dflash2_radix_topn = static_cast<std::uint32_t>(value);
+            opt.tuning.dflash2_radix_topn = value;
         } else if (std::strcmp(argv[i], "--tp-transport") == 0 && i + 1 < argc) {
             opt.tuning.tp_transport = argv[++i];
         } else if (std::strcmp(argv[i], "--spec-verify-budget") == 0 && i + 1 < argc) {
