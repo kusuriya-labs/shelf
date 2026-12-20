@@ -76,6 +76,7 @@ public:
         p2p_wait_[rank].layer = layer;
     }
     void abort_p2p_barriers() noexcept;
+    bool p2p_aborted() const noexcept;
     Status finish_p2p_chunk(std::uint32_t rank);
     bool host_barrier_wait();
 

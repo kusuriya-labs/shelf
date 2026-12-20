@@ -982,7 +982,7 @@ async def handle_meta(request: web.Request) -> web.Response:
 
 async def handle_health(request: web.Request) -> web.Response:
     compute = request.app["compute"]
-    alive = compute.is_alive()
+    alive = getattr(compute, "fatal_error", None) is None and compute.is_alive()
     payload: dict = {
         "status": "ok" if alive else "unhealthy",
         "healthy": alive,
@@ -997,7 +997,7 @@ async def handle_health(request: web.Request) -> web.Response:
 
 async def handle_readiness(request: web.Request) -> web.Response:
     compute = request.app["compute"]
-    if not compute.is_alive():
+    if getattr(compute, "fatal_error", None) is not None or not compute.is_alive():
         return web.json_response({"ready": False}, status=503)
     return web.json_response({"ready": True}, status=200)
 
@@ -1779,6 +1779,27 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
     return None
 
 
+async def _watch_compute(compute, stop: asyncio.Event) -> bool:
+    while True:
+        await asyncio.sleep(0.1)
+        try:
+            fatal = getattr(compute, "fatal_error", None)
+            if fatal is not None:
+                _log(f"compute fatal error: {fatal}; shutting down")
+                stop.set()
+                return True
+            if not compute.is_alive():
+                _log("compute process exited; shutting down")
+                stop.set()
+                return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _log(f"compute watcher failed: {exc}; shutting down")
+            stop.set()
+            return True
+
+
 async def _serve(opts) -> int:
     config = _load_model_config(opts.model_dir)
     model_type = config.get("model_type")
@@ -2297,10 +2318,24 @@ async def _serve(opts) -> int:
         except (NotImplementedError, RuntimeError, ValueError):
             pass
 
-    await stop.wait()
+    watcher = asyncio.create_task(_watch_compute(compute, stop))
+    compute_failed = False
+    try:
+        await stop.wait()
+        compute_failed = (
+            getattr(compute, "fatal_error", None) is not None or not compute.is_alive()
+        )
+        if not compute_failed and watcher.done() and not watcher.cancelled():
+            compute_failed = bool(watcher.result())
+    finally:
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
     _log("Shelf Server shutting down...")
     await runner.cleanup()
-    return 0
+    return 1 if compute_failed else 0
 
 
 def main(argv=None) -> int:

@@ -22,6 +22,7 @@ GROUPS = OrderedDict([
         "test_prefix_save_hint.py",
         "test_replica_router.py",
         "test_compute_client_reader.py",
+        "test_p2p_aborted_zombie.py",
         "test_dflash2_grammar_protocol.py",
         "test_compute_adaptive_c32.py",
         "test_compute_input_ids.py",

@@ -68,6 +68,15 @@ class ComputeUnavailableError(ComputeError):
     pass
 
 
+class ComputeFatalError(ComputeUnavailableError):
+    pass
+
+
+def is_fatal_compute_error(message: str) -> bool:
+    lowered = message.lower()
+    return "p2p team aborted" in lowered or "p2p barrier timed out" in lowered
+
+
 class ComputeInvalidArgument(ComputeError):
     """Raised when compute rejects the request before generation."""
 
@@ -345,6 +354,12 @@ class AsyncComputeClient:
     def is_alive(self) -> bool:
         return self._reader_error is None and self._proc is not None and self._proc.returncode is None
 
+    @property
+    def fatal_error(self) -> Optional[ComputeError]:
+        if self._reader_error is not None and is_fatal_compute_error(str(self._reader_error)):
+            return self._reader_error
+        return None
+
     @staticmethod
     def _unpack_frame(decoded) -> list[dict]:
         if isinstance(decoded, dict):
@@ -384,13 +399,15 @@ class AsyncComputeClient:
         assert self._proc.stdout is not None
         stdout = self._proc.stdout
         burst = 0
+        fatal_seen = False
         try:
             while True:
                 line = await stdout.readline()
 
                 if not line:
-                    await self._broadcast_error(ComputeUnavailableError(
-                        f"compute process exited with code {self._proc.returncode}"))
+                    if not fatal_seen:
+                        await self._broadcast_error(ComputeUnavailableError(
+                            f"compute process exited with code {self._proc.returncode}"))
                     return
 
                 try:
@@ -402,6 +419,15 @@ class AsyncComputeClient:
 
                 events = self._unpack_frame(decoded)
                 for event in events:
+                    if fatal_seen:
+                        continue
+                    if event.get("event") == "error":
+                        error = self._error_from_event(event)
+                        if isinstance(error, ComputeFatalError):
+                            await self._broadcast_error(error, terminate=False)
+                            fatal_seen = True
+                            self._dispatch_event(event)
+                            continue
                     self._dispatch_event(event)
 
                 burst += len(events)
@@ -444,15 +470,18 @@ class AsyncComputeClient:
             self._log.write(f"{self._log_prefix}stderr reader failed: {exc}\n")
             self._log.flush()
 
-    async def _broadcast_error(self, exc: ComputeError) -> None:
+    async def _broadcast_error(self, exc: ComputeError, *, terminate: bool = True) -> None:
         async with self._state_changed:
+            if self._reader_error is not None:
+                self._state_changed.notify_all()
+                return
             self._reader_error = exc
             self._state_changed.notify_all()
             for mailbox in self._mailboxes.values():
                 mailbox.put_nowait(exc)
             self._control.put_nowait(exc)
         proc = self._proc
-        if not self._closing and proc is not None:
+        if terminate and not self._closing and proc is not None:
             self._signal_children(signal.SIGKILL)
             await proc.wait()
             self._process_group = None
@@ -502,6 +531,8 @@ class AsyncComputeClient:
     def _error_from_event(event: dict) -> ComputeError:
         raw = str(event.get("message", "compute error"))
         message = re.sub(r"^.+?:[0-9]+: (?:invalid argument: )?", "", raw, count=1)
+        if is_fatal_compute_error(raw):
+            return ComputeFatalError(message)
         code = event.get("code")
         if code in ("invalid_argument", "context_length_exceeded"):
             return ComputeInvalidArgument(message)
@@ -822,7 +853,10 @@ class AsyncComputeClient:
 
                 elif kind == "error":
                     completed = True
-                    raise self._error_from_event(event)
+                    error = self._error_from_event(event)
+                    if isinstance(error, ComputeFatalError):
+                        await self._broadcast_error(error, terminate=False)
+                    raise error
 
                 elif kind == "done":
                     completed = True
@@ -871,7 +905,10 @@ class AsyncComputeClient:
                     raise ComputeUnsupportedError("systemone is not enabled for this model")
                 if event.get("code") == "busy":
                     raise ComputeUnavailableError("generation in progress")
-                raise self._error_from_event(event)
+                error = self._error_from_event(event)
+                if isinstance(error, ComputeFatalError):
+                    await self._broadcast_error(error, terminate=False)
+                raise error
             if kind != "clef_done":
                 raise ComputeProtocolError(f"unexpected event for clef_decide: {kind}")
             return event
@@ -895,6 +932,12 @@ class AsyncComputeClient:
         proc = self._proc
         if proc is None:
             return
+
+        if proc.returncode is None and self.fatal_error is not None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
 
         async def graceful_shutdown() -> None:
             await self._send({"op": "shutdown"})

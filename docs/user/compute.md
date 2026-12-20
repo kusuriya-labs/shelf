@@ -44,6 +44,8 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 標準入出力で複数の要求を処理するときは `shelf-compute mistral5 serve --model-dir /path/to/model --device 0,1 --max-concurrent-requests 8` のように起動する。同時要求数は 1〜16、既定は 1。各行の `generate` に異なる `request_id`（非負整数または空でない文字列）を指定し、取り消すときは同じ ID を `cancel` に渡す。完了前に ID を再利用しない。ページの空きが足りない要求は先着順で待機する。`stats` の `kv.used_pages`、`queued_requests`、`graph_fallbacks` で使用状況を確認できる。
 
+`P2P team aborted` または `P2P barrier timed out` が発生した場合は回復不能な致命エラーとして、未完了要求へ `error` を返した後にプロセスを非ゼロ終了する。後続の要求を処理したり、同じプロセスを再利用したりしない。
+
 `--presence-penalty P` は単発実行とサーブ時の既定値を指定する（−2〜2、既定 0）。`generate` では `presence_penalty` で上書きできる。プロンプトを除く生成済みの各 ID のロジットから、出現回数にかかわらず P を 1 回だけ引く。
 
 `--spec-verify-budget N` は 1 ステップの検証行予算を指定する（0〜8192）。既定の 0 は従来の Dyn-K と作業領域の上限に従う。正の値では要求ごとに 1 行を確保し、残りを `--spec-budget-policy auto|concentrate|balanced` に従って下書きに配る。要求数が予算以上なら下書きは 0 個で、各要求の 1 行は維持する。予算は `--dyn-k off` でも有効である。`ready` と `pong` の `capabilities` に `spec_verify_budget` と `spec_budget_policy` を返す。

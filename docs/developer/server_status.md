@@ -51,6 +51,7 @@ compute の親プロセス死亡時の扱い:
   Linux の `PR_SET_PDEATHSIG(SIGTERM)` が設定されるため、server の終了に追従して
   compute も終了する。
 - `ping` に失敗した起動途中の compute も `shutdown()` で停止する。各レプリカは専用のプロセスグループを持ち、終了要求後も残る子プロセスには SIGTERM、期限を過ぎると SIGKILL を送る。
+- Mistral 5 の `P2P team aborted` / `P2P barrier timed out` は回復不能な致命エラーである。compute は未完了要求へ error を返した後、非ゼロで終了する。server はこれを fatal として即時に `/health` と `/readiness` を 503 にし、cleanup 後に非ゼロで終了してスーパーバイザーの再起動を促す。
 
 DP 起動時の PLE テーブルはサーバーが作る匿名 memfd に置く。各レプリカが独立してファイルを開いて排他ロックを取得し、全行の書き込み後に完了フラグを設定する。公開済みのヘッダーがモデルと一致する場合だけ共有ページを使う。
 

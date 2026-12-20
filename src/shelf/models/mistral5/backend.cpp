@@ -541,6 +541,10 @@ bool Executor::mtp_enabled() const noexcept {
     return residency_ != nullptr && residency_->mtp_loaded && resolved_mtp_drafts_ > 0u;
 }
 
+bool Executor::p2p_aborted() const noexcept {
+    return team_ != nullptr && team_->p2p_aborted();
+}
+
 Executor::~Executor() {
     (void)shutdown();
 }

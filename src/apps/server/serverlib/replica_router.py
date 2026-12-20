@@ -172,8 +172,22 @@ class ReplicaRouter:
         finally:
             self._close_shared_ple_fd()
 
+    @staticmethod
+    def _replica_alive(client: Any) -> bool:
+        return getattr(client, "fatal_error", None) is None and client.is_alive()
+
     def is_alive(self) -> bool:
-        return any(state.ready and state.client.is_alive() for state in self._states)
+        if self.fatal_error is not None:
+            return False
+        return any(state.ready and self._replica_alive(state.client) for state in self._states)
+
+    @property
+    def fatal_error(self) -> Optional[BaseException]:
+        for state in self._states:
+            error = getattr(state.client, "fatal_error", None)
+            if error is not None:
+                return error
+        return None
 
     @property
     def replica_count(self) -> int:
@@ -194,7 +208,7 @@ class ReplicaRouter:
     def health_summary(self) -> list[dict[str, Any]]:
         summary: list[dict[str, Any]] = []
         for state in self._states:
-            alive = bool(state.client.is_alive())
+            alive = bool(self._replica_alive(state.client))
             summary.append(
                 {
                     "replica_id": state.replica_id,
@@ -212,10 +226,10 @@ class ReplicaRouter:
         return summary
 
     def healthy_replica_count(self) -> int:
-        return sum(1 for state in self._states if state.ready and state.client.is_alive())
+        return sum(1 for state in self._states if state.ready and self._replica_alive(state.client))
 
     async def kv_stats(self, timeout: float = 5.0) -> Optional[ComputeKVStats]:
-        healthy = [state for state in self._states if state.ready and state.client.is_alive()]
+        healthy = [state for state in self._states if state.ready and self._replica_alive(state.client)]
         if not healthy:
             return None
         results = await asyncio.gather(
@@ -296,7 +310,7 @@ class ReplicaRouter:
                 self._prefix_lru.popitem(last=False)
 
     def _select_replica(self, prompt_ids: list[int]) -> tuple[_ReplicaState, list[bytes], bool]:
-        healthy = [state for state in self._states if state.ready and state.client.is_alive()]
+        healthy = [state for state in self._states if state.ready and self._replica_alive(state.client)]
         if not healthy:
             raise ComputeUnavailableError("no healthy compute replicas available")
         healthy_by_id = {state.replica_id: state for state in healthy}

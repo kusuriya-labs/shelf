@@ -2296,6 +2296,11 @@ void TpTeam::abort_p2p_barriers() noexcept {
     }
 }
 
+bool TpTeam::p2p_aborted() const noexcept {
+    if (!residency_ || !residency_->p2p_enabled || !residency_->abort_host) return false;
+    return __atomic_load_n(&residency_->abort_host->flag, __ATOMIC_ACQUIRE) != 0u;
+}
+
 Status TpTeam::finish_p2p_chunk(std::uint32_t rank) {
     if (!residency_->p2p_enabled) return Status::make_ok();
     return launch_p2p_barrier(rank, (1u << tp_size_) - 1u);
@@ -2370,17 +2375,8 @@ void TpTeam::worker_loop(std::uint32_t rank) {
 }
 
 Status TpTeam::run(const std::function<Status(std::uint32_t)>& fn) {
-    if (tp_size_ <= 1u) {
-        const hipError_t err = hipSetDevice(residency_->ranks[0].device_id);
-        if (err != hipSuccess) {
-            return Status::hip_error("mistral5: hipSetDevice failed",
-                                     hipGetErrorString(err), __FILE__, __LINE__);
-        }
-        return fn(0u);
-    }
-
     const auto aborted = [&] {
-        if (!residency_->p2p_enabled || !residency_->abort_host) return false;
+        if (!p2p_aborted()) return false;
         const auto flag = __atomic_load_n(&residency_->abort_host->flag, __ATOMIC_ACQUIRE);
         if (!timeout_reported_ && flag >= 2u && flag - 2u < kMaxTpRanks * kMistral5MaxBatchRows) {
             const auto slot = flag - 2u;
@@ -2393,9 +2389,18 @@ Status TpTeam::run(const std::function<Status(std::uint32_t)>& fn) {
                          rec.wait.layer, slot % kMistral5MaxBatchRows, rec.wait.site);
             timeout_reported_ = true;
         }
-        return flag != 0u;
+        return true;
     };
     if (aborted()) return Status::invalid_state("mistral5: P2P team aborted", __FILE__, __LINE__);
+    if (tp_size_ <= 1u) {
+        const hipError_t err = hipSetDevice(residency_->ranks[0].device_id);
+        if (err != hipSuccess) {
+            return Status::hip_error("mistral5: hipSetDevice failed",
+                                     hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        return fn(0u);
+    }
+
     barrier_.reset();
     for (std::uint32_t r = 0u; r < tp_size_; ++r) {
         rank_status_[r] = Status::make_ok();

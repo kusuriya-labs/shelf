@@ -11,6 +11,7 @@
 #include <shelf/io/token_ids.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/mistral5/backend.h>
+#include <shelf/models/mistral5/serve_state.h>
 #include <shelf/models/mistral5/cli.h>
 #include <shelf/models/mistral5/serve_request.h>
 #include <shelf/models/mistral5/config.h>
@@ -280,6 +281,14 @@ Json make_cancelled_pending_event(const PendingRequest& req) {
     return ev;
 }
 
+Json make_error_event(const PendingRequest& req, const std::string& message) {
+    Json ev{{"event", "error"}, {"id", req.req_id}, {"message", message}};
+    if (req.has_request_id) ev["request_id"] = req.req_id;
+    return ev;
+}
+
+constexpr int kFatalServeExit = 3;
+
 struct Mistral5ServeMeta {
     std::uint32_t max_seq_len = 4096u;
     bool max_seq_len_auto = true;
@@ -303,6 +312,10 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         ? format_kv_cache_dtype(state.mtp_kv_format) : "disabled";
     bool batch_frames = false;
     bool shutdown_requested = false;
+    ServeFatalState fatal_state;
+    auto observe_fatal = [&](const Status& status = Status::make_ok()) {
+        return fatal_state.observe(status, exec.p2p_aborted());
+    };
 
     const int orig_flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
     if (orig_flags >= 0) {
@@ -477,6 +490,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         shelf::app::jsonl_poll_and_read(input, block);
         std::string line;
         while (shelf::app::jsonl_take_line(input, line)) {
+            if (observe_fatal()) break;
             if (line.empty()) continue;
             Json req;
             try {
@@ -557,7 +571,10 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 }
                 Status rst = exec.reset();
                 if (!rst.ok()) {
-                    reply_request({{"event", "error"}, {"id", req_id}, {"message", rst.message()}});
+                    const bool fatal = observe_fatal(rst);
+                    reply_request({{"event", "error"}, {"id", req_id},
+                                   {"message", fatal ? fatal_state.message() : rst.message()}});
+                    if (fatal) break;
                     continue;
                 }
                 hit_tokens = miss_tokens = hits = 0;
@@ -618,7 +635,10 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                     }();
                     const auto t1 = std::chrono::steady_clock::now();
                     if (!lr.ok()) {
-                        reply_request({{"event", "error"}, {"id", req_id}, {"message", lr.status().message()}});
+                        const bool fatal = observe_fatal(lr.status());
+                        reply_request({{"event", "error"}, {"id", req_id},
+                                       {"message", fatal ? fatal_state.message() : lr.status().message()}});
+                        if (fatal) break;
                         continue;
                     }
                     const auto& logits = lr.value();
@@ -682,12 +702,14 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         }
     };
 
-    while (!shutdown_requested && !input.error && !std::ferror(stdout)) {
+    while (!shutdown_requested && !input.error && !std::ferror(stdout) && !fatal_state.fatal()) {
+        observe_fatal();
+        if (fatal_state.fatal()) break;
         drain_stdin(active.empty() && queued.empty());
-        if (shutdown_requested || input.error || std::ferror(stdout)) break;
+        if (observe_fatal() || shutdown_requested || input.error || std::ferror(stdout)) break;
         if (input.eof && active.empty() && queued.empty()) break;
 
-        while (!queued.empty() && active.size() < max_conc && !shutdown_requested && !input.error) {
+        while (!queued.empty() && active.size() < max_conc && !shutdown_requested && !input.error && !fatal_state.fatal()) {
             const PendingRequest& front = queued.front();
             if (use_multi_slot && !exec.slot_pool().can_admit(
                     static_cast<std::uint32_t>(front.prompt.size()), front.max_new)) {
@@ -721,9 +743,12 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 auto slot_r = exec.acquire_slot(
                     static_cast<std::uint32_t>(ar.req.prompt.size()), ar.req.max_new);
                 if (!slot_r.ok()) {
-                    Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", slot_r.status().message()}};
+                    const bool fatal = observe_fatal(slot_r.status());
+                    Json ev{{"event", "error"}, {"id", ar.req.req_id},
+                            {"message", fatal ? fatal_state.message() : slot_r.status().message()}};
                     if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
                     reply_json(ev);
+                    if (fatal) break;
                     continue;
                 }
                 ar.slot_id = slot_r.value();
@@ -734,18 +759,24 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
                     release(ar.slot_id);
-                    Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", first_r.status().message()}};
+                    const bool fatal = observe_fatal(first_r.status());
+                    Json ev{{"event", "error"}, {"id", ar.req.req_id},
+                            {"message", fatal ? fatal_state.message() : first_r.status().message()}};
                     if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
                     reply_json(ev);
+                    if (fatal) break;
                     continue;
                 }
                 ar.cur_tok = first_r.value();
             } else {
                 Status rst = exec.reset();
                 if (!rst.ok()) {
-                    Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", rst.message()}};
+                    const bool fatal = observe_fatal(rst);
+                    Json ev{{"event", "error"}, {"id", ar.req.req_id},
+                            {"message", fatal ? fatal_state.message() : rst.message()}};
                     if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
                     reply_json(ev);
+                    if (fatal) break;
                     continue;
                 }
                 exec.reset_mtp_stats();
@@ -754,9 +785,12 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 const auto p_t1 = std::chrono::steady_clock::now();
                 ar.prefill_ms = std::chrono::duration<double, std::milli>(p_t1 - p_t0).count();
                 if (!first_r.ok()) {
-                    Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", first_r.status().message()}};
+                    const bool fatal = observe_fatal(first_r.status());
+                    Json ev{{"event", "error"}, {"id", ar.req.req_id},
+                            {"message", fatal ? fatal_state.message() : first_r.status().message()}};
                     if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
                     reply_json(ev);
+                    if (fatal) break;
                     continue;
                 }
                 ar.cur_tok = first_r.value();
@@ -775,13 +809,16 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 active.push_back(std::move(ar));
             }
             drain_stdin(false);
+            if (observe_fatal()) break;
         }
 
+        if (fatal_state.fatal()) break;
         if (active.empty() || shutdown_requested || input.error) continue;
 
         if (std::all_of(active.begin(), active.end(), [](const auto& ar) { return ar.waiting; })) {
             if (input.eof) break;
             drain_stdin(true);
+            if (observe_fatal()) break;
             continue;
         }
         if (!use_multi_slot) {
@@ -805,6 +842,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             const auto d_t1 = std::chrono::steady_clock::now();
             ar.decode_ms += std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
             if (!step_st.ok()) {
+                if (observe_fatal(step_st)) break;
                 Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", step_st.message()}};
                 if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
                 reply_json(ev);
@@ -847,6 +885,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         const auto d_t1 = std::chrono::steady_clock::now();
         const double step_ms = std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
         if (!step_r.ok()) {
+            if (observe_fatal(step_r.status())) break;
             for (const auto& ar : active) {
                 Json ev{{"event", "error"}, {"id", ar.req.req_id}, {"message", step_r.status().message()}};
                 if (ar.req.has_request_id) ev["request_id"] = ar.req.req_id;
@@ -899,6 +938,23 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             release(ar.slot_id);
         }
         active = std::move(still_active);
+    }
+
+    observe_fatal();
+    if (fatal_state.fatal()) {
+        for (const auto& req : queued) {
+            if (!std::ferror(stdout)) reply_json(make_error_event(req, fatal_state.message()));
+        }
+        for (const auto& ar : active) {
+            if (!std::ferror(stdout)) reply_json(make_error_event(ar.req, fatal_state.message()));
+        }
+        queued.clear();
+        active.clear();
+        exec.clear_prefix_cache();
+        restore_io();
+        std::fprintf(stderr, "mistral5: unrecoverable P2P abort; serve loop exiting: %s\n",
+                     fatal_state.message().c_str());
+        return kFatalServeExit;
     }
 
     for (const auto& req : queued) {
@@ -1279,6 +1335,13 @@ int compute(int argc, char** argv) {
     exec->set_verify_budget(verify_budget, budget_policy);
 
     auto finish = [&](int rc) {
+        if (rc == kFatalServeExit || exec->p2p_aborted()) {
+            std::fprintf(stderr, "mistral5: fatal P2P abort; skipping blocking GPU cleanup\n");
+            std::cout.flush();
+            std::cerr.flush();
+            std::fflush(nullptr);
+            std::_Exit(1);
+        }
         const Status st = exec->shutdown();
         if (!st.ok()) {
             std::fprintf(stderr, "%s\n", st.message().c_str());
