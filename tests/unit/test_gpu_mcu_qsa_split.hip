@@ -27,6 +27,26 @@ __global__ __launch_bounds__(256) void select_blocks(uint32_t* out, uint32_t vis
                        out + 1u, out, s, tid);
 }
 
+__global__ __launch_bounds__(256) void select_blocks_pattern(
+    uint32_t* out, uint32_t visible, uint32_t limit, uint32_t mode) {
+    __shared__ Qwen4VerifySharedMem s;
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t i = tid; i < visible; i += blockDim.x) {
+        uint32_t v = i;
+        if (mode == 1u) {
+            v = (i + kQwen4_35bIdxTopK >= visible) ? 0x01000000u : 0x00000010u;
+        } else if (mode == 2u) {
+            v = 0u;
+        } else if (mode == 3u) {
+            v = (i + kQwen4_35bIdxTopK >= visible) ? (0x01000000u + (i & 0xFFu)) : 0x00FFFFFFu;
+        }
+        out[kCap + 2u + i] = v;
+    }
+    __syncthreads();
+    qsa_cta_local_topk_fast<true>(out + kCap + 2u, visible, visible, limit, kQwen4_35bIdxTopK,
+                       out + 1u, out, s, tid);
+}
+
 __global__ __launch_bounds__(256) void mtp_step5_rope_kv_barrier_kernel(
     const float* __restrict__ k_in,
     const float* __restrict__ v_in,
@@ -267,8 +287,8 @@ int main() {
     check_residency(ctx, mcu::gpu_mcu_qwen4_mtp_draft_image(), {mcu::kGpuMcuQwen4MtpDraftFp8Symbol});
     uint32_t* dev = nullptr;
     std::array<uint32_t, kCap + 2u> out{};
-    if (hipMalloc(&dev, sizeof(out) + 2048u * sizeof(uint32_t)) != hipSuccess) return 1;
-    for (uint32_t visible : {513u, 514u, 1025u, 2048u}) {
+    if (hipMalloc(&dev, sizeof(out) + 4096u * sizeof(uint32_t)) != hipSuccess) return 1;
+    for (uint32_t visible : {513u, 514u, 1025u, 2048u, 2049u, 4096u}) {
         for (uint32_t extra : {0u, 1u}) {
             out.fill(kGuard);
             if (!ctx.check(hipMemcpy(dev, out.data(), sizeof(out), hipMemcpyHostToDevice) == hipSuccess,
@@ -282,6 +302,21 @@ int main() {
             ctx.check(out[kCap] == (extra ? visible : kGuard), "optional partial block");
             ctx.check(out[kCap + 1u] == kGuard, "selection guard intact");
         }
+    }
+    for (uint32_t mode : {1u, 2u, 3u}) {
+        const uint32_t visible = 4096u;
+        out.fill(kGuard);
+        if (!ctx.check(hipMemcpy(dev, out.data(), sizeof(out), hipMemcpyHostToDevice) == hipSuccess,
+                       "initialize pattern selection")) break;
+        select_blocks_pattern<<<1, 256>>>(dev, visible, visible, mode);
+        if (!ctx.check(hipMemcpy(out.data(), dev, sizeof(out), hipMemcpyDeviceToHost) == hipSuccess,
+                       "copy pattern selection")) break;
+        ctx.check(out[0] == kQwen4_35bIdxTopK, "pattern selected count");
+        for (uint32_t j = 0; j < kQwen4_35bIdxTopK; ++j) {
+            const uint32_t expected = (mode == 2u) ? j : (visible - kQwen4_35bIdxTopK + j);
+            ctx.check(out[1u + j] == expected, "pattern selected block");
+        }
+        ctx.check(out[kCap + 1u] == kGuard, "pattern selection guard intact");
     }
     ctx.check(hipFree(dev) == hipSuccess, "free selection");
     test_mtp_step5_rope_kv_barrier_determinism(ctx);

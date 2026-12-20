@@ -4257,8 +4257,9 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
             ? (drafter.ring_pages - draft_pinned_pages)
             : 0u;
     const auto ring_rolling_pages_needed = [&](uint32_t lookahead) noexcept -> uint64_t {
-        const uint32_t max_offset =
-            draft_page_tokens - std::min(draft_page_tokens, kDraftWindowBlockTokens);
+        const uint32_t max_offset = (draft_page_tokens % kDraftWindowBlockTokens == 0u)
+            ? (draft_page_tokens - kDraftWindowBlockTokens)
+            : (draft_page_tokens - 1u);
         return (uint64_t{max_offset} + drafter.window_tokens + lookahead +
                 kDraftWindowBlockTokens - 1u) / draft_page_tokens + 1u;
     };
