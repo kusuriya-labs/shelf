@@ -824,7 +824,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
                 lm_w->payload.exl3.suh != nullptr && lm_w->payload.exl3.svh != nullptr) {
                 vocab = lm_w->rows;
                 hidden = lm_w->cols;
-                hot = std::min(ctx.head_screen_hot, vocab / 128u);
+                hot = mcu::mcu_batch_decode_hot(base_args.tp_size, ctx.head_screen_hot, vocab / 128u);
                 max_unique = std::min(rows * hot, vocab / 128u);
                 const std::size_t need_scratch = krn::head_screen_scratch_bytes(rows, vocab, hidden, hot);
                 if (hot != 0u && max_unique != 0u && max_unique <= kBatchMaxUnique &&

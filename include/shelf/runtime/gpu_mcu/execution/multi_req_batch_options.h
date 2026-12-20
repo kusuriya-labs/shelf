@@ -3,6 +3,7 @@
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/gpu_mcu/mcu_policy.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -31,6 +32,12 @@ inline bool mcu_batch_decode_enabled(bool tp2_fp8 = false) noexcept {
         if (!opt || !*opt) return false;
     }
     return mcu_batch_decode_resolved_enabled();
+}
+
+inline uint32_t mcu_batch_decode_hot(uint32_t tp_size, uint32_t configured, uint32_t blocks) noexcept {
+    const char* opt = std::getenv("SHELF_HEAD_SCREEN_HOT");
+    const uint32_t hot = tp_size == 2u && configured != 0u && (!opt || !*opt) ? 64u : configured;
+    return std::min(hot, blocks);
 }
 
 inline uint32_t mcu_batch_decode_min_rows() noexcept {

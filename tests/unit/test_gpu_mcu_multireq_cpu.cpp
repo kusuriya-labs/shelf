@@ -63,6 +63,14 @@ int main(int argc, char** argv) {
     unsetenv("SHELF_MCU_BATCH_DECODE");
     unsetenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS");
     unsetenv("SHELF_MCU_BATCH_BURST");
+    unsetenv("SHELF_HEAD_SCREEN_HOT");
+    ctx.check(mcu::mcu_batch_decode_hot(1u, 32u, 1940u) == 32u, "single GPU hot default");
+    ctx.check(mcu::mcu_batch_decode_hot(2u, 32u, 970u) == 64u, "TP2 hot default");
+    ctx.check(mcu::mcu_batch_decode_hot(2u, 32u, 31u) == 31u, "TP2 short vocabulary");
+    ctx.check(mcu::mcu_batch_decode_hot(2u, 0u, 970u) == 0u, "TP2 disabled refinement");
+    setenv("SHELF_HEAD_SCREEN_HOT", "32", 1);
+    ctx.check(mcu::mcu_batch_decode_hot(2u, 32u, 970u) == 32u, "TP2 explicit override");
+    unsetenv("SHELF_HEAD_SCREEN_HOT");
     ctx.check(!mcu::mcu_batch_decode_enabled() && mcu::mcu_batch_decode_min_rows() == 2u &&
               mcu::mcu_batch_decode_burst_cap() == 16u, "default batch options under SHELF_MCU=0");
     setenv("SHELF_MCU", "1", 1);
