@@ -3863,7 +3863,7 @@ Result<ExecutorPlan> plan_executor(
             const auto& slot = plan.host_weight_slots[linear->weight_index];
             const bool single_vocab_ok =
                 config.tp == nullptr && !slot.vocab_sharded &&
-                slot.output_col_total == 0u && slot.rows == V;
+                slot.output_col_total == 0u && (slot.rows == V || slot.rows == logits_width);
             const bool tp2_sharded_vocab_ok =
                 tp2_mcu_head_screen &&
                 slot.output_col_total == V && (slot.rows % 128u) == 0u &&
