@@ -1756,6 +1756,7 @@ bool qwen4_flashnext_megakernel_enabled() {
 Status destroy_qwen4_flashnext_megakernel_cache(Qwen4FlashNextMegakernelCache* cache) noexcept {
     if (cache == nullptr) return Status::make_ok();
     Status st = destroy_qwen4_flashnext_mcu_runtime(cache->mcu_rt);
+    if (cache->mcu_rt != nullptr) return st;
     for (auto& e : cache->entries) {
         if (e != nullptr) {
             const Status est = e->release_allocs();
@@ -1789,7 +1790,7 @@ bool qwen4_flashnext_megakernel_graph_compatible(
     const Program& program,
     const HostExecutionContext& ctx,
     uint64_t program_fingerprint) {
-    if (mcu_flashnext_enabled()) return false;
+    if (ctx.tp_size == 2u && mcu_flashnext_enabled()) return false;
     if (!qwen4_flashnext_megakernel_eligible(ctx)) return false;
     if (program.weight_slot_count > ctx.weight_count ||
         program.parameter_slot_count > ctx.host_parameter_count ||
@@ -1825,7 +1826,8 @@ bool qwen4_flashnext_megakernel_eligible(const HostExecutionContext& ctx) {
     const bool is_fp8 =
         ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::FP8_E4M3);
     const bool kv_ok =
-        ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4 || is_fp8;
+        ctx.model_state.kv_dtype == static_cast<uint32_t>(KVCacheDType::BF16) || is_rotg4 ||
+        (is_fp8 && ctx.tp_size == 2u && mcu_flashnext_enabled());
     const bool fg4_ok =
         (ctx.tp_size == 2u || ctx.tp_size == 4u) && ctx.tp_rank < ctx.tp_size &&
         !ctx.tp_active && ctx.tp_fg4_aborted != nullptr && ctx.tp_fg4_seq != nullptr &&
@@ -2210,6 +2212,13 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
         args.qsa_history_rows = ctx.spec.qsa_spec_history.rows;
     }
 
+    if (ctx.staged_requests != nullptr) {
+        for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
+            if (!qwen4_flashnext_mcu_slot_valid(args, ctx.staged_requests[i].request_handle.slot)) {
+                return miss("sequence slot outside state pool");
+            }
+        }
+    }
     if (group != nullptr) {
         auto ready = group->agree_on_megakernel(true);
         if (!ready.ok() || !ready.value()) return ready;
@@ -2217,7 +2226,7 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
 
     bool mcu_ran = false;
     bool mcu_tail_executed = false;
-    if (!ctx.capturing_graph && mcu_flashnext_enabled()) {
+    if (!ctx.capturing_graph && ctx.tp_size == 2u && group != nullptr && mcu_flashnext_enabled()) {
         auto* cache = static_cast<Qwen4FlashNextMegakernelCache*>(*ctx.custom_decode_cache);
         const bool local_mcu_ok = mcu_flashnext_eligible(ctx);
         bool all_mcu_ok = local_mcu_ok;
@@ -2250,7 +2259,7 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
                 &mcu_tail_executed,
                 (!is_verify && all_chain_ok) ? ctx.mcu_batch_burst : nullptr,
                 (!is_verify && all_chain_ok) ? &ctx : nullptr,
-                &burst_exec);
+                &burst_exec, group);
             if (!mcu_res.ok()) return mcu_res.status();
             mcu_ran = mcu_res.value();
         } else if (cache->mcu_rt != nullptr) {
@@ -2292,8 +2301,7 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
 }
 
 uint32_t qwen4_flashnext_verify_batch_row_budget(uint32_t kv_dtype) noexcept {
-    return (kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4) ||
-            kv_dtype == static_cast<uint32_t>(KVCacheDType::FP8_E4M3)) ? 64u : 0u;
+    return kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4) ? 64u : 0u;
 }
 
 Result<bool> try_qwen4_flashnext_megakernel_single(const Program& program,

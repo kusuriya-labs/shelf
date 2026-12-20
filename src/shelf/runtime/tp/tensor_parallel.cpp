@@ -1139,7 +1139,8 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
         const auto& r0_burst = *per_rank[0].mcu_batch_burst;
         const std::size_t nreq = rank_batches[1].requests.size();
         auto& r1 = *ranks_[1];
-        bool ok = (nreq > 0u && nreq <= gpu_mcu::kMultiReqPrimaryMaxConcurrency);
+        bool ok = nreq > 0u && nreq <= gpu_mcu::kMultiReqPrimaryMaxConcurrency &&
+                  r0_burst.max_burst_steps <= gpu_mcu::kMultiReqMaxBurstSteps;
         burst_rank_ctxs.resize(1u);
         burst_rank_ctxs[0] = r0_burst;
         if (ok && r0_burst.has_mcu_ple) {
@@ -1152,7 +1153,15 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
                     ::shelf::execution::McuPleGatherDesc pd{};
                     if (seq == nullptr ||
                         !r1.executor().external_input_mcu_ple_provider(seq->slot, seq->position, pd) ||
-                        pd.ngram_heads == nullptr) {
+                        pd.ngram_heads == nullptr ||
+                        pd.head_count != r0_burst.ple_gather.head_count ||
+                        pd.row_width != r0_burst.ple_gather.row_width ||
+                        pd.ngram_size != r0_burst.ple_gather.ngram_size ||
+                        pd.heads_per_ngram != r0_burst.ple_gather.heads_per_ngram ||
+                        pd.prefix_tail_len > gpu_mcu::kMultiReqMaxPleTail ||
+                        pd.prefix_tail_len != r0_burst.ple_gather.prefix_tail_len[i] ||
+                        !std::equal(pd.prefix_tail, pd.prefix_tail + pd.prefix_tail_len,
+                                    r0_burst.ple_gather.prefix_tail[i])) {
                         ok = false;
                         break;
                     }

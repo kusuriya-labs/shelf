@@ -48,6 +48,19 @@ def make_meta(
 
 
 class TestMcuHsacoStaticSafety(unittest.TestCase):
+    def test_flashnext_shared_grid_requires_low_vgpr(self):
+        for arch_name, grid in (("gfx1201", 128), ("gfx1200", 64)):
+            arch = checker.ARCH_PROFILES[arch_name]
+            for op in ("decode", "verify"):
+                name = f"shelf_gpu_mcu_qwen4_flashnext_{op}_rotg4_tp2"
+                req = checker.infer_residency_requirement(name, arch)
+                self.assertEqual((req.mode, req.required_ctas, req.max_vgpr),
+                                 ("shared_wgp", grid, 120))
+                for vgpr in (120, 121):
+                    violations, _ = checker.check_kernel_residency_and_spills(
+                        make_meta(name, vgpr=vgpr, lds=11800), arch, req=req)
+                    self.assertEqual(bool(violations), vgpr > 120)
+
     def test_valid_shared_wgp_128_residency_passes(self):
         arch = checker.ARCH_PROFILES["gfx1201"]
         meta = make_meta("shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4", vgpr=120, lds=12360)

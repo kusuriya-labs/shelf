@@ -488,6 +488,8 @@ void test_eligibility_and_fallbacks() {
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::FP8_E4M3);
     ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = 3u;
     check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 Decode FP8_E4M3 eligible");
+    setenv("SHELF_MCU", "0", 1);
+    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "FP8 preserves OFF fallback");
     ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
     unsetenv("SHELF_MCU");
     ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = 1u;

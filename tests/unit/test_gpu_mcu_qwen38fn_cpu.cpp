@@ -50,8 +50,11 @@ void test_policy_and_env() {
 
     unsetenv("SHELF_MCU");
     unsetenv("SHELF_MCU_FLASHNEXT");
-    check(mcu::resolve_mcu_policy(mcu::read_mcu_policy_env_inputs(), hw_headless).mcu_flashnext,
-          "effective policy mcu_flashnext true on headless gfx1201 auto");
+    check(!mcu::resolve_mcu_policy(mcu::read_mcu_policy_env_inputs(), hw_headless).mcu_flashnext,
+          "FlashNext defaults off even on headless gfx1201");
+    check(!mcu::mcu_flashnext_resolved_enabled(), "unset FlashNext fast path");
+    setenv("SHELF_MCU", "auto", 1);
+    check(!mcu::mcu_flashnext_resolved_enabled(), "auto does not opt in FlashNext");
     check(!mcu::resolve_mcu_policy(mcu::read_mcu_policy_env_inputs(), hw_display).mcu_flashnext,
           "effective policy mcu_flashnext false on connected display auto");
 
@@ -101,6 +104,18 @@ void test_variants_and_plan_layout() {
     check(krn::kQwen4FlashNextMcuLmHeadBlocks == 216u, "lm_head blocks 216");
     check(krn::kQwen4FlashNextMcuBatchMaxEntries == 16u, "batch max entries 16");
 
+    krn::Qwen4FlashNextMegakernelArgs args{};
+    args.table.max_sequences = args.gdn_state.max_sequences = args.qsa_state.max_sequences = 2u;
+    check(krn::qwen4_flashnext_mcu_slot_valid(args, 1u), "last valid slot");
+    check(!krn::qwen4_flashnext_mcu_slot_valid(args, 2u), "slot at capacity");
+    args.qsa_state.max_sequences = 1u;
+    check(!krn::qwen4_flashnext_mcu_slot_valid(args, 1u), "smaller QSA pool");
+    check(krn::qwen4_flashnext_mcu_grid_valid(128u, true), "shared grid");
+    check(!krn::qwen4_flashnext_mcu_grid_valid(127u, true), "undersized grid");
+    check(!krn::qwen4_flashnext_mcu_grid_valid(129u, true), "oversized grid");
+    check(!krn::qwen4_flashnext_mcu_grid_valid(128u, false), "isolated WGP");
+    check(krn::qwen4_flashnext_mcu_select_variant(false, static_cast<krn::KVCacheDType>(255), 2u)
+              == krn::kQwen4FlashNextMcuInvalidVariant, "unsupported KV");
     uint32_t seen_mask = 0u;
     const krn::KVCacheDType kvs[] = {
         krn::KVCacheDType::BF16,

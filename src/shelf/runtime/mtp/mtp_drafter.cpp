@@ -7151,7 +7151,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                 }
                 for (std::size_t ri = 0u; ri < submitted; ++ri) {
                     const Status wst =
-                        context.ranks[ri].target->config.custom_decode.wait_mcu_mtp_commit(
+                        context.ranks[ri].target->config.custom_decode.wait_mcu_mtp_batch_commit(
                             context.ranks[ri].target->custom_decode_cache, epochs[ri], 0u);
                     if (!wst.ok() && submit_status.ok()) submit_status = wst;
                 }

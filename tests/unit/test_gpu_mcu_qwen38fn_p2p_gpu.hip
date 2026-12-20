@@ -9,6 +9,7 @@
 #include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.h>
 #include <shelf/runtime/program/device_program.h>
+#include <shelf/runtime/tp/tp_barrier_group.h>
 
 #include <hip/hip_runtime.h>
 
@@ -33,8 +34,8 @@ namespace q4 = shelf::qwen4;
 
 namespace {
 
-int g_pass = 0;
-int g_fail = 0;
+std::atomic<int> g_pass{0};
+std::atomic<int> g_fail{0};
 
 void check(bool cond, const std::string& msg) {
     if (cond) {
@@ -791,6 +792,7 @@ void test_single_gpu_parity_and_burst(int dev) {
     }
 
     const auto st = q4::get_qwen4_flashnext_mcu_stats(mcu_rt);
+    check(st.shared_wgp && st.decode_grid == 128u && st.verify_grid == 128u, "TP1 shared grid");
     check(st.host_doorbell_kicks == 0u, "TP1 host_doorbell_kicks == 0");
     check(st.burst_epochs >= 9u && st.burst_total_steps >= 36u, "TP1 burst stats recorded");
     std::printf("  [1-GPU] Flash-Next MCU stats: decode_grid=%u verify_grid=%u shared_wgp=%u "
@@ -802,6 +804,8 @@ void test_single_gpu_parity_and_burst(int dev) {
                 static_cast<unsigned long long>(st.chained_lm_head_epochs),
                 static_cast<unsigned long long>(st.host_doorbell_kicks));
 
+    check(q4::release_qwen4_flashnext_mcu_runtime(mcu_rt).ok(), "stop MCU runtime");
+    check(!q4::get_qwen4_flashnext_mcu_stats(mcu_rt).resident_active, "resident stopped");
     check(q4::destroy_qwen4_flashnext_mcu_runtime(mcu_rt).ok(), "destroy MCU runtime");
     check(hipStreamDestroy(stream) == hipSuccess, "destroy stream");
 }
@@ -889,6 +893,7 @@ void test_multi_gpu_p2p(const std::vector<int>& devs) {
     }
 
     // 2. GPU-MCU TP=2 autonomous multi-step burst (4 steps, 2 rows)
+    rt::TpBarrierGroup agreement(static_cast<int>(tp), devs, nullptr);
     std::vector<mcu::McuMultiReqBurstContext> bursts(tp);
     std::vector<std::vector<uint16_t>> mcu_out0(tp);
     {
@@ -901,8 +906,16 @@ void test_multi_gpu_p2p(const std::vector<int>& devs) {
                 const auto plan = ranks[r].make_lm_head_plan(kRows);
                 bool tail_done = false;
                 sync_bar.arrive_and_wait();
+                auto invalid = a;
+                if (r == 1u) invalid.fg4_seq = nullptr;
+                auto reject = q4::try_qwen4_flashnext_mcu_execute(
+                    rts[r], invalid, true, true, streams[r], &plan, &tail_done,
+                    nullptr, nullptr, nullptr, &agreement);
+                check(reject.ok() && !reject.value() && !tail_done, "asymmetric TP fallback");
+                check(q4::get_qwen4_flashnext_mcu_stats(rts[r]).epochs == 0u, "no partial epoch");
                 auto res = q4::try_qwen4_flashnext_mcu_execute(
-                    rts[r], a, true, true, streams[r], &plan, &tail_done);
+                    rts[r], a, true, true, streams[r], &plan, &tail_done,
+                    nullptr, nullptr, nullptr, &agreement);
                 check(res.ok() && res.value() && tail_done, "MCU TP chained step");
                 mcu_out0[r].resize(static_cast<std::size_t>(kRows) * krn::kQwen4FlashNextHidden);
                 check(hipMemcpy(mcu_out0[r].data(), ranks[r].d_final,
@@ -929,7 +942,7 @@ void test_multi_gpu_p2p(const std::vector<int>& devs) {
                 }
                 bool bdone = false;
                 auto bres = q4::try_qwen4_flashnext_mcu_execute(
-                    rts[r], a, true, true, streams[r], &plan, &tail_done, &b, nullptr, &bdone);
+                    rts[r], a, true, true, streams[r], &plan, &tail_done, &b, nullptr, &bdone, &agreement);
                 check(bres.ok() && bres.value() && bdone, "MCU TP burst");
             });
         }
@@ -949,6 +962,10 @@ void test_multi_gpu_p2p(const std::vector<int>& devs) {
               "TP burst steps rank=" + std::to_string(r));
         const auto st = q4::get_qwen4_flashnext_mcu_stats(rts[r]);
         check(st.host_doorbell_kicks == 0u, "TP kicks==0 rank=" + std::to_string(r));
+        check(st.shared_wgp && st.decode_grid == 128u && st.verify_grid == 128u, "TP shared grid");
+        check(st.epochs == 2u && st.burst_epochs == 1u && st.burst_total_steps == kSteps,
+              "TP epochs and burst length");
+        check(*h_aborted == 0u, "TP abort flag clear");
         for (uint32_t s = 0u; s < kSteps; ++s) {
             for (uint32_t i = 0u; i < kRows; ++i) {
                 check(bursts[r].step_tokens[s][i] == bursts[0].step_tokens[s][i],
@@ -960,7 +977,7 @@ void test_multi_gpu_p2p(const std::vector<int>& devs) {
 
     for (uint32_t r = 0u; r < tp; ++r) {
         auto scope = shelf::gpu::ScopedDevice::create(devs[r]);
-        (void)q4::destroy_qwen4_flashnext_mcu_runtime(rts[r]);
+        check(q4::destroy_qwen4_flashnext_mcu_runtime(rts[r]).ok(), "destroy TP runtime");
         shelf::gpu::discard_cleanup_result(hipFree(inboxes[r]));
         shelf::gpu::discard_cleanup_result(hipFree(flags[r]));
         shelf::gpu::discard_cleanup_result(hipFree(seqs[r]));
@@ -1028,6 +1045,6 @@ int main(int argc, char** argv) {
         return 77;
     }
 
-    std::printf("test_gpu_mcu_qwen38fn_p2p_gpu: pass=%d fail=%d\n", g_pass, g_fail);
+    std::printf("test_gpu_mcu_qwen38fn_p2p_gpu: pass=%d fail=%d\n", g_pass.load(), g_fail.load());
     return g_fail == 0 ? 0 : 1;
 }

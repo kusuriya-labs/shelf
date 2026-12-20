@@ -70,7 +70,8 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
     bool* out_tail_executed = nullptr,
     ::shelf::runtime::gpu_mcu::McuMultiReqBurstContext* burst = nullptr,
     const ::shelf::execution::HostExecutionContext* burst_ctx = nullptr,
-    bool* out_burst_executed = nullptr);
+    bool* out_burst_executed = nullptr,
+    ::shelf::runtime::TpBarrierHook* group = nullptr);
 
 Result<bool> probe_qwen4_flashnext_mcu_plan(
     const ::shelf::runtime::Program& program,

@@ -2086,8 +2086,10 @@ Result<StepResult> ContinuousBatcher::step() {
     };
     const bool tp2_fp8 = executor_.config.tp != nullptr && executor_.config.tp->tp_size == 2u &&
                          kv_pool_.dtype() == KVCacheDType::FP8_E4M3;
-    if (gpu_mcu::mcu_batch_decode_enabled(tp2_fp8) && executor_.config.custom_decode.resident_eligible) {
-        const uint32_t min_rows = gpu_mcu::mcu_batch_decode_min_rows();
+    const bool flashnext_tp2 = executor_.config.custom_decode.tp_resident_eligible != nullptr;
+    if (executor_.config.custom_decode.resident_eligible &&
+        (flashnext_tp2 ? plan.batch.num_requests <= 3u : gpu_mcu::mcu_batch_decode_enabled(tp2_fp8))) {
+        const uint32_t min_rows = flashnext_tp2 ? 1u : gpu_mcu::mcu_batch_decode_min_rows();
         const uint32_t burst_cap = gpu_mcu::mcu_batch_decode_burst_cap();
         const uint32_t nreq = plan.batch.num_requests;
         const bool tp2_burst_candidate =

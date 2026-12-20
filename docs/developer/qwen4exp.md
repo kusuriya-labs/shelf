@@ -470,8 +470,8 @@ M はバッチ内の総トークン行数で、投機検証では要求ごとに
 
 ### 同期と状態の復元
 
-- 128 ブロック × 256 スレッドを協調起動し、48 層と最終ミキサーを処理する。語彙射影以降は通常の演算列に戻る。作業領域は容量と 256 バイト境界を確認して `decode_attn_partials` を再利用し、不足する場合は専用領域を確保する。キャッシュした記述子や制御領域はグラフが参照するため、実行器の終了まで保持する。
-- KV キャッシュは `ROTG4`・`BF16` に加えて `FP8_E4M3`（`<shelf/quantization/codec/e4m3_detail.h>` による対称ページスケーリング）にも対応する。
+- 128 ブロック × 256 スレッドを協調起動し、48 層と最終ミキサーを処理する。GPU-MCU で語彙射影を連鎖しない場合は、語彙射影以降を通常の演算列で処理する。作業領域は容量と 256 バイト境界を確認して `decode_attn_partials` を再利用し、不足する場合は専用領域を確保する。キャッシュした記述子や制御領域はグラフが参照するため、実行器の終了まで保持する。
+- KV キャッシュは `ROTG4`・`BF16` に加えて `FP8_E4M3`も GPU-MCU を明示した TP=2 で使用できる。
 - TP=2・4 では通常の OneShot と行別の 32 ビット世代番号と 4 面の受信領域を共有する。各ランクは `SCOPE_SYS` のグローバル書込（`global_store_b128` / `global_store_b32` + `s_wait_storecnt 0`）で MALL フラッシュ（`global_wb`/`global_inv SCOPE_SYS`）を伴わずにペイロードと完了通知を書き込み、受信側は同じ世代の通知を取得してからランク順に加算する。単一行の MoE 合成は同一 GPU 内の完了をグリッド同期の 64 ビット世代で識別する。通信の中断や待機上限の超過は実行エラーとして扱う。
 - QSA は同一要求の行を順番に処理して圧縮途中のキーと個数を保存し、行ごとの可視範囲で最大 512 ブロックと末尾の部分ブロックを参照する。ROTG4 のページをまたぐ場合はトークンごとに物理ページを引き直す。TP=4 の ROTG4 では 2 クエリヘッドで KV を共有する。
 - GDN の先行書き込みと、棄却時に復元する PLE・QSA の履歴は [MTP の確定手順](mtp.md#partial-reject) に従う。
@@ -480,15 +480,15 @@ M はバッチ内の総トークン行数で、投機検証では要求ごとに
 
 ## 11. Qwen3.8-Flash-Next の GPU-MCU 協調実行
 
-`src/shelf/models/qwen4/exp/mcu_flashnext.hip` は、Qwen3.8-Flash-Next 永続 Megakernel を AQL GPU-MCU 協調ディスパッチへ統合する（`SHELF_MCU=1` または `SHELF_MCU_FLASHNEXT=1` で有効、`SHELF_MCU=0` / `SHELF_MCU_FLASHNEXT=0` で従来の HIP Graph / Megakernel 経路へ戻す）。
+GPU-MCU は TP=2 でのみ使用する。既定の `SHELF_MCU=auto` では無効で、`SHELF_MCU=1` で有効になる。`SHELF_MCU_FLASHNEXT` を指定するとその値を優先する。共有 WGP が必須で、`SHELF_MCU=0` と個別の有効化を組み合わせる場合は `SHELF_MCU_SHARED_WGP=1` も必要になる。
 
 - **HSACO 構成（3 モジュール / 26 バリアント / 20 ノード常駐 FSM）**:
   - `gpu_mcu_qwen4_flashnext_decode.elf.hsaco`（9 バリアント: `BF16` / `ROTG4` / `FP8_E4M3` × `TP=1/2/4`）
   - `gpu_mcu_qwen4_flashnext_verify.elf.hsaco`（9 バリアント: `BF16` / `ROTG4` / `FP8_E4M3` × `TP=1/2/4`）
   - `gpu_mcu_qwen4_flashnext_aux.elf.hsaco`（8 バリアント: `lm_head_int8_w32`・`lm_head_exl3`・`tp_argmax_p2p`・`mtp_batch_rollback`・`mtp_batch_gdn_commit`・`mtp_batch_copy_hidden`・`ple_gather`・`ar_loop_step`）
-- **共有 WGP 128-CTA 協調実行と SE バランス隔離フォールバック**:
-  - MCU 専用 HSACO（`decode` 9 バリアント・`verify` 9 バリアント）は `amdgpu_waves_per_eu(12, 12)` と LDS ステージングにより全 18 バリアントとも `VGPR <= 120`（`12 waves/EU`、`5 blocks/WGP`）・`spill = 0`・`private = 0`・`waterfall = 0`（`gfx1201`/`gfx1200` 両対応、スタンドアロン `SHELF_MCU=0` 経路のカーネルは非変更）を満たし、共有 WGP モード（既定 `SHELF_MCU_SHARED_WGP=1`、`cap = 31*5 + 3 = 158 >= 128`）で全 32 WGP / 64 CU を使う `active_grid = 128` CTA 協調起動を行う。これにより `SHELF_MCU=0`（128 CTA）と同一の split-K 分割および還元順序を保つ。
-  - `SHELF_MCU_SHARED_WGP=0` による専有 1 WGP 隔離モード時は、SE0 が 7 ワーカー WGP となるため `gpu_mcu_query_hsaco_kernel_resource` で全 18 協調バリアントの最小 `max_blocks_per_wgp` を取得し、`min(session.active_grid(), 4 * 7 * min_blocks_per_wgp)` へ自動整合してデッドロックを防止する。
+- **協調起動の条件**
+  - 制御用 WGP を共有し、全 18 バリアントを検査して 128 CTA が常駐できる場合に限り起動する。グリッドを縮小せず、通常の Megakernel と同じ分割数と還元順を保つ。TP=1 は単体試験で直接起動する。通常の TP=1・4 の推論では GPU-MCU を選択しない。
+  - 各ランクで初期化と引数検査を済ませ、両ランクが合意してから実行する。容量不足や WGP 隔離時は通常経路に戻す。語彙射影の連鎖とバーストの可否もランク間でそろえる。投入後に異常が起きた場合は再実行せず、実行エラーとして扱う。
 - **TP=2 行数カットオフの共通化**:
   - `TP=2` では `SHELF_MCU=0`/`1` 共通で Decode `M <= 3`・Verify `M <= 6` に Megakernel / GPU-MCU を適用し、それ以上の並列バッチ（`c >= 4` Decode 等）は TP Segment Graph 経路へ自動的に切り替える。
 - **4 実行経路**:

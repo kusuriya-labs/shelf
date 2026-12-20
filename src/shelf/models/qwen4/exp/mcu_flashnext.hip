@@ -12,6 +12,7 @@
 #include <shelf/runtime/gpu_mcu/mcu_policy.h>
 #include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/tp/tp_argmax.h>
+#include <shelf/runtime/tp/p2p_protocol_contract.h>
 
 #include <hip/hip_runtime.h>
 
@@ -162,7 +163,7 @@ struct McuFlashNextRuntime {
 
     Status init(int dev) {
         if (initialized && device == dev) return Status::make_ok();
-        if (initialized) {
+        if (device >= 0) {
             const Status st = shutdown();
             if (!st.ok()) return st;
         }
@@ -208,43 +209,7 @@ struct McuFlashNextRuntime {
             return st;
         }
         active_grid = session.active_grid();
-        if (!session.shared_wgp()) {
-            uint32_t min_blocks_per_wgp = UINT32_MAX;
-            auto scan_min_blocks = [&](const mcu::GpuMcuWorkerImage& img,
-                                       std::span<const char* const> syms) -> bool {
-                hipModule_t mod = nullptr;
-                if (hipModuleLoadData(&mod, img.data) != hipSuccess) return false;
-                bool ok = true;
-                for (const char* sym : syms) {
-                    auto res = mcu::gpu_mcu_query_hsaco_kernel_resource(
-                        mod, sym, krn::kQwen4FlashNextThreads);
-                    if (!res.ok()) {
-                        ok = false;
-                        break;
-                    }
-                    min_blocks_per_wgp =
-                        std::min(min_blocks_per_wgp, res.value().max_blocks_per_wgp);
-                }
-                return hipModuleUnload(mod) == hipSuccess && ok;
-            };
-            if (!scan_min_blocks(img_dec, dec_syms) || !scan_min_blocks(img_ver, ver_syms) ||
-                min_blocks_per_wgp == 0u || min_blocks_per_wgp == UINT32_MAX) {
-                (void)shutdown();
-                return Status::invalid_state(
-                    "flashnext mcu occupancy query failed", __FILE__, __LINE__);
-            }
-            // RDNA4 (gfx1201, 32 WGPs = 4 SEs x 8 WGPs) round-robins workgroups across
-            // the 4 SEs. In isolated mode (1 control WGP on SE0), SE0 has 7 worker WGPs,
-            // so the deadlock-free SE-balanced cooperative grid cap is 4 * 7 * blocks/WGP
-            // (112 CTAs at 4 blocks/WGP; 124 CTAs when >= 5 blocks/WGP).
-            constexpr uint32_t kRdna4SeCount = 4u;
-            constexpr uint32_t kRdna4WgpsPerSe = 8u;
-            const uint32_t se0_worker_wgps = kRdna4WgpsPerSe - 1u;
-            const uint32_t se_balanced_grid =
-                kRdna4SeCount * se0_worker_wgps * min_blocks_per_wgp;
-            active_grid = std::min(active_grid, se_balanced_grid);
-        }
-        if (active_grid == 0u || active_grid > krn::kQwen4FlashNextGrid) {
+        if (!krn::qwen4_flashnext_mcu_grid_valid(active_grid, session.shared_wgp())) {
             (void)shutdown();
             return Status::invalid_state("invalid flashnext mcu active_grid", __FILE__, __LINE__);
         }
@@ -524,20 +489,26 @@ struct McuFlashNextRuntime {
         return epoch;
     }
 
+    Status wait_commit(uint32_t timeout_ms) noexcept {
+        uint32_t kicks = 0u;
+        const Status st = session.wait_epoch_done(
+            pending_commit_epoch, timeout_ms != 0u ? timeout_ms : mcu_flashnext_timeout_ms(), &kicks);
+        host_doorbell_kicks += kicks;
+        pending_commit_active = false;
+        pending_commit_epoch = 0u;
+        if (!st.ok()) return st;
+        if (std::atomic_ref<uint32_t>(session.signals_host()[2]).load(std::memory_order_acquire) != 0u) {
+            return Status::invalid_state("flashnext mcu commit failed", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+
     Status release() noexcept {
         if (!initialized) return Status::make_ok();
         auto scope = shelf::gpu::ScopedDevice::create(device);
         if (!scope.ok()) return scope.status();
         Status first = Status::make_ok();
-        if (pending_commit_active) {
-            uint32_t kicks = 0u;
-            const Status wst = session.wait_epoch_done(
-                pending_commit_epoch, mcu_flashnext_timeout_ms(), &kicks);
-            host_doorbell_kicks += kicks;
-            pending_commit_active = false;
-            pending_commit_epoch = 0u;
-            if (!wst.ok()) first = wst;
-        }
+        if (pending_commit_active) first = wait_commit(0u);
         const Status rst = session.stop_resident();
         if (first.ok() && !rst.ok()) first = rst;
         return first;
@@ -568,8 +539,11 @@ struct McuFlashNextRuntime {
         };
         if (device >= 0) {
             auto scope = shelf::gpu::ScopedDevice::create(device);
+            if (!scope.ok()) return scope.status();
             note(release());
+            initialized = false;
             note(session.shutdown());
+            if (!session.safe_to_free()) return first;
             for (auto& m : modules) note(m.shutdown());
             auto free_dev = [&](auto*& p, const char* what) {
                 if (p != nullptr) {
@@ -618,7 +592,8 @@ bool mcu_flashnext_eligible(const HostExecutionContext& ctx) noexcept {
         ctx.layer_override_count != 0u || ctx.cpu_moe != nullptr) {
         return false;
     }
-    if (ctx.tp_size != 1u && ctx.tp_size != 2u && ctx.tp_size != 4u) return false;
+    if (ctx.tp_size != 2u || ctx.tp_rank >= 2u || ctx.actual_rows == 0u ||
+        ctx.actual_rows > (ctx.role == ExecutionRole::Decode ? 3u : 6u)) return false;
     if (ctx.role != ExecutionRole::Decode && ctx.role != ExecutionRole::Verify) return false;
     int dev = -1;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0) return false;
@@ -673,6 +648,10 @@ Result<bool> probe_qwen4_flashnext_mcu_plan(
     if (lm.weight_index >= ctx.weight_count) return false;
     const WeightSlot& w = ctx.weights[lm.weight_index];
     const uint32_t vocab_offset = w.vocab_sharded ? w.vocab_offset : w.output_col_offset;
+    if (ctx.tp_size == 2u &&
+        (vocab_offset != w.output_col_offset ||
+         !::shelf::runtime::mcu_tp2_vocab_partition(
+             ctx.tp_rank, w.rows, vocab_offset, w.output_col_total))) return false;
     if (!krn::qwen4_flashnext_mcu_vocab_valid(vocab_offset, w.rows) ||
         w.cols != krn::kQwen4FlashNextHidden || w.experts != 1u) {
         return false;
@@ -771,25 +750,33 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
     bool* out_tail_executed,
     mcu::McuMultiReqBurstContext* burst,
     const HostExecutionContext* burst_ctx,
-    bool* out_burst_executed) {
+    bool* out_burst_executed,
+    ::shelf::runtime::TpBarrierHook* group) {
     if (out_tail_executed != nullptr) *out_tail_executed = false;
     if (out_burst_executed != nullptr) *out_burst_executed = false;
 
     int dev = -1;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0) return false;
-    if (!mcu_flashnext_enabled(dev) || !mcu::gpu_mcu_device_supported(dev)) return false;
-    if (!krn::qwen4_flashnext_mcu_args_valid(args, use_multi)) return false;
-
     const uint16_t var_id = krn::qwen4_flashnext_mcu_select_variant(
         use_multi, args.kv_dtype, args.tp_size);
-    if (var_id == krn::kQwen4FlashNextMcuInvalidVariant) return false;
-
-    if (rt == nullptr) {
-        rt = new McuFlashNextRuntime();
-    }
-    if (!rt->initialized || rt->device != dev) {
+    bool ready = hipGetDevice(&dev) == hipSuccess && dev >= 0 &&
+        mcu_flashnext_enabled(dev) && mcu::gpu_mcu_device_supported(dev) &&
+        krn::qwen4_flashnext_mcu_args_valid(args, use_multi) &&
+        var_id != krn::kQwen4FlashNextMcuInvalidVariant;
+    if (ready) {
+        if (rt == nullptr) rt = new McuFlashNextRuntime();
         const Status st = rt->init(dev);
-        if (!st.ok()) return false;
+        if (!st.ok() && rt->device >= 0) return st;
+        ready = st.ok();
+    }
+    if (group != nullptr) {
+        auto agreed = group->agree_on_megakernel(ready);
+        if (!agreed.ok()) return agreed.status();
+        ready = agreed.value();
+    }
+    if (!ready) {
+        const Status st = release_qwen4_flashnext_mcu_runtime(rt);
+        if (!st.ok()) return st;
+        return false;
     }
     if (rt->pending_commit_active) {
         return Status::invalid_state(
@@ -797,11 +784,8 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
     }
 
     if (stream != nullptr) {
-        const hipError_t sync_err = hipStreamSynchronize(stream);
-        if (sync_err != hipSuccess) {
-            return Status::hip_error("hipStreamSynchronize(pre-flashnext-mcu)",
-                                     hipGetErrorString(sync_err), __FILE__, __LINE__);
-        }
+        const Status synced = mcu::gpu_mcu_wait_stream_bounded(stream, mcu_flashnext_timeout_ms());
+        if (!synced.ok()) return synced;
     }
 
     const bool use_chain = (chained_lm_head != nullptr && chained_lm_head->valid);
@@ -821,6 +805,8 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
                burst_ctx->actual_rows == args.rows &&
                burst_ctx->actual_outputs == args.rows);
     if (use_chain && burst != nullptr &&
+        burst->stop_token_count <= mcu::kMultiReqMaxStopTokens &&
+        burst->max_burst_steps <= mcu::kMultiReqMaxBurstSteps &&
         (burst_has_ctx_slots || args.slots != nullptr) &&
         burst->max_burst_steps >= 2u &&
         args.rows == chained_lm_head->rows &&
@@ -852,6 +838,11 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
         }
     }
 
+    if (group != nullptr && use_chain) {
+        auto agreed = group->agree_on_megakernel(use_burst);
+        if (!agreed.ok()) return agreed.status();
+        use_burst = agreed.value();
+    }
     krn::Qwen4FlashNextMegakernelArgs mcu_args = args;
     mcu_args.ctrl = use_multi ? rt->dev_verify_ctrl : rt->dev_decode_ctrl;
     if (use_multi) {
@@ -1056,8 +1047,10 @@ Result<bool> try_qwen4_flashnext_mcu_execute(
     if (use_chain) ++rt->chained_lm_head_epochs;
     if (use_burst) {
         std::atomic_thread_fence(std::memory_order_acquire);
-        const uint32_t steps = std::min<uint32_t>(
-            rt->host_burst_out->steps_executed, burst_steps);
+        const uint32_t steps = rt->host_burst_out->steps_executed;
+        if (steps == 0u || steps > burst_steps) {
+            return Status::invalid_state("invalid flashnext burst length", __FILE__, __LINE__);
+        }
         burst->executed = (steps > 0u);
         burst->steps_executed = steps;
         for (uint32_t s = 0u; s < steps; ++s) {
@@ -1083,7 +1076,7 @@ Result<uint32_t> submit_qwen4_flashnext_mcu_mtp_batch_commit(
     void* cache_opaque,
     const ::shelf::runtime::ExecutorConfig::McuMtpBatchCommitRequest& req) {
     McuFlashNextRuntime* rt = get_qwen4_flashnext_mcu_runtime_from_cache(cache_opaque);
-    if (rt == nullptr || !rt->initialized || !rt->session.fsm().valid()) {
+    if (rt == nullptr || !rt->initialized || !rt->session.fsm().running()) {
         return 0u;
     }
     if (rt->pending_commit_active) {
@@ -1095,8 +1088,22 @@ Result<uint32_t> submit_qwen4_flashnext_mcu_mtp_batch_commit(
         req.copy_hidden_count > krn::kQwen4FlashNextMcuBatchMaxEntries) {
         return 0u;
     }
+    for (uint32_t i = 0u; i < req.rollback_count; ++i) {
+        if (req.rollback_slots[i] >= req.gdn_max_sequences) return 0u;
+    }
+    for (uint32_t i = 0u; i < req.gdn_commit_count; ++i) {
+        if (!req.has_gdn || req.commit_slots[i] >= req.gdn_max_sequences ||
+            req.commit_row_counts[i] == 0u ||
+            uint64_t{req.commit_row_begins[i]} + req.commit_row_counts[i] >
+                req.gdn_compact_row_capacity) return 0u;
+    }
+    for (uint32_t i = 0u; i < req.copy_hidden_count; ++i) {
+        if (!req.copy_srcs[i] || !req.copy_dsts[i] || req.copy_bytes[i] == 0u) return 0u;
+    }
     if (req.has_gdn && req.gdn_commit_count > 0u &&
-        (req.gdn_head_k != 128u || req.gdn_head_v == 0u ||
+        (req.gdn_head_k != 128u || req.gdn_head_v != 128u ||
+         !req.gdn_recurrent_base || !req.gdn_compact_k || !req.gdn_compact_a ||
+         !req.gdn_compact_delta ||
          req.gdn_num_v_heads == 0u || req.gdn_num_states != kGdnStatesFlashNext)) {
         return 0u;
     }
@@ -1104,11 +1111,8 @@ Result<uint32_t> submit_qwen4_flashnext_mcu_mtp_batch_commit(
     if (!scope.ok()) return scope.status();
 
     if (req.stream != nullptr) {
-        const hipError_t se = hipStreamSynchronize(req.stream);
-        if (se != hipSuccess) {
-            return Status::hip_error("hipStreamSynchronize(pre-flashnext-mtp-batch-commit)",
-                                     hipGetErrorString(se), __FILE__, __LINE__);
-        }
+        const Status synced = mcu::gpu_mcu_wait_stream_bounded(req.stream, mcu_flashnext_timeout_ms());
+        if (!synced.ok()) return synced;
     }
 
     auto& rb = rt->host_args->mtp_brb_args;
@@ -1226,12 +1230,7 @@ Status wait_qwen4_flashnext_mcu_mtp_batch_commit(
     }
     auto scope = shelf::gpu::ScopedDevice::create(rt->device);
     if (!scope.ok()) return scope.status();
-    uint32_t kicks = 0u;
-    const Status wst = rt->session.wait_epoch_done(
-        epoch, timeout_ms != 0u ? timeout_ms : mcu_flashnext_timeout_ms(), &kicks);
-    rt->host_doorbell_kicks += kicks;
-    rt->pending_commit_active = false;
-    rt->pending_commit_epoch = 0u;
+    const Status wst = rt->wait_commit(timeout_ms);
     if (!wst.ok()) {
         (void)rt->release();
         return wst;
@@ -1331,12 +1330,7 @@ Status wait_qwen4_flashnext_mcu_mtp_commit(
     }
     auto scope = shelf::gpu::ScopedDevice::create(rt->device);
     if (!scope.ok()) return scope.status();
-    uint32_t kicks = 0u;
-    const Status wst = rt->session.wait_epoch_done(
-        epoch, timeout_ms != 0u ? timeout_ms : mcu_flashnext_timeout_ms(), &kicks);
-    rt->host_doorbell_kicks += kicks;
-    rt->pending_commit_active = false;
-    rt->pending_commit_epoch = 0u;
+    const Status wst = rt->wait_commit(timeout_ms);
     if (!wst.ok()) {
         (void)rt->release();
         return wst;
@@ -1354,6 +1348,7 @@ Status release_qwen4_flashnext_mcu_runtime(McuFlashNextRuntime* rt) noexcept {
 Status destroy_qwen4_flashnext_mcu_runtime(McuFlashNextRuntime*& rt) noexcept {
     if (rt == nullptr) return Status::make_ok();
     const Status st = rt->shutdown();
+    if (rt->device >= 0) return st;
     delete rt;
     rt = nullptr;
     return st;
@@ -1373,7 +1368,7 @@ McuFlashNextStats get_qwen4_flashnext_mcu_stats(const McuFlashNextRuntime* rt) n
     s.decode_grid = rt->active_grid;
     s.verify_grid = rt->active_grid;
     s.shared_wgp = rt->session.shared_wgp();
-    s.resident_active = rt->session.fsm().valid();
+    s.resident_active = rt->session.fsm().running();
     return s;
 }
 

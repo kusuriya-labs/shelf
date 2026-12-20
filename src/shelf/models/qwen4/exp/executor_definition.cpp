@@ -120,7 +120,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
             ::shelf::kernel::kQwen4_35bVerifyMaxM;
     } else if (qwen4::qwen4_flashnext_megakernel_capable(cfg, model.weights())) {
         exec_config.custom_decode.dispatch_tag = 3u;
-        if (qwen4::mcu_flashnext_enabled()) {
+        if (options.tp_size == 2u && qwen4::mcu_flashnext_enabled()) {
             exec_config.custom_decode.resident_eligible = &qwen4::mcu_flashnext_eligible;
             exec_config.custom_decode.tp_resident_eligible = &qwen4::mcu_flashnext_eligible;
             exec_config.custom_decode.release_resident = &qwen4::release_qwen4_flashnext_mcu_opaque;

@@ -383,7 +383,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | `SHELF_MCU_JSON_DFA_TOKENIZER` | 未設定 | In-WGP 平坦 JSON オブジェクト制約生成用の `tokenizer.json` パス |
 | `SHELF_MCU_SAMPLING_CHECK` / `_DUMP_PLAN` | `0` / 未設定 | CPU 全語彙リプレイ照合（VRAM +256 MiB）／Lean 検証用 JSON 計画ダンプ |
 | `SHELF_MCU_TP_P2P` | `0` | `1` で TP=2 BF16 ワンショット AllReduce（1〜4 行・幅 2048 以下）に GPU-MCU 融合経路を使用 |
-| `SHELF_MCU_FLASHNEXT` | `SHELF_MCU` に追従（ヘッドレス `gfx1201` で `1`） | `1` で Qwen3.8-Flash-Next（`Qwen4Exp`）の TP=1/2/4 永続 Megakernel・語彙射影連鎖・自律 AR バースト・MTP 確定を GPU-MCU 実行 |
+| `SHELF_MCU_FLASHNEXT` | `SHELF_MCU=1` のときのみ既定で有効 | Qwen3.8-Flash-Next の TP=2 で GPU-MCU を使う。個別指定が優先され、`0` で無効。共有 WGP と 128 CTA の常駐が必要。未設定の `SHELF_MCU` や `auto` では自動で有効にならない |
 | `SHELF_MCU_MOE_DYNAMIC` | `0` | `1` で対応 EXL3 MoE ディスパッチを GPU-MCU へ委譲 |
 
 **代表的な運用組み合わせ例**:

@@ -292,6 +292,9 @@ shelf_embed_gpu_mcu_worker_hsaco(
     src/shelf/kernels/fused/qwen4_flashnext/mcu_aux_kernels.hip
     shelf_gpu_mcu
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_flashnext/mcu_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/quantization/codec/e4m3_detail.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_flashnext/megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
 )

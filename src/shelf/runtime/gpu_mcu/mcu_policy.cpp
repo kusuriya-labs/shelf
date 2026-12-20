@@ -212,7 +212,7 @@ McuPolicyResolution resolve_mcu_policy(
         out.mcu_batch_decode = out.master_enabled;
         out.mcu_shared_wgp = out.master_enabled;
         out.mcu_batch_mtp = out.master_enabled;
-        out.mcu_flashnext = out.master_enabled;
+        out.mcu_flashnext = out.master_enabled && out.master_mode == McuMasterMode::On;
 
         // Explicit individual env overrides take precedence over master defaults.
         if (has_non_empty_value(env.shelf_mcu_mtp)) {
@@ -502,6 +502,8 @@ bool mcu_flashnext_resolved_enabled(int device) noexcept {
         }
         return false;
     }
+    if (mode != McuMasterMode::On) return false;
+    if (device < 0) return true;
     return resolve_runtime_mcu_policy(device, /*emit_startup_log=*/true).mcu_flashnext;
 }
 

@@ -64,16 +64,10 @@ constexpr bool qwen4_flashnext_mcu_vocab_valid(uint32_t offset, uint32_t rows) n
     return rows != 0u && offset < INT32_MAX && rows <= INT32_MAX - offset;
 }
 
-// Preferred cooperative grids on RDNA4 (runtime selects largest fitting grid: 128 -> 127 -> 124 -> 112).
-inline constexpr uint32_t kQwen4FlashNextMcuGridSharedMaxGfx1201 = 128u;
-inline constexpr uint32_t kQwen4FlashNextMcuGridSharedFullVgprGfx1201 = 127u;
-inline constexpr uint32_t kQwen4FlashNextMcuGridIsolatedGfx1201 = 124u;
-inline constexpr uint32_t kQwen4FlashNextMcuGridFallbackGfx1201 = 112u;
-inline constexpr uint32_t kQwen4FlashNextMcuGridGfx1200 = 48u;
-
 inline constexpr uint32_t kQwen4FlashNextMcuLmHeadBlocks = 216u;
 inline constexpr uint32_t kQwen4FlashNextMcuBatchMaxEntries = 16u;
-inline constexpr uint32_t kQwen4FlashNextMcuBurstMaxSteps = 64u;
+inline constexpr uint32_t kQwen4FlashNextMcuBurstMaxSteps =
+    ::shelf::runtime::gpu_mcu::kMultiReqMaxBurstSteps;
 inline constexpr uint16_t kQwen4FlashNextMcuInvalidVariant = 0xFFFFu;
 
 enum class Qwen4FlashNextMcuVariant : uint16_t {
@@ -323,26 +317,20 @@ constexpr bool qwen4_flashnext_mcu_args_valid(
     return true;
 }
 
-constexpr uint32_t qwen4_flashnext_mcu_grid_for_wgps(
-    uint32_t total_wgps, bool shared_wgp) noexcept {
-    if (total_wgps == 32u) {
-        return shared_wgp ? kQwen4FlashNextMcuGridSharedFullVgprGfx1201
-                          : kQwen4FlashNextMcuGridIsolatedGfx1201;
-    }
-    if (total_wgps == 16u) return kQwen4FlashNextMcuGridGfx1200;
-    return 0u;
+constexpr bool qwen4_flashnext_mcu_slot_valid(
+    const Qwen4FlashNextMegakernelArgs& args, uint32_t slot) noexcept {
+    return slot < args.table.max_sequences && slot < args.gdn_state.max_sequences &&
+           slot < args.qsa_state.max_sequences &&
+           (!args.ple_conv_state_base || slot < args.ple_conv_max_sequences);
+}
+
+constexpr bool qwen4_flashnext_mcu_grid_valid(uint32_t grid, bool shared_wgp) noexcept {
+    return shared_wgp && grid == kQwen4FlashNextGrid;
 }
 
 constexpr uint32_t qwen4_flashnext_mcu_barrier_epochs(uint32_t layer_count) noexcept {
     return layer_count * kQwen4FlashNextMcuAllReducesPerLayer;
 }
 
-inline bool qwen4_flashnext_mcu_opt_in_enabled() noexcept {
-    const char* env = std::getenv("SHELF_MCU_FLASHNEXT");
-    if (env != nullptr && env[0] != '\0') {
-        return env[0] != '0';
-    }
-    return false;
-}
 
 }
