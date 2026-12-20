@@ -246,7 +246,7 @@ bool test_persistent_and_qk_fusion(uint32_t h, uint32_t f, bool fp8_kv) {
     const uint32_t kv = h / 4u;
     constexpr uint32_t layers = 2u;
     constexpr uint32_t page = 16u;
-    constexpr uint32_t pages = 40u;  // 640 tokens -> covers both pos < 512 and pos >= 512!
+    constexpr uint32_t pages = 40u;
 
     std::vector<shelf::runtime::WeightSlot> h_weights;
     std::vector<shelf::runtime::StaticParameterSlot> h_params;
@@ -421,17 +421,25 @@ bool test_persistent_and_qk_fusion(uint32_t h, uint32_t f, bool fp8_kv) {
         check(launch_residual_add_bf16(rl.residual, hh, rl.down.p[0].out, hh, rl.output, hh, 1, hh, nullptr));
     };
 
-    // Test steps 0..17 (short ctx, crosses page boundary) and step 520 (long ctx split-KV!)
-    const uint32_t test_steps[] = {0u, 1u, 15u, 16u, 17u, 520u};
+    // 同じグラフでページ境界、分割切替、最終位置をまたぐ。毎回カウンタも初期化される。
+    const uint32_t test_steps[] = {0u, 1u, 15u, 16u, 17u, 31u, 32u, 33u, 520u, pages * page - 1u};
+    ma.input = bf(h, 0.0f);
+    hipStream_t stream{};
+    hipGraph_t graph{};
+    hipGraphExec_t exec{};
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+    check(launch_hunyuan_megakernel(ma, stream));
+    check(hipStreamEndCapture(stream, &graph));
+    check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (uint32_t position : test_steps) {
         const uint32_t seq = 0u;
         check(hipMemcpy(slot, &seq, 4, hipMemcpyHostToDevice));
         check(hipMemcpy(pos, &position, 4, hipMemcpyHostToDevice));
-        const bf16_t* inp = bf(h, 0.0f);
-        ma.input = inp;
-        check(launch_hunyuan_megakernel(ma, nullptr));
+        check(hipGraphLaunch(exec, stream));
+        check(hipStreamSynchronize(stream));
 
-        const bf16_t* cur = inp;
+        const bf16_t* cur = ma.input;
         for (uint32_t l = 0; l < layers; ++l) {
             ref_layers[l].input = cur;
             if (!fp8_kv) reference(ref_layers[l], tmp);
@@ -455,6 +463,7 @@ bool test_persistent_and_qk_fusion(uint32_t h, uint32_t f, bool fp8_kv) {
         for (uint32_t i = 0; i < h; ++i) {
             const float gv = host_bf16_to_f32(got[i]);
             const float ev = host_bf16_to_f32(exp[i]);
+            if (!std::isfinite(gv) || !std::isfinite(ev)) return false;
             const float diff = std::fabs(gv - ev);
             const float rel = diff / std::max(1.0f, std::fabs(ev));
             if (rel > max_rel) {
@@ -470,6 +479,29 @@ bool test_persistent_and_qk_fusion(uint32_t h, uint32_t f, bool fp8_kv) {
             return false;
         }
     }
+
+    const auto rejects = [&](uint32_t position, uint32_t seq) {
+        check(hipMemset(ma.error_word, 0, sizeof(uint32_t)));
+        check(hipMemcpy(slot, &seq, sizeof(seq), hipMemcpyHostToDevice));
+        check(hipMemcpy(pos, &position, sizeof(position), hipMemcpyHostToDevice));
+        check(hipGraphLaunch(exec, stream));
+        check(hipStreamSynchronize(stream));
+        uint32_t error = 0;
+        check(hipMemcpy(&error, ma.error_word, sizeof(error), hipMemcpyDeviceToHost));
+        return error != 0u;
+    };
+    if (!rejects(pages * page, 0u) || !rejects(UINT32_MAX, 0u) || !rejects(0u, 1u)) return false;
+    const uint32_t saved = bt[0];
+    bt[0] = pages;
+    check(hipMemcpy(const_cast<uint32_t*>(ma.table.block_tables), bt.data(), sizeof(uint32_t), hipMemcpyHostToDevice));
+    if (!rejects(0u, 0u) || !rejects(32u, 0u)) return false;
+    check(hipMemcpy(const_cast<uint32_t*>(ma.table.block_tables), &saved, sizeof(saved), hipMemcpyHostToDevice));
+    check(hipGraphExecDestroy(exec));
+    check(hipGraphDestroy(graph));
+    check(hipStreamDestroy(stream));
+    auto invalid = ma;
+    invalid.kv_bf16.page_tokens = invalid.kv_fp8.page_tokens = 0u;
+    if (launch_hunyuan_megakernel(invalid, nullptr) != hipErrorInvalidValue) return false;
 
     // Also test batched launch_hunyuan_qk_rope_norm_kv_append (rows=16)
     constexpr uint32_t R = 16u;
@@ -502,6 +534,34 @@ bool test_persistent_and_qk_fusion(uint32_t h, uint32_t f, bool fp8_kv) {
     check(launch_rmsnorm_offset_bf16(k_tmp, ref_layers[0].k_norm, k_ref, R, kv, 128, kv, kv, false, ma.eps, 0, nullptr, true));
     check(hipDeviceSynchronize());
 
+    KvAppendCommonArgs app{k_ref, v_in, kv, kv, d_rslot, d_rpos, ma.table.block_tables,
+                           pages, 1u, R, 0u, page, pages, layers, kv / 128u, 128u,
+                           kv, page * kv, pages * page * kv};
+    if (fp8_kv)
+        check(launch_kv_append_fp8_e4m3(app, ref_kv_fp8.k_pool, ref_kv_fp8.v_pool,
+                                       ref_kv_fp8.k_scale_pool, ref_kv_fp8.v_scale_pool, nullptr));
+    else
+        check(launch_kv_append_bf16(app, ref_kv_bf16.k_pool, ref_kv_bf16.v_pool, nullptr));
+    const auto same = [](const auto* a, const auto* b, size_t n) {
+        std::vector<unsigned char> x(n * sizeof(*a)), y(x.size());
+        check(hipMemcpy(x.data(), a, x.size(), hipMemcpyDeviceToHost));
+        check(hipMemcpy(y.data(), b, y.size(), hipMemcpyDeviceToHost));
+        return x == y;
+    };
+    for (uint32_t r : r_pos) {
+        const size_t off = (size_t(bt[r / page]) * page + r % page) * kv;
+        if (fp8_kv) {
+            const auto& a = ma.kv_fp8;
+            if (!same(a.k_pool + off, ref_kv_fp8.k_pool + off, kv) ||
+                !same(a.v_pool + off, ref_kv_fp8.v_pool + off, kv) ||
+                !same(a.k_scale_pool + off / 128, ref_kv_fp8.k_scale_pool + off / 128, kv / 128) ||
+                !same(a.v_scale_pool + off / 128, ref_kv_fp8.v_scale_pool + off / 128, kv / 128))
+                return false;
+        } else if (!same(ma.kv_bf16.k_pool + off, ref_kv_bf16.k_pool + off, kv) ||
+                   !same(ma.kv_bf16.v_pool + off, ref_kv_bf16.v_pool + off, kv)) {
+            return false;
+        }
+    }
     std::vector<bf16_t> qg(R * h), qr(R * h);
     check(hipMemcpy(qg.data(), q_got, R * h * 2, hipMemcpyDeviceToHost));
     check(hipMemcpy(qr.data(), q_ref, R * h * 2, hipMemcpyDeviceToHost));
@@ -518,7 +578,7 @@ bool test_persistent_and_qk_fusion(uint32_t h, uint32_t f, bool fp8_kv) {
 }
 
 int main() {
-    return geometry(2048, 6144) && geometry(4096, 14336) &&
+    return hunyuan_megakernel_grid_size(3072u, false) == 0u && geometry(2048, 6144) && geometry(4096, 14336) &&
            test_persistent_and_qk_fusion(2048, 6144, false) &&
            test_persistent_and_qk_fusion(2048, 6144, true) &&
            test_persistent_and_qk_fusion(4096, 14336, false) &&

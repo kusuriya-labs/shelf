@@ -5,6 +5,18 @@ namespace paged_attention_test {
 
 void basic() {
     Config c;
+    for (const auto rows : {3u, 4u, 8u, 31u, 32u, 33u}) {
+        c = Config{};
+        c.q_heads = 16;
+        c.head_dim = 128;
+        c.page_tokens = 16;
+        c.rows = rows;
+        c.visible_override = 33;
+        c.out_bf16 = true;
+        run_case(c, "bf16 GQA4 d128 partial page");
+        c.fp8 = true;
+        run_case(c, "fp8 GQA4 d128 partial page");
+    }
     for (const auto [qh, kvh] : {std::pair{16u, 1u}, std::pair{24u, 4u}, std::pair{32u, 4u}}) {
         for (const auto rows : {1u, 23u}) {
             c = Config{};

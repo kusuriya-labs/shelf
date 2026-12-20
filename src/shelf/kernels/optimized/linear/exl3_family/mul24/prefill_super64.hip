@@ -872,7 +872,8 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
     }
     for (uint32_t b0 = 0u; b0 < nb; b0 += nbp) {
         const uint32_t nbc = nb - b0 < nbp ? nb - b0 : nbp;
-        const uint32_t pta = (rows <= 64u) ? (nbc <= 32u ? 1u : 2u)
+        const uint32_t pta = dense_bytes == 0u ? (nbc <= 4u && rows > 64u ? 2u : 4u)
+                           : (rows <= 64u) ? (nbc <= 32u ? 1u : 2u)
                            : (rows <= 128u ? (nbc <= 16u ? 1u : 2u)
                                            : (rows <= 256u ? (nbc <= 16u ? 2u : 4u)
                                                            : (nbc <= 4u ? 2u : 4u)));

@@ -69,7 +69,7 @@ Result<execution::OptimizedLaunchResult> try_hunyuan_qk_rope_norm_kv_append(
                !std::getenv("SHELF_OP_DUMP") && !std::getenv("SHELF_OP_SYNC") &&
                !std::getenv("SHELF_LAYER_DUMP_DIR") && !std::getenv("SHELF_KV_CALIB_DUMP");
     }();
-    if (!enabled || end - i < 5u || c.actual_rows == 0u || c.value_trace ||
+    if (!enabled || end - i < 5u || c.actual_rows < 2u || c.actual_rows > 65535u || c.tp_active || c.value_trace ||
         c.layer_override_count || c.rope_positions || !c.row_positions || !c.row_sequence_slots ||
         !c.host_parameters || !c.rope_inv_freq || c.rope_table_stride < 64u)
         return miss;
@@ -129,7 +129,12 @@ Result<execution::OptimizedLaunchResult> try_hunyuan_qk_rope_norm_kv_append(
         q_out.value().dtype != runtime::ValueDType::BF16 ||
         !q_in.value().ptr || !k_in.value().ptr || !v_in.value().ptr || !q_out.value().ptr)
         return miss;
-    if (q_in.value().feature_count != q_out.value().feature_count ||
+    if (!q_in.value().feature_count || !k_in.value().feature_count ||
+        q_in.value().row_stride < q_in.value().feature_count ||
+        q_out.value().row_stride < q_out.value().feature_count ||
+        k_in.value().row_stride < k_in.value().feature_count ||
+        v_in.value().row_stride < v_in.value().feature_count ||
+        q_in.value().feature_count != q_out.value().feature_count ||
         k_in.value().feature_count != v_in.value().feature_count ||
         (q_in.value().feature_count % 128u) != 0u ||
         (k_in.value().feature_count % 128u) != 0u)
@@ -264,7 +269,8 @@ Result<bool> try_hunyuan_megakernel(
         ops.front().kernel_id != K::EMBEDDING_LOOKUP || ops.front().output_count != 1u ||
         !ctx.rope_inv_freq || ctx.rope_table_stride < 64u ||
         !ctx.weights || !ctx.device_weights || !ctx.host_parameters || !ctx.parameters ||
-        !ctx.exl3_accum || ctx.exl3_accum_bytes < kernel::kHunyuanMegakernelWorkspaceBytes ||
+        !ctx.exl3_accum || reinterpret_cast<uintptr_t>(ctx.exl3_accum) % 256u ||
+        ctx.exl3_accum_bytes < kernel::kHunyuanMegakernelWorkspaceBytes ||
         !ctx.row_positions || !ctx.row_sequence_slots || !ctx.error_word)
         return miss("missing buffers or ops", ops.size());
 

@@ -37,6 +37,7 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.custom_decode.whole_program_dispatch = &try_hunyuan_megakernel;
     resolved.custom_decode.whole_program_eligible = &hunyuan_decode_graph_eligible;
     resolved.custom_decode.max_decode_graph_requests = 2048u;
+    resolved.custom_decode.use_batched_exl3 = true;
     return definition;
 }
 

@@ -432,6 +432,7 @@ struct HostExecutionContext {
     bool capturing_graph = false;
     bool tp_active = false;
     CustomLayerDispatchFn custom_layer_dispatch = nullptr;
+    bool use_batched_exl3 = false;
     bool tp_peer_armed = false;
     bool tp_peer_written = false;
     bool moe_down_packed_active = false;

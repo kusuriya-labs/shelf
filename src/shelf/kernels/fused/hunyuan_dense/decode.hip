@@ -506,7 +506,11 @@ struct alignas(256) HunyuanMegaWorkspace {
     alignas(16) int8_t codes[3][14336];
     alignas(16) float scales[3][14336 / 128];
     alignas(16) float accum[65536];
-    alignas(16) float attn_partials[128][130];
+    struct alignas(16) Partial {
+        float maximum, denominator;
+        float4 values[32];
+    };
+    Partial attn_partials[128];
 };
 static_assert(sizeof(HunyuanMegaWorkspace) <= kHunyuanMegakernelWorkspaceBytes);
 
@@ -522,6 +526,8 @@ __device__ __forceinline__ void mega_grid_barrier(HunyuanMegaWorkspace& w, uint3
         } else {
             while (__scoped_atomic_load_n(&gw->epoch, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < epoch)
                 __builtin_amdgcn_s_sleep(1);
+            // epoch の release と同期してから、他の wave に到着を伝える。
+            __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
         }
     }
     __syncthreads();
@@ -549,7 +555,7 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
     const uint32_t slot = *a.slots;
     const uint32_t page_tokens = FP8_KV ? a.kv_fp8.page_tokens : a.kv_bf16.page_tokens;
     const uint32_t num_pages = FP8_KV ? a.kv_fp8.num_pages : a.kv_bf16.num_pages;
-    if (slot >= a.table.max_sequences || pos / page_tokens >= a.table.block_table_stride) {
+    if (slot >= a.table.max_sequences || pos == UINT32_MAX || pos / page_tokens >= a.table.block_table_stride) {
         if (b == 0u && tid == 0u && a.error_word) atomicOr(a.error_word, 1u);
         return;
     }
@@ -598,8 +604,9 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
     const auto* weights = vector_live(a.weights);
     const auto* params = vector_live(a.params);
     const double* inv_freq = vector_live(a.inv_freq);
-    const float eps = a.eps;
-    const float scale = a.scale;
+    auto* const error_word = vector_live(a.error_word);
+    const float eps = vector_live(a.eps);
+    const float scale = vector_live(a.scale);
     const uint32_t layer_count = a.layer_count;
     uint32_t epoch = 0u;
 
@@ -683,9 +690,9 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
 
             if (stage == 0u) {
                 // Unified Attention:
-                // - pos < 512: single-pass (active_splits=1, 16 blocks) directly writes O codes,
+                // - pos < 32: single-pass (active_splits=1, 16 blocks) directly writes O codes,
                 //   saving 1 full-GPU grid barrier and 112 redundant Q-restore/RoPE blocks per layer.
-                // - pos >= 512: split-K across long_split_k blocks with zero intermediate barrier.
+                // - pos >= 32: split-K across long_split_k blocks with zero intermediate barrier.
                 const uint32_t total_pages = pos / page_tokens + 1u;
                 const uint32_t last_logical = total_pages - 1u;
                 const uint32_t active_splits = (pos < 32u) ? 1u : long_split_k;
@@ -695,8 +702,8 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                     const uint32_t kh = h >> 2u;
                     if (sp >= total_pages) {
                         if (tid == 0u) {
-                            w.attn_partials[task][0] = -FLT_MAX;
-                            w.attn_partials[task][1] = 0.0f;
+                            w.attn_partials[task].maximum = -FLT_MAX;
+                            w.attn_partials[task].denominator = 0.0f;
                         }
                         continue;
                     }
@@ -718,23 +725,25 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                         smem.attn.sn[lane + 32u] = rounded(sinf(a1));
                     }
                     __syncthreads();
-                    if (sp == 0u || tid < 128u) {
-                        const uint32_t is_k = tid >> 7u;
-                        const uint32_t d = tid & 127u;
-                        float* vec = is_k ? smem.attn.k : smem.attn.q;
+                    const bool active = sp == 0u || tid < 128u;
+                    const uint32_t is_k = tid >> 7u;
+                    const uint32_t d = tid & 127u;
+                    float* vec = is_k ? smem.attn.k : smem.attn.q;
+                    float rot = 0.0f;
+                    if (active) {
                         const float lhs = rounded(vec[d] * smem.attn.cs[d & 63u]);
                         const float rhs = rounded(vec[d ^ 64u] * smem.attn.sn[d & 63u]);
-                        const float rot = rounded(d < 64u ? (lhs - rhs) : (lhs + rhs));
+                        rot = rounded(d < 64u ? (lhs - rhs) : (lhs + rhs));
                         const float wsq = wave_sum_f32(rot * rot);
                         if (lane == 0u) s_wsum[wave] = wsq;
-                        __syncthreads();
+                    }
+                    __syncthreads();
+                    if (active) {
                         const float inv = rsqrtf(
                             ((is_k ? (s_wsum[4] + s_wsum[5] + s_wsum[6] + s_wsum[7])
                                    : (s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3])) / 128.0f) + eps);
                         const bf16_t* nw = p_norm(l.params[is_k ? HunyuanKNorm : HunyuanQNorm]);
                         vec[d] = rounded(rounded(rot * inv) * bf16_to_f32(nw[d]));
-                    } else {
-                        __syncthreads();
                     }
                     __syncthreads();
 
@@ -793,7 +802,11 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                          logical_i -= static_cast<int32_t>(active_splits)) {
                         const uint32_t logical = static_cast<uint32_t>(logical_i);
                         const uint32_t page = table[logical];
-                        if (page >= num_pages) break;
+                        if (page >= num_pages) {
+                            // 一部の CTA だけがグリッド同期を抜けないようにする。
+                            if (tid == 0u) atomicOr(error_word, 1u);
+                            break;
+                        }
                         const uint32_t start = logical * page_tokens;
                         const uint32_t lim = min(page_tokens, pos - start + 1u);
                         if constexpr (!FP8_KV) {
@@ -891,10 +904,10 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                                        {rounded(r.x * inv_d), rounded(r.y * inv_d),
                                         rounded(r.z * inv_d), rounded(r.w * inv_d)});
                         } else {
-                            *reinterpret_cast<float4*>(w.attn_partials[task] + 2u + lane * 4u) = r;
+                            w.attn_partials[task].values[lane] = r;
                             if (lane == 0u) {
-                                w.attn_partials[task][0] = m;
-                                w.attn_partials[task][1] = denom;
+                                w.attn_partials[task].maximum = m;
+                                w.attn_partials[task].denominator = denom;
                             }
                         }
                     }
@@ -907,17 +920,17 @@ void hunyuan_persistent_decode_kernel(HunyuanMegakernelArgs a) {
                         float m = -FLT_MAX;
                         for (uint32_t sp = 0u; sp < active_splits; ++sp) {
                             const uint32_t idx = sp * kQHeads + b;
-                            if (w.attn_partials[idx][1] > 0.0f) m = fmaxf(m, w.attn_partials[idx][0]);
+                            if (w.attn_partials[idx].denominator > 0.0f) m = fmaxf(m, w.attn_partials[idx].maximum);
                         }
                         float4 r{};
                         float denom = 0.0f;
                         for (uint32_t sp = 0u; sp < active_splits; ++sp) {
                             const uint32_t idx = sp * kQHeads + b;
-                            const float sd = w.attn_partials[idx][1];
+                            const float sd = w.attn_partials[idx].denominator;
                             if (sd <= 0.0f) continue;
-                            const float wt = __expf(w.attn_partials[idx][0] - m);
+                            const float wt = __expf(w.attn_partials[idx].maximum - m);
                             denom += sd * wt;
-                            const float4 av = *reinterpret_cast<const float4*>(w.attn_partials[idx] + 2u + lane * 4u);
+                            const float4 av = w.attn_partials[idx].values[lane];
                             r.x += av.x * wt; r.y += av.y * wt; r.z += av.z * wt; r.w += av.w * wt;
                         }
                         const float inv_d = denom > 0.0f ? (1.0f / denom) : 0.0f;
@@ -1062,6 +1075,7 @@ uint32_t probe_mega_grid_size() {
     int blocks = 0;
     uint32_t grid = 0u;
     if (hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+        prop.cooperativeLaunch && prop.warpSize == 32 && prop.maxThreadsPerBlock >= int(kMegaThreads) &&
         ::shelf::gpu::is_rdna4_arch_name(prop.gcnArchName) &&
         hipOccupancyMaxActiveBlocksPerMultiprocessor(
             &blocks, hunyuan_persistent_decode_kernel<H, F, FP8_KV>, kMegaThreads, 0) == hipSuccess &&
@@ -1102,7 +1116,23 @@ uint32_t hunyuan_megakernel_grid_size(uint32_t hidden_size, bool kv_is_fp8) {
 hipError_t launch_hunyuan_megakernel(const HunyuanMegakernelArgs& args_in, hipStream_t stream) {
     if (args_in.layer_count == 0u || args_in.layer_count > kHunyuanMaxLayers || !args_in.workspace)
         return hipErrorInvalidValue;
+    if (!args_in.input || !args_in.output || !args_in.positions || !args_in.slots ||
+        !args_in.weights || !args_in.params || !args_in.inv_freq || !args_in.error_word ||
+        !args_in.table.block_tables || !args_in.table.max_sequences || !args_in.table.block_table_stride ||
+        reinterpret_cast<uintptr_t>(args_in.workspace) % alignof(HunyuanMegaWorkspace) ||
+        args_in.kv_is_fp8 > 1u)
+        return hipErrorInvalidValue;
     const bool fp8 = args_in.kv_is_fp8 != 0u;
+    const auto valid_pool = [&](const auto& kv) {
+        return kv.k_pool && kv.v_pool && kv.page_tokens && kv.num_pages &&
+               kv.num_attention_layers >= args_in.layer_count && kv.head_dim == 128u &&
+               kv.kv_heads == args_in.hidden_size / 512u && kv.elems_per_token == args_in.hidden_size / 4u &&
+               uint64_t(kv.elems_per_token) * kv.page_tokens == kv.elems_per_page &&
+               uint64_t(kv.elems_per_page) * kv.num_pages == kv.elems_per_layer;
+    };
+    if (fp8 ? (!valid_pool(args_in.kv_fp8) || !args_in.kv_fp8.k_scale_pool || !args_in.kv_fp8.v_scale_pool)
+            : !valid_pool(args_in.kv_bf16))
+        return hipErrorInvalidValue;
     const uint32_t grid = hunyuan_megakernel_grid_size(args_in.hidden_size, fp8);
     if (grid == 0u) return hipErrorNotSupported;
     const hipError_t reset = hipMemsetAsync(args_in.workspace, 0, 256u, stream);

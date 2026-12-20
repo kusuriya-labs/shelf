@@ -269,6 +269,7 @@ struct ExecutorConfig {
         bool tp4_verify_batch = false;
         uint32_t verify_draft_cap = 0;
         uint32_t max_decode_graph_requests = 16u;
+        bool use_batched_exl3 = false;
         uint32_t single_decode_graph_max_visible = 0;
         const char* single_decode_graph_env_override = nullptr;
     };

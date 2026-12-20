@@ -502,6 +502,9 @@ hipError_t launch_attention_paged_bf16(
     if (common.head_dim == 128u && common.q_heads == common.kv_heads * 4u &&
         common.page_tokens == 16u && common.tree_anc_offsets == nullptr &&
         common.block_mask == nullptr && common.rows >= 4u &&
+        // 小バッチでは Q ヘッド単位の並列度を保つ。
+        uint64_t(common.rows) * common.kv_heads >= 128u &&
+        (common.elems_per_page % 8u) == 0u && (common.elems_per_layer % 8u) == 0u &&
         (common.elems_per_token % 8u) == 0u &&
         (reinterpret_cast<uintptr_t>(k_pool) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(v_pool) & 15u) == 0u) {
@@ -1784,6 +1787,7 @@ hipError_t launch_attention_paged_fp8_e4m3(
     if (common.head_dim == 128u && common.q_heads == common.kv_heads * 4u &&
         common.page_tokens == 16u && common.tree_anc_offsets == nullptr &&
         common.block_mask == nullptr && common.rows >= 4u &&
+        (common.elems_per_page % 16u) == 0u && (common.elems_per_layer % 16u) == 0u &&
         (common.elems_per_token % 16u) == 0u &&
         (reinterpret_cast<uintptr_t>(k_pool) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(v_pool) & 15u) == 0u) {

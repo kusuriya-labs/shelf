@@ -192,7 +192,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_HUNYUAN_DENSE_PERSISTENT` | `1` | runtime | `0` で Hy-MT3 の全層永続協調 Megakernel を無効にし、層内 10 起動融合（BF16 KV）へフォールバックする |
 | `SHELF_HUNYUAN_DENSE_QK_FUSION` | `1` | runtime | `0` で Hy-MT3 のバッチ Q/K RoPE + QK-Norm + KV-Append 融合カーネルを無効にする |
 | `SHELF_HUNYUAN_DENSE_HIP_GRAPH` | `1` | runtime | `0` で Hy-MT3 の高並列（`c > 16`、最大 2048）HIP Graph キャプチャ拡張を無効にする |
-| `SHELF_EXL3_RB32_MIN_ROWS` | `64` | runtime | EXL3 mul24 `rb32_gemmd` 経路（`PTA=1` / `PTA=2` および 6 bit F32 `lm_head` 単一パス）を有効にする最小行数 |
+| `SHELF_EXL3_RB32_MIN_ROWS` | `64` | runtime | Hy-MT3 の単一 GPU 用 EXL3 バッチ最適化を選ぶ最小行数。0 で追加経路を無効化。`SHELF_EXL3_INT8_DENSE` 指定時はそちらを優先する |
 | `SHELF_PLAMO_EXL3_PREFILL` | `1` | runtime | PLaMo 3 EXL3-INT8 の prefill モード（`0`: 無効、`1`: 既定、`3`: キャッシュ強制） |
 | `SHELF_PLAMO_EXL3_PREFILL_ROWS` | `65` | runtime | PLaMo 3 EXL3-INT8 prefill 経路を使う最小行数（下限 65） |
 | `SHELF_PLAMO_EXL3_NORM_ROTATE` | `1` | runtime | `0` で PLaMo 3 の `RMS_NORM` + EXL3 入力回転融合を無効にする |
