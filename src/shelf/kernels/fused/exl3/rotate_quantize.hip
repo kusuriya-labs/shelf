@@ -291,6 +291,7 @@ __global__ void __launch_bounds__(256) exl3_mul24_norm_rotate_multi_kernel(
     const uint16_t* __restrict__ suh0, int8_t* __restrict__ codes0, float* __restrict__ scales0,
     const uint16_t* __restrict__ suh1, int8_t* __restrict__ codes1, float* __restrict__ scales1,
     const uint16_t* __restrict__ suh2, int8_t* __restrict__ codes2, float* __restrict__ scales2,
+    const uint16_t* __restrict__ suh3, int8_t* __restrict__ codes3, float* __restrict__ scales3,
     uint32_t k, uint32_t code_stride, uint32_t scale_stride_f,
     uint32_t* __restrict__ reset_ctl, uint32_t reset_words,
     uint16_t* __restrict__ norm_out, uint32_t norm_stride) {
@@ -380,6 +381,10 @@ __global__ void __launch_bounds__(256) exl3_mul24_norm_rotate_multi_kernel(
             quantize_store_group_p(v0, v1, v2, v3, suh2 + col,
                 codes2 + static_cast<size_t>(m) * code_stride + col,
                 scales2 + static_cast<size_t>(m) * scale_stride_f + g, lane);
+        if constexpr (PLANES >= 4)
+            quantize_store_group_p(v0, v1, v2, v3, suh3 + col,
+                codes3 + static_cast<size_t>(m) * code_stride + col,
+                scales3 + static_cast<size_t>(m) * scale_stride_f + g, lane);
     }
 }
 
@@ -513,7 +518,7 @@ hipError_t launch_exl3_norm_rotate_quantize_multi(
     ::shelf::bf16_t* norm_out, uint32_t norm_out_stride,
     bool zero_offset) {
     if (rows == 0u) return hipSuccess;
-    if (!a || !weight || !planes || plane_count == 0u || plane_count > 3u ||
+    if (!a || !weight || !planes || plane_count == 0u || plane_count > 4u ||
         k == 0u || k > 8192u || (k % kBlock) != 0u ||
         a_stride < k || (a_stride % 4u) != 0u || (b != nullptr && (b_stride < k || (b_stride % 4u) != 0u)) ||
         (residual != nullptr && (residual_stride < k || (residual_stride % 4u) != 0u)) ||
@@ -532,6 +537,9 @@ hipError_t launch_exl3_norm_rotate_quantize_multi(
     const uint16_t* s2 = plane_count > 2u ? planes[2].suh : nullptr;
     int8_t* c2 = plane_count > 2u ? planes[2].codes : nullptr;
     float* sc2 = plane_count > 2u ? planes[2].scales : nullptr;
+    const uint16_t* s3 = plane_count > 3u ? planes[3].suh : nullptr;
+    int8_t* c3 = plane_count > 3u ? planes[3].codes : nullptr;
+    float* sc3 = plane_count > 3u ? planes[3].scales : nullptr;
     const uint32_t ss_f = scale_row_stride_bytes / 4u;
     const uint16_t* a16 = reinterpret_cast<const uint16_t*>(a);
     const uint16_t* b16 = reinterpret_cast<const uint16_t*>(b);
@@ -542,15 +550,19 @@ hipError_t launch_exl3_norm_rotate_quantize_multi(
         if (plane_count == 1u)
             producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<1, HAS_RES, ZERO_OFF><<<rows, 256, 0, stream>>>(
                 a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
-                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
+                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, s3, c3, sc3, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
         else if (plane_count == 2u)
             producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<2, HAS_RES, ZERO_OFF><<<rows, 256, 0, stream>>>(
                 a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
-                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
-        else
+                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, s3, c3, sc3, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
+        else if (plane_count == 3u)
             producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<3, HAS_RES, ZERO_OFF><<<rows, 256, 0, stream>>>(
                 a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
-                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
+                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, s3, c3, sc3, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
+        else
+            producer_f4_detail::exl3_mul24_norm_rotate_multi_kernel<4, HAS_RES, ZERO_OFF><<<rows, 256, 0, stream>>>(
+                a16, a_stride, b16, b_stride, r16, residual_stride, w16, eps,
+                s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, s3, c3, sc3, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words, no16, norm_out_stride);
     };
     if (b != nullptr) {
         if (zero_offset) dispatch.template operator()<true, true>();

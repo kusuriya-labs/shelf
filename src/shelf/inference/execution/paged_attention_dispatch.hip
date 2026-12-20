@@ -319,8 +319,8 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args(
 bool split_capability(const PagedAttentionResolvedArgs& args) {
     const uint32_t q_per_kv = args.common.q_heads / args.common.kv_heads;
     return args.kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3
-        ? ::shelf::kernel::paged_attention_fp8_split_supports(q_per_kv)
-        : ::shelf::kernel::paged_attention_bf16_split_supports(q_per_kv);
+        ? ::shelf::kernel::paged_attention_fp8_split_supports(q_per_kv, args.common.head_dim)
+        : ::shelf::kernel::paged_attention_bf16_split_supports(q_per_kv, args.common.head_dim);
 }
 
 PagedAttentionPlan plan_paged_attention(
@@ -407,16 +407,30 @@ PagedAttentionPlan plan_paged_attention(
         return plan;
     }
     const auto& c = args.common;
+    const uint32_t eff_visible =
+        (args.common.sliding_window != 0u && ctx.spec.max_visible_tokens > args.common.sliding_window)
+            ? args.common.sliding_window
+            : ctx.spec.max_visible_tokens;
+    const uint32_t verify_min_vis = c.head_dim == 128u ? 128u : kPagedAttentionSplitMinVisible;
     if (!plan.use_prefill && ctx.num_requests == 1u && ctx.num_verify_requests == 1u &&
         ::shelf::kernel::paged_verify_geometry(c) &&
-        ctx.spec.max_visible_tokens >= kPagedAttentionSplitMinVisible &&
+        eff_visible >= verify_min_vis &&
         ctx.decode_attn_partials != nullptr) {
-        constexpr uint32_t splits = ::shelf::kernel::kPagedVerifySplits;
-        if (::shelf::kernel::paged_verify_workspace_bytes(c.rows, c.q_heads, splits, args.kv_dtype) <=
-            ctx.decode_attn_partial_bytes) {
-            plan.verify_tile = true;
-            plan.splits = splits;
-            return plan;
+        uint32_t splits = ::shelf::kernel::kPagedVerifySplits;
+        if (c.head_dim == 128u) {
+            splits = (eff_visible >= 16384u) ? 64u
+                   : (eff_visible >= 4096u ? 32u : (eff_visible >= 1024u ? 16u : 8u));
+        }
+        while (splits >= 4u) {
+            if (::shelf::kernel::paged_verify_workspace_bytes(
+                    c.rows, c.q_heads, splits, args.kv_dtype, c.head_dim) <=
+                ctx.decode_attn_partial_bytes) {
+                plan.verify_tile = true;
+                plan.splits = splits;
+                return plan;
+            }
+            if (c.head_dim != 128u) break;
+            splits >>= 1u;
         }
     }
     if (!plan.use_prefill
@@ -424,8 +438,8 @@ PagedAttentionPlan plan_paged_attention(
         && ctx.decode_attn_partials != nullptr
         && args.common.q_heads % args.common.kv_heads == 0u) {
         const uint32_t q_per_kv = args.common.q_heads / args.common.kv_heads;
-        uint32_t s = (ctx.spec.max_visible_tokens >= 16384u) ? 64u
-                   : (ctx.spec.max_visible_tokens >= 4096u ? 32u : 16u);
+        uint32_t s = (eff_visible >= 16384u) ? 64u
+                   : (eff_visible >= 4096u ? 32u : 16u);
         while (s > 1u) {
             const uint64_t need =
                 static_cast<uint64_t>(split_rows) * args.common.kv_heads * s
@@ -440,17 +454,32 @@ PagedAttentionPlan plan_paged_attention(
     if (!plan.use_prefill
         && args.common.tree_anc_offsets == nullptr
         && ctx.decode_attn_partials != nullptr
-        && ctx.spec.max_visible_tokens >= kPagedAttentionSplitMinVisible
-        && args.common.head_dim == ::shelf::kernel::kPagedAttentionHeadLimit
         && args.common.q_heads % args.common.kv_heads == 0u
         && split_capability(args)) {
         const uint32_t q_per_kv = args.common.q_heads / args.common.kv_heads;
-        const uint32_t s = 16u;
-        const uint64_t need =
-            static_cast<uint64_t>(split_rows) * args.common.kv_heads * s
-            * q_per_kv * (2u + ::shelf::kernel::kPagedAttentionHeadLimit) * 4u;
-        if (need <= ctx.decode_attn_partial_bytes)
-            plan.splits = s;
+        const bool d128_q16 = args.common.head_dim == 128u && q_per_kv == 16u;
+        if (d128_q16 && eff_visible >= 128u) {
+            uint32_t s = (eff_visible >= 16384u) ? 32u
+                       : (eff_visible >= 2048u ? 16u : (eff_visible >= 512u ? 8u : 4u));
+            while (s >= 2u) {
+                const uint64_t need =
+                    static_cast<uint64_t>(split_rows) * args.common.kv_heads * s *
+                    q_per_kv * (2u + 128u) * 4u;
+                if (need <= ctx.decode_attn_partial_bytes) {
+                    plan.splits = s;
+                    return plan;
+                }
+                s >>= 1u;
+            }
+        } else if (eff_visible >= kPagedAttentionSplitMinVisible &&
+                   args.common.head_dim == ::shelf::kernel::kPagedAttentionHeadLimit) {
+            const uint32_t s = 16u;
+            const uint64_t need =
+                static_cast<uint64_t>(split_rows) * args.common.kv_heads * s
+                * q_per_kv * (2u + ::shelf::kernel::kPagedAttentionHeadLimit) * 4u;
+            if (need <= ctx.decode_attn_partial_bytes)
+                plan.splits = s;
+        }
     }
     return plan;
 }
@@ -810,6 +839,7 @@ PhysicalResolveStatus append_prefill_region(
                 : (ctx.spec.max_visible_tokens != 0u ? ctx.spec.max_visible_tokens : capacity);
             k.splits = static_cast<uint32_t>(std::min<uint64_t>(
                 visible, UINT32_MAX));
+            k.min_visible_tokens = ctx.spec.min_visible_tokens;
         }
     }
     return PhysicalResolveStatus::Applicable;
@@ -926,15 +956,20 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
             split.variant = PhysicalPagedAttentionVariant::VerifySplit;
             split.partials = reinterpret_cast<uint64_t>(ctx.decode_attn_partials);
             split.splits = plan.splits;
-            split.grid = a.common.kv_heads * plan.splits;
-            split.workgroup = a.common.rows > 8u ? 192u : 96u;
+            if (a.common.head_dim == 128u) {
+                split.grid = (a.common.q_heads / 8u) * plan.splits;
+                split.workgroup = a.common.rows > 8u ? 256u : 128u;
+            } else {
+                split.grid = a.common.kv_heads * plan.splits;
+                split.workgroup = a.common.rows > 8u ? 192u : 96u;
+            }
             auto& reduce = out.kernels[out.physical_count++];
             reduce.variant = PhysicalPagedAttentionVariant::VerifyReduce;
             reduce.common = a.common;
             reduce.partials = split.partials;
             reduce.splits = split.splits;
             reduce.grid = a.common.rows * a.common.q_heads;
-            reduce.workgroup = 256u;
+            reduce.workgroup = a.common.head_dim == 128u ? 128u : 256u;
             return PhysicalResolveStatus::Applicable;
         }
         if (plan.qsa_sparse) {
@@ -1254,7 +1289,7 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                             k.blocks_per_head, k.splits, stream,
                             reinterpret_cast<const uint8_t*>(k.k_host_pool),
                             reinterpret_cast<const uint8_t*>(k.v_host_pool),
-                            k.vram_num_pages, k.host_num_pages);
+                            k.vram_num_pages, k.host_num_pages, k.min_visible_tokens);
                 } else {
                     herr = ::shelf::kernel::launch_attention_paged_prefill_rotg4(
                         k.common, reinterpret_cast<const uint8_t*>(k.k_pool),

@@ -222,7 +222,7 @@ hipError_t launch_group_dyn(const PlamoExl3ProjectionGroup &args, const PlamoExl
 }
 hipError_t launch_plamo_exl3_projection_rotate(const PlamoExl3ProjectionGroup &args,
                                                hipStream_t stream) {
-    if (!args.input || !args.rows || !args.k || args.k % 128u || !args.count || args.count > 3u ||
+    if (!args.input || !args.rows || !args.k || args.k % 128u || !args.count || args.count > 4u ||
         args.input_stride < args.k || args.scale_stride_bytes % 4u ||
         args.scale_stride_bytes < args.k / 128u * 4u)
         return hipErrorInvalidValue;
@@ -247,7 +247,7 @@ hipError_t launch_plamo_exl3_projection(const PlamoExl3ProjectionGroup &requeste
     bool has_custom_rate = false;
     uint32_t uniform_rate = 0u;
     bool uniform = true;
-    for (uint32_t i = 0u; i < args.count && i < 3u; ++i) {
+    for (uint32_t i = 0u; i < args.count && i < 4u; ++i) {
         if (rates != nullptr && rates->rate_blocks[i] != nullptr) {
             has_custom_rate = true;
             uniform = false;
@@ -268,7 +268,7 @@ hipError_t launch_plamo_exl3_projection(const PlamoExl3ProjectionGroup &requeste
         else if (r != uniform_rate) uniform = false;
     }
     const bool grouped_3bit = bits == 3u && args.rows <= 16u && !allow_shape_fusion;
-    if (args.count == 0u || args.count > 3u || args.rows == 0u || args.rows >= 256u ||
+    if (args.count == 0u || args.count > 4u || args.rows == 0u || args.rows >= 256u ||
         args.k % 128u != 0u || args.scale_stride_bytes % 4u != 0u || !args.input ||
         args.input_stride < args.k || args.scale_stride_bytes < args.k / 128u * 4u)
         return hipErrorInvalidValue;

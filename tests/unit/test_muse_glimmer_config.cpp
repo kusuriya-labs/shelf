@@ -415,6 +415,22 @@ int main() {
         }
     }
 
+    {
+        auto probe_res = shelf::models::probe_model(wrapped.string(), true);
+        if (!probe_res.ok() ||
+            std::string(probe_res.value().capabilities.default_rotg4_kv_dtype) != "rotg4:k5v4") {
+            std::fprintf(stderr, "muse_glimmer default_rotg4_kv_dtype must be rotg4:k5v4\n");
+            return 1;
+        }
+        shelf::models::ModelRuntimeRequest req;
+        req.model_dir = wrapped.string();
+        auto opt_res = shelf::models::resolve_model_options(req);
+        if (!opt_res.ok() || opt_res.value().default_rotg4_kv_dtype != "rotg4:k5v4") {
+            std::fprintf(stderr, "resolve_model_options default_rotg4_kv_dtype must be rotg4:k5v4\n");
+            return 1;
+        }
+    }
+
     std::printf("test_muse_glimmer_config: PASS\n");
     return 0;
 }

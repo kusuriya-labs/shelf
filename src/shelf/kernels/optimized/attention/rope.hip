@@ -565,4 +565,95 @@ hipError_t launch_mrope_interleaved_bf16_rounded(
     return hipGetLastError();
 }
 
+namespace {
+
+template <bool kApplyRope>
+__global__ __launch_bounds__(64)
+void weightless_qk_norm_rope_d128_bf16_kernel(
+    const bf16* __restrict__ q_in, uint32_t q_in_stride,
+    bf16* __restrict__ q_out, uint32_t q_out_stride, uint32_t q_heads,
+    const bf16* __restrict__ k_in, uint32_t k_in_stride,
+    bf16* __restrict__ k_out, uint32_t k_out_stride,
+    const uint32_t* __restrict__ positions, float eps,
+    float theta, const double* __restrict__ inv_freq, float attention_factor) {
+    const uint32_t h_idx = blockIdx.x;
+    const uint32_t row = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const bool is_q = h_idx < q_heads;
+    const uint32_t head = is_q ? h_idx : (h_idx - q_heads);
+    const bf16* in_row = (is_q ? q_in : k_in) +
+        static_cast<size_t>(row) * (is_q ? q_in_stride : k_in_stride) +
+        static_cast<size_t>(head) * 128u;
+    bf16* out_row = (is_q ? q_out : k_out) +
+        static_cast<size_t>(row) * (is_q ? q_out_stride : k_out_stride) +
+        static_cast<size_t>(head) * 128u;
+
+    const float x0 = __bfloat162float(in_row[tid]);
+    const float x1 = __bfloat162float(in_row[tid + 64u]);
+    float ss = x0 * x0 + x1 * x1;
+    ss += __shfl_xor(ss, 16u);
+    ss += __shfl_xor(ss, 8u);
+    ss += __shfl_xor(ss, 4u);
+    ss += __shfl_xor(ss, 2u);
+    ss += __shfl_xor(ss, 1u);
+    __shared__ float s_wave[2];
+    if ((tid & 31u) == 0u) s_wave[tid >> 5u] = ss;
+    __syncthreads();
+    const float total_ss = s_wave[0] + s_wave[1];
+    const float inv_rms = rsqrtf(total_ss * (1.0f / 128.0f) + eps);
+    const float n0 = x0 * inv_rms;
+    const float n1 = x1 * inv_rms;
+    if constexpr (kApplyRope) {
+        const uint32_t pos = positions != nullptr ? positions[row] : row;
+        const double freq = inv_freq != nullptr
+            ? inv_freq[tid]
+            : 1.0 / pow(static_cast<double>(theta), static_cast<double>(tid) * (1.0 / 64.0));
+        double sn = 0.0;
+        double cs = 0.0;
+        sincos(static_cast<double>(pos) * freq, &sn, &cs);
+        const float csf = static_cast<float>(cs) * attention_factor;
+        const float snf = static_cast<float>(sn) * attention_factor;
+        out_row[tid] = __float2bfloat16(n0 * csf - n1 * snf);
+        out_row[tid + 64u] = __float2bfloat16(n1 * csf + n0 * snf);
+    } else {
+        out_row[tid] = __float2bfloat16(n0);
+        out_row[tid + 64u] = __float2bfloat16(n1);
+    }
+}
+
+}
+
+hipError_t launch_weightless_qk_norm_rope_d128_bf16(
+    const bf16_t* q_in, uint32_t q_in_stride,
+    bf16_t* q_out, uint32_t q_out_stride, uint32_t q_heads,
+    const bf16_t* k_in, uint32_t k_in_stride,
+    bf16_t* k_out, uint32_t k_out_stride, uint32_t kv_heads,
+    const uint32_t* positions, uint32_t rows, float eps,
+    bool apply_rope, float theta, const double* inv_freq,
+    float attention_factor, hipStream_t stream) {
+    if (q_in == nullptr || q_out == nullptr || k_in == nullptr || k_out == nullptr)
+        return hipErrorInvalidValue;
+    if (rows == 0u || rows > 65535u || q_heads == 0u || kv_heads == 0u)
+        return hipErrorInvalidValue;
+    if (apply_rope && inv_freq == nullptr && theta <= 0.0f)
+        return hipErrorInvalidValue;
+    const dim3 grid(q_heads + kv_heads, rows);
+    if (apply_rope) {
+        weightless_qk_norm_rope_d128_bf16_kernel<true><<<grid, 64u, 0, stream>>>(
+            reinterpret_cast<const bf16*>(q_in), q_in_stride,
+            reinterpret_cast<bf16*>(q_out), q_out_stride, q_heads,
+            reinterpret_cast<const bf16*>(k_in), k_in_stride,
+            reinterpret_cast<bf16*>(k_out), k_out_stride,
+            positions, eps, theta, inv_freq, attention_factor);
+    } else {
+        weightless_qk_norm_rope_d128_bf16_kernel<false><<<grid, 64u, 0, stream>>>(
+            reinterpret_cast<const bf16*>(q_in), q_in_stride,
+            reinterpret_cast<bf16*>(q_out), q_out_stride, q_heads,
+            reinterpret_cast<const bf16*>(k_in), k_in_stride,
+            reinterpret_cast<bf16*>(k_out), k_out_stride,
+            positions, eps, theta, inv_freq, attention_factor);
+    }
+    return hipGetLastError();
+}
+
 }  // namespace shelf::kernel

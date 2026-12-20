@@ -1095,6 +1095,519 @@ void shelf_attention_paged_bf16_reduce_q8_full(
         args.common, args.partials, args.splits, args.common.output);
 }
 
+
+namespace { namespace v_decode_d128_q16 {
+
+using bf16 = __hip_bfloat16;
+using fp8 = ::shelf::kernel::fp8e4m3_storage_t;
+
+constexpr uint32_t kSplitWaves = 4u;
+constexpr uint32_t kSplitThreads = kSplitWaves * 32u;
+constexpr uint32_t kHeadDim = 128u;
+constexpr uint32_t kQPerKV = 16u;
+constexpr uint32_t kElemsPerLane = 4u;
+constexpr uint32_t kMaxSplits = 32u;
+constexpr uint32_t kPartialStride = kQPerKV * (2u + kHeadDim);
+
+__device__ __forceinline__ float warp_sum_32(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+__device__ __forceinline__ float bf16_u16_to_f32(uint16_t h) {
+    return __builtin_bit_cast(float, static_cast<uint32_t>(h) << 16u);
+}
+
+__global__ __launch_bounds__(kSplitThreads)
+void attention_paged_split_bf16_d128_q16_kernel(
+    const PagedAttentionCommonArgs a,
+    const bf16* __restrict__ k_pool,
+    const bf16* __restrict__ v_pool,
+    float* __restrict__ partials,
+    const uint32_t splits) {
+    const uint32_t kv_heads = a.kv_heads;
+    const uint32_t page_tokens = a.page_tokens;
+    const float scale = a.scale;
+
+    const uint32_t task = blockIdx.x;
+    const uint32_t split = task % splits;
+    const uint32_t rest = task / splits;
+    const uint32_t kv_head = rest % kv_heads;
+    const uint32_t row = rest / kv_heads;
+    if (row >= a.rows) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+
+    __shared__ float q_lds[kQPerKV * kHeadDim];
+    __shared__ float acc_lds[kSplitWaves * kQPerKV * kHeadDim];
+    __shared__ float m_lds[kSplitWaves * kQPerKV];
+    __shared__ float s_lds[kSplitWaves * kQPerKV];
+    __shared__ uint32_t row_valid_shared;
+    __shared__ uint32_t visible_shared;
+    __shared__ uint32_t page_begin_shared;
+    __shared__ uint32_t page_end_shared;
+    __shared__ const uint32_t* block_table_shared;
+
+    if (tid == 0u) {
+        const uint32_t slot = a.row_sequence_slots[row];
+        uint32_t valid = 1u;
+        uint32_t visible = 0u;
+        if (slot >= a.max_sequences) {
+            valid = 0u;
+        } else {
+            const uint64_t v64 = static_cast<uint64_t>(a.row_positions[row]) + 1u;
+            const uint64_t cap = static_cast<uint64_t>(a.block_table_stride) * page_tokens;
+            if (v64 > cap) valid = 0u;
+            else visible = static_cast<uint32_t>(v64);
+        }
+        const uint32_t page_count = (visible + page_tokens - 1u) / page_tokens;
+        const uint32_t min_pos_s =
+            (a.sliding_window != 0u && visible > a.sliding_window)
+                ? (visible - a.sliding_window)
+                : 0u;
+        const uint32_t min_page_s = min_pos_s / page_tokens;
+        const uint32_t active_pages =
+            (page_count > min_page_s) ? (page_count - min_page_s) : 0u;
+        const uint32_t per = (active_pages + splits - 1u) / splits;
+        row_valid_shared = valid;
+        visible_shared = visible;
+        page_begin_shared = min_page_s + split * per;
+        page_end_shared = (page_count < page_begin_shared + per) ? page_count : page_begin_shared + per;
+        block_table_shared = a.block_tables +
+            static_cast<size_t>(valid != 0u ? slot : 0u) * a.block_table_stride;
+    }
+    detail::lds_barrier();
+    if (row_valid_shared == 0u) return;
+
+    const uint32_t visible = visible_shared;
+    const uint32_t* block_table = block_table_shared;
+    const uint32_t page_begin = page_begin_shared;
+    const uint32_t page_end = page_end_shared;
+
+    float* partial_base = partials +
+        static_cast<size_t>((static_cast<size_t>(row) * kv_heads + kv_head) * splits + split) *
+            kPartialStride;
+
+    const bf16* q_base = reinterpret_cast<const bf16*>(a.q) +
+        static_cast<size_t>(row) * a.q_row_stride +
+        static_cast<size_t>(kv_head * kQPerKV) * kHeadDim;
+    for (uint32_t e = tid; e < kQPerKV * kHeadDim; e += kSplitThreads) {
+        q_lds[e] = __bfloat162float(q_base[e]);
+    }
+    detail::lds_barrier();
+
+    const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
+    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer;
+    const uint32_t min_pos =
+        (a.sliding_window != 0u && visible > a.sliding_window)
+            ? (visible - a.sliding_window)
+            : 0u;
+
+    float run_max[kQPerKV];
+    float run_sum[kQPerKV];
+    float acc[kQPerKV][kElemsPerLane];
+    #pragma unroll
+    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+        run_max[qh] = -FLT_MAX;
+        run_sum[qh] = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < kElemsPerLane; ++j) acc[qh][j] = 0.0f;
+    }
+
+    uint32_t bad = 0u;
+    const uint32_t d_base = lane * 4u;
+    for (uint32_t page_index = page_begin; page_index < page_end; ++page_index) {
+        const uint32_t page = block_table[page_index];
+        if (page >= a.num_pages) {
+            bad = 1u;
+            break;
+        }
+        const uint64_t page_base = layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
+        const uint32_t page_start = page_index * page_tokens;
+        const uint32_t tokens_here =
+            (visible - page_start < page_tokens) ? (visible - page_start) : page_tokens;
+        for (uint32_t off = wave; off < tokens_here; off += kSplitWaves) {
+            if (page_start + off < min_pos ||
+                !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift,
+                                     row, page_start + off))
+                continue;
+            const uint64_t elem = page_base + static_cast<uint64_t>(off) * a.elems_per_token;
+            const uint2 kv_raw = *reinterpret_cast<const uint2*>(k_pool + elem + head_off + d_base);
+            const uint2 vv_raw = *reinterpret_cast<const uint2*>(v_pool + elem + head_off + d_base);
+            const float kf0 = bf16_u16_to_f32(static_cast<uint16_t>(kv_raw.x & 0xFFFFu));
+            const float kf1 = bf16_u16_to_f32(static_cast<uint16_t>(kv_raw.x >> 16u));
+            const float kf2 = bf16_u16_to_f32(static_cast<uint16_t>(kv_raw.y & 0xFFFFu));
+            const float kf3 = bf16_u16_to_f32(static_cast<uint16_t>(kv_raw.y >> 16u));
+            const float vf0 = bf16_u16_to_f32(static_cast<uint16_t>(vv_raw.x & 0xFFFFu));
+            const float vf1 = bf16_u16_to_f32(static_cast<uint16_t>(vv_raw.x >> 16u));
+            const float vf2 = bf16_u16_to_f32(static_cast<uint16_t>(vv_raw.y & 0xFFFFu));
+            const float vf3 = bf16_u16_to_f32(static_cast<uint16_t>(vv_raw.y >> 16u));
+            #pragma unroll
+            for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+                const float* qr = q_lds + qh * kHeadDim + d_base;
+                const float partial = qr[0] * kf0 + qr[1] * kf1 + qr[2] * kf2 + qr[3] * kf3;
+                const float score = warp_sum_32(partial) * scale;
+                const float next_max = fmaxf(run_max[qh], score);
+                const float alpha = __expf(run_max[qh] - next_max);
+                const float weight = __expf(score - next_max);
+                run_sum[qh] = run_sum[qh] * alpha + weight;
+                run_max[qh] = next_max;
+                acc[qh][0] = acc[qh][0] * alpha + weight * vf0;
+                acc[qh][1] = acc[qh][1] * alpha + weight * vf1;
+                acc[qh][2] = acc[qh][2] * alpha + weight * vf2;
+                acc[qh][3] = acc[qh][3] * alpha + weight * vf3;
+            }
+        }
+    }
+
+    if (bad != 0u) {
+        #pragma unroll
+        for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+            run_max[qh] = -FLT_MAX;
+            run_sum[qh] = 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < kElemsPerLane; ++j) acc[qh][j] = 0.0f;
+        }
+    }
+
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+            m_lds[wave * kQPerKV + qh] = run_max[qh];
+            s_lds[wave * kQPerKV + qh] = run_sum[qh];
+        }
+    }
+    #pragma unroll
+    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+        float* dst = acc_lds + (wave * kQPerKV + qh) * kHeadDim + d_base;
+        dst[0] = acc[qh][0];
+        dst[1] = acc[qh][1];
+        dst[2] = acc[qh][2];
+        dst[3] = acc[qh][3];
+    }
+    detail::lds_barrier();
+
+    #pragma unroll
+    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+        const float m0 = m_lds[0u * kQPerKV + qh];
+        const float m1 = m_lds[1u * kQPerKV + qh];
+        const float m2 = m_lds[2u * kQPerKV + qh];
+        const float m3 = m_lds[3u * kQPerKV + qh];
+        const float g = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+        const float w0 = __expf(m0 - g);
+        const float w1 = __expf(m1 - g);
+        const float w2 = __expf(m2 - g);
+        const float w3 = __expf(m3 - g);
+        if (tid == 0u) {
+            partial_base[qh] = g;
+            partial_base[kQPerKV + qh] = w0 * s_lds[0u * kQPerKV + qh] +
+                                         w1 * s_lds[1u * kQPerKV + qh] +
+                                         w2 * s_lds[2u * kQPerKV + qh] +
+                                         w3 * s_lds[3u * kQPerKV + qh];
+        }
+        const float total = acc_lds[(0u * kQPerKV + qh) * kHeadDim + tid] * w0 +
+                            acc_lds[(1u * kQPerKV + qh) * kHeadDim + tid] * w1 +
+                            acc_lds[(2u * kQPerKV + qh) * kHeadDim + tid] * w2 +
+                            acc_lds[(3u * kQPerKV + qh) * kHeadDim + tid] * w3;
+        partial_base[2u * kQPerKV + qh * kHeadDim + tid] = total;
+    }
+}
+
+__global__ __launch_bounds__(kSplitThreads)
+void attention_paged_split_fp8_d128_q16_kernel(
+    const PagedAttentionCommonArgs a,
+    const fp8* __restrict__ k_pool,
+    const fp8* __restrict__ v_pool,
+    const float* __restrict__ k_scale_pool,
+    const float* __restrict__ v_scale_pool,
+    float* __restrict__ partials,
+    const uint32_t splits) {
+    const uint32_t kv_heads = a.kv_heads;
+    const uint32_t page_tokens = a.page_tokens;
+    const float scale = a.scale;
+
+    const uint32_t task = blockIdx.x;
+    const uint32_t split = task % splits;
+    const uint32_t rest = task / splits;
+    const uint32_t kv_head = rest % kv_heads;
+    const uint32_t row = rest / kv_heads;
+    if (row >= a.rows) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+
+    __shared__ float q_lds[kQPerKV * kHeadDim];
+    __shared__ float acc_lds[kSplitWaves * kQPerKV * kHeadDim];
+    __shared__ float m_lds[kSplitWaves * kQPerKV];
+    __shared__ float s_lds[kSplitWaves * kQPerKV];
+    __shared__ uint32_t row_valid_shared;
+    __shared__ uint32_t visible_shared;
+    __shared__ uint32_t page_begin_shared;
+    __shared__ uint32_t page_end_shared;
+    __shared__ const uint32_t* block_table_shared;
+
+    if (tid == 0u) {
+        const uint32_t slot = a.row_sequence_slots[row];
+        uint32_t valid = 1u;
+        uint32_t visible = 0u;
+        if (slot >= a.max_sequences) {
+            valid = 0u;
+        } else {
+            const uint64_t v64 = static_cast<uint64_t>(a.row_positions[row]) + 1u;
+            const uint64_t cap = static_cast<uint64_t>(a.block_table_stride) * page_tokens;
+            if (v64 > cap) valid = 0u;
+            else visible = static_cast<uint32_t>(v64);
+        }
+        const uint32_t page_count = (visible + page_tokens - 1u) / page_tokens;
+        const uint32_t min_pos_s =
+            (a.sliding_window != 0u && visible > a.sliding_window)
+                ? (visible - a.sliding_window)
+                : 0u;
+        const uint32_t min_page_s = min_pos_s / page_tokens;
+        const uint32_t active_pages =
+            (page_count > min_page_s) ? (page_count - min_page_s) : 0u;
+        const uint32_t per = (active_pages + splits - 1u) / splits;
+        row_valid_shared = valid;
+        visible_shared = visible;
+        page_begin_shared = min_page_s + split * per;
+        page_end_shared = (page_count < page_begin_shared + per) ? page_count : page_begin_shared + per;
+        block_table_shared = a.block_tables +
+            static_cast<size_t>(valid != 0u ? slot : 0u) * a.block_table_stride;
+    }
+    detail::lds_barrier();
+    if (row_valid_shared == 0u) return;
+
+    const uint32_t visible = visible_shared;
+    const uint32_t* block_table = block_table_shared;
+    const uint32_t page_begin = page_begin_shared;
+    const uint32_t page_end = page_end_shared;
+
+    float* partial_base = partials +
+        static_cast<size_t>((static_cast<size_t>(row) * kv_heads + kv_head) * splits + split) *
+            kPartialStride;
+
+    const bf16* q_base = reinterpret_cast<const bf16*>(a.q) +
+        static_cast<size_t>(row) * a.q_row_stride +
+        static_cast<size_t>(kv_head * kQPerKV) * kHeadDim;
+    for (uint32_t e = tid; e < kQPerKV * kHeadDim; e += kSplitThreads) {
+        q_lds[e] = __bfloat162float(q_base[e]);
+    }
+    detail::lds_barrier();
+
+    const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
+    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer;
+    const size_t scale_layer_base =
+        static_cast<size_t>(a.layer) * a.num_pages * a.page_tokens * a.kv_heads;
+    const uint32_t min_pos =
+        (a.sliding_window != 0u && visible > a.sliding_window)
+            ? (visible - a.sliding_window)
+            : 0u;
+
+    float run_max[kQPerKV];
+    float run_sum[kQPerKV];
+    float acc[kQPerKV][kElemsPerLane];
+    #pragma unroll
+    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+        run_max[qh] = -FLT_MAX;
+        run_sum[qh] = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < kElemsPerLane; ++j) acc[qh][j] = 0.0f;
+    }
+
+    uint32_t bad = 0u;
+    const uint32_t d_base = lane * 4u;
+    for (uint32_t page_index = page_begin; page_index < page_end; ++page_index) {
+        const uint32_t page = block_table[page_index];
+        if (page >= a.num_pages) {
+            bad = 1u;
+            break;
+        }
+        const uint64_t page_base = layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
+        const size_t page_scale_base =
+            scale_layer_base + static_cast<size_t>(page) * page_tokens * kv_heads;
+        const uint32_t page_start = page_index * page_tokens;
+        const uint32_t tokens_here =
+            (visible - page_start < page_tokens) ? (visible - page_start) : page_tokens;
+        for (uint32_t off = wave; off < tokens_here; off += kSplitWaves) {
+            if (page_start + off < min_pos ||
+                !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift,
+                                     row, page_start + off))
+                continue;
+            const uint64_t elem = page_base + static_cast<uint64_t>(off) * a.elems_per_token;
+            const size_t si = page_scale_base + static_cast<size_t>(off) * kv_heads + kv_head;
+            const float k_scale = k_scale_pool[si];
+            const float v_scale = v_scale_pool[si];
+            const uint32_t k_pack = *reinterpret_cast<const uint32_t*>(k_pool + elem + head_off + d_base);
+            const uint32_t v_pack = *reinterpret_cast<const uint32_t*>(v_pool + elem + head_off + d_base);
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            using float2_t = float __attribute__((ext_vector_type(2)));
+            const float2_t klo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(k_pack), false);
+            const float2_t khi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(k_pack), true);
+            const float2_t vlo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(v_pack), false);
+            const float2_t vhi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(v_pack), true);
+            const float kf0 = klo[0], kf1 = klo[1], kf2 = khi[0], kf3 = khi[1];
+            const float vf0 = vlo[0], vf1 = vlo[1], vf2 = vhi[0], vf3 = vhi[1];
+#else
+            const float kf0 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(k_pack & 0xFFu));
+            const float kf1 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((k_pack >> 8u) & 0xFFu));
+            const float kf2 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((k_pack >> 16u) & 0xFFu));
+            const float kf3 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(k_pack >> 24u));
+            const float vf0 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(v_pack & 0xFFu));
+            const float vf1 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((v_pack >> 8u) & 0xFFu));
+            const float vf2 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((v_pack >> 16u) & 0xFFu));
+            const float vf3 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(v_pack >> 24u));
+#endif
+            const float ks = k_scale * scale;
+            #pragma unroll
+            for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+                const float* qr = q_lds + qh * kHeadDim + d_base;
+                const float partial = qr[0] * kf0 + qr[1] * kf1 + qr[2] * kf2 + qr[3] * kf3;
+                const float score = warp_sum_32(partial) * ks;
+                const float next_max = fmaxf(run_max[qh], score);
+                const float alpha = __expf(run_max[qh] - next_max);
+                const float weight = __expf(score - next_max);
+                run_sum[qh] = run_sum[qh] * alpha + weight;
+                run_max[qh] = next_max;
+                const float wv = weight * v_scale;
+                acc[qh][0] = acc[qh][0] * alpha + wv * vf0;
+                acc[qh][1] = acc[qh][1] * alpha + wv * vf1;
+                acc[qh][2] = acc[qh][2] * alpha + wv * vf2;
+                acc[qh][3] = acc[qh][3] * alpha + wv * vf3;
+            }
+        }
+    }
+
+    if (bad != 0u) {
+        #pragma unroll
+        for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+            run_max[qh] = -FLT_MAX;
+            run_sum[qh] = 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < kElemsPerLane; ++j) acc[qh][j] = 0.0f;
+        }
+    }
+
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+            m_lds[wave * kQPerKV + qh] = run_max[qh];
+            s_lds[wave * kQPerKV + qh] = run_sum[qh];
+        }
+    }
+    #pragma unroll
+    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+        float* dst = acc_lds + (wave * kQPerKV + qh) * kHeadDim + d_base;
+        dst[0] = acc[qh][0];
+        dst[1] = acc[qh][1];
+        dst[2] = acc[qh][2];
+        dst[3] = acc[qh][3];
+    }
+    detail::lds_barrier();
+
+    #pragma unroll
+    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+        const float m0 = m_lds[0u * kQPerKV + qh];
+        const float m1 = m_lds[1u * kQPerKV + qh];
+        const float m2 = m_lds[2u * kQPerKV + qh];
+        const float m3 = m_lds[3u * kQPerKV + qh];
+        const float g = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+        const float w0 = __expf(m0 - g);
+        const float w1 = __expf(m1 - g);
+        const float w2 = __expf(m2 - g);
+        const float w3 = __expf(m3 - g);
+        if (tid == 0u) {
+            partial_base[qh] = g;
+            partial_base[kQPerKV + qh] = w0 * s_lds[0u * kQPerKV + qh] +
+                                         w1 * s_lds[1u * kQPerKV + qh] +
+                                         w2 * s_lds[2u * kQPerKV + qh] +
+                                         w3 * s_lds[3u * kQPerKV + qh];
+        }
+        const float total = acc_lds[(0u * kQPerKV + qh) * kHeadDim + tid] * w0 +
+                            acc_lds[(1u * kQPerKV + qh) * kHeadDim + tid] * w1 +
+                            acc_lds[(2u * kQPerKV + qh) * kHeadDim + tid] * w2 +
+                            acc_lds[(3u * kQPerKV + qh) * kHeadDim + tid] * w3;
+        partial_base[2u * kQPerKV + qh * kHeadDim + tid] = total;
+    }
+}
+
+__global__ __launch_bounds__(kSplitThreads)
+void attention_paged_split_reduce_d128_q16_kernel(
+    const PagedAttentionCommonArgs a,
+    const float* __restrict__ partials,
+    const uint32_t splits,
+    void* __restrict__ out_base) {
+    const uint32_t kv_heads = a.kv_heads;
+    const uint32_t task = blockIdx.x;
+    const uint32_t row = task / kv_heads;
+    const uint32_t kv_head = task % kv_heads;
+    const uint32_t tid = threadIdx.x;
+    if (row >= a.rows) return;
+
+    __shared__ float g_lds[kQPerKV];
+    __shared__ float sum_lds[kQPerKV];
+    __shared__ float wgt_lds[kQPerKV * kMaxSplits];
+    __shared__ uint32_t row_valid_shared;
+
+    if (tid == 0u) {
+        const uint32_t slot = a.row_sequence_slots[row];
+        row_valid_shared = (slot < a.max_sequences) ? 1u : 0u;
+    }
+    detail::lds_barrier();
+    if (row_valid_shared == 0u) return;
+
+    const float* base = partials +
+        static_cast<size_t>((static_cast<size_t>(row) * kv_heads + kv_head) * splits) *
+            kPartialStride;
+
+    if (tid < kQPerKV) {
+        const uint32_t qh = tid;
+        float g = -FLT_MAX;
+        for (uint32_t s = 0u; s < splits; ++s) {
+            g = fmaxf(g, base[static_cast<uint64_t>(s) * kPartialStride + qh]);
+        }
+        g_lds[qh] = g;
+        float sum_total = 0.0f;
+        for (uint32_t s = 0u; s < splits; ++s) {
+            const float m_s = base[static_cast<uint64_t>(s) * kPartialStride + qh];
+            const float w_s = __expf(m_s - g);
+            wgt_lds[qh * kMaxSplits + s] = w_s;
+            sum_total += w_s * base[static_cast<uint64_t>(s) * kPartialStride + kQPerKV + qh];
+        }
+        sum_lds[qh] = sum_total;
+    }
+    detail::lds_barrier();
+
+    const uint32_t q_head0 = kv_head * kQPerKV;
+    #pragma unroll
+    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
+        const float sum_total = sum_lds[qh];
+        if (sum_total <= 0.0f) continue;
+        float total = 0.0f;
+        for (uint32_t s = 0u; s < splits; ++s) {
+            total += wgt_lds[qh * kMaxSplits + s] *
+                     base[static_cast<uint64_t>(s) * kPartialStride + 2u * kQPerKV + qh * kHeadDim + tid];
+        }
+        const float result = total / sum_total;
+        const uint64_t out_off =
+            static_cast<uint64_t>(row) * a.output_row_stride +
+            static_cast<uint64_t>(q_head0 + qh) * kHeadDim + tid;
+        if (a.output_dtype == PagedAttentionOutputDType::F32) {
+            reinterpret_cast<float*>(out_base)[out_off] = result;
+        } else {
+            reinterpret_cast<bf16*>(out_base)[out_off] = __float2bfloat16(result);
+        }
+    }
+}
+
+} }
+
 hipError_t launch_attention_paged_bf16_split(
     const PagedAttentionCommonArgs& common,
     const bf16_t* k_pool,
@@ -1108,11 +1621,12 @@ hipError_t launch_attention_paged_bf16_split(
     if (common.q_heads == 0u || common.kv_heads == 0u || common.q_heads % common.kv_heads != 0u)
         return hipErrorInvalidValue;
     const uint32_t q_per_kv = common.q_heads / common.kv_heads;
-    if (!paged_attention_bf16_split_supports(q_per_kv))
+    if (!paged_attention_bf16_split_supports(q_per_kv, common.head_dim))
         return hipErrorInvalidValue;
     if (common.page_tokens == 0u || common.block_table_stride == 0u || common.num_pages == 0u)
         return hipErrorInvalidValue;
-    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u))
+    const bool d128_q16 = common.head_dim == 128u && q_per_kv == 16u;
+    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u && !(d128_q16 && splits == 32u)))
         return hipErrorInvalidValue;
     if (common.q == nullptr || common.output == nullptr ||
         common.row_sequence_slots == nullptr || common.row_positions == nullptr ||
@@ -1123,6 +1637,13 @@ hipError_t launch_attention_paged_bf16_split(
     if (grid_x == 0u) return hipErrorInvalidValue;
     const PagedAttentionCommonArgs a = common;
     const dim3 grid(static_cast<uint32_t>(grid_x));
+    if (d128_q16) {
+        v_decode_d128_q16::attention_paged_split_bf16_d128_q16_kernel
+            <<<grid, kSplitThreads, 0, stream>>>(
+                a, reinterpret_cast<const bf16*>(k_pool),
+                reinterpret_cast<const bf16*>(v_pool), partials, splits);
+        return hipGetLastError();
+    }
     const bool full_head = common.head_dim == kHeadLimit;
     if (full_head) {
         PagedAttentionSplitArgs args{};
@@ -1180,14 +1701,23 @@ hipError_t launch_attention_paged_bf16_split_reduce(
     if (common.q_heads == 0u || common.kv_heads == 0u || common.q_heads % common.kv_heads != 0u)
         return hipErrorInvalidValue;
     const uint32_t q_per_kv = common.q_heads / common.kv_heads;
-    if (!paged_attention_bf16_split_supports(q_per_kv))
+    if (!paged_attention_bf16_split_supports(q_per_kv, common.head_dim))
         return hipErrorInvalidValue;
-    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u))
+    const bool d128_q16 = common.head_dim == 128u && q_per_kv == 16u;
+    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u && !(d128_q16 && splits == 32u)))
         return hipErrorInvalidValue;
     if (common.output == nullptr || common.row_sequence_slots == nullptr ||
         common.row_positions == nullptr)
         return hipErrorInvalidValue;
     const PagedAttentionCommonArgs a = common;
+    if (d128_q16) {
+        const uint64_t grid_x = static_cast<uint64_t>(common.rows) * common.kv_heads;
+        if (grid_x == 0u) return hipErrorInvalidValue;
+        v_decode_d128_q16::attention_paged_split_reduce_d128_q16_kernel
+            <<<dim3(static_cast<uint32_t>(grid_x)), kSplitThreads, 0, stream>>>(
+                a, partials, splits, common.output);
+        return hipGetLastError();
+    }
     const bool full_head = common.head_dim == kHeadLimit;
     {
         using namespace v_decode_bf16_split_qh;
@@ -2422,11 +2952,12 @@ hipError_t launch_attention_paged_fp8_split(
     if (common.q_heads == 0u || common.kv_heads == 0u || common.q_heads % common.kv_heads != 0u)
         return hipErrorInvalidValue;
     const uint32_t q_per_kv = common.q_heads / common.kv_heads;
-    if (!paged_attention_fp8_split_supports(q_per_kv))
+    if (!paged_attention_fp8_split_supports(q_per_kv, common.head_dim))
         return hipErrorInvalidValue;
     if (common.page_tokens == 0u || common.block_table_stride == 0u || common.num_pages == 0u)
         return hipErrorInvalidValue;
-    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u))
+    const bool d128_q16 = common.head_dim == 128u && q_per_kv == 16u;
+    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u && !(d128_q16 && splits == 32u)))
         return hipErrorInvalidValue;
     if (common.q == nullptr || common.output == nullptr ||
         common.row_sequence_slots == nullptr || common.row_positions == nullptr ||
@@ -2438,6 +2969,13 @@ hipError_t launch_attention_paged_fp8_split(
     if (grid_x == 0u) return hipErrorInvalidValue;
     const PagedAttentionCommonArgs a = common;
     const dim3 grid(static_cast<uint32_t>(grid_x));
+    if (d128_q16) {
+        v_decode_d128_q16::attention_paged_split_fp8_d128_q16_kernel
+            <<<grid, kSplitThreads, 0, stream>>>(
+                a, reinterpret_cast<const fp8*>(k_pool), reinterpret_cast<const fp8*>(v_pool),
+                k_scale_pool, v_scale_pool, partials, splits);
+        return hipGetLastError();
+    }
     const bool full_head = common.head_dim == kHeadLimit;
     if (q_per_kv == 4u && full_head) {
         PagedAttentionFp8SplitArgs args{};

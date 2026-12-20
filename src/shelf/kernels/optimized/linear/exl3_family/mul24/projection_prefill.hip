@@ -353,7 +353,7 @@ __global__ void __launch_bounds__(256) rowfinish(PlamoExl3PrefillGroup args) {
 
 bool valid(const PlamoExl3PrefillGroup &args) {
     const auto &a = args.projection;
-    if (!a.rows || !a.k || a.k % 128u || !a.count || a.count > 3u || a.scale_stride_bytes % 4u ||
+    if (!a.rows || !a.k || a.k % 128u || !a.count || a.count > 4u || a.scale_stride_bytes % 4u ||
         a.scale_stride_bytes < a.k / 128u * 4u)
         return false;
     for (uint32_t i = 0u; i < a.count; ++i) {

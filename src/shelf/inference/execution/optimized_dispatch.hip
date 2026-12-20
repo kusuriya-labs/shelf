@@ -45,6 +45,7 @@
 #include <shelf/inference/execution/l2_normalize_dispatch.h>
 #include <shelf/inference/execution/gdn_conv_dispatch.h>
 #include <shelf/inference/execution/rope_dispatch.h>
+#include <shelf/kernels/optimized/attention/rope.h>
 #include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/inference/execution/mcu_moe_dispatch.h>
 #include <shelf/kernels/optimized/output_gather.h>
@@ -1953,6 +1954,105 @@ Result<OptimizedLaunchResult> try_launch_boundary_i9(
     const ::shelf::runtime::Program&, size_t, size_t, HostExecutionContext&, hipStream_t,
     const ::shelf::kernel::PlamoExl3ProjectionGroup&, const BoundaryDeferred&);
 
+bool mxfp4_value_is_exclusive(const ::shelf::runtime::Program& program, uint32_t slot, size_t from,
+                              size_t until);
+
+Result<OptimizedLaunchResult> try_launch_weightless_qk_norm_rope(
+    const ::shelf::runtime::Program& program, size_t i, size_t end,
+    HostExecutionContext& ctx, hipStream_t stream) {
+    const OptimizedLaunchResult miss{OptimizedLaunchKind::NotApplicable};
+    static const bool enabled = std::getenv("SHELF_DISABLE_QK_NORM_ROPE") == nullptr &&
+        std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
+    if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        i + 1u >= end) return miss;
+    const auto& qn_d = program.dispatches[i];
+    const auto& kn_d = program.dispatches[i + 1u];
+    if (qn_d.kernel_id != KernelId::RMS_NORM || kn_d.kernel_id != KernelId::RMS_NORM ||
+        qn_d.input_count != 1u || qn_d.output_count != 1u ||
+        kn_d.input_count != 1u || kn_d.output_count != 1u) return miss;
+    PhysicalRmsNormLaunch qn{}, kn{};
+    auto rq = resolve_rmsnorm_physical(program, qn_d, ctx, qn);
+    if (!rq.ok()) return rq.status();
+    if (rq.value() != PhysicalResolveStatus::Applicable ||
+        qn.weight_layout != ::shelf::kernel::RmsNormWeightLayout::NONE ||
+        qn.input_dtype != ::shelf::kernel::RmsNormDataType::BF16 ||
+        qn.group_size != 128u || qn.features == 0u || (qn.features % 128u) != 0u ||
+        qn.rows == 0u || qn.rows > 65535u) return miss;
+    auto rk = resolve_rmsnorm_physical(program, kn_d, ctx, kn);
+    if (!rk.ok()) return rk.status();
+    if (rk.value() != PhysicalResolveStatus::Applicable ||
+        kn.weight_layout != ::shelf::kernel::RmsNormWeightLayout::NONE ||
+        kn.input_dtype != ::shelf::kernel::RmsNormDataType::BF16 ||
+        kn.output_dtype != qn.output_dtype ||
+        kn.group_size != 128u || kn.features == 0u || (kn.features % 128u) != 0u ||
+        kn.rows != qn.rows || kn.eps != qn.eps) return miss;
+
+    if (qn.output_dtype == ::shelf::kernel::RmsNormDataType::F32 &&
+        i + 3u < end &&
+        program.dispatches[i + 2u].kernel_id == KernelId::ROPE &&
+        program.dispatches[i + 3u].kernel_id == KernelId::ROPE) {
+        const auto& qr_d = program.dispatches[i + 2u];
+        const auto& kr_d = program.dispatches[i + 3u];
+        if (qr_d.input_count == 1u && qr_d.output_count == 1u &&
+            kr_d.input_count == 1u && kr_d.output_count == 1u &&
+            qr_d.input_slots[0] == qn_d.output_slots[0] &&
+            kr_d.input_slots[0] == kn_d.output_slots[0] &&
+            mxfp4_value_is_exclusive(program, qn_d.output_slots[0], i + 3u, program.dispatches.size()) &&
+            mxfp4_value_is_exclusive(program, kn_d.output_slots[0], i + 4u, program.dispatches.size())) {
+            PhysicalRopeLaunch qr{}, kr{};
+            auto rqr = resolve_rope_physical(program, qr_d, ctx, qr);
+            if (!rqr.ok()) return rqr.status();
+            auto rkr = resolve_rope_physical(program, kr_d, ctx, kr);
+            if (!rkr.ok()) return rkr.status();
+            if (rqr.value() == PhysicalResolveStatus::Applicable &&
+                rkr.value() == PhysicalResolveStatus::Applicable &&
+                qr.variant != PhysicalRopeVariant::Bf16Rounded &&
+                kr.variant != PhysicalRopeVariant::Bf16Rounded &&
+                qr.rows == qn.rows && kr.rows == kn.rows &&
+                qr.head_dim == 128u && kr.head_dim == 128u &&
+                qr.rotary_dim == 128u && kr.rotary_dim == 128u &&
+                qr.features == qn.features && kr.features == kn.features &&
+                qr.positions == kr.positions && qr.inv_freq == kr.inv_freq &&
+                qr.theta == kr.theta && qr.attention_factor == kr.attention_factor) {
+                const hipError_t err = ::shelf::kernel::launch_weightless_qk_norm_rope_d128_bf16(
+                    reinterpret_cast<const ::shelf::bf16_t*>(qn.input), qn.input_row_stride,
+                    reinterpret_cast<::shelf::bf16_t*>(qr.output), qr.output_row_stride,
+                    qn.features / 128u,
+                    reinterpret_cast<const ::shelf::bf16_t*>(kn.input), kn.input_row_stride,
+                    reinterpret_cast<::shelf::bf16_t*>(kr.output), kr.output_row_stride,
+                    kn.features / 128u,
+                    reinterpret_cast<const uint32_t*>(qr.positions),
+                    qn.rows, qn.eps, true, qr.theta,
+                    reinterpret_cast<const double*>(qr.inv_freq), qr.attention_factor, stream);
+                if (err != hipSuccess)
+                    return Status::hip_error("weightless qk norm rope", hipGetErrorString(err), __FILE__, __LINE__);
+                record_physical_launch();
+                for (uint32_t k = 0u; k < 4u; ++k) record_optimized_op();
+                return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 4u};
+            }
+        }
+        return miss;
+    }
+
+    if (qn.output_dtype == ::shelf::kernel::RmsNormDataType::BF16) {
+        const hipError_t err = ::shelf::kernel::launch_weightless_qk_norm_rope_d128_bf16(
+            reinterpret_cast<const ::shelf::bf16_t*>(qn.input), qn.input_row_stride,
+            reinterpret_cast<::shelf::bf16_t*>(qn.output), qn.output_row_stride,
+            qn.features / 128u,
+            reinterpret_cast<const ::shelf::bf16_t*>(kn.input), kn.input_row_stride,
+            reinterpret_cast<::shelf::bf16_t*>(kn.output), kn.output_row_stride,
+            kn.features / 128u,
+            nullptr, qn.rows, qn.eps, false, 0.0f, nullptr, 1.0f, stream);
+        if (err != hipSuccess)
+            return Status::hip_error("weightless qk norm", hipGetErrorString(err), __FILE__, __LINE__);
+        record_physical_launch();
+        record_optimized_op();
+        record_optimized_op();
+        return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 2u};
+    }
+    return miss;
+}
+
 Result<OptimizedLaunchResult> try_launch_exl3_projection(
     const ::shelf::runtime::Program& program, size_t first, size_t end,
     HostExecutionContext& ctx, hipStream_t stream,
@@ -2027,7 +2127,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
                 weight.rows == 10240u && weight.cols == 2560u ? 2u : 1u;
         if (count > end - first) return miss;
     } else {
-        while (count < 3u && first + count < end) {
+        while (count < 4u && first + count < end) {
             const auto& b = program.dispatches[first + count];
             if (b.kernel_id != KernelId::LINEAR_EXL3_INT8 || b.input_count != 1u ||
                 b.output_count != 1u || b.input_slots[0] != binding.input_slots[0] ||
@@ -2125,7 +2225,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
     }
     ::shelf::bf16_t* b1_act = nullptr;
     uint32_t b1_act_stride = 0u;
-    if (producer == nullptr && deferred == nullptr && !is_plamo && !use_prefill &&
+    if ((producer == nullptr || group.k == 6656u) && deferred == nullptr && !is_plamo && !use_prefill &&
         rows <= 16u && count == 2u && group.p[0].splits == group.p[1].splits)
         b1_shared_out_swiglu_target(program, first, end, ctx, group, b1_act, b1_act_stride);
     uint32_t launch_count = 0u;
@@ -2157,32 +2257,146 @@ Result<OptimizedLaunchResult> try_launch_exl3_projection(
             return Status::hip_error("plamo swiglu rotate", hipGetErrorString(err), __FILE__, __LINE__);
     }
     if (producer != nullptr && producer->kernel_id == KernelId::RMS_NORM) {
-        if (rows != 1u || (!is_plamo || group.k != 2560u) ||
-            producer->output_count != 1u || producer->output_slots[0] != binding.input_slots[0] ||
-            producer->flags != static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::OFFSET_BF16)) return miss;
-        PhysicalRmsNormLaunch norm{};
-        auto resolved = resolve_rmsnorm_physical(program, *producer, ctx, norm);
-        if (!resolved.ok()) return resolved.status();
-        if (resolved.value() != PhysicalResolveStatus::Applicable || norm.rows != 1u ||
-            norm.features != group.k || norm.group_size != group.k ||
-            norm.weight_layout != ::shelf::kernel::RmsNormWeightLayout::PER_FEATURE ||
-            norm.input_dtype != ::shelf::kernel::RmsNormDataType::BF16 ||
-            norm.output_dtype != ::shelf::kernel::RmsNormDataType::BF16 ||
-            (norm.input + group.k * 2u > norm.output && norm.output + group.k * 2u > norm.input))
-            return miss;
-        err = ::shelf::kernel::launch_plamo_exl3_norm_rotate(
-            group, reinterpret_cast<const ::shelf::bf16_t*>(norm.input),
-            reinterpret_cast<const ::shelf::bf16_t*>(norm.weight),
-            reinterpret_cast<::shelf::bf16_t*>(norm.output), norm.eps, norm.weight_offset, stream);
-        if (err != hipSuccess)
-            return Status::hip_error("plamo norm rotate", hipGetErrorString(err), __FILE__, __LINE__);
+        if (producer->output_count != 1u || producer->output_slots[0] != binding.input_slots[0]) return miss;
+        if (is_plamo) {
+            if (rows != 1u || group.k != 2560u ||
+                producer->flags != static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::OFFSET_BF16)) return miss;
+            PhysicalRmsNormLaunch norm{};
+            auto resolved = resolve_rmsnorm_physical(program, *producer, ctx, norm);
+            if (!resolved.ok()) return resolved.status();
+            if (resolved.value() != PhysicalResolveStatus::Applicable || norm.rows != 1u ||
+                norm.features != group.k || norm.group_size != group.k ||
+                norm.weight_layout != ::shelf::kernel::RmsNormWeightLayout::PER_FEATURE ||
+                norm.input_dtype != ::shelf::kernel::RmsNormDataType::BF16 ||
+                norm.output_dtype != ::shelf::kernel::RmsNormDataType::BF16 ||
+                (norm.input + group.k * 2u > norm.output && norm.output + group.k * 2u > norm.input))
+                return miss;
+            err = ::shelf::kernel::launch_plamo_exl3_norm_rotate(
+                group, reinterpret_cast<const ::shelf::bf16_t*>(norm.input),
+                reinterpret_cast<const ::shelf::bf16_t*>(norm.weight),
+                reinterpret_cast<::shelf::bf16_t*>(norm.output), norm.eps, norm.weight_offset, stream);
+            if (err != hipSuccess)
+                return Status::hip_error("plamo norm rotate", hipGetErrorString(err), __FILE__, __LINE__);
+        } else {
+            if (group.k != 6656u || rows > 64u || use_prefill) return miss;
+            PhysicalRmsNormLaunch norm{};
+            auto resolved = resolve_rmsnorm_physical(program, *producer, ctx, norm);
+            if (!resolved.ok()) return resolved.status();
+            if (resolved.value() != PhysicalResolveStatus::Applicable ||
+                norm.variant != PhysicalRmsNormVariant::Bf16PfOnePlus ||
+                norm.rows != rows || norm.features != group.k || norm.group_size != group.k ||
+                norm.weight == 0u || (norm.input_row_stride % 4u) != 0u ||
+                (norm.output_row_stride % 4u) != 0u)
+                return miss;
+            const bool norm_exclusive = mxfp4_value_is_exclusive(
+                program, producer->output_slots[0], first + count, program.dispatches.size());
+            ::shelf::bf16_t* norm_out_ptr = norm_exclusive
+                ? nullptr : reinterpret_cast<::shelf::bf16_t*>(norm.output);
+            const uint32_t norm_out_stride = norm_exclusive ? 0u : norm.output_row_stride;
+            const uintptr_t in_b = norm.input;
+            const uintptr_t in_e = in_b + (static_cast<uint64_t>(rows - 1u) * norm.input_row_stride + group.k) * 2u;
+            const uintptr_t no_b = norm_out_ptr ? norm.output : 0u;
+            const uintptr_t no_e = norm_out_ptr ? (no_b + (static_cast<uint64_t>(rows - 1u) * norm_out_stride + group.k) * 2u) : 0u;
+            if (norm_out_ptr && in_b < no_e && no_b < in_e) return miss;
+            for (uint32_t j = 0u; j < count; ++j) {
+                const uintptr_t ob = reinterpret_cast<uintptr_t>(group.p[j].out);
+                const uintptr_t oe = ob + (static_cast<uint64_t>(rows - 1u) * group.p[j].out_stride + group.p[j].n) * 2u;
+                if (norm_out_ptr && ob < no_e && no_b < oe) return miss;
+            }
+            ::shelf::kernel::Exl3MultiRotatePlane planes[4]{};
+            for (uint32_t j = 0u; j < count; ++j) {
+                planes[j].suh = group.p[j].suh;
+                planes[j].codes = group.p[j].codes;
+                planes[j].scales = group.p[j].scales;
+            }
+            err = ::shelf::kernel::launch_exl3_norm_rotate_quantize_multi(
+                reinterpret_cast<const ::shelf::bf16_t*>(norm.input), norm.input_row_stride,
+                nullptr, 0u, nullptr, 0u,
+                reinterpret_cast<const ::shelf::bf16_t*>(norm.weight), norm.eps,
+                planes, count, rows, group.k, group.k, group.scale_stride_bytes, stream,
+                nullptr, 0u, norm_out_ptr, norm_out_stride, false);
+            if (err != hipSuccess)
+                return Status::hip_error("exl3 norm rotate multi decode", hipGetErrorString(err), __FILE__, __LINE__);
+        }
     }
     if (producer != nullptr && producer->kernel_id == KernelId::RESIDUAL_ADD) {
-        if (is_plamo || first < 2u || rows > 16u || group.k != 5120u) return miss;
-        auto fused = deferred ? try_launch_boundary_i9(program, first - 2u, end, ctx, stream, group, *deferred)
-                              : try_launch_boundary_i8(program, first - 2u, end, ctx, stream, group);
-        if (!fused.ok()) return fused.status();
-        if (fused.value().kind != OptimizedLaunchKind::Launched) return miss;
+        if (is_plamo || first < 2u || use_prefill) return miss;
+        if (group.k == 5120u && rows <= 16u) {
+            auto fused = deferred ? try_launch_boundary_i9(program, first - 2u, end, ctx, stream, group, *deferred)
+                                  : try_launch_boundary_i8(program, first - 2u, end, ctx, stream, group);
+            if (!fused.ok()) return fused.status();
+            if (fused.value().kind != OptimizedLaunchKind::Launched) return miss;
+        } else if (group.k == 6656u && rows <= 64u && deferred == nullptr) {
+            const auto& add = program.dispatches[first - 2u];
+            const auto& norm_d = program.dispatches[first - 1u];
+            if (add.kernel_id != KernelId::RESIDUAL_ADD || norm_d.kernel_id != KernelId::RMS_NORM ||
+                add.input_count != 2u || add.output_count != 1u ||
+                norm_d.input_count != 1u || norm_d.output_count != 1u ||
+                add.output_slots[0] != norm_d.input_slots[0] ||
+                norm_d.output_slots[0] != binding.input_slots[0])
+                return miss;
+            PhysicalElementwiseLaunch add_phys{};
+            PhysicalRmsNormLaunch norm{};
+            auto ra = resolve_elementwise_physical(program, add, ctx, add_phys);
+            auto rn = resolve_rmsnorm_physical(program, norm_d, ctx, norm);
+            if (!ra.ok()) return ra.status();
+            if (!rn.ok()) return rn.status();
+            if (ra.value() != PhysicalResolveStatus::Applicable ||
+                rn.value() != PhysicalResolveStatus::Applicable ||
+                add_phys.profile != ElementwiseProfile::ResidualBf16 ||
+                add_phys.rows != rows || add_phys.features != group.k ||
+                add_phys.out0 != norm.input ||
+                (add_phys.in0_stride % 4u) != 0u || (add_phys.in1_stride % 4u) != 0u ||
+                (add_phys.out0_stride % 4u) != 0u ||
+                norm.variant != PhysicalRmsNormVariant::Bf16PfOnePlus ||
+                norm.rows != rows || norm.features != group.k || norm.group_size != group.k ||
+                norm.weight == 0u || (norm.output_row_stride % 4u) != 0u)
+                return miss;
+            const bool norm_exclusive = mxfp4_value_is_exclusive(
+                program, norm_d.output_slots[0], first + count, program.dispatches.size());
+            ::shelf::bf16_t* norm_out_ptr = norm_exclusive
+                ? nullptr : reinterpret_cast<::shelf::bf16_t*>(norm.output);
+            const uint32_t norm_out_stride = norm_exclusive ? 0u : norm.output_row_stride;
+            const uintptr_t a_b = add_phys.in0;
+            const uintptr_t a_e = a_b + (static_cast<uint64_t>(rows - 1u) * add_phys.in0_stride + group.k) * 2u;
+            const uintptr_t b_b = add_phys.in1;
+            const uintptr_t b_e = b_b + (static_cast<uint64_t>(rows - 1u) * add_phys.in1_stride + group.k) * 2u;
+            const uintptr_t r_b = add_phys.out0;
+            const uintptr_t r_e = r_b + (static_cast<uint64_t>(rows - 1u) * add_phys.out0_stride + group.k) * 2u;
+            const uintptr_t no_b = norm_out_ptr ? norm.output : 0u;
+            const uintptr_t no_e = norm_out_ptr ? (no_b + (static_cast<uint64_t>(rows - 1u) * norm_out_stride + group.k) * 2u) : 0u;
+            auto ov = [](uintptr_t x0, uintptr_t x1, uintptr_t y0, uintptr_t y1) {
+                return x0 != 0u && y0 != 0u && x0 < y1 && y0 < x1;
+            };
+            const bool r_safe_a = !ov(r_b, r_e, a_b, a_e) || (r_b == a_b && add_phys.out0_stride == add_phys.in0_stride);
+            const bool r_safe_b = !ov(r_b, r_e, b_b, b_e) || (r_b == b_b && add_phys.out0_stride == add_phys.in1_stride);
+            if (!r_safe_a || !r_safe_b ||
+                ov(no_b, no_e, a_b, a_e) || ov(no_b, no_e, b_b, b_e) || ov(no_b, no_e, r_b, r_e))
+                return miss;
+            for (uint32_t j = 0u; j < count; ++j) {
+                const uintptr_t ob = reinterpret_cast<uintptr_t>(group.p[j].out);
+                const uintptr_t oe = ob + (static_cast<uint64_t>(rows - 1u) * group.p[j].out_stride + group.p[j].n) * 2u;
+                if (ov(ob, oe, r_b, r_e) || ov(ob, oe, no_b, no_e))
+                    return miss;
+            }
+            ::shelf::kernel::Exl3MultiRotatePlane planes[4]{};
+            for (uint32_t j = 0u; j < count; ++j) {
+                planes[j].suh = group.p[j].suh;
+                planes[j].codes = group.p[j].codes;
+                planes[j].scales = group.p[j].scales;
+            }
+            err = ::shelf::kernel::launch_exl3_norm_rotate_quantize_multi(
+                reinterpret_cast<const ::shelf::bf16_t*>(add_phys.in0), add_phys.in0_stride,
+                reinterpret_cast<const ::shelf::bf16_t*>(add_phys.in1), add_phys.in1_stride,
+                reinterpret_cast<::shelf::bf16_t*>(add_phys.out0), add_phys.out0_stride,
+                reinterpret_cast<const ::shelf::bf16_t*>(norm.weight), norm.eps,
+                planes, count, rows, group.k, group.k, group.scale_stride_bytes, stream,
+                nullptr, 0u, norm_out_ptr, norm_out_stride, false);
+            if (err != hipSuccess)
+                return Status::hip_error("exl3 res norm rotate multi decode", hipGetErrorString(err), __FILE__, __LINE__);
+        } else {
+            return miss;
+        }
     }
     if (use_prefill) {
         ::shelf::kernel::PlamoExl3PrefillGroup prefill{};
@@ -2972,9 +3186,9 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
         w.payload.exl3.ka == 6u && ctx.actual_rows == ctx.actual_outputs && ctx.actual_rows <= 2048u;
     if (!batched_head && (ctx.actual_rows > 32u || ctx.actual_outputs > 32u)) return miss;
     if (w.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
-        (!batched_head && (has_norm ? (w.rows != 248320u || w.payload.exl3.ka != 6u || w.payload.exl3.half_rate)
+        (!batched_head && (has_norm ? ((w.rows != 248320u && w.rows != 202112u) || w.payload.exl3.ka != 6u || w.payload.exl3.half_rate)
                   : ((w.rows % 128u) != 0u || w.payload.exl3.ka == 0u))) ||
-        (!batched_head && features != 5120u && features != 2560u) ||
+        (!batched_head && features != 5120u && features != 2560u && features != 6656u) ||
         (!has_norm && features != 2048u && features != 2560u) ||
         (ctx.tp_active && (features != 2560u || ctx.tp_peer_armed)) ||
         w.k_padded != w.cols ||
@@ -3020,13 +3234,15 @@ Result<OptimizedLaunchResult> try_launch_final_gather(
         auto resolved = resolve_rmsnorm_physical(program, norm, ctx, n);
         if (!resolved.ok()) return resolved.status();
         const bool norm_one_plus = n.variant == PhysicalRmsNormVariant::Bf16PfOnePlus;
-        final_zero_offset = batched_head &&
-            norm.flags == static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::OFFSET_BF16) &&
-            n.weight_offset == 0.0f &&
+        const bool norm_direct_bf16 =
+            (norm.flags == static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::DIRECT) ||
+             (norm.flags == static_cast<uint32_t>(::shelf::runtime::RmsNormWeightMode::OFFSET_BF16) &&
+              n.weight_offset == 0.0f)) &&
             n.input_dtype == ::shelf::kernel::RmsNormDataType::BF16 &&
             n.weight_dtype == ::shelf::kernel::RmsNormDataType::BF16 &&
             n.output_dtype == ::shelf::kernel::RmsNormDataType::BF16 &&
             n.weight_layout == ::shelf::kernel::RmsNormWeightLayout::PER_FEATURE;
+        final_zero_offset = (batched_head || features == 6656u) && norm_direct_bf16;
         if (resolved.value() != PhysicalResolveStatus::Applicable ||
             (!norm_one_plus && !final_zero_offset) || n.rows != ctx.actual_outputs ||
             n.features != features || n.group_size != features || !n.weight) return miss;
@@ -3088,7 +3304,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_norm_prefill_multi(
     uint32_t count = 0u;
     uint32_t first_k = 0u;
     uint32_t max_n = 0u;
-    while (count < 3u && lin_first + count < end) {
+    while (count < 4u && lin_first + count < end) {
         const auto& lin = program.dispatches[lin_first + count];
         if (lin.kernel_id != KernelId::LINEAR_EXL3_INT8 || lin.input_count != 1u ||
             lin.output_count != 1u || lin.input_slots[0] != norm.output_slots[0] ||
@@ -3201,12 +3417,12 @@ Result<OptimizedLaunchResult> try_launch_exl3_norm_prefill_multi(
     const uint32_t ctl_words = (max_n / 128u) * 3u;
     if (ctx.exl3_accum_bytes < static_cast<uint64_t>(ctl_words) * 4u) return miss;
 
-    ::shelf::kernel::Exl3MultiRotatePlane planes[3]{};
+    ::shelf::kernel::Exl3MultiRotatePlane planes[4]{};
     struct LinearTarget {
         const ::shelf::runtime::WeightSlot* w;
         void* out_ptr;
         uint32_t out_stride;
-    } targets[3]{};
+    } targets[4]{};
 
     uint64_t xoffset = 0u;
     auto align256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
@@ -3222,7 +3438,7 @@ Result<OptimizedLaunchResult> try_launch_exl3_norm_prefill_multi(
         const uintptr_t db = reinterpret_cast<uintptr_t>(dst.value().ptr);
         const uintptr_t de = db + (static_cast<uint64_t>(n.rows - 1u) * dst.value().row_stride + w.rows) * 2u;
         const auto ov = [&](uintptr_t sb, uintptr_t se) { return sb != 0u && db < se && sb < de; };
-        if (ov(src_b0, src_e0) || ov(src_b1, src_e1) || ov(src_b2, src_e2) || ov(src_b3, src_e3))
+        if (ov(src_b2, src_e2) || ov(src_b3, src_e3))
             return miss;
 
         xoffset = align256(xoffset);
@@ -3573,6 +3789,10 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                 auto fused = ctx.custom_layer_dispatch(program, dispatch_index, dispatch_end, ctx, stream);
                 if (!fused.ok() || fused.value().kind == OptimizedLaunchKind::Launched) return fused;
             }
+            auto qk_norm = try_launch_weightless_qk_norm_rope(
+                program, dispatch_index, dispatch_end, ctx, stream);
+            if (!qk_norm.ok() || qk_norm.value().kind == OptimizedLaunchKind::Launched)
+                return qk_norm;
             auto mcu_gdn = try_launch_gdn_moe_chain_mcu(
                 program, dispatch_index, dispatch_end, ctx, stream, true);
             if (!mcu_gdn.ok() || mcu_gdn.value().kind == OptimizedLaunchKind::Launched)
@@ -3602,7 +3822,7 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                     std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
             }();
             if (enabled && ctx.value_trace == nullptr && ctx.layer_override_count == 0u &&
-                ctx.num_prefill_requests == 0u && ctx.num_verify_requests == 0u &&
+                ctx.num_prefill_requests == 0u &&
                 dispatch_index + 1u < dispatch_end &&
                 program.dispatches[dispatch_index + 1u].kernel_id == KernelId::LINEAR_EXL3_INT8) {
                 auto projected = try_launch_exl3_projection(program, dispatch_index + 1u, dispatch_end,
@@ -3739,6 +3959,9 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                         (gw.rows == 17408u && gw.cols == 5120u &&
                          uw.rows == 17408u && uw.cols == 5120u &&
                          w.rows == 5120u && w.cols == 17408u) ||
+                        (gw.rows == 19968u && gw.cols == 6656u &&
+                         uw.rows == 19968u && uw.cols == 6656u &&
+                         w.rows == 6656u && w.cols == 19968u) ||
                         (gw.cols == 2560u &&
                          (gw.rows == 640u || gw.rows == 384u || gw.rows == 256u || gw.rows == 128u) &&
                          uw.rows == gw.rows && uw.cols == gw.cols &&
@@ -3909,6 +4132,7 @@ Result<OptimizedLaunchResult> try_launch_optimized(
                         sb && mb && sb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                         mb->storage == ::shelf::runtime::ValueStorage::WORKSPACE &&
                          (((w.rows == 5120u || w.rows == 2560u) && w.cols == 6144u) ||
+                          (w.rows == 6656u && w.cols == 4096u) ||
                           (w.rows == 2560u && (w.cols == 3072u || w.cols == 1536u))) &&
                          (!ctx.tp_peer_armed || linear.output_slots[0] != ctx.tp_peer_value) &&
                          w.k_padded == w.cols &&

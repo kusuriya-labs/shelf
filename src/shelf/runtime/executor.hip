@@ -745,10 +745,17 @@ static bool attention_plan_key_for(
     bool mask_all_ones,
     uint32_t& out_key) {
     size_t attention_index = program.dispatches.size();
+    size_t second_attention_index = program.dispatches.size();
+    uint32_t first_window = 0u;
     for (size_t i = 0; i < program.dispatches.size(); ++i) {
         if (program.dispatches[i].kernel_id == ::shelf::runtime::KernelId::PAGED_ATTENTION) {
-            attention_index = i;
-            break;
+            if (attention_index == program.dispatches.size()) {
+                attention_index = i;
+                first_window = program.dispatches[i].flags;
+            } else if ((program.dispatches[i].flags == 0u) != (first_window == 0u)) {
+                second_attention_index = i;
+                break;
+            }
         }
     }
     if (attention_index == program.dispatches.size()) {
@@ -817,7 +824,14 @@ static bool attention_plan_key_for(
     auto sig = runtime::paged_attention_plan_signature(
         program, attention_index, ctx, use_prefill);
     if (!sig.ok()) return false;
-    out_key = sig.value();
+    uint32_t key = sig.value();
+    if (second_attention_index < program.dispatches.size()) {
+        auto sig2 = runtime::paged_attention_plan_signature(
+            program, second_attention_index, ctx, use_prefill);
+        if (!sig2.ok()) return false;
+        key ^= (sig2.value() * 2654435761u);
+    }
+    out_key = key;
     return true;
 }
 #endif
@@ -3814,15 +3828,26 @@ Result<ExecutorPlan> plan_executor(
         : ::shelf::kernel::default_head_screen_mode();
     if (!config.disable_head_screen && config.tp == nullptr &&
         mode != ::shelf::kernel::HeadScreenMode::Off && lowered_graph.external_outputs.size() >= 2u) {
+        ValueId head_value = lowered_graph.external_outputs[1];
         for (const auto& node : lowered_graph.nodes) {
-            if (node.outputs.size() != 1u || node.outputs.front() != lowered_graph.external_outputs[1]) continue;
+            if (node.outputs.size() != 1u || node.outputs.front() != head_value) continue;
+            if (const auto* sc = std::get_if<ScaleNode>(&node.node)) {
+                if (sc->scale > 0.0f && node.inputs.size() == 1u) {
+                    head_value = node.inputs.front();
+                }
+            }
+            break;
+        }
+        for (const auto& node : lowered_graph.nodes) {
+            if (node.outputs.size() != 1u || node.outputs.front() != head_value) continue;
             const auto* linear = std::get_if<LinearNode>(&node.node);
             if (linear == nullptr || linear->out_dtype != ValueDType::F32 ||
                 linear->weight_index >= plan.host_weight_slots.size()) break;
             const auto& slot = plan.host_weight_slots[linear->weight_index];
             if (slot.format == quantization::WeightFormat::Exl3Mul24 &&
                 slot.exl3_layout_flags == kExl3LayoutNone && !slot.vocab_sharded &&
-                slot.output_col_total == 0u && slot.rows == V && slot.cols == H &&
+                slot.output_col_total == 0u &&
+                (slot.rows == V || slot.rows == logits_width) && slot.cols == H &&
                 slot.k_padded == slot.cols && slot.payload.exl3.codes != nullptr &&
                 slot.payload.exl3.svh != nullptr && slot.payload.exl3.ka == 6u &&
                 !slot.payload.exl3.half_rate && !slot.payload.exl3.cpu_nmajor &&

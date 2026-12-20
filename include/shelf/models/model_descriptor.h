@@ -72,6 +72,7 @@ struct ModelCapabilities {
     bool supports_prefix_cache = true;
     bool supports_looped_adapter = false;
     bool supports_rotg4_kv = true;
+    const char* default_rotg4_kv_dtype = "rotg4:k4v4";
     std::uint32_t max_context_limit = 0u;
     bool fixed_auto_context = false;
     bool allow_rope_override = true;

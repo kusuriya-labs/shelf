@@ -43,6 +43,7 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     out.max_seq_len = request.max_seq_len;
     out.plamo_max_seq_len = caps.max_context_limit;
     out.supports_rotg4_kv = caps.supports_rotg4_kv;
+    out.default_rotg4_kv_dtype = caps.default_rotg4_kv_dtype ? caps.default_rotg4_kv_dtype : "rotg4:k4v4";
     out.supports_embedded_mtp = caps.spec.supports_embedded_drafter;
     out.embedded_mtp_per_rank = caps.spec.embedded_drafter_per_rank;
     out.has_embedded_mtp_weights = caps.spec.has_embedded_mtp_weights;

@@ -21,7 +21,7 @@ struct PlamoExl3Projection {
 
 struct PlamoExl3ProjectionGroup {
     const bf16_t *input = nullptr;
-    PlamoExl3Projection p[3];
+    PlamoExl3Projection p[4];
     uint32_t rows = 0;
     uint32_t k = 0;
     uint32_t input_stride = 0;
@@ -31,8 +31,8 @@ struct PlamoExl3ProjectionGroup {
 };
 
 struct PlamoExl3ProjectionRates {
-    uint8_t rate_x2[3] = {0, 0, 0};
-    const void *rate_blocks[3] = {nullptr, nullptr, nullptr};
+    uint8_t rate_x2[4] = {0, 0, 0, 0};
+    const void *rate_blocks[4] = {nullptr, nullptr, nullptr, nullptr};
 };
 
 hipError_t launch_plamo_exl3_projection(const PlamoExl3ProjectionGroup &args, uint32_t bits,
@@ -53,12 +53,12 @@ hipError_t launch_plamo_exl3_rotate_out_i32(const int32_t *acc, const float *row
                                             hipStream_t stream);
 struct PlamoExl3PrefillGroup {
     PlamoExl3ProjectionGroup projection;
-    int8_t *packed[3]{};
+    int8_t *packed[4]{};
     bool cached = false;
     bool rowscaled = false;
     float flag_share = 0.5f;
-    float *rowscale[3]{};
-    int32_t *row_flags[3]{};
+    float *rowscale[4]{};
+    int32_t *row_flags[4]{};
 };
 
 hipError_t launch_plamo_exl3_projection_rotate(const PlamoExl3ProjectionGroup &args,

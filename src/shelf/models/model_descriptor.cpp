@@ -572,6 +572,7 @@ ModelCapabilities make_muse_glimmer_capabilities(const shelf::muse_glimmer::Conf
     caps.supports_looped_adapter = false;
     caps.supports_rotg4_kv = cfg.head_dim == 0u ||
         kernel::rotg4_head_dim_supported(static_cast<std::uint32_t>(cfg.head_dim));
+    caps.default_rotg4_kv_dtype = "rotg4:k5v4";
     caps.max_context_limit = static_cast<std::uint32_t>(cfg.max_position_embeddings);
     caps.allow_rope_override = false;
     caps.embed_tensor_name = cfg.tensor_prefix + "embed_tokens.weight";

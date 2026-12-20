@@ -104,4 +104,13 @@ hipError_t launch_mrope_interleaved_bf16_rounded(
     float theta, const double* inv_freq, float attention_factor,
     hipStream_t stream);
 
+hipError_t launch_weightless_qk_norm_rope_d128_bf16(
+    const bf16_t* q_in, uint32_t q_in_stride,
+    bf16_t* q_out, uint32_t q_out_stride, uint32_t q_heads,
+    const bf16_t* k_in, uint32_t k_in_stride,
+    bf16_t* k_out, uint32_t k_out_stride, uint32_t kv_heads,
+    const uint32_t* positions, uint32_t rows, float eps,
+    bool apply_rope, float theta, const double* inv_freq,
+    float attention_factor, hipStream_t stream);
+
 }  // namespace shelf::kernel

@@ -60,6 +60,7 @@ struct ResolvedModelOptions {
     std::uint32_t max_seq_len = 512;
     std::uint32_t native_max_seq_len = 0;
     bool supports_rotg4_kv = false;
+    std::string default_rotg4_kv_dtype = "rotg4:k4v4";
     bool supports_embedded_mtp = false;
     bool embedded_mtp_per_rank = false;
     bool has_embedded_mtp_weights = false;

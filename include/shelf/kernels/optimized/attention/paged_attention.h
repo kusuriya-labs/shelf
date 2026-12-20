@@ -30,12 +30,14 @@ inline constexpr uint64_t rotg4_prefill_splitkv_scratch_bytes(
 // workgroup per (row, q_head). The predicates are per dtype because the split and reduce
 // kernels are separate instantiations: planning splits for a dtype that has no instantiation
 // makes the launch fail with hipErrorInvalidValue instead of falling back.
-inline constexpr bool paged_attention_bf16_split_supports(uint32_t q_per_kv) {
-    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u;
+inline constexpr bool paged_attention_bf16_split_supports(uint32_t q_per_kv, uint32_t head_dim = 0u) {
+    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u ||
+           (q_per_kv == 16u && head_dim == 128u);
 }
 
-inline constexpr bool paged_attention_fp8_split_supports(uint32_t q_per_kv) {
-    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u;
+inline constexpr bool paged_attention_fp8_split_supports(uint32_t q_per_kv, uint32_t head_dim = 0u) {
+    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u ||
+           (q_per_kv == 16u && head_dim == 128u);
 }
 
 inline constexpr const char* kPagedAttentionBf16Symbol =
@@ -256,7 +258,8 @@ launch_attention_paged_prefill_rotg4_splitkv(
     const uint8_t* k_host_pool = nullptr,
     const uint8_t* v_host_pool = nullptr,
     uint32_t vram_num_pages = 0u,
-    uint32_t host_num_pages = 0u);
+    uint32_t host_num_pages = 0u,
+    uint32_t min_visible_tokens = 0u);
 
 hipError_t
 launch_attention_paged_prefill_fp8_e4m3(

@@ -1104,7 +1104,7 @@ int resolve_compute_defaults(ComputeOptions& opt,
     opt.kv_cache_dtype_auto = (opt.kv_cache_dtype == "auto");
     if (opt.kv_cache_dtype == "auto") {
         if (resolved.supports_rotg4_kv) {
-            opt.kv_cache_dtype = "rotg4:k4v4";
+            opt.kv_cache_dtype = resolved.default_rotg4_kv_dtype.empty() ? "rotg4:k4v4" : resolved.default_rotg4_kv_dtype;
         } else {
             opt.kv_cache_dtype = "bf16";
         }

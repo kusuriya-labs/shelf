@@ -100,6 +100,14 @@ hipError_t launch_final_gather_norm_rotate(const FinalProducer& producer, const 
     } else if (producer.features == 5120u && producer.weight != nullptr) {
         final_gather_norm_rotate<5120u, 1u, true><<<dim3(rows, 40u), 256, 0, stream>>>(
             producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u, reset_ctl, reset_ctl_words);
+    } else if (producer.features == 6656u) {
+        if (producer.weight != nullptr) {
+            final_gather_norm_rotate<6656u, 2u, true><<<dim3(rows, 26u), 256, 0, stream>>>(
+                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u, reset_ctl, reset_ctl_words);
+        } else {
+            final_gather_norm_rotate<6656u, 2u, false><<<dim3(rows, 26u), 256, 0, stream>>>(
+                producer, suh, codes, scales, code_stride, scale_stride_bytes / 4u, reset_ctl, reset_ctl_words);
+        }
     } else {
         return hipErrorInvalidValue;
     }

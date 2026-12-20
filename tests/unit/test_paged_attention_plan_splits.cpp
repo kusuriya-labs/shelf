@@ -233,8 +233,52 @@ int main() {
             ctx.decode_attn_partials = kPartials;
             ctx.decode_attn_partial_bytes = kPlentyBytes;
             auto plan = shelf::execution::plan_paged_attention(a, ctx, true);
-            check(plan.optimized && !plan.use_prefill && plan.splits == 1,
+            check(plan.optimized && !plan.use_prefill,
                   "head_dim 128 uses decode kernel below prefill min rows");
+        }
+        {
+            PagedAttentionResolvedArgs a;
+            a.kv_dtype = dtype;
+            a.output_dtype = ValueDType::F32;
+            a.common.rows = 1u; a.common.q_heads = 32u; a.common.kv_heads = 2u;
+            a.common.head_dim = 128u; a.common.page_tokens = 16u;
+            HostExecutionContext ctx;
+            ctx.spec.max_visible_tokens = 131072u;
+            ctx.decode_attn_partials = kPartials;
+            ctx.decode_attn_partial_bytes = shelf::execution::kDecodeAttnPartialBytes;
+            auto global_plan = shelf::execution::plan_paged_attention(a, ctx, false);
+            check(global_plan.optimized && !global_plan.use_prefill && global_plan.splits == 32u,
+                  "head_dim 128 q_per_kv 16 global 128K selects 32-way split-K");
+            a.common.sliding_window = 2048u;
+            auto swa_plan = shelf::execution::plan_paged_attention(a, ctx, false);
+            check(swa_plan.optimized && !swa_plan.use_prefill && swa_plan.splits < global_plan.splits,
+                  "head_dim 128 q_per_kv 16 SWA caps visible tokens for split planning");
+        }
+        for (KVCacheDType vdt : {dtype, KVCacheDType::ROTG4}) {
+            PagedAttentionResolvedArgs a;
+            a.kv_dtype = vdt;
+            a.output_dtype = ValueDType::F32;
+            a.common.output_dtype = shelf::kernel::PagedAttentionOutputDType::F32;
+            a.common.rows = 16u; a.common.q_heads = 32u; a.common.kv_heads = 2u;
+            a.common.head_dim = 128u; a.common.page_tokens = 16u;
+            HostExecutionContext ctx;
+            ctx.num_requests = 1u;
+            ctx.num_verify_requests = 1u;
+            ctx.spec.max_visible_tokens = 131072u;
+            ctx.decode_attn_partials = kPartials;
+            ctx.decode_attn_partial_bytes = shelf::execution::kDecodeAttnPartialBytes;
+            auto v_global = shelf::execution::plan_paged_attention(a, ctx, false);
+            check(v_global.optimized && v_global.verify_tile && v_global.splits == 64u,
+                  "head_dim 128 q=32 kv=2 global 128K verify uses 64-split tiled verify");
+            a.common.sliding_window = 2048u;
+            auto v_swa = shelf::execution::plan_paged_attention(a, ctx, false);
+            check(v_swa.optimized && v_swa.verify_tile && v_swa.splits == 16u,
+                  "head_dim 128 q=32 kv=2 SWA 2048 verify uses 16-split tiled verify");
+            a.common.sliding_window = 0u;
+            ctx.spec.max_visible_tokens = 256u;
+            auto v_short = shelf::execution::plan_paged_attention(a, ctx, false);
+            check(v_short.optimized && v_short.verify_tile && v_short.splits == 8u,
+                  "head_dim 128 q=32 kv=2 short ctx=256 verify uses 8-split tiled verify");
         }
         for (const auto [qh, kvh, max_vis] : {
                  std::tuple{16u, 1u, 2048u},
