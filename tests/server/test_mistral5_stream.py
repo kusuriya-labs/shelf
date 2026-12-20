@@ -82,6 +82,19 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("error" in chunk for chunk in chunks), chunks)
         return [chunk["choices"][0] for chunk in chunks]
 
+    async def _assert_tool_parse_failure(self, stream):
+        response = await self.client.post("/v1/chat/completions", json=dict(self.body, stream=stream))
+        text = await response.text()
+        if stream:
+            self.assertEqual(response.status, 200, text)
+            lines = [line for line in text.splitlines() if line]
+            self.assertEqual(lines[-1], "data: [DONE]")
+            payload = json.loads(lines[0].removeprefix("data: "))
+        else:
+            self.assertNotEqual(response.status, 200, text)
+            payload = json.loads(text)
+        self.assertEqual(payload["error"]["code"], "tool_parse_failure")
+
     async def _check(self, content="", reasoning="", calls=()):
         chunks = await self._post(True)
         choice = await self._post(False)
@@ -137,21 +150,33 @@ class Mistral5StreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_malformed_and_truncated(self):
         self.body["enable_thinking"] = False
         for finish, args in (("stop", "[]"), ("stop", "{oops}"), ("length", '{"key":"')):
-            self.compute.finish = finish
-            text = "[TOOL_CALLS]read[ARGS]" + args
-            self.compute.ids = self.tok.encode(text)
-            await self._check(content=text)
+            with self.subTest(finish=finish, args=args):
+                self.compute.finish = finish
+                text = "[TOOL_CALLS]read[ARGS]" + args
+                self.compute.ids = self.tok.encode(text)
+                await self._check(content=text)
         self.body["tool_choice"] = "required"
+        self.compute.finish = "stop"
+        self.compute.ids = self.tok.encode("read[ARGS]{oops}")
+        for stream in (True, False):
+            with self.subTest(finish="stop", stream=stream):
+                await self._assert_tool_parse_failure(stream)
+
+    async def test_forced_prefix_truncated_nonstream_content_empty(self):
+        self.body.update(tool_choice="required", enable_thinking=False)
+        self.compute.finish = "length"
         self.compute.ids = self.tok.encode("read[ARGS]{")
-        await self._check()
+        choice = await self._post(False)
+        content = choice["message"].get("content") or ""
+        self.assertEqual(content, "")
+        self.assertNotIn("[TOOL_CALLS]", content)
 
     async def test_required_rejects_unknown_name(self):
         self.body["tool_choice"] = "required"
         self.compute.ids = self.tok.encode("other[ARGS]{}")
-        response = await self.client.post("/v1/chat/completions", json=dict(self.body, stream=True))
-        data = (await response.text()).strip().split("\n\n")
-        self.assertEqual(data[-1], "data: [DONE]")
-        self.assertEqual(json.loads(data[0].removeprefix("data: "))["error"]["code"], "tool_parse_failure")
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                await self._assert_tool_parse_failure(stream)
 
     async def test_none_keeps_markers_as_text(self):
         self.body.update(tool_choice="none", enable_thinking=False)

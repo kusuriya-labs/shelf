@@ -680,7 +680,8 @@ class ChatService:
     async def complete(self, request: ChatRequest) -> AssistantResult:
         prepared = await self.prepare_async(request)
         try:
-            if request.stop or prepared.tool_prefix or prepared.grammar is not None:
+            if (request.stop or prepared.grammar is not None
+                    or (prepared.tool_prefix and self._tekken is None)):
                 content, reasoning_parts, calls = [], [], []
                 done = None
                 async for event in self.stream(request, prepared):
@@ -714,6 +715,9 @@ class ChatService:
             parser = self._tekken_parser(prepared, request)
             parser.feed_ids(generated_ids)
             message, _ = parser.finalize()
+            self._validate_forced_calls(request, message["tool_calls"], done.get("finish_reason"))
+            if prepared.tool_prefix:
+                message["content"] = ""
             return AssistantResult(
                 content=message["content"], tool_calls=message["tool_calls"],
                 finish_reason=map_finish_reason(
