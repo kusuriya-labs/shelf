@@ -226,8 +226,8 @@ int mtp_fused_verify_setting() noexcept {
 }
 
 bool mtp_fused_verify_enabled_for_target(bool qsa_ple) noexcept {
-    const int setting = mtp_fused_verify_setting();
-    return setting < 0 ? !qsa_ple : setting != 0;
+    if (qsa_ple) return false;
+    return mtp_fused_verify_setting() != 0;
 }
 
 namespace {

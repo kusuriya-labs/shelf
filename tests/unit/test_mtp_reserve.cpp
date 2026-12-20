@@ -7,6 +7,7 @@
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
+#include <shelf/core/runtime_tuning.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <cstdio>
@@ -43,6 +44,23 @@ static shelf::qwen_hybrid::QwenHybridConfig reference_config() {
 }
 
 int main() {
+    {
+        const auto saved = shelf::core::process_runtime_tuning();
+        auto tuning = saved;
+        tuning.mtp_fused_verify = true;
+        shelf::core::set_process_runtime_tuning(tuning);
+        check(!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(true),
+              "QSA/PLE target ignores explicit fused verify");
+        check(shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(false),
+              "non-QSA/PLE target retains explicit fused verify");
+        tuning.mtp_fused_verify = false;
+        shelf::core::set_process_runtime_tuning(tuning);
+        check(!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(true),
+              "QSA/PLE target remains serial when fused verify is disabled");
+        check(!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(false),
+              "non-QSA/PLE target honors disabled fused verify");
+        shelf::core::set_process_runtime_tuning(saved);
+    }
     using shelf::runtime::mtp::AsyncVerifyProfile;
     {
         int shutdowns = 0;
