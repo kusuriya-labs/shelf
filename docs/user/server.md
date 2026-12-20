@@ -334,8 +334,8 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 
 - server の MTP は複数 request を同時に保持する。dense など QSA / PLE を持たない
   target は active な request の verify を 4 request / 32 行ずつの chunk にまとめて
-  実行する。qwen4exp は MTP draft を深さ単位でまとめる。QSA / PLE を持つ target では
-  候補を 1 行ずつ直列検証する。`SHELF_MTP_FUSED_VERIFY=1` を指定しても融合検証にはしない。
+  実行する。Qwen4Exp は同じ深さのドラフトをまとめて生成する。エキスパートをホストに退避すると、
+  `SHELF_MTP_FUSED_VERIFY=1` を指定しても候補を 1 行ずつ直列検証する。
   `--max-concurrent-requests` が同時に保持する request 数の上限である。
 - qwen4exp で `--tensor-parallel` を使うときは、MTP block を全 rank に分割し、
   drafter は target の語彙分割 lm_head を共用する。routed expert も TP で行列分割されるため、EXL3 INT8 では
@@ -351,8 +351,8 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
   最大 4 ドラフトの Dyn-K を使う。同時に複数の要求を処理するときは基本値の 2 に戻る。
   `/v1/meta` の `c1_auto_drafts` と `c1_dyn_k` は起動設定を表し、実際の適用には GPU と要求が
   [自律ループの条件](compute.md) を満たす必要がある。`--mtp-drafts 2` または `SHELF_MTP_DYN_K=0` で自動切り替えを無効にできる。
-- qwen4exp の QSA / PLE 安全経路は target-only と生成列が一致する。QSA / PLE を持たない
-  family の融合 verify では、near-tie が多い checkpoint で target-only と一致しないことがある。
+- エキスパートを退避しない場合は既定で融合検証を使う。候補のスコアが近いと、通常生成と
+  選択する ID が異なる場合がある。
   詳細は [../developer/mtp.md](../developer/mtp.md) を参照する。
 
 ```bash

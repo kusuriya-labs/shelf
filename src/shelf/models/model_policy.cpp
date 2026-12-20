@@ -11,14 +11,6 @@
 #include <cstdlib>
 
 namespace shelf::models {
-namespace {
-
-bool resolve_mtp_fused_verify(bool qsa_ple = false) noexcept {
-    return ::shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(qsa_ple);
-}
-
-}
-
 Result<AutoParallelConfig> resolve_auto_parallel_config(const std::string& model_dir,
                                                         std::uint32_t device_count) {
     if (device_count <= 1u) {
@@ -135,9 +127,9 @@ std::size_t mtp_batch_reserve_bytes(
             static_cast<std::uint32_t>(model.context().local_key_value_heads);
     }
     const bool qsa_ple = model.uses_qsa_state() || model.host_ple_table_bytes() != 0u;
-    options.serial_verify = options.serial_verify ||
-        !resolve_mtp_fused_verify(qsa_ple);
-    const bool fused_verify = resolve_mtp_fused_verify(qsa_ple);
+    const bool fused_verify = runtime::mtp::mtp_fused_verify_enabled_for_target(
+        model.host_offload_expert_bytes() != 0u);
+    options.serial_verify = !fused_verify;
     if (qsa_ple) {
         if (per_rank_mtp || tp_rank == 0u) {
             shelf::weights::Exl3LinearShape mtp_shape = model.mtp_exl3_linear_shape();

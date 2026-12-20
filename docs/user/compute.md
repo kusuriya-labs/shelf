@@ -327,9 +327,7 @@ dense checkpoint を TP=2 で動かす場合:
 - `--dump-logits` は未対応。
 - `--serve-stdio` は複数 request を同時に保持する。dense など QSA / PLE を持たない
   target は 1 round の verify を 4 request / 32 行ずつの chunk に分けて融合実行する。
-  qwen4exp は MTP draft を深さ単位でまとめる。QSA / PLE を持つ target では候補を
-  1 行ずつ直列検証する。`SHELF_MTP_FUSED_VERIFY=1` を指定しても融合検証にはしない。
-  QSA / PLE を持たない target では未設定時に融合検証を使う。`--max-concurrent-requests` で request 数を制限する。
+  Qwen4Exp は同じ深さのドラフトをまとめて生成する。`--max-concurrent-requests` で同時要求数を制限する。
 - partial accept は GDN の compact log replay で復元する。target の再 forward は行わない。
 - prefix cache は MTP 経路でも使う。target の state に加えて MTP drafter の KV ring と
   hidden / position を保存・復元する。`done` の `restored_tokens` が復元した token 数である。
@@ -339,9 +337,9 @@ dense checkpoint を TP=2 で動かす場合:
 - `--mtp --serve-stdio` でも、prefill / decode 中は 3 秒ごとに `prefill_tok_s` /
   `decode_tok_s` を出し、done 時に prefill / TTFT / decode の総括を stderr に出す。
   serve の終了時には `MTP_BATCH ... chunks=... max_active=...` を出す。
-- Qwen4Exp の QSA / PLE target では、各候補を通常の 1 行 decode で検証する直列 verify を使う。
-  `SHELF_MTP_FUSED_VERIFY=1` を指定しても融合 verify にはならない。
-  QSA / PLE を持たない target で融合 verify を使う場合、候補のスコアが近いと通常生成と
+- Qwen4Exp でエキスパートをホストに退避すると、CPU での演算の有無にかかわらず、
+  `SHELF_MTP_FUSED_VERIFY=1` を指定しても各候補を通常の 1 行ずつのデコードで検証する。
+  エキスパートを退避しない場合は既定で融合検証を使う。候補のスコアが近いと通常生成と
   選択する ID が異なる場合がある。実測値は [../perf/current.md](../perf/current.md)、
   経緯は [../research/20261121/mtp_multi_request_verify.md](../research/20261121/mtp_multi_request_verify.md)。
 

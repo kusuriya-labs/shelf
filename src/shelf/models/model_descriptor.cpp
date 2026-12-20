@@ -357,10 +357,6 @@ std::optional<bool> resolve_lm_head_int8(const ModelLoadConfig& config) noexcept
     return std::nullopt;
 }
 
-bool resolve_mtp_fused_verify(bool qsa_ple = false) noexcept {
-    return ::shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(qsa_ple);
-}
-
 std::vector<state::StateSpec> make_hybrid_state_specs(
     const shelf::qwen_hybrid::QwenHybridConfig& tc) {
     std::vector<state::StateSpec> specs;
@@ -876,6 +872,7 @@ public:
             model_->text_config(), model_->weights(), lower_options, lm_head_override);
         if (!lowered.ok()) return lowered.status();
         input.lowered = lowered.release();
+        input.has_host_experts = model_->weights().host_expert_bytes() != 0u;
         input.exl3_linear_shape = shelf::qwen4::exp::mtp_exl3_linear_shape(model_->weights());
         input.async_verify = shelf::qwen4::mtp_async_verify_profile(model_->text_config());
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
@@ -922,9 +919,7 @@ public:
         const std::size_t shared = runtime::mtp::mtp_shared_draft_reserve_bytes(
             draft_geometry, per_request, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, true, shape, requests, mtp_token_hidden_width(), true);
-        const auto layouts = shelf::qwen4::qwen4_state_pool_layouts(
-            model_->text_config(), options.max_seq_len + 1u);
-        if (!resolve_mtp_fused_verify(layouts.uses_qsa || layouts.uses_ple_conv)) return shared;
+        if (options.serial_verify) return shared;
         return shared + runtime::mtp::mtp_batch_rank_state_reserve_bytes(target_gdn, spec_rows) +
                shelf::qwen4::qwen4_spec_state_extra_bytes(
                    model_->text_config(), options.max_seq_len + 1u, spec_rows);
@@ -1141,9 +1136,7 @@ public:
         const std::size_t shared = runtime::mtp::mtp_shared_draft_reserve_bytes(
             draft_geometry, per_request, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, false, shape, requests, mtp_token_hidden_width(), true);
-        const auto layouts = shelf::qwen4::qwen4_state_pool_layouts(
-            model_->text_config(), options.max_seq_len + 1u);
-        if (!resolve_mtp_fused_verify(layouts.uses_qsa || layouts.uses_ple_conv)) return shared;
+        if (options.serial_verify) return shared;
         return shared + runtime::mtp::mtp_batch_rank_state_reserve_bytes(target_gdn, spec_rows) +
                shelf::qwen4::qwen4_spec_state_extra_bytes(
                    model_->text_config(), options.max_seq_len + 1u, spec_rows);

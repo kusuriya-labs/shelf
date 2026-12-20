@@ -225,8 +225,8 @@ int mtp_fused_verify_setting() noexcept {
     return value[0] != '\0' && value[0] != '0' ? 1 : 0;
 }
 
-bool mtp_fused_verify_enabled_for_target(bool qsa_ple) noexcept {
-    if (qsa_ple) return false;
+bool mtp_fused_verify_enabled_for_target(bool has_host_experts) noexcept {
+    if (has_host_experts) return false;
     return mtp_fused_verify_setting() != 0;
 }
 
@@ -241,10 +241,6 @@ bool mtp_wavefront_enabled() {
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
     return enabled;
-}
-
-bool mtp_fused_verify_enabled() {
-    return mtp_fused_verify_setting() != 0;
 }
 
 uint32_t mtp_head_screen_hot() noexcept {
@@ -2316,10 +2312,8 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
     drafter->wide_hidden = input.wide_hidden;
     drafter->target_pool = &target_gdn_pool;
     drafter->target_stream = stream;
-    const bool qsa_ple =
-        target->qsa_state_pool != nullptr || target->ple_conv_state_pool != nullptr;
     drafter->serial_verify = options.serial_verify ||
-        !mtp_fused_verify_enabled_for_target(qsa_ple);
+        !mtp_fused_verify_enabled_for_target(input.has_host_experts);
     const hipError_t device_err = hipGetDevice(&drafter->target_device);
     if (device_err != hipSuccess) {
         return Status::hip_error("hipGetDevice", hipGetErrorString(device_err), __FILE__,
@@ -4930,8 +4924,7 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
             return started;
         }
     }
-    if (context.shared_draft != nullptr &&
-        (context.drafters.front()->serial_verify || !mtp_fused_verify_enabled())) {
+    if (context.shared_draft != nullptr && context.drafters.front()->serial_verify) {
         MtpGdnRankState rank0;
         rank0.pool = &target_gdn_pool;
         rank0.stream = stream;

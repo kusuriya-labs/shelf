@@ -136,7 +136,7 @@ embedding、prefix checkpoint（既定の `--prefix-cache-checkpoints auto` で�
 | `SHELF_MCU_MTP_TH1` / `SHELF_MCU_MTP_TH3` | `1.0` / `3.0` | compute 単発 / server (`c=1`) | Dyn-K で最初のドラフトと 2 個目以降に使うしきい値。上位 2 候補のロジット差がしきい値未満なら検証に進む。各しきい値を 0 以下にすると、その段階での打ち切りを無効にする |
 | `SHELF_MCU_DRAFT_HOT` | `16` | compute 単発 | 自律ループのドラフトで再評価する語彙ブロック数の上限。4〜64 を受け付ける |
 | `SHELF_MCU_MOE_DYNAMIC` | `0` | runtime | `1` で対応する EXL3 MoE のカーネル起動を GPU に委ねる。通常のメガカーネルが先に選択された場合は使われない |
-| `SHELF_MTP_FUSED_VERIFY` | `auto`（QSA / PLE target は常に `0`、その他は `1`） | compute / server / runtime | QSA / PLE target では常に 1 request 1 行の直列 verify。`1` を指定しても融合 forward は有効にしない。QSA / PLE を持たない target では `0` で直列 verify、`1` で K+1 行の融合 forward を使う |
+| `SHELF_MTP_FUSED_VERIFY` | `auto` | compute / server / runtime | 既定は融合検証（K+1 行）。`0` で直列検証に切り替える。Qwen4Exp でエキスパートをホストに退避した場合は、`1` を指定しても要求ごとに 1 行ずつ検証する |
 | `SHELF_MTP_WAVEFRONT` | `0` | compute / server / runtime | `1` で qwen4exp MTP の最大 4 request Wavefront verify batch を有効にする |
 | `SHELF_MTP_MULTI_RANK_ASYNC` | `1` | compute / server | 分割した MTP ドラフターを各 GPU で非同期に進める。`0` で同期経路を使用する |
 | `SHELF_MTP_DRAFT0_GRAPH` | `1` | serve / runtime | `0` で 5 要求以上の共有 MTP バッチ Depth 0（複数行）における HIP Graph キャプチャ・再生を無効化する |

@@ -11,15 +11,8 @@ namespace {
 shelf::runtime::mtp::MtpDrafterConfig mtp_reserve_options(
     const IModelInstance& instance, const shelf::runtime::mtp::MtpDrafterConfig& options) {
     auto out = options;
-    bool qsa_ple = false;
-    const auto specs = instance.state_specs(options.max_seq_len == 0u ? 1u : options.max_seq_len);
-    for (const auto& spec : specs) {
-        if (spec.state_id == state::kStateIdQsaKey || spec.state_id == state::kStateIdPleConv) {
-            qsa_ple = true;
-            break;
-        }
-    }
-    if (!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(qsa_ple))
+    const bool has_host_experts = instance.memory_report().host_offload_expert_bytes != 0u;
+    if (!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(has_host_experts))
         out.serial_verify = true;
     return out;
 }

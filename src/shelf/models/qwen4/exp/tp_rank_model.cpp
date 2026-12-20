@@ -215,6 +215,7 @@ public:
         input.hidden_width =
             static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size);
         input.wide_hidden = true;
+        input.has_host_experts = host_offload_expert_bytes() != 0u;
         input.batch_backend = shelf::qwen4::mcu_batch_mtp_backend();
         input.async_verify = shelf::qwen4::mtp_async_verify_profile(cfg);
         return input;

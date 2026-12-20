@@ -50,15 +50,15 @@ int main() {
         tuning.mtp_fused_verify = true;
         shelf::core::set_process_runtime_tuning(tuning);
         check(!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(true),
-              "QSA/PLE target ignores explicit fused verify");
+              "host experts override explicit fused verify");
         check(shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(false),
-              "non-QSA/PLE target retains explicit fused verify");
+              "resident experts retain explicit fused verify");
         tuning.mtp_fused_verify = false;
         shelf::core::set_process_runtime_tuning(tuning);
         check(!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(true),
-              "QSA/PLE target remains serial when fused verify is disabled");
+              "host experts keep serial verify when fusion is disabled");
         check(!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(false),
-              "non-QSA/PLE target honors disabled fused verify");
+              "resident experts honor disabled fused verify");
         shelf::core::set_process_runtime_tuning(saved);
     }
     using shelf::runtime::mtp::AsyncVerifyProfile;
@@ -325,6 +325,8 @@ int main() {
             shelf::runtime::mtp::MtpDraftGeometry draft{};
             shelf::weights::Exl3LinearShape shape{};
             bool per_rank = false;
+            std::uint64_t host_bytes = 0u;
+            std::uint64_t host_offload_expert_bytes() const override { return host_bytes; }
 
             const shelf::runtime::ModelGeometry& geometry() const override { return geom; }
             const shelf::runtime::TensorParallelContext& context() const override { return ctx; }
@@ -375,6 +377,10 @@ int main() {
         check(unsplit_r1 > 0u && unsplit_r0 > unsplit_r1 + 512ull * kMiB,
               "unsplit qsa mtp tp reserve puts drafter on rank 0 only and full kv on rank 0");
 
+        const auto saved = shelf::core::process_runtime_tuning();
+        auto tuning = saved;
+        tuning.mtp_fused_verify = true;
+        shelf::core::set_process_runtime_tuning(tuning);
         unsplit_model.per_rank = true;
         const std::size_t split_r0 = shelf::models::mtp_batch_reserve_bytes(
             unsplit_model, q4_geometry, tp_cfg, gdn_local, 0u);
@@ -382,6 +388,20 @@ int main() {
             unsplit_model, q4_geometry, tp_cfg, gdn_local, 1u);
         check(split_r0 == split_r1 && unsplit_r0 > split_r0,
               "split qsa mtp tp reserve matches across ranks and uses local kv heads");
+        unsplit_model.host_bytes = 4096u;
+        const auto offloaded = shelf::models::mtp_batch_reserve_bytes(
+            unsplit_model, q4_geometry, tp_cfg, gdn_local, 0u);
+        const auto history = shelf::runtime::mtp::mtp_batch_rank_state_reserve_bytes(
+            gdn_local, shelf::runtime::mtp::mtp_spec_rows(tp_cfg.max_requests, tp_cfg.num_drafts));
+        check(history > 0u && split_r0 == offloaded + history,
+              "resident QSA retains fused history while offloaded experts skip it");
+        tuning.mtp_fused_verify = false;
+        shelf::core::set_process_runtime_tuning(tuning);
+        unsplit_model.host_bytes = 0u;
+        check(shelf::models::mtp_batch_reserve_bytes(
+                  unsplit_model, q4_geometry, tp_cfg, gdn_local, 0u) == offloaded,
+              "explicit serial verify also omits QSA rank history");
+        shelf::core::set_process_runtime_tuning(saved);
     }
 
     {

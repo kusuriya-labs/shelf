@@ -37,7 +37,7 @@ constexpr uint32_t kMtpMaxDrafts = 31u;
 constexpr uint32_t kMtpMaxPrefillRows = 512u;
 
 int mtp_fused_verify_setting() noexcept;
-bool mtp_fused_verify_enabled_for_target(bool qsa_ple) noexcept;
+bool mtp_fused_verify_enabled_for_target(bool has_host_experts) noexcept;
 
 enum class AsyncVerifyProfile : uint8_t { Standard, Extended, FlashNext };
 
@@ -291,6 +291,7 @@ struct MtpDrafterInput {
     // (hc * hidden); the target families feed the final normed hidden.
     std::uint32_t hidden_width = 0;
     bool wide_hidden = false;
+    bool has_host_experts = false;
     AsyncVerifyProfile async_verify = AsyncVerifyProfile::Standard;
 };
 
