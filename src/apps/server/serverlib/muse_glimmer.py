@@ -1,6 +1,7 @@
 """MuseGlimmer chat-template and OpenAI response codec."""
 from __future__ import annotations
 
+import codecs
 import html
 import json
 import math
@@ -72,6 +73,61 @@ def _flatten_ids(ids: Any) -> list[int]:
 
 def _tokenizer(processor: Any) -> Any:
     return getattr(processor, "tokenizer", processor)
+
+
+def _bytelevel_unicode_to_byte() -> dict[str, int]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_BYTELEVEL_MAP = _bytelevel_unicode_to_byte()
+
+
+def _build_token_byte_decoder(processor: Any):
+    tokenizer = _tokenizer(processor)
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None or not callable(getattr(backend, "id_to_token", None)):
+        return None
+    try:
+        from tokenizers.decoders import ByteLevel
+    except ImportError:
+        return None
+    if type(getattr(backend, "decoder", None)) is not ByteLevel:
+        return None
+    added = (
+        backend.get_added_tokens_decoder()
+        if callable(getattr(backend, "get_added_tokens_decoder", None))
+        else {}
+    )
+    special_ids = {
+        int(token_id) for token_id, info in added.items() if getattr(info, "special", False)
+    }
+
+    def token_info(token: int) -> tuple[bool, bytes]:
+        piece = backend.id_to_token(token)
+        if not isinstance(piece, str):
+            return False, b""
+        if token in special_ids:
+            return True, piece.encode("utf-8")
+        if token in added:
+            return False, piece.encode("utf-8")
+        try:
+            return False, bytes(_BYTELEVEL_MAP[char] for char in piece)
+        except KeyError:
+            return False, piece.encode("utf-8")
+
+    return token_info
 
 
 def encode_text(processor: Any, text: str) -> list[int]:
@@ -251,6 +307,9 @@ class MuseGlimmerParser:
         self.ended = False
         self.finalized = False
         self.reasoning_tokens = 0
+        self._saw_channel = False
+        self._token_bytes = _build_token_byte_decoder(processor)
+        self._utf8 = codecs.getincrementaldecoder("utf-8")("replace")
         if prefix:
             self._feed_text(prefix, emit=False)
 
@@ -286,10 +345,19 @@ class MuseGlimmerParser:
 
     @staticmethod
     def _header_prefix(text: str) -> bool:
-        candidates = (" to=", "to=", ASSISTANT_START, FUNCTION_CALLS)
+        candidates = (
+            "to=",
+            ASSISTANT_START,
+            FUNCTION_CALLS,
+            "<atem:invoke",
+            EOM,
+            EOT,
+            EOS,
+        )
         return any(candidate.startswith(text) for candidate in candidates)
 
     def _set_channel(self, recipient: str) -> None:
+        self._saw_channel = True
         self.recipient = recipient
         if recipient == "self":
             self.channel = "self"
@@ -304,26 +372,43 @@ class MuseGlimmerParser:
         text = self.buffer
         if not text:
             return False
-        if text.startswith(ASSISTANT_START):
-            self.buffer = text[len(ASSISTANT_START):]
-            return True
-        if not final and ASSISTANT_START.startswith(text):
+        stripped = text.lstrip(" \t\r\n")
+        if not stripped:
+            if final:
+                self.buffer = ""
             return False
-        if text.startswith(FUNCTION_CALLS) or text.startswith("<atem:invoke"):
+        if stripped.startswith(EOM):
+            self.buffer = stripped[len(EOM):]
+            return True
+        if stripped.startswith(EOT) or stripped.startswith(EOS):
+            marker = EOT if stripped.startswith(EOT) else EOS
+            self.buffer = stripped[len(marker):]
+            if not self.ignore_eos:
+                self.ended = True
+            return True
+        if stripped.startswith(ASSISTANT_START):
+            self.buffer = stripped[len(ASSISTANT_START):]
+            return True
+        if not final and ASSISTANT_START.startswith(stripped):
+            return False
+        if stripped.startswith(FUNCTION_CALLS) or stripped.startswith("<atem:invoke"):
+            self.buffer = stripped
+            self._saw_channel = True
             self.channel = "tool" if self.parse_tools else "user"
             self.recipient = ""
             return True
-        prefix_length = 4 if text.startswith(" to=") else 3 if text.startswith("to=") else 0
-        if prefix_length:
-            end = text.find(MESSAGE, prefix_length)
+        if stripped.startswith("to="):
+            end = stripped.find(MESSAGE, 3)
             if end < 0:
+                nl = min((pos for pos in (stripped.find("\n", 3), stripped.find("\r", 3)) if pos >= 0), default=-1)
+                if nl >= 0:
+                    self._set_channel("user")
+                    return True
                 return False
-            self.buffer = text[end + len(MESSAGE):]
-            self._set_channel(text[prefix_length:end])
+            self.buffer = stripped[end + len(MESSAGE):]
+            self._set_channel(stripped[3:end])
             return True
-        if not final and self._header_prefix(text):
-            return False
-        if text.startswith("<") and not final:
+        if not final and self._header_prefix(stripped):
             return False
         if final:
             return False
@@ -381,10 +466,7 @@ class MuseGlimmerParser:
             self.buffer = self.buffer[position + len(marker):]
             self._consume_body(body, events, emit)
             if self.channel == "tool":
-                try:
-                    self._close_tool(events, emit)
-                except ToolParseError as exc:
-                    self.tool_error = exc
+                self._close_tool(events, emit)
             if marker == EOM or self.ignore_eos:
                 self.channel = None
                 self.recipient = ""
@@ -429,32 +511,62 @@ class MuseGlimmerParser:
             body = text
             for marker in markers:
                 body = body.split(marker, 1)[0]
-            return bool(body) and not any(marker.startswith(body) for marker in markers)
+            return bool(body) and body not in markers
         match = re.search(r"to=self<\|message\|>", text)
         if match is None:
             return False
         body = text[match.end():]
         for marker in markers:
             body = body.split(marker, 1)[0]
-        return bool(body) and not any(marker.startswith(body) for marker in markers)
+        return bool(body) and body not in markers
 
     def feed_ids(self, token_ids: Iterable[int]) -> list[dict]:
         if self.finalized:
             raise RuntimeError("MuseGlimmer parser already finalized")
         events = []
         for raw in token_ids:
+            if self.ended:
+                break
             token = int(raw)
-            text = self._decode_token(token)
             previous = self.channel
-            events.extend(self._feed_text(text))
-            if self._token_is_reasoning(previous, text):
-                self.reasoning_tokens += 1
+            if self._token_bytes is not None:
+                is_special, payload = self._token_bytes(token)
+                if is_special:
+                    flushed = self._utf8.decode(b"", final=True)
+                    self._utf8.reset()
+                    text = flushed + payload.decode("utf-8", "replace")
+                else:
+                    text = self._utf8.decode(payload, final=False)
+                events.extend(self._feed_text(text))
+                if (
+                    self.enable_thinking
+                    and previous == "self"
+                    and not is_special
+                    and bool(payload)
+                ):
+                    self.reasoning_tokens += 1
+                elif (
+                    self.enable_thinking
+                    and previous != "self"
+                    and self._token_is_reasoning(previous, text)
+                ):
+                    self.reasoning_tokens += 1
+            else:
+                text = self._decode_token(token)
+                events.extend(self._feed_text(text))
+                if self._token_is_reasoning(previous, text):
+                    self.reasoning_tokens += 1
         return events
 
     def finalize(self, finish_reason: str = "stop") -> tuple[dict, list[dict]]:
         if self.finalized:
             raise RuntimeError("MuseGlimmer parser already finalized")
         events = []
+        if self._token_bytes is not None and not self.ended:
+            flushed = self._utf8.decode(b"", final=True)
+            self._utf8.reset()
+            if flushed:
+                self.buffer += flushed
         if self.ended:
             self.buffer = ""
         self._process(events, final=True, emit=True)
@@ -462,7 +574,12 @@ class MuseGlimmerParser:
             raise self.tool_error
         if self.buffer:
             partial = self._marker_hold(self.buffer, final=True) == len(self.buffer)
-            structural = FUNCTION_CALLS in self.buffer or ASSISTANT_START in self.buffer or "to=" in self.buffer
+            structural = (
+                FUNCTION_CALLS in self.buffer
+                or "<atem:invoke" in self.buffer
+                or ASSISTANT_START in self.buffer
+                or "to=" in self.buffer
+            )
             if partial or (structural and self.channel is None):
                 if finish_reason != "length":
                     raise ToolParseError("incomplete MuseGlimmer control sequence")
@@ -470,8 +587,9 @@ class MuseGlimmerParser:
             elif self.channel is None:
                 raw = self.buffer
                 self.buffer = ""
-                self._set_channel("user")
-                self._consume_body(raw, events, True)
+                if not (self._saw_channel and not raw.strip()):
+                    self._set_channel("user")
+                    self._consume_body(raw, events, True)
         if self.channel == "tool":
             try:
                 self._close_tool(events, True)

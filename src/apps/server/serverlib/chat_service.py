@@ -719,6 +719,16 @@ class ChatService:
         if request.template_kwargs:
             raise OpenAIProtocolError("MuseGlimmer does not support translation template arguments",
                                       param="chat_template_kwargs", code="unsupported_parameter")
+        if request.reasoning_budget_tokens is not None and request.reasoning_budget_tokens > 0:
+            raise OpenAIProtocolError("MuseGlimmer reasoning_budget_tokens is not supported; use reasoning_effort",
+                                      param="reasoning_budget_tokens", code="unsupported_parameter")
+        if request.post_thinking is not None:
+            raise OpenAIProtocolError("MuseGlimmer post_thinking is not supported",
+                                      param="post_thinking", code="unsupported_parameter")
+        if request.response_schema is not None and request.enable_thinking and self._supports_reasoning:
+            raise OpenAIProtocolError(
+                "MuseGlimmer structured output requires enable_thinking=false because multiple channels share one grammar",
+                param="response_format", code="unsupported_parameter")
         template_kwargs = {}
         if request.response_schema is not None:
             response_format = request.response_format or {"type": "json_schema"}
@@ -749,16 +759,6 @@ class ChatService:
         if tool_prefix or channel_prefix:
             prompt_ids += muse_codec.encode_text(tokenizer, tool_prefix or channel_prefix)
         effective_thinking = bool(request.enable_thinking and self._supports_reasoning and not tool_prefix)
-        if request.reasoning_budget_tokens is not None and request.reasoning_budget_tokens > 0:
-            raise OpenAIProtocolError("MuseGlimmer reasoning_budget_tokens is not supported; use reasoning_effort",
-                                      param="reasoning_budget_tokens", code="unsupported_parameter")
-        if request.post_thinking is not None:
-            raise OpenAIProtocolError("MuseGlimmer post_thinking is not supported",
-                                      param="post_thinking", code="unsupported_parameter")
-        if request.response_schema is not None and effective_thinking:
-            raise OpenAIProtocolError(
-                "MuseGlimmer structured output requires enable_thinking=false because multiple channels share one grammar",
-                param="response_format", code="unsupported_parameter")
         expanded_prompt_len = len(prompt_ids)
         if raw_images:
             try:

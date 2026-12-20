@@ -309,11 +309,41 @@ def test_truncated_and_malformed_tool_calls_are_safe():
     assert not any("<atem:" in event.get("text", "") for event in events)
     with pytest.raises(mg.ToolParseError):
         parse_text(incomplete, tools=tools, finish="stop")
+    # Unterminated call without <|eom|> is tolerated on finish="length"
+    unterminated = atem_call("read", {"x": 1}).replace("</atem:invoke>\n</atem:function_calls><|eom|>", "")
+    with pytest.raises(mg.ToolParseError):
+        parse_text(unterminated, tools=tools, finish="stop")
+    message, _, _ = parse_text(unterminated, tools=tools, finish="length")
+    assert message["tool_calls"] == []
+    # Complete malformed call closed by <|eom|> must be rejected even on finish="length"
     malformed = atem_call("read", {"x": 1}).replace("</atem:invoke>", "")
     with pytest.raises(mg.ToolParseError):
         parse_text(malformed, tools=tools, finish="stop")
-    message, _, _ = parse_text(malformed, tools=tools, finish="length")
-    assert message["tool_calls"] == []
+    with pytest.raises(mg.ToolParseError):
+        parse_text(malformed, tools=tools, finish="length")
+    # Complete unknown or disallowed call closed by <|eom|> before later length truncation
+    unknown_then_trunc = atem_call("ghost", {"x": 1}) + " to=user<|message|>partial"
+    with pytest.raises(mg.ToolParseError):
+        parse_text(unknown_then_trunc, tools=tools, finish="length")
+    with pytest.raises(mg.ToolParseError):
+        parse_text(
+            atem_call("write", {"x": 1}) + " to=user<|message|>partial",
+            tools=[tool("read"), tool("write")],
+            tool_choice="named",
+            forced_tool_name="read",
+            finish="length",
+        )
+    # Streaming stops immediately on complete malformed call without leaking trailing content
+    trailing = atem_call("read", {"x": 1}).replace("</atem:invoke>", "") + " to=user<|message|>leak<|eot|>"
+    service, _, _ = make_service(FakeProcessor().encode(trailing))
+    emitted = []
+    with pytest.raises(ChatServiceError) as error:
+        async def collect():
+            async for event in service.stream(request(base_body(tools=tools))):
+                emitted.append(event)
+        asyncio.run(collect())
+    assert error.value.code == "tool_parse_failure"
+    assert not any(isinstance(event, ContentDelta) for event in emitted)
 
 
 def test_service_stream_and_nonstream_parity_and_wire_encoding():
@@ -608,3 +638,169 @@ def test_http_chat_completions_and_sse():
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_header_whitespace_delimiters_and_streaming_html_prefix():
+    # Leading whitespace/newline before channel headers and <|start|>assistant after <|eom|>
+    msg, _, events = parse_text("\n to=user<|message|>hello<|eot|>")
+    assert msg["content"] == "hello"
+    assert event_text(events, "content") == "hello"
+    msg2, _, _ = parse_text(" to=self<|message|>a<|eom|>\n<|start|>assistant to=user<|message|>b<|eot|>")
+    assert msg2["reasoning_content"] == "a"
+    assert msg2["content"] == "b"
+    # Channel boundary followed directly by EOT / EOS / standalone EOT must not raise
+    for text, expected_reasoning, expected_content in [
+        (" to=self<|message|>think<|eom|><|eot|>", "think", ""),
+        (" to=self<|message|>think<|eom|><|end_of_text|>", "think", ""),
+        (" to=user<|message|>hi<|eom|><|eot|>", "", "hi"),
+        ("<|eot|>", "", ""),
+        ("<|end_of_text|>", "", ""),
+    ]:
+        for mode in ("chars", "ids"):
+            parsed, _, _ = parse_text(text, chunks=mode)
+            assert parsed["reasoning_content"] == expected_reasoning
+            assert parsed["content"] == expected_content
+    # ignore_eos ignores EOT between messages
+    cont, _, _ = parse_text(" to=user<|message|>a<|eom|><|eot|> to=user<|message|>b<|eot|>", ignore_eos=True)
+    assert cont["content"] == "ab"
+    # Plain HTML/XML user content must stream immediately before EOT
+    parser = mg.MuseGlimmerParser(FakeProcessor())
+    early = []
+    for ch in "<div>hi</div>":
+        early.extend(parser.feed(ch))
+    assert event_text(early, "content") == "<div>hi</div>"
+    done, tail = parser.finalize()
+    assert done["content"] == "<div>hi</div>"
+    assert tail == []
+    # Plain text starting with "to=" containing newline without <|message|> must not swallow text
+    msg_nl, _, _ = parse_text(" to=5\nnext line<|eot|>")
+    assert msg_nl["content"] == " to=5\nnext line"
+    # Trailing whitespace after a closed channel must not emit stray whitespace
+    msg_ws, _, _ = parse_text(" to=user<|message|>ok<|eom|>\n  ")
+    assert msg_ws["content"] == "ok"
+
+
+def test_prepare_rejects_unsupported_params_before_template():
+    class ExplodingProcessor(FakeProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            raise AssertionError("template should not be rendered for unsupported params")
+
+    proc = ExplodingProcessor()
+    compute = FakeCompute([])
+    service = ChatService(
+        proc, compute, "shelf", 8192, vocab_size=202048,
+        supported_reasoning_efforts=mg.REASONING_EFFORTS, muse_glimmer=True,
+    )
+    for body, param in [
+        (base_body(reasoning_budget_tokens=64), "reasoning_budget_tokens"),
+        (base_body(post_thinking={"temperature": 0.2}), "post_thinking"),
+        (base_body(response_format={"type": "json_object"}, enable_thinking=True), "response_format"),
+    ]:
+        with pytest.raises(OpenAIProtocolError) as error:
+            asyncio.run(service.prepare_async(request(body)))
+        assert error.value.param == param
+        assert error.value.code == "unsupported_parameter"
+
+
+def test_real_template_effort_rewrite_preserve_thinking_and_response_format():
+    processor = FakeProcessor(real_template=True)
+    # System prompt "Reasoning effort" rewrite and preserve_thinking stripping in ChatService
+    service, compute, proc = make_service(processor.encode('{"x":1}<|eot|>'), real_template=True)
+    messages = [
+        {"role": "system", "content": "Reasoning effort should stay low."},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "reasoning_content": "old-secret", "content": "prev"},
+        {"role": "user", "content": "next"},
+    ]
+    req = request(base_body(
+        messages=messages,
+        chat_template_kwargs={"enable_thinking": True, "preserve_thinking": False},
+    ))
+    prepared = asyncio.run(service.prepare_async(req))
+    rendered = proc.decode(prepared.prompt_ids)
+    assert "Reasoning strength should stay low." in rendered
+    assert "old-secret" not in rendered
+    assert "prev" in rendered
+    # Unmatched tool_call_id fallback and json_schema prompt instruction
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+    ids = mg.prompt_ids(
+        processor,
+        [{"role": "user", "content": "answer"}],
+        template_kwargs={"response_format": {"type": "json_schema", "json_schema": {"schema": schema}}},
+    )
+    rendered_schema = processor.decode(ids)
+    assert "must adhere to the following json schema:" in rendered_schema
+
+
+@pytest.mark.skipif(not (MODEL_DIR / "tokenizer.json").is_file(), reason="MuseGlimmer tokenizer not present")
+def test_real_tokenizer_utf8_bytelevel_streaming_and_reasoning_tokens():
+    from tokenizers import Tokenizer
+
+    backend = Tokenizer.from_file(str(MODEL_DIR / "tokenizer.json"))
+
+    class RealTokenizerProcessor:
+        _shelf_muse_glimmer = True
+        model_type = "muse_glimmer"
+        vocab_size = 202048
+        model_max_length = 1048576
+        eos_token_id = 200001
+        backend_tokenizer = backend
+
+        def encode(self, text, add_special_tokens=False):
+            return backend.encode(text, add_special_tokens=add_special_tokens).ids
+
+        def decode(self, ids, skip_special_tokens=False):
+            return backend.decode(list(ids), skip_special_tokens=skip_special_tokens)
+
+        def apply_chat_template(self, messages, **kwargs):
+            return self.encode("<|start|>assistant")
+
+    proc = RealTokenizerProcessor()
+    reasoning_body = "考える😀 x < 5 and y < 10"
+    content_body = "こんにちは世界😀🚀"
+    text = (
+        f" to=self<|message|>{reasoning_body}<|eom|>"
+        + atem_call("read", {"msg": "😀日本語"})
+        + f" to=user<|message|>{content_body}<|eot|>"
+        + " to=self<|message|>ignored-after-eot<|eom|>"
+    )
+    ids = proc.encode(text)
+    expected_rtoks = len(proc.encode(reasoning_body))
+    tools = [tool("read")]
+
+    # Full batch vs 1-token-at-a-time streaming parity with zero U+FFFD
+    full_msg, full_rtoks, _ = mg.parse_generation(proc, ids, tools=tools)
+    parser = mg.MuseGlimmerParser(proc, tools=tools)
+    stream_events = []
+    for tid in ids:
+        stream_events.extend(parser.feed_ids([tid]))
+    stream_msg, final_events = parser.finalize()
+    stream_events.extend(final_events)
+
+    assert full_msg == stream_msg
+    assert full_msg["reasoning_content"] == reasoning_body
+    assert full_msg["content"] == content_body
+    assert full_msg["tool_calls"][0]["function"]["arguments"] == {"msg": "😀日本語"}
+    assert "\ufffd" not in full_msg["reasoning_content"]
+    assert "\ufffd" not in full_msg["content"]
+    assert full_rtoks == expected_rtoks
+    assert parser.reasoning_tokens == expected_rtoks
+    assert event_text(stream_events, "reasoning_content") == reasoning_body
+    assert event_text(stream_events, "content") == content_body
+
+    # ChatService stream vs non-stream parity with real tokenizer
+    compute = FakeCompute(ids, width=1)
+    service = ChatService(
+        proc, compute, "shelf", 8192, vocab_size=202048,
+        supported_reasoning_efforts=mg.REASONING_EFFORTS, muse_glimmer=True,
+    )
+    body = base_body(tools=tools)
+    res = complete(service, body)
+    evs = stream(service, body)
+    assert res.reasoning_content == reasoning_body
+    assert res.content == content_body
+    assert res.reasoning_tokens == expected_rtoks
+    assert "".join(e.text for e in evs if isinstance(e, ReasoningDelta)) == res.reasoning_content
+    assert "".join(e.text for e in evs if isinstance(e, ContentDelta)) == res.content
+    assert [json.loads(e.arguments) for e in evs if isinstance(e, ToolCallDelta)] == [{"msg": "😀日本語"}]
+    assert evs[-1].reasoning_tokens == expected_rtoks
