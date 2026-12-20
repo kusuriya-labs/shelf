@@ -3247,55 +3247,221 @@ Result<MtpIterationOutput> accept_verified(
     }
     const uint32_t committed = accepted_drafts + 1u;
     const auto restore_started = std::chrono::steady_clock::now();
-    if (accepted_drafts < drafts) {
+    bool mcu_commit_all_done = false;
+    bool mcu_hidden_copied = false;
+    std::size_t submitted = 0u;
+    const bool mcu_commit_eligible =
+        !request_ranks.empty() &&
+        drafter.hidden_cache.ndim() != 0u &&
+        committed <= drafter.hidden_cache.dim(0) &&
+        target.normed_token_hidden.data<void>() != nullptr &&
+        std::all_of(request_ranks.begin(), request_ranks.end(), [](const MtpGdnRankState& rs) {
+            return rs.target != nullptr && rs.target->custom_decode_cache != nullptr &&
+                   rs.target->config.custom_decode.submit_mcu_mtp_commit != nullptr &&
+                   rs.target->config.custom_decode.wait_mcu_mtp_commit != nullptr;
+        });
+    if (mcu_commit_eligible) {
+        std::vector<uint32_t> epochs(request_ranks.size(), 0u);
+        std::vector<bool> rank_copied_hidden(request_ranks.size(), false);
+        bool all_peers_covered = true;
+        Status submit_status = Status::make_ok();
+        const std::size_t row_bytes = drafter.hidden_width * sizeof(bf16_t);
         for (std::size_t ri = 0u; ri < request_ranks.size(); ++ri) {
-            MtpGdnRankState& state = request_ranks[ri];
-            auto scope = shelf::gpu::ScopedDevice::create(state.device);
-            if (!scope.ok()) return scope.status();
+            const MtpGdnRankState& state = request_ranks[ri];
+            const MtpGdnRankState& lstate = log_ranks[ri];
+            ::shelf::runtime::ExecutorConfig::McuMtpCommitRequest creq{};
+            creq.partial_accept = (accepted_drafts < drafts);
+            creq.slot = sequence.slot;
+            creq.gdn_conv_row = row_base + accepted_drafts;
+            creq.qsa_row = row_base + accepted_drafts + 1u;
+            creq.committed = committed;
+            creq.row_begin = row_base;
+            creq.request_handle = sequence.request_handle();
+            creq.stream = state.stream;
             if (state.pool != nullptr && state.pool->num_gdn_states() > 0u) {
-                Status conv = restore_gdn_spec_conv(*state.pool, sequence.slot,
-                                                    log_ranks[ri].history,
-                                                    row_base + accepted_drafts, state.stream);
-                if (!conv.ok()) return conv;
+                const auto gview = state.pool->device_view();
+                creq.has_gdn = true;
+                creq.gdn_key_heads = state.gdn_key_heads;
+                creq.gdn_num_v_heads = gview.num_v_heads;
+                creq.gdn_head_k = gview.head_k;
+                creq.gdn_head_v = gview.head_v;
+                creq.gdn_num_states = gview.num_gdn_states;
+                creq.gdn_max_sequences = gview.max_sequences;
+                creq.gdn_conv_base = gview.conv_base;
+                if (lstate.history.initialized && lstate.history.conv.ndim() >= 2u &&
+                    creq.gdn_conv_row < lstate.history.rows) {
+                    creq.gdn_hist_conv_base = lstate.history.conv.data<bf16_t>();
+                    creq.gdn_hist_row_stride = static_cast<uint64_t>(lstate.history.conv.dim(1));
+                }
+                creq.gdn_conv_slot_stride = gview.conv_slot_stride;
+                creq.gdn_recurrent_base = gview.recurrent_base;
+                creq.gdn_recurrent_slot_stride = gview.recurrent_slot_stride;
+                creq.gdn_recurrent_layer_stride = gview.recurrent_layer_stride;
+                creq.gdn_compact_delta = lstate.compact_delta;
+                creq.gdn_compact_k = lstate.compact_k;
+                creq.gdn_compact_a = lstate.compact_a;
+                creq.gdn_compact_delta_layer_stride = lstate.compact_delta_layer_stride;
+                creq.gdn_compact_k_layer_stride = lstate.compact_k_layer_stride;
+                creq.gdn_compact_a_layer_stride = lstate.compact_a_layer_stride;
             }
-            Status spec_st = restore_rank_spec_state(
-                log_ranks[ri], sequence.slot, row_base + accepted_drafts + 1u);
-            if (!spec_st.ok()) return spec_st;
+            if (lstate.spec_pools.qsa != nullptr &&
+                lstate.spec_state.qsa.partial != nullptr &&
+                lstate.spec_state.qsa.counts != nullptr &&
+                lstate.spec_state.qsa.partial_state_stride != 0u &&
+                lstate.spec_state.qsa.count_state_stride != 0u &&
+                creq.qsa_row < lstate.spec_state.qsa.rows) {
+                const auto qview = lstate.spec_pools.qsa->device_view();
+                if (sequence.slot < qview.max_sequences) {
+                    creq.qsa_partial_base = reinterpret_cast<uint16_t*>(qview.partial_base);
+                    creq.qsa_hist_partial =
+                        reinterpret_cast<const uint16_t*>(lstate.spec_state.qsa.partial);
+                    creq.qsa_pool_count_base = qview.pool_count_base;
+                    creq.qsa_partial_count_base = qview.partial_count_base;
+                    creq.qsa_hist_counts = lstate.spec_state.qsa.counts;
+                    creq.qsa_partial_slot_stride = qview.partial_slot_stride;
+                    creq.qsa_partial_layer_stride = qview.partial_layer_stride;
+                    creq.qsa_hist_partial_state_stride = lstate.spec_state.qsa.partial_state_stride;
+                    creq.qsa_count_slot_stride = qview.count_slot_stride;
+                    creq.qsa_count_layer_stride = qview.count_layer_stride;
+                    creq.qsa_hist_count_state_stride = lstate.spec_state.qsa.count_state_stride;
+                    creq.qsa_num_states = qview.num_qsa_states;
+                    creq.qsa_partial_elems = qview.compress_ratio * qview.head_dim;
+                }
+            }
+            if (lstate.spec_pools.ple != nullptr &&
+                lstate.spec_state.ple.store != nullptr &&
+                lstate.spec_state.ple.state_stride != 0u &&
+                creq.qsa_row < lstate.spec_state.ple.rows) {
+                const auto pview = lstate.spec_pools.ple->device_view();
+                if (sequence.slot < pview.max_sequences) {
+                    creq.ple_base = reinterpret_cast<uint16_t*>(pview.base);
+                    creq.ple_hist_store =
+                        reinterpret_cast<const uint16_t*>(lstate.spec_state.ple.store);
+                    creq.ple_slot_stride = pview.slot_stride;
+                    creq.ple_layer_stride = pview.layer_stride;
+                    creq.ple_hist_state_stride = lstate.spec_state.ple.state_stride;
+                    creq.ple_num_states = lstate.spec_pools.ple->num_ple_states();
+                    creq.ple_history_elems =
+                        static_cast<uint32_t>(pview.history_stride * ::shelf::kernel::kPleConvHistory);
+                }
+            }
+            if (ri == 0u && committed > 0u) {
+                creq.has_copy_hidden = true;
+                creq.hidden_src =
+                    static_cast<const uint8_t*>(target.normed_token_hidden.data<void>()) +
+                    static_cast<std::size_t>(row_base) * row_bytes;
+                creq.hidden_dst = static_cast<uint8_t*>(drafter.hidden_cache.data<void>());
+                creq.hidden_row_bytes = static_cast<uint32_t>(row_bytes);
+                creq.hidden_rows = committed;
+                rank_copied_hidden[ri] = true;
+            } else if (ri > 0u && committed > 0u &&
+                       ri - 1u < drafter.peers.size() &&
+                       drafter.peers[ri - 1u].owner != nullptr &&
+                       drafter.peers[ri - 1u].owner->hidden_cache.ndim() != 0u &&
+                       committed <= drafter.peers[ri - 1u].owner->hidden_cache.dim(0) &&
+                       state.target->normed_token_hidden.data<void>() != nullptr) {
+                creq.has_copy_hidden = true;
+                creq.hidden_src =
+                    static_cast<const uint8_t*>(state.target->normed_token_hidden.data<void>()) +
+                    static_cast<std::size_t>(row_base) * row_bytes;
+                creq.hidden_dst =
+                    static_cast<uint8_t*>(drafter.peers[ri - 1u].owner->hidden_cache.data<void>());
+                creq.hidden_row_bytes = static_cast<uint32_t>(row_bytes);
+                creq.hidden_rows = committed;
+                rank_copied_hidden[ri] = true;
+            } else if (ri > 0u && ri - 1u < drafter.peers.size() &&
+                       drafter.peers[ri - 1u].owner != nullptr &&
+                       drafter.peers[ri - 1u].owner->target_executor != nullptr &&
+                       drafter.peers[ri - 1u].owner->target_executor->normed_token_hidden.data<void>() != nullptr &&
+                       drafter.peers[ri - 1u].owner->hidden_cache.ndim() != 0u &&
+                       committed <= drafter.peers[ri - 1u].owner->hidden_cache.dim(0)) {
+                all_peers_covered = false;
+            }
+            if (creq.partial_accept &&
+                ((creq.has_gdn && (creq.gdn_hist_conv_base == nullptr ||
+                                   creq.gdn_hist_row_stride < creq.gdn_conv_slot_stride)) ||
+                 (lstate.spec_pools.qsa != nullptr && creq.qsa_num_states == 0u) ||
+                 (lstate.spec_pools.ple != nullptr && creq.ple_num_states == 0u))) {
+                break;
+            }
+            auto sub = state.target->config.custom_decode.submit_mcu_mtp_commit(
+                state.target->custom_decode_cache, creq);
+            if (!sub.ok()) {
+                submit_status = sub.status();
+                break;
+            }
+            if (sub.value() == 0u) break;
+            epochs[ri] = sub.value();
+            ++submitted;
         }
+        for (std::size_t ri = 0u; ri < submitted; ++ri) {
+            const Status wait_status =
+                request_ranks[ri].target->config.custom_decode.wait_mcu_mtp_commit(
+                    request_ranks[ri].target->custom_decode_cache, epochs[ri], 0u);
+            if (submit_status.ok() && !wait_status.ok()) submit_status = wait_status;
+        }
+        if (!submit_status.ok()) return submit_status;
+        mcu_commit_all_done = submitted == request_ranks.size();
+        mcu_hidden_copied = mcu_commit_all_done && all_peers_covered &&
+            drafter.peers.size() + 1u <= request_ranks.size() &&
+            std::all_of(rank_copied_hidden.begin(),
+                        rank_copied_hidden.begin() +
+                            std::min(rank_copied_hidden.size(), drafter.peers.size() + 1u),
+                        [](bool v) { return v; });
     }
     const auto restore_done = std::chrono::steady_clock::now();
-    for (std::size_t ri = 0u; ri < request_ranks.size(); ++ri) {
-        MtpGdnRankState& state = request_ranks[ri];
-        if (state.pool == nullptr || state.pool->num_gdn_states() == 0u) continue;
-        auto scope = shelf::gpu::ScopedDevice::create(state.device);
-        if (!scope.ok()) return scope.status();
-        ::shelf::runtime::DeviceRequestDescriptor& request =
-            state.commit_request_pinned != nullptr
-                ? *state.commit_request_pinned
-                : (ri == 0u ? drafter.commit_request_host
-                            : drafter.extra_ranks[ri - 1u].commit_request_host);
-        request.request_handle = sequence.request_handle();
-        request.row_begin = row_base;
-        request.row_count = 0u;
-        hipError_t upload = hipMemcpyAsync(state.commit_request, &request,
-                                           sizeof(request), hipMemcpyHostToDevice,
-                                           state.stream);
-        if (upload != hipSuccess) {
-            return Status::hip_error("mtp commit request upload",
-                                     hipGetErrorString(upload), __FILE__, __LINE__);
+    if (!mcu_commit_all_done) {
+        if (accepted_drafts < drafts) {
+            for (std::size_t ri = submitted; ri < request_ranks.size(); ++ri) {
+                MtpGdnRankState& state = request_ranks[ri];
+                auto scope = shelf::gpu::ScopedDevice::create(state.device);
+                if (!scope.ok()) return scope.status();
+                if (state.pool != nullptr && state.pool->num_gdn_states() > 0u) {
+                    Status conv = restore_gdn_spec_conv(*state.pool, sequence.slot,
+                                                        log_ranks[ri].history,
+                                                        row_base + accepted_drafts, state.stream);
+                    if (!conv.ok()) return conv;
+                }
+                Status spec_st = restore_rank_spec_state(
+                    log_ranks[ri], sequence.slot, row_base + accepted_drafts + 1u);
+                if (!spec_st.ok()) return spec_st;
+            }
         }
-        GdnCompactLogDeviceView compact = make_gdn_compact_view(
-            log_ranks[ri].compact_delta, log_ranks[ri].compact_k,
-            log_ranks[ri].compact_a, log_ranks[ri].compact_delta_layer_stride,
-            log_ranks[ri].compact_k_layer_stride, log_ranks[ri].compact_a_layer_stride);
-        Status st = commit_gdn_compact_log(
-            *state.pool, sequence.slot, compact, state.commit_request, committed,
-            state.gdn_key_heads, state.stream, nullptr, 0u, true);
-        if (!st.ok()) return st;
+        for (std::size_t ri = submitted; ri < request_ranks.size(); ++ri) {
+            MtpGdnRankState& state = request_ranks[ri];
+            if (state.pool == nullptr || state.pool->num_gdn_states() == 0u) continue;
+            auto scope = shelf::gpu::ScopedDevice::create(state.device);
+            if (!scope.ok()) return scope.status();
+            ::shelf::runtime::DeviceRequestDescriptor& request =
+                state.commit_request_pinned != nullptr
+                    ? *state.commit_request_pinned
+                    : (ri == 0u ? drafter.commit_request_host
+                                : drafter.extra_ranks[ri - 1u].commit_request_host);
+            request.request_handle = sequence.request_handle();
+            request.row_begin = row_base;
+            request.row_count = 0u;
+            hipError_t upload = hipMemcpyAsync(state.commit_request, &request,
+                                               sizeof(request), hipMemcpyHostToDevice,
+                                               state.stream);
+            if (upload != hipSuccess) {
+                return Status::hip_error("mtp commit request upload",
+                                         hipGetErrorString(upload), __FILE__, __LINE__);
+            }
+            GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                log_ranks[ri].compact_delta, log_ranks[ri].compact_k,
+                log_ranks[ri].compact_a, log_ranks[ri].compact_delta_layer_stride,
+                log_ranks[ri].compact_k_layer_stride, log_ranks[ri].compact_a_layer_stride);
+            Status st = commit_gdn_compact_log(
+                *state.pool, sequence.slot, compact, state.commit_request, committed,
+                state.gdn_key_heads, state.stream, nullptr, 0u, true);
+            if (!st.ok()) return st;
+        }
     }
     const auto compact_done = std::chrono::steady_clock::now();
-    Status cache = cache_target_hidden(drafter, target, row_base, committed, 0u, stream);
-    if (!cache.ok()) return cache;
+    if (!mcu_hidden_copied) {
+        Status cache = cache_target_hidden(drafter, target, row_base, committed, 0u, stream);
+        if (!cache.ok()) return cache;
+    }
     if (accepted_drafts == drafts) {
         drafter.last_tokens = verify_tokens;
         drafter.last_position = position;
@@ -6778,54 +6944,320 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
         const auto restore_started = std::chrono::steady_clock::now();
         auto restore_done = restore_started;
         auto compact_done = restore_started;
+        bool mcu_batch_commit_all_done = false;
+        bool mcu_batch_hidden_copied = false;
         if (!has_mid_boundary) {
-            for (std::size_t ri = 0u; ri < context.ranks.size(); ++ri) {
-                MtpGdnRankState& rank = context.ranks[ri];
-                auto scope = shelf::gpu::ScopedDevice::create(rank.device);
-                if (!scope.ok()) return scope.status();
-                conv_entries.clear();
-                spec_entries.clear();
-                for (std::size_t c = 0u; c < cn; ++c) {
-                    if (chunk_accepted[c] >= chunk_drafts[c]) continue;
-                    const MtpSpecBatchSlot& slot = slots[chunk[c]];
-                    if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u) {
-                        conv_entries.push_back(GdnConvRestoreEntry{
-                            slot.sequence->slot,
-                            chunk_row_begin[c] + chunk_accepted[c],
-                        });
+            using BatchCommitReq = ::shelf::runtime::ExecutorConfig::McuMtpBatchCommitRequest;
+            const bool mcu_batch_eligible =
+                cn > 0u && cn <= BatchCommitReq::kMaxEntries &&
+                !context.ranks.empty() &&
+                std::all_of(context.ranks.begin(), context.ranks.end(), [](const MtpGdnRankState& rs) {
+                    return rs.target != nullptr && rs.target->custom_decode_cache != nullptr &&
+                           rs.target->config.custom_decode.submit_mcu_mtp_batch_commit != nullptr &&
+                           rs.target->config.custom_decode.wait_mcu_mtp_commit != nullptr;
+                });
+            if (mcu_batch_eligible) {
+                bool all_hidden_ready = context.target->normed_token_hidden.data<void>() != nullptr;
+                const int target_dev_chk = slots[chunk[0]].drafter->target_device;
+                for (std::size_t c = 0u; c < cn && all_hidden_ready; ++c) {
+                    const MtpDrafter& d = *slots[chunk[c]].drafter;
+                    if (d.target_device != target_dev_chk || d.hidden_cache.ndim() == 0u ||
+                        chunk_committed[c] > d.hidden_cache.dim(0)) {
+                        all_hidden_ready = false;
                     }
-                    spec_entries.emplace_back(
-                        slot.sequence->slot,
-                        chunk_row_begin[c] + chunk_accepted[c] + 1u);
                 }
-                if (!conv_entries.empty()) {
-                    Status conv = restore_gdn_spec_conv_batch(
-                        *rank.pool, rank.history, conv_entries.data(),
-                        static_cast<uint32_t>(conv_entries.size()), rank.stream);
-                    if (!conv.ok()) return conv;
+                std::vector<uint32_t> epochs(context.ranks.size(), 0u);
+                std::vector<bool> rank_copied_hidden(context.ranks.size(), false);
+                Status submit_status = Status::make_ok();
+                std::size_t submitted = 0u;
+                for (std::size_t ri = 0u; ri < context.ranks.size(); ++ri) {
+                    MtpGdnRankState& rank = context.ranks[ri];
+                    BatchCommitReq breq{};
+                    breq.stream = rank.stream;
+                    breq.anchor_write = commits.anchor_write;
+                    if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u) {
+                        const auto gview = rank.pool->device_view();
+                        breq.has_gdn = true;
+                        breq.gdn_num_v_heads = gview.num_v_heads;
+                        breq.gdn_head_k = gview.head_k;
+                        breq.gdn_head_v = gview.head_v;
+                        breq.gdn_num_states = gview.num_gdn_states;
+                        breq.gdn_max_sequences = gview.max_sequences;
+                        breq.gdn_conv_base = gview.conv_base;
+                        breq.gdn_conv_slot_stride = gview.conv_slot_stride;
+                        if (rank.history.initialized && rank.history.conv.ndim() >= 2u) {
+                            breq.gdn_hist_conv_base = rank.history.conv.data<bf16_t>();
+                            breq.gdn_hist_row_stride =
+                                static_cast<uint64_t>(rank.history.conv.dim(1));
+                        }
+                        breq.gdn_recurrent_base = gview.recurrent_base;
+                        breq.gdn_recurrent_slot_stride = gview.recurrent_slot_stride;
+                        breq.gdn_recurrent_layer_stride = gview.recurrent_layer_stride;
+                        breq.gdn_compact_delta = rank.compact_delta;
+                        breq.gdn_compact_k = rank.compact_k;
+                        breq.gdn_compact_a = rank.compact_a;
+                        breq.gdn_compact_delta_layer_stride = rank.compact_delta_layer_stride;
+                        breq.gdn_compact_k_layer_stride = rank.compact_k_layer_stride;
+                        breq.gdn_compact_a_layer_stride = rank.compact_a_layer_stride;
+                        breq.gdn_compact_row_capacity = std::min({
+                            rank.compact_delta_layer_stride / gview.num_v_heads / gview.head_v,
+                            rank.compact_k_layer_stride / gview.num_v_heads / gview.head_k,
+                            rank.compact_a_layer_stride / gview.num_v_heads});
+                        for (uint32_t c = 0u; c < commits.count; ++c) {
+                            breq.commit_slots[c] = commits.entries[c].slot;
+                            breq.commit_row_begins[c] = commits.entries[c].row_begin;
+                            breq.commit_row_counts[c] = commits.entries[c].row_count;
+                        }
+                        breq.gdn_commit_count = commits.count;
+                    }
+                    bool qsa_ok = false;
+                    if (rank.spec_pools.qsa != nullptr &&
+                        rank.spec_state.qsa.partial != nullptr &&
+                        rank.spec_state.qsa.counts != nullptr &&
+                        rank.spec_state.qsa.partial_state_stride != 0u &&
+                        rank.spec_state.qsa.count_state_stride != 0u) {
+                        const auto qview = rank.spec_pools.qsa->device_view();
+                        breq.qsa_partial_base = reinterpret_cast<uint16_t*>(qview.partial_base);
+                        breq.qsa_hist_partial =
+                            reinterpret_cast<const uint16_t*>(rank.spec_state.qsa.partial);
+                        breq.qsa_pool_count_base = qview.pool_count_base;
+                        breq.qsa_partial_count_base = qview.partial_count_base;
+                        breq.qsa_hist_counts = rank.spec_state.qsa.counts;
+                        breq.qsa_partial_slot_stride = qview.partial_slot_stride;
+                        breq.qsa_partial_layer_stride = qview.partial_layer_stride;
+                        breq.qsa_hist_partial_state_stride =
+                            rank.spec_state.qsa.partial_state_stride;
+                        breq.qsa_count_slot_stride = qview.count_slot_stride;
+                        breq.qsa_count_layer_stride = qview.count_layer_stride;
+                        breq.qsa_hist_count_state_stride =
+                            rank.spec_state.qsa.count_state_stride;
+                        breq.qsa_num_states = qview.num_qsa_states;
+                        breq.qsa_partial_elems = qview.compress_ratio * qview.head_dim;
+                        qsa_ok = breq.qsa_num_states > 0u;
+                    }
+                    bool ple_ok = false;
+                    if (rank.spec_pools.ple != nullptr &&
+                        rank.spec_state.ple.store != nullptr &&
+                        rank.spec_state.ple.state_stride != 0u) {
+                        const auto pview = rank.spec_pools.ple->device_view();
+                        breq.ple_base = reinterpret_cast<uint16_t*>(pview.base);
+                        breq.ple_hist_store =
+                            reinterpret_cast<const uint16_t*>(rank.spec_state.ple.store);
+                        breq.ple_slot_stride = pview.slot_stride;
+                        breq.ple_layer_stride = pview.layer_stride;
+                        breq.ple_hist_state_stride = rank.spec_state.ple.state_stride;
+                        breq.ple_num_states = rank.spec_pools.ple->num_ple_states();
+                        breq.ple_history_elems = static_cast<uint32_t>(
+                            pview.history_stride * ::shelf::kernel::kPleConvHistory);
+                        ple_ok = breq.ple_num_states > 0u;
+                    }
+                    bool rb_valid = true;
+                    for (std::size_t c = 0u; c < cn; ++c) {
+                        if (chunk_accepted[c] >= chunk_drafts[c]) continue;
+                        const MtpSpecBatchSlot& slot = slots[chunk[c]];
+                        const uint32_t rb_idx = breq.rollback_count;
+                        const uint32_t conv_r = chunk_row_begin[c] + chunk_accepted[c];
+                        const uint32_t qsa_r = chunk_row_begin[c] + chunk_accepted[c] + 1u;
+                        uint32_t rflags = 0u;
+                        if (breq.has_gdn) {
+                            if (breq.gdn_hist_conv_base == nullptr ||
+                                breq.gdn_hist_row_stride < breq.gdn_conv_slot_stride ||
+                                conv_r >= rank.history.rows) {
+                                rb_valid = false;
+                                break;
+                            }
+                            rflags |= 1u;
+                        }
+                        if (rank.spec_pools.qsa != nullptr) {
+                            if (!qsa_ok || qsa_r >= rank.spec_state.qsa.rows) {
+                                rb_valid = false;
+                                break;
+                            }
+                            rflags |= 2u;
+                        }
+                        if (rank.spec_pools.ple != nullptr) {
+                            if (!ple_ok || qsa_r >= rank.spec_state.ple.rows) {
+                                rb_valid = false;
+                                break;
+                            }
+                            rflags |= 2u;
+                        }
+                        breq.rollback_slots[rb_idx] = slot.sequence->slot;
+                        breq.rollback_gdn_conv_rows[rb_idx] = conv_r;
+                        breq.rollback_qsa_rows[rb_idx] = qsa_r;
+                        breq.rollback_flags[rb_idx] = rflags;
+                        ++breq.rollback_count;
+                    }
+                    if (!rb_valid) break;
+
+                    if (all_hidden_ready) {
+                        if (ri == 0u) {
+                            const auto* src_base = static_cast<const uint8_t*>(
+                                context.target->normed_token_hidden.data<void>());
+                            for (std::size_t c = 0u; c < cn; ++c) {
+                                MtpDrafter& d = *slots[chunk[c]].drafter;
+                                const std::size_t row_bytes = d.hidden_width * sizeof(bf16_t);
+                                breq.copy_srcs[c] = src_base +
+                                    static_cast<std::size_t>(chunk_row_begin[c]) * row_bytes;
+                                breq.copy_dsts[c] =
+                                    static_cast<uint8_t*>(d.hidden_cache.data<void>());
+                                breq.copy_bytes[c] =
+                                    static_cast<uint32_t>(chunk_committed[c] * row_bytes);
+                            }
+                            breq.copy_hidden_count = static_cast<uint32_t>(cn);
+                            rank_copied_hidden[ri] = true;
+                        } else if (rank.target != nullptr &&
+                                   rank.target->normed_token_hidden.data<void>() != nullptr) {
+                            bool peer_ok = true;
+                            for (std::size_t c = 0u; c < cn; ++c) {
+                                const MtpDrafter& d = *slots[chunk[c]].drafter;
+                                if (ri - 1u >= d.peers.size() ||
+                                    d.peers[ri - 1u].owner == nullptr ||
+                                    d.peers[ri - 1u].owner->hidden_cache.ndim() == 0u ||
+                                    chunk_committed[c] >
+                                        d.peers[ri - 1u].owner->hidden_cache.dim(0)) {
+                                    peer_ok = false;
+                                    break;
+                                }
+                            }
+                            if (peer_ok) {
+                                const auto* peer_src = static_cast<const uint8_t*>(
+                                    rank.target->normed_token_hidden.data<void>());
+                                for (std::size_t c = 0u; c < cn; ++c) {
+                                    MtpDrafter& d = *slots[chunk[c]].drafter;
+                                    const std::size_t row_bytes = d.hidden_width * sizeof(bf16_t);
+                                    breq.copy_srcs[c] = peer_src +
+                                        static_cast<std::size_t>(chunk_row_begin[c]) * row_bytes;
+                                    breq.copy_dsts[c] = static_cast<uint8_t*>(
+                                        d.peers[ri - 1u].owner->hidden_cache.data<void>());
+                                    breq.copy_bytes[c] =
+                                        static_cast<uint32_t>(chunk_committed[c] * row_bytes);
+                                }
+                                breq.copy_hidden_count = static_cast<uint32_t>(cn);
+                                rank_copied_hidden[ri] = true;
+                            }
+                        }
+                    }
+
+                    auto sub = rank.target->config.custom_decode.submit_mcu_mtp_batch_commit(
+                        rank.target->custom_decode_cache, breq);
+                    if (!sub.ok()) {
+                        submit_status = sub.status();
+                        break;
+                    }
+                    if (sub.value() == 0u) break;
+                    epochs[ri] = sub.value();
+                    ++submitted;
                 }
-                if (!spec_entries.empty()) {
-                    Status spec_st = restore_rank_spec_state_batch(rank, spec_entries);
-                    if (!spec_st.ok()) return spec_st;
+                for (std::size_t ri = 0u; ri < submitted; ++ri) {
+                    const Status wst =
+                        context.ranks[ri].target->config.custom_decode.wait_mcu_mtp_commit(
+                            context.ranks[ri].target->custom_decode_cache, epochs[ri], 0u);
+                    if (!wst.ok() && submit_status.ok()) submit_status = wst;
+                }
+                if (!submit_status.ok()) return submit_status;
+                if (submitted == context.ranks.size()) {
+                    mcu_batch_commit_all_done = true;
+                    mcu_batch_hidden_copied = all_hidden_ready &&
+                        std::all_of(rank_copied_hidden.begin(), rank_copied_hidden.end(),
+                                    [](bool v) { return v; });
+                    restore_done = std::chrono::steady_clock::now();
+                    compact_done = restore_done;
+                } else if (submitted > 0u) {
+                    for (std::size_t ri = submitted; ri < context.ranks.size(); ++ri) {
+                        MtpGdnRankState& rank = context.ranks[ri];
+                        auto scope = shelf::gpu::ScopedDevice::create(rank.device);
+                        if (!scope.ok()) return scope.status();
+                        conv_entries.clear();
+                        spec_entries.clear();
+                        for (std::size_t c = 0u; c < cn; ++c) {
+                            if (chunk_accepted[c] >= chunk_drafts[c]) continue;
+                            const MtpSpecBatchSlot& slot = slots[chunk[c]];
+                            if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u) {
+                                conv_entries.push_back(GdnConvRestoreEntry{
+                                    slot.sequence->slot,
+                                    chunk_row_begin[c] + chunk_accepted[c],
+                                });
+                            }
+                            spec_entries.emplace_back(
+                                slot.sequence->slot,
+                                chunk_row_begin[c] + chunk_accepted[c] + 1u);
+                        }
+                        if (!conv_entries.empty()) {
+                            Status conv = restore_gdn_spec_conv_batch(
+                                *rank.pool, rank.history, conv_entries.data(),
+                                static_cast<uint32_t>(conv_entries.size()), rank.stream);
+                            if (!conv.ok()) return conv;
+                        }
+                        if (!spec_entries.empty()) {
+                            Status spec_st = restore_rank_spec_state_batch(rank, spec_entries);
+                            if (!spec_st.ok()) return spec_st;
+                        }
+                        if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u) {
+                            GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                                rank.compact_delta, rank.compact_k, rank.compact_a,
+                                rank.compact_delta_layer_stride, rank.compact_k_layer_stride,
+                                rank.compact_a_layer_stride);
+                            Status st = commit_gdn_compact_log_batch(
+                                *rank.pool, compact, commits, rank.gdn_key_heads,
+                                rank.stream, true);
+                            if (!st.ok()) return st;
+                        }
+                    }
+                    mcu_batch_commit_all_done = true;
+                    restore_done = std::chrono::steady_clock::now();
+                    compact_done = restore_done;
                 }
             }
-            restore_done = std::chrono::steady_clock::now();
-            for (std::size_t ri = 0u; ri < context.ranks.size(); ++ri) {
-                MtpGdnRankState& rank = context.ranks[ri];
-                if (rank.pool == nullptr || rank.pool->num_gdn_states() == 0u) {
-                    continue;
+            if (!mcu_batch_commit_all_done) {
+                for (std::size_t ri = 0u; ri < context.ranks.size(); ++ri) {
+                    MtpGdnRankState& rank = context.ranks[ri];
+                    auto scope = shelf::gpu::ScopedDevice::create(rank.device);
+                    if (!scope.ok()) return scope.status();
+                    conv_entries.clear();
+                    spec_entries.clear();
+                    for (std::size_t c = 0u; c < cn; ++c) {
+                        if (chunk_accepted[c] >= chunk_drafts[c]) continue;
+                        const MtpSpecBatchSlot& slot = slots[chunk[c]];
+                        if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u) {
+                            conv_entries.push_back(GdnConvRestoreEntry{
+                                slot.sequence->slot,
+                                chunk_row_begin[c] + chunk_accepted[c],
+                            });
+                        }
+                        spec_entries.emplace_back(
+                            slot.sequence->slot,
+                            chunk_row_begin[c] + chunk_accepted[c] + 1u);
+                    }
+                    if (!conv_entries.empty()) {
+                        Status conv = restore_gdn_spec_conv_batch(
+                            *rank.pool, rank.history, conv_entries.data(),
+                            static_cast<uint32_t>(conv_entries.size()), rank.stream);
+                        if (!conv.ok()) return conv;
+                    }
+                    if (!spec_entries.empty()) {
+                        Status spec_st = restore_rank_spec_state_batch(rank, spec_entries);
+                        if (!spec_st.ok()) return spec_st;
+                    }
                 }
-                auto scope = shelf::gpu::ScopedDevice::create(rank.device);
-                if (!scope.ok()) return scope.status();
-                GdnCompactLogDeviceView compact = make_gdn_compact_view(
-                    rank.compact_delta, rank.compact_k, rank.compact_a,
-                    rank.compact_delta_layer_stride, rank.compact_k_layer_stride,
-                    rank.compact_a_layer_stride);
-                Status st = commit_gdn_compact_log_batch(
-                    *rank.pool, compact, commits, rank.gdn_key_heads, rank.stream, true);
-                if (!st.ok()) return st;
+                restore_done = std::chrono::steady_clock::now();
+                for (std::size_t ri = 0u; ri < context.ranks.size(); ++ri) {
+                    MtpGdnRankState& rank = context.ranks[ri];
+                    if (rank.pool == nullptr || rank.pool->num_gdn_states() == 0u) {
+                        continue;
+                    }
+                    auto scope = shelf::gpu::ScopedDevice::create(rank.device);
+                    if (!scope.ok()) return scope.status();
+                    GdnCompactLogDeviceView compact = make_gdn_compact_view(
+                        rank.compact_delta, rank.compact_k, rank.compact_a,
+                        rank.compact_delta_layer_stride, rank.compact_k_layer_stride,
+                        rank.compact_a_layer_stride);
+                    Status st = commit_gdn_compact_log_batch(
+                        *rank.pool, compact, commits, rank.gdn_key_heads, rank.stream, true);
+                    if (!st.ok()) return st;
+                }
+                compact_done = std::chrono::steady_clock::now();
             }
-            compact_done = std::chrono::steady_clock::now();
         } else {
             kernel::GdnCommitBatch pre_commits = commits;
             kernel::GdnCommitBatch post_commits{};
@@ -6964,15 +7396,16 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
 
         cache_copies.clear();
         const int target_dev = slots[chunk[0]].drafter->target_device;
-        bool batch_cache_ok = context.target->normed_token_hidden.data<void>() != nullptr;
-        for (std::size_t c = 0u; c < cn && batch_cache_ok; ++c) {
+        bool batch_cache_ok =
+            mcu_batch_hidden_copied || context.target->normed_token_hidden.data<void>() != nullptr;
+        for (std::size_t c = 0u; c < cn && batch_cache_ok && !mcu_batch_hidden_copied; ++c) {
             const MtpDrafter& d = *slots[chunk[c]].drafter;
             if (d.target_device != target_dev || d.hidden_cache.ndim() == 0 ||
                 chunk_committed[c] > d.hidden_cache.dim(0)) {
                 batch_cache_ok = false;
             }
         }
-        if (batch_cache_ok) {
+        if (batch_cache_ok && !mcu_batch_hidden_copied) {
             auto scope = shelf::gpu::ScopedDevice::create(target_dev);
             if (!scope.ok()) return scope.status();
             const auto* src_base =

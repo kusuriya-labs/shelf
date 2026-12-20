@@ -70,6 +70,9 @@ struct alignas(64) Qwen4FlashNextCtrl {
     uint64_t arrival;
     uint64_t flag;
     uint64_t local_ready;
+    uint64_t tp_ar_arrived;
+    uint64_t tp_ar_send_arrived;
+    uint64_t tp_ar_peer_ready;
     uint32_t aborted;
     uint32_t prefetch_sink;
     uint32_t qsa_selected_count;
@@ -369,6 +372,7 @@ struct Qwen4FlashNextMegakernelArgs {
 
     KVCacheDType kv_dtype = KVCacheDType::BF16;
     state::PagedKVPoolBF16View kv_bf16{};
+    state::PagedKVPoolFP8View kv_fp8{};
 
     const uint8_t* k_rotg4_pool = nullptr;
     const uint8_t* v_rotg4_pool = nullptr;

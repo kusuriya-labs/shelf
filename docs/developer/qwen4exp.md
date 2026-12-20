@@ -471,11 +471,28 @@ M はバッチ内の総トークン行数で、投機検証では要求ごとに
 ### 同期と状態の復元
 
 - 128 ブロック × 256 スレッドを協調起動し、48 層と最終ミキサーを処理する。語彙射影以降は通常の演算列に戻る。作業領域は容量と 256 バイト境界を確認して `decode_attn_partials` を再利用し、不足する場合は専用領域を確保する。キャッシュした記述子や制御領域はグラフが参照するため、実行器の終了まで保持する。
-- TP=2・4 では通常の OneShot と行別の 32 ビット世代番号と 4 面の受信領域を共有する。各ランクはペイロードを書き込み、システムスコープのフェンスを経て完了を通知する。受信側は同じ世代の通知を取得してからランク順に加算する。単一行の MoE 合成は同一 GPU 内の完了をグリッド同期の 64 ビット世代で識別する。通信の中断や待機上限の超過は実行エラーとして扱う。
+- KV キャッシュは `ROTG4`・`BF16` に加えて `FP8_E4M3`（`<shelf/quantization/codec/e4m3_detail.h>` による対称ページスケーリング）にも対応する。
+- TP=2・4 では通常の OneShot と行別の 32 ビット世代番号と 4 面の受信領域を共有する。各ランクは `SCOPE_SYS` のグローバル書込（`global_store_b128` / `global_store_b32` + `s_wait_storecnt 0`）で MALL フラッシュ（`global_wb`/`global_inv SCOPE_SYS`）を伴わずにペイロードと完了通知を書き込み、受信側は同じ世代の通知を取得してからランク順に加算する。単一行の MoE 合成は同一 GPU 内の完了をグリッド同期の 64 ビット世代で識別する。通信の中断や待機上限の超過は実行エラーとして扱う。
 - QSA は同一要求の行を順番に処理して圧縮途中のキーと個数を保存し、行ごとの可視範囲で最大 512 ブロックと末尾の部分ブロックを参照する。ROTG4 のページをまたぐ場合はトークンごとに物理ページを引き直す。TP=4 の ROTG4 では 2 クエリヘッドで KV を共有する。
 - GDN の先行書き込みと、棄却時に復元する PLE・QSA の履歴は [MTP の確定手順](mtp.md#partial-reject) に従う。
 
 512 エキスパートのルーティングでは、16 行以下のとき `moe_decode_plan_512_kernel` がルーター、スキャン、分配を 1 回の起動で実行する。
+
+## 11. Qwen3.8-Flash-Next の GPU-MCU 協調実行
+
+`src/shelf/models/qwen4/exp/mcu_flashnext.hip` は、Qwen3.8-Flash-Next 永続 Megakernel を AQL GPU-MCU 協調ディスパッチへ統合する（`SHELF_MCU=1` または `SHELF_MCU_FLASHNEXT=1` で有効、`SHELF_MCU=0` / `SHELF_MCU_FLASHNEXT=0` で従来の HIP Graph / Megakernel 経路へ戻す）。
+
+- **HSACO 構成（3 モジュール / 26 バリアント / 20 ノード常駐 FSM）**:
+  - `gpu_mcu_qwen4_flashnext_decode.elf.hsaco`（9 バリアント: `BF16` / `ROTG4` / `FP8_E4M3` × `TP=1/2/4`）
+  - `gpu_mcu_qwen4_flashnext_verify.elf.hsaco`（9 バリアント: `BF16` / `ROTG4` / `FP8_E4M3` × `TP=1/2/4`）
+  - `gpu_mcu_qwen4_flashnext_aux.elf.hsaco`（8 バリアント: `lm_head_int8_w32`・`lm_head_exl3`・`tp_argmax_p2p`・`mtp_batch_rollback`・`mtp_batch_gdn_commit`・`mtp_batch_copy_hidden`・`ple_gather`・`ar_loop_step`）
+- **SE バランス協調グリッド**:
+  - RDNA4（`gfx1201`・32 WGP = 4 SE × 8 WGP）の isolated モードでは SE0 が 7 ワーカー WGP となるため、`gpu_mcu_query_hsaco_kernel_resource` で全 18 協調バリアントの最小 `max_blocks_per_wgp`（4 blocks/WGP）を取得し、`min(session.active_grid(), 4 * 7 * min_blocks_per_wgp) = 112` CTA へ自動整合してデッドロックを防止する。
+- **4 実行経路**:
+  - Path 0（PC 0〜1）: バックボーン単体（非 Greedy・確率サンプリング等）
+  - Path 1（PC 2〜6）: 単一ステップ連鎖（バックボーン → `lm_head_int8_w32`/`lm_head_exl3` → `tp_argmax_p2p`）
+  - Path 2（PC 7〜14）: 自律マルチステップ AR バースト（GPU 内 `ple_gather` → バックボーン → 語彙射影 → `tp_argmax_p2p` → `ar_loop_step` → `MtpLoopBranch`）
+  - Path 3（PC 15〜18）: 単一およびバッチ MTP 確定（`mtp_batch_rollback` → `mtp_batch_gdn_commit` → `mtp_batch_copy_hidden`）
 
 検証コマンド:
 
@@ -483,4 +500,6 @@ M はバッチ内の総トークン行数で、投機検証では要求ごとに
 ./build/tests/test_qwen4_35b_config
 ./build/tests/test_qwen4_35b_megakernel
 ./build/tests/test_qwen4_flashnext_megakernel
+./build/tests/test_gpu_mcu_qwen38fn_cpu
+./build/tests/test_gpu_mcu_qwen38fn_p2p_gpu
 ```

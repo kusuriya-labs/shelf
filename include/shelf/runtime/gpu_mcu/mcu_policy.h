@@ -31,6 +31,7 @@ struct McuPolicyEnvInputs {
     std::optional<std::string> shelf_mcu_batch_decode;
     std::optional<std::string> shelf_mcu_shared_wgp;
     std::optional<std::string> shelf_mcu_batch_mtp;
+    std::optional<std::string> shelf_mcu_flashnext;
 };
 
 struct McuHardwareContext {
@@ -48,6 +49,7 @@ struct McuPolicyResolution {
     bool mcu_batch_decode = false;
     bool mcu_shared_wgp = false;
     bool mcu_batch_mtp = false;
+    bool mcu_flashnext = false;
 
     bool should_log_auto_disabled = false;
     bool should_log_display_opt_in_warn = false;
@@ -94,6 +96,7 @@ uint32_t mcu_mtp_resolved_mode(int device = -1) noexcept;
 bool mcu_batch_decode_resolved_enabled(int device = -1) noexcept;
 bool mcu_shared_wgp_resolved_enabled(int device = -1) noexcept;
 bool mcu_batch_mtp_resolved_enabled(int device = -1) noexcept;
+bool mcu_flashnext_resolved_enabled(int device = -1) noexcept;
 
 enum class McuMtpDynKEnvMode : uint8_t {
     Auto = 0,

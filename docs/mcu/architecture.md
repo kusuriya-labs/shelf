@@ -383,6 +383,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | `SHELF_MCU_JSON_DFA_TOKENIZER` | 未設定 | In-WGP 平坦 JSON オブジェクト制約生成用の `tokenizer.json` パス |
 | `SHELF_MCU_SAMPLING_CHECK` / `_DUMP_PLAN` | `0` / 未設定 | CPU 全語彙リプレイ照合（VRAM +256 MiB）／Lean 検証用 JSON 計画ダンプ |
 | `SHELF_MCU_TP_P2P` | `0` | `1` で TP=2 BF16 ワンショット AllReduce（1〜4 行・幅 2048 以下）に GPU-MCU 融合経路を使用 |
+| `SHELF_MCU_FLASHNEXT` | `SHELF_MCU` に追従（ヘッドレス `gfx1201` で `1`） | `1` で Qwen3.8-Flash-Next（`Qwen4Exp`）の TP=1/2/4 永続 Megakernel・語彙射影連鎖・自律 AR バースト・MTP 確定を GPU-MCU 実行 |
 | `SHELF_MCU_MOE_DYNAMIC` | `0` | `1` で対応 EXL3 MoE ディスパッチを GPU-MCU へ委譲 |
 
 **代表的な運用組み合わせ例**:
@@ -404,3 +405,4 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | `SHELF_MCU_FAST_AQL_POLICY` / `SHELF_MCU_CHAIN_MAX_ROWS` / `SHELF_MCU_DOORBELL_BATCH` | `0` / `32` / `1` | 動的 MoE の AQL メモリポリシー、Chain 最大行数、Doorbell バッチ数 |
 | `SHELF_MCU_QSA_SPLITS` / `SHELF_MCU_OUT_PROJ_SPLITS` / `SHELF_MCU_SHARED_SPLITK` | `0`（自動） / `4` / `4` | 動的 MoE 連鎖経路の分割数上書き |
 | `SHELF_MCU_DISABLE_GDN_CHAIN` / `_QSA_CHAIN` / `_SUBBLOCK` / `SHELF_MCU_SUBBLOCK_MAX_ROWS` | 未設定 / `1` | 動的 MoE 連鎖・サブブロック経路の個別無効化と最大適用行数 |
+| `SHELF_MCU_FLASHNEXT_STATS` / `SHELF_MCU_FLASHNEXT_TIMEOUT_MS` | 未設定 / `30000` | Qwen3.8-Flash-Next GPU-MCU の実行統計（エポック・バースト・連鎖・kick 数）出力とエポック待機上限（ms） |

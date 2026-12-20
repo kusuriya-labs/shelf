@@ -256,6 +256,39 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/include/shelf/runtime/tp/p2p_protocol_contract.h"
 )
 
+shelf_embed_gpu_mcu_worker_hsaco(
+    qwen4_flashnext_decode
+    src/shelf/kernels/fused/qwen4_flashnext/mcu_decode_megakernel.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_flashnext/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/qsa_device.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/quantization/codec/e4m3_detail.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/decode_body.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    qwen4_flashnext_verify
+    src/shelf/kernels/fused/qwen4_flashnext/mcu_verify_megakernel.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_flashnext/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/qsa_device.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/quantization/codec/e4m3_detail.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/verify_body.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
+)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    qwen4_flashnext_aux
+    src/shelf/kernels/fused/qwen4_flashnext/mcu_aux_kernels.hip
+    shelf_gpu_mcu
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_flashnext/mcu_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_flashnext/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
+)
+
 function(shelf_generate_gpu_mcu_image_list)
     get_property(_mcu_images GLOBAL PROPERTY SHELF_MCU_IMAGES)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/gpu_mcu_images.txt"

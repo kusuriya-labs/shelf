@@ -341,6 +341,15 @@ def infer_residency_requirement(
             max_vgpr=120,
             isolated_required_ctas=124 if scale == 1 else 60,
         )
+    if (
+        kernel_name.startswith("shelf_gpu_mcu_qwen4_flashnext_decode_")
+        or kernel_name.startswith("shelf_gpu_mcu_qwen4_flashnext_verify_")
+    ):
+        return ResidencyRequirement(
+            mode="isolated_31wgp",
+            required_ctas=124 if scale == 1 else 60,
+            max_vgpr=192,
+        )
     if kernel_name == "shelf_gpu_mcu_shared_wgp_coop_v120":
         return ResidencyRequirement(
             mode="shared_wgp",

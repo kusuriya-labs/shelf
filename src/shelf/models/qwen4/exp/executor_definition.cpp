@@ -5,6 +5,7 @@
 #include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include "../model/mcu_mtp_verify.h"
+#include "mcu_flashnext.h"
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
@@ -119,6 +120,19 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
             ::shelf::kernel::kQwen4_35bVerifyMaxM;
     } else if (qwen4::qwen4_flashnext_megakernel_capable(cfg, model.weights())) {
         exec_config.custom_decode.dispatch_tag = 3u;
+        if (qwen4::mcu_flashnext_enabled()) {
+            exec_config.custom_decode.resident_eligible = &qwen4::mcu_flashnext_eligible;
+            exec_config.custom_decode.tp_resident_eligible = &qwen4::mcu_flashnext_eligible;
+            exec_config.custom_decode.release_resident = &qwen4::release_qwen4_flashnext_mcu_opaque;
+            exec_config.custom_decode.submit_mcu_mtp_commit =
+                &qwen4::submit_qwen4_flashnext_mcu_mtp_commit;
+            exec_config.custom_decode.wait_mcu_mtp_commit =
+                &qwen4::wait_qwen4_flashnext_mcu_mtp_commit;
+            exec_config.custom_decode.submit_mcu_mtp_batch_commit =
+                &qwen4::submit_qwen4_flashnext_mcu_mtp_batch_commit;
+            exec_config.custom_decode.wait_mcu_mtp_batch_commit =
+                &qwen4::wait_qwen4_flashnext_mcu_mtp_batch_commit;
+        }
         exec_config.custom_decode.whole_program_dispatch =
             &::shelf::qwen4::try_qwen4_flashnext_megakernel_single;
         exec_config.custom_decode.tp_whole_program_dispatch =

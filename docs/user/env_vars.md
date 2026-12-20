@@ -30,6 +30,9 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 | `SHELF_MCU_TP_P2P` | `0` | runtime | `1` で TP=2 の BF16 ワンショット AllReduce（1〜4 行、幅 2,048 以下）に GPU-MCU 融合カーネルを使う。[適用条件](../developer/multi-gpu.md) |
 | `SHELF_QWEN4_35B_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の融合 Megakernel 経路全体を無効化する |
 | `SHELF_FLASHNEXT_MEGAKERNEL` | `1` | runtime | `0` で Qwen3.8-Flash-Next の永続 Megakernel 経路全体を無効化する |
+| `SHELF_MCU_FLASHNEXT` | `SHELF_MCU=1` のときのみ既定で有効 | compute / server / runtime | Qwen3.8-Flash-Next の TP=2 で GPU-MCU を使う。個別指定が優先され、`0` で無効。共有 WGP と 128 CTA の常駐が必要。未設定の `SHELF_MCU` や `auto` では自動で有効にならない |
+| `SHELF_MCU_FLASHNEXT_STATS` | 未設定 | runtime | `1` で Qwen3.8-Flash-Next GPU-MCU のエポック・自律バースト・語彙連鎖・MTP 確定・kick 統計を stderr へ出力する |
+| `SHELF_MCU_FLASHNEXT_TIMEOUT_MS` | `30000` | runtime | Qwen3.8-Flash-Next GPU-MCU の 1 エポック完了待機上限（100〜600000 ms） |
 | `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一トークン decode 融合経路を無効化する |
 | `SHELF_TP_TRANSPORT` | `auto` | compute / server / bench | TP 通信方式。`host` で全方向ホスト経由、`auto`（未設定）で P2P 検査済み peer 転送を使う |
 | `SHELF_TP_HIP_GRAPH` | `1` | runtime | `0` でマルチ GPU の TP Segment / Continuous HIP Graph 経路を無効化する |

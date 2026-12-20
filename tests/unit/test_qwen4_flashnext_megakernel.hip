@@ -473,11 +473,23 @@ void test_eligibility_and_fallbacks() {
     ctx.tp_rank = 2u;
     check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 invalid rank");
     ctx.tp_rank = 1u;
+    setenv("SHELF_MCU", "0", 1);
     for (uint32_t rows : {1u, 2u, 3u, 4u, 6u, 7u, 16u, 17u}) {
         ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = rows;
         check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx) == (rows <= 3u),
-              "TP2 Decode row boundary");
+              "TP2 Decode row boundary (MCU OFF)");
     }
+    setenv("SHELF_MCU", "1", 1);
+    for (uint32_t rows : {1u, 2u, 3u, 4u, 6u, 8u, 16u, 17u}) {
+        ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = rows;
+        check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx) == (rows <= 16u),
+              "TP2 Decode row boundary (MCU ON)");
+    }
+    ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::FP8_E4M3);
+    ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = 4u;
+    check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 Decode FP8_E4M3 eligible");
+    ctx.model_state.kv_dtype = static_cast<uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
+    unsetenv("SHELF_MCU");
     ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = 1u;
     check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 with fg4 eligible");
     ctx.tp_size = 4u;
@@ -515,11 +527,19 @@ void test_eligibility_and_fallbacks() {
     ctx.num_requests = ctx.num_verify_requests = 1u;
     ctx.tp_fg4_inbox[2] = ctx.tp_fg4_inbox[3] = nullptr;
     ctx.tp_fg4_flags[2] = ctx.tp_fg4_flags[3] = nullptr;
+    setenv("SHELF_MCU", "0", 1);
     for (uint32_t rows = 1u; rows <= 7u; ++rows) {
         ctx.actual_rows = rows;
         check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx) == (rows >= 2u && rows <= 6u),
-              "TP2 Verify row boundary");
+              "TP2 Verify row boundary (MCU OFF)");
     }
+    setenv("SHELF_MCU", "1", 1);
+    for (uint32_t rows : {1u, 2u, 6u, 12u, 16u, 17u}) {
+        ctx.actual_rows = rows;
+        check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx) == (rows >= 2u && rows <= 16u),
+              "TP2 Verify row boundary (MCU ON)");
+    }
+    unsetenv("SHELF_MCU");
     ctx.actual_rows = 6u;
     ctx.num_requests = ctx.num_verify_requests = 2u;
     check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP2 Verify two requests K=2");

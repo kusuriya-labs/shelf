@@ -212,6 +212,7 @@ McuPolicyResolution resolve_mcu_policy(
         out.mcu_batch_decode = out.master_enabled;
         out.mcu_shared_wgp = out.master_enabled;
         out.mcu_batch_mtp = out.master_enabled;
+        out.mcu_flashnext = out.master_enabled;
 
         // Explicit individual env overrides take precedence over master defaults.
         if (has_non_empty_value(env.shelf_mcu_mtp)) {
@@ -226,9 +227,12 @@ McuPolicyResolution resolve_mcu_policy(
         if (has_non_empty_value(env.shelf_mcu_batch_mtp)) {
             out.mcu_batch_mtp = parse_explicit_bool_override(*env.shelf_mcu_batch_mtp);
         }
+        if (has_non_empty_value(env.shelf_mcu_flashnext)) {
+            out.mcu_flashnext = parse_explicit_bool_override(*env.shelf_mcu_flashnext);
+        }
 
         const bool any_execution_enabled =
-            (out.mcu_mtp_mode != 0u) || out.mcu_batch_decode || out.mcu_batch_mtp;
+            (out.mcu_mtp_mode != 0u) || out.mcu_batch_decode || out.mcu_batch_mtp || out.mcu_flashnext;
         const bool display_connected =
             (hw.display.state == shelf::gpu::DisplayOutputState::ConnectedDisplay);
 
@@ -293,6 +297,7 @@ McuPolicyEnvInputs read_mcu_policy_env_inputs() {
     env.shelf_mcu_batch_decode = getenv_optional("SHELF_MCU_BATCH_DECODE");
     env.shelf_mcu_shared_wgp = getenv_optional("SHELF_MCU_SHARED_WGP");
     env.shelf_mcu_batch_mtp = getenv_optional("SHELF_MCU_BATCH_MTP");
+    env.shelf_mcu_flashnext = getenv_optional("SHELF_MCU_FLASHNEXT");
     return env;
 }
 
@@ -350,7 +355,8 @@ McuPolicyResolution resolve_runtime_mcu_policy(
         const bool any_individual_env =
             has_non_empty_value(env.shelf_mcu_mtp) ||
             has_non_empty_value(env.shelf_mcu_batch_decode) ||
-            has_non_empty_value(env.shelf_mcu_batch_mtp);
+            has_non_empty_value(env.shelf_mcu_batch_mtp) ||
+            has_non_empty_value(env.shelf_mcu_flashnext);
         McuHardwareContext hw{};
         if (mode != McuMasterMode::Off || (any_individual_env && device >= 0)) {
             hw = probe_mcu_hardware_context(device);
@@ -471,6 +477,32 @@ bool mcu_batch_mtp_resolved_enabled(int device) noexcept {
         return false;
     }
     return resolve_runtime_mcu_policy(device, /*emit_startup_log=*/true).mcu_batch_mtp;
+}
+
+bool mcu_flashnext_resolved_enabled(int device) noexcept {
+    const char* explicit_fn = std::getenv("SHELF_MCU_FLASHNEXT");
+    if (env_non_empty_raw(explicit_fn)) {
+        return parse_explicit_bool_override(explicit_fn);
+    }
+    const char* raw_master = std::getenv("SHELF_MCU");
+    bool invalid = false;
+    const McuMasterMode mode = parse_mcu_master_mode(
+        raw_master != nullptr ? std::optional<std::string_view>(raw_master) : std::nullopt,
+        invalid);
+    if (mode == McuMasterMode::Off) {
+        if (invalid) {
+            McuPolicyResolution res{};
+            res.master_mode = McuMasterMode::Off;
+            res.master_invalid = true;
+            res.disable_reason = McuAutoDisableReason::InvalidMasterValue;
+            res.should_log_invalid_master = true;
+            maybe_emit_startup_log(
+                res, McuHardwareContext{},
+                raw_master != nullptr ? std::optional<std::string_view>(raw_master) : std::nullopt);
+        }
+        return false;
+    }
+    return resolve_runtime_mcu_policy(device, /*emit_startup_log=*/true).mcu_flashnext;
 }
 
 McuMtpDynKEnvMode parse_mcu_mtp_dyn_k_env(

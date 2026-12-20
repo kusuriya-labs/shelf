@@ -592,6 +592,7 @@ set(
     src/shelf/models/qwen4/model/mcu_batch_mtp.hip
     src/shelf/models/qwen4/model/mcu_tp_p2p.hip
     src/shelf/models/qwen4/exp/megakernel_dispatch.hip
+    src/shelf/models/qwen4/exp/mcu_flashnext.hip
     src/shelf/models/qwen4/moe/config.cpp
     src/shelf/models/qwen4/moe/moe_lowering.cpp
     src/shelf/models/qwen4/moe/expert_residency.cpp

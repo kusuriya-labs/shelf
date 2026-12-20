@@ -496,6 +496,15 @@ struct LayerOutputDump {
 
 constexpr bool layer_output_dump_enabled() { return false; }
 
+bool can_dispatch_tp_megakernel(const Executor& executor,
+                                const ::shelf::execution::HostExecutionContext& ctx) {
+    return !layer_output_dump_enabled() &&
+           executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
+           ((ctx.tp_size == 2u &&
+             (ctx.tp_fg_my_inbox != nullptr || ctx.tp_fg4_seq != nullptr)) ||
+            (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr));
+}
+
 static bool tp_segment_graph_enabled() {
     const char* env = std::getenv("SHELF_TP_HIP_GRAPH");
     return env == nullptr || env[0] == '\0' || env[0] != '0';
@@ -599,11 +608,7 @@ Status launch_program_run(
         if (!ctx.capturing_graph) model_started = true;
         size_t tp_tail_begin = 0u;
         bool tp_mega_ran = false;
-        if (!layer_output_dump_enabled() &&
-            executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
-            ((ctx.tp_size == 2u &&
-              (ctx.tp_fg_my_inbox != nullptr || ctx.tp_fg4_seq != nullptr)) ||
-             (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr))) {
+        if (can_dispatch_tp_megakernel(executor, ctx)) {
             auto result = executor.config.custom_decode.tp_whole_program_dispatch(
                 program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
             if (!result.ok()) {
@@ -1461,9 +1466,16 @@ Result<PendingBatch> submit_co_batch(
                                  ctx.mm_embed_count == 0u && ctx.mrope_pos_3d == nullptr &&
                                  ctx.rope_positions == nullptr;
     if (!resident_decode) {
-        ctx.scheduled_requests = nullptr;
-        const Status released = executor.release_resident_batch_decode();
-        if (!released.ok()) return on_error(released);
+        const bool keep_tp_resident =
+            hooks.tp_resident_eligible && executor.custom_decode_cache != nullptr &&
+            !executor.tp_schedules.empty() && options.mcu_mtp_tail == nullptr &&
+            capture_count == 0u &&
+            can_dispatch_tp_megakernel(executor, ctx) && hooks.tp_resident_eligible(ctx);
+        if (!keep_tp_resident) {
+            ctx.scheduled_requests = nullptr;
+            const Status released = executor.release_resident_batch_decode();
+            if (!released.ok()) return on_error(released);
+        }
     }
     ctx.sampled_ids_only = batch.sampled_ids_only;
     ctx.has_presence_penalty = prep.has_presence_penalty;
