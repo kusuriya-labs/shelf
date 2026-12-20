@@ -27,6 +27,7 @@ enum class ModelClass : std::uint8_t {
     Qwen4Moe,
     Plamo3,
     HunyuanDense,
+    MuseGlimmer,
 };
 
 enum class MtpMode : std::uint8_t {

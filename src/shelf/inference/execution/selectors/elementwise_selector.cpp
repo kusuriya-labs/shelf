@@ -115,6 +115,9 @@ constexpr Rule kRules[] = {
     {ElementwiseProfile::SplitBf16InterleavedHeads, 1024u, 256u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::SigmoidBf16ToF32, 1536u, 0u, 1u, kOptimizedMaxRows},
     {ElementwiseProfile::SigmoidBf16ToF32, 1024u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::ResidualBf16, 6656u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::SwigluBf16, 19968u, 0u, 1u, kOptimizedMaxRows},
+    {ElementwiseProfile::ScaleF32, 202048u, 0u, 1u, kOptimizedMaxRows},
 };
 
 }  // namespace

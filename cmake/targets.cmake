@@ -693,6 +693,10 @@ add_library(shelf_models STATIC
     src/shelf/models/hunyuan_dense/model/decode_dispatch.hip
     src/shelf/models/hunyuan_dense/model/executor_definition.cpp
     src/shelf/models/hunyuan_dense/weights/model_weights.cpp
+    src/shelf/models/muse_glimmer/model/config.cpp
+    src/shelf/models/muse_glimmer/model/lower_to_primitives.cpp
+    src/shelf/models/muse_glimmer/model/executor_definition.cpp
+    src/shelf/models/muse_glimmer/weights/model_weights.cpp
     src/shelf/models/plamo3/model/config.cpp
     src/shelf/models/plamo3/model/lower_to_primitives.cpp
     src/shelf/models/plamo3/model/megakernel_dispatch.hip

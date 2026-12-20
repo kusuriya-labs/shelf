@@ -113,6 +113,7 @@ struct PagedAttentionCommonArgs {
     uint32_t mask_stride = 0;
     uint32_t mask_blocks = 0;
     uint32_t mask_block_shift = 0;
+    uint32_t sliding_window = 0;
 };
 
 struct PagedAttentionBf16Args {
@@ -152,6 +153,7 @@ static_assert(offsetof(PagedAttentionCommonArgs, block_mask) == 144);
 static_assert(offsetof(PagedAttentionCommonArgs, mask_stride) == 152);
 static_assert(offsetof(PagedAttentionCommonArgs, mask_blocks) == 156);
 static_assert(offsetof(PagedAttentionCommonArgs, mask_block_shift) == 160);
+static_assert(offsetof(PagedAttentionCommonArgs, sliding_window) == 164);
 static_assert(sizeof(PagedAttentionBf16Args) == 184);
 static_assert(alignof(PagedAttentionBf16Args) == 8);
 static_assert(offsetof(PagedAttentionBf16Args, k_pool) == 168);
@@ -332,6 +334,7 @@ hipError_t launch_rotg4_kv_dequant(
     uint32_t num_pages,
     uint32_t page_tokens,
     uint32_t kv_heads,
-    hipStream_t stream);
+    hipStream_t stream,
+    uint32_t head_dim = 256u);
 
 }  // namespace shelf::kernel

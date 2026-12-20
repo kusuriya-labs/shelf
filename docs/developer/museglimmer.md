@@ -1,6 +1,28 @@
-# MuseGlimmer サーバー contract
+# MuseGlimmer ランタイム・サーバー contract
 
-## モデル検知
+## C++ / HIP コアモデル (`muse_glimmer`)
+
+独立モデルファミリー `muse_glimmer`（`include/shelf/models/muse_glimmer/`・`src/shelf/models/muse_glimmer/`）として `model_descriptor` / `model_weights_factory` / `model_policy` へ統合する。対象は単一 GPU 実行であり、マルチ GPU TP（`--tensor-parallel > 1` または自動 TP 選択）および組み込み MTP は明示的に `unsupported` を返す。Vision Tower のテンソルはテキスト推論時のチェックポイント検証・ロードで安全にスキップする。
+
+### テキストモデル数式契約
+
+- 52 層 Dense・`hidden_size=6656`・`intermediate_size=19968`（SwiGLU）・`num_attention_heads=32`・`num_key_value_heads=2`・`head_dim=128`・`vocab_size=202048`・`tie_word_embeddings=false`。
+- `embed_norm`: パラメータなしの weightless RMSNorm（`eps=1e-5`）。
+- 各層 Sandwich 4 正規化: `input_layernorm`（`1+w`, `eps=1e-5`）・`post_attention_layernorm`（`1+w`, `eps=1e-8`）・`pre_feedforward_layernorm`（`1+w`, `eps=1e-5`）・`post_feedforward_layernorm`（`1+w`, `eps=1e-8`）。
+- 最終正規化 `model.language_model.norm`: `0+w`（`RmsNormWeightMode::DIRECT`, `eps=1e-5`）。
+- Q/K 正規化とスケール: RoPE 前に per-head weightless RMSNorm（`eps=1e-5`）を適用し、アテンションスケールは `qk_scale_factor / sqrt(head_dim)`（`3.87 / sqrt(128)`）。
+- Gated Attention: `input_layernorm` 出力から独立 `self_attn.gate_proj` を計算し、アテンション出力へ `sigmoid(gate)` を要素積してから `o_proj` → `post_attention_layernorm` → 残差加算を行う。
+- 3:1 SWA / Global・Hybrid RoPE / NoPE: Local 層（`sliding_attention`, `sliding_window=2048`, `rope_theta=500000.0`）と Global 層（`full_attention`, `sliding_window=0`, NoPE `layer_rope_theta=0`）を層ごとに切替える。
+- 出力ヘッド: 独立 `lm_head` の出力ロジットへ `ScaleNode` で `output_multiplier`（`0.19611613513818404`）と `final_logit_softcapping * tanh(logits / final_logit_softcapping)`（`20.0`）を適用する。
+
+### 重み・KV キャッシュ・DFlash2 外部ドラフター
+
+- 重み形式: 4-bit EXL3-INT8（mul24 `0x00DCD12D`）および BF16。
+- KV キャッシュ形式: `BF16`・`FP8`・`rotg4`（`rotg4:k4v4` / `rotg4:k5v4`、`head_dim=128` 向け `RHT-128` 4 グループ×32 要素・72B/88B スロットに対応）。
+- DFlash2 外部ドラフター（`--dflash2-model-dir`）: 既存の `src/shelf/runtime/dflash2/`・`src/shelf/kernels/dflash2/` を共用し、GDN 状態を持たないターゲット（`num_gdn_states == 0`）で安全に動作する。`target_layer_ids=[1, 13, 25, 37, 49]`（`tap_shift=0`）と Target の `embed_tokens`・`lm_head`・`output_multiplier`・`final_logit_softcapping` を共有し、DFlash2 側の `attention_conv`/`mlp_conv` `kernel_projection` の EXL3-INT8 / FP8 量子化にも対応する。
+- 検証: CPU 契約（`test_muse_glimmer_config`・`test_muse_glimmer_lowering`）および合成チェックポイントによる PyTorch 参照 GPU パリティ（`test_muse_glimmer_parity_gpu`：BF16 / EXL3-INT8・SWA 境界・KV 3 形式・DFlash2 chain/tree・`--serve-stdio` リーク 0）で保護する。
+
+## モデル検知（サーバー）
 
 `config.json` の `model_type: "muse_glimmer"` と `architectures: ["MuseGlimmerForConditionalGeneration"]` を `serverlib.muse_glimmer` で検知する。DFlash2 アシスタントの `model_type: "qwen3"` をベースモデルと誤検知しない。
 
@@ -27,6 +49,6 @@
 
 `response_format` の `json_object` / `json_schema` は XGrammar を使用する。MuseGlimmer は複数チャネルを共有する単一 grammar を持てないため、構造化出力は `enable_thinking=false` と `to=user` の prompt 接頭辞に限定する。思考有効との組み合わせは `unsupported_parameter` とする。
 
-## 検証
+## 検証（サーバー）
 
-`tests/server/test_muse_glimmer_server.py` は実テンプレート、4 段階の effort、チャネル、ATEM、任意境界のストリーミング、ToolChoice、tool result、HTTP を CPU で検証する。C++ / HIP は変更しない。
+`tests/server/test_muse_glimmer_server.py` は実テンプレート、4 段階の effort、チャネル、ATEM、任意境界のストリーミング、ToolChoice、tool result、HTTP を CPU で検証する。

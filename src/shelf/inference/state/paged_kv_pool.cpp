@@ -62,7 +62,7 @@ std::size_t PagedKVPool::sink_overhead_bytes(
     RotG4KVCacheFormat rotg4_format) noexcept {
     if (dtype != KVCacheDType::ROTG4 ||
         num_pages_hint == 0u || page_tokens == 0u || num_attention_layers == 0u ||
-        kv_heads == 0u || head_dim != 256u ||
+        kv_heads == 0u || !::shelf::kernel::rotg4_head_dim_supported(head_dim) ||
         !::shelf::kernel::rotg4_format_valid(rotg4_format)) {
         return 0u;
     }
@@ -116,11 +116,12 @@ std::size_t PagedKVPool::page_bytes(
     const std::size_t body =
         2u * static_cast<std::size_t>(num_attention_layers) * layer_page;
     if (dtype == KVCacheDType::ROTG4) {
-        if (head_dim != 256u || !::shelf::kernel::rotg4_format_valid(rotg4_format))
+        if (!::shelf::kernel::rotg4_head_dim_supported(head_dim) ||
+            !::shelf::kernel::rotg4_format_valid(rotg4_format))
             return 0u;
         return static_cast<std::size_t>(num_attention_layers) * page_tokens * kv_heads *
-               (::shelf::kernel::rotg4_k_slot_bytes(rotg4_format) +
-                ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format));
+               (::shelf::kernel::rotg4_k_slot_bytes(rotg4_format, head_dim) +
+                ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format, head_dim));
     }
     if (dtype == KVCacheDType::FP8_E4M3) {
         const std::size_t scales =
@@ -178,8 +179,8 @@ Result<PagedKVPool> PagedKVPool::create(
         dtype != KVCacheDType::ROTG4) {
         return Status::invalid_argument("unknown KV cache dtype", __FILE__, __LINE__);
     }
-    if (dtype == KVCacheDType::ROTG4 && head_dim != 256u) {
-        return Status::invalid_argument("RotG4 KV cache requires head_dim 256", __FILE__, __LINE__);
+    if (dtype == KVCacheDType::ROTG4 && !::shelf::kernel::rotg4_head_dim_supported(head_dim)) {
+        return Status::invalid_argument("RotG4 KV cache requires head_dim 128 or 256", __FILE__, __LINE__);
     }
     if (dtype == KVCacheDType::ROTG4 &&
         !::shelf::kernel::rotg4_format_valid(rotg4_format)) {
@@ -206,8 +207,8 @@ Result<PagedKVPool> PagedKVPool::create(
     }
 
     const bool rotg4 = dtype == KVCacheDType::ROTG4;
-    const auto k_width = rotg4 ? ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format) : head_dim;
-    const auto v_width = rotg4 ? ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format) : head_dim;
+    const auto k_width = rotg4 ? ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format, head_dim) : head_dim;
+    const auto v_width = rotg4 ? ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format, head_dim) : head_dim;
     const uint64_t page_heads = static_cast<uint64_t>(page_tokens) * kv_heads;
     if (page_heads > UINT32_MAX / std::max(k_width, v_width) / std::max(vram_pages, host_pages)) {
         return Status::overflow("KV layer stride exceeds device range", __FILE__, __LINE__);
@@ -264,9 +265,9 @@ Result<PagedKVPool> PagedKVPool::create(
         const std::size_t slots = static_cast<std::size_t>(num_attention_layers) *
                                   num_pages * page_tokens * kv_heads;
         const std::size_t k_bytes =
-            slots * ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format);
+            slots * ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format, head_dim);
         const std::size_t v_bytes =
-            slots * ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format);
+            slots * ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format, head_dim);
         auto k_alloc = arena.allocate_aligned(k_bytes, 256);
         if (!k_alloc.ok()) return k_alloc.status();
         auto k_tensor = gpu::Tensor::create<uint8_t>(k_alloc.release(), {k_bytes}, {1});
@@ -331,9 +332,9 @@ Result<PagedKVPool> PagedKVPool::create(
             const std::size_t host_slots = static_cast<std::size_t>(num_attention_layers) *
                                            host_pages * page_tokens * kv_heads;
             const std::size_t k_host_bytes =
-                host_slots * ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format);
+                host_slots * ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format, head_dim);
             const std::size_t v_host_bytes =
-                host_slots * ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format);
+                host_slots * ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format, head_dim);
             auto alloc_mapped = [](std::size_t bytes, HostBufPtr& holder, void*& dev_out) -> Status {
                 void* host_ptr = nullptr;
                 hipError_t err = hipHostMalloc(
@@ -388,9 +389,9 @@ Result<PagedKVPool> PagedKVPool::create(
 
             if (far_lru_slots_per_layer != 0u) {
                 const uint32_t k_blk_bytes =
-                    4u * kv_heads * ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format);
+                    4u * kv_heads * ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format, head_dim);
                 const uint32_t v_blk_bytes =
-                    4u * kv_heads * ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format);
+                    4u * kv_heads * ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format, head_dim);
                 const std::size_t total_slots =
                     static_cast<std::size_t>(num_attention_layers) * far_lru_slots_per_layer;
                 const std::size_t k_cbytes = gpu::align_up(total_slots * k_blk_bytes, kFarLruAlignment);
@@ -663,7 +664,7 @@ Status PagedKVPool::evict_pages_to_host(
             k_host_dev_, v_host_dev_,
             vram_num_pages_, host_num_pages_,
             num_attention_layers_, page_tokens_, kv_heads_, rotg4_format_,
-            batch, chunk, stream);
+            batch, chunk, stream, head_dim_);
         if (err != hipSuccess) {
             return Status::hip_error("launch_rotg4_evict_pages_to_host",
                                      hipGetErrorString(err), __FILE__, __LINE__);
@@ -1074,7 +1075,7 @@ gpu::Tensor PagedKVPool::k_view(uint32_t layer, PageId page) const {
 
     std::size_t elems_per_page = dtype_ == KVCacheDType::ROTG4
         ? static_cast<std::size_t>(page_tokens_) * kv_heads_ *
-              ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format_)
+              ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format_, head_dim_)
         : static_cast<std::size_t>(page_tokens_) * kv_heads_ * head_dim_;
     std::size_t elems_per_layer = static_cast<std::size_t>(vram_num_pages_) * elems_per_page;
 
@@ -1099,7 +1100,7 @@ gpu::Tensor PagedKVPool::v_view(uint32_t layer, PageId page) const {
 
     std::size_t elems_per_page = dtype_ == KVCacheDType::ROTG4
         ? static_cast<std::size_t>(page_tokens_) * kv_heads_ *
-              ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format_)
+              ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format_, head_dim_)
         : static_cast<std::size_t>(page_tokens_) * kv_heads_ * head_dim_;
     std::size_t elems_per_layer = static_cast<std::size_t>(vram_num_pages_) * elems_per_page;
 
@@ -1148,9 +1149,9 @@ Status PagedKVPool::copy_page_from(
         ? elems_per_page * sizeof(fp8e4m3_storage_t)
         : elems_per_page * sizeof(bf16_t);
     const std::size_t rotg4_k_bytes = static_cast<std::size_t>(page_tokens_) * kv_heads_ *
-        ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format_);
+        ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format_, head_dim_);
     const std::size_t rotg4_v_bytes = static_cast<std::size_t>(page_tokens_) * kv_heads_ *
-        ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format_);
+        ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format_, head_dim_);
     const std::size_t scale_elems_per_page =
         static_cast<std::size_t>(page_tokens_) * kv_heads_;
     const std::size_t scale_bytes = scale_elems_per_page * sizeof(float);

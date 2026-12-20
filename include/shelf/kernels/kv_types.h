@@ -51,20 +51,23 @@ constexpr bool rotg4_format_valid(const RotG4KVCacheFormat& format) noexcept {
            rotg4_sink_tokens_supported(format.sink_tokens);
 }
 
-constexpr uint32_t rotg4_slot_bytes(uint32_t bits) noexcept {
-    // 4-bit: 128B (packed 4b) + 8B header = 136B
-    // 5-bit: 128B (low 4b) + 32B (1b MSB plane) + 8B header = 168B
+constexpr bool rotg4_head_dim_supported(uint32_t head_dim) noexcept {
+    return head_dim == 256u || head_dim == 128u;
+}
+
+constexpr uint32_t rotg4_slot_bytes(uint32_t bits, uint32_t head_dim = 256u) noexcept {
+    if (head_dim == 128u) return bits == 5u ? 88u : 72u;
     return bits == 5u ? 168u : 136u;
 }
 
 constexpr uint32_t rotg4_k_slot_bytes(
-    const RotG4KVCacheFormat& format) noexcept {
-    return rotg4_slot_bytes(format.k_bits);
+    const RotG4KVCacheFormat& format, uint32_t head_dim = 256u) noexcept {
+    return rotg4_slot_bytes(format.k_bits, head_dim);
 }
 
 constexpr uint32_t rotg4_v_slot_bytes(
-    const RotG4KVCacheFormat& format) noexcept {
-    return rotg4_slot_bytes(format.v_bits);
+    const RotG4KVCacheFormat& format, uint32_t head_dim = 256u) noexcept {
+    return rotg4_slot_bytes(format.v_bits, head_dim);
 }
 
 inline bool parse_rotg4_kv_cache_format(std::string_view text,

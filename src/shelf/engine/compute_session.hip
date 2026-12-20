@@ -408,8 +408,9 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     const std::size_t used_after_weights = state.arena_->used();
     const uint32_t kv_heads = static_cast<uint32_t>(text_config.num_key_value_heads);
     const uint32_t head_dim = static_cast<uint32_t>(text_config.attention_head_dim);
-    if (state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4 && head_dim != 256u) {
-        return Status::unsupported("RotG4 KV cache requires head_dim 256", __FILE__, __LINE__);
+    if (state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4 &&
+        !kernel::rotg4_head_dim_supported(head_dim)) {
+        return Status::unsupported("RotG4 KV cache requires head_dim 128 or 256", __FILE__, __LINE__);
     }
     const uint32_t num_attn_layers =
         loaded_model.effective_attention_layers(effective_loop_depth);

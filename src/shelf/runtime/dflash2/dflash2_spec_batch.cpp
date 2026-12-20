@@ -107,24 +107,26 @@ Result<DFlash2SpecBatchContext> create_dflash2_spec_batch_context(
 
         const GdnStatePoolDeviceView view = pool.device_view();
         const uint64_t states = view.num_gdn_states;
-        const uint64_t vdim = static_cast<uint64_t>(view.num_v_heads) * view.head_v;
-        const uint64_t qkdim = static_cast<uint64_t>(view.num_v_heads) * view.head_k;
-        const uint64_t dper = static_cast<uint64_t>(max_rows) * vdim;
-        const uint64_t kper = static_cast<uint64_t>(max_rows) * qkdim;
-        const uint64_t aper = static_cast<uint64_t>(max_rows) * view.num_v_heads;
-        auto d_alloc = arena.allocate_aligned(states * dper * sizeof(float), 256u);
-        if (!d_alloc.ok()) return d_alloc.status();
-        auto k_alloc = arena.allocate_aligned(states * kper * sizeof(float), 256u);
-        if (!k_alloc.ok()) return k_alloc.status();
-        auto a_alloc = arena.allocate_aligned(states * aper * sizeof(float), 256u);
-        if (!a_alloc.ok()) return a_alloc.status();
-        ctx.compact[r].delta = static_cast<float*>(d_alloc.release().data());
-        ctx.compact[r].k = static_cast<float*>(k_alloc.release().data());
-        ctx.compact[r].a = static_cast<float*>(a_alloc.release().data());
-        ctx.compact[r].delta_layer_stride = dper;
-        ctx.compact[r].k_layer_stride = kper;
-        ctx.compact[r].a_layer_stride = aper;
-        ctx.compact_bytes += states * (dper + kper + aper) * sizeof(float);
+        if (states > 0u) {
+            const uint64_t vdim = static_cast<uint64_t>(view.num_v_heads) * view.head_v;
+            const uint64_t qkdim = static_cast<uint64_t>(view.num_v_heads) * view.head_k;
+            const uint64_t dper = static_cast<uint64_t>(max_rows) * vdim;
+            const uint64_t kper = static_cast<uint64_t>(max_rows) * qkdim;
+            const uint64_t aper = static_cast<uint64_t>(max_rows) * view.num_v_heads;
+            auto d_alloc = arena.allocate_aligned(states * dper * sizeof(float), 256u);
+            if (!d_alloc.ok()) return d_alloc.status();
+            auto k_alloc = arena.allocate_aligned(states * kper * sizeof(float), 256u);
+            if (!k_alloc.ok()) return k_alloc.status();
+            auto a_alloc = arena.allocate_aligned(states * aper * sizeof(float), 256u);
+            if (!a_alloc.ok()) return a_alloc.status();
+            ctx.compact[r].delta = static_cast<float*>(d_alloc.release().data());
+            ctx.compact[r].k = static_cast<float*>(k_alloc.release().data());
+            ctx.compact[r].a = static_cast<float*>(a_alloc.release().data());
+            ctx.compact[r].delta_layer_stride = dper;
+            ctx.compact[r].k_layer_stride = kper;
+            ctx.compact[r].a_layer_stride = aper;
+            ctx.compact_bytes += states * (dper + kper + aper) * sizeof(float);
+        }
     }
     ctx.initialized = true;
     return ctx;

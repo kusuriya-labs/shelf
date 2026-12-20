@@ -127,6 +127,12 @@ __device__ __forceinline__ void attention_paged_bf16_body(
     const uint32_t anc_base = anc_base_shared;
     const uint32_t anc_count = anc_count_shared;
     const uint32_t* block_table = block_table_shared;
+    const uint32_t q_pos = a.row_positions[row];
+    const uint32_t min_pos =
+        (a.sliding_window != 0u && q_pos + 1u > a.sliding_window)
+            ? (q_pos + 1u - a.sliding_window)
+            : 0u;
+    const uint32_t min_page = min_pos / page_tokens;
 
     const bf16* q_row = reinterpret_cast<const bf16*>(a.q)
         + static_cast<size_t>(row) * a.q_row_stride
@@ -154,7 +160,7 @@ __device__ __forceinline__ void attention_paged_bf16_body(
     float acc[kElemsPerLane] = {};
     uint32_t bad = 0u;
 
-    uint32_t scan_word = page_filter ? wave : 0u;
+    uint32_t scan_word = page_filter ? wave : min_page;
     uint32_t scan_bits = (page_filter && scan_word < page_words)
                              ? page_bits[scan_word]
                              : 0u;
@@ -187,7 +193,8 @@ __device__ __forceinline__ void attention_paged_bf16_body(
         const uint32_t off_begin = page_filter ? 0u : wave;
         const uint32_t off_step = page_filter ? 1u : kWaves;
         for (uint32_t off = off_begin; off < tokens_here; off += off_step) {
-            if (!paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift, row,
+            if (page_start + off < min_pos ||
+                !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift, row,
                                      page_start + off))
                 continue;
             const uint64_t elem =
@@ -226,7 +233,8 @@ __device__ __forceinline__ void attention_paged_bf16_body(
     if (a.tree_anc_offsets != nullptr) {
         for (uint32_t ai = wave; ai < anc_count; ai += kWaves) {
             const uint32_t pos = a.tree_anc_positions[anc_base + ai];
-            if (!paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
+            if (pos < min_pos ||
+                !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
                                      a.mask_block_shift, row, pos))
                 continue;
             const uint32_t anc_page_index = pos / page_tokens;
@@ -582,10 +590,17 @@ __device__ __forceinline__ void attention_paged_split_bf16_body(
             else visible = static_cast<uint32_t>(v64);
         }
         const uint32_t page_count = (visible + page_tokens - 1u) / page_tokens;
-        const uint32_t per = (page_count + splits - 1u) / splits;
+        const uint32_t min_pos_s =
+            (a.sliding_window != 0u && visible > a.sliding_window)
+                ? (visible - a.sliding_window)
+                : 0u;
+        const uint32_t min_page_s = min_pos_s / page_tokens;
+        const uint32_t active_pages =
+            (page_count > min_page_s) ? (page_count - min_page_s) : 0u;
+        const uint32_t per = (active_pages + splits - 1u) / splits;
         row_valid_shared = valid;
         visible_shared = visible;
-        page_begin_shared = split * per;
+        page_begin_shared = min_page_s + split * per;
         page_end_shared = (page_count < page_begin_shared + per) ? page_count : page_begin_shared + per;
         block_table_shared = a.block_tables
             + static_cast<size_t>(valid != 0u ? slot : 0u) * a.block_table_stride;
@@ -642,8 +657,13 @@ __device__ __forceinline__ void attention_paged_split_bf16_body(
         const uint32_t page_start = page_index * page_tokens;
         const uint32_t tokens_here =
             (visible - page_start < page_tokens) ? (visible - page_start) : page_tokens;
+        const uint32_t min_pos =
+            (a.sliding_window != 0u && visible > a.sliding_window)
+                ? (visible - a.sliding_window)
+                : 0u;
         for (uint32_t off = wave; off < tokens_here; off += kSplitWaves) {
-            if (!paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift, row,
+            if (page_start + off < min_pos ||
+                !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift, row,
                                      page_start + off))
                 continue;
             const uint64_t elem =
@@ -1388,6 +1408,12 @@ void attention_paged_fp8_impl(
     const uint32_t anc_base = anc_base_shared;
     const uint32_t anc_count = anc_count_shared;
     const uint32_t* block_table = block_table_shared;
+    const uint32_t q_pos = a.row_positions[row];
+    const uint32_t min_pos =
+        (a.sliding_window != 0u && q_pos + 1u > a.sliding_window)
+            ? (q_pos + 1u - a.sliding_window)
+            : 0u;
+    const uint32_t min_page = min_pos / page_tokens;
 
     const bf16* q_row = reinterpret_cast<const bf16*>(a.q)
         + static_cast<size_t>(row) * a.q_row_stride
@@ -1435,7 +1461,7 @@ void attention_paged_fp8_impl(
     float acc[kElemsPerLane] = {};
     uint32_t bad = 0u;
 
-    uint32_t scan_word = sparse_pages ? wave : 0u;
+    uint32_t scan_word = sparse_pages ? wave : min_page;
     uint32_t scan_bits = (sparse_pages && scan_word < page_words)
                              ? page_bits[scan_word]
                              : 0u;
@@ -1470,7 +1496,8 @@ void attention_paged_fp8_impl(
         const uint32_t off_begin = sparse_pages ? 0u : wave;
         const uint32_t off_step = sparse_pages ? 1u : kWaves;
         for (uint32_t off = off_begin; off < tokens_here; off += off_step) {
-            if (!paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift, row,
+            if (page_start + off < min_pos ||
+                !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift, row,
                                      page_start + off))
                 continue;
             const uint64_t elem =
@@ -1513,7 +1540,8 @@ void attention_paged_fp8_impl(
     if (a.tree_anc_offsets != nullptr) {
         for (uint32_t ai = wave; ai < anc_count; ai += kWaves) {
             const uint32_t pos = a.tree_anc_positions[anc_base + ai];
-            if (!paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
+            if (pos < min_pos ||
+                !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
                                      a.mask_block_shift, row, pos))
                 continue;
             const uint32_t anc_page_index = pos / page_tokens;
@@ -1872,10 +1900,17 @@ __device__ __forceinline__ void attention_paged_split_fp8_body(
             else visible = static_cast<uint32_t>(v64);
         }
         const uint32_t page_count = (visible + page_tokens - 1u) / page_tokens;
-        const uint32_t per = (page_count + splits - 1u) / splits;
+        const uint32_t min_pos_s =
+            (a.sliding_window != 0u && visible > a.sliding_window)
+                ? (visible - a.sliding_window)
+                : 0u;
+        const uint32_t min_page_s = min_pos_s / page_tokens;
+        const uint32_t active_pages =
+            (page_count > min_page_s) ? (page_count - min_page_s) : 0u;
+        const uint32_t per = (active_pages + splits - 1u) / splits;
         row_valid_shared = valid;
         visible_shared = visible;
-        page_begin_shared = split * per;
+        page_begin_shared = min_page_s + split * per;
         page_end_shared = (page_count < page_begin_shared + per) ? page_count : page_begin_shared + per;
         block_table_shared = a.block_tables
             + static_cast<size_t>(valid != 0u ? slot : 0u) * a.block_table_stride;
@@ -1936,8 +1971,13 @@ __device__ __forceinline__ void attention_paged_split_fp8_body(
         const uint32_t page_start = page_index * page_tokens;
         const uint32_t tokens_here =
             (visible - page_start < page_tokens) ? (visible - page_start) : page_tokens;
+        const uint32_t min_pos =
+            (a.sliding_window != 0u && visible > a.sliding_window)
+                ? (visible - a.sliding_window)
+                : 0u;
         for (uint32_t off = wave; off < tokens_here; off += kSplitWaves) {
-            if (!paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift, row,
+            if (page_start + off < min_pos ||
+                !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift, row,
                                      page_start + off))
                 continue;
             const uint64_t elem =

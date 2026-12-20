@@ -3355,6 +3355,10 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                 : (target_lm_head_sharded ? private_lm_head
                                           : &self.state.model().lm_head());
         draft_config.target_embed_tokens = draft_embed;
+        draft_config.target_output_multiplier =
+            self.state.model().capabilities().output_multiplier;
+        draft_config.target_final_logit_softcapping =
+            self.state.model().capabilities().final_logit_softcapping;
         auto draft_result = runtime::dflash2::create_dflash2_executor(
             config.dflash_config, self.dflash_weights, self.state.arena(), draft_config);
         if (!draft_result.ok()) return draft_result.status();

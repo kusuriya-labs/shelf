@@ -349,6 +349,13 @@ Result<DFlash2Executor> create_dflash2_executor(
     ex.proposal_distributor = exec_config.proposal_distributor;
     ex.proposal_sharded = exec_config.proposal_distributor != nullptr;
     ex.need_proposal_normalizers = exec_config.need_proposal_normalizers;
+    ex.output_multiplier = config.has_output_multiplier
+        ? config.output_multiplier
+        : exec_config.target_output_multiplier;
+    ex.final_logit_softcapping = config.has_final_logit_softcapping
+        ? config.final_logit_softcapping
+        : exec_config.target_final_logit_softcapping;
+    ex.selector_softcap_after_correction = config.selector_softcap_after_correction;
 
     const std::size_t rows = ex.max_rows;
     const std::size_t ctx_rows = ex.max_context_rows;
@@ -1502,7 +1509,23 @@ Status lm_head_logits(
     st = lm_head_quantize(executor, weight, hidden, rows, stream);
     if (!st.ok())
         return st;
-    return lm_head_gemm(executor, weight, hidden, rows, logits, logits_row_stride, stream, proposal);
+    st = lm_head_gemm(executor, weight, hidden, rows, logits, logits_row_stride, stream, proposal);
+    if (!st.ok())
+        return st;
+    const float mult = executor.output_multiplier;
+    const float cap = executor.selector_softcap_after_correction
+        ? 0.0f
+        : executor.final_logit_softcapping;
+    if (mult != 1.0f || cap > 0.0f) {
+        const hipError_t serr = shelf::kernel::launch_scale_f32(
+            logits, logits_row_stride, logits, logits_row_stride,
+            rows, weight.rows, mult, stream, cap);
+        if (serr != hipSuccess) {
+            return Status::hip_error("dflash2 target lm_head scale/softcap launch",
+                                     hipGetErrorString(serr), __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
 }
 
 }  // namespace

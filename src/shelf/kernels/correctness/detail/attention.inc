@@ -199,7 +199,8 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention_loop(
     uint32_t head_dim,
     uint32_t num_q,
     uint32_t kv_heads,
-    float scale) {
+    float scale,
+    uint32_t sliding_window) {
     const auto& bt = env.qwen_state->block_table;
     const uint32_t rows = env.context->actual_rows;
     const uint32_t group = num_q / kv_heads;
@@ -226,6 +227,8 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention_loop(
         const uint32_t slot = env.context->row_sequence_slots[row];
         const uint32_t kv_head = h / group;
         const uint32_t visible = env.context->row_positions[row] + 1u;
+        const uint32_t kv_min =
+            (sliding_window != 0u && visible > sliding_window) ? (visible - sliding_window) : 0u;
         const uint32_t* block_table =
             bt.block_tables + static_cast<size_t>(slot) * bt.block_table_stride;
         const bf16* q = static_cast<const bf16*>(q_in.ptr) +
@@ -240,7 +243,7 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention_loop(
             acc[j] = 0.f;
         }
         float max_score = -3.402823466e+38f;
-        for (uint32_t p = 0u; p < visible; ++p) {
+        for (uint32_t p = kv_min; p < visible; ++p) {
             const uint32_t lb = p / page_tokens;
             const uint32_t off = p % page_tokens;
             if (lb >= bt.block_table_stride) return ProgramStatus::INVALID_BINDING;
@@ -283,7 +286,7 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention_loop(
             if (sc > max_score) max_score = sc;
         }
         float sum_exp = 0.f;
-        for (uint32_t p = 0u; p < visible; ++p) {
+        for (uint32_t p = kv_min; p < visible; ++p) {
             const uint32_t lb = p / page_tokens;
             const uint32_t off = p % page_tokens;
             const uint32_t page_id = block_table[lb];
@@ -384,9 +387,10 @@ __device__ __forceinline__ ProgramStatus exec_paged_attention(
         return ProgramStatus::INVALID_BINDING;
     if (bt.block_tables == nullptr || bt.block_table_stride == 0)
         return ProgramStatus::INVALID_BINDING;
+    const uint32_t sliding_window = b.flags;
     if (fp8)
-        return exec_paged_attention_loop<true>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale);
-    return exec_paged_attention_loop<false>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale);
+        return exec_paged_attention_loop<true>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale, sliding_window);
+    return exec_paged_attention_loop<false>(env, q_in, out, layer, head_dim, num_q, kv_heads, scale, sliding_window);
 }
 
 }  // namespace shelf::kernel::detail

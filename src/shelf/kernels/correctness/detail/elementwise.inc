@@ -22,7 +22,10 @@ __device__ __forceinline__ ProgramStatus exec_unary(
             const float s = x * b.scalar_a;
             y = s / (1.f + expf(-s));
         } else if (kind == KernelId::SIGMOID) y = 1.f / (1.f + __expf(-x));
-        else if (kind == KernelId::SCALE) y = x * b.scalar_a;
+        else if (kind == KernelId::SCALE) {
+            y = x * b.scalar_a;
+            if (b.scalar_b > 0.f) y = b.scalar_b * tanhf(y / b.scalar_b);
+        }
         store_elem(out, r * out.row_stride + c, y);
     }
     return ProgramStatus::COMPLETE;

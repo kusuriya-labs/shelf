@@ -41,6 +41,11 @@ struct DFlash2Config {
     float rms_norm_eps = 1.0e-6f;
     float rope_theta = 10000000.0f;
     bool tie_word_embeddings = false;
+    float output_multiplier = 1.0f;
+    bool has_output_multiplier = false;
+    float final_logit_softcapping = 0.0f;
+    bool has_final_logit_softcapping = false;
+    bool selector_softcap_after_correction = false;
 
     std::size_t max_draft_tokens() const noexcept {
         return block_size == 0 ? 0 : block_size - 1;

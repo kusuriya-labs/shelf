@@ -22,6 +22,7 @@
 - [qwen4exp.md](qwen4exp.md) — Qwen4Exp（Qwen3.8-Flash-Next）および Qwen4-35B-A3B（Block FP8 / EXL3-INT8 / MXFP4・Prefill・Decode / Verify / BatchDecode Megakernel `ROTG4 M <= 64` / `BF16 BatchDecode M <= 16・Verify M <= 8`・QSA バッチ並列 Top-K / 128-CTA・WMMA `qsa_sparse` Prefill・MoE grouped prefill 高再利用タイル・ハイブリッド Int8W32 HyperConnection・2 GPU TP=2 統合 AllReduce・4 GPU 語彙分割・PLE 並列 mmap prefault）の config / PLE / QSA / TP / `Looped-Qwen3.8-Flash-Next (alesha_v3)` / AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）contract
 - [plamo3.md](plamo3.md) — PLaMo 3 Translate（BF16 / EXL3-INT8 / B=1 Persistent Megakernel）の実行契約
 - [hunyuan_dense.md](hunyuan_dense.md) — `hunyuan_v1_dense`（Hy-MT3-1.8B / 7B）の config gate / Post-RoPE QK norm / NTK-Alpha RoPE / EXL3・B=1 層内融合契約
+- [museglimmer.md](museglimmer.md) — `muse_glimmer`（MuseGlimmer 1.5 30B）の C++/HIP コアモデル・3:1 SWA/Global NoPE・`rotg4` (`head_dim=128`)・DFlash2 外部ドラフター・サーバーチャット／ATEM 契約
 - [hy4_flash.md](hy4_flash.md) — Hy4-flash の専用ローダ・MLA / sliding attention・TP 並列・FP8 Engram・AVX2 CPU+GPU ハイブリッド MoE（`--moe-cpu`）契約
 - [inkling2.md](inkling2.md) — Inkling-2-Mini（`inkling2_loop`）のテキスト実行・EXL3-INT8・`attn.gate_attn` / `controllers` 事前量子化 `Int8W32`・1 トークン decode 融合・DSpark 投機契約
 - [sampling.md](sampling.md) — target LM sampling（temperature / top-k / top-p / min-p / seed・`--ja-langmix-guard`・思考終了後サンプリング切り替え `post_thinking`）

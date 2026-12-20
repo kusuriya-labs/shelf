@@ -491,8 +491,8 @@ inline PagedKVPoolRotG4View make_paged_kv_rotg4_view(const PagedKVPool& pool) {
     v.kv_heads = pool.kv_heads();
     v.head_dim = pool.head_dim();
     v.format = pool.rotg4_format();
-    v.k_slot_bytes = ::shelf::kernel::rotg4_k_slot_bytes(v.format);
-    v.v_slot_bytes = ::shelf::kernel::rotg4_v_slot_bytes(v.format);
+    v.k_slot_bytes = ::shelf::kernel::rotg4_k_slot_bytes(v.format, v.head_dim);
+    v.v_slot_bytes = ::shelf::kernel::rotg4_v_slot_bytes(v.format, v.head_dim);
     v.k_bytes_per_token = v.kv_heads * v.k_slot_bytes;
     v.v_bytes_per_token = v.kv_heads * v.v_slot_bytes;
     v.k_bytes_per_page = v.page_tokens * v.k_bytes_per_token;

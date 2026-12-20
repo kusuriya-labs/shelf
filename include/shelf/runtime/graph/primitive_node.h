@@ -178,6 +178,7 @@ struct L2NormalizeNode {
 struct ScaleNode {
     RowwiseShapeKey shape;
     float scale = 1.0f;
+    float softcap = 0.0f;
 };
 
 struct KvAppendNode {
@@ -195,6 +196,7 @@ struct PagedAttentionNode {
     bool has_block_mask = false;
     uint32_t mask_bytes = 0;
     uint32_t block_size = 0;
+    uint32_t sliding_window = 0;
 };
 
 struct StatefulCausalConv1DNode {

@@ -78,6 +78,8 @@ struct ModelCapabilities {
     std::string embed_tensor_name;
     std::string lm_head_tensor_name;
     bool tie_word_embeddings = false;
+    float output_multiplier = 1.0f;
+    float final_logit_softcapping = 0.0f;
 };
 
 struct ModelProbeResult {

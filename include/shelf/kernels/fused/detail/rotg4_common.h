@@ -11,6 +11,7 @@ namespace shelf::kernel::detail::rotg4 {
 inline constexpr uint32_t kSaltKQ = 11u;
 inline constexpr uint32_t kSaltVO = 29u;
 inline constexpr float kInvSqrt256 = 0.0625f;
+inline constexpr float kInvSqrt128 = 0.08838834764831844f;
 inline constexpr float kInv55 = 1.0f / 5.5f;
 inline constexpr float kInv63 = 1.0f / 63.0f;
 inline constexpr float kMidRiseMaxF32 = 15.0f / 5.5f;
@@ -105,6 +106,55 @@ __device__ __forceinline__ void wht32_warp(float (&v)[8], uint32_t lane) {
     for (uint32_t j = 0u; j < 8u; ++j) {
         v[j] *= kInvSqrt256;
     }
+}
+
+__device__ __forceinline__ void wht4(float (&v)[4]) {
+    const float a0 = v[0] + v[1], a1 = v[0] - v[1];
+    const float a2 = v[2] + v[3], a3 = v[2] - v[3];
+    v[0] = a0 + a2;
+    v[1] = a1 + a3;
+    v[2] = a0 - a2;
+    v[3] = a1 - a3;
+}
+
+__device__ __forceinline__ void wht128_warp(float (&v)[4], uint32_t lane) {
+    wht4(v);
+    for (uint32_t d = 1u; d <= 16u; d <<= 1u) {
+        const bool hi = (lane & d) != 0u;
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const float other = __shfl_xor(v[j], static_cast<int>(d), 32);
+            v[j] = hi ? (other - v[j]) : (v[j] + other);
+        }
+    }
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        v[j] *= kInvSqrt128;
+    }
+}
+
+__device__ __forceinline__ float sub8_sum(float v) {
+    v += __shfl_xor(v, 1, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 4, 32);
+    return v;
+}
+
+__device__ __forceinline__ float sub8_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    return v;
+}
+
+__device__ __forceinline__ float groups4_sum(float v) {
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 16, 32);
+    return v;
+}
+
+__device__ __forceinline__ float groups4_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    return v;
 }
 
 __device__ __forceinline__ float sub4_sum(float v) {
@@ -276,6 +326,70 @@ __device__ __forceinline__ void decode_rotg4_rot8(
 #pragma unroll
         for (uint32_t e = 0u; e < 8u; ++e) {
             out[e] = kG4F32[(w4 >> (e * 4u)) & 0xFu] * group_scale;
+        }
+    }
+}
+
+__device__ __forceinline__ float decode_rotg4_128_rot_elem(
+    const uint8_t* slot_ptr,
+    uint32_t bits,
+    uint32_t dim) {
+    const uint32_t slot_bytes = (bits == 5u) ? 88u : 72u;
+    const uint64_t hdr = load_rotg4_hdr(slot_ptr, slot_bytes);
+    const uint32_t mode = unpack_rotg4_mode(hdr);
+    const uint32_t g = dim >> 5u;
+    const uint32_t rg = unpack_rotg4_rg(hdr, g);
+    const float eff_svec = unpack_rotg4_eff_svec(hdr);
+    const float rg_scale = (mode != 0u) ? static_cast<float>(rg)
+                                        : (static_cast<float>(rg) * kInv63);
+    const uint8_t packed = slot_ptr[dim >> 1u];
+    const uint32_t low4 = ((dim & 1u) != 0u) ? (packed >> 4u) : (packed & 0xFu);
+    if (bits == 5u) {
+        const uint32_t* msb_words = reinterpret_cast<const uint32_t*>(slot_ptr + 64u);
+        const uint32_t msb = (msb_words[g] >> (dim & 31u)) & 1u;
+        const uint32_t code5 = low4 | (msb << 4u);
+        return kG5F32[code5] * (rg_scale * eff_svec);
+    }
+    if (mode != 0u) {
+        const float odd = static_cast<float>(static_cast<int>(low4) * 2 - 15);
+        return odd * (rg_scale * eff_svec);
+    }
+    return kG4F32[low4] * (rg_scale * eff_svec);
+}
+
+__device__ __forceinline__ void decode_rotg4_128_rot4(
+    const uint8_t* slot_ptr,
+    uint32_t bits,
+    uint32_t lane,
+    float (&out)[4]) {
+    const uint32_t slot_bytes = (bits == 5u) ? 88u : 72u;
+    const uint64_t hdr = load_rotg4_hdr(slot_ptr, slot_bytes);
+    const uint32_t mode = unpack_rotg4_mode(hdr);
+    const uint32_t g = lane >> 3u;
+    const uint32_t rg = unpack_rotg4_rg(hdr, g);
+    const float eff_svec = unpack_rotg4_eff_svec(hdr);
+    const float rg_scale = (mode != 0u) ? static_cast<float>(rg)
+                                        : (static_cast<float>(rg) * kInv63);
+    const float group_scale = rg_scale * eff_svec;
+    const uint32_t w2 = reinterpret_cast<const uint16_t*>(slot_ptr)[lane];
+    if (bits == 5u) {
+        const uint32_t msb_w = reinterpret_cast<const uint32_t*>(slot_ptr + 64u)[g];
+        const uint32_t msb4 = (msb_w >> ((lane & 7u) * 4u)) & 0xFu;
+#pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            const uint32_t code5 = ((w2 >> (e * 4u)) & 0xFu) | (((msb4 >> e) & 1u) << 4u);
+            out[e] = kG5F32[code5] * group_scale;
+        }
+    } else if (mode != 0u) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            const uint32_t low4 = (w2 >> (e * 4u)) & 0xFu;
+            out[e] = static_cast<float>(static_cast<int>(low4) * 2 - 15) * group_scale;
+        }
+    } else {
+#pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            out[e] = kG4F32[(w2 >> (e * 4u)) & 0xFu] * group_scale;
         }
     }
 }

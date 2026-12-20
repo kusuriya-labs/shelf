@@ -142,6 +142,7 @@ bool quantizable_linear(const std::string& name) {
     static const char* suffixes[] = {
         ".self_attn.q_proj.weight", ".self_attn.k_proj.weight",
         ".self_attn.v_proj.weight", ".self_attn.o_proj.weight",
+        ".attention_conv.kernel_projection.weight", ".mlp_conv.kernel_projection.weight",
         ".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight"};
     for (const char* suffix : suffixes) {
         const std::string s(suffix);

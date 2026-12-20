@@ -589,6 +589,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         tp_proposal != nullptr ? head_shards[0]
                                : (tp_sharded ? private_lm_head : &model.lm_head());
     draft_config.target_embed_tokens = draft_embed;
+    draft_config.target_output_multiplier = model.capabilities().output_multiplier;
+    draft_config.target_final_logit_softcapping = model.capabilities().final_logit_softcapping;
     auto draft_result = runtime::dflash2::create_dflash2_executor(
         dflash_config, dflash_weights, arena, draft_config);
     if (!draft_result.ok()) return draft_result.status();

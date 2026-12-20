@@ -279,6 +279,8 @@ hipError_t launch_rmsnorm(
             return launch_one<T::BF16, T::F32, T::BF16, L::PER_GROUP, M::DIRECT>(
                 input, weight, output, rows, features, group_size, input_row_stride, output_row_stride, eps, stream);
         }
+        if (none) return launch_one<T::BF16, T::F32, T::BF16, L::NONE, M::ONE_PLUS>(
+            input, weight, output, rows, features, group_size, input_row_stride, output_row_stride, eps, stream);
         return hipErrorInvalidValue;
     }
     if (!in_b && out_b) {

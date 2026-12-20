@@ -2,6 +2,7 @@
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/common/moe/expert_cache.h>
@@ -12,6 +13,9 @@
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/models/hunyuan_dense/model/executor_definition.h>
 #include <shelf/models/hunyuan_dense/weights/model_weights.h>
+#include <shelf/models/muse_glimmer/model/config.h>
+#include <shelf/models/muse_glimmer/model/executor_definition.h>
+#include <shelf/models/muse_glimmer/weights/model_weights.h>
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/plamo3/model/executor_definition.h>
 #include <shelf/models/plamo3/weights/model_weights.h>
@@ -551,6 +555,30 @@ ModelCapabilities make_hunyuan_dense_capabilities(const shelf::hunyuan_dense::Co
     caps.embed_tensor_name = "model.embed_tokens.weight";
     caps.lm_head_tensor_name = "lm_head.weight";
     caps.tie_word_embeddings = cfg.tie_word_embeddings;
+    return caps;
+}
+
+ModelCapabilities make_muse_glimmer_capabilities(const shelf::muse_glimmer::Config& cfg) {
+    ModelCapabilities caps;
+    caps.family_id = "muse_glimmer";
+    caps.display_name = "muse_glimmer";
+    caps.parallel.supports_tp = false;
+    caps.spec.supports_dflash2 = true;
+    caps.spec.dflash2_requires_host_token_ids = false;
+    caps.spec.dflash2_supports_private_weights = false;
+    caps.spec.dflash2_max_drafts = 15u;
+    caps.spec.supports_embedded_drafter = false;
+    caps.supports_prefix_cache = true;
+    caps.supports_looped_adapter = false;
+    caps.supports_rotg4_kv = cfg.head_dim == 0u ||
+        kernel::rotg4_head_dim_supported(static_cast<std::uint32_t>(cfg.head_dim));
+    caps.max_context_limit = static_cast<std::uint32_t>(cfg.max_position_embeddings);
+    caps.allow_rope_override = false;
+    caps.embed_tensor_name = cfg.tensor_prefix + "embed_tokens.weight";
+    caps.lm_head_tensor_name = "lm_head.weight";
+    caps.tie_word_embeddings = cfg.tie_word_embeddings;
+    caps.output_multiplier = static_cast<float>(cfg.output_multiplier);
+    caps.final_logit_softcapping = static_cast<float>(cfg.final_logit_softcapping);
     return caps;
 }
 
@@ -1371,6 +1399,108 @@ private:
     runtime::ModelGeometry geometry_{};
 };
 
+class MuseGlimmerInstance final : public IModelInstance {
+public:
+    MuseGlimmerInstance(shelf::muse_glimmer::Config cfg,
+                        shelf::muse_glimmer::ModelWeights weights)
+        : config_(std::move(cfg)),
+          weights_(std::move(weights)),
+          caps_(make_muse_glimmer_capabilities(config_)) {
+        hybrid_.vocab_size = config_.vocab_size;
+        hybrid_.hidden_size = config_.hidden_size;
+        hybrid_.num_hidden_layers = config_.num_hidden_layers;
+        hybrid_.num_attention_heads = config_.num_attention_heads;
+        hybrid_.num_key_value_heads = config_.num_key_value_heads;
+        hybrid_.attention_head_dim = config_.head_dim;
+        hybrid_.rms_norm_eps = static_cast<float>(config_.rms_norm_eps);
+        hybrid_.rope_theta = static_cast<float>(config_.rope_theta);
+        hybrid_.partial_rotary_factor = 1.0f;
+        hybrid_.tie_word_embeddings = config_.tie_word_embeddings;
+        hybrid_.layer_types.assign(config_.num_hidden_layers, 1);
+        hybrid_.stop_tokens = config_.stop_tokens;
+        hybrid_.declared_model_type = "muse_glimmer";
+        geometry_.hidden_size = config_.hidden_size;
+        geometry_.vocab_size = config_.vocab_size;
+        geometry_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+    }
+
+    const ModelCapabilities& capabilities() const noexcept override { return caps_; }
+    const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
+    ModelFamily family() const noexcept override { return ModelFamily::MuseGlimmer; }
+    bool runs_grouped_experts() const noexcept override { return false; }
+    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
+        return hybrid_;
+    }
+
+    std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
+        return make_hybrid_state_specs(hybrid_);
+    }
+
+    ModelMemoryReport memory_report() const noexcept override { return {}; }
+
+    shelf::weights::Exl3LinearShape exl3_linear_shape() const override {
+        shelf::weights::Exl3LinearShape shape;
+        shelf::weights::note_exl3_int8_decode_accum(weights_.lm_head, shape);
+        for (const auto& layer : weights_.layers) {
+            for (const auto* w : {&layer.q_proj, &layer.k_proj, &layer.v_proj,
+                                  &layer.attn_gate_proj, &layer.o_proj,
+                                  &layer.mlp_gate_proj, &layer.mlp_up_proj,
+                                  &layer.mlp_down_proj}) {
+                shelf::weights::note_exl3_linear(*w, shape);
+            }
+        }
+        return shape;
+    }
+
+    std::vector<weights::FormatWorkspaceRequirement> workspace_requirements(
+        std::uint32_t max_batch_rows) const override {
+        std::vector<weights::FormatWorkspaceRequirement> out;
+        merge_workspace_req(out, weights_.lm_head, max_batch_rows);
+        for (const auto& layer : weights_.layers) {
+            for (const auto* w : {&layer.q_proj, &layer.k_proj, &layer.v_proj,
+                                  &layer.attn_gate_proj, &layer.o_proj,
+                                  &layer.mlp_gate_proj, &layer.mlp_up_proj,
+                                  &layer.mlp_down_proj}) {
+                merge_workspace_req(out, *w, max_batch_rows);
+            }
+        }
+        return out;
+    }
+
+    Result<runtime::ModelDefinition> build_model_definition(
+        const runtime::ExecutorConfig& config) const override {
+        if (config.tp != nullptr ||
+            config.emit_normed_token_hidden || config.external_hidden_input) {
+            return Status::unsupported(
+                "muse_glimmer: requested executor mode is not supported", __FILE__, __LINE__);
+        }
+        return shelf::muse_glimmer::build_model_definition(
+            config_, weights_, config, exl3_linear_shape());
+    }
+
+    const weights::MatrixWeight& embed_tokens() const noexcept override {
+        return weights_.embed_tokens;
+    }
+    const weights::MatrixWeight& lm_head() const noexcept override {
+        return weights_.lm_head;
+    }
+
+    std::uint32_t effective_attention_layers(std::uint32_t) const noexcept override {
+        return static_cast<std::uint32_t>(config_.num_hidden_layers);
+    }
+
+    std::uint32_t effective_gdn_layers(std::uint32_t) const noexcept override {
+        return 0u;
+    }
+
+private:
+    shelf::muse_glimmer::Config config_;
+    shelf::qwen_hybrid::QwenHybridConfig hybrid_;
+    shelf::muse_glimmer::ModelWeights weights_;
+    ModelCapabilities caps_{};
+    runtime::ModelGeometry geometry_{};
+};
+
 Result<std::optional<runtime::EffectiveRopeProfile>> resolve_qwen_rope(
     const std::string& model_dir,
     const std::string& rope_factor,
@@ -1475,6 +1605,87 @@ Status hunyuan_select_tp(const std::string&, runtime::TpCoordinatorConfig&) {
 Result<AutoParallelConfig> hunyuan_resolve_auto_parallel(const std::string&, std::uint32_t) {
     return Status::unsupported(
         "hunyuan_v1_dense does not support multi-GPU TP; use a single --device",
+        __FILE__, __LINE__);
+}
+
+bool muse_glimmer_matches(const ConfigJsonDocument& doc) {
+    const std::string mt = json_string_or(doc.root, "model_type");
+    if (mt == "muse_glimmer" || mt == "muse_glimmer_text") return true;
+    if (doc.root.contains("text_config") && doc.root["text_config"].is_object()) {
+        const std::string tmt = json_string_or(doc.root["text_config"], "model_type");
+        if (tmt == "muse_glimmer_text" || tmt == "muse_glimmer") return true;
+    }
+    return false;
+}
+
+Result<ModelProbeResult> muse_glimmer_probe(const std::string& model_dir, const ConfigJsonDocument&) {
+    auto cfg = shelf::muse_glimmer::read_config(model_dir);
+    if (!cfg.ok()) return cfg.status();
+    ModelProbeResult res;
+    res.capabilities = make_muse_glimmer_capabilities(cfg.value());
+    res.model_class = ModelClass::MuseGlimmer;
+    res.geometry.hidden_size = cfg.value().hidden_size;
+    res.geometry.vocab_size = cfg.value().vocab_size;
+    res.geometry.num_layers = static_cast<std::uint32_t>(cfg.value().num_hidden_layers);
+    shelf::qwen_hybrid::QwenHybridConfig hybrid;
+    hybrid.num_hidden_layers = cfg.value().num_hidden_layers;
+    hybrid.layer_types.assign(cfg.value().num_hidden_layers, 1);
+    res.required_states = make_hybrid_state_specs(hybrid);
+    return res;
+}
+
+Result<std::optional<runtime::EffectiveRopeProfile>> muse_glimmer_resolve_rope(
+    const std::string& model_dir,
+    const std::string& rope_factor,
+    std::uint32_t max_seq_len) {
+    if (rope_factor != "auto") {
+        return Status::invalid_argument(
+            "muse_glimmer: --rope-factor override is not supported", __FILE__, __LINE__);
+    }
+    auto cfg = shelf::muse_glimmer::read_config(model_dir);
+    if (!cfg.ok()) return cfg.status();
+    if (cfg.value().max_position_embeddings > 0u &&
+        max_seq_len > cfg.value().max_position_embeddings) {
+        return Status::invalid_argument(
+            "muse_glimmer: --max-seq-len exceeds max_position_embeddings",
+            __FILE__, __LINE__);
+    }
+    return std::optional<runtime::EffectiveRopeProfile>{};
+}
+
+Result<std::unique_ptr<IModelInstance>> muse_glimmer_load(
+    const ModelLoadConfig& config,
+    gpu::GpuArena& arena,
+    weights::PinnedHostArena*,
+    hipStream_t stream) {
+    if (resolve_moe_cpu(config)) {
+        return Status::unsupported("CPU MoE requires a Qwen4Exp checkpoint", __FILE__, __LINE__);
+    }
+    if (config.load_embedded_drafter) {
+        return Status::unsupported("muse_glimmer has no MTP block", __FILE__, __LINE__);
+    }
+    auto cfg = shelf::muse_glimmer::read_config(config.model_dir);
+    if (!cfg.ok()) return cfg.status();
+    shelf::muse_glimmer::LoadOptions opts;
+    opts.verify_quantized_payload_crc = config.verify_payload_crc;
+    if (const auto lm_int8 = resolve_lm_head_int8(config); lm_int8.has_value()) {
+        opts.quantize_lm_head_int8_w32 = *lm_int8;
+    }
+    auto weights = shelf::muse_glimmer::load_weights(
+        config.model_dir, cfg.value(), arena, stream, opts);
+    if (!weights.ok()) return weights.status();
+    return std::unique_ptr<IModelInstance>(
+        std::make_unique<MuseGlimmerInstance>(cfg.release(), weights.release()));
+}
+
+Status muse_glimmer_select_tp(const std::string&, runtime::TpCoordinatorConfig&) {
+    return Status::unsupported("muse_glimmer: multi-GPU TP is not supported",
+                               __FILE__, __LINE__);
+}
+
+Result<AutoParallelConfig> muse_glimmer_resolve_auto_parallel(const std::string&, std::uint32_t) {
+    return Status::unsupported(
+        "muse_glimmer does not support multi-GPU TP; use a single --device",
         __FILE__, __LINE__);
 }
 
@@ -1759,6 +1970,16 @@ const ModelDescriptor kHunyuanDenseDescriptor{
     &hunyuan_resolve_auto_parallel,
 };
 
+const ModelDescriptor kMuseGlimmerDescriptor{
+    "muse_glimmer",
+    &muse_glimmer_matches,
+    &muse_glimmer_probe,
+    &muse_glimmer_resolve_rope,
+    &muse_glimmer_load,
+    &muse_glimmer_select_tp,
+    &muse_glimmer_resolve_auto_parallel,
+};
+
 const ModelDescriptor kPlamo3Descriptor{
     "plamo3",
     &plamo3_matches,
@@ -1794,6 +2015,7 @@ const ModelDescriptor kQwen35DenseDescriptor{
 const std::vector<const ModelDescriptor*>& registered_model_descriptors() {
     static const std::vector<const ModelDescriptor*> kDescriptors = {
         &kHunyuanDenseDescriptor,
+        &kMuseGlimmerDescriptor,
         &kPlamo3Descriptor,
         &kQwen4Descriptor,
         &kQwen35DenseDescriptor,
@@ -1864,6 +2086,10 @@ ModelCapabilities default_capabilities_for_class(ModelClass model_class) {
         case ModelClass::HunyuanDense: {
             shelf::hunyuan_dense::Config cfg{};
             return make_hunyuan_dense_capabilities(cfg);
+        }
+        case ModelClass::MuseGlimmer: {
+            shelf::muse_glimmer::Config cfg{};
+            return make_muse_glimmer_capabilities(cfg);
         }
     }
     return make_qwen35_dense_capabilities(false);

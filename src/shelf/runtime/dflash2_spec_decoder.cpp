@@ -536,35 +536,37 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
             }
 
             const uint64_t states = pool_view.num_gdn_states;
-            const uint64_t log_rows = config.compact_log_rows();
-            const uint64_t vdim =
-                static_cast<uint64_t>(pool_view.num_v_heads) * pool_view.head_v;
-            const uint64_t qkdim = pool_view.num_v_heads * pool_view.head_k;
-            const uint64_t dper = log_rows * vdim;
-            const uint64_t kper = log_rows * qkdim;
-            const uint64_t aper = log_rows * pool_view.num_v_heads;
-            auto d_alloc = rank_arena.allocate_aligned(states * dper * sizeof(float), 256u);
-            if (!d_alloc.ok()) {
-                (void)shutdown_dflash2_spec_workspace(workspace);
-                return d_alloc.status();
+            if (states > 0u) {
+                const uint64_t log_rows = config.compact_log_rows();
+                const uint64_t vdim =
+                    static_cast<uint64_t>(pool_view.num_v_heads) * pool_view.head_v;
+                const uint64_t qkdim = pool_view.num_v_heads * pool_view.head_k;
+                const uint64_t dper = log_rows * vdim;
+                const uint64_t kper = log_rows * qkdim;
+                const uint64_t aper = log_rows * pool_view.num_v_heads;
+                auto d_alloc = rank_arena.allocate_aligned(states * dper * sizeof(float), 256u);
+                if (!d_alloc.ok()) {
+                    (void)shutdown_dflash2_spec_workspace(workspace);
+                    return d_alloc.status();
+                }
+                g.compact_delta = static_cast<float*>(d_alloc.release().data());
+                auto k_alloc = rank_arena.allocate_aligned(states * kper * sizeof(float), 256u);
+                if (!k_alloc.ok()) {
+                    (void)shutdown_dflash2_spec_workspace(workspace);
+                    return k_alloc.status();
+                }
+                g.compact_k = static_cast<float*>(k_alloc.release().data());
+                auto a_alloc = rank_arena.allocate_aligned(states * aper * sizeof(float), 256u);
+                if (!a_alloc.ok()) {
+                    (void)shutdown_dflash2_spec_workspace(workspace);
+                    return a_alloc.status();
+                }
+                g.compact_a = static_cast<float*>(a_alloc.release().data());
+                g.compact_delta_layer_stride = dper;
+                g.compact_k_layer_stride = kper;
+                g.compact_a_layer_stride = aper;
+                workspace.gdn_compact_bytes = states * (dper + kper + aper) * sizeof(float);
             }
-            g.compact_delta = static_cast<float*>(d_alloc.release().data());
-            auto k_alloc = rank_arena.allocate_aligned(states * kper * sizeof(float), 256u);
-            if (!k_alloc.ok()) {
-                (void)shutdown_dflash2_spec_workspace(workspace);
-                return k_alloc.status();
-            }
-            g.compact_k = static_cast<float*>(k_alloc.release().data());
-            auto a_alloc = rank_arena.allocate_aligned(states * aper * sizeof(float), 256u);
-            if (!a_alloc.ok()) {
-                (void)shutdown_dflash2_spec_workspace(workspace);
-                return a_alloc.status();
-            }
-            g.compact_a = static_cast<float*>(a_alloc.release().data());
-            g.compact_delta_layer_stride = dper;
-            g.compact_k_layer_stride = kper;
-            g.compact_a_layer_stride = aper;
-            workspace.gdn_compact_bytes = states * (dper + kper + aper) * sizeof(float);
         }
 
         auto req_alloc = rank_arena.allocate_aligned(
@@ -3317,6 +3319,9 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     context.compact[r].delta_layer_stride, context.compact[r].k_layer_stride,
                     context.compact[r].a_layer_stride);
                 const auto advance_log = [&](uint32_t rows) {
+                    if (compact.delta == nullptr || compact.k == nullptr || compact.a == nullptr) {
+                        return;
+                    }
                     const auto& layout = state.pool->layout();
                     const std::size_t heads = static_cast<std::size_t>(rows) * layout.num_v_heads;
                     compact.delta += heads * layout.head_v;

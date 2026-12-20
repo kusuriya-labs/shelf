@@ -107,6 +107,7 @@ struct PhysicalElementwiseLaunch {
     uint32_t features_b = 0;
     uint32_t aux = 0;
     float scalar_a = 0.0f;
+    float scalar_b = 0.0f;
     uint32_t grid_x = 0;
     uint32_t grid_y = 0;
     uint32_t workgroup = 0;

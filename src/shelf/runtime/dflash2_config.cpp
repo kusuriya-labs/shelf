@@ -248,6 +248,47 @@ Result<DFlash2Config> read_dflash2_config(const std::string& model_dir) {
             "read_dflash2_config: tie_word_embeddings must be false for the drafter");
     }
 
+    auto read_opt_float = [&](const char* key, float& out, bool& present) -> Status {
+        const nlohmann::json* src = nullptr;
+        if (dc.contains(key) && !dc.at(key).is_null()) src = &dc.at(key);
+        else if (root.contains(key) && !root.at(key).is_null()) src = &root.at(key);
+        if (src == nullptr) return Status::make_ok();
+        if (!src->is_number()) {
+            return config_error(std::string(kWhere) + ": key '" + key + "' is not a number");
+        }
+        out = src->get<float>();
+        present = true;
+        return Status::make_ok();
+    };
+    {
+        Status st = read_opt_float("output_multiplier", c.output_multiplier, c.has_output_multiplier);
+        if (!st.ok()) return st;
+        st = read_opt_float("final_logit_softcapping", c.final_logit_softcapping,
+                            c.has_final_logit_softcapping);
+        if (!st.ok()) return st;
+        const nlohmann::json* mode_src = nullptr;
+        if (dc.contains("selector_softcap_mode") && !dc.at("selector_softcap_mode").is_null()) {
+            mode_src = &dc.at("selector_softcap_mode");
+        } else if (root.contains("selector_softcap_mode") &&
+                   !root.at("selector_softcap_mode").is_null()) {
+            mode_src = &root.at("selector_softcap_mode");
+        }
+        if (mode_src != nullptr) {
+            if (!mode_src->is_string()) {
+                return config_error("read_dflash2_config: selector_softcap_mode is not a string");
+            }
+            const std::string mode = mode_src->get<std::string>();
+            if (mode == "after_correction") {
+                c.selector_softcap_after_correction = true;
+            } else if (mode == "before_correction") {
+                c.selector_softcap_after_correction = false;
+            } else {
+                return config_error(
+                    "read_dflash2_config: unsupported selector_softcap_mode '" + mode + "'");
+            }
+        }
+    }
+
     return c;
 }
 

@@ -82,7 +82,9 @@ bool tiled_prefill_supported(const ::shelf::kernel::PagedAttentionCommonArgs& c,
     return c.tree_anc_offsets == nullptr &&
            (c.head_dim == 256u ||
             (c.head_dim == 128u && c.rows >= kPrefillKernelMinRows &&
-             kv_dtype == ::shelf::kernel::KVCacheDType::BF16));
+             (kv_dtype == ::shelf::kernel::KVCacheDType::BF16 ||
+              kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3 ||
+              kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4)));
 }
 
 bool should_use_paged_attention_prefill(uint32_t rows, const HostExecutionContext& ctx) {
@@ -280,6 +282,7 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args(
     c.elems_per_page = epp;
     c.elems_per_layer = epl;
     c.scale = b.scalar_a;
+    c.sliding_window = b.flags;
     if (b.input_count == 2u && !ctx.block_mask_all_ones) {
         if (b.rotary_dim == 0u || (b.rotary_dim & (b.rotary_dim - 1u)) != 0u)
             return Status::invalid_state(

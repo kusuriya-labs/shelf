@@ -3,6 +3,7 @@
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
+#include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
@@ -83,6 +84,8 @@ ModelFamily model_family(const LoadedModelWeights& loaded) noexcept {
         return ModelFamily::Inkling2;
     if (std::holds_alternative<shelf::hunyuan_dense::ModelWeights>(loaded))
         return ModelFamily::HunyuanDense;
+    if (std::holds_alternative<shelf::muse_glimmer::ModelWeights>(loaded))
+        return ModelFamily::MuseGlimmer;
     if (std::holds_alternative<shelf::plamo3::ModelWeights>(loaded)) return ModelFamily::Plamo3;
     return ModelFamily::Dense;
 }
@@ -101,6 +104,8 @@ ModelFamily family_of(const ModelClassification& classification) noexcept {
             return ModelFamily::Inkling2;
         case CheckpointContract::Mistral5:
             return ModelFamily::Mistral5;
+        case CheckpointContract::MuseGlimmer:
+            return ModelFamily::MuseGlimmer;
         case CheckpointContract::Qwen35Dense:
             break;
     }
@@ -126,6 +131,16 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
         if (!config.ok()) return config.status();
         classification.architecture = ModelArchitecture::HunyuanDense;
         classification.checkpoint = CheckpointContract::HunyuanDense;
+        classification.ffn = FfnKind::Dense;
+        return classification;
+    }
+    auto muse = shelf::muse_glimmer::is_muse_glimmer_config(model_dir);
+    if (!muse.ok()) return muse.status();
+    if (muse.value()) {
+        auto config = shelf::muse_glimmer::read_config(model_dir);
+        if (!config.ok()) return config.status();
+        classification.architecture = ModelArchitecture::MuseGlimmer;
+        classification.checkpoint = CheckpointContract::MuseGlimmer;
         classification.ffn = FfnKind::Dense;
         return classification;
     }
@@ -227,6 +242,20 @@ Result<LoadedModelWeights> load_model_weights(
             load_opts.verify_quantized_payload_crc = options.verify_quantized_payload_crc;
             load_opts.quantize_lm_head_int8_w32 = options.quantize_lm_head_int8_w32;
             auto weights = shelf::hunyuan_dense::load_weights(
+                model_dir, config.value(), arena, stream, load_opts);
+            if (!weights.ok()) return weights.status();
+            return LoadedModelWeights{weights.release()};
+        }
+        case ModelFamily::MuseGlimmer: {
+            if (options.load_mtp_layers || options.weights.partition_plan ||
+                !options.load_embedding || !options.load_lm_head || !options.load_final_norm)
+                return Status::unsupported("muse_glimmer: MTP and tensor parallel loading are not supported", __FILE__, __LINE__);
+            auto config = shelf::muse_glimmer::read_config(model_dir);
+            if (!config.ok()) return config.status();
+            shelf::muse_glimmer::LoadOptions load_opts;
+            load_opts.verify_quantized_payload_crc = options.verify_quantized_payload_crc;
+            load_opts.quantize_lm_head_int8_w32 = options.quantize_lm_head_int8_w32;
+            auto weights = shelf::muse_glimmer::load_weights(
                 model_dir, config.value(), arena, stream, load_opts);
             if (!weights.ok()) return weights.status();
             return LoadedModelWeights{weights.release()};

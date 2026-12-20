@@ -168,6 +168,12 @@ Status spec_gdn_snapshot(
     std::size_t recurrent_bytes,
     hipStream_t stream) {
 
+    if (pool.max_sequences() > 0u && pool.num_gdn_states() == 0u) {
+        if (slot >= pool.max_sequences()) {
+            return Status::out_of_range("spec_gdn_snapshot slot out of range", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
     if (conv_dst == nullptr || recurrent_dst == nullptr) {
         return Status::invalid_argument("spec_gdn_snapshot outputs are null", __FILE__, __LINE__);
     }
@@ -201,6 +207,12 @@ Status spec_gdn_restore(
     std::size_t recurrent_bytes,
     hipStream_t stream) {
 
+    if (pool.max_sequences() > 0u && pool.num_gdn_states() == 0u) {
+        if (slot >= pool.max_sequences()) {
+            return Status::out_of_range("spec_gdn_restore slot out of range", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
     if (conv_src == nullptr || recurrent_src == nullptr) {
         return Status::invalid_argument("spec_gdn_restore inputs are null", __FILE__, __LINE__);
     }
@@ -232,6 +244,12 @@ Status spec_gdn_snapshot_conv(
     void* conv_dst,
     std::size_t conv_bytes,
     hipStream_t stream) {
+    if (pool.max_sequences() > 0u && pool.num_gdn_states() == 0u) {
+        if (slot >= pool.max_sequences()) {
+            return Status::out_of_range("spec_gdn_snapshot_conv slot out of range", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
     if (conv_dst == nullptr) {
         return Status::invalid_argument("spec_gdn_snapshot_conv output is null", __FILE__, __LINE__);
     }
@@ -256,6 +274,12 @@ Status spec_gdn_restore_conv(
     const void* conv_src,
     std::size_t conv_bytes,
     hipStream_t stream) {
+    if (pool.max_sequences() > 0u && pool.num_gdn_states() == 0u) {
+        if (slot >= pool.max_sequences()) {
+            return Status::out_of_range("spec_gdn_restore_conv slot out of range", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
     if (conv_src == nullptr) {
         return Status::invalid_argument("spec_gdn_restore_conv input is null", __FILE__, __LINE__);
     }

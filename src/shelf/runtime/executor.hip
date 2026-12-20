@@ -3896,7 +3896,7 @@ Result<Executor> create_executor_from_plan(
     }
     if (kv_pool.dtype() == KVCacheDType::ROTG4) {
         if (!::shelf::kernel::rotg4_format_valid(kv_pool.rotg4_format()) ||
-            kv_pool.head_dim() != 256u) {
+            !::shelf::kernel::rotg4_head_dim_supported(kv_pool.head_dim())) {
             return Status::invalid_state(
                 "RotG4 KV pool format or head dimension is invalid",
                 __FILE__, __LINE__);
@@ -3920,9 +3920,10 @@ Result<Executor> create_executor_from_plan(
     }
 
     const std::uint32_t kv_head_dim = plan.config.kv.head_dim;
-    if (kv_pool.dtype() == KVCacheDType::ROTG4 && kv_head_dim != 256u) {
+    if (kv_pool.dtype() == KVCacheDType::ROTG4 &&
+        !::shelf::kernel::rotg4_head_dim_supported(kv_head_dim)) {
         return Status::unsupported(
-            "RotG4 KV cache requires head_dim 256",
+            "RotG4 KV cache requires head_dim 128 or 256",
             __FILE__, __LINE__);
     }
     if (config.validate_geometry) {

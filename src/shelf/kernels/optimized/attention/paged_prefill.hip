@@ -379,9 +379,15 @@ void attention_paged_prefill_bf16_body(
 
     const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer;
     const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
+    const uint32_t row0_vis = a.row_positions[row0] + 1u;
+    const uint32_t min_pos_tile =
+        (a.sliding_window != 0u && row0_vis > a.sliding_window)
+            ? (row0_vis - a.sliding_window)
+            : 0u;
+    const uint32_t page_begin_idx = (kMode == 3u) ? 0u : (min_pos_tile / kPageTokens);
     uint32_t vbuf_toggle = 0u;
 
-    for (uint32_t page_index = 0u; page_index < page_count; ++page_index) {
+    for (uint32_t page_index = page_begin_idx; page_index < page_count; ++page_index) {
         const uint32_t page = kMode == 3u ? page_index : block_table[page_index];
         if constexpr (kMode != 3u) {
             if (page >= a.num_pages) {
@@ -391,6 +397,9 @@ void attention_paged_prefill_bf16_body(
         }
         const uint32_t page_start = (kMode == 3u ? kv_block_start : 0u) +
             page_index * kPageTokens;
+        if constexpr (kMode == 3u) {
+            if (page_start + kPageTokens <= min_pos_tile) continue;
+        }
         uint32_t tokens_here = visible_max - page_start;
         if (tokens_here > kPageTokens) tokens_here = kPageTokens;
         if (page_filter && !paged_page_selected(s.page_bits, page_index)) continue;
@@ -423,8 +432,8 @@ void attention_paged_prefill_bf16_body(
             *reinterpret_cast<uint4*>(&s.v_page[vbuf][t][c * 8u]) = vv;
         };
         if constexpr (kMode == 2u) {
-            const uint32_t k_slot_bytes = rotg4_k_slot_bytes(rotg4_format);
-            const uint32_t v_slot_bytes = rotg4_v_slot_bytes(rotg4_format);
+            const uint32_t k_slot_bytes = rotg4_k_slot_bytes(rotg4_format, kHeadDim);
+            const uint32_t v_slot_bytes = rotg4_v_slot_bytes(rotg4_format, kHeadDim);
             const uint32_t vram_pages =
                 vram_num_pages != 0u ? vram_num_pages : a.num_pages;
             const bool is_host = (k_host_pool != nullptr && v_host_pool != nullptr &&
@@ -440,10 +449,11 @@ void attention_paged_prefill_bf16_body(
                 static_cast<uint64_t>(sink_slot_tokens) * sink_elems_tok;
             const uint64_t sink_elems_layer =
                 static_cast<uint64_t>(sink_slots) * sink_elems_slot;
+            constexpr uint32_t kElems = kHeadDim / 32u;
             for (uint32_t token = warp; token < kPageTokens; token += kWaves) {
                 const bool active = token < tokens_here;
-                float kval[8]{};
-                float vval[8]{};
+                float kval[kElems]{};
+                float vval[kElems]{};
                 if (active) {
                     const uint32_t pos = page_start + token;
                     const uint32_t sid =
@@ -457,9 +467,9 @@ void attention_paged_prefill_bf16_body(
                             static_cast<uint64_t>(a.layer) * sink_elems_layer +
                             static_cast<uint64_t>(sid) * sink_elems_slot +
                             static_cast<uint64_t>(token) * sink_elems_tok +
-                            static_cast<uint64_t>(kv_head) * kHeadDim + lane * 8u;
+                            static_cast<uint64_t>(kv_head) * kHeadDim + lane * kElems;
                         #pragma unroll
-                        for (uint32_t e = 0u; e < 8u; ++e) {
+                        for (uint32_t e = 0u; e < kElems; ++e) {
                             kval[e] = __half2float(__ushort_as_half(k_sink_pool[soff + e]));
                             vval[e] = __half2float(__ushort_as_half(v_sink_pool[soff + e]));
                         }
@@ -469,15 +479,25 @@ void attention_paged_prefill_bf16_body(
                             kv_head;
                         const uint8_t* ks = k_base + vector * k_slot_bytes;
                         const uint8_t* vs = v_base + vector * v_slot_bytes;
-                        detail::rotg4::decode_rotg4_rot8(ks, rotg4_format.k_bits, lane, kval);
-                        detail::rotg4::decode_rotg4_rot8(vs, rotg4_format.v_bits, lane, vval);
+                        if constexpr (kHeadDim == 128u) {
+                            detail::rotg4::decode_rotg4_128_rot4(ks, rotg4_format.k_bits, lane, kval);
+                            detail::rotg4::decode_rotg4_128_rot4(vs, rotg4_format.v_bits, lane, vval);
+                        } else {
+                            detail::rotg4::decode_rotg4_rot8(ks, rotg4_format.k_bits, lane, kval);
+                            detail::rotg4::decode_rotg4_rot8(vs, rotg4_format.v_bits, lane, vval);
+                        }
                     }
-                    detail::rotg4::wht32_warp(kval, lane);
-                    detail::rotg4::wht32_warp(vval, lane);
+                    if constexpr (kHeadDim == 128u) {
+                        detail::rotg4::wht128_warp(kval, lane);
+                        detail::rotg4::wht128_warp(vval, lane);
+                    } else {
+                        detail::rotg4::wht32_warp(kval, lane);
+                        detail::rotg4::wht32_warp(vval, lane);
+                    }
                 }
                 #pragma unroll
-                for (uint32_t e = 0u; e < 8u; ++e) {
-                    const uint32_t dimension = lane * 8u + e;
+                for (uint32_t e = 0u; e < kElems; ++e) {
+                    const uint32_t dimension = lane * kElems + e;
                     s.k_page[token][dimension] = active
                         ? f2bf(kval[e] * detail::rotg4::sign_of(dimension, detail::rotg4::kSaltKQ))
                         : static_cast<unsigned short>(0u);
@@ -540,13 +560,17 @@ void attention_paged_prefill_bf16_body(
                     sb += s.s_part[pmt][kh][rr][tb];
                 }
                 const uint32_t visr = s.vis[r];
+                const uint32_t min_pos_r =
+                    (a.sliding_window != 0u && visr > a.sliding_window)
+                        ? (visr - a.sliding_window)
+                        : 0u;
                 const uint32_t tok_a = page_start + ta;
                 const uint32_t tok_b = page_start + tb;
                 const uint32_t mask_row = row0 + r;
-                const bool va = tok_a < visr &&
+                const bool va = tok_a < visr && tok_a >= min_pos_r &&
                     paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
                                         a.mask_block_shift, mask_row, tok_a);
-                const bool vb = tok_b < visr &&
+                const bool vb = tok_b < visr && tok_b >= min_pos_r &&
                     paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
                                         a.mask_block_shift, mask_row, tok_b);
                 sa = va ? sa * scale : -FLT_MAX;
@@ -1030,8 +1054,12 @@ void attention_paged_prefill_bf16_hd256_fast(
                 const uint32_t r = sm_r_base + e;
                 const uint32_t local_r = 4u * sm_hi + e;
                 const uint32_t visr = s.vis[r];
-                bool ok0 = t_a < visr;
-                bool ok1 = has_p1 && (t_b < visr);
+                const uint32_t min_pos_r =
+                    (a.sliding_window != 0u && visr > a.sliding_window)
+                        ? (visr - a.sliding_window)
+                        : 0u;
+                bool ok0 = t_a < visr && t_a >= min_pos_r;
+                bool ok1 = has_p1 && (t_b < visr) && (t_b >= min_pos_r);
                 if constexpr (kMasked) {
                     const uint32_t mask_row = row0 + r;
                     ok0 = ok0 && paged_token_visible(
@@ -1222,9 +1250,9 @@ void attention_paged_prefill_bf16_hd256_fast(
 namespace { namespace v_prefill_rotg4 {
 
 using namespace v_prefill_bf16;
-constexpr uint32_t kHeadDim = 256u;
 constexpr uint32_t kTileRows = 32u;
 
+template <uint32_t kDim>
 __global__ __launch_bounds__(32)
 void attention_paged_prefill_rotg4_unpack_block(
     const PagedAttentionCommonArgs a,
@@ -1243,6 +1271,7 @@ void attention_paged_prefill_rotg4_unpack_block(
     const uint8_t* v_host_pool = nullptr,
     uint32_t vram_num_pages = 0u,
     uint32_t host_num_pages = 0u) {
+    constexpr uint32_t kElems = kDim / 32u;
     const uint32_t lane = threadIdx.x;
     const uint32_t token = blockIdx.x / a.kv_heads;
     const uint32_t kv_head = blockIdx.x % a.kv_heads;
@@ -1264,9 +1293,9 @@ void attention_paged_prefill_rotg4_unpack_block(
         }
     }
 
-    const uint32_t dimension_base = lane * 8u;
-    float kval[8]{};
-    float vval[8]{};
+    const uint32_t dimension_base = lane * kElems;
+    float kval[kElems]{};
+    float vval[kElems]{};
     if (active) {
         const uint32_t sid =
             (rotg4_format.sink_tokens > 0u && position < rotg4_format.sink_tokens &&
@@ -1275,7 +1304,7 @@ void attention_paged_prefill_rotg4_unpack_block(
                 ? page_sink_ids[page]
                 : 0xFFFFFFFFu;
         if (sid < sink_slots && k_sink_pool != nullptr && v_sink_pool != nullptr) {
-            const uint64_t sink_elems_tok = static_cast<uint64_t>(a.kv_heads) * kHeadDim;
+            const uint64_t sink_elems_tok = static_cast<uint64_t>(a.kv_heads) * kDim;
             const uint64_t sink_elems_slot =
                 static_cast<uint64_t>(sink_slot_tokens) * sink_elems_tok;
             const uint64_t sink_elems_layer =
@@ -1284,15 +1313,15 @@ void attention_paged_prefill_rotg4_unpack_block(
                 static_cast<uint64_t>(a.layer) * sink_elems_layer +
                 static_cast<uint64_t>(sid) * sink_elems_slot +
                 static_cast<uint64_t>(page_offset) * sink_elems_tok +
-                static_cast<uint64_t>(kv_head) * kHeadDim + dimension_base;
+                static_cast<uint64_t>(kv_head) * kDim + dimension_base;
             #pragma unroll
-            for (uint32_t e = 0u; e < 8u; ++e) {
+            for (uint32_t e = 0u; e < kElems; ++e) {
                 kval[e] = __half2float(__ushort_as_half(k_sink_pool[soff + e]));
                 vval[e] = __half2float(__ushort_as_half(v_sink_pool[soff + e]));
             }
         } else {
-            const uint32_t k_slot_bytes = rotg4_k_slot_bytes(rotg4_format);
-            const uint32_t v_slot_bytes = rotg4_v_slot_bytes(rotg4_format);
+            const uint32_t k_slot_bytes = rotg4_k_slot_bytes(rotg4_format, kDim);
+            const uint32_t v_slot_bytes = rotg4_v_slot_bytes(rotg4_format, kDim);
             const uint32_t vram_pages =
                 vram_num_pages != 0u ? vram_num_pages : a.num_pages;
             const bool is_host = (k_host_pool != nullptr && v_host_pool != nullptr &&
@@ -1305,22 +1334,36 @@ void attention_paged_prefill_rotg4_unpack_block(
                 static_cast<uint64_t>(a.layer) * vectors_per_layer +
                 (static_cast<uint64_t>(local_page) * kPageTokens + page_offset) * a.kv_heads +
                 kv_head;
-            detail::rotg4::decode_rotg4_rot8(
-                (is_host ? k_host_pool : k_code_pool) + vector * k_slot_bytes,
-                rotg4_format.k_bits, lane, kval);
-            detail::rotg4::decode_rotg4_rot8(
-                (is_host ? v_host_pool : v_code_pool) + vector * v_slot_bytes,
-                rotg4_format.v_bits, lane, vval);
+            if constexpr (kDim == 128u) {
+                detail::rotg4::decode_rotg4_128_rot4(
+                    (is_host ? k_host_pool : k_code_pool) + vector * k_slot_bytes,
+                    rotg4_format.k_bits, lane, kval);
+                detail::rotg4::decode_rotg4_128_rot4(
+                    (is_host ? v_host_pool : v_code_pool) + vector * v_slot_bytes,
+                    rotg4_format.v_bits, lane, vval);
+            } else {
+                detail::rotg4::decode_rotg4_rot8(
+                    (is_host ? k_host_pool : k_code_pool) + vector * k_slot_bytes,
+                    rotg4_format.k_bits, lane, kval);
+                detail::rotg4::decode_rotg4_rot8(
+                    (is_host ? v_host_pool : v_code_pool) + vector * v_slot_bytes,
+                    rotg4_format.v_bits, lane, vval);
+            }
         }
-        detail::rotg4::wht32_warp(kval, lane);
-        detail::rotg4::wht32_warp(vval, lane);
+        if constexpr (kDim == 128u) {
+            detail::rotg4::wht128_warp(kval, lane);
+            detail::rotg4::wht128_warp(vval, lane);
+        } else {
+            detail::rotg4::wht32_warp(kval, lane);
+            detail::rotg4::wht32_warp(vval, lane);
+        }
     }
 
     const size_t output =
-        (static_cast<size_t>(token) * a.kv_heads + kv_head) * kHeadDim +
+        (static_cast<size_t>(token) * a.kv_heads + kv_head) * kDim +
         dimension_base;
     #pragma unroll
-    for (uint32_t e = 0u; e < 8u; ++e) {
+    for (uint32_t e = 0u; e < kElems; ++e) {
         const uint32_t dimension = dimension_base + e;
         k_scratch[output + e] = active
             ? __float2bfloat16(kval[e] * detail::rotg4::sign_of(dimension, detail::rotg4::kSaltKQ))
@@ -1408,7 +1451,7 @@ hipError_t launch_attention_paged_prefill_rotg4(
     uint32_t vram_num_pages,
     uint32_t host_num_pages) {
     using namespace v_prefill_rotg4;
-    if (common.rows == 0u || common.head_dim != kHeadDim ||
+    if (common.rows == 0u || !rotg4_head_dim_supported(common.head_dim) ||
         common.page_tokens != kPageTokens || common.q_heads == 0u ||
         common.kv_heads == 0u || common.q_heads % common.kv_heads != 0u ||
         common.block_table_stride == 0u || common.num_pages == 0u ||
@@ -1418,6 +1461,15 @@ hipError_t launch_attention_paged_prefill_rotg4(
         !rotg4_format_valid(format))
         return hipErrorInvalidValue;
     const uint32_t tiles = (common.rows + kTileRows - 1u) / kTileRows;
+    if (common.head_dim == 128u) {
+        attention_paged_prefill_bf16_impl<2u, 128u, 32u>
+            <<<dim3(tiles, common.q_heads), kThreads, 0, stream>>>(
+                common, nullptr, nullptr, k_pool, v_pool, nullptr, nullptr, 0u,
+                k_sink_pool, v_sink_pool, page_sink_ids, sink_slots,
+                sink_slot_tokens, format, common.output, 0u, nullptr, nullptr,
+                k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
+        return hipGetLastError();
+    }
     attention_paged_prefill_bf16_impl<2u, 256u, 32u>
         <<<dim3(tiles, common.q_heads), kThreads, 0, stream>>>(
             common, nullptr, nullptr, k_pool, v_pool, nullptr, nullptr, 0u,
@@ -1445,7 +1497,7 @@ hipError_t launch_attention_paged_prefill_rotg4_splitkv(
     const uint8_t* v_host_pool,
     uint32_t vram_num_pages,
     uint32_t host_num_pages) {
-    if (common.rows == 0u || common.head_dim != v_prefill_rotg4::kHeadDim ||
+    if (common.rows == 0u || !rotg4_head_dim_supported(common.head_dim) ||
         common.page_tokens != v_prefill_bf16::kPageTokens ||
         common.q_heads == 0u || common.kv_heads == 0u ||
         common.q_heads % common.kv_heads != 0u ||
@@ -1477,9 +1529,38 @@ hipError_t launch_attention_paged_prefill_rotg4_splitkv(
     const uint32_t unpack_grid =
         kRotG4PrefillKvBlockTokens * common.kv_heads;
 
+    if (common.head_dim == 128u) {
+        const uint32_t tile_rows = common.rows <= 128u ? 32u : 64u;
+        const uint32_t tiles128 = (common.rows + tile_rows - 1u) / tile_rows;
+        const dim3 grid128(tiles128, common.q_heads);
+        for (uint32_t block_start = 0u; block_start < max_visible_tokens;
+             block_start += kRotG4PrefillKvBlockTokens) {
+            v_prefill_rotg4::attention_paged_prefill_rotg4_unpack_block<128u>
+                <<<unpack_grid, 32u, 0, stream>>>(
+                    common, k_pool, v_pool, k_sink_pool, v_sink_pool,
+                    page_sink_ids, sink_slots, sink_slot_tokens, format,
+                    block_start, k_scratch, v_scratch,
+                    k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
+            if (tile_rows == 32u) {
+                v_prefill_bf16::attention_paged_prefill_bf16_impl<3u, 128u, 32u>
+                    <<<grid128, v_prefill_bf16::kThreads, 0, stream>>>(
+                        common, k_scratch, v_scratch, nullptr, nullptr, nullptr, nullptr, 0u,
+                        nullptr, nullptr, nullptr, 0u, 0u, {}, common.output,
+                        block_start, state_max, state_sum);
+            } else {
+                v_prefill_bf16::attention_paged_prefill_bf16_impl<3u, 128u, 64u>
+                    <<<grid128, v_prefill_bf16::kThreads, 0, stream>>>(
+                        common, k_scratch, v_scratch, nullptr, nullptr, nullptr, nullptr, 0u,
+                        nullptr, nullptr, nullptr, 0u, 0u, {}, common.output,
+                        block_start, state_max, state_sum);
+            }
+        }
+        return hipGetLastError();
+    }
+
     for (uint32_t block_start = 0u; block_start < max_visible_tokens;
          block_start += kRotG4PrefillKvBlockTokens) {
-        v_prefill_rotg4::attention_paged_prefill_rotg4_unpack_block
+        v_prefill_rotg4::attention_paged_prefill_rotg4_unpack_block<256u>
             <<<unpack_grid, 32u, 0, stream>>>(
                 common, k_pool, v_pool, k_sink_pool, v_sink_pool,
                 page_sink_ids, sink_slots, sink_slot_tokens, format,
@@ -1767,8 +1848,14 @@ void attention_paged_prefill_fp8_impl(
 
     const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer;
     const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
+    const uint32_t row0_vis = a.row_positions[row0] + 1u;
+    const uint32_t min_pos_tile =
+        (a.sliding_window != 0u && row0_vis > a.sliding_window)
+            ? (row0_vis - a.sliding_window)
+            : 0u;
+    const uint32_t page_begin_idx = min_pos_tile / kPageTokens;
 
-    for (uint32_t page_index = 0u; page_index < page_count; ++page_index) {
+    for (uint32_t page_index = page_begin_idx; page_index < page_count; ++page_index) {
         const uint32_t page = block_table[page_index];
         if (page >= a.num_pages) {
             if constexpr (Pair) return;
@@ -1851,11 +1938,15 @@ void attention_paged_prefill_fp8_impl(
                     sb += h.s_part[pmt][kh][rr][tb];
                 }
                 const uint32_t visr = s.vis[r];
+                const uint32_t min_pos_r =
+                    (a.sliding_window != 0u && visr > a.sliding_window)
+                        ? (visr - a.sliding_window)
+                        : 0u;
                 const uint32_t mask_row = row0 + r;
-                const bool va = (page_start + ta) < visr && (Pair ||
+                const bool va = (page_start + ta) < visr && (page_start + ta) >= min_pos_r && (Pair ||
                     paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
                                         a.mask_block_shift, mask_row, page_start + ta));
-                const bool vb = (page_start + tb) < visr && (Pair ||
+                const bool vb = (page_start + tb) < visr && (page_start + tb) >= min_pos_r && (Pair ||
                     paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks,
                                         a.mask_block_shift, mask_row, page_start + tb));
                 const size_t sa_idx = scale_page_base + static_cast<size_t>(ta) * a.kv_heads + kv_head;

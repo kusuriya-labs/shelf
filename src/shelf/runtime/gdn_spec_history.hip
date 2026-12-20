@@ -36,6 +36,12 @@ Result<GdnSpecHistory> create_gdn_spec_history(
                                         __LINE__);
     }
     const GdnStatePoolDeviceView view = pool.device_view();
+    if (pool.max_sequences() > 0u && view.num_gdn_states == 0u) {
+        GdnSpecHistory empty;
+        empty.rows = rows;
+        empty.initialized = true;
+        return empty;
+    }
     if (view.conv_slot_stride == 0u || view.recurrent_slot_stride == 0u) {
         return Status::invalid_state("create_gdn_spec_history: pool geometry is zero", __FILE__,
                                      __LINE__);
@@ -86,7 +92,8 @@ GdnSpecHistoryDeviceView gdn_spec_history_view(
     const GdnSpecHistory& history,
     uint32_t capture_rows) noexcept {
     GdnSpecHistoryDeviceView view;
-    if (!history.initialized || capture_rows == 0u || capture_rows > history.rows) {
+    if (!history.initialized || capture_rows == 0u || capture_rows > history.rows ||
+        history.conv_state_bytes == 0u) {
         return view;
     }
     view.conv_history = history.conv.data<bf16_t>();
@@ -132,6 +139,7 @@ Status restore_gdn_spec_history(
         return Status::out_of_range("restore_gdn_spec_history: slot out of range", __FILE__,
                                     __LINE__);
     }
+    if (pool.num_gdn_states() == 0u) return Status::make_ok();
     const GdnStatePoolDeviceView view = pool.device_view();
     bf16_t* conv_dst = view.conv_base + static_cast<std::size_t>(slot) * view.conv_slot_stride;
     ::shelf::state::GdnStateScalar* rec_dst =
@@ -177,6 +185,7 @@ Status restore_gdn_spec_conv(
         return Status::out_of_range("restore_gdn_spec_conv: slot out of range", __FILE__,
                                     __LINE__);
     }
+    if (pool.num_gdn_states() == 0u) return Status::make_ok();
     const GdnStatePoolDeviceView view = pool.device_view();
     bf16_t* conv_dst = view.conv_base + static_cast<std::size_t>(slot) * view.conv_slot_stride;
     const bf16_t* conv_src =
@@ -249,6 +258,7 @@ Status restore_gdn_spec_conv_batch(
         return Status::invalid_state("restore_gdn_spec_conv_batch: not initialized",
                                      __FILE__, __LINE__);
     }
+    if (pool.max_sequences() > 0u && pool.num_gdn_states() == 0u) return Status::make_ok();
     const GdnStatePoolDeviceView view = pool.device_view();
     if (view.conv_base == nullptr || view.conv_slot_stride == 0u) {
         return Status::invalid_state("restore_gdn_spec_conv_batch: pool not initialized",
@@ -313,6 +323,13 @@ Status commit_gdn_compact_log(
     const int32_t* row_indices,
     uint32_t log_row_capacity,
     bool exact_replay) {
+    if (pool.max_sequences() > 0u && pool.num_gdn_states() == 0u) {
+        if (slot >= pool.max_sequences()) {
+            return Status::out_of_range("commit_gdn_compact_log: slot out of range", __FILE__,
+                                        __LINE__);
+        }
+        return Status::make_ok();
+    }
     if (log.delta == nullptr || log.k == nullptr || log.a == nullptr) {
         return Status::invalid_argument("commit_gdn_compact_log: log is null", __FILE__,
                                         __LINE__);
@@ -373,6 +390,7 @@ Status commit_gdn_compact_log_batch(
     hipStream_t stream,
     bool exact_replay) {
     if (batch.count == 0u) return Status::make_ok();
+    if (pool.max_sequences() > 0u && pool.num_gdn_states() == 0u) return Status::make_ok();
     if (batch.anchor_write && !exact_replay)
         return Status::invalid_argument("GDN anchor commit requires exact replay", __FILE__, __LINE__);
     if (log.delta == nullptr || log.k == nullptr || log.a == nullptr) {

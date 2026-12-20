@@ -597,6 +597,7 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
             } else if (kind == PrimitiveKind::SCALE) {
                 kid = KernelId::SCALE;
                 sa = node_as<ScaleNode>(node).scale;
+                sb = node_as<ScaleNode>(node).softcap;
             }
             DispatchBinding b = base_binding(kid);
             b.scalar_a = sa;
@@ -963,6 +964,7 @@ Status emit_node(Ctx& c, const PrimitiveGraphNode& node) {
                 1;
             b.group_size = n.attention.head_dim;
             b.rotary_dim = n.has_block_mask ? n.block_size : 0u;
+            b.flags = n.sliding_window;
             for (uint32_t i = 0; i < node.inputs.size() && i < kMaxIoSlots; ++i)
                 b.input_slots[i] = node.inputs[i].id;
             b.input_count = static_cast<uint32_t>(node.inputs.size());

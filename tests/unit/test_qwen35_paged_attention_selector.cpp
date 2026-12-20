@@ -106,9 +106,18 @@ int main() {
     check(sel(KVCacheDType::BF16, ValueDType::F32, 9, 4, 256, 16, 1, 16) ==
               PagedAttentionImplementation::Correctness,
           "bf16 q_heads not divisible by kv_heads -> Correctness");
-    check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 128, 16, 1, 16) ==
+    check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 64, 16, 1, 16) ==
               PagedAttentionImplementation::Correctness,
           "bf16 unknown head_dim -> Correctness");
+    check(sel(KVCacheDType::BF16, ValueDType::F32, 32, 2, 128, 16, 1, 16) ==
+              PagedAttentionImplementation::Optimized,
+          "bf16 head_dim 128 GQA 16:1 -> Optimized");
+    check(sel(KVCacheDType::FP8_E4M3, ValueDType::F32, 32, 2, 128, 16, 1, 16) ==
+              PagedAttentionImplementation::Optimized,
+          "fp8 head_dim 128 GQA 16:1 -> Optimized");
+    check(sel(KVCacheDType::ROTG4, ValueDType::F32, 32, 2, 128, 16, 1, 16) ==
+              PagedAttentionImplementation::Optimized,
+          "rotg4 head_dim 128 GQA 16:1 -> Optimized");
     check(sel(KVCacheDType::BF16, ValueDType::F32, 16, 4, 256, 32, 1, 16) ==
               PagedAttentionImplementation::Correctness,
           "bf16 unknown page_tokens -> Correctness");

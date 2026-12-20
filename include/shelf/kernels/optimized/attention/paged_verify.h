@@ -11,7 +11,8 @@ inline bool paged_verify_geometry(const PagedAttentionCommonArgs& a) {
                           ((a.q_heads == 12u || a.q_heads == 6u) && a.kv_heads == 1u);
     return a.rows >= 2u && a.rows <= 16u && heads_ok &&
            a.head_dim == 256u && a.page_tokens == 16u && a.output_dtype == PagedAttentionOutputDType::F32 &&
-           a.tree_anc_offsets == nullptr && a.tree_anc_positions == nullptr && a.block_mask == nullptr;
+           a.tree_anc_offsets == nullptr && a.tree_anc_positions == nullptr && a.block_mask == nullptr &&
+           a.sliding_window == 0u;
 }
 
 inline uint64_t paged_verify_workspace_bytes(uint32_t rows, uint32_t heads, uint32_t splits,

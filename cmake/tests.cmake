@@ -359,6 +359,13 @@ shelf_add_test(NAME test_plamo3_megakernel_contract SOURCE unit/test_plamo3_mega
 shelf_add_test(NAME test_hunyuan_dense_config SOURCE unit/test_hunyuan_dense_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen35_runtime)
 shelf_add_test(NAME test_hunyuan_dense_lowering SOURCE unit/test_hunyuan_dense_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
 shelf_add_test(NAME test_hunyuan_dense_megakernel SOURCE unit/test_hunyuan_dense_megakernel.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
+shelf_add_test(NAME test_muse_glimmer_config SOURCE unit/test_muse_glimmer_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen35_runtime)
+shelf_add_test(NAME test_muse_glimmer_lowering SOURCE unit/test_muse_glimmer_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
+add_test(NAME test_muse_glimmer_parity_gpu COMMAND shelf-gpu-test-runner
+    --gpu-count 1 --cost-gb 3 --timeout 420 --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
+    -- python3 "${_SHELF_TESTS_ROOT}/server/test_muse_glimmer_parity_gpu.py")
+set_tests_properties(test_muse_glimmer_parity_gpu PROPERTIES LABELS "gpu1;required"
+    ENVIRONMENT "SHELF_BUILD_DIR=${CMAKE_BINARY_DIR}" TIMEOUT 1200 SKIP_RETURN_CODE 77)
 shelf_add_test(NAME test_plamo_exl3_projection SOURCE kernels/linear/test_plamo_exl3_projection.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_fixedcost_hipfire_producer SOURCE kernels/linear/test_fixedcost_hipfire_producer.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_plamo_exl3_prefill SOURCE kernels/linear/test_plamo_exl3_prefill.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_gpu)

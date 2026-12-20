@@ -62,6 +62,8 @@ struct DFlash2ExecutorConfig {
     shelf::kernel::HeadScreenMode shared_head_screen_mode = shelf::kernel::HeadScreenMode::Off;
     uint32_t shared_head_screen_hot = 0;
     bool need_proposal_normalizers = true;
+    float target_output_multiplier = 1.0f;
+    float target_final_logit_softcapping = 0.0f;
     hipStream_t init_stream = nullptr;
 };
 
@@ -90,6 +92,9 @@ struct DFlash2Executor {
     uint32_t local_vocab = 0;
     bool proposal_sharded = false;
     bool need_proposal_normalizers = true;
+    float output_multiplier = 1.0f;
+    float final_logit_softcapping = 0.0f;
+    bool selector_softcap_after_correction = false;
     DFlash2ProposalDistributor* proposal_distributor = nullptr;
 
     gpu::Tensor target_concat;

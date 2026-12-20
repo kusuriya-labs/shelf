@@ -177,6 +177,37 @@ void shelf_scale_f32(ElementwiseArgs args) {
     }
 }
 
+extern "C" __global__ __launch_bounds__(256)
+void shelf_scale_softcap_f32(ElementwiseArgs args) {
+    const float* in = static_cast<const float*>(args.in0);
+    float* out = static_cast<float*>(args.out0);
+    const uint32_t features = args.features;
+    const float scale = args.scalar_a;
+    const float softcap = args.scalar_b;
+    const float inv_softcap = 1.0f / softcap;
+    const uint32_t row = elementwise_row();
+    if (row >= args.rows) return;
+    const uint32_t col0 = (blockIdx.x * blockDim.x + threadIdx.x) * kVec;
+    if (col0 >= features) return;
+    const float* in_row = in + static_cast<size_t>(row) * args.in0_row_stride;
+    float* out_row = out + static_cast<size_t>(row) * args.out0_row_stride;
+    if (col0 + kVec - 1u < features && aligned16(in_row + col0) && aligned16(out_row + col0)) {
+        const F4 x = load_f32x4(in_row + col0);
+        F4 y;
+        y.v[0] = softcap * tanhf((x.v[0] * scale) * inv_softcap);
+        y.v[1] = softcap * tanhf((x.v[1] * scale) * inv_softcap);
+        y.v[2] = softcap * tanhf((x.v[2] * scale) * inv_softcap);
+        y.v[3] = softcap * tanhf((x.v[3] * scale) * inv_softcap);
+        store_f32x4(out_row + col0, y);
+    } else {
+        for (uint32_t i = 0u; i < kVec; ++i) {
+            const uint32_t c = col0 + i;
+            if (c >= features) break;
+            out_row[c] = softcap * tanhf((in_row[c] * scale) * inv_softcap);
+        }
+    }
+}
+
 __global__ void shelf_sigmoid_f32(ElementwiseArgs args) {
     const uint32_t row = blockIdx.y + blockIdx.z * gridDim.y;
     if (row >= args.rows) return;
@@ -285,7 +316,8 @@ hipError_t launch_scale_bf16(
 hipError_t launch_scale_f32(
     const float* input, uint32_t input_row_stride,
     float* output, uint32_t output_row_stride,
-    uint32_t rows, uint32_t features, float scale, hipStream_t stream) {
+    uint32_t rows, uint32_t features, float scale, hipStream_t stream,
+    float softcap) {
     if (rows == 0u || features == 0u) return hipErrorInvalidValue;
     if (input == nullptr || output == nullptr) return hipErrorInvalidValue;
     ElementwiseArgs args{};
@@ -295,9 +327,14 @@ hipError_t launch_scale_f32(
     args.out0_row_stride = output_row_stride;
     args.features = features;
     args.scalar_a = scale;
+    args.scalar_b = softcap;
     args.rows = rows;
     const dim3 grid = elementwise_grid(features, rows);
-    shelf_scale_f32<<<grid, kThreads, 0, stream>>>(args);
+    if (softcap > 0.0f) {
+        shelf_scale_softcap_f32<<<grid, kThreads, 0, stream>>>(args);
+    } else {
+        shelf_scale_f32<<<grid, kThreads, 0, stream>>>(args);
+    }
     return hipGetLastError();
 }
 

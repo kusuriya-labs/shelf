@@ -82,6 +82,7 @@ struct ElementwiseArgs {
     uint32_t reserved = 0;
     float scalar_a = 0.0f;
     uint32_t rows = 0;
+    float scalar_b = 0.0f;
 };
 
 static_assert(sizeof(ElementwiseArgs) == 88);
@@ -153,7 +154,8 @@ hipError_t launch_mul_f32_f32_bf16(
 hipError_t launch_scale_f32(
     const float* input, uint32_t input_row_stride,
     float* output, uint32_t output_row_stride,
-    uint32_t rows, uint32_t features, float scale, hipStream_t stream);
+    uint32_t rows, uint32_t features, float scale, hipStream_t stream,
+    float softcap = 0.0f);
 
 hipError_t launch_scale_bf16(
     const bf16_t* input, uint32_t input_row_stride,

@@ -234,6 +234,7 @@ Result<PhysicalResolveStatus> resolve_unary_bf16_scale(
     out.rows = rows;
     out.features = in.feature_count;
     out.scalar_a = b.scalar_a;
+    out.scalar_b = b.scalar_b;
     fill_geometry(out);
     return select_profile(out);
 }
@@ -268,6 +269,7 @@ Result<PhysicalResolveStatus> resolve_unary_f32_scale(
     out.rows = rows;
     out.features = in.feature_count;
     out.scalar_a = b.scalar_a;
+    out.scalar_b = b.scalar_b;
     fill_geometry(out);
     return select_profile(out);
 }
@@ -522,7 +524,7 @@ hipError_t launch_elementwise_physical(const PhysicalElementwiseLaunch& d,
             return ::shelf::kernel::launch_scale_f32(
                 reinterpret_cast<const float*>(d.in0), d.in0_stride,
                 reinterpret_cast<float*>(d.out0), d.out0_stride, d.rows, d.features,
-                d.scalar_a, stream);
+                d.scalar_a, stream, d.scalar_b);
         case ElementwiseProfile::ScaleBf16:
             return ::shelf::kernel::launch_scale_bf16(
                 reinterpret_cast<const ::shelf::bf16_t*>(d.in0), d.in0_stride,
@@ -683,6 +685,7 @@ Result<PhysicalResolveStatus> resolve_elementwise_physical(
             auto in_res =
                 resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
             if (in_res.ok() && in_res.value().dtype == ValueDType::BF16) {
+                if (b.scalar_b > 0.0f) return PhysicalResolveStatus::NotApplicable;
                 auto dst = resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
                 if (dst.ok() && dst.value().dtype == ValueDType::F32) {
                     auto result = resolve_unary_bf16_to_f32(program, b, ctx,
