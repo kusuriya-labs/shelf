@@ -1628,7 +1628,7 @@ void test_6_draft_tree_d2(int dev) {
     constexpr uint32_t kE = krn::kQwen4_35bExperts;
     constexpr uint32_t kVocab = 64u;
     constexpr uint32_t kPageTokens = 16u;
-    constexpr uint32_t kNumPages = 4u;
+    constexpr uint32_t kNumPages = 5u;
     constexpr uint32_t kKvHeads = 2u;
     constexpr uint32_t kHeadDim = 256u;
     constexpr std::size_t kGuardBytes = 2u * 1024u * 1024u;
@@ -1751,7 +1751,7 @@ void test_6_draft_tree_d2(int dev) {
     auto* d_vs_pool = static_cast<float*>(dev_alloc(kv_scales * sizeof(float)));
     auto* d_bt = static_cast<uint32_t*>(dev_alloc(kNumPages * sizeof(uint32_t)));
 
-    std::array<uint32_t, kNumPages> h_bt{0u, 1u, 2u, 3u};
+    std::array<uint32_t, kNumPages> h_bt{0u, 1u, 2u, 3u, 4u};
     check(hipMemcpy(d_weights, h_weights.data(), sizeof(h_weights), hipMemcpyHostToDevice) == hipSuccess &&
           hipMemcpy(d_params, h_params.data(), sizeof(h_params), hipMemcpyHostToDevice) == hipSuccess &&
           hipMemcpy(d_bt, h_bt.data(), sizeof(h_bt), hipMemcpyHostToDevice) == hipSuccess,
@@ -1841,6 +1841,8 @@ void test_6_draft_tree_d2(int dev) {
         {"page_end_pos15", 15u, 0u, 0u},
         {"page_beg_pos16", 16u, 0u, 0u},
         {"window_sink_pos22", 22u, 4u, 12u},
+        {"single_split_pos63", 63u, 0u, 0u},
+        {"multi_split_pos64", 64u, 0u, 0u},
     };
 
     std::vector<::shelf::bf16_t> h_in3(3u * kW);

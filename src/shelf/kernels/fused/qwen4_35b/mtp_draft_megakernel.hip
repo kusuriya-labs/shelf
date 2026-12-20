@@ -1012,8 +1012,8 @@ __device__ __forceinline__ void qwen4_35b_mtp_draft_fp8_body(const Qwen4_35bMtpD
     // 6. Split-K FP8 Sliding-Window Paged Attention + Gate Sigmoid Multiply -> AttnGated
     {
         const uint32_t splits =
-            (m_count == 1u) ? ((in_args.positions[0] < 64u) ? 1u : 7u)
-                            : ((m_count == 2u) ? 3u : ((m_count <= 4u) ? 2u : 1u));
+            (kTreeD2 || m_count == 1u) ? ((in_args.positions[0] < 64u) ? 1u : 7u)
+                                      : ((m_count == 2u) ? 3u : ((m_count <= 4u) ? 2u : 1u));
         const uint32_t total_attn = m_count * kMtpQHeads * splits;
         float* partials = sc_f32(kQwen4_35bMtpAttnOffPartials);
 
