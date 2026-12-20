@@ -21,7 +21,7 @@ namespace {
 using namespace shelf;
 using namespace shelf::kernel;
 constexpr uint32_t H = 2560, Q = 3072, K = 512, I = 10240;
-constexpr uint32_t P = 16, Pages = 128, Layers = 8, Bytes = kPlamo3MegakernelWorkspaceBytes;
+constexpr uint32_t P = 16, Pages = 128, Layers = 8, Bytes = kPlamo3MegakernelWorkspaceBytes2b;
 constexpr uint32_t Widths[] = {Q, K, K, H, I, I, H};
 constexpr uint32_t InWidths[] = {H, H, H, Q, H, H, I};
 constexpr uint32_t NormWidths[] = {H, 128, 128, H, H, H};
@@ -218,6 +218,8 @@ int main() {
             runtime::WeightSlot weight{};
             weight.rows = Widths[j];
             weight.cols = InWidths[j];
+            weight.k_padded = weight.cols;
+            weight.exl3_layout_flags = runtime::kExl3LayoutLinearDense2b;
             std::vector<uint16_t> trellis(size_t(weight.rows) * weight.cols * bits / 16u);
             std::generate(trellis.begin(), trellis.end(), [&] { return uint16_t(rng()); });
             std::vector<uint16_t> suh(weight.cols), svh(weight.rows);
@@ -225,6 +227,7 @@ int main() {
             std::generate(svh.begin(), svh.end(), [&] { return 0x2200u + rng() % 1024u; });
             weight.format = quantization::WeightFormat::Exl3Mul24;
             weight.compute = quantization::ComputePolicy::Int8AccumI32;
+            weight.payload.exl3.ka = bits;
             weight.payload.exl3.codes = d.upload(trellis);
             weight.payload.exl3.suh = d.upload(suh);
             weight.payload.exl3.svh = d.upload(svh);
@@ -259,6 +262,7 @@ int main() {
     a.positions = pos_dev;
     a.slots = slot_dev;
     a.workspace = d.alloc<uint8_t>(Bytes);
+    a.workspace_bytes = Bytes;
     a.table = {d.upload(table), 2, Pages};
     a.kv = {d.upload(history), d.upload(history), P, Pages, Layers, 4, 128, K, P * K, Pages * P * K};
     a.error_word = err;

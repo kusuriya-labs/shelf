@@ -355,6 +355,7 @@ target_include_directories(test_bench_kv_tier_multi_turn PRIVATE "${CMAKE_SOURCE
 target_include_directories(test_bench_kv_tier_multi_turn SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_qwen35_config_tie SOURCE unit/test_qwen35_config_tie.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_plamo3_lowering SOURCE unit/test_plamo3_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
+shelf_add_test(NAME test_plamo3_megakernel_contract SOURCE unit/test_plamo3_megakernel_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
 shelf_add_test(NAME test_hunyuan_dense_config SOURCE unit/test_hunyuan_dense_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_qwen35_runtime)
 shelf_add_test(NAME test_hunyuan_dense_lowering SOURCE unit/test_hunyuan_dense_lowering.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models)
 shelf_add_test(NAME test_hunyuan_dense_megakernel SOURCE unit/test_hunyuan_dense_megakernel.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
@@ -362,6 +363,7 @@ shelf_add_test(NAME test_plamo_exl3_projection SOURCE kernels/linear/test_plamo_
 shelf_add_test(NAME test_fixedcost_hipfire_producer SOURCE kernels/linear/test_fixedcost_hipfire_producer.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_plamo_exl3_prefill SOURCE kernels/linear/test_plamo_exl3_prefill.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_plamo3_megakernel SOURCE unit/test_plamo3_megakernel.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_models shelf_inference_execution shelf_kernels_optimized shelf_gpu)
+shelf_add_test(NAME test_plamo3_megakernel_bf16 SOURCE unit/test_plamo3_megakernel_bf16.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_models shelf_inference_execution shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_qwen4_35b_megakernel SOURCE unit/test_qwen4_35b_megakernel.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 12 LIBRARIES shelf_qwen4 shelf_qwen35 shelf_inference_execution shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
 target_sources(test_qwen4_35b_megakernel PRIVATE
     unit/qwen4_megakernel/weights.hip
@@ -1267,6 +1269,7 @@ set_tests_properties(
     test_mtp_prefill_1tok
     test_hunyuan_dense_megakernel
     test_plamo3_megakernel
+    test_plamo3_megakernel_bf16
     test_qwen4_35b_megakernel
     test_qwen4_flashnext_megakernel
     test_qwen4_verify_routes
