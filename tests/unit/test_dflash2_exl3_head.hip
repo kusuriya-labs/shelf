@@ -57,6 +57,7 @@ int check_head() {
     executor.target_lm_head = &weight;
     executor.max_rows = rows;
     executor.local_vocab = n;
+    executor.lm_head_rows = weight.rows;
     executor.draft_rows = rows;
     executor.initialized = true;
     auto layout = shelf::runtime::Int8ActivationWorkspaceLayout::make(k, rows);
