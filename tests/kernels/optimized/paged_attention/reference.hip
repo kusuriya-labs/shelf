@@ -512,6 +512,24 @@ bool run_case(const Config& cfg, const char* label) {
         return false;
     }
 
+    const auto copy_output = [&](const void* src, std::vector<float>& dst) {
+        if (!cfg.out_bf16)
+            return hipMemcpy(dst.data(), src, q_elems * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
+        std::vector<uint16_t> bits(q_elems);
+        if (hipMemcpy(bits.data(), src, q_elems * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess)
+            return false;
+        for (size_t i = 0; i < q_elems; ++i) dst[i] = shelf_test::bf16_to_f32(bits[i]);
+        return true;
+    };
+    const auto decode_matches = [&](float value, float expected) {
+        if (!std::isfinite(value) || !std::isfinite(expected)) return false;
+        const double delta = 2e-3 * std::fmax(1.0, std::fabs(static_cast<double>(expected)));
+        if (!cfg.out_bf16) return std::fabs(static_cast<double>(value) - expected) <= delta;
+        // 許容範囲の両端を出力と同じ精度に丸める。境界をまたぐと隣の BF16 値になる。
+        return value >= shelf_test::bf16_to_f32(bf16_bits(expected - delta)) &&
+               value <= shelf_test::bf16_to_f32(bf16_bits(expected + delta));
+    };
+
     // A geometry the planner would send down the split path has to agree with the non-split
     // kernel here: the split body and the reduce are separate instantiations per q_per_kv, so
     // only this comparison catches a wrong pairing (the planner cannot).
@@ -552,9 +570,7 @@ bool run_case(const Config& cfg, const char* label) {
         }
         c.output = d.out;
         std::vector<float> got_split(q_elems, 0.0f);
-        if (sok)
-            sok = hipMemcpy(got_split.data(), d.out_split, q_elems * 4,
-                            hipMemcpyDeviceToHost) == hipSuccess;
+        if (sok) sok = copy_output(d.out_split, got_split);
         if (sok) {
             double smax = 0.0;
             size_t smm = 0;
@@ -562,7 +578,7 @@ bool run_case(const Config& cfg, const char* label) {
                 const double denom = std::fmax(1.0, std::fabs(static_cast<double>(ref[i])));
                 const double rel = std::fabs(static_cast<double>(got_split[i]) - ref[i]) / denom;
                 if (rel > smax) smax = rel;
-                if (rel > 2e-3) ++smm;
+                if (!decode_matches(got_split[i], ref[i])) ++smm;
             }
             if (smm != 0) std::printf("  (split max_rel=%.3e mm=%zu)\n", smax, smm);
             char split_label[192];
@@ -576,13 +592,7 @@ bool run_case(const Config& cfg, const char* label) {
     }
 
     std::vector<float> got(q_elems);
-    if (cfg.out_bf16) {
-        std::vector<uint16_t> got_bf16(q_elems);
-        if (hipMemcpy(got_bf16.data(), d.out, q_elems * 2, hipMemcpyDeviceToHost) != hipSuccess) ok = false;
-        for (size_t i = 0; i < q_elems; ++i) got[i] = shelf_test::bf16_to_f32(got_bf16[i]);
-    } else {
-        if (hipMemcpy(got.data(), d.out, q_elems * 4, hipMemcpyDeviceToHost) != hipSuccess) ok = false;
-    }
+    if (!copy_output(d.out, got)) ok = false;
     std::vector<float> dec_got;
     if (ok && cfg.compare_decode && cfg.prefill && !cfg.fp8) {
         if (hipMemset(d.out, 0, q_elems * out_elem_bytes) != hipSuccess ||
@@ -654,12 +664,11 @@ bool run_case(const Config& cfg, const char* label) {
     }
     double max_rel = 0.0;
     size_t mm = 0;
-    const double tol = cfg.prefill ? 1e-2 : 2e-3;
     for (size_t i = 0; i < q_elems; ++i) {
         const double denom = std::fmax(1.0, std::fabs(static_cast<double>(ref[i])));
         const double rel = std::fabs(got[i] - ref[i]) / denom;
         if (rel > max_rel) max_rel = rel;
-        if (rel > tol) ++mm;
+        if (cfg.prefill ? rel > 1e-2 : !decode_matches(got[i], ref[i])) ++mm;
     }
     if (mm != 0) ok = false;
     if (!ok) std::printf("  (max_rel=%.3e mm=%zu nonfinite=%zu)\n", max_rel, mm, nonfinite);

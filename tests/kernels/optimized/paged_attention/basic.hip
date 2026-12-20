@@ -12,10 +12,13 @@ void basic() {
         c.page_tokens = 16;
         c.rows = rows;
         c.visible_override = 33;
-        c.out_bf16 = true;
-        run_case(c, "bf16 GQA4 d128 partial page");
-        c.fp8 = true;
-        run_case(c, "fp8 GQA4 d128 partial page");
+        for (bool bf16 : {false, true}) {
+            c.out_bf16 = bf16;
+            c.fp8 = false;
+            run_case(c, bf16 ? "bf16 GQA4 d128 to bf16" : "bf16 GQA4 d128 to f32");
+            c.fp8 = true;
+            run_case(c, bf16 ? "fp8 GQA4 d128 to bf16" : "fp8 GQA4 d128 to f32");
+        }
     }
     for (const auto [qh, kvh] : {std::pair{16u, 1u}, std::pair{24u, 4u}, std::pair{32u, 4u}}) {
         for (const auto rows : {1u, 23u}) {
