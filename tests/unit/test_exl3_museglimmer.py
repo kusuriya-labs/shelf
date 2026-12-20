@@ -744,3 +744,160 @@ def test_dflash2_sample_raw_head_and_softcap_modes():
     assert selector.kwargs["softcap"] == 0.0
     expected = torch.tanh(torch.tensor([[0.0, 7.5]]) / 3.0) * 3.0
     torch.testing.assert_close(params["draft_conf"], expected)
+
+
+def test_museglimmer_and_dflash2_norm_bias_and_target_tap_bounds(tmp_path):
+    from exllamav3.modules import RMSNorm
+
+    text_dir = tmp_path / "text"
+    draft_dir = tmp_path / "draft"
+    _write_text_checkpoint(text_dir)
+    _write_dflash2_checkpoint(draft_dir)
+    text_cfg = Config.from_directory(str(text_dir), load_method="python")
+    draft_cfg = Config.from_directory(str(draft_dir), load_method="python")
+    text_model = Model.from_config(text_cfg)
+    draft_model = Model.from_config(draft_cfg)
+
+    embed_norm = text_model.modules[1]
+    assert isinstance(embed_norm, RMSNorm)
+    assert embed_norm.unweighted is True
+    assert embed_norm.constant_bias == 0.0
+    assert embed_norm.rms_norm_eps == text_cfg.rms_norm_eps
+
+    block0 = text_model.modules[2]
+    norms0 = {m.key.split(".")[-1]: m for m in block0 if isinstance(m, RMSNorm)}
+    assert norms0["input_layernorm"].constant_bias == 1.0
+    assert norms0["input_layernorm"].rms_norm_eps == text_cfg.rms_norm_eps
+    assert norms0["post_attention_layernorm"].constant_bias == 1.0
+    assert norms0["post_attention_layernorm"].rms_norm_eps == text_cfg.post_norm_eps
+    assert norms0["pre_feedforward_layernorm"].constant_bias == 1.0
+    assert norms0["pre_feedforward_layernorm"].rms_norm_eps == text_cfg.rms_norm_eps
+    assert norms0["post_feedforward_layernorm"].constant_bias == 1.0
+    assert norms0["post_feedforward_layernorm"].rms_norm_eps == text_cfg.post_norm_eps
+    assert norms0["qk_norm"].unweighted is True
+    assert norms0["qk_norm"].constant_bias == 0.0
+
+    final_norm = text_model.modules[text_model.logit_layer_idx - 1]
+    assert isinstance(final_norm, RMSNorm)
+    assert final_norm.unweighted is False
+    assert final_norm.constant_bias == 0.0
+
+    for mod in draft_model.modules:
+        for sub in mod:
+            if isinstance(sub, RMSNorm):
+                assert sub.constant_bias == 0.0, f"unexpected constant_bias on {sub.key}"
+                assert sub.rms_norm_eps == draft_cfg.rms_norm_eps
+
+    draft_cfg.target_layer_ids = [0, text_cfg.num_hidden_layers]
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        draft_model.attach_to(text_model)
+    draft_cfg.target_layer_ids = [-1, 0]
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        draft_model.attach_to(text_model)
+
+
+def test_museglimmer_and_dflash2_compile_model_roundtrip(tmp_path):
+    from safetensors import safe_open
+    from exllamav3.conversion.compile import compile_model
+    from exllamav3.modules import Linear
+
+    def fake_exl3(linear: Linear, k: int = 4) -> dict:
+        n_in = linear.in_features_unpadded
+        n_out = linear.out_features_unpadded
+        return {
+            f"{linear.key}.trellis": torch.zeros((n_in // 16, n_out // 16, 16 * k), dtype=torch.int16),
+            f"{linear.key}.suh": torch.ones((n_in,), dtype=torch.half),
+            f"{linear.key}.svh": torch.ones((n_out,), dtype=torch.half),
+        }
+
+    def run_compile(in_dir: Path, out_dir: Path, work_dir: Path, quantize_vision: bool):
+        cfg = Config.from_directory(str(in_dir), load_method="python")
+        model = Model.from_config(cfg)
+        vision = Model.from_config(cfg, component="vision") if quantize_vision else None
+        qt_dir = work_dir / "qtensors"
+        qt_dir.mkdir(parents=True, exist_ok=True)
+        for obj in (model, vision):
+            if obj is None:
+                continue
+            obj.load(device="cpu")
+            for mod in obj.modules:
+                tensors = {}
+                for sub in mod:
+                    if isinstance(sub, Linear) and sub.qmap is not None:
+                        tensors.update(fake_exl3(sub))
+                    else:
+                        tensors.update(sub.get_tensors())
+                if tensors:
+                    save_file({k: v.contiguous() for k, v in tensors.items()}, str(qt_dir / f"{mod.key}.safetensors"))
+            obj.unload()
+        compile_model(
+            {
+                "in_dir": str(in_dir),
+                "out_dir": str(out_dir),
+                "work_dir": str(work_dir),
+                "shard_size": 1024,
+                "final_bits": 4.0,
+                "head_bits": 6,
+                "vision_bits": 6 if vision else 16,
+                "mtp_bits": 0,
+                "cal_rows": 1,
+                "cal_cols": 16,
+                "codebook": "mul1",
+                "no_checkpoint": True,
+            },
+            model,
+            cfg,
+            None,
+            None,
+            vision,
+        )
+        cfg.stc.close()
+        out_keys = set()
+        for sf in sorted(out_dir.glob("*.safetensors")):
+            with safe_open(str(sf), framework="pt", device="cpu") as f:
+                out_keys.update(f.keys())
+        qcfg = json.loads((out_dir / "quantization_config.json").read_text(encoding="utf8"))
+        out_cfg = json.loads((out_dir / "config.json").read_text(encoding="utf8"))
+        return out_keys, out_cfg, qcfg
+
+    base_dir = tmp_path / "base"
+    _write_text_checkpoint(base_dir, include_vision=True)
+    (base_dir / "chat_template.jinja").write_text("{{ messages }}", encoding="utf8")
+    (base_dir / "tokenizer_config.json").write_text("{}", encoding="utf8")
+
+    keys_unq_vis, cfg_unq_vis, _ = run_compile(base_dir, tmp_path / "out_unq_vis", tmp_path / "w1", False)
+    assert "model.language_model.layers.0.self_attn.gate_proj.trellis" in keys_unq_vis
+    assert "model.language_model.layers.0.post_attention_layernorm.weight" in keys_unq_vis
+    assert "model.vision_tower.layers.0.attn.q_proj.weight" in keys_unq_vis
+    assert "model.vision_projection.weight" in keys_unq_vis
+    assert "vision_bits" not in cfg_unq_vis["quantization_config"]
+    assert (tmp_path / "out_unq_vis" / "chat_template.jinja").is_file()
+    assert (tmp_path / "out_unq_vis" / "processor_config.json").is_file()
+
+    keys_q_vis, cfg_q_vis, _ = run_compile(base_dir, tmp_path / "out_q_vis", tmp_path / "w2", True)
+    assert "model.vision_tower.layers.0.attn.q_proj.trellis" in keys_q_vis
+    assert "model.vision_tower.patch_embedder.position_embedding_table.weight" in keys_q_vis
+    assert "model.vision_tower.patch_embedder.patch_embedding.weight" in keys_q_vis
+    assert "model.vision_adapter.fc1.trellis" in keys_q_vis
+    assert "model.vision_projection.trellis" in keys_q_vis
+    assert cfg_q_vis["quantization_config"]["vision_bits"] == 6
+
+    draft_dir = tmp_path / "draft"
+    _write_dflash2_checkpoint(draft_dir)
+    keys_draft, _, qcfg_draft = run_compile(draft_dir, tmp_path / "out_draft", tmp_path / "w3", False)
+    for expected_key in (
+        "fc.trellis",
+        "hidden_norm.weight",
+        "norm.weight",
+        "layers.0.attention_conv.base_kernel",
+        "layers.0.attention_conv.kernel_projection.trellis",
+        "layers.0.mlp_conv.base_kernel",
+        "layers.0.mlp_conv.kernel_projection.trellis",
+        "layers.0.self_attn.q_norm.weight",
+        "layers.0.self_attn.k_norm.weight",
+        "candidate_selector.hidden_projection.weight",
+        "candidate_selector.predecessor_codebook",
+        "candidate_selector.successor_codebook",
+    ):
+        assert expected_key in keys_draft, f"missing {expected_key}"
+    assert "hidden_norm" in qcfg_draft["tensor_storage"]

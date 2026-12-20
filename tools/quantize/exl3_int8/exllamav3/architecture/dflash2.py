@@ -194,6 +194,8 @@ class DFlash2Model(DFlashModel):
             raise ValueError("DFlash2 mask_token_id is outside the target vocabulary")
         if target.logit_layer_idx is None:
             raise ValueError("DFlash2 target has no compatible LM head")
+        if any(not 0 <= layer_id < target.config.num_hidden_layers for layer_id in self.config.target_layer_ids):
+            raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
         self.attached_model = weakref.ref(target)
         self.input_layer.attached_model = weakref.ref(target)
 

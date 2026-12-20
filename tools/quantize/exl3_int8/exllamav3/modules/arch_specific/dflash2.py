@@ -4,7 +4,6 @@ import torch
 import torch.nn.functional as F
 from typing_extensions import override
 
-from ...ext import exllamav3_ext as ext
 from ...model.config import Config
 from ...util.tensor import to2
 from .. import Linear, Module
@@ -41,14 +40,8 @@ def _grouped_dynamic_convolve(
     group_size: int,
     residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if hidden.is_cuda and getattr(ext, "HAS_DFLASH2", False):
-        hidden = hidden.contiguous()
-        if residual is not None:
-            ext.dflash2_dynconv(hidden, dynamic, base, residual, group_size, True)
-            return residual
-        output = torch.empty_like(hidden)
-        ext.dflash2_dynconv(hidden, dynamic, base, output, group_size, False)
-        return output
+    # The exl3_int8 extension does not bind a fused dflash2_dynconv kernel, so keep the
+    # PyTorch path for both CPU and GPU without referencing an unbound ext attribute.
     return _grouped_dynamic_convolve_torch(hidden, dynamic, base, group_size, residual)
 
 
