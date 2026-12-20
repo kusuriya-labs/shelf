@@ -17,6 +17,7 @@
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/kv_pages.h>
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/prefix_cache.h>
 
 #include <algorithm>
@@ -1112,9 +1113,112 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
             std::span<const ScheduledRequest>(request_storage[r]);
     }
 
+    const bool tp_mcu_burst =
+        per_rank != nullptr && !batch.speculative_verify &&
+        per_rank[0].mcu_batch_burst != nullptr &&
+        per_rank[0].mcu_batch_burst->max_burst_steps > 1u &&
+        ranks_.size() == 2u;
+    std::vector<ExecuteBatchOptions> burst_rank_opts;
+    std::vector<gpu_mcu::McuMultiReqBurstContext> burst_rank_ctxs;
+    std::vector<std::uint32_t> mirror_burst_old_blocks;
+    std::vector<std::uint32_t> mirror_burst_base_pos;
+    bool burst_active = false;
+    auto rollback_mirror_burst = [&]() -> Status {
+        Status err = Status::make_ok();
+        if (!burst_active) return err;
+        auto& r1 = *ranks_[1];
+        auto scope = gpu::ScopedDevice::create(r1.device_id());
+        if (!scope.ok()) return scope.status();
+        for (std::size_t i = 0u; i < mirror_burst_old_blocks.size(); ++i) {
+            auto* seq = rank_batches[1].requests[i].sequence;
+            if (!seq) continue;
+            const Status st = rollback_sequence_append(*seq, mirror_burst_old_blocks[i], r1.stream());
+            if (!st.ok() && err.ok()) err = st;
+        }
+        burst_active = false;
+        return err;
+    };
+    if (tp_mcu_burst) {
+        const auto& r0_burst = *per_rank[0].mcu_batch_burst;
+        const std::size_t nreq = rank_batches[1].requests.size();
+        auto& r1 = *ranks_[1];
+        bool ok = (nreq > 0u && nreq <= gpu_mcu::kMultiReqPrimaryMaxConcurrency);
+        burst_rank_ctxs.resize(1u);
+        burst_rank_ctxs[0] = r0_burst;
+        if (ok && r0_burst.has_mcu_ple) {
+            if (!r1.executor().external_input_mcu_ple_provider ||
+                !r1.executor().external_input_mcu_ple_advance) {
+                ok = false;
+            } else {
+                for (std::size_t i = 0u; ok && i < nreq; ++i) {
+                    const auto* seq = rank_batches[1].requests[i].sequence;
+                    ::shelf::execution::McuPleGatherDesc pd{};
+                    if (seq == nullptr ||
+                        !r1.executor().external_input_mcu_ple_provider(seq->slot, seq->position, pd) ||
+                        pd.ngram_heads == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    if (i == 0u) {
+                        burst_rank_ctxs[0].ple_gather.ngram_heads = pd.ngram_heads;
+                    } else if (pd.ngram_heads != burst_rank_ctxs[0].ple_gather.ngram_heads) {
+                        ok = false;
+                        break;
+                    }
+                    burst_rank_ctxs[0].ple_gather.prefix_tail_len[i] = pd.prefix_tail_len;
+                    for (std::uint32_t k = 0u; k < gpu_mcu::kMultiReqMaxPleTail; ++k) {
+                        burst_rank_ctxs[0].ple_gather.prefix_tail[i][k] = pd.prefix_tail[k];
+                    }
+                }
+            }
+        }
+        if (ok) {
+            auto scope = gpu::ScopedDevice::create(r1.device_id());
+            if (!scope.ok()) {
+                ok = false;
+            } else {
+                mirror_burst_old_blocks.reserve(nreq);
+                mirror_burst_base_pos.reserve(nreq);
+                for (std::size_t i = 0u; i < nreq; ++i) {
+                    auto* seq = rank_batches[1].requests[i].sequence;
+                    if (!seq || !seq->kv_pool()) {
+                        ok = false;
+                        break;
+                    }
+                    const auto old = static_cast<std::uint32_t>(seq->block_table.size());
+                    Status rst = reserve_sequence_append(*seq, r0_burst.max_burst_steps, r1.stream());
+                    if (!rst.ok()) {
+                        ok = false;
+                        break;
+                    }
+                    mirror_burst_old_blocks.push_back(old);
+                    mirror_burst_base_pos.push_back(seq->position);
+                    const std::uint64_t cap_toks =
+                        static_cast<std::uint64_t>(seq->block_table.size()) *
+                        seq->kv_pool()->page_tokens();
+                    burst_rank_ctxs[0].row_kv_steps_left[i] =
+                        cap_toks > seq->position ? static_cast<std::uint32_t>(cap_toks - seq->position) : 0u;
+                }
+                if (ok) {
+                    burst_active = true;
+                    burst_rank_opts.resize(2u);
+                    burst_rank_opts[0] = per_rank[0];
+                    burst_rank_opts[1] = per_rank[0];
+                    burst_rank_opts[1].mcu_batch_burst = &burst_rank_ctxs[0];
+                } else {
+                    burst_active = true;
+                    const Status rb = rollback_mirror_burst();
+                    if (!rb.ok()) return rb;
+                }
+            }
+        }
+    }
+
     RankReservations reservations;
-    Status reserved = reservations.acquire(ranks_, rank_batches);
-    if (!reserved.ok()) return reserved;
+    if (!burst_active) {
+        Status reserved = reservations.acquire(ranks_, rank_batches);
+        if (!reserved.ok()) return reserved;
+    }
 
     for (std::size_t r = 0; r < workers_.size(); ++r) {
         Worker* worker = workers_[r].get();
@@ -1122,7 +1226,11 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
             std::lock_guard<std::mutex> lock(worker->mutex);
             worker->job = &rank_batches[r];
             worker->executor = nullptr;
-            worker->options = per_rank != nullptr ? &per_rank[r] : nullptr;
+            if (burst_active) {
+                worker->options = &burst_rank_opts[r];
+            } else {
+                worker->options = (per_rank != nullptr && !tp_mcu_burst) ? &per_rank[r] : nullptr;
+            }
             worker->job_pending = true;
             worker->done = false;
             worker->status = Status::make_ok();
@@ -1143,10 +1251,44 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
     }
     if (!first_error.ok()) {
         abort(first_error);
-        first_error = reservations.rollback(first_error);
+        if (burst_active) {
+            const Status rb = rollback_mirror_burst();
+            if (!rb.ok()) first_error = rb;
+        } else {
+            first_error = reservations.rollback(first_error);
+        }
         for (const auto& request : batch.requests)
             if (request.sequence) request.sequence->mark_poisoned();
         return first_error;
+    }
+    if (burst_active) {
+        auto& r1 = *ranks_[1];
+        auto scope = gpu::ScopedDevice::create(r1.device_id());
+        if (!scope.ok()) return scope.status();
+        const auto& r0_burst = *per_rank[0].mcu_batch_burst;
+        const std::uint32_t steps_done = r0_burst.executed ? r0_burst.steps_executed : 1u;
+        std::array<int32_t, gpu_mcu::kMultiReqMaxBurstSteps> fed_tokens{};
+        for (std::size_t i = 0u; i < rank_batches[1].requests.size(); ++i) {
+            auto* seq = rank_batches[1].requests[i].sequence;
+            if (!seq || !seq->kv_pool()) continue;
+            const std::uint32_t pt = seq->kv_pool()->page_tokens();
+            const std::uint32_t need_blocks =
+                (seq->position == 0u || pt == 0u) ? 0u : ((seq->position + pt - 1u) / pt);
+            if (seq->block_table.size() > need_blocks) {
+                const Status trim_st = rollback_sequence_append(*seq, need_blocks, r1.stream());
+                if (!trim_st.ok()) return trim_st;
+            }
+            if (r0_burst.executed && r0_burst.has_mcu_ple &&
+                r1.executor().external_input_mcu_ple_advance) {
+                fed_tokens[0] = r0_burst.initial_tokens[i];
+                for (std::uint32_t s = 1u; s < steps_done; ++s) {
+                    fed_tokens[s] = r0_burst.step_tokens[s - 1u][i];
+                }
+                r1.executor().external_input_mcu_ple_advance(
+                    seq->slot, mirror_burst_base_pos[i],
+                    std::span<const int32_t>(fed_tokens.data(), steps_done));
+            }
+        }
     }
     return rank0_output;
 }

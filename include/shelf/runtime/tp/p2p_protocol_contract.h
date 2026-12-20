@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <shelf/runtime/gpu_mcu/generated/verified_control_plane.h>
 
@@ -69,6 +70,31 @@ SHELF_P2P_HD constexpr std::uint64_t mtp_sharded_argmax_generation_hi(std::uint3
 SHELF_P2P_HD constexpr bool mtp_sharded_argmax_pair_ready(
     std::uint64_t value_word, std::uint64_t id_word, std::uint64_t generation_hi) noexcept {
     return (((value_word ^ generation_hi) | (id_word ^ generation_hi)) >> 32u) == 0u;
+}
+
+inline constexpr std::uint32_t kMcuTpAuxMaxRows = 64u;
+inline constexpr std::uint32_t kMcuTpAuxSlots = 2u;
+inline constexpr std::size_t kMcuTpAuxBytes = 16384u;
+inline constexpr std::uint32_t kMcuTpAuxSeqFlagIndex = 8u;
+
+struct alignas(64) McuTpAuxSlot {
+    std::uint32_t ready_seq;
+    std::uint32_t count;
+    std::uint32_t pad[14];
+    float vals[kMcuTpAuxMaxRows];
+    std::int32_t ids[kMcuTpAuxMaxRows];
+};
+
+static_assert(sizeof(McuTpAuxSlot) * kMcuTpAuxSlots <= kMcuTpAuxBytes,
+              "McuTpAuxSlot double buffer must fit within kMcuTpAuxBytes");
+
+SHELF_P2P_HD constexpr bool p2p_argmax_peer_wins(
+    float my_val, std::int32_t my_id, float peer_val, std::int32_t peer_id) noexcept {
+    const bool my_nan = !(my_val == my_val);
+    const bool peer_nan = !(peer_val == peer_val);
+    if (peer_nan) return false;
+    if (my_nan) return true;
+    return (peer_val > my_val) || (peer_val == my_val && peer_id < my_id);
 }
 
 #undef SHELF_P2P_HD

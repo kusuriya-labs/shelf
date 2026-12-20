@@ -1966,7 +1966,8 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     }
 
     const bool is_verify = (ctx.role == ExecutionRole::Verify);
-    const bool mcu_batch_try = !is_verify && group == nullptr && out_tail_begin == nullptr &&
+    const bool mcu_batch_try = !is_verify &&
+                               (group == nullptr || ctx.tp_size == 2u) &&
                                mcu_batch_decode_eligible(ctx) && batch_weights_supported(p, ctx);
     const bool use_multi = is_verify || (ctx.actual_rows >= 2u);
     const bool need_verify_ws = use_multi || mcu_batch_try;
@@ -2185,7 +2186,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         auto* cache = static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache);
         bool tail_executed = false;
         auto mcu_res = try_launch_qwen4_35b_mcu_batch_decode(
-            program, p.tail_begin, args, ctx, stream, cache->mcu_batch_runtime, tail_executed);
+            program, p.tail_begin, args, ctx, stream, cache->mcu_batch_runtime, tail_executed, group);
         if (!mcu_res.ok() || !mcu_res.value()) {
             if (const auto st = release_batch(); !st.ok()) return st;
             if (!mcu_res.ok()) return mcu_res.status();
@@ -2198,8 +2199,8 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
                     : 1u;
             cache->mcu_batch_steps += burst_steps;
             if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
-                std::fprintf(stderr, "Qwen4-35B MCU batch rows=%u tail=%s steps=%u\n", ctx.actual_rows,
-                             tail_executed ? "MCU" : "HIP", burst_steps);
+                std::fprintf(stderr, "Qwen4-35B MCU batch rows=%u tp=%u tail=%s steps=%u\n",
+                             ctx.actual_rows, args.tp_size, tail_executed ? "MCU" : "HIP", burst_steps);
             }
             if (perf_stats_enabled()) {
                 for (size_t i = 0u; i < p.tail_begin; ++i) {
@@ -2207,6 +2208,10 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
                     record_optimized_dispatch(program.dispatches[i].kernel_id);
                     record_optimized_op();
                 }
+            }
+            if (out_tail_begin != nullptr) {
+                *out_tail_begin = tail_executed ? program.dispatches.size() : p.tail_begin;
+                return true;
             }
             if (!tail_executed) {
                 Status tail_st = execute_program_range(

@@ -43,12 +43,20 @@ inline constexpr uint32_t kBatchMtpGridExclusive = 124u;
 
 inline constexpr const char* kGpuMcuBatchMtpDraftFp8Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_fp8";
+inline constexpr const char* kGpuMcuBatchMtpDraftTp2Fp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_tp2_fp8";
 inline constexpr const char* kGpuMcuBatchMtpVerifyRotG4Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_rotg4";
 inline constexpr const char* kGpuMcuBatchMtpVerifyBf16Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_bf16";
 inline constexpr const char* kGpuMcuBatchMtpVerifyFp8Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_fp8";
+inline constexpr const char* kGpuMcuBatchMtpVerifyTp2RotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tp2_rotg4";
+inline constexpr const char* kGpuMcuBatchMtpVerifyTp2Bf16Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tp2_bf16";
+inline constexpr const char* kGpuMcuBatchMtpVerifyTp2Fp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tp2_fp8";
 inline constexpr const char* kGpuMcuBatchMtpVerifyTreeM13RotG4Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_rotg4";
 inline constexpr const char* kGpuMcuBatchMtpVerifyTreeM13Bf16Symbol =
@@ -235,7 +243,14 @@ struct alignas(16) McuBatchMtpDraftArgs {
     uint32_t p_k_norm = ::shelf::runtime::kNoParameter;
     uint32_t p_mlp_hc_norm = ::shelf::runtime::kNoParameter;
     uint32_t p_mixer_norm = ::shelf::runtime::kNoParameter;
+    uint32_t tp_size = 1u;
+    uint32_t tp_rank = 0u;
     uint32_t reserved0 = 0u;
+    void* fg_my_inbox = nullptr;
+    void* fg_peer_inbox = nullptr;
+    uint32_t* fg_my_flags = nullptr;
+    uint32_t* fg_peer_flags = nullptr;
+    uint32_t* fg_aborted = nullptr;
 };
 
 struct alignas(16) McuBatchMtpVerifyArgs {
@@ -321,7 +336,14 @@ struct alignas(16) McuBatchMtpDraftStepArgs {
     uint32_t step_idx = 0u;
     uint32_t max_unique = 0u;
     uint32_t verify_stride = 0u;
+    uint32_t tp_size = 1u;
+    uint32_t tp_rank = 0u;
+    uint32_t vocab_col_offset = 0u;
     uint32_t reserved0 = 0u;
+    void* tp_my_aux = nullptr;
+    void* tp_peer_aux = nullptr;
+    uint32_t* tp_my_flags = nullptr;
+    uint32_t* tp_aborted = nullptr;
 };
 
 struct alignas(16) McuBatchMtpPleGatherArgs {
@@ -470,6 +492,14 @@ struct alignas(16) McuBatchMtpAcceptArgs {
     int32_t stop_tokens[kBatchMtpMaxStopTokens]{};
     const int32_t* sampled_tokens = nullptr;
     McuBatchMtpSlotSamplingState* sampling = nullptr;
+    uint32_t tp_size = 1u;
+    uint32_t tp_rank = 0u;
+    uint32_t vocab_col_offset = 0u;
+    uint32_t tp_pad = 0u;
+    void* tp_my_aux = nullptr;
+    void* tp_peer_aux = nullptr;
+    uint32_t* tp_my_flags = nullptr;
+    uint32_t* tp_aborted = nullptr;
 };
 
 #if !defined(SHELF_GPU_MCU_HSACO)

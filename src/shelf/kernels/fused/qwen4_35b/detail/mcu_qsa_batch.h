@@ -27,7 +27,7 @@ __device__ __forceinline__ void mcu_qsa_unpack_fp8_4(uint32_t w, float& f0, floa
 #endif
 }
 
-template <KVCacheDType kKvDType, bool kSingleDecode = false, bool kTreeLeaf = false, bool kTreeM13 = false>
+template <KVCacheDType kKvDType, bool kSingleDecode = false, bool kTreeLeaf = false, bool kTreeM13 = false, uint32_t kTpSize = 1u>
 __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     const Qwen4_35bMegakernelArgs& args,
     const Qwen4_35bLayerDesc& ld,
@@ -50,13 +50,13 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     float* const qs_base = reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffQScales);
 
     {
-        constexpr uint32_t q_heads = 16u;
-        constexpr uint32_t kv_heads = 2u;
+        constexpr uint32_t q_heads = (kTpSize == 2u) ? 8u : 16u;
+        constexpr uint32_t kv_heads = (kTpSize == 2u) ? 1u : 2u;
         constexpr uint32_t qk_subs = q_heads + kv_heads;
         constexpr uint32_t p1_subs = qk_subs + 6u;
         const uint32_t p1_tasks = batch_n * p1_subs;
         for (uint32_t t = cta; t < p1_tasks; t += active_grid()) {
-            const uint32_t b = t / 24u;
+            const uint32_t b = t / p1_subs;
             const uint32_t sub = t - b * p1_subs;
             const uint32_t m = unpack_qsa_active_m(active_lo, 0ull, b);
             const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
@@ -315,11 +315,12 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         ? yprime_u32 : reinterpret_cast<uint32_t*>(args.qsa_scores);
     const bool overlap_ts = (ts_wave0_n > 0u);
     const bool overlap_os = (!overlap_ts && os_wave0_n > 0u);
-    const uint32_t kv_ctas = batch_n * 2u;
+    constexpr uint32_t kKvHeads = (kTpSize == 2u) ? 1u : 2u;
+    const uint32_t kv_ctas = batch_n * kKvHeads;
 
     if (cta < kv_ctas) {
-        const uint32_t b = cta >> 1u;
-        const uint32_t kv_head = cta & 1u;
+        const uint32_t b = (kKvHeads == 1u) ? cta : (cta >> 1u);
+        const uint32_t kv_head = (kKvHeads == 1u) ? 0u : (cta & 1u);
         const uint32_t m = unpack_qsa_active_m(active_lo, 0ull, b);
         const uint32_t slot = args.slots != nullptr ? args.slots[m] : 0u;
         const uint32_t pos = args.positions != nullptr ? args.positions[m] : m;
@@ -724,7 +725,7 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     }
 
     static_assert(kGrid <= kQwen4_35bVerifyAttnPartialSlots);
-    const uint32_t head_groups = uniform_u32(batch_n * 2u);
+    const uint32_t head_groups = uniform_u32(batch_n * kKvHeads);
     constexpr bool scalar_single = kSingleDecode && kKvDType == KVCacheDType::ROTG4;
     static_assert(2u * kQwen4_35bAttnSplits <= kQwen4_35bGrid);
     constexpr float attn_scale = 0.0625f;
@@ -733,8 +734,8 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         const uint32_t q_sp = uniform_u32(ps.group);
         const uint32_t split = uniform_u32(ps.split);
         const uint32_t my_splits = uniform_u32(ps.splits);
-        const uint32_t b = uniform_u32(q_sp >> 1u);
-        const uint32_t kv_head = uniform_u32(q_sp & 1u);
+        const uint32_t b = uniform_u32((kKvHeads == 1u) ? q_sp : (q_sp >> 1u));
+        const uint32_t kv_head = uniform_u32((kKvHeads == 1u) ? 0u : (q_sp & 1u));
         const uint32_t m = uniform_u32(unpack_qsa_active_m(active_lo, 0ull, b));
         const uint32_t slot = uniform_u32(args.slots != nullptr ? args.slots[m] : 0u);
         const uint32_t pos = uniform_u32(args.positions != nullptr ? args.positions[m] : m);
@@ -764,8 +765,8 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         const uint32_t q_sp = uniform_u32(ps.group);
         const uint32_t split = uniform_u32(ps.split);
         const uint32_t my_splits = uniform_u32(ps.splits);
-        const uint32_t b = uniform_u32(q_sp >> 1u);
-        const uint32_t kv_head = uniform_u32(q_sp & 1u);
+        const uint32_t b = uniform_u32((kKvHeads == 1u) ? q_sp : (q_sp >> 1u));
+        const uint32_t kv_head = uniform_u32((kKvHeads == 1u) ? 0u : (q_sp & 1u));
         const uint32_t m = uniform_u32(unpack_qsa_active_m(active_lo, 0ull, b));
         const uint32_t slot = uniform_u32(args.slots != nullptr ? args.slots[m] : 0u);
         const uint32_t pos = uniform_u32(args.positions != nullptr ? args.positions[m] : m);
@@ -979,9 +980,9 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
     grid_barrier(args.ctrl, next_epoch, tid);
 
     {
-        constexpr uint32_t q_heads = 16u;
-        constexpr uint32_t q_chunks = 32u;
-        const uint32_t partitions = scalar_single ? 2u * kQwen4_35bAttnSplits : kGrid;
+        constexpr uint32_t q_heads = (kTpSize == 2u) ? 8u : 16u;
+        constexpr uint32_t q_chunks = q_heads * 2u;
+        const uint32_t partitions = scalar_single ? kKvHeads * kQwen4_35bAttnSplits : kGrid;
         const uint32_t phys_splits = uniform_u32(partitions / head_groups);
         const uint32_t phys_rem = uniform_u32(partitions - head_groups * phys_splits);
         const uint32_t phys_big_ctas = uniform_u32(phys_rem * (phys_splits + 1u));
@@ -989,12 +990,12 @@ __device__ __forceinline__ void mcu_run_qsa_core_batch_impl(
         const uint32_t warp = tid >> 5u;
         const uint32_t lane = tid & 31u;
         for (uint32_t rt = cta; rt < batch_n * q_heads; rt += active_grid()) {
-            const uint32_t b = rt >> 4u;
-            const uint32_t reduce_qh = rt & 15u;
-            const uint32_t kv_head = reduce_qh >> 3u;
+            const uint32_t b = rt >> ((kTpSize == 2u) ? 3u : 4u);
+            const uint32_t reduce_qh = rt & (q_heads - 1u);
+            const uint32_t kv_head = (kKvHeads == 1u) ? 0u : (reduce_qh >> 3u);
             const uint32_t warp_qh = reduce_qh & 7u;
             const uint32_t m = unpack_qsa_active_m(active_lo, 0ull, b);
-            const uint32_t g_idx = b * 2u + kv_head;
+            const uint32_t g_idx = b * kKvHeads + kv_head;
             const uint32_t g_splits = (g_idx < phys_rem) ? (phys_splits + 1u) : phys_splits;
             const uint32_t first_part = (g_idx < phys_rem)
                 ? (g_idx * (phys_splits + 1u))

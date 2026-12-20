@@ -852,6 +852,10 @@ Status HipPeerTpTransport::shutdown() {
             record(hipFree(fg_flags_[r]), "tp fg flags release");
             fg_flags_[r] = nullptr;
         }
+        if (r < 2u && fg_mcu_aux_[r]) {
+            record(hipFree(fg_mcu_aux_[r]), "tp fg mcu aux release");
+            fg_mcu_aux_[r] = nullptr;
+        }
         if (r < 4u && fg4_inbox_[r]) {
             record(hipFree(fg4_inbox_[r]), "tp fg4 inbox release");
             fg4_inbox_[r] = nullptr;
@@ -2329,11 +2333,13 @@ Status HipPeerTpTransport::ensure_fg_p2p_buffers() {
     if (devices_.size() != 2u || !peer_access_enabled_) return Status::make_ok();
     if (!peer_link_[0][1] || !peer_link_[1][0]) return Status::make_ok();
     if (fg_inbox_[0] != nullptr && fg_inbox_[1] != nullptr &&
-        fg_flags_[0] != nullptr && fg_flags_[1] != nullptr) {
+        fg_flags_[0] != nullptr && fg_flags_[1] != nullptr &&
+        fg_mcu_aux_[0] != nullptr && fg_mcu_aux_[1] != nullptr) {
         return Status::make_ok();
     }
     constexpr std::size_t kFgInboxBytes = kernel::kQwen4_35bFgInboxBytes;
     constexpr std::size_t kFgFlagsBytes = 64ull * sizeof(std::uint32_t);
+    constexpr std::size_t kFgMcuAuxBytes = kMcuTpAuxBytes;
     for (std::size_t r = 0u; r < 2u; ++r) {
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
@@ -2362,6 +2368,18 @@ Status HipPeerTpTransport::ensure_fg_p2p_buffers() {
                 return Status::hip_error("hipMemset tp fg flags", hipGetErrorString(err), __FILE__, __LINE__);
             }
         }
+        if (fg_mcu_aux_[r] == nullptr) {
+            hipError_t err = hipExtMallocWithFlags(&fg_mcu_aux_[r], kFgMcuAuxBytes, hipDeviceMallocFinegrained);
+            if (err != hipSuccess) {
+                shelf::gpu::discard_cleanup_result(hipGetLastError());
+                return Status::make_ok();
+            }
+            err = hipMemset(fg_mcu_aux_[r], 0, kFgMcuAuxBytes);
+            if (err == hipSuccess) err = hipStreamSynchronize(nullptr);
+            if (err != hipSuccess) {
+                return Status::hip_error("hipMemset tp fg mcu aux", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
     }
     return Status::make_ok();
 }
@@ -2381,6 +2399,10 @@ TpFineGrainedP2PView HipPeerTpTransport::fine_grained_p2p_view(int rank) const n
             view.peer_inbox = fg_inbox_[peer];
             view.my_flags = fg_flags_[me];
             view.peer_flags = fg_flags_[peer];
+            if (fg_mcu_aux_[0] != nullptr && fg_mcu_aux_[1] != nullptr) {
+                view.mcu_my_aux = fg_mcu_aux_[me];
+                view.mcu_peer_aux = fg_mcu_aux_[peer];
+            }
             if (me < graph_sync_dev_.size() && graph_sync_dev_[me] != nullptr) {
                 view.fg4_aborted = graph_sync_dev_[me] + kGraphAbortOffset;
             }

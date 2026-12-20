@@ -1102,7 +1102,7 @@ void mcu_verify_exl3_gemm(
     }
 }
 
-template <KVCacheDType kKvDType, bool kBatchDecode, bool kSingleDecode>
+template <KVCacheDType kKvDType, bool kBatchDecode, bool kSingleDecode, uint32_t kTpSize = 1u>
 __device__ __forceinline__
 void mcu_run_qsa_core_batch(
     const Qwen4_35bMegakernelArgs& args,
@@ -1115,7 +1115,7 @@ void mcu_run_qsa_core_batch(
     uint64_t active_lo,
     bool same_slot_serial_partial) {
     constexpr bool kTreeLeaf = !kBatchDecode;
-    mcu_run_qsa_core_batch_impl<kKvDType, kSingleDecode, kTreeLeaf>(
+    mcu_run_qsa_core_batch_impl<kKvDType, kSingleDecode, kTreeLeaf, false, kTpSize>(
         args, ld, s, base_epoch, cta, p_tid, batch_n, active_lo, same_slot_serial_partial);
 }
 
@@ -1157,6 +1157,9 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
     if (tid == 0u) {
         s.base_epoch = __scoped_atomic_load_n(&in_args->ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
         s.cta_lds = blockIdx.x;
+        s.tp_seq = (kTpSize == 2u && in_args->fg_my_flags != nullptr)
+            ? tp_ld32_sys(&in_args->fg_my_flags[4u])
+            : 0u;
     }
     lds_barrier();
 
@@ -1454,7 +1457,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         for (uint32_t m_q = 0u; m_q < q_iters; ++m_q) {
                             const uint32_t bn = distinct_slots ? m_p : 1u;
                             const uint64_t alo = distinct_slots ? 0x0003020100ull : static_cast<uint64_t>(m_q);
-                            mcu_run_qsa_core_batch<kKvDType, true, kSingleDecode>(
+                            mcu_run_qsa_core_batch<kKvDType, true, kSingleDecode, kTpSize>(
                                 args, ld, s, s.base_epoch, scalar_live_u32(cta),
                                 vector_live_u32(p_tid), bn, alo, !has_slots);
                         }
@@ -1470,7 +1473,7 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
                         for (uint32_t m_q = 0u; m_q < q_iters; ++m_q) {
                             const uint32_t bn = same_slot_batch ? m_p : 1u;
                             const uint64_t alo = same_slot_batch ? 0x050403020100ull : static_cast<uint64_t>(m_q);
-                            mcu_run_qsa_core_batch<kKvDType, false, false>(
+                            mcu_run_qsa_core_batch<kKvDType, false, false, kTpSize>(
                                 args, ld, s, s.base_epoch, scalar_live_u32(cta),
                                 vector_live_u32(p_tid), bn, alo, same_slot_batch);
                         }
@@ -2680,12 +2683,18 @@ __device__ __forceinline__ void qwen4_35b_verify_megakernel_body(
             else ++pc;
         }
     }
+    if constexpr (kTpSize == 2u) {
+        if (blockIdx.x == 0u && tid == 0u && args.fg_my_flags != nullptr) {
+            tp_st32_sys(&args.fg_my_flags[4u], s.tp_seq);
+            tp_wait_stores();
+        }
+    }
 }
 
 
 
 template <KVCacheDType DType, bool kBatchDecode = false, bool kSingleDecode = false,
-          bool kAllowM5 = false>
+          bool kAllowM5 = false, uint32_t kTpSize = 1u>
 __device__ __forceinline__ void mcu_qwen4_35b_coop_dispatch(const Qwen4_35bMegakernelArgs* in_args) {
     __shared__ uint64_t* counter;
     if (threadIdx.x == 0u) {
@@ -2693,7 +2702,7 @@ __device__ __forceinline__ void mcu_qwen4_35b_coop_dispatch(const Qwen4_35bMegak
         counter = ::shelf::runtime::gpu_mcu::mcu_chain_valid(record) ? record->ctr : nullptr;
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    qwen4_35b_verify_megakernel_body<DType, 1u, kBatchDecode, kSingleDecode, kAllowM5>(in_args);
+    qwen4_35b_verify_megakernel_body<DType, kTpSize, kBatchDecode, kSingleDecode, kAllowM5>(in_args);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (vector_live_u32(threadIdx.x) == 0u && counter != nullptr) {

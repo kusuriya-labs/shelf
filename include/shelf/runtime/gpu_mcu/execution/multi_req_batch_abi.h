@@ -47,6 +47,20 @@ inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Bf16Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_bf16";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Fp8Symbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_fp8";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeTp2SingleRotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_single_rotg4";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeTp2RotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_rotg4";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeTp2Bf16Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_bf16";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeTp2Fp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_fp8";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Tp2RotG4Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_tp2_rotg4";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Tp2Bf16Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_tp2_bf16";
+inline constexpr const char* kGpuMcuQwen4BatchDecodeM16Tp2Fp8Symbol =
+    "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_tp2_fp8";
 inline constexpr const char* kGpuMcuQwen4BatchDecodeFinalizeSymbol =
     "shelf_gpu_mcu_qwen4_35b_batch_decode_finalize";
 inline constexpr const char* kGpuMcuQwen4BatchLmHeadInt8W32Symbol =
@@ -137,10 +151,20 @@ struct alignas(16) McuMultiReqFinalizeArgs {
     uint32_t row_ring_pos[kMultiReqPrimaryMaxConcurrency]{};
     uint32_t row_remaining_tokens[kMultiReqPrimaryMaxConcurrency]{};
     uint32_t row_ignore_eos[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t tp_size = 1u;
+    uint32_t tp_rank = 0u;
+    uint32_t vocab_col_offset = 0u;
+    uint32_t tp_pad = 0u;
+    void* tp_my_aux = nullptr;
+    void* tp_peer_aux = nullptr;
+    uint32_t* tp_my_flags = nullptr;
+    uint32_t* tp_aborted = nullptr;
+    uint32_t* error_word = nullptr;
+    uint64_t tp_reserved = 0u;
 };
 
 static_assert(alignof(McuMultiReqFinalizeArgs) == 16);
-static_assert(sizeof(McuMultiReqFinalizeArgs) <= 512);
+static_assert(sizeof(McuMultiReqFinalizeArgs) <= 576);
 
 struct alignas(16) McuMultiReqInt8LmHeadArgs {
     const uint16_t* hidden = nullptr;
@@ -264,6 +288,16 @@ struct alignas(16) McuMultiReqLoopStepArgs {
     uint32_t row_remaining_tokens[kMultiReqPrimaryMaxConcurrency]{};
     uint32_t row_ignore_eos[kMultiReqPrimaryMaxConcurrency]{};
     uint32_t row_kv_steps_left[kMultiReqPrimaryMaxConcurrency]{};
+    uint32_t tp_size = 1u;
+    uint32_t tp_rank = 0u;
+    uint32_t vocab_col_offset = 0u;
+    uint32_t tp_pad = 0u;
+    void* tp_my_aux = nullptr;
+    void* tp_peer_aux = nullptr;
+    uint32_t* tp_my_flags = nullptr;
+    uint32_t* tp_aborted = nullptr;
+    uint32_t* tp_error_word = nullptr;
+    uint64_t tp_reserved = 0u;
 };
 
 static_assert(alignof(McuMultiReqLoopStepArgs) == 16);

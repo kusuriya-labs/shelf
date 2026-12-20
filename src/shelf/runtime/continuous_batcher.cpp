@@ -2097,11 +2097,14 @@ Result<StepResult> ContinuousBatcher::step() {
         const uint32_t min_rows = gpu_mcu::mcu_batch_decode_min_rows();
         const uint32_t burst_cap = gpu_mcu::mcu_batch_decode_burst_cap();
         const uint32_t nreq = plan.batch.num_requests;
+        const bool tp2_burst_candidate =
+            tp_batch_hook_ != nullptr &&
+            executor_.config.tp != nullptr &&
+            executor_.config.tp->tp_size == 2u;
         const bool pure_decode_burst_candidate =
             burst_cap >= 2u && !kv_pool_.is_tiered() &&
             config_.sampled_ids_only &&
-            executor_.tp_schedules.empty() &&
-            tp_batch_hook_ == nullptr &&
+            ((executor_.tp_schedules.empty() && tp_batch_hook_ == nullptr) || tp2_burst_candidate) &&
             !dflash2_available() &&
             !config_.ngram.enabled &&
             prefix_cache_ == nullptr &&
@@ -2236,7 +2239,7 @@ Result<StepResult> ContinuousBatcher::step() {
                 }
             }
             const bool use_freelist =
-                gpu_mcu::mcu_batch_kv_freelist_enabled() && !any_in_sink;
+                !tp2_burst_candidate && gpu_mcu::mcu_batch_kv_freelist_enabled() && !any_in_sink;
             if (all_ok && safe_steps >= 2u) {
                 const uint32_t avail_pages = kv_pool_.num_free_pages();
                 while (safe_steps >= 2u) {
@@ -2382,6 +2385,11 @@ Result<StepResult> ContinuousBatcher::step() {
     auto exec_result = [&]() -> Result<BatchExecutionOutput> {
         schedule_next_ple_prefetch();
         if (tp_batch_hook_ != nullptr) {
+            if (armed_burst != nullptr) {
+                ExecuteBatchOptions burst_opt{};
+                burst_opt.mcu_batch_burst = armed_burst;
+                return tp_batch_hook_->on_execute(plan.batch, &burst_opt);
+            }
             return verify_options.empty() ? tp_batch_hook_->on_execute(plan.batch)
                                           : tp_batch_hook_->on_execute(plan.batch, verify_options.data());
         }

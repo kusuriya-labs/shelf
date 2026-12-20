@@ -1,5 +1,6 @@
 #include "support/test_harness.h"
 
+#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
 
 #include <cstdint>
@@ -268,6 +269,18 @@ int main(int argc, char** argv) {
     const std::string j4 = mcu::format_multireq_plan_json(c4);
     ctx.check(j4.find("\"worker_cus_used\": 62") != std::string::npos, "json has worker_cus_used=62");
     ctx.check(j4.find("\"worker_grid_blocks\": 124") != std::string::npos, "json has worker_grid_blocks=124");
+
+    ctx.check(sizeof(mcu::McuMultiReqFinalizeArgs) <= 576u, "McuMultiReqFinalizeArgs fits kernarg slot");
+    ctx.check(std::strcmp(mcu::kGpuMcuQwen4BatchDecodeTp2SingleRotG4Symbol,
+                          "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_single_rotg4") == 0,
+              "TP=2 single rotg4 symbol");
+    ctx.check(std::strcmp(mcu::kGpuMcuQwen4BatchDecodeM16Tp2RotG4Symbol,
+                          "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_tp2_rotg4") == 0,
+              "TP=2 m16 rotg4 symbol");
+    mcu::McuMultiReqFinalizeArgs fin{};
+    mcu::McuMultiReqLoopStepArgs ls{};
+    ctx.check(fin.tp_size == 1u && fin.vocab_col_offset == 0u, "finalize default tp_size=1");
+    ctx.check(ls.tp_size == 1u && ls.vocab_col_offset == 0u, "loop step default tp_size=1");
 
     if (argc == 3 && std::strcmp(argv[1], "--dump-plans") == 0) {
         const std::string dir = argv[2];

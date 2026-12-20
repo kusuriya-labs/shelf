@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -313,6 +314,33 @@ void test_asymmetric_pcie_topology_detection() {
     }
 }
 
+void test_mcu_tp_aux_argmax_contract() {
+    check(rt::kMcuTpAuxMaxRows == 64u, "McuTpAuxMaxRows == 64");
+    check(rt::kMcuTpAuxSlots == 2u, "McuTpAuxSlots == 2");
+    check(sizeof(rt::McuTpAuxSlot) * rt::kMcuTpAuxSlots <= rt::kMcuTpAuxBytes,
+          "McuTpAuxSlot double-buffer fits in kMcuTpAuxBytes");
+    check(rt::p2p_argmax_peer_wins(1.0f, 10, 2.0f, 200), "higher peer value wins");
+    check(!rt::p2p_argmax_peer_wins(2.0f, 200, 1.0f, 10), "lower peer value loses");
+    check(rt::p2p_argmax_peer_wins(3.5f, 124160, 3.5f, 42), "tie breaks to lower token id");
+    check(!rt::p2p_argmax_peer_wins(3.5f, 42, 3.5f, 124160), "tie keeps lower local token id");
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    check(rt::p2p_argmax_peer_wins(nan_v, 10, -1.0f, 124160), "finite peer beats local NaN");
+    check(!rt::p2p_argmax_peer_wins(-1.0f, 10, nan_v, 124160), "finite local beats peer NaN");
+    check(!rt::p2p_argmax_peer_wins(nan_v, 10, nan_v, 124160), "dual NaN stays deterministic");
+    struct Pair { float v; int32_t id; };
+    const std::array<Pair, 4> cases{{
+        {5.25f, 12}, {5.25f, 124200}, {-10.0f, 999}, {0.0f, 124160}
+    }};
+    for (const auto& a : cases) {
+        for (const auto& b : cases) {
+            if (a.id == b.id) continue;
+            const int32_t r0 = rt::p2p_argmax_peer_wins(a.v, a.id, b.v, b.id) ? b.id : a.id;
+            const int32_t r1 = rt::p2p_argmax_peer_wins(b.v, b.id, a.v, a.id) ? a.id : b.id;
+            check(r0 == r1, "rank 0 and rank 1 converge on identical winner");
+        }
+    }
+}
+
 }
 
 int main() {
@@ -321,6 +349,7 @@ int main() {
     test_generation_wrap_and_mtp_sharded_argmax();
     test_abort_and_resume_protocol();
     test_asymmetric_pcie_topology_detection();
+    test_mcu_tp_aux_argmax_contract();
     std::printf("test_pillar_b_p2p_protocol_cpu: passed=%d failed=%d\n",
                 g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

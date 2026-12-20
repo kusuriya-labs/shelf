@@ -2056,46 +2056,48 @@ void qwen4_35b_verify_megakernel_kernel(
                         const uint32_t slot_ar = seq & 1u;
                         const uint32_t n_u4 = m_p * 256u;
                         const uint32_t words_per_cta =
-                            (n_u4 <= kGrid * 16u) ? 16u : ((n_u4 <= kGrid * 32u) ? 32u : 128u);
-                        const uint32_t word_idx = cta * words_per_cta + p_tid;
-                        if (p_tid < words_per_cta && word_idx < n_u4) {
-                            const uint32_t m = word_idx >> 8u;
-                            const uint32_t f = (word_idx & 255u) * 8u;
-                            const bf16_t* const ro_m = routed_out + m * kTopK * kH;
-                            float acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-                            for (uint32_t j = 0u; j < kTopK; ++j) {
-                                const float ew = args.verify_ctrl->sel_weight[m][j];
-                                const short8_t rv =
-                                    *reinterpret_cast<const short8_t*>(ro_m + j * kH + f);
-#pragma unroll
-                                for (uint32_t k = 0u; k < 8u; ++k)
-                                    acc[k] = __fmaf_rn(ew, bf16_short(rv[k]), acc[k]);
-                            }
-                            if (has_shared) {
-                                const float sg = 1.0f / (1.0f + __expf(-args.verify_ctrl->shared_logit[m]));
-                                const short8_t sv =
-                                    *reinterpret_cast<const short8_t*>(shared_out + m * kH + f);
-#pragma unroll
-                                for (uint32_t k = 0u; k < 8u; ++k)
-                                    acc[k] = __fmaf_rn(sg, bf16_short(sv[k]), acc[k]);
-                            }
-                            auto pack2 = [](float a, float b) -> uint32_t {
-                                return static_cast<uint32_t>(to_bf16(a).data) |
-                                       (static_cast<uint32_t>(to_bf16(b).data) << 16u);
-                            };
-                            const uint4 local_u4 = make_uint4(
-                                pack2(acc[0], acc[1]), pack2(acc[2], acc[3]),
-                                pack2(acc[4], acc[5]), pack2(acc[6], acc[7]));
+                            (n_u4 <= kGrid * 16u) ? 16u : ((n_u4 <= kGrid * 32u) ? 32u : kThreads);
+                        if (p_tid < words_per_cta) {
                             uint4* peer_w = nullptr;
                             uint32_t* peer_m = nullptr;
                             uint4* my_w = nullptr;
                             uint32_t* my_m = nullptr;
                             tp_fg_slot_ptrs(args, slot_ar, peer_w, peer_m, my_w, my_m);
-                            tp_ll_send(peer_w, peer_m, word_idx, local_u4);
-                            const uint4 peer_u4 = tp_ll_recv(args, my_w, my_m, word_idx);
-                            tp_allreduce_store_f32(
-                                reinterpret_cast<float4*>(ar_f32_16), word_idx, local_u4, peer_u4);
+                            for (uint32_t word_idx = cta * words_per_cta + p_tid;
+                                 word_idx < n_u4; word_idx += kGrid * words_per_cta) {
+                                const uint32_t m = word_idx >> 8u;
+                                const uint32_t f = (word_idx & 255u) * 8u;
+                                const bf16_t* const ro_m = routed_out + m * kTopK * kH;
+                                float acc[8]{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                                for (uint32_t j = 0u; j < kTopK; ++j) {
+                                    const float ew = args.verify_ctrl->sel_weight[m][j];
+                                    const short8_t rv =
+                                        *reinterpret_cast<const short8_t*>(ro_m + j * kH + f);
+#pragma unroll
+                                    for (uint32_t k = 0u; k < 8u; ++k)
+                                        acc[k] = __fmaf_rn(ew, bf16_short(rv[k]), acc[k]);
+                                }
+                                if (has_shared) {
+                                    const float sg = 1.0f / (1.0f + __expf(-args.verify_ctrl->shared_logit[m]));
+                                    const short8_t sv =
+                                        *reinterpret_cast<const short8_t*>(shared_out + m * kH + f);
+#pragma unroll
+                                    for (uint32_t k = 0u; k < 8u; ++k)
+                                        acc[k] = __fmaf_rn(sg, bf16_short(sv[k]), acc[k]);
+                                }
+                                auto pack2 = [](float a, float b) -> uint32_t {
+                                    return static_cast<uint32_t>(to_bf16(a).data) |
+                                           (static_cast<uint32_t>(to_bf16(b).data) << 16u);
+                                };
+                                const uint4 local_u4 = make_uint4(
+                                    pack2(acc[0], acc[1]), pack2(acc[2], acc[3]),
+                                    pack2(acc[4], acc[5]), pack2(acc[6], acc[7]));
+                                tp_ll_send(peer_w, peer_m, word_idx, local_u4);
+                                const uint4 peer_u4 = tp_ll_recv(args, my_w, my_m, word_idx);
+                                tp_allreduce_store_f32(
+                                    reinterpret_cast<float4*>(ar_f32_16), word_idx, local_u4, peer_u4);
+                            }
                             tp_wait_stores();
                         }
                         lds_barrier();

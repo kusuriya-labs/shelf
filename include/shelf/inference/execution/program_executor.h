@@ -430,6 +430,8 @@ struct HostExecutionContext {
     uint32_t* tp_fg4_flags[4] = {nullptr, nullptr, nullptr, nullptr};
     uint32_t* tp_fg4_seq = nullptr;
     uint32_t* tp_fg4_aborted = nullptr;
+    void* tp_fg_mcu_my_aux = nullptr;
+    void* tp_fg_mcu_peer_aux = nullptr;
     bool capturing_graph = false;
     bool tp_active = false;
     CustomLayerDispatchFn custom_layer_dispatch = nullptr;

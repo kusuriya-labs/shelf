@@ -325,6 +325,10 @@ def infer_residency_requirement(
             "shelf_gpu_mcu_qwen4_35b_batch_decode_rotg4",
             "shelf_gpu_mcu_qwen4_35b_batch_decode_bf16",
             "shelf_gpu_mcu_qwen4_35b_batch_decode_fp8",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_single_rotg4",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_rotg4",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_bf16",
+            "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_fp8",
         )
         or kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_batch_decode_m16_")
         or kernel_name.startswith("shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_")

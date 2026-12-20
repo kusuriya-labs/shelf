@@ -612,6 +612,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step(
         }
     }
 
+    __shared__ float s_best_val[mcu::kMultiReqPrimaryMaxConcurrency];
     __shared__ int32_t s_sampled[mcu::kMultiReqPrimaryMaxConcurrency];
     __shared__ uint32_t s_continue_mode;
     if (tid == 0u) s_continue_mode = 0u;
@@ -639,17 +640,25 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_loop_step(
             }
         }
         if (lane == 0u) {
-            s_sampled[r] = (bi == INT32_MAX) ? -1 : bi;
+            s_best_val[r] = (bi == INT32_MAX) ? -INFINITY : bv;
+            s_sampled[r] = (bi == INT32_MAX) ? -1 : (bi + static_cast<int32_t>(a->vocab_col_offset));
         }
     }
     __syncthreads();
+    bool p2p_ok = true;
+    if (a->tp_size == 2u) {
+        p2p_ok = tp_mcu_aux_exchange_argmax(
+            rows, s_best_val, s_sampled,
+            a->tp_my_aux, a->tp_peer_aux, a->tp_my_flags,
+            a->tp_aborted, a->tp_error_word, tid);
+    }
 
     if (tid == 0u) {
         uint32_t eos_mask = 0u;
         uint32_t max_tok_mask = 0u;
         uint32_t need_kv_mask = 0u;
         bool kv_exhausted = false;
-        bool dev_err = (a->error_word != nullptr && (*a->error_word) != 0u);
+        bool dev_err = !p2p_ok || (a->error_word != nullptr && (*a->error_word) != 0u);
         for (uint32_t r = 0u; r < rows; ++r) dev_err |= s_sampled[r] < 0;
         for (uint32_t r = 0u; r < rows && r < mcu::kMultiReqPrimaryMaxConcurrency; ++r) {
             const int32_t tok = s_sampled[r];

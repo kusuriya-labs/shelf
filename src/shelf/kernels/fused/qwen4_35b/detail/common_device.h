@@ -585,6 +585,23 @@ __device__ __forceinline__ uint32_t tp_zero_lanes(uint32_t a, uint32_t b, uint32
     return ::shelf::runtime::p2p_zero_lane_mask(a, b, c, d);
 }
 
+__device__ __forceinline__ void tp_fg_slot_ptrs_raw(
+    void* fg_my_inbox,
+    void* fg_peer_inbox,
+    uint32_t slot,
+    uint4*& peer_w,
+    uint32_t*& peer_m,
+    uint4*& my_w,
+    uint32_t*& my_m) {
+    const size_t slot_off = static_cast<size_t>(slot) * kQwen4_35bFgSlotBytes;
+    uint8_t* const peer_base = static_cast<uint8_t*>(fg_peer_inbox) + slot_off;
+    uint8_t* const my_base = static_cast<uint8_t*>(fg_my_inbox) + slot_off;
+    peer_w = reinterpret_cast<uint4*>(peer_base);
+    peer_m = reinterpret_cast<uint32_t*>(peer_base + kQwen4_35bFgSlotPayloadBytes);
+    my_w = reinterpret_cast<uint4*>(my_base);
+    my_m = reinterpret_cast<uint32_t*>(my_base + kQwen4_35bFgSlotPayloadBytes);
+}
+
 __device__ __forceinline__ void tp_fg_slot_ptrs(
     const Qwen4_35bMegakernelArgs& args,
     uint32_t slot,
@@ -592,13 +609,7 @@ __device__ __forceinline__ void tp_fg_slot_ptrs(
     uint32_t*& peer_m,
     uint4*& my_w,
     uint32_t*& my_m) {
-    const size_t slot_off = static_cast<size_t>(slot) * kQwen4_35bFgSlotBytes;
-    uint8_t* const peer_base = static_cast<uint8_t*>(args.fg_peer_inbox) + slot_off;
-    uint8_t* const my_base = static_cast<uint8_t*>(args.fg_my_inbox) + slot_off;
-    peer_w = reinterpret_cast<uint4*>(peer_base);
-    peer_m = reinterpret_cast<uint32_t*>(peer_base + kQwen4_35bFgSlotPayloadBytes);
-    my_w = reinterpret_cast<uint4*>(my_base);
-    my_m = reinterpret_cast<uint32_t*>(my_base + kQwen4_35bFgSlotPayloadBytes);
+    tp_fg_slot_ptrs_raw(args.fg_my_inbox, args.fg_peer_inbox, slot, peer_w, peer_m, my_w, my_m);
 }
 
 __device__ __forceinline__ void tp_ll_send(uint4* peer_w, uint32_t* peer_m, uint32_t k, uint4 v) {
@@ -619,9 +630,11 @@ __device__ __forceinline__ void tp_ll_send(uint4* peer_w, uint32_t* peer_m, uint
     }
 }
 
-__device__ __forceinline__ uint4 tp_ll_recv(
-    const Qwen4_35bMegakernelArgs& args, uint4* my_w, uint32_t* my_m, uint32_t k) {
+__device__ __forceinline__ uint4 tp_ll_recv_ptrs(
+    uint32_t* fg_aborted, uint32_t* error_word, uint4* my_w, uint32_t* my_m, uint32_t k) {
     uint4 w = make_uint4(0u, 0u, 0u, 0u);
+    constexpr uint32_t kTpLlWatchdogTicks = 500000000u;
+    uint32_t start_ts = 0u;
     bool used_mask = false;
     for (uint32_t spins = 1u;; ++spins) {
         w = tp_ld128_sys(my_w + k);
@@ -631,13 +644,24 @@ __device__ __forceinline__ uint4 tp_ll_recv(
         if (::shelf::runtime::p2p_ll_is_complete(w.x, w.y, w.z, w.w, m, used_mask)) {
             break;
         }
-        if ((spins & 255u) == 0u && args.fg_aborted && tp_ld32_sys(args.fg_aborted)) {
-            if (args.error_word) {
-                atomicCAS(args.error_word,
-                          static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
-                          static_cast<uint32_t>(::shelf::runtime::ProgramStatus::INVALID_BINDING));
+        if ((spins & 255u) == 0u) {
+            bool timed_out = false;
+            const uint32_t now_ts = static_cast<uint32_t>(wall_clock64());
+            if (spins == 256u) {
+                start_ts = now_ts;
+            } else if (static_cast<uint32_t>(now_ts - start_ts) >= kTpLlWatchdogTicks) {
+                timed_out = true;
             }
-            return make_uint4(0u, 0u, 0u, 0u);
+            if (timed_out || (fg_aborted && tp_ld32_sys(fg_aborted))) {
+                if (timed_out && fg_aborted) {
+                    tp_st32_sys(fg_aborted, 1u);
+                }
+                if (error_word) {
+                    tp_st32_sys(error_word,
+                                static_cast<uint32_t>(::shelf::runtime::ProgramStatus::INVALID_BINDING));
+                }
+                return make_uint4(0u, 0u, 0u, 0u);
+            }
         }
     }
     tp_st128_sys(my_w + k, make_uint4(0u, 0u, 0u, 0u));
@@ -648,6 +672,11 @@ __device__ __forceinline__ uint4 tp_ll_recv(
                       ::shelf::runtime::p2p_ll_decode_word(w.y),
                       ::shelf::runtime::p2p_ll_decode_word(w.z),
                       ::shelf::runtime::p2p_ll_decode_word(w.w));
+}
+
+__device__ __forceinline__ uint4 tp_ll_recv(
+    const Qwen4_35bMegakernelArgs& args, uint4* my_w, uint32_t* my_m, uint32_t k) {
+    return tp_ll_recv_ptrs(args.fg_aborted, args.error_word, my_w, my_m, k);
 }
 
 __device__ __forceinline__ void tp_allreduce_store_f32(float4* out4, uint32_t i, uint4 own, uint4 peer) {
@@ -664,6 +693,47 @@ __device__ __forceinline__ void tp_allreduce_store_f32(float4* out4, uint32_t i,
 }
 
 template <typename SmemT>
+__device__ __forceinline__ void tp_allreduce_bf16_rows_ptrs(
+    uint32_t tp_size,
+    void* fg_my_inbox,
+    void* fg_peer_inbox,
+    uint32_t* fg_aborted,
+    uint32_t* error_word,
+    Qwen4_35bCtrl* ctrl,
+    bf16_t* buf,
+    uint32_t rows,
+    uint64_t& next_epoch,
+    SmemT& s,
+    uint32_t cta,
+    uint32_t tid) {
+    if (tp_size <= 1u) return;
+    const uint32_t seq = s.tp_seq + 1u;
+    const uint32_t slot = seq & 1u;
+    const uint32_t n_u4 = rows * 256u;
+    const uint32_t grid = active_grid();
+    const uint32_t words_per_cta =
+        (n_u4 <= grid * 16u) ? 16u : ((n_u4 <= grid * 32u) ? 32u : kThreads);
+    if (tid < words_per_cta) {
+        uint4* peer_w = nullptr;
+        uint32_t* peer_m = nullptr;
+        uint4* my_w = nullptr;
+        uint32_t* my_m = nullptr;
+        tp_fg_slot_ptrs_raw(fg_my_inbox, fg_peer_inbox, slot, peer_w, peer_m, my_w, my_m);
+        uint4* const buf4 = reinterpret_cast<uint4*>(buf);
+        for (uint32_t idx = cta * words_per_cta + tid; idx < n_u4; idx += grid * words_per_cta) {
+            const uint4 own = buf4[idx];
+            tp_ll_send(peer_w, peer_m, idx, own);
+            const uint4 peer = tp_ll_recv_ptrs(fg_aborted, error_word, my_w, my_m, idx);
+            buf4[idx] = bf16x8_add_u4(own, peer);
+        }
+        tp_wait_stores();
+    }
+    lds_barrier();
+    if (tid == 0u) s.tp_seq = seq;
+    grid_barrier(ctrl, next_epoch, tid);
+}
+
+template <typename SmemT>
 __device__ __forceinline__ void tp_allreduce_bf16_rows(
     const Qwen4_35bMegakernelArgs& args,
     bf16_t* buf,
@@ -672,29 +742,9 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows(
     SmemT& s,
     uint32_t cta,
     uint32_t tid) {
-    if (args.tp_size <= 1u) return;
-    const uint32_t seq = s.tp_seq + 1u;
-    const uint32_t slot = seq & 1u;
-    const uint32_t n_u4 = rows * 256u;
-    const uint32_t words_per_cta =
-        (n_u4 <= active_grid() * 16u) ? 16u : ((n_u4 <= active_grid() * 32u) ? 32u : 128u);
-    const uint32_t idx = cta * words_per_cta + tid;
-    if (tid < words_per_cta && idx < n_u4) {
-        uint4* peer_w = nullptr;
-        uint32_t* peer_m = nullptr;
-        uint4* my_w = nullptr;
-        uint32_t* my_m = nullptr;
-        tp_fg_slot_ptrs(args, slot, peer_w, peer_m, my_w, my_m);
-        uint4* const buf4 = reinterpret_cast<uint4*>(buf);
-        const uint4 own = buf4[idx];
-        tp_ll_send(peer_w, peer_m, idx, own);
-        const uint4 peer = tp_ll_recv(args, my_w, my_m, idx);
-        buf4[idx] = bf16x8_add_u4(own, peer);
-        tp_wait_stores();
-    }
-    lds_barrier();
-    if (tid == 0u) s.tp_seq = seq;
-    grid_barrier(args.ctrl, next_epoch, tid);
+    tp_allreduce_bf16_rows_ptrs(
+        args.tp_size, args.fg_my_inbox, args.fg_peer_inbox, args.fg_aborted, args.error_word,
+        args.ctrl, buf, rows, next_epoch, s, cta, tid);
 }
 template <typename SmemT>
 __device__ __forceinline__ void tp_allreduce_bf16_rows_f32(
@@ -710,25 +760,113 @@ __device__ __forceinline__ void tp_allreduce_bf16_rows_f32(
     const uint32_t seq = s.tp_seq + 1u;
     const uint32_t slot = seq & 1u;
     const uint32_t n_u4 = rows * 256u;
+    const uint32_t grid = active_grid();
     const uint32_t words_per_cta =
-        (n_u4 <= active_grid() * 16u) ? 16u : ((n_u4 <= active_grid() * 32u) ? 32u : 128u);
-    const uint32_t idx = cta * words_per_cta + tid;
-    if (tid < words_per_cta && idx < n_u4) {
+        (n_u4 <= grid * 16u) ? 16u : ((n_u4 <= grid * 32u) ? 32u : kThreads);
+    if (tid < words_per_cta) {
         uint4* peer_w = nullptr;
         uint32_t* peer_m = nullptr;
         uint4* my_w = nullptr;
         uint32_t* my_m = nullptr;
         tp_fg_slot_ptrs(args, slot, peer_w, peer_m, my_w, my_m);
         const uint4* const src4 = reinterpret_cast<const uint4*>(buf);
-        const uint4 own = src4[idx];
-        tp_ll_send(peer_w, peer_m, idx, own);
-        const uint4 peer = tp_ll_recv(args, my_w, my_m, idx);
-        tp_allreduce_store_f32(reinterpret_cast<float4*>(out_f32), idx, own, peer);
+        for (uint32_t idx = cta * words_per_cta + tid; idx < n_u4; idx += grid * words_per_cta) {
+            const uint4 own = src4[idx];
+            tp_ll_send(peer_w, peer_m, idx, own);
+            const uint4 peer = tp_ll_recv(args, my_w, my_m, idx);
+            tp_allreduce_store_f32(reinterpret_cast<float4*>(out_f32), idx, own, peer);
+        }
         tp_wait_stores();
     }
     lds_barrier();
     if (tid == 0u) s.tp_seq = seq;
     grid_barrier(args.ctrl, next_epoch, tid);
+}
+
+__device__ __forceinline__ bool tp_mcu_aux_exchange_argmax(
+    uint32_t count,
+    float* sh_vals,
+    int32_t* sh_ids,
+    void* my_aux_void,
+    void* peer_aux_void,
+    uint32_t* my_flags,
+    uint32_t* aborted_ptr,
+    uint32_t* error_word,
+    uint32_t tid) {
+    __shared__ uint32_t sh_seq;
+    __shared__ uint32_t sh_ok;
+    if (tid == 0u) {
+        sh_seq = (my_flags != nullptr)
+            ? (tp_ld32_sys(&my_flags[::shelf::runtime::kMcuTpAuxSeqFlagIndex]) + 1u)
+            : 0u;
+        sh_ok = (my_aux_void != nullptr && peer_aux_void != nullptr &&
+                 my_flags != nullptr && count <= ::shelf::runtime::kMcuTpAuxMaxRows) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (sh_ok == 0u) return false;
+    const uint32_t seq = sh_seq;
+    const uint32_t slot = seq & 1u;
+    auto* const peer_slot =
+        reinterpret_cast<::shelf::runtime::McuTpAuxSlot*>(peer_aux_void) + slot;
+    auto* const my_slot =
+        reinterpret_cast<::shelf::runtime::McuTpAuxSlot*>(my_aux_void) + slot;
+    if (tid < count) {
+        tp_st32_sys(reinterpret_cast<uint32_t*>(&peer_slot->vals[tid]),
+                    __float_as_uint(sh_vals[tid]));
+        tp_st32_sys(reinterpret_cast<uint32_t*>(&peer_slot->ids[tid]),
+                    static_cast<uint32_t>(sh_ids[tid]));
+        tp_wait_stores();
+    }
+    if (tid == 0u) {
+        tp_st32_sys(&peer_slot->count, count);
+        tp_wait_stores();
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        tp_st32_sys(&peer_slot->ready_seq, seq);
+        tp_wait_stores();
+        constexpr uint64_t kAuxWatchdogTicks = 500000000ull;
+        uint64_t start_ts = 0ull;
+        for (uint32_t spins = 1u;; ++spins) {
+            const uint32_t seen = tp_ld32_sys(&my_slot->ready_seq);
+            if (::shelf::runtime::p2p_generation_reached(seen, seq)) break;
+            if ((spins & 255u) == 0u) {
+                bool timed_out = false;
+                if (start_ts == 0ull) {
+                    start_ts = wall_clock64();
+                } else if ((wall_clock64() - start_ts) >= kAuxWatchdogTicks) {
+                    timed_out = true;
+                }
+                if (timed_out || (aborted_ptr != nullptr && tp_ld32_sys(aborted_ptr) != 0u)) {
+                    if (timed_out && aborted_ptr != nullptr) {
+                        tp_st32_sys(aborted_ptr, 1u);
+                    }
+                    if (error_word != nullptr) {
+                        tp_st32_sys(error_word,
+                                    static_cast<uint32_t>(::shelf::runtime::ProgramStatus::INVALID_BINDING));
+                    }
+                    sh_ok = 0u;
+                    break;
+                }
+            }
+        }
+        tp_st32_sys(&my_flags[::shelf::runtime::kMcuTpAuxSeqFlagIndex], seq);
+        tp_wait_stores();
+    }
+    __syncthreads();
+    if (sh_ok == 0u) return false;
+    if (tid < count) {
+        const float peer_val = __uint_as_float(
+            tp_ld32_sys(reinterpret_cast<const uint32_t*>(&my_slot->vals[tid])));
+        const int32_t peer_id = static_cast<int32_t>(
+            tp_ld32_sys(reinterpret_cast<const uint32_t*>(&my_slot->ids[tid])));
+        if (::shelf::runtime::p2p_argmax_peer_wins(sh_vals[tid], sh_ids[tid], peer_val, peer_id)) {
+            sh_vals[tid] = peer_val;
+            sh_ids[tid] = peer_id;
+        }
+    }
+    __syncthreads();
+    return true;
 }
 
 __device__ __forceinline__ void tp4_add_u4_bf16x8(uint4 v, float (&acc)[8]) {

@@ -25,6 +25,26 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_fp8(const Qwen4_35bMegakernelArgs* in_
     mcu_qwen4_35b_coop_dispatch<KVCacheDType::FP8_E4M3, true, false>(in_args);
 }
 
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+void shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_single_rotg4(const Qwen4_35bMegakernelArgs* in_args) {
+    mcu_qwen4_35b_coop_dispatch<KVCacheDType::ROTG4, true, true, false, 2u>(in_args);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+void shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_rotg4(const Qwen4_35bMegakernelArgs* in_args) {
+    mcu_qwen4_35b_coop_dispatch<KVCacheDType::ROTG4, true, false, false, 2u>(in_args);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+void shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_bf16(const Qwen4_35bMegakernelArgs* in_args) {
+    mcu_qwen4_35b_coop_dispatch<KVCacheDType::BF16, true, false, false, 2u>(in_args);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(12, 12)))
+void shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_fp8(const Qwen4_35bMegakernelArgs* in_args) {
+    mcu_qwen4_35b_coop_dispatch<KVCacheDType::FP8_E4M3, true, false, false, 2u>(in_args);
+}
+
 extern "C" __global__ __launch_bounds__(kThreads)
 void shelf_gpu_mcu_qwen4_35b_batch_decode_finalize(
     const ::shelf::runtime::gpu_mcu::McuMultiReqFinalizeArgs* a) {
@@ -74,6 +94,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_finalize(
         }
     }
 
+    __shared__ float s_best_val[::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency];
     __shared__ int32_t s_sampled[::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency];
     for (uint32_t r = wave; r < rows && r < ::shelf::runtime::gpu_mcu::kMultiReqPrimaryMaxConcurrency; r += 8u) {
         const float* vr = a->refine_max_val + static_cast<size_t>(r) * a->max_unique;
@@ -98,10 +119,24 @@ void shelf_gpu_mcu_qwen4_35b_batch_decode_finalize(
             }
         }
         if (lane == 0u) {
-            s_sampled[r] = (bi == INT32_MAX) ? 0 : bi;
+            s_best_val[r] = (bi == INT32_MAX) ? -INFINITY : bv;
+            s_sampled[r] = (bi == INT32_MAX) ? 0 : (bi + static_cast<int32_t>(a->vocab_col_offset));
         }
     }
     __syncthreads();
+    if (a->tp_size == 2u) {
+        if (!tp_mcu_aux_exchange_argmax(
+                rows, s_best_val, s_sampled,
+                a->tp_my_aux, a->tp_peer_aux, a->tp_my_flags,
+                a->tp_aborted, a->error_word, tid)) {
+            if (tid == 0u && a->step_out) {
+                a->step_out->completed_rows = 0u;
+                a->step_out->status_code = 1u;
+            }
+            ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+            return;
+        }
+    }
 
     if (tid == 0u) {
         uint32_t eos_mask = 0u;

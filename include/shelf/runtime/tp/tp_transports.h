@@ -172,6 +172,7 @@ private:
     std::vector<std::pair<int, void*>> retired_inbox_;
     std::array<void*, 2> fg_inbox_{{nullptr, nullptr}};
     std::array<uint32_t*, 2> fg_flags_{{nullptr, nullptr}};
+    std::array<void*, 2> fg_mcu_aux_{{nullptr, nullptr}};
     std::array<void*, 4> fg4_inbox_{{nullptr, nullptr, nullptr, nullptr}};
     std::array<uint32_t*, 4> fg4_flags_{{nullptr, nullptr, nullptr, nullptr}};
     std::array<uint32_t*, 4> fg4_seq_{{nullptr, nullptr, nullptr, nullptr}};

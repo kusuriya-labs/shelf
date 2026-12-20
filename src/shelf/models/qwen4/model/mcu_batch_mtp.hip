@@ -1,5 +1,6 @@
 #include "mcu_batch_mtp.h"
 
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
@@ -20,6 +21,7 @@
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/spec_sampling_coupling.h>
 #include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/tp/tp_execution.h>
 
 #include "shelf_gpu_mcu_qwen4_batch_mtp_draft_hsaco.inc"
 
@@ -235,8 +237,19 @@ inline bool parse_hc_mix_ops(
 inline bool parse_qwen4_35b_target_program(
     const Program& program,
     const Executor& target,
+    uint32_t tp_size,
     ParsedQwen4Target& out) noexcept {
     out = ParsedQwen4Target{};
+    if (tp_size != 1u && tp_size != 2u) return false;
+    const uint32_t gdn_qkv_rows = 8192u / tp_size;
+    const uint32_t gdn_z_rows = 4096u / tp_size;
+    const uint32_t gdn_v_heads = 32u / tp_size;
+    const uint32_t gdn_conv_dim = krn::kQwen4_35bGdnConvDim / tp_size;
+    const uint32_t qsa_q_rows = 8192u / tp_size;
+    const uint32_t qsa_kv_rows = (tp_size == 1u) ? 512u : 256u;
+    const uint32_t qsa_o_cols = 4096u / tp_size;
+    const uint32_t moe_inter = krn::kQwen4_35bMoeInter / tp_size;
+    const uint32_t shared_inter_local = krn::kQwen4_35bSharedInter / tp_size;
     const auto& ops = program.dispatches;
     const auto& weights = target.host_weight_slots;
     const size_t total = ops.size();
@@ -301,7 +314,7 @@ inline bool parse_qwen4_35b_target_program(
             return false;
         }
         const uint32_t first_rows = weights[ops[pos].weight_index].rows;
-        if (first_rows == 8192u) {
+        if (first_rows == gdn_qkv_rows) {
             if (pos + 14u > total) return false;
             const auto& g0 = ops[pos + 0u];
             const auto& g1 = ops[pos + 1u];
@@ -314,11 +327,11 @@ inline bool parse_qwen4_35b_target_program(
             if (g0.weight_index >= weights.size() || g1.weight_index >= weights.size() ||
                 g2.weight_index >= weights.size() || g3.weight_index >= weights.size() ||
                 g13.weight_index >= weights.size() ||
-                !weight_supported_dense(weights[g0.weight_index], 8192u, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[g1.weight_index], 4096u, krn::kQwen4_35bHidden) ||
-                !weight_supported_bf16_only(weights[g2.weight_index], 32u, krn::kQwen4_35bHidden) ||
-                !weight_supported_bf16_only(weights[g3.weight_index], 32u, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[g13.weight_index], krn::kQwen4_35bHidden, 4096u) ||
+                !weight_supported_dense(weights[g0.weight_index], gdn_qkv_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[g1.weight_index], gdn_z_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_bf16_only(weights[g2.weight_index], gdn_v_heads, krn::kQwen4_35bHidden) ||
+                !weight_supported_bf16_only(weights[g3.weight_index], gdn_v_heads, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[g13.weight_index], krn::kQwen4_35bHidden, gdn_z_rows) ||
                 g4.kernel_id != KernelId::STATEFUL_CAUSAL_CONV1D ||
                 g9.kernel_id != KernelId::GDN_RECURRENCE) {
                 return false;
@@ -353,10 +366,10 @@ inline bool parse_qwen4_35b_target_program(
                 q6.weight_index >= weights.size() || q7.weight_index >= weights.size() ||
                 q17.weight_index >= weights.size() ||
                 !weight_supported_dense(weights[q0.weight_index], 640u, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[q5.weight_index], 8192u, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[q6.weight_index], 512u, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[q7.weight_index], 512u, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[q17.weight_index], krn::kQwen4_35bHidden, 4096u) ||
+                !weight_supported_dense(weights[q5.weight_index], qsa_q_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[q6.weight_index], qsa_kv_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[q7.weight_index], qsa_kv_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[q17.weight_index], krn::kQwen4_35bHidden, qsa_o_cols) ||
                 q4.kernel_id != KernelId::QSA_SELECT || q4.flags == 0u ||
                 q4.compute_spec != std::min(krn::kQwen4_35bIdxTopK, q4.flags) ||
                 (has_rope && (q4.flags != out.qsa_max_blocks || q4.compute_spec != out.qsa_top_k))) {
@@ -417,12 +430,12 @@ inline bool parse_qwen4_35b_target_program(
                 m10.weight_index >= weights.size() || m12.weight_index >= weights.size() ||
                 !weight_supported_bf16_only(weights[m0.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden) ||
                 !weight_supported_bf16_only(weights[m1.weight_index], 1u, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m5.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bMoeInter, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m6.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bMoeInter, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m8.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden, krn::kQwen4_35bMoeInter) ||
-                !weight_supported_dense(weights[m9.weight_index], krn::kQwen4_35bSharedInter, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[m10.weight_index], krn::kQwen4_35bSharedInter, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[m12.weight_index], krn::kQwen4_35bHidden, krn::kQwen4_35bSharedInter)) {
+                !weight_supported_grouped(weights[m5.weight_index], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
+                !weight_supported_grouped(weights[m6.weight_index], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
+                !weight_supported_grouped(weights[m8.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden, moe_inter) ||
+                !weight_supported_dense(weights[m9.weight_index], shared_inter_local, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[m10.weight_index], shared_inter_local, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[m12.weight_index], krn::kQwen4_35bHidden, shared_inter_local)) {
                 return false;
             }
             ld.w_router = m0.weight_index;
@@ -442,9 +455,9 @@ inline bool parse_qwen4_35b_target_program(
             if (m0.weight_index >= weights.size() || m4.weight_index >= weights.size() ||
                 m5.weight_index >= weights.size() || m7.weight_index >= weights.size() ||
                 !weight_supported_bf16_only(weights[m0.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m4.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bMoeInter, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m5.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bMoeInter, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m7.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden, krn::kQwen4_35bMoeInter)) {
+                !weight_supported_grouped(weights[m4.weight_index], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
+                !weight_supported_grouped(weights[m5.weight_index], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
+                !weight_supported_grouped(weights[m7.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden, moe_inter)) {
                 return false;
             }
             ld.w_router = m0.weight_index;
@@ -502,8 +515,8 @@ inline bool parse_qwen4_35b_target_program(
         if (ld.has_ple && (!param_ok(ld.p_ple_norm_key, width) || !param_ok(ld.p_ple_norm_query, width) ||
                            !param_ok(ld.p_ple_norm_conv, width) || !param_ok(ld.p_ple_conv, width * 4u))) return false;
         if (ld.is_gdn) {
-            if (!param_ok(ld.p_attn0, krn::kQwen4_35bGdnConvDim * 4u) || !param_ok(ld.p_attn1, 32u) ||
-                !param_ok(ld.p_attn2, 32u) || !param_ok(ld.p_attn3, 128u)) return false;
+            if (!param_ok(ld.p_attn0, gdn_conv_dim * 4u) || !param_ok(ld.p_attn1, gdn_v_heads) ||
+                !param_ok(ld.p_attn2, gdn_v_heads) || !param_ok(ld.p_attn3, 128u)) return false;
         } else if (!param_ok(ld.p_attn0, 256u) || !param_ok(ld.p_attn1, 256u) ||
                    !param_ok(ld.p_attn2, 128u) || !param_ok(ld.p_attn3, 128u)) return false;
     }
@@ -520,8 +533,10 @@ inline bool populate_draft_weights_and_params(
     const std::vector<StaticParameterSlot>& hp,
     const WeightSlot* dev_w,
     const StaticParameterSlot* dev_p,
+    uint32_t tp_size,
     mcu::McuBatchMtpDraftArgs& d) noexcept {
-    if (hp.size() < 7u || hp.size() > 16u || (hw.size() != 20u && hw.size() != 24u)) {
+    if ((tp_size != 1u && tp_size != 2u) || hp.size() < 7u || hp.size() > 16u ||
+        (hw.size() != 20u && hw.size() != 24u)) {
         return false;
     }
     const bool has_shared = (hw.size() == 24u);
@@ -562,7 +577,10 @@ inline bool populate_draft_weights_and_params(
     constexpr uint32_t h = krn::kQwen4_35bHidden;
     constexpr uint32_t w = krn::kQwen4_35bWidth;
     constexpr uint32_t e = krn::kQwen4_35bExperts;
-    constexpr uint32_t i = krn::kQwen4_35bMoeInter;
+    const uint32_t i = krn::kQwen4_35bMoeInter / tp_size;
+    const uint32_t q_rows = 8192u / tp_size;
+    const uint32_t kv_rows = (tp_size == 1u) ? 512u : 256u;
+    const uint32_t o_cols = 4096u / tp_size;
     auto hc = [&](uint32_t idx, uint32_t n, uint32_t k) {
         return hw[idx].format != quantization::WeightFormat::Exl3Mul24 &&
                weight_supported_hc(hw[idx], n, k);
@@ -574,10 +592,10 @@ inline bool populate_draft_weights_and_params(
     if (!weight_supported_embed(hw[d.w_embed], h) ||
         !weight_supported_dense(hw[d.w_fc_hidden], h, h) ||
         !weight_supported_dense(hw[d.w_fc_embed], h, h) ||
-        !weight_supported_dense(hw[d.w_q], 8192u, h) ||
-        !weight_supported_dense(hw[d.w_k], 512u, h) ||
-        !weight_supported_dense(hw[d.w_v], 512u, h) ||
-        !weight_supported_dense(hw[d.w_o], h, 4096u) ||
+        !weight_supported_dense(hw[d.w_q], q_rows, h) ||
+        !weight_supported_dense(hw[d.w_k], kv_rows, h) ||
+        !weight_supported_dense(hw[d.w_v], kv_rows, h) ||
+        !weight_supported_dense(hw[d.w_o], h, o_cols) ||
         !weight_supported_bf16_only(hw[d.w_router], e, h) ||
         !weight_supported_grouped(hw[d.w_gate_experts], e, i, h) ||
         !weight_supported_grouped(hw[d.w_up_experts], e, i, h) ||
@@ -655,6 +673,7 @@ struct alignas(64) McuBatchMtpPayload {
 
 struct McuBatchMtpRuntime {
     int device = -1;
+    uint32_t tp_size = 1u;
     bool initialized = false;
     mcu::GpuMcuPersistentSession session;
 
@@ -755,16 +774,25 @@ struct McuBatchMtpRuntime {
     size_t cached_dispatch_count = 0u;
     ParsedQwen4Target parsed_target{};
 
-    Status init(int dev) {
+    Status init(int dev, uint32_t tp) {
         if (initialized) return Status::make_ok();
         device = dev;
+        tp_size = tp;
 
         const mcu::GpuMcuWorkerImage img = gpu_mcu_qwen4_batch_mtp_image();
-        constexpr std::array coop_syms{
-            mcu::kGpuMcuBatchMtpDraftFp8Symbol,
-            mcu::kGpuMcuBatchMtpVerifyRotG4Symbol,
-            mcu::kGpuMcuBatchMtpVerifyBf16Symbol,
-            mcu::kGpuMcuBatchMtpVerifyFp8Symbol,
+        const char* const draft_sym = (tp == 2u)
+            ? mcu::kGpuMcuBatchMtpDraftTp2Fp8Symbol : mcu::kGpuMcuBatchMtpDraftFp8Symbol;
+        const char* const verify_rotg4_sym = (tp == 2u)
+            ? mcu::kGpuMcuBatchMtpVerifyTp2RotG4Symbol : mcu::kGpuMcuBatchMtpVerifyRotG4Symbol;
+        const char* const verify_bf16_sym = (tp == 2u)
+            ? mcu::kGpuMcuBatchMtpVerifyTp2Bf16Symbol : mcu::kGpuMcuBatchMtpVerifyBf16Symbol;
+        const char* const verify_fp8_sym = (tp == 2u)
+            ? mcu::kGpuMcuBatchMtpVerifyTp2Fp8Symbol : mcu::kGpuMcuBatchMtpVerifyFp8Symbol;
+        const std::array<const char*, 4> coop_syms{
+            draft_sym,
+            verify_rotg4_sym,
+            verify_bf16_sym,
+            verify_fp8_sym,
         };
         const std::array<mcu::GpuMcuCoopImageRequirement, 1> coop_reqs{
             mcu::GpuMcuCoopImageRequirement{img, coop_syms},
@@ -776,9 +804,9 @@ struct McuBatchMtpRuntime {
         auto& queue = session.queue();
 
         auto mod_res = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img.data, img.bytes, mcu::kGpuMcuBatchMtpDraftFp8Symbol);
+            queue, img.data, img.bytes, draft_sym);
         if (!mod_res.ok()) {
-            return mod_res.status().with_context(mcu::kGpuMcuBatchMtpDraftFp8Symbol);
+            return mod_res.status().with_context(draft_sym);
         }
         mod_batch_mtp = mod_res.release();
         km_draft_fp8 = mod_batch_mtp.metadata();
@@ -792,9 +820,9 @@ struct McuBatchMtpRuntime {
             dst = r.value();
             return true;
         };
-        if (!resolve_km(km_verify_rotg4, mcu::kGpuMcuBatchMtpVerifyRotG4Symbol) ||
-            !resolve_km(km_verify_bf16, mcu::kGpuMcuBatchMtpVerifyBf16Symbol) ||
-            !resolve_km(km_verify_fp8, mcu::kGpuMcuBatchMtpVerifyFp8Symbol) ||
+        if (!resolve_km(km_verify_rotg4, verify_rotg4_sym) ||
+            !resolve_km(km_verify_bf16, verify_bf16_sym) ||
+            !resolve_km(km_verify_fp8, verify_fp8_sym) ||
             !resolve_km(km_hs_rot_prep, mcu::kGpuMcuBatchHsRotatePrepSymbol) ||
             !resolve_km(km_hs_fwd_r4, mcu::kGpuMcuBatchHsFwdR4Symbol) ||
             !resolve_km(km_hs_fwd_wmma16, mcu::kGpuMcuBatchHsFwdWmma16Symbol) ||
@@ -1077,10 +1105,11 @@ struct McuBatchMtpRuntime {
             return first;
         };
         if (const Status st = free_gdn(); !st.ok()) return st;
+        const uint32_t gdn_vh = 32u / (tp_size == 2u ? 2u : 1u);
         const std::size_t gdn_bank_elems =
-            static_cast<std::size_t>(kMaxGdnStates) * 2u * bank_rows * 4096u;
+            static_cast<std::size_t>(kMaxGdnStates) * 2u * bank_rows * (gdn_vh * 128u);
         const std::size_t gdn_a_bank_elems =
-            static_cast<std::size_t>(kMaxGdnStates) * 2u * bank_rows * 32u;
+            static_cast<std::size_t>(kMaxGdnStates) * 2u * bank_rows * gdn_vh;
         hipError_t alloc_err = hipSuccess;
         if ((alloc_err = hipMalloc(reinterpret_cast<void**>(&gdn_pp_delta), gdn_bank_elems * sizeof(float))) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&gdn_pp_k), gdn_bank_elems * sizeof(float))) != hipSuccess ||
@@ -1232,8 +1261,16 @@ struct McuBatchMtpRuntime {
     Status shutdown() noexcept {
         Status first = Status::make_ok();
         auto note = [&](Status s) { if (!s.ok() && first.ok()) first = s; };
+        int prev_dev = -1;
+        bool switched = false;
+        if (device >= 0 && hipGetDevice(&prev_dev) == hipSuccess && prev_dev != device) {
+            if (hipSetDevice(device) == hipSuccess) switched = true;
+        }
         note(session.stop_and_drain_for_shutdown());
-        if (!session.safe_to_free()) return first;
+        if (!session.safe_to_free()) {
+            if (switched) (void)hipSetDevice(prev_dev);
+            return first;
+        }
         auto free_dev = [&](auto*& p) {
             if (p != nullptr) {
                 if (hipFree(p) != hipSuccess) {
@@ -1314,17 +1351,60 @@ struct McuBatchMtpRuntime {
         parsed_target = ParsedQwen4Target{};
         initialized = false;
         device = -1;
+        if (switched) (void)hipSetDevice(prev_dev);
         return first;
     }
 
     ~McuBatchMtpRuntime() { (void)shutdown(); }
 };
 
+struct McuBatchMtpTeam {
+    uint32_t tp_size = 1u;
+    std::array<std::unique_ptr<McuBatchMtpRuntime>, 2u> ranks{};
+
+    bool safe_to_free() const noexcept {
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            if (ranks[r] != nullptr && !ranks[r]->session.safe_to_free()) return false;
+        }
+        return true;
+    }
+
+    Status pause() noexcept {
+        Status first = Status::make_ok();
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            if (ranks[r] == nullptr) continue;
+            auto scope = shelf::gpu::ScopedDevice::create(ranks[r]->device);
+            if (!scope.ok()) {
+                if (first.ok()) first = scope.status();
+                continue;
+            }
+            const Status st = ranks[r]->session.stop_resident();
+            if (!st.ok()) {
+                ranks[r]->initialized = false;
+                if (first.ok()) first = st;
+            }
+        }
+        return first;
+    }
+
+    Status shutdown() noexcept {
+        Status first = Status::make_ok();
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            if (ranks[r] == nullptr) continue;
+            const Status st = ranks[r]->shutdown();
+            if (!st.ok() && first.ok()) first = st;
+        }
+        return first;
+    }
+
+    ~McuBatchMtpTeam() { (void)shutdown(); }
+};
+
 void destroy_batch_runtime(void* ptr) noexcept {
-    auto* rt = static_cast<McuBatchMtpRuntime*>(ptr);
-    (void)rt->shutdown();
-    if (!rt->session.safe_to_free()) return;
-    delete rt;
+    auto* team = static_cast<McuBatchMtpTeam*>(ptr);
+    (void)team->shutdown();
+    if (!team->safe_to_free()) return;
+    delete team;
 }
 
 const Program* select_target_program(const Executor& target) noexcept {
@@ -1347,18 +1427,16 @@ mcu::GpuMcuWorkerImage gpu_mcu_qwen4_batch_mtp_image() noexcept {
 }
 
 Status pause_qwen4_35b_mcu_batch_mtp(mtp_ns::MtpSpecBatchContext& context) noexcept {
-    auto* rt = static_cast<McuBatchMtpRuntime*>(context.mcu_batch_runtime.get());
-    if (!rt) return Status::make_ok();
-    const Status st = rt->session.stop_resident();
-    if (!st.ok()) rt->initialized = false;
-    return st;
+    auto* team = static_cast<McuBatchMtpTeam*>(context.mcu_batch_runtime.get());
+    if (!team) return Status::make_ok();
+    return team->pause();
 }
 
 Status shutdown_qwen4_35b_mcu_batch_mtp(mtp_ns::MtpSpecBatchContext& context) noexcept {
-    auto* rt = static_cast<McuBatchMtpRuntime*>(context.mcu_batch_runtime.get());
-    if (!rt) return Status::make_ok();
-    const Status st = rt->shutdown();
-    if (rt->session.safe_to_free()) context.mcu_batch_runtime.reset();
+    auto* team = static_cast<McuBatchMtpTeam*>(context.mcu_batch_runtime.get());
+    if (!team) return Status::make_ok();
+    const Status st = team->shutdown();
+    if (team->safe_to_free()) context.mcu_batch_runtime.reset();
     return st;
 }
 
@@ -1367,28 +1445,59 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     std::span<const mtp_ns::MtpSpecBatchSlot> slots) {
     mtp_ns::MtpBatchStepResult res{};
 
-    Executor* target = context.target;
-    if (!context.initialized || target == nullptr || context.ranks.size() != 1u ||
-        !context.peer_shared_drafts.empty() || context.shared_draft == nullptr ||
+    Executor* target0 = context.target;
+    const uint32_t tp_size = static_cast<uint32_t>(context.ranks.size());
+    if (!context.initialized || target0 == nullptr || (tp_size != 1u && tp_size != 2u) ||
+        context.shared_draft == nullptr ||
         slots.empty() || slots.size() > mcu::kBatchMtpMaxSlots ||
-        context.shared_draft->kv_pool == nullptr || context.shared_draft->sharded_head.enabled ||
-        (target->mcu_mtp_runtime != nullptr && slots.size() == 1u) || target->cpu_moe ||
-        target->cvec_device.valid() ||
+        context.shared_draft->kv_pool == nullptr ||
+        (tp_size == 1u && (!context.peer_shared_drafts.empty() ||
+                           context.shared_draft->sharded_head.enabled ||
+                           (target0->mcu_mtp_runtime != nullptr && slots.size() == 1u) ||
+                           target0->tp_barrier != nullptr)) ||
+        (tp_size == 2u && (context.peer_shared_drafts.size() != 1u ||
+                           context.peer_shared_drafts[0] == nullptr ||
+                           context.peer_shared_drafts[0]->kv_pool == nullptr ||
+                           context.ranks[1].target == nullptr)) ||
         rt_ns::ja_langmix_guard_enabled() || rt_ns::logit_bias_enabled() ||
-        target->config.stop_tokens.size() > mcu::kBatchMtpMaxStopTokens ||
-        target->tp_barrier != nullptr ||
-        target->kv_pool == nullptr || target->kv_pool->is_tiered() || target->sequence_pool == nullptr ||
-        target->head_screen_mode != krn::HeadScreenMode::Bit3 ||
-        target->head_screen_codes.data() == nullptr || target->head_screen_scales.data() == nullptr ||
-        target->head_screen_source == nullptr || target->host_weight_table == nullptr ||
-        target->host_parameter_table == nullptr) {
+        target0->config.stop_tokens.size() > mcu::kBatchMtpMaxStopTokens) {
         return res;
     }
 
-    const krn::KVCacheDType kv_dtype = target->kv_pool->dtype();
+    std::array<Executor*, 2u> targets{};
+    std::array<mtp_ns::MtpDraftShared*, 2u> draft_shareds{};
+    std::array<rt_ns::TpFineGrainedP2PView, 2u> fg_views{};
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        targets[r] = (r == 0u) ? target0 : context.ranks[r].target;
+        draft_shareds[r] = (r == 0u) ? context.shared_draft.get() : context.peer_shared_drafts[r - 1u].get();
+        Executor* const tr = targets[r];
+        if (tr == nullptr || tr->cpu_moe || tr->cvec_device.valid() ||
+            tr->kv_pool == nullptr || tr->kv_pool->is_tiered() || tr->sequence_pool == nullptr ||
+            tr->head_screen_mode != krn::HeadScreenMode::Bit3 ||
+            tr->head_screen_codes.data() == nullptr || tr->head_screen_scales.data() == nullptr ||
+            tr->head_screen_source == nullptr || tr->host_weight_table == nullptr ||
+            tr->host_parameter_table == nullptr) {
+            return res;
+        }
+        if (tp_size == 2u) {
+            if (tr->tp_barrier == nullptr) return res;
+            fg_views[r] = tr->tp_barrier->fine_grained_p2p_view(static_cast<int>(r));
+            if (fg_views[r].my_inbox == nullptr || fg_views[r].peer_inbox == nullptr ||
+                fg_views[r].my_flags == nullptr || fg_views[r].peer_flags == nullptr ||
+                fg_views[r].fg4_aborted == nullptr ||
+                fg_views[r].mcu_my_aux == nullptr || fg_views[r].mcu_peer_aux == nullptr) {
+                return res;
+            }
+        }
+    }
+
+    const krn::KVCacheDType kv_dtype = targets[0]->kv_pool->dtype();
     if (kv_dtype != krn::KVCacheDType::ROTG4 &&
         kv_dtype != krn::KVCacheDType::BF16 &&
         kv_dtype != krn::KVCacheDType::FP8_E4M3) {
+        return res;
+    }
+    if (tp_size == 2u && targets[1]->kv_pool->dtype() != kv_dtype) {
         return res;
     }
 
@@ -1398,6 +1507,11 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     uint32_t long_copy_ready_slots = 0u;
     bool any_matcher = false;
     std::array<::shelf::scheduling::SamplingConfig, mcu::kBatchMtpMaxSlots> slot_samplings{};
+    std::array<std::array<state::PagedSequenceState*, mcu::kBatchMtpMaxSlots>, 2u> target_seqs{};
+    std::array<std::array<state::PagedSequenceState*, mcu::kBatchMtpMaxSlots>, 2u> draft_seqs{};
+    std::array<std::array<const ::shelf::bf16_t*, mcu::kBatchMtpMaxSlots>, 2u> hidden_in_ptrs{};
+    std::array<std::array<uint8_t*, mcu::kBatchMtpMaxSlots>, 2u> hidden_out_ptrs{};
+
     for (uint32_t s = 0u; s < active_slots; ++s) {
         const auto& sl = slots[s];
         if (sl.drafter == nullptr || sl.sequence == nullptr || sl.drafter->sequence == nullptr ||
@@ -1415,8 +1529,8 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             dr.shared_draft != context.shared_draft.get() ||
             !dr.sequence->is_usable() || !sl.sequence->is_usable() ||
             dr.sequence->kv_pool() != context.shared_draft->kv_pool.get() ||
-            sl.sequence->kv_pool() != target->kv_pool ||
-            sl.sequence->slot >= target->sequence_pool->max_sequences() ||
+            sl.sequence->kv_pool() != targets[0]->kv_pool ||
+            sl.sequence->slot >= targets[0]->sequence_pool->max_sequences() ||
             dr.window_tokens != slots.front().drafter->window_tokens ||
             dr.sink_tokens != slots.front().drafter->sink_tokens ||
             dr.sampling.langmix_guard_flags != 0u ||
@@ -1445,7 +1559,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         else if (sk != drafts) return res;
 
         if (!sl.ignore_eos &&
-            ::shelf::scheduling::is_stop_token(target->config.stop_tokens, sl.pending_token)) {
+            ::shelf::scheduling::is_stop_token(targets[0]->config.stop_tokens, sl.pending_token)) {
             return res;
         }
 
@@ -1457,10 +1571,45 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             static_cast<uint64_t>(dr.last_hidden_offset) + prefix_rows > dr.hidden_cache.dim(0)) {
             return res;
         }
-        for (uint32_t prev = 0u; prev < s; ++prev) {
-            if (slots[prev].sequence->slot == sl.sequence->slot ||
-                slots[prev].drafter->sequence->slot == dr.sequence->slot) {
+
+        target_seqs[0][s] = sl.sequence;
+        draft_seqs[0][s] = dr.sequence.get();
+        hidden_in_ptrs[0][s] = dr.hidden_cache.data<::shelf::bf16_t>() +
+            static_cast<size_t>(dr.last_hidden_offset) * krn::kQwen4_35bWidth;
+        hidden_out_ptrs[0][s] = dr.hidden_cache.data<uint8_t>();
+
+        if (tp_size == 2u) {
+            if (dr.tp_hook == nullptr || dr.peers.empty() ||
+                dr.peers[0].sequence == nullptr || dr.peers[0].owner == nullptr) {
                 return res;
+            }
+            auto* const tseq1 = dr.tp_hook->on_prefix_rank_sequence(*sl.sequence, 1u);
+            auto* const dseq1 = dr.peers[0].sequence;
+            auto* const owner1 = dr.peers[0].owner.get();
+            if (tseq1 == nullptr || !tseq1->is_usable() || !dseq1->is_usable() ||
+                tseq1->position != pos || tseq1->kv_pool() != targets[1]->kv_pool ||
+                tseq1->slot >= targets[1]->sequence_pool->max_sequences() ||
+                dseq1->kv_pool() != draft_shareds[1]->kv_pool.get() ||
+                dseq1->slot >= draft_shareds[1]->executor.sequence_pool->max_sequences() ||
+                owner1->hidden_cache.data() == nullptr || owner1->hidden_cache.ndim() == 0u ||
+                owner1->hidden_cache.dim(0) < sk + 1u ||
+                static_cast<uint64_t>(owner1->last_hidden_offset) + prefix_rows >
+                    owner1->hidden_cache.dim(0)) {
+                return res;
+            }
+            target_seqs[1][s] = tseq1;
+            draft_seqs[1][s] = dseq1;
+            hidden_in_ptrs[1][s] = owner1->hidden_cache.data<::shelf::bf16_t>() +
+                static_cast<size_t>(owner1->last_hidden_offset) * krn::kQwen4_35bWidth;
+            hidden_out_ptrs[1][s] = owner1->hidden_cache.data<uint8_t>();
+        }
+
+        for (uint32_t prev = 0u; prev < s; ++prev) {
+            for (uint32_t r = 0u; r < tp_size; ++r) {
+                if (target_seqs[r][prev]->slot == target_seqs[r][s]->slot ||
+                    draft_seqs[r][prev]->slot == draft_seqs[r][s]->slot) {
+                    return res;
+                }
             }
         }
     }
@@ -1477,6 +1626,9 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     if (samp_decision.kind == mcu::BatchMtpSamplingKind::Unsupported) {
         return res;
     }
+    if (tp_size == 2u && samp_decision.kind != mcu::BatchMtpSamplingKind::Greedy) {
+        return res;
+    }
     const bool is_stochastic_batch =
         (samp_decision.kind == mcu::BatchMtpSamplingKind::StochasticTopK);
     const bool batch_draft_gumbel_coupling =
@@ -1490,23 +1642,43 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     if (verify_rows > mcu::kBatchMtpMaxVerifyRows || verify_rows > context.max_rows ||
         (context.verify_row_budget && verify_rows > context.verify_row_budget)) return res;
 
-    auto& draft_exec = context.shared_draft->executor;
-    auto& draft_kv = *context.shared_draft->kv_pool;
-    if (draft_kv.dtype() != krn::KVCacheDType::FP8_E4M3 ||
-        draft_exec.sequence_pool == nullptr || draft_exec.cpu_moe ||
-        draft_exec.head_screen_mode != krn::HeadScreenMode::Bit3 ||
-        draft_exec.head_screen_source != target->head_screen_source ||
-        draft_exec.host_weight_slots.empty() ||
-        draft_exec.host_parameter_slots.empty()) {
-        return res;
+    std::array<const Program*, 2u> target_progs{};
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        auto& draft_exec = draft_shareds[r]->executor;
+        auto& draft_kv = *draft_shareds[r]->kv_pool;
+        if (draft_kv.dtype() != krn::KVCacheDType::FP8_E4M3 ||
+            draft_exec.sequence_pool == nullptr || draft_exec.cpu_moe ||
+            draft_exec.host_weight_slots.empty() ||
+            draft_exec.host_parameter_slots.empty()) {
+            return res;
+        }
+        if (tp_size == 1u) {
+            if (draft_exec.head_screen_mode != krn::HeadScreenMode::Bit3 ||
+                draft_exec.head_screen_source != targets[r]->head_screen_source) {
+                return res;
+            }
+        } else {
+            bool draft_lm_ok = false;
+            for (const auto& ws : draft_exec.host_weight_slots) {
+                if (ws.format == quantization::WeightFormat::Exl3Mul24 &&
+                    ws.payload.exl3.codes == targets[r]->head_screen_source) {
+                    draft_lm_ok = true;
+                    break;
+                }
+            }
+            if (!draft_lm_ok) return res;
+        }
+        target_progs[r] = select_target_program(*targets[r]);
+        if (target_progs[r] == nullptr) return res;
     }
 
-    const Program* target_prog = select_target_program(*target);
-    if (target_prog == nullptr) return res;
-
-    const uint32_t target_page_tokens = target->kv_pool->page_tokens();
-    const uint32_t draft_page_tokens = draft_kv.page_tokens();
+    const uint32_t target_page_tokens = targets[0]->kv_pool->page_tokens();
+    const uint32_t draft_page_tokens = draft_shareds[0]->kv_pool->page_tokens();
     if (target_page_tokens == 0u || draft_page_tokens == 0u) return res;
+    if (tp_size == 2u && (targets[1]->kv_pool->page_tokens() != target_page_tokens ||
+                          draft_shareds[1]->kv_pool->page_tokens() != draft_page_tokens)) {
+        return res;
+    }
 
     uint32_t total_prefix_rows = 0u;
     for (uint32_t s = 0u; s < active_slots; ++s) {
@@ -1516,19 +1688,25 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         return res;
     }
 
-    const auto& rank0 = context.ranks[0];
-    const hipStream_t stream = rank0.stream;
-    int device = 0;
-    if (hipGetDevice(&device) != hipSuccess || device != rank0.device ||
-        !mcu::gpu_mcu_device_supported(device)) {
+    int orig_device = 0;
+    if (hipGetDevice(&orig_device) != hipSuccess || orig_device != context.ranks[0].device) {
         return res;
+    }
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        if (!mcu::gpu_mcu_device_supported(context.ranks[r].device)) return res;
     }
 
     const uint32_t max_rounds = mcu::batch_mtp_round_limit(
         mcu::batch_mtp_env_burst_rounds(), verify_stride, context.keep_batch_resident);
 
-    const uint64_t free_target_pages_per_slot = target->kv_pool->num_free_pages() / active_slots;
-    const uint64_t free_draft_pages_per_slot = draft_kv.num_free_pages() / active_slots;
+    uint64_t free_target_pages_per_slot = targets[0]->kv_pool->num_free_pages() / active_slots;
+    uint64_t free_draft_pages_per_slot = draft_shareds[0]->kv_pool->num_free_pages() / active_slots;
+    if (tp_size == 2u) {
+        free_target_pages_per_slot = std::min<uint64_t>(
+            free_target_pages_per_slot, targets[1]->kv_pool->num_free_pages() / active_slots);
+        free_draft_pages_per_slot = std::min<uint64_t>(
+            free_draft_pages_per_slot, draft_shareds[1]->kv_pool->num_free_pages() / active_slots);
+    }
 
     std::array<uint32_t, mcu::kBatchMtpMaxSlots> slot_max_target_pos{};
     std::array<uint32_t, mcu::kBatchMtpMaxSlots> slot_max_draft_pos{};
@@ -1537,7 +1715,11 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     std::array<uint32_t, mcu::kBatchMtpMaxSlots> slot_prefix_rows{};
     std::array<uint32_t, mcu::kBatchMtpMaxSlots> slot_next_boundary{};
 
-    const auto dtab_pre = draft_exec.sequence_pool->device_view();
+    uint32_t draft_stride = draft_shareds[0]->executor.sequence_pool->device_view().block_table_stride;
+    if (tp_size == 2u) {
+        draft_stride = std::min(draft_stride,
+            draft_shareds[1]->executor.sequence_pool->device_view().block_table_stride);
+    }
     for (uint32_t s = 0u; s < active_slots; ++s) {
         const auto& sl = slots[s];
         const auto& dr = *sl.drafter;
@@ -1548,7 +1730,12 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         uint64_t lim = std::min({static_cast<uint64_t>(dr.max_seq_len),
                                  static_cast<uint64_t>(sl.sequence->max_seq_len),
                                  static_cast<uint64_t>(dr.sequence->max_seq_len),
-                                 static_cast<uint64_t>(dtab_pre.block_table_stride) * draft_page_tokens});
+                                 static_cast<uint64_t>(draft_stride) * draft_page_tokens});
+        if (tp_size == 2u) {
+            lim = std::min({lim,
+                            static_cast<uint64_t>(target_seqs[1][s]->max_seq_len),
+                            static_cast<uint64_t>(draft_seqs[1][s]->max_seq_len)});
+        }
         if (dr.ring_pages != 0u) {
             const uint64_t logical_pages =
                 (static_cast<uint64_t>(dr.max_seq_len) + draft_page_tokens - 1u) / draft_page_tokens;
@@ -1570,12 +1757,14 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                 }
             }
         }
-        const uint64_t t_avail =
-            (static_cast<uint64_t>(sl.sequence->block_table.size()) + free_target_pages_per_slot) *
-            target_page_tokens;
-        const uint64_t d_avail =
-            (static_cast<uint64_t>(dr.sequence->block_table.size()) + free_draft_pages_per_slot) *
-            draft_page_tokens;
+        uint64_t t_blocks = sl.sequence->block_table.size();
+        uint64_t d_blocks = dr.sequence->block_table.size();
+        if (tp_size == 2u) {
+            t_blocks = std::min<uint64_t>(t_blocks, target_seqs[1][s]->block_table.size());
+            d_blocks = std::min<uint64_t>(d_blocks, draft_seqs[1][s]->block_table.size());
+        }
+        const uint64_t t_avail = (t_blocks + free_target_pages_per_slot) * target_page_tokens;
+        const uint64_t d_avail = (d_blocks + free_draft_pages_per_slot) * draft_page_tokens;
         lim = std::min({lim, t_avail, d_avail});
         if (sl.capture_page_tokens != 0u) {
             const uint64_t next_b =
@@ -1597,33 +1786,43 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         slot_max_draft_pos[s] = pos + avail_tokens;
     }
 
-    const bool has_ple = static_cast<bool>(target->external_input_preparer);
-    std::array<::shelf::execution::McuPleGatherDesc, mcu::kBatchMtpMaxSlots> ple_descs{};
+    const bool has_ple = static_cast<bool>(targets[0]->external_input_preparer);
+    std::array<std::array<::shelf::execution::McuPleGatherDesc, mcu::kBatchMtpMaxSlots>, 2u> ple_descs{};
     if (has_ple) {
-        if (!target->external_input_mcu_ple_provider || !target->external_input_mcu_ple_advance) {
-            return res;
-        }
-        for (uint32_t s = 0u; s < active_slots; ++s) {
-            if (!target->external_input_mcu_ple_provider(
-                    slots[s].sequence->slot, slot_start_pos[s], ple_descs[s])) {
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            if (!targets[r]->external_input_mcu_ple_provider ||
+                !targets[r]->external_input_mcu_ple_advance) {
                 return res;
             }
-            if (ple_descs[s].ngram_heads == nullptr || ple_descs[s].head_count == 0u ||
-                ple_descs[s].prefix_tail_len > 8u || ple_descs[s].heads_per_ngram == 0u ||
-                ple_descs[s].ngram_size < 2u || ple_descs[s].ngram_size > 8u ||
-                (ple_descs[s].head_count - 1u) / ple_descs[s].heads_per_ngram + 2u > ple_descs[s].ngram_size ||
-                ple_descs[s].row_width % 32u != 0u ||
-                ple_descs[s].head_count > mcu::kBatchMtpMaxPleHeads ||
-                ple_descs[s].head_count * ple_descs[s].row_width != krn::kQwen4_35bHidden) {
-                return res;
+            for (uint32_t s = 0u; s < active_slots; ++s) {
+                if (!targets[r]->external_input_mcu_ple_provider(
+                        target_seqs[r][s]->slot, slot_start_pos[s], ple_descs[r][s])) {
+                    return res;
+                }
+                const auto& pd = ple_descs[r][s];
+                if (pd.ngram_heads == nullptr || pd.head_count == 0u ||
+                    pd.prefix_tail_len > 8u || pd.heads_per_ngram == 0u ||
+                    pd.ngram_size < 2u || pd.ngram_size > 8u ||
+                    (pd.head_count - 1u) / pd.heads_per_ngram + 2u > pd.ngram_size ||
+                    pd.row_width % 32u != 0u ||
+                    pd.head_count > mcu::kBatchMtpMaxPleHeads ||
+                    pd.head_count * pd.row_width != krn::kQwen4_35bHidden) {
+                    return res;
+                }
             }
         }
     }
 
-    if (const Status st = target->release_resident_decode(); !st.ok()) return st;
-    uint8_t* const verify_scratch = target_verify_scratch(*target);
-    if (verify_scratch == nullptr) return res;
-    auto* rt = static_cast<McuBatchMtpRuntime*>(context.mcu_batch_runtime.get());
+    std::array<uint8_t*, 2u> verify_scratches{};
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+        if (!scope.ok()) return scope.status();
+        if (const Status st = targets[r]->release_resident_decode(); !st.ok()) return st;
+        verify_scratches[r] = target_verify_scratch(*targets[r]);
+        if (verify_scratches[r] == nullptr) return res;
+    }
+
+    auto* team = static_cast<McuBatchMtpTeam*>(context.mcu_batch_runtime.get());
     auto handle_failure = [&](const Status& error) -> Result<mtp_ns::MtpBatchStepResult> {
         const Status cleanup = shutdown_qwen4_35b_mcu_batch_mtp(context);
         if (!cleanup.ok()) return cleanup;
@@ -1636,57 +1835,124 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         }
         return res;
     };
-    const bool need_parse_upload = !rt || !rt->initialized || rt->device != device ||
-        rt->cached_program != target_prog ||
-        rt->cached_dispatch_count != target_prog->dispatches.size() || !rt->parsed_target.valid;
+
+    bool need_reinit = (team == nullptr || team->tp_size != tp_size);
+    if (!need_reinit) {
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            if (team->ranks[r] == nullptr || !team->ranks[r]->initialized ||
+                team->ranks[r]->device != context.ranks[r].device ||
+                team->ranks[r]->tp_size != tp_size) {
+                need_reinit = true;
+                break;
+            }
+        }
+    }
+    bool need_parse_upload = need_reinit;
+    if (!need_parse_upload) {
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            auto* rt = team->ranks[r].get();
+            if (rt->cached_program != target_progs[r] ||
+                rt->cached_dispatch_count != target_progs[r]->dispatches.size() ||
+                !rt->parsed_target.valid) {
+                need_parse_upload = true;
+                break;
+            }
+        }
+    }
     if (need_parse_upload) {
-        ParsedQwen4Target parsed{};
-        if (!parse_qwen4_35b_target_program(*target_prog, *target, parsed)) return res;
-        if (rt && (!rt->initialized || rt->device != device)) {
+        std::array<ParsedQwen4Target, 2u> parsed{};
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            if (!parse_qwen4_35b_target_program(*target_progs[r], *targets[r], tp_size, parsed[r])) {
+                return res;
+            }
+        }
+        if (need_reinit && team != nullptr) {
             if (const Status st = shutdown_qwen4_35b_mcu_batch_mtp(context); !st.ok()) return st;
-            rt = nullptr;
+            team = nullptr;
         }
-        if (!rt) {
-            context.mcu_batch_runtime = {new McuBatchMtpRuntime{},
+        if (team == nullptr) {
+            auto new_team = std::make_unique<McuBatchMtpTeam>();
+            new_team->tp_size = tp_size;
+            context.mcu_batch_runtime = {new_team.release(),
                 mtp_ns::MtpBatchRuntimeDeleter{destroy_batch_runtime}};
-            rt = static_cast<McuBatchMtpRuntime*>(context.mcu_batch_runtime.get());
-            if (const Status st = rt->init(device); !st.ok()) return handle_failure(st);
+            team = static_cast<McuBatchMtpTeam*>(context.mcu_batch_runtime.get());
+            for (uint32_t r = 0u; r < tp_size; ++r) {
+                auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+                if (!scope.ok()) return handle_failure(scope.status());
+                team->ranks[r] = std::make_unique<McuBatchMtpRuntime>();
+                if (const Status st = team->ranks[r]->init(context.ranks[r].device, tp_size); !st.ok()) {
+                    return handle_failure(st);
+                }
+            }
         }
-        rt->parsed_target = parsed;
-        if (hipMemcpyAsync(rt->dev_layers, rt->parsed_target.layers.data(),
-                           krn::kQwen4_35bLayers * sizeof(krn::Qwen4_35bLayerDesc),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
-            return Status::hip_error("hipMemcpyAsync(mcu batch mtp layers)", "upload failed",
-                                     __FILE__, __LINE__);
+        if (tp_size == 2u &&
+            team->ranks[0]->session.active_grid() != team->ranks[1]->session.active_grid()) {
+            return handle_failure(Status::invalid_state("MCU batch MTP TP=2 active_grid mismatch",
+                                                        __FILE__, __LINE__));
         }
-        if (const Status wait_st = rt->session.wait_stream(stream, 10000u); !wait_st.ok()) {
-            rt->initialized = false;
-            return wait_st;
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+            if (!scope.ok()) return scope.status();
+            auto* rt = team->ranks[r].get();
+            rt->parsed_target = parsed[r];
+            if (hipMemcpyAsync(rt->dev_layers, rt->parsed_target.layers.data(),
+                               krn::kQwen4_35bLayers * sizeof(krn::Qwen4_35bLayerDesc),
+                               hipMemcpyHostToDevice, context.ranks[r].stream) != hipSuccess) {
+                return Status::hip_error("hipMemcpyAsync(mcu batch mtp layers)", "upload failed",
+                                         __FILE__, __LINE__);
+            }
+            if (const Status wait_st = rt->session.wait_stream(context.ranks[r].stream, 10000u); !wait_st.ok()) {
+                rt->initialized = false;
+                return wait_st;
+            }
+            rt->cached_program = target_progs[r];
+            rt->cached_dispatch_count = target_progs[r]->dispatches.size();
         }
-        rt->cached_program = target_prog;
-        rt->cached_dispatch_count = target_prog->dispatches.size();
     }
 
-    const ParsedQwen4Target& pt = rt->parsed_target;
-    const WeightSlot& lm_w = target->host_weight_slots[pt.w_lm_head];
-    const uint32_t vocab = lm_w.rows;
-    const uint32_t hidden = lm_w.cols;
-    const uint32_t nb = vocab >> 7u;
-    const uint32_t hot = std::min(target->head_screen_hot, nb);
-    if (hot == 0u || hot > krn::kHeadScreenMaxHot || vocab > 262144u ||
-        (vocab & 127u) != 0u || nb > kMaxHsBlocks ||
-        draft_exec.host_weight_slots[0].rows < vocab ||
-        target->host_weight_slots[pt.w_embed].rows < vocab || pt.has_ple != has_ple) return res;
+    const ParsedQwen4Target& pt0 = team->ranks[0]->parsed_target;
+    const WeightSlot& lm_w0 = targets[0]->host_weight_slots[pt0.w_lm_head];
+    const uint32_t local_vocab = lm_w0.rows;
+    const uint32_t global_vocab = (tp_size == 2u)
+        ? (lm_w0.output_col_total != 0u ? lm_w0.output_col_total
+                                        : targets[0]->host_weight_slots[pt0.w_embed].rows)
+        : local_vocab;
+    const uint32_t hidden = lm_w0.cols;
+    const uint32_t nb = local_vocab >> 7u;
+    const uint32_t hot = std::min(targets[0]->head_screen_hot, nb);
+    if (hot == 0u || hot > krn::kHeadScreenMaxHot || local_vocab > 262144u ||
+        (local_vocab & 127u) != 0u || nb > kMaxHsBlocks || global_vocab == 0u ||
+        pt0.has_ple != has_ple) {
+        return res;
+    }
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        const auto& ptr = team->ranks[r]->parsed_target;
+        const auto& lmw = targets[r]->host_weight_slots[ptr.w_lm_head];
+        if (lmw.rows != local_vocab || lmw.cols != hidden ||
+            draft_shareds[r]->executor.host_weight_slots[0].rows < global_vocab ||
+            targets[r]->host_weight_slots[ptr.w_embed].rows < global_vocab ||
+            ptr.has_ple != has_ple ||
+            ptr.num_gdn_states != pt0.num_gdn_states ||
+            ptr.num_qsa_states != pt0.num_qsa_states ||
+            ptr.num_ple_states != pt0.num_ple_states) {
+            return res;
+        }
+        if (tp_size == 2u) {
+            if (r == 0u && lmw.output_col_offset != 0u) return res;
+            if (r == 1u && lmw.output_col_offset != local_vocab) return res;
+            if (local_vocab * 2u != global_vocab) return res;
+        }
+    }
     for (const auto& sl : slots) {
-        if (sl.drafter->sequence->slot >= draft_exec.sequence_pool->max_sequences() ||
-            static_cast<uint32_t>(sl.pending_token) >= vocab) return res;
+        if (sl.drafter->sequence->slot >= draft_shareds[0]->executor.sequence_pool->max_sequences() ||
+            static_cast<uint32_t>(sl.pending_token) >= global_vocab) return res;
         for (const int32_t token : sl.drafter->last_tokens) {
-            if (static_cast<uint32_t>(token) >= vocab) return res;
+            if (static_cast<uint32_t>(token) >= global_vocab) return res;
         }
     }
 
-    const uint32_t draft_hot =
-        (draft_exec.head_screen_hot > 0u) ? std::min(draft_exec.head_screen_hot, nb) : hot;
+    const uint32_t draft_hot = (tp_size == 1u && draft_shareds[0]->executor.head_screen_hot > 0u)
+        ? std::min(draft_shareds[0]->executor.head_screen_hot, nb) : hot;
     const uint32_t draft_max_unique = std::min(active_slots * draft_hot, nb);
     const uint32_t verify_max_unique = std::min(verify_rows * hot, nb);
     if (draft_hot > krn::kHeadScreenMaxHot || draft_max_unique == 0u || verify_max_unique == 0u ||
@@ -1694,746 +1960,838 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         return res;
     }
     const std::size_t need_hs_scratch = std::max(
-        krn::head_screen_scratch_bytes(active_slots, vocab, hidden, draft_hot),
-        krn::head_screen_scratch_bytes(verify_rows, vocab, hidden, hot));
-    if (need_hs_scratch == 0u || need_hs_scratch > rt->hs_scratch_bytes) {
-        return res;
-    }
-
-    const bool has_gdn = (target->gdn_state_pool != nullptr && pt.num_gdn_states > 0u);
-    const auto gdn_hist_view = has_gdn
-        ? rt_ns::gdn_spec_history_view(rank0.history, verify_rows)
-        : ::shelf::execution::GdnSpecHistoryDeviceView{};
-    if (pt.num_gdn_states > 0u && !has_gdn) return res;
-    if (has_gdn) {
-        if (pt.num_gdn_states > kMaxGdnStates ||
-            !rank0.history.initialized || rank0.history.rows < verify_rows ||
-            gdn_hist_view.conv_history == nullptr) {
-            return res;
-        }
-        const auto gdn_view = target->host_model_state.gdn;
-        if (!gdn_view.conv_base || gdn_view.conv_history < 3u ||
-            gdn_view.conv_dim != krn::kQwen4_35bGdnConvDim || gdn_view.head_k != 128u ||
-            gdn_hist_view.conv_row_stride < gdn_view.conv_slot_stride ||
-            gdn_view.recurrent_base == nullptr || gdn_view.num_v_heads != 32u ||
-            gdn_view.head_v != 128u || gdn_view.num_gdn_states != pt.num_gdn_states) {
-            return res;
-        }
-    }
-    if (pt.num_qsa_states > 0u) {
-        const auto& qsa = target->host_model_state.qsa;
-        if (!qsa.pooled_base || !qsa.partial_base || !qsa.pool_count_base || !qsa.partial_count_base ||
-            qsa.num_qsa_states != pt.num_qsa_states || qsa.head_dim != krn::kQwen4_35bIdxHeadDim ||
-            qsa.compress_ratio != pt.qsa_compress_ratio || qsa.max_blocks != pt.qsa_max_blocks ||
-            rank0.spec_state.qsa.partial == nullptr ||
-            rank0.spec_state.qsa.counts == nullptr ||
-            rank0.spec_state.qsa.rows < verify_rows) {
-            return res;
-        }
-    }
-    if (pt.num_ple_states > 0u) {
-        const auto& ple = target->host_model_state.ple_conv;
-        if (!ple.base || ple.channels != krn::kQwen4_35bWidth ||
-            ple.layer_stride < ple.history_stride * krn::kQwen4_35bPleConvHist ||
-            ple.slot_stride < ple.layer_stride * pt.num_ple_states ||
-            rank0.spec_state.ple.store == nullptr ||
-            rank0.spec_state.ple.rows < verify_rows) {
+        krn::head_screen_scratch_bytes(active_slots, local_vocab, hidden, draft_hot),
+        krn::head_screen_scratch_bytes(verify_rows, local_vocab, hidden, hot));
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        if (need_hs_scratch == 0u || need_hs_scratch > team->ranks[r]->hs_scratch_bytes) {
             return res;
         }
     }
 
-    const uint32_t want_gdn_rows =
-        has_gdn ? mcu::batch_mtp_gdn_bank_rows(verify_rows, rt->gdn_bank_rows) : 0u;
-    const bool need_gdn_grow = has_gdn && want_gdn_rows > rt->gdn_bank_rows;
+    const uint32_t expected_gdn_vh = 32u / tp_size;
+    const uint32_t expected_gdn_conv_dim = krn::kQwen4_35bGdnConvDim / tp_size;
+    const uint32_t expected_kv_heads = (tp_size == 1u) ? 2u : 1u;
+    const bool has_gdn = (targets[0]->gdn_state_pool != nullptr && pt0.num_gdn_states > 0u);
+    std::array<::shelf::execution::GdnSpecHistoryDeviceView, 2u> gdn_hist_views{};
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        const auto& rank_r = context.ranks[r];
+        const auto& ptr = team->ranks[r]->parsed_target;
+        const bool has_gdn_r = (targets[r]->gdn_state_pool != nullptr && ptr.num_gdn_states > 0u);
+        if (has_gdn_r != has_gdn || (ptr.num_gdn_states > 0u && !has_gdn_r)) return res;
+        if (has_gdn) {
+            gdn_hist_views[r] = rt_ns::gdn_spec_history_view(rank_r.history, verify_rows);
+            if (ptr.num_gdn_states > kMaxGdnStates ||
+                !rank_r.history.initialized || rank_r.history.rows < verify_rows ||
+                gdn_hist_views[r].conv_history == nullptr) {
+                return res;
+            }
+            const auto gdn_view = targets[r]->host_model_state.gdn;
+            if (!gdn_view.conv_base || gdn_view.conv_history < 3u ||
+                gdn_view.conv_dim != expected_gdn_conv_dim || gdn_view.head_k != 128u ||
+                gdn_hist_views[r].conv_row_stride < gdn_view.conv_slot_stride ||
+                gdn_view.recurrent_base == nullptr || gdn_view.num_v_heads != expected_gdn_vh ||
+                gdn_view.head_v != 128u || gdn_view.num_gdn_states != ptr.num_gdn_states) {
+                return res;
+            }
+        }
+        if (ptr.num_qsa_states > 0u) {
+            const auto& qsa = targets[r]->host_model_state.qsa;
+            if (!qsa.pooled_base || !qsa.partial_base || !qsa.pool_count_base || !qsa.partial_count_base ||
+                qsa.num_qsa_states != ptr.num_qsa_states || qsa.head_dim != krn::kQwen4_35bIdxHeadDim ||
+                qsa.compress_ratio != ptr.qsa_compress_ratio || qsa.max_blocks != ptr.qsa_max_blocks ||
+                rank_r.spec_state.qsa.partial == nullptr ||
+                rank_r.spec_state.qsa.counts == nullptr ||
+                rank_r.spec_state.qsa.rows < verify_rows) {
+                return res;
+            }
+        }
+        if (ptr.num_ple_states > 0u) {
+            const auto& ple = targets[r]->host_model_state.ple_conv;
+            if (!ple.base || ple.channels != krn::kQwen4_35bWidth ||
+                ple.layer_stride < ple.history_stride * krn::kQwen4_35bPleConvHist ||
+                ple.slot_stride < ple.layer_stride * ptr.num_ple_states ||
+                rank_r.spec_state.ple.store == nullptr ||
+                rank_r.spec_state.ple.rows < verify_rows) {
+                return res;
+            }
+        }
+    }
+
     const bool shadow_ngram_active =
         !is_stochastic_batch &&
         any_matcher && (ngram_override == 1 || (ngram_override < 0 && active_slots <= 4u));
-    const std::size_t bm_bytes = static_cast<std::size_t>(verify_rows) * pt.mask_bytes;
+    const std::size_t bm_bytes = static_cast<std::size_t>(verify_rows) * pt0.mask_bytes;
     const std::size_t qsa_score_bytes =
-        static_cast<std::size_t>(verify_rows) * pt.qsa_max_blocks * sizeof(float);
+        static_cast<std::size_t>(verify_rows) * pt0.qsa_max_blocks * sizeof(float);
     const std::size_t need_logits_bytes = is_stochastic_batch
-        ? (static_cast<std::size_t>(verify_rows) * vocab * sizeof(float))
+        ? (static_cast<std::size_t>(verify_rows) * local_vocab * sizeof(float))
         : 0u;
     const std::size_t need_pres_words = any_presence_penalty
-        ? ((static_cast<std::size_t>(vocab) + 31u) >> 5u)
+        ? ((static_cast<std::size_t>(local_vocab) + 31u) >> 5u)
         : 0u;
-    const bool need_qsa_grow =
-        bm_bytes > rt->dev_block_mask_bytes || qsa_score_bytes > rt->dev_qsa_scores_bytes;
-    const bool need_ngram_grow =
-        shadow_ngram_active && active_slots > rt->allocated_ngram_banks;
-    const bool need_stoch_grow =
-        is_stochastic_batch &&
-        (need_logits_bytes > rt->dev_sampling_logits_bytes ||
-         rt->dev_sampled_tokens == nullptr ||
-         (any_presence_penalty && (rt->dev_sample_parts == nullptr ||
-                                   need_pres_words > rt->dev_presence_bitset_words)));
-    if (rt->session.fsm().launched() &&
-        (need_gdn_grow || need_qsa_grow || need_ngram_grow || need_stoch_grow)) {
+
+    uint32_t want_gdn_rows = 0u;
+    bool any_grow = false;
+    bool any_launched = false;
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        auto* rt = team->ranks[r].get();
+        if (rt->session.fsm().launched()) any_launched = true;
+        if (has_gdn) {
+            const uint32_t w = mcu::batch_mtp_gdn_bank_rows(verify_rows, rt->gdn_bank_rows);
+            if (w > want_gdn_rows) want_gdn_rows = w;
+            if (w > rt->gdn_bank_rows) any_grow = true;
+        }
+        if (bm_bytes > rt->dev_block_mask_bytes || qsa_score_bytes > rt->dev_qsa_scores_bytes) {
+            any_grow = true;
+        }
+        if (shadow_ngram_active && active_slots > rt->allocated_ngram_banks) {
+            any_grow = true;
+        }
+        if (is_stochastic_batch &&
+            (need_logits_bytes > rt->dev_sampling_logits_bytes ||
+             rt->dev_sampled_tokens == nullptr ||
+             (any_presence_penalty && (rt->dev_sample_parts == nullptr ||
+                                       need_pres_words > rt->dev_presence_bitset_words)))) {
+            any_grow = true;
+        }
+    }
+    if (any_launched && any_grow) {
         if (const Status st = pause_qwen4_35b_mcu_batch_mtp(context); !st.ok()) return st;
     }
-    if (need_gdn_grow) {
-        if (Status st = rt->ensure_gdn_buffers(want_gdn_rows); !st.ok()) return handle_failure(st);
-    }
-    if (has_gdn && (verify_rows > rt->gdn_bank_rows || !rt->gdn_pp_delta ||
-                    !rt->gdn_pp_k || !rt->gdn_pp_a)) {
-        return Status::invalid_state("insufficient MCU batch MTP GDN storage", __FILE__, __LINE__);
-    }
-    if (Status st = rt->ensure_qsa_buffers(bm_bytes, qsa_score_bytes); !st.ok()) return st;
-    if (shadow_ngram_active) {
-        if (Status st = rt->ensure_ngram_banks(active_slots); !st.ok()) return st;
-    }
-    if (need_stoch_grow) {
-        if (Status st = rt->ensure_stochastic_buffers(need_logits_bytes, need_pres_words); !st.ok()) {
-            return handle_failure(st);
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+        if (!scope.ok()) return scope.status();
+        auto* rt = team->ranks[r].get();
+        if (has_gdn && want_gdn_rows > rt->gdn_bank_rows) {
+            if (Status st = rt->ensure_gdn_buffers(want_gdn_rows); !st.ok()) return handle_failure(st);
+        }
+        if (has_gdn && (verify_rows > rt->gdn_bank_rows || !rt->gdn_pp_delta ||
+                        !rt->gdn_pp_k || !rt->gdn_pp_a)) {
+            return Status::invalid_state("insufficient MCU batch MTP GDN storage", __FILE__, __LINE__);
+        }
+        if (Status st = rt->ensure_qsa_buffers(bm_bytes, qsa_score_bytes); !st.ok()) return st;
+        if (shadow_ngram_active) {
+            if (Status st = rt->ensure_ngram_banks(active_slots); !st.ok()) return st;
+        }
+        if (is_stochastic_batch &&
+            (need_logits_bytes > rt->dev_sampling_logits_bytes ||
+             rt->dev_sampled_tokens == nullptr ||
+             (any_presence_penalty && (rt->dev_sample_parts == nullptr ||
+                                       need_pres_words > rt->dev_presence_bitset_words)))) {
+            if (Status st = rt->ensure_stochastic_buffers(need_logits_bytes, need_pres_words); !st.ok()) {
+                return handle_failure(st);
+            }
         }
     }
 
     const auto started = std::chrono::steady_clock::now();
 
-    McuBatchMtpPayload p{};
+    std::array<std::unique_ptr<McuBatchMtpPayload>, 2u> payloads{};
+    std::array<std::array<mcu::McuRuntimeNodeBinding, kPlanNodes>, 2u> h_binds{};
     std::array<uint32_t, mcu::kBatchMtpMaxSlots> slot_bank_idx{};
     std::array<uint64_t, mcu::kBatchMtpMaxSlots> slot_hist_end{};
     slot_bank_idx.fill(mcu::kBatchMtpMaxSlots);
-    for (size_t i = 0u; i < draft_exec.host_weight_slots.size() && i < 32u; ++i) {
-        p.draft_weights[i] = draft_exec.host_weight_slots[i];
-    }
-    for (size_t i = 0u; i < draft_exec.host_parameter_slots.size() && i < 16u; ++i) {
-        p.draft_params[i] = draft_exec.host_parameter_slots[i];
-    }
 
-    const auto fp8 = state::make_paged_kv_fp8_view(draft_kv);
-    const auto dtab = draft_exec.sequence_pool->device_view();
-    if (!dtab.block_tables || !dtab.block_table_stride || !fp8.k_pool || !fp8.v_pool ||
-        !fp8.k_scale_pool || !fp8.v_scale_pool || fp8.kv_heads != 2u || fp8.head_dim != 256u ||
-        fp8.page_tokens != draft_page_tokens || !fp8.num_pages) return res;
-    const double* rope_inv_freq =
-        (target->rope_inv_freq.data() != nullptr && pt.rope_table_index < target->rope_table_count)
-            ? (target->rope_inv_freq.data<double>() +
-               static_cast<size_t>(pt.rope_table_index) * target->rope_table_stride)
-            : nullptr;
-    const uint32_t rope_has_inv_freq = rope_inv_freq != nullptr ? 1u : 0u;
-
-    auto fill_draft_base = [&](mcu::McuBatchMtpDraftArgs& da) -> bool {
-        if (!populate_draft_weights_and_params(
-                draft_exec.host_weight_slots, draft_exec.host_parameter_slots,
-                rt->dev_payload->draft_weights, rt->dev_payload->draft_params, da)) {
-            return false;
-        }
-        da.error_word = &rt->dev_payload->error_word;
-        da.scratch = rt->dev_draft_scratch;
-        da.ctrl = rt->dev_draft_ctrl;
-        da.verify_ctrl = rt->dev_draft_verify_ctrl;
-        da.fp8_k_pool = reinterpret_cast<uint8_t*>(fp8.k_pool);
-        da.fp8_v_pool = reinterpret_cast<uint8_t*>(fp8.v_pool);
-        da.fp8_k_scale_pool = fp8.k_scale_pool;
-        da.fp8_v_scale_pool = fp8.v_scale_pool;
-        da.block_table_stride = dtab.block_table_stride;
-        da.num_pages = fp8.num_pages;
-        da.page_tokens = fp8.page_tokens;
-        da.sink_tokens = slots[0].drafter->sink_tokens;
-        da.window_tokens = slots[0].drafter->window_tokens;
-        da.rope_inv_freq = rope_inv_freq;
-        da.rope_has_inv_freq = rope_has_inv_freq;
-        da.rope_theta = pt.rope_theta;
-        da.rope_attention_factor = pt.rope_attention_factor;
-        da.eps = pt.eps;
-        da.active_slots = active_slots;
-        for (uint32_t s = 0u; s < active_slots; ++s) {
-            const auto& dr = *slots[s].drafter;
-            da.slot_block_tables[s] =
-                dtab.block_tables + static_cast<size_t>(dr.sequence->slot) * dtab.block_table_stride;
-            da.slot_kv_valid_from[s] = dr.kv_valid_from;
-            da.slot_sink_valid[s] = dr.sink_valid ? 1u : 0u;
-        }
-        return true;
-    };
-
-    if (!fill_draft_base(p.draft0_args) || !fill_draft_base(p.draft1_args) ||
-        !fill_draft_base(p.draft2_args)) {
-        return res;
-    }
-
-    uint32_t d0_row = 0u;
-    for (uint32_t s = 0u; s < active_slots; ++s) {
-        const auto& sl = slots[s];
-        const auto& dr = *sl.drafter;
-        const uint32_t pref = slot_prefix_rows[s];
-        p.draft0_args.slot_hidden_in_ptrs[s] =
-            dr.hidden_cache.data<::shelf::bf16_t>() +
-            static_cast<size_t>(dr.last_hidden_offset) * krn::kQwen4_35bWidth;
-        for (uint32_t k = 0u; k < pref; ++k) {
-            p.draft0_tokens[d0_row] =
-                (k + 1u < pref) ? dr.last_tokens[k + 1u] : sl.pending_token;
-            p.draft0_positions[d0_row] = dr.last_position + k;
-            p.draft0_row_slot[d0_row] = static_cast<uint8_t>(s);
-            p.draft0_row_hidden_off[d0_row] = static_cast<uint8_t>(k);
-            ++d0_row;
-        }
-        p.draft0_args.slot_last_row[s] = d0_row - 1u;
-
-        p.draft1_row_slot[s] = static_cast<uint8_t>(s);
-        p.draft1_row_hidden_off[s] = 0u;
-        p.draft1_args.slot_last_row[s] = s;
-        p.draft1_args.slot_hidden_in_ptrs[s] =
-            rt->dev_draft0_wide_out + static_cast<size_t>(s) * krn::kQwen4_35bWidth;
-
-        p.draft2_row_slot[s] = static_cast<uint8_t>(s);
-        p.draft2_row_hidden_off[s] = 0u;
-        p.draft2_args.slot_last_row[s] = s;
-        p.draft2_args.slot_hidden_in_ptrs[s] =
-            rt->dev_draft1_wide_out + static_cast<size_t>(s) * krn::kQwen4_35bWidth;
-
-        p.cur_target_pos[s] = slot_start_pos[s];
-        const uint32_t rb = s * verify_stride;
-        p.verify_tokens[rb] = sl.pending_token;
-        for (uint32_t k = 0u; k < verify_stride; ++k) {
-            p.verify_positions[rb + k] = slot_start_pos[s] + k;
-            p.verify_slots[rb + k] = sl.sequence->slot;
-        }
-    }
-
-    p.draft0_args.token_ids = rt->dev_payload->draft0_tokens;
-    p.draft0_args.positions = rt->dev_payload->draft0_positions;
-    p.draft0_args.row_slot = rt->dev_payload->draft0_row_slot;
-    p.draft0_args.row_hidden_off = rt->dev_payload->draft0_row_hidden_off;
-    p.draft0_args.wide_hidden_out = rt->dev_draft0_wide_out;
-    p.draft0_args.final_hidden_out = rt->dev_draft0_final_out;
-    p.draft0_args.total_rows = d0_row;
-
-    p.draft1_args.token_ids = rt->dev_payload->draft1_tokens;
-    p.draft1_args.positions = rt->dev_payload->draft1_positions;
-    p.draft1_args.row_slot = rt->dev_payload->draft1_row_slot;
-    p.draft1_args.row_hidden_off = rt->dev_payload->draft1_row_hidden_off;
-    p.draft1_args.wide_hidden_out = rt->dev_draft1_wide_out;
-    p.draft1_args.final_hidden_out = rt->dev_draft1_final_out;
-    p.draft1_args.total_rows = active_slots;
-
-    p.draft2_args.token_ids = rt->dev_payload->draft2_tokens;
-    p.draft2_args.positions = rt->dev_payload->draft2_positions;
-    p.draft2_args.row_slot = rt->dev_payload->draft2_row_slot;
-    p.draft2_args.row_hidden_off = rt->dev_payload->draft2_row_hidden_off;
-    p.draft2_args.wide_hidden_out = rt->dev_draft0_wide_out;
-    p.draft2_args.final_hidden_out = rt->dev_draft0_final_out;
-    p.draft2_args.total_rows = active_slots;
-
-    auto fill_head = [&](mcu::McuBatchMtpHeadArgs& ha, const ::shelf::bf16_t* hptr,
-                         uint32_t rows, uint32_t h_hot, uint32_t max_u,
-                         float* full_logits_ptr, bool full_vocab_mode) {
-        ha.hidden = hptr;
-        ha.suh = static_cast<const uint16_t*>(lm_w.payload.exl3.suh);
-        ha.screen_codes = target->head_screen_codes.data<void>();
-        ha.screen_scales = target->head_screen_scales.data<uint16_t>();
-        ha.trellis = static_cast<const uint16_t*>(lm_w.payload.exl3.codes);
-        ha.svh = static_cast<const uint16_t*>(lm_w.payload.exl3.svh);
-        ha.x_codes = rt->hs_x_codes;
-        ha.x_scales = rt->hs_x_scales;
-        ha.scratch = rt->hs_scratch;
-        ha.refine_max_val = rt->refine_max_val;
-        ha.refine_max_id = rt->refine_max_id;
-        ha.rows = rows;
-        ha.vocab = vocab;
-        ha.hidden_size = hidden;
-        ha.input_stride = hidden;
-        ha.code_stride = hidden;
-        ha.scale_stride = hidden >> 7u;
-        ha.hot = h_hot;
-        ha.max_unique = max_u;
-        ha.full_logits = full_logits_ptr;
-        ha.full_vocab = full_vocab_mode ? 1u : 0u;
-    };
-    float* draft_logits_ptr = batch_draft_gumbel_coupling ? rt->dev_sampling_logits : nullptr;
-    float* verify_logits_ptr = is_stochastic_batch ? rt->dev_sampling_logits : nullptr;
-    fill_head(p.draft0_head_args, rt->dev_draft0_final_out, active_slots, draft_hot,
-              draft_max_unique, draft_logits_ptr, false);
-    fill_head(p.draft1_head_args, rt->dev_draft1_final_out, active_slots, draft_hot,
-              draft_max_unique, draft_logits_ptr, false);
-    fill_head(p.draft2_head_args, rt->dev_draft0_final_out, active_slots, draft_hot,
-              draft_max_unique, draft_logits_ptr, false);
-    fill_head(p.verify_head_args, rt->dev_verify_final_out, verify_rows, hot,
-              verify_max_unique, verify_logits_ptr, any_presence_penalty);
-
-    if (is_stochastic_batch) {
-        p.sampling_state.top_k = samp_decision.uniform_top_k;
-        p.sampling_state.vocab_size = vocab;
-        p.sampling_state.any_presence_penalty = any_presence_penalty ? 1u : 0u;
-        p.sampling_state.presence_bitsets =
-            any_presence_penalty ? rt->dev_presence_bitsets : nullptr;
-        p.sampling_state.presence_bitset_words =
-            any_presence_penalty ? static_cast<uint32_t>(need_pres_words) : 0u;
-        for (uint32_t s = 0u; s < active_slots; ++s) {
-            const auto& dr = *slots[s].drafter;
-            p.sampling_state.temperature[s] = dr.sampling.temperature;
-            p.sampling_state.top_p[s] = dr.sampling.top_p;
-            p.sampling_state.min_p[s] = dr.sampling.min_p;
-            p.sampling_state.presence_penalty[s] = dr.sampling.presence_penalty;
-            p.sampling_state.seed[s] = dr.sampling.seed;
-            p.sampling_state.sample_index[s] = dr.sample_index;
-        }
-        auto fill_sample_args = [&](mcu::McuBatchMtpSampleArgs& sa, uint32_t rows_n,
-                                    uint32_t h_hot, bool is_dr, uint32_t step_i) {
-            sa.logits = rt->dev_sampling_logits;
-            sa.hs_scratch = rt->hs_scratch;
-            sa.verify_tokens = rt->dev_payload->verify_tokens;
-            sa.sampling = &rt->dev_payload->sampling_state;
-            if (!is_dr && any_presence_penalty) {
-                sa.part_topk_val = rt->dev_sample_parts->values;
-                sa.part_topk_id = rt->dev_sample_parts->ids;
-                sa.part_invalid = rt->dev_sample_parts->invalid;
-            }
-            sa.out_tokens = rt->dev_sampled_tokens;
-            sa.error_word = &rt->dev_payload->error_word;
-            sa.rows = rows_n;
-            sa.vocab = vocab;
-            sa.hidden_size = hidden;
-            sa.hot = h_hot;
-            sa.active_slots = active_slots;
-            sa.verify_stride = verify_stride;
-            sa.is_draft = is_dr ? 1u : 0u;
-            sa.draft_step_idx = step_i;
-            sa.parts = mcu::kBatchMtpSampleParts;
-        };
-        fill_sample_args(p.draft0_sample_args, active_slots, draft_hot, true, 0u);
-        fill_sample_args(p.draft1_sample_args, active_slots, draft_hot, true, 1u);
-        fill_sample_args(p.draft2_sample_args, active_slots, draft_hot, true, 2u);
-        fill_sample_args(p.verify_sample_args, verify_rows, hot, false, 0u);
-    }
-
-    const HsScratchOffsets draft_so = hs_scratch_offsets(active_slots, vocab, hidden, draft_hot);
-    const HsScratchOffsets verify_so = hs_scratch_offsets(verify_rows, vocab, hidden, hot);
-    const uint32_t* draft_uc_ptr = reinterpret_cast<const uint32_t*>(
-        static_cast<const uint8_t*>(rt->hs_scratch) + draft_so.unique_count);
-    const uint32_t* verify_uc_ptr = reinterpret_cast<const uint32_t*>(
-        static_cast<const uint8_t*>(rt->hs_scratch) + verify_so.unique_count);
-
-    auto fill_draft_step = [&](mcu::McuBatchMtpDraftStepArgs& sa, uint32_t step_idx,
-                               int32_t* next_toks, uint32_t* next_pos,
-                               uint32_t* skip_flag) {
-        sa.refine_max_val = rt->refine_max_val;
-        sa.refine_max_id = rt->refine_max_id;
-        sa.unique_count = draft_uc_ptr;
-        sa.verify_tokens = rt->dev_payload->verify_tokens;
-        sa.error_word = &rt->dev_payload->error_word;
-        sa.next_draft_tokens = next_toks;
-        sa.next_draft_positions = next_pos;
-        sa.cur_target_pos = rt->dev_payload->cur_target_pos;
-        sa.shadow_ngram = shadow_ngram_active ? rt->dev_payload->shadow_ngram : nullptr;
-        sa.branch_skip_flag = skip_flag;
-        sa.sampled_tokens = batch_draft_gumbel_coupling ? rt->dev_sampled_tokens : nullptr;
-        sa.active_slots = active_slots;
-        sa.drafts = drafts;
-        sa.step_idx = step_idx;
-        sa.max_unique = draft_max_unique;
-        sa.verify_stride = verify_stride;
-    };
-    fill_draft_step(p.ngram_prep_args, mcu::kBatchMtpDraftStepPrepIdx, nullptr, nullptr,
-                    &rt->dev_payload->branch_skip_draft_flag);
-    fill_draft_step(p.draft0_step_args, 0u, rt->dev_payload->draft1_tokens,
-                    rt->dev_payload->draft1_positions, &rt->dev_payload->branch_d0_skip_flag);
-    fill_draft_step(p.draft1_step_args, 1u, rt->dev_payload->draft2_tokens,
-                    rt->dev_payload->draft2_positions, nullptr);
-    fill_draft_step(p.draft2_step_args, 2u, nullptr, nullptr, nullptr);
-
-    if (has_ple) {
-        const auto& pd0 = ple_descs[0];
-        p.ple_gather_args.ngram_heads = static_cast<const krn::PleGatherNgramHead*>(pd0.ngram_heads);
-        p.ple_gather_args.verify_tokens = rt->dev_payload->verify_tokens;
-        p.ple_gather_args.output = rt->dev_ple_external;
-        p.ple_gather_args.active_slots = active_slots;
-        p.ple_gather_args.verify_stride = verify_stride;
-        p.ple_gather_args.head_count = pd0.head_count;
-        p.ple_gather_args.row_width = pd0.row_width;
-        p.ple_gather_args.output_row_stride = pd0.head_count * pd0.row_width;
-        p.ple_gather_args.ngram_size = pd0.ngram_size;
-        p.ple_gather_args.heads_per_ngram = pd0.heads_per_ngram;
-        p.ple_gather_args.eos_token_id = pd0.eos_token_id;
-        for (uint32_t s = 0u; s < active_slots; ++s) {
-            p.ple_gather_args.slot_prefix_tail_len[s] = ple_descs[s].prefix_tail_len;
-            for (uint32_t i = 0u; i < 8u; ++i) {
-                p.ple_gather_args.slot_prefix_tail[s][i] = ple_descs[s].prefix_tail[i];
-            }
-        }
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            p.ple_gather_args.layer_multipliers[i] = pd0.layer_multipliers[i];
-        }
-        for (uint32_t i = 0u; i < mcu::kBatchMtpMaxPleHeads; ++i) {
-            p.ple_gather_args.head_vocab_sizes[i] = pd0.head_vocab_sizes[i];
-        }
-    }
-
-    auto& va = p.verify_args.base;
-    va.weights = target->host_weight_table;
-    va.params = target->host_parameter_table;
-    va.layers = rt->dev_layers;
-    va.layer_count = krn::kQwen4_35bLayers;
-    va.w_embed = pt.w_embed;
-    va.w_mixer_down = pt.w_mixer_down;
-    va.w_mixer_up = pt.w_mixer_up;
-    va.p_mixer_norm = pt.p_mixer_norm;
-    va.eps = pt.eps;
-    va.rope_theta = pt.rope_theta;
-    va.rope_attention_factor = pt.rope_attention_factor;
-    va.rope_inv_freq = rope_inv_freq;
-    va.rope_has_inv_freq = rope_has_inv_freq;
-    va.qsa_compress_ratio = pt.qsa_compress_ratio;
-    va.qsa_max_blocks = pt.qsa_max_blocks;
-    va.qsa_top_k = pt.qsa_top_k;
-    va.qsa_scale = pt.qsa_scale;
-    {
-        const auto ts = krn::qsa_two_stage_config();
-        va.qsa_two_stage = ts.enabled ? 1u : 0u;
-        va.qsa_coarse_top_m = ts.coarse_top_m;
-        va.qsa_two_stage_min_blocks = ts.min_blocks;
-        va.qsa_coarse_lambda_rope = ts.lambda_rope;
-        va.qsa_coarse_lambda_nope = ts.lambda_nope;
-    }
-    va.mask_bytes = pt.mask_bytes;
-
-    va.token_ids = rt->dev_payload->verify_tokens;
-    va.positions = rt->dev_payload->verify_positions;
-    va.rope_positions = rt->dev_payload->verify_positions;
-    va.slots = rt->dev_payload->verify_slots;
-    va.rows = verify_rows;
-    va.table = target->sequence_pool->device_view();
-    if (!va.table.block_tables || !va.table.block_table_stride) return res;
-    for (uint32_t s = 0u; s < active_slots; ++s) {
-        const uint32_t slot = slots[s].sequence->slot;
-        if ((has_gdn && slot >= target->host_model_state.gdn.max_sequences) ||
-            (pt.num_ple_states && slot >= target->host_model_state.ple_conv.max_sequences) ||
-            slot >= target->host_model_state.qsa.max_sequences ||
-            slot_max_target_pos[s] > target->host_model_state.qsa.token_capacity() ||
-            slot_max_draft_pos[s] > static_cast<uint64_t>(dtab.block_table_stride) * draft_page_tokens ||
-            slot_max_target_pos[s] > static_cast<uint64_t>(va.table.block_table_stride) * target_page_tokens) return res;
-    }
-    va.gdn_state = target->host_model_state.gdn;
-    va.qsa_state = target->host_model_state.qsa;
-    va.kv_dtype = kv_dtype;
-    va.kv_bf16 = target->host_model_state.kv_bf16;
-    if (kv_dtype == krn::KVCacheDType::ROTG4) {
-        const auto& rg = target->host_model_state.kv_rotg4;
-        if (!rg.k_pool || !rg.v_pool || rg.kv_heads != 2u || rg.head_dim != 256u ||
-            rg.num_attention_layers < pt.num_qsa_states || rg.page_tokens != target_page_tokens ||
-            rg.far_lru.num_sets != 0u || rg.host_num_pages != 0u) {
-            return res;
-        }
-        va.k_rotg4_pool = rg.k_pool;
-        va.v_rotg4_pool = rg.v_pool;
-        va.k_rotg4_pool_mut = rg.k_pool;
-        va.v_rotg4_pool_mut = rg.v_pool;
-        va.k_rotg4_host_pool = rg.k_host_pool;
-        va.v_rotg4_host_pool = rg.v_host_pool;
-        va.k_rotg4_host_pool_mut = rg.k_host_pool;
-        va.v_rotg4_host_pool_mut = rg.v_host_pool;
-        va.rotg4_host_page_epoch = rg.host_page_epoch;
-        va.k_rotg4_sink_pool = rg.k_sink_pool;
-        va.v_rotg4_sink_pool = rg.v_sink_pool;
-        va.k_rotg4_sink_pool_mut = rg.k_sink_pool;
-        va.v_rotg4_sink_pool_mut = rg.v_sink_pool;
-        va.rotg4_page_sink_ids = rg.page_sink_ids;
-        va.rotg4_sink_slots = rg.sink_slots;
-        va.rotg4_sink_slot_tokens = rg.sink_slot_tokens;
-        va.rotg4_num_pages = rg.num_pages;
-        va.rotg4_vram_num_pages = rg.vram_num_pages != 0u ? rg.vram_num_pages : rg.num_pages;
-        va.rotg4_host_num_pages = rg.host_num_pages;
-        va.rotg4_page_tokens = rg.page_tokens;
-        va.rotg4_kv_heads = rg.kv_heads;
-        va.rotg4_format = rg.format;
-        va.far_lru = rg.far_lru;
-    } else if (kv_dtype == krn::KVCacheDType::FP8_E4M3) {
-        const auto& kvf = target->host_model_state.kv_fp8;
-        if (!kvf.k_pool || !kvf.v_pool || !kvf.k_scale_pool || !kvf.v_scale_pool ||
-            kvf.kv_heads != 2u || kvf.head_dim != 256u ||
-            kvf.num_attention_layers < pt.num_qsa_states || kvf.page_tokens != target_page_tokens) {
-            return res;
-        }
-        va.k_rotg4_pool_mut = reinterpret_cast<uint8_t*>(kvf.k_pool);
-        va.v_rotg4_pool_mut = reinterpret_cast<uint8_t*>(kvf.v_pool);
-        va.k_rotg4_host_pool_mut = reinterpret_cast<uint8_t*>(kvf.k_scale_pool);
-        va.v_rotg4_host_pool_mut = reinterpret_cast<uint8_t*>(kvf.v_scale_pool);
-        va.rotg4_num_pages = kvf.num_pages;
-        va.rotg4_page_tokens = kvf.page_tokens;
-        va.rotg4_kv_heads = kvf.kv_heads;
-    } else {
-        if (!va.kv_bf16.k_pool || !va.kv_bf16.v_pool ||
-            va.kv_bf16.kv_heads != 2u || va.kv_bf16.head_dim != 256u ||
-            va.kv_bf16.num_attention_layers < pt.num_qsa_states ||
-            va.kv_bf16.page_tokens != target_page_tokens) {
-            return res;
-        }
-    }
-    va.qsa_scores = rt->dev_qsa_scores;
-    va.ple_external = has_ple ? rt->dev_ple_external : nullptr;
-    va.ple_conv_state_base = target->host_model_state.ple_conv.base;
-    va.ple_conv_slot_stride = target->host_model_state.ple_conv.slot_stride;
-    va.ple_conv_layer_stride = target->host_model_state.ple_conv.layer_stride;
-    va.ple_conv_history_stride = target->host_model_state.ple_conv.history_stride;
-    va.ple_conv_max_sequences = target->host_model_state.ple_conv.max_sequences;
-    va.ple_conv_history_store = rank0.spec_state.ple.store;
-    va.ple_conv_history_state_stride = rank0.spec_state.ple.state_stride;
-    va.ple_conv_history_rows = rank0.spec_state.ple.rows;
-
-    va.gdn_conv_history_store = gdn_hist_view.conv_history;
-    va.gdn_conv_history_row_stride = gdn_hist_view.conv_row_stride;
-    va.gdn_conv_history_capture_rows = gdn_hist_view.capture_rows;
-
-    va.qsa_partial_history = rank0.spec_state.qsa.partial;
-    va.qsa_count_history = rank0.spec_state.qsa.counts;
-    va.qsa_history_partial_state_stride = rank0.spec_state.qsa.partial_state_stride;
-    va.qsa_history_count_state_stride = rank0.spec_state.qsa.count_state_stride;
-    va.qsa_history_rows = rank0.spec_state.qsa.rows;
-
-    const uint32_t gdn_bank_rows = has_gdn ? rt->gdn_bank_rows : mcu::kBatchMtpGdnBankRows;
-    const uint64_t bank_rows_total = 2ull * gdn_bank_rows;
-    va.gdn_compact_delta = has_gdn ? rt->gdn_pp_delta : nullptr;
-    va.gdn_compact_k = has_gdn ? rt->gdn_pp_k : nullptr;
-    va.gdn_compact_a = has_gdn ? rt->gdn_pp_a : nullptr;
-    va.gdn_compact_delta_layer_stride = bank_rows_total * 4096ull;
-    va.gdn_compact_k_layer_stride = bank_rows_total * 4096ull;
-    va.gdn_compact_a_layer_stride = bank_rows_total * 32ull;
-    va.gdn_defer_state_store = has_gdn ? 1u : 0u;
-
-    va.scratch = verify_scratch;
-    va.ctrl = rt->dev_verify_ctrl_sync;
-    va.verify_ctrl = rt->dev_verify_ctrl;
-    va.block_mask = rt->dev_block_mask;
-    va.final_hidden_out = rt->dev_verify_final_out;
-    va.wide_hidden_out = rt->dev_verify_wide_out;
-    va.error_word = &rt->dev_payload->error_word;
-
-    p.anchor.cur_bank = 0u;
-    p.anchor.prev_slot_count = 0u;
-    p.anchor.bank_row_stride = gdn_bank_rows;
-    p.anchor.defer_store = has_gdn ? 1u : 0u;
-    p.verify_args.anchor = &rt->dev_payload->anchor;
-
-    p.rollback_args.gdn_conv_base = va.gdn_state.conv_base;
-    p.rollback_args.gdn_hist_conv_base = va.gdn_conv_history_store;
-    p.rollback_args.gdn_conv_slot_stride = va.gdn_state.conv_slot_stride;
-    p.rollback_args.gdn_hist_row_stride = va.gdn_conv_history_row_stride;
-    p.rollback_args.qsa_partial_base = reinterpret_cast<uint16_t*>(va.qsa_state.partial_base);
-    p.rollback_args.qsa_hist_partial = reinterpret_cast<const uint16_t*>(va.qsa_partial_history);
-    p.rollback_args.qsa_pool_count_base = va.qsa_state.pool_count_base;
-    p.rollback_args.qsa_partial_count_base = va.qsa_state.partial_count_base;
-    p.rollback_args.qsa_hist_counts = va.qsa_count_history;
-    p.rollback_args.qsa_partial_slot_stride = va.qsa_state.partial_slot_stride;
-    p.rollback_args.qsa_partial_layer_stride = va.qsa_state.partial_layer_stride;
-    p.rollback_args.qsa_hist_partial_state_stride = va.qsa_history_partial_state_stride;
-    p.rollback_args.qsa_count_slot_stride = va.qsa_state.count_slot_stride;
-    p.rollback_args.qsa_count_layer_stride = va.qsa_state.count_layer_stride;
-    p.rollback_args.qsa_hist_count_state_stride = va.qsa_history_count_state_stride;
-    p.rollback_args.qsa_num_states = va.qsa_state.num_qsa_states;
-    p.rollback_args.qsa_partial_elems = va.qsa_state.compress_ratio * va.qsa_state.head_dim;
-    p.rollback_args.ple_base = reinterpret_cast<uint16_t*>(va.ple_conv_state_base);
-    p.rollback_args.ple_hist_store = reinterpret_cast<const uint16_t*>(va.ple_conv_history_store);
-    p.rollback_args.ple_slot_stride = va.ple_conv_slot_stride;
-    p.rollback_args.ple_layer_stride = va.ple_conv_layer_stride;
-    p.rollback_args.ple_hist_state_stride = va.ple_conv_history_state_stride;
-    p.rollback_args.ple_num_states = pt.num_ple_states;
-    p.rollback_args.ple_history_elems =
-        static_cast<uint32_t>(va.ple_conv_history_stride * krn::kQwen4_35bPleConvHist);
-
-    p.gdn_flush_args.recurrent_base = va.gdn_state.recurrent_base;
-    p.gdn_flush_args.compact_delta = va.gdn_compact_delta;
-    p.gdn_flush_args.compact_k = va.gdn_compact_k;
-    p.gdn_flush_args.compact_a = va.gdn_compact_a;
-    p.gdn_flush_args.anchor = &rt->dev_payload->anchor;
-    p.gdn_flush_args.recurrent_slot_stride = va.gdn_state.recurrent_slot_stride;
-    p.gdn_flush_args.recurrent_layer_stride = va.gdn_state.recurrent_layer_stride;
-    p.gdn_flush_args.compact_delta_layer_stride = va.gdn_compact_delta_layer_stride;
-    p.gdn_flush_args.compact_k_layer_stride = va.gdn_compact_k_layer_stride;
-    p.gdn_flush_args.compact_a_layer_stride = va.gdn_compact_a_layer_stride;
-    p.gdn_flush_args.max_sequences = va.gdn_state.max_sequences;
-    p.gdn_flush_args.num_gdn_states = va.gdn_state.num_gdn_states;
-    p.gdn_flush_args.num_v_heads = va.gdn_state.num_v_heads;
-    p.gdn_flush_args.bank_row_stride = gdn_bank_rows;
-
-    p.copy_hidden_args.src_base = reinterpret_cast<const uint8_t*>(rt->dev_verify_wide_out);
-    p.copy_hidden_args.row_bytes = krn::kQwen4_35bWidth * sizeof(::shelf::bf16_t);
-
-    p.accept_args.refine_max_val = rt->refine_max_val;
-    p.accept_args.refine_max_id = rt->refine_max_id;
-    p.accept_args.unique_count = verify_uc_ptr;
-    p.accept_args.error_word = &rt->dev_payload->error_word;
-    p.accept_args.verify_tokens = rt->dev_payload->verify_tokens;
-    p.accept_args.verify_positions = rt->dev_payload->verify_positions;
-    p.accept_args.draft0_tokens = rt->dev_payload->draft0_tokens;
-    p.accept_args.draft0_positions = rt->dev_payload->draft0_positions;
-    p.accept_args.draft0_row_slot = rt->dev_payload->draft0_row_slot;
-    p.accept_args.draft0_row_hidden_off = rt->dev_payload->draft0_row_hidden_off;
-    p.accept_args.draft0_args = &rt->dev_payload->draft0_args;
-    p.accept_args.ple_args = has_ple ? &rt->dev_payload->ple_gather_args : nullptr;
-    p.accept_args.anchor = &rt->dev_payload->anchor;
-    p.accept_args.rollback_args = &rt->dev_payload->rollback_args;
-    p.accept_args.gdn_flush_args = has_gdn ? &rt->dev_payload->gdn_flush_args : nullptr;
-    p.accept_args.copy_hidden_args = &rt->dev_payload->copy_hidden_args;
-    p.accept_args.shadow_ngram = shadow_ngram_active ? rt->dev_payload->shadow_ngram : nullptr;
-    p.accept_args.output = rt->dev_accept_out;
-    p.accept_args.loop_continue_flag = &rt->dev_payload->loop_continue_flag;
-    p.accept_args.verify_wide_hidden = rt->dev_verify_wide_out;
-    p.accept_args.cur_target_pos = rt->dev_payload->cur_target_pos;
-    p.accept_args.active_slots = active_slots;
-    p.accept_args.drafts = drafts;
-    p.accept_args.verify_stride = verify_stride;
-    p.accept_args.max_unique = verify_max_unique;
-    p.accept_args.max_rounds = max_rounds;
-    p.accept_args.cur_round = 0u;
-    p.accept_args.sampled_tokens = is_stochastic_batch ? rt->dev_sampled_tokens : nullptr;
-    p.accept_args.sampling = is_stochastic_batch ? &rt->dev_payload->sampling_state : nullptr;
-    p.accept_args.stop_token_count = 0u;
-    for (const int32_t tok : target->config.stop_tokens) {
-        if (tok >= 0 && p.accept_args.stop_token_count < mcu::kBatchMtpMaxStopTokens) {
-            p.accept_args.stop_tokens[p.accept_args.stop_token_count++] = tok;
-        }
-    }
-    for (uint32_t s = 0u; s < active_slots; ++s) {
-        p.accept_args.slot_hidden_cache_dst[s] = slots[s].drafter->hidden_cache.data<uint8_t>();
-        p.accept_args.slot_seq_id[s] = slots[s].sequence->slot;
-        p.accept_args.slot_max_target_pos[s] = slot_max_target_pos[s];
-        p.accept_args.slot_max_draft_pos[s] = slot_max_draft_pos[s];
-        p.accept_args.slot_remaining_tokens[s] = slots[s].remaining_tokens;
-        p.accept_args.slot_ignore_eos[s] = slots[s].ignore_eos ? 1u : 0u;
-    }
-
+    const uint32_t active_grid = team->ranks[0]->session.active_grid();
     const uint16_t draft_fwd_var = active_slots <= 4u ? 5u : 6u;
     const uint16_t verify_fwd_var = verify_rows <= 4u ? 5u : (verify_rows <= 16u ? 6u : 7u);
     const uint16_t verify_var =
         kv_dtype == krn::KVCacheDType::ROTG4 ? 1u
         : (kv_dtype == krn::KVCacheDType::BF16 ? 2u : 3u);
     const uint32_t groups = hidden >> 7u;
-    const uint32_t rollback_gx = 32u + p.rollback_args.qsa_num_states + p.rollback_args.ple_num_states;
-    const uint32_t ple_gx = has_ple
-        ? ((verify_rows * p.ple_gather_args.head_count + 63u) / 64u)
-        : 1u;
 
-    std::array<mcu::McuRuntimeNodeBinding, kPlanNodes> h_bind{};
-    for (uint32_t i = 0u; i < kPlanNodes; ++i) {
-        h_bind[i].enabled = 1u;
-        h_bind[i].variant_override = 0xFFFFFFFFu;
-        h_bind[i].workgroup_count_x = 1u;
-        h_bind[i].workgroup_count_y = 1u;
-        h_bind[i].workgroup_count_z = 1u;
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        payloads[r] = std::make_unique<McuBatchMtpPayload>();
+        auto& p = *payloads[r];
+        auto& h_bind = h_binds[r];
+        auto* const rt = team->ranks[r].get();
+        auto* const target = targets[r];
+        auto& draft_exec = draft_shareds[r]->executor;
+        auto& draft_kv = *draft_shareds[r]->kv_pool;
+        const auto& rank_r = context.ranks[r];
+        const auto& pt = rt->parsed_target;
+        const WeightSlot& lm_w = target->host_weight_slots[pt.w_lm_head];
+        const uint32_t vocab_col_offset = (tp_size == 2u) ? lm_w.output_col_offset : 0u;
+
+        for (size_t i = 0u; i < draft_exec.host_weight_slots.size() && i < 32u; ++i) {
+            p.draft_weights[i] = draft_exec.host_weight_slots[i];
+        }
+        for (size_t i = 0u; i < draft_exec.host_parameter_slots.size() && i < 16u; ++i) {
+            p.draft_params[i] = draft_exec.host_parameter_slots[i];
+        }
+
+        const auto fp8 = state::make_paged_kv_fp8_view(draft_kv);
+        const auto dtab = draft_exec.sequence_pool->device_view();
+        if (!dtab.block_tables || !dtab.block_table_stride || !fp8.k_pool || !fp8.v_pool ||
+            !fp8.k_scale_pool || !fp8.v_scale_pool || fp8.kv_heads != expected_kv_heads ||
+            fp8.head_dim != 256u || fp8.page_tokens != draft_page_tokens || !fp8.num_pages) {
+            return res;
+        }
+        const double* rope_inv_freq =
+            (target->rope_inv_freq.data() != nullptr && pt.rope_table_index < target->rope_table_count)
+                ? (target->rope_inv_freq.data<double>() +
+                   static_cast<size_t>(pt.rope_table_index) * target->rope_table_stride)
+                : nullptr;
+        const uint32_t rope_has_inv_freq = rope_inv_freq != nullptr ? 1u : 0u;
+
+        auto fill_draft_base = [&](mcu::McuBatchMtpDraftArgs& da) -> bool {
+            if (!populate_draft_weights_and_params(
+                    draft_exec.host_weight_slots, draft_exec.host_parameter_slots,
+                    rt->dev_payload->draft_weights, rt->dev_payload->draft_params, tp_size, da)) {
+                return false;
+            }
+            da.error_word = &rt->dev_payload->error_word;
+            da.scratch = rt->dev_draft_scratch;
+            da.ctrl = rt->dev_draft_ctrl;
+            da.verify_ctrl = rt->dev_draft_verify_ctrl;
+            da.fp8_k_pool = reinterpret_cast<uint8_t*>(fp8.k_pool);
+            da.fp8_v_pool = reinterpret_cast<uint8_t*>(fp8.v_pool);
+            da.fp8_k_scale_pool = fp8.k_scale_pool;
+            da.fp8_v_scale_pool = fp8.v_scale_pool;
+            da.block_table_stride = dtab.block_table_stride;
+            da.num_pages = fp8.num_pages;
+            da.page_tokens = fp8.page_tokens;
+            da.sink_tokens = slots[0].drafter->sink_tokens;
+            da.window_tokens = slots[0].drafter->window_tokens;
+            da.rope_inv_freq = rope_inv_freq;
+            da.rope_has_inv_freq = rope_has_inv_freq;
+            da.rope_theta = pt.rope_theta;
+            da.rope_attention_factor = pt.rope_attention_factor;
+            da.eps = pt.eps;
+            da.active_slots = active_slots;
+            da.tp_size = tp_size;
+            da.tp_rank = r;
+            if (tp_size == 2u) {
+                da.fg_my_inbox = fg_views[r].my_inbox;
+                da.fg_peer_inbox = fg_views[r].peer_inbox;
+                da.fg_my_flags = fg_views[r].my_flags;
+                da.fg_peer_flags = fg_views[r].peer_flags;
+                da.fg_aborted = fg_views[r].fg4_aborted;
+            }
+            for (uint32_t s = 0u; s < active_slots; ++s) {
+                const auto& dr = *slots[s].drafter;
+                da.slot_block_tables[s] =
+                    dtab.block_tables + static_cast<size_t>(draft_seqs[r][s]->slot) * dtab.block_table_stride;
+                da.slot_kv_valid_from[s] = dr.kv_valid_from;
+                da.slot_sink_valid[s] = dr.sink_valid ? 1u : 0u;
+            }
+            return true;
+        };
+
+        if (!fill_draft_base(p.draft0_args) || !fill_draft_base(p.draft1_args) ||
+            !fill_draft_base(p.draft2_args)) {
+            return res;
+        }
+
+        uint32_t d0_row = 0u;
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            const auto& sl = slots[s];
+            const auto& dr = *sl.drafter;
+            const uint32_t pref = slot_prefix_rows[s];
+            p.draft0_args.slot_hidden_in_ptrs[s] = hidden_in_ptrs[r][s];
+            for (uint32_t k = 0u; k < pref; ++k) {
+                p.draft0_tokens[d0_row] =
+                    (k + 1u < pref) ? dr.last_tokens[k + 1u] : sl.pending_token;
+                p.draft0_positions[d0_row] = dr.last_position + k;
+                p.draft0_row_slot[d0_row] = static_cast<uint8_t>(s);
+                p.draft0_row_hidden_off[d0_row] = static_cast<uint8_t>(k);
+                ++d0_row;
+            }
+            p.draft0_args.slot_last_row[s] = d0_row - 1u;
+
+            p.draft1_row_slot[s] = static_cast<uint8_t>(s);
+            p.draft1_row_hidden_off[s] = 0u;
+            p.draft1_args.slot_last_row[s] = s;
+            p.draft1_args.slot_hidden_in_ptrs[s] =
+                rt->dev_draft0_wide_out + static_cast<size_t>(s) * krn::kQwen4_35bWidth;
+
+            p.draft2_row_slot[s] = static_cast<uint8_t>(s);
+            p.draft2_row_hidden_off[s] = 0u;
+            p.draft2_args.slot_last_row[s] = s;
+            p.draft2_args.slot_hidden_in_ptrs[s] =
+                rt->dev_draft1_wide_out + static_cast<size_t>(s) * krn::kQwen4_35bWidth;
+
+            p.cur_target_pos[s] = slot_start_pos[s];
+            const uint32_t rb = s * verify_stride;
+            p.verify_tokens[rb] = sl.pending_token;
+            for (uint32_t k = 0u; k < verify_stride; ++k) {
+                p.verify_positions[rb + k] = slot_start_pos[s] + k;
+                p.verify_slots[rb + k] = target_seqs[r][s]->slot;
+            }
+        }
+
+        p.draft0_args.token_ids = rt->dev_payload->draft0_tokens;
+        p.draft0_args.positions = rt->dev_payload->draft0_positions;
+        p.draft0_args.row_slot = rt->dev_payload->draft0_row_slot;
+        p.draft0_args.row_hidden_off = rt->dev_payload->draft0_row_hidden_off;
+        p.draft0_args.wide_hidden_out = rt->dev_draft0_wide_out;
+        p.draft0_args.final_hidden_out = rt->dev_draft0_final_out;
+        p.draft0_args.total_rows = d0_row;
+
+        p.draft1_args.token_ids = rt->dev_payload->draft1_tokens;
+        p.draft1_args.positions = rt->dev_payload->draft1_positions;
+        p.draft1_args.row_slot = rt->dev_payload->draft1_row_slot;
+        p.draft1_args.row_hidden_off = rt->dev_payload->draft1_row_hidden_off;
+        p.draft1_args.wide_hidden_out = rt->dev_draft1_wide_out;
+        p.draft1_args.final_hidden_out = rt->dev_draft1_final_out;
+        p.draft1_args.total_rows = active_slots;
+
+        p.draft2_args.token_ids = rt->dev_payload->draft2_tokens;
+        p.draft2_args.positions = rt->dev_payload->draft2_positions;
+        p.draft2_args.row_slot = rt->dev_payload->draft2_row_slot;
+        p.draft2_args.row_hidden_off = rt->dev_payload->draft2_row_hidden_off;
+        p.draft2_args.wide_hidden_out = rt->dev_draft0_wide_out;
+        p.draft2_args.final_hidden_out = rt->dev_draft0_final_out;
+        p.draft2_args.total_rows = active_slots;
+
+        auto fill_head = [&](mcu::McuBatchMtpHeadArgs& ha, const ::shelf::bf16_t* hptr,
+                             uint32_t rows, uint32_t h_hot, uint32_t max_u,
+                             float* full_logits_ptr, bool full_vocab_mode) {
+            ha.hidden = hptr;
+            ha.suh = static_cast<const uint16_t*>(lm_w.payload.exl3.suh);
+            ha.screen_codes = target->head_screen_codes.data<void>();
+            ha.screen_scales = target->head_screen_scales.data<uint16_t>();
+            ha.trellis = static_cast<const uint16_t*>(lm_w.payload.exl3.codes);
+            ha.svh = static_cast<const uint16_t*>(lm_w.payload.exl3.svh);
+            ha.x_codes = rt->hs_x_codes;
+            ha.x_scales = rt->hs_x_scales;
+            ha.scratch = rt->hs_scratch;
+            ha.refine_max_val = rt->refine_max_val;
+            ha.refine_max_id = rt->refine_max_id;
+            ha.rows = rows;
+            ha.vocab = local_vocab;
+            ha.hidden_size = hidden;
+            ha.input_stride = hidden;
+            ha.code_stride = hidden;
+            ha.scale_stride = hidden >> 7u;
+            ha.hot = h_hot;
+            ha.max_unique = max_u;
+            ha.full_logits = full_logits_ptr;
+            ha.full_vocab = full_vocab_mode ? 1u : 0u;
+        };
+        float* draft_logits_ptr = batch_draft_gumbel_coupling ? rt->dev_sampling_logits : nullptr;
+        float* verify_logits_ptr = is_stochastic_batch ? rt->dev_sampling_logits : nullptr;
+        fill_head(p.draft0_head_args, rt->dev_draft0_final_out, active_slots, draft_hot,
+                  draft_max_unique, draft_logits_ptr, false);
+        fill_head(p.draft1_head_args, rt->dev_draft1_final_out, active_slots, draft_hot,
+                  draft_max_unique, draft_logits_ptr, false);
+        fill_head(p.draft2_head_args, rt->dev_draft0_final_out, active_slots, draft_hot,
+                  draft_max_unique, draft_logits_ptr, false);
+        fill_head(p.verify_head_args, rt->dev_verify_final_out, verify_rows, hot,
+                  verify_max_unique, verify_logits_ptr, any_presence_penalty);
+
+        if (is_stochastic_batch) {
+            p.sampling_state.top_k = samp_decision.uniform_top_k;
+            p.sampling_state.vocab_size = local_vocab;
+            p.sampling_state.any_presence_penalty = any_presence_penalty ? 1u : 0u;
+            p.sampling_state.presence_bitsets =
+                any_presence_penalty ? rt->dev_presence_bitsets : nullptr;
+            p.sampling_state.presence_bitset_words =
+                any_presence_penalty ? static_cast<uint32_t>(need_pres_words) : 0u;
+            for (uint32_t s = 0u; s < active_slots; ++s) {
+                const auto& dr = *slots[s].drafter;
+                p.sampling_state.temperature[s] = dr.sampling.temperature;
+                p.sampling_state.top_p[s] = dr.sampling.top_p;
+                p.sampling_state.min_p[s] = dr.sampling.min_p;
+                p.sampling_state.presence_penalty[s] = dr.sampling.presence_penalty;
+                p.sampling_state.seed[s] = dr.sampling.seed;
+                p.sampling_state.sample_index[s] = dr.sample_index;
+            }
+            auto fill_sample = [&](mcu::McuBatchMtpSampleArgs& sa, uint32_t rows, uint32_t s_hot,
+                                   uint32_t is_dr, uint32_t dr_idx) {
+                sa.logits = rt->dev_sampling_logits;
+                sa.hs_scratch = rt->hs_scratch;
+                sa.verify_tokens = rt->dev_payload->verify_tokens;
+                sa.sampling = &rt->dev_payload->sampling_state;
+                sa.part_topk_val = any_presence_penalty ? rt->dev_sample_parts->values : nullptr;
+                sa.part_topk_id = any_presence_penalty ? rt->dev_sample_parts->ids : nullptr;
+                sa.part_invalid = any_presence_penalty ? rt->dev_sample_parts->invalid : nullptr;
+                sa.out_tokens = rt->dev_sampled_tokens;
+                sa.error_word = &rt->dev_payload->error_word;
+                sa.rows = rows;
+                sa.vocab = local_vocab;
+                sa.hidden_size = hidden;
+                sa.hot = s_hot;
+                sa.active_slots = active_slots;
+                sa.verify_stride = verify_stride;
+                sa.is_draft = is_dr;
+                sa.draft_step_idx = dr_idx;
+                sa.parts = mcu::kBatchMtpSampleParts;
+            };
+            fill_sample(p.draft0_sample_args, active_slots, draft_hot, 1u, 0u);
+            fill_sample(p.draft1_sample_args, active_slots, draft_hot, 1u, 1u);
+            fill_sample(p.draft2_sample_args, active_slots, draft_hot, 1u, 2u);
+            fill_sample(p.verify_sample_args, verify_rows, hot, 0u, 0u);
+        }
+
+        const HsScratchOffsets draft_so = hs_scratch_offsets(active_slots, local_vocab, hidden, draft_hot);
+        const HsScratchOffsets verify_so = hs_scratch_offsets(verify_rows, local_vocab, hidden, hot);
+        const uint32_t* draft_uc_ptr =
+            reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rt->hs_scratch) + draft_so.unique_count);
+        const uint32_t* verify_uc_ptr =
+            reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(rt->hs_scratch) + verify_so.unique_count);
+
+        auto fill_draft_step = [&](mcu::McuBatchMtpDraftStepArgs& sa, uint32_t step_idx,
+                                   int32_t* nxt_tok, uint32_t* nxt_pos, uint32_t* skip_flag) {
+            sa.refine_max_val = rt->refine_max_val;
+            sa.refine_max_id = rt->refine_max_id;
+            sa.unique_count = draft_uc_ptr;
+            sa.verify_tokens = rt->dev_payload->verify_tokens;
+            sa.error_word = &rt->dev_payload->error_word;
+            sa.next_draft_tokens = nxt_tok;
+            sa.next_draft_positions = nxt_pos;
+            sa.cur_target_pos = rt->dev_payload->cur_target_pos;
+            sa.shadow_ngram = shadow_ngram_active ? rt->dev_payload->shadow_ngram : nullptr;
+            sa.branch_skip_flag = skip_flag;
+            sa.sampled_tokens = batch_draft_gumbel_coupling ? rt->dev_sampled_tokens : nullptr;
+            sa.active_slots = active_slots;
+            sa.drafts = drafts;
+            sa.step_idx = step_idx;
+            sa.max_unique = draft_max_unique;
+            sa.verify_stride = verify_stride;
+            sa.tp_size = tp_size;
+            sa.tp_rank = r;
+            sa.vocab_col_offset = vocab_col_offset;
+            if (tp_size == 2u) {
+                sa.tp_my_aux = fg_views[r].mcu_my_aux;
+                sa.tp_peer_aux = fg_views[r].mcu_peer_aux;
+                sa.tp_my_flags = fg_views[r].my_flags;
+                sa.tp_aborted = fg_views[r].fg4_aborted;
+            }
+        };
+        fill_draft_step(p.ngram_prep_args, mcu::kBatchMtpDraftStepPrepIdx, nullptr, nullptr,
+                        &rt->dev_payload->branch_skip_draft_flag);
+        fill_draft_step(p.draft0_step_args, 0u, rt->dev_payload->draft1_tokens,
+                        rt->dev_payload->draft1_positions, &rt->dev_payload->branch_d0_skip_flag);
+        fill_draft_step(p.draft1_step_args, 1u, rt->dev_payload->draft2_tokens,
+                        rt->dev_payload->draft2_positions, nullptr);
+        fill_draft_step(p.draft2_step_args, 2u, nullptr, nullptr, nullptr);
+
+        if (has_ple) {
+            const auto& pd0 = ple_descs[r][0];
+            p.ple_gather_args.ngram_heads = static_cast<const krn::PleGatherNgramHead*>(pd0.ngram_heads);
+            p.ple_gather_args.verify_tokens = rt->dev_payload->verify_tokens;
+            p.ple_gather_args.output = rt->dev_ple_external;
+            p.ple_gather_args.active_slots = active_slots;
+            p.ple_gather_args.verify_stride = verify_stride;
+            p.ple_gather_args.head_count = pd0.head_count;
+            p.ple_gather_args.row_width = pd0.row_width;
+            p.ple_gather_args.output_row_stride = pd0.head_count * pd0.row_width;
+            p.ple_gather_args.ngram_size = pd0.ngram_size;
+            p.ple_gather_args.heads_per_ngram = pd0.heads_per_ngram;
+            p.ple_gather_args.eos_token_id = pd0.eos_token_id;
+            for (uint32_t s = 0u; s < active_slots; ++s) {
+                p.ple_gather_args.slot_prefix_tail_len[s] = ple_descs[r][s].prefix_tail_len;
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    p.ple_gather_args.slot_prefix_tail[s][i] = ple_descs[r][s].prefix_tail[i];
+                }
+            }
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                p.ple_gather_args.layer_multipliers[i] = pd0.layer_multipliers[i];
+            }
+            for (uint32_t i = 0u; i < mcu::kBatchMtpMaxPleHeads; ++i) {
+                p.ple_gather_args.head_vocab_sizes[i] = pd0.head_vocab_sizes[i];
+            }
+        }
+
+        auto& va = p.verify_args.base;
+        va.weights = target->host_weight_table;
+        va.params = target->host_parameter_table;
+        va.layers = rt->dev_layers;
+        va.layer_count = krn::kQwen4_35bLayers;
+        va.w_embed = pt.w_embed;
+        va.w_mixer_down = pt.w_mixer_down;
+        va.w_mixer_up = pt.w_mixer_up;
+        va.p_mixer_norm = pt.p_mixer_norm;
+        va.eps = pt.eps;
+        va.rope_theta = pt.rope_theta;
+        va.rope_attention_factor = pt.rope_attention_factor;
+        va.rope_inv_freq = rope_inv_freq;
+        va.rope_has_inv_freq = rope_has_inv_freq;
+        va.qsa_compress_ratio = pt.qsa_compress_ratio;
+        va.qsa_max_blocks = pt.qsa_max_blocks;
+        va.qsa_top_k = pt.qsa_top_k;
+        va.qsa_scale = pt.qsa_scale;
+        {
+            const auto ts = krn::qsa_two_stage_config();
+            va.qsa_two_stage = ts.enabled ? 1u : 0u;
+            va.qsa_coarse_top_m = ts.coarse_top_m;
+            va.qsa_two_stage_min_blocks = ts.min_blocks;
+            va.qsa_coarse_lambda_rope = ts.lambda_rope;
+            va.qsa_coarse_lambda_nope = ts.lambda_nope;
+        }
+        va.mask_bytes = pt.mask_bytes;
+        va.tp_size = tp_size;
+        va.tp_rank = r;
+        va.gdn_val_heads = expected_gdn_vh;
+        va.gdn_key_heads = krn::kQwen4_35bGdnKeyHeads / tp_size;
+        va.qsa_num_heads = krn::kQwen4_35bQHeads / tp_size;
+        if (tp_size == 2u) {
+            va.fg_my_inbox = fg_views[r].my_inbox;
+            va.fg_peer_inbox = fg_views[r].peer_inbox;
+            va.fg_my_flags = fg_views[r].my_flags;
+            va.fg_peer_flags = fg_views[r].peer_flags;
+            va.fg_aborted = fg_views[r].fg4_aborted;
+        }
+
+        va.token_ids = rt->dev_payload->verify_tokens;
+        va.positions = rt->dev_payload->verify_positions;
+        va.rope_positions = rt->dev_payload->verify_positions;
+        va.slots = rt->dev_payload->verify_slots;
+        va.rows = verify_rows;
+        va.table = target->sequence_pool->device_view();
+        if (!va.table.block_tables || !va.table.block_table_stride) return res;
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            const uint32_t slot = target_seqs[r][s]->slot;
+            if ((has_gdn && slot >= target->host_model_state.gdn.max_sequences) ||
+                (pt.num_ple_states && slot >= target->host_model_state.ple_conv.max_sequences) ||
+                slot >= target->host_model_state.qsa.max_sequences ||
+                slot_max_target_pos[s] > target->host_model_state.qsa.token_capacity() ||
+                slot_max_draft_pos[s] > static_cast<uint64_t>(dtab.block_table_stride) * draft_page_tokens ||
+                slot_max_target_pos[s] > static_cast<uint64_t>(va.table.block_table_stride) * target_page_tokens) {
+                return res;
+            }
+        }
+        va.gdn_state = target->host_model_state.gdn;
+        va.qsa_state = target->host_model_state.qsa;
+        va.kv_dtype = kv_dtype;
+        va.kv_bf16 = target->host_model_state.kv_bf16;
+        if (kv_dtype == krn::KVCacheDType::ROTG4) {
+            const auto& rg = target->host_model_state.kv_rotg4;
+            if (!rg.k_pool || !rg.v_pool || rg.kv_heads != expected_kv_heads || rg.head_dim != 256u ||
+                rg.num_attention_layers < pt.num_qsa_states || rg.page_tokens != target_page_tokens ||
+                rg.far_lru.num_sets != 0u || rg.host_num_pages != 0u) {
+                return res;
+            }
+            va.k_rotg4_pool = rg.k_pool;
+            va.v_rotg4_pool = rg.v_pool;
+            va.k_rotg4_pool_mut = rg.k_pool;
+            va.v_rotg4_pool_mut = rg.v_pool;
+            va.k_rotg4_host_pool = rg.k_host_pool;
+            va.v_rotg4_host_pool = rg.v_host_pool;
+            va.k_rotg4_host_pool_mut = rg.k_host_pool;
+            va.v_rotg4_host_pool_mut = rg.v_host_pool;
+            va.rotg4_host_page_epoch = rg.host_page_epoch;
+            va.k_rotg4_sink_pool = rg.k_sink_pool;
+            va.v_rotg4_sink_pool = rg.v_sink_pool;
+            va.k_rotg4_sink_pool_mut = rg.k_sink_pool;
+            va.v_rotg4_sink_pool_mut = rg.v_sink_pool;
+            va.rotg4_page_sink_ids = rg.page_sink_ids;
+            va.rotg4_sink_slots = rg.sink_slots;
+            va.rotg4_sink_slot_tokens = rg.sink_slot_tokens;
+            va.rotg4_num_pages = rg.num_pages;
+            va.rotg4_vram_num_pages = rg.vram_num_pages != 0u ? rg.vram_num_pages : rg.num_pages;
+            va.rotg4_host_num_pages = rg.host_num_pages;
+            va.rotg4_page_tokens = rg.page_tokens;
+            va.rotg4_kv_heads = rg.kv_heads;
+            va.rotg4_format = rg.format;
+            va.far_lru = rg.far_lru;
+        } else if (kv_dtype == krn::KVCacheDType::FP8_E4M3) {
+            const auto& kvf = target->host_model_state.kv_fp8;
+            if (!kvf.k_pool || !kvf.v_pool || !kvf.k_scale_pool || !kvf.v_scale_pool ||
+                kvf.kv_heads != expected_kv_heads || kvf.head_dim != 256u ||
+                kvf.num_attention_layers < pt.num_qsa_states || kvf.page_tokens != target_page_tokens) {
+                return res;
+            }
+            va.k_rotg4_pool_mut = reinterpret_cast<uint8_t*>(kvf.k_pool);
+            va.v_rotg4_pool_mut = reinterpret_cast<uint8_t*>(kvf.v_pool);
+            va.k_rotg4_host_pool_mut = reinterpret_cast<uint8_t*>(kvf.k_scale_pool);
+            va.v_rotg4_host_pool_mut = reinterpret_cast<uint8_t*>(kvf.v_scale_pool);
+            va.rotg4_num_pages = kvf.num_pages;
+            va.rotg4_page_tokens = kvf.page_tokens;
+            va.rotg4_kv_heads = kvf.kv_heads;
+        } else {
+            if (!va.kv_bf16.k_pool || !va.kv_bf16.v_pool ||
+                va.kv_bf16.kv_heads != expected_kv_heads || va.kv_bf16.head_dim != 256u ||
+                va.kv_bf16.num_attention_layers < pt.num_qsa_states ||
+                va.kv_bf16.page_tokens != target_page_tokens) {
+                return res;
+            }
+        }
+        va.qsa_scores = rt->dev_qsa_scores;
+        va.ple_external = has_ple ? rt->dev_ple_external : nullptr;
+        va.ple_conv_state_base = target->host_model_state.ple_conv.base;
+        va.ple_conv_slot_stride = target->host_model_state.ple_conv.slot_stride;
+        va.ple_conv_layer_stride = target->host_model_state.ple_conv.layer_stride;
+        va.ple_conv_history_stride = target->host_model_state.ple_conv.history_stride;
+        va.ple_conv_max_sequences = target->host_model_state.ple_conv.max_sequences;
+        va.ple_conv_history_store = rank_r.spec_state.ple.store;
+        va.ple_conv_history_state_stride = rank_r.spec_state.ple.state_stride;
+        va.ple_conv_history_rows = rank_r.spec_state.ple.rows;
+
+        va.gdn_conv_history_store = has_gdn ? gdn_hist_views[r].conv_history : nullptr;
+        va.gdn_conv_history_row_stride = has_gdn ? gdn_hist_views[r].conv_row_stride : 0ull;
+        va.gdn_conv_history_capture_rows = has_gdn ? verify_rows : 0u;
+        va.qsa_partial_history = rank_r.spec_state.qsa.partial;
+        va.qsa_count_history = rank_r.spec_state.qsa.counts;
+        va.qsa_history_partial_state_stride = rank_r.spec_state.qsa.partial_state_stride;
+        va.qsa_history_count_state_stride = rank_r.spec_state.qsa.count_state_stride;
+        va.qsa_history_rows = rank_r.spec_state.qsa.rows;
+
+        const uint32_t gdn_bank_rows = has_gdn ? rt->gdn_bank_rows : mcu::kBatchMtpGdnBankRows;
+        const uint64_t bank_rows_total = 2ull * gdn_bank_rows;
+        va.gdn_compact_delta = has_gdn ? rt->gdn_pp_delta : nullptr;
+        va.gdn_compact_k = has_gdn ? rt->gdn_pp_k : nullptr;
+        va.gdn_compact_a = has_gdn ? rt->gdn_pp_a : nullptr;
+        va.gdn_compact_delta_layer_stride = bank_rows_total * (expected_gdn_vh * 128ull);
+        va.gdn_compact_k_layer_stride = bank_rows_total * (expected_gdn_vh * 128ull);
+        va.gdn_compact_a_layer_stride = bank_rows_total * expected_gdn_vh;
+        va.gdn_defer_state_store = has_gdn ? 1u : 0u;
+
+        va.scratch = verify_scratches[r];
+        va.ctrl = rt->dev_verify_ctrl_sync;
+        va.verify_ctrl = rt->dev_verify_ctrl;
+        va.block_mask = rt->dev_block_mask;
+        va.final_hidden_out = rt->dev_verify_final_out;
+        va.wide_hidden_out = rt->dev_verify_wide_out;
+        va.error_word = &rt->dev_payload->error_word;
+
+        p.anchor.cur_bank = 0u;
+        p.anchor.prev_slot_count = 0u;
+        p.anchor.bank_row_stride = gdn_bank_rows;
+        p.anchor.defer_store = has_gdn ? 1u : 0u;
+        p.verify_args.anchor = &rt->dev_payload->anchor;
+
+        p.rollback_args.gdn_conv_base = va.gdn_state.conv_base;
+        p.rollback_args.gdn_hist_conv_base = va.gdn_conv_history_store;
+        p.rollback_args.gdn_conv_slot_stride = va.gdn_state.conv_slot_stride;
+        p.rollback_args.gdn_hist_row_stride = va.gdn_conv_history_row_stride;
+        p.rollback_args.qsa_partial_base = reinterpret_cast<uint16_t*>(va.qsa_state.partial_base);
+        p.rollback_args.qsa_hist_partial = reinterpret_cast<const uint16_t*>(va.qsa_partial_history);
+        p.rollback_args.qsa_pool_count_base = va.qsa_state.pool_count_base;
+        p.rollback_args.qsa_partial_count_base = va.qsa_state.partial_count_base;
+        p.rollback_args.qsa_hist_counts = va.qsa_count_history;
+        p.rollback_args.qsa_partial_slot_stride = va.qsa_state.partial_slot_stride;
+        p.rollback_args.qsa_partial_layer_stride = va.qsa_state.partial_layer_stride;
+        p.rollback_args.qsa_hist_partial_state_stride = va.qsa_history_partial_state_stride;
+        p.rollback_args.qsa_count_slot_stride = va.qsa_state.count_slot_stride;
+        p.rollback_args.qsa_count_layer_stride = va.qsa_state.count_layer_stride;
+        p.rollback_args.qsa_hist_count_state_stride = va.qsa_history_count_state_stride;
+        p.rollback_args.qsa_num_states = va.qsa_state.num_qsa_states;
+        p.rollback_args.qsa_partial_elems = va.qsa_state.compress_ratio * va.qsa_state.head_dim;
+        p.rollback_args.ple_base = reinterpret_cast<uint16_t*>(va.ple_conv_state_base);
+        p.rollback_args.ple_hist_store = reinterpret_cast<const uint16_t*>(va.ple_conv_history_store);
+        p.rollback_args.ple_slot_stride = va.ple_conv_slot_stride;
+        p.rollback_args.ple_layer_stride = va.ple_conv_layer_stride;
+        p.rollback_args.ple_hist_state_stride = va.ple_conv_history_state_stride;
+        p.rollback_args.ple_num_states = pt.num_ple_states;
+        p.rollback_args.ple_history_elems =
+            static_cast<uint32_t>(va.ple_conv_history_stride * krn::kQwen4_35bPleConvHist);
+
+        p.gdn_flush_args.recurrent_base = va.gdn_state.recurrent_base;
+        p.gdn_flush_args.compact_delta = va.gdn_compact_delta;
+        p.gdn_flush_args.compact_k = va.gdn_compact_k;
+        p.gdn_flush_args.compact_a = va.gdn_compact_a;
+        p.gdn_flush_args.anchor = &rt->dev_payload->anchor;
+        p.gdn_flush_args.recurrent_slot_stride = va.gdn_state.recurrent_slot_stride;
+        p.gdn_flush_args.recurrent_layer_stride = va.gdn_state.recurrent_layer_stride;
+        p.gdn_flush_args.compact_delta_layer_stride = va.gdn_compact_delta_layer_stride;
+        p.gdn_flush_args.compact_k_layer_stride = va.gdn_compact_k_layer_stride;
+        p.gdn_flush_args.compact_a_layer_stride = va.gdn_compact_a_layer_stride;
+        p.gdn_flush_args.max_sequences = va.gdn_state.max_sequences;
+        p.gdn_flush_args.num_gdn_states = va.gdn_state.num_gdn_states;
+        p.gdn_flush_args.num_v_heads = va.gdn_state.num_v_heads;
+        p.gdn_flush_args.bank_row_stride = gdn_bank_rows;
+
+        p.copy_hidden_args.src_base = reinterpret_cast<const uint8_t*>(rt->dev_verify_wide_out);
+        p.copy_hidden_args.row_bytes = krn::kQwen4_35bWidth * sizeof(::shelf::bf16_t);
+
+        p.accept_args.refine_max_val = rt->refine_max_val;
+        p.accept_args.refine_max_id = rt->refine_max_id;
+        p.accept_args.unique_count = verify_uc_ptr;
+        p.accept_args.error_word = &rt->dev_payload->error_word;
+        p.accept_args.verify_tokens = rt->dev_payload->verify_tokens;
+        p.accept_args.verify_positions = rt->dev_payload->verify_positions;
+        p.accept_args.draft0_tokens = rt->dev_payload->draft0_tokens;
+        p.accept_args.draft0_positions = rt->dev_payload->draft0_positions;
+        p.accept_args.draft0_row_slot = rt->dev_payload->draft0_row_slot;
+        p.accept_args.draft0_row_hidden_off = rt->dev_payload->draft0_row_hidden_off;
+        p.accept_args.draft0_args = &rt->dev_payload->draft0_args;
+        p.accept_args.ple_args = has_ple ? &rt->dev_payload->ple_gather_args : nullptr;
+        p.accept_args.anchor = &rt->dev_payload->anchor;
+        p.accept_args.rollback_args = &rt->dev_payload->rollback_args;
+        p.accept_args.gdn_flush_args = &rt->dev_payload->gdn_flush_args;
+        p.accept_args.copy_hidden_args = &rt->dev_payload->copy_hidden_args;
+        p.accept_args.shadow_ngram = shadow_ngram_active ? rt->dev_payload->shadow_ngram : nullptr;
+        p.accept_args.output = rt->dev_accept_out;
+        p.accept_args.loop_continue_flag = &rt->dev_payload->loop_continue_flag;
+        p.accept_args.verify_wide_hidden = rt->dev_verify_wide_out;
+        p.accept_args.cur_target_pos = rt->dev_payload->cur_target_pos;
+        p.accept_args.active_slots = active_slots;
+        p.accept_args.drafts = drafts;
+        p.accept_args.verify_stride = verify_stride;
+        p.accept_args.max_unique = verify_max_unique;
+        p.accept_args.max_rounds = max_rounds;
+        p.accept_args.cur_round = 0u;
+        p.accept_args.sampled_tokens = is_stochastic_batch ? rt->dev_sampled_tokens : nullptr;
+        p.accept_args.sampling = is_stochastic_batch ? &rt->dev_payload->sampling_state : nullptr;
+        p.accept_args.tp_size = tp_size;
+        p.accept_args.tp_rank = r;
+        p.accept_args.vocab_col_offset = vocab_col_offset;
+        if (tp_size == 2u) {
+            p.accept_args.tp_my_aux = fg_views[r].mcu_my_aux;
+            p.accept_args.tp_peer_aux = fg_views[r].mcu_peer_aux;
+            p.accept_args.tp_my_flags = fg_views[r].my_flags;
+            p.accept_args.tp_aborted = fg_views[r].fg4_aborted;
+        }
+        p.accept_args.stop_token_count = 0u;
+        for (const int32_t tok : target->config.stop_tokens) {
+            if (tok >= 0 && p.accept_args.stop_token_count < mcu::kBatchMtpMaxStopTokens) {
+                p.accept_args.stop_tokens[p.accept_args.stop_token_count++] = tok;
+            }
+        }
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            p.accept_args.slot_hidden_cache_dst[s] = hidden_out_ptrs[r][s];
+            p.accept_args.slot_seq_id[s] = target_seqs[r][s]->slot;
+            p.accept_args.slot_max_target_pos[s] = slot_max_target_pos[s];
+            p.accept_args.slot_max_draft_pos[s] = slot_max_draft_pos[s];
+            p.accept_args.slot_remaining_tokens[s] = slots[s].remaining_tokens;
+            p.accept_args.slot_ignore_eos[s] = slots[s].ignore_eos ? 1u : 0u;
+        }
+
+        const uint32_t rollback_gx = 32u + p.rollback_args.qsa_num_states + p.rollback_args.ple_num_states;
+        const uint32_t ple_gx = has_ple
+            ? ((verify_rows * p.ple_gather_args.head_count + 63u) / 64u)
+            : 1u;
+
+        for (uint32_t i = 0u; i < kPlanNodes; ++i) {
+            h_bind[i].enabled = 1u;
+            h_bind[i].variant_override = 0xFFFFFFFFu;
+            h_bind[i].workgroup_count_x = 1u;
+            h_bind[i].workgroup_count_y = 1u;
+            h_bind[i].workgroup_count_z = 1u;
+        }
+
+        auto set_draft_head_and_step = [&](uint32_t head_pc, bool en) {
+            h_bind[head_pc + 0u].enabled = en ? 1u : 0u;
+            h_bind[head_pc + 0u].variant_id = 4u;
+            h_bind[head_pc + 0u].workgroup_count_x = active_slots;
+            h_bind[head_pc + 0u].workgroup_count_y = groups;
+
+            h_bind[head_pc + 1u].enabled = en ? 1u : 0u;
+            h_bind[head_pc + 1u].variant_id = draft_fwd_var;
+            h_bind[head_pc + 1u].workgroup_count_x = nb;
+
+            h_bind[head_pc + 2u].enabled = en ? 1u : 0u;
+            h_bind[head_pc + 2u].variant_id = 8u;
+            h_bind[head_pc + 2u].workgroup_count_x = active_slots;
+
+            h_bind[head_pc + 3u].enabled = (en && active_slots > 1u) ? 1u : 0u;
+            h_bind[head_pc + 3u].variant_id = 9u;
+            h_bind[head_pc + 3u].workgroup_count_x = 1u;
+
+            h_bind[head_pc + 4u].enabled = en ? 1u : 0u;
+            h_bind[head_pc + 4u].variant_id = 10u;
+            h_bind[head_pc + 4u].workgroup_count_x = draft_max_unique;
+
+            h_bind[head_pc + 5u].enabled = (en && batch_draft_gumbel_coupling) ? 1u : 0u;
+            h_bind[head_pc + 5u].variant_id = 17u;
+            h_bind[head_pc + 5u].workgroup_count_x = active_slots;
+
+            h_bind[head_pc + 6u].enabled = en ? 1u : 0u;
+            h_bind[head_pc + 6u].variant_id = 11u;
+            h_bind[head_pc + 6u].workgroup_count_x = 1u;
+        };
+
+        h_bind[0u].enabled = 1u;
+        h_bind[0u].variant_id = 0u;
+        h_bind[0u].workgroup_count_x = active_grid;
+
+        h_bind[1u].enabled = shadow_ngram_active ? 1u : 0u;
+        h_bind[1u].variant_id = 11u;
+        h_bind[1u].workgroup_count_x = 1u;
+        h_bind[2u].enabled = shadow_ngram_active ? 1u : 0u;
+        h_bind[3u].enabled = 1u;
+
+        set_draft_head_and_step(4u, true);
+        h_bind[10u].enabled = shadow_ngram_active ? 0u : 1u;
+        h_bind[11u].enabled = shadow_ngram_active ? 1u : 0u;
+        h_bind[11u].variant_id = 11u;
+        h_bind[11u].workgroup_count_x = 1u;
+        h_bind[12u].enabled = shadow_ngram_active ? 1u : 0u;
+        h_bind[13u].enabled = 1u;
+
+        h_bind[14u].enabled = (drafts >= 2u) ? 1u : 0u;
+        h_bind[14u].variant_id = 0u;
+        h_bind[14u].workgroup_count_x = active_grid;
+        set_draft_head_and_step(15u, drafts >= 2u);
+
+        h_bind[22u].enabled = (drafts >= 3u) ? 1u : 0u;
+        h_bind[22u].variant_id = 0u;
+        h_bind[22u].workgroup_count_x = active_grid;
+        set_draft_head_and_step(23u, drafts >= 3u);
+
+        h_bind[30u].enabled = has_ple ? 1u : 0u;
+        h_bind[30u].variant_id = 12u;
+        h_bind[30u].workgroup_count_x = ple_gx;
+
+        h_bind[31u].variant_id = verify_var;
+        h_bind[31u].workgroup_count_x = active_grid;
+
+        h_bind[32u].variant_id = 4u;
+        h_bind[32u].workgroup_count_x = verify_rows;
+        h_bind[32u].workgroup_count_y = groups;
+
+        const bool run_verify_screen = !any_presence_penalty;
+        h_bind[33u].enabled = run_verify_screen ? 1u : 0u;
+        h_bind[33u].variant_id = verify_fwd_var;
+        h_bind[33u].workgroup_count_x = nb;
+
+        h_bind[34u].enabled = run_verify_screen ? 1u : 0u;
+        h_bind[34u].variant_id = 8u;
+        h_bind[34u].workgroup_count_x = verify_rows;
+
+        h_bind[35u].enabled = run_verify_screen ? 1u : 0u;
+        h_bind[35u].variant_id = 9u;
+        h_bind[35u].workgroup_count_x = 1u;
+
+        h_bind[36u].variant_id = 10u;
+        h_bind[36u].workgroup_count_x = run_verify_screen ? verify_max_unique : nb;
+
+        h_bind[37u].enabled = is_stochastic_batch ? 1u : 0u;
+        h_bind[37u].variant_id = any_presence_penalty ? 18u : 17u;
+        h_bind[37u].workgroup_count_x = any_presence_penalty
+            ? (verify_rows * mcu::kBatchMtpSampleParts)
+            : verify_rows;
+
+        h_bind[38u].enabled = any_presence_penalty ? 1u : 0u;
+        h_bind[38u].variant_id = 19u;
+        h_bind[38u].workgroup_count_x = verify_rows;
+
+        h_bind[39u].variant_id = 13u;
+        h_bind[39u].workgroup_count_x = 1u;
+
+        h_bind[40u].variant_id = 14u;
+        h_bind[40u].workgroup_count_x = rollback_gx;
+        h_bind[40u].workgroup_count_y = active_slots;
+
+        h_bind[43u].enabled = has_gdn ? 1u : 0u;
+        h_bind[43u].variant_id = 15u;
+        h_bind[43u].workgroup_count_x = expected_gdn_vh * 4u;
+        h_bind[43u].workgroup_count_y = active_slots;
+        h_bind[43u].workgroup_count_z = has_gdn ? va.gdn_state.num_gdn_states : 1u;
+
+        h_bind[44u].variant_id = 16u;
+        h_bind[44u].workgroup_count_x = active_slots;
     }
 
-    const uint32_t active_grid = rt->session.active_grid();
-    auto set_draft_head_and_step = [&](uint32_t head_pc, bool en) {
-        h_bind[head_pc + 0u].enabled = en ? 1u : 0u;
-        h_bind[head_pc + 0u].variant_id = 4u;
-        h_bind[head_pc + 0u].workgroup_count_x = active_slots;
-        h_bind[head_pc + 0u].workgroup_count_y = groups;
-
-        h_bind[head_pc + 1u].enabled = en ? 1u : 0u;
-        h_bind[head_pc + 1u].variant_id = draft_fwd_var;
-        h_bind[head_pc + 1u].workgroup_count_x = nb;
-
-        h_bind[head_pc + 2u].enabled = en ? 1u : 0u;
-        h_bind[head_pc + 2u].variant_id = 8u;
-        h_bind[head_pc + 2u].workgroup_count_x = active_slots;
-
-        h_bind[head_pc + 3u].enabled = (en && active_slots > 1u) ? 1u : 0u;
-        h_bind[head_pc + 3u].variant_id = 9u;
-        h_bind[head_pc + 3u].workgroup_count_x = 1u;
-
-        h_bind[head_pc + 4u].enabled = en ? 1u : 0u;
-        h_bind[head_pc + 4u].variant_id = 10u;
-        h_bind[head_pc + 4u].workgroup_count_x = draft_max_unique;
-
-        h_bind[head_pc + 5u].enabled = (en && batch_draft_gumbel_coupling) ? 1u : 0u;
-        h_bind[head_pc + 5u].variant_id = 17u;
-        h_bind[head_pc + 5u].workgroup_count_x = active_slots;
-
-        h_bind[head_pc + 6u].enabled = en ? 1u : 0u;
-        h_bind[head_pc + 6u].variant_id = 11u;
-        h_bind[head_pc + 6u].workgroup_count_x = 1u;
-    };
-
-    h_bind[0u].enabled = 1u;
-    h_bind[0u].variant_id = 0u;
-    h_bind[0u].workgroup_count_x = active_grid;
-
-    h_bind[1u].enabled = shadow_ngram_active ? 1u : 0u;
-    h_bind[1u].variant_id = 11u;
-    h_bind[1u].workgroup_count_x = 1u;
-    h_bind[2u].enabled = shadow_ngram_active ? 1u : 0u;
-    h_bind[3u].enabled = 1u;
-
-    set_draft_head_and_step(4u, true);
-    h_bind[10u].enabled = shadow_ngram_active ? 0u : 1u;
-    h_bind[11u].enabled = shadow_ngram_active ? 1u : 0u;
-    h_bind[11u].variant_id = 11u;
-    h_bind[11u].workgroup_count_x = 1u;
-    h_bind[12u].enabled = shadow_ngram_active ? 1u : 0u;
-    h_bind[13u].enabled = 1u;
-
-    h_bind[14u].enabled = (drafts >= 2u) ? 1u : 0u;
-    h_bind[14u].variant_id = 0u;
-    h_bind[14u].workgroup_count_x = active_grid;
-    set_draft_head_and_step(15u, drafts >= 2u);
-
-    h_bind[22u].enabled = (drafts >= 3u) ? 1u : 0u;
-    h_bind[22u].variant_id = 0u;
-    h_bind[22u].workgroup_count_x = active_grid;
-    set_draft_head_and_step(23u, drafts >= 3u);
-
-    h_bind[30u].enabled = has_ple ? 1u : 0u;
-    h_bind[30u].variant_id = 12u;
-    h_bind[30u].workgroup_count_x = ple_gx;
-
-    h_bind[31u].variant_id = verify_var;
-    h_bind[31u].workgroup_count_x = active_grid;
-
-    h_bind[32u].variant_id = 4u;
-    h_bind[32u].workgroup_count_x = verify_rows;
-    h_bind[32u].workgroup_count_y = groups;
-
-    const bool run_verify_screen = !any_presence_penalty;
-    h_bind[33u].enabled = run_verify_screen ? 1u : 0u;
-    h_bind[33u].variant_id = verify_fwd_var;
-    h_bind[33u].workgroup_count_x = nb;
-
-    h_bind[34u].enabled = run_verify_screen ? 1u : 0u;
-    h_bind[34u].variant_id = 8u;
-    h_bind[34u].workgroup_count_x = verify_rows;
-
-    h_bind[35u].enabled = (run_verify_screen && verify_rows > 1u) ? 1u : 0u;
-    h_bind[35u].variant_id = 9u;
-    h_bind[35u].workgroup_count_x = 1u;
-
-    h_bind[36u].variant_id = 10u;
-    h_bind[36u].workgroup_count_x = run_verify_screen ? verify_max_unique : nb;
-
-    h_bind[37u].enabled = is_stochastic_batch ? 1u : 0u;
-    h_bind[37u].variant_id = any_presence_penalty ? 18u : 17u;
-    h_bind[37u].workgroup_count_x = any_presence_penalty
-        ? (verify_rows * mcu::kBatchMtpSampleParts)
-        : verify_rows;
-
-    h_bind[38u].enabled = (is_stochastic_batch && any_presence_penalty) ? 1u : 0u;
-    h_bind[38u].variant_id = 19u;
-    h_bind[38u].workgroup_count_x = verify_rows;
-
-    h_bind[39u].variant_id = 13u;
-    h_bind[39u].workgroup_count_x = 1u;
-
-    h_bind[40u].variant_id = 14u;
-    h_bind[40u].workgroup_count_x = rollback_gx;
-    h_bind[40u].workgroup_count_y = active_slots;
-
-    h_bind[43u].enabled = has_gdn ? 1u : 0u;
-    h_bind[43u].variant_id = 15u;
-    h_bind[43u].workgroup_count_x = 128u;
-    h_bind[43u].workgroup_count_y = active_slots;
-    h_bind[43u].workgroup_count_z = has_gdn ? va.gdn_state.num_gdn_states : 1u;
-
-    h_bind[44u].variant_id = 16u;
-    h_bind[44u].workgroup_count_x = active_slots;
-
-    uint32_t reserved = 0u;
+    std::array<uint32_t, 2u> reserved_per_rank{};
     auto trim_all = [&]() {
         Status first = Status::make_ok();
-        for (uint32_t s = 0u; s < reserved; ++s) {
-            const Status ds = trim_kv_to_position(*slots[s].drafter->sequence, draft_page_tokens, stream);
-            const Status ts = trim_kv_to_position(*slots[s].sequence, target_page_tokens, stream);
-            if (first.ok() && !ds.ok()) first = ds;
-            if (first.ok() && !ts.ok()) first = ts;
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            if (reserved_per_rank[r] == 0u) continue;
+            auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+            if (!scope.ok()) {
+                if (first.ok()) first = scope.status();
+                continue;
+            }
+            const hipStream_t rstream = context.ranks[r].stream;
+            for (uint32_t s = 0u; s < reserved_per_rank[r]; ++s) {
+                const Status ds = trim_kv_to_position(*draft_seqs[r][s], draft_page_tokens, rstream);
+                const Status ts = trim_kv_to_position(*target_seqs[r][s], target_page_tokens, rstream);
+                if (first.ok() && !ds.ok()) first = ds;
+                if (first.ok() && !ts.ok()) first = ts;
+            }
         }
         return first;
     };
@@ -2441,16 +2799,23 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         const Status cleanup = trim_all();
         return cleanup.ok() ? error : cleanup;
     };
-    for (uint32_t s = 0u; s < active_slots; ++s) {
-        auto& dr = *slots[s].drafter;
-        dr.sequence->position = dr.last_position;
-        reserved = s + 1u;
-        Status st = trim_kv_to_position(*dr.sequence, draft_page_tokens, stream);
-        if (!st.ok()) return fail(st);
-        st = state::reserve_sequence_append(*dr.sequence, slot_prefix_rows[s] + slot_reserve_tokens[s], stream);
-        if (!st.ok()) return fail(st);
-        st = state::reserve_sequence_append(*slots[s].sequence, slot_reserve_tokens[s], stream);
-        if (!st.ok()) return fail(st);
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+        if (!scope.ok()) return fail(scope.status());
+        const hipStream_t rstream = context.ranks[r].stream;
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            const auto& dr = *slots[s].drafter;
+            draft_seqs[r][s]->position = dr.last_position;
+            reserved_per_rank[r] = s + 1u;
+            Status st = trim_kv_to_position(*draft_seqs[r][s], draft_page_tokens, rstream);
+            if (!st.ok()) return fail(st);
+            st = state::reserve_sequence_append(
+                *draft_seqs[r][s], slot_prefix_rows[s] + slot_reserve_tokens[s], rstream);
+            if (!st.ok()) return fail(st);
+            st = state::reserve_sequence_append(
+                *target_seqs[r][s], slot_reserve_tokens[s], rstream);
+            if (!st.ok()) return fail(st);
+        }
     }
 
     if (shadow_ngram_active) {
@@ -2473,13 +2838,14 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             return v >= 4ul ? static_cast<uint32_t>(v) : 4u;
         }();
 
-        const uint32_t bank_pool = rt->allocated_ngram_banks;
+        auto* const rt0 = team->ranks[0].get();
+        const uint32_t bank_pool = rt0->allocated_ngram_banks;
         std::array<bool, mcu::kBatchMtpMaxSlots> bank_claimed{};
         for (uint32_t s = 0u; s < active_slots; ++s) {
             const auto& sl = slots[s];
             if (sl.matcher == nullptr) continue;
             for (uint32_t b = 0u; b < bank_pool; ++b) {
-                const auto& bk = rt->ngram_banks[b];
+                const auto& bk = rt0->ngram_banks[b];
                 if (!bank_claimed[b] && bk.resident && bk.matcher_ptr == sl.matcher &&
                     bk.seq_slot == sl.sequence->slot) {
                     slot_bank_idx[s] = b;
@@ -2492,7 +2858,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             if (slots[s].matcher == nullptr || slot_bank_idx[s] < mcu::kBatchMtpMaxSlots) continue;
             uint32_t chosen = mcu::kBatchMtpMaxSlots;
             for (uint32_t b = 0u; b < bank_pool; ++b) {
-                if (!bank_claimed[b] && !rt->ngram_banks[b].resident) {
+                if (!bank_claimed[b] && !rt0->ngram_banks[b].resident) {
                     chosen = b;
                     break;
                 }
@@ -2516,7 +2882,6 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             const auto& sl = slots[s];
             const uint32_t b = slot_bank_idx[s];
             if (sl.matcher == nullptr || b >= mcu::kBatchMtpMaxSlots) continue;
-            auto& bk = rt->ngram_banks[b];
             const uint64_t m_tot = sl.matcher->total_tokens();
             const uint64_t hist_end =
                 (m_tot == static_cast<uint64_t>(slot_start_pos[s]) + 1u) ? (m_tot - 1u) : m_tot;
@@ -2524,74 +2889,85 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             auto hist_at = [&](uint64_t idx) -> int32_t {
                 return sl.matcher->token_at(idx);
             };
-            const bool can_reuse =
-                bk.resident &&
-                bk.matcher_ptr == sl.matcher &&
-                bk.seq_slot == sl.sequence->slot &&
-                bk.history_generation == sl.matcher->history_generation() &&
-                hist_end >= bk.synced_len &&
-                (hist_end - bk.synced_len) <= 4u &&
-                mcu::shadow_ngram_fingerprint(bk.synced_len, hist_at) == bk.prefix_hash;
-
-            auto& ng = p.shadow_ngram[s];
-            ng.ring = bk.dev_data->ring;
-            ng.buckets3 = bk.dev_data->buckets3;
-            ng.buckets4 = bk.dev_data->buckets4;
-            ng.enabled = 1u;
-            ng.min_match_replace = std::max(ngram_min_rep, sl.matcher->config().min_match);
-            ng.min_match_extend = std::max(ngram_min_ext, sl.matcher->config().min_match);
-            ng.min_match_full_skip = std::max(ngram_min_full, sl.matcher->config().min_match);
-            if (can_reuse) {
-                const uint32_t delta = static_cast<uint32_t>(hist_end - bk.synced_len);
-                ng.total_tokens = bk.total_tokens;
-                ng.pending_count = delta;
-                for (uint32_t i = 0u; i < delta; ++i) {
-                    ng.pending_tokens[i] = hist_at(bk.synced_len + i);
+            bool can_reuse = true;
+            for (uint32_t r = 0u; r < tp_size; ++r) {
+                const auto& bk = team->ranks[r]->ngram_banks[b];
+                if (!(bk.resident &&
+                      bk.matcher_ptr == sl.matcher &&
+                      bk.seq_slot == sl.sequence->slot &&
+                      bk.history_generation == sl.matcher->history_generation() &&
+                      hist_end >= bk.synced_len &&
+                      (hist_end - bk.synced_len) <= 4u &&
+                      mcu::shadow_ngram_fingerprint(bk.synced_len, hist_at) == bk.prefix_hash)) {
+                    can_reuse = false;
+                    break;
                 }
-                ng.copy_mode = bk.copy_mode;
-                ng.copy_streak = bk.copy_streak;
-                ng.fail_streak = bk.fail_streak;
-            } else {
-                bk.resident = false;
-                auto* stg = bk.host_stage;
-                std::memset(stg, 0, sizeof(McuBatchMtpRuntime::ShadowNgramBankData));
-                uint32_t total = 0u;
-                const uint64_t oldest_matcher =
-                    m_tot > rt_ns::OnlineNgramMatcher::kWindowCapacity
-                        ? (m_tot - rt_ns::OnlineNgramMatcher::kWindowCapacity)
-                        : 0u;
-                uint64_t start = hist_end > kCap ? (hist_end - kCap) : 0u;
-                if (start < oldest_matcher) start = oldest_matcher;
-                for (uint64_t idx = start; idx < hist_end; ++idx) {
-                    mcu::shadow_ngram_ingest_token(
-                        stg->ring,
-                        stg->buckets3,
-                        stg->buckets4,
-                        total, hist_at(idx));
-                }
-                if (hipMemcpyAsync(bk.dev_data, stg, sizeof(McuBatchMtpRuntime::ShadowNgramBankData),
-                                   hipMemcpyHostToDevice, stream) != hipSuccess) {
-                    if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) {
-                        rt->initialized = false;
-                        return st;
+            }
+            for (uint32_t r = 0u; r < tp_size; ++r) {
+                auto& bk = team->ranks[r]->ngram_banks[b];
+                auto& ng = payloads[r]->shadow_ngram[s];
+                ng.ring = bk.dev_data->ring;
+                ng.buckets3 = bk.dev_data->buckets3;
+                ng.buckets4 = bk.dev_data->buckets4;
+                ng.enabled = 1u;
+                ng.min_match_replace = std::max(ngram_min_rep, sl.matcher->config().min_match);
+                ng.min_match_extend = std::max(ngram_min_ext, sl.matcher->config().min_match);
+                ng.min_match_full_skip = std::max(ngram_min_full, sl.matcher->config().min_match);
+                if (can_reuse) {
+                    const uint32_t delta = static_cast<uint32_t>(hist_end - bk.synced_len);
+                    ng.total_tokens = bk.total_tokens;
+                    ng.pending_count = delta;
+                    for (uint32_t i = 0u; i < delta; ++i) {
+                        ng.pending_tokens[i] = hist_at(bk.synced_len + i);
                     }
-                    return fail(Status::hip_error("hipMemcpyAsync(mcu batch mtp shadow ngram)",
-                                                  "upload failed", __FILE__, __LINE__));
+                    ng.copy_mode = bk.copy_mode;
+                    ng.copy_streak = bk.copy_streak;
+                    ng.fail_streak = bk.fail_streak;
+                } else {
+                    auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+                    if (!scope.ok()) return fail(scope.status());
+                    bk.resident = false;
+                    auto* stg = bk.host_stage;
+                    std::memset(stg, 0, sizeof(McuBatchMtpRuntime::ShadowNgramBankData));
+                    uint32_t total = 0u;
+                    const uint64_t oldest_matcher =
+                        m_tot > rt_ns::OnlineNgramMatcher::kWindowCapacity
+                            ? (m_tot - rt_ns::OnlineNgramMatcher::kWindowCapacity)
+                            : 0u;
+                    uint64_t start = hist_end > kCap ? (hist_end - kCap) : 0u;
+                    if (start < oldest_matcher) start = oldest_matcher;
+                    for (uint64_t idx = start; idx < hist_end; ++idx) {
+                        mcu::shadow_ngram_ingest_token(
+                            stg->ring, stg->buckets3, stg->buckets4, total, hist_at(idx));
+                    }
+                    if (hipMemcpyAsync(bk.dev_data, stg, sizeof(McuBatchMtpRuntime::ShadowNgramBankData),
+                                       hipMemcpyHostToDevice, context.ranks[r].stream) != hipSuccess) {
+                        if (const auto st = team->ranks[r]->session.wait_stream(context.ranks[r].stream, 10000u); !st.ok()) {
+                            team->ranks[r]->initialized = false;
+                            return st;
+                        }
+                        return fail(Status::hip_error("hipMemcpyAsync(mcu batch mtp shadow ngram)",
+                                                      "upload failed", __FILE__, __LINE__));
+                    }
+                    ng.total_tokens = total;
+                    ng.pending_count = 0u;
+                    ng.copy_mode = 0u;
+                    ng.copy_streak = 0u;
+                    ng.fail_streak = 0u;
                 }
-                ng.total_tokens = total;
-                ng.pending_count = 0u;
-                ng.copy_mode = 0u;
-                ng.copy_streak = 0u;
-                ng.fail_streak = 0u;
             }
         }
     }
 
     auto invalidate = [&]() {
-        rt->reset_ngram_cache();
-        for (const auto& sl : slots) {
-            sl.sequence->mark_poisoned();
-            sl.drafter->sequence->mark_poisoned();
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            if (team->ranks[r] != nullptr) team->ranks[r]->reset_ngram_cache();
+        }
+        for (uint32_t s = 0u; s < active_slots; ++s) {
+            for (uint32_t r = 0u; r < tp_size; ++r) {
+                target_seqs[r][s]->mark_poisoned();
+                draft_seqs[r][s]->mark_poisoned();
+            }
         }
     };
     auto invalid_result = [&](Status error) -> Result<mtp_ns::MtpBatchStepResult> {
@@ -2600,80 +2976,141 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         return result;
     };
     auto fault = [&](Status error) -> Result<mtp_ns::MtpBatchStepResult> {
-        rt->initialized = false;
-        const Status stopped = rt->session.stop_and_drain_for_shutdown();
-        if (!rt->session.safe_to_free()) {
-            invalidate();
-            return stopped;
+        if (tp_size == 2u && targets[0]->tp_barrier != nullptr) {
+            targets[0]->tp_barrier->abort(error);
         }
-        return invalid_result(stopped.ok() ? error : stopped);
+        Status first_stop = Status::make_ok();
+        bool safe = true;
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            auto* rt = team->ranks[r].get();
+            if (rt == nullptr) continue;
+            rt->initialized = false;
+            auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+            if (!scope.ok()) {
+                if (first_stop.ok()) first_stop = scope.status();
+                safe = false;
+                continue;
+            }
+            const Status stopped = rt->session.stop_and_drain_for_shutdown();
+            if (!stopped.ok() && first_stop.ok()) first_stop = stopped;
+            if (!rt->session.safe_to_free()) safe = false;
+        }
+        if (!safe) {
+            invalidate();
+            return first_stop.ok() ? error : first_stop;
+        }
+        return invalid_result(first_stop.ok() ? error : first_stop);
     };
 
-    *rt->host_accept_out = mcu::McuBatchMtpAcceptOutput{};
-    if (any_presence_penalty) {
-        const std::size_t words = need_pres_words;
-        std::fill_n(rt->host_presence_staging, active_slots * words, 0u);
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+        if (!scope.ok()) return fault(scope.status());
+        auto* const rt = team->ranks[r].get();
+        const hipStream_t rstream = context.ranks[r].stream;
+        *rt->host_accept_out = mcu::McuBatchMtpAcceptOutput{};
+        if (any_presence_penalty) {
+            const std::size_t words = need_pres_words;
+            std::fill_n(rt->host_presence_staging, active_slots * words, 0u);
+            for (uint32_t s = 0u; s < active_slots; ++s) {
+                const auto& dr = *slots[s].drafter;
+                uint32_t* dst = rt->host_presence_staging + static_cast<std::size_t>(s) * words;
+                if (dr.presence_tokens != nullptr && dr.presence_token_count > 0u) {
+                    for (uint32_t i = 0u; i < dr.presence_token_count; ++i) {
+                        mcu::sampling::presence_bitset_set(
+                            dst, static_cast<uint32_t>(words), local_vocab, dr.presence_tokens[i]);
+                    }
+                }
+            }
+            if (hipMemcpyAsync(rt->dev_presence_bitsets, rt->host_presence_staging,
+                               active_slots * words * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, rstream) != hipSuccess) {
+                if (const auto st = rt->session.wait_stream(rstream, 10000u); !st.ok()) return fault(st);
+                return fault(Status::hip_error("hipMemcpyAsync(mcu batch mtp presence)",
+                                               "upload failed", __FILE__, __LINE__));
+            }
+        }
+        if (hipMemcpyAsync(rt->dev_payload, payloads[r].get(), sizeof(McuBatchMtpPayload),
+                           hipMemcpyHostToDevice, rstream) != hipSuccess ||
+            hipMemcpyAsync(rt->session.bindings(), h_binds[r].data(), sizeof(h_binds[r]),
+                           hipMemcpyHostToDevice, rstream) != hipSuccess) {
+            if (const auto st = rt->session.wait_stream(rstream, 10000u); !st.ok()) return fault(st);
+            return fault(Status::hip_error("hipMemcpyAsync(mcu batch mtp)", "upload failed",
+                                           __FILE__, __LINE__));
+        }
+    }
+
+    std::array<uint32_t, 2u> epochs{};
+    std::array<uint32_t*, 2u> sigs{};
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        auto scope = shelf::gpu::ScopedDevice::create(context.ranks[r].device);
+        if (!scope.ok()) return fault(scope.status());
+        auto* const rt = team->ranks[r].get();
+        const hipStream_t rstream = context.ranks[r].stream;
+        if (const Status wait_st = rt->session.wait_stream(rstream, 10000u); !wait_st.ok()) {
+            return fault(wait_st);
+        }
+        if (const Status st = rt->start_controller(rstream); !st.ok()) return fault(st);
+        epochs[r] = rt->session.next_epoch();
+        sigs[r] = rt->session.signals_host();
+        sigs[r][3] = verify_rows;
+        sigs[r][5] = kPlanNodes;
+    }
+
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        std::atomic_ref<uint32_t>(sigs[r][0]).store(epochs[r], std::memory_order_release);
+    }
+
+    for (uint32_t r = 0u; r < tp_size; ++r) {
+        auto* const rt = team->ranks[r].get();
+        uint32_t kicks = 0u;
+        if (const Status wait_epoch_st = rt->session.wait_epoch_done(epochs[r], 20000u, &kicks); !wait_epoch_st.ok()) {
+            const auto wait_pc = rt->session.fsm().last_wait_pc();
+            std::fprintf(stderr,
+                         "MCU batch MTP timeout: rank=%u/%u slots=%u rows=%u epoch=%u seen=%u done=%u "
+                         "state=%u fault=%u pc=%u wait_pc=%u dispatches=%llu completions=%llu "
+                         "read=%llu write=%llu kicks=%u\n",
+                         r, tp_size, active_slots, verify_rows, epochs[r],
+                         rt->session.fsm().external_epoch_seen(),
+                         std::atomic_ref<uint32_t>(sigs[r][1]).load(std::memory_order_acquire),
+                         static_cast<unsigned>(rt->session.fsm().supervisor()),
+                         static_cast<unsigned>(rt->session.fsm().fault_code()),
+                         rt->session.fsm().fault_pc(),
+                         wait_pc,
+                         static_cast<unsigned long long>(rt->session.fsm().dispatches()),
+                         static_cast<unsigned long long>(rt->session.fsm().completions_observed()),
+                         static_cast<unsigned long long>(rt->session.queue().host_consumed_index()),
+                         static_cast<unsigned long long>(rt->session.queue().host_queued_index()),
+                         kicks);
+            return fault(Status::invalid_state("mcu batch mtp timeout", __FILE__, __LINE__));
+        }
+        if (std::atomic_ref<uint32_t>(sigs[r][2]).load(std::memory_order_acquire) != 0u) {
+            return fault(Status::invalid_state("mcu batch mtp fsm fault", __FILE__, __LINE__));
+        }
+    }
+
+    const mcu::McuBatchMtpAcceptOutput& aout = *team->ranks[0]->host_accept_out;
+    if (aout.error_code != 0u || aout.rounds_executed == 0u || aout.rounds_executed > max_rounds) {
+        return invalid_result(Status::invalid_state("mcu batch mtp verify error", __FILE__, __LINE__));
+    }
+    if (tp_size == 2u) {
+        const mcu::McuBatchMtpAcceptOutput& aout1 = *team->ranks[1]->host_accept_out;
+        if (aout1.error_code != 0u || aout1.rounds_executed != aout.rounds_executed) {
+            return invalid_result(Status::invalid_state("mcu batch mtp tp2 rank mismatch", __FILE__, __LINE__));
+        }
         for (uint32_t s = 0u; s < active_slots; ++s) {
-            const auto& dr = *slots[s].drafter;
-            uint32_t* dst = rt->host_presence_staging + static_cast<std::size_t>(s) * words;
-            if (dr.presence_tokens != nullptr && dr.presence_token_count > 0u) {
-                for (uint32_t i = 0u; i < dr.presence_token_count; ++i) {
-                    mcu::sampling::presence_bitset_set(
-                        dst, static_cast<uint32_t>(words), vocab, dr.presence_tokens[i]);
+            if (aout1.slot_emitted_count[s] != aout.slot_emitted_count[s] ||
+                aout1.slot_final_target_pos[s] != aout.slot_final_target_pos[s] ||
+                aout1.slot_final_last_pos[s] != aout.slot_final_last_pos[s] ||
+                aout1.slot_final_last_len[s] != aout.slot_final_last_len[s]) {
+                return invalid_result(Status::invalid_state("mcu batch mtp tp2 slot mismatch", __FILE__, __LINE__));
+            }
+            const uint32_t ec = std::min(aout.slot_emitted_count[s], mcu::kBatchMtpEmittedCap);
+            for (uint32_t t = 0u; t < ec; ++t) {
+                if (aout1.slot_emitted[s][t] != aout.slot_emitted[s][t]) {
+                    return invalid_result(Status::invalid_state("mcu batch mtp tp2 token mismatch", __FILE__, __LINE__));
                 }
             }
         }
-        if (hipMemcpyAsync(rt->dev_presence_bitsets, rt->host_presence_staging,
-                           active_slots * words * sizeof(uint32_t),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
-            if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) return fault(st);
-            return fault(Status::hip_error("hipMemcpyAsync(mcu batch mtp presence)",
-                                           "upload failed", __FILE__, __LINE__));
-        }
-    }
-    if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
-        hipMemcpyAsync(rt->session.bindings(), h_bind.data(), sizeof(h_bind), hipMemcpyHostToDevice, stream) != hipSuccess) {
-        if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) return fault(st);
-        return fault(Status::hip_error("hipMemcpyAsync(mcu batch mtp)", "upload failed",
-                                       __FILE__, __LINE__));
-    }
-    if (const Status wait_st = rt->session.wait_stream(stream, 10000u); !wait_st.ok()) {
-        return fault(wait_st);
-    }
-    if (const Status st = rt->start_controller(stream); !st.ok()) return fault(st);
-    const uint32_t epoch = rt->session.next_epoch();
-    uint32_t* sig = rt->session.signals_host();
-    sig[3] = verify_rows;
-    sig[5] = kPlanNodes;
-    std::atomic_ref<uint32_t>(sig[0]).store(epoch, std::memory_order_release);
-
-    uint32_t kicks = 0u;
-    if (const Status wait_epoch_st = rt->session.wait_epoch_done(epoch, 20000u, &kicks); !wait_epoch_st.ok()) {
-        const auto wait_pc = rt->session.fsm().last_wait_pc();
-        std::fprintf(stderr,
-                     "MCU batch MTP timeout: slots=%u rows=%u epoch=%u seen=%u done=%u "
-                     "state=%u fault=%u pc=%u wait_pc=%u dispatches=%llu completions=%llu "
-                     "read=%llu write=%llu kicks=%u\n",
-                     active_slots, verify_rows, epoch, rt->session.fsm().external_epoch_seen(),
-                     std::atomic_ref<uint32_t>(sig[1]).load(std::memory_order_acquire),
-                     static_cast<unsigned>(rt->session.fsm().supervisor()),
-                     static_cast<unsigned>(rt->session.fsm().fault_code()),
-                     rt->session.fsm().fault_pc(),
-                     wait_pc,
-                     static_cast<unsigned long long>(rt->session.fsm().dispatches()),
-                     static_cast<unsigned long long>(rt->session.fsm().completions_observed()),
-                     static_cast<unsigned long long>(rt->session.queue().host_consumed_index()),
-                     static_cast<unsigned long long>(rt->session.queue().host_queued_index()),
-                     kicks);
-        return fault(Status::invalid_state("mcu batch mtp timeout", __FILE__, __LINE__));
-    }
-    if (std::atomic_ref<uint32_t>(sig[2]).load(std::memory_order_acquire) != 0u) {
-        return fault(Status::invalid_state("mcu batch mtp fsm fault", __FILE__, __LINE__));
-    }
-
-    const mcu::McuBatchMtpAcceptOutput& aout = *rt->host_accept_out;
-    if (aout.error_code != 0u || aout.rounds_executed == 0u || aout.rounds_executed > max_rounds) {
-        return invalid_result(Status::invalid_state("mcu batch mtp verify error", __FILE__, __LINE__));
     }
     for (uint32_t s = 0u; s < active_slots; ++s) {
         const uint32_t count = aout.slot_emitted_count[s];
@@ -2686,8 +3123,10 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         }
     }
     for (uint32_t s = 0u; s < active_slots; ++s) {
-        slots[s].sequence->position = aout.slot_final_target_pos[s];
-        slots[s].drafter->sequence->position = aout.slot_final_last_pos[s];
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            target_seqs[r][s]->position = aout.slot_final_target_pos[s];
+            draft_seqs[r][s]->position = aout.slot_final_last_pos[s];
+        }
     }
     if (const Status st = trim_all(); !st.ok()) {
         invalidate();
@@ -2707,8 +3146,8 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         if (const Status st = pause_qwen4_35b_mcu_batch_mtp(context); !st.ok()) return fault(st);
     }
     if (std::getenv("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
-        std::fprintf(stderr, "MCU batch MTP slots=%u grid=%u rounds=%u drafts=%u\n",
-                     active_slots, active_grid, aout.rounds_executed, drafts);
+        std::fprintf(stderr, "MCU batch MTP tp=%u slots=%u grid=%u rounds=%u drafts=%u\n",
+                     tp_size, active_slots, active_grid, aout.rounds_executed, drafts);
     }
     for (const auto& slot : slots) {
         if (slot.matcher) slot.matcher->advance_cooldown(aout.rounds_executed);
@@ -2741,6 +3180,9 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         dr.last_tokens.assign(aout.slot_final_last_tokens[s],
                               aout.slot_final_last_tokens[s] + llen);
         dr.last_hidden_offset = 0u;
+        if (tp_size == 2u && !dr.peers.empty() && dr.peers[0].owner != nullptr) {
+            dr.peers[0].owner->last_hidden_offset = 0u;
+        }
         dr.sample_index += static_cast<uint64_t>(aout.slot_verify_rows[s]);
 
         if (has_ple && aout.slot_final_target_pos[s] > slot_start_pos[s]) {
@@ -2751,7 +3193,10 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             for (uint32_t i = 0u; i + 1u < committed_total && i < ecount; ++i) {
                 target_inputs.push_back(sout.emitted[i]);
             }
-            target->external_input_mcu_ple_advance(sl.sequence->slot, slot_start_pos[s], target_inputs);
+            for (uint32_t r = 0u; r < tp_size; ++r) {
+                targets[r]->external_input_mcu_ple_advance(
+                    target_seqs[r][s]->slot, slot_start_pos[s], target_inputs);
+            }
         }
 
         if (sl.capture_target_boundary != nullptr &&
@@ -2773,9 +3218,9 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         dr.timing.verify_rows += aout.slot_verify_rows[s];
         dr.timing.verify_ms += elapsed_ms / static_cast<double>(active_slots);
 
-        if (shadow_ngram_active && p.shadow_ngram[s].enabled != 0u &&
+        if (shadow_ngram_active && payloads[0]->shadow_ngram[s].enabled != 0u &&
             slot_bank_idx[s] < mcu::kBatchMtpMaxSlots) {
-            auto& bk = rt->ngram_banks[slot_bank_idx[s]];
+            const uint32_t b = slot_bank_idx[s];
             if (aout.slot_finished[s] == 0u && sl.matcher != nullptr) {
                 const uint64_t hist_end = slot_hist_end[s];
                 const uint64_t new_synced = hist_end + ecount;
@@ -2784,18 +3229,24 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                     if (idx == hist_end) return sl.pending_token;
                     return aout.slot_emitted[s][idx - hist_end - 1u];
                 };
-                bk.resident = true;
-                bk.matcher_ptr = sl.matcher;
-                bk.history_generation = sl.matcher->history_generation();
-                bk.seq_slot = sl.sequence->slot;
-                bk.synced_len = new_synced;
-                bk.total_tokens = aout.slot_ngram_total_tokens[s];
-                bk.prefix_hash = mcu::shadow_ngram_fingerprint(new_synced, post_at);
-                bk.copy_mode = aout.slot_ngram_copy_mode[s];
-                bk.copy_streak = aout.slot_ngram_copy_streak[s];
-                bk.fail_streak = aout.slot_ngram_fail_streak[s];
+                const uint64_t fp = mcu::shadow_ngram_fingerprint(new_synced, post_at);
+                for (uint32_t r = 0u; r < tp_size; ++r) {
+                    auto& bk = team->ranks[r]->ngram_banks[b];
+                    bk.resident = true;
+                    bk.matcher_ptr = sl.matcher;
+                    bk.history_generation = sl.matcher->history_generation();
+                    bk.seq_slot = sl.sequence->slot;
+                    bk.synced_len = new_synced;
+                    bk.total_tokens = aout.slot_ngram_total_tokens[s];
+                    bk.prefix_hash = fp;
+                    bk.copy_mode = aout.slot_ngram_copy_mode[s];
+                    bk.copy_streak = aout.slot_ngram_copy_streak[s];
+                    bk.fail_streak = aout.slot_ngram_fail_streak[s];
+                }
             } else {
-                bk.resident = false;
+                for (uint32_t r = 0u; r < tp_size; ++r) {
+                    team->ranks[r]->ngram_banks[b].resident = false;
+                }
             }
         }
     }

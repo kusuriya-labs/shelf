@@ -751,6 +751,30 @@ void test_mcu_mtp_verify_history_cap_contract() {
           "disabled histories do not clamp");
 }
 
+void test_batch_mtp_tp2_abi_contract() {
+    check(sizeof(mcu::McuBatchMtpDraftArgs) <= sizeof(::shelf::kernel::Qwen4_35bMegakernelArgs),
+          "McuBatchMtpDraftArgs fits inside Qwen4VerifySharedMem args_buf");
+    check((sizeof(mcu::McuBatchMtpDraftArgs) % 4u) == 0u, "McuBatchMtpDraftArgs 4-byte aligned");
+    check(std::strcmp(mcu::kGpuMcuBatchMtpDraftTp2Fp8Symbol,
+                      "shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_tp2_fp8") == 0,
+          "TP=2 draft symbol name");
+    check(std::strcmp(mcu::kGpuMcuBatchMtpVerifyTp2RotG4Symbol,
+                      "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tp2_rotg4") == 0,
+          "TP=2 verify rotg4 symbol name");
+    check(std::strcmp(mcu::kGpuMcuBatchMtpVerifyTp2Bf16Symbol,
+                      "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tp2_bf16") == 0,
+          "TP=2 verify bf16 symbol name");
+    check(std::strcmp(mcu::kGpuMcuBatchMtpVerifyTp2Fp8Symbol,
+                      "shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tp2_fp8") == 0,
+          "TP=2 verify fp8 symbol name");
+    mcu::McuBatchMtpDraftArgs da{};
+    mcu::McuBatchMtpDraftStepArgs sa{};
+    mcu::McuBatchMtpAcceptArgs aa{};
+    check(da.tp_size == 1u && da.tp_rank == 0u, "draft args default tp_size=1");
+    check(sa.tp_size == 1u && sa.vocab_col_offset == 0u, "draft step default tp_size=1");
+    check(aa.tp_size == 1u && aa.vocab_col_offset == 0u, "accept args default tp_size=1");
+}
+
 }
 
 int main() {
@@ -764,6 +788,7 @@ int main() {
     test_gdn_bank_row_sizing();
     test_batch_mtp_sampling_policy_and_abi();
     test_mcu_mtp_verify_history_cap_contract();
+    test_batch_mtp_tp2_abi_contract();
     if (g_failed != 0) {
         std::fprintf(stderr, "test_gpu_mcu_batch_mtp_cpu FAILED (%d)\n", g_failed);
         return 1;

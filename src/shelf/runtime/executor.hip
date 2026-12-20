@@ -3,6 +3,7 @@
 #include <utility>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/runtime/gpu_mcu/mcu_policy.h>
 #include <shelf/kernels/fused/looped_qwen.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/runtime/stream_bridge.h>
@@ -247,6 +248,8 @@ Status build_host_execution_context(
     }
     ctx.tp_fg4_seq = fg.fg4_seq;
     ctx.tp_fg4_aborted = fg.fg4_aborted;
+    ctx.tp_fg_mcu_my_aux = fg.mcu_my_aux;
+    ctx.tp_fg_mcu_peer_aux = fg.mcu_peer_aux;
     ctx.cvec = executor.cvec_device.view();
     ctx.weight_count = program.weight_slot_count;
     ctx.parameters = executor.host_parameter_table;
@@ -618,10 +621,12 @@ Status launch_program_run(
             }
             tp_mega_ran = result.value();
         }
-        run = runtime::execute_program_tp_ranges(
-            program, ctx, stream, executor.tp_schedules[program_index],
-            executor.tp_barrier, executor.tp_rank,
-            tp_mega_ran ? tp_tail_begin : 0u);
+        if (!tp_mega_ran || tp_tail_begin < dispatch_count) {
+            run = runtime::execute_program_tp_ranges(
+                program, ctx, stream, executor.tp_schedules[program_index],
+                executor.tp_barrier, executor.tp_rank,
+                tp_mega_ran ? tp_tail_begin : 0u);
+        }
         ctx.tp_segment_graphs = nullptr;
     } else {
         if (!ctx.capturing_graph) model_started = true;
@@ -1461,7 +1466,7 @@ Result<PendingBatch> submit_co_batch(
     }
     ctx.scheduled_requests = hooks.release_resident ? batch.requests.data() : nullptr;
     const bool resident_decode = hooks.resident_eligible && hooks.resident_eligible(ctx) &&
-                                 executor.tp_schedules.empty() &&
+                                 (executor.tp_schedules.empty() || ctx.tp_size == 2u) &&
                                  options.mcu_mtp_tail == nullptr &&
                                  !batch.speculative_verify && capture_count == 0u &&
                                  !any_multimodal &&
@@ -3831,7 +3836,11 @@ Result<ExecutorPlan> plan_executor(
     const auto mode = config.mtp_draft
         ? ::shelf::kernel::default_draft_head_screen_mode()
         : ::shelf::kernel::default_head_screen_mode();
-    if (!config.disable_head_screen && config.tp == nullptr &&
+    const bool tp2_mcu_head_screen =
+        config.tp != nullptr && config.tp->tp_size == 2u && !config.mtp_draft &&
+        (::shelf::runtime::gpu_mcu::mcu_batch_decode_resolved_enabled() ||
+         ::shelf::runtime::gpu_mcu::mcu_batch_mtp_resolved_enabled());
+    if (!config.disable_head_screen && (config.tp == nullptr || tp2_mcu_head_screen) &&
         mode != ::shelf::kernel::HeadScreenMode::Off && lowered_graph.external_outputs.size() >= 2u) {
         ValueId head_value = lowered_graph.external_outputs[1];
         for (const auto& node : lowered_graph.nodes) {
@@ -3851,10 +3860,15 @@ Result<ExecutorPlan> plan_executor(
             if (linear == nullptr || linear->out_dtype != ValueDType::F32 ||
                 linear->weight_index >= plan.host_weight_slots.size()) break;
             const auto& slot = plan.host_weight_slots[linear->weight_index];
+            const bool single_vocab_ok =
+                config.tp == nullptr && slot.output_col_total == 0u && slot.rows == V;
+            const bool tp2_sharded_vocab_ok =
+                tp2_mcu_head_screen &&
+                ((slot.output_col_total == 0u && slot.rows == V) ||
+                 (slot.output_col_total == V && slot.rows != 0u && (slot.rows % 128u) == 0u));
             if (slot.format == quantization::WeightFormat::Exl3Mul24 &&
                 slot.exl3_layout_flags == kExl3LayoutNone && !slot.vocab_sharded &&
-                slot.output_col_total == 0u &&
-                (slot.rows == V || slot.rows == logits_width) && slot.cols == H &&
+                (single_vocab_ok || tp2_sharded_vocab_ok) && slot.cols == H &&
                 slot.k_padded == slot.cols && slot.payload.exl3.codes != nullptr &&
                 slot.payload.exl3.svh != nullptr && slot.payload.exl3.ka == 6u &&
                 !slot.payload.exl3.half_rate && !slot.payload.exl3.cpu_nmajor &&

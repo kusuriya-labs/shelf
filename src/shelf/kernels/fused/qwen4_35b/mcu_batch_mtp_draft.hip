@@ -1438,11 +1438,21 @@ __device__ __forceinline__ void bm_router_logits_m(
     }
 }
 
+template <uint32_t kTpSize = 1u>
 __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArgs& src_args) {
     const uint32_t tid = threadIdx.x;
     const uint32_t cta = blockIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
+    constexpr uint32_t kDraftQHeads = (kTpSize == 2u) ? 8u : kBatchMtpQHeads;
+    constexpr uint32_t kDraftKvHeads = (kTpSize == 2u) ? 1u : kBatchMtpKvHeads;
+    constexpr uint32_t kDraftQProjCols = kDraftQHeads * 512u;
+    constexpr uint32_t kDraftQTasks = kDraftQProjCols >> 7u;
+    constexpr uint32_t kDraftKvProjCols = kDraftKvHeads * 256u;
+    constexpr uint32_t kDraftKvBlocks = kDraftKvProjCols >> 7u;
+    constexpr uint32_t kDraftAttnCols = kDraftQHeads * 256u;
+    constexpr uint32_t kDraftInter = (kTpSize == 2u) ? 256u : kI;
+    constexpr uint32_t kDraftInterBlocks = kDraftInter >> 7u;
 
     __shared__ Qwen4VerifySharedMem s;
     static_assert(sizeof(mcu::McuBatchMtpDraftArgs) <= sizeof(s.args_buf));
@@ -1455,6 +1465,9 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         }
         if (tid == 0u) {
             s.base_epoch = __scoped_atomic_load_n(&src_args.ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+            if constexpr (kTpSize == 2u) {
+                s.tp_seq = (src_args.fg_my_flags != nullptr) ? tp_ld32_sys(src_args.fg_my_flags + 4u) : 0u;
+            }
         }
     }
     lds_barrier();
@@ -1760,38 +1773,38 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
         const auto& wk = in_args.weights[in_args.w_k];
         const auto& wv = in_args.weights[in_args.w_v];
-        const uint32_t k_ksplits = (wk.format != kEncBf16 && wk.rows == 512u && wk.cols == kH) ? 2u : 1u;
-        const uint32_t v_ksplits = (wv.format != kEncBf16 && wv.rows == 512u && wv.cols == kH) ? 2u : 1u;
-        const uint32_t k_tasks = 4u * k_ksplits;
-        const uint32_t v_tasks = 4u * v_ksplits;
+        const uint32_t k_ksplits = (wk.format != kEncBf16 && wk.rows == kDraftKvProjCols && wk.cols == kH) ? 2u : 1u;
+        const uint32_t v_ksplits = (wv.format != kEncBf16 && wv.rows == kDraftKvProjCols && wv.cols == kH) ? 2u : 1u;
+        const uint32_t k_tasks = kDraftKvBlocks * k_ksplits;
+        const uint32_t v_tasks = kDraftKvBlocks * v_ksplits;
         float* const k_yp = sc_f32(mcu::kBatchMtpDraftOffYprime);
-        float* const v_yp = k_yp + static_cast<size_t>(mcu::kBatchMtpMaxVerifyRows) * 1024u;
-        for (uint32_t task = cta; task < 64u + k_tasks + v_tasks; task += active_grid()) {
-            uint32_t slot_id = 0u, nb = 0u, out_stride = 8192u, kc0 = 0u, kc1 = 16u, pstride = 128u;
+        float* const v_yp = k_yp + static_cast<size_t>(mcu::kBatchMtpMaxVerifyRows) * (2u * kDraftKvProjCols);
+        for (uint32_t task = cta; task < kDraftQTasks + k_tasks + v_tasks; task += active_grid()) {
+            uint32_t slot_id = 0u, nb = 0u, out_stride = kDraftQProjCols, kc0 = 0u, kc1 = 16u, pstride = 128u;
             bool do_rot = true;
             bf16_t* dst = sc_bf16(mcu::kBatchMtpDraftAttnOffQproj);
             float* pout = nullptr;
             uint32_t tw_idx = in_args.w_q;
-            if (task < 64u) {
+            if (task < kDraftQTasks) {
                 slot_id = 0u; nb = task; tw_idx = in_args.w_q;
-                dst = sc_bf16(mcu::kBatchMtpDraftAttnOffQproj); out_stride = 8192u;
-            } else if (task < 64u + k_tasks) {
-                const uint32_t kt = task - 64u;
-                const uint32_t sp = (k_ksplits == 2u) ? (kt >> 2u) : 0u;
-                slot_id = 1u; nb = kt & 3u; tw_idx = in_args.w_k;
-                dst = sc_bf16(mcu::kBatchMtpDraftAttnOffKraw); out_stride = 512u;
+                dst = sc_bf16(mcu::kBatchMtpDraftAttnOffQproj); out_stride = kDraftQProjCols;
+            } else if (task < kDraftQTasks + k_tasks) {
+                const uint32_t kt = task - kDraftQTasks;
+                const uint32_t sp = (k_ksplits == 2u) ? (kt / kDraftKvBlocks) : 0u;
+                slot_id = 1u; nb = kt % kDraftKvBlocks; tw_idx = in_args.w_k;
+                dst = sc_bf16(mcu::kBatchMtpDraftAttnOffKraw); out_stride = kDraftKvProjCols;
                 if (k_ksplits == 2u) {
                     kc0 = sp * 8u; kc1 = (sp + 1u) * 8u; do_rot = false;
-                    pout = k_yp + sp * 512u + nb * 128u; pstride = 1024u;
+                    pout = k_yp + sp * kDraftKvProjCols + nb * 128u; pstride = 2u * kDraftKvProjCols;
                 }
             } else {
-                const uint32_t vt = task - 64u - k_tasks;
-                const uint32_t sp = (v_ksplits == 2u) ? (vt >> 2u) : 0u;
-                slot_id = 2u; nb = vt & 3u; tw_idx = in_args.w_v;
-                dst = sc_bf16(mcu::kBatchMtpDraftAttnOffVraw); out_stride = 512u;
+                const uint32_t vt = task - kDraftQTasks - k_tasks;
+                const uint32_t sp = (v_ksplits == 2u) ? (vt / kDraftKvBlocks) : 0u;
+                slot_id = 2u; nb = vt % kDraftKvBlocks; tw_idx = in_args.w_v;
+                dst = sc_bf16(mcu::kBatchMtpDraftAttnOffVraw); out_stride = kDraftKvProjCols;
                 if (v_ksplits == 2u) {
                     kc0 = sp * 8u; kc1 = (sp + 1u) * 8u; do_rot = false;
-                    pout = v_yp + sp * 512u + nb * 128u; pstride = 1024u;
+                    pout = v_yp + sp * kDraftKvProjCols + nb * 128u; pstride = 2u * kDraftKvProjCols;
                 }
             }
             if (tid < m_count) {
@@ -1810,20 +1823,22 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 (k_ksplits == 2u) ? static_cast<const uint16_t*>(wk.payload.exl3.svh) : nullptr;
             const uint16_t* const v_svh =
                 (v_ksplits == 2u) ? static_cast<const uint16_t*>(wv.payload.exl3.svh) : nullptr;
-            for (uint32_t gw = cta * 8u + warp; gw < m_count * 8u; gw += active_grid() * 8u) {
-                const uint32_t m = gw >> 3u;
-                const bool is_v = ((gw & 7u) >= 4u);
-                const uint32_t cb = gw & 3u;
+            const uint32_t kv_pair_blocks = 2u * kDraftKvBlocks;
+            for (uint32_t gw = cta * 8u + warp; gw < m_count * kv_pair_blocks; gw += active_grid() * 8u) {
+                const uint32_t m = gw / kv_pair_blocks;
+                const uint32_t rem = gw % kv_pair_blocks;
+                const bool is_v = (rem >= kDraftKvBlocks);
+                const uint32_t cb = is_v ? (rem - kDraftKvBlocks) : rem;
                 if (!is_v && k_ksplits == 2u) {
-                    const float* p = k_yp + static_cast<size_t>(m) * 1024u;
+                    const float* p = k_yp + static_cast<size_t>(m) * (2u * kDraftKvProjCols);
                     bm_reduce_split2_128_bf16(
-                        p, p + 512u, k_svh, cb * 128u, lane,
-                        sc_bf16(mcu::kBatchMtpDraftAttnOffKraw) + m * 512u);
+                        p, p + kDraftKvProjCols, k_svh, cb * 128u, lane,
+                        sc_bf16(mcu::kBatchMtpDraftAttnOffKraw) + m * kDraftKvProjCols);
                 } else if (is_v && v_ksplits == 2u) {
-                    const float* p = v_yp + static_cast<size_t>(m) * 1024u;
+                    const float* p = v_yp + static_cast<size_t>(m) * (2u * kDraftKvProjCols);
                     bm_reduce_split2_128_bf16(
-                        p, p + 512u, v_svh, cb * 128u, lane,
-                        sc_bf16(mcu::kBatchMtpDraftAttnOffVraw) + m * 512u);
+                        p, p + kDraftKvProjCols, v_svh, cb * 128u, lane,
+                        sc_bf16(mcu::kBatchMtpDraftAttnOffVraw) + m * kDraftKvProjCols);
                 }
             }
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
@@ -1831,17 +1846,17 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
     }
 
     {
-        const uint32_t total_qk = m_count * (kBatchMtpQHeads + kBatchMtpKvHeads);
+        const uint32_t total_qk = m_count * (kDraftQHeads + kDraftKvHeads);
         const bf16_t* qnw = static_cast<const bf16_t*>(in_args.params[in_args.p_q_norm].device_ptr);
         const bf16_t* knw = static_cast<const bf16_t*>(in_args.params[in_args.p_k_norm].device_ptr);
         for (uint32_t idx = cta; idx < total_qk; idx += active_grid()) {
-            const uint32_t m = idx / (kBatchMtpQHeads + kBatchMtpKvHeads);
-            const uint32_t sub = idx % (kBatchMtpQHeads + kBatchMtpKvHeads);
-            const bool is_k = (sub >= kBatchMtpQHeads);
-            const uint32_t head = is_k ? (sub - kBatchMtpQHeads) : sub;
+            const uint32_t m = idx / (kDraftQHeads + kDraftKvHeads);
+            const uint32_t sub = idx % (kDraftQHeads + kDraftKvHeads);
+            const bool is_k = (sub >= kDraftQHeads);
+            const uint32_t head = is_k ? (sub - kDraftQHeads) : sub;
             const bf16_t* src = is_k
-                ? (sc_bf16(mcu::kBatchMtpDraftAttnOffKraw) + m * 512u + head * kBatchMtpHeadDim)
-                : (sc_bf16(mcu::kBatchMtpDraftAttnOffQproj) + m * 8192u + head * 512u);
+                ? (sc_bf16(mcu::kBatchMtpDraftAttnOffKraw) + m * kDraftKvProjCols + head * kBatchMtpHeadDim)
+                : (sc_bf16(mcu::kBatchMtpDraftAttnOffQproj) + m * kDraftQProjCols + head * 512u);
             const bf16_t* nw = is_k ? knw : qnw;
             const float x = bf16_ptr(src + tid);
             const float sum_sq = block_reduce_sum_256(x * x, s, tid);
@@ -1861,10 +1876,10 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             lds_barrier();
             const bf16_t y_bf = to_bf16(y);
             if (!is_k) {
-                sc_bf16(mcu::kBatchMtpDraftAttnOffQrot)[m * 4096u + head * kBatchMtpHeadDim + tid] = y_bf;
+                sc_bf16(mcu::kBatchMtpDraftAttnOffQrot)[m * kDraftAttnCols + head * kBatchMtpHeadDim + tid] = y_bf;
             } else {
                 const float kf = bf16_ptr(&y_bf);
-                const bf16_t v_bf = sc_bf16(mcu::kBatchMtpDraftAttnOffVraw)[m * 512u + head * kBatchMtpHeadDim + tid];
+                const bf16_t v_bf = sc_bf16(mcu::kBatchMtpDraftAttnOffVraw)[m * kDraftKvProjCols + head * kBatchMtpHeadDim + tid];
                 const float vf = bf16_ptr(&v_bf);
                 float km = fabsf(kf);
                 float vm = fabsf(vf);
@@ -1902,13 +1917,13 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                     const uint32_t pg = in_args.slot_block_tables[sl][lb];
                     if (pg < in_args.num_pages) {
                         const uint64_t elem = (static_cast<uint64_t>(pg) * in_args.page_tokens + off) *
-                                                  (kBatchMtpKvHeads * kBatchMtpHeadDim) +
+                                                  (kDraftKvHeads * kBatchMtpHeadDim) +
                                               static_cast<uint64_t>(head) * kBatchMtpHeadDim;
                         in_args.fp8_k_pool[elem + tid] = bm_cvt_fp8(kf / k_sc);
                         in_args.fp8_v_pool[elem + tid] = bm_cvt_fp8(vf / v_sc);
                         if (tid == 0u) {
                             const size_t si = (static_cast<size_t>(pg) * in_args.page_tokens + off) *
-                                                  kBatchMtpKvHeads + head;
+                                                  kDraftKvHeads + head;
                             in_args.fp8_k_scale_pool[si] = k_sc;
                             in_args.fp8_v_scale_pool[si] = v_sc;
                         }
@@ -1921,7 +1936,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
     }
 
     {
-        const uint32_t heads_total = m_count * kBatchMtpQHeads;
+        const uint32_t heads_total = m_count * kDraftQHeads;
         uint32_t splits = (heads_total < active_grid()) ? (active_grid() / heads_total) : 1u;
         if (splits > mcu::kBatchMtpDraftMaxAttnSplits) splits = mcu::kBatchMtpDraftMaxAttnSplits;
         if (splits == 0u) splits = 1u;
@@ -1932,8 +1947,8 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         for (uint32_t idx = cta; idx < total_attn; idx += active_grid()) {
             const uint32_t sp = idx % splits;
             const uint32_t mh = idx / splits;
-            const uint32_t m = mh / kBatchMtpQHeads;
-            const uint32_t qh = mh % kBatchMtpQHeads;
+            const uint32_t m = mh / kDraftQHeads;
+            const uint32_t qh = mh % kDraftQHeads;
             const uint32_t kvh = qh >> 3u;
             const uint32_t sl = static_cast<uint32_t>(in_args.row_slot[m]);
             const uint32_t pos = in_args.positions[m];
@@ -1942,7 +1957,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             const uint32_t kv_vf = in_args.slot_kv_valid_from[sl];
             const uint32_t sv = in_args.slot_sink_valid[sl];
 
-            const bf16_t* q_ptr = sc_bf16(mcu::kBatchMtpDraftAttnOffQrot) + m * 4096u + qh * kBatchMtpHeadDim + lane * 8u;
+            const bf16_t* q_ptr = sc_bf16(mcu::kBatchMtpDraftAttnOffQrot) + m * kDraftAttnCols + qh * kBatchMtpHeadDim + lane * 8u;
             float q_reg[8];
 #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) q_reg[j] = bf16_ptr(q_ptr + j);
@@ -1977,9 +1992,9 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 const uint32_t pg = bt[lb];
                 if (pg >= in_args.num_pages) continue;
                 const uint64_t elem = (static_cast<uint64_t>(pg) * in_args.page_tokens + off) *
-                                          (kBatchMtpKvHeads * kBatchMtpHeadDim) +
+                                          (kDraftKvHeads * kBatchMtpHeadDim) +
                                       static_cast<uint64_t>(kvh) * kBatchMtpHeadDim;
-                const size_t si = (static_cast<size_t>(pg) * in_args.page_tokens + off) * kBatchMtpKvHeads + kvh;
+                const size_t si = (static_cast<size_t>(pg) * in_args.page_tokens + off) * kDraftKvHeads + kvh;
                 const float ks = in_args.fp8_k_scale_pool[si];
                 const float vs = in_args.fp8_v_scale_pool[si];
                 const uint8_t* kp = in_args.fp8_k_pool + elem;
@@ -2037,9 +2052,9 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
 
             if (splits == 1u) {
                 const float res = gsum > 0.0f ? (out_v / gsum) : 0.0f;
-                const bf16_t g_bf = sc_bf16(mcu::kBatchMtpDraftAttnOffQproj)[m * 8192u + qh * 512u + 256u + tid];
+                const bf16_t g_bf = sc_bf16(mcu::kBatchMtpDraftAttnOffQproj)[m * kDraftQProjCols + qh * 512u + 256u + tid];
                 const float gate = 1.0f / (1.0f + __expf(-bf16_ptr(&g_bf)));
-                sc_bf16(mcu::kBatchMtpDraftAttnOffGated)[m * 4096u + qh * 256u + tid] = to_bf16(res * gate);
+                sc_bf16(mcu::kBatchMtpDraftAttnOffGated)[m * kDraftAttnCols + qh * 256u + tid] = to_bf16(res * gate);
             } else {
                 float* p = partials + static_cast<size_t>(mh * splits + sp) * 258u;
                 p[tid] = out_v;
@@ -2054,8 +2069,8 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
 
         if (splits > 1u) {
             for (uint32_t mh = cta; mh < heads_total; mh += active_grid()) {
-                const uint32_t m = mh / kBatchMtpQHeads;
-                const uint32_t qh = mh % kBatchMtpQHeads;
+                const uint32_t m = mh / kDraftQHeads;
+                const uint32_t qh = mh % kDraftQHeads;
                 float gmax = -INFINITY;
                 for (uint32_t sp = 0u; sp < splits; ++sp) {
                     gmax = fmaxf(gmax, partials[static_cast<size_t>(mh * splits + sp) * 258u + 256u]);
@@ -2072,9 +2087,9 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                     }
                 }
                 const float res = gsum > 0.0f ? (out_v / gsum) : 0.0f;
-                const bf16_t g_bf = sc_bf16(mcu::kBatchMtpDraftAttnOffQproj)[m * 8192u + qh * 512u + 256u + tid];
+                const bf16_t g_bf = sc_bf16(mcu::kBatchMtpDraftAttnOffQproj)[m * kDraftQProjCols + qh * 512u + 256u + tid];
                 const float gate = 1.0f / (1.0f + __expf(-bf16_ptr(&g_bf)));
-                sc_bf16(mcu::kBatchMtpDraftAttnOffGated)[m * 4096u + qh * 256u + tid] = to_bf16(res * gate);
+                sc_bf16(mcu::kBatchMtpDraftAttnOffGated)[m * kDraftAttnCols + qh * 256u + tid] = to_bf16(res * gate);
             }
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
         }
@@ -2084,7 +2099,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const auto& wo = in_args.weights[in_args.w_o];
         const uint32_t o_kchunks = wo.cols >> 7u;
         const uint32_t o_nblocks = wo.rows >> 7u;
-        const uint32_t o_ksplits = (wo.format != kEncBf16 && o_nblocks == 16u && o_kchunks == 32u) ? 4u : 1u;
+        const uint32_t o_ksplits = (kTpSize == 1u && wo.format != kEncBf16 && o_nblocks == 16u && o_kchunks == 32u) ? 4u : 1u;
         if (wo.format != kEncBf16) {
             for (uint32_t gw = cta * 8u + warp; gw < m_count * o_kchunks; gw += active_grid() * 8u) {
                 const uint32_t m = gw / o_kchunks;
@@ -2115,6 +2130,12 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 yprime + sp * kH + nb * 128u, 16384u, s, tid);
         }
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
+        if constexpr (kTpSize == 2u) {
+            tp_allreduce_bf16_rows_ptrs(
+                kTpSize, in_args.fg_my_inbox, in_args.fg_peer_inbox, in_args.fg_aborted,
+                in_args.error_word, in_args.ctrl, sc_bf16(mcu::kBatchMtpDraftOffSublayer),
+                m_count, s.base_epoch, s, cta, tid);
+        }
 
         const bf16_t* mlp_nw = static_cast<const bf16_t*>(in_args.params[in_args.p_mlp_hc_norm].device_ptr);
         for (uint32_t idx = cta; idx < m_count * kHc; idx += active_grid()) {
@@ -2272,17 +2293,17 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
 
     const bool sg_split2 = has_shared &&
         in_args.weights[in_args.w_shared_gate_proj].format != kEncBf16 &&
-        in_args.weights[in_args.w_shared_gate_proj].rows == kI &&
+        in_args.weights[in_args.w_shared_gate_proj].rows == kDraftInter &&
         in_args.weights[in_args.w_shared_gate_proj].cols == kH;
     const bool su_split2 = has_shared &&
         in_args.weights[in_args.w_shared_up_proj].format != kEncBf16 &&
-        in_args.weights[in_args.w_shared_up_proj].rows == kI &&
+        in_args.weights[in_args.w_shared_up_proj].rows == kDraftInter &&
         in_args.weights[in_args.w_shared_up_proj].cols == kH;
     float* const sg_yp = sc_f32(mcu::kBatchMtpDraftOffYprime);
-    float* const su_yp = sg_yp + static_cast<size_t>(mcu::kBatchMtpMaxVerifyRows) * (2u * kI);
+    float* const su_yp = sg_yp + static_cast<size_t>(mcu::kBatchMtpMaxVerifyRows) * (2u * kDraftInter);
     {
-        const uint32_t sg_tasks = has_shared ? (sg_split2 ? 8u : 4u) : 0u;
-        const uint32_t su_tasks = has_shared ? (su_split2 ? 8u : 4u) : 0u;
+        const uint32_t sg_tasks = has_shared ? (sg_split2 ? (2u * kDraftInterBlocks) : kDraftInterBlocks) : 0u;
+        const uint32_t su_tasks = has_shared ? (su_split2 ? (2u * kDraftInterBlocks) : kDraftInterBlocks) : 0u;
         if (cta == 0u) {
             for (uint32_t m = warp; m < m_count; m += 8u) {
                 bm_top8_one_warp(
@@ -2300,8 +2321,8 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             const bool is_up = (cta > sg_tasks);
             const uint32_t idx = is_up ? (cta - 1u - sg_tasks) : (cta - 1u);
             const bool split2 = is_up ? su_split2 : sg_split2;
-            const uint32_t nb = idx & 3u;
-            const uint32_t sp = split2 ? (idx >> 2u) : 0u;
+            const uint32_t nb = idx % kDraftInterBlocks;
+            const uint32_t sp = split2 ? (idx / kDraftInterBlocks) : 0u;
             const uint32_t kc0 = split2 ? (sp * 8u) : 0u;
             const uint32_t kc1 = split2 ? ((sp + 1u) * 8u) : 16u;
             const auto& sw = in_args.weights[is_up ? in_args.w_shared_up_proj : in_args.w_shared_gate_proj];
@@ -2315,8 +2336,8 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 sw, 0u, nb, m_count, kc0, kc1, sc_qc(), sc_qs(),
                 sc_bf16(mcu::kBatchMtpDraftOffMixed), nullptr, !split2,
                 sc_bf16(is_up ? mcu::kBatchMtpDraftMoeOffSharedUp : mcu::kBatchMtpDraftMoeOffSharedGate),
-                split2 ? ((is_up ? su_yp : sg_yp) + sp * kI + nb * 128u) : nullptr,
-                split2 ? (2u * kI) : 128u, s, tid);
+                split2 ? ((is_up ? su_yp : sg_yp) + sp * kDraftInter + nb * 128u) : nullptr,
+                split2 ? (2u * kDraftInter) : 128u, s, tid);
         }
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
     }
@@ -2333,26 +2354,28 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             const uint16_t* const su_svh = su_split2
                 ? static_cast<const uint16_t*>(in_args.weights[in_args.w_shared_up_proj].payload.exl3.svh)
                 : nullptr;
-            for (uint32_t gw = cta * 8u + warp; gw < m_count * 8u; gw += active_grid() * 8u) {
-                const uint32_t m = gw >> 3u;
-                const bool is_up = ((gw & 7u) >= 4u);
-                const uint32_t cb = gw & 3u;
+            const uint32_t s_pair_blocks = 2u * kDraftInterBlocks;
+            for (uint32_t gw = cta * 8u + warp; gw < m_count * s_pair_blocks; gw += active_grid() * 8u) {
+                const uint32_t m = gw / s_pair_blocks;
+                const uint32_t rem = gw % s_pair_blocks;
+                const bool is_up = (rem >= kDraftInterBlocks);
+                const uint32_t cb = is_up ? (rem - kDraftInterBlocks) : rem;
                 if (!is_up && sg_split2) {
-                    const float* p = sg_yp + static_cast<size_t>(m) * (2u * kI);
+                    const float* p = sg_yp + static_cast<size_t>(m) * (2u * kDraftInter);
                     bm_reduce_split2_128_bf16(
-                        p, p + kI, sg_svh, cb * 128u, lane,
+                        p, p + kDraftInter, sg_svh, cb * 128u, lane,
                         sc_bf16(mcu::kBatchMtpDraftMoeOffSharedGate) + m * kI);
                 } else if (is_up && su_split2) {
-                    const float* p = su_yp + static_cast<size_t>(m) * (2u * kI);
+                    const float* p = su_yp + static_cast<size_t>(m) * (2u * kDraftInter);
                     bm_reduce_split2_128_bf16(
-                        p, p + kI, su_svh, cb * 128u, lane,
+                        p, p + kDraftInter, su_svh, cb * 128u, lane,
                         sc_bf16(mcu::kBatchMtpDraftMoeOffSharedUp) + m * kI);
                 }
             }
             grid_barrier(in_args.ctrl, s.base_epoch, tid);
         }
         const uint32_t total_routed_pq = m_count * kTopK * 2u * 16u;
-        const uint32_t total_sd_pq = (has_shared && wsd.format != kEncBf16) ? (m_count * 4u) : 0u;
+        const uint32_t total_sd_pq = (has_shared && wsd.format != kEncBf16) ? (m_count * kDraftInterBlocks) : 0u;
         const uint16_t* const sg_svh = sg_split2
             ? static_cast<const uint16_t*>(in_args.weights[in_args.w_shared_gate_proj].payload.exl3.svh)
             : nullptr;
@@ -2379,13 +2402,13 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 }
             } else {
                 const uint32_t srel = gw - total_routed_pq;
-                const uint32_t m = srel >> 2u;
-                const uint32_t qkc = srel & 3u;
+                const uint32_t m = srel / kDraftInterBlocks;
+                const uint32_t qkc = srel % kDraftInterBlocks;
                 const uint32_t col0 = qkc * 128u;
                 bf16_t g_bf[4], u_bf[4];
                 if (sg_split2) {
-                    const float* p = sg_yp + static_cast<size_t>(m) * (2u * kI);
-                    bm_reduce_split2_128_bf16_vals(p, p + kI, sg_svh, col0, lane, g_bf);
+                    const float* p = sg_yp + static_cast<size_t>(m) * (2u * kDraftInter);
+                    bm_reduce_split2_128_bf16_vals(p, p + kDraftInter, sg_svh, col0, lane, g_bf);
                 } else {
                     const short4_t gv = *reinterpret_cast<const short4_t*>(
                         sc_bf16(mcu::kBatchMtpDraftMoeOffSharedGate) + m * kI + col0 + lane * 4u);
@@ -2393,8 +2416,8 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                     for (uint32_t j = 0u; j < 4u; ++j) g_bf[j] = bf16_t{static_cast<uint16_t>(gv[j])};
                 }
                 if (su_split2) {
-                    const float* p = su_yp + static_cast<size_t>(m) * (2u * kI);
-                    bm_reduce_split2_128_bf16_vals(p, p + kI, su_svh, col0, lane, u_bf);
+                    const float* p = su_yp + static_cast<size_t>(m) * (2u * kDraftInter);
+                    bm_reduce_split2_128_bf16_vals(p, p + kDraftInter, su_svh, col0, lane, u_bf);
                 } else {
                     const short4_t uv = *reinterpret_cast<const short4_t*>(
                         sc_bf16(mcu::kBatchMtpDraftMoeOffSharedUp) + m * kI + col0 + lane * 4u);
@@ -2408,7 +2431,7 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         }
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
 
-        const uint32_t routed_tasks = ucnt * 8u;
+        const uint32_t routed_tasks = ucnt * (2u * kDraftInterBlocks);
         const uint32_t shared_tasks = has_shared ? 16u : 0u;
         const uint32_t total_p1 = routed_tasks + shared_tasks;
         const bool use_dyn = uniform_bool(total_p1 > active_grid());
@@ -2424,10 +2447,10 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         };
         for (uint32_t task = cta; task < total_p1; task = next_p1(task)) {
             if (task < routed_tasks) {
-                const uint32_t u = task >> 3u;
-                const uint32_t sub = task & 7u;
-                const bool is_up = (sub >= 4u);
-                const uint32_t nb = is_up ? (sub - 4u) : sub;
+                const uint32_t u = task / (2u * kDraftInterBlocks);
+                const uint32_t sub = task % (2u * kDraftInterBlocks);
+                const bool is_up = (sub >= kDraftInterBlocks);
+                const uint32_t nb = is_up ? (sub - kDraftInterBlocks) : sub;
                 const uint32_t m_cnt = in_args.verify_ctrl->unique_pair_count[u];
                 const uint32_t exp_id = static_cast<uint32_t>(in_args.verify_ctrl->unique_expert_id[u]);
                 if (tid < m_cnt) {
@@ -2447,13 +2470,13 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             } else {
                 const uint32_t nb = task - routed_tasks;
                 if (tid < m_count) {
-                    s.u.exl3.q_base_lds[tid] = total_routed_pq + tid * 4u;
+                    s.u.exl3.q_base_lds[tid] = total_routed_pq + tid * kDraftInterBlocks;
                     s.u.exl3.in_off_lds[tid] = tid * kI;
                     s.u.exl3.out_off_lds[tid] = tid * kH;
                 }
                 lds_barrier();
                 bm_exec_exl3_task(
-                    wsd, 0u, nb, m_count, 0u, 4u, sc_qc(), sc_qs(),
+                    wsd, 0u, nb, m_count, 0u, kDraftInterBlocks, sc_qc(), sc_qs(),
                     sc_bf16(mcu::kBatchMtpDraftMoeOffSharedGate),
                     sc_bf16(mcu::kBatchMtpDraftMoeOffSharedUp),
                     true, sc_bf16(mcu::kBatchMtpDraftMoeOffSharedOut), nullptr, 128u, s, tid);
@@ -2466,10 +2489,10 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
         const uint32_t ucnt = in_args.verify_ctrl->unique_count;
         const auto& wd = in_args.weights[in_args.w_down_experts];
         if (wd.format != kEncBf16) {
-            const uint32_t p2_pq = m_count * kTopK * 4u;
+            const uint32_t p2_pq = m_count * kTopK * kDraftInterBlocks;
             for (uint32_t gw = cta * 8u + warp; gw < p2_pq; gw += active_grid() * 8u) {
-                const uint32_t ps = gw >> 2u;
-                const uint32_t qkc = gw & 3u;
+                const uint32_t ps = gw / kDraftInterBlocks;
+                const uint32_t qkc = gw % kDraftInterBlocks;
                 const uint32_t pm = ps / kTopK;
                 const uint32_t pk = ps % kTopK;
                 const uint32_t exp_id = static_cast<uint32_t>(in_args.verify_ctrl->sel_expert[pm][pk]);
@@ -2504,13 +2527,13 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
                 const uint32_t pm = in_args.verify_ctrl->unique_pair_m[u][tid];
                 const uint32_t pk = in_args.verify_ctrl->unique_pair_k[u][tid];
                 const uint32_t ps = pm * kTopK + pk;
-                s.u.exl3.q_base_lds[tid] = ps * 4u;
+                s.u.exl3.q_base_lds[tid] = ps * kDraftInterBlocks;
                 s.u.exl3.in_off_lds[tid] = ps * kI;
                 s.u.exl3.out_off_lds[tid] = ps * kH;
             }
             lds_barrier();
             bm_exec_exl3_task(
-                wd, exp_id, nb, m_cnt, 0u, 4u, sc_qc(), sc_qs(),
+                wd, exp_id, nb, m_cnt, 0u, kDraftInterBlocks, sc_qc(), sc_qs(),
                 sc_bf16(mcu::kBatchMtpDraftMoeOffRoutedGate),
                 sc_bf16(mcu::kBatchMtpDraftMoeOffRoutedUp),
                 true, sc_bf16(mcu::kBatchMtpDraftMoeOffRoutedOut), nullptr, 128u, s, tid);
@@ -2538,6 +2561,12 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             sc_bf16(mcu::kBatchMtpDraftOffSublayer)[sl * kH + f] = to_bf16(acc);
         }
         grid_barrier(in_args.ctrl, s.base_epoch, tid);
+        if constexpr (kTpSize == 2u) {
+            tp_allreduce_bf16_rows_ptrs(
+                kTpSize, in_args.fg_my_inbox, in_args.fg_peer_inbox, in_args.fg_aborted,
+                in_args.error_word, in_args.ctrl, sc_bf16(mcu::kBatchMtpDraftOffSublayer),
+                active_slots, s.base_epoch, s, cta, tid);
+        }
 
         const bf16_t* mixer_nw = static_cast<const bf16_t*>(in_args.params[in_args.p_mixer_norm].device_ptr);
         for (uint32_t idx = cta; idx < active_slots * kHc; idx += active_grid()) {
@@ -2601,6 +2630,12 @@ __device__ __forceinline__ void bm_draft_fp8_body(const mcu::McuBatchMtpDraftArg
             sc_bf16(mcu::kBatchMtpDraftOffNormed), sc_qs(), mcu::kBatchMtpDraftInjectScaleOff,
             nullptr, in_args.final_hidden_out,
             false, active_slots, s, cta, tid);
+    }
+    if constexpr (kTpSize == 2u) {
+        if (cta == 0u && tid == 0u && in_args.fg_my_flags != nullptr) {
+            tp_st32_sys(in_args.fg_my_flags + 4u, s.tp_seq);
+            tp_wait_stores();
+        }
     }
 }
 
@@ -2767,7 +2802,7 @@ __device__ __forceinline__ void bm_run_ple_tail(
     grid_barrier(args.ctrl, next_epoch, tid);
 }
 
-template <bool kTreeM13 = false>
+template <bool kTreeM13 = false, uint32_t kTpSize = 1u>
 __device__ __forceinline__ void bm_run_gdn_core_verify(
     const Qwen4_35bMegakernelArgs& args,
     const mcu::McuBatchMtpGdnAnchorState* anchor,
@@ -2778,8 +2813,8 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     uint32_t cta,
     uint32_t tid) {
     uint8_t* gdn_base = args.scratch + kQwen4_35bVerifyOffUnion;
-    constexpr uint32_t gdn_val_heads = kQwen4_35bGdnValHeads;
-    constexpr uint32_t gdn_key_feat = kQwen4_35bGdnKeyHeads * 128u;
+    constexpr uint32_t gdn_val_heads = kQwen4_35bGdnValHeads / kTpSize;
+    constexpr uint32_t gdn_key_feat = (kQwen4_35bGdnKeyHeads / kTpSize) * 128u;
     constexpr uint32_t qk_ctas = (2u * gdn_key_feat) >> 8u;
     constexpr uint32_t k_cta_start = qk_ctas >> 1u;
     constexpr uint32_t conv_ctas = (2u * gdn_key_feat + gdn_val_heads * 128u) >> 8u;
@@ -2794,10 +2829,10 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     const uint32_t conv_tasks = run_count * conv_ctas;
     const uint32_t z_tasks =
         (args.weights[ld.w_attn1].format != kEncBf16 &&
-         args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) ? 32u : 0u;
+         args.weights[ld.w_attn1].rows == gdn_val_heads * 128u) ? gdn_val_heads : 0u;
     for (uint32_t tc = cta; tc < conv_tasks + z_tasks; tc += active_grid()) {
         if (tc < conv_tasks) {
-            const uint32_t r_idx = tc >> 5u;
+            const uint32_t r_idx = tc / conv_ctas;
             const uint32_t sub_cta = tc & (conv_ctas - 1u);
             const uint32_t run_slot = args.verify_ctrl->run_slot[r_idx];
             if (run_slot >= args.gdn_state.max_sequences) continue;
@@ -2896,7 +2931,7 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
                     ? kQwen4_35bVerifyTileM : (m_count - m0);
                 for (uint32_t w = warp; w < tile_m; w += 8u) {
                     const float* yp0 = yprime_split + (m0 + w) * 8192u + nb * 128u;
-                    const float* yp1 = yprime_split + (m0 + w) * 8192u + (32u + nb) * 128u;
+                    const float* yp1 = yprime_split + (m0 + w) * 8192u + (z_tasks + nb) * 128u;
                     float* acc = s.u.exl3.accum + w * 128u;
                     for (uint32_t i = lane; i < 128u; i += 32u) acc[i] = yp0[i] + yp1[i];
                 }
@@ -2921,7 +2956,7 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     const uint32_t prev_row_bank_base = (1u - cur_bank) * bank_stride;
 
     for (uint32_t gr = cta; gr < run_count * gdn_rec_ctas; gr += active_grid()) {
-        const uint32_t r_idx = gr >> 7u;
+        const uint32_t r_idx = gr / gdn_rec_ctas;
         const uint32_t g_cta = gr & (gdn_rec_ctas - 1u);
         const uint32_t run_slot = args.verify_ctrl->run_slot[r_idx];
         if (run_slot >= args.gdn_state.max_sequences) continue;
@@ -3198,7 +3233,7 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     const uint32_t warp_g = tid >> 5u;
     const uint32_t lane_g = tid & 31u;
     for (uint32_t g_cta = cta * 8u + warp_g; g_cta < total_g; g_cta += active_grid() * 8u) {
-        const uint32_t m = g_cta >> 5u;
+        const uint32_t m = g_cta / gdn_val_heads;
         const uint32_t v_head = g_cta & (gdn_val_heads - 1u);
         const float* rv = gdn_f32(m, kQwen4_35bVerifyGdnOffRec) + v_head * 128u;
         const bf16_t* zv = gdn_bf16(m, kQwen4_35bVerifyGdnOffZ) + v_head * 128u;
@@ -3244,7 +3279,7 @@ __device__ __forceinline__ void bm_run_gdn_core_verify(
     grid_barrier(args.ctrl, next_epoch, tid);
 }
 
-template <KVCacheDType kKvDType, bool kTreeM13 = false>
+template <KVCacheDType kKvDType, bool kTreeM13 = false, uint32_t kTpSize = 1u>
 __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs& in_vargs) {
     __shared__ Qwen4VerifySharedMem s;
     __shared__ const mcu::McuBatchMtpGdnAnchorState* s_anchor;
@@ -3252,6 +3287,14 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
     __shared__ const bf16_t* s_task_up;
     __shared__ bf16_t* s_task_out;
     __shared__ float* s_task_partial;
+    constexpr uint32_t kGdnVh = kQwen4_35bGdnValHeads / kTpSize;
+    constexpr uint32_t kGdnValFeat = kGdnVh * 128u;
+    constexpr uint32_t kGdnQkvTasks = (kTpSize == 2u) ? 32u : 64u;
+    constexpr uint32_t kGdnZTasks = kGdnVh;
+    constexpr uint32_t kQsaQTasks = (kTpSize == 2u) ? 32u : 64u;
+    constexpr uint32_t kQsaKvTasks = (kTpSize == 2u) ? 2u : 4u;
+    constexpr uint32_t kQsaPackTasks = kQsaQTasks + 2u * kQsaKvTasks + 5u;
+    constexpr uint32_t kMoeNb = (kTpSize == 2u) ? 2u : 4u;
     static_assert(sizeof(Qwen4_35bMegakernelArgs) % 4u == 0u);
     static_assert(sizeof(Qwen4_35bLayerDesc) % 4u == 0u);
     static_assert(sizeof(Qwen4_35bLayerDesc) <= kThreads * 4u);
@@ -3266,6 +3309,10 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
             s.base_epoch = __scoped_atomic_load_n(&in_vargs.base.ctrl->flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
             s.cta_lds = blockIdx.x;
             s.fused_o_proj_splits = 0u;
+            if constexpr (kTpSize == 2u) {
+                s.tp_seq = (in_vargs.base.fg_my_flags != nullptr)
+                    ? tp_ld32_sys(in_vargs.base.fg_my_flags + 4u) : 0u;
+            }
             s_anchor = in_vargs.anchor;
         }
     }
@@ -3487,7 +3534,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     if (ld.is_gdn) {
                         const uint32_t warp = p_tid >> 5u;
                         const uint32_t lane = p_tid & 31u;
-                        constexpr uint32_t gdn_vh = kQwen4_35bGdnValHeads;
+                        constexpr uint32_t gdn_vh = kGdnVh;
                         if (cta >= 16u && cta < 16u + 2u * gdn_vh) {
                             const uint32_t idx_ab = cta - 16u;
                             const bool is_a = (idx_ab >= gdn_vh);
@@ -3538,7 +3585,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 }
                 case 9u:
                     if (ld.is_gdn) {
-                        bm_run_gdn_core_verify<kTreeM13>(args, s_anchor, ld, m_p, s.base_epoch, s, cta, p_tid);
+                        bm_run_gdn_core_verify<kTreeM13, kTpSize>(args, s_anchor, ld, m_p, s.base_epoch, s, cta, p_tid);
                         w_idx = ld.w_attn4;
                         lin_in_off = kQwen4_35bVerifyOffUnion + kQwen4_35bVerifyGdnOffGated;
                         lin_in_m_stride = kQwen4_35bVerifyGdnTokStride / 2u;
@@ -3551,10 +3598,10 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                                 constexpr uint64_t kWave1Lo =
                                     (8ull << 0u) | (9ull << 8u) | (10ull << 16u) | (11ull << 24u) |
                                     (12ull << 32u);
-                                mcu_run_qsa_core_batch_impl<kKvDType, false, false, true>(
+                                mcu_run_qsa_core_batch_impl<kKvDType, false, false, true, kTpSize>(
                                     args, ld, s, s.base_epoch, bm_scalar_u32(cta),
                                     bm_vector_u32(p_tid), 8u, kWave0Lo, false);
-                                mcu_run_qsa_core_batch_impl<kKvDType, false, false, true>(
+                                mcu_run_qsa_core_batch_impl<kKvDType, false, false, true, kTpSize>(
                                     args, ld, s, s.base_epoch, bm_scalar_u32(cta),
                                     bm_vector_u32(p_tid), 5u, kWave1Lo, false);
                             } else {
@@ -3578,7 +3625,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                                             }
                                         }
                                         if (wave_n > 0u) {
-                                            mcu_run_qsa_core_batch_impl<kKvDType>(
+                                            mcu_run_qsa_core_batch_impl<kKvDType, false, false, false, kTpSize>(
                                                 args, ld, s, s.base_epoch, bm_scalar_u32(cta),
                                                 bm_vector_u32(p_tid), wave_n, wave_lo, false);
                                         }
@@ -3586,7 +3633,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                                 }
                             }
                         } else {
-                            qsa_batch_prepare_and_index<kKvDType, 1u, kTreeM13>(
+                            qsa_batch_prepare_and_index<kKvDType, kTpSize, kTreeM13>(
                                 args, ld, m_p, s, s.base_epoch, bm_scalar_u32(cta), bm_vector_u32(p_tid));
                             for (uint32_t m0 = 0u; m0 < m_p; m0 += kQwen4_35bVerifyQsaTileM) {
                                 const uint32_t batch_n = (m_p - m0) > kQwen4_35bVerifyQsaTileM
@@ -3598,7 +3645,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                                     if (b < 8u) active_lo |= mv << (b * 8u);
                                     else active_hi |= mv << ((b - 8u) * 8u);
                                 }
-                                run_qsa_core_batch<kKvDType, 1u, true, true, true, kTreeM13>(
+                                run_qsa_core_batch<kKvDType, kTpSize, true, true, true, kTreeM13>(
                                     args, ld, s, s.base_epoch, bm_scalar_u32(cta), bm_vector_u32(p_tid),
                                     batch_n, active_lo, active_hi, 3u);
                             }
@@ -3614,6 +3661,11 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 case 10u: {
                     float* const ar_f32_10 =
                         reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
+                    if constexpr (kTpSize == 2u) {
+                        tp_allreduce_bf16_rows_f32(
+                            args, sc_bf16(kQwen4_35bVerifyOffSublayer), ar_f32_10, m_p,
+                            s.base_epoch, s, cta, p_tid);
+                    }
                     for (uint32_t idx = cta; idx < m_p * kHc; idx += active_grid()) {
                         const uint32_t m = idx >> 2u;
                         const uint32_t h = idx & 3u;
@@ -3680,20 +3732,36 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         const uint32_t b1 = b0 + kThreads * 4u;
                         const short4_t raw0 = *reinterpret_cast<const short4_t*>(raw + b0);
                         const short4_t raw1 = *reinterpret_cast<const short4_t*>(raw + b1);
-                        const short4_t sub0 = *reinterpret_cast<const short4_t*>(sublayer + b0);
-                        const short4_t sub1 = *reinterpret_cast<const short4_t*>(sublayer + b1);
                         const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
                         const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
                         float xv0[4], xv1[4];
                         short4_t n0, n1;
+                        if constexpr (kTpSize == 2u) {
+                            const float4 sub0 = *reinterpret_cast<const float4*>(ar_f32_10 + m * kH + b0);
+                            const float4 sub1 = *reinterpret_cast<const float4*>(ar_f32_10 + m * kH + b1);
+                            const float sv0[4] = {sub0.x, sub0.y, sub0.z, sub0.w};
+                            const float sv1[4] = {sub1.x, sub1.y, sub1.z, sub1.w};
 #pragma unroll
-                        for (uint32_t j = 0u; j < 4u; ++j) {
-                            const bf16_t a0 = to_bf16(bf16_short(raw0[j]) + bf16_short(sub0[j]) * inj_h);
-                            const bf16_t a1 = to_bf16(bf16_short(raw1[j]) + bf16_short(sub1[j]) * inj_h);
-                            n0[j] = static_cast<short>(a0.data);
-                            n1[j] = static_cast<short>(a1.data);
-                            xv0[j] = bf16_ptr(&a0);
-                            xv1[j] = bf16_ptr(&a1);
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                const bf16_t a0 = to_bf16(bf16_short(raw0[j]) + sv0[j] * inj_h);
+                                const bf16_t a1 = to_bf16(bf16_short(raw1[j]) + sv1[j] * inj_h);
+                                n0[j] = static_cast<short>(a0.data);
+                                n1[j] = static_cast<short>(a1.data);
+                                xv0[j] = bf16_ptr(&a0);
+                                xv1[j] = bf16_ptr(&a1);
+                            }
+                        } else {
+                            const short4_t sub0 = *reinterpret_cast<const short4_t*>(sublayer + b0);
+                            const short4_t sub1 = *reinterpret_cast<const short4_t*>(sublayer + b1);
+#pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                const bf16_t a0 = to_bf16(bf16_short(raw0[j]) + bf16_short(sub0[j]) * inj_h);
+                                const bf16_t a1 = to_bf16(bf16_short(raw1[j]) + bf16_short(sub1[j]) * inj_h);
+                                n0[j] = static_cast<short>(a0.data);
+                                n1[j] = static_cast<short>(a1.data);
+                                xv0[j] = bf16_ptr(&a0);
+                                xv1[j] = bf16_ptr(&a1);
+                            }
                         }
                         *reinterpret_cast<short4_t*>(nxt + b0) = n0;
                         *reinterpret_cast<short4_t*>(nxt + b1) = n1;
@@ -3914,10 +3982,10 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     const uint32_t warp = p_tid >> 5u;
                     const uint32_t lane = p_tid & 31u;
                     if (args.weights[ld.w_down_experts].format != kEncBf16) {
-                        const uint32_t total_p2_pq = m_p * kTopK * 4u;
+                        const uint32_t total_p2_pq = m_p * kTopK * kMoeNb;
                         for (uint32_t gw = cta * 8u + warp; gw < total_p2_pq; gw += active_grid() * 8u) {
-                            const uint32_t pair_slot = gw >> 2u;
-                            const uint32_t kc = gw & 3u;
+                            const uint32_t pair_slot = gw / kMoeNb;
+                            const uint32_t kc = gw % kMoeNb;
                             const uint32_t m = pair_slot >> 3u;
                             const uint32_t k_i = pair_slot & 7u;
                             const uint32_t exp_id =
@@ -3947,7 +4015,85 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         !next_is_final &&
                         (args.layers[li + 1u].has_ple != 0u && args.ple_external != nullptr);
                     const bool has_shared = (ld.w_shared_gate_proj != runtime::kNoWeight);
-                    if (!next_has_ple) {
+                    if constexpr (kTpSize == 2u) {
+                        bf16_t* const sub_bf16 = sc_bf16(kQwen4_35bVerifyOffSublayer);
+                        float* const ar_f32_16 =
+                            reinterpret_cast<float*>(args.scratch + kQwen4_35bVerifyOffYprime);
+                        for (uint32_t idx = cta; idx < m_p * 8u; idx += active_grid()) {
+                            const uint32_t m = idx >> 3u;
+                            const uint32_t f = (idx & 7u) * kThreads + p_tid;
+                            const bf16_t* ro_m = routed_out + m * kTopK * kH;
+                            float acc = 0.0f;
+#pragma unroll
+                            for (uint32_t j = 0u; j < kTopK; ++j)
+                                acc = __fmaf_rn(args.verify_ctrl->sel_weight[m][j],
+                                                bf16_ptr(ro_m + j * kH + f), acc);
+                            if (has_shared) {
+                                const float sg = 1.0f / (1.0f + __expf(-args.verify_ctrl->shared_logit[m]));
+                                acc = __fmaf_rn(sg, bf16_ptr(shared_out + m * kH + f), acc);
+                            }
+                            sub_bf16[m * kH + f] = to_bf16(acc);
+                        }
+                        grid_barrier(args.ctrl, s.base_epoch, p_tid);
+                        tp_allreduce_bf16_rows_f32(
+                            args, sub_bf16, ar_f32_16, m_p, s.base_epoch, s, cta, p_tid);
+                        if (!next_has_ple) {
+                            for (uint32_t idx = cta; idx < m_p * kHc; idx += active_grid()) {
+                                const uint32_t m = idx >> 2u;
+                                const uint32_t h = idx & 3u;
+                                const uint32_t b0 = p_tid * 4u;
+                                const uint32_t b1 = b0 + kThreads * 4u;
+                                const float4 sub0 = *reinterpret_cast<const float4*>(ar_f32_16 + m * kH + b0);
+                                const float4 sub1 = *reinterpret_cast<const float4*>(ar_f32_16 + m * kH + b1);
+                                const float sub0_f[4] = {sub0.x, sub0.y, sub0.z, sub0.w};
+                                const float sub1_f[4] = {sub1.x, sub1.y, sub1.z, sub1.w};
+                                const short4_t raw0 = *reinterpret_cast<const short4_t*>(h_cur + m * kW + h * kH + b0);
+                                const short4_t raw1 = *reinterpret_cast<const short4_t*>(h_cur + m * kW + h * kH + b1);
+                                const uint32_t next_pn = next_is_final
+                                    ? args.p_mixer_norm
+                                    : args.layers[li + 1u].p_attn_hc_norm;
+                                const bf16_t* nw =
+                                    static_cast<const bf16_t*>(args.params[next_pn].device_ptr) + h * kH;
+                                const short4_t wv0 = *reinterpret_cast<const short4_t*>(nw + b0);
+                                const short4_t wv1 = *reinterpret_cast<const short4_t*>(nw + b1);
+                                const float inj_h = bf16_ptr(inj + m * 256u + h);
+                                float xv0[4], xv1[4];
+                                short4_t n0, n1;
+#pragma unroll
+                                for (uint32_t j = 0u; j < 4u; ++j) {
+                                    const bf16_t a0 = to_bf16(bf16_short(raw0[j]) + sub0_f[j] * inj_h);
+                                    const bf16_t a1 = to_bf16(bf16_short(raw1[j]) + sub1_f[j] * inj_h);
+                                    n0[j] = static_cast<short>(a0.data);
+                                    n1[j] = static_cast<short>(a1.data);
+                                    xv0[j] = bf16_ptr(&a0);
+                                    xv1[j] = bf16_ptr(&a1);
+                                }
+                                *reinterpret_cast<short4_t*>(h_nxt + m * kW + h * kH + b0) = n0;
+                                *reinterpret_cast<short4_t*>(h_nxt + m * kW + h * kH + b1) = n1;
+                                if (next_is_final && args.wide_hidden_out != nullptr) {
+                                    *reinterpret_cast<short4_t*>(args.wide_hidden_out + m * kW + h * kH + b0) = n0;
+                                    *reinterpret_cast<short4_t*>(args.wide_hidden_out + m * kW + h * kH + b1) = n1;
+                                }
+                                bf16_t* normed = sc_bf16(kQwen4_35bVerifyOffNormed) + m * kW + h * kH;
+                                rmsnorm_2048_from_regs(xv0, xv1, wv0, wv1, normed, b0, b1, args.eps, s, p_tid);
+                                lds_barrier();
+                            }
+                            skip_next_hc_rmsnorm = true;
+                        } else {
+                            for (uint32_t idx = cta; idx < m_p * 8u; idx += active_grid()) {
+                                const uint32_t m = idx >> 3u;
+                                const uint32_t f = (idx & 7u) * kThreads + p_tid;
+                                const float sub_f = ar_f32_16[m * kH + f];
+                                const bf16_t* inj_m = inj + m * 256u;
+#pragma unroll
+                                for (uint32_t h = 0u; h < kHc; ++h) {
+                                    const uint32_t off = m * kW + h * kH + f;
+                                    h_nxt[off] = to_bf16(bf16_ptr(h_cur + off) + sub_f * bf16_ptr(inj_m + h));
+                                }
+                            }
+                            skip_next_hc_rmsnorm = false;
+                        }
+                    } else if (!next_has_ple) {
                         for (uint32_t idx = cta; idx < m_p * kHc; idx += active_grid()) {
                             const uint32_t m = idx >> 2u;
                             const uint32_t h = idx & 3u;
@@ -4176,13 +4322,15 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                     const bool z_split2 =
                         ld.is_gdn &&
                         (args.weights[ld.w_attn1].format != kEncBf16) &&
-                        (args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) &&
+                        (args.weights[ld.w_attn1].rows == kGdnValFeat) &&
                         (args.weights[ld.w_attn1].cols == kH);
-                    total_tasks = (pc == 0u) ? 80u : (ld.is_gdn ? (z_split2 ? 128u : 96u) : 77u);
+                    total_tasks = (pc == 0u) ? 80u
+                        : (ld.is_gdn ? (z_split2 ? (kGdnQkvTasks + 2u * kGdnZTasks) : (kGdnQkvTasks + kGdnZTasks))
+                                     : kQsaPackTasks);
                 } else if (is_moe_shared_p1) {
                     total_tasks = 64u;
                 } else if (is_moe_p1) {
-                    const uint32_t routed_tasks = args.verify_ctrl->unique_count * 8u;
+                    const uint32_t routed_tasks = args.verify_ctrl->unique_count * (2u * kMoeNb);
                     const uint32_t shared_tasks = (ld.w_shared_down_proj != runtime::kNoWeight) ? 16u : 0u;
                     moe_full = routed_tasks;
                     moe_rem = 0u;
@@ -4277,9 +4425,9 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         } else if (ld.is_gdn) {
                             const bool z_split2 =
                                 (args.weights[ld.w_attn1].format != kEncBf16) &&
-                                (args.weights[ld.w_attn1].rows == kQwen4_35bGdnValFeat) &&
+                                (args.weights[ld.w_attn1].rows == kGdnValFeat) &&
                                 (args.weights[ld.w_attn1].cols == kH);
-                            if (task < 64u) {
+                            if (task < kGdnQkvTasks) {
                                 task_w = ld.w_attn0;
                                 task_nb = task;
                                 task_out = reinterpret_cast<bf16_t*>(
@@ -4288,10 +4436,10 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                                 q_base_off = 0u;
                                 kc1 = args.weights[task_w].cols >> 7u;
                             } else if (z_split2) {
-                                const uint32_t u = task - 64u;
-                                const uint32_t sp = u >> 5u;
+                                const uint32_t u = task - kGdnQkvTasks;
+                                const uint32_t sp = u / kGdnZTasks;
                                 task_w = ld.w_attn1;
-                                task_nb = u & 31u;
+                                task_nb = u % kGdnZTasks;
                                 q_base_off = 16u * m_p;
                                 kc0 = sp * 8u;
                                 kc1 = kc0 + 8u;
@@ -4300,7 +4448,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                                 do_rotate = false;
                             } else {
                                 task_w = ld.w_attn1;
-                                task_nb = task - 64u;
+                                task_nb = task - kGdnQkvTasks;
                                 task_out = reinterpret_cast<bf16_t*>(
                                     args.scratch + kQwen4_35bVerifyOffUnion + kQwen4_35bVerifyGdnOffZ);
                                 out_m_stride = kQwen4_35bVerifyGdnTokStride / 2u;
@@ -4309,17 +4457,17 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                             }
                         } else {
                             uint32_t slot_id = 0u, tok_off = 0u;
-                            if (task < 64u) {
+                            if (task < kQsaQTasks) {
                                 task_w = ld.w_attn0; task_nb = task;
                                 tok_off = kQwen4_35bVerifyQsaTokOffQproj; slot_id = 0u;
-                            } else if (task < 68u) {
-                                task_w = ld.w_attn1; task_nb = task - 64u;
+                            } else if (task < kQsaQTasks + kQsaKvTasks) {
+                                task_w = ld.w_attn1; task_nb = task - kQsaQTasks;
                                 tok_off = kQwen4_35bVerifyQsaTokOffKRaw; slot_id = 1u;
-                            } else if (task < 72u) {
-                                task_w = ld.w_attn2; task_nb = task - 68u;
+                            } else if (task < kQsaQTasks + 2u * kQsaKvTasks) {
+                                task_w = ld.w_attn2; task_nb = task - (kQsaQTasks + kQsaKvTasks);
                                 tok_off = kQwen4_35bVerifyQsaTokOffVRaw; slot_id = 2u;
                             } else {
-                                task_w = ld.w_attn4; task_nb = task - 72u;
+                                task_w = ld.w_attn4; task_nb = task - (kQsaQTasks + 2u * kQsaKvTasks);
                                 tok_off = kQwen4_35bVerifyQsaTokOffIdxQk; slot_id = 3u;
                             }
                             task_out = reinterpret_cast<bf16_t*>(
@@ -4358,7 +4506,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                         const uint32_t c_full = s.cfg_moe_full;
                         const uint32_t c_rem = s.cfg_moe_rem;
                         const uint32_t c_rs = s.cfg_moe_routed_split;
-                        const uint32_t routed_tasks = args.verify_ctrl->unique_count * 8u;
+                        const uint32_t routed_tasks = args.verify_ctrl->unique_count * (2u * kMoeNb);
                         const uint32_t shared_tasks = (ld.w_shared_down_proj != runtime::kNoWeight) ? 16u : 0u;
                         const bool shared_first = (shared_tasks + routed_tasks >= 128u);
                         const uint32_t routed_end = (c_rs > 1u) ? (c_full + c_rem * c_rs) : routed_tasks;
@@ -4369,10 +4517,10 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                             const bool is_tail = (c_rs > 1u) && (rtask >= c_full);
                             const uint32_t rel = is_tail ? (rtask - c_full) : 0u;
                             const uint32_t orig_task = is_tail ? (c_full + rel / c_rs) : rtask;
-                            const uint32_t u = orig_task >> 3u;
-                            const uint32_t sub = orig_task & 7u;
-                            const bool is_up = (sub >= 4u);
-                            task_nb = is_up ? (sub - 4u) : sub;
+                            const uint32_t u = orig_task / (2u * kMoeNb);
+                            const uint32_t sub = orig_task % (2u * kMoeNb);
+                            const bool is_up = (sub >= kMoeNb);
+                            task_nb = is_up ? (sub - kMoeNb) : sub;
                             task_m_count = args.verify_ctrl->unique_pair_count[u];
                             task_exp = static_cast<uint32_t>(args.verify_ctrl->unique_expert_id[u]);
                             task_w = is_up ? ld.w_up_experts : ld.w_gate_experts;
@@ -4441,7 +4589,7 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                             const uint32_t pm = args.verify_ctrl->unique_pair_m[u][p_tid];
                             const uint32_t pk = args.verify_ctrl->unique_pair_k[u][p_tid];
                             const uint32_t ps = pm * 8u + pk;
-                            s.u.exl3.q_base_lds[p_tid] = ps * 4u;
+                            s.u.exl3.q_base_lds[p_tid] = ps * kMoeNb;
                             s.u.exl3.in_off_lds[p_tid] = ps * kI;
                             s.u.exl3.out_off_lds[p_tid] = ps * kH;
                         }
@@ -4464,7 +4612,8 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
                 grid_barrier(args.ctrl, s.base_epoch, p_tid);
 
                 if (is_linear && s.cfg_lin_ksplits > 1u) {
-                    if (pc == 9u && s.cfg_lin_n == kH && s.cfg_lin_out_off == kQwen4_35bVerifyOffSublayer) {
+                    if (kTpSize == 1u && pc == 9u && s.cfg_lin_n == kH &&
+                        s.cfg_lin_out_off == kQwen4_35bVerifyOffSublayer) {
                         if (p_tid == 0u) {
                             s.fused_o_proj_splits = s.cfg_lin_ksplits;
                             s.fused_o_proj_w = s.cfg_w_idx;
@@ -4599,6 +4748,12 @@ __device__ __forceinline__ void bm_verify_body(const mcu::McuBatchMtpVerifyArgs&
             } else {
                 ++pc;
             }
+        }
+    }
+    if constexpr (kTpSize == 2u) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u && args.fg_my_flags != nullptr) {
+            tp_st32_sys(args.fg_my_flags + 4u, s.tp_seq);
+            tp_wait_stores();
         }
     }
 }
@@ -4964,13 +5119,15 @@ __device__ __forceinline__ uint4 bm_unpack_8_nibbles_bf16(
         static_cast<uint32_t>(b6) | (static_cast<uint32_t>(b7) << 16u));
 }
 
-__device__ __forceinline__ int32_t bm_reduce_row_argmax(
+__device__ __forceinline__ void bm_reduce_row_argmax_val(
     const float* vals,
     const int32_t* ids,
     uint32_t count,
-    uint32_t lane) {
+    uint32_t lane,
+    float& out_val,
+    int32_t& out_id) {
     float bv = -INFINITY;
-    int32_t bi = 0;
+    int32_t bi = INT32_MAX;
     for (uint32_t i = lane; i < count; i += 32u) {
         const float v = vals[i];
         const int32_t id = ids[i];
@@ -4988,7 +5145,24 @@ __device__ __forceinline__ int32_t bm_reduce_row_argmax(
             bi = oi;
         }
     }
-    return isfinite(bv) && bi != INT32_MAX ? bi : -1;
+    if (isfinite(bv) && bi != INT32_MAX) {
+        out_val = bv;
+        out_id = bi;
+    } else {
+        out_val = -INFINITY;
+        out_id = -1;
+    }
+}
+
+__device__ __forceinline__ int32_t bm_reduce_row_argmax(
+    const float* vals,
+    const int32_t* ids,
+    uint32_t count,
+    uint32_t lane) {
+    float bv = -INFINITY;
+    int32_t bi = -1;
+    bm_reduce_row_argmax_val(vals, ids, count, lane, bv, bi);
+    return bi;
 }
 
 }
@@ -4997,15 +5171,15 @@ __device__ __forceinline__ int32_t bm_reduce_row_argmax(
 
 #define SHELF_BMTP_COOP_WAVES __attribute__((amdgpu_waves_per_eu(12, 12)))
 
-extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
-void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_fp8(const mcu::McuBatchMtpDraftArgs* a) {
+template <uint32_t kTpSize>
+__device__ __forceinline__ void bm_draft_coop_dispatch(const mcu::McuBatchMtpDraftArgs* a) {
     __shared__ uint64_t* counter;
     if (threadIdx.x == 0u) {
         const auto* record = mcu::mcu_chain_rec_ptr();
         counter = mcu::mcu_chain_valid(record) ? record->ctr : nullptr;
     }
     mcu::mcu_chain_wait_1d<true>();
-    bm_draft_fp8_body(*a);
+    bm_draft_fp8_body<kTpSize>(*a);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (bm_vector_u32(threadIdx.x) == 0u && counter != nullptr) {
@@ -5013,7 +5187,17 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_fp8(const mcu::McuBatchMtpDraftArgs
     }
 }
 
-template <KVCacheDType DType, bool kTreeM13 = false>
+extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_fp8(const mcu::McuBatchMtpDraftArgs* a) {
+    bm_draft_coop_dispatch<1u>(a);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_tp2_fp8(const mcu::McuBatchMtpDraftArgs* a) {
+    bm_draft_coop_dispatch<2u>(a);
+}
+
+template <KVCacheDType DType, bool kTreeM13 = false, uint32_t kTpSize = 1u>
 __device__ __forceinline__ void bm_verify_coop_dispatch(const mcu::McuBatchMtpVerifyArgs* a) {
     __shared__ uint64_t* counter;
     if (threadIdx.x == 0u) {
@@ -5021,7 +5205,7 @@ __device__ __forceinline__ void bm_verify_coop_dispatch(const mcu::McuBatchMtpVe
         counter = mcu::mcu_chain_valid(record) ? record->ctr : nullptr;
     }
     mcu::mcu_chain_wait_1d<true>();
-    bm_verify_body<DType, kTreeM13>(*a);
+    bm_verify_body<DType, kTreeM13, kTpSize>(*a);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (bm_vector_u32(threadIdx.x) == 0u && counter != nullptr) {
@@ -5031,32 +5215,47 @@ __device__ __forceinline__ void bm_verify_coop_dispatch(const mcu::McuBatchMtpVe
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_rotg4(const mcu::McuBatchMtpVerifyArgs* a) {
-    bm_verify_coop_dispatch<KVCacheDType::ROTG4, false>(a);
+    bm_verify_coop_dispatch<KVCacheDType::ROTG4, false, 1u>(a);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_bf16(const mcu::McuBatchMtpVerifyArgs* a) {
-    bm_verify_coop_dispatch<KVCacheDType::BF16, false>(a);
+    bm_verify_coop_dispatch<KVCacheDType::BF16, false, 1u>(a);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_fp8(const mcu::McuBatchMtpVerifyArgs* a) {
-    bm_verify_coop_dispatch<KVCacheDType::FP8_E4M3, false>(a);
+    bm_verify_coop_dispatch<KVCacheDType::FP8_E4M3, false, 1u>(a);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tp2_rotg4(const mcu::McuBatchMtpVerifyArgs* a) {
+    bm_verify_coop_dispatch<KVCacheDType::ROTG4, false, 2u>(a);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tp2_bf16(const mcu::McuBatchMtpVerifyArgs* a) {
+    bm_verify_coop_dispatch<KVCacheDType::BF16, false, 2u>(a);
+}
+
+extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
+void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tp2_fp8(const mcu::McuBatchMtpVerifyArgs* a) {
+    bm_verify_coop_dispatch<KVCacheDType::FP8_E4M3, false, 2u>(a);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_rotg4(const mcu::McuBatchMtpVerifyArgs* a) {
-    bm_verify_coop_dispatch<KVCacheDType::ROTG4, true>(a);
+    bm_verify_coop_dispatch<KVCacheDType::ROTG4, true, 1u>(a);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_bf16(const mcu::McuBatchMtpVerifyArgs* a) {
-    bm_verify_coop_dispatch<KVCacheDType::BF16, true>(a);
+    bm_verify_coop_dispatch<KVCacheDType::BF16, true, 1u>(a);
 }
 
 extern "C" __global__ __launch_bounds__(kThreads) SHELF_BMTP_COOP_WAVES
 void shelf_gpu_mcu_qwen4_35b_batch_mtp_verify_tree_m13_fp8(const mcu::McuBatchMtpVerifyArgs* a) {
-    bm_verify_coop_dispatch<KVCacheDType::FP8_E4M3, true>(a);
+    bm_verify_coop_dispatch<KVCacheDType::FP8_E4M3, true, 1u>(a);
 }
 
 extern "C" __global__ __launch_bounds__(128)
@@ -5832,13 +6031,34 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_draft_step(const mcu::McuBatchMtpDraftSte
 
     const uint32_t uc_raw = (a->unique_count != nullptr) ? *a->unique_count : a->max_unique;
     const uint32_t uc = uc_raw < a->max_unique ? uc_raw : a->max_unique;
+    __shared__ float sh_vals[mcu::kBatchMtpMaxSlots];
+    __shared__ int32_t sh_ids[mcu::kBatchMtpMaxSlots];
     for (uint32_t s = warp; s < a->active_slots; s += 8u) {
-        const int32_t tok_raw = (a->sampled_tokens != nullptr)
-            ? a->sampled_tokens[s]
-            : bm_reduce_row_argmax(
-                  a->refine_max_val + static_cast<size_t>(s) * a->max_unique,
-                  a->refine_max_id + static_cast<size_t>(s) * a->max_unique,
-                  uc, lane);
+        float bv = -INFINITY;
+        int32_t bi = -1;
+        if (a->sampled_tokens != nullptr) {
+            bi = a->sampled_tokens[s];
+            bv = 0.0f;
+        } else {
+            bm_reduce_row_argmax_val(
+                a->refine_max_val + static_cast<size_t>(s) * a->max_unique,
+                a->refine_max_id + static_cast<size_t>(s) * a->max_unique,
+                uc, lane, bv, bi);
+            if (bi >= 0) bi += static_cast<int32_t>(a->vocab_col_offset);
+        }
+        if (lane == 0u) {
+            sh_vals[s] = bv;
+            sh_ids[s] = bi;
+        }
+    }
+    lds_barrier();
+    if (a->tp_size == 2u && a->sampled_tokens == nullptr) {
+        tp_mcu_aux_exchange_argmax(
+            a->active_slots, sh_vals, sh_ids,
+            a->tp_my_aux, a->tp_peer_aux, a->tp_my_flags, a->tp_aborted, a->error_word, tid);
+    }
+    for (uint32_t s = warp; s < a->active_slots; s += 8u) {
+        const int32_t tok_raw = sh_ids[s];
         if (lane == 0u) {
             if (tok_raw < 0 && a->error_word) {
                 __scoped_atomic_store_n(as_global(a->error_word),
@@ -6033,20 +6253,36 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
     const uint32_t uc_raw = (a->unique_count != nullptr) ? *a->unique_count : a->max_unique;
     const uint32_t uc = uc_raw < a->max_unique ? uc_raw : a->max_unique;
 
+    __shared__ float sh_vals[mcu::kBatchMtpMaxVerifyRows];
     if (a->sampled_tokens != nullptr) {
         for (uint32_t row = tid; row < total_rows; row += 256u) {
             sh_sampled[row] = a->sampled_tokens[row];
+            sh_vals[row] = 0.0f;
         }
     } else {
         for (uint32_t row = warp; row < total_rows; row += 8u) {
-            const int32_t tok = bm_reduce_row_argmax(
+            float bv = -INFINITY;
+            int32_t tok = -1;
+            bm_reduce_row_argmax_val(
                 a->refine_max_val + static_cast<size_t>(row) * a->max_unique,
                 a->refine_max_id + static_cast<size_t>(row) * a->max_unique,
-                uc, lane);
-            if (lane == 0u) sh_sampled[row] = tok;
+                uc, lane, bv, tok);
+            if (tok >= 0) tok += static_cast<int32_t>(a->vocab_col_offset);
+            if (lane == 0u) {
+                sh_vals[row] = bv;
+                sh_sampled[row] = tok;
+            }
         }
     }
     lds_barrier();
+    if (a->tp_size == 2u && a->sampled_tokens == nullptr) {
+        if (!tp_mcu_aux_exchange_argmax(
+                total_rows, sh_vals, sh_sampled,
+                a->tp_my_aux, a->tp_peer_aux, a->tp_my_flags, a->tp_aborted, nullptr, tid)) {
+            if (tid == 0u && total_rows > 0u) sh_sampled[0] = -1;
+            lds_barrier();
+        }
+    }
 
     if (tid == 0u) {
         auto is_stop = [&](int32_t tok) -> bool {
@@ -6359,7 +6595,8 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_gdn_flush(const mcu::McuBatchMtpGdnFlushA
     const uint32_t layer = blockIdx.z;
     const uint32_t tid = threadIdx.x;
 
-    if (entry < a->count && layer < a->num_gdn_states &&
+    const uint32_t v_head_chk = g_cta >> 2u;
+    if (v_head_chk < a->num_v_heads && entry < a->count && layer < a->num_gdn_states &&
         a->recurrent_base != nullptr && a->compact_delta != nullptr &&
         a->compact_k != nullptr && a->compact_a != nullptr) {
         const uint32_t slot = a->slots[entry];

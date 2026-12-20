@@ -779,6 +779,7 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
          ctx.head_screen_scales != nullptr &&
          ctx.head_screen_mode != ::shelf::kernel::HeadScreenMode::Off &&
          e.payload.exl3.codes == ctx.head_screen_source &&
+         e.output_col_total == 0u &&
          e.payload.exl3.ka == 6u && !e.payload.exl3.half_rate &&
          e.exl3_rate_blocks() == nullptr &&
          rows <= ::shelf::kernel::kHeadScreenMaxRows &&
