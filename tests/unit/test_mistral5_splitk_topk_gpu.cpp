@@ -1,13 +1,13 @@
 #include <shelf/core/memory/types.h>
-#include <shelf/models/mistral5/dsa.h>
-#include <shelf/models/mistral5/gdp.h>
-#include <shelf/models/mistral5/graph.h>
-#include <shelf/models/mistral5/moe.h>
-#include <shelf/models/mistral5/mtp.h>
-#include <shelf/models/mistral5/ops.h>
+#include <shelf/models/mistral5/kernels/dsa.h>
+#include <shelf/models/mistral5/kernels/gdp.h>
+#include <shelf/models/mistral5/state/graph.h>
+#include <shelf/models/mistral5/kernels/moe.h>
+#include <shelf/models/mistral5/kernels/mtp.h>
+#include <shelf/models/mistral5/kernels/ops.h>
 #include <shelf/components/spec/spec_sampling_coupling.h>
-#include <shelf/models/mistral5/residency.h>
-#include <shelf/models/mistral5/tp_team.h>
+#include <shelf/models/mistral5/state/residency.h>
+#include <shelf/models/mistral5/state/tp_team.h>
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>

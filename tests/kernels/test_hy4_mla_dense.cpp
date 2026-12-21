@@ -1,6 +1,6 @@
-#include <shelf/models/hy4_flash/attention.h>
-#include <shelf/models/hy4_flash/linear.h>
-#include <shelf/models/hy4_flash/mla_prefill.h>
+#include <shelf/models/hy4_flash/kernels/attention.h>
+#include <shelf/models/hy4_flash/kernels/linear.h>
+#include <shelf/models/hy4_flash/kernels/mla_prefill.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <hip/hip_runtime.h>

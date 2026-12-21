@@ -1,7 +1,7 @@
 #include "support/test_harness.h"
 
 #include <shelf/models/mistral5/serve_state.h>
-#include <shelf/models/mistral5/tp_team.h>
+#include <shelf/models/mistral5/state/tp_team.h>
 
 #include <cstdint>
 #include <string>

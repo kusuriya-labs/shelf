@@ -2,11 +2,11 @@
 
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/config.h>
-#include <shelf/models/mistral5/graph.h>
-#include <shelf/models/mistral5/mtp.h>
-#include <shelf/models/mistral5/residency.h>
-#include <shelf/models/mistral5/slot_pool.h>
-#include <shelf/models/mistral5/tp_team.h>
+#include <shelf/models/mistral5/state/graph.h>
+#include <shelf/models/mistral5/kernels/mtp.h>
+#include <shelf/models/mistral5/state/residency.h>
+#include <shelf/models/mistral5/state/slot_pool.h>
+#include <shelf/models/mistral5/state/tp_team.h>
 #include <shelf/runtime/inference_backend.h>
 #include <shelf/components/sampling/logit_processor.h>
 #include <shelf/components/spec/speculative_budget.h>

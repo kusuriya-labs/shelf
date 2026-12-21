@@ -1,6 +1,6 @@
 #include <shelf/models/hy4_flash/generate.h>
-#include <shelf/models/hy4_flash/target.h>
-#include <shelf/models/hy4_flash/decoder.h>
+#include <shelf/models/hy4_flash/exec/target.h>
+#include <shelf/models/hy4_flash/exec/decoder.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <algorithm>

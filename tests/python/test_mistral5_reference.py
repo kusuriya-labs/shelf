@@ -42,7 +42,7 @@ def test_mistral5_exl3_rounding_boundary():
     scale = peak / 127.0
     assert (value / scale).round().item() == 64
     assert (value * scale.reciprocal()).round().item() == 63
-    ops = (REPO_ROOT / "src/shelf/models/mistral5/ops.hip").read_text(encoding="utf-8")
+    ops = (REPO_ROOT / "src/shelf/models/mistral5/kernels/ops.hip").read_text(encoding="utf-8")
     assert "kernel::launch_exl3_mul24_rotate_quantize(" in ops
     assert "kernel::launch_exl3_mul24_rotate_quantize_fast(" not in ops
 

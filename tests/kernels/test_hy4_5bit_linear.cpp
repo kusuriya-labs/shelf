@@ -1,6 +1,6 @@
-#include <shelf/models/hy4_flash/absorbed.h>
-#include <shelf/models/hy4_flash/linear.h>
-#include <shelf/models/hy4_flash/persistent.h>
+#include <shelf/models/hy4_flash/kernels/absorbed.h>
+#include <shelf/models/hy4_flash/kernels/linear.h>
+#include <shelf/models/hy4_flash/kernels/persistent.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <hip/hip_runtime.h>

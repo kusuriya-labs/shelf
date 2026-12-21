@@ -1,7 +1,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
-#include <shelf/models/hy4_flash/linear.h>
+#include <shelf/models/hy4_flash/kernels/linear.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <hip/hip_runtime.h>
 

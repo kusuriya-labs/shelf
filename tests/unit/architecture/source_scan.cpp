@@ -479,6 +479,22 @@ void check_family_include_graph(const fs::path& root) {
             ++context.passed;
         }
     }
+    check_include_prefixes({root / "src/apps"},
+                           {"shelf/models/mistral5/state/",
+                            "shelf/models/mistral5/kernels/",
+                            "shelf/models/hy4_flash/state/",
+                            "shelf/models/hy4_flash/kernels/",
+                            "shelf/models/hy4_flash/exec/"});
+    check_include_prefixes({root / "include/shelf/models/mistral5/state"},
+                           {"shelf/models/mistral5/kernels/"});
+    check_include_prefixes({root / "include/shelf/models/hy4_flash/state"},
+                           {"shelf/models/hy4_flash/kernels/",
+                            "shelf/models/hy4_flash/exec/"});
+    check_include_prefixes({root / "src/shelf/models/hy4_flash/state"},
+                           {"shelf/models/hy4_flash/exec/"});
+    check_include_prefixes({root / "include/shelf/models/hy4_flash/kernels",
+                            root / "src/shelf/models/hy4_flash/kernels"},
+                           {"shelf/models/hy4_flash/exec/"});
 }
 
 void check_removed_family_surfaces(const fs::path& root) {

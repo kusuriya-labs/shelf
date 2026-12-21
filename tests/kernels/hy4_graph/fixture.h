@@ -1,9 +1,9 @@
 #pragma once
 
 #include "../../support/hy4_logical_ranks.h"
-#include <shelf/models/hy4_flash/target.h>
+#include <shelf/models/hy4_flash/exec/target.h>
 #include <shelf/models/hy4_flash/generate.h>
-#include <shelf/models/hy4_flash/attention.h>
+#include <shelf/models/hy4_flash/kernels/attention.h>
 #include <fstream>
 #include <algorithm>
 #include <atomic>
@@ -14,7 +14,7 @@
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
-#include <shelf/models/hy4_flash/tp_team.h>
+#include <shelf/models/hy4_flash/exec/tp_team.h>
 
 namespace shelf::hy4 {
 void benchmark_hy4_decode(Residency &gpu);

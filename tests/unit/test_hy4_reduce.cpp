@@ -1,9 +1,9 @@
-#include <shelf/models/hy4_flash/ops.h>
+#include <shelf/models/hy4_flash/kernels/ops.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
-#include <shelf/models/hy4_flash/tp_team.h>
+#include <shelf/models/hy4_flash/exec/tp_team.h>
 #include <bit>
 #include <algorithm>
 

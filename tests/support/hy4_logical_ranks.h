@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/models/hy4_flash/ops.h>
+#include <shelf/models/hy4_flash/kernels/ops.h>
 #include <cstdlib>
 
 namespace shelf::hy4 {

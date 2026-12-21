@@ -11,7 +11,7 @@
 #include <shelf/kernels/fused/exl3/grouped.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/optimized/elementwise.h>
-#include <shelf/models/hy4_flash/linear.h>
+#include <shelf/models/hy4_flash/kernels/linear.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/weights/pinned_host_arena.h>
 #include <cstdlib>

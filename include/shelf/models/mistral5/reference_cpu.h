@@ -1,9 +1,9 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/mistral5/checkpoint.h>
+#include <shelf/models/mistral5/state/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
-#include <shelf/models/mistral5/mtp.h>
+#include <shelf/models/mistral5/kernels/mtp.h>
 #include <shelf/runtime/inference_backend.h>
 
 #include <array>

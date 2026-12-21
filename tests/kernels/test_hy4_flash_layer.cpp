@@ -1,5 +1,5 @@
-#include <shelf/models/hy4_flash/absorbed.h>
-#include <shelf/models/hy4_flash/decoder.h>
+#include <shelf/models/hy4_flash/kernels/absorbed.h>
+#include <shelf/models/hy4_flash/exec/decoder.h>
 #include <shelf/models/hy4_flash/generate.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>

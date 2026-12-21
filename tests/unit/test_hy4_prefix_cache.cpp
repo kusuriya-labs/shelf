@@ -1,6 +1,6 @@
-#include <shelf/models/hy4_flash/ops.h>
+#include <shelf/models/hy4_flash/kernels/ops.h>
 #include <shelf/models/hy4_flash/generate.h>
-#include <shelf/models/hy4_flash/residency.h>
+#include <shelf/models/hy4_flash/state/residency.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>

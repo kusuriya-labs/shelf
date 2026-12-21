@@ -1,4 +1,4 @@
-#include <shelf/models/hy4_flash/checkpoint.h>
+#include <shelf/models/hy4_flash/state/checkpoint.h>
 
 #include <cstdint>
 #include <cstdio>

@@ -1,5 +1,5 @@
-#include "slot_pages.h"
-#include <shelf/models/hy4_flash/decoder.h>
+#include "state/slot_pages.h"
+#include <shelf/models/hy4_flash/exec/decoder.h>
 #include <shelf/kernels/fused/detail/radix_select.h>
 #include <shelf/models/hy4_flash/generate.h>
 #include <shelf/components/spec/spec_sampling_coupling.h>
@@ -10,12 +10,12 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <shelf/models/hy4_flash/tp_team.h>
+#include <shelf/models/hy4_flash/exec/tp_team.h>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
 #include <numeric>
-#include <shelf/models/hy4_flash/target.h>
+#include <shelf/models/hy4_flash/exec/target.h>
 #include <cstring>
 #include <exception>
 #include <deque>

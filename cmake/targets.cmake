@@ -73,10 +73,10 @@ target_link_libraries(shelf_exl3_prefill PRIVATE shelf_core hip::host)
 set_target_properties(shelf_exl3_prefill PROPERTIES POSITION_INDEPENDENT_CODE ON)
 shelf_set_hip_archs(shelf_exl3_prefill)
 
-add_library(shelf_hy4_wmma OBJECT src/shelf/models/hy4_flash/prefill_wmma.hip src/shelf/models/hy4_flash/wmma.hip src/shelf/models/hy4_flash/mla_prefill.hip)
+add_library(shelf_hy4_wmma OBJECT src/shelf/models/hy4_flash/kernels/prefill_wmma.hip src/shelf/models/hy4_flash/kernels/wmma.hip src/shelf/models/hy4_flash/kernels/mla_prefill.hip)
 target_link_libraries(shelf_hy4_wmma PRIVATE shelf_core hip::host)
 set_target_properties(shelf_hy4_wmma PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}" POSITION_INDEPENDENT_CODE ON)
-add_library(shelf_hy4_flash SHARED src/shelf/models/hy4_flash/linear.hip $<TARGET_OBJECTS:shelf_hy4_wmma>)
+add_library(shelf_hy4_flash SHARED src/shelf/models/hy4_flash/kernels/linear.hip $<TARGET_OBJECTS:shelf_hy4_wmma>)
 target_link_libraries(shelf_hy4_flash PRIVATE shelf_core hip::host shelf_exl3_prefill)
 set_target_properties(shelf_hy4_flash PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
 shelf_set_rocm_rpath(shelf_hy4_flash)
@@ -159,15 +159,15 @@ target_link_libraries(shelf_quant_io PUBLIC shelf_core shelf_io shelf_quant_refe
 target_compile_options(shelf_quant_io PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 add_library(shelf_hy4_model STATIC
-    src/shelf/models/hy4_flash/checkpoint.cpp
-    src/shelf/models/hy4_flash/graph.cpp
-    src/shelf/models/hy4_flash/residency.cpp
-    src/shelf/models/hy4_flash/ops.hip
-    src/shelf/models/hy4_flash/attention.hip
-    src/shelf/models/hy4_flash/absorbed.hip
-    src/shelf/models/hy4_flash/engram.hip
-    src/shelf/models/hy4_flash/moe.hip
-    src/shelf/models/hy4_flash/persistent.hip
+    src/shelf/models/hy4_flash/state/checkpoint.cpp
+    src/shelf/models/hy4_flash/state/graph.cpp
+    src/shelf/models/hy4_flash/state/residency.cpp
+    src/shelf/models/hy4_flash/kernels/ops.hip
+    src/shelf/models/hy4_flash/kernels/attention.hip
+    src/shelf/models/hy4_flash/kernels/absorbed.hip
+    src/shelf/models/hy4_flash/exec/engram.hip
+    src/shelf/models/hy4_flash/exec/moe.hip
+    src/shelf/models/hy4_flash/kernels/persistent.hip
     src/shelf/models/hy4_flash/generate.hip
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
@@ -739,16 +739,16 @@ shelf_embed_gpu_mcu_worker_hsaco(
 
 add_library(shelf_mistral5_model STATIC
     src/shelf/models/mistral5/config.cpp
-    src/shelf/models/mistral5/checkpoint.cpp
-    src/shelf/models/mistral5/residency.cpp
-    src/shelf/models/mistral5/ops.hip
-    src/shelf/models/mistral5/gdp.hip
-    src/shelf/models/mistral5/dsa.hip
-    src/shelf/models/mistral5/moe.hip
-    src/shelf/models/mistral5/mtp.hip
-    src/shelf/models/mistral5/tp_team.hip
-    src/shelf/models/mistral5/graph.cpp
-    src/shelf/models/mistral5/slot_pool.cpp
+    src/shelf/models/mistral5/state/checkpoint.cpp
+    src/shelf/models/mistral5/state/residency.cpp
+    src/shelf/models/mistral5/kernels/ops.hip
+    src/shelf/models/mistral5/kernels/gdp.hip
+    src/shelf/models/mistral5/kernels/dsa.hip
+    src/shelf/models/mistral5/kernels/moe.hip
+    src/shelf/models/mistral5/kernels/mtp.hip
+    src/shelf/models/mistral5/state/tp_team.hip
+    src/shelf/models/mistral5/state/graph.cpp
+    src/shelf/models/mistral5/state/slot_pool.cpp
     src/shelf/models/mistral5/backend.cpp
     src/shelf/models/mistral5/reference_cpu.cpp
 )

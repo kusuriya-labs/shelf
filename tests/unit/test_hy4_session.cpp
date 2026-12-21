@@ -1,6 +1,6 @@
-#include <shelf/models/hy4_flash/decoder.h>
+#include <shelf/models/hy4_flash/exec/decoder.h>
 #include <shelf/models/hy4_flash/generate.h>
-#include "shelf/models/hy4_flash/slot_pages.h"
+#include "shelf/models/hy4_flash/state/slot_pages.h"
 #include <algorithm>
 #include <array>
 #include <cstdlib>

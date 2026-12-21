@@ -4,7 +4,6 @@
 #include "stdio_wire.h"
 #include <iterator>
 #include <shelf/models/hy4_flash/cli.h>
-#include <shelf/models/hy4_flash/residency.h>
 #include <shelf/models/hy4_flash/generate.h>
 #include <algorithm>
 #include <iostream>

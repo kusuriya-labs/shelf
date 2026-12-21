@@ -1,5 +1,5 @@
-#include <shelf/models/hy4_flash/routes.h>
-#include <shelf/models/hy4_flash/residency.h>
+#include <shelf/models/hy4_flash/state/routes.h>
+#include <shelf/models/hy4_flash/state/residency.h>
 #include <cstdio>
 #include <limits>
 #include <atomic>

@@ -1,11 +1,11 @@
 #include <shelf/models/mistral5/backend.h>
 
 #include <shelf/models/backend_factory.h>
-#include <shelf/models/mistral5/dsa.h>
-#include <shelf/models/mistral5/gdp.h>
-#include <shelf/models/mistral5/moe.h>
-#include <shelf/models/mistral5/mtp.h>
-#include <shelf/models/mistral5/ops.h>
+#include <shelf/models/mistral5/kernels/dsa.h>
+#include <shelf/models/mistral5/kernels/gdp.h>
+#include <shelf/models/mistral5/kernels/moe.h>
+#include <shelf/models/mistral5/kernels/mtp.h>
+#include <shelf/models/mistral5/kernels/ops.h>
 #include <shelf/components/spec/spec_sampling_coupling.h>
 
 #include <algorithm>

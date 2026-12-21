@@ -1,7 +1,7 @@
 #include "support/mistral5_gather_fixture.h"
 
-#include <shelf/models/mistral5/ops.h>
-#include <shelf/models/mistral5/tp_team.h>
+#include <shelf/models/mistral5/kernels/ops.h>
+#include <shelf/models/mistral5/state/tp_team.h>
 
 #include <algorithm>
 #include <array>

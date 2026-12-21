@@ -3,14 +3,14 @@
 
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/models/mistral5/backend.h>
-#include <shelf/models/mistral5/checkpoint.h>
+#include <shelf/models/mistral5/state/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
-#include <shelf/models/mistral5/graph.h>
-#include <shelf/models/mistral5/moe.h>
-#include <shelf/models/mistral5/mtp.h>
-#include <shelf/models/mistral5/ops.h>
+#include <shelf/models/mistral5/state/graph.h>
+#include <shelf/models/mistral5/kernels/moe.h>
+#include <shelf/models/mistral5/kernels/mtp.h>
+#include <shelf/models/mistral5/kernels/ops.h>
 #include <shelf/models/mistral5/reference_cpu.h>
-#include <shelf/models/mistral5/slot_pool.h>
+#include <shelf/models/mistral5/state/slot_pool.h>
 #include "apps/compute/mistral5_serve_request.h"
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/quantization/exl3/exl3.h>

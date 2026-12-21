@@ -1,7 +1,7 @@
 #include "apps/compute/compute_cli.h"
 #include "support/temp_dir.h"
 
-#include <shelf/models/hy4_flash/residency.h>
+#include <shelf/models/hy4_flash/state/residency.h>
 #include <shelf/models/model_policy.h>
 
 #include <cstdio>
