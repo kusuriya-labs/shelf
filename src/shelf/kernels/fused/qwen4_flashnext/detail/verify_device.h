@@ -403,6 +403,7 @@ __device__ __forceinline__ void hc_down_wmma_m(
                 d1[0] = w1.x; d1[1] = w1.y;
                 __builtin_amdgcn_wave_barrier();
                 const uint8_t* wl_row = wc_lds + lane_low4 * kWLdsStride;
+#if defined(SHELF_GPU_MCU_HSACO)
                 const float sw = f16_bits_to_f32(ws_row[g]);
                 f32x8_t ga{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                 {
@@ -417,6 +418,18 @@ __device__ __forceinline__ void hc_down_wmma_m(
                                               : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
                     ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx1, aw1, ga);
                 }
+#else
+                const short8_t aw0 = load_i8_as_bf16_wmma_frag(wl_row, 0u, k_half);
+                const short8_t aw1 = load_i8_as_bf16_wmma_frag(wl_row, 16u, k_half);
+                const float sw = f16_bits_to_f32(ws_row[g]);
+                const short8_t bx0 = m_ok ? load_bf16_wmma_frag_g(xrow, ks0, k_half)
+                                          : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                const short8_t bx1 = m_ok ? load_bf16_wmma_frag_g(xrow, ks1, k_half)
+                                          : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                f32x8_t ga{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx0, aw0, ga);
+                ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx1, aw1, ga);
+#endif
 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j) acc[j] += ga[j] * sw;
             }
@@ -539,6 +552,7 @@ __device__ __forceinline__ void hc_up_mix_wmma_m(
                 d1[0] = w1.x; d1[1] = w1.y;
                 __builtin_amdgcn_wave_barrier();
                 const uint8_t* wl_row = wc_lds + lane_low4 * kWLdsStride;
+#if defined(SHELF_GPU_MCU_HSACO)
                 const float sw = f16_bits_to_f32(ws_row[g]);
                 f32x8_t ga{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
                 {
@@ -553,6 +567,18 @@ __device__ __forceinline__ void hc_up_mix_wmma_m(
                                               : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
                     ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx1, aw1, ga);
                 }
+#else
+                const short8_t aw0 = load_i8_as_bf16_wmma_frag(wl_row, 0u, k_half);
+                const short8_t aw1 = load_i8_as_bf16_wmma_frag(wl_row, 16u, k_half);
+                const float sw = f16_bits_to_f32(ws_row[g]);
+                const short8_t bx0 = m_ok ? load_bf16_wmma_frag_g(xrow, ks0, k_half)
+                                          : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                const short8_t bx1 = m_ok ? load_bf16_wmma_frag_g(xrow, ks1, k_half)
+                                          : short8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                f32x8_t ga{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx0, aw0, ga);
+                ga = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(bx1, aw1, ga);
+#endif
 #pragma unroll
                 for (uint32_t j = 0u; j < 8u; ++j) acc[j] += ga[j] * sw;
             }
