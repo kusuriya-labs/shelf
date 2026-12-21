@@ -1160,99 +1160,80 @@ Hy4DflyAdaptiveController::Hy4DflyAdaptiveController(int initial_k, int switch_i
         throw std::invalid_argument("Adaptive K の更新間隔または EMA 係数が不正です");
 }
 void Hy4DflyAdaptiveController::reset(int initial_k) {
-    current_k = Residency::resolve_draft_tokens(initial_k);
-    acc_ema = 0.0;
-    rounds = 0;
-    rounds_since_switch = 0;
-    ar_steps_since_switch = 0;
-    switches = 0;
-    suspended_k = -1;
-    probing = false;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    st.reset(Residency::resolve_draft_tokens(initial_k));
+    current_k = st.current_k;
+    acc_ema = st.acc_ema;
+    rounds = st.rounds;
+    rounds_since_switch = st.rounds_since_switch;
+    ar_steps_since_switch = st.ar_steps_since_switch;
+    switches = st.switches;
+    suspended_k = st.suspended_k;
+    probing = st.probing;
 }
 int Hy4DflyAdaptiveController::prepare(int batch_size, bool adaptive, int ar_min) {
-    if (adaptive && ar_min > 0 && batch_size >= ar_min) {
-        if (suspended_k < 0) {
-            suspended_k = current_k;
-            switches += current_k != 0;
-            current_k = 0;
-        }
-    } else if (suspended_k >= 0) {
-        current_k = suspended_k;
-        switches += current_k != 0;
-        suspended_k = -1;
-    }
-    return current_k;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    const int out = st.prepare(batch_size, adaptive, ar_min);
+    current_k = st.current_k;
+    switches = st.switches;
+    suspended_k = st.suspended_k;
+    return out;
 }
 void Hy4DflyAdaptiveController::start_probe() {
-    current_k = min_configured_draft_tokens;
-    ++switches;
-    rounds_since_switch = 0;
-    ar_steps_since_switch = 0;
-    probing = true;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    st.start_probe();
+    current_k = st.current_k;
+    switches = st.switches;
+    rounds_since_switch = st.rounds_since_switch;
+    ar_steps_since_switch = st.ar_steps_since_switch;
+    probing = st.probing;
 }
 int Hy4DflyAdaptiveController::select_k(int current_k, double acc_ema, int batch_size, int ar_min) {
-    if (ar_min > 0 && batch_size >= ar_min)
-        return min_draft_tokens;
-    const bool large_batch = batch_size > 16;
-    const bool high_batch = batch_size >= 16;
-    const bool mid_batch = batch_size >= 8;
-    const double up02 = high_batch ? 1.05 : (mid_batch ? 0.70 : 0.20);
-    const double down02 = high_batch ? 0.85 : (mid_batch ? 0.55 : 0.10);
-    if (current_k == 0)
-        return acc_ema >= up02 ? min_configured_draft_tokens : min_draft_tokens;
-    if (current_k <= min_configured_draft_tokens && acc_ema < down02)
-        return min_draft_tokens;
-    const double up23 = large_batch ? 1.50 : 0.90;
-    const double down23 = large_batch ? 1.20 : 0.70;
-    const double up34 = large_batch ? 2.55 : 1.95;
-    const double down34 = large_batch ? 2.25 : 1.65;
-    if (acc_ema < (current_k <= 2 ? up23 : down23))
-        return 2;
-    if (acc_ema < (current_k <= 3 ? up34 : down34))
-        return 3;
-    const double threshold45 = current_k <= 4 ? 3.35 : 3.05;
-    const int target_k = (large_batch || acc_ema < threshold45) ? 4 : 5;
-    return std::min(current_k + 1, target_k);
+    return runtime::select_adaptive_draft_k(
+        current_k, acc_ema, batch_size, ar_min,
+        {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens});
 }
 int Hy4DflyAdaptiveController::observe(double accepted_per_lane, int batch_size, bool adaptive, int ar_min) {
     if (batch_size < 1 || !std::isfinite(accepted_per_lane) || accepted_per_lane < 0.0 ||
         accepted_per_lane > current_k)
         throw std::invalid_argument("Adaptive K の観測値が不正です");
-    if (rounds_since_switch == 0)
-        acc_ema = accepted_per_lane;
-    else
-        acc_ema += double(ema_alpha) * (accepted_per_lane - acc_ema);
-    ++rounds;
-    ++rounds_since_switch;
-    if (!adaptive || rounds_since_switch < size_t(min_switch_interval))
-        return current_k;
-    int next_k = select_k(current_k, acc_ema, batch_size, ar_min);
-    if (probing) {
-        if (select_k(0, acc_ema, batch_size, ar_min) == 0)
-            next_k = 0;
-        probing = false;
-    }
-    if (next_k != current_k) {
-        current_k = next_k;
-        ++switches;
-        rounds_since_switch = 0;
-        ar_steps_since_switch = 0;
-    }
-    return current_k;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    const int out = st.observe(accepted_per_lane, batch_size, adaptive, ar_min);
+    current_k = st.current_k;
+    acc_ema = st.acc_ema;
+    rounds = st.rounds;
+    rounds_since_switch = st.rounds_since_switch;
+    ar_steps_since_switch = st.ar_steps_since_switch;
+    switches = st.switches;
+    probing = st.probing;
+    return out;
 }
 int Hy4DflyAdaptiveController::observe_ar(int batch_size, bool adaptive, int ar_min) {
     if (batch_size < 1)
         throw std::invalid_argument("Adaptive K のバッチサイズが不正です");
-    if (!adaptive || current_k != min_draft_tokens)
-        return current_k;
-    if (ar_min > 0 && batch_size >= ar_min) {
-        ar_steps_since_switch = 0;
-        return min_draft_tokens;
-    }
-    ++ar_steps_since_switch;
-    if (ar_steps_since_switch >= size_t(ar_probe_interval))
-        start_probe();
-    return current_k;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    const int out = st.observe_ar(batch_size, adaptive, ar_min);
+    current_k = st.current_k;
+    rounds_since_switch = st.rounds_since_switch;
+    ar_steps_since_switch = st.ar_steps_since_switch;
+    switches = st.switches;
+    probing = st.probing;
+    return out;
 }
 
 

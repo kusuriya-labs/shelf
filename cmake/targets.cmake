@@ -103,7 +103,10 @@ target_compile_options(shelf_head_screen PRIVATE -Wall -Wextra -Wpedantic -Werro
 set_target_properties(shelf_head_screen PROPERTIES POSITION_INDEPENDENT_CODE ON)
 shelf_set_hip_archs(shelf_head_screen)
 
-add_library(shelf_spec_budget STATIC src/shelf/runtime/speculative_budget.cpp)
+add_library(shelf_spec_budget STATIC
+    src/shelf/runtime/speculative_budget.cpp
+    src/shelf/runtime/spec_dyn_k.cpp
+)
 target_compile_features(shelf_spec_budget PRIVATE cxx_std_20)
 target_include_directories(shelf_spec_budget PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_options(shelf_spec_budget PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
