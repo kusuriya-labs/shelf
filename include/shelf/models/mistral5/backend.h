@@ -8,6 +8,7 @@
 #include <shelf/models/mistral5/slot_pool.h>
 #include <shelf/models/mistral5/tp_team.h>
 #include <shelf/runtime/inference_backend.h>
+#include <shelf/runtime/logit_processor.h>
 #include <shelf/runtime/speculative_budget.h>
 
 #include <cstdint>
@@ -85,6 +86,9 @@ struct SamplingContext {
 
     Status apply(std::span<float> logits, float penalty,
                  std::span<const std::int32_t> drafts = {}) const;
+    Status apply(std::span<float> logits, float penalty,
+                 std::span<const std::int32_t> drafts,
+                 std::vector<std::uint32_t>& scratch_seen_words) const;
 };
 
 struct BatchDecodeLaneInput {
@@ -273,6 +277,7 @@ private:
     runtime::SpecSessionBudgetState budget_state_{};
     MtpStats mtp_stats_{};
     std::vector<std::int32_t> pending_mtp_tokens_;
+    std::vector<std::uint32_t> logit_scratch_words_;
     std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_keep_counts_{};
     std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_gather_rows_{};
     bool mtp_synced_ = false;

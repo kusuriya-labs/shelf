@@ -241,6 +241,11 @@ int main() {
     scan_clean(root / "src/shelf/runtime/mtp/mtp_drafter.cpp",
                {"allocate_qsa_history", "allocate_ple_conv_history",
                 "restore_rank_qsa", "restore_rank_ple"});
+    for (const auto& file : {root / "include/shelf/runtime/logit_processor.h",
+                             root / "src/shelf/runtime/logit_processor.cpp"}) {
+        scan_clean(file, {"ScheduledRequest", "ScheduledBatch", "Executor",
+                          "ContinuousBatcher", "shelf/models/"});
+    }
     {
         const std::string cmake_text = read_file(root / "cmake/targets.cmake");
         const size_t pos = cmake_text.find("add_library(shelf_inference_execution");

@@ -316,6 +316,7 @@ shelf_add_test(NAME test_spec_sampling_coupling_cpu SOURCE unit/test_spec_sampli
 shelf_add_test(NAME test_spec_drafter SOURCE unit/test_spec_drafter.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_mtp shelf_runtime shelf_inference_state)
 shelf_add_test(NAME test_spec_coordinator SOURCE unit/test_spec_coordinator.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_mtp shelf_runtime shelf_inference_state)
 shelf_add_test(NAME test_speculative_budget SOURCE unit/test_speculative_budget.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_spec_budget)
+shelf_add_test(NAME test_logit_processors_cpu SOURCE unit/test_logit_processors_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_logit_processors)
 shelf_add_test(NAME test_kv_pages SOURCE unit/test_kv_pages.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
 shelf_add_test(NAME test_kv_l2_far_lru_cpu SOURCE unit/test_kv_l2_far_lru_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime shelf_models)
 target_sources(test_kv_l2_far_lru_cpu PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/compute/compute_cli.cpp")

@@ -497,33 +497,20 @@ private:
 }
 
 Status SamplingContext::apply(std::span<float> logits, float penalty,
+                              std::span<const std::int32_t> drafts,
+                              std::vector<std::uint32_t>& scratch_seen_words) const {
+    runtime::LogitProcessRequest req{};
+    req.grammar_bitmask = mask;
+    req.presence_penalty = penalty;
+    req.history_tokens = generated;
+    req.draft_prefix_tokens = drafts;
+    return runtime::apply_logit_processors_host(logits, req, scratch_seen_words);
+}
+
+Status SamplingContext::apply(std::span<float> logits, float penalty,
                               std::span<const std::int32_t> drafts) const {
-    if (!mask.empty()) {
-        if (mask.size() != (logits.size() + 31u) / 32u) {
-            return Status::invalid_argument("mistral5: invalid mask width", __FILE__, __LINE__);
-        }
-        for (std::size_t i = 0; i < logits.size(); ++i) {
-            if (!(mask[i / 32] & (1u << (i % 32)))) logits[i] = -std::numeric_limits<float>::infinity();
-        }
-    }
-    if (penalty != 0.0f) {
-        if (!(penalty >= scheduling::kMinPresencePenalty && penalty <= scheduling::kMaxPresencePenalty)) {
-            return Status::invalid_argument("mistral5: invalid presence penalty", __FILE__, __LINE__);
-        }
-        std::vector<std::uint32_t> seen((logits.size() + 31u) / 32u);
-        for (const auto ids : {generated, drafts}) {
-            for (const auto id : ids) {
-                const auto i = static_cast<std::size_t>(id);
-                if (i >= logits.size()) {
-                    return Status::invalid_argument("mistral5: invalid history token", __FILE__, __LINE__);
-                }
-                const auto bit = 1u << (i % 32);
-                if (!(seen[i / 32] & bit)) logits[i] -= penalty;
-                seen[i / 32] |= bit;
-            }
-        }
-    }
-    return Status::make_ok();
+    std::vector<std::uint32_t> scratch;
+    return apply(logits, penalty, drafts, scratch);
 }
 
 Result<std::int32_t> sample_logits_cpu(
@@ -3903,7 +3890,7 @@ Result<std::int32_t> Executor::prefill_speculative(
             return hip_check(hipStreamSynchronize(rr.stream), "mistral5: prefill logits sync", __FILE__, __LINE__);
         });
         if (!st.ok()) return st;
-        st = context.apply(full_logits, sampling.presence_penalty);
+        st = context.apply(full_logits, sampling.presence_penalty, {}, logit_scratch_words_);
         if (!st.ok()) return st;
         Status sst = runtime::sample_gumbel_coupled_host(
             full_logits.data(), residency_->config.vocab_size, sampling, sample_index, first_tok);
@@ -4007,7 +3994,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
                 return hip_check(hipStreamSynchronize(rr.stream), "mistral5: ar logits sync", __FILE__, __LINE__);
             });
             if (!st.ok()) return st;
-            st = context.apply(full_logits, sampling.presence_penalty);
+            st = context.apply(full_logits, sampling.presence_penalty, {}, logit_scratch_words_);
             if (!st.ok()) return st;
             st = runtime::sample_gumbel_coupled_host(
                 full_logits.data(), vocab, sampling, base_sample_index, next_tok);
@@ -4097,7 +4084,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
             return hip_check(hipStreamSynchronize(rr.stream), "mistral5: mtp logits sync", __FILE__, __LINE__);
         });
         if (!st.ok()) return st;
-        st = context.apply(mtp_logits, sampling.presence_penalty, drafts);
+        st = context.apply(mtp_logits, sampling.presence_penalty, drafts, logit_scratch_words_);
         if (!st.ok()) return st;
         return runtime::sample_gumbel_coupled_host(
             mtp_logits.data(), vocab, sampling,
@@ -4235,7 +4222,8 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
 
         for (std::uint32_t r = 0; r < verify_rows; ++r) {
             st = context.apply(std::span(all_target_logits).subspan(std::size_t(r) * vocab, vocab),
-                               sampling.presence_penalty, std::span(drafts).first(r));
+                               sampling.presence_penalty, std::span(drafts).first(r),
+                               logit_scratch_words_);
             if (!st.ok()) return st;
         }
         runtime::SpecVerifyResult vres{};
@@ -4731,7 +4719,7 @@ Result<std::int32_t> Executor::prefill_slot(
             *last_logits = std::move(full_logits);
             return 0;
         }
-        st = context.apply(full_logits, sampling.presence_penalty);
+        st = context.apply(full_logits, sampling.presence_penalty, {}, logit_scratch_words_);
         if (!st.ok()) return st;
         st = runtime::sample_gumbel_coupled_host(
             full_logits.data(), residency_->config.vocab_size, sampling, sample_index, first_tok);
@@ -4847,7 +4835,8 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
 
         for (std::uint32_t l = 0u; l < B; ++l) {
             float* row_ptr = all_logits.data() + static_cast<std::size_t>(l) * vocab;
-            st = lanes[l].context.apply({row_ptr, vocab}, lanes[l].sampling.presence_penalty);
+            st = lanes[l].context.apply({row_ptr, vocab}, lanes[l].sampling.presence_penalty,
+                                        {}, logit_scratch_words_);
             if (!st.ok()) return st;
             std::int32_t tok = -1;
             st = runtime::sample_gumbel_coupled_host(
@@ -5092,7 +5081,8 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         for (std::uint32_t idx = 0u; idx < M; ++idx) {
             const std::uint32_t l = active_lanes[idx];
             float* row_ptr = mtp_logits.data() + static_cast<std::size_t>(idx) * vocab;
-            Status sst = lanes[l].context.apply({row_ptr, vocab}, lanes[l].sampling.presence_penalty, lane_drafts[l]);
+            Status sst = lanes[l].context.apply({row_ptr, vocab}, lanes[l].sampling.presence_penalty,
+                                                lane_drafts[l], logit_scratch_words_);
             if (!sst.ok()) return sst;
             sst = runtime::sample_gumbel_coupled_host(
                 row_ptr, vocab, lanes[l].sampling,
@@ -5362,7 +5352,8 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             float* rows = all_target_logits.data() + static_cast<std::size_t>(r0) * vocab;
             for (std::uint32_t i = 0; i <= n_d; ++i) {
                 st = lanes[l].context.apply({rows + std::size_t(i) * vocab, vocab},
-                    lanes[l].sampling.presence_penalty, std::span(lane_drafts[l]).first(i));
+                    lanes[l].sampling.presence_penalty, std::span(lane_drafts[l]).first(i),
+                    logit_scratch_words_);
                 if (!st.ok()) return st;
             }
             runtime::SpecVerifyResult vres{};

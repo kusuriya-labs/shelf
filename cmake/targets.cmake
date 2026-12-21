@@ -114,6 +114,17 @@ target_include_directories(shelf_spec_coupling PUBLIC "${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(shelf_spec_coupling PUBLIC shelf_core hip::host)
 target_compile_options(shelf_spec_coupling PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
+add_library(shelf_logit_processors STATIC
+    src/shelf/runtime/logit_processor.cpp
+    src/shelf/runtime/logit_bias.cpp
+    src/shelf/runtime/ja_langmix_guard.cpp
+)
+target_compile_features(shelf_logit_processors PRIVATE cxx_std_20)
+target_include_directories(shelf_logit_processors PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_logit_processors SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
+target_link_libraries(shelf_logit_processors PUBLIC shelf_core shelf_gpu hip::host)
+target_compile_options(shelf_logit_processors PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/checkpoint.cpp
     src/shelf/models/hy4_flash/graph.cpp
@@ -127,7 +138,7 @@ add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/generate.hip
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling)
+target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling shelf_logit_processors)
 set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
 
 if(SHELF_HIP_GRAPH)
@@ -285,8 +296,6 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/batch/device_batch_context.hip
     src/shelf/runtime/decode_backend.cpp
     src/shelf/runtime/dflash2_config.cpp
-    src/shelf/runtime/ja_langmix_guard.cpp
-    src/shelf/runtime/logit_bias.cpp
     src/shelf/runtime/presence_penalty.cpp
     src/shelf/runtime/online_ngram.cpp
     src/shelf/runtime/cvec.hip
@@ -322,7 +331,7 @@ add_library(shelf_runtime STATIC
 target_compile_features(shelf_runtime PRIVATE cxx_std_20)
 target_include_directories(shelf_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_runtime SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_gpu_mcu shelf_kernels_fused shelf_spec_budget shelf_spec_coupling)
+target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_gpu_mcu shelf_kernels_fused shelf_spec_budget shelf_spec_coupling shelf_logit_processors)
 target_compile_options(shelf_runtime PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_runtime)
 
@@ -671,6 +680,7 @@ target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_runtime
     shelf_spec_budget
     shelf_spec_coupling
+    shelf_logit_processors
 )
 target_compile_options(shelf_mistral5_model PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_mistral5_model)
