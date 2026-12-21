@@ -4,6 +4,7 @@
 namespace shelf::kernel {
 
 inline constexpr uint32_t kPagedVerifySplits = 64u;
+inline constexpr uint32_t kPagedVerifySplitsD128 = 128u;
 inline constexpr uint32_t kPagedVerifyPartialFloats = 258u;
 inline constexpr uint32_t kPagedVerifyPartialFloatsD128 = 130u;
 

@@ -1098,21 +1098,68 @@ constexpr uint32_t kSplitWaves = 4u;
 constexpr uint32_t kSplitThreads = kSplitWaves * 32u;
 constexpr uint32_t kHeadDim = 128u;
 constexpr uint32_t kQPerKV = 16u;
-constexpr uint32_t kElemsPerLane = 4u;
-constexpr uint32_t kMaxSplits = 32u;
+constexpr uint32_t kMaxSplits = 128u;
 constexpr uint32_t kPartialStride = kQPerKV * (2u + kHeadDim);
+constexpr float kLog2E = 1.4426950408889634f;
+constexpr float kLn2 = 0.6931471805599453f;
 
-__device__ __forceinline__ float warp_sum_32(float v) {
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    v += __shfl_xor(v, 1, 32);
-    return v;
+using Bf16Frag = short __attribute__((ext_vector_type(8)));
+using F32Acc = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void wave_lds_fence() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
 }
 
-__device__ __forceinline__ float bf16_u16_to_f32(uint16_t h) {
-    return __builtin_bit_cast(float, static_cast<uint32_t>(h) << 16u);
+__device__ __forceinline__ float fast_exp2(float x) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    float y;
+    asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+    return y;
+#else
+    return exp2f(x);
+#endif
+}
+
+__device__ __forceinline__ short pack_bf16(float value) {
+    return __bfloat16_as_short(__float2bfloat16(value));
+}
+
+__device__ __forceinline__ F32Acc wmma_bf16_16x16x16(Bf16Frag a, Bf16Frag b, F32Acc c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ uint32_t fp8_pack4_to_bf16_pair_lo(uint32_t w) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using float2_t = float __attribute__((ext_vector_type(2)));
+    const float2_t lo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), false);
+    const uint32_t u0 = __float_as_uint(lo[0]);
+    const uint32_t u1 = __float_as_uint(lo[1]);
+    return (u0 >> 16u) | (u1 & 0xFFFF0000u);
+#else
+    const uint16_t b0 = __bfloat16_as_ushort(__float2bfloat16(
+        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(w & 0xFFu))));
+    const uint16_t b1 = __bfloat16_as_ushort(__float2bfloat16(
+        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 8u) & 0xFFu))));
+    return static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16u);
+#endif
+}
+
+__device__ __forceinline__ uint32_t fp8_pack4_to_bf16_pair_hi(uint32_t w) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using float2_t = float __attribute__((ext_vector_type(2)));
+    const float2_t hi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), true);
+    const uint32_t u2 = __float_as_uint(hi[0]);
+    const uint32_t u3 = __float_as_uint(hi[1]);
+    return (u2 >> 16u) | (u3 & 0xFFFF0000u);
+#else
+    const uint16_t b2 = __bfloat16_as_ushort(__float2bfloat16(
+        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 16u) & 0xFFu))));
+    const uint16_t b3 = __bfloat16_as_ushort(__float2bfloat16(
+        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(w >> 24u))));
+    return static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16u);
+#endif
 }
 
 __global__ __launch_bounds__(kSplitThreads)
@@ -1124,7 +1171,6 @@ void attention_paged_split_bf16_d128_q16_kernel(
     const uint32_t splits) {
     const uint32_t kv_heads = a.kv_heads;
     const uint32_t page_tokens = a.page_tokens;
-    const float scale = a.scale;
 
     const uint32_t task = blockIdx.x;
     const uint32_t split = task % splits;
@@ -1135,12 +1181,17 @@ void attention_paged_split_bf16_d128_q16_kernel(
 
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
-    const uint32_t wave = tid >> 5;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lo = lane & 15u;
+    const uint32_t hi = lane >> 4u;
 
-    __shared__ float q_lds[kQPerKV * kHeadDim];
-    __shared__ float acc_lds[kSplitWaves * kQPerKV * kHeadDim];
-    __shared__ float m_lds[kSplitWaves * kQPerKV];
-    __shared__ float s_lds[kSplitWaves * kQPerKV];
+    __shared__ union {
+        short q_lds[kQPerKV][kHeadDim];
+        short v_lds[kSplitWaves][64][20];
+        float merge[kSplitWaves][kQPerKV][16];
+    } s;
+    __shared__ float s_m[kSplitWaves][kQPerKV];
+    __shared__ float s_l[kSplitWaves][kQPerKV];
     __shared__ uint32_t row_valid_shared;
     __shared__ uint32_t visible_shared;
     __shared__ uint32_t page_begin_shared;
@@ -1187,128 +1238,193 @@ void attention_paged_split_bf16_d128_q16_kernel(
         static_cast<size_t>((static_cast<size_t>(row) * kv_heads + kv_head) * splits + split) *
             kPartialStride;
 
-    const bf16* q_base = reinterpret_cast<const bf16*>(a.q) +
+    const short* q_base = reinterpret_cast<const short*>(a.q) +
         static_cast<size_t>(row) * a.q_row_stride +
         static_cast<size_t>(kv_head * kQPerKV) * kHeadDim;
-    for (uint32_t e = tid; e < kQPerKV * kHeadDim; e += kSplitThreads) {
-        q_lds[e] = __bfloat162float(q_base[e]);
+    for (uint32_t e = tid; e < (kQPerKV * kHeadDim) / 4u; e += kSplitThreads) {
+        const uint32_t qh = (e * 4u) / kHeadDim;
+        const uint32_t d = (e * 4u) % kHeadDim;
+        *reinterpret_cast<uint2*>(&s.q_lds[qh][d]) =
+            *reinterpret_cast<const uint2*>(q_base + static_cast<size_t>(qh) * kHeadDim + d);
+    }
+    detail::lds_barrier();
+
+    Bf16Frag q_frag[8];
+#pragma unroll
+    for (uint32_t ks = 0u; ks < 8u; ++ks) {
+        const short* qr = &s.q_lds[lo][ks * 16u + hi * 4u];
+        const uint2 qa = *reinterpret_cast<const uint2*>(qr);
+        const uint2 qb = *reinterpret_cast<const uint2*>(qr + 8u);
+        q_frag[ks] = __builtin_bit_cast(Bf16Frag, make_uint4(qa.x, qa.y, qb.x, qb.y));
     }
     detail::lds_barrier();
 
     const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
-    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer;
+    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer + head_off;
     const uint32_t min_pos =
         (a.sliding_window != 0u && visible > a.sliding_window)
             ? (visible - a.sliding_window)
             : 0u;
+    const float scale_log2e = a.scale * kLog2E;
 
-    float run_max[kQPerKV];
-    float run_sum[kQPerKV];
-    float acc[kQPerKV][kElemsPerLane];
-    #pragma unroll
-    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-        run_max[qh] = -FLT_MAX;
-        run_sum[qh] = 0.0f;
-        #pragma unroll
-        for (uint32_t j = 0u; j < kElemsPerLane; ++j) acc[qh][j] = 0.0f;
-    }
-
+    F32Acc o_acc[8]{};
+    float m_run = -FLT_MAX;
+    float l_run = 0.0f;
     uint32_t bad = 0u;
-    const uint32_t d_base = lane * 4u;
-    for (uint32_t page_index = page_begin; page_index < page_end; ++page_index) {
+
+    for (uint32_t page_index = page_begin + wave; page_index < page_end; page_index += kSplitWaves) {
         const uint32_t page = block_table[page_index];
         if (page >= a.num_pages) {
             bad = 1u;
             break;
         }
-        const uint64_t page_base = layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
         const uint32_t page_start = page_index * page_tokens;
-        const uint32_t tokens_here =
-            (visible - page_start < page_tokens) ? (visible - page_start) : page_tokens;
-        for (uint32_t off = wave; off < tokens_here; off += kSplitWaves) {
-            if (page_start + off < min_pos ||
+        const uint64_t page_base = layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
+        for (uint32_t tok_base_in_page = 0u; tok_base_in_page < page_tokens; tok_base_in_page += 16u) {
+            const uint32_t tok_in_page = tok_base_in_page + lo;
+            const uint32_t pos = page_start + tok_in_page;
+            bool tvis = (tok_in_page < page_tokens) && (pos >= min_pos) && (pos < visible);
+            if (tvis && a.block_mask != nullptr &&
                 !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift,
-                                     row, page_start + off))
-                continue;
-            const uint64_t elem = page_base + static_cast<uint64_t>(off) * a.elems_per_token;
-            const uint2 kv_raw = *reinterpret_cast<const uint2*>(k_pool + elem + head_off + d_base);
-            const uint2 vv_raw = *reinterpret_cast<const uint2*>(v_pool + elem + head_off + d_base);
-            const float kf0 = bf16_u16_to_f32(static_cast<uint16_t>(kv_raw.x & 0xFFFFu));
-            const float kf1 = bf16_u16_to_f32(static_cast<uint16_t>(kv_raw.x >> 16u));
-            const float kf2 = bf16_u16_to_f32(static_cast<uint16_t>(kv_raw.y & 0xFFFFu));
-            const float kf3 = bf16_u16_to_f32(static_cast<uint16_t>(kv_raw.y >> 16u));
-            const float vf0 = bf16_u16_to_f32(static_cast<uint16_t>(vv_raw.x & 0xFFFFu));
-            const float vf1 = bf16_u16_to_f32(static_cast<uint16_t>(vv_raw.x >> 16u));
-            const float vf2 = bf16_u16_to_f32(static_cast<uint16_t>(vv_raw.y & 0xFFFFu));
-            const float vf3 = bf16_u16_to_f32(static_cast<uint16_t>(vv_raw.y >> 16u));
-            #pragma unroll
-            for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-                const float* qr = q_lds + qh * kHeadDim + d_base;
-                const float partial = qr[0] * kf0 + qr[1] * kf1 + qr[2] * kf2 + qr[3] * kf3;
-                const float score = warp_sum_32(partial) * scale;
-                const float next_max = fmaxf(run_max[qh], score);
-                const float alpha = __expf(run_max[qh] - next_max);
-                const float weight = __expf(score - next_max);
-                run_sum[qh] = run_sum[qh] * alpha + weight;
-                run_max[qh] = next_max;
-                acc[qh][0] = acc[qh][0] * alpha + weight * vf0;
-                acc[qh][1] = acc[qh][1] * alpha + weight * vf1;
-                acc[qh][2] = acc[qh][2] * alpha + weight * vf2;
-                acc[qh][3] = acc[qh][3] * alpha + weight * vf3;
+                                     row, pos)) {
+                tvis = false;
+            }
+            const uint32_t vis_mask = static_cast<uint32_t>(__ballot(tvis)) & 0xFFFFu;
+            if (vis_mask == 0u) continue;
+            const uint32_t safe_tok =
+                tvis ? tok_in_page : (tok_base_in_page + static_cast<uint32_t>(__ffs(vis_mask) - 1));
+
+            const uint64_t tok_base = page_base + static_cast<uint64_t>(safe_tok) * a.elems_per_token;
+            const short* k_tok = reinterpret_cast<const short*>(k_pool + tok_base);
+            const short* v_tok = reinterpret_cast<const short*>(v_pool + tok_base);
+
+            F32Acc scores{};
+#pragma unroll
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                const short* kp = k_tok + ks * 16u + hi * 4u;
+                const uint2 ka = *reinterpret_cast<const uint2*>(kp);
+                const uint2 kb = *reinterpret_cast<const uint2*>(kp + 8u);
+                const Bf16Frag kf = __builtin_bit_cast(Bf16Frag, make_uint4(ka.x, ka.y, kb.x, kb.y));
+                scores = wmma_bf16_16x16x16(kf, q_frag[ks], scores);
+            }
+
+            float m_tile = -FLT_MAX;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t t = hi * 8u + e;
+                const bool tok_ok = ((vis_mask >> t) & 1u) != 0u;
+                scores[e] = tok_ok ? (scores[e] * scale_log2e) : -FLT_MAX;
+                m_tile = fmaxf(m_tile, scores[e]);
+            }
+            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 16, 32));
+
+            const float m_new = fmaxf(m_run, m_tile);
+            const float alpha = (m_run == m_new) ? 1.0f : fast_exp2(m_run - m_new);
+            float l_sub = 0.0f;
+            short ph_arr[8], pl_arr[8];
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const float p = (scores[e] == -FLT_MAX) ? 0.0f : fast_exp2(scores[e] - m_new);
+                l_sub += p;
+                ph_arr[e] = pack_bf16(p);
+                pl_arr[e] = pack_bf16(p - __bfloat162float(__short_as_bfloat16(ph_arr[e])));
+            }
+            l_run = l_run * alpha + (l_sub + __shfl_xor(l_sub, 16, 32));
+            m_run = m_new;
+#pragma unroll
+            for (uint32_t ns = 0u; ns < 8u; ++ns) o_acc[ns] *= alpha;
+
+            Bf16Frag ph, pl;
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                const int oh = __shfl_xor(static_cast<int>(hi != 0u ? ph_arr[e] : ph_arr[e + 4u]), 16, 32);
+                const int ol = __shfl_xor(static_cast<int>(hi != 0u ? pl_arr[e] : pl_arr[e + 4u]), 16, 32);
+                ph[e] = static_cast<short>(hi != 0u ? oh : ph_arr[e]);
+                ph[4u + e] = static_cast<short>(hi != 0u ? ph_arr[e + 4u] : oh);
+                pl[e] = static_cast<short>(hi != 0u ? ol : pl_arr[e]);
+                pl[4u + e] = static_cast<short>(hi != 0u ? pl_arr[e + 4u] : ol);
+            }
+
+#pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const short* vp = v_tok + h * 64u + hi * 32u;
+#pragma unroll
+                for (uint32_t g = 0u; g < 8u; ++g) {
+                    const uint2 v4 = *reinterpret_cast<const uint2*>(vp + g * 4u);
+                    s.v_lds[wave][hi * 32u + g * 4u + 0u][lo] = static_cast<short>(v4.x & 0xFFFFu);
+                    s.v_lds[wave][hi * 32u + g * 4u + 1u][lo] = static_cast<short>(v4.x >> 16u);
+                    s.v_lds[wave][hi * 32u + g * 4u + 2u][lo] = static_cast<short>(v4.y & 0xFFFFu);
+                    s.v_lds[wave][hi * 32u + g * 4u + 3u][lo] = static_cast<short>(v4.y >> 16u);
+                }
+                wave_lds_fence();
+#pragma unroll
+                for (uint32_t ns = 0u; ns < 4u; ++ns) {
+                    const short* vrow = &s.v_lds[wave][ns * 16u + lo][0];
+                    const uint2 va = *reinterpret_cast<const uint2*>(vrow + hi * 4u);
+                    const uint2 vb = *reinterpret_cast<const uint2*>(vrow + hi * 4u + 8u);
+                    const Bf16Frag vf = __builtin_bit_cast(Bf16Frag, make_uint4(va.x, va.y, vb.x, vb.y));
+                    o_acc[h * 4u + ns] = wmma_bf16_16x16x16(vf, ph, o_acc[h * 4u + ns]);
+                    o_acc[h * 4u + ns] = wmma_bf16_16x16x16(vf, pl, o_acc[h * 4u + ns]);
+                }
+                wave_lds_fence();
             }
         }
     }
 
     if (bad != 0u) {
-        #pragma unroll
-        for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-            run_max[qh] = -FLT_MAX;
-            run_sum[qh] = 0.0f;
-            #pragma unroll
-            for (uint32_t j = 0u; j < kElemsPerLane; ++j) acc[qh][j] = 0.0f;
-        }
+        m_run = -FLT_MAX;
+        l_run = 0.0f;
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 8u; ++ns) o_acc[ns] = F32Acc{};
     }
 
-    if (lane == 0u) {
-        #pragma unroll
-        for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-            m_lds[wave * kQPerKV + qh] = run_max[qh];
-            s_lds[wave * kQPerKV + qh] = run_sum[qh];
-        }
-    }
-    #pragma unroll
-    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-        float* dst = acc_lds + (wave * kQPerKV + qh) * kHeadDim + d_base;
-        dst[0] = acc[qh][0];
-        dst[1] = acc[qh][1];
-        dst[2] = acc[qh][2];
-        dst[3] = acc[qh][3];
+    const float m_nat = (l_run > 0.0f && m_run > -1e30f) ? (m_run * kLn2) : -FLT_MAX;
+    if (hi == 0u) {
+        s_m[wave][lo] = m_nat;
+        s_l[wave][lo] = l_run;
     }
     detail::lds_barrier();
 
-    #pragma unroll
-    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-        const float m0 = m_lds[0u * kQPerKV + qh];
-        const float m1 = m_lds[1u * kQPerKV + qh];
-        const float m2 = m_lds[2u * kQPerKV + qh];
-        const float m3 = m_lds[3u * kQPerKV + qh];
-        const float g = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
-        const float w0 = __expf(m0 - g);
-        const float w1 = __expf(m1 - g);
-        const float w2 = __expf(m2 - g);
-        const float w3 = __expf(m3 - g);
-        if (tid == 0u) {
-            partial_base[qh] = g;
-            partial_base[kQPerKV + qh] = w0 * s_lds[0u * kQPerKV + qh] +
-                                         w1 * s_lds[1u * kQPerKV + qh] +
-                                         w2 * s_lds[2u * kQPerKV + qh] +
-                                         w3 * s_lds[3u * kQPerKV + qh];
+    float m_g = -FLT_MAX;
+#pragma unroll
+    for (uint32_t w = 0u; w < kSplitWaves; ++w) {
+        if (s_l[w][lo] > 0.0f) m_g = fmaxf(m_g, s_m[w][lo]);
+    }
+    const float w_self = (l_run > 0.0f && m_g > -1e30f)
+        ? fast_exp2((m_nat - m_g) * kLog2E)
+        : 0.0f;
+
+    if (wave == 0u && hi == 0u) {
+        float l_g = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < kSplitWaves; ++w) {
+            if (s_l[w][lo] > 0.0f) {
+                l_g += s_l[w][lo] * fast_exp2((s_m[w][lo] - m_g) * kLog2E);
+            }
         }
-        const float total = acc_lds[(0u * kQPerKV + qh) * kHeadDim + tid] * w0 +
-                            acc_lds[(1u * kQPerKV + qh) * kHeadDim + tid] * w1 +
-                            acc_lds[(2u * kQPerKV + qh) * kHeadDim + tid] * w2 +
-                            acc_lds[(3u * kQPerKV + qh) * kHeadDim + tid] * w3;
-        partial_base[2u * kQPerKV + qh * kHeadDim + tid] = total;
+        partial_base[lo] = (l_g > 0.0f) ? m_g : -FLT_MAX;
+        partial_base[kQPerKV + lo] = l_g;
+    }
+
+#pragma unroll
+    for (uint32_t ns = 0u; ns < 8u; ++ns) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            s.merge[wave][lo][hi * 8u + e] = o_acc[ns][e] * w_self;
+        }
+        detail::lds_barrier();
+#pragma unroll
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            const uint32_t idx = tid + pass * 128u;
+            const uint32_t qh = idx >> 4u;
+            const uint32_t d_in_16 = idx & 15u;
+            const float total = s.merge[0][qh][d_in_16] +
+                                s.merge[1][qh][d_in_16] +
+                                s.merge[2][qh][d_in_16] +
+                                s.merge[3][qh][d_in_16];
+            partial_base[2u * kQPerKV + qh * kHeadDim + ns * 16u + d_in_16] = total;
+        }
+        detail::lds_barrier();
     }
 }
 
@@ -1323,7 +1439,6 @@ void attention_paged_split_fp8_d128_q16_kernel(
     const uint32_t splits) {
     const uint32_t kv_heads = a.kv_heads;
     const uint32_t page_tokens = a.page_tokens;
-    const float scale = a.scale;
 
     const uint32_t task = blockIdx.x;
     const uint32_t split = task % splits;
@@ -1334,12 +1449,17 @@ void attention_paged_split_fp8_d128_q16_kernel(
 
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
-    const uint32_t wave = tid >> 5;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lo = lane & 15u;
+    const uint32_t hi = lane >> 4u;
 
-    __shared__ float q_lds[kQPerKV * kHeadDim];
-    __shared__ float acc_lds[kSplitWaves * kQPerKV * kHeadDim];
-    __shared__ float m_lds[kSplitWaves * kQPerKV];
-    __shared__ float s_lds[kSplitWaves * kQPerKV];
+    __shared__ union {
+        short q_lds[kQPerKV][kHeadDim];
+        short v_lds[kSplitWaves][64][20];
+        float merge[kSplitWaves][kQPerKV][16];
+    } s;
+    __shared__ float s_m[kSplitWaves][kQPerKV];
+    __shared__ float s_l[kSplitWaves][kQPerKV];
     __shared__ uint32_t row_valid_shared;
     __shared__ uint32_t visible_shared;
     __shared__ uint32_t page_begin_shared;
@@ -1386,147 +1506,210 @@ void attention_paged_split_fp8_d128_q16_kernel(
         static_cast<size_t>((static_cast<size_t>(row) * kv_heads + kv_head) * splits + split) *
             kPartialStride;
 
-    const bf16* q_base = reinterpret_cast<const bf16*>(a.q) +
+    const short* q_base = reinterpret_cast<const short*>(a.q) +
         static_cast<size_t>(row) * a.q_row_stride +
         static_cast<size_t>(kv_head * kQPerKV) * kHeadDim;
-    for (uint32_t e = tid; e < kQPerKV * kHeadDim; e += kSplitThreads) {
-        q_lds[e] = __bfloat162float(q_base[e]);
+    for (uint32_t e = tid; e < (kQPerKV * kHeadDim) / 4u; e += kSplitThreads) {
+        const uint32_t qh = (e * 4u) / kHeadDim;
+        const uint32_t d = (e * 4u) % kHeadDim;
+        *reinterpret_cast<uint2*>(&s.q_lds[qh][d]) =
+            *reinterpret_cast<const uint2*>(q_base + static_cast<size_t>(qh) * kHeadDim + d);
+    }
+    detail::lds_barrier();
+
+    Bf16Frag q_frag[8];
+#pragma unroll
+    for (uint32_t ks = 0u; ks < 8u; ++ks) {
+        const short* qr = &s.q_lds[lo][ks * 16u + hi * 4u];
+        const uint2 qa = *reinterpret_cast<const uint2*>(qr);
+        const uint2 qb = *reinterpret_cast<const uint2*>(qr + 8u);
+        q_frag[ks] = __builtin_bit_cast(Bf16Frag, make_uint4(qa.x, qa.y, qb.x, qb.y));
     }
     detail::lds_barrier();
 
     const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
-    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer;
+    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer + head_off;
     const size_t scale_layer_base =
-        static_cast<size_t>(a.layer) * a.num_pages * a.page_tokens * a.kv_heads;
+        static_cast<size_t>(a.layer) * a.num_pages * page_tokens * kv_heads;
     const uint32_t min_pos =
         (a.sliding_window != 0u && visible > a.sliding_window)
             ? (visible - a.sliding_window)
             : 0u;
+    const float scale_log2e = a.scale * kLog2E;
 
-    float run_max[kQPerKV];
-    float run_sum[kQPerKV];
-    float acc[kQPerKV][kElemsPerLane];
-    #pragma unroll
-    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-        run_max[qh] = -FLT_MAX;
-        run_sum[qh] = 0.0f;
-        #pragma unroll
-        for (uint32_t j = 0u; j < kElemsPerLane; ++j) acc[qh][j] = 0.0f;
-    }
-
+    F32Acc o_acc[8]{};
+    float m_run = -FLT_MAX;
+    float l_run = 0.0f;
     uint32_t bad = 0u;
-    const uint32_t d_base = lane * 4u;
-    for (uint32_t page_index = page_begin; page_index < page_end; ++page_index) {
+
+    for (uint32_t page_index = page_begin + wave; page_index < page_end; page_index += kSplitWaves) {
         const uint32_t page = block_table[page_index];
         if (page >= a.num_pages) {
             bad = 1u;
             break;
         }
-        const uint64_t page_base = layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
-        const size_t page_scale_base =
-            scale_layer_base + static_cast<size_t>(page) * page_tokens * kv_heads;
         const uint32_t page_start = page_index * page_tokens;
-        const uint32_t tokens_here =
-            (visible - page_start < page_tokens) ? (visible - page_start) : page_tokens;
-        for (uint32_t off = wave; off < tokens_here; off += kSplitWaves) {
-            if (page_start + off < min_pos ||
+        const uint64_t page_base = layer_base + static_cast<uint64_t>(page) * a.elems_per_page;
+        for (uint32_t tok_base_in_page = 0u; tok_base_in_page < page_tokens; tok_base_in_page += 16u) {
+            const uint32_t tok_in_page = tok_base_in_page + lo;
+            const uint32_t pos = page_start + tok_in_page;
+            bool tvis = (tok_in_page < page_tokens) && (pos >= min_pos) && (pos < visible);
+            if (tvis && a.block_mask != nullptr &&
                 !paged_token_visible(a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift,
-                                     row, page_start + off))
-                continue;
-            const uint64_t elem = page_base + static_cast<uint64_t>(off) * a.elems_per_token;
-            const size_t si = page_scale_base + static_cast<size_t>(off) * kv_heads + kv_head;
-            const float k_scale = k_scale_pool[si];
-            const float v_scale = v_scale_pool[si];
-            const uint32_t k_pack = *reinterpret_cast<const uint32_t*>(k_pool + elem + head_off + d_base);
-            const uint32_t v_pack = *reinterpret_cast<const uint32_t*>(v_pool + elem + head_off + d_base);
-#if defined(__gfx1200__) || defined(__gfx1201__)
-            using float2_t = float __attribute__((ext_vector_type(2)));
-            const float2_t klo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(k_pack), false);
-            const float2_t khi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(k_pack), true);
-            const float2_t vlo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(v_pack), false);
-            const float2_t vhi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(v_pack), true);
-            const float kf0 = klo[0], kf1 = klo[1], kf2 = khi[0], kf3 = khi[1];
-            const float vf0 = vlo[0], vf1 = vlo[1], vf2 = vhi[0], vf3 = vhi[1];
-#else
-            const float kf0 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(k_pack & 0xFFu));
-            const float kf1 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((k_pack >> 8u) & 0xFFu));
-            const float kf2 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((k_pack >> 16u) & 0xFFu));
-            const float kf3 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(k_pack >> 24u));
-            const float vf0 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(v_pack & 0xFFu));
-            const float vf1 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((v_pack >> 8u) & 0xFFu));
-            const float vf2 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((v_pack >> 16u) & 0xFFu));
-            const float vf3 = ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(v_pack >> 24u));
-#endif
-            const float ks = k_scale * scale;
-            #pragma unroll
-            for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-                const float* qr = q_lds + qh * kHeadDim + d_base;
-                const float partial = qr[0] * kf0 + qr[1] * kf1 + qr[2] * kf2 + qr[3] * kf3;
-                const float score = warp_sum_32(partial) * ks;
-                const float next_max = fmaxf(run_max[qh], score);
-                const float alpha = __expf(run_max[qh] - next_max);
-                const float weight = __expf(score - next_max);
-                run_sum[qh] = run_sum[qh] * alpha + weight;
-                run_max[qh] = next_max;
-                const float wv = weight * v_scale;
-                acc[qh][0] = acc[qh][0] * alpha + wv * vf0;
-                acc[qh][1] = acc[qh][1] * alpha + wv * vf1;
-                acc[qh][2] = acc[qh][2] * alpha + wv * vf2;
-                acc[qh][3] = acc[qh][3] * alpha + wv * vf3;
+                                     row, pos)) {
+                tvis = false;
+            }
+            const uint32_t vis_mask = static_cast<uint32_t>(__ballot(tvis)) & 0xFFFFu;
+            if (vis_mask == 0u) continue;
+            const uint32_t safe_tok =
+                tvis ? tok_in_page : (tok_base_in_page + static_cast<uint32_t>(__ffs(vis_mask) - 1));
+
+            const uint64_t tok_base = page_base + static_cast<uint64_t>(safe_tok) * a.elems_per_token;
+            const size_t si = scale_layer_base +
+                (static_cast<size_t>(page) * page_tokens + safe_tok) * kv_heads + kv_head;
+            const float k_scale_lo = tvis ? (k_scale_pool[si] * scale_log2e) : 0.0f;
+            const float v_scale_lo = tvis ? v_scale_pool[si] : 0.0f;
+
+            const uint32_t* k_tok = reinterpret_cast<const uint32_t*>(k_pool + tok_base);
+            const uint32_t* v_tok = reinterpret_cast<const uint32_t*>(v_pool + tok_base);
+
+            F32Acc scores{};
+#pragma unroll
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                const uint32_t ka = k_tok[ks * 4u + hi];
+                const uint32_t kb = k_tok[ks * 4u + 2u + hi];
+                const uint4 kpack = make_uint4(
+                    fp8_pack4_to_bf16_pair_lo(ka),
+                    fp8_pack4_to_bf16_pair_hi(ka),
+                    fp8_pack4_to_bf16_pair_lo(kb),
+                    fp8_pack4_to_bf16_pair_hi(kb));
+                const Bf16Frag kf = __builtin_bit_cast(Bf16Frag, kpack);
+                scores = wmma_bf16_16x16x16(kf, q_frag[ks], scores);
+            }
+
+            float vs_t[8];
+            float m_tile = -FLT_MAX;
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const uint32_t t = hi * 8u + e;
+                const float ks_t = __shfl(k_scale_lo, static_cast<int>(t), 32);
+                vs_t[e] = __shfl(v_scale_lo, static_cast<int>(t), 32);
+                const bool tok_ok = ((vis_mask >> t) & 1u) != 0u;
+                scores[e] = tok_ok ? (scores[e] * ks_t) : -FLT_MAX;
+                m_tile = fmaxf(m_tile, scores[e]);
+            }
+            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 16, 32));
+
+            const float m_new = fmaxf(m_run, m_tile);
+            const float alpha = (m_run == m_new) ? 1.0f : fast_exp2(m_run - m_new);
+            float l_sub = 0.0f;
+            short ph_arr[8], pl_arr[8];
+#pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const float p = (scores[e] == -FLT_MAX) ? 0.0f : fast_exp2(scores[e] - m_new);
+                l_sub += p;
+                const float pv = p * vs_t[e];
+                ph_arr[e] = pack_bf16(pv);
+                pl_arr[e] = pack_bf16(pv - __bfloat162float(__short_as_bfloat16(ph_arr[e])));
+            }
+            l_run = l_run * alpha + (l_sub + __shfl_xor(l_sub, 16, 32));
+            m_run = m_new;
+#pragma unroll
+            for (uint32_t ns = 0u; ns < 8u; ++ns) o_acc[ns] *= alpha;
+
+            Bf16Frag ph, pl;
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                const int oh = __shfl_xor(static_cast<int>(hi != 0u ? ph_arr[e] : ph_arr[e + 4u]), 16, 32);
+                const int ol = __shfl_xor(static_cast<int>(hi != 0u ? pl_arr[e] : pl_arr[e + 4u]), 16, 32);
+                ph[e] = static_cast<short>(hi != 0u ? oh : ph_arr[e]);
+                ph[4u + e] = static_cast<short>(hi != 0u ? ph_arr[e + 4u] : oh);
+                pl[e] = static_cast<short>(hi != 0u ? ol : pl_arr[e]);
+                pl[4u + e] = static_cast<short>(hi != 0u ? pl_arr[e + 4u] : ol);
+            }
+
+#pragma unroll
+            for (uint32_t h = 0u; h < 2u; ++h) {
+                const uint32_t* vp = v_tok + h * 16u + hi * 8u;
+#pragma unroll
+                for (uint32_t g = 0u; g < 8u; ++g) {
+                    const uint32_t vpack = vp[g];
+                    const uint32_t p01 = fp8_pack4_to_bf16_pair_lo(vpack);
+                    const uint32_t p23 = fp8_pack4_to_bf16_pair_hi(vpack);
+                    s.v_lds[wave][hi * 32u + g * 4u + 0u][lo] = static_cast<short>(p01 & 0xFFFFu);
+                    s.v_lds[wave][hi * 32u + g * 4u + 1u][lo] = static_cast<short>(p01 >> 16u);
+                    s.v_lds[wave][hi * 32u + g * 4u + 2u][lo] = static_cast<short>(p23 & 0xFFFFu);
+                    s.v_lds[wave][hi * 32u + g * 4u + 3u][lo] = static_cast<short>(p23 >> 16u);
+                }
+                wave_lds_fence();
+#pragma unroll
+                for (uint32_t ns = 0u; ns < 4u; ++ns) {
+                    const short* vrow = &s.v_lds[wave][ns * 16u + lo][0];
+                    const uint2 va = *reinterpret_cast<const uint2*>(vrow + hi * 4u);
+                    const uint2 vb = *reinterpret_cast<const uint2*>(vrow + hi * 4u + 8u);
+                    const Bf16Frag vf = __builtin_bit_cast(Bf16Frag, make_uint4(va.x, va.y, vb.x, vb.y));
+                    o_acc[h * 4u + ns] = wmma_bf16_16x16x16(vf, ph, o_acc[h * 4u + ns]);
+                    o_acc[h * 4u + ns] = wmma_bf16_16x16x16(vf, pl, o_acc[h * 4u + ns]);
+                }
+                wave_lds_fence();
             }
         }
     }
 
     if (bad != 0u) {
-        #pragma unroll
-        for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-            run_max[qh] = -FLT_MAX;
-            run_sum[qh] = 0.0f;
-            #pragma unroll
-            for (uint32_t j = 0u; j < kElemsPerLane; ++j) acc[qh][j] = 0.0f;
-        }
+        m_run = -FLT_MAX;
+        l_run = 0.0f;
+#pragma unroll
+        for (uint32_t ns = 0u; ns < 8u; ++ns) o_acc[ns] = F32Acc{};
     }
 
-    if (lane == 0u) {
-        #pragma unroll
-        for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-            m_lds[wave * kQPerKV + qh] = run_max[qh];
-            s_lds[wave * kQPerKV + qh] = run_sum[qh];
-        }
-    }
-    #pragma unroll
-    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-        float* dst = acc_lds + (wave * kQPerKV + qh) * kHeadDim + d_base;
-        dst[0] = acc[qh][0];
-        dst[1] = acc[qh][1];
-        dst[2] = acc[qh][2];
-        dst[3] = acc[qh][3];
+    const float m_nat = (l_run > 0.0f && m_run > -1e30f) ? (m_run * kLn2) : -FLT_MAX;
+    if (hi == 0u) {
+        s_m[wave][lo] = m_nat;
+        s_l[wave][lo] = l_run;
     }
     detail::lds_barrier();
 
-    #pragma unroll
-    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-        const float m0 = m_lds[0u * kQPerKV + qh];
-        const float m1 = m_lds[1u * kQPerKV + qh];
-        const float m2 = m_lds[2u * kQPerKV + qh];
-        const float m3 = m_lds[3u * kQPerKV + qh];
-        const float g = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
-        const float w0 = __expf(m0 - g);
-        const float w1 = __expf(m1 - g);
-        const float w2 = __expf(m2 - g);
-        const float w3 = __expf(m3 - g);
-        if (tid == 0u) {
-            partial_base[qh] = g;
-            partial_base[kQPerKV + qh] = w0 * s_lds[0u * kQPerKV + qh] +
-                                         w1 * s_lds[1u * kQPerKV + qh] +
-                                         w2 * s_lds[2u * kQPerKV + qh] +
-                                         w3 * s_lds[3u * kQPerKV + qh];
+    float m_g = -FLT_MAX;
+#pragma unroll
+    for (uint32_t w = 0u; w < kSplitWaves; ++w) {
+        if (s_l[w][lo] > 0.0f) m_g = fmaxf(m_g, s_m[w][lo]);
+    }
+    const float w_self = (l_run > 0.0f && m_g > -1e30f)
+        ? fast_exp2((m_nat - m_g) * kLog2E)
+        : 0.0f;
+
+    if (wave == 0u && hi == 0u) {
+        float l_g = 0.0f;
+#pragma unroll
+        for (uint32_t w = 0u; w < kSplitWaves; ++w) {
+            if (s_l[w][lo] > 0.0f) {
+                l_g += s_l[w][lo] * fast_exp2((s_m[w][lo] - m_g) * kLog2E);
+            }
         }
-        const float total = acc_lds[(0u * kQPerKV + qh) * kHeadDim + tid] * w0 +
-                            acc_lds[(1u * kQPerKV + qh) * kHeadDim + tid] * w1 +
-                            acc_lds[(2u * kQPerKV + qh) * kHeadDim + tid] * w2 +
-                            acc_lds[(3u * kQPerKV + qh) * kHeadDim + tid] * w3;
-        partial_base[2u * kQPerKV + qh * kHeadDim + tid] = total;
+        partial_base[lo] = (l_g > 0.0f) ? m_g : -FLT_MAX;
+        partial_base[kQPerKV + lo] = l_g;
+    }
+
+#pragma unroll
+    for (uint32_t ns = 0u; ns < 8u; ++ns) {
+#pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            s.merge[wave][lo][hi * 8u + e] = o_acc[ns][e] * w_self;
+        }
+        detail::lds_barrier();
+#pragma unroll
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            const uint32_t idx = tid + pass * 128u;
+            const uint32_t qh = idx >> 4u;
+            const uint32_t d_in_16 = idx & 15u;
+            const float total = s.merge[0][qh][d_in_16] +
+                                s.merge[1][qh][d_in_16] +
+                                s.merge[2][qh][d_in_16] +
+                                s.merge[3][qh][d_in_16];
+            partial_base[2u * kQPerKV + qh * kHeadDim + ns * 16u + d_in_16] = total;
+        }
+        detail::lds_barrier();
     }
 }
 
@@ -1537,15 +1720,22 @@ void attention_paged_split_reduce_d128_q16_kernel(
     const uint32_t splits,
     void* __restrict__ out_base) {
     const uint32_t kv_heads = a.kv_heads;
+    const uint32_t q_heads = a.q_heads;
     const uint32_t task = blockIdx.x;
-    const uint32_t row = task / kv_heads;
-    const uint32_t kv_head = task % kv_heads;
-    const uint32_t tid = threadIdx.x;
+    const uint32_t row = task / q_heads;
+    const uint32_t q_head = task % q_heads;
     if (row >= a.rows) return;
 
-    __shared__ float g_lds[kQPerKV];
-    __shared__ float sum_lds[kQPerKV];
-    __shared__ float wgt_lds[kQPerKV * kMaxSplits];
+    const uint32_t kv_head = q_head / kQPerKV;
+    const uint32_t qh = q_head % kQPerKV;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ float wgt_lds[kMaxSplits];
+    __shared__ float w_max[4];
+    __shared__ float w_sum[4];
+    __shared__ float sum_total_lds;
     __shared__ uint32_t row_valid_shared;
 
     if (tid == 0u) {
@@ -1559,43 +1749,59 @@ void attention_paged_split_reduce_d128_q16_kernel(
         static_cast<size_t>((static_cast<size_t>(row) * kv_heads + kv_head) * splits) *
             kPartialStride;
 
-    if (tid < kQPerKV) {
-        const uint32_t qh = tid;
-        float g = -FLT_MAX;
-        for (uint32_t s = 0u; s < splits; ++s) {
-            g = fmaxf(g, base[static_cast<uint64_t>(s) * kPartialStride + qh]);
-        }
-        g_lds[qh] = g;
-        float sum_total = 0.0f;
-        for (uint32_t s = 0u; s < splits; ++s) {
-            const float m_s = base[static_cast<uint64_t>(s) * kPartialStride + qh];
-            const float w_s = __expf(m_s - g);
-            wgt_lds[qh * kMaxSplits + s] = w_s;
-            sum_total += w_s * base[static_cast<uint64_t>(s) * kPartialStride + kQPerKV + qh];
-        }
-        sum_lds[qh] = sum_total;
+    float m_s = -FLT_MAX;
+    float l_s = 0.0f;
+    if (tid < splits) {
+        const uint64_t off = static_cast<uint64_t>(tid) * kPartialStride;
+        m_s = base[off + qh];
+        l_s = base[off + kQPerKV + qh];
+    }
+    float local_m = (l_s > 0.0f && m_s > -1e30f) ? m_s : -FLT_MAX;
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 16, 32));
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 8, 32));
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 4, 32));
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 2, 32));
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 1, 32));
+    if (lane == 0u) w_max[wave] = local_m;
+    detail::lds_barrier();
+
+    const float g = fmaxf(fmaxf(w_max[0], w_max[1]), fmaxf(w_max[2], w_max[3]));
+    const float w_s = (tid < splits && l_s > 0.0f && m_s > -1e30f && g > -1e30f)
+        ? fast_exp2((m_s - g) * kLog2E)
+        : 0.0f;
+    if (tid < splits) wgt_lds[tid] = w_s;
+    float l_part = l_s * w_s;
+    l_part += __shfl_xor(l_part, 16, 32);
+    l_part += __shfl_xor(l_part, 8, 32);
+    l_part += __shfl_xor(l_part, 4, 32);
+    l_part += __shfl_xor(l_part, 2, 32);
+    l_part += __shfl_xor(l_part, 1, 32);
+    if (lane == 0u) w_sum[wave] = l_part;
+    detail::lds_barrier();
+    if (tid == 0u) {
+        sum_total_lds = w_sum[0] + w_sum[1] + w_sum[2] + w_sum[3];
     }
     detail::lds_barrier();
 
-    const uint32_t q_head0 = kv_head * kQPerKV;
-    #pragma unroll
-    for (uint32_t qh = 0u; qh < kQPerKV; ++qh) {
-        const float sum_total = sum_lds[qh];
-        if (sum_total <= 0.0f) continue;
-        float total = 0.0f;
-        for (uint32_t s = 0u; s < splits; ++s) {
-            total += wgt_lds[qh * kMaxSplits + s] *
-                     base[static_cast<uint64_t>(s) * kPartialStride + 2u * kQPerKV + qh * kHeadDim + tid];
+    const float sum_total = sum_total_lds;
+    if (sum_total <= 0.0f) return;
+
+    float total = 0.0f;
+    const float* o_base = base + 2u * kQPerKV + qh * kHeadDim + tid;
+    for (uint32_t s_idx = 0u; s_idx < splits; ++s_idx) {
+        const float w = wgt_lds[s_idx];
+        if (w != 0.0f) {
+            total = fmaf(o_base[static_cast<uint64_t>(s_idx) * kPartialStride], w, total);
         }
-        const float result = total / sum_total;
-        const uint64_t out_off =
-            static_cast<uint64_t>(row) * a.output_row_stride +
-            static_cast<uint64_t>(q_head0 + qh) * kHeadDim + tid;
-        if (a.output_dtype == PagedAttentionOutputDType::F32) {
-            reinterpret_cast<float*>(out_base)[out_off] = result;
-        } else {
-            reinterpret_cast<bf16*>(out_base)[out_off] = __float2bfloat16(result);
-        }
+    }
+    const float result = total / sum_total;
+    const uint64_t out_off =
+        static_cast<uint64_t>(row) * a.output_row_stride +
+        static_cast<uint64_t>(q_head) * kHeadDim + tid;
+    if (a.output_dtype == PagedAttentionOutputDType::F32) {
+        reinterpret_cast<float*>(out_base)[out_off] = result;
+    } else {
+        reinterpret_cast<bf16*>(out_base)[out_off] = __float2bfloat16(result);
     }
 }
 
@@ -1619,7 +1825,8 @@ hipError_t launch_attention_paged_bf16_split(
     if (common.page_tokens == 0u || common.block_table_stride == 0u || common.num_pages == 0u)
         return hipErrorInvalidValue;
     const bool d128_q16 = common.head_dim == 128u && q_per_kv == 16u;
-    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u && !(d128_q16 && splits == 32u)))
+    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u &&
+        !(d128_q16 && (splits == 32u || splits == 64u || splits == 128u))))
         return hipErrorInvalidValue;
     if (common.q == nullptr || common.output == nullptr ||
         common.row_sequence_slots == nullptr || common.row_positions == nullptr ||
@@ -1697,14 +1904,15 @@ hipError_t launch_attention_paged_bf16_split_reduce(
     if (!paged_attention_bf16_split_supports(q_per_kv, common.head_dim))
         return hipErrorInvalidValue;
     const bool d128_q16 = common.head_dim == 128u && q_per_kv == 16u;
-    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u && !(d128_q16 && splits == 32u)))
+    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u &&
+        !(d128_q16 && (splits == 32u || splits == 64u || splits == 128u))))
         return hipErrorInvalidValue;
     if (common.output == nullptr || common.row_sequence_slots == nullptr ||
         common.row_positions == nullptr)
         return hipErrorInvalidValue;
     const PagedAttentionCommonArgs a = common;
     if (d128_q16) {
-        const uint64_t grid_x = static_cast<uint64_t>(common.rows) * common.kv_heads;
+        const uint64_t grid_x = static_cast<uint64_t>(common.rows) * common.q_heads;
         if (grid_x == 0u) return hipErrorInvalidValue;
         v_decode_d128_q16::attention_paged_split_reduce_d128_q16_kernel
             <<<dim3(static_cast<uint32_t>(grid_x)), kSplitThreads, 0, stream>>>(
@@ -2950,7 +3158,8 @@ hipError_t launch_attention_paged_fp8_split(
     if (common.page_tokens == 0u || common.block_table_stride == 0u || common.num_pages == 0u)
         return hipErrorInvalidValue;
     const bool d128_q16 = common.head_dim == 128u && q_per_kv == 16u;
-    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u && !(d128_q16 && splits == 32u)))
+    if (partials == nullptr || (splits != 2u && splits != 4u && splits != 8u && splits != 16u &&
+        !(d128_q16 && (splits == 32u || splits == 64u || splits == 128u))))
         return hipErrorInvalidValue;
     if (common.q == nullptr || common.output == nullptr ||
         common.row_sequence_slots == nullptr || common.row_positions == nullptr ||

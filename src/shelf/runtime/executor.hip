@@ -1610,7 +1610,11 @@ Result<PendingBatch> submit_co_batch(
     const bool compact_history = options.gdn_spec_history.conv_history != nullptr &&
         options.gdn_compact.delta != nullptr && options.gdn_compact.k != nullptr &&
         options.gdn_compact.a != nullptr;
+    const bool has_gdn_states =
+        executor.gdn_state_pool != nullptr &&
+        executor.gdn_state_pool->layout().num_gdn_states != 0u;
     const bool spec_verify_without_history =
+        has_gdn_states &&
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         options.gdn_spec_history.recurrent_history == nullptr && !compact_history;
     const bool dflash_target =
@@ -1647,7 +1651,7 @@ Result<PendingBatch> submit_co_batch(
          options.tree_row_parent != nullptr && options.rope_positions != nullptr);
     const bool dflash_verify = dflash_target && verify_graph;
     const bool dflash_verify_rows_supported =
-        !dflash_verify || N == 4u || N == 8u || N == 10u || N == 16u;
+        !dflash_verify || (N >= 2u && N <= 16u);
     const bool use_batch_graph_cache =
         !dflash_verify &&
         (R > 1u || sslot != 0u ||
@@ -1824,7 +1828,7 @@ Result<PendingBatch> submit_co_batch(
     };
     bool mega_invalidated_to_standard = false;
     if (graph_slot_idx >= 0) {
-        const uint32_t verify_shape = N == 4u ? 0u : N == 8u ? 1u : N == 10u ? 2u : 3u;
+        const uint32_t verify_shape = (N >= 2u && N <= 16u) ? (N - 2u) : 0u;
         const uint32_t verify_slot = 2u * verify_shape + (prep.num_stochastic_outputs != 0u);
         GraphCacheSlot* gslot_check = dflash_verify
             ? &executor.dflash_verify_graph_cache[verify_slot]
@@ -2197,7 +2201,7 @@ Result<PendingBatch> submit_co_batch(
         const int gslot_idx = graph_slot_idx;
         if (gslot_idx >= 0) {
             const uint32_t sampling_top_k = prep.stochastic_topk_eligible ? prep.stochastic_top_k : 0u;
-            const uint32_t verify_shape = N == 4u ? 0u : N == 8u ? 1u : N == 10u ? 2u : 3u;
+            const uint32_t verify_shape = (N >= 2u && N <= 16u) ? (N - 2u) : 0u;
             const uint32_t verify_slot = 2u * verify_shape + (prep.num_stochastic_outputs != 0u);
             const uint8_t graph_sampled_ids_only = static_cast<uint8_t>(batch.sampled_ids_only);
             const void* const graph_token_dev =
