@@ -1374,6 +1374,13 @@ __device__ __forceinline__ double mistral5_sampling_weight(
     return exp(static_cast<double>(value - lmax) * inv_temp);
 }
 
+__device__ __forceinline__ double mistral5_sampling_weight_exact(
+    float value, float lmax, double inv_temp) {
+    const float delta = value - lmax;
+    if (delta == 0.0f) return 1.0;
+    return exp(static_cast<double>(delta) * inv_temp);
+}
+
 __device__ __forceinline__ double mistral5_sampling_weight_fast(
     float value, float lmax, double inv_temp) {
     const float delta = value - lmax;
@@ -1797,7 +1804,7 @@ __global__ void __launch_bounds__(128) mistral5_top_p_radix_val_hist_f32_stage1_
         const std::uint32_t key = mistral5_sampling_key(v);
         if ((key & mask) != prefix) continue;
         const std::uint32_t digit = (key >> shift) & 15u;
-        s_mass[digit][tid] += mistral5_sampling_weight_fast(v, lmax, inv_temp);
+        s_mass[digit][tid] += mistral5_sampling_weight_exact(v, lmax, inv_temp);
         atomicAdd(&s_cnt[digit], 1u);
         atomicMin(&s_min_key[digit], key);
         atomicMax(&s_max_key[digit], key);
@@ -2058,7 +2065,7 @@ __global__ void __launch_bounds__(128) mistral5_top_p_sample_f32_kernel(
             const std::uint32_t key = mistral5_sampling_key(value);
             if ((key & mask) != s_prefix) continue;
             const std::uint32_t digit = (key >> shift) & 15u;
-            s_mass[digit][tid] += mistral5_sampling_weight_fast(value, lmax, inv_temp);
+            s_mass[digit][tid] += mistral5_sampling_weight_exact(value, lmax, inv_temp);
             atomicAdd(&s_bin_cnt[digit], 1u);
             atomicMin(&s_min_key[digit], key);
             atomicMax(&s_max_key[digit], key);

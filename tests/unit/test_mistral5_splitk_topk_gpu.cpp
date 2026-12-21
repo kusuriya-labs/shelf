@@ -1533,6 +1533,187 @@ int test_gpu_top_p_distributed(TestCtx& ctx, hipStream_t stream) {
     ctx.check(!sample_rows_top_p_distributed(tp2_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out).ok(),
               "dist_top_p: rejects +Inf on peer rank");
 
+    // Audit regression: shard partition validation (gap/overlap) and half-empty precomputed spans.
+    {
+        const std::array<TopPDistributedRankView, 2u> gap_views{{
+            TopPDistributedRankView{0, stream, d_r0, kHalf - 1u, 0u,
+                                    d_sc0, kMistral5TopPScratchBytes,
+                                    h_st0, kMistral5TopPHostStagingBytes},
+            TopPDistributedRankView{0, stream, d_r1, kHalf, kHalf,
+                                    d_sc1, kMistral5TopPScratchBytes,
+                                    h_st1, kMistral5TopPHostStagingBytes}
+        }};
+        const std::array<TopPDistributedRankView, 2u> overlap_views{{
+            TopPDistributedRankView{0, stream, d_r0, kHalf, 0u,
+                                    d_sc0, kMistral5TopPScratchBytes,
+                                    h_st0, kMistral5TopPHostStagingBytes},
+            TopPDistributedRankView{0, stream, d_r1, kHalf, kHalf - 1u,
+                                    d_sc1, kMistral5TopPScratchBytes,
+                                    h_st1, kMistral5TopPHostStagingBytes}
+        }};
+        ctx.check(!sample_rows_top_p_distributed(gap_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out).ok(),
+                  "dist_top_p: rejects shard gap");
+        ctx.check(!sample_rows_top_p_distributed(overlap_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out).ok(),
+                  "dist_top_p: rejects shard overlap");
+        const std::array<float, 1u> only_lmax{0.0f};
+        ctx.check(!sample_rows_top_p_distributed(
+                      tp2_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out, only_lmax, {}).ok(),
+                  "dist_top_p: rejects precomputed_lmax without precomputed_first_id");
+    }
+
+    // Audit regression: extreme temperatures, -34/-56 tail boundary near top_p,
+    // subnormals / -0.0f / +0.0f ordering, and >256 ties per rank with min_p > 0.
+    {
+        constexpr std::uint32_t kEdgeRows = 12u;
+        std::vector<float> h_edge(static_cast<std::size_t>(kEdgeRows) * kVocab, -inf);
+        std::array<shelf::scheduling::SamplingConfig, kEdgeRows> ecfg{};
+        std::array<std::uint64_t, kEdgeRows> esidx{};
+        std::array<std::int32_t, kEdgeRows> eexp{};
+        std::array<std::int32_t, kEdgeRows> egot_tp1{};
+        std::array<std::int32_t, kEdgeRows> egot_tp2{};
+        const float min_sub = std::numeric_limits<float>::denorm_min();
+        for (std::uint32_t r = 0u; r < kEdgeRows; ++r) {
+            float* row = h_edge.data() + static_cast<std::size_t>(r) * kVocab;
+            ecfg[r].top_k = 0u;
+            ecfg[r].seed = 0xa8490000ull + r * 97u;
+            esidx[r] = 700u + r;
+            if (r == 0u || r == 1u) {
+                // Wide -34.0001f tail (where expf(float(scaled)) has ~4e-6 rel err).
+                // Use an exact top_p < 1.0f whose cumulative cutoff sits close to the tail sum.
+                std::fill_n(row, kVocab, -34.0001f);
+                row[11u] = 0.0f;
+                row[kHalf + 7u] = -0.69314718f;
+                const double w_tail = static_cast<double>(kVocab - 2u) * std::exp(-34.0001);
+                const double w1 = std::exp(-0.69314718);
+                const double exact_ratio = (1.0 + w1) / (1.0 + w1 + w_tail);
+                ecfg[r].temperature = 1.0f;
+                ecfg[r].top_p = (r == 0u)
+                    ? std::nextafter(1.0f, 0.0f)
+                    : std::min(std::nextafter(1.0f, 0.0f), static_cast<float>(exact_ratio));
+                ecfg[r].min_p = (r == 0u) ? 0.05f : 0.0f;
+            } else if (r == 2u || r == 3u) {
+                // Wide -56.0f tail right at the cutoff edge.
+                std::fill_n(row, kVocab, -56.0f);
+                row[5u] = 0.0f;
+                row[kHalf + 3u] = -0.1f;
+                ecfg[r].temperature = 1.0f;
+                ecfg[r].top_p = (r == 2u) ? 0.95f : 0.999999f;
+                ecfg[r].min_p = (r == 2u) ? 0.05f : 0.0f;
+            } else if (r == 4u || r == 5u) {
+                // Very small temperatures.
+                for (std::uint32_t v = 0u; v < kVocab; ++v) row[v] = -1.0f;
+                row[3u] = 0.0f;
+                row[kHalf + 9u] = -1e-4f;
+                ecfg[r].temperature = (r == 4u) ? 1e-4f : 1e-30f;
+                ecfg[r].top_p = 0.95f;
+                ecfg[r].min_p = (r == 4u) ? 0.05f : 0.0f;
+            } else if (r == 6u || r == 7u) {
+                // Very large temperatures (forces fallback when delta_cap widens).
+                for (std::uint32_t v = 0u; v < kVocab; ++v) {
+                    row[v] = -static_cast<float>(v & 1023u) * 0.5f;
+                }
+                row[kHalf + 21u] = 10.0f;
+                ecfg[r].temperature = (r == 6u) ? 1e4f : 1e30f;
+                ecfg[r].top_p = 0.9f;
+                ecfg[r].min_p = (r == 6u) ? 0.05f : 0.0f;
+            } else if (r == 8u || r == 9u) {
+                // -0.0f, +0.0f, negative subnormal, positive subnormal across TP boundary.
+                std::fill_n(row, kVocab, -min_sub);
+                row[100u] = -0.0f;
+                row[200u] = 0.0f;
+                row[kHalf - 1u] = min_sub;
+                row[kHalf] = 0.0f;
+                row[kHalf + 5u] = -0.0f;
+                row[kHalf + 10u] = min_sub;
+                ecfg[r].temperature = 1.0f;
+                ecfg[r].top_p = (r == 8u) ? 0.5f : 0.999f;
+                ecfg[r].min_p = (r == 8u) ? 0.0f : 0.05f;
+            } else {
+                // >256 ties per rank with min_p > 0 forcing Stage 3 fallback.
+                for (std::uint32_t j = 0u; j < 400u; ++j) {
+                    row[100u + j * 11u] = 3.0f;
+                    row[kHalf + 100u + j * 13u] = 3.0f;
+                }
+                ecfg[r].temperature = 1.0f;
+                ecfg[r].top_p = (r == 10u) ? 0.45f : 0.95f;
+                ecfg[r].min_p = 0.05f;
+            }
+            const auto st = shelf::runtime::sample_gumbel_coupled_host(
+                row, kVocab, ecfg[r], esidx[r], eexp[r]);
+            ctx.check(st.ok(), "dist_top_p_edge: host ref ok row=" + std::to_string(r));
+        }
+        std::vector<float> h_er0(static_cast<std::size_t>(kEdgeRows) * kHalf);
+        std::vector<float> h_er1(static_cast<std::size_t>(kEdgeRows) * kHalf);
+        for (std::uint32_t r = 0u; r < kEdgeRows; ++r) {
+            const float* row = h_edge.data() + static_cast<std::size_t>(r) * kVocab;
+            std::copy_n(row, kHalf, h_er0.data() + static_cast<std::size_t>(r) * kHalf);
+            std::copy_n(row + kHalf, kHalf, h_er1.data() + static_cast<std::size_t>(r) * kHalf);
+        }
+        HIP_OK(hipMemcpy(d_full, h_edge.data(), h_edge.size() * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_r0, h_er0.data(), h_er0.size() * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_r1, h_er1.data(), h_er1.size() * sizeof(float), hipMemcpyHostToDevice));
+        const auto st1 = sample_rows_top_p_distributed(
+            tp1_views, nullptr, kEdgeRows, kVocab, ecfg, esidx, egot_tp1);
+        const auto st2 = sample_rows_top_p_distributed(
+            tp2_views, nullptr, kEdgeRows, kVocab, ecfg, esidx, egot_tp2);
+        ctx.check(st1.ok() && st2.ok(), "dist_top_p_edge: calls succeed");
+        for (std::uint32_t r = 0u; r < kEdgeRows; ++r) {
+            ctx.check(egot_tp1[r] == eexp[r] && egot_tp2[r] == eexp[r],
+                      "dist_top_p_edge: exact parity row=" + std::to_string(r) +
+                      " tp1=" + std::to_string(egot_tp1[r]) +
+                      " tp2=" + std::to_string(egot_tp2[r]) +
+                      " exp=" + std::to_string(eexp[r]));
+        }
+    }
+
+    // Audit regression: odd / non-multiple-of-64 vocab sizes across TP=1 and asymmetric TP=2.
+    for (std::uint32_t odd_v : {1u, 3u, 513u, 4095u, 4097u, 8193u}) {
+        std::vector<float> h_ov(odd_v, -12.0f);
+        for (std::uint32_t v = 0u; v < odd_v; ++v) {
+            h_ov[v] = -3.0f + static_cast<float>((v * 37u) & 31u) * 0.15f;
+        }
+        shelf::scheduling::SamplingConfig ocfg{};
+        ocfg.temperature = 0.85f;
+        ocfg.top_k = 0u;
+        ocfg.top_p = 0.9f;
+        ocfg.min_p = 0.05f;
+        ocfg.seed = 0x12345u + odd_v;
+        std::int32_t oexp = -1;
+        ctx.check(shelf::runtime::sample_gumbel_coupled_host(
+                      h_ov.data(), odd_v, ocfg, odd_v, oexp).ok(),
+                  "dist_top_p_odd: host ref ok v=" + std::to_string(odd_v));
+        HIP_OK(hipMemcpy(d_full, h_ov.data(), odd_v * sizeof(float), hipMemcpyHostToDevice));
+        const std::array<TopPDistributedRankView, 1u> ov1{{
+            TopPDistributedRankView{0, stream, d_full, odd_v, 0u,
+                                    d_sc0, kMistral5TopPScratchBytes,
+                                    h_st0, kMistral5TopPHostStagingBytes}
+        }};
+        std::array<std::int32_t, 1u> og1{-1};
+        const std::array<shelf::scheduling::SamplingConfig, 1u> ocfgs{ocfg};
+        const std::array<std::uint64_t, 1u> osidxs{odd_v};
+        ctx.check(sample_rows_top_p_distributed(ov1, nullptr, 1u, odd_v, ocfgs, osidxs, og1).ok() &&
+                      og1[0] == oexp,
+                  "dist_top_p_odd: TP=1 exact parity v=" + std::to_string(odd_v));
+        if (odd_v >= 2u) {
+            const std::uint32_t left = odd_v / 2u;
+            const std::uint32_t right = odd_v - left;
+            HIP_OK(hipMemcpy(d_r0, h_ov.data(), left * sizeof(float), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_r1, h_ov.data() + left, right * sizeof(float), hipMemcpyHostToDevice));
+            const std::array<TopPDistributedRankView, 2u> ov2{{
+                TopPDistributedRankView{0, stream, d_r0, left, 0u,
+                                        d_sc0, kMistral5TopPScratchBytes,
+                                        h_st0, kMistral5TopPHostStagingBytes},
+                TopPDistributedRankView{0, stream, d_r1, right, left,
+                                        d_sc1, kMistral5TopPScratchBytes,
+                                        h_st1, kMistral5TopPHostStagingBytes}
+            }};
+            std::array<std::int32_t, 1u> og2{-1};
+            ctx.check(sample_rows_top_p_distributed(ov2, nullptr, 1u, odd_v, ocfgs, osidxs, og2).ok() &&
+                          og2[0] == oexp,
+                      "dist_top_p_odd: asymmetric TP=2 exact parity v=" + std::to_string(odd_v));
+        }
+    }
+
     HIP_OK(hipFree(d_am_i1));
     HIP_OK(hipFree(d_am_v1));
     HIP_OK(hipFree(d_am_i0));

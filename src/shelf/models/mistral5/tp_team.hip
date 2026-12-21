@@ -3863,6 +3863,9 @@ Status sample_rows_top_p_distributed(
         samplings.size() < rows || sample_indices.size() < rows || out_tokens.size() < rows) {
         return Status::invalid_argument("mistral5: invalid distributed Top-P arguments", __FILE__, __LINE__);
     }
+    if (precomputed_lmax.empty() != precomputed_first_id.empty()) {
+        return Status::invalid_argument("mistral5: precomputed Top-P lmax and first_id must both be provided", __FILE__, __LINE__);
+    }
     const bool use_precomputed = !precomputed_lmax.empty() && !precomputed_first_id.empty();
     if ((!precomputed_lmax.empty() && precomputed_lmax.size() != rows) ||
         (!precomputed_first_id.empty() && precomputed_first_id.size() != rows)) {
@@ -3885,6 +3888,7 @@ Status sample_rows_top_p_distributed(
         ((kMistral5GpuGumbelMaxRows * 256u * sizeof(std::uint32_t)) + 255u) & ~std::size_t(255u);
     constexpr std::size_t kRowMaxOutBytes = 1024u;
     constexpr std::size_t kCutoffOutBytes = 1024u;
+    std::array<std::uint32_t, kMaxTpRanks> rank_order{};
     for (std::uint32_t rk = 0u; rk < num_ranks; ++rk) {
         const auto& rv = ranks[rk];
         if (rv.logits == nullptr || rv.local_vocab == 0u ||
@@ -3892,6 +3896,24 @@ Status sample_rows_top_p_distributed(
             rv.scratch == nullptr || rv.scratch_bytes < kMistral5TopPScratchBytes ||
             (reinterpret_cast<std::uintptr_t>(rv.scratch) & 15u) != 0u) {
             return Status::invalid_state("mistral5: invalid distributed Top-P rank workspace", __FILE__, __LINE__);
+        }
+        rank_order[rk] = rk;
+    }
+    std::sort(rank_order.begin(), rank_order.begin() + num_ranks,
+              [&](std::uint32_t a, std::uint32_t b) noexcept {
+                  return ranks[a].vocab_offset < ranks[b].vocab_offset;
+              });
+    {
+        std::uint32_t expected_off = 0u;
+        for (std::uint32_t oi = 0u; oi < num_ranks; ++oi) {
+            const auto& rv = ranks[rank_order[oi]];
+            if (rv.vocab_offset != expected_off) {
+                return Status::invalid_state("mistral5: distributed Top-P shards must partition vocab without gaps or overlaps", __FILE__, __LINE__);
+            }
+            expected_off += rv.local_vocab;
+        }
+        if (expected_off != vocab_size) {
+            return Status::invalid_state("mistral5: distributed Top-P shards do not cover full vocab", __FILE__, __LINE__);
         }
     }
 
@@ -4018,7 +4040,6 @@ Status sample_rows_top_p_distributed(
     });
     if (!st.ok()) return st;
 
-    std::array<double, kMistral5GpuGumbelMaxRows> row_z_gpu{};
     std::vector<std::uint32_t> fallback_rows;
     std::vector<TopPCandidate> merged_cands;
     std::vector<double> cand_weights;
@@ -4040,7 +4061,6 @@ Status sample_rows_top_p_distributed(
         if (!std::isfinite(z_gpu) || !(z_gpu > 0.0) || fin_total == 0u) {
             return Status::invalid_argument("non-positive softmax normalizer", __FILE__, __LINE__);
         }
-        row_z_gpu[r] = z_gpu;
         const double top_p_mass_gpu = static_cast<double>(samplings[r].top_p) * z_gpu;
         const bool fast_exact = !any_overflow && cand_total > 0u &&
             (samplings[r].min_p > 0.0f ||
@@ -4076,16 +4096,42 @@ Status sample_rows_top_p_distributed(
         }
         const double tail_z = (cand_total == fin_total) ? 0.0 : std::max(0.0, z_gpu - cm_gpu);
         const double z_total = cand_mass_host + tail_z;
+        if (!std::isfinite(z_total) || !(z_total > 0.0)) {
+            fallback_rows.push_back(r);
+            continue;
+        }
         const double top_p_mass = static_cast<double>(samplings[r].top_p) * z_total;
+        // Bound Stage 2 tail uncertainty: scaled >= -34 uses exact FP64 exp(double),
+        // scaled in [-56, -34) uses expf(float(scaled)) (w <= 1.72e-15, rel err <= 4e-6),
+        // and scaled < -56 is truncated to 0 (w <= 4.8e-25). Account for z_gpu - cm_gpu
+        // non-associativity with z_gpu * 1e-13 and fall back to exact FP64 Stage 3 if
+        // any cutoff decision lies within this bound.
+        const double tail_count = (cand_total == fin_total)
+            ? 0.0
+            : static_cast<double>(fin_total - cand_total);
+        const double z_err = (cand_total == fin_total)
+            ? 0.0
+            : (z_gpu * 1e-13 + std::min(tail_z * 1e-5, tail_count * 2e-20) + tail_count * 1e-24);
+        const double mass_tol = static_cast<double>(samplings[r].top_p) * z_err;
+        if (cand_total < fin_total && min_p == 0.0f &&
+            !(cand_mass_host > top_p_mass + mass_tol)) {
+            fallback_rows.push_back(r);
+            continue;
+        }
 
         double prefix = 0.0;
         float best_score = -std::numeric_limits<float>::infinity();
         std::int32_t best_tok = -1;
+        bool near_boundary = false;
         for (std::size_t i = 0u; i < merged_cands.size(); ++i) {
             const double w = cand_weights[i];
-            const bool take = (i == 0u) ||
-                ((prefix < top_p_mass) &&
-                 (min_p == 0.0f || static_cast<float>(w) >= min_p));
+            const bool passes_min_p = min_p == 0.0f || static_cast<float>(w) >= min_p;
+            if (i > 0u && passes_min_p && mass_tol > 0.0 &&
+                std::abs(prefix - top_p_mass) <= mass_tol) {
+                near_boundary = true;
+                break;
+            }
+            const bool take = (i == 0u) || ((prefix < top_p_mass) && passes_min_p);
             if (take) {
                 const std::int32_t tok = merged_cands[i].id;
                 const float u = ::shelf::kernel::sampling_uniform(
@@ -4099,6 +4145,10 @@ Status sample_rows_top_p_distributed(
                 }
             }
             prefix += w;
+        }
+        if (near_boundary) {
+            fallback_rows.push_back(r);
+            continue;
         }
         if (best_tok < 0 || static_cast<std::uint32_t>(best_tok) >= vocab_size) {
             return Status::invalid_state("mistral5: GPU Top-P fast sampling selected no token", __FILE__, __LINE__);
@@ -4117,8 +4167,7 @@ Status sample_rows_top_p_distributed(
     std::array<std::array<std::uint32_t, kMaxTpRanks>, kMistral5GpuGumbelMaxRows> fb_rank_eq_cnt{};
     std::array<bool, kMistral5GpuGumbelMaxRows> fb_val_done{};
     for (std::uint32_t f = 0u; f < F; ++f) {
-        const std::uint32_t r = fallback_rows[f];
-        fb_remaining[f] = static_cast<double>(samplings[r].top_p) * row_z_gpu[r];
+        fb_remaining[f] = 0.0;
     }
 
     std::array<std::array<TopPRadixValHist, kMistral5GpuGumbelMaxRows>, kMaxTpRanks> rank_val_hists{};
@@ -4186,6 +4235,14 @@ Status sample_rows_top_p_distributed(
                     }
                 }
             }
+            if (pass == 0u) {
+                double z_exact = 0.0;
+                for (std::uint32_t b = 0u; b < 16u; ++b) z_exact += bin_mass[b];
+                if (!std::isfinite(z_exact) || !(z_exact > 0.0)) {
+                    return Status::invalid_argument("non-positive softmax normalizer", __FILE__, __LINE__);
+                }
+                fb_remaining[f] = static_cast<double>(samplings[fallback_rows[f]].top_p) * z_exact;
+            }
             double acc = 0.0;
             double before = 0.0;
             int selected = -1;
@@ -4220,13 +4277,6 @@ Status sample_rows_top_p_distributed(
             }
         }
     }
-
-    std::array<std::uint32_t, kMaxTpRanks> rank_order{};
-    for (std::uint32_t rk = 0u; rk < num_ranks; ++rk) rank_order[rk] = rk;
-    std::sort(rank_order.begin(), rank_order.begin() + num_ranks,
-              [&](std::uint32_t a, std::uint32_t b) noexcept {
-                  return ranks[a].vocab_offset < ranks[b].vocab_offset;
-              });
 
     std::array<std::uint32_t, kMistral5GpuGumbelMaxRows> fb_id_prefix{};
     std::array<std::uint32_t, kMistral5GpuGumbelMaxRows> fb_id_needed{};
