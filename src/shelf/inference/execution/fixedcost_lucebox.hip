@@ -23,6 +23,35 @@ __global__ void gdn_norm_gate(const float* input, const bf16* weight, const bf16
     input += row * input_stride;
     gate += row * gate_stride;
     output += row * output_stride;
+    if (group_size == 128u) {
+        const uint32_t col = lane * 4u;
+        const float x0 = input[base + col + 0u];
+        const float x1 = input[base + col + 1u];
+        const float x2 = input[base + col + 2u];
+        const float x3 = input[base + col + 3u];
+        float sum0 = __fmaf_rn(x0, x0, 0.0f);
+        float sum1 = __fmaf_rn(x1, x1, 0.0f);
+        sum0 = __fmaf_rn(x2, x2, sum0);
+        sum1 = __fmaf_rn(x3, x3, sum1);
+        float s = sum0 + sum1;
+        s += __shfl_down(s, 16, 32);
+        s += __shfl_down(s, 8, 32);
+        s += __shfl_down(s, 4, 32);
+        s += __shfl_down(s, 2, 32);
+        s += __shfl_down(s, 1, 32);
+        const float total = __shfl(s, 0, 32);
+        const float inv = rsqrtf(total / 128.0f + eps);
+        const float xs[4] = {x0, x1, x2, x3};
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t idx = col + j;
+            const float z = __bfloat162float(gate[base + idx]);
+            const float rounded = __bfloat162float(__float2bfloat16(xs[j] * inv));
+            const float norm = rounded * __bfloat162float(weight[idx]);
+            const float g = sigmoid_gate ? (1.f / (1.f + __expf(-z))) : (z / (1.f + expf(-z)));
+            output[base + idx] = __float2bfloat16(norm * g);
+        }
+        return;
+    }
     float sum = 0.f;
     for (uint32_t i = lane; i < group_size; i += 32) {
         const float x = input[base + i];

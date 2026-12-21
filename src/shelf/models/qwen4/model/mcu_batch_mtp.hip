@@ -6,6 +6,7 @@
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_mtp_abi.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/components/gpu_mcu/execution/persistent_session.h>
 #include <shelf/components/gpu_mcu/execution/shadow_ngram.h>
@@ -529,6 +530,236 @@ inline bool parse_qwen4_35b_target_program(
     return out.valid;
 }
 
+inline bool parse_qwen4_35b_target_direct(
+    const Executor& target,
+    uint32_t tp_size,
+    ParsedQwen4Target& out) noexcept {
+    out = ParsedQwen4Target{};
+    if (tp_size != 1u && tp_size != 2u) return false;
+    Qwen4DirectMegakernelInfo info{};
+    if (!inspect_qwen4_direct_megakernel_info(target.config.direct_forward.state.get(), info) ||
+        !info.valid || info.use_loop || info.has_host_experts) {
+        return false;
+    }
+    const auto& weights = target.host_weight_slots;
+    const auto& params = target.host_parameter_slots;
+    if (weights.empty() || params.empty()) return false;
+    if (info.layer_count != krn::kQwen4_35bLayers ||
+        info.layers.size() != krn::kQwen4_35bLayers ||
+        info.hc != krn::kQwen4_35bHc ||
+        info.hidden != krn::kQwen4_35bHidden ||
+        info.lowrank != 256u ||
+        info.experts != krn::kQwen4_35bExperts) {
+        return false;
+    }
+    const uint32_t gdn_qkv_rows = 8192u / tp_size;
+    const uint32_t gdn_z_rows = 4096u / tp_size;
+    const uint32_t gdn_v_heads = 32u / tp_size;
+    const uint32_t gdn_conv_dim = krn::kQwen4_35bGdnConvDim / tp_size;
+    const uint32_t qsa_q_rows = 8192u / tp_size;
+    const uint32_t qsa_kv_rows = (tp_size == 1u) ? 512u : 256u;
+    const uint32_t qsa_o_cols = 4096u / tp_size;
+    const uint32_t moe_inter = krn::kQwen4_35bMoeInter / tp_size;
+    const uint32_t shared_inter_local = krn::kQwen4_35bSharedInter / tp_size;
+    if (info.w_embed >= weights.size() ||
+        !weight_supported_embed(weights[info.w_embed], krn::kQwen4_35bHidden)) {
+        return false;
+    }
+    out.w_embed = info.w_embed;
+    out.has_ple = info.has_ple;
+    out.eps = info.eps;
+
+    uint32_t next_gdn = 0u;
+    uint32_t next_qsa = 0u;
+    uint32_t next_ple = 0u;
+    bool has_rope = false;
+
+    for (uint32_t li = 0u; li < krn::kQwen4_35bLayers; ++li) {
+        const auto& src = info.layers[li];
+        krn::Qwen4_35bLayerDesc& ld = out.layers[li];
+        ld = krn::Qwen4_35bLayerDesc{};
+
+        if (src.has_ple) {
+            if (!out.has_ple ||
+                src.w_ple_key >= weights.size() || src.w_ple_val >= weights.size() ||
+                !weight_supported_dense(weights[src.w_ple_key], krn::kQwen4_35bWidth, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_ple_val], krn::kQwen4_35bHidden, krn::kQwen4_35bHidden)) {
+                return false;
+            }
+            ld.has_ple = 1u;
+            ld.ple_state_index = next_ple++;
+            ld.w_ple_key = src.w_ple_key;
+            ld.w_ple_val = src.w_ple_val;
+            ld.p_ple_norm_key = src.p_ple_norm_key;
+            ld.p_ple_norm_query = src.p_ple_norm_query;
+            ld.p_ple_norm_conv = src.p_ple_norm_conv;
+            ld.p_ple_conv = src.p_ple_conv;
+        }
+
+        if (src.w_attn_hc_down >= weights.size() || src.w_attn_hc_up >= weights.size() ||
+            src.w_attn_hc_inject >= weights.size() ||
+            !weight_supported_hc(weights[src.w_attn_hc_down], 256u, krn::kQwen4_35bWidth) ||
+            !weight_supported_hc(weights[src.w_attn_hc_up], krn::kQwen4_35bWidth, 256u) ||
+            !weight_supported_bf16_only(weights[src.w_attn_hc_inject], krn::kQwen4_35bHc, krn::kQwen4_35bWidth)) {
+            return false;
+        }
+        ld.w_attn_hc_down = src.w_attn_hc_down;
+        ld.w_attn_hc_up = src.w_attn_hc_up;
+        ld.w_attn_hc_inject = src.w_attn_hc_inject;
+        ld.p_attn_hc_norm = src.p_attn_hc_norm;
+
+        if (src.is_gdn) {
+            if (src.w_attn0 >= weights.size() || src.w_attn1 >= weights.size() ||
+                src.w_attn2 >= weights.size() || src.w_attn3 >= weights.size() ||
+                src.w_attn4 >= weights.size() ||
+                !weight_supported_dense(weights[src.w_attn0], gdn_qkv_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_attn1], gdn_z_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_bf16_only(weights[src.w_attn2], gdn_v_heads, krn::kQwen4_35bHidden) ||
+                !weight_supported_bf16_only(weights[src.w_attn3], gdn_v_heads, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_attn4], krn::kQwen4_35bHidden, gdn_z_rows)) {
+                return false;
+            }
+            ld.is_gdn = 1u;
+            ld.state_index = next_gdn++;
+            ld.w_attn0 = src.w_attn0;
+            ld.w_attn1 = src.w_attn1;
+            ld.w_attn2 = src.w_attn2;
+            ld.w_attn3 = src.w_attn3;
+            ld.w_attn4 = src.w_attn4;
+            ld.p_attn0 = src.p_attn0;
+            ld.p_attn1 = src.p_attn1;
+            ld.p_attn2 = src.p_attn2;
+            ld.p_attn3 = src.p_attn3;
+        } else {
+            if (src.w_attn4 >= weights.size() || src.w_attn0 >= weights.size() ||
+                src.w_attn1 >= weights.size() || src.w_attn2 >= weights.size() ||
+                src.w_attn3 >= weights.size() ||
+                !weight_supported_dense(weights[src.w_attn4], 640u, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_attn0], qsa_q_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_attn1], qsa_kv_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_attn2], qsa_kv_rows, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_attn3], krn::kQwen4_35bHidden, qsa_o_cols) ||
+                info.qsa_compress_ratio != krn::kQwen4_35bIdxCompress ||
+                info.qsa_max_blocks == 0u ||
+                info.qsa_top_k != std::min(krn::kQwen4_35bIdxTopK, info.qsa_max_blocks)) {
+                return false;
+            }
+            if (!has_rope) {
+                has_rope = true;
+                out.rope_theta = info.rope_theta;
+                out.rope_attention_factor = info.rope_attention_factor;
+                out.rope_table_index = 0u;
+                out.qsa_compress_ratio = krn::kQwen4_35bIdxCompress;
+                out.qsa_max_blocks = info.qsa_max_blocks;
+                out.qsa_top_k = info.qsa_top_k;
+                out.qsa_scale = info.qsa_scale;
+                out.mask_bytes = (1u + (out.qsa_max_blocks - 1u) / 32u) * 4u;
+            }
+            ld.is_gdn = 0u;
+            ld.state_index = next_qsa++;
+            ld.w_attn0 = src.w_attn0;
+            ld.w_attn1 = src.w_attn1;
+            ld.w_attn2 = src.w_attn2;
+            ld.w_attn3 = src.w_attn3;
+            ld.w_attn4 = src.w_attn4;
+            ld.p_attn0 = src.p_attn0;
+            ld.p_attn1 = src.p_attn1;
+            ld.p_attn2 = src.p_attn2;
+            ld.p_attn3 = src.p_attn3;
+        }
+
+        if (src.w_mlp_hc_down >= weights.size() || src.w_mlp_hc_up >= weights.size() ||
+            src.w_mlp_hc_inject >= weights.size() ||
+            !weight_supported_hc(weights[src.w_mlp_hc_down], 256u, krn::kQwen4_35bWidth) ||
+            !weight_supported_hc(weights[src.w_mlp_hc_up], krn::kQwen4_35bWidth, 256u) ||
+            !weight_supported_bf16_only(weights[src.w_mlp_hc_inject], krn::kQwen4_35bHc, krn::kQwen4_35bWidth)) {
+            return false;
+        }
+        ld.w_mlp_hc_down = src.w_mlp_hc_down;
+        ld.w_mlp_hc_up = src.w_mlp_hc_up;
+        ld.w_mlp_hc_inject = src.w_mlp_hc_inject;
+        ld.p_mlp_hc_norm = src.p_mlp_hc_norm;
+
+        const bool has_shared = (src.w_shared_gate != rt_ns::kNoWeight);
+        if (src.w_router >= weights.size() ||
+            src.w_gate_experts >= weights.size() ||
+            src.w_up_experts >= weights.size() ||
+            src.w_down_experts >= weights.size() ||
+            !weight_supported_bf16_only(weights[src.w_router], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden) ||
+            !weight_supported_grouped(weights[src.w_gate_experts], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
+            !weight_supported_grouped(weights[src.w_up_experts], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
+            !weight_supported_grouped(weights[src.w_down_experts], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden, moe_inter)) {
+            return false;
+        }
+        ld.w_router = src.w_router;
+        ld.w_gate_experts = src.w_gate_experts;
+        ld.w_up_experts = src.w_up_experts;
+        ld.w_down_experts = src.w_down_experts;
+        if (has_shared) {
+            if (src.w_shared_gate >= weights.size() ||
+                src.w_shared_gate_proj >= weights.size() ||
+                src.w_shared_up_proj >= weights.size() ||
+                src.w_shared_down_proj >= weights.size() ||
+                !weight_supported_bf16_only(weights[src.w_shared_gate], 1u, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_shared_gate_proj], shared_inter_local, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_shared_up_proj], shared_inter_local, krn::kQwen4_35bHidden) ||
+                !weight_supported_dense(weights[src.w_shared_down_proj], krn::kQwen4_35bHidden, shared_inter_local)) {
+                return false;
+            }
+            ld.w_shared_gate = src.w_shared_gate;
+            ld.w_shared_gate_proj = src.w_shared_gate_proj;
+            ld.w_shared_up_proj = src.w_shared_up_proj;
+            ld.w_shared_down_proj = src.w_shared_down_proj;
+        } else {
+            ld.w_shared_gate = rt_ns::kNoWeight;
+            ld.w_shared_gate_proj = rt_ns::kNoWeight;
+            ld.w_shared_up_proj = rt_ns::kNoWeight;
+            ld.w_shared_down_proj = rt_ns::kNoWeight;
+        }
+    }
+
+    if (info.w_mixer_down >= weights.size() || info.w_mixer_up >= weights.size() ||
+        !weight_supported_hc(weights[info.w_mixer_down], 256u, krn::kQwen4_35bWidth) ||
+        !weight_supported_hc(weights[info.w_mixer_up], krn::kQwen4_35bWidth, 256u)) {
+        return false;
+    }
+    out.w_mixer_down = info.w_mixer_down;
+    out.w_mixer_up = info.w_mixer_up;
+    out.p_mixer_norm = info.p_mixer_norm;
+
+    if (info.w_lm_head >= weights.size()) return false;
+    const WeightSlot& lmw = weights[info.w_lm_head];
+    if (lmw.format != quantization::WeightFormat::Exl3Mul24 ||
+        lmw.payload.exl3.codes != target.head_screen_source ||
+        lmw.payload.exl3.ka != 6u || lmw.payload.exl3.half_rate != 0u ||
+        lmw.rows == 0u || (lmw.rows % 128u) != 0u || lmw.cols != krn::kQwen4_35bHidden ||
+        lmw.payload.exl3.suh == nullptr || lmw.payload.exl3.svh == nullptr) {
+        return false;
+    }
+    const auto param_ok = [&](uint32_t index, uint32_t elements) {
+        return index < params.size() && params[index].device_ptr &&
+            params[index].dtype == rt_ns::ValueDType::BF16 && params[index].elements == elements;
+    };
+    constexpr uint32_t width = krn::kQwen4_35bWidth;
+    if (!param_ok(out.p_mixer_norm, width)) return false;
+    for (const auto& ld : out.layers) {
+        if (!param_ok(ld.p_attn_hc_norm, width) || !param_ok(ld.p_mlp_hc_norm, width)) return false;
+        if (ld.has_ple && (!param_ok(ld.p_ple_norm_key, width) || !param_ok(ld.p_ple_norm_query, width) ||
+                           !param_ok(ld.p_ple_norm_conv, width) || !param_ok(ld.p_ple_conv, width * 4u))) return false;
+        if (ld.is_gdn) {
+            if (!param_ok(ld.p_attn0, gdn_conv_dim * 4u) || !param_ok(ld.p_attn1, gdn_v_heads) ||
+                !param_ok(ld.p_attn2, gdn_v_heads) || !param_ok(ld.p_attn3, 128u)) return false;
+        } else if (!param_ok(ld.p_attn0, 256u) || !param_ok(ld.p_attn1, 256u) ||
+                   !param_ok(ld.p_attn2, 128u) || !param_ok(ld.p_attn3, 128u)) return false;
+    }
+    out.w_lm_head = info.w_lm_head;
+    out.num_gdn_states = next_gdn;
+    out.num_qsa_states = next_qsa;
+    out.num_ple_states = next_ple;
+    out.valid = has_rope;
+    return out.valid;
+}
+
 inline bool populate_draft_weights_and_params(
     const std::vector<WeightSlot>& hw,
     const std::vector<StaticParameterSlot>& hp,
@@ -773,6 +1004,7 @@ struct McuBatchMtpRuntime {
 
     const Program* cached_program = nullptr;
     size_t cached_dispatch_count = 0u;
+    const void* cached_direct_state = nullptr;
     ParsedQwen4Target parsed_target{};
 
     Status init(int dev, uint32_t tp) {
@@ -1345,6 +1577,7 @@ struct McuBatchMtpRuntime {
         note(session.release_resources());
         cached_program = nullptr;
         cached_dispatch_count = 0u;
+        cached_direct_state = nullptr;
         parsed_target = ParsedQwen4Target{};
         initialized = false;
         device = -1;
@@ -1644,6 +1877,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         (context.verify_row_budget && verify_rows > context.verify_row_budget)) return res;
 
     std::array<const Program*, 2u> target_progs{};
+    std::array<const void*, 2u> target_direct_states{};
     for (uint32_t r = 0u; r < tp_size; ++r) {
         auto& draft_exec = draft_shareds[r]->executor;
         auto& draft_kv = *draft_shareds[r]->kv_pool;
@@ -1669,8 +1903,11 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             }
             if (!draft_lm_ok) return res;
         }
-        target_progs[r] = select_target_program(*targets[r]);
-        if (target_progs[r] == nullptr) return res;
+        target_direct_states[r] = targets[r]->config.direct_forward.state.get();
+        if (target_direct_states[r] == nullptr) {
+            target_progs[r] = select_target_program(*targets[r]);
+            if (target_progs[r] == nullptr) return res;
+        }
     }
 
     const uint32_t target_page_tokens = targets[0]->kv_pool->page_tokens();
@@ -1852,9 +2089,11 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     if (!need_parse_upload) {
         for (uint32_t r = 0u; r < tp_size; ++r) {
             auto* rt = team->ranks[r].get();
-            if (rt->cached_program != target_progs[r] ||
-                rt->cached_dispatch_count != target_progs[r]->dispatches.size() ||
-                !rt->parsed_target.valid) {
+            const bool cache_miss = target_direct_states[r] != nullptr
+                ? (rt->cached_direct_state != target_direct_states[r])
+                : (rt->cached_program != target_progs[r] ||
+                   rt->cached_dispatch_count != target_progs[r]->dispatches.size());
+            if (cache_miss || !rt->parsed_target.valid) {
                 need_parse_upload = true;
                 break;
             }
@@ -1863,7 +2102,10 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     if (need_parse_upload) {
         std::array<ParsedQwen4Target, 2u> parsed{};
         for (uint32_t r = 0u; r < tp_size; ++r) {
-            if (!parse_qwen4_35b_target_program(*target_progs[r], *targets[r], tp_size, parsed[r])) {
+            const bool parsed_ok = target_direct_states[r] != nullptr
+                ? parse_qwen4_35b_target_direct(*targets[r], tp_size, parsed[r])
+                : parse_qwen4_35b_target_program(*target_progs[r], *targets[r], tp_size, parsed[r]);
+            if (!parsed_ok) {
                 return res;
             }
         }
@@ -1907,7 +2149,8 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                 return wait_st;
             }
             rt->cached_program = target_progs[r];
-            rt->cached_dispatch_count = target_progs[r]->dispatches.size();
+            rt->cached_dispatch_count = target_progs[r] != nullptr ? target_progs[r]->dispatches.size() : 0u;
+            rt->cached_direct_state = target_direct_states[r];
         }
     }
 

@@ -115,6 +115,31 @@ Result<bool> direct_rmsnorm_linear_int8_w32_w8a8(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+Result<bool> direct_silu_linear_hyper_up_mix(
+    const ::shelf::bf16_t* down_in,
+    uint32_t down_stride,
+    const ::shelf::bf16_t* normed,
+    uint32_t normed_stride,
+    ::shelf::bf16_t* output,
+    uint32_t output_stride,
+    uint32_t rows,
+    float silu_scale,
+    const DirectHyperMixSiteParams& site,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+Result<bool> direct_linear_hyper_up_mix(
+    const ::shelf::bf16_t* act_in,
+    uint32_t act_stride,
+    const ::shelf::bf16_t* normed,
+    uint32_t normed_stride,
+    ::shelf::bf16_t* output,
+    uint32_t output_stride,
+    uint32_t rows,
+    const DirectHyperMixSiteParams& site,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
 Result<DirectHyperApplyMixStage> direct_hyper_apply_rmsnorm_mix_fused(
     const ::shelf::bf16_t* raw,
     uint32_t raw_stride,

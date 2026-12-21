@@ -8,7 +8,7 @@
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/qwen4/ple/input.h>
 #include <shelf/models/qwen4/model/gdn_state_layout.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/model/ple_hook.h>
 
@@ -32,30 +32,34 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     const Qwen4ExpModel& model,
     const ::shelf::runtime::ExecutorConfig& config) {
     const auto& cfg = model.text_config();
-    Qwen4LowerOptions options;
-    options.max_context_tokens =
+    Qwen4DirectOptions direct_opts;
+    direct_opts.max_context_tokens =
         config.max_context_tokens != 0u ? config.max_context_tokens : 512u;
-    options.tp_size = config.tp != nullptr ? config.tp->tp_size : 1u;
-    options.tp_rank = config.tp != nullptr ? config.tp->tp_rank : 0u;
-    options.lm_head_tp_size =
-        config.tp != nullptr ? config.tp->lm_head_tp_size : options.tp_size;
-    options.lm_head_tp_rank =
-        config.tp != nullptr ? config.tp->lm_head_tp_rank : options.tp_rank;
-    options.rope_attention_factor = static_cast<float>(config.rope_profile.attention_factor);
-    options.hidden_taps = std::span<const std::uint32_t>(
+    direct_opts.tp_size = config.tp != nullptr ? config.tp->tp_size : 1u;
+    direct_opts.tp_rank = config.tp != nullptr ? config.tp->tp_rank : 0u;
+    direct_opts.lm_head_tp_size =
+        config.tp != nullptr ? config.tp->lm_head_tp_size : direct_opts.tp_size;
+    direct_opts.lm_head_tp_rank =
+        config.tp != nullptr ? config.tp->lm_head_tp_rank : direct_opts.tp_rank;
+    direct_opts.rope_attention_factor = static_cast<float>(config.rope_profile.attention_factor);
+    direct_opts.hidden_taps = std::span<const std::uint32_t>(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
-    options.expose_wide_hidden = config.emit_normed_token_hidden;
-    options.looped_adapter = model.looped_adapter();
-    options.loop_depth = config.loop_depth;
-    options.loop_gate = config.loop_gate;
-    options.loop_cd_alpha = config.loop_cd_alpha;
-    options.enable_cvec =
+    direct_opts.expose_wide_hidden = config.emit_normed_token_hidden;
+    direct_opts.looped_adapter = model.looped_adapter();
+    direct_opts.loop_depth = config.loop_depth;
+    direct_opts.loop_gate = config.loop_gate;
+    direct_opts.loop_cd_alpha = config.loop_cd_alpha;
+    direct_opts.enable_cvec =
         !qwen4::qwen4_flashnext_megakernel_capable(cfg, model.weights()) &&
         config.loop_depth <= 1u;
-    auto lowered = lower_qwen4_to_primitives(cfg, model.weights(), options);
-    if (!lowered.ok()) return lowered.status();
+    direct_opts.max_batch_rows = config.max_batch_rows != 0u ? config.max_batch_rows : 16u;
+    direct_opts.max_output_rows =
+        config.max_scheduled_output_rows != 0u ? config.max_scheduled_output_rows : 16u;
+    auto direct = build_qwen4_direct_forward(cfg, model.weights(), direct_opts);
+    if (!direct.ok()) return direct.status();
 
     ::shelf::runtime::ExecutorConfig exec_config = config;
+    exec_config.direct_forward = std::move(direct.value().hooks);
     std::uint32_t extra_gdn = 0u;
     std::uint32_t extra_attn = 0u;
     if (model.looped_adapter() != nullptr && config.loop_depth > 1u) {
@@ -79,7 +83,8 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     input.model.geometry.vocab_size = cfg.vocab_size;
     input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
     input.model.embed_tokens = &model.weights().embed_tokens;
-    input.lowered = lowered.release();
+    input.lowered.weights = std::move(direct.value().weights);
+    input.lowered.parameters = std::move(direct.value().parameters);
     exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
         static_cast<double>(cfg.attention_head_dim) * cfg.partial_rotary_factor);
     exec_config.rope.legacy_theta = cfg.rope_theta;
@@ -143,7 +148,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
         ? cfg.declared_model_type : cfg.declared_text_model_type;
     exec_config.default_verify_graph_cache = identity == "qwen3_5_qsa";
     const auto state_layouts = qwen4::qwen4_state_pool_layouts(
-        cfg, options.max_context_tokens, extra_attn);
+        cfg, direct_opts.max_context_tokens, extra_attn);
     input.uses_qsa_state = state_layouts.uses_qsa;
     input.qsa_layers = state_layouts.qsa.num_qsa_states;
     input.qsa_head_dim = state_layouts.qsa.head_dim;

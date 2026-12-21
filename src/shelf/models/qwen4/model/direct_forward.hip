@@ -283,11 +283,32 @@ bool exl3_producer_weight_ok(const RT::WeightSlot& w) noexcept {
     }
     if (w.payload.exl3.codes == nullptr || w.payload.exl3.suh == nullptr ||
         w.payload.exl3.svh == nullptr || w.payload.exl3.cpu_nmajor ||
-        w.exl3_rate_blocks() != nullptr) {
+        w.has_exl3_linear_dense2b() || w.experts != 1u) {
         return false;
     }
-    const uint32_t rate_x2 = 2u * w.payload.exl3.ka + w.payload.exl3.half_rate;
-    return rate_x2 >= 2u && rate_x2 <= 16u &&
+    const bool rate_ok =
+        w.exl3_rate_blocks() != nullptr ||
+        (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u);
+    return rate_ok &&
+           w.k_padded == w.cols && (w.cols & 127u) == 0u && (w.rows & 127u) == 0u &&
+           w.output_col_offset == 0u && w.output_col_total == 0u;
+}
+
+bool exl3_prefill_rb32_producer_weight_ok(const RT::WeightSlot& w) noexcept {
+    if (w.format != ::shelf::quantization::WeightFormat::Exl3Mul24) return false;
+    if (::shelf::quantization::resolve_compute_policy(w.format, w.compute) !=
+        ::shelf::quantization::ComputePolicy::Int8AccumI32) {
+        return false;
+    }
+    if (w.payload.exl3.codes == nullptr || w.payload.exl3.suh == nullptr ||
+        w.payload.exl3.svh == nullptr || w.payload.exl3.cpu_nmajor ||
+        w.has_exl3_linear_dense2b() || w.experts != 1u) {
+        return false;
+    }
+    const bool rate_ok =
+        w.exl3_rate_blocks() != nullptr || w.payload.exl3.half_rate != 0u ||
+        w.payload.exl3.ka == 4u || w.payload.exl3.ka == 5u || w.payload.exl3.ka == 6u;
+    return rate_ok &&
            w.k_padded == w.cols && (w.cols & 127u) == 0u && (w.rows & 127u) == 0u &&
            w.output_col_offset == 0u && w.output_col_total == 0u;
 }
@@ -451,31 +472,46 @@ Status finish_hyper_mix_from_stage(
         if (!st.ok()) return st;
     }
 
-    DirectWorkspace::Scope scope(ws);
-    auto act_r = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * lr);
-    auto up_r = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * w);
-    if (!act_r.ok()) return act_r.status();
-    if (!up_r.ok()) return up_r.status();
-    Status st = direct_silu_bf16(
-        down_scratch, lr, act_r.value(), lr, rows, lr, 1.0f / static_cast<float>(hc), stream);
-    if (!st.ok()) return st;
-
-    DirectLinearOptions uopt{};
-    const uint64_t uqbytes = direct_activation_quant_workspace_bytes(*site.w_up, rows);
-    if (uqbytes > 0u) {
-        auto uqws = ws.alloc_bytes(uqbytes);
-        if (!uqws.ok()) return uqws.status();
-        uopt.act_quant_workspace = uqws.value();
-        uopt.act_quant_max_rows = rows;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    bool up_mix_done = false;
+    if (rows > 16u) {
+        auto fused = direct_silu_linear_hyper_up_mix(
+            down_scratch, lr, normed_buf, w, mixed_out, h, rows, inv_hc, site, ctx, stream);
+        if (!fused.ok()) return fused.status();
+        up_mix_done = fused.value();
     }
-    st = direct_linear(*site.w_up, act_r.value(), lr, up_r.value(),
-                       RT::ValueDType::BF16, w, rows, ctx, stream, uopt);
-    if (!st.ok()) return st;
-    st = direct_hyper_mix(up_r.value(), w, normed_buf, w, mixed_out, h, rows, hc, h,
-                          site.sigmoid_gate, stream);
-    if (!st.ok()) return st;
+    if (!up_mix_done) {
+        DirectWorkspace::Scope scope(ws);
+        auto act_r = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * lr);
+        if (!act_r.ok()) return act_r.status();
+        Status st = direct_silu_bf16(
+            down_scratch, lr, act_r.value(), lr, rows, lr, inv_hc, stream);
+        if (!st.ok()) return st;
+
+        auto fused_up = direct_linear_hyper_up_mix(
+            act_r.value(), lr, normed_buf, w, mixed_out, h, rows, site, ctx, stream);
+        if (!fused_up.ok()) return fused_up.status();
+        if (!fused_up.value()) {
+            auto up_r = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * w);
+            if (!up_r.ok()) return up_r.status();
+            DirectLinearOptions uopt{};
+            const uint64_t uqbytes = direct_activation_quant_workspace_bytes(*site.w_up, rows);
+            if (uqbytes > 0u) {
+                auto uqws = ws.alloc_bytes(uqbytes);
+                if (!uqws.ok()) return uqws.status();
+                uopt.act_quant_workspace = uqws.value();
+                uopt.act_quant_max_rows = rows;
+            }
+            st = direct_linear(*site.w_up, act_r.value(), lr, up_r.value(),
+                               RT::ValueDType::BF16, w, rows, ctx, stream, uopt);
+            if (!st.ok()) return st;
+            st = direct_hyper_mix(up_r.value(), w, normed_buf, w, mixed_out, h, rows, hc, h,
+                                  site.sigmoid_gate, stream);
+            if (!st.ok()) return st;
+        }
+    }
     if (site.with_inject) {
-        st = direct_hyper_inject(inject_lin_scratch, hc, inject_out, hc, rows, hc, 2.0f, stream);
+        Status st = direct_hyper_inject(inject_lin_scratch, hc, inject_out, hc, rows, hc, 2.0f, stream);
         if (!st.ok()) return st;
     }
     return Status::make_ok();
@@ -936,11 +972,15 @@ Status run_qwen4_body(
             const uint32_t max_gdn_prod_rows = ctx.num_prefill_requests == 0u ? 64u : 16u;
             const auto gdn_ws_layout = kernel::exl3_detail::mul24::make_workspace_layout(
                 rows, h, vf, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
+            const bool gdn_decode_prod =
+                rows <= max_gdn_prod_rows && !ctx.tp_peer_armed && exl3_producer_weight_ok(w_out);
+            const bool gdn_prefill_prod =
+                rows >= 256u && exl3_prefill_rb32_producer_weight_ok(w_out) &&
+                ctx.exl3_dense != nullptr && ctx.exl3_accum != nullptr;
             const bool use_gdn_producer =
-                !lora_out.active() && !ctx.tp_peer_armed &&
-                rows <= max_gdn_prod_rows && vhd == 128u &&
+                !lora_out.active() && vhd == 128u &&
+                (gdn_decode_prod || gdn_prefill_prod) &&
                 gdn_ws_layout.fits && gdn_ws_layout.chunk_rows == rows &&
-                exl3_producer_weight_ok(w_out) &&
                 (reinterpret_cast<uintptr_t>(rec_r.value()) & 15u) == 0u &&
                 (reinterpret_cast<uintptr_t>(z_r.value()) & 7u) == 0u &&
                 (reinterpret_cast<uintptr_t>(gdn_norm_w) & 7u) == 0u;
@@ -961,7 +1001,7 @@ Status run_qwen4_body(
             } else {
                 auto gated_r = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * vf);
                 if (!gated_r.ok()) return gated_r.status();
-                if (w_out.format == ::shelf::quantization::WeightFormat::Exl3Mul24 && vhd == 128u) {
+                if (vhd == 128u) {
                     const hipError_t ngerr = launch_gdn_norm_gate_direct(
                         rec_r.value(), gdn_norm_w, z_r.value(), gated_r.value(),
                         rows, vf, vhd, vf, vf, vf, st.eps, true, stream);
@@ -1246,12 +1286,18 @@ Status run_qwen4_body(
                 rows, h, qf, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
             const bool attn_prod_shape =
                 (h == 2048u && (qf == 4096u || qf == 2048u || qf == 1024u)) ||
+                (h == 2560u && (qf == 6144u || qf == 3072u || qf == 1536u)) ||
                 (h == 4096u && (qf == 4096u || qf == 2048u));
-            const bool use_attn_producer =
-                !lora_o.active() && !ctx.tp_peer_armed &&
+            const bool attn_decode_prod =
                 rows <= max_attn_prod_rows && attn_prod_shape &&
+                !ctx.tp_peer_armed && exl3_producer_weight_ok(w_o);
+            const bool attn_prefill_prod =
+                rows >= 256u && exl3_prefill_rb32_producer_weight_ok(w_o) &&
+                ctx.exl3_dense != nullptr && ctx.exl3_accum != nullptr;
+            const bool use_attn_producer =
+                !lora_o.active() &&
+                (attn_decode_prod || attn_prefill_prod) &&
                 attn_ws_layout.fits && attn_ws_layout.chunk_rows == rows &&
-                exl3_producer_weight_ok(w_o) &&
                 (reinterpret_cast<uintptr_t>(ctx_r.value()) & 15u) == 0u &&
                 (reinterpret_cast<uintptr_t>(gate_r.value()) & 7u) == 0u;
             if (use_attn_producer) {
@@ -1454,11 +1500,17 @@ Status run_qwen4_body(
                 }
 
                 const uint32_t max_sw_rows = ctx.num_prefill_requests == 0u ? 64u : 16u;
+                const uint32_t min_sw_prefill_rows = ctx.use_batched_exl3 ? 32u : 256u;
                 const auto sd_layout = kernel::exl3_detail::mul24::make_workspace_layout(
                     rows, h, si, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
+                const bool sw_decode_prod =
+                    rows <= max_sw_rows && exl3_producer_weight_ok(w_sd);
+                const bool sw_prefill_prod =
+                    rows >= min_sw_prefill_rows && exl3_prefill_rb32_producer_weight_ok(w_sd) &&
+                    ctx.exl3_dense != nullptr && ctx.exl3_accum != nullptr;
                 const bool use_sw_prod =
-                    !lora_sd.active() && rows <= max_sw_rows &&
-                    sd_layout.fits && sd_layout.chunk_rows == rows && exl3_producer_weight_ok(w_sd) &&
+                    !lora_sd.active() && (sw_decode_prod || sw_prefill_prod) &&
+                    sd_layout.fits && sd_layout.chunk_rows == rows &&
                     (reinterpret_cast<uintptr_t>(sg_r.value()) & 7u) == 0u &&
                     (reinterpret_cast<uintptr_t>(su_r.value()) & 7u) == 0u;
                 if (use_sw_prod) {
@@ -2191,12 +2243,12 @@ Result<Qwen4DirectBuildResult> build_qwen4_direct_forward(
     const uint32_t index_comp = static_cast<uint32_t>(config.indexer.compress_ratio);
     const uint32_t index_budget = static_cast<uint32_t>(config.indexer.budget);
     const uint32_t index_blocks =
-        index_comp != 0u ? (max_context + index_comp - 1u) / index_comp : 0u;
+        index_comp != 0u ? (1u + (max_context - 1u) / index_comp) : 0u;
     state->qsa_heads = static_cast<uint32_t>(config.indexer.n_heads);
     state->qsa_head_dim = static_cast<uint32_t>(config.indexer.head_dim);
     state->qsa_compress_ratio = index_comp;
     state->qsa_blocks = index_blocks;
-    state->qsa_top_k = index_comp != 0u ? (index_budget / index_comp) : 0u;
+    state->qsa_top_k = index_comp != 0u ? std::min(index_budget / index_comp, index_blocks) : 0u;
     state->mask_bytes = RT::qsa_mask_bytes_for_blocks(index_blocks);
     state->qsa_scale = state->qsa_head_dim != 0u
         ? 1.0f / std::sqrt(static_cast<float>(state->qsa_head_dim))

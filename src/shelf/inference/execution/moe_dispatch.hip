@@ -247,8 +247,7 @@ void one_row_gate_up_swiglu_kernel(krn::Exl3GemmArgs gate, krn::Exl3GemmArgs up,
     }
     __syncthreads();
     const uint32_t local = tid - h * 256u;
-    shelf::bf16_t* dst = static_cast<shelf::bf16_t*>(args.output) +
-                         static_cast<uint64_t>(group_base) * kRowTile * args.output_row_stride + n0;
+    shelf::bf16_t* dst = static_cast<shelf::bf16_t*>(args.output) + n0;
     for (uint32_t c = local; c < kOutBlock; c += 256u) dst[c] = (h == 0u ? gate_smem : up_smem)[c];
     __syncthreads();
     shelf::bf16_t* ybase = act_out + static_cast<uint64_t>(group_base) * kRowTile * act_row_stride + n0;

@@ -5,6 +5,7 @@
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/optimized/detail/device_arch.h>
+#include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/kernels/arch/hyper_connection/mean_streams.h>
 
@@ -1667,6 +1668,190 @@ Result<bool> direct_rmsnorm_linear_int8_w32_w8a8(
                                  __FILE__, __LINE__);
     }
     record_physical_launch(2u);
+    record_optimized_op();
+    return true;
+}
+
+Result<bool> direct_silu_linear_hyper_up_mix(
+    const ::shelf::bf16_t* down_in,
+    uint32_t down_stride,
+    const ::shelf::bf16_t* normed,
+    uint32_t normed_stride,
+    ::shelf::bf16_t* output,
+    uint32_t output_stride,
+    uint32_t rows,
+    float silu_scale,
+    const DirectHyperMixSiteParams& site,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        rows <= ::shelf::kernel::kBf16GemmExactRowsKernelMax ||
+        site.hc != 4u || site.hidden == 0u || site.w_up == nullptr ||
+        down_in == nullptr || normed == nullptr || output == nullptr) {
+        return false;
+    }
+    const uint32_t hc = site.hc;
+    const uint32_t hidden = site.hidden;
+    if (static_cast<uint64_t>(hc) * hidden > UINT32_MAX) return false;
+    const auto& e = *site.w_up;
+    if (!e.prefill_w8a8 || e.format != ::shelf::quantization::WeightFormat::Int8W32 ||
+        e.payload.block.codes == nullptr || e.payload.block.scales == nullptr ||
+        e.rows != hc * hidden || e.cols == 0u || (e.cols % 32u) != 0u ||
+        e.k_padded != e.cols || e.output_col_offset != 0u || e.output_col_total != 0u) {
+        return false;
+    }
+    if (down_stride < e.cols || (down_stride & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(down_in) & 15u) != 0u ||
+        normed_stride < hc * hidden || output_stride < hidden) {
+        return false;
+    }
+    const uint64_t in_bytes =
+        (static_cast<uint64_t>(rows - 1u) * down_stride + e.cols) * sizeof(::shelf::bf16_t);
+    const uint64_t normed_bytes =
+        (static_cast<uint64_t>(rows - 1u) * normed_stride + static_cast<uint64_t>(hc) * hidden) *
+        sizeof(::shelf::bf16_t);
+    const uint64_t out_bytes =
+        (static_cast<uint64_t>(rows - 1u) * output_stride + hidden) * sizeof(::shelf::bf16_t);
+    if (!byte_spans_disjoint(output, out_bytes, normed, normed_bytes)) return false;
+
+    const uint64_t codes_bytes = (static_cast<uint64_t>(rows) * e.cols + 255ull) & ~255ull;
+    const uint64_t scales_bytes = static_cast<uint64_t>(rows) * (e.cols >> 5u) * sizeof(float);
+    const uint64_t total_scratch = codes_bytes + scales_bytes;
+    uint8_t* scratch = nullptr;
+    const void* cands[3] = {ctx.exl3_xrot, ctx.exl3_accum, ctx.exl3_dense};
+    const uint64_t caps[3] = {static_cast<uint64_t>(ctx.exl3_xrot_bytes), ctx.exl3_accum_bytes,
+                              ctx.exl3_dense_bytes};
+    for (uint32_t ci = 0u; ci < 3u; ++ci) {
+        if (cands[ci] == nullptr || caps[ci] < total_scratch) continue;
+        if ((reinterpret_cast<uintptr_t>(cands[ci]) & 15u) != 0u) continue;
+        if (byte_spans_disjoint(cands[ci], total_scratch, down_in, in_bytes) &&
+            byte_spans_disjoint(cands[ci], total_scratch, normed, normed_bytes) &&
+            byte_spans_disjoint(cands[ci], total_scratch, output, out_bytes)) {
+            scratch = static_cast<uint8_t*>(const_cast<void*>(cands[ci]));
+            break;
+        }
+    }
+    if (scratch == nullptr) return false;
+
+    float* scales_ptr = reinterpret_cast<float*>(scratch + codes_bytes);
+    ::shelf::kernel::HyperUpMixArgs args{};
+    args.up_weight = e.payload.block.codes;
+    args.input = scratch;
+    args.normed = normed;
+    args.output = output;
+    args.rows = rows;
+    args.hc = hc;
+    args.hidden = hidden;
+    args.k = e.cols;
+    args.input_stride = e.cols;
+    args.normed_stride = normed_stride;
+    args.output_stride = output_stride;
+    args.sigmoid_gate = site.sigmoid_gate ? 1u : 0u;
+    args.up_scales = e.payload.block.scales;
+    args.up_is_int8_w32 = 1u;
+    args.act_scales = scales_ptr;
+    args.act_scales_stride = e.cols >> 5u;
+    args.act_is_int8_g32 = 1u;
+    if (!::shelf::kernel::hyper_up_mix_wide_eligible(args)) return false;
+
+    const hipError_t qerr = ::shelf::kernel::launch_silu_scale_quant_int8_g32(
+        down_in, down_stride, scratch, e.cols, scales_ptr, e.cols >> 5u,
+        silu_scale, rows, e.cols, stream);
+    if (qerr != hipSuccess) {
+        return Status::hip_error("direct silu scale quant launch", hipGetErrorString(qerr),
+                                 __FILE__, __LINE__);
+    }
+    const hipError_t herr = ::shelf::kernel::launch_hyper_up_mix(args, stream);
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct hyper up+mix w8a8 pq launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    }
+    record_physical_launch(2u);
+    record_optimized_op();
+    return true;
+}
+
+Result<bool> direct_linear_hyper_up_mix(
+    const ::shelf::bf16_t* act_in,
+    uint32_t act_stride,
+    const ::shelf::bf16_t* normed,
+    uint32_t normed_stride,
+    ::shelf::bf16_t* output,
+    uint32_t output_stride,
+    uint32_t rows,
+    const DirectHyperMixSiteParams& site,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        rows == 0u || site.hc == 0u || site.hidden == 0u || site.w_up == nullptr ||
+        act_in == nullptr || normed == nullptr || output == nullptr) {
+        return false;
+    }
+    const uint32_t hc = site.hc;
+    const uint32_t hidden = site.hidden;
+    if (static_cast<uint64_t>(hc) * hidden > UINT32_MAX) return false;
+    const auto& e = *site.w_up;
+    const bool is_int8 = e.format == ::shelf::quantization::WeightFormat::Int8W32;
+    const bool is_bf16 = e.format == ::shelf::quantization::WeightFormat::Bf16;
+    if (!is_int8 && !is_bf16) return false;
+    if (e.rows != hc * hidden || e.cols == 0u || e.output_col_offset != 0u ||
+        e.output_col_total != 0u) {
+        return false;
+    }
+    const void* up_weight = nullptr;
+    const void* up_scales = nullptr;
+    if (is_bf16) {
+        if (e.payload.bf16.data == nullptr) return false;
+        up_weight = e.payload.bf16.data;
+    } else {
+        if (e.payload.block.codes == nullptr || e.payload.block.scales == nullptr ||
+            (e.cols % 32u) != 0u || e.k_padded != e.cols) {
+            return false;
+        }
+        if (rows > ::shelf::kernel::kBf16GemmExactRowsKernelMax && !e.prefill_w8a8) return false;
+        up_weight = e.payload.block.codes;
+        up_scales = e.payload.block.scales;
+    }
+    if (act_stride < e.cols || normed_stride < hc * hidden || output_stride < hidden) return false;
+    const uint64_t out_bytes =
+        (static_cast<uint64_t>(rows - 1u) * output_stride + hidden) * sizeof(::shelf::bf16_t);
+    const uint64_t in_bytes =
+        (static_cast<uint64_t>(rows - 1u) * act_stride + e.cols) * sizeof(::shelf::bf16_t);
+    const uint64_t normed_bytes =
+        (static_cast<uint64_t>(rows - 1u) * normed_stride + static_cast<uint64_t>(hc) * hidden) *
+        sizeof(::shelf::bf16_t);
+    if (!byte_spans_disjoint(output, out_bytes, act_in, in_bytes) ||
+        !byte_spans_disjoint(output, out_bytes, normed, normed_bytes)) {
+        return false;
+    }
+    ::shelf::kernel::HyperUpMixArgs args{};
+    args.up_weight = up_weight;
+    args.input = act_in;
+    args.normed = normed;
+    args.output = output;
+    args.rows = rows;
+    args.hc = hc;
+    args.hidden = hidden;
+    args.k = e.cols;
+    args.input_stride = act_stride;
+    args.normed_stride = normed_stride;
+    args.output_stride = output_stride;
+    args.sigmoid_gate = site.sigmoid_gate ? 1u : 0u;
+    args.up_scales = up_scales;
+    args.up_is_int8_w32 = is_int8 ? 1u : 0u;
+    if (rows > ::shelf::kernel::kBf16GemmExactRowsKernelMax &&
+        !::shelf::kernel::hyper_up_mix_wide_eligible(args)) {
+        return false;
+    }
+    const bool allow_small_wmma =
+        ctx.mtp_draft && ctx.head_screen_mode == ::shelf::kernel::HeadScreenMode::Bit2;
+    const hipError_t herr = ::shelf::kernel::launch_hyper_up_mix(args, stream, allow_small_wmma);
+    if (herr == hipErrorNotSupported) return false;
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct hyper up+mix launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    }
+    record_physical_launch(1u);
     record_optimized_op();
     return true;
 }

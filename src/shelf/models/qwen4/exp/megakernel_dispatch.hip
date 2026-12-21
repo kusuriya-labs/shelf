@@ -1,4 +1,5 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.h>
@@ -25,6 +26,7 @@ namespace {
 
 using namespace runtime;
 using namespace kernel;
+using runtime::RmsNormWeightMode;
 
 bool env_default_on(const char* name) {
     const char* value = std::getenv(name);
@@ -295,6 +297,7 @@ struct ParsedQwen4FlashNextProgram {
     uint32_t tap_count = 0;
     uint32_t moe_inter = kQwen4FlashNextMoeInter;
     size_t tail_begin = 0;
+    bool direct_mode = false;
 };
 
 struct Qwen4FlashNextMegakernelCache {
@@ -1413,6 +1416,232 @@ bool parse_qwen4_flashnext_program(const Program& program, const HostExecutionCo
     return true;
 }
 
+bool parse_qwen4_flashnext_direct(const HostExecutionContext& ctx,
+                                  ParsedQwen4FlashNextProgram& out,
+                                  const char*& fail_reason) {
+    const auto fail = [&](const char* r) {
+        fail_reason = r;
+        return false;
+    };
+    if (ctx.direct_model_state == nullptr) return fail("missing direct model state");
+    Qwen4DirectMegakernelInfo info{};
+    if (!inspect_qwen4_direct_megakernel_info(ctx.direct_model_state, info)) {
+        return fail("invalid direct model state");
+    }
+    if (!info.valid || info.use_loop || info.has_host_experts) {
+        return fail("looped, host experts, or mtp not supported by flashnext megakernel");
+    }
+    if (ctx.tp_size != 1u && ctx.tp_size != 2u && ctx.tp_size != 4u) {
+        return fail("unsupported tp_size for flashnext megakernel");
+    }
+    if (info.hc != kQwen4FlashNextHc || info.hidden != kQwen4FlashNextHidden ||
+        info.lowrank != kQwen4FlashNextLowrank || info.layer_count != kQwen4FlashNextLayers ||
+        info.experts != kQwen4FlashNextExperts || info.top_k != kQwen4FlashNextTopK) {
+        return fail("flashnext direct geometry mismatch");
+    }
+    if (info.tap_ext_slots.size() > kQwen4FlashNextMaxTaps) {
+        return fail("flashnext direct too many taps");
+    }
+    if (info.w_embed >= ctx.weight_count ||
+        !weight_supported_embed(ctx.weights[info.w_embed], kQwen4FlashNextHidden)) {
+        return fail("flashnext direct bad embed");
+    }
+    if (info.w_mixer_down >= ctx.weight_count || info.w_mixer_up >= ctx.weight_count ||
+        !weight_supported_hc(ctx.weights[info.w_mixer_down], kQwen4FlashNextLowrank, kQwen4FlashNextWidth) ||
+        !weight_supported_hc(ctx.weights[info.w_mixer_up], kQwen4FlashNextWidth, kQwen4FlashNextLowrank) ||
+        !param_bf16_ok(ctx, info.p_mixer_norm, kQwen4FlashNextWidth)) {
+        return fail("flashnext direct bad mixer");
+    }
+
+    const uint32_t tp_size = ctx.tp_size;
+    const uint32_t gdn_key_feat = kQwen4FlashNextGdnKeyFeat / tp_size;
+    const uint32_t gdn_val_feat = kQwen4FlashNextGdnValFeat / tp_size;
+    const uint32_t gdn_val_heads = kQwen4FlashNextGdnValHeads / tp_size;
+    const uint32_t gdn_qkv_feat = 2u * gdn_key_feat + gdn_val_feat;
+    const uint32_t qsa_q_feat = (2u * kQwen4FlashNextQFeat) / tp_size;
+    const uint32_t qsa_kv_feat = (tp_size == 1u) ? 512u : 256u;
+    const uint32_t qsa_o_cols = kQwen4FlashNextQFeat / tp_size;
+
+    out = ParsedQwen4FlashNextProgram{};
+    out.direct_mode = true;
+    out.layer_count = kQwen4FlashNextLayers;
+    out.eps = info.eps;
+    out.rope_theta = info.rope_theta;
+    out.rope_attention_factor = info.rope_attention_factor;
+    out.rope_table_index = 0u;
+    out.has_rope_meta = true;
+    out.w_embed = info.w_embed;
+    out.w_mixer_down = info.w_mixer_down;
+    out.w_mixer_up = info.w_mixer_up;
+    out.p_mixer_norm = info.p_mixer_norm;
+    out.has_ple = info.has_ple;
+    out.qsa_compress_ratio = info.qsa_compress_ratio;
+    out.qsa_max_blocks = info.qsa_max_blocks;
+    out.qsa_top_k = std::min(info.qsa_top_k, info.qsa_max_blocks);
+    out.qsa_scale = info.qsa_scale;
+    out.mask_bytes = info.qsa_max_blocks != 0u ? (1u + (info.qsa_max_blocks - 1u) / 32u) * 4u : 0u;
+    out.emit_wide_hidden = info.emit_wide_hidden;
+    out.tap_count = static_cast<uint32_t>(info.tap_ext_slots.size());
+    for (uint32_t t = 0u; t < out.tap_count; ++t) {
+        out.tap_ext_slots[t] = info.tap_ext_slots[t];
+    }
+
+    uint32_t moe_inter = 0u;
+    for (uint32_t li = 0u; li < kQwen4FlashNextLayers; ++li) {
+        const auto& sl = info.layers[li];
+        auto& ld = out.layers[li];
+        if (sl.w_attn_hc_down >= ctx.weight_count || sl.w_attn_hc_up >= ctx.weight_count ||
+            sl.w_attn_hc_inject >= ctx.weight_count ||
+            !weight_supported_hc(ctx.weights[sl.w_attn_hc_down], kQwen4FlashNextLowrank, kQwen4FlashNextWidth) ||
+            !weight_supported_hc(ctx.weights[sl.w_attn_hc_up], kQwen4FlashNextWidth, kQwen4FlashNextLowrank) ||
+            !weight_supported_bf16_only(ctx.weights[sl.w_attn_hc_inject], kQwen4FlashNextHc, kQwen4FlashNextWidth) ||
+            !param_bf16_ok(ctx, sl.p_attn_hc_norm, kQwen4FlashNextWidth)) {
+            return fail("flashnext direct bad attn hc");
+        }
+        if (sl.w_mlp_hc_down >= ctx.weight_count || sl.w_mlp_hc_up >= ctx.weight_count ||
+            sl.w_mlp_hc_inject >= ctx.weight_count ||
+            !weight_supported_hc(ctx.weights[sl.w_mlp_hc_down], kQwen4FlashNextLowrank, kQwen4FlashNextWidth) ||
+            !weight_supported_hc(ctx.weights[sl.w_mlp_hc_up], kQwen4FlashNextWidth, kQwen4FlashNextLowrank) ||
+            !weight_supported_bf16_only(ctx.weights[sl.w_mlp_hc_inject], kQwen4FlashNextHc, kQwen4FlashNextWidth) ||
+            !param_bf16_ok(ctx, sl.p_mlp_hc_norm, kQwen4FlashNextWidth)) {
+            return fail("flashnext direct bad mlp hc");
+        }
+        ld.w_attn_hc_down = sl.w_attn_hc_down;
+        ld.w_attn_hc_up = sl.w_attn_hc_up;
+        ld.w_attn_hc_inject = sl.w_attn_hc_inject;
+        ld.p_attn_hc_norm = sl.p_attn_hc_norm;
+        ld.w_mlp_hc_down = sl.w_mlp_hc_down;
+        ld.w_mlp_hc_up = sl.w_mlp_hc_up;
+        ld.w_mlp_hc_inject = sl.w_mlp_hc_inject;
+        ld.p_mlp_hc_norm = sl.p_mlp_hc_norm;
+        ld.has_ple = sl.has_ple ? 1u : 0u;
+        ld.ple_state_index = sl.ple_state_index;
+        if (sl.has_ple) {
+            if (!out.has_ple || sl.w_ple_key >= ctx.weight_count || sl.w_ple_val >= ctx.weight_count ||
+                !weight_supported_dense(ctx.weights[sl.w_ple_key], kQwen4FlashNextWidth, kQwen4FlashNextHidden) ||
+                !weight_supported_dense(ctx.weights[sl.w_ple_val], kQwen4FlashNextHidden, kQwen4FlashNextHidden) ||
+                !param_bf16_ok(ctx, sl.p_ple_norm_key, kQwen4FlashNextWidth) ||
+                !param_bf16_ok(ctx, sl.p_ple_norm_query, kQwen4FlashNextWidth) ||
+                !param_bf16_ok(ctx, sl.p_ple_norm_conv, kQwen4FlashNextWidth) ||
+                !param_bf16_ok(ctx, sl.p_ple_conv, kQwen4FlashNextWidth * 4u)) {
+                return fail("flashnext direct bad ple");
+            }
+            ld.w_ple_key = sl.w_ple_key;
+            ld.w_ple_val = sl.w_ple_val;
+            ld.p_ple_norm_key = sl.p_ple_norm_key;
+            ld.p_ple_norm_query = sl.p_ple_norm_query;
+            ld.p_ple_norm_conv = sl.p_ple_norm_conv;
+            ld.p_ple_conv = sl.p_ple_conv;
+        }
+        ld.is_gdn = sl.is_gdn ? 1u : 0u;
+        ld.state_index = sl.state_index;
+        if (sl.is_gdn) {
+            if (sl.w_attn0 >= ctx.weight_count || sl.w_attn1 >= ctx.weight_count ||
+                sl.w_attn2 >= ctx.weight_count || sl.w_attn3 >= ctx.weight_count ||
+                sl.w_attn4 >= ctx.weight_count ||
+                !weight_supported_dense(ctx.weights[sl.w_attn0], gdn_qkv_feat, kQwen4FlashNextHidden) ||
+                !weight_supported_dense(ctx.weights[sl.w_attn1], gdn_val_feat, kQwen4FlashNextHidden) ||
+                !weight_supported_bf16_only(ctx.weights[sl.w_attn2], gdn_val_heads, kQwen4FlashNextHidden) ||
+                !weight_supported_bf16_only(ctx.weights[sl.w_attn3], gdn_val_heads, kQwen4FlashNextHidden) ||
+                !weight_supported_dense(ctx.weights[sl.w_attn4], kQwen4FlashNextHidden, gdn_val_feat) ||
+                !param_bf16_ok(ctx, sl.p_attn0, gdn_qkv_feat * 4u) ||
+                !param_bf16_ok(ctx, sl.p_attn1, gdn_val_heads) ||
+                !param_bf16_ok(ctx, sl.p_attn2, gdn_val_heads) ||
+                !param_bf16_ok(ctx, sl.p_attn3, 128u)) {
+                return fail("flashnext direct bad gdn");
+            }
+        } else {
+            if (sl.w_attn0 >= ctx.weight_count || sl.w_attn1 >= ctx.weight_count ||
+                sl.w_attn2 >= ctx.weight_count || sl.w_attn3 >= ctx.weight_count ||
+                sl.w_attn4 >= ctx.weight_count ||
+                !weight_supported_dense(ctx.weights[sl.w_attn0], qsa_q_feat, kQwen4FlashNextHidden) ||
+                !weight_supported_dense(ctx.weights[sl.w_attn1], qsa_kv_feat, kQwen4FlashNextHidden) ||
+                !weight_supported_dense(ctx.weights[sl.w_attn2], qsa_kv_feat, kQwen4FlashNextHidden) ||
+                !weight_supported_dense(ctx.weights[sl.w_attn3], kQwen4FlashNextHidden, qsa_o_cols) ||
+                !weight_supported_dense(ctx.weights[sl.w_attn4], 640u, kQwen4FlashNextHidden) ||
+                !param_bf16_ok(ctx, sl.p_attn0, 256u) ||
+                !param_bf16_ok(ctx, sl.p_attn1, 256u) ||
+                !param_bf16_ok(ctx, sl.p_attn2, 128u) ||
+                !param_bf16_ok(ctx, sl.p_attn3, 128u)) {
+                return fail("flashnext direct bad qsa");
+            }
+        }
+        ld.w_attn0 = sl.w_attn0;
+        ld.w_attn1 = sl.w_attn1;
+        ld.w_attn2 = sl.w_attn2;
+        ld.w_attn3 = sl.w_attn3;
+        ld.w_attn4 = sl.w_attn4;
+        ld.p_attn0 = sl.p_attn0;
+        ld.p_attn1 = sl.p_attn1;
+        ld.p_attn2 = sl.p_attn2;
+        ld.p_attn3 = sl.p_attn3;
+
+        if (sl.w_router >= ctx.weight_count ||
+            !weight_supported_bf16_only(ctx.weights[sl.w_router],
+                                        kQwen4FlashNextExperts, kQwen4FlashNextHidden)) {
+            return fail("flashnext direct bad router");
+        }
+        if (sl.w_gate_experts >= ctx.weight_count || sl.w_up_experts >= ctx.weight_count ||
+            sl.w_down_experts >= ctx.weight_count) {
+            return fail("flashnext direct bad expert indices");
+        }
+        const auto& gw = ctx.weights[sl.w_gate_experts];
+        const uint32_t expected_inter = tp_size > 1u
+            ? (gw.format == quantization::WeightFormat::Exl3Mul24
+                   ? quantization::exl3::exl3_mod4_max_local_width(kQwen4FlashNextMoeInter, tp_size)
+                   : (kQwen4FlashNextMoeInter / tp_size))
+            : kQwen4FlashNextMoeInter;
+        if (moe_inter != 0u && moe_inter != expected_inter) {
+            return fail("flashnext direct moe_inter mismatch");
+        }
+        moe_inter = expected_inter;
+        out.moe_inter = moe_inter;
+        if (!weight_supported_grouped_flashnext(
+                ctx.weights[sl.w_gate_experts], kQwen4FlashNextExperts,
+                moe_inter, kQwen4FlashNextHidden, tp_size, ctx.tp_rank, false) ||
+            !weight_supported_grouped_flashnext(
+                ctx.weights[sl.w_up_experts], kQwen4FlashNextExperts,
+                moe_inter, kQwen4FlashNextHidden, tp_size, ctx.tp_rank, false) ||
+            !weight_supported_grouped_flashnext(
+                ctx.weights[sl.w_down_experts], kQwen4FlashNextExperts,
+                kQwen4FlashNextHidden, moe_inter, tp_size, ctx.tp_rank, true)) {
+            return fail("flashnext direct bad moe experts");
+        }
+        ld.w_router = sl.w_router;
+        ld.w_gate_experts = sl.w_gate_experts;
+        ld.w_up_experts = sl.w_up_experts;
+        ld.w_down_experts = sl.w_down_experts;
+        if (sl.w_shared_gate != kNoWeight) {
+            if (sl.w_shared_gate >= ctx.weight_count ||
+                sl.w_shared_gate_proj >= ctx.weight_count ||
+                sl.w_shared_up_proj >= ctx.weight_count ||
+                sl.w_shared_down_proj >= ctx.weight_count) {
+                return fail("flashnext direct bad shared indices");
+            }
+            const uint32_t shared_inter = ctx.weights[sl.w_shared_gate_proj].rows;
+            const bool shared_inter_ok =
+                (tp_size == 1u && shared_inter == kQwen4FlashNextSharedInter) ||
+                (tp_size == 2u &&
+                 (shared_inter == 256u || shared_inter == 384u || shared_inter == 320u)) ||
+                (tp_size == 4u &&
+                 (shared_inter == 128u || shared_inter == 256u || shared_inter == 160u));
+            if (!shared_inter_ok ||
+                !weight_supported_bf16_only(ctx.weights[sl.w_shared_gate], 1u, kQwen4FlashNextHidden) ||
+                !weight_supported_dense(ctx.weights[sl.w_shared_gate_proj], shared_inter, kQwen4FlashNextHidden) ||
+                !weight_supported_dense(ctx.weights[sl.w_shared_up_proj], shared_inter, kQwen4FlashNextHidden) ||
+                !weight_supported_dense(ctx.weights[sl.w_shared_down_proj], kQwen4FlashNextHidden, shared_inter)) {
+                return fail("flashnext direct bad shared weights");
+            }
+            ld.w_shared_gate = sl.w_shared_gate;
+            ld.w_shared_gate_proj = sl.w_shared_gate_proj;
+            ld.w_shared_up_proj = sl.w_shared_up_proj;
+            ld.w_shared_down_proj = sl.w_shared_down_proj;
+        }
+        ld.tap_index = sl.tap_index;
+    }
+    return true;
+}
+
 uint8_t* reusable_scratch_workspace(const HostExecutionContext& ctx,
                                     uint64_t required_bytes) noexcept {
     const auto base = reinterpret_cast<uintptr_t>(ctx.workspace);
@@ -1440,6 +1669,7 @@ uint64_t compute_program_fingerprint_flashnext(const Program& program,
         mix(bits);
     };
     mix(0xF1A54E38ull);
+    mix(reinterpret_cast<uintptr_t>(ctx.direct_model_state));
     mix(static_cast<uint64_t>(program.row_bucket));
     mix(static_cast<uint64_t>(program.execution_class));
     mix(ctx.tp_size);
@@ -1623,7 +1853,10 @@ Result<Qwen4FlashNextMegakernelCache::Entry*> get_or_create_entry(
     }
 
     ParsedQwen4FlashNextProgram parsed{};
-    if (!parse_qwen4_flashnext_program(program, ctx, parsed, fail_reason, fail_offset)) {
+    const bool parsed_ok = ctx.direct_model_state != nullptr
+        ? parse_qwen4_flashnext_direct(ctx, parsed, fail_reason)
+        : parse_qwen4_flashnext_program(program, ctx, parsed, fail_reason, fail_offset);
+    if (!parsed_ok) {
         return nullptr;
     }
 
@@ -1781,9 +2014,10 @@ bool qwen4_flashnext_megakernel_graph_compatible(
     const HostExecutionContext& ctx,
     uint64_t program_fingerprint) {
     if (!qwen4_flashnext_megakernel_eligible(ctx)) return false;
-    if (program.weight_slot_count > ctx.weight_count ||
-        program.parameter_slot_count > ctx.host_parameter_count ||
-        !validate_program_plan_scratch(program, ctx).ok()) {
+    if (ctx.direct_model_state == nullptr &&
+        (program.weight_slot_count > ctx.weight_count ||
+         program.parameter_slot_count > ctx.host_parameter_count ||
+         !validate_program_plan_scratch(program, ctx).ok())) {
         return false;
     }
     if (ctx.custom_decode_cache != nullptr && *ctx.custom_decode_cache != nullptr) {
@@ -1805,7 +2039,9 @@ bool qwen4_flashnext_megakernel_graph_compatible(
     ParsedQwen4FlashNextProgram parsed{};
     const char* fail_reason = nullptr;
     size_t fail_offset = 0u;
-    return parse_qwen4_flashnext_program(program, ctx, parsed, fail_reason, fail_offset);
+    return ctx.direct_model_state != nullptr
+        ? parse_qwen4_flashnext_direct(ctx, parsed, fail_reason)
+        : parse_qwen4_flashnext_program(program, ctx, parsed, fail_reason, fail_offset);
 }
 
 bool qwen4_flashnext_megakernel_eligible(const HostExecutionContext& ctx) {
@@ -1959,46 +2195,69 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
                                      __FILE__, __LINE__);
     }
 
-    auto hidden_res = resolve_host_value(program, ValueId{p.final_hidden_slot}, ctx);
-    if (!hidden_res.ok()) return hidden_res.status();
-    const auto& hv = hidden_res.value();
-    if (!hv.ptr || hv.dtype != ValueDType::BF16 || hv.feature_count != kQwen4FlashNextHidden ||
-        hv.row_stride != kQwen4FlashNextHidden || hv.row_domain != ValueRowDomain::TOKEN_ROWS) {
-        return miss("incompatible final hidden output");
-    }
-
+    bf16_t* final_hidden_ptr = nullptr;
     bf16_t* wide_hidden_ptr = nullptr;
-    if (p.emit_wide_hidden) {
-        const uint32_t wide_ext_slot = 4u + p.tap_count;
-        if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs ||
-            !ctx.external_outputs[wide_ext_slot]) {
-            return miss("missing wide hidden external output");
-        }
-        auto wide_res = resolve_host_value(program, ValueId{p.wide_hidden_slot}, ctx);
-        if (!wide_res.ok()) return wide_res.status();
-        const auto& wv = wide_res.value();
-        if (!wv.ptr || wv.dtype != ValueDType::BF16 || wv.feature_count != kQwen4FlashNextWidth ||
-            wv.row_stride != kQwen4FlashNextWidth || wv.row_domain != ValueRowDomain::TOKEN_ROWS) {
-            return miss("incompatible wide hidden output");
-        }
-        wide_hidden_ptr = static_cast<bf16_t*>(wv.ptr);
-    }
-
     std::array<bf16_t*, kQwen4FlashNextMaxTaps> tap_ptrs{};
-    for (uint32_t t = 0u; t < p.tap_count; ++t) {
-        const uint32_t ext_slot = p.tap_ext_slots[t];
-        if (ctx.external_output_count <= ext_slot || !ctx.external_outputs ||
-            !ctx.external_outputs[ext_slot]) {
-            return miss("missing hidden tap external output");
+    if (p.direct_mode) {
+        if (ctx.external_output_count < 4u || !ctx.external_outputs || !ctx.external_outputs[3]) {
+            return miss("missing direct final hidden external output");
         }
-        auto tap_res = resolve_host_value(program, ValueId{p.tap_slots[t]}, ctx);
-        if (!tap_res.ok()) return tap_res.status();
-        const auto& tv = tap_res.value();
-        if (!tv.ptr || tv.dtype != ValueDType::BF16 || tv.feature_count != kQwen4FlashNextHidden ||
-            tv.row_stride != kQwen4FlashNextHidden || tv.row_domain != ValueRowDomain::TOKEN_ROWS) {
-            return miss("incompatible hidden tap output");
+        final_hidden_ptr = static_cast<bf16_t*>(ctx.external_outputs[3]);
+        if (p.emit_wide_hidden) {
+            const uint32_t wide_ext_slot = 4u + p.tap_count;
+            if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs[wide_ext_slot]) {
+                return miss("missing wide hidden external output");
+            }
+            wide_hidden_ptr = static_cast<bf16_t*>(ctx.external_outputs[wide_ext_slot]);
         }
-        tap_ptrs[t] = static_cast<bf16_t*>(tv.ptr);
+        for (uint32_t t = 0u; t < p.tap_count; ++t) {
+            const uint32_t ext_slot = 4u + t;
+            if (ctx.external_output_count <= ext_slot || !ctx.external_outputs[ext_slot]) {
+                return miss("missing hidden tap external output");
+            }
+            tap_ptrs[t] = static_cast<bf16_t*>(ctx.external_outputs[ext_slot]);
+        }
+    } else {
+        auto hidden_res = resolve_host_value(program, ValueId{p.final_hidden_slot}, ctx);
+        if (!hidden_res.ok()) return hidden_res.status();
+        const auto& hv = hidden_res.value();
+        if (!hv.ptr || hv.dtype != ValueDType::BF16 || hv.feature_count != kQwen4FlashNextHidden ||
+            hv.row_stride != kQwen4FlashNextHidden || hv.row_domain != ValueRowDomain::TOKEN_ROWS) {
+            return miss("incompatible final hidden output");
+        }
+        final_hidden_ptr = static_cast<bf16_t*>(hv.ptr);
+
+        if (p.emit_wide_hidden) {
+            const uint32_t wide_ext_slot = 4u + p.tap_count;
+            if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs ||
+                !ctx.external_outputs[wide_ext_slot]) {
+                return miss("missing wide hidden external output");
+            }
+            auto wide_res = resolve_host_value(program, ValueId{p.wide_hidden_slot}, ctx);
+            if (!wide_res.ok()) return wide_res.status();
+            const auto& wv = wide_res.value();
+            if (!wv.ptr || wv.dtype != ValueDType::BF16 || wv.feature_count != kQwen4FlashNextWidth ||
+                wv.row_stride != kQwen4FlashNextWidth || wv.row_domain != ValueRowDomain::TOKEN_ROWS) {
+                return miss("incompatible wide hidden output");
+            }
+            wide_hidden_ptr = static_cast<bf16_t*>(wv.ptr);
+        }
+
+        for (uint32_t t = 0u; t < p.tap_count; ++t) {
+            const uint32_t ext_slot = p.tap_ext_slots[t];
+            if (ctx.external_output_count <= ext_slot || !ctx.external_outputs ||
+                !ctx.external_outputs[ext_slot]) {
+                return miss("missing hidden tap external output");
+            }
+            auto tap_res = resolve_host_value(program, ValueId{p.tap_slots[t]}, ctx);
+            if (!tap_res.ok()) return tap_res.status();
+            const auto& tv = tap_res.value();
+            if (!tv.ptr || tv.dtype != ValueDType::BF16 || tv.feature_count != kQwen4FlashNextHidden ||
+                tv.row_stride != kQwen4FlashNextHidden || tv.row_domain != ValueRowDomain::TOKEN_ROWS) {
+                return miss("incompatible hidden tap output");
+            }
+            tap_ptrs[t] = static_cast<bf16_t*>(tv.ptr);
+        }
     }
 
     const bool is_verify = (ctx.role == ExecutionRole::Verify);
@@ -2037,7 +2296,7 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
     args.params = ctx.parameters;
     args.token_ids = static_cast<const int32_t*>(ctx.external_inputs[0]);
     args.ple_external = p.has_ple ? static_cast<const bf16_t*>(ctx.external_inputs[1]) : nullptr;
-    args.final_hidden_out = static_cast<bf16_t*>(hv.ptr);
+    args.final_hidden_out = final_hidden_ptr;
     args.wide_hidden_out = wide_hidden_ptr;
     for (uint32_t t = 0u; t < p.tap_count; ++t) {
         args.tap_outputs[t] = tap_ptrs[t];
@@ -2206,6 +2465,16 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
             record_optimized_dispatch(program.dispatches[i].kernel_id);
             record_optimized_op();
         }
+    }
+    if (p.direct_mode) {
+        Status tail_st = run_qwen4_head_tail_direct(
+            ctx.direct_model_state, final_hidden_ptr, kQwen4FlashNextHidden, ctx, stream, group,
+            static_cast<int>(ctx.tp_rank));
+        if (!tail_st.ok()) return tail_st;
+        if (out_tail_begin != nullptr) {
+            *out_tail_begin = SIZE_MAX;
+        }
+        return true;
     }
     if (out_tail_begin != nullptr) {
         *out_tail_begin = p.tail_begin;
