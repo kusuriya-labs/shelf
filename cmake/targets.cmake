@@ -638,14 +638,9 @@ set(
     SHELF_QWEN4_SOURCES
     src/shelf/models/qwen4/model/config.cpp
     src/shelf/models/qwen4/model/tensor_parallel_context.cpp
-    src/shelf/models/qwen4/hyper_connection/lowering.cpp
     src/shelf/models/qwen4/ple/input.cpp
-    src/shelf/models/qwen4/ple/lowering.cpp
     src/shelf/models/qwen4/ple/table.cpp
     src/shelf/models/qwen4/model/ple_geometry.cpp
-    src/shelf/models/qwen4/model/layer_lowering.cpp
-    src/shelf/models/qwen4/model/qsa_lowering.cpp
-    src/shelf/models/qwen4/model/lower_to_primitives.cpp
     src/shelf/models/qwen4/model/direct_forward.hip
     src/shelf/models/qwen4/model/executor_footprint.cpp
     src/shelf/models/qwen4/model/megakernel_eligibility.cpp
@@ -657,7 +652,6 @@ set(
     src/shelf/models/qwen4/model/mcu_worker_images.cpp
     src/shelf/models/qwen4/exp/megakernel_dispatch.hip
     src/shelf/models/qwen4/moe/config.cpp
-    src/shelf/models/qwen4/moe/moe_lowering.cpp
     src/shelf/models/qwen4/moe/expert_residency.cpp
     src/shelf/models/qwen4/exp/model.cpp
     src/shelf/models/qwen4/exp/looped_adapter.cpp

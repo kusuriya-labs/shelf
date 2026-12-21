@@ -30,12 +30,11 @@ void run_parity_suite(const char* tag,
                      (mixed_grouped_exl3 ? 1000u : 0u));
     build_synthetic_weights(arena, cfg, exl3_ka, exl3_half, weights, rng, mixed_grouped_exl3);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
+    auto lopts = make_qwen4_direct_opts(kMaxSeq, 16u, 16u);
     lopts.enable_cvec = enable_cvec;
     lopts.rope_attention_factor = rope_attention_factor;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
-    check(lowered.ok(), "lower_qwen4_to_primitives");
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(cfg, weights, lopts);
+    check(lowered.ok(), "build_qwen4_direct_forward");
     if (!lowered.ok()) return;
 
     const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
@@ -58,7 +57,6 @@ void run_parity_suite(const char* tag,
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -70,6 +68,7 @@ void run_parity_suite(const char* tag,
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 8u;
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = 1u;
@@ -317,10 +316,9 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
     const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     auto check_wide_for_weights = [&](uint32_t seed, q4::Qwen4ExpRankWeights& w) {
-        shelf::qwen4::Qwen4LowerOptions lopts;
-        lopts.max_context_tokens = kMaxSeq;
+        auto lopts = make_qwen4_direct_opts(kMaxSeq, 16u, 16u);
         lopts.expose_wide_hidden = true;
-        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, lopts);
+        auto lowered = shelf::qwen4::build_qwen4_direct_forward(cfg, w, lopts);
         check(lowered.ok(), "wide hidden lower");
         if (!lowered.ok()) return;
 
@@ -343,7 +341,6 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
             input.model.geometry.vocab_size = cfg.vocab_size;
             input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
             input.model.embed_tokens = &w.embed_tokens;
-            input.lowered = lowered.value();
             input.uses_qsa_state = true;
             input.qsa_layers = 10u;
             input.qsa_head_dim = 128u;
@@ -355,6 +352,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
 
             q35::ExecutorConfig ec;
             apply_qwen4_config(ec, cfg, w);
+            apply_direct_build(input, ec, lowered.value());
             ec.max_batch_rows = 8u;
             ec.max_scheduled_requests = 1u;
             ec.max_scheduled_output_rows = 1u;
@@ -440,10 +438,8 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
 
     // DFlash2 target_hidden_taps (`external_output_count == 5`, non-hyper slot 4) executes via megakernel.
     const std::array<uint32_t, 1> tap_layers{5u};
-    shelf::qwen4::Qwen4LowerOptions tap_opts;
-    tap_opts.max_context_tokens = kMaxSeq;
-    tap_opts.hidden_taps = tap_layers;
-    auto tap_lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, tap_opts);
+    auto tap_lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 16u, 16u, tap_layers));
     check(tap_lowered.ok(), "tap lower");
     if (tap_lowered.ok()) {
         auto tap_arena_res = create_test_arena(0, 1024ull * 1024ull * 1024ull);
@@ -459,7 +455,6 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
         tinput.model.geometry.vocab_size = cfg.vocab_size;
         tinput.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         tinput.model.embed_tokens = &weights.embed_tokens;
-        tinput.lowered = tap_lowered.value();
         tinput.uses_qsa_state = true;
         tinput.qsa_layers = 10u;
         tinput.qsa_head_dim = 128u;
@@ -470,6 +465,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
         tinput.ple_conv_channels = 4u * 2048u;
         q35::ExecutorConfig tec;
         apply_qwen4_config(tec, cfg, weights);
+        apply_direct_build(tinput, tec, tap_lowered.value());
         tec.max_batch_rows = 8u;
         tec.max_scheduled_requests = 1u;
         tec.max_scheduled_output_rows = 1u;
@@ -487,45 +483,44 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
         check(tex_res.ok(), "tap create_executor");
         if (tex_res.ok()) {
             q35::Executor tex = tex_res.release();
-            const rt::Program* tprog = tex.program_set.resolve(rt::RowBucket::R16);
-            check(tprog != nullptr && tprog->external_output_count == 5u,
-                  "tap program has external_output_count=5");
-            if (tprog != nullptr) {
-                shelf::execution::HostExecutionContext tctx{};
-                tctx.role = rt::ExecutionRole::Decode;
-                tctx.actual_rows = 1u;
-                tctx.num_requests = 1u;
-                tctx.num_decode_requests = 1u;
-                tctx.model_state = tex.host_model_state;
-                tctx.weights = tex.host_weight_slots.data();
-                tctx.device_weights = tex.host_weight_table;
-                tctx.weight_count = tprog->weight_slot_count;
-                tctx.parameters = tex.host_parameter_table;
-                tctx.parameter_count = tprog->parameter_slot_count;
-                tctx.host_parameters = tex.host_parameter_slots.data();
-                tctx.host_parameter_count = static_cast<uint32_t>(tex.host_parameter_slots.size());
-                tctx.row_positions = tex.batch_context_storage.row_positions.data<uint32_t>();
-                tctx.row_sequence_slots = tex.batch_context_storage.row_sequence_slots.data<uint32_t>();
-                tctx.external_input_count = tprog->external_input_count;
-                tctx.external_output_count = tprog->external_output_count;
-                tctx.external_input_storage[0] = tex.input_ids.data<void>();
-                tctx.external_input_storage[1] = tex.input_hidden.data<void>();
-                tctx.external_inputs = tctx.external_input_storage;
-                tctx.external_output_storage[0] = tex.output_hidden.data<void>();
-                tctx.external_output_storage[1] = tex.logits.data<void>();
-                tctx.external_output_storage[2] = tex.sampled_tokens.data<void>();
-                tctx.external_output_storage[3] = tex.token_hidden.data<void>();
-                tctx.external_output_storage[4] = tex.dflash_target_hidden[0].data<void>();
-                tctx.external_outputs = tctx.external_output_storage;
-                tctx.error_word = tex.execution_status.data<uint32_t>();
-                tctx.batch_context = tex.batch_context;
-                tctx.workspace = tex.execution_workspace.data<uint8_t>();
-                tctx.workspace_bytes = tex.execution_workspace.allocation_bytes();
-                tctx.custom_decode_cache = &tex.custom_decode_cache;
-                auto tres = shelf::qwen4::try_qwen4_35b_megakernel(*tprog, tctx, stream);
-                check(tres.ok() && tres.value(), "target_hidden_taps executes on megakernel");
-                check(hipStreamSynchronize(stream) == hipSuccess, "tap sync");
-            }
+            check(tex.config.direct_forward.plan_spec.external_output_count == 5u,
+                  "tap direct plan has external_output_count=5");
+            rt::Program empty_prog{};
+            shelf::execution::HostExecutionContext tctx{};
+            tctx.role = rt::ExecutionRole::Decode;
+            tctx.actual_rows = 1u;
+            tctx.num_requests = 1u;
+            tctx.num_decode_requests = 1u;
+            tctx.model_state = tex.host_model_state;
+            tctx.direct_model_state = tex.config.direct_forward.state.get();
+            tctx.weights = tex.host_weight_slots.data();
+            tctx.device_weights = tex.host_weight_table;
+            tctx.weight_count = static_cast<uint32_t>(tex.host_weight_slots.size());
+            tctx.parameters = tex.host_parameter_table;
+            tctx.parameter_count = static_cast<uint32_t>(tex.host_parameter_slots.size());
+            tctx.host_parameters = tex.host_parameter_slots.data();
+            tctx.host_parameter_count = static_cast<uint32_t>(tex.host_parameter_slots.size());
+            tctx.row_positions = tex.batch_context_storage.row_positions.data<uint32_t>();
+            tctx.row_sequence_slots = tex.batch_context_storage.row_sequence_slots.data<uint32_t>();
+            tctx.external_input_count = tex.config.direct_forward.plan_spec.external_input_count;
+            tctx.external_output_count = tex.config.direct_forward.plan_spec.external_output_count;
+            tctx.external_input_storage[0] = tex.input_ids.data<void>();
+            tctx.external_input_storage[1] = tex.input_hidden.data<void>();
+            tctx.external_inputs = tctx.external_input_storage;
+            tctx.external_output_storage[0] = tex.output_hidden.data<void>();
+            tctx.external_output_storage[1] = tex.logits.data<void>();
+            tctx.external_output_storage[2] = tex.sampled_tokens.data<void>();
+            tctx.external_output_storage[3] = tex.token_hidden.data<void>();
+            tctx.external_output_storage[4] = tex.dflash_target_hidden[0].data<void>();
+            tctx.external_outputs = tctx.external_output_storage;
+            tctx.error_word = tex.execution_status.data<uint32_t>();
+            tctx.batch_context = tex.batch_context;
+            tctx.workspace = tex.execution_workspace.data<uint8_t>();
+            tctx.workspace_bytes = tex.execution_workspace.allocation_bytes();
+            tctx.custom_decode_cache = &tex.custom_decode_cache;
+            auto tres = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, tctx, stream);
+            check(tres.ok() && tres.value(), "target_hidden_taps executes on megakernel");
+            check(hipStreamSynchronize(stream) == hipSuccess, "tap sync");
             check(q35::executor_shutdown(tex).ok(), "tap executor_shutdown");
         }
     }
@@ -547,9 +542,8 @@ void test_invalid_token_id_bounds(hipStream_t stream) {
     std::mt19937 rng(313u);
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 16u, 16u));
     check(lowered.ok(), "oob token lower");
     if (!lowered.ok()) return;
 
@@ -566,7 +560,6 @@ void test_invalid_token_id_bounds(hipStream_t stream) {
     input.model.geometry.vocab_size = cfg.vocab_size;
     input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
     input.model.embed_tokens = &weights.embed_tokens;
-    input.lowered = lowered.value();
     input.uses_qsa_state = true;
     input.qsa_layers = 10u;
     input.qsa_head_dim = 128u;
@@ -578,6 +571,7 @@ void test_invalid_token_id_bounds(hipStream_t stream) {
 
     q35::ExecutorConfig ec;
     apply_qwen4_config(ec, cfg, weights);
+    apply_direct_build(input, ec, lowered.value());
     ec.max_batch_rows = 8u;
     ec.max_scheduled_requests = 1u;
     ec.max_scheduled_output_rows = 1u;

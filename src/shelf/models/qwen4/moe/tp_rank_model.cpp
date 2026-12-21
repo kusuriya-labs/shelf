@@ -15,7 +15,7 @@
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/moe/model.h>
 #include <shelf/models/qwen4/moe/executor_definition.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
@@ -210,23 +210,29 @@ public:
     shelf::Result<shelf::runtime::mtp::MtpDrafterInput> mtp_drafter_input(
         const shelf::runtime::mtp::MtpDrafterConfig& options) const override {
         const auto& cfg = model_.text_config();
-        qwen4::Qwen4LowerOptions lower_options;
-        lower_options.max_context_tokens = options.max_seq_len + 1u;
+        const std::size_t rows = shelf::runtime::mtp::mtp_drafter_rows(options);
+        qwen4::Qwen4DirectOptions direct_options;
+        direct_options.max_context_tokens = options.max_seq_len + 1u;
         const bool mtp_split = model_.weights().mtp_split;
-        lower_options.tp_size = mtp_split ? context_.tp_size : 1u;
-        lower_options.tp_rank = mtp_split ? context_.tp_rank : 0u;
-        lower_options.rope_attention_factor = options.rope_profile.attention_factor;
-        auto lowered = qwen4::lower_qwen4_mtp_to_primitives(
-            model_.text_config(), model_.weights(), lower_options);
-        if (!lowered.ok()) return lowered.status();
+        direct_options.tp_size = mtp_split ? context_.tp_size : 1u;
+        direct_options.tp_rank = mtp_split ? context_.tp_rank : 0u;
+        direct_options.rope_attention_factor = options.rope_profile.attention_factor;
+        direct_options.max_batch_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        direct_options.max_output_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        auto built = qwen4::build_qwen4_mtp_direct_forward(
+            model_.text_config(), model_.weights(), direct_options);
+        if (!built.ok()) return built.status();
+        auto result = built.release();
         shelf::runtime::mtp::MtpDrafterInput input;
         input.geometry = make_mtp_draft_geometry(model_.text_config());
         input.embed_tokens = &model_.weights().embed_tokens;
-        input.lowered = lowered.release();
+        input.lowered.weights = std::move(result.weights);
+        input.lowered.parameters = std::move(result.parameters);
+        input.direct_forward = std::move(result.hooks);
         input.token_row_intermediate =
             static_cast<std::size_t>(cfg.ffn.shared_expert_intermediate_size);
         input.grouped_executor_bytes = mtp_grouped_reserve_bytes(
-            shelf::runtime::mtp::mtp_drafter_rows(options), lower_options.max_context_tokens);
+            rows, direct_options.max_context_tokens);
         input.exl3_linear_shape = mtp_exl3_linear_shape();
         input.hidden_width =
             static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size);

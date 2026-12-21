@@ -13,7 +13,7 @@
 #include <shelf/models/qwen4/model/gdn_state_layout.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/quantization/exl3/exl3.h>
@@ -579,10 +579,12 @@ void test_e2e_parity_suite(hipStream_t stream) {
     std::mt19937 rng(28501u);
     build_synthetic_flashnext_weights(weights_arena, cfg, weights, rng);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
-    check(lowered.ok(), "e2e lower_qwen4_to_primitives");
+    shelf::qwen4::Qwen4DirectOptions dopts;
+    dopts.max_context_tokens = kMaxSeq;
+    dopts.max_batch_rows = 32u;
+    dopts.max_output_rows = 32u;
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(cfg, weights, dopts);
+    check(lowered.ok(), "e2e build_qwen4_direct_forward");
     if (!lowered.ok()) return;
 
     const auto gdn_layout = shelf::qwen4::make_gdn_state_layout_local(cfg, 36u, 16u, 48u);
@@ -621,7 +623,6 @@ void test_e2e_parity_suite(hipStream_t stream) {
             input.model.geometry.vocab_size = cfg.vocab_size;
             input.model.geometry.num_layers = 48u;
             input.model.embed_tokens = &weights.embed_tokens;
-            input.lowered = lowered.value();
             input.uses_qsa_state = true;
             input.qsa_layers = 12u;
             input.qsa_head_dim = 128u;
@@ -633,6 +634,9 @@ void test_e2e_parity_suite(hipStream_t stream) {
 
             rt::ExecutorConfig ec;
             apply_flashnext_config(ec, cfg, weights);
+            input.lowered.weights = lowered.value().weights;
+            input.lowered.parameters = lowered.value().parameters;
+            ec.direct_forward = lowered.value().hooks;
             ec.max_batch_rows = 16u;
             ec.max_scheduled_requests = 1u;
             ec.max_scheduled_output_rows = 1u;
@@ -710,7 +714,6 @@ void test_e2e_parity_suite(hipStream_t stream) {
             input.model.geometry.vocab_size = cfg.vocab_size;
             input.model.geometry.num_layers = 48u;
             input.model.embed_tokens = &weights.embed_tokens;
-            input.lowered = lowered.value();
             input.uses_qsa_state = true;
             input.qsa_layers = 12u;
             input.qsa_head_dim = 128u;
@@ -722,6 +725,9 @@ void test_e2e_parity_suite(hipStream_t stream) {
 
             rt::ExecutorConfig ec;
             apply_flashnext_config(ec, cfg, weights);
+            input.lowered.weights = lowered.value().weights;
+            input.lowered.parameters = lowered.value().parameters;
+            ec.direct_forward = lowered.value().hooks;
             ec.max_batch_rows = 16u;
             ec.max_scheduled_requests = kReqs;
             ec.max_scheduled_output_rows = kReqs;
@@ -834,7 +840,6 @@ void test_e2e_parity_suite(hipStream_t stream) {
             input.model.geometry.vocab_size = cfg.vocab_size;
             input.model.geometry.num_layers = 48u;
             input.model.embed_tokens = &weights.embed_tokens;
-            input.lowered = lowered.value();
             input.uses_qsa_state = true;
             input.qsa_layers = 12u;
             input.qsa_head_dim = 128u;
@@ -846,6 +851,9 @@ void test_e2e_parity_suite(hipStream_t stream) {
 
             rt::ExecutorConfig ec;
             apply_flashnext_config(ec, cfg, weights);
+            input.lowered.weights = lowered.value().weights;
+            input.lowered.parameters = lowered.value().parameters;
+            ec.direct_forward = lowered.value().hooks;
             ec.max_batch_rows = 32u;
             ec.max_scheduled_requests = 1u;
             ec.max_scheduled_output_rows = 32u;

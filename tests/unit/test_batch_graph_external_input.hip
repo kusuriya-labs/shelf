@@ -8,7 +8,6 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/qwen35/model/head_lowering.h>
 #include <shelf/runtime/graph/lowered_primitives.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/executor.h>
@@ -185,13 +184,22 @@ int main() {
     }
     {
         shelf::models::Emitter em{graph};
-        qh::HybridHeadLowering head{};
-        head.hidden_features = kHidden;
-        head.apply_final_norm = false;
-        head.lm_shape = rt::MatrixwiseShapeKey{kVocab, kHidden};
-        head.lm_weight_index = w_lm_idx;
-        head.out_vocab = kVocab;
-        (void)qh::emit_hybrid_head(em, head, sum_id, "test.");
+        const rt::ValueId out_hidden = em.value(
+            kHidden, rt::ValueDType::BF16, rt::ValueRowDomain::OUTPUT_ROWS);
+        em.emit(rt::PrimitiveNode{rt::OutputGatherNode{kHidden}}, {sum_id}, {out_hidden});
+        const rt::ValueId logits_id = em.value(
+            kVocab, rt::ValueDType::F32, rt::ValueRowDomain::OUTPUT_ROWS);
+        rt::LinearNode ln{};
+        ln.shape = rt::MatrixwiseShapeKey{kVocab, kHidden};
+        ln.weight_index = w_lm_idx;
+        ln.out_dtype = rt::ValueDType::F32;
+        em.emit(rt::PrimitiveNode{ln}, {out_hidden}, {logits_id});
+        const rt::ValueId samp_id = em.value(
+            1u, rt::ValueDType::I32, rt::ValueRowDomain::OUTPUT_ROWS);
+        rt::SamplingNode sn{};
+        sn.vocab_size = kVocab;
+        em.emit(rt::PrimitiveNode{sn}, {logits_id}, {samp_id});
+        graph.external_outputs = {out_hidden, logits_id, samp_id, sum_id};
     }
     check(rt::validate_primitive_graph(graph).ok(), "validate minimal PLE graph");
 

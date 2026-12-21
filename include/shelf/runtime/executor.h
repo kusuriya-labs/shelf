@@ -248,11 +248,16 @@ using DirectQsaReplayFn = Status (*)(
     ::shelf::execution::HostExecutionContext& ctx,
     hipStream_t stream);
 
+using DirectDisableVocabParallelLmHeadFn = void (*)(
+    void* model_state,
+    uint32_t local_vocab) noexcept;
+
 struct DirectForwardHooks {
     DirectForwardFn run = nullptr;
     DirectTpForwardFn run_tp = nullptr;
     DirectAttentionPlanSigFn attention_plan_sig = nullptr;
     DirectQsaReplayFn qsa_replay = nullptr;
+    DirectDisableVocabParallelLmHeadFn disable_vocab_parallel_lm_head = nullptr;
     DirectForwardPlanSpec plan_spec{};
     std::shared_ptr<void> state;
     bool active() const noexcept {

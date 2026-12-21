@@ -1890,6 +1890,20 @@ Status qwen4_direct_qsa_replay(
     return Status::make_ok();
 }
 
+void qwen4_direct_disable_vocab_parallel_lm_head(
+    void* model_state, uint32_t local_vocab) noexcept {
+    if (model_state == nullptr) return;
+    auto* st = static_cast<Qwen4DirectState*>(model_state);
+    st->vocab_parallel_lm_head = false;
+    st->out_vocab = local_vocab;
+    st->lm_local_cols = local_vocab;
+    const uint32_t total_executed_layers = st->use_loop
+        ? (static_cast<uint32_t>(st->layers.size()) +
+           (st->loop_depth - 1u) * (st->core_end - st->core_start))
+        : static_cast<uint32_t>(st->layers.size());
+    st->tp_barriers = 2u * total_executed_layers;
+}
+
 uint64_t estimate_qwen4_workspace_bytes(
     const Qwen4DirectState& st,
     uint32_t max_rows,
@@ -1977,7 +1991,7 @@ uint64_t estimate_qwen4_workspace_bytes(
     return align(base + sub_peak + align(max_act_q) + 65536ull);
 }
 
-}  // namespace
+}
 
 bool inspect_qwen4_direct_megakernel_info(
     const void* direct_model_state,
@@ -2144,6 +2158,10 @@ Result<Qwen4DirectBuildResult> build_qwen4_direct_forward(
     if (use_loop) {
         if (adapter == nullptr || !adapter->active()) {
             return Status::invalid_argument("Qwen4 loop_depth > 1 requires looped adapter",
+                                            __FILE__, __LINE__);
+        }
+        if (adapter->loop_depth != 0u && adapter->loop_depth != loop_depth) {
+            return Status::invalid_argument("Qwen4 looped adapter depth mismatch",
                                             __FILE__, __LINE__);
         }
         if (adapter->meta.core_end > weights.layers.size() ||
@@ -2541,6 +2559,7 @@ Result<Qwen4DirectBuildResult> build_qwen4_direct_forward(
     out.hooks.run_tp = &qwen4_direct_run_tp;
     out.hooks.attention_plan_sig = &qwen4_direct_attention_plan_sig;
     out.hooks.qsa_replay = has_qsa ? &qwen4_direct_qsa_replay : nullptr;
+    out.hooks.disable_vocab_parallel_lm_head = &qwen4_direct_disable_vocab_parallel_lm_head;
     out.hooks.plan_spec.workspace_bytes = static_cast<std::size_t>(state->workspace_bytes);
     out.hooks.plan_spec.external_input_count = state->has_ple ? 2u : 1u;
     out.hooks.plan_spec.external_output_count =
@@ -2766,6 +2785,7 @@ Result<Qwen4DirectBuildResult> build_qwen4_mtp_direct_forward(
     out.hooks.run_tp = &qwen4_direct_run_tp;
     out.hooks.attention_plan_sig = &qwen4_direct_attention_plan_sig;
     out.hooks.qsa_replay = nullptr;
+    out.hooks.disable_vocab_parallel_lm_head = &qwen4_direct_disable_vocab_parallel_lm_head;
     out.hooks.plan_spec.workspace_bytes = static_cast<std::size_t>(state->workspace_bytes);
     out.hooks.plan_spec.external_input_count = 3u;
     out.hooks.plan_spec.external_output_count = 5u;

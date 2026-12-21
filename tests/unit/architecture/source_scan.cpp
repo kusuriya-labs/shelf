@@ -431,9 +431,7 @@ void check_family_include_graph(const fs::path& root) {
     }
 
     // The Qwen4 body weight / layer wiring stays independent of the FFN module.
-    for (const auto& file : {root / "include/shelf/models/qwen4/model/layer_lowering.h",
-                             root / "src/shelf/models/qwen4/model/layer_lowering.cpp",
-                             root / "include/shelf/models/qwen4/model/weights.h"}) {
+    for (const auto& file : {root / "include/shelf/models/qwen4/model/weights.h"}) {
         std::size_t occurrences = 0;
         for (const auto& header : included_paths(read_file(file))) {
             if (header.rfind("shelf/models/qwen4/moe", 0) == 0) ++occurrences;

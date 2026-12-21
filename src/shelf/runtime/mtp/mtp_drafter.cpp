@@ -2005,7 +2005,48 @@ Result<Executor> create_draft_executor(
     const bool coarse_head = !options.require_exact_logits && mtp_coarse_head_enabled();
     if (tp != nullptr && coarse_head &&
         screen_mode == ::shelf::kernel::HeadScreenMode::Bit3 &&
-        model_input.lowered.graph.external_outputs.size() >= 3u) {
+        definition.config.direct_forward.active() &&
+        definition.config.direct_forward.plan_spec.tp_has_vocab_argmax &&
+        definition.config.direct_forward.disable_vocab_parallel_lm_head != nullptr) {
+        const uint32_t lm_idx = definition.config.direct_forward.plan_spec.head_screen_weight_slot;
+        if (lm_idx < model_input.lowered.weights.size()) {
+            auto& lm_slot = model_input.lowered.weights[lm_idx];
+            if (lm_slot.format == quantization::WeightFormat::Exl3Mul24 &&
+                lm_slot.exl3_layout_flags == kExl3LayoutNone &&
+                lm_slot.k_padded == lm_slot.cols &&
+                lm_slot.payload.exl3.codes != nullptr &&
+                lm_slot.payload.exl3.svh != nullptr &&
+                !lm_slot.payload.exl3.cpu_nmajor &&
+                tp->lm_head_tp_size > 1u &&
+                lm_slot.output_col_offset <= lm_slot.output_col_total &&
+                lm_slot.rows <= lm_slot.output_col_total - lm_slot.output_col_offset &&
+                mtp_sharded_head_screen_eligible(
+                    lm_slot.rows, lm_slot.output_col_total, lm_slot.cols,
+                    lm_slot.payload.exl3.ka, lm_slot.payload.exl3.half_rate,
+                    lm_slot.exl3_rate_blocks() != nullptr)) {
+                sharded.enabled = true;
+                sharded.local_offset = lm_slot.output_col_offset;
+                sharded.local_vocab = lm_slot.rows;
+                sharded.global_vocab = lm_slot.output_col_total;
+                sharded.shard_count = tp->lm_head_tp_size;
+                sharded_trellis = lm_slot.payload.exl3.codes;
+                sharded_svh = lm_slot.payload.exl3.svh;
+                sharded_hidden = lm_slot.cols;
+
+                lm_slot.output_col_offset = 0u;
+                lm_slot.output_col_total = 0u;
+                lm_slot.vocab_offset = 0u;
+                lm_slot.vocab_sharded = false;
+                definition.config.direct_forward.disable_vocab_parallel_lm_head(
+                    definition.config.direct_forward.state.get(), sharded.local_vocab);
+                definition.config.direct_forward.plan_spec.logits_width = sharded.local_vocab;
+                definition.config.direct_forward.plan_spec.tp_has_vocab_argmax = false;
+                model_input.model.geometry.vocab_size = sharded.local_vocab;
+            }
+        }
+    } else if (tp != nullptr && coarse_head &&
+               screen_mode == ::shelf::kernel::HeadScreenMode::Bit3 &&
+               model_input.lowered.graph.external_outputs.size() >= 3u) {
         auto& pg = model_input.lowered.graph;
         const ValueId logits_id = pg.external_outputs[1];
         std::size_t logits_node_idx = pg.nodes.size();

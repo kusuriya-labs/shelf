@@ -1,7 +1,7 @@
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/models/qwen4/exp/weights.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/runtime/graph/primitive_graph.h>
@@ -381,39 +381,18 @@ void test_tp4_kv_replication_mod4_and_schedule() {
         w.ffn[li].up_experts_host = host_empty(max_w, h);
         w.ffn[li].down_experts_host = host_empty(h, max_w);
     }
-    shelf::qwen4::Qwen4LowerOptions opts;
+    shelf::qwen4::Qwen4DirectOptions opts;
     opts.max_context_tokens = 64u;
     opts.tp_size = 4u;
     opts.tp_rank = 0u;
     opts.lm_head_tp_size = 4u;
     opts.lm_head_tp_rank = 0u;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(small, w, opts);
-    if (!lowered.ok()) std::printf("  tp4 lower err: %s\n", lowered.status().message().c_str());
-    check(lowered.ok(), "TP4 Mod-4 lowering succeeds");
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(small, w, opts);
+    if (!lowered.ok()) std::printf("  tp4 direct err: %s\n", lowered.status().message().c_str());
+    check(lowered.ok() && lowered.value().hooks.active(), "TP4 Mod-4 direct build succeeds");
     if (lowered.ok()) {
-        const auto& g = lowered.value().graph;
-        check(rt::validate_primitive_graph(g).ok(), "TP4 Mod-4 graph validates");
-        rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
-        rt::ProgramBuildOptions bopts{};
-        bopts.max_output_rows = 4u;
-        auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
-        check(prog.ok(), "TP4 Mod-4 decode program builds");
-        if (prog.ok()) {
-            auto sched = rt::build_tp_execution_schedule(g, prog.value(), 4u);
-            check(sched.ok(), "TP4 Mod-4 tp schedule builds");
-            if (sched.ok()) {
-                std::uint32_t moe_oneshot_segs = 0u;
-                std::uint32_t moe_sigmoid_segs = 0u;
-                for (const auto& seg : sched.value().segments) {
-                    if (seg.producer_moe_combine_dispatch != UINT32_MAX) {
-                        ++moe_oneshot_segs;
-                        if (seg.producer_moe_sigmoid_dispatch != UINT32_MAX) ++moe_sigmoid_segs;
-                    }
-                }
-                check(moe_oneshot_segs == 4u && moe_sigmoid_segs == 4u,
-                      "TP4 schedule detects producer MOE_COMBINE and SIGMOID on all 4 layers");
-            }
-        }
+        check(lowered.value().hooks.plan_spec.tp_has_vocab_argmax,
+              "TP4 Mod-4 direct build sets vocab-parallel argmax");
     }
 }
 
@@ -557,25 +536,15 @@ void test_tp2_exl3_mod2_and_schedule() {
             w.ffn[li].up_experts_host = host_empty(max_w, h);
             w.ffn[li].down_experts_host = host_empty(h, max_w);
         }
-        shelf::qwen4::Qwen4LowerOptions opts;
+        shelf::qwen4::Qwen4DirectOptions opts;
         opts.max_context_tokens = 64u;
         opts.tp_size = 2u;
         opts.tp_rank = rank;
         opts.lm_head_tp_size = 2u;
         opts.lm_head_tp_rank = rank;
-        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(small, w, opts);
-        check(lowered.ok(), "TP2 EXL3 Mod-2 lowering succeeds");
+        auto lowered = shelf::qwen4::build_qwen4_direct_forward(small, w, opts);
+        check(lowered.ok() && lowered.value().hooks.active(), "TP2 EXL3 Mod-2 direct build succeeds");
         if (!lowered.ok()) continue;
-        const auto& g = lowered.value().graph;
-        check(rt::validate_primitive_graph(g).ok(), "TP2 EXL3 Mod-2 graph validates");
-        rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
-        rt::ProgramBuildOptions bopts{};
-        bopts.max_output_rows = 4u;
-        auto prog = rt::build_program(g, wview, rt::RowBucket::R16, rt::ExecutionClass::DECODE, bopts);
-        check(prog.ok(), "TP2 EXL3 Mod-2 decode program compiles");
-        if (!prog.ok()) continue;
-        auto sched = rt::build_tp_execution_schedule(g, prog.value(), 2u);
-        check(sched.ok(), "TP2 EXL3 Mod-2 TP schedule builds");
         const auto mx = [](uint32_t rows, uint32_t cols) {
             auto v = mat(rows, cols);
             v.encoding = shelf::weights::MatrixEncoding::Mxfp4;
@@ -592,8 +561,8 @@ void test_tp2_exl3_mod2_and_schedule() {
             ffn.up_experts_host = host_empty(320u, h);
             ffn.down_experts_host = host_empty(h, 320u);
         }
-        auto even = shelf::qwen4::lower_qwen4_to_primitives(small, w, opts);
-        check(even.ok() && rt::validate_primitive_graph(even.value().graph).ok(),
+        auto even = shelf::qwen4::build_qwen4_direct_forward(small, w, opts);
+        check(even.ok() && even.value().hooks.active(),
               "TP2 MXFP4 retains even 320-wide expert split");
     }
 }
@@ -645,61 +614,31 @@ void test_tp2_sequence_parallel_schedule() {
         w.layers[2].ple.present = true;
         w.layers[2].ple.key_proj = mat(1024u, 256u);
         w.layers[2].ple.value_proj = mat(256u, 256u);
-        shelf::qwen4::Qwen4LowerOptions opts;
+        shelf::qwen4::Qwen4DirectOptions opts;
         opts.max_context_tokens = 64u;
         opts.tp_size = tp_size;
         opts.tp_rank = 0u;
         opts.lm_head_tp_size = tp_size;
         opts.lm_head_tp_rank = 0u;
         opts.expose_wide_hidden = expose_wide;
-        auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, w, opts);
-        check(lowered.ok(), "SP schedule lowering succeeds");
-        rt::WeightTableView wview{lowered.value().weights.data(), lowered.value().weights.size()};
-        rt::ProgramBuildOptions bopts{};
-        bopts.max_output_rows = 4u;
-        auto prog = rt::build_program(lowered.value().graph, wview, rt::RowBucket::R256,
-                                      rt::ExecutionClass::PREFILL, bopts);
-        check(prog.ok(), "SP schedule program builds");
-        auto sched = rt::build_tp_execution_schedule(lowered.value().graph, prog.value(), tp_size);
-        check(sched.ok(), "SP schedule builds");
-        return sched.release();
+        auto built = shelf::qwen4::build_qwen4_direct_forward(cfg, w, opts);
+        check(built.ok() && built.value().hooks.active(), "SP direct build succeeds");
+        return built.release();
     };
 
-    check(!run_case(false, 1u).sp_enabled, "TP1 does not enable TP2 SP");
+    check(!run_case(false, 1u).hooks.plan_spec.tp_has_vocab_argmax,
+          "TP1 does not enable vocab-parallel argmax");
     const auto s2 = run_case(false, 2u);
-    check(s2.sp_enabled, "TP2 SP enabled on Qwen4 with PLE");
-    check(s2.segments.size() == 10u, "4 layers + vocab-parallel head -> 10 TP segments");
-    if (s2.segments.size() == 10u) {
-        check(!s2.segments[0].sp_in && s2.segments[0].sp_reduce_scatter && !s2.segments[0].sp_exit_allgather,
-              "L0 attn enters SP");
-        check(s2.segments[1].sp_in && s2.segments[1].sp_reduce_scatter && !s2.segments[1].sp_exit_allgather,
-              "L0 moe stays in SP");
-        check(s2.segments[2].sp_in && s2.segments[2].sp_reduce_scatter && !s2.segments[2].sp_exit_allgather,
-              "L1 attn stays in SP");
-        check(s2.segments[3].sp_in && s2.segments[3].sp_reduce_scatter && s2.segments[3].sp_exit_allgather,
-              "L1 moe exits SP before L2 PLE");
-        check(!s2.segments[4].sp_in && s2.segments[4].sp_reduce_scatter && !s2.segments[4].sp_exit_allgather,
-              "L2 PLE runs non-SP then L2 attn re-enters SP");
-        check(s2.segments[7].sp_in && s2.segments[7].sp_reduce_scatter && !s2.segments[7].sp_exit_allgather,
-              "L3 moe enters SP for final mixer when wide hidden not exposed");
-        check(s2.segments[8].sp_in && !s2.segments[8].sp_reduce_scatter,
-              "Final mixer runs in SP and gathers before head");
-        check(!s2.segments[9].sp_in && !s2.segments[9].sp_reduce_scatter,
-              "Sampling tail is non-SP");
-    }
-
+    check(s2.hooks.plan_spec.tp_has_vocab_argmax, "TP2 enables vocab-parallel argmax");
+    check(s2.hooks.plan_spec.external_output_count == 4u,
+          "TP2 direct outputs without wide hidden");
     const auto s2_wide = run_case(true, 2u);
-    check(s2_wide.sp_enabled, "TP2 SP enabled with expose_wide_hidden");
-    if (s2_wide.segments.size() == 10u) {
-        check(s2_wide.segments[7].sp_in && s2_wide.segments[7].sp_reduce_scatter &&
-                  s2_wide.segments[7].sp_exit_allgather,
-              "L3 moe exits SP via allgather when expose_wide_hidden is true");
-        check(!s2_wide.segments[8].sp_in && !s2_wide.segments[8].sp_reduce_scatter,
-              "Final mixer runs non-SP when expose_wide_hidden is true");
-    }
-
+    check(s2_wide.hooks.plan_spec.tp_has_vocab_argmax,
+          "TP2 enables vocab-parallel argmax with expose_wide_hidden");
+    check(s2_wide.hooks.plan_spec.external_output_count == 5u,
+          "TP2 direct outputs include wide hidden");
     const auto s4 = run_case(false, 4u);
-    check(!s4.sp_enabled, "TP4 does not enable TP2 SP");
+    check(s4.hooks.plan_spec.tp_has_vocab_argmax, "TP4 enables vocab-parallel argmax");
 }
 
 }

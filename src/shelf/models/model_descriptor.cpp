@@ -37,7 +37,7 @@
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/models/qwen4/model/mtp_verify.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/moe/executor_definition.h>
@@ -1020,12 +1020,18 @@ public:
         input.token_row_intermediate = model_->text_config().ffn.shared_expert_intermediate_size;
         input.grouped_executor_bytes = shelf::qwen4::mtp_grouped_executor_bytes(
             model_->text_config(), rows, options.max_seq_len + 1u);
-        shelf::qwen4::Qwen4LowerOptions lower_options;
-        lower_options.max_context_tokens = options.max_seq_len + 1u;
-        auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(
-            model_->text_config(), model_->weights(), lower_options, lm_head_override);
-        if (!lowered.ok()) return lowered.status();
-        input.lowered = lowered.release();
+        shelf::qwen4::Qwen4DirectOptions direct_options;
+        direct_options.max_context_tokens = options.max_seq_len + 1u;
+        direct_options.rope_attention_factor = options.rope_profile.attention_factor;
+        direct_options.max_batch_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        direct_options.max_output_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        auto built = shelf::qwen4::build_qwen4_mtp_direct_forward(
+            model_->text_config(), model_->weights(), direct_options, lm_head_override);
+        if (!built.ok()) return built.status();
+        auto result = built.release();
+        input.lowered.weights = std::move(result.weights);
+        input.lowered.parameters = std::move(result.parameters);
+        input.direct_forward = std::move(result.hooks);
         input.has_host_experts = model_->weights().host_expert_bytes() != 0u;
         input.exl3_linear_shape = shelf::qwen4::exp::mtp_exl3_linear_shape(model_->weights());
         input.async_verify = shelf::qwen4::mtp_async_verify_profile(model_->text_config());
@@ -1247,12 +1253,18 @@ public:
         const std::size_t rows = runtime::mtp::mtp_drafter_rows(options);
         input.token_row_intermediate = model_->text_config().ffn.shared_expert_intermediate_size;
         input.grouped_executor_bytes = shelf::qwen4::moe::mtp_grouped_executor_bytes(*model_, rows);
-        shelf::qwen4::Qwen4LowerOptions lower_options;
-        lower_options.max_context_tokens = options.max_seq_len + 1u;
-        auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(
-            model_->text_config(), model_->weights(), lower_options, lm_head_override);
-        if (!lowered.ok()) return lowered.status();
-        input.lowered = lowered.release();
+        shelf::qwen4::Qwen4DirectOptions direct_options;
+        direct_options.max_context_tokens = options.max_seq_len + 1u;
+        direct_options.rope_attention_factor = options.rope_profile.attention_factor;
+        direct_options.max_batch_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        direct_options.max_output_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        auto built = shelf::qwen4::build_qwen4_mtp_direct_forward(
+            model_->text_config(), model_->weights(), direct_options, lm_head_override);
+        if (!built.ok()) return built.status();
+        auto result = built.release();
+        input.lowered.weights = std::move(result.weights);
+        input.lowered.parameters = std::move(result.parameters);
+        input.direct_forward = std::move(result.hooks);
         input.exl3_linear_shape = shelf::qwen4::moe::mtp_exl3_linear_shape(model_->weights());
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
         input.hidden_width = mtp_token_hidden_width();

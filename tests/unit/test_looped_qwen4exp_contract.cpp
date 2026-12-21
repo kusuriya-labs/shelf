@@ -1,6 +1,6 @@
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/qwen4/exp/looped_adapter.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/loop_gate.h>
@@ -318,117 +318,60 @@ void test_looped_lowering_contracts() {
     }
     adapter.coda_layers.push_back(make_layer_lora(6u, 0u));
 
-    // 1) T=1 must stay bit-exact with no adapter.
-    shelf::qwen4::Qwen4LowerOptions base_opts;
+    shelf::qwen4::Qwen4DirectOptions base_opts;
     base_opts.max_context_tokens = 64u;
-    auto base_res = shelf::qwen4::lower_qwen4_to_primitives(config, weights, base_opts);
+    auto base_res = shelf::qwen4::build_qwen4_direct_forward(config, weights, base_opts);
     if (!base_res.ok()) std::printf("base_res error: %s\n", base_res.status().message().c_str());
-    check(base_res.ok(), "base lowering succeeds");
+    check(base_res.ok(), "base direct build succeeds");
 
-    shelf::qwen4::Qwen4LowerOptions t1_opts = base_opts;
+    shelf::qwen4::Qwen4DirectOptions t1_opts = base_opts;
     t1_opts.looped_adapter = &adapter;
     t1_opts.loop_depth = 1u;
-    auto t1_res = shelf::qwen4::lower_qwen4_to_primitives(config, weights, t1_opts);
+    auto t1_res = shelf::qwen4::build_qwen4_direct_forward(config, weights, t1_opts);
     if (!t1_res.ok()) std::printf("t1_res error: %s\n", t1_res.status().message().c_str());
-    check(t1_res.ok(), "T=1 lowering succeeds");
+    check(t1_res.ok(), "T=1 direct build succeeds");
     if (base_res.ok() && t1_res.ok()) {
-        check(base_res.value().graph.nodes.size() == t1_res.value().graph.nodes.size(),
-              "T=1 exact zero overhead node count");
+        check(base_res.value().weights.size() == t1_res.value().weights.size(),
+              "T=1 exact zero overhead weight count");
+        check(base_res.value().hooks.plan_spec.workspace_bytes ==
+                  t1_res.value().hooks.plan_spec.workspace_bytes,
+              "T=1 exact zero overhead workspace bytes");
     }
 
-    // 2) T=2 with loop_cd_alpha = 0.0 (ckpt_final.safetensors default).
-    shelf::qwen4::Qwen4LowerOptions t2_opts = base_opts;
+    shelf::qwen4::Qwen4DirectOptions t2_opts = base_opts;
     t2_opts.looped_adapter = &adapter;
     t2_opts.loop_depth = 2u;
     t2_opts.loop_gate = rt::LoopGateMode::Think;
     t2_opts.loop_cd_alpha = 0.0f;
     adapter.loop_depth = 2u;
-    auto t2_res = shelf::qwen4::lower_qwen4_to_primitives(config, weights, t2_opts);
+    auto t2_res = shelf::qwen4::build_qwen4_direct_forward(config, weights, t2_opts);
     if (!t2_res.ok()) std::printf("t2_res error: %s\n", t2_res.status().message().c_str());
-    check(t2_res.ok(), "T=2 lowering succeeds");
+    check(t2_res.ok(), "T=2 direct build succeeds");
     if (t2_res.ok()) {
-        const auto& g = t2_res.value().graph;
-        check(rt::validate_primitive_graph(g).ok(), "T=2 graph validates");
-        std::uint32_t ws_cnt = 0u, mix_cnt = 0u, cd_cnt = 0u, gdn_cnt = 0u, pa_cnt = 0u;
-        std::uint32_t lora_cnt = 0u, router_lora_f32_cnt = 0u;
-        rt::ValueId previous_exit{};
-        for (std::size_t ni = 0u; ni < g.nodes.size(); ++ni) {
-            const auto& nw = g.nodes[ni];
-            const auto kind = rt::primitive_kind_of(nw.node);
-            if (kind == rt::PrimitiveKind::LOOPED_WORKSPACE_ENTRY) {
-                ++ws_cnt;
-                previous_exit = nw.inputs[0];
-                const auto& wn = std::get<rt::LoopedWorkspaceEntryNode>(nw.node);
-                check(wn.hc_count == kHc && wn.s_hat_mode == 1u,
-                      "WorkspaceEntry uses 4-stream mul_ref_rms");
-            } else if (kind == rt::PrimitiveKind::LOOPED_CROSS_PASS_MIXER) {
-                ++mix_cnt;
-                const auto& mn = std::get<rt::LoopedCrossPassMixerNode>(nw.node);
-                check(nw.inputs[1].id == previous_exit.id, "all mixers read the previous core exit");
-                check(mn.hc_count == kHc, "CrossPassMixer uses hc=4");
-            } else if (kind == rt::PrimitiveKind::LOOPED_CD_HIDDEN) {
-                ++cd_cnt;
-            } else if (kind == rt::PrimitiveKind::GDN_RECURRENCE) {
-                ++gdn_cnt;
-            } else if (kind == rt::PrimitiveKind::PAGED_ATTENTION) {
-                ++pa_cnt;
-            } else if (kind == rt::PrimitiveKind::LOOPED_LORA_ADD) {
-                ++lora_cnt;
-                if (ni > 0u &&
-                    rt::primitive_kind_of(g.nodes[ni - 1u].node) == rt::PrimitiveKind::LINEAR &&
-                    g.nodes[ni - 1u].debug_name.find("moe_router_logits") != std::string::npos) {
-                    const auto& ln = std::get<rt::LinearNode>(g.nodes[ni - 1u].node);
-                    check(ln.out_dtype == rt::ValueDType::F32,
-                          "MoE router with LoRA keeps F32 output");
-                    const auto& adapter_node = std::get<rt::LoopedLoraAddNode>(nw.node);
-                    const auto& slots = t2_res.value().weights;
-                    check(slots[adapter_node.lora_a_weight_index].payload_dtype == rt::ValueDType::F32 &&
-                          slots[adapter_node.lora_b_weight_index].payload_dtype == rt::ValueDType::F32 &&
-                          !adapter_node.bf16_intermediates, "router preserves checkpoint precision");
-                    ++router_lora_f32_cnt;
-                }
-            }
-        }
-        check(ws_cnt == 1u, "T=2 has 1 WorkspaceEntry");
-        check(mix_cnt == 4u, "T=2 has 4 CrossPassMixers (core_end-core_start)");
-        check(cd_cnt == 0u, "T=2 alpha=0 omits LoopCD-Hidden");
-        check(gdn_cnt == 6u + 3u, "T=2 allocates extra logical GDN states");
-        check(pa_cnt == 2u + 1u, "T=2 allocates extra logical attention states");
-        // Core [2..5] on pass 1 has 4 router LoRAs + coda L6 has 1 router LoRA = 5.
-        check(router_lora_f32_cnt == 5u, "router LoRA on Core pass 1 + Coda L6 (not frozen L7)");
-        // Total LoRAs for T=2: Core (3 GDN * 9 + 1 Attn * 8 = 35) + Coda L6 (1 GDN * 9) = 44.
-        check(lora_cnt == 44u, "total LOOPED_LORA_ADD count across Core pass 1 + Coda L6");
+        check(t2_res.value().hooks.active(), "T=2 direct hooks active");
+        check(t2_res.value().weights.size() > base_res.value().weights.size(),
+              "T=2 registers looped adapter weights");
+        check(t2_res.value().hooks.plan_spec.workspace_bytes >
+                  base_res.value().hooks.plan_spec.workspace_bytes,
+              "T=2 reserves looped workspace buffers");
+        shelf::qwen4::Qwen4DirectMegakernelInfo info{};
+        check(shelf::qwen4::inspect_qwen4_direct_megakernel_info(
+                  t2_res.value().hooks.state.get(), info) && info.use_loop,
+              "T=2 marks use_loop in direct megakernel info");
     }
 
-    // 3) T=3 with loop_cd_alpha = 0.15 emits LoopCD-Hidden and scales logical states.
-    shelf::qwen4::Qwen4LowerOptions t3_opts = t2_opts;
+    shelf::qwen4::Qwen4DirectOptions t3_opts = t2_opts;
     t3_opts.loop_depth = 3u;
     t3_opts.loop_cd_alpha = 0.15f;
-    check(!shelf::qwen4::lower_qwen4_to_primitives(config, weights, t3_opts).ok(),
+    check(!shelf::qwen4::build_qwen4_direct_forward(config, weights, t3_opts).ok(),
           "reject gates folded for another depth");
     adapter.loop_depth = 3u;
-    auto t3_res = shelf::qwen4::lower_qwen4_to_primitives(config, weights, t3_opts);
-    check(t3_res.ok(), "T=3 lowering succeeds");
-    if (t3_res.ok()) {
-        const auto& g = t3_res.value().graph;
-        check(rt::validate_primitive_graph(g).ok(), "T=3 graph validates");
-        std::uint32_t ws_cnt = 0u, mix_cnt = 0u, cd_cnt = 0u, gdn_cnt = 0u, pa_cnt = 0u;
-        for (const auto& nw : g.nodes) {
-            const auto kind = rt::primitive_kind_of(nw.node);
-            if (kind == rt::PrimitiveKind::LOOPED_WORKSPACE_ENTRY) ++ws_cnt;
-            else if (kind == rt::PrimitiveKind::LOOPED_CROSS_PASS_MIXER) ++mix_cnt;
-            else if (kind == rt::PrimitiveKind::LOOPED_CD_HIDDEN) ++cd_cnt;
-            else if (kind == rt::PrimitiveKind::GDN_RECURRENCE) ++gdn_cnt;
-            else if (kind == rt::PrimitiveKind::PAGED_ATTENTION) ++pa_cnt;
-        }
-        check(ws_cnt == 2u && mix_cnt == 8u && cd_cnt == 1u, "T=3 loop primitive counts");
-        check(gdn_cnt == 6u + 6u && pa_cnt == 2u + 2u, "T=3 logical KV/GDN state counts");
-    }
+    auto t3_res = shelf::qwen4::build_qwen4_direct_forward(config, weights, t3_opts);
+    check(t3_res.ok() && t3_res.value().hooks.active(), "T=3 direct build succeeds");
 
-    // 4) Reject PLE inside Core.
     adapter.loop_depth = 2u;
     weights.layers[2].ple.present = true;
-    auto bad_ple = shelf::qwen4::lower_qwen4_to_primitives(config, weights, t2_opts);
+    auto bad_ple = shelf::qwen4::build_qwen4_direct_forward(config, weights, t2_opts);
     check(!bad_ple.ok(), "reject PLE layer inside Core");
 }
 
