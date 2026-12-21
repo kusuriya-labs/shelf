@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/models/common/emitter.h>
 #include <shelf/weights/matrix_weight.h>
 

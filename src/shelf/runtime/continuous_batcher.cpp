@@ -12,7 +12,7 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 #include <shelf/inference/state/paged_types.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>

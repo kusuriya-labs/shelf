@@ -1,7 +1,7 @@
 #pragma once
 #include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/core/status.h>
-#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/cvec.h>

@@ -7,7 +7,7 @@
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>

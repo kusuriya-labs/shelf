@@ -3,7 +3,7 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/kernels/kv_types.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/common/moe/expert_cache.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>

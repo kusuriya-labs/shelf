@@ -1,17 +1,17 @@
 #pragma once
 
 #include <shelf/core/memory/types.h>
-#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/plan_arrays.h>
-#include <shelf/kernels/fused/ple_gather.h>
-#include <shelf/kernels/fused/qsa_key_cache.h>
+#include <shelf/kernels/arch/ple/ple_gather.h>
+#include <shelf/kernels/arch/qsa/qsa_key_cache.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
-#include <shelf/kernels/optimized/gdn/conv1d.h>
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/gdn/conv1d.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 #include <shelf/kernels/optimized/linear/exl3_family/types.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 

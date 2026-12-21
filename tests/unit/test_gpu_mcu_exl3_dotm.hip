@@ -1,6 +1,6 @@
 #define SHELF_GPU_MCU_HSACO 1
-#include "shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-#include "shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
+#include "shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
+#include "shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_exl3_dotm.h"
 #include "support/test_harness.h"
 
 #include <hip/hip_runtime.h>

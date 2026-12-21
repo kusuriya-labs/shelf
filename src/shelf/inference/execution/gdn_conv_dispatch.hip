@@ -2,7 +2,7 @@
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/state/state_spec.h>
 #include <shelf/inference/execution/physical_launch.h>
-#include <shelf/kernels/optimized/gdn/conv1d.h>
+#include <shelf/kernels/arch/gdn/conv1d.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>

@@ -1,7 +1,7 @@
 #include <shelf/models/plamo3/model/executor_definition.h>
 #include <shelf/models/plamo3/model/lower_to_primitives.h>
 #include <shelf/models/plamo3/model/megakernel_dispatch.h>
-#include <shelf/kernels/fused/plamo3/megakernel.h>
+#include <shelf/models/plamo3/kernels/megakernel.h>
 
 namespace shelf::plamo3 {
 

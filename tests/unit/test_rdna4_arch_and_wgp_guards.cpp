@@ -2,7 +2,7 @@
 #include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
 
 #include <shelf/inference/scheduling/scheduled_batch.h>
-#include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include <shelf/models/qwen4/model/mcu_batch_decode.h>
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>

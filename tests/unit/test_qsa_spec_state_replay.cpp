@@ -1,8 +1,8 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/inference/state/spec_state_history.h>
-#include <shelf/kernels/fused/qsa_key_cache.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa_key_cache.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 

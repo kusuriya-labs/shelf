@@ -1,8 +1,8 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/weights/matrix_weight.h>
 

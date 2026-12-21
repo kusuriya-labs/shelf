@@ -13,8 +13,8 @@
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
-#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>

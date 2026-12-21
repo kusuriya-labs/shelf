@@ -2,7 +2,7 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/inference/state/spec_state_history.h>
-#include <shelf/kernels/fused/mtp_batch_ops.h>
+#include <shelf/kernels/arch/mtp/mtp_batch_ops.h>
 #include <hip/hip_runtime.h>
 
 #include <cmath>

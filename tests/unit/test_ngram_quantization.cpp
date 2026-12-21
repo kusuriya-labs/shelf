@@ -1,4 +1,4 @@
-#include <shelf/kernels/fused/ple_gather.h>
+#include <shelf/kernels/arch/ple/ple_gather.h>
 #include <shelf/quantization/ngram/ngram.h>
 #include <shelf/io/safetensors_writer.h>
 #include "support/temp_dir.h"

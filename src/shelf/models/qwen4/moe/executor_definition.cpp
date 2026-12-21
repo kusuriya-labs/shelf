@@ -1,6 +1,6 @@
 #include <shelf/models/qwen4/moe/executor_definition.h>
 
-#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include "../model/mcu_mtp_verify.h"
 #include <shelf/inference/state/ple_conv_state_pool.h>

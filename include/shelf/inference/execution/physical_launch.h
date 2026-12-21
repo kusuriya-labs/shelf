@@ -4,10 +4,10 @@
 #include <shelf/kernels/optimized/activation_quantize.h>
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
-#include <shelf/kernels/optimized/gdn/conv1d.h>
+#include <shelf/kernels/arch/gdn/conv1d.h>
 #include <shelf/kernels/optimized/kv_append.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 #include <shelf/kernels/optimized/l2_normalize.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/kernels/kv_types.h>

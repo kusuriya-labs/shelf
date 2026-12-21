@@ -6,11 +6,11 @@
 
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/runtime_tuning.h>
-#include <shelf/kernels/fused/mtp_batch_ops.h>
+#include <shelf/kernels/arch/mtp/mtp_batch_ops.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/executor_footprint.h>
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 #include <shelf/runtime/spec/spec_decode.h>
 #include <shelf/runtime/spec/spec_verify_options.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>

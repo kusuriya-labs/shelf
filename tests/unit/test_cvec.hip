@@ -3,8 +3,8 @@
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/hyper_connection_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
-#include <shelf/kernels/fused/hyper_connection.h>
-#include <shelf/kernels/fused/qwen4_35b/detail/common_device.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h>
 #include <shelf/runtime/cvec.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>

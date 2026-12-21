@@ -1,7 +1,7 @@
 #include <shelf/models/hunyuan_dense/model/decode_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/kernels/fused/hunyuan_dense/decode.h>
+#include <shelf/models/hunyuan_dense/kernels/decode.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 
 #include <algorithm>

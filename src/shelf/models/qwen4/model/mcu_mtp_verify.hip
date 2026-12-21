@@ -3,9 +3,9 @@
 #include "mcu_worker_images.h"
 
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
-#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
-#include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_mtp_abi.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>

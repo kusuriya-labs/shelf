@@ -1,7 +1,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/state/qsa_state_pool.h>
-#include <shelf/kernels/fused/qsa_key_cache.h>
+#include <shelf/kernels/arch/qsa/qsa_key_cache.h>
 
 #include <hip/hip_runtime.h>
 

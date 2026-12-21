@@ -6,12 +6,12 @@
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/state/state_spec.h>
 #include <shelf/kernels/fused/exl3/grouped.h>
-#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/router.h>
-#include <shelf/kernels/optimized/attention/qsa_sparse.h>
-#include <shelf/kernels/optimized/gdn/conv1d.h>
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/qsa/qsa_sparse.h>
+#include <shelf/kernels/arch/gdn/conv1d.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 #include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/quantization/weight_format.h>
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>

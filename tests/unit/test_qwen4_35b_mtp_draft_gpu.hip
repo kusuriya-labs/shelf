@@ -1,7 +1,7 @@
 #include <shelf/core/memory/types.h>
-#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
-#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
-#include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/quantization/weight_format.h>
 #include <shelf/components/gpu_mcu/infrastructure/aql.h>

@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/inference/execution/optimized_dispatch.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/runtime/program/program.h>
 
 #include <hip/hip_runtime.h>

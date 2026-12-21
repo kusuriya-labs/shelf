@@ -3,7 +3,7 @@
 #include <shelf/inference/execution/hyper_connection_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
-#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/kernels/optimized/detail/device_arch.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>

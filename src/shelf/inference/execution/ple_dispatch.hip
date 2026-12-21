@@ -5,9 +5,9 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/state_spec.h>
 #include <shelf/kernels/model_dispatch_state.h>
-#include <shelf/kernels/optimized/ple.h>
-#include <shelf/kernels/fused/ple_conv.h>
-#include <shelf/kernels/optimized/repeat_streams.h>
+#include <shelf/kernels/arch/ple/ple.h>
+#include <shelf/kernels/arch/ple/ple_conv.h>
+#include <shelf/kernels/arch/hyper_connection/repeat_streams.h>
 
 namespace shelf::execution {
 

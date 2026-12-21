@@ -1,6 +1,6 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/kernels/fused/looped_qwen.h>
+#include <shelf/kernels/arch/looped_qwen/looped_qwen.h>
 #include <shelf/models/qwen4/exp/looped_adapter.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>

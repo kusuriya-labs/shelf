@@ -16,9 +16,9 @@
 #include <shelf/runtime/dflash2/dflash2_tree_budget.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
-#include <shelf/kernels/fused/mtp_batch_ops.h>
-#include <shelf/kernels/fused/ple_conv.h>
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/mtp/mtp_batch_ops.h>
+#include <shelf/kernels/arch/ple/ple_conv.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 
 #include <algorithm>
 #include <array>

@@ -6,7 +6,7 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/attention/paged_verify.h>
-#include <shelf/kernels/optimized/attention/qsa_sparse.h>
+#include <shelf/kernels/arch/qsa/qsa_sparse.h>
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>

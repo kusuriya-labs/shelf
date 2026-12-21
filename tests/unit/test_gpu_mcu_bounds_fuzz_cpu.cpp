@@ -1,8 +1,8 @@
 #include "support/test_harness.h"
 
-#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
-#include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
-#include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>

@@ -48,8 +48,9 @@ inference共通層
   inference/prefix     (radix tree / refcount 付き page 共有 / eviction)
       ↓
 kernel層
-  kernels/optimized  (family per file; linear / attention / gdn / elementwise / ...)
-  kernels/fused      (複数処理を 1 launch に統合; moe / exl3 / rotg4 / looped_qwen / ...)
+  kernels/optimized  (汎用プリミティブ; linear / attention / elementwise / rmsnorm / rope / sampling / ...)
+  kernels/fused      (汎用融合カーネル; moe / exl3 / rotg4 / ...)
+  kernels/arch       (特定アーキテクチャのブロック演算; gdn / qsa / ple / hyper_connection / looped_qwen / mtp)
   kernels/cpu        (ホスト AVX2 演算; shelf_cpu_moe)
   kernels/correctness (1 TU + detail/*.inc + standalone/)
       ↓

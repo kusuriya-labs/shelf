@@ -1,7 +1,7 @@
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/runtime_tuning.h>
-#include <shelf/kernels/fused/ple_gather.h>
+#include <shelf/kernels/arch/ple/ple_gather.h>
 
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/exl3/exl3.h>

@@ -209,7 +209,7 @@ amdhsa.kernels:
         self.assertEqual(kernels[0].lds_size, 12360)
 
     def test_hunyuan_standalone_residency(self):
-        self.assertIn("src/shelf/kernels/fused/hunyuan_dense/decode.hip", checker.COOP_ELF_SOURCES)
+        self.assertIn("src/shelf/models/hunyuan_dense/kernels/decode.hip", checker.COOP_ELF_SOURCES)
         name = "hunyuan_persistent_decode_kernel"
         for target, count in (("gfx1201", 128), ("gfx1200", 64)):
             arch = checker.ARCH_PROFILES[target]
@@ -324,7 +324,7 @@ amdhsa.kernels:
         self.assertTrue(any("sgpr_spill_count=1" in v for v in viols))
 
     def test_mtp_draft_step5_lds_barriers(self):
-        src = (ROOT / "src/shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.hip").read_text()
+        src = (ROOT / "src/shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.hip").read_text()
         step = src[src.index("for (uint32_t idx = cta; idx < total_qk;"):]
         step = step[:step.index("grid_barrier(")]
         rope = step[step.rindex("s.red[partner]"):step.index("s.red[warp] = km")]

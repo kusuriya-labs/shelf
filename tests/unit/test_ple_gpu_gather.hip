@@ -1,7 +1,7 @@
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/io/safetensors_writer.h>
-#include <shelf/kernels/fused/ple_gather.h>
+#include <shelf/kernels/arch/ple/ple_gather.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/models/qwen4/model/config.h>

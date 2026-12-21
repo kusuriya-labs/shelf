@@ -1,6 +1,6 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/kernels/fused/moe/combine.h>

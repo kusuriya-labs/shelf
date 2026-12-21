@@ -1,5 +1,5 @@
 #include <shelf/runtime/spec/gdn_spec_history.h>
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 
 #include <algorithm>
 #include <vector>

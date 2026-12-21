@@ -5,9 +5,9 @@
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/state/state_spec.h>
 #include <shelf/kernels/model_dispatch_state.h>
-#include <shelf/kernels/fused/qsa_key_cache.h>
-#include <shelf/kernels/optimized/qsa.h>
-#include <shelf/kernels/optimized/attention/qsa_sparse.h>
+#include <shelf/kernels/arch/qsa/qsa_key_cache.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa_sparse.h>
 #include <shelf/runtime/program/qsa_mask_policy.h>
 
 #include <algorithm>

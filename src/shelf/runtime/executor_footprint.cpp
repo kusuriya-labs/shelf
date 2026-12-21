@@ -6,7 +6,7 @@
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/kernels/optimized/radix_topn.h>
 #include <shelf/kernels/optimized/sampling_limits.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 
 #include <algorithm>
 

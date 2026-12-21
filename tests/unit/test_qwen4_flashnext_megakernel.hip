@@ -9,7 +9,7 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.h>
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>

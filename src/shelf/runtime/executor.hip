@@ -5,7 +5,7 @@
 #include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/components/gpu_mcu/mcu_policy.h>
 #include <shelf/components/tp/p2p_protocol_contract.h>
-#include <shelf/kernels/fused/looped_qwen.h>
+#include <shelf/kernels/arch/looped_qwen/looped_qwen.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/runtime/stream_bridge.h>
 #include <shelf/kernels/kv_types.h>
@@ -16,7 +16,7 @@
 #include <cstdlib>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/exl3_dense_workspace.h>
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 #include <shelf/kernels/optimized/sampling.h>
 #include <shelf/components/spec/spec_sampling_coupling.h>
 #include <shelf/runtime/executor_footprint.h>
@@ -39,7 +39,7 @@
 #include <shelf/inference/execution/selectors/embedding_selector.h>
 #include <shelf/kernels/optimized/radix_topn.h>
 #include <shelf/kernels/optimized/stochastic_sampling.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/kernels/optimized/sampling_common.h>
 
 namespace shelf {

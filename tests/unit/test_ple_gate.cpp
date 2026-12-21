@@ -3,7 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/fused/silu_scale.h>
-#include <shelf/kernels/optimized/ple.h>
+#include <shelf/kernels/arch/ple/ple.h>
 
 #include <hip/hip_runtime.h>
 

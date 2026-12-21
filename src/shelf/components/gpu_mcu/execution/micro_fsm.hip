@@ -1,6 +1,6 @@
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
 
-#include <shelf/kernels/fused/detail/qsa_common.h>
+#include <shelf/kernels/arch/qsa/detail/qsa_common.h>
 #include <shelf/components/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/components/gpu_mcu/infrastructure/fsm_worker.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>

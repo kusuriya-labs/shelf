@@ -495,6 +495,11 @@ void check_family_include_graph(const fs::path& root) {
     check_include_prefixes({root / "include/shelf/models/hy4_flash/kernels",
                             root / "src/shelf/models/hy4_flash/kernels"},
                            {"shelf/models/hy4_flash/exec/"});
+    check_include_prefixes({root / "include/shelf/kernels/optimized",
+                            root / "src/shelf/kernels/optimized",
+                            root / "include/shelf/kernels/fused",
+                            root / "src/shelf/kernels/fused"},
+                           {"shelf/kernels/arch/", "shelf/models/"});
 }
 
 void check_removed_family_surfaces(const fs::path& root) {

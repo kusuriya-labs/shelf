@@ -1,4 +1,4 @@
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/inference/state/paged_types.h>
 #include <shelf/inference/state/paged_kv_pool.h>

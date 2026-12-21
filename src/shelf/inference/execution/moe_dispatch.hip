@@ -16,7 +16,7 @@
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/workspace.h>
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/optimized/detail/device_arch.h>
-#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/kernels/fused/moe/router.h>

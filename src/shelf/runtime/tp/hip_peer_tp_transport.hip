@@ -9,7 +9,6 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/fused/tp_combine.h>
-#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 
 #include "tp_transport_internal.h"
 
@@ -2337,7 +2336,7 @@ Status HipPeerTpTransport::ensure_fg_p2p_buffers() {
         fg_mcu_aux_[0] != nullptr && fg_mcu_aux_[1] != nullptr) {
         return Status::make_ok();
     }
-    constexpr std::size_t kFgInboxBytes = kernel::kQwen4_35bFgInboxBytes;
+    constexpr std::size_t kFgInboxBytes = kTpFgInboxBytes;
     constexpr std::size_t kFgFlagsBytes = 64ull * sizeof(std::uint32_t);
     constexpr std::size_t kFgMcuAuxBytes = kMcuTpAuxBytes;
     for (std::size_t r = 0u; r < 2u; ++r) {

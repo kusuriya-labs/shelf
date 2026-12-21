@@ -1,11 +1,11 @@
 #define SHELF_GPU_MCU_HSACO 1
 #include <shelf/quantization/codec/e4m3_detail.h>
 #include <hip/hip_fp8.h>
-#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
 #include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
-#include "shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-#include "shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+#include "shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
+#include "shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_qsa_batch.h"
 #include "support/test_harness.h"
 
 #include <algorithm>

@@ -10,7 +10,7 @@
 #include <shelf/inference/execution/paged_attention_dispatch.h>
 #include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/inference/execution/weight_slot_validation.h>
-#include <shelf/kernels/optimized/attention/qsa_sparse.h>
+#include <shelf/kernels/arch/qsa/qsa_sparse.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/components/sampling/logit_bias.h>
 #include <shelf/components/sampling/ja_langmix_guard.h>

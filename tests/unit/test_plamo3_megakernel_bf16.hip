@@ -1,4 +1,4 @@
-#include <shelf/kernels/fused/plamo3/megakernel.h>
+#include <shelf/models/plamo3/kernels/megakernel.h>
 #include <shelf/kernels/fused/silu_scale.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/attention/rope.h>

@@ -2,9 +2,9 @@
 #include "detail/vector_io.h"
 #include "detail/residual_add_device.h"
 #include "detail/target_swiglu_device.h"
-#include "gdn/detail/gdn_prepare_device.h"
+#include "detail/gdn_prepare_device.h"
 #include "detail/sigmoid_device.h"
-#include "gdn/detail/gdn_post_device.h"
+#include "detail/gdn_post_device.h"
 #include <hip/hip_runtime.h>
 
 #include <cmath>

@@ -1,4 +1,4 @@
-#include "shelf/kernels/fused/qwen4_35b/detail/common_device.h"
+#include "shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
 #include "support/test_harness.h"
 
 #include <algorithm>

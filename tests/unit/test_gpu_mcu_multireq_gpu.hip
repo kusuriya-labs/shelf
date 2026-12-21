@@ -1,7 +1,7 @@
 #include "qwen4_megakernel/fixture.h"
 
-#include <shelf/kernels/fused/ple_gather.h>
-#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
+#include <shelf/kernels/arch/ple/ple_gather.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/runtime/continuous_batcher.h>

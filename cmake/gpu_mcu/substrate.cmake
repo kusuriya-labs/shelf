@@ -107,45 +107,45 @@ shelf_embed_gpu_mcu_worker_hsaco(
 
 shelf_embed_gpu_mcu_worker_hsaco(
     hyper_connection
-    src/shelf/kernels/fused/hyper_connection.hip
+    src/shelf/kernels/arch/hyper_connection/hyper_connection.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/hyper_connection.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/hyper_connection/hyper_connection.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
     gdn_conv1d
-    src/shelf/kernels/optimized/gdn/conv1d.hip
+    src/shelf/kernels/arch/gdn/conv1d.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/gdn/conv1d.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/gdn/conv1d.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
     gdn_recurrence
-    src/shelf/kernels/optimized/gdn/recurrence_decode.hip
+    src/shelf/kernels/arch/gdn/recurrence_decode.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/gdn/recurrence.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/gdn/recurrence.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
     qsa_key_cache
-    src/shelf/kernels/fused/qsa_key_cache.hip
+    src/shelf/kernels/arch/qsa/qsa_key_cache.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qsa_key_cache.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/qsa.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/qsa/qsa_key_cache.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/qsa/qsa.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
     qsa_select
-    src/shelf/kernels/optimized/qsa.hip
+    src/shelf/kernels/arch/qsa/qsa.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/qsa.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/qsa/qsa.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
     qsa_sparse
-    src/shelf/kernels/optimized/attention/qsa_sparse.hip
+    src/shelf/kernels/arch/qsa/qsa_sparse.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/attention/qsa_sparse.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/qsa/qsa_sparse.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/attention/paged_attention.h"
 )
 
@@ -163,16 +163,16 @@ shelf_embed_gpu_mcu_worker_hsaco(
 
 shelf_embed_gpu_mcu_worker_hsaco(
     mtp_batch_ops
-    src/shelf/kernels/fused/mtp_batch_ops.hip
+    src/shelf/kernels/arch/mtp/mtp_batch_ops.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/mtp_batch_ops.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/mtp/mtp_batch_ops.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
     ple_gather
-    src/shelf/kernels/fused/ple_gather.hip
+    src/shelf/kernels/arch/ple/ple_gather.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/ple/ple_gather.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(

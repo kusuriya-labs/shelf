@@ -6,8 +6,8 @@
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/mcu_moe_dispatch.h>
-#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <hip/hip_runtime.h>

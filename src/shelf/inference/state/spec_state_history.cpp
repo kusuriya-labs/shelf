@@ -1,6 +1,6 @@
 #include <shelf/inference/state/spec_state_history.h>
 
-#include <shelf/kernels/fused/ple_conv.h>
+#include <shelf/kernels/arch/ple/ple_conv.h>
 
 #include <cstddef>
 

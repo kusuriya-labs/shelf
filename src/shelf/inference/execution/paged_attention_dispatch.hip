@@ -17,8 +17,8 @@
 #include <shelf/inference/execution/selectors/rope_selector.h>
 #include <shelf/inference/execution/selectors/sampling_selector.h>
 #include <shelf/inference/execution/selectors/selector_limits.h>
-#include <shelf/kernels/optimized/attention/qsa_sparse.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa_sparse.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/runtime/program/qsa_mask_policy.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>

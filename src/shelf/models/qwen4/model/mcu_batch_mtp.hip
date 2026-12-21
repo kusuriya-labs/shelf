@@ -5,7 +5,7 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
-#include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_mtp_abi.h>
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/components/gpu_mcu/execution/persistent_session.h>
 #include <shelf/components/gpu_mcu/execution/shadow_ngram.h>

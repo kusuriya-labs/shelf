@@ -3,10 +3,10 @@
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/program_executor.h>
-#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/optimized/detail/device_arch.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
-#include <shelf/kernels/optimized/mean_streams.h>
+#include <shelf/kernels/arch/hyper_connection/mean_streams.h>
 
 #include <cstdlib>
 

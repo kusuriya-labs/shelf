@@ -1,6 +1,6 @@
 #include <shelf/models/plamo3/model/megakernel_dispatch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/kernels/fused/plamo3/megakernel.h>
+#include <shelf/models/plamo3/kernels/megakernel.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 
 #include <algorithm>

@@ -295,7 +295,17 @@ int main() {
              root / "src/shelf/runtime/gpu_mcu",
              root / "include/shelf/engine/inference_backend.h",
              root / "include/shelf/engine/inkling2_generation.h",
-             root / "src/shelf/engine/inkling2_generation.cpp"}) {
+             root / "src/shelf/engine/inkling2_generation.cpp",
+             root / "include/shelf/kernels/fused/qwen4_35b",
+             root / "src/shelf/kernels/fused/qwen4_35b",
+             root / "include/shelf/kernels/fused/qwen4_flashnext",
+             root / "src/shelf/kernels/fused/qwen4_flashnext",
+             root / "include/shelf/kernels/fused/plamo3",
+             root / "src/shelf/kernels/fused/plamo3",
+             root / "include/shelf/kernels/fused/hunyuan_dense",
+             root / "src/shelf/kernels/fused/hunyuan_dense",
+             root / "include/shelf/kernels/optimized/gdn",
+             root / "src/shelf/kernels/optimized/gdn"}) {
         if (fs::exists(removed)) {
             fail(removed.string() + " is a removed legacy path");
         } else {

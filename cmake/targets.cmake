@@ -252,25 +252,25 @@ set(SHELF_OPTIMIZED_KERNEL_SOURCES
     src/shelf/kernels/optimized/attention/paged_decode.hip
     src/shelf/kernels/optimized/attention/paged_verify.hip
     src/shelf/kernels/optimized/attention/paged_prefill.hip
-    src/shelf/kernels/optimized/attention/qsa_sparse.hip
+    src/shelf/kernels/arch/qsa/qsa_sparse.hip
     src/shelf/kernels/optimized/attention/rotg4.hip
     src/shelf/kernels/optimized/attention/rope.hip
     src/shelf/kernels/optimized/embedding.hip
     src/shelf/kernels/optimized/elementwise.hip
     src/shelf/kernels/optimized/rmsnorm.hip
-    src/shelf/kernels/optimized/mean_streams.hip
-    src/shelf/kernels/optimized/ple.hip
-    src/shelf/kernels/optimized/repeat_streams.hip
-    src/shelf/kernels/optimized/qsa.hip
+    src/shelf/kernels/arch/hyper_connection/mean_streams.hip
+    src/shelf/kernels/arch/ple/ple.hip
+    src/shelf/kernels/arch/hyper_connection/repeat_streams.hip
+    src/shelf/kernels/arch/qsa/qsa.hip
     src/shelf/kernels/optimized/l2_normalize.hip
     src/shelf/kernels/optimized/output_gather.hip
     src/shelf/kernels/optimized/activation_quantize.hip
     src/shelf/kernels/optimized/kv_append.hip
-    src/shelf/kernels/optimized/gdn/recurrence.hip
-    src/shelf/kernels/optimized/gdn/recurrence_decode.hip
-    src/shelf/kernels/optimized/gdn/recurrence_v32.hip
-    src/shelf/kernels/optimized/gdn/recurrence_prefill.hip
-    src/shelf/kernels/optimized/gdn/conv1d.hip
+    src/shelf/kernels/arch/gdn/recurrence.hip
+    src/shelf/kernels/arch/gdn/recurrence_decode.hip
+    src/shelf/kernels/arch/gdn/recurrence_v32.hip
+    src/shelf/kernels/arch/gdn/recurrence_prefill.hip
+    src/shelf/kernels/arch/gdn/conv1d.hip
     src/shelf/kernels/optimized/sampling.hip
     src/shelf/kernels/optimized/stochastic_sampling.hip
     src/shelf/kernels/optimized/radix_topn.hip
@@ -291,22 +291,16 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/mxfp4_activation_producer.hip
     src/shelf/kernels/fused/exl3/rotate_quantize.hip
     src/shelf/kernels/fused/exl3/row_prepare.hip
-    src/shelf/kernels/fused/hyper_connection.hip
-    src/shelf/kernels/fused/looped_qwen.hip
+    src/shelf/kernels/arch/hyper_connection/hyper_connection.hip
+    src/shelf/kernels/arch/looped_qwen/looped_qwen.hip
     src/shelf/kernels/fused/kv_append_rotg4.hip
     src/shelf/kernels/fused/moe/combine.hip
     src/shelf/kernels/fused/moe/persistent_m1.hip
-    src/shelf/kernels/fused/plamo3/megakernel.hip
-    src/shelf/kernels/fused/qwen4_35b/megakernel.hip
-    src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip
-    src/shelf/kernels/fused/qwen4_flashnext/megakernel.hip
-    src/shelf/kernels/fused/qwen4_flashnext/verify_megakernel.hip
-    src/shelf/kernels/fused/hunyuan_dense/decode.hip
     src/shelf/kernels/fused/moe/router.hip
-    src/shelf/kernels/fused/ple_conv.hip
-    src/shelf/kernels/fused/ple_gather.hip
-    src/shelf/kernels/fused/qsa_key_cache.hip
-    src/shelf/kernels/fused/mtp_batch_ops.hip
+    src/shelf/kernels/arch/ple/ple_conv.hip
+    src/shelf/kernels/arch/ple/ple_gather.hip
+    src/shelf/kernels/arch/qsa/qsa_key_cache.hip
+    src/shelf/kernels/arch/mtp/mtp_batch_ops.hip
     src/shelf/kernels/fused/silu_scale.hip
     src/shelf/kernels/fused/tp_combine.hip
 )
@@ -659,6 +653,10 @@ set(
     src/shelf/models/qwen4/clef/clef_head_executor.hip
     src/shelf/models/qwen4/vision/vision_weights.cpp
     src/shelf/models/qwen4/vision/vision_encoder.hip
+    src/shelf/models/qwen4/kernels/qwen4_35b/megakernel.hip
+    src/shelf/models/qwen4/kernels/qwen4_35b/verify_megakernel.hip
+    src/shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.hip
+    src/shelf/models/qwen4/kernels/qwen4_flashnext/verify_megakernel.hip
 )
 
 add_library(shelf_qwen4 STATIC ${SHELF_QWEN4_SOURCES})
@@ -675,66 +673,66 @@ shelf_set_hip_archs(shelf_qwen4)
 target_include_directories(shelf_qwen4 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")
 shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_verify
-    src/shelf/kernels/fused/qwen4_35b/mcu_verify_megakernel.hip
+    src/shelf/models/qwen4/kernels/qwen4_35b/mcu_verify_megakernel.hip
     shelf_qwen4
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_verify_body.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/qsa_indexer_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_verify_body.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
 )
 shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_batch_decode
-    src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_megakernel.hip
+    src/shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_decode_megakernel.hip
     shelf_qwen4
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/ple/ple_gather.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/multi_req_batch_abi.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/mcu_batch_lm_head.hip"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_verify_body.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_lm_head.hip"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/qsa_indexer_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_verify_body.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
 )
 shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_batch_decode_m16
-    src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_m16_megakernel.hip
+    src/shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_decode_m16_megakernel.hip
     shelf_qwen4
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/multi_req_batch_abi.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/qsa_indexer_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_qsa_batch.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
 )
 shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_mtp_draft
-    src/shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.hip
+    src/shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.hip
     shelf_qwen4
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/qsa_indexer_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_exl3_dotm.h"
 )
 shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_batch_mtp_draft
-    src/shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_draft.hip
+    src/shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_mtp_draft.hip
     shelf_qwen4
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_mtp_abi.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/shadow_ngram.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/ple/ple_gather.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/qsa_indexer_batch.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_exl3_dotm.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/mcu_qsa_batch.h"
 )
 
 add_library(shelf_mistral5_model STATIC
@@ -789,6 +787,7 @@ add_library(shelf_models STATIC
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp
     src/shelf/models/hunyuan_dense/model/decode_dispatch.hip
+    src/shelf/models/hunyuan_dense/kernels/decode.hip
     src/shelf/models/hunyuan_dense/model/executor_definition.cpp
     src/shelf/models/hunyuan_dense/weights/model_weights.cpp
     src/shelf/models/muse_glimmer/model/config.cpp
@@ -798,6 +797,7 @@ add_library(shelf_models STATIC
     src/shelf/models/plamo3/model/config.cpp
     src/shelf/models/plamo3/model/lower_to_primitives.cpp
     src/shelf/models/plamo3/model/megakernel_dispatch.hip
+    src/shelf/models/plamo3/kernels/megakernel.hip
     src/shelf/models/plamo3/model/executor_definition.cpp
     src/shelf/models/plamo3/weights/model_weights.cpp
     src/shelf/models/model_weights_factory.cpp

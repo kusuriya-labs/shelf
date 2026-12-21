@@ -532,7 +532,7 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - `src/shelf/inference/execution/optimized_dispatch.hip`（mul24 split の容量固定）
 - `src/shelf/inference/execution/paged_attention_dispatch.hip`（QSA split の容量固定）
 
-- `include/shelf/kernels/fused/mtp_batch_ops.h` / `src/shelf/kernels/fused/mtp_batch_ops.hip`（`launch_mtp_restore_spec_state_batch` / `launch_mtp_depth_handoff` / `launch_mtp_sharded_argmax_handoff`）
+- `include/shelf/kernels/arch/mtp/mtp_batch_ops.h` / `src/shelf/kernels/arch/mtp/mtp_batch_ops.hip`（`launch_mtp_restore_spec_state_batch` / `launch_mtp_depth_handoff` / `launch_mtp_sharded_argmax_handoff`）
 - `include/shelf/runtime/mtp/mtp_drafter.h`（`MtpDrafterInput`、`mtp_drafter_rows`、`MtpBatchScratch`）
 - `include/shelf/models/qwen35/model/lower_to_primitives.h`（`emit_normed_token_hidden`）
 - `src/shelf/models/qwen35/model/lower_to_primitives.cpp`

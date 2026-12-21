@@ -1,4 +1,4 @@
-#include <shelf/kernels/fused/plamo3/megakernel.h>
+#include <shelf/models/plamo3/kernels/megakernel.h>
 
 #include <cstdio>
 #include <type_traits>

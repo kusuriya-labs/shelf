@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/kernels/fused/ple_gather.h>
+#include <shelf/kernels/arch/ple/ple_gather.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/runtime/executor.h>

@@ -2,8 +2,8 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/kernels/optimized/gdn/conv1d.h>
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/gdn/conv1d.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 #include <shelf/runtime/spec/gdn_spec_history.h>
 #include <shelf/inference/state/paged_types.h>
 #include <shelf/inference/state/paged_kv_pool.h>

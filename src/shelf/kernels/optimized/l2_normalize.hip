@@ -1,5 +1,5 @@
 #include <shelf/kernels/optimized/l2_normalize.h>
-#include <shelf/kernels/optimized/gdn/detail/gdn_prepare_device.h>
+#include <shelf/kernels/optimized/detail/gdn_prepare_device.h>
 #include <shelf/core/memory/types.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>

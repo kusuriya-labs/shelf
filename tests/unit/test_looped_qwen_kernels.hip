@@ -1,5 +1,5 @@
 #include <shelf/core/memory/types.h>
-#include <shelf/kernels/fused/looped_qwen.h>
+#include <shelf/kernels/arch/looped_qwen/looped_qwen.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>

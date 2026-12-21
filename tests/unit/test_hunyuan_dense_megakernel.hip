@@ -1,4 +1,4 @@
-#include <shelf/kernels/fused/hunyuan_dense/decode.h>
+#include <shelf/models/hunyuan_dense/kernels/decode.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/attention/rope.h>

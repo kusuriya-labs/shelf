@@ -1,6 +1,6 @@
 #include <shelf/inference/execution/looped_qwen_dispatch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/kernels/fused/looped_qwen.h>
+#include <shelf/kernels/arch/looped_qwen/looped_qwen.h>
 
 namespace shelf::execution {
 

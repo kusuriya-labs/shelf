@@ -434,10 +434,10 @@ EXL3-INT8（mul24）の均一 4・5・6 ビット重みに対する 256 行以�
     - `exl3_mul24_gdn_norm_gate_rotate_f4_kernel`: GDN norm/gate（SiLU ゲートおよび Sigmoid ゲート双方に対応）+ 回転量子化（`out_proj` 直前）。128 要素ごとの二乗和は標準 RMSNorm と同じ順序で加算し、正規化値を BF16 に丸めてから重みを掛ける。`SHELF_DISABLE_GDN_RQ` で無効化可能。単一 GPU の `super64` dense prefill 経路では `row_prepare.hip` の `launch_exl3_mul24_gdn_norm_gate_rotate_quantize_rowscale` により、スロット初期化後に正規化から行スケール算出までを 1 起動に統合する。
     - `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`: Full Attention `sigmoid * mul` + 回転量子化（`o_proj` 直前）。単一 GPU の `super64` dense prefill 経路では `row_prepare.hip` の `launch_exl3_mul24_attn_sigmoid_mul_rotate_quantize_rowscale` により、スロット初期化後に `sigmoid`・`mul`・回転量子化・行スケール算出を 1 起動に統合する。
 - **GDN Conv1D + SiLU + Q/K L2 正規化 + Q スケール融合（Prefill）**
-  - 実装: `src/shelf/kernels/optimized/gdn/conv1d.hip`（`shelf_gdn_conv1d_silu_qk_fused`）、`src/shelf/inference/execution/gdn_conv_dispatch.hip`（`try_launch_gdn_conv1d_silu_qk_fused`）。
+  - 実装: `src/shelf/kernels/arch/gdn/conv1d.hip`（`shelf_gdn_conv1d_silu_qk_fused`）、`src/shelf/inference/execution/gdn_conv_dispatch.hip`（`try_launch_gdn_conv1d_silu_qk_fused`）。
   - 非 verify / 非 tree の複数行バッチ（`actual_rows >= 2`、128 ch ヘッド・history 3・整列条件充足時）において、`STATEFUL_CAUSAL_CONV1D → SILU → L2_NORMALIZE(q) → L2_NORMALIZE(k) → SCALE(q)` の 5 dispatch を単一カーネル（1 wave32 = 1 ヘッド、`uint2`/`uint4` ベクトルロード・ストア）へ融合し、conv 出力・SiLU 出力の中間 HBM 往復を省略する。SiLU 出力は BF16 に丸めてから Q/K を正規化する。系列の先頭タイルが旧履歴の読み出しと次回用の 3 行の保存を担当し、後続タイルは入力行から履歴を取る。`SHELF_DISABLE_GDN_CONV_FUSE` で無効化可能。
 - **chunked GDN Prefill（`prep` + `scan` 分割）**
-  - 実装: `src/shelf/kernels/optimized/gdn/recurrence_prefill.hip`（`launch_gdn_recurrence_prefill_chunked`）。
+  - 実装: `src/shelf/kernels/arch/gdn/recurrence_prefill.hip`（`launch_gdn_recurrence_prefill_chunked`）。
   - `launch_gdn_recurrence_f32_wmma` の lossy 経路（`SHELF_GDN_RECURRENCE_EXACT=0`）で、`SHELF_GDN_PREFILL_CHUNKED` が有効（既定 `1`）、`max_request_rows >= 2`（`SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS`）、`head_k == 128`、`head_v % 64 == 0`、`num_v_heads / key_heads <= 4`、Q/K の 16 バイトアライン、および作業領域 1 セグメント内のリクエスト当たりの割当（`seg_rows >= 64`）を満たすときに使用する。
   - 64 トークン単位の WY 表現を、全チャンクを並列に処理する `prep` と、状態を引き継ぐ `scan` に分ける。`max_request_rows >= 256` の高速版は Q を 16 行ずつ 4 回に分けて読み、K と Q の LDS アドレスに XOR を適用する。`prep` の LDS は 21,008 B で、64 KiB の LDS に最大 3 ブロックが収まる。4 個の Wave32 がそれぞれ 16×16 の対角ブロックを FP32 の前進代入で反転する。その結果を 32×32、64×64 の順に結合し、上三角を中間積の保存に使う。作業領域には逆行列 `T` の FP16 上位・残差と、因果マスク適用後の `sc` を下三角の 16×16 ブロックに限って書く。
   - `scan` は各スレッドブロックに 128×64 の状態を持ち、高速版の `T@z` と `sc@D` は現在のブロック行の対角までを読む。`max_request_rows <= 255` の高精度版は K、Q、状態、T、z、sc、D を上位と残差に分けた 3 項の WMMA で計算する。FP16 変換で非有限値を検出した場合は当該チャンクの出力と状態を確定する前に、そこからセグメント末尾まで因果順の FP32 計算に切り替える。
@@ -540,7 +540,7 @@ Qwen35 の top-level load path は partition plan を
 - `src/shelf/kernels/fused/exl3/rotate_quantize.hip`
   - `exl3_mul24_norm_rotate_multi_kernel` / `exl3_mul24_swiglu_rotate_f4_kernel` /
     `exl3_mul24_gdn_norm_gate_rotate_f4_kernel` / `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`
-- `src/shelf/kernels/optimized/gdn/recurrence_prefill.hip`
+- `src/shelf/kernels/arch/gdn/recurrence_prefill.hip`
   - `launch_gdn_recurrence_prefill_chunked`（`shelf_gdn_prefill_prep[_hp]` / `shelf_gdn_prefill_scan[_hp]`）。非有限値を検出した場合は同じ scan カーネル内で該当チャンクの先頭から逐次計算に切り替える。
 
 ### Correctness
@@ -620,7 +620,7 @@ dense model の weight は「共通 backbone + dense FFN」の合成で、FFN �
 - `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
   - `loop_depth == 1`（およびアダプタ未指定時）は従来と同一の単一パス lowering を生成する。
   - `loop_depth >= 2` では Prelude (`[0, core_start)`) の出力を `anchor` として保持し、Core (`[core_start, core_end)`) を $T$ 回反復する。各パスごとに独立した KV / GDN 状態スロット（`attention_layers + (T-1) * core_attn`、`gdn_layers + (T-1) * core_gdn`）を割り当て、追加パス先頭で `LoopedWorkspaceEntryNode`、各 Core 層前で `LoopedCrossPassMixerNode`、対象 linear 後へ `LoopedLoraAddNode` を挿入する。`DFlash2` の hidden tap が Core 内を指す場合は最終 Core パス（`pass == T - 1`）の出力を接続する。Core 終了後、`alpha != 0` かつ `loop_gate != Off` の場合は `LoopedCdHiddenNode` を経て Coda（先頭 `coda_lora_layers` に LoRA）へ進む。
-- `src/shelf/kernels/fused/looped_qwen.hip` / `src/shelf/inference/execution/looped_qwen_dispatch.hip`
+- `src/shelf/kernels/arch/looped_qwen/looped_qwen.hip` / `src/shelf/inference/execution/looped_qwen_dispatch.hip`
   - HIP Graph キャプチャ安全な `looped_think_mask_kernel` と `looped_cd_hidden_kernel` により、Decode / Prefill（`ExecutionClass != SPEC_VERIFY`）と投機 Verify（chain および `tree_row_parent` による木構造）の双方で `<think>...</think>`（`include_end_token = false`）の逐次等価マスク $\mu_m \in \{0, 1\}$ を評価し、Verify 完了後は `commit_loop_think_row` で勝ち残り行 $m^*$ の状態を `loop_think_state[slot]` へ確定する。
   - ゲート用の状態と行マスクは `think` で外挿が有効なときだけ確保する。各要求の先頭行は保存済みスロットから開始し、接頭辞長 0 では初期値 0 に戻す。木の親番号はバッチ全体の行番号であり、検証要求の行範囲内で親から子の順に評価する。通常の prefill と decode は同じバッチ内でも要求ごとに逐次処理する。
 

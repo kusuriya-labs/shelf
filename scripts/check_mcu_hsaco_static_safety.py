@@ -109,12 +109,12 @@ BARRIER_OPS = frozenset({"s_barrier", "s_barrier_signal", "s_barrier_wait"})
 
 COOP_ELF_SOURCES = (
     "src/shelf/components/gpu_mcu/execution/micro_fsm.hip",
-    "src/shelf/kernels/fused/qwen4_35b/megakernel.hip",
-    "src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip",
-    "src/shelf/kernels/fused/qwen4_flashnext/megakernel.hip",
-    "src/shelf/kernels/fused/qwen4_flashnext/verify_megakernel.hip",
-    "src/shelf/kernels/fused/plamo3/megakernel.hip",
-    "src/shelf/kernels/fused/hunyuan_dense/decode.hip",
+    "src/shelf/models/qwen4/kernels/qwen4_35b/megakernel.hip",
+    "src/shelf/models/qwen4/kernels/qwen4_35b/verify_megakernel.hip",
+    "src/shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.hip",
+    "src/shelf/models/qwen4/kernels/qwen4_flashnext/verify_megakernel.hip",
+    "src/shelf/models/plamo3/kernels/megakernel.hip",
+    "src/shelf/models/hunyuan_dense/kernels/decode.hip",
     "src/shelf/kernels/fused/moe/persistent_m1.hip",
 )
 

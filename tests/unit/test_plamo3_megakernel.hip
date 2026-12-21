@@ -1,6 +1,6 @@
 #include <shelf/models/plamo3/model/megakernel_dispatch.h>
 #include <shelf/kernels/fused/exl3/producer_rotate.h>
-#include <shelf/kernels/fused/plamo3/megakernel.h>
+#include <shelf/models/plamo3/kernels/megakernel.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/attention/rope.h>
 #include <shelf/kernels/optimized/elementwise.h>

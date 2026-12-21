@@ -76,6 +76,8 @@ inline constexpr std::uint32_t kMcuTpAuxMaxRows = 64u;
 inline constexpr std::uint32_t kMcuTpAuxSlots = 2u;
 inline constexpr std::size_t kMcuTpAuxBytes = 16384u;
 inline constexpr std::uint32_t kMcuTpAuxSeqFlagIndex = 8u;
+inline constexpr std::size_t kTpFgInboxBytes =
+    2u * static_cast<std::size_t>(kMcuTpAuxMaxRows) * 256u * (16u + sizeof(std::uint32_t));
 
 struct alignas(64) McuTpAuxSlot {
     std::uint32_t ready_seq;

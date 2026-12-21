@@ -2,7 +2,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/fused/attention/rotg4.h>
 #include <shelf/kernels/fused/kv_append_rotg4.h>
-#include <shelf/kernels/optimized/attention/qsa_sparse.h>
+#include <shelf/kernels/arch/qsa/qsa_sparse.h>
 
 #include <hip/hip_runtime.h>
 
