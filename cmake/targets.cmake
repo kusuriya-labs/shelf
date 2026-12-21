@@ -833,6 +833,7 @@ add_library(shelf_models STATIC
     src/shelf/models/plamo3/model/executor_definition.cpp
     src/shelf/models/plamo3/weights/model_weights.cpp
     src/shelf/models/plamo3/runner.hip
+    src/shelf/models/qwen35/runner.hip
     src/shelf/models/model_classification.cpp
     src/shelf/models/model_descriptor.cpp
     src/shelf/models/loaded_model.cpp

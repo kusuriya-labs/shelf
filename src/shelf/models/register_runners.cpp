@@ -6,6 +6,7 @@
 #include <shelf/models/mistral5/runner.h>
 #include <shelf/models/muse_glimmer/runner.h>
 #include <shelf/models/plamo3/runner.h>
+#include <shelf/models/qwen35/runner.h>
 
 namespace shelf::models {
 
@@ -31,6 +32,10 @@ Status register_builtin_runners(engine::ModelRegistry& registry) {
         return st;
     }
     st = muse_glimmer::register_muse_glimmer_runner(registry);
+    if (!st.ok()) {
+        return st;
+    }
+    st = qwen35::register_qwen35_runner(registry);
     if (!st.ok()) {
         return st;
     }

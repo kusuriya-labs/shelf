@@ -62,6 +62,8 @@ struct DirectSlotTable {
     std::vector<uint32_t> host_output_rows;
     std::vector<uint64_t> host_draw_indices;
     std::vector<runtime::DeviceSamplingParams> host_sampling;
+    std::vector<runtime::DeviceRequestDescriptor> host_requests;
+    uint32_t last_max_request_rows = 0u;
     runtime::DeviceBatchContext host_batch_ctx{};
 
     gpu::Tensor dev_block_tables;
@@ -70,6 +72,7 @@ struct DirectSlotTable {
     gpu::Tensor dev_token_ids;
     gpu::Tensor dev_output_rows;
     gpu::Tensor dev_sampling;
+    gpu::Tensor dev_requests;
     gpu::Tensor dev_batch_ctx;
 
     Status init(gpu::GpuArena& arena, uint32_t max_seqs_cap, uint32_t max_seq_len_cap,
@@ -123,5 +126,10 @@ Status direct_select_tokens(const float* logits_device, uint32_t num_outputs,
                             hipStream_t stream);
 
 kernel::KVCacheDType parse_kv_cache_dtype(const std::string& name);
+
+Result<std::unique_ptr<state::PagedKVPool>> direct_create_kv_pool(
+    gpu::GpuArena& arena, uint32_t num_pages, uint32_t page_tokens,
+    uint32_t num_attention_layers, uint32_t kv_heads, uint32_t head_dim,
+    kernel::KVCacheDType dtype);
 
 }

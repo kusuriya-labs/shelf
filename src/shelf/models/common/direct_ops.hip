@@ -347,6 +347,8 @@ Status DirectSlotTable::init(gpu::GpuArena& arena, uint32_t max_seqs_cap,
     host_output_rows.resize(max_seqs, 0u);
     host_draw_indices.resize(max_seqs, 0u);
     host_sampling.resize(max_seqs);
+    host_requests.resize(max_seqs);
+    last_max_request_rows = 0u;
 
     auto r_bt = direct_alloc_1d<uint32_t>(
         arena, static_cast<std::size_t>(max_seqs) * block_table_stride, 256u);
@@ -386,6 +388,13 @@ Status DirectSlotTable::init(gpu::GpuArena& arena, uint32_t max_seqs_cap,
     }
     dev_sampling = r_samp.release();
 
+    auto r_req = direct_alloc_1d<uint8_t>(
+        arena, static_cast<std::size_t>(max_seqs) * sizeof(runtime::DeviceRequestDescriptor), 64u);
+    if (!r_req.ok()) {
+        return r_req.status();
+    }
+    dev_requests = r_req.release();
+
     auto r_ctx =
         direct_alloc_1d<uint8_t>(arena, sizeof(runtime::DeviceBatchContext), 64u);
     if (!r_ctx.ok()) {
@@ -412,6 +421,7 @@ Status DirectSlotTable::prepare_batch(const engine::StepBatch& batch, state::Pag
         return Status::invalid_argument("direct_ops: invalid seq_offsets", __FILE__, __LINE__);
     }
 
+    last_max_request_rows = 0u;
     for (uint32_t s = 0u; s < batch.num_seqs; ++s) {
         const uint32_t slot = batch.slot_ids[s];
         if (slot >= max_seqs) {
@@ -470,6 +480,25 @@ Status DirectSlotTable::prepare_batch(const engine::StepBatch& batch, state::Pag
         }
         host_draw_indices[s] = max_pos;
         host_sampling[s] = sp;
+
+        const uint32_t row_count = end - begin;
+        if (row_count > last_max_request_rows) {
+            last_max_request_rows = row_count;
+        }
+        runtime::DeviceRequestDescriptor rd{};
+        rd.request_handle.slot = slot;
+        rd.request_handle.generation = 1u;
+        rd.row_begin = begin;
+        rd.row_count = row_count;
+        rd.prefix_length = batch.positions[begin];
+        rd.sequence_length = max_pos + 1u;
+        rd.output_index = s;
+        rd.execution_class = batch.is_decode_only ? runtime::ExecutionClass::DECODE
+                                                  : runtime::ExecutionClass::PREFILL;
+        rd.compute_logits = 1u;
+        rd.output_count = 1u;
+        rd.sampling = sp;
+        host_requests[s] = rd;
     }
 
     host_batch_ctx = runtime::DeviceBatchContext{};
@@ -479,6 +508,8 @@ Status DirectSlotTable::prepare_batch(const engine::StepBatch& batch, state::Pag
     host_batch_ctx.num_decode_requests = batch.is_decode_only ? batch.num_seqs : 0u;
     host_batch_ctx.num_prefill_requests = batch.is_decode_only ? 0u : batch.num_seqs;
     host_batch_ctx.token_ids = dev_token_ids.data<int32_t>();
+    host_batch_ctx.requests =
+        reinterpret_cast<const runtime::DeviceRequestDescriptor*>(dev_requests.data<uint8_t>());
     host_batch_ctx.row_sequence_slots = dev_row_slots.data<uint32_t>();
     host_batch_ctx.row_positions = dev_row_positions.data<uint32_t>();
     host_batch_ctx.output_rows = dev_output_rows.data<uint32_t>();
@@ -530,6 +561,15 @@ Status DirectSlotTable::prepare_batch(const engine::StepBatch& batch, state::Pag
                            sizeof(runtime::DeviceSamplingParams),
                        hipMemcpyHostToDevice, stream),
         "direct_ops: copy sampling", __FILE__, __LINE__);
+    if (!st.ok()) {
+        return st;
+    }
+    st = hip_status(
+        hipMemcpyAsync(dev_requests.data<uint8_t>(), host_requests.data(),
+                       static_cast<std::size_t>(batch.num_seqs) *
+                           sizeof(runtime::DeviceRequestDescriptor),
+                       hipMemcpyHostToDevice, stream),
+        "direct_ops: copy requests", __FILE__, __LINE__);
     if (!st.ok()) {
         return st;
     }
@@ -591,12 +631,15 @@ void DirectSlotTable::reset() noexcept {
     host_output_rows.clear();
     host_draw_indices.clear();
     host_sampling.clear();
+    host_requests.clear();
+    last_max_request_rows = 0u;
     dev_block_tables = {};
     dev_row_slots = {};
     dev_row_positions = {};
     dev_token_ids = {};
     dev_output_rows = {};
     dev_sampling = {};
+    dev_requests = {};
     dev_batch_ctx = {};
     max_seqs = 0u;
     max_seq_len = 0u;
@@ -657,17 +700,20 @@ Status direct_embedding(const weights::MatrixWeight& embed, const int32_t* token
                         bf16_t* output, uint32_t rows, uint32_t hidden_size,
                         uint32_t output_row_stride, uint32_t* error_word, hipStream_t stream) {
     if (embed.encoding == weights::MatrixEncoding::Int8W32) {
+        const int8_t* codes = static_cast<const int8_t*>(
+            embed.host_resident ? embed.host_codes : embed.codes.data());
+        const fp16_t* scales = static_cast<const fp16_t*>(
+            embed.host_resident ? embed.host_scales : embed.scales.data());
         return hip_status(
-            kernel::launch_embedding_int8_w32(
-                embed.codes.data<int8_t>(), embed.scales.data<fp16_t>(), token_ids, output, rows,
-                embed.rows, hidden_size, output_row_stride, error_word, stream),
+            kernel::launch_embedding_int8_w32(codes, scales, token_ids, output, rows, embed.rows,
+                                              hidden_size, output_row_stride, error_word, stream),
             "direct_ops: embedding_int8_w32", __FILE__, __LINE__);
     }
     if (embed.encoding == weights::MatrixEncoding::Bf16) {
+        const bf16_t* table = static_cast<const bf16_t*>(weights::matrix_payload(embed));
         return hip_status(
-            kernel::launch_embedding_bf16(embed.bf16.data<bf16_t>(), token_ids, output, rows,
-                                          embed.rows, hidden_size, output_row_stride, error_word,
-                                          stream),
+            kernel::launch_embedding_bf16(table, token_ids, output, rows, embed.rows, hidden_size,
+                                          output_row_stride, error_word, stream),
             "direct_ops: embedding_bf16", __FILE__, __LINE__);
     }
     return Status::unsupported("direct_ops: unsupported embedding encoding", __FILE__, __LINE__);
@@ -682,7 +728,7 @@ Status direct_linear(const weights::MatrixWeight& w, const bf16_t* input, void* 
 
     switch (w.encoding) {
         case weights::MatrixEncoding::Bf16: {
-            const bf16_t* weight_ptr = w.bf16.data<bf16_t>();
+            const bf16_t* weight_ptr = static_cast<const bf16_t*>(weights::matrix_payload(w));
             const bool w_aligned = (reinterpret_cast<uintptr_t>(weight_ptr) & 15u) == 0u;
             const bool i_aligned = (reinterpret_cast<uintptr_t>(input) & 15u) == 0u;
             const auto cfg =
@@ -1060,6 +1106,18 @@ kernel::KVCacheDType parse_kv_cache_dtype(const std::string& name) {
         return kernel::KVCacheDType::FP8_E4M3;
     }
     return kernel::KVCacheDType::BF16;
+}
+
+Result<std::unique_ptr<state::PagedKVPool>> direct_create_kv_pool(
+    gpu::GpuArena& arena, uint32_t num_pages, uint32_t page_tokens,
+    uint32_t num_attention_layers, uint32_t kv_heads, uint32_t head_dim,
+    kernel::KVCacheDType dtype) {
+    auto res = state::PagedKVPool::create(arena, num_pages, page_tokens, num_attention_layers,
+                                          kv_heads, head_dim, dtype);
+    if (!res.ok()) {
+        return res.status();
+    }
+    return std::make_unique<state::PagedKVPool>(res.release());
 }
 
 }
