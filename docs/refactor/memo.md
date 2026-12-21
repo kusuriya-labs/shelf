@@ -183,3 +183,80 @@
   - 物理 KV ページ配置（RotG4 / FarLRU / Octave / MLA / DSA / GDN / QSA / PLE）
   - GPU-MCU Worker HSACO・Micro-FSM・Head Screen・Tree M13・CVec・PLE 共有 FD・`alesha_v3` `loop_think_state`
   - 縦切り固有設定（Hy4 の Engram / DFly2 / Placement、Mistral5 の DCP / `mtp_kv_cache_dtype`）
+
+---
+
+## 10. EXL3-INT8（`mul24`）Prefill 高速バックエンド & 層境界遅延融合（追加監査）
+
+> 現状の新 `*Runner`（`qwen4/runner.hip`, `qwen35/runner.hip`, Dense 3 ランナー）および `models/common/direct_ops.h` では **参照 0 件** となっており、このまま旧 `inference/execution/` を削除すると EXL3 の Prefill（PP）および非 Megakernel 経路が大幅に退行する。
+
+1. **EXL3 Prefill バックエンド選択（recon + dense WMMA）**
+   - 参照: `include/shelf/inference/execution/exl3_dispatch_decision.h`, `include/shelf/runtime/exl3_dense_workspace.h`
+   - 仕様: `rows >= dense_min_rows` かつ dense workspace が利用可能な場合、Direct `mul24` から **recon + dense WMMA（`exl3_mul24_use_dense` / `exl3_prefill_rb32` / `exl3_prefill_swiglu`）** へ切り替える。
+2. **EXL3 層境界・最終段の遅延回転・INT8 量子化融合**
+   - `src/shelf/inference/execution/launch_boundary.hip` / `launch_boundary_fast.hip` / `include/shelf/inference/execution/boundary_deferred.h` / `include/shelf/runtime/program/int8_activation_workspace.h`:
+     - 前段 split-K `yprime` 還元＋`svh` 出力回転＋Residual Add＋次段 RMSNorm（＋次段 `suh` 入力回転・INT8 量子化）の境界融合。
+   - `src/shelf/inference/execution/launch_final_rotate.hip` / `include/shelf/inference/execution/final_producer.h`:
+     - Output Gather＋Final RMSNorm＋`suh` 回転量子化＋split-K `reset_ctl` クリアの 1 カーネル融合。
+3. **GDN / QK 融合カーネルとその他の線形量子化契約**
+   - `src/shelf/inference/execution/fixedcost_lucebox.hip`: `gdn_norm_gate` / `gdn_qk_norm` 融合。
+   - `src/shelf/inference/execution/optimized_dispatch.hip`: `launch_weightless_qk_norm_rope_d128_bf16`（weightless QK Norm + RoPE 融合）。
+   - `include/shelf/runtime/program/linear_quant_contract.h` / `include/shelf/inference/execution/fp8_ptpc_dispatch.h`: `Fp8PerChannel`（PTPC）および `Int8W32` 分岐。
+
+---
+
+## 11. MTP・DFlash2・Online N-gram の内部オーケストレーション機構（追加監査）
+
+1. **MTP ドラフターの本番 5 大機構（`include/shelf/runtime/mtp/mtp_drafter.h`）**
+   - **独立 KV dtype + Sliding Window + Attention Sink**: ターゲットが `rotg4` でも MTP ドラフターは `FP8` KV を使い、`mtp_window = 4096` + `mtp_sink = 64` のリングページ＋ブロックマスク（`input_mask`, `ring_pages`, `mask_staging_pinned`）で省 VRAM 実行する。
+   - **`MtpDraftShared` & `MtpSpecBatchContext`**: 連続バッチ内の全リクエストで 1 つのドラフター実行器とコンパクト履歴を共有し、`pause()` / `step()` で切り替える。
+   - **`MtpSnapshotCache` & 遅延ウォームアップ**: Prefix Cache 保存・復元と連動して MTP ドラフター側の KV / GDN / 境界 hidden（`MtpDraftSnapshot`, `save_before_suffix`, `mtp_seed_drafter_after_restore`）も保存・復元し、高並列 AR レジーム中はドラフターのウォームアップを遅延（`mtp_flush_deferred_warmups`）する。
+   - **TP 分散 MTP**: `MtpShardedHeadInfo` / `MtpShardedArgmaxSync` / `MtpDraftPeer` / `execute_aux_ranks`。
+   - **`AsyncVerifyProfile`（`Standard` / `Extended` / `FlashNext`）**。
+2. **DFlash2 のマルチ GPU・セッションプール・Prefix 同期（`include/shelf/runtime/dflash2/`）**
+   - `DFlash2TpProposal` / `ProposalShardBuffers`（TP 時のプロポーザル配布）。
+   - `DFlash2SessionPool`（同時投機セッション上限 `min(max_concurrent_requests, 8)` の貸出管理）。
+   - `DFlash2InlineTailCapture` / `DFlash2TargetSnapshot`（Prefix Cache 復元との同期）および `DFlash2BatchGraphEntry`。
+3. **リクエスト横断の共有 N-gram キャッシュ（`SharedNgramCache`）**
+   - 参照: `include/shelf/runtime/spec/online_ngram.h`
+   - 単一リクエスト内の 128K 窓（`OnlineNgramMatcher`）に加え、複数リクエスト間で 8-gram prefix → 15-gram suffix を共有する `SharedNgramCache`。
+4. **投機デコード用の 3 系統ステップ巻き戻し履歴（`OpaqueStatePool` 単体には未内蔵）**
+   - GDN: `include/shelf/runtime/spec/gdn_spec_history.h`（`GdnSpecHistory` / `GdnChainCommit` / `compact_delta, compact_k, compact_a`）
+   - QSA: `qsa_history_rows` / `partial` / `count` / `journal` ストライドによるキーキャッシュ巻き戻し（`test_qsa_spec_state_replay`）
+   - PLE Conv: `ple_conv_history_store` / `ple_conv_history_rows`
+
+---
+
+## 12. 長文 Prefill 制限・Sink 分離・マルチランク同期・モデル細部（追加監査）
+
+1. **QSA 長文 Prefill 行タイル分割と最大行数上限**
+   - `include/shelf/runtime/program/qsa_mask_policy.h`: `rows <= kQsaFullBitmaskMaxRows` と short bitmask の切替、および `kQsaTopkWorkspaceBytes` 上限内に収める `qsa_multi_window_dense_row_tile`。
+   - `include/shelf/inference/execution/selectors/selector_limits.h`: `kOptimizedMaxRows = 8192u` を超える長文チャンクの分割保証。
+2. **RotG4 Attention Sink 分離保持**
+   - `include/shelf/inference/state/cold_page_codec.h`: `ColdPageCodec::SinkStorage::Separate`（先頭 `kv_vram_sink_tokens` を L2 オフロード対象から除外し VRAM 常駐）。
+3. **TP マルチランクの `SequenceMirrors` と `StreamSignal`**
+   - `include/shelf/runtime/tp/sequence_mirrors.h`: 全ランクの KV ページ割当・スロット確保/解放・Prefix 復元を同期ミラーリング。
+   - `include/shelf/runtime/stream_bridge.h`: `ExtSignal` / `HostCoherent` / `HostMapped` / `Device` による 32-bit ストリーム wait/write。
+4. **`ModelRegistry` の JSON 抽出・セキュリティ検査・モデル数値細部**
+   - `src/shelf/engine/model_registry.cpp`: 手書き文字列検索 `extract_json_string_field("model_type")` を正規 JSON 解析＋`shelf::models::check_config_identity` へ置き換えること。
+   - `src/shelf/models/model_descriptor.cpp`: シャード相対パスのトラバーサル防止（`is_safe_relative_shard_path`）と量子化 manifest の alias チェーン解決（最大深さ 8）を維持すること。
+   - モデル数値細部: MoE の `swiglu_limit`（クリッピング上限）、PLaMo3 `sliding_window_pattern` / MuseGlimmer `sliding_window`、`final_logit_softcapping`、`tie_word_embeddings` の TP パーティション整合、およびロード直後の `validate_host_weight_slot`（`include/shelf/inference/execution/weight_slot_validation.h`）。
+
+---
+
+## 13. スコープ再評価：なぜ膨大になったか・現実的にやり切る方針
+
+旧 `refactor_engine` の Step 4〜5 が破綻しかけた原因は、**本来別物である 2 つの巨大変更を同時にやろうとしたこと**にある:
+
+1. **変更 X**: 38 命令のグラフ IR（`PrimitiveGraph` / `Program` / `ProgramExecutor`）を、モデル別の明示的 C++ レイヤーループ＋共通カーネルヘルパー呼び出しへ置き換える。
+2. **変更 Y**: すでに本番で完成・実証済みの周辺エンジン一式（`ComputeSession` / `ServeController` 3,978 行 / `MemoryPlan` / `PrefixCache` / `KvTier` / `FarLru` / `MtpDrafter` 共有・window・snapshot / `DFlash2` / `SequenceMirrors` / `shelf-bench`）まで全部捨てて、140 行の `IModelRunner` + `BatchScheduler` の外側にゼロから書き直す。
+
+### 現実的な 2 つの選択肢
+
+- **方針 1（強く推奨：変更 Y をやめ、変更 X のみに集中する）**
+  - `ComputeSession`・`ServeController`・`MemoryPlan`・`PrefixCache`・`MtpDrafter`・`DFlash2`・`shelf-bench` は **捨てずにそのまま活かす**。
+  - `Executor` の内部で `ProgramExecutor`（`switch (PrimitiveKind)` のグラフ解釈部）を呼んでいる実行コアだけを、各モデルの明示的 C++ `forward`（＋EXL3/FP8/MXFP4 融合ヘルパー）に差し替える。
+  - これにより、本メモの第 1〜9・11〜12 節の周辺機構をゼロから再実装する必要がなくなり、リスクと工数が 1/5 以下に激減する。
+- **方針 2（現状の `main` 成果で一度区切る）**
+  - 薄い共通部品化（Gate 1〜8）・5 層ディレクトリ正規化（Phase A〜D）・死んだ抽象層と `qwen_backbone`/`qwen_hybrid` の解体（Step 1〜3）はすでに `main` で 413/413 PASS で完了しており、新規縦切りモデル（`hy4_flash`, `mistral5`, `inkling2`）はグラフ IR 非依存で開発できている。
+  - 既存 Qwen4 / Qwen3.5 の高速 Decode / Verify もすでに Megakernel / GPU-MCU 直呼びになっているため、未接続の重複 `*Runner` だけ整理して本番開発（性能改善・新機能）へ戻る。
