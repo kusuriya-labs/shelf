@@ -158,6 +158,61 @@ void long_decode() {
     run_case(c, "fp8 MOE DECODE qh=16 kvh=2 hd=256 page=64 vis=4096 rows=1");
     c.visible_override = 64;
     run_case(c, "fp8 MOE DECODE qh=16 kvh=2 hd=256 page=64 vis=64 rows=1");
+
+    for (bool fp8 : {false, true}) {
+        for (bool out_bf16 : {false, true}) {
+            c = Config{};
+            c.rows = 1;
+            c.q_heads = 32;
+            c.kv_heads = 2;
+            c.head_dim = 128;
+            c.page_tokens = 16;
+            c.num_pages = 258;
+            c.num_layers = 1;
+            c.layer = 0;
+            c.block_table_stride = 258;
+            c.max_sequences = 1;
+            c.fp8 = fp8;
+            c.out_bf16 = out_bf16;
+            c.visible_override = 2048;
+            run_case(c, fp8 ? (out_bf16 ? "fp8 d128_q16 vis=2048 bf16" : "fp8 d128_q16 vis=2048 f32")
+                            : (out_bf16 ? "bf16 d128_q16 vis=2048 bf16" : "bf16 d128_q16 vis=2048 f32"));
+            c.visible_override = 4097;
+            run_case(c, fp8 ? (out_bf16 ? "fp8 d128_q16 vis=4097 bf16" : "fp8 d128_q16 vis=4097 f32")
+                            : (out_bf16 ? "bf16 d128_q16 vis=4097 bf16" : "bf16 d128_q16 vis=4097 f32"));
+            c.sliding_window = 2048;
+            run_case(c, fp8 ? (out_bf16 ? "fp8 d128_q16 swa=2048 bf16" : "fp8 d128_q16 swa=2048 f32")
+                            : (out_bf16 ? "bf16 d128_q16 swa=2048 bf16" : "bf16 d128_q16 swa=2048 f32"));
+        }
+        c = Config{};
+        c.rows = 4;
+        c.q_heads = 32;
+        c.kv_heads = 2;
+        c.head_dim = 128;
+        c.page_tokens = 16;
+        c.num_pages = 256;
+        c.num_layers = 1;
+        c.layer = 0;
+        c.block_table_stride = 64;
+        c.max_sequences = 4;
+        c.fp8 = fp8;
+        c.visible_override = 1024;
+        run_case(c, fp8 ? "fp8 d128_q16 rows=4 vis=1024" : "bf16 d128_q16 rows=4 vis=1024");
+        c = Config{};
+        c.rows = 1;
+        c.q_heads = 32;
+        c.kv_heads = 2;
+        c.head_dim = 128;
+        c.page_tokens = 64;
+        c.num_pages = 16;
+        c.num_layers = 1;
+        c.layer = 0;
+        c.block_table_stride = 16;
+        c.max_sequences = 1;
+        c.fp8 = fp8;
+        c.visible_override = 530;
+        run_case(c, fp8 ? "fp8 d128_q16 page=64 vis=530" : "bf16 d128_q16 page=64 vis=530");
+    }
 }
 
 }

@@ -1716,7 +1716,11 @@ Result<PendingBatch> submit_co_batch(
     const bool compact_history = options.gdn_spec_history.conv_history != nullptr &&
         options.gdn_compact.delta != nullptr && options.gdn_compact.k != nullptr &&
         options.gdn_compact.a != nullptr;
+    const bool has_gdn_states =
+        executor.gdn_state_pool != nullptr &&
+        executor.gdn_state_pool->layout().num_gdn_states != 0u;
     const bool spec_verify_without_history =
+        has_gdn_states &&
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         options.gdn_spec_history.recurrent_history == nullptr && !compact_history;
     const bool dflash_target =
@@ -1747,13 +1751,14 @@ Result<PendingBatch> submit_co_batch(
         options.tree_committed_end != 0u || options.rope_positions != nullptr ||
         options.tree_row_parent != nullptr || options.tree_committed_end_rows != nullptr;
     const bool graph_tree_supported = !tree_batch ||
-        (use_verify_slot_cache && exec_role == ::shelf::runtime::ExecutionRole::Verify && R == 1u &&
+        (!mm_batch &&
+         use_verify_slot_cache && exec_role == ::shelf::runtime::ExecutionRole::Verify && R == 1u &&
          options.tree_anc_offsets != nullptr && options.tree_anc_positions != nullptr &&
          options.tree_committed_end_rows != nullptr &&
          options.tree_row_parent != nullptr && options.rope_positions != nullptr);
     const bool dflash_verify = dflash_target && verify_graph;
     const bool dflash_verify_rows_supported =
-        !dflash_verify || N == 4u || N == 8u || N == 10u || N == 16u;
+        !dflash_verify || (N >= 2u && N <= 16u);
     const bool use_batch_graph_cache =
         !dflash_verify &&
         (R > 1u || sslot != 0u ||
@@ -1940,34 +1945,36 @@ Result<PendingBatch> submit_co_batch(
     };
     bool mega_invalidated_to_standard = false;
     if (graph_slot_idx >= 0) {
-        const uint32_t verify_shape = N == 4u ? 0u : N == 8u ? 1u : N == 10u ? 2u : 3u;
-        const uint32_t verify_slot = 2u * verify_shape + (prep.num_stochastic_outputs != 0u);
-        GraphCacheSlot* gslot_check = dflash_verify
-            ? &executor.dflash_verify_graph_cache[verify_slot]
-            : &executor.graph_cache[graph_slot_idx];
-        const bool workspace_changed =
-            !live_plan_scratch_status.ok() ||
-            gslot_check->plan_scratch_slot != live_plan_scratch_slot ||
-            gslot_check->workspace_total_bytes != live_workspace_total_bytes ||
-            gslot_check->workspace_range_count != live_workspace_range_count ||
-            gslot_check->workspace_ptr != ctx.workspace ||
-            gslot_check->workspace_bytes != ctx.workspace_bytes ||
-            gslot_check->plan_scratch_range_offset != live_plan_scratch_offset ||
-            gslot_check->plan_scratch_range_bytes != live_plan_scratch_bytes;
-        const bool ext_buffers_changed = !slot_executor_buffers_match(*gslot_check, true);
         const bool track_fingerprint = custom_decode.program_fingerprint != nullptr;
-        mega_invalidated_to_standard =
-            track_fingerprint && gslot_check->valid && gslot_check->custom_program_active &&
-            !graph_custom_active;
-        if (gslot_check->valid &&
-            (workspace_changed ||
-             ext_buffers_changed ||
-             (track_fingerprint && gslot_check->custom_program_active &&
-              (!graph_custom_active ||
-               gslot_check->custom_dispatch_tag != graph_custom_tag ||
-               gslot_check->custom_program_fingerprint != graph_custom_fingerprint)))) {
-            shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(gslot_check->exec));
-            *gslot_check = GraphCacheSlot{};
+        if (!dflash_verify || dflash_verify_rows_supported) {
+            const uint32_t verify_shape = (N >= 2u && N <= 16u) ? (N - 2u) : 0u;
+            const uint32_t verify_slot = 2u * verify_shape + (prep.num_stochastic_outputs != 0u);
+            GraphCacheSlot* gslot_check = dflash_verify
+                ? &executor.dflash_verify_graph_cache[verify_slot]
+                : &executor.graph_cache[graph_slot_idx];
+            const bool workspace_changed =
+                !live_plan_scratch_status.ok() ||
+                gslot_check->plan_scratch_slot != live_plan_scratch_slot ||
+                gslot_check->workspace_total_bytes != live_workspace_total_bytes ||
+                gslot_check->workspace_range_count != live_workspace_range_count ||
+                gslot_check->workspace_ptr != ctx.workspace ||
+                gslot_check->workspace_bytes != ctx.workspace_bytes ||
+                gslot_check->plan_scratch_range_offset != live_plan_scratch_offset ||
+                gslot_check->plan_scratch_range_bytes != live_plan_scratch_bytes;
+            const bool ext_buffers_changed = !slot_executor_buffers_match(*gslot_check, true);
+            mega_invalidated_to_standard =
+                track_fingerprint && gslot_check->valid && gslot_check->custom_program_active &&
+                !graph_custom_active;
+            if (gslot_check->valid &&
+                (workspace_changed ||
+                 ext_buffers_changed ||
+                 (track_fingerprint && gslot_check->custom_program_active &&
+                  (!graph_custom_active ||
+                   gslot_check->custom_dispatch_tag != graph_custom_tag ||
+                   gslot_check->custom_program_fingerprint != graph_custom_fingerprint)))) {
+                shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(gslot_check->exec));
+                *gslot_check = GraphCacheSlot{};
+            }
         }
         for (auto& bslot : executor.batch_graph_cache) {
             if (!bslot.valid) continue;
@@ -2323,7 +2330,7 @@ Result<PendingBatch> submit_co_batch(
         const int gslot_idx = graph_slot_idx;
         if (gslot_idx >= 0) {
             const uint32_t sampling_top_k = prep.stochastic_topk_eligible ? prep.stochastic_top_k : 0u;
-            const uint32_t verify_shape = N == 4u ? 0u : N == 8u ? 1u : N == 10u ? 2u : 3u;
+            const uint32_t verify_shape = (N >= 2u && N <= 16u) ? (N - 2u) : 0u;
             const uint32_t verify_slot = 2u * verify_shape + (prep.num_stochastic_outputs != 0u);
             const uint8_t graph_sampled_ids_only = static_cast<uint8_t>(batch.sampled_ids_only);
             const void* const graph_token_dev =

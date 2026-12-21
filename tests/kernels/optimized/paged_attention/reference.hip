@@ -539,11 +539,13 @@ bool run_case(const Config& cfg, const char* label) {
     // kernel here: the split body and the reduce are separate instantiations per q_per_kv, so
     // only this comparison catches a wrong pairing (the planner cannot).
     if (!cfg.prefill && !cfg.tree && cfg.mask_blocks == 0u
-        && (cfg.fp8 ? ::shelf::kernel::paged_attention_fp8_split_supports(q_per_kv)
-                    : ::shelf::kernel::paged_attention_bf16_split_supports(q_per_kv))) {
-        const uint32_t splits = 16u;
+        && (cfg.fp8 ? ::shelf::kernel::paged_attention_fp8_split_supports(q_per_kv, cfg.head_dim)
+                    : ::shelf::kernel::paged_attention_bf16_split_supports(q_per_kv, cfg.head_dim))) {
+        const bool d128_q16 = cfg.head_dim == 128u && q_per_kv == 16u;
+        const uint32_t splits =
+            d128_q16 ? (cfg.visible_override >= 2048u ? 128u : 32u) : 16u;
         const size_t part_elems = static_cast<size_t>(cfg.rows) * cfg.kv_heads * splits
-            * q_per_kv * (2u + ::shelf::kernel::kPagedAttentionHeadLimit);
+            * q_per_kv * (2u + (d128_q16 ? 128u : ::shelf::kernel::kPagedAttentionHeadLimit));
         bool sok = hipMalloc(&d.partials, part_elems * 4) == hipSuccess
                    && hipMalloc(&d.out_split, q_elems * 4) == hipSuccess;
         if (sok) sok = hipMemset(d.out_split, 0, q_elems * 4) == hipSuccess;

@@ -45,6 +45,7 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
     resolved.direct_forward = std::move(direct.value().hooks);
     resolved.gdn_key_heads = 0u;
+    resolved.default_verify_graph_cache = true;
     resolved.stop_tokens = config.stop_tokens;
     return definition;
 }

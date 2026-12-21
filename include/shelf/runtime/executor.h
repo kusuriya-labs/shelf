@@ -634,7 +634,7 @@ struct Executor {
     DispatchStagingPool staging_pool;
     std::vector<ProgramStagingMeta> program_staging_meta;
     std::array<GraphCacheSlot, ::shelf::runtime::ProgramSet::kRowBucketCount> graph_cache{};
-    std::array<GraphCacheSlot, 8> dflash_verify_graph_cache{};
+    std::array<GraphCacheSlot, 32> dflash_verify_graph_cache{};
     std::array<GraphCacheSlot, 32> batch_graph_cache{};
     uint32_t batch_graph_cursor = 0;
     uint32_t* graph_token_bitmask_staging = nullptr;

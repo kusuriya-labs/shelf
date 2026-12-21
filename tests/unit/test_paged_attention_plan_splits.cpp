@@ -247,12 +247,16 @@ int main() {
             ctx.decode_attn_partials = kPartials;
             ctx.decode_attn_partial_bytes = shelf::execution::kDecodeAttnPartialBytes;
             auto global_plan = shelf::execution::plan_paged_attention(a, ctx, false);
-            check(global_plan.optimized && !global_plan.use_prefill && global_plan.splits == 32u,
-                  "head_dim 128 q_per_kv 16 global 128K selects 32-way split-K");
+            check(global_plan.optimized && !global_plan.use_prefill && global_plan.splits == 128u,
+                  "head_dim 128 q_per_kv 16 global 128K selects 128-way split-K");
             a.common.sliding_window = 2048u;
             auto swa_plan = shelf::execution::plan_paged_attention(a, ctx, false);
-            check(swa_plan.optimized && !swa_plan.use_prefill && swa_plan.splits < global_plan.splits,
+            check(swa_plan.optimized && !swa_plan.use_prefill && swa_plan.splits == 32u &&
+                  swa_plan.splits < global_plan.splits,
                   "head_dim 128 q_per_kv 16 SWA caps visible tokens for split planning");
+            check(shelf::execution::make_paged_attention_plan_key(global_plan) !=
+                  shelf::execution::make_paged_attention_plan_key(swa_plan),
+                  "128-way split key stays distinct from 32-way SWA key");
         }
         for (KVCacheDType vdt : {dtype, KVCacheDType::ROTG4}) {
             PagedAttentionResolvedArgs a;
@@ -269,7 +273,12 @@ int main() {
             ctx.decode_attn_partial_bytes = shelf::execution::kDecodeAttnPartialBytes;
             auto v_global = shelf::execution::plan_paged_attention(a, ctx, false);
             check(v_global.optimized && v_global.verify_tile && v_global.splits == 64u,
-                  "head_dim 128 q=32 kv=2 global 128K verify uses 64-split tiled verify");
+                  "head_dim 128 q=32 kv=2 global 128K verify rows=16 uses 64-split tiled verify");
+            a.common.rows = 8u;
+            auto v_global_r8 = shelf::execution::plan_paged_attention(a, ctx, false);
+            check(v_global_r8.optimized && v_global_r8.verify_tile && v_global_r8.splits == 128u,
+                  "head_dim 128 q=32 kv=2 global 128K verify rows=8 uses 128-split tiled verify");
+            a.common.rows = 16u;
             a.common.sliding_window = 2048u;
             auto v_swa = shelf::execution::plan_paged_attention(a, ctx, false);
             check(v_swa.optimized && v_swa.verify_tile && v_swa.splits == 16u,

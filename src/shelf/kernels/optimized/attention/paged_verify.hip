@@ -338,7 +338,24 @@ __global__ void rotate_queries_d128(PagedAttentionCommonArgs a, short* rotated) 
         dst[e] = half_bits(x[e]);
 }
 
-template <KVCacheDType dtype, unsigned waves, unsigned kKBits, bool tiered>
+using Half2 = _Float16 __attribute__((ext_vector_type(2)));
+inline constexpr float kVerifyLog2E = 1.4426950408889634f;
+
+__device__ __forceinline__ float verify_fast_exp2(float x) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    float y;
+    asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
+    return y;
+#else
+    return exp2f(x);
+#endif
+}
+
+__device__ __forceinline__ uint16_t verify_shfl_lut(int lut_reg, uint32_t idx) {
+    return static_cast<uint16_t>(__shfl(lut_reg, static_cast<int>(idx), 32));
+}
+
+template <KVCacheDType dtype, unsigned waves, unsigned kKBits, bool tiered, bool full_kv_group>
 __global__ __launch_bounds__(waves * 32) void verify_pages_d128(PagedAttentionCommonArgs a, PagedVerifyCache cache,
                                                                 float* partials, unsigned splits) {
     constexpr bool use_fp16 = (dtype == KVCacheDType::ROTG4);
@@ -348,11 +365,11 @@ __global__ __launch_bounds__(waves * 32) void verify_pages_d128(PagedAttentionCo
     const unsigned tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5u;
     const unsigned col = lane & 15u, half = lane >> 4u;
     const unsigned head = blockIdx.y;
-    const unsigned kv_head = head >> 1u;
+    const unsigned kv_head = full_kv_group ? head : (head >> 1u);
     const unsigned rows = a.rows;
     const unsigned qid = wave * 16u + col;
-    const unsigned row = min(qid >> 3u, rows - 1u);
-    const unsigned qhead = head * 8u + (qid & 7u);
+    const unsigned row = full_kv_group ? min(wave, rows - 1u) : min(qid >> 3u, rows - 1u);
+    const unsigned qhead = full_kv_group ? (kv_head * 16u + col) : (head * 8u + (qid & 7u));
     const unsigned slot = a.row_sequence_slots[0];
     const unsigned first_vis = a.row_positions[0] + 1u;
     const unsigned last = a.row_positions[rows - 1u];
@@ -385,6 +402,13 @@ __global__ __launch_bounds__(waves * 32) void verify_pages_d128(PagedAttentionCo
         q[i] = fragment(query + i * 16u, half);
         output[i] = Acc{};
     }
+    const int lut5_reg = (dtype == KVCacheDType::ROTG4 && kKBits == 5u)
+        ? static_cast<int>(detail::rotg4::kG5F16[lane])
+        : 0;
+    const int lut4_reg = (dtype == KVCacheDType::ROTG4)
+        ? static_cast<int>((lane < 16u) ? detail::rotg4::kG4F16[lane]
+                                        : detail::rotg4::kM4OddF16[lane - 16u])
+        : 0;
     float maximum = -FLT_MAX, sum = 0.0f;
     for (unsigned pg = begin; pg < end; ++pg) {
         const unsigned phys = table[pg];
@@ -394,33 +418,90 @@ __global__ __launch_bounds__(waves * 32) void verify_pages_d128(PagedAttentionCo
         const unsigned stride = tiered ? (host ? cache.host_pages : cache.vram_pages) : a.num_pages;
         const unsigned local_page = host ? phys - cache.vram_pages : phys;
         const size_t page_index = size_t(a.layer) * stride + local_page;
+        const bool maybe_sink =
+            (dtype == KVCacheDType::ROTG4) && cache.format.sink_tokens > 0u &&
+            (pg * 16u) < cache.format.sink_tokens && cache.page_sink_ids != nullptr &&
+            cache.sink_slots > 0u && cache.k_sink != nullptr && cache.v_sink != nullptr &&
+            cache.page_sink_ids[phys] < cache.sink_slots;
         detail::lds_barrier();
         for (unsigned item = tid; item < 16u * 16u; item += waves * 32u) {
             const unsigned token = item >> 4u, dim = (item & 15u) * 8u;
             const unsigned source_token = min(token, last - pg * 16u);
             const size_t vec = (page_index * 16u + source_token) * a.kv_heads + kv_head;
             if constexpr (dtype == KVCacheDType::ROTG4) {
-                const unsigned pos = pg * 16u + source_token;
-                const unsigned sid =
-                    (cache.format.sink_tokens > 0u && pos < cache.format.sink_tokens &&
-                     cache.page_sink_ids != nullptr && cache.sink_slots > 0u &&
-                     source_token < cache.sink_slot_tokens)
-                        ? cache.page_sink_ids[phys]
-                        : 0xFFFFFFFFu;
-                if (sid < cache.sink_slots && cache.k_sink != nullptr && cache.v_sink != nullptr) {
-                    const size_t soff =
-                        ((size_t(a.layer) * cache.sink_slots + sid) * cache.sink_slot_tokens + source_token) *
-                            (size_t(a.kv_heads) * 128u) +
-                        size_t(kv_head) * 128u + dim;
-                    __builtin_memcpy(keys[token] + dim, cache.k_sink + soff, 16);
-                    short v[8];
-                    __builtin_memcpy(v, cache.v_sink + soff, 16);
+                if (maybe_sink) {
+                    const unsigned pos = pg * 16u + source_token;
+                    const unsigned sid =
+                        (pos < cache.format.sink_tokens && source_token < cache.sink_slot_tokens)
+                            ? cache.page_sink_ids[phys]
+                            : 0xFFFFFFFFu;
+                    if (sid < cache.sink_slots) {
+                        const size_t soff =
+                            ((size_t(a.layer) * cache.sink_slots + sid) * cache.sink_slot_tokens + source_token) *
+                                (size_t(a.kv_heads) * 128u) +
+                            size_t(kv_head) * 128u + dim;
+                        __builtin_memcpy(keys[token] + dim, cache.k_sink + soff, 16);
+                        short v[8];
+                        __builtin_memcpy(v, cache.v_sink + soff, 16);
 #pragma unroll
-                    for (unsigned e = 0u; e < 8u; ++e)
-                        values[dim + e][token] = v[e];
-                    if (dim == 0u) {
-                        key_scale[token] = 1.0f;
-                        value_scale[token] = 1.0f;
+                        for (unsigned e = 0u; e < 8u; ++e)
+                            values[dim + e][token] = v[e];
+                        if (dim == 0u) {
+                            key_scale[token] = 1.0f;
+                            value_scale[token] = 1.0f;
+                        }
+                    } else {
+                        {
+                            constexpr unsigned kKBytes = (kKBits == 5u) ? 88u : 72u;
+                            const auto* ks = (host ? cache.k_host : static_cast<const uint8_t*>(cache.k)) + vec * kKBytes;
+                            const unsigned g = dim >> 5u;
+                            const uint64_t khdr = detail::rotg4::load_rotg4_hdr(ks, kKBytes);
+                            const uint32_t kmode = detail::rotg4::unpack_rotg4_mode(khdr);
+                            const __half krg = detail::rotg4::make_rg_scale_f16(
+                                detail::rotg4::unpack_rotg4_rg(khdr, g), kmode);
+                            const uint32_t kw4 = reinterpret_cast<const uint32_t*>(ks)[dim >> 3u];
+                            short k[8];
+                            if constexpr (kKBits == 5u) {
+                                const uint32_t msb_w = reinterpret_cast<const uint32_t*>(ks + 64u)[g];
+                                const uint32_t msb8 = (msb_w >> (dim & 31u)) & 0xFFu;
+#pragma unroll
+                                for (unsigned e = 0u; e < 8u; ++e) {
+                                    const uint32_t c5 = ((kw4 >> (e * 4u)) & 0xFu) | (((msb8 >> e) & 1u) << 4u);
+                                    k[e] = static_cast<short>(__half_as_ushort(__hmul(
+                                        __ushort_as_half(detail::rotg4::kG5F16[c5]), krg)));
+                                }
+                            } else {
+                                const uint16_t* lut_k =
+                                    (kmode != 0u) ? detail::rotg4::kM4OddF16 : detail::rotg4::kG4F16;
+#pragma unroll
+                                for (unsigned e = 0u; e < 8u; ++e) {
+                                    k[e] = static_cast<short>(__half_as_ushort(__hmul(
+                                        __ushort_as_half(lut_k[(kw4 >> (e * 4u)) & 0xFu]), krg)));
+                                }
+                            }
+                            __builtin_memcpy(keys[token] + dim, k, 16);
+                            if (dim == 0u)
+                                key_scale[token] = detail::rotg4::unpack_rotg4_eff_svec(khdr);
+                        }
+                        {
+                            constexpr unsigned kVBytes = 72u;
+                            const auto* vs = (host ? cache.v_host : static_cast<const uint8_t*>(cache.v)) + vec * kVBytes;
+                            const unsigned g = dim >> 5u;
+                            const uint64_t vhdr = detail::rotg4::load_rotg4_hdr(vs, kVBytes);
+                            const uint32_t vmode = detail::rotg4::unpack_rotg4_mode(vhdr);
+                            const __half vrg = detail::rotg4::make_rg_scale_f16(
+                                detail::rotg4::unpack_rotg4_rg(vhdr, g), vmode);
+                            const uint32_t vw4 = reinterpret_cast<const uint32_t*>(vs)[dim >> 3u];
+                            const uint16_t* lut_v =
+                                (vmode != 0u) ? detail::rotg4::kM4OddF16 : detail::rotg4::kG4F16;
+#pragma unroll
+                            for (unsigned e = 0u; e < 8u; ++e) {
+                                values[dim + e][token] = static_cast<short>(__half_as_ushort(__hmul(
+                                    __ushort_as_half(lut_v[(vw4 >> (e * 4u)) & 0xFu]), vrg)));
+                            }
+                            if (dim == 0u)
+                                value_scale[token] = detail::rotg4::unpack_rotg4_eff_svec(vhdr);
+                        }
                     }
                 } else {
                     {
@@ -429,26 +510,43 @@ __global__ __launch_bounds__(waves * 32) void verify_pages_d128(PagedAttentionCo
                         const unsigned g = dim >> 5u;
                         const uint64_t khdr = detail::rotg4::load_rotg4_hdr(ks, kKBytes);
                         const uint32_t kmode = detail::rotg4::unpack_rotg4_mode(khdr);
-                        const __half krg = detail::rotg4::make_rg_scale_f16(
-                            detail::rotg4::unpack_rotg4_rg(khdr, g), kmode);
+                        const _Float16 krg = __builtin_bit_cast(
+                            _Float16,
+                            __half_as_ushort(detail::rotg4::make_rg_scale_f16(
+                                detail::rotg4::unpack_rotg4_rg(khdr, g), kmode)));
+                        const Half2 krg2 = {krg, krg};
                         const uint32_t kw4 = reinterpret_cast<const uint32_t*>(ks)[dim >> 3u];
                         short k[8];
                         if constexpr (kKBits == 5u) {
                             const uint32_t msb_w = reinterpret_cast<const uint32_t*>(ks + 64u)[g];
                             const uint32_t msb8 = (msb_w >> (dim & 31u)) & 0xFFu;
 #pragma unroll
-                            for (unsigned e = 0u; e < 8u; ++e) {
-                                const uint32_t c5 = ((kw4 >> (e * 4u)) & 0xFu) | (((msb8 >> e) & 1u) << 4u);
-                                k[e] = static_cast<short>(__half_as_ushort(__hmul(
-                                    __ushort_as_half(detail::rotg4::kG5F16[c5]), krg)));
+                            for (unsigned p = 0u; p < 4u; ++p) {
+                                const uint32_t c0 = ((kw4 >> (p * 8u)) & 0xFu) | (((msb8 >> (p * 2u)) & 1u) << 4u);
+                                const uint32_t c1 = ((kw4 >> (p * 8u + 4u)) & 0xFu) | (((msb8 >> (p * 2u + 1u)) & 1u) << 4u);
+                                const Half2 v01 =
+                                    Half2{__builtin_bit_cast(_Float16, verify_shfl_lut(lut5_reg, c0)),
+                                          __builtin_bit_cast(_Float16, verify_shfl_lut(lut5_reg, c1))} *
+                                    krg2;
+                                const _Float16 v0 = v01[0];
+                                const _Float16 v1 = v01[1];
+                                k[p * 2u] = __builtin_bit_cast(short, v0);
+                                k[p * 2u + 1u] = __builtin_bit_cast(short, v1);
                             }
                         } else {
-                            const uint16_t* lut_k =
-                                (kmode != 0u) ? detail::rotg4::kM4OddF16 : detail::rotg4::kG4F16;
+                            const uint32_t kmode_off = kmode << 4u;
 #pragma unroll
-                            for (unsigned e = 0u; e < 8u; ++e) {
-                                k[e] = static_cast<short>(__half_as_ushort(__hmul(
-                                    __ushort_as_half(lut_k[(kw4 >> (e * 4u)) & 0xFu]), krg)));
+                            for (unsigned p = 0u; p < 4u; ++p) {
+                                const uint32_t c0 = ((kw4 >> (p * 8u)) & 0xFu) | kmode_off;
+                                const uint32_t c1 = ((kw4 >> (p * 8u + 4u)) & 0xFu) | kmode_off;
+                                const Half2 v01 =
+                                    Half2{__builtin_bit_cast(_Float16, verify_shfl_lut(lut4_reg, c0)),
+                                          __builtin_bit_cast(_Float16, verify_shfl_lut(lut4_reg, c1))} *
+                                    krg2;
+                                const _Float16 v0 = v01[0];
+                                const _Float16 v1 = v01[1];
+                                k[p * 2u] = __builtin_bit_cast(short, v0);
+                                k[p * 2u + 1u] = __builtin_bit_cast(short, v1);
                             }
                         }
                         __builtin_memcpy(keys[token] + dim, k, 16);
@@ -461,15 +559,25 @@ __global__ __launch_bounds__(waves * 32) void verify_pages_d128(PagedAttentionCo
                         const unsigned g = dim >> 5u;
                         const uint64_t vhdr = detail::rotg4::load_rotg4_hdr(vs, kVBytes);
                         const uint32_t vmode = detail::rotg4::unpack_rotg4_mode(vhdr);
-                        const __half vrg = detail::rotg4::make_rg_scale_f16(
-                            detail::rotg4::unpack_rotg4_rg(vhdr, g), vmode);
+                        const _Float16 vrg = __builtin_bit_cast(
+                            _Float16,
+                            __half_as_ushort(detail::rotg4::make_rg_scale_f16(
+                                detail::rotg4::unpack_rotg4_rg(vhdr, g), vmode)));
+                        const Half2 vrg2 = {vrg, vrg};
                         const uint32_t vw4 = reinterpret_cast<const uint32_t*>(vs)[dim >> 3u];
-                        const uint16_t* lut_v =
-                            (vmode != 0u) ? detail::rotg4::kM4OddF16 : detail::rotg4::kG4F16;
+                        const uint32_t vmode_off = vmode << 4u;
 #pragma unroll
-                        for (unsigned e = 0u; e < 8u; ++e) {
-                            values[dim + e][token] = static_cast<short>(__half_as_ushort(__hmul(
-                                __ushort_as_half(lut_v[(vw4 >> (e * 4u)) & 0xFu]), vrg)));
+                        for (unsigned p = 0u; p < 4u; ++p) {
+                            const uint32_t c0 = ((vw4 >> (p * 8u)) & 0xFu) | vmode_off;
+                            const uint32_t c1 = ((vw4 >> (p * 8u + 4u)) & 0xFu) | vmode_off;
+                            const Half2 v01 =
+                                Half2{__builtin_bit_cast(_Float16, verify_shfl_lut(lut4_reg, c0)),
+                                      __builtin_bit_cast(_Float16, verify_shfl_lut(lut4_reg, c1))} *
+                                vrg2;
+                            const _Float16 v0 = v01[0];
+                            const _Float16 v1 = v01[1];
+                            values[dim + p * 2u][token] = __builtin_bit_cast(short, v0);
+                            values[dim + p * 2u + 1u][token] = __builtin_bit_cast(short, v1);
                         }
                         if (dim == 0u)
                             value_scale[token] = detail::rotg4::unpack_rotg4_eff_svec(vhdr);
@@ -488,10 +596,10 @@ __global__ __launch_bounds__(waves * 32) void verify_pages_d128(PagedAttentionCo
                             int((i < 2u ? raw_k.x : raw_k.y) >> ((i % 2u) * 16u)), false);
                         const auto vp = __builtin_amdgcn_cvt_pk_f32_fp8(
                             int((i < 2u ? raw_v.x : raw_v.y) >> ((i % 2u) * 16u)), false);
-                        k[i * 2u] = pack(kp[0]);
-                        k[i * 2u + 1u] = pack(kp[1]);
-                        v[i * 2u] = pack(vp[0]);
-                        v[i * 2u + 1u] = pack(vp[1]);
+                        k[i * 2u] = static_cast<short>(__float_as_uint(kp[0]) >> 16u);
+                        k[i * 2u + 1u] = static_cast<short>(__float_as_uint(kp[1]) >> 16u);
+                        v[i * 2u] = static_cast<short>(__float_as_uint(vp[0]) >> 16u);
+                        v[i * 2u + 1u] = static_cast<short>(__float_as_uint(vp[1]) >> 16u);
                     }
                     if (dim == 0u) {
                         key_scale[token] = cache.k_scale[vec];
@@ -525,13 +633,13 @@ __global__ __launch_bounds__(waves * 32) void verify_pages_d128(PagedAttentionCo
             next = fmaxf(next, scores[e]);
         }
         next = fmaxf(next, __shfl_xor(next, 16));
-        const float alpha = (maximum == next) ? 1.0f : __expf(maximum - next);
+        const float alpha = (maximum == next) ? 1.0f : verify_fast_exp2((maximum - next) * kVerifyLog2E);
         maximum = next;
         float subtotal = 0.0f;
         short hi[8], lo[8];
 #pragma unroll
         for (unsigned e = 0u; e < 8u; ++e) {
-            float p = scores[e] == -FLT_MAX ? 0.0f : __expf(scores[e] - next);
+            float p = scores[e] == -FLT_MAX ? 0.0f : verify_fast_exp2((scores[e] - next) * kVerifyLog2E);
             subtotal += p;
             if constexpr (use_fp16 || dtype == KVCacheDType::FP8_E4M3)
                 p *= value_scale[half * 8u + e];
@@ -558,8 +666,13 @@ __global__ __launch_bounds__(waves * 32) void verify_pages_d128(PagedAttentionCo
                 output[i] = multiply<false>(vf, pl, output[i]);
         }
     }
-    if (qid >= rows * 8u)
-        return;
+    if constexpr (full_kv_group) {
+        if (wave >= rows)
+            return;
+    } else {
+        if (qid >= rows * 8u)
+            return;
+    }
     float* dst = partials + ((size_t(row) * a.q_heads + qhead) * splits + blockIdx.x) * kPagedVerifyPartialFloatsD128;
     if (half == 0u) {
         dst[0] = maximum;
@@ -576,32 +689,69 @@ template <bool rotate>
 __global__ __launch_bounds__(128) void verify_reduce_d128(PagedAttentionCommonArgs a, const float* partials,
                                                           unsigned splits) {
     __shared__ float scratch[128];
+    __shared__ float w_lds[kPagedVerifySplitsD128];
+    __shared__ float w_max[4];
+    __shared__ float w_sum[4];
+    __shared__ float total_lds;
     const unsigned tid = threadIdx.x;
+    const unsigned wave = tid >> 5u;
+    const unsigned lane = tid & 31u;
     const unsigned job = blockIdx.x;
     const unsigned row = job / a.q_heads;
     const unsigned qhead = job % a.q_heads;
     const float* src = partials + size_t(job) * splits * kPagedVerifyPartialFloatsD128;
-    float maximum = -FLT_MAX;
-    for (unsigned s = 0u; s < splits; ++s) {
-        const float l = src[s * kPagedVerifyPartialFloatsD128 + 1u];
-        if (l > 0.0f)
-            maximum = fmaxf(maximum, src[s * kPagedVerifyPartialFloatsD128]);
+
+    float m_s = -FLT_MAX;
+    float l_s = 0.0f;
+    if (tid < splits) {
+        const float* p = src + size_t(tid) * kPagedVerifyPartialFloatsD128;
+        m_s = p[0];
+        l_s = p[1];
     }
-    float total = 0.0f;
+    float local_m = (l_s > 0.0f) ? m_s : -FLT_MAX;
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 16, 32));
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 8, 32));
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 4, 32));
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 2, 32));
+    local_m = fmaxf(local_m, __shfl_xor(local_m, 1, 32));
+    if (lane == 0u) w_max[wave] = local_m;
+    detail::lds_barrier();
+
+    const float maximum = fmaxf(fmaxf(w_max[0], w_max[1]), fmaxf(w_max[2], w_max[3]));
+    const float w_val = (tid < splits && l_s > 0.0f)
+        ? verify_fast_exp2((m_s - maximum) * kVerifyLog2E)
+        : 0.0f;
+    if (tid < splits) w_lds[tid] = w_val;
+    float l_part = l_s * w_val;
+    l_part += __shfl_xor(l_part, 16, 32);
+    l_part += __shfl_xor(l_part, 8, 32);
+    l_part += __shfl_xor(l_part, 4, 32);
+    l_part += __shfl_xor(l_part, 2, 32);
+    l_part += __shfl_xor(l_part, 1, 32);
+    if (lane == 0u) w_sum[wave] = l_part;
+    detail::lds_barrier();
+    if (tid == 0u) total_lds = w_sum[0] + w_sum[1] + w_sum[2] + w_sum[3];
+    detail::lds_barrier();
+
+    const float total = total_lds;
     float value = 0.0f;
-    for (unsigned s = 0u; s < splits; ++s) {
-        const float* p = src + s * kPagedVerifyPartialFloatsD128;
-        const float m = p[0];
-        const float l = p[1];
-        if (l > 0.0f) {
-            const float w = __expf(m - maximum);
-            total += l * w;
-            value += p[2u + tid] * w;
+    if (total > 0.0f) {
+        for (unsigned s = 0u; s < splits; ++s) {
+            const float w = w_lds[s];
+            if (w != 0.0f) {
+                value = fmaf(src[size_t(s) * kPagedVerifyPartialFloatsD128 + 2u + tid], w, value);
+            }
         }
+        value /= total;
     }
-    value = total > 0.0f ? (value / total) : 0.0f;
     if constexpr (rotate) {
-        for (unsigned half = 1u; half < 128u; half <<= 1u) {
+#pragma unroll
+        for (unsigned half = 1u; half < 32u; half <<= 1u) {
+            const float other = __shfl_xor(value, static_cast<int>(half), 32);
+            value = (tid & half) != 0u ? (other - value) : (value + other);
+        }
+#pragma unroll
+        for (unsigned half = 32u; half < 128u; half <<= 1u) {
             scratch[tid] = value;
             detail::lds_barrier();
             const float other = scratch[tid ^ half];
@@ -619,8 +769,9 @@ __global__ __launch_bounds__(128) void verify_reduce_d128(PagedAttentionCommonAr
 hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& a, KVCacheDType dtype,
                                      PagedVerifyCache cache, float* partials, unsigned splits,
                                      hipStream_t stream) {
+    const unsigned max_splits = a.head_dim == 128u ? kPagedVerifySplitsD128 : kPagedVerifySplits;
     if (!paged_verify_geometry(a) || !a.q || !a.block_tables || !a.row_positions || !a.row_sequence_slots ||
-        !partials || !cache.k || !cache.v || splits == 0 || splits > kPagedVerifySplits ||
+        !partials || !cache.k || !cache.v || splits == 0 || splits > max_splits ||
         (dtype == KVCacheDType::FP8_E4M3 && (!cache.k_scale || !cache.v_scale)) ||
         (dtype == KVCacheDType::ROTG4 && !rotg4_format_valid(cache.format)))
         return hipErrorInvalidValue;
@@ -637,12 +788,14 @@ hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& a, KVCacheD
                 if (auto err = hipGetLastError(); err != hipSuccess)
                     return err;
             }
-            const unsigned q_groups = a.q_heads / 8u;
-            if (a.rows > 8u)
-                verify_pages_d128<type, 8, kKBits, tiered><<<dim3(splits, q_groups), 256u, 0, stream>>>(
+            if (a.rows <= 4u)
+                verify_pages_d128<type, 4, kKBits, tiered, true><<<dim3(splits, a.kv_heads), 128u, 0, stream>>>(
+                    a, cache, partials, splits);
+            else if (a.rows <= 8u)
+                verify_pages_d128<type, 8, kKBits, tiered, true><<<dim3(splits, a.kv_heads), 256u, 0, stream>>>(
                     a, cache, partials, splits);
             else
-                verify_pages_d128<type, 4, kKBits, tiered><<<dim3(splits, q_groups), 128u, 0, stream>>>(
+                verify_pages_d128<type, 8, kKBits, tiered, false><<<dim3(splits, a.q_heads / 8u), 256u, 0, stream>>>(
                     a, cache, partials, splits);
             return hipGetLastError();
         }
@@ -680,7 +833,8 @@ hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& a, KVCacheD
 
 hipError_t launch_paged_verify_reduce(const PagedAttentionCommonArgs& a, KVCacheDType dtype,
                                       const float* partials, unsigned splits, hipStream_t stream) {
-    if (!paged_verify_geometry(a) || !a.output || !partials || splits == 0 || splits > kPagedVerifySplits)
+    const unsigned max_splits = a.head_dim == 128u ? kPagedVerifySplitsD128 : kPagedVerifySplits;
+    if (!paged_verify_geometry(a) || !a.output || !partials || splits == 0 || splits > max_splits)
         return hipErrorInvalidValue;
     if (a.head_dim == 128u) {
         if (dtype == KVCacheDType::ROTG4)
