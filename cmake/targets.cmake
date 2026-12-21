@@ -12,6 +12,14 @@ target_include_directories(
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+add_library(shelf_kernels_device INTERFACE)
+target_include_directories(
+    shelf_kernels_device
+    INTERFACE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(shelf_kernels_device INTERFACE shelf_core)
+
 add_library(shelf_cpu_moe STATIC src/shelf/kernels/cpu/moe.cpp)
 target_link_libraries(shelf_cpu_moe PUBLIC shelf_core)
 target_compile_options(shelf_cpu_moe PRIVATE -mavx2 -mfma -mf16c)
@@ -74,10 +82,10 @@ set_target_properties(shelf_exl3_prefill PROPERTIES POSITION_INDEPENDENT_CODE ON
 shelf_set_hip_archs(shelf_exl3_prefill)
 
 add_library(shelf_hy4_wmma OBJECT src/shelf/models/hy4_flash/kernels/prefill_wmma.hip src/shelf/models/hy4_flash/kernels/wmma.hip src/shelf/models/hy4_flash/kernels/mla_prefill.hip)
-target_link_libraries(shelf_hy4_wmma PRIVATE shelf_core hip::host)
+target_link_libraries(shelf_hy4_wmma PRIVATE shelf_core shelf_kernels_device hip::host)
 set_target_properties(shelf_hy4_wmma PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}" POSITION_INDEPENDENT_CODE ON)
 add_library(shelf_hy4_flash SHARED src/shelf/models/hy4_flash/kernels/linear.hip $<TARGET_OBJECTS:shelf_hy4_wmma>)
-target_link_libraries(shelf_hy4_flash PRIVATE shelf_core hip::host shelf_exl3_prefill)
+target_link_libraries(shelf_hy4_flash PRIVATE shelf_core shelf_kernels_device hip::host shelf_exl3_prefill)
 set_target_properties(shelf_hy4_flash PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
 shelf_set_rocm_rpath(shelf_hy4_flash)
 set_property(TARGET shelf_hy4_flash APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
@@ -171,7 +179,7 @@ add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/generate.hip
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_prefix_radix shelf_tp_host shelf_hip_graph_util shelf_quant_io)
+target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_kernels_device shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_prefix_radix shelf_tp_host shelf_hip_graph_util shelf_quant_io)
 set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
 
 if(SHELF_HIP_GRAPH)
@@ -317,7 +325,7 @@ add_library(shelf_kernels_fused STATIC ${SHELF_FUSED_KERNEL_SOURCES})
 target_compile_features(shelf_kernels_fused PRIVATE cxx_std_20)
 target_include_directories(shelf_kernels_fused PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(shelf_kernels_fused PUBLIC shelf_core shelf_gpu shelf_kernels_types shelf_gpu_mcu_abi shelf_cpu_moe_doorbell)
+target_link_libraries(shelf_kernels_fused PUBLIC shelf_core shelf_gpu shelf_kernels_device shelf_kernels_types shelf_gpu_mcu_abi shelf_cpu_moe_doorbell)
 target_compile_options(shelf_kernels_fused PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_kernels_fused)
 
@@ -325,7 +333,7 @@ add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES})
 target_compile_features(shelf_kernels_optimized PRIVATE cxx_std_20)
 target_include_directories(shelf_kernels_optimized PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_kernels_optimized PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(shelf_kernels_optimized PUBLIC shelf_exl3_prefill shelf_head_screen shelf_gpu shelf_kernels_types shelf_gpu_mcu_abi shelf_kernels_fused)
+target_link_libraries(shelf_kernels_optimized PUBLIC shelf_exl3_prefill shelf_head_screen shelf_gpu shelf_kernels_device shelf_kernels_types shelf_gpu_mcu_abi shelf_kernels_fused)
 target_compile_options(shelf_kernels_optimized PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_kernels_optimized)
 
@@ -333,7 +341,7 @@ add_library(shelf_kernels_arch STATIC ${SHELF_ARCH_KERNEL_SOURCES})
 target_compile_features(shelf_kernels_arch PRIVATE cxx_std_20)
 target_include_directories(shelf_kernels_arch PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_kernels_arch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(shelf_kernels_arch PUBLIC shelf_core shelf_gpu shelf_kernels_types shelf_gpu_mcu_abi shelf_kernels_optimized shelf_kernels_fused)
+target_link_libraries(shelf_kernels_arch PUBLIC shelf_core shelf_gpu shelf_kernels_device shelf_kernels_types shelf_gpu_mcu_abi shelf_kernels_optimized shelf_kernels_fused)
 target_compile_options(shelf_kernels_arch PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_kernels_arch)
 
@@ -449,6 +457,7 @@ target_compile_options(shelf_dflash2 PRIVATE -Wall -Wextra -Wpedantic -Werror=re
 shelf_set_hip_archs(shelf_dflash2)
 
 add_library(shelf_inference_state STATIC
+    src/shelf/inference/state/opaque_state_pool.cpp
     src/shelf/inference/state/paged_sequence_state.cpp
     src/shelf/inference/state/sequence_slot_pool.cpp
     src/shelf/inference/state/gdn_state_pool.cpp
@@ -654,7 +663,7 @@ target_include_directories(shelf_qwen4 SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendo
 target_link_libraries(shelf_qwen4 PUBLIC
     shelf_moe shelf_model_common shelf_io shelf_quant_format
     shelf_quant_reference shelf_runtime shelf_weights shelf_quant_bundle shelf_gpu
-    shelf_quant_ngram shelf_inference_state shelf_inference_scheduling shelf_inference_execution shelf_kernels_arch Threads::Threads)
+    shelf_quant_ngram shelf_inference_state shelf_inference_scheduling shelf_inference_execution shelf_kernels_device shelf_kernels_arch Threads::Threads)
 target_compile_options(shelf_qwen4 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_qwen4)
 target_include_directories(shelf_qwen4 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")
@@ -749,6 +758,7 @@ target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_core
     shelf_io
     shelf_gpu
+    shelf_kernels_device
     shelf_quant_reference
     shelf_kernels_optimized
     shelf_spec_budget
@@ -803,7 +813,7 @@ target_compile_features(shelf_models PRIVATE cxx_std_20)
 target_include_directories(shelf_models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_models SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_hy4_model shelf_mistral5_model shelf_gpu)
+target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_hy4_model shelf_mistral5_model shelf_kernels_device shelf_gpu)
 target_compile_options(shelf_models PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
 shelf_set_hip_archs(shelf_models)
 

@@ -1,5 +1,7 @@
-#include "shelf/models/qwen4/vision/vision_encoder.h"
+#include <shelf/models/qwen4/vision/vision_encoder.h>
 
+#include <shelf/kernels/device/wave32_reduce.h>
+#include <shelf/kernels/device/wmma_rdna4.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/kernels/optimized/linear/config.h>
@@ -43,7 +45,7 @@ bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
 }
 
 __device__ __forceinline__ wf8_t wmma_bf16_16x16x16(wbf8_t a, wbf8_t b, wf8_t c) noexcept {
-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+    return shelf::kernel::device::wmma_f32_16x16x16_bf16(a, b, c);
 }
 
 __device__ __forceinline__ wbf8_t wmma_pack_frag(uint2 a, uint2 b) noexcept {
@@ -109,12 +111,7 @@ __device__ __forceinline__ uint16_t f32_to_bf16_dev(float f) noexcept {
 }
 
 __device__ __forceinline__ float wave32_sum(float v) noexcept {
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    v += __shfl_xor(v, 1, 32);
-    return v;
+    return shelf::kernel::device::wave32_sum(v);
 }
 
 __global__ void __launch_bounds__(256) vision_add_bias_pos_embed_kernel(

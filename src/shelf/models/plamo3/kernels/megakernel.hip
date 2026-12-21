@@ -1,4 +1,5 @@
 #include <shelf/core/gpu/gfx_arch.h>
+#include <shelf/kernels/device/wave32_reduce.h>
 #include <shelf/models/plamo3/kernels/megakernel.h>
 #include <shelf/kernels/fused/exl3/group_body.h>
 #include <shelf/kernels/fused/detail/bf16_exact_rows_device.h>
@@ -154,10 +155,7 @@ __device__ __forceinline__ void rotate_in(
         v *= f16_bits_to_f32(p.suh[col]);
     }
     v = fwht128_smem(v, shared + (threadIdx.x & 128u), t) * kInvSqrt128;
-    float peak = fabsf(v);
-#pragma unroll
-    for (uint32_t off = 16u; off > 0u; off >>= 1u)
-        peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+    float peak = device::wave32_max(fabsf(v));
     if ((t & 31u) == 0u) peaks[threadIdx.x >> 5u] = peak;
     __syncthreads();
     const float* four = peaks + ((threadIdx.x >> 7u) * 4u);
@@ -239,9 +237,7 @@ __device__ __forceinline__ void norm_rope(
 }
 
 __device__ __forceinline__ float wave_sum(float x) {
-#pragma unroll
-    for (uint32_t s = 16; s; s >>= 1) x += __shfl_xor(x, s, 32);
-    return x;
+    return device::wave32_sum(x);
 }
 
 template <uint32_t kQuery, uint32_t kKv>
@@ -293,9 +289,7 @@ __device__ __forceinline__ void attention(
     for (uint32_t j = 0; j < 4; ++j) partial[wave * 128u + lane + 32u * j] = acc[j];
     __syncthreads();
     if (t < 128u) {
-        float max_peak = lane < 8u ? peaks[lane] : -FLT_MAX;
-#pragma unroll
-        for (uint32_t s = 16; s; s >>= 1) max_peak = fmaxf(max_peak, __shfl_xor(max_peak, s, 32));
+        float max_peak = device::wave32_max(lane < 8u ? peaks[lane] : -FLT_MAX);
         float total_w = 0.f, total_v = 0.f;
 #pragma unroll
         for (uint32_t i = 0; i < 8; ++i) {

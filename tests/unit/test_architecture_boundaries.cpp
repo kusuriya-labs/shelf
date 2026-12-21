@@ -34,6 +34,26 @@ int main() {
                          "declared_model_type", "declared_text_model_type"});
     }
 
+    scan_clean(root / "include/shelf/kernels/device",
+               {"qwen", "Qwen", "mistral5", "hy4", "plamo3",
+                "gdn", "qsa", "ple", "gdp", "hyper_connection"});
+
+    for (const auto& file : {root / "include/shelf/inference/state/opaque_state_pool.h",
+                             root / "src/shelf/inference/state/opaque_state_pool.cpp"}) {
+        scan_clean(file, {"GdnStatePool", "QsaStatePool", "QsaKeyStatePool",
+                          "PleConvStatePool", "shelf/models/"});
+    }
+
+    for (const auto& dir : {root / "include/shelf/models/mistral5",
+                            root / "src/shelf/models/mistral5",
+                            root / "include/shelf/models/hy4_flash",
+                            root / "src/shelf/models/hy4_flash",
+                            root / "include/shelf/models/inkling2",
+                            root / "src/shelf/models/inkling2"}) {
+        scan_clean(dir, {"GdnStatePool", "QsaStatePool", "QsaKeyStatePool",
+                         "PleConvStatePool"});
+    }
+
     for (const auto& dir : {root / "src/shelf/kernels/hy4_flash",
                             root / "include/shelf/kernels/hy4_flash",
                             root / "src/shelf/kernels/mistral5",

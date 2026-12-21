@@ -1,4 +1,7 @@
 #include <shelf/core/gpu/gfx_arch.h>
+#include <shelf/kernels/device/quant_dequant.h>
+#include <shelf/kernels/device/softmax.h>
+#include <shelf/kernels/device/wave32_reduce.h>
 #include <shelf/models/hunyuan_dense/kernels/decode.h>
 #include <shelf/kernels/fused/exl3/group_body.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
@@ -20,21 +23,11 @@ constexpr float kLog2E = 1.4426950408889634f;
 constexpr uint32_t kMegaThreads = 256u;
 
 __device__ __forceinline__ float mega_fast_exp2(float x) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    float y;
-    asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
-    return y;
-#else
-    return exp2f(x);
-#endif
+    return device::fast_exp2_f32(x);
 }
 
 __device__ __forceinline__ float mega_fast_rcp(float x) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    return __builtin_amdgcn_rcpf(x);
-#else
-    return 1.0f / x;
-#endif
+    return device::fast_rcp_f32(x);
 }
 
 __device__ __forceinline__ uint32_t mega_fp8_encode_x4(float x0, float x1, float x2, float x3) {
@@ -56,18 +49,7 @@ __device__ __forceinline__ uint32_t mega_fp8_encode_x4(float x0, float x1, float
 }
 
 __device__ __forceinline__ float4 mega_fp8_decode_x4(uint32_t w) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    using float2_t = float __attribute__((ext_vector_type(2)));
-    const float2_t lo = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), false);
-    const float2_t hi = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(w), true);
-    return make_float4(lo[0], lo[1], hi[0], hi[1]);
-#else
-    return make_float4(
-        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(w & 0xFFu)),
-        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 8u) & 0xFFu)),
-        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>((w >> 16u) & 0xFFu)),
-        ::shelf::quantization::codec::device::e4m3_decode_f32(static_cast<uint8_t>(w >> 24u)));
-#endif
+    return device::dequant_fp8x4_f32(w);
 }
 
 template <class T>
@@ -79,15 +61,11 @@ __device__ __forceinline__ T vector_live(T value) {
 __device__ __forceinline__ float rounded(float v) { return round_bf16(v); }
 
 __device__ __forceinline__ float wave_sum_f32(float x) {
-#pragma unroll
-    for (uint32_t s = 16u; s > 0u; s >>= 1u) x += __shfl_xor(x, s, 32);
-    return x;
+    return device::wave32_sum(x);
 }
 
 __device__ __forceinline__ float wave_max_f32(float x) {
-#pragma unroll
-    for (uint32_t s = 16u; s > 0u; s >>= 1u) x = fmaxf(x, __shfl_xor(x, s, 32));
-    return x;
+    return device::wave32_max(x);
 }
 
 __device__ __forceinline__ float4 restore(const PlamoExl3Projection& p, uint32_t head) {

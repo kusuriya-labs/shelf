@@ -1,5 +1,6 @@
 #include <shelf/models/mistral5/kernels/ops.h>
 
+#include <shelf/kernels/device/wave32_reduce.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
@@ -39,28 +40,11 @@ __device__ __forceinline__ float sigmoid_dev(float x) {
 }
 
 __device__ __forceinline__ float wave32_sum(float x) {
-    x += __shfl_xor(x, 16, 32);
-    x += __shfl_xor(x, 8, 32);
-    x += __shfl_xor(x, 4, 32);
-    x += __shfl_xor(x, 2, 32);
-    x += __shfl_xor(x, 1, 32);
-    return x;
+    return shelf::kernel::device::wave32_sum(x);
 }
 
 __device__ __forceinline__ float block256_sum(float x, float* smem) {
-    x = wave32_sum(x);
-    const std::uint32_t wid = threadIdx.x >> 5u;
-    const std::uint32_t lane = threadIdx.x & 31u;
-    if (lane == 0u) smem[wid] = x;
-    __syncthreads();
-    float total = 0.0f;
-    if (wid == 0u) {
-        total = (lane < 8u) ? smem[lane] : 0.0f;
-        total = wave32_sum(total);
-        if (lane == 0u) smem[0] = total;
-    }
-    __syncthreads();
-    return smem[0];
+    return shelf::kernel::device::block_reduce_sum<8u>(x, smem);
 }
 
 __global__ void __launch_bounds__(256) mistral5_embed_replicate_kernel(

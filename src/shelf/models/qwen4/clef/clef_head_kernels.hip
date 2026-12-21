@@ -1,5 +1,6 @@
 #include <shelf/models/qwen4/clef/clef_head_kernels.h>
 #include <shelf/models/qwen4/clef/clef_head_config.h>
+#include <shelf/kernels/device/wave32_reduce.h>
 
 #include <hip/hip_runtime.h>
 
@@ -26,12 +27,7 @@ __device__ __forceinline__ bf16_t f32_to_bf16_dev(float f) {
 }
 
 __device__ __forceinline__ float warp_reduce_sum_32(float v) {
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    v += __shfl_xor(v, 1, 32);
-    return v;
+    return shelf::kernel::device::wave32_sum(v);
 }
 
 __device__ __forceinline__ float block_reduce_sum_256(float v, float* smem) {

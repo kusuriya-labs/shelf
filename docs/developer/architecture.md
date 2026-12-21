@@ -41,13 +41,14 @@ shelf_dflash2 + shelf_kernels_dflash2
   DFlash2 device kernels
       ↓
 inference共通層
-  inference/state      (SequenceSlotPool / PagedKVPool / GdnStatePool / QsaStatePool /
-                        PleConvStatePool / spec state history)
+  inference/state      (OpaqueStatePool / StateSlotSpec / SequenceSlotPool / PagedKVPool /
+                        GdnStatePool / QsaStatePool / PleConvStatePool / spec state history)
   inference/scheduling (ScheduledBatch / SchedulePlan / SamplingConfig / KV capacity / KV banker)
   inference/execution  (selectors / dispatch / physical_launch / program_executor)
   inference/prefix     (radix tree / refcount 付き page 共有 / eviction)
       ↓
 kernel層
+  kernels/device     (RDNA4 Wave32 ヘッダオンリーデバイスプリミティブ; shelf_kernels_device INTERFACE)
   kernels/types      (純粋 POD / enum のみのヘッダオンリー層; shelf_kernels_types INTERFACE)
   kernels/optimized  (汎用プリミティブ; linear / attention / elementwise / rmsnorm / rope / sampling / ...)
   kernels/fused      (汎用融合カーネル; moe / exl3 / rotg4 / ...)
@@ -84,7 +85,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/weights/**` | `shelf::weights` |
 | `shelf/components/**`（sampling / prefix / tp / spec / gpu_mcu） | `shelf::runtime` / `shelf::inference::prefix` / `shelf::gpu_mcu`（薄い共通部品層） |
 | `shelf/runtime/**` | `shelf::runtime`（`dflash2` は `shelf::runtime::dflash2`、`mtp` は `shelf::runtime::mtp`、`spec` は `shelf::runtime::spec`） |
-| `shelf/kernels/**`（dflash2 を含む） | `shelf::kernel` |
+| `shelf/kernels/**`（dflash2 を含む） | `shelf::kernel`（`kernels/device/**` は `shelf::kernel::device`） |
 | `shelf/inference/state/**` | `shelf::state` |
 | `shelf/inference/scheduling/**` | `shelf::scheduling` |
 | `shelf/inference/execution/**` | `shelf::execution` |
@@ -193,7 +194,8 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   再公開するだけである
 - `shelf_inference_state` / `shelf_inference_scheduling` /
   `shelf_inference_execution` / `shelf_inference_prefix` は model 非依存の
-  state / scheduling / execution / prefix cache 層
+  state / scheduling / execution / prefix cache 層。モデル非依存の Opaque バイトスロット管理基盤として `OpaqueStatePool` / `StateSlotSpec`（`shelf/inference/state/opaque_state_pool.h`）を提供し、モデル固有のサブプレーン解釈ビュー（`gdn_slot_view.h` / `qsa_slot_view.h` / `ple_conv_slot_view.h`）は各モデル配下 `include/shelf/models/<family>/state/` に置く
+- `shelf_kernels_device`（INTERFACE、`shelf_core` のみ依存）は RDNA4 (`gfx1201`) Wave32 向けのヘッダオンリーデバイスプリミティブ（`wave32_reduce.h` / `rmsnorm.h` / `rope.h` / `softmax.h` / `quant_dequant.h` / `wmma_rdna4.h`）を提供し、モデル・アーキテクチャ固有の語彙を持たない
 - `shelf_kernels_types`（INTERFACE）・`shelf_kernels_optimized` / `shelf_kernels_fused` /
   `shelf_kernels_arch` / `shelf_kernels_correctness` / `shelf_cpu_moe` は model 非依存の kernel 層
   （`shelf_kernels_{optimized,fused,arch}` は `shelf_runtime` / `shelf_inference_state` に依存しない。`shelf_kernels_arch` は GDN / QSA / PLE / HyperConnection / LoopedQwen / MTP のブロック演算を独立ターゲット化し、`shelf_mistral5_model`・`shelf_hy4_model` からはリンクしない。`shelf_cpu_moe` は `kernels/cpu/` の AVX2 ホスト MoE 演算を担う）

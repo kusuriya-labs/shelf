@@ -1,5 +1,8 @@
 #include <shelf/models/mistral5/kernels/mtp.h>
 
+#include <shelf/kernels/device/rmsnorm.h>
+#include <shelf/kernels/device/wave32_reduce.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -9,48 +12,19 @@ namespace shelf::mistral5 {
 namespace {
 
 __device__ __forceinline__ float bf16_to_f32_mtp(bf16_t v) {
-    const std::uint32_t bits = static_cast<std::uint32_t>(v.data) << 16u;
-    return __uint_as_float(bits);
+    return shelf::kernel::device::bf16_to_f32_dev(v);
 }
 
 __device__ __forceinline__ bf16_t f32_to_bf16_mtp(float x) {
-    const std::uint32_t bits = __float_as_uint(x);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) {
-        return bf16_t{static_cast<std::uint16_t>((bits >> 16u) | 0x0040u)};
-    }
-    const std::uint32_t lsb = (bits >> 16u) & 1u;
-    const std::uint32_t rounded = bits + 0x7fffu + lsb;
-    return bf16_t{static_cast<std::uint16_t>(rounded >> 16u)};
+    return shelf::kernel::device::f32_to_bf16_rne_dev(x);
 }
 
 __device__ __forceinline__ float fp16_to_f32_mtp(fp16_t v) {
     return static_cast<float>(v.value);
 }
 
-__device__ __forceinline__ float wave32_sum_mtp(float x) {
-    x += __shfl_xor(x, 16, 32);
-    x += __shfl_xor(x, 8, 32);
-    x += __shfl_xor(x, 4, 32);
-    x += __shfl_xor(x, 2, 32);
-    x += __shfl_xor(x, 1, 32);
-    return x;
-}
-
 __device__ __forceinline__ float block256_sum_mtp(float val, float* smem) {
-    const std::uint32_t tid = threadIdx.x;
-    const std::uint32_t wid = tid >> 5u;
-    const std::uint32_t lane = tid & 31u;
-    val = wave32_sum_mtp(val);
-    if (lane == 0u) smem[wid] = val;
-    __syncthreads();
-    float total = 0.0f;
-    if (wid == 0u) {
-        total = lane < 8u ? smem[lane] : 0.0f;
-        total = wave32_sum_mtp(total);
-        if (lane == 0u) smem[0] = total;
-    }
-    __syncthreads();
-    return smem[0];
+    return shelf::kernel::device::block_reduce_sum<8u>(val, smem);
 }
 
 __device__ __forceinline__ bool top2_better(float v_a, std::int32_t id_a,

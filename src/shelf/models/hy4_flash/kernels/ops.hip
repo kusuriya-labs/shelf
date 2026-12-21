@@ -1,4 +1,5 @@
 #include <shelf/models/hy4_flash/kernels/ops.h>
+#include <shelf/kernels/device/wave32_reduce.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 #include <cmath>
 #include <stdexcept>
@@ -14,18 +15,7 @@ __device__ float read(Param param, size_t i) {
 }
 __device__ float value(Mat a, size_t i) { return bf16_bits_to_f32(a.p[i]); }
 __device__ float blocksum(float x, float *shared) {
-    for (int m = 16; m; m /= 2)
-        x += __shfl_down(x, m, 32);
-    if (threadIdx.x % 32 == 0)
-        shared[threadIdx.x / 32] = x;
-    __syncthreads();
-    x = threadIdx.x < blockDim.x / 32 ? shared[threadIdx.x] : 0.f;
-    for (int m = 16; m; m /= 2)
-        x += __shfl_down(x, m, 32);
-    if (threadIdx.x == 0)
-        shared[0] = x;
-    __syncthreads();
-    return shared[0];
+    return shelf::kernel::device::block_reduce_sum_down(x, shared);
 }
 __global__ void dense(Mat x, Param w, Mat out) {
     unsigned row = blockIdx.y, col = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -34,8 +24,7 @@ __global__ void dense(Mat x, Param w, Mat out) {
     float acc = 0;
     for (unsigned j = lane; j < unsigned(x.cols); j += 32)
         acc += value(x, size_t(row) * x.cols + j) * read(w, size_t(col) * x.cols + j);
-    for (int d = 16; d; d /= 2)
-        acc += __shfl_down(acc, d, 32);
+    acc = shelf::kernel::device::wave32_sum_down(acc);
     if (!lane)
         out.p[size_t(row) * out.cols + col] = f32_to_bf16_rne_device(acc);
 }
@@ -91,9 +80,7 @@ __global__ void __launch_bounds__((WR * WC) * 32) dense_tiled(Mat x, const uint1
             int col = c_base + wc * CT + c;
             if (col >= out.cols)
                 continue;
-            float sum = acc[r][c];
-            for (int d = 16; d; d /= 2)
-                sum += __shfl_down(sum, d, 32);
+            float sum = shelf::kernel::device::wave32_sum_down(acc[r][c]);
             if (!lane)
                 out.p[size_t(row) * out.cols + col] = f32_to_bf16_rne_device(sum);
         }

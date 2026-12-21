@@ -107,6 +107,8 @@ target_include_directories(test_vision_payload PRIVATE "${CMAKE_SOURCE_DIR}/src"
 target_include_directories(test_vision_payload SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 shelf_add_test(NAME test_prefix_cache_retention SOURCE unit/test_prefix_cache_retention.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_prefix)
 shelf_add_test(NAME test_paged_radix_pool_cpu SOURCE unit/test_paged_radix_pool_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_prefix_radix)
+shelf_add_test(NAME test_opaque_state_pool_cpu SOURCE unit/test_opaque_state_pool_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_state)
+shelf_add_test(NAME test_kernels_device_cpu SOURCE unit/test_kernels_device_cpu.hip LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_kernels_device hip::host)
 shelf_add_test(NAME test_post_thinking_sampling SOURCE unit/test_post_thinking_sampling.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime shelf_models)
 target_sources(test_post_thinking_sampling PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/compute/compute_cli.cpp")
 target_include_directories(test_post_thinking_sampling PRIVATE "${CMAKE_SOURCE_DIR}/src")
