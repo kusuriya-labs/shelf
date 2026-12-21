@@ -1,4 +1,4 @@
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 #include <shelf/quantization/quantized_compute_view.h>
 #include <shelf/quantization/codec/ue4m3.h>
 #include <shelf/core/memory/alignment.h>

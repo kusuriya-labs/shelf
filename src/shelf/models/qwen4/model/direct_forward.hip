@@ -11,8 +11,8 @@
 #include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
-#include <shelf/runtime/program/moe_plan_scratch.h>
-#include <shelf/runtime/program/qsa_mask_policy.h>
+#include <shelf/runtime/execution/moe_plan_scratch.h>
+#include <shelf/runtime/execution/qsa_mask_policy.h>
 
 #include <algorithm>
 #include <cmath>

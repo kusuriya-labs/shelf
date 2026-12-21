@@ -1,7 +1,7 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 #include <shelf/models/common/weight_slot.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <cstdint>

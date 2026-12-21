@@ -68,7 +68,6 @@ int main() {
     auto plan = shelf::runtime::plan_executor(def.release(), 2u);
     CHECK(plan.ok());
     CHECK(plan.value().direct_only);
-    CHECK(plan.value().program_set.programs[0].dispatches.empty());
     CHECK(plan.value().rope_table_count == 2u);
 
     for (auto& l : w.layers) {

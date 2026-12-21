@@ -211,9 +211,6 @@ static bool batch_weights_supported(const ParsedQwen4_35bProgram& p,
 struct Qwen4_35bMegakernelCache {
     struct Entry {
         int device_id = -1;
-        const Program* program = nullptr;
-        const DispatchBinding* dispatches_data = nullptr;
-        uint64_t dispatch_count = 0;
         uint64_t fingerprint = 0;
         ParsedQwen4_35bProgram parsed{};
         Qwen4_35bLayerDesc* dev_layers = nullptr;
@@ -277,93 +274,24 @@ uint8_t* verify_workspace(const HostExecutionContext& ctx) noexcept {
     return ctx.decode_attn_partials + padding;
 }
 
-uint64_t compute_program_fingerprint(const Program& program, const HostExecutionContext& ctx) noexcept {
+uint64_t compute_program_fingerprint(const HostExecutionContext& ctx) noexcept {
     uint64_t h = 14695981039346656037ull;
     auto mix = [&](uint64_t v) {
         h ^= v;
         h *= 1099511628211ull;
     };
-    auto mix_f32 = [&](float f) {
-        uint32_t bits = 0u;
-        std::memcpy(&bits, &f, sizeof(bits));
-        mix(bits);
-    };
-    mix(static_cast<uint64_t>(program.row_bucket));
-    mix(static_cast<uint64_t>(program.execution_class));
     mix(reinterpret_cast<uintptr_t>(ctx.direct_model_state));
     mix(ctx.tp_size);
     mix(ctx.tp_rank);
-    mix(program.dispatches.size());
-    mix(reinterpret_cast<uintptr_t>(program.dispatches.data()));
-    mix(program.external_input_count);
-    mix(program.external_output_count);
-    mix(program.weight_slot_count);
-    mix(program.parameter_slot_count);
-    mix(program.plan_scratch_slot);
-    mix(program.workspace.total_bytes);
-    mix(program.workspace.ranges.size());
-    for (const auto& r : program.workspace.ranges) {
-        mix(r.offset);
-        mix(r.bytes);
-        mix(r.first_command);
-        mix(r.last_command);
-    }
+    mix(ctx.external_input_count);
+    mix(ctx.external_output_count);
     mix(ctx.workspace_bytes);
     mix(reinterpret_cast<uintptr_t>(verify_workspace(ctx)));
     mix(reinterpret_cast<uintptr_t>(ctx.workspace));
-    mix(program.values.size());
-    for (const auto& v : program.values) {
-        mix(v.logical_value.id);
-        mix(static_cast<uint64_t>(v.storage));
-        mix(static_cast<uint64_t>(v.dtype));
-        mix(static_cast<uint64_t>(v.row_domain));
-        mix(v.slot);
-        mix(v.feature_count);
-        mix(v.row_stride);
-        mix(v.offset);
-        mix(v.bytes);
-    }
-    mix(program.states.size());
-    for (const auto& s : program.states) {
-        mix(s.state.id);
-        mix(static_cast<uint64_t>(s.kind));
-        mix(s.state_index);
-        mix(s.slot);
-    }
     mix(ctx.weight_count);
     mix(reinterpret_cast<uintptr_t>(ctx.weights));
     mix(ctx.host_parameter_count);
     mix(reinterpret_cast<uintptr_t>(ctx.host_parameters));
-    for (const auto& op : program.dispatches) {
-        mix(static_cast<uint64_t>(op.kernel_id));
-        mix(op.workspace_slot);
-        mix(op.descriptor_slot);
-        mix(op.weight_index);
-        mix(op.host_weight_index);
-        mix_f32(op.scalar_a);
-        mix_f32(op.scalar_b);
-        mix(op.rotary_dim);
-        mix(op.rope_table_index);
-        mix(op.input_count);
-        const uint32_t nin = std::min<uint32_t>(op.input_count, kMaxIoSlots);
-        for (uint32_t i = 0u; i < nin; ++i) mix(op.input_slots[i]);
-        mix(op.output_count);
-        const uint32_t nout = std::min<uint32_t>(op.output_count, kMaxIoSlots);
-        for (uint32_t i = 0u; i < nout; ++i) mix(op.output_slots[i]);
-        mix(op.parameter_index0);
-        mix(op.parameter_index1);
-        mix(op.group_size);
-        mix(op.flags);
-        mix(op.compute_spec);
-        mix(op.activation_kp);
-        mix(op.activation_max_rows);
-        mix(op.activation_code_stride);
-        mix(op.activation_scale_stride);
-        mix(op.scratch_slot);
-        mix(op.scratch_tokens);
-        mix(op.scratch_experts);
-        mix(op.scratch_top_k);
-    }
     if (ctx.weights != nullptr) {
         for (uint32_t i = 0u; i < ctx.weight_count; ++i) {
             const auto& w = ctx.weights[i];
@@ -648,7 +576,6 @@ bool parse_qwen4_35b_direct(
 }
 
 Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
-    const Program& program,
     HostExecutionContext& ctx,
     const char*& fail_reason,
     size_t& fail_offset) {
@@ -665,14 +592,11 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
         *ctx.custom_decode_cache = new Qwen4_35bMegakernelCache{};
     }
     Qwen4_35bMegakernelCache* cache = static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache);
-    const uint64_t fp = compute_program_fingerprint(program, ctx);
+    const uint64_t fp = compute_program_fingerprint(ctx);
     std::lock_guard<std::mutex> lock(cache->mu);
     for (const auto& cur_ptr : cache->entries) {
         const auto& cur = *cur_ptr;
-        if (cur.device_id == dev && cur.program == &program &&
-            cur.dispatches_data == program.dispatches.data() &&
-            cur.dispatch_count == program.dispatches.size() &&
-            cur.fingerprint == fp) {
+        if (cur.device_id == dev && cur.fingerprint == fp) {
             cache->last_entry = cur_ptr.get();
             return cur_ptr.get();
         }
@@ -704,9 +628,6 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
 
     auto entry = std::make_unique<Qwen4_35bMegakernelCache::Entry>();
     entry->device_id = dev;
-    entry->program = &program;
-    entry->dispatches_data = program.dispatches.data();
-    entry->dispatch_count = program.dispatches.size();
     entry->fingerprint = fp;
     entry->parsed = parsed;
 
@@ -858,13 +779,11 @@ Status destroy_qwen4_35b_megakernel_cache_opaque(void* cache) noexcept {
 }
 
 uint64_t qwen4_35b_megakernel_program_fingerprint(
-    const Program& program,
     const HostExecutionContext& ctx) noexcept {
-    return compute_program_fingerprint(program, ctx);
+    return compute_program_fingerprint(ctx);
 }
 
 bool qwen4_35b_megakernel_graph_compatible(
-    const Program& program,
     const HostExecutionContext& ctx,
     uint64_t program_fingerprint) {
     if (mcu_batch_decode_eligible(ctx)) {
@@ -881,10 +800,7 @@ bool qwen4_35b_megakernel_graph_compatible(
             std::lock_guard<std::mutex> lock(cache->mu);
             for (const auto& cur_ptr : cache->entries) {
                 const auto& cur = *cur_ptr;
-                if (cur.device_id == dev && cur.program == &program &&
-                    cur.dispatches_data == program.dispatches.data() &&
-                    cur.dispatch_count == program.dispatches.size() &&
-                    cur.fingerprint == program_fingerprint) {
+                if (cur.device_id == dev && cur.fingerprint == program_fingerprint) {
                     return true;
                 }
             }
@@ -1022,7 +938,7 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
     return false;
 }
 
-Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionContext& ctx,
+Result<bool> try_qwen4_35b_megakernel(HostExecutionContext& ctx,
                                       hipStream_t stream, size_t* out_tail_begin,
                                       runtime::TpBarrierHook* group) {
     auto release_batch = [&]() -> Status {
@@ -1055,7 +971,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
 
     const char* fail_reason = nullptr;
     size_t fail_offset = 0u;
-    auto entry_res = get_or_create_entry(program, ctx, fail_reason, fail_offset);
+    auto entry_res = get_or_create_entry(ctx, fail_reason, fail_offset);
     if (!entry_res.ok()) return entry_res.status();
     Qwen4_35bMegakernelCache::Entry* entry = entry_res.value();
     if (entry == nullptr) {
@@ -1091,66 +1007,26 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     bf16_t* final_hidden_ptr = nullptr;
     bf16_t* wide_hidden_ptr = nullptr;
     std::array<bf16_t*, kQwen4_35bMaxTaps> tap_ptrs{};
-    if (p.from_direct) {
-        if (ctx.external_output_count < 4u || !ctx.external_outputs || !ctx.external_outputs[3]) {
-            return miss("missing direct final hidden output");
+    if (!p.from_direct) {
+        return miss("non-direct qwen4_35b entry unsupported");
+    }
+    if (ctx.external_output_count < 4u || !ctx.external_outputs || !ctx.external_outputs[3]) {
+        return miss("missing direct final hidden output");
+    }
+    final_hidden_ptr = static_cast<bf16_t*>(ctx.external_outputs[3]);
+    if (p.emit_wide_hidden) {
+        const uint32_t wide_ext_slot = 4u + p.tap_count;
+        if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs[wide_ext_slot]) {
+            return miss("missing direct wide hidden external output");
         }
-        final_hidden_ptr = static_cast<bf16_t*>(ctx.external_outputs[3]);
-        if (p.emit_wide_hidden) {
-            const uint32_t wide_ext_slot = 4u + p.tap_count;
-            if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs[wide_ext_slot]) {
-                return miss("missing direct wide hidden external output");
-            }
-            wide_hidden_ptr = static_cast<bf16_t*>(ctx.external_outputs[wide_ext_slot]);
+        wide_hidden_ptr = static_cast<bf16_t*>(ctx.external_outputs[wide_ext_slot]);
+    }
+    for (uint32_t t = 0u; t < p.tap_count; ++t) {
+        const uint32_t ext_slot = p.tap_ext_slots[t];
+        if (ctx.external_output_count <= ext_slot || !ctx.external_outputs[ext_slot]) {
+            return miss("missing direct hidden tap external output");
         }
-        for (uint32_t t = 0u; t < p.tap_count; ++t) {
-            const uint32_t ext_slot = p.tap_ext_slots[t];
-            if (ctx.external_output_count <= ext_slot || !ctx.external_outputs[ext_slot]) {
-                return miss("missing direct hidden tap external output");
-            }
-            tap_ptrs[t] = static_cast<bf16_t*>(ctx.external_outputs[ext_slot]);
-        }
-    } else {
-        auto hidden_res = resolve_host_value(program, ValueId{p.final_hidden_slot}, ctx);
-        if (!hidden_res.ok()) return hidden_res.status();
-        const auto& hv = hidden_res.value();
-        if (!hv.ptr || hv.dtype != ValueDType::BF16 || hv.feature_count != kQwen4_35bHidden ||
-            hv.row_stride != kQwen4_35bHidden || hv.row_domain != ValueRowDomain::TOKEN_ROWS) {
-            return miss("incompatible final hidden output");
-        }
-        final_hidden_ptr = static_cast<bf16_t*>(hv.ptr);
-
-        if (p.emit_wide_hidden) {
-            const uint32_t wide_ext_slot = 4u + p.tap_count;
-            if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs ||
-                !ctx.external_outputs[wide_ext_slot]) {
-                return miss("missing wide hidden external output");
-            }
-            auto wide_res = resolve_host_value(program, ValueId{p.wide_hidden_slot}, ctx);
-            if (!wide_res.ok()) return wide_res.status();
-            const auto& wv = wide_res.value();
-            if (!wv.ptr || wv.dtype != ValueDType::BF16 || wv.feature_count != kQwen4_35bWidth ||
-                wv.row_stride != kQwen4_35bWidth || wv.row_domain != ValueRowDomain::TOKEN_ROWS) {
-                return miss("incompatible wide hidden output");
-            }
-            wide_hidden_ptr = static_cast<bf16_t*>(wv.ptr);
-        }
-
-        for (uint32_t t = 0u; t < p.tap_count; ++t) {
-            const uint32_t ext_slot = p.tap_ext_slots[t];
-            if (ctx.external_output_count <= ext_slot || !ctx.external_outputs ||
-                !ctx.external_outputs[ext_slot]) {
-                return miss("missing hidden tap external output");
-            }
-            auto tap_res = resolve_host_value(program, ValueId{p.tap_slots[t]}, ctx);
-            if (!tap_res.ok()) return tap_res.status();
-            const auto& tv = tap_res.value();
-            if (!tv.ptr || tv.dtype != ValueDType::BF16 || tv.feature_count != kQwen4_35bHidden ||
-                tv.row_stride != kQwen4_35bHidden || tv.row_domain != ValueRowDomain::TOKEN_ROWS) {
-                return miss("incompatible hidden tap output");
-            }
-            tap_ptrs[t] = static_cast<bf16_t*>(tv.ptr);
-        }
+        tap_ptrs[t] = static_cast<bf16_t*>(ctx.external_outputs[ext_slot]);
     }
 
     const bool is_verify = (ctx.role == ExecutionRole::Verify);
@@ -1381,7 +1257,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
             }
         }
         return try_launch_qwen4_35b_mcu_mtp_verify(
-            program, p.tail_begin, args, ctx, stream,
+            args, ctx, stream,
             direct_lm_w,
             p.from_direct ? direct_qsa_k_norms : nullptr,
             direct_qsa_k_norm_count);
@@ -1390,7 +1266,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         auto* cache = static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache);
         bool tail_executed = false;
         auto mcu_res = try_launch_qwen4_35b_mcu_batch_decode(
-            program, p.tail_begin, args, ctx, stream, cache->mcu_batch_runtime, tail_executed,
+            args, ctx, stream, cache->mcu_batch_runtime, tail_executed,
             group, direct_lm_w);
         if (!mcu_res.ok() || !mcu_res.value()) {
             if (const auto st = release_batch(); !st.ok()) return st;
@@ -1445,18 +1321,16 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     return true;
 }
 
-Result<bool> try_qwen4_35b_megakernel_single(const Program& program,
-                                             HostExecutionContext& ctx,
+Result<bool> try_qwen4_35b_megakernel_single(HostExecutionContext& ctx,
                                              hipStream_t stream) {
-    return try_qwen4_35b_megakernel(program, ctx, stream, nullptr, nullptr);
+    return try_qwen4_35b_megakernel(ctx, stream, nullptr, nullptr);
 }
 
-Result<bool> try_qwen4_35b_megakernel_tp(const Program& program,
-                                         HostExecutionContext& ctx,
+Result<bool> try_qwen4_35b_megakernel_tp(HostExecutionContext& ctx,
                                          hipStream_t stream,
                                          size_t* out_tail_begin,
                                          runtime::TpBarrierHook* group) {
-    return try_qwen4_35b_megakernel(program, ctx, stream, out_tail_begin, group);
+    return try_qwen4_35b_megakernel(ctx, stream, out_tail_begin, group);
 }
 
 }

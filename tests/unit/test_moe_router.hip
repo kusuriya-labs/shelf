@@ -1,7 +1,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/kernels/fused/moe/router.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 
 #include <hip/hip_runtime.h>
 

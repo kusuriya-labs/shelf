@@ -2,7 +2,7 @@
 #include <shelf/runtime/exl3_dense_workspace.h>
 
 #include <shelf/runtime/batch/device_batch_context.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/kernels/optimized/radix_topn.h>
 #include <shelf/kernels/optimized/sampling_limits.h>

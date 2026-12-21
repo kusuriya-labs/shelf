@@ -2,13 +2,13 @@
 
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/looped_adapter_types.h>
 #include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/loop_gate.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/weights/matrix_weight.h>
 

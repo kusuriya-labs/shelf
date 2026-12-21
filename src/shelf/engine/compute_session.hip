@@ -1837,26 +1837,8 @@ MemoryDebugInfo ComputeSession::memory_debug() {
     info.has_dense_weight_view = models::has_dense_weight_view(state.model());
     info.dense_weights = models::dense_weight_bytes(state.model());
     runtime::Executor& executor = state.executor();
-    info.row_bucket_workspace_bytes.reserve(runtime::ProgramSet::kRowBucketCount);
-    for (std::size_t bucket = 0; bucket < runtime::ProgramSet::kRowBucketCount; ++bucket) {
-        const auto& program = executor.program_set.programs[bucket];
-        info.row_bucket_workspace_bytes.push_back(program.workspace.total_bytes);
-        info.staging_dispatch_count += program.dispatches.size();
-        const uint64_t slot_base =
-            executor.staging_pool.slot(static_cast<uint32_t>(bucket), 0);
-        for (std::size_t index = 0; index < program.dispatches.size(); ++index) {
-            const uint64_t slot = slot_base + index;
-            if (slot < executor.staging_pool.bytes.size()) {
-                const uint64_t image = executor.staging_pool.bytes[slot];
-                if (image > info.staging_max_image_bytes) info.staging_max_image_bytes = image;
-            }
-        }
-        if (bucket < executor.program_staging_meta.size()) {
-            info.staging_shared_program_bytes +=
-                executor.program_staging_meta[bucket].device_bytes;
-        }
-    }
-    info.staging_device_bytes = executor.staging_pool.pool_bytes;
+    info.row_bucket_workspace_bytes.assign(runtime::kRowBucketCount, executor.direct_workspace_bytes);
+    info.staging_device_bytes = 0u;
     info.staging_host_bytes = executor.dispatch_staging_bytes;
     info.execution_workspace_bytes = executor.execution_workspace.allocation_bytes();
     info.gdn_state_bytes = state.gdn_pool().reserved_bytes();

@@ -6,7 +6,7 @@
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/router.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
-#include <shelf/runtime/program/moe_plan_scratch.h>
+#include <shelf/runtime/execution/moe_plan_scratch.h>
 
 #include <algorithm>
 #include <cmath>

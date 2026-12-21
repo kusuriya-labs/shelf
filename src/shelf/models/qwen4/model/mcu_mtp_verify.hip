@@ -48,7 +48,6 @@ namespace krn = ::shelf::kernel;
 using ::shelf::execution::HostExecutionContext;
 using ::shelf::execution::McuMtpVerifyTail;
 using ::shelf::runtime::KernelId;
-using ::shelf::runtime::Program;
 using ::shelf::runtime::WeightSlot;
 
 constexpr uint32_t kMtpPlanNodes = 64u;
@@ -1120,8 +1119,6 @@ Status shutdown_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept {
 }
 
 Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
-    const Program& program,
-    size_t tail_begin,
     const krn::Qwen4_35bMegakernelArgs& base_verify_args,
     HostExecutionContext& ctx,
     hipStream_t stream,

@@ -1,6 +1,6 @@
 #pragma once
 #include <shelf/inference/scheduling/stop_tokens.h>
-#include <shelf/runtime/graph/lowered_primitives.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/loop_gate.h>
@@ -9,17 +9,13 @@
 #include <shelf/runtime/tp/tensor_parallel_context.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/inference/execution/elementwise_dispatch.h>
-#include <shelf/inference/execution/embedding_dispatch.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/inference/execution/gdn_conv_dispatch.h>
 #include <shelf/inference/execution/gdn_recurrence_dispatch.h>
 #include <shelf/inference/execution/kv_append_dispatch.h>
-#include <shelf/inference/execution/l2_normalize_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
 #include <shelf/inference/execution/physical_launch.h>
-#include <shelf/inference/execution/program_executor.h>
-#include <shelf/inference/execution/rope_dispatch.h>
 #include <shelf/inference/execution/sampling_dispatch.h>
 #include <shelf/inference/execution/spec_decode_context.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
@@ -37,10 +33,7 @@
 #include <shelf/inference/state/state_pool.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/cvec.h>
-#include <shelf/runtime/program/program.h>
 #include <shelf/runtime/token_prefetcher.h>
-#include <shelf/runtime/program/program_pass.h>
-#include <shelf/runtime/staging_layout.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/runtime/execution/row_bucket.h>
@@ -98,20 +91,13 @@ using ::shelf::execution::KernelMode;
 using ::shelf::execution::SemPath;
 using ::shelf::execution::SpecDecodeContext;
 using ::shelf::execution::ValueTraceSink;
-using ::shelf::execution::execute_program;
-using ::shelf::execution::execute_program_range;
-using ::shelf::execution::execute_program_tp_ranges;
 using ::shelf::execution::kDecodeAttnPartialBytes;
 using ::shelf::execution::kHostExternalValueCapacity;
 using ::shelf::execution::kPagedAttentionPrefillMinRows;
 using ::shelf::execution::kPagedAttentionSplitMinVisible;
 using ::shelf::execution::kPhysicalPagedAttentionMaxKernels;
 using ::shelf::execution::kPhysicalPagedAttentionMaxPrefillRegions;
-using ::shelf::execution::launch_kv_append_physical;
-using ::shelf::execution::launch_paged_attention_physical;
-using ::shelf::execution::launch_rope_physical;
 using ::shelf::execution::make_paged_attention_plan_key;
-using ::shelf::execution::paged_attention_plan_signature;
 using ::shelf::execution::perf_stats_dump;
 using ::shelf::execution::perf_stats_enabled;
 using ::shelf::execution::perf_stats_instance;
@@ -124,41 +110,11 @@ using ::shelf::execution::record_logical_dispatch;
 using ::shelf::execution::record_optimized_dispatch;
 using ::shelf::execution::record_optimized_op;
 using ::shelf::execution::record_physical_launch;
-using ::shelf::execution::resolve_activation_quantize_physical;
-using ::shelf::execution::resolve_bf16_physical;
-using ::shelf::execution::resolve_elementwise_physical;
-using ::shelf::execution::resolve_embedding_physical;
-using ::shelf::execution::resolve_gdn_conv1d_physical;
-using ::shelf::execution::resolve_gdn_recurrence_args;
-using ::shelf::execution::resolve_gdn_recurrence_physical;
-using ::shelf::execution::resolve_host_value;
-using ::shelf::execution::resolve_kv_append_args;
-using ::shelf::execution::resolve_kv_append_physical;
-using ::shelf::execution::resolve_l2_normalize_physical;
-using ::shelf::execution::resolve_paged_attention_args;
-using ::shelf::execution::resolve_paged_attention_physical;
-using ::shelf::execution::resolve_paged_attention_physical_static_plan;
-using ::shelf::execution::resolve_paged_attention_physical_static_prefill;
-using ::shelf::execution::resolve_rmsnorm_physical;
-using ::shelf::execution::resolve_rope_physical;
-using ::shelf::execution::rmsnorm_kd;
 using ::shelf::execution::semantic_timing_begin;
 using ::shelf::execution::semantic_timing_enabled;
 using ::shelf::execution::semantic_timing_end;
 using ::shelf::execution::semantic_timing_finish;
 using ::shelf::execution::semantic_timing_start;
-using ::shelf::execution::try_launch_activation_quantize;
-using ::shelf::execution::try_launch_elementwise;
-using ::shelf::execution::try_launch_embedding;
-using ::shelf::execution::try_launch_gdn_conv1d;
-using ::shelf::execution::try_launch_gdn_recurrence;
-using ::shelf::execution::try_launch_kv_append;
-using ::shelf::execution::try_launch_l2_normalize;
-using ::shelf::execution::try_launch_optimized;
-using ::shelf::execution::try_launch_paged_attention;
-using ::shelf::execution::try_launch_rmsnorm;
-using ::shelf::execution::try_launch_rope;
-using ::shelf::execution::try_launch_sampling;
 using ::shelf::execution::upload_host_parameter_table;
 using ::shelf::execution::upload_host_weight_table;
 using ::shelf::scheduling::ScheduledRequest;
@@ -312,7 +268,6 @@ struct ExecutorConfig {
         ::shelf::execution::CustomProgramEligibleFn whole_program_eligible = nullptr;
         ::shelf::execution::CustomProgramFingerprintFn program_fingerprint = nullptr;
         ::shelf::execution::CustomProgramGraphCompatibleFn graph_compatible = nullptr;
-        ::shelf::execution::CustomLayerDispatchFn layer_dispatch = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn destroy_cache = nullptr;
         ::shelf::execution::CustomProgramEligibleFn resident_eligible = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn release_resident = nullptr;
@@ -338,7 +293,6 @@ struct ExecutorConfig {
     Status (*prepare_mcu_sampling)(void*, std::vector<int32_t>, uint32_t,
                                    gpu_mcu::sampling::InWgpSamplingState&,
                                    uint32_t&, uint32_t&) = nullptr;
-    std::vector<std::shared_ptr<const ::shelf::runtime::IProgramPass>> custom_passes;
     bool default_verify_graph_cache = false;
     bool allow_chunked_recurrent_tree_verify = false;
     bool disable_head_screen = false;
@@ -346,9 +300,6 @@ struct ExecutorConfig {
     bool allocate_rope_positions = false;
     shelf::scheduling::StopTokens stop_tokens;
 };
-
-using ::shelf::runtime::DispatchStagingPool;
-using ::shelf::runtime::ProgramStagingMeta;
 
 // What the runtime reads from a loaded model while it runs: the backbone geometry, and the
 // embedding table the drafter looks tokens up in. Both are the same whatever a layer's FFN
@@ -531,20 +482,6 @@ struct GraphCacheSlot {
     bool valid = false;
 };
 
-// True when one program runs a linear carried in the rotated-domain trellis form. The
-// executor's staging planes for that form are large, so they exist only for a program that
-// uses them: everything else takes that arena space as KV pool.
-bool program_needs_exl3_workspace(const ::shelf::runtime::Program& program) noexcept;
-
-// True when any program of the set does. This is what sizes the execution workspace.
-bool program_set_needs_exl3_workspace(const ::shelf::runtime::ProgramSet& programs) noexcept;
-
-// True when one program runs the QSA selector, which keeps its score and top-k state in
-// the execution workspace.
-bool program_needs_qsa_workspace(const ::shelf::runtime::Program& program) noexcept;
-
-bool program_set_needs_qsa_workspace(const ::shelf::runtime::ProgramSet& programs) noexcept;
-
 struct Executor {
     Executor();
     ~Executor() noexcept;
@@ -616,20 +553,17 @@ struct Executor {
     uint64_t next_submission_id = 0;
     uint64_t active_submission_id = 0;
 
-    ::shelf::runtime::ProgramSet program_set;
-    bool program_set_ready = false;
     bool direct_only = false;
     bool direct_needs_exl3_workspace = false;
     bool direct_needs_qsa_workspace = false;
     uint32_t direct_external_input_count = 0u;
     uint32_t direct_external_output_count = 0u;
     std::size_t direct_workspace_bytes = 0u;
-    std::vector<::shelf::runtime::TpExecutionSchedule> tp_schedules;
     std::vector<::shelf::execution::TpSegmentGraphCache> tp_segment_graphs;
     ::shelf::runtime::TpBarrierHook* tp_barrier = nullptr;
     int tp_rank = 0;
     bool is_tp_active() const noexcept {
-        return !tp_schedules.empty() || (config.tp != nullptr && config.tp->tp_size > 1u);
+        return config.tp != nullptr && config.tp->tp_size > 1u;
     }
     gpu::Tensor execution_status;
     gpu::Tensor execution_workspace;
@@ -641,9 +575,7 @@ struct Executor {
     void* dispatch_staging = nullptr;
     uint64_t dispatch_staging_bytes = 0;
     void* host_dispatch_staging = nullptr;
-    DispatchStagingPool staging_pool;
-    std::vector<ProgramStagingMeta> program_staging_meta;
-    std::array<GraphCacheSlot, ::shelf::runtime::ProgramSet::kRowBucketCount> graph_cache{};
+    std::array<GraphCacheSlot, ::shelf::runtime::kRowBucketCount> graph_cache{};
     std::array<GraphCacheSlot, 32> dflash_verify_graph_cache{};
     std::array<GraphCacheSlot, 32> batch_graph_cache{};
     uint32_t batch_graph_cursor = 0;
@@ -754,11 +686,9 @@ struct ExecutorPlan {
     std::uint32_t ple_conv_channels = 0;
     uint32_t max_sequences = 0;
 
-    ::shelf::runtime::ProgramSet program_set;
     bool direct_only = false;
     bool direct_needs_exl3_workspace = false;
     bool direct_needs_qsa_workspace = false;
-    std::vector<::shelf::runtime::TpExecutionSchedule> tp_schedules;
     std::vector<::shelf::runtime::WeightSlot> host_weight_slots;
     std::vector<::shelf::runtime::StaticParameterSlot> host_parameter_slots;
 

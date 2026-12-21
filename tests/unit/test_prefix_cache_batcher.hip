@@ -499,12 +499,9 @@ int main() {
             check(req.ok(), "submit 113-token request");
 
             const uint32_t captures_before = retry_cache.stats().captures_active;
-            const bool prev_ready = executor.program_set_ready;
             const bool prev_direct = executor.direct_only;
-            executor.program_set_ready = false;
             executor.direct_only = false;
             auto failed = retry_batcher.step();
-            executor.program_set_ready = prev_ready;
             executor.direct_only = prev_direct;
             const RuntimeRequest* r = retry_batcher.request(req.value());
             check(!failed.ok() && r != nullptr && r->sequence.position == 0u &&

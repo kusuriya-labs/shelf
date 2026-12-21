@@ -1,7 +1,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
@@ -10,7 +10,6 @@
 #include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.h>
-#include <shelf/models/common/emitter.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/gdn_state_layout.h>
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
@@ -25,11 +24,8 @@
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
-#include <shelf/runtime/graph/lowered_primitives.h>
-#include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/runtime/graph/primitive_node.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <hip/hip_runtime.h>
@@ -1202,42 +1198,6 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
         return slot;
     };
 
-    rt::PrimitiveGraph graph;
-    const rt::ValueId tokens_id = graph.alloc_value(0u, rt::ValueDType::I32);
-    graph.external_inputs = {tokens_id};
-    const uint32_t w_embed_idx = graph.register_weight(rt::MatrixwiseShapeKey{kVocab, kHidden});
-    const uint32_t w_lm_idx = graph.register_weight(rt::MatrixwiseShapeKey{kVocab, kHidden});
-    const rt::ValueId emb_id = graph.alloc_value(kHidden, rt::ValueDType::BF16);
-    {
-        rt::EmbeddingLookupNode en{};
-        en.vocab_size = kVocab;
-        en.hidden_size = kHidden;
-        en.weight_shape = rt::MatrixwiseShapeKey{kVocab, kHidden};
-        en.weight_index = w_embed_idx;
-        ::shelf::models::Emitter em{graph};
-        em.emit(rt::PrimitiveNode{en}, {tokens_id}, {emb_id});
-    }
-    {
-        ::shelf::models::Emitter em{graph};
-        const rt::ValueId out_hidden = em.value(
-            kHidden, rt::ValueDType::BF16, rt::ValueRowDomain::OUTPUT_ROWS);
-        em.emit(rt::PrimitiveNode{rt::OutputGatherNode{kHidden}}, {emb_id}, {out_hidden});
-        const rt::ValueId logits_id = em.value(
-            kVocab, rt::ValueDType::F32, rt::ValueRowDomain::OUTPUT_ROWS);
-        rt::LinearNode ln{};
-        ln.shape = rt::MatrixwiseShapeKey{kVocab, kHidden};
-        ln.weight_index = w_lm_idx;
-        ln.out_dtype = rt::ValueDType::F32;
-        em.emit(rt::PrimitiveNode{ln}, {out_hidden}, {logits_id});
-        const rt::ValueId samp_id = em.value(
-            1u, rt::ValueDType::I32, rt::ValueRowDomain::OUTPUT_ROWS);
-        rt::SamplingNode sn{};
-        sn.vocab_size = kVocab;
-        em.emit(rt::PrimitiveNode{sn}, {logits_id}, {samp_id});
-        graph.external_outputs = {out_hidden, logits_id, samp_id, emb_id};
-    }
-    check(rt::validate_primitive_graph(graph).ok(), "validate minimal target graph");
-
     ::shelf::weights::MatrixWeight embed_desc{};
     embed_desc.rows = kVocab;
     embed_desc.cols = kHidden;
@@ -1249,11 +1209,16 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
     input.model.geometry.vocab_size = cfg.vocab_size;
     input.model.geometry.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
     input.model.embed_tokens = &embed_desc;
-    input.lowered.graph = std::move(graph);
     input.lowered.weights.push_back(make_minimal_weight(kVocab, kHidden, 0.1f));
     input.lowered.weights.push_back(make_minimal_weight(kVocab, kHidden, 0.1f));
 
+    auto noop_direct = [](void*, ::shelf::execution::HostExecutionContext&, hipStream_t) -> shelf::Status {
+        return shelf::Status::make_ok();
+    };
     rt::ExecutorConfig ec{};
+    ec.direct_forward.plan_spec.external_input_count = 1u;
+    ec.direct_forward.plan_spec.external_output_count = 4u;
+    ec.direct_forward.run = noop_direct;
     ec.max_batch_rows = 32u;
     ec.max_scheduled_requests = 2u;
     ec.max_scheduled_output_rows = 32u;
@@ -1273,8 +1238,7 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
     };
     static CaptureRecord g_rec{};
     ec.custom_decode.whole_program_dispatch =
-        [](const rt::Program&,
-           ::shelf::execution::HostExecutionContext& ctx,
+        [](::shelf::execution::HostExecutionContext& ctx,
            hipStream_t) -> ::shelf::Result<bool> {
             g_rec.called = true;
             g_rec.actual_rows = ctx.actual_rows;

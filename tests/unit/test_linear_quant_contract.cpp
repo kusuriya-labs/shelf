@@ -1,7 +1,7 @@
 #include <shelf/quantization/quant_spec.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/quantization/weight_format.h>
-#include <shelf/runtime/program/linear_quant_contract.h>
+#include <shelf/runtime/execution/linear_quant_contract.h>
 
 #include <cstdint>
 #include <cstdio>

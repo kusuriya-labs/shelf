@@ -1,7 +1,7 @@
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
-#include <shelf/runtime/program/program.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/dispatch_view.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <hip/hip_runtime.h>

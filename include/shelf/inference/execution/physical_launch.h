@@ -11,7 +11,7 @@
 #include <shelf/kernels/optimized/l2_normalize.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/kernels/kv_types.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
 #include <shelf/inference/execution/selectors/gdn_conv_selector.h>
@@ -207,54 +207,6 @@ struct PhysicalEmbeddingLaunch {
     uint32_t output_row_stride = 0;
 };
 
-Result<PhysicalResolveStatus> resolve_embedding_physical(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    const HostExecutionContext& ctx,
-    PhysicalEmbeddingLaunch& out);
-
-Result<PhysicalResolveStatus> resolve_rmsnorm_physical(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    const HostExecutionContext& ctx,
-    PhysicalRmsNormLaunch& out);
-
-Result<PhysicalResolveStatus> resolve_activation_quantize_physical(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    const HostExecutionContext& ctx,
-    PhysicalActivationQuantizeLaunch& out);
-
-Result<PhysicalResolveStatus> resolve_elementwise_physical(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    const HostExecutionContext& ctx,
-    PhysicalElementwiseLaunch& out);
-
-Result<PhysicalResolveStatus> resolve_bf16_physical(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    const HostExecutionContext& ctx,
-    PhysicalBf16Launch& out);
-
-Result<PhysicalResolveStatus> resolve_l2_normalize_physical(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    const HostExecutionContext& ctx,
-    PhysicalL2NormalizeLaunch& out);
-
-Result<PhysicalResolveStatus> resolve_gdn_conv1d_physical(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    const HostExecutionContext& ctx,
-    PhysicalGdnConv1dLaunch& out);
-
-Result<PhysicalResolveStatus> resolve_gdn_recurrence_physical(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    const HostExecutionContext& ctx,
-    PhysicalGdnRecurrenceLaunch& out);
-
 enum class PhysicalRopeVariant : uint8_t {
     F32Bf16Pair = 0,
     F32Bf16Generic = 1,
@@ -279,12 +231,6 @@ struct PhysicalRopeLaunch {
     uint32_t grid = 0;
     uint32_t workgroup = 0;
 };
-
-Result<PhysicalResolveStatus> resolve_rope_physical(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    const HostExecutionContext& ctx,
-    PhysicalRopeLaunch& out);
 
 hipError_t launch_rope_physical(const PhysicalRopeLaunch& d, hipStream_t stream);
 
@@ -317,12 +263,6 @@ struct PhysicalKvAppendLaunch {
     uint32_t grid = 0;
     uint32_t workgroup = 0;
 };
-
-Result<PhysicalResolveStatus> resolve_kv_append_physical(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    const HostExecutionContext& ctx,
-    PhysicalKvAppendLaunch& out);
 
 hipError_t launch_kv_append_physical(const PhysicalKvAppendLaunch& d,
                                      hipStream_t stream);
@@ -405,24 +345,6 @@ struct PhysicalPagedAttentionPlan {
     uint32_t physical_count = 0u;
     PhysicalPagedAttentionKernel kernels[kPhysicalPagedAttentionMaxKernels];
 };
-
-Result<PhysicalResolveStatus> resolve_paged_attention_physical(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    const HostExecutionContext& ctx,
-    PhysicalPagedAttentionPlan& out);
-
-Result<PhysicalResolveStatus> resolve_paged_attention_physical_static_plan(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    const HostExecutionContext& ctx,
-    PhysicalPagedAttentionPlan& out);
-
-Result<PhysicalResolveStatus> resolve_paged_attention_physical_static_prefill(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    const HostExecutionContext& ctx,
-    PhysicalPagedAttentionPlan& out);
 
 hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& plan,
                                            hipStream_t stream);

@@ -279,9 +279,6 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                     dctx.staging = ex.dispatch_staging;
                     dctx.staging_bytes = ex.dispatch_staging_bytes;
                     dctx.host_staging = ex.host_dispatch_staging;
-                    dctx.staging_pool = &ex.staging_pool;
-                    dctx.program_meta =
-                        !ex.program_staging_meta.empty() ? &ex.program_staging_meta[0] : nullptr;
                     dctx.batch_context = ex.batch_context;
                     dctx.staged_requests =
                         static_cast<const rt::DeviceRequestDescriptor*>(ex.host_request_staging);
@@ -329,8 +326,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                         }
                         check(st1.ok(), "std 1M direct forward");
                     } else {
-                        rt::Program empty_prog{};
-                        auto mres = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, dctx, stream);
+                        auto mres = shelf::qwen4::try_qwen4_35b_megakernel(dctx, stream);
                         if (!mres.ok()) {
                             std::fprintf(stderr, "mega 1M err: %s\n", mres.status().message().c_str());
                         } else if (!mres.value()) {

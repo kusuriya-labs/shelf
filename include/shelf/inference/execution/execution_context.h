@@ -5,8 +5,8 @@
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/cvec.h>
-#include <shelf/runtime/program/program.h>
-#include <shelf/runtime/staging_layout.h>
+#include <shelf/runtime/execution/weight_table.h>
+#include <shelf/runtime/execution/kernel_id.h>
 #include <shelf/runtime/presence_penalty.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
@@ -36,20 +36,11 @@ struct HostExecutionContext;
 
 using CustomDecodeCacheDestroyFn = Status(*)(void*) noexcept;
 
-using CustomLayerDispatchFn = Result<OptimizedLaunchResult>(*)(
-    const ::shelf::runtime::Program&,
-    size_t,
-    size_t,
-    HostExecutionContext&,
-    hipStream_t);
-
 using CustomProgramDispatchFn = Result<bool>(*)(
-    const ::shelf::runtime::Program&,
     HostExecutionContext&,
     hipStream_t);
 
 using CustomTpProgramDispatchFn = Result<bool>(*)(
-    const ::shelf::runtime::Program&,
     HostExecutionContext&,
     hipStream_t,
     size_t*,
@@ -58,11 +49,9 @@ using CustomTpProgramDispatchFn = Result<bool>(*)(
 using CustomProgramEligibleFn = bool(*)(const HostExecutionContext&);
 
 using CustomProgramFingerprintFn = uint64_t(*)(
-    const ::shelf::runtime::Program&,
     const HostExecutionContext&) noexcept;
 
 using CustomProgramGraphCompatibleFn = bool(*)(
-    const ::shelf::runtime::Program&,
     const HostExecutionContext&,
     uint64_t);
 
@@ -87,7 +76,7 @@ struct ValueTraceSink {
 };
 
 struct LayerInputOverride {
-    ::shelf::runtime::ValueId value_id{};
+    uint32_t value_id = 0u;
     const std::uint16_t* host_bf16 = nullptr;
     std::uint32_t rows = 0;
     std::uint32_t hidden = 0;
@@ -406,11 +395,9 @@ struct HostExecutionContext {
     uint32_t stochastic_topk_partitions = 0;
     uint32_t stochastic_topk_scratch_bytes = 0;
     uint32_t* stochastic_topk_active_counts = nullptr;
-    ::shelf::runtime::DispatchStagingPool* staging_pool = nullptr;
     TpSegmentGraphCache* tp_segment_graphs = nullptr;
     TpGraphPolicy tp_graph_policy = TpGraphPolicy::CaptureAndReplay;
     bool tp_graph_replay_only = false;
-    const ::shelf::runtime::ProgramStagingMeta* program_meta = nullptr;
     ValueTraceSink* value_trace = nullptr;
     ::shelf::runtime::ExecutionRole role = ::shelf::runtime::ExecutionRole::Decode;
     const ::shelf::scheduling::ScheduledRequest* scheduled_requests = nullptr;
@@ -433,7 +420,6 @@ struct HostExecutionContext {
     void* tp_fg_mcu_peer_aux = nullptr;
     bool capturing_graph = false;
     bool tp_active = false;
-    CustomLayerDispatchFn custom_layer_dispatch = nullptr;
     bool use_batched_exl3 = false;
     bool tp_peer_armed = false;
     bool tp_peer_written = false;
@@ -480,58 +466,8 @@ struct HostExecutionContext {
     }
 };
 
-Status execute_program(
-    const ::shelf::runtime::Program& program,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-bool tp_graph_dispatch_signature(
-    const ::shelf::runtime::Program& program,
-    HostExecutionContext& ctx,
-    uint32_t& out);
-
-TpSegmentGraphKey tp_segment_graph_key(
-    const ::shelf::runtime::Program& program,
-    HostExecutionContext& ctx);
-
-Status validate_program_plan_scratch(
-    const ::shelf::runtime::Program& program,
-    const HostExecutionContext& ctx);
-
 void set_workspace_poison_7f_for_testing(bool enabled) noexcept;
 bool workspace_poison_7f_enabled() noexcept;
-
-Status prepare_program_run(
-    const ::shelf::runtime::Program& program,
-    HostExecutionContext& ctx,
-    hipStream_t stream,
-    bool poison_workspace = workspace_poison_7f_enabled());
-
-Status refresh_staging_pool_bucket(
-    const ::shelf::runtime::Program& program,
-    const HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Status execute_program_range(
-    const ::shelf::runtime::Program& program,
-    HostExecutionContext& ctx,
-    hipStream_t stream,
-    size_t begin,
-    size_t end);
-
-Status execute_program_tp_ranges(
-    const ::shelf::runtime::Program& program,
-    HostExecutionContext& ctx,
-    hipStream_t stream,
-    const ::shelf::runtime::TpExecutionSchedule& schedule,
-    ::shelf::runtime::TpBarrierHook* barrier,
-    int rank,
-    size_t begin_dispatch = 0);
-
-Result<HostResolvedValue> resolve_host_value(
-    const ::shelf::runtime::Program& program,
-    ::shelf::runtime::ValueId id,
-    const HostExecutionContext& ctx);
 
 Status upload_host_weight_table(
     const ::shelf::runtime::WeightTableView& weights,

@@ -3,7 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/kernels/arch/qsa/qsa.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 
 #include <hip/hip_runtime.h>
 
@@ -116,29 +116,5 @@ inline uint32_t qsa_active_window_count(uint32_t pool_blocks,
     constexpr uint32_t kWin = ::shelf::kernel::kQsaScoreBlockTile;
     return (limit + kWin - 1u) / kWin;
 }
-
-Result<OptimizedLaunchResult> try_launch_qsa_key_cache(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_qsa_decode_prep(
-    const ::shelf::runtime::Program& program,
-    size_t index,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_qsa_select(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_qsa_rope(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
 
 }  // namespace shelf::execution

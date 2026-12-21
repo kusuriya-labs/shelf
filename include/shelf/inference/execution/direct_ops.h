@@ -14,14 +14,14 @@
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
 #include <shelf/inference/execution/ple_dispatch.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/inference/execution/sampling_dispatch.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>

@@ -4,7 +4,7 @@
 #include <shelf/inference/execution/exl3_dispatch_decision.h>
 #include <shelf/kernels/optimized/linear/exl3_family/types.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 
 #include <cstdint>
 #include <cstdio>

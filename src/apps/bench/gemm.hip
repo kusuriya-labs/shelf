@@ -9,9 +9,9 @@
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/inference/execution/gemm_lt.h>
 #include <shelf/inference/execution/selectors/linear_selector.h>
-#include <shelf/runtime/program/program.h>
-#include <shelf/runtime/program/linear_quant_contract.h>
-#include <shelf/runtime/program/activation_workspace_layout.h>
+#include <shelf/runtime/execution/dispatch_view.h>
+#include <shelf/runtime/execution/linear_quant_contract.h>
+#include <shelf/runtime/execution/activation_workspace_layout.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>

@@ -2044,68 +2044,6 @@ Result<Executor> create_draft_executor(
                 model_input.model.geometry.vocab_size = sharded.local_vocab;
             }
         }
-    } else if (tp != nullptr && coarse_head &&
-               screen_mode == ::shelf::kernel::HeadScreenMode::Bit3 &&
-               model_input.lowered.graph.external_outputs.size() >= 3u) {
-        auto& pg = model_input.lowered.graph;
-        const ValueId logits_id = pg.external_outputs[1];
-        std::size_t logits_node_idx = pg.nodes.size();
-        std::size_t sampling_node_idx = pg.nodes.size();
-        for (std::size_t ni = 0u; ni < pg.nodes.size(); ++ni) {
-            const auto& node = pg.nodes[ni];
-            if (node.outputs.size() == 1u && node.outputs.front() == logits_id &&
-                std::holds_alternative<LinearNode>(node.node)) {
-                logits_node_idx = ni;
-            }
-            if (node.inputs.size() == 1u && node.inputs.front() == logits_id &&
-                std::holds_alternative<SamplingNode>(node.node)) {
-                sampling_node_idx = ni;
-            }
-        }
-        if (logits_node_idx < pg.nodes.size() && sampling_node_idx < pg.nodes.size() &&
-            logits_id.id < pg.value_specs.size()) {
-            auto& logits_node = pg.nodes[logits_node_idx];
-            const auto& linear = std::get<LinearNode>(logits_node.node);
-            if (logits_node.tp_combine != 0u &&
-                logits_node.tp_combine_local_cols != 0u &&
-                linear.out_dtype == ValueDType::F32 &&
-                linear.weight_index < model_input.lowered.weights.size()) {
-                auto& lm_slot = model_input.lowered.weights[linear.weight_index];
-                if (lm_slot.format == quantization::WeightFormat::Exl3Mul24 &&
-                    lm_slot.exl3_layout_flags == kExl3LayoutNone &&
-                    lm_slot.k_padded == lm_slot.cols &&
-                    lm_slot.payload.exl3.codes != nullptr &&
-                    lm_slot.payload.exl3.svh != nullptr &&
-                    !lm_slot.payload.exl3.cpu_nmajor &&
-                    tp->lm_head_tp_size > 1u &&
-                    lm_slot.output_col_offset <= lm_slot.output_col_total &&
-                    lm_slot.rows <= lm_slot.output_col_total - lm_slot.output_col_offset &&
-                    mtp_sharded_head_screen_eligible(
-                        lm_slot.rows, lm_slot.output_col_total, lm_slot.cols,
-                        lm_slot.payload.exl3.ka, lm_slot.payload.exl3.half_rate,
-                        lm_slot.exl3_rate_blocks() != nullptr)) {
-                    sharded.enabled = true;
-                    sharded.local_offset = lm_slot.output_col_offset;
-                    sharded.local_vocab = lm_slot.rows;
-                    sharded.global_vocab = lm_slot.output_col_total;
-                    sharded.shard_count = tp->lm_head_tp_size;
-                    sharded_trellis = lm_slot.payload.exl3.codes;
-                    sharded_svh = lm_slot.payload.exl3.svh;
-                    sharded_hidden = lm_slot.cols;
-
-                    logits_node.tp_combine = 0u;
-                    logits_node.tp_combine_local_cols = 0u;
-                    lm_slot.output_col_offset = 0u;
-                    lm_slot.output_col_total = 0u;
-                    lm_slot.vocab_offset = 0u;
-                    lm_slot.vocab_sharded = false;
-                    pg.value_specs[logits_id.id].features = sharded.local_vocab;
-                    std::get<SamplingNode>(pg.nodes[sampling_node_idx].node).vocab_size =
-                        sharded.local_vocab;
-                    model_input.model.geometry.vocab_size = sharded.local_vocab;
-                }
-            }
-        }
     }
 
     ExecutorConfig& executor_config = definition.config;
@@ -2246,9 +2184,7 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
         return Status::invalid_argument("mtp drafter input is incomplete", __FILE__,
                                         __LINE__);
     }
-    const std::size_t ext_in_count = input.direct_forward.active()
-        ? input.direct_forward.plan_spec.external_input_count
-        : input.lowered.graph.external_inputs.size();
+    const std::size_t ext_in_count = input.direct_forward.plan_spec.external_input_count;
     if (ext_in_count != 2u && ext_in_count != 3u) {
         return Status::invalid_argument(
             "the drafter graph takes a token id, the previous hidden and an optional "

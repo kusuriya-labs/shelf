@@ -1,11 +1,10 @@
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
-#include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/weights/tensor_partition.h>
 

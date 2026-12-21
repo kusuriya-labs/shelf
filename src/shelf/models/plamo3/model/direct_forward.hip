@@ -482,7 +482,6 @@ Status run_plamo3_tail_direct(
 }
 
 Result<bool> try_plamo3_megakernel_direct(
-    const RT::Program&,
     HostExecutionContext& ctx,
     hipStream_t stream) {
     const auto* st = static_cast<const DirectModelState*>(ctx.direct_model_state);

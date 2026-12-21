@@ -119,19 +119,8 @@ struct DraftHook final : runtime::TpBatchHook {
     Status attach_aux_executor(Executor& ex, uint32_t rank) override {
         check(rank == attached++, "補助 executor の rank");
         check(ex.is_tp_active(), "各行数に分割実行計画がある");
-        if (ex.direct_only) {
-            check(ex.config.direct_forward.plan_spec.tp_has_vocab_argmax,
-                  "TP の加算と TP の語彙 argmax が計画にある");
-        } else {
-            for (const auto& schedule : ex.tp_schedules) {
-                bool tp = false, tp_argmax = false;
-                for (const auto& seg : schedule.segments) {
-                    tp |= seg.barrier_after == runtime::TpBarrierKind::SumHidden;
-                    tp_argmax |= seg.argmax_dispatch != UINT32_MAX;
-                }
-                check(tp && tp_argmax, "TP の加算と TP の語彙 argmax が計画にある");
-            }
-        }
+        check(ex.direct_only && ex.config.direct_forward.plan_spec.tp_has_vocab_argmax,
+              "TP の加算と TP の語彙 argmax が計画にある");
         return Status::make_ok();
     }
 
@@ -188,21 +177,10 @@ void check_split_draft(MtpDrafterInput input, MtpDrafterConfig cfg,
     cfg.max_seq_len = 64;
     cfg.window_tokens = 4;
     cfg.sink_tokens = 0;
-    if (input.direct_forward.active()) {
-        input.direct_forward.plan_spec.external_input_count = 3u;
-        input.direct_forward.plan_spec.tp_has_vocab_argmax = true;
-        input.direct_forward.run_tp = &dummy_split_draft_tp_run;
-    } else {
-        auto& graph = input.lowered.graph;
-        graph.external_inputs.push_back(graph.alloc_value(4, runtime::ValueDType::U8));
-        for (auto& node : input.lowered.graph.nodes) {
-            if (node.debug_name == "final_norm") node.tp_combine = 1;
-            if (node.debug_name == "logits") {
-                node.tp_combine = 1;
-                node.tp_combine_local_cols = input.geometry.vocab_size / 2;
-            }
-        }
-    }
+    check(input.direct_forward.active(), "direct forward active for split draft");
+    input.direct_forward.plan_spec.external_input_count = 3u;
+    input.direct_forward.plan_spec.tp_has_vocab_argmax = true;
+    input.direct_forward.run_tp = &dummy_split_draft_tp_run;
     runtime::TensorParallelContext contexts[2];
     Executor targets[2];
     for (unsigned r = 0; r < 2; ++r) {

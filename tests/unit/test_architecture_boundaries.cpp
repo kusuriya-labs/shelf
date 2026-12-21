@@ -233,8 +233,6 @@ int main() {
                {"kLinearShapeRules"});
     scan_clean(root / "src/shelf/inference/execution/selectors/paged_attention_selector.cpp",
                {"kPagedAttentionRules"});
-    scan_clean(root / "include/shelf/runtime/program/program.h",
-               {"plamo_exl3_linear", "plamo_exl3_split4"});
     scan_clean(root / "src/shelf/inference/execution/optimized_dispatch.hip",
                {"hunyuan_decode.h", "try_hunyuan_decode"});
     scan_clean(root / "include/shelf/inference/execution",
@@ -324,6 +322,14 @@ int main() {
              root / "include/shelf/inference/execution/mcu_moe_dispatch.h",
              root / "src/shelf/inference/execution/mcu_moe_dispatch.hip",
              root / "include/shelf/kernels/model_dispatch_state.h",
+             root / "include/shelf/runtime/graph",
+             root / "src/shelf/runtime/graph",
+             root / "include/shelf/runtime/program",
+             root / "src/shelf/runtime/program",
+             root / "include/shelf/inference/execution/program_executor.h",
+             root / "src/shelf/inference/execution/program_executor.hip",
+             root / "include/shelf/runtime/staging_layout.h",
+             root / "include/shelf/models/common/emitter.h",
              root / "include/shelf/runtime/graph/value_type.h",
              root / "include/shelf/runtime/graph/grouped_row_shape.h",
              root / "include/shelf/inference/state/gdn_state.h",

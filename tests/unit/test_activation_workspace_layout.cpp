@@ -1,6 +1,6 @@
 #include <shelf/quantization/quant_spec.h>
-#include <shelf/runtime/program/activation_workspace_layout.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/activation_workspace_layout.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 
 #include <cstdint>
 #include <cstdio>

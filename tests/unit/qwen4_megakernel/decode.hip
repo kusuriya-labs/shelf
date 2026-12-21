@@ -485,7 +485,6 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
             q35::Executor tex = tex_res.release();
             check(tex.config.direct_forward.plan_spec.external_output_count == 5u,
                   "tap direct plan has external_output_count=5");
-            rt::Program empty_prog{};
             shelf::execution::HostExecutionContext tctx{};
             tctx.role = rt::ExecutionRole::Decode;
             tctx.actual_rows = 1u;
@@ -518,7 +517,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
             tctx.workspace = tex.execution_workspace.data<uint8_t>();
             tctx.workspace_bytes = tex.execution_workspace.allocation_bytes();
             tctx.custom_decode_cache = &tex.custom_decode_cache;
-            auto tres = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, tctx, stream);
+            auto tres = shelf::qwen4::try_qwen4_35b_megakernel(tctx, stream);
             check(tres.ok() && tres.value(), "target_hidden_taps executes on megakernel");
             check(hipStreamSynchronize(stream) == hipSuccess, "tap sync");
             check(q35::executor_shutdown(tex).ok(), "tap executor_shutdown");

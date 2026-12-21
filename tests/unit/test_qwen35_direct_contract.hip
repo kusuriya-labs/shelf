@@ -240,7 +240,6 @@ int main() {
             check(plan.ok(), std::string("plan_executor ok: ") + (plan.ok() ? "" : plan.status().message()));
             if (plan.ok()) {
                 check(plan.value().direct_only, "plan is direct_only");
-                check(plan.value().program_set.programs[0].dispatches.empty(), "no IR dispatches");
             }
         }
     }

@@ -2,7 +2,7 @@
 
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 
 #include <hip/hip_runtime.h>
 
@@ -61,36 +61,6 @@ Status direct_ple_conv(
     const ::shelf::bf16_t* weight,
     uint32_t weight_elements,
     uint32_t state_index,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_repeat_streams(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_ple_stream_dot(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_ple_gate(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_ple_broadcast_mul(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_ple_conv(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
     HostExecutionContext& ctx,
     hipStream_t stream);
 

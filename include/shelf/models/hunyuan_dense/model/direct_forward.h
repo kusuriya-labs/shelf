@@ -63,7 +63,6 @@ Status run_hunyuan_dense_tail_direct(
     hipStream_t stream);
 
 Result<bool> try_hunyuan_megakernel_direct(
-    const shelf::runtime::Program& program,
     shelf::execution::HostExecutionContext& ctx,
     hipStream_t stream);
 

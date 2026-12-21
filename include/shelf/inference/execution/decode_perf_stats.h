@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/runtime/program/kernel_id.h>
+#include <shelf/runtime/execution/kernel_id.h>
 
 #include <hip/hip_runtime.h>
 

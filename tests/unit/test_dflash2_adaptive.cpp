@@ -412,14 +412,13 @@ static void executor_verify_budget_tests() {
     rt::Executor executor;
     auto& hooks = executor.config.custom_decode;
     hooks.verify_batch_row_budget = [](uint32_t) noexcept { return 64u; };
-    hooks.whole_program_dispatch = [](const rt::Program&, rt::HostExecutionContext&,
+    hooks.whole_program_dispatch = [](rt::HostExecutionContext&,
                                       hipStream_t) -> shelf::Result<bool> { return true; };
     check(executor.verify_batch_row_budget() == 64u, "single rank verify budget");
     tp.tp_size = 2u;
     executor.config.tp = &tp;
     executor.tp_barrier = &peer;
-    executor.tp_schedules.resize(1);
-    hooks.tp_whole_program_dispatch = [](const rt::Program&, rt::HostExecutionContext&,
+    hooks.tp_whole_program_dispatch = [](rt::HostExecutionContext&,
         hipStream_t, size_t*, rt::TpBarrierHook*) -> shelf::Result<bool> { return true; };
     check(executor.verify_batch_row_budget() == 0u, "host transport uses standard verify budget");
     uint32_t storage[4]{};

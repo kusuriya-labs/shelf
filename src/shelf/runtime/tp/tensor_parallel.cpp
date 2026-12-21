@@ -102,39 +102,10 @@ public:
 };
 
 std::size_t tp_inbox_bytes(const Executor& executor, uint32_t& argmax_rows) {
-    if (executor.direct_only) {
-        if (executor.config.direct_forward.plan_spec.tp_has_vocab_argmax && tp_argmax_enabled()) {
-            argmax_rows = std::max(argmax_rows, executor.config.max_scheduled_output_rows);
-        }
-        return executor.config.direct_forward.plan_spec.tp_max_combine_bytes;
+    if (executor.config.direct_forward.plan_spec.tp_has_vocab_argmax && tp_argmax_enabled()) {
+        argmax_rows = std::max(argmax_rows, executor.config.max_scheduled_output_rows);
     }
-    std::size_t max_bytes = 0;
-    const std::size_t count =
-        std::min(executor.tp_schedules.size(),
-                 static_cast<std::size_t>(::shelf::runtime::ProgramSet::kRowBucketCount));
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto& program = executor.program_set.programs[i];
-        const std::uint32_t bucket_rows =
-            ::shelf::runtime::row_bucket_rows(program.row_bucket);
-        const std::uint32_t token_rows =
-            std::min(bucket_rows, executor.config.max_batch_rows);
-        for (const auto& segment : executor.tp_schedules[i].segments) {
-            if (segment.barrier_after == ::shelf::runtime::TpBarrierKind::None) continue;
-            if (segment.argmax_dispatch != UINT32_MAX && tp_argmax_enabled())
-                argmax_rows = std::max(argmax_rows, executor.config.max_scheduled_output_rows);
-            const auto* value = program.find_value(segment.combine_value);
-            if (value == nullptr) continue;
-            const std::uint32_t rows =
-                value->row_domain == ::shelf::runtime::ValueRowDomain::OUTPUT_ROWS
-                    ? executor.config.max_scheduled_output_rows
-                    : token_rows;
-            const std::size_t bytes =
-                static_cast<std::size_t>(rows) * value->row_stride *
-                ::shelf::runtime::value_dtype_bytes(value->dtype);
-            max_bytes = std::max(max_bytes, bytes);
-        }
-    }
-    return max_bytes;
+    return executor.config.direct_forward.plan_spec.tp_max_combine_bytes;
 }
 
 }

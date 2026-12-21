@@ -2,16 +2,16 @@
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
-#include <shelf/runtime/program/linear_quant_contract.h>
+#include <shelf/runtime/execution/linear_quant_contract.h>
 #include <shelf/quantization/codec/e2m1_detail.h>
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/fp8/fp8_frag.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 #include <shelf/kernels/types/value_type.h>
-#include <shelf/runtime/program/device_program.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/dispatch_view.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>

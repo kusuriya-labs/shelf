@@ -2,7 +2,7 @@
 
 #include <shelf/kernels/dflash2/proposal_stats.h>
 #include <shelf/kernels/dflash2/topk.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 #include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/optimized/linear/bf16.h>

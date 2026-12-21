@@ -1,5 +1,5 @@
 #include <shelf/inference/execution/sampling_dispatch.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/kernels/optimized/sampling.h>
 #include <shelf/kernels/optimized/stochastic_sampling.h>
 #include <shelf/kernels/optimized/radix_topn.h>
@@ -323,34 +323,6 @@ Result<OptimizedLaunchResult> run_sampling_f32(
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
 
-Result<OptimizedLaunchResult> resolve_sampling(
-    const ::shelf::runtime::Program& program, const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx, hipStream_t stream) {
-    if (b.input_count != 1u || b.output_count != 1u) return kNone;
-
-    auto in_res =
-        resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
-    if (!in_res.ok()) return kNone;
-    const HostResolvedValue in = in_res.value();
-    if (in.dtype != ValueDType::F32) return kNone;
-    if (in.row_domain != ValueRowDomain::OUTPUT_ROWS) return kNone;
-    if (in.ptr == nullptr || in.feature_count == 0u) return kNone;
-    if (in.row_stride < in.feature_count) return kNone;
-
-    auto out_res =
-        resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
-    if (!out_res.ok()) return kNone;
-    const HostResolvedValue out = out_res.value();
-    if (out.dtype != ValueDType::I32) return kNone;
-    if (out.row_domain != ValueRowDomain::OUTPUT_ROWS) return kNone;
-    if (out.ptr == nullptr || out.feature_count != 1u) return kNone;
-
-    if (b.rotary_dim == 0u || b.rotary_dim > in.feature_count) return kNone;
-    return run_sampling_f32(
-        static_cast<float*>(in.ptr), in.row_stride, b.rotary_dim,
-        static_cast<int32_t*>(out.ptr), ctx, stream, false);
-}
-
 }  // namespace
 
 Status direct_sampling_f32(
@@ -364,15 +336,6 @@ Status direct_sampling_f32(
         return Status::unsupported("direct sampling: unsupported configuration", __FILE__, __LINE__);
     }
     return Status::make_ok();
-}
-
-Result<OptimizedLaunchResult> try_launch_sampling(
-    const ::shelf::runtime::Program& program, size_t dispatch_index,
-    HostExecutionContext& ctx, hipStream_t stream) {
-    if (dispatch_index >= program.dispatches.size()) return kNone;
-    const auto& b = program.dispatches[dispatch_index];
-    if (b.kernel_id != ::shelf::runtime::KernelId::SAMPLING) return kNone;
-    return resolve_sampling(program, b, ctx, stream);
 }
 
 }  // namespace shelf::execution

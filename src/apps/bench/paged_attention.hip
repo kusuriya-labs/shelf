@@ -8,8 +8,8 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
 #include <shelf/runtime/execution/row_bucket.h>
-#include <shelf/runtime/program/device_program.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/dispatch_view.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
 #include <shelf/inference/execution/selectors/gdn_conv_selector.h>

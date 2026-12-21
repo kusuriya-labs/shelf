@@ -4,7 +4,7 @@
 #include <shelf/quantization/quant_spec.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/quantization/weight_format.h>
-#include <shelf/runtime/program/kernel_id.h>
+#include <shelf/runtime/execution/kernel_id.h>
 
 #include <cstdint>
 

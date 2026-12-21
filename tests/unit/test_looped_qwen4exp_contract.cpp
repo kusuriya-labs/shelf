@@ -2,7 +2,6 @@
 #include <shelf/models/qwen4/exp/looped_adapter.h>
 #include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/exp/weights.h>
-#include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/loop_gate.h>
 #include "support/temp_dir.h"
 

@@ -95,14 +95,12 @@ int main() {
     shelf::weights::Exl3LinearShape exl3;
     auto def = shelf::muse_glimmer::build_model_definition(c, w, ecfg, exl3);
     CHECK(def.ok());
-    CHECK(def.value().input.lowered.graph.nodes.empty());
     CHECK(def.value().config.direct_forward.active());
     CHECK(def.value().config.rope_profiles.size() == 1u);
 
     auto plan = shelf::runtime::plan_executor(def.release(), 2u);
     CHECK(plan.ok());
     CHECK(plan.value().direct_only);
-    CHECK(plan.value().program_set.programs[0].dispatches.empty());
     CHECK(plan.value().external_output_count == 6u);
     CHECK(plan.value().logits_width == 202048u);
     CHECK(plan.value().rope_table_count == 1u);

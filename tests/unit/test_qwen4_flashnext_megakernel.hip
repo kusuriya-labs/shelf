@@ -4,7 +4,7 @@
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
@@ -21,7 +21,7 @@
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <shelf/runtime/spec/gdn_spec_history.h>
 #include <shelf/inference/scheduling/sampling_params.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>

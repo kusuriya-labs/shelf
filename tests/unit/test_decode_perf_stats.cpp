@@ -1,5 +1,5 @@
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/runtime/program/kernel_id.h>
+#include <shelf/runtime/execution/kernel_id.h>
 
 #include <cstdio>
 #include <cstdlib>

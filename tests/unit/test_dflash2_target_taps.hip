@@ -5,7 +5,7 @@
 #include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/inference/scheduling/sampling_params.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/scheduling/schedule_plan.h>

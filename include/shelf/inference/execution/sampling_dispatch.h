@@ -1,8 +1,8 @@
 #pragma once
 #include <shelf/core/status.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
-#include <shelf/runtime/program/program.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/runtime/execution/weight_table.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <hip/hip_runtime.h>
 
 #include <shelf/inference/execution/selectors/sampling_selector.h>
@@ -22,12 +22,6 @@ Status direct_sampling_f32(
     uint32_t logits_row_stride,
     uint32_t vocab_size,
     int32_t* sampled_tokens,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_sampling(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
     HostExecutionContext& ctx,
     hipStream_t stream);
 

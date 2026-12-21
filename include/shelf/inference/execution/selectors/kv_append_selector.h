@@ -1,7 +1,6 @@
 #pragma once
-#include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/kernels/kv_types.h>
 #include <cstdint>
+#include <shelf/kernels/kv_types.h>
 
 namespace shelf::execution {
 

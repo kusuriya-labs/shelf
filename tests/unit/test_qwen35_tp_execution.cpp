@@ -16,7 +16,7 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/quantization/manifest/crc32.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 
 #include <hip/hip_runtime.h>
 

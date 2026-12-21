@@ -83,7 +83,6 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
           "megakernel cache allocated device memory while executor alive");
 
     {
-        rt::Program empty_prog{};
         shelf::execution::HostExecutionContext dctx{};
         dctx.role = rt::ExecutionRole::Decode;
         dctx.actual_rows = 1u;
@@ -122,7 +121,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         {
             auto scratch_ctx = dctx;
             const auto fingerprint = [&] {
-                return shelf::qwen4::qwen4_35b_megakernel_program_fingerprint(empty_prog, scratch_ctx);
+                return shelf::qwen4::qwen4_35b_megakernel_program_fingerprint(scratch_ctx);
             };
             const uint64_t fallback = fingerprint();
             constexpr uint32_t required = shelf::kernel::kQwen4_35bVerifyTotalFixedScratchBytes;
@@ -139,15 +138,15 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
             check(fingerprint() == fallback, "1B short scratch excluded after alignment");
         }
 
-        auto missing_bound = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, dctx, stream);
+        auto missing_bound = shelf::qwen4::try_qwen4_35b_megakernel(dctx, stream);
         check(!missing_bound.ok() && missing_bound.status().code() == shelf::Status::Code::invalid_state,
               "reject unbound visible length exceeding QSA pool");
         dctx.spec.max_visible_tokens = kQsaTokens + 1u;
-        auto too_long = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, dctx, stream);
+        auto too_long = shelf::qwen4::try_qwen4_35b_megakernel(dctx, stream);
         check(!too_long.ok() && too_long.status().code() == shelf::Status::Code::invalid_state,
               "reject visible length exceeding QSA pool by 1 token");
         dctx.spec.max_visible_tokens = kQsaTokens;
-        auto direct_res = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, dctx, stream);
+        auto direct_res = shelf::qwen4::try_qwen4_35b_megakernel(dctx, stream);
         check(direct_res.ok() && direct_res.value(),
               "try_qwen4_35b_megakernel direct returns Result<bool>{ok=true, val=true}");
         check(hipStreamSynchronize(stream) == hipSuccess, "sync after direct try_qwen4_35b_megakernel");
@@ -155,11 +154,11 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
         auto mut_weights = ex.host_weight_slots;
         dctx.weights = mut_weights.data();
         mut_weights[0].vocab_sharded = true;
-        auto r_sharded = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, dctx, stream);
+        auto r_sharded = shelf::qwen4::try_qwen4_35b_megakernel(dctx, stream);
         check(r_sharded.ok() && !r_sharded.value(), "vocab_sharded=true rejected");
         mut_weights[0].vocab_sharded = false;
         mut_weights[0].vocab_offset = 16u;
-        auto r_voff = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, dctx, stream);
+        auto r_voff = shelf::qwen4::try_qwen4_35b_megakernel(dctx, stream);
         check(r_voff.ok() && !r_voff.value(), "vocab_offset!=0 rejected");
         dctx.weights = ex.host_weight_slots.data();
 
@@ -176,10 +175,10 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
             int8_weights[0].payload.block.scale_row_stride_bytes = (shelf::kernel::kQwen4_35bHidden >> 5u) * 2u;
             int8_weights[0].payload.block.weight_scale_group = 32u;
             dctx.weights = int8_weights.data();
-            const uint64_t fp_valid = shelf::qwen4::qwen4_35b_megakernel_program_fingerprint(empty_prog, dctx);
-            check(shelf::qwen4::qwen4_35b_megakernel_graph_compatible(empty_prog, dctx, fp_valid),
+            const uint64_t fp_valid = shelf::qwen4::qwen4_35b_megakernel_program_fingerprint(dctx);
+            check(shelf::qwen4::qwen4_35b_megakernel_graph_compatible(dctx, fp_valid),
                   "Int8W32 embed_tokens accepted by graph_compatible");
-            auto r_i8 = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, dctx, stream);
+            auto r_i8 = shelf::qwen4::try_qwen4_35b_megakernel(dctx, stream);
             check(r_i8.ok() && r_i8.value(), "Int8W32 embed_tokens runs in megakernel");
             check(hipStreamSynchronize(stream) == hipSuccess, "sync after Int8W32 embed eligibility test");
 
@@ -188,11 +187,11 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
                 mutator(bad_weights[0]);
                 dctx.weights = bad_weights.data();
                 const uint64_t bad_fp =
-                    shelf::qwen4::qwen4_35b_megakernel_program_fingerprint(empty_prog, dctx);
+                    shelf::qwen4::qwen4_35b_megakernel_program_fingerprint(dctx);
                 check(!shelf::qwen4::qwen4_35b_megakernel_graph_compatible(
-                          empty_prog, dctx, bad_fp),
+                          dctx, bad_fp),
                       msg);
-                auto bad_r = shelf::qwen4::try_qwen4_35b_megakernel(empty_prog, dctx, stream);
+                auto bad_r = shelf::qwen4::try_qwen4_35b_megakernel(dctx, stream);
                 check(bad_r.ok() && !bad_r.value(), msg);
             };
             expect_i8_reject([](auto& s) { s.payload.block.codes = nullptr; }, "Int8W32 null codes rejected");

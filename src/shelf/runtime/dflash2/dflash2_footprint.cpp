@@ -5,7 +5,7 @@
 #include <shelf/runtime/spec/spec_decode.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/runtime/batch/device_batch_context.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 #include <shelf/kernels/dflash2/batch.h>
 #include <shelf/kernels/dflash2/topk.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>

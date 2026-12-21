@@ -8,7 +8,7 @@
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/loop_gate.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 
 #include <cstdint>
 #include <span>

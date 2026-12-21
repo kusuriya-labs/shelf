@@ -110,7 +110,6 @@ RunTrace run_sequence(
     CHECK(ex_res.ok());
     rt::Executor ex = ex_res.release();
     CHECK(ex.direct_only);
-    CHECK(ex.program_set.programs[0].dispatches.empty());
 
     auto seq_res = st::create_paged_sequence_state(slots, gdn, kv, 128u, stream);
     CHECK(seq_res.ok());
@@ -233,7 +232,6 @@ void test_hunyuan_dense(hipStream_t stream) {
 
     auto def_direct = shelf::hunyuan_dense::build_model_definition(c, w, ecfg, exl3);
     CHECK(def_direct.ok());
-    CHECK(def_direct.value().input.lowered.graph.nodes.empty());
     const RunTrace direct = run_sequence(def_direct.release(), 2u, 2u, 128u, stream);
     std::printf("hunyuan_dense direct-only: tokens=[%d,%d,%d,%d] PASS\n",
                 direct.step_tokens[0], direct.step_tokens[1],
@@ -296,7 +294,6 @@ void test_plamo3(hipStream_t stream, bool split_projections) {
 
     auto def_direct = shelf::plamo3::build_model_definition(c, w, ecfg, exl3);
     CHECK(def_direct.ok());
-    CHECK(def_direct.value().input.lowered.graph.nodes.empty());
     const RunTrace direct = run_sequence(def_direct.release(), 2u, 1u, 128u, stream);
     std::printf("plamo3 %s direct-only: tokens=[%d,%d,%d,%d] PASS\n",
                 split_projections ? "split" : "fused",
@@ -359,7 +356,6 @@ void test_muse_glimmer(hipStream_t stream) {
 
     auto def_direct = shelf::muse_glimmer::build_model_definition(c, w, ecfg, exl3);
     CHECK(def_direct.ok());
-    CHECK(def_direct.value().input.lowered.graph.nodes.empty());
     const RunTrace direct = run_sequence(def_direct.release(), 2u, 2u, 128u, stream);
     std::printf("muse_glimmer direct-only: tokens=[%d,%d,%d,%d] PASS\n",
                 direct.step_tokens[0], direct.step_tokens[1],

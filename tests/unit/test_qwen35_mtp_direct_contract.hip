@@ -118,7 +118,6 @@ int main() {
         check(plan.ok(), std::string("mtp plan_executor ok: ") + (plan.ok() ? "" : plan.status().message()));
         if (plan.ok()) {
             check(plan.value().direct_only, "mtp plan is direct_only");
-            check(plan.value().program_set.programs[0].dispatches.empty(), "mtp no IR dispatches");
         }
     }
 

@@ -15,7 +15,7 @@
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 
 #include <hip/hip_runtime.h>
 

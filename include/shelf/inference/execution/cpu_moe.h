@@ -6,7 +6,7 @@
 #include <shelf/core/status.h>
 #include <shelf/kernels/cpu/moe.h>
 #include <shelf/kernels/fused/moe/cpu_doorbell.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <thread>
 #include <vector>
 

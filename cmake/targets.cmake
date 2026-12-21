@@ -406,10 +406,7 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/continuous_batcher.cpp
     src/shelf/runtime/prefix_cache.cpp
     src/shelf/runtime/kv_tier_adapter.cpp
-    src/shelf/runtime/graph/primitive_graph.cpp
     src/shelf/runtime/stream_bridge.cpp
-    src/shelf/runtime/program/program.cpp
-    src/shelf/runtime/program/program_pass.cpp
     src/shelf/runtime/tp/parallel_topology.cpp
     src/shelf/runtime/tp/sequence_mirrors.cpp
     src/shelf/runtime/tp/tensor_parallel.cpp
@@ -552,10 +549,9 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/launch_boundary.hip
     src/shelf/inference/execution/launch_boundary_fast.hip
     src/shelf/inference/execution/launch_final_rotate.hip
-    src/shelf/inference/execution/elementwise_dispatch.hip
+    src/shelf/inference/execution/execution_context.hip
     src/shelf/inference/execution/gemm_lt.hip
     src/shelf/inference/execution/fp8_ptpc_dispatch.hip
-    src/shelf/inference/execution/embedding_dispatch.hip
     src/shelf/inference/execution/gdn_conv_dispatch.hip
     src/shelf/inference/execution/gdn_recurrence_dispatch.hip
     src/shelf/inference/execution/kv_append_dispatch.hip
@@ -564,13 +560,10 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/looped_qwen_dispatch.hip
     src/shelf/inference/execution/ple_dispatch.hip
     src/shelf/inference/execution/qsa_dispatch.hip
-    src/shelf/inference/execution/l2_normalize_dispatch.hip
     src/shelf/inference/execution/optimized_dispatch.hip
     src/shelf/inference/execution/paged_attention_dispatch.hip
     src/shelf/inference/execution/physical_launch.hip
-    src/shelf/inference/execution/program_executor.hip
     src/shelf/inference/execution/weight_slot_validation.cpp
-    src/shelf/inference/execution/rope_dispatch.hip
     src/shelf/inference/execution/sampling_dispatch.hip
 )
 target_compile_features(shelf_inference_execution PRIVATE cxx_std_20)
@@ -880,7 +873,7 @@ shelf_set_hip_archs(shelf_qwen35_runtime)
 if(SHELF_HIP_GRAPH)
     set_source_files_properties(
         src/shelf/inference/execution/direct_ops.hip
-        src/shelf/inference/execution/program_executor.hip
+        src/shelf/inference/execution/execution_context.hip
         src/shelf/runtime/dflash2/executor.hip
         src/shelf/runtime/tp/hip_peer_tp_transport.hip
         src/shelf/runtime/executor.hip

@@ -22,7 +22,7 @@
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/kernels/types/grouped_row_shape.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
-#include <shelf/runtime/program/moe_plan_scratch.h>
+#include <shelf/runtime/execution/moe_plan_scratch.h>
 
 #include <memory>
 #include <mutex>

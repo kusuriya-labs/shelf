@@ -20,7 +20,7 @@
 #include <shelf/components/sampling/ja_langmix_guard.h>
 #include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/spec/online_ngram.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/components/spec/spec_sampling_coupling.h>
 #include <shelf/runtime/spec/spec_verify_options.h>
 #include <shelf/runtime/tp/tp_execution.h>
@@ -48,10 +48,8 @@ namespace mcu = ::shelf::runtime::gpu_mcu;
 namespace krn = ::shelf::kernel;
 namespace rt_ns = ::shelf::runtime;
 namespace mtp_ns = ::shelf::runtime::mtp;
-using rt_ns::DispatchBinding;
 using rt_ns::Executor;
 using rt_ns::KernelId;
-using rt_ns::Program;
 using rt_ns::StaticParameterSlot;
 using rt_ns::WeightSlot;
 

@@ -6,9 +6,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/core/gpu/cleanup.h>
-#include <shelf/runtime/program/program.h>
-#include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/runtime/graph/primitive_node.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
 #include <shelf/inference/execution/selectors/gdn_conv_selector.h>

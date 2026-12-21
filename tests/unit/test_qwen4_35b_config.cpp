@@ -27,7 +27,6 @@
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
 #include <shelf/quantization/ngram/ngram.h>
-#include <shelf/runtime/graph/primitive_graph.h>
 
 #include <bit>
 #include <cstdint>

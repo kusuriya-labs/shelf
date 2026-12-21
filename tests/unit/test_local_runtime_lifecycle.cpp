@@ -1,7 +1,5 @@
 #include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/local_runtime.h>
-#include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/runtime/graph/primitive_node.h>
 
 #include <cstdio>
 #include <string>
@@ -23,18 +21,8 @@ void check(bool cond, const std::string& what) {
     }
 }
 
-rt::PrimitiveGraph silu_graph() {
-    rt::PrimitiveGraph graph;
-    const auto in = graph.alloc_value(64, rt::ValueDType::BF16, rt::ValueRowDomain::TOKEN_ROWS);
-    const auto out = graph.alloc_value(64, rt::ValueDType::BF16, rt::ValueRowDomain::TOKEN_ROWS);
-    graph.external_inputs.push_back(in);
-    graph.external_outputs.push_back(out);
-    rt::SiLUNode node{};
-    node.shape = rt::RowwiseShapeKey{64};
-    auto& graph_node = graph.add_node(node);
-    graph_node.inputs = {in};
-    graph_node.outputs = {out};
-    return graph;
+shelf::Status noop_direct_run(void*, shelf::execution::HostExecutionContext&, hipStream_t) {
+    return shelf::Status::make_ok();
 }
 
 rt::ModelDefinition make_definition() {
@@ -42,7 +30,9 @@ rt::ModelDefinition make_definition() {
     definition.input.model.geometry.hidden_size = 64;
     definition.input.model.geometry.vocab_size = 128;
     definition.input.model.geometry.num_layers = 2;
-    definition.input.lowered.graph = silu_graph();
+    definition.config.direct_forward.plan_spec.external_input_count = 1u;
+    definition.config.direct_forward.plan_spec.external_output_count = 1u;
+    definition.config.direct_forward.run = &noop_direct_run;
     definition.config.max_batch_rows = 16;
     definition.config.max_scheduled_requests = 2;
     definition.config.max_scheduled_output_rows = 2;
