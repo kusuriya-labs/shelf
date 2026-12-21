@@ -818,19 +818,19 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/runner.cpp
     src/shelf/models/common/direct_ops.hip
     src/shelf/models/hunyuan_dense/model/config.cpp
-    src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp
+    src/shelf/models/hunyuan_dense/model/direct_forward.hip
     src/shelf/models/hunyuan_dense/model/decode_dispatch.hip
     src/shelf/models/hunyuan_dense/kernels/decode.hip
     src/shelf/models/hunyuan_dense/model/executor_definition.cpp
     src/shelf/models/hunyuan_dense/weights/model_weights.cpp
     src/shelf/models/hunyuan_dense/runner.hip
     src/shelf/models/muse_glimmer/model/config.cpp
-    src/shelf/models/muse_glimmer/model/lower_to_primitives.cpp
+    src/shelf/models/muse_glimmer/model/direct_forward.hip
     src/shelf/models/muse_glimmer/model/executor_definition.cpp
     src/shelf/models/muse_glimmer/weights/model_weights.cpp
     src/shelf/models/muse_glimmer/runner.hip
     src/shelf/models/plamo3/model/config.cpp
-    src/shelf/models/plamo3/model/lower_to_primitives.cpp
+    src/shelf/models/plamo3/model/direct_forward.hip
     src/shelf/models/plamo3/model/megakernel_dispatch.hip
     src/shelf/models/plamo3/kernels/megakernel.hip
     src/shelf/models/plamo3/model/executor_definition.cpp

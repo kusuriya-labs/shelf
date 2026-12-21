@@ -1,5 +1,5 @@
 #include <shelf/models/plamo3/model/executor_definition.h>
-#include <shelf/models/plamo3/model/lower_to_primitives.h>
+#include <shelf/models/plamo3/model/direct_forward.h>
 #include <shelf/models/plamo3/model/megakernel_dispatch.h>
 #include <shelf/models/plamo3/kernels/megakernel.h>
 
@@ -9,8 +9,12 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     const Config& config, const ModelWeights& weights,
     const shelf::runtime::ExecutorConfig& executor_config,
     const shelf::weights::Exl3LinearShape& exl3_linear_shape) {
-    auto lowered = lower_to_primitives(config, weights);
-    if (!lowered.ok()) return lowered.status();
+    auto direct = build_direct_forward(
+        config, weights, executor_config.max_batch_rows,
+        executor_config.max_scheduled_output_rows != 0u
+            ? executor_config.max_scheduled_output_rows
+            : executor_config.max_scheduled_requests);
+    if (!direct.ok()) return direct.status();
 
     shelf::runtime::ModelDefinition definition;
     auto& input = definition.input;
@@ -18,7 +22,8 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     input.model.geometry.vocab_size = config.vocab_size;
     input.model.geometry.num_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
     input.model.embed_tokens = &weights.embed_tokens;
-    input.lowered = lowered.release();
+    input.lowered.weights = std::move(direct.value().weights);
+    input.lowered.parameters = std::move(direct.value().parameters);
 
     auto& resolved = definition.config;
     resolved = executor_config;
@@ -49,9 +54,10 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.kv.kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
     resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
     resolved.gdn_key_heads = 16u;
+    resolved.direct_forward = std::move(direct.value().hooks);
     resolved.stop_tokens = {1, 16};
     resolved.custom_decode.dispatch_tag = 1u;
-    resolved.custom_decode.whole_program_dispatch = &::shelf::plamo3::try_plamo3_megakernel;
+    resolved.custom_decode.whole_program_dispatch = &::shelf::plamo3::try_plamo3_megakernel_direct;
     resolved.custom_decode.whole_program_eligible = &::shelf::plamo3::plamo3_megakernel_eligible;
     resolved.custom_decode.restrict_graph_to_single_decode = true;
     resolved.custom_decode.single_decode_graph_max_visible = ::shelf::kernel::kPlamo3MaxVisible;

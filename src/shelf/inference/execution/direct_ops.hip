@@ -348,6 +348,22 @@ Status direct_scale_bf16(
     return Status::make_ok();
 }
 
+Status direct_scale_bf16_to_f32(
+    const ::shelf::bf16_t* input, uint32_t input_row_stride,
+    float* output, uint32_t output_row_stride,
+    uint32_t rows, uint32_t features, float scale, hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    const hipError_t herr = ::shelf::kernel::launch_scale_bf16_f32(
+        input, input_row_stride, output, output_row_stride, rows, features, scale, stream);
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct scale bf16->f32 launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    }
+    record_physical_launch(1);
+    record_optimized_op();
+    return Status::make_ok();
+}
+
 Status direct_split_bf16(
     const ::shelf::bf16_t* input, uint32_t input_row_stride,
     ::shelf::bf16_t* out0, uint32_t out0_row_stride,

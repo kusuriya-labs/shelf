@@ -259,6 +259,7 @@ Status build_host_execution_context(
     ctx.weights = executor.host_weight_slots.data();
     ctx.device_weights = executor.host_weight_table;
     ctx.custom_decode_cache = &executor.custom_decode_cache;
+    ctx.direct_model_state = executor.config.direct_forward.state.get();
     ctx.tp_rank = executor.config.tp != nullptr ? executor.config.tp->tp_rank
                                                 : static_cast<uint32_t>(executor.tp_rank);
     ctx.tp_size = executor.config.tp != nullptr ? executor.config.tp->tp_size : 1u;

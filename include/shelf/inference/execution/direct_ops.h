@@ -259,6 +259,16 @@ Status direct_scale_bf16(
     float scale,
     hipStream_t stream);
 
+Status direct_scale_bf16_to_f32(
+    const ::shelf::bf16_t* input,
+    uint32_t input_row_stride,
+    float* output,
+    uint32_t output_row_stride,
+    uint32_t rows,
+    uint32_t features,
+    float scale,
+    hipStream_t stream);
+
 Status direct_split_bf16(
     const ::shelf::bf16_t* input,
     uint32_t input_row_stride,

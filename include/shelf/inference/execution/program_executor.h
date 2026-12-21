@@ -472,6 +472,7 @@ struct HostExecutionContext {
     ::shelf::state::QsaKeyStatePoolDeviceView prefix_capture_qsa{};
     ::shelf::kernel::PleConvStateView prefix_capture_ple_conv{};
     void** custom_decode_cache = nullptr;
+    void* direct_model_state = nullptr;
     ::shelf::cvec::CvecDeviceView cvec{};
 
     const ::shelf::runtime::WeightSlot* device_weight_table() const {

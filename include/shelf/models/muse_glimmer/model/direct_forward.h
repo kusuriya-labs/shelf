@@ -1,0 +1,71 @@
+#pragma once
+
+#include <shelf/core/status.h>
+#include <shelf/models/muse_glimmer/model/config.h>
+#include <shelf/models/muse_glimmer/weights/model_weights.h>
+#include <shelf/runtime/executor.h>
+#include <shelf/runtime/rope_profile.h>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace shelf::muse_glimmer {
+
+struct DirectLayerSlots {
+    std::uint32_t input_layernorm = 0u;
+    std::uint32_t q_proj = 0u;
+    std::uint32_t k_proj = 0u;
+    std::uint32_t v_proj = 0u;
+    std::uint32_t attn_gate_proj = 0u;
+    std::uint32_t o_proj = 0u;
+    std::uint32_t post_attention_layernorm = 0u;
+    std::uint32_t pre_feedforward_layernorm = 0u;
+    std::uint32_t mlp_gate_proj = 0u;
+    std::uint32_t mlp_up_proj = 0u;
+    std::uint32_t mlp_down_proj = 0u;
+    std::uint32_t post_feedforward_layernorm = 0u;
+    std::uint32_t sliding_window = 0u;
+    std::uint32_t rope_table_index = 0u;
+    float rope_theta = 0.0f;
+    bool apply_rope = false;
+};
+
+struct DirectModelState {
+    std::uint32_t hidden_size = 0u;
+    std::uint32_t head_dim = 0u;
+    std::uint32_t num_attention_heads = 0u;
+    std::uint32_t num_key_value_heads = 0u;
+    std::uint32_t q_features = 0u;
+    std::uint32_t kv_features = 0u;
+    std::uint32_t intermediate_size = 0u;
+    std::uint32_t vocab_size = 0u;
+    std::uint32_t lm_head_rows = 0u;
+    float rms_norm_eps = 1e-5f;
+    float post_norm_eps = 1e-8f;
+    float sm_scale = 0.0f;
+    float output_multiplier = 1.0f;
+    float final_logit_softcapping = 0.0f;
+    std::uint32_t embed_weight = 0u;
+    std::uint32_t final_norm_param = 0u;
+    std::uint32_t lm_head_weight = 0u;
+    std::size_t workspace_bytes = 0u;
+    std::vector<std::uint32_t> hidden_taps;
+    std::vector<DirectLayerSlots> layers;
+};
+
+struct DirectBuildResult {
+    std::vector<shelf::runtime::WeightSlot> weights;
+    std::vector<shelf::runtime::StaticParameterSlot> parameters;
+    std::vector<shelf::runtime::EffectiveRopeProfile> rope_profiles;
+    shelf::runtime::DirectForwardHooks hooks;
+};
+
+Result<DirectBuildResult> build_direct_forward(
+    const Config& config,
+    const ModelWeights& weights,
+    std::span<const std::uint32_t> hidden_taps,
+    std::uint32_t max_batch_rows,
+    std::uint32_t max_output_rows);
+
+}

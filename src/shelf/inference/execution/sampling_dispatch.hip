@@ -114,7 +114,8 @@ constexpr OptimizedLaunchResult kNone{OptimizedLaunchKind::NotApplicable};
 
 Result<OptimizedLaunchResult> run_sampling_f32(
     float* logits, uint32_t logits_row_stride, uint32_t vocab,
-    int32_t* sampled_out, HostExecutionContext& ctx, hipStream_t stream) {
+    int32_t* sampled_out, HostExecutionContext& ctx, hipStream_t stream,
+    bool allow_generic_fallback) {
     if (logits == nullptr || sampled_out == nullptr || vocab == 0u ||
         logits_row_stride < vocab) {
         return kNone;
@@ -134,7 +135,7 @@ Result<OptimizedLaunchResult> run_sampling_f32(
     in.dtype = ValueDType::F32;
     in.row_domain = ValueRowDomain::OUTPUT_ROWS;
 
-    const SamplingChoice choice = sampling_choice(ctx, vocab);
+    SamplingChoice choice = sampling_choice(ctx, vocab);
     bool has_token_bitmask = false;
     for (uint32_t i = 0; i < ctx.staged_request_count; ++i) {
         if (ctx.staged_requests[i].sampling.token_bitmask != nullptr) {
@@ -147,24 +148,37 @@ Result<OptimizedLaunchResult> run_sampling_f32(
         }
     }
     if (choice.implementation == SamplingImplementation::Correctness) {
-        if (has_token_bitmask)
-            return Status::unsupported("token bitmask requires optimized sampling", __FILE__, __LINE__);
-        if (::shelf::runtime::logit_bias_applies_to_vocab(vocab))
-            return Status::unsupported("logit bias file requires optimized sampling", __FILE__, __LINE__);
-        return kNone;
+        if (allow_generic_fallback) {
+            choice.implementation = ctx.actual_stochastic_outputs != 0u
+                ? SamplingImplementation::StochasticSingleBlock
+                : SamplingImplementation::SingleBlock;
+            choice.partitions = 0u;
+        } else {
+            if (has_token_bitmask)
+                return Status::unsupported("token bitmask requires optimized sampling", __FILE__, __LINE__);
+            if (::shelf::runtime::logit_bias_applies_to_vocab(vocab))
+                return Status::unsupported("logit bias file requires optimized sampling", __FILE__, __LINE__);
+            return kNone;
+        }
     }
     if (choice.implementation == SamplingImplementation::StochasticRadixTopK) {
         if (ctx.stochastic_topk_ids == nullptr || ctx.stochastic_topk_logits == nullptr ||
             ctx.stochastic_topk_scratch == nullptr ||
             ctx.stochastic_topk_scratch_bytes == 0u ||
-            ctx.stochastic_topk_partitions == 0u || ctx.stochastic_top_k == 0u)
-            return kNone;
+            ctx.stochastic_topk_partitions == 0u || ctx.stochastic_top_k == 0u) {
+            if (!allow_generic_fallback) return kNone;
+            choice.implementation = SamplingImplementation::StochasticSingleBlock;
+            choice.partitions = 0u;
+        }
     }
     if (choice.implementation == SamplingImplementation::Partitioned) {
         if (ctx.scratch == nullptr ||
             (reinterpret_cast<uintptr_t>(ctx.scratch) &
-             (alignof(::shelf::kernel::ArgMaxPair) - 1u)) != 0u)
-            return kNone;
+             (alignof(::shelf::kernel::ArgMaxPair) - 1u)) != 0u) {
+            if (!allow_generic_fallback) return kNone;
+            choice.implementation = SamplingImplementation::SingleBlock;
+            choice.partitions = 0u;
+        }
     }
     if (has_token_bitmask) {
         const hipError_t err = ::shelf::kernel::launch_apply_token_bitmask_f32(
@@ -334,7 +348,7 @@ Result<OptimizedLaunchResult> resolve_sampling(
     if (b.rotary_dim == 0u || b.rotary_dim > in.feature_count) return kNone;
     return run_sampling_f32(
         static_cast<float*>(in.ptr), in.row_stride, b.rotary_dim,
-        static_cast<int32_t*>(out.ptr), ctx, stream);
+        static_cast<int32_t*>(out.ptr), ctx, stream, false);
 }
 
 }  // namespace
@@ -343,7 +357,8 @@ Status direct_sampling_f32(
     float* logits, uint32_t logits_row_stride, uint32_t vocab_size,
     int32_t* sampled_tokens, HostExecutionContext& ctx, hipStream_t stream) {
     if (ctx.actual_outputs == 0u) return Status::make_ok();
-    auto res = run_sampling_f32(logits, logits_row_stride, vocab_size, sampled_tokens, ctx, stream);
+    auto res = run_sampling_f32(
+        logits, logits_row_stride, vocab_size, sampled_tokens, ctx, stream, true);
     if (!res.ok()) return res.status();
     if (res.value().kind != OptimizedLaunchKind::Launched) {
         return Status::unsupported("direct sampling: unsupported configuration", __FILE__, __LINE__);

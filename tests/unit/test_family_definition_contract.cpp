@@ -1,7 +1,6 @@
 #include <shelf/models/hunyuan_dense/model/executor_definition.h>
-#include <shelf/models/hunyuan_dense/model/lower_to_primitives.h>
+#include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/plamo3/model/executor_definition.h>
-#include <shelf/models/plamo3/model/lower_to_primitives.h>
 #include <shelf/runtime/executor.h>
 
 #include <cstdint>
@@ -101,6 +100,46 @@ shelf::hunyuan_dense::ModelWeights hunyuan_weights(const shelf::hunyuan_dense::C
     return w;
 }
 
+shelf::muse_glimmer::Config muse_config() {
+    shelf::muse_glimmer::Config c;
+    c.num_hidden_layers = 4;
+    c.hidden_size = 6656;
+    c.intermediate_size = 19968;
+    c.num_attention_heads = 32;
+    c.num_key_value_heads = 2;
+    c.head_dim = 128;
+    c.vocab_size = 202048;
+    c.max_position_embeddings = 1048576;
+    c.sliding_window = 2048;
+    c.rms_norm_eps = 1e-5;
+    c.post_norm_eps = 1e-8;
+    c.qk_scale_factor = 3.87;
+    c.output_multiplier = 0.19611613513818404;
+    c.final_logit_softcapping = 20.0;
+    c.rope_theta = 500000.0;
+    c.is_sliding_layer = {1, 1, 1, 0};
+    c.layer_rope_theta = {500000.0, 500000.0, 500000.0, 0.0};
+    return c;
+}
+
+shelf::muse_glimmer::ModelWeights muse_weights(const shelf::muse_glimmer::Config& c) {
+    shelf::muse_glimmer::ModelWeights w;
+    w.layers.resize(c.num_hidden_layers);
+    w.embed_tokens = shape(202048, 6656);
+    w.lm_head = shape(202048, 6656);
+    for (auto& l : w.layers) {
+        l.q_proj = shape(4096, 6656);
+        l.k_proj = shape(256, 6656);
+        l.v_proj = shape(256, 6656);
+        l.attn_gate_proj = shape(4096, 6656);
+        l.o_proj = shape(6656, 4096);
+        l.mlp_gate_proj = shape(19968, 6656);
+        l.mlp_up_proj = shape(19968, 6656);
+        l.mlp_down_proj = shape(6656, 19968);
+    }
+    return w;
+}
+
 rt::ExecutorConfig exec_config() {
     rt::ExecutorConfig config;
     config.max_batch_rows = 16u;
@@ -109,7 +148,7 @@ rt::ExecutorConfig exec_config() {
     return config;
 }
 
-}  // namespace
+}
 
 int main() {
     const rt::ExecutorConfig config = exec_config();
@@ -118,142 +157,66 @@ int main() {
         const auto cfg = plamo_config();
         const auto weights = plamo_weights(cfg);
         shelf::weights::Exl3LinearShape exl3;
-        auto legacy_lowered = shelf::plamo3::lower_to_primitives(cfg, weights);
-        check(legacy_lowered.ok(), "plamo legacy lowering");
-        if (!legacy_lowered.ok()) return 1;
-
-        rt::ExecutorModelInput legacy_input;
-        legacy_input.model.geometry.hidden_size = cfg.hidden_size;
-        legacy_input.model.geometry.vocab_size = cfg.vocab_size;
-        legacy_input.model.geometry.num_layers = static_cast<std::uint32_t>(
-            cfg.num_hidden_layers);
-        legacy_input.model.embed_tokens = &weights.embed_tokens;
-        legacy_input.lowered = legacy_lowered.release();
-
-        rt::ExecutorConfig legacy_config = config;
-        legacy_config.exl3_linear_shape = exl3;
-        rt::EffectiveRopeProfile local;
-        local.theta = cfg.local_rope.theta;
-        local.rotary_dim = static_cast<std::uint32_t>(cfg.head_dim);
-        local.float32_frequencies = true;
-        rt::EffectiveRopeProfile full;
-        full.type = cfg.full_rope.factor > 1.0 ? rt::EffectiveRopeProfile::Type::Yarn
-                                               : rt::EffectiveRopeProfile::Type::Default;
-        full.theta = cfg.full_rope.theta;
-        full.rotary_dim = static_cast<std::uint32_t>(cfg.head_dim);
-        full.factor = cfg.full_rope.factor;
-        full.original_max_position_embeddings =
-            static_cast<std::uint32_t>(cfg.full_rope.original_max_position_embeddings);
-        full.beta_fast = cfg.full_rope.beta_fast;
-        full.beta_slow = cfg.full_rope.beta_slow;
-        full.truncate = cfg.full_rope.truncate;
-        full.float32_frequencies = true;
-        legacy_config.rope_profiles = {local, full};
-        legacy_config.rope.rotary_dim = static_cast<std::uint32_t>(cfg.head_dim);
-        legacy_config.rope.legacy_theta = static_cast<float>(cfg.local_rope.theta);
-        legacy_config.kv.head_dim = static_cast<std::uint32_t>(cfg.head_dim);
-        legacy_config.kv.kv_heads = static_cast<std::uint32_t>(cfg.num_key_value_heads);
-        legacy_config.kv.num_attention_layers = static_cast<std::uint32_t>(
-            cfg.num_hidden_layers);
-        legacy_config.gdn_key_heads = 16u;
-        legacy_config.stop_tokens = {1, 16};
-        legacy_config.custom_decode.dispatch_tag = 1u;
-        legacy_config.custom_decode.restrict_graph_to_single_decode = true;
-
-        auto legacy = rt::plan_executor(std::move(legacy_input), 2u, legacy_config);
-        check(legacy.ok(), "plamo legacy plan");
         auto definition = shelf::plamo3::build_model_definition(cfg, weights, config, exl3);
         check(definition.ok(), "plamo definition");
-        if (!legacy.ok() || !definition.ok()) {
-            if (!legacy.ok()) std::printf("legacy: %s\n", legacy.status().message().c_str());
-            if (!definition.ok())
-                std::printf("definition: %s\n", definition.status().message().c_str());
-            return 1;
-        }
+        if (!definition.ok()) return 1;
+        check(definition.value().config.direct_forward.active(), "plamo direct_forward active");
+        check(definition.value().input.lowered.graph.nodes.empty(), "plamo graph empty");
         check(definition.value().config.custom_decode.whole_program_dispatch != nullptr,
               "plamo megakernel hook installed");
         check(definition.value().config.custom_decode.restrict_graph_to_single_decode,
               "plamo hip graph policy");
-        check(legacy.value().config.rope_profiles.size() ==
-                  definition.value().config.rope_profiles.size(),
-              "plamo rope profile count");
+        check(definition.value().config.rope_profiles.size() == 2u, "plamo rope profile count");
         auto unified = rt::plan_executor(std::move(definition.value()), 2u);
         check(unified.ok(), "plamo definition plan");
-        if (!unified.ok()) {
-            std::printf("unified: %s\n", unified.status().message().c_str());
-            return 1;
-        }
-        check(legacy.value().arena_bytes == unified.value().arena_bytes, "plamo arena bytes");
-        check(legacy.value().logits_width == unified.value().logits_width,
-              "plamo logits width");
-        check(legacy.value().rope_table_count == unified.value().rope_table_count,
-              "plamo rope table count");
-        check(legacy.value().program_set.programs[0].dispatches.size() ==
-                  unified.value().program_set.programs[0].dispatches.size(),
-              "plamo dispatch count");
+        if (!unified.ok()) return 1;
+        check(unified.value().direct_only, "plamo direct_only plan");
+        check(unified.value().program_set.programs[0].dispatches.empty(), "plamo program_set empty");
+        check(unified.value().arena_bytes > 0u, "plamo arena bytes");
+        check(unified.value().logits_width == cfg.vocab_size, "plamo logits width");
+        check(unified.value().rope_table_count == 2u, "plamo rope table count");
     }
 
     {
         const auto cfg = hunyuan_config();
         const auto weights = hunyuan_weights(cfg);
         shelf::weights::Exl3LinearShape exl3;
-        auto profile = shelf::hunyuan_dense::resolve_rope_profile(cfg);
-        check(profile.ok(), "hunyuan rope profile");
-        auto legacy_lowered = shelf::hunyuan_dense::lower_to_primitives(cfg, weights);
-        check(legacy_lowered.ok(), "hunyuan legacy lowering");
-        if (!profile.ok() || !legacy_lowered.ok()) return 1;
-
-        rt::ExecutorModelInput legacy_input;
-        legacy_input.model.geometry.hidden_size = cfg.hidden_size;
-        legacy_input.model.geometry.vocab_size = cfg.vocab_size;
-        legacy_input.model.geometry.num_layers = static_cast<std::uint32_t>(
-            cfg.num_hidden_layers);
-        legacy_input.model.embed_tokens = &weights.embed_tokens;
-        legacy_input.lowered = legacy_lowered.release();
-
-        rt::ExecutorConfig legacy_config = config;
-        legacy_config.exl3_linear_shape = exl3;
-        legacy_config.rope_profiles = {profile.value()};
-        legacy_config.rope.rotary_dim = static_cast<std::uint32_t>(cfg.head_dim);
-        legacy_config.rope.legacy_theta = static_cast<float>(cfg.rope_theta);
-        legacy_config.kv.head_dim = static_cast<std::uint32_t>(cfg.head_dim);
-        legacy_config.kv.kv_heads = static_cast<std::uint32_t>(cfg.num_key_value_heads);
-        legacy_config.kv.num_attention_layers = static_cast<std::uint32_t>(
-            cfg.num_hidden_layers);
-        legacy_config.gdn_key_heads = 16u;
-        legacy_config.stop_tokens = cfg.stop_tokens;
-        legacy_config.custom_decode.layer_dispatch = nullptr;
-
-        auto legacy = rt::plan_executor(std::move(legacy_input), 2u, legacy_config);
-        check(legacy.ok(), "hunyuan legacy plan");
-        auto definition =
-            shelf::hunyuan_dense::build_model_definition(cfg, weights, config, exl3);
+        auto definition = shelf::hunyuan_dense::build_model_definition(cfg, weights, config, exl3);
         check(definition.ok(), "hunyuan definition");
-        if (!legacy.ok() || !definition.ok()) {
-            if (!legacy.ok()) std::printf("legacy: %s\n", legacy.status().message().c_str());
-            if (!definition.ok())
-                std::printf("definition: %s\n", definition.status().message().c_str());
-            return 1;
-        }
-        check(legacy.value().config.stop_tokens == definition.value().config.stop_tokens,
-              "hunyuan stop tokens");
-        check(definition.value().config.custom_decode.layer_dispatch != nullptr,
-              "hunyuan decode fusion hook installed");
+        if (!definition.ok()) return 1;
+        check(definition.value().config.direct_forward.active(), "hunyuan direct_forward active");
+        check(definition.value().input.lowered.graph.nodes.empty(), "hunyuan graph empty");
+        check(definition.value().config.stop_tokens == cfg.stop_tokens, "hunyuan stop tokens");
+        check(definition.value().config.custom_decode.whole_program_dispatch != nullptr,
+              "hunyuan megakernel hook installed");
+        check(definition.value().config.custom_decode.layer_dispatch == nullptr,
+              "hunyuan legacy layer_dispatch removed");
         auto unified = rt::plan_executor(std::move(definition.value()), 2u);
         check(unified.ok(), "hunyuan definition plan");
-        if (!unified.ok()) {
-            std::printf("unified: %s\n", unified.status().message().c_str());
-            return 1;
-        }
-        check(legacy.value().arena_bytes == unified.value().arena_bytes,
-              "hunyuan arena bytes");
-        check(legacy.value().logits_width == unified.value().logits_width,
-              "hunyuan logits width");
-        check(legacy.value().rope_table_count == unified.value().rope_table_count,
-              "hunyuan rope table count");
-        check(legacy.value().program_set.programs[0].dispatches.size() ==
-                  unified.value().program_set.programs[0].dispatches.size(),
-              "hunyuan dispatch count");
+        if (!unified.ok()) return 1;
+        check(unified.value().direct_only, "hunyuan direct_only plan");
+        check(unified.value().program_set.programs[0].dispatches.empty(), "hunyuan program_set empty");
+        check(unified.value().arena_bytes > 0u, "hunyuan arena bytes");
+        check(unified.value().logits_width == cfg.vocab_size, "hunyuan logits width");
+        check(unified.value().rope_table_count == 1u, "hunyuan rope table count");
+    }
+
+    {
+        const auto cfg = muse_config();
+        const auto weights = muse_weights(cfg);
+        shelf::weights::Exl3LinearShape exl3;
+        auto definition = shelf::muse_glimmer::build_model_definition(cfg, weights, config, exl3);
+        check(definition.ok(), "muse definition");
+        if (!definition.ok()) return 1;
+        check(definition.value().config.direct_forward.active(), "muse direct_forward active");
+        check(definition.value().input.lowered.graph.nodes.empty(), "muse graph empty");
+        auto unified = rt::plan_executor(std::move(definition.value()), 2u);
+        check(unified.ok(), "muse definition plan");
+        if (!unified.ok()) return 1;
+        check(unified.value().direct_only, "muse direct_only plan");
+        check(unified.value().program_set.programs[0].dispatches.empty(), "muse program_set empty");
+        check(unified.value().logits_width == cfg.vocab_size, "muse logits width");
+        check(unified.value().rope_table_count == 1u, "muse rope table count");
     }
 
     std::printf("test_family_definition_contract: %s\n", g_failed == 0 ? "PASS" : "FAIL");
