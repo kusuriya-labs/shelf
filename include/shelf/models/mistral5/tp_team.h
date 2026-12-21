@@ -3,12 +3,14 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/residency.h>
+#include <shelf/runtime/spec_sampling_coupling.h>
 
 #include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -213,6 +215,29 @@ hipError_t launch_gather_logits(
     float* dst, const float* src, std::uint32_t rows, std::uint32_t row_offset,
     std::uint32_t src_rows, std::uint32_t dst_rows, std::uint32_t vocab,
     std::uint32_t local_vocab, std::uint32_t vocab_offset, hipStream_t stream);
+
+struct TopPDistributedRankView {
+    int device_id = 0;
+    hipStream_t stream = nullptr;
+    const float* logits = nullptr;
+    std::uint32_t local_vocab = 0u;
+    std::uint32_t vocab_offset = 0u;
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0u;
+    void* host_staging = nullptr;
+    std::size_t host_staging_bytes = 0u;
+};
+
+Status sample_rows_top_p_distributed(
+    std::span<const TopPDistributedRankView> ranks,
+    TpTeam* team,
+    std::uint32_t rows,
+    std::uint32_t vocab_size,
+    std::span<const scheduling::SamplingConfig> samplings,
+    std::span<const std::uint64_t> sample_indices,
+    std::span<std::int32_t> out_tokens,
+    std::span<const float> precomputed_lmax = {},
+    std::span<const std::int32_t> precomputed_first_id = {});
 
 // Single-GPU parity & microbenchmark entry point for packed (uint16+fp16, 4 B/entry)
 // vs unpacked (int32+fp32, 8 B/entry) DCP Top-K staging + merge.

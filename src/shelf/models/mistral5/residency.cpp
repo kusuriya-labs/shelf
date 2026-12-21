@@ -899,6 +899,11 @@ Status allocate_workspace(
     st = alloc_b(M * std::max<std::size_t>(D, cfg.moe.expert_latent_dim), ws.tp_reduce_buf); if (!st.ok()) return st;
     st = alloc_f(M, ws.tp_argmax_vals); if (!st.ok()) return st;
     st = alloc_i(M, ws.tp_argmax_ids); if (!st.ok()) return st;
+    {
+        auto tp_s = alloc_typed<std::uint8_t>(arena, kMistral5TopPScratchBytes);
+        if (!tp_s.ok()) return tp_s.status();
+        ws.top_p_scratch = tp_s.value();
+    }
     return Status::make_ok();
 }
 
@@ -1180,6 +1185,7 @@ RankVramBreakdown estimate_rank_vram_breakdown(
             (tp.local_expert_hidden * 2u + config.moe.expert_latent_dim * 2u + moe_act_stride + 64u);
     }
     ws_est += static_cast<std::size_t>(logits_rows) * tp.local_vocab_size * sizeof(float);
+    ws_est += kMistral5TopPScratchBytes;
     const bool mtp_active = include_mtp_kv && config.mtp.enabled && config.mtp.n_layers > 0u;
     const bool has_index = config.dsa.enabled || (mtp_active && config.mtp.dsa.enabled);
     const std::size_t topk = std::min(max_seq_len, std::max(
@@ -1428,6 +1434,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
     res->p2p_signal_flags.resize(tp_size, nullptr);
     res->p2p_epoch_counters.resize(tp_size, nullptr);
     res->host_reduce_staging.resize(tp_size, nullptr);
+    res->host_top_p_staging.resize(tp_size, nullptr);
     if (res->dcp_enabled) {
         res->dcp_p2p_q_bufs.resize(tp_size, nullptr);
         res->dcp_p2p_o_bufs.resize(tp_size, nullptr);
@@ -1730,6 +1737,18 @@ Result<std::unique_ptr<Residency>> Residency::load(
                 return Status::hip_error("mistral5: zero exl3_decode_ctl failed",
                                          hipGetErrorString(ctl_err), __FILE__, __LINE__);
             }
+        }
+
+        {
+            void* tp_hp = nullptr;
+            const hipError_t tp_herr = hipHostMalloc(
+                &tp_hp, kMistral5TopPHostStagingBytes, hipHostMallocDefault);
+            if (tp_herr != hipSuccess) {
+                (void)res->shutdown();
+                return Status::hip_error("mistral5: hipHostMalloc top_p staging failed",
+                                         hipGetErrorString(tp_herr), __FILE__, __LINE__);
+            }
+            res->host_top_p_staging[r] = tp_hp;
         }
 
         if (tp_size > 1u) {
@@ -2101,6 +2120,7 @@ Status Residency::shutdown() noexcept {
         abort_host = nullptr;
     }
     free_host_vec(host_reduce_staging, "mistral5: hipHostFree staging failed");
+    free_host_vec(host_top_p_staging, "mistral5: hipHostFree top_p staging failed");
     free_host_vec(dcp_host_q_staging, "mistral5: hipHostFree dcp_q failed");
     free_host_vec(dcp_host_o_staging, "mistral5: hipHostFree dcp_o failed");
     free_host_vec(dcp_host_lse_staging, "mistral5: hipHostFree dcp_lse failed");

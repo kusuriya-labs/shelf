@@ -54,6 +54,8 @@ inline constexpr std::uint32_t kDsaTopkMultiCtaMaxSplits = 32u;
 inline constexpr std::uint32_t kDsaTopkMultiCtaMaxSlotProduct = 256u;
 inline constexpr std::uint32_t kDsaTopkMultiCtaCandCap = 8192u;
 inline constexpr std::uint32_t kDsaTopkMultiCtaStateWords = 80u;
+inline constexpr std::size_t kMistral5TopPScratchBytes = 512u * 1024u;
+inline constexpr std::size_t kMistral5TopPHostStagingBytes = 160u * 1024u;
 
 inline constexpr std::uint32_t moe_max_group_capacity(
     std::uint32_t rows,
@@ -456,6 +458,7 @@ struct RankWorkspace {
     std::int32_t* tp_argmax_ids = nullptr;
     float* mtp_top2_vals = nullptr;
     std::int32_t* mtp_top2_ids = nullptr;
+    void* top_p_scratch = nullptr;
 };
 
 struct RankResidency {
@@ -521,6 +524,7 @@ struct Residency {
     std::vector<std::uint32_t*> p2p_signal_flags;
     std::vector<std::uint32_t*> p2p_epoch_counters;
     std::vector<bf16_t*> host_reduce_staging;
+    std::vector<void*> host_top_p_staging;
     float* top_p_logits_f32 = nullptr;
     std::uint32_t top_p_logits_rows = 0u;
 
