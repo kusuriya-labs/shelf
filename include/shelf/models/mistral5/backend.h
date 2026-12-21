@@ -249,7 +249,8 @@ private:
         std::span<const scheduling::SamplingConfig> samplings,
         std::span<const std::uint64_t> sample_indices,
         std::span<std::int32_t> out_tokens,
-        std::span<const float> precomputed_lmax = {});
+        std::span<const float> precomputed_lmax = {},
+        std::span<const std::int32_t> precomputed_first_id = {});
     Status sample_rows_gpu_gumbel_coupled_legacy(
         std::uint32_t rows,
         std::span<const scheduling::SamplingConfig> samplings,
@@ -262,8 +263,9 @@ private:
         std::span<const scheduling::SamplingConfig> samplings,
         std::span<const std::uint64_t> sample_indices,
         std::span<std::int32_t> out_tokens,
+        std::span<const float> precomputed_lmax = {},
+        std::span<const std::int32_t> precomputed_first_id = {},
         std::uint32_t row_offset = 0u);
-    Status ensure_top_p_workspace(std::uint32_t rows);
 
     std::unique_ptr<Residency> residency_;
     std::unique_ptr<TpTeam> team_;

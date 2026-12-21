@@ -32,6 +32,8 @@ struct TestDevices {
     Residency res;
     std::array<bool, 2> peer_enabled{};
     std::array<float*, 2> source{};
+    std::array<void*, 2> dist_scratch{};
+    std::array<void*, 2> dist_host_staging{};
     Results* results = nullptr;
 
     void init() {
@@ -53,6 +55,8 @@ struct TestDevices {
             }
             check(hipStreamCreateWithFlags(&rank.stream, hipStreamNonBlocking));
             check(hipMalloc(&source[r], Fixture::source_rows * (width / 2) * sizeof(float)));
+            check(hipMalloc(&dist_scratch[r], kMistral5TopPScratchBytes));
+            check(hipHostMalloc(&dist_host_staging[r], kMistral5TopPHostStagingBytes, hipHostMallocDefault));
         }
         res.p2p_enabled = true;
         check(hipSetDevice(0));
@@ -71,11 +75,14 @@ struct TestDevices {
         for (int r : {1, 0}) {
             if (!ctx.check(hipSetDevice(r) == hipSuccess, "解放するデバイスを選ぶ")) continue;
             if (source[r] && ctx.check(hipFree(source[r]) == hipSuccess, "送信領域を解放する")) source[r] = nullptr;
+            if (dist_scratch[r] && ctx.check(hipFree(dist_scratch[r]) == hipSuccess, "分散 Top-P 領域を解放する")) dist_scratch[r] = nullptr;
+            if (dist_host_staging[r] && ctx.check(hipHostFree(dist_host_staging[r]) == hipSuccess, "分散 Top-P ホスト領域を解放する")) dist_host_staging[r] = nullptr;
             if (r == 0 && results && ctx.check(hipFree(results) == hipSuccess, "抽選結果を解放する")) results = nullptr;
             if (peer_enabled[r] && ctx.check(hipDeviceDisablePeerAccess(1 - r) == hipSuccess,
                                              "テストで有効にした P2P を解除する")) peer_enabled[r] = false;
         }
-        ctx.check(st.ok() && !source[0] && !source[1] && !results && !peer_enabled[0] && !peer_enabled[1],
+        ctx.check(st.ok() && !source[0] && !source[1] && !dist_scratch[0] && !dist_scratch[1] &&
+                  !dist_host_staging[0] && !dist_host_staging[1] && !results && !peer_enabled[0] && !peer_enabled[1],
                   "テスト所有の GPU 領域、ストリーム、追加の P2P 設定の残存がゼロ");
     }
 };
@@ -156,6 +163,35 @@ void verify(shelf_test::TestContext& ctx, TestDevices& devices, TpTeam& team,
               label + " 集約領域の前後の番兵が一致する");
     ctx.check(std::memcmp(data.data() + guard, fixture.logits.data() + offset * width,
                           count * sizeof(float)) == 0, label + " 集約した全要素がビット一致する");
+
+    const std::array<TopPDistributedRankView, 2u> dist_views{{
+        TopPDistributedRankView{
+            0, res.ranks[0].stream, devices.source[0] + static_cast<std::size_t>(offset) * half,
+            half, 0u, devices.dist_scratch[0], kMistral5TopPScratchBytes,
+            devices.dist_host_staging[0], kMistral5TopPHostStagingBytes},
+        TopPDistributedRankView{
+            1, res.ranks[1].stream, devices.source[1] + static_cast<std::size_t>(offset) * half,
+            half, half, devices.dist_scratch[1], kMistral5TopPScratchBytes,
+            devices.dist_host_staging[1], kMistral5TopPHostStagingBytes}
+    }};
+    std::vector<shelf::scheduling::SamplingConfig> dist_cfgs(rows);
+    std::vector<std::uint64_t> dist_sidxs(rows);
+    std::vector<std::int32_t> dist_tokens(rows, -1);
+    for (unsigned i = 0; i < rows; ++i) {
+        dist_cfgs[i] = fixture.configs[(i + offset) % Fixture::valid_rows];
+        dist_sidxs[i] = i + offset;
+    }
+    const auto dist_st = sample_rows_top_p_distributed(
+        dist_views, &team, rows, width, dist_cfgs, dist_sidxs, dist_tokens);
+    if (invalid) {
+        ctx.check(!dist_st.ok(), label + " 分散 Top-P でも不正行を拒否する");
+    } else {
+        ctx.check(dist_st.ok(), label + " 分散 Top-P が成功する");
+        for (unsigned i = 0; i < rows; ++i) {
+            ctx.check(dist_tokens[i] == fixture.tokens[i + offset],
+                      label + " 分散 Top-P が CPU 参照 ID と一致 " + std::to_string(i));
+        }
+    }
 }
 
 void run(shelf_test::TestContext& ctx, TestDevices& devices) {

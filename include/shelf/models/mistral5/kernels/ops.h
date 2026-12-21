@@ -134,9 +134,75 @@ hipError_t launch_argmax_f32(
     std::uint32_t rows,
     std::uint32_t local_vocab,
     std::uint32_t vocab_offset,
-    hipStream_t stream);
+    hipStream_t stream,
+    void* scratch = nullptr,
+    std::size_t scratch_bytes = 0u);
 
 inline constexpr std::uint32_t kMistral5GpuGumbelMaxRows = kMistral5MaxBatchRows;
+inline constexpr std::uint32_t kMistral5TopPCandCap = 256u;
+
+struct RowMaxFirstStatus {
+    float max_val;
+    std::int32_t first_id;
+    std::int32_t status;
+};
+
+struct TopPCandidate {
+    float logit;
+    std::int32_t id;
+};
+
+struct TopPCollectSummary {
+    double z_total;
+    double cand_mass;
+    std::uint32_t cand_count;
+    std::uint32_t finite_count;
+};
+
+struct alignas(16) TopPRowCollectOut {
+    TopPCollectSummary summary;
+    TopPCandidate cands[kMistral5TopPCandCap];
+};
+
+struct TopPCollectBatchParams {
+    float lmax[kMistral5GpuGumbelMaxRows];
+    float temperature[kMistral5GpuGumbelMaxRows];
+    float delta_cap[kMistral5GpuGumbelMaxRows];
+};
+
+struct TopPRadixValBatchParams {
+    std::uint32_t row_map[kMistral5GpuGumbelMaxRows];
+    float lmax[kMistral5GpuGumbelMaxRows];
+    float temperature[kMistral5GpuGumbelMaxRows];
+    std::uint32_t val_prefix[kMistral5GpuGumbelMaxRows];
+    std::uint32_t pass;
+};
+
+struct TopPRadixValHist {
+    double mass[16];
+    std::uint32_t cnt[16];
+    std::uint32_t min_key[16];
+    std::uint32_t max_key[16];
+};
+
+struct TopPRadixIdBatchParams {
+    std::uint32_t row_map[kMistral5GpuGumbelMaxRows];
+    std::uint32_t val_prefix[kMistral5GpuGumbelMaxRows];
+    std::uint32_t id_prefix[kMistral5GpuGumbelMaxRows];
+    std::uint32_t pass;
+};
+
+struct TopPCutoffSampleBatchParams {
+    std::uint32_t row_map[kMistral5GpuGumbelMaxRows];
+    float lmax[kMistral5GpuGumbelMaxRows];
+    std::int32_t first_id[kMistral5GpuGumbelMaxRows];
+    std::uint32_t val_prefix[kMistral5GpuGumbelMaxRows];
+    std::uint32_t id_prefix[kMistral5GpuGumbelMaxRows];
+    float temperature[kMistral5GpuGumbelMaxRows];
+    float min_delta[kMistral5GpuGumbelMaxRows];
+    std::uint64_t seed[kMistral5GpuGumbelMaxRows];
+    std::uint64_t sample_index[kMistral5GpuGumbelMaxRows];
+};
 
 struct GumbelCoupledBatchParams {
     float lmax[kMistral5GpuGumbelMaxRows];
@@ -165,6 +231,60 @@ hipError_t launch_row_max_validate_f32(
     hipStream_t stream,
     void* scratch = nullptr,
     std::size_t scratch_bytes = 0u);
+
+hipError_t launch_row_max_first_validate_f32(
+    const float* logits,
+    RowMaxFirstStatus* out_rows,
+    std::uint32_t rows,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset,
+    hipStream_t stream,
+    void* scratch = nullptr,
+    std::size_t scratch_bytes = 0u);
+
+hipError_t launch_top_p_collect_f32(
+    const float* logits,
+    TopPRowCollectOut* out_rows,
+    std::uint32_t rows,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset,
+    const TopPCollectBatchParams& params,
+    hipStream_t stream,
+    void* scratch,
+    std::size_t scratch_bytes);
+
+hipError_t launch_top_p_radix_val_hist_f32(
+    const float* logits,
+    TopPRadixValHist* out_hists,
+    std::uint32_t active_rows,
+    std::uint32_t local_vocab,
+    const TopPRadixValBatchParams& params,
+    hipStream_t stream,
+    void* scratch,
+    std::size_t scratch_bytes);
+
+hipError_t launch_top_p_radix_id_hist_f32(
+    const float* logits,
+    std::uint32_t* out_counts_256,
+    std::uint32_t active_rows,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset,
+    const TopPRadixIdBatchParams& params,
+    hipStream_t stream,
+    void* scratch,
+    std::size_t scratch_bytes);
+
+hipError_t launch_top_p_sample_cutoff_f32(
+    const float* logits,
+    float* out_vals,
+    std::int32_t* out_ids,
+    std::uint32_t active_rows,
+    std::uint32_t local_vocab,
+    std::uint32_t vocab_offset,
+    const TopPCutoffSampleBatchParams& params,
+    hipStream_t stream,
+    void* scratch,
+    std::size_t scratch_bytes);
 
 hipError_t launch_gumbel_coupled_sample_f32(
     const float* logits,

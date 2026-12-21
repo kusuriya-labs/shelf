@@ -1730,6 +1730,9 @@ Status Executor::run_rank_chunk(
             }
         }
         if (!lm_fused_done) {
+            const std::size_t red_bytes =
+                static_cast<std::size_t>(ws.max_batch_rows) *
+                std::max<std::size_t>(D, cfg.moe.expert_latent_dim) * sizeof(bf16_t);
             if (lm_rows <= ws.logits_max_rows) {
                 st = hip_check(
                     launch_linear_matrix(rr.weights.output_weight, lm_in, ws.logits_f32, true, lm_rows, ws, stream, batch_desc != nullptr),
@@ -1739,7 +1742,8 @@ Status Executor::run_rank_chunk(
                     st = hip_check(
                         launch_argmax_f32(
                             ws.logits_f32, vals, ids,
-                            lm_rows, tp.local_vocab_size, tp.vocab_offset, stream),
+                            lm_rows, tp.local_vocab_size, tp.vocab_offset, stream,
+                            ws.tp_reduce_buf, red_bytes),
                         "mistral5: argmax", __FILE__, __LINE__);
                     if (!st.ok()) return st;
                 }
@@ -1756,7 +1760,8 @@ Status Executor::run_rank_chunk(
                     st = hip_check(
                         launch_argmax_f32(
                             ws.logits_f32, vals + r0, ids + r0,
-                            rc, tp.local_vocab_size, tp.vocab_offset, stream),
+                            rc, tp.local_vocab_size, tp.vocab_offset, stream,
+                            ws.tp_reduce_buf, red_bytes),
                         "mistral5: argmax chunk", __FILE__, __LINE__);
                     if (!st.ok()) return st;
                 }
@@ -2843,11 +2848,12 @@ Status Executor::run_mtp_rank_chunk(
                             ws.tp_reduce_buf, red_bytes, true),
                         "mistral5: mtp top2 batched", __FILE__, __LINE__);
                     if (!st.ok()) return st;
-                } else {
+                } else if (skip_logits_store) {
                     st = hip_check(
                         launch_argmax_f32(
                             ws.logits_f32, ws.batch_argmax->values, ws.batch_argmax->ids,
-                            num_lanes, tp.local_vocab_size, tp.vocab_offset, stream),
+                            num_lanes, tp.local_vocab_size, tp.vocab_offset, stream,
+                            ws.tp_reduce_buf, red_bytes),
                         "mistral5: mtp argmax batched", __FILE__, __LINE__);
                     if (!st.ok()) return st;
                 }
@@ -3238,10 +3244,12 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
     std::span<const scheduling::SamplingConfig> samplings,
     std::span<const std::uint64_t> sample_indices,
     std::span<std::int32_t> out_tokens,
-    std::span<const float> precomputed_lmax) {
+    std::span<const float> precomputed_lmax,
+    std::span<const std::int32_t> precomputed_first_id) {
     if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
         samplings.size() < rows || sample_indices.size() < rows || out_tokens.size() < rows ||
-        (!precomputed_lmax.empty() && precomputed_lmax.size() != rows)) {
+        (!precomputed_lmax.empty() && precomputed_lmax.size() != rows) ||
+        (!precomputed_first_id.empty() && precomputed_first_id.size() != rows)) {
         return Status::invalid_argument("mistral5: invalid GPU sampling batch", __FILE__, __LINE__);
     }
     const auto top_p_row = [&](std::uint32_t r) {
@@ -3255,46 +3263,19 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
         const auto configs = samplings.subspan(start, count);
         const auto indices = sample_indices.subspan(start, count);
         auto tokens = out_tokens.subspan(start, count);
+        const auto lmax_sub = precomputed_lmax.empty()
+            ? precomputed_lmax
+            : precomputed_lmax.subspan(start, count);
+        const auto first_sub = precomputed_first_id.empty()
+            ? precomputed_first_id
+            : precomputed_first_id.subspan(start, count);
         const Status st = top_p
-            ? sample_rows_gpu_top_p(count, configs, indices, tokens, start)
+            ? sample_rows_gpu_top_p(count, configs, indices, tokens, lmax_sub, first_sub, start)
             : sample_rows_gpu_gumbel_coupled_legacy(
-                  count, configs, indices, tokens,
-                  precomputed_lmax.empty() ? precomputed_lmax : precomputed_lmax.subspan(start, count), start);
+                  count, configs, indices, tokens, lmax_sub, start);
         if (!st.ok()) return st;
         start = end;
     }
-    return Status::make_ok();
-}
-
-Status Executor::ensure_top_p_workspace(std::uint32_t rows) {
-    if (residency_->tp_size == 1u) return Status::make_ok();
-    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
-        rows > residency_->ranks[0].ws.max_batch_rows) {
-        return Status::invalid_argument("mistral5: invalid Top-P workspace rows", __FILE__, __LINE__);
-    }
-    if (residency_->top_p_logits_f32 != nullptr && residency_->top_p_logits_rows >= rows) {
-        return Status::make_ok();
-    }
-    RankResidency& rr = residency_->ranks[0];
-    Status st = hip_check(hipSetDevice(rr.device_id), "mistral5: Top-P device select", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    st = hip_check(hipStreamSynchronize(rr.stream), "mistral5: Top-P workspace drain", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    const std::size_t bytes = static_cast<std::size_t>(rows) * residency_->config.vocab_size * sizeof(float);
-    void* allocation = nullptr;
-    const hipError_t alloc_err = hipExtMallocWithFlags(&allocation, bytes, hipDeviceMallocFinegrained);
-    if (alloc_err != hipSuccess) {
-        return Status::hip_error("mistral5: fine-grained Top-P logits allocation failed", hipGetErrorString(alloc_err), __FILE__, __LINE__);
-    }
-    if (residency_->top_p_logits_f32 != nullptr) {
-        const hipError_t free_err = hipFree(residency_->top_p_logits_f32);
-        if (free_err != hipSuccess) {
-            (void)hipFree(allocation);
-            return Status::hip_error("mistral5: hipFree old Top-P logits failed", hipGetErrorString(free_err), __FILE__, __LINE__);
-        }
-    }
-    residency_->top_p_logits_f32 = static_cast<float*>(allocation);
-    residency_->top_p_logits_rows = rows;
     return Status::make_ok();
 }
 
@@ -3303,6 +3284,8 @@ Status Executor::sample_rows_gpu_top_p(
     std::span<const scheduling::SamplingConfig> samplings,
     std::span<const std::uint64_t> sample_indices,
     std::span<std::int32_t> out_tokens,
+    std::span<const float> precomputed_lmax,
+    std::span<const std::int32_t> precomputed_first_id,
     std::uint32_t row_offset) {
     if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
         row_offset > residency_->ranks[0].ws.logits_max_rows ||
@@ -3310,131 +3293,38 @@ Status Executor::sample_rows_gpu_top_p(
         samplings.size() < rows || sample_indices.size() < rows || out_tokens.size() < rows) {
         return Status::invalid_argument("mistral5: invalid GPU Top-P batch size", __FILE__, __LINE__);
     }
-    for (std::uint32_t r = 0u; r < rows; ++r) {
-        const auto& sampling = samplings[r];
-        if (!(sampling.temperature > 0.0f) || !std::isfinite(sampling.temperature) ||
-            sampling.top_k != 0u || !(sampling.top_p > 0.0f && sampling.top_p < 1.0f) ||
-            !std::isfinite(sampling.top_p) || !std::isfinite(sampling.min_p) ||
-            sampling.min_p < 0.0f || sampling.min_p > 1.0f) {
-            return Status::invalid_argument("mistral5: invalid GPU Top-P sampling config", __FILE__, __LINE__);
+    const std::uint32_t tp_size = residency_->tp_size;
+    if (tp_size == 0u || tp_size > kMaxTpRanks) {
+        return Status::invalid_state("mistral5: invalid Top-P topology", __FILE__, __LINE__);
+    }
+    std::array<TopPDistributedRankView, kMaxTpRanks> rank_views{};
+    for (std::uint32_t rk = 0u; rk < tp_size; ++rk) {
+        const RankResidency& rr = residency_->ranks[rk];
+        if (row_offset > rr.ws.logits_max_rows || rows > rr.ws.logits_max_rows - row_offset ||
+            rr.ws.top_p_scratch == nullptr) {
+            return Status::invalid_state("mistral5: invalid Top-P rank shard", __FILE__, __LINE__);
         }
+        rank_views[rk] = TopPDistributedRankView{
+            rr.device_id,
+            rr.stream,
+            rr.ws.logits_f32 + static_cast<std::size_t>(row_offset) * rr.tp.local_vocab_size,
+            rr.tp.local_vocab_size,
+            rr.tp.vocab_offset,
+            rr.ws.top_p_scratch,
+            kMistral5TopPScratchBytes,
+            rk < residency_->host_top_p_staging.size() ? residency_->host_top_p_staging[rk] : nullptr,
+            kMistral5TopPHostStagingBytes};
     }
-
-    RankResidency& rr0 = residency_->ranks[0];
-    Status st = Status::make_ok();
-    if (residency_->tp_size > 1u) {
-        const auto vocab = residency_->config.vocab_size;
-        if (residency_->tp_size != 2u || !residency_->p2p_enabled || vocab % 2u != 0u) {
-            return Status::invalid_state("mistral5: invalid Top-P peer topology", __FILE__, __LINE__);
-        }
-        for (unsigned rank = 0; rank < 2u; ++rank) {
-            const auto& rr = residency_->ranks[rank];
-            if (rr.tp.local_vocab_size != vocab / 2u || rr.tp.vocab_offset != rank * (vocab / 2u) ||
-                row_offset > rr.ws.logits_max_rows || rows > rr.ws.logits_max_rows - row_offset) {
-                return Status::invalid_state("mistral5: invalid Top-P peer shard", __FILE__, __LINE__);
-            }
-        }
-        st = team_->run([&](std::uint32_t rank) -> Status {
-            RankResidency& rr = residency_->ranks[rank];
-            return hip_check(hipStreamSynchronize(rr.stream), "mistral5: Top-P rank drain", __FILE__, __LINE__);
-        });
-        if (!st.ok()) return st;
-        st = ensure_top_p_workspace(rows);
-        if (!st.ok()) return st;
-        st = team_->run([&](std::uint32_t rank) -> Status {
-            RankResidency& rr = residency_->ranks[rank];
-            const hipError_t err = launch_gather_logits(
-                residency_->top_p_logits_f32, rr.ws.logits_f32, rows, row_offset,
-                rr.ws.logits_max_rows, residency_->top_p_logits_rows, vocab,
-                rr.tp.local_vocab_size, rr.tp.vocab_offset, rr.stream);
-            const hipError_t sync = hipStreamSynchronize(rr.stream);
-            return hip_check(err == hipSuccess ? sync : err, "mistral5: Top-P gather", __FILE__, __LINE__);
-        });
-        if (!st.ok()) return st;
-    }
-
-    const std::uint32_t vocab = residency_->config.vocab_size;
-    if (residency_->tp_size == 1u && rr0.tp.local_vocab_size != vocab) {
-        return Status::invalid_state("mistral5: Top-P requires a full vocabulary shard", __FILE__, __LINE__);
-    }
-    const float* full_logits = residency_->tp_size == 1u
-        ? rr0.ws.logits_f32 + static_cast<std::size_t>(row_offset) * vocab
-        : residency_->top_p_logits_f32;
-    st = hip_check(hipSetDevice(rr0.device_id), "mistral5: Top-P sample device", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    const std::size_t scratch_bytes =
-        static_cast<std::size_t>(rr0.ws.max_batch_rows) *
-        std::max<std::size_t>(residency_->config.dim, residency_->config.moe.expert_latent_dim) *
-        sizeof(bf16_t);
-    if (scratch_bytes < rows * (sizeof(float) + sizeof(std::int32_t))) {
-        return Status::invalid_state("mistral5: insufficient Top-P argmax scratch", __FILE__, __LINE__);
-    }
-    float* max_vals = rr0.ws.tp_argmax_vals;
-    std::int32_t* status = rr0.ws.tp_argmax_ids;
-    st = hip_check(
-        launch_row_max_validate_f32(
-            full_logits, max_vals, status, rows, vocab, rr0.stream,
-            rr0.ws.tp_reduce_buf, scratch_bytes),
-        "mistral5: Top-P row max", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    float* argmax_vals = reinterpret_cast<float*>(rr0.ws.tp_reduce_buf);
-    std::int32_t* argmax_ids = reinterpret_cast<std::int32_t*>(argmax_vals + rows);
-    st = hip_check(
-        launch_argmax_f32(full_logits, argmax_vals, argmax_ids, rows, vocab, 0u, rr0.stream),
-        "mistral5: Top-P first id", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-
-    std::vector<float> host_max(rows);
-    std::vector<std::int32_t> host_status(rows);
-    std::vector<std::int32_t> host_first(rows);
-    st = hip_check(
-        hipMemcpyAsync(host_max.data(), max_vals, rows * sizeof(float), hipMemcpyDeviceToHost, rr0.stream),
-        "mistral5: Top-P D2H max", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    st = hip_check(
-        hipMemcpyAsync(host_status.data(), status, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr0.stream),
-        "mistral5: Top-P D2H status", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    st = hip_check(
-        hipMemcpyAsync(host_first.data(), argmax_ids, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr0.stream),
-        "mistral5: Top-P D2H first", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    st = hip_check(hipStreamSynchronize(rr0.stream), "mistral5: Top-P prepare sync", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    for (std::uint32_t r = 0u; r < rows; ++r) {
-        if (host_status[r] < 0 || host_status[r] == 0 || !std::isfinite(host_max[r]) || host_first[r] < 0) {
-            return Status::invalid_argument("no finite logits available for Top-P sampling", __FILE__, __LINE__);
-        }
-    }
-
-    TopPSamplingBatchParams params{};
-    for (std::uint32_t r = 0u; r < rows; ++r) {
-        params.lmax[r] = host_max[r];
-        params.first_id[r] = host_first[r];
-        params.temperature[r] = samplings[r].temperature;
-        params.top_p[r] = samplings[r].top_p;
-        params.min_p[r] = samplings[r].min_p;
-        params.seed[r] = samplings[r].seed;
-        params.sample_index[r] = sample_indices[r];
-    }
-    st = hip_check(
-        launch_top_p_sample_f32(full_logits, max_vals, status, rows, vocab, params, rr0.stream),
-        "mistral5: Top-P sample kernel", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    std::vector<std::int32_t> gpu_ids(rows);
-    st = hip_check(
-        hipMemcpyAsync(gpu_ids.data(), status, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, rr0.stream),
-        "mistral5: Top-P D2H ids", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    st = hip_check(hipStreamSynchronize(rr0.stream), "mistral5: Top-P sample sync", __FILE__, __LINE__);
-    if (!st.ok()) return st;
-    for (std::uint32_t r = 0u; r < rows; ++r) {
-        if (gpu_ids[r] < 0 || gpu_ids[r] >= static_cast<std::int32_t>(vocab)) {
-            return Status::invalid_state("mistral5: GPU Top-P sampling selected no token", __FILE__, __LINE__);
-        }
-        out_tokens[r] = gpu_ids[r];
-    }
-    return Status::make_ok();
+    return sample_rows_top_p_distributed(
+        std::span<const TopPDistributedRankView>(rank_views.data(), tp_size),
+        team_.get(),
+        rows,
+        residency_->config.vocab_size,
+        samplings,
+        sample_indices,
+        out_tokens,
+        precomputed_lmax,
+        precomputed_first_id);
 }
 
 Status Executor::sample_rows_gpu_gumbel_coupled_legacy(
@@ -3840,8 +3730,9 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
                 runtime::spec_step_sample_index(base_sample_index, draft_idx)};
             std::array<std::int32_t, 1u> out_t{0};
             const std::array<float, 1u> lmax_arr{gv0};
+            const std::array<std::int32_t, 1u> first_arr{gi0};
             Status gst = sample_rows_gpu_gumbel_coupled(
-                1u, sc, si, out_t, lmax_arr);
+                1u, sc, si, out_t, lmax_arr, first_arr);
             if (!gst.ok()) return gst;
             out_tok = out_t[0];
             return Status::make_ok();
@@ -4756,6 +4647,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         out_toks.assign(M, 0);
         out_margins.assign(M, 0.0f);
         std::array<float, kMistral5MaxConcurrentRequests> top2_lmax{};
+        std::array<std::int32_t, kMistral5MaxConcurrentRequests> top2_first_id{};
         if (use_top2) {
             std::array<std::array<float, kMistral5MaxConcurrentRequests * 2u>, kMaxTpRanks> rv{};
             std::array<std::array<std::int32_t, kMistral5MaxConcurrentRequests * 2u>, kMaxTpRanks> ri{};
@@ -4797,6 +4689,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
                 out_toks[idx] = gi0;
                 out_margins[idx] = (gi1 >= 0 && std::isfinite(gv0) && std::isfinite(gv1)) ? (gv0 - gv1) : 0.0f;
                 top2_lmax[idx] = gv0;
+                top2_first_id[idx] = gi0;
                 if (gi0 < 0 || !std::isfinite(gv0)) {
                     return Status::invalid_argument("mistral5: no finite draft logits", __FILE__, __LINE__);
                 }
@@ -4828,7 +4721,8 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             }
             return sample_rows_gpu_gumbel_coupled(
                 M, sc, si, out_toks,
-                use_top2 ? std::span<const float>(top2_lmax.data(), M) : std::span<const float>{});
+                use_top2 ? std::span<const float>(top2_lmax.data(), M) : std::span<const float>{},
+                use_top2 ? std::span<const std::int32_t>(top2_first_id.data(), M) : std::span<const std::int32_t>{});
         }
 
         std::vector<float> mtp_logits(static_cast<std::size_t>(M) * vocab, 0.0f);

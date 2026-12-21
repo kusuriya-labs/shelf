@@ -1334,6 +1334,405 @@ int test_gpu_top_p_sampling(TestCtx& ctx, hipStream_t stream) {
     return 0;
 }
 
+int test_gpu_top_p_distributed(TestCtx& ctx, hipStream_t stream) {
+    constexpr std::uint32_t kRows = 64u;
+    constexpr std::uint32_t kVocab = 262144u;
+    constexpr std::uint32_t kHalf = kVocab / 2u;
+    const float inf = std::numeric_limits<float>::infinity();
+
+    std::size_t free_before = 0u, total_mem = 0u;
+    HIP_OK(hipMemGetInfo(&free_before, &total_mem));
+
+    std::vector<float> h_logits(static_cast<std::size_t>(kRows) * kVocab, -15.0f);
+    std::array<shelf::scheduling::SamplingConfig, kRows> cfgs{};
+    std::array<std::uint64_t, kRows> sidxs{};
+    std::array<std::int32_t, kRows> expected{};
+    std::array<float, kRows> ref_lmax{};
+    std::array<std::int32_t, kRows> ref_first{};
+
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        float* row = h_logits.data() + static_cast<std::size_t>(r) * kVocab;
+        auto& cfg = cfgs[r];
+        cfg.temperature = (r % 3u == 0u) ? 1.0f : ((r % 3u == 1u) ? 0.7f : 1.3f);
+        cfg.top_k = 0u;
+        cfg.seed = 0x55aa0000ull + r * 37u;
+        sidxs[r] = 100u + r;
+
+        if (r < 12u) {
+            for (std::uint32_t v = 0u; v < kVocab; ++v) {
+                const std::uint32_t h = ((v * 2654435761u) ^ (r * 2246822519u)) >> 20u;
+                row[v] = -14.0f + static_cast<float>(h & 255u) * 0.03f;
+            }
+            row[17u + r * 11u] = 15.0f;
+            row[kHalf + 19u + r * 13u] = 14.6f;
+            row[kHalf - 1u] = 14.1f;
+            row[kHalf] = 13.7f;
+            row[200000u + r] = 13.2f;
+            cfg.top_p = (r % 2u == 0u) ? 0.95f : 0.85f;
+            cfg.min_p = (r % 4u == 0u) ? 0.05f : ((r % 4u == 1u) ? 0.0f : 0.005f);
+        } else if (r < 24u) {
+            std::fill_n(row, kVocab, 0.0f);
+            row[kHalf - 1u] = -0.0f;
+            row[kHalf] = 0.0f;
+            const std::array<float, 6> tps{0.01f, 0.3f, 0.5f, 0.7f, 0.95f, 0.99f};
+            cfg.top_p = tps[(r - 12u) % tps.size()];
+            cfg.min_p = ((r - 12u) >= 6u) ? 0.05f : 0.0f;
+        } else if (r < 36u) {
+            std::fill_n(row, kVocab, -inf);
+            for (std::uint32_t j = 0u; j < 700u; ++j) {
+                row[1000u + j * 13u] = 2.0f;
+                row[kHalf + 500u + j * 17u] = 2.0f;
+            }
+            row[50u] = 2.2f;
+            row[kHalf + 60u] = 2.1f;
+            cfg.top_p = (r % 2u == 0u) ? 0.35f : 0.75f;
+            cfg.min_p = (r % 3u == 0u) ? 0.0f : ((r % 3u == 1u) ? 0.05f : 1.0f);
+        } else if (r < 48u) {
+            for (std::uint32_t v = 0u; v < kVocab; ++v) {
+                row[v] = -11.5f - static_cast<float>((v + r) & 15u) * 0.05f;
+            }
+            row[r * 7u] = 0.0f;
+            cfg.top_p = (r % 2u == 0u) ? 0.999999f : 1e-6f;
+            cfg.min_p = 0.0f;
+        } else {
+            for (std::uint32_t v = 0u; v < kVocab; ++v) {
+                const std::uint32_t h = ((v * 1103515245u + r * 12345u) >> 16u) & 1023u;
+                row[v] = -static_cast<float>(h) * 0.01f;
+            }
+            if (r % 2u == 0u) {
+                std::fill_n(row, kHalf, -inf);
+            } else {
+                std::fill_n(row + kHalf, kHalf, -inf);
+            }
+            cfg.top_p = 0.95f;
+            cfg.min_p = (r % 4u == 0u) ? 0.05f : 0.0f;
+        }
+
+        const auto st = shelf::runtime::sample_gumbel_coupled_host(
+            row, kVocab, cfg, sidxs[r], expected[r]);
+        ctx.check(st.ok(), "dist_top_p: host ref ok row=" + std::to_string(r));
+        float lmax = -inf;
+        std::int32_t first = -1;
+        for (std::uint32_t v = 0u; v < kVocab; ++v) {
+            if (!std::isfinite(row[v])) continue;
+            if (first < 0 || row[v] > lmax) {
+                lmax = row[v];
+                first = static_cast<std::int32_t>(v);
+            }
+        }
+        ref_lmax[r] = lmax;
+        ref_first[r] = first;
+    }
+
+    std::vector<float> h_r0(static_cast<std::size_t>(kRows) * kHalf);
+    std::vector<float> h_r1(static_cast<std::size_t>(kRows) * kHalf);
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        const float* row = h_logits.data() + static_cast<std::size_t>(r) * kVocab;
+        std::copy_n(row, kHalf, h_r0.data() + static_cast<std::size_t>(r) * kHalf);
+        std::copy_n(row + kHalf, kHalf, h_r1.data() + static_cast<std::size_t>(r) * kHalf);
+    }
+
+    float* d_full = nullptr;
+    float* d_r0 = nullptr;
+    float* d_r1 = nullptr;
+    void* d_sc0 = nullptr;
+    void* d_sc1 = nullptr;
+    void* h_st0 = nullptr;
+    void* h_st1 = nullptr;
+    float* d_am_v0 = nullptr;
+    std::int32_t* d_am_i0 = nullptr;
+    float* d_am_v1 = nullptr;
+    std::int32_t* d_am_i1 = nullptr;
+
+    HIP_OK(hipMalloc(&d_full, h_logits.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&d_r0, h_r0.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&d_r1, h_r1.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&d_sc0, kMistral5TopPScratchBytes));
+    HIP_OK(hipMalloc(&d_sc1, kMistral5TopPScratchBytes));
+    HIP_OK(hipHostMalloc(&h_st0, kMistral5TopPHostStagingBytes, hipHostMallocDefault));
+    HIP_OK(hipHostMalloc(&h_st1, kMistral5TopPHostStagingBytes, hipHostMallocDefault));
+    HIP_OK(hipMalloc(&d_am_v0, kRows * sizeof(float)));
+    HIP_OK(hipMalloc(&d_am_i0, kRows * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_am_v1, kRows * sizeof(float)));
+    HIP_OK(hipMalloc(&d_am_i1, kRows * sizeof(std::int32_t)));
+
+    HIP_OK(hipMemcpy(d_full, h_logits.data(), h_logits.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_r0, h_r0.data(), h_r0.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_r1, h_r1.data(), h_r1.size() * sizeof(float), hipMemcpyHostToDevice));
+
+    HIP_OK(launch_argmax_f32(d_full, d_am_v0, d_am_i0, kRows, kVocab, 0u, stream));
+    HIP_OK(launch_argmax_f32(d_full, d_am_v1, d_am_i1, kRows, kVocab, 0u, stream,
+                             d_sc0, kMistral5TopPScratchBytes));
+    HIP_OK(hipStreamSynchronize(stream));
+    std::array<float, kRows> am_v0{}, am_v1{};
+    std::array<std::int32_t, kRows> am_i0{}, am_i1{};
+    HIP_OK(hipMemcpy(am_v0.data(), d_am_v0, sizeof(am_v0), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(am_v1.data(), d_am_v1, sizeof(am_v1), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(am_i0.data(), d_am_i0, sizeof(am_i0), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(am_i1.data(), d_am_i1, sizeof(am_i1), hipMemcpyDeviceToHost));
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+        ctx.check(am_v0[r] == am_v1[r] && am_i0[r] == am_i1[r] && am_i1[r] == ref_first[r],
+                  "dist_top_p: multi-CTA argmax matches ref row=" + std::to_string(r));
+    }
+
+    const std::array<TopPDistributedRankView, 1u> tp1_views{{
+        TopPDistributedRankView{0, stream, d_full, kVocab, 0u,
+                                d_sc0, kMistral5TopPScratchBytes,
+                                h_st0, kMistral5TopPHostStagingBytes}
+    }};
+    const std::array<TopPDistributedRankView, 2u> tp2_views{{
+        TopPDistributedRankView{0, stream, d_r0, kHalf, 0u,
+                                d_sc0, kMistral5TopPScratchBytes,
+                                h_st0, kMistral5TopPHostStagingBytes},
+        TopPDistributedRankView{0, stream, d_r1, kHalf, kHalf,
+                                d_sc1, kMistral5TopPScratchBytes,
+                                h_st1, kMistral5TopPHostStagingBytes}
+    }};
+
+    for (std::uint32_t n : {1u, 4u, 8u, 16u, 32u, 64u}) {
+        std::vector<std::int32_t> got_tp1(n, -1);
+        std::vector<std::int32_t> got_tp2(n, -1);
+        std::vector<std::int32_t> got_pre(n, -1);
+        const auto st1 = sample_rows_top_p_distributed(
+            tp1_views, nullptr, n, kVocab,
+            std::span(cfgs.data(), n), std::span(sidxs.data(), n), got_tp1);
+        const auto st2 = sample_rows_top_p_distributed(
+            tp2_views, nullptr, n, kVocab,
+            std::span(cfgs.data(), n), std::span(sidxs.data(), n), got_tp2);
+        const auto stp = sample_rows_top_p_distributed(
+            tp2_views, nullptr, n, kVocab,
+            std::span(cfgs.data(), n), std::span(sidxs.data(), n), got_pre,
+            std::span(ref_lmax.data(), n), std::span(ref_first.data(), n));
+        ctx.check(st1.ok() && st2.ok() && stp.ok(),
+                  "dist_top_p: distributed calls succeed n=" + std::to_string(n));
+        for (std::uint32_t r = 0u; r < n; ++r) {
+            ctx.check(got_tp1[r] == expected[r] && got_tp2[r] == expected[r] && got_pre[r] == expected[r],
+                      "dist_top_p: exact parity n=" + std::to_string(n) + " row=" + std::to_string(r) +
+                      " tp1=" + std::to_string(got_tp1[r]) + " tp2=" + std::to_string(got_tp2[r]) +
+                      " pre=" + std::to_string(got_pre[r]) + " exp=" + std::to_string(expected[r]));
+        }
+    }
+
+    std::vector<float> bad_r0(kHalf, -inf);
+    std::vector<float> bad_r1(kHalf, -inf);
+    const std::array<shelf::scheduling::SamplingConfig, 1u> bad_cfg{cfgs[0]};
+    const std::array<std::uint64_t, 1u> bad_sidx{0u};
+    std::array<std::int32_t, 1u> bad_out{-1};
+    HIP_OK(hipMemcpy(d_r0, bad_r0.data(), bad_r0.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_r1, bad_r1.data(), bad_r1.size() * sizeof(float), hipMemcpyHostToDevice));
+    ctx.check(!sample_rows_top_p_distributed(tp2_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out).ok(),
+              "dist_top_p: rejects all -inf across TP=2");
+    bad_r0[0] = 1.0f;
+    bad_r1[123] = std::numeric_limits<float>::quiet_NaN();
+    HIP_OK(hipMemcpy(d_r0, bad_r0.data(), bad_r0.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_r1, bad_r1.data(), bad_r1.size() * sizeof(float), hipMemcpyHostToDevice));
+    ctx.check(!sample_rows_top_p_distributed(tp2_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out).ok(),
+              "dist_top_p: rejects NaN on peer rank");
+    bad_r1[123] = inf;
+    HIP_OK(hipMemcpy(d_r1, bad_r1.data(), bad_r1.size() * sizeof(float), hipMemcpyHostToDevice));
+    ctx.check(!sample_rows_top_p_distributed(tp2_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out).ok(),
+              "dist_top_p: rejects +Inf on peer rank");
+
+    // Audit regression: shard partition validation (gap/overlap) and half-empty precomputed spans.
+    {
+        const std::array<TopPDistributedRankView, 2u> gap_views{{
+            TopPDistributedRankView{0, stream, d_r0, kHalf - 1u, 0u,
+                                    d_sc0, kMistral5TopPScratchBytes,
+                                    h_st0, kMistral5TopPHostStagingBytes},
+            TopPDistributedRankView{0, stream, d_r1, kHalf, kHalf,
+                                    d_sc1, kMistral5TopPScratchBytes,
+                                    h_st1, kMistral5TopPHostStagingBytes}
+        }};
+        const std::array<TopPDistributedRankView, 2u> overlap_views{{
+            TopPDistributedRankView{0, stream, d_r0, kHalf, 0u,
+                                    d_sc0, kMistral5TopPScratchBytes,
+                                    h_st0, kMistral5TopPHostStagingBytes},
+            TopPDistributedRankView{0, stream, d_r1, kHalf, kHalf - 1u,
+                                    d_sc1, kMistral5TopPScratchBytes,
+                                    h_st1, kMistral5TopPHostStagingBytes}
+        }};
+        ctx.check(!sample_rows_top_p_distributed(gap_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out).ok(),
+                  "dist_top_p: rejects shard gap");
+        ctx.check(!sample_rows_top_p_distributed(overlap_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out).ok(),
+                  "dist_top_p: rejects shard overlap");
+        const std::array<float, 1u> only_lmax{0.0f};
+        ctx.check(!sample_rows_top_p_distributed(
+                      tp2_views, nullptr, 1u, kVocab, bad_cfg, bad_sidx, bad_out, only_lmax, {}).ok(),
+                  "dist_top_p: rejects precomputed_lmax without precomputed_first_id");
+    }
+
+    // Audit regression: extreme temperatures, -34/-56 tail boundary near top_p,
+    // subnormals / -0.0f / +0.0f ordering, and >256 ties per rank with min_p > 0.
+    {
+        constexpr std::uint32_t kEdgeRows = 12u;
+        std::vector<float> h_edge(static_cast<std::size_t>(kEdgeRows) * kVocab, -inf);
+        std::array<shelf::scheduling::SamplingConfig, kEdgeRows> ecfg{};
+        std::array<std::uint64_t, kEdgeRows> esidx{};
+        std::array<std::int32_t, kEdgeRows> eexp{};
+        std::array<std::int32_t, kEdgeRows> egot_tp1{};
+        std::array<std::int32_t, kEdgeRows> egot_tp2{};
+        const float min_sub = std::numeric_limits<float>::denorm_min();
+        for (std::uint32_t r = 0u; r < kEdgeRows; ++r) {
+            float* row = h_edge.data() + static_cast<std::size_t>(r) * kVocab;
+            ecfg[r].top_k = 0u;
+            ecfg[r].seed = 0xa8490000ull + r * 97u;
+            esidx[r] = 700u + r;
+            if (r == 0u || r == 1u) {
+                // Wide -34.0001f tail (where expf(float(scaled)) has ~4e-6 rel err).
+                // Use an exact top_p < 1.0f whose cumulative cutoff sits close to the tail sum.
+                std::fill_n(row, kVocab, -34.0001f);
+                row[11u] = 0.0f;
+                row[kHalf + 7u] = -0.69314718f;
+                const double w_tail = static_cast<double>(kVocab - 2u) * std::exp(-34.0001);
+                const double w1 = std::exp(-0.69314718);
+                const double exact_ratio = (1.0 + w1) / (1.0 + w1 + w_tail);
+                ecfg[r].temperature = 1.0f;
+                ecfg[r].top_p = (r == 0u)
+                    ? std::nextafter(1.0f, 0.0f)
+                    : std::min(std::nextafter(1.0f, 0.0f), static_cast<float>(exact_ratio));
+                ecfg[r].min_p = (r == 0u) ? 0.05f : 0.0f;
+            } else if (r == 2u || r == 3u) {
+                // Wide -56.0f tail right at the cutoff edge.
+                std::fill_n(row, kVocab, -56.0f);
+                row[5u] = 0.0f;
+                row[kHalf + 3u] = -0.1f;
+                ecfg[r].temperature = 1.0f;
+                ecfg[r].top_p = (r == 2u) ? 0.95f : 0.999999f;
+                ecfg[r].min_p = (r == 2u) ? 0.05f : 0.0f;
+            } else if (r == 4u || r == 5u) {
+                // Very small temperatures.
+                for (std::uint32_t v = 0u; v < kVocab; ++v) row[v] = -1.0f;
+                row[3u] = 0.0f;
+                row[kHalf + 9u] = -1e-4f;
+                ecfg[r].temperature = (r == 4u) ? 1e-4f : 1e-30f;
+                ecfg[r].top_p = 0.95f;
+                ecfg[r].min_p = (r == 4u) ? 0.05f : 0.0f;
+            } else if (r == 6u || r == 7u) {
+                // Very large temperatures (forces fallback when delta_cap widens).
+                for (std::uint32_t v = 0u; v < kVocab; ++v) {
+                    row[v] = -static_cast<float>(v & 1023u) * 0.5f;
+                }
+                row[kHalf + 21u] = 10.0f;
+                ecfg[r].temperature = (r == 6u) ? 1e4f : 1e30f;
+                ecfg[r].top_p = 0.9f;
+                ecfg[r].min_p = (r == 6u) ? 0.05f : 0.0f;
+            } else if (r == 8u || r == 9u) {
+                // -0.0f, +0.0f, negative subnormal, positive subnormal across TP boundary.
+                std::fill_n(row, kVocab, -min_sub);
+                row[100u] = -0.0f;
+                row[200u] = 0.0f;
+                row[kHalf - 1u] = min_sub;
+                row[kHalf] = 0.0f;
+                row[kHalf + 5u] = -0.0f;
+                row[kHalf + 10u] = min_sub;
+                ecfg[r].temperature = 1.0f;
+                ecfg[r].top_p = (r == 8u) ? 0.5f : 0.999f;
+                ecfg[r].min_p = (r == 8u) ? 0.0f : 0.05f;
+            } else {
+                // >256 ties per rank with min_p > 0 forcing Stage 3 fallback.
+                for (std::uint32_t j = 0u; j < 400u; ++j) {
+                    row[100u + j * 11u] = 3.0f;
+                    row[kHalf + 100u + j * 13u] = 3.0f;
+                }
+                ecfg[r].temperature = 1.0f;
+                ecfg[r].top_p = (r == 10u) ? 0.45f : 0.95f;
+                ecfg[r].min_p = 0.05f;
+            }
+            const auto st = shelf::runtime::sample_gumbel_coupled_host(
+                row, kVocab, ecfg[r], esidx[r], eexp[r]);
+            ctx.check(st.ok(), "dist_top_p_edge: host ref ok row=" + std::to_string(r));
+        }
+        std::vector<float> h_er0(static_cast<std::size_t>(kEdgeRows) * kHalf);
+        std::vector<float> h_er1(static_cast<std::size_t>(kEdgeRows) * kHalf);
+        for (std::uint32_t r = 0u; r < kEdgeRows; ++r) {
+            const float* row = h_edge.data() + static_cast<std::size_t>(r) * kVocab;
+            std::copy_n(row, kHalf, h_er0.data() + static_cast<std::size_t>(r) * kHalf);
+            std::copy_n(row + kHalf, kHalf, h_er1.data() + static_cast<std::size_t>(r) * kHalf);
+        }
+        HIP_OK(hipMemcpy(d_full, h_edge.data(), h_edge.size() * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_r0, h_er0.data(), h_er0.size() * sizeof(float), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_r1, h_er1.data(), h_er1.size() * sizeof(float), hipMemcpyHostToDevice));
+        const auto st1 = sample_rows_top_p_distributed(
+            tp1_views, nullptr, kEdgeRows, kVocab, ecfg, esidx, egot_tp1);
+        const auto st2 = sample_rows_top_p_distributed(
+            tp2_views, nullptr, kEdgeRows, kVocab, ecfg, esidx, egot_tp2);
+        ctx.check(st1.ok() && st2.ok(), "dist_top_p_edge: calls succeed");
+        for (std::uint32_t r = 0u; r < kEdgeRows; ++r) {
+            ctx.check(egot_tp1[r] == eexp[r] && egot_tp2[r] == eexp[r],
+                      "dist_top_p_edge: exact parity row=" + std::to_string(r) +
+                      " tp1=" + std::to_string(egot_tp1[r]) +
+                      " tp2=" + std::to_string(egot_tp2[r]) +
+                      " exp=" + std::to_string(eexp[r]));
+        }
+    }
+
+    // Audit regression: odd / non-multiple-of-64 vocab sizes across TP=1 and asymmetric TP=2.
+    for (std::uint32_t odd_v : {1u, 3u, 513u, 4095u, 4097u, 8193u}) {
+        std::vector<float> h_ov(odd_v, -12.0f);
+        for (std::uint32_t v = 0u; v < odd_v; ++v) {
+            h_ov[v] = -3.0f + static_cast<float>((v * 37u) & 31u) * 0.15f;
+        }
+        shelf::scheduling::SamplingConfig ocfg{};
+        ocfg.temperature = 0.85f;
+        ocfg.top_k = 0u;
+        ocfg.top_p = 0.9f;
+        ocfg.min_p = 0.05f;
+        ocfg.seed = 0x12345u + odd_v;
+        std::int32_t oexp = -1;
+        ctx.check(shelf::runtime::sample_gumbel_coupled_host(
+                      h_ov.data(), odd_v, ocfg, odd_v, oexp).ok(),
+                  "dist_top_p_odd: host ref ok v=" + std::to_string(odd_v));
+        HIP_OK(hipMemcpy(d_full, h_ov.data(), odd_v * sizeof(float), hipMemcpyHostToDevice));
+        const std::array<TopPDistributedRankView, 1u> ov1{{
+            TopPDistributedRankView{0, stream, d_full, odd_v, 0u,
+                                    d_sc0, kMistral5TopPScratchBytes,
+                                    h_st0, kMistral5TopPHostStagingBytes}
+        }};
+        std::array<std::int32_t, 1u> og1{-1};
+        const std::array<shelf::scheduling::SamplingConfig, 1u> ocfgs{ocfg};
+        const std::array<std::uint64_t, 1u> osidxs{odd_v};
+        ctx.check(sample_rows_top_p_distributed(ov1, nullptr, 1u, odd_v, ocfgs, osidxs, og1).ok() &&
+                      og1[0] == oexp,
+                  "dist_top_p_odd: TP=1 exact parity v=" + std::to_string(odd_v));
+        if (odd_v >= 2u) {
+            const std::uint32_t left = odd_v / 2u;
+            const std::uint32_t right = odd_v - left;
+            HIP_OK(hipMemcpy(d_r0, h_ov.data(), left * sizeof(float), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_r1, h_ov.data() + left, right * sizeof(float), hipMemcpyHostToDevice));
+            const std::array<TopPDistributedRankView, 2u> ov2{{
+                TopPDistributedRankView{0, stream, d_r0, left, 0u,
+                                        d_sc0, kMistral5TopPScratchBytes,
+                                        h_st0, kMistral5TopPHostStagingBytes},
+                TopPDistributedRankView{0, stream, d_r1, right, left,
+                                        d_sc1, kMistral5TopPScratchBytes,
+                                        h_st1, kMistral5TopPHostStagingBytes}
+            }};
+            std::array<std::int32_t, 1u> og2{-1};
+            ctx.check(sample_rows_top_p_distributed(ov2, nullptr, 1u, odd_v, ocfgs, osidxs, og2).ok() &&
+                          og2[0] == oexp,
+                      "dist_top_p_odd: asymmetric TP=2 exact parity v=" + std::to_string(odd_v));
+        }
+    }
+
+    HIP_OK(hipFree(d_am_i1));
+    HIP_OK(hipFree(d_am_v1));
+    HIP_OK(hipFree(d_am_i0));
+    HIP_OK(hipFree(d_am_v0));
+    HIP_OK(hipHostFree(h_st1));
+    HIP_OK(hipHostFree(h_st0));
+    HIP_OK(hipFree(d_sc1));
+    HIP_OK(hipFree(d_sc0));
+    HIP_OK(hipFree(d_r1));
+    HIP_OK(hipFree(d_r0));
+    HIP_OK(hipFree(d_full));
+    HIP_OK(hipStreamSynchronize(stream));
+
+    std::size_t free_after = 0u;
+    HIP_OK(hipMemGetInfo(&free_after, &total_mem));
+    ctx.check(free_after >= free_before, "dist_top_p: zero VRAM leak");
+    return 0;
+}
+
 int test_and_bench_rotg4_mqa(TestCtx& ctx, hipStream_t stream, bool run_bench) {
     constexpr std::uint32_t kHeads = 16u;
     constexpr std::uint32_t kDim = 256u;
@@ -3960,6 +4359,7 @@ int main(int argc, char** argv) {
     if (test_gpu_gumbel_coupled_sampling(ctx, stream) != 0) return 1;
     if (test_wide_top_p(ctx, stream) != 0) return 1;
     if (test_gpu_top_p_sampling(ctx, stream) != 0) return 1;
+    if (test_gpu_top_p_distributed(ctx, stream) != 0) return 1;
     if (test_and_bench_rotg4_mqa(ctx, stream, run_bench) != 0) return 1;
     if (test_mtp_row_gather_scatter_regression(ctx, stream) != 0) return 1;
     if (test_mtp_round_kernels(ctx, stream, run_bench) != 0) return 1;
