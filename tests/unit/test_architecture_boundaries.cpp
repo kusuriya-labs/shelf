@@ -246,6 +246,11 @@ int main() {
         scan_clean(file, {"ScheduledRequest", "ScheduledBatch", "Executor",
                           "ContinuousBatcher", "shelf/models/"});
     }
+    for (const auto& file : {root / "include/shelf/inference/prefix/paged_radix_pool.h",
+                             root / "src/shelf/inference/prefix/paged_radix_pool.cpp"}) {
+        scan_clean(file, {"PagedKVPool", "GpuArena", "hipStream_t", "Executor",
+                          "ContinuousBatcher", "shelf/models/"});
+    }
     {
         const std::string cmake_text = read_file(root / "cmake/targets.cmake");
         const size_t pos = cmake_text.find("add_library(shelf_inference_execution");
