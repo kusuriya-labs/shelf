@@ -1227,7 +1227,7 @@ def build_server_parser(basic_only: bool = False):
     parser.add_argument("--api-key", default=os.environ.get("SHELF_API_KEY"),
                         help="API キー認証を有効にする（環境変数 SHELF_API_KEY より優先）")
     parser.add_argument("--vision", action="store_true",
-                        help="Qwen4 または Mistral 5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可）")
+                        help="Qwen4 / Mistral 5 / MuseGlimmer 1.5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可）")
     parser.add_argument("--no-vision", action="store_true",
                         help="Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き）")
     parser.add_argument("--vision-device", choices=("auto", "gpu", "cpu"),
@@ -1848,6 +1848,25 @@ async def _serve(opts) -> int:
                 raise
             vision_backend = "cpu"
             _log("Mistral 5 Vision enabled (PyTorch CPU, SHLFMM01)")
+        elif is_muse_glimmer and getattr(compute.capabilities, "vision_supported", False):
+            from serverlib.muse_glimmer_vision import (
+                MuseGlimmerVisionEncoder,
+                detect_muse_glimmer_vision_config,
+            )
+            mvcfg = detect_muse_glimmer_vision_config(opts.model_dir)
+            if mvcfg is not None:
+                vision_gpu = bool(getattr(compute.capabilities, "vision_gpu", False))
+                vision_encoder = MuseGlimmerVisionEncoder(
+                    opts.model_dir, mvcfg, gpu_mode=vision_gpu,
+                    cpu_dtype=getattr(opts, "vision_cpu_dtype", "auto"))
+                vision_backend = "gpu_hip" if vision_gpu else "cpu"
+                _log(
+                    f"MuseGlimmer Vision enabled ({vision_backend}, "
+                    f"max_image_tokens={mvcfg.max_image_tokens}, "
+                    f"use_ij_pos_encoding={mvcfg.use_ij_pos_encoding})"
+                )
+            else:
+                _log("Vision requested, but MuseGlimmer directory has no supported vision config/weights; disabled")
         elif getattr(compute.capabilities, "vision_supported", False):
             vcfg = detect_vision_config(opts.model_dir)
             if vcfg is not None:

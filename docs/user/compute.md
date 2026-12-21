@@ -34,6 +34,8 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 Qwen4 の画像入力を `--vision` で有効にすると、 `--vision-device auto|gpu|cpu` を指定できる。既定の `auto`/`gpu` は rank 0 の GPU ViT と SHLFMM02 を使い、TP=1/2/4 で出力埋め込みを全ランクへ供給する。`cpu`（または `SHELF_VISION_DEVICE=cpu`）では GPU ViT を予約・ロードせず、サーバーが作成した SHLFMM01 を TP=1/2/4 で受理する。サーバー側の CPU 計算形式は `--vision-cpu-dtype auto|fp32|int8|bf16` で指定する。
 
+MuseGlimmer 1.5（`muse_glimmer_vision` 重み同梱モデル）も `--vision` および `--vision-device auto|gpu|cpu` に対応する（単一 GPU、AR および `--dflash2-model-dir` 併用可）。既定の `auto`/`gpu` は 6-bit EXL3-INT8 / BF16 のネイティブ GPU ViT と SHLFMM02 を使い、`cpu` では GPU ViT を確保せず SHLFMM01 を受理する。`--vision` 未指定時は ViT 重み・作業領域を一切確保しない。動画入力（`grid_t > 1` / `video_token_id`）は未対応エラーを返す。
+
 `mistral5 serve` は同じプロセスに続けて送った入力の先頭が一致すると、16 トークン単位で保存した状態を再利用する。既定は `--prefix-cache 1`。無効にするには `--prefix-cache 0` を指定する。`--prefix-cache-save-interval` は 0〜65536 の 16 の倍数（既定 4096）で、0 では入力末尾のページ境界だけに保存する。`--prefix-cache-max-entries` は 1〜65535（既定 128）。ホストメモリの上限は [環境変数](env_vars.md#mistral-5)で変更できる。
 
 `done` は要求ごとに、`stats` は生成要求の累計で、再利用したトークン数 `prefix_cache_hit_tokens`、新たに処理した数 `prefix_cache_miss_tokens`、ヒットした要求数 `prefix_cache_hits` を返す。`stats` の `prefix_cache_entries`、`prefix_cache_bytes`、`prefix_cache_evictions` は保持件数、ホスト側の計上量、退避した件数を示す。`kv.used_pages` には待機中のキャッシュも含み、そのうち実行中の要求が参照していないページ数を `kv.cached_pages` で確認できる。`reconfigure` は状態と累計を消去する。単発実行では再利用しない。

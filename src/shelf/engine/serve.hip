@@ -2857,8 +2857,16 @@ struct ServeController::Impl {
         if (tp_size != 1u && tp_size != 2u && tp_size != 4u) {
             return false;
         }
-        if (!mtp.enabled || config.dflash_enabled) {
-            return false;
+        if (mtp.enabled) {
+            if (config.dflash_enabled) {
+                return false;
+            }
+        } else {
+            // Non-MTP ContinuousBatcher path supports TP=1 1D-RoPE vision models
+            // (e.g. MuseGlimmer 1.5), both AR and DFlash2.
+            if (tp_size != 1u || state.vision_uses_mrope_) {
+                return false;
+            }
         }
         if (state.config_.vision_cpu) {
             if (!state.vision_available_) return false;
@@ -2904,11 +2912,13 @@ struct ServeController::Impl {
                 outcome.code = "invalid_argument";
                 if (vision_tp_size != 1u && vision_tp_size != 2u && vision_tp_size != 4u) {
                     outcome.message = "multimodal image requests require TP=1, TP=2, or TP=4 serve mode";
-                } else if (config.dflash_enabled) {
-                    outcome.message = "multimodal image requests are not supported with DFlash2";
-                } else if (!mtp.enabled) {
-                    outcome.message = "multimodal image requests require MTP serve mode";
-                } else if (state.vision_encoder_ == nullptr) {
+                } else if (mtp.enabled && config.dflash_enabled) {
+                    outcome.message = "multimodal image requests are not supported with MTP+DFlash2";
+                } else if (!mtp.enabled && state.vision_uses_mrope_) {
+                    outcome.message = "M-RoPE multimodal image requests require MTP serve mode";
+                } else if (!mtp.enabled && vision_tp_size != 1u) {
+                    outcome.message = "non-MTP multimodal image requests require TP=1 serve mode";
+                } else if (state.config_.vision_cpu ? !state.vision_available_ : (state.vision_encoder_ == nullptr)) {
                     outcome.message = "multimodal image requests require --vision and a model with vision weights";
                 } else {
                     outcome.message = "multimodal image requests require optimized kernel dispatch";
@@ -2978,6 +2988,56 @@ struct ServeController::Impl {
             }
         }
 
+        std::shared_ptr<runtime::MultimodalPrefillState> batch_mm;
+        if (!request.mm_payload_path.empty()) {
+            if (!state.vision_uses_mrope_ && request.mrope_delta != 0) {
+                outcome.code = "invalid_argument";
+                outcome.message = "non-M-RoPE multimodal image requests require mrope_delta=0";
+                return outcome;
+            }
+            MmPayloadExpectation expect{};
+            expect.seq_len = static_cast<uint32_t>(request.input_ids.size());
+            expect.hidden_size = state.executor().model.geometry.hidden_size;
+            expect.allow_v2 = (!state.config_.vision_cpu && state.vision_encoder_ != nullptr);
+            expect.max_mrope_section_sum =
+                std::max<uint32_t>(1u, state.executor().config.rope.rotary_dim / 2u);
+            if (state.vision_encoder_ != nullptr) {
+                expect.expected_patch_dim = state.vision_encoder_->patch_dim();
+                expect.expected_spatial_merge_size = state.vision_encoder_->spatial_merge_size();
+                expect.expected_out_hidden_size = state.vision_encoder_->out_hidden_size();
+            }
+            MmPayloadHostData hpl;
+            std::string mm_err;
+            if (!load_mm_payload_host(request.mm_payload_path, expect, hpl, mm_err)) {
+                outcome.code = "invalid_argument";
+                outcome.message = mm_err;
+                return outcome;
+            }
+            const auto& positions = hpl.pos_3d;
+            const int64_t next_position = static_cast<int64_t>(*std::max_element(
+                positions.begin(), positions.end())) + 1;
+            if (next_position != static_cast<int64_t>(request.input_ids.size()) + request.mrope_delta) {
+                outcome.code = "invalid_argument";
+                outcome.message = "mrope_delta does not match mm_payload positions";
+                return outcome;
+            }
+            batch_mm = std::make_shared<runtime::MultimodalPrefillState>();
+            batch_mm->embed_positions = std::move(hpl.embed_positions);
+            batch_mm->embeds_bf16 = std::move(hpl.embeds_bf16);
+            batch_mm->grid_thw = std::move(hpl.grid_thw);
+            batch_mm->pixel_values_bf16 = std::move(hpl.pixel_values_bf16);
+            batch_mm->num_embeds = hpl.num_embeds;
+            batch_mm->hidden_size = hpl.hidden_size;
+            batch_mm->num_images = hpl.num_images;
+            batch_mm->num_patches = hpl.num_patches;
+            batch_mm->patch_dim = hpl.patch_dim;
+            batch_mm->needs_gpu_encode = hpl.needs_gpu_encode;
+            batch_mm->uses_mrope = state.vision_uses_mrope_;
+            batch_mm->mrope_section[0] = hpl.mrope_section[0];
+            batch_mm->mrope_section[1] = hpl.mrope_section[1];
+            batch_mm->mrope_section[2] = hpl.mrope_section[2];
+        }
+
         shelf::Result<uint64_t> submit_result = request.grammar
             ? (config.dflash_enabled
                    ? session.submit_structured_dflash(request.input_ids,
@@ -2996,6 +3056,17 @@ struct ServeController::Impl {
             return outcome;
         }
         generation.internal_request_id = submit_result.release();
+        if (batch_mm != nullptr) {
+            const shelf::Status mm_status = session.set_multimodal_prefill(
+                generation.internal_request_id, std::move(batch_mm), request.mrope_delta);
+            if (!mm_status.ok()) {
+                (void)session.cancel(generation.internal_request_id);
+                (void)session.retire(generation.internal_request_id);
+                outcome.code = "internal";
+                outcome.message = mm_status.message();
+                return outcome;
+            }
+        }
         if (request.ignore_eos) {
             const shelf::Status ignore_eos_status =
                 session.set_ignore_eos(generation.internal_request_id, true);

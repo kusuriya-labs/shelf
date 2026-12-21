@@ -23,6 +23,18 @@
 - DFlash2 外部ドラフター（`--dflash2-model-dir`）: 既存の `src/shelf/runtime/dflash2/`・`src/shelf/kernels/dflash2/` を共用し、GDN 状態を持たないターゲット（`num_gdn_states == 0`）で安全に動作する。`target_layer_ids=[1, 13, 25, 37, 49]`（`tap_shift=0`）と Target の `embed_tokens`・`lm_head`（3-bit `head_screen` 共有対応）を共有し、ドラフター側 `lm_head` の `output_multiplier` / `final_logit_softcapping` はドラフター自身の `config.json`（未指定時は `1.0` / `0.0`）のみを適用する（`Muse-Glimmer-1.5-30B-assistant` の `norm.weight` RMS=0.509 は既にターゲット倍率相当を織り込み済み）。DFlash2 側の `attention_conv`/`mlp_conv` `kernel_projection` および EXL3-INT8 グループ化投影（QKV 3-way・Gate/Up 2-way・SwiGLU 融合 Down）にも対応する。
 - 検証: CPU 契約（`test_muse_glimmer_config`・`test_muse_glimmer_lowering`）および合成チェックポイントによる PyTorch 参照 GPU パリティ（`test_muse_glimmer_parity_gpu`：BF16 / EXL3-INT8・SWA 境界・KV 3 形式・DFlash2 chain/tree・`--serve-stdio` リーク 0）で保護する。
 
+### Vision エンコーダ＋マルチモーダルプロジェクタ (`muse_glimmer_vision`)
+
+- 実装箇所: `src/shelf/models/muse_glimmer/vision/`（`vision_weights.{h,cpp}`・`vision_encoder.{h,hip}`）を `VisionEncoderSession`（`src/shelf/models/vision_encoder.cpp`）へ統合し、サーバー側は `src/apps/server/serverlib/muse_glimmer_vision.py` で提供する。
+- 数式契約:
+  - パッチ埋め込み: `(temporal=2, channel=3, py=14, px=14)` 展開（`patch_dim=1176`、WMMA 向けに 16 要素境界 `1184` へゼロパディング）による bias なし線形射影。
+  - 2D 位置埋め込み: `position_embedding_table`（`32×32`）の双線形補間（`align_corners=False`, `padding_mode="zeros"`）。`use_ij_pos_encoding=true`（MuseGlimmer 1.5）は `(gh, gw)` 順、`false`（1.0）は `(gw, gh)` 順を切替える。
+  - `ln_pre`（LayerNorm `eps=1e-5`）→ `32×32` 疎ウィンドウ並び替え（`sp_perm`）→ 50 層 ViT（`hidden_size=1536`, `intermediate_size=8960`, `16` heads, `head_dim=96`, 2D 1-indexed `[w, h]` NEOX RoPE `theta=10000`, `layer_types` に従う `window_attention` / `full_attention` WMMA Flash Attention, exact erf GELU）→ `ln_post` → 逆並び替え＋`merge_size=2` channel-outer pixel-shuffle（`6144` 次元）→ `vision_adapter`（`6144→4096→4096`, bias なし, exact erf GELU）→ `vision_projection`（`4096→6656`, bias なし）→ `perception_emb_norm`（weightless RMSNorm, `eps=1e-5`）。
+- 量子化・実行モード: 6-bit EXL3-INT8（`mul24`）および BF16 重みの両方に対応。既定（`--vision --vision-device auto|gpu`）は GPU HIP エンコーダ＋`SHLFMM02`、`--vision-device cpu` は PyTorch CPU フォールバック＋`SHLFMM01` を使用する。`--vision` 未指定時は 0 B の追加 VRAM でテキスト専用推論の速度・出力に影響しない。
+- ランタイム統合: `ContinuousBatcher` および `dflash2_spec_prefill` が `MultimodalPrefillState` 経由で AR・DFlash-2 の両方で画像埋め込み注入に対応し、プリフィル完了・キャンセル・エラー時に即時 GPU/ホスト解放する。1D RoPE（`mrope_delta=0`）のためデコード時は通常の HIP Graph / DFlash-2 検証を維持し、画像リクエストではプレフィックスキャッシュの検索・保存を無効化する。
+- プロンプト展開と動画拒否: テンプレートの `<|patch|>`（200092）を画像ごとに `<|image_start|>`（200080）+ `N_i` 個の `<|patch|>` + `<|image_end|>`（200081）へ展開する。動画入力（`video_url` / `input_video` / `video` / `video_token_id=200091` / `grid_t > 1`）は明示的に HTTP 400（`unsupported_parameter`）または `Status::unsupported` を返す。
+- 検証: `test_muse_glimmer_vision_cpu`、`test_muse_glimmer_vision_gpu`（`head_dim=96`・BF16 / 6-bit EXL3・`window_attention`/`full_attention`・`use_ij_pos_encoding`・複数画像・oversized 一時作業領域・VRAM リーク 0）、`tests/server/test_muse_glimmer_vision.py`。
+
 ## モデル検知（サーバー）
 
 `config.json` の `model_type: "muse_glimmer"` と `architectures: ["MuseGlimmerForConditionalGeneration"]` を `serverlib.muse_glimmer` で検知する。DFlash2 アシスタントの `model_type: "qwen3"` をベースモデルと誤検知しない。

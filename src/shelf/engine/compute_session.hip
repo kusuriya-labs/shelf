@@ -479,6 +479,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
             if (!vplan_res.ok()) return vplan_res.status();
             vision_plan = vplan_res.value();
             state.vision_available_ = vision_plan.enabled;
+            state.vision_uses_mrope_ = vision_plan.uses_mrope;
             if (state.config_.vision_cpu) vision_plan.reserve_bytes = 0u;
         }
     }
@@ -493,7 +494,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     exec_config.max_context_tokens = state.config_.max_seq_len + 1u;
     exec_config.backend = state.config_.decode_backend;
     exec_config.disable_head_screen = state.config_.require_exact_logits || runtime::logit_bias_enabled();
-    exec_config.allocate_rope_positions = vision_plan.enabled;
+    exec_config.allocate_rope_positions = vision_plan.enabled && vision_plan.uses_mrope;
     exec_config.emit_normed_token_hidden = state.config_.mtp;
     if (exec_config.emit_normed_token_hidden) {
         const std::uint32_t width = loaded_model.mtp_token_hidden_width();
@@ -767,6 +768,18 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
             state.config_.model_dir, *state.arena_, state.stream(), text_config.hidden_size);
         if (!venc_res.ok()) return venc_res.status();
         state.vision_encoder_ = venc_res.release();
+        if (state.batcher_ != nullptr) {
+            models::VisionEncoderSession* enc = state.vision_encoder_.get();
+            state.batcher_->set_vision_encoder(
+                [enc](const bf16_t* pixel_values_host, uint32_t num_patches,
+                      const uint32_t* grid_thw_host, uint32_t num_images,
+                      bf16_t* out_embeds_dev, uint32_t out_embed_rows,
+                      hipStream_t stream, double* encode_ms_out) -> Status {
+                    return enc->encode(
+                        pixel_values_host, num_patches, grid_thw_host, num_images,
+                        out_embeds_dev, out_embed_rows, stream, encode_ms_out);
+                });
+        }
         const auto v_t1 = std::chrono::steady_clock::now();
         const double v_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
         fprintf(stderr,
@@ -911,6 +924,7 @@ Status ComputeSession::initialize_tensor_parallel() {
         if (!vision_plan.ok()) return vision_plan.status();
         tp_config.enable_vision = vision_plan.value().enabled;
         state.vision_available_ = tp_config.enable_vision;
+        state.vision_uses_mrope_ = vision_plan.value().uses_mrope;
         vision_hidden_size = vision_plan.value().out_hidden_size;
         if (!state.config_.vision_cpu) tp_config.vision_reserve_bytes = vision_plan.value().reserve_bytes;
     }
@@ -1052,6 +1066,18 @@ Status ComputeSession::initialize_tensor_parallel() {
             rank0.geometry().hidden_size);
         if (!venc_res.ok()) return venc_res.status();
         state.vision_encoder_ = venc_res.release();
+        if (state.batcher_ != nullptr) {
+            models::VisionEncoderSession* enc = state.vision_encoder_.get();
+            state.batcher_->set_vision_encoder(
+                [enc](const bf16_t* pixel_values_host, uint32_t num_patches,
+                      const uint32_t* grid_thw_host, uint32_t num_images,
+                      bf16_t* out_embeds_dev, uint32_t out_embed_rows,
+                      hipStream_t stream, double* encode_ms_out) -> Status {
+                    return enc->encode(
+                        pixel_values_host, num_patches, grid_thw_host, num_images,
+                        out_embeds_dev, out_embed_rows, stream, encode_ms_out);
+                });
+        }
         const auto v_t1 = std::chrono::steady_clock::now();
         const double v_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
         fprintf(stderr,
@@ -1350,6 +1376,17 @@ Status ComputeSession::set_prefix_cache_save_hint(uint64_t id, uint32_t hint_pos
     return state.batcher_->set_prefix_cache_save_hint(id, hint_position);
 }
 
+Status ComputeSession::set_multimodal_prefill(
+    uint64_t id,
+    std::shared_ptr<runtime::MultimodalPrefillState> mm,
+    int32_t mrope_delta) {
+    Impl& state = *impl_;
+    if (state.batcher_ == nullptr) {
+        return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
+    }
+    return state.batcher_->set_multimodal_prefill(id, std::move(mm), mrope_delta);
+}
+
 Status ComputeSession::cancel_all() {
     if (impl_->batcher_ == nullptr) {
         return Status::make_ok();
@@ -1380,6 +1417,7 @@ Status ComputeSession::release_requests() {
         Status st = state.batcher_->cancel_all();
         if (!st.ok() && first_error.ok()) first_error = st;
         state.batcher_->set_prefix_cache(nullptr);
+        state.batcher_->set_vision_encoder({});
     }
 
     if (state.prefix_cache_.has_value()) {

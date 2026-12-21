@@ -693,6 +693,8 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/model/lower_to_primitives.cpp
     src/shelf/models/muse_glimmer/model/executor_definition.cpp
     src/shelf/models/muse_glimmer/weights/model_weights.cpp
+    src/shelf/models/muse_glimmer/vision/vision_weights.cpp
+    src/shelf/models/muse_glimmer/vision/vision_encoder.hip
     src/shelf/models/plamo3/model/config.cpp
     src/shelf/models/plamo3/model/lower_to_primitives.cpp
     src/shelf/models/plamo3/model/megakernel_dispatch.hip

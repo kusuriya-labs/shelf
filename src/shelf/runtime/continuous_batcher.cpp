@@ -376,6 +376,85 @@ Status ContinuousBatcher::set_prefix_cache_save_hint(uint64_t id, uint32_t hint_
     return Status::make_ok();
 }
 
+Status ContinuousBatcher::set_multimodal_prefill(
+    uint64_t id,
+    std::shared_ptr<MultimodalPrefillState> mm,
+    int32_t mrope_delta) {
+    auto it = request_index_.find(id);
+    if (it == request_index_.end()) {
+        return Status::invalid_argument("request id not found", __FILE__, __LINE__);
+    }
+    RuntimeRequest& request = *it->second;
+    if (request.state != RequestState::Queued) {
+        return Status::invalid_state(
+            "multimodal payload must be attached before request admission", __FILE__, __LINE__);
+    }
+    request.mm_prefill = std::move(mm);
+    request.sequence.has_multimodal = (request.mm_prefill != nullptr);
+    request.sequence.mrope_delta = mrope_delta;
+    return Status::make_ok();
+}
+
+Status ContinuousBatcher::ensure_mm_embeds_device(RuntimeRequest& request) {
+    if (request.mm_prefill == nullptr) return Status::make_ok();
+    MultimodalPrefillState& mm = *request.mm_prefill;
+    if (mm.embeds_dev != nullptr || mm.num_embeds == 0u) return Status::make_ok();
+
+    const std::size_t out_bytes =
+        static_cast<std::size_t>(mm.num_embeds) * mm.hidden_size * sizeof(bf16_t);
+    hipError_t alloc_err = hipMalloc(reinterpret_cast<void**>(&mm.embeds_dev), out_bytes);
+    if (alloc_err != hipSuccess) {
+        mm.embeds_dev = nullptr;
+        return Status::hip_error(
+            "vision output alloc", hipGetErrorString(alloc_err), __FILE__, __LINE__);
+    }
+    mm.embeds_dev_bytes = out_bytes;
+
+    if (mm.needs_gpu_encode) {
+        if (!vision_encode_) {
+            mm.release_device();
+            return Status::unsupported(
+                "SHLFMM02 payload requires native GPU vision encoder", __FILE__, __LINE__);
+        }
+        double vit_ms = 0.0;
+        Status enc_st = vision_encode_(
+            mm.pixel_values_bf16.data(), mm.num_patches,
+            mm.grid_thw.data(), mm.num_images,
+            mm.embeds_dev, mm.num_embeds, stream_, &vit_ms);
+        if (!enc_st.ok()) {
+            mm.release_device();
+            return enc_st;
+        }
+        std::fprintf(stderr,
+                     "VISION_GPU_ENCODE images=%u patches=%u embeds=%u encode_ms=%.2f\n",
+                     mm.num_images, mm.num_patches, mm.num_embeds, vit_ms);
+        std::fflush(stderr);
+        mm.needs_gpu_encode = false;
+        std::vector<bf16_t>().swap(mm.pixel_values_bf16);
+    } else {
+        if (mm.embeds_bf16.size() * sizeof(bf16_t) != out_bytes) {
+            mm.release_device();
+            return Status::invalid_argument(
+                "multimodal embeds_bf16 byte size mismatch", __FILE__, __LINE__);
+        }
+        hipError_t copy_err = hipMemcpyAsync(
+            mm.embeds_dev, mm.embeds_bf16.data(), out_bytes, hipMemcpyHostToDevice, stream_);
+        if (copy_err != hipSuccess) {
+            mm.release_device();
+            return Status::hip_error(
+                "vision embeds upload", hipGetErrorString(copy_err), __FILE__, __LINE__);
+        }
+        hipError_t sync_err = hipStreamSynchronize(stream_);
+        if (sync_err != hipSuccess) {
+            mm.release_device();
+            return Status::hip_error(
+                "vision embeds upload sync", hipGetErrorString(sync_err), __FILE__, __LINE__);
+        }
+        std::vector<bf16_t>().swap(mm.embeds_bf16);
+    }
+    return Status::make_ok();
+}
+
 std::size_t ContinuousBatcher::queued_count() const noexcept {
     std::size_t n = 0;
     for (const auto& r : requests_) {
@@ -416,6 +495,10 @@ Status ContinuousBatcher::finish_request(
     request.state = RequestState::Releasing;
     request.finish_reason = reason;
     request.pending_decode_token = -1;
+    if (request.mm_prefill != nullptr) {
+        request.mm_prefill->release_all();
+        request.mm_prefill.reset();
+    }
     if (!retry) prefix_finish_capture(request, reason, stream);
     if (!retry && prefix_cache_ != nullptr) {
         prefix_cache_->release_reuse_slot(request.id);
@@ -477,7 +560,7 @@ Status ContinuousBatcher::finish_request(
 }
 
 void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
-    if (prefix_cache_ == nullptr) {
+    if (prefix_cache_ == nullptr || request.sequence.has_multimodal) {
         return;
     }
     const bool slot_mode =
@@ -593,7 +676,7 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
 }
 
 void ContinuousBatcher::prefix_begin_capture(RuntimeRequest& request) {
-    if (prefix_cache_ == nullptr ||
+    if (prefix_cache_ == nullptr || request.sequence.has_multimodal ||
         (request.dflash == nullptr && request.max_new_tokens <= 1u)) {
         return;
     }
@@ -622,7 +705,7 @@ void ContinuousBatcher::prefix_begin_capture(RuntimeRequest& request) {
 }
 
 void ContinuousBatcher::prefix_capture_after_step(RuntimeRequest& request) {
-    if (prefix_cache_ == nullptr || request.prefix_capture == 0) {
+    if (prefix_cache_ == nullptr || request.sequence.has_multimodal || request.prefix_capture == 0) {
         return;
     }
     if (prefix_cache_->strategy() == PrefixCacheStrategy::Slot) {
@@ -841,7 +924,7 @@ Result<StepResult> ContinuousBatcher::step() {
                 continue;
             }
         }
-        if (prefix_cache_ != nullptr) {
+        if (prefix_cache_ != nullptr && !request.sequence.has_multimodal) {
             const std::vector<uint32_t> prefix_tokens(request.input_tokens.begin(),
                                                       request.input_tokens.end());
             const PrefixHit hit = prefix_cache_->lookup(
@@ -2376,6 +2459,136 @@ Result<StepResult> ContinuousBatcher::step() {
         }
     }
 
+    struct ScopedBatchMm {
+        uint32_t* rows_dev = nullptr;
+        bf16_t* embeds_tmp_dev = nullptr;
+        hipStream_t stream = nullptr;
+        bool active = false;
+        void release() noexcept {
+            if (active && (rows_dev != nullptr || embeds_tmp_dev != nullptr)) {
+                (void)hipStreamSynchronize(stream);
+            }
+            if (rows_dev != nullptr) {
+                (void)hipFree(rows_dev);
+                rows_dev = nullptr;
+            }
+            if (embeds_tmp_dev != nullptr) {
+                (void)hipFree(embeds_tmp_dev);
+                embeds_tmp_dev = nullptr;
+            }
+            active = false;
+        }
+        ~ScopedBatchMm() noexcept { release(); }
+    } batch_mm{nullptr, nullptr, stream_, false};
+    ExecuteBatchOptions mm_exec_opt{};
+    bool has_mm_exec_opt = false;
+    {
+        struct MmSlice {
+            const bf16_t* embeds_dev = nullptr;
+            uint32_t hidden_size = 0u;
+            uint32_t count = 0u;
+        };
+        std::vector<MmSlice> mm_slices;
+        std::vector<uint32_t> mm_rows_host;
+        uint32_t mm_hidden = 0u;
+        for (const auto& scheduled : plan.scheduled_requests) {
+            if (scheduled.execution_class != ::shelf::runtime::ExecutionClass::PREFILL) {
+                continue;
+            }
+            RuntimeRequest* req = resolve(scheduled);
+            if (req == nullptr || req->mm_prefill == nullptr) continue;
+            Status prep_st = ensure_mm_embeds_device(*req);
+            if (!prep_st.ok()) {
+                return quarantine_outputs(plan, 0, prep_st);
+            }
+            const MultimodalPrefillState& mm = *req->mm_prefill;
+            const uint32_t chunk_begin = scheduled.prefix_tokens;
+            const uint32_t chunk_end = chunk_begin + scheduled.num_tokens;
+            auto it_first = std::lower_bound(
+                mm.embed_positions.begin(), mm.embed_positions.end(), chunk_begin);
+            auto it_last = std::lower_bound(it_first, mm.embed_positions.end(), chunk_end);
+            const uint32_t count = static_cast<uint32_t>(it_last - it_first);
+            if (count == 0u) continue;
+            const uint32_t first_idx =
+                static_cast<uint32_t>(it_first - mm.embed_positions.begin());
+            mm_hidden = mm.hidden_size;
+            mm_slices.push_back(MmSlice{
+                mm.embeds_dev + static_cast<std::size_t>(first_idx) * mm.hidden_size,
+                mm.hidden_size,
+                count,
+            });
+            for (uint32_t k = 0u; k < count; ++k) {
+                mm_rows_host.push_back(scheduled.token_begin + (it_first[k] - chunk_begin));
+            }
+        }
+        if (!mm_rows_host.empty()) {
+            if (tp_batch_hook_ != nullptr) {
+                return quarantine_outputs(
+                    plan, 0,
+                    Status::unsupported(
+                        "ContinuousBatcher multimodal prefill is only supported on TP=1",
+                        __FILE__, __LINE__));
+            }
+            const uint32_t total_mm = static_cast<uint32_t>(mm_rows_host.size());
+            const std::size_t rows_bytes = static_cast<std::size_t>(total_mm) * sizeof(uint32_t);
+            hipError_t herr = hipMalloc(
+                reinterpret_cast<void**>(&batch_mm.rows_dev), rows_bytes);
+            if (herr != hipSuccess) {
+                return quarantine_outputs(
+                    plan, 0,
+                    Status::hip_error("batch mm_rows alloc", hipGetErrorString(herr),
+                                      __FILE__, __LINE__));
+            }
+            batch_mm.active = true;
+            herr = hipMemcpyAsync(
+                batch_mm.rows_dev, mm_rows_host.data(), rows_bytes,
+                hipMemcpyHostToDevice, stream_);
+            if (herr != hipSuccess) {
+                return quarantine_outputs(
+                    plan, 0,
+                    Status::hip_error("batch mm_rows upload", hipGetErrorString(herr),
+                                      __FILE__, __LINE__));
+            }
+            const bf16_t* embeds_ptr = nullptr;
+            if (mm_slices.size() == 1u) {
+                embeds_ptr = mm_slices[0].embeds_dev;
+            } else {
+                const std::size_t total_bytes =
+                    static_cast<std::size_t>(total_mm) * mm_hidden * sizeof(bf16_t);
+                herr = hipMalloc(
+                    reinterpret_cast<void**>(&batch_mm.embeds_tmp_dev), total_bytes);
+                if (herr != hipSuccess) {
+                    return quarantine_outputs(
+                        plan, 0,
+                        Status::hip_error("batch mm_embeds gather alloc", hipGetErrorString(herr),
+                                          __FILE__, __LINE__));
+                }
+                std::size_t row_off = 0u;
+                for (const auto& sl : mm_slices) {
+                    const std::size_t copy_bytes =
+                        static_cast<std::size_t>(sl.count) * sl.hidden_size * sizeof(bf16_t);
+                    herr = hipMemcpyAsync(
+                        batch_mm.embeds_tmp_dev + row_off * sl.hidden_size,
+                        sl.embeds_dev, copy_bytes, hipMemcpyDeviceToDevice, stream_);
+                    if (herr != hipSuccess) {
+                        return quarantine_outputs(
+                            plan, 0,
+                            Status::hip_error("batch mm_embeds gather copy",
+                                              hipGetErrorString(herr), __FILE__, __LINE__));
+                    }
+                    row_off += sl.count;
+                }
+                embeds_ptr = batch_mm.embeds_tmp_dev;
+            }
+            mm_exec_opt = verify_options.empty() ? ExecuteBatchOptions{} : verify_options.front();
+            mm_exec_opt.mm_embeds = embeds_ptr;
+            mm_exec_opt.mm_embed_rows = batch_mm.rows_dev;
+            mm_exec_opt.mm_embed_count = total_mm;
+            mm_exec_opt.mm_embed_hidden = mm_hidden;
+            has_mm_exec_opt = true;
+        }
+    }
+
     auto exec_result = [&]() -> Result<BatchExecutionOutput> {
         schedule_next_ple_prefetch();
         if (tp_batch_hook_ != nullptr) {
@@ -2392,9 +2605,11 @@ Result<StepResult> ContinuousBatcher::step() {
             burst_opt.mcu_batch_burst = armed_burst;
             return execute_batch(executor_, plan.batch, stream_, burst_opt);
         }
+        if (has_mm_exec_opt) return execute_batch(executor_, plan.batch, stream_, mm_exec_opt);
         if (verify_options.empty()) return execute_batch(executor_, plan.batch, stream_);
         return execute_batch(executor_, plan.batch, stream_, verify_options.front());
     }();
+    batch_mm.release();
     const auto bt_exec_end = bt_wall ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
     const double exec_ms = std::chrono::duration<double, std::milli>(
@@ -2590,6 +2805,15 @@ Result<StepResult> ContinuousBatcher::step() {
     if (!first_error.ok()) {
         return first_error;
     }
+    for (const auto& scheduled : plan.scheduled_requests) {
+        if (scheduled.execution_class != ::shelf::runtime::ExecutionClass::PREFILL) continue;
+        RuntimeRequest* req = resolve(scheduled);
+        if (req != nullptr && req->mm_prefill != nullptr &&
+            req->sequence.position >= req->input_tokens.size()) {
+            req->mm_prefill->release_all();
+            req->mm_prefill.reset();
+        }
+    }
 
     if (bt_wall && bt_decode) {
         const auto bt_end = std::chrono::steady_clock::now();
@@ -2705,15 +2929,18 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
     };
     const bool inline_tail_supported =
         prefix_cache_ != nullptr &&
+        !request.sequence.has_multimodal &&
         prefix_cache_->strategy() == PrefixCacheStrategy::Radix &&
         prefix_cache_->capture_slots() > 0u;
-    const bool keep_tail_boundary = prefix_cache_ != nullptr;
+    const bool keep_tail_boundary = prefix_cache_ != nullptr && !request.sequence.has_multimodal;
     const uint32_t tail_position = keep_tail_boundary
         ? dflash2_prefill_tail_position(prompt_count, page_tokens) : 0u;
     const uint32_t first_checkpoint =
+        !request.sequence.has_multimodal &&
         prefix_cache_ != nullptr && prefix_cache_->strategy() == PrefixCacheStrategy::Radix &&
                 request.prefix_hint_position != 0u
-            ? request.prefix_hint_position : request.prefix_save_position;
+            ? request.prefix_hint_position
+            : (request.sequence.has_multimodal ? 0u : request.prefix_save_position);
     uint32_t second_checkpoint =
         tail_position != first_checkpoint ? tail_position : 0u;
     std::vector<PrefixBoundaryCapturePlan> inline_rank_plans;
@@ -2801,7 +3028,8 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
         }
     }
     bool defer_context = false;
-    if (prefix_cache_ == nullptr && !request.structured_dflash && request.restored_tokens == 0u &&
+    if (prefix_cache_ == nullptr && !request.sequence.has_multimodal &&
+        !request.structured_dflash && request.restored_tokens == 0u &&
         request.token_bitmask == nullptr && request.prefix_junction_position == 0u &&
         first_checkpoint == 0u && session.context->length == 0u && session.context->next_position == 0u &&
         dflash_.adaptive && dflash_.verify_row_budget_override == 0u &&
@@ -2812,14 +3040,35 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
         defer_context = dflash2_prefill_auto_ar(requests_, default_dflash2_auto_verify_budget(
             executor_.verify_batch_row_budget(), max_rows));
     }
+    DFlash2MultimodalPrefill dflash_mm{};
+    const DFlash2MultimodalPrefill* dflash_mm_ptr = nullptr;
+    if (request.mm_prefill != nullptr) {
+        Status prep_st = ensure_mm_embeds_device(request);
+        if (!prep_st.ok()) {
+            (void)dflash2_spec_decoder_shutdown(*session.decoder);
+            session.decoder.reset();
+            return prep_st;
+        }
+        dflash_mm.embed_positions = request.mm_prefill->embed_positions.data();
+        dflash_mm.num_embeds = request.mm_prefill->num_embeds;
+        dflash_mm.hidden_size = request.mm_prefill->hidden_size;
+        dflash_mm.embeds_dev = request.mm_prefill->embeds_dev;
+        dflash_mm_ptr = &dflash_mm;
+    }
     auto prefill_result = dflash2_spec_prefill(
         *session.decoder, request.input_tokens.data(), prompt_count,
         request.restored_tokens, 0u,
-        prefix_cache_ != nullptr ? std::function<void(uint32_t)>(save_input_boundary)
-                                 : std::function<void(uint32_t)>{},
+        (prefix_cache_ != nullptr && !request.sequence.has_multimodal)
+            ? std::function<void(uint32_t)>(save_input_boundary)
+            : std::function<void(uint32_t)>{},
         first_checkpoint, second_checkpoint,
         request.grammar_delayed ? nullptr : request.token_bitmask,
-        inline_tail_ptr, request.prefix_junction_position, defer_context);
+        inline_tail_ptr, request.prefix_junction_position, defer_context,
+        dflash_mm_ptr);
+    if (request.mm_prefill != nullptr) {
+        request.mm_prefill->release_all();
+        request.mm_prefill.reset();
+    }
     request.prefill_ms += std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - prefill_started)
                               .count();

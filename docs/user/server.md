@@ -35,7 +35,7 @@ http://127.0.0.1:8123/v1
 
 各 POST エンドポイントは UTF-8 の JSON を受け付ける。Chat Completions、Responses、Messages の本文は 16 MiB が上限で、超過時は HTTP 413、不正な UTF-8 または JSON には HTTP 400 を返す。SystemOne の上限は 1 MiB で、超過時は HTTP 400 を返す。
 
-embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。画像入力（Qwen4 / Mistral 5）は既定で無効であり、`--vision`（または `SHELF_VISION=1`）で有効にすると、OpenAI Chat Completions の `image_url`（base64 データ URL）と [Anthropic Messages](#anthropic-messages-api) の `image` ブロックを利用できる。
+embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。画像入力（Qwen4 / Mistral 5 / MuseGlimmer 1.5）は既定で無効であり、`--vision`（または `SHELF_VISION=1`）で有効にすると、OpenAI Chat Completions の `image_url`（base64 データ URL）と [Anthropic Messages](#anthropic-messages-api) の `image` ブロックを利用できる。
 
 依存は Python / `aiohttp` / `transformers==5.14.1` / `jinja2` である。
 構造化出力には `xgrammar==0.2.9` が必要である。未導入でも通常の request は利用できる。
@@ -63,6 +63,13 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 - **許可形式と安全性**: 外部 URL（`http://` / `https://` / `file://` 等）は SSRF 防止のため拒否する。許可 MIME は `image/png`、`image/jpeg`（`image/jpg`）、`image/webp`、`image/gif`、`image/bmp` で、実際の画像マジック／形式と宣言 MIME が一致しない場合は HTTP 400 で拒否する。アニメーション GIF / WebP は先頭フレーム（frame 0）のみを使用する。
 - **サイズ・展開上限**: HTTP 本文全体の上限は 16 MiB（単一画像のデコード後上限は 20 MiB だが、Base64 膨張により HTTP 経由では約 12 MiB 未満で先に本文上限 413 に達する）。RGB 展開前に画像ヘッダーを検査し、1 リクエストあたり既定で最大 16 枚（`SHELF_VISION_MAX_IMAGES`）、1 枚最大 3,600 万画素（`SHELF_VISION_MAX_IMAGE_SOURCE_PIXELS`）、合計最大 6,400 万画素、総パッチ数最大 16,384（`SHELF_VISION_MAX_PATCHES`）、および展開後プロンプト長が `max_seq_len` 未満であることを検証する。環境変数で上限を引き上げても、最大 64 枚、総パッチ数 65,536 までとする。上限超過や破損画像（Pillow の過大画像例外を含む）は HTTP 400 を返す。
 - **一時ファイル管理**: 前処理済みペイロードは 要求ごとの専用ディレクトリ（`0700`）内に排他的 `0600` で作成され、応答完了・エラー・クライアント切断・準備中キャンセルのいずれでも即時削除する。
+
+## 画像入力（MuseGlimmer 1.5 Vision / オプトイン）
+
+`vision_config.model_type == "muse_glimmer_vision"` の重み（6-bit EXL3-INT8 または BF16）を含む MuseGlimmer 1.5 チェックポイントで `--vision` を指定すると、OpenAI Chat Completions（`image_url` base64 データ URL）および Anthropic Messages の画像入力を受け付ける。単一 GPU 構成で AR および DFlash-2（`--dflash2-model-dir`）併用の両方に対応する。
+
+- `--vision-device auto|gpu|cpu` で GPU ViT（既定、SHLFMM02）と CPU ViT（SHLFMM01、`--vision-cpu-dtype auto|fp32|int8|bf16`）を切替えられる。`--vision` 未指定時は追加 VRAM 消費 0 B でテキスト専用推論に影響しない。
+- 画像はアスペクト比を維持しつつ 28 画素単位（`patch_size=14 × merge_size=2`、上限 `max_image_tokens=4096`）へリサイズされ、`<|image_start|>` + `N` 個の `<|patch|>` + `<|image_end|>` へ展開される。URL 検証・MIME 検証・サイズ上限・一時ファイル管理は Qwen4 と共通。動画入力（`video_url` / `input_video` / `video`）および構造化出力 grammar との併用は HTTP 400（`unsupported_parameter`）を返す。
 
 ## API キー認証
 
@@ -155,7 +162,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | Basic | `--host HOST` | listen address (default 127.0.0.1) |
 | Basic | `--port PORT` | listen port (default 8000) |
 | Basic | `--api-key API_KEY` | API キー認証を有効にする（環境変数 SHELF_API_KEY より優先） |
-| Basic | `--vision` | Qwen4 または Mistral 5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可） |
+| Basic | `--vision` | Qwen4 / Mistral 5 / MuseGlimmer 1.5 の画像入力を有効にする（既定 OFF、SHELF_VISION=1 でも有効化可） |
 | Basic | `--no-vision` | Vision を明示的に無効にする（--vision / SHELF_VISION=1 を上書き） |
 | Basic | `--vision-device {auto,gpu,cpu}` | Vision 実行場所: auto \| gpu \| cpu（既定 auto、SHELF_VISION_DEVICE も可） |
 | Basic | `--compute COMPUTE` | shelf-compute path |
@@ -766,7 +773,7 @@ curl -N http://127.0.0.1:8123/v1/messages \
   -d '{"model":"shelf","max_tokens":256,"stream":true,"messages":[{"role":"user","content":"こんにちは"}]}'
 ```
 
-- Qwen4 と Mistral 5 で `--vision` を有効にすると、JSON と SSE のどちらでも `user` の `content` 配列にテキストと複数の画像を指定できる。画像は `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}` の形で、`data` に画像の base64 文字列だけを入れる。
+- Qwen4・Mistral 5・MuseGlimmer 1.5 で `--vision` を有効にすると、JSON と SSE のどちらでも `user` の `content` 配列にテキストと複数の画像を指定できる。画像は `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}` の形で、`data` に画像の base64 文字列だけを入れる。
 - [画像形式とサイズの制限](#画像入力qwen4-vision--オプトイン)は Chat Completions と共通。外部 URL、SVG、実際の形式と異なる MIME、無効な base64、画像入力が無効な構成、`assistant`・`system`・`tool_result` 内の画像は SSE 開始前に HTTP 400 で拒否する。HTTP 本文が 16 MiB を超えると HTTP 413 を返す。
 - `system` は文字列または text ブロックの配列で指定する。`stop_sequences` は最大 64 件で、一致すると `stop_reason` が `stop_sequence` になり、停止文字列を返す。
 - 思考出力は既定で無効である。対応モデルでは `"thinking":{"type":"enabled","budget_tokens":128}` のように指定する。Shelf では `max_tokens` 未満の正の整数を予算に使える。思考ブロックは署名なしで返す。`signature` 付きの履歴、`adaptive`、思考とツール強制の併用には HTTP 400 を返す。

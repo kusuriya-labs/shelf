@@ -9,6 +9,7 @@
 #include <shelf/runtime/online_ngram.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/core/status.h>
+#include <shelf/core/memory/types.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -65,6 +66,49 @@ struct ThinkingBudget {
     uint32_t tokens = 0;
     int32_t close_token = -1;
     std::vector<int32_t> soft_close_tokens;
+};
+
+struct MultimodalPrefillState {
+    std::vector<uint32_t> embed_positions;
+    std::vector<bf16_t> embeds_bf16;
+    std::vector<uint32_t> grid_thw;
+    std::vector<bf16_t> pixel_values_bf16;
+    uint32_t num_embeds = 0u;
+    uint32_t hidden_size = 0u;
+    uint32_t num_images = 0u;
+    uint32_t num_patches = 0u;
+    uint32_t patch_dim = 0u;
+    bool needs_gpu_encode = false;
+    bool uses_mrope = false;
+    std::vector<uint32_t> pos_3d;
+    uint32_t mrope_section[3] = {1u, 0u, 0u};
+
+    bf16_t* embeds_dev = nullptr;
+    std::size_t embeds_dev_bytes = 0u;
+
+    void release_device() noexcept {
+        if (embeds_dev != nullptr) {
+            (void)hipFree(embeds_dev);
+            embeds_dev = nullptr;
+            embeds_dev_bytes = 0u;
+        }
+    }
+
+    void release_all() noexcept {
+        release_device();
+        std::vector<uint32_t>().swap(embed_positions);
+        std::vector<bf16_t>().swap(embeds_bf16);
+        std::vector<uint32_t>().swap(grid_thw);
+        std::vector<bf16_t>().swap(pixel_values_bf16);
+        std::vector<uint32_t>().swap(pos_3d);
+        num_embeds = 0u;
+        needs_gpu_encode = false;
+    }
+
+    ~MultimodalPrefillState() noexcept { release_device(); }
+    MultimodalPrefillState() = default;
+    MultimodalPrefillState(const MultimodalPrefillState&) = delete;
+    MultimodalPrefillState& operator=(const MultimodalPrefillState&) = delete;
 };
 
 struct RuntimeRequest {
@@ -137,6 +181,7 @@ struct RuntimeRequest {
 
     std::string error_message;
     PostThinkingSamplingState post_thinking{};
+    std::shared_ptr<MultimodalPrefillState> mm_prefill;
 };
 
 Status admit_request(
