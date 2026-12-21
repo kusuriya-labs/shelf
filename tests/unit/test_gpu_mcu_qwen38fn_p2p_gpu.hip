@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -489,6 +490,7 @@ struct SyntheticFlashNextRank {
         const uint32_t elems_per_tok = qsa_kvheads * 256u;
         const uint32_t elems_per_pg = kPageTok * elems_per_tok;
         if (kv_dtype == krn::KVCacheDType::FP8_E4M3) {
+            std::construct_at(&a.kv_fp8);
             a.kv_fp8.k_pool = d_kv_fp8_k;
             a.kv_fp8.v_pool = d_kv_fp8_v;
             a.kv_fp8.k_scale_pool = d_kv_fp8_k_scales;

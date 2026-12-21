@@ -70,9 +70,6 @@ struct alignas(64) Qwen4FlashNextCtrl {
     uint64_t arrival;
     uint64_t flag;
     uint64_t local_ready;
-    uint64_t tp_ar_arrived;
-    uint64_t tp_ar_send_arrived;
-    uint64_t tp_ar_peer_ready;
     uint32_t aborted;
     uint32_t prefetch_sink;
     uint32_t qsa_selected_count;
@@ -93,6 +90,9 @@ struct alignas(64) Qwen4FlashNextCtrl {
     uint32_t qsa_sel_blocks[kQwen4FlashNextIdxTopK + 1u];
     uint32_t qsa_sel_coarse_cnt;
     uint32_t qsa_sel_coarse[kQwen4FlashNextIdxTopK + 1u];
+    uint64_t tp_ar_arrived;
+    uint64_t tp_ar_send_arrived;
+    uint64_t tp_ar_peer_ready;
 };
 
 inline constexpr size_t kQwen4FlashNextScratchOffHyperA = 0u;
@@ -372,7 +372,6 @@ struct Qwen4FlashNextMegakernelArgs {
 
     KVCacheDType kv_dtype = KVCacheDType::BF16;
     state::PagedKVPoolBF16View kv_bf16{};
-    state::PagedKVPoolFP8View kv_fp8{};
 
     const uint8_t* k_rotg4_pool = nullptr;
     const uint8_t* v_rotg4_pool = nullptr;
@@ -396,7 +395,10 @@ struct Qwen4FlashNextMegakernelArgs {
     uint32_t rotg4_page_tokens = 0;
     uint32_t rotg4_kv_heads = 0;
     RotG4KVCacheFormat rotg4_format{};
-    state::RotG4FarLruDeviceView far_lru{};
+    union {
+        state::RotG4FarLruDeviceView far_lru{};
+        state::PagedKVPoolFP8View kv_fp8;
+    };
 
     state::GdnStatePoolDeviceView gdn_state{};
     state::QsaKeyStatePoolDeviceView qsa_state{};

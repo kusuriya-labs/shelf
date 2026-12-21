@@ -2084,7 +2084,6 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
 
     args.kv_dtype = static_cast<KVCacheDType>(ctx.model_state.kv_dtype);
     args.kv_bf16 = ctx.model_state.kv_bf16;
-    args.kv_fp8 = ctx.model_state.kv_fp8;
     if (args.kv_dtype == KVCacheDType::ROTG4) {
         const auto& rg = ctx.model_state.kv_rotg4;
         if (!rg.k_pool || !rg.v_pool || rg.page_tokens == 0u || rg.num_pages == 0u ||
@@ -2119,6 +2118,7 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
         args.rotg4_format = rg.format;
         args.far_lru = rg.far_lru;
     } else if (args.kv_dtype == KVCacheDType::FP8_E4M3) {
+        std::construct_at(&args.kv_fp8, ctx.model_state.kv_fp8);
         if (!args.kv_fp8.k_pool || !args.kv_fp8.v_pool ||
             !args.kv_fp8.k_scale_pool || !args.kv_fp8.v_scale_pool ||
             args.kv_fp8.page_tokens == 0u || args.kv_fp8.num_pages == 0u ||

@@ -104,7 +104,11 @@ void test_variants_and_plan_layout() {
     check(krn::kQwen4FlashNextMcuLmHeadBlocks == 216u, "lm_head blocks 216");
     check(krn::kQwen4FlashNextMcuBatchMaxEntries == 16u, "batch max entries 16");
 
-    krn::Qwen4FlashNextMegakernelArgs args{};
+    using Args = krn::Qwen4FlashNextMegakernelArgs;
+    static_assert(offsetof(Args, kv_fp8) == offsetof(Args, far_lru));
+    static_assert(sizeof(Args::kv_fp8) <= sizeof(Args::far_lru));
+    static_assert(offsetof(krn::Qwen4FlashNextCtrl, aborted) == 3u * sizeof(uint64_t));
+    Args args{};
     args.table.max_sequences = args.gdn_state.max_sequences = args.qsa_state.max_sequences = 2u;
     check(krn::qwen4_flashnext_mcu_slot_valid(args, 1u), "last valid slot");
     check(!krn::qwen4_flashnext_mcu_slot_valid(args, 2u), "slot at capacity");
