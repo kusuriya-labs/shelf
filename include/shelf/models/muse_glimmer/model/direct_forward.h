@@ -1,7 +1,11 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/models/muse_glimmer/kernels/megakernel.h>
+#include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
+#include <shelf/models/muse_glimmer/kernels/verify_megakernel.h>
 #include <shelf/models/muse_glimmer/model/config.h>
+#include <shelf/models/muse_glimmer/model/mcu_decode.h>
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/rope_profile.h>
@@ -27,6 +31,7 @@ struct DirectLayerSlots {
     std::uint32_t post_feedforward_layernorm = 0u;
     std::uint32_t sliding_window = 0u;
     std::uint32_t rope_table_index = 0u;
+    std::uint32_t global_layer_index = UINT32_MAX;
     float rope_theta = 0.0f;
     bool apply_rope = false;
 };
@@ -41,6 +46,8 @@ struct DirectModelState {
     std::uint32_t intermediate_size = 0u;
     std::uint32_t vocab_size = 0u;
     std::uint32_t lm_head_rows = 0u;
+    std::uint32_t num_global_layers = 0u;
+    std::uint32_t max_batch_rows = 0u;
     float rms_norm_eps = 1e-5f;
     float post_norm_eps = 1e-8f;
     float sm_scale = 0.0f;
@@ -52,6 +59,10 @@ struct DirectModelState {
     std::size_t workspace_bytes = 0u;
     std::vector<std::uint32_t> hidden_taps;
     std::vector<DirectLayerSlots> layers;
+    mutable MuseGlimmerSparseState sparse_state;
+    mutable MuseGlimmerMegakernelState megakernel_state;
+    mutable MuseGlimmerMegakernelState verify_megakernel_state;
+    mutable MuseGlimmerMcuSession mcu_session;
 };
 
 struct DirectBuildResult {

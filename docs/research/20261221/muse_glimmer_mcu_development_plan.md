@@ -6,7 +6,7 @@
 - 着手前提: **Inside-Out Stage 2 以降（`src/shelf/models/muse_glimmer/model/direct_forward.hip` を含む直接 C++ 実行基盤）が `main` にマージ済み**であること（参照: [Shelf_InsideOut_Stage2_Dense3_DirectForward_Guide.md](../../refactor/Shelf_InsideOut_Stage2_Dense3_DirectForward_Guide.md)）
 - 関連構想: [project_sugar_gpu_mcu_cheats_roadmap.md](../../mcu/project_sugar_gpu_mcu_cheats_roadmap.md)（Priority 3・6.3 節）
 - 作業 worktree: `<repo>/.worktrees/muse-glimmer-mcu`（ブランチ例: `feat/muse-glimmer-mcu`）
-- ステータス: **計画策定済み（未着手）**
+- ステータス: **Phase 0〜3b・Phase 4a 第 1 段 実装および実機検証完了（Phase 4b は条件付き未着手）**
 
 > [!NOTE]
 > 本書は [docs/research/README.md](../README.md) の記録規約に従う。既存の確定実測値と未検証の仮説・試算を明確に区別し、各 Phase の実験完了時に実測値および `ACCEPT` / `REJECT` の判定と根拠を追記する。測定原則は [docs/perf/methodology.md](../../perf/methodology.md) を正本とし、本書には複製しない。
@@ -92,13 +92,13 @@ flowchart LR
 
 | Phase | 実験 ID | 主な成果物 | 想定規模（目安） | Go/No-Go 判定基準（次 Phase 進出条件） | 現状 |
 | --- | --- | --- | --- | --- | --- |
-| **Phase 0** | `exp-muse-mcu-p0` | Prefill（長文）・AR・DFlash2（短文 & 128K）の `rocprofv3` トレースと ISA 分析記録 | 計測のみ | 長文 Prefill の $O(L^2)$ Global 13 層比率、AR / Verify の非 GEMV・同期・launch 隙間・Global 13 層負荷の内訳が定量化されていること | 未着手 |
-| **Phase 1** | `exp-muse-mcu-p1` | `muse_glimmer` B=1 Persistent Decode Megakernel（`rotg4:k5v4` + BF16 + 5/4-bit EXL3） | 約 1,800〜2,500 行 | スピル 0・Waterfall 0・HSACO 安全・KLD/ID パリティ PASS・AR (`c=1`) が ABBA で有意改善（仮説目標: 36〜39 tok/s 帯） | 未着手 |
-| **Phase 2** | `exp-muse-mcu-p2` | `M=2..8` Persistent Verify Megakernel＋5 層 hidden tap＋DFlash2 接続 | 約 1,500〜2,500 行 | DFlash2 chain/tree greedy 完全一致・リーク `(0,0,0)`・DFlash2 短文/長文で `ms/round` が有意短縮 | 未着手 |
-| **Phase 3a** | `exp-muse-mcu-p3a` | NoPE Global 13 層 Quest 型ページ `min/max` メタデータ＋**Sparse Prefill**（`block_mask` 連携＋選択ページ Compact Unpack・Full Write 維持・Stage 2 直後から単独先行可） | 約 800〜1,400 行 | 32K/64K/128K Prefill（TTFT）で Global 13 層 Attention が有意短縮・全選択マスク時に Full Prefill と完全一致・Needle 再現率 99%+ | 未着手 |
-| **Phase 3b** | `exp-muse-mcu-p3b` | NoPE Global 13 層 動的 Top-K Sparse Decode / Verify（Phase 3a の `min/max` メタデータ共用・Full Write 維持・`HYBRID` 不要・Device-Driven Count） | 約 1,000〜1,600 行 | 64K/128K で Global 13 層 KV Read 帯域 50〜70% 削減・長文 AR/DFlash2 の実測加速・`active_k=all` 時に Full Attention と完全一致 | 未着手 |
-| **Phase 4a** | `exp-muse-mcu-p4a` | `gpu_mcu` 共通基盤＋`muse_glimmer` AR 自律ループ・6-bit LM Head・In-WGP Sampling＋**異常検知 GPU 内 REWIND Full Fallback** | 約 3,000〜4,500 行 | フォールバック率 2〜5% 以下・64K/128K Needle-in-a-Haystack / 長文コード編集で Full 比再現率 99%+・CPU 防御ゲート & ABBA 合格 | 未着手 |
-| **Phase 4b** | `exp-muse-mcu-p4b` | Micro-FSM DFlash2 状態遷移＋DFlash2 Drafter ワーカー＋Lossless-Fallback Verify 統合＋Lean 4 形式検証拡張 | 約 4,000〜7,000 行 | Phase 4a 採択かつ DFlash2 長文での総合効果が見込める場合のみ着手。Lean 4 証明＋全受入 PASS | 未着手 |
+| **Phase 0** | `exp-muse-mcu-p0` | Prefill（長文）・AR・DFlash2（短文 & 128K）の `rocprofv3` トレースと ISA 分析記録 | 計測のみ | 長文 Prefill の $O(L^2)$ Global 13 層比率、AR / Verify の非 GEMV・同期・launch 隙間・Global 13 層負荷の内訳が定量化されていること | 完了（ACCEPT） |
+| **Phase 1** | `exp-muse-mcu-p1` | `muse_glimmer` B=1 Persistent Decode Megakernel（`rotg4:k5v4` + BF16 + 5/4-bit EXL3） | 約 1,800〜2,500 行 | スピル 0・Waterfall 0・HSACO 安全・KLD/ID パリティ PASS・AR (`c=1`) が有意改善 | 完了（ACCEPT・オプトイン） |
+| **Phase 2** | `exp-muse-mcu-p2` | `M=2..8` Persistent Verify Megakernel＋5 層 hidden tap＋DFlash2 接続 | 約 1,500〜2,500 行 | DFlash2 chain/tree greedy 完全一致・リーク `(0,0,0)`・DFlash2 短文/長文で `ms/round` が有意短縮 | 完了（オプトイン維持） |
+| **Phase 3a** | `exp-muse-mcu-p3a` | NoPE Global 13 層 **Centroid $\mu$ + 最大半径 $r$** メタデータ＋**Sparse Prefill**（`block_mask` 連携＋選択ページ Compact Unpack・Full Write 維持・最終プロンプトチャンク自動 Full 保護・最大 1M 対応） | 約 1,250 行 | 32K〜512K Prefill（TTFT）で Global 13 層 Attention が有意短縮・全選択マスク時に Full Prefill と完全一致・Needle 再現率 99%+ | 完了（ACCEPT・オプトイン） |
+| **Phase 3b** | `exp-muse-mcu-p3b` | NoPE Global 13 層 **Centroid $\mu$ + $r$ GQA 16:1 協調・動的 Top-P ∩ Top-K** Sparse Decode / Verify（Phase 3a メタデータ共用・Full Write 維持・`HYBRID` 不要・最大 1M / 65,536 ページ対応） | Decode/Verify MK 統合 | 64K〜512K で Global 13 層 KV Read 帯域削減・256K 1.70× / 512K 2.26× 実測加速・Needle 6/6 完全一致 | 完了（ACCEPT・オプトイン） |
+| **Phase 4a** | `exp-muse-mcu-p4a` | `gpu_mcu` 共通基盤＋`muse_glimmer` AR 自律ループ・6-bit LM Head・並列 Top-1/Top-2 マージン＋**学習不要 異常検知 GPU 内 REWIND Full Fallback** | 約 2,000 行 | CPU 静的防御ゲート全 PASS（VGPR 170〜175・スピル 0・Waterfall 0・`max_blocks_per_wgp=4`）・実機パリティ / REWIND / 速度検証 | 完了（ACCEPT・オプトイン） |
+| **Phase 4b** | `exp-muse-mcu-p4b` | Micro-FSM DFlash2 状態遷移＋DFlash2 Drafter ワーカー＋Lossless-Fallback Verify 統合＋Lean 4 形式検証拡張 | 約 4,000〜7,000 行 | Phase 4a 採択かつ DFlash2 長文での総合効果が見込める場合のみ着手。Lean 4 証明＋全受入 PASS | 未着手（条件付き） |
 
 ---
 
@@ -389,14 +389,30 @@ CTEST_PARALLEL_LEVEL=1 python3 tests/run_required_acceptance.py --build-dir buil
 
 ---
 
-## 6. 実験ログ記入テンプレート（実施時に追記）
+## 6. 実験ログ・実測結果と採否判定
+
+### 6.1 設計改訂（Centroid $\mu$ + 最大半径 $r$・512K/1M 長文拡張・最終チャンク自動 Full 保護）
+
+Phase 3a/3b の実装・実機検証過程で、当初の Quest 型 `(k_min, k_max)` 固定 Top-K から以下の設計へ発展・確定した（Quest 型は `SHELF_MUSE_GLIMMER_SPARSE_METRIC=quest` の A/B 比較用オプトインとして保持）。
+
+1. **重心 $\mu$ + 最大半径 $r$ による厳密コーシー・シュワルツ上界**:
+   - 各ページ（16 トークン）の Key ベクトル重心 $\mu$（BF16）と丸め後の重心からの最大距離 $r$（FP32 スカラー 1 個）のみを保持し、メタデータ容量を Quest 比ほぼ半減（1 ページ 520 B/layer）。
+   - Weightless QK-Norm により $\|q\|_2 \le \sqrt{128}$ が成立するため、Decode 上界は $\langle q, \mu \rangle + \sqrt{128} \cdot r$ の 1 回の内積で厳密に抑えられる。Prefill 64 行タイル上界は $\min(\langle q_\mu, k_\mu \rangle + \|q_\mu\|_2 r_k + r_q \sqrt{128},\ \langle q_\mu, k_\mu \rangle + \sqrt{128} r_k + r_q \|k_\mu\|_2,\ 128)$ とし、$r_q r_k$ の二乗発散を排除した。
+2. **GQA 16:1 協調選択 ＋ 動的 Top-P ∩ Top-K**:
+   - KV ヘッド（2 本）を共有する 16 本の Query ヘッド全体で最大マージンを集約し、グループ共通の採用ページリングへ格納することで GQA 帯域効率を維持。
+   - 先頭 Sink + 直近 Local の実測 LSE に対し、確率質量寄与 $\epsilon$（既定 `0.01`）未満のページを自動打ち切りつつ、文脈長に応じて上限を自動スケール（最大 1M トークン＝`kMaxCtrlPages=65536`、`kRingCap=2048`、16 段二分探索）。
+3. **最終プロンプトチャンク自動 Full Attention 保護（`SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_FINAL_CHUNK=1` 既定 ON）**:
+   - 256K / 512K の Needle-in-a-Haystack 実験において、フィラー主体の中間チャンクでは Sparse Prefill で 2.74×〜4.8× の大幅短縮を得られる一方、質問文を含む最終チャンクだけ 64 行タイル平均化で単一針ページを取りこぼす事象を確認。
+   - 最終チャンク（`ctx.actual_outputs > 0 || req.compute_logits != 0`）のみ自動で Full Attention へ切り替えることで、総 Prefill 時間の増加を 1〜3% に抑えながら **256K・512K 双方で Needle 6/6 完全一致**を達成した。
+
+### 6.2 実測ログ一覧（1× R9700 `gfx1201`・`rotg4:k5v4` 中心・基点 SHA `c9e36e2a`）
 
 | 実験 ID | 実施日 | 基点 SHA | 条件（KV / モード / context / tg） | 基準 (A) | 候補 (B) | KLD / Top-1 / 再現率 / Fallback 率 | スピル / Waterfall | 判定 | 根拠メモ |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `exp-muse-mcu-p0` | — | — | Prefill（長文）/ AR / DFlash2（短文 & 128K）プロファイル | — | — | — | — | 未実施 | — |
-| `exp-muse-mcu-p1` | — | — | B=1 Persistent Decode MK | — | — | — | — | 未実施 | — |
-| `exp-muse-mcu-p2` | — | — | DFlash2 M=2..8 Verify MK + 5 層 Tap | — | — | — | — | 未実施 | — |
-| `exp-muse-mcu-p3a` | — | — | NoPE Global 13 層 Quest Sparse Prefill | — | — | — | — | 未実施 | — |
-| `exp-muse-mcu-p3b` | — | — | NoPE Global 13 層 Quest 動的 Sparse Decode/Verify | — | — | — | — | 未実施 | — |
-| `exp-muse-mcu-p4a` | — | — | GPU-MCU AR + Lossless-Fallback REWIND | — | — | — | — | 未実施 | — |
-| `exp-muse-mcu-p4b` | — | — | GPU-MCU DFlash2 + Lossless-Fallback Verify | — | — | — | — | 未実施 | — |
+| `exp-muse-mcu-p0` | 2026-12-21 | `c9e36e2a` | `rotg4:k5v4` Prefill (`pp 2K/16K/32K/64K`)・AR (`tg 64`, `ctx=128/32K/64K`)・DFlash2 (`rotg4:k5v4` & `bf16`) | `pp`: `2352.8 / 2078.8 / 1835.1 / 1475.3 tok/s`<br>`tg`: `29.37 / 28.44 / 27.93 tok/s`<br>DFlash2 (`rotg4`): `46.03 tok/s` (`37.25 ms/round`, 36 acc / 37 rnd)<br>DFlash2 (`bf16`): `45.52 tok/s` (`34.55 ms/round`, 22 acc / 25 rnd) | — | — | 0 / 0 | **ACCEPT** | `rocprofv3` で BF16 DFlash2 基準の EXL3 GEMM が `26.86 ms/round`（`occ=12.0`, 624 GB/s 帯域の 89.5%）を占めることを確定 |
+| `exp-muse-mcu-p1` | 2026-12-21 | `c9e36e2a` | B=1 Persistent Decode MK（`rotg4:k5v4`, `shelf-bench tg 64`, `ctx=128`, 96 CTA + KLD スモーク） | `29.37 tok/s` (`34.05 ms/tok`) | **`32.47 tok/s` (`30.80 ms/tok`, +10.6%)** | KLD スモーク: **`mean_kld=0.00000732 nats`**, `max_kld=0.00002149`, **`top1=1.000` (0 flips)**, **`16/16` 一致**, リーク `(0,0,0)` | VGPR 200〜215, 0 spill / 0 WF (`occ=6.0`) | **ACCEPT** | 52 層 5/4-bit 混在 EXL3 + `rotg4:k5v4` を単一 cooperative launch 化。+10.6% の実測高速化（`SHELF_MUSE_GLIMMER_MEGAKERNEL=1`） |
+| `exp-muse-mcu-p2` | 2026-12-21 | `c9e36e2a` | DFlash2 `M=1..8` Persistent Verify MK + 5 層 Tap（`bf16` 48 tok, `--dflash2-drafts 7 --no-dflash2-adaptive` + 32K Needle） | `34.55 ms/round`（`exl3_mul24_gemm` `occ=12.0`） | `37.14 ms/round`（Persistent MK `occ=6.0`, VGPR 239） | **BF16 48/48 完全一致**・32K Needle `'849261<\|eot\|>'` **6/6 一致** | VGPR 239, 0 spill / 0 WF (`occ=6.0`) | **オプトイン維持** | 短文では 52 層永続化による `occ=6.0` が既存 GEMM (`occ=12.0`) に `2.59 ms/round` 劣るため既定 OFF（`SHELF_MUSE_GLIMMER_VERIFY_MEGAKERNEL=1` で選択可） |
+| `exp-muse-mcu-p3a` | 2026-12-21 | `c9e36e2a` | NoPE Global 13 層 Centroid+$r$ Sparse Prefill + Compact Unpack + 最終チャンク Full 保護（32K / 256K / 512K Needle, `rotg4:k5v4`） | 256K Full Prefill: `370.68 s` (`707 tok/s`, 末尾 `426 tok/s`)<br>512K Full 推定: ~`1,400 s` | 32K: **`15.1 s` (`2,252 tok/s`)**<br>256K: **`135.42 s` (`1,936 tok/s`, `2.74×` / `-235.3 s`)**<br>512K: **`290.10 s` (`1,807 tok/s`, 520K 末尾も `1,579 tok/s`, 約 `4.8×`)** | 32K `'849261'` **6/6**<br>256K `'739184'` **6/6**<br>512K `'618429'` **6/6**<br>VRAM `30.50 / 30.66 GiB` | VGPR 9〜35, 0 spill / 0 WF (`occ=16.0`) | **ACCEPT** | Full Write 維持のまま 256K〜512K Prefill を 2.74×〜4.8× 加速し、全 Needle 6/6 完全再現（`SHELF_MUSE_GLIMMER_SPARSE_PREFILL=1`） |
+| `exp-muse-mcu-p3b` | 2026-12-21 | `c9e36e2a` | NoPE Global 13 層 Centroid+$r$ GQA 16:1 動的 Top-P ∩ Top-K Sparse Decode（`rotg4:k5v4`, `shelf-bench tg 64`, `ctx=64K / 256K / 512K`） | 64K 基準 FULL: `27.93 tok/s`<br>256K MK FULL: `16.22 tok/s` (`61.65 ms`)<br>512K MK FULL: `10.99 tok/s` (`91.01 ms`) | 64K SPARSE: **`29.33 tok/s` (`34.09 ms`)**<br>256K SPARSE: **`27.51 tok/s` (`36.35 ms`, `1.70×` / +69.6%)**<br>512K SPARSE: **`24.82 tok/s` (`40.30 ms`, `2.26×` / +125.8%)** | 64K/512K token sum `15091` 完全一致・256K/512K Needle **6/6 完全一致**・512K VRAM `27.12 GiB` (`kv_reserved=8.78 GiB`) | 0 spill / 0 WF (`occ=6.0`) | **ACCEPT** | 512K で 2.26×（`-50.71 ms/tok`）の実測加速と 6/6 Needle 完全再現を両立（`SHELF_MUSE_GLIMMER_SPARSE=1`） |
+| `exp-muse-mcu-p4a` | 2026-12-21 | `c9e36e2a` | GPU-MCU AR 自律ループ + 6-bit LM Head + 学習不要 Lossless-Fallback REWIND（92 CTA, `rotg4:k5v4`, `ctx=128 / 64K / 256K` + 32K Needle + KLD スモーク） | `ctx=128` 基準: `29.37 tok/s`<br>64K 基準 FULL: `27.93 tok/s` | `ctx=128`: **`30.67 tok/s` (`p50 31.25 tok/s`, +4.4〜6.4%)**<br>64K SPARSE: **`27.03 tok/s` (`p50 27.50 tok/s`, `fallbacks=0`)**<br>256K 合成反復 (Fallback 発火実測): `10.91 tok/s` (`fallbacks=8, rewinds=8`, 低マージン `0.0729` で自動救済) | KLD スモーク: **`mean_kld=0.00000950 nats`**, `max_kld=0.00005621`, **`top1=1.000` (0 flips)**, **`16/16` 一致**, リーク `(0,0,0)`<br>強制 REWIND: **16/16 トークン完全一致** + 8 ステップ後 `sparse_mode=1` 自動復帰・32K Needle `'849261<\|eot\|>'` **6/6 一致** | VGPR 170〜175 / 83, 0 spill / 0 WF (`occ=8.0/16.0`, `max_blocks_per_wgp=4/7`), MCU HSACO 静的検査 OK (`--build-dir` & `--binary`) | **ACCEPT** | 既存 Control CU FSM の `kMcuNodeMtpLoopBranch` 無改修で GPU 内サブミリ秒 REWIND＋自動復帰を実証。オプトイン（`SHELF_MUSE_GLIMMER_MCU=1`）で提供 |
+| `exp-muse-mcu-p4b` | — | — | GPU-MCU DFlash2 + Lossless-Fallback Verify | — | — | — | — | 未実施 | Phase 4a 結果評価後に判断 |

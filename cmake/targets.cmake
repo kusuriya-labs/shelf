@@ -827,6 +827,11 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/model/config.cpp
     src/shelf/models/muse_glimmer/model/direct_forward.hip
     src/shelf/models/muse_glimmer/model/executor_definition.cpp
+    src/shelf/models/muse_glimmer/model/mcu_decode.hip
+    src/shelf/models/muse_glimmer/model/mcu_worker_images.cpp
+    src/shelf/models/muse_glimmer/kernels/decode_megakernel.hip
+    src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip
+    src/shelf/models/muse_glimmer/kernels/sparse_attention.hip
     src/shelf/models/muse_glimmer/weights/model_weights.cpp
     src/shelf/models/muse_glimmer/runner.hip
     src/shelf/models/muse_glimmer/vision/vision_weights.cpp
@@ -851,11 +856,20 @@ add_library(shelf_models STATIC
     src/shelf/models/vision_encoder.cpp)
 target_compile_features(shelf_models PRIVATE cxx_std_20)
 target_include_directories(shelf_models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(shelf_models PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_include_directories(shelf_models SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 target_link_libraries(shelf_models PUBLIC shelf_moe shelf_qwen35 shelf_qwen35_runtime shelf_qwen4 shelf_hy4_model shelf_mistral5_model shelf_kernels_device shelf_gpu)
 target_compile_options(shelf_models PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
 shelf_set_hip_archs(shelf_models)
+shelf_embed_gpu_mcu_worker_hsaco(
+    muse_glimmer_mcu
+    src/shelf/models/muse_glimmer/kernels/mcu_workers.hip
+    shelf_models
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/mcu_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/megakernel.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/exl3_sdot4_device.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
+)
 
 # Family-neutral speculative drafter runtime (MTP). The lowering of a family's MTP
 # block stays in that family; the drafter graph, reserve, snapshot and batch step are

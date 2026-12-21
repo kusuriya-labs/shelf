@@ -1,7 +1,11 @@
+#include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
+#include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
+#include <shelf/models/muse_glimmer/model/mcu_decode.h>
 #include <shelf/runtime/executor.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -97,6 +101,7 @@ int main() {
     CHECK(def.ok());
     CHECK(def.value().input.lowered.graph.nodes.empty());
     CHECK(def.value().config.direct_forward.active());
+    CHECK(def.value().config.custom_decode.resident_eligible != nullptr);
     CHECK(def.value().config.rope_profiles.size() == 1u);
 
     auto plan = shelf::runtime::plan_executor(def.release(), 2u);
@@ -107,6 +112,72 @@ int main() {
     CHECK(plan.value().logits_width == 202048u);
     CHECK(plan.value().rope_table_count == 1u);
     CHECK(plan.value().direct_needs_exl3_workspace);
+
+    static_assert(shelf::muse_glimmer::kMuseMcuMaxGrid == 128u);
+    static_assert(shelf::muse_glimmer::kMuseMcuMaxSplits == 64u);
+    static_assert(shelf::muse_glimmer::kMuseMcuRingCap == 2048u);
+    static_assert(shelf::muse_glimmer::kMuseMcuMaxCtrlPages == 65536u);
+    static_assert(alignof(shelf::muse_glimmer::MuseMcuWorkspace) >= 256u);
+    static_assert(alignof(shelf::muse_glimmer::MuseGlimmerSparseFallbackState) >= 64u);
+    static_assert(alignof(shelf::muse_glimmer::MuseGlimmerMcuDecodeArgs) >= 64u);
+    static_assert(alignof(shelf::muse_glimmer::MuseGlimmerMcuLmHeadArgs) >= 64u);
+
+    {
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_FINAL_CHUNK");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_TOPK_MAX");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_CHUNK_TOPK");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_TILE_TOPK");
+        unsetenv("SHELF_MUSE_GLIMMER_MCU");
+        const auto def_sp = shelf::muse_glimmer::read_sparse_config_from_env();
+        CHECK(!def_sp.decode_enabled);
+        CHECK(!def_sp.prefill_enabled);
+        CHECK(def_sp.use_centroid);
+        CHECK(def_sp.prefill_full_final_chunk);
+        CHECK(!def_sp.prefill_chunk_topk_explicit);
+        CHECK(!def_sp.prefill_tile_topk_explicit);
+        CHECK(!def_sp.decode_topk_max_explicit);
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_env_enabled());
+
+        setenv("SHELF_MUSE_GLIMMER_SPARSE", "1", 1);
+        setenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL", "1", 1);
+        setenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_FINAL_CHUNK", "0", 1);
+        setenv("SHELF_MUSE_GLIMMER_SPARSE_TOPK_MAX", "512", 1);
+        setenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_CHUNK_TOPK", "384", 1);
+        setenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_TILE_TOPK", "192", 1);
+        setenv("SHELF_MUSE_GLIMMER_MCU", "1", 1);
+        const auto on_sp = shelf::muse_glimmer::read_sparse_config_from_env();
+        CHECK(on_sp.decode_enabled);
+        CHECK(on_sp.prefill_enabled);
+        CHECK(!on_sp.prefill_full_final_chunk);
+        CHECK(on_sp.decode_topk_max_explicit);
+        CHECK(on_sp.decode_topk_max_pages == 512u);
+        CHECK(on_sp.prefill_chunk_topk_explicit);
+        CHECK(on_sp.prefill_chunk_topk_pages == 384u);
+        CHECK(on_sp.prefill_tile_topk_explicit);
+        CHECK(on_sp.prefill_tile_topk_pages == 192u);
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_env_enabled());
+
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_FINAL_CHUNK");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_TOPK_MAX");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_CHUNK_TOPK");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_TILE_TOPK");
+        unsetenv("SHELF_MUSE_GLIMMER_MCU");
+    }
+
+    {
+        shelf::muse_glimmer::MuseGlimmerSparseState sp_state;
+        CHECK(!sp_state.initialized());
+        CHECK(sp_state.shutdown().ok());
+        CHECK(sp_state.shutdown().ok());
+
+        shelf::muse_glimmer::MuseGlimmerMcuSession mcu_session;
+        CHECK(mcu_session.shutdown().ok());
+        CHECK(mcu_session.shutdown().ok());
+    }
 
     std::printf("test_muse_glimmer_direct_contract: PASS\n");
     return 0;

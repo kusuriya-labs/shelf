@@ -1,0 +1,472 @@
+#pragma once
+
+#include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+
+namespace shelf::muse_glimmer::detail {
+
+using int32x2_t = int32_t __attribute__((ext_vector_type(2)));
+using int32x8_t = int32_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ std::uint32_t load_nt_u32(const std::uint32_t* p) {
+    return __builtin_nontemporal_load(p);
+}
+
+__device__ __forceinline__ std::int32_t signed_dot4(std::int32_t w, std::int32_t c, std::int32_t acc) {
+#if defined(__GFX10__)
+    return __builtin_amdgcn_sdot4(w, c, acc, false);
+#else
+    return __builtin_amdgcn_sudot4(true, w, true, c, acc, false);
+#endif
+}
+
+__device__ __forceinline__ std::uint32_t decode_state_b3_bias(std::uint32_t state, std::uint32_t bias_c) {
+    return __builtin_amdgcn_udot4(__umul24(state, 0xDCD12Du), 0x40404040u, bias_c, false);
+}
+
+__device__ __forceinline__ std::int32_t pack4_b3_signed(
+    std::uint32_t s0, std::uint32_t s1, std::uint32_t s2, std::uint32_t s3, std::uint32_t bias_c) {
+    const std::uint32_t p01 = __builtin_amdgcn_perm(
+        decode_state_b3_bias(s1, bias_c), decode_state_b3_bias(s0, bias_c), 0x0c0c0501u);
+    const std::uint32_t p23 = __builtin_amdgcn_perm(
+        decode_state_b3_bias(s3, bias_c), decode_state_b3_bias(s2, bias_c), 0x0c0c0501u);
+    return static_cast<std::int32_t>(p01 | (p23 << 16u));
+}
+
+__device__ __forceinline__ int32x2_t decode_tile_rate8(
+    std::uint32_t w1, std::uint32_t prev_lane, std::uint32_t bias_c) {
+    const std::uint32_t w0 = __shfl(w1, prev_lane);
+    const std::uint32_t u_hi = __builtin_amdgcn_alignbit(w0, w1, 20u);
+    int32x2_t a;
+    a[0] = pack4_b3_signed(
+        __builtin_amdgcn_ubfe(u_hi, 8u, 16u),
+        __builtin_amdgcn_ubfe(u_hi, 4u, 16u),
+        u_hi & 0xFFFFu,
+        w1 >> 16u, bias_c);
+    a[1] = pack4_b3_signed(
+        __builtin_amdgcn_ubfe(w1, 12u, 16u),
+        __builtin_amdgcn_ubfe(w1, 8u, 16u),
+        __builtin_amdgcn_ubfe(w1, 4u, 16u),
+        w1 & 0xFFFFu, bias_c);
+    return a;
+}
+
+__device__ __forceinline__ void load4_rate10_nmajor(
+    const std::uint32_t* quad_lane, std::uint32_t (&words)[5]) {
+    words[0] = load_nt_u32(quad_lane + 0u);
+    words[1] = load_nt_u32(quad_lane + 32u);
+    words[2] = load_nt_u32(quad_lane + 64u);
+    words[3] = load_nt_u32(quad_lane + 96u);
+    words[4] = load_nt_u32(quad_lane + 128u);
+}
+
+__device__ __forceinline__ void load2_rate12_nmajor(
+    const std::uint32_t* pair_lane, std::uint32_t (&words)[3]) {
+    words[0] = load_nt_u32(pair_lane + 0u);
+    words[1] = load_nt_u32(pair_lane + 32u);
+    words[2] = load_nt_u32(pair_lane + 64u);
+}
+
+template <std::uint32_t kBits>
+__device__ __forceinline__ float exl3_sdot4_wave_b1(
+    const std::uint32_t* trellis,
+    const std::uint32_t* q_codes_u32,
+    const float* q_scales,
+    std::uint32_t k,
+    std::uint32_t nt,
+    std::uint32_t kc0,
+    std::uint32_t kc1,
+    std::uint32_t lane) {
+    if (kc0 >= kc1) return 0.0f;
+    constexpr std::uint32_t kWords = 8u * kBits;
+    const std::uint32_t k_tiles = k >> 4u;
+    const std::uint32_t lane_high = lane >> 4u;
+    const std::uint64_t base_tile =
+        static_cast<std::uint64_t>(nt) * k_tiles + static_cast<std::uint64_t>(kc0) * 8u;
+    const std::uint32_t* wp = trellis + base_tile * kWords + lane;
+    float acc = 0.0f;
+
+    if constexpr (kBits == 4u) {
+        std::uint32_t bias_c = 0x80C0u;
+        asm("" : "+v"(bias_c));
+        const std::uint32_t prev_lane = (lane + 31u) & 31u;
+        std::uint32_t cur[4];
+        std::uint32_t nxt[4];
+        #pragma unroll
+        for (std::uint32_t i = 0u; i < 4u; ++i) cur[i] = load_nt_u32(wp + i * 32u);
+        wp += 128u;
+        for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+            const std::uint32_t qw = q_codes_u32[kc * 32u + lane];
+            const float sc = q_scales[kc];
+            std::int32_t acci = 0;
+            #pragma clang loop unroll(disable)
+            for (std::uint32_t kh = 0u; kh < 2u; ++kh) {
+                const bool has_next = (kh == 0u) || (kc + 1u < kc1);
+                if (has_next) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 4u; ++i) nxt[i] = load_nt_u32(wp + i * 32u);
+                    wp += 128u;
+                }
+                const std::uint32_t kh_lane = kh * 16u + lane_high * 2u;
+                #pragma unroll
+                for (std::uint32_t ks = 0u; ks < 4u; ++ks) {
+                    const int32x2_t a = decode_tile_rate8(cur[ks], prev_lane, bias_c);
+                    const std::uint32_t b0 = __shfl(qw, kh_lane + ks * 4u);
+                    const std::uint32_t b1 = __shfl(qw, kh_lane + ks * 4u + 1u);
+                    acci = signed_dot4(a[0], static_cast<std::int32_t>(b0), acci);
+                    acci = signed_dot4(a[1], static_cast<std::int32_t>(b1), acci);
+                }
+                if (has_next) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 4u; ++i) cur[i] = nxt[i];
+                }
+            }
+            acci += __shfl_xor(acci, 16u);
+            acc += static_cast<float>(acci) * sc;
+        }
+    } else if constexpr (kBits == 5u) {
+        using namespace shelf::kernel::exl3_detail::mul24;
+        std::uint32_t cur[5];
+        std::uint32_t nxt[5];
+        load4_rate10_nmajor(wp, cur);
+        for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+            const std::uint32_t qw = q_codes_u32[kc * 32u + lane];
+            const float sc = q_scales[kc];
+            std::int32_t acci = 0;
+            #pragma clang loop unroll(disable)
+            for (std::uint32_t kq = 0u; kq < 2u; ++kq) {
+                const bool has_next = (kq == 0u) || (kc + 1u < kc1);
+                if (has_next) {
+                    wp += 160u;
+                    load4_rate10_nmajor(wp, nxt);
+                }
+                const std::uint32_t kh_lane = kq * 16u + lane_high * 2u;
+                {
+                    const int32x2_t a = fast_decode_tile_rate10<0u, true>(cur[0], cur[1], lane);
+                    acci = signed_dot4(a[0], static_cast<std::int32_t>(__shfl(qw, kh_lane + 0u)), acci);
+                    acci = signed_dot4(a[1], static_cast<std::int32_t>(__shfl(qw, kh_lane + 1u)), acci);
+                }
+                {
+                    const int32x2_t a = fast_decode_tile_rate10<1u, true>(cur[1], cur[2], lane);
+                    acci = signed_dot4(a[0], static_cast<std::int32_t>(__shfl(qw, kh_lane + 4u)), acci);
+                    acci = signed_dot4(a[1], static_cast<std::int32_t>(__shfl(qw, kh_lane + 5u)), acci);
+                }
+                {
+                    const int32x2_t a = fast_decode_tile_rate10<2u, true>(cur[2], cur[3], lane);
+                    acci = signed_dot4(a[0], static_cast<std::int32_t>(__shfl(qw, kh_lane + 8u)), acci);
+                    acci = signed_dot4(a[1], static_cast<std::int32_t>(__shfl(qw, kh_lane + 9u)), acci);
+                }
+                {
+                    const int32x2_t a = fast_decode_tile_rate10<3u, true>(cur[3], cur[4], lane);
+                    acci = signed_dot4(a[0], static_cast<std::int32_t>(__shfl(qw, kh_lane + 12u)), acci);
+                    acci = signed_dot4(a[1], static_cast<std::int32_t>(__shfl(qw, kh_lane + 13u)), acci);
+                }
+                if (has_next) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 5u; ++i) cur[i] = nxt[i];
+                }
+            }
+            acci += __shfl_xor(acci, 16u);
+            acc += static_cast<float>(acci) * sc;
+        }
+    } else if constexpr (kBits == 6u) {
+        using namespace shelf::kernel::exl3_detail::mul24;
+        std::uint32_t cur[3];
+        std::uint32_t nxt[3];
+        load2_rate12_nmajor(wp, cur);
+        for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+            const std::uint32_t qw = q_codes_u32[kc * 32u + lane];
+            const float sc = q_scales[kc];
+            std::int32_t acci = 0;
+            #pragma clang loop unroll(disable)
+            for (std::uint32_t kp = 0u; kp < 4u; ++kp) {
+                const bool has_next = (kp < 3u) || (kc + 1u < kc1);
+                if (has_next) {
+                    wp += 96u;
+                    load2_rate12_nmajor(wp, nxt);
+                }
+                const std::uint32_t kh_lane = kp * 8u + lane_high * 2u;
+                {
+                    const int32x2_t a = fast_decode_tile_rate12<false, true>(cur[0], cur[1], lane);
+                    acci = signed_dot4(a[0], static_cast<std::int32_t>(__shfl(qw, kh_lane + 0u)), acci);
+                    acci = signed_dot4(a[1], static_cast<std::int32_t>(__shfl(qw, kh_lane + 1u)), acci);
+                }
+                {
+                    const int32x2_t a = fast_decode_tile_rate12<true, true>(cur[1], cur[2], lane);
+                    acci = signed_dot4(a[0], static_cast<std::int32_t>(__shfl(qw, kh_lane + 4u)), acci);
+                    acci = signed_dot4(a[1], static_cast<std::int32_t>(__shfl(qw, kh_lane + 5u)), acci);
+                }
+                if (has_next) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 3u; ++i) cur[i] = nxt[i];
+                }
+            }
+            acci += __shfl_xor(acci, 16u);
+            acc += static_cast<float>(acci) * sc;
+        }
+    }
+    return acc * shelf::quantization::exl3::kExl3Int8GridStep;
+}
+
+template <std::uint32_t kBits, std::uint32_t kM>
+__device__ __forceinline__ void exl3_sdot4_wave_bm(
+    const std::uint32_t* trellis,
+    const std::uint32_t* q_codes_u32,
+    const float* q_scales,
+    std::uint32_t code_row_stride_u32,
+    std::uint32_t scale_row_stride,
+    std::uint32_t active_m,
+    std::uint32_t k,
+    std::uint32_t nt,
+    std::uint32_t kc0,
+    std::uint32_t kc1,
+    std::uint32_t lane,
+    float (&out_m)[kM]) {
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < kM; ++m) out_m[m] = 0.0f;
+    if (kc0 >= kc1) return;
+    constexpr std::uint32_t kWords = 8u * kBits;
+    const std::uint32_t k_tiles = k >> 4u;
+    const std::uint32_t lane_high = lane >> 4u;
+    const std::uint64_t base_tile =
+        static_cast<std::uint64_t>(nt) * k_tiles + static_cast<std::uint64_t>(kc0) * 8u;
+    const std::uint32_t* wp = trellis + base_tile * kWords + lane;
+
+    if constexpr (kBits == 4u) {
+        std::uint32_t bias_c = 0x80C0u;
+        asm("" : "+v"(bias_c));
+        const std::uint32_t prev_lane = (lane + 31u) & 31u;
+        std::uint32_t cur[4];
+        std::uint32_t nxt[4];
+        #pragma unroll
+        for (std::uint32_t i = 0u; i < 4u; ++i) cur[i] = load_nt_u32(wp + i * 32u);
+        wp += 128u;
+        for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+            std::uint32_t qw[kM];
+            std::int32_t acci[kM];
+            #pragma unroll
+            for (std::uint32_t m = 0u; m < kM; ++m) {
+                qw[m] = (m < active_m) ? q_codes_u32[static_cast<std::size_t>(m) * code_row_stride_u32 + kc * 32u + lane] : 0u;
+                acci[m] = 0;
+            }
+            #pragma clang loop unroll(disable)
+            for (std::uint32_t kh = 0u; kh < 2u; ++kh) {
+                const bool has_next = (kh == 0u) || (kc + 1u < kc1);
+                if (has_next) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 4u; ++i) nxt[i] = load_nt_u32(wp + i * 32u);
+                    wp += 128u;
+                }
+                const std::uint32_t kh_lane = kh * 16u + lane_high * 2u;
+                #pragma unroll
+                for (std::uint32_t ks = 0u; ks < 4u; ++ks) {
+                    const int32x2_t a = decode_tile_rate8(cur[ks], prev_lane, bias_c);
+                    const std::uint32_t sl0 = kh_lane + ks * 4u;
+                    #pragma unroll
+                    for (std::uint32_t m = 0u; m < kM; ++m) {
+                        const std::uint32_t b0 = __shfl(qw[m], sl0);
+                        const std::uint32_t b1 = __shfl(qw[m], sl0 + 1u);
+                        acci[m] = signed_dot4(a[0], static_cast<std::int32_t>(b0), acci[m]);
+                        acci[m] = signed_dot4(a[1], static_cast<std::int32_t>(b1), acci[m]);
+                    }
+                }
+                if (has_next) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 4u; ++i) cur[i] = nxt[i];
+                }
+            }
+            #pragma unroll
+            for (std::uint32_t m = 0u; m < kM; ++m) {
+                if (m < active_m) {
+                    acci[m] += __shfl_xor(acci[m], 16u);
+                    out_m[m] += static_cast<float>(acci[m]) * q_scales[static_cast<std::size_t>(m) * scale_row_stride + kc];
+                }
+            }
+        }
+    } else if constexpr (kBits == 5u) {
+        using namespace shelf::kernel::exl3_detail::mul24;
+        std::uint32_t cur[5];
+        std::uint32_t nxt[5];
+        load4_rate10_nmajor(wp, cur);
+        for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+            std::uint32_t qw[kM];
+            std::int32_t acci[kM];
+            #pragma unroll
+            for (std::uint32_t m = 0u; m < kM; ++m) {
+                qw[m] = (m < active_m) ? q_codes_u32[static_cast<std::size_t>(m) * code_row_stride_u32 + kc * 32u + lane] : 0u;
+                acci[m] = 0;
+            }
+            #pragma clang loop unroll(disable)
+            for (std::uint32_t kq = 0u; kq < 2u; ++kq) {
+                const bool has_next = (kq == 0u) || (kc + 1u < kc1);
+                if (has_next) {
+                    wp += 160u;
+                    load4_rate10_nmajor(wp, nxt);
+                }
+                const std::uint32_t kh_lane = kq * 16u + lane_high * 2u;
+                auto apply_tile = [&](const int32x2_t a, std::uint32_t sl0) {
+                    #pragma unroll
+                    for (std::uint32_t m = 0u; m < kM; ++m) {
+                        const std::uint32_t b0 = __shfl(qw[m], sl0);
+                        const std::uint32_t b1 = __shfl(qw[m], sl0 + 1u);
+                        acci[m] = signed_dot4(a[0], static_cast<std::int32_t>(b0), acci[m]);
+                        acci[m] = signed_dot4(a[1], static_cast<std::int32_t>(b1), acci[m]);
+                    }
+                };
+                apply_tile(fast_decode_tile_rate10<0u, true>(cur[0], cur[1], lane), kh_lane + 0u);
+                apply_tile(fast_decode_tile_rate10<1u, true>(cur[1], cur[2], lane), kh_lane + 4u);
+                apply_tile(fast_decode_tile_rate10<2u, true>(cur[2], cur[3], lane), kh_lane + 8u);
+                apply_tile(fast_decode_tile_rate10<3u, true>(cur[3], cur[4], lane), kh_lane + 12u);
+                if (has_next) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 5u; ++i) cur[i] = nxt[i];
+                }
+            }
+            #pragma unroll
+            for (std::uint32_t m = 0u; m < kM; ++m) {
+                if (m < active_m) {
+                    acci[m] += __shfl_xor(acci[m], 16u);
+                    out_m[m] += static_cast<float>(acci[m]) * q_scales[static_cast<std::size_t>(m) * scale_row_stride + kc];
+                }
+            }
+        }
+    }
+    const float gs = shelf::quantization::exl3::kExl3Int8GridStep;
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < kM; ++m) out_m[m] *= gs;
+}
+
+template <std::uint32_t kBits>
+__device__ __forceinline__ void exl3_wmma_wave_m8_packed(
+    const std::uint32_t* trellis,
+    const std::int8_t* codes_packed,
+    const float* scales_packed,
+    float* out_buf,
+    std::uint32_t out_row_stride,
+    std::uint32_t out_col_base,
+    std::uint32_t rows,
+    std::uint32_t k,
+    std::uint32_t nt,
+    std::uint32_t kc0,
+    std::uint32_t kc1,
+    std::uint32_t lane) {
+    constexpr std::uint32_t kWords = 8u * kBits;
+    const std::uint32_t k_tiles = k >> 4u;
+    const std::uint32_t col = lane & 15u;
+    const std::uint32_t half = lane >> 4u;
+    const bool a_ok = col < rows;
+    const std::int8_t* arow_base =
+        codes_packed + static_cast<std::size_t>(a_ok ? col : 0u) * 128u + half * 8u;
+    const std::uint64_t base_tile =
+        static_cast<std::uint64_t>(nt) * k_tiles + static_cast<std::uint64_t>(kc0) * 8u;
+    const std::uint32_t* wp = trellis + base_tile * kWords + lane;
+
+    float accf[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (kc0 < kc1) {
+        auto load_a = [&](std::uint32_t kc, std::uint32_t s) -> int32x2_t {
+            if (!a_ok) return int32x2_t{0, 0};
+            return *reinterpret_cast<const int32x2_t*>(
+                arow_base + static_cast<std::size_t>(kc) * 1024u + s * 16u);
+        };
+
+        if constexpr (kBits == 4u) {
+            std::uint32_t bias_c = 0x80C0u;
+            asm("" : "+v"(bias_c));
+            const std::uint32_t prev_lane = (lane + 31u) & 31u;
+            std::uint32_t cur[4];
+            std::uint32_t nxt[4];
+            #pragma unroll
+            for (std::uint32_t i = 0u; i < 4u; ++i) cur[i] = load_nt_u32(wp + i * 32u);
+            wp += 128u;
+            for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+                int32x8_t acc{0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma clang loop unroll(disable)
+                for (std::uint32_t kh = 0u; kh < 2u; ++kh) {
+                    const bool has_next = (kh == 0u) || (kc + 1u < kc1);
+                    if (has_next) {
+                        #pragma unroll
+                        for (std::uint32_t i = 0u; i < 4u; ++i) nxt[i] = load_nt_u32(wp + i * 32u);
+                        wp += 128u;
+                    }
+                    #pragma unroll
+                    for (std::uint32_t ks = 0u; ks < 4u; ++ks) {
+                        const int32x2_t b = decode_tile_rate8(cur[ks], prev_lane, bias_c);
+                        const int32x2_t a = load_a(kc, kh * 4u + ks);
+                        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acc, false);
+                    }
+                    if (has_next) {
+                        #pragma unroll
+                        for (std::uint32_t i = 0u; i < 4u; ++i) cur[i] = nxt[i];
+                    }
+                }
+                if (half == 0u) {
+                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * 8u;
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 8u; ++i) {
+                        if (i < rows) {
+                            accf[i] += static_cast<float>(acc[i]) * sc_k[i];
+                        }
+                    }
+                }
+            }
+        } else if constexpr (kBits == 5u) {
+            using namespace shelf::kernel::exl3_detail::mul24;
+            std::uint32_t cur[5];
+            std::uint32_t nxt[5];
+            load4_rate10_nmajor(wp, cur);
+            for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+                int32x8_t acc{0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma clang loop unroll(disable)
+                for (std::uint32_t kq = 0u; kq < 2u; ++kq) {
+                    const bool has_next = (kq == 0u) || (kc + 1u < kc1);
+                    if (has_next) {
+                        wp += 160u;
+                        load4_rate10_nmajor(wp, nxt);
+                    }
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, load_a(kc, kq * 4u + 0u), true,
+                        fast_decode_tile_rate10<0u, true>(cur[0], cur[1], lane), acc, false);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, load_a(kc, kq * 4u + 1u), true,
+                        fast_decode_tile_rate10<1u, true>(cur[1], cur[2], lane), acc, false);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, load_a(kc, kq * 4u + 2u), true,
+                        fast_decode_tile_rate10<2u, true>(cur[2], cur[3], lane), acc, false);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, load_a(kc, kq * 4u + 3u), true,
+                        fast_decode_tile_rate10<3u, true>(cur[3], cur[4], lane), acc, false);
+                    if (has_next) {
+                        #pragma unroll
+                        for (std::uint32_t i = 0u; i < 5u; ++i) cur[i] = nxt[i];
+                    }
+                }
+                if (half == 0u) {
+                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * 8u;
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 8u; ++i) {
+                        if (i < rows) {
+                            accf[i] += static_cast<float>(acc[i]) * sc_k[i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (half == 0u) {
+        const float gs = shelf::quantization::exl3::kExl3Int8GridStep;
+        const std::uint32_t out_col = out_col_base + col;
+        #pragma unroll
+        for (std::uint32_t i = 0u; i < 8u; ++i) {
+            if (i < rows) {
+                out_buf[static_cast<std::size_t>(i) * out_row_stride + out_col] = accf[i] * gs;
+            }
+        }
+    }
+}
+
+}
