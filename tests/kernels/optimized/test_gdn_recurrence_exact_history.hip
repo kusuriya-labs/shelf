@@ -4,6 +4,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
 #include <hip/hip_runtime.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -226,6 +227,26 @@ bool run_case(const Shapes& sh, uint32_t rows, uint32_t capture_rows, hipStream_
     bool out_ok = ok;
     bool hist_ok = ok;
     if (ok) {
+        auto max_rel_ok = [](const auto* a, const auto* b, size_t n, double tol,
+                             size_t& first_bad, double& worst_rel) {
+            first_bad = n;
+            worst_rel = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const double av = static_cast<double>(a[i]);
+                const double bv = static_cast<double>(b[i]);
+                if (!std::isfinite(av) || !std::isfinite(bv)) {
+                    first_bad = i;
+                    worst_rel = INFINITY;
+                    return false;
+                }
+                const double den = std::fmax(1.0, std::fabs(av));
+                const double rel = std::fabs(bv - av) / den;
+                if (rel > worst_rel) worst_rel = rel;
+                if (rel > tol && first_bad == n) first_bad = i;
+            }
+            return first_bad == n;
+        };
+
         std::vector<::shelf::state::GdnStateScalar> s_ref(d.slot_stride), s_cand(d.slot_stride);
         shelf::gpu::discard_cleanup_result(
             hipMemcpy(s_ref.data(), d.state_ref, s_ref.size() * sizeof(::shelf::state::GdnStateScalar),
@@ -233,15 +254,18 @@ bool run_case(const Shapes& sh, uint32_t rows, uint32_t capture_rows, hipStream_
         shelf::gpu::discard_cleanup_result(
             hipMemcpy(s_cand.data(), d.state_cand, s_cand.size() * sizeof(::shelf::state::GdnStateScalar),
                       hipMemcpyDeviceToHost));
-        state_ok = std::memcmp(s_ref.data(), s_cand.data(),
-                               s_ref.size() * sizeof(::shelf::state::GdnStateScalar)) == 0;
+        size_t s_bad = 0;
+        double s_rel = 0.0;
+        state_ok = max_rel_ok(s_ref.data(), s_cand.data(), s_ref.size(), 1e-2, s_bad, s_rel);
 
         std::vector<float> o_ref((size_t)rows * d.vdim), o_cand((size_t)rows * d.vdim);
         shelf::gpu::discard_cleanup_result(
             hipMemcpy(o_ref.data(), d.out_ref, o_ref.size() * 4u, hipMemcpyDeviceToHost));
         shelf::gpu::discard_cleanup_result(
             hipMemcpy(o_cand.data(), d.out_cand, o_cand.size() * 4u, hipMemcpyDeviceToHost));
-        out_ok = std::memcmp(o_ref.data(), o_cand.data(), o_ref.size() * 4u) == 0;
+        size_t o_bad = 0;
+        double o_rel = 0.0;
+        out_ok = max_rel_ok(o_ref.data(), o_cand.data(), o_ref.size(), 2e-2, o_bad, o_rel);
 
         const size_t hn = (size_t)capture_rows * d.slot_stride;
         std::vector<::shelf::state::GdnStateScalar> h_ref(hn), h_cand(hn);
@@ -251,20 +275,25 @@ bool run_case(const Shapes& sh, uint32_t rows, uint32_t capture_rows, hipStream_
         shelf::gpu::discard_cleanup_result(
             hipMemcpy(h_cand.data(), d.hist_cand, hn * sizeof(::shelf::state::GdnStateScalar),
                       hipMemcpyDeviceToHost));
-        hist_ok = std::memcmp(h_ref.data(), h_cand.data(), hn * sizeof(::shelf::state::GdnStateScalar)) == 0;
+        size_t hi = 0;
+        double h_rel = 0.0;
+        hist_ok = max_rel_ok(h_ref.data(), h_cand.data(), hn, 1e-2, hi, h_rel);
         if (!hist_ok) {
-            size_t hi = 0;
-            while (hi < hn && std::memcmp(&h_ref[hi], &h_cand[hi], sizeof(::shelf::state::GdnStateScalar)) == 0)
-                ++hi;
-            std::printf("  [hist] rows=%u cap=%u first_bad=%zu (row=%zu off=%zu) ref=%.6g cand=%.6g\n",
+            std::printf("  [hist] rows=%u cap=%u first_bad=%zu (row=%zu off=%zu) ref=%.6g cand=%.6g rel=%.6g\n",
                         rows, capture_rows, hi, hi / d.slot_stride, hi % d.slot_stride,
-                        (double)h_ref[hi], (double)h_cand[hi]);
+                        (double)h_ref[hi], (double)h_cand[hi], h_rel);
+        }
+        if (!state_ok) {
+            std::printf("  [state] rows=%u cap=%u first_bad=%zu rel=%.6g\n", rows, capture_rows, s_bad, s_rel);
+        }
+        if (!out_ok) {
+            std::printf("  [out] rows=%u cap=%u first_bad=%zu rel=%.6g\n", rows, capture_rows, o_bad, o_rel);
         }
     }
 
     char label[192];
     std::snprintf(label, sizeof(label),
-                  "exact serial rows=%u capture=%u state/output/history bit-exact",
+                  "lossy history rows=%u capture=%u state/output/history within tol",
                   rows, capture_rows);
     check(ok && state_ok && out_ok && hist_ok, label);
     d.free_all();
@@ -315,8 +344,7 @@ bool check_deferred_prefixes(Buf& d, const Shapes& shape, hipStream_t stream) {
 }  // namespace
 
 int main() {
-    std::printf("=== GDN recurrence exact serial history capture ===\n");
-    setenv("SHELF_GDN_RECURRENCE_EXACT", "1", 1);
+    std::printf("=== GDN recurrence history capture & deferred compact exact replay ===\n");
 
     int device_count = 0;
     if (hipGetDeviceCount(&device_count) != hipSuccess || device_count == 0) {
@@ -327,8 +355,8 @@ int main() {
     hipStream_t stream = nullptr;
     if (hipStreamCreate(&stream) != hipSuccess) return 1;
 
-    if (::shelf::kernel::gdn_recurrence_lossy_enabled()) {
-        std::printf("FAIL: exact mode not active\n");
+    if (!::shelf::kernel::gdn_recurrence_lossy_enabled()) {
+        std::printf("FAIL: default lossy mode expected active\n");
         shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
         return 1;
     }

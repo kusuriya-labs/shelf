@@ -38,9 +38,8 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 
 - `pp` の計測にはトークン列の実行と最終行の logits 取得を含む。`--runs` と `--warmup` を指定できる。
 - `tg` の forward は入力ファイルの続きで逐次 decode し、greedy は毎回 argmax を使う。`TG_PREFILL_*` は文脈準備、`TG_*` はウォームアップ後の decode の壁時計時間を示す。
-- `quality` は入力の次トークンを教師として、`--dump` に FP32 logits を書く。`--compare` では同じ入力・位置で作った dump との KL と top-1 一致率を出力する。比較に `SHELF_INKLING2_EXPERTS=reference` で取得した dump を使える。
-- EXL3-INT8 の Inkling チェックポイントも同じコマンドで計測できる。`SHELF_INKLING2_EXL3_EXPERTS` と `SHELF_INKLING2_EXL3_SPLITS` の意味は [Inkling-2-Mini テキスト実行](../developer/inkling2.md#exl3-int8mul24と事前量子化-int8w32-の実行) を参照。
-- `SHELF_INKLING2_FEATURES=1` と `SHELF_INKLING2_TRACE_FILE=<path>` を付けた `tg --mode greedy` は、トークン列と位置ごとの 4 タップ特徴量（`PSFEAT01`）を書き、複数行 verify と単一トークン decode の argmax 不一致数（`VERIFY_ARGMAX_MISMATCH`）を出力する。`SHELF_INKLING2_FEATURES=device SHELF_INKLING2_SPEC=1` では DSpark の投機デコード（`SPEC_*`）を実行する。実験用で、出力は単一トークン decode と一致するとは限らない。
+- `quality` は入力の次トークンを教師として、`--dump` に FP32 logits を書く。`--compare` では同じ入力・位置で作った dump との KL と top-1 一致率を出力する。常に最適化済みの fast エキスパート経路を使用する。
+- EXL3-INT8 の Inkling チェックポイントも同じコマンドで計測できる。詳細は [Inkling-2-Mini テキスト実行](../developer/inkling2.md#exl3-int8mul24と事前量子化-int8w32-の実行) を参照。
 - 各コマンドが重み、KV、その他の状態、arena の確保量、`hipMemGetInfo` が示す空き VRAM の差をバイト単位で出力する。既定の `hipMalloc` 経路で確保量を抑えるには `--arena-gib` を明示する。
 
 ## pp
@@ -81,14 +80,10 @@ Qwen3.8-Flash-Next の `pp` では、EXL3 は TP=4、Quark MXFP4 はメモリ容
 `--moe-cpu` の prefill は token id の分布でホスト側エキスパートの発火数が大きく変わる。
 既定の token id 1 の繰り返しは少数のエキスパートに偏るため、CPU 併用の測定では実テキストの
 `--tokens-file` を使う。各試行は同じ prompt なので、初回の試行だけが PLE 表のページインなどの初回コストを含む。
-`quality` には MoE 配置のオプションが無いので、`SHELF_MOE_HOST_EXPERTS`・`SHELF_MOE_CPU`
-などの環境変数で指定する。
+`quality` には MoE 配置のオプションは無く、既定の配置で実行する。
 
 `SHELF_QWEN35_PERF_STATS=1 --perf-stats-output PATH` で dispatch 統計を保存できる。
-さらに `SHELF_QWEN35_PERF_TIMING=1`（TP=1 と `--perf-stats-output` が必要、最大 65536 event ペア）で
-`semantic_timing.csv` に各 dispatch と EXL3-INT8 dense の各段階の GPU event 時間を保存できる。
-親 dispatch と内側の段階は入れ子であり合算しない。測定自体の負荷があるため、速度は timing 無効時にも測る。
-CPU 側の区間時間出力（`SHELF_PP_HOST_TIMING=1`）を含む診断用環境変数は
+診断用環境変数は
 [env_vars.md](env_vars.md#8-診断計測デバッグ開発者切り分け用) を参照。
 
 ## tg
@@ -139,8 +134,7 @@ KV の容量は半分になる（実測は [../perf/current.md](../perf/current.
 `--perf-stats-output PATH` は `SHELF_QWEN35_PERF_STATS=1` と併せたときだけ、測定区間の
 dispatch 内訳を JSON で書く。中身は kernel 名ごとの `logical` / `optimized` / `fallback`
 と、fallback が起きた rows 範囲（`fallback_rows`）で、**どの kernel が correctness path へ
-落ちているかを見る口はこれだけ**である。`SHELF_QWEN35_PERF_TIMING=1` を添えると 同じ場所に
-`semantic_timing.csv`（dispatch 毎の GPU time と optimized / correctness の別）も出る。
+落ちているかを見る口はこれだけ**である。
 
 ## quality
 
@@ -245,8 +239,6 @@ byte order は同一ホスト内での比較を前提とする。
 ケースが失敗するとそこで停止し、終了コードを返す。JSON レポートをファイルに指定すると、全ケースが成功した時点で通常ファイルを置き換える。logits ダンプは書き込みが完了した時点で置き換える。先に完了したケースのダンプや CSV は残る。
 
 `batch` の `wall_ms` と `step_tokens` には、共通プレフィックスを登録する最初の要求、`warmup` 件の生成なし要求、計測対象の要求がすべて含まれる。`wall_ms` は最後の要求の処理ループが終わるまでの経過時間である。先行ケースがあるとプロセス内の初期化コストが変わり得るため、単独起動と比較する場合は `batch` を最初のケースに置く。
-
-Qwen の PLE テーブルを別の場所から読むには `--ple-dir` または `SHELF_PLE_DIR` を指定する。環境変数が空ならモデルディレクトリを使う。指定したディレクトリに適合するテーブルがない場合は、ロード時にエラーを返す。
 
 Qwen の `suite` では `kv_vram_tokens`、`kv_vram_sink_tokens`、`kv_l2_cache_mb` を最上位に指定する。単一 GPU でも `pp`、`tg`、`batch`、`quality`、`serve` が同じ設定を継承する。Hy4-Flash の DFly2 は独自の KV 管理を使い、RotG4 のホスト退避は適用されない。
 

@@ -293,7 +293,7 @@ def main():
         draft_sizes = split_checkpoint_sizes(args.draft, tp) if args.draft else None
         if draft_sizes is None:
             draft_sizes = [draft // tp] * tp
-        rank0_draft = bool(args.draft) and os.environ.get("SHELF_HY4_DFLY_SINGLE_GPU") == "1"
+        rank0_draft = False
         collective_bytes = 4096 * 3072 * 2
         local = routing_bytes + collective_bytes + kv + indexer + folded // tp
         if lm_split_bytes:

@@ -295,10 +295,6 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 - **4 種のワンショット融合カーネル（`<<<rows, 256>>>`）**: `Plain` / `ResidualAdd` / `HyperApply (hc=4)` / `HyperApplyRmsNorm (hc=4)`。`has_moe_combine != 0` 時は送信前に routed + shared expert の合成まで CTA 内で融合する。
 - **永続デーモンによるオーバーラップ実行**: `shelf_gpu_mcu_p2p_persistent_daemon`（Control stream 上に 1 CTA 常駐）と `shelf_gpu_mcu_p2p_overlap_worker` により、Qwen4 TP=2 の 40 層 × 2 = 80 ラウンドをホスト非介入で通信・計算オーバーラップ実行する経路（`run_qwen4_tp2_mcu_overlap_chain`）も実装されている。
 
-### 5.5 動的 MoE / GDN・QSA 連鎖ディスパッチ（`SHELF_MCU_MOE_DYNAMIC=1`）
-
-`src/shelf/inference/execution/mcu_moe_dispatch.hip`（`McuMoeDeviceRuntime`）では、`kMcuNodeInWgpRouter` により WGP 内で 256 エキスパートの softmax・top-8 選択・`row_token` / `slot_row_of` 構築を行い、活性グループ数・最大行数に応じて後続 MoE ノードの `workgroup_count_z` と sparse / dense バリアントを動的書換えする。GDN / QSA 連鎖や `kMcuNodeInWgpCombineHc4` による WGP 内 Combine も備える（通常メガカーネル優先時は不発）。
-
 ### 5.6 `shelf-server` の `c=1` GPU-MCU MTP 動的切替ブリッジ
 
 `src/shelf/engine/serve.hip` の `ServeController::Impl::try_mtp_c1_mcu_step` が、サービング中に GPU-MCU MTP と通常／バッチ経路を安全かつ動的に切り替える。
@@ -361,7 +357,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | **P2P / Sampling ABI** | `include/shelf/runtime/gpu_mcu/p2p/` (`p2p_barrier_abi.h`, `p2p_allreduce_mcu.h`), `sampling/` (`in_wgp_*.h`), `workers/moe_exl3_abi.h` | P2P バリア・Presence/DRY/JSON DFA・ワーカー引数 ABI |
 | **基盤・FSM 実装** | `src/shelf/runtime/gpu_mcu/infrastructure/` (`aql.hip`, `cu_partition.hip`, `worker_runtime.hip`, `worker_image.cpp`, `worker_probe.hip`, `wall_clock.cpp`), `execution/` (`micro_fsm.hip`, `persistent_session.hip`, `detail/micro_fsm_*.h`, `detail/mcu_log.h`) | HSA/HIP 操作、共有／隔離 WGP 構築、常駐 FSM 本体、共通セッション管理、In-WGP ルーター |
 | **P2P 実装** | `src/shelf/runtime/gpu_mcu/p2p/` (`p2p_ring_setup.hip`, `p2p_allreduce_mcu.hip`) | BAR1 P2P リング構築、ワンショット融合・永続デーモンカーネル |
-| **モデル・推論ランタイム統合** | `src/shelf/models/qwen4/model/` (`mcu_mtp_verify.hip`, `mcu_batch_decode.hip`, `mcu_batch_mtp.hip`, `mcu_tp_p2p.hip`), `src/shelf/inference/execution/mcu_moe_dispatch.hip`, `src/shelf/engine/serve.hip`, `src/shelf/runtime/continuous_batcher.cpp` | MTP 自律ループ、Batch Decode、Batch MTP、TP=2 オーバーラップ、動的 MoE、`shelf-server` 切替、Banker 予約 |
+| **モデル・推論ランタイム統合** | `src/shelf/models/qwen4/model/` (`mcu_mtp_verify.hip`, `mcu_batch_decode.hip`, `mcu_batch_mtp.hip`, `mcu_tp_p2p.hip`), `src/shelf/engine/serve.hip`, `src/shelf/runtime/continuous_batcher.cpp` | MTP 自律ループ、Batch Decode、Batch MTP、TP=2 オーバーラップ、動的 MoE、`shelf-server` 切替、Banker 予約 |
 | **専用メガカーネル** | `src/shelf/kernels/fused/qwen4_35b/` (`detail/mcu_verify_body.h`, `mcu_verify_megakernel.hip`, `mtp_draft_megakernel.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_mtp_draft.hip`, `mcu_batch_lm_head.hip`) | 動的グリッド Verify / Draft / Batch Decode / Batch MTP / Batch LM Head カーネル群 |
 | **ビルド・検証・形式証明** | `cmake/gpu_mcu/` (`substrate.cmake`, `embed.cmake`), `tools/check_kernel_spills.py`, `scripts/check_mcu_hsaco_static_safety.py`, `tools/check_lean_hygiene.py`, `formal/gpu_mcu/` | 21 HSACO ビルド埋め込み、`spill=0`・静的常駐検査、Lean 4 証明と `shelf-mcu-cert` |
 

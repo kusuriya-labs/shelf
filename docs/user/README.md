@@ -104,9 +104,9 @@ python3 tools/quantize/shelf_quantize.py convert \
 
 ### KV キャッシュとサーバー機能
 
-- **ホスト RAM への KV 退避** — `--kv-vram-tokens` で VRAM に保持するトークン数を制限し、古い RotG4 ページをホスト RAM に移す。単一 GPU や TP 構成で、プレフィックスキャッシュや投機デコードと併用できる。先頭の保護範囲は `--kv-vram-sink-tokens`、遠方ページを再利用する VRAM 容量は `--kv-l2-cache-mb` で調整する。2Mi トークンの利用には、対応するモデルのコンテキスト上限または YaRN の設定と、十分なメモリが必要になる。
-- **プレフィックスキャッシュの 3 階層化** — `kv-tier` を有効にしたビルドでは、VRAM からホスト RAM や NVMe に退避したキャッシュを再利用できる。単一 GPU・単一レプリカで `--prefix-cache 1` と `--kv-tier-dir` を指定する。Hy4-flash は対象外。容量は `--kv-tier-l2-mib` と `--kv-tier-l3-mib` で指定する。[ビルド](build.md) / [compute](compute.md#prefix-cache) / [server](server.md#prefix-cache-1)
-- **データ並列と API** — `shelf-server` の `--data-parallel`（`--dp`）で複数レプリカを起動すると、`ReplicaRouter` がプレフィックスの一致と負荷に応じてリクエストを振り分ける。Chat Completions とステートレスな Responses API（`POST /v1/responses`）を利用できる。[server.md](server.md) / [multi-gpu.md](multi-gpu.md)
+- **ホスト RAM への KV 退避** — `--kv-vram-tokens` で VRAM に保持するトークン数を制限し、古い RotG4 ページをホスト RAM に移す。単一 GPU や TP 構成で、プレフィックスキャッシュや投機デコードと併用できる。先頭の 512 トークンは VRAM に常駐保護し、遠方ページを再利用する VRAM 容量は `--kv-l2-cache-mb` で調整する。2Mi トークンの利用には、対応するモデルのコンテキスト上限または YaRN の設定と、十分なメモリが必要になる。
+- **プレフィックスキャッシュの 3 階層化** — `kv-tier` を有効にしたビルドでは、VRAM からホスト RAM や NVMe に退避したキャッシュを再利用できる。単一 GPU・単一レプリカで `--prefix-cache 1` と `--kv-tier-dir` を指定する。Hy4-flash は対象外。L2 RAM は 1,024 MiB、L3 NVMe は 8,192 MiB の固定既定容量を使用する。[ビルド](build.md) / [compute](compute.md#prefix-cache) / [server](server.md#prefix-cache-1)
+- **データ並列と API** — `shelf-server` の `--data-parallel` で複数レプリカを起動すると、`ReplicaRouter` がプレフィックスの一致と負荷に応じてリクエストを振り分ける。Chat Completions とステートレスな Responses API（`POST /v1/responses`）を利用できる。[server.md](server.md) / [multi-gpu.md](multi-gpu.md)
 
 ---
 

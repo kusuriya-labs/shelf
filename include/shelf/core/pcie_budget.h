@@ -14,7 +14,7 @@ namespace shelf {
 // prefetch, cache swaps). Keeping a share of the link free stops those transfers from
 // monopolising PCIe and stalling the rest of the pipeline.
 //
-// `SHELF_PCIE_FRAC` is the share (0.05 .. 1.0, default 0.25) and `SHELF_PCIE_GBPS` the
+// Default PCIe budget share is 0.25 and assumed bandwidth is 25.0 GB/s.
 // assumed link bandwidth (default 25 GB/s, the measured value on R9700).
 class PcieBudget {
 public:

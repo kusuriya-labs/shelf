@@ -32,14 +32,9 @@ bool alloc_tensor(shelf::gpu::GpuArena& arena, std::size_t count, shelf::gpu::Te
 }
 
 bool check_parse_and_env() {
-    for (const char* mode : {"bit2", "2bit", "2", "junk", "BIT2"}) {
-        setenv("SHELF_HEAD_SCREEN", mode, 1);
-        if (default_head_screen_mode() != HeadScreenMode::Bit3) return false;
-        setenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE", mode, 1);
-        if (default_draft_head_screen_mode() !=
-            (std::strcmp(mode, "bit2") == 0 ? HeadScreenMode::Bit2 : HeadScreenMode::Bit3)) return false;
-    }
-    unsetenv("SHELF_HEAD_SCREEN");
+    if (default_head_screen_mode() != HeadScreenMode::Bit3) return false;
+    if (default_draft_head_screen_mode() != HeadScreenMode::Bit3) return false;
+    if (default_draft_head_screen_hot() != kHeadScreenDraftDefaultHot) return false;
     if (parse_head_screen_mode("bit3", HeadScreenMode::Off) != HeadScreenMode::Bit3) return false;
     if (parse_head_screen_mode("off", HeadScreenMode::Bit2) != HeadScreenMode::Off) return false;
 
@@ -47,24 +42,6 @@ bool check_parse_and_env() {
     const std::size_t b2 = head_screen_codes_bytes(248320u, 2048u, HeadScreenMode::Bit2);
     if (b3 == 0u || b2 == 0u || b2 * 3u != b3 * 2u) return false;
 
-    unsetenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE");
-    unsetenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT");
-    if (default_draft_head_screen_mode() != HeadScreenMode::Bit3) return false;
-    if (default_draft_head_screen_hot() != 16u) return false;
-
-    setenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE", "bit2", 1);
-    if (default_draft_head_screen_mode() != HeadScreenMode::Bit2) return false;
-    setenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT", "8", 1);
-    if (default_draft_head_screen_hot() != 8u) return false;
-    setenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT", "4", 1);
-    if (default_draft_head_screen_hot() != 8u) return false;
-    setenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT", "96", 1);
-    if (default_draft_head_screen_hot() != 64u) return false;
-    setenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT", "24", 1);
-    if (default_draft_head_screen_hot() != 24u) return false;
-
-    unsetenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE");
-    unsetenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT");
     return true;
 }
 

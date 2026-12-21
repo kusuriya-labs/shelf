@@ -40,7 +40,7 @@ Qwen4 の画像入力を `--vision` で有効にすると、 `--vision-device au
 
 [EXL3-INT8 変換済みの重み](quantize.md)も同じコマンドで読み込める。`--dcp auto` は 2 台または 4 台で KV と DSA 索引のページを分配する。`--dcp off` で各 GPU に全ページを置く。複数 GPU での HIP Graph は起動時に P2P の疎通を確認できた場合に使う。ホスト経由に切り替わると、標準入出力の `stats` で `p2p_enabled` が `false` になる。HIP Graph を無効にする場合は `SHELF_MISTRAL5_GRAPH=off` を指定する。
 
-`--max-batch-rows N` で入力を一度に処理する行数の上限を指定する。既定は 1024。作業領域を節約するには、同時要求数以上の範囲で小さくする。上限とトークンごとの選択エキスパート数の積は 65,535 以下にする。`--mk auto|on|off` はデコード中の演算の融合を制御する。`auto` は既定で有効で、対応する形状だけに適用する。入力処理の WMMA や長文の注意計算は独立して選ぶ。[環境変数](env_vars.md#mistral-5) で個別に切り替えられる。
+`--max-batch-rows N` で入力を一度に処理する行数の上限を指定する。既定は 1024。作業領域を節約するには、同時要求数以上の範囲で小さくする。上限とトークンごとの選択エキスパート数の積は 65,535 以下にする。デコード中の演算融合は対応する形状へ既定で自動適用する。入力処理の WMMA や長文の注意計算は独立して選ぶ。[環境変数](env_vars.md#mistral-5) で個別に切り替えられる。
 
 内蔵 MTP を利用できる場合、`shelf-compute mistral5` と `shelf-compute mistral5 serve` は既定（`auto`）で最大 3 個のトークンを先読みする。`--no-mtp` または `--mtp-drafts 0` で無効化し、`--mtp` で強制有効（重み欠落時はエラー）、`--mtp-drafts 1..3` で上限を指定する。省略時は `SHELF_MISTRAL5_MTP_DRAFTS` とモデルの深さに従う。`--dyn-k off` で受理率や候補の差に応じた個数調整を止める。ロジットを保存する単発実行では先読みを使わない。JSON 応答の `mtp_stats` は検証ラウンドの統計で、`dyn_k_histogram` は計画した下書き数 0〜3 の順に回数を示し、`pos_drafted`・`pos_accepted`・`pos_accept_rate` は先読み位置 1〜3 ごとの下書き数・受理数・受理率を示す。`emitted_tokens` は先頭の生成トークンを除き、EOS で出力を切り詰める前の検証結果を数える。
 
@@ -85,17 +85,17 @@ ROCR_VISIBLE_DEVICES=GPU-0 build/shelf-compute hy4 generate \
     --input-ids-file prompt.ids --max-new-tokens 32
 ```
 
-ホストに置く個数は層ごとに同じである。`--moe-host-experts` を省略すると、共有層のロード後に実行用の VRAM を既定で 4096 MiB 確保できるよう個数を決める。長いコンテキストや同時要求数に応じて `SHELF_MOE_CPU_RESERVE_MIB` を増やせる。512 エキスパートの手動配置は Qwen3.8-Flash-Next では 2〜510、Hy4-flash では 1〜511 の範囲で指定する。例えば `--moe-host-experts 320` は 192 個を VRAM に残す。Hy4-flash の単一 GPU 構成（`--tensor-parallel 1`）では `--moe-cpu` または `--moe-host-experts` 指定時に `--placement` を省略できる。ロード時の `CPU_MOE hot=… cold=…` で各層の配置を確認できる。Qwen3.8-Flash-Next の内蔵 MTP も同じ規則でホスト退避され、MTP 用の slot map / route frequency 行が追加される。Hy4-flash 固有の詳細は [Hy4-flash の実行](hy4_flash.md)、スレッド数と計測設定は [環境変数](env_vars.md) を参照。
+ホストに置く個数は層ごとに同じである。`--moe-host-experts` を省略すると、共有層のロード後に実行用の VRAM を既定で 4096 MiB 確保できるよう個数を決める。実行用の予約 VRAM は 4096 MiB 固定である。512 エキスパートの手動配置は Qwen3.8-Flash-Next では 2〜510、Hy4-flash では 1〜511 の範囲で指定する。例えば `--moe-host-experts 320` は 192 個を VRAM に残す。Hy4-flash の単一 GPU 構成（`--tensor-parallel 1`）では `--moe-cpu` または `--moe-host-experts` 指定時に `--placement` を省略できる。ロード時の `CPU_MOE hot=… cold=…` で各層の配置を確認できる。Qwen3.8-Flash-Next の内蔵 MTP も同じ規則でホスト退避され、MTP 用の slot map / route frequency 行が追加される。Hy4-flash 固有の詳細は [Hy4-flash の実行](hy4_flash.md)、スレッド数と計測設定は [環境変数](env_vars.md) を参照。
 
 ## EXL3-INT8 prefill
 
-gfx1201 の EXL3-INT8（mul24）は、256 行以上の 4・5・6 bit prefill を既定（`SHELF_EXL3_PREFILL_MODE=rb32`）で次の融合経路で計算する。
+gfx1201 の EXL3-INT8（mul24）は、256 行以上の 4・5・6 bit prefill を常時 `rb32` 融合経路で計算する。
 
 - **プロデューサ融合（A3）**: Residual Add + RMSNorm（最大 3 平面同時）・SwiGLU・GDN norm/gate・Full Attention `sigmoid * mul` を、入力 Hadamard 回転および INT8 量子化（128 要素ブロック単位のスケール `Sa`）と 1 起動に融合する。
 - **融合 GEMM（`8a8_rb32_gemmd`）**: オンデマンド重みデコード＋128 要素ブロック INT8 スケール直接適用＋出力 H128 回転・`svh` スケール・BF16 書き出しを単一カーネルで実行し、従来の `rowprepare`・`recon_x4`・`flagged gemm`・`rotate_out_i32`・`reset_slots` の分離起動を省く。
-- **chunked GDN prefill**: Qwen3.5 / 3.8 系の GDN 層では、`max_request_rows >= 2` の lossy 経路において chunk サイズ 64 の並列 `prep` と逐次 `scan` の 2 カーネルへ分割して実行する（`SHELF_GDN_PREFILL_CHUNKED=0` で従来の v32 経路へ戻せる）。
+- **chunked GDN prefill**: Qwen3.5 / 3.8 系の GDN 層では、`max_request_rows >= 2` の lossy 経路において chunk サイズ 64 の並列 `prep` と逐次 `scan` の 2 カーネルへ分割して実行する。
 
-均一の 5・6 ビット重みだけを行単位スケール経路に戻すには `SHELF_EXL3_PREFILL_MODE=rb32_4bpw` を指定する。`SHELF_EXL3_PREFILL_MODE=super64_gemmd` または `legacy` で従来の `super64` / `rowscale` + `recon_super64` + `flagged` 経路へ切り替えられる。出力が BF16 でない場合と PLaMo 3 は専用・int32 出力経路を使う。decode と verify は 256 行未満として融合 decode 経路を使う。
+出力が BF16 でない場合と PLaMo 3 は専用・int32 出力経路を使う。decode と verify は 256 行未満として融合 decode 経路を使う。
 
 prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小数点丸め順の差によって、同じ入力の greedy 出力が bit 単位で変わる場合がある。BF16 比の品質と測定条件は [EXL3-INT8 prefill の品質](../perf/exl3-int8-prefill-quality.md) および [統合検証記録](../research/20261202/prefill_ab_merged_verify.md)、関連する環境変数の一覧は [env_vars.md](env_vars.md#3-exl3-int8mul24経路制御) を参照。
 
@@ -347,10 +347,8 @@ dense checkpoint を TP=2 で動かす場合:
 [../developer/dflash2.md](../developer/dflash2.md) を参照。
 
 DFlash2 のニューラル提案数は block size 8 で最大 7 個、block size 16 で最大 15 個。ターゲット側にも上限があり、`qwen4_exp` の実行経路を使うチェックポイント（Qwen4-35B-A3B の EXL3-INT8 形式を含む）では 6 個となる。起動時の `drafts capped` と `DFLASH2_DRAFTS` で実効値を確認できる。単一 GPU の線形検証ではコピーで補った候補を含めて最大 16 行を使える。
-単発 CLI のチェーン検証では、`--dflash2-stats 1` で実際の提案総数を `DFLASH2_PROPOSED_DRAFTS`、受理率を `DFLASH2_ACCEPTANCE_RATE` で確認できる。提案総数にはコピーで補った候補も含み、生成末尾で候補数が減った分も反映する。
+単発 CLI のチェーン検証では、実際の提案総数が `DFLASH2_PROPOSED_DRAFTS`、受理率が `DFLASH2_ACCEPTANCE_RATE` として出力される。提案総数にはコピーで補った候補も含み、生成末尾で候補数が減った分も反映する。
 PLE 状態を持つ Qwen4-35B-A3B のターゲットではチェーン検証を使用する。DFlash2 の木検証を指定すると起動時にエラーになる。
-block size が 16 のモデルでは、単発 CLI と 1 セッションの stdio で `--dflash2-prefill-rows 16` を指定すると、事前充填用に追加の 256 行枠を確保せずに済む。
-
 DFlash2 有効時は既定で適応制御（`--dflash2-adaptive`）が ON になり、単発 CLI と stdio（対応する TP=2、TP=4 を含む）で要求ごとの継続率と並列度コストに応じて draft 数 `K` を調整する。`--dflash2-drafts` は提案数の上限を指定する。受理率による調整を止めるには `--no-dflash2-adaptive` を指定する。この場合も行予算や生成可能な残りトークン数によって幅は短くなる。
 初期値は `min(4, --dflash2-drafts の解決値)`。`K = 1` を除外した `{0} ∪ [2, K_max(c)]` から期待スループット最大の幅を選択し、低受理率では動的 AR（`K = 0`）へ退避した上で定期プローブにより自動復帰する。設定値が `1` の場合は `0` と `1` から選ぶ。
 並列度連動上限 `K_max(c)` は `c = 1` で設定値、`c = 2..4` で最大 `3`、`c >= 5` で最大 `2` とする。
@@ -432,8 +430,7 @@ DFlash2 経路でも prefix cache を使う。
 `--kv-tier-dir` は単一ランクで `--prefix-cache 1` と併用する。保存先には既存のディレクトリか新規作成可能なパスを指定する。
 `-DSHELF_ENABLE_KV_TIER=ON` でビルドした場合は、`--kv-tier-dir` を指定することで、ホットキャッシュから退避した KV ページとハイブリッド状態を L2 RAM / L3 NVMe（既定容量）へオフロードし、VRAM 破棄後も冷復元できる。RotG4 は先頭 16 トークンの FP16 保護領域も保存・復元する。
 
-`SHELF_GDN_PREFIX_STATE_DTYPE` は prefix cache 作成時に読み込み、ホストに保存する GDN 再帰状態の形式を選ぶ。
-既定の `fp32` は保存時の値をそのまま復元する。`int8` は保存容量と転送量を抑えるが、復元後の出力が変わる場合がある。
+prefix cache はホストに保存する GDN 再帰状態を `fp32` 形式で保持し、保存時の値をそのまま復元する。
 推論中の再帰状態は FP32 で計算し、畳み込み履歴は元の精度で保存する。
 詳細は [../developer/prefix_cache.md](../developer/prefix_cache.md) を参照。
 

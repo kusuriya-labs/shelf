@@ -361,8 +361,7 @@ PagedAttentionPlan plan_paged_attention(
     // visible range; with the model's fixed 512-block budget the density drops as the
     // context grows and the scattered 4-token blocks leave WMMA lanes idle (measured at
     // 65K: 21.7 s vs the sparse kernel's 12.9 s for the same prefill). Keep WMMA below the
-    // measured density crossover and the sparse kernel above it. SHELF_QSA_WMMA_PREFILL is
-    // a debug override: 0 forces sparse, 1/all forces the tiled path.
+    // measured density crossover and the sparse kernel above it. Keep the density crossover fixed at kQsaSparsePrefillMinTokens.
     const bool tiled_masked_prefill =
         plan.use_prefill && args.common.block_mask != nullptr &&
         args.mask_covers_visible &&
