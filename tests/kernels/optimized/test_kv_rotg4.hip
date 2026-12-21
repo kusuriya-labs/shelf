@@ -510,6 +510,10 @@ void run_attention_parity_tests() {
         {{5, 4, 16}, 32u, 2u, 2064u, 5u, 128u, false, true,  false, false, false, "paged verify d128 k5v4 rows=5 s128", false, 128u, 0u},
         {{5, 4, 16}, 32u, 2u, 4113u, 8u, 128u, false, true,  false, false, false, "paged verify d128 k5v4 rows=8 swa2048", false, 128u, 2048u},
         {{4, 4, 16}, 32u, 2u, 520u, 12u, 16u, false, true,  false, false, false, "paged verify d128 k4v4 rows=12 s16", false, 128u, 0u},
+        {{5, 4, 16}, 8u,  2u, 530u, 1u,  32u,  false, false, false, false, false, "decode d128 k5v4 q8/kv2", false, 128u, 0u},
+        {{5, 4, 16}, 32u, 2u, 17u,  1u,  128u, false, false, false, false, false, "decode d128 k5v4 vis17 s128", false, 128u, 0u},
+        {{5, 4, 16}, 32u, 2u, 1u,   1u,  16u,  false, false, false, false, false, "decode d128 k5v4 vis1 s16", false, 128u, 0u},
+        {{4, 4, 16}, 32u, 2u, 520u, 2u,  64u,  false, true,  false, false, false, "paged verify d128 k4v4 rows=2 s64", false, 128u, 0u},
     };
 
     for (const auto& tc : cases) {

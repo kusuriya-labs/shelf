@@ -1192,6 +1192,7 @@ void attention_paged_split_bf16_d128_q16_kernel(
     } s;
     __shared__ float s_m[kSplitWaves][kQPerKV];
     __shared__ float s_l[kSplitWaves][kQPerKV];
+    __shared__ uint32_t s_bad[kSplitWaves];
     __shared__ uint32_t row_valid_shared;
     __shared__ uint32_t visible_shared;
     __shared__ uint32_t page_begin_shared;
@@ -1382,24 +1383,30 @@ void attention_paged_split_bf16_d128_q16_kernel(
     if (hi == 0u) {
         s_m[wave][lo] = m_nat;
         s_l[wave][lo] = l_run;
+        if (lo == 0u) s_bad[wave] = bad;
     }
     detail::lds_barrier();
 
+    const bool any_bad = (s_bad[0] | s_bad[1] | s_bad[2] | s_bad[3]) != 0u;
     float m_g = -FLT_MAX;
+    if (!any_bad) {
 #pragma unroll
-    for (uint32_t w = 0u; w < kSplitWaves; ++w) {
-        if (s_l[w][lo] > 0.0f) m_g = fmaxf(m_g, s_m[w][lo]);
+        for (uint32_t w = 0u; w < kSplitWaves; ++w) {
+            if (s_l[w][lo] > 0.0f) m_g = fmaxf(m_g, s_m[w][lo]);
+        }
     }
-    const float w_self = (l_run > 0.0f && m_g > -1e30f)
+    const float w_self = (!any_bad && l_run > 0.0f && m_g > -1e30f)
         ? fast_exp2((m_nat - m_g) * kLog2E)
         : 0.0f;
 
     if (wave == 0u && hi == 0u) {
         float l_g = 0.0f;
+        if (!any_bad) {
 #pragma unroll
-        for (uint32_t w = 0u; w < kSplitWaves; ++w) {
-            if (s_l[w][lo] > 0.0f) {
-                l_g += s_l[w][lo] * fast_exp2((s_m[w][lo] - m_g) * kLog2E);
+            for (uint32_t w = 0u; w < kSplitWaves; ++w) {
+                if (s_l[w][lo] > 0.0f) {
+                    l_g += s_l[w][lo] * fast_exp2((s_m[w][lo] - m_g) * kLog2E);
+                }
             }
         }
         partial_base[lo] = (l_g > 0.0f) ? m_g : -FLT_MAX;
@@ -1460,6 +1467,7 @@ void attention_paged_split_fp8_d128_q16_kernel(
     } s;
     __shared__ float s_m[kSplitWaves][kQPerKV];
     __shared__ float s_l[kSplitWaves][kQPerKV];
+    __shared__ uint32_t s_bad[kSplitWaves];
     __shared__ uint32_t row_valid_shared;
     __shared__ uint32_t visible_shared;
     __shared__ uint32_t page_begin_shared;
@@ -1667,24 +1675,30 @@ void attention_paged_split_fp8_d128_q16_kernel(
     if (hi == 0u) {
         s_m[wave][lo] = m_nat;
         s_l[wave][lo] = l_run;
+        if (lo == 0u) s_bad[wave] = bad;
     }
     detail::lds_barrier();
 
+    const bool any_bad = (s_bad[0] | s_bad[1] | s_bad[2] | s_bad[3]) != 0u;
     float m_g = -FLT_MAX;
+    if (!any_bad) {
 #pragma unroll
-    for (uint32_t w = 0u; w < kSplitWaves; ++w) {
-        if (s_l[w][lo] > 0.0f) m_g = fmaxf(m_g, s_m[w][lo]);
+        for (uint32_t w = 0u; w < kSplitWaves; ++w) {
+            if (s_l[w][lo] > 0.0f) m_g = fmaxf(m_g, s_m[w][lo]);
+        }
     }
-    const float w_self = (l_run > 0.0f && m_g > -1e30f)
+    const float w_self = (!any_bad && l_run > 0.0f && m_g > -1e30f)
         ? fast_exp2((m_nat - m_g) * kLog2E)
         : 0.0f;
 
     if (wave == 0u && hi == 0u) {
         float l_g = 0.0f;
+        if (!any_bad) {
 #pragma unroll
-        for (uint32_t w = 0u; w < kSplitWaves; ++w) {
-            if (s_l[w][lo] > 0.0f) {
-                l_g += s_l[w][lo] * fast_exp2((s_m[w][lo] - m_g) * kLog2E);
+            for (uint32_t w = 0u; w < kSplitWaves; ++w) {
+                if (s_l[w][lo] > 0.0f) {
+                    l_g += s_l[w][lo] * fast_exp2((s_m[w][lo] - m_g) * kLog2E);
+                }
             }
         }
         partial_base[lo] = (l_g > 0.0f) ? m_g : -FLT_MAX;
@@ -1784,17 +1798,18 @@ void attention_paged_split_reduce_d128_q16_kernel(
     detail::lds_barrier();
 
     const float sum_total = sum_total_lds;
-    if (sum_total <= 0.0f) return;
-
-    float total = 0.0f;
-    const float* o_base = base + 2u * kQPerKV + qh * kHeadDim + tid;
-    for (uint32_t s_idx = 0u; s_idx < splits; ++s_idx) {
-        const float w = wgt_lds[s_idx];
-        if (w != 0.0f) {
-            total = fmaf(o_base[static_cast<uint64_t>(s_idx) * kPartialStride], w, total);
+    float result = 0.0f;
+    if (sum_total > 0.0f) {
+        float total = 0.0f;
+        const float* o_base = base + 2u * kQPerKV + qh * kHeadDim + tid;
+        for (uint32_t s_idx = 0u; s_idx < splits; ++s_idx) {
+            const float w = wgt_lds[s_idx];
+            if (w != 0.0f) {
+                total = fmaf(o_base[static_cast<uint64_t>(s_idx) * kPartialStride], w, total);
+            }
         }
+        result = total / sum_total;
     }
-    const float result = total / sum_total;
     const uint64_t out_off =
         static_cast<uint64_t>(row) * a.output_row_stride +
         static_cast<uint64_t>(q_head) * kHeadDim + tid;
