@@ -52,6 +52,14 @@ enum class ModelFamily : std::uint8_t {
 
 ModelFamily family_of(const ModelClassification& classification) noexcept;
 
+inline constexpr bool is_legacy_graph_architecture(ModelArchitecture arch) noexcept {
+    return arch == ModelArchitecture::Qwen35 ||
+           arch == ModelArchitecture::Qwen4 ||
+           arch == ModelArchitecture::Plamo3 ||
+           arch == ModelArchitecture::HunyuanDense ||
+           arch == ModelArchitecture::MuseGlimmer;
+}
+
 Result<ModelClassification> classify_model_dir(const std::string& model_dir);
 
 Result<ModelFamily> probe_model_dir(const std::string& model_dir);

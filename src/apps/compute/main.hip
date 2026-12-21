@@ -6,9 +6,12 @@
 #include "stdio_server.h"
 
 #include <shelf/engine/compute_session.h>
+#include <shelf/engine/legacy_graph_model_runner.h>
+#include <shelf/engine/model_registry.h>
+#include <shelf/engine/scheduler/batch_scheduler.h>
+#include <shelf/io/token_ids.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/models/hy4_flash/cli.h>
-#include <shelf/models/mistral5/cli.h>
+#include <charconv>
 #include <string_view>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
@@ -24,8 +27,116 @@
 #include <string>
 #include <vector>
 
-namespace shelf::app {
-int run_inkling2_compute(int argc, char** argv);
+namespace shelf::hy4 {
+int compute(int argc, char** argv);
+}
+namespace shelf::mistral5 {
+int compute(int argc, char** argv);
+}
+
+namespace {
+
+bool parse_positive_size(std::string_view arg, std::size_t& out) {
+    const auto parsed = std::from_chars(arg.data(), arg.data() + arg.size(), out);
+    return parsed.ec == std::errc{} && parsed.ptr == arg.data() + arg.size() && out > 0u;
+}
+
+int run_registered_single_runner(int argc, char** argv) {
+    const bool help_all = argc == 2 && std::string_view(argv[1]) == "--help-all";
+    const bool help = argc == 2 && (std::string_view(argv[1]) == "--help" || help_all);
+    if (help || argc != 5) {
+        std::fprintf(help ? stdout : stderr,
+                     "usage: shelf-compute inkling2 MODEL_DIR INPUT_IDS_FILE NEW_TOKENS ARENA_MIB\n");
+        if (help_all) {
+            std::fprintf(stdout, "Positional arguments are identical in all help tiers.\n");
+        }
+        return help ? 0 : 2;
+    }
+    constexpr std::size_t kMib = 1024u * 1024u;
+    std::size_t count = 0u;
+    std::size_t capacity_mib = 0u;
+    if (!parse_positive_size(argv[3], count) ||
+        !parse_positive_size(argv[4], capacity_mib) ||
+        capacity_mib > SIZE_MAX / kMib) {
+        std::fprintf(stderr, "inkling2: invalid generation length or arena size\n");
+        return 2;
+    }
+    const auto ids = shelf::io::read_input_ids(argv[2]);
+    if (ids.empty() ||
+        std::any_of(ids.begin(), ids.end(), [](std::int32_t x) { return x < 0; })) {
+        std::fprintf(stderr, "inkling2: invalid prompt or context length\n");
+        return 1;
+    }
+    auto& registry = shelf::engine::ModelRegistry::instance();
+    const auto reg_st = shelf::engine::register_all_runners(registry);
+    if (!reg_st.ok()) {
+        std::fprintf(stderr, "%s\n", reg_st.message().c_str());
+        return 1;
+    }
+    shelf::engine::RunnerOpenConfig cfg{};
+    cfg.model_dir = argv[1];
+    cfg.devices = {0};
+    cfg.max_seq_len = static_cast<std::uint32_t>(ids.size() + count - 1u);
+    cfg.max_concurrent_requests = 1u;
+    cfg.arena_bytes = capacity_mib * kMib;
+    cfg.enable_prefix_cache = false;
+    auto runner_res = registry.create_for_model_dir(cfg.model_dir, cfg);
+    if (!runner_res.ok()) {
+        std::fprintf(stderr, "%s\n", runner_res.status().message().c_str());
+        return 1;
+    }
+    auto runner = runner_res.release();
+    shelf::engine::scheduler::BatchSchedulerConfig sched_cfg{};
+    sched_cfg.max_concurrent_requests = 1u;
+    sched_cfg.max_seq_len = static_cast<std::uint32_t>(ids.size() + count);
+    sched_cfg.enable_prefix_cache = false;
+    auto sched_res = shelf::engine::scheduler::BatchScheduler::create(*runner, sched_cfg);
+    if (!sched_res.ok()) {
+        (void)runner->shutdown();
+        std::fprintf(stderr, "%s\n", sched_res.status().message().c_str());
+        return 1;
+    }
+    auto sched = sched_res.release();
+    shelf::engine::scheduler::BatchRequest req{};
+    req.prompt_tokens.assign(ids.begin(), ids.end());
+    req.max_new_tokens = static_cast<std::uint32_t>(count);
+    auto admit_res = sched->admit(std::move(req));
+    if (!admit_res.ok()) {
+        (void)sched->shutdown();
+        (void)runner->shutdown();
+        std::fprintf(stderr, "%s\n", admit_res.status().message().c_str());
+        return 1;
+    }
+    std::vector<std::uint32_t> generated;
+    generated.reserve(count);
+    while (sched->has_pending()) {
+        auto step_res = sched->step();
+        if (!step_res.ok()) {
+            (void)sched->shutdown();
+            (void)runner->shutdown();
+            std::fprintf(stderr, "%s\n", step_res.status().message().c_str());
+            return 1;
+        }
+        for (const auto& ev : step_res.value().events) {
+            if (ev.token >= 0) {
+                generated.push_back(static_cast<std::uint32_t>(ev.token));
+            }
+        }
+    }
+    (void)sched->shutdown();
+    const auto closed = runner->shutdown();
+    if (!closed.ok()) {
+        std::fprintf(stderr, "%s\n", closed.message().c_str());
+        return 1;
+    }
+    std::printf("GENERATED_IDS=");
+    for (std::size_t i = 0u; i < generated.size(); ++i) {
+        std::printf("%s%u", i ? "," : "", generated[i]);
+    }
+    std::printf("\nGENERATED_TOKENS=%zu\n", generated.size());
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -34,9 +145,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s\n", qsa_dtype.status().message().c_str());
         return 2;
     }
-    if (argc > 1 && std::string_view(argv[1]) == "hy4") return shelf::hy4::compute(argc-1,argv+1);
+    if (argc > 1 && std::string_view(argv[1]) == "hy4") return shelf::hy4::compute(argc - 1, argv + 1);
     if (argc > 1 && std::string_view(argv[1]) == "mistral5") return shelf::mistral5::compute(argc - 1, argv + 1);
-    if (argc > 1 && std::string_view(argv[1]) == "inkling2") return shelf::app::run_inkling2_compute(argc-1, argv+1);
+    if (argc > 1 && std::string_view(argv[1]) == "inkling2") return run_registered_single_runner(argc - 1, argv + 1);
     shelf::app::ComputeOptions opt;
     const int parse_rc = shelf::app::parse_compute_options(argc, argv, opt);
     if (parse_rc == shelf::app::kComputeParseHelp) {

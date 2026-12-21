@@ -166,6 +166,36 @@ target_include_directories(shelf_quant_io PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(shelf_quant_io PUBLIC shelf_core shelf_io shelf_quant_reference)
 target_compile_options(shelf_quant_io PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
+add_library(shelf_opaque_state STATIC
+    src/shelf/inference/state/opaque_state_pool.cpp
+)
+target_compile_features(shelf_opaque_state PRIVATE cxx_std_20)
+target_include_directories(shelf_opaque_state PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_opaque_state PUBLIC shelf_core shelf_gpu)
+target_compile_options(shelf_opaque_state PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
+add_library(shelf_engine_core STATIC
+    src/shelf/engine/model_registry.cpp
+    src/shelf/engine/scheduler/batch_scheduler.cpp
+    src/shelf/engine/scheduler/prefix_manager.cpp
+    src/shelf/engine/tp/p2p_ring.cpp
+)
+target_compile_features(shelf_engine_core PRIVATE cxx_std_20)
+target_include_directories(shelf_engine_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_engine_core PUBLIC
+    shelf_core
+    shelf_gpu
+    shelf_io
+    shelf_opaque_state
+    shelf_spec_budget
+    shelf_spec_coupling
+    shelf_logit_processors
+    shelf_prefix_radix
+    shelf_tp_host
+    shelf_hip_graph_util
+)
+target_compile_options(shelf_engine_core PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/state/checkpoint.cpp
     src/shelf/models/hy4_flash/state/graph.cpp
@@ -177,9 +207,10 @@ add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/exec/moe.hip
     src/shelf/models/hy4_flash/kernels/persistent.hip
     src/shelf/models/hy4_flash/generate.hip
+    src/shelf/models/hy4_flash/runner.cpp
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_kernels_device shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_prefix_radix shelf_tp_host shelf_hip_graph_util shelf_quant_io)
+target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_engine_core shelf_kernels_device shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_prefix_radix shelf_tp_host shelf_hip_graph_util shelf_quant_io)
 set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
 
 if(SHELF_HIP_GRAPH)
@@ -457,7 +488,6 @@ target_compile_options(shelf_dflash2 PRIVATE -Wall -Wextra -Wpedantic -Werror=re
 shelf_set_hip_archs(shelf_dflash2)
 
 add_library(shelf_inference_state STATIC
-    src/shelf/inference/state/opaque_state_pool.cpp
     src/shelf/inference/state/paged_sequence_state.cpp
     src/shelf/inference/state/sequence_slot_pool.cpp
     src/shelf/inference/state/gdn_state_pool.cpp
@@ -470,7 +500,7 @@ add_library(shelf_inference_state STATIC
 )
 target_compile_features(shelf_inference_state PRIVATE cxx_std_20)
 target_include_directories(shelf_inference_state PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(shelf_inference_state PUBLIC shelf_core shelf_gpu PRIVATE shelf_kernels_fused shelf_kernels_arch)
+target_link_libraries(shelf_inference_state PUBLIC shelf_core shelf_gpu shelf_opaque_state PRIVATE shelf_kernels_fused shelf_kernels_arch)
 target_compile_options(shelf_inference_state PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_inference_state)
 
@@ -741,10 +771,12 @@ add_library(shelf_mistral5_model STATIC
     src/shelf/models/mistral5/kernels/dsa.hip
     src/shelf/models/mistral5/kernels/moe.hip
     src/shelf/models/mistral5/kernels/mtp.hip
-    src/shelf/models/mistral5/state/tp_team.hip
+    src/shelf/models/mistral5/kernels/p2p_fused.hip
+    src/shelf/models/mistral5/state/tp_team.cpp
     src/shelf/models/mistral5/state/graph.cpp
     src/shelf/models/mistral5/state/slot_pool.cpp
     src/shelf/models/mistral5/backend.cpp
+    src/shelf/models/mistral5/runner.cpp
     src/shelf/models/mistral5/reference_cpu.cpp
 )
 target_compile_features(shelf_mistral5_model PRIVATE cxx_std_20)
@@ -754,6 +786,7 @@ target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_core
     shelf_io
     shelf_gpu
+    shelf_engine_core
     shelf_kernels_device
     shelf_quant_reference
     shelf_kernels_optimized
@@ -779,7 +812,7 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/exl3_decode.hip
     src/shelf/models/inkling2/dspark.hip
     src/shelf/models/inkling2/executor.cpp
-    src/shelf/models/inkling2/backend.cpp
+    src/shelf/models/inkling2/runner.cpp
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp
     src/shelf/models/hunyuan_dense/model/decode_dispatch.hip
@@ -803,6 +836,7 @@ add_library(shelf_models STATIC
     src/shelf/models/model_policy.cpp
     src/shelf/models/private_target_weights.cpp
     src/shelf/models/tp_rank_model.cpp
+    src/shelf/models/register_runners.cpp
     src/shelf/models/clef_head.cpp
     src/shelf/models/vision_encoder.cpp)
 target_compile_features(shelf_models PRIVATE cxx_std_20)
@@ -856,6 +890,7 @@ endif()
 # shelf::models and drives shelf::runtime; the application only sees its public API.
 add_library(shelf_engine STATIC
     src/shelf/engine/compute_session.hip
+    src/shelf/engine/legacy_graph_model_runner.hip
     src/shelf/engine/mm_payload.cpp
     src/shelf/engine/speculation.hip
     src/shelf/engine/serve.hip
@@ -864,6 +899,7 @@ target_compile_features(shelf_engine PRIVATE cxx_std_20)
 target_include_directories(shelf_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_engine PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(shelf_engine PUBLIC
+    shelf_engine_core
     shelf_models
     shelf_runtime
     shelf_dflash2

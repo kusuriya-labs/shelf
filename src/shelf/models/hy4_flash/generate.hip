@@ -10,7 +10,6 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <shelf/models/hy4_flash/exec/tp_team.h>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>

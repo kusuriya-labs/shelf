@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <vector>
-#include <shelf/models/hy4_flash/exec/tp_team.h>
 #include <bit>
 #include <algorithm>
 

@@ -14,8 +14,9 @@ apps から下方向への依存のみ。矢印は「参照する」向きで、
 apps
   shelf-compute / shelf-server / shelf-bench
       ↓
-shelf_engine
-  ComputeSession / SpeculationRunner / ServeController
+shelf_engine / shelf_engine_core
+  IModelRunner / ModelRegistry / BatchScheduler / PrefixManager / P2pRingGroup
+  ComputeSession / LegacyGraphModelRunner / SpeculationRunner / ServeController
   (request lifecycle, execution mode, resource budget, diagnostics)
       ↓                    ↓
 shelf_models          shelf_runtime / shelf_inference
@@ -192,9 +193,11 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   `shelf_runtime` / `shelf_kernels_dflash2` / `shelf_inference_state` に依存する
 - `shelf_qwen35_kernels_optimized` は INTERFACE target で、`shelf_dflash2` を
   再公開するだけである
+- `shelf_opaque_state` は `shelf_core` と `shelf_gpu` のみに依存する軽量状態プールターゲット（`SHELF_HY4_ONLY=ON` 互換）。`OpaqueStatePool` / `StateSlotSpec`（`shelf/inference/state/opaque_state_pool.h`）を提供し、モデル固有のサブプレーン解釈ビュー（`gdn_slot_view.h` / `qsa_slot_view.h` / `ple_conv_slot_view.h`）は各モデル配下 `include/shelf/models/<family>/state/` に置く
+- `shelf_engine_core` は `shelf_runtime`・`shelf_models` に依存しない軽量エンジン基盤（`SHELF_HY4_ONLY=ON` 互換）。単一実行契約 `IModelRunner`（`shelf/engine/model_runner.h`）・`ModelRegistry`（`shelf/engine/model_registry.h`）・共通 TP ホスト＆P2P リング制御 `P2pRingGroup`（`shelf/engine/tp/p2p_ring.h`）・`PagedRadixPool` 上の単一 `PrefixManager`（`shelf/engine/scheduler/prefix_manager.h`）・Continuous Batching `BatchScheduler`（`shelf/engine/scheduler/batch_scheduler.h`）を提供する。各モデルファミリー（`LegacyGraphModelRunner` / `Mistral5Runner` / `Hy4Runner` / `Inkling2Runner`）は `IModelRunner` として `ModelRegistry` へ登録し、Mistral 5 のモデル固有融合通信カーネル群は `src/shelf/models/mistral5/kernels/p2p_fused.hip` に分離維持する
 - `shelf_inference_state` / `shelf_inference_scheduling` /
   `shelf_inference_execution` / `shelf_inference_prefix` は model 非依存の
-  state / scheduling / execution / prefix cache 層。モデル非依存の Opaque バイトスロット管理基盤として `OpaqueStatePool` / `StateSlotSpec`（`shelf/inference/state/opaque_state_pool.h`）を提供し、モデル固有のサブプレーン解釈ビュー（`gdn_slot_view.h` / `qsa_slot_view.h` / `ple_conv_slot_view.h`）は各モデル配下 `include/shelf/models/<family>/state/` に置く
+  state / scheduling / execution / prefix cache 層（`shelf_inference_state` は `shelf_opaque_state` を再公開する）
 - `shelf_kernels_device`（INTERFACE、`shelf_core` のみ依存）は RDNA4 (`gfx1201`) Wave32 向けのヘッダオンリーデバイスプリミティブ（`wave32_reduce.h` / `rmsnorm.h` / `rope.h` / `softmax.h` / `quant_dequant.h` / `wmma_rdna4.h`）を提供し、モデル・アーキテクチャ固有の語彙を持たない
 - `shelf_kernels_types`（INTERFACE）・`shelf_kernels_optimized` / `shelf_kernels_fused` /
   `shelf_kernels_arch` / `shelf_kernels_correctness` / `shelf_cpu_moe` は model 非依存の kernel 層

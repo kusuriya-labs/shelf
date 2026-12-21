@@ -60,7 +60,7 @@ KERNELS = {
     "src/shelf/models/mistral5/kernels/gdp.hip": "mistral5_",
     "src/shelf/models/mistral5/kernels/dsa.hip": "mistral5_",
     "src/shelf/models/mistral5/kernels/moe.hip": "mistral5_",
-    "src/shelf/models/mistral5/state/tp_team.hip": "mistral5_",
+    "src/shelf/models/mistral5/kernels/p2p_fused.hip": "mistral5_",
     "src/shelf/models/mistral5/kernels/mtp.hip": "mistral5_",
     "src/shelf/inference/execution/launch_final_rotate.hip": "final_gather_norm_rotate",
     "src/shelf/inference/state/cold_page_codec.hip": "cold_page_transfer_kernel",

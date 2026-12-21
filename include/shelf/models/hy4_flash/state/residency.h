@@ -4,7 +4,7 @@
 #include <shelf/inference/execution/cpu_moe.h>
 #include <shelf/models/hy4_flash/state/types.h>
 #include <shelf/models/hy4_flash/state/checkpoint.h>
-#include <shelf/models/hy4_flash/state/sync.h>
+#include <shelf/engine/tp/p2p_ring.h>
 #include <shelf/models/hy4_flash/state/graph.h>
 #include <shelf/components/spec/speculative_budget.h>
 #include <algorithm>
@@ -14,6 +14,12 @@
 #include <string_view>
 
 namespace shelf::hy4 {
+using engine::tp::CollectiveAborted;
+using engine::tp::ReduceTransport;
+using engine::tp::SyncBarrier;
+using engine::tp::WorkerError;
+using engine::tp::select_reduce_transport;
+
 inline constexpr int max_prefill_chunk = 4096;
 inline constexpr int tp_prefill_rows = max_prefill_chunk;
 inline constexpr int min_draft_tokens = 0;
@@ -297,4 +303,43 @@ void tp_argmax_reduce(const void *src_pairs, int stride_pairs, int tp_size, int 
                       hipStream_t stream = nullptr);
 void tp_scatter_logits(const float *src, float *dst, int rows, int local_vocab, int full_vocab, int offset,
                        hipStream_t stream = nullptr);
+
+class TpTeam {
+  public:
+    explicit TpTeam(Residency &gpu) : gpu_(gpu) {
+        engine::tp::P2pRingConfig cfg{};
+        cfg.devices.assign(gpu_.physical.begin(), gpu_.physical.begin() + std::max(gpu_.ranks, 1));
+        cfg.bind_hip_device = true;
+        cfg.on_abort = [this] {
+            gpu_.abort_collectives();
+            if (gpu_.capture_barrier) {
+                gpu_.capture_barrier->abort();
+            }
+        };
+        (void)ring_group_.init(cfg);
+    }
+
+    ~TpTeam() { (void)ring_group_.shutdown(); }
+
+    void run(const std::function<void(int)> &fn) {
+        ring_group_.run_throwing(
+            fn,
+            [this] {
+                gpu_.reset_collectives();
+                if (gpu_.capture_barrier) {
+                    gpu_.capture_barrier->reset();
+                }
+            },
+            [this] {
+                gpu_.abort_collectives();
+                if (gpu_.capture_barrier) {
+                    gpu_.capture_barrier->abort();
+                }
+            });
+    }
+
+  private:
+    Residency &gpu_;
+    engine::tp::P2pRingGroup ring_group_;
+};
 }

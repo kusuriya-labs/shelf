@@ -14,7 +14,6 @@
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
-#include <shelf/models/hy4_flash/exec/tp_team.h>
 
 namespace shelf::hy4 {
 void benchmark_hy4_decode(Residency &gpu);

@@ -330,13 +330,23 @@ int main() {
              root / "include/shelf/models/common/qwen_backbone",
              root / "src/shelf/models/common/qwen_backbone",
              root / "include/shelf/models/common/qwen_hybrid",
-             root / "src/shelf/models/common/qwen_hybrid"}) {
+             root / "src/shelf/models/common/qwen_hybrid",
+             root / "include/shelf/runtime/inference_backend.h",
+             root / "include/shelf/models/backend_factory.h",
+             root / "src/shelf/models/inkling2/backend.cpp",
+             root / "src/apps/compute/inkling2_compute.cpp",
+             root / "include/shelf/models/hy4_flash/exec/tp_team.h",
+             root / "include/shelf/models/hy4_flash/state/sync.h",
+             root / "src/shelf/models/mistral5/state/tp_team.hip"}) {
         if (fs::exists(removed)) {
             fail(removed.string() + " is a removed legacy path");
         } else {
             ++context.passed;
         }
     }
+    scan_clean(root / "src/apps/compute/main.hip",
+               {"shelf/models/hy4_flash", "shelf/models/mistral5",
+                "shelf/models/inkling2", "shelf/models/backend_factory.h"});
     for (const auto& dir : {root / "include/shelf/runtime",
                             root / "src/shelf/runtime"}) {
         scan_clean(dir, {"ple_prefetch_worker", "clef_types"});

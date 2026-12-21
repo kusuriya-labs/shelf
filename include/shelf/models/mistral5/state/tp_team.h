@@ -3,8 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/state/residency.h>
-#include <shelf/components/tp/abortable_barrier.h>
-#include <shelf/components/tp/rank_worker_pool.h>
+#include <shelf/engine/tp/p2p_ring.h>
 
 #include <array>
 #include <cstdint>
@@ -159,7 +158,7 @@ public:
 private:
     P2pWaitInfo wait_info(std::uint32_t rank, std::uint32_t site = __builtin_LINE()) const noexcept {
         auto info = p2p_wait_[rank];
-        info.cursor = p2p_barrier_cursor_[rank];
+        info.cursor = ring_group_.barrier_cursor(rank);
         info.site = site;
         return info;
     }
@@ -169,11 +168,9 @@ private:
 
     Residency* residency_ = nullptr;
     std::uint32_t tp_size_ = 1u;
-    runtime::RankWorkerPool pool_{};
+    engine::tp::P2pRingGroup ring_group_{};
     std::array<P2pWaitInfo, kMaxTpRanks> p2p_wait_{};
     bool timeout_reported_ = false;
-    std::array<std::uint32_t, kMaxTpRanks> p2p_barrier_cursor_{};
-    std::array<std::uint32_t, kMaxTpRanks> p2p_ring_cursor_{};
     std::array<float, kMaxTpRanks> argmax_vals_{};
     std::array<std::int32_t, kMaxTpRanks> argmax_ids_{};
 };

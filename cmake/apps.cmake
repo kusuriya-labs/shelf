@@ -17,7 +17,6 @@ else()
 # Inference engine (raw token IDs in, GENERATED_IDS out).
 add_executable(shelf-compute
     src/apps/compute/hy4_compute.cpp
-    src/apps/compute/inkling2_compute.cpp
     src/apps/compute/mistral5_compute.cpp
     src/apps/compute/main.hip
     src/apps/compute/compute_cli.cpp
