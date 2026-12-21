@@ -923,7 +923,9 @@ Status direct_paged_attention(const state::PagedKVPool& kv_pool, uint32_t layer,
                               bool output_f32, uint32_t q_heads, float scale,
                               uint32_t sliding_window, const DirectSlotTable& slots,
                               uint32_t rows, bool is_decode_only, DirectLinearWorkspace& ws,
-                              hipStream_t stream) {
+                              hipStream_t stream,
+                              const uint8_t* block_mask, uint32_t mask_stride,
+                              uint32_t mask_blocks, uint32_t mask_block_shift) {
     kernel::PagedAttentionCommonArgs common{};
     common.q = q;
     common.output = output;
@@ -948,10 +950,15 @@ Status direct_paged_attention(const state::PagedKVPool& kv_pool, uint32_t layer,
     common.elems_per_page = common.page_tokens * common.elems_per_token;
     common.elems_per_layer = common.num_pages * common.elems_per_page;
     common.scale = scale;
+    common.block_mask = block_mask;
+    common.mask_stride = mask_stride;
+    common.mask_blocks = mask_blocks;
+    common.mask_block_shift = mask_block_shift;
     common.sliding_window = sliding_window;
 
+    const bool has_mask = block_mask != nullptr;
     const bool can_tiled_prefill =
-        !is_decode_only && sliding_window == 0u && rows >= 64u &&
+        !is_decode_only && !has_mask && sliding_window == 0u && rows >= 64u &&
         (common.head_dim == 128u || common.head_dim == 256u);
 
     if (kv_pool.dtype() == kernel::KVCacheDType::BF16) {
@@ -962,7 +969,7 @@ Status direct_paged_attention(const state::PagedKVPool& kv_pool, uint32_t layer,
                 kernel::launch_attention_paged_prefill_bf16(common, k_pool, v_pool, stream),
                 "direct_ops: attention_paged_prefill_bf16", __FILE__, __LINE__);
         }
-        if (is_decode_only && sliding_window == 0u && rows <= 4u &&
+        if (is_decode_only && !has_mask && sliding_window == 0u && rows <= 4u &&
             kernel::paged_attention_bf16_split_supports(q_heads / common.kv_heads,
                                                         common.head_dim)) {
             constexpr uint32_t kSplits = 4u;

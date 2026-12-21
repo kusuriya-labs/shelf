@@ -117,7 +117,11 @@ Status direct_paged_attention(const state::PagedKVPool& kv_pool, uint32_t layer,
                               float scale, uint32_t sliding_window,
                               const DirectSlotTable& slots, uint32_t rows,
                               bool is_decode_only, DirectLinearWorkspace& ws,
-                              hipStream_t stream);
+                              hipStream_t stream,
+                              const uint8_t* block_mask = nullptr,
+                              uint32_t mask_stride = 0u,
+                              uint32_t mask_blocks = 0u,
+                              uint32_t mask_block_shift = 0u);
 
 Status direct_select_tokens(const float* logits_device, uint32_t num_outputs,
                             uint32_t vocab_size, uint32_t logits_row_stride,

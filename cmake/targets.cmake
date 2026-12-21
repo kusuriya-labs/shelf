@@ -667,6 +667,7 @@ set(
     src/shelf/models/qwen4/moe/executor_definition.cpp
     src/shelf/models/qwen4/moe/load.cpp
     src/shelf/models/qwen4/moe/tp_rank_model.cpp
+    src/shelf/models/qwen4/runner.hip
     src/shelf/models/qwen4/clef/clef_head_config.cpp
     src/shelf/models/qwen4/clef/clef_head_weights.cpp
     src/shelf/models/qwen4/clef/clef_head_cpu.cpp
@@ -689,7 +690,8 @@ target_include_directories(shelf_qwen4 SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendo
 target_link_libraries(shelf_qwen4 PUBLIC
     shelf_moe shelf_model_common shelf_io shelf_quant_format
     shelf_quant_reference shelf_runtime shelf_weights shelf_quant_bundle shelf_gpu
-    shelf_quant_ngram shelf_inference_state shelf_inference_scheduling shelf_inference_execution shelf_kernels_device shelf_kernels_arch Threads::Threads)
+    shelf_quant_ngram shelf_inference_state shelf_inference_scheduling shelf_inference_execution
+    shelf_kernels_device shelf_kernels_arch shelf_opaque_state shelf_engine_core Threads::Threads)
 target_compile_options(shelf_qwen4 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_qwen4)
 target_include_directories(shelf_qwen4 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")

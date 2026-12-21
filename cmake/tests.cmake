@@ -1283,6 +1283,7 @@ shelf_add_test(NAME test_qwen4_35b_mcu_mtp_sampling_m16_gpu SOURCE unit/test_qwe
 target_include_directories(test_qwen4_35b_mcu_mtp_sampling_m16_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_s5_1_dense_runners_parity_gpu SOURCE unit/test_s5_1_dense_runners_parity_gpu.cpp LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_engine shelf_models shelf_gpu)
 shelf_add_test(NAME test_s5_2_qwen35_runner_parity_gpu SOURCE unit/test_s5_2_qwen35_runner_parity_gpu.cpp LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_engine shelf_models shelf_gpu)
+shelf_add_test(NAME test_s5_3_qwen4_runner_parity_gpu SOURCE unit/test_s5_3_qwen4_runner_parity_gpu.cpp LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_engine shelf_models shelf_gpu)
 
 set_tests_properties(
     test_mtp_prefill_1tok
