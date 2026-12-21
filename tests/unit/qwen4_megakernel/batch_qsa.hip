@@ -34,7 +34,7 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
     check(lowered.ok(), "batch qsa sparse lower");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     auto run_once = [&](bool enable_mega, std::vector<float>& ar_logits,
                         std::vector<float>& verify_logits, uint64_t& ar_launches,

@@ -1,4 +1,4 @@
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/model/tensor_parallel_context.h>
 #include <shelf/runtime/tp/tp_execution.h>
@@ -66,8 +66,8 @@ static Qwen35TextConfig base_config() {
 // follow the same rule the loader uses, including for a checkpoint that declares only
 // full_attention_interval and no layer_types.
 static void check_topology_counter() {
-    using shelf::qwen_hybrid::count_layer_topology;
-    using shelf::qwen_hybrid::layer_is_gdn;
+    using shelf::qwen35::count_layer_topology;
+    using shelf::qwen35::layer_is_gdn;
 
     Qwen35TextConfig interval_only = base_config();
     interval_only.layer_types.clear();

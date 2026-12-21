@@ -8,8 +8,8 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/io/safetensors_writer.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
+#include <shelf/models/common/model_identity.h>
+#include <shelf/models/qwen4/model/tensor_parallel_context.h>
 #include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
@@ -21,8 +21,8 @@
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/qwen4/exp/model.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
-#include <shelf/models/common/qwen_backbone/ple/input.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/input.h>
+#include <shelf/models/qwen4/ple/table.h>
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -99,7 +99,7 @@ void test_config_and_policy(const fs::path& root) {
     fs::create_directories(model_dir);
     std::ofstream(model_dir / "config.json") << make_qwen4_35b_config_json();
 
-    auto id_status = shelf::qwen_hybrid::check_config_identity(model_dir.string());
+    auto id_status = shelf::models::check_config_identity(model_dir.string());
     check(id_status.ok(), "check_config_identity accepts qwen4_moe");
 
     auto probed = shelf::models::probe_model_dir(model_dir.string());
@@ -216,7 +216,7 @@ void test_config_and_policy(const fs::path& root) {
                 request.shard_mtp = true;
                 request.shard_shared_expert = true;
                 auto plan = shelf::qwen4::build_qwen4_tp_plan(cfg.value(), request);
-                auto ctx = shelf::qwen_hybrid::make_qwen_hybrid_tensor_parallel_context(
+                auto ctx = shelf::qwen4::make_qwen4_tensor_parallel_context(
                     cfg.value(), 4, rank, false);
                 check(ctx.ok() && ctx.value().local_attention_heads == 4 &&
                           ctx.value().local_key_value_heads == 1, "FP8 TP4 local Q/KV heads");
@@ -231,7 +231,7 @@ void test_config_and_policy(const fs::path& root) {
                 }
             }
             cfg.value().num_key_value_heads = 3;
-            check(!shelf::qwen_hybrid::make_qwen_hybrid_tensor_parallel_context(
+            check(!shelf::qwen4::make_qwen4_tensor_parallel_context(
                       cfg.value(), 4, 0, false).ok(), "reject non-divisible KV replication");
         }
         shelf::models::ModelRuntimeRequest fp8_req;
@@ -440,7 +440,7 @@ void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
         const auto& table = *model_res.value().ple_table();
         check(table.row_width() == 128u && table.head_count() == 16u,
               "PleTable row_width == 128, head_count == 16");
-        auto rt_ple = shelf::qwen_backbone::PleInputRuntime::create(model_res.value().ple_table(), 2048u);
+        auto rt_ple = shelf::qwen4::PleInputRuntime::create(model_res.value().ple_table(), 2048u);
         const std::vector<std::int32_t> tokens = {10, 20};
         shelf::state::PagedSequenceState seq{};
         seq.slot = 0u;
@@ -505,7 +505,7 @@ void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
 
     const auto fp8_geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
     check(fp8_geometry.ok(), "make_qwen4_ple_geometry");
-    auto fp8_table = shelf::qwen_backbone::PleTable::load(fp8_dir.string(),
+    auto fp8_table = shelf::qwen4::PleTable::load(fp8_dir.string(),
                                                           fp8_geometry.value());
     check(fp8_table.ok(), "PleTable::load loads row_width=128 FP8 shards");
     if (fp8_table.ok()) {

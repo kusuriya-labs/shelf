@@ -16,14 +16,28 @@ namespace q35r = shelf::runtime;
 
 }
 
-const shelf::qwen_hybrid::QwenHybridConfig* rank_hybrid_config(
+std::optional<ModelRuntimeInfo> rank_runtime_info(
     const shelf::runtime::TpRankModel* model) {
     const TpRankModel* concrete = as_model_tp_rank(model);
-    if (concrete == nullptr) return nullptr;
-    if (concrete->qwen4moe_model() != nullptr) return &concrete->qwen4moe_model()->text_config();
-    if (concrete->qwen4exp_model() != nullptr) return &concrete->qwen4exp_model()->text_config();
-    if (concrete->dense_model() != nullptr) return &concrete->dense_model()->text_config();
-    return nullptr;
+    if (concrete == nullptr) return std::nullopt;
+    auto build = [](const auto& tc) -> ModelRuntimeInfo {
+        const auto topo = count_layer_topology(tc);
+        ModelRuntimeInfo info{};
+        info.vocab_size = static_cast<std::uint32_t>(tc.vocab_size);
+        info.hidden_size = static_cast<std::uint32_t>(tc.hidden_size);
+        info.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        info.num_full_attention_layers = static_cast<std::uint32_t>(topo.attention_layers);
+        info.num_attention_heads = static_cast<std::uint32_t>(tc.num_attention_heads);
+        info.num_kv_heads = static_cast<std::uint32_t>(tc.num_key_value_heads);
+        info.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+        info.stop_tokens = tc.stop_tokens;
+        info.has_recurrent_state = topo.gdn_layers > 0u;
+        return info;
+    };
+    if (concrete->qwen4moe_model() != nullptr) return build(concrete->qwen4moe_model()->text_config());
+    if (concrete->qwen4exp_model() != nullptr) return build(concrete->qwen4exp_model()->text_config());
+    if (concrete->dense_model() != nullptr) return build(concrete->dense_model()->text_config());
+    return std::nullopt;
 }
 
 Status select_tp_rank_model(q35r::TpCoordinatorConfig& config) {

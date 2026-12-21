@@ -1,6 +1,6 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
-#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/common/weight_slot.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/weights/matrix_weight.h>
 
@@ -179,7 +179,7 @@ int main() {
 
     {
         const MW::MatrixWeight w = mxfp4_matrix(rows, cols, kp, experts);
-        const RT::WeightSlot s = shelf::qwen_backbone::make_weight_slot(w);
+        const RT::WeightSlot s = shelf::models::make_weight_slot(w);
         check(s.experts == experts, "make_weight_slot carries the expert count");
         check(s.payload.block.codes_batch_stride_bytes == w.codes_batch_stride_bytes,
               "make_weight_slot carries the codes batch stride");
@@ -191,7 +191,7 @@ int main() {
     }
     {
         const MW::MatrixWeight w = mxfp4_matrix(5120, 2048, 2048, 1u);
-        const RT::WeightSlot s = shelf::qwen_backbone::make_weight_slot(w);
+        const RT::WeightSlot s = shelf::models::make_weight_slot(w);
         check(s.experts == 1u, "a dense weight slot has one expert");
         check(s.payload.block.codes_batch_stride_bytes == 0u &&
                   s.payload.block.scales_batch_stride_bytes == 0u,

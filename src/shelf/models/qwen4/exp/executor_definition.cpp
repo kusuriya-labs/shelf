@@ -7,8 +7,8 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include "../model/mcu_mtp_verify.h"
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
-#include <shelf/models/common/qwen_backbone/ple/input.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
+#include <shelf/models/qwen4/ple/input.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/model/ple_hook.h>
@@ -25,7 +25,7 @@ namespace exp {
 
 namespace {
 
-namespace qhy = shelf::qwen_hybrid;
+namespace qhy = shelf::qwen4;
 
 }  // namespace
 
@@ -163,7 +163,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     if (config.loop_depth > 1u) {
         const std::uint32_t expected_gdn_layers =
             static_cast<std::uint32_t>(qhy::count_layer_topology(cfg).gdn_layers) + extra_gdn;
-        const auto expected_gdn = ::shelf::qwen_hybrid::make_gdn_state_layout_local(
+        const auto expected_gdn = make_gdn_state_layout_local(
             cfg, expected_gdn_layers,
             config.tp != nullptr ? config.tp->local_gdn_key_heads
                                  : static_cast<std::uint32_t>(cfg.linear_num_key_heads),

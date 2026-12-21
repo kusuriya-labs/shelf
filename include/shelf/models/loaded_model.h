@@ -65,8 +65,15 @@ public:
     [[nodiscard]] bool runs_grouped_experts() const noexcept {
         return instance_->runs_grouped_experts();
     }
-    [[nodiscard]] const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept {
-        return instance_->hybrid_config();
+    [[nodiscard]] const ModelRuntimeInfo& runtime_info() const noexcept {
+        return instance_->runtime_info();
+    }
+    [[nodiscard]] ModelInfo model_info() const {
+        return instance_->model_info();
+    }
+    [[nodiscard]] state::GdnStatePoolLayout gdn_state_layout(
+        std::uint32_t loop_depth = 1u) const noexcept {
+        return instance_->gdn_state_layout(loop_depth);
     }
     [[nodiscard]] const shelf::weights::MatrixWeight& embed_tokens() const noexcept {
         return instance_->embed_tokens();

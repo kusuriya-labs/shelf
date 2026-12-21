@@ -25,7 +25,7 @@ void test_int8_w32_embed_tokens_megakernel(hipStream_t stream) {
     check(lowered.ok(), "int8_w32 fallback lower");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
     auto run_once = [&](bool mega_env, std::vector<float>& logits_out, uint64_t& launches_out) {
         setenv("SHELF_QWEN4_35B_MEGAKERNEL", mega_env ? "1" : "0", 1);
         setenv("SHELF_QWEN35_PERF_STATS", "1", 1);
@@ -193,7 +193,7 @@ void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
     check(lowered.ok(), "hybrid hc lower");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
     auto run_once = [&](bool mega_env, std::vector<std::vector<float>>& logits_steps,
                         uint64_t& launches_out, uint64_t& fallbacks_out) {
         setenv("SHELF_QWEN4_35B_MEGAKERNEL", mega_env ? "1" : "0", 1);

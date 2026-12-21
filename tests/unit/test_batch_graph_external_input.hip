@@ -6,9 +6,9 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/head_lowering.h>
+#include <shelf/models/qwen35/model/head_lowering.h>
 #include <shelf/runtime/graph/lowered_primitives.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/executor.h>
@@ -34,7 +34,7 @@
 
 namespace gpu = shelf::gpu;
 namespace q35 = shelf::runtime;
-namespace qh = shelf::qwen_backbone;
+namespace qh = shelf::qwen35;
 namespace rt = shelf::runtime;
 namespace st = shelf::state;
 
@@ -126,7 +126,7 @@ int main() {
     constexpr uint32_t kPageTokens = 16u;
     constexpr uint32_t kPages = kMaxSeqLen / kPageTokens * 4u;
 
-    shelf::qwen_hybrid::QwenHybridConfig cfg{};
+    shelf::qwen35::Qwen35TextConfig cfg{};
     cfg.declared_model_type = "qwen4_moe";
     cfg.hidden_size = kHidden;
     cfg.vocab_size = kVocab;
@@ -218,7 +218,7 @@ int main() {
     ec.kv.head_dim = static_cast<std::uint32_t>(cfg.attention_head_dim);
     ec.kv.kv_heads = static_cast<std::uint32_t>(cfg.num_key_value_heads);
     ec.kv.num_attention_layers =
-        static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(cfg).attention_layers);
+        static_cast<std::uint32_t>(shelf::qwen35::count_layer_topology(cfg).attention_layers);
 
     auto ex_res = q35::create_executor(std::move(input), slots.value(), gdn.value(),
                                        kv.value(), arena, ec);

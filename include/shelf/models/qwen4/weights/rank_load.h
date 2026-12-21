@@ -58,7 +58,7 @@ Status load_qwen4_layer_body(const quantization::bundle::QuantizedModelReader& r
     st = load_qwen4_hyper(reader, prefix + "mlp_hyper_connection.", arena, stream, options,
                           out.mlp_hyper_connection, who);
     if (!st.ok()) return st;
-    st = load_qwen4_attention(reader, prefix, qwen_hybrid::layer_is_gdn(config, layer),
+    st = load_qwen4_attention(reader, prefix, layer_is_gdn(config, layer),
                               arena, stream, options, out.attention, who);
     if (!st.ok()) return st;
     st = emit_ffn(reader, prefix, options, ffn_out);

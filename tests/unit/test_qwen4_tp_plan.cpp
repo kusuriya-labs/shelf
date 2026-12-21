@@ -1,5 +1,5 @@
 #include <shelf/inference/execution/program_executor.h>
-#include <shelf/models/common/qwen_hybrid/tensor_partition.h>
+#include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/weights/tp_plan.h>

@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/looped_adapter_io.h>
+#include <shelf/models/common/looped_adapter_io.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/weights/matrix_weight.h>
@@ -15,7 +15,7 @@
 
 namespace shelf::qwen35 {
 
-using LoopedLoraPair = shelf::qwen_hybrid::LoopedLoraPair;
+using LoopedLoraPair = shelf::models::LoopedLoraPair;
 
 struct LoopedAdapterMetadata {
     std::uint32_t version = 2;

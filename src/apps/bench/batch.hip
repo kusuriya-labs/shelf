@@ -39,11 +39,6 @@ using shelf::bench::BatchResult;
 
 uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 
-uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc) {
-    return static_cast<uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
-}
-
 void usage(FILE* f) {
     std::fprintf(f,
         "Usage: shelf-bench batch [options]\n"
@@ -233,7 +228,7 @@ RunResult run_pass(shelf::runtime::ContinuousBatcher& batcher,
 }
 
 int run_batch_with_runtime(const BatchOptions& opts,
-                           const shelf::qwen_hybrid::QwenHybridConfig& tc,
+                           const shelf::models::ModelRuntimeInfo& tc,
                            uint32_t sched_tokens,
                            uint32_t seq_len,
                            shelf::state::SequenceSlotPool& seq_pool,
@@ -245,10 +240,10 @@ int run_batch_with_runtime(const BatchOptions& opts,
                            hipStream_t stream,
                            FILE* out,
                            BatchResult* result_out) {
-    const uint32_t num_attn_layers = count_attention_layers(tc);
+    const uint32_t num_attn_layers = tc.num_full_attention_layers;
     std::fprintf(stderr,
-        "[batch] layers=%zu attn_layers=%u gdn_states=%u conv_dim=%u conv_pad=%u conv_hist=%u v_heads=%u hk=%u hv=%u\n",
-        tc.num_hidden_layers, num_attn_layers, gdn_pool.num_gdn_states(),
+        "[batch] layers=%u attn_layers=%u gdn_states=%u conv_dim=%u conv_pad=%u conv_hist=%u v_heads=%u hk=%u hv=%u\n",
+        tc.num_layers, num_attn_layers, gdn_pool.num_gdn_states(),
         gdn_pool.conv_dim(), gdn_pool.conv_dim_padded(), gdn_pool.conv_history(),
         gdn_pool.num_v_heads(), gdn_pool.head_k(), gdn_pool.head_v());
 
@@ -357,10 +352,10 @@ int run_batch_loaded(const BatchOptions& opts,
         return 2;
     }
 
-    const auto& tc = model.hybrid_config();
-    const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
-    const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
-    const uint32_t num_attn_layers = count_attention_layers(tc);
+    const auto& tc = model.runtime_info();
+    const uint32_t kv_heads = tc.num_kv_heads;
+    const uint32_t head_dim = tc.head_dim;
+    const uint32_t num_attn_layers = tc.num_full_attention_layers;
 
     auto seq_pool_result = shelf::state::SequenceSlotPool::create(arena, 2, num_pages);
     if (!seq_pool_result.ok()) {
@@ -371,7 +366,7 @@ int run_batch_loaded(const BatchOptions& opts,
     auto seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
 
     auto gdn_pool_result = shelf::state::GdnStatePool::create(
-        arena, 2, shelf::qwen35::make_qwen35_gdn_state_layout(tc));
+        arena, 2, model.gdn_state_layout());
     if (!gdn_pool_result.ok()) {
         std::fprintf(stderr, "GdnStatePool::create failed: %s\n",
                      gdn_pool_result.status().message().c_str());
@@ -441,7 +436,7 @@ int run_batch_loaded_tp(const BatchOptions& opts,
     }
     const uint32_t seq_len = config_result.value().max_context_tokens;
     hipStream_t stream = tp_coordinator.rank(0).stream();
-    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator.rank(0).rank_model());
+    const auto tc = *shelf::models::rank_runtime_info(tp_coordinator.rank(0).rank_model());
     return run_batch_with_runtime(
         opts, tc, sched_tokens, seq_len,
         tp_coordinator.rank(0).sequence_pool(),
@@ -589,7 +584,7 @@ int run_batch(int argc, char** argv) {
     }
     auto tp_coordinator = tp_result.release();
     hipStream_t stream = tp_coordinator->rank(0).stream();
-    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model());
+    const auto tc = *shelf::models::rank_runtime_info(tp_coordinator->rank(0).rank_model());
 
     const int rc = run_batch_with_runtime(
         opts, tc, sched_tokens, seq_len,

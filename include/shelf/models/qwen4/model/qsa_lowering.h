@@ -1,9 +1,9 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_backbone/gated_attention/lowering.h>
+#include <shelf/models/qwen4/model/gated_attention_lowering.h>
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/qsa/indexer_lowering.h>
+#include <shelf/models/qwen4/qsa/indexer_lowering.h>
 #include <shelf/models/qwen4/model/config.h>
 
 #include <cstdint>
@@ -11,10 +11,10 @@
 namespace shelf {
 namespace qwen4 {
 
-using Qwen4QsaIndexerGeometry = ::shelf::qwen_backbone::QsaIndexerGeometry;
-using Qwen4QsaIndexerWeights = ::shelf::qwen_backbone::QsaIndexerWeights;
-using Qwen4QsaIndexerIndices = ::shelf::qwen_backbone::QsaIndexerIndices;
-using Qwen4QsaIndexerOutputs = ::shelf::qwen_backbone::QsaIndexerOutputs;
+using Qwen4QsaIndexerGeometry = QsaIndexerGeometry;
+using Qwen4QsaIndexerWeights = QsaIndexerWeights;
+using Qwen4QsaIndexerIndices = QsaIndexerIndices;
+using Qwen4QsaIndexerOutputs = QsaIndexerOutputs;
 
 Qwen4QsaIndexerGeometry make_qwen4_qsa_indexer_geometry(
     const Qwen4TextConfig& config, std::uint32_t blocks, std::uint32_t state_index);
@@ -28,17 +28,17 @@ Result<Qwen4QsaIndexerOutputs> emit_qwen4_qsa_indexer(
     const char* debug_prefix);
 
 struct Qwen4QsaLoweringGeometry {
-    ::shelf::qwen_backbone::GatedAttentionLoweringGeometry attention;
+    GatedAttentionLoweringGeometry attention;
     Qwen4QsaIndexerGeometry indexer;
 };
 
 struct Qwen4QsaLoweringWeights {
-    ::shelf::qwen_backbone::GatedAttentionLoweringWeights attention;
+    GatedAttentionLoweringWeights attention;
     Qwen4QsaIndexerWeights indexer;
 };
 
 struct Qwen4QsaLoweringIndices {
-    ::shelf::qwen_backbone::GatedAttentionLoweringIndices attention;
+    GatedAttentionLoweringIndices attention;
     Qwen4QsaIndexerIndices indexer;
 };
 

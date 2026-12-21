@@ -473,11 +473,6 @@ uint32_t ceil_div(uint32_t a, uint32_t b) {
     return (a + b - 1) / b;
 }
 
-uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc) {
-    return static_cast<uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
-}
-
 std::vector<int32_t> read_token_corpus(const std::string& path) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return {};
@@ -551,7 +546,7 @@ int prepare_tg_plan(const TgOptions& opts, PreparedTgPlan& plan) {
 
 int run_tg_with_runtime(const TgOptions& opts,
                         const PreparedTgPlan& plan,
-                        const shelf::qwen_hybrid::QwenHybridConfig& tc,
+                        const shelf::models::ModelRuntimeInfo& tc,
                         shelf::state::SequenceSlotPool& seq_pool,
                         shelf::state::GdnStatePool& rec_pool,
                         shelf::state::PagedKVPool& kv_pool,
@@ -1233,13 +1228,13 @@ int run_tg_loaded(const TgOptions& opts,
 
     roctx_pause();
 
-    const auto& tc = model.hybrid_config();
-    const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
-    const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
+    const auto& tc = model.runtime_info();
+    const uint32_t kv_heads = tc.num_kv_heads;
+    const uint32_t head_dim = tc.head_dim;
     const uint32_t eff_loop = plan.exec_config.loop_depth;
     const uint32_t num_attn_layers =
         eff_loop > 1u ? model.effective_attention_layers(eff_loop)
-                      : count_attention_layers(tc);
+                      : tc.num_full_attention_layers;
 
     auto seq_pool_result =
         shelf::state::SequenceSlotPool::create(arena, 1, plan.num_pages);
@@ -1250,12 +1245,7 @@ int run_tg_loaded(const TgOptions& opts,
     }
     auto seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
 
-    const auto gdn_layout = eff_loop > 1u
-        ? shelf::qwen_hybrid::make_gdn_state_layout_local(
-              tc, model.effective_gdn_layers(eff_loop),
-              static_cast<uint32_t>(tc.linear_num_key_heads),
-              static_cast<uint32_t>(tc.linear_num_value_heads))
-        : shelf::qwen35::make_qwen35_gdn_state_layout(tc);
+    const auto gdn_layout = model.gdn_state_layout(eff_loop);
     auto rec_pool_result = shelf::state::GdnStatePool::create(arena, 1, gdn_layout);
     if (!rec_pool_result.ok()) {
         fprintf(stderr, "GdnStatePool::create failed: %s\n",
@@ -1313,7 +1303,7 @@ int run_tg_loaded_tp(const TgOptions& opts,
     const int prep_rc = prepare_tg_plan(opts, plan);
     if (prep_rc != 0) return prep_rc;
     hipStream_t stream = tp_coordinator.rank(0).stream();
-    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator.rank(0).rank_model());
+    const auto tc = *shelf::models::rank_runtime_info(tp_coordinator.rank(0).rank_model());
     return run_tg_with_runtime(
         opts, plan, tc,
         tp_coordinator.rank(0).sequence_pool(),
@@ -1496,7 +1486,7 @@ int run_tg(int argc, char** argv) {
     }
     auto tp_coordinator = tp_result.release();
     hipStream_t stream = tp_coordinator->rank(0).stream();
-    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model());
+    const auto tc = *shelf::models::rank_runtime_info(tp_coordinator->rank(0).rank_model());
 
     const int rc = run_tg_with_runtime(
         opts, plan, tc,

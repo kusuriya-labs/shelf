@@ -1,7 +1,6 @@
 #include <shelf/models/model_classification.h>
 
 #include <shelf/models/common/model_identity.h>
-#include <shelf/models/common/qwen_hybrid/text_config.h>
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
@@ -11,6 +10,8 @@
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
+
+#include <nlohmann/json.hpp>
 
 #include <filesystem>
 #include <fstream>
@@ -153,13 +154,36 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
     }
     auto identity = check_config_identity(model_dir);
     if (!identity.ok()) return identity;
-    auto experts = shelf::qwen_hybrid::read_text_config_sizes(model_dir, {"num_experts"});
-    if (!experts.ok()) return experts.status();
-    auto ple = shelf::qwen_hybrid::has_text_config_key(model_dir, "ple_layer_ids");
-    if (!ple.ok()) return ple.status();
-    auto hc = shelf::qwen_hybrid::has_text_config_key(model_dir, "hc_count");
-    if (!hc.ok()) return hc.status();
-    if (ple.value() && hc.value()) {
+    std::size_t num_experts = 0;
+    bool has_ple = false;
+    bool has_hc = false;
+    {
+        std::ifstream f(model_dir + "/config.json");
+        if (!f.is_open()) {
+            return Status::invalid_argument(
+                "classify_model_dir: cannot open config.json", __FILE__, __LINE__);
+        }
+        nlohmann::json root;
+        try {
+            f >> root;
+        } catch (const nlohmann::json::exception& e) {
+            return Status::invalid_argument(
+                (std::string("classify_model_dir: bad config.json: ") + e.what()).c_str(),
+                __FILE__, __LINE__);
+        }
+        if (!root.is_object() || !root.contains("text_config") ||
+            !root["text_config"].is_object()) {
+            return Status::invalid_argument(
+                "classify_model_dir: config.json missing text_config", __FILE__, __LINE__);
+        }
+        const nlohmann::json& text = root["text_config"];
+        if (text.contains("num_experts") && text["num_experts"].is_number()) {
+            num_experts = text["num_experts"].get<std::size_t>();
+        }
+        has_ple = text.contains("ple_layer_ids");
+        has_hc = text.contains("hc_count");
+    }
+    if (has_ple && has_hc) {
         auto qwen4 = shelf::qwen4::read_qwen4_text_config(model_dir);
         if (!qwen4.ok()) return qwen4.status();
         const auto declared_experts = qwen4.value().ffn.num_experts;
@@ -180,7 +204,7 @@ Result<ModelClassification> classify_model_dir(const std::string& model_dir) {
         }
         return classification;
     }
-    if (experts.value()[0] != 0u) {
+    if (num_experts != 0u) {
         return Status::unsupported("routed-expert checkpoints are not supported", __FILE__, __LINE__);
     }
     classification.architecture = ModelArchitecture::Qwen35;

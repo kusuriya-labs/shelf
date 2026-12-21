@@ -10,7 +10,7 @@ BF16 shard は load-time INT6 量子化の廃止により未対応）。
 `config.json` の `text_config` が `ple_layer_ids`、`hc_count`、`ngram_size` を持つ
 checkpoint を Qwen4 系と判定する。`model_type` は allowlist gate であり、
 `qwen4_exp` / `qwen4_exp_text` / `qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_vision` を受理する。
-`qwen4_moe*` は checkpoint の量子化形式に応じて `probe_model_dir` が振り分け、Block FP8（`128x128`）は `ModelFamily::Qwen4Moe`（`shelf::qwen4::moe` / `models/qwen4/moe`）、EXL3-INT8 / MXFP4 は `ModelFamily::Qwen4Exp`（`shelf::qwen4::exp` / `models/qwen4/exp`）のローダを用いる。共通基盤は `shelf::qwen4`（`models/qwen4/model` / `models/qwen4/weights`）に置く。
+`qwen4_moe*` は checkpoint の量子化形式に応じて `probe_model_dir` が振り分け、Block FP8（`128x128`）は `ModelFamily::Qwen4Moe`（`shelf::qwen4::moe` / `models/qwen4/moe`）、EXL3-INT8 / MXFP4 は `ModelFamily::Qwen4Exp`（`shelf::qwen4::exp` / `models/qwen4/exp`）のローダを用いる。共通基盤は `shelf::qwen4`（`models/qwen4/{model,weights,ple,hyper_connection,qsa}`）に完結所有する。
 
 `shelf-compute` の自動選択は[量子化方式と GPU 枚数](../user/multi-gpu.md#複数-gpu-での自動選択)に従う。prefix cache は QSA key state と
 PLE conv state を shadow slot に保持し（[prefix_cache.md](prefix_cache.md)）、restore 時に
@@ -247,7 +247,7 @@ executor が持つ pinned staging（`Executor::external_input_staging`）へ `me
 
 CPU フォールバック時の多チャンク prefill 経路（`ContinuousBatcher::step` の AR prefill、`serve.hip` の
 `mtp_prefill_step`、および `mtp_spec_prefill`）では、`PlePrefetchWorker`
-（`include/shelf/runtime/ple_prefetch_worker.h`）を用いて GPU が現在チャンクを実行している間に
+（`include/shelf/models/qwen4/model/ple_prefetch_worker.h`）を用いて GPU が現在チャンクを実行している間に
 次チャンクのトークンと n-gram の次数に応じた直前の履歴をワーカーが所有し、PLE 行をバックグラウンドスレッドで `external_input_stateless` により並列 gather し、
 `ExecuteBatchOptions::prepared_external_input` 経由で受け渡す（`SHELF_PLE_PREFETCH=0` で無効化可能）。
 stateless gather でスキップされたシーケンス側の n-gram history は、prefill 完了時または
@@ -256,7 +256,7 @@ stateless gather でスキップされたシーケンス側の n-gram history �
 
 ### QSA
 
-Qwen4Exp の indexer は `qwen_backbone::emit_qsa_indexer` で Q と K をまとめて投影する。
+Qwen4Exp の indexer は `qwen4::emit_qsa_indexer`（`include/shelf/models/qwen4/qsa/indexer_lowering.h`）で Q と K をまとめて投影する。
 各要求が1トークンの decode では、Q の RMSNorm と RoPE、および未正規化の K の状態更新を
 1回のカーネルで実行できる。融合は Q の一時値が RoPE で使い終わり、出力への書き込みが
 他の入力を壊さない場合に適用する。prefill と投機検証は各演算を個別に実行する。

@@ -1,5 +1,5 @@
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/gdn/lowering.h>
+#include <shelf/models/qwen4/model/gdn_lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 
@@ -9,9 +9,9 @@
 
 namespace rt = shelf::runtime;
 using shelf::models::Emitter;
-using shelf::qwen_backbone::GdnLoweringGeometry;
-using shelf::qwen_backbone::GdnLoweringIndices;
-using shelf::qwen_backbone::GdnLoweringWeights;
+using shelf::qwen4::GdnLoweringGeometry;
+using shelf::qwen4::GdnLoweringIndices;
+using shelf::qwen4::GdnLoweringWeights;
 
 namespace {
 
@@ -99,7 +99,7 @@ std::string build(bool sigmoid_gate) {
     gdn_weights.a = &a;
     gdn_weights.out = &out;
     GdnLoweringIndices indices{w_qkv, w_z, w_b, w_a, w_out, 0u, 1u, 2u, 3u, 0u};
-    const rt::ValueId block_out = shelf::qwen_backbone::emit_gdn(
+    const rt::ValueId block_out = shelf::qwen4::emit_gdn(
         em, geometry, gdn_weights, indices, normed, "test.");
     graph.external_outputs = {block_out};
 

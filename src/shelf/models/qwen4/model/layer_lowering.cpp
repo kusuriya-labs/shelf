@@ -32,13 +32,13 @@ Result<Qwen4LayerBodyOutput> emit_qwen4_layer_body(Emitter& em,
     }
     RT::ValueId attn_out{0};
     if (layer.is_gdn) {
-        attn_out = ::shelf::qwen_backbone::emit_gdn(
+        attn_out = emit_gdn(
             em, layer.gdn_geometry, layer.gdn_weights, layer.gdn_indices,
             attn_mix.value().mixed, debug_prefix);
     } else if (layer.dense_attention) {
-        ::shelf::qwen_backbone::GatedAttentionLoweringIndices dense_indices =
+        GatedAttentionLoweringIndices dense_indices =
             layer.qsa_indices.attention;
-        attn_out = ::shelf::qwen_backbone::emit_gated_attention(
+        attn_out = emit_gated_attention(
             em, layer.qsa_geometry.attention, layer.qsa_weights.attention, dense_indices,
             attn_mix.value().mixed, debug_prefix);
     } else {

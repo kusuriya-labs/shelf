@@ -4,7 +4,7 @@
 #include <shelf/inference/scheduling/sampling_params.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/kernels/optimized/sampling_common.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/components/sampling/ja_langmix_guard.h>
 #include <shelf/components/sampling/logit_bias.h>
@@ -301,7 +301,8 @@ void test_stop_tokens_over_eight_contracts() {
     "linear_num_value_heads": 4,
     "linear_key_head_dim": 32,
     "linear_value_head_dim": 32,
-    "linear_conv_kernel_dim": 4
+    "linear_conv_kernel_dim": 4,
+    "intermediate_size": 256
   }
 })";
     }
@@ -309,10 +310,10 @@ void test_stop_tokens_over_eight_contracts() {
         std::ofstream gen(qwen_dir / "generation_config.json");
         gen << R"({"eos_token_id":[10,11,12,13,14,15,16,17,18,19,20,21]})";
     }
-    const auto qres = shelf::qwen_hybrid::read_qwen_hybrid_config(qwen_dir.string());
+    const auto qres = shelf::qwen35::read_qwen35_text_config(qwen_dir.string());
     check(qres.ok() && qres.value().stop_tokens.size() == 12u &&
               qres.value().stop_tokens[8] == 18 && qres.value().stop_tokens[11] == 21,
-          "qwen_hybrid preserves all 12 stop_tokens without truncating at 8");
+          "qwen35 preserves all 12 stop_tokens without truncating at 8");
 
     const fs::path hy_dir = temp_dir.path() / "hunyuan";
     fs::create_directories(hy_dir);

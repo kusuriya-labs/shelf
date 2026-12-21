@@ -1,6 +1,5 @@
 #include <shelf/models/qwen35/model/looped_adapter.h>
 #include <shelf/io/safetensors_reader.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
 #include <nlohmann/json.hpp>
 #include <cmath>
 #include <cstring>
@@ -10,10 +9,10 @@
 namespace shelf::qwen35 {
 namespace {
 
-using shelf::qwen_hybrid::load_looped_bf16_matrix;
-using shelf::qwen_hybrid::load_looped_lora_pair;
-using shelf::qwen_hybrid::read_looped_f32_vector;
-using shelf::qwen_hybrid::upload_looped_f32_tensor;
+using shelf::models::load_looped_bf16_matrix;
+using shelf::models::load_looped_lora_pair;
+using shelf::models::read_looped_f32_vector;
+using shelf::models::upload_looped_f32_tensor;
 
 Status invalid_arg(const std::string& msg) {
     return Status::invalid_argument(msg.c_str(), __FILE__, __LINE__);
@@ -23,7 +22,7 @@ Status invalid_arg(const std::string& msg) {
 
 Result<std::pair<std::string, std::string>> resolve_looped_adapter_files(
     const std::string& path) {
-    return shelf::qwen_hybrid::resolve_looped_adapter_files(path, "ckpt_200.safetensors");
+    return shelf::models::resolve_looped_adapter_files(path, "ckpt_200.safetensors");
 }
 
 Result<LoopedAdapterMetadata> read_looped_adapter_metadata(const std::string& json_path) {
@@ -78,7 +77,7 @@ Result<LoopedAdapterMetadata> read_looped_adapter_metadata(const std::string& js
 }
 
 std::pair<std::int32_t, std::int32_t> read_think_token_ids(const std::string& model_dir) {
-    return shelf::qwen_hybrid::read_think_token_ids(model_dir);
+    return shelf::models::read_think_token_ids(model_dir);
 }
 
 Result<LoopedAdapterWeights> load_looped_adapter_weights(
@@ -258,7 +257,7 @@ Result<LoopedAdapterWeights> load_looped_adapter_weights(
             if (!st.ok()) return st;
         }
 
-        const bool is_gdn = shelf::qwen_hybrid::layer_is_gdn(model_config, meta.core_start + i);
+        const bool is_gdn = layer_is_gdn(model_config, meta.core_start + i);
         step.lora.is_gdn = is_gdn;
         const std::string lprefix = cprefix + ".layer.";
         if (is_gdn) {
@@ -309,7 +308,7 @@ Result<LoopedAdapterWeights> load_looped_adapter_weights(
     out.coda_layers.resize(meta.coda_lora_layers);
     for (std::uint32_t j = 0; j < meta.coda_lora_layers; ++j) {
         LoopedLayerLoraWeights& cl = out.coda_layers[j];
-        const bool is_gdn = shelf::qwen_hybrid::layer_is_gdn(model_config, meta.core_end + j);
+        const bool is_gdn = layer_is_gdn(model_config, meta.core_end + j);
         cl.is_gdn = is_gdn;
         const std::string cprefix = "coda." + std::to_string(j) + ".";
         if (is_gdn) {

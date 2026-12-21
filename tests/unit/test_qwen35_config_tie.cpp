@@ -1,4 +1,4 @@
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include "support/temp_dir.h"
 #include "support/test_harness.h"
@@ -10,7 +10,7 @@
 namespace fs = std::filesystem;
 
 using shelf::qwen35::read_qwen35_text_config;
-using shelf::qwen_hybrid::read_tie_word_embeddings;
+using shelf::qwen35::read_tie_word_embeddings;
 
 static shelf_test::TestContext g_ctx;
 static fs::path g_root;

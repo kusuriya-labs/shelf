@@ -26,7 +26,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
     check(lowered.ok(), "long-ctx >512 lower");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     auto run_long = [&](bool enable_mega, std::vector<float>& logits_e2e,
                         std::vector<float>& logits_1m,
@@ -545,7 +545,7 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream, uint32_t k
     check(lowered.ok(), "rotg4 compacted 8K lower");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     auto run_8k = [&](bool enable_mega, std::vector<float>& logits_out,
                       std::vector<uint32_t>& mask_out, uint64_t& decode_launches) {

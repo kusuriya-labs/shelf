@@ -10,8 +10,6 @@
 #include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/models/qwen4/clef/clef_head_config.h>
 
-#include <shelf/models/common/qwen_hybrid/tensor_partition.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/weights/weight_store.h>
 #include <shelf/weights/weight_loader.h>
@@ -29,7 +27,7 @@ namespace qwen4 {
 namespace moe {
 namespace {
 
-namespace qhy = shelf::qwen_hybrid;
+namespace qhy = shelf::qwen4;
 namespace qqb = shelf::quantization::bundle;
 
 using ::shelf::qwen4::attention_names;
@@ -345,9 +343,9 @@ Status validate_rank(const RankWeights& weights,
         return Status::invalid_argument("qwen4moe layer count mismatch", __FILE__,
                                         __LINE__);
     }
-    auto body_result = qhy::build_hybrid_partition(config, tp_size, tp_rank);
+    auto body_result = build_qwen4_body_partition(config, tp_size, tp_rank);
     if (!body_result.ok()) return body_result.status();
-    const qhy::HybridPartition& body = body_result.value();
+    const Qwen4BodyPartition& body = body_result.value();
 
     const std::uint32_t hidden = static_cast<std::uint32_t>(config.hidden_size);
     const std::uint32_t stream_width =

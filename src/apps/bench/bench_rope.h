@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/common/model_identity.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
 
 #include <cstdio>
@@ -13,7 +13,7 @@ namespace shelf::bench {
 
 inline shelf::Result<std::optional<shelf::qwen35::EffectiveRopeProfile>>
 resolve_bench_rope_profile(const std::string& model_dir, const std::string& factor_text) {
-    const shelf::Status identity = shelf::qwen_hybrid::check_config_identity(model_dir);
+    const shelf::Status identity = shelf::models::check_config_identity(model_dir);
     if (!identity.ok()) {
         if (factor_text == "auto") {
             return std::optional<shelf::qwen35::EffectiveRopeProfile>{};

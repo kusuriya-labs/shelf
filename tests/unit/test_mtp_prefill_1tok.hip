@@ -1,7 +1,7 @@
 #include "support/model_executor.h"
 #include "support/qwen35_tp_fixture.h"
 #include <shelf/core/gpu/cleanup.h>
-#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
+#include <shelf/models/qwen35/model/mtp_draft_geometry.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
@@ -521,7 +521,7 @@ int main() {
     drafter_cfg.kv_dtype = KVCacheDType::BF16;
 
     MtpDrafterInput drafter_input;
-    drafter_input.geometry = qwen_hybrid::make_mtp_draft_geometry(tc);
+    drafter_input.geometry = shelf::qwen35::make_mtp_draft_geometry(tc);
     drafter_input.embed_tokens = &model.weights().embed_tokens;
     drafter_input.lowered = lowered.release();
     drafter_input.token_row_intermediate = I;

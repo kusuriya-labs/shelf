@@ -2,7 +2,6 @@
 
 #include <shelf/core/status.h>
 #include <shelf/inference/state/gdn_state_pool.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 

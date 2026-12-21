@@ -1,6 +1,6 @@
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/models/qwen4/exp/model.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/table.h>
 #include <shelf/quantization/ngram/ngram.h>
 #include <shelf/io/safetensors_writer.h>
 #include "support/temp_dir.h"
@@ -14,26 +14,26 @@
 
 namespace fs = std::filesystem;
 namespace nq = shelf::quantization::ngram;
-using shelf::qwen_backbone::PleTable;
+using shelf::qwen4::PleTable;
 using shelf::qwen4::Qwen4TextConfig;
 
 int main() {
     int failures = 0;
     auto check = [&](bool ok, const char* name) { if (!ok) { std::printf("FAIL: %s\n", name); ++failures; } };
-    check(shelf::qwen_backbone::parse_mem_available_bytes(
+    check(shelf::qwen4::parse_mem_available_bytes(
               "MemTotal:       32768000 kB\nMemAvailable:   24000000 kB\n") ==
               24000000ULL * 1024ULL,
           "parse_mem_available_bytes parses kB");
-    check(!shelf::qwen_backbone::parse_mem_available_bytes("MemTotal: 1000 kB\n").has_value(),
+    check(!shelf::qwen4::parse_mem_available_bytes("MemTotal: 1000 kB\n").has_value(),
           "parse_mem_available_bytes returns nullopt when MemAvailable is missing");
     constexpr std::uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
-    check(shelf::qwen_backbone::should_prefault_ple_table(10ULL * kGiB, 24ULL * kGiB),
+    check(shelf::qwen4::should_prefault_ple_table(10ULL * kGiB, 24ULL * kGiB),
           "prefault allowed when MemAvailable covers table + safety margin");
-    check(!shelf::qwen_backbone::should_prefault_ple_table(10ULL * kGiB, 14ULL * kGiB),
+    check(!shelf::qwen4::should_prefault_ple_table(10ULL * kGiB, 14ULL * kGiB),
           "prefault skipped on low-RAM host without sufficient safety margin");
-    check(!shelf::qwen_backbone::should_prefault_ple_table(25ULL * kGiB, 30ULL * kGiB),
+    check(!shelf::qwen4::should_prefault_ple_table(25ULL * kGiB, 30ULL * kGiB),
           "prefault skipped for 25 GiB table on 32 GiB host");
-    check(!shelf::qwen_backbone::should_prefault_ple_table(0u, 80ULL * kGiB),
+    check(!shelf::qwen4::should_prefault_ple_table(0u, 80ULL * kGiB),
           "prefault skipped for empty table");
     Qwen4TextConfig config;
     config.vocab_size = 128;

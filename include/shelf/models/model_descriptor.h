@@ -4,10 +4,12 @@
 #include <shelf/core/runtime_tuning.h>
 #include <shelf/core/status.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
+#include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/state_spec.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/model_info.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/model_classification.h>
+#include <shelf/models/model_runtime_info.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/model_geometry.h>
@@ -119,7 +121,12 @@ public:
     virtual const runtime::ModelGeometry& geometry() const noexcept = 0;
     virtual ModelFamily family() const noexcept = 0;
     virtual bool runs_grouped_experts() const noexcept = 0;
-    virtual const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept = 0;
+    virtual const ModelRuntimeInfo& runtime_info() const noexcept = 0;
+    virtual ModelInfo model_info() const = 0;
+    virtual state::GdnStatePoolLayout gdn_state_layout(std::uint32_t loop_depth = 1u) const noexcept {
+        (void)loop_depth;
+        return {};
+    }
 
     virtual std::vector<state::StateSpec> state_specs(std::uint32_t max_seq_len) const = 0;
     virtual ModelMemoryReport memory_report() const noexcept = 0;

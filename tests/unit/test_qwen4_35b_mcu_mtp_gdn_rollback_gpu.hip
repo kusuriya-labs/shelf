@@ -11,9 +11,9 @@
 #include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/head_lowering.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include <shelf/models/qwen4/model/head_lowering.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/quantization/quantization_types.h>
@@ -55,7 +55,7 @@ namespace krn = ::shelf::kernel;
 namespace mcu = ::shelf::runtime::gpu_mcu;
 namespace mtp = ::shelf::runtime::mtp;
 namespace q4 = ::shelf::qwen4;
-namespace qh = ::shelf::qwen_backbone;
+namespace qh = ::shelf::qwen4;
 namespace qnt = ::shelf::quantization;
 namespace rt = ::shelf::runtime;
 namespace st = ::shelf::state;
@@ -1152,7 +1152,7 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
     constexpr uint32_t kPageTokens = 16u;
     constexpr uint32_t kPages = 64u;
 
-    ::shelf::qwen_hybrid::QwenHybridConfig cfg{};
+    ::shelf::qwen4::Qwen4TextConfig cfg{};
     cfg.declared_model_type = "qwen4_moe";
     cfg.hidden_size = kHidden;
     cfg.vocab_size = kVocab;
@@ -1170,7 +1170,7 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
     cfg.linear_value_head_dim = 64u;
     cfg.linear_conv_kernel_dim = 4u;
 
-    const auto gdn_layout = ::shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = ::shelf::qwen4::make_gdn_state_layout(cfg);
     auto t_slots_r = st::SequenceSlotPool::create(arena, 4u, kPages);
     auto t_gdn_r = st::GdnStatePool::create(arena, 4u, gdn_layout);
     auto t_kv_r = st::PagedKVPool::create(

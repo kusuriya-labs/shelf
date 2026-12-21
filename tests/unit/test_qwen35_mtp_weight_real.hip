@@ -5,7 +5,7 @@
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
+#include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/quantization/fp8/fp8_native.h>
 #include <shelf/quantization/manifest/crc32.h>
@@ -245,7 +245,7 @@ int main() {
                     std::vector<std::string> logical_names;
                     for (const char* n : kMatrixNames) logical_names.push_back(n);
                     for (const char* n : kVectorNames) logical_names.push_back(n);
-                    auto rr = shelf::qwen_hybrid::open_quantized_model_reader(model_dir,
+                    auto rr = shelf::qwen35::open_qwen35_quantized_model_reader(model_dir,
                                                                             logical_names, false);
                     if (!rr.ok()) {
                         fail_tensor("(reader)", rr.status().message());

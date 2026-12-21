@@ -23,7 +23,6 @@
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/spec/spec_decode.h>
@@ -404,27 +403,17 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     const bool auto_arena = state.auto_arena_;
     const models::LoadedModel& loaded_model = state.model();
 
-    const auto& text_config = loaded_model.hybrid_config();
+    const auto& rt_info = loaded_model.runtime_info();
     const std::size_t used_after_weights = state.arena_->used();
-    const uint32_t kv_heads = static_cast<uint32_t>(text_config.num_key_value_heads);
-    const uint32_t head_dim = static_cast<uint32_t>(text_config.attention_head_dim);
+    const uint32_t kv_heads = rt_info.num_kv_heads;
+    const uint32_t head_dim = rt_info.head_dim;
     if (state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4 &&
         !kernel::rotg4_head_dim_supported(head_dim)) {
         return Status::unsupported("RotG4 KV cache requires head_dim 128 or 256", __FILE__, __LINE__);
     }
     const uint32_t num_attn_layers =
         loaded_model.effective_attention_layers(effective_loop_depth);
-    const bool no_gdn_state =
-        loaded_model.effective_gdn_layers(effective_loop_depth) == 0u;
-    const auto gdn_layout = no_gdn_state
-        ? shelf::state::GdnStatePoolLayout{}
-        : (effective_loop_depth > 1u
-               ? shelf::qwen_hybrid::make_gdn_state_layout_local(
-                     text_config,
-                     loaded_model.effective_gdn_layers(effective_loop_depth),
-                     static_cast<uint32_t>(text_config.linear_num_key_heads),
-                     static_cast<uint32_t>(text_config.linear_num_value_heads))
-               : shelf::qwen_hybrid::make_gdn_state_layout(text_config));
+    const auto gdn_layout = loaded_model.gdn_state_layout(effective_loop_depth);
 
     uint32_t max_seq = state.config_.max_seq_len;
     const uint32_t max_blocks_per_sequence =
@@ -477,7 +466,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
             !(disable_env != nullptr && std::strcmp(disable_env, "1") == 0);
         if (vision_enabled) {
             auto vplan_res = models::VisionEncoderSession::plan_reserve(
-                state.config_.model_dir, text_config.hidden_size);
+                state.config_.model_dir, rt_info.hidden_size);
             if (!vplan_res.ok()) return vplan_res.status();
             vision_plan = vplan_res.value();
             state.vision_available_ = vision_plan.enabled;
@@ -573,7 +562,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         : 0u;
 
     auto clef_plan_res = models::ClefHeadSession::plan_reserve(
-        state.config_.model_dir, text_config.hidden_size, max_seq,
+        state.config_.model_dir, rt_info.hidden_size, max_seq,
         state.config_.prefix_cache, state.config_.page_tokens);
     if (!clef_plan_res.ok()) return clef_plan_res.status();
     const models::ClefHeadReservePlan clef_plan = clef_plan_res.value();
@@ -730,7 +719,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     batcher_config.page_tokens = state.config_.page_tokens;
     batcher_config.sampled_ids_only = state.config_.sampled_ids_only && !state.config_.require_exact_logits;
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
-    batcher_config.eos_token_ids = text_config.stop_tokens;
+    batcher_config.eos_token_ids = rt_info.stop_tokens;
     batcher_config.ngram = state.config_.ngram;
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
@@ -757,7 +746,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         const std::uint32_t eff_max_prompt =
             std::min<std::uint32_t>(max_seq, runtime::kClefMaxPromptTokens);
         auto clef_res = models::ClefHeadSession::create(
-            state.config_.model_dir, text_config.hidden_size, eff_max_prompt,
+            state.config_.model_dir, rt_info.hidden_size, eff_max_prompt,
             clef_plan.cache_pages, state.config_.page_tokens, *state.arena_, state.stream());
         if (!clef_res.ok()) return clef_res.status();
         state.clef_head_ = clef_res.release();
@@ -766,7 +755,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     if (vision_plan.enabled && !state.config_.vision_cpu) {
         const auto v_t0 = std::chrono::steady_clock::now();
         auto venc_res = models::VisionEncoderSession::create(
-            state.config_.model_dir, *state.arena_, state.stream(), text_config.hidden_size);
+            state.config_.model_dir, *state.arena_, state.stream(), rt_info.hidden_size);
         if (!venc_res.ok()) return venc_res.status();
         state.vision_encoder_ = venc_res.release();
         const auto v_t1 = std::chrono::steady_clock::now();
@@ -1921,7 +1910,7 @@ Status ComputeSession::copy_logits(std::vector<float>& out, std::size_t& rows,
     if (impl_->config_.sampled_ids_only)
         return Status::invalid_state("session returns sampled IDs only", __FILE__, __LINE__);
     const auto& logits = impl_->executor().logits;
-    const std::size_t vocab = impl_->model().hybrid_config().vocab_size;
+    const std::size_t vocab = impl_->model().runtime_info().vocab_size;
     const std::size_t logits_stride = logits.ndim() == 2 ? logits.strides_data()[0] : 0;
     if (logits.ndim() != 2 || logits.dim(1) < vocab || logits_stride < vocab ||
         logits.element_size() != sizeof(float)) {

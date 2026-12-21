@@ -4,7 +4,7 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/inference/scheduling/sampling_params.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
     check(lowered.value().graph.external_outputs.size() == 5u,
           "MTP graph returns logits and the wide residual");
 
-    shelf::qwen_hybrid::QwenHybridConfig mtp_config = config;
+    shelf::qwen4::Qwen4TextConfig mtp_config = config;
     mtp_config.num_hidden_layers = 1u;
     mtp_config.layer_types = {1u};
     mtp_config.full_attention_interval = 1u;
@@ -168,7 +168,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "slot pool: %s\n", slots.status().message().c_str());
         return 1;
     }
-    const st::GdnStatePoolLayout gdn_layout = q35::make_qwen35_gdn_state_layout(mtp_config);
+    const st::GdnStatePoolLayout gdn_layout = shelf::qwen4::make_gdn_state_layout(mtp_config);
     auto gdn = st::GdnStatePool::create(arena, 1u, gdn_layout);
     if (!gdn.ok()) {
         std::fprintf(stderr, "gdn pool: %s\n", gdn.status().message().c_str());

@@ -3,8 +3,8 @@
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/model/ple_geometry.h>
-#include <shelf/models/common/qwen_backbone/ple/input.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/input.h>
+#include <shelf/models/qwen4/ple/table.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -17,8 +17,8 @@
 namespace {
 
 using shelf::bf16_t;
-using shelf::qwen_backbone::PleInputRuntime;
-using shelf::qwen_backbone::PleTable;
+using shelf::qwen4::PleInputRuntime;
+using shelf::qwen4::PleTable;
 using shelf::qwen4::Qwen4TextConfig;
 using shelf::scheduling::ScheduledBatch;
 using shelf::scheduling::ScheduledRequest;

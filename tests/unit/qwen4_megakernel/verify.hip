@@ -40,7 +40,7 @@ void run_verify_parity_suite(const char* tag,
     check(lowered.ok(), "verify lower_qwen4_to_primitives");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
     const uint32_t gdn_layers = static_cast<uint32_t>(gdn_layout.num_gdn_states);
     const uint32_t capture_rows = m_rows - 1u;
     const size_t ple_elems = static_cast<size_t>(m_rows) *
@@ -434,7 +434,7 @@ void test_verify_qsa_batch_size_invariance(hipStream_t stream) {
     check(lowered.ok(), "batch_inv lower_qwen4_to_primitives");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
     const std::vector<int32_t> common_tokens = {210, 223, 236, 249, 262, 275, 288, 301, 314};
 
     setenv("SHELF_QWEN4_35B_MEGAKERNEL", "1", 1);

@@ -1,6 +1,6 @@
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/kernels/types/gdn_state.h>
-#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
+#include <shelf/models/qwen35/model/mtp_draft_geometry.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/qwen4/model/mtp_verify.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
@@ -27,8 +27,8 @@ static void check(bool cond, const std::string& msg) {
     }
 }
 
-static shelf::qwen_hybrid::QwenHybridConfig reference_config() {
-    shelf::qwen_hybrid::QwenHybridConfig config;
+static shelf::qwen35::Qwen35TextConfig reference_config() {
+    shelf::qwen35::Qwen35TextConfig config;
     config.vocab_size = 248320;
     config.hidden_size = 2560;
     config.num_hidden_layers = 48;
@@ -97,7 +97,7 @@ int main() {
     check(mtp_spec_rows(0, 2, 15) == 0u, "empty hybrid batch");
 
     const auto full = reference_config();
-    const auto draft_geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(full);
+    const auto draft_geometry = shelf::qwen35::make_mtp_draft_geometry(full);
     const auto gdn_full = shelf::qwen35::make_qwen35_gdn_state_layout(full);
     const auto gdn_local = shelf::qwen35::make_qwen35_gdn_state_layout_local(
         full, 36u, 8u, 24u);
@@ -150,7 +150,7 @@ int main() {
           "the drafter reserves its own exl3 staging planes, not the generic bound");
 
     {
-        shelf::qwen_hybrid::QwenHybridConfig q4;
+        shelf::qwen35::Qwen35TextConfig q4;
         q4.vocab_size = 248320;
         q4.hidden_size = 2048;
         q4.num_hidden_layers = 40;
@@ -163,7 +163,7 @@ int main() {
         q4.num_attention_heads = 16;
         q4.num_key_value_heads = 2;
         q4.attention_head_dim = 256;
-        const auto q4_geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(q4);
+        const auto q4_geometry = shelf::qwen35::make_mtp_draft_geometry(q4);
 
         shelf::runtime::mtp::MtpDrafterConfig shared_opts;
         shared_opts.num_drafts = 4u;

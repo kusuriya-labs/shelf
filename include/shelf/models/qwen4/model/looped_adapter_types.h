@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/looped_adapter_io.h>
+#include <shelf/models/common/looped_adapter_io.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/weights/matrix_weight.h>
 #include <hip/hip_runtime.h>
@@ -14,7 +14,7 @@
 
 namespace shelf::qwen4 {
 
-using LoopedLoraPair = shelf::qwen_hybrid::LoopedLoraPair;
+using LoopedLoraPair = shelf::models::LoopedLoraPair;
 
 struct LoopedF32Matrix {
     gpu::Tensor values;
@@ -22,7 +22,7 @@ struct LoopedF32Matrix {
     std::uint32_t cols = 0;
 };
 
-using LoopedRouterLora = shelf::qwen_hybrid::LoopedLoraWeights<LoopedF32Matrix>;
+using LoopedRouterLora = shelf::models::LoopedLoraWeights<LoopedF32Matrix>;
 
 struct Qwen4LoopedAdapterMetadata {
     std::uint32_t version = 3;

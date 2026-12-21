@@ -146,42 +146,27 @@ int main() {
         }
     }
 
-    // The hybrid module is the shared part, so it may not reach down into either family.
-    scan_clean(root / "include/shelf/models/common/qwen_hybrid",
-               {"Qwen35Text", "Qwen35Layer", "Qwen35Model",
-                "MoeExpert", "MoeFfn", "load_qwen35"});
-    scan_clean(root / "src/shelf/models/common/qwen_hybrid",
-               {"Qwen35Text", "Qwen35Layer", "Qwen35Model",
-                "MoeExpert", "MoeFfn", "load_qwen35"});
-
-    scan_clean(root / "include/shelf/models/common/moe", {"qwen", "Qwen"});
-    scan_clean(root / "src/shelf/models/common/moe", {"qwen", "Qwen"});
-
-    const std::vector<fs::path> common_dirs = {
-        root / "include/shelf/models/common",
-        root / "src/shelf/models/common",
-    };
-    for (const auto& dir : common_dirs) {
+    for (const auto& dir : {root / "include/shelf/models/common",
+                            root / "src/shelf/models/common"}) {
         for (const auto& file : scan(dir)) {
             const std::string code = code_only(read_file(file));
-            for (const char* needle : {"qwen4exp", "qwen4moe"}) {
+            for (const char* needle : {"qwen", "Qwen", "ple_", "qsa_",
+                                       "hyper_connection", "gdn_"}) {
                 if (contains(code, needle)) {
-                    fail(file.string() + " uses " + needle);
+                    fail(file.string() + " uses forbidden " + needle);
                 }
             }
             ++context.passed;
         }
     }
 
-    const std::vector<fs::path> backbone_dirs = {
-        root / "include/shelf/models/common/qwen_backbone",
-        root / "src/shelf/models/common/qwen_backbone",
-    };
-    for (const auto& dir : backbone_dirs) {
-        scan_clean(dir, {"qwen35", "qwen4exp", "qwen4moe", "plamo3",
-                         "hunyuan_dense", "inkling2", "QwenHybridConfig",
-                         "Qwen4TextConfig", "Executor", "ContinuousBatcher",
-                         "LocalRuntime"});
+    for (const auto& path : {
+             root / "include/shelf/models/model_descriptor.h",
+             root / "include/shelf/models/loaded_model.h",
+             root / "include/shelf/models/tp_rank_model.h",
+             root / "include/shelf/models/model_policy.h",
+             root / "src/shelf/engine"}) {
+        scan_clean(path, {"QwenHybridConfig", "hybrid_config("});
     }
 
     check_cmake_target_edges(root);
@@ -321,7 +306,11 @@ int main() {
              root / "include/shelf/kernels/model_dispatch_state.h",
              root / "include/shelf/runtime/graph/value_type.h",
              root / "include/shelf/runtime/graph/grouped_row_shape.h",
-             root / "include/shelf/inference/state/gdn_state.h"}) {
+             root / "include/shelf/inference/state/gdn_state.h",
+             root / "include/shelf/models/common/qwen_backbone",
+             root / "src/shelf/models/common/qwen_backbone",
+             root / "include/shelf/models/common/qwen_hybrid",
+             root / "src/shelf/models/common/qwen_hybrid"}) {
         if (fs::exists(removed)) {
             fail(removed.string() + " is a removed legacy path");
         } else {

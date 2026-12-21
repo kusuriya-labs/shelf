@@ -1,9 +1,15 @@
 #pragma once
+
+#include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/layer_weights.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
-#include <shelf/models/common/qwen_hybrid/model_weights.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/weights/dense_ffn_weights.h>
+#include <shelf/quantization/bundle/quantized_model_reader.h>
+#include <shelf/weights/matrix_weight.h>
+#include <shelf/weights/model_load_options.h>
+#include <shelf/weights/pinned_host_arena.h>
+#include <shelf/weights/weight_loader.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -13,10 +19,29 @@
 namespace shelf {
 namespace qwen35 {
 
-// A dense qwen35 layer: the shared hybrid backbone (layernorms and whichever attention
-// the layer carries) plus the dense FFN. The FFN is a member, so a layer of this type
-// cannot be built without it and cannot hold any other FFN form.
-struct Qwen35LayerWeights : shelf::qwen_hybrid::HybridLayerWeights {
+struct Qwen35LayerWeights {
+    bool is_gdn = false;
+
+    gpu::Tensor input_layernorm_weight;
+    gpu::Tensor post_attention_layernorm_weight;
+
+    shelf::weights::MatrixWeight attn_q_proj;
+    shelf::weights::MatrixWeight attn_k_proj;
+    shelf::weights::MatrixWeight attn_v_proj;
+    shelf::weights::MatrixWeight attn_o_proj;
+    gpu::Tensor attn_q_norm_weight;
+    gpu::Tensor attn_k_norm_weight;
+
+    shelf::weights::MatrixWeight attn_in_proj_a;
+    shelf::weights::MatrixWeight attn_in_proj_b;
+    shelf::weights::MatrixWeight attn_in_proj_qkv;
+    shelf::weights::MatrixWeight attn_in_proj_z;
+    gpu::Tensor attn_conv1d_weight;
+    shelf::weights::MatrixWeight attn_out_proj;
+    gpu::Tensor attn_norm_weight;
+    gpu::Tensor attn_dt_bias;
+    gpu::Tensor attn_A_log;
+
     DenseFfnWeights ffn;
 };
 
@@ -31,28 +56,52 @@ struct Qwen35MtpWeights {
     Qwen35LayerWeights layer;
 };
 
-// A dense qwen35 model: the shared model-level weights, one dense layer per transformer
-// layer, and the optional MTP block.
-struct Qwen35ModelWeights : shelf::qwen_hybrid::HybridModelLevelWeights {
+struct Qwen35ModelWeights {
+    shelf::weights::MatrixWeight embed_tokens;
+    shelf::weights::PinnedHostArena pinned_host;
+    gpu::Tensor final_norm_weight;
+
+    shelf::weights::MatrixWeight lm_head;
+    bool lm_head_tied = true;
+
     std::vector<Qwen35LayerWeights> layers;
 
     Qwen35MtpWeights mtp;
 };
 
-// True when any linear of this weight set is carried in the rotated-domain trellis form,
-// including the LM head and the MTP block. The memory plan uses it to decide whether the
-// executor workspace must hold that form's staging planes.
+inline bool layer_uses_exl3_linear(const Qwen35LayerWeights& layer) noexcept {
+    const shelf::weights::MatrixWeight* projections[] = {
+        &layer.attn_q_proj, &layer.attn_k_proj, &layer.attn_v_proj,
+        &layer.attn_o_proj, &layer.attn_in_proj_a, &layer.attn_in_proj_b,
+        &layer.attn_in_proj_qkv, &layer.attn_in_proj_z, &layer.attn_out_proj};
+    for (const shelf::weights::MatrixWeight* w : projections) {
+        if (w->encoding == shelf::weights::MatrixEncoding::Exl3) return true;
+    }
+    return false;
+}
+
+inline void note_layer_exl3_linear(const Qwen35LayerWeights& layer,
+                                   shelf::weights::Exl3LinearShape& shape) noexcept {
+    const shelf::weights::MatrixWeight* projections[] = {
+        &layer.attn_q_proj, &layer.attn_k_proj, &layer.attn_v_proj,
+        &layer.attn_o_proj, &layer.attn_in_proj_a, &layer.attn_in_proj_b,
+        &layer.attn_in_proj_qkv, &layer.attn_in_proj_z, &layer.attn_out_proj};
+    for (const shelf::weights::MatrixWeight* w : projections) {
+        shelf::weights::note_exl3_linear(*w, shape);
+    }
+}
+
 inline bool uses_exl3_linear(const Qwen35ModelWeights& weights) noexcept {
     if (weights.lm_head.encoding == shelf::weights::MatrixEncoding::Exl3) return true;
     if (weights.mtp.present &&
         weights.mtp.fc.encoding == shelf::weights::MatrixEncoding::Exl3)
         return true;
     if (weights.mtp.present &&
-        (shelf::qwen_hybrid::layer_uses_exl3_linear(weights.mtp.layer) ||
+        (layer_uses_exl3_linear(weights.mtp.layer) ||
          ffn_uses_exl3_linear(weights.mtp.layer.ffn)))
         return true;
     for (const Qwen35LayerWeights& layer : weights.layers) {
-        if (shelf::qwen_hybrid::layer_uses_exl3_linear(layer) ||
+        if (layer_uses_exl3_linear(layer) ||
             ffn_uses_exl3_linear(layer.ffn))
             return true;
     }
@@ -63,7 +112,7 @@ inline shelf::weights::Exl3LinearShape exl3_linear_shape(
     const Qwen35ModelWeights& weights) noexcept {
     shelf::weights::Exl3LinearShape shape;
     for (const Qwen35LayerWeights& layer : weights.layers) {
-        shelf::qwen_hybrid::note_layer_exl3_linear(layer, shape);
+        note_layer_exl3_linear(layer, shape);
         note_ffn_exl3_linear(layer.ffn, shape);
     }
     shelf::weights::note_exl3_int8_decode_accum(
@@ -71,8 +120,6 @@ inline shelf::weights::Exl3LinearShape exl3_linear_shape(
     return shape;
 }
 
-// Dense-only load options on top of the shared hybrid options: an MTP block and a
-// vocabulary-sharded LM head exist for the dense model only.
 struct Qwen35LoadOptions : shelf::weights::ModelLoadOptions {
     Qwen35LoadOptions() = default;
     Qwen35LoadOptions(const shelf::weights::ModelLoadOptions& base)
@@ -81,6 +128,13 @@ struct Qwen35LoadOptions : shelf::weights::ModelLoadOptions {
     bool load_mtp_layers = false;
     bool vocab_parallel_lm_head = true;
 };
+
+std::string layer_tensor_prefix(std::size_t layer);
+std::vector<std::string> hf_layer_body_names(const std::string& prefix, bool is_gdn);
+Result<shelf::quantization::bundle::QuantizedModelReader> open_qwen35_quantized_model_reader(
+    const std::string& model_dir,
+    const std::vector<std::string>& logical_names,
+    bool verify_payload_crc);
 
 Result<Qwen35ModelWeights> load_qwen35_weights_from_safetensors(
     const std::string& model_dir,

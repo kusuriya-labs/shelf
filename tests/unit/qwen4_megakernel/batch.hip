@@ -29,7 +29,7 @@ void run_batch_decode_parity_suite(
     check(lowered.ok(), "batch decode lower");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     auto run_once = [&](bool enable_mega, std::vector<float>& out_logits, uint64_t& out_launches) {
         setenv("SHELF_QWEN4_35B_MEGAKERNEL", enable_mega ? "1" : "0", 1);
@@ -223,7 +223,7 @@ void run_multi_verify_parity_suite(
     check(lowered.ok(), "multi verify lower");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
     const size_t ple_elems = static_cast<size_t>(m_rows) * 9u * 8192u;
     const size_t qsa_partial_stride = static_cast<size_t>(m_rows) * 4u * 128u;
     const size_t qsa_count_stride = static_cast<size_t>(m_rows) * 2u;

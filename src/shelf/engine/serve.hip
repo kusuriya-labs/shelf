@@ -1881,7 +1881,7 @@ struct ServeController::Impl {
             push_token(events, admitted->external_id, pending_token);
 
             const bool stop = !admitted->ignore_eos && shelf::scheduling::is_stop_token(
-                state.model().hybrid_config().stop_tokens, pending_token);
+                state.model().runtime_info().stop_tokens, pending_token);
             if (stop || admitted->generated >= admitted->max_new_tokens) {
                 mtp_emit_done(events, *admitted, stop ? "stop" : "length");
                 if (tp != nullptr) (void)tp->on_sequence_released(*admitted->sequence);
@@ -2075,7 +2075,7 @@ struct ServeController::Impl {
         const uint32_t room = pos < drafter.max_seq_len ? drafter.max_seq_len - pos : 0u;
         if (room < 2u) return false;
         const bool stop_pending = !request.ignore_eos &&
-            shelf::scheduling::is_stop_token(state.model().hybrid_config().stop_tokens,
+            shelf::scheduling::is_stop_token(state.model().runtime_info().stop_tokens,
                                              request.pending_token);
         if (stop_pending) return false;
 
@@ -2185,7 +2185,7 @@ struct ServeController::Impl {
             log_decode_interval(request.external_id, request.timing, request.generated);
             const bool length_done = request.generated >= request.max_new_tokens;
             const bool stop = !request.ignore_eos && shelf::scheduling::is_stop_token(
-                state.model().hybrid_config().stop_tokens, request.pending_token);
+                state.model().runtime_info().stop_tokens, request.pending_token);
             if (stop || length_done) {
                 if (!stop_mcu_mtp(events)) return;
                 mtp_emit_done(events, request, stop ? "stop" : "length");
@@ -2392,7 +2392,7 @@ struct ServeController::Impl {
                 }
             }
             const bool stop_pending = !request.ignore_eos &&
-                shelf::scheduling::is_stop_token(state.model().hybrid_config().stop_tokens,
+                shelf::scheduling::is_stop_token(state.model().runtime_info().stop_tokens,
                                                  slot.pending_token);
             if (stop_pending) desired_k = 0u;
             runtime::SpecBudgetSession bs{};
@@ -2553,7 +2553,7 @@ struct ServeController::Impl {
             log_decode_interval(request.external_id, request.timing, request.generated);
             const bool length_done = request.generated >= request.max_new_tokens;
             const bool stop = !request.ignore_eos && shelf::scheduling::is_stop_token(
-                state.model().hybrid_config().stop_tokens, request.pending_token);
+                state.model().runtime_info().stop_tokens, request.pending_token);
             finished[j] = stop || length_done;
             reasons[j] = stop ? "stop" : "length";
         }
@@ -3235,7 +3235,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         if (!weights_result.ok()) return weights_result.status();
         self.dflash_weights = weights_result.release();
 
-        const auto& text_config = self.state.model().hybrid_config();
+        const auto& rt_info = self.state.model().runtime_info();
         const uint32_t batch_max_rows = runtime::dflash2_batch_max_rows(
             config.dflash_config.block_size, config.dflash_drafts,
             self.state.config_.dflash2_sessions(),
@@ -3399,7 +3399,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             runtime::DFlash2SpecDecoderConfig session_config;
             session_config.num_drafts = config.dflash_drafts;
             session_config.tree_budget = self.state.config_.dflash2_tree_budget;
-            session_config.eos_tokens = text_config.stop_tokens;
+            session_config.eos_tokens = rt_info.stop_tokens;
             auto sessions_result = runtime::DFlash2SessionPool::create(
                 self.state.executor(), &self.dflash_executor, self.state.gdn_pool(),
                 self.state.arena(), session_config, self.state.config_.dflash2_sessions(),
@@ -3618,7 +3618,7 @@ bool ServeController::is_recent_terminal(int64_t request_id) const noexcept {
 bool ServeController::exit_requested() const noexcept { return impl_->exit_requested; }
 uint32_t ServeController::max_inflight() const noexcept { return impl_->max_inflight; }
 uint32_t ServeController::vocab_size() const noexcept {
-    return static_cast<uint32_t>(impl_->state.model().hybrid_config().vocab_size);
+    return impl_->state.model().runtime_info().vocab_size;
 }
 
 Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,

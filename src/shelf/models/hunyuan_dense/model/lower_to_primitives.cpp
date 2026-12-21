@@ -1,7 +1,7 @@
 #include <shelf/models/hunyuan_dense/model/lower_to_primitives.h>
 
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/common/weight_slot.h>
 
 #include <cmath>
 #include <cstdint>
@@ -35,7 +35,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(const Config& c,
     ::shelf::models::Emitter em{pg};
 
     auto weight = [&](const shelf::weights::MatrixWeight& m) {
-        lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(m));
+        lowered.weights.push_back(::shelf::models::make_weight_slot(m));
         return static_cast<std::uint32_t>(lowered.weights.size() - 1);
     };
     auto param = [&](const gpu::Tensor& t) {

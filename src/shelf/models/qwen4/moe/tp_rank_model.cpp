@@ -1,6 +1,6 @@
-#include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
+#include <shelf/models/qwen4/model/tensor_parallel_context.h>
 #include <shelf/models/qwen4/model/ple_geometry.h>
-#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
+#include <shelf/models/qwen4/model/mtp_draft_geometry.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/moe/tp_rank_model.h>
 #include <shelf/core/runtime_tuning.h>
@@ -10,8 +10,8 @@
 #include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
-#include <shelf/models/common/qwen_hybrid/tensor_partition.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
+#include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
@@ -37,10 +37,10 @@ namespace moe {
 namespace {
 
 namespace q35r = shelf::runtime;
-namespace qhy = shelf::qwen_hybrid;
+namespace qhy = shelf::qwen4;
 
 std::mutex prefetched_ple_mutex;
-std::unordered_map<std::string, std::shared_ptr<const qwen_backbone::PleTable>> prefetched_ple;
+std::unordered_map<std::string, std::shared_ptr<const qwen4::PleTable>> prefetched_ple;
 
 using ::shelf::models::TpRankModel;
 
@@ -200,7 +200,7 @@ public:
     }
 
     ::shelf::runtime::mtp::MtpDraftGeometry mtp_draft_geometry() const override {
-        return shelf::qwen_hybrid::make_mtp_draft_geometry(model_.text_config());
+        return make_mtp_draft_geometry(model_.text_config());
     }
 
     shelf::weights::Exl3LinearShape mtp_exl3_linear_shape() const override {
@@ -220,7 +220,7 @@ public:
             model_.text_config(), model_.weights(), lower_options);
         if (!lowered.ok()) return lowered.status();
         shelf::runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_.text_config());
+        input.geometry = make_mtp_draft_geometry(model_.text_config());
         input.embed_tokens = &model_.weights().embed_tokens;
         input.lowered = lowered.release();
         input.token_row_intermediate =
@@ -310,7 +310,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
         config.model_dir, config.tp_size, config.tp_rank, arena, stream, load_options);
     if (!model.ok()) return model.status();
 
-    auto context_result = qwen_hybrid::make_qwen_hybrid_tensor_parallel_context(
+    auto context_result = make_qwen4_tensor_parallel_context(
         cfg, config.tp_size, config.tp_rank, false);
     if (!context_result.ok()) return context_result.status();
     auto context = context_result.release();
@@ -336,7 +336,7 @@ void prefetch_ple_table(const std::string& model_dir) {
     if (!config_result.ok()) return;
     auto geometry = qwen4::make_qwen4_ple_geometry(config_result.value());
     if (!geometry.ok()) return;
-    auto table = qwen_backbone::PleTable::load_shared(model_dir, geometry.value());
+    auto table = qwen4::PleTable::load_shared(model_dir, geometry.value());
     if (!table.ok()) return;
     std::lock_guard<std::mutex> lock(prefetched_ple_mutex);
     prefetched_ple[model_dir] = table.release();

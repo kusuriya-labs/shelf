@@ -1,7 +1,7 @@
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/common/emitter.h>
 #include <shelf/models/qwen4/moe/moe_lowering.h>
-#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
+#include <shelf/models/qwen4/hyper_connection/lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 
 #include <cstdio>
@@ -61,7 +61,7 @@ shelf::weights::MatrixWeight empty_host(std::uint32_t rows, std::uint32_t cols) 
     return w;
 }
 
-void set_site(::shelf::qwen_backbone::HyperConnectionSiteWeights& out,
+void set_site(::shelf::qwen4::HyperConnectionSiteWeights& out,
               shelf::weights::MatrixWeight& down, shelf::weights::MatrixWeight& up,
               shelf::weights::MatrixWeight& inject) {
     out.down = &down;

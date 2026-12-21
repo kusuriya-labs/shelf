@@ -1,6 +1,6 @@
 #include <shelf/models/qwen4/exp/looped_adapter.h>
 #include <shelf/io/safetensors_reader.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/qwen4/model/config.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <charconv>
@@ -17,9 +17,9 @@ namespace {
 using shelf::qwen4::LoopedF32Matrix;
 using shelf::qwen4::LoopedRouterLora;
 
-using shelf::qwen_hybrid::load_looped_lora_pair;
-using shelf::qwen_hybrid::read_looped_f32_vector;
-using shelf::qwen_hybrid::upload_looped_f32_tensor;
+using shelf::models::load_looped_lora_pair;
+using shelf::models::read_looped_f32_vector;
+using shelf::models::upload_looped_f32_tensor;
 
 Status invalid_arg(const std::string& msg) {
     return Status::invalid_argument(msg.c_str(), __FILE__, __LINE__);
@@ -51,7 +51,7 @@ Status load_router_lora(
     if (!st.ok()) return st;
     out.coda_scale = scale;
     if (!per_pass) return Status::make_ok();
-    return shelf::qwen_hybrid::load_looped_pass_gates(reader, key, rank, scale, depth, t_max,
+    return shelf::models::load_looped_pass_gates(reader, key, rank, scale, depth, t_max,
                                                       arena, stream, out.pass_gates,
                                                       allocated_bytes, min_slots);
 }
@@ -188,7 +188,7 @@ void record_expected_keys(
         consumed.insert(mprefix + ".dkappa_pass");
         consumed.insert(mprefix + ".dkappa_rem");
 
-        const bool is_gdn = shelf::qwen_hybrid::layer_is_gdn(model_config, meta.core_start + i);
+        const bool is_gdn = qwen4::layer_is_gdn(model_config, meta.core_start + i);
         const std::string lprefix = cprefix + ".layer.";
         if (is_gdn) {
             record_lora_keys(lprefix + "linear_attn.in_proj_qkv", true, consumed);
@@ -211,7 +211,7 @@ void record_expected_keys(
     }
 
     for (std::uint32_t j = 0u; j < meta.coda_lora_layers; ++j) {
-        const bool is_gdn = shelf::qwen_hybrid::layer_is_gdn(model_config, meta.core_end + j);
+        const bool is_gdn = qwen4::layer_is_gdn(model_config, meta.core_end + j);
         const std::string cprefix = "coda." + std::to_string(j) + ".";
         if (meta.coda_lora_rank > 0u) {
             if (is_gdn) {
@@ -240,7 +240,7 @@ void record_expected_keys(
 
 Result<std::pair<std::string, std::string>> resolve_looped_adapter_files(
     const std::string& path) {
-    return shelf::qwen_hybrid::resolve_looped_adapter_files(path, "ckpt_final.safetensors");
+    return shelf::models::resolve_looped_adapter_files(path, "ckpt_final.safetensors");
 }
 
 Result<Qwen4ExpLoopedAdapterMetadata> read_looped_adapter_metadata(const std::string& json_path) {
@@ -438,7 +438,7 @@ Result<Qwen4ExpLoopedAdapterWeights> load_looped_adapter_weights(
 
     if (loop_depth < 2u) return out;
 
-    const auto [think_start, think_end] = shelf::qwen_hybrid::read_think_token_ids(model_dir);
+    const auto [think_start, think_end] = shelf::models::read_think_token_ids(model_dir);
     if (think_start < 0 || think_end < 0 || think_start == think_end ||
         static_cast<uint32_t>(think_start) >= model_config.vocab_size ||
         static_cast<uint32_t>(think_end) >= model_config.vocab_size) {
@@ -596,7 +596,7 @@ Result<Qwen4ExpLoopedAdapterWeights> load_looped_adapter_weights(
             if (!st.ok()) return st;
         }
 
-        const bool is_gdn = shelf::qwen_hybrid::layer_is_gdn(model_config, meta.core_start + i);
+        const bool is_gdn = qwen4::layer_is_gdn(model_config, meta.core_start + i);
         step.lora.is_gdn = is_gdn;
         const std::string lprefix = cprefix + ".layer.";
         if (is_gdn) {
@@ -661,7 +661,7 @@ Result<Qwen4ExpLoopedAdapterWeights> load_looped_adapter_weights(
     out.coda_layers.resize(meta.coda_lora_layers);
     for (std::uint32_t j = 0; j < meta.coda_lora_layers; ++j) {
         Qwen4ExpLoopedLayerLoraWeights& cl = out.coda_layers[j];
-        const bool is_gdn = shelf::qwen_hybrid::layer_is_gdn(model_config, meta.core_end + j);
+        const bool is_gdn = qwen4::layer_is_gdn(model_config, meta.core_end + j);
         cl.is_gdn = is_gdn;
         const std::string cprefix = "coda." + std::to_string(j) + ".";
         if (meta.coda_lora_rank > 0u) {

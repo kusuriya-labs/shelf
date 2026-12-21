@@ -6,28 +6,26 @@
 #include <cstdint>
 #include <limits>
 
-#include <shelf/models/common/qwen_backbone/gdn/geometry.h>
-#include <shelf/models/common/qwen_backbone/gated_attention/geometry.h>
-#include <shelf/models/common/qwen_backbone/gdn/lowering.h>
-#include <shelf/models/common/qwen_backbone/gated_attention/lowering.h>
+#include <shelf/models/qwen35/model/gdn_geometry.h>
+#include <shelf/models/qwen35/model/gated_attention_geometry.h>
+#include <shelf/models/qwen35/model/gdn_lowering.h>
+#include <shelf/models/qwen35/model/gated_attention_lowering.h>
 #include <shelf/models/common/geometry_check.h>
-#include <shelf/models/common/qwen_backbone/weight_slot.h>
-#include <shelf/models/common/qwen_backbone/block_lowering.h>
-#include <shelf/models/common/qwen_backbone/head_lowering.h>
+#include <shelf/models/common/weight_slot.h>
+#include <shelf/models/qwen35/model/block_lowering.h>
+#include <shelf/models/qwen35/model/head_lowering.h>
 
 namespace shelf::qwen35 {
 
 namespace {
 
 namespace RT = ::shelf::runtime;
-
-namespace QH = ::shelf::qwen_hybrid;
 using ::shelf::models::checked_u32;
 using ::shelf::models::checked_product;
 using ::shelf::models::checked_double;
 using ::shelf::models::validate_matrix;
 using ::shelf::models::Emitter;
-using ::shelf::qwen_backbone::make_weight_slot;
+using ::shelf::models::make_weight_slot;
 using MW = ::shelf::weights::MatrixWeight;
 
 std::size_t tensor_element_count(const gpu::Tensor& t) {
@@ -196,19 +194,19 @@ Status validate_full_attention_shapes(
                               "invalid full attention head dimension", head_dim);
     if (!status.ok()) return status;
 
-    const ::shelf::qwen_backbone::GatedAttentionGeometry geometry{
+    const GatedAttentionGeometry geometry{
         .query_heads = local_query_heads,
         .kv_heads = local_kv_heads,
         .head_dim = head_dim,
         .partial_rotary_factor = config.partial_rotary_factor,
     };
-    const ::shelf::qwen_backbone::GatedAttentionWeightView view{
+    const GatedAttentionWeightView view{
         .q_proj = &weights.attn_q_proj,
         .k_proj = &weights.attn_k_proj,
         .v_proj = &weights.attn_v_proj,
         .o_proj = &weights.attn_o_proj,
     };
-    return ::shelf::qwen_backbone::validate_gated_attention_geometry(geometry, hidden_size, view);
+    return validate_gated_attention_geometry(geometry, hidden_size, view);
 }
 
 Status validate_gdn_shapes(
@@ -231,21 +229,21 @@ Status validate_gdn_shapes(
                          "invalid GDN convolution kernel", conv_kernel);
     if (!status.ok()) return status;
 
-    const ::shelf::qwen_backbone::GdnGeometry geometry{
+    const GdnGeometry geometry{
         .key_heads = local_key_heads,
         .value_heads = local_value_heads,
         .key_head_dim = key_head_dim,
         .value_head_dim = value_head_dim,
         .conv_kernel = conv_kernel,
     };
-    const ::shelf::qwen_backbone::GdnWeightView view{
+    const GdnWeightView view{
         .qkv = &weights.attn_in_proj_qkv,
         .z = &weights.attn_in_proj_z,
         .b = &weights.attn_in_proj_b,
         .a = &weights.attn_in_proj_a,
         .out = &weights.attn_out_proj,
     };
-    return ::shelf::qwen_backbone::validate_gdn_geometry(geometry, hidden_size, view);
+    return validate_gdn_geometry(geometry, hidden_size, view);
 }
 
 Status validate_geometry(
@@ -671,7 +669,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
         };
 
         const auto& lp = layer_params[li];
-        ::shelf::qwen_backbone::HybridBlockLowering block;
+        HybridBlockLowering block;
         block.is_gdn = lw.is_gdn;
         block.eps = eps;
         block.weight_input_norm = lp.input_norm;
@@ -746,8 +744,8 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
                 block.attention_indices.lora_o = resolve_lora(lora_reg->attn_o);
             }
         }
-        const ::shelf::qwen_backbone::HybridBlockOutput blk =
-            ::shelf::qwen_backbone::emit_hybrid_block(em, hidden_key, block, layer_input, layer_prefix);
+        const HybridBlockOutput blk =
+            emit_hybrid_block(em, hidden_key, block, layer_input, layer_prefix);
         const RT::ValueId attn_residual = blk.attention_residual;
         const RT::ValueId post_norm = blk.post_norm;
 
@@ -893,14 +891,14 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_to_primitives(
         const uint32_t out_vocab =
             vocab_parallel ? static_cast<uint32_t>(global_vocab) : lmw->rows;
 
-        ::shelf::qwen_backbone::HybridHeadLowering head;
+        HybridHeadLowering head;
         head.hidden_features = hidden_size;
         head.eps = eps;
         head.final_norm_param = final_norm_param;
         head.lm_shape = RT::MatrixwiseShapeKey{lmw->rows, lmw->cols};
         head.lm_weight_index = lm_index;
         head.out_vocab = out_vocab;
-        const ::shelf::qwen_backbone::HybridHeadOutput hd = ::shelf::qwen_backbone::emit_hybrid_head(em, head, layer_input);
+        const HybridHeadOutput hd = emit_hybrid_head(em, head, layer_input);
         if (vocab_parallel) {
             pg.nodes[hd.logits_node_index].tp_combine = 1;
             pg.nodes[hd.logits_node_index].tp_combine_local_cols = lmw->rows;
@@ -1163,7 +1161,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_mtp_to_primitives(
         return Status::unsupported(
             "mtp lowering requires an unsharded lm_head", __FILE__, __LINE__);
     }
-    ::shelf::qwen_backbone::HybridHeadLowering head;
+    HybridHeadLowering head;
     head.hidden_features = hidden_size;
     head.eps = eps;
     head.final_norm_param = p_finalnorm;
@@ -1171,7 +1169,7 @@ Result<Qwen35LoweredPrimitives> lower_qwen35_mtp_to_primitives(
     head.lm_weight_index = lm_index;
     head.out_vocab = lmw->rows;
     head.tail_output_is_normed_hidden = true;
-    ::shelf::qwen_backbone::emit_hybrid_head(em, head, layer_output);
+    emit_hybrid_head(em, head, layer_output);
 
     auto st = RT::validate_primitive_graph(pg);
     if (!st.ok()) return st;

@@ -2,7 +2,7 @@
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/table.h>
 #include <shelf/quantization/ngram/ngram.h>
 #include <shelf/models/qwen4/model/ple_prefetch_worker.h>
 #include <stdexcept>
@@ -29,7 +29,7 @@ void check(bool ok, const char* what) {
     }
 }
 
-std::vector<shelf::bf16_t> sequential(const shelf::qwen_backbone::PleTable& table,
+std::vector<shelf::bf16_t> sequential(const shelf::qwen4::PleTable& table,
                                       const std::vector<std::int32_t>& prefix,
                                       const std::vector<std::int32_t>& tokens) {
     std::vector<std::int32_t> history(prefix);
@@ -46,7 +46,7 @@ std::vector<shelf::bf16_t> sequential(const shelf::qwen_backbone::PleTable& tabl
 }
 
 int main() {
-    using shelf::qwen_backbone::PleTable;
+    using shelf::qwen4::PleTable;
     using shelf::qwen4::Qwen4TextConfig;
 
     Qwen4TextConfig config;

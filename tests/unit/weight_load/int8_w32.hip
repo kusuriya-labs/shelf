@@ -43,7 +43,7 @@ void test_hc_load_policy(gpu::GpuArena& arena, hipStream_t stream) {
         check(st.ok(), "load HC " + name);
         if (!st.ok()) return;
         check((w.encoding == weights::MatrixEncoding::Int8W32) == quantized &&
-                  qwen_backbone::make_weight_slot(w).prefill_w8a8 == w8a8, "HC policy " + name);
+                  models::make_weight_slot(w).prefill_w8a8 == w8a8, "HC policy " + name);
         if (!quantized || w.encoding != weights::MatrixEncoding::Int8W32) return;
         if (name == "native.weight") {
             check(d2h(w.codes.data<void>(), 32) == tensors[4].bytes &&
@@ -144,7 +144,7 @@ void test_int8_w32_direct_load_vram_and_pinned(gpu::GpuArena& arena, hipStream_t
         uint64_t bytes = 0;
         weights::add_matrix_bytes(bytes, w);
         check_eq_u64(bytes, 0u, "int8_w32 pinned host adds zero VRAM bytes");
-        const auto slot = qwen_backbone::make_weight_slot(w);
+        const auto slot = models::make_weight_slot(w);
         check(slot.format == quantization::WeightFormat::Int8W32 &&
                   slot.residency == weights::ResidencyKind::PinnedHostUnified &&
                   slot.payload.block.codes == w.host_codes &&

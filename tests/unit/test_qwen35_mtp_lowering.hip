@@ -1,6 +1,6 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
+#include <shelf/models/qwen35/model/mtp_draft_geometry.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
@@ -349,7 +349,7 @@ int main() {
         options.max_seq_len = 128u;
         options.page_tokens = 16u;
         options.max_batch_rows = 16u;
-        const auto draft_geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(cfg);
+        const auto draft_geometry = shelf::qwen35::make_mtp_draft_geometry(cfg);
         const std::size_t short_bytes = shelf::runtime::mtp::mtp_drafter_reserve_bytes(
             draft_geometry, options, cfg.ffn.intermediate_size, 0u, false);
         options.max_seq_len = 512u;

@@ -25,7 +25,7 @@ void test_contract_fallbacks_result_and_vram_cleanup(hipStream_t stream) {
     check(lowered.ok(), "contract lower");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
     auto slots = st::SequenceSlotPool::create(arena, 4u, kPages);
     auto gdn = st::GdnStatePool::create(arena, 4u, gdn_layout);
     auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 10u, 2u, 256u,

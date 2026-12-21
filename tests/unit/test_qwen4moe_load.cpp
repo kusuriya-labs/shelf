@@ -1,10 +1,10 @@
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/table.h>
 #include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
+#include <shelf/models/qwen4/weights/rank_reader.h>
 #include <shelf/quantization/fp8/fp8_native.h>
 
 #include <hip/hip_runtime.h>
@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
         auto geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
         check(geometry.ok(), "PLE geometry resolves");
         if (!geometry.ok()) return 1;
-        auto table = shelf::qwen_backbone::PleTable::load(model_dir, geometry.value());
+        auto table = shelf::qwen4::PleTable::load(model_dir, geometry.value());
         if (!table.ok()) {
             std::fprintf(stderr, "PLE: %s\n", table.status().message().c_str());
             return 1;
@@ -248,7 +248,7 @@ int main(int argc, char** argv) {
     {
         const std::string base =
             "model.language_model.layers.0.mlp.experts.0.gate_proj.weight";
-        auto reader = shelf::qwen_hybrid::open_quantized_model_reader(
+        auto reader = shelf::qwen4::open_qwen4_quantized_model_reader(
             model_dir, {base}, false);
         check(reader.ok(), "expert reader opens");
         if (reader.ok()) {

@@ -1,9 +1,9 @@
 #include <shelf/models/common/emitter.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 
-#include <shelf/models/common/qwen_backbone/head_lowering.h>
-#include <shelf/models/common/qwen_backbone/weight_slot.h>
-#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
+#include <shelf/models/qwen4/model/head_lowering.h>
+#include <shelf/models/common/weight_slot.h>
+#include <shelf/models/qwen4/hyper_connection/lowering.h>
 #include <shelf/models/qwen4/model/layer_lowering.h>
 #include <shelf/models/qwen4/moe/moe_lowering.h>
 #include <shelf/models/qwen4/model/qsa_lowering.h>
@@ -20,7 +20,6 @@ namespace shelf {
 namespace qwen4 {
 
 namespace RT = ::shelf::runtime;
-namespace QH = ::shelf::qwen_hybrid;
 namespace Q4 = ::shelf::qwen4;
 using ::shelf::weights::MatrixWeight;
 
@@ -232,7 +231,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
     pg.grouped_row_shape = RT::GroupedRowShape{global_experts, top_k};
 
     auto add_weight = [&](const MatrixWeight& w) -> std::uint32_t {
-        lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(w));
+        lowered.weights.push_back(::shelf::models::make_weight_slot(w));
         pg.weight_table.push_back(RT::MatrixwiseShapeKey{w.rows, w.cols});
         return static_cast<std::uint32_t>(lowered.weights.size() - 1);
     };
@@ -812,7 +811,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
             options.lm_head_tp_size != 0u ? options.lm_head_tp_rank : options.tp_rank;
         const VocabParallelHead lm_parallel =
             vocab_parallel_head(weights.lm_head, lm_tp_size, lm_tp_rank, vocab);
-        ::shelf::qwen_backbone::HybridHeadLowering head;
+        HybridHeadLowering head;
         head.hidden_features = hidden;
         head.eps = eps;
         head.final_norm_param = UINT32_MAX;
@@ -820,8 +819,8 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_to_primitives(
         head.lm_shape = RT::MatrixwiseShapeKey{weights.lm_head.rows, weights.lm_head.cols};
         head.lm_weight_index = lm_index;
         head.out_vocab = vocab;
-        const ::shelf::qwen_backbone::HybridHeadOutput head_out =
-            ::shelf::qwen_backbone::emit_hybrid_head(em, head, mixed.value().mixed, "head.");
+        const HybridHeadOutput head_out =
+            emit_hybrid_head(em, head, mixed.value().mixed, "head.");
         if (lm_parallel.sharded) {
             pg.nodes[head_out.logits_node_index].tp_combine = 1;
             pg.nodes[head_out.logits_node_index].tp_combine_local_cols = weights.lm_head.rows;
@@ -930,7 +929,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     std::vector<const MatrixWeight*> weight_pointers;
     auto add_weight = [&](const MatrixWeight& w) -> std::uint32_t {
         weight_pointers.push_back(&w);
-        lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(w));
+        lowered.weights.push_back(::shelf::models::make_weight_slot(w));
         pg.weight_table.push_back(RT::MatrixwiseShapeKey{w.rows, w.cols});
         return static_cast<std::uint32_t>(weight_pointers.size() - 1);
     };
@@ -1197,7 +1196,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
         options.lm_head_tp_size != 0u ? options.lm_head_tp_rank : options.tp_rank;
     const VocabParallelHead lm_parallel =
         vocab_parallel_head(effective_lm_head, lm_tp_size, lm_tp_rank, vocab);
-    ::shelf::qwen_backbone::HybridHeadLowering head;
+    HybridHeadLowering head;
     head.hidden_features = hidden;
     head.eps = eps;
     head.final_norm_param = UINT32_MAX;
@@ -1205,8 +1204,8 @@ Result<::shelf::runtime::LoweredPrimitives> lower_qwen4_mtp_to_primitives(
     head.lm_shape = RT::MatrixwiseShapeKey{effective_lm_head.rows, effective_lm_head.cols};
     head.lm_weight_index = lm_index;
     head.out_vocab = vocab;
-    const ::shelf::qwen_backbone::HybridHeadOutput head_out =
-        ::shelf::qwen_backbone::emit_hybrid_head(em, head, mixed.value().mixed, "mtp.head.");
+    const HybridHeadOutput head_out =
+        emit_hybrid_head(em, head, mixed.value().mixed, "mtp.head.");
     if (lm_parallel.sharded) {
         pg.nodes[head_out.logits_node_index].tp_combine = 1;
         pg.nodes[head_out.logits_node_index].tp_combine_local_cols = effective_lm_head.rows;

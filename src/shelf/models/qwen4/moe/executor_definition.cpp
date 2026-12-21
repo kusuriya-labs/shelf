@@ -6,13 +6,13 @@
 #include "../model/mcu_mtp_verify.h"
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
-#include <shelf/models/common/qwen_backbone/ple/input.h>
+#include <shelf/models/qwen4/ple/input.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/model/ple_hook.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
 
 #include <algorithm>
 #include <span>
@@ -69,7 +69,7 @@ Result<runtime::ModelDefinition> build_model_definition(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(cfg.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(cfg).attention_layers);
+        static_cast<std::uint32_t>(count_layer_topology(cfg).attention_layers);
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;

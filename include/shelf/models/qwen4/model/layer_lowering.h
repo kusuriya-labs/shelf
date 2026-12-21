@@ -2,9 +2,9 @@
 
 #include <shelf/core/status.h>
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/gdn/lowering.h>
-#include <shelf/models/common/qwen_backbone/hyper_connection/lowering.h>
-#include <shelf/models/common/qwen_backbone/ple/lowering.h>
+#include <shelf/models/qwen4/model/gdn_lowering.h>
+#include <shelf/models/qwen4/hyper_connection/lowering.h>
+#include <shelf/models/qwen4/ple/lowering.h>
 #include <shelf/models/qwen4/model/qsa_lowering.h>
 
 #include <cstdint>
@@ -15,24 +15,6 @@
 namespace shelf {
 namespace qwen4 {
 
-using ::shelf::qwen_backbone::Qwen4PleLoweringGeometry;
-using ::shelf::qwen_backbone::Qwen4PleLoweringIndices;
-using ::shelf::qwen_backbone::Qwen4PleLoweringWeights;
-using ::shelf::qwen_backbone::emit_qwen4_ple;
-
-using ::shelf::qwen_backbone::HyperConnectionMixOutput;
-using ::shelf::qwen_backbone::HyperConnectionSiteGeometry;
-using ::shelf::qwen_backbone::HyperConnectionSiteIndices;
-using ::shelf::qwen_backbone::HyperConnectionSiteOutput;
-using ::shelf::qwen_backbone::HyperConnectionSiteWeights;
-using ::shelf::qwen_backbone::emit_hyper_connection_apply;
-using ::shelf::qwen_backbone::emit_hyper_connection_mix;
-using ::shelf::qwen_backbone::emit_hyper_connection_site;
-
-// The Qwen4 decoder layer below the FFN: PLE injection, attention HyperConnection mix, GDN
-// or QSA, apply, then the MLP HyperConnection mix. The FFN itself is not part of it, so a
-// dense and a routed-expert FFN share this composition and only the emit between the mix
-// and the apply differs.
 struct Qwen4LayerLowering {
     bool is_gdn = false;
     // The MTP draft head attends densely: its QSA indexer is not part of the first draft
@@ -47,9 +29,9 @@ struct Qwen4LayerLowering {
     HyperConnectionSiteWeights mlp_hyper_weights;
     HyperConnectionSiteIndices mlp_hyper_indices;
 
-    ::shelf::qwen_backbone::GdnLoweringGeometry gdn_geometry;
-    ::shelf::qwen_backbone::GdnLoweringWeights gdn_weights;
-    ::shelf::qwen_backbone::GdnLoweringIndices gdn_indices;
+    GdnLoweringGeometry gdn_geometry;
+    GdnLoweringWeights gdn_weights;
+    GdnLoweringIndices gdn_indices;
 
     Qwen4QsaLoweringGeometry qsa_geometry;
     Qwen4QsaLoweringWeights qsa_weights;

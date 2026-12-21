@@ -90,12 +90,6 @@ int main() {
     }
     if (shelf::hunyuan_dense::resolve_rope_profile(c, "2").ok()) return 1;
 
-    shelf::qwen_hybrid::QwenHybridConfig hybrid;
-    hybrid.declared_model_type = "hunyuan_v1_dense";
-    hybrid.num_hidden_layers = 32;
-    hybrid.layer_types.assign(32, 1);
-    if (shelf::qwen35::make_qwen35_gdn_state_layout(hybrid).num_gdn_states != 0) return 1;
-
     const char* bad_cases[] = {
         R"("use_cla": true)",
         R"("attention_bias": true)",

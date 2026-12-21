@@ -369,46 +369,28 @@ void check_family_include_graph(const fs::path& root) {
     check_include_prefixes({root / "include/shelf/models/qwen4",
                             root / "src/shelf/models/qwen4"},
                            {"shelf/models/qwen35"});
-    // Shared backbone / hybrid / drafter / moe layers never include a concrete family.
-    check_include_prefixes({root / "include/shelf/models/common/qwen_backbone",
-                            root / "src/shelf/models/common/qwen_backbone",
-                            root / "include/shelf/models/common/qwen_hybrid",
-                            root / "src/shelf/models/common/qwen_hybrid",
-                            root / "include/shelf/models/common/moe",
-                            root / "src/shelf/models/common/moe",
-                            root / "include/shelf/models/common/drafter",
-                            root / "src/shelf/models/common/drafter"},
+    check_include_prefixes({root / "include/shelf/models/common/moe",
+                            root / "src/shelf/models/common/moe"},
                            {"shelf/models/qwen35", "shelf/models/qwen4",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2"});
-    // The neutral runtime / inference / common-model layers must not include a concrete
-    // family header. They are what every family links; an include edge back to qwen35,
-    // qwen4 or the shared backbone would recreate the dependency Gate 6/7 removed.
     check_include_prefixes({root / "include/shelf/runtime", root / "src/shelf/runtime",
                             root / "include/shelf/inference", root / "src/shelf/inference"},
                            {"shelf/models/qwen35", "shelf/models/qwen4",
                             "shelf/models/common/qwen_backbone",
+                            "shelf/models/common/qwen_hybrid",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2", "shelf/models/loaded_model.h",
                             "shelf/models/tp_rank_model.h"});
-    // The engine orchestrates models through the connection layer, so it may use
-    // loaded_model / tp_rank_model, but never a family header.
     check_include_prefixes({root / "include/shelf/engine", root / "src/shelf/engine"},
                            {"shelf/models/qwen35", "shelf/models/qwen4",
                             "shelf/models/common/qwen_backbone",
+                            "shelf/models/common/qwen_hybrid",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2"});
-    // The shared model layer may include the backbone, but not a concrete family.
     check_include_prefixes({root / "include/shelf/models/common",
                             root / "src/shelf/models/common"},
                            {"shelf/models/qwen35", "shelf/models/qwen4",
-                            "shelf/models/plamo3", "shelf/models/hunyuan_dense",
-                            "shelf/models/inkling2"});
-    // The backbone is the lowest shared model layer: it includes no model layer at all.
-    check_include_prefixes({root / "include/shelf/models/common/qwen_backbone",
-                            root / "src/shelf/models/common/qwen_backbone"},
-                           {"shelf/models/qwen35", "shelf/models/qwen4",
-                            "shelf/models/common/qwen_hybrid",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2"});
 
@@ -527,7 +509,11 @@ void check_removed_family_surfaces(const fs::path& root) {
              root / "include/shelf/models/qwen35/moe",
              root / "src/shelf/models/qwen35/moe",
              root / "include/shelf/models/common/qwen4_hybrid",
-             root / "src/shelf/models/common/qwen4_hybrid"}) {
+             root / "src/shelf/models/common/qwen4_hybrid",
+             root / "include/shelf/models/common/qwen_backbone",
+             root / "src/shelf/models/common/qwen_backbone",
+             root / "include/shelf/models/common/qwen_hybrid",
+             root / "src/shelf/models/common/qwen_hybrid"}) {
         if (fs::exists(dir)) {
             fail(dir.string() + " is a removed family surface");
         } else {
@@ -536,8 +522,9 @@ void check_removed_family_surfaces(const fs::path& root) {
     }
     const std::vector<const char*> forbidden = {
         "shelf_qwen4_hybrid", "shelf_qwen4exp", "shelf_qwen4moe", "shelf_qwen35moe",
+        "shelf_qwen_backbone", "shelf_qwen_hybrid",
         "models/qwen4exp/", "models/qwen4moe/", "models/qwen35moe/", "models/qwen35/moe/",
-        "models/common/qwen4_hybrid/",
+        "models/common/qwen4_hybrid/", "models/common/qwen_backbone/", "models/common/qwen_hybrid/",
     };
     const std::vector<fs::path> dirs = {
         root / "cmake", root / "src/shelf", root / "include/shelf",

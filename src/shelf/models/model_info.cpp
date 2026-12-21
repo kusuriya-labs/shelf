@@ -1,6 +1,5 @@
 #include <shelf/models/model_info.h>
 
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 
@@ -26,32 +25,7 @@ void add_matrix(const shelf::weights::MatrixWeight& matrix, DenseWeightBytes& ou
 }
 
 ModelInfo make_model_info(const LoadedModel& model) {
-    ModelInfo info;
-    const auto& text_config = model.hybrid_config();
-    const auto gdn_layout = shelf::qwen_hybrid::make_gdn_state_layout(text_config);
-    const auto topology = shelf::qwen_hybrid::count_layer_topology(text_config);
-
-    info.family_name = model.capabilities().display_name;
-    info.hidden_size = text_config.hidden_size;
-    info.num_hidden_layers = text_config.num_hidden_layers;
-    info.num_attention_heads = text_config.num_attention_heads;
-    info.num_key_value_heads = text_config.num_key_value_heads;
-    info.attention_head_dim = text_config.attention_head_dim;
-    info.linear_num_key_heads = text_config.linear_num_key_heads;
-    info.vocab_size = text_config.vocab_size;
-    info.gdn_layers = gdn_layout.num_gdn_states;
-    info.attention_layers = topology.attention_layers;
-    info.gdn_num_value_heads = gdn_layout.num_v_heads;
-    info.gdn_key_head_dim = gdn_layout.head_k;
-    info.gdn_value_head_dim = gdn_layout.head_v;
-    info.gdn_conv_dim = gdn_layout.conv_dim;
-    info.gdn_conv_history = gdn_layout.conv_history;
-
-    if (const auto* dense = model.dense_model()) {
-        info.has_intermediate_size = true;
-        info.intermediate_size = dense->text_config().ffn.intermediate_size;
-    }
-    return info;
+    return model.model_info();
 }
 
 bool has_dense_weight_view(const LoadedModel& model) noexcept {

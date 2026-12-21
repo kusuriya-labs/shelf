@@ -1,7 +1,7 @@
 #include <shelf/models/model_policy.h>
 
 #include <shelf/core/runtime_tuning.h>
-#include <shelf/models/common/qwen_backbone/rope/profile.h>
+#include <shelf/models/common/rope_profile.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/tp_rank_model.h>
@@ -64,7 +64,7 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
             out.rope_profile = *rope.value();
             out.has_rope_profile = true;
             out.native_max_seq_len =
-                shelf::qwen_backbone::rope_max_seq_len_cap(out.rope_profile);
+                shelf::models::rope_max_seq_len_cap(out.rope_profile);
         }
     }
     if (caps.max_context_limit != 0u) {

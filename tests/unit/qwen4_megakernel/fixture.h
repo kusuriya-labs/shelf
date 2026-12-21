@@ -15,8 +15,8 @@
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
 #include <shelf/kernels/arch/qsa/qsa.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/spec/gdn_spec_history.h>

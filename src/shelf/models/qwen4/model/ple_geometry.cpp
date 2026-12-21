@@ -3,7 +3,7 @@
 namespace shelf {
 namespace qwen4 {
 
-Result<qwen_backbone::PleGeometry> make_qwen4_ple_geometry(
+Result<PleGeometry> make_qwen4_ple_geometry(
     const Qwen4TextConfig& config, std::size_t ple_layer_index) {
     const std::vector<std::size_t> layers = config.ple_layers();
     if (layers.size() != 1u) {
@@ -20,7 +20,7 @@ Result<qwen_backbone::PleGeometry> make_qwen4_ple_geometry(
     auto padded = qwen4_ple_padded_rows(config, ple_layer_index);
     if (!padded.ok()) return padded.status();
 
-    qwen_backbone::PleGeometry geometry;
+    PleGeometry geometry;
     geometry.row_width = config.ple.head_dim != 0u
         ? static_cast<std::uint32_t>(config.ple.head_dim)
         : static_cast<std::uint32_t>(config.ple.embed_dim /
@@ -37,7 +37,7 @@ Result<qwen_backbone::PleGeometry> make_qwen4_ple_geometry(
     geometry.head_vocab_sizes.assign(sizes.value().begin(), sizes.value().end());
     geometry.layer_multipliers = multipliers.value();
 
-    Status valid = qwen_backbone::validate_ple_geometry(geometry);
+    Status valid = validate_ple_geometry(geometry);
     if (!valid.ok()) return valid;
     return geometry;
 }

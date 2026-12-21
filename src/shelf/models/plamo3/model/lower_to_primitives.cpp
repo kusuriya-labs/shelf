@@ -1,7 +1,6 @@
 #include <shelf/models/plamo3/model/lower_to_primitives.h>
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/head_lowering.h>
-#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/common/weight_slot.h>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -34,7 +33,7 @@ Result<::shelf::runtime::LoweredPrimitives> lower_to_primitives(const Config& c,
     auto& pg = lowered.graph;
     ::shelf::models::Emitter em{pg};
     auto weight = [&](const shelf::weights::MatrixWeight& m) {
-        lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(m));
+        lowered.weights.push_back(::shelf::models::make_weight_slot(m));
         if (exl3_2b && !m.exl3_half &&
             m.quant_spec == shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1 &&
             (m.exl3_ka == 4 || m.exl3_ka == 5 || m.exl3_ka == 8)) {

@@ -2,7 +2,7 @@
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/table.h>
 #include <shelf/models/qwen4/exp/looped_adapter.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
@@ -18,7 +18,7 @@ namespace shelf {
 namespace qwen4 {
 namespace exp {
 
-using PleTable = ::shelf::qwen_backbone::PleTable;
+using PleTable = ::shelf::qwen4::PleTable;
 
 class Qwen4ExpModel final {
  public:

@@ -10,7 +10,7 @@
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
@@ -591,7 +591,7 @@ void test_e2e_parity_suite(hipStream_t stream) {
     check(lowered.ok(), "e2e lower_qwen4_to_primitives");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen_hybrid::make_gdn_state_layout_local(cfg, 36u, 16u, 48u);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout_local(cfg, 36u, 16u, 48u);
     const auto kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
     const shelf::kernel::RotG4KVCacheFormat rot_fmt{4u, 4u, 16u};
 

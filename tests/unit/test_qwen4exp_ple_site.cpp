@@ -1,5 +1,5 @@
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/ple/lowering.h>
+#include <shelf/models/qwen4/ple/lowering.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 
@@ -64,7 +64,7 @@ int main() {
     graph.external_inputs = {hyper, embeddings};
 
     shelf::models::Emitter em{graph};
-    ::shelf::qwen_backbone::Qwen4PleLoweringGeometry geometry;
+    ::shelf::qwen4::Qwen4PleLoweringGeometry geometry;
     geometry.hc = kHc;
     geometry.hidden = kHidden;
     geometry.embed_dim = kEmbed;
@@ -74,12 +74,12 @@ int main() {
     geometry.norm_conv_parameter_index = 2u;
     geometry.conv_weight_parameter_index = 3u;
     geometry.state_index = 0u;
-    ::shelf::qwen_backbone::Qwen4PleLoweringWeights weights_in;
+    ::shelf::qwen4::Qwen4PleLoweringWeights weights_in;
     weights_in.key_proj = &key;
     weights_in.value_proj = &value;
-    ::shelf::qwen_backbone::Qwen4PleLoweringIndices indices{0u, 1u};
+    ::shelf::qwen4::Qwen4PleLoweringIndices indices{0u, 1u};
 
-    auto emitted = ::shelf::qwen_backbone::emit_qwen4_ple(
+    auto emitted = ::shelf::qwen4::emit_qwen4_ple(
         em, geometry, weights_in, indices, hyper, embeddings, "test.");
     if (!emitted.ok()) {
         std::printf("FAIL emit: %s\n", emitted.status().message().c_str());

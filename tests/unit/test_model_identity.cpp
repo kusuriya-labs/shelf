@@ -1,4 +1,4 @@
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/common/model_identity.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
 #include <shelf/models/qwen4/moe/config.h>
@@ -77,7 +77,7 @@ int main() {
         auto dense = read_qwen35_text_config(dir);
         check(!dense.ok() && holds(dense.status(), "unsupported model identity"),
               "an unimplemented architecture is refused by the dense reader");
-        check(!shelf::qwen_hybrid::check_config_identity(dir).ok(),
+        check(!shelf::models::check_config_identity(dir).ok(),
               "check_config_identity rejects it standalone");
         auto rope = shelf::qwen35::read_qwen35_rope_parameters(dir);
         check(!rope.ok() && holds(rope.status(), "unsupported model identity"),
@@ -90,7 +90,7 @@ int main() {
         write_config("wrapper_unknown",
                      R"json({"model_type":"qwen3_5_something","text_config":{"model_type":"qwen3_5_text",)json" +
                          std::string(kDenseBody) + R"json(}})json");
-        auto st = shelf::qwen_hybrid::check_config_identity(
+        auto st = shelf::models::check_config_identity(
             (g_root / "wrapper_unknown").string());
         check(!st.ok() && holds(st, "unsupported model identity"),
               "a known text_config.model_type does not admit an unknown root identity");
@@ -101,7 +101,7 @@ int main() {
     {
         write_config("silent", R"json({"text_config":{)json" + std::string(kDenseBody) +
                                    R"json(}})json");
-        auto st = shelf::qwen_hybrid::check_config_identity((g_root / "silent").string());
+        auto st = shelf::models::check_config_identity((g_root / "silent").string());
         check(!st.ok() && holds(st, "no model identity"),
               "a config without model_type is rejected instead of assumed");
     }
@@ -120,7 +120,7 @@ int main() {
     // The gate's vocabulary is a build-time allowlist, exposed so the rejection message and
     // the tests can name what this build implements.
     {
-        const auto& supported = shelf::qwen_hybrid::supported_model_identities();
+        const auto& supported = shelf::models::supported_model_identities();
         check(supported == std::vector<std::string>{"qwen3_5", "qwen3_5_text", "qwen3_5_qsa",
                                                     "qwen4_exp", "qwen4_exp_text",
                                                     "qwen4_moe", "qwen4_moe_text",
@@ -132,7 +132,7 @@ int main() {
         write_config("qwen4_moe_text",
                      R"json({"model_type":"qwen4_moe_text","text_config":{)json" +
                          std::string(kMoeBody) + kQwen4MoeExtra + R"json(}})json");
-        auto st = shelf::qwen_hybrid::check_config_identity((g_root / "qwen4_moe_text").string());
+        auto st = shelf::models::check_config_identity((g_root / "qwen4_moe_text").string());
         check(st.ok(), "standalone qwen4_moe_text identity is accepted");
         auto moe = shelf::qwen4::moe::read_qwen4_moe_text_config((g_root / "qwen4_moe_text").string());
         check(moe.ok(), "qwen4_moe_text parses through the Qwen4 MoE config");
@@ -142,7 +142,7 @@ int main() {
                      R"json({"model_type":"qwen4_moe","vision_config":{"model_type":"qwen4_moe_vision"},"text_config":{"model_type":"qwen4_moe_text",)json" +
                          std::string(kMoeBody) + kQwen4MoeExtra + R"json(}})json");
         auto st =
-            shelf::qwen_hybrid::check_config_identity((g_root / "qwen4_moe_vision_wrap").string());
+            shelf::models::check_config_identity((g_root / "qwen4_moe_vision_wrap").string());
         check(st.ok(), "qwen4_moe wrapper with qwen4_moe_text is accepted");
         auto moe = shelf::qwen4::moe::read_qwen4_moe_text_config((g_root / "qwen4_moe_vision_wrap").string());
         check(moe.ok(), "qwen4_moe wrapper parses through the Qwen4 MoE config");
@@ -151,7 +151,7 @@ int main() {
         write_config("qwen4_moe_vision_direct",
                      R"json({"model_type":"qwen4_moe_vision","text_config":{"model_type":"qwen4_moe_text",)json" +
                          std::string(kMoeBody) + kQwen4MoeExtra + R"json(}})json");
-        auto st = shelf::qwen_hybrid::check_config_identity(
+        auto st = shelf::models::check_config_identity(
             (g_root / "qwen4_moe_vision_direct").string());
         check(st.ok(), "qwen4_moe_vision root identity is accepted");
     }

@@ -396,7 +396,7 @@ void run_multireq_parity_and_eos_lifecycle(
     auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
     if (!q4m::context.check(lowered.ok(), "multireq lower")) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     struct BatcherOutcome {
         std::vector<std::vector<int32_t>> generated;
@@ -1529,7 +1529,7 @@ void run_multireq_autonomous_int8_burst_lifecycle(
     auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
     if (!q4m::context.check(lowered.ok(), "burst lower")) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     constexpr uint32_t kPleHeads = 8u;
     constexpr uint32_t kPleRowWidth = 256u;

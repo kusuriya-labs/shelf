@@ -10,7 +10,7 @@
 #include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/common/weight_slot.h>
 #include <shelf/models/qwen4/model/qsa_lowering.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/graph/primitive_graph.h>
@@ -127,7 +127,7 @@ BuiltQsaProgram build_qsa_indexer_program(
         std::exit(1);
     }
 
-    wslot = shelf::qwen_backbone::make_weight_slot(qk);
+    wslot = shelf::models::make_weight_slot(qk);
     const rt::WeightSlot slots[1] = {wslot};
     const rt::WeightTableView wview{slots, 1u};
     rt::ProgramBuildOptions options;

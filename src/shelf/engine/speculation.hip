@@ -105,7 +105,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     auto& kv_pool = impl.kv_pool();
     auto& arena = impl.arena();
     const hipStream_t stream = impl.stream();
-    const auto& text_config = impl.model().hybrid_config();
+    const auto& rt_info = impl.model().runtime_info();
 
     const uint32_t max_seq = impl.config_.max_seq_len;
     auto sequence_result = shelf::state::create_paged_sequence_state(
@@ -282,7 +282,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     const auto t_prefill_end = std::chrono::steady_clock::now();
 
     const auto t_decode_start = std::chrono::steady_clock::now();
-    bool finished = shelf::scheduling::is_stop_token(text_config.stop_tokens, pending);
+    bool finished = shelf::scheduling::is_stop_token(rt_info.stop_tokens, pending);
     while (!finished && result.generated_ids.size() < max_new_tokens) {
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
@@ -436,7 +436,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     auto& kv_pool = impl.kv_pool();
     auto& arena = impl.arena();
     const hipStream_t stream = impl.stream();
-    const auto& text_config = model.hybrid_config();
+    const auto& rt_info = model.runtime_info();
     runtime::TpCoordinator* tp_coord = impl.tp_coordinator_;
     std::vector<runtime::DFlash2GdnRankBinding> rank_bindings;
     if (tp_coord != nullptr) {
@@ -648,7 +648,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     decoder_config.sampled_ids_only = impl.config_.sampled_ids_only && !impl.config_.require_exact_logits;
     decoder_config.tree_extra = static_cast<uint32_t>(dflash2_tree_extra);
     decoder_config.tree_budget = static_cast<uint32_t>(dflash2_tree_budget);
-    decoder_config.eos_tokens = text_config.stop_tokens;
+    decoder_config.eos_tokens = rt_info.stop_tokens;
     decoder_config.host_token_ids = impl.config_.dflash2_host_token_ids;
     decoder_config.serial_verify = !dflash2_tree &&
         serial_greedy_verify(executor, model.runs_grouped_experts(), sampling, post_thinking);

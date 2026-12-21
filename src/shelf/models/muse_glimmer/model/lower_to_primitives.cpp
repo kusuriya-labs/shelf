@@ -1,7 +1,7 @@
 #include <shelf/models/muse_glimmer/model/lower_to_primitives.h>
 
 #include <shelf/models/common/emitter.h>
-#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/common/weight_slot.h>
 
 #include <cmath>
 #include <cstdint>
@@ -72,7 +72,7 @@ Result<RT::LoweredPrimitives> lower_to_primitives(
 
     auto weight = [&](const shelf::weights::MatrixWeight& m) {
         pg.weight_table.push_back(RT::MatrixwiseShapeKey{m.rows, m.cols});
-        lowered.weights.push_back(::shelf::qwen_backbone::make_weight_slot(m));
+        lowered.weights.push_back(::shelf::models::make_weight_slot(m));
         return static_cast<std::uint32_t>(lowered.weights.size() - 1);
     };
     auto param = [&](const gpu::Tensor& t) {

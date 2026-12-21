@@ -2,7 +2,6 @@
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/qwen4/model/config.h>
 
 #include <cstdint>
@@ -22,7 +21,7 @@ struct Qwen4StatePoolLayouts {
 inline Qwen4StatePoolLayouts qwen4_state_pool_layouts(
     const Qwen4TextConfig& cfg, std::uint32_t max_context_tokens,
     std::uint32_t extra_attention_layers = 0u) {
-    const auto counts = ::shelf::qwen_hybrid::count_layer_topology(cfg);
+    const auto counts = count_layer_topology(cfg);
     std::uint32_t attention_layers = counts.attention_layers + extra_attention_layers;
     std::uint32_t ple_layers = static_cast<std::uint32_t>(cfg.ple.layer_ids.size());
     Qwen4StatePoolLayouts layouts;

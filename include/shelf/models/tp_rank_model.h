@@ -1,11 +1,12 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/model_runtime_info.h>
 #include <shelf/runtime/tp/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <memory>
+#include <optional>
 
 namespace shelf {
 namespace qwen35 {
@@ -35,7 +36,7 @@ public:
 inline const TpRankModel* as_model_tp_rank(const shelf::runtime::TpRankModel* model) {
     return dynamic_cast<const TpRankModel*>(model);
 }
-const shelf::qwen_hybrid::QwenHybridConfig* rank_hybrid_config(
+std::optional<ModelRuntimeInfo> rank_runtime_info(
     const shelf::runtime::TpRankModel* model);
 
 shelf::Status select_tp_rank_model(shelf::runtime::TpCoordinatorConfig& config);

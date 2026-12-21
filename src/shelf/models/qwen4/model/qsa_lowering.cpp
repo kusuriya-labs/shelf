@@ -34,8 +34,8 @@ Result<Qwen4QsaIndexerOutputs> emit_qwen4_qsa_indexer(
     Emitter& em, const Qwen4QsaIndexerGeometry& geometry,
     const Qwen4QsaIndexerWeights& weights, const Qwen4QsaIndexerIndices& indices,
     RT::ValueId normed, const char* debug_prefix) {
-    return ::shelf::qwen_backbone::emit_qsa_indexer(em, geometry, weights, indices, normed,
-                                                  debug_prefix);
+    return emit_qsa_indexer(em, geometry, weights, indices, normed,
+                            debug_prefix);
 }
 
 Result<RT::ValueId> emit_qwen4_qsa(
@@ -51,12 +51,12 @@ Result<RT::ValueId> emit_qwen4_qsa(
                                              indices.indexer, normed, debug_prefix);
     if (!indexer.ok()) return indexer.status();
 
-    ::shelf::qwen_backbone::GatedAttentionLoweringIndices attention_indices =
+    GatedAttentionLoweringIndices attention_indices =
         indices.attention;
     attention_indices.has_block_mask = true;
     attention_indices.block_mask = indexer.value().mask;
     attention_indices.block_size = geometry.indexer.compress_ratio;
-    return ::shelf::qwen_backbone::emit_gated_attention(
+    return emit_gated_attention(
         em, geometry.attention, weights.attention, attention_indices, normed,
         debug_prefix);
 }

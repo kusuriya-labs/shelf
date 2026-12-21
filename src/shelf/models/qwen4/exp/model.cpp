@@ -1,7 +1,7 @@
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/models/qwen4/exp/model.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/table.h>
 
 #include <utility>
 

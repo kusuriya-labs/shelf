@@ -1,6 +1,6 @@
 #include <shelf/models/qwen35/model/executor_definition.h>
 
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
@@ -11,7 +11,7 @@ namespace shelf {
 namespace qwen35 {
 namespace {
 
-void count_loop_core_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc,
+void count_loop_core_layers(const Qwen35TextConfig& tc,
                             const ExecutorConfig& cfg,
                             uint32_t& extra_gdn,
                             uint32_t& extra_attn) {
@@ -23,7 +23,7 @@ void count_loop_core_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc,
     }
     const uint32_t extra_passes = cfg.loop_depth - 1u;
     for (uint32_t l = cfg.loop_core_start; l < cfg.loop_core_end; ++l) {
-        if (shelf::qwen_hybrid::layer_is_gdn(tc, l)) extra_gdn += extra_passes;
+        if (layer_is_gdn(tc, l)) extra_gdn += extra_passes;
         else extra_attn += extra_passes;
     }
 }
@@ -134,7 +134,7 @@ Result<ModelDefinition> build_model_definition(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(tc.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(tc).attention_layers) + extra_attn;
+        static_cast<std::uint32_t>(count_layer_topology(tc).attention_layers) + extra_attn;
     exec_config.gdn_key_heads = tc.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(tc.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = tc.stop_tokens;
@@ -145,7 +145,7 @@ Result<ModelDefinition> build_model_definition(
         identity == "qwen3_5" || identity == "qwen3_5_text";
 
     const uint32_t expected_gdn_layers =
-        static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(tc).gdn_layers) + extra_gdn;
+        static_cast<std::uint32_t>(count_layer_topology(tc).gdn_layers) + extra_gdn;
     const GdnStatePoolLayout expected_gdn = make_qwen35_gdn_state_layout_local(
         tc, expected_gdn_layers,
         config.tp != nullptr ? config.tp->local_gdn_key_heads

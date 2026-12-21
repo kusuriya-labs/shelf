@@ -11,8 +11,6 @@
 #include <shelf/models/qwen4/clef/clef_head_config.h>
 #include <shelf/core/runtime_tuning.h>
 
-#include <shelf/models/common/qwen_hybrid/tensor_partition.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
@@ -35,7 +33,7 @@ namespace qwen4 {
 namespace exp {
 namespace {
 
-namespace qhy = shelf::qwen_hybrid;
+namespace qhy = shelf::qwen4;
 namespace qqb = shelf::quantization::bundle;
 
 using ::shelf::qwen4::attention_names;

@@ -6,10 +6,10 @@
 #include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/io/safetensors_reader.h>
 #include <shelf/models/common/moe/expert_cache.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
-#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
-#include <shelf/models/common/qwen_hybrid/tensor_partition.h>
+#include <shelf/models/qwen4/ple/table.h>
+#include <shelf/models/qwen35/model/mtp_draft_geometry.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
+#include <shelf/models/qwen4/model/mtp_draft_geometry.h>
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/models/hunyuan_dense/model/executor_definition.h>
 #include <shelf/models/hunyuan_dense/weights/model_weights.h>
@@ -262,7 +262,7 @@ bool checkpoint_has_embedded_mtp(const std::string& model_dir, ModelClass family
         const auto required = qwen4::mtp_names(static_cast<std::uint32_t>(count));
         return std::all_of(required.begin(), required.end(), present);
     }
-    auto required = qwen_hybrid::hf_layer_body_names("mtp.layers.0.", false);
+    auto required = qwen35::hf_layer_body_names("mtp.layers.0.", false);
     required.insert(required.end(), {"mtp.fc.weight", "mtp.norm.weight",
         "mtp.pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_embedding.weight"});
     for (const auto& name : names) {
@@ -313,7 +313,8 @@ Result<ParallelEncoding> parallel_encoding(const std::string& model_dir, bool mo
     }
 }
 
-bool hybrid_heads_divisible(const shelf::qwen_hybrid::QwenHybridConfig& tc,
+template <typename Config>
+bool hybrid_heads_divisible(const Config& tc,
                             std::uint32_t degree,
                             bool allow_kv_replication) {
     if (degree == 0u || tc.num_attention_heads == 0u || tc.num_key_value_heads == 0u ||
@@ -361,10 +362,127 @@ std::optional<bool> resolve_lm_head_int8(const ModelLoadConfig& config) noexcept
     return std::nullopt;
 }
 
-std::vector<state::StateSpec> make_hybrid_state_specs(
-    const shelf::qwen_hybrid::QwenHybridConfig& tc) {
+std::vector<state::StateSpec> make_dense_kv_state_specs(std::size_t num_layers) {
     std::vector<state::StateSpec> specs;
-    const auto topo = shelf::qwen_hybrid::count_layer_topology(tc);
+    if (num_layers > 0u) {
+        state::StateSpec kv;
+        kv.state_id = state::kStateIdKvCache;
+        kv.debug_name = "kv_cache";
+        kv.trait = state::StateTrait::PagedToken;
+        kv.num_layers = static_cast<std::uint32_t>(num_layers);
+        kv.participates_in_prefix_cache = true;
+        kv.participates_in_spec_rollback = false;
+        kv.participates_in_kv_banker = true;
+        specs.push_back(std::move(kv));
+    }
+    return specs;
+}
+
+inline state::GdnStatePoolLayout make_family_gdn_state_layout(
+    const shelf::qwen35::Qwen35TextConfig& tc) {
+    return shelf::qwen35::make_qwen35_gdn_state_layout(tc);
+}
+
+inline state::GdnStatePoolLayout make_family_gdn_state_layout(
+    const shelf::qwen4::Qwen4TextConfig& tc) {
+    return shelf::qwen4::make_gdn_state_layout(tc);
+}
+
+inline state::GdnStatePoolLayout make_family_gdn_state_layout_local(
+    const shelf::qwen35::Qwen35TextConfig& tc,
+    std::uint32_t gdn_layers,
+    std::uint32_t local_kh,
+    std::uint32_t local_vh) {
+    return shelf::qwen35::make_qwen35_gdn_state_layout_local(tc, gdn_layers, local_kh, local_vh);
+}
+
+inline state::GdnStatePoolLayout make_family_gdn_state_layout_local(
+    const shelf::qwen4::Qwen4TextConfig& tc,
+    std::uint32_t gdn_layers,
+    std::uint32_t local_kh,
+    std::uint32_t local_vh) {
+    return shelf::qwen4::make_gdn_state_layout_local(tc, gdn_layers, local_kh, local_vh);
+}
+
+template <typename Config>
+ModelRuntimeInfo make_hybrid_runtime_info(
+    const Config& tc,
+    const ModelCapabilities& caps) noexcept {
+    const auto topo = count_layer_topology(tc);
+    ModelRuntimeInfo info{};
+    info.vocab_size = static_cast<std::uint32_t>(tc.vocab_size);
+    info.hidden_size = static_cast<std::uint32_t>(tc.hidden_size);
+    info.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+    info.num_full_attention_layers = static_cast<std::uint32_t>(topo.attention_layers);
+    info.num_attention_heads = static_cast<std::uint32_t>(tc.num_attention_heads);
+    info.num_kv_heads = static_cast<std::uint32_t>(tc.num_key_value_heads);
+    info.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+    info.stop_tokens = tc.stop_tokens;
+    info.supports_prefix_cache = caps.supports_prefix_cache;
+    info.has_recurrent_state = topo.gdn_layers > 0u;
+    return info;
+}
+
+template <typename Config>
+ModelInfo make_hybrid_model_info(
+    const Config& tc,
+    const ModelCapabilities& caps) {
+    ModelInfo info;
+    const auto gdn_layout = make_family_gdn_state_layout(tc);
+    const auto topology = count_layer_topology(tc);
+    info.family_name = caps.display_name;
+    info.hidden_size = tc.hidden_size;
+    info.num_hidden_layers = tc.num_hidden_layers;
+    info.num_attention_heads = tc.num_attention_heads;
+    info.num_key_value_heads = tc.num_key_value_heads;
+    info.attention_head_dim = tc.attention_head_dim;
+    info.linear_num_key_heads = tc.linear_num_key_heads;
+    info.vocab_size = tc.vocab_size;
+    info.gdn_layers = gdn_layout.num_gdn_states;
+    info.attention_layers = topology.attention_layers;
+    info.gdn_num_value_heads = gdn_layout.num_v_heads;
+    info.gdn_key_head_dim = gdn_layout.head_k;
+    info.gdn_value_head_dim = gdn_layout.head_v;
+    info.gdn_conv_dim = gdn_layout.conv_dim;
+    info.gdn_conv_history = gdn_layout.conv_history;
+    return info;
+}
+
+ModelInfo make_dense_model_info(
+    const ModelRuntimeInfo& rt,
+    const ModelCapabilities& caps) {
+    ModelInfo info;
+    info.family_name = caps.display_name;
+    info.hidden_size = rt.hidden_size;
+    info.num_hidden_layers = rt.num_layers;
+    info.num_attention_heads = rt.num_attention_heads;
+    info.num_key_value_heads = rt.num_kv_heads;
+    info.attention_head_dim = rt.head_dim;
+    info.vocab_size = rt.vocab_size;
+    info.attention_layers = rt.num_full_attention_layers;
+    return info;
+}
+
+template <typename Config>
+state::GdnStatePoolLayout make_hybrid_gdn_layout_for_loop(
+    const Config& tc,
+    std::uint32_t eff_gdn_layers,
+    std::uint32_t loop_depth) noexcept {
+    if (eff_gdn_layers == 0u) return {};
+    if (loop_depth > 1u) {
+        return make_family_gdn_state_layout_local(
+            tc, eff_gdn_layers,
+            static_cast<std::uint32_t>(tc.linear_num_key_heads),
+            static_cast<std::uint32_t>(tc.linear_num_value_heads));
+    }
+    return make_family_gdn_state_layout(tc);
+}
+
+template <typename Config>
+std::vector<state::StateSpec> make_hybrid_state_specs(
+    const Config& tc) {
+    std::vector<state::StateSpec> specs;
+    const auto topo = count_layer_topology(tc);
     if (topo.attention_layers > 0u) {
         state::StateSpec kv;
         kv.state_id = state::kStateIdKvCache;
@@ -376,7 +494,7 @@ std::vector<state::StateSpec> make_hybrid_state_specs(
         kv.participates_in_kv_banker = true;
         specs.push_back(std::move(kv));
     }
-    const auto gdn_layout = shelf::qwen_hybrid::make_gdn_state_layout(tc);
+    const auto gdn_layout = make_family_gdn_state_layout(tc);
     if (gdn_layout.num_gdn_states > 0u) {
         state::StateSpec gdn;
         gdn.state_id = state::kStateIdGdn;
@@ -421,36 +539,38 @@ std::vector<state::StateSpec> make_qwen4_state_specs(
     return specs;
 }
 
+template <typename Config>
 std::uint32_t compute_effective_attention_layers(
-    const shelf::qwen_hybrid::QwenHybridConfig& tc,
+    const Config& tc,
     std::uint32_t loop_depth,
     std::uint32_t core_start,
     std::uint32_t core_end) noexcept {
     std::uint32_t base = static_cast<std::uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
+        count_layer_topology(tc).attention_layers);
     if (loop_depth <= 1u || core_end <= core_start || core_end > tc.num_hidden_layers) {
         return base;
     }
     const std::uint32_t extra = loop_depth - 1u;
     for (std::uint32_t l = core_start; l < core_end; ++l) {
-        if (!shelf::qwen_hybrid::layer_is_gdn(tc, l)) base += extra;
+        if (!layer_is_gdn(tc, l)) base += extra;
     }
     return base;
 }
 
+template <typename Config>
 std::uint32_t compute_effective_gdn_layers(
-    const shelf::qwen_hybrid::QwenHybridConfig& tc,
+    const Config& tc,
     std::uint32_t loop_depth,
     std::uint32_t core_start,
     std::uint32_t core_end) noexcept {
     std::uint32_t base = static_cast<std::uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).gdn_layers);
+        count_layer_topology(tc).gdn_layers);
     if (loop_depth <= 1u || core_end <= core_start || core_end > tc.num_hidden_layers) {
         return base;
     }
     const std::uint32_t extra = loop_depth - 1u;
     for (std::uint32_t l = core_start; l < core_end; ++l) {
-        if (shelf::qwen_hybrid::layer_is_gdn(tc, l)) base += extra;
+        if (layer_is_gdn(tc, l)) base += extra;
     }
     return base;
 }
@@ -602,8 +722,16 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::Dense; }
     bool runs_grouped_experts() const noexcept override { return false; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return model_->text_config();
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override {
+        ModelInfo info = make_hybrid_model_info(model_->text_config(), caps_);
+        info.has_intermediate_size = true;
+        info.intermediate_size = model_->text_config().ffn.intermediate_size;
+        return info;
+    }
+    state::GdnStatePoolLayout gdn_state_layout(std::uint32_t loop_depth) const noexcept override {
+        return make_hybrid_gdn_layout_for_loop(
+            model_->text_config(), effective_gdn_layers(loop_depth), loop_depth);
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
@@ -666,7 +794,7 @@ public:
                 __FILE__, __LINE__);
         }
         runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+        input.geometry = make_mtp_draft_geometry(model_->text_config());
         input.embed_tokens = &model_->weights().embed_tokens;
         input.token_row_intermediate = model_->text_config().ffn.intermediate_size;
         auto lowered = shelf::qwen35::lower_qwen35_mtp_to_primitives(
@@ -680,7 +808,7 @@ public:
         const runtime::mtp::MtpDrafterConfig& options) const override {
         if (!has_mtp_block()) return 0u;
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
         const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
         const bool exl3_ws = shelf::qwen35::uses_exl3_linear(model_->weights());
         return runtime::mtp::mtp_drafter_reserve_bytes(
@@ -697,7 +825,7 @@ public:
         runtime::mtp::MtpDrafterConfig per_request = options;
         per_request.allocate_spec_buffers = false;
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
         const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
         const bool exl3_ws = shelf::qwen35::uses_exl3_linear(model_->weights());
         const std::size_t drafter = runtime::mtp::mtp_drafter_reserve_bytes(
@@ -757,12 +885,14 @@ private:
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        runtime_info_ = make_hybrid_runtime_info(tc, caps_);
     }
 
     std::unique_ptr<shelf::qwen35::Qwen35Model> owned_;
     const shelf::qwen35::Qwen35Model* model_ = nullptr;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 void note_qwen4_head_override(const weights::MatrixWeight* lm_head,
@@ -815,8 +945,13 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::Qwen4Exp; }
     bool runs_grouped_experts() const noexcept override { return true; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return model_->text_config();
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override {
+        return make_hybrid_model_info(model_->text_config(), caps_);
+    }
+    state::GdnStatePoolLayout gdn_state_layout(std::uint32_t loop_depth) const noexcept override {
+        return make_hybrid_gdn_layout_for_loop(
+            model_->text_config(), effective_gdn_layers(loop_depth), loop_depth);
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t max_seq_len) const override {
@@ -889,7 +1024,7 @@ public:
                 __FILE__, __LINE__);
         }
         runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+        input.geometry = make_mtp_draft_geometry(model_->text_config());
         input.embed_tokens = &model_->weights().embed_tokens;
         const std::size_t rows = runtime::mtp::mtp_drafter_rows(options);
         input.token_row_intermediate = model_->text_config().ffn.shared_expert_intermediate_size;
@@ -922,8 +1057,8 @@ public:
         auto shape = shelf::qwen4::exp::mtp_exl3_linear_shape(model_->weights());
         note_qwen4_sharded_head_reserve(model_->weights().lm_head, model_->text_config(), shape);
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
+        const auto target_gdn = shelf::qwen4::make_gdn_state_layout(model_->text_config());
         return runtime::mtp::mtp_drafter_reserve_bytes(
             draft_geometry, options, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, true, shape, &target_gdn, mtp_token_hidden_width(), true,
@@ -943,8 +1078,8 @@ public:
         runtime::mtp::MtpDrafterConfig per_request = options;
         per_request.allocate_spec_buffers = false;
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
+        const auto target_gdn = shelf::qwen4::make_gdn_state_layout(model_->text_config());
         const std::size_t shared = runtime::mtp::mtp_shared_draft_reserve_bytes(
             draft_geometry, per_request, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, true, shape, requests, mtp_token_hidden_width(), true);
@@ -1026,6 +1161,7 @@ private:
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        runtime_info_ = make_hybrid_runtime_info(tc, caps_);
     }
 
     std::unique_ptr<shelf::qwen4::exp::Qwen4ExpModel> owned_;
@@ -1033,6 +1169,7 @@ private:
     std::shared_ptr<shelf::moe::ExpertCache> moe_cache_;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 class Qwen4MoeInstance final : public IModelInstance {
@@ -1054,8 +1191,13 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::Qwen4Moe; }
     bool runs_grouped_experts() const noexcept override { return true; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return model_->text_config();
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override {
+        return make_hybrid_model_info(model_->text_config(), caps_);
+    }
+    state::GdnStatePoolLayout gdn_state_layout(std::uint32_t loop_depth) const noexcept override {
+        return make_hybrid_gdn_layout_for_loop(
+            model_->text_config(), effective_gdn_layers(loop_depth), loop_depth);
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t max_seq_len) const override {
@@ -1110,7 +1252,7 @@ public:
                 __FILE__, __LINE__);
         }
         runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+        input.geometry = make_mtp_draft_geometry(model_->text_config());
         input.embed_tokens = &model_->weights().embed_tokens;
         const std::size_t rows = runtime::mtp::mtp_drafter_rows(options);
         input.token_row_intermediate = model_->text_config().ffn.shared_expert_intermediate_size;
@@ -1139,8 +1281,8 @@ public:
         auto shape = shelf::qwen4::moe::mtp_exl3_linear_shape(model_->weights());
         note_qwen4_sharded_head_reserve(model_->weights().lm_head, model_->text_config(), shape);
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
+        const auto target_gdn = shelf::qwen4::make_gdn_state_layout(model_->text_config());
         return runtime::mtp::mtp_drafter_reserve_bytes(
             draft_geometry, options, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, false, shape, &target_gdn,
@@ -1160,8 +1302,8 @@ public:
         runtime::mtp::MtpDrafterConfig per_request = options;
         per_request.allocate_spec_buffers = false;
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
+        const auto target_gdn = shelf::qwen4::make_gdn_state_layout(model_->text_config());
         const std::size_t shared = runtime::mtp::mtp_shared_draft_reserve_bytes(
             draft_geometry, per_request, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, false, shape, requests, mtp_token_hidden_width(), true);
@@ -1196,12 +1338,14 @@ private:
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        runtime_info_ = make_hybrid_runtime_info(tc, caps_);
     }
 
     std::unique_ptr<shelf::qwen4::moe::Qwen4MoeModel> owned_;
     const shelf::qwen4::moe::Qwen4MoeModel* model_ = nullptr;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 class Plamo3Instance final : public IModelInstance {
@@ -1210,18 +1354,17 @@ public:
         : config_(std::move(cfg)),
           weights_(std::move(weights)),
           caps_(make_plamo3_capabilities()) {
-        hybrid_.vocab_size = config_.vocab_size;
-        hybrid_.hidden_size = config_.hidden_size;
-        hybrid_.num_hidden_layers = config_.num_hidden_layers;
-        hybrid_.num_attention_heads = config_.num_attention_heads;
-        hybrid_.num_key_value_heads = config_.num_key_value_heads;
-        hybrid_.attention_head_dim = config_.head_dim;
-        hybrid_.rms_norm_eps = static_cast<float>(config_.rms_norm_eps);
-        hybrid_.rope_theta = static_cast<float>(config_.local_rope.theta);
-        hybrid_.partial_rotary_factor = 1.0f;
-        hybrid_.layer_types.assign(config_.num_hidden_layers, 1);
-        hybrid_.stop_tokens = {1, 16};
-        hybrid_.declared_model_type = "plamo3";
+        runtime_info_.vocab_size = static_cast<std::uint32_t>(config_.vocab_size);
+        runtime_info_.hidden_size = static_cast<std::uint32_t>(config_.hidden_size);
+        runtime_info_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.num_full_attention_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.max_position_embeddings = static_cast<std::uint32_t>(config_.max_position_embeddings);
+        runtime_info_.num_attention_heads = static_cast<std::uint32_t>(config_.num_attention_heads);
+        runtime_info_.num_kv_heads = static_cast<std::uint32_t>(config_.num_key_value_heads);
+        runtime_info_.head_dim = static_cast<std::uint32_t>(config_.head_dim);
+        runtime_info_.stop_tokens = {1, 16};
+        runtime_info_.supports_prefix_cache = caps_.supports_prefix_cache;
+        runtime_info_.has_recurrent_state = false;
         geometry_.hidden_size = config_.hidden_size;
         geometry_.vocab_size = config_.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
@@ -1231,12 +1374,11 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::Plamo3; }
     bool runs_grouped_experts() const noexcept override { return false; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return hybrid_;
-    }
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override { return make_dense_model_info(runtime_info_, caps_); }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
-        return make_hybrid_state_specs(hybrid_);
+        return make_dense_kv_state_specs(config_.num_hidden_layers);
     }
 
     ModelMemoryReport memory_report() const noexcept override { return {}; }
@@ -1295,10 +1437,10 @@ public:
 
 private:
     shelf::plamo3::Config config_;
-    shelf::qwen_hybrid::QwenHybridConfig hybrid_;
     shelf::plamo3::ModelWeights weights_;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 class HunyuanDenseInstance final : public IModelInstance {
@@ -1308,19 +1450,17 @@ public:
         : config_(std::move(cfg)),
           weights_(std::move(weights)),
           caps_(make_hunyuan_dense_capabilities(config_)) {
-        hybrid_.vocab_size = config_.vocab_size;
-        hybrid_.hidden_size = config_.hidden_size;
-        hybrid_.num_hidden_layers = config_.num_hidden_layers;
-        hybrid_.num_attention_heads = config_.num_attention_heads;
-        hybrid_.num_key_value_heads = config_.num_key_value_heads;
-        hybrid_.attention_head_dim = config_.head_dim;
-        hybrid_.rms_norm_eps = static_cast<float>(config_.rms_norm_eps);
-        hybrid_.rope_theta = static_cast<float>(config_.rope_theta);
-        hybrid_.partial_rotary_factor = 1.0f;
-        hybrid_.tie_word_embeddings = config_.tie_word_embeddings;
-        hybrid_.layer_types.assign(config_.num_hidden_layers, 1);
-        hybrid_.stop_tokens = config_.stop_tokens;
-        hybrid_.declared_model_type = "hunyuan_v1_dense";
+        runtime_info_.vocab_size = static_cast<std::uint32_t>(config_.vocab_size);
+        runtime_info_.hidden_size = static_cast<std::uint32_t>(config_.hidden_size);
+        runtime_info_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.num_full_attention_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.max_position_embeddings = static_cast<std::uint32_t>(config_.max_position_embeddings);
+        runtime_info_.num_attention_heads = static_cast<std::uint32_t>(config_.num_attention_heads);
+        runtime_info_.num_kv_heads = static_cast<std::uint32_t>(config_.num_key_value_heads);
+        runtime_info_.head_dim = static_cast<std::uint32_t>(config_.head_dim);
+        runtime_info_.stop_tokens = config_.stop_tokens;
+        runtime_info_.supports_prefix_cache = caps_.supports_prefix_cache;
+        runtime_info_.has_recurrent_state = false;
         geometry_.hidden_size = config_.hidden_size;
         geometry_.vocab_size = config_.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
@@ -1330,12 +1470,11 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::HunyuanDense; }
     bool runs_grouped_experts() const noexcept override { return false; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return hybrid_;
-    }
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override { return make_dense_model_info(runtime_info_, caps_); }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
-        return make_hybrid_state_specs(hybrid_);
+        return make_dense_kv_state_specs(config_.num_hidden_layers);
     }
 
     ModelMemoryReport memory_report() const noexcept override { return {}; }
@@ -1394,10 +1533,10 @@ public:
 
 private:
     shelf::hunyuan_dense::Config config_;
-    shelf::qwen_hybrid::QwenHybridConfig hybrid_;
     shelf::hunyuan_dense::ModelWeights weights_;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 class MuseGlimmerInstance final : public IModelInstance {
@@ -1407,19 +1546,17 @@ public:
         : config_(std::move(cfg)),
           weights_(std::move(weights)),
           caps_(make_muse_glimmer_capabilities(config_)) {
-        hybrid_.vocab_size = config_.vocab_size;
-        hybrid_.hidden_size = config_.hidden_size;
-        hybrid_.num_hidden_layers = config_.num_hidden_layers;
-        hybrid_.num_attention_heads = config_.num_attention_heads;
-        hybrid_.num_key_value_heads = config_.num_key_value_heads;
-        hybrid_.attention_head_dim = config_.head_dim;
-        hybrid_.rms_norm_eps = static_cast<float>(config_.rms_norm_eps);
-        hybrid_.rope_theta = static_cast<float>(config_.rope_theta);
-        hybrid_.partial_rotary_factor = 1.0f;
-        hybrid_.tie_word_embeddings = config_.tie_word_embeddings;
-        hybrid_.layer_types.assign(config_.num_hidden_layers, 1);
-        hybrid_.stop_tokens = config_.stop_tokens;
-        hybrid_.declared_model_type = "muse_glimmer";
+        runtime_info_.vocab_size = static_cast<std::uint32_t>(config_.vocab_size);
+        runtime_info_.hidden_size = static_cast<std::uint32_t>(config_.hidden_size);
+        runtime_info_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.num_full_attention_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.max_position_embeddings = static_cast<std::uint32_t>(config_.max_position_embeddings);
+        runtime_info_.num_attention_heads = static_cast<std::uint32_t>(config_.num_attention_heads);
+        runtime_info_.num_kv_heads = static_cast<std::uint32_t>(config_.num_key_value_heads);
+        runtime_info_.head_dim = static_cast<std::uint32_t>(config_.head_dim);
+        runtime_info_.stop_tokens = config_.stop_tokens;
+        runtime_info_.supports_prefix_cache = caps_.supports_prefix_cache;
+        runtime_info_.has_recurrent_state = false;
         geometry_.hidden_size = config_.hidden_size;
         geometry_.vocab_size = config_.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
@@ -1429,12 +1566,11 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::MuseGlimmer; }
     bool runs_grouped_experts() const noexcept override { return false; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return hybrid_;
-    }
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override { return make_dense_model_info(runtime_info_, caps_); }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
-        return make_hybrid_state_specs(hybrid_);
+        return make_dense_kv_state_specs(config_.num_hidden_layers);
     }
 
     ModelMemoryReport memory_report() const noexcept override { return {}; }
@@ -1496,10 +1632,10 @@ public:
 
 private:
     shelf::muse_glimmer::Config config_;
-    shelf::qwen_hybrid::QwenHybridConfig hybrid_;
     shelf::muse_glimmer::ModelWeights weights_;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 Result<std::optional<runtime::EffectiveRopeProfile>> resolve_qwen_rope(
@@ -1549,10 +1685,7 @@ Result<ModelProbeResult> hunyuan_probe(const std::string& model_dir, const Confi
     res.geometry.hidden_size = cfg.value().hidden_size;
     res.geometry.vocab_size = cfg.value().vocab_size;
     res.geometry.num_layers = static_cast<std::uint32_t>(cfg.value().num_hidden_layers);
-    shelf::qwen_hybrid::QwenHybridConfig hybrid;
-    hybrid.num_hidden_layers = cfg.value().num_hidden_layers;
-    hybrid.layer_types.assign(cfg.value().num_hidden_layers, 1);
-    res.required_states = make_hybrid_state_specs(hybrid);
+    res.required_states = make_dense_kv_state_specs(cfg.value().num_hidden_layers);
     return res;
 }
 
@@ -1635,10 +1768,7 @@ Result<ModelProbeResult> muse_glimmer_probe(const std::string& model_dir, const 
     res.geometry.hidden_size = cfg.value().hidden_size;
     res.geometry.vocab_size = cfg.value().vocab_size;
     res.geometry.num_layers = static_cast<std::uint32_t>(cfg.value().num_hidden_layers);
-    shelf::qwen_hybrid::QwenHybridConfig hybrid;
-    hybrid.num_hidden_layers = cfg.value().num_hidden_layers;
-    hybrid.layer_types.assign(cfg.value().num_hidden_layers, 1);
-    res.required_states = make_hybrid_state_specs(hybrid);
+    res.required_states = make_dense_kv_state_specs(cfg.value().num_hidden_layers);
     return res;
 }
 
@@ -1712,10 +1842,7 @@ Result<ModelProbeResult> plamo3_probe(const std::string& model_dir, const Config
     res.geometry.hidden_size = cfg.value().hidden_size;
     res.geometry.vocab_size = cfg.value().vocab_size;
     res.geometry.num_layers = static_cast<std::uint32_t>(cfg.value().num_hidden_layers);
-    shelf::qwen_hybrid::QwenHybridConfig hybrid;
-    hybrid.num_hidden_layers = cfg.value().num_hidden_layers;
-    hybrid.layer_types.assign(cfg.value().num_hidden_layers, 1);
-    res.required_states = make_hybrid_state_specs(hybrid);
+    res.required_states = make_dense_kv_state_specs(cfg.value().num_hidden_layers);
     return res;
 }
 
@@ -1955,7 +2082,7 @@ Result<AutoParallelConfig> qwen35_dense_resolve_auto_parallel(const std::string&
     if (!encoding.ok()) return encoding.status();
     const bool block_aligned = encoding.value() == ParallelEncoding::Exl3 ||
                                encoding.value() == ParallelEncoding::Fp8;
-    const bool tp_heads_ok = shelf::qwen_hybrid::build_hybrid_partition(tc, device_count, 0u).ok();
+    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, true);
     const std::size_t inter = tc.ffn.intermediate_size;
     const std::size_t divisor = device_count * (block_aligned ? 128u :
         encoding.value() == ParallelEncoding::Mxfp4 ? 64u : 1u);

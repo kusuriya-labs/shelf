@@ -1,7 +1,8 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/inference/scheduling/stop_tokens.h>
+#include <shelf/models/common/model_identity.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -11,20 +12,14 @@
 namespace shelf {
 namespace qwen4 {
 
-// Routed-expert FFN of the Qwen4 family. The checkpoint stores per-expert gate/up/down
-// matrices; the width and expert count are structure, not model identity.
 struct MoeConfig {
     std::size_t num_experts = 0;
     std::size_t num_experts_per_tok = 0;
     std::size_t moe_intermediate_size = 0;
     std::size_t shared_expert_intermediate_size = 0;
-    // Qwen4 checkpoints normalize the selected top-k probabilities before they become
-    // combine weights. A checkpoint that declares otherwise is not implemented.
     bool norm_topk_prob = true;
 };
 
-// Per-Layer Embedding. `head_dim` is embed_dim / ngram_heads: each hashed n-gram head
-// owns one row of the checkpoint table and the runtime concatenates the heads.
 struct PleConfig {
     std::vector<std::size_t> layer_ids;
     std::size_t embed_dim = 0;
@@ -57,10 +52,38 @@ struct IndexerConfig {
     }
 };
 
-// Qwen4 text geometry. The hybrid backbone (GDN plus full attention) is shared with the
-// Qwen3.5 family; the hyper-connection width, the QSA indexer, the hashed PLE table and
-// the routed-expert FFN are this family's own fields.
-struct Qwen4TextConfig : shelf::qwen_hybrid::QwenHybridConfig {
+struct Qwen4TextConfig {
+    std::size_t vocab_size = 0;
+    std::size_t hidden_size = 0;
+    std::size_t num_hidden_layers = 0;
+
+    std::size_t full_attention_interval = 0;
+
+    std::size_t linear_num_key_heads = 0;
+    std::size_t linear_num_value_heads = 0;
+    std::size_t linear_key_head_dim = 0;
+    std::size_t linear_value_head_dim = 0;
+    std::size_t linear_conv_kernel_dim = 0;
+
+    std::size_t num_attention_heads = 0;
+    std::size_t num_key_value_heads = 0;
+    std::size_t attention_head_dim = 0;
+
+    shelf::scheduling::StopTokens stop_tokens;
+
+    float rms_norm_eps = 1.0e-6f;
+    float rope_theta = 10000000.0f;
+    float partial_rotary_factor = 0.25f;
+
+    bool tie_word_embeddings = false;
+
+    std::vector<int> layer_types;
+
+    std::string declared_model_type;
+    std::string declared_text_model_type;
+    std::vector<std::string> declared_architectures;
+    bool identity_declares_routed_experts = false;
+
     MoeConfig ffn;
     PleConfig ple;
     IndexerConfig indexer;
@@ -77,34 +100,32 @@ struct Qwen4TextConfig : shelf::qwen_hybrid::QwenHybridConfig {
     std::string output_gate_type;
 
     [[nodiscard]] bool layer_has_ple(std::size_t layer) const noexcept;
-    // Zero-based decoder layer numbers from the one-based ple_layer_ids.
     [[nodiscard]] std::vector<std::size_t> ple_layers() const;
     [[nodiscard]] bool has_ple() const noexcept { return !ple.layer_ids.empty(); }
 };
 
-// Structural probe: text_config declares ple_layer_ids, hc_count and ngram_size. It reads
-// no weight and never selects a code path by model_type; the identity gate stays the
-// first check in the reader.
+struct LayerTopologyCounts {
+    std::size_t gdn_layers = 0;
+    std::size_t attention_layers = 0;
+};
+
+bool layer_is_gdn(const Qwen4TextConfig& config, std::size_t layer);
+LayerTopologyCounts count_layer_topology(const Qwen4TextConfig& config) noexcept;
+
 Result<bool> declares_qwen4_structure(const std::string& model_dir);
 
 Result<Qwen4TextConfig> read_qwen4_text_config(const std::string& model_dir);
 
-// Padded n-gram row count implied by the config: the sum of the per-head prime vocab
-// sizes rounded up to make_ngram_vocab_size_divisible_by.
 Result<std::size_t> qwen4_ple_padded_rows(const Qwen4TextConfig& config,
                                           std::size_t ple_layer_index = 0);
 
-// Per-head prime vocab sizes and their cumulative offsets. Pure functions of the config;
-// the checkpoint stores the same values and the loader compares them.
 Result<std::vector<std::size_t>> qwen4_ple_head_vocab_sizes(
     const Qwen4TextConfig& config, std::size_t ple_layer_index = 0);
 Result<std::vector<std::size_t>> qwen4_ple_head_offsets(
     const Qwen4TextConfig& config, std::size_t ple_layer_index = 0);
 
-// Per-position hash multipliers. A pure function of vocab_size, ngram_size, the PLE layer
-// index and seed.
 Result<std::vector<std::int64_t>> qwen4_ple_layer_multipliers(
     const Qwen4TextConfig& config, std::size_t ple_layer_index = 0);
 
-}  // namespace qwen4
-}  // namespace shelf
+}
+}

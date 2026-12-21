@@ -395,10 +395,6 @@ uint32_t ceil_div(uint32_t a, uint32_t b) {
     return a / b + (a % b != 0u);
 }
 
-uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc) {
-    return static_cast<uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
-}
 
 std::vector<int32_t> read_token_corpus(const std::string& path) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -474,7 +470,7 @@ int prepare_pp_plan(const PpOptions& opts, PreparedPpPlan& plan) {
 int run_pp_with_runtime(const PpOptions& opts,
                         const PreparedPpPlan& plan,
                         std::size_t vocab_size,
-                        const shelf::qwen_backbone::PleTable* ple_table,
+                        const shelf::qwen4::PleTable* ple_table,
                         shelf::state::SequenceSlotPool& seq_pool,
                         shelf::state::GdnStatePool& rec_pool,
                         shelf::state::PagedKVPool& kv_pool,
@@ -528,7 +524,7 @@ int run_pp_with_runtime(const PpOptions& opts,
     }
 
     struct PlePrefetchWorker {
-        const shelf::qwen_backbone::PleTable* table = nullptr;
+        const shelf::qwen4::PleTable* table = nullptr;
         std::thread worker;
         std::mutex mutex;
         std::condition_variable cv;
@@ -540,7 +536,7 @@ int run_pp_with_runtime(const PpOptions& opts,
         std::optional<Job> job;
         bool stop = false;
 
-        explicit PlePrefetchWorker(const shelf::qwen_backbone::PleTable* t) : table(t) {
+        explicit PlePrefetchWorker(const shelf::qwen4::PleTable* t) : table(t) {
             worker = std::thread([this] {
                 while (true) {
                     Job local;
@@ -1077,10 +1073,10 @@ int run_pp_loaded(const PpOptions& opts,
 
     roctx_pause();
 
-    const auto& cfg = model.hybrid_config();
-    const uint32_t kv_heads = static_cast<uint32_t>(cfg.num_key_value_heads);
-    const uint32_t head_dim = static_cast<uint32_t>(cfg.attention_head_dim);
-    const uint32_t num_attn_layers = count_attention_layers(cfg);
+    const auto& cfg = model.runtime_info();
+    const uint32_t kv_heads = cfg.num_kv_heads;
+    const uint32_t head_dim = cfg.head_dim;
+    const uint32_t num_attn_layers = cfg.num_full_attention_layers;
 
     auto seq_pool_result =
         shelf::state::SequenceSlotPool::create(arena, 1, plan.num_pages);
@@ -1092,7 +1088,7 @@ int run_pp_loaded(const PpOptions& opts,
     auto seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
 
     auto rec_pool_result = shelf::state::GdnStatePool::create(
-        arena, 1, shelf::qwen35::make_qwen35_gdn_state_layout(cfg));
+        arena, 1, model.gdn_state_layout());
     if (!rec_pool_result.ok()) {
         fprintf(stderr, "GdnStatePool::create failed: %s\n",
                 rec_pool_result.status().message().c_str());
@@ -1123,7 +1119,7 @@ int run_pp_loaded(const PpOptions& opts,
     auto executor = std::make_unique<::shelf::runtime::Executor>(exec_result.release());
 
     const auto* q4 = model.qwen4exp_model();
-    const shelf::qwen_backbone::PleTable* ple_table =
+    const shelf::qwen4::PleTable* ple_table =
         (q4 != nullptr && q4->ple_table() != nullptr) ? q4->ple_table().get() : nullptr;
 
     const int rc = run_pp_with_runtime(
@@ -1158,10 +1154,10 @@ int run_pp_loaded_tp(const PpOptions& opts,
     if (prep_rc != 0) return prep_rc;
     hipStream_t stream = tp_coordinator.rank(0).stream();
     const std::size_t vocab_size =
-        shelf::models::rank_hybrid_config(tp_coordinator.rank(0).rank_model())->vocab_size;
+        shelf::models::rank_runtime_info(tp_coordinator.rank(0).rank_model())->vocab_size;
     const auto* rank_model = shelf::models::as_model_tp_rank(tp_coordinator.rank(0).rank_model());
     const auto* q4 = rank_model ? rank_model->qwen4exp_model() : nullptr;
-    const shelf::qwen_backbone::PleTable* ple_table =
+    const shelf::qwen4::PleTable* ple_table =
         (q4 != nullptr && q4->ple_table() != nullptr) ? q4->ple_table().get() : nullptr;
     return run_pp_with_runtime(
         opts, plan, vocab_size, ple_table,
@@ -1342,10 +1338,10 @@ int run_pp(int argc, char** argv) {
     auto tp_coordinator = tp_result.release();
     hipStream_t stream = tp_coordinator->rank(0).stream();
     const std::size_t vocab_size =
-        shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model())->vocab_size;
+        shelf::models::rank_runtime_info(tp_coordinator->rank(0).rank_model())->vocab_size;
     const auto* rank_model = shelf::models::as_model_tp_rank(tp_coordinator->rank(0).rank_model());
     const auto* q4 = rank_model ? rank_model->qwen4exp_model() : nullptr;
-    const shelf::qwen_backbone::PleTable* ple_table =
+    const shelf::qwen4::PleTable* ple_table =
         (q4 != nullptr && q4->ple_table() != nullptr) ? q4->ple_table().get() : nullptr;
 
     const int rc = run_pp_with_runtime(

@@ -1,11 +1,11 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/io/safetensors_reader.h>
-#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/common/weight_slot.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/exp/model.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/table.h>
 #include <shelf/models/qwen4/exp/weights.h>
 
 #include <hip/hip_runtime.h>
@@ -161,9 +161,9 @@ void verify_expert_sample(const std::string& model_dir, const shelf::qwen4::exp:
     }
 }
 
-void verify_ple(const shelf::qwen_backbone::PleTable& table,
+void verify_ple(const shelf::qwen4::PleTable& table,
                 const shelf::qwen4::Qwen4TextConfig& config) {
-    const auto expected_count = table.format() == shelf::qwen_backbone::PleTable::TableFormat::Ngram
+    const auto expected_count = table.format() == shelf::qwen4::PleTable::TableFormat::Ngram
         ? 320001446u : 320001536u;
     check(table.rows() == expected_count, "PLE row count matches the checkpoint layout");
     check(table.row_width() == 160u, "PLE row width is 160");
@@ -260,7 +260,7 @@ int main(int argc, char** argv) {
                  config.num_hidden_layers, config.hidden_size, config.ffn.num_experts,
                  config.ffn.num_experts_per_tok, config.hc_count, config.ple.layer_ids.size());
 
-    std::shared_ptr<const shelf::qwen_backbone::PleTable> ple;
+    std::shared_ptr<const shelf::qwen4::PleTable> ple;
     if (!skip_ple) {
         auto ple_result = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, model_dir);
         if (!ple_result.ok()) {
@@ -332,12 +332,12 @@ int main(int argc, char** argv) {
         verify_expert_sample(model_dir, weights, rank, streams[index]);
         auto validation = shelf::qwen4::exp::validate_qwen4exp_rank(weights, config, 2, rank);
         check(validation.ok(), "rank weight invariants");
-        const auto expert_slot = shelf::qwen_backbone::make_weight_slot(
+        const auto expert_slot = shelf::models::make_weight_slot(
             weights.ffn[0].gate_experts);
         check(shelf::execution::validate_host_weight_slot(expert_slot, 0u).ok(),
               "EXL3 expert plane forms a rank-3 weight slot");
         if (weights.ffn[0].gate_experts_host.experts != 0u) {
-            const auto host_expert_slot = shelf::qwen_backbone::make_weight_slot(
+            const auto host_expert_slot = shelf::models::make_weight_slot(
                 weights.ffn[0].gate_experts_host);
             const auto host_validation =
                 shelf::execution::validate_host_weight_slot(host_expert_slot, 0u);

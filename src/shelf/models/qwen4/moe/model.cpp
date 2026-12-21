@@ -40,7 +40,7 @@ Result<Qwen4MoeModel> Qwen4MoeModel::adopt(RankWeights&& weights,
         }
         auto geometry = qwen4::make_qwen4_ple_geometry(model.config_);
         if (!geometry.ok()) return geometry.status();
-        auto table = qwen_backbone::PleTable::load_shared(model_dir, geometry.value());
+        auto table = qwen4::PleTable::load_shared(model_dir, geometry.value());
         if (!table.ok()) return table.status();
         model.ple_table_ = table.release();
     }

@@ -1,17 +1,10 @@
 #include <shelf/models/plamo3/model/lower_to_primitives.h>
-#include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/graph/primitive_node.h>
 #include <shelf/runtime/program/program.h>
 #include <cstdio>
 #include <variant>
 
 int main() {
-    shelf::qwen_hybrid::QwenHybridConfig hybrid;
-    hybrid.declared_model_type = "plamo3"; hybrid.num_hidden_layers = 8;
-    hybrid.layer_types.assign(8, 1);
-    if (shelf::qwen35::make_qwen35_gdn_state_layout(hybrid).num_gdn_states != 0) return 1;
-    hybrid.declared_model_type = "qwen3_5";
-    if (shelf::qwen35::make_qwen35_gdn_state_layout(hybrid).num_gdn_states != 1) return 1;
     shelf::plamo3::Config c;
     c.hidden_size=1536; c.head_dim=128; c.num_attention_heads=16; c.num_key_value_heads=1;
     c.intermediate_size=6144; c.vocab_size=107520; c.num_hidden_layers=8;

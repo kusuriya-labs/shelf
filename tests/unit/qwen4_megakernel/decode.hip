@@ -38,7 +38,7 @@ void run_parity_suite(const char* tag,
     check(lowered.ok(), "lower_qwen4_to_primitives");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     auto run_mode = [&](bool enable_mega, std::vector<std::vector<float>>& step_logits,
                         std::vector<float>& qsa_pooled_out,
@@ -314,7 +314,7 @@ void test_wide_hidden_and_tap_rejection(hipStream_t stream) {
     q4::Qwen4ExpRankWeights weights;
     std::mt19937 rng(901u);
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     auto check_wide_for_weights = [&](uint32_t seed, q4::Qwen4ExpRankWeights& w) {
         shelf::qwen4::Qwen4LowerOptions lopts;
@@ -553,7 +553,7 @@ void test_invalid_token_id_bounds(hipStream_t stream) {
     check(lowered.ok(), "oob token lower");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
     auto slots = st::SequenceSlotPool::create(arena, 4u, kPages);
     auto gdn = st::GdnStatePool::create(arena, 4u, gdn_layout);
     auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 10u, 2u, 256u,

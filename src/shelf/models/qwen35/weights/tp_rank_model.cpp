@@ -1,7 +1,7 @@
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/models/tp_rank_model.h>
 
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
+#include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/model/tensor_parallel_context.h>
 #include <shelf/models/qwen35/model/executor_definition.h>
@@ -23,11 +23,11 @@ public:
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
         kv_geometry_.num_attention_layers =
-            static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
+            static_cast<std::uint32_t>(count_layer_topology(tc).attention_layers);
         kv_geometry_.kv_heads = context_.local_key_value_heads;
         kv_geometry_.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
-        gdn_layout_ = ::shelf::qwen_hybrid::make_gdn_state_layout_local(
-            tc, static_cast<std::uint32_t>(shelf::qwen_hybrid::count_layer_topology(tc).gdn_layers),
+        gdn_layout_ = make_qwen35_gdn_state_layout_local(
+            tc, static_cast<std::uint32_t>(count_layer_topology(tc).gdn_layers),
             context_.local_gdn_key_heads, context_.local_gdn_value_heads);
     }
 

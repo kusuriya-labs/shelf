@@ -89,9 +89,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/inference/scheduling/**` | `shelf::scheduling` |
 | `shelf/inference/execution/**` | `shelf::execution` |
 | `shelf/inference/prefix/**` | `shelf::inference::prefix` |
-| `shelf/models/common/qwen_hybrid/**` | `shelf::qwen_hybrid` |
-| `shelf/models/common/qwen_backbone/**` | `shelf::qwen_backbone` |
-| `shelf/models/common/moe/**` | `shelf::moe` |
+| `shelf/models/common/**` | `shelf::models`（`moe/**` は `shelf::moe`） |
 | `shelf/models/qwen35/**` | `shelf::qwen35`（下位: `dflash2`） |
 | `shelf/models/qwen4/model/**` | `shelf::qwen4` |
 | `shelf/models/qwen4/weights/**` | `shelf::qwen4` |
@@ -106,10 +104,9 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/engine/**` | `shelf::engine` |
 | `src/apps/**` | `shelf::app` / `shelf::bench::quality` |
 
-共通 runtime は `models/common/qwen_hybrid` の family 中立な部品（config /
-stop_tokens / lowered_primitives / weight_loader /
-tensor_parallel_context）と `models/tp_rank_model.h`
-の family 中立 interface を参照できる。ただし具体 family は参照できない。
+共通 runtime は具体 family および `models/common/` のモデル構造固有層を参照しない。
+family 選択層 `shelf::models` が `ModelRuntimeInfo`（`shelf/models/model_runtime_info.h`）と
+`IModelInstance` / `TpRankModel` の family 中立インターフェースを通じて runtime / engine へ接続する。
 これを `tests/unit/test_architecture_boundaries.cpp` が静的に検証する。
 
 ### Mistral 5 の実行境界
@@ -158,7 +155,7 @@ Gate 9 で削除した。呼び出し側は共通型の正本を直接 include �
 | `models/qwen35/runtime/executor.h` | `shelf/runtime/executor.h` ほか |
 | `models/qwen35/runtime/tensor_parallel.h` | `shelf/runtime/tp/tensor_parallel.h` |
 | `models/qwen35/runtime/{dflash2_*,gdn_spec_history,prefix_cache,selector_types,spec_decode,exl3_dense_workspace}.h` | `shelf/runtime/**` |
-| `models/common/qwen_hybrid/{block_lowering,emitter,geometry_check,head_lowering,weight_slot}.h` | `models/common/qwen_backbone/**` または `models/common/emitter.h` |
+| `models/common/qwen_hybrid/**` / `models/common/qwen_backbone/**` | `models/common/{model_identity,emitter,geometry_check,rope_profile,weight_slot,looped_adapter_io,tensor_partition}.*`、各ファミリー固有層は `models/qwen35/**`・`models/qwen4/**` |
 
 `qwen35::runtime` namespace も廃止し、Dense の builder は `qwen35::build_tp_rank_model` / `qwen35::build_model_definition` を持つ。
 `qwen35::qwen35_executor_reserve_bytes` だけは config → geometry の
@@ -200,49 +197,25 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_kernels_types`（INTERFACE）・`shelf_kernels_optimized` / `shelf_kernels_fused` /
   `shelf_kernels_arch` / `shelf_kernels_correctness` / `shelf_cpu_moe` は model 非依存の kernel 層
   （`shelf_kernels_{optimized,fused,arch}` は `shelf_runtime` / `shelf_inference_state` に依存しない。`shelf_kernels_arch` は GDN / QSA / PLE / HyperConnection / LoopedQwen / MTP のブロック演算を独立ターゲット化し、`shelf_mistral5_model`・`shelf_hy4_model` からはリンクしない。`shelf_cpu_moe` は `kernels/cpu/` の AVX2 ホスト MoE 演算を担う）
-- `shelf_model_common` は checkpoint identity gate と Graph emitter / shape check を持つ
-  家族非依存 target。`Emitter` / `LoraLoweringBinding` / `checked_*` /
-  `check_config_identity` の正本で、qwen35 / qwen4 / plamo3 / hunyuan_dense が使う。
-- `shelf_qwen_backbone` は `models/common/qwen_backbone` の GDN / GatedAttention /
-  RoPE / QSA indexer / PLE / HyperConnection の実装と、共有 block / head lowering、
-  `make_weight_slot` を持つ家族非依存 target。
-  `shelf_qwen35` / `shelf_qwen4` から link され、
-  family や `shelf_models`、`shelf_qwen_hybrid` へは link しない。
-- `shelf_qwen_hybrid` は Qwen hybrid backbone の共通部。FFN の形に依存しない config
-  geometry（`QwenHybridConfig`）、layer / model-level weight 型
-  （`HybridLayerWeights` / `HybridModelLevelWeights`）、FFN 非依存の checkpoint 読み取り
-  （`qwen_hybrid::weight_loader`）・共通 Looped アダプタ I/O（`qwen_hybrid::looped_adapter_io`）
-  と共通 invariant 検証（`qwen_hybrid::weight_validation`）
-  を持つ。具体的な family を参照しない。
-  GDN の geometry / lowering は `models/common/qwen_backbone/gdn/`、
-  GatedAttention は `qwen_backbone/gated_attention/`、RoPE 設定は
-  `qwen_backbone/rope/`、QSA indexer は `qwen_backbone/qsa/`、
-  HyperConnection は `qwen_backbone/hyper_connection/`、PLE lowering / table / input は
-  `qwen_backbone/ple/` が正本である。`PleTable::load` は `Qwen4TextConfig` ではなく
-  解決済みの `PleGeometry` を受け取る。
-  lowering の共有部品もここが持つ: 層の block emit（`emit_hybrid_block` = input norm →
-  GDN / full attention → attention residual → post norm。FFN は各 family が自分の形を
-  emit する）、model head の emit（`emit_hybrid_head` = output gather → final norm →
-  lm_head → sampling。外部出力 4 本の順もここで固定する）、family 中立な lowered 保持型
-  （`HybridLoweredPrimitives`）、`MatrixWeight` → `runtime::WeightSlot` の写し
-  （`make_weight_slot`）。
-  層の位相（GDN か full attention か）を決める規則もここで持つ: `layer_is_gdn`
-  （`layer_types` → `full_attention_interval` → `layer % 4 < 3`）と、同じ規則で層数を数える
-  `count_layer_topology`。GDN state pool・KV pool・TP plan・apps は全部これを使う
-- `shelf_qwen35` は dense FFN を持つ Qwen35（config・weight・lowering・TP・MTP）。
-  `shelf_qwen_hybrid` と `shelf_dflash2` に依存し、他の family には依存しない
+- `shelf_model_common` はモデル構造非依存の最小共通部品を持つ家族非依存 target。
+  checkpoint identity gate（`model_identity`）・Graph emitter / shape check（`emitter` / `geometry_check`）・
+  RoPE プロファイル数学（`rope_profile`）・`make_weight_slot`（`weight_slot`）・
+  Looped アダプタ I/O（`looped_adapter_io`）・純粋 TP スライス分割（`tensor_partition`）を提供する。
+  具体的な family や Qwen 固有構造を参照しない。
+- `shelf_qwen35` は Qwen3.5 family の独立 target（config・weights・lowering・TP・MTP・GDN / GatedAttention・block / head lowering）。
+  `shelf_model_common` と `shelf_dflash2` に依存し、`shelf_qwen4` を含む他 family には依存しない
 - `shelf_moe` は family 中立な routed expert residency cache。model は
   `moe::ExpertResidency` で自分の expert plane（VRAM と pinned host の対）と
   slot map / route freq を記述し、cache は checkpoint の種類を知らずに
   VRAM と host の間で expert を交換する。Qwen4 系では
   `qwen4::expert_residency` がこれを組み立てる
-- `shelf_qwen4` は Qwen4 family の単一 target。`qwen4/model` の
-  config・body weights・layer/model lowering（hyper-connection / PLE / QSA / GDN）、
+- `shelf_qwen4` は Qwen4 family の独立した単一 target。`qwen4/model` の
+  config・body weights・GDN / GatedAttention / head / layer lowering、`qwen4/ple` の PLE テーブル・入力・lowering、
+  `qwen4/hyper_connection` の HyperConnection lowering、`qwen4/qsa` の QSA indexer lowering、
   `qwen4/weights` の rank load / TP plan / validation、`qwen4/moe` の routed-expert
-  FFN・rank owner・expert residency を持つ。body の weight view `Qwen4LayerWeights`
-  は FFN を持たず、layer 配線は `emit_qwen4_layer_body` と
-  `emit_qwen4_layer_apply` に分かれる。`Qwen4MoeLayerLowering` が body と MoE FFN を
-  合成する
+  FFN・rank owner・expert residency を完結所有する。`shelf_qwen35` には依存しない。
+  body の weight view `Qwen4LayerWeights` は FFN を持たず、layer 配線は `emit_qwen4_layer_body` と
+  `emit_qwen4_layer_apply` に分かれる。`Qwen4MoeLayerLowering` が body と MoE FFN を合成する
 - `qwen4/exp` と `qwen4/moe` の checkpoint adapter は、router / shared expert の
   読み込みと routed expert の range・projection 順を `qwen4/moe/expert_load.h` で
   共有し、物理 encoding の plane 読み込みだけを分ける。`qwen4/exp` は
@@ -263,8 +236,8 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_models` は family 選択と model 接続の入口
   （`shelf::models::classify_model_dir` / `probe_model_dir` / `LoadedModel` / `TpRankModel`）。`plamo3` と `hunyuan_dense` の source もここに置く。
   全 family の loader を link する唯一の target で、`shelf_qwen35_runtime` も link する。
-  family 選択は config の構造だけが決め、identity の判定は `shelf_qwen_hybrid` の
-  identity gate が担う（後述「Checkpoint識別」）。
+  family 選択は config の構造だけが決め、identity の判定は `shelf_model_common` の
+  identity gate（`shelf::models::check_config_identity`）が担う（後述「Checkpoint識別」）。
   checkpoint の制約・rope profile・private target weight 名もここが持つ
   （`model_policy` / `private_target_weights`）
 - `shelf_engine` は `shelf-compute` と `shelf-bench suite` のサービング実行を支える。`ComputeSession` は
@@ -284,42 +257,29 @@ weights loader（`shelf_weights`）の依存は下方向のみ:
 
 ```text
 shelf_weights        -> shelf_quant_format / shelf_quant_bundle / shelf_quant_reference / shelf_io / shelf_core / shelf_gpu
-shelf_qwen_hybrid    -> shelf_weights + shelf_io + shelf_quant_bundle
-shelf_qwen35         -> shelf_qwen_hybrid + shelf_dflash2 (+ shelf_weights / shelf_io / shelf_quant_* / shelf_inference_state / shelf_runtime)
+shelf_model_common   -> shelf_runtime / shelf_weights / shelf_io / shelf_quant_reference / shelf_core
 shelf_moe            -> shelf_weights / shelf_gpu / shelf_core
-shelf_qwen4          -> shelf_moe + shelf_qwen_hybrid + shelf_qwen_backbone (+ shelf_quant_* / shelf_weights / shelf_io / shelf_gpu / shelf_qwen35_runtime / shelf_inference_state / shelf_runtime)
+shelf_qwen35         -> shelf_model_common + shelf_moe + shelf_dflash2 (+ shelf_weights / shelf_io / shelf_quant_* / shelf_inference_state / shelf_kernels_arch / shelf_runtime)
+shelf_qwen4          -> shelf_model_common + shelf_moe (+ shelf_quant_* / shelf_weights / shelf_io / shelf_gpu / shelf_inference_* / shelf_kernels_arch / shelf_runtime)
 shelf_models         -> 全 family + shelf_qwen35_runtime + shelf_moe
-shelf_qwen_backbone  -> shelf_runtime / shelf_model_common / shelf_weights / shelf_io / shelf_quant_*
-shelf_model_common   -> shelf_runtime / shelf_weights / shelf_core
 ```
 
-`models/common/qwen_backbone` の実装は `shelf_qwen_backbone` に 1 回だけ登録し、
-`shelf_qwen35` / `shelf_qwen4` が link する。
-`shelf_qwen_backbone` から具体 family への link は `test_architecture_boundaries` が
-拒否する。
+`models/common/` にはモデル構造非依存の最小部品（`model_identity`・`emitter`・`geometry_check`・`rope_profile`・`weight_slot`・`looped_adapter_io`・`tensor_partition`・`moe/expert_cache`）だけを置き、`shelf_qwen35` と `shelf_qwen4` は互いにリンクも include もしない。
 
 ```text
-    qwen35 (dense FFN)             qwen4/exp (EXL3/MXFP4)   qwen4/moe (FP8)
-              \                    /                  /
-               v                    v                  v
-                    qwen4 (text config / PLE / body + layer lowering)
-                                      |
-                                      v
-                    common/qwen_hybrid (backbone config / weights / loader / validation)
-                                      |
-                                      v
-                        shelf_weights / shelf_quant_* / shelf_io
+  qwen35 (独立所有: config / weights / GDN / GatedAttn / dense FFN)     qwen4 (独立所有: config / weights / PLE / QSA / HC / GDN / MoE)
+                                        \                                 /
+                                         v                               v
+                        models/common (identity / emitter / rope / weight_slot / looped_io / tensor_partition)
+                                                         |
+                                                         v
+                                          shelf_weights / shelf_quant_* / shelf_io
 ```
 
 plamo3 および hunyuan_dense は `shelf_models` の source として配置し、identity で選択する。
-hybrid backbone は `shelf_models` が link する family target 経由で利用する。
 
-各 family は互いに参照しない（qwen4/exp と qwen4/moe は qwen4 の body を
-介して dense backbone を再利用するが、兄弟 family の loader を直接呼ばない）。
-FFN に依存しない layer load 部品は
-`shelf/models/common/qwen_hybrid/weight_loader.h` にあり、FFN の tensor 名は各 loader が
-自分の module で読む。checkpoint の layer prefix（`qwen_hybrid::layer_tensor_prefix`）
-を組み立てる箇所は 1 箇所だけで、TP partition plan もそれを使う。
+各 family は互いに参照しない（`shelf_qwen35` と `shelf_qwen4` は相互禁止エッジで独立を保証する）。
+各 family の層 prefix や重みロード・検証はそれぞれの family 配下で完結する。
 
 weight の canonical → partition → preshuffle → upload の順序 contract は
 [tensor_partition.md](tensor_partition.md) を参照。
@@ -332,7 +292,7 @@ weight の canonical → partition → preshuffle → upload の順序 contract 
 ここでは GPU 上の実行方法を決めない。
 
 `LoadedModel` は `load` / `borrow`、`family()`、`runs_grouped_experts()`、
-`hybrid_config()`、`embed_tokens()` / `lm_head()`、`build_model_definition()`、および
+`runtime_info()`（モデル中立 `ModelRuntimeInfo`）、`model_info()`、`gdn_state_layout()`、`embed_tokens()` / `lm_head()`、`build_model_definition()`、および
 `dense_model()` / `qwen4exp_model()` / `qwen4moe_model()` を提供する。
 family 分岐はここに置き、apps は family を知らない。Executor の compile と確保は
 `runtime::plan_executor` と `LocalRuntime` が担う。
@@ -382,8 +342,8 @@ generic (kernels / inference / common) -> 具体 family : forbidden
 weights / quantization -> 具体 family       : forbidden（models/ の include 不可）
 Qwen35 model -> Qwen35 runtime             : forbidden
 Qwen35 kernels -> Qwen35 runtime           : forbidden
-Qwen35 <-> Qwen35 MoE                      : forbidden（互いに名指ししない）
-common/qwen_hybrid -> 具体 family           : forbidden
+Qwen35 <-> Qwen4                           : forbidden（互いに名指し・link しない）
+models/common -> 具体 family / Qwen 固有記号 : forbidden
 apps/compute -> 具体 family / LoadedModel  : forbidden
 apps/compute -> Executor / TP rank / HIP   : forbidden
 engine -> 具体 family                       : forbidden
@@ -400,16 +360,14 @@ serving schema を参照しない。MTP は `shelf_mtp`（`shelf::runtime::mtp`�
 新しい family 固有処理を engine に足さず、models または共通 runtime 側へ置く。
 
 `cmake/targets.cmake` の `target_link_libraries` も同じ test が token 単位で読み、
-dense / MoE の直接 link、`shelf_qwen_hybrid` の family link、`shelf_weights` /
-`shelf_runtime` の family link を拒否する。両 family が `shelf_qwen_hybrid` を
-link することも固定する。
+`shelf_qwen35` と `shelf_qwen4` の相互 link、`shelf_model_common` の family link、`shelf_weights` /
+`shelf_runtime` の family link、および廃止済み `shelf_qwen_hybrid` / `shelf_qwen_backbone` の再出現を拒否する。
 
 - `include/shelf/runtime/**` と `src/shelf/runtime/**` は
   具体 family を参照しない（`qwen35` / `Qwen35` / `shelf/models/qwen35` /
-  `shelf/models/qwen` が存在しない）。
-  `shelf/models/common/qwen_hybrid` と family 中立 interface は参照してよい
+  `shelf/models/qwen` / `qwen_hybrid` / `QwenHybrid` が存在しない）
 - `include/shelf/kernels/**` / `inference/**` / `models/common/**` も
-  同様に `qwen35` / `Qwen35` / `shelf/models/qwen` を含まない
+  同様に具体 family を参照せず、`models/common/**` のコードには `qwen` / `Qwen` / `ple_` / `qsa_` / `hyper_connection` / `gdn_` を含めない
 - `include/shelf/weights/**` と `src/shelf/weights/**` も
   具体 family を一切参照しない（model 非依存の weight loader）
 - `quantization/manifest/**` / `bundle/**` / `codec/**` / `core/**` / `io/**` は
@@ -462,7 +420,7 @@ safetensors checkpoint をどの契約で読むかは、宣言と構造の別々
 
 | 決めること | キー | 実装 |
 | --- | --- | --- |
-| この build が実装するアーキテクチャか | root の `model_type` | `shelf::qwen_hybrid::check_config_identity`。受理集合は `supported_model_identities()`（ビルド時固定の allowlist） |
+| この build が実装するアーキテクチャか | root の `model_type` | `shelf::models::check_config_identity`。受理集合は `supported_model_identities()`（ビルド時固定の allowlist） |
 | family（FFN の形 / attention の形 / identity） | `text_config.num_experts` と config 構造 | 各 family の config reader と `shelf::models::load_model_weights` / `probe_model_dir` |
 
 - gate の入力は root の `model_type` だけである。`text_config.model_type` は
@@ -471,8 +429,8 @@ safetensors checkpoint をどの契約で読むかは、宣言と構造の別々
   `text_config.model_type` と `architectures` を診断として添えるが、判定には使わない
 - gate は拒否専用である。集合外・宣言無しは `Status::unsupported` を返すだけで、
   identity が code path を選択しない。ここから仮想ディスパッチや registry は生まれない
-- config を読む入口（`read_qwen_hybrid_config` / `read_declared_num_experts` /
-  `read_qwen35_rope_parameters`）はすべて gate を先に通るので、未対応アーキテクチャは
+- config を読む入口（`read_qwen35_text_config` / `read_qwen4_text_config` /
+  `read_rope_parameters`）はすべて gate を先に通るので、未対応アーキテクチャは
   tensor 名探索や rope 解析の失敗ではなく、名指しの拒否として現れる
 - dense reader は routed-expert identity を拒否するが、これは `intermediate_size` と
   `num_experts` の検査の後の backstop である（宣言より構造が正本）

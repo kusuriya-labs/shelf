@@ -2,8 +2,8 @@
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/kernels/arch/ple/ple_gather.h>
-#include <shelf/models/common/qwen_backbone/ple/input.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/input.h>
+#include <shelf/models/qwen4/ple/table.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/quantization/ngram/ngram.h>
@@ -402,7 +402,7 @@ void write_fp8_fixture(const fs::path& dir,
         << nlohmann::json{{"weight_map", weight_map}}.dump();
 }
 
-void verify_table_gpu_vs_cpu(const shelf::qwen_backbone::PleTable& table,
+void verify_table_gpu_vs_cpu(const shelf::qwen4::PleTable& table,
                              const std::vector<std::int32_t>& prefix,
                              const std::vector<std::int32_t>& tokens,
                              hipStream_t stream,
@@ -457,9 +457,9 @@ void verify_table_gpu_vs_cpu(const shelf::qwen_backbone::PleTable& table,
     (void)hipHostFree(row_ids_host);
 }
 
-void verify_shared_mapping(const fs::path& dir, const shelf::qwen_backbone::PleGeometry& geom,
+void verify_shared_mapping(const fs::path& dir, const shelf::qwen4::PleGeometry& geom,
                            hipStream_t stream) {
-    using shelf::qwen_backbone::PleTable;
+    using shelf::qwen4::PleTable;
     const int fd = ::memfd_create("shelf_ple_table", MFD_CLOEXEC);
     check(fd >= 0, "create shared table");
     if (fd < 0) return;
@@ -493,7 +493,7 @@ void verify_shared_mapping(const fs::path& dir, const shelf::qwen_backbone::PleG
           "no private table allocation or leaked shared resources");
 }
 
-void verify_oob_row_ids_zero(const shelf::qwen_backbone::PleTable& table,
+void verify_oob_row_ids_zero(const shelf::qwen4::PleTable& table,
                              hipStream_t stream,
                              const char* label) {
     const std::size_t hc = table.head_count();
@@ -533,12 +533,12 @@ void verify_oob_row_ids_zero(const shelf::qwen_backbone::PleTable& table,
     (void)hipHostFree(row_ids_host);
 }
 
-void verify_device_history(const std::shared_ptr<const shelf::qwen_backbone::PleTable>& table,
+void verify_device_history(const std::shared_ptr<const shelf::qwen4::PleTable>& table,
                            hipStream_t stream) {
     using namespace shelf;
     constexpr uint32_t count = 8u;
     const uint32_t heads = table->head_count();
-    auto rt = qwen_backbone::PleInputRuntime::create(table, heads * table->row_width());
+    auto rt = qwen4::PleInputRuntime::create(table, heads * table->row_width());
     std::vector<int32_t> history(65539u, 17);
     history[65536] = 42;
     history[65537] = 19;
@@ -600,14 +600,14 @@ void verify_device_history(const std::shared_ptr<const shelf::qwen_backbone::Ple
     if (ds) (void)hipFree(ds);
 }
 
-void verify_hip_graph_replay(const std::shared_ptr<const shelf::qwen_backbone::PleTable>& table,
+void verify_hip_graph_replay(const std::shared_ptr<const shelf::qwen4::PleTable>& table,
                              hipStream_t stream) {
     const std::uint32_t hc = table->head_count();
     const std::uint32_t rw = table->row_width();
     const std::uint32_t hidden = hc * rw;
     for (const std::uint32_t m : {1u, 16u, 48u}) {
-        auto rt_cpu = shelf::qwen_backbone::PleInputRuntime::create(table, hidden);
-        auto rt_gpu = shelf::qwen_backbone::PleInputRuntime::create(table, hidden);
+        auto rt_cpu = shelf::qwen4::PleInputRuntime::create(table, hidden);
+        auto rt_gpu = shelf::qwen4::PleInputRuntime::create(table, hidden);
         void* row_ids_host = nullptr;
         void* row_ids_dev = nullptr;
         check(hipHostMalloc(&row_ids_host, static_cast<std::size_t>(m) * hc * sizeof(std::uint64_t),
@@ -730,10 +730,10 @@ int main() {
             const fs::path dir = root / (profile + "_" + std::to_string(dim));
             write_ngram_fixture(dir, sizes, dim, profile);
             auto geom = shelf::qwen4::make_qwen4_ple_geometry(cfg).value();
-            auto loaded = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+            auto loaded = shelf::qwen4::PleTable::load(dir.string(), geom);
             check(loaded.ok(), "load ngram fixture");
             if (!loaded.ok()) continue;
-            auto table = std::make_shared<const shelf::qwen_backbone::PleTable>(loaded.release());
+            auto table = std::make_shared<const shelf::qwen4::PleTable>(loaded.release());
             const std::vector<std::int32_t> oob_tokens = {
                 -1, INT_MIN, INT_MAX, 0, 42, 42, 127, 999999, 1, 2, 3, 42, -99999};
             verify_table_gpu_vs_cpu(*table, {}, oob_tokens, stream, "ngram oob/eos");
@@ -765,11 +765,11 @@ int main() {
         const fs::path dir = root / ("fp8_" + std::to_string(dim));
         write_fp8_fixture(dir, cfg, dim);
         auto geom = shelf::qwen4::make_qwen4_ple_geometry(cfg).value();
-        auto loaded = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        auto loaded = shelf::qwen4::PleTable::load(dir.string(), geom);
         verify_shared_mapping(dir, geom, stream);
         check(loaded.ok(), "load fp8 fixture");
         if (loaded.ok()) {
-            auto shared = std::make_shared<const shelf::qwen_backbone::PleTable>(loaded.release());
+            auto shared = std::make_shared<const shelf::qwen4::PleTable>(loaded.release());
             verify_device_history(shared, stream);
             const auto& table = *shared;
             const std::vector<std::int32_t> tokens = {-1, 0, 42, 1, 2, 3, INT_MAX, 50, 51, 52};
@@ -778,7 +778,7 @@ int main() {
             const auto expected = table.gather_bf16_batch({}, tokens);
             for (const auto key : {"SHELF_PLE_PREFAULT", "SHELF_PLE_HOT_CACHE_GIB", "SHELF_PLE_GPU_GATHER"}) {
                 setenv(key, std::strcmp(key, "SHELF_PLE_HOT_CACHE_GIB") == 0 ? "1" : "0", 1);
-                auto fallback = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+                auto fallback = shelf::qwen4::PleTable::load(dir.string(), geom);
                 unsetenv(key);
                 check(fallback.ok() && !fallback.value().gpu_gather_ready(), "FP8 CPU fallback");
                 if (!fallback.ok()) continue;
@@ -805,7 +805,7 @@ int main() {
         const fs::path dir = root / "ngram4_128";
 
         setenv("SHELF_PLE_GPU_GATHER", "0", 1);
-        auto disabled = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        auto disabled = shelf::qwen4::PleTable::load(dir.string(), geom);
         check(disabled.ok() && !disabled.value().gpu_gather_ready() &&
                   disabled.value().prefaulted(),
               "SHELF_PLE_GPU_GATHER=0 disables gpu gather");
@@ -817,7 +817,7 @@ int main() {
             for (const auto failure : {MappingFailure::Register, MappingFailure::GetPointer,
                                        MappingFailure::Descriptor}) {
                 mapping_failure = failure;
-                auto table = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+                auto table = shelf::qwen4::PleTable::load(dir.string(), geom);
                 mapping_failure = MappingFailure::None;
                 check(table.ok() && !table.value().gpu_gather_ready() && registrations == 0,
                       "failed mapping restores original table");
@@ -828,7 +828,7 @@ int main() {
                                   rows.value().size() * sizeof(shelf::bf16_t)) == 0,
                       "mapping failure CPU rows bit-exact");
             }
-            auto enabled = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+            auto enabled = shelf::qwen4::PleTable::load(dir.string(), geom);
             check(enabled.ok() && enabled.value().gpu_gather_ready(),
                   "re-enabled gpu gather loads");
             if (enabled.ok()) {
@@ -844,14 +844,14 @@ int main() {
         }
 
         setenv("SHELF_PLE_PREFAULT", "0", 1);
-        auto no_prefault = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        auto no_prefault = shelf::qwen4::PleTable::load(dir.string(), geom);
         check(no_prefault.ok() && !no_prefault.value().gpu_gather_ready() &&
                   !no_prefault.value().prefaulted(),
               "SHELF_PLE_PREFAULT=0 disables gpu gather");
         unsetenv("SHELF_PLE_PREFAULT");
 
         setenv("SHELF_PLE_HOT_CACHE_GIB", "0.001", 1);
-        auto hot_cache = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        auto hot_cache = shelf::qwen4::PleTable::load(dir.string(), geom);
         check(hot_cache.ok() && !hot_cache.value().gpu_gather_ready() &&
                   !hot_cache.value().prefaulted(),
               "hot cache disables gpu gather");
@@ -879,7 +879,7 @@ int main() {
             check(hipSetDevice(0) == hipSuccess, "set dev 0");
             const int regs_before = registrations;
             const int allocs_before = pinned_table_allocs;
-            auto loaded = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+            auto loaded = shelf::qwen4::PleTable::load(dir.string(), geom);
             check(loaded.ok(), "load ngram4_160_multi");
             if (loaded.ok()) {
                 const auto& table = loaded.value();
@@ -1032,7 +1032,7 @@ int main() {
         write_ngram_fixture(dir, sizes, 128u, "ngram4");
         auto geom = shelf::qwen4::make_qwen4_ple_geometry(cfg).value();
         const int attempts = large_attempts;
-        auto loaded = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        auto loaded = shelf::qwen4::PleTable::load(dir.string(), geom);
         check(loaded.ok() && loaded.value().gpu_gather_ready() && large_attempts == attempts + 1 &&
               registrations == 0, "large ngram table uses pinned allocation");
         verify_shared_mapping(dir, geom, stream);
@@ -1040,7 +1040,7 @@ int main() {
             verify_table_gpu_vs_cpu(loaded.value(), {42, 7}, {1, 2, 3, 42}, stream, "ngram4 >=2MiB pinned");
         }
         mapping_failure = MappingFailure::TableMalloc;
-        auto fallback_reg = shelf::qwen_backbone::PleTable::load(dir.string(), geom);
+        auto fallback_reg = shelf::qwen4::PleTable::load(dir.string(), geom);
         mapping_failure = MappingFailure::None;
         check(hipGetLastError() == hipSuccess && large_attempts == attempts + 2 && registrations == 1,
               "OOM avoids duplicate allocation and clears HIP error");
