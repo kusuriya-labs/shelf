@@ -1,9 +1,9 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/inference/prefix/paged_radix_pool.h>
+#include <shelf/components/prefix/paged_radix_pool.h>
 #include <shelf/models/mistral5/config.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <array>
 #include <cstdint>

@@ -104,23 +104,23 @@ set_target_properties(shelf_head_screen PROPERTIES POSITION_INDEPENDENT_CODE ON)
 shelf_set_hip_archs(shelf_head_screen)
 
 add_library(shelf_spec_budget STATIC
-    src/shelf/runtime/speculative_budget.cpp
-    src/shelf/runtime/spec_dyn_k.cpp
+    src/shelf/components/spec/speculative_budget.cpp
+    src/shelf/components/spec/spec_dyn_k.cpp
 )
 target_compile_features(shelf_spec_budget PRIVATE cxx_std_20)
 target_include_directories(shelf_spec_budget PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_options(shelf_spec_budget PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
-add_library(shelf_spec_coupling STATIC src/shelf/runtime/spec_sampling_coupling.cpp)
+add_library(shelf_spec_coupling STATIC src/shelf/components/spec/spec_sampling_coupling.cpp)
 target_compile_features(shelf_spec_coupling PRIVATE cxx_std_20)
 target_include_directories(shelf_spec_coupling PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(shelf_spec_coupling PUBLIC shelf_core hip::host)
 target_compile_options(shelf_spec_coupling PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 add_library(shelf_logit_processors STATIC
-    src/shelf/runtime/logit_processor.cpp
-    src/shelf/runtime/logit_bias.cpp
-    src/shelf/runtime/ja_langmix_guard.cpp
+    src/shelf/components/sampling/logit_processor.cpp
+    src/shelf/components/sampling/logit_bias.cpp
+    src/shelf/components/sampling/ja_langmix_guard.cpp
 )
 target_compile_features(shelf_logit_processors PRIVATE cxx_std_20)
 target_include_directories(shelf_logit_processors PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -129,8 +129,8 @@ target_link_libraries(shelf_logit_processors PUBLIC shelf_core shelf_gpu hip::ho
 target_compile_options(shelf_logit_processors PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 add_library(shelf_prefix_radix STATIC
-    src/shelf/inference/prefix/prefix_retention.cpp
-    src/shelf/inference/prefix/paged_radix_pool.cpp
+    src/shelf/components/prefix/prefix_retention.cpp
+    src/shelf/components/prefix/paged_radix_pool.cpp
 )
 target_compile_features(shelf_prefix_radix PRIVATE cxx_std_20)
 target_include_directories(shelf_prefix_radix PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -138,8 +138,8 @@ target_link_libraries(shelf_prefix_radix PUBLIC shelf_core)
 target_compile_options(shelf_prefix_radix PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 add_library(shelf_tp_host STATIC
-    src/shelf/runtime/tp/rank_worker_pool.cpp
-    src/shelf/runtime/tp/pcie_topology.cpp
+    src/shelf/components/tp/rank_worker_pool.cpp
+    src/shelf/components/tp/pcie_topology.cpp
 )
 target_compile_features(shelf_tp_host PRIVATE cxx_std_20)
 target_include_directories(shelf_tp_host PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -691,7 +691,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     shelf_qwen4
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/multi_req_batch_abi.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/mcu_batch_lm_head.hip"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h"
@@ -705,7 +705,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_m16_megakernel.hip
     shelf_qwen4
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/multi_req_batch_abi.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
@@ -727,8 +727,8 @@ shelf_embed_gpu_mcu_worker_hsaco(
     src/shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_draft.hip
     shelf_qwen4
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/shadow_ngram.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/shadow_ngram.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"

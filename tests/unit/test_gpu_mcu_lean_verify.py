@@ -58,7 +58,7 @@ def _extract_int(path: Path, pattern: str) -> int:
 
 
 def parse_generated_mcu_constants() -> dict[str, int]:
-    generated = REPO_ROOT / "include/shelf/runtime/gpu_mcu/generated/verified_control_plane.h"
+    generated = REPO_ROOT / "include/shelf/components/gpu_mcu/generated/verified_control_plane.h"
     text = _cpp_source(generated)
     values = re.findall(
         r"inline constexpr (?:std::)?u?int(?:32|64)_t\s+(kVerified\w+)\s*=\s*"
@@ -77,11 +77,11 @@ def parse_cpp_mcu_constants() -> dict[str, int]:
     def generated_value(name: str) -> int:
         return generated["kVerified" + name[1:]]
 
-    mcu_chain_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h"
-    micro_fsm_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
-    fsm_contract_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/fsm_contract.h"
-    cu_partition_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/infrastructure/cu_partition.h"
-    p2p_contract_h = REPO_ROOT / "include/shelf/runtime/tp/p2p_protocol_contract.h"
+    mcu_chain_h = REPO_ROOT / "include/shelf/components/gpu_mcu/infrastructure/mcu_chain.h"
+    micro_fsm_h = REPO_ROOT / "include/shelf/components/gpu_mcu/execution/micro_fsm.h"
+    fsm_contract_h = REPO_ROOT / "include/shelf/components/gpu_mcu/execution/fsm_contract.h"
+    cu_partition_h = REPO_ROOT / "include/shelf/components/gpu_mcu/infrastructure/cu_partition.h"
+    p2p_contract_h = REPO_ROOT / "include/shelf/components/tp/p2p_protocol_contract.h"
 
     for header, names in (
         (mcu_chain_h, ["McuChainRecOffset", "McuChainRecBytes", "McuChainRecAlign"]),
@@ -134,7 +134,7 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
     """Static checks that run on any CPU host even without `lean`/`lake`."""
 
     def test_codegen_source_digests(self) -> None:
-        header = REPO_ROOT / "include/shelf/runtime/gpu_mcu/generated/verified_control_plane.h"
+        header = REPO_ROOT / "include/shelf/components/gpu_mcu/generated/verified_control_plane.h"
         entries = re.findall(r"^//   (formal/gpu_mcu/\S+\.lean)  ([0-9a-f]{64})$",
                              header.read_text(), re.M)
         self.assertIn("formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean", dict(entries))
@@ -156,7 +156,7 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
                     _extract_int(header, pattern)
 
     def test_cpp_and_lean_constants_match(self) -> None:
-        header = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
+        header = REPO_ROOT / "include/shelf/components/gpu_mcu/execution/micro_fsm.h"
         self.assertEqual(re.findall(r"^\s*constexpr\s+uint32_t\s+kMcuMaxKernargSlots\s*=\s*(\w+);\s*$",
                                     _cpp_source(header), re.M), ["kMcuMaxNodes"])
         cpp_consts = parse_cpp_mcu_constants()

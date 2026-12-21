@@ -5,7 +5,7 @@
 #include <shelf/kernels/fused/exl3/grouped.h>
 #include <shelf/kernels/fused/moe/combine.h>
 #include <shelf/kernels/fused/moe/router.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/runtime/program/moe_plan_scratch.h>
 
 #include <algorithm>

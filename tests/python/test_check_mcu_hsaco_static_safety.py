@@ -335,7 +335,7 @@ amdhsa.kernels:
         )
 
     def test_mtp_forward_branch_preserves_region_seq(self):
-        src = (ROOT / "src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h").read_text()
+        src = (ROOT / "src/shelf/components/gpu_mcu/execution/detail/micro_fsm_run_once.h").read_text()
         branch = src[src.index("node.flags & kMcuNodeMtpLoopBranch"):]
         branch = branch[:branch.index("continue;")]
         self.assertEqual(branch.count("ctx.region_seq ="), 1)

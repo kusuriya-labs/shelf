@@ -1,5 +1,5 @@
-#include <shelf/runtime/spec_dyn_k.h>
-#include <shelf/runtime/spec_stats.h>
+#include <shelf/components/spec/spec_dyn_k.h>
+#include <shelf/components/spec/spec_stats.h>
 
 #include <cmath>
 #include <cstdint>

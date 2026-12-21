@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/runtime/batch/device_batch_context.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/presence_penalty.h>
 
 #include <hip/hip_runtime.h>

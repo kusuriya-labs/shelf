@@ -462,6 +462,23 @@ void check_family_include_graph(const fs::path& root) {
             ++context.passed;
         }
     }
+    for (const auto& dir : {root / "include/shelf/components",
+                            root / "src/shelf/components"}) {
+        for (const auto& file : scan(dir)) {
+            for (const auto& header : included_paths(read_file(file))) {
+                const bool bad_runtime = header.rfind("shelf/runtime/", 0) == 0;
+                const bool bad_engine = header.rfind("shelf/engine/", 0) == 0;
+                const bool bad_models = header.rfind("shelf/models/", 0) == 0;
+                const bool bad_inference =
+                    header.rfind("shelf/inference/", 0) == 0 &&
+                    header != "shelf/inference/scheduling/sampling_params.h";
+                if (bad_runtime || bad_engine || bad_models || bad_inference) {
+                    fail(file.string() + " (components layer) includes forbidden " + header);
+                }
+            }
+            ++context.passed;
+        }
+    }
 }
 
 void check_removed_family_surfaces(const fs::path& root) {

@@ -108,7 +108,7 @@ RE_REG = re.compile(r"\b([vs])(\d+)\b|\b([vs])\[(\d+):(\d+)\]")
 BARRIER_OPS = frozenset({"s_barrier", "s_barrier_signal", "s_barrier_wait"})
 
 COOP_ELF_SOURCES = (
-    "src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip",
+    "src/shelf/components/gpu_mcu/execution/micro_fsm.hip",
     "src/shelf/kernels/fused/qwen4_35b/megakernel.hip",
     "src/shelf/kernels/fused/qwen4_35b/verify_megakernel.hip",
     "src/shelf/kernels/fused/qwen4_flashnext/megakernel.hip",

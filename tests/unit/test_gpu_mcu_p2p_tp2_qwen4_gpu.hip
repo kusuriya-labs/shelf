@@ -2,7 +2,7 @@
 
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/gpu/scoped_device.h>
-#include <shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.h>
+#include <shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.h>
 #include <shelf/runtime/tp/tp_transports.h>
 
 #include <hip/hip_runtime.h>

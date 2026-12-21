@@ -16,7 +16,7 @@ import sys
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-HEADER_REL = Path("include/shelf/runtime/gpu_mcu/generated/verified_control_plane.h")
+HEADER_REL = Path("include/shelf/components/gpu_mcu/generated/verified_control_plane.h")
 ALLOWED_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
 
 

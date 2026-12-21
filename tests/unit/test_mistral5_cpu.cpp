@@ -16,8 +16,8 @@
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
-#include <shelf/runtime/spec_sampling_coupling.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/spec_sampling_coupling.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <nlohmann/json.hpp>
 

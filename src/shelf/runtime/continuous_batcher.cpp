@@ -1,6 +1,6 @@
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_options.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <shelf/inference/execution/selectors/gdn_conv_selector.h>
 #include <shelf/inference/execution/selectors/gdn_recurrence_selector.h>

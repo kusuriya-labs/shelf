@@ -1,8 +1,8 @@
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/kernels/fused/detail/qsa_common.h>
 #if defined(SHELF_GPU_MCU_HSACO)
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 #endif
 
 #include <hip/hip_bf16.h>

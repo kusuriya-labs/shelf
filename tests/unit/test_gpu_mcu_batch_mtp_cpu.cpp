@@ -1,8 +1,8 @@
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
-#include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/spec_sampling_coupling.h>
+#include <shelf/components/gpu_mcu/execution/shadow_ngram.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/spec/spec_sampling_coupling.h>
 
 #include <array>
 #include <atomic>

@@ -2,9 +2,9 @@
 #include <shelf/inference/execution/moe_dispatch.h>
 #include <utility>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
-#include <shelf/runtime/gpu_mcu/mcu_policy.h>
-#include <shelf/runtime/tp/p2p_protocol_contract.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/components/gpu_mcu/mcu_policy.h>
+#include <shelf/components/tp/p2p_protocol_contract.h>
 #include <shelf/kernels/fused/looped_qwen.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/runtime/stream_bridge.h>
@@ -18,7 +18,7 @@
 #include <shelf/runtime/exl3_dense_workspace.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 #include <shelf/kernels/optimized/sampling.h>
-#include <shelf/runtime/spec_sampling_coupling.h>
+#include <shelf/components/spec/spec_sampling_coupling.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/core/gpu/cleanup.h>

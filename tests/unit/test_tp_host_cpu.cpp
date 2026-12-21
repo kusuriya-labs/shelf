@@ -1,6 +1,6 @@
-#include <shelf/runtime/tp/abortable_barrier.h>
-#include <shelf/runtime/tp/pcie_topology.h>
-#include <shelf/runtime/tp/rank_worker_pool.h>
+#include <shelf/components/tp/abortable_barrier.h>
+#include <shelf/components/tp/pcie_topology.h>
+#include <shelf/components/tp/rank_worker_pool.h>
 
 #include <atomic>
 #include <cstdint>

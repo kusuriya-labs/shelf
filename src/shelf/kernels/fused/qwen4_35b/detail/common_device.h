@@ -1,5 +1,5 @@
 #pragma once
-#include <shelf/runtime/tp/p2p_protocol_contract.h>
+#include <shelf/components/tp/p2p_protocol_contract.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/fused/detail/qsa_common.h>
 #include <shelf/kernels/fused/detail/rotg4_common.h>

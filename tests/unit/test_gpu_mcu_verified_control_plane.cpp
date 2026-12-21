@@ -1,4 +1,4 @@
-#include <shelf/runtime/gpu_mcu/generated/verified_control_plane.h>
+#include <shelf/components/gpu_mcu/generated/verified_control_plane.h>
 
 #include <cstdint>
 

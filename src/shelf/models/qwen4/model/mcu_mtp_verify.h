@@ -3,7 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_json_dfa.h>
 #include <shelf/runtime/program/program.h>
 #include <hip/hip_runtime.h>
 

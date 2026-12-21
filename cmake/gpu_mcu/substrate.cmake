@@ -33,9 +33,9 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
             -o "${_hsaco}"
         DEPENDS
             "${CMAKE_SOURCE_DIR}/${source}"
-            "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/generated/verified_control_plane.h"
-            "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h"
-            "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h"
+            "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/generated/verified_control_plane.h"
+            "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/mcu_chain.h"
+            "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/workers/moe_exl3_abi.h"
             ${ARGN}
         VERBATIM)
     add_custom_command(
@@ -52,26 +52,26 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
 endfunction()
 
 add_library(shelf_gpu_mcu STATIC
-    src/shelf/runtime/gpu_mcu/infrastructure/aql.hip
-    src/shelf/runtime/gpu_mcu/infrastructure/cu_partition.hip
-    src/shelf/runtime/gpu_mcu/infrastructure/worker_runtime.hip
-    src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
-    src/shelf/runtime/gpu_mcu/execution/persistent_session.hip
-    src/shelf/runtime/gpu_mcu/p2p/p2p_ring_setup.hip
-    src/shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.hip
-    src/shelf/runtime/gpu_mcu/mcu_policy.cpp
-    src/shelf/runtime/gpu_mcu/infrastructure/wall_clock.cpp
-    src/shelf/runtime/gpu_mcu/infrastructure/worker_image.cpp
+    src/shelf/components/gpu_mcu/infrastructure/aql.hip
+    src/shelf/components/gpu_mcu/infrastructure/cu_partition.hip
+    src/shelf/components/gpu_mcu/infrastructure/worker_runtime.hip
+    src/shelf/components/gpu_mcu/execution/micro_fsm.hip
+    src/shelf/components/gpu_mcu/execution/persistent_session.hip
+    src/shelf/components/gpu_mcu/p2p/p2p_ring_setup.hip
+    src/shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.hip
+    src/shelf/components/gpu_mcu/mcu_policy.cpp
+    src/shelf/components/gpu_mcu/infrastructure/wall_clock.cpp
+    src/shelf/components/gpu_mcu/infrastructure/worker_image.cpp
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
     probe_worker
-    src/shelf/runtime/gpu_mcu/infrastructure/worker_probe.hip
+    src/shelf/components/gpu_mcu/infrastructure/worker_probe.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/worker_image.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/completion.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/device_completion.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/fsm_worker.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/worker_image.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/completion.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/device_completion.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/fsm_worker.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
@@ -154,11 +154,11 @@ shelf_embed_gpu_mcu_worker_hsaco(
     src/shelf/kernels/optimized/linear/head_screen.hip
     shelf_gpu_mcu
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/linear/head_screen.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_abi.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_presence_penalty.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_dry.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_presence_penalty.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_dry.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_json_dfa.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
@@ -177,31 +177,31 @@ shelf_embed_gpu_mcu_worker_hsaco(
 
 shelf_embed_gpu_mcu_worker_hsaco(
     micro_fsm
-    src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
+    src/shelf/components/gpu_mcu/execution/micro_fsm.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/infrastructure/aql.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/shadow_ngram.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/fsm_contract.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/mcu_log.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_kernarg.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_in_wgp_router.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_control.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_abi.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_presence_penalty.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_dry.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/aql.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/micro_fsm.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/shadow_ngram.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/fsm_contract.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/components/gpu_mcu/execution/detail/mcu_log.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/components/gpu_mcu/execution/detail/micro_fsm_kernarg.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/components/gpu_mcu/execution/detail/micro_fsm_in_wgp_router.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/components/gpu_mcu/execution/detail/micro_fsm_run_once.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/components/gpu_mcu/execution/detail/micro_fsm_control.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_presence_penalty.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_dry.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_json_dfa.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
     p2p_allreduce_mcu
-    src/shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.hip
+    src/shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.hip
     shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/p2p/p2p_barrier_abi.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/tp/p2p_protocol_contract.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/p2p/p2p_barrier_abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/tp/p2p_protocol_contract.h"
 )
 
 function(shelf_generate_gpu_mcu_image_list)
@@ -211,7 +211,7 @@ function(shelf_generate_gpu_mcu_image_list)
 endfunction()
 cmake_language(DEFER CALL shelf_generate_gpu_mcu_image_list)
 
-set_source_files_properties(src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip
+set_source_files_properties(src/shelf/components/gpu_mcu/execution/micro_fsm.hip
     PROPERTIES COMPILE_OPTIONS "-Os")
 target_compile_features(shelf_gpu_mcu PRIVATE cxx_std_20)
 target_include_directories(shelf_gpu_mcu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

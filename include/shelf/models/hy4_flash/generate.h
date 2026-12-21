@@ -1,6 +1,6 @@
 #pragma once
 #include <shelf/models/hy4_flash/residency.h>
-#include <shelf/runtime/spec_dyn_k.h>
+#include <shelf/components/spec/spec_dyn_k.h>
 #include <functional>
 #include <memory>
 #include <optional>

@@ -1,7 +1,7 @@
 #include "support/test_harness.h"
 
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 
 #include <algorithm>
 #include <array>

@@ -4,12 +4,12 @@
 #include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
 #include <shelf/runtime/batch/device_batch_context.h>
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_abi.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_abi.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 
 #include <algorithm>
 #include <chrono>

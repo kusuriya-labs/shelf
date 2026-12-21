@@ -3,8 +3,8 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/residency.h>
-#include <shelf/runtime/tp/abortable_barrier.h>
-#include <shelf/runtime/tp/rank_worker_pool.h>
+#include <shelf/components/tp/abortable_barrier.h>
+#include <shelf/components/tp/rank_worker_pool.h>
 
 #include <array>
 #include <cstdint>

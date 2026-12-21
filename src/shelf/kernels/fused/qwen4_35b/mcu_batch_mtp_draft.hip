@@ -1,6 +1,6 @@
 #include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
-#include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/components/gpu_mcu/execution/shadow_ngram.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
@@ -8,7 +8,7 @@
 #include <shelf/quantization/codec/e4m3_detail.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #if defined(SHELF_GPU_MCU_HSACO)
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
 #endif
 #include "detail/common_device.h"
 #include "detail/mcu_exl3_dotm.h"

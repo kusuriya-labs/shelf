@@ -2,13 +2,13 @@
 
 #include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
 #include <shelf/models/qwen4/model/mcu_worker_images.h>
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 
 #include <hip/hip_runtime.h>
 

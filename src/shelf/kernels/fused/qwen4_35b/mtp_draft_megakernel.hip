@@ -1,7 +1,7 @@
 #include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
 #if defined(SHELF_GPU_MCU_HSACO)
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
 #endif
 #include "detail/common_device.h"
 #include "detail/mcu_exl3_dotm.h"

@@ -2,7 +2,7 @@
 #include <shelf/models/hy4_flash/decoder.h>
 #include <shelf/kernels/fused/detail/radix_select.h>
 #include <shelf/models/hy4_flash/generate.h>
-#include <shelf/runtime/spec_sampling_coupling.h>
+#include <shelf/components/spec/spec_sampling_coupling.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <algorithm>

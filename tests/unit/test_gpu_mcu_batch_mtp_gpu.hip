@@ -1,13 +1,13 @@
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/shadow_ngram.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 
 #include <hip/hip_runtime.h>

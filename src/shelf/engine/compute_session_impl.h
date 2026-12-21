@@ -13,7 +13,7 @@
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/local_runtime.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/tp/parallel_topology.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/tensor_parallel.h>

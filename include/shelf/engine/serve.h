@@ -9,7 +9,7 @@
 #include <shelf/inference/scheduling/schedule_plan.h>
 #include <shelf/inference/scheduling/kv_capacity_manager.h>
 #include <shelf/inference/scheduling/kv_banker.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <cstddef>
 #include <cstdint>

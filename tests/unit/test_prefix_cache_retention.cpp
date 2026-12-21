@@ -1,5 +1,5 @@
 #include <shelf/inference/prefix/prefix_kv_cache.h>
-#include <shelf/inference/prefix/prefix_retention.h>
+#include <shelf/components/prefix/prefix_retention.h>
 
 #include <algorithm>
 #include <cstdint>

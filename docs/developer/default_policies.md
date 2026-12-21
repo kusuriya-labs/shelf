@@ -71,7 +71,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 各既定値は以下のソースファイルで定義されている。既定値を変更する際は該当箇所と本表を必ず同期すること。
 
 - **Verify 行数予算 (`auto_verify_budget`)・自動 AR フォールバック（MTP `B < 2 * active_sessions`、DFlash2 `B < 3 * active_sessions`）・`SpecBudgetPolicy`**:
-  - `src/shelf/runtime/speculative_budget.cpp`（`default_mtp_auto_verify_budget`・`default_dflash2_auto_verify_budget`・`default_dfly2_auto_verify_budget`・`spec_auto_ar_fallback_triggered`）
+  - `src/shelf/components/spec/speculative_budget.cpp`（`default_mtp_auto_verify_budget`・`default_dflash2_auto_verify_budget`・`default_dfly2_auto_verify_budget`・`spec_auto_ar_fallback_triggered`）
   - `src/shelf/engine/serve.hip`（`auto_verify_budget`・`mtp_effective_verify_budget`）
   - `src/shelf/runtime/continuous_batcher.cpp`・`src/shelf/runtime/dflash2_spec_decoder.cpp`（DFlash2 予算適用・`pure_decode_mode` AR フォールバック・自動リシード復帰）
   - `src/shelf/models/hy4_flash/generate.hip`（DFly2 `Hy4GroupedPlan::max_rows = 192` 適用）
@@ -91,8 +91,8 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 - **2 カーネル・64-CU 並列分割 Top-K および投機サンプリングカップリング (`SHELF_SPEC_SAMPLING_COUPLING`)**:
   - `include/shelf/kernels/optimized/sampling_limits.h`（`kStochasticPartitionedTopKMaxK = 64`・`kSamplingPreFilterGumbelFlag`）
   - `src/shelf/kernels/optimized/stochastic_sampling.hip`・`src/shelf/inference/execution/sampling_dispatch.hip`（2 カーネル並列分割 Top-K＋サンプリングディスパッチ）
-  - `include/shelf/runtime/spec_sampling_coupling.h`・`src/shelf/runtime/spec_sampling_coupling.cpp`（`SpecSamplingCouplingMode::Auto` 既定・`parse_spec_sampling_coupling_mode`・`spec_coupling_active_for_request`・`target_row_needs_pre_filter_gumbel`）
-  - `src/shelf/runtime/executor.hip`・`src/shelf/runtime/mtp/mtp_drafter.cpp`・`src/shelf/runtime/dflash2_spec_decoder.cpp`・`src/shelf/models/hy4_flash/generate.hip`・`src/shelf/models/qwen4/model/mcu_mtp_verify.hip`・`src/shelf/models/qwen4/model/mcu_batch_mtp.hip`・`include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h`（系統別適用・GPU-MCU 連携および行単位フラグ設定）
+  - `include/shelf/components/spec/spec_sampling_coupling.h`・`src/shelf/components/spec/spec_sampling_coupling.cpp`（`SpecSamplingCouplingMode::Auto` 既定・`parse_spec_sampling_coupling_mode`・`spec_coupling_active_for_request`・`target_row_needs_pre_filter_gumbel`）
+  - `src/shelf/runtime/executor.hip`・`src/shelf/runtime/mtp/mtp_drafter.cpp`・`src/shelf/runtime/dflash2_spec_decoder.cpp`・`src/shelf/models/hy4_flash/generate.hip`・`src/shelf/models/qwen4/model/mcu_mtp_verify.hip`・`src/shelf/models/qwen4/model/mcu_batch_mtp.hip`・`include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h`（系統別適用・GPU-MCU 連携および行単位フラグ設定）
 
 ---
 

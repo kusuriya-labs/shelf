@@ -1,9 +1,9 @@
 #include "support/test_harness.h"
 
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/execution/persistent_session.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/device_completion.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/retained_packet.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/persistent_session.h>
+#include <shelf/components/gpu_mcu/infrastructure/device_completion.h>
+#include <shelf/components/gpu_mcu/infrastructure/retained_packet.h>
 
 #include <atomic>
 #include <chrono>

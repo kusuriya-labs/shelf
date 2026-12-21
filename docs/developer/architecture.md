@@ -80,6 +80,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/io/**` | `shelf` |
 | `shelf/quantization/**` | `shelf::quantization`（下位: `manifest` / `bundle` / `codec` / `fp8` / `mxfp4` / `exl3`） |
 | `shelf/weights/**` | `shelf::weights` |
+| `shelf/components/**`（sampling / prefix / tp / spec / gpu_mcu） | `shelf::runtime` / `shelf::inference::prefix` / `shelf::gpu_mcu`（薄い共通部品層） |
 | `shelf/runtime/**` | `shelf::runtime`（`dflash2` は `shelf::runtime::dflash2`、`mtp` は `shelf::runtime::mtp`、`spec` は `shelf::runtime::spec`） |
 | `shelf/kernels/**`（dflash2 を含む） | `shelf::kernel` |
 | `shelf/inference/state/**` | `shelf::state` |

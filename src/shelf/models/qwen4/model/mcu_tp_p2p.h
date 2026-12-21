@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.h>
+#include <shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.h>
 
 #include <cstdint>
 #include <string>

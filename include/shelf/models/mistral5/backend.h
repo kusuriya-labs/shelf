@@ -8,8 +8,8 @@
 #include <shelf/models/mistral5/slot_pool.h>
 #include <shelf/models/mistral5/tp_team.h>
 #include <shelf/runtime/inference_backend.h>
-#include <shelf/runtime/logit_processor.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/sampling/logit_processor.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <cstdint>
 #include <memory>

@@ -1,4 +1,4 @@
-#include <shelf/runtime/tp/p2p_protocol_contract.h>
+#include <shelf/components/tp/p2p_protocol_contract.h>
 #include <shelf/runtime/tp/tp_transports.h>
 
 #include <algorithm>

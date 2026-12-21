@@ -2,7 +2,7 @@
 
 #include <shelf/core/runtime_tuning.h>
 #include <shelf/core/status.h>
-#include <shelf/inference/prefix/prefix_retention.h>
+#include <shelf/components/prefix/prefix_retention.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/io/token_ids.h>
@@ -13,7 +13,7 @@
 #include <shelf/inference/scheduling/schedule_plan.h>
 #include <shelf/inference/scheduling/kv_capacity_manager.h>
 #include <shelf/inference/scheduling/kv_banker.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <cstddef>
 #include <cstdint>

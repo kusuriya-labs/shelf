@@ -16,7 +16,7 @@
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/spec/spec_coordinator.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 #include <shelf/core/status.h>
 #include <hip/hip_runtime.h>
 #include <array>

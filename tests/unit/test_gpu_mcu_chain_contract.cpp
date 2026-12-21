@@ -1,8 +1,8 @@
 #include "support/test_harness.h"
 
-#include <shelf/runtime/gpu_mcu/execution/fsm_contract.h>
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/execution/fsm_contract.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
 
 #include <cstdint>
 

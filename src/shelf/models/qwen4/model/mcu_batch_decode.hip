@@ -9,16 +9,16 @@
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
-#include <shelf/runtime/gpu_mcu/execution/persistent_session.h>
-#include <shelf/runtime/logit_bias.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
-#include <shelf/runtime/gpu_mcu/mcu_policy.h>
-#include <shelf/runtime/tp/p2p_protocol_contract.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_options.h>
+#include <shelf/components/gpu_mcu/execution/persistent_session.h>
+#include <shelf/components/sampling/logit_bias.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/components/gpu_mcu/mcu_policy.h>
+#include <shelf/components/tp/p2p_protocol_contract.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/runtime/request_handle.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 

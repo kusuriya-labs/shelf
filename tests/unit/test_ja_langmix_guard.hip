@@ -1,6 +1,6 @@
 #include <shelf/kernels/optimized/sampling.h>
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include "support/temp_dir.h"
 #include <hip/hip_runtime.h>
 

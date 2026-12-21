@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/models/hy4_flash/ops.h>
-#include <shelf/runtime/tp/rank_worker_pool.h>
+#include <shelf/components/tp/rank_worker_pool.h>
 
 #include <array>
 #include <exception>

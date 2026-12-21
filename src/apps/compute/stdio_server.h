@@ -2,7 +2,7 @@
 
 #include <shelf/engine/compute_session.h>
 #include <shelf/runtime/dflash2/dflash2_config.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <cstdint>
 #include <string>

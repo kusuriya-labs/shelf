@@ -1,4 +1,4 @@
-#include <shelf/runtime/logit_processor.h>
+#include <shelf/components/sampling/logit_processor.h>
 
 #include <cmath>
 #include <cstdint>

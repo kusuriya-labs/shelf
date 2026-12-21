@@ -241,18 +241,18 @@ int main() {
     scan_clean(root / "src/shelf/runtime/mtp/mtp_drafter.cpp",
                {"allocate_qsa_history", "allocate_ple_conv_history",
                 "restore_rank_qsa", "restore_rank_ple"});
-    for (const auto& file : {root / "include/shelf/runtime/logit_processor.h",
-                             root / "src/shelf/runtime/logit_processor.cpp"}) {
+    for (const auto& file : {root / "include/shelf/components/sampling/logit_processor.h",
+                             root / "src/shelf/components/sampling/logit_processor.cpp"}) {
         scan_clean(file, {"ScheduledRequest", "ScheduledBatch", "Executor",
                           "ContinuousBatcher", "shelf/models/"});
     }
-    for (const auto& file : {root / "include/shelf/inference/prefix/paged_radix_pool.h",
-                             root / "src/shelf/inference/prefix/paged_radix_pool.cpp"}) {
+    for (const auto& file : {root / "include/shelf/components/prefix/paged_radix_pool.h",
+                             root / "src/shelf/components/prefix/paged_radix_pool.cpp"}) {
         scan_clean(file, {"PagedKVPool", "GpuArena", "hipStream_t", "Executor",
                           "ContinuousBatcher", "shelf/models/"});
     }
-    for (const auto& dir : {root / "include/shelf/runtime/gpu_mcu",
-                            root / "src/shelf/runtime/gpu_mcu"}) {
+    for (const auto& dir : {root / "include/shelf/components/gpu_mcu",
+                            root / "src/shelf/components/gpu_mcu"}) {
         scan_clean(dir, {"qwen4", "Qwen4", "qwen4_35b", "shelf/kernels/fused/qwen4",
                          "mistral5", "hy4_flash"});
     }
@@ -291,6 +291,8 @@ int main() {
              root / "include/shelf/runtime/selector_types.h",
              root / "include/shelf/runtime/parallel",
              root / "src/shelf/runtime/parallel",
+             root / "include/shelf/runtime/gpu_mcu",
+             root / "src/shelf/runtime/gpu_mcu",
              root / "include/shelf/engine/inference_backend.h",
              root / "include/shelf/engine/inkling2_generation.h",
              root / "src/shelf/engine/inkling2_generation.cpp"}) {

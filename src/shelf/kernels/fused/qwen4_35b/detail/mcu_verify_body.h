@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/quantization/codec/e4m3_detail.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
 #include <hip/hip_fp8.h>
 #include "common_device.h"
 #include "mcu_exl3_dotm.h"

@@ -3,8 +3,8 @@
 #include "compute_session_impl.h"
 
 #include <shelf/models/loaded_model.h>
-#include <shelf/runtime/gpu_mcu/mcu_policy.h>
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_abi.h>
+#include <shelf/components/gpu_mcu/mcu_policy.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_abi.h>
 #include <optional>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
@@ -16,11 +16,11 @@
 #include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/runtime_request.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 #include <shelf/inference/state/paged_types.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>

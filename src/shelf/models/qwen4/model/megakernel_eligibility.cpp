@@ -1,6 +1,6 @@
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_options.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
 

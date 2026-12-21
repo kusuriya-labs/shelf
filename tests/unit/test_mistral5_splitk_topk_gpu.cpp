@@ -5,7 +5,7 @@
 #include <shelf/models/mistral5/moe.h>
 #include <shelf/models/mistral5/mtp.h>
 #include <shelf/models/mistral5/ops.h>
-#include <shelf/runtime/spec_sampling_coupling.h>
+#include <shelf/components/spec/spec_sampling_coupling.h>
 #include <shelf/models/mistral5/residency.h>
 #include <shelf/models/mistral5/tp_team.h>
 

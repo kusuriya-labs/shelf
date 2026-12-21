@@ -6,7 +6,7 @@
 #include <shelf/models/hy4_flash/checkpoint.h>
 #include <shelf/models/hy4_flash/sync.h>
 #include <shelf/models/hy4_flash/graph.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 #include <algorithm>
 #include <atomic>
 #include <future>

@@ -4,7 +4,7 @@
 
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/rotg4_far_lru.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <cstddef>
 #include <cstdint>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
 
 namespace shelf::qwen4 {
 

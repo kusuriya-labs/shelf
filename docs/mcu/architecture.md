@@ -44,7 +44,7 @@ flowchart TD
 
 ### 2.1 R9700（`gfx1201`）の資源定数とマスク粒度差
 
-GPU-MCU の対象判定 `gpu_mcu_device_props_supported`（`src/shelf/runtime/gpu_mcu/infrastructure/cu_partition.hip`）は、R9700 のハードウェア構成を前提とする（16 WGP の GPU 等は `Status::unsupported` で拒否される）。
+GPU-MCU の対象判定 `gpu_mcu_device_props_supported`（`src/shelf/components/gpu_mcu/infrastructure/cu_partition.hip`）は、R9700 のハードウェア構成を前提とする（16 WGP の GPU 等は `Status::unsupported` で拒否される）。
 
 | 定数名（`cu_partition.h`） | 値 | 意味 |
 |---|---:|---|
@@ -96,7 +96,7 @@ GPU-MCU は 2 つの CU パーティションモードを持つ。
 
 ### 3.1 AQL パケット展開と Kernarg レイアウト
 
-GPU-MCU は HSA AQL キューの 64 B パケット（`kAqlPacketBytes = 64`）をデバイスコードから直接生成する（`include/shelf/runtime/gpu_mcu/infrastructure/aql.h`, `retained_packet.h`）。
+GPU-MCU は HSA AQL キューの 64 B パケット（`kAqlPacketBytes = 64`）をデバイスコードから直接生成する（`include/shelf/components/gpu_mcu/infrastructure/aql.h`, `retained_packet.h`）。
 
 1. **テンプレート事前構成**: ホスト初期化時に各カーネルバリアントの `GpuAqlPacketTemplate` を `GpuMcuRetainedPacket`（64 B）へパックし、FSM 起動時に動的 LDS へコピーしておく。
 2. **2 段階公開プロトコル（`expand_retained_packet` / `gpu_mcu_aql_stage_retained_packet`）**:
@@ -134,7 +134,7 @@ Doorbell 発行頻度は `McuDoorbellMode` で制御できる。
 
 ### 3.3 連鎖起動（Chain Counter）による AQL Barrier 省略
 
-通常の AQL `barrier=1` は前カーネルの全ウェーブ完全終了まで次カーネルの起動を止めるため、ディスパッチ間にバブルが生じる。GPU-MCU の連鎖起動（`include/shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h`）は、AQL `barrier=0` で次カーネルを先行起動し、GPU 内の共有カウンタで依存を解決する。
+通常の AQL `barrier=1` は前カーネルの全ウェーブ完全終了まで次カーネルの起動を止めるため、ディスパッチ間にバブルが生じる。GPU-MCU の連鎖起動（`include/shelf/components/gpu_mcu/infrastructure/mcu_chain.h`）は、AQL `barrier=0` で次カーネルを先行起動し、GPU 内の共有カウンタで依存を解決する。
 
 - **`McuChainRec`（32 B, `[384, 416)`）**: `magic (0x5053434841494E31)`, `target`, `ctr`, `check`（XOR チェックサム）。独立した 2 レーン（Lane 0: `chain_counter`、Lane 1: `kMcuNodeChainLane1` → `chain_counter + 1`）を持つ。
 - **FSM 側（`mcu_apply_chain_record`）**: 現在の発行済みブロック累計 `issued` を `target` に書き込み、`issued += gx * gy * gz` を加算。`kMcuNodeChainCapable` かつ `!kMcuNodeForceBarrier` かつ `active_rows <= chain_max_rows`（既定 32）であれば `barrier=0` で先行投入する。
@@ -156,7 +156,7 @@ Doorbell 発行頻度は `McuDoorbellMode` で制御できる。
 
 ### 4.1 LDS プリロードとスカラー均一制御
 
-常駐カーネル `shelf_gpu_mcu_fsm_kernel`（`src/shelf/runtime/gpu_mcu/execution/micro_fsm.hip`, `detail/micro_fsm_control.h`）は **1 workgroup × 256 スレッド**（`__launch_bounds__(256, 1)`、`micro_fsm.hip` は `-Os` コンパイル）で常駐する。
+常駐カーネル `shelf_gpu_mcu_fsm_kernel`（`src/shelf/components/gpu_mcu/execution/micro_fsm.hip`, `detail/micro_fsm_control.h`）は **1 workgroup × 256 スレッド**（`__launch_bounds__(256, 1)`、`micro_fsm.hip` は `-Os` コンパイル）で常駐する。
 
 起動直後に 256 スレッド協調で以下を LDS へプリロードし、実行中の VRAM 参照を極小化する。
 
@@ -181,7 +181,7 @@ stateDiagram-v2
     stopping --> [*] : "統計書戻し & started = 0"
 ```
 
-プランの各ノードは `McuPlanNode::flags`（`include/shelf/runtime/gpu_mcu/execution/fsm_contract.h`）のビットフラグで動作を指定する。
+プランの各ノードは `McuPlanNode::flags`（`include/shelf/components/gpu_mcu/execution/fsm_contract.h`）のビットフラグで動作を指定する。
 
 | フラグ定数 | 役割 |
 |---|---|
@@ -251,7 +251,7 @@ flowchart TD
 
 ### 5.2 In-WGP 制約付きサンプリング（Presence / DRY / 圧縮 JSON DFA）
 
-**主要ファイル**: `include/shelf/runtime/gpu_mcu/sampling/in_wgp_*.h`
+**主要ファイル**: `include/shelf/components/gpu_mcu/sampling/in_wgp_*.h`
 
 GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ、反復抑止と構造化出力を実現する。制約が有効な場合、`refine_argmax` のグリッドを `vocab / 128` へ拡張して全語彙ロジットを出力し、`in_wgp_sample_block_candidates_wgp`（256 スレッド）が WGP 内で並列採点する。
 
@@ -287,7 +287,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 
 ### 5.4 TP=2 0-Host P2P AllReduce 融合経路（`SHELF_MCU_TP_P2P=1`）
 
-**主要ファイル**: `include/shelf/runtime/gpu_mcu/p2p/p2p_barrier_abi.h`, `src/shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.hip`, `p2p_ring_setup.hip`, `src/shelf/models/qwen4/model/mcu_tp_p2p.hip`, `src/shelf/runtime/tp/hip_peer_tp_transport.hip`。
+**主要ファイル**: `include/shelf/components/gpu_mcu/p2p/p2p_barrier_abi.h`, `src/shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.hip`, `p2p_ring_setup.hip`, `src/shelf/models/qwen4/model/mcu_tp_p2p.hip`, `src/shelf/runtime/tp/hip_peer_tp_transport.hip`。
 
 小バッチ（1〜4 行 × hidden ≤ 2048 の BF16 = **4〜16 KiB**）の TP=2 AllReduce を、ホスト同期・RCCL なしで実行する。
 
@@ -356,11 +356,11 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 
 | 区分 | 主なファイルパス | 役割 |
 |---|---|---|
-| **Public ABI / 基盤ヘッダ** | `include/shelf/runtime/gpu_mcu/infrastructure/` (`aql.h`, `retained_packet.h`, `mcu_chain.h`, `cu_partition.h`, `worker_runtime.h`, `completion.h`, `device_completion.h`, `worker_image.h`, `fsm_worker.h`, `wall_clock.h`) | AQL・Doorbell・Chain・CU 分割・共有／隔離グリッド自動選択・完了同期・HSACO ビュー |
-| **実行契約・バインディング** | `include/shelf/runtime/gpu_mcu/execution/` (`fsm_contract.h`, `micro_fsm.h`, `persistent_session.h`, `shadow_ngram.h`, `multi_req_batch_abi.h`, `multi_req_batch_options.h`), `binding/` (`kernarg_source_contract.h`, `plan_binding_contract.h`) | FSM 命令セット・常駐セッション共通ヘルパー・共通 Shadow N-gram・マルチリクエストスロット契約・動的バインディング |
-| **P2P / Sampling ABI** | `include/shelf/runtime/gpu_mcu/p2p/` (`p2p_barrier_abi.h`, `p2p_allreduce_mcu.h`), `sampling/` (`in_wgp_*.h`), `workers/moe_exl3_abi.h` | P2P バリア・Presence/DRY/JSON DFA・モデル非依存ワーカー引数 ABI |
-| **基盤・FSM 実装** | `src/shelf/runtime/gpu_mcu/infrastructure/` (`aql.hip`, `cu_partition.hip`, `worker_runtime.hip`, `worker_image.cpp`, `worker_probe.hip`, `wall_clock.cpp`), `execution/` (`micro_fsm.hip`, `persistent_session.hip`, `detail/micro_fsm_*.h`, `detail/mcu_log.h`) | HSA/HIP 操作、共有／隔離 WGP 構築、常駐 FSM 本体、共通セッション管理、In-WGP ルーター |
-| **P2P 実装** | `src/shelf/runtime/gpu_mcu/p2p/` (`p2p_ring_setup.hip`, `p2p_allreduce_mcu.hip`) | BAR1 P2P リング構築、ワンショット融合・永続デーモンカーネル |
+| **Public ABI / 基盤ヘッダ** | `include/shelf/components/gpu_mcu/infrastructure/` (`aql.h`, `retained_packet.h`, `mcu_chain.h`, `cu_partition.h`, `worker_runtime.h`, `completion.h`, `device_completion.h`, `worker_image.h`, `fsm_worker.h`, `wall_clock.h`) | AQL・Doorbell・Chain・CU 分割・共有／隔離グリッド自動選択・完了同期・HSACO ビュー |
+| **実行契約・バインディング** | `include/shelf/components/gpu_mcu/execution/` (`fsm_contract.h`, `micro_fsm.h`, `persistent_session.h`, `shadow_ngram.h`, `multi_req_batch_abi.h`, `multi_req_batch_options.h`), `binding/` (`kernarg_source_contract.h`, `plan_binding_contract.h`) | FSM 命令セット・常駐セッション共通ヘルパー・共通 Shadow N-gram・マルチリクエストスロット契約・動的バインディング |
+| **P2P / Sampling ABI** | `include/shelf/components/gpu_mcu/p2p/` (`p2p_barrier_abi.h`, `p2p_allreduce_mcu.h`), `sampling/` (`in_wgp_*.h`), `workers/moe_exl3_abi.h` | P2P バリア・Presence/DRY/JSON DFA・モデル非依存ワーカー引数 ABI |
+| **基盤・FSM 実装** | `src/shelf/components/gpu_mcu/infrastructure/` (`aql.hip`, `cu_partition.hip`, `worker_runtime.hip`, `worker_image.cpp`, `worker_probe.hip`, `wall_clock.cpp`), `execution/` (`micro_fsm.hip`, `persistent_session.hip`, `detail/micro_fsm_*.h`, `detail/mcu_log.h`) | HSA/HIP 操作、共有／隔離 WGP 構築、常駐 FSM 本体、共通セッション管理、In-WGP ルーター |
+| **P2P 実装** | `src/shelf/components/gpu_mcu/p2p/` (`p2p_ring_setup.hip`, `p2p_allreduce_mcu.hip`) | BAR1 P2P リング構築、ワンショット融合・永続デーモンカーネル |
 | **モデル・推論ランタイム統合** | `src/shelf/models/qwen4/model/` (`mcu_worker_images.cpp`, `mcu_mtp_verify.hip`, `mcu_batch_decode.hip`, `mcu_batch_mtp.hip`, `mcu_tp_p2p.hip`), `src/shelf/inference/execution/mcu_moe_dispatch.hip`, `src/shelf/engine/serve.hip`, `src/shelf/runtime/continuous_batcher.cpp` | Qwen4 HSACO アクセサ、MTP 自律ループ、Batch Decode、Batch MTP、TP=2 オーバーラップ、動的 MoE、`shelf-server` 切替、Banker 予約 |
 | **専用メガカーネル・ABI** | `include/shelf/kernels/fused/qwen4_35b/` (`megakernel.h`, `mtp_draft_megakernel.h`, `mcu_symbols.h`, `mcu_batch_mtp_abi.h`), `src/shelf/kernels/fused/qwen4_35b/` (`detail/mcu_verify_body.h`, `mcu_verify_megakernel.hip`, `mtp_draft_megakernel.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_mtp_draft.hip`, `mcu_batch_lm_head.hip`) | Qwen4 専用シンボル・Batch MTP ABI・動的グリッド Verify / Draft / Batch Decode / Batch MTP / Batch LM Head カーネル群 |
 | **ビルド・検証・形式証明** | `cmake/gpu_mcu/` (`substrate.cmake`, `embed.cmake`), `tools/check_kernel_spills.py`, `scripts/check_mcu_hsaco_static_safety.py`, `tools/check_lean_hygiene.py`, `formal/gpu_mcu/` | 21 HSACO ビルド埋め込み、`spill=0`・静的常駐検査、Lean 4 証明と `shelf-mcu-cert` |

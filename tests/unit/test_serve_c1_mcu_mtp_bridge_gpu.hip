@@ -5,7 +5,7 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/qwen4/model/mcu_mtp_verify.h>
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
 
 #include <hip/hip_runtime.h>
 

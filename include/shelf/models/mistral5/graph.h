@@ -4,7 +4,7 @@
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/mistral5/slot_pool.h>
-#include <shelf/runtime/tp/pcie_topology.h>
+#include <shelf/components/tp/pcie_topology.h>
 
 #include <hip/hip_runtime_api.h>
 

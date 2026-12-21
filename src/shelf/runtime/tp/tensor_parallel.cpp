@@ -1,6 +1,6 @@
 #include "tp_worker_start.h"
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <shelf/core/gpu/cleanup.h>
@@ -17,7 +17,7 @@
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/kv_pages.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_options.h>
 #include <shelf/runtime/prefix_cache.h>
 
 #include <algorithm>

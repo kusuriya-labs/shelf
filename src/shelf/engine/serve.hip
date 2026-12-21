@@ -6,7 +6,7 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
-#include <shelf/runtime/gpu_mcu/mcu_policy.h>
+#include <shelf/components/gpu_mcu/mcu_policy.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/context_state.h>
@@ -15,8 +15,8 @@
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/ple_prefetch_worker.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>

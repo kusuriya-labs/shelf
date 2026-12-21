@@ -1,10 +1,10 @@
 #include <shelf/kernels/fused/mtp_batch_ops.h>
-#include <shelf/runtime/tp/p2p_protocol_contract.h>
+#include <shelf/components/tp/p2p_protocol_contract.h>
 #if defined(SHELF_GPU_MCU_HSACO)
 #include <shelf/kernels/fused/detail/qsa_common.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 #endif
 
 #include <cstddef>

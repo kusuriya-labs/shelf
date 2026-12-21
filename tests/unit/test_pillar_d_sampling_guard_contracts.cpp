@@ -6,8 +6,8 @@
 #include <shelf/kernels/optimized/sampling_common.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/hunyuan_dense/model/config.h>
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/spec/spec_decode.h>
 

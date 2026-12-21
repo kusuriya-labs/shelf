@@ -1,7 +1,7 @@
 #include <shelf/runtime/tp/tp_transports.h>
-#include <shelf/runtime/tp/p2p_protocol_contract.h>
+#include <shelf/components/tp/p2p_protocol_contract.h>
 #include <shelf/runtime/tp/tp_argmax.h>
-#include <shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.h>
+#include <shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.h>
 #include <shelf/runtime/stream_bridge.h>
 
 #include <shelf/core/gpu/cleanup.h>

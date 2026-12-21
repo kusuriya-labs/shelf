@@ -1,9 +1,9 @@
 #include "support/test_harness.h"
 
 #include <shelf/core/gpu/display_output.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
-#include <shelf/runtime/gpu_mcu/mcu_policy.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_options.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/mcu_policy.h>
 
 #include <chrono>
 #include <cstdlib>

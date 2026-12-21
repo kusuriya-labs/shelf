@@ -1,5 +1,5 @@
 #include <shelf/core/gpu/gfx_arch.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
 
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>

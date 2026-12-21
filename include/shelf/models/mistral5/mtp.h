@@ -4,9 +4,9 @@
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/mistral5/graph.h>
-#include <shelf/runtime/spec_dyn_k.h>
-#include <shelf/runtime/spec_stats.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/spec_dyn_k.h>
+#include <shelf/components/spec/spec_stats.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <hip/hip_runtime.h>
 

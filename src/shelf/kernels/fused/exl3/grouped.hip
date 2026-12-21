@@ -10,8 +10,8 @@
 #include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/core/memory/types.h>
 #if defined(SHELF_GPU_MCU_HSACO)
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 #endif
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>

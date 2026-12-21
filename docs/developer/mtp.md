@@ -38,7 +38,7 @@ Qwen4-35B-A3B の対象 Executor は、専用の制御キュー、ワーカー�
 単一 GPU で MCU の動的 MoE が有効な間と、MTP の制御ループが常駐している間は、通常の複数行実行に個別のカーネルを使う。
 全ブロックの常駐を前提にする HIP の協調起動は、MCU の制御ループが動作する間に
 グリッド全体のバリアを通過できない場合がある。専用 AQL 経路では、共通ヘルパー
-`gpu_mcu_select_coop_grid`（`include/shelf/runtime/gpu_mcu/infrastructure/worker_runtime.h`）が
+`gpu_mcu_select_coop_grid`（`include/shelf/components/gpu_mcu/infrastructure/worker_runtime.h`）が
 `gpu_mcu_coop_image_fits()` で埋め込み HSACO の物理資源（VGPR・LDS・同時常駐数）を検証し、
 共有 WGP 0 共存が収まり `SHELF_MCU_SHARED_WGP` が有効な場合は全 WGP 共有（R9700 では 128 ブロック）、
 収まらない場合または `SHELF_MCU_SHARED_WGP=0` 指定時は制御用 1 WGP を隔離した `N-1` WGP（R9700 では 124 ブロック）を
@@ -91,7 +91,7 @@ GPU は各回に受理した入力行数に合わせて GDN の差分を確定�
 Conv1D、QSA、PLE の履歴を復元する。ホストは出力数と最終位置を検査し、
 確定した入力だけを PLE の履歴に反映する。
 
-単一 GPU の GPU-MCU 実行ポリシーは `include/shelf/runtime/gpu_mcu/mcu_policy.h` で一元解決する。`SHELF_MCU` の既定値は `auto` であり、`include/shelf/core/gpu/display_output.h` が対象 HIP デバイスの PCI BDF（`hipDeviceGetPCIBusId` が返す `dddd:bb:dd.f`）を `/sys/class/drm/card*/device` シンボリックリンクと厳密照合する。`*-Writeback-*` を除外した非 Writeback コネクタが 1 件以上あり、全件の `enabled` を読み取れて値が `"disabled"`のときに限り `Headless` と判定し、`gfx1201` で `mcu_mtp=2`・`mcu_batch_decode=true`・`mcu_batch_mtp=true`・`mcu_shared_wgp=true` を既定有効化する。画面出力あり（`ConnectedDisplay`）または `/sys/class/drm` 不在・照合不可・空コネクタ等の `Unknown` では安全側で無効化し、起動時に 1 回だけ stderr へ案内を出力する。`SHELF_MCU=1` は画面出力あり GPU でも opt-in で有効化し（警告を 1 回出力、16 WGP ガードは維持）、`SHELF_MCU=0` や不正値は全項目を無効化する。`SHELF_MCU_MTP`・`SHELF_MCU_BATCH_DECODE`・`SHELF_MCU_BATCH_MTP`・`SHELF_MCU_SHARED_WGP` 等の個別環境変数が明示指定された場合は、その項目について個別指定が `SHELF_MCU` に優先する。
+単一 GPU の GPU-MCU 実行ポリシーは `include/shelf/components/gpu_mcu/mcu_policy.h` で一元解決する。`SHELF_MCU` の既定値は `auto` であり、`include/shelf/core/gpu/display_output.h` が対象 HIP デバイスの PCI BDF（`hipDeviceGetPCIBusId` が返す `dddd:bb:dd.f`）を `/sys/class/drm/card*/device` シンボリックリンクと厳密照合する。`*-Writeback-*` を除外した非 Writeback コネクタが 1 件以上あり、全件の `enabled` を読み取れて値が `"disabled"`のときに限り `Headless` と判定し、`gfx1201` で `mcu_mtp=2`・`mcu_batch_decode=true`・`mcu_batch_mtp=true`・`mcu_shared_wgp=true` を既定有効化する。画面出力あり（`ConnectedDisplay`）または `/sys/class/drm` 不在・照合不可・空コネクタ等の `Unknown` では安全側で無効化し、起動時に 1 回だけ stderr へ案内を出力する。`SHELF_MCU=1` は画面出力あり GPU でも opt-in で有効化し（警告を 1 回出力、16 WGP ガードは維持）、`SHELF_MCU=0` や不正値は全項目を無効化する。`SHELF_MCU_MTP`・`SHELF_MCU_BATCH_DECODE`・`SHELF_MCU_BATCH_MTP`・`SHELF_MCU_SHARED_WGP` 等の個別環境変数が明示指定された場合は、その項目について個別指定が `SHELF_MCU` に優先する。
 
 貪欲生成のバッチ MTP は、オンライン N-gram の履歴があるスロットごとに、ピン留めしたホスト領域と GPU 上のバンクを割り当てる。初回確保や拡張の前に常駐 FSM を停止する。次のバーストでは、照合器・履歴の世代・系列スロット・同期済み履歴の指紋が一致し、追加トークンが 4 個以下ならバンクを再利用する。履歴をリセットした場合は再構築する。
 
@@ -102,7 +102,7 @@ Conv1D、QSA、PLE の履歴を復元する。ホストは出力数と最終位�
 生 AQL の投入前に `prepare_and_build_aql_packet` で HSACO の引数サイズと必須の隠し引数を検査する。`submit_host_checked` ではキューが確保した 1 スロットの範囲に制限する。連鎖時は `[384, 416)` バイトを `McuChainRec` 用に確保する。常駐セッションではテーブルの件数と引数領域の容量を転送前に、起動メタデータとの重なりを FSM 構成時に検査する。
 
 単一 GPU の GPU-MCU パイプライン（`mcu_mtp_verify.hip`・`mcu_batch_decode.hip`・`mcu_batch_mtp.hip`）は、
-共通の `GpuMcuWorkerSubstrate` と `GpuMcuPersistentSession`（`include/shelf/runtime/gpu_mcu/execution/persistent_session.h`）を通じて
+共通の `GpuMcuWorkerSubstrate` と `GpuMcuPersistentSession`（`include/shelf/components/gpu_mcu/execution/persistent_session.h`）を通じて
 CU 分割・AQL キュー・制御ループ・コマンドテーブル・固定ホストメモリ・単調世代番号を統一管理する。
 サーバーの起動時には一時系列で通常の検証も予熱し、
 ドラフターをリセットして一時系列を解放する。予熱の結果は要求統計に含めない。
@@ -208,7 +208,7 @@ Qwen4-35B-A3B の単一 GPU では、[GPU-MCU の設定](../user/compute.md#gpu-
   ring 窓が有効な場合は、MTP 41 層目ウォームアップ自体を省略する。prefix cache 有効時は
   page 境界を保存するため admit 時に `mtp_spec_prefill` を使う。スナップショットは有効な KV の開始位置と sink・境界整列の状態も保存する。
 - 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。同じラウンドでは、検証バッチの空き枠に境界の要求を 1 行ずつ加える。入りきらない要求と、全要求のドラフト数が 0 のラウンドは `DECODE` で処理する。
-- 各 round では共通の Verify 行予算アロケータ（`include/shelf/runtime/speculative_budget.h`）により、全 active セッションの合計 Verify 行数 `Σ(1 + K_i) <= B` を満たすよう per-session のドラフト数 `K_i` を決定する。
+- 各 round では共通の Verify 行予算アロケータ（`include/shelf/components/spec/speculative_budget.h`）により、全 active セッションの合計 Verify 行数 `Σ(1 + K_i) <= B` を満たすよう per-session のドラフト数 `K_i` を決定する。
   - `--spec-verify-budget B`（既定は 0 で自動）と `--spec-budget-policy auto|concentrate|balanced`（既定は `auto`）を指定できる。Qwen4-35B-A3B と Qwen3.8-Flash-Next の ROTG4 構成では、最大 4 GPU まで [自動予算の適用条件](default_policies.md#自動予算の適用条件) に従う。
   - `auto` ポリシーは余剰行 `B - c` が適格セッション数以上（`floor((B - c) / c) >= 1`）の間は `balanced` で均等配分し（`B = 64` では `c <= 21` で全員 `K = 2`、`c = 22..31` で `K = 2 / 1` 混在、`c = 32` で全員 `K = 1` の 1 ドラフト実行）、予算の指定値が 0、実効予算 `B > 0` かつ `policy = auto` の自動運用時に `c > B / 2`（`B = 64` では `c >= 33`）へ達した場合は安全に AR へフォールバックする。明示的に `--spec-verify-budget B` または `--spec-budget-policy concentrate` を指定した場合は自動 AR フォールバックを適用せず、逼迫域でも `concentrate` により上位セッションへフル `K` を集中配分できる。
   - `concentrate` は各セッションの受理率 EMA と粘着ヒステリシス（`fairness_quantum` ラウンド内の継続ボーナス＋待機セッションへの穏やかな aging）に基づき、上位の eligible セッションへ優先的にフル `K` を集中配分し、残りを `K = 0`（1 行アンカー）とする。`needs_block_align` 待ちで当ステップのドラフトが不可能なスロットは割当前に `eligible = false` として除外する。

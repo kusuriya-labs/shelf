@@ -4,9 +4,9 @@
 
 #include <shelf/kernels/fused/ple_gather.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>

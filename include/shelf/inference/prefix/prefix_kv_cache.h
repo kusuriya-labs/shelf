@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/inference/prefix/prefix_retention.h>
+#include <shelf/components/prefix/prefix_retention.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/core/memory/arena.h>

@@ -16,8 +16,8 @@
 #include <shelf/models/tp_group.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>

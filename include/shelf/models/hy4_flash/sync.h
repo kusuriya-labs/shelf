@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/runtime/tp/abortable_barrier.h>
+#include <shelf/components/tp/abortable_barrier.h>
 
 #include <cstdio>
 #include <stdexcept>

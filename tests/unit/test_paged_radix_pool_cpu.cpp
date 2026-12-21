@@ -1,4 +1,4 @@
-#include <shelf/inference/prefix/paged_radix_pool.h>
+#include <shelf/components/prefix/paged_radix_pool.h>
 
 #include <cstdint>
 #include <cstdio>

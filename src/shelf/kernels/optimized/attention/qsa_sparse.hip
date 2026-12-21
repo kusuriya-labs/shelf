@@ -4,8 +4,8 @@
 #include <shelf/kernels/fused/detail/rotg4_common.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
 #if defined(SHELF_GPU_MCU_HSACO)
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
 #endif
 
 #include <hip/hip_bf16.h>

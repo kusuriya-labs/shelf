@@ -1,6 +1,6 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include "mcu_batch_decode.h"
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
 #include "mcu_mtp_verify.h"
 #include "mcu_tp_p2p.h"
 

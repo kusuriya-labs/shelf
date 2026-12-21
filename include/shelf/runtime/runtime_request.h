@@ -14,8 +14,8 @@
 #include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
-#include <shelf/runtime/speculative_budget.h>
-#include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/components/spec/speculative_budget.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
 #include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/core/status.h>

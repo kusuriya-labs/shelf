@@ -137,7 +137,7 @@ FSM の遷移表は完全な状態遷移からフェーズだけを取り出し�
 (cd formal/gpu_mcu && lake exe shelf-mcu-cert codegen --check)
 ```
 
-生成先の `include/shelf/runtime/gpu_mcu/generated/verified_control_plane.h` は Git で管理する。先頭に生成に使うソースの SHA-256 を記録し、`--check` で全バイトを照合する。生成器、C++ の関数宣言、コンパイラ、実機での実行は Lean の証明の対象外である。ABI の静的検査、境界値テスト、生成ヘッダの改変検出、HSACO の静的検査を併用する。
+生成先の `include/shelf/components/gpu_mcu/generated/verified_control_plane.h` は Git で管理する。先頭に生成に使うソースの SHA-256 を記録し、`--check` で全バイトを照合する。生成器、C++ の関数宣言、コンパイラ、実機での実行は Lean の証明の対象外である。ABI の静的検査、境界値テスト、生成ヘッダの改変検出、HSACO の静的検査を併用する。
 
 ## 検証証明書
 

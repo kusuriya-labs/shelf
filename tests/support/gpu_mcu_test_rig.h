@@ -1,14 +1,14 @@
 #pragma once
 
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/device_completion.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/fsm_worker.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/retained_packet.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/wall_clock.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/infrastructure/device_completion.h>
+#include <shelf/components/gpu_mcu/infrastructure/fsm_worker.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/infrastructure/retained_packet.h>
+#include <shelf/components/gpu_mcu/infrastructure/wall_clock.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
 
 #include <hip/hip_runtime.h>
 

@@ -1,7 +1,7 @@
 #include <shelf/runtime/mtp/mtp_drafter.h>
-#include <shelf/runtime/gpu_mcu/mcu_policy.h>
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
-#include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/components/gpu_mcu/mcu_policy.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
 #include <shelf/runtime/ple_prefetch_worker.h>
 
 #include <shelf/core/gpu/scoped_device.h>
@@ -15,8 +15,8 @@
 #include <shelf/runtime/spec/spec_verify_options.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/runtime/kv_pages.h>
-#include <shelf/runtime/logit_bias.h>
-#include <shelf/runtime/spec_sampling_coupling.h>
+#include <shelf/components/sampling/logit_bias.h>
+#include <shelf/components/spec/spec_sampling_coupling.h>
 
 #include <algorithm>
 #include <atomic>

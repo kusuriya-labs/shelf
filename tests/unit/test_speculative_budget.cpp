@@ -1,4 +1,4 @@
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <algorithm>
 #include <cmath>

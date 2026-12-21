@@ -12,8 +12,8 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/kernels/optimized/attention/qsa_sparse.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
-#include <shelf/runtime/logit_bias.h>
-#include <shelf/runtime/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>

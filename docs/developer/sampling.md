@@ -319,7 +319,7 @@ device 上の params を D2H して eligibility を判断することはない�
 | correctness backend | `src/shelf/kernels/correctness/detail/output.inc` |
 | dispatch | `include/shelf/inference/execution/sampling_dispatch.h` / `src/shelf/inference/execution/sampling_dispatch.hip` |
 | selector | `include/shelf/inference/execution/selectors/sampling_selector.h` / `src/shelf/inference/execution/selectors/sampling_selector.cpp` |
-| 投機サンプリングカップリング | `include/shelf/runtime/spec_sampling_coupling.h` / `src/shelf/runtime/spec_sampling_coupling.cpp` |
+| 投機サンプリングカップリング | `include/shelf/components/spec/spec_sampling_coupling.h` / `src/shelf/components/spec/spec_sampling_coupling.cpp` |
 
 correctness backend と optimized kernel が同じ方式を使うときは
 `sampling_sample_row` / `sampling_topk_active_row` / `sampling_topk_select_reference`

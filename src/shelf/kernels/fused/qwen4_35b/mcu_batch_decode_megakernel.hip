@@ -1,5 +1,5 @@
 #if defined(SHELF_GPU_MCU_HSACO)
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
 #include "detail/mcu_verify_body.h"
 
 namespace shelf::kernel {

@@ -2,7 +2,7 @@
 
 #include "support/test_harness.h"
 
-#include <shelf/runtime/spec_sampling_coupling.h>
+#include <shelf/components/spec/spec_sampling_coupling.h>
 
 #include <algorithm>
 #include <array>

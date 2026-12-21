@@ -17,7 +17,7 @@
 #include <shelf/inference/scheduling/schedule_plan.h>
 #include <shelf/inference/scheduling/kv_capacity_manager.h>
 #include <shelf/inference/scheduling/kv_banker.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 #include <shelf/inference/state/paged_types.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/inference/state/gdn_state.h>

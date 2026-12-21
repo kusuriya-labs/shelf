@@ -3,8 +3,8 @@
 #include <shelf/kernels/optimized/sampling.h>
 #include <shelf/kernels/optimized/stochastic_sampling.h>
 #include <shelf/kernels/optimized/radix_topn.h>
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
