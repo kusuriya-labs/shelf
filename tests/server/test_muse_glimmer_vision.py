@@ -356,3 +356,32 @@ def test_chat_service_muse_glimmer_vision_stream_and_complete(tmp_path: Path):
         assert ids.count(DEFAULT_IMAGE_TOKEN_ID) == 4
         # Temporary payload file must be deterministically removed after completion
         assert payload_path is not None and not Path(payload_path).exists()
+
+
+def test_muse_glimmer_config_and_grid_t_guards(tmp_path: Path):
+    model_dir, _ = _write_mini_muse_dir(tmp_path, use_ij=True)
+    cfg_path = model_dir / "config.json"
+    orig_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    bad_eps = json.loads(json.dumps(orig_cfg))
+    bad_eps["vision_config"]["layer_norm_eps"] = 0.0
+    cfg_path.write_text(json.dumps(bad_eps), encoding="utf-8")
+    assert detect_muse_glimmer_vision_config(str(model_dir)) is None
+
+    bad_rope = json.loads(json.dumps(orig_cfg))
+    bad_rope["vision_config"]["rope_parameters"] = "not-a-dict"
+    cfg_path.write_text(json.dumps(bad_rope), encoding="utf-8")
+    assert detect_muse_glimmer_vision_config(str(model_dir)) is None
+
+    cfg_path.write_text(json.dumps(orig_cfg), encoding="utf-8")
+    vcfg = detect_muse_glimmer_vision_config(str(model_dir))
+    assert vcfg is not None
+    enc = MuseGlimmerVisionEncoder(str(model_dir), vcfg, gpu_mode=True)
+    fake_encoded = SimpleNamespace(
+        pixel_values_bf16_u16=np.zeros((32, vcfg.patch_dim), dtype=np.uint16),
+        image_embeds=None,
+        grid_thw=[(2, 4, 4)],
+        tokens_per_image=[8],
+    )
+    with pytest.raises(ValueError, match="grid_t > 1"):
+        enc.expand_prompt_and_write_payload([10, DEFAULT_IMAGE_TOKEN_ID, 11], fake_encoded)

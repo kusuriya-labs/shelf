@@ -678,8 +678,13 @@ WorkspaceSizing compute_workspace_sizing_from_bounds(
     s.sp_perm_bytes = align_up(static_cast<std::size_t>(max_patches) * sizeof(int32_t), 256u);
     s.ds_sp_idx_bytes = align_up(static_cast<std::size_t>(max_patches) * sizeof(int32_t), 256u);
 
-    s.max_window_blocks = std::max<uint32_t>(max_patches / 2u + 128u, 512u);
-    s.max_full_blocks = std::max<uint32_t>(max_patches / 4u + 128u, 256u);
+    if (m2 == 1u) {
+        s.max_window_blocks = std::max<uint32_t>(max_patches + 128u, 512u);
+        s.max_full_blocks = std::max<uint32_t>(max_patches + 128u, 256u);
+    } else {
+        s.max_window_blocks = std::max<uint32_t>(max_patches / 2u + 128u, 512u);
+        s.max_full_blocks = std::max<uint32_t>(max_patches / 4u + 128u, 256u);
+    }
     s.window_attn_blocks_bytes =
         align_up(4u * static_cast<std::size_t>(s.max_window_blocks) * sizeof(uint32_t), 256u);
     s.full_attn_blocks_bytes =
@@ -1019,6 +1024,11 @@ Status VisionEncoder::encode_chunk(
     if (num_window_blocks > ws.max_window_blocks || num_full_blocks > ws.max_full_blocks) {
         return Status::insufficient_memory(
             "muse_glimmer vision attention block table overflow", __FILE__, __LINE__);
+    }
+    if (num_window_blocks > 65535u || num_full_blocks > 65535u) {
+        return Status::unsupported(
+            "muse_glimmer vision attention block count exceeds gridDim.y limit",
+            __FILE__, __LINE__);
     }
 
     std::vector<bf16_t> padded_pixels_host;

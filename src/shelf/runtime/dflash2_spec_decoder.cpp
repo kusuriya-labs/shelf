@@ -1024,6 +1024,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
                 opt.prepared_external_input_rows = n;
             }
         }
+        std::vector<uint32_t> local_rows;
         struct ScopedMmRows {
             uint32_t* ptr = nullptr;
             hipStream_t stream = nullptr;
@@ -1035,6 +1036,13 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
             }
         } mm_rows_guard{nullptr, decoder.stream};
         if (mm_prefill != nullptr && mm_prefill->num_embeds > 0u) {
+            if (mm_prefill->embed_positions == nullptr ||
+                mm_prefill->embeds_dev == nullptr ||
+                mm_prefill->hidden_size == 0u) {
+                return Status::invalid_argument(
+                    "dflash2_spec_prefill: incomplete multimodal prefill state",
+                    __FILE__, __LINE__);
+            }
             const uint32_t chunk_end = offset + n;
             const uint32_t* pos_begin = mm_prefill->embed_positions;
             const uint32_t* pos_end = pos_begin + mm_prefill->num_embeds;
@@ -1043,7 +1051,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
             const uint32_t count = static_cast<uint32_t>(it_last - it_first);
             if (count > 0u) {
                 const uint32_t first_idx = static_cast<uint32_t>(it_first - pos_begin);
-                std::vector<uint32_t> local_rows(count);
+                local_rows.resize(count);
                 for (uint32_t k = 0u; k < count; ++k) {
                     local_rows[k] = it_first[k] - offset;
                 }

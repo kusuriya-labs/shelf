@@ -2459,6 +2459,7 @@ Result<StepResult> ContinuousBatcher::step() {
         }
     }
 
+    std::vector<uint32_t> mm_rows_host;
     struct ScopedBatchMm {
         uint32_t* rows_dev = nullptr;
         bf16_t* embeds_tmp_dev = nullptr;
@@ -2489,7 +2490,6 @@ Result<StepResult> ContinuousBatcher::step() {
             uint32_t count = 0u;
         };
         std::vector<MmSlice> mm_slices;
-        std::vector<uint32_t> mm_rows_host;
         uint32_t mm_hidden = 0u;
         for (const auto& scheduled : plan.scheduled_requests) {
             if (scheduled.execution_class != ::shelf::runtime::ExecutionClass::PREFILL) {

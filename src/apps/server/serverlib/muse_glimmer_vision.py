@@ -246,8 +246,19 @@ def detect_muse_glimmer_vision_config(model_dir: str) -> MuseGlimmerVisionConfig
     text_hidden = int(tcfg.get("hidden_size", 6656))
     ln_eps = float(vcfg.get("layer_norm_eps", 1e-5))
     text_rms_eps = float(tcfg.get("rms_norm_eps", 1e-5))
-    rparams = vcfg.get("rope_parameters") or {}
-    rope_theta = float(rparams.get("rope_theta", vcfg.get("rope_theta", 10000.0)))
+    rparams = vcfg.get("rope_parameters")
+    if rparams is not None and not isinstance(rparams, dict):
+        return None
+    rope_theta = float((rparams or {}).get("rope_theta", vcfg.get("rope_theta", 10000.0)))
+    if (
+        not math.isfinite(ln_eps)
+        or ln_eps <= 0.0
+        or not math.isfinite(text_rms_eps)
+        or text_rms_eps <= 0.0
+        or not math.isfinite(rope_theta)
+        or rope_theta <= 0.0
+    ):
+        return None
     use_ij = bool(vcfg.get("use_ij_pos_encoding", False))
     raw_layer_types = vcfg.get("layer_types")
     if not isinstance(raw_layer_types, list) or len(raw_layer_types) != num_layers:
@@ -983,6 +994,8 @@ class MuseGlimmerVisionEncoder:
         pos_3d = np.broadcast_to(np.arange(seq_len, dtype=np.uint32), (3, seq_len))
 
         if encoded.pixel_values_bf16_u16 is not None:
+            if any(int(gt) != 1 for gt, _, _ in encoded.grid_thw):
+                raise ValueError("MuseGlimmer vision video frames (grid_t > 1) are not supported")
             payload_path = vision.write_mm_payload_v2(
                 embed_positions=pos_u32,
                 pos_3d=pos_3d,
