@@ -3,6 +3,7 @@
 #include "jsonl_input.h"
 #include "stdio_request_parse.h"
 #include "stdio_mask.h"
+#include "stdio_wire.h"
 
 #include <shelf/engine/serve.h>
 #include <shelf/runtime/runtime_request.h>
@@ -33,28 +34,16 @@ namespace {
 using shelf::engine::ServeEvent;
 
 void emit_json(const nlohmann::json& value) {
-    const std::string line = value.dump();
-    if (std::fwrite(line.data(), 1, line.size(), stdout) != line.size() ||
-        std::fputc('\n', stdout) == EOF || std::fflush(stdout) != 0)
-        std::perror("serve stdout");
+    emit_stdio_json(value);
 }
 
 void emit_error(const nlohmann::json& request_id, const std::string& message) {
-    nlohmann::json event;
-    event["event"] = "error";
-    if (!request_id.is_null()) event["request_id"] = request_id;
-    event["message"] = message;
-    emit_json(event);
+    emit_stdio_json(make_stdio_error_event(request_id, message));
 }
 
 void emit_error_with_code(const nlohmann::json& request_id, const std::string& code,
                           const std::string& message) {
-    nlohmann::json event;
-    event["event"] = "error";
-    if (!request_id.is_null()) event["request_id"] = request_id;
-    if (!code.empty()) event["code"] = code;
-    event["message"] = message;
-    emit_json(event);
+    emit_stdio_json(make_stdio_error_event(request_id, message, code));
 }
 
 void append_serve_event_json(std::string& out, const ServeEvent& event) {

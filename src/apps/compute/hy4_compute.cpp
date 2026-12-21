@@ -1,5 +1,7 @@
 #include "device_list.h"
 #include "cli_help.h"
+#include "stdio_capabilities.h"
+#include "stdio_wire.h"
 #include <iterator>
 #include <shelf/models/hy4_flash/cli.h>
 #include <shelf/models/hy4_flash/residency.h>
@@ -25,7 +27,7 @@ namespace {
 using Json = nlohmann::json;
 
 void reply(const Json &event) {
-    std::cout << event.dump() << std::endl;
+    shelf::app::emit_stdio_json(event);
 }
 
 void reply_stats(const Residency &gpu, size_t active, size_t queued, size_t draft_rounds,
@@ -78,17 +80,12 @@ std::array<unsigned long long, 2> page_faults() {
 }
 
 void validate_hy4_serve_request(const Json &request, bool &ignore_eos) {
-    if (request.at("op") != "generate" || request.value("grammar", false) ||
-        request.value("reasoning_budget_tokens", 0) || request.value("min_p", 0.f) != 0 ||
-        request.contains("post_thinking") ||
-        (request.contains("reasoning_soft_close_tokens") &&
-         !request.at("reasoning_soft_close_tokens").is_null()))
+    if (request.at("op") != "generate")
         throw std::invalid_argument("Hy4 の生成経路が対応していない指定です");
-    if (request.contains("presence_penalty")) {
-        const auto &pp = request.at("presence_penalty");
-        if (!pp.is_null() && (!pp.is_number() || pp.get<double>() != 0.0))
-            throw std::invalid_argument("Hy4 の生成経路は presence_penalty に対応していません");
-    }
+    shelf::app::StdioModelCapabilities caps{};
+    std::string cap_error;
+    if (!shelf::app::validate_stdio_request_capabilities(request, caps, cap_error))
+        throw std::invalid_argument(cap_error);
     if (request.contains("prefix_cache_checkpoint_position")) {
         const auto &cp = request.at("prefix_cache_checkpoint_position");
         if (!cp.is_number_integer())

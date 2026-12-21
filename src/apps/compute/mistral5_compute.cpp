@@ -2,8 +2,11 @@
 #include "cli_help.h"
 #include <iterator>
 #include "jsonl_input.h"
+#include "mistral5_serve_request.h"
 #include "stdio_mask.h"
 #include "stdio_request_parse.h"
+#include "stdio_request_state.h"
+#include "stdio_wire.h"
 
 #include <shelf/runtime/runtime_request.h>
 
@@ -13,7 +16,6 @@
 #include <shelf/models/mistral5/backend.h>
 #include <shelf/models/mistral5/serve_state.h>
 #include <shelf/models/mistral5/cli.h>
-#include <shelf/models/mistral5/serve_request.h>
 #include <shelf/models/mistral5/config.h>
 
 #include <nlohmann/json.hpp>
@@ -40,7 +42,7 @@ namespace {
 using Json = nlohmann::json;
 
 void reply_json(const Json& ev) {
-    std::cout << ev.dump() << std::endl;
+    shelf::app::emit_stdio_json(ev);
 }
 
 bool parse_u32(std::string_view s, std::uint32_t& out) {
@@ -176,44 +178,39 @@ struct ActiveRequest {
 };
 
 void emit_token_batch(const std::vector<Json>& token_events, bool batch_frames) {
-    if (token_events.empty()) return;
-    if (batch_frames && token_events.size() > 1u) {
-        Json arr = Json::array();
-        for (const auto& ev : token_events) arr.push_back(ev);
-        reply_json(arr);
-        return;
-    }
-    for (const auto& ev : token_events) reply_json(ev);
+    shelf::app::emit_stdio_token_batch(token_events, batch_frames);
 }
 
 Json commit_token(ActiveRequest& ar, std::int32_t token) {
     auto& req = ar.req;
-    if (req.thinking.tokens) {
-        token = runtime::enforce_thinking_budget(req.thinking, ar.closed, ar.soft_index,
-                                                 static_cast<std::uint32_t>(ar.generated.size()), token);
-    }
-    if (req.post.enabled) ar.post.ingest_token(token);
-    ar.cur_tok = token;
-    ++ar.sample_idx;
-    ar.generated.push_back(token);
-    Json ev{{"event", "token"}, {"id", req.req_id}, {"token", token}, {"token_id", token}};
-    if (req.has_request_id) ev["request_id"] = req.req_id;
-    if (req.grammar) {
-        if (token == req.thinking.close_token) req.delayed = false;
-        ar.waiting = !req.delayed && token != kMistral5EosTokenId && ar.generated.size() < req.max_new;
-        ev["need_mask"] = ar.waiting;
-    }
+    shelf::app::StdioTokenState st{};
+    st.thinking = req.thinking;
+    st.post_config = req.post;
+    st.post_state = ar.post;
+    st.grammar = req.grammar;
+    st.delayed_grammar = req.delayed;
+    st.thinking_closed = ar.closed;
+    st.waiting_mask = ar.waiting;
+    st.soft_close_index = ar.soft_index;
+    st.max_new_tokens = req.max_new;
+    st.last_token = ar.cur_tok;
+    st.sample_index = ar.sample_idx;
+    st.generated = std::move(ar.generated);
+    Json ev = shelf::app::commit_stdio_token(st, req.req_id, req.has_request_id,
+                                             kMistral5EosTokenId, token);
+    ar.post = st.post_state;
+    req.delayed = st.delayed_grammar;
+    ar.closed = st.thinking_closed;
+    ar.waiting = st.waiting_mask;
+    ar.soft_index = st.soft_close_index;
+    ar.cur_tok = st.last_token;
+    ar.sample_idx = st.sample_index;
+    ar.generated = std::move(st.generated);
     return ev;
 }
 
 bool read_mask(const Json& req, std::uint32_t vocab, std::vector<std::uint32_t>& words) {
-    auto it = req.find("bitmask");
-    const std::size_t bytes = ((std::size_t(vocab) + 31) / 32) * 4;
-    if (it == req.end() || !it->is_string() ||
-        it->get_ref<const std::string&>().size() != (bytes + 2) / 3 * 4 ||
-        !app::decode_mask_words(it->get_ref<const std::string&>(), bytes, words)) return false;
-    if (vocab % 32) words.back() &= (1u << (vocab % 32)) - 1u;
-    return std::any_of(words.begin(), words.end(), [](auto word) { return word != 0; });
+    return shelf::app::read_grammar_bitmask_field(req, vocab, words);
 }
 
 void parse_generation(const Json& req, PendingRequest& pr, std::uint32_t vocab) {
@@ -283,9 +280,7 @@ Json make_cancelled_pending_event(const PendingRequest& req) {
 }
 
 Json make_error_event(const PendingRequest& req, const std::string& message) {
-    Json ev{{"event", "error"}, {"id", req.req_id}, {"message", message}};
-    if (req.has_request_id) ev["request_id"] = req.req_id;
-    return ev;
+    return shelf::app::make_stdio_error_event(req.req_id, message, {}, true, req.has_request_id);
 }
 
 constexpr int kFatalServeExit = 3;
@@ -318,15 +313,8 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         return fatal_state.observe(status, exec.p2p_aborted());
     };
 
-    const int orig_flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
-    if (orig_flags >= 0) {
-        (void)::fcntl(STDIN_FILENO, F_SETFL, orig_flags | O_NONBLOCK);
-    }
-    const auto prior_sigpipe = std::signal(SIGPIPE, SIG_IGN);
-    auto restore_io = [&]() {
-        if (orig_flags >= 0) (void)::fcntl(STDIN_FILENO, F_SETFL, orig_flags);
-        if (prior_sigpipe != SIG_ERR) std::signal(SIGPIPE, prior_sigpipe);
-    };
+    shelf::app::ScopedNonBlockingStdin io_guard(STDIN_FILENO);
+    auto restore_io = [&]() { io_guard.restore(); };
 
     auto make_capabilities = [&]() -> Json {
         const bool mtp_on = exec.mtp_enabled();
