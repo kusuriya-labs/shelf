@@ -109,15 +109,6 @@ inline HsScratchOffsets hs_scratch_offsets(
     return out;
 }
 
-inline bool is_dense_linear_kernel(KernelId kid) noexcept {
-    return kid == KernelId::LINEAR_BF16 || kid == KernelId::LINEAR_EXL3_INT8 ||
-           kid == KernelId::LINEAR_FP8_PTPC;
-}
-
-inline bool is_hc_linear_kernel(KernelId kid) noexcept {
-    return is_dense_linear_kernel(kid) || kid == KernelId::LINEAR_INT8_W32;
-}
-
 inline bool weight_supported_dense(const WeightSlot& w, uint32_t rows, uint32_t cols) noexcept {
     if (w.rows != rows || w.cols != cols) return false;
     if (w.format == quantization::WeightFormat::Bf16) {
@@ -188,347 +179,6 @@ struct ParsedQwen4Target {
     uint32_t mask_bytes = 0u;
     std::array<krn::Qwen4_35bLayerDesc, krn::kQwen4_35bLayers> layers{};
 };
-
-inline bool parse_hc_mix_ops(
-    const DispatchBinding* ops, size_t pos, size_t total,
-    const std::vector<WeightSlot>& weights,
-    bool has_inject,
-    uint32_t& w_down, uint32_t& w_up, uint32_t& w_inj, uint32_t& p_norm,
-    float& eps_out, size_t& next_pos) noexcept {
-    const size_t need = has_inject ? 7u : 5u;
-    if (pos + need > total) return false;
-    const auto& d0 = ops[pos + 0u];
-    const auto& d1 = ops[pos + 1u];
-    const auto& d2 = has_inject ? ops[pos + 2u] : DispatchBinding{};
-    const auto& d3 = ops[pos + (has_inject ? 3u : 2u)];
-    const auto& d4 = ops[pos + (has_inject ? 4u : 3u)];
-    const auto& d5 = ops[pos + (has_inject ? 5u : 4u)];
-    if (d0.kernel_id != KernelId::RMS_NORM ||
-        !is_hc_linear_kernel(d1.kernel_id) ||
-        d3.kernel_id != KernelId::SILU ||
-        !is_hc_linear_kernel(d4.kernel_id) ||
-        d5.kernel_id != KernelId::HYPER_MIX) {
-        return false;
-    }
-    if (d1.weight_index >= weights.size() || d4.weight_index >= weights.size()) return false;
-    if (!weight_supported_hc(weights[d1.weight_index], 256u, krn::kQwen4_35bWidth) ||
-        !weight_supported_hc(weights[d4.weight_index], krn::kQwen4_35bWidth, 256u)) {
-        return false;
-    }
-    w_down = d1.weight_index;
-    w_up = d4.weight_index;
-    p_norm = d0.parameter_index0;
-    eps_out = d0.scalar_a;
-    if (has_inject) {
-        const auto& d6 = ops[pos + 6u];
-        if (!is_dense_linear_kernel(d2.kernel_id) || d6.kernel_id != KernelId::HYPER_INJECT) {
-            return false;
-        }
-        if (d2.weight_index >= weights.size() ||
-            !weight_supported_bf16_only(weights[d2.weight_index], krn::kQwen4_35bHc, krn::kQwen4_35bWidth)) {
-            return false;
-        }
-        w_inj = d2.weight_index;
-    } else {
-        w_inj = rt_ns::kNoWeight;
-    }
-    next_pos = pos + need;
-    return true;
-}
-
-inline bool parse_qwen4_35b_target_program(
-    const Program& program,
-    const Executor& target,
-    uint32_t tp_size,
-    ParsedQwen4Target& out) noexcept {
-    out = ParsedQwen4Target{};
-    if (tp_size != 1u && tp_size != 2u) return false;
-    const uint32_t gdn_qkv_rows = 8192u / tp_size;
-    const uint32_t gdn_z_rows = 4096u / tp_size;
-    const uint32_t gdn_v_heads = 32u / tp_size;
-    const uint32_t gdn_conv_dim = krn::kQwen4_35bGdnConvDim / tp_size;
-    const uint32_t qsa_q_rows = 8192u / tp_size;
-    const uint32_t qsa_kv_rows = (tp_size == 1u) ? 512u : 256u;
-    const uint32_t qsa_o_cols = 4096u / tp_size;
-    const uint32_t moe_inter = krn::kQwen4_35bMoeInter / tp_size;
-    const uint32_t shared_inter_local = krn::kQwen4_35bSharedInter / tp_size;
-    const auto& ops = program.dispatches;
-    const auto& weights = target.host_weight_slots;
-    const size_t total = ops.size();
-    if (total < 100u || weights.empty() || target.host_parameter_slots.empty()) return false;
-    if (program.external_input_count != 1u && program.external_input_count != 2u) return false;
-    if (ops[0].kernel_id != KernelId::EMBEDDING_LOOKUP ||
-        ops[1].kernel_id != KernelId::REPEAT_STREAMS ||
-        ops[0].weight_index >= weights.size() ||
-        !weight_supported_embed(weights[ops[0].weight_index], krn::kQwen4_35bHidden)) {
-        return false;
-    }
-    out.w_embed = ops[0].weight_index;
-    out.has_ple = (program.external_input_count == 2u);
-
-    size_t pos = 2u;
-    uint32_t next_gdn = 0u;
-    uint32_t next_qsa = 0u;
-    uint32_t next_ple = 0u;
-    bool has_rope = false;
-
-    for (uint32_t li = 0u; li < krn::kQwen4_35bLayers; ++li) {
-        if (pos + 25u > total) return false;
-        krn::Qwen4_35bLayerDesc& ld = out.layers[li];
-        ld = krn::Qwen4_35bLayerDesc{};
-
-        if (is_dense_linear_kernel(ops[pos].kernel_id)) {
-            if (!out.has_ple || pos + 12u > total) return false;
-            const auto& p0 = ops[pos + 0u];
-            const auto& p1 = ops[pos + 1u];
-            const auto& p2 = ops[pos + 2u];
-            const auto& p6 = ops[pos + 6u];
-            const auto& p8 = ops[pos + 8u];
-            const auto& p9 = ops[pos + 9u];
-            if (p0.weight_index >= weights.size() || p6.weight_index >= weights.size() ||
-                !weight_supported_dense(weights[p0.weight_index], krn::kQwen4_35bWidth, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[p6.weight_index], krn::kQwen4_35bHidden, krn::kQwen4_35bHidden) ||
-                p9.kernel_id != KernelId::PLE_CONV) {
-                return false;
-            }
-            ld.has_ple = 1u;
-            ld.ple_state_index = next_ple++;
-            ld.w_ple_key = p0.weight_index;
-            ld.w_ple_val = p6.weight_index;
-            ld.p_ple_norm_key = p1.parameter_index0;
-            ld.p_ple_norm_query = p2.parameter_index0;
-            ld.p_ple_norm_conv = p8.parameter_index0;
-            ld.p_ple_conv = p9.parameter_index0;
-            pos += 12u;
-        }
-
-        float eps_seen = 0.0f;
-        if (!parse_hc_mix_ops(ops.data(), pos, total, weights, true,
-                              ld.w_attn_hc_down, ld.w_attn_hc_up, ld.w_attn_hc_inject,
-                              ld.p_attn_hc_norm, eps_seen, pos)) {
-            return false;
-        }
-        if (li == 0u) out.eps = eps_seen;
-        else if (eps_seen != out.eps) return false;
-
-        if (pos + 14u > total || !is_dense_linear_kernel(ops[pos].kernel_id) ||
-            ops[pos].weight_index >= weights.size()) {
-            return false;
-        }
-        const uint32_t first_rows = weights[ops[pos].weight_index].rows;
-        if (first_rows == gdn_qkv_rows) {
-            if (pos + 14u > total) return false;
-            const auto& g0 = ops[pos + 0u];
-            const auto& g1 = ops[pos + 1u];
-            const auto& g2 = ops[pos + 2u];
-            const auto& g3 = ops[pos + 3u];
-            const auto& g4 = ops[pos + 4u];
-            const auto& g9 = ops[pos + 9u];
-            const auto& g10 = ops[pos + 10u];
-            const auto& g13 = ops[pos + 13u];
-            if (g0.weight_index >= weights.size() || g1.weight_index >= weights.size() ||
-                g2.weight_index >= weights.size() || g3.weight_index >= weights.size() ||
-                g13.weight_index >= weights.size() ||
-                !weight_supported_dense(weights[g0.weight_index], gdn_qkv_rows, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[g1.weight_index], gdn_z_rows, krn::kQwen4_35bHidden) ||
-                !weight_supported_bf16_only(weights[g2.weight_index], gdn_v_heads, krn::kQwen4_35bHidden) ||
-                !weight_supported_bf16_only(weights[g3.weight_index], gdn_v_heads, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[g13.weight_index], krn::kQwen4_35bHidden, gdn_z_rows) ||
-                g4.kernel_id != KernelId::STATEFUL_CAUSAL_CONV1D ||
-                g9.kernel_id != KernelId::GDN_RECURRENCE) {
-                return false;
-            }
-            ld.is_gdn = 1u;
-            ld.state_index = next_gdn++;
-            ld.w_attn0 = g0.weight_index;
-            ld.w_attn1 = g1.weight_index;
-            ld.w_attn2 = g2.weight_index;
-            ld.w_attn3 = g3.weight_index;
-            ld.w_attn4 = g13.weight_index;
-            ld.p_attn0 = g4.parameter_index0;
-            ld.p_attn1 = g9.parameter_index0;
-            ld.p_attn2 = g9.parameter_index1;
-            ld.p_attn3 = g10.parameter_index0;
-            pos += 14u;
-        } else if (first_rows == 640u) {
-            if (pos + 18u > total) return false;
-            const auto& q0 = ops[pos + 0u];
-            const auto& q1 = ops[pos + 1u];
-            const auto& q2 = ops[pos + 2u];
-            const auto& q3 = ops[pos + 3u];
-            const auto& q4 = ops[pos + 4u];
-            const auto& q5 = ops[pos + 5u];
-            const auto& q6 = ops[pos + 6u];
-            const auto& q7 = ops[pos + 7u];
-            const auto& q9 = ops[pos + 9u];
-            const auto& q10 = ops[pos + 10u];
-            const auto& q11 = ops[pos + 11u];
-            const auto& q17 = ops[pos + 17u];
-            if (q0.weight_index >= weights.size() || q5.weight_index >= weights.size() ||
-                q6.weight_index >= weights.size() || q7.weight_index >= weights.size() ||
-                q17.weight_index >= weights.size() ||
-                !weight_supported_dense(weights[q0.weight_index], 640u, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[q5.weight_index], qsa_q_rows, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[q6.weight_index], qsa_kv_rows, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[q7.weight_index], qsa_kv_rows, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[q17.weight_index], krn::kQwen4_35bHidden, qsa_o_cols) ||
-                q4.kernel_id != KernelId::QSA_SELECT || q4.flags == 0u ||
-                q4.compute_spec != std::min(krn::kQwen4_35bIdxTopK, q4.flags) ||
-                (has_rope && (q4.flags != out.qsa_max_blocks || q4.compute_spec != out.qsa_top_k))) {
-                return false;
-            }
-            if (!has_rope) {
-                has_rope = true;
-                out.rope_theta = q2.scalar_a;
-                out.rope_attention_factor = q10.scalar_a;
-                out.rope_table_index = q10.rope_table_index;
-                out.qsa_compress_ratio = krn::kQwen4_35bIdxCompress;
-                out.qsa_max_blocks = q4.flags;
-                out.qsa_top_k = q4.compute_spec;
-                out.qsa_scale = q4.scalar_a;
-                out.mask_bytes = (1u + (out.qsa_max_blocks - 1u) / 32u) * 4u;
-            }
-            ld.is_gdn = 0u;
-            ld.state_index = next_qsa++;
-            ld.w_attn0 = q5.weight_index;
-            ld.w_attn1 = q6.weight_index;
-            ld.w_attn2 = q7.weight_index;
-            ld.w_attn3 = q17.weight_index;
-            ld.w_attn4 = q0.weight_index;
-            ld.p_attn0 = q9.parameter_index0;
-            ld.p_attn1 = q11.parameter_index0;
-            ld.p_attn2 = q1.parameter_index0;
-            ld.p_attn3 = q3.parameter_index0;
-            pos += 18u;
-        } else {
-            return false;
-        }
-
-        if (pos >= total || ops[pos].kernel_id != KernelId::HYPER_APPLY) return false;
-        pos += 1u;
-
-        if (!parse_hc_mix_ops(ops.data(), pos, total, weights, true,
-                              ld.w_mlp_hc_down, ld.w_mlp_hc_up, ld.w_mlp_hc_inject,
-                              ld.p_mlp_hc_norm, eps_seen, pos) ||
-            eps_seen != out.eps) {
-            return false;
-        }
-
-        if (pos + 9u > total) return false;
-        const bool has_shared = (ops[pos + 1u].kernel_id != KernelId::MOE_ROUTER);
-        if (has_shared) {
-            if (pos + 15u > total) return false;
-            const auto& m0 = ops[pos + 0u];
-            const auto& m1 = ops[pos + 1u];
-            const auto& m5 = ops[pos + 5u];
-            const auto& m6 = ops[pos + 6u];
-            const auto& m8 = ops[pos + 8u];
-            const auto& m9 = ops[pos + 9u];
-            const auto& m10 = ops[pos + 10u];
-            const auto& m12 = ops[pos + 12u];
-            if (m0.weight_index >= weights.size() || m1.weight_index >= weights.size() ||
-                m5.weight_index >= weights.size() || m6.weight_index >= weights.size() ||
-                m8.weight_index >= weights.size() || m9.weight_index >= weights.size() ||
-                m10.weight_index >= weights.size() || m12.weight_index >= weights.size() ||
-                !weight_supported_bf16_only(weights[m0.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden) ||
-                !weight_supported_bf16_only(weights[m1.weight_index], 1u, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m5.weight_index], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m6.weight_index], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m8.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden, moe_inter) ||
-                !weight_supported_dense(weights[m9.weight_index], shared_inter_local, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[m10.weight_index], shared_inter_local, krn::kQwen4_35bHidden) ||
-                !weight_supported_dense(weights[m12.weight_index], krn::kQwen4_35bHidden, shared_inter_local)) {
-                return false;
-            }
-            ld.w_router = m0.weight_index;
-            ld.w_shared_gate = m1.weight_index;
-            ld.w_gate_experts = m5.weight_index;
-            ld.w_up_experts = m6.weight_index;
-            ld.w_down_experts = m8.weight_index;
-            ld.w_shared_gate_proj = m9.weight_index;
-            ld.w_shared_up_proj = m10.weight_index;
-            ld.w_shared_down_proj = m12.weight_index;
-            pos += 15u;
-        } else {
-            const auto& m0 = ops[pos + 0u];
-            const auto& m4 = ops[pos + 4u];
-            const auto& m5 = ops[pos + 5u];
-            const auto& m7 = ops[pos + 7u];
-            if (m0.weight_index >= weights.size() || m4.weight_index >= weights.size() ||
-                m5.weight_index >= weights.size() || m7.weight_index >= weights.size() ||
-                !weight_supported_bf16_only(weights[m0.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m4.weight_index], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m5.weight_index], krn::kQwen4_35bExperts, moe_inter, krn::kQwen4_35bHidden) ||
-                !weight_supported_grouped(weights[m7.weight_index], krn::kQwen4_35bExperts, krn::kQwen4_35bHidden, moe_inter)) {
-                return false;
-            }
-            ld.w_router = m0.weight_index;
-            ld.w_shared_gate = rt_ns::kNoWeight;
-            ld.w_gate_experts = m4.weight_index;
-            ld.w_up_experts = m5.weight_index;
-            ld.w_down_experts = m7.weight_index;
-            ld.w_shared_gate_proj = rt_ns::kNoWeight;
-            ld.w_shared_up_proj = rt_ns::kNoWeight;
-            ld.w_shared_down_proj = rt_ns::kNoWeight;
-            pos += 9u;
-        }
-
-        if (pos >= total || ops[pos].kernel_id != KernelId::HYPER_APPLY) return false;
-        pos += 1u;
-        if (pos < total && ops[pos].kernel_id == KernelId::MEAN_STREAMS) pos += 1u;
-    }
-
-    uint32_t unused_inj = rt_ns::kNoWeight;
-    float mixer_eps = 0.0f;
-    if (!parse_hc_mix_ops(ops.data(), pos, total, weights, false,
-                          out.w_mixer_down, out.w_mixer_up, unused_inj, out.p_mixer_norm,
-                          mixer_eps, pos) ||
-        mixer_eps != out.eps) {
-        return false;
-    }
-
-    uint32_t found_lm = rt_ns::kNoWeight;
-    for (size_t i = pos; i < total; ++i) {
-        const auto& d = ops[i];
-        if (d.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
-            d.weight_index < weights.size() &&
-            weights[d.weight_index].format == quantization::WeightFormat::Exl3Mul24 &&
-            weights[d.weight_index].payload.exl3.codes == target.head_screen_source) {
-            found_lm = d.weight_index;
-            break;
-        }
-    }
-    if (found_lm == rt_ns::kNoWeight) return false;
-    const WeightSlot& lmw = weights[found_lm];
-    if (lmw.payload.exl3.ka != 6u || lmw.payload.exl3.half_rate != 0u ||
-        lmw.rows == 0u || (lmw.rows % 128u) != 0u || lmw.cols != krn::kQwen4_35bHidden ||
-        lmw.payload.exl3.suh == nullptr || lmw.payload.exl3.svh == nullptr) {
-        return false;
-    }
-    const auto param_ok = [&](uint32_t index, uint32_t elements) {
-        const auto& params = target.host_parameter_slots;
-        return index < params.size() && params[index].device_ptr &&
-            params[index].dtype == rt_ns::ValueDType::BF16 && params[index].elements == elements;
-    };
-    constexpr uint32_t width = krn::kQwen4_35bWidth;
-    if (!param_ok(out.p_mixer_norm, width)) return false;
-    for (const auto& ld : out.layers) {
-        if (!param_ok(ld.p_attn_hc_norm, width) || !param_ok(ld.p_mlp_hc_norm, width)) return false;
-        if (ld.has_ple && (!param_ok(ld.p_ple_norm_key, width) || !param_ok(ld.p_ple_norm_query, width) ||
-                           !param_ok(ld.p_ple_norm_conv, width) || !param_ok(ld.p_ple_conv, width * 4u))) return false;
-        if (ld.is_gdn) {
-            if (!param_ok(ld.p_attn0, gdn_conv_dim * 4u) || !param_ok(ld.p_attn1, gdn_v_heads) ||
-                !param_ok(ld.p_attn2, gdn_v_heads) || !param_ok(ld.p_attn3, 128u)) return false;
-        } else if (!param_ok(ld.p_attn0, 256u) || !param_ok(ld.p_attn1, 256u) ||
-                   !param_ok(ld.p_attn2, 128u) || !param_ok(ld.p_attn3, 128u)) return false;
-    }
-    out.w_lm_head = found_lm;
-    out.num_gdn_states = next_gdn;
-    out.num_qsa_states = next_qsa;
-    out.num_ple_states = next_ple;
-    out.valid = has_rope;
-    return out.valid;
-}
 
 inline bool parse_qwen4_35b_target_direct(
     const Executor& target,
@@ -1002,8 +652,6 @@ struct McuBatchMtpRuntime {
     std::array<SlotNgramBank, mcu::kBatchMtpMaxSlots> ngram_banks{};
     uint32_t allocated_ngram_banks = 0u;
 
-    const Program* cached_program = nullptr;
-    size_t cached_dispatch_count = 0u;
     const void* cached_direct_state = nullptr;
     ParsedQwen4Target parsed_target{};
 
@@ -1575,8 +1223,6 @@ struct McuBatchMtpRuntime {
         }
         note(mod_batch_mtp.shutdown());
         note(session.release_resources());
-        cached_program = nullptr;
-        cached_dispatch_count = 0u;
         cached_direct_state = nullptr;
         parsed_target = ParsedQwen4Target{};
         initialized = false;
@@ -1635,14 +1281,6 @@ void destroy_batch_runtime(void* ptr) noexcept {
     (void)team->shutdown();
     if (!team->safe_to_free()) return;
     delete team;
-}
-
-const Program* select_target_program(const Executor& target) noexcept {
-    if (!target.program_set_ready) return nullptr;
-    for (const auto& p : target.program_set.programs) {
-        if (!p.dispatches.empty()) return &p;
-    }
-    return nullptr;
 }
 
 Status trim_kv_to_position(state::PagedSequenceState& seq, uint32_t page_tokens, hipStream_t stream) noexcept {
@@ -1876,7 +1514,6 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     if (verify_rows > mcu::kBatchMtpMaxVerifyRows || verify_rows > context.max_rows ||
         (context.verify_row_budget && verify_rows > context.verify_row_budget)) return res;
 
-    std::array<const Program*, 2u> target_progs{};
     std::array<const void*, 2u> target_direct_states{};
     for (uint32_t r = 0u; r < tp_size; ++r) {
         auto& draft_exec = draft_shareds[r]->executor;
@@ -1904,10 +1541,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             if (!draft_lm_ok) return res;
         }
         target_direct_states[r] = targets[r]->config.direct_forward.state.get();
-        if (target_direct_states[r] == nullptr) {
-            target_progs[r] = select_target_program(*targets[r]);
-            if (target_progs[r] == nullptr) return res;
-        }
+        if (target_direct_states[r] == nullptr) return res;
     }
 
     const uint32_t target_page_tokens = targets[0]->kv_pool->page_tokens();
@@ -2089,11 +1723,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     if (!need_parse_upload) {
         for (uint32_t r = 0u; r < tp_size; ++r) {
             auto* rt = team->ranks[r].get();
-            const bool cache_miss = target_direct_states[r] != nullptr
-                ? (rt->cached_direct_state != target_direct_states[r])
-                : (rt->cached_program != target_progs[r] ||
-                   rt->cached_dispatch_count != target_progs[r]->dispatches.size());
-            if (cache_miss || !rt->parsed_target.valid) {
+            if (rt->cached_direct_state != target_direct_states[r] || !rt->parsed_target.valid) {
                 need_parse_upload = true;
                 break;
             }
@@ -2102,10 +1732,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     if (need_parse_upload) {
         std::array<ParsedQwen4Target, 2u> parsed{};
         for (uint32_t r = 0u; r < tp_size; ++r) {
-            const bool parsed_ok = target_direct_states[r] != nullptr
-                ? parse_qwen4_35b_target_direct(*targets[r], tp_size, parsed[r])
-                : parse_qwen4_35b_target_program(*target_progs[r], *targets[r], tp_size, parsed[r]);
-            if (!parsed_ok) {
+            if (!parse_qwen4_35b_target_direct(*targets[r], tp_size, parsed[r])) {
                 return res;
             }
         }
@@ -2148,8 +1775,6 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                 rt->initialized = false;
                 return wait_st;
             }
-            rt->cached_program = target_progs[r];
-            rt->cached_dispatch_count = target_progs[r] != nullptr ? target_progs[r]->dispatches.size() : 0u;
             rt->cached_direct_state = target_direct_states[r];
         }
     }

@@ -798,22 +798,10 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         if (ctx.head_screen_codes != nullptr && ctx.head_screen_scales != nullptr &&
             ctx.head_screen_source != nullptr &&
             ctx.head_screen_mode == krn::HeadScreenMode::Bit3) {
-            if (direct_lm_w != nullptr) {
-                if (direct_lm_w->format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
-                    direct_lm_w->payload.exl3.codes == ctx.head_screen_source) {
-                    lm_w = direct_lm_w;
-                }
-            } else {
-                for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
-                    const auto& d = program.dispatches[i];
-                    if (d.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
-                        d.weight_index < ctx.weight_count &&
-                        ctx.weights[d.weight_index].format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
-                        ctx.weights[d.weight_index].payload.exl3.codes == ctx.head_screen_source) {
-                        lm_w = &ctx.weights[d.weight_index];
-                        break;
-                    }
-                }
+            if (direct_lm_w != nullptr &&
+                direct_lm_w->format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                direct_lm_w->payload.exl3.codes == ctx.head_screen_source) {
+                lm_w = direct_lm_w;
             }
             const bool lm_tp_ok =
                 lm_w != nullptr &&
@@ -880,15 +868,6 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             };
             if (direct_lm_w != nullptr) {
                 (void)try_int8_lm(*direct_lm_w);
-            } else {
-                for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
-                    const auto& d = program.dispatches[i];
-                    if (d.kernel_id == KernelId::LINEAR_INT8_W32 &&
-                        d.weight_index < ctx.weight_count &&
-                        try_int8_lm(ctx.weights[d.weight_index])) {
-                        break;
-                    }
-                }
             }
         }
     }

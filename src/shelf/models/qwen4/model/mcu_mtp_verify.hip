@@ -1144,21 +1144,10 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     }
 
     const WeightSlot* lm_w = nullptr;
-    if (direct_lm_w != nullptr) {
-        if (direct_lm_w->format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
-            direct_lm_w->payload.exl3.codes == ctx.head_screen_source) {
-            lm_w = direct_lm_w;
-        }
-    } else {
-        for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
-            const auto& d = program.dispatches[i];
-            if (d.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
-                d.weight_index < ctx.weight_count &&
-                ctx.weights[d.weight_index].payload.exl3.codes == ctx.head_screen_source) {
-                lm_w = &ctx.weights[d.weight_index];
-                break;
-            }
-        }
+    if (direct_lm_w != nullptr &&
+        direct_lm_w->format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+        direct_lm_w->payload.exl3.codes == ctx.head_screen_source) {
+        lm_w = direct_lm_w;
     }
     if (lm_w == nullptr || lm_w->payload.exl3.ka != 6u || lm_w->payload.exl3.half_rate != 0u ||
         lm_w->rows == 0u || (lm_w->rows % 128u) != 0u ||
@@ -1280,14 +1269,6 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         const uint32_t n = std::min<uint32_t>(direct_qsa_k_norm_count, 16u);
         for (uint32_t i = 0u; i < n; ++i) {
             qsa_idx_k_norm_ptrs[qsa_norm_found++] = direct_qsa_k_norms[i];
-        }
-    } else if (ctx.host_parameters != nullptr) {
-        for (const auto& op : program.dispatches) {
-            if (op.kernel_id == KernelId::QSA_KEY_CACHE && qsa_norm_found < 16u &&
-                op.parameter_index0 < ctx.host_parameter_count) {
-                qsa_idx_k_norm_ptrs[qsa_norm_found++] =
-                    static_cast<const ::shelf::bf16_t*>(ctx.host_parameters[op.parameter_index0].device_ptr);
-            }
         }
     }
     bool qsa_norm_ok = (base_verify_args.qsa_state.num_qsa_states > 0u &&
