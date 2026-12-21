@@ -906,6 +906,198 @@ Status DirectTpSession::combine_hidden_residual(
         rows, features, stream);
 }
 
+Result<bool> DirectTpSession::combine_hyper_apply(
+    ::shelf::bf16_t* partial,
+    uint32_t partial_stride,
+    const ::shelf::bf16_t* raw,
+    uint32_t raw_stride,
+    const ::shelf::bf16_t* injection,
+    uint32_t injection_stride,
+    ::shelf::bf16_t* apply_out,
+    uint32_t apply_out_stride,
+    uint32_t rows,
+    uint32_t hc,
+    uint32_t hidden,
+    uint32_t cvec_layer,
+    const ::shelf::bf16_t* next_norm_weight,
+    ::shelf::bf16_t* next_norm_out,
+    uint32_t next_norm_stride,
+    float next_norm_eps,
+    hipStream_t stream) {
+    ::shelf::runtime::TpSumTarget target{};
+    target.ptr = partial;
+    target.rows = rows;
+    target.row_stride = partial_stride;
+    target.feature_count = hidden;
+    target.dtype = ValueDType::BF16;
+    const bool cvec_active = cvec_layer != UINT32_MAX && ctx.cvec.covers(cvec_layer, hidden);
+    if (barrier != nullptr && barrier->supports_combine_fusion() && !cvec_active &&
+        raw != nullptr && injection != nullptr && apply_out != nullptr && hc != 0u) {
+        target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+        target.residual = raw;
+        target.residual_row_stride = raw_stride;
+        target.injection = injection;
+        target.injection_row_stride = injection_stride;
+        target.fusion_output = apply_out;
+        target.output_row_stride = apply_out_stride;
+        target.hidden = hidden;
+        target.hc = hc;
+        bool fused_norm = false;
+        if (next_norm_weight != nullptr && next_norm_out != nullptr &&
+            next_norm_stride >= hc * hidden) {
+            target.fusion = ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm;
+            target.norm_weight = next_norm_weight;
+            target.norm_output = next_norm_out;
+            target.norm_output_row_stride = next_norm_stride;
+            target.norm_eps = next_norm_eps;
+            if (::shelf::runtime::tp_norm_outputs_disjoint(target)) {
+                fused_norm = true;
+            } else {
+                target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+                target.norm_weight = nullptr;
+                target.norm_output = nullptr;
+                target.norm_output_row_stride = 0u;
+            }
+        }
+        Status st = allreduce_sum(target, stream);
+        if (!st.ok()) return st;
+        return fused_norm;
+    }
+    Status st = allreduce_sum(target, stream);
+    if (!st.ok()) return st;
+    st = direct_hyper_apply(
+        raw, raw_stride, partial, partial_stride, injection, injection_stride,
+        apply_out, apply_out_stride, rows, hc, hidden, cvec_layer, ctx, stream);
+    if (!st.ok()) return st;
+    return false;
+}
+
+Result<bool> DirectTpSession::try_combine_moe_fused(
+    const MoePlanView& plan,
+    const ::shelf::bf16_t* expert_out,
+    uint32_t expert_out_stride,
+    bool include_experts,
+    const ::shelf::bf16_t* shared_out,
+    uint32_t shared_out_stride,
+    const void* gate_ptr,
+    uint32_t gate_stride,
+    bool include_shared,
+    bool gate_sigmoid,
+    bool gate_bf16,
+    ::shelf::bf16_t* partial_buf,
+    uint32_t partial_stride,
+    const ::shelf::bf16_t* raw,
+    uint32_t raw_stride,
+    const ::shelf::bf16_t* injection,
+    uint32_t injection_stride,
+    ::shelf::bf16_t* apply_out,
+    uint32_t apply_out_stride,
+    uint32_t hc,
+    uint32_t hidden,
+    uint32_t cvec_layer,
+    const ::shelf::bf16_t* next_norm_weight,
+    ::shelf::bf16_t* next_norm_out,
+    uint32_t next_norm_stride,
+    float next_norm_eps,
+    bool& out_fused_apply,
+    bool& out_fused_norm,
+    hipStream_t stream) {
+    out_fused_apply = false;
+    out_fused_norm = false;
+    if (barrier == nullptr || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        ctx.prefix_capture_count != 0u || ctx.cpu_moe != nullptr || ctx.cpu_projection != 0u ||
+        ctx.moe_down_packed_active || (!include_experts && !include_shared)) {
+        return false;
+    }
+    const bool oneshot_ok = barrier->supports_fused_moe_oneshot();
+    const bool twoshot_ok = !ctx.capturing_graph && barrier->supports_fused_moe_twoshot();
+    if (!oneshot_ok && !twoshot_ok) return false;
+    const uint32_t rows = plan.tokens;
+    const bool use_oneshot = oneshot_ok && rows >= 1u && rows <= 64u &&
+                             hidden > 0u && hidden <= 4096u;
+    const bool use_twoshot = !use_oneshot && twoshot_ok && rows > 64u &&
+                             hidden > 0u && (hidden & 31u) == 0u;
+    if ((!use_oneshot && !use_twoshot) || (hidden & 7u) != 0u ||
+        plan.top_k == 0u || plan.top_k > 16u) {
+        return false;
+    }
+    const uint32_t barrier_ranks = barrier->rank_count();
+    if (barrier_ranks != 2u && barrier_ranks != 4u) return false;
+
+    ::shelf::runtime::TpSumTarget target{};
+    target.ptr = partial_buf;
+    target.rows = rows;
+    target.row_stride = partial_stride;
+    target.feature_count = hidden;
+    target.dtype = ValueDType::BF16;
+
+    const bool cvec_active = cvec_layer != UINT32_MAX && ctx.cvec.covers(cvec_layer, hidden);
+    if (barrier->supports_combine_fusion() && !cvec_active &&
+        raw != nullptr && injection != nullptr && apply_out != nullptr && hc != 0u) {
+        target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+        target.residual = raw;
+        target.residual_row_stride = raw_stride;
+        target.injection = injection;
+        target.injection_row_stride = injection_stride;
+        target.fusion_output = apply_out;
+        target.output_row_stride = apply_out_stride;
+        target.hidden = hidden;
+        target.hc = hc;
+        if (next_norm_weight != nullptr && next_norm_out != nullptr &&
+            next_norm_stride >= hc * hidden) {
+            target.fusion = ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm;
+            target.norm_weight = next_norm_weight;
+            target.norm_output = next_norm_out;
+            target.norm_output_row_stride = next_norm_stride;
+            target.norm_eps = next_norm_eps;
+            if (!::shelf::runtime::tp_norm_outputs_disjoint(target)) {
+                target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+                target.norm_weight = nullptr;
+                target.norm_output = nullptr;
+                target.norm_output_row_stride = 0u;
+            }
+        }
+    }
+
+    target.moe_combine.active = true;
+    target.moe_combine.include_experts = include_experts;
+    target.moe_combine.top_k = plan.top_k;
+    target.moe_combine.sel_weight = plan.arrays.sel_weight;
+    target.moe_combine.slot_row_of = plan.arrays.slot_row_of;
+    if (include_experts) {
+        target.moe_combine.expert_rows = plan.row_capacity;
+        target.moe_combine.expert_output = expert_out;
+        target.moe_combine.expert_row_stride = expert_out_stride;
+    }
+    if (include_shared) {
+        target.moe_combine.shared_output = shared_out;
+        target.moe_combine.shared_row_stride = shared_out_stride;
+        target.moe_combine.shared_gate_weight = gate_ptr;
+        target.moe_combine.shared_gate_row_stride = gate_stride;
+        target.moe_combine.gate_sigmoid = gate_sigmoid;
+        target.moe_combine.gate_bf16 = gate_bf16;
+    }
+
+    if (use_oneshot) {
+        if (!::shelf::runtime::tp4_oneshot_target_eligible(target)) return false;
+    } else if (barrier_ranks == 2u) {
+        if (!::shelf::runtime::tp2_pair_moe_target_eligible(
+                target, barrier->graph_inbox_capacity())) {
+            return false;
+        }
+    } else if (!::shelf::runtime::tp4_twoshot_target_eligible(
+                   target, barrier->graph_inbox_capacity())) {
+        return false;
+    }
+
+    Status st = allreduce_sum(target, stream);
+    if (!st.ok()) return st;
+    out_fused_apply = target.fusion == ::shelf::runtime::TpCombineFusion::HyperApply ||
+                      target.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm;
+    out_fused_norm = target.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm;
+    return true;
+}
+
 bool DirectTpSession::use_vocab_argmax(uint32_t local_cols, uint32_t vocab) const noexcept {
     return barrier != nullptr && local_cols != 0u && local_cols < vocab &&
            direct_tp_greedy_argmax_allowed(ctx) && barrier->supports_argmax_reduce();
@@ -974,6 +1166,7 @@ TpSegmentGraphKey build_direct_tp_graph_key(
     uint64_t tp_gen,
     int rank) {
     TpSegmentGraphKey key{};
+    key.qsa_stage_key = qsa_two_stage_graph_key(ctx);
     key.role = static_cast<uint32_t>(ctx.role);
     key.rotg4_view = ctx.model_state.kv_rotg4;
     key.qsa_view = ctx.model_state.qsa;

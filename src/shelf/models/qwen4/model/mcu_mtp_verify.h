@@ -42,7 +42,10 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     size_t tail_begin,
     const ::shelf::kernel::Qwen4_35bMegakernelArgs& base_verify_args,
     ::shelf::execution::HostExecutionContext& ctx,
-    hipStream_t stream);
+    hipStream_t stream,
+    const ::shelf::runtime::WeightSlot* direct_lm_w = nullptr,
+    const ::shelf::bf16_t* const* direct_qsa_k_norms = nullptr,
+    uint32_t direct_qsa_k_norm_count = 0u);
 
 Status shutdown_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept;
 

@@ -7,11 +7,15 @@
 #include <shelf/inference/execution/fp8_ptpc_dispatch.h>
 #include <shelf/inference/execution/gdn_conv_dispatch.h>
 #include <shelf/inference/execution/gdn_recurrence_dispatch.h>
+#include <shelf/inference/execution/hyper_connection_dispatch.h>
 #include <shelf/inference/execution/kv_append_dispatch.h>
 #include <shelf/inference/execution/looped_qwen_dispatch.h>
+#include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
+#include <shelf/inference/execution/ple_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/inference/execution/sampling_dispatch.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/kernels/optimized/elementwise.h>
@@ -547,6 +551,56 @@ struct DirectTpSession {
         uint32_t rows,
         uint32_t features,
         ::shelf::runtime::ValueDType dtype,
+        hipStream_t stream);
+
+    Result<bool> combine_hyper_apply(
+        ::shelf::bf16_t* partial,
+        uint32_t partial_stride,
+        const ::shelf::bf16_t* raw,
+        uint32_t raw_stride,
+        const ::shelf::bf16_t* injection,
+        uint32_t injection_stride,
+        ::shelf::bf16_t* apply_out,
+        uint32_t apply_out_stride,
+        uint32_t rows,
+        uint32_t hc,
+        uint32_t hidden,
+        uint32_t cvec_layer,
+        const ::shelf::bf16_t* next_norm_weight,
+        ::shelf::bf16_t* next_norm_out,
+        uint32_t next_norm_stride,
+        float next_norm_eps,
+        hipStream_t stream);
+
+    Result<bool> try_combine_moe_fused(
+        const MoePlanView& plan,
+        const ::shelf::bf16_t* expert_out,
+        uint32_t expert_out_stride,
+        bool include_experts,
+        const ::shelf::bf16_t* shared_out,
+        uint32_t shared_out_stride,
+        const void* gate_ptr,
+        uint32_t gate_stride,
+        bool include_shared,
+        bool gate_sigmoid,
+        bool gate_bf16,
+        ::shelf::bf16_t* partial_buf,
+        uint32_t partial_stride,
+        const ::shelf::bf16_t* raw,
+        uint32_t raw_stride,
+        const ::shelf::bf16_t* injection,
+        uint32_t injection_stride,
+        ::shelf::bf16_t* apply_out,
+        uint32_t apply_out_stride,
+        uint32_t hc,
+        uint32_t hidden,
+        uint32_t cvec_layer,
+        const ::shelf::bf16_t* next_norm_weight,
+        ::shelf::bf16_t* next_norm_out,
+        uint32_t next_norm_stride,
+        float next_norm_eps,
+        bool& out_fused_apply,
+        bool& out_fused_norm,
         hipStream_t stream);
 
     bool use_vocab_argmax(uint32_t local_cols, uint32_t vocab) const noexcept;

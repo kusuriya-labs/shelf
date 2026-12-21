@@ -21,7 +21,8 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     hipStream_t stream,
     void*& runtime,
     bool& tail_executed,
-    ::shelf::runtime::TpBarrierHook* group = nullptr);
+    ::shelf::runtime::TpBarrierHook* group = nullptr,
+    const ::shelf::runtime::WeightSlot* direct_lm_w = nullptr);
 
 Status pause_qwen4_35b_mcu_batch_decode(void* runtime) noexcept;
 

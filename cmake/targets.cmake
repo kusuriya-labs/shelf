@@ -646,6 +646,7 @@ set(
     src/shelf/models/qwen4/model/layer_lowering.cpp
     src/shelf/models/qwen4/model/qsa_lowering.cpp
     src/shelf/models/qwen4/model/lower_to_primitives.cpp
+    src/shelf/models/qwen4/model/direct_forward.hip
     src/shelf/models/qwen4/model/executor_footprint.cpp
     src/shelf/models/qwen4/model/megakernel_eligibility.cpp
     src/shelf/models/qwen4/model/megakernel_dispatch.hip

@@ -1,4 +1,5 @@
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include "mcu_batch_decode.h"
 #include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
 #include "mcu_mtp_verify.h"
@@ -29,6 +30,7 @@ namespace {
 
 using namespace runtime;
 using namespace kernel;
+using runtime::RmsNormWeightMode;
 
 bool env_default_on(const char* name) {
     const char* value = std::getenv(name);
@@ -260,6 +262,8 @@ struct ParsedQwen4_35bProgram {
     uint32_t tap_count = 0;
     uint32_t moe_inter = kQwen4_35bMoeInter;
     size_t tail_begin = 0;
+    bool from_direct = false;
+    uint32_t w_lm_head = kNoWeight;
 };
 
 static bool batch_weights_supported(const ParsedQwen4_35bProgram& p,
@@ -1307,6 +1311,7 @@ uint64_t compute_program_fingerprint(const Program& program, const HostExecution
     };
     mix(static_cast<uint64_t>(program.row_bucket));
     mix(static_cast<uint64_t>(program.execution_class));
+    mix(reinterpret_cast<uintptr_t>(ctx.direct_model_state));
     mix(ctx.tp_size);
     mix(ctx.tp_rank);
     mix(program.dispatches.size());
@@ -1464,6 +1469,205 @@ struct CaptureRelaxedGuard {
     }
 };
 
+bool parse_qwen4_35b_direct(
+    const HostExecutionContext& ctx,
+    ParsedQwen4_35bProgram& out,
+    const char*& fail_reason) {
+    auto fail = [&](const char* reason) -> bool {
+        fail_reason = reason;
+        return false;
+    };
+    Qwen4DirectMegakernelInfo info{};
+    if (!inspect_qwen4_direct_megakernel_info(ctx.direct_model_state, info) || !info.valid) {
+        return fail("not a qwen4 direct model");
+    }
+    if (info.use_loop || info.has_host_experts ||
+        info.hc != kQwen4_35bHc || info.hidden != kQwen4_35bHidden ||
+        info.lowrank != kQwen4_35bLowrank || info.experts != kQwen4_35bExperts ||
+        info.top_k != kQwen4_35bTopK || info.layer_count == 0u ||
+        info.layer_count > kQwen4_35bLayers ||
+        info.head_dim != kQwen4_35bHeadDim || info.rotary_dim != kQwen4_35bRotaryDim ||
+        info.qsa_heads != kQwen4_35bIdxHeads || info.qsa_head_dim != kQwen4_35bIdxHeadDim ||
+        info.qsa_compress_ratio != kQwen4_35bIdxCompress ||
+        info.gdn_key_head_dim != kQwen4_35bGdnHeadDim ||
+        info.gdn_val_head_dim != kQwen4_35bGdnHeadDim ||
+        info.gdn_conv_kernel != 4u || info.tap_ext_slots.size() > kQwen4_35bMaxTaps) {
+        return fail("qwen4_35b direct geometry mismatch");
+    }
+    const uint32_t tp_size = (ctx.tp_size == 4u) ? 4u : ((ctx.tp_size == 2u) ? 2u : 1u);
+    const uint32_t expected_gdn_val_heads = kQwen4_35bGdnValHeads / tp_size;
+    const uint32_t expected_gdn_key_heads = kQwen4_35bGdnKeyHeads / tp_size;
+    const uint32_t expected_q_heads = kQwen4_35bQHeads / tp_size;
+    const uint32_t expected_kv_heads = (tp_size == 1u) ? 2u : 1u;
+    const uint32_t expected_gdn_key_feat = expected_gdn_key_heads * kQwen4_35bGdnHeadDim;
+    const uint32_t expected_gdn_val_feat = expected_gdn_val_heads * kQwen4_35bGdnHeadDim;
+    const uint32_t expected_gdn_conv_dim = 2u * expected_gdn_key_feat + expected_gdn_val_feat;
+    const uint32_t expected_q_feat = expected_q_heads * kQwen4_35bHeadDim;
+    const uint32_t expected_kv_feat = expected_kv_heads * kQwen4_35bHeadDim;
+    const uint32_t expected_moe_inter = kQwen4_35bMoeInter / tp_size;
+    const uint32_t expected_shared_inter = kQwen4_35bSharedInter / tp_size;
+    if (info.gdn_key_heads != expected_gdn_key_heads ||
+        info.gdn_val_heads != expected_gdn_val_heads ||
+        info.q_heads != expected_q_heads || info.kv_heads != expected_kv_heads ||
+        info.local_intermediate != expected_moe_inter) {
+        return fail("qwen4_35b direct tp head/moe mismatch");
+    }
+    if (!ctx.weights || !ctx.host_parameters ||
+        info.w_embed >= ctx.weight_count || info.w_lm_head >= ctx.weight_count ||
+        info.w_mixer_down >= ctx.weight_count || info.w_mixer_up >= ctx.weight_count ||
+        info.p_mixer_norm >= ctx.host_parameter_count) {
+        return fail("qwen4_35b direct weight/param index out of range");
+    }
+    if (!weight_supported_embed(ctx.weights[info.w_embed], kQwen4_35bHidden) ||
+        !weight_supported_hc(ctx.weights[info.w_mixer_down], kQwen4_35bLowrank, kQwen4_35bWidth) ||
+        !weight_supported_hc(ctx.weights[info.w_mixer_up], kQwen4_35bWidth, kQwen4_35bLowrank) ||
+        !param_bf16_ok(ctx, info.p_mixer_norm, kQwen4_35bWidth)) {
+        return fail("qwen4_35b direct embed/mixer unsupported");
+    }
+
+    out = ParsedQwen4_35bProgram{};
+    out.from_direct = true;
+    out.layer_count = info.layer_count;
+    out.eps = info.eps;
+    out.rope_theta = info.rope_theta;
+    out.rope_attention_factor = info.rope_attention_factor;
+    out.rope_table_index = 0u;
+    out.has_rope_meta = true;
+    out.w_embed = info.w_embed;
+    out.w_lm_head = info.w_lm_head;
+    out.w_mixer_down = info.w_mixer_down;
+    out.w_mixer_up = info.w_mixer_up;
+    out.p_mixer_norm = info.p_mixer_norm;
+    out.has_ple = info.has_ple;
+    out.qsa_compress_ratio = info.qsa_compress_ratio;
+    out.qsa_max_blocks = info.qsa_max_blocks;
+    out.qsa_top_k = info.qsa_top_k;
+    out.mask_bytes = info.mask_bytes;
+    out.qsa_scale = info.qsa_scale;
+    out.emit_wide_hidden = info.emit_wide_hidden;
+    out.tap_count = static_cast<uint32_t>(info.tap_ext_slots.size());
+    for (uint32_t t = 0u; t < out.tap_count; ++t) {
+        out.tap_ext_slots[t] = info.tap_ext_slots[t];
+    }
+    out.moe_inter = expected_moe_inter;
+
+    for (uint32_t i = 0u; i < info.layer_count; ++i) {
+        const auto& sl = info.layers[i];
+        auto& dl = out.layers[i];
+        dl.is_gdn = sl.is_gdn ? 1u : 0u;
+        dl.has_ple = sl.has_ple ? 1u : 0u;
+        dl.tap_index = sl.tap_index;
+        dl.state_index = sl.state_index;
+        dl.ple_state_index = sl.ple_state_index;
+        dl.w_attn_hc_down = sl.w_attn_hc_down;
+        dl.w_attn_hc_up = sl.w_attn_hc_up;
+        dl.w_attn_hc_inject = sl.w_attn_hc_inject;
+        dl.p_attn_hc_norm = sl.p_attn_hc_norm;
+        dl.w_mlp_hc_down = sl.w_mlp_hc_down;
+        dl.w_mlp_hc_up = sl.w_mlp_hc_up;
+        dl.w_mlp_hc_inject = sl.w_mlp_hc_inject;
+        dl.p_mlp_hc_norm = sl.p_mlp_hc_norm;
+        if (dl.w_attn_hc_down >= ctx.weight_count || dl.w_attn_hc_up >= ctx.weight_count ||
+            dl.w_attn_hc_inject >= ctx.weight_count || dl.w_mlp_hc_down >= ctx.weight_count ||
+            dl.w_mlp_hc_up >= ctx.weight_count || dl.w_mlp_hc_inject >= ctx.weight_count ||
+            !weight_supported_hc(ctx.weights[dl.w_attn_hc_down], kQwen4_35bLowrank, kQwen4_35bWidth) ||
+            !weight_supported_hc(ctx.weights[dl.w_attn_hc_up], kQwen4_35bWidth, kQwen4_35bLowrank) ||
+            !weight_supported_bf16_only(ctx.weights[dl.w_attn_hc_inject], kQwen4_35bHc, kQwen4_35bWidth) ||
+            !param_bf16_ok(ctx, dl.p_attn_hc_norm, kQwen4_35bWidth) ||
+            !weight_supported_hc(ctx.weights[dl.w_mlp_hc_down], kQwen4_35bLowrank, kQwen4_35bWidth) ||
+            !weight_supported_hc(ctx.weights[dl.w_mlp_hc_up], kQwen4_35bWidth, kQwen4_35bLowrank) ||
+            !weight_supported_bf16_only(ctx.weights[dl.w_mlp_hc_inject], kQwen4_35bHc, kQwen4_35bWidth) ||
+            !param_bf16_ok(ctx, dl.p_mlp_hc_norm, kQwen4_35bWidth)) {
+            return fail("qwen4_35b direct hc unsupported");
+        }
+        if (sl.has_ple) {
+            dl.w_ple_key = sl.w_ple_key;
+            dl.w_ple_val = sl.w_ple_val;
+            dl.p_ple_norm_key = sl.p_ple_norm_key;
+            dl.p_ple_norm_query = sl.p_ple_norm_query;
+            dl.p_ple_norm_conv = sl.p_ple_norm_conv;
+            dl.p_ple_conv = sl.p_ple_conv;
+            if (dl.w_ple_key >= ctx.weight_count || dl.w_ple_val >= ctx.weight_count ||
+                !weight_supported_dense(ctx.weights[dl.w_ple_key], kQwen4_35bWidth, kQwen4_35bPleEmbedDim) ||
+                !weight_supported_dense(ctx.weights[dl.w_ple_val], kQwen4_35bHidden, kQwen4_35bPleEmbedDim) ||
+                !param_bf16_ok(ctx, dl.p_ple_norm_key, kQwen4_35bWidth) ||
+                !param_bf16_ok(ctx, dl.p_ple_norm_query, kQwen4_35bWidth) ||
+                !param_bf16_ok(ctx, dl.p_ple_norm_conv, kQwen4_35bWidth) ||
+                !param_bf16_ok(ctx, dl.p_ple_conv, kQwen4_35bWidth * 4u)) {
+                return fail("qwen4_35b direct ple unsupported");
+            }
+        }
+        dl.w_attn0 = sl.w_attn0;
+        dl.w_attn1 = sl.w_attn1;
+        dl.w_attn2 = sl.w_attn2;
+        dl.w_attn3 = sl.w_attn3;
+        dl.w_attn4 = sl.w_attn4;
+        dl.p_attn0 = sl.p_attn0;
+        dl.p_attn1 = sl.p_attn1;
+        dl.p_attn2 = sl.p_attn2;
+        dl.p_attn3 = sl.p_attn3;
+        if (dl.w_attn0 >= ctx.weight_count || dl.w_attn1 >= ctx.weight_count ||
+            dl.w_attn2 >= ctx.weight_count || dl.w_attn3 >= ctx.weight_count ||
+            dl.w_attn4 >= ctx.weight_count) {
+            return fail("qwen4_35b direct attn weight out of range");
+        }
+        if (sl.is_gdn) {
+            if (!weight_supported_dense(ctx.weights[dl.w_attn0], expected_gdn_conv_dim, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[dl.w_attn1], expected_gdn_val_feat, kQwen4_35bHidden) ||
+                !weight_supported_bf16_only(ctx.weights[dl.w_attn2], expected_gdn_val_heads, kQwen4_35bHidden) ||
+                !weight_supported_bf16_only(ctx.weights[dl.w_attn3], expected_gdn_val_heads, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[dl.w_attn4], kQwen4_35bHidden, expected_gdn_val_feat) ||
+                !param_bf16_ok(ctx, dl.p_attn0, expected_gdn_conv_dim * 4u) ||
+                !param_bf16_ok(ctx, dl.p_attn3, kQwen4_35bGdnHeadDim) ||
+                dl.p_attn1 >= ctx.host_parameter_count || dl.p_attn2 >= ctx.host_parameter_count) {
+                return fail("qwen4_35b direct gdn unsupported");
+            }
+        } else {
+            const uint32_t idx_qk_rows = kQwen4_35bIdxHeads * kQwen4_35bIdxHeadDim + kQwen4_35bIdxHeadDim;
+            if (!weight_supported_dense(ctx.weights[dl.w_attn0], 2u * expected_q_feat, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[dl.w_attn1], expected_kv_feat, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[dl.w_attn2], expected_kv_feat, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[dl.w_attn3], kQwen4_35bHidden, expected_q_feat) ||
+                !weight_supported_dense(ctx.weights[dl.w_attn4], idx_qk_rows, kQwen4_35bHidden) ||
+                !param_bf16_ok(ctx, dl.p_attn0, kQwen4_35bHeadDim) ||
+                !param_bf16_ok(ctx, dl.p_attn1, kQwen4_35bHeadDim) ||
+                !param_bf16_ok(ctx, dl.p_attn2, kQwen4_35bIdxHeadDim) ||
+                !param_bf16_ok(ctx, dl.p_attn3, kQwen4_35bIdxHeadDim)) {
+                return fail("qwen4_35b direct qsa unsupported");
+            }
+        }
+        dl.w_router = sl.w_router;
+        dl.w_shared_gate = sl.w_shared_gate;
+        dl.w_shared_gate_proj = sl.w_shared_gate_proj;
+        dl.w_shared_up_proj = sl.w_shared_up_proj;
+        dl.w_shared_down_proj = sl.w_shared_down_proj;
+        dl.w_gate_experts = sl.w_gate_experts;
+        dl.w_up_experts = sl.w_up_experts;
+        dl.w_down_experts = sl.w_down_experts;
+        if (dl.w_router >= ctx.weight_count || dl.w_gate_experts >= ctx.weight_count ||
+            dl.w_up_experts >= ctx.weight_count || dl.w_down_experts >= ctx.weight_count ||
+            !weight_supported_bf16_only(ctx.weights[dl.w_router], kQwen4_35bExperts, kQwen4_35bHidden) ||
+            !weight_supported_grouped(ctx.weights[dl.w_gate_experts], kQwen4_35bExperts, expected_moe_inter, kQwen4_35bHidden) ||
+            !weight_supported_grouped(ctx.weights[dl.w_up_experts], kQwen4_35bExperts, expected_moe_inter, kQwen4_35bHidden) ||
+            !weight_supported_grouped(ctx.weights[dl.w_down_experts], kQwen4_35bExperts, kQwen4_35bHidden, expected_moe_inter)) {
+            return fail("qwen4_35b direct moe unsupported");
+        }
+        if (dl.w_shared_gate != kNoWeight) {
+            if (dl.w_shared_gate >= ctx.weight_count ||
+                dl.w_shared_gate_proj >= ctx.weight_count ||
+                dl.w_shared_up_proj >= ctx.weight_count ||
+                dl.w_shared_down_proj >= ctx.weight_count ||
+                !weight_supported_bf16_only(ctx.weights[dl.w_shared_gate], 1u, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[dl.w_shared_gate_proj], expected_shared_inter, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[dl.w_shared_up_proj], expected_shared_inter, kQwen4_35bHidden) ||
+                !weight_supported_dense(ctx.weights[dl.w_shared_down_proj], kQwen4_35bHidden, expected_shared_inter)) {
+                return fail("qwen4_35b direct shared moe unsupported");
+            }
+        }
+    }
+    return true;
+}
+
 Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
     const Program& program,
     HostExecutionContext& ctx,
@@ -1496,7 +1700,10 @@ Result<Qwen4_35bMegakernelCache::Entry*> get_or_create_entry(
     }
 
     ParsedQwen4_35bProgram parsed{};
-    if (!parse_qwen4_35b_program(program, ctx, parsed, fail_reason, fail_offset)) {
+    const bool ok = ctx.direct_model_state != nullptr
+        ? parse_qwen4_35b_direct(ctx, parsed, fail_reason)
+        : parse_qwen4_35b_program(program, ctx, parsed, fail_reason, fail_offset);
+    if (!ok) {
         return nullptr;
     }
 
@@ -1661,9 +1868,10 @@ bool qwen4_35b_megakernel_graph_compatible(
     if (!qwen4_35b_megakernel_eligible(ctx)) {
         return false;
     }
-    if (program.weight_slot_count > ctx.weight_count ||
-        program.parameter_slot_count > ctx.host_parameter_count ||
-        !validate_program_plan_scratch(program, ctx).ok()) {
+    if (ctx.direct_model_state == nullptr &&
+        (program.weight_slot_count > ctx.weight_count ||
+         program.parameter_slot_count > ctx.host_parameter_count ||
+         !validate_program_plan_scratch(program, ctx).ok())) {
         return false;
     }
     if (ctx.custom_decode_cache != nullptr && *ctx.custom_decode_cache != nullptr) {
@@ -1685,7 +1893,9 @@ bool qwen4_35b_megakernel_graph_compatible(
     ParsedQwen4_35bProgram parsed{};
     const char* fail_reason = nullptr;
     size_t fail_offset = 0u;
-    return parse_qwen4_35b_program(program, ctx, parsed, fail_reason, fail_offset);
+    return ctx.direct_model_state != nullptr
+        ? parse_qwen4_35b_direct(ctx, parsed, fail_reason)
+        : parse_qwen4_35b_program(program, ctx, parsed, fail_reason, fail_offset);
 }
 
 Status copy_qwen4_35b_megakernel_last_block_mask(
@@ -1908,46 +2118,69 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         return Status::invalid_state("QSA key pool does not cover max visible tokens", __FILE__, __LINE__);
     }
 
-    auto hidden_res = resolve_host_value(program, ValueId{p.final_hidden_slot}, ctx);
-    if (!hidden_res.ok()) return hidden_res.status();
-    const auto& hv = hidden_res.value();
-    if (!hv.ptr || hv.dtype != ValueDType::BF16 || hv.feature_count != kQwen4_35bHidden ||
-        hv.row_stride != kQwen4_35bHidden || hv.row_domain != ValueRowDomain::TOKEN_ROWS) {
-        return miss("incompatible final hidden output");
-    }
-
+    bf16_t* final_hidden_ptr = nullptr;
     bf16_t* wide_hidden_ptr = nullptr;
-    if (p.emit_wide_hidden) {
-        const uint32_t wide_ext_slot = 4u + p.tap_count;
-        if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs ||
-            !ctx.external_outputs[wide_ext_slot]) {
-            return miss("missing wide hidden external output");
-        }
-        auto wide_res = resolve_host_value(program, ValueId{p.wide_hidden_slot}, ctx);
-        if (!wide_res.ok()) return wide_res.status();
-        const auto& wv = wide_res.value();
-        if (!wv.ptr || wv.dtype != ValueDType::BF16 || wv.feature_count != kQwen4_35bWidth ||
-            wv.row_stride != kQwen4_35bWidth || wv.row_domain != ValueRowDomain::TOKEN_ROWS) {
-            return miss("incompatible wide hidden output");
-        }
-        wide_hidden_ptr = static_cast<bf16_t*>(wv.ptr);
-    }
-
     std::array<bf16_t*, kQwen4_35bMaxTaps> tap_ptrs{};
-    for (uint32_t t = 0u; t < p.tap_count; ++t) {
-        const uint32_t ext_slot = p.tap_ext_slots[t];
-        if (ctx.external_output_count <= ext_slot || !ctx.external_outputs ||
-            !ctx.external_outputs[ext_slot]) {
-            return miss("missing hidden tap external output");
+    if (p.from_direct) {
+        if (ctx.external_output_count < 4u || !ctx.external_outputs || !ctx.external_outputs[3]) {
+            return miss("missing direct final hidden output");
         }
-        auto tap_res = resolve_host_value(program, ValueId{p.tap_slots[t]}, ctx);
-        if (!tap_res.ok()) return tap_res.status();
-        const auto& tv = tap_res.value();
-        if (!tv.ptr || tv.dtype != ValueDType::BF16 || tv.feature_count != kQwen4_35bHidden ||
-            tv.row_stride != kQwen4_35bHidden || tv.row_domain != ValueRowDomain::TOKEN_ROWS) {
-            return miss("incompatible hidden tap output");
+        final_hidden_ptr = static_cast<bf16_t*>(ctx.external_outputs[3]);
+        if (p.emit_wide_hidden) {
+            const uint32_t wide_ext_slot = 4u + p.tap_count;
+            if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs[wide_ext_slot]) {
+                return miss("missing direct wide hidden external output");
+            }
+            wide_hidden_ptr = static_cast<bf16_t*>(ctx.external_outputs[wide_ext_slot]);
         }
-        tap_ptrs[t] = static_cast<bf16_t*>(tv.ptr);
+        for (uint32_t t = 0u; t < p.tap_count; ++t) {
+            const uint32_t ext_slot = p.tap_ext_slots[t];
+            if (ctx.external_output_count <= ext_slot || !ctx.external_outputs[ext_slot]) {
+                return miss("missing direct hidden tap external output");
+            }
+            tap_ptrs[t] = static_cast<bf16_t*>(ctx.external_outputs[ext_slot]);
+        }
+    } else {
+        auto hidden_res = resolve_host_value(program, ValueId{p.final_hidden_slot}, ctx);
+        if (!hidden_res.ok()) return hidden_res.status();
+        const auto& hv = hidden_res.value();
+        if (!hv.ptr || hv.dtype != ValueDType::BF16 || hv.feature_count != kQwen4_35bHidden ||
+            hv.row_stride != kQwen4_35bHidden || hv.row_domain != ValueRowDomain::TOKEN_ROWS) {
+            return miss("incompatible final hidden output");
+        }
+        final_hidden_ptr = static_cast<bf16_t*>(hv.ptr);
+
+        if (p.emit_wide_hidden) {
+            const uint32_t wide_ext_slot = 4u + p.tap_count;
+            if (ctx.external_output_count <= wide_ext_slot || !ctx.external_outputs ||
+                !ctx.external_outputs[wide_ext_slot]) {
+                return miss("missing wide hidden external output");
+            }
+            auto wide_res = resolve_host_value(program, ValueId{p.wide_hidden_slot}, ctx);
+            if (!wide_res.ok()) return wide_res.status();
+            const auto& wv = wide_res.value();
+            if (!wv.ptr || wv.dtype != ValueDType::BF16 || wv.feature_count != kQwen4_35bWidth ||
+                wv.row_stride != kQwen4_35bWidth || wv.row_domain != ValueRowDomain::TOKEN_ROWS) {
+                return miss("incompatible wide hidden output");
+            }
+            wide_hidden_ptr = static_cast<bf16_t*>(wv.ptr);
+        }
+
+        for (uint32_t t = 0u; t < p.tap_count; ++t) {
+            const uint32_t ext_slot = p.tap_ext_slots[t];
+            if (ctx.external_output_count <= ext_slot || !ctx.external_outputs ||
+                !ctx.external_outputs[ext_slot]) {
+                return miss("missing hidden tap external output");
+            }
+            auto tap_res = resolve_host_value(program, ValueId{p.tap_slots[t]}, ctx);
+            if (!tap_res.ok()) return tap_res.status();
+            const auto& tv = tap_res.value();
+            if (!tv.ptr || tv.dtype != ValueDType::BF16 || tv.feature_count != kQwen4_35bHidden ||
+                tv.row_stride != kQwen4_35bHidden || tv.row_domain != ValueRowDomain::TOKEN_ROWS) {
+                return miss("incompatible hidden tap output");
+            }
+            tap_ptrs[t] = static_cast<bf16_t*>(tv.ptr);
+        }
     }
 
     const bool is_verify = (ctx.role == ExecutionRole::Verify);
@@ -1988,7 +2221,7 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     args.params = ctx.parameters;
     args.token_ids = static_cast<const int32_t*>(ctx.external_inputs[0]);
     args.ple_external = p.has_ple ? static_cast<const bf16_t*>(ctx.external_inputs[1]) : nullptr;
-    args.final_hidden_out = static_cast<bf16_t*>(hv.ptr);
+    args.final_hidden_out = final_hidden_ptr;
     args.wide_hidden_out = wide_hidden_ptr;
     for (uint32_t t = 0u; t < p.tap_count; ++t) {
         args.tap_outputs[t] = tap_ptrs[t];
@@ -2163,15 +2396,32 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
     if (!mcu_batch_try) {
         if (const auto st = release_batch(); !st.ok()) return st;
     }
+    const WeightSlot* direct_lm_w =
+        (p.from_direct && p.w_lm_head < ctx.weight_count) ? &ctx.weights[p.w_lm_head] : nullptr;
     if (ctx.mcu_mtp_tail != nullptr) {
         if (!is_verify || group != nullptr || out_tail_begin != nullptr) return false;
-        return try_launch_qwen4_35b_mcu_mtp_verify(program, p.tail_begin, args, ctx, stream);
+        const bf16_t* direct_qsa_k_norms[16]{};
+        uint32_t direct_qsa_k_norm_count = 0u;
+        if (p.from_direct && ctx.host_parameters != nullptr) {
+            for (uint32_t i = 0u; i < p.layer_count && direct_qsa_k_norm_count < 16u; ++i) {
+                if (!p.layers[i].is_gdn && p.layers[i].p_attn3 < ctx.host_parameter_count) {
+                    direct_qsa_k_norms[direct_qsa_k_norm_count++] =
+                        static_cast<const bf16_t*>(ctx.host_parameters[p.layers[i].p_attn3].device_ptr);
+                }
+            }
+        }
+        return try_launch_qwen4_35b_mcu_mtp_verify(
+            program, p.tail_begin, args, ctx, stream,
+            direct_lm_w,
+            p.from_direct ? direct_qsa_k_norms : nullptr,
+            direct_qsa_k_norm_count);
     }
     if (mcu_batch_try) {
         auto* cache = static_cast<Qwen4_35bMegakernelCache*>(*ctx.custom_decode_cache);
         bool tail_executed = false;
         auto mcu_res = try_launch_qwen4_35b_mcu_batch_decode(
-            program, p.tail_begin, args, ctx, stream, cache->mcu_batch_runtime, tail_executed, group);
+            program, p.tail_begin, args, ctx, stream, cache->mcu_batch_runtime, tail_executed,
+            group, direct_lm_w);
         if (!mcu_res.ok() || !mcu_res.value()) {
             if (const auto st = release_batch(); !st.ok()) return st;
             if (!mcu_res.ok()) return mcu_res.status();
@@ -2184,12 +2434,22 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
                     ? ctx.mcu_batch_burst->steps_executed
                     : 1u;
             cache->mcu_batch_steps += burst_steps;
-            if (perf_stats_enabled()) {
+            if (perf_stats_enabled() && !p.from_direct) {
                 for (size_t i = 0u; i < p.tail_begin; ++i) {
                     record_logical_dispatch(program.dispatches[i].kernel_id);
                     record_optimized_dispatch(program.dispatches[i].kernel_id);
                     record_optimized_op();
                 }
+            }
+            if (p.from_direct) {
+                if (!tail_executed) {
+                    Status tail_st = run_qwen4_head_tail_direct(
+                        ctx.direct_model_state, args.final_hidden_out, kQwen4_35bHidden,
+                        ctx, stream, group, static_cast<int>(ctx.tp_rank));
+                    if (!tail_st.ok()) return tail_st;
+                }
+                if (out_tail_begin != nullptr) *out_tail_begin = SIZE_MAX;
+                return true;
             }
             if (out_tail_begin != nullptr) {
                 *out_tail_begin = tail_executed ? program.dispatches.size() : p.tail_begin;
@@ -2226,12 +2486,20 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
             hipGetErrorString(err), __FILE__, __LINE__);
     }
     record_physical_launch(1u);
-    if (perf_stats_enabled()) {
+    if (perf_stats_enabled() && !p.from_direct) {
         for (size_t i = 0u; i < p.tail_begin; ++i) {
             record_logical_dispatch(program.dispatches[i].kernel_id);
             record_optimized_dispatch(program.dispatches[i].kernel_id);
             record_optimized_op();
         }
+    }
+    if (p.from_direct) {
+        Status tail_st = run_qwen4_head_tail_direct(
+            ctx.direct_model_state, args.final_hidden_out, kQwen4_35bHidden,
+            ctx, stream, group, static_cast<int>(ctx.tp_rank));
+        if (!tail_st.ok()) return tail_st;
+        if (out_tail_begin != nullptr) *out_tail_begin = SIZE_MAX;
+        return true;
     }
     if (out_tail_begin != nullptr) {
         *out_tail_begin = p.tail_begin;

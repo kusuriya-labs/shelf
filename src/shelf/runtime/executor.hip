@@ -259,7 +259,11 @@ Status build_host_execution_context(
     ctx.weights = executor.host_weight_slots.data();
     ctx.device_weights = executor.host_weight_table;
     ctx.custom_decode_cache = &executor.custom_decode_cache;
-    ctx.direct_model_state = executor.config.direct_forward.state.get();
+    ctx.direct_model_state =
+        (executor.config.direct_forward.active() &&
+         (executor.direct_only || !force_legacy_graph_enabled()))
+            ? executor.config.direct_forward.state.get()
+            : nullptr;
     ctx.tp_rank = executor.config.tp != nullptr ? executor.config.tp->tp_rank
                                                 : static_cast<uint32_t>(executor.tp_rank);
     ctx.tp_size = executor.config.tp != nullptr ? executor.config.tp->tp_size : 1u;
@@ -636,13 +640,16 @@ Status launch_program_run(
             if (!ctx.capturing_graph) model_started = true;
             size_t tp_tail_begin = 0u;
             bool tp_mega_ran = false;
-            if (program != nullptr && !layer_output_dump_enabled() &&
+            if (!layer_output_dump_enabled() &&
                 executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
                 ((ctx.tp_size == 2u &&
                   (ctx.tp_fg_my_inbox != nullptr || ctx.tp_fg4_seq != nullptr)) ||
                  (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr))) {
+                static const ::shelf::runtime::Program kEmptyProgram{};
+                const ::shelf::runtime::Program& prog_ref =
+                    program != nullptr ? *program : kEmptyProgram;
                 auto result = executor.config.custom_decode.tp_whole_program_dispatch(
-                    *program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
+                    prog_ref, ctx, stream, &tp_tail_begin, executor.tp_barrier);
                 if (!result.ok()) {
                     ctx.tp_segment_graphs = nullptr;
                     return result.status();
@@ -653,7 +660,8 @@ Status launch_program_run(
                 run = executor.config.direct_forward.run_tp(
                     executor.config.direct_forward.state.get(), ctx, stream,
                     executor.tp_barrier, executor.tp_rank);
-            } else if (program != nullptr && tp_tail_begin < dispatch_count) {
+            } else if (tp_tail_begin != SIZE_MAX && program != nullptr &&
+                       tp_tail_begin < dispatch_count) {
                 run = execution::execute_program_tp_ranges(
                     *program, ctx, stream, executor.tp_schedules[program_index],
                     executor.tp_barrier, executor.tp_rank, tp_tail_begin);
