@@ -1,4 +1,5 @@
 #include <shelf/models/mistral5/residency.h>
+#include <shelf/weights/quant_tensor_io.h>
 
 #include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/kernels/optimized/linear/mxfp8.h>
@@ -903,23 +904,15 @@ Status allocate_workspace(
 }
 
 std::size_t estimate_exl3_matrix_bytes(std::size_t rows, std::size_t cols, float bpw) noexcept {
-    if (bpw <= 0.0f || bpw >= 16.0f) return rows * cols * 2u;
-    const std::size_t np = align_up(rows, 128u);
-    const std::size_t kp = align_up(cols, 128u);
-    const std::size_t rate_x2 = static_cast<std::size_t>(std::max(2.0f, std::round(bpw * 2.0f)));
-    const std::size_t trellis_bytes = (kp / 16u) * (np / 16u) * (8u * rate_x2) * 2u;
-    const std::size_t scale_bytes = (kp + np) * 2u;
-    return trellis_bytes + scale_bytes;
+    return weights::estimate_exl3_matrix_bytes(rows, cols, bpw);
 }
 
 std::size_t estimate_int8_w32_matrix_bytes(std::size_t rows, std::size_t cols) noexcept {
-    return rows * cols + rows * (cols / 32u) * 2u;
+    return weights::estimate_int8_w32_matrix_bytes(rows, cols);
 }
 
 std::size_t estimate_mxfp8_matrix_bytes(std::size_t rows, std::size_t cols) noexcept {
-    const std::size_t rp = align_up(rows, 16u);
-    const std::size_t kp = align_up(cols, 32u);
-    return rp * kp + rows * (kp / 32u + 1u);
+    return weights::estimate_mxfp8_matrix_bytes(rows, cols);
 }
 
 }
@@ -1270,24 +1263,18 @@ KvAutoTrimPlan plan_rank_kv_pages_and_arena(
         est_full.kv_sink_bytes > est_full.kv_cache_bytes) return plan;
     const std::uint32_t full_pages = max_slots * per_slot_local_pages;
     const std::size_t target = tp_size > 1u ? kMistral5AutoTrimHeadroomBytes : 512ull * 1024ull * 1024ull;
-    plan.runtime_headroom_bytes = tp_size > 1u
+    const std::size_t runtime_headroom = tp_size > 1u
         ? kMistral5MinP2pRuntimeHeadroomBytes : kMistral5MinSingleGpuRuntimeHeadroomBytes;
-    plan.communication_bytes = est_full.communication_bytes;
-    const auto available = free_vram_bytes - std::min(free_vram_bytes, plan.communication_bytes);
-    auto lo = per_slot_local_pages;
-    auto hi = full_pages;
-    while (lo < hi) {
-        const auto mid = hi - (hi - lo) / 2u;
-        if (available >= target && compute_arena_bytes_for_pages(est_full, full_pages, mid) <= available - target) {
-            lo = mid;
-        } else {
-            hi = mid - 1u;
-        }
-    }
-    plan.total_local_pages = lo;
-    plan.arena_bytes = compute_arena_bytes_for_pages(est_full, full_pages, lo);
-    plan.fits = available >= plan.runtime_headroom_bytes &&
-                plan.arena_bytes <= available - plan.runtime_headroom_bytes;
+    const auto trimmed = weights::plan_kv_auto_trim(
+        per_slot_local_pages, full_pages, free_vram_bytes, est_full.communication_bytes,
+        target, runtime_headroom, [&](std::uint32_t pages) noexcept {
+            return compute_arena_bytes_for_pages(est_full, full_pages, pages);
+        });
+    plan.total_local_pages = trimmed.total_local_pages;
+    plan.arena_bytes = trimmed.arena_bytes;
+    plan.runtime_headroom_bytes = trimmed.runtime_headroom_bytes;
+    plan.communication_bytes = trimmed.communication_bytes;
+    plan.fits = trimmed.fits;
     return plan;
 }
 

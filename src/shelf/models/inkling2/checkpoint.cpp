@@ -1,4 +1,5 @@
 #include <shelf/models/inkling2/checkpoint.h>
+#include <shelf/weights/quant_tensor_io.h>
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
 
@@ -274,7 +275,7 @@ Result<HostCheckpoint> HostCheckpoint::open(const std::string& dir) {
                 if (skip(name)) continue;
                 maybe_upgrade_int8_w32(name);
                 if (!out.plan_.contains(name)) return invalid("unexpected index tensor: " + name);
-                if (fs::path(shard).filename() != shard || !shard.ends_with(".safetensors") ||
+                if (!weights::validate_safetensors_shard_filename(shard) ||
                     shard == "mtp.safetensors") return invalid("invalid text shard: " + shard);
                 indexed.emplace(name, shard);
                 shards.insert(shard);
@@ -301,10 +302,9 @@ Result<HostCheckpoint> HostCheckpoint::open(const std::string& dir) {
                 if (name.ends_with(".mul1")) {
                     std::size_t size;
                     auto data = r.value().tensor_data(name, size);
-                    if (!data.ok() || size != 4) return invalid("invalid mul1 tensor: " + name);
-                    std::uint32_t marker;
-                    std::memcpy(&marker, data.value(), sizeof(marker));
-                    if (marker != 0x00dcd12d) return invalid("wrong mul24 marker: " + name);
+                    if (!data.ok()) return invalid("invalid mul1 tensor: " + name);
+                    Status mst = weights::validate_exl3_mul1_bytes(spec.value().dtype, data.value(), size, name);
+                    if (!mst.ok()) return invalid("wrong mul24 marker: " + name);
                 }
                 if (!out.locations_.emplace(name, out.shards_.size()).second)
                     return invalid("duplicate tensor: " + name);

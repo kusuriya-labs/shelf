@@ -1,4 +1,5 @@
 #include <shelf/models/hy4_flash/checkpoint.h>
+#include <shelf/weights/quant_tensor_io.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <hip/hip_runtime.h>
 #include <nlohmann/json.hpp>
@@ -147,11 +148,9 @@ Weight make_view(const std::string &key, const Weight &source, Split split, int 
 }
 int resolve_linear_bits(std::string_view name, const io::StTensorSpec &trellis_spec, bool expert, bool mixed,
                         std::optional<int> declared_bits) {
-    require(trellis_spec.dtype == io::SType::I16 && trellis_spec.shape.size() == 3 && trellis_spec.shape[0] > 0 &&
-                trellis_spec.shape[1] > 0 && trellis_spec.shape[2] > 0 &&
-                trellis_spec.shape[2] % 16 == 0,
+    std::uint32_t bits_u = 0u;
+    require(weights::resolve_exl3_trellis_bits(trellis_spec, bits_u, name).ok(),
             "trellis の型またはビット幅が不正です: " + std::string(name));
-    const size_t bits_u = trellis_spec.shape[2] / 16;
     if (name == "lm_head") {
         require(bits_u == 6, "lm_head は 6 ビットのみ対応します");
     } else if (expert) {
@@ -499,9 +498,9 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
         matrix(".svh", io::SType::F16, {pn});
         matrix(".trellis", io::SType::I16, {pk / 16, pn / 16, size_t(16 * bits)});
         matrix(".mul1", io::SType::I32, {});
-        int32_t marker;
-        std::memcpy(&marker, source.at(name + ".mul1").host, sizeof(marker));
-        require(marker == quantization::exl3::kExl3Mul24Multiplier, "mul24 乗数が不正です");
+        const auto &mul1 = source.at(name + ".mul1");
+        require(weights::validate_exl3_mul1_bytes(mul1.spec.dtype, mul1.host, mul1.bytes, name).ok(),
+                "mul24 乗数が不正です");
         if (mixed && name != "lm_head" && !draft_name(name)) {
             const uint64_t elements = uint64_t(k) * n;
             decoder_weights += elements;

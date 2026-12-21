@@ -150,6 +150,14 @@ add_library(shelf_hip_graph_util INTERFACE)
 target_include_directories(shelf_hip_graph_util INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(shelf_hip_graph_util INTERFACE shelf_core hip::host)
 
+add_library(shelf_quant_io STATIC
+    src/shelf/weights/quant_tensor_io.cpp
+)
+target_compile_features(shelf_quant_io PRIVATE cxx_std_20)
+target_include_directories(shelf_quant_io PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_quant_io PUBLIC shelf_core shelf_io shelf_quant_reference)
+target_compile_options(shelf_quant_io PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/checkpoint.cpp
     src/shelf/models/hy4_flash/graph.cpp
@@ -163,7 +171,7 @@ add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/generate.hip
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_prefix_radix shelf_tp_host shelf_hip_graph_util)
+target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_prefix_radix shelf_tp_host shelf_hip_graph_util shelf_quant_io)
 set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
 
 if(SHELF_HIP_GRAPH)
@@ -194,6 +202,7 @@ target_link_libraries(shelf_weights PUBLIC
     shelf_core
     shelf_gpu
     shelf_io
+    shelf_quant_io
     shelf_quant_format
     shelf_quant_bundle
     shelf_quant_reference
@@ -708,6 +717,7 @@ target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_prefix_radix
     shelf_tp_host
     shelf_hip_graph_util
+    shelf_quant_io
 )
 target_compile_options(shelf_mistral5_model PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_mistral5_model)

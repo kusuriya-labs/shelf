@@ -3,6 +3,7 @@
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp8/mxfp8.h>
+#include <shelf/weights/quant_tensor_io.h>
 
 #include <nlohmann/json.hpp>
 
@@ -245,23 +246,11 @@ Status validate_exl3_mul1_marker(
             __FILE__, __LINE__);
     }
     const auto& mspec = mspec_res.value();
-    if (mspec.dtype != io::SType::I32) {
-        return Status::invalid_argument(
-            ("mistral5: EXL3 mul1 marker must be I32 for " + prefix).c_str(), __FILE__, __LINE__);
-    }
     std::size_t mbytes = 0u;
     auto mdata = index.tensor_data(mname, mbytes);
     if (!mdata.ok()) return mdata.status();
-    if (mbytes != sizeof(std::uint32_t)) {
-        return Status::invalid_argument(
-            ("mistral5: EXL3 mul1 marker must be 4 bytes for " + prefix).c_str(), __FILE__, __LINE__);
-    }
-    std::uint32_t mult = 0u;
-    std::memcpy(&mult, mdata.value(), sizeof(mult));
-    if (mult != quantization::exl3::kExl3Mul24Multiplier) {
-        return Status::unsupported(
-            ("mistral5: unsupported EXL3 mul1 multiplier for " + prefix).c_str(), __FILE__, __LINE__);
-    }
+    Status st = weights::validate_exl3_mul1_bytes(mspec.dtype, mdata.value(), mbytes, prefix);
+    if (!st.ok()) return st;
     if (consumed != nullptr) consumed->insert(mname);
     return Status::make_ok();
 }
@@ -276,11 +265,9 @@ Result<HostMatrix> load_exl3_matrix_slice(
     std::uint32_t col_offset,
     std::uint32_t col_count,
     std::unordered_set<std::string>& consumed) {
-    if (row_offset > expected_rows || row_count > expected_rows - row_offset ||
-        col_offset > expected_cols || col_count > expected_cols - col_offset) {
-        return Status::invalid_argument(
-            ("mistral5: EXL3 matrix slice out of range for " + prefix).c_str(), __FILE__, __LINE__);
-    }
+    Status align_st = weights::validate_exl3_slice_alignment(
+        expected_rows, expected_cols, row_offset, row_count, col_offset, col_count, prefix);
+    if (!align_st.ok()) return align_st;
     Status mst = validate_exl3_mul1_marker(index, prefix, &consumed);
     if (!mst.ok()) return mst;
 
