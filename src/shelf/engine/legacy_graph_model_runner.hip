@@ -16,10 +16,12 @@ ComputeConfig build_compute_config(const RunnerOpenConfig& cfg) {
     }
     ComputeConfig out{};
     out.model_dir = cfg.model_dir;
+    out.requested.model_dir = cfg.model_dir;
     out.devices = cfg.devices.empty() ? std::vector<int>{0} : cfg.devices;
     out.tp = static_cast<std::uint32_t>(out.devices.size());
     if (cfg.max_seq_len != 0u) {
         out.max_seq_len = cfg.max_seq_len;
+        out.requested.max_seq_len = cfg.max_seq_len;
         out.max_seq_len_auto = false;
     } else {
         out.max_seq_len_auto = true;
