@@ -925,13 +925,7 @@ void shelf_gdn_recurrence_wmma_verify_tree_exact(GdnRecurrenceArgs a) {
     gdn_recurrence_wmma_body<false, false, false, true, true>(a);
 }
 
-bool gdn_recurrence_lossy_enabled() {
-    static const bool enabled = []() {
-        const char* x = std::getenv("SHELF_GDN_RECURRENCE_EXACT");
-        return x == nullptr || x[0] == '\0' || x[0] == '0';
-    }();
-    return enabled;
-}
+bool gdn_recurrence_lossy_enabled() { return true; }
 
 extern "C" __global__ void shelf_gdn_recurrence_wmma_lossy_v32(GdnRecurrenceArgs a);
 
@@ -951,10 +945,7 @@ hipError_t launch_gdn_recurrence_f32_wmma(
     const uint64_t grid_x = static_cast<uint64_t>(args.num_requests) * args.num_v_heads * vgroups;
     if (grid_x == 0u) return hipErrorInvalidValue;
     const GdnRecurrenceArgs a = args;
-    static const bool decode_vec = [] {
-        const char* v = std::getenv("SHELF_GDN_DECODE_VEC");
-        return v == nullptr || v[0] == '\0' || v[0] != '0';
-    }();
+    constexpr bool decode_vec = true;
     const bool is_single_row_batch =
         args.max_request_rows == 1u ||
         (args.actual_rows == 1u && args.num_requests == 1u);
@@ -971,10 +962,7 @@ hipError_t launch_gdn_recurrence_f32_wmma(
         const hipError_t pe = launch_gdn_recurrence_prefill_chunked(a, stream, scratch, scratch_bytes, launched);
         if (pe != hipSuccess || launched) return pe;
     }
-    static const bool v32 = [] {
-        const char* v = std::getenv("SHELF_GDN_V32");
-        return v == nullptr || v[0] == '\0' || v[0] != '0';
-    }();
+    constexpr bool v32 = true;
     if (v32 && gdn_recurrence_lossy_enabled() && args.head_v % 32u == 0u) {
         const uint32_t vg32 = args.head_v / 32u;
         const uint64_t grid32 = static_cast<uint64_t>(args.num_requests) * args.num_v_heads * vg32;
@@ -1025,18 +1013,12 @@ hipError_t launch_gdn_recurrence_f32_wmma_verify(
     if (grid_x == 0u) return hipErrorInvalidValue;
     const GdnRecurrenceArgs a = args;
     const dim3 grid(static_cast<uint32_t>(grid_x));
-    const char* chunk_env = std::getenv("SHELF_GDN_VERIFY_CHUNKED");
-    const bool chunk_enabled = chunk_env != nullptr
-        ? chunk_env[0] != '\0' && chunk_env[0] != '0' : true;
-    const bool chunk = chunk_enabled &&
+    const bool chunk =
         a.skip_state_store != 0u && a.recurrent_history == nullptr && a.row_parent == nullptr &&
         a.compact_delta != nullptr && a.compact_k != nullptr && a.compact_a != nullptr &&
         a.compact_delta_layer_stride != 0u && a.compact_k_layer_stride != 0u &&
         a.compact_a_layer_stride != 0u;
-    const char* tree_env = std::getenv("SHELF_GDN_TREE_CHUNKED");
-    const bool tree_chunk = chunk_enabled &&
-        (a.force_tree_chunk != 0u ||
-         (tree_env != nullptr && tree_env[0] != '\0' && tree_env[0] != '0')) &&
+    const bool tree_chunk = a.force_tree_chunk != 0u &&
         (a.max_request_rows != 0u ? a.max_request_rows : a.actual_rows) <= gdngfx12::kWt &&
         a.row_parent != nullptr &&
         a.skip_state_store != 0u && a.recurrent_history == nullptr &&
@@ -1044,28 +1026,14 @@ hipError_t launch_gdn_recurrence_f32_wmma_verify(
         a.compact_delta_layer_stride != 0u && a.compact_k_layer_stride != 0u &&
         a.compact_a_layer_stride != 0u;
     if (tree_chunk) {
-        const char* exact_env = std::getenv("SHELF_GDN_VERIFY_CHUNKED_EXACT");
-        const bool exact = exact_env != nullptr && exact_env[0] != '\0' && exact_env[0] != '0';
-        if (!exact && gdn_recurrence_lossy_enabled())
-            shelf_gdn_recurrence_wmma_verify_tree_lossy<<<grid, gdngfx12::kWthreads, 0, stream>>>(a);
-        else
-            shelf_gdn_recurrence_wmma_verify_tree_exact<<<grid, gdngfx12::kWthreads, 0, stream>>>(a);
+        shelf_gdn_recurrence_wmma_verify_tree_lossy<<<grid, gdngfx12::kWthreads, 0, stream>>>(a);
         return hipGetLastError();
     }
     if (chunk) {
-        const char* exact_env = std::getenv("SHELF_GDN_VERIFY_CHUNKED_EXACT");
-        const bool chunk_exact = exact_env != nullptr
-            ? exact_env[0] != '\0' && exact_env[0] != '0' : false;
-        if (!chunk_exact && gdn_recurrence_lossy_enabled())
-            shelf_gdn_recurrence_wmma_verify_chunk_lossy<<<grid, gdngfx12::kWthreads, 0, stream>>>(a);
-        else
-            shelf_gdn_recurrence_wmma_verify_chunk_exact<<<grid, gdngfx12::kWthreads, 0, stream>>>(a);
+        shelf_gdn_recurrence_wmma_verify_chunk_lossy<<<grid, gdngfx12::kWthreads, 0, stream>>>(a);
         return hipGetLastError();
     }
-    static const bool stage_verify = [] {
-        const char* e = std::getenv("SHELF_GDN_VERIFY_STAGE");
-        return e == nullptr || e[0] == '\0' || e[0] != '0';
-    }();
+    constexpr bool stage_verify = true;
     if (stage_verify && a.row_parent == nullptr && args.head_v % gdngfx12::kWv == 0u &&
         gdn_recurrence_lossy_enabled())
         shelf_gdn_recurrence_wmma_verify_lossy_stage<<<grid, gdngfx12::kWthreads, 0, stream>>>(a);
@@ -1098,10 +1066,7 @@ hipError_t launch_gdn_recurrence_f32_wmma_commit(
     if (grid_x == 0u) return hipErrorInvalidValue;
     GdnRecurrenceArgs a = args;
     const dim3 grid(static_cast<uint32_t>(grid_x));
-    static const bool verify_fp32 = [] {
-        const char* e = std::getenv("SHELF_GDN_VERIFY_FP32");
-        return e == nullptr || e[0] == '\0' || e[0] != '0';
-    }();
+    constexpr bool verify_fp32 = true;
     const bool state_aligned =
         (reinterpret_cast<uintptr_t>(args.recurrent_state) & 15u) == 0u &&
         (args.recurrent_slot_stride & 3u) == 0u &&

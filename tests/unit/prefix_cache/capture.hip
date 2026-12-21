@@ -30,23 +30,16 @@ void test_packed_rank_capture(Env& env) {
     hipStream_t other = nullptr;
     if (hipStreamCreate(&other) != hipSuccess) { check(false, "rank stream"); return; }
     rt::PrefixCacheRankContext rank{env.kv_fp8, env.gdn, env.arena, other, 0};
-    const char* old = std::getenv("SHELF_GDN_PREFIX_STATE_DTYPE");
-    const std::optional<std::string> previous = old ? std::optional<std::string>(old) : std::nullopt;
-    setenv("SHELF_GDN_PREFIX_STATE_DTYPE", "invalid", 1);
-    check(!PrefixCache::create(*env.arena, bindings, config, {rank}).ok(), "reject invalid GDN dtype");
-    setenv("SHELF_GDN_PREFIX_STATE_DTYPE", "", 1);
     {
         auto single = PrefixCache::create(*env.arena, bindings, config);
-        auto empty_env = PrefixCache::create(*env.arena, bindings, config, {rank});
-        check(single.ok() && empty_env.ok() &&
-              empty_env.value().reserved_bytes() == 2u * single.value().reserved_bytes(),
+        auto dual = PrefixCache::create(*env.arena, bindings, config, {rank});
+        check(single.ok() && dual.ok() &&
+              dual.value().reserved_bytes() == 2u * single.value().reserved_bytes(),
               "checkpoint includes state from both ranks");
-        check(empty_env.ok() && empty_env.value().shutdown().ok(), "empty GDN dtype defaults to fp32");
+        check(single.ok() && single.value().shutdown().ok(), "single rank cache shutdown");
+        check(dual.ok() && dual.value().shutdown().ok(), "default GDN dtype fp32 shutdown");
     }
-    setenv("SHELF_GDN_PREFIX_STATE_DTYPE", "int8", 1);
     auto cache = PrefixCache::create(*env.arena, bindings, config, {rank});
-    if (previous) setenv("SHELF_GDN_PREFIX_STATE_DTYPE", previous->c_str(), 1);
-    else unsetenv("SHELF_GDN_PREFIX_STATE_DTYPE");
     hipStream_t alt_stream = nullptr;
     if (hipStreamCreate(&alt_stream) != hipSuccess) {
         if (cache.ok()) (void)cache.value().shutdown();
@@ -73,7 +66,8 @@ void test_packed_rank_capture(Env& env) {
     }
     if (ok) {
         auto capture = cache.value().begin_capture(*src, env.stream);
-        ok = capture.ok() && cache.value().save_output_tail(capture.value(), *src, tokens, 16, env.stream).ok();
+        ok = capture.ok() && cache.value().save_output_tail(capture.value(), *src, tokens, 16, env.stream).ok() &&
+             hipStreamSynchronize(env.stream) == hipSuccess && hipStreamSynchronize(other) == hipSuccess;
         hook.peer = &*mirror_dst;
         const auto hit = cache.value().lookup(tokens);
         ok = ok && hit.hit() && cache.value().restore(hit.entry_id, *dst, alt_stream).ok() &&

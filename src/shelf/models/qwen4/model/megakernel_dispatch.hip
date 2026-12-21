@@ -5,7 +5,6 @@
 #include "mcu_tp_p2p.h"
 
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/inference/execution/mcu_moe_dispatch.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/optimized/qsa.h>
 #include <shelf/weights/matrix_weight.h>
@@ -34,11 +33,6 @@ using namespace kernel;
 bool env_default_on(const char* name) {
     const char* value = std::getenv(name);
     return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
-}
-
-bool env_flag_set(const char* name) {
-    const char* value = std::getenv(name);
-    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
 }
 
 bool is_dense_linear_kernel(KernelId k) noexcept {
@@ -1722,20 +1716,15 @@ Status copy_qwen4_35b_megakernel_last_block_mask(
 }
 
 static bool qwen4_35b_megakernel_enabled() {
-    static const bool debug_block =
-        std::getenv("SHELF_OP_DUMP") || std::getenv("SHELF_OP_SYNC") ||
-        std::getenv("SHELF_LAYER_DUMP_DIR") || std::getenv("SHELF_KV_CALIB_DUMP") ||
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") ||
-        std::getenv("SHELF_EXL3_INT8_DENSE") || std::getenv("SHELF_EXL3_INT8_ROTATE_F4");
     const char* kernel_mode = std::getenv("SHELF_QWEN35_KERNEL_MODE");
     const bool kernel_mode_auto =
         kernel_mode == nullptr || kernel_mode[0] == '\0' || std::strcmp(kernel_mode, "auto") == 0;
-    return !debug_block && kernel_mode_auto && env_default_on("SHELF_QWEN4_35B_MEGAKERNEL");
+    return kernel_mode_auto && env_default_on("SHELF_QWEN4_35B_MEGAKERNEL");
 }
 
 uint32_t qwen4_35b_verify_batch_row_budget(uint32_t kv_dtype) noexcept {
     return kv_dtype == static_cast<uint32_t>(KVCacheDType::ROTG4) &&
-           qwen4_35b_megakernel_enabled() && env_default_on("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL")
+           qwen4_35b_megakernel_enabled()
         ? kQwen4_35bVerifyMaxM : 0u;
 }
 
@@ -1746,7 +1735,7 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
         return false;
     }
     if (ctx.actual_rows > 1u && ctx.tp_size <= 1u && ctx.mcu_mtp_tail == nullptr &&
-        (mcu_moe_dynamic_enabled() || mcu_mtp_verify_resident_active())) {
+        mcu_mtp_verify_resident_active()) {
         return false;
     }
     const bool is_rotg4 =
@@ -1824,13 +1813,12 @@ bool qwen4_35b_megakernel_eligible(const HostExecutionContext& ctx) {
                     ? qwen4_35b_megakernel_supported(ctx.cvec.valid())
                     : (!ctx.cvec.valid() &&
                        ctx.actual_rows <= max_multi_rows &&
-                       env_default_on("SHELF_QWEN4_35B_BATCH_MEGAKERNEL") &&
                        qwen4_35b_verify_megakernel_supported()));
     }
     if (ctx.role == ExecutionRole::Verify) {
         if (ctx.cvec.valid()) return false;
         const uint32_t max_verify_rows = is_rotg4 ? kQwen4_35bVerifyMaxM : 8u;
-        return env_default_on("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL") &&
+        return
                ctx.actual_rows >= 2u &&
                ctx.actual_rows <= max_verify_rows &&
                ctx.num_decode_requests == 0u &&
@@ -1866,11 +1854,8 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         }
         return release_qwen4_35b_mcu_batch(cache);
     };
-    const auto miss = [group, &release_batch](const char* reason, size_t offset = 0u) -> Result<bool> {
+    const auto miss = [group, &release_batch](const char*, size_t = 0u) -> Result<bool> {
         if (const auto st = release_batch(); !st.ok()) return st;
-        if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
-            std::fprintf(stderr, "Qwen4-35B decode megakernel: %s (%zu)\n", reason, offset);
-        }
         if (group != nullptr) return group->agree_on_megakernel(false);
         return false;
     };
@@ -2199,10 +2184,6 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
                     ? ctx.mcu_batch_burst->steps_executed
                     : 1u;
             cache->mcu_batch_steps += burst_steps;
-            if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
-                std::fprintf(stderr, "Qwen4-35B MCU batch rows=%u tp=%u tail=%s steps=%u\n",
-                             ctx.actual_rows, args.tp_size, tail_executed ? "MCU" : "HIP", burst_steps);
-            }
             if (perf_stats_enabled()) {
                 for (size_t i = 0u; i < p.tail_begin; ++i) {
                     record_logical_dispatch(program.dispatches[i].kernel_id);
@@ -2243,12 +2224,6 @@ Result<bool> try_qwen4_35b_megakernel(const Program& program, HostExecutionConte
         return Status::hip_error(
             use_multi ? "Qwen4-35B verify megakernel" : "Qwen4-35B decode megakernel",
             hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    if (env_flag_set("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
-        std::fprintf(stderr, "Qwen4-35B megakernel: hit role=%s rows=%u reqs=%u tp=%u cap=%u\n",
-                     is_verify ? "verify" : "decode", ctx.actual_rows, ctx.num_requests,
-                     args.tp_size,
-                     ctx.capturing_graph ? 1u : 0u);
     }
     record_physical_launch(1u);
     if (perf_stats_enabled()) {

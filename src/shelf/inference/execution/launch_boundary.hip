@@ -36,9 +36,6 @@ __global__ void residual_norm(const bf16* a, const bf16* b, bf16* residual,
 }
 }
 
-hipError_t launch_boundary_out_rotate(const ::shelf::kernel::PlamoExl3ProjectionGroup&, const BoundaryDeferred&,
-    const bf16*, bf16*, const bf16*, bf16*, uint32_t, uint32_t, uint32_t, float, bool, bool, hipStream_t);
-
 hipError_t launch_boundary_rotate_fast(const ::shelf::kernel::PlamoExl3ProjectionGroup&,
     const bf16*, const bf16*, bf16*, const bf16*, bf16*, uint32_t, uint32_t, uint32_t, uint32_t, float, hipStream_t);
 
@@ -49,10 +46,7 @@ Result<OptimizedLaunchResult> try_launch_boundary_core(
     const Program& p, size_t i, size_t end, HostExecutionContext& ctx, hipStream_t stream,
     const ::shelf::kernel::PlamoExl3ProjectionGroup* group, const BoundaryDeferred* source) {
     const OptimizedLaunchResult none{OptimizedLaunchKind::NotApplicable};
-    static const bool enabled = std::getenv("SHELF_DISABLE_BOUNDARY_I1") == nullptr;
-    static const bool rotate_enabled = std::getenv("SHELF_DISABLE_BOUNDARY_I8") == nullptr;
-    static const bool out_enabled = std::getenv("SHELF_DISABLE_BOUNDARY_I9") == nullptr;
-    if ((source && (!out_enabled || source->splits == 12u)) || (group && !rotate_enabled) || !enabled || ctx.value_trace || ctx.layer_override_count || i == 0 || i + 3 >= end ||
+    if ((source && source->splits == 12u) || ctx.value_trace || ctx.layer_override_count || i == 0 || i + 3 >= end ||
         ctx.actual_rows == 0 || ctx.actual_rows > 16 || ctx.tp_active) return none;
     const auto& add = p.dispatches[i];
     const auto& norm = p.dispatches[i + 1];
@@ -119,12 +113,7 @@ Result<OptimizedLaunchResult> try_launch_boundary_core(
                 for (uint32_t k = 0; k < p.dispatches[j].input_count; ++k)
                     if (p.dispatches[j].input_slots[k] == p.dispatches[i - 1].output_slots[0]) return none;
             const bool first = source->output == reinterpret_cast<void*>(a.in0);
-            static const bool serial = std::getenv("SHELF_BOUNDARY_I9_SERIAL") != nullptr;
-            if (serial) err = launch_boundary_out_rotate(*group, *source,
-                reinterpret_cast<const bf16*>(first ? a.in1 : a.in0), reinterpret_cast<bf16*>(a.out0),
-                reinterpret_cast<const bf16*>(n.weight), reinterpret_cast<bf16*>(n.output),
-                first ? a.in1_stride : a.in0_stride, a.out0_stride, n.output_row_stride, n.eps, first, true, stream);
-            else err = launch_boundary_out_rotate_fast(*group, *source,
+            err = launch_boundary_out_rotate_fast(*group, *source,
                 reinterpret_cast<const bf16*>(first ? a.in1 : a.in0), reinterpret_cast<bf16*>(a.out0),
                 reinterpret_cast<const bf16*>(n.weight), reinterpret_cast<bf16*>(n.output),
                 first ? a.in1_stride : a.in0_stride, a.out0_stride, n.output_row_stride, n.eps, first, stream);

@@ -328,16 +328,9 @@ void Checkpoint::drop_weight_page_cache() const {
         drop_weight_file_cache(i);
 }
 bool Checkpoint::resolve_dfly_single_gpu(int tp_size, bool has_draft) {
-    if (tp_size <= 1 || !has_draft)
-        return false;
-    const char *env = std::getenv("SHELF_HY4_DFLY_SINGLE_GPU");
-    if (!env || !*env)
-        return false;
-    if (std::string_view(env) == "0")
-        return false;
-    if (std::string_view(env) == "1")
-        return true;
-    throw std::invalid_argument("SHELF_HY4_DFLY_SINGLE_GPU は 0 または 1 で指定してください");
+    (void)tp_size;
+    (void)has_draft;
+    return false;
 }
 Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft, const Owners &layout,
                        int tp_size, int requested_host_experts, bool requested_moe_cpu,
@@ -352,22 +345,7 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
             devices[r] = requested_devices[r];
         }
     }
-    if (!moe_cpu) {
-        const char *env = std::getenv("SHELF_MOE_CPU");
-        if (env && *env) {
-            require(std::string_view(env) == "0" || std::string_view(env) == "1",
-                    "SHELF_MOE_CPU は 0 または 1 で指定してください");
-            moe_cpu = std::string_view(env) == "1";
-        }
-    }
-    if (host_experts == 0) {
-        const char *env = std::getenv("SHELF_MOE_HOST_EXPERTS");
-        if (env && *env) {
-            auto [p, err] = std::from_chars(env, env + std::strlen(env), host_experts);
-            require(err == std::errc{} && p == env + std::strlen(env) && host_experts >= 0 && host_experts <= 511,
-                    "SHELF_MOE_HOST_EXPERTS が不正です");
-        }
-    } else {
+    if (host_experts != 0) {
         require(host_experts > 0 && host_experts <= 511, "ホスト常駐 expert 数は 1〜511 で指定してください");
     }
     require(!(moe_cpu || host_experts > 0) || tp == 1,
@@ -710,13 +688,7 @@ Checkpoint::Checkpoint(const Path &model, const Path &engram, const Path &draft,
     size_t slot_bytes = 0;
     if (moe_cpu && host_experts == 0) {
         slot_bytes = slot_bytes_of();
-        const char *reserve_env = std::getenv("SHELF_MOE_CPU_RESERVE_MIB");
-        unsigned long reserve_mib = 4096ul;
-        if (reserve_env && *reserve_env) {
-            auto [p, err] = std::from_chars(reserve_env, reserve_env + std::strlen(reserve_env), reserve_mib);
-            require(err == std::errc{} && p == reserve_env + std::strlen(reserve_env),
-                    "SHELF_MOE_CPU_RESERVE_MIB が不正です");
-        }
+        constexpr unsigned long reserve_mib = 4096ul;
         size_t free_vram = 0, total_vram = 0;
         require(hipSetDevice(devices[0]) == hipSuccess && hipMemGetInfo(&free_vram, &total_vram) == hipSuccess,
                 "GPU 空き容量の取得に失敗しました");

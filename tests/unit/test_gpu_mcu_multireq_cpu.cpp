@@ -68,9 +68,7 @@ int main(int argc, char** argv) {
     ctx.check(mcu::mcu_batch_decode_hot(2u, 32u, 970u) == 64u, "TP2 hot default");
     ctx.check(mcu::mcu_batch_decode_hot(2u, 32u, 31u) == 31u, "TP2 short vocabulary");
     ctx.check(mcu::mcu_batch_decode_hot(2u, 0u, 970u) == 0u, "TP2 disabled refinement");
-    setenv("SHELF_HEAD_SCREEN_HOT", "32", 1);
-    ctx.check(mcu::mcu_batch_decode_hot(2u, 32u, 970u) == 32u, "TP2 explicit override");
-    unsetenv("SHELF_HEAD_SCREEN_HOT");
+
     ctx.check(!mcu::mcu_batch_decode_enabled() && mcu::mcu_batch_decode_min_rows() == 2u &&
               mcu::mcu_batch_decode_burst_cap() == 16u, "default batch options under SHELF_MCU=0");
     setenv("SHELF_MCU", "1", 1);
@@ -80,18 +78,9 @@ int main(int argc, char** argv) {
     setenv("SHELF_MCU", "0", 1);
     setenv("SHELF_MCU_BATCH_DECODE", "1", 1);
     ctx.check(mcu::mcu_batch_decode_enabled(true), "TP2 FP8 explicit batch decode");
-    setenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS", "1", 1);
-    ctx.check(mcu::mcu_batch_decode_enabled() && mcu::mcu_batch_decode_min_rows() == 1u,
-              "explicit single request");
     unsetenv("SHELF_MCU");
-    for (uint32_t n = 1u; n <= 32u; ++n) {
-        setenv("SHELF_MCU_BATCH_BURST", std::to_string(n).c_str(), 1);
-        ctx.check(mcu::mcu_batch_decode_burst_cap() == n, "valid burst length");
-    }
-    for (const auto* invalid : {"", "0", "-1", "33", "2oops", "99999999999999999999"}) {
-        setenv("SHELF_MCU_BATCH_BURST", invalid, 1);
-        ctx.check(mcu::mcu_batch_decode_burst_cap() == 16u, "invalid burst length");
-    }
+    ctx.check(mcu::mcu_batch_decode_min_rows() == 2u, "fixed min rows default");
+    ctx.check(mcu::mcu_batch_decode_burst_cap() == 16u, "fixed burst cap default");
 
     ctx.check(sizeof(mcu::McuMultiReqSlotDesc) == 64u, "McuMultiReqSlotDesc is 64B");
     ctx.check(alignof(mcu::McuMultiReqSlotDesc) == 16u, "McuMultiReqSlotDesc is 16B aligned");

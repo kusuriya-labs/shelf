@@ -1299,15 +1299,7 @@ hipError_t launch_gdn_recurrence_prefill_chunked(const GdnRecurrenceArgs& a,
     launched = false;
     namespace p = gdn_prefill_impl;
     if (!detail::device_supports_gfx12_wmma()) return hipSuccess;
-    static const bool enabled = [] {
-        const char* e = std::getenv("SHELF_GDN_PREFILL_CHUNKED");
-        return e == nullptr || e[0] == '\0' || e[0] != '0';
-    }();
-    static const uint32_t min_rows = [] {
-        const char* e = std::getenv("SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS");
-        return e != nullptr && e[0] != '\0' ? static_cast<uint32_t>(std::atoi(e)) : 2u;
-    }();
-    if (!enabled || a.max_request_rows < min_rows || a.max_request_rows == 0u ||
+    if (a.max_request_rows < 2u || a.max_request_rows == 0u ||
         a.max_request_rows > UINT32_MAX - p::kWsRowsFast)
         return hipSuccess;
     if (a.head_k != p::kD || a.head_v == 0u || a.head_v % p::kSV != 0u) return hipSuccess;

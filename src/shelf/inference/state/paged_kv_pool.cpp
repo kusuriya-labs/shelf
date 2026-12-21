@@ -11,23 +11,9 @@
 namespace shelf {
 namespace state {
 
-uint32_t kv_vram_tokens_override() noexcept {
-    const char* env = std::getenv("SHELF_KV_VRAM_TOKENS");
-    if (env == nullptr || env[0] == '\0') return 0u;
-    char* end = nullptr;
-    const unsigned long v = std::strtoul(env, &end, 10);
-    if (end == env || end == nullptr || *end != '\0') return 0u;
-    return v > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(v);
-}
+uint32_t kv_vram_tokens_override() noexcept { return 0u; }
 
-uint32_t kv_sink_tokens_override() noexcept {
-    const char* env = std::getenv("SHELF_KV_SINK_TOKENS");
-    if (env == nullptr || env[0] == '\0') return 512u;
-    char* end = nullptr;
-    const unsigned long v = std::strtoul(env, &end, 10);
-    if (end == env || end == nullptr || *end != '\0' || *env == '-' || v >= UINT32_MAX) return 512u;
-    return v > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(v);
-}
+uint32_t kv_sink_tokens_override() noexcept { return 512u; }
 
 namespace {
 inline std::size_t rotg4_sink_elems_per_slot(

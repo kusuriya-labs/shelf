@@ -494,24 +494,14 @@ struct LayerOutputDump {
     }
 };
 
-bool layer_output_dump_enabled() {
-    const char* dir = std::getenv("SHELF_LAYER_DUMP_DIR");
-    return dir != nullptr && dir[0] != '\0';
-}
+constexpr bool layer_output_dump_enabled() { return false; }
 
 static bool tp_segment_graph_enabled() {
     const char* env = std::getenv("SHELF_TP_HIP_GRAPH");
     return env == nullptr || env[0] == '\0' || env[0] != '0';
 }
 
-static uint32_t tp_segment_graph_verify_max_rows() {
-    const char* env = std::getenv("SHELF_TP_HIP_GRAPH_VERIFY");
-    if (env != nullptr && env[0] != '\0') {
-        if (env[0] == '0') return 0u;
-        return UINT32_MAX;
-    }
-    return 64u;
-}
+static constexpr uint32_t tp_segment_graph_verify_max_rows() { return 64u; }
 
 
 
@@ -561,7 +551,7 @@ Status launch_program_run(
         dump.entries = &dump_entries;
         dump.rank = executor.tp_rank;
         dump.run = dump_run.fetch_add(1);
-        dump.dir = std::getenv("SHELF_LAYER_DUMP_DIR");
+        dump.dir = nullptr;
         dump_sink.on_value = [&dump](std::uint32_t value_id, const void* device_ptr,
                                      std::uint32_t row_stride, std::uint32_t feature_count,
                                      ::shelf::runtime::ValueDType dtype, std::uint32_t rows,
@@ -590,7 +580,7 @@ Status launch_program_run(
             ctx.value_trace == nullptr &&
             program_index < executor.tp_segment_graphs.size();
         if (tp_graph_ready) {
-            if (std::getenv("SHELF_TP_GRAPH_DEBUG") != nullptr) {
+            if (false) {
                 static thread_local bool printed = false;
                 if (!printed) {
                     printed = true;
@@ -702,10 +692,7 @@ static int graph_slot_index(::shelf::runtime::RowBucket bucket) {
     return row_bucket_index(bucket);
 }
 
-static bool graph_debug_enabled() {
-    static const bool enabled = std::getenv("SHELF_GRAPH_DEBUG") != nullptr;
-    return enabled;
-}
+static constexpr bool graph_debug_enabled() { return false; }
 
 static bool graph_debug_first(uint32_t bucket_index) {
     static std::array<uint8_t, ::shelf::runtime::ProgramSet::kRowBucketCount> seen{};
@@ -1626,15 +1613,12 @@ Result<PendingBatch> submit_co_batch(
     const bool spec_verify_without_history =
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         options.gdn_spec_history.recurrent_history == nullptr && !compact_history;
-    const char* verify_graph_env = std::getenv("SHELF_GRAPH_VERIFY");
     const bool dflash_target =
         executor.config.default_verify_graph_cache &&
         executor.config.target_hidden_tap_count != 0u;
     const bool use_verify_slot_cache =
         (options.mcu_mtp_tail == nullptr) && (dflash_target || options.use_verify_graph);
-    const bool verify_graph_enabled = verify_graph_env == nullptr
-        ? use_verify_slot_cache
-        : verify_graph_env[0] != '\0' && verify_graph_env[0] != '0';
+    const bool verify_graph_enabled = use_verify_slot_cache;
     const bool single_verify_graph =
         R == 1u && (dflash_target || N <= 64u);
     const bool multi_verify_graph =
@@ -1676,10 +1660,7 @@ Result<PendingBatch> submit_co_batch(
         : nullptr;
     const bool single_decode_graph_enabled = single_decode_env == nullptr ||
         (single_decode_env[0] != '\0' && std::strcmp(single_decode_env, "0") != 0);
-    static const bool qsa_graph_enabled = [] {
-        const char* env = std::getenv("SHELF_QSA_HIP_GRAPH");
-        return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
-    }();
+    constexpr bool qsa_graph_enabled = true;
     const bool custom_batch_eligible =
         custom_decode.whole_program_dispatch != nullptr &&
         (!custom_decode.require_zero_target_taps || executor.config.target_hidden_tap_count == 0u) &&
@@ -2042,9 +2023,7 @@ Result<PendingBatch> submit_co_batch(
         if (!has_external_input)
             return Status::make_ok();
         {
-            const char* ple_timing_env = std::getenv("SHELF_PLE_TIMING");
-            const bool ple_timing =
-                ple_timing_env != nullptr && ple_timing_env[0] != '0';
+            constexpr bool ple_timing = false;
             if (use_device_token_external_input) {
                 const std::size_t needed_slice_bytes =
                     executor.config.staging_slots() * ext_slice_slot_bytes;
@@ -3380,56 +3359,8 @@ void PendingBatch::destroy() noexcept {
     output = BatchExecutionOutput{};
 }
 
-std::vector<LayerOverrideSource> read_layer_override_sources(uint32_t hidden) {
-    std::vector<LayerOverrideSource> out;
-    const char* ovr = std::getenv("SHELF_LAYER_INPUT_OVERRIDE");
-    if (ovr == nullptr) return out;
-    const char* p = ovr;
-    while (*p != '\0' && out.size() < kMaxTargetHiddenTaps) {
-        char* end = nullptr;
-        const unsigned long lid = std::strtoul(p, &end, 10);
-        if (end == p || *end != ':') break;
-        p = end + 1;
-        const char* comma = std::strchr(p, ',');
-        const char* path_end = comma != nullptr ? comma : p + std::strlen(p);
-        const std::string path(p, static_cast<std::size_t>(path_end - p));
-        FILE* f = std::fopen(path.c_str(), "rb");
-        if (f == nullptr) {
-            std::fprintf(stderr, "layer override cannot open %s\n", path.c_str());
-            break;
-        }
-        std::fseek(f, 0, SEEK_END);
-        const long fbytes = std::ftell(f);
-        std::fseek(f, 0, SEEK_SET);
-        const std::size_t floats =
-            fbytes > 0 ? static_cast<std::size_t>(fbytes) / sizeof(float) : 0;
-        if (hidden == 0 || floats == 0 || floats % hidden != 0) {
-            std::fclose(f);
-            std::fprintf(stderr, "layer override bad size %s\n", path.c_str());
-            break;
-        }
-        std::vector<float> raw(floats);
-        if (std::fread(raw.data(), sizeof(float), floats, f) != floats) {
-            std::fclose(f);
-            std::fprintf(stderr, "layer override read failed %s\n", path.c_str());
-            break;
-        }
-        std::fclose(f);
-        LayerOverrideSource source;
-        source.layer = static_cast<uint32_t>(lid);
-        source.rows = static_cast<uint32_t>(floats / hidden);
-        source.hidden = hidden;
-        source.host.resize(floats);
-        for (std::size_t i = 0; i < floats; ++i) {
-            uint32_t ui;
-            std::memcpy(&ui, &raw[i], 4);
-            source.host[i] = static_cast<std::uint16_t>((ui + 0x8000u) >> 16);
-        }
-        out.push_back(std::move(source));
-        if (comma == nullptr) break;
-        p = comma + 1;
-    }
-    return out;
+std::vector<LayerOverrideSource> read_layer_override_sources(uint32_t) {
+    return {};
 }
 
 bool program_needs_exl3_workspace(const ::shelf::runtime::Program& program) noexcept {
@@ -3639,9 +3570,6 @@ Result<ExecutorPlan> plan_executor(
     opts.max_token_rows = Npad;
     opts.max_output_rows = MO;
     if (!custom_pass_ptrs.empty()) opts.custom_passes = &custom_pass_ptrs;
-    if (const char* nwr = std::getenv("SHELF_NO_WORKSPACE_REUSE")) {
-        if (nwr[0] != '\0') opts.no_workspace_reuse = true;
-    }
     auto set_res = ::shelf::runtime::build_program_set(
         lowered_graph, weight_view, pview,
         ::shelf::runtime::ExecutionClass::DECODE, opts);

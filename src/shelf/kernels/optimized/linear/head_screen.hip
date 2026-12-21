@@ -2243,37 +2243,13 @@ HeadScreenMode parse_head_screen_mode(const char* value, HeadScreenMode fallback
     return fallback;
 }
 
-HeadScreenMode default_head_screen_mode() noexcept {
-    const char* value = std::getenv("SHELF_HEAD_SCREEN");
-    return parse_head_screen_mode(value, HeadScreenMode::Bit3);
-}
+HeadScreenMode default_head_screen_mode() noexcept { return HeadScreenMode::Bit3; }
 
-uint32_t default_head_screen_hot() noexcept {
-    const char* value = std::getenv("SHELF_HEAD_SCREEN_HOT");
-    if (value == nullptr || value[0] == '\0') return kHeadScreenDefaultHot;
-    char* end = nullptr;
-    const unsigned long parsed = std::strtoul(value, &end, 10);
-    if (*value < '0' || *value > '9' || *end != '\0') return kHeadScreenDefaultHot;
-    if (parsed > kHeadScreenMaxHot) return kHeadScreenMaxHot;
-    return static_cast<uint32_t>(parsed);
-}
+uint32_t default_head_screen_hot() noexcept { return kHeadScreenDefaultHot; }
 
-HeadScreenMode default_draft_head_screen_mode() noexcept {
-    const char* value = std::getenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE");
-    return value != nullptr && std::strcmp(value, "bit2") == 0
-        ? HeadScreenMode::Bit2 : HeadScreenMode::Bit3;
-}
+HeadScreenMode default_draft_head_screen_mode() noexcept { return HeadScreenMode::Bit3; }
 
-uint32_t default_draft_head_screen_hot() noexcept {
-    const char* value = std::getenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT");
-    if (value == nullptr || value[0] == '\0') return kHeadScreenDraftDefaultHot;
-    char* end = nullptr;
-    const unsigned long parsed = std::strtoul(value, &end, 10);
-    if (*value < '0' || *value > '9' || *end != '\0') return kHeadScreenDraftDefaultHot;
-    if (parsed < kHeadScreenDraftMinHot) return kHeadScreenDraftMinHot;
-    if (parsed > kHeadScreenDraftMaxHot) return kHeadScreenDraftMaxHot;
-    return static_cast<uint32_t>(parsed);
-}
+uint32_t default_draft_head_screen_hot() noexcept { return kHeadScreenDraftDefaultHot; }
 
 std::size_t head_screen_codes_bytes(uint32_t vocab, uint32_t hidden, HeadScreenMode mode) noexcept {
     if ((mode != HeadScreenMode::Bit3 && mode != HeadScreenMode::Bit2) ||

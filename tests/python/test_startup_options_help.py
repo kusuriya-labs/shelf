@@ -48,10 +48,9 @@ class TestStartupOptionsHelp(unittest.TestCase):
         self.assertIn("Advanced options:", text)
         self.assertIn("Debug / experimental options:", text)
         self.assertIn("--loop-adapter", text)
-        self.assertIn("--dflash2-radix-topn", text)
-        self.assertIn("Radix top-n", text)
+        self.assertIn("--ja-langmix-guard", text)
 
-    def test_server_tier_counts_and_current_aliases(self):
+    def test_server_tier_counts_and_canonical_parallel_flags(self):
         parser = shelf_server.build_server_parser()
         groups = {group.title: group for group in parser._action_groups}
         basic = [action for action in groups["Basic options"]._group_actions
@@ -61,39 +60,23 @@ class TestStartupOptionsHelp(unittest.TestCase):
         self.assertIn("vision_device", {action.dest for action in basic})
         advanced = groups["Advanced options"]._group_actions
         self.assertIn("vision_cpu_dtype", {action.dest for action in advanced})
-        self.assertEqual(len(debug), 9)
+        self.assertEqual(len(debug), 1)
         opts = shelf_server.parse_args([
-            "--model-dir", "models/unused", "--device", "0,1", "--dp", "1", "--tp", "2",
+            "--model-dir", "models/unused", "--device", "0,1",
+            "--data-parallel", "1", "--tensor-parallel", "2",
         ])
         self.assertEqual(opts.data_parallel, 1)
         self.assertEqual(opts.tensor_parallel, 2)
+        for removed in ("--dp", "--tp", "--dflash2-radix-topn", "--prefix-cache-strategy"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+                shelf_server.parse_args(["--model-dir", "models/unused", removed, "1"])
+            self.assertEqual(raised.exception.code, 2)
 
     def test_help_flag_does_not_replace_missing_option_value(self):
         for flag in ("--help", "--help-all"):
             with redirect_stderr(StringIO()):
                 with self.assertRaises(SystemExit) as raised:
                     shelf_server.parse_args(["--model-dir", flag])
-            self.assertEqual(raised.exception.code, 2)
-
-    def test_server_radix_topn_bounds_and_forwarding(self):
-        for value in ("0", "1", "4294967295"):
-            opts = shelf_server.parse_args([
-                "--model-dir", "models/unused",
-                "--dflash2-model-dir", "draft/unused",
-                "--dflash2-radix-topn", value,
-            ])
-            self.assertEqual(opts.dflash2_radix_topn, int(value))
-            argv = shelf_server.build_compute_argv(opts)
-            index = argv.index("--dflash2-radix-topn")
-            self.assertEqual(argv[index + 1], value)
-
-        for value in ("-1", "4294967296", "abc", "1.0"):
-            with redirect_stderr(StringIO()):
-                with self.assertRaises(SystemExit) as raised:
-                    shelf_server.parse_args([
-                        "--model-dir", "models/unused",
-                        "--dflash2-radix-topn", value,
-                    ])
             self.assertEqual(raised.exception.code, 2)
 
     def test_doc_parser_preserves_tiers(self):

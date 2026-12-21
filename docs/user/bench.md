@@ -50,9 +50,6 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 | --- | --- |
 | `--prompt-tokens N` | (default 128) |
 | `--prefill-chunk N` | (default 0 = up to 8192 tokens per batch) |
-| `--ple-prefetch 0\|1` | prefetch the next PLE rows during prefill (default 1) |
-| `--gap-keepalive US` | (default 0 = off; keep the CP awake) |
-| `--gap-keepalive-flags N` | (default hipEventDisableSystemFence; -1 = hipEventCreate) |
 | `--mode forward\|greedy` | (default forward) |
 | `--device LIST` | comma separated GPUs, one per --tensor-parallel rank (default 0; e.g. --device 0,2) |
 | `--tensor-parallel N` | tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1) |
@@ -60,28 +57,14 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 | `--page-tokens N` | (default 16) |
 | `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT]` | (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4) |
 | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
-| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--rope-factor auto \| 1 \| 2 \| 4` | (default auto) |
 | `--arena-gib N` | (default auto = free VRAM minus 1.125 GiB) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
-| `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
-| `--moe-cache-min-gain N` | minimum frequency gain to swap (default 150) |
-| `--moe-cache-rebalance-steps N` | rebalance interval in steps (default 4) |
-| `--moe-cache-rebalance-routes N` | rebalance interval in routes (0 = auto) |
-| `--moe-cache-decay N` | halve expert frequency at this count (default 4096) |
-| `--moe-cache-log-interval N` | expert cache hit-rate log interval (default 64) |
-| `--moe-cache-oracle 0\|1` | log cache oracle decisions (default 0) |
-| `--ple-hot-cache-gib N` | pinned host block cache for PLE (default 0) |
-| `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
-| `--lm-head-int8 0\|1` | quantize the BF16 lm head to INT8 W32 on load (default 1) |
-| `--pcie-frac F` | share of PCIe the runtime may use (default 0.25) |
-| `--pcie-gbps F` | assumed PCIe bandwidth in GB/s (default 25) |
 | `--runs N` | (default 3) |
 | `--warmup N` | (default 0) |
 | `--tokens-file PATH` | PSKLDTOK corpus file used as the prompt |
-| `--tokens-offset N` | corpus position to start the prompt (default 0) |
 | `--perf-stats-output PATH` | (default none; per-kernel dispatch counters JSON, needs SHELF_QWEN35_PERF_STATS=1) |
 | `--output PATH` | (default none) |
 <!-- /cli:bench-pp -->
@@ -92,7 +75,7 @@ Qwen の RoPE 設定はモデルから自動で読み取り、この合計が Ro
 Qwen3.8-Flash-Next の `pp` では、EXL3 は TP=4、Quark MXFP4 はメモリ容量が足りる場合に TP=2 を使う。`--mode forward` でも最終 chunk の最終行の logits を計算する
 （lm_head 以降の dispatch は mode と TP で変わらない）。
 
-`--tokens-file` を指定すると PSKLDTOK corpus の先頭（`--tokens-offset` 以降）を prompt に
+`--tokens-file` を指定すると PSKLDTOK corpus の先頭を prompt に
 使う。省略時は token id 1 の繰り返しになる。
 
 `--moe-cpu` の prefill は token id の分布でホスト側エキスパートの発火数が大きく変わる。
@@ -125,34 +108,16 @@ CPU 側の区間時間出力（`SHELF_PP_HOST_TIMING=1`）を含む診断用環�
 | `--page-tokens N` | (default 16) |
 | `--kv-cache-dtype bf16\|fp8\|rotg4[:FORMAT]` | (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4) |
 | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
-| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--rope-factor auto \| 1 \| 2 \| 4` | (default auto) |
 | `--arena-gib N` | (default auto = free VRAM minus 1.125 GiB) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
-| `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
-| `--moe-cache-min-gain N` | minimum frequency gain to swap (default 150) |
-| `--moe-cache-rebalance-steps N` | rebalance interval in steps (default 4) |
-| `--moe-cache-rebalance-routes N` | rebalance interval in routes (0 = auto) |
-| `--moe-cache-decay N` | halve expert frequency at this count (default 4096) |
-| `--moe-cache-log-interval N` | expert cache hit-rate log interval (default 64) |
-| `--moe-cache-oracle 0\|1` | log cache oracle decisions (default 0) |
-| `--ple-hot-cache-gib N` | pinned host block cache for PLE (default 0) |
-| `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
-| `--lm-head-int8 0\|1` | quantize the BF16 lm head to INT8 W32 on load (default 1) |
-| `--pcie-frac F` | share of PCIe the runtime may use (default 0.25) |
-| `--pcie-gbps F` | assumed PCIe bandwidth in GB/s (default 25) |
 | `--output PATH` | (default none) |
-| `--gap-keepalive US` | (default 0 = off; keep the CP awake) |
-| `--gap-keepalive-flags N` | (default hipEventDisableSystemFence; -1 = hipEventCreate) |
 | `--perf-stats-output PATH` | (default none; per-kernel dispatch counters JSON, needs SHELF_QWEN35_PERF_STATS=1) |
 | `--tokens-file PATH` | PSKLDTOK corpus file used as the context |
-| `--tokens-offset N` | corpus position to start the context (default 0) |
 | `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
 | `--loop-depth T` | recurrent middle-layer loop passes T >= 1 |
-| `--loop-gate MODE` | LoopCD-Hidden gate: think \| always \| off (default think) |
-| `--loop-cd-alpha F` | LoopCD-Hidden extrapolation alpha (< 0 = auto) |
 <!-- /cli:bench-tg -->
 
 中間層ループの対応モデル、深さ、外挿係数の範囲は [compute の Looped Adapter](compute.md#looped-adapter後付け中間層ループ--loopcd-hidden) を参照。
@@ -164,7 +129,7 @@ N 枚の GPU に分割する。`--device` には N 個の GPU を指定する。
 TP の decode は rank0 の stream で測り、`tp=` / `devices=` を出力する。
 EXL3 INT8 の routed expert は local の N / K が 128 の倍数でなければならないため、
 checkpoint によっては TP>1 を起動できない。
-`--tokens-file` / `--tokens-offset` は prefill する context を PSKLDTOK corpus から取る。
+`--tokens-file` は prefill する context を PSKLDTOK corpus から取る。
 
 `--kv-cache-dtype fp8` は KV cache を fp8 E4M3 にする。grouped expert checkpoint（MoE）でも
 bf16 / fp8 の双方で `KV_APPEND` と `PAGED_ATTENTION` が registered geometry であり、
@@ -243,7 +208,6 @@ byte order は同一ホスト内での比較を前提とする。
 | `--page-tokens N` | default KV page size in tokens (default 16) |
 | `--kv-cache-dtype SPEC` | default KV cache dtype: bf16\|fp8\|rotg4[:FORMAT] (default bf16) |
 | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM) |
-| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM when L2 offload is active (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
 | `--rope-factor FACTOR` | default RoPE scaling: auto \| 1 \| 2 \| 4 (default auto) |
 | `--prefill-chunk N` | default prefill chunk size (default 0 = auto) |
@@ -252,18 +216,11 @@ byte order は同一ホスト内での比較を前提とする。
 | `--max-concurrent-requests N` | default max concurrent requests for serve cases (default 0 = auto) |
 | `--prefill-decode-interval N` | prefill chunks per decode step for serve cases (default 1) |
 | `--prefix-cache 0\|1` | default prefix cache enable for serve cases (default 1) |
-| `--ple-dir PATH` | optional PLE table directory override |
 | `--tokens-file PATH` | default PSKLDTOK corpus file for cases |
-| `--tokens-offset N` | default corpus offset (default 0) |
 | `--mtp` | preload MTP drafter weights for single-load serve cases |
 | `--mtp-drafts N` | default MTP draft token count (default 0 = model default) |
-| `--mtp-window N` | default MTP drafter attention window (default 4096) |
-| `--mtp-sink N` | default MTP drafter sink tokens (default 64) |
 | `--ngram` | enable online n-gram speculation by default |
 | `--no-ngram` | disable online n-gram speculation by default |
-| `--ngram-drafts N` | default online n-gram draft count (default 15) |
-| `--ngram-min-match N` | default online n-gram minimum match length (default 0 = auto) |
-| `--ngram-max-match N` | default online n-gram maximum match length (default 32) |
 | `--dflash2-model-dir PATH` | default DFlash2 drafter model directory |
 | `--dflash2-drafts N` | default DFlash2 draft token count (default 7) |
 | `--dflash2-adaptive` | enable DFlash2 adaptive K by default (default ON) |
@@ -279,22 +236,8 @@ byte order は同一ホスト内での比較を前提とする。
 | `--kv-pool-tokens N` | Hy4-Flash paged KV pool token capacity (default 0 = auto) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
-| `--moe-cache-swap-budget N` | expert cache swap budget (default 96) |
-| `--moe-cache-min-gain N` | minimum frequency gain to swap (default 150) |
-| `--moe-cache-rebalance-steps N` | rebalance interval in steps (default 4) |
-| `--moe-cache-rebalance-routes N` | rebalance interval in routes (0 = auto) |
-| `--moe-cache-decay N` | halve expert frequency at this count (default 4096) |
-| `--moe-cache-log-interval N` | expert cache hit-rate log interval (default 64) |
-| `--moe-cache-oracle 0\|1` | log cache oracle decisions (default 0) |
-| `--ple-hot-cache-gib N` | pinned host block cache for PLE (default 0) |
-| `--ple-prefault 0\|1` | prefault mmap PLE table on load when RAM allows (default 1) |
-| `--lm-head-int8 0\|1` | quantize the BF16 lm head to INT8 W32 on load (default 1) |
-| `--pcie-frac F` | share of PCIe the runtime may use (default 0.25) |
-| `--pcie-gbps F` | assumed PCIe bandwidth in GB/s (default 25) |
 | `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
 | `--loop-depth T` | default recurrent middle-layer loop passes T >= 1 |
-| `--loop-gate MODE` | default LoopCD-Hidden gate: think \| always \| off (default think) |
-| `--loop-cd-alpha F` | default LoopCD-Hidden extrapolation alpha (< 0 = auto) |
 <!-- /cli:bench-suite -->
 
 `--spec PATH`（`-` で標準入力）に JSON マニフェストを渡すか、`--case` を複数回指定してケース列を定義する。CLI 引数は JSON トップレベルの共通設定を上書きし、各ケース内の設定は共通設定を上書きする。`--json-out PATH`（既定は標準出力）に `model_load_ms`・`total_wall_ms`・各ケースの計測結果を構造化 JSON で出力する。
@@ -382,7 +325,6 @@ RotG4 の既定は `rotg4:k4v4` で、L2/L3 からの復元時も先頭 16 ト�
 | `--max-new N` | decode tokens per measurement (default: 16) |
 | `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] (default: rotg4:k4v4) |
 | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
-| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--l1-checkpoints N` | L1 prefix cache checkpoints (default: 4) |
 | `--l2-mib N` | kv-tier L2 host RAM capacity in MiB (default: 2048) |
@@ -427,7 +369,6 @@ RotG4 の既定は `rotg4:k4v4` で、L2/L3 からの復元時も先頭 16 ト�
 | `--l3-mib N` | kv-tier L3 NVMe SSD capacity in MiB (default: 8192) |
 | `--kv-cache-dtype SPEC` | bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] (default: rotg4:k4v4) |
 | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
-| `--kv-vram-sink-tokens N` | leading sink tokens kept resident in VRAM (default 512) |
 | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N (default auto) |
 | `--prefix-cache-policy MODE` | geometric \| keep-all \| tip-only (default: geometric) |
 | `--l3-dir PATH` | temporary L3 directory (default: /tmp/shelf_multi_turn_bench) |

@@ -270,7 +270,7 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             Path(invalid[3]).write_text(json.dumps([[]] * 41))
             self._expect_parse_error(invalid, "expert")
             self._expect_parse_error(args("0,1", 1) + ["--max-concurrent-requests", "17"], "1〜16")
-            explicit = server.parse_args(args("0,1,2,3", 4) + ["--tp", "4"])
+            explicit = server.parse_args(args("0,1,2,3", 4) + ["--tensor-parallel", "4"])
             self.assertFalse(explicit._parallel_auto)
             self.assertEqual(explicit.tensor_parallel, 4)
             self._expect_parse_error(args("0,1", 2), "owner")
@@ -305,7 +305,7 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             fn = self._write_dir(root, "fn", _flash_next_config(quant_method="exl3"))
 
             with patch.object(server.subprocess, "run", side_effect=AssertionError("unexpected auto resolution")):
-                for flag, degree in (("--tp", "1"), ("--dp", "1")):
+                for flag, degree in (("--tensor-parallel", "1"), ("--data-parallel", "1")):
                     self._expect_parse_error(["--model-dir", str(q4), "--device", "0,1", flag, degree],
                                              "--device expects 1")
                 for bad in ("0,00", "0,-1", "0,  ", ",1", "0,", "0,+1", "65536", "-0"):
@@ -313,7 +313,7 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
                 single = server.parse_args(["--model-dir", str(q4), "--device", " 00 "])
                 self.assertFalse(single._parallel_auto)
                 self.assertEqual(single.device, "0")
-            dp2 = server.parse_args(["--model-dir", str(q4), "--device", "0,1", "--dp", "2"])
+            dp2 = server.parse_args(["--model-dir", str(q4), "--device", "0,1", "--data-parallel", "2"])
             self.assertEqual((dp2.data_parallel, dp2.tensor_parallel), (2, 1))
             self.assertFalse(dp2._parallel_auto)
 
@@ -419,7 +419,7 @@ class ServerAutoTpDefaultTest(unittest.TestCase):
             cases = [
                 (["--model-dir", str(fn), "--device", "0,1"], 2, "auto", "TP=2 (devices: 0,1) (auto)"),
                 (["--model-dir", str(fn), "--device", "0,1,2,3"], 4, "auto", "TP=4 (devices: 0,1,2,3) (auto)"),
-                (["--model-dir", str(fn), "--device", "0,1", "--tp", "2"], 2, "explicit", "TP=2 (devices: 0,1)"),
+                (["--model-dir", str(fn), "--device", "0,1", "--tensor-parallel", "2"], 2, "explicit", "TP=2 (devices: 0,1)"),
             ]
             for args, exp_tp, exp_mode, exp_banner in cases:
                 captured = {}

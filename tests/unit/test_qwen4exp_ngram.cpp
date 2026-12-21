@@ -147,16 +147,12 @@ int main() {
         auto json = nq::serialize_manifest(manifest);
         check(json.ok(), "manifest serialize");
         std::ofstream(root / "ngram_manifest.json") << json.value();
-        for (const char* cache : {"0", "0.001"}) {
-            setenv("SHELF_PLE_HOT_CACHE_GIB", cache, 1);
-            unsetenv("SHELF_PLE_PREFAULT");
+        {
             auto model = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, root.string());
             check(model.ok() && model.value().ple_table(), "TP=1 model loads Ngram PLE");
             if (!model.ok() || !model.value().ple_table()) continue;
             const auto& table = *model.value().ple_table();
-            const bool full_resident = (cache[1] != '.');
-            check(table.prefaulted() == full_resident,
-                  "full resident Ngram PLE prefaults when host RAM allows, hot-cache skips prefault");
+            check(table.prefaulted(), "full resident Ngram PLE prefaults when host RAM allows");
             auto rows = table.ngram_rows({1, 2, 3}, 1);
             auto gathered = table.gather_bf16({1, 2, 3}, 1);
             check(rows.ok() && gathered.ok(), "gather");
@@ -169,7 +165,7 @@ int main() {
                 for (std::size_t j = 0; j < 160; ++j)
                     check(gathered.value()[h * 160 + j].data == shelf::f32_to_bf16_rne(direct[j]), "bitwise gather");
             }
-            check((table.cached_blocks() > 0) == (cache[1] == '.'), "cache path");
+            check(table.cached_blocks() == 0, "full resident path");
             std::uint64_t payload = 0;
             for (const auto& t : manifest.tables) {
                 const auto sb = nq::scale_count(t.dim, t.bits).value() * 2u;
@@ -195,28 +191,10 @@ int main() {
                       "batch gather matches consecutive single-position gathers bit for bit");
             }
         }
-        setenv("SHELF_PLE_HOT_CACHE_GIB", "0", 1);
-        setenv("SHELF_PLE_PREFAULT", "0", 1);
-        {
-            auto no_prefault_model = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, root.string());
-            check(no_prefault_model.ok() && no_prefault_model.value().ple_table() &&
-                      !no_prefault_model.value().ple_table()->prefaulted(),
-                  "SHELF_PLE_PREFAULT=0 disables mmap prefault");
-        }
-        unsetenv("SHELF_PLE_PREFAULT");
         {
             const auto geometry = shelf::qwen4::make_qwen4_ple_geometry(config).value();
-            setenv("SHELF_PLE_DIR", "", 1);
             auto model_table = PleTable::load_shared(root.string(), geometry);
-            check(model_table.ok(), "empty PLE directory uses the model");
-            const auto missing = root / "missing";
-            setenv("SHELF_PLE_DIR", missing.c_str(), 1);
-            auto absent = PleTable::load_shared(root.string(), geometry);
-            check(!absent.ok() && absent.status().message().find(missing.string()) != std::string::npos,
-                  "missing PLE override reports its path with a previous table still live");
-            setenv("SHELF_PLE_DIR", root.c_str(), 1);
-            check(PleTable::load_shared(missing.string(), geometry).ok(), "separate PLE directory");
-            unsetenv("SHELF_PLE_DIR");
+            check(model_table.ok(), "PLE loads from model directory");
         }
         auto bad = manifest;
         bad.tables[0].head = 16;

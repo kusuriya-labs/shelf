@@ -167,83 +167,13 @@ static int test_adaptive_controller() {
 }
 
 static void test_dfly_single_gpu_and_head_screen_config() {
-    unsetenv("SHELF_HY4_DFLY_SINGLE_GPU");
-    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN");
-    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
-    unsetenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN");
-
     if (Checkpoint::resolve_dfly_single_gpu(1, true) || Checkpoint::resolve_dfly_single_gpu(4, false) ||
         Checkpoint::resolve_dfly_single_gpu(2, true) || Checkpoint::resolve_dfly_single_gpu(4, true))
         throw std::runtime_error("単一 GPU DFly2 の既定無効条件が不正です");
-    setenv("SHELF_HY4_DFLY_SINGLE_GPU", "1", 1);
-    if (!Checkpoint::resolve_dfly_single_gpu(4, true) || !Checkpoint::resolve_dfly_single_gpu(2, true))
-        throw std::runtime_error("SHELF_HY4_DFLY_SINGLE_GPU=1 が反映されません");
-    setenv("SHELF_HY4_DFLY_SINGLE_GPU", "0", 1);
-    if (Checkpoint::resolve_dfly_single_gpu(4, true))
-        throw std::runtime_error("SHELF_HY4_DFLY_SINGLE_GPU=0 が反映されません");
-    setenv("SHELF_HY4_DFLY_SINGLE_GPU", "2", 1);
-    bool threw = false;
-    try {
-        (void)Checkpoint::resolve_dfly_single_gpu(4, true);
-    } catch (const std::invalid_argument &) {
-        threw = true;
-    }
-    if (!threw)
-        throw std::runtime_error("不正な SHELF_HY4_DFLY_SINGLE_GPU が拒否されません");
-    unsetenv("SHELF_HY4_DFLY_SINGLE_GPU");
-
-    if (Residency::resolve_dfly_head_screen(false) || !Residency::resolve_dfly_head_screen(true, 1, false) ||
-        !Residency::resolve_dfly_head_screen(true, 2, false) || Residency::resolve_dfly_head_screen(true, 4, false) ||
-        !Residency::resolve_dfly_head_screen(true, 4, true))
-        throw std::runtime_error("DFly2 head screen の既定値が不正です");
-    setenv("SHELF_HY4_DFLY_HEAD_SCREEN", "0", 1);
-    if (Residency::resolve_dfly_head_screen(true))
-        throw std::runtime_error("SHELF_HY4_DFLY_HEAD_SCREEN=0 が反映されません");
-    setenv("SHELF_HY4_DFLY_HEAD_SCREEN", "3bit", 1);
-    if (!Residency::resolve_dfly_head_screen(true))
-        throw std::runtime_error("SHELF_HY4_DFLY_HEAD_SCREEN=3bit が反映されません");
-    setenv("SHELF_HY4_DFLY_HEAD_SCREEN", "invalid", 1);
-    threw = false;
-    try {
-        (void)Residency::resolve_dfly_head_screen(true);
-    } catch (const std::invalid_argument &) {
-        threw = true;
-    }
-    if (!threw)
-        throw std::runtime_error("不正な SHELF_HY4_DFLY_HEAD_SCREEN が拒否されません");
-    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN");
-
     if (Residency::resolve_dfly_head_screen_hot() != 32u)
-        throw std::runtime_error("DFly2 head screen hot の既定値が不正です");
-    setenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT", "0", 1);
-    if (Residency::resolve_dfly_head_screen_hot() != 0u)
-        throw std::runtime_error("SHELF_HY4_DFLY_HEAD_SCREEN_HOT=0 が反映されません");
-    setenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT", "200", 1);
-    threw = false;
-    try {
-        (void)Residency::resolve_dfly_head_screen_hot();
-    } catch (const std::invalid_argument &) {
-        threw = true;
-    }
-    if (!threw)
-        throw std::runtime_error("範囲外の SHELF_HY4_DFLY_HEAD_SCREEN_HOT が拒否されません");
-    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
-
+        throw std::runtime_error("head_screen_hot の既定値が不正です");
     if (Residency::resolve_adaptive_ar_min() != default_adaptive_ar_min)
-        throw std::runtime_error("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN の既定値が不正です");
-    setenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN", "0", 1);
-    if (Residency::resolve_adaptive_ar_min() != 0)
-        throw std::runtime_error("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN=0 が反映されません");
-    setenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN", "40", 1);
-    threw = false;
-    try {
-        (void)Residency::resolve_adaptive_ar_min();
-    } catch (const std::invalid_argument &) {
-        threw = true;
-    }
-    if (!threw)
-        throw std::runtime_error("範囲外の SHELF_HY4_DFLY_ADAPTIVE_AR_MIN が拒否されません");
-    unsetenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN");
+        throw std::runtime_error("adaptive_ar_min の既定値が不正です");
 
     Checkpoint model;
     model.tp = 4;
@@ -255,46 +185,22 @@ static void test_dfly_single_gpu_and_head_screen_config() {
     if (tp4_default.dfly_head_screen || tp4_default.dfly_head_screen_sharded ||
         tp4_default.dfly_head_overhead_bytes(0) != 0)
         throw std::runtime_error("TP=4 既定の head screen 設定が不正です");
-    setenv("SHELF_HY4_DFLY_HEAD_SCREEN", "1", 1);
-    Residency tp4_opt_in(model, 32, 2);
-    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN");
-    if (!tp4_opt_in.dfly_head_screen || !tp4_opt_in.dfly_head_screen_sharded ||
-        tp4_opt_in.dfly_head_overhead_bytes(0) == 0 ||
-        tp4_opt_in.dfly_head_overhead_bytes(1) != tp4_opt_in.dfly_head_overhead_bytes(0) ||
-        tp4_opt_in.dfly_head_overhead_bytes(0) > (110ull << 20))
-        throw std::runtime_error("TP=4 明示有効時の分散 head screen 設定または VRAM 予約サイズが不正です");
 
-    setenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT", "unused", 1);
-    Residency disabled_hot(model, 32, 2);
-    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
-    for (int r = 0; r < 4; ++r)
-        if (disabled_hot.dfly_head_overhead_bytes(r) || disabled_hot.dfly_head_full_kmajor)
-            throw std::runtime_error("無効な head_screen にメモリを予約しています");
-
-    const auto quarter_head = tp4_opt_in.dfly_head_overhead_bytes(0);
     model.tp = 2;
     model.ranks = 2;
     Residency tp2_sharded(model, 32, 2);
     if (!tp2_sharded.dfly_head_screen || !tp2_sharded.dfly_head_screen_sharded ||
         tp2_sharded.dfly_head_overhead_bytes(0) == 0 ||
-        tp2_sharded.dfly_head_overhead_bytes(1) != tp2_sharded.dfly_head_overhead_bytes(0) ||
-        tp2_sharded.dfly_head_overhead_bytes(0) != 2 * quarter_head)
+        tp2_sharded.dfly_head_overhead_bytes(1) != tp2_sharded.dfly_head_overhead_bytes(0))
         throw std::runtime_error("TP=2 の分散 head screen 設定または VRAM 予約サイズが不正です");
+
     model.tp = 4;
     model.ranks = 4;
-
     model.dfly_single_gpu = true;
     Residency single_hot32(model, 32, 2);
     if (!single_hot32.dfly_head_screen || single_hot32.dfly_head_screen_sharded ||
         single_hot32.dfly_head_screen_hot != 32u || single_hot32.dfly_head_overhead_bytes(1) != 0)
         throw std::runtime_error("単一 GPU DFly2 で head screen が有効になりません");
-    const size_t bytes_hot32 = single_hot32.dfly_head_overhead_bytes(0);
-    setenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT", "0", 1);
-    Residency single_hot0(model, 32, 2);
-    const size_t bytes_hot0 = single_hot0.dfly_head_overhead_bytes(0);
-    unsetenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
-    if (bytes_hot0 == 0 || bytes_hot0 >= bytes_hot32 || bytes_hot0 > (430ull << 20) || bytes_hot32 > (710ull << 20))
-        throw std::runtime_error("DFly2 head screen の VRAM 予約サイズ計算が不正です");
 }
 
 static void test_weight_slice_and_cache_lifecycle() {
@@ -589,31 +495,8 @@ int main() {
             return 1;
         } catch (const std::invalid_argument &) {}
     }
-    setenv("SHELF_HY4_DFLY_DRAFTS", "3", 1);
-    Residency env_gpu(model, 32, 2);
-    if (env_gpu.draft_tokens != 3)
-        return 1;
-    setenv("SHELF_HY4_DFLY_DRAFTS", "6", 1);
-    try {
-        Residency env_bad(model, 32, 2);
-        return 1;
-    } catch (const std::invalid_argument &) {}
-    unsetenv("SHELF_HY4_DFLY_DRAFTS");
     if (gpu.adaptive_draft)
         return 1;
-    setenv("SHELF_HY4_DFLY_ADAPTIVE", "1", 1);
-    Residency adaptive_env_gpu(model, 32, 2);
-    if (!adaptive_env_gpu.adaptive_draft)
-        return 1;
-    Hy4BatchSession adaptive_session(adaptive_env_gpu, {}, {});
-    if (!adaptive_session.adaptive() || adaptive_session.k_switches() != 0)
-        return 1;
-    setenv("SHELF_HY4_DFLY_ADAPTIVE", "2", 1);
-    try {
-        Residency adaptive_bad(model, 32, 2);
-        return 1;
-    } catch (const std::invalid_argument &) {}
-    unsetenv("SHELF_HY4_DFLY_ADAPTIVE");
     Residency adaptive_explicit(model, 32, 2, 0, 4, true);
     if (!adaptive_explicit.adaptive_draft)
         return 1;

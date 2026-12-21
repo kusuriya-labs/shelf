@@ -1021,14 +1021,7 @@ hipError_t launch_split_reduce_qh(const PagedAttentionCommonArgs& a,
 
 namespace {
 
-uint32_t attention_split_reduce_qh_per_wg() {
-    const char* s = std::getenv("SHELF_PAGED_ATTENTION_SPLIT_REDUCE_QH");
-    if (s == nullptr || s[0] == '\0') return 1u;
-    const long n = std::strtol(s, nullptr, 10);
-    if (n == 1 || n == 2 || n == 3 || n == 4 || n == 6 || n == 8)
-        return static_cast<uint32_t>(n);
-    return 1u;
-}
+uint32_t attention_split_reduce_qh_per_wg() { return 1u; }
 
 }  // namespace
 

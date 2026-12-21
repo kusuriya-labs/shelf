@@ -23,10 +23,7 @@ namespace shelf {
 namespace runtime {
 
 inline bool ple_prefetch_enabled() noexcept {
-    const auto& proc_tuning = ::shelf::core::process_runtime_tuning();
-    if (proc_tuning.ple_prefetch.has_value()) return *proc_tuning.ple_prefetch;
-    const char* env = std::getenv("SHELF_PLE_PREFETCH");
-    return env == nullptr || env[0] == '\0' || env[0] != '0';
+    return true;
 }
 
 struct PlePrefetchKey {

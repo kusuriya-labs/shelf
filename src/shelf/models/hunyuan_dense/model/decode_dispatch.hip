@@ -35,20 +35,6 @@ constexpr std::array kLayerOrder{
     K::LINEAR_EXL3_INT8,
     K::RESIDUAL_ADD};
 
-bool env_enabled(const char* name) {
-    const char* e = std::getenv(name);
-    return e == nullptr || std::strcmp(e, "0") != 0;
-}
-
-bool debug_env_active() {
-    static const bool active = std::getenv("SHELF_OP_DUMP") || std::getenv("SHELF_OP_SYNC") ||
-                               std::getenv("SHELF_LAYER_DUMP_DIR") ||
-                               std::getenv("SHELF_LINEAR_INPUT_DUMP") ||
-                               std::getenv("SHELF_KV_CALIB_DUMP") ||
-                               std::getenv("SHELF_EXL3_INT8_DENSE") ||
-                               std::getenv("SHELF_EXL3_INT8_ROTATE_F4");
-    return active;
-}
 
 bool valid_kv_state(const runtime::Program& p, const runtime::DispatchBinding& d, uint32_t& out_layer) {
     for (const auto& s : p.states) {
@@ -64,12 +50,7 @@ Result<execution::OptimizedLaunchResult> try_hunyuan_qk_rope_norm_kv_append(
     const runtime::Program& p, size_t i, size_t end,
     execution::HostExecutionContext& c, hipStream_t stream) {
     const execution::OptimizedLaunchResult miss{};
-    static const bool enabled = [] {
-        return env_enabled("SHELF_HUNYUAN_DENSE_QK_FUSION") &&
-               !std::getenv("SHELF_OP_DUMP") && !std::getenv("SHELF_OP_SYNC") &&
-               !std::getenv("SHELF_LAYER_DUMP_DIR") && !std::getenv("SHELF_KV_CALIB_DUMP");
-    }();
-    if (!enabled || end - i < 5u || c.actual_rows < 2u || c.actual_rows > 65535u || c.tp_active || c.value_trace ||
+    if (end - i < 5u || c.actual_rows < 2u || c.actual_rows > 65535u || c.tp_active || c.value_trace ||
         c.layer_override_count || c.rope_positions || !c.row_positions || !c.row_sequence_slots ||
         !c.host_parameters || !c.rope_inv_freq || c.rope_table_stride < 64u)
         return miss;
@@ -222,8 +203,6 @@ Result<execution::OptimizedLaunchResult> try_hunyuan_qk_rope_norm_kv_append(
 }  // namespace
 
 bool hunyuan_decode_graph_eligible(const execution::HostExecutionContext& ctx) {
-    static const bool graph_ext = env_enabled("SHELF_HUNYUAN_DENSE_HIP_GRAPH");
-    if (!graph_ext) return false;
     return ctx.role == runtime::ExecutionRole::Decode &&
            ctx.actual_rows >= 1u && ctx.actual_rows <= 2048u &&
            ctx.num_requests == ctx.actual_rows &&
@@ -239,17 +218,7 @@ Result<bool> try_hunyuan_megakernel(
     const runtime::Program& program,
     execution::HostExecutionContext& ctx,
     hipStream_t stream) {
-    static const bool enabled = [] {
-        return !debug_env_active() &&
-               env_enabled("SHELF_HUNYUAN_DENSE_MEGAKERNEL") &&
-               env_enabled("SHELF_HUNYUAN_DENSE_PERSISTENT");
-    }();
-    const auto miss = [](const char* reason, size_t offset = 0) {
-        if (std::getenv("SHELF_HUNYUAN_DENSE_MEGAKERNEL_DEBUG"))
-            std::fprintf(stderr, "Hy-MT3 persistent decode: %s (%zu)\n", reason, offset);
-        return false;
-    };
-    if (!enabled) return false;
+    const auto miss = [](const char*, size_t = 0) { return false; };
     if (program.execution_class != runtime::ExecutionClass::DECODE ||
         ctx.role != runtime::ExecutionRole::Decode || ctx.actual_rows != 1u ||
         ctx.num_requests != 1u || ctx.num_decode_requests != 1u ||
@@ -439,10 +408,7 @@ Result<execution::OptimizedLaunchResult> try_hunyuan_decode(
         return try_hunyuan_qk_rope_norm_kv_append(p, i, end, c, stream);
     }
 
-    static const bool enabled = [] {
-        return env_enabled("SHELF_HUNYUAN_DENSE_MEGAKERNEL") && !debug_env_active();
-    }();
-    if (!enabled || p.execution_class != runtime::ExecutionClass::DECODE ||
+    if (p.execution_class != runtime::ExecutionClass::DECODE ||
         c.role != runtime::ExecutionRole::Decode || c.actual_rows != 1 || c.num_decode_requests != 1 ||
         c.num_requests != 1 || c.num_prefill_requests || c.num_verify_requests || c.value_trace ||
         c.layer_override_count || c.tp_active || c.rope_positions || c.spec.tree_anc_offsets ||

@@ -171,9 +171,7 @@ Result<MatrixWeight> load_expert_matrix(const qqb::QuantizedModelReader& reader,
     host_plane.cols = (tp_size > 1u && split_k) ? even_split : k;
     host_plane.k_padded = host_plane.cols;
 
-    const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
-    const bool cpu_enabled = shelf::core::process_runtime_tuning().moe_cpu ||
-        (cpu_mode != nullptr && std::strcmp(cpu_mode, "1") == 0);
+    const bool cpu_enabled = shelf::core::process_runtime_tuning().moe_cpu;
     const bool hybrid = host_experts != 0u && cpu_enabled;
 
     shelf::weights::ExpertGroupLoadRequest req;
@@ -308,9 +306,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
     auto config_result = moe::read_qwen4_moe_text_config(model_dir);
     if (!config_result.ok()) return config_result.status();
     const Qwen4TextConfig& config = config_result.value();
-    const char* cpu_mode = std::getenv("SHELF_MOE_CPU");
-    const bool hybrid = shelf::core::process_runtime_tuning().moe_cpu ||
-        (cpu_mode != nullptr && std::strcmp(cpu_mode, "1") == 0);
+    const bool hybrid = shelf::core::process_runtime_tuning().moe_cpu;
     if (hybrid && options.tp_size != 1)
         return Status::unsupported("CPU MoE requires single-device execution", __FILE__, __LINE__);
     if (hybrid && (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")
@@ -418,11 +414,7 @@ Result<Qwen4ExpRankWeights> load_qwen4exp_rank(const std::string& model_dir,
         }
         const unsigned total = local_experts;
         if (host_experts == 0) {
-            const char* reserve_env = std::getenv("SHELF_MOE_CPU_RESERVE_MIB");
-            char* end = nullptr;
-            const auto mib = reserve_env ? std::strtoul(reserve_env, &end, 10) : 4096ul;
-            if (reserve_env && (!*reserve_env || *end))
-                return Status::invalid_argument("SHELF_MOE_CPU_RESERVE_MIB requires an integer", __FILE__, __LINE__);
+            constexpr unsigned long mib = 4096ul;
             const auto free = arena.capacity() - arena.used();
             if (mib > (free >> 20) || !slot_bytes)
                 return Status::insufficient_memory("CPU MoE runtime reserve exceeds VRAM", __FILE__, __LINE__);

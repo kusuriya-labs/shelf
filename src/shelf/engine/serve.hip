@@ -50,14 +50,7 @@ uint32_t serve_mcu_mtp_mode() noexcept {
     return shelf::runtime::gpu_mcu::mcu_mtp_resolved_mode();
 }
 
-uint32_t serve_mcu_mtp_burst_rounds() noexcept {
-    const char* env = std::getenv("SHELF_MCU_SERVE_MTP_BURST");
-    if (env == nullptr || env[0] == '\0' || env[0] == '-') return 8u;
-    char* end = nullptr;
-    const unsigned long v = std::strtoul(env, &end, 10);
-    if (end == env || *end != '\0' || v == 0ul) return 8u;
-    return static_cast<uint32_t>(std::min<unsigned long>(v, 256ul));
-}
+constexpr uint32_t serve_mcu_mtp_burst_rounds() noexcept { return 8u; }
 
 struct ScopedMcuStopTokensGuard {
     shelf::scheduling::StopTokens* stops = nullptr;
@@ -847,13 +840,13 @@ struct ServeController::Impl {
                         snapshot.value().key =
                             shelf::runtime::mtp::mtp_prefix_key(tokens, position);
                         store_snapshot(std::move(snapshot.value()));
-                        if (std::getenv("SHELF_PFXDBG") != nullptr) {
+                        if (false) {
                             std::fprintf(stderr, "PFXDBG mtp save_output_tail pos=%u ok\n",
                                          position);
                         }
                         return;
                     }
-                    if (std::getenv("SHELF_PFXDBG") != nullptr) {
+                    if (false) {
                         std::fprintf(stderr, "PFXDBG mtp save_output_tail pos=%u: %s\n",
                                      position, saved.message().c_str());
                     }
@@ -913,7 +906,7 @@ struct ServeController::Impl {
         const shelf::Status saved = cache->save_input_boundary(
             *req.sequence, tokens, position, stream, nullptr);
         if (!saved.ok()) {
-            if (std::getenv("SHELF_PFXDBG") != nullptr) {
+            if (false) {
                 std::fprintf(stderr, "PFXDBG mtp save %u: %s\n", position,
                              saved.message().c_str());
             }
@@ -930,7 +923,7 @@ struct ServeController::Impl {
                 shelf::runtime::mtp::mtp_prefix_key(tokens, position);
             store_snapshot(std::move(snapshot.value()));
         }
-        if (std::getenv("SHELF_PFXDBG") != nullptr) {
+        if (false) {
             std::fprintf(stderr, "PFXDBG mtp save %u ok\n", position);
         }
         return shelf::Status::make_ok();
@@ -972,8 +965,7 @@ struct ServeController::Impl {
     }
 
     Status mtp_startup_warmup() {
-        const char* env = std::getenv("SHELF_SERVE_WARMUP");
-        if ((env && std::strcmp(env, "0") == 0) || config.dflash_enabled ||
+        if (config.dflash_enabled ||
             state.config_.tp != 1u) return Status::make_ok();
 
         auto& drafter = *mtp.batch.drafters[mtp.free_slots.back()];
@@ -2003,8 +1995,7 @@ struct ServeController::Impl {
 
     bool try_mtp_c1_mcu_step(std::vector<ServeEvent>& events) {
         auto& target = state.executor();
-        const char* dfa_env = std::getenv("SHELF_MCU_JSON_DFA_TOKENIZER");
-        if (mtp.batch.ranks.size() != 1u || (dfa_env != nullptr && dfa_env[0] != '\0')) return false;
+        if (mtp.batch.ranks.size() != 1u) return false;
         if (mtp.active.size() != 1u || !mtp.pending_prefill.empty() || !inflight.empty()) {
             return false;
         }
@@ -2188,9 +2179,7 @@ struct ServeController::Impl {
         };
 
         if (mcu_mode == 2u) {
-            const char* ngram_override = std::getenv("SHELF_MCU_MTP_NGRAM");
-            if (state.config_.ngram.enabled &&
-                (ngram_override == nullptr || ngram_override[0] == '\0')) {
+            if (state.config_.ngram.enabled) {
                 const uint32_t long_min_match = std::max<uint32_t>(
                     request.ngram.config().min_match, request.stochastic ? 10u : 8u);
                 const uint32_t long_min_avail = std::max<uint32_t>(5u, c1_drafts + 2u);
@@ -2691,7 +2680,7 @@ struct ServeController::Impl {
                 prefix[i] = static_cast<uint32_t>(request.input_ids[i]);
             const runtime::PrefixHit hit =
                 cache->lookup(prefix, static_cast<uint32_t>(prefix.size()) - 1u);
-            if (std::getenv("SHELF_PFXDBG") != nullptr) {
+            if (false) {
                 std::fprintf(stderr,
                              "PFXDBG mtp lookup hit=%d state=%u in=%zu snapshots=%zu\n",
                              static_cast<int>(hit.hit()), hit.state_position, prefix.size(),
@@ -2781,7 +2770,7 @@ struct ServeController::Impl {
                 (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
                 return outcome;
             }
-            if (std::getenv("SHELF_PFXDBG") != nullptr) {
+            if (false) {
                 std::fprintf(stderr,
                              "PFXDBG mtp restored prefix=%u target=%u mtp=%u last=%u tier=%u\n",
                              restored_tokens, sequence->position, drafter.sequence->position,
@@ -3260,12 +3249,9 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                 proposal_config.top_k = static_cast<uint32_t>(config.dflash_config.selector_top_k);
                 proposal_config.hidden_stride =
                     static_cast<uint32_t>(config.dflash_config.hidden_size);
-                const char* df_coarse_tp = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
                 proposal_config.max_rows = std::max<uint32_t>(
                     static_cast<uint32_t>(config.dflash_config.block_size), batch_max_rows);
-                proposal_config.enable_coarse_head =
-                    !self.state.config_.require_exact_logits &&
-                    (df_coarse_tp == nullptr || std::strcmp(df_coarse_tp, "0") != 0);
+                proposal_config.enable_coarse_head = !self.state.config_.require_exact_logits;
                 auto proposal_result =
                     runtime::dflash2::DFlash2TpProposal::create(proposal_config);
                 if (!proposal_result.ok()) return proposal_result.status();
@@ -3313,9 +3299,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             }
         }
         runtime::dflash2::DFlash2ExecutorConfig draft_config;
-        const char* df_coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
-        if (!self.state.config_.require_exact_logits && !target_lm_head_sharded &&
-            (df_coarse == nullptr || std::strcmp(df_coarse, "0") != 0)) {
+        if (!self.state.config_.require_exact_logits && !target_lm_head_sharded) {
             draft_config.coarse_head_bytes = self.state.config_.dflash2_coarse_bytes;
             const auto& target_exec = self.state.executor();
             if (target_exec.head_screen_source != nullptr &&
@@ -3882,12 +3866,8 @@ void ServeController::write_final_stats() {
                 static_cast<unsigned long long>(impl_->mtp.mcu_ngram_full_skip_hits));
         fflush(stderr);
     }
-    const char* serve_stats_env = std::getenv("SHELF_DFLASH2_SERVE_STATS");
     const bool show_ngram =
-        impl_->state.config_.ngram.enabled &&
-        (impl_->state.config_.ngram.stats ||
-         (serve_stats_env != nullptr && serve_stats_env[0] != '\0' &&
-          serve_stats_env[0] != '0'));
+        impl_->state.config_.ngram.enabled && impl_->state.config_.ngram.stats;
     if (show_ngram) {
         runtime::OnlineNgramStats ng = impl_->mtp.enabled
             ? impl_->mtp.completed_ngram_stats
@@ -3912,10 +3892,7 @@ void ServeController::write_final_stats() {
         fprintf(stderr, "NGRAM_CPU_US_PER_ROUND=%.3f\n", ng.cpu_us_per_round());
         fflush(stderr);
     }
-    if (!impl_->config.dflash_enabled ||
-        !(impl_->config.dflash_adaptive ||
-          (serve_stats_env != nullptr && serve_stats_env[0] != '\0' &&
-           serve_stats_env[0] != '0'))) {
+    if (!impl_->config.dflash_enabled || !impl_->config.dflash_adaptive) {
         return;
     }
     const auto& t = impl_->dflash_stats;

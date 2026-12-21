@@ -368,33 +368,15 @@ __global__ void tp_copy_f32_kernel(float* out, const float* in, uint64_t count,
     }
 }
 
-bool tp_debug_ring_enabled() {
-    const char* env = std::getenv("SHELF_TP_DEBUG_RING");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
-}
+constexpr bool tp_debug_ring_enabled() { return false; }
 
-bool tp_reduce_legacy() {
-    const char* env = std::getenv("SHELF_TP_REDUCE");
-    return env != nullptr && std::strcmp(env, "legacy") == 0;
-}
+constexpr bool tp_reduce_legacy() { return false; }
 
-bool tp_oneshot_enabled() {
-    const char* env = std::getenv("SHELF_TP_ONESHOT");
-    return env == nullptr || env[0] == '\0' || env[0] != '0';
-}
+constexpr bool tp_oneshot_enabled() { return true; }
 
-bool tp_peer_write_enabled() {
-    const char* env = std::getenv("SHELF_TP_PEER_WRITE");
-    return env == nullptr || env[0] == '\0' || env[0] != '0';
-}
+constexpr bool tp_peer_write_enabled() { return true; }
 
-bool tp_debug_enabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHELF_TP_DEBUG");
-        return env != nullptr && env[0] != '\0' && env[0] != '0';
-    }();
-    return enabled;
-}
+constexpr bool tp_debug_enabled() { return false; }
 
 
 uint32_t tp_grid_for(uint64_t count) {
@@ -647,29 +629,11 @@ bool tp_hier_target_views_disjoint(const TpSumTarget& t) noexcept {
            !overlaps(t.norm_weight, t.hc, t.hidden);
 }
 
-bool tp_hier_enabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHELF_TP_HIER");
-        return env == nullptr || env[0] == '\0' || env[0] != '0';
-    }();
-    return enabled;
-}
+constexpr bool tp_hier_enabled() { return true; }
 
-bool tp_prefill_ti8_enabled() {
-    const char* env = std::getenv("SHELF_TP_PREFILL_TI8");
-    return env == nullptr || env[0] == '\0' || env[0] != '0';
-}
+constexpr bool tp_prefill_ti8_enabled() { return true; }
 
-std::size_t tp_hier_min_bytes() {
-    static const std::size_t min_bytes = [] {
-        const char* env = std::getenv("SHELF_TP_HIER_MIN_BYTES");
-        if (env != nullptr && env[0] != '\0') {
-            return static_cast<std::size_t>(std::strtoull(env, nullptr, 10));
-        }
-        return static_cast<std::size_t>(262144u);
-    }();
-    return min_bytes;
-}
+constexpr std::size_t tp_hier_min_bytes() { return static_cast<std::size_t>(262144u); }
 
 std::size_t pcie_common_prefix_depth(const std::string& a, const std::string& b) noexcept {
     if (a.empty() || b.empty()) return 0u;
@@ -987,13 +951,6 @@ Result<std::unique_ptr<HipPeerTpTransport>> HipPeerTpTransport::create(
     }
     if (tp_debug_ring_enabled()) {
         std::size_t slots = 4096;
-        if (const char* slots_env = std::getenv("SHELF_TP_DEBUG_RING_SLOTS")) {
-            const unsigned long requested = std::strtoul(slots_env, nullptr, 10);
-            if (requested >= 2ul) {
-                slots = 1;
-                while (slots < requested) slots <<= 1u;
-            }
-        }
         transport->debug_rings_.resize(rank_count);
         for (std::size_t r = 0; r < rank_count; ++r) {
             auto ring = shelf::gpu::DebugRing::create(devices[r], slots);
@@ -2068,8 +2025,6 @@ bool HipPeerTpTransport::stream_signal_ready() const noexcept {
     if (devices_.size() != 2) return false;
     if (peer_link_.size() == 2u && (peer_link_[0][1] == 0u || peer_link_[1][0] == 0u))
         return false;
-    const char* env = std::getenv("SHELF_TP_SIGNAL_BARRIER");
-    if (env != nullptr && env[0] != '\0') return env[0] != '0';
     return backend_ == TpCombineBackend::StreamSignal;
 }
 
@@ -2750,8 +2705,7 @@ Status HipPeerTpTransport::launch_twoshot_ti8_4_rank(std::size_t r, std::size_t 
     args.cross_rank = static_cast<uint32_t>(cross);
     args.half_owner = topo.half_owner[r];
     args.is_sw0 = (topo.quarter_owner[r] & 1u) == 0u;
-    const char* mode = std::getenv("SHELF_TP_PREFILL_TI8");
-    args.fp32_exchange = mode && std::string_view(mode) == "fp32";
+    args.fp32_exchange = false;
     switch (target.fusion) {
         case TpCombineFusion::None:
             args.mode = ::shelf::kernel::Tp4OneShotMode::Plain;
@@ -3375,8 +3329,7 @@ Status HipPeerTpTransport::verify() {
                      (tp_oneshot_enabled() || tp_hier_enabled() || tp_prefill_ti8_enabled()) &&
                      !tp_reduce_legacy();
 #ifdef SHELF_HIP_GRAPH
-    const char* continuous = std::getenv("SHELF_TP_CONTINUOUS_GRAPH");
-    need_sync = need_sync || continuous == nullptr || continuous[0] != '0';
+    need_sync = true;
 #endif
     if (need_sync || (fg_flags_[0] && fg_flags_[1])) {
         st = ensure_graph_sync_buffers();
@@ -3599,11 +3552,7 @@ Status HipPeerTpTransport::verify() {
 }
 
 bool HipPeerTpTransport::supports_combine_fusion() const noexcept {
-    static const bool enabled = [] {
-        const char* e = std::getenv("SHELF_TP_FUSE");
-        return e == nullptr || std::strtoul(e, nullptr, 10) != 0ul;
-    }();
-    return enabled;
+    return true;
 }
 
 Status HipPeerTpTransport::sum_hidden(const TpSumInvocation& invocation) {

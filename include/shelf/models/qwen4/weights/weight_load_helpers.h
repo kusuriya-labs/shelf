@@ -51,10 +51,7 @@ inline Status load_qwen4_small(const quantization::bundle::QuantizedModelReader&
     return Status::make_ok();
 }
 
-inline bool qwen4_hc_keep_fp16() noexcept {
-    const char* env = std::getenv("SHELF_HC_KEEP_FP16");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
-}
+inline constexpr bool qwen4_hc_keep_fp16() noexcept { return false; }
 
 inline Status load_qwen4_hc_matrix(const quantization::bundle::QuantizedModelReader& reader,
                                    const std::string& name, bool is_main_model,

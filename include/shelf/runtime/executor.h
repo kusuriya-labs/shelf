@@ -14,7 +14,6 @@
 #include <shelf/inference/execution/gdn_conv_dispatch.h>
 #include <shelf/inference/execution/gdn_recurrence_dispatch.h>
 #include <shelf/inference/execution/kv_append_dispatch.h>
-#include <shelf/inference/execution/kv_calib_dump.h>
 #include <shelf/inference/execution/l2_normalize_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
@@ -107,7 +106,6 @@ using ::shelf::execution::kPagedAttentionPrefillMinRows;
 using ::shelf::execution::kPagedAttentionSplitMinVisible;
 using ::shelf::execution::kPhysicalPagedAttentionMaxKernels;
 using ::shelf::execution::kPhysicalPagedAttentionMaxPrefillRegions;
-using ::shelf::execution::kv_calib_dump_maybe;
 using ::shelf::execution::launch_kv_append_physical;
 using ::shelf::execution::launch_paged_attention_physical;
 using ::shelf::execution::launch_rope_physical;

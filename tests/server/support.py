@@ -308,12 +308,7 @@ class ComputeHarness:
         if checkpoints is None:
             checkpoints = _env_int("SHELF_TEST_PREFIX_CACHE_CHECKPOINTS")
         if checkpoints is not None:
-            argv += ["--prefix-cache-checkpoints", str(checkpoints)]
-        strategy = self.prefix_cache_strategy
-        if strategy is None:
-            strategy = os.environ.get("SHELF_TEST_PREFIX_CACHE_STRATEGY")
-        if strategy:
-            argv += ["--prefix-cache-strategy", strategy]
+            argv += ["--prefix-cache-max-entries", str(checkpoints)]
         policy = self.prefix_cache_policy
         if policy is None:
             policy = os.environ.get("SHELF_TEST_PREFIX_CACHE_POLICY")
@@ -343,14 +338,11 @@ class ComputeHarness:
                      "--dflash2-drafts", str(self.dflash2_drafts),
                      "--dflash2-tree-budget", str(self.dflash2_tree_budget)]
         if self.ngram_min_match is not None:
-            argv += ["--ngram", "--ngram-min-match", str(self.ngram_min_match)]
+            argv += ["--ngram"]
         if self.adaptive_dflash:
             argv += ["--dflash2-adaptive", "--dflash2-max-sessions", str(self.max_concurrent_requests)]
         if self.mtp is True:
             argv += ["--mtp", "--mtp-drafts", str(self.mtp_drafts)]
-            if self.mtp_window:
-                argv += ["--mtp-window", str(self.mtp_window),
-                         "--mtp-sink", str(self.mtp_sink)]
         elif self.mtp is False:
             argv.append("--no-mtp")
         env = dict(os.environ)

@@ -460,7 +460,6 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/launch_boundary.hip
     src/shelf/inference/execution/launch_boundary_fast.hip
     src/shelf/inference/execution/launch_final_rotate.hip
-    src/shelf/inference/execution/launch_boundary_out_rotate.hip
     src/shelf/inference/execution/elementwise_dispatch.hip
     src/shelf/inference/execution/gemm_lt.hip
     src/shelf/inference/execution/fp8_ptpc_dispatch.hip
@@ -468,10 +467,7 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/gdn_conv_dispatch.hip
     src/shelf/inference/execution/gdn_recurrence_dispatch.hip
     src/shelf/inference/execution/kv_append_dispatch.hip
-    src/shelf/inference/execution/kv_calib_dump.cpp
-    src/shelf/inference/execution/linear_input_dump.cpp
     src/shelf/inference/execution/moe_dispatch.hip
-    src/shelf/inference/execution/mcu_moe_dispatch.hip
     src/shelf/inference/execution/hyper_connection_dispatch.hip
     src/shelf/inference/execution/looped_qwen_dispatch.hip
     src/shelf/inference/execution/ple_dispatch.hip

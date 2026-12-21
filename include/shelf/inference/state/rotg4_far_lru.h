@@ -45,15 +45,7 @@ inline bool parse_kv_l2_cache_mb(const char* text, FarLruConfig& out) noexcept {
 }
 
 inline FarLruConfig default_kv_l2_cache_config() noexcept {
-    FarLruConfig cfg{};
-    const char* env = std::getenv("SHELF_KV_L2_CACHE_MB");
-    if (env != nullptr && env[0] != '\0') {
-        FarLruConfig parsed{};
-        if (parse_kv_l2_cache_mb(env, parsed)) {
-            return parsed;
-        }
-    }
-    return cfg;
+    return FarLruConfig{};
 }
 
 inline const char* far_lru_mode_name(FarLruMode mode) noexcept {

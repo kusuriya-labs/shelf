@@ -21,13 +21,7 @@ constexpr uint32_t kConvThreads = 256;
 static_assert(kConvThreads == kGdnConv1dThreads);
 constexpr uint32_t kConvRowTile = 32;
 
-uint32_t conv_row_tile() {
-    const char* e = std::getenv("SHELF_GDN_CONV1D_TILE");
-    if (e == nullptr) return kConvRowTile;
-    const long v = std::strtol(e, nullptr, 10);
-    if (v <= 0) return 0;
-    return v < 3 ? 3u : (v > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(v));
-}
+constexpr uint32_t conv_row_tile() { return kConvRowTile; }
 
 }  // namespace
 

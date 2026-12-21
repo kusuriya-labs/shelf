@@ -335,30 +335,15 @@ Status unsupported_auto_device_count(std::uint32_t device_count) {
 
 std::uint32_t resolve_moe_host_experts(const ModelLoadConfig& config) noexcept {
     if (config.moe_host_experts != 0u) return config.moe_host_experts;
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.moe_host_experts != 0u) return proc.moe_host_experts;
-    if (const char* env = std::getenv("SHELF_MOE_HOST_EXPERTS")) {
-        return static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10));
-    }
-    return 0u;
+    return core::process_runtime_tuning().moe_host_experts;
 }
 
 bool resolve_moe_cpu(const ModelLoadConfig& config) noexcept {
-    if (config.moe_cpu_hybrid) return true;
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.moe_cpu) return true;
-    const char* env = std::getenv("SHELF_MOE_CPU");
-    return env != nullptr && std::strcmp(env, "1") == 0;
+    return config.moe_cpu_hybrid || core::process_runtime_tuning().moe_cpu;
 }
 
 std::optional<bool> resolve_lm_head_int8(const ModelLoadConfig& config) noexcept {
-    if (config.lm_head_int8_w32.has_value()) return config.lm_head_int8_w32;
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.lm_head_int8.has_value()) return proc.lm_head_int8;
-    if (const char* env = std::getenv("SHELF_LM_HEAD_INT8")) {
-        return std::strtoul(env, nullptr, 10) != 0u;
-    }
-    return std::nullopt;
+    return config.lm_head_int8_w32;
 }
 
 std::vector<state::StateSpec> make_hybrid_state_specs(

@@ -293,8 +293,6 @@ class AsyncComputeClient:
         pass_fds: tuple[int, ...] = (),
         log_prefix: str = "[compute] ",
     ):
-        self._token_trace_path = os.environ.get("SHELF_DFLASH2_TOKEN_TIMESTAMPS")
-        self._token_trace: dict[int, list[int]] = {}
         self._startup_timeout = startup_timeout
         self._argv = list(argv)
         self._env = dict(env) if env is not None else None
@@ -377,16 +375,6 @@ class AsyncComputeClient:
 
     def _dispatch_event(self, event: dict) -> None:
         request_id = event.get("request_id")
-        if self._token_trace_path and request_id is not None:
-            if event.get("event") == "token":
-                self._token_trace.setdefault(int(request_id), []).append(time.monotonic_ns())
-            elif event.get("event") in ("done", "error"):
-                record = {"request_id": request_id,
-                          "timestamps_ns": self._token_trace.pop(int(request_id), []),
-                          "event": event.get("event")}
-                with open(self._token_trace_path, "a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(record) + "\n")
-
         if request_id is None:
             self._control.put_nowait(event)
         else:

@@ -249,13 +249,7 @@ Result<OptimizedLaunchResult> try_launch_qsa_decode_prep(
         cache.kernel_id != KernelId::QSA_KEY_CACHE) {
         return skip;
     }
-    static const bool disabled = [] {
-        const char* env = std::getenv("SHELF_DISABLE_QSA_DECODE_PREP");
-        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-    }();
-    static const bool debug =
-        std::getenv("SHELF_OP_DUMP") != nullptr || std::getenv("SHELF_OP_SYNC") != nullptr;
-    if (disabled || debug || ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
+    if (ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
         ctx.prefix_capture_count != 0u || ctx.spec.qsa_replay.rows != 0u ||
         ctx.staged_requests == nullptr || ctx.device_requests == nullptr ||
         ctx.actual_rows == 0u || ctx.actual_rows != ctx.staged_request_count ||

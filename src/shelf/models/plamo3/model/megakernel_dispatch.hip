@@ -304,10 +304,6 @@ bool layer_args(const Program& program, const DispatchBinding* op, size_t availa
 }
 
 bool plamo3_megakernel_eligible(const HostExecutionContext& ctx) {
-    static const bool debug = std::getenv("SHELF_OP_DUMP") || std::getenv("SHELF_OP_SYNC") ||
-        std::getenv("SHELF_LAYER_DUMP_DIR") || std::getenv("SHELF_KV_CALIB_DUMP") ||
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") ||
-        std::getenv("SHELF_EXL3_INT8_DENSE") || std::getenv("SHELF_EXL3_INT8_ROTATE_F4");
     const char* kernel_mode = std::getenv("SHELF_QWEN35_KERNEL_MODE");
     const bool plain_decode =
         ctx.prefix_capture_count == 0u && ctx.prefix_capture_targets == nullptr &&
@@ -326,9 +322,7 @@ bool plamo3_megakernel_eligible(const HostExecutionContext& ctx) {
         ctx.spec.qsa_spec_history.partial == nullptr && ctx.spec.qsa_spec_history.counts == nullptr &&
         ctx.spec.qsa_spec_history.key_journal == nullptr && ctx.spec.qsa_spec_history.rows == 0u &&
         ctx.spec.ple_conv_history.store == nullptr && ctx.spec.ple_conv_history.rows == 0u;
-    return plain_decode && !debug && enabled("SHELF_PLAMO3_MEGAKERNEL") &&
-        enabled("SHELF_PLAMO_EXL3_LINEAR") && enabled("SHELF_PLAMO_EXL3_NORM_ROTATE") &&
-        enabled("SHELF_PLAMO_EXL3_PRODUCER_ROTATE") &&
+    return plain_decode && enabled("SHELF_PLAMO3_MEGAKERNEL") &&
         (kernel_mode == nullptr || kernel_mode[0] == '\0' || std::strcmp(kernel_mode, "auto") == 0) &&
         ctx.role == runtime::ExecutionRole::Decode && ctx.actual_rows == 1u && ctx.num_requests == 1u &&
         ctx.num_decode_requests == 1u && ctx.num_verify_requests == 0u && ctx.num_prefill_requests == 0u &&
@@ -344,11 +338,7 @@ Result<bool> try_plamo3_megakernel(const runtime::Program& program, HostExecutio
                                  hipStream_t stream) {
     constexpr uint32_t kBegin = 1;
     const auto& ops = program.dispatches;
-    const auto miss = [](const char* reason, size_t offset = 0) {
-        if (std::getenv("SHELF_PLAMO3_MEGAKERNEL_DEBUG"))
-            std::fprintf(stderr, "PLaMo-3 persistent decode: %s (%zu)\n", reason, offset);
-        return false;
-    };
+    const auto miss = [](const char*, size_t = 0) { return false; };
     if (!plamo3_megakernel_eligible(ctx)) return miss("ineligible batch");
     if (program.external_input_count != 1u || program.external_output_count != 4u ||
         ops.size() < kBegin + 20u + 5u || ops.front().kernel_id != KernelId::EMBEDDING_LOOKUP ||

@@ -322,7 +322,7 @@ void run_verify_parity_suite(const char* tag,
             std::printf("[%s M=%u row=%u logits] cos=%.7f max_abs=%.6f top1=(%u,%u)\n",
                         tag, m_rows, m, cos_sim, max_abs, arg_ref, arg_mega);
             const bool fused_q_fixture = kv_dtype == shelf::kernel::KVCacheDType::ROTG4 &&
-                m_rows == 16u && std::getenv("SHELF_DISABLE_ATTN_Q_FUSION") == nullptr;
+                m_rows == 16u;
             const float ref_gap = ref_res.logits[base + arg_ref] - ref_res.logits[base + arg_mega];
             const float mega_gap = mega_res.logits[base + arg_mega] - mega_res.logits[base + arg_ref];
             const bool near_tie = fused_q_fixture && max_abs <= 0.005 &&

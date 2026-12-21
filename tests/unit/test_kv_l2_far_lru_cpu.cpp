@@ -194,7 +194,6 @@ void test_compute_cli_parse() {
         ComputeOptions opts{};
         const int rc = parse_vec({"shelf-compute", "--model-dir", "m",
                                   "--kv-vram-tokens", "262144",
-                                  "--kv-vram-sink-tokens", "1024",
                                   "--kv-l2-cache-mb", "64"},
                                  opts);
         check(rc == kComputeParseOk, "cli valid options");
@@ -203,7 +202,6 @@ void test_compute_cli_parse() {
               opts.max_seq_len_auto && opts.max_seq_len == 0ul,
               "compute defaults use unified auto KV, auto MTP, and auto max_seq_len");
         check(opts.kv_vram_tokens == 262144ul, "cli kv_vram_tokens");
-        check(opts.kv_vram_sink_tokens == 1024ul, "cli kv_vram_sink_tokens");
         check(opts.kv_l2_cache.mode == FarLruMode::FixedMb && opts.kv_l2_cache.max_mb == 64u,
               "cli kv_l2_cache fixed 64");
     }

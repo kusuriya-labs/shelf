@@ -123,8 +123,7 @@ bool disjoint(uint64_t a, size_t an, uint64_t b, size_t bn) {
 Result<OptimizedLaunchResult> try_launch_attn_q(
     const Program& p, size_t i, size_t end, HostExecutionContext& ctx, hipStream_t stream) {
     const OptimizedLaunchResult none{OptimizedLaunchKind::NotApplicable};
-    static const bool enabled = std::getenv("SHELF_DISABLE_ATTN_Q_FUSION") == nullptr;
-    if (!enabled || ctx.value_trace || ctx.layer_override_count || ctx.actual_rows == 0 ||
+    if (ctx.value_trace || ctx.layer_override_count || ctx.actual_rows == 0 ||
         ctx.actual_rows > 16 || ctx.num_prefill_requests || ctx.mrope_pos_3d != nullptr ||
         i == 0 || i + 6 >= end)
         return none;
@@ -206,8 +205,7 @@ Result<OptimizedLaunchResult> try_launch_attn_q(
 Result<OptimizedLaunchResult> try_launch_attn_kv(
     const Program& p, size_t i, size_t end, HostExecutionContext& ctx, hipStream_t stream) {
     const OptimizedLaunchResult none{OptimizedLaunchKind::NotApplicable};
-    static const bool enabled = std::getenv("SHELF_DISABLE_ATTN_KV_FUSION") == nullptr;
-    if (!enabled || ctx.value_trace || ctx.layer_override_count || ctx.actual_rows == 0 ||
+    if (ctx.value_trace || ctx.layer_override_count || ctx.actual_rows == 0 ||
         ctx.actual_rows > 16 || ctx.num_prefill_requests || ctx.num_requests > 1 ||
         ctx.mrope_pos_3d != nullptr || i < 3 || i + 3 >= end) return none;
     const auto& split = p.dispatches[i - 3];

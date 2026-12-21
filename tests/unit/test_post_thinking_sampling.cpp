@@ -452,101 +452,16 @@ void test_compute_cli_parsing_and_resolution() {
                   (opt.sampling.temperature == 0.0f) == (temp[0] == '0'),
               "CLI accepts representable sampling boundaries");
     }
-    {
-        shelf::app::ComputeOptions opt;
-        int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--temperature", "1.0",
-                            "--top-p", "0.95", "--top-k", "20", "--seed", "7",
-                            "--post-thinking-temperature", "0.6"},
-                           opt);
-        check(rc == shelf::app::kComputeParseOk, "CLI valid post-thinking accepted");
-        PostThinkingSampling resolved;
-        std::string err;
-        check(shelf::app::resolve_post_thinking_options(opt, 248320u, resolved, err),
-              "CLI auto-resolves <think> and </think> from tokenizer.json: " + err);
-        check(resolved.enabled && resolved.open_token == 248068 &&
-                  resolved.close_token == 248069 && resolved.sampling.temperature == 0.6f &&
-                  resolved.sampling.top_p == 0.95f && resolved.sampling.top_k == 20u &&
-                  resolved.sampling.seed == 7u,
-              "CLI resolved values inherit omitted base fields");
-    }
-
-    {
-        shelf::app::ComputeOptions opt;
-        int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--temperature", "1.0",
-                            "--post-thinking-temperature", "-0.1"},
-                           opt);
-        check(rc == shelf::app::kComputeParseError, "CLI rejects negative post temperature");
-    }
-    {
-        shelf::app::ComputeOptions opt;
-        int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--temperature", "1.0",
-                            "--post-thinking-top-p", "0.0"},
-                           opt);
-        check(rc == shelf::app::kComputeParseError, "CLI rejects zero post top_p");
-    }
-    {
-        shelf::app::ComputeOptions opt;
-        int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--temperature", "1.0",
-                            "--post-thinking-top-k", "-1"},
-                           opt);
-        check(rc == shelf::app::kComputeParseError, "CLI rejects negative post top_k");
-    }
-    {
-        shelf::app::ComputeOptions opt;
-        int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--serve-stdio",
-                            "--post-thinking-temperature", "0.6"},
-                           opt);
-        check(rc == shelf::app::kComputeParseError, "CLI rejects post-thinking with --serve-stdio");
-    }
-    {
-        shelf::app::ComputeOptions opt;
-        int rc = run_parse({"shelf-compute", "--model-dir", model_dir,
-                            "--post-thinking-close-token", "248069"},
-                           opt);
-        check(rc == shelf::app::kComputeParseError,
-              "CLI rejects close-token without sampling override");
-    }
-    {
-        shelf::app::ComputeOptions opt;
-        int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--temperature", "1.0",
-                            "--post-thinking-temperature", "0.6",
-                            "--post-thinking-close-token", "999999"},
-                           opt);
-        check(rc == shelf::app::kComputeParseOk, "CLI defers vocab range check to resolve");
-        PostThinkingSampling resolved;
-        std::string err;
-        check(!shelf::app::resolve_post_thinking_options(opt, 248320u, resolved, err),
-              "resolve rejects out-of-vocab close_token");
-    }
-
     for (const auto& [flag, value] : std::vector<std::pair<std::string, std::string>>{
              {"--temperature", "1e-50"}, {"--temperature", "-1e-70"},
              {"--temperature", "3.4028235e38"}, {"--top-p", "1.00000001"},
              {"--min-p", "1.00000001"}, {"--min-p", "-1e-70"}, {"--min-p", "1e-50"},
-             {"--post-thinking-temperature", "inf"}, {"--post-thinking-top-p", "nan"},
-             {"--post-thinking-min-p", "1.00000001"}, {"--post-thinking-top-k", " -0"},
-             {"--post-thinking-temperature", "-1e-70"},
              {"--presence-penalty", "2.1"}, {"--presence-penalty", "-2.1"},
              {"--presence-penalty", "nan"}, {"--presence-penalty", "inf"},
-             {"--post-thinking-presence-penalty", "2.00000001"},
-             {"--post-thinking-presence-penalty", "-2.00000001"},
-             {"--post-thinking-presence-penalty", "NaN"}}) {
+             {"--post-thinking-temperature", "0.6"}}) {
         shelf::app::ComputeOptions opt;
         check(run_parse({"shelf-compute", "--model-dir", model_dir, flag, value}, opt) ==
               shelf::app::kComputeParseError, "CLI rejects " + flag + " " + value);
-    }
-    {
-        shelf::app::ComputeOptions opt;
-        int rc = run_parse({"shelf-compute", "--model-dir", model_dir, "--presence-penalty", "1.25",
-                            "--post-thinking-presence-penalty", "-0.5"},
-                           opt);
-        check(rc == shelf::app::kComputeParseOk, "CLI valid presence-penalty accepted");
-        PostThinkingSampling resolved;
-        std::string err;
-        check(shelf::app::resolve_post_thinking_options(opt, 248320u, resolved, err) &&
-                  opt.sampling.presence_penalty == 1.25f &&
-                  resolved.sampling.presence_penalty == -0.5f,
-              "CLI resolves base and post-thinking presence_penalty");
     }
 }
 

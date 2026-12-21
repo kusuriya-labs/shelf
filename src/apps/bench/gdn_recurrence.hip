@@ -441,7 +441,6 @@ bool row_sweep(hipStream_t stream) {
             a.recurrent_history = mode == RowMode::history ? static_cast<shelf::state::GdnStateScalar*>(e.hist) : nullptr;
             a.capture_rows = mode == RowMode::history ? e.rows : 0;
             a.skip_state_store = mode == RowMode::serial_compact || mode == RowMode::chunk_compact;
-            if (setenv("SHELF_GDN_VERIFY_CHUNKED", mode == RowMode::chunk_compact ? "1" : "0", 1)) return false;
             auto launch = [&](hipStream_t s) {
                 if (mode == RowMode::decode) return launch_gdn_recurrence_f32_wmma(a, s);
                 if (mode == RowMode::single_row) return launch_gdn_recurrence_f32_wmma_single_row_experimental(a, s);

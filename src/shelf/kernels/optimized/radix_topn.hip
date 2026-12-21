@@ -360,14 +360,6 @@ std::size_t radix_bitmap_offset(uint32_t rows, uint32_t partitions) {
 }  // namespace
 
 bool dflash2_radix_topn_preferred(uint32_t pool) {
-    const auto& tuning = shelf::core::process_runtime_tuning();
-    if (tuning.dflash2_radix_topn.has_value()) {
-        return *tuning.dflash2_radix_topn != 0u;
-    }
-    const char* env = std::getenv("SHELF_DFLASH2_RADIX_TOPN");
-    if (env != nullptr && env[0] != '\0') {
-        return !(env[0] == '0' && env[1] == '\0');
-    }
     return pool >= kDflash2RadixTopnCrossoverPool;
 }
 

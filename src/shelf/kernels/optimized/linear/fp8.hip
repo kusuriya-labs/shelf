@@ -1228,12 +1228,7 @@ hipError_t launch_gemm_fp8_finegrained_w8a8_wmma_impl(
             return hipErrorNotSupported;
         if ((out_features % k2dOutBlockWide) == 0u) {
             const uint32_t gy2d = rows / (8u * kTileRow);
-            static const uint32_t swz_g = []() -> uint32_t {
-                const char* e = std::getenv("SHELF_GEMM2D_GROUP");
-                if (e == nullptr || e[0] == '\0') return 4u;
-                const int v = std::atoi(e);
-                return (v >= 1 && v <= 64) ? static_cast<uint32_t>(v) : 4u;
-            }();
+            constexpr uint32_t swz_g = 4u;
             const uint32_t gs = (gy2d % swz_g == 0u) ? swz_g : 1u;
             const dim3 grid(out_features / k2dOutBlockWide, rows / (8u * kTileRow), 1);
             if (w_scale_shift == 2u) {

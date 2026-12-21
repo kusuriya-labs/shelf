@@ -54,12 +54,6 @@ int main(int argc, char** argv) {
     if (opt.parallel_auto) {
         fprintf(stderr, "AUTO_PARALLEL: devices=%zu tp=%lu\n", opt.devices.size(), opt.tp);
     }
-    shelf::runtime::PostThinkingSampling post_thinking{};
-    std::string post_error;
-    if (!shelf::app::resolve_post_thinking_options(opt, 0u, post_thinking, post_error)) {
-        fprintf(stderr, "invalid post-thinking option: %s\n", post_error.c_str());
-        return shelf::app::kComputeParseError;
-    }
     shelf::core::set_process_runtime_tuning(opt.tuning);
 
     if (opt.serve_stdio && !shelf::app::configure_serve_host_memory()) {
@@ -93,15 +87,15 @@ int main(int argc, char** argv) {
     config.require_exact_logits = !opt.dump_logits_path.empty();
     config.mtp_drafts = resolved.mtp_drafts;
     config.mtp_drafts_explicit = opt.mtp_drafts_explicit && !opt.mtp_drafts_zero;
-    config.mtp_window = static_cast<uint32_t>(opt.mtp_window);
-    config.mtp_sink = static_cast<uint32_t>(opt.mtp_sink);
+    config.mtp_window = 4096u;
+    config.mtp_sink = 64u;
     config.spec_verify_budget = static_cast<uint32_t>(opt.spec_verify_budget);
     config.spec_budget_policy = opt.spec_budget_policy;
     config.ngram.enabled = shelf::app::compute_ngram_enabled(opt);
-    config.ngram.num_drafts = static_cast<uint32_t>(opt.ngram_drafts);
-    config.ngram.min_match = static_cast<uint32_t>(opt.ngram_min_match);
-    config.ngram.max_match = static_cast<uint32_t>(opt.ngram_max_match);
-    config.ngram.stats = opt.ngram_stats != 0;
+    config.ngram.num_drafts = 15u;
+    config.ngram.min_match = 0u;
+    config.ngram.max_match = 32u;
+    config.ngram.stats = true;
     config.max_seq_len = static_cast<uint32_t>(opt.max_seq_len);
     config.max_seq_len_auto = opt.max_seq_len_auto && !resolved.fixed_auto_context;
     config.max_seq_len_requested_auto = opt.max_seq_len_auto;
@@ -133,26 +127,21 @@ int main(int argc, char** argv) {
             : shelf::kernel::KVCacheDType::BF16;
     }
     config.kv_cache_dtype_auto = opt.kv_cache_dtype_auto;
-    config.verify_weights = opt.verify_weights != 0;
-    config.tp_combine_f32 = static_cast<uint32_t>(opt.tp_combine_f32);
+    config.verify_weights = false;
+    config.tp_combine_f32 = 0u;
     config.prefix_cache = opt.prefix_cache_enabled != 0;
     config.prefix_cache_checkpoints =
-        static_cast<uint32_t>(opt.prefix_cache_checkpoints);
-    config.prefix_cache_strategy = opt.prefix_cache_strategy == 1
-        ? shelf::runtime::PrefixCacheStrategy::Slot
-        : shelf::runtime::PrefixCacheStrategy::Radix;
+        static_cast<uint32_t>(opt.prefix_cache_max_entries);
+    config.prefix_cache_strategy = shelf::runtime::PrefixCacheStrategy::Radix;
     config.prefix_cache_policy = opt.prefix_cache_policy;
-    config.prefix_cache_slot_count = config.prefix_cache_strategy ==
-            shelf::runtime::PrefixCacheStrategy::Slot
-        ? config.max_concurrent_requests
-        : 0u;
+    config.prefix_cache_slot_count = 0u;
     config.prefix_cache_save_interval =
         static_cast<uint32_t>(opt.prefix_cache_save_interval);
     config.kv_tier_dir = opt.kv_tier_dir;
-    config.kv_tier_l2_bytes = static_cast<uint64_t>(opt.kv_tier_l2_mib) * 1024ull * 1024ull;
-    config.kv_tier_l3_bytes = static_cast<uint64_t>(opt.kv_tier_l3_mib) * 1024ull * 1024ull;
+    config.kv_tier_l2_bytes = 1024ull * 1024ull * 1024ull;
+    config.kv_tier_l3_bytes = 8192ull * 1024ull * 1024ull;
     config.kv_vram_tokens = static_cast<uint32_t>(opt.kv_vram_tokens);
-    config.kv_vram_sink_tokens = static_cast<uint32_t>(opt.kv_vram_sink_tokens);
+    config.kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     config.kv_l2_cache = opt.kv_l2_cache_set
         ? opt.kv_l2_cache
         : shelf::state::default_kv_l2_cache_config();
@@ -160,8 +149,8 @@ int main(int argc, char** argv) {
         static_cast<std::size_t>(opt.working_set_reserve_gib) * 1024ull * 1024ull * 1024ull;
     config.loop_adapter = opt.loop_adapter;
     config.loop_depth = static_cast<uint32_t>(opt.loop_depth);
-    config.loop_gate = opt.loop_gate;
-    config.loop_cd_alpha = opt.loop_cd_alpha;
+    config.loop_gate = shelf::runtime::LoopGateMode::Think;
+    config.loop_cd_alpha = -1.0f;
     config.ja_langmix_guard = opt.ja_langmix_guard;
     config.logit_bias_file = opt.logit_bias_file;
     if (resolved.has_rope_profile) config.rope_profile = resolved.rope_profile;
@@ -191,17 +180,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         dflash_config = dflash_config_result.release();
-        std::string prefill_rows_str;
-        const char* value = nullptr;
-        if (opt.tuning.dflash2_prefill_rows.has_value()) {
-            prefill_rows_str = std::to_string(*opt.tuning.dflash2_prefill_rows);
-            value = prefill_rows_str.c_str();
-        } else {
-            value = std::getenv("SHELF_DFLASH2_PREFILL_ROWS");
-        }
         if (!shelf::runtime::dflash2_prefill_rows(
-                dflash_config, config.tp, value, config.dflash2_prefill_rows)) {
-            fprintf(stderr, "invalid SHELF_DFLASH2_PREFILL_ROWS: expected 8, 256, or 16 for block_size=16\n");
+                dflash_config, config.tp, nullptr, config.dflash2_prefill_rows)) {
+            fprintf(stderr, "invalid dflash2 prefill rows\n");
             return 2;
         }
         if (config.dflash2_prefill_rows == 0u) {
@@ -236,7 +217,7 @@ int main(int argc, char** argv) {
         config.dflash2_tree = opt.dflash2_tree && !opt.serve_stdio;
         config.dflash2_tree_budget = static_cast<uint32_t>(opt.dflash2_tree_budget);
         config.dflash2_tree_budget_auto = opt.dflash2_tree_budget_auto;
-        config.dflash2_tree_extra = opt.serve_stdio ? 0u : static_cast<uint32_t>(opt.dflash2_tree_budget ? opt.dflash2_tree_budget - opt.dflash2_drafts - 1 : opt.dflash2_tree_extra);
+        config.dflash2_tree_extra = opt.serve_stdio ? 0u : static_cast<uint32_t>(opt.dflash2_tree_budget ? opt.dflash2_tree_budget - opt.dflash2_drafts - 1 : 0u);
         config.dflash2_max_sessions = static_cast<uint32_t>(opt.dflash2_max_sessions);
     }
 
@@ -263,7 +244,7 @@ int main(int argc, char** argv) {
         } else if (opt.ngram && !shelf::app::compute_dflash_enabled(opt)) {
             const uint32_t batch_rows = std::max(config.max_concurrent_requests,
                 shelf::runtime::standalone_ngram_max_rows(
-                    config.max_concurrent_requests, opt.ngram_drafts));
+                    config.max_concurrent_requests, 15u));
             if (config.max_num_batched_tokens < batch_rows) {
                 config.max_num_batched_tokens = batch_rows;
             }
@@ -303,7 +284,7 @@ int main(int argc, char** argv) {
         }
         if (shelf::app::compute_dflash_enabled(opt)) {
             const unsigned long dflash_rows =
-                std::max({static_cast<unsigned long>(dflash_config.block_size) + opt.dflash2_tree_extra,
+                std::max({static_cast<unsigned long>(dflash_config.block_size),
                           opt.dflash2_tree_budget, static_cast<unsigned long>(config.hybrid_copy_drafts()) + 1ul});
             unsigned long dflash_tokens =
                 std::max<unsigned long>(prompt_ids.size(), dflash_rows);
@@ -326,12 +307,12 @@ int main(int argc, char** argv) {
                     rows,
                     static_cast<unsigned long>(std::max(config.mtp_drafts, config.mtp_verify_extra_drafts())) + 1UL);
             } else if (opt.ngram) {
-                rows = std::max<unsigned long>(rows, opt.ngram_drafts + 1UL);
+                rows = std::max<unsigned long>(rows, 16UL);
             }
             config.max_num_batched_tokens = static_cast<uint32_t>(rows);
             config.max_scheduled_output_rows = opt.mtp
                 ? std::max(config.mtp_drafts, config.mtp_verify_extra_drafts()) + 1u
-                : (opt.ngram ? static_cast<uint32_t>(opt.ngram_drafts) + 1u : 0u);
+                : (opt.ngram ? 16u : 0u);
         }
     }
 
@@ -397,34 +378,23 @@ int main(int argc, char** argv) {
         (void)runtime->shutdown();
         return shelf::app::kComputeParseError;
     }
-    if (post_thinking.enabled) {
-        const auto status = shelf::runtime::validate_post_thinking_sampling(
-            post_thinking, runtime->model_info().vocab_size);
-        if (!status.ok()) {
-            fprintf(stderr, "invalid post-thinking option: %s\n", status.message().c_str());
-            (void)runtime->shutdown();
-            return shelf::app::kComputeParseError;
-        }
-    }
     printf("DECODE_BACKEND=%s\n",
            shelf::runtime::decode_backend_name(
                runtime->config().decode_backend));
     if (opt.mtp) {
         return shelf::app::run_mtp_shot(*runtime, prompt_ids, opt.max_new_tokens,
                                         runtime->config().mtp_drafts,
-                                        opt.mtp_stats, opt.kv_cache_dtype, opt.sampling,
-                                        post_thinking);
+                                        1, opt.kv_cache_dtype, opt.sampling);
     }
     if (shelf::app::compute_dflash_enabled(opt)) {
         return shelf::app::run_dflash2_shot(*runtime, prompt_ids, opt.max_new_tokens, dflash_config,
                                 opt.dflash2_model_dir, runtime->config().dflash2_drafts,
-                                opt.dflash2_stats, opt.dflash2_adaptive,
+                                1, opt.dflash2_adaptive,
                                 opt.dflash2_tree && opt.dflash2_tree_budget != opt.dflash2_drafts + 1,
-                                opt.dflash2_tree_budget ? opt.dflash2_tree_budget - opt.dflash2_drafts - 1 : opt.dflash2_tree_extra,
-                                opt.dflash2_tree_budget, opt.kv_cache_dtype, opt.sampling,
-                                post_thinking);
+                                opt.dflash2_tree_budget ? opt.dflash2_tree_budget - opt.dflash2_drafts - 1 : 0u,
+                                opt.dflash2_tree_budget, opt.kv_cache_dtype, opt.sampling);
     }
     return shelf::app::run_single_shot(*runtime, prompt_ids, opt.max_new_tokens,
                                     opt.sampling, opt.kv_cache_dtype,
-                                    opt.dump_logits_path, post_thinking);
+                                    opt.dump_logits_path);
 }

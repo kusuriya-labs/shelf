@@ -246,11 +246,7 @@ bool gdn_conv_ranges_disjoint(const void* a, size_t a_bytes,
 Result<OptimizedLaunchResult> try_launch_gdn_conv1d_silu_qk_fused(
     const ::shelf::runtime::Program& program, size_t dispatch_index,
     size_t dispatch_end, HostExecutionContext& ctx, hipStream_t stream) {
-    static const bool enabled =
-        std::getenv("SHELF_DISABLE_GDN_CONV_FUSE") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr &&
-        std::getenv("SHELF_OP_SYNC") == nullptr;
-    if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
         dispatch_index + 4u >= dispatch_end)
         return kNone;
 

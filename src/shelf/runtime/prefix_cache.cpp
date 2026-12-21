@@ -426,10 +426,7 @@ class FamilyPrefixState {
         const std::vector<PrefixCacheRankContext>& extra_ranks,
         const PrefixCacheConfig& config,
         CheckpointAutoPlan& resolved_plan_out) {
-        const char* dtype = std::getenv("SHELF_GDN_PREFIX_STATE_DTYPE");
-        const std::string_view format = (dtype != nullptr && dtype[0] != '\0') ? dtype : "fp32";
-        if (format != "fp32" && format != "int8")
-            return Status::invalid_argument("SHELF_GDN_PREFIX_STATE_DTYPE requires fp32 or int8", __FILE__, __LINE__);
+        constexpr std::string_view format = "fp32";
         auto state = std::unique_ptr<FamilyPrefixState>(new FamilyPrefixState());
         state->capture_slots_ = config.capture_slots;
         state->ranks_.reserve(1u + extra_ranks.size());

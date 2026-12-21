@@ -35,7 +35,7 @@ def run(ids, mode, logits_path=None):
     if mode == "chain":
         cmd += ["--dflash2-tree-budget", "0"]
     if mode.startswith("tree"):
-        cmd += ["--dflash2-tree-extra", mode[4:]]
+        cmd += ["--dflash2-tree-budget", str(8 + int(mode[4:]))]
     if mode.startswith("budget"):
         cmd += ["--dflash2-tree-budget", mode[6:]]
     proc = subprocess.run(cmd, input="\n".join(map(str, ids)) + "\n", text=True,

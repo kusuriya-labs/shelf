@@ -55,7 +55,7 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.custom_decode.whole_program_eligible = &::shelf::plamo3::plamo3_megakernel_eligible;
     resolved.custom_decode.restrict_graph_to_single_decode = true;
     resolved.custom_decode.single_decode_graph_max_visible = ::shelf::kernel::kPlamo3MaxVisible;
-    resolved.custom_decode.single_decode_graph_env_override = "SHELF_PLAMO_HIP_GRAPH";
+    resolved.custom_decode.single_decode_graph_env_override = nullptr;
     return definition;
 }
 

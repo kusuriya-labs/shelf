@@ -2,7 +2,6 @@
 #include "mcu_mtp_verify.h"
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 
-#include <shelf/inference/execution/mcu_moe_dispatch.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
@@ -642,8 +641,7 @@ bool mcu_batch_decode_eligible(const HostExecutionContext& ctx) noexcept {
         ctx.model_state.kv_dtype == static_cast<uint32_t>(krn::KVCacheDType::FP8_E4M3);
     if (!mcu::mcu_batch_decode_enabled(tp2_fp8) || !ctx.scheduled_requests || ctx.capturing_graph ||
         ctx.cvec.valid() || !tp_ok ||
-        mcu_mtp_verify_resident_active() || ::shelf::execution::mcu_moe_dynamic_enabled() ||
-        (ctx.moe_aux && ctx.moe_aux->mcu_runtime) ||
+        mcu_mtp_verify_resident_active() ||
         ctx.mcu_mtp_tail != nullptr ||
         ctx.role != ExecutionRole::Decode ||
         ctx.actual_rows < mcu::mcu_batch_decode_min_rows() ||

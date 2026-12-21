@@ -49,18 +49,8 @@ hipError_t launch_gemm_exl3_int8_grouped(const Exl3GroupedArgs& args,
     dense.ka = args.ka;
     dense.expert_rates = args.expert_rates;
     dense.half = args.half;
-    static const uint32_t fuse_override = [] {
-        const char* e = std::getenv("SHELF_EXL3_GROUPED_FUSE");
-        if (e == nullptr) return 0u;
-        const auto value = std::strtoul(e, nullptr, 10);
-        return static_cast<uint32_t>(std::clamp<unsigned long>(
-            value, 1u, exl3_detail::GroupedContract::kMaxFusedGroups));
-    }();
-    static const uint32_t ntiles_override = [] {
-        const char* e = std::getenv("SHELF_EXL3_GROUPED_NTILES");
-        return e != nullptr ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
-    }();
-    dense.n_tiles = ntiles_override;
+    constexpr uint32_t fuse_override = 0u;
+    dense.n_tiles = 0u;
     uint32_t auto_fuse = kExl3GroupedFuse;
     if (args.pre_rotated_codes != nullptr) {
         if (args.avg_expert_rows >= 192u) {

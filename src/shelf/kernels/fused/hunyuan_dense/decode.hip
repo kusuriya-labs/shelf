@@ -1163,10 +1163,6 @@ uint32_t probe_mega_grid_size() {
                 break;
             }
         }
-        if (std::getenv("SHELF_HUNYUAN_DENSE_MEGAKERNEL_DEBUG")) {
-            std::fprintf(stderr, "Hy-MT3 persistent grid probe (H=%u fp8=%d): mp=%d blocks_per_mp=%d chosen=%u\n",
-                         H, int(FP8_KV), prop.multiProcessorCount, blocks, grid);
-        }
     }
     cached[dev].store(grid > 0u ? static_cast<int>(grid) : -1, std::memory_order_release);
     return grid;

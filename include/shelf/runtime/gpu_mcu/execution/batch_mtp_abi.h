@@ -576,7 +576,7 @@ inline bool batch_mtp_env_enabled() noexcept {
 }
 
 inline uint32_t batch_mtp_env_burst_rounds() noexcept {
-    return parse_batch_mtp_burst_rounds(std::getenv("SHELF_MCU_BATCH_MTP_BURST"));
+    return parse_batch_mtp_burst_rounds(nullptr);
 }
 
 inline int parse_batch_mtp_ngram_override(const char* env) noexcept {
@@ -585,13 +585,7 @@ inline int parse_batch_mtp_ngram_override(const char* env) noexcept {
     return 1;
 }
 
-inline int batch_mtp_env_ngram_override() noexcept {
-    const char* batch_env = std::getenv("SHELF_MCU_BATCH_MTP_NGRAM");
-    if (batch_env != nullptr && batch_env[0] != '\0') {
-        return parse_batch_mtp_ngram_override(batch_env);
-    }
-    return parse_batch_mtp_ngram_override(std::getenv("SHELF_MCU_MTP_NGRAM"));
-}
+inline constexpr int batch_mtp_env_ngram_override() noexcept { return -1; }
 
 inline constexpr uint32_t batch_mtp_round_limit(uint32_t requested, uint32_t stride,
                                                  bool keep_resident) noexcept {

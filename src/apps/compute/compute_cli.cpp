@@ -19,9 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <limits>
-#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -55,72 +53,6 @@ bool parse_presence_penalty_arg(const char* s, float& out) {
     char* end = nullptr;
     const double value = std::strtod(s, &end);
     return end != s && *end == '\0' && narrow_presence_penalty(value, out);
-}
-
-bool lookup_thinking_tokens_from_model_dir(const std::string& model_dir,
-                                           int32_t& open_token,
-                                           int32_t& close_token,
-                                           std::string& error) {
-    open_token = -1;
-    close_token = -1;
-    if (model_dir.empty()) {
-        error = "model_dir is empty";
-        return false;
-    }
-    const std::filesystem::path tokenizer_path =
-        std::filesystem::path(model_dir) / "tokenizer.json";
-    std::ifstream in(tokenizer_path);
-    if (!in.is_open()) {
-        error = "failed to open " + tokenizer_path.string();
-        return false;
-    }
-    nlohmann::json tj;
-    try {
-        in >> tj;
-    } catch (const nlohmann::json::exception& e) {
-        error = "failed to parse " + tokenizer_path.string() + ": " + e.what();
-        return false;
-    }
-    if (tj.is_object() && tj.contains("model") && tj["model"].is_object() &&
-        tj["model"].contains("vocab") && tj["model"]["vocab"].is_object()) {
-        const auto& vocab = tj["model"]["vocab"];
-        auto find_id = [&](const char* key, int32_t& dst) {
-            auto it = vocab.find(key);
-            if (it != vocab.end() && it->is_number_integer()) {
-                const int64_t tid = it->get<int64_t>();
-                if (tid >= 0 && tid <= std::numeric_limits<int32_t>::max()) {
-                    dst = static_cast<int32_t>(tid);
-                }
-            }
-        };
-        find_id("<think>", open_token);
-        find_id("</think>", close_token);
-    }
-    if (tj.is_object() && tj.contains("added_tokens") && tj["added_tokens"].is_array()) {
-        for (const auto& item : tj["added_tokens"]) {
-            if (!item.is_object() || !item.contains("id") || !item.contains("content")) {
-                continue;
-            }
-            if (!item["id"].is_number_integer() || !item["content"].is_string()) {
-                continue;
-            }
-            const int64_t tid = item["id"].get<int64_t>();
-            if (tid < 0 || tid > std::numeric_limits<int32_t>::max()) continue;
-            const std::string content = item["content"].get<std::string>();
-            if (content == "<think>") open_token = static_cast<int32_t>(tid);
-            if (content == "</think>") close_token = static_cast<int32_t>(tid);
-        }
-    }
-    return true;
-}
-
-
-
-bool parse_float(const char* s, float& out) {
-    if (s == nullptr || *s == '\0') return false;
-    char* end = nullptr;
-    out = std::strtof(s, &end);
-    return end != s && *end == '\0';
 }
 
 bool parse_u64(const char* s, uint64_t& out) {
@@ -160,35 +92,17 @@ void compute_usage(const char* prog, bool all) {
         {"--help-all", "show Basic, Advanced, and Debug / experimental options", CliHelpTier::Basic},
         {"--page-tokens N", "paged KV page size in tokens (default 16)", CliHelpTier::Advanced},
         {"--prefill-decode-interval N", "prioritize decode after N consecutive prefills (default 1; 0 disables)", CliHelpTier::Advanced},
-        {"--ple-prefetch 0|1", "prefetch the next PLE rows during prefill (default 1)", CliHelpTier::Advanced},
-        {"--ple-prefault 0|1", "prefault mmap PLE table on load when RAM allows (default 1)", CliHelpTier::Advanced},
         {"--resolve-parallel", "print TP as JSON and exit before GPU initialization", CliHelpTier::Advanced},
         {"--rope-factor MODE", "auto | 1 | 2 | 4; static YaRN rope factor (default auto)", CliHelpTier::Advanced},
-        {"--verify-weights 0|1", "verify quantized payload CRC32 on load (default 0)", CliHelpTier::Advanced},
         {"--min-p F", "min-p threshold in [0, 1] (default 0 = disabled)", CliHelpTier::Advanced},
         {"--presence-penalty F", "presence penalty in [-2, 2] (default 0 = disabled)", CliHelpTier::Advanced},
-        {"--post-thinking-temperature F", "temperature override after thinking close token", CliHelpTier::Advanced},
-        {"--post-thinking-top-p F", "top-p override after thinking close token", CliHelpTier::Advanced},
-        {"--post-thinking-min-p F", "min-p override after thinking close token", CliHelpTier::Advanced},
-        {"--post-thinking-presence-penalty F", "presence penalty override after thinking close token", CliHelpTier::Advanced},
-        {"--post-thinking-top-k N", "top-k override after thinking close token", CliHelpTier::Advanced},
-        {"--post-thinking-close-token ID", "thinking close token ID (default auto from tokenizer.json)", CliHelpTier::Advanced},
-        {"--post-thinking-open-token ID", "thinking open token ID (default auto from tokenizer.json)", CliHelpTier::Advanced},
         {"--moe-cpu", "use AVX2 cold experts (single GPU, EXL3)", CliHelpTier::Advanced},
         {"--moe-host-experts N", "routed experts per layer kept in host memory (default 0)", CliHelpTier::Advanced},
-        {"--ple-hot-cache-gib N", "pinned host block cache for PLE; 0 = full resident", CliHelpTier::Advanced},
-        {"--lm-head-int8 0|1", "quantize the BF16 lm head to INT8 W32 on load (default 1)", CliHelpTier::Advanced},
-        {"--pcie-frac F", "share of PCIe the runtime may use (default 0.25)", CliHelpTier::Advanced},
-        {"--pcie-gbps F", "assumed PCIe bandwidth in GB/s (default 25)", CliHelpTier::Advanced},
         {"--dflash2-tree-budget N|auto", "tree verify rows (default 0 = chain)", CliHelpTier::Advanced},
         {"--dflash2-drafts N", "speculative draft tokens per round (default 7)", CliHelpTier::Advanced},
         {"--dflash2-adaptive", "adjust DFlash2 draft count from acceptance and parallelism (default ON)", CliHelpTier::Advanced},
         {"--no-dflash2-adaptive", "disable dynamic DFlash2 draft count", CliHelpTier::Advanced},
-        {"--dflash2-prefill-rows N", "drafter prefill rows (default from the model)", CliHelpTier::Advanced},
-        {"--dflash2-radix-topn N", "0 disables Radix top-n; nonzero enables it (default auto)", CliHelpTier::Advanced},
         {"--dflash2-max-sessions N", "requests that may speculate at once (default min(max-concurrent-requests, 8))", CliHelpTier::Advanced},
-        {"--mtp-window N", "draft attention window in tokens (0 = full context)", CliHelpTier::Advanced},
-        {"--mtp-sink N", "attention-sink tokens kept before the window", CliHelpTier::Advanced},
         {"--spec-budget-policy MODE", "auto | concentrate | balanced (default auto)", CliHelpTier::Advanced},
         {"--ngram-cache", "use standalone online n-gram drafting without MTP or DFlash2", CliHelpTier::Advanced},
         {"--ngram", "enable online n-gram / suffix speculative decoding", CliHelpTier::Advanced},
@@ -196,40 +110,18 @@ void compute_usage(const char* prog, bool all) {
         {"--vision", "enable vision input (also SHELF_VISION=1)", CliHelpTier::Advanced},
         {"--no-vision", "disable vision and override --vision / SHELF_VISION", CliHelpTier::Advanced},
         {"--vision-device auto|gpu|cpu", "Vision execution device (default auto; SHELF_VISION_DEVICE=cpu)", CliHelpTier::Advanced},
-        {"--ngram-drafts N", "maximum n-gram draft tokens per round (default 15)", CliHelpTier::Advanced},
-        {"--ngram-min-match N", "minimum suffix match length (0 = auto)", CliHelpTier::Advanced},
-        {"--ngram-max-match N", "maximum suffix match length (default 32)", CliHelpTier::Advanced},
         {"--working-set-reserve-gib N", "arena headroom reserved for the working set (default 0)", CliHelpTier::Advanced},
-        {"--prefix-cache-checkpoints MODE", "stored host checkpoints: auto | 1..65535 (default auto)", CliHelpTier::Advanced},
-        {"--prefix-cache-strategy MODE", "radix | slot (default radix)", CliHelpTier::Advanced},
+        {"--prefix-cache-max-entries MODE", "stored host checkpoints: auto | 1..65535 (default auto)", CliHelpTier::Advanced},
         {"--prefix-cache-policy MODE", "geometric | keep-all | tip-only (default geometric)", CliHelpTier::Advanced},
         {"--prefix-cache-save-interval N", "periodic checkpoint spacing; 0 disables it (default 4096)", CliHelpTier::Advanced},
         {"--kv-tier-dir PATH", "optional L2/L3 kv-tier NVMe cache directory", CliHelpTier::Advanced},
-        {"--kv-tier-l2-mib N", "kv-tier L2 host RAM capacity in MiB (default 1024)", CliHelpTier::Advanced},
-        {"--kv-tier-l3-mib N", "kv-tier L3 NVMe capacity in MiB (default 8192)", CliHelpTier::Advanced},
         {"--kv-vram-tokens N", "cap RotG4 VRAM KV tokens and offload older pages to Host L2", CliHelpTier::Advanced},
-        {"--kv-vram-sink-tokens N", "leading sink tokens kept resident during L2 offload (default 512)", CliHelpTier::Advanced},
         {"--kv-l2-cache-mb MODE", "far VRAM 8-way LRU cache: auto | 0 | N", CliHelpTier::Advanced},
         {"--loop-adapter PATH", "retrofitted looped Qwen adapter safetensors or directory", CliHelpTier::Advanced},
         {"--loop-depth T", "recurrent middle-layer loop passes (default 2 with adapter)", CliHelpTier::Advanced},
-        {"--loop-gate MODE", "LoopCD-Hidden gate: think | always | off (default think)", CliHelpTier::Advanced},
         {"--logit-bias-file PATH", "optional token logit bias file (id:bias or JSON object)", CliHelpTier::Advanced},
         {"--dump-logits PATH", "append per-step sampled logits rows (raw f32)", CliHelpTier::Debug},
         {"--hidden-taps LIST", "comma separated layer ids for intermediate hidden capture", CliHelpTier::Debug},
-        {"--tensor-parallel-combine-f32 0|1", "keep row-parallel combine output in f32 (TP only)", CliHelpTier::Debug},
-        {"--tp-transport NAME", "tensor parallel transport selection", CliHelpTier::Debug},
-        {"--moe-cache-swap-budget N", "expert cache swap budget (default 96)", CliHelpTier::Debug},
-        {"--moe-cache-min-gain N", "minimum frequency gain to swap (default 150)", CliHelpTier::Debug},
-        {"--moe-cache-rebalance-steps N", "rebalance interval in steps (default 4)", CliHelpTier::Debug},
-        {"--moe-cache-rebalance-routes N", "rebalance interval in routes (0 = auto)", CliHelpTier::Debug},
-        {"--moe-cache-decay N", "halve expert frequency at this count (default 4096)", CliHelpTier::Debug},
-        {"--moe-cache-log-interval N", "expert cache hit-rate log interval (default 64)", CliHelpTier::Debug},
-        {"--moe-cache-oracle 0|1", "log cache oracle decisions (default 0)", CliHelpTier::Debug},
-        {"--dflash2-tree-extra B", "experimental tree verification (B=0,1,2,4)", CliHelpTier::Debug},
-        {"--dflash2-stats 0|1", "print speculative decode statistics (default 1)", CliHelpTier::Debug},
-        {"--mtp-stats 0|1", "print MTP speculative decode statistics (default 1)", CliHelpTier::Debug},
-        {"--ngram-stats 0|1", "print online n-gram statistics (default 1)", CliHelpTier::Debug},
-        {"--loop-cd-alpha F", "LoopCD-Hidden extrapolation alpha (< 0 = auto)", CliHelpTier::Debug},
         {"--ja-langmix-guard", "enable post-thinking Japanese mixed-script guard", CliHelpTier::Debug},
     };
     printf("usage: %s [options]\n\n", prog);
@@ -275,34 +167,23 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
     auto& devices = opt.devices;
     auto& tp = opt.tp;
     auto& kv_cache_dtype = opt.kv_cache_dtype;
-    auto& verify_weights = opt.verify_weights;
     auto& dump_logits_path = opt.dump_logits_path;
     auto& hidden_taps = opt.hidden_taps;
-    auto& tp_combine_f32 = opt.tp_combine_f32;
     auto& serve_stdio = opt.serve_stdio;
     shelf::runtime::SamplingConfig& sampling = opt.sampling;
     auto& dflash2_model_dir = opt.dflash2_model_dir;
     auto& dflash2_drafts = opt.dflash2_drafts;
     auto& dflash2_max_sessions = opt.dflash2_max_sessions;
-    auto& dflash2_stats = opt.dflash2_stats;
     auto& mtp = opt.mtp;
     auto& mtp_drafts = opt.mtp_drafts;
-    auto& mtp_stats = opt.mtp_stats;
     auto& ngram = opt.ngram;
-    auto& ngram_drafts = opt.ngram_drafts;
-    auto& ngram_min_match = opt.ngram_min_match;
-    auto& ngram_max_match = opt.ngram_max_match;
-    auto& ngram_stats = opt.ngram_stats;
     auto& prefix_cache_enabled = opt.prefix_cache_enabled;
-    auto& prefix_cache_checkpoints = opt.prefix_cache_checkpoints;
-    auto& prefix_cache_strategy = opt.prefix_cache_strategy;
+    auto& prefix_cache_max_entries = opt.prefix_cache_max_entries;
     auto& prefix_cache_policy = opt.prefix_cache_policy;
     auto& prefix_cache_save_interval = opt.prefix_cache_save_interval;
     auto& working_set_reserve_gib = opt.working_set_reserve_gib;
     auto& rope_factor = opt.rope_factor;
     unsigned long top_k = 0;
-    bool tier_capacity_set = false;
-    constexpr uint64_t max_tier_mib = std::numeric_limits<int64_t>::max() >> 20;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--help-all") == 0) {
@@ -401,22 +282,10 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                         rope_factor.c_str());
                 return kComputeParseError;
             }
-        } else if (std::strcmp(argv[i], "--verify-weights") == 0 && i + 1 < argc) {
-            verify_weights = std::atoi(argv[++i]);
-            if (verify_weights != 0 && verify_weights != 1) {
-                fprintf(stderr, "bad --verify-weights (expected 0 or 1)\n");
-                return kComputeParseError;
-            }
         } else if (std::strcmp(argv[i], "--dump-logits") == 0 && i + 1 < argc) {
             dump_logits_path = argv[++i];
         } else if (std::strcmp(argv[i], "--hidden-taps") == 0 && i + 1 < argc) {
             hidden_taps = argv[++i];
-        } else if (std::strcmp(argv[i], "--tensor-parallel-combine-f32") == 0 && i + 1 < argc) {
-            tp_combine_f32 = std::atoi(argv[++i]);
-            if (tp_combine_f32 != 0 && tp_combine_f32 != 1) {
-                fprintf(stderr, "bad --tensor-parallel-combine-f32 (expected 0 or 1)\n");
-                return kComputeParseError;
-            }
         } else if (std::strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) {
             if (!parse_sampling_value(argv[++i], max_sampling_temperature, sampling.temperature)) { fprintf(stderr, "bad --temperature\n"); return kComputeParseError; }
         } else if (std::strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
@@ -430,36 +299,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             sampling.top_k = static_cast<uint32_t>(top_k);
         } else if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             if (!parse_u64(argv[++i], sampling.seed)) { fprintf(stderr, "bad --seed\n"); return kComputeParseError; }
-        } else if (std::strcmp(argv[i], "--post-thinking-temperature") == 0 && i + 1 < argc) {
-            float value = 0.0f;
-            if (!parse_sampling_value(argv[++i], max_sampling_temperature, value)) { fprintf(stderr, "bad --post-thinking-temperature\n"); return kComputeParseError; }
-            opt.post_thinking.temperature = value;
-        } else if (std::strcmp(argv[i], "--post-thinking-top-p") == 0 && i + 1 < argc) {
-            float value = 0.0f;
-            if (!parse_sampling_value(argv[++i], 1.0, value)) { fprintf(stderr, "bad --post-thinking-top-p\n"); return kComputeParseError; }
-            opt.post_thinking.top_p = value;
-        } else if (std::strcmp(argv[i], "--post-thinking-min-p") == 0 && i + 1 < argc) {
-            float value = 0.0f;
-            if (!parse_sampling_value(argv[++i], 1.0, value)) { fprintf(stderr, "bad --post-thinking-min-p\n"); return kComputeParseError; }
-            opt.post_thinking.min_p = value;
-        } else if (std::strcmp(argv[i], "--post-thinking-presence-penalty") == 0 && i + 1 < argc) {
-            float value = 0.0f;
-            if (!parse_presence_penalty_arg(argv[++i], value)) { fprintf(stderr, "bad --post-thinking-presence-penalty\n"); return kComputeParseError; }
-            opt.post_thinking.presence_penalty = value;
-        } else if (std::strcmp(argv[i], "--post-thinking-top-k") == 0 && i + 1 < argc) {
-            uint32_t value = 0u;
-            if (!parse_nonnegative_integer(argv[++i], value)) { fprintf(stderr, "bad --post-thinking-top-k\n"); return kComputeParseError; }
-            opt.post_thinking.top_k = value;
-        } else if (std::strcmp(argv[i], "--post-thinking-close-token") == 0 && i + 1 < argc) {
-            int32_t value = -1;
-            if (!parse_nonnegative_integer(argv[++i], value)) { fprintf(stderr, "bad --post-thinking-close-token\n"); return kComputeParseError; }
-            opt.post_thinking.close_token = value;
-            opt.post_thinking.close_token_set = true;
-        } else if (std::strcmp(argv[i], "--post-thinking-open-token") == 0 && i + 1 < argc) {
-            int32_t value = -1;
-            if (!parse_nonnegative_integer(argv[++i], value)) { fprintf(stderr, "bad --post-thinking-open-token\n"); return kComputeParseError; }
-            opt.post_thinking.open_token = value;
-            opt.post_thinking.open_token_set = true;
+
         } else if (std::strcmp(argv[i], "--dflash2-model-dir") == 0 && i + 1 < argc) {
             dflash2_model_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--dflash2-adaptive") == 0) {
@@ -485,24 +325,9 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
             opt.dflash2_tree = opt.dflash2_tree_budget != 0;
-        } else if (std::strcmp(argv[i], "--dflash2-tree-extra") == 0 && i + 1 < argc) {
-            if (opt.dflash2_tree) { fprintf(stderr, "tree options are exclusive\n"); return kComputeParseError; }
-            if (!parse_uint(argv[++i], opt.dflash2_tree_extra) ||
-                (opt.dflash2_tree_extra != 0 && opt.dflash2_tree_extra != 1 &&
-                 opt.dflash2_tree_extra != 2 && opt.dflash2_tree_extra != 4)) {
-                fprintf(stderr, "--dflash2-tree-extra expects 0, 1, 2, or 4\n");
-                return kComputeParseError;
-            }
-            opt.dflash2_tree = true;
         } else if (std::strcmp(argv[i], "--dflash2-max-sessions") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], dflash2_max_sessions) || dflash2_max_sessions == 0) {
                 fprintf(stderr, "bad --dflash2-max-sessions\n");
-                return kComputeParseError;
-            }
-        } else if (std::strcmp(argv[i], "--dflash2-stats") == 0 && i + 1 < argc) {
-            dflash2_stats = std::atoi(argv[++i]);
-            if (dflash2_stats != 0 && dflash2_stats != 1) {
-                fprintf(stderr, "bad --dflash2-stats (expected 0 or 1)\n");
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--mtp") == 0) {
@@ -520,12 +345,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
             }
             opt.mtp_drafts_explicit = true;
             opt.mtp_drafts_zero = (mtp_drafts == 0u);
-        } else if (std::strcmp(argv[i], "--mtp-stats") == 0 && i + 1 < argc) {
-            mtp_stats = std::atoi(argv[++i]);
-            if (mtp_stats != 0 && mtp_stats != 1) {
-                fprintf(stderr, "bad --mtp-stats (expected 0 or 1)\n");
-                return kComputeParseError;
-            }
+
         } else if (std::strcmp(argv[i], "--ngram-cache") == 0) {
             opt.ngram_cache = true;
             ngram = true;
@@ -545,72 +365,25 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
             opt.vision_device = value;
-        } else if (std::strcmp(argv[i], "--ngram-drafts") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], ngram_drafts) || ngram_drafts == 0 ||
-                ngram_drafts > 64) {
-                fprintf(stderr, "bad --ngram-drafts (expected 1..64)\n");
-                return kComputeParseError;
-            }
-        } else if (std::strcmp(argv[i], "--ngram-min-match") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], ngram_min_match) ||
-                (ngram_min_match != 0 && ngram_min_match < 2) ||
-                ngram_min_match > 32768) {
-                fprintf(stderr, "bad --ngram-min-match (expected 0 or 2..32768)\n");
-                return kComputeParseError;
-            }
-        } else if (std::strcmp(argv[i], "--ngram-max-match") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], ngram_max_match) || ngram_max_match < 2 ||
-                ngram_max_match > 32768) {
-                fprintf(stderr, "bad --ngram-max-match (expected 2..32768)\n");
-                return kComputeParseError;
-            }
-        } else if (std::strcmp(argv[i], "--ngram-stats") == 0) {
-            if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 ||
-                                 std::strcmp(argv[i + 1], "1") == 0)) {
-                ngram_stats = std::atoi(argv[++i]);
-            } else {
-                ngram_stats = 1;
-            }
         } else if (std::strcmp(argv[i], "--prefix-cache") == 0 && i + 1 < argc) {
             prefix_cache_enabled = std::atoi(argv[++i]);
             if (prefix_cache_enabled != 0 && prefix_cache_enabled != 1) {
                 fprintf(stderr, "bad --prefix-cache (expected 0 or 1)\n");
                 return kComputeParseError;
             }
-        } else if (std::strcmp(argv[i], "--mtp-window") == 0 && i + 1 < argc) {
-            char* end = nullptr;
-            const unsigned long v = std::strtoul(argv[++i], &end, 10);
-            if (end == argv[i] || *end != '\0') return kComputeParseError;
-            opt.mtp_window = v;
-        } else if (std::strcmp(argv[i], "--mtp-sink") == 0 && i + 1 < argc) {
-            char* end = nullptr;
-            const unsigned long v = std::strtoul(argv[++i], &end, 10);
-            if (end == argv[i] || *end != '\0') return kComputeParseError;
-            opt.mtp_sink = v;
         } else if (std::strcmp(argv[i], "--working-set-reserve-gib") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], working_set_reserve_gib)) {
                 fprintf(stderr, "bad --working-set-reserve-gib\n");
                 return kComputeParseError;
             }
-        } else if (std::strcmp(argv[i], "--prefix-cache-checkpoints") == 0 &&
+        } else if (std::strcmp(argv[i], "--prefix-cache-max-entries") == 0 &&
                    i + 1 < argc) {
             const char* value = argv[++i];
             if (std::strcmp(value, "auto") == 0) {
-                prefix_cache_checkpoints = 0;
-            } else if (!parse_uint(value, prefix_cache_checkpoints) ||
-                       prefix_cache_checkpoints == 0 || prefix_cache_checkpoints > 65535) {
-                fprintf(stderr, "bad --prefix-cache-checkpoints (expected auto or 1..65535)\n");
-                return kComputeParseError;
-            }
-        } else if (std::strcmp(argv[i], "--prefix-cache-strategy") == 0 &&
-                   i + 1 < argc) {
-            const char* value = argv[++i];
-            if (std::strcmp(value, "radix") == 0) {
-                prefix_cache_strategy = 0;
-            } else if (std::strcmp(value, "slot") == 0) {
-                prefix_cache_strategy = 1;
-            } else {
-                fprintf(stderr, "bad --prefix-cache-strategy (expected radix or slot)\n");
+                prefix_cache_max_entries = 0;
+            } else if (!parse_uint(value, prefix_cache_max_entries) ||
+                       prefix_cache_max_entries == 0 || prefix_cache_max_entries > 65535) {
+                fprintf(stderr, "bad --prefix-cache-max-entries (expected auto or 1..65535)\n");
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--prefix-cache-policy") == 0 &&
@@ -633,29 +406,9 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr, "bad --kv-tier-dir (expected non-empty path)\n");
                 return kComputeParseError;
             }
-        } else if (std::strcmp(argv[i], "--kv-tier-l2-mib") == 0 && i + 1 < argc) {
-            tier_capacity_set = true;
-            if (!parse_nonnegative_integer(argv[++i], opt.kv_tier_l2_mib) ||
-                opt.kv_tier_l2_mib == 0 || opt.kv_tier_l2_mib > max_tier_mib) {
-                fprintf(stderr, "bad --kv-tier-l2-mib\n");
-                return kComputeParseError;
-            }
-        } else if (std::strcmp(argv[i], "--kv-tier-l3-mib") == 0 && i + 1 < argc) {
-            tier_capacity_set = true;
-            if (!parse_nonnegative_integer(argv[++i], opt.kv_tier_l3_mib) ||
-                opt.kv_tier_l3_mib == 0 || opt.kv_tier_l3_mib > max_tier_mib) {
-                fprintf(stderr, "bad --kv-tier-l3-mib\n");
-                return kComputeParseError;
-            }
         } else if (std::strcmp(argv[i], "--kv-vram-tokens") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], opt.kv_vram_tokens) || opt.kv_vram_tokens > UINT32_MAX) {
                 fprintf(stderr, "bad --kv-vram-tokens\n");
-                return kComputeParseError;
-            }
-        } else if (std::strcmp(argv[i], "--kv-vram-sink-tokens") == 0 && i + 1 < argc) {
-            if (!parse_uint(argv[++i], opt.kv_vram_sink_tokens) ||
-                opt.kv_vram_sink_tokens >= shelf::state::kDefaultVramSinkTokens) {
-                fprintf(stderr, "bad --kv-vram-sink-tokens\n");
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--kv-l2-cache-mb") == 0 && i + 1 < argc) {
@@ -675,113 +428,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
             opt.tuning.moe_host_experts = static_cast<std::uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--moe-cache-swap-budget") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value)) {
-                fprintf(stderr, "bad --moe-cache-swap-budget\n");
-                return kComputeParseError;
-            }
-            opt.tuning.moe_cache.swap_budget = static_cast<std::uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--moe-cache-min-gain") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value)) {
-                fprintf(stderr, "bad --moe-cache-min-gain\n");
-                return kComputeParseError;
-            }
-            opt.tuning.moe_cache.min_gain = static_cast<std::uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--moe-cache-rebalance-steps") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value)) {
-                fprintf(stderr, "bad --moe-cache-rebalance-steps\n");
-                return kComputeParseError;
-            }
-            opt.tuning.moe_cache.rebalance_steps = static_cast<std::uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--moe-cache-rebalance-routes") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value)) {
-                fprintf(stderr, "bad --moe-cache-rebalance-routes\n");
-                return kComputeParseError;
-            }
-            opt.tuning.moe_cache.rebalance_routes = static_cast<std::uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--moe-cache-oracle") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value > 1u) {
-                fprintf(stderr, "bad --moe-cache-oracle (expected 0 or 1)\n");
-                return kComputeParseError;
-            }
-            opt.tuning.moe_cache.oracle = value != 0u;
-        } else if (std::strcmp(argv[i], "--moe-cache-decay") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value == 0u) {
-                fprintf(stderr, "bad --moe-cache-decay\n");
-                return kComputeParseError;
-            }
-            opt.tuning.moe_cache.decay = static_cast<std::uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--moe-cache-log-interval") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value == 0u) {
-                fprintf(stderr, "bad --moe-cache-log-interval\n");
-                return kComputeParseError;
-            }
-            opt.tuning.moe_cache.log_interval = static_cast<std::uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--ple-hot-cache-gib") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value)) {
-                fprintf(stderr, "bad --ple-hot-cache-gib (expected a non-negative integer)\n");
-                return kComputeParseError;
-            }
-            opt.tuning.ple_hot_cache_gib = static_cast<std::uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--lm-head-int8") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value > 1u) {
-                fprintf(stderr, "bad --lm-head-int8 (expected 0 or 1)\n");
-                return kComputeParseError;
-            }
-            opt.tuning.lm_head_int8 = value != 0u;
-        } else if (std::strcmp(argv[i], "--pcie-frac") == 0 && i + 1 < argc) {
-            float value = 0.0f;
-            if (!parse_float(argv[++i], value) || value <= 0.0f || value > 1.0f) {
-                fprintf(stderr, "bad --pcie-frac (expected 0 < F <= 1)\n");
-                return kComputeParseError;
-            }
-            opt.tuning.pcie_frac = static_cast<double>(value);
-        } else if (std::strcmp(argv[i], "--pcie-gbps") == 0 && i + 1 < argc) {
-            float value = 0.0f;
-            if (!parse_float(argv[++i], value) || value <= 0.0f) {
-                fprintf(stderr, "bad --pcie-gbps\n");
-                return kComputeParseError;
-            }
-            opt.tuning.pcie_gbps = static_cast<double>(value);
-        } else if (std::strcmp(argv[i], "--ple-prefetch") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value > 1u) {
-                fprintf(stderr, "bad --ple-prefetch (expected 0 or 1)\n");
-                return kComputeParseError;
-            }
-            opt.tuning.ple_prefetch = value != 0u;
-        } else if (std::strcmp(argv[i], "--ple-prefault") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value > 1u) {
-                fprintf(stderr, "bad --ple-prefault (expected 0 or 1)\n");
-                return kComputeParseError;
-            }
-            opt.tuning.ple_prefault = value != 0u;
-        } else if (std::strcmp(argv[i], "--dflash2-prefill-rows") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value == 0u) {
-                fprintf(stderr, "bad --dflash2-prefill-rows\n");
-                return kComputeParseError;
-            }
-            opt.tuning.dflash2_prefill_rows = static_cast<std::uint32_t>(value);
-        } else if (std::strcmp(argv[i], "--dflash2-radix-topn") == 0 && i + 1 < argc) {
-            std::uint32_t value = 0;
-            if (!parse_nonnegative_integer(argv[++i], value)) {
-                fprintf(stderr, "bad --dflash2-radix-topn (expected an unsigned integer)\n");
-                return kComputeParseError;
-            }
-            opt.tuning.dflash2_radix_topn = value;
-        } else if (std::strcmp(argv[i], "--tp-transport") == 0 && i + 1 < argc) {
-            opt.tuning.tp_transport = argv[++i];
+
         } else if (std::strcmp(argv[i], "--spec-verify-budget") == 0 && i + 1 < argc) {
             unsigned long value = 0;
             if (!parse_uint(argv[++i], value) || value > 8192u) {
@@ -803,18 +450,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 return kComputeParseError;
             }
             opt.loop_depth = value;
-        } else if (std::strcmp(argv[i], "--loop-gate") == 0 && i + 1 < argc) {
-            if (!shelf::runtime::parse_loop_gate_mode(argv[++i], opt.loop_gate)) {
-                fprintf(stderr, "bad --loop-gate (expected think|always|off)\n");
-                return kComputeParseError;
-            }
-        } else if (std::strcmp(argv[i], "--loop-cd-alpha") == 0 && i + 1 < argc) {
-            float value = 0.0f;
-            if (!parse_float(argv[++i], value) || !std::isfinite(value) || value > 2.0f) {
-                fprintf(stderr, "bad --loop-cd-alpha (expected finite alpha <= 2; negative selects auto)\n");
-                return kComputeParseError;
-            }
-            opt.loop_cd_alpha = value;
+
         } else if (std::strcmp(argv[i], "--ja-langmix-guard") == 0) {
             opt.ja_langmix_guard = true;
         } else if (std::strcmp(argv[i], "--logit-bias-file") == 0 && i + 1 < argc) {
@@ -830,10 +466,6 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         }
     }
 
-    if (tier_capacity_set && opt.kv_tier_dir.empty()) {
-        fprintf(stderr, "--kv-tier-l2-mib / --kv-tier-l3-mib require --kv-tier-dir\n");
-        return kComputeParseError;
-    }
     if (opt.mtp_drafts_zero && opt.mtp_mode == shelf::models::MtpMode::ForceOn) {
         fprintf(stderr, "--mtp and --mtp-drafts 0 are mutually exclusive\n");
         return kComputeParseError;
@@ -892,27 +524,16 @@ int validate_compute_options(const ComputeOptions& opt) {
         }
     }
     const auto& model_dir = opt.model_dir;
-    const auto& input_ids_file = opt.input_ids_file;
-    const auto& max_new_tokens = opt.max_new_tokens;
-    const auto& max_seq_len = opt.max_seq_len;
-    const auto& arena_gib = opt.arena_gib;
-    const auto& page_tokens = opt.page_tokens;
-    const auto& max_concurrent_requests = opt.max_concurrent_requests;
     const auto& devices = opt.devices;
     const auto& tp = opt.tp;
-    const auto& verify_weights = opt.verify_weights;
     const auto& dump_logits_path = opt.dump_logits_path;
     const auto& serve_stdio = opt.serve_stdio;
     const shelf::runtime::SamplingConfig& sampling = opt.sampling;
     const auto& dflash2_model_dir = opt.dflash2_model_dir;
     const auto& dflash2_drafts = opt.dflash2_drafts;
-    const auto& dflash2_stats = opt.dflash2_stats;
     const auto& mtp = opt.mtp;
     const auto& mtp_drafts = opt.mtp_drafts;
-    const auto& mtp_stats = opt.mtp_stats;
     const auto& prefix_cache_enabled = opt.prefix_cache_enabled;
-    const auto& prefix_cache_checkpoints = opt.prefix_cache_checkpoints;
-    const auto& working_set_reserve_gib = opt.working_set_reserve_gib;
     if (opt.dflash2_adaptive_set && opt.no_dflash2_adaptive_set) {
         fprintf(stderr, "--dflash2-adaptive and --no-dflash2-adaptive are mutually exclusive\n");
         return kComputeParseError;
@@ -964,15 +585,8 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "serve dflash2 tree budget must be at most 32 rows\n");
         return kComputeParseError;
     }
-    if (serve_stdio && opt.dflash2_tree_budget > dflash2_drafts + 1 &&
-        std::getenv("SHELF_GDN_VERIFY_CHUNKED") != nullptr &&
-        (std::getenv("SHELF_GDN_VERIFY_CHUNKED")[0] == '\0' ||
-         std::getenv("SHELF_GDN_VERIFY_CHUNKED")[0] == '0')) {
-        fprintf(stderr, "serve dflash2 tree requires chunked GDN verify\n");
-        return kComputeParseError;
-    }
     if (opt.dflash2_tree && (!dflash_enabled || (serve_stdio && opt.dflash2_tree_budget == 0) || tp != 1 || sampling.temperature != 0.0f)) {
-        fprintf(stderr, "--dflash2-tree-extra requires single-request DFlash2, TP=1, and greedy sampling\n");
+        fprintf(stderr, "--dflash2-tree-budget requires DFlash2, TP=1, and greedy sampling\n");
         return kComputeParseError;
     }
     if (dflash_enabled) {
@@ -1043,10 +657,6 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "--ngram and --no-ngram are mutually exclusive\n");
         return kComputeParseError;
     }
-    if (opt.ngram_min_match > opt.ngram_max_match) {
-        fprintf(stderr, "--ngram-max-match must be >= --ngram-min-match\n");
-        return kComputeParseError;
-    }
 
     {
         const shelf::Status sampling_status =
@@ -1054,34 +664,6 @@ int validate_compute_options(const ComputeOptions& opt) {
         if (!sampling_status.ok()) {
             fprintf(stderr, "invalid sampling option: %s\n",
                     sampling_status.message().c_str());
-            return kComputeParseError;
-        }
-    }
-
-    if (opt.post_thinking.any_set()) {
-        if (serve_stdio) {
-            fprintf(stderr, "--post-thinking-* cannot be set on CLI with --serve-stdio; pass post_thinking per JSON request\n");
-            return kComputeParseError;
-        }
-        if (!opt.post_thinking.has_sampling_override()) {
-            fprintf(stderr, "--post-thinking-close-token/--post-thinking-open-token requires at least one --post-thinking-* sampling override\n");
-            return kComputeParseError;
-        }
-        const auto merged = opt.post_thinking.apply(sampling);
-        const shelf::Status post_sampling_status =
-            shelf::runtime::validate_sampling_config(merged);
-        if (!post_sampling_status.ok()) {
-            fprintf(stderr, "invalid post-thinking sampling option: %s\n",
-                    post_sampling_status.message().c_str());
-            return kComputeParseError;
-        }
-        if (opt.post_thinking.open_token_set && opt.post_thinking.close_token_set &&
-            opt.post_thinking.open_token == opt.post_thinking.close_token) {
-            fprintf(stderr, "--post-thinking-open-token and --post-thinking-close-token must differ\n");
-            return kComputeParseError;
-        }
-        if (opt.dflash2_tree && merged.temperature != 0.0f) {
-            fprintf(stderr, "--dflash2-tree-extra requires greedy post-thinking sampling\n");
             return kComputeParseError;
         }
     }
@@ -1210,45 +792,6 @@ std::string format_kv_cache_dtype(shelf::kernel::KVCacheDType dtype,
         return "rotg4:k" + std::to_string(format.k_bits) + "v" + std::to_string(format.v_bits);
     }
     return "bf16";
-}
-
-bool resolve_post_thinking_options(const ComputeOptions& opt,
-                                   uint32_t vocab_size,
-                                   shelf::runtime::PostThinkingSampling& out,
-                                   std::string& error) {
-    out = shelf::runtime::PostThinkingSampling{};
-    if (!opt.post_thinking.has_sampling_override()) {
-        return true;
-    }
-    int32_t open_token = opt.post_thinking.open_token_set ? opt.post_thinking.open_token : -1;
-    int32_t close_token = opt.post_thinking.close_token_set ? opt.post_thinking.close_token : -1;
-    if (!opt.post_thinking.close_token_set || !opt.post_thinking.open_token_set) {
-        int32_t auto_open = -1;
-        int32_t auto_close = -1;
-        std::string lookup_err;
-        if (lookup_thinking_tokens_from_model_dir(opt.model_dir, auto_open, auto_close,
-                                                  lookup_err)) {
-            if (!opt.post_thinking.close_token_set) close_token = auto_close;
-            if (!opt.post_thinking.open_token_set) open_token = auto_open;
-        } else if (!opt.post_thinking.close_token_set) {
-            error = "failed to resolve </think> token for --post-thinking-*: " + lookup_err;
-            return false;
-        }
-    }
-    if (close_token < 0) {
-        error = "could not resolve </think> token from tokenizer.json; pass --post-thinking-close-token";
-        return false;
-    }
-    out.enabled = true;
-    out.open_token = open_token;
-    out.close_token = close_token;
-    out.sampling = opt.post_thinking.apply(opt.sampling);
-    const shelf::Status status = shelf::runtime::validate_post_thinking_sampling(out, vocab_size);
-    if (!status.ok()) {
-        error = status.message();
-        return false;
-    }
-    return true;
 }
 
 }  // namespace shelf::app

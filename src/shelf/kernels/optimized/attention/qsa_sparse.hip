@@ -3585,13 +3585,7 @@ uint64_t qsa_sparse_union8_q_rot_bytes(uint32_t rows, uint32_t q_heads) {
     return heads * head_bytes + nf_bytes;
 }
 
-static bool qsa_union_prefill_disabled() {
-    static const bool disabled = [] {
-        const char* env = std::getenv("SHELF_DISABLE_QSA_UNION_PREFILL");
-        return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-    }();
-    return disabled;
-}
+static constexpr bool qsa_union_prefill_disabled() { return false; }
 
 static bool qsa_sparse_dense_valid(const QsaSparseDenseBlocks& dense) {
     return dense.blocks != nullptr && dense.counts != nullptr && dense.row_stride != 0u;

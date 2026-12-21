@@ -46,14 +46,7 @@ public:
     }
 
     static PcieBudget from_env() {
-        const auto& tuning = core::process_runtime_tuning();
-        const double frac = tuning.pcie_frac.has_value()
-            ? *tuning.pcie_frac
-            : env_double("SHELF_PCIE_FRAC", 0.25);
-        const double gbps = tuning.pcie_gbps.has_value()
-            ? *tuning.pcie_gbps
-            : env_double("SHELF_PCIE_GBPS", 25.0);
-        return PcieBudget(frac, gbps);
+        return PcieBudget(0.25, 25.0);
     }
 
     // Consumes `bytes` if the bucket holds them; the caller defers the copy otherwise.

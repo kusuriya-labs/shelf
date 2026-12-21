@@ -31,11 +31,6 @@ bool env_default_on(const char* name) {
     return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
 }
 
-bool env_flag_set(const char* name) {
-    const char* value = std::getenv(name);
-    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
-}
-
 bool is_dense_linear_kernel(KernelId k) noexcept {
     return k == KernelId::LINEAR_BF16 || k == KernelId::LINEAR_EXL3_INT8;
 }
@@ -1747,16 +1742,10 @@ Status ensure_flashnext_scratch_allocs(
 }
 
 bool qwen4_flashnext_megakernel_enabled() {
-    static const bool debug_block =
-        std::getenv("SHELF_OP_DUMP") || std::getenv("SHELF_OP_SYNC") ||
-        std::getenv("SHELF_LAYER_DUMP_DIR") || std::getenv("SHELF_KV_CALIB_DUMP") ||
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") ||
-        std::getenv("SHELF_EXL3_INT8_DENSE") || std::getenv("SHELF_EXL3_INT8_ROTATE_F4");
     const char* kernel_mode = std::getenv("SHELF_QWEN35_KERNEL_MODE");
     const bool kernel_mode_auto =
         kernel_mode == nullptr || kernel_mode[0] == '\0' || std::strcmp(kernel_mode, "auto") == 0;
-    return !debug_block && kernel_mode_auto && !env_flag_set("SHELF_GDN_RECURRENCE_EXACT") &&
-           env_default_on("SHELF_FLASHNEXT_MEGAKERNEL");
+    return kernel_mode_auto && env_default_on("SHELF_FLASHNEXT_MEGAKERNEL");
 }
 
 }
@@ -1886,12 +1875,11 @@ bool qwen4_flashnext_megakernel_eligible(const HostExecutionContext& ctx) {
                (ctx.actual_rows == 1u
                     ? qwen4_flashnext_megakernel_supported()
                     : (ctx.actual_rows <= max_batch_rows &&
-                       env_default_on("SHELF_FLASHNEXT_BATCH_MEGAKERNEL") &&
                        qwen4_flashnext_verify_megakernel_supported()));
     }
     if (ctx.role == ExecutionRole::Verify) {
         const uint32_t max_verify_rows = (ctx.tp_size == 2u) ? 6u : kQwen4FlashNextVerifyMaxM;
-        return env_default_on("SHELF_FLASHNEXT_VERIFY_MEGAKERNEL") &&
+        return
                ctx.actual_rows >= 2u &&
                ctx.actual_rows <= max_verify_rows &&
                ctx.num_decode_requests == 0u &&
@@ -1919,10 +1907,7 @@ bool qwen4_flashnext_megakernel_eligible(const HostExecutionContext& ctx) {
 Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutionContext& ctx,
                                             hipStream_t stream, size_t* out_tail_begin,
                                             runtime::TpBarrierHook* group) {
-    const auto miss = [group](const char* reason, size_t offset = 0u) -> Result<bool> {
-        if (env_flag_set("SHELF_FLASHNEXT_MEGAKERNEL_DEBUG")) {
-            std::fprintf(stderr, "Qwen3.8-Flash-Next megakernel: %s (%zu)\n", reason, offset);
-        }
+    const auto miss = [group](const char*, size_t = 0u) -> Result<bool> {
         if (group != nullptr) return group->agree_on_megakernel(false);
         return false;
     };
@@ -2077,7 +2062,7 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
     }
     args.fg4_seq = ctx.tp_fg4_seq;
     args.fg4_aborted = ctx.tp_fg4_aborted;
-    args.prefetch_enabled = env_flag_set("SHELF_FLASHNEXT_MK_PREFETCH") ? 1u : 0u;
+    args.prefetch_enabled = 0u;
 
     args.kv_dtype = static_cast<KVCacheDType>(ctx.model_state.kv_dtype);
     args.kv_bf16 = ctx.model_state.kv_bf16;
@@ -2213,12 +2198,6 @@ Result<bool> try_qwen4_flashnext_megakernel(const Program& program, HostExecutio
             use_multi ? "Qwen3.8-Flash-Next verify megakernel"
                       : "Qwen3.8-Flash-Next decode megakernel",
             hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    if (env_flag_set("SHELF_FLASHNEXT_MEGAKERNEL_DEBUG")) {
-        std::fprintf(stderr,
-                     "Qwen3.8-Flash-Next megakernel: hit role=%s rows=%u reqs=%u tp=%u pf=%u cap=%u\n",
-                     is_verify ? "verify" : "decode", ctx.actual_rows, ctx.num_requests,
-                     args.tp_size, args.prefetch_enabled, ctx.capturing_graph ? 1u : 0u);
     }
     record_physical_launch(1u);
     if (perf_stats_enabled()) {

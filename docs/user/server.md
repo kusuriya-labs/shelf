@@ -55,7 +55,7 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 
 ## 画像入力（Qwen4 Vision / オプトイン）
 
-`--vision`（または環境変数 `SHELF_VISION=1`、`--no-vision` / `SHELF_DISABLE_VISION=1` で明示無効化）を指定し、ビジュアル重み（`model.visual.*`）を持つ Qwen4 系チェックポイントを TP=1、2、4・MTP 有効・DFlash2 無効・最適化ディスパッチ有効の構成で起動すると、`POST /v1/chat/completions` の `user` メッセージで `{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,..."}}` を受け付ける。
+`--vision`（または環境変数 `SHELF_VISION=1`、`--no-vision` / `SHELF_VISION=0` で明示無効化）を指定し、ビジュアル重み（`model.visual.*`）を持つ Qwen4 系チェックポイントを TP=1、2、4・MTP 有効・DFlash2 無効・最適化ディスパッチ有効の構成で起動すると、`POST /v1/chat/completions` の `user` メッセージで `{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,..."}}` を受け付ける。
 
 `--vision-device auto|gpu|cpu`（環境変数 `SHELF_VISION_DEVICE=cpu` も可）で実行場所を選べる。既定は GPU ViT で、TP=2/4 では rank 0 だけが ViT を保持して符号化し、BF16 の出力埋め込みを全ランクへ供給する。`cpu` では compute 側の GPU ViT を予約・ロードせず、サーバーの CPU ViT が SHLFMM01 の埋め込みを全ランクへ渡す。CPU 経路には PyTorch（CPU 版で可）と `safetensors` も必要。CPU の `--vision-cpu-dtype` は `auto|fp32|int8|bf16` で、AVX-512 BF16 非対応 CPU の `auto` は FP32 に切り替わる。INT8 はパッチ射影と先頭の transformer 層を FP32 に残し、残りを per-channel 量子化する。
 
@@ -143,7 +143,7 @@ SHELF_MCU=1 ./build/shelf-server \
 
 `--help` は実用で使う基本オプションだけを表示し、末尾に `--help-all` の案内を出します。`--help-all` は Basic / Advanced / Debug / experimental の 3 段階に全オプションを分類します。以下の表も同じ段階を表示します。
 
-`--prefix-cache-max-entries` は Mistral 5 の正準名、`--prefix-cache-checkpoints` はその他のモデル経路の正準名で、互換エイリアスではありません。`--prefill-chunk` と `--max-num-batched-tokens` も別々の制御です。
+`--prefix-cache-max-entries` は全モデル経路共通の正準名です。`--prefill-chunk` と `--max-num-batched-tokens` は別々の制御です。
 
 <!-- cli:server -->
 | tier | option | 説明 |
@@ -167,8 +167,8 @@ SHELF_MCU=1 ./build/shelf-server \
 | Basic | `--default-presence-penalty DEFAULT_PRESENCE_PENALTY` | default presence_penalty when omitted by client in [-2, 2] (default: 1.5 on Qwen4 / Qwen3.8-Flash-Next, 0.0 on other models) |
 | Basic | `--arena-gib N\|auto\|-N` | arena GiB: N - 0.3 (N > 0.3); -N = total VRAM minus (N + 0.3); auto = free VRAM minus 1.125 GiB (default auto) |
 | Basic | `--device DEVICE` | comma separated GPU devices, one per rank; when parallel flags are omitted and multiple GPUs are given, automatically selects TP on supported models; otherwise count must match data_parallel * tensor_parallel (default 0; auto-assigned 0..N-1 when --data-parallel > 1) |
-| Basic | `--data-parallel N, --dp N` | number of independent compute replicas routed by prefix affinity and load (default 1) |
-| Basic | `--tensor-parallel N, --tp N` | tensor parallel size: a power of two (1, 2, 4, 8, ...); forwarded to compute (default 1; auto on multi-GPU when omitted) |
+| Basic | `--data-parallel N` | number of independent compute replicas routed by prefix affinity and load (default 1) |
+| Basic | `--tensor-parallel N` | tensor parallel size: a power of two (1, 2, 4, 8, ...); forwarded to compute (default 1; auto on multi-GPU when omitted) |
 | Basic | `--kv-cache-dtype KV_CACHE_DTYPE` | KV cache dtype: auto \| bf16 \| fp8 \| octave \| rotg4[:k4v4\|k5v4][:s16] (default auto; resolved by shelf-compute) |
 | Basic | `--page-tokens PAGE_TOKENS` | paged KV page size in tokens (default 16) |
 | Basic | `--prefix-cache {0,1}` | enable prefix cache (default 1) |
@@ -184,25 +184,16 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--vision-cpu-dtype {auto,fp32,int8,bf16}` | CPU ViT の計算形式: auto \| fp32 \| int8 \| bf16（既定 auto） |
 | Advanced | `--kv-pool-tokens KV_POOL_TOKENS` | Hy4 共有 KV ページプールの総 token 容量（未指定時は VRAM から自動算出） |
 | Advanced | `--prefill-decode-interval PREFILL_DECODE_INTERVAL` | prefill が N 回連続したら decode を優先する（既定 1、0 で無効） |
-| Advanced | `--large-context-tokens LARGE_CONTEXT_TOKENS` | prompt tokens above which the larger inference budget applies (default 262144) |
-| Advanced | `--large-context-inference-budget-tokens LARGE_CONTEXT_INFERENCE_BUDGET_TOKENS` | max generated tokens for a request whose prompt is longer than --large-context-tokens (default 65536) |
 | Advanced | `--reasoning-budget-tokens REASONING_BUDGET_TOKENS` | default max thinking tokens per request; 0 disables forced thinking stop (default 0; values 1..4095 are deprecated) |
 | Advanced | `--answer-reserve-tokens ANSWER_RESERVE_TOKENS` | default answer token reserve kept when a thinking budget is active (default 2048) |
 | Advanced | `--reasoning-close-mode {soft,hard}` | how to close thinking at reasoning_budget_tokens: soft or hard (default soft) |
 | Advanced | `--mtp-kv-cache-dtype MTP_KV_CACHE_DTYPE` | Mistral 5 MTP KV cache dtype: auto \| bf16 \| fp8 \| rotg4[:k4v4\|k5v4][:s16] |
 | Advanced | `--kv-vram-tokens KV_VRAM_TOKENS` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0) |
-| Advanced | `--kv-vram-sink-tokens KV_VRAM_SINK_TOKENS` | leading sink tokens kept resident in VRAM when L2 offload is active |
 | Advanced | `--kv-l2-cache-mb KV_L2_CACHE_MB` | persistent far VRAM 8-way LRU cache for L2 Host KV: auto \| 0 \| N (default auto) |
 | Advanced | `--kv-tier-dir KV_TIER_DIR` | optional L2/L3 kv-tier NVMe cache directory (default disabled) |
-| Advanced | `--kv-tier-l2-mib KV_TIER_L2_MIB` | kv-tier L2 host RAM capacity in MiB (default 1024) |
-| Advanced | `--kv-tier-l3-mib KV_TIER_L3_MIB` | kv-tier L3 NVMe capacity in MiB (default 8192) |
-| Advanced | `--mtp-window MTP_WINDOW` | MTP draft attention window in tokens (0 = full context) |
-| Advanced | `--mtp-sink MTP_SINK` | MTP draft attention sink tokens kept before the window |
 | Advanced | `--working-set-reserve-gib WORKING_SET_RESERVE_GIB` | arena headroom kept free for the working set (0 = size it from the row bucket, default 0) |
 | Advanced | `--rope-factor {auto,1,2,4}` | static YaRN rope factor forwarded to compute (default auto) |
-| Advanced | `--prefix-cache-max-entries PREFIX_CACHE_MAX_ENTRIES` | maximum Mistral 5 prefix checkpoints (default 128) |
-| Advanced | `--prefix-cache-checkpoints auto\|N` | ホストに保存する prefix checkpoint 数: auto \| 1..65535（既定 auto） |
-| Advanced | `--prefix-cache-strategy {radix,slot,off}` | prefix cache entry strategy (default radix) |
+| Advanced | `--prefix-cache-max-entries auto\|N` | ホストに保存する prefix checkpoint 数: auto \| 1..65535（既定 auto、Mistral 5 の auto は 128） |
 | Advanced | `--prefix-cache-policy {geometric,keep-all,tip-only}` | prefix checkpoint retention policy: geometric \| keep-all \| tip-only (default geometric) |
 | Advanced | `--prefix-cache-save-interval PREFIX_CACHE_SAVE_INTERVAL` | periodic prefix checkpoint spacing in tokens; 0 disables periodic checkpoints (default 4096) |
 | Advanced | `--dflash2-model-dir DFLASH2_MODEL_DIR` | DFlash2 draft model directory (enables speculative decoding) |
@@ -211,31 +202,15 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--dflash2-adaptive` | 要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON） |
 | Advanced | `--no-dflash2-adaptive` | DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する |
 | Advanced | `--dflash2-max-sessions DFLASH2_MAX_SESSIONS` | requests that may speculate at once; the rest decode without speculation (0 = min(--max-concurrent-requests, 8)) |
-| Advanced | `--dflash2-prefill-rows DFLASH2_PREFILL_ROWS` | drafter prefill rows（default は model 側） |
 | Advanced | `--spec-budget-policy {auto,concentrate,balanced}` | Verify 行予算の割当ポリシー: auto \| concentrate \| balanced（既定 auto） |
 | Advanced | `--ngram-cache` | MTP や DFlash2 と併用せず、オンライン N-gram 単独で投機する |
 | Advanced | `--ngram` | online n-gram / suffix 投機的デコードを有効にする（単一 GPU の MTP 時は既定有効） |
 | Advanced | `--no-ngram` | online n-gram ハイブリッド投機を無効にする |
-| Advanced | `--ngram-drafts NGRAM_DRAFTS` | n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15） |
-| Advanced | `--ngram-min-match NGRAM_MIN_MATCH` | 最小一致長（未指定時は自動: greedy 4 / stochastic 6） |
-| Advanced | `--ngram-max-match NGRAM_MAX_MATCH` | 最大一致長（default 32） |
 | Advanced | `--moe-cpu` | EXL3 のコールドエキスパートを CPU で実行する |
 | Advanced | `--moe-host-experts MOE_HOST_EXPERTS` | 層あたり host に退避する routed expert 数（default 0） |
-| Advanced | `--lm-head-int8 {0,1}` | lm head を load 時に INT8 W32 へ量子化する（default 1） |
-| Advanced | `--ple-prefetch {0,1}` | prefill 中に次の PLE 行を先読みする（default 1） |
-| Advanced | `--ple-prefault {0,1}` | 十分な空きホスト RAM がある場合にロード時に mmap PLE テーブルを事前フォールトする（default 1） |
 | Advanced | `--loop-adapter LOOP_ADAPTER` | retrofitted looped Qwen adapter safetensors path or directory |
 | Advanced | `--loop-depth LOOP_DEPTH` | recurrent middle-layer loop passes T >= 1 |
-| Advanced | `--loop-gate {think,always,off}` | LoopCD-Hidden gating mode (default think) |
 | Advanced | `--logit-bias-file LOGIT_BIAS_FILE` | トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止） |
-| Debug / experimental | `--dflash2-radix-topn DFLASH2_RADIX_TOPN` | Radix top-n 経路: 0 で無効、非ゼロで有効（既定は自動） |
-| Debug / experimental | `--ngram-stats {0,1}` | online n-gram 統計出力の有効化 0\|1（default 1） |
-| Debug / experimental | `--pcie-frac PCIE_FRAC` | runtime が使ってよい PCIe の割合（default 0.25） |
-| Debug / experimental | `--pcie-gbps PCIE_GBPS` | 想定する PCIe 帯域 GB/s（default 25） |
-| Debug / experimental | `--ple-hot-cache-gib PLE_HOT_CACHE_GIB` | PLE の pinned host ブロックキャッシュ容量 GiB（default 0 = 全量常駐） |
-| Debug / experimental | `--tp-transport TP_TRANSPORT` | tensor parallel transport の選択 |
-| Debug / experimental | `--verify-weights` | verify quantized payload CRC32 on load |
-| Debug / experimental | `--loop-cd-alpha LOOP_CD_ALPHA` | LoopCD-Hidden extrapolation alpha |
 | Debug / experimental | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
 <!-- /cli:server -->
 
@@ -243,9 +218,6 @@ SHELF_MCU=1 ./build/shelf-server \
 
 不正な値は起動時に拒否される。`--max-concurrent-requests` / `--max-seq-len` /
 `--inference-budget-tokens` / `--page-tokens` / `--dflash2-drafts` は 1 以上である。
-`--large-context-tokens` は 0 以上で、0 は大きい予算を無効化する。
-`--large-context-tokens` が 0 より大きい場合、
-`--large-context-inference-budget-tokens` は `--inference-budget-tokens` 以上でなければならない。
 `--arena-gib auto` は compute と同じ memory plan を compute 側の stderr に出す。
 DFlash2 で TP=1・draft 数 7 以外の場合、tree budget の省略時は警告を出して
 chain を使う。auto で stochastic sampling を使う request は通常 decode する。
@@ -273,10 +245,10 @@ request 1 個あたりの生成予算（推論予算）は `--inference-budget-t
 - client が `max_completion_tokens` / `max_tokens` を指定した場合、その値と推論予算の
   小さい方が生成上限になる。予算を超える指定は 400 ではなく clamp される。
 - 未指定の場合は推論予算そのものが上限になる。
-- prompt の token 数が `--large-context-tokens`（default 262144）を超える request は、
-  予算が `--large-context-inference-budget-tokens`（default 65536）に拡大される。
+- prompt の token 数が 262144 を超える request は、
+  予算が 65536 に拡大される。
   判定基準は当該 request の prompt token 数であり、会話の履歴や server 全体の占有ではない。
-  この段階が発火するには `--max-seq-len` が `--large-context-tokens` より大きいことが
+  この段階が発火するには `--max-seq-len` が 262144 より大きいことが
   必要である（`--max-seq-len 262144` では prompt が閾値を超えられない）。
 - 既定では暗黙の思考強制終了を行わない（`--reasoning-budget-tokens 0`）。モデルは `max_tokens` / `--inference-budget-tokens` の範囲内で自然に `</think>` を閉じる。過思考ループの抑止には `presence_penalty`（Qwen4-35B-A3B・Qwen3.8-Flash-Next は思考中の既定値が `1.5`、回答時は `0.0`）を推奨する。
 - 明示的に思考上限を設ける場合は、CLI の `--reasoning-budget-tokens N`（またはリクエスト単位の `reasoning_budget_tokens`）と独立した回答予約枠 `--answer-reserve-tokens M`（既定 `2048`、またはリクエスト単位の `answer_reserve_tokens`）を指定する。
@@ -307,13 +279,10 @@ request 1 個あたりの生成予算（推論予算）は `--inference-budget-t
   受理率の低下で通常デコードに移ったまま終了した要求にも、`speculative_stats` に `final_k=0` と観測結果を返す。各フィールドの意味は [compute の DFlash2 設定](compute.md) を参照。
 - `--prefill-decode-interval N` は prefill が `N` 回続いた時点で、実行可能な decode 要求を次のバッチで優先する。既定は `1` で、`0` を指定すると無効になる。
 - verify は単一 request を含め既定で lossy chunk を使うため、非投機 greedy と
-  生成列が一致しない場合がある。verify 経路切替・`--dflash2-adaptive` の上限上書き・
-  `SHELF_DFLASH2_PREFILL_ROWS` などの環境変数は [env_vars.md](env_vars.md#5-dflash2-投機デコード) を参照。
+  生成列が一致しない場合がある。
 
 TP 数にかかわらず、drafter の block size が 8 または 16、sliding window が 256 以上の場合、prefill の
-context 構築は既定で最大 256 行ずつ処理する（`--dflash2-prefill-rows 8` または
-`SHELF_DFLASH2_PREFILL_ROWS=8` で従来の処理に戻せる。block size 16 では `--dflash2-prefill-rows 16` も同じ意味を持つ）。上記の drafter 条件を
-満たさない場合は従来の処理に戻る。
+context 構築は既定で最大 256 行ずつ処理する。上記の drafter 条件を満たさない場合は従来の処理に戻る。
 
 Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。KV の自動予算は
 その分減るため、収容できる context の上限も下がる。実際の容量は起動 log の
@@ -339,7 +308,7 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 - server の MTP は複数 request を同時に保持する。dense など QSA / PLE を持たない
   target は active な request の verify を 4 request / 32 行ずつの chunk にまとめて
   実行する。Qwen4Exp は同じ深さのドラフトをまとめて生成する。エキスパートをホストに退避すると、
-  `SHELF_MTP_FUSED_VERIFY=1` を指定しても候補を 1 行ずつ直列検証する。
+  候補を 1 行ずつ直列検証する。
   `--max-concurrent-requests` が同時に保持する request 数の上限である。
 - qwen4exp で `--tensor-parallel` を使うときは、MTP block を全 rank に分割し、
   drafter は target の語彙分割 lm_head を共用する。routed expert も TP で行列分割されるため、EXL3 INT8 では
@@ -354,7 +323,7 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
   1 層の Qwen4 では単一 GPU の自律ループが 1 要求を処理するとき、検証予算が自動または 5 行以上なら
   最大 4 ドラフトの Dyn-K を使う。同時に複数の要求を処理するときは基本値の 2 に戻る。
   `/v1/meta` の `c1_auto_drafts` と `c1_dyn_k` は起動設定を表し、実際の適用には GPU と要求が
-  [自律ループの条件](compute.md) を満たす必要がある。`--mtp-drafts 2` または `SHELF_MTP_DYN_K=0` で自動切り替えを無効にできる。
+  [自律ループの条件](compute.md) を満たす必要がある。`--mtp-drafts 2` で自動切り替えを無効にできる。
 - エキスパートを退避しない場合は既定で融合検証を使う。候補のスコアが近いと、通常生成と
   選択する ID が異なる場合がある。
   詳細は [../developer/mtp.md](../developer/mtp.md) を参照する。
@@ -879,26 +848,24 @@ page を refcount 付きで共有し、GDN state だけを page 単位で保持�
 - 同一プロンプトの再実行は、入力末尾の 1 page 手前の checkpoint から restore する
   （残した 1 page は最初のサンプル forward に使う）。
   DFlash2 経路でも prefix cache を使い、drafter ring を持つ entry だけを restore する
-- `--prefix-cache-strategy slot` では、request ごとに固定 slot を予約し、入力末尾直前の
-  page 境界 1 点だけを保存する。同じ会話を延長し続ける agent に向く。
-  既定の `radix` は入力末尾 2 点と `--prefix-cache-save-interval` 間隔の checkpoint を作り、
+- `radix` 方式により入力末尾 2 点と `--prefix-cache-save-interval` 間隔の checkpoint を作り、
   先頭 prefix の共有に向く。共有 prefix が分岐した位置も checkpoint になる
   （[../developer/prefix_cache.md](../developer/prefix_cache.md)）
 
-`--prefix-cache` / `--prefix-cache-checkpoints` / `--prefix-cache-strategy` /
+`--prefix-cache` / `--prefix-cache-max-entries` /
 `--prefix-cache-policy` / `--prefix-cache-save-interval`（既定 `4096`）および単一 GPU・単一レプリカ時の
-`--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` は `shelf-compute` へ転送される。
+`--kv-tier-dir` は `shelf-compute` へ転送される。
 `--kv-tier-dir` は TP と DP がすべて 1 で、プレフィックスキャッシュが有効な場合に使える。Hy4-flash は対象外。
-容量だけの指定はできない。容量の範囲、ビルドと RotG4 の条件は [compute の設定](compute.md) を参照。
+ビルドと RotG4 の条件は [compute の設定](compute.md) を参照。
 `GET /v1/meta` の `prefix_cache_strategy` / `prefix_cache_policy` /
 `prefix_cache_checkpoints` / `prefix_cache_checkpoints_mode` /
 `prefix_cache_checkpoints_display` / `prefix_cache_host_bytes` /
 `prefix_cache_save_interval` が起動時に解決された設定とホスト RAM 確保量を示す。データ並列では、チェックポイント数と確保バイト数は全レプリカの合計である。
-既定の `--prefix-cache-checkpoints auto` と `--prefix-cache-policy geometric` により、
+既定の `--prefix-cache-max-entries auto` と `--prefix-cache-policy geometric` により、
 各セッションの過去 checkpoint は幾何学的に間引かれつつ先端と共通分岐点が保護され、
 利用可能ホスト RAM の 12.5% を目安に枠数が決まる。最低目標の 8 枠を確保する場合も 16 GiB と空き容量から求めた上限を守る。
 prefix cache の VRAM は `--max-concurrent-requests` で決まり、
-`--prefix-cache-checkpoints` は host memory だけを増やす。
+`--prefix-cache-max-entries` は host memory だけを増やす。
 
 詳細は [../developer/prefix_cache.md](../developer/prefix_cache.md) を参照。
 
@@ -1064,7 +1031,6 @@ strict tools の stream は完成した tool call をまとめて送る。生成
 
 `--ngram` 単独でサーブすると、同時に処理している要求数に応じて検証する候補数を自動調整する。8 件以上の間は通常のバッチ decode を使い、要求が減ると投機を再開する。設定値と統計の意味は [compute の N-gram 設定](compute.md) を参照。
 
-同じサーバーの連続要求で過去の出力を再利用するには、起動時に `SHELF_NGRAM_SHARED_CACHE=1` を指定する。同じバッチャーの全要求が共有範囲となる。既定では履歴は要求単位で独立する。
 
 `--ja-langmix-guard` を指定すると、`shelf-compute --serve-stdio` に同フラグを転送して `</think>` 以降の日本語出力における JIS 外漢字・純中国語多文字語彙・ハングル・その他非ラテン文字の混入を抑止する（既定オフ。Hy4-flash では非対応）。詳細は [compute のガード設定](compute.md#日本語他言語混入抑止ガード--ja-langmix-guard) を参照。
 

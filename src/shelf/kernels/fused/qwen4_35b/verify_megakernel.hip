@@ -2940,10 +2940,7 @@ void qwen4_35b_verify_megakernel_kernel(
     }
 }
 
-bool qsa_wmma_env_enabled() {
-    const char* env = std::getenv("SHELF_QWEN4_35B_QSA_WMMA");
-    return env == nullptr || std::strcmp(env, "0") != 0;
-}
+constexpr bool qsa_wmma_env_enabled() { return true; }
 
 }  // namespace
 

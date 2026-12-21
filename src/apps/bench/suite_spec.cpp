@@ -1487,7 +1487,6 @@ void print_suite_usage(FILE* out) {
         "  --page-tokens N              default KV page size in tokens (default 16)\n"
         "  --kv-cache-dtype SPEC        default KV cache dtype: bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
         "  --kv-vram-tokens N           cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM)\n"
-        "  --kv-vram-sink-tokens N      leading sink tokens kept resident in VRAM when L2 offload is active (default 512)\n"
         "  --kv-l2-cache-mb MODE        far VRAM 8-way LRU cache for L2 Host KV: auto | 0 | N (default auto)\n"
         "  --rope-factor FACTOR         default RoPE scaling: auto | 1 | 2 | 4 (default auto)\n"
         "  --prefill-chunk N            default prefill chunk size (default 0 = auto)\n"
@@ -1496,18 +1495,11 @@ void print_suite_usage(FILE* out) {
         "  --max-concurrent-requests N  default max concurrent requests for serve cases (default 0 = auto)\n"
         "  --prefill-decode-interval N  prefill chunks per decode step for serve cases (default 1)\n"
         "  --prefix-cache 0|1           default prefix cache enable for serve cases (default 1)\n"
-        "  --ple-dir PATH               optional PLE table directory override\n"
         "  --tokens-file PATH           default PSKLDTOK corpus file for cases\n"
-        "  --tokens-offset N            default corpus offset (default 0)\n"
         "  --mtp                        preload MTP drafter weights for single-load serve cases\n"
         "  --mtp-drafts N               default MTP draft token count (default 0 = model default)\n"
-        "  --mtp-window N               default MTP drafter attention window (default 4096)\n"
-        "  --mtp-sink N                 default MTP drafter sink tokens (default 64)\n"
         "  --ngram                      enable online n-gram speculation by default\n"
         "  --no-ngram                   disable online n-gram speculation by default\n"
-        "  --ngram-drafts N             default online n-gram draft count (default 15)\n"
-        "  --ngram-min-match N          default online n-gram minimum match length (default 0 = auto)\n"
-        "  --ngram-max-match N          default online n-gram maximum match length (default 32)\n"
         "  --dflash2-model-dir PATH     default DFlash2 drafter model directory\n"
         "  --dflash2-drafts N           default DFlash2 draft token count (default 7)\n"
         "  --dflash2-adaptive           enable DFlash2 adaptive K by default (default ON)\n"
@@ -1523,22 +1515,8 @@ void print_suite_usage(FILE* out) {
         "  --kv-pool-tokens N           Hy4-Flash paged KV pool token capacity (default 0 = auto)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
         "  --moe-host-experts N         routed experts per layer kept in host memory (default 0)\n"
-        "  --moe-cache-swap-budget N    expert cache swap budget (default 96)\n"
-        "  --moe-cache-min-gain N       minimum frequency gain to swap (default 150)\n"
-        "  --moe-cache-rebalance-steps N  rebalance interval in steps (default 4)\n"
-        "  --moe-cache-rebalance-routes N  rebalance interval in routes (0 = auto)\n"
-        "  --moe-cache-decay N          halve expert frequency at this count (default 4096)\n"
-        "  --moe-cache-log-interval N   expert cache hit-rate log interval (default 64)\n"
-        "  --moe-cache-oracle 0|1       log cache oracle decisions (default 0)\n"
-        "  --ple-hot-cache-gib N        pinned host block cache for PLE (default 0)\n"
-        "  --ple-prefault 0|1           prefault mmap PLE table on load when RAM allows (default 1)\n"
-        "  --lm-head-int8 0|1           quantize the BF16 lm head to INT8 W32 on load (default 1)\n"
-        "  --pcie-frac F                share of PCIe the runtime may use (default 0.25)\n"
-        "  --pcie-gbps F                assumed PCIe bandwidth in GB/s (default 25)\n"
         "  --loop-adapter PATH          retrofitted looped Qwen adapter safetensors or directory\n"
-        "  --loop-depth T               default recurrent middle-layer loop passes T >= 1\n"
-        "  --loop-gate MODE             default LoopCD-Hidden gate: think | always | off (default think)\n"
-        "  --loop-cd-alpha F            default LoopCD-Hidden extrapolation alpha (< 0 = auto)\n");
+        "  --loop-depth T               default recurrent middle-layer loop passes T >= 1\n");
 }
 
 bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
@@ -1567,29 +1545,6 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
             out = argv[++i];
             return true;
         };
-        auto record_u32_env = [&](const char* env_name) -> bool {
-            std::string raw;
-            if (!need_value(raw)) return false;
-            uint32_t parsed = 0;
-            if (!parse_u32_strict(raw, parsed)) {
-                error = "invalid value for " + key;
-                return false;
-            }
-            opts.env_overrides.emplace_back(env_name, raw);
-            return true;
-        };
-        auto record_pos_double_env = [&](const char* env_name) -> bool {
-            std::string raw;
-            if (!need_value(raw)) return false;
-            double parsed = 0.0;
-            if (!parse_double_strict(raw, parsed) || parsed <= 0.0) {
-                error = "invalid value for " + key;
-                return false;
-            }
-            opts.env_overrides.emplace_back(env_name, raw);
-            return true;
-        };
-
         if (key == "-h" || key == "--help") {
             help_requested = true;
             return true;
@@ -1621,7 +1576,7 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.devices = true;
-        } else if (key == "--tensor-parallel" || key == "--tp") {
+        } else if (key == "--tensor-parallel") {
             std::string raw;
             if (!need_value(raw) || !parse_int_strict(raw, opts.tp) || opts.tp < 1 ||
                 !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(opts.tp))) {
@@ -1666,14 +1621,7 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.kv_vram_tokens = true;
-        } else if (key == "--kv-vram-sink-tokens") {
-            std::string raw;
-            if (!need_value(raw) || !parse_u32_strict(raw, opts.kv_vram_sink_tokens) ||
-                opts.kv_vram_sink_tokens >= shelf::state::kDefaultVramSinkTokens) {
-                if (error.empty()) error = "invalid --kv-vram-sink-tokens";
-                return false;
-            }
-            opts.cli_set.kv_vram_sink_tokens = true;
+
         } else if (key == "--kv-l2-cache-mb") {
             std::string raw;
             if (!need_value(raw) ||
@@ -1735,19 +1683,9 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.prefix_cache = true;
-        } else if (key == "--ple-dir") {
-            if (!need_value(opts.ple_dir)) return false;
-            opts.cli_set.ple_dir = true;
         } else if (key == "--tokens-file") {
             if (!need_value(opts.tokens_file)) return false;
             opts.cli_set.tokens_file = true;
-        } else if (key == "--tokens-offset") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.tokens_offset) || opts.tokens_offset < 0) {
-                if (error.empty()) error = "invalid --tokens-offset";
-                return false;
-            }
-            opts.cli_set.tokens_offset = true;
         } else if (key == "--mtp") {
             if (has_value) {
                 if (!parse_bool_strict(value, opts.mtp)) {
@@ -1766,50 +1704,14 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.mtp_drafts = true;
-        } else if (key == "--mtp-window") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.mtp_window) || opts.mtp_window < 0) {
-                if (error.empty()) error = "invalid --mtp-window";
-                return false;
-            }
-            opts.cli_set.mtp_window = true;
-        } else if (key == "--mtp-sink") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.mtp_sink) || opts.mtp_sink < 0) {
-                if (error.empty()) error = "invalid --mtp-sink";
-                return false;
-            }
-            opts.cli_set.mtp_sink = true;
+
         } else if (key == "--ngram") {
             opts.ngram = true;
             opts.cli_set.ngram = true;
         } else if (key == "--no-ngram") {
             opts.ngram = false;
             opts.cli_set.ngram = true;
-        } else if (key == "--ngram-drafts") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.ngram_drafts) ||
-                opts.ngram_drafts < 1 || opts.ngram_drafts > 32) {
-                if (error.empty()) error = "invalid --ngram-drafts";
-                return false;
-            }
-            opts.cli_set.ngram_drafts = true;
-        } else if (key == "--ngram-min-match") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.ngram_min_match) ||
-                opts.ngram_min_match < 0) {
-                if (error.empty()) error = "invalid --ngram-min-match";
-                return false;
-            }
-            opts.cli_set.ngram_min_match = true;
-        } else if (key == "--ngram-max-match") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.ngram_max_match) ||
-                opts.ngram_max_match < 1) {
-                if (error.empty()) error = "invalid --ngram-max-match";
-                return false;
-            }
-            opts.cli_set.ngram_max_match = true;
+
         } else if (key == "--dflash2-model-dir") {
             if (!need_value(opts.dflash2_model_dir)) return false;
             opts.cli_set.dflash2_model_dir = true;
@@ -1902,62 +1804,16 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.loop_depth = true;
-        } else if (key == "--loop-gate") {
-            std::string raw;
-            shelf::runtime::LoopGateMode parsed = shelf::runtime::LoopGateMode::Think;
-            if (!need_value(raw) || !shelf::runtime::parse_loop_gate_mode(raw, parsed)) {
-                if (error.empty()) error = "invalid --loop-gate (expected think, always, or off)";
-                return false;
-            }
-            opts.loop_gate = raw;
-            opts.cli_set.loop_gate = true;
-        } else if (key == "--loop-cd-alpha") {
-            std::string raw;
-            if (!need_value(raw) || !parse_double_strict(raw, opts.loop_cd_alpha) ||
-                opts.loop_cd_alpha > 2.0 ||
-                !std::isfinite(static_cast<float>(opts.loop_cd_alpha))) {
-                if (error.empty()) error = "invalid --loop-cd-alpha";
-                return false;
-            }
-            opts.cli_set.loop_cd_alpha = true;
         } else if (key == "--moe-cpu") {
-            opts.env_overrides.emplace_back("SHELF_MOE_CPU", "1");
+            opts.moe_cpu = true;
         } else if (key == "--moe-host-experts") {
-            if (!record_u32_env("SHELF_MOE_HOST_EXPERTS")) return false;
-        } else if (key == "--moe-cache-swap-budget") {
-            if (!record_u32_env("SHELF_MOE_CACHE_SWAP_BUDGET")) return false;
-        } else if (key == "--moe-cache-min-gain") {
-            if (!record_u32_env("SHELF_MOE_CACHE_MIN_GAIN")) return false;
-        } else if (key == "--moe-cache-rebalance-steps") {
-            if (!record_u32_env("SHELF_MOE_CACHE_REBALANCE_STEPS")) return false;
-        } else if (key == "--moe-cache-rebalance-routes") {
-            if (!record_u32_env("SHELF_MOE_CACHE_REBALANCE_ROUTES")) return false;
-        } else if (key == "--moe-cache-decay") {
-            if (!record_u32_env("SHELF_MOE_CACHE_DECAY")) return false;
-        } else if (key == "--moe-cache-log-interval") {
-            if (!record_u32_env("SHELF_MOE_CACHE_LOG_INTERVAL")) return false;
-        } else if (key == "--moe-cache-oracle") {
             std::string raw;
-            if (!need_value(raw) || (raw != "0" && raw != "1")) {
-                if (error.empty()) error = "invalid --moe-cache-oracle (expected 0 or 1)";
+            uint32_t parsed = 0;
+            if (!need_value(raw) || !parse_u32_strict(raw, parsed)) {
+                if (error.empty()) error = "invalid --moe-host-experts";
                 return false;
             }
-            opts.env_overrides.emplace_back("SHELF_MOE_CACHE_ORACLE", raw);
-        } else if (key == "--ple-hot-cache-gib") {
-            if (!record_u32_env("SHELF_PLE_HOT_CACHE_GIB")) return false;
-        } else if (key == "--ple-prefault") {
-            std::string raw;
-            if (!need_value(raw) || (raw != "0" && raw != "1")) {
-                if (error.empty()) error = "invalid --ple-prefault (expected 0 or 1)";
-                return false;
-            }
-            opts.env_overrides.emplace_back("SHELF_PLE_PREFAULT", raw);
-        } else if (key == "--lm-head-int8") {
-            if (!record_u32_env("SHELF_LM_HEAD_INT8")) return false;
-        } else if (key == "--pcie-frac") {
-            if (!record_pos_double_env("SHELF_PCIE_FRAC")) return false;
-        } else if (key == "--pcie-gbps") {
-            if (!record_pos_double_env("SHELF_PCIE_GBPS")) return false;
+            opts.moe_host_experts = parsed;
         } else {
             error = "unknown option: " + key;
             return false;
@@ -2587,9 +2443,6 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
         }
     }
 
-    if (!opts.ple_dir.empty()) {
-        opts.env_overrides.emplace_back("SHELF_PLE_DIR", opts.ple_dir);
-    }
     return true;
 }
 

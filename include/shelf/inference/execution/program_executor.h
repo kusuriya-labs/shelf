@@ -27,7 +27,6 @@ namespace shelf::execution {
 class CpuMoe;
 
 struct MoeAuxStream {
-    void* mcu_runtime = nullptr;
     hipStream_t stream = nullptr;
     hipEvent_t ev_start = nullptr;
     hipEvent_t ev_done = nullptr;

@@ -66,7 +66,6 @@ void print_usage(FILE* f, bool all = false) {
         {"--max-batch-rows N", "prefill chunk batch rows (default: 1024)", shelf::app::CliHelpTier::Basic},
         {"--kv-cache-dtype MODE", "auto|fp8|bf16|rotg4[:k4v4|k5v4][:s16] (default auto)", shelf::app::CliHelpTier::Basic},
         {"--dcp MODE", "auto|on|off Decode Context Parallelism (default auto)", shelf::app::CliHelpTier::Basic},
-        {"--mk MODE", "auto|on|off Fused Decode Megakernel (default auto)", shelf::app::CliHelpTier::Basic},
         {"--mtp", "force-enable embedded MTP drafter (default auto)", shelf::app::CliHelpTier::Basic},
         {"--no-mtp", "disable embedded MTP drafter", shelf::app::CliHelpTier::Basic},
         {"--mtp-drafts N", "maximum MTP draft depth 0..3 (-1=auto)", shelf::app::CliHelpTier::Basic},
@@ -77,7 +76,7 @@ void print_usage(FILE* f, bool all = false) {
         {"--prefix-cache 0|1", "share complete prefix pages in serve mode (default 1)", shelf::app::CliHelpTier::Basic},
         {"--arena-gib G", "fixed VRAM arena per rank in GiB (0=auto)", shelf::app::CliHelpTier::Basic},
         {"--input-ids-file PATH", "prompt token IDs file (single request)", shelf::app::CliHelpTier::Basic},
-        {"--new-tokens N", "number of tokens to generate (default 32)", shelf::app::CliHelpTier::Basic},
+        {"--max-new-tokens N", "number of tokens to generate (default 32)", shelf::app::CliHelpTier::Basic},
         {"--temperature T", "sampling temperature (default 0.0)", shelf::app::CliHelpTier::Basic},
         {"--top-p P", "nucleus sampling top_p (default 1.0)", shelf::app::CliHelpTier::Basic},
         {"--min-p M", "min-p sampling threshold (default 0.005)", shelf::app::CliHelpTier::Basic},
@@ -995,7 +994,6 @@ int compute(int argc, char** argv) {
     std::string mtp_kv_dtype = "auto";
     std::string dcp_arg = "auto";
     std::string dyn_k_arg = "auto";
-    std::string mk_arg = "auto";
     shelf::models::MtpMode mtp_mode = shelf::models::MtpMode::Auto;
     std::int32_t mtp_drafts = -1;
     bool mtp_drafts_explicit = false;
@@ -1076,10 +1074,7 @@ int compute(int argc, char** argv) {
             const char* v = need("--dcp");
             if (v == nullptr) return 2;
             dcp_arg = v;
-        } else if (arg == "--mk") {
-            const char* v = need("--mk");
-            if (v == nullptr) return 2;
-            mk_arg = v;
+
         } else if (arg == "--mtp") {
             mtp_mode = shelf::models::MtpMode::ForceOn;
         } else if (arg == "--no-mtp") {
@@ -1138,8 +1133,8 @@ int compute(int argc, char** argv) {
         } else if (arg == "--max-batch-rows") {
             const char* v = need("--max-batch-rows");
             if (v == nullptr || !parse_u32(v, max_batch_rows) || max_batch_rows == 0u) return 2;
-        } else if (arg == "--new-tokens") {
-            const char* v = need("--new-tokens");
+        } else if (arg == "--max-new-tokens") {
+            const char* v = need("--max-new-tokens");
             if (v == nullptr || !parse_u32(v, new_tokens) || new_tokens == 0u) return 2;
         } else if (arg == "--arena-gib") {
             const char* v = need("--arena-gib");
@@ -1317,12 +1312,6 @@ int compute(int argc, char** argv) {
         std::fprintf(stderr, "%s\n", dyn_k_res.status().message().c_str());
         return 2;
     }
-    auto mk_res = parse_mk_mode(mk_arg);
-    if (!mk_res.ok()) {
-        std::fprintf(stderr, "%s\n", mk_res.status().message().c_str());
-        return 2;
-    }
-
     ResidencyOptions ropts{};
     ropts.devices = devices;
     ropts.max_seq_len = max_seq_len;
@@ -1334,7 +1323,6 @@ int compute(int argc, char** argv) {
     ropts.kv_cache_spec = kv_spec;
     ropts.enable_mtp = (mtp_mode != shelf::models::MtpMode::ForceOff && mtp_drafts != 0);
     ropts.dcp_mode = dcp_mode_res.value();
-    ropts.mk_mode = mk_res.value();
 
     auto res = Residency::load(model_dir, ropts);
     if (!res.ok()) {

@@ -53,18 +53,10 @@ double elapsed_ms(std::chrono::steady_clock::time_point begin,
     return std::chrono::duration<double, std::milli>(end - begin).count();
 }
 
-bool env_flag_enabled(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && std::strcmp(v, "1") == 0;
-}
-
-bool serial_greedy_verify(const runtime::Executor& executor, bool moe_model,
-                          const runtime::SamplingConfig& sampling,
-                          const runtime::PostThinkingSampling& post_thinking) {
-    return sampling.temperature == 0.0f &&
-           (!post_thinking.enabled || post_thinking.sampling.temperature == 0.0f) &&
-           (executor.config.custom_decode.prefer_full_prefill_without_prefix_cache || moe_model) &&
-           env_flag_enabled("SHELF_MOE_SERIAL_VERIFY");
+bool serial_greedy_verify(const runtime::Executor&, bool,
+                          const runtime::SamplingConfig&,
+                          const runtime::PostThinkingSampling&) {
+    return false;
 }
 
 void append_ngram_metrics(SpeculationResult& result,
@@ -283,11 +275,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
         drafter->presence_tokens = result.generated_ids.data();
         drafter->presence_token_count = static_cast<uint32_t>(result.generated_ids.size());
-        static const bool mcu_ngram_optin = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM");
-            return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-        }();
-        if ((!impl.config_.ngram.enabled || mcu_ngram_optin) && !langmix_enabled &&
+        if (!impl.config_.ngram.enabled && !langmix_enabled &&
             post_state.stop_after_token() < 0) {
             std::vector<int32_t> hist_buf;
             std::span<const int32_t> hist_span(prompt_ids);
@@ -506,11 +494,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
             proposal_config.local_vocab = static_cast<uint32_t>(head_shards[0]->rows);
             proposal_config.top_k = static_cast<uint32_t>(dflash_config.selector_top_k);
             proposal_config.hidden_stride = static_cast<uint32_t>(dflash_config.hidden_size);
-            const char* df_coarse_tp = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
             proposal_config.max_rows = static_cast<uint32_t>(dflash_config.block_size);
-            proposal_config.enable_coarse_head =
-                !impl.config_.require_exact_logits &&
-                (df_coarse_tp == nullptr || std::strcmp(df_coarse_tp, "0") != 0);
+            proposal_config.enable_coarse_head = !impl.config_.require_exact_logits;
             auto proposal_result =
                 runtime::dflash2::DFlash2TpProposal::create(proposal_config);
             if (!proposal_result.ok()) return proposal_result.status();
@@ -557,8 +542,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         }
     }
     runtime::dflash2::DFlash2ExecutorConfig draft_config;
-    const char* df_coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
-    if (!impl.config_.require_exact_logits && !tp_sharded && (df_coarse == nullptr || std::strcmp(df_coarse, "0") != 0)) {
+    if (!impl.config_.require_exact_logits && !tp_sharded) {
         draft_config.coarse_head_bytes = impl.config_.dflash2_coarse_bytes;
         if (executor.head_screen_source != nullptr &&
             executor.head_screen_mode != shelf::kernel::HeadScreenMode::Off) {
