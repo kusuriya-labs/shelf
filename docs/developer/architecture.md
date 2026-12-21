@@ -45,7 +45,7 @@ inference共通層
   inference/state      (OpaqueStatePool / StateSlotSpec / SequenceSlotPool / PagedKVPool /
                         GdnStatePool / QsaStatePool / PleConvStatePool / spec state history)
   inference/scheduling (ScheduledBatch / SchedulePlan / SamplingConfig / KV capacity / KV banker)
-  inference/execution  (selectors / dispatch / physical_launch / program_executor)
+  inference/execution  (selectors / direct_ops / dispatch / physical_launch / execution_context)
   inference/prefix     (radix tree / refcount 付き page 共有 / eviction)
       ↓
 kernel層
@@ -331,11 +331,11 @@ family 分岐はここに置き、apps は family を知らない。Executor の
 - **Speculative Drafter 契約（`shelf::runtime::spec`）**:
   Online N-gram / DFlash2 は共通インターフェース `ISpecDrafter`（`shelf/runtime/spec/spec_drafter.h`）を通じて、`TargetFeedbackRequirements`・`DraftProposal`・`VerifyFeedback` をやり取りし、
   `SpecDecodeCoordinator`（`shelf/runtime/spec/spec_coordinator.h`）が提案・検証受理・`SpecStateHistorySet` ロールバックおよび `ContinuousBatcher` とのライフサイクルを統一オーケストレーションする。
-- **Program コンパイル・Execution 契約（`shelf::runtime` / `shelf::execution`）**:
-  `build_program` は Cold Path の `IProgramPass` パイプライン（`QuantLoweringPass` / `GenericFusionPass` /
-  モデル固有カスタム Pass / `WorkspacePlanningPass`、`shelf/runtime/program/program_pass.h`）を実行し、
-  レイアウト決定性のための `Program::layout_fingerprint` を算出する。
-  `GenericFusionPass` はプロデューサ量子化フュージョン（FP8 / MXFP4 の SwiGLU・Norm・ResidualNorm・SiLU）をコンパイル時に O(N) で事前照合して `DispatchBinding` へ注釈し、Hot Path ディスパッチは O(1) で判定する。
+- **DirectForward・Execution 契約（`shelf::runtime` / `shelf::execution`）**:
+  全モデルファミリー（`qwen35`, `qwen4`, `hunyuan_dense`, `plamo3`, `muse_glimmer`）と MTP ドラフターは
+  明示的な C++ の `DirectForwardHooks` / `DirectForwardPlanSpec` を介して `shelf::execution::direct_*` を直接呼び出す。
+  `HostExecutionContext` とホスト側の重み・パラメータテーブル転送は `shelf/inference/execution/execution_context.{h,hip}`、
+  非 IR の実行 POD 契約（`WeightSlot`・`KernelId`・`Int8ActivationWorkspaceLayout` 等）は `shelf/runtime/execution/` に置く。
   モデル固有の高速化デコード経路（`plamo3`, `qwen4`, `hunyuan_dense`）は各モデル層（`models/<family>/model/`）に配置して `ExecutorConfig::CustomDecodeHooks`（関数ポインタ、`void* custom_decode_cache`、`destroy_cache`）経由で注入し、`shelf_runtime` や `shelf_inference_execution` にモデル固有実装を逆流させない。
   `linear_selector` と `paged_attention_selector` はモデル実寸の allowlist を持たず、アライメント・head dim・dtype 等の数学的制約のみで判定する。
 

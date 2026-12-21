@@ -71,10 +71,8 @@ BF16 / FP8 構成でのカテゴリ別計測は未実施であり、`docs/perf/c
 - DFlash2 の drafter footprint を詰める。session slot の見積 0.34 GiB に対し実測
   0.094 GiB で、TP2 の KV auto-fit が約 1 GiB 過剰に確保している
   （`dflash2_footprint.cpp` の spec workspace 項）。
-- working set reserve を正確にする。既定は auto（`executor_footprint.h` の
-  `52 × Npad × hidden × 2`）だが、`create_model_executor` を plan（graph lowering +
-  `build_program_set`）と create（arena 確保）へ分けられれば program workspace の
-  実値を使える。TP2 では rank の shard 分だけ過大（見積 2.06 GiB / 実測 1.16 GiB）。
+- working set reserve を正確にする。`plan_executor` は `DirectForwardPlanSpec` の
+  `workspace_bytes` から `ExecutorPlan::arena_bytes` を算出する。
 
 ## 7. CLI / E2E
 

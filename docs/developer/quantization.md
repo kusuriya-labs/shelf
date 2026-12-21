@@ -221,9 +221,8 @@ contract resolver が正本であり、launch 側の対応は
 
 ### Activation quantization contract
 
-production の Program Builder は linear の activation 量子化方針を
-`runtime/program/linear_quant_contract.h` の `resolve_linear_quant_contract`
-1箇所で決める。weight encoding と `compute_spec` の不一致は従来どおり
+linear の activation 量子化方針は `runtime/execution/linear_quant_contract.h` の
+`resolve_linear_quant_contract` 1箇所で決める。weight encoding と `compute_spec` の不一致は
 `invalid_argument` で失敗する。
 
 | weight encoding | compute_spec | linear kernel | activation | activation K padding | activation workspace |
@@ -292,7 +291,7 @@ production の Program Builder は linear の activation 量子化方針を
   0 で埋める。`Int8ActivationWorkspaceLayout` の scale row stride は
   `align16(ceil(k_padded / 128) * 4)` で、両 family 共通である。
   workspace のバイト数・stride は `ActivationQuantSpec` から導出せず、
-  `runtime/program/activation_workspace_layout.h` の
+  `runtime/execution/activation_workspace_layout.h` の
   `make_activation_workspace_layout` が返す layout を正本とする。
   この adapter は production の E4M3 spec に対して
   `Int8ActivationWorkspaceLayout::make(k_padded, max_rows)` と同一の

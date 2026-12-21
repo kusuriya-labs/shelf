@@ -6,13 +6,12 @@ Qwen3.5 の推論を実際に走らせる、ホスト側ランタイムから GP
 コード:
 
 - `src/shelf/runtime/executor.hip`
-- `src/shelf/inference/execution/program_executor.hip`
+- `src/shelf/inference/execution/execution_context.hip`
+- `src/shelf/inference/execution/direct_ops.hip`
 - `src/shelf/inference/execution/optimized_dispatch.hip`
-- `src/shelf/kernels/correctness/model_dispatch_correctness.hip`
-- `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
-- `src/shelf/runtime/program/program.cpp`
-- `include/shelf/runtime/program/program.h`
-- `include/shelf/runtime/program/kernel_id.h`
+- `src/shelf/models/qwen35/model/direct_forward.hip`
+- `include/shelf/runtime/execution/weight_table.h`
+- `include/shelf/runtime/execution/kernel_id.h`
 
 ---
 
@@ -39,16 +38,10 @@ submit_batch
        ├─ validate / row layout / request descriptor
        ├─ KV・GDN reservation (reserve → commit/rollback/poison)
        ├─ DeviceBatchContext build + upload
-       ├─ row bucket 解決 + program resolve
+       ├─ row bucket 解決
        ├─ (SHELF_HIP_GRAPH) graph capture/launch
-       └─ launch_host_backend
-            └─ execute_program      (program_executor.hip)
-                 ├─ [Auto] try_launch_optimized   (optimized_dispatch.hip)
-                 │    └─ 1 dispatch を消費
-                 └─ [fallback] launch_host_binding
-                      └─ fill_staging_image + launch_model_dispatch_correctness
-                           └─ model_dispatch_kernel<Id><<<64, 256>>>
-                                └─ 各 __device__ exec_*（detail/*.inc）
+       └─ launch_program_run
+            └─ DirectForwardHooks::run / run_tp (direct_forward.hip → direct_ops.hip)
 complete_batch                    (executor.hip)
   └─ event sync → status 確認 → KV・GDN commit
 ```
@@ -89,7 +82,7 @@ graph に Sigmoid が現れないこと）を固定する。
   （family の graph lowering と、解決済み `ExecutorConfig` の確定だけを行う）
 - `Result<ExecutorPlan> plan_model_executor(const Qwen35Model&, uint32_t, const ExecutorConfig&)`
   （`build_model_definition` の結果を共通 `plan_executor(ModelDefinition&&, uint32_t)` に渡し、
-  host 上の `build_program_set` と `arena_bytes` の確定を行う）
+  `DirectForwardPlanSpec` から `arena_bytes` を確定する）
 - `Result<Executor> create_executor_from_plan(const ExecutorPlan&, const Qwen35Model&, SequenceSlotPool&, GdnStatePool&, PagedKVPool&, gpu::GpuArena&)`
   （KV pool 確定後に GPU / arena を確保する）
 - `Result<Executor> create_model_executor(const Qwen35Model&, SequenceSlotPool&, GdnStatePool&, PagedKVPool&, gpu::GpuArena&, const ExecutorConfig&)`
@@ -118,21 +111,14 @@ graph に Sigmoid が現れないこと）を固定する。
 - execution workspace : `max(各 bucket の workspace.total_bytes) + 8192 * 4`（scratch 付き）
 - host staging : `host_request_staging` / `host_pending_staging` / `host_sampled_staging`（pinned）
 
-### 2.3 Lowering → Program
+### 2.3 DirectForward 構築
 
 ```
-lower_qwen35_to_primitives(text_config, weights)
-  → PrimitiveGraph + WeightSlot[] + StaticParameterSlot[]
-build_program_set(graph, weights, params, DECODE, opts)
-  → ProgramSet（R16..R8192 の10 bucket を1つずつ build）
+build_qwen35_direct_forward(text_config, weights)
+  → DirectForwardHooks + DirectForwardPlanSpec + WeightSlot[] + StaticParameterSlot[]
 ```
 
-- `opts.validate_workspace = true`
-- `opts.max_token_rows = N`
-- `opts.max_output_rows = R`
-- 実行クラスは `DECODE` のみ（1つ）
-- GDN / gated attention の geometry validation と Graph emit は
-  `models/qwen35/model/` 配下の専用 builder（`gdn_geometry.h` / `gated_attention_geometry.h` / `gdn_lowering.h` / `gated_attention_lowering.h` / `block_lowering.h` / `head_lowering.h`）が直接所有し、モデル構造非依存の `Emitter`・`geometry_check`・`weight_slot` のみ `models/common/` を参照する。
+- GDN / gated attention の geometry validation と直接カーネル発射は `models/qwen35/model/direct_forward.hip` が所有し、`models/common/` の `geometry_check.h`・`weight_slot.h` のみを参照する。
 
 ### 2.4 定数テーブルと staging アップロード
 
@@ -221,8 +207,8 @@ lossy 経路の prefill（`max_request_rows >= 2`、詳細条件は §7.4）で�
 
 ### 3.5 ProgramSet
 
-`build_program_set` は R16 / R32 / R64 / R128 / R256 / R512 / R1024 / R2048 /
-R4096 / R8192 の 10 bucket に対して `build_program` を呼ぶ。`ProgramSet::kRowBucketCount = 10`。
+`DirectForward` は R16 / R32 / R64 / R128 / R256 / R512 / R1024 / R2048 /
+R4096 / R8192 の 10 row bucket で HIP Graph キャッシュを管理する（`kRowBucketCount = 10`）。
 最上位 bucket が prefill chunk の上限であり、serve の `max_num_batched_tokens` もここで
 clamp される（R8192 = 参照実装の CHUNK と同じ 8192 行）。
 
@@ -246,7 +232,7 @@ clamp される（R8192 = 参照実装の CHUNK と同じ 8192 行）。
    - `num_outputs` / `num_decode_requests` / `num_verify_requests` / `num_prefill_requests`
    - `token_ids` / `requests` / `row_sequence_slots` / `row_positions` / `output_rows`
 6. row bucket 解決: `resolve_row_bucket(N)` → `bucket_m = row_bucket_limit(bucket)`
-7. `program_set.resolve(bucket)` で Program を取得
+7. `executor.config.direct_forward` で直接実行フックを選択
 8. `BatchExecutionOutput`（output_hidden / logits / sampled_tokens の slice）
 9. `hipEventCreateWithFlags`（`hipEventDisableTiming`）で done イベント確保
 10. `SHELF_HIP_GRAPH` 有効時、`graph_cache` がある bucket に対しては capture / launch を試行
@@ -474,7 +460,7 @@ EXL3-INT8（mul24）の均一 4・5・6 ビット重みに対する 256 行以�
 | 20 | `LINEAR_FP8_FINEGRAINED` |
 | 21 | `VERIFY_ACCEPT` |
 
-カウントの正本は `KernelId::COUNT`（`include/shelf/runtime/program/kernel_id.h`）である。
+カウントの正本は `KernelId::COUNT`（`include/shelf/runtime/execution/kernel_id.h`）である。
 
 ---
 
@@ -516,7 +502,7 @@ Qwen35 の top-level load path は partition plan を
 
 ### 実行
 
-- `src/shelf/inference/execution/program_executor.hip`
+- `src/shelf/inference/execution/execution_context.hip`
   - `execute_program`
   - `launch_host_binding`
   - `fill_staging_image`
@@ -556,7 +542,7 @@ Qwen35 の top-level load path は partition plan を
 
 ### Lowering / Program
 
-- `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
+- `src/shelf/models/qwen35/model/direct_forward.hip`
   - `lower_qwen35_to_primitives`
 - `include/shelf/models/qwen35/model/`（Qwen3.5 専用 builder）
   - `gdn_geometry.h` / `gated_attention_geometry.h` / `gdn_lowering.h`（`emit_gdn`） /
@@ -598,24 +584,18 @@ Qwen3.5 の config・weight・validation・TP plan は `shelf::qwen35` が直接
     gate / up = `[intermediate, hidden]`、down = `[hidden, intermediate]`、
     MTP block（backbone・FFN・fc・3 norms）を検査する。partition を考慮するので
     TP rank の weight でも成立する
-- `src/shelf/runtime/program/program.cpp`
-  - `build_program`
-  - `build_program_set`
-  - `emit_node`
-  - `finalize_layout`
-
-### 定義
-
-- `include/shelf/runtime/program/program.h`
-  - `Program` / `ProgramSet` / `DispatchBinding` / `WeightSlot`
-- `include/shelf/runtime/program/kernel_id.h`
+- `include/shelf/runtime/execution/weight_table.h`
+  - `WeightSlot` / `WeightTableView` / `StaticParameterSlot` / `LoweredPrimitives`
+- `include/shelf/runtime/execution/kernel_id.h`
   - `KernelId` enum
+- `include/shelf/runtime/execution/dispatch_view.h`
+  - 参照・ベンチマーク用の `DispatchBinding` / `DeviceProgramView`
 
 ### Looped Adapter（後付け中間層ループ + `<think>` ゲート付き LoopCD-Hidden）
 
 - `include/shelf/runtime/loop_gate.h` / `include/shelf/models/qwen35/model/looped_adapter.h` / `src/shelf/models/qwen35/model/looped_adapter.cpp`
   - `LoopedAdapterWeights` は `ckpt_*.json` と `ckpt_*.safetensors` を読み込み、slot clamping（$\hat{p} = \min(e, T_{\max}-2)$, $\hat{q} = \min(T-2-e, T_{\max}-2)$）をロード時に解決した上で、WorkspaceEntry ゲート（$\tanh(g_{\text{state}})$ / $g_{\text{mix}}$）・CrossPassMixer ゲート（$\gamma$ / $\delta\kappa$）・rank-16 LoRA pass ゲートを F32 静的パラメータ、低ランク射影行列を BF16 `MatrixWeight` として GPU arena へ配置する。
-- `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
+- `src/shelf/models/qwen35/model/direct_forward.hip`
   - `loop_depth == 1`（およびアダプタ未指定時）は従来と同一の単一パス lowering を生成する。
   - `loop_depth >= 2` では Prelude (`[0, core_start)`) の出力を `anchor` として保持し、Core (`[core_start, core_end)`) を $T$ 回反復する。各パスごとに独立した KV / GDN 状態スロット（`attention_layers + (T-1) * core_attn`、`gdn_layers + (T-1) * core_gdn`）を割り当て、追加パス先頭で `LoopedWorkspaceEntryNode`、各 Core 層前で `LoopedCrossPassMixerNode`、対象 linear 後へ `LoopedLoraAddNode` を挿入する。`DFlash2` の hidden tap が Core 内を指す場合は最終 Core パス（`pass == T - 1`）の出力を接続する。Core 終了後、`alpha != 0` かつ `loop_gate != Off` の場合は `LoopedCdHiddenNode` を経て Coda（先頭 `coda_lora_layers` に LoRA）へ進む。
 - `src/shelf/kernels/arch/looped_qwen/looped_qwen.hip` / `src/shelf/inference/execution/looped_qwen_dispatch.hip`
