@@ -2,7 +2,7 @@
 #include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
@@ -225,7 +225,7 @@ int main() {
             if (!w.mtp.present) {
                 fail_tensor("(mtp)", "checkpoint has no MTP weights");
             } else {
-                auto lower = qwen35::lower_qwen35_mtp_to_primitives(config, w);
+                auto lower = qwen35::build_qwen35_mtp_direct_forward(config, w);
                 if (!lower.ok()) {
                     fail_tensor("(mtp geometry)", lower.status().message());
                 } else {

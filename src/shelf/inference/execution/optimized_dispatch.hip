@@ -463,6 +463,70 @@ Status direct_linear_bf16(
     return Status::make_ok();
 }
 
+Result<bool> direct_linear_bf16_pair(
+    const ::shelf::runtime::WeightSlot& w0,
+    void* out0,
+    ValueDType out0_dtype,
+    uint32_t out0_row_stride,
+    const ::shelf::runtime::WeightSlot& w1,
+    void* out1,
+    ValueDType out1_dtype,
+    uint32_t out1_row_stride,
+    const ::shelf::bf16_t* input,
+    uint32_t input_row_stride,
+    uint32_t rows,
+    hipStream_t stream) {
+    if (rows == 0u || rows > ::shelf::kernel::kBf16GemmExactRowsKernelMax) return false;
+    if (w0.format != ::shelf::quantization::WeightFormat::Bf16 ||
+        w1.format != ::shelf::quantization::WeightFormat::Bf16 ||
+        w0.payload.bf16.data == nullptr || w1.payload.bf16.data == nullptr ||
+        w0.rows == 0u || w1.rows == 0u || w0.cols == 0u || w0.cols != w1.cols ||
+        input == nullptr || out0 == nullptr || out1 == nullptr) {
+        return false;
+    }
+    const bool o0_bf16 = out0_dtype == ValueDType::BF16;
+    const bool o1_bf16 = out1_dtype == ValueDType::BF16;
+    if ((!o0_bf16 && out0_dtype != ValueDType::F32) ||
+        (!o1_bf16 && out1_dtype != ValueDType::F32)) {
+        return false;
+    }
+    const ::shelf::bf16_t* wt0 = static_cast<const ::shelf::bf16_t*>(w0.payload.bf16.data);
+    const ::shelf::bf16_t* wt1 = static_cast<const ::shelf::bf16_t*>(w1.payload.bf16.data);
+    Bf16GemmSelectorInput s0{rows, w0.rows, w0.cols, input_row_stride,
+                             (reinterpret_cast<uintptr_t>(wt0) & 15u) == 0u,
+                             (reinterpret_cast<uintptr_t>(input) & 15u) == 0u};
+    Bf16GemmSelectorInput s1{rows, w1.rows, w1.cols, input_row_stride,
+                             (reinterpret_cast<uintptr_t>(wt1) & 15u) == 0u,
+                             (reinterpret_cast<uintptr_t>(input) & 15u) == 0u};
+    const auto c0 = select_bf16_gemm_config(s0);
+    const auto c1 = select_bf16_gemm_config(s1);
+    if (!c0 || !c1 ||
+        c0->id != ::shelf::kernel::Bf16GemmConfigId::ExactRows ||
+        c1->id != ::shelf::kernel::Bf16GemmConfigId::ExactRows) {
+        return false;
+    }
+    void* p0 = static_cast<uint8_t*>(out0) +
+               static_cast<std::size_t>(w0.output_col_offset) * value_dtype_bytes(out0_dtype);
+    void* p1 = static_cast<uint8_t*>(out1) +
+               static_cast<std::size_t>(w1.output_col_offset) * value_dtype_bytes(out1_dtype);
+    const auto d0 = o0_bf16 ? ::shelf::kernel::Bf16GemmOutputDType::BF16
+                            : ::shelf::kernel::Bf16GemmOutputDType::F32;
+    const auto d1 = o1_bf16 ? ::shelf::kernel::Bf16GemmOutputDType::BF16
+                            : ::shelf::kernel::Bf16GemmOutputDType::F32;
+    const hipError_t herr = ::shelf::kernel::launch_gemm_bf16_exact_rows_pair(
+        wt0, p0, d0, w0.rows, out0_row_stride,
+        wt1, p1, d1, w1.rows, out1_row_stride,
+        input, input_row_stride, rows, w0.cols, false, stream);
+    if (herr == hipErrorNotSupported) return false;
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct bf16 pair gemm launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    }
+    record_physical_launch(1);
+    record_optimized_op();
+    return true;
+}
+
 Status direct_linear_int8_w32(
     const ::shelf::runtime::WeightSlot& e,
     const ::shelf::bf16_t* input,
@@ -4329,6 +4393,280 @@ Result<OptimizedLaunchResult> try_launch_optimized(
         default:
             return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
     }
+}
+
+hipError_t launch_boundary_rotate_fast(const ::shelf::kernel::PlamoExl3ProjectionGroup&,
+    const __hip_bfloat16*, const __hip_bfloat16*, __hip_bfloat16*,
+    const __hip_bfloat16*, __hip_bfloat16*, uint32_t, uint32_t, uint32_t, uint32_t, float, hipStream_t);
+
+hipError_t launch_boundary_out_rotate_fast(const ::shelf::kernel::PlamoExl3ProjectionGroup&, const BoundaryDeferred&,
+    const __hip_bfloat16*, __hip_bfloat16*, const __hip_bfloat16*, __hip_bfloat16*,
+    uint32_t, uint32_t, uint32_t, float, bool, hipStream_t);
+
+Result<bool> direct_exl3_grouped_projections(
+    const ::shelf::bf16_t* input,
+    uint32_t input_stride,
+    uint32_t rows,
+    uint32_t count,
+    const DirectExl3GroupTarget* targets,
+    HostExecutionContext& ctx,
+    hipStream_t stream,
+    const DirectExl3BoundaryFusion* boundary,
+    ::shelf::bf16_t* b1_swiglu_out,
+    uint32_t b1_swiglu_stride) {
+    if (rows == 0u || count < 2u || count > 4u || targets == nullptr ||
+        input == nullptr || ctx.exl3_xrot == nullptr || ctx.exl3_accum == nullptr ||
+        ctx.layer_override_count != 0u || ctx.value_trace != nullptr) {
+        return false;
+    }
+    auto valid_proj_weight = [](const ::shelf::runtime::WeightSlot& w, uint32_t r) {
+        if (w.format != ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+            w.has_exl3_linear_dense2b() || w.experts != 1u || w.k_padded != w.cols ||
+            w.rows == 0u || (w.rows % 128u) != 0u ||
+            w.output_col_total != 0u || w.output_col_offset != 0u ||
+            !w.payload.exl3.codes || !w.payload.exl3.suh || !w.payload.exl3.svh) {
+            return false;
+        }
+        if (r > 16u) {
+            return !w.exl3_rate_blocks() && !w.payload.exl3.half_rate &&
+                   (w.payload.exl3.ka == 4u || w.payload.exl3.ka == 5u || w.payload.exl3.ka == 6u);
+        }
+        if (w.exl3_rate_blocks()) return w.payload.exl3.ka == 0u && !w.payload.exl3.half_rate;
+        return w.payload.exl3.half_rate ? (w.payload.exl3.ka >= 2u && w.payload.exl3.ka <= 4u)
+                                        : (w.payload.exl3.ka >= 3u && w.payload.exl3.ka <= 6u);
+    };
+    const auto& w0 = *targets[0].weight;
+    const bool small_batch_only = w0.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+        (w0.exl3_rate_blocks() != nullptr || w0.payload.exl3.half_rate || w0.payload.exl3.ka == 3u);
+    if (!valid_proj_weight(w0, rows) || rows > (small_batch_only ? 16u : 64u)) return false;
+    const bool custom_prefill =
+        (rows > 16u && ctx.num_prefill_requests != 0u) ||
+        (ctx.use_batched_exl3 && rows >= kExl3Rb32MinRows && exl3_prefill_rb32_weight_ok(w0) &&
+         ctx.exl3_dense != nullptr && ctx.exl3_dense_bytes >= 128ull * w0.cols);
+    if (custom_prefill) return false;
+    const bool allow_mixed_group = rows <= 16u;
+    auto bits_match = [&](const ::shelf::runtime::WeightSlot& w) {
+        if (allow_mixed_group) return valid_proj_weight(w, rows);
+        return valid_proj_weight(w, rows) &&
+               w0.payload.exl3.ka == w.payload.exl3.ka &&
+               w0.payload.exl3.half_rate == w.payload.exl3.half_rate &&
+               w0.exl3_rate_blocks() == w.exl3_rate_blocks();
+    };
+    if (boundary != nullptr) {
+        if (ctx.tp_active || rows > 16u || w0.cols != 5120u ||
+            boundary->res_a == nullptr || boundary->res_b == nullptr ||
+            boundary->residual_out == nullptr || boundary->norm_weight == nullptr ||
+            boundary->norm_output == nullptr || boundary->norm_output != input) {
+            return false;
+        }
+        if (boundary->deferred != nullptr &&
+            (boundary->deferred->splits == 12u || boundary->deferred->rows != rows ||
+             boundary->deferred->features != 5120u || !boundary->deferred->yprime ||
+             !boundary->deferred->svh)) {
+            return false;
+        }
+    }
+
+    ::shelf::kernel::PlamoExl3ProjectionGroup group{};
+    ::shelf::kernel::PlamoExl3ProjectionRates proj_rates{};
+    group.input = input;
+    group.rows = rows;
+    group.k = w0.cols;
+    group.input_stride = input_stride;
+    group.scale_stride_bytes = (group.k / 128u * 4u + 15u) & ~15u;
+    group.count = count;
+    uint64_t xoffset = 0u;
+    uint64_t yoffset = 0u;
+    auto align256 = [](uint64_t offset) { return (offset + 255u) & ~uint64_t{255u}; };
+
+    for (uint32_t j = 0u; j < count; ++j) {
+        if (targets[j].weight == nullptr || targets[j].output == nullptr ||
+            (targets[j].output_stride % 4u) != 0u) {
+            return false;
+        }
+        const auto& w = *targets[j].weight;
+        if (!bits_match(w) || w.cols != group.k) return false;
+        if (w.payload.exl3.ka == 3u && !w.payload.exl3.half_rate) group.three_bit_mask |= 1u << j;
+        proj_rates.rate_x2[j] = w.exl3_rate_blocks()
+            ? 0u
+            : static_cast<uint8_t>(2u * w.payload.exl3.ka + (w.payload.exl3.half_rate ? 1u : 0u));
+        proj_rates.rate_blocks[j] = w.exl3_rate_blocks();
+        const auto layout = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
+            rows, w.rows, w.cols, ctx.exl3_xrot_bytes, ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
+        if (layout.chunk_rows != rows) return false;
+        auto& p = group.p[j];
+        p.n = w.rows;
+        p.out_stride = targets[j].output_stride;
+        p.out = targets[j].output;
+        p.trellis = static_cast<const uint16_t*>(w.payload.exl3.codes);
+        p.suh = static_cast<const uint16_t*>(w.payload.exl3.suh);
+        p.svh = static_cast<const uint16_t*>(w.payload.exl3.svh);
+        const uint32_t scratch_rows = static_cast<uint32_t>(std::min<uint64_t>(
+            ctx.exl3_accum_bytes / (static_cast<uint64_t>(p.n) * 4u), UINT32_MAX));
+        const uint32_t split_rows =
+            ctx.splitk_tuning_rows != 0u ? ctx.splitk_tuning_rows : rows;
+        p.splits = ::shelf::kernel::exl3_mul24_gemm_splits(
+            split_rows, p.n, group.k, scratch_rows, w.payload.exl3.ka);
+        xoffset = align256(xoffset);
+        p.codes = reinterpret_cast<int8_t*>(static_cast<uint8_t*>(ctx.exl3_xrot) + xoffset);
+        xoffset += static_cast<uint64_t>(rows) * group.k;
+        xoffset = align256(xoffset);
+        p.scales = reinterpret_cast<float*>(static_cast<uint8_t*>(ctx.exl3_xrot) + xoffset);
+        xoffset += static_cast<uint64_t>(rows) * group.scale_stride_bytes;
+        yoffset = align256(yoffset);
+        p.yprime = reinterpret_cast<float*>(static_cast<uint8_t*>(ctx.exl3_accum) + yoffset);
+        yoffset += static_cast<uint64_t>(rows) * p.n * p.splits * 4u;
+        if (xoffset > ctx.exl3_xrot_bytes || yoffset > ctx.exl3_accum_bytes) return false;
+    }
+    if (group.three_bit_mask == (1u << count) - 1u) group.three_bit_mask = 0u;
+    if (b1_swiglu_out != nullptr &&
+        (boundary != nullptr || rows > 16u || count != 2u ||
+         group.p[0].splits != group.p[1].splits || group.p[0].n != group.p[1].n)) {
+        b1_swiglu_out = nullptr;
+        b1_swiglu_stride = 0u;
+    }
+    hipError_t err = hipSuccess;
+    if (boundary != nullptr) {
+        if (boundary->deferred != nullptr) {
+            const auto* other_in = reinterpret_cast<const __hip_bfloat16*>(
+                boundary->deferred_is_first ? boundary->res_b : boundary->res_a);
+            const uint32_t other_stride =
+                boundary->deferred_is_first ? boundary->res_b_stride : boundary->res_a_stride;
+            err = launch_boundary_out_rotate_fast(
+                group, *boundary->deferred, other_in,
+                reinterpret_cast<__hip_bfloat16*>(boundary->residual_out),
+                reinterpret_cast<const __hip_bfloat16*>(boundary->norm_weight),
+                reinterpret_cast<__hip_bfloat16*>(boundary->norm_output),
+                other_stride, boundary->residual_out_stride, boundary->norm_output_stride,
+                boundary->eps, boundary->deferred_is_first, stream);
+        } else {
+            err = launch_boundary_rotate_fast(
+                group,
+                reinterpret_cast<const __hip_bfloat16*>(boundary->res_a),
+                reinterpret_cast<const __hip_bfloat16*>(boundary->res_b),
+                reinterpret_cast<__hip_bfloat16*>(boundary->residual_out),
+                reinterpret_cast<const __hip_bfloat16*>(boundary->norm_weight),
+                reinterpret_cast<__hip_bfloat16*>(boundary->norm_output),
+                boundary->res_a_stride, boundary->res_b_stride,
+                boundary->residual_out_stride, boundary->norm_output_stride,
+                boundary->eps, stream);
+        }
+        if (err != hipSuccess) {
+            return Status::hip_error("direct exl3 boundary rotate", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+    uint32_t launch_count = 0u;
+    err = ::shelf::kernel::launch_plamo_exl3_projection(
+        group, w0.payload.exl3.ka, stream, &launch_count,
+        false, boundary != nullptr, b1_swiglu_out, b1_swiglu_stride, &proj_rates);
+    if (err != hipSuccess) {
+        return Status::hip_error("direct exl3 grouped projection", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    if (boundary != nullptr) ++launch_count;
+    record_physical_launch(launch_count);
+    for (uint32_t j = 0u; j < count; ++j) record_optimized_op();
+    return true;
+}
+
+Result<bool> direct_exl3_norm_prefill_multi(
+    const ::shelf::bf16_t* a_ptr,
+    uint32_t a_stride,
+    const ::shelf::bf16_t* b_ptr,
+    uint32_t b_stride,
+    ::shelf::bf16_t* res_out,
+    uint32_t res_out_stride,
+    const ::shelf::bf16_t* norm_weight,
+    float eps,
+    bool norm_zero_offset,
+    ::shelf::bf16_t* norm_out_optional,
+    uint32_t norm_out_stride,
+    uint32_t rows,
+    uint32_t features,
+    uint32_t count,
+    const DirectExl3GroupTarget* targets,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (rows == 0u || count == 0u || count > 4u || targets == nullptr ||
+        a_ptr == nullptr || norm_weight == nullptr ||
+        ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        ctx.exl3_xrot == nullptr || ctx.exl3_dense == nullptr || ctx.exl3_accum == nullptr) {
+        return false;
+    }
+    const uint32_t rb32_min_rows = ctx.use_batched_exl3 ? kExl3Rb32MinRows : kExl3DenseMinRows;
+    if (rows < rb32_min_rows || features == 0u || features > 8192u || (features % 128u) != 0u ||
+        (a_stride % 4u) != 0u) {
+        return false;
+    }
+    if (b_ptr != nullptr && (res_out == nullptr || (b_stride % 4u) != 0u || (res_out_stride % 4u) != 0u)) {
+        return false;
+    }
+    if (norm_out_optional != nullptr && (norm_out_stride % 4u) != 0u) {
+        return false;
+    }
+    uint32_t max_n = 0u;
+    for (uint32_t p = 0u; p < count; ++p) {
+        if (targets[p].weight == nullptr || targets[p].output == nullptr ||
+            (targets[p].output_stride % 2u) != 0u) {
+            return false;
+        }
+        const auto& w = *targets[p].weight;
+        if (!exl3_prefill_rb32_weight_ok(w) || w.cols != features ||
+            static_cast<uint64_t>(w.rows) * w.cols > ctx.exl3_dense_bytes) {
+            return false;
+        }
+        if (w.rows > max_n) max_n = w.rows;
+    }
+    const uint32_t code_stride = (features + 15u) & ~15u;
+    const uint32_t scale_stride_bytes = (((features / 128u) * 4u) + 15u) & ~15u;
+    const uint32_t ctl_words = (max_n / 128u) * 3u;
+    if (ctx.exl3_accum_bytes < static_cast<uint64_t>(ctl_words) * 4u) return false;
+
+    ::shelf::kernel::Exl3MultiRotatePlane planes[4]{};
+    uint64_t xoffset = 0u;
+    auto align256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
+    for (uint32_t p = 0u; p < count; ++p) {
+        const auto& w = *targets[p].weight;
+        xoffset = align256(xoffset);
+        const uint64_t code_offset = xoffset;
+        xoffset += static_cast<uint64_t>(rows) * code_stride;
+        xoffset = align256(xoffset);
+        const uint64_t scale_offset = xoffset;
+        xoffset += static_cast<uint64_t>(rows) * scale_stride_bytes;
+        if (xoffset > ctx.exl3_xrot_bytes) return false;
+        planes[p].codes = static_cast<int8_t*>(ctx.exl3_xrot) + code_offset;
+        planes[p].scales = reinterpret_cast<float*>(static_cast<uint8_t*>(ctx.exl3_xrot) + scale_offset);
+        planes[p].suh = static_cast<const uint16_t*>(w.payload.exl3.suh);
+    }
+
+    uint32_t* const ctl = reinterpret_cast<uint32_t*>(ctx.exl3_accum);
+    hipError_t err = ::shelf::kernel::launch_exl3_norm_rotate_quantize_multi(
+        a_ptr, a_stride, b_ptr, b_stride, res_out, res_out_stride,
+        norm_weight, eps, planes, count, rows, features, code_stride, scale_stride_bytes,
+        stream, ctl, ctl_words, norm_out_optional, norm_out_stride, norm_zero_offset);
+    if (err != hipSuccess) {
+        return Status::hip_error("direct exl3 norm rotate multi launch", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    for (uint32_t p = 0u; p < count; ++p) {
+        const auto& w = *targets[p].weight;
+        err = ::shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
+            planes[p].codes, planes[p].scales, code_stride, scale_stride_bytes,
+            static_cast<const uint16_t*>(w.payload.exl3.codes), w.payload.exl3.ka,
+            static_cast<int8_t*>(ctx.exl3_dense), ctl,
+            static_cast<const uint16_t*>(w.payload.exl3.svh),
+            targets[p].output, targets[p].output_stride, rows, w.rows, w.cols,
+            stream, false, w.payload.exl3.half_rate, w.exl3_rate_blocks(), nullptr, false,
+            ctx.use_batched_exl3 ? ctx.exl3_dense_bytes : 0u);
+        if (err != hipSuccess) {
+            return Status::hip_error("direct exl3 rb32 multi linear launch", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+    record_physical_launch(1u + count);
+    for (uint32_t p = 0u; p < count; ++p) record_optimized_op();
+    return true;
 }
 
 }

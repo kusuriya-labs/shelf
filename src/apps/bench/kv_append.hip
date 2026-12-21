@@ -1,7 +1,7 @@
 #include <shelf/kernels/optimized/kv_append.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/arena.h>
@@ -445,46 +445,17 @@ bool check_output(const Env& e) {
 
 std::vector<Profile> extract_actual_profiles(const std::string& model_dir, double arena_gib,
                                              int device, hipStream_t stream) {
-    std::size_t arena_bytes = (std::size_t)(arena_gib * 1024.0 * 1024.0 * 1024.0);
-    auto arena_res = shelf::gpu::GpuArena::create(device, arena_bytes);
-    if (!arena_res.ok()) return {};
-    auto arena = arena_res.release();
-    shelf::qwen35::Qwen35LoadOptions lo;
-    auto model_res = shelf::qwen35::Qwen35Model::load_from_safetensors(model_dir, arena, stream, lo);
-    if (!model_res.ok()) return {};
-    auto model = model_res.release();
-    auto lp = shelf::qwen35::lower_qwen35_to_primitives(model.text_config(), model.weights());
-    if (!lp.ok()) return {};
-    auto lowered = lp.release();
-    std::vector<::shelf::runtime::WeightSlot> ws = std::move(lowered.weights);
-    std::vector<::shelf::runtime::StaticParameterSlot> shelf = std::move(lowered.parameters);
-    ::shelf::runtime::WeightTableView wv{nullptr, 0};
-    wv.slots = ws.data();
-    wv.count = ws.size();
-    ::shelf::runtime::ProgramBuildOptions opts;
-    opts.validate_workspace = false;
-    auto prog_res = ::shelf::runtime::build_program(lowered.graph, wv, ::shelf::runtime::RowBucket::R16,
-                                                 ::shelf::runtime::ExecutionClass::DECODE, opts);
-    if (!prog_res.ok()) return {};
-    auto prog = prog_res.release();
-    std::set<std::string> seen;
-    std::vector<Profile> out;
-    for (size_t i = 0; i < prog.dispatches.size(); ++i) {
-        if (prog.dispatches[i].kernel_id != ::shelf::runtime::KernelId::KV_APPEND) continue;
-        const auto& b = prog.dispatches[i];
-        const uint32_t hd = b.group_size;
-        if (hd == 0 || b.input_count != 2) continue;
-        auto kin = prog.find_value(::shelf::runtime::ValueId{b.input_slots[0]});
-        if (!kin) continue;
-        if (kin->feature_count % hd != 0) continue;
-        Profile p;
-        p.head_dim = hd;
-        p.kv_heads = kin->feature_count / hd;
-        char key[80];
-        std::snprintf(key, sizeof key, "%u|%u", p.kv_heads, p.head_dim);
-        if (seen.insert(key).second) out.push_back(p);
-    }
-    return out;
+    (void)arena_gib;
+    (void)device;
+    (void)stream;
+    auto cfg_res = shelf::qwen35::read_qwen35_text_config(model_dir);
+    if (!cfg_res.ok()) return {};
+    const auto& tc = cfg_res.value();
+    if (tc.attention_head_dim == 0 || tc.num_key_value_heads == 0) return {};
+    Profile p;
+    p.head_dim = static_cast<uint32_t>(tc.attention_head_dim);
+    p.kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
+    return {p};
 }
 
 const char* dt_name(bool fp8) {

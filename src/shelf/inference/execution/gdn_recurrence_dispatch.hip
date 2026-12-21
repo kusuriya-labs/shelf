@@ -389,4 +389,285 @@ Result<OptimizedLaunchResult> try_launch_gdn_recurrence(
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
 
-}  // namespace shelf::execution
+namespace {
+
+Status capture_gdn_recurrent_prefix_state(
+    uint32_t state_index, const HostExecutionContext& ctx, hipStream_t stream) {
+    if (ctx.prefix_capture_count == 0u || ctx.prefix_capture_targets == nullptr) {
+        return Status::make_ok();
+    }
+    const auto& src_gdn = ctx.model_state.gdn;
+    const auto& dst_gdn = ctx.prefix_capture_gdn;
+    if (src_gdn.recurrent_base == nullptr || dst_gdn.recurrent_base == nullptr ||
+        state_index >= src_gdn.num_gdn_states) {
+        return Status::invalid_state("prefix capture gdn recurrent state unavailable",
+                                     __FILE__, __LINE__);
+    }
+    const std::size_t bytes =
+        static_cast<std::size_t>(src_gdn.num_v_heads) * src_gdn.head_k *
+        src_gdn.head_v * sizeof(::shelf::state::GdnStateScalar);
+    for (uint32_t k = 0u; k < ctx.prefix_capture_count; ++k) {
+        const uint32_t src_slot = ctx.prefix_capture_targets[k].source_slot;
+        const uint32_t dst_slot = ctx.prefix_capture_targets[k].destination_slot;
+        if (src_slot >= src_gdn.max_sequences || dst_slot >= dst_gdn.max_sequences) {
+            return Status::invalid_state("prefix capture gdn recurrent slot out of range",
+                                         __FILE__, __LINE__);
+        }
+        const auto* src = src_gdn.recurrent_base +
+            static_cast<uint64_t>(src_slot) * src_gdn.recurrent_slot_stride +
+            static_cast<uint64_t>(state_index) * src_gdn.recurrent_layer_stride;
+        auto* dst = dst_gdn.recurrent_base +
+            static_cast<uint64_t>(dst_slot) * dst_gdn.recurrent_slot_stride +
+            static_cast<uint64_t>(state_index) * dst_gdn.recurrent_layer_stride;
+        const hipError_t err = hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("prefix capture gdn recurrent", hipGetErrorString(err),
+                                     __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
+}
+
+Status direct_gdn_recurrence(
+    uint32_t state_index,
+    const float* q,
+    uint32_t q_row_stride,
+    const float* k,
+    uint32_t k_row_stride,
+    const ::shelf::bf16_t* v,
+    uint32_t v_row_stride,
+    const ::shelf::bf16_t* a,
+    uint32_t a_row_stride,
+    const ::shelf::bf16_t* b,
+    uint32_t b_row_stride,
+    const ::shelf::bf16_t* dt_bias,
+    const ::shelf::bf16_t* a_log,
+    uint32_t key_heads,
+    float* output,
+    uint32_t output_row_stride,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (ctx.actual_rows == 0u) return Status::make_ok();
+    auto run_once = [&](HostExecutionContext& cur_ctx) -> Status {
+        const auto* gdn_table_view =
+            cur_ctx.state_views.device_view_as<::shelf::state::GdnStatePoolDeviceView>(
+                ::shelf::state::kStateIdGdn);
+        const ::shelf::state::GdnStatePoolDeviceView& gdn =
+            gdn_table_view != nullptr ? *gdn_table_view : cur_ctx.model_state.gdn;
+        if (gdn.recurrent_base == nullptr || state_index >= gdn.num_gdn_states ||
+            gdn.num_gdn_states == 0u || gdn.max_sequences == 0u ||
+            gdn.num_v_heads == 0u || gdn.head_k == 0u || gdn.head_v == 0u ||
+            gdn.recurrent_slot_stride == 0u || gdn.recurrent_layer_stride == 0u) {
+            return Status::invalid_state("direct gdn-recurrence: invalid gdn state pool",
+                                         __FILE__, __LINE__);
+        }
+        if (q == nullptr || k == nullptr || v == nullptr || a == nullptr || b == nullptr ||
+            dt_bias == nullptr || a_log == nullptr || output == nullptr ||
+            key_heads == 0u || gdn.num_v_heads % key_heads != 0u) {
+            return Status::invalid_argument("direct gdn-recurrence: invalid tensor args",
+                                            __FILE__, __LINE__);
+        }
+        const ::shelf::runtime::DeviceRequestDescriptor* requests = cur_ctx.staged_requests;
+        const uint32_t num_requests = cur_ctx.staged_request_count;
+        const uint32_t verify_requests = cur_ctx.staged_verify_request_count;
+        const bool all_verify_requests =
+            verify_requests != 0u && verify_requests == num_requests;
+        const uint32_t actual_rows = cur_ctx.actual_rows;
+        if (requests == nullptr || cur_ctx.device_requests == nullptr ||
+            num_requests == 0u || actual_rows == 0u) {
+            return Status::invalid_state("direct gdn-recurrence: missing requests",
+                                         __FILE__, __LINE__);
+        }
+        uint32_t max_request_rows = 0u;
+        for (uint32_t r = 0u; r < num_requests; ++r) {
+            if (requests[r].row_count > max_request_rows)
+                max_request_rows = requests[r].row_count;
+        }
+
+        ::shelf::kernel::GdnRecurrenceArgs c{};
+        c.q = q;
+        c.k = k;
+        c.v = v;
+        c.a = a;
+        c.b = b;
+        c.dt_bias = dt_bias;
+        c.a_log = a_log;
+        c.recurrent_state = gdn.recurrent_base;
+        c.output = output;
+        c.requests = cur_ctx.device_requests;
+        c.num_requests = num_requests;
+        c.actual_rows = actual_rows;
+        c.max_request_rows = max_request_rows;
+        c.q_row_stride = q_row_stride;
+        c.k_row_stride = k_row_stride;
+        c.v_row_stride = v_row_stride;
+        c.a_row_stride = a_row_stride;
+        c.b_row_stride = b_row_stride;
+        c.output_row_stride = output_row_stride;
+        c.state_index = state_index;
+        c.max_sequences = gdn.max_sequences;
+        c.num_gdn_states = gdn.num_gdn_states;
+        c.key_heads = key_heads;
+        c.num_v_heads = gdn.num_v_heads;
+        c.head_k = gdn.head_k;
+        c.head_v = gdn.head_v;
+        c.recurrent_slot_stride = gdn.recurrent_slot_stride;
+        c.recurrent_layer_stride = gdn.recurrent_layer_stride;
+
+        const GdnSpecHistoryDeviceView& hist = cur_ctx.spec.gdn_spec_history;
+        const bool mixed_verify = verify_requests != 0u && !all_verify_requests;
+        if ((cur_ctx.role == ::shelf::runtime::ExecutionRole::Verify || mixed_verify) &&
+            hist.recurrent_history != nullptr && hist.capture_rows != 0u) {
+            c.recurrent_history = hist.recurrent_history;
+            c.recurrent_history_row_stride = hist.recurrent_row_stride;
+            c.capture_rows = hist.capture_rows;
+            c.recurrent_capture_mask = hist.recurrent_capture_mask;
+            c.capture_verify_only = mixed_verify ? 1u : 0u;
+        }
+        c.row_parent = cur_ctx.spec.tree_row_parent;
+        const bool geo_ok = c.head_k == ::shelf::kernel::kGdnRecurrenceWmmaK &&
+                            (c.head_v % ::shelf::kernel::kGdnRecurrenceWmmaVGroup) == 0u;
+        const bool tree_chunk = cur_ctx.spec.tree_row_parent != nullptr &&
+            cur_ctx.role == ::shelf::runtime::ExecutionRole::Verify && !mixed_verify && geo_ok &&
+            cur_ctx.spec.gdn_compact.force_tree_chunk != 0u &&
+            cur_ctx.spec.gdn_compact.defer_state_store != 0u && max_request_rows <= 32u &&
+            cur_ctx.spec.gdn_compact.delta != nullptr && cur_ctx.spec.gdn_compact.k != nullptr &&
+            cur_ctx.spec.gdn_compact.a != nullptr &&
+            cur_ctx.spec.gdn_compact.delta_layer_stride != 0u &&
+            cur_ctx.spec.gdn_compact.k_layer_stride != 0u &&
+            cur_ctx.spec.gdn_compact.a_layer_stride != 0u;
+        if (cur_ctx.spec.tree_row_parent != nullptr && c.recurrent_history == nullptr && !tree_chunk) {
+            return Status::invalid_state("gdn recurrence tree requires spec history capture",
+                                         __FILE__, __LINE__);
+        }
+        if (cur_ctx.spec.tree_row_parent != nullptr && !tree_chunk && c.capture_rows < c.actual_rows) {
+            return Status::invalid_state("gdn recurrence tree capture rows too small",
+                                         __FILE__, __LINE__);
+        }
+        const GdnCompactLogDeviceView& compact = cur_ctx.spec.gdn_compact;
+        if (compact.delta != nullptr && compact.k != nullptr && compact.a != nullptr &&
+            compact.delta_layer_stride != 0u && compact.k_layer_stride != 0u &&
+            compact.a_layer_stride != 0u) {
+            c.compact_delta = compact.delta;
+            c.compact_k = compact.k;
+            c.compact_a = compact.a;
+            c.compact_delta_layer_stride = compact.delta_layer_stride;
+            c.compact_k_layer_stride = compact.k_layer_stride;
+            c.compact_a_layer_stride = compact.a_layer_stride;
+            c.skip_state_store = compact.defer_state_store;
+            c.force_tree_chunk = compact.force_tree_chunk;
+        }
+
+        PhysicalGdnRecurrenceVariant variant = PhysicalGdnRecurrenceVariant::F32;
+        if (geo_ok && ::shelf::kernel::gdn_recurrence_wmma_grid_x(
+                          num_requests, c.num_v_heads, c.head_v) != 0u) {
+            variant = (cur_ctx.role == ::shelf::runtime::ExecutionRole::Verify)
+                          ? PhysicalGdnRecurrenceVariant::WmmaVerify
+                          : PhysicalGdnRecurrenceVariant::Wmma;
+        }
+        const bool split_regions =
+            variant == PhysicalGdnRecurrenceVariant::WmmaVerify &&
+            cur_ctx.num_verify_requests > 0u &&
+            cur_ctx.num_verify_requests < cur_ctx.num_requests;
+
+        auto launch_variant = [&](PhysicalGdnRecurrenceVariant vkind,
+                                  uint32_t filter) -> hipError_t {
+            ::shelf::kernel::GdnRecurrenceArgs args = c;
+            args.execution_class_filter = filter;
+            switch (vkind) {
+                case PhysicalGdnRecurrenceVariant::WmmaVerify: {
+                    const uint32_t eff_max_rows =
+                        args.max_request_rows != 0u ? args.max_request_rows : args.actual_rows;
+                    const bool state_aligned =
+                        (reinterpret_cast<uintptr_t>(args.recurrent_state) & 15u) == 0u &&
+                        (args.recurrent_slot_stride & 3u) == 0u &&
+                        (args.recurrent_layer_stride & 3u) == 0u;
+                    if (args.row_parent == nullptr && eff_max_rows <= 32u &&
+                        state_aligned && args.head_k == 128u && (args.head_v % 32u) == 0u) {
+                        return ::shelf::kernel::launch_gdn_recurrence_f32_decode_vec_verify(
+                            args, stream);
+                    }
+                    return ::shelf::kernel::launch_gdn_recurrence_f32_wmma_verify(args, stream);
+                }
+                case PhysicalGdnRecurrenceVariant::Wmma: {
+                    void* scratch = cur_ctx.exl3_dense;
+                    size_t scratch_bytes = cur_ctx.exl3_dense_bytes;
+                    if (cur_ctx.exl3_accum != nullptr && cur_ctx.exl3_accum_bytes > scratch_bytes) {
+                        scratch = cur_ctx.exl3_accum;
+                        scratch_bytes = cur_ctx.exl3_accum_bytes;
+                    }
+                    return ::shelf::kernel::launch_gdn_recurrence_f32_wmma(
+                        args, stream, scratch, scratch_bytes);
+                }
+                default:
+                    return ::shelf::kernel::launch_gdn_recurrence_f32(args, stream);
+            }
+        };
+
+        bool ran_f32 = variant == PhysicalGdnRecurrenceVariant::F32;
+        hipError_t herr = hipSuccess;
+        uint32_t physical_launches = 0u;
+        if (split_regions) {
+            herr = launch_variant(PhysicalGdnRecurrenceVariant::WmmaVerify, 1u);
+            if (herr == hipSuccess) {
+                ++physical_launches;
+                herr = launch_variant(PhysicalGdnRecurrenceVariant::Wmma, 2u);
+                if (herr == hipSuccess) ++physical_launches;
+            }
+        } else {
+            herr = launch_variant(variant, 0u);
+            if (herr == hipSuccess) ++physical_launches;
+        }
+        if (herr == hipErrorNotSupported) {
+            herr = launch_variant(PhysicalGdnRecurrenceVariant::F32, 0u);
+            ran_f32 = true;
+            physical_launches = 1u;
+        }
+        if (herr != hipSuccess) {
+            return Status::hip_error("direct gdn-recurrence launch", hipGetErrorString(herr),
+                                     __FILE__, __LINE__);
+        }
+        if (ran_f32) record_degraded_dispatch(KernelId::GDN_RECURRENCE);
+        record_physical_launch(physical_launches);
+        record_optimized_op();
+        return Status::make_ok();
+    };
+    if (ctx.prefix_capture_count == 0u) return run_once(ctx);
+
+    struct Guard {
+        HostExecutionContext& c;
+        const ::shelf::runtime::DeviceRequestDescriptor* dev_req;
+        const ::shelf::runtime::DeviceRequestDescriptor* stg_req;
+        ::shelf::runtime::DeviceBatchContext* bctx;
+        uint32_t num_req;
+        uint32_t stg_count;
+        uint32_t stg_verify;
+        ~Guard() {
+            c.device_requests = dev_req;
+            c.staged_requests = stg_req;
+            c.batch_context = bctx;
+            c.num_requests = num_req;
+            c.staged_request_count = stg_count;
+            c.staged_verify_request_count = stg_verify;
+        }
+    } guard{ctx, ctx.device_requests, ctx.staged_requests, ctx.batch_context,
+            ctx.num_requests, ctx.staged_request_count, ctx.staged_verify_request_count};
+    ctx.device_requests = ctx.prefix_capture_phase1_device_requests;
+    ctx.staged_requests = ctx.prefix_capture_phase1_staged_requests;
+    ctx.batch_context = ctx.prefix_capture_phase1_batch_context;
+    Status st = run_once(ctx);
+    if (!st.ok()) return st;
+    st = capture_gdn_recurrent_prefix_state(state_index, ctx, stream);
+    if (!st.ok()) return st;
+    ctx.device_requests = ctx.prefix_capture_phase2_device_requests;
+    ctx.staged_requests = ctx.prefix_capture_phase2_staged_requests;
+    ctx.batch_context = ctx.prefix_capture_phase2_batch_context;
+    ctx.num_requests = ctx.prefix_capture_count;
+    ctx.staged_request_count = ctx.prefix_capture_count;
+    ctx.staged_verify_request_count = ctx.prefix_capture_phase2_verify_count;
+    return run_once(ctx);
+}
+
+}

@@ -221,6 +221,8 @@ struct DirectForwardPlanSpec {
     std::uint32_t head_screen_weight_slot = UINT32_MAX;
     std::uint32_t qsa_window_size = 0u;
     std::uint32_t qsa_block_size = 0u;
+    std::size_t tp_max_combine_bytes = 0u;
+    bool tp_has_vocab_argmax = false;
 };
 
 using DirectForwardFn = Status (*)(
@@ -621,6 +623,9 @@ struct Executor {
     std::vector<::shelf::execution::TpSegmentGraphCache> tp_segment_graphs;
     ::shelf::runtime::TpBarrierHook* tp_barrier = nullptr;
     int tp_rank = 0;
+    bool is_tp_active() const noexcept {
+        return !tp_schedules.empty() || (config.tp != nullptr && config.tp->tp_size > 1u);
+    }
     gpu::Tensor execution_status;
     gpu::Tensor execution_workspace;
     std::vector<::shelf::runtime::WeightSlot> host_weight_slots;

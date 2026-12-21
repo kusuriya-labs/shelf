@@ -616,6 +616,23 @@ Status launch_program_run(
                 "tp execution is active without a barrier hook", __FILE__, __LINE__);
         }
         if (use_direct && executor.config.direct_forward.run_tp != nullptr) {
+            const bool tp_graph_role =
+                ctx.prefix_capture_count == 0u &&
+                (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
+                 (ctx.role == ::shelf::runtime::ExecutionRole::Verify &&
+                  ctx.actual_rows != 0u && ctx.actual_rows <= tp_segment_graph_verify_max_rows()));
+            const bool tp_graph_ready =
+                tp_segment_graph_enabled() && !executor.graph_failed && tp_graph_role &&
+                ctx.value_trace == nullptr &&
+                program_index < executor.tp_segment_graphs.size();
+            if (tp_graph_ready) {
+                ctx.tp_segment_graphs = &executor.tp_segment_graphs[program_index];
+                ctx.tp_graph_policy = ctx.tp_graph_replay_only
+                                          ? ::shelf::execution::TpGraphPolicy::ReplayOnly
+                                          : ::shelf::execution::TpGraphPolicy::CaptureAndReplay;
+            } else {
+                ctx.tp_graph_policy = ::shelf::execution::TpGraphPolicy::Disabled;
+            }
             if (!ctx.capturing_graph) model_started = true;
             size_t tp_tail_begin = 0u;
             bool tp_mega_ran = false;
@@ -626,7 +643,10 @@ Status launch_program_run(
                  (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr))) {
                 auto result = executor.config.custom_decode.tp_whole_program_dispatch(
                     *program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
-                if (!result.ok()) return result.status();
+                if (!result.ok()) {
+                    ctx.tp_segment_graphs = nullptr;
+                    return result.status();
+                }
                 tp_mega_ran = result.value();
             }
             if (!tp_mega_ran) {
@@ -638,6 +658,7 @@ Status launch_program_run(
                     *program, ctx, stream, executor.tp_schedules[program_index],
                     executor.tp_barrier, executor.tp_rank, tp_tail_begin);
             }
+            ctx.tp_segment_graphs = nullptr;
         } else {
             if (program == nullptr || program_index >= executor.tp_schedules.size() ||
                 !executor.tp_schedules[program_index].active()) {
@@ -787,7 +808,10 @@ static bool program_pool_warm(
     const Executor& executor,
     const ::shelf::runtime::Program* program,
     uint32_t bidx) {
-    if (program == nullptr) return true;
+    if (program == nullptr ||
+        (executor.config.direct_forward.active() && !force_legacy_graph_enabled())) {
+        return true;
+    }
     if (executor.staging_pool.device == nullptr || executor.staging_pool.max_bindings == 0)
         return false;
     if (bidx >= executor.staging_pool.bucket_ran.size() ||
@@ -4390,6 +4414,7 @@ Result<Executor> create_executor_from_plan(
             }
             ex.tp_rank = static_cast<int>(config.tp->tp_rank);
         } else if (plan.direct_only && config.tp != nullptr && config.tp->tp_size > 1u) {
+            ex.tp_segment_graphs.resize(::shelf::runtime::ProgramSet::kRowBucketCount);
             ex.tp_rank = static_cast<int>(config.tp->tp_rank);
         }
 

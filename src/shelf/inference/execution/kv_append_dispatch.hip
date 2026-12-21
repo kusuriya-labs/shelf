@@ -201,7 +201,8 @@ Result<KvAppendResolvedArgs> resolve_kv_append_args(
 namespace {
 
 PhysicalResolveStatus resolve_kv_append_physical_from_args(
-    const KvAppendResolvedArgs& a, PhysicalKvAppendLaunch& out) {
+    const KvAppendResolvedArgs& a, PhysicalKvAppendLaunch& out,
+    bool allow_generic_fallback = false) {
     out = PhysicalKvAppendLaunch{};
     if (a.common.rows == 0u) return PhysicalResolveStatus::Skipped;
     KvAppendSelectorInput si;
@@ -210,7 +211,8 @@ PhysicalResolveStatus resolve_kv_append_physical_from_args(
     si.kv_heads = a.common.kv_heads;
     si.head_dim = a.common.head_dim;
     si.page_tokens = a.common.page_tokens;
-    if (select_kv_append_implementation(si) != KvAppendImplementation::Optimized)
+    if (!allow_generic_fallback &&
+        select_kv_append_implementation(si) != KvAppendImplementation::Optimized)
         return PhysicalResolveStatus::NotApplicable;
 
     out.common = a.common;
@@ -283,7 +285,7 @@ Status direct_kv_append(
     if (!resolved.ok()) return resolved.status();
     PhysicalKvAppendLaunch launch{};
     const PhysicalResolveStatus st =
-        resolve_kv_append_physical_from_args(resolved.value(), launch);
+        resolve_kv_append_physical_from_args(resolved.value(), launch, true);
     if (st == PhysicalResolveStatus::Skipped) return Status::make_ok();
     if (st != PhysicalResolveStatus::Applicable) {
         return Status::unsupported("direct kv-append: unsupported configuration",

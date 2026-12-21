@@ -5,11 +5,15 @@
 #include <shelf/inference/execution/boundary_deferred.h>
 #include <shelf/inference/execution/final_producer.h>
 #include <shelf/inference/execution/fp8_ptpc_dispatch.h>
+#include <shelf/inference/execution/gdn_conv_dispatch.h>
+#include <shelf/inference/execution/gdn_recurrence_dispatch.h>
 #include <shelf/inference/execution/kv_append_dispatch.h>
+#include <shelf/inference/execution/looped_qwen_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/sampling_dispatch.h>
+#include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
@@ -505,5 +509,70 @@ Status direct_prefix_capture_two_phase(
     ctx.staged_verify_request_count = ctx.prefix_capture_phase2_verify_count;
     return run_op(ctx);
 }
+
+inline constexpr uint32_t kDirectTpPeerSlot = 0xFFFFFFFEu;
+
+bool direct_tp_greedy_argmax_allowed(const HostExecutionContext& ctx) noexcept;
+
+struct DirectTpSession {
+    HostExecutionContext& ctx;
+    ::shelf::runtime::TpBarrierHook* barrier = nullptr;
+    int rank = 0;
+    uint32_t tp_step = 0u;
+    uint32_t tp_inbox_steps = 0u;
+    bool has_argmax = false;
+
+    bool active() const noexcept { return barrier != nullptr; }
+
+    Status arm_peer_write(std::size_t bytes, hipStream_t stream);
+    void disarm_peer_write() noexcept;
+
+    Status allreduce_sum(const ::shelf::runtime::TpSumTarget& target, hipStream_t stream);
+
+    Status combine_hidden_sum(
+        void* buf,
+        uint32_t rows,
+        uint32_t features,
+        uint32_t row_stride,
+        ::shelf::runtime::ValueDType dtype,
+        hipStream_t stream);
+
+    Status combine_hidden_residual(
+        void* partial,
+        uint32_t partial_stride,
+        const void* residual,
+        uint32_t residual_stride,
+        void* output,
+        uint32_t output_stride,
+        uint32_t rows,
+        uint32_t features,
+        ::shelf::runtime::ValueDType dtype,
+        hipStream_t stream);
+
+    bool use_vocab_argmax(uint32_t local_cols, uint32_t vocab) const noexcept;
+
+    Status prepare_vocab_logits(
+        float* logits, uint32_t rows, uint32_t vocab, uint32_t local_cols, hipStream_t stream);
+
+    Result<bool> combine_vocab_logits_or_argmax(
+        float* logits,
+        uint32_t rows,
+        uint32_t vocab,
+        uint32_t local_cols,
+        int32_t* sampled_out,
+        hipStream_t stream);
+};
+
+Status direct_tp_execute(
+    HostExecutionContext& ctx,
+    ::shelf::runtime::TpBarrierHook* barrier,
+    int rank,
+    uint32_t vocab_size,
+    uint32_t needed_tp_barriers,
+    uint64_t max_barrier_bytes,
+    uint32_t dispatch_signature,
+    hipStream_t stream,
+    Status (*body_fn)(void*, DirectTpSession&, hipStream_t),
+    void* body_ctx);
 
 }

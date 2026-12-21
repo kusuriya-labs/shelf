@@ -286,6 +286,7 @@ struct MtpDrafterInput {
     MtpDraftGeometry geometry;
     const shelf::weights::MatrixWeight* embed_tokens = nullptr;
     shelf::runtime::LoweredPrimitives lowered;
+    shelf::runtime::DirectForwardHooks direct_forward{};
     std::size_t token_row_intermediate = 0;
     std::size_t grouped_executor_bytes = 0;
     // Largest rotated-domain linear the draft block runs. An empty shape keeps the

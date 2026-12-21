@@ -19,7 +19,9 @@
 #include <shelf/inference/execution/selectors/selector_limits.h>
 #include <shelf/kernels/arch/qsa/qsa_sparse.h>
 #include <shelf/kernels/arch/qsa/qsa.h>
+#include <shelf/quantization/codec/e4m3_detail.h>
 #include <shelf/runtime/program/qsa_mask_policy.h>
+#include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <atomic>
@@ -1461,10 +1463,216 @@ Result<uint32_t> direct_paged_attention_plan_signature(
     const DirectPagedAttentionRequest& req,
     const HostExecutionContext& ctx,
     bool use_prefill) {
-    auto res = resolve_paged_attention_args_direct(req, ctx);
+    DirectPagedAttentionRequest probe = req;
+    void* const sentinel =
+        ctx.workspace != nullptr ? static_cast<void*>(ctx.workspace) : reinterpret_cast<void*>(uintptr_t{256u});
+    if (probe.q == nullptr) probe.q = static_cast<const bf16_t*>(sentinel);
+    if (probe.output == nullptr) probe.output = sentinel;
+    if (probe.q_row_stride == 0u) probe.q_row_stride = probe.q_features;
+    if (probe.output_row_stride == 0u) probe.output_row_stride = probe.q_features;
+    auto res = resolve_paged_attention_args_direct(probe, ctx);
     if (!res.ok()) return res.status();
     const PagedAttentionPlan plan = plan_paged_attention(res.value(), ctx, use_prefill);
     return make_paged_attention_plan_key(plan);
+}
+
+template <bool kFp8, bool kOutBf16>
+__global__ __launch_bounds__(32)
+void direct_paged_attention_fallback_kernel(
+    ::shelf::kernel::PagedAttentionCommonArgs c,
+    const __hip_bfloat16* k_bf16,
+    const __hip_bfloat16* v_bf16,
+    const uint8_t* k_fp8,
+    const uint8_t* v_fp8,
+    const float* k_scale,
+    const float* v_scale) {
+    const uint32_t idx = blockIdx.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = idx / c.q_heads;
+    const uint32_t h = idx % c.q_heads;
+    if (row >= c.rows) return;
+    const uint32_t slot = c.row_sequence_slots[row];
+    if (slot >= c.max_sequences) return;
+    const uint32_t group = c.q_heads / c.kv_heads;
+    const uint32_t kv_head = h / group;
+    const uint32_t visible = c.row_positions[row] + 1u;
+    const uint32_t kv_min =
+        (c.sliding_window != 0u && visible > c.sliding_window) ? (visible - c.sliding_window) : 0u;
+    const uint32_t* block_table =
+        c.block_tables + static_cast<size_t>(slot) * c.block_table_stride;
+    const __hip_bfloat16* q =
+        reinterpret_cast<const __hip_bfloat16*>(c.q) +
+        static_cast<size_t>(row) * c.q_row_stride +
+        static_cast<size_t>(h) * c.head_dim;
+    float qv[8];
+    float acc[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t i = lane + j * 32u;
+        qv[j] = (i < c.head_dim) ? __bfloat162float(q[i]) : 0.f;
+        acc[j] = 0.f;
+    }
+    float max_score = -3.402823466e+38f;
+    for (uint32_t p = kv_min; p < visible; ++p) {
+        const uint32_t lb = p / c.page_tokens;
+        const uint32_t off = p % c.page_tokens;
+        if (lb >= c.block_table_stride) return;
+        const uint32_t page_id = block_table[lb];
+        if (page_id >= c.num_pages) return;
+        const size_t kb = static_cast<size_t>(c.layer) * c.elems_per_layer +
+                          static_cast<size_t>(page_id) * c.elems_per_page +
+                          static_cast<size_t>(off) * c.elems_per_token +
+                          static_cast<size_t>(kv_head) * c.head_dim;
+        float sc = 0.f;
+        if constexpr (!kFp8) {
+            const __hip_bfloat16* kp = k_bf16 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim) sc += qv[j] * __bfloat162float(kp[i]);
+            }
+        } else {
+            const uint8_t* kp = k_fp8 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim)
+                    sc += qv[j] * ::shelf::quantization::codec::device::e4m3_decode_f32(kp[i]);
+            }
+        }
+#pragma unroll
+        for (uint32_t off_s = 16u; off_s > 0u; off_s >>= 1u) sc += __shfl_xor(sc, off_s, 32);
+        if constexpr (!kFp8) {
+            sc *= c.scale;
+        } else {
+            const size_t si = ((static_cast<size_t>(c.layer) * c.num_pages + page_id) *
+                                   c.page_tokens +
+                               off) *
+                                  c.kv_heads +
+                              kv_head;
+            sc *= k_scale[si] * c.scale;
+        }
+        if (sc > max_score) max_score = sc;
+    }
+    float sum_exp = 0.f;
+    for (uint32_t p = kv_min; p < visible; ++p) {
+        const uint32_t lb = p / c.page_tokens;
+        const uint32_t off = p % c.page_tokens;
+        const uint32_t page_id = block_table[lb];
+        const size_t kb = static_cast<size_t>(c.layer) * c.elems_per_layer +
+                          static_cast<size_t>(page_id) * c.elems_per_page +
+                          static_cast<size_t>(off) * c.elems_per_token +
+                          static_cast<size_t>(kv_head) * c.head_dim;
+        float sc = 0.f;
+        if constexpr (!kFp8) {
+            const __hip_bfloat16* kp = k_bf16 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim) sc += qv[j] * __bfloat162float(kp[i]);
+            }
+        } else {
+            const uint8_t* kp = k_fp8 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim)
+                    sc += qv[j] * ::shelf::quantization::codec::device::e4m3_decode_f32(kp[i]);
+            }
+        }
+#pragma unroll
+        for (uint32_t off_s = 16u; off_s > 0u; off_s >>= 1u) sc += __shfl_xor(sc, off_s, 32);
+        if constexpr (!kFp8) {
+            sc *= c.scale;
+            const float pv = __expf(sc - max_score);
+            sum_exp += pv;
+            const __hip_bfloat16* vp = v_bf16 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim) acc[j] += pv * __bfloat162float(vp[i]);
+            }
+        } else {
+            const size_t si = ((static_cast<size_t>(c.layer) * c.num_pages + page_id) *
+                                   c.page_tokens +
+                               off) *
+                                  c.kv_heads +
+                              kv_head;
+            sc *= k_scale[si] * c.scale;
+            const float pv = __expf(sc - max_score);
+            sum_exp += pv;
+            const float w = pv * v_scale[si];
+            const uint8_t* vp = v_fp8 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim)
+                    acc[j] += w * ::shelf::quantization::codec::device::e4m3_decode_f32(vp[i]);
+            }
+        }
+    }
+    const size_t out_base =
+        static_cast<size_t>(row) * c.output_row_stride + static_cast<size_t>(h) * c.head_dim;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t i = lane + j * 32u;
+        if (i < c.head_dim) {
+            const float v = acc[j] / sum_exp;
+            if constexpr (kOutBf16) {
+                reinterpret_cast<__hip_bfloat16*>(c.output)[out_base + i] = __float2bfloat16(v);
+            } else {
+                reinterpret_cast<float*>(c.output)[out_base + i] = v;
+            }
+        }
+    }
+}
+
+Status launch_direct_paged_attention_fallback(
+    const PagedAttentionResolvedArgs& a,
+    hipStream_t stream) {
+    const auto& c = a.common;
+    if (c.rows == 0u) return Status::make_ok();
+    if (c.head_dim == 0u || c.head_dim > 256u || c.q_heads == 0u || c.kv_heads == 0u ||
+        (c.q_heads % c.kv_heads) != 0u || c.page_tokens == 0u) {
+        return Status::unsupported("direct paged-attention fallback: unsupported geometry",
+                                   __FILE__, __LINE__);
+    }
+    const bool fp8 = a.kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3;
+    if (!fp8 && a.kv_dtype != ::shelf::kernel::KVCacheDType::BF16) {
+        return Status::unsupported("direct paged-attention fallback: unsupported kv dtype",
+                                   __FILE__, __LINE__);
+    }
+    const bool out_bf16 = a.output_dtype == ::shelf::runtime::ValueDType::BF16;
+    if (!out_bf16 && a.output_dtype != ::shelf::runtime::ValueDType::F32) {
+        return Status::unsupported("direct paged-attention fallback: unsupported output dtype",
+                                   __FILE__, __LINE__);
+    }
+    const dim3 grid(c.rows * c.q_heads);
+    const dim3 block(32u);
+    const auto* k_bf16 = reinterpret_cast<const __hip_bfloat16*>(a.k_bf16_pool);
+    const auto* v_bf16 = reinterpret_cast<const __hip_bfloat16*>(a.v_bf16_pool);
+    const auto* k_fp8 = reinterpret_cast<const uint8_t*>(a.k_fp8_pool);
+    const auto* v_fp8 = reinterpret_cast<const uint8_t*>(a.v_fp8_pool);
+    if (!fp8 && !out_bf16) {
+        direct_paged_attention_fallback_kernel<false, false><<<grid, block, 0, stream>>>(
+            c, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr);
+    } else if (!fp8 && out_bf16) {
+        direct_paged_attention_fallback_kernel<false, true><<<grid, block, 0, stream>>>(
+            c, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr);
+    } else if (fp8 && !out_bf16) {
+        direct_paged_attention_fallback_kernel<true, false><<<grid, block, 0, stream>>>(
+            c, nullptr, nullptr, k_fp8, v_fp8, a.k_scale_pool, a.v_scale_pool);
+    } else {
+        direct_paged_attention_fallback_kernel<true, true><<<grid, block, 0, stream>>>(
+            c, nullptr, nullptr, k_fp8, v_fp8, a.k_scale_pool, a.v_scale_pool);
+    }
+    const hipError_t herr = hipGetLastError();
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct paged-attention fallback launch",
+                                 hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    record_physical_launch(1);
+    return Status::make_ok();
 }
 
 Status direct_paged_attention(
@@ -1481,8 +1689,7 @@ Status direct_paged_attention(
     if (!resolved.ok()) return resolved.status();
     if (resolved.value() == PhysicalResolveStatus::Skipped) return Status::make_ok();
     if (resolved.value() != PhysicalResolveStatus::Applicable) {
-        return Status::unsupported("direct paged-attention: unsupported configuration",
-                                   __FILE__, __LINE__);
+        return launch_direct_paged_attention_fallback(res.value(), stream);
     }
     const hipError_t herr = launch_paged_attention_physical(plan, stream);
     if (herr != hipSuccess) {

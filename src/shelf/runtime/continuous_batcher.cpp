@@ -2190,7 +2190,7 @@ Result<StepResult> ContinuousBatcher::step() {
         const bool pure_decode_burst_candidate =
             burst_cap >= 2u && !kv_pool_.is_tiered() &&
             config_.sampled_ids_only &&
-            ((executor_.tp_schedules.empty() && tp_batch_hook_ == nullptr) || tp2_burst_candidate) &&
+            ((!executor_.is_tp_active() && tp_batch_hook_ == nullptr) || tp2_burst_candidate) &&
             !dflash2_available() &&
             !config_.ngram.enabled &&
             prefix_cache_ == nullptr &&

@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/io/safetensors_writer.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
@@ -380,9 +380,9 @@ static void test_mtp_bf16_contract(gpu::GpuArena& arena, hipStream_t stream) {
               "a present MTP block without its final norm is rejected");
     }
 
-    auto lower = qwen35::lower_qwen35_mtp_to_primitives(config, w);
+    auto lower = qwen35::build_qwen35_mtp_direct_forward(config, w);
     check(lower.ok(), std::string("case A lower mtp: ") + (lower.ok() ? "" : lower.status().message().c_str()));
-    auto body_lower = qwen35::lower_qwen35_to_primitives(config, w);
+    auto body_lower = qwen35::build_qwen35_direct_forward(config, w);
     check(body_lower.ok(), std::string("case A lower body: ") +
                                (body_lower.ok() ? "" : body_lower.status().message().c_str()));
 
@@ -413,7 +413,7 @@ static void test_mtp_absent(gpu::GpuArena& arena, hipStream_t stream) {
     auto config_res = qwen35::read_qwen35_text_config(fixture.dir.string());
     if (!config_res.ok()) { fail("mtp absent config"); return; }
     qwen35::Qwen35TextConfig config = config_res.release();
-    auto lower = qwen35::lower_qwen35_mtp_to_primitives(config, w);
+    auto lower = qwen35::build_qwen35_mtp_direct_forward(config, w);
     check(!lower.ok(), "case C lower mtp must fail without MTP weights");
     check_contains(lower.status().message(), "model has no MTP weights", "case C lower");
 }
@@ -434,7 +434,7 @@ static void test_mtp_fc_transposed(gpu::GpuArena& arena, hipStream_t stream) {
     auto config_res = qwen35::read_qwen35_text_config(fixture.dir.string());
     if (!config_res.ok()) { fail("case D config"); return; }
     qwen35::Qwen35TextConfig config = config_res.release();
-    auto lower = qwen35::lower_qwen35_mtp_to_primitives(config, w);
+    auto lower = qwen35::build_qwen35_mtp_direct_forward(config, w);
     check(!lower.ok(), "case D lower must fail on transposed fc");
     check_contains(lower.status().message(), "mtp.fc.weight", "case D message name");
     check_contains(lower.status().message(), "expected [32,64]", "case D message expected");
@@ -469,7 +469,7 @@ static void test_mtp_wrong_norm_size(gpu::GpuArena& arena, hipStream_t stream) {
     auto config_res = qwen35::read_qwen35_text_config(fixture.dir.string());
     if (!config_res.ok()) { fail("case F config"); return; }
     qwen35::Qwen35TextConfig config = config_res.release();
-    auto lower = qwen35::lower_qwen35_mtp_to_primitives(config, w);
+    auto lower = qwen35::build_qwen35_mtp_direct_forward(config, w);
     check(!lower.ok(), "case F lower must fail on wrong norm size");
     check_contains(lower.status().message(), "mtp.pre_fc_norm_hidden.weight", "case F message name");
     check_contains(lower.status().message(), "got [31]", "case F message got");
@@ -489,7 +489,7 @@ static void test_mtp_mlp_transposed(gpu::GpuArena& arena, hipStream_t stream) {
     auto config_res = qwen35::read_qwen35_text_config(fixture.dir.string());
     if (!config_res.ok()) { fail("case G config"); return; }
     qwen35::Qwen35TextConfig config = config_res.release();
-    auto lower = qwen35::lower_qwen35_mtp_to_primitives(config, w);
+    auto lower = qwen35::build_qwen35_mtp_direct_forward(config, w);
     check(!lower.ok(), "case G lower must fail on transposed gate");
     check_contains(lower.status().message(), "mtp.layers.0.mlp.gate_proj.weight", "case G message name");
     check_contains(lower.status().message(), "expected [48,32]", "case G message expected");
@@ -510,7 +510,7 @@ static void test_mtp_attn_wrong_geometry(gpu::GpuArena& arena, hipStream_t strea
     auto config_res = qwen35::read_qwen35_text_config(fixture.dir.string());
     if (!config_res.ok()) { fail("case H config"); return; }
     qwen35::Qwen35TextConfig config = config_res.release();
-    auto lower = qwen35::lower_qwen35_mtp_to_primitives(config, w);
+    auto lower = qwen35::build_qwen35_mtp_direct_forward(config, w);
     check(!lower.ok(), "case H lower must fail on transposed q_proj");
     check_contains(lower.status().message(), "mtp.layers.0.self_attn.q_proj.weight", "case H message name");
     check_contains(lower.status().message(), "expected [64,32]", "case H message expected");
@@ -523,7 +523,7 @@ static void test_mtp_attn_wrong_geometry(gpu::GpuArena& arena, hipStream_t strea
                                                             mtp_load_options());
     if (!wr2.ok()) { fail("case H2 load: " + wr2.status().message()); return; }
     qwen35::Qwen35ModelWeights w2 = wr2.release();
-    auto lower2 = qwen35::lower_qwen35_mtp_to_primitives(config, w2);
+    auto lower2 = qwen35::build_qwen35_mtp_direct_forward(config, w2);
     check(!lower2.ok(), "case H2 lower must fail on wrong k_proj features");
     check_contains(lower2.status().message(), "mtp.layers.0.self_attn.k_proj.weight", "case H2 message name");
     check_contains(lower2.status().message(), "expected [16,32]", "case H2 message expected");

@@ -1,8 +1,8 @@
 #include <shelf/models/qwen35/model/executor_definition.h>
 
 #include <shelf/models/qwen35/model/qwen35_config.h>
+#include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 
 #include <string>
@@ -84,37 +84,8 @@ Result<ModelDefinition> build_model_definition(
 
     std::vector<LayerOverrideSource> overrides =
         read_layer_override_sources(static_cast<uint32_t>(model.text_config().hidden_size));
-    std::vector<uint32_t> override_layers;
-    override_layers.reserve(overrides.size());
-    for (const auto& ov : overrides) override_layers.push_back(ov.layer);
 
-    Qwen35LowerOptions lower_options;
-    lower_options.rope_profile = config.rope_profile;
-    lower_options.emit_normed_token_hidden = config.emit_normed_token_hidden;
-    lower_options.hidden_taps = std::span<const uint32_t>(
-        config.target_hidden_taps.data(), config.target_hidden_tap_count);
-    lower_options.tp = config.tp;
-    lower_options.tp_combine_f32 = config.tp_combine_f32 != 0;
-    lower_options.override_layers =
-        std::span<const uint32_t>(override_layers.data(), override_layers.size());
-    lower_options.looped_adapter = model.looped_adapter();
-    lower_options.loop_depth = config.loop_depth;
-    lower_options.loop_gate = config.loop_gate;
-    lower_options.loop_cd_alpha = config.loop_cd_alpha;
-
-    auto lower_res =
-        lower_qwen35_to_primitives(model.text_config(), model.weights(), lower_options);
-    if (!lower_res.ok()) return lower_res.status();
-
-    ExecutorModelInput input;
     const auto& tc = model.text_config();
-    input.model.geometry.hidden_size = tc.hidden_size;
-    input.model.geometry.vocab_size = tc.vocab_size;
-    input.model.geometry.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
-    input.model.embed_tokens = &model.weights().embed_tokens;
-    input.lowered = lower_res.release();
-    input.layer_overrides = std::move(overrides);
-
     ExecutorConfig exec_config = config;
     if (model.looped_adapter() != nullptr && config.loop_depth > 1u) {
         exec_config.loop_core_start = model.looped_adapter()->meta.core_start;
@@ -143,6 +114,36 @@ Result<ModelDefinition> build_model_definition(
     exec_config.allow_chunked_recurrent_tree_verify = identity == "qwen3_5";
     exec_config.default_verify_graph_cache =
         identity == "qwen3_5" || identity == "qwen3_5_text";
+
+    Qwen35DirectOptions direct_options;
+    direct_options.hidden_taps = std::span<const uint32_t>(
+        config.target_hidden_taps.data(), config.target_hidden_tap_count);
+    direct_options.tp = config.tp;
+    direct_options.tp_combine_f32 = config.tp_combine_f32 != 0;
+    direct_options.rope_profile = config.rope_profile;
+    direct_options.emit_normed_token_hidden = config.emit_normed_token_hidden;
+    direct_options.looped_adapter = model.looped_adapter();
+    direct_options.loop_depth = config.loop_depth;
+    direct_options.loop_gate = config.loop_gate;
+    direct_options.loop_cd_alpha = config.loop_cd_alpha;
+    direct_options.max_batch_rows = exec_config.max_batch_rows;
+    direct_options.max_output_rows = exec_config.max_scheduled_output_rows != 0u
+        ? exec_config.max_scheduled_output_rows
+        : exec_config.max_scheduled_requests;
+    auto direct_res =
+        build_qwen35_direct_forward(tc, model.weights(), direct_options);
+    if (!direct_res.ok()) return direct_res.status();
+    auto built = direct_res.release();
+
+    ExecutorModelInput input;
+    input.model.geometry.hidden_size = tc.hidden_size;
+    input.model.geometry.vocab_size = tc.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+    input.model.embed_tokens = &model.weights().embed_tokens;
+    input.lowered.weights = std::move(built.weights);
+    input.lowered.parameters = std::move(built.parameters);
+    input.layer_overrides = std::move(overrides);
+    exec_config.direct_forward = std::move(built.hooks);
 
     const uint32_t expected_gdn_layers =
         static_cast<std::uint32_t>(count_layer_topology(tc).gdn_layers) + extra_gdn;

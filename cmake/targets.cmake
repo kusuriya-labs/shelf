@@ -593,7 +593,6 @@ set(
     src/shelf/models/qwen35/model/tensor_parallel_context.cpp
     src/shelf/models/qwen35/model/qwen35_model.cpp
     src/shelf/models/qwen35/model/looped_adapter.cpp
-    src/shelf/models/qwen35/model/lower_to_primitives.cpp
 )
 
 # Family-neutral model connection layer: the checkpoint identity gate and the Graph
@@ -878,6 +877,7 @@ target_compile_options(shelf_mtp PRIVATE -Wall -Wextra -Wpedantic -Werror=return
 shelf_set_hip_archs(shelf_mtp)
 
 add_library(shelf_qwen35_runtime STATIC
+    src/shelf/models/qwen35/model/direct_forward.hip
     src/shelf/models/qwen35/model/executor_definition.cpp
     src/shelf/models/qwen35/weights/tp_rank_model.cpp
 )
@@ -889,6 +889,7 @@ target_compile_options(shelf_qwen35_runtime PRIVATE -Wall -Wextra -Wpedantic -We
 shelf_set_hip_archs(shelf_qwen35_runtime)
 if(SHELF_HIP_GRAPH)
     set_source_files_properties(
+        src/shelf/inference/execution/direct_ops.hip
         src/shelf/inference/execution/program_executor.hip
         src/shelf/runtime/dflash2/executor.hip
         src/shelf/runtime/tp/hip_peer_tp_transport.hip

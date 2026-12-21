@@ -102,6 +102,12 @@ public:
 };
 
 std::size_t tp_inbox_bytes(const Executor& executor, uint32_t& argmax_rows) {
+    if (executor.direct_only) {
+        if (executor.config.direct_forward.plan_spec.tp_has_vocab_argmax && tp_argmax_enabled()) {
+            argmax_rows = std::max(argmax_rows, executor.config.max_scheduled_output_rows);
+        }
+        return executor.config.direct_forward.plan_spec.tp_max_combine_bytes;
+    }
     std::size_t max_bytes = 0;
     const std::size_t count =
         std::min(executor.tp_schedules.size(),

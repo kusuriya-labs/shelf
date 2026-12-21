@@ -23,7 +23,7 @@
 #include <shelf/models/qwen35/model/executor_footprint.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/model/looped_adapter.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
@@ -782,10 +782,15 @@ public:
         input.geometry = make_mtp_draft_geometry(model_->text_config());
         input.embed_tokens = &model_->weights().embed_tokens;
         input.token_row_intermediate = model_->text_config().ffn.intermediate_size;
-        auto lowered = shelf::qwen35::lower_qwen35_mtp_to_primitives(
-            model_->text_config(), model_->weights(), options.rope_profile, lm_head_override);
-        if (!lowered.ok()) return lowered.status();
-        input.lowered = lowered.release();
+        auto direct_mtp = shelf::qwen35::build_qwen35_mtp_direct_forward(
+            model_->text_config(), model_->weights(), options.rope_profile, lm_head_override,
+            options.max_batch_rows != 0u ? options.max_batch_rows : 64u,
+            options.verify_drafts() + 2u);
+        if (!direct_mtp.ok()) return direct_mtp.status();
+        auto built_mtp = direct_mtp.release();
+        input.lowered.weights = std::move(built_mtp.weights);
+        input.lowered.parameters = std::move(built_mtp.parameters);
+        input.direct_forward = std::move(built_mtp.hooks);
         return input;
     }
 

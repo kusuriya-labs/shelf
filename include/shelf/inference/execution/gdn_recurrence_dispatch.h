@@ -31,4 +31,24 @@ try_launch_gdn_recurrence(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
-}  // namespace shelf::execution
+Status direct_gdn_recurrence(
+    uint32_t state_index,
+    const float* q,
+    uint32_t q_row_stride,
+    const float* k,
+    uint32_t k_row_stride,
+    const ::shelf::bf16_t* v,
+    uint32_t v_row_stride,
+    const ::shelf::bf16_t* a,
+    uint32_t a_row_stride,
+    const ::shelf::bf16_t* b,
+    uint32_t b_row_stride,
+    const ::shelf::bf16_t* dt_bias,
+    const ::shelf::bf16_t* a_log,
+    uint32_t key_heads,
+    float* output,
+    uint32_t output_row_stride,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+}
