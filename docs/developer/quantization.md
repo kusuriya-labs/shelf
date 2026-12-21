@@ -167,7 +167,7 @@ preshuffle / runtime 経路は self-contained 量子化 model と同一である
 - `architecture` の値域は **Shelf の loader family 名**である（現在 `qwen35_dense` と
   `dflash2_draft`）。loader は自分の expected 値と照合する（dense は
   `model_weights.cpp`、drafter は `dflash2/weights.cpp`）。config.json の `model_type` を
-  写してはいけない。checkpoint の識別は `qwen_hybrid::check_config_identity` の gate が担う
+  写してはいけない。checkpoint の識別は `shelf::models::check_config_identity` の gate が担う
   （[architecture.md](architecture.md) の Checkpoint識別 節）
 
 ### axis-slice ロード
