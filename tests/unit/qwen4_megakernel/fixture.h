@@ -19,8 +19,8 @@
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/gdn_spec_history.h>
-#include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
+#include <shelf/runtime/spec/spec_verify_options.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
@@ -28,8 +28,11 @@
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/runtime/exl3_dense_workspace.h>
-#include <shelf/runtime/scheduling_types.h>
-
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>

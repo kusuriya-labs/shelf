@@ -7,13 +7,19 @@
 #include <shelf/runtime/dflash2/dflash2_adaptive_batch.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
-#include <shelf/runtime/spec_decode.h>
-#include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/spec/spec_decode.h>
+#include <shelf/runtime/spec/spec_verify_options.h>
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -109,7 +115,7 @@ Result<uint64_t> ContinuousBatcher::submit(
     uint32_t max_new_tokens,
     const SamplingConfig& sampling,
     const ThinkingBudget& thinking,
-    const PostThinkingSampling& post_thinking) {
+    const scheduling::PostThinkingSampling& post_thinking) {
     return submit(std::move(input_tokens), max_new_tokens, sampling,
                   dflash2_available(), thinking, post_thinking);
 }
@@ -120,7 +126,7 @@ Result<uint64_t> ContinuousBatcher::submit(
     const SamplingConfig& sampling,
     bool speculative_decode,
     const ThinkingBudget& thinking,
-    const PostThinkingSampling& post_thinking) {
+    const scheduling::PostThinkingSampling& post_thinking) {
     if (input_tokens.empty()) {
         return Status::invalid_argument("submit requires at least one input token",
                                         __FILE__, __LINE__);

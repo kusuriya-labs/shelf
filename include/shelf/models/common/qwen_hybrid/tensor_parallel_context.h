@@ -1,7 +1,7 @@
 #pragma once
 #include <shelf/core/status.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/runtime/parallel/tensor_parallel_context.h>
+#include <shelf/runtime/tp/tensor_parallel_context.h>
 
 #include <cstdint>
 

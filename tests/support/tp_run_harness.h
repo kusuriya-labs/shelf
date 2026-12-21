@@ -11,7 +11,13 @@
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/models/tp_rank_model.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 
 #include <hip/hip_runtime.h>
@@ -52,7 +58,7 @@ using shelf::qwen35::build_tp_rank_model;
 using shelf::runtime::TpCoordinatorConfig;
 using shelf::runtime::TpRankRuntime;
 using ::shelf::runtime::kMaxTargetHiddenTaps;
-using shelf::runtime::ValueTraceSink;
+using shelf::execution::ValueTraceSink;
 
 inline std::vector<int> tp_devices_from_env() {
     if (const char* env = std::getenv("SHELF_TP_DEVICES")) {

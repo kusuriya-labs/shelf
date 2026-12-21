@@ -27,7 +27,7 @@ using shelf::runtime::KvTierAdapterConfig;
 using shelf::runtime::KvTierStats;
 using shelf::runtime::PrefixCacheStats;
 using shelf::runtime::RequestState;
-using shelf::runtime::SamplingConfig;
+using shelf::scheduling::SamplingConfig;
 
 int g_pass = 0;
 int g_fail = 0;

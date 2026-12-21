@@ -6,7 +6,11 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
@@ -39,10 +43,10 @@ void check(bool condition, const char* what) {
     }
 }
 
-::shelf::runtime::ScheduledBatch make_batch(st::PagedSequenceState& sequence,
-                               std::vector<::shelf::runtime::ScheduledRequest>& requests,
+::shelf::scheduling::ScheduledBatch make_batch(st::PagedSequenceState& sequence,
+                               std::vector<::shelf::scheduling::ScheduledRequest>& requests,
                                const std::vector<int32_t>& tokens, uint32_t output_rows) {
-    ::shelf::runtime::ScheduledRequest req;
+    ::shelf::scheduling::ScheduledRequest req;
     req.sequence = &sequence;
     req.handle = sequence.request_handle();
     req.execution_class = tokens.size() == 1u ? rt::ExecutionClass::DECODE
@@ -56,9 +60,9 @@ void check(bool condition, const char* what) {
     requests.clear();
     requests.push_back(req);
 
-    ::shelf::runtime::ScheduledBatch batch;
+    ::shelf::scheduling::ScheduledBatch batch;
     batch.token_ids = tokens.data();
-    batch.token_ids_location = ::shelf::runtime::TokenIdsLocation::Host;
+    batch.token_ids_location = ::shelf::scheduling::TokenIdsLocation::Host;
     batch.requests = requests;
     batch.num_tokens = static_cast<uint32_t>(tokens.size());
     batch.num_requests = 1u;
@@ -245,7 +249,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::vector<::shelf::runtime::ScheduledRequest> requests;
+    std::vector<::shelf::scheduling::ScheduledRequest> requests;
     const std::vector<int32_t> tokens{248041, 77091, 279, 2614};
     auto out = ::shelf::runtime::execute_batch(
         ex, make_batch(sequence.value(), requests, tokens, 1u), stream);

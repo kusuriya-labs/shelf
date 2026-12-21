@@ -358,7 +358,7 @@ family 分岐はここに置き、apps は family を知らない。Executor の
   `WeightSlot` はタグ付き payload union と `exl3_layout_flags` を持つ trivially copyable な POD として Hot Path へ渡す。
 - **Model 自己記述・Backend 契約（`shelf::models` / `shelf::engine` / `shelf::runtime`）**:
   各モデルの能力・サポート形式・並列制約は `ModelDescriptor` / `ModelCapabilities` / `IModelInstance`（`shelf/models/model_descriptor.h`）で自己記述し、`model_policy` の検証も `validate_session_config` へ集約する。
-  独自ループを持つモデル（`inkling2`, `hy4_flash`）は `IInferenceBackend`（`shelf/runtime/inference_backend.h`, `shelf/engine/inference_backend.h`, `shelf/models/hy4_flash/backend.h`）で隔離し、
+  独自ループを持つモデル（`inkling2`, `hy4_flash`）は `IInferenceBackend`（`shelf/runtime/inference_backend.h`, `shelf/models/backend_factory.h`, `shelf/models/hy4_flash/backend.h`）で隔離し、
   `shelf::models::LoadedModel` や `apps/compute` に具象モデル型を露出させない。
   実行時チューニングは `RuntimeTuning`（`shelf/core/runtime_tuning.h`）で明示的に受け渡し、CLI からの `setenv` 書き戻しを行わない。
 - **State Pool・Spec State 契約（`shelf::state` / `shelf::kernel`）**:
@@ -487,7 +487,7 @@ safetensors checkpoint をどの契約で読むかは、宣言と構造の別々
   2-D matrix は BF16 / F32（F32 は BF16 へ widen）、1-D vector は BF16 / F32
   （`load_bf16_or_f32_tensor` を使う norm は F32 のまま保持する）。
 - speculative decode の drafter は別の識別を持つ
-  （`architectures[0] == "DFlash2DraftModel"`、`runtime/dflash2_config.cpp`）。
+  （`architectures[0] == "DFlash2DraftModel"`、`runtime/dflash2/dflash2_config.cpp`）。
   target の identity gate とは独立である
 
 受理・拒否の境界は `tests/unit/test_model_identity.cpp` が固定する

@@ -9,10 +9,10 @@
 #include <shelf/core/memory/size_format.h>
 #include <shelf/runtime/request_handle.h>
 #include <shelf/runtime/gdn_state_layout.h>
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/dflash2_spec_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_spec_config.h>
 #include <shelf/runtime/dflash2/proposal_shard.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/local_runtime_prepare.h>

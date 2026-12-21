@@ -9,7 +9,7 @@
 #include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/logit_bias.h>
 #include <shelf/runtime/runtime_request.h>
-#include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec/spec_decode.h>
 
 #include <cmath>
 #include <cstdint>

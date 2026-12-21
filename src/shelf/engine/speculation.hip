@@ -13,16 +13,21 @@
 #include <shelf/runtime/dflash2/executor.h>
 #include <shelf/runtime/dflash2/tp_proposal.h>
 #include <shelf/runtime/dflash2/weights.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/logit_bias.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/speculative_budget.h>
-#include <shelf/runtime/state_types.h>
-
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -59,8 +64,8 @@ bool env_flag_enabled(const char* name) {
 }
 
 bool serial_greedy_verify(const runtime::Executor& executor, bool moe_model,
-                          const runtime::SamplingConfig& sampling,
-                          const runtime::PostThinkingSampling& post_thinking) {
+                          const scheduling::SamplingConfig& sampling,
+                          const scheduling::PostThinkingSampling& post_thinking) {
     return sampling.temperature == 0.0f &&
            (!post_thinking.enabled || post_thinking.sampling.temperature == 0.0f) &&
            (executor.config.custom_decode.prefer_full_prefill_without_prefix_cache || moe_model) &&
@@ -86,10 +91,10 @@ void append_ngram_metrics(SpeculationResult& result,
 Result<SpeculationResult> SpeculationRunner::run_mtp(
     ComputeSession& session, const std::vector<int32_t>& prompt_ids,
     unsigned long max_new_tokens, uint32_t mtp_drafts,
-    const runtime::SamplingConfig& sampling,
-    const runtime::PostThinkingSampling& post_thinking) {
+    const scheduling::SamplingConfig& sampling,
+    const scheduling::PostThinkingSampling& post_thinking) {
     ComputeSession::Impl& impl = *session.impl_;
-    const Status post_status = runtime::validate_post_thinking_sampling(
+    const Status post_status = scheduling::validate_post_thinking_sampling(
         post_thinking, impl.executor().model.geometry.vocab_size);
     if (!post_status.ok()) return post_status;
     runtime::ScopedJaLangMixTables guard_tables(impl.langmix_);
@@ -222,8 +227,8 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     const uint32_t mtp_boundary =
         (impl.model().runs_grouped_experts() || executor.config.custom_decode.prefer_full_prefill_without_prefix_cache) && session.prefix_cache_active()
         ? runtime::dflash2_prefill_tail_position(prompt_ids.size(), impl.config_.page_tokens) : 0u;
-    runtime::SamplingConfig base_sampling = sampling;
-    runtime::PostThinkingSamplingState post_state;
+    scheduling::SamplingConfig base_sampling = sampling;
+    scheduling::PostThinkingSamplingState post_state;
     post_state.reset_for_prompt(post_thinking, prompt_ids.data(), prompt_ids.size());
     runtime::JaLangMixRequestState langmix;
     const bool langmix_enabled = runtime::ja_langmix_guard_enabled();
@@ -251,7 +256,7 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
         constrained->generation_limit = max_new_tokens;
         drafter->constrained_sampling = &*constrained;
     }
-    runtime::SamplingConfig prefill_sampling = post_state.resolve(base_sampling);
+    scheduling::SamplingConfig prefill_sampling = post_state.resolve(base_sampling);
     auto prefill_result = shelf::runtime::mtp::mtp_spec_prefill(
         *drafter, executor, sequence, prompt_ids.data(),
         static_cast<uint32_t>(prompt_ids.size()), prefill_sampling, nullptr, nullptr, 0u, mtp_boundary);
@@ -416,10 +421,10 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     unsigned long max_new_tokens, const runtime::DFlash2Config& dflash_config,
     unsigned long dflash2_drafts, bool adaptive, bool dflash2_tree,
     unsigned long dflash2_tree_extra, unsigned long dflash2_tree_budget,
-    const runtime::SamplingConfig& sampling,
-    const runtime::PostThinkingSampling& post_thinking) {
+    const scheduling::SamplingConfig& sampling,
+    const scheduling::PostThinkingSampling& post_thinking) {
     ComputeSession::Impl& impl = *session.impl_;
-    const Status post_status = runtime::validate_post_thinking_sampling(
+    const Status post_status = scheduling::validate_post_thinking_sampling(
         post_thinking, impl.executor().model.geometry.vocab_size);
     if (!post_status.ok()) return post_status;
     runtime::ScopedJaLangMixTables guard_tables(impl.langmix_);
@@ -659,8 +664,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     runtime::DFlash2SpecDecoder decoder = decoder_result.release();
     runtime::DFlash2SpecTiming timing;
     decoder.timing = &timing;
-    runtime::SamplingConfig base_sampling = sampling;
-    runtime::PostThinkingSamplingState post_state;
+    scheduling::SamplingConfig base_sampling = sampling;
+    scheduling::PostThinkingSamplingState post_state;
     post_state.reset_for_prompt(post_thinking, prompt_ids.data(), prompt_ids.size());
     runtime::JaLangMixRequestState langmix;
     const bool langmix_enabled = runtime::ja_langmix_guard_enabled();

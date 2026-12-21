@@ -32,16 +32,16 @@ struct RecordingTpHook final : shelf::runtime::TpBatchHook {
         return shelf::Status::make_ok();
     }
     shelf::Result<shelf::runtime::BatchExecutionOutput> on_execute(
-        const shelf::runtime::ScheduledBatch&) override {
+        const shelf::scheduling::ScheduledBatch&) override {
         return shelf::runtime::BatchExecutionOutput{};
     }
     shelf::Result<shelf::runtime::BatchExecutionOutput> on_execute(
-        const shelf::runtime::ScheduledBatch&,
+        const shelf::scheduling::ScheduledBatch&,
         const shelf::runtime::ExecuteBatchOptions*) override {
         return shelf::runtime::BatchExecutionOutput{};
     }
     shelf::Result<shelf::runtime::BatchExecutionOutput> on_execute_aux(
-        const shelf::runtime::ScheduledBatch&,
+        const shelf::scheduling::ScheduledBatch&,
         std::span<const shelf::runtime::TpAuxRank> ranks,
         const shelf::runtime::ExecuteBatchOptions* per_rank) override {
         aux_ranks = ranks.size();
@@ -137,10 +137,10 @@ int main() {
     seq.generation = 1u;
     seq.max_seq_len = 32768u;
 
-    std::vector<shelf::runtime::ScheduledRequest> requests;
+    std::vector<shelf::scheduling::ScheduledRequest> requests;
     const int32_t single_token = 42;
     const int32_t multi_tokens[4] = {10, 11, 12, 13};
-    const shelf::runtime::SamplingConfig sampling{};
+    const shelf::scheduling::SamplingConfig sampling{};
 
     seq.position = 16384u;
     {
@@ -243,8 +243,8 @@ int main() {
         const auto dev_batch = shelf::runtime::detail::make_single_request_batch(
             seq, requests, &single_token, 1u, 16385u, 1u, true, true,
             shelf::runtime::ExecutionClass::DECODE, false, nullptr, 0u,
-            shelf::runtime::TokenIdsLocation::Device);
-        check(dev_batch.token_ids_location == shelf::runtime::TokenIdsLocation::Device,
+            shelf::scheduling::TokenIdsLocation::Device);
+        check(dev_batch.token_ids_location == shelf::scheduling::TokenIdsLocation::Device,
               "device token_ids_location preserved");
 
         RecordingTpHook hook;

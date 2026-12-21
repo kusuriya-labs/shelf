@@ -1,4 +1,4 @@
-#include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec/spec_decode.h>
 
 #include <algorithm>
 #include <cstring>

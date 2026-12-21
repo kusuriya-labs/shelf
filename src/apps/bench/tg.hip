@@ -14,12 +14,22 @@
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/core/status.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
@@ -448,13 +458,13 @@ void roctx_range_pop() {
 
 void dump_decode_stats(const std::string& out, hipStream_t stream, uint32_t tokens) {
     if (out.empty()) return;
-    ::shelf::runtime::perf_stats_dump(out.c_str(), tokens);
-    if (::shelf::runtime::semantic_timing_enabled()) {
+    ::shelf::execution::perf_stats_dump(out.c_str(), tokens);
+    if (::shelf::execution::semantic_timing_enabled()) {
         std::string sem_path = out;
         const std::string::size_type slash = sem_path.find_last_of('/');
         sem_path = (slash != std::string::npos) ? sem_path.substr(0, slash + 1) + "semantic_timing.csv"
                                                 : "semantic_timing.csv";
-        ::shelf::runtime::semantic_timing_end(stream, sem_path.c_str());
+        ::shelf::execution::semantic_timing_end(stream, sem_path.c_str());
     }
 }
 
@@ -604,7 +614,7 @@ int run_tg_with_runtime(const TgOptions& opts,
         }
     }
 
-    auto run_batch = [&](const ::shelf::runtime::ScheduledBatch& batch)
+    auto run_batch = [&](const ::shelf::scheduling::ScheduledBatch& batch)
         -> shelf::Result<::shelf::runtime::BatchExecutionOutput> {
         if (tp_coordinator != nullptr) return tp_coordinator->on_execute(batch);
         return ::shelf::runtime::execute_batch(executor, batch, stream);
@@ -658,7 +668,7 @@ int run_tg_with_runtime(const TgOptions& opts,
     uint32_t processed = 0;
     while (processed < static_cast<uint32_t>(opts.context)) {
         const uint32_t chunk_len = std::min(chunk, static_cast<uint32_t>(opts.context) - processed);
-        ::shelf::runtime::ScheduledRequest req;
+        ::shelf::scheduling::ScheduledRequest req;
         req.sequence = &seq; req.handle = seq.request_handle();
         req.execution_class = shelf::runtime::ExecutionClass::PREFILL;
         req.token_begin = 0;
@@ -666,8 +676,8 @@ int run_tg_with_runtime(const TgOptions& opts,
         req.prefix_tokens = seq.position;
         req.compute_logits = false;
         req.sample = false;
-        std::vector<::shelf::runtime::ScheduledRequest> reqs = {req};
-        ::shelf::runtime::ScheduledBatch batch;
+        std::vector<::shelf::scheduling::ScheduledRequest> reqs = {req};
+        ::shelf::scheduling::ScheduledBatch batch;
         batch.token_ids = context_tokens.data() + processed;
         batch.requests = reqs;
         batch.num_tokens = chunk_len;
@@ -695,7 +705,7 @@ int run_tg_with_runtime(const TgOptions& opts,
 
     auto run_decode_step = [&](bool compute_logits, bool sample) -> shelf::Status {
         std::vector<int32_t> token_ids = {token_id};
-        ::shelf::runtime::ScheduledRequest req;
+        ::shelf::scheduling::ScheduledRequest req;
         req.sequence = &seq; req.handle = seq.request_handle();
         req.execution_class = shelf::runtime::ExecutionClass::DECODE;
         req.token_begin = 0;
@@ -703,8 +713,8 @@ int run_tg_with_runtime(const TgOptions& opts,
         req.prefix_tokens = seq.position;
         req.compute_logits = compute_logits;
         req.sample = sample;
-        std::vector<::shelf::runtime::ScheduledRequest> reqs = {req};
-        ::shelf::runtime::ScheduledBatch batch;
+        std::vector<::shelf::scheduling::ScheduledRequest> reqs = {req};
+        ::shelf::scheduling::ScheduledBatch batch;
         batch.token_ids = token_ids.data();
         batch.requests = reqs;
         batch.num_tokens = 1;
@@ -786,9 +796,9 @@ int run_tg_with_runtime(const TgOptions& opts,
     }
 
     roctx_resume();
-    ::shelf::runtime::perf_stats_reset();
-    if (::shelf::runtime::semantic_timing_enabled())
-        ::shelf::runtime::semantic_timing_begin(stream, 8192);
+    ::shelf::execution::perf_stats_reset();
+    if (::shelf::execution::semantic_timing_enabled())
+        ::shelf::execution::semantic_timing_begin(stream, 8192);
     roctx_range_push("SHELF_TG_MEASURED_DECODE");
 
     std::atomic<bool> keepalive_stop{false};
@@ -878,7 +888,7 @@ int run_tg_with_runtime(const TgOptions& opts,
                 return abort_measured();
             }
             std::vector<int32_t> token_ids = {token_id};
-            ::shelf::runtime::ScheduledRequest req;
+            ::shelf::scheduling::ScheduledRequest req;
             req.sequence = &seq; req.handle = seq.request_handle();
             req.execution_class = shelf::runtime::ExecutionClass::DECODE;
             req.token_begin = 0;
@@ -886,8 +896,8 @@ int run_tg_with_runtime(const TgOptions& opts,
             req.prefix_tokens = seq.position;
             req.compute_logits = opts.compute_logits;
             req.sample = false;
-            std::vector<::shelf::runtime::ScheduledRequest> reqs = {req};
-            ::shelf::runtime::ScheduledBatch batch;
+            std::vector<::shelf::scheduling::ScheduledRequest> reqs = {req};
+            ::shelf::scheduling::ScheduledBatch batch;
             batch.token_ids = token_ids.data();
             batch.requests = reqs;
             batch.num_tokens = 1;
@@ -961,7 +971,7 @@ int run_tg_with_runtime(const TgOptions& opts,
                 return abort_measured();
             }
             std::vector<int32_t> token_ids = {token_id};
-            ::shelf::runtime::ScheduledRequest req;
+            ::shelf::scheduling::ScheduledRequest req;
             req.sequence = &seq; req.handle = seq.request_handle();
             req.execution_class = shelf::runtime::ExecutionClass::DECODE;
             req.token_begin = 0;
@@ -969,8 +979,8 @@ int run_tg_with_runtime(const TgOptions& opts,
             req.prefix_tokens = seq.position;
             req.compute_logits = true;
             req.sample = true;
-            std::vector<::shelf::runtime::ScheduledRequest> reqs = {req};
-            ::shelf::runtime::ScheduledBatch batch;
+            std::vector<::shelf::scheduling::ScheduledRequest> reqs = {req};
+            ::shelf::scheduling::ScheduledBatch batch;
             batch.sampled_ids_only = tp_coordinator != nullptr;
             batch.token_ids = token_ids.data();
             batch.requests = reqs;

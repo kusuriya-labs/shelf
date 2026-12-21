@@ -232,7 +232,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                         shelf::kernel::kQsaSelectMaxTopK * sizeof(float);
                     const uint64_t qsa_total = score_bytes + 2u * state_bytes;
                     const uint64_t qsa_base =
-                        (attn_off + shelf::runtime::kDecodeAttnPartialBytes + 255ull) & ~255ull;
+                        (attn_off + shelf::execution::kDecodeAttnPartialBytes + 255ull) & ~255ull;
                     const uint64_t qsa_end = (qsa_base + qsa_total + 255ull) & ~255ull;
                     constexpr uint64_t kCtrlBytes = (sizeof(shelf::kernel::MoePersistentCtrl) + 255ull) & ~255ull;
                     const uint64_t ctrl_off = (ws_bytes - kCtrlBytes) & ~255ull;
@@ -299,7 +299,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                     dctx.scratch = reinterpret_cast<float*>(ws_base + scratch_off);
                     dctx.scratch_floats = 3145728u;
                     dctx.decode_attn_partials = ws_base + attn_off;
-                    dctx.decode_attn_partial_bytes = static_cast<uint32_t>(shelf::runtime::kDecodeAttnPartialBytes);
+                    dctx.decode_attn_partial_bytes = static_cast<uint32_t>(shelf::execution::kDecodeAttnPartialBytes);
                     dctx.qsa_scores = reinterpret_cast<float*>(ws_base + qsa_base);
                     dctx.qsa_topk_scores = reinterpret_cast<float*>(
                         reinterpret_cast<uint8_t*>(dctx.qsa_scores) + score_bytes);

@@ -14,8 +14,8 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
@@ -927,7 +927,7 @@ int run_single_gpu_standard_suite(const SuiteOptions& opts,
                      i + 1u, opts.cases.size(), spec.name.c_str(),
                      shelf::bench::suite_case_kind_name(spec.kind), case_headroom);
 
-        ::shelf::runtime::perf_stats_reset();
+        ::shelf::execution::perf_stats_reset();
         const auto case_start = std::chrono::steady_clock::now();
 
         SuiteCaseOutcome outcome;
@@ -1028,7 +1028,7 @@ int run_single_gpu_standard_suite(const SuiteOptions& opts,
             break;
         }
         const shelf::Status rewind_st = arena->rewind(weight_mark, stream);
-        ::shelf::runtime::perf_stats_reset();
+        ::shelf::execution::perf_stats_reset();
 
         const auto case_end = std::chrono::steady_clock::now();
         outcome.case_wall_ms =
@@ -1305,7 +1305,7 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
                      i + 1u, opts.cases.size(), spec.name.c_str(),
                      shelf::bench::suite_case_kind_name(spec.kind));
 
-        ::shelf::runtime::perf_stats_reset();
+        ::shelf::execution::perf_stats_reset();
         const auto case_start = std::chrono::steady_clock::now();
 
         SuiteCaseOutcome outcome;
@@ -1408,7 +1408,7 @@ int run_multi_gpu_standard_suite(const SuiteOptions& opts,
             }
         }
         const shelf::Status rewind_st = session->finish_parallel_case();
-        ::shelf::runtime::perf_stats_reset();
+        ::shelf::execution::perf_stats_reset();
 
         const auto case_end = std::chrono::steady_clock::now();
         outcome.case_wall_ms =

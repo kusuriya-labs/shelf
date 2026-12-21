@@ -1,6 +1,6 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/arena.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/dflash2/weights.h>
 #include <hip/hip_runtime.h>
 

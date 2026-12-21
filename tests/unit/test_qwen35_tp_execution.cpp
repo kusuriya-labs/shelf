@@ -7,7 +7,13 @@
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/quantization/manifest/crc32.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
 #include <shelf/inference/execution/program_executor.h>
@@ -55,7 +61,7 @@ using shelf::runtime::RuntimeRequest;
 using shelf::runtime::TpCoordinator;
 using shelf::runtime::TpCoordinatorConfig;
 using shelf::runtime::TpRankRuntime;
-using shelf::runtime::ValueTraceSink;
+using shelf::execution::ValueTraceSink;
 
 static int g_fail = 0;
 

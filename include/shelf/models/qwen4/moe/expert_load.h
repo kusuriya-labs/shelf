@@ -4,7 +4,7 @@
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/models/qwen4/weights/weight_load_helpers.h>
-#include <shelf/runtime/parallel/parallel_topology.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/pinned_host_arena.h>

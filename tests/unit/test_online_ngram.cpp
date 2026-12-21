@@ -1,4 +1,4 @@
-#include "shelf/runtime/online_ngram.h"
+#include "shelf/runtime/spec/online_ngram.h"
 
 #include <chrono>
 #include <cmath>

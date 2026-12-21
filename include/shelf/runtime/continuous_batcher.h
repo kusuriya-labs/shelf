@@ -1,10 +1,14 @@
 #pragma once
 
 #include <shelf/runtime/runtime_request.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
-#include <shelf/runtime/gdn_spec_history.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/token_budget_scheduler.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/ple_prefetch_worker.h>
@@ -141,7 +145,7 @@ class ContinuousBatcher {
         uint32_t max_new_tokens,
         const SamplingConfig& sampling,
         const ThinkingBudget& thinking,
-        const PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Result<uint64_t> submit(
         std::vector<int32_t> input_tokens,
@@ -149,7 +153,7 @@ class ContinuousBatcher {
         const SamplingConfig& sampling,
         bool speculative_decode,
         const ThinkingBudget& thinking,
-        const PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Status cancel(uint64_t id);
 

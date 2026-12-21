@@ -1,13 +1,17 @@
-#include <shelf/runtime/dflash2_spec_decoder.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/core/runtime_tuning.h>
 
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/runtime/scheduling_types.h>
-#include <shelf/runtime/spec_decode.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
+#include <shelf/runtime/spec/spec_decode.h>
 #include <shelf/runtime/spec_sampling_coupling.h>
-#include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/spec/spec_verify_options.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/dflash2/dflash2_tree_budget.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>

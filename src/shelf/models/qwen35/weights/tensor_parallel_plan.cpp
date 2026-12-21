@@ -1,5 +1,5 @@
 #include <shelf/models/qwen35/weights/tensor_parallel_plan.h>
-#include <shelf/runtime/parallel/parallel_topology.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
 #include <shelf/models/common/qwen_hybrid/weight_loader.h>

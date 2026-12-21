@@ -5,8 +5,13 @@
 
 #include <cstdint>
 #include <shelf/core/status.h>
-#include <shelf/runtime/state_types.h>
-
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 namespace shelf {
 namespace runtime {
 

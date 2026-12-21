@@ -1,4 +1,4 @@
-#include <shelf/runtime/parallel/parallel_topology.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 
 #include <algorithm>
 

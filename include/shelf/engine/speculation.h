@@ -2,9 +2,12 @@
 
 #include <shelf/core/status.h>
 #include <shelf/engine/compute_session.h>
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/scheduling_types.h>
-
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -31,8 +34,8 @@ class SpeculationRunner {
         const std::vector<int32_t>& prompt_ids,
         unsigned long max_new_tokens,
         uint32_t mtp_drafts,
-        const runtime::SamplingConfig& sampling,
-        const runtime::PostThinkingSampling& post_thinking = {});
+        const scheduling::SamplingConfig& sampling,
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     static Result<SpeculationResult> run_dflash2(
         ComputeSession& session,
@@ -44,8 +47,8 @@ class SpeculationRunner {
         bool dflash2_tree,
         unsigned long dflash2_tree_extra,
         unsigned long dflash2_tree_budget,
-        const runtime::SamplingConfig& sampling,
-        const runtime::PostThinkingSampling& post_thinking = {});
+        const scheduling::SamplingConfig& sampling,
+        const scheduling::PostThinkingSampling& post_thinking = {});
 };
 
 }  // namespace shelf::engine

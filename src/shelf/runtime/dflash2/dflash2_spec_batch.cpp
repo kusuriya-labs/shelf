@@ -1,4 +1,4 @@
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>

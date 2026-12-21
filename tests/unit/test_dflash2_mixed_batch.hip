@@ -1,15 +1,25 @@
 #include "support/model_executor.h"
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/dflash2/context_state.h>
 #include <shelf/runtime/dflash2/executor.h>
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/scheduling_types.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <hip/hip_runtime.h>
 
@@ -27,8 +37,8 @@ using ::shelf::runtime::dflash2::DFlash2ContextState;
 using ::shelf::runtime::dflash2::DFlash2Executor;
 using ::shelf::runtime::dflash2::DFlash2ExecutorConfig;
 using ::shelf::runtime::dflash2::DFlash2Weights;
-using ::shelf::runtime::SchedulePlan;
-using ::shelf::runtime::ScheduledBatch;
+using ::shelf::scheduling::SchedulePlan;
+using ::shelf::scheduling::ScheduledBatch;
 using shelf::runtime::DFlash2SpecBatchContext;
 
 static int g_fail = 0;
@@ -123,7 +133,7 @@ static bool run_plan(::shelf::runtime::Executor& ex, SchedulePlan& plan,
                      uint32_t& num_outputs) {
     plan.finalize();
     const shelf::Status valid =
-        ::shelf::runtime::validate_scheduled_batch(plan.batch, 0u, 0u);
+        ::shelf::scheduling::validate_scheduled_batch(plan.batch, 0u, 0u);
     if (!valid.ok()) {
         std::printf("FAIL validate: %s\n", valid.message().c_str());
         return false;
@@ -309,10 +319,10 @@ int main() {
     SchedulePlan mixed;
     shelf::Status st = mixed.append_decode(bundles[0].seq.get(), mixed_decode_token[0],
                                         bundles[0].seq->position, true, true,
-                                        shelf::runtime::SamplingConfig{}, 0u);
+                                        shelf::scheduling::SamplingConfig{}, 0u);
     check(st.ok(), "mixed append decode");
     st = mixed.append_verify(bundles[1].seq.get(), tokens_for(1), bundles[1].seq->position,
-                             k + 1u, shelf::runtime::SamplingConfig{}, 0u);
+                             k + 1u, shelf::scheduling::SamplingConfig{}, 0u);
     check(st.ok(), "mixed append verify");
     mixed.finalize();
     check(mixed.batch.num_decode_requests == 1u, "mixed decode count");
@@ -323,11 +333,11 @@ int main() {
 
     SchedulePlan ordering;
     st = ordering.append_verify(bundles[2].seq.get(), tokens_for(2), bundles[2].seq->position,
-                                k + 1u, shelf::runtime::SamplingConfig{}, 0u);
+                                k + 1u, shelf::scheduling::SamplingConfig{}, 0u);
     check(st.ok(), "ordering append verify");
     st = ordering.append_decode(bundles[3].seq.get(), pre[3].anchor,
                                 bundles[3].seq->position, true, true,
-                                shelf::runtime::SamplingConfig{}, 0u);
+                                shelf::scheduling::SamplingConfig{}, 0u);
     check(!st.ok() && st.code() == shelf::Status::Code::invalid_state,
           "decode after verify rejected");
 
@@ -342,7 +352,7 @@ int main() {
     SchedulePlan verify_only;
     st = verify_only.append_verify(bundles[3].seq.get(), tokens_for(3),
                                    bundles[3].seq->position, k + 1u,
-                                   shelf::runtime::SamplingConfig{}, 0u);
+                                   shelf::scheduling::SamplingConfig{}, 0u);
     check(st.ok(), "verify only append");
     std::vector<int32_t> verify_only_sampled;
     uint32_t verify_only_outputs = 0u;
@@ -353,7 +363,7 @@ int main() {
     SchedulePlan decode_only;
     st = decode_only.append_decode(bundles[2].seq.get(), decode_only_tokens[0],
                                    bundles[2].seq->position, true, true,
-                                   shelf::runtime::SamplingConfig{}, 0u);
+                                   shelf::scheduling::SamplingConfig{}, 0u);
     check(st.ok(), "decode only append");
     std::vector<int32_t> decode_only_sampled;
     uint32_t decode_only_outputs = 0u;
@@ -429,7 +439,7 @@ int main() {
                     p[j] = static_cast<int32_t>(100u + ((j + i * 7u) * 37u + 11u) % 2000u);
                 }
                 auto sub = batcher.submit(
-                    std::move(p), 12u, shelf::runtime::SamplingConfig{}, use_spec[i]);
+                    std::move(p), 12u, shelf::scheduling::SamplingConfig{}, use_spec[i]);
                 check(sub.ok(), "batcher submit");
                 if (!sub.ok()) return false;
                 req_ids[i] = sub.value();

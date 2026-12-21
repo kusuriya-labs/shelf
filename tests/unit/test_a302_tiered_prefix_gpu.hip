@@ -8,7 +8,7 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/optimized/attention/paged_verify.h>
 #include <shelf/runtime/kv_tier_adapter.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/prefix_cache.h>
 
 #include <hip/hip_runtime.h>

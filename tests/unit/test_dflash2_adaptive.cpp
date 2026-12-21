@@ -264,7 +264,7 @@ static void mixed_tree_preview() {
     runtime::Executor target{};
     runtime::dflash2::DFlash2Executor drafter{};
     runtime::dflash2::DFlash2ContextState context{};
-    runtime::PagedSequenceState sequence{};
+    shelf::state::PagedSequenceState sequence{};
     sequence.max_seq_len = 64u;
     runtime::DFlash2SpecDecoder decoder{};
     decoder.target = &target;

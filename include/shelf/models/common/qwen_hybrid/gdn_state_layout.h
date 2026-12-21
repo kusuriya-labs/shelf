@@ -3,7 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
-#include <shelf/runtime/parallel/parallel_topology.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 
 #include <cstdint>
 

@@ -18,10 +18,10 @@
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 #include <shelf/runtime/ja_langmix_guard.h>
 #include <shelf/runtime/logit_bias.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/program/program.h>
 #include <shelf/runtime/spec_sampling_coupling.h>
-#include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/spec/spec_verify_options.h>
 #include <shelf/runtime/tp/tp_execution.h>
 
 #include "shelf_gpu_mcu_qwen4_batch_mtp_draft_hsaco.inc"

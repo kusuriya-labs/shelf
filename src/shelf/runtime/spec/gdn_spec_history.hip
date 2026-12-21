@@ -1,4 +1,4 @@
-#include <shelf/runtime/gdn_spec_history.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
 
 #include <algorithm>

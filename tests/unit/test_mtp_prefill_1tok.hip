@@ -8,7 +8,13 @@
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -33,7 +39,7 @@ using ::shelf::runtime::ExecutorConfig;
 using ::shelf::runtime::PrefixCache;
 using ::shelf::runtime::PrefixCacheConfig;
 using ::shelf::runtime::PrefixHit;
-using ::shelf::runtime::SamplingConfig;
+using ::shelf::scheduling::SamplingConfig;
 using ::shelf::runtime::mtp::MtpDraftSnapshot;
 using ::shelf::runtime::mtp::MtpDrafter;
 using ::shelf::runtime::mtp::MtpDrafterConfig;
@@ -125,7 +131,7 @@ struct DraftHook final : runtime::TpBatchHook {
     }
 
     Result<runtime::BatchExecutionOutput> on_execute_aux(
-        const runtime::ScheduledBatch& batch, std::span<const runtime::TpAuxRank> ranks,
+        const scheduling::ScheduledBatch& batch, std::span<const runtime::TpAuxRank> ranks,
         const runtime::ExecuteBatchOptions*) override {
         check(ranks.size() == 2, "両 rank が draft を実行する");
         check(hipStreamQuery(peer_stream) == hipSuccess, "peer のマスク転送が完了した");
@@ -158,10 +164,10 @@ struct DraftHook final : runtime::TpBatchHook {
 
     Status on_sequence_created(const PagedSequenceState&) override { return Status::make_ok(); }
     Status on_sequence_released(const PagedSequenceState&) override { return Status::make_ok(); }
-    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch&) override {
+    Result<runtime::BatchExecutionOutput> on_execute(const scheduling::ScheduledBatch&) override {
         return Status::invalid_state("unexpected target forward", __FILE__, __LINE__);
     }
-    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch& batch,
+    Result<runtime::BatchExecutionOutput> on_execute(const scheduling::ScheduledBatch& batch,
         const runtime::ExecuteBatchOptions*) override { return on_execute(batch); }
 };
 

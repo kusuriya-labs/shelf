@@ -2600,7 +2600,7 @@ Result<SpecGenerateCpuResult> speculative_generate_sharded_cpu(
     std::span<const std::int32_t> prompt,
     std::uint32_t max_new_tokens,
     std::uint32_t max_drafts,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     bool simulate_fp8_kv,
     bool dcp_enabled,
     std::uint32_t dcp_page_size,

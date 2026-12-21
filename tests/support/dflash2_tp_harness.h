@@ -6,9 +6,15 @@
 #include <shelf/models/qwen35/dflash2/context_state.h>
 #include <shelf/models/qwen35/dflash2/executor.h>
 #include <shelf/models/qwen35/dflash2/weights.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/tp_proposal.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 
 #include <algorithm>

@@ -6,14 +6,24 @@
 #include <shelf/models/model_info.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/runtime/clef_types.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/decode_backend.h>
+#include <shelf/runtime/inference_backend.h>
 #include <shelf/runtime/loop_gate.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/rope_profile.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/runtime/speculative_budget.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/prefix_cache.h>
 
@@ -227,26 +237,26 @@ class ComputeSession {
     Result<uint64_t> submit(
         std::vector<int32_t> input_ids,
         uint32_t max_new_tokens,
-        const runtime::SamplingConfig& sampling);
+        const scheduling::SamplingConfig& sampling);
 
     Result<uint64_t> submit(
         std::vector<int32_t> input_ids,
         uint32_t max_new_tokens,
-        const runtime::SamplingConfig& sampling,
+        const scheduling::SamplingConfig& sampling,
         const runtime::ThinkingBudget& thinking,
-        const runtime::PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Result<uint64_t> submit_unconstrained_decode(
         std::vector<int32_t> input_ids, uint32_t max_new_tokens,
-        const runtime::SamplingConfig& sampling,
+        const scheduling::SamplingConfig& sampling,
         const runtime::ThinkingBudget& thinking,
-        const runtime::PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Result<uint64_t> submit_structured_dflash(
         std::vector<int32_t> input_ids, uint32_t max_new_tokens,
-        const runtime::SamplingConfig& sampling,
+        const scheduling::SamplingConfig& sampling,
         const runtime::ThinkingBudget& thinking,
-        const runtime::PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Status set_token_bitmask(uint64_t id, const uint32_t* mask, bool waiting);
     Status set_structured_dflash(uint64_t id, bool delayed, int32_t close_token);
@@ -287,7 +297,7 @@ class ComputeSession {
     runtime::PrefixCacheStats prefix_cache_stats() const;
     runtime::OnlineNgramStats ngram_stats() const noexcept;
     std::string prefix_cache_error() const;
-    runtime::KVCapacitySnapshot kv_capacity_snapshot() const;
+    scheduling::KVCapacitySnapshot kv_capacity_snapshot() const;
     Result<state::FarLruStats> far_lru_stats() const;
     bool far_lru_active() const noexcept;
     std::size_t queued_request_count() const noexcept;
@@ -336,5 +346,8 @@ class ComputeSession {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+Result<std::unique_ptr<runtime::IInferenceBackend>> create_standard_engine_backend(
+    const ComputeConfig& config);
 
 }  // namespace shelf::engine

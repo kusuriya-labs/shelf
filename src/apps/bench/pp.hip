@@ -14,11 +14,21 @@
 #include <shelf/models/model_weights_factory.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/core/status.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <hip/hip_runtime.h>
@@ -420,7 +430,7 @@ struct PreparedPpPlan {
 };
 
 int prepare_pp_plan(const PpOptions& opts, PreparedPpPlan& plan) {
-    if (::shelf::runtime::semantic_timing_enabled() &&
+    if (::shelf::execution::semantic_timing_enabled() &&
         (opts.tp != 1 || opts.perf_stats_output.empty())) {
         fprintf(stderr, "pp semantic timing requires TP=1 and --perf-stats-output\n");
         return 2;
@@ -707,7 +717,7 @@ int run_pp_with_runtime(const PpOptions& opts,
                         ple_worker->submit(std::move(prefix_tail), std::move(tokens));
                 }
             }
-            ::shelf::runtime::ScheduledRequest req;
+            ::shelf::scheduling::ScheduledRequest req;
             req.sequence = &seq; req.handle = seq.request_handle();
             req.execution_class = shelf::runtime::ExecutionClass::PREFILL;
             req.token_begin = 0;
@@ -715,8 +725,8 @@ int run_pp_with_runtime(const PpOptions& opts,
             req.prefix_tokens = seq.position;
             req.compute_logits = last;
             req.sample = last && opts.mode == "greedy";
-            std::vector<::shelf::runtime::ScheduledRequest> reqs = {req};
-            ::shelf::runtime::ScheduledBatch batch;
+            std::vector<::shelf::scheduling::ScheduledRequest> reqs = {req};
+            ::shelf::scheduling::ScheduledBatch batch;
             batch.sampled_ids_only = tp_coordinator != nullptr && req.sample;
             batch.token_ids = prompt_tokens_host + processed;
             batch.requests = reqs;
@@ -853,9 +863,9 @@ int run_pp_with_runtime(const PpOptions& opts,
         }
     }
 
-    ::shelf::runtime::perf_stats_reset();
-    if (::shelf::runtime::semantic_timing_enabled())
-        ::shelf::runtime::semantic_timing_begin(stream, 65536);
+    ::shelf::execution::perf_stats_reset();
+    if (::shelf::execution::semantic_timing_enabled())
+        ::shelf::execution::semantic_timing_begin(stream, 65536);
     for (int run = 0; run < opts.runs; ++run) {
         if (run_once(run, true) != 0) {
             stop_keepalive();
@@ -863,12 +873,12 @@ int run_pp_with_runtime(const PpOptions& opts,
         }
     }
     if (!opts.perf_stats_output.empty()) {
-        ::shelf::runtime::perf_stats_dump(opts.perf_stats_output.c_str(), 0u);
-        if (::shelf::runtime::semantic_timing_enabled()) {
+        ::shelf::execution::perf_stats_dump(opts.perf_stats_output.c_str(), 0u);
+        if (::shelf::execution::semantic_timing_enabled()) {
             const auto slash = opts.perf_stats_output.find_last_of('/');
             const std::string path = (slash == std::string::npos ? std::string() :
                 opts.perf_stats_output.substr(0, slash + 1)) + "semantic_timing.csv";
-            ::shelf::runtime::semantic_timing_end(stream, path.c_str());
+            ::shelf::execution::semantic_timing_end(stream, path.c_str());
         }
     }
 
@@ -1191,7 +1201,7 @@ int run_pp(int argc, char** argv) {
             .offset = static_cast<std::size_t>(opts.tokens_offset), .dump = {}, .compare = {}}, *inkling.value());
     }
 
-    if (::shelf::runtime::semantic_timing_enabled() &&
+    if (::shelf::execution::semantic_timing_enabled() &&
         (opts.tp != 1 || opts.perf_stats_output.empty())) {
         fprintf(stderr, "pp semantic timing requires TP=1 and --perf-stats-output\n");
         return 2;

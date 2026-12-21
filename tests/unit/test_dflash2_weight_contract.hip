@@ -2,7 +2,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/quantization/manifest/crc32.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/weights/weight_loader.h>
 #include <hip/hip_runtime.h>

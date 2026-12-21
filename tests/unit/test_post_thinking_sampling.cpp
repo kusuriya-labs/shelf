@@ -2,7 +2,7 @@
 #include "support/temp_dir.h"
 
 #include <shelf/runtime/runtime_request.h>
-#include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec/spec_decode.h>
 #include <shelf/runtime/token_budget_scheduler.h>
 
 #include <bit>
@@ -12,11 +12,11 @@
 #include <vector>
 
 using shelf::runtime::CommitAction;
-using shelf::runtime::PostThinkingSampling;
-using shelf::runtime::PostThinkingSamplingState;
+using shelf::scheduling::PostThinkingSampling;
+using shelf::scheduling::PostThinkingSamplingState;
 using shelf::runtime::RequestState;
 using shelf::runtime::RuntimeRequest;
-using shelf::runtime::SamplingConfig;
+using shelf::scheduling::SamplingConfig;
 using shelf::runtime::SpecVerifyResult;
 using shelf::runtime::active_sampling;
 using shelf::runtime::commit_sampled_token;
@@ -25,7 +25,7 @@ using shelf::runtime::schedule_requests;
 using shelf::runtime::spec_bound_result;
 using shelf::runtime::spec_greedy_accept;
 using shelf::runtime::spec_truncate_after_token;
-using shelf::runtime::validate_post_thinking_sampling;
+using shelf::scheduling::validate_post_thinking_sampling;
 using shelf::scheduling::StopTokens;
 
 namespace {

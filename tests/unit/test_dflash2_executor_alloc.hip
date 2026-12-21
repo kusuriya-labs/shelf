@@ -1,5 +1,5 @@
 #include <shelf/core/memory/arena.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/dflash2/executor.h>
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>

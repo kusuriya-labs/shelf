@@ -284,5 +284,26 @@ int main() {
         }
     }
 
+    for (const auto& removed : {
+             root / "include/shelf/runtime/execution_types.h",
+             root / "include/shelf/runtime/scheduling_types.h",
+             root / "include/shelf/runtime/state_types.h",
+             root / "include/shelf/runtime/selector_types.h",
+             root / "include/shelf/runtime/parallel",
+             root / "src/shelf/runtime/parallel",
+             root / "include/shelf/engine/inference_backend.h",
+             root / "include/shelf/engine/inkling2_generation.h",
+             root / "src/shelf/engine/inkling2_generation.cpp"}) {
+        if (fs::exists(removed)) {
+            fail(removed.string() + " is a removed legacy path");
+        } else {
+            ++context.passed;
+        }
+    }
+    for (const auto& dir : {root / "include/shelf/engine",
+                            root / "src/shelf/engine"}) {
+        scan_clean(dir, {"inkling2", "mistral5"});
+    }
+
     return context.finish("test_architecture_boundaries");
 }

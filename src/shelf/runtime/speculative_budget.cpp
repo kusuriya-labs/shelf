@@ -1,5 +1,5 @@
 #include <shelf/runtime/speculative_budget.h>
-#include <shelf/runtime/parallel/parallel_topology.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 
 #include <algorithm>
 #include <array>

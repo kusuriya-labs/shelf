@@ -1,14 +1,17 @@
-#include <shelf/runtime/scheduling_types.h>
-
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 
-using shelf::runtime::SamplingConfig;
-using shelf::runtime::SamplingMode;
-using shelf::runtime::make_sampling_request;
-using shelf::runtime::sampling_config_is_default;
-using shelf::runtime::validate_sampling_config;
+using shelf::scheduling::SamplingConfig;
+using shelf::scheduling::SamplingMode;
+using shelf::scheduling::make_sampling_request;
+using shelf::scheduling::sampling_config_is_default;
+using shelf::scheduling::validate_sampling_config;
 
 static int g_fail = 0;
 

@@ -4,7 +4,7 @@
 #include <shelf/inference/scheduling/sampling_params.h>
 #include <shelf/kernels/optimized/sampling_limits.h>
 #include <shelf/kernels/optimized/sampling_rng.h>
-#include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec/spec_decode.h>
 
 #include <cmath>
 #include <cstdint>

@@ -3,8 +3,12 @@
 #include <shelf/core/status.h>
 #include <shelf/engine/compute_session.h>
 #include <shelf/engine/speculation.h>
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/runtime/speculative_budget.h>
 
 #include <cstddef>
@@ -55,7 +59,7 @@ struct ServeRequestSpec {
     int64_t request_id = 0;
     std::vector<int32_t> input_ids;
     uint32_t max_new_tokens = 0;
-    runtime::SamplingConfig sampling{};
+    scheduling::SamplingConfig sampling{};
     runtime::ThinkingBudget thinking{};
     bool grammar = false;
     bool grammar_delayed = false;
@@ -71,7 +75,7 @@ struct ServeRequestSpec {
         if (!grammar) return !has_token_bitmask && token_bitmask.empty();
         return has_token_bitmask && valid_token_mask_size(vocab_size, token_bitmask.size());
     }
-    runtime::PostThinkingSampling post_thinking{};
+    scheduling::PostThinkingSampling post_thinking{};
 };
 
 struct ServePrefillHooks {

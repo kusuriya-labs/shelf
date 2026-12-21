@@ -2,7 +2,7 @@
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/weight_loader.h>
 #include <hip/hip_runtime.h>

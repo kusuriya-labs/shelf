@@ -1,13 +1,23 @@
 #include "support/model_executor.h"
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/arena.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/inference/execution/program_executor.h>
-#include <shelf/runtime/scheduling_types.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <hip/hip_runtime.h>
 
@@ -42,14 +52,14 @@ static uint32_t count_attention_layers(const shelf::qwen35::Qwen35TextConfig& tc
     return n;
 }
 
-static ::shelf::runtime::ScheduledBatch make_batch(
+static ::shelf::scheduling::ScheduledBatch make_batch(
     shelf::state::PagedSequenceState& sequence,
-    std::vector<::shelf::runtime::ScheduledRequest>& requests,
+    std::vector<::shelf::scheduling::ScheduledRequest>& requests,
     const int32_t* tokens,
     uint32_t num_tokens,
     uint32_t prefix_tokens,
     uint32_t output_rows) {
-    ::shelf::runtime::ScheduledRequest req;
+    ::shelf::scheduling::ScheduledRequest req;
     req.sequence = &sequence;
     req.handle = sequence.request_handle();
     req.execution_class = num_tokens == 1u ? shelf::runtime::ExecutionClass::DECODE
@@ -62,7 +72,7 @@ static ::shelf::runtime::ScheduledBatch make_batch(
     req.num_output_rows = output_rows;
     requests.clear();
     requests.push_back(req);
-    ::shelf::runtime::ScheduledBatch batch;
+    ::shelf::scheduling::ScheduledBatch batch;
     batch.token_ids = tokens;
     batch.requests = requests;
     batch.num_tokens = num_tokens;
@@ -225,8 +235,8 @@ int main() {
             check(seq_result.ok(), "sequence create (no taps)");
             if (seq_result.ok()) {
                 shelf::state::PagedSequenceState seq = seq_result.release();
-                std::vector<::shelf::runtime::ScheduledRequest> requests;
-                ::shelf::runtime::ScheduledBatch batch = make_batch(
+                std::vector<::shelf::scheduling::ScheduledRequest> requests;
+                ::shelf::scheduling::ScheduledBatch batch = make_batch(
                     seq, requests, prompt.data(), max_tokens, 0u, 1u);
                 auto executed = ::shelf::runtime::execute_batch(ex, batch, stream);
                 check(executed.ok(), "execute (no taps): " +
@@ -285,7 +295,7 @@ int main() {
             shelf::state::PagedSequenceState seq = seq_result.release();
 
             std::unordered_map<uint32_t, Captured> captured;
-            shelf::runtime::ValueTraceSink sink;
+            shelf::execution::ValueTraceSink sink;
             sink.on_value = [&](uint32_t value_id, const void* device_ptr,
                                 uint32_t row_stride, uint32_t feature_count,
                                 shelf::runtime::ValueDType dtype, uint32_t rows,
@@ -314,8 +324,8 @@ int main() {
             };
             ex.value_trace = &sink;
 
-            std::vector<::shelf::runtime::ScheduledRequest> requests;
-            ::shelf::runtime::ScheduledBatch batch =
+            std::vector<::shelf::scheduling::ScheduledRequest> requests;
+            ::shelf::scheduling::ScheduledBatch batch =
                 make_batch(seq, requests, prompt.data(), n, 0u, 1u);
             auto executed = ::shelf::runtime::execute_batch(ex, batch, stream);
             check(executed.ok(), "execute (taps, n=" + std::to_string(n) +

@@ -8,7 +8,11 @@
 #include <shelf/io/token_ids.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/runtime/loop_gate.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/runtime/speculative_budget.h>
 
 #include <cstddef>
@@ -32,7 +36,7 @@ struct ComputePostThinkingOptions {
     bool open_token_set = false;
     bool close_token_set = false;
 
-    shelf::runtime::SamplingConfig apply(shelf::runtime::SamplingConfig base) const noexcept {
+    shelf::scheduling::SamplingConfig apply(shelf::scheduling::SamplingConfig base) const noexcept {
         base.temperature = temperature.value_or(base.temperature);
         base.top_p = top_p.value_or(base.top_p);
         base.min_p = min_p.value_or(base.min_p);
@@ -82,7 +86,7 @@ struct ComputeOptions {
     std::string hidden_taps;
     int tp_combine_f32 = 0;
     bool serve_stdio = false;
-    shelf::runtime::SamplingConfig sampling;
+    shelf::scheduling::SamplingConfig sampling;
     ComputePostThinkingOptions post_thinking{};
     std::string dflash2_model_dir;
     unsigned long dflash2_drafts = 7;
@@ -187,7 +191,7 @@ std::string format_kv_cache_dtype(shelf::kernel::KVCacheDType dtype,
 
 bool resolve_post_thinking_options(const ComputeOptions& opt,
                                    uint32_t vocab_size,
-                                   shelf::runtime::PostThinkingSampling& out,
+                                   shelf::scheduling::PostThinkingSampling& out,
                                    std::string& error);
 
 using ::shelf::io::read_input_ids;

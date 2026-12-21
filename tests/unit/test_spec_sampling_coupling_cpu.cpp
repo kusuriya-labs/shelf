@@ -1,5 +1,5 @@
 #include <shelf/runtime/dflash2/dflash2_tree.h>
-#include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec/spec_decode.h>
 #include <shelf/runtime/spec_sampling_coupling.h>
 
 #include <algorithm>

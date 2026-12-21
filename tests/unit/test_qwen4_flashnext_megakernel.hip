@@ -22,9 +22,13 @@
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/program/device_program.h>
-#include <shelf/runtime/gdn_spec_history.h>
-#include <shelf/runtime/scheduling_types.h>
-#include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
+#include <shelf/runtime/spec/spec_verify_options.h>
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>

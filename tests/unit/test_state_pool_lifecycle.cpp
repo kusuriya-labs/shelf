@@ -1,5 +1,11 @@
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/runtime/tp/sequence_mirrors.h>
@@ -22,16 +28,16 @@
 #include <utility>
 #include <vector>
 
-static_assert(std::is_same_v<shelf::runtime::PageId, shelf::state::PageId>);
-static_assert(std::is_same_v<shelf::runtime::SequenceSlotId, shelf::state::SequenceSlotId>);
-static_assert(shelf::runtime::PageId{42} == 42);
-static_assert(shelf::runtime::SequenceSlotId{7} == 7);
-static_assert(std::is_unsigned_v<shelf::runtime::PageId>);
-static_assert(std::is_unsigned_v<shelf::runtime::SequenceSlotId>);
-static_assert(shelf::runtime::kInvalidPageId == std::numeric_limits<shelf::runtime::PageId>::max());
-static_assert(shelf::runtime::kInvalidSlot == std::numeric_limits<shelf::runtime::SequenceSlotId>::max());
-static_assert(shelf::runtime::kInvalidPageId != 0);
-static_assert(shelf::runtime::kInvalidSlot != 0);
+static_assert(std::is_same_v<shelf::state::PageId, shelf::state::PageId>);
+static_assert(std::is_same_v<shelf::state::SequenceSlotId, shelf::state::SequenceSlotId>);
+static_assert(shelf::state::PageId{42} == 42);
+static_assert(shelf::state::SequenceSlotId{7} == 7);
+static_assert(std::is_unsigned_v<shelf::state::PageId>);
+static_assert(std::is_unsigned_v<shelf::state::SequenceSlotId>);
+static_assert(shelf::state::kInvalidPageId == std::numeric_limits<shelf::state::PageId>::max());
+static_assert(shelf::state::kInvalidSlot == std::numeric_limits<shelf::state::SequenceSlotId>::max());
+static_assert(shelf::state::kInvalidPageId != 0);
+static_assert(shelf::state::kInvalidSlot != 0);
 
 namespace {
 using namespace shelf;
@@ -182,7 +188,7 @@ public:
         if (std::exchange(fail_release, false)) return Status::invalid_state("mirror release", __FILE__, __LINE__);
         return Status::make_ok();
     }
-    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch& batch) override {
+    Result<runtime::BatchExecutionOutput> on_execute(const scheduling::ScheduledBatch& batch) override {
         runtime::BatchExecutionOutput out;
         for (const auto& req : batch.requests) {
             auto st = reserve_sequence_append(*req.sequence, req.num_tokens, nullptr);
@@ -194,7 +200,7 @@ public:
         out.sampled_tokens = sampled;
         return out;
     }
-    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch& batch,
+    Result<runtime::BatchExecutionOutput> on_execute(const scheduling::ScheduledBatch& batch,
                                                        const runtime::ExecuteBatchOptions*) override {
         return on_execute(batch);
     }

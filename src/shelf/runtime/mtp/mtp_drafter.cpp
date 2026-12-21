@@ -11,8 +11,8 @@
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
-#include <shelf/runtime/spec_decode.h>
-#include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/spec/spec_decode.h>
+#include <shelf/runtime/spec/spec_verify_options.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/runtime/kv_pages.h>
 #include <shelf/runtime/logit_bias.h>
@@ -1469,7 +1469,7 @@ Result<PendingBatch> submit_mtp_forward_tokens(
     MtpDrafter& drafter,
     const int32_t* token_ptr,
     uint32_t rows,
-    ::shelf::runtime::TokenIdsLocation token_location,
+    ::shelf::scheduling::TokenIdsLocation token_location,
     uint32_t prefix,
     bool compute_logits,
     hipStream_t stream,
@@ -1512,7 +1512,7 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
     MtpDrafter& drafter,
     const int32_t* token_ptr,
     uint32_t rows,
-    ::shelf::runtime::TokenIdsLocation token_location,
+    ::shelf::scheduling::TokenIdsLocation token_location,
     uint32_t prefix,
     bool compute_logits,
     hipStream_t stream,
@@ -1610,7 +1610,7 @@ Result<BatchExecutionOutput> run_mtp_forward(MtpDrafter& drafter,
                                              uint64_t draft_sampling_index = 0u) {
     return run_mtp_forward_tokens(
         drafter, tokens.data(), static_cast<uint32_t>(tokens.size()),
-        ::shelf::runtime::TokenIdsLocation::Host, prefix, compute_logits, stream,
+        ::shelf::scheduling::TokenIdsLocation::Host, prefix, compute_logits, stream,
         draft_sampling, draft_sampling_index);
 }
 
@@ -3610,8 +3610,8 @@ Status run_multi_rank_async_draft_pipeline(const MultiRankAsyncDraftPlan& plan) 
             ScheduledBatch batch{};
             batch.token_ids = (depth == 0u) ? plan.d0_tokens : rv.step_tokens_dev;
             batch.token_ids_location = (depth == 0u)
-                ? ::shelf::runtime::TokenIdsLocation::Host
-                : ::shelf::runtime::TokenIdsLocation::Device;
+                ? ::shelf::scheduling::TokenIdsLocation::Host
+                : ::shelf::scheduling::TokenIdsLocation::Device;
             batch.requests = reqs;
             batch.num_tokens = token_count;
             batch.num_requests = plan.active_count;
@@ -3913,7 +3913,7 @@ Result<MtpDraftResult> mtp_draft(
         };
         auto first_pending = submit_mtp_forward_tokens(
             drafter, first_pass.data(), prefix_rows,
-            ::shelf::runtime::TokenIdsLocation::Host, drafter.last_position, true,
+            ::shelf::scheduling::TokenIdsLocation::Host, drafter.last_position, true,
             stream, 0u, draft_sampling_ptr,
             coupled_draft ? spec_step_sample_index(drafter.sample_index, 0u) : 0u);
         if (!first_pending.ok()) {
@@ -3974,7 +3974,7 @@ Result<MtpDraftResult> mtp_draft(
             for (uint32_t i = 1u; i < drafts; ++i) {
                 const uint32_t slot_idx = i & 1u;
                 auto step_pending = submit_mtp_forward_tokens(
-                    drafter, step_dev, 1u, ::shelf::runtime::TokenIdsLocation::Device,
+                    drafter, step_dev, 1u, ::shelf::scheduling::TokenIdsLocation::Device,
                     position + i - 1u, true, stream, slot_idx, draft_sampling_ptr,
                     coupled_draft ? spec_step_sample_index(drafter.sample_index, i) : 0u);
                 if (!step_pending.ok()) return step_pending.status();
@@ -4072,7 +4072,7 @@ Result<MtpDraftResult> mtp_draft(
         capture_mtp_draft_boundary(drafter, boundary, position, page_tokens, stream);
         for (uint32_t i = 1u; i < drafts; ++i) {
             auto step = run_mtp_forward_tokens(
-                drafter, step_dev, 1u, ::shelf::runtime::TokenIdsLocation::Device,
+                drafter, step_dev, 1u, ::shelf::scheduling::TokenIdsLocation::Device,
                 position + i - 1u, true, stream, draft_sampling_ptr,
                 coupled_draft ? spec_step_sample_index(drafter.sample_index, i) : 0u);
             if (!step.ok()) return step.status();
@@ -5336,7 +5336,7 @@ Status mtp_draft_batch(
     auto build_depth_batch = [&](const std::vector<std::size_t>& depth_active,
                                  const int32_t* token_ptr,
                                  uint32_t token_count,
-                                 ::shelf::runtime::TokenIdsLocation token_location,
+                                 ::shelf::scheduling::TokenIdsLocation token_location,
                                  const std::vector<uint32_t>& depth_row_counts,
                                  const std::vector<uint32_t>& depth_prefixes,
                                  bool force_prefill,
@@ -5447,7 +5447,7 @@ Status mtp_draft_batch(
     auto submit_depth = [&](const std::vector<std::size_t>& depth_active,
                             const int32_t* token_ptr,
                             uint32_t token_count,
-                            ::shelf::runtime::TokenIdsLocation token_location,
+                            ::shelf::scheduling::TokenIdsLocation token_location,
                             const std::vector<uint32_t>& depth_row_counts,
                             const std::vector<uint32_t>& depth_prefixes,
                             bool force_prefill,
@@ -5466,7 +5466,7 @@ Status mtp_draft_batch(
     auto execute_depth = [&](const std::vector<std::size_t>& depth_active,
                              const int32_t* token_ptr,
                              uint32_t token_count,
-                             ::shelf::runtime::TokenIdsLocation token_location,
+                             ::shelf::scheduling::TokenIdsLocation token_location,
                              const std::vector<uint32_t>& depth_row_counts,
                              const std::vector<uint32_t>& depth_prefixes,
                              bool force_prefill,
@@ -5665,7 +5665,7 @@ Status mtp_draft_batch(
         };
         auto first_pending = submit_depth(
             active, tokens.data(), static_cast<uint32_t>(tokens.size()),
-            ::shelf::runtime::TokenIdsLocation::Host, row_counts, prefixes,
+            ::shelf::scheduling::TokenIdsLocation::Host, row_counts, prefixes,
             !all_single_row, true, 0u, 0u);
         if (!first_pending.ok()) {
             (void)hipStreamSynchronize(stream);
@@ -5764,7 +5764,7 @@ Status mtp_draft_batch(
                 }
                 auto depth_pending = submit_depth(
                     active, step_dev, static_cast<uint32_t>(active.size()),
-                    ::shelf::runtime::TokenIdsLocation::Device, row_counts, prefixes,
+                    ::shelf::scheduling::TokenIdsLocation::Device, row_counts, prefixes,
                     false, true, slot_idx, depth);
                 if (!depth_pending.ok()) return depth_pending.status();
                 ++draft_forwards;
@@ -5862,7 +5862,7 @@ Status mtp_draft_batch(
     }
     auto first = execute_depth(
         active, tokens.data(), static_cast<uint32_t>(tokens.size()),
-        ::shelf::runtime::TokenIdsLocation::Host, row_counts, prefixes, !all_single_row,
+        ::shelf::scheduling::TokenIdsLocation::Host, row_counts, prefixes, !all_single_row,
         !all_precomputed);
     if (!first.ok()) return first.status();
     ++draft_forwards;
@@ -5917,7 +5917,7 @@ Status mtp_draft_batch(
                 }
                 auto sampled = execute_depth(
                     active, step_dev, static_cast<uint32_t>(active.size()),
-                    ::shelf::runtime::TokenIdsLocation::Device, row_counts, prefixes, false, true,
+                    ::shelf::scheduling::TokenIdsLocation::Device, row_counts, prefixes, false, true,
                     depth);
                 if (!sampled.ok()) return sampled.status();
                 ++draft_forwards;
@@ -6017,7 +6017,7 @@ Status mtp_draft_batch(
             }
             auto sampled_out = execute_depth(
                 active, tokens.data(), static_cast<uint32_t>(tokens.size()),
-                ::shelf::runtime::TokenIdsLocation::Host, row_counts, prefixes, false, true,
+                ::shelf::scheduling::TokenIdsLocation::Host, row_counts, prefixes, false, true,
                 depth);
             if (!sampled_out.ok()) return sampled_out.status();
             ++draft_forwards;
@@ -6165,7 +6165,7 @@ Result<MtpSpecBatchOutput> mtp_verify_wavefront(
 
             ScheduledBatch batch;
             batch.token_ids = token_ids.data();
-            batch.token_ids_location = ::shelf::runtime::TokenIdsLocation::Host;
+            batch.token_ids_location = ::shelf::scheduling::TokenIdsLocation::Host;
             batch.requests = requests;
             batch.num_tokens = static_cast<uint32_t>(token_ids.size());
             batch.num_requests = static_cast<uint32_t>(requests.size());
@@ -6667,7 +6667,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
 
         ScheduledBatch batch;
         batch.token_ids = token_ids.data();
-        batch.token_ids_location = ::shelf::runtime::TokenIdsLocation::Host;
+        batch.token_ids_location = ::shelf::scheduling::TokenIdsLocation::Host;
         batch.requests = requests;
         batch.num_tokens = chunk_rows;
         batch.num_requests = static_cast<uint32_t>(requests.size());
@@ -7204,7 +7204,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
             }
             ScheduledBatch batch;
             batch.token_ids = token_ids.data();
-            batch.token_ids_location = ::shelf::runtime::TokenIdsLocation::Host;
+            batch.token_ids_location = ::shelf::scheduling::TokenIdsLocation::Host;
             batch.requests = requests;
             batch.num_tokens = n;
             batch.num_requests = n;
@@ -7523,7 +7523,7 @@ ScheduledBatch make_single_request_batch(
     bool speculative_verify,
     const SamplingConfig* sampling,
     uint64_t sampling_index,
-    ::shelf::runtime::TokenIdsLocation token_location) {
+    ::shelf::scheduling::TokenIdsLocation token_location) {
     ScheduledRequest request;
     request.sequence = &sequence;
     request.handle = sequence.request_handle();

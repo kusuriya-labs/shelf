@@ -4,7 +4,7 @@
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/logical_names.h>
 #include <shelf/models/common/qwen_hybrid/tensor_partition.h>
-#include <shelf/runtime/parallel/parallel_topology.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 #include <shelf/weights/tensor_partition.h>
 
 #include <cstdint>

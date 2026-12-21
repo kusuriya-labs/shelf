@@ -26,7 +26,7 @@
 #include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/spec/spec_decode.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <algorithm>
@@ -1200,7 +1200,7 @@ Status ComputeSession::initialize_parallel_requests() {
 Result<uint64_t> ComputeSession::submit(
     std::vector<int32_t> input_ids,
     uint32_t max_new_tokens,
-    const runtime::SamplingConfig& sampling) {
+    const scheduling::SamplingConfig& sampling) {
     return submit(std::move(input_ids), max_new_tokens, sampling,
                   runtime::ThinkingBudget{});
 }
@@ -1208,9 +1208,9 @@ Result<uint64_t> ComputeSession::submit(
 Result<uint64_t> ComputeSession::submit(
     std::vector<int32_t> input_ids,
     uint32_t max_new_tokens,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     const runtime::ThinkingBudget& thinking,
-    const runtime::PostThinkingSampling& post_thinking) {
+    const scheduling::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
     runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
@@ -1230,9 +1230,9 @@ Result<uint64_t> ComputeSession::submit(
 
 Result<uint64_t> ComputeSession::submit_unconstrained_decode(
     std::vector<int32_t> input_ids, uint32_t max_new_tokens,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     const runtime::ThinkingBudget& thinking,
-    const runtime::PostThinkingSampling& post_thinking) {
+    const scheduling::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
     runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
@@ -1254,9 +1254,9 @@ Status ComputeSession::set_token_bitmask(uint64_t id, const uint32_t* mask,
 
 Result<uint64_t> ComputeSession::submit_structured_dflash(
     std::vector<int32_t> input_ids, uint32_t max_new_tokens,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     const runtime::ThinkingBudget& thinking,
-    const runtime::PostThinkingSampling& post_thinking) {
+    const scheduling::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
     runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
@@ -1577,7 +1577,7 @@ std::string ComputeSession::prefix_cache_error() const {
     return impl_->prefix_cache_error_;
 }
 
-runtime::KVCapacitySnapshot ComputeSession::kv_capacity_snapshot() const {
+scheduling::KVCapacitySnapshot ComputeSession::kv_capacity_snapshot() const {
     if (impl_->batcher_ == nullptr) {
         return {};
     }

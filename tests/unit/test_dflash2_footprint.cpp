@@ -1,4 +1,4 @@
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 

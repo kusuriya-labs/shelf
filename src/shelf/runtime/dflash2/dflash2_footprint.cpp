@@ -1,8 +1,8 @@
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
 
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
-#include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
+#include <shelf/runtime/spec/spec_decode.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>

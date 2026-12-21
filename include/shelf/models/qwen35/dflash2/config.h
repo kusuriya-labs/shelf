@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 
 namespace shelf::qwen35::dflash2 {
 

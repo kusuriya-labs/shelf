@@ -40,7 +40,7 @@ using shelf::runtime::KvTierAdapter;
 using shelf::runtime::KvTierAdapterConfig;
 using shelf::runtime::KvTierStats;
 using shelf::runtime::RequestState;
-using shelf::runtime::SamplingConfig;
+using shelf::scheduling::SamplingConfig;
 
 constexpr uint32_t kPageTokens = 16u;
 

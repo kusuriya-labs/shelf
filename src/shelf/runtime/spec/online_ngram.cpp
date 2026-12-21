@@ -1,4 +1,4 @@
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/online_ngram.h>
 
 #include <shelf/runtime/dflash2/dflash2_tree_budget.h>
 #include <shelf/kernels/optimized/linear/config.h>

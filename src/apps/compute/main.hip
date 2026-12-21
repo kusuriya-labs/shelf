@@ -12,8 +12,8 @@
 #include <string_view>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/memory_plan.h>
 
 #include <algorithm>
@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
     if (opt.parallel_auto) {
         fprintf(stderr, "AUTO_PARALLEL: devices=%zu tp=%lu\n", opt.devices.size(), opt.tp);
     }
-    shelf::runtime::PostThinkingSampling post_thinking{};
+    shelf::scheduling::PostThinkingSampling post_thinking{};
     std::string post_error;
     if (!shelf::app::resolve_post_thinking_options(opt, 0u, post_thinking, post_error)) {
         fprintf(stderr, "invalid post-thinking option: %s\n", post_error.c_str());
@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
         return shelf::app::kComputeParseError;
     }
     if (post_thinking.enabled) {
-        const auto status = shelf::runtime::validate_post_thinking_sampling(
+        const auto status = shelf::scheduling::validate_post_thinking_sampling(
             post_thinking, runtime->model_info().vocab_size);
         if (!status.ok()) {
             fprintf(stderr, "invalid post-thinking option: %s\n", status.message().c_str());

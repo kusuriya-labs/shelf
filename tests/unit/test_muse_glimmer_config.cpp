@@ -5,7 +5,7 @@
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/dflash2/weights.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include "support/temp_dir.h"
 
 #include <cmath>

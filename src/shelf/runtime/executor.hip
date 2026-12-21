@@ -80,7 +80,7 @@ void poison_if_current(
 constexpr uint32_t kHostExternalCapacity = 16u;
 static_assert(4u + kMaxTargetHiddenTaps <= kHostExternalCapacity,
               "host external output capacity must cover the fixed outputs plus taps");
-static_assert(kHostExternalCapacity <= runtime::kHostExternalValueCapacity,
+static_assert(kHostExternalCapacity <= execution::kHostExternalValueCapacity,
               "host execution context must own storage for every host external value");
 
 TpFineGrainedP2PView custom_decode_peer_view(const Executor& executor) noexcept {
@@ -109,7 +109,7 @@ Status build_host_execution_context(
     const ExecuteBatchOptions& options,
     bool stochastic_topk_eligible,
     uint32_t stochastic_top_k,
-    runtime::HostExecutionContext& ctx) {
+    execution::HostExecutionContext& ctx) {
     if (status_ptr == nullptr) {
         return Status::invalid_argument("status pointer must be non-null", __FILE__, __LINE__);
     }
@@ -276,14 +276,14 @@ Status build_host_execution_context(
     ctx.scratch_floats = static_cast<uint32_t>(kScratchFloats);
     const uint64_t attn_partial_offset =
         (scratch_offset + kScratchFloats * sizeof(float) + 255ull) & ~255ull;
-    if (attn_partial_offset + runtime::kDecodeAttnPartialBytes >
+    if (attn_partial_offset + execution::kDecodeAttnPartialBytes >
         executor.execution_workspace.allocation_bytes()) {
         return Status::insufficient_memory("execution workspace too small for attention partials",
                                            __FILE__, __LINE__);
     }
     ctx.decode_attn_partials = ws_base + attn_partial_offset;
-    ctx.decode_attn_partial_bytes = static_cast<uint32_t>(runtime::kDecodeAttnPartialBytes);
-    uint64_t qsa_end = (attn_partial_offset + runtime::kDecodeAttnPartialBytes + 255ull) & ~255ull;
+    ctx.decode_attn_partial_bytes = static_cast<uint32_t>(execution::kDecodeAttnPartialBytes);
+    uint64_t qsa_end = (attn_partial_offset + execution::kDecodeAttnPartialBytes + 255ull) & ~255ull;
     if (program_needs_qsa_workspace(program)) {
         const uint64_t workspace_bytes = executor.execution_workspace.allocation_bytes();
         const uint64_t score_bytes =
@@ -387,7 +387,7 @@ Status build_host_execution_context(
          oi < executor.layer_override_value_ids.size() &&
          oi < sizeof(ctx.layer_override_storage) / sizeof(ctx.layer_override_storage[0]);
          ++oi) {
-        ctx.layer_override_storage[oi] = runtime::LayerInputOverride{
+        ctx.layer_override_storage[oi] = execution::LayerInputOverride{
             ::shelf::runtime::ValueId{executor.layer_override_value_ids[oi]},
             executor.layer_override_host[oi].data(),
             executor.layer_override_rows[oi],
@@ -522,7 +522,7 @@ static uint32_t tp_segment_graph_verify_max_rows() {
 Status launch_program_run(
     Executor& executor,
     const ::shelf::runtime::Program& program,
-    runtime::HostExecutionContext& ctx,
+    execution::HostExecutionContext& ctx,
     hipStream_t stream,
     uint32_t dispatch_count, bool& model_started, bool poison_workspace) {
     if (ctx.error_word == nullptr) {
@@ -623,7 +623,7 @@ Status launch_program_run(
             tp_mega_ran = result.value();
         }
         if (!tp_mega_ran || tp_tail_begin < dispatch_count) {
-            run = runtime::execute_program_tp_ranges(
+            run = execution::execute_program_tp_ranges(
                 program, ctx, stream, executor.tp_schedules[program_index],
                 executor.tp_barrier, executor.tp_rank,
                 tp_mega_ran ? tp_tail_begin : 0u);
@@ -639,7 +639,7 @@ Status launch_program_run(
             launched = result.value();
         }
         if (!launched && ctx.mcu_mtp_tail == nullptr)
-            run = runtime::execute_program_range(program, ctx, stream, 0u, dispatch_count);
+            run = execution::execute_program_range(program, ctx, stream, 0u, dispatch_count);
     }
     if (dump_layers) ctx.value_trace = nullptr;
     return run;
@@ -816,7 +816,7 @@ static bool attention_plan_key_for(
             outputs[i] = executor.dflash_target_hidden[tap].data<void>();
         }
     }
-    runtime::HostExecutionContext ctx{};
+    execution::HostExecutionContext ctx{};
     ctx.model_state = executor.host_model_state;
     ctx.state_views = executor.host_model_state.state_table;
     ctx.workspace = executor.execution_workspace.data<uint8_t>();
@@ -827,7 +827,7 @@ static bool attention_plan_key_for(
     ctx.row_sequence_slots = executor.batch_context_storage.row_sequence_slots.data<uint32_t>();
     ctx.row_positions = executor.batch_context_storage.row_positions.data<uint32_t>();
     ctx.decode_attn_partials = executor.execution_workspace.data<uint8_t>();
-    ctx.decode_attn_partial_bytes = static_cast<uint32_t>(runtime::kDecodeAttnPartialBytes);
+    ctx.decode_attn_partial_bytes = static_cast<uint32_t>(execution::kDecodeAttnPartialBytes);
     ctx.actual_rows = actual_rows;
     ctx.num_requests = num_requests;
     ctx.num_verify_requests = num_verify_requests;
@@ -837,7 +837,7 @@ static bool attention_plan_key_for(
     ctx.cvec = executor.cvec_device.view();
     uint32_t key = 0u;
     for (size_t k = 0; k < seen_count; ++k) {
-        auto sig = runtime::paged_attention_plan_signature(
+        auto sig = execution::paged_attention_plan_signature(
             program, attention_indices[k], ctx, use_prefill);
         if (!sig.ok()) return false;
         key = k == 0u ? sig.value() : (key ^ (sig.value() * 2654435761u + static_cast<uint32_t>(k)));
@@ -947,7 +947,7 @@ Result<PendingBatch> submit_co_batch(
         staging[i].compute_logits = req.compute_logits ? 1 : 0;
         staging[i].sampling = ::shelf::runtime::DeviceSamplingParams{};
         if (req.compute_logits) {
-            const runtime::SamplingRequest sampling = runtime::make_sampling_request(
+            const scheduling::SamplingRequest sampling = scheduling::make_sampling_request(
                 req.sampling, req.sample, req.sampling_index);
             staging[i].sampling.token_bitmask = req.token_bitmask;
             staging[i].sampling.token_bitmask_row_stride = req.token_bitmask_row_stride;
@@ -965,8 +965,8 @@ Result<PendingBatch> submit_co_batch(
             staging[i].output_count = static_cast<uint16_t>(oc);
             staging[i].output_index = output_count;
             output_count += oc;
-            if (sampling.mode != runtime::SamplingMode::None) sampled_count += oc;
-            if (sampling.mode == runtime::SamplingMode::Stochastic) stochastic_count += oc;
+            if (sampling.mode != scheduling::SamplingMode::None) sampled_count += oc;
+            if (sampling.mode == scheduling::SamplingMode::Stochastic) stochastic_count += oc;
         } else {
             staging[i].output_count = 0u;
             staging[i].output_index = 0xFFFFFFFFu;
@@ -1149,7 +1149,7 @@ Result<PendingBatch> submit_co_batch(
         for (uint32_t i = 0u; i < R && ok; ++i) {
             if (staging[i].output_count == 0u) continue;
             if (staging[i].sampling.mode !=
-                static_cast<uint8_t>(runtime::SamplingMode::Stochastic)) {
+                static_cast<uint8_t>(scheduling::SamplingMode::Stochastic)) {
                 ok = false;
                 break;
             }
@@ -1401,7 +1401,7 @@ Result<PendingBatch> submit_co_batch(
             "execution status buffer not allocated", __FILE__, __LINE__));
     }
 
-    runtime::HostExecutionContext ctx{};
+    execution::HostExecutionContext ctx{};
     {
         const Status ctx_status = build_host_execution_context(
             executor, *program, status_ptr, N, prep.num_outputs,
@@ -1573,14 +1573,14 @@ Result<PendingBatch> submit_co_batch(
     };
     if (executor.config.pipeline_draft_depths) stage_host_inputs();
     const uint32_t live_ext_in_count =
-        std::min<uint32_t>(ctx.external_input_count, ::shelf::runtime::kHostExternalValueCapacity);
+        std::min<uint32_t>(ctx.external_input_count, ::shelf::execution::kHostExternalValueCapacity);
     const uint32_t live_ext_out_count =
-        std::min<uint32_t>(ctx.external_output_count, ::shelf::runtime::kHostExternalValueCapacity);
-    std::array<const void*, ::shelf::runtime::kHostExternalValueCapacity> live_ext_in_ptrs{};
+        std::min<uint32_t>(ctx.external_output_count, ::shelf::execution::kHostExternalValueCapacity);
+    std::array<const void*, ::shelf::execution::kHostExternalValueCapacity> live_ext_in_ptrs{};
     for (uint32_t i = 0u; i < live_ext_in_count; ++i) {
         live_ext_in_ptrs[i] = ctx.external_input_storage[i];
     }
-    std::array<const void*, ::shelf::runtime::kHostExternalValueCapacity> live_ext_out_ptrs{};
+    std::array<const void*, ::shelf::execution::kHostExternalValueCapacity> live_ext_out_ptrs{};
     for (uint32_t i = 0u; i < live_ext_out_count; ++i) {
         live_ext_out_ptrs[i] = ctx.external_output_storage[i];
     }
@@ -1667,7 +1667,7 @@ Result<PendingBatch> submit_co_batch(
     const bool use_batch_graph_cache =
         !dflash_verify &&
         (R > 1u || sslot != 0u ||
-         batch.token_ids_location == ::shelf::runtime::TokenIdsLocation::Device ||
+         batch.token_ids_location == ::shelf::scheduling::TokenIdsLocation::Device ||
          ((verify_graph || prefill_graph) && options.use_verify_graph));
     const auto& custom_decode = executor.config.custom_decode;
     const bool restrict_single_decode = custom_decode.restrict_graph_to_single_decode;
@@ -1725,7 +1725,7 @@ Result<PendingBatch> submit_co_batch(
     const auto live_stage_key = ::shelf::execution::qsa_two_stage_graph_key(ctx);
     const void* const live_kv_pool_ptr = snapshot_kv_pool_ptr();
     const void* const live_ple_conv_base = ctx.model_state.ple_conv.base;
-    std::array<uint64_t, ::shelf::runtime::kHostExternalValueCapacity> live_ext_in_bytes{};
+    std::array<uint64_t, ::shelf::execution::kHostExternalValueCapacity> live_ext_in_bytes{};
     for (uint32_t i = 0; i < live_ext_in_count; ++i) {
         if (i == 0u) {
             live_ext_in_bytes[i] = static_cast<uint64_t>(executor.batch_context_storage.token_ids.allocation_bytes());
@@ -1735,7 +1735,7 @@ Result<PendingBatch> submit_co_batch(
             live_ext_in_bytes[i] = static_cast<uint64_t>(executor.input_mask.allocation_bytes());
         }
     }
-    std::array<uint64_t, ::shelf::runtime::kHostExternalValueCapacity> live_ext_out_bytes{};
+    std::array<uint64_t, ::shelf::execution::kHostExternalValueCapacity> live_ext_out_bytes{};
     for (uint32_t i = 0; i < live_ext_out_count; ++i) {
         if (i == 0u) {
             live_ext_out_bytes[i] = static_cast<uint64_t>(executor.output_hidden.allocation_bytes());
@@ -1942,7 +1942,7 @@ Result<PendingBatch> submit_co_batch(
     if (graph_active) {
         const bool attn_use_prefill =
             exec_role == ::shelf::runtime::ExecutionRole::Prefill && R == 1u &&
-            N >= runtime::kPagedAttentionPrefillMinRows;
+            N >= execution::kPagedAttentionPrefillMinRows;
         if (!attention_plan_key_for(
                 executor, *program, N, R, max_visible_tokens, attn_use_prefill,
                 (verify_graph && !tree_batch) ? num_verify : 0u,
@@ -3714,7 +3714,7 @@ Result<ExecutorPlan> plan_executor(
     plan.max_program_workspace_bytes = max_workspace_bytes;
     plan.max_staging_bytes = max_staging_bytes;
     plan.exec_workspace_bytes =
-        max_workspace_bytes + kScratchBytes + runtime::kDecodeAttnPartialBytes +
+        max_workspace_bytes + kScratchBytes + execution::kDecodeAttnPartialBytes +
         (exl3_workspace
              ? exl3_workspace_bytes(Npad, config.exl3_linear_shape).total()
              : 0u) +
@@ -4329,7 +4329,7 @@ Result<Executor> create_executor_from_plan(
             }
         }
 
-        auto wtable_res = runtime::upload_host_weight_table(
+        auto wtable_res = execution::upload_host_weight_table(
             weight_view, &ex.host_weight_table, upload_stream);
         if (!wtable_res.ok()) {
             shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
@@ -4337,7 +4337,7 @@ Result<Executor> create_executor_from_plan(
         }
 
         {
-            auto pres = runtime::upload_host_parameter_table(
+            auto pres = execution::upload_host_parameter_table(
                 pview, &ex.host_parameter_table, upload_stream);
             if (!pres.ok()) {
                 if (ex.host_weight_table != nullptr) {

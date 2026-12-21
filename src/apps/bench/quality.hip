@@ -13,10 +13,20 @@
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <hip/hip_runtime.h>
@@ -440,7 +450,7 @@ int run_quality_with_runtime(const QualityOptions& opts,
     hipError_t hip_err = hipSuccess;
     while (processed < plan.context) {
         const uint32_t chunk_len = std::min(chunk, plan.context - processed);
-        std::vector<::shelf::runtime::ScheduledRequest> reqs(plan.batch_size);
+        std::vector<::shelf::scheduling::ScheduledRequest> reqs(plan.batch_size);
         std::vector<int32_t> token_ids;
         token_ids.reserve(static_cast<size_t>(plan.batch_size) * chunk_len);
         for (uint32_t i = 0; i < plan.batch_size; ++i) {
@@ -458,7 +468,7 @@ int run_quality_with_runtime(const QualityOptions& opts,
                              plan.corpus.begin() + processed,
                              plan.corpus.begin() + processed + chunk_len);
         }
-        ::shelf::runtime::ScheduledBatch batch;
+        ::shelf::scheduling::ScheduledBatch batch;
         batch.token_ids = token_ids.data();
         batch.requests = reqs;
         batch.num_tokens = chunk_len * plan.batch_size;
@@ -572,7 +582,7 @@ int run_quality_with_runtime(const QualityOptions& opts,
         const int32_t feed_token = plan.corpus[feed_index];
         const int32_t target = plan.corpus[feed_index + 1u];
         std::vector<int32_t> token_ids(plan.batch_size, feed_token);
-        std::vector<::shelf::runtime::ScheduledRequest> reqs(plan.batch_size);
+        std::vector<::shelf::scheduling::ScheduledRequest> reqs(plan.batch_size);
         for (uint32_t i = 0; i < plan.batch_size; ++i) {
             auto& req = reqs[i];
             req.sequence = &sequences[i];
@@ -584,7 +594,7 @@ int run_quality_with_runtime(const QualityOptions& opts,
             req.compute_logits = true;
             req.sample = false;
         }
-        ::shelf::runtime::ScheduledBatch batch;
+        ::shelf::scheduling::ScheduledBatch batch;
         batch.token_ids = token_ids.data();
         batch.requests = reqs;
         batch.num_tokens = plan.batch_size;

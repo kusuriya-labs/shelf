@@ -1,5 +1,5 @@
 #include <shelf/models/common/qwen_hybrid/tensor_parallel_context.h>
-#include <shelf/runtime/parallel/parallel_topology.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 
 namespace shelf {
 namespace qwen_hybrid {

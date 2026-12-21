@@ -1,12 +1,22 @@
 #pragma once
 
-#include <shelf/runtime/state_types.h>
-#include <shelf/runtime/scheduling_types.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
 #include <shelf/runtime/speculative_budget.h>
 #include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/core/status.h>
 #include <hip/hip_runtime.h>
@@ -136,7 +146,7 @@ struct RuntimeRequest {
     JaLangMixRequestState langmix{};
 
     std::string error_message;
-    PostThinkingSamplingState post_thinking{};
+    scheduling::PostThinkingSamplingState post_thinking{};
 };
 
 Status admit_request(

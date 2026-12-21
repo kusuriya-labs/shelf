@@ -24,7 +24,18 @@
 #include <shelf/kernels/optimized/linear/fp8.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
-#include <shelf/runtime/selector_types.h>
+#include <shelf/inference/execution/selectors/elementwise_selector.h>
+#include <shelf/inference/execution/selectors/embedding_selector.h>
+#include <shelf/inference/execution/selectors/gdn_conv_selector.h>
+#include <shelf/inference/execution/selectors/gdn_recurrence_selector.h>
+#include <shelf/inference/execution/selectors/kv_append_selector.h>
+#include <shelf/inference/execution/selectors/l2_normalize_selector.h>
+#include <shelf/inference/execution/selectors/linear_selector.h>
+#include <shelf/inference/execution/selectors/paged_attention_selector.h>
+#include <shelf/inference/execution/selectors/rmsnorm_selector.h>
+#include <shelf/inference/execution/selectors/rope_selector.h>
+#include <shelf/inference/execution/selectors/sampling_selector.h>
+#include <shelf/inference/execution/selectors/selector_limits.h>
 #include <cstdint>
 #include <atomic>
 

@@ -2,8 +2,11 @@
 
 #include <shelf/core/status.h>
 #include <shelf/runtime/runtime_request.h>
-#include <shelf/runtime/scheduling_types.h>
-
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <cstdint>
 #include <string>
 #include <vector>

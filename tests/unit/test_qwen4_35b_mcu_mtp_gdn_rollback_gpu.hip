@@ -19,7 +19,7 @@
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/quantization/weight_format.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/gdn_spec_history.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>

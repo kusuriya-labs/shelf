@@ -144,7 +144,7 @@ struct PendingRequest {
     std::string mm_payload_path;
     std::uint32_t max_new = 32u;
     bool ignore_eos = false;
-    runtime::SamplingConfig sampling{};
+    scheduling::SamplingConfig sampling{};
     runtime::ThinkingBudget thinking{};
     scheduling::PostThinkingSampling post{};
     bool grammar = false;
@@ -1005,7 +1005,7 @@ int compute(int argc, char** argv) {
     std::uint32_t max_concurrent_requests = 1u;
     std::uint32_t new_tokens = 32u;
     float arena_gib = 0.0f;
-    runtime::SamplingConfig sc{};
+    scheduling::SamplingConfig sc{};
     sc.temperature = 0.0f;
     sc.top_p = 1.0f;
     sc.min_p = 0.005f;

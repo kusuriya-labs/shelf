@@ -5,8 +5,8 @@
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/inference/state/state_pool.h>
-#include <shelf/runtime/dflash2_spec_config.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/dflash2/dflash2_spec_config.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/weights/matrix_weight.h>
 #include <hip/hip_runtime.h>

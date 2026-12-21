@@ -1,6 +1,6 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/dflash2/context_state.h>
 #include <shelf/runtime/dflash2/executor.h>
 #include <shelf/runtime/dflash2/weights.h>

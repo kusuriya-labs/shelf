@@ -4,18 +4,18 @@
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
-#include <shelf/runtime/parallel/parallel_topology.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 #include <shelf/runtime/tp/tp_rank_model.h>
 #include <shelf/weights/model_load_options.h>
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/parallel/tensor_parallel_context.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/runtime/tp/tensor_parallel_context.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/local_runtime.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
-#include <shelf/runtime/dflash2_reserve.h>
-#include <shelf/runtime/dflash2_spec_config.h>
+#include <shelf/runtime/dflash2/dflash2_reserve.h>
+#include <shelf/runtime/dflash2/dflash2_spec_config.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/tp/tp_barrier_group.h>
 #include <shelf/runtime/tp/tp_transports.h>

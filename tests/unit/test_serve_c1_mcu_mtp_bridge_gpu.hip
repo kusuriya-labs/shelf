@@ -1683,7 +1683,7 @@ int main(int argc, char** argv) {
                 if (ctrl_res.ok()) {
                     auto serve = ctrl_res.release();
                     ServePrefillHooks hooks{};
-                    auto run_k4_req = [&](int64_t rid, const shelf::runtime::SamplingConfig& samp,
+                    auto run_k4_req = [&](int64_t rid, const shelf::scheduling::SamplingConfig& samp,
                                           uint32_t expected_width = 0u) {
                         std::unordered_map<int64_t, RequestRun> runs;
                         std::vector<ServeEvent> events;
@@ -1715,7 +1715,7 @@ int main(int argc, char** argv) {
                     };
 
                     const uint64_t r0 = serve->spec_stats().serve_mcu_mtp_rounds;
-                    shelf::runtime::SamplingConfig greedy_s{};
+                    shelf::scheduling::SamplingConfig greedy_s{};
                     greedy_s.temperature = 0.0f;
                     const auto g_out = run_k4_req(1101, greedy_s);
                     const uint64_t r1 = serve->spec_stats().serve_mcu_mtp_rounds;
@@ -1723,7 +1723,7 @@ int main(int argc, char** argv) {
                           "Scenario 11: K=4 MCU=2 greedy matches MCU=0 bit-exact with mcu_auto_rounds > 0");
                     check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 greedy zero leaks");
 
-                    shelf::runtime::SamplingConfig think_s{};
+                    shelf::scheduling::SamplingConfig think_s{};
                     think_s.temperature = 1.0f;
                     think_s.top_p = 0.95f;
                     think_s.top_k = 20u;
@@ -1738,7 +1738,7 @@ int main(int argc, char** argv) {
                           "Scenario 11: K=4 MCU=2 Gumbel-Max Thinking (T=1.0, top_k=20) fixed-seed deterministic with mcu_auto_rounds > 0");
                     check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 Thinking zero leaks");
 
-                    shelf::runtime::SamplingConfig nonthink_s{};
+                    shelf::scheduling::SamplingConfig nonthink_s{};
                     nonthink_s.temperature = 0.7f;
                     nonthink_s.top_p = 0.80f;
                     nonthink_s.top_k = 20u;

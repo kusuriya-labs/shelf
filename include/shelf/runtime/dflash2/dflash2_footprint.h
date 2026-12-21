@@ -1,9 +1,9 @@
 #pragma once
 
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/inference/state/gdn_state_pool.h>
-#include <shelf/runtime/dflash2_reserve.h>
+#include <shelf/runtime/dflash2/dflash2_reserve.h>
 
 #include <shelf/weights/matrix_weight.h>
 #include <cstddef>

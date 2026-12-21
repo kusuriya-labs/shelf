@@ -20,7 +20,13 @@
 #include <shelf/runtime/ple_prefetch_worker.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <algorithm>
@@ -338,11 +344,11 @@ struct MtpRequest {
     double prefill_ms = 0.0;
     bool stochastic = false;
     bool ignore_eos = false;
-    runtime::SamplingConfig base_sampling{};
+    scheduling::SamplingConfig base_sampling{};
     runtime::ThinkingBudget thinking{};
     bool thinking_closed = false;
     uint32_t soft_close_index = 0u;
-    runtime::PostThinkingSamplingState post_thinking{};
+    scheduling::PostThinkingSamplingState post_thinking{};
     runtime::OnlineNgramMatcher ngram{};
     runtime::JaLangMixRequestState langmix{};
     uint64_t admit_order = 0u;
@@ -391,9 +397,9 @@ struct MtpPendingPrefill {
     std::chrono::steady_clock::time_point prefill_started;
     double prefill_ms = 0.0;
     bool ignore_eos = false;
-    runtime::SamplingConfig base_sampling{};
+    scheduling::SamplingConfig base_sampling{};
     runtime::ThinkingBudget thinking{};
-    runtime::PostThinkingSamplingState post_thinking{};
+    scheduling::PostThinkingSamplingState post_thinking{};
     runtime::JaLangMixRequestState langmix{};
     runtime::OnlineNgramMatcher ngram{};
     MtpPrefillLog log{};
@@ -996,13 +1002,13 @@ struct ServeController::Impl {
                 : seq_res.status();
         }
         auto sequence = seq_res.release();
-        const runtime::SamplingConfig saved_sampling = drafter.sampling;
+        const scheduling::SamplingConfig saved_sampling = drafter.sampling;
         const int32_t dummy = target.model.geometry.vocab_size > 1u ? 1 : 0;
         const std::array<int32_t, 1> prompt{dummy};
         Status wst = shelf::state::reserve_sequence_append(sequence, 1u, state.stream());
         if (wst.ok()) {
-            std::vector<shelf::runtime::ScheduledRequest> scheduled;
-            runtime::SamplingConfig greedy{};
+            std::vector<shelf::scheduling::ScheduledRequest> scheduled;
+            scheduling::SamplingConfig greedy{};
             greedy.temperature = 0.0f;
             auto batch = shelf::runtime::detail::make_single_request_batch(
                 sequence, scheduled, prompt.data(), 1u, 0u, 1u, true, true,
@@ -1018,7 +1024,7 @@ struct ServeController::Impl {
             drafter.last_tokens.assign(1u, prompt[0]);
             drafter.last_position = 0u;
             drafter.last_hidden_offset = 0u;
-            drafter.sampling = runtime::SamplingConfig{};
+            drafter.sampling = scheduling::SamplingConfig{};
             drafter.sampling.temperature = 0.0f;
             auto run_warm_step = [&](uint32_t num_drafts, uint32_t rem,
                                      int32_t& pending_tok) -> Status {
@@ -1155,7 +1161,7 @@ struct ServeController::Impl {
 
         std::vector<PrefillItem> items;
         std::vector<int32_t> token_ids;
-        std::vector<shelf::runtime::ScheduledRequest> scheduled;
+        std::vector<shelf::scheduling::ScheduledRequest> scheduled;
         uint32_t budget_left = row_budget;
         uint32_t output_count = 0u;
 
@@ -1180,7 +1186,7 @@ struct ServeController::Impl {
             token_ids.insert(token_ids.end(),
                              req.input_tokens.begin() + req.processed_tokens,
                              req.input_tokens.begin() + end);
-            shelf::runtime::ScheduledRequest sr;
+            shelf::scheduling::ScheduledRequest sr;
             sr.sequence = req.sequence.get();
             sr.handle = req.sequence->request_handle();
             sr.execution_class = shelf::runtime::ExecutionClass::PREFILL;
@@ -1212,9 +1218,9 @@ struct ServeController::Impl {
         }
         if (items.empty()) return;
 
-        shelf::runtime::ScheduledBatch batch;
+        shelf::scheduling::ScheduledBatch batch;
         batch.token_ids = token_ids.data();
-        batch.token_ids_location = shelf::runtime::TokenIdsLocation::Host;
+        batch.token_ids_location = shelf::scheduling::TokenIdsLocation::Host;
         batch.requests = scheduled;
         batch.num_tokens = static_cast<uint32_t>(token_ids.size());
         batch.num_requests = static_cast<uint32_t>(scheduled.size());
@@ -2154,7 +2160,7 @@ struct ServeController::Impl {
             if (emitted_count == 0u) {
                 request.pending_token = next_pending;
             }
-            const runtime::SamplingConfig next_sampling =
+            const scheduling::SamplingConfig next_sampling =
                 request.post_thinking.resolve(request.base_sampling);
             drafter.sampling = next_sampling;
             request.stochastic = next_sampling.temperature != 0.0f;
@@ -2532,7 +2538,7 @@ struct ServeController::Impl {
             if (shelf::runtime::ja_langmix_guard_enabled()) {
                 request.base_sampling.langmix_guard_flags = request.langmix.active_flags();
             }
-            const runtime::SamplingConfig next_sampling =
+            const scheduling::SamplingConfig next_sampling =
                 request.post_thinking.resolve(request.base_sampling);
             mtp.batch.drafters[request.drafter_slot]->sampling = next_sampling;
             request.stochastic = next_sampling.temperature != 0.0f;
@@ -2612,7 +2618,7 @@ struct ServeController::Impl {
             return outcome;
         }
         const shelf::Status post_thinking_status =
-            runtime::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
+            scheduling::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
         if (!post_thinking_status.ok()) {
             outcome.code = "invalid_argument";
             outcome.message = post_thinking_status.message();
@@ -2789,8 +2795,8 @@ struct ServeController::Impl {
             }
         }
         mtp.free_slots.pop_back();
-        runtime::SamplingConfig base_sampling = request.sampling;
-        runtime::PostThinkingSamplingState post_thinking;
+        scheduling::SamplingConfig base_sampling = request.sampling;
+        scheduling::PostThinkingSamplingState post_thinking;
         post_thinking.reset_for_prompt(
             request.post_thinking, request.input_ids.data(), request.input_ids.size());
         runtime::JaLangMixRequestState langmix;
@@ -2798,7 +2804,7 @@ struct ServeController::Impl {
             langmix.reset_for_prompt(request.input_ids, request.thinking.close_token);
             base_sampling.langmix_guard_flags = langmix.active_flags();
         }
-        runtime::SamplingConfig prefill_sampling = post_thinking.resolve(base_sampling);
+        scheduling::SamplingConfig prefill_sampling = post_thinking.resolve(base_sampling);
         drafter.sampling = prefill_sampling;
         if (drafter.sequence != nullptr) {
             drafter.sequence->mrope_delta = request.mrope_delta;
@@ -2876,8 +2882,8 @@ struct ServeController::Impl {
         } else if (state.vision_encoder_ == nullptr) {
             return false;
         }
-        const auto km = shelf::runtime::read_kernel_mode();
-        if (!km.ok() || km.value() != shelf::runtime::KernelMode::Auto) {
+        const auto km = shelf::execution::read_kernel_mode();
+        if (!km.ok() || km.value() != shelf::execution::KernelMode::Auto) {
             return false;
         }
         return true;
@@ -2958,7 +2964,7 @@ struct ServeController::Impl {
             return outcome;
         }
         const shelf::Status post_thinking_status =
-            runtime::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
+            scheduling::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
         if (!post_thinking_status.ok()) {
             outcome.code = "invalid_argument";
             outcome.message = post_thinking_status.message();
@@ -3825,7 +3831,7 @@ ServeStats ServeController::stats() const {
         out.evictions = prefix_stats.entries_evicted;
         out.pruned = prefix_stats.entries_pruned;
     }
-    const runtime::KVCapacitySnapshot snapshot = impl_->session.kv_capacity_snapshot();
+    const scheduling::KVCapacitySnapshot snapshot = impl_->session.kv_capacity_snapshot();
     out.total_pages = snapshot.total_pages;
     out.used_pages = snapshot.physical_used_pages;
     out.free_pages = snapshot.physical_free_pages;

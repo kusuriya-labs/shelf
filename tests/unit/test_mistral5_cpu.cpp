@@ -1603,7 +1603,7 @@ int main(int argc, char** argv) {
 
     {
         const std::vector<float> logits = {0.1f, 5.0f, 4.9f, -10.0f};
-        shelf::runtime::SamplingConfig sc{};
+        shelf::scheduling::SamplingConfig sc{};
         sc.temperature = 0.0f;
         sc.seed = 42u;
         auto greedy = sample_logits_cpu(logits, sc, 0u);
@@ -2812,7 +2812,7 @@ int main(int argc, char** argv) {
         {
             const std::vector<std::int32_t> prompt = {1, 4, 9, 14, 19, 24, 29}; // len=7 > topk=3!
             const std::uint32_t gen_len = 16u;
-            shelf::runtime::SamplingConfig greedy{};
+            shelf::scheduling::SamplingConfig greedy{};
             greedy.temperature = 0.0f;
 
             auto verify_spec_parity = [&](const std::string& tag,
@@ -2874,7 +2874,7 @@ int main(int argc, char** argv) {
                 }
 
                 // Exact Unbiased Speculative Sampling Coupling (temperature=1.0, top_p=1.0, min_p=0.005)!
-                shelf::runtime::SamplingConfig stoch{};
+                shelf::scheduling::SamplingConfig stoch{};
                 stoch.temperature = 1.0f;
                 stoch.top_p = 1.0f;
                 stoch.min_p = 0.005f;
@@ -3061,7 +3061,7 @@ int main(int argc, char** argv) {
             ctx.check(no_draft.ar_fallback && no_draft.budget_plan.total_rows == 32u &&
                       no_draft.budget_plan.speculating_sessions == 0u,
                       "S4 zero-draft plan is consistent AR fallback");
-            shelf::runtime::SamplingConfig topology{};
+            shelf::scheduling::SamplingConfig topology{};
             topology.temperature = 1.0f;
             topology.top_p = 0.95f;
             topology.min_p = 0.05f;

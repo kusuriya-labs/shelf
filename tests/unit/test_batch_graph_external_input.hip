@@ -12,11 +12,15 @@
 #include <shelf/runtime/graph/lowered_primitives.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/gdn_spec_history.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/graph/primitive_node.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <hip/hip_bf16.h>

@@ -1,4 +1,4 @@
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include "support/temp_dir.h"
 
 #include <cstdio>

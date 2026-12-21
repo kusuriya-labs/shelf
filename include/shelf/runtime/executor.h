@@ -6,7 +6,7 @@
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/presence_penalty.h>
 #include <shelf/weights/matrix_weight.h>
-#include <shelf/runtime/parallel/tensor_parallel_context.h>
+#include <shelf/runtime/tp/tensor_parallel_context.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/elementwise_dispatch.h>

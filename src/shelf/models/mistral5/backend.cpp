@@ -484,7 +484,7 @@ private:
         std::uint32_t generated = 0u;
         std::vector<std::int32_t> history;
         std::int32_t last_token = 0;
-        runtime::SamplingConfig sampling{};
+        scheduling::SamplingConfig sampling{};
         std::uint64_t sample_index = 0u;
     };
 
@@ -515,7 +515,7 @@ Status SamplingContext::apply(std::span<float> logits, float penalty,
 
 Result<std::int32_t> sample_logits_cpu(
     std::span<const float> logits,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     std::uint64_t sample_index, SamplingContext context) {
     if (logits.size() > 0x7fffffffu) {
         return Status::invalid_argument("mistral5: invalid vocabulary size", __FILE__, __LINE__);
@@ -3442,7 +3442,7 @@ Status Executor::rollback_mtp_seq_len(std::uint32_t committed_mtp_len) {
 }
 
 bool gpu_gumbel_row_eligible_for_topology(
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     std::uint32_t tp_size,
     bool p2p_enabled) noexcept {
     if (sampling.presence_penalty != 0.0f) return false;
@@ -3454,7 +3454,7 @@ bool gpu_gumbel_row_eligible_for_topology(
     return sampling.top_k == 0u;
 }
 
-bool Executor::gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) noexcept {
+bool Executor::gpu_gumbel_row_eligible(const scheduling::SamplingConfig& sampling) noexcept {
     if (residency_ == nullptr) return false;
     return gpu_gumbel_row_eligible_for_topology(
         sampling, residency_->tp_size, residency_->p2p_enabled);
@@ -3462,7 +3462,7 @@ bool Executor::gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) 
 
 Status Executor::sample_rows_gpu_gumbel_coupled(
     std::uint32_t rows,
-    std::span<const runtime::SamplingConfig> samplings,
+    std::span<const scheduling::SamplingConfig> samplings,
     std::span<const std::uint64_t> sample_indices,
     std::span<std::int32_t> out_tokens,
     std::span<const float> precomputed_lmax) {
@@ -3527,7 +3527,7 @@ Status Executor::ensure_top_p_workspace(std::uint32_t rows) {
 
 Status Executor::sample_rows_gpu_top_p(
     std::uint32_t rows,
-    std::span<const runtime::SamplingConfig> samplings,
+    std::span<const scheduling::SamplingConfig> samplings,
     std::span<const std::uint64_t> sample_indices,
     std::span<std::int32_t> out_tokens,
     std::uint32_t row_offset) {
@@ -3666,7 +3666,7 @@ Status Executor::sample_rows_gpu_top_p(
 
 Status Executor::sample_rows_gpu_gumbel_coupled_legacy(
     std::uint32_t rows,
-    std::span<const runtime::SamplingConfig> samplings,
+    std::span<const scheduling::SamplingConfig> samplings,
     std::span<const std::uint64_t> sample_indices,
     std::span<std::int32_t> out_tokens,
     std::span<const float> precomputed_lmax,
@@ -3799,7 +3799,7 @@ Status Executor::sample_rows_gpu_gumbel_coupled_legacy(
 
 Result<std::int32_t> Executor::prefill_speculative(
     std::span<const std::int32_t> prompt,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     std::uint64_t sample_index, SamplingContext context, ImageRows images) {
     const Status valid = validate_tokens(prompt);
     if (!valid.ok()) return valid;
@@ -3872,7 +3872,7 @@ Result<std::int32_t> Executor::prefill_speculative(
         });
         if (!st.ok()) return st;
     } else if (context.mask.empty() && gpu_gumbel_row_eligible(sampling)) {
-        const std::array<runtime::SamplingConfig, 1u> sc{sampling};
+        const std::array<scheduling::SamplingConfig, 1u> sc{sampling};
         const std::array<std::uint64_t, 1u> si{sample_index};
         std::array<std::int32_t, 1u> out_t{0};
         Status st = sample_rows_gpu_gumbel_coupled(1u, sc, si, out_t);
@@ -3908,7 +3908,7 @@ Result<std::int32_t> Executor::prefill_speculative(
 Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     std::int32_t pending_token,
     std::uint32_t max_remaining_tokens,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     std::uint64_t base_sample_index, SamplingContext context) {
     if (shut_down_ || residency_ == nullptr) {
         return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
@@ -3976,7 +3976,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
             });
             if (!st.ok()) return st;
         } else if (context.mask.empty() && gpu_gumbel_row_eligible(sampling)) {
-            const std::array<runtime::SamplingConfig, 1u> sc{sampling};
+            const std::array<scheduling::SamplingConfig, 1u> sc{sampling};
             const std::array<std::uint64_t, 1u> si{base_sample_index};
             std::array<std::int32_t, 1u> out_t{0};
             st = sample_rows_gpu_gumbel_coupled(1u, sc, si, out_t);
@@ -4062,7 +4062,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
             return Status::make_ok();
         }
         if (context.mask.empty() && gpu_gumbel_row_eligible(sampling)) {
-            const std::array<runtime::SamplingConfig, 1u> sc{sampling};
+            const std::array<scheduling::SamplingConfig, 1u> sc{sampling};
             const std::array<std::uint64_t, 1u> si{
                 runtime::spec_step_sample_index(base_sample_index, draft_idx)};
             std::array<std::int32_t, 1u> out_t{0};
@@ -4185,7 +4185,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
         }
         bonus_or_corr = target_toks[accepted];
     } else if (gpu_gumbel_row_eligible(sampling) && verify_rows <= kMistral5GpuGumbelMaxRows) {
-        std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
+        std::array<scheduling::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
         std::array<std::uint64_t, kMistral5GpuGumbelMaxRows> si{};
         std::array<std::int32_t, kMistral5GpuGumbelMaxRows> target_toks{};
         for (std::uint32_t r = 0u; r < verify_rows; ++r) {
@@ -4559,7 +4559,7 @@ Status Executor::release_slot(std::uint32_t slot_id) {
 Result<std::int32_t> Executor::prefill_slot(
     std::uint32_t slot_id,
     std::span<const std::int32_t> prompt,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     std::uint64_t sample_index,
     bool sync_mtp,
     std::vector<float>* last_logits, SamplingContext context, ImageRows images) {
@@ -4697,7 +4697,7 @@ Result<std::int32_t> Executor::prefill_slot(
         });
         if (!st.ok()) return st;
     } else if (!last_logits && context.mask.empty() && gpu_gumbel_row_eligible(sampling)) {
-        const std::array<runtime::SamplingConfig, 1u> sc{sampling};
+        const std::array<scheduling::SamplingConfig, 1u> sc{sampling};
         const std::array<std::uint64_t, 1u> si{sample_index};
         std::array<std::int32_t, 1u> out_t{0};
         st = sample_rows_gpu_gumbel_coupled(1u, sc, si, out_t);
@@ -4798,7 +4798,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
                std::all_of(lanes.begin(), lanes.end(), [this](const auto& lane) {
                    return lane.context.mask.empty() && gpu_gumbel_row_eligible(lane.sampling);
                })) {
-        std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
+        std::array<scheduling::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
         std::array<std::uint64_t, kMistral5GpuGumbelMaxRows> si{};
         std::array<std::int32_t, kMistral5GpuGumbelMaxRows> tokens{};
         for (std::uint32_t l = 0u; l < B; ++l) {
@@ -5046,7 +5046,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
             }
         }
         if (all_gpu_eligible) {
-            std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
+            std::array<scheduling::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
             std::array<std::uint64_t, kMistral5GpuGumbelMaxRows> si{};
             for (std::uint32_t idx = 0u; idx < M; ++idx) {
                 const std::uint32_t l = active_lanes[idx];
@@ -5304,7 +5304,7 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
         }
         return true;
     }()) {
-        std::array<runtime::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
+        std::array<scheduling::SamplingConfig, kMistral5GpuGumbelMaxRows> sc{};
         std::array<std::uint64_t, kMistral5GpuGumbelMaxRows> si{};
         std::array<std::int32_t, kMistral5GpuGumbelMaxRows> target_toks{};
         for (std::uint32_t l = 0u; l < B; ++l) {

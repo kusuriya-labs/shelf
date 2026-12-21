@@ -1,6 +1,6 @@
 #include <shelf/runtime/spec/spec_drafter.h>
 
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor.h>
 
 #include <algorithm>

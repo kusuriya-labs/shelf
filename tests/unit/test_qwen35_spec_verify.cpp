@@ -1,7 +1,7 @@
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/runtime/spec_decode.h>
-#include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/spec/spec_decode.h>
+#include <shelf/runtime/spec/spec_verify_options.h>
 
 #include <algorithm>
 #include <array>
@@ -193,7 +193,7 @@ int main() {
         static_assert(dflash2_prefill_chunk_end(64, 231, 128, 224, 64, 0, 160) == 160);
     }
     {
-        shelf::runtime::GdnStatePoolDeviceView gdn{};
+        shelf::state::GdnStatePoolDeviceView gdn{};
         check(shelf::runtime::supports_ngram_history(gdn), "attention のみの検証");
         shelf::state::GdnStateScalar recurrent{};
         gdn.recurrent_base = &recurrent;

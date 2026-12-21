@@ -4,8 +4,14 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/optimized/gdn/conv1d.h>
 #include <shelf/kernels/optimized/gdn/recurrence.h>
-#include <shelf/runtime/gdn_spec_history.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/inference/state/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <hip/hip_runtime.h>
 
@@ -651,7 +657,7 @@ int main() {
                             hipMemcpyHostToDevice) == hipSuccess,
                   "batch compact log upload");
 
-            ::shelf::runtime::GdnCompactLogDeviceView compact{};
+            ::shelf::execution::GdnCompactLogDeviceView compact{};
             compact.delta = d_delta.data<float>();
             compact.k = d_k.data<float>();
             compact.a = d_a.data<float>();
@@ -953,14 +959,14 @@ int main() {
                 ref_commits.entries[r] = {r, r * kRowsPerReq, committed_rows[r]};
                 spec_commits.entries[r] = {r, r * kRowsPerReq, committed_rows[r]};
             }
-            ::shelf::runtime::GdnCompactLogDeviceView ref_log{};
+            ::shelf::execution::GdnCompactLogDeviceView ref_log{};
             ref_log.delta = d_cdelta_ref.data<float>();
             ref_log.k = d_ck_ref.data<float>();
             ref_log.a = d_ca_ref.data<float>();
             ref_log.delta_layer_stride = delta_lstride;
             ref_log.k_layer_stride = k_lstride;
             ref_log.a_layer_stride = a_lstride;
-            ::shelf::runtime::GdnCompactLogDeviceView spec_log{};
+            ::shelf::execution::GdnCompactLogDeviceView spec_log{};
             spec_log.delta = d_cdelta_spec.data<float>();
             spec_log.k = d_ck_spec.data<float>();
             spec_log.a = d_ca_spec.data<float>();

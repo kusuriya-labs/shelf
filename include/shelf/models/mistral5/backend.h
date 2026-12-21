@@ -49,7 +49,7 @@ constexpr bool mistral5_mtp_history_fits(
 }
 
 bool gpu_gumbel_row_eligible_for_topology(
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     std::uint32_t tp_size,
     bool p2p_enabled) noexcept;
 
@@ -95,7 +95,7 @@ struct BatchDecodeLaneInput {
     std::uint32_t slot_id = 0u;
     std::int32_t pending_token = 0;
     std::uint32_t max_remaining_tokens = 1u;
-    runtime::SamplingConfig sampling{};
+    scheduling::SamplingConfig sampling{};
     std::uint64_t sample_index = 0u;
     SamplingContext context{};
 };
@@ -138,13 +138,13 @@ public:
 
     Result<std::int32_t> prefill_speculative(
         std::span<const std::int32_t> prompt,
-        const runtime::SamplingConfig& sampling,
+        const scheduling::SamplingConfig& sampling,
         std::uint64_t sample_index, SamplingContext context = {}, ImageRows images = {});
 
     Result<SpeculativeRoundResult> speculative_decode_round(
         std::int32_t pending_token,
         std::uint32_t max_remaining_tokens,
-        const runtime::SamplingConfig& sampling,
+        const scheduling::SamplingConfig& sampling,
         std::uint64_t base_sample_index, SamplingContext context = {});
 
     std::uint32_t max_concurrent_requests() const noexcept;
@@ -156,7 +156,7 @@ public:
     Result<std::int32_t> prefill_slot(
         std::uint32_t slot_id,
         std::span<const std::int32_t> prompt,
-        const runtime::SamplingConfig& sampling,
+        const scheduling::SamplingConfig& sampling,
         std::uint64_t sample_index,
         bool sync_mtp,
         std::vector<float>* last_logits = nullptr, SamplingContext context = {}, ImageRows images = {});
@@ -244,23 +244,23 @@ private:
         std::uint32_t total_rows,
         std::uint32_t accepted_drafts);
     Status rollback_mtp_seq_len(std::uint32_t committed_mtp_len);
-    bool gpu_gumbel_row_eligible(const runtime::SamplingConfig& sampling) noexcept;
+    bool gpu_gumbel_row_eligible(const scheduling::SamplingConfig& sampling) noexcept;
     Status sample_rows_gpu_gumbel_coupled(
         std::uint32_t rows,
-        std::span<const runtime::SamplingConfig> samplings,
+        std::span<const scheduling::SamplingConfig> samplings,
         std::span<const std::uint64_t> sample_indices,
         std::span<std::int32_t> out_tokens,
         std::span<const float> precomputed_lmax = {});
     Status sample_rows_gpu_gumbel_coupled_legacy(
         std::uint32_t rows,
-        std::span<const runtime::SamplingConfig> samplings,
+        std::span<const scheduling::SamplingConfig> samplings,
         std::span<const std::uint64_t> sample_indices,
         std::span<std::int32_t> out_tokens,
         std::span<const float> precomputed_lmax = {},
         std::uint32_t row_offset = 0u);
     Status sample_rows_gpu_top_p(
         std::uint32_t rows,
-        std::span<const runtime::SamplingConfig> samplings,
+        std::span<const scheduling::SamplingConfig> samplings,
         std::span<const std::uint64_t> sample_indices,
         std::span<std::int32_t> out_tokens,
         std::uint32_t row_offset = 0u);
@@ -286,7 +286,7 @@ private:
 
 Result<std::int32_t> sample_logits_cpu(
     std::span<const float> logits,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     std::uint64_t sample_index, SamplingContext context = {});
 
 Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(

@@ -2,7 +2,7 @@
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
@@ -12,8 +12,12 @@
 #include <shelf/runtime/graph/lowered_primitives.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/gdn_spec_history.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/weights/matrix_weight.h>
 #include <hip/hip_runtime.h>
@@ -713,8 +717,8 @@ ScheduledBatch make_single_request_batch(
     bool speculative_verify,
     const SamplingConfig* sampling,
     uint64_t sampling_index,
-    ::shelf::runtime::TokenIdsLocation token_location =
-        ::shelf::runtime::TokenIdsLocation::Host);
+    ::shelf::scheduling::TokenIdsLocation token_location =
+        ::shelf::scheduling::TokenIdsLocation::Host);
 
 Result<BatchExecutionOutput> execute_aux_ranks(
     TpBatchHook& hook,

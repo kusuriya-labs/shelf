@@ -5,7 +5,7 @@
 #include "arena_budget.h"
 #include "sampling_value.h"
 #include <shelf/kernels/kv_types.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/models/model_policy.h>
 
@@ -280,7 +280,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
     auto& hidden_taps = opt.hidden_taps;
     auto& tp_combine_f32 = opt.tp_combine_f32;
     auto& serve_stdio = opt.serve_stdio;
-    shelf::runtime::SamplingConfig& sampling = opt.sampling;
+    shelf::scheduling::SamplingConfig& sampling = opt.sampling;
     auto& dflash2_model_dir = opt.dflash2_model_dir;
     auto& dflash2_drafts = opt.dflash2_drafts;
     auto& dflash2_max_sessions = opt.dflash2_max_sessions;
@@ -903,7 +903,7 @@ int validate_compute_options(const ComputeOptions& opt) {
     const auto& verify_weights = opt.verify_weights;
     const auto& dump_logits_path = opt.dump_logits_path;
     const auto& serve_stdio = opt.serve_stdio;
-    const shelf::runtime::SamplingConfig& sampling = opt.sampling;
+    const shelf::scheduling::SamplingConfig& sampling = opt.sampling;
     const auto& dflash2_model_dir = opt.dflash2_model_dir;
     const auto& dflash2_drafts = opt.dflash2_drafts;
     const auto& dflash2_stats = opt.dflash2_stats;
@@ -1050,7 +1050,7 @@ int validate_compute_options(const ComputeOptions& opt) {
 
     {
         const shelf::Status sampling_status =
-            shelf::runtime::validate_sampling_config(sampling);
+            shelf::scheduling::validate_sampling_config(sampling);
         if (!sampling_status.ok()) {
             fprintf(stderr, "invalid sampling option: %s\n",
                     sampling_status.message().c_str());
@@ -1069,7 +1069,7 @@ int validate_compute_options(const ComputeOptions& opt) {
         }
         const auto merged = opt.post_thinking.apply(sampling);
         const shelf::Status post_sampling_status =
-            shelf::runtime::validate_sampling_config(merged);
+            shelf::scheduling::validate_sampling_config(merged);
         if (!post_sampling_status.ok()) {
             fprintf(stderr, "invalid post-thinking sampling option: %s\n",
                     post_sampling_status.message().c_str());
@@ -1214,9 +1214,9 @@ std::string format_kv_cache_dtype(shelf::kernel::KVCacheDType dtype,
 
 bool resolve_post_thinking_options(const ComputeOptions& opt,
                                    uint32_t vocab_size,
-                                   shelf::runtime::PostThinkingSampling& out,
+                                   shelf::scheduling::PostThinkingSampling& out,
                                    std::string& error) {
-    out = shelf::runtime::PostThinkingSampling{};
+    out = shelf::scheduling::PostThinkingSampling{};
     if (!opt.post_thinking.has_sampling_override()) {
         return true;
     }
@@ -1243,7 +1243,7 @@ bool resolve_post_thinking_options(const ComputeOptions& opt,
     out.open_token = open_token;
     out.close_token = close_token;
     out.sampling = opt.post_thinking.apply(opt.sampling);
-    const shelf::Status status = shelf::runtime::validate_post_thinking_sampling(out, vocab_size);
+    const shelf::Status status = shelf::scheduling::validate_post_thinking_sampling(out, vocab_size);
     if (!status.ok()) {
         error = status.message();
         return false;

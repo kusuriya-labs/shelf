@@ -329,9 +329,9 @@ target_link_libraries(shelf_qwen35_kernels_optimized INTERFACE shelf_dflash2)
 add_library(shelf_runtime STATIC
     src/shelf/runtime/batch/device_batch_context.hip
     src/shelf/runtime/decode_backend.cpp
-    src/shelf/runtime/dflash2_config.cpp
+    src/shelf/runtime/dflash2/dflash2_config.cpp
     src/shelf/runtime/presence_penalty.cpp
-    src/shelf/runtime/online_ngram.cpp
+    src/shelf/runtime/spec/online_ngram.cpp
     src/shelf/runtime/cvec.hip
     src/shelf/runtime/executor.hip
     src/shelf/runtime/executor_footprint.cpp
@@ -339,13 +339,13 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/local_runtime.cpp
     src/shelf/runtime/local_runtime_prepare.cpp
     src/shelf/runtime/gdn_checkpoint.hip
-    src/shelf/runtime/gdn_spec_history.hip
-    src/shelf/runtime/spec_decode.cpp
+    src/shelf/runtime/spec/gdn_spec_history.hip
+    src/shelf/runtime/spec/spec_decode.cpp
     src/shelf/runtime/spec/spec_drafter.cpp
     src/shelf/runtime/spec/spec_coordinator.cpp
     src/shelf/runtime/runtime_request.cpp
     src/shelf/runtime/token_budget_scheduler.cpp
-    src/shelf/runtime/dflash2_spec_decoder.cpp
+    src/shelf/runtime/dflash2/dflash2_spec_decoder.cpp
     src/shelf/runtime/continuous_batcher.cpp
     src/shelf/runtime/prefix_cache.cpp
     src/shelf/runtime/kv_tier_adapter.cpp
@@ -353,7 +353,7 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/stream_bridge.cpp
     src/shelf/runtime/program/program.cpp
     src/shelf/runtime/program/program_pass.cpp
-    src/shelf/runtime/parallel/parallel_topology.cpp
+    src/shelf/runtime/tp/parallel_topology.cpp
     src/shelf/runtime/tp/sequence_mirrors.cpp
     src/shelf/runtime/tp/tensor_parallel.cpp
     src/shelf/runtime/tp/tp_execution.cpp
@@ -860,7 +860,6 @@ endif()
 # shelf::models and drives shelf::runtime; the application only sees its public API.
 add_library(shelf_engine STATIC
     src/shelf/engine/inference_backend.cpp
-    src/shelf/engine/inkling2_generation.cpp
     src/shelf/engine/compute_session.hip
     src/shelf/engine/mm_payload.cpp
     src/shelf/engine/speculation.hip

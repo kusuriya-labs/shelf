@@ -7,7 +7,7 @@
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
-#include <shelf/runtime/parallel/tensor_parallel_context.h>
+#include <shelf/runtime/tp/tensor_parallel_context.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <cstddef>
