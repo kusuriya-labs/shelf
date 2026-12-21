@@ -94,6 +94,11 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_prefix_radix", "shelf_qwen4"},
         {"shelf_prefix_radix", "shelf_mistral5_model"},
         {"shelf_prefix_radix", "shelf_hy4_model"},
+        {"shelf_tp_host", "shelf_runtime"},
+        {"shelf_tp_host", "shelf_qwen35"},
+        {"shelf_tp_host", "shelf_qwen4"},
+        {"shelf_tp_host", "shelf_mistral5_model"},
+        {"shelf_tp_host", "shelf_hy4_model"},
     };
     for (const auto& rule : forbidden_edges) {
         const std::vector<std::string> links = linked_targets(text, rule.target);

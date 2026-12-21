@@ -3,34 +3,18 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/residency.h>
+#include <shelf/runtime/tp/abortable_barrier.h>
+#include <shelf/runtime/tp/rank_worker_pool.h>
 
 #include <array>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace shelf::mistral5 {
 
-class RankBarrier {
-public:
-    explicit RankBarrier(std::uint32_t participants) noexcept : participants_(participants) {}
-
-    bool arrive_and_wait();
-    void abort();
-    void reset();
-
-private:
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::uint32_t participants_ = 1u;
-    std::uint32_t waiting_ = 0u;
-    std::uint64_t generation_ = 0u;
-    bool aborted_ = false;
-};
+using RankBarrier = runtime::AbortableBarrier;
 
 constexpr bool needs_p2p_chunk_barrier(
     std::uint32_t tp_size, bool batched, bool host_reads_all_ranks) noexcept {
@@ -179,32 +163,19 @@ private:
         info.site = site;
         return info;
     }
-    void worker_loop(std::uint32_t rank);
-    void shutdown_workers();
     Status launch_p2p_barrier(std::uint32_t rank, std::uint32_t peer_mask,
                               std::uint32_t site = __builtin_LINE());
     std::uint32_t next_ring_slot(std::uint32_t rank) noexcept;
 
     Residency* residency_ = nullptr;
     std::uint32_t tp_size_ = 1u;
-    RankBarrier barrier_;
-    std::vector<std::thread> workers_;
-    std::array<Status, kMaxTpRanks> rank_status_{
-        Status::make_ok(), Status::make_ok(), Status::make_ok(), Status::make_ok()};
+    runtime::RankWorkerPool pool_{};
     std::array<P2pWaitInfo, kMaxTpRanks> p2p_wait_{};
     bool timeout_reported_ = false;
     std::array<std::uint32_t, kMaxTpRanks> p2p_barrier_cursor_{};
     std::array<std::uint32_t, kMaxTpRanks> p2p_ring_cursor_{};
     std::array<float, kMaxTpRanks> argmax_vals_{};
     std::array<std::int32_t, kMaxTpRanks> argmax_ids_{};
-
-    std::mutex mu_;
-    std::condition_variable ready_cv_;
-    std::condition_variable done_cv_;
-    std::uint64_t epoch_ = 0u;
-    std::uint32_t remaining_ = 0u;
-    bool stop_ = false;
-    const std::function<Status(std::uint32_t)>* current_fn_ = nullptr;
 };
 
 bool probe_p2p_reduce(Residency& residency) noexcept;

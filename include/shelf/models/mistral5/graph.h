@@ -3,6 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/mistral5/slot_pool.h>
+#include <shelf/runtime/tp/pcie_topology.h>
 
 #include <hip/hip_runtime_api.h>
 
@@ -65,19 +66,16 @@ struct alignas(16) Mistral5StepDescriptor {
 
 static_assert(sizeof(Mistral5StepDescriptor) == 48u, "Mistral5StepDescriptor must remain compact");
 
-struct Mistral5SwitchTopology4 {
-    bool symmetric = false;
-    std::array<std::uint8_t, 4u> intra{1u, 0u, 3u, 2u};
-    std::array<std::uint8_t, 4u> cross{2u, 3u, 0u, 1u};
-    std::array<std::uint8_t, 4u> diag{3u, 2u, 1u, 0u};
-    std::array<std::uint8_t, 4u> switch_id{0u, 0u, 1u, 1u};
-    std::array<std::uint8_t, 4u> half_owner{0u, 1u, 0u, 1u};
-};
+using Mistral5SwitchTopology4 = runtime::PcieSwitchTopology4;
 
-Mistral5SwitchTopology4 resolve_switch_topology_4(
-    const std::array<std::string, 4u>& sysfs_paths) noexcept;
+inline Mistral5SwitchTopology4 resolve_switch_topology_4(
+    const std::array<std::string, 4u>& sysfs_paths) noexcept {
+    return runtime::resolve_switch_topology_4(sysfs_paths);
+}
 
-Mistral5SwitchTopology4 detect_switch_topology_4(const std::vector<int>& devices);
+inline Mistral5SwitchTopology4 detect_switch_topology_4(const std::vector<int>& devices) {
+    return runtime::detect_switch_topology_4(devices);
+}
 
 Mistral5StepDescriptor make_step_descriptor(
     std::span<const std::int32_t> tokens,

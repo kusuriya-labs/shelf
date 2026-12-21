@@ -134,6 +134,15 @@ target_include_directories(shelf_prefix_radix PUBLIC "${CMAKE_CURRENT_SOURCE_DIR
 target_link_libraries(shelf_prefix_radix PUBLIC shelf_core)
 target_compile_options(shelf_prefix_radix PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
+add_library(shelf_tp_host STATIC
+    src/shelf/runtime/tp/rank_worker_pool.cpp
+    src/shelf/runtime/tp/pcie_topology.cpp
+)
+target_compile_features(shelf_tp_host PRIVATE cxx_std_20)
+target_include_directories(shelf_tp_host PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_tp_host PUBLIC shelf_core hip::host)
+target_compile_options(shelf_tp_host PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+
 add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/checkpoint.cpp
     src/shelf/models/hy4_flash/graph.cpp
@@ -147,7 +156,7 @@ add_library(shelf_hy4_model STATIC
     src/shelf/models/hy4_flash/generate.hip
 )
 target_include_directories(shelf_hy4_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_prefix_radix)
+target_link_libraries(shelf_hy4_model PUBLIC shelf_io shelf_gpu shelf_hy4_flash shelf_head_screen shelf_cpu_moe_runtime shelf_quant_reference shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_prefix_radix shelf_tp_host)
 set_target_properties(shelf_hy4_model PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
 
 if(SHELF_HIP_GRAPH)
@@ -340,7 +349,7 @@ add_library(shelf_runtime STATIC
 target_compile_features(shelf_runtime PRIVATE cxx_std_20)
 target_include_directories(shelf_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_runtime SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_gpu_mcu shelf_kernels_fused shelf_spec_budget shelf_spec_coupling shelf_logit_processors)
+target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_gpu_mcu shelf_kernels_fused shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_tp_host)
 target_compile_options(shelf_runtime PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_runtime)
 
@@ -690,6 +699,7 @@ target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_spec_coupling
     shelf_logit_processors
     shelf_prefix_radix
+    shelf_tp_host
 )
 target_compile_options(shelf_mistral5_model PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_mistral5_model)

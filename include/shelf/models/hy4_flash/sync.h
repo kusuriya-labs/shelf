@@ -1,8 +1,8 @@
 #pragma once
 
-#include <condition_variable>
+#include <shelf/runtime/tp/abortable_barrier.h>
+
 #include <cstdio>
-#include <mutex>
 #include <stdexcept>
 
 namespace shelf::hy4 {
@@ -26,45 +26,25 @@ struct WorkerError {
 };
 
 class SyncBarrier {
-    std::mutex mutex_;
-    std::condition_variable condition_;
-    const int participants_;
-    int waiting_ = 0;
-    unsigned generation_ = 0;
-    bool aborted_ = false;
+    runtime::AbortableBarrier barrier_;
 public:
-    explicit SyncBarrier(int participants) : participants_(participants) {}
+    explicit SyncBarrier(int participants)
+        : barrier_(participants > 0 ? static_cast<std::uint32_t>(participants) : 1u) {}
     void arrive_and_wait() {
-        std::unique_lock lock(mutex_);
-        if (aborted_)
+        if (!barrier_.arrive_and_wait())
             throw CollectiveAborted();
-        const auto generation = generation_;
-        if (++waiting_ == participants_) {
-            waiting_ = 0;
-            ++generation_;
-            condition_.notify_all();
-        } else {
-            condition_.wait(lock, [&] { return aborted_ || generation_ != generation; });
-            if (aborted_)
-                throw CollectiveAborted();
-        }
     }
-    void abort() {
-        std::lock_guard lock(mutex_);
-        aborted_ = true;
-        condition_.notify_all();
-    }
-    void reset() {
-        std::lock_guard lock(mutex_);
-        waiting_ = 0;
-        ++generation_;
-        aborted_ = false;
-    }
+    void abort() { barrier_.abort(); }
+    void reset() { barrier_.reset(); }
 };
 
 enum class ReduceTransport { push, peer, host };
 inline ReduceTransport select_reduce_transport(bool push, bool source_access, bool destination_access) {
-    return push ? (source_access ? ReduceTransport::push : ReduceTransport::host)
-                : (destination_access ? ReduceTransport::peer : ReduceTransport::host);
+    switch (runtime::select_reduce_transport(push, source_access, destination_access)) {
+        case runtime::ReduceTransport::Push: return ReduceTransport::push;
+        case runtime::ReduceTransport::Peer: return ReduceTransport::peer;
+        case runtime::ReduceTransport::Host: return ReduceTransport::host;
+    }
+    return ReduceTransport::host;
 }
 }

@@ -2160,20 +2160,6 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
     return hipGetLastError();
 }
 
-bool RankBarrier::arrive_and_wait() {
-    std::unique_lock<std::mutex> lk(mu_);
-    if (aborted_) return false;
-    const std::uint64_t gen = generation_;
-    if (++waiting_ == participants_) {
-        waiting_ = 0u;
-        ++generation_;
-        cv_.notify_all();
-        return true;
-    }
-    cv_.wait(lk, [&]() { return aborted_ || generation_ != gen; });
-    return !aborted_;
-}
-
 hipError_t launch_p2p_fusion_single_gpu_verify(
     const bf16_t* moe_w2_compact,
     const float* topk_weights,
@@ -2259,52 +2245,22 @@ hipError_t launch_p2p_fusion_single_gpu_verify(
     return hipGetLastError();
 }
 
-void RankBarrier::abort() {
-    std::lock_guard<std::mutex> lk(mu_);
-    aborted_ = true;
-    cv_.notify_all();
-}
-
-void RankBarrier::reset() {
-    std::lock_guard<std::mutex> lk(mu_);
-    waiting_ = 0u;
-    ++generation_;
-    aborted_ = false;
-}
-
 TpTeam::TpTeam(Residency& residency)
     : residency_(&residency),
-      tp_size_(residency.tp_size),
-      barrier_(residency.tp_size) {
-    if (tp_size_ > 1u) {
-        workers_.reserve(tp_size_ - 1u);
-        try {
-            for (std::uint32_t r = 1u; r < tp_size_; ++r) {
-                workers_.emplace_back([this, r]() { worker_loop(r); });
-            }
-        } catch (...) {
-            shutdown_workers();
-            throw;
-        }
+      tp_size_(residency.tp_size) {
+    std::vector<int> devices;
+    devices.reserve(tp_size_);
+    for (std::uint32_t r = 0u; r < tp_size_ && r < residency.ranks.size(); ++r) {
+        devices.push_back(residency.ranks[r].device_id);
     }
+    if (devices.empty()) {
+        devices.assign(tp_size_ > 0u ? tp_size_ : 1u, 0);
+    }
+    pool_.init(devices, [this]() { abort_p2p_barriers(); }, !residency.ranks.empty());
 }
 
 TpTeam::~TpTeam() {
-    shutdown_workers();
-}
-
-void TpTeam::shutdown_workers() {
-    if (workers_.empty()) return;
-    barrier_.abort();
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        stop_ = true;
-    }
-    ready_cv_.notify_all();
-    for (auto& w : workers_) {
-        if (w.joinable()) w.join();
-    }
-    workers_.clear();
+    pool_.shutdown();
 }
 
 void TpTeam::reset_p2p_cursors(std::uint32_t rank, std::uint32_t rows, bool mtp) noexcept {
@@ -2334,8 +2290,7 @@ Status TpTeam::finish_p2p_chunk(std::uint32_t rank) {
 }
 
 bool TpTeam::host_barrier_wait() {
-    if (tp_size_ <= 1u) return true;
-    return barrier_.arrive_and_wait();
+    return pool_.host_barrier_wait();
 }
 
 std::uint32_t TpTeam::next_ring_slot(std::uint32_t rank) noexcept {
@@ -2365,42 +2320,6 @@ Status TpTeam::launch_p2p_barrier(std::uint32_t rank, std::uint32_t peer_mask, s
     return Status::make_ok();
 }
 
-static Status invoke_rank(const std::function<Status(std::uint32_t)>& fn, std::uint32_t rank) {
-    try {
-        return fn(rank);
-    } catch (...) {
-        return Status::invalid_state("mistral5: TP rank threw an exception", __FILE__, __LINE__);
-    }
-}
-
-void TpTeam::worker_loop(std::uint32_t rank) {
-    std::uint64_t seen = 0u;
-    while (true) {
-        std::unique_lock<std::mutex> lk(mu_);
-        ready_cv_.wait(lk, [&]() { return stop_ || epoch_ != seen; });
-        if (stop_) return;
-        seen = epoch_;
-        const auto* fn = current_fn_;
-        lk.unlock();
-
-        const hipError_t err = hipSetDevice(residency_->ranks[rank].device_id);
-        Status st = err == hipSuccess
-            ? invoke_rank(*fn, rank)
-            : Status::hip_error("mistral5: worker hipSetDevice failed",
-                                hipGetErrorString(err), __FILE__, __LINE__);
-        rank_status_[rank] = st;
-        if (!st.ok()) {
-            abort_p2p_barriers();
-            barrier_.abort();
-        }
-
-        lk.lock();
-        if (--remaining_ == 0u) {
-            done_cv_.notify_one();
-        }
-    }
-}
-
 Status TpTeam::run(const std::function<Status(std::uint32_t)>& fn) {
     const auto aborted = [&] {
         if (!p2p_aborted()) return false;
@@ -2419,48 +2338,9 @@ Status TpTeam::run(const std::function<Status(std::uint32_t)>& fn) {
         return true;
     };
     if (aborted()) return Status::invalid_state("mistral5: P2P team aborted", __FILE__, __LINE__);
-    if (tp_size_ <= 1u) {
-        const hipError_t err = hipSetDevice(residency_->ranks[0].device_id);
-        if (err != hipSuccess) {
-            return Status::hip_error("mistral5: hipSetDevice failed",
-                                     hipGetErrorString(err), __FILE__, __LINE__);
-        }
-        return fn(0u);
-    }
-
-    barrier_.reset();
-    for (std::uint32_t r = 0u; r < tp_size_; ++r) {
-        rank_status_[r] = Status::make_ok();
-    }
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        current_fn_ = &fn;
-        remaining_ = tp_size_ - 1u;
-        ++epoch_;
-    }
-    ready_cv_.notify_all();
-
-    const hipError_t err = hipSetDevice(residency_->ranks[0].device_id);
-    Status st0 = err == hipSuccess
-        ? invoke_rank(fn, 0u)
-        : Status::hip_error("mistral5: rank 0 hipSetDevice failed",
-                            hipGetErrorString(err), __FILE__, __LINE__);
-    rank_status_[0] = st0;
-    if (!st0.ok()) {
-        abort_p2p_barriers();
-        barrier_.abort();
-    }
-
-    {
-        std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [&]() { return remaining_ == 0u; });
-        current_fn_ = nullptr;
-    }
-
+    Status st = pool_.run(fn);
     const bool failed = aborted();
-    for (std::uint32_t r = 0u; r < tp_size_; ++r) {
-        if (!rank_status_[r].ok()) return rank_status_[r];
-    }
+    if (!st.ok()) return st;
     if (failed) return Status::invalid_state("mistral5: P2P barrier timed out", __FILE__, __LINE__);
     return Status::make_ok();
 }
@@ -2651,7 +2531,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
         return Status::hip_error("mistral5: all_reduce host sync failed",
                                  hipGetErrorString(s1), __FILE__, __LINE__);
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: all_reduce aborted", __FILE__, __LINE__);
     }
     if (rank == 0u) {
@@ -2664,7 +2544,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
             dst[i] = host_f32_to_bf16(sum);
         }
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: all_reduce aborted", __FILE__, __LINE__);
     }
     const hipError_t h2d = hipMemcpyAsync(
@@ -2679,7 +2559,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
         return Status::hip_error("mistral5: all_reduce post-H2D sync failed",
                                  hipGetErrorString(s2), __FILE__, __LINE__);
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: all_reduce aborted", __FILE__, __LINE__);
     }
     return Status::make_ok();
@@ -3154,7 +3034,7 @@ Status TpTeam::all_gather_q_bf16(
         return Status::hip_error("mistral5: all_gather_q D2H failed",
                                  hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: all_gather_q aborted", __FILE__, __LINE__);
     }
     const std::size_t full_row_elems = static_cast<std::size_t>(tp_size_) * local_row_elems;
@@ -3173,7 +3053,7 @@ Status TpTeam::all_gather_q_bf16(
         return Status::hip_error("mistral5: all_gather_q H2D failed",
                                  hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: all_gather_q aborted", __FILE__, __LINE__);
     }
     return Status::make_ok();
@@ -3371,7 +3251,7 @@ Status TpTeam::all_gather_dcp_topk(
         return Status::hip_error("mistral5: dcp_topk D2H failed",
                                  hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: dcp_topk aborted", __FILE__, __LINE__);
     }
 
@@ -3422,7 +3302,7 @@ Status TpTeam::all_gather_dcp_topk(
             }
         }
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: dcp_topk aborted", __FILE__, __LINE__);
     }
 
@@ -3434,7 +3314,7 @@ Status TpTeam::all_gather_dcp_topk(
         return Status::hip_error("mistral5: dcp_topk H2D failed",
                                  hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: dcp_topk aborted", __FILE__, __LINE__);
     }
     return Status::make_ok();
@@ -3623,7 +3503,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
         return Status::hip_error("mistral5: dcp_lse D2H failed",
                                  hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
     }
 
@@ -3642,7 +3522,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
             return Status::hip_error("mistral5: dcp_lse peer H2D failed",
                                      hipGetErrorString(err), __FILE__, __LINE__);
         }
-        if (!barrier_.arrive_and_wait()) {
+        if (!pool_.host_barrier_wait()) {
             return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
         }
         const std::size_t elems = static_cast<std::size_t>(rows) * local_q_heads * head_dim;
@@ -3698,7 +3578,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
         return Status::hip_error("mistral5: dcp_lse H2D failed",
                                  hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
     }
     return Status::make_ok();
@@ -3718,7 +3598,7 @@ Status TpTeam::all_reduce_argmax(
     }
     argmax_vals_[rank] = local_val;
     argmax_ids_[rank] = local_id;
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: argmax barrier aborted", __FILE__, __LINE__);
     }
     bool valid = argmax_ids_[0] >= 0 && std::isfinite(argmax_vals_[0]);
@@ -3732,7 +3612,7 @@ Status TpTeam::all_reduce_argmax(
             best_id = argmax_ids_[r];
         }
     }
-    if (!barrier_.arrive_and_wait()) {
+    if (!pool_.host_barrier_wait()) {
         return Status::invalid_state("mistral5: argmax barrier aborted", __FILE__, __LINE__);
     }
     if (!valid) return Status::invalid_argument("mistral5: invalid rank argmax", __FILE__, __LINE__);
