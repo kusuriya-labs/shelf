@@ -1,0 +1,402 @@
+# MuseGlimmer 1.5 (`muse_glimmer`) Megakernel / GPU-MCU・Lossless-Fallback SparseAttention 開発計画書・手順書
+
+- 作成日: 2026-12-21
+- 対象モデル: `models/kusuriya-labs/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw`（および外部 DFlash2 ドラフター `Muse-Glimmer-1.5-30B-DFlash2-EXL3-INT8-4bpw`）
+- 対象プラットフォーム: 1× AMD Radeon AI PRO R9700 (`gfx1201`, 32 WGP / 64 CU, GDDR6 公称 640 GB/s・streaming read 実測 623.82 GB/s, TP=1)
+- 着手前提: **Inside-Out Stage 2 以降（`src/shelf/models/muse_glimmer/model/direct_forward.hip` を含む直接 C++ 実行基盤）が `main` にマージ済み**であること（参照: [Shelf_InsideOut_Stage2_Dense3_DirectForward_Guide.md](../../refactor/Shelf_InsideOut_Stage2_Dense3_DirectForward_Guide.md)）
+- 関連構想: [project_sugar_gpu_mcu_cheats_roadmap.md](../../mcu/project_sugar_gpu_mcu_cheats_roadmap.md)（Priority 3・6.3 節）
+- 作業 worktree: `<repo>/.worktrees/muse-glimmer-mcu`（ブランチ例: `feat/muse-glimmer-mcu`）
+- ステータス: **計画策定済み（未着手）**
+
+> [!NOTE]
+> 本書は [docs/research/README.md](../README.md) の記録規約に従う。既存の確定実測値と未検証の仮説・試算を明確に区別し、各 Phase の実験完了時に実測値および `ACCEPT` / `REJECT` の判定と根拠を追記する。測定原則は [docs/perf/methodology.md](../../perf/methodology.md) を正本とし、本書には複製しない。
+
+---
+
+## 1. 背景・ベースラインと帯域試算
+
+### 1.1 確定ベースライン（通常 HIP Graph 経路）
+
+モデル同梱 `models/kusuriya-labs/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw/README.md` に記載の 1× R9700・`rotg4:k5v4` 実測値（`accd1db6`+）:
+
+| ワークロード | 実測スループット | 平均受理長 ($\tau$) | 備考 |
+| --- | ---: | ---: | --- |
+| Prefill (`pp2048`) | 2,891 tok/s | — | `attention_paged_prefill_d128_fast` |
+| Autoregressive Decode (`c=1`) | **32.40 tok/s** | — | 30.86 ms/tok、通常 HIP Graph |
+| DFlash2（短文プロンプト） | **85.93 tok/s** | 3.984 | 外部ドラフター 2.77B EXL3-INT8 |
+| DFlash2（128K コンテキスト） | **63.19 tok/s** | 3.542 | 外部ドラフター 2.77B EXL3-INT8（短文比 -26.5%） |
+
+### 1.2 1 トークンあたりの活性重み量と DRAM 帯域天井（試算）
+
+`models/kusuriya-labs/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw/quantization_config.json` の `tensor_storage` 集計:
+
+| 構成要素 | サイズ (GB / GiB) | Decode (`c=1`) での扱い |
+| --- | ---: | --- |
+| Text 52 層（Attention 5 bpw + MLP 4 bpw + Norms） | 13.152 GB（12.248 GiB） | 毎トークン全量読込 |
+| `lm_head`（6 bpw、パディング語彙 `202112`） | 1.009 GB（0.940 GiB） | 毎トークン全量読込（`head_screen` 時は候補行） |
+| `embed_tokens`（BF16） | 2.690 GB（2.505 GiB） | 1 行ルックアップのみ |
+| Vision Tower / Adapter / Projection | 1.447 GB（1.348 GiB） | テキスト推論では不使用 |
+| **活性重み合計（Text 52 層 + `lm_head`）** | **14.161 GB（13.188 GiB）** | **Decode 1 トークンあたり最小読込量** |
+
+- R9700 実測 streaming read（623.82 GB/s）基準の AR 物理天井: **44.05 tok/s**（公称 640 GB/s 基準: 45.19 tok/s）
+- 現行通常 HIP Graph の AR（32.40 tok/s）の実効重み帯域: **458.8 GB/s（実測天井の 73.5%）**
+- 128K コンテキストにおける Global 13 層（`kv_heads=2`, `head_dim=128`, `rotg4:k5v4`）の KV サイズは約 0.52 GiB（SWA 39 層込み約 0.55 GiB）であり、R9700 の 32 GiB VRAM 内に全量収まる。一方で DFlash2 Verify（`M=8` 行で重みロードを償却）や同時実行（`c >= 2`）では、Global 13 層の KV Read・`rotg4:k5v4` 復号・オンライン softmax 実時間コストが顕在化し、短文 85.93 tok/s → 128K 63.19 tok/s の失速要因となる。
+
+### 1.3 段階導入の設計方針（仮説）
+
+1. **仮説（律速構造と Megakernel の優先度）**: 30B Dense は 1 トークンに約 31 ms を要するため、活性 3B 級 MoE（1 ステップ 2〜4 ms）と比べてホスト往復削減単独のゲインは小さい。まず **Phase 0（プロファイル）** で AR・DFlash2（短文および 128K 長文）の消費時間を分解し、**Phase 1（B=1 Persistent Decode MK）**・**Phase 2（DFlash2 向け M=2..8 Persistent Verify MK＋5 層 Tap）** で帯域効率を詰める。
+2. **仮説（`kv_hybrid_hot_cold_design` 非依存の Lossless-Fallback SparseAttention）**:
+   - Lossless-Fallback SparseAttention の必須条件は「**Full Write（Evict 禁止）＋ Sparse Read ＋ 異常時のみ REWIND Full 引き直し**」であり、未実装の `KVCacheDType::HYBRID`（[kv_hybrid_hot_cold_design.md](kv_hybrid_hot_cold_design.md)、RHT-256 前提）には依存しない。
+   - MuseGlimmer 1.5 は 128K でも KV 全量が VRAM に収まり、かつ既存の `ROTG4` 2 層ティアリング（VRAM + PinnedHostRAM + `RotG4FarLruDeviceView`）も利用可能なため、**既存 `rotg4:k5v4` 上でそのまま実装できる**（将来の `HYBRID` 導入を妨げない疎結合ページ参照とする）。
+   - さらに **Phase 3（GPU-MCU 不要・HIP Graph/Megakernel 完結の NoPE Global 13 層 Quest 型動的 Sparse Read）** と **Phase 4a（GPU-MCU 内サブミリ秒 REWIND による Lossless-Fallback 完成）** に分離することで、早期に長文速度を回収しつつ GPU-MCU 化の明確な価値（通常 Graph では不可能な途中 REWIND 救済）を確保する。
+3. **Inside-Out 整合**: Stage 2 完了後の `src/shelf/models/muse_glimmer/model/direct_forward.hip` から直接ディスパッチする構成とし、旧 `PrimitiveGraph` / `lower_to_primitives` への依存を一切作らない。
+
+---
+
+## 2. MuseGlimmer 1.5 固有のアーキテクチャ・カーネル要件
+
+既存の Dense Megakernel（`plamo3`・`hunyuan_dense`）や GPU-MCU（`qwen4`）との差分を整理する。数式契約の正本は [docs/developer/museglimmer.md](../../developer/museglimmer.md) を参照する。
+
+| 要件項目 | MuseGlimmer 1.5 の仕様 | 既存実装との主な差分・対応事項 |
+| --- | --- | --- |
+| 形状 | `L=52`, `H=6656`, `I=19968`, `Q=32×128=4096`, `KV=2×128=256`（GQA 16:1）, `V=202048`（`lm_head` 行数 `202112`） | `H=6656`（`52×128`）、`I=19968`（`156×128`）は 128 境界整列。GQA 16:1 は Q ヘッド 16 個が KV 1 ヘッドを共有 |
+| 重み量子化 | Attention 5 射影（`q/k/v/o/gate_proj`）= **EXL3-INT8 5 bpw**、MLP 3 射影 = **4 bpw**、`lm_head` = **6 bpw**（すべて `mul24=0x00DCD12D`） | `hunyuan_dense` の `decode.hip` は 4 bpw 専用。**5 bpw + 4 bpw 混在**をスピル 0・Waterfall 0 で実装する必要がある |
+| 正規化 | `embed_norm`（weightless, `1e-5`）、Sandwich 4 正規化（`input`/`pre_ff`: `1+w, 1e-5`、`post_attn`/`post_ff`: `1+w, 1e-8`）、Q/K weightless per-head RMSNorm（`1e-5`）、`final_norm`（`0+w DIRECT, 1e-5`） | 層内に 2 種類の `eps`（`1e-5` と `1e-8`）と `post_*_layernorm` → 残差加算の順を厳密再現する必要がある |
+| Gated Attention | `input_layernorm` 出力から独立 `self_attn.gate_proj`（`4096×6656`, 5 bpw）を計算し、`context * sigmoid(gate)` 後に `o_proj` | `q/k/v/attn_gate` の 4-way 共有入力回転（`suh` 独立 or 同一ステージ共有）＋ `context` への `sigmoid` 要素積融合 |
+| Attention 構造 | 3:1 ハイブリッド: `sliding_attention` 39 層（`sliding_window=2048`, `rope_theta=500000.0`）と `full_attention` 13 層（**NoPE**: `layer_rope_theta=0`, `sliding_window=0`）、`qk_scale_factor=3.87`（`sm_scale = 3.87 / sqrt(128)`） | Global 13 層は NoPE かつ `kv_heads=2` のため、**学習不要の Quest 型ページ `min/max` バウンド**を極めて軽量に保持できる |
+| KV キャッシュ・状態 | 既定 **`rotg4:k5v4`**（`head_dim=128`, RHT-128 4 グループ×32 要素, 88 B/slot）。**Recurrent State ゼロ**（`gdn_key_heads=0`、Short-Conv なし）かつ線形 Paged KV | `rotg4:k5v4` のインライン書込・復号が必須。一方、Recurrent State が無いため **任意 Anchor 位置への GPU 内 REWIND コストが実質ゼロ**（Lossless-Fallback SparseAttention に最適） |
+| 出力ヘッド | 6 bpw `lm_head` + `output_multiplier=0.19611613513818404` + `final_logit_softcapping=20.0 * tanh(x/20.0)` + 3-bit `head_screen` | Phase 1〜3 では `direct_forward.hip` の標準経路を共用。Phase 4 では MCU LM Head ワーカーと In-WGP Sampling へ `ScaleNode` 等価計算を組み込む |
+| 投機デコード | 内蔵 MTP なし。外部 **DFlash2**（2.77B EXL3-INT8、`target_layer_ids=[1,13,25,37,49]`、`block_size=8`） | Phase 2 で 5 層 hidden tap 出力対応の `M=2..8` Verify MK、Phase 3 で `M` 行 Unique Pages 和集合 Sparse Read、Phase 4b で Micro-FSM 統合 |
+
+---
+
+## 3. 全体ロードマップと Go/No-Go ゲート
+
+```mermaid
+flowchart LR
+    P0["Phase 0<br/>プロファイル・律速分解<br/>(exp-muse-mcu-p0)"]
+    P1["Phase 1<br/>B=1 Persistent Decode MK<br/>(exp-muse-mcu-p1)"]
+    P2["Phase 2<br/>DFlash2 M=2..8 Verify MK<br/>+ 5層 Tap (exp-muse-mcu-p2)"]
+    P3A["Phase 3a<br/>NoPE Global 13層<br/>Sparse Prefill<br/>(exp-muse-mcu-p3a)"]
+    P3B["Phase 3b<br/>NoPE Global 13層<br/>動的 Sparse Decode/Verify<br/>(exp-muse-mcu-p3b)"]
+    P4A["Phase 4a<br/>GPU-MCU AR 自律ループ<br/>+ Lossless-Fallback REWIND<br/>(exp-muse-mcu-p4a)"]
+    P4B["Phase 4b<br/>GPU-MCU DFlash2 統合<br/>+ Lossless-Fallback Verify<br/>(exp-muse-mcu-p4b)"]
+    P0 --> P1
+    P0 -->|"Stage 2 直後から先行可"| P3A
+    P1 --> P2
+    P2 --> P3B
+    P3A --> P3B
+    P3B --> P4A
+    P4A -->|"効果確認後に Go"| P4B
+```
+
+| Phase | 実験 ID | 主な成果物 | 想定規模（目安） | Go/No-Go 判定基準（次 Phase 進出条件） | 現状 |
+| --- | --- | --- | --- | --- | --- |
+| **Phase 0** | `exp-muse-mcu-p0` | Prefill（長文）・AR・DFlash2（短文 & 128K）の `rocprofv3` トレースと ISA 分析記録 | 計測のみ | 長文 Prefill の $O(L^2)$ Global 13 層比率、AR / Verify の非 GEMV・同期・launch 隙間・Global 13 層負荷の内訳が定量化されていること | 未着手 |
+| **Phase 1** | `exp-muse-mcu-p1` | `muse_glimmer` B=1 Persistent Decode Megakernel（`rotg4:k5v4` + BF16 + 5/4-bit EXL3） | 約 1,800〜2,500 行 | スピル 0・Waterfall 0・HSACO 安全・KLD/ID パリティ PASS・AR (`c=1`) が ABBA で有意改善（仮説目標: 36〜39 tok/s 帯） | 未着手 |
+| **Phase 2** | `exp-muse-mcu-p2` | `M=2..8` Persistent Verify Megakernel＋5 層 hidden tap＋DFlash2 接続 | 約 1,500〜2,500 行 | DFlash2 chain/tree greedy 完全一致・リーク `(0,0,0)`・DFlash2 短文/長文で `ms/round` が有意短縮 | 未着手 |
+| **Phase 3a** | `exp-muse-mcu-p3a` | NoPE Global 13 層 Quest 型ページ `min/max` メタデータ＋**Sparse Prefill**（`block_mask` 連携＋選択ページ Compact Unpack・Full Write 維持・Stage 2 直後から単独先行可） | 約 800〜1,400 行 | 32K/64K/128K Prefill（TTFT）で Global 13 層 Attention が有意短縮・全選択マスク時に Full Prefill と完全一致・Needle 再現率 99%+ | 未着手 |
+| **Phase 3b** | `exp-muse-mcu-p3b` | NoPE Global 13 層 動的 Top-K Sparse Decode / Verify（Phase 3a の `min/max` メタデータ共用・Full Write 維持・`HYBRID` 不要・Device-Driven Count） | 約 1,000〜1,600 行 | 64K/128K で Global 13 層 KV Read 帯域 50〜70% 削減・長文 AR/DFlash2 の実測加速・`active_k=all` 時に Full Attention と完全一致 | 未着手 |
+| **Phase 4a** | `exp-muse-mcu-p4a` | `gpu_mcu` 共通基盤＋`muse_glimmer` AR 自律ループ・6-bit LM Head・In-WGP Sampling＋**異常検知 GPU 内 REWIND Full Fallback** | 約 3,000〜4,500 行 | フォールバック率 2〜5% 以下・64K/128K Needle-in-a-Haystack / 長文コード編集で Full 比再現率 99%+・CPU 防御ゲート & ABBA 合格 | 未着手 |
+| **Phase 4b** | `exp-muse-mcu-p4b` | Micro-FSM DFlash2 状態遷移＋DFlash2 Drafter ワーカー＋Lossless-Fallback Verify 統合＋Lean 4 形式検証拡張 | 約 4,000〜7,000 行 | Phase 4a 採択かつ DFlash2 長文での総合効果が見込める場合のみ着手。Lean 4 証明＋全受入 PASS | 未着手 |
+
+---
+
+## 4. 段階別 開発・検証手順書
+
+### 事前準備（全 Phase 共通）
+
+1. **Stage 2 以降が `main` へ取り込まれていることを確認し、専用 worktree を作成する**。
+   ```bash
+   git status -sb
+   git worktree add .worktrees/muse-glimmer-mcu -b feat/muse-glimmer-mcu main
+   cd .worktrees/muse-glimmer-mcu
+   ```
+2. **`muse_glimmer` の直接 C++ 実行経路（Stage 2 成果物）が存在することを確認する**。
+   - `src/shelf/models/muse_glimmer/model/direct_forward.hip` と `executor_definition.cpp` の `DirectForwardHooks` 接続箇所を読み、ワークスペース割当・HIP Graph キャプチャ境界・DFlash2 hidden tap の引き渡し仕様を把握する。
+3. **Release ビルドを作成する**（[docs/developer/workflow.md](../../developer/workflow.md#2-cpu-から始める検証手順) 準拠）。
+   ```bash
+   export ROCM_PATH="$(rocm-sdk path --root)"
+   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+     -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+     -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
+     -DSHELF_ROCM_ROOT="${ROCM_PATH}" \
+     -DCMAKE_PREFIX_PATH="${ROCM_PATH}" \
+     -DCMAKE_HIP_COMPILER_ROCM_ROOT="${ROCM_PATH}" \
+     -DCMAKE_HIP_ARCHITECTURES=gfx1201
+   cmake --build build --parallel
+   ```
+
+---
+
+### Phase 0: ベースライン計測・プロファイル・律速分解（`exp-muse-mcu-p0`）
+
+**目的**: 現行の通常 HIP Graph（長文 Prefill、AR `c=1` および DFlash2 `c=1` の短文・128K 長文）で「どのカーネル・どの隙間・どのメモリアクセスが時間を消費しているか」を定量化し、Phase 1〜4 の優先度と改善上限を確定する。
+
+#### 手順
+
+1. **実モデル基準スループットの再現測定**（`--kv-cache-dtype auto`＝`rotg4:k5v4`、`pp` は `2048` / `32768` / `65536` / `131072`、`tg` は `context=128` / `32768` / `131072`）。
+   - 測定原則（生成長 `tg` 選択・非反復プロンプト・ウォームアップ除外・排他実行）は [docs/perf/methodology.md](../../perf/methodology.md) に従う。
+   - 負荷実行中は `rocm-smi` / `amd-smi metric` / `gpu_metrics` を読み出さない（直前・直後のみ温度確認）。
+2. **`rocprofv3` によるカーネルトレース取得と集計**（長文 Prefill・AR・DFlash2・短文/128K 長文）。
+   ```bash
+   rocprofv3 --kernel-trace --output-format csv --output-file /tmp/muse_ar_trace -- \
+     ./build/shelf-bench tg \
+       --model-dir ./models/kusuriya-labs/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw \
+       --kv-cache-dtype auto --mode greedy --context 128 --tokens 128 --warmup 1
+   python3 tools/analyze_kernel_isa.py trace /tmp/muse_ar_trace_kernel_trace.csv \
+     --split-gap-ms 0.4 --burst -1 --top 30 --top-gaps 15
+   ```
+   - 長文 Prefill（`shelf-bench pp --prompt-tokens 32768 / 65536 / 131072`）でもトレースを取得し、`attention_paged_prefill_rotg4_unpack_block<128u>` と `attention_paged_prefill_d128_fast` が Prefill 全体に占める比率（Global 13 層 vs SWA 39 層）を分離する。
+   - 同様に `context=65536` / `131072` および DFlash2 併用時（`--dflash2-model-dir` 指定）でもトレースを取得し、**1 ラウンドあたりの Target Verify（52 層中 Global 13 層 Attention 比率を分離）/ DFlash2 Drafter / ホスト同期・起動隙間**を分解する。
+3. **ホットカーネルの静的 ISA 診断**。
+   ```bash
+   python3 tools/analyze_kernel_isa.py loop --build-dir build --kernel '<主要EXL3 5bit/4bit・attentionカーネル名>'
+   python3 tools/analyze_kernel_isa.py resources --build-dir build --filter 'exl3|rotg4|paged_verify|v_decode' --sort waterfall
+   ```
+4. **律速分類と Go/No-Go 記録**:
+   - 各演算カテゴリ（5-bit QKV+Gate / QK-Norm+RoPE+RotG4 Append / SWA 39 層 Attention / Global 13 層 Attention / 5-bit O+PostNorm / 4-bit MLP Gate+Up+SwiGLU / 4-bit Down+PostNorm / LM Head+Scale+Sampling / Launch 隙間）の `dispatch/token` と `ms/token`・実効帯域を第 6 節へ記録する。
+
+---
+
+### Phase 1: B=1 Persistent Decode Megakernel（`exp-muse-mcu-p1`）
+
+**目的**: 単一要求・単一トークン decode（`actual_rows == 1`, `num_requests == 1`, `rotg4:k5v4` / `rotg4:k4v4` / `bf16`）の 52 層本体を 1 回の cooperative kernel launch に統合し、層間の DRAM 中間読み書き・小粒度 launch・バリア待ちを排除する。
+
+#### 1. 配置ファイル構成（案）
+
+- `include/shelf/models/muse_glimmer/kernels/megakernel.h` — Launch 引数 POD（`MuseGlimmerMegakernelArgs`, `MuseGlimmerLayerDesc`）、ワークスペース容量定数、ディスパッチ宣言
+- `src/shelf/models/muse_glimmer/kernels/decode_megakernel.hip` — `muse_glimmer_persistent_decode_kernel` 本体（RDNA4 向け `64 CTA × 256 threads` または占有率検査を通る最大常駐 CTA 数）
+- `src/shelf/models/muse_glimmer/model/megakernel_dispatch.hip` — 適用条件判定・cooperative launch 常駐確認・環境変数制御（`SHELF_MUSE_GLIMMER_MEGAKERNEL` / `SHELF_MUSE_GLIMMER_MEGAKERNEL_DEBUG`）・`MuseGlimmerMegakernelArgs` 構築
+- `src/shelf/models/muse_glimmer/model/direct_forward.hip` — B=1 Decode 経路の先頭で `try_muse_glimmer_megakernel(...)` を試行し、未適用時は標準の直接 C++ レイヤーループへフォールバック（層外の `embed_tokens` + `embed_norm` と `final_norm` + 6-bit `lm_head` + `ScaleNode` + Sampling は標準直接関数を共用）
+- `cmake/targets.cmake` — 新規 `.hip` を `shelf_models`（または `muse_glimmer` 所属ターゲット）へ追加
+
+#### 2. カーネル設計の要点
+
+1. **グリッド同期とワークスペース**:
+   - `hunyuan_dense`（[decode.hip](../../../src/shelf/models/hunyuan_dense/kernels/decode.hip)）と同じく、`arrival` と `epoch` を別 128 B キャッシュラインへ分離したデバイススコープ release/acquire グリッドバリアを採用する。
+   - ワークスペースは `HostExecutionContext` の事前確保領域から固定オフセットで借り、HIP Graph キャプチャ互換（不変デバイスアドレス、`position`・`seq_slot`・`arrival`/`epoch` 初期化をストリーム上で処理）を保つ。
+2. **5-bit + 4-bit EXL3-INT8 (`mul24`) M=1 GEMV**:
+   - 4-bit（MLP 3 射影）は `hunyuan_dense` の `gemv_exl3_4bit_m1`（RDNA4 `v_dot4_i32_iu8` / `__builtin_amdgcn_sudot4` + `0x80C0` バイアス融合 + 2 段 SW パイプライン）または `include/shelf/kernels/fused/exl3/group_body.h` を流用する。
+   - 5-bit（Attention 5 射影）は同一カーネル内でレジスタ圧力を跳ね上げないよう注意する。SGPR/VGPR スピルが出た場合は、`plamo3`（[issue53_plamo3_megakernel.md](../20261201/issue53_plamo3_megakernel.md#L49)）と同様に WMMA/dot 本体の共通化・長寿命ポインタの VGPR 退避・ワークスペース展開の比較で **スピル 0・private segment 0・Waterfall 0** を達成する。
+3. **1 層内のステージ構成（52 層ループ）**:
+   - **Stage 1（Pre-Attn Norm + 4-way 5-bit EXL3）**: `input_layernorm`（`1+w`, `eps=1e-5`）→ 4 射影（`q_proj` 4096, `k_proj` 256, `v_proj` 256, `attn_gate_proj` 4096）の入力回転＋タイル分割 GEMV＋`svh` 出力回転。
+   - **Stage 2（Weightless QK-Norm + 条件付き RoPE/NoPE + KV Append）**:
+     - Q（32 head × 128）・K（2 head × 128）に per-head weightless RMSNorm（`eps=1e-5`）。
+     - `is_sliding_layer[l] == 1`（`layer_rope_theta > 0`）のみ RoPE（`theta=500000.0`, float32 周波数）を適用し、Global 層（`layer_rope_theta == 0`）は NoPE 通過。
+     - 既存デバイス関数（[rotg4_encode.h](../../../include/shelf/kernels/fused/detail/rotg4_encode.h) / [rotg4_common.h](../../../include/shelf/kernels/fused/detail/rotg4_common.h)）を用いて `rotg4:k5v4`（および `rotg4:k4v4` / `bf16`）ページへ K/V を書き込む。
+   - **Stage 3（Split-K Attention + Gate Sigmoid）**:
+     - GQA 16:1（`q=32, kv=2, d=128`）、スケール `3.87 / sqrt(128)`。
+     - `is_sliding_layer[l] == 1` の層は可視開始位置を `max(0, pos - 2047)` へクランプ。
+     - 複数 CTA による split-K オンライン softmax 還元後、出力へ `sigmoid(attn_gate)` を要素積し、そのまま `o_proj` 用の入力回転・量子化へ接続する。
+     - **Phase 3 拡張ポイント**: Global 13 層のページ走査ループは、連続ページ `[0..num_pages)` だけでなく「デバイス上の選択ページリスト `selected_pages[0..active_k)`」を同一ループで読めるよう抽象化しておく。
+   - **Stage 4（5-bit `o_proj` + Post-Attn Norm + Residual）**:
+     - `o_proj`（`6656×4096`, 5 bpw）→ `post_attention_layernorm`（`1+w`, **`eps=1e-8`**）→ `x = x + attn_post`。
+   - **Stage 5（Pre-FF Norm + 2-way 4-bit MLP Gate/Up + SwiGLU）**:
+     - `pre_feedforward_layernorm`（`1+w`, `eps=1e-5`）→ 2 射影（`mlp_gate_proj` 19968, `mlp_up_proj` 19968, 4 bpw）→ 出力回転 + `silu(gate) * up` + `mlp_down_proj` 用 `suh` 入力回転量子化。
+   - **Stage 6（4-bit `mlp_down_proj` + Post-FF Norm + Residual）**:
+     - `mlp_down_proj`（`6656×19968`, 4 bpw）→ `post_feedforward_layernorm`（`1+w`, **`eps=1e-8`**）→ `x = ar + mlp_post`。
+4. **安全なフォールバック条件**:
+   - `actual_rows != 1`、`num_requests != 1`、BF16 重み、未対応 KV 形式、値トレース／デバッグダンプ（`SHELF_OP_DUMP` 等）、cooperative launch 常駐数不足、`SHELF_MUSE_GLIMMER_MEGAKERNEL=0` の場合は即座に標準直接 C++ 経路へ戻す。
+   - ページ表境界・物理ページ番号の境界検査をカーネル内に置き、異常時はエラーフラグを立てて即終了させる（無限スピン防止）。
+
+#### 3. 検証手順（Phase 1）
+
+1. CPU 事前防御ゲート（第 5 節）を GPU 実行前に全通過させる。
+2. `tests/server/test_muse_glimmer_parity_gpu.py` を拡張（または `test_muse_glimmer_megakernel_gpu` を新規追加し、`cmake/tests.cmake` で `RESOURCE_LOCK qwen4_megakernel` と `LABELS "gpu1;required"` を付与）し、1 層 / 4 層（3:1 SWA+NoPE）、ページ境界（pos 0, 15, 16, 2047, 2048 超）、`rotg4:k5v4` / `rotg4:k4v4` / `bf16`、HIP Graph replay、スロット切替で `SHELF_MUSE_GLIMMER_MEGAKERNEL=0` vs `1` の一致を確認する。
+3. 実モデル KLD スモーク（`scripts/check_real_model_kld_smoke.py --mode quality+compute`）と `shelf-bench tg` ABBA 交互計測を実施し、第 6 節へ結果を記録する。
+
+---
+
+### Phase 2: DFlash2 向け M=2..8 Persistent Verify Megakernel＋5 層 Tap（`exp-muse-mcu-p2`）
+
+**目的**: MuseGlimmer 1.5 の本番主力モードである DFlash2 投機デコード（既定 `block_size=8`, `M <= 8` 行のターゲット検証）を Persistent Verify Megakernel 化し、ターゲット側検証時間（`ms/round`）を短縮する。
+
+#### 1. 実装手順
+
+1. **Verify Megakernel（`src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip`）の実装**:
+   - 対象: `2 <= M <= 8`（単一要求 chain、tree mask 引数拡張余地あり）、`rotg4:k5v4` / `rotg4:k4v4` / `bf16`、EXL3-INT8 5/4 bpw。
+   - **EXL3 小バッチ GEMM (`M <= 8`)**: 同一の重みロードで最大 8 行の入力コード・スケールを同時に内積計算する（`qwen4_35b/detail/mcu_exl3_dotm.h` および `verify_megakernel.hip` を参考に 5-bit + 4-bit 両対応）。
+   - **Attention (`M <= 8`)**: 既存 `src/shelf/kernels/optimized/attention/paged_verify.hip`（`paged_verify_d128`）の仕様（`q=32, kv=2, d=128`, `qk_scale_factor=3.87`, SWA 2048 クランプ, `rotg4:k5v4` 復号, 検証行間の因果マスク）を統合し、Phase 3 の選択ページリスト参照口も揃える。
+   - **5 層 Hidden Tap 書き出し**: `target_layer_ids`（既定 `[1, 13, 25, 37, 49]`、最大 `kDFlash2MaxTargetTaps=8`）に一致する層の最終残差出力 `x` を Stage 6 末尾で `tap_out` へ直接書き出す。
+2. **ディスパッチ接続**:
+   - `direct_forward.hip` の Verify 分岐（`executor_config.target_hidden_tap_count > 0` かつ `2 <= actual_rows <= 8`）から `try_muse_glimmer_verify_megakernel(...)` を呼び出す。
+   - 環境変数 `SHELF_MUSE_GLIMMER_VERIFY_MEGAKERNEL=0/1` で A/B 切替可能にする。
+
+#### 2. 検証手順（Phase 2）
+
+1. CPU 事前防御ゲート全通過（スピル 0・Waterfall 0・HSACO 静的安全性）。
+2. `test_muse_glimmer_parity_gpu.py` の DFlash2 chain / tree テスト、`--serve-stdio` 複数リクエスト・リーク 0 チェック（`SERVE_POOL_USAGE kv=0 seq=0 gdn=0`）を Verify MK ON/OFF 両方で PASS させる。
+3. 実モデル＋DFlash2 実ドラフター（短文 + 128K コンテキスト）で ABBA 交互計測し、`ms/round`・`accepted`・`tok/round`・`tok/s`・Greedy 出力 ID 完全一致・公式 Sampling（固定シード）1 回の結果を記録する。
+
+---
+
+### Phase 3: NoPE Global 13 層 Quest 型 動的 SparseAttention 基盤（Prefill + Decode/Verify）
+
+**目的**: `kv_hybrid_hot_cold_design`（`KVCacheDType::HYBRID`）に依存せず、既存の `rotg4:k5v4`（VRAM 全量、または既存 `ROTG4` 2 層ティアリング＋`RotG4FarLruDeviceView`）上で **Full Write + 動的 Sparse Prefill / Sparse Read** を実現する。
+Phase 3a（Sparse Prefill）と Phase 3b（Sparse Decode/Verify）で **Quest 型ページ `min/max` メタデータを完全共用** し、Phase 3a は Megakernel（Phase 1/2）を待たずに Stage 2 完了直後から単独先行着手することも可能とする。
+
+#### 共通基盤: Full Write 維持 ＋ Quest 型ページ `min/max` メタデータ
+
+1. **KV 破棄（Evict）の完全禁止（Full Write）**:
+   - Prefill・Decode・Verify のいずれでも、全トークンの KV を欠損なく既存 `PagedKVPool`（`rotg4:k5v4`）へ書き込む。これにより、同一コンテキスト上でいつでも Full Attention へフォールバックできる構造を保証する（Phase 4a の REWIND 前提条件）。
+2. **NoPE Global 13 層向け Quest 型ページ `min/max` メタデータ**:
+   - Global 13 層は NoPE（位置回転なし）かつ `kv_heads=2, head_dim=128` であり、ページ（16 トークン）ごとの各次元 `(k_min, k_max)`（FP16 / BF16、1 ページあたり `2 × 2 × 128 × 2 B = 1,024 B/layer` → 全 13 層・128K トークン＝8,192 ページでも約 **104 MiB**）を KV Append 時に更新する。
+   - `qk_scale_factor=3.87` により 1 トークンに鋭く尖る分布に対して、ページ平均キーではなく要素別 `max(q_i * k_min_i, q_i * k_max_i)` の上界スコア（Quest 型）を用いることで、針（関数定義・型定義等）の見落としを抑える。
+   - **回転空間 vs 非回転空間の確定**: Phase 3a 冒頭の精度実験で、RHT-128 回転後空間と非回転空間のどちらで `(k_min, k_max)` を持つ方が Needle 再現率と計算コストのバランスに優れるかを実測比較して確定する。
+3. **将来の `KVCacheDType::HYBRID` との疎結合**:
+   - ページ読み出しは `phys` 解決を 1 層ラップしておき、現行は `rotg4:k5v4`（および既存 `ROTG4` Host ティアリング＋Far-LRU）を使い、将来 `HYBRID` を導入する際は `phys < vram_num_pages` 分岐を差し込むだけで統合できる設計にする。
+
+#### Phase 3a: NoPE Global 13 層 Sparse Prefill（`exp-muse-mcu-p3a`、Stage 2 直後から先行可）
+
+**目的**: 32K〜128K 長文 Prefill（TTFT）においてボトルネックとなる Global 13 層の $O(L^2)$ Attention を、既存 [paged_prefill.hip](../../../src/shelf/kernels/optimized/attention/paged_prefill.hip) の `block_mask` 機構と Compact Unpack により **$O(L \cdot K)$ へ圧縮**する（SWA 39 層はもともと `sliding_window=2048` で厳密 $O(L)$ のため無変更）。
+
+1. **既存カーネル機構の活用ポイント**:
+   - [paged_attention.h](../../../include/shelf/kernels/optimized/attention/paged_attention.h#L109-L118) の `PagedAttentionCommonArgs` にはすでに `block_mask` / `mask_stride` / `mask_blocks` / `mask_block_shift` が定義されており、[paged_prefill.hip](../../../src/shelf/kernels/optimized/attention/paged_prefill.hip#L1553-L1559) の `attention_paged_prefill_d128_fast<3u, true>` は未選択ページペアを `if (!sel0 && !sel1) continue;` でスキップする実装を持つ。
+   - ただし現行 `launch_attention_paged_prefill_rotg4_splitkv`（[paged_prefill.hip](../../../src/shelf/kernels/optimized/attention/paged_prefill.hip#L2089-L2108)）は、全 2,048 トークンブロック（128 ページ）ごとに `attention_paged_prefill_rotg4_unpack_block<128u>` を無条件実行しているため、WMMA だけ飛ばしても `rotg4` 復号・逆 WHT-128 のコストが残る。
+2. **2 段階実装手順**:
+   - **Step 1（64-row Q タイル単位の Quest ブロックマスク生成＋既存 `block_mask` 接続）**:
+     - Global 13 層かつ可視コンテキスト長が閾値超（例: `visible_tokens > prefill_sparse_min_context`、既定 8,192〜16,384）のチャンクのみ適用する。
+     - チャンク内の各 64-row Q タイル（`attention_paged_prefill_d128_fast` の `tile_rows=64` に整合）ごとに、タイル内 Q の次元別 `(q_min, q_max)`（または代表集約 Q）と既存 KV ページの `(k_min, k_max)` から Quest 上界スコアを計算する。
+     - **無条件保護領域**: 先頭 Sink 領域（例: 先頭 4 ページ＝64 トークン）＋因果対角ローカル帯（直近 `local_pages`、例: 64〜128 ページ＝1K〜2K トークン）＋現在チャンク内ページを無条件 ON とする。
+     - 遠方ページを動的 Top-K（上限 `prefill_topk_pages`）で選択し、64-row タイル単位の `block_mask` と、チャンク全体の和集合ビットマップ `chunk_page_bits` を同時に書き出す。
+     - **品質保護オプション**: 生成直前の最終チャンク（または末尾 `tail_full_tokens`）だけ Full Prefill に戻せるスイッチ（`SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_TAIL`）を用意し、最終ロジットの劣化を防ぐ。
+   - **Step 2（`rotg4` Compact Unpack による復号コスト削減）**:
+     - `attention_paged_prefill_rotg4_unpack_block<128u>` へ選択ページリスト（`chunk_selected_pages[0..chunk_active_k)`）を渡す経路を追加し、未選択ページの `rotg4:k5v4` 復号・逆 WHT-128 を完全スキップする。
+     - 選択ページのみを `k_scratch` / `v_scratch` の連続スロットへ詰めて展開し、続く `attention_paged_prefill_d128_fast` の反復回数自体を `total_pages → chunk_active_k` へ縮小する（チャンク選択ページ数が `kRotG4PrefillKvBlockTokens / 16`＝128 ページを超える場合は複数バッチに分割）。
+3. **検証手順（Phase 3a）**:
+   - **恒等検証**: 全ページを 1 とした `block_mask` および全ページ Compact Unpack で、標準 Full Prefill と logits / 書き込み済み KV が完全一致することを確認。
+   - **長文 Prefill 品質 & 速度評価**: `32K` / `64K` / `128K` の `shelf-bench pp` で TTFT 短縮率、および Prefill 後の KLD・Needle-in-a-Haystack 再現率（目標 99%+）を ABBA 計測で記録する。
+   - 注意: Sparse Prefill 自体は近似（Lossy）だが、KV Write は全トークン欠損なく行う（Full Write）ため、後続 Decode 側のロスレス引き直し基盤を損なわない。
+
+#### Phase 3b: NoPE Global 13 層 動的 Sparse Decode / Verify（`exp-muse-mcu-p3b`）
+
+**目的**: Phase 3a で生成・蓄積した Quest 型ページ `min/max` メタデータをそのまま使い、64K〜128K 長文での AR Decode（`M=1`）および DFlash2 Verify（`M=2..8`）の Global 13 層 KV Read 帯域を削減する。通常 HIP Graph / Megakernel のまま CPU 往復ゼロで動作する。
+
+1. **Device-Driven Count による難易度連動の動的 Top-K**:
+   - 先頭保護（Sink-16＝先頭 1 ページ）＋直近ローカル窓（例: 直近 64〜128 ページ＝1K〜2K トークン）は**無条件採用（常時参照）**とする。
+   - 残りの遠方ページに対して Quest 上界スコアを算出し、分布の散らばり（上位スコアからの相対閾値 / 累積質量、および上下限 `[k_min_pages, k_max_pages]`）に応じて層ごと・トークンごとに必要ページ数 `active_k` と `selected_pages[0..active_k)` をデバイスバッファへ書き出す。
+   - 続く Attention ステージ（または Split-K カーネル）は固定グリッドのまま `active_k` をデバイスから読み、範囲外の CTA は即 `return` する（**HIP Graph キャプチャ互換・CPU 往復ゼロ**）。
+   - **DFlash2 Verify（`M=2..8`）のページ和集合共有**: 各行の選択ページをビットセットまたはソート結合で **Unique Pages の和集合**にまとめ、1 回の KV ページ読み込みを全 `M` 行で共有する。
+2. **副次検証モード（完全ロスレス・通常 Graph 完結）**:
+   - **Draft 側のみ Sparse・Target Verify 側は Full** とする構成は、Phase 4 の GPU-MCU なしでも数学的 100% Lossless となるため、DFlash2 併用時のベース比較対象として同時計測する。
+3. **配置ファイル構成（Phase 3a / 3b 共通・案）**:
+   - `include/shelf/models/muse_glimmer/kernels/sparse_page_index.h` — Quest 型ページ `min/max` プール定義・Prefill / Decode / Verify 共通の選択パラメータ（`MuseGlimmerSparseConfig`）・選択ページリスト ABI
+   - `src/shelf/models/muse_glimmer/kernels/sparse_page_select.hip` — KV Append 時の `min/max` 更新、Prefill 64-row Q タイル単位の `block_mask`＋`chunk_selected_pages` 生成、Decode/Verify 向け動的 Top-K 選択＋`M` 行 Unique Pages 和集合生成
+   - `src/shelf/kernels/optimized/attention/paged_prefill.hip` — `rotg4` Compact Unpack 経路の追加
+   - `src/shelf/models/muse_glimmer/kernels/decode_megakernel.hip` / `verify_megakernel.hip` — Global 13 層 Attention ステージへの `sparse_mode`（`0=Full`, `1=SelectedPages`）切替追加
+   - 環境変数スイッチ: `SHELF_MUSE_GLIMMER_SPARSE_PREFILL=0/1`、`SHELF_MUSE_GLIMMER_SPARSE=0/1`、`SHELF_MUSE_GLIMMER_SPARSE_TOPK_MIN` / `MAX`、`SHELF_MUSE_GLIMMER_SPARSE_LOCAL_PAGES`（既定 OFF で検証開始）
+4. **検証手順（Phase 3b）**:
+   - **恒等検証（必須）**: `k_max_pages >= total_pages`（全ページ選択）および `sparse_mode=0` 時に、Phase 1/2 の Full Attention と logits が一致することを確認する。
+   - **合成 Needle-in-a-Haystack（GPU テスト）**: 16K / 64K / 128K コンテキストの任意位置（先頭・中央・末尾直前）に配置した単一トークンキーに対して、Quest 型 `min/max` 選択が該当ページを捕捉することを検証する。
+   - **実モデル長文評価（64K / 128K）**:
+     - AR および DFlash2 で `SHELF_MUSE_GLIMMER_SPARSE=0` vs `1`（および `SPARSE_PREFILL` 併用）の ABBA 計測を実施。
+     - **測定項目**: Global 13 層の実効 KV Read 帯域削減率（目標 50〜70%）、64K/128K `tok/s`、長文 KLD・Top-1 一致率・Needle 再現率。
+     - **重要観測**: ここで「どのトークン・どの条件で Sparse Read が Full Attention から乖離するか（エントロピー・トップ 2 マージン・粗スコア尾部質量との相関）」のログを採取し、Phase 4a の異常検知トリガー設計へ直結させる。
+
+---
+
+### Phase 4: フル GPU-MCU 化 ＋ Lossless-Fallback SparseAttention（`exp-muse-mcu-p4a` / `p4b`）
+
+**目的**: モデル非依存の `src/shelf/components/gpu_mcu/` 上に MuseGlimmer 1.5 の常駐 Micro-FSM を構築し、**通常 HIP Graph では原理的に不可能な「異常検知 → サブミリ秒 GPU 内 REWIND → Full Attention 引き直し」による Lossless-Fallback SparseAttention** を完成させる。
+
+#### Phase 4a: AR 自律ループ ＋ Lossless-Fallback SparseAttention（`exp-muse-mcu-p4a`）
+
+1. **モデル非依存基盤の再利用**:
+   - `src/shelf/components/gpu_mcu/`（`GpuMcuPersistentSession`、`micro_fsm`、`worker_runtime`、`mcu_policy`、`in_wgp_sampling_engine.h`）をそのまま利用し、モデル固有 ABI・ワーカー HSACO のみを `src/shelf/models/muse_glimmer/` 配下に追加する（`shelf_gpu_mcu` へモデル依存を持ち込まない）。
+2. **新規追加するモデル固有コンポーネント**:
+   - `include/shelf/models/muse_glimmer/kernels/mcu_abi.h` — MuseGlimmer 用ワーカー引数 ABI（`sparse_mode`、`anchor_pos`、`full_fallback_steps`、異常検知スコア出力スロットを含む）
+   - `src/shelf/models/muse_glimmer/kernels/mcu_lm_head.hip` — `final_norm` (`DIRECT`) + 6-bit EXL3 `lm_head`（パディング語彙 `202112`）+ `output_multiplier` + `final_logit_softcapping (20.0)` の MCU ワーカー
+   - `src/shelf/models/muse_glimmer/model/mcu_decode.hip` / `mcu_worker_images.cpp` — 常駐セッション初期化・HSACO 解決・`SHELF_MCU=auto` ポリシー連携
+   - In-WGP Sampling 側で有効語彙 `202048` 境界と停止トークン（`200001`, `200008`）を厳守する。
+3. **Lossless-Fallback SparseAttention 制御ループ（2 段階の異常検知）**:
+   - **通常走行（`sparse_mode = 1`）**: Full Write（KV＋Quest `min/max` 更新）を維持しつつ、Global 13 層は Phase 3 の Sparse Read でトークンを生成する。一定間隔（例: `anchor_interval = 4〜8` トークン）または文脈境界を最新 Anchor 位置として GPU 上の制御構造体に記録する。
+   - **異常検知トリガー（段階的導入）**:
+     - **第 1 段（学習不要・即時検証可能）**: In-WGP Sampling 直後のロジット統計（Top-1/Top-2 マージン低下・上位エントロピー急増）および Global 13 層の粗スコア尾部質量（選択外ページに高上界スコアが残存した比率）から `sparse_risk` を算出する。
+     - **第 2 段（必要時・軽量監視ヘッド追加）**: 第 1 段でフォールバック率（目標 2〜5% 以下）と再現率（99%+）の両立が足りない場合のみ、`project_sugar_gpu_mcu_cheats_roadmap.md` Priority 3 記載の軽量監視ヘッド（`sparse_risk` 出力・`+256 B` 相当）を追加する。
+   - **サブミリ秒 GPU 内 REWIND → Full 引き直し**:
+     - `sparse_risk > threshold` を検知した瞬間、Micro-FSM が CPU へ戻らず GPU 内で `pos` を直近 Anchor（または直前トークン `pos - 1`）へ巻き戻し、`sparse_mode = 0`・`full_fallback_steps = W`（例: 4〜8 ステップ）へ遷移する。
+     - MuseGlimmer 1.5 は **Recurrent State 0 B・線形 Paged KV** かつ Full Write 済みのため、**KV スナップショット退避も状態復元も不要**で、ポインタ位置のロールバックと `sparse_mode = 0` での再実行のみで完全にクリーンな Full Attention 引き直しが成立する。
+     - `full_fallback_steps` 消化後、自動的に `sparse_mode = 1` へ復帰する。
+4. **GPU-MCU 上流実装規約（必須・例外なし）**:
+   - 生 AQL は `validate_aql_kernarg_buffer` / `prepare_and_build_aql_packet` / `submit_host_checked` を必ず経由する。
+   - 無期限 `hipStreamSynchronize` を置かず、`GpuMcuPersistentSession::wait_stream` または `gpu_mcu_wait_stream_bounded` を使う。
+   - 常駐 FSM 稼働中の `hipMalloc`・バッファ再確保・未同期 H2D を一切行わない。
+   - 新規 GPU テストすべてに `RESOURCE_LOCK qwen4_megakernel` を付与し、単一 GPU では `ctest -j 1` で実行する。
+5. **検証手順（Phase 4a）**:
+   - CPU 防御ゲート＋ASan/UBSan＋`test_gpu_mcu_fsm_fault_injection_cpu` / `test_gpu_mcu_bounds_fuzz_cpu` に REWIND 遷移（正常復帰・連続フォールバック・バースト境界・最大長到達・停止トークン出現）を追加して PASS させる。
+   - 64K / 128K の Needle-in-a-Haystack および長文コード編集ベンチマークで、**フォールバック率（目標 2〜5% 以下）・再現率（Full Attention 比 99%+）・実測 tok/s・KLD** を計測する。
+
+#### Phase 4b: DFlash2 自律ループ ＋ Lossless-Fallback Verify 統合（`exp-muse-mcu-p4b`、条件付き Go/No-Go）
+
+> [!IMPORTANT]
+> **着手ゲート**: Phase 4a が ACCEPT となり、かつ DFlash2 併用時の長文ワークロードにおいて「Micro-FSM による DFlash2 ラウンド間ホスト往復削減＋Verify 中の Sparse→Full REWIND 統合」が投資に見合うとプロファイルで確認できた場合のみ着手する。
+
+1. **新規設計範囲**（前例なしのため事前設計レビュー必須）:
+   - Micro-FSM に DFlash2 ラウンド状態機械を追加: `TARGET_VERIFY (M=8, 5-layer tap, sparse_mode=1/0)` → `SPARSE_RISK_CHECK（異常時は即 REWIND して sparse_mode=0 再 Verify）` → `DFLASH2_DRAFT (Conv + Attn + Selector + 3-bit head_screen)` → `IN_WGP_SAMPLE_AND_COMPARE` → `KV_COMMIT_OR_ROLLBACK`。
+   - `formal/gpu_mcu/` の Lean 4 制御プレーン仕様を拡張し、Sparse REWIND・DFlash2 ロールバック・ページ境界・最大バースト長・エラー脱出経路の不変条件を形式証明する。
+2. **段階的実機投入**:
+   - CPU ゲート・サニタイザー・Lean 4 証明をすべて通した後、再起動可能なローカル実機で単体スモーク（1 ラウンド → REWIND 強制発火 → 複数ラウンド）を確認してから共有／本番計測環境へ投入する。
+
+---
+
+## 5. 共通検証ゲート・完了基準（全 Phase 共通）
+
+各 Phase は GPU テストを 1 本も実行する前に、以下の **CPU 事前防御ゲート** を順にすべて通過させる（詳細: [docs/developer/workflow.md](../../developer/workflow.md)）。
+
+### 5.1 CPU 事前防御ゲート（必須）
+
+```bash
+cmake --build build --parallel
+python3 tools/check_kernel_spills.py --build-dir build
+python3 tools/analyze_kernel_isa.py resources --build-dir build --sort waterfall --fail-on-waterfall
+python3 scripts/check_mcu_hsaco_static_safety.py --build-dir build
+python3 scripts/check_mcu_hsaco_static_safety.py --binary build/shelf-bench
+pytest -v tests/python/test_check_mcu_hsaco_static_safety.py
+ctest --test-dir build -L '^cpu$' -L '^required$' --output-on-failure
+pytest tests/python
+```
+
+- Phase 4（FSM / 制御プレーン変更時）は追加で以下を必須とする:
+  - AddressSanitizer / UndefinedBehaviorSanitizer ビルドによるホスト側境界・リーク検査。
+  - Lean 4 形式検証:
+    ```bash
+    (cd formal/gpu_mcu && lake clean && lake build)
+    python3 tools/check_lean_hygiene.py --axioms --verbose
+    python3 tests/unit/test_gpu_mcu_lean_verify.py --require-lake
+    ```
+
+### 5.2 GPU 必須受入・品質・性能ゲート
+
+```bash
+CTEST_PARALLEL_LEVEL=1 python3 tests/run_required_acceptance.py --build-dir build
+```
+
+- 必須受入テストは **SKIP 0・FAIL 0**。
+- `-DSHELF_HY4_ONLY=ON` のビルド健全性も確認する。
+- 実モデル同一入力 KLD スモーク: `scripts/check_real_model_kld_smoke.py --mode quality+compute` で KLD・Top-1 一致・Greedy 出力 ID・終了時リソース `(kv=0, seq=0, gdn=0)` を確認する。
+- 性能比較は同一 GPU・ABBA 交互計測・速度連動 `tg`・非反復プロンプトで実施し、Greedy 中央値＋`CV%` および公式 Sampling（固定シード）1 回を併記する。
+- Phase 3 / 4a / 4b（SparseAttention 関連）では、上記に加えて **64K / 128K Needle-in-a-Haystack 再現率・フォールバック発火率・長文コード編集品質**を必須評価項目とする。
+
+### 5.3 ドキュメント・既定ポリシー同期（マージ前必須）
+
+- **既定ポリシー再評価**: 各 Phase 完了時に [docs/developer/default_policies.md](../../developer/default_policies.md) の `MuseGlimmer 1.5` 行を確認し、既定値（Megakernel ON/OFF、Sparse 既定 ON/OFF、DFlash2 検証行予算、KV 既定等）を変更するか否かとその根拠を記録する。変更する場合は同一コミットで同期する。
+- **契約・性能正本の同期**:
+  - 確定した実行契約・環境変数・フォールバック条件: [docs/developer/museglimmer.md](../../developer/museglimmer.md)
+  - 新しい確定実測値: [docs/perf/current.md](../../perf/current.md)
+  - 実験経緯・実測表・ACCEPT/REJECT 結論: 本ファイル（第 6 節へ追記）
+- **コード衛生**: コード内コメント 0 件、public ヘッダは `<shelf/...>` プレフィックス、単発スクリプトを残さない、`git diff --check` クリーン。
+
+---
+
+## 6. 実験ログ記入テンプレート（実施時に追記）
+
+| 実験 ID | 実施日 | 基点 SHA | 条件（KV / モード / context / tg） | 基準 (A) | 候補 (B) | KLD / Top-1 / 再現率 / Fallback 率 | スピル / Waterfall | 判定 | 根拠メモ |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `exp-muse-mcu-p0` | — | — | Prefill（長文）/ AR / DFlash2（短文 & 128K）プロファイル | — | — | — | — | 未実施 | — |
+| `exp-muse-mcu-p1` | — | — | B=1 Persistent Decode MK | — | — | — | — | 未実施 | — |
+| `exp-muse-mcu-p2` | — | — | DFlash2 M=2..8 Verify MK + 5 層 Tap | — | — | — | — | 未実施 | — |
+| `exp-muse-mcu-p3a` | — | — | NoPE Global 13 層 Quest Sparse Prefill | — | — | — | — | 未実施 | — |
+| `exp-muse-mcu-p3b` | — | — | NoPE Global 13 層 Quest 動的 Sparse Decode/Verify | — | — | — | — | 未実施 | — |
+| `exp-muse-mcu-p4a` | — | — | GPU-MCU AR + Lossless-Fallback REWIND | — | — | — | — | 未実施 | — |
+| `exp-muse-mcu-p4b` | — | — | GPU-MCU DFlash2 + Lossless-Fallback Verify | — | — | — | — | 未実施 | — |
