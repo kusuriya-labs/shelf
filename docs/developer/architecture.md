@@ -178,6 +178,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_logit_processors` は `ScheduledRequest` や `Executor` に依存しない独立ライブラリ。grammar bitmask・presence penalty・repetition guard・`logit_bias`・`ja_langmix_guard` のホスト側ロジット後処理を提供し、縦切りモデルと共通 `shelf_runtime` の双方から利用できる
 - `shelf_prefix_radix` は `PagedKVPool` や GPU に依存しない純粋 CPU ライブラリ。圧縮 Radix 木・ランク別ページ表・参照カウント・CoW 計画・Retention Policy（`prefix_retention`）・Banker 予約判定を提供し、縦切りモデルと `shelf_inference_prefix` の双方から利用できる
 - `shelf_tp_host` は TP のホスト側実行基盤（`RankWorkerPool`・`AbortableBarrier`・`CollectiveFatalState`・4-GPU PCIe switch トポロジ検出 `PcieSwitchTopology4`・`ReduceTransport` 選択）を提供する独立ライブラリ
+- `shelf_hip_graph_util` は `HipGraphLruCache`・`ScopedGraphCapture`・`OwnedGraphExec` を提供するモデル非依存の HIP Graph ライフサイクル共通ヘッダライブラリ
 - `shelf_runtime` は model 非依存の共通 runtime。Executor / ContinuousBatcher /
   DFlash2 spec decode / `ISpecDrafter` / spec state 操作 / request 処理 / token budget /
   prefix cache / decode backend / TP / graph / program / `IProgramPass` /

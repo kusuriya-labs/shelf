@@ -319,6 +319,7 @@ shelf_add_test(NAME test_spec_coordinator SOURCE unit/test_spec_coordinator.cpp 
 shelf_add_test(NAME test_speculative_budget SOURCE unit/test_speculative_budget.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_spec_budget)
 shelf_add_test(NAME test_logit_processors_cpu SOURCE unit/test_logit_processors_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_logit_processors)
 shelf_add_test(NAME test_tp_host_cpu SOURCE unit/test_tp_host_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_tp_host)
+shelf_add_test(NAME test_hip_graph_cache_cpu SOURCE unit/test_hip_graph_cache_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_hip_graph_util)
 shelf_add_test(NAME test_stdio_protocol_cpu SOURCE unit/test_stdio_protocol_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime shelf_inference_scheduling)
 target_include_directories(test_stdio_protocol_cpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
 target_include_directories(test_stdio_protocol_cpu SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")

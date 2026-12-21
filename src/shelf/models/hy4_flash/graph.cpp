@@ -38,18 +38,13 @@ void GraphCapture::begin(int r) {
         }
         checked(hipStreamSynchronize(gpu.compute[r]));
     }
-    checked(hipStreamBeginCapture(gpu.compute[r], hipStreamCaptureModeThreadLocal));
-    active = r;
+    Status st = scoped_.begin(gpu.physical[r], gpu.compute[r], hipStreamCaptureModeThreadLocal);
+    if (!st.ok()) throw std::runtime_error(st.message());
 }
 
 void GraphCapture::finish(hipGraphExec_t &exec) {
-    hipGraph_t graph{};
-    auto status = hipStreamEndCapture(gpu.compute[active], &graph);
-    active = -1;
-    checked(status);
-    status = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-    checked(hipGraphDestroy(graph));
-    checked(status);
+    Status st = scoped_.finish(exec);
+    if (!st.ok()) throw std::runtime_error(st.message());
 }
 
 void GraphCapture::step() {
@@ -64,16 +59,11 @@ void GraphCapture::step() {
 }
 
 void GraphCapture::cancel(std::string &errors) {
-    if (active < 0)
+    if (!scoped_.active())
         return;
-    collect(errors, hipSetDevice(gpu.physical[active]));
-    hipGraph_t graph{};
-    auto status = hipStreamEndCapture(gpu.compute[active], &graph);
-    active = -1;
-    if (graph)
-        collect(errors, hipGraphDestroy(graph));
-    if (status != hipErrorStreamCaptureInvalidated)
-        collect(errors, status);
+    Status st = scoped_.cancel();
+    if (!st.ok())
+        errors += st.message() + "\n";
 }
 
 void GraphPlan::finalize_tp() {

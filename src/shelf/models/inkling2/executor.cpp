@@ -1,6 +1,7 @@
 #include <shelf/models/inkling2/executor.h>
 #include <shelf/models/inkling2/exl3_decode.h>
 #include <shelf/core/gpu/gfx_arch.h>
+#include <shelf/core/gpu/hip_graph_cache.h>
 #include <shelf/core/gpu/staged_upload.h>
 #include <shelf/kernels/fused/exl3/rotate_out.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
@@ -51,9 +52,11 @@ Status DecodeGraph::shutdown() {
         auto next = hip_status(error, operation);
         if (!next.ok()) status = status.ok() ? next : status.with_context(next.message());
     };
-    if (exec) merge(hipGraphExecDestroy(exec), "inkling2 destroy decode graph");
+    if (exec) {
+        auto next = gpu::destroy_graph_exec_on_device(device, exec);
+        if (!next.ok()) status = status.ok() ? next : status.with_context(next.message());
+    }
     if (capture) merge(hipStreamDestroy(capture), "inkling2 destroy capture stream");
-    exec = nullptr;
     capture = nullptr;
     return status;
 }

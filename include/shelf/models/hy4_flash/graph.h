@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/core/gpu/hip_graph_cache.h>
 #include <hip/hip_runtime_api.h>
 #include <array>
 #include <cstdint>
@@ -118,6 +119,6 @@ class GraphCapture {
     void cancel(std::string &errors);
 
   private:
-    int active = -1;
+    gpu::ScopedGraphCapture<> scoped_;
 };
 }

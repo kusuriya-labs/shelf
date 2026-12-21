@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/core/gpu/hip_graph_cache.h>
 #include <shelf/core/status.h>
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/mistral5/slot_pool.h>
@@ -109,47 +110,7 @@ Mistral5GraphKey make_graph_key(
     bool skip_logits_store = false,
     bool dcp_packed_topk = false) noexcept;
 
-struct Mistral5GraphEntry {
-    Mistral5GraphKey key{};
-    std::array<hipGraphExec_t, 4u> exec{};
-    std::array<int, 4u> device_ids{};
-    std::uint32_t tp_size = 0u;
-    std::uint64_t last_use = 0u;
-};
-
-class Mistral5GraphCache {
-public:
-    Mistral5GraphCache() = default;
-    ~Mistral5GraphCache();
-
-    Mistral5GraphCache(const Mistral5GraphCache&) = delete;
-    Mistral5GraphCache& operator=(const Mistral5GraphCache&) = delete;
-
-    Mistral5GraphEntry* find(const Mistral5GraphKey& key) noexcept;
-    const Mistral5GraphEntry* find(const Mistral5GraphKey& key) const noexcept;
-    void prepare_insert() { entries_.reserve(entries_.size() + 1u); }
-    Mistral5GraphEntry& insert(Mistral5GraphEntry&& entry);
-    Status invalidate_and_destroy() noexcept;
-
-    std::size_t size() const noexcept { return entries_.size(); }
-    std::uint64_t captures() const noexcept { return captures_; }
-    std::uint64_t replays() const noexcept { return replays_; }
-    std::uint64_t fallbacks() const noexcept { return fallbacks_; }
-    bool is_capture_disabled() const noexcept { return capture_disabled_; }
-
-    void record_replay(Mistral5GraphEntry& entry) noexcept {
-        ++replays_;
-        entry.last_use = captures_ + replays_;
-    }
-    void record_fallback() noexcept { ++fallbacks_; }
-    void disable_capture() noexcept { capture_disabled_ = true; }
-
-private:
-    std::vector<Mistral5GraphEntry> entries_;
-    std::uint64_t captures_ = 0u;
-    std::uint64_t replays_ = 0u;
-    std::uint64_t fallbacks_ = 0u;
-    bool capture_disabled_ = false;
-};
+using Mistral5GraphEntry = gpu::HipGraphCacheEntry<Mistral5GraphKey, 4u>;
+using Mistral5GraphCache = gpu::HipGraphLruCache<Mistral5GraphKey, 4u>;
 
 }  // namespace shelf::mistral5
