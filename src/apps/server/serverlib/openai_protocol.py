@@ -841,6 +841,14 @@ def _parse_user_content_impl(
                     raise OpenAIProtocolError(str(exc), param=param) from exc
                 has_images = True
                 parts.append({"type": "image"})
+            elif item_type in ("video", "input_video", "video_url") or (
+                item_type is None and "video_url" in item
+            ):
+                raise OpenAIProtocolError(
+                    "video input is not supported",
+                    param=param,
+                    code="unsupported_parameter",
+                )
             elif "text" in item and item_type in (None, "text", "input_text"):
                 text = item["text"]
                 if not isinstance(text, str):

@@ -272,6 +272,10 @@ class ComputeSession {
     Status set_external_request_id(uint64_t id, int64_t external_request_id);
     Status set_ignore_eos(uint64_t id, bool ignore_eos);
     Status set_prefix_cache_save_hint(uint64_t id, uint32_t hint_position);
+    Status set_multimodal_prefill(
+        uint64_t id,
+        std::shared_ptr<runtime::MultimodalPrefillState> mm,
+        int32_t mrope_delta = 0);
     Status cancel(uint64_t id);
     Status retire(uint64_t id);
     Status cancel_all();

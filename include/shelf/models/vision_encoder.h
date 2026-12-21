@@ -15,6 +15,7 @@ namespace shelf::models {
 
 struct VisionReservePlan {
     bool enabled = false;
+    bool uses_mrope = true;
     uint32_t patch_dim = 0u;
     uint32_t spatial_merge_size = 0u;
     uint32_t out_hidden_size = 0u;
@@ -41,6 +42,7 @@ class VisionEncoderSession {
         uint32_t expected_out_hidden_size = 0u,
         uint32_t chunk_max_patches = kDefaultChunkMaxPatches);
 
+    [[nodiscard]] bool uses_mrope() const noexcept;
     [[nodiscard]] uint32_t patch_dim() const noexcept;
     [[nodiscard]] uint32_t spatial_merge_size() const noexcept;
     [[nodiscard]] uint32_t out_hidden_size() const noexcept;

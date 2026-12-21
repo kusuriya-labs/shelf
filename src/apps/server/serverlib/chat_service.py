@@ -746,6 +746,9 @@ class ChatService:
             raise
         except Exception as exc:
             raise OpenAIProtocolError(f"chat template failed: {exc}", param="messages") from exc
+        if any(int(token) == muse_codec.VIDEO_TOKEN_ID for token in prompt_ids):
+            raise OpenAIProtocolError("video input is not supported",
+                                      param="messages", code="unsupported_parameter")
         tool_prefix = ""
         channel_prefix = ""
         if request.response_schema is not None:

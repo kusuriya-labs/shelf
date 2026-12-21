@@ -850,7 +850,8 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     const uint32_t* token_bitmask,
     const DFlash2InlineTailCapture* inline_tail_capture,
     uint32_t junction_position,
-    bool defer_context) {
+    bool defer_context,
+    const DFlash2MultimodalPrefill* mm_prefill) {
     if (!decoder.initialized) {
         return Status::invalid_state("dflash2_spec_prefill: not initialized", __FILE__,
                                      __LINE__);
@@ -1025,6 +1026,63 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
             for (auto& opt : poptions) {
                 opt.prepared_external_input = ple_buffers.back().data();
                 opt.prepared_external_input_rows = n;
+            }
+        }
+        std::vector<uint32_t> local_rows;
+        struct ScopedMmRows {
+            uint32_t* ptr = nullptr;
+            hipStream_t stream = nullptr;
+            ~ScopedMmRows() {
+                if (ptr != nullptr) {
+                    (void)hipStreamSynchronize(stream);
+                    (void)hipFree(ptr);
+                }
+            }
+        } mm_rows_guard{nullptr, decoder.stream};
+        if (mm_prefill != nullptr && mm_prefill->num_embeds > 0u) {
+            if (mm_prefill->embed_positions == nullptr ||
+                mm_prefill->embeds_dev == nullptr ||
+                mm_prefill->hidden_size == 0u) {
+                return Status::invalid_argument(
+                    "dflash2_spec_prefill: incomplete multimodal prefill state",
+                    __FILE__, __LINE__);
+            }
+            const uint32_t chunk_end = offset + n;
+            const uint32_t* pos_begin = mm_prefill->embed_positions;
+            const uint32_t* pos_end = pos_begin + mm_prefill->num_embeds;
+            const uint32_t* it_first = std::lower_bound(pos_begin, pos_end, offset);
+            const uint32_t* it_last = std::lower_bound(it_first, pos_end, chunk_end);
+            const uint32_t count = static_cast<uint32_t>(it_last - it_first);
+            if (count > 0u) {
+                const uint32_t first_idx = static_cast<uint32_t>(it_first - pos_begin);
+                local_rows.resize(count);
+                for (uint32_t k = 0u; k < count; ++k) {
+                    local_rows[k] = it_first[k] - offset;
+                }
+                const std::size_t row_bytes = static_cast<std::size_t>(count) * sizeof(uint32_t);
+                hipError_t herr = hipMalloc(reinterpret_cast<void**>(&mm_rows_guard.ptr), row_bytes);
+                if (herr != hipSuccess) {
+                    return Status::hip_error(
+                        "dflash2_spec_prefill mm_rows alloc", hipGetErrorString(herr),
+                        __FILE__, __LINE__);
+                }
+                herr = hipMemcpyAsync(
+                    mm_rows_guard.ptr, local_rows.data(), row_bytes,
+                    hipMemcpyHostToDevice, decoder.stream);
+                if (herr != hipSuccess) {
+                    return Status::hip_error(
+                        "dflash2_spec_prefill mm_rows upload", hipGetErrorString(herr),
+                        __FILE__, __LINE__);
+                }
+                const bf16_t* slice_embeds =
+                    mm_prefill->embeds_dev +
+                    static_cast<std::size_t>(first_idx) * mm_prefill->hidden_size;
+                for (auto& opt : poptions) {
+                    opt.mm_embeds = slice_embeds;
+                    opt.mm_embed_rows = mm_rows_guard.ptr;
+                    opt.mm_embed_count = count;
+                    opt.mm_embed_hidden = mm_prefill->hidden_size;
+                }
             }
         }
         struct TimingEvents {

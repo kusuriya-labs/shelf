@@ -22,6 +22,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <unordered_map>
 #include <vector>
@@ -194,6 +195,23 @@ class ContinuousBatcher {
         prefix_cache_ = cache;
     }
 
+    using VisionEncodeFn = std::function<Status(
+        const bf16_t* pixel_values_host,
+        uint32_t num_patches,
+        const uint32_t* grid_thw_host,
+        uint32_t num_images,
+        bf16_t* out_embeds_dev,
+        uint32_t out_embed_rows,
+        hipStream_t stream,
+        double* encode_ms_out)>;
+
+    void set_vision_encoder(VisionEncodeFn fn) noexcept { vision_encode_ = std::move(fn); }
+
+    Status set_multimodal_prefill(
+        uint64_t id,
+        std::shared_ptr<MultimodalPrefillState> mm,
+        int32_t mrope_delta = 0);
+
     Status set_dflash2(const DFlash2BatcherBinding& binding);
     void clear_dflash2() noexcept { dflash_ = DFlash2BatcherBinding{}; }
 
@@ -215,6 +233,8 @@ class ContinuousBatcher {
     struct DFlash2RoundState;
 
     Status finish_request(RuntimeRequest& request, FinishReason reason, hipStream_t stream);
+
+    Status ensure_mm_embeds_device(RuntimeRequest& request);
 
     void prefix_save_prefill(RuntimeRequest& request);
 
@@ -260,6 +280,7 @@ class ContinuousBatcher {
     KVCapacityManager capacity_;
     TpBatchHook* tp_batch_hook_ = nullptr;
     PrefixCache* prefix_cache_ = nullptr;
+    VisionEncodeFn vision_encode_{};
     std::array<uint64_t, 64> recent_prefill_branches_{};
     DFlash2BatcherBinding dflash_{};
     uint64_t adaptive_round_ = 0;

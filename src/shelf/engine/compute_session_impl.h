@@ -53,6 +53,7 @@ struct ComputeSession::Impl {
     std::unique_ptr<models::ClefHeadSession> clef_head_;
     std::unique_ptr<models::VisionEncoderSession> vision_encoder_;
     bool vision_available_ = false;
+    bool vision_uses_mrope_ = true;
 
     runtime::LocalRuntime& local_runtime() {
         return borrowed_local_ != nullptr ? *borrowed_local_ : local_;

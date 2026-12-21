@@ -264,6 +264,13 @@ struct DFlash2InlineTailCapture {
     std::function<Status(uint32_t)> on_tail_captured{};
 };
 
+struct DFlash2MultimodalPrefill {
+    const uint32_t* embed_positions = nullptr;
+    uint32_t num_embeds = 0u;
+    uint32_t hidden_size = 0u;
+    const bf16_t* embeds_dev = nullptr;
+};
+
 Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     DFlash2SpecDecoder& decoder,
     const int32_t* prompt_tokens,
@@ -276,7 +283,8 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     const uint32_t* token_bitmask = nullptr,
     const DFlash2InlineTailCapture* inline_tail_capture = nullptr,
     uint32_t junction_position = 0u,
-    bool defer_context = false);
+    bool defer_context = false,
+    const DFlash2MultimodalPrefill* mm_prefill = nullptr);
 
 struct DFlash2TargetSnapshot {
     uint32_t position = 0u;
