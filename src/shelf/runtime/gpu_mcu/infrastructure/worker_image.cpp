@@ -14,10 +14,6 @@
 #include <shelf_gpu_mcu_qsa_key_cache_hsaco.inc>
 #include <shelf_gpu_mcu_qsa_select_hsaco.inc>
 #include <shelf_gpu_mcu_qsa_sparse_hsaco.inc>
-#include <shelf_gpu_mcu_qwen4_verify_hsaco.inc>
-#include <shelf_gpu_mcu_qwen4_batch_decode_hsaco.inc>
-#include <shelf_gpu_mcu_qwen4_batch_decode_m16_hsaco.inc>
-#include <shelf_gpu_mcu_qwen4_mtp_draft_hsaco.inc>
 #include <shelf_gpu_mcu_head_screen_hsaco.inc>
 #include <shelf_gpu_mcu_mtp_batch_ops_hsaco.inc>
 #include <shelf_gpu_mcu_ple_gather_hsaco.inc>
@@ -105,34 +101,6 @@ GpuMcuWorkerImage gpu_mcu_qsa_sparse_image() {
     return GpuMcuWorkerImage{
         reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_qsa_sparse_hsaco),
         shelf_gpu_mcu_qsa_sparse_hsaco_len,
-    };
-}
-
-GpuMcuWorkerImage gpu_mcu_qwen4_verify_image() {
-    return GpuMcuWorkerImage{
-        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_qwen4_verify_hsaco),
-        shelf_gpu_mcu_qwen4_verify_hsaco_len,
-    };
-}
-
-GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_image() {
-    return GpuMcuWorkerImage{
-        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_qwen4_batch_decode_hsaco),
-        shelf_gpu_mcu_qwen4_batch_decode_hsaco_len,
-    };
-}
-
-GpuMcuWorkerImage gpu_mcu_qwen4_batch_decode_m16_image() {
-    return GpuMcuWorkerImage{
-        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_qwen4_batch_decode_m16_hsaco),
-        shelf_gpu_mcu_qwen4_batch_decode_m16_hsaco_len,
-    };
-}
-
-GpuMcuWorkerImage gpu_mcu_qwen4_mtp_draft_image() {
-    return GpuMcuWorkerImage{
-        reinterpret_cast<const unsigned char*>(shelf_gpu_mcu_qwen4_mtp_draft_hsaco),
-        shelf_gpu_mcu_qwen4_mtp_draft_hsaco_len,
     };
 }
 

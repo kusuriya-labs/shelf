@@ -1,6 +1,8 @@
 #define SHELF_GPU_MCU_HSACO 1
 #include <shelf/quantization/codec/e4m3_detail.h>
 #include <hip/hip_fp8.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
+#include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
 #include "shelf/kernels/fused/qwen4_35b/detail/common_device.h"
 #include "shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
@@ -280,11 +282,11 @@ int main() {
     }
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) return 77;
-    check_residency(ctx, mcu::gpu_mcu_qwen4_verify_image(),
+    check_residency(ctx, shelf::qwen4::gpu_mcu_qwen4_verify_image(),
                     {mcu::kGpuMcuQwen4VerifyRotG4Symbol, mcu::kGpuMcuQwen4VerifyBf16Symbol,
                      mcu::kGpuMcuQwen4VerifyFp8Symbol, mcu::kGpuMcuQwen4VerifyRotG4M5Symbol,
                      mcu::kGpuMcuQwen4VerifyBf16M5Symbol, mcu::kGpuMcuQwen4VerifyFp8M5Symbol});
-    check_residency(ctx, mcu::gpu_mcu_qwen4_mtp_draft_image(), {mcu::kGpuMcuQwen4MtpDraftFp8Symbol});
+    check_residency(ctx, shelf::qwen4::gpu_mcu_qwen4_mtp_draft_image(), {mcu::kGpuMcuQwen4MtpDraftFp8Symbol});
     uint32_t* dev = nullptr;
     std::array<uint32_t, kCap + 2u> out{};
     if (hipMalloc(&dev, sizeof(out) + 4096u * sizeof(uint32_t)) != hipSuccess) return 1;

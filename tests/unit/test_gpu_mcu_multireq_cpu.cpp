@@ -1,5 +1,6 @@
 #include "support/test_harness.h"
 
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
 

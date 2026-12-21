@@ -6,17 +6,20 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/models/common/emitter.h>
 #include <shelf/models/common/qwen_backbone/head_lowering.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
+#include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/quantization/weight_format.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/gdn_spec_history.h>
-#include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
@@ -113,7 +116,7 @@ void test_m16_verify_gdn_conv_capture_and_rollback(int dev) {
         queue, verify_img.data, verify_img.bytes, mcu::kGpuMcuBatchMtpVerifyBf16Symbol);
     auto co_rb_r = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, ops_img.data, ops_img.bytes, mcu::kGpuMcuMtpRollbackFusedSymbol);
-    const auto small_img = mcu::gpu_mcu_qwen4_verify_image();
+    const auto small_img = q4::gpu_mcu_qwen4_verify_image();
     auto co_small_r = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, small_img.data, small_img.bytes, mcu::kGpuMcuQwen4VerifyBf16Symbol);
     check(co_small_r.ok(), "load small verify bf16");
@@ -733,6 +736,7 @@ void test_fsm_accept_and_inline_rollback_paths(int dev) {
     auto* d_step_args = static_cast<mcu::McuMtpDraftStepArgs*>(dalloc(sizeof(mcu::McuMtpDraftStepArgs)));
     auto* d_rb_args = static_cast<mcu::McuMtpRollbackArgs*>(dalloc(sizeof(mcu::McuMtpRollbackArgs)));
     auto* d_draft0_args = static_cast<krn::Qwen4_35bMtpDraftArgs*>(dalloc(sizeof(krn::Qwen4_35bMtpDraftArgs)));
+    auto* d_draft0_args_view = static_cast<mcu::McuMtpDraftArgsView*>(dalloc(sizeof(mcu::McuMtpDraftArgsView)));
     auto* d_d0_toks = static_cast<int32_t*>(dalloc(kRows * sizeof(int32_t)));
     auto* d_d0_pos = static_cast<uint32_t*>(dalloc(kRows * sizeof(uint32_t)));
     auto* d_vpos = static_cast<uint32_t*>(dalloc(kRows * sizeof(uint32_t)));
@@ -900,7 +904,7 @@ void test_fsm_accept_and_inline_rollback_paths(int dev) {
     cfg.output_base = reinterpret_cast<uint64_t>(out_dummy);
     cfg.timestamps_base = reinterpret_cast<uint64_t>(ts_dummy);
     cfg.template_source = 1u;
-    cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+    cfg.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
     cfg.barrier = 1u;
     cfg.prepared_enabled = 1u;
     cfg.idle_sleep = 1u;
@@ -983,6 +987,13 @@ void test_fsm_accept_and_inline_rollback_paths(int dev) {
         h_rb.ple_history_elems = kPleElems;
         h_rb.slot = 0u;
 
+        mcu::McuMtpDraftArgsView h_draft0_view{};
+        h_draft0_view.hidden_in = &d_draft0_args->hidden_in;
+        h_draft0_view.wide_hidden_out = &d_draft0_args->wide_hidden_out;
+        h_draft0_view.rows = &d_draft0_args->rows;
+        check(hipMemcpy(d_draft0_args_view, &h_draft0_view, sizeof(h_draft0_view), hipMemcpyHostToDevice) == hipSuccess,
+              label);
+
         mcu::McuMtpAcceptArgs h_aa{};
         h_aa.verify_tokens = d_vtok;
         h_aa.refine_max_val = d_rmv;
@@ -990,7 +1001,7 @@ void test_fsm_accept_and_inline_rollback_paths(int dev) {
         h_aa.unique_count = d_uc;
         h_aa.output = d_aout;
         h_aa.rollback_args = d_rb_args;
-        h_aa.draft0_args = d_draft0_args;
+        h_aa.draft0_args = d_draft0_args_view;
         h_aa.draft0_tokens_dev = d_d0_toks;
         h_aa.draft0_positions_dev = d_d0_pos;
         h_aa.verify_positions_dev = d_vpos;

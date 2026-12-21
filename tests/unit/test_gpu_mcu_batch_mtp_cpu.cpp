@@ -1,5 +1,5 @@
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
-#include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/spec_sampling_coupling.h>

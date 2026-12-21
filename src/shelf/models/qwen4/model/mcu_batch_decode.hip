@@ -1,5 +1,7 @@
 #include "mcu_batch_decode.h"
 #include "mcu_mtp_verify.h"
+#include "mcu_worker_images.h"
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 
 #include <shelf/inference/execution/mcu_moe_dispatch.h>
@@ -251,8 +253,8 @@ struct McuBatchDecodeRuntime {
         ring_seq_key.fill(0u);
         ring_cursor.fill(0u);
 
-        const mcu::GpuMcuWorkerImage img_bd = mcu::gpu_mcu_qwen4_batch_decode_image();
-        const mcu::GpuMcuWorkerImage img_bd_m16 = mcu::gpu_mcu_qwen4_batch_decode_m16_image();
+        const mcu::GpuMcuWorkerImage img_bd = gpu_mcu_qwen4_batch_decode_image();
+        const mcu::GpuMcuWorkerImage img_bd_m16 = gpu_mcu_qwen4_batch_decode_m16_image();
         const mcu::GpuMcuWorkerImage img_hs = mcu::gpu_mcu_head_screen_image();
 
         constexpr std::array bd_syms{
@@ -553,7 +555,7 @@ struct McuBatchDecodeRuntime {
         mcu::GpuMcuSessionFsmSpec fspec{};
         fspec.plan_id = 0x4d524234u;
         fspec.variant_count = kBatchVariants;
-        fspec.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        fspec.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
         fspec.chain_max_rows = 32u;
         fspec.queue_ahead_depth = 32u;
         fspec.doorbell_batch = 8u;

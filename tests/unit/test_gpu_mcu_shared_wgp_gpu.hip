@@ -1,5 +1,7 @@
 #include "support/test_harness.h"
 
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
+#include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
@@ -145,7 +147,7 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                 prop.name, prop.multiProcessorCount, prop.sharedMemPerMultiprocessor,
                 prop.regsPerMultiprocessor);
 
-    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuDefaultFsmDynamicLdsBytes);
     if (!ctx.check(fsm_res.ok(), "query micro_fsm resource")) return;
     const auto& fsm = fsm_res.value();
     std::printf("[audit] micro_fsm vgpr=%u lds=%u max_blocks=%u\n",
@@ -160,25 +162,25 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                   0, probe, {mcu::kGpuMcuSharedWgpCoopV141Symbol}, 124u, nullptr),
               "real image rejects grid 128 and permits isolated grid 124");
     ctx.check(mcu::gpu_mcu_coop_image_fits(
-                  0, mcu::gpu_mcu_qwen4_batch_decode_image(),
+                  0, shelf::qwen4::gpu_mcu_qwen4_batch_decode_image(),
                   {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeFp8Symbol}, 128u, &fsm) &&
               mcu::gpu_mcu_coop_image_fits(
-                  0, mcu::gpu_mcu_qwen4_batch_decode_image(),
+                  0, shelf::qwen4::gpu_mcu_qwen4_batch_decode_image(),
                   {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeFp8Symbol}, 124u, nullptr),
               "production unified batch decode image passes both shared 128 and isolated 124 gates");
     ctx.check(mcu::gpu_mcu_coop_image_fits(
-                  0, mcu::gpu_mcu_qwen4_batch_decode_m16_image(),
+                  0, shelf::qwen4::gpu_mcu_qwen4_batch_decode_m16_image(),
                   {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol}, 128u, &fsm) &&
               mcu::gpu_mcu_coop_image_fits(
-                  0, mcu::gpu_mcu_qwen4_batch_decode_m16_image(),
+                  0, shelf::qwen4::gpu_mcu_qwen4_batch_decode_m16_image(),
                   {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol}, 124u, nullptr),
@@ -210,7 +212,7 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                   {mcu::kGpuMcuSharedWgpCoopV120Symbol}, 128u, true);
     inspect_image("probe_worker_v141", mcu::gpu_mcu_worker_image(),
                   {mcu::kGpuMcuSharedWgpCoopV141Symbol}, 127u, true);
-    inspect_image("qwen4_verify", mcu::gpu_mcu_qwen4_verify_image(),
+    inspect_image("qwen4_verify", shelf::qwen4::gpu_mcu_qwen4_verify_image(),
                   {mcu::kGpuMcuQwen4VerifyRotG4Symbol,
                    mcu::kGpuMcuQwen4VerifyBf16Symbol,
                    mcu::kGpuMcuQwen4VerifyFp8Symbol,
@@ -218,16 +220,16 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                    mcu::kGpuMcuQwen4VerifyBf16M5Symbol,
                    mcu::kGpuMcuQwen4VerifyFp8M5Symbol},
                   128u, true);
-    inspect_image("qwen4_mtp_draft", mcu::gpu_mcu_qwen4_mtp_draft_image(),
+    inspect_image("qwen4_mtp_draft", shelf::qwen4::gpu_mcu_qwen4_mtp_draft_image(),
                   {mcu::kGpuMcuQwen4MtpDraftFp8Symbol}, 128u, true);
-    inspect_image("qwen4_batch_decode_single", mcu::gpu_mcu_qwen4_batch_decode_image(),
+    inspect_image("qwen4_batch_decode_single", shelf::qwen4::gpu_mcu_qwen4_batch_decode_image(),
                   {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol}, 128u, true);
-    inspect_image("qwen4_batch_decode", mcu::gpu_mcu_qwen4_batch_decode_image(),
+    inspect_image("qwen4_batch_decode", shelf::qwen4::gpu_mcu_qwen4_batch_decode_image(),
                   {mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeFp8Symbol},
                   128u, true);
-    inspect_image("qwen4_batch_decode_m16", mcu::gpu_mcu_qwen4_batch_decode_m16_image(),
+    inspect_image("qwen4_batch_decode_m16", shelf::qwen4::gpu_mcu_qwen4_batch_decode_m16_image(),
                   {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
                    mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol},
@@ -398,7 +400,7 @@ ProbeOutcome run_shared_wgp_probe(
         cfg.output_base = reinterpret_cast<uint64_t>(out_dummy);
         cfg.timestamps_base = reinterpret_cast<uint64_t>(ts_dummy);
         cfg.template_source = 1u;
-        cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        cfg.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
         cfg.barrier = 1u;
         cfg.prepared_enabled = 1u;
         cfg.idle_sleep = 1u;
@@ -538,7 +540,7 @@ void test_hardware_coresidency_and_stress(shelf_test::TestContext& ctx) {
                   r_overcap.max_arrived_observed < 192u && r_overcap.max_arrived_observed >= 127u,
               "over-capacity launch cleanly stops via watchdog and reports exact physical residency");
 
-    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuDefaultFsmDynamicLdsBytes);
     if (ctx.check(fsm_res.ok(), "query fsm resource for fallback test")) {
         mcu::GpuMcuSharedWgpKernelResource over_worker{};
         over_worker.threads_per_block = 256u;

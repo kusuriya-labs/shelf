@@ -1,5 +1,5 @@
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
-#include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
@@ -41,7 +41,7 @@ void test_shared_wgp_occupancy(int dev) {
     const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image();
     check(img.data != nullptr && img.bytes > 0u, "batch_mtp image non-empty");
 
-    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuDefaultFsmDynamicLdsBytes);
     check(fsm_res.ok(), "query fsm kernel resource ok");
     if (!fsm_res.ok()) return;
 
@@ -63,7 +63,7 @@ void test_shared_wgp_occupancy(int dev) {
 
 void test_gdn_flush_and_accept_via_fsm(int dev) {
     const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image();
-    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuDefaultFsmDynamicLdsBytes);
     const bool shared_wgp = fsm_res.ok() && mcu::gpu_mcu_coop_image_fits(
         dev, img,
         {mcu::kGpuMcuBatchMtpDraftFp8Symbol,
@@ -421,7 +421,7 @@ void test_gdn_flush_and_accept_via_fsm(int dev) {
         cfg.output_base = reinterpret_cast<uint64_t>(out_dummy);
         cfg.timestamps_base = reinterpret_cast<uint64_t>(ts_dummy);
         cfg.template_source = 1u;
-        cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        cfg.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
         cfg.barrier = 1u;
         cfg.prepared_enabled = 1u;
         cfg.idle_sleep = 1u;
@@ -578,7 +578,7 @@ void test_batch_mtp_draft_fp8_exl3_multilane_parity(int dev) {
     namespace qnt = ::shelf::quantization;
 
     const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image();
-    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuDefaultFsmDynamicLdsBytes);
     const bool shared_wgp = fsm_res.ok() && mcu::gpu_mcu_coop_image_fits(
         dev, img, {mcu::kGpuMcuBatchMtpDraftFp8Symbol},
         mcu::kBatchMtpGridSharedWgp, &fsm_res.value());
@@ -1047,7 +1047,7 @@ void test_batch_mtp_draft_fp8_exl3_multilane_parity(int dev) {
 
 void test_batch_mtp_shadow_ngram_and_burst8_via_fsm(int dev) {
     const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_batch_mtp_image();
-    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuDefaultFsmDynamicLdsBytes);
     const bool shared_wgp = fsm_res.ok() && mcu::gpu_mcu_coop_image_fits(
         dev, img,
         {mcu::kGpuMcuBatchMtpDraftFp8Symbol,

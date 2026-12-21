@@ -1,4 +1,4 @@
-#include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>

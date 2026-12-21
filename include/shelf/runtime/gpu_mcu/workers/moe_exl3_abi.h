@@ -6,7 +6,6 @@
 #include <shelf/kernels/fused/moe/plan_arrays.h>
 #include <shelf/kernels/fused/ple_gather.h>
 #include <shelf/kernels/fused/qsa_key_cache.h>
-#include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/gdn/conv1d.h>
@@ -96,22 +95,6 @@ inline constexpr const char* kGpuMcuQsaSparseAttnBf16B1Symbol =
     "shelf_gpu_mcu_qsa_sparse_attn_bf16_b1";
 inline constexpr const char* kGpuMcuQsaSparseAttnFp8B1Symbol =
     "shelf_gpu_mcu_qsa_sparse_attn_fp8_b1";
-inline constexpr const char* kGpuMcuQwen4VerifyRotG4Symbol =
-    "shelf_gpu_mcu_qwen4_35b_verify_rotg4";
-inline constexpr const char* kGpuMcuQwen4VerifyBf16Symbol =
-    "shelf_gpu_mcu_qwen4_35b_verify_bf16";
-inline constexpr const char* kGpuMcuQwen4VerifyFp8Symbol =
-    "shelf_gpu_mcu_qwen4_35b_verify_fp8";
-inline constexpr const char* kGpuMcuQwen4VerifyRotG4M5Symbol =
-    "shelf_gpu_mcu_qwen4_35b_verify_rotg4_m5";
-inline constexpr const char* kGpuMcuQwen4VerifyBf16M5Symbol =
-    "shelf_gpu_mcu_qwen4_35b_verify_bf16_m5";
-inline constexpr const char* kGpuMcuQwen4VerifyFp8M5Symbol =
-    "shelf_gpu_mcu_qwen4_35b_verify_fp8_m5";
-inline constexpr const char* kGpuMcuQwen4MtpDraftFp8Symbol =
-    "shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8";
-inline constexpr const char* kGpuMcuQwen4MtpDraftTreeD2Fp8Symbol =
-    "shelf_gpu_mcu_qwen4_35b_mtp_draft_tree_d2_fp8";
 inline constexpr const char* kGpuMcuHeadScreenRotatePrepSymbol =
     "shelf_gpu_mcu_head_screen_rotate_prep";
 inline constexpr const char* kGpuMcuHeadScreenFwdR1Symbol =
@@ -480,6 +463,12 @@ struct alignas(16) McuMultiWgpSamplingArgs {
     uint32_t reserved0 = 0u;
 };
 
+struct McuMtpDraftArgsView {
+    const ::shelf::bf16_t** hidden_in = nullptr;
+    ::shelf::bf16_t** wide_hidden_out = nullptr;
+    uint32_t* rows = nullptr;
+};
+
 struct alignas(16) McuMtpAcceptArgs;
 
 struct alignas(16) McuMtpDraftStepArgs {
@@ -487,8 +476,8 @@ struct alignas(16) McuMtpDraftStepArgs {
     const int32_t* refine_max_id = nullptr;
     const uint32_t* unique_count = nullptr;
     int32_t* verify_tokens_dev = nullptr;
-    ::shelf::kernel::Qwen4_35bMtpDraftArgs* cur_draft_args = nullptr;
-    ::shelf::kernel::Qwen4_35bMtpDraftArgs* next_draft_args = nullptr;
+    McuMtpDraftArgsView* cur_draft_args = nullptr;
+    McuMtpDraftArgsView* next_draft_args = nullptr;
     int32_t* next_draft_tokens_dev = nullptr;
     uint32_t* next_draft_positions_dev = nullptr;
     const uint32_t* verify_positions_dev = nullptr;
@@ -553,7 +542,7 @@ struct alignas(16) McuMtpAcceptArgs {
     ::shelf::kernel::GdnRecurrenceArgs* commit_args = nullptr;
     McuMtpCopyHiddenArgs* copy_hidden_args = nullptr;
     McuPleGatherArgs* ple_gather_args = nullptr;
-    ::shelf::kernel::Qwen4_35bMtpDraftArgs* draft0_args = nullptr;
+    McuMtpDraftArgsView* draft0_args = nullptr;
     int32_t* draft0_tokens_dev = nullptr;
     uint32_t* draft0_positions_dev = nullptr;
     uint32_t* verify_positions_dev = nullptr;
@@ -873,8 +862,6 @@ GpuMcuWorkerImage gpu_mcu_gdn_recurrence_image();
 GpuMcuWorkerImage gpu_mcu_qsa_key_cache_image();
 GpuMcuWorkerImage gpu_mcu_qsa_select_image();
 GpuMcuWorkerImage gpu_mcu_qsa_sparse_image();
-GpuMcuWorkerImage gpu_mcu_qwen4_verify_image();
-GpuMcuWorkerImage gpu_mcu_qwen4_mtp_draft_image();
 GpuMcuWorkerImage gpu_mcu_head_screen_image();
 GpuMcuWorkerImage gpu_mcu_mtp_batch_ops_image();
 GpuMcuWorkerImage gpu_mcu_ple_gather_image();

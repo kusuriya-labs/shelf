@@ -251,6 +251,22 @@ int main() {
         scan_clean(file, {"PagedKVPool", "GpuArena", "hipStream_t", "Executor",
                           "ContinuousBatcher", "shelf/models/"});
     }
+    for (const auto& dir : {root / "include/shelf/runtime/gpu_mcu",
+                            root / "src/shelf/runtime/gpu_mcu"}) {
+        scan_clean(dir, {"qwen4", "Qwen4", "qwen4_35b", "shelf/kernels/fused/qwen4",
+                         "mistral5", "hy4_flash"});
+    }
+    {
+        const std::string substrate_cmake = read_file(root / "cmake/gpu_mcu/substrate.cmake");
+        for (const char* needle : {"qwen4", "Qwen4", "qwen4_35b",
+                                   "shelf/kernels/fused/qwen4", "mistral5", "hy4_flash"}) {
+            if (contains(substrate_cmake, needle)) {
+                fail(std::string("cmake/gpu_mcu/substrate.cmake references ") + needle);
+            } else {
+                ++context.passed;
+            }
+        }
+    }
     {
         const std::string cmake_text = read_file(root / "cmake/targets.cmake");
         const size_t pos = cmake_text.find("add_library(shelf_inference_execution");

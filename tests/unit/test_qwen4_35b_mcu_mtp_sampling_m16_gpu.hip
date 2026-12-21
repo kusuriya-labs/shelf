@@ -1,5 +1,7 @@
 #include "support/test_harness.h"
 
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
+#include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
@@ -225,7 +227,7 @@ void run_fsm_m16_sampling_tests(shelf_test::TestContext& ctx) {
     auto queue = q_r.release();
 
     const mcu::GpuMcuWorkerImage ops_img = mcu::gpu_mcu_mtp_batch_ops_image();
-    const mcu::GpuMcuWorkerImage bd_img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    const mcu::GpuMcuWorkerImage bd_img = shelf::qwen4::gpu_mcu_qwen4_batch_decode_image();
     ctx.check(ops_img.data != nullptr && ops_img.bytes > 0u &&
               bd_img.data != nullptr && bd_img.bytes > 0u,
               "fsm m16: worker images non-empty");
@@ -482,7 +484,7 @@ void run_fsm_m16_sampling_tests(shelf_test::TestContext& ctx) {
     cfg.output_base = reinterpret_cast<uint64_t>(out_dummy);
     cfg.timestamps_base = reinterpret_cast<uint64_t>(ts_dummy);
     cfg.template_source = 1u;
-    cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+    cfg.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
     cfg.barrier = 1u;
     cfg.prepared_enabled = 1u;
     cfg.idle_sleep = 1u;

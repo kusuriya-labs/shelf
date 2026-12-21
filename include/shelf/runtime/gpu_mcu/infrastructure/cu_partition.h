@@ -27,7 +27,7 @@ inline constexpr uint32_t kGpuMcuR9700LdsPerWgpBytes =
     verified::kVerifiedR9700LdsBudgetBytes;
 inline constexpr uint32_t kGpuMcuR9700LdsGranuleBytes = 1024u;
 
-inline constexpr uint32_t kGpuMcuQwen4FsmDynamicLdsBytes = 2048u;
+inline constexpr uint32_t kGpuMcuDefaultFsmDynamicLdsBytes = 2048u;
 
 inline constexpr uint32_t gpu_mcu_shared_wgp_grid(
     uint32_t total_wgps,

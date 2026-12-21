@@ -26,7 +26,7 @@ struct GpuMcuSessionTableSpec {
 struct GpuMcuSessionFsmSpec {
     uint32_t plan_id = 0u;
     uint32_t variant_count = 0u;
-    uint32_t lds_budget_bytes = kGpuMcuQwen4FsmDynamicLdsBytes;
+    uint32_t lds_budget_bytes = kGpuMcuDefaultFsmDynamicLdsBytes;
     uint32_t chain_max_rows = 32u;
     uint32_t queue_ahead_depth = 32u;
     uint32_t doorbell_batch = 8u;
@@ -63,7 +63,7 @@ public:
         int device,
         std::span<const GpuMcuCoopImageRequirement> coop_images,
         uint32_t control_wgps = 1u,
-        uint32_t fsm_dynamic_lds_bytes = kGpuMcuQwen4FsmDynamicLdsBytes);
+        uint32_t fsm_dynamic_lds_bytes = kGpuMcuDefaultFsmDynamicLdsBytes);
 
     Status allocate_tables(const GpuMcuSessionTableSpec& spec);
 

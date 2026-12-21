@@ -3,11 +3,13 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/models/qwen4/model/mcu_batch_mtp.h>
+#include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/quantization/weight_format.h>
-#include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
@@ -1545,7 +1547,7 @@ void test_5_slot_isolation_and_fail_closed(TreeVerifyEnv& env) {
 }
 
 void test_6_draft_tree_d2(int dev) {
-    const mcu::GpuMcuWorkerImage img = mcu::gpu_mcu_qwen4_mtp_draft_image();
+    const mcu::GpuMcuWorkerImage img = q4::gpu_mcu_qwen4_mtp_draft_image();
     check(img.data != nullptr && img.bytes > 0u, "mtp draft image non-empty");
     if (img.data == nullptr || img.bytes == 0u) return;
 

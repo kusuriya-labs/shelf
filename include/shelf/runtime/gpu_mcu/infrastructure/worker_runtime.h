@@ -38,13 +38,13 @@ Result<GpuMcuWorkerSelection> gpu_mcu_select_coop_grid(
     int device,
     std::span<const GpuMcuCoopImageRequirement> images,
     uint32_t control_wgps = 1u,
-    uint32_t fsm_dynamic_lds_bytes = kGpuMcuQwen4FsmDynamicLdsBytes);
+    uint32_t fsm_dynamic_lds_bytes = kGpuMcuDefaultFsmDynamicLdsBytes);
 
 Result<GpuMcuWorkerSubstrate> gpu_mcu_create_worker_substrate(
     int device,
     std::span<const GpuMcuCoopImageRequirement> images,
     uint32_t control_wgps = 1u,
-    uint32_t fsm_dynamic_lds_bytes = kGpuMcuQwen4FsmDynamicLdsBytes,
+    uint32_t fsm_dynamic_lds_bytes = kGpuMcuDefaultFsmDynamicLdsBytes,
     uint32_t queue_size = kAqlDefaultQueueSize);
 
 }

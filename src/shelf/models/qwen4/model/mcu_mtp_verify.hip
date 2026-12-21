@@ -1,9 +1,12 @@
 #include "mcu_mtp_verify.h"
 #include "mcu_batch_mtp.h"
+#include "mcu_worker_images.h"
 
 #include <shelf/inference/execution/decode_perf_stats.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
+#include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
-#include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/persistent_session.h>
@@ -218,9 +221,11 @@ struct alignas(64) McuMtpVerifyPayload {
     ::shelf::runtime::DeviceRequestDescriptor commit_req{};
 
     krn::Qwen4_35bMtpDraftArgs draft0_args{};
+    mcu::McuMtpDraftArgsView draft0_args_view{};
     mcu::McuHeadScreenVerifyArgs draft0_head_args{};
     mcu::McuMtpDraftStepArgs draft0_step_args{};
     krn::Qwen4_35bMtpDraftArgs draft1_args{};
+    mcu::McuMtpDraftArgsView draft1_args_view{};
     mcu::McuHeadScreenVerifyArgs draft1_head_args{};
     mcu::McuMtpDraftStepArgs draft1_step_args{};
     krn::Qwen4_35bMtpDraftArgs draft2_args{};
@@ -374,13 +379,13 @@ struct McuMtpVerifyRuntime {
     Status init(int dev) {
         if (initialized) return Status::make_ok();
         device = dev;
-        const mcu::GpuMcuWorkerImage img_v = mcu::gpu_mcu_qwen4_verify_image();
-        const mcu::GpuMcuWorkerImage img_d = mcu::gpu_mcu_qwen4_mtp_draft_image();
+        const mcu::GpuMcuWorkerImage img_v = gpu_mcu_qwen4_verify_image();
+        const mcu::GpuMcuWorkerImage img_d = gpu_mcu_qwen4_mtp_draft_image();
         const mcu::GpuMcuWorkerImage img_hs = mcu::gpu_mcu_head_screen_image();
         const mcu::GpuMcuWorkerImage img_mtp = mcu::gpu_mcu_mtp_batch_ops_image();
         const mcu::GpuMcuWorkerImage img_rec = mcu::gpu_mcu_gdn_recurrence_image();
         const mcu::GpuMcuWorkerImage img_ple = mcu::gpu_mcu_ple_gather_image();
-        const mcu::GpuMcuWorkerImage img_bd = mcu::gpu_mcu_qwen4_batch_decode_image();
+        const mcu::GpuMcuWorkerImage img_bd = gpu_mcu_qwen4_batch_decode_image();
         const mcu::GpuMcuWorkerImage img_bmtp = gpu_mcu_qwen4_batch_mtp_image();
 
         constexpr std::array verify_syms{
@@ -738,7 +743,7 @@ struct McuMtpVerifyRuntime {
         mcu::GpuMcuSessionFsmSpec fspec{};
         fspec.plan_id = 0x4d545034u;
         fspec.variant_count = kMtpVariants;
-        fspec.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        fspec.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
         fspec.chain_max_rows = 32u;
         fspec.queue_ahead_depth = 32u;
         fspec.doorbell_batch = 8u;
@@ -1902,9 +1907,16 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             sa.tree_m13 = tree_m13_enabled ? &rt->dev_payload->tree_m13 : nullptr;
         };
 
+        p.draft0_args_view.hidden_in = &rt->dev_payload->draft0_args.hidden_in;
+        p.draft0_args_view.wide_hidden_out = &rt->dev_payload->draft0_args.wide_hidden_out;
+        p.draft0_args_view.rows = &rt->dev_payload->draft0_args.rows;
+        p.draft1_args_view.hidden_in = &rt->dev_payload->draft1_args.hidden_in;
+        p.draft1_args_view.wide_hidden_out = &rt->dev_payload->draft1_args.wide_hidden_out;
+        p.draft1_args_view.rows = &rt->dev_payload->draft1_args.rows;
+
         fill_step_common(p.draft0_step_args);
-        p.draft0_step_args.cur_draft_args = &rt->dev_payload->draft0_args;
-        p.draft0_step_args.next_draft_args = &rt->dev_payload->draft1_args;
+        p.draft0_step_args.cur_draft_args = &rt->dev_payload->draft0_args_view;
+        p.draft0_step_args.next_draft_args = &rt->dev_payload->draft1_args_view;
         p.draft0_step_args.next_draft_tokens_dev = rt->dev_payload->draft1_tokens_dev;
         p.draft0_step_args.next_draft_positions_dev = rt->dev_payload->draft1_positions_dev;
         p.draft0_step_args.branch_flag_ptr = &rt->dev_payload->branch_d0_flag;
@@ -1920,8 +1932,8 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft0_step_args.margin_thresh = dyn_k_th1;
 
         fill_step_common(p.draft1_step_args);
-        p.draft1_step_args.cur_draft_args = &rt->dev_payload->draft1_args;
-        p.draft1_step_args.next_draft_args = &rt->dev_payload->draft1_args;
+        p.draft1_step_args.cur_draft_args = &rt->dev_payload->draft1_args_view;
+        p.draft1_step_args.next_draft_args = &rt->dev_payload->draft1_args_view;
         p.draft1_step_args.next_draft_tokens_dev = rt->dev_payload->draft1_tokens_dev;
         p.draft1_step_args.next_draft_positions_dev = rt->dev_payload->draft1_positions_dev;
         p.draft1_step_args.branch_flag_ptr = &rt->dev_payload->branch_dl_continue_flag;
@@ -2171,7 +2183,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     p.accept_args.copy_hidden_args = &rt->dev_payload->copy_hidden_args;
     p.accept_args.ple_gather_args = (auto_loop && tail->has_ple_gather && base_verify_args.ple_external != nullptr)
         ? &rt->dev_payload->ple_gather_args : nullptr;
-    p.accept_args.draft0_args = auto_loop ? &rt->dev_payload->draft0_args : nullptr;
+    p.accept_args.draft0_args = auto_loop ? &rt->dev_payload->draft0_args_view : nullptr;
     p.accept_args.draft0_tokens_dev = auto_loop ? rt->dev_payload->draft0_tokens_dev : nullptr;
     p.accept_args.draft0_positions_dev = auto_loop ? rt->dev_payload->draft0_positions_dev : nullptr;
     p.accept_args.verify_positions_dev = auto_loop ? rt->dev_payload->verify_positions_dev : nullptr;

@@ -1568,9 +1568,9 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
                     for (uint32_t i = 0u; i < committed; ++i) {
                         a->draft0_positions_dev[i] = prev_pos + i;
                     }
-                    a->draft0_args->rows = committed;
+                    *a->draft0_args->rows = committed;
                     if (a->verify_wide_hidden != nullptr) {
-                        a->draft0_args->hidden_in = a->verify_wide_hidden;
+                        *a->draft0_args->hidden_in = a->verify_wide_hidden;
                     }
                     if (a->ple_gather_args != nullptr) {
                         McuPleGatherArgs* pg = a->ple_gather_args;
@@ -2423,11 +2423,11 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step_tree_m13(
                 t13->draft_cand_logits, vocab, a->hs_unique_blocks, nullptr, n_blocks, 1ull,
                 ds, dfa_st, nullptr, 0u, d1_t0, d1_t1, d1_t2);
         }
-        if (a->cur_draft_args != nullptr && a->cur_draft_args->wide_hidden_out != nullptr &&
+        if (a->cur_draft_args != nullptr && *a->cur_draft_args->wide_hidden_out != nullptr &&
             t13->draft1_hidden_in != nullptr) {
-            const uint32_t prev_rows = a->cur_draft_args->rows;
+            const uint32_t prev_rows = *a->cur_draft_args->rows;
             const auto* src_h = reinterpret_cast<const uint16_t*>(
-                a->cur_draft_args->wide_hidden_out +
+                *a->cur_draft_args->wide_hidden_out +
                 static_cast<size_t>(prev_rows > 0u ? (prev_rows - 1u) : 0u) * 8192u);
             auto* dst_h = reinterpret_cast<uint16_t*>(t13->draft1_hidden_in);
             for (uint32_t b = 0u; b < 3u; ++b) {
@@ -2448,8 +2448,8 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step_tree_m13(
                 a->next_draft_positions_dev[0] = d1_pos;
                 a->next_draft_positions_dev[1] = d1_pos;
                 a->next_draft_positions_dev[2] = d1_pos;
-                a->next_draft_args->hidden_in = t13->draft1_hidden_in;
-                a->next_draft_args->rows = 3u;
+                *a->next_draft_args->hidden_in = t13->draft1_hidden_in;
+                *a->next_draft_args->rows = 3u;
             }
             if (t13->draft1_hs_rows_ptr != nullptr) *t13->draft1_hs_rows_ptr = 3u;
             if (t13->draft1_hs_max_unique_ptr != nullptr) *t13->draft1_hs_max_unique_ptr = t13->draft1_hs_max_unique;
@@ -3192,14 +3192,14 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                             a->cur_draft_args != nullptr) {
                             a->next_draft_tokens_dev[0] = tok;
                             a->next_draft_positions_dev[0] = a->verify_positions_dev[0];
-                            const uint32_t prev_rows = a->cur_draft_args->rows;
-                            a->next_draft_args->hidden_in =
-                                a->cur_draft_args->wide_hidden_out +
+                            const uint32_t prev_rows = *a->cur_draft_args->rows;
+                            *a->next_draft_args->hidden_in =
+                                *a->cur_draft_args->wide_hidden_out +
                                 static_cast<size_t>(prev_rows > 0u ? (prev_rows - 1u) : 0u) * 8192u;
                             if (a->pong_wide_out != nullptr) {
-                                a->next_draft_args->wide_hidden_out = a->pong_wide_out;
+                                *a->next_draft_args->wide_hidden_out = a->pong_wide_out;
                             }
-                            a->next_draft_args->rows = 1u;
+                            *a->next_draft_args->rows = 1u;
                         }
                         if (a->branch_flag_ptr != nullptr) {
                             __scoped_atomic_store_n(a->branch_flag_ptr, 0u,
@@ -3211,12 +3211,12 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
                             a->next_draft_positions_dev != nullptr && a->verify_positions_dev != nullptr) {
                             a->next_draft_tokens_dev[0] = tok;
                             a->next_draft_positions_dev[0] = a->verify_positions_dev[0] + eff_step;
-                            const ::shelf::bf16_t* cur_out = a->cur_draft_args->wide_hidden_out;
+                            const ::shelf::bf16_t* cur_out = *a->cur_draft_args->wide_hidden_out;
                             ::shelf::bf16_t* next_out =
                                 (cur_out == a->ping_wide_out) ? a->pong_wide_out : a->ping_wide_out;
-                            a->cur_draft_args->hidden_in = cur_out;
-                            a->cur_draft_args->wide_hidden_out = next_out;
-                            a->cur_draft_args->rows = 1u;
+                            *a->cur_draft_args->hidden_in = cur_out;
+                            *a->cur_draft_args->wide_hidden_out = next_out;
+                            *a->cur_draft_args->rows = 1u;
                         }
                         if (a->branch_flag_ptr != nullptr) {
                             __scoped_atomic_store_n(a->branch_flag_ptr, 1u,

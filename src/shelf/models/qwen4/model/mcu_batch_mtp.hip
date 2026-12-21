@@ -5,7 +5,7 @@
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
-#include <shelf/runtime/gpu_mcu/execution/batch_mtp_abi.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_batch_mtp_abi.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/execution/persistent_session.h>
 #include <shelf/runtime/gpu_mcu/execution/shadow_ngram.h>
@@ -1058,7 +1058,7 @@ struct McuBatchMtpRuntime {
         mcu::GpuMcuSessionFsmSpec fspec{};
         fspec.plan_id = 0x424d5450u;
         fspec.variant_count = kVariants;
-        fspec.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        fspec.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
         fspec.chain_max_rows = 64u;
         fspec.queue_ahead_depth = 64u;
         fspec.doorbell_batch = 8u;

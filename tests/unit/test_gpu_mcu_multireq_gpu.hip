@@ -1,7 +1,9 @@
 #include "qwen4_megakernel/fixture.h"
 
 #include <shelf/kernels/fused/ple_gather.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
+#include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
@@ -33,7 +35,7 @@ namespace st = shelf::state;
 namespace rt = shelf::runtime;
 
 void test_hsaco_residency() {
-    const auto img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    const auto img = shelf::qwen4::gpu_mcu_qwen4_batch_decode_image();
     q4m::check(img.data != nullptr && img.bytes > 0u, "batch decode HSACO embedded");
     hipModule_t mod = nullptr;
     if (!q4m::context.check(hipModuleLoadData(&mod, img.data) == hipSuccess, "load batch decode HSACO")) {
@@ -74,7 +76,7 @@ void test_hsaco_residency() {
     }
     q4m::check(hipModuleUnload(mod) == hipSuccess, "unload batch decode HSACO");
 
-    const auto img_m16 = mcu::gpu_mcu_qwen4_batch_decode_m16_image();
+    const auto img_m16 = shelf::qwen4::gpu_mcu_qwen4_batch_decode_m16_image();
     q4m::check(img_m16.data != nullptr && img_m16.bytes > 0u, "batch decode m16 HSACO embedded");
     hipModule_t mod_m16 = nullptr;
     if (q4m::context.check(hipModuleLoadData(&mod_m16, img_m16.data) == hipSuccess, "load batch decode m16 HSACO")) {
@@ -111,7 +113,7 @@ void test_finalize_kernel_eos_and_ring_isolation() {
     }
     auto queue = q_res.release();
 
-    const auto img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    const auto img = shelf::qwen4::gpu_mcu_qwen4_batch_decode_image();
     auto co_res = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, img.data, img.bytes, mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol);
     if (!q4m::context.check(co_res.ok(), "finalize test load code object")) {
@@ -591,7 +593,7 @@ void test_batch_int8_w32_lm_head_and_autonomous_loop(hipStream_t stream) {
     }
     auto queue = q_res.release();
 
-    const auto img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    const auto img = shelf::qwen4::gpu_mcu_qwen4_batch_decode_image();
     auto co_lm_r = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, img.data, img.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol);
     auto co_ls_r = mcu::GpuMcuAqlCodeObject::load_memory(
@@ -1121,7 +1123,7 @@ void test_batch_int8_w32_wmma_lm_head_c16(hipStream_t stream) {
     }
     auto queue = q_res.release();
 
-    const auto img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    const auto img = shelf::qwen4::gpu_mcu_qwen4_batch_decode_image();
     auto co_lm_r = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, img.data, img.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32WmmaSymbol);
     auto co_ls_r = mcu::GpuMcuAqlCodeObject::load_memory(
@@ -1314,7 +1316,7 @@ void test_batch_int8_w32_wmma_lm_head_c16(hipStream_t stream) {
         cfg.output_base = reinterpret_cast<uint64_t>(out_dummy);
         cfg.timestamps_base = reinterpret_cast<uint64_t>(ts_dummy);
         cfg.template_source = 1u;
-        cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        cfg.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
         cfg.barrier = 1u;
         cfg.prepared_enabled = 1u;
         cfg.idle_sleep = 1u;

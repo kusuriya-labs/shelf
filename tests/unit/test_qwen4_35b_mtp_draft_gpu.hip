@@ -1,6 +1,8 @@
 #include <shelf/core/memory/types.h>
+#include <shelf/kernels/fused/qwen4_35b/mcu_symbols.h>
 #include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 #include <shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h>
+#include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/quantization/weight_format.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
 #include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
@@ -52,7 +54,7 @@ float bf2f(::shelf::bf16_t b) noexcept {
 }
 
 void test_mtp_draft_m16_scratch_bounds_and_parity(int dev) {
-    const mcu::GpuMcuWorkerImage img = mcu::gpu_mcu_qwen4_mtp_draft_image();
+    const mcu::GpuMcuWorkerImage img = ::shelf::qwen4::gpu_mcu_qwen4_mtp_draft_image();
     check(img.data != nullptr && img.bytes > 0u, "mtp draft image non-empty");
     if (img.data == nullptr || img.bytes == 0u) return;
 

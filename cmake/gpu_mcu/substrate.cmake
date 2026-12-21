@@ -15,9 +15,6 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
     if(name STREQUAL "micro_fsm")
         set(_optimization -Os)
     endif()
-    if("${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h" IN_LIST ARGN)
-        list(APPEND ARGN "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/qsa_indexer_batch.h")
-    endif()
     add_custom_command(
         OUTPUT "${_hsaco}"
         COMMAND ${CMAKE_HIP_COMPILER_LAUNCHER} "${CMAKE_HIP_COMPILER}"
@@ -150,55 +147,6 @@ shelf_embed_gpu_mcu_worker_hsaco(
     shelf_gpu_mcu
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/attention/qsa_sparse.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/attention/paged_attention.h"
-)
-
-shelf_embed_gpu_mcu_worker_hsaco(
-    qwen4_verify
-    src/shelf/kernels/fused/qwen4_35b/mcu_verify_megakernel.hip
-    shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_verify_body.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
-)
-
-shelf_embed_gpu_mcu_worker_hsaco(
-    qwen4_batch_decode
-    src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_megakernel.hip
-    shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/ple_gather.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/mcu_batch_lm_head.hip"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_verify_body.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
-)
-
-shelf_embed_gpu_mcu_worker_hsaco(
-    qwen4_batch_decode_m16
-    src/shelf/kernels/fused/qwen4_35b/mcu_batch_decode_m16_megakernel.hip
-    shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_qsa_batch.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
-)
-
-shelf_embed_gpu_mcu_worker_hsaco(
-    qwen4_mtp_draft
-    src/shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.hip
-    shelf_gpu_mcu
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/qwen4_35b/mtp_draft_megakernel.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/common_device.h"
-    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_35b/detail/mcu_exl3_dotm.h"
 )
 
 shelf_embed_gpu_mcu_worker_hsaco(
