@@ -1451,8 +1451,7 @@ Status finalize_layout(Ctx& c) {
         const char* cat = "other";
         KernelId kernel = KernelId::COUNT;
     };
-    const char* ws_dbg_env = std::getenv("SHELF_WS_DEBUG");
-    const bool ws_debug = ws_dbg_env != nullptr && ws_dbg_env[0] != '\0';
+    constexpr bool ws_debug = false;
     std::unordered_map<uint32_t, KernelId> value_producer;
     if (ws_debug) {
         for (const auto& d : c.plan->dispatches)

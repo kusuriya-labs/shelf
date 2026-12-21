@@ -6,6 +6,7 @@
 #include "inkling2.h"
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/runtime_tuning.h>
 #include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/models/inkling2/checkpoint.h>
@@ -74,64 +75,17 @@ void print_usage(FILE* out) {
         "  --page-tokens N              (default 16)\n"
         "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT]  (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
         "  --kv-vram-tokens N         cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)\n"
-        "  --kv-vram-sink-tokens N    leading sink tokens kept resident in VRAM (default 512)\n"
         "  --kv-l2-cache-mb MODE      far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
         "  --rope-factor auto | 1 | 2 | 4  (default auto)\n"
         "  --arena-gib N                (default auto = free VRAM minus 1.125 GiB)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
         "  --moe-host-experts N       routed experts per layer kept in host memory (default 0)\n"
-        "  --moe-cache-swap-budget N  expert cache swap budget (default 96)\n"
-        "  --moe-cache-min-gain N     minimum frequency gain to swap (default 150)\n"
-        "  --moe-cache-rebalance-steps N  rebalance interval in steps (default 4)\n"
-        "  --moe-cache-rebalance-routes N  rebalance interval in routes (0 = auto)\n"
-        "  --moe-cache-decay N        halve expert frequency at this count (default 4096)\n"
-        "  --moe-cache-log-interval N  expert cache hit-rate log interval (default 64)\n"
-        "  --moe-cache-oracle 0|1     log cache oracle decisions (default 0)\n"
-        "  --ple-hot-cache-gib N      pinned host block cache for PLE (default 0)\n"
-        "  --ple-prefault 0|1         prefault mmap PLE table on load when RAM allows (default 1)\n"
-        "  --lm-head-int8 0|1         quantize the BF16 lm head to INT8 W32 on load (default 1)\n"
-        "  --pcie-frac F              share of PCIe the runtime may use (default 0.25)\n"
-        "  --pcie-gbps F              assumed PCIe bandwidth in GB/s (default 25)\n"
-
         "  --output PATH                (default none)\n"
-        "  --gap-keepalive US           (default 0 = off; keep the CP awake)\n"
-        "  --gap-keepalive-flags N      (default hipEventDisableSystemFence;\n"
-        "                                -1 = hipEventCreate)\n"
         "  --perf-stats-output PATH     (default none; per-kernel dispatch counters JSON, needs SHELF_QWEN35_PERF_STATS=1)\n"
         "  --tokens-file PATH           PSKLDTOK corpus file used as the context\n"
-        "  --tokens-offset N            corpus position to start the context (default 0)\n"
         "  --loop-adapter PATH          retrofitted looped Qwen adapter safetensors or directory\n"
         "  --loop-depth T               recurrent middle-layer loop passes T >= 1\n"
-        "  --loop-gate MODE             LoopCD-Hidden gate: think | always | off (default think)\n"
-        "  --loop-cd-alpha F            LoopCD-Hidden extrapolation alpha (< 0 = auto)\n"
         );
-}
-
-static bool apply_env_u32(const std::string& raw, const char* name) {
-    char* end = nullptr;
-    const unsigned long value = std::strtoul(raw.c_str(), &end, 10);
-    if (end == raw.c_str() || *end != '\0') {
-        fprintf(stderr, "invalid value for %s\n", name);
-        return false;
-    }
-    setenv(name, raw.c_str(), 1);
-    return true;
-}
-
-static bool apply_env_double(const std::string& raw, const char* name) {
-    char* end = nullptr;
-    const double value = std::strtod(raw.c_str(), &end);
-    if (end == raw.c_str() || *end != '\0' || value <= 0.0) {
-        fprintf(stderr, "invalid value for %s\n", name);
-        return false;
-    }
-    setenv(name, raw.c_str(), 1);
-    return true;
-}
-
-static bool apply_env_string(const std::string& raw, const char* name) {
-    setenv(name, raw.c_str(), 1);
-    return true;
 }
 
 bool parse_bool(const std::string& value, bool& out) {
@@ -220,16 +174,7 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
                 fprintf(stderr, "invalid --prefill-chunk\n");
                 return false;
             }
-        } else if (key == "--gap-keepalive") {
-            if (!parse_int(need_value(), opts.gap_keepalive) || opts.gap_keepalive < 0) {
-                fprintf(stderr, "invalid --gap-keepalive\n");
-                return false;
-            }
-        } else if (key == "--gap-keepalive-flags") {
-            if (!parse_int(need_value(), opts.gap_keepalive_flags)) {
-                fprintf(stderr, "invalid --gap-keepalive-flags\n");
-                return false;
-            }
+
         } else if (key == "--warmup") {
             if (!parse_int(need_value(), opts.warmup) || opts.warmup < 0) {
                 fprintf(stderr, "invalid --warmup\n");
@@ -273,14 +218,7 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
                 return false;
             }
             opts.kv_vram_tokens = static_cast<uint32_t>(val);
-        } else if (key == "--kv-vram-sink-tokens") {
-            int val = 0;
-            if (!parse_int(need_value(), val) || val < 0 ||
-                static_cast<uint32_t>(val) >= shelf::state::kDefaultVramSinkTokens) {
-                fprintf(stderr, "invalid --kv-vram-sink-tokens\n");
-                return false;
-            }
-            opts.kv_vram_sink_tokens = static_cast<uint32_t>(val);
+
         } else if (key == "--kv-l2-cache-mb") {
             const std::string raw = need_value();
             if (!shelf::state::parse_kv_l2_cache_mb(raw.c_str(), opts.kv_l2_cache)) {
@@ -311,68 +249,22 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
                 fprintf(stderr, "invalid --loop-depth (expected 1..32)\n");
                 return false;
             }
-        } else if (key == "--loop-gate") {
-            opts.loop_gate = need_value();
-            shelf::runtime::LoopGateMode parsed_gate = shelf::runtime::LoopGateMode::Think;
-            if (!shelf::runtime::parse_loop_gate_mode(opts.loop_gate, parsed_gate)) {
-                fprintf(stderr, "invalid --loop-gate (expected think, always, or off)\n");
-                return false;
-            }
-        } else if (key == "--loop-cd-alpha") {
-            if (!parse_double(need_value(), opts.loop_cd_alpha) || !std::isfinite(opts.loop_cd_alpha) ||
-                opts.loop_cd_alpha > 2.0 || !std::isfinite(static_cast<float>(opts.loop_cd_alpha))) {
-                fprintf(stderr, "invalid --loop-cd-alpha\n");
-                return false;
-            }
+
         } else if (key == "--output") {
             opts.output = need_value();
         } else if (key == "--perf-stats-output") {
             opts.perf_stats_output = need_value();
         } else if (key == "--tokens-file") {
             opts.tokens_file = need_value();
-        } else if (key == "--tokens-offset") {
-            if (!parse_int(need_value(), opts.tokens_offset) || opts.tokens_offset < 0) {
-                fprintf(stderr, "invalid --tokens-offset\n");
-                return false;
-            }
         } else if (key == "--moe-cpu") {
-            if (!apply_env_u32("1", "SHELF_MOE_CPU")) return false;
+            shelf::core::mutable_process_runtime_tuning().moe_cpu = true;
         } else if (key == "--moe-host-experts") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_HOST_EXPERTS")) return false;
-        } else if (key == "--moe-cache-swap-budget") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_SWAP_BUDGET")) return false;
-        } else if (key == "--moe-cache-min-gain") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_MIN_GAIN")) return false;
-        } else if (key == "--moe-cache-rebalance-steps") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_REBALANCE_STEPS")) return false;
-        } else if (key == "--moe-cache-rebalance-routes") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_REBALANCE_ROUTES")) return false;
-        } else if (key == "--moe-cache-oracle") {
-            const std::string v = need_value();
-            if (v != "0" && v != "1") {
-                fprintf(stderr, "invalid --moe-cache-oracle (expected 0 or 1)\n");
+            int val = 0;
+            if (!parse_int(need_value(), val) || val < 0) {
+                fprintf(stderr, "invalid --moe-host-experts\n");
                 return false;
             }
-            if (!apply_env_string(v, "SHELF_MOE_CACHE_ORACLE")) return false;
-        } else if (key == "--moe-cache-decay") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_DECAY")) return false;
-        } else if (key == "--moe-cache-log-interval") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_LOG_INTERVAL")) return false;
-        } else if (key == "--ple-hot-cache-gib") {
-            if (!apply_env_u32(need_value(), "SHELF_PLE_HOT_CACHE_GIB")) return false;
-        } else if (key == "--ple-prefault") {
-            const std::string v = need_value();
-            if (v != "0" && v != "1") {
-                fprintf(stderr, "invalid --ple-prefault (expected 0 or 1)\n");
-                return false;
-            }
-            if (!apply_env_string(v, "SHELF_PLE_PREFAULT")) return false;
-        } else if (key == "--lm-head-int8") {
-            if (!apply_env_u32(need_value(), "SHELF_LM_HEAD_INT8")) return false;
-        } else if (key == "--pcie-frac") {
-            if (!apply_env_double(need_value(), "SHELF_PCIE_FRAC")) return false;
-        } else if (key == "--pcie-gbps") {
-            if (!apply_env_double(need_value(), "SHELF_PCIE_GBPS")) return false;
+            shelf::core::mutable_process_runtime_tuning().moe_host_experts = static_cast<std::uint32_t>(val);
         } else if (key == "--help" || key == "-h") {
             print_usage(stdout);
             exit(0);
@@ -797,61 +689,7 @@ int run_tg_with_runtime(const TgOptions& opts,
         ::shelf::execution::semantic_timing_begin(stream, 8192);
     roctx_range_push("SHELF_TG_MEASURED_DECODE");
 
-    std::atomic<bool> keepalive_stop{false};
-    hipStream_t keepalive_stream = nullptr;
-    hipEvent_t keepalive_event = nullptr;
-    std::thread keepalive_thread;
-    auto stop_keepalive = [&]() {
-        if (keepalive_thread.joinable()) {
-            keepalive_stop.store(true, std::memory_order_relaxed);
-            keepalive_thread.join();
-        }
-        if (keepalive_stream != nullptr) {
-            (void)hipStreamSynchronize(keepalive_stream);
-        }
-        if (keepalive_event != nullptr) {
-            (void)hipEventDestroy(keepalive_event);
-            keepalive_event = nullptr;
-        }
-        if (keepalive_stream != nullptr) {
-            (void)hipStreamDestroy(keepalive_stream);
-            keepalive_stream = nullptr;
-        }
-    };
-    if (opts.gap_keepalive > 0) {
-        if (hipStreamCreate(&keepalive_stream) != hipSuccess) {
-            fprintf(stderr, "keepalive hipStreamCreate failed\n");
-            roctx_range_pop();
-            roctx_pause();
-            destroy_all_events();
-            (void)cleanup_seq();
-            return 1;
-        }
-        const hipError_t ev_err = (opts.gap_keepalive_flags >= 0)
-            ? hipEventCreateWithFlags(&keepalive_event,
-                                      static_cast<unsigned>(opts.gap_keepalive_flags))
-            : hipEventCreate(&keepalive_event);
-        if (ev_err != hipSuccess) {
-            stop_keepalive();
-            roctx_range_pop();
-            roctx_pause();
-            destroy_all_events();
-            (void)cleanup_seq();
-            fprintf(stderr, "keepalive event create failed: %s\n", hipGetErrorString(ev_err));
-            return 1;
-        }
-        const int interval = opts.gap_keepalive;
-        keepalive_thread = std::thread([&] {
-            while (!keepalive_stop.load(std::memory_order_relaxed)) {
-                const hipError_t ka_err = hipEventRecord(keepalive_event, keepalive_stream);
-                (void)ka_err;
-                std::this_thread::sleep_for(std::chrono::microseconds(interval));
-            }
-        });
-    }
-
     auto abort_measured = [&]() -> int {
-        stop_keepalive();
         roctx_range_pop();
         roctx_pause();
         destroy_all_events();
@@ -1042,7 +880,6 @@ int run_tg_with_runtime(const TgOptions& opts,
 
     stats_on_exit.fired = true;
     dump_decode_stats(opts.perf_stats_output, stream, static_cast<uint32_t>(opts.tokens));
-    stop_keepalive();
 
     roctx_range_pop();
     roctx_pause();

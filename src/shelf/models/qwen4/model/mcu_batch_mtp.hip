@@ -1086,7 +1086,6 @@ struct McuBatchMtpRuntime {
         if (session.fsm().launched()) {
             return Status::invalid_state("MCU batch MTP GDN resize while running", __FILE__, __LINE__);
         }
-        const uint32_t previous_rows = gdn_bank_rows;
         auto free_gdn = [&]() -> Status {
             Status first = Status::make_ok();
             auto drop = [&](float*& p) {
@@ -1123,9 +1122,6 @@ struct McuBatchMtpRuntime {
                                      __FILE__, __LINE__);
         }
         gdn_bank_rows = bank_rows;
-        if (std::getenv("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
-            std::fprintf(stderr, "MCU batch MTP GDN rows=%u->%u\n", previous_rows, bank_rows);
-        }
         return Status::make_ok();
     }
 
@@ -1504,15 +1500,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
 
     const uint32_t active_slots = static_cast<uint32_t>(slots.size());
     if (tp_size == 2u) {
-        uint32_t tp2_max_slots = 4u;
-        if (const char* env = std::getenv("SHELF_MCU_BATCH_MTP_TP2_MAX_SLOTS");
-            env != nullptr && env[0] != '\0') {
-            char* end = nullptr;
-            const unsigned long v = std::strtoul(env, &end, 10);
-            if (end != env && *end == '\0' && v >= 1ul && v <= mcu::kBatchMtpMaxSlots) {
-                tp2_max_slots = static_cast<uint32_t>(v);
-            }
-        }
+        constexpr uint32_t tp2_max_slots = 4u;
         if (active_slots > tp2_max_slots) return res;
     }
     const int ngram_override = mcu::batch_mtp_env_ngram_override();
@@ -2831,24 +2819,9 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     }
 
     if (shadow_ngram_active) {
-        static const uint32_t ngram_min_rep = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_REP");
-            if (env == nullptr || env[0] == '\0') return 6u;
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            return v >= 3ul ? static_cast<uint32_t>(v) : 3u;
-        }();
-        static const uint32_t ngram_min_ext = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_EXT");
-            if (env == nullptr || env[0] == '\0') return 5u;
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            return v >= 3ul ? static_cast<uint32_t>(v) : 3u;
-        }();
-        static const uint32_t ngram_min_full = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_FULL");
-            if (env == nullptr || env[0] == '\0') return 8u;
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            return v >= 4ul ? static_cast<uint32_t>(v) : 4u;
-        }();
+        constexpr uint32_t ngram_min_rep = 6u;
+        constexpr uint32_t ngram_min_ext = 5u;
+        constexpr uint32_t ngram_min_full = 8u;
 
         auto* const rt0 = team->ranks[0].get();
         const uint32_t bank_pool = rt0->allocated_ngram_banks;
@@ -3169,10 +3142,6 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
     }
     if (pause) {
         if (const Status st = pause_qwen4_35b_mcu_batch_mtp(context); !st.ok()) return fault(st);
-    }
-    if (std::getenv("SHELF_QWEN4_35B_MEGAKERNEL_DEBUG")) {
-        std::fprintf(stderr, "MCU batch MTP tp=%u slots=%u grid=%u rounds=%u drafts=%u\n",
-                     tp_size, active_slots, active_grid, aout.rounds_executed, drafts);
     }
     for (const auto& slot : slots) {
         if (slot.matcher) slot.matcher->advance_cooldown(aout.rounds_executed);

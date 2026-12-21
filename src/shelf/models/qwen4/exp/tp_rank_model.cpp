@@ -314,15 +314,6 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4exp_tp_rank_mo
     const auto& tuning = shelf::core::process_runtime_tuning();
     if (tuning.moe_host_experts != 0u) {
         load_options.moe_host_experts = tuning.moe_host_experts;
-    } else if (const char* host_experts = std::getenv("SHELF_MOE_HOST_EXPERTS")) {
-        load_options.moe_host_experts =
-            static_cast<std::uint32_t>(std::strtoul(host_experts, nullptr, 10));
-    }
-    if (tuning.lm_head_int8.has_value()) {
-        load_options.quantize_lm_head_int8_w32 = *tuning.lm_head_int8;
-    } else if (const char* lm_head_int8 = std::getenv("SHELF_LM_HEAD_INT8")) {
-        load_options.quantize_lm_head_int8_w32 =
-            std::strtoul(lm_head_int8, nullptr, 10) != 0u;
     }
     auto model = Qwen4ExpModel::load_from_safetensors(
         config.model_dir, config.tp_size, config.tp_rank, arena, stream,

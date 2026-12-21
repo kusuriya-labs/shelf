@@ -12,17 +12,7 @@
 
 namespace shelf::runtime {
 
-inline uint32_t dflash2_policy_max_sessions() {
-    static const uint32_t value = [] {
-        const char* text = std::getenv("SHELF_DFLASH2_POLICY_MAX_SESSIONS");
-        if (text == nullptr || *text == '\0' || *text == '-') return 32u;
-        char* end = nullptr;
-        const unsigned long n = std::strtoul(text, &end, 10);
-        return *end == '\0' && n <= std::numeric_limits<uint32_t>::max()
-                   ? static_cast<uint32_t>(n) : 32u;
-    }();
-    return value;
-}
+inline constexpr uint32_t dflash2_policy_max_sessions() { return 32u; }
 
 inline bool dflash2_can_capture_boundary(const DFlash2SpecDecoder& decoder) {
     if (decoder.tp_hook || decoder.gdn_ranks.size() != 1u) return false;

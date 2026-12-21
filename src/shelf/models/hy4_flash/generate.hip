@@ -204,8 +204,7 @@ GraphPlan *capture_cached(Ops &op, std::array<GraphPlan, N> &slots, size_t &vict
             slot.release(gpu, errors);
         slot.tp_ranks = gpu.ranks;
         if (gpu.tp_size > 1 && gpu.physical[0] != gpu.physical[1]) {
-            auto value = std::getenv("SHELF_HY4_CONT_GRAPH");
-            if (!value || std::string_view(value) != "0") {
+            {
                 const size_t bytes = max_graph_barriers * 4u * sizeof(uint32_t);
                 if (hipHostMalloc(&slot.sync_host, bytes, hipHostMallocMapped | hipHostMallocCoherent |
                                                          hipHostMallocPortable) == hipSuccess)
@@ -913,8 +912,7 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
         prior.assign(history.end() - 3, history.end());
     else
         prior = history;
-    auto prefetch = std::getenv("SHELF_HY4_ENGRAM_PREFETCH");
-    const bool enable_prefetch = !prefetch || prefetch[0] != '0';
+    constexpr bool enable_prefetch = true;
     bool shared_sync_engram = false;
     if (gpu.tp_size > 1) {
         if (enable_prefetch) {
@@ -1385,8 +1383,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
             if (rank == 0 && emit) emit(id);
         };
         auto &stats = lane[rank];
-        const char *perf_env = std::getenv("SHELF_HY4_PERF_STATS");
-        const bool perf_stats = rank == 0 && perf_env && std::string_view(perf_env) == "1";
+        constexpr bool perf_stats = false;
         while (int(generated.size()) < count && (ignore_eos || generated.back() != 120025)) {
             int anchor = generated.back();
             int drafts = controller.prepare(1, use_adaptive, ar_min);
@@ -1512,10 +1509,6 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
                 stats.pp_attn, stats.pp_ffn, stats.pp_head,
                 gpu.attention_ms - stats.pp_attn, gpu.ffn_ms - stats.pp_ffn,
                 stats.head - stats.pp_head, stats.draft);
-    if (const char *perf_env = std::getenv("SHELF_HY4_PERF_STATS"); perf_env && std::string_view(perf_env) == "1")
-        fprintf(stderr,
-                "hy4_perf_ms prefill=%.3f draft=%.3f verify=%.3f ar=%.3f rounds=%d ar_steps=%d\n",
-                stats.prefill * 1000.0, stats.draft, stats.verify, stats.ar, stats.rounds, stats.ar_steps);
     page_guard.release().check();
     return lane[0].generated;
 }
@@ -1937,8 +1930,7 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
         if (gpu.tp_size > 1)
             gpu.all_barrier->arrive_and_wait();
     }
-    const char *perf_env = std::getenv("SHELF_HY4_PERF_STATS");
-    const bool perf_stats = op.rank == 0 && perf_env && std::string_view(perf_env) == "1";
+    constexpr bool perf_stats = false;
     auto perf_now = std::chrono::steady_clock::now;
     std::chrono::steady_clock::time_point draft_begin, verify_begin;
     double draft_step_ms = 0.0, verify_step_ms = 0.0;
@@ -2382,13 +2374,6 @@ struct Hy4BatchSession::Impl {
           max_prefix_entries(std::max<size_t>(size_t(gpu.max_slots) * 4, 64)) {
         prefix.enabled = true;
         prefix.reuse_slots = gpu.max_slots;
-        if (const char *env = std::getenv("SHELF_HY4_PREFILL_DECODE_INTERVAL"); env && *env) {
-            int val = 0;
-            auto [p, err] = std::from_chars(env, env + std::strlen(env), val);
-            if (err != std::errc{} || p != env + std::strlen(env) || val < 0)
-                throw std::runtime_error("SHELF_HY4_PREFILL_DECODE_INTERVAL が不正です");
-            prefill_decode_interval = val;
-        }
     }
     PageReleaseResult release_pages() noexcept {
         PageReleaseResult first;

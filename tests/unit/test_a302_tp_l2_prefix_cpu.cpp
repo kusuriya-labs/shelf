@@ -248,13 +248,13 @@ void test_bench_cli_and_suite_spec_parsing() {
         auto args = std::vector<std::string>{
             "kv-tier", "--model-dir", "m", "--prompt-corpus", "p.txt", "--out", "o.json",
             "--kv-cache-dtype", "rotg4:k4v4",
-            "--kv-vram-tokens", "65536", "--kv-vram-sink-tokens", "1024",
+            "--kv-vram-tokens", "65536",
             "--kv-l2-cache-mb", "64"};
         auto argv = to_argv(args);
         const bool ok = shelf::bench::parse_kv_tier_cli(
             static_cast<int>(argv.size()), argv.data(), opts, help, err);
-        check(ok && !help, "kv-tier CLI accepts tiered flags including sink >= 512");
-        check(opts.kv_vram_tokens == 65536u && opts.kv_vram_sink_tokens == 1024u &&
+        check(ok && !help, "kv-tier CLI accepts tiered flags");
+        check(opts.kv_vram_tokens == 65536u &&
               opts.kv_l2_cache.mode == st::FarLruMode::FixedMb && opts.kv_l2_cache.max_mb == 64u,
               "kv-tier CLI parsed exact tiered values");
     }
@@ -266,13 +266,13 @@ void test_bench_cli_and_suite_spec_parsing() {
         auto args = std::vector<std::string>{
             "multi-turn", "--model-dir", "m", "--prompt-corpus", "p.txt", "--out", "o.json",
             "--kv-cache-dtype", "rotg4:k4v4",
-            "--kv-vram-tokens", "32768", "--kv-vram-sink-tokens", "512",
+            "--kv-vram-tokens", "32768",
             "--kv-l2-cache-mb", "0"};
         auto argv = to_argv(args);
         const bool ok = shelf::bench::parse_multi_turn_cli(
             static_cast<int>(argv.size()), argv.data(), opts, help, err);
         check(ok && !help, "multi-turn CLI accepts tiered flags");
-        check(opts.kv_vram_tokens == 32768u && opts.kv_vram_sink_tokens == 512u &&
+        check(opts.kv_vram_tokens == 32768u &&
               opts.kv_l2_cache.mode == st::FarLruMode::Disabled,
               "multi-turn CLI parsed exact tiered values");
     }
@@ -283,12 +283,12 @@ void test_bench_cli_and_suite_spec_parsing() {
         std::string err;
         auto args = std::vector<std::string>{
             "suite", "--model-dir", "m", "--kv-vram-tokens", "65536",
-            "--kv-vram-sink-tokens", "1024", "--kv-l2-cache-mb", "128"};
+            "--kv-l2-cache-mb", "128"};
         auto argv = to_argv(args);
         const bool ok = shelf::bench::parse_suite_cli(
             static_cast<int>(argv.size()), argv.data(), opts, help, err);
         check(ok && !help, "suite CLI accepts tiered flags");
-        check(opts.kv_vram_tokens == 65536u && opts.kv_vram_sink_tokens == 1024u &&
+        check(opts.kv_vram_tokens == 65536u &&
               opts.kv_l2_cache.mode == st::FarLruMode::FixedMb && opts.kv_l2_cache.max_mb == 128u,
               "suite CLI parsed exact tiered values");
     }

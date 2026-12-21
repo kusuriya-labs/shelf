@@ -4,6 +4,7 @@
 #include "suite_spec.h"
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/runtime_tuning.h>
 #include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/engine/compute_session.h>
 #include <shelf/engine/serve.h>
@@ -289,10 +290,9 @@ bool populate_dflash_compute_config(const std::string& dflash_dir,
         return false;
     }
     out_cfg = dflash_res.release();
-    const char* prefill_env = std::getenv("SHELF_DFLASH2_PREFILL_ROWS");
     if (!shelf::runtime::dflash2_prefill_rows(
-            out_cfg, config.tp, prefill_env, config.dflash2_prefill_rows)) {
-        error = "invalid SHELF_DFLASH2_PREFILL_ROWS";
+            out_cfg, config.tp, nullptr, config.dflash2_prefill_rows)) {
+        error = "invalid dflash2 prefill rows";
         return false;
     }
     if (dflash_drafts > out_cfg.max_draft_tokens()) {
@@ -1518,14 +1518,9 @@ int run_hy4_suite(const SuiteOptions& opts,
         if (!opts.placement.empty()) {
             owners = shelf::hy4::read_owners(opts.placement);
         }
-        const char* host_exp_env = std::getenv("SHELF_MOE_HOST_EXPERTS");
-        const int moe_host_experts = host_exp_env ? std::atoi(host_exp_env) : 0;
-        const char* moe_cpu_env = std::getenv("SHELF_MOE_CPU");
-        const bool moe_cpu = moe_cpu_env != nullptr && std::strcmp(moe_cpu_env, "1") == 0;
-
         shelf::hy4::Checkpoint checkpoint(
             opts.model_dir, engram_dir, dfly_dir, owners, opts.tp,
-            moe_host_experts, moe_cpu);
+            static_cast<int>(opts.moe_host_experts), opts.moe_cpu);
         const int resolved_drafts = shelf::hy4::Residency::resolve_draft_tokens(default_dfly_drafts);
         const bool resolved_adaptive = shelf::hy4::Residency::resolve_adaptive_draft(default_dfly_adaptive);
 
@@ -1539,11 +1534,8 @@ int run_hy4_suite(const SuiteOptions& opts,
             return 1;
         }
         gpu.upload();
-        const char* pop_env = std::getenv("SHELF_HY4_ENGRAM_POPULATE");
-        const char* lock_env = std::getenv("SHELF_HY4_ENGRAM_MLOCK");
-        const bool lock_engram = lock_env != nullptr && std::strcmp(lock_env, "1") == 0;
-        if (pop_env ? std::strcmp(pop_env, "0") != 0 : (lock_engram || checkpoint.host_experts == 0)) {
-            checkpoint.populate_engram(lock_engram);
+        if (checkpoint.host_experts == 0) {
+            checkpoint.populate_engram(false);
         }
         const auto load_end = Clock::now();
 
@@ -1965,12 +1957,10 @@ int run_suite(int argc, char** argv) {
         return 1;
     }
 
-    for (const auto& kv : opts.env_overrides) {
-        if (setenv(kv.first.c_str(), kv.second.c_str(), 1) != 0) {
-            std::perror(kv.first.c_str());
-            return 1;
-        }
-    }
+    shelf::core::RuntimeTuning tuning{};
+    tuning.moe_cpu = opts.moe_cpu;
+    tuning.moe_host_experts = opts.moe_host_experts;
+    shelf::core::set_process_runtime_tuning(tuning);
 
     SuiteReport report;
     report.model_dir = opts.model_dir;

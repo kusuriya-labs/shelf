@@ -12,13 +12,7 @@ namespace shelf::runtime {
 
 namespace {
 
-bool tp_debug_enabled() {
-    static const bool enabled = [] {
-        const char* e = std::getenv("SHELF_TP_DEBUG");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-    }();
-    return enabled;
-}
+constexpr bool tp_debug_enabled() { return false; }
 
 }  // namespace
 

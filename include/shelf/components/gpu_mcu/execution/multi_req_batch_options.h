@@ -35,37 +35,18 @@ inline bool mcu_batch_decode_enabled(bool tp2_fp8 = false) noexcept {
 }
 
 inline uint32_t mcu_batch_decode_hot(uint32_t tp_size, uint32_t configured, uint32_t blocks) noexcept {
-    const char* opt = std::getenv("SHELF_HEAD_SCREEN_HOT");
-    const uint32_t hot = tp_size == 2u && configured != 0u && (!opt || !*opt) ? 64u : configured;
+    const uint32_t hot = tp_size == 2u && configured != 0u ? 64u : configured;
     return std::min(hot, blocks);
 }
 
-inline uint32_t mcu_batch_decode_min_rows() noexcept {
-    const char* env = std::getenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS");
-    if (env != nullptr && std::strcmp(env, "1") == 0) return 1u;
-    return 2u;
-}
+inline constexpr uint32_t mcu_batch_decode_min_rows() noexcept { return 2u; }
 
 inline bool mcu_tp2_burst_ready(std::size_t active, uint32_t scheduled, bool decode_interrupt) noexcept {
     return !decode_interrupt && scheduled != 0u && active == scheduled;
 }
 
-inline uint32_t mcu_batch_decode_burst_cap() noexcept {
-    const char* env = std::getenv("SHELF_MCU_BATCH_BURST");
-    if (env != nullptr && env[0] != '\0') {
-        char* end = nullptr;
-        const unsigned long v = std::strtoul(env, &end, 10);
-        if (end != env && *end == '\0' && v >= 1ul && v <= kMultiReqMaxBurstSteps) {
-            return static_cast<uint32_t>(v);
-        }
-    }
-    return kMultiReqDefaultBurstSteps;
-}
+inline constexpr uint32_t mcu_batch_decode_burst_cap() noexcept { return kMultiReqDefaultBurstSteps; }
 
-inline bool mcu_batch_kv_freelist_enabled() noexcept {
-    const char* env = std::getenv("SHELF_MCU_KV_FREELIST");
-    if (env == nullptr || env[0] == '\0') return true;
-    return std::strcmp(env, "0") != 0;
-}
+inline constexpr bool mcu_batch_kv_freelist_enabled() noexcept { return true; }
 
 }

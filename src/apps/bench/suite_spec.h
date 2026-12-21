@@ -254,7 +254,8 @@ struct SuiteOptions {
     std::string spec_path;
     std::string json_out;
     std::vector<std::string> cli_cases;
-    std::vector<std::pair<std::string, std::string>> env_overrides;
+    bool moe_cpu = false;
+    std::uint32_t moe_host_experts = 0u;
     SuiteCliFlags cli_set{};
     std::vector<SuiteCaseSpec> cases;
 };

@@ -24,21 +24,11 @@ void store(uint32_t& v, uint32_t x) { __atomic_store_n(&v, x, __ATOMIC_RELEASE);
 
 size_t align(size_t x) { return (x + 63) & ~size_t(63); }
 
-double env_double(const char* name, double fallback) {
-    const char* value = std::getenv(name);
-    if (!value || !*value) return fallback;
-    char* end = nullptr;
-    const double parsed = std::strtod(value, &end);
-    return *end == '\0' && std::isfinite(parsed) ? parsed : fallback;
-}
 }
 
 CpuMoe::CpuMoe(unsigned threads) : engine_(threads) {
-    const char* setting = std::getenv("SHELF_MOE_CPU_PROFILE");
-    profile_ = setting && std::strcmp(setting, "1") == 0;
-    set_split_policy(float(env_double("SHELF_MOE_CPU_GPU_SHARE", 0.25)),
-                     static_cast<unsigned>(std::clamp(env_double("SHELF_MOE_CPU_GPU_MIN_ROWS", 32),
-                                                      1., double(std::numeric_limits<unsigned>::max()))));
+    profile_ = false;
+    set_split_policy(0.25f, 32u);
 }
 CpuMoe::~CpuMoe() { (void)shutdown(); }
 

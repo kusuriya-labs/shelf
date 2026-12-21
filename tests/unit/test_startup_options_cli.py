@@ -85,15 +85,18 @@ def main() -> int:
         require(result.returncode != 0, f"accepted removed option: {command}\n{result.stdout}")
         require("decode-backend" in result.stdout, result.stdout)
 
-    for value in ("0", "1", "4294967295"):
-        result = run([compute, "--dflash2-radix-topn", value])
-        require(result.returncode == 2 and "model-dir required" in result.stdout,
-                result.stdout)
-
-    for value in ("-1", "4294967296", "abc", "1.0", ""):
-        result = run([compute, "--dflash2-radix-topn", value])
-        require(result.returncode == 2 and "bad --dflash2-radix-topn" in result.stdout,
-                result.stdout)
+    for command in (
+        [compute, "--dflash2-radix-topn", "1"],
+        [compute, "--moe-cache-swap-budget", "64"],
+        [compute, "--prefix-cache-strategy", "slot"],
+        [compute, "--tp-transport", "host"],
+        [compute, "--verify-weights", "1"],
+        [bench, "pp", "--gap-keepalive", "100"],
+        [bench, "tg", "--tokens-offset", "8"],
+        [bench, "suite", "--tp", "2"],
+    ):
+        result = run(command)
+        require(result.returncode != 0, f"accepted purged option: {command}\n{result.stdout}")
 
     print("startup options CLI tests passed")
     return 0

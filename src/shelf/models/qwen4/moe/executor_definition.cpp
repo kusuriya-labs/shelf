@@ -1,7 +1,6 @@
 #include <shelf/models/qwen4/moe/executor_definition.h>
 
 #include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
-#include <shelf/models/qwen4/model/mcu_moe_dispatch.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include "../model/mcu_mtp_verify.h"
 #include <shelf/inference/state/ple_conv_state_pool.h>
@@ -73,12 +72,6 @@ Result<runtime::ModelDefinition> build_model_definition(
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
-    exec_config.custom_decode.mcu_moe_subblock_dispatch =
-        &::shelf::execution::try_launch_moe_subblock_mcu;
-    exec_config.custom_decode.mcu_moe_dynamic_dispatch =
-        &::shelf::execution::try_launch_moe_mcu_dynamic;
-    exec_config.custom_decode.mcu_gdn_moe_chain_dispatch =
-        &::shelf::execution::try_launch_gdn_moe_chain_mcu;
     if (qwen4::qwen4_35b_megakernel_capable(cfg, model.weights())) {
         exec_config.custom_decode.dispatch_tag = 2u;
         exec_config.custom_decode.resident_eligible = &qwen4::mcu_batch_decode_eligible;

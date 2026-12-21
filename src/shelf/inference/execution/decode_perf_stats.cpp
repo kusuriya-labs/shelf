@@ -72,13 +72,7 @@ void perf_stats_dump(const char* path, uint32_t tokens) {
     std::fclose(f);
 }
 
-bool semantic_timing_enabled() {
-    static const bool enabled = [] {
-        const char* e = std::getenv("SHELF_QWEN35_PERF_TIMING");
-        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
-    }();
-    return enabled;
-}
+bool semantic_timing_enabled() { return false; }
 
 namespace {
 struct SemState {

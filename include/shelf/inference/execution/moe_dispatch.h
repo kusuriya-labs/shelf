@@ -14,21 +14,9 @@
 
 namespace shelf::execution {
 
-inline bool moe_b1_opt_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHELF_MOE_B1_OPT");
-        return env == nullptr || std::strcmp(env, "0") != 0;
-    }();
-    return enabled;
-}
+inline constexpr bool moe_b1_opt_enabled() noexcept { return true; }
 
-inline bool moe_persistent_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHELF_MOE_PERSISTENT");
-        return env == nullptr || std::strcmp(env, "0") != 0;
-    }();
-    return enabled;
-}
+inline constexpr bool moe_persistent_enabled() noexcept { return true; }
 
 inline uint32_t moe_avg_expert_rows(uint32_t tokens, uint32_t top_k,
                                     uint32_t experts) noexcept {

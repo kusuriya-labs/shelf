@@ -14,7 +14,7 @@ namespace shelf {
 // prefetch, cache swaps). Keeping a share of the link free stops those transfers from
 // monopolising PCIe and stalling the rest of the pipeline.
 //
-// `SHELF_PCIE_FRAC` is the share (0.05 .. 1.0, default 0.25) and `SHELF_PCIE_GBPS` the
+// Default PCIe budget share is 0.25 and assumed bandwidth is 25.0 GB/s.
 // assumed link bandwidth (default 25 GB/s, the measured value on R9700).
 class PcieBudget {
 public:
@@ -46,14 +46,7 @@ public:
     }
 
     static PcieBudget from_env() {
-        const auto& tuning = core::process_runtime_tuning();
-        const double frac = tuning.pcie_frac.has_value()
-            ? *tuning.pcie_frac
-            : env_double("SHELF_PCIE_FRAC", 0.25);
-        const double gbps = tuning.pcie_gbps.has_value()
-            ? *tuning.pcie_gbps
-            : env_double("SHELF_PCIE_GBPS", 25.0);
-        return PcieBudget(frac, gbps);
+        return PcieBudget(0.25, 25.0);
     }
 
     // Consumes `bytes` if the bucket holds them; the caller defers the copy otherwise.

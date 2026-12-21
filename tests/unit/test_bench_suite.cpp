@@ -228,7 +228,6 @@ void test_serve_spec_and_multigpu() {
         "--tensor-parallel", "4",
         "--kv-cache-dtype", "rotg4:k4v4",
         "--mtp", "--mtp-drafts", "2", "--no-ngram",
-        "--ple-dir", "/models/flashnext-ple",
         "--case", "serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64",
         "--case", "serve:mode=mtp,concurrencies=1+4,prompt_tokens=512,gen=64,min_tok_s_per_user=10.0,min_p=0.05"
     }, tp4, help, err) && !help, "parse tp4 cli");

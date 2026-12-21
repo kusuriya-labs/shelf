@@ -45,15 +45,6 @@ std::size_t state_history_bytes(const ExecutorPlan* target, std::size_t rows) no
 }  // namespace
 
 uint32_t DFlash2SpecDecoderConfig::compact_log_rows() const noexcept {
-    if (tree) {
-        const auto enabled = [](const char* name, bool fallback) {
-            const char* value = std::getenv(name);
-            return value == nullptr ? fallback : value[0] != '\0' && value[0] != '0';
-        };
-        if (enabled("SHELF_DFLASH2_TREE_COMPACT_BRANCH", false) ||
-            (enabled("SHELF_GDN_VERIFY_CHUNKED", true) && enabled("SHELF_GDN_TREE_CHUNKED", false)))
-            return history_rows();
-    }
     return verify_drafts() + 1u;
 }
 

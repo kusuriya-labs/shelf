@@ -45,21 +45,10 @@ static shelf::qwen35::Qwen35TextConfig reference_config() {
 
 int main() {
     {
-        const auto saved = shelf::core::process_runtime_tuning();
-        auto tuning = saved;
-        tuning.mtp_fused_verify = true;
-        shelf::core::set_process_runtime_tuning(tuning);
         check(!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(true),
-              "host experts override explicit fused verify");
+              "host experts disable fused verify");
         check(shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(false),
-              "resident experts retain explicit fused verify");
-        tuning.mtp_fused_verify = false;
-        shelf::core::set_process_runtime_tuning(tuning);
-        check(!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(true),
-              "host experts keep serial verify when fusion is disabled");
-        check(!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(false),
-              "resident experts honor disabled fused verify");
-        shelf::core::set_process_runtime_tuning(saved);
+              "resident experts retain fused verify");
     }
     using shelf::runtime::mtp::AsyncVerifyProfile;
     {
@@ -377,10 +366,6 @@ int main() {
         check(unsplit_r1 > 0u && unsplit_r0 > unsplit_r1 + 512ull * kMiB,
               "unsplit qsa mtp tp reserve puts drafter on rank 0 only and full kv on rank 0");
 
-        const auto saved = shelf::core::process_runtime_tuning();
-        auto tuning = saved;
-        tuning.mtp_fused_verify = true;
-        shelf::core::set_process_runtime_tuning(tuning);
         unsplit_model.per_rank = true;
         const std::size_t split_r0 = shelf::models::mtp_batch_reserve_bytes(
             unsplit_model, q4_geometry, tp_cfg, gdn_local, 0u);
@@ -395,13 +380,6 @@ int main() {
             gdn_local, shelf::runtime::mtp::mtp_spec_rows(tp_cfg.max_requests, tp_cfg.num_drafts));
         check(history > 0u && split_r0 == offloaded + history,
               "resident QSA retains fused history while offloaded experts skip it");
-        tuning.mtp_fused_verify = false;
-        shelf::core::set_process_runtime_tuning(tuning);
-        unsplit_model.host_bytes = 0u;
-        check(shelf::models::mtp_batch_reserve_bytes(
-                  unsplit_model, q4_geometry, tp_cfg, gdn_local, 0u) == offloaded,
-              "explicit serial verify also omits QSA rank history");
-        shelf::core::set_process_runtime_tuning(saved);
     }
 
     {
@@ -432,20 +410,9 @@ int main() {
               "fp8 target preserves drafter FP8_E4M3");
         check(mtp_drafter_kv_dtype(KVCacheDType::BF16) == KVCacheDType::BF16,
               "bf16 target preserves drafter BF16");
-        ::setenv("SHELF_MTP_KV_DTYPE", "bf16", 1);
-        check(mtp_drafter_kv_dtype(KVCacheDType::ROTG4) == KVCacheDType::BF16,
-              "env bf16 overrides drafter KV");
-        ::setenv("SHELF_MTP_KV_DTYPE", "rotg4", 1);
-        check(mtp_drafter_kv_dtype(KVCacheDType::ROTG4) == KVCacheDType::ROTG4,
-              "env rotg4 overrides drafter KV");
-        ::setenv("SHELF_MTP_KV_DTYPE", "fp8", 1);
-        check(mtp_drafter_kv_dtype(KVCacheDType::BF16) == KVCacheDType::FP8_E4M3,
-              "env fp8 overrides drafter KV");
-        ::setenv("SHELF_MTP_KV_DTYPE", "invalid", 1);
         check(mtp_drafter_kv_dtype(KVCacheDType::BF16) == KVCacheDType::BF16 &&
                   mtp_drafter_kv_dtype(KVCacheDType::ROTG4) == KVCacheDType::FP8_E4M3,
-              "unknown drafter dtype uses the target-dependent default");
-        ::unsetenv("SHELF_MTP_KV_DTYPE");
+              "drafter dtype uses the target-dependent default");
     }
 
     {

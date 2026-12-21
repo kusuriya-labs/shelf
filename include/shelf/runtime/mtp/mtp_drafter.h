@@ -628,10 +628,6 @@ inline uint32_t mtp_spec_rows(uint32_t max_requests, uint32_t num_drafts,
     const std::uint64_t drafts = static_cast<std::uint64_t>(num_drafts) + 1u;
     std::uint64_t rows = std::max(static_cast<std::uint64_t>(max_requests) * drafts,
         copy_drafts ? static_cast<std::uint64_t>(copy_drafts) + 1u : 0u);
-    const char* m13 = std::getenv("SHELF_MCU_MTP_TREE_M13");
-    if (m13 != nullptr && m13[0] != '\0' && std::strcmp(m13, "0") != 0 && rows < 14ull) {
-        rows = 14ull;
-    }
     return rows < 0xffffffffull ? static_cast<uint32_t>(rows) : 0xffffffffu;
 }
 

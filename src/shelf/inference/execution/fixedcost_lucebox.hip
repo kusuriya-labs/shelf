@@ -68,8 +68,7 @@ __global__ void gdn_qk_norm(const bf16* q, const bf16* k, float* qout, float* ko
 Result<OptimizedLaunchResult> try_fixedcost_lucebox(
     const Program& p, size_t i, size_t end, HostExecutionContext& ctx, hipStream_t stream) {
     const OptimizedLaunchResult none{OptimizedLaunchKind::NotApplicable};
-    static const bool enabled = std::getenv("SHELF_DISABLE_LUCEBOX_FUSION") == nullptr;
-    if (!enabled || ctx.value_trace != nullptr ||
+    if (ctx.value_trace != nullptr ||
         ctx.layer_override_count != 0 || i + 3 >= end || i == 0) return none;
     const auto& a = p.dispatches[i];
     const auto& b = p.dispatches[i + 1];
@@ -126,15 +125,12 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
     const size_t input_bytes = ((capacity - 1) * norm.input_row_stride + norm.features) * 4u;
     if (overlaps(dst, output_bytes, gate_ptr, gate_bytes) ||
         overlaps(dst, output_bytes, norm.input, input_bytes)) return none;
-    static const bool rq_enabled = std::getenv("SHELF_DISABLE_GDN_RQ") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr &&
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr && std::getenv("SHELF_EXL3_INT8_DENSE") == nullptr;
     bool exclusive = true;
     for (size_t j = i + 4; exclusive && j < p.dispatches.size(); ++j)
         for (uint32_t k = 0; k < p.dispatches[j].input_count; ++k)
             if (p.dispatches[j].input_slots[k] == c.output_slots[0]) exclusive = false;
     const uint32_t max_gdn_rq_rows = 64u;
-    if (rq_enabled && exclusive && rows <= max_gdn_rq_rows && ctx.num_prefill_requests == 0u &&
+    if (exclusive && rows <= max_gdn_rq_rows && ctx.num_prefill_requests == 0u &&
         ::shelf::runtime::is_target_execution_class(p.execution_class) &&
         p.execution_class != ::shelf::runtime::ExecutionClass::PREFILL &&
         d.output_count == 1u && d.weight_index < ctx.weight_count && ctx.weights != nullptr) {
@@ -178,8 +174,7 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox(
 Result<OptimizedLaunchResult> try_fixedcost_lucebox_qk(
     const Program& p, size_t i, size_t end, HostExecutionContext& ctx, hipStream_t stream) {
     const OptimizedLaunchResult none{OptimizedLaunchKind::NotApplicable};
-    static const bool enabled = std::getenv("SHELF_DISABLE_LUCEBOX_FUSION") == nullptr;
-    if (!enabled || ctx.value_trace != nullptr ||
+    if (ctx.value_trace != nullptr ||
         ctx.layer_override_count != 0 || i == 0 || i + 5 >= end) return none;
     const auto& q = p.dispatches[i];
     const auto& k = p.dispatches[i + 1];

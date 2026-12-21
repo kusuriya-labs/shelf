@@ -496,13 +496,7 @@ McuMtpDynKEnvMode parse_mcu_mtp_dyn_k_env(
 }
 
 McuMtpDynKEnvMode read_mcu_mtp_dyn_k_env() noexcept {
-    try {
-        return parse_mcu_mtp_dyn_k_env(
-            getenv_optional("SHELF_MCU_MTP_DYN_K"),
-            getenv_optional("SHELF_MTP_DYN_K"));
-    } catch (...) {
-        return McuMtpDynKEnvMode::Auto;
-    }
+    return McuMtpDynKEnvMode::Auto;
 }
 
 McuMtpC1AutoPolicy resolve_mcu_mtp_c1_auto_policy(

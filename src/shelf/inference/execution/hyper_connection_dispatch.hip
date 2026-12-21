@@ -248,12 +248,7 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
     const Program& program, std::size_t dispatch_index, std::size_t dispatch_end,
     HostExecutionContext& ctx, hipStream_t stream) {
     const OptimizedLaunchResult miss{OptimizedLaunchKind::NotApplicable};
-    static const bool enabled =
-        std::getenv("SHELF_DISABLE_HYPER_APPLY_RMSNORM") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr &&
-        std::getenv("SHELF_OP_SYNC") == nullptr &&
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
-    if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u)
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u)
         return miss;
     if (dispatch_index + 1u >= dispatch_end ||
         dispatch_end > program.dispatches.size())
@@ -452,13 +447,11 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
                         args.quant_codes_stride = width;
                         args.quant_scales_stride = width >> 5u;
 
-                        static const bool inject_enabled =
-                            std::getenv("SHELF_DISABLE_HC_PREFILL_INJECT") == nullptr;
                         const bool prefill = !ctx.tp_active && !ctx.tp_peer_armed &&
                             (program.execution_class == ::shelf::runtime::ExecutionClass::PREFILL ||
                              ctx.num_prefill_requests != 0u);
                         bool fused_inject = false;
-                        if (inject_enabled && prefill && dispatch_index + 3u < dispatch_end &&
+                        if (prefill && dispatch_index + 3u < dispatch_end &&
                             hc == 4u && hidden > 512u && hidden <= 2048u &&
                             (hidden & 31u) == 0u &&
                             (raw.row_stride & 7u) == 0u && (y.row_stride & 7u) == 0u &&
@@ -516,16 +509,7 @@ Result<OptimizedLaunchResult> try_launch_hyper_apply_rmsnorm(
                         uint8_t* silu_codes_ptr = nullptr;
                         float* silu_scales_ptr = nullptr;
                         float silu_scale_in = 1.0f;
-                        static const bool up_mix_enabled =
-                            std::getenv("SHELF_DISABLE_HYPER_UP_MIX") == nullptr &&
-                            std::getenv("SHELF_OP_DUMP") == nullptr &&
-                            std::getenv("SHELF_OP_SYNC") == nullptr &&
-                            std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
-                        static const bool up_mix_wide_enabled = [] {
-                            const char* env = std::getenv("SHELF_DISABLE_HYPER_UP_MIX_WIDE");
-                            return env == nullptr || env[0] == '\0' || env[0] == '0';
-                        }();
-                        if (prefill && up_mix_enabled && up_mix_wide_enabled &&
+                        if (prefill &&
                             dispatch_index + base_consumed + 2u < dispatch_end &&
                             rows > 512u && hc == 4u &&
                             e.output_col_offset == 0u && e.output_col_total == 0u &&
@@ -859,12 +843,7 @@ Result<OptimizedLaunchResult> try_launch_rmsnorm_linear_int8_w32_w8a8(
     const Program& program, std::size_t dispatch_index, std::size_t dispatch_end,
     HostExecutionContext& ctx, hipStream_t stream) {
     const OptimizedLaunchResult miss{OptimizedLaunchKind::NotApplicable};
-    static const bool enabled =
-        std::getenv("SHELF_DISABLE_RMSNORM_INT8_W8A8") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr &&
-        std::getenv("SHELF_OP_SYNC") == nullptr &&
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
-    if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u) return miss;
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u) return miss;
     if (dispatch_index + 1u >= dispatch_end || dispatch_end > program.dispatches.size()) {
         return miss;
     }
@@ -1016,13 +995,7 @@ Result<OptimizedLaunchResult> try_launch_hyper_read_fused(
     const Program& program, std::size_t dispatch_index, std::size_t dispatch_end,
     HostExecutionContext& ctx, hipStream_t stream, bool starts_with_rmsnorm) {
     const OptimizedLaunchResult miss{OptimizedLaunchKind::NotApplicable};
-    static const bool enabled =
-        std::getenv("SHELF_DISABLE_HC_READ_FUSED") == nullptr &&
-        std::getenv("SHELF_DISABLE_HYPER_UP_MIX") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr &&
-        std::getenv("SHELF_OP_SYNC") == nullptr &&
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
-    if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
         ctx.weights == nullptr || ctx.hc_work == nullptr || ctx.hc_stream != stream) {
         return miss;
     }

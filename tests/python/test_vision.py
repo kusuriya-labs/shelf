@@ -567,9 +567,6 @@ class VisionProtocolAndMathTests(unittest.TestCase):
                 opts_on = shelf_server.parse_args(["--model-dir", mdir, "--vision"])
                 self.assertTrue(shelf_server.resolve_vision_enabled(opts_on))
                 self.assertIn("--vision", shelf_server.build_compute_argv(opts_on))
-                with mock.patch.dict(os.environ, {"SHELF_DISABLE_VISION": "1"}):
-                    self.assertFalse(shelf_server.resolve_vision_enabled(opts_on))
-                    self.assertIn("--no-vision", shelf_server.build_compute_argv(opts_on))
                 with mock.patch.dict(sys.modules, {"numpy": None}):
                     with self.assertRaisesRegex(SystemExit, "numpy"):
                         shelf_server._validate_model_dirs(opts_on)

@@ -274,11 +274,7 @@ struct Match {
 };
 
 bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& out) {
-    static const bool diag_disabled = std::getenv("SHELF_OP_DUMP") != nullptr ||
-        std::getenv("SHELF_OP_SYNC") != nullptr ||
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
-    if (!moe_b1_opt_enabled() || diag_disabled ||
-        s < 2u || s + 1u >= program.dispatches.size())
+    if (s < 2u || s + 1u >= program.dispatches.size())
         return false;
     if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
         ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
@@ -440,12 +436,7 @@ struct Match {
 };
 
 bool match(const Program& program, size_t s, HostExecutionContext& ctx, Match& out) {
-    static const bool disabled =
-        std::getenv("SHELF_DISABLE_MOE_GROUPED_GATE_UP_SWIGLU") != nullptr ||
-        std::getenv("SHELF_OP_DUMP") != nullptr ||
-        std::getenv("SHELF_OP_SYNC") != nullptr ||
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
-    if (disabled || s < 2u || s >= program.dispatches.size())
+    if (s < 2u || s >= program.dispatches.size())
         return false;
     const uint32_t max_fused_rows = ctx.num_prefill_requests == 0u ? 64u : 16u;
     if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
@@ -705,9 +696,7 @@ Result<OptimizedLaunchResult> try_launch_moe_router(const Program& program,
             const_cast<void*>(ctx.host_parameters[b.parameter_index1].device_ptr));
     }
     const auto& p = plan.value();
-    static const bool fuse = std::getenv("SHELF_DISABLE_MOE_SCAN_SCATTER") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
-    if (fuse && p.tokens <= 16u && !ctx.value_trace && !ctx.layer_override_count &&
+    if (p.tokens <= 16u && !ctx.value_trace && !ctx.layer_override_count &&
         index + 2u < end && index + 2u < program.dispatches.size()) {
         const auto& scan = program.dispatches[index + 1u];
         const auto& scatter = program.dispatches[index + 2u];
@@ -757,10 +746,7 @@ Result<OptimizedLaunchResult> try_launch_moe_router(const Program& program,
 Result<OptimizedLaunchResult> try_launch_moe_router_plan_fused(
     const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
     hipStream_t stream) {
-    static const bool diag_disabled = std::getenv("SHELF_DISABLE_MOE_SCAN_SCATTER") != nullptr ||
-        std::getenv("SHELF_OP_DUMP") != nullptr || std::getenv("SHELF_OP_SYNC") != nullptr ||
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
-    if (!moe_b1_opt_enabled() || diag_disabled || ctx.value_trace != nullptr ||
+    if (ctx.value_trace != nullptr ||
         ctx.layer_override_count != 0u || ctx.num_prefill_requests != 0u ||
         ctx.num_verify_requests != 0u || ctx.actual_rows != 1u ||
         !::shelf::runtime::is_target_execution_class(program.execution_class) ||
@@ -874,9 +860,7 @@ Result<OptimizedLaunchResult> try_launch_moe_plan_scatter(const Program& program
 Result<OptimizedLaunchResult> try_launch_moe_plan_scan_scatter(
     const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
     hipStream_t stream) {
-    static const bool enabled = std::getenv("SHELF_DISABLE_MOE_SCAN_SCATTER") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr;
-    if (!enabled || ctx.value_trace || ctx.layer_override_count) return kNone;
+    if (ctx.value_trace || ctx.layer_override_count) return kNone;
     if (ctx.actual_rows > ::shelf::kernel::kMoeSlotTileTokens * 4u) return kNone;
     if (index + 1u >= end) return kNone;
     const auto& scan_b = program.dispatches[index];
@@ -1209,10 +1193,7 @@ bool span_overlap(uintptr_t a0, uintptr_t a1, uintptr_t b0, uintptr_t b1) {
 bool moe_swiglu_fusion_available(const ::shelf::runtime::Program& program,
                                  const ::shelf::runtime::DispatchBinding& b,
                                  HostExecutionContext& ctx) {
-    static const bool enabled = std::getenv("SHELF_DISABLE_SWIGLU_MOE_DOWN") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr && std::getenv("SHELF_OP_SYNC") == nullptr &&
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
-    if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u)
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u)
         return false;
     const MoeSwigluProducer producer = moe_find_swiglu_producer(program, b, ctx);
     if (!producer.found) return false;
@@ -1232,11 +1213,7 @@ bool moe_pre_rotate_plane(const ::shelf::runtime::Program& program,
                           const ::shelf::runtime::DispatchBinding& b,
                           HostExecutionContext& ctx, MoePreRotatePlane& out) {
     out = MoePreRotatePlane{};
-    static const bool disabled = [] {
-        const char* v = std::getenv("SHELF_DISABLE_EXL3_GROUPED_PREROTATE");
-        return v != nullptr && v[0] != '\0';
-    }();
-    if (disabled || ctx.workspace == nullptr || ctx.weights == nullptr) return false;
+    if (ctx.workspace == nullptr || ctx.weights == nullptr) return false;
     if (b.weight_index >= ctx.weight_count) return false;
     const WeightSlot e = ctx.weights[b.weight_index];
     if (b.workspace_slot == ::shelf::runtime::kNoWorkspace ||
@@ -1756,14 +1733,8 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
     const Program& program, size_t comb_index, size_t dispatch_end,
     HostExecutionContext& ctx, hipStream_t stream,
     const void* gate_logits, uint32_t gate_logits_row_stride, bool gate_bf16) {
-    static const bool enabled =
-        std::getenv("SHELF_DISABLE_MOE_COMBINE_HYPER_APPLY") == nullptr &&
-        std::getenv("SHELF_OP_DUMP") == nullptr &&
-        std::getenv("SHELF_OP_SYNC") == nullptr &&
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
-    static const bool rmsnorm_enabled =
-        std::getenv("SHELF_DISABLE_HYPER_APPLY_RMSNORM") == nullptr;
-    if (!enabled || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+    constexpr bool rmsnorm_enabled = true;
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
         ctx.cpu_projection != 0) {
         return kNone;
     }
@@ -2091,10 +2062,8 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
                         args.quant_codes_stride = width;
                         args.quant_scales_stride = width >> 5u;
 
-                        static const bool inject_enabled =
-                            std::getenv("SHELF_DISABLE_HC_PREFILL_INJECT") == nullptr;
                         bool fused_inject = false;
-                        if (inject_enabled && comb_index + 4u < dispatch_end) {
+                        if (comb_index + 4u < dispatch_end) {
                             const auto& b_inj = program.dispatches[comb_index + 4u];
                             if (b_inj.kernel_id == KernelId::LINEAR_BF16 &&
                                 b_inj.input_count == 1u && b_inj.output_count == 1u &&
@@ -2150,16 +2119,7 @@ Result<OptimizedLaunchResult> try_launch_moe_combine_hyper_apply(
                             uint8_t* silu_codes_ptr = nullptr;
                             float* silu_scales_ptr = nullptr;
                             float silu_scale_in = 1.0f;
-                            static const bool up_mix_enabled =
-                                std::getenv("SHELF_DISABLE_HYPER_UP_MIX") == nullptr &&
-                                std::getenv("SHELF_OP_DUMP") == nullptr &&
-                                std::getenv("SHELF_OP_SYNC") == nullptr &&
-                                std::getenv("SHELF_LINEAR_INPUT_DUMP") == nullptr;
-                            static const bool up_mix_wide_enabled = [] {
-                                const char* env = std::getenv("SHELF_DISABLE_HYPER_UP_MIX_WIDE");
-                                return env == nullptr || env[0] == '\0' || env[0] == '0';
-                            }();
-                            if (up_mix_enabled && up_mix_wide_enabled &&
+                            if (
                                 comb_index + base_consumed + 2u < dispatch_end &&
                                 rows > 512u && hc == 4u &&
                                 e_down.output_col_offset == 0u && e_down.output_col_total == 0u &&
@@ -2621,66 +2581,11 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_gate_up_swiglu(
 
 namespace {
 
-bool acquire_moe_aux_stream(MoeAuxStream& aux, hipStream_t main_stream) {
-    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
-    if (hipStreamIsCapturing(main_stream, &cap) != hipSuccess || cap != hipStreamCaptureStatusNone)
-        return false;
-    int device = -1;
-    if (hipGetDevice(&device) != hipSuccess) return false;
-    if (aux.stream != nullptr) return aux.device == device;
-    if (hipStreamCreateWithFlags(&aux.stream, hipStreamNonBlocking) != hipSuccess) return false;
-    aux.device = device;
-    if (hipEventCreateWithFlags(&aux.ev_start, hipEventDisableTiming) != hipSuccess ||
-        hipEventCreateWithFlags(&aux.ev_done, hipEventDisableTiming) != hipSuccess) {
-        (void)shutdown_moe_aux_streams(aux);
-        return false;
-    }
-    return true;
-}
-
-struct PendingMoeAuxWork {
-    hipStream_t stream = nullptr;
-    ~PendingMoeAuxWork() {
-        if (stream != nullptr) ::shelf::gpu::discard_cleanup_result(hipStreamSynchronize(stream));
-    }
-};
-
-bool shared_rb32_weight_ok(const WeightSlot& w) {
-    return exl3_prefill_rb32_weight_ok(w) &&
-        ::shelf::quantization::resolve_compute_policy(w.format, w.compute) ==
-            ::shelf::quantization::ComputePolicy::Int8AccumI32 &&
-        (reinterpret_cast<uintptr_t>(w.payload.exl3.suh) & 7u) == 0u &&
-        (reinterpret_cast<uintptr_t>(w.payload.exl3.codes) & 3u) == 0u;
-}
-
-struct SharedOverlapPlan {
-    bool enabled = false;
-    bool defer_down_gemm = false;
-    bool swiglu_bf16_intermediate = false;
-    MoeAuxStream* aux = nullptr;
-    const WeightSlot* gw = nullptr;
-    const WeightSlot* uw = nullptr;
-    const WeightSlot* dw = nullptr;
-    ::shelf::kernel::exl3_detail::mul24::WorkspaceLayout gl{};
-    ::shelf::kernel::exl3_detail::mul24::WorkspaceLayout ul{};
-    ::shelf::kernel::exl3_detail::mul24::WorkspaceLayout dl{};
-    void* gate_out = nullptr;
-    uint32_t gate_stride = 0u;
-    void* up_out = nullptr;
-    uint32_t up_stride = 0u;
-    void* down_out = nullptr;
-    uint32_t down_stride = 0u;
-};
 
 }
 
 Status shutdown_moe_aux_streams(MoeAuxStream& aux) {
-    Status mcu_st = Status::make_ok();
-    if (aux.mcu_runtime != nullptr && aux.shutdown_mcu_runtime != nullptr) {
-        mcu_st = aux.shutdown_mcu_runtime(aux.mcu_runtime);
-    }
-    aux.shutdown_mcu_runtime = nullptr;
-    if (aux.stream == nullptr) return mcu_st;
+    if (aux.stream == nullptr) return Status::make_ok();
     auto scope = ::shelf::gpu::ScopedDevice::create(aux.device);
     if (!scope.ok()) return scope.status();
     hipError_t first = hipStreamSynchronize(aux.stream);
@@ -2695,20 +2600,13 @@ Status shutdown_moe_aux_streams(MoeAuxStream& aux) {
         return Status::hip_error("moe auxiliary stream shutdown", hipGetErrorString(first),
                                  __FILE__, __LINE__);
     }
-    return mcu_st;
+    return Status::make_ok();
 }
 
 Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
     hipStream_t stream) {
-    static const bool disabled =
-        std::getenv("SHELF_DISABLE_MOE_PREFILL_FUSED") != nullptr ||
-        std::getenv("SHELF_DISABLE_EXL3_GROUPED_PREROTATE") != nullptr ||
-        std::getenv("SHELF_DISABLE_SWIGLU_MOE_DOWN") != nullptr ||
-        std::getenv("SHELF_OP_DUMP") != nullptr ||
-        std::getenv("SHELF_OP_SYNC") != nullptr ||
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
-    if (disabled || index + 3u >= end || end > program.dispatches.size() ||
+    if (index + 3u >= end || end > program.dispatches.size() ||
         ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
         ctx.weights == nullptr || ctx.workspace == nullptr ||
         (ctx.exl3_accum == nullptr && ctx.exl3_dense == nullptr) ||
@@ -2810,30 +2708,15 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     }
     const uint32_t avg_expert_rows = moe_avg_expert_rows(
         plan.tokens, plan.top_k, plan.experts);
-    static const uint32_t fuse_override = [] {
-        const char* e = std::getenv("SHELF_EXL3_GROUPED_FUSE");
-        if (e == nullptr) return 0u;
-        const auto value = std::strtoul(e, nullptr, 10);
-        return static_cast<uint32_t>(std::clamp<unsigned long>(
-            value, 1u, ::shelf::kernel::exl3_detail::GroupedContract::kMaxFusedGroups));
-    }();
-    static const uint32_t ntiles_override = [] {
-        const char* e = std::getenv("SHELF_EXL3_GROUPED_NTILES");
-        return e != nullptr ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
-    }();
-    if (ntiles_override > 1u) return kNone;
+    constexpr uint32_t fuse_override = 0u;
     const bool down_can_nt2 =
-        ntiles_override == 0u &&
         (dw.rows % (::shelf::kernel::kExl3W16A16OutBlock * 2u)) == 0u &&
         dw.rows >= ::shelf::kernel::kExl3W16A16OutBlock * 8u &&
         ::shelf::quantization::exl3::exl3_mod4_axis(dw.payload.exl3.exl3_mod4_packed) !=
             ::shelf::quantization::exl3::kExl3Mod4AxisColN;
-    static const bool gu_fuse_enabled = [] {
-        const char* e = std::getenv("SHELF_DISABLE_MOE_PREFILL_GU_FUSE");
-        return e == nullptr || e[0] == '\0' || e[0] == '0';
-    }();
+    constexpr bool gu_fuse_enabled = true;
     const bool prefer_nt2_down =
-        fuse_override == 0u && (down_can_nt2 || gu_fuse_enabled) &&
+        (down_can_nt2 || gu_fuse_enabled) &&
         avg_expert_rows <= 96u &&
         (avg_expert_rows >= 16u || (avg_expert_rows >= 8u && plan.tokens >= 256u));
     const uint32_t auto_fuse = avg_expert_rows >= 192u
@@ -3097,252 +2980,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     const uint32_t* const g_base = plan.arrays.hit_base;
     const uint32_t* const e_begin = plan.arrays.hit_expert_group_begin;
 
-    SharedOverlapPlan shared_plan{};
-    {
-        const char* ov_enable = std::getenv("SHELF_MOE_SHARED_OVERLAP");
-        const char* ov_disable = std::getenv("SHELF_DISABLE_MOE_SHARED_OVERLAP");
-        const bool ov_requested =
-            (ov_enable != nullptr && std::strcmp(ov_enable, "1") == 0);
-        const bool ov_disabled =
-            (ov_disable != nullptr && ov_disable[0] != '\0' && std::strcmp(ov_disable, "0") != 0);
-        const bool ov_enabled = ov_requested && !ov_disabled;
-        if (ov_enabled && !reuse_gate_for_up && exl3_prefill_swiglu_enabled() &&
-            index + 7u < end && up_scratch != ctx.exl3_dense &&
-            ctx.exl3_xrot != nullptr && ctx.exl3_dense != nullptr && ctx.exl3_rowsum != nullptr &&
-            plan.tokens >= exl3_dense_min_rows_setting() && (in.row_stride % 4u) == 0u &&
-            (i0 & 7u) == 0u && (reinterpret_cast<uintptr_t>(ctx.exl3_xrot) & 15u) == 0u &&
-            (reinterpret_cast<uintptr_t>(ctx.exl3_dense) & 15u) == 0u &&
-            (reinterpret_cast<uintptr_t>(ctx.exl3_rowsum) & 3u) == 0u) {
-            const auto& sg = program.dispatches[index + 4u];
-            const auto& su = program.dispatches[index + 5u];
-            const auto& ss = program.dispatches[index + 6u];
-            const auto& sdn = program.dispatches[index + 7u];
-            const bool wiring_ok =
-                sg.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
-                su.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
-                ss.kernel_id == KernelId::SWIGLU &&
-                sdn.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
-                sg.input_count == 1u && sg.output_count == 1u &&
-                su.input_count == 1u && su.output_count == 1u &&
-                ss.input_count == 2u && ss.output_count == 1u &&
-                sdn.input_count == 1u && sdn.output_count == 1u &&
-                sg.input_slots[0] == gd.input_slots[0] &&
-                su.input_slots[0] == gd.input_slots[0] &&
-                ss.input_slots[0] == sg.output_slots[0] &&
-                ss.input_slots[1] == su.output_slots[0] &&
-                sdn.input_slots[0] == ss.output_slots[0] &&
-                sg.output_slots[0] != su.output_slots[0] &&
-                sg.output_slots[0] != sdn.output_slots[0] &&
-                su.output_slots[0] != sdn.output_slots[0] &&
-                program.has_exclusive_workspace_input(index + 6u, 0u) &&
-                program.has_exclusive_workspace_input(index + 6u, 1u) &&
-                program.has_exclusive_workspace_input(index + 7u, 0u) &&
-                sg.host_weight_index == ::shelf::runtime::kNoWeight &&
-                su.host_weight_index == ::shelf::runtime::kNoWeight &&
-                sdn.host_weight_index == ::shelf::runtime::kNoWeight &&
-                sg.weight_index < ctx.weight_count &&
-                su.weight_index < ctx.weight_count &&
-                sdn.weight_index < ctx.weight_count &&
-                (!ctx.tp_peer_armed ||
-                 (sg.output_slots[0] != ctx.tp_peer_value &&
-                  su.output_slots[0] != ctx.tp_peer_value &&
-                  ss.output_slots[0] != ctx.tp_peer_value &&
-                  sdn.output_slots[0] != ctx.tp_peer_value));
-            if (wiring_ok) {
-                const WeightSlot& sgw = ctx.weights[sg.weight_index];
-                const WeightSlot& suw = ctx.weights[su.weight_index];
-                const WeightSlot& sdnw = ctx.weights[sdn.weight_index];
-                if (shared_rb32_weight_ok(sgw) && shared_rb32_weight_ok(suw) &&
-                    shared_rb32_weight_ok(sdnw) &&
-                    sgw.cols == in.feature_count && suw.cols == in.feature_count &&
-                    sgw.rows == suw.rows && sdnw.cols == sgw.rows) {
-                    const auto sgo_res = resolve_host_value(program, ValueId{sg.output_slots[0]}, ctx);
-                    const auto suo_res = resolve_host_value(program, ValueId{su.output_slots[0]}, ctx);
-                    const auto sdno_res = resolve_host_value(program, ValueId{sdn.output_slots[0]}, ctx);
-                    if (sgo_res.ok() && suo_res.ok() && sdno_res.ok()) {
-                        const HostResolvedValue& sgo = sgo_res.value();
-                        const HostResolvedValue& suo = suo_res.value();
-                        const HostResolvedValue& sdno = sdno_res.value();
-                        const uint32_t rows = plan.tokens;
-                        const bool vals_ok =
-                            sgo.dtype == ValueDType::BF16 && sgo.row_domain == ValueRowDomain::TOKEN_ROWS &&
-                            sgo.feature_count == sgw.rows && sgo.row_stride >= sgo.feature_count &&
-                            sgo.ptr != nullptr &&
-                            suo.dtype == ValueDType::BF16 && suo.row_domain == ValueRowDomain::TOKEN_ROWS &&
-                            suo.feature_count == suw.rows && suo.row_stride >= suo.feature_count &&
-                            suo.ptr != nullptr &&
-                            sdno.dtype == ValueDType::BF16 && sdno.row_domain == ValueRowDomain::TOKEN_ROWS &&
-                            sdno.feature_count == sdnw.rows && sdno.row_stride >= sdno.feature_count &&
-                            (sdno.row_stride % 2u) == 0u && sdno.ptr != nullptr &&
-                            (reinterpret_cast<uintptr_t>(sdno.ptr) & 3u) == 0u;
-                        if (vals_ok) {
-                            const auto gl = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
-                                rows, sgw.rows, sgw.cols, ctx.exl3_xrot_bytes,
-                                ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
-                            const auto ul = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
-                                rows, suw.rows, suw.cols, ctx.exl3_xrot_bytes,
-                                ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
-                            const auto dl = ::shelf::kernel::exl3_detail::mul24::make_workspace_layout(
-                                rows, sdnw.rows, sdnw.cols, ctx.exl3_xrot_bytes,
-                                ctx.exl3_accum_bytes, ctx.exl3_dense_bytes);
-                            auto layout_ok = [&](const auto& lay, const WeightSlot& w) {
-                                return lay.chunk_rows == rows &&
-                                    (lay.code_stride % 16u) == 0u &&
-                                    (lay.scale_stride_bytes % 4u) == 0u &&
-                                    lay.scales_offset + static_cast<uint64_t>(rows) * lay.scale_stride_bytes <=
-                                        ctx.exl3_xrot_bytes &&
-                                    static_cast<uint64_t>(w.rows) * w.cols <= ctx.exl3_dense_bytes;
-                            };
-                            const uint64_t max_ctl_bytes =
-                                static_cast<uint64_t>(std::max({sgw.rows, suw.rows, sdnw.rows}) / 128u) * 12ull;
-                            if (layout_ok(gl, sgw) && layout_ok(ul, suw) && layout_ok(dl, sdnw) &&
-                                ctx.exl3_rowsum_bytes >= max_ctl_bytes) {
-                                const uintptr_t dp0 = reinterpret_cast<uintptr_t>(down_plane.codes);
-                                const uintptr_t xr0 = reinterpret_cast<uintptr_t>(ctx.exl3_xrot);
-                                const uint64_t xr_bytes = std::max({
-                                    gl.scales_offset + static_cast<uint64_t>(rows) * gl.scale_stride_bytes,
-                                    ul.scales_offset + static_cast<uint64_t>(rows) * ul.scale_stride_bytes,
-                                    dl.scales_offset + static_cast<uint64_t>(rows) * dl.scale_stride_bytes});
-                                const uintptr_t dn0 = reinterpret_cast<uintptr_t>(ctx.exl3_dense);
-                                const uint64_t dn_bytes = std::max({
-                                    static_cast<uint64_t>(sgw.rows) * sgw.cols,
-                                    static_cast<uint64_t>(suw.rows) * suw.cols,
-                                    static_cast<uint64_t>(sdnw.rows) * sdnw.cols});
-                                const uintptr_t ctl0 = reinterpret_cast<uintptr_t>(ctx.exl3_rowsum);
-                                const uintptr_t sdno0 = reinterpret_cast<uintptr_t>(sdno.ptr);
-                                const uint64_t sdno_bytes = row_span_bytes(rows, sdno.row_stride, sdnw.rows, 2u);
-                                const auto& plan_range = program.workspace.ranges[gd.scratch_slot];
-                                const uintptr_t plan0 = reinterpret_cast<uintptr_t>(ctx.workspace + plan_range.offset);
-                                auto overlaps_routed = [&](uintptr_t a0, uintptr_t a1) {
-                                    return (use_chunk_map && span_overlap(a0, a1, cm0, cm0 + chunk_total_bytes)) ||
-                                        span_overlap(a0, a1, plan0, plan0 + plan_range.bytes) ||
-                                        span_overlap(a0, a1, gp0, gp0 + gate_total) ||
-                                        span_overlap(a0, a1, up0, up0 + up_span_total) ||
-                                        span_overlap(a0, a1, g0, g0 + go_bytes) ||
-                                        span_overlap(a0, a1, dp0, dp0 + down_total) ||
-                                        span_overlap(a0, a1, o0, o0 + out_bytes);
-                                };
-                                auto overlaps_shared_scratch = [&](uintptr_t a0, uintptr_t a1) {
-                                    return span_overlap(a0, a1, xr0, xr0 + xr_bytes) ||
-                                        span_overlap(a0, a1, dn0, dn0 + dn_bytes) ||
-                                        span_overlap(a0, a1, ctl0, ctl0 + max_ctl_bytes) ||
-                                        span_overlap(a0, a1, i0, i0 + in_bytes);
-                                };
-                                const bool scratch_ok =
-                                    !span_overlap(i0, i0 + in_bytes, o0, o0 + out_bytes) &&
-                                    !overlaps_routed(xr0, xr0 + xr_bytes) &&
-                                    !overlaps_routed(dn0, dn0 + dn_bytes) &&
-                                    !overlaps_routed(ctl0, ctl0 + max_ctl_bytes) &&
-                                    !span_overlap(xr0, xr0 + xr_bytes, dn0, dn0 + dn_bytes) &&
-                                    !span_overlap(xr0, xr0 + xr_bytes, ctl0, ctl0 + max_ctl_bytes) &&
-                                    !span_overlap(dn0, dn0 + dn_bytes, ctl0, ctl0 + max_ctl_bytes) &&
-                                    !span_overlap(xr0, xr0 + xr_bytes, i0, i0 + in_bytes) &&
-                                    !span_overlap(dn0, dn0 + dn_bytes, i0, i0 + in_bytes) &&
-                                    !span_overlap(ctl0, ctl0 + max_ctl_bytes, i0, i0 + in_bytes) &&
-                                    !span_overlap(sdno0, sdno0 + sdno_bytes, plan0, plan0 + plan_range.bytes) &&
-                                    !overlaps_shared_scratch(sdno0, sdno0 + sdno_bytes) &&
-                                    (!use_chunk_map || !span_overlap(sdno0, sdno0 + sdno_bytes, cm0, cm0 + chunk_total_bytes)) &&
-                                    !span_overlap(sdno0, sdno0 + sdno_bytes, up0, up0 + up_span_total) &&
-                                    !span_overlap(sdno0, sdno0 + sdno_bytes, o0, o0 + out_bytes);
-                                if (scratch_ok) {
-                                    uint64_t accum_tail = (up_span_total + 255ull) & ~uint64_t{255ull};
-                                    auto place_intermediate = [&](const HostResolvedValue& v, uint32_t feats,
-                                                                  uintptr_t other0, uintptr_t other1,
-                                                                  void*& ptr_out, uint32_t& stride_out) -> bool {
-                                        const uintptr_t vp0 = reinterpret_cast<uintptr_t>(v.ptr);
-                                        const uint64_t vbytes = row_span_bytes(rows, v.row_stride, feats, 2u);
-                                        if ((vp0 & 7u) == 0u && (v.row_stride % 4u) == 0u &&
-                                            !overlaps_routed(vp0, vp0 + vbytes) &&
-                                            !overlaps_shared_scratch(vp0, vp0 + vbytes) &&
-                                            !span_overlap(vp0, vp0 + vbytes, sdno0, sdno0 + sdno_bytes) &&
-                                            (other0 == other1 || !span_overlap(vp0, vp0 + vbytes, other0, other1))) {
-                                            ptr_out = v.ptr;
-                                            stride_out = v.row_stride;
-                                            return true;
-                                        }
-                                        if (up_scratch == ctx.exl3_accum) {
-                                            const uint64_t need = static_cast<uint64_t>(rows) * feats * 2ull;
-                                            if (accum_tail + need <= up_scratch_cap) {
-                                                const uintptr_t cp0 = up0 + accum_tail;
-                                                if (!overlaps_routed(cp0, cp0 + need) &&
-                                                    !overlaps_shared_scratch(cp0, cp0 + need) &&
-                                                    !span_overlap(cp0, cp0 + need, sdno0, sdno0 + sdno_bytes) &&
-                                                    (other0 == other1 || !span_overlap(cp0, cp0 + need, other0, other1))) {
-                                                    ptr_out = up_codes + accum_tail;
-                                                    stride_out = feats;
-                                                    accum_tail = (accum_tail + need + 255ull) & ~uint64_t{255ull};
-                                                    return true;
-                                                }
-                                            }
-                                        }
-                                        return false;
-                                    };
-                                    void* sg_ptr = nullptr;
-                                    uint32_t sg_stride = 0u;
-                                    void* su_ptr = nullptr;
-                                    uint32_t su_stride = 0u;
-                                    if (place_intermediate(sgo, sgw.rows, 0u, 0u, sg_ptr, sg_stride)) {
-                                        const uintptr_t sg0 = reinterpret_cast<uintptr_t>(sg_ptr);
-                                        const uint64_t sg_bytes = row_span_bytes(rows, sg_stride, sgw.rows, 2u);
-                                        if (place_intermediate(suo, suw.rows, sg0, sg0 + sg_bytes, su_ptr, su_stride)) {
-                                            MoeAuxStream* aux = ctx.moe_aux;
-                                            if (aux != nullptr && acquire_moe_aux_stream(*aux, stream)) {
-                                                shared_plan.enabled = true;
-                                                shared_plan.defer_down_gemm =
-                                                    span_overlap(sdno0, sdno0 + sdno_bytes, gp0, gp0 + gate_total) ||
-                                                    span_overlap(sdno0, sdno0 + sdno_bytes, g0, g0 + go_bytes) ||
-                                                    span_overlap(sdno0, sdno0 + sdno_bytes, dp0, dp0 + down_total);
-                                                shared_plan.swiglu_bf16_intermediate = (ss.flags != 0u);
-                                                shared_plan.aux = aux;
-                                                shared_plan.gw = &sgw;
-                                                shared_plan.uw = &suw;
-                                                shared_plan.dw = &sdnw;
-                                                shared_plan.gl = gl;
-                                                shared_plan.ul = ul;
-                                                shared_plan.dl = dl;
-                                                shared_plan.gate_out = sg_ptr;
-                                                shared_plan.gate_stride = sg_stride;
-                                                shared_plan.up_out = su_ptr;
-                                                shared_plan.up_stride = su_stride;
-                                                shared_plan.down_out = sdno.ptr;
-                                                shared_plan.down_stride = sdno.row_stride;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     hipError_t herr = hipSuccess;
-    PendingMoeAuxWork pending_aux;
-    if (shared_plan.enabled) {
-        herr = hipEventRecord(shared_plan.aux->ev_start, stream);
-        if (herr != hipSuccess) {
-            return Status::hip_error("moe shared overlap start event", hipGetErrorString(herr),
-                                     __FILE__, __LINE__);
-        }
-        herr = hipStreamWaitEvent(shared_plan.aux->stream, shared_plan.aux->ev_start, 0u);
-        if (herr != hipSuccess) {
-            return Status::hip_error("moe shared overlap start wait", hipGetErrorString(herr),
-                                     __FILE__, __LINE__);
-        }
-    }
-
-    static const bool token_activate_enabled = [] {
-        const char* e = std::getenv("SHELF_MOE_TOKEN_ACTIVATE");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-    }();
-    const bool use_token_activate =
-        token_activate_enabled &&
-        ctx.cpu_expert_slots == nullptr &&
-        gw.payload.exl3.exl3_mod4_packed == 0u &&
-        plan.arrays.sel_expert != nullptr && plan.arrays.slot_row_of != nullptr &&
-        plan.tokens > 0u && plan.top_k > 0u && plan.top_k <= ::shelf::kernel::kMoeRouterMaxTopK;
     herr = ::shelf::kernel::launch_exl3_grouped_activate_pair(
         in.ptr, gw.payload.exl3.suh, reuse_gate_for_up ? nullptr : uw.payload.exl3.suh,
         gate_plane.codes, gate_plane.scales,
@@ -3354,88 +2992,10 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
         reuse_gate_for_up ? 0u : uw.payload.exl3.suh_batch_stride_bytes,
         stream, e_begin, chunk_map_ptr, chunk_count_ptr,
         use_chunk_map ? actual_fuse : 0u, use_chunk_map ? chunk_cap : 0u,
-        use_token_activate ? plan.arrays.sel_expert : nullptr,
-        use_token_activate ? plan.arrays.slot_row_of : nullptr,
-        use_token_activate ? plan.tokens : 0u,
-        use_token_activate ? plan.top_k : 0u);
+        nullptr, nullptr, 0u, 0u);
     if (herr != hipSuccess) {
         return Status::hip_error("moe prefill activate pair launch", hipGetErrorString(herr),
                                  __FILE__, __LINE__);
-    }
-
-    if (shared_plan.enabled) {
-        const hipStream_t aux_s = shared_plan.aux->stream;
-        pending_aux.stream = aux_s;
-        const uint32_t rows = plan.tokens;
-        uint32_t* const ctl = reinterpret_cast<uint32_t*>(ctx.exl3_rowsum);
-        uint8_t* const xr_base = static_cast<uint8_t*>(ctx.exl3_xrot);
-        int8_t* const dense_buf = static_cast<int8_t*>(ctx.exl3_dense);
-        const auto* x_in = static_cast<const ::shelf::bf16_t*>(in.ptr);
-
-        auto launch_shared_proj = [&](const WeightSlot& w,
-                                      const ::shelf::kernel::exl3_detail::mul24::WorkspaceLayout& lay,
-                                      void* dst_ptr, uint32_t dst_stride) -> hipError_t {
-            int8_t* const c = reinterpret_cast<int8_t*>(xr_base + lay.codes_offset);
-            float* const sc = reinterpret_cast<float*>(xr_base + lay.scales_offset);
-            const uint32_t ctl_words = (w.rows / 128u) * 3u;
-            hipError_t err = ::shelf::kernel::launch_exl3_mul24_rotate_quantize_fast(
-                x_in, in.row_stride, static_cast<const uint16_t*>(w.payload.exl3.suh),
-                c, sc, rows, w.cols, lay.code_stride, lay.scale_stride_bytes,
-                aux_s, ctl, ctl_words);
-            if (err != hipSuccess) return err;
-            return ::shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
-                c, sc, lay.code_stride, lay.scale_stride_bytes,
-                static_cast<const uint16_t*>(w.payload.exl3.codes), w.payload.exl3.ka,
-                dense_buf, ctl, static_cast<const uint16_t*>(w.payload.exl3.svh),
-                dst_ptr, dst_stride, rows, w.rows, w.cols, aux_s, false,
-                w.payload.exl3.half_rate, w.exl3_rate_blocks());
-        };
-
-        herr = launch_shared_proj(*shared_plan.gw, shared_plan.gl,
-                                  shared_plan.gate_out, shared_plan.gate_stride);
-        if (herr != hipSuccess) {
-            return Status::hip_error("moe shared overlap gate launch", hipGetErrorString(herr),
-                                     __FILE__, __LINE__);
-        }
-        herr = launch_shared_proj(*shared_plan.uw, shared_plan.ul,
-                                  shared_plan.up_out, shared_plan.up_stride);
-        if (herr != hipSuccess) {
-            return Status::hip_error("moe shared overlap up launch", hipGetErrorString(herr),
-                                     __FILE__, __LINE__);
-        }
-        int8_t* const dc = reinterpret_cast<int8_t*>(xr_base + shared_plan.dl.codes_offset);
-        float* const dsc = reinterpret_cast<float*>(xr_base + shared_plan.dl.scales_offset);
-        const uint32_t down_ctl_words = (shared_plan.dw->rows / 128u) * 3u;
-        herr = ::shelf::kernel::launch_exl3_swiglu_rotate_quantize_f4(
-            static_cast<const ::shelf::bf16_t*>(shared_plan.gate_out), shared_plan.gate_stride,
-            static_cast<const ::shelf::bf16_t*>(shared_plan.up_out), shared_plan.up_stride,
-            static_cast<const uint16_t*>(shared_plan.dw->payload.exl3.suh),
-            dc, dsc, rows, shared_plan.dw->cols,
-            shared_plan.dl.code_stride, shared_plan.dl.scale_stride_bytes,
-            shared_plan.swiglu_bf16_intermediate, aux_s, ctl, down_ctl_words);
-        if (herr != hipSuccess) {
-            return Status::hip_error("moe shared overlap swiglu rotate launch", hipGetErrorString(herr),
-                                     __FILE__, __LINE__);
-        }
-        if (!shared_plan.defer_down_gemm) {
-            herr = ::shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
-                dc, dsc, shared_plan.dl.code_stride, shared_plan.dl.scale_stride_bytes,
-                static_cast<const uint16_t*>(shared_plan.dw->payload.exl3.codes),
-                shared_plan.dw->payload.exl3.ka, dense_buf, ctl,
-                static_cast<const uint16_t*>(shared_plan.dw->payload.exl3.svh),
-                shared_plan.down_out, shared_plan.down_stride, rows,
-                shared_plan.dw->rows, shared_plan.dw->cols, aux_s, false,
-                shared_plan.dw->payload.exl3.half_rate, shared_plan.dw->exl3_rate_blocks());
-            if (herr != hipSuccess) {
-                return Status::hip_error("moe shared overlap down launch", hipGetErrorString(herr),
-                                         __FILE__, __LINE__);
-            }
-        }
-        herr = hipEventRecord(shared_plan.aux->ev_done, aux_s);
-        if (herr != hipSuccess) {
-            return Status::hip_error("moe shared overlap done event", hipGetErrorString(herr),
-                                     __FILE__, __LINE__);
-        }
     }
 
     const ::shelf::kernel::Exl3GroupedChunkMap chunk_view{chunk_map_ptr, chunk_count_ptr, use_chunk_map ? actual_fuse : 0u};
@@ -3523,10 +3083,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
                 act_rows, uw.cols, in.row_stride,
                 uw.payload.exl3.suh_batch_stride_bytes, 0u,
                 stream, nullptr, nullptr, nullptr, 0u, 0u,
-                use_token_activate ? plan.arrays.sel_expert : nullptr,
-                use_token_activate ? plan.arrays.slot_row_of : nullptr,
-                use_token_activate ? plan.tokens : 0u,
-                use_token_activate ? plan.top_k : 0u);
+                nullptr, nullptr, 0u, 0u);
             if (herr != hipSuccess) {
                 return Status::hip_error("moe prefill up activate launch", hipGetErrorString(herr),
                                          __FILE__, __LINE__);
@@ -3545,9 +3102,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
     }
 
     const uint32_t down_rate_x2 = 2u * dw.payload.exl3.ka + dw.payload.exl3.half_rate;
-    const char* fuse_dc_env = std::getenv("SHELF_MOE_DOWN_COMBINE_FUSE");
-    const bool fuse_dc_enabled =
-        fuse_dc_env == nullptr || fuse_dc_env[0] == '\0' || fuse_dc_env[0] != '0';
+    constexpr bool fuse_dc_enabled = true;
     bool fuse_down_combine = false;
     void* packed_bf16_ptr = nullptr;
     int32_t* packed_row_dst_ptr = nullptr;
@@ -3682,36 +3237,6 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
 
     const uint32_t routed_launches =
         (use_fused_gu ? 3u : (reuse_gate_for_up ? 5u : 4u)) + (fuse_down_combine ? 2u : 0u);
-    if (shared_plan.enabled) {
-        herr = hipStreamWaitEvent(stream, shared_plan.aux->ev_done, 0u);
-        if (herr != hipSuccess) {
-            return Status::hip_error("moe shared overlap join wait", hipGetErrorString(herr),
-                                     __FILE__, __LINE__);
-        }
-        pending_aux.stream = nullptr;
-        if (shared_plan.defer_down_gemm) {
-            uint8_t* const xr_base = static_cast<uint8_t*>(ctx.exl3_xrot);
-            int8_t* const dc = reinterpret_cast<int8_t*>(xr_base + shared_plan.dl.codes_offset);
-            float* const dsc = reinterpret_cast<float*>(xr_base + shared_plan.dl.scales_offset);
-            uint32_t* const ctl = reinterpret_cast<uint32_t*>(ctx.exl3_rowsum);
-            herr = ::shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
-                dc, dsc, shared_plan.dl.code_stride, shared_plan.dl.scale_stride_bytes,
-                static_cast<const uint16_t*>(shared_plan.dw->payload.exl3.codes),
-                shared_plan.dw->payload.exl3.ka, static_cast<int8_t*>(ctx.exl3_dense), ctl,
-                static_cast<const uint16_t*>(shared_plan.dw->payload.exl3.svh),
-                shared_plan.down_out, shared_plan.down_stride, plan.tokens,
-                shared_plan.dw->rows, shared_plan.dw->cols, stream, false,
-                shared_plan.dw->payload.exl3.half_rate, shared_plan.dw->exl3_rate_blocks());
-            if (herr != hipSuccess) {
-                return Status::hip_error("moe shared overlap deferred down launch",
-                                         hipGetErrorString(herr), __FILE__, __LINE__);
-            }
-        }
-        record_physical_launch(routed_launches + 6u);
-        for (uint32_t i = 0u; i < 8u; ++i) record_optimized_op();
-        return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 8u};
-    }
-
     record_physical_launch(routed_launches);
     for (uint32_t i = 0u; i < 4u; ++i) record_optimized_op();
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 4u};
@@ -3720,10 +3245,7 @@ Result<OptimizedLaunchResult> try_launch_moe_grouped_prefill_fused(
 Result<OptimizedLaunchResult> try_launch_moe_b1_persistent(
     const Program& program, size_t index, size_t end, HostExecutionContext& ctx,
     hipStream_t stream) {
-    static const bool diag_disabled = std::getenv("SHELF_OP_DUMP") != nullptr ||
-        std::getenv("SHELF_OP_SYNC") != nullptr ||
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
-    if (!moe_persistent_enabled() || diag_disabled ||
+    if (
         ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
         ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
         ctx.actual_rows != 1u || ctx.weights == nullptr ||

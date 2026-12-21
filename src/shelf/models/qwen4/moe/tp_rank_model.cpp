@@ -299,13 +299,6 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
     LoadOptions load_options;
     load_options.load_mtp = config.load_mtp_layers;
     load_options.mtp_split = config.mtp_split;
-    const auto& tuning = shelf::core::process_runtime_tuning();
-    if (tuning.lm_head_int8.has_value()) {
-        load_options.quantize_lm_head_int8_w32 = *tuning.lm_head_int8;
-    } else if (const char* lm_head_int8 = std::getenv("SHELF_LM_HEAD_INT8")) {
-        load_options.quantize_lm_head_int8_w32 =
-            std::strtoul(lm_head_int8, nullptr, 10) != 0u;
-    }
     auto model = Qwen4MoeModel::load_from_safetensors(
         config.model_dir, config.tp_size, config.tp_rank, arena, stream, load_options);
     if (!model.ok()) return model.status();

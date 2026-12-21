@@ -450,9 +450,6 @@ void test_eligibility_and_fallbacks() {
     ctx.num_requests = 16u;
     ctx.num_decode_requests = 16u;
     check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "M=16 BatchDecode eligible");
-    setenv("SHELF_FLASHNEXT_BATCH_MEGAKERNEL", "0", 1);
-    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "BATCH=0 disables M=16");
-    unsetenv("SHELF_FLASHNEXT_BATCH_MEGAKERNEL");
 
     ctx.actual_rows = 17u;
     ctx.num_requests = 17u;
@@ -553,9 +550,6 @@ void test_eligibility_and_fallbacks() {
     setenv("SHELF_FLASHNEXT_MEGAKERNEL", "0", 1);
     check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP4 Verify disabled");
     unsetenv("SHELF_FLASHNEXT_MEGAKERNEL");
-    setenv("SHELF_FLASHNEXT_VERIFY_MEGAKERNEL", "0", 1);
-    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "Verify switch");
-    unsetenv("SHELF_FLASHNEXT_VERIFY_MEGAKERNEL");
     ctx.value_trace = reinterpret_cast<rt::ValueTraceSink*>(0x1);
     check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "Verify trace fallback");
     ctx.value_trace = nullptr;

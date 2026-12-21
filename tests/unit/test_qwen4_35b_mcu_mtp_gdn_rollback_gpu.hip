@@ -1389,24 +1389,11 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
         unsetenv("SHELF_MCU_MTP_NGRAM");
     };
 
-    unsetenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS");
     run_case("default_shadow", 15u, 16u, 16u, true, nullptr);
     check(g_rec.called && g_rec.max_verify_rows == 4u, "default shadow stays at base K");
-    for (const char* cap : {"0", "1", "16", "-1", "15x", "4294967298"}) {
-        setenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS", cap, 1);
-        run_case("invalid_shadow_cap", 15u, 16u, 16u, false, "1");
-        check(g_rec.called && g_rec.max_verify_rows == 4u, "invalid shadow cap stays at base K");
-    }
-    setenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS", "4", 1);
-    run_case("explicit_shadow_4", 15u, 16u, 16u, false, "1");
-    check(g_rec.called && g_rec.max_verify_rows == 5u, "explicit K=4 allows M=5");
-    setenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS", "15", 1);
-    run_case("case_2a_full_15", 15u, 16u, 16u, true, nullptr);
-    check(g_rec.called, "case 2a: autonomous verify dispatch reached");
-    check(g_rec.max_verify_rows == 16u, "case 2a: max_verify_rows == 16");
-    check(g_rec.gdn_conv_history != nullptr, "case 2a: gdn conv_history non-null");
+    check(g_rec.gdn_conv_history != nullptr, "default shadow: gdn conv_history non-null");
     check(g_rec.gdn_capture_rows >= g_rec.max_verify_rows - 1u,
-          "case 2a: gdn capture_rows covers peak dynamic verify budget (max_verify_rows - 1)");
+          "default shadow: gdn capture_rows covers verify budget");
 
     run_case("case_2b_gdn_hist_7", 7u, 16u, 16u, true, nullptr);
     check(g_rec.called, "case 2b: autonomous verify dispatch reached");
@@ -1425,20 +1412,6 @@ void test_autonomous_mtp_gdn_capture_budget(int dev) {
     check(g_rec.gdn_conv_history != nullptr, "case 2c: gdn conv_history non-null");
     check(g_rec.gdn_capture_rows >= g_rec.max_verify_rows - 1u,
           "case 2c: gdn capture_rows covers ple-bounded dynamic budget");
-
-    run_case("case_2d_env_ngram_1", 15u, 16u, 16u, false, "1");
-    check(g_rec.called, "case 2d: env SHELF_MCU_MTP_NGRAM=1 dispatch reached");
-    check(g_rec.max_verify_rows == 16u, "case 2d: max_verify_rows == 16 under env override");
-    check(g_rec.gdn_conv_history != nullptr, "case 2d: gdn conv_history non-null");
-    check(g_rec.gdn_capture_rows >= g_rec.max_verify_rows - 1u,
-          "case 2d: gdn capture_rows covers env-enabled dynamic budget");
-
-    run_case("case_2e_env_ngram_0", 15u, 16u, 16u, true, "0");
-    check(g_rec.called, "case 2e: env SHELF_MCU_MTP_NGRAM=0 dispatch reached");
-    check(g_rec.max_verify_rows == 4u, "disabled shadow ignores explicit cap");
-    check(g_rec.gdn_conv_history != nullptr, "case 2e: gdn conv_history non-null");
-    check(g_rec.gdn_capture_rows >= g_rec.max_verify_rows - 1u,
-          "case 2e: gdn capture_rows consistent with max_verify_rows");
 
     run_case("case_2f_gdn_hist_2_fail_closed", 2u, 16u, 16u, true, nullptr);
     check(!g_rec.called, "case 2f: gdn_history.rows < drafts fails closed without dispatch");

@@ -167,10 +167,9 @@ class ServerMtpDefaultTest(unittest.TestCase):
             (["--mtp", "--no-mtp"], "--no-mtp"),
             (["--no-mtp", "--mtp"], "--mtp"),
         ):
-            opts = server.parse_args(base + switches + ["--ngram-stats", "0"])
+            opts = server.parse_args(base + switches)
             argv = server.build_compute_argv(opts)
             self.assertIn(expected_flag, argv)
-            self.assertIn("--ngram-stats", argv)
 
         for bad in (
             ["--model-dir", "unused", "--mtp", "--mtp-drafts", "0"],

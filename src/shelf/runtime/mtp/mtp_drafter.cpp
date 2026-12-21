@@ -172,10 +172,7 @@ bool mtp_coarse_head_enabled() noexcept {
     if (::shelf::kernel::default_head_screen_mode() == ::shelf::kernel::HeadScreenMode::Off) {
         return false;
     }
-    const char* value = std::getenv("SHELF_MTP_COARSE_HEAD");
-    if (value == nullptr || value[0] == '\0') return true;
-    return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
-           std::strcmp(value, "no") != 0;
+    return true;
 }
 
 uint32_t mtp_sharded_head_screen_hot(
@@ -205,12 +202,6 @@ bool mtp_sharded_head_screen_eligible(
 
 kernel::KVCacheDType mtp_drafter_kv_dtype(
     kernel::KVCacheDType target_kv_dtype) noexcept {
-    const char* env = std::getenv("SHELF_MTP_KV_DTYPE");
-    if (env != nullptr && env[0] != '\0') {
-        if (std::strcmp(env, "bf16") == 0) return kernel::KVCacheDType::BF16;
-        if (std::strcmp(env, "fp8") == 0) return kernel::KVCacheDType::FP8_E4M3;
-        if (std::strcmp(env, "rotg4") == 0) return kernel::KVCacheDType::ROTG4;
-    }
     if (target_kv_dtype == kernel::KVCacheDType::ROTG4) {
         return kernel::KVCacheDType::FP8_E4M3;
     }
@@ -218,11 +209,7 @@ kernel::KVCacheDType mtp_drafter_kv_dtype(
 }
 
 int mtp_fused_verify_setting() noexcept {
-    const auto& proc = ::shelf::core::process_runtime_tuning();
-    if (proc.mtp_fused_verify.has_value()) return *proc.mtp_fused_verify ? 1 : 0;
-    const char* value = std::getenv("SHELF_MTP_FUSED_VERIFY");
-    if (value == nullptr) return -1;
-    return value[0] != '\0' && value[0] != '0' ? 1 : 0;
+    return -1;
 }
 
 bool mtp_fused_verify_enabled_for_target(bool has_host_experts) noexcept {
@@ -235,44 +222,13 @@ namespace {
 constexpr uint32_t kMtpKvLayers = 1u;
 
 
-bool mtp_wavefront_enabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHELF_MTP_WAVEFRONT");
-        return value != nullptr && value[0] != '\0' && value[0] != '0';
-    }();
-    return enabled;
-}
+constexpr bool mtp_wavefront_enabled() { return false; }
 
-uint32_t mtp_head_screen_hot() noexcept {
-    const char* value = std::getenv("SHELF_MTP_COARSE_HEAD_KEEP");
-    if (value == nullptr || value[0] == '\0') return ::shelf::kernel::default_head_screen_hot();
-    char* end = nullptr;
-    const unsigned long parsed = std::strtoul(value, &end, 10);
-    if (*value < '0' || *value > '9' || *end != '\0') return ::shelf::kernel::default_head_screen_hot();
-    return parsed > ::shelf::kernel::kHeadScreenMaxHot
-        ? ::shelf::kernel::kHeadScreenMaxHot
-        : static_cast<uint32_t>(parsed);
-}
+uint32_t mtp_head_screen_hot() noexcept { return ::shelf::kernel::default_head_screen_hot(); }
 
-bool mtp_draft0_graph_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHELF_MTP_DRAFT0_GRAPH");
-        if (value == nullptr || value[0] == '\0') return true;
-        return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
-               std::strcmp(value, "no") != 0;
-    }();
-    return enabled;
-}
+constexpr bool mtp_draft0_graph_enabled() noexcept { return true; }
 
-bool mtp_multi_rank_async_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHELF_MTP_MULTI_RANK_ASYNC");
-        if (value == nullptr || value[0] == '\0') return true;
-        return std::strcmp(value, "0") != 0 && std::strcmp(value, "false") != 0 &&
-               std::strcmp(value, "no") != 0;
-    }();
-    return enabled;
-}
+constexpr bool mtp_multi_rank_async_enabled() noexcept { return true; }
 
 hipError_t alloc_mapped_pinned_int32(std::size_t elems, int32_t*& host_out, int32_t*& dev_out) {
     host_out = nullptr;
@@ -589,10 +545,7 @@ const gpu::Tensor& drafter_hidden_output(const MtpDrafter& drafter) {
 }
 
 
-bool mtp_top2_enabled() {
-    static const bool enabled = std::getenv("SHELF_MTP_TOP2") != nullptr;
-    return enabled;
-}
+constexpr bool mtp_top2_enabled() { return false; }
 
 void log_top2(const gpu::Tensor& logits, uint32_t row, const char* tag,
               uint32_t position, uint32_t slot) {
@@ -1342,10 +1295,7 @@ namespace {
 
 constexpr uint32_t kDraftWindowBlockTokens = 4u;
 
-bool draft_ring_enabled() noexcept {
-    const char* env = std::getenv("SHELF_MTP_RING");
-    return env == nullptr || (env[0] != '\0' && std::strcmp(env, "0") != 0);
-}
+constexpr bool draft_ring_enabled() noexcept { return true; }
 
 uint64_t draft_sink_rows(uint32_t sink) noexcept {
     return (static_cast<uint64_t>(sink) + kDraftWindowBlockTokens - 1u) /
@@ -1846,29 +1796,11 @@ std::size_t mtp_wide_workspace_extra_bytes(bool wide_hidden,
 
 }  // namespace
 
-static uint32_t mcu_elastic_k_cap() noexcept {
-    const char* env = std::getenv("SHELF_MCU_MTP_ELASTIC_K");
-    if (env != nullptr && env[0] != '\0') {
-        const unsigned long v = std::strtoul(env, nullptr, 10);
-        if (v >= 2u && v <= 15u) return static_cast<uint32_t>(v);
-    }
-    return 0u;
-}
+static constexpr uint32_t mcu_elastic_k_cap() noexcept { return 0u; }
 
-static uint32_t mcu_shadow_ngram_cap() noexcept {
-    const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS");
-    if (env == nullptr || *env == '\0') return 0u;
-    const char* end = env + std::strlen(env);
-    uint32_t value = 0u;
-    const auto parsed = std::from_chars(env, end, value);
-    return parsed.ec == std::errc{} && parsed.ptr == end && value >= 2u && value <= 15u
-        ? value : 0u;
-}
+static constexpr uint32_t mcu_shadow_ngram_cap() noexcept { return 0u; }
 
-static uint32_t mcu_tree_m13_drafts_cap() noexcept {
-    const char* env = std::getenv("SHELF_MCU_MTP_TREE_M13");
-    return (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) ? 13u : 0u;
-}
+static constexpr uint32_t mcu_tree_m13_drafts_cap() noexcept { return 0u; }
 
 static uint32_t effective_verify_drafts(const MtpDrafterConfig& options) noexcept {
     return std::max({options.verify_drafts(), mcu_elastic_k_cap(), mcu_shadow_ngram_cap(), mcu_tree_m13_drafts_cap()});
@@ -4305,11 +4237,7 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
         }
     }
     if (max_verify_rows < verify_count) return out;
-    const char* ngram_env = std::getenv("SHELF_MCU_MTP_NGRAM");
-    const bool effective_ngram =
-        (ngram_env != nullptr && ngram_env[0] != '\0')
-            ? (std::strcmp(ngram_env, "0") != 0)
-            : ngram_requested;
+    const bool effective_ngram = ngram_requested;
     const uint32_t shadow_cap = effective_ngram ? mcu_shadow_ngram_cap() : 0u;
     const uint32_t tree_m13_cap = mcu_tree_m13_drafts_cap();
     const uint32_t peak_verify_count =
@@ -4790,10 +4718,8 @@ Result<MtpSpecBatchContext> create_mtp_spec_batch_context(
     context.max_rows = spec_rows;
     context.max_requests = max_requests;
     context.num_drafts = options.num_drafts;
-    const char* spec_write = std::getenv("SHELF_GDN_COMMIT_SPEC_WRITE");
     context.gdn_spec_write = input.async_verify == AsyncVerifyProfile::FlashNext &&
-        extra_ranks != nullptr && extra_ranks->size() == 3u &&
-        (spec_write == nullptr || spec_write[0] != '0');
+        extra_ranks != nullptr && extra_ranks->size() == 3u;
 
     MtpDrafterConfig per_request = options;
     per_request.allocate_spec_buffers = false;

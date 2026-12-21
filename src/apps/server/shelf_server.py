@@ -370,7 +370,7 @@ def build_compute_argv(opts) -> list[str]:
             "--max-concurrent-requests", str(max_conc),
             "--prefix-cache", str(getattr(opts, "prefix_cache", 1)),
             "--prefix-cache-save-interval", str(getattr(opts, "prefix_cache_save_interval", 4096)),
-            "--prefix-cache-max-entries", str(getattr(opts, "prefix_cache_max_entries", 128)),
+            "--prefix-cache-max-entries", str(128 if getattr(opts, "prefix_cache_max_entries", "auto") == "auto" else opts.prefix_cache_max_entries),
         ]
         if resolve_vision_enabled(opts):
             argv.append("--vision")
@@ -402,27 +402,18 @@ def build_compute_argv(opts) -> list[str]:
         "--kv-cache-dtype", opts.kv_cache_dtype,
         "--kv-l2-cache-mb", str(opts.kv_l2_cache_mb),
         "--max-concurrent-requests", str(opts.max_concurrent_requests),
-        "--mtp-window", str(opts.mtp_window),
-        "--mtp-sink", str(opts.mtp_sink),
         "--max-num-batched-tokens", str(opts.max_num_batched_tokens),
         "--working-set-reserve-gib", str(opts.working_set_reserve_gib),
         "--rope-factor", opts.rope_factor,
         "--prefix-cache", str(opts.prefix_cache),
-        "--prefix-cache-checkpoints", str(opts.prefix_cache_checkpoints),
-        "--prefix-cache-strategy", opts.prefix_cache_strategy if opts.prefix_cache_strategy != "off" else "radix",
+        "--prefix-cache-max-entries", str(opts.prefix_cache_max_entries),
         "--prefix-cache-policy", opts.prefix_cache_policy,
         "--prefix-cache-save-interval", str(opts.prefix_cache_save_interval),
     ]
     if opts.kv_vram_tokens is not None:
         argv += ["--kv-vram-tokens", str(opts.kv_vram_tokens)]
-    if opts.kv_vram_sink_tokens is not None:
-        argv += ["--kv-vram-sink-tokens", str(opts.kv_vram_sink_tokens)]
     if getattr(opts, "kv_tier_dir", None):
         argv += ["--kv-tier-dir", opts.kv_tier_dir]
-    if getattr(opts, "kv_tier_l2_mib", None) is not None:
-        argv += ["--kv-tier-l2-mib", str(opts.kv_tier_l2_mib)]
-    if getattr(opts, "kv_tier_l3_mib", None) is not None:
-        argv += ["--kv-tier-l3-mib", str(opts.kv_tier_l3_mib)]
     if opts.prefill_chunk is not None:
         argv += ["--prefill-chunk", str(opts.prefill_chunk)]
     if opts.prefill_decode_interval is not None:
@@ -439,10 +430,6 @@ def build_compute_argv(opts) -> list[str]:
             argv.append("--no-dflash2-adaptive")
         if opts.dflash2_max_sessions > 0:
             argv += ["--dflash2-max-sessions", str(opts.dflash2_max_sessions)]
-        if opts.dflash2_prefill_rows is not None:
-            argv += ["--dflash2-prefill-rows", str(opts.dflash2_prefill_rows)]
-        if opts.dflash2_radix_topn is not None:
-            argv += ["--dflash2-radix-topn", str(opts.dflash2_radix_topn)]
     if opts.mtp is True:
         argv.append("--mtp")
     elif opts.mtp is False and getattr(opts, "mtp_drafts", None) is None:
@@ -456,51 +443,22 @@ def build_compute_argv(opts) -> list[str]:
     if resolve_vision_enabled(opts):
         argv.append("--vision")
         argv += ["--vision-device", vision_device]
-    elif getattr(opts, "no_vision", False) or os.environ.get("SHELF_DISABLE_VISION") == "1":
+    elif getattr(opts, "no_vision", False):
         argv.append("--no-vision")
     if opts.no_ngram:
         argv.append("--no-ngram")
-    else:
-        if opts.ngram:
-            argv.append("--ngram-cache" if getattr(opts, "ngram_cache", False) else "--ngram")
-        if opts.ngram or opts.ngram_drafts != 15:
-            argv += ["--ngram-drafts", str(opts.ngram_drafts)]
-        if opts.ngram_min_match is not None:
-            argv += ["--ngram-min-match", str(opts.ngram_min_match)]
-        if opts.ngram_max_match is not None:
-            argv += ["--ngram-max-match", str(opts.ngram_max_match)]
-        if opts.ngram_stats is not None:
-            argv += ["--ngram-stats", str(opts.ngram_stats)]
+    elif opts.ngram:
+        argv.append("--ngram-cache" if getattr(opts, "ngram_cache", False) else "--ngram")
     if opts.tensor_parallel > 1:
         argv += ["--tensor-parallel", str(opts.tensor_parallel)]
     if opts.moe_cpu:
         argv.append("--moe-cpu")
     if opts.moe_host_experts is not None:
         argv += ["--moe-host-experts", str(opts.moe_host_experts)]
-    if opts.lm_head_int8 is not None:
-        argv += ["--lm-head-int8", str(opts.lm_head_int8)]
-    if opts.pcie_frac is not None:
-        argv += ["--pcie-frac", str(opts.pcie_frac)]
-    if opts.pcie_gbps is not None:
-        argv += ["--pcie-gbps", str(opts.pcie_gbps)]
-    if opts.ple_prefetch is not None:
-        argv += ["--ple-prefetch", str(opts.ple_prefetch)]
-    if opts.ple_prefault is not None:
-        argv += ["--ple-prefault", str(opts.ple_prefault)]
-    if opts.ple_hot_cache_gib is not None:
-        argv += ["--ple-hot-cache-gib", str(opts.ple_hot_cache_gib)]
-    if opts.tp_transport is not None:
-        argv += ["--tp-transport", opts.tp_transport]
-    if opts.verify_weights:
-        argv += ["--verify-weights", "1"]
     if opts.loop_adapter:
         argv += ["--loop-adapter", opts.loop_adapter]
     if opts.loop_depth is not None:
         argv += ["--loop-depth", str(opts.loop_depth)]
-    if opts.loop_gate is not None:
-        argv += ["--loop-gate", opts.loop_gate]
-    if opts.loop_cd_alpha is not None:
-        argv += ["--loop-cd-alpha", str(opts.loop_cd_alpha)]
     if opts.ja_langmix_guard:
         argv.append("--ja-langmix-guard")
     if opts.logit_bias_file:
@@ -1195,8 +1153,6 @@ _SERVER_BASIC_OPTIONS = frozenset({
     "--help", "--help-all",
 })
 _SERVER_DEBUG_OPTIONS = frozenset({
-    "--dflash2-radix-topn", "--ngram-stats", "--verify-weights", "--tp-transport",
-    "--pcie-frac", "--pcie-gbps", "--ple-hot-cache-gib", "--loop-cd-alpha",
     "--ja-langmix-guard",
 })
 _SERVER_TIER_TITLES = {
@@ -1298,13 +1254,6 @@ def build_server_parser(basic_only: bool = False):
 
     parser.add_argument("--inference-budget-tokens", type=int, default=32768,
                         help="max generated tokens per request (default 32768)")
-    parser.add_argument("--large-context-tokens", type=int, default=262144,
-                        help="prompt tokens above which the larger inference "
-                             "budget applies (default 262144)")
-    parser.add_argument("--large-context-inference-budget-tokens", type=int,
-                        default=65536,
-                        help="max generated tokens for a request whose prompt is "
-                             "longer than --large-context-tokens (default 65536)")
     parser.add_argument("--default-presence-penalty", type=float, default=None,
                         help="default presence_penalty when omitted by client in [-2, 2] "
                              f"(default: {QWEN4_DEFAULT_PRESENCE_PENALTY:g} on Qwen4 / Qwen3.8-Flash-Next, 0.0 on other models)")
@@ -1332,11 +1281,11 @@ def build_server_parser(basic_only: bool = False):
                              "count must match data_parallel * tensor_parallel "
                              "(default 0; "
                              "auto-assigned 0..N-1 when --data-parallel > 1)")
-    parser.add_argument("--data-parallel", "--dp", dest="data_parallel", type=int, default=None,
+    parser.add_argument("--data-parallel", dest="data_parallel", type=int, default=None,
                         metavar="N",
                         help="number of independent compute replicas routed by prefix affinity "
                              "and load (default 1)")
-    parser.add_argument("--tensor-parallel", "--tp", type=power_of_two_value, default=None,
+    parser.add_argument("--tensor-parallel", type=power_of_two_value, default=None,
                         metavar="N",
                         help="tensor parallel size: a power of two (1, 2, 4, 8, ...); forwarded to compute (default 1; auto on multi-GPU when omitted)")
     parser.add_argument("--kv-cache-dtype", default="auto",
@@ -1346,22 +1295,12 @@ def build_server_parser(basic_only: bool = False):
                         help="Mistral 5 MTP KV cache dtype: auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s16]")
     parser.add_argument("--kv-vram-tokens", type=int, default=None,
                         help="cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)")
-    parser.add_argument("--kv-vram-sink-tokens", type=int, default=None,
-                        help="leading sink tokens kept resident in VRAM when L2 offload is active")
-    parser.add_argument("--kv-l2-cache-mb", default=os.environ.get("SHELF_KV_L2_CACHE_MB", "auto"),
+    parser.add_argument("--kv-l2-cache-mb", default="auto",
                         help="persistent far VRAM 8-way LRU cache for L2 Host KV: auto | 0 | N (default auto)")
     parser.add_argument("--kv-tier-dir", default=None,
                         help="optional L2/L3 kv-tier NVMe cache directory (default disabled)")
-    parser.add_argument("--kv-tier-l2-mib", type=int, default=None,
-                        help="kv-tier L2 host RAM capacity in MiB (default 1024)")
-    parser.add_argument("--kv-tier-l3-mib", type=int, default=None,
-                        help="kv-tier L3 NVMe capacity in MiB (default 8192)")
     parser.add_argument("--page-tokens", type=int, default=16,
                         help="paged KV page size in tokens (default 16)")
-    parser.add_argument("--mtp-window", type=int, default=4096,
-                        help="MTP draft attention window in tokens (0 = full context)")
-    parser.add_argument("--mtp-sink", type=int, default=64,
-                        help="MTP draft attention sink tokens kept before the window")
     parser.add_argument("--working-set-reserve-gib", type=int, default=0,
                         help="arena headroom kept free for the working set "
                              "(0 = size it from the row bucket, default 0)")
@@ -1369,14 +1308,9 @@ def build_server_parser(basic_only: bool = False):
                         help="static YaRN rope factor forwarded to compute (default auto)")
     parser.add_argument("--prefix-cache", type=int, default=1, choices=(0, 1),
                         help="enable prefix cache (default 1)")
-    parser.add_argument("--prefix-cache-max-entries", type=int, default=128,
-                        help="maximum Mistral 5 prefix checkpoints (default 128)")
-    parser.add_argument("--prefix-cache-checkpoints", type=prefix_cache_checkpoints_value,
+    parser.add_argument("--prefix-cache-max-entries", type=prefix_cache_checkpoints_value,
                         default="auto", metavar="auto|N",
-                        help="ホストに保存する prefix checkpoint 数: auto | 1..65535（既定 %(default)s）")
-    parser.add_argument("--prefix-cache-strategy", default="radix",
-                        choices=("radix", "slot", "off"),
-                        help="prefix cache entry strategy (default radix)")
+                        help="ホストに保存する prefix checkpoint 数: auto | 1..65535（既定 %(default)s、Mistral 5 の auto は 128）")
     parser.add_argument("--prefix-cache-policy", default="geometric",
                         choices=("geometric", "keep-all", "tip-only"),
                         help="prefix checkpoint retention policy: geometric | keep-all | tip-only (default geometric)")
@@ -1399,10 +1333,6 @@ def build_server_parser(basic_only: bool = False):
     parser.add_argument("--dflash2-max-sessions", type=int, default=0,
                         help="requests that may speculate at once; the rest decode "
                              "without speculation (0 = min(--max-concurrent-requests, 8))")
-    parser.add_argument("--dflash2-prefill-rows", type=int, default=None,
-                        help="drafter prefill rows（default は model 側）")
-    parser.add_argument("--dflash2-radix-topn", type=int, default=None,
-                        help="Radix top-n 経路: 0 で無効、非ゼロで有効（既定は自動）")
     parser.add_argument("--mtp", action="store_const", const=True, default=None, dest="mtp",
                         help="checkpoint の MTP block を drafter として強制有効化する"
                              "（既定 auto: shelf-compute が内蔵 MTP 重みと競合設定を判定）")
@@ -1422,42 +1352,14 @@ def build_server_parser(basic_only: bool = False):
                              "（単一 GPU の MTP 時は既定有効）")
     parser.add_argument("--no-ngram", action="store_true",
                         help="online n-gram ハイブリッド投機を無効にする")
-    parser.add_argument("--ngram-drafts", type=int, default=15,
-                        help="n-gram の提案長の上限（既定 15、単独時は一致長に応じて 3/7/15）")
-    parser.add_argument("--ngram-min-match", type=int, default=None,
-                        help="最小一致長（未指定時は自動: greedy 4 / stochastic 6）")
-    parser.add_argument("--ngram-max-match", type=int, default=None,
-                        help="最大一致長（default 32）")
-    parser.add_argument("--ngram-stats", type=int, default=None, choices=(0, 1),
-                        help="online n-gram 統計出力の有効化 0|1（default 1）")
 
     parser.add_argument("--moe-cpu", action="store_true", help="EXL3 のコールドエキスパートを CPU で実行する")
     parser.add_argument("--moe-host-experts", type=int, default=None,
                         help="層あたり host に退避する routed expert 数（default 0）")
-    parser.add_argument("--lm-head-int8", type=int, default=None, choices=(0, 1),
-                        help="lm head を load 時に INT8 W32 へ量子化する（default 1）")
-    parser.add_argument("--pcie-frac", type=float, default=None,
-                        help="runtime が使ってよい PCIe の割合（default 0.25）")
-    parser.add_argument("--pcie-gbps", type=float, default=None,
-                        help="想定する PCIe 帯域 GB/s（default 25）")
-    parser.add_argument("--ple-prefetch", type=int, default=None, choices=(0, 1),
-                        help="prefill 中に次の PLE 行を先読みする（default 1）")
-    parser.add_argument("--ple-prefault", type=int, default=None, choices=(0, 1),
-                        help="十分な空きホスト RAM がある場合にロード時に mmap PLE テーブルを事前フォールトする（default 1）")
-    parser.add_argument("--ple-hot-cache-gib", type=int, default=None,
-                        help="PLE の pinned host ブロックキャッシュ容量 GiB（default 0 = 全量常駐）")
-    parser.add_argument("--tp-transport", default=None,
-                        help="tensor parallel transport の選択")
-    parser.add_argument("--verify-weights", action="store_true",
-                        help="verify quantized payload CRC32 on load")
     parser.add_argument("--loop-adapter", default=None,
                         help="retrofitted looped Qwen adapter safetensors path or directory")
     parser.add_argument("--loop-depth", type=int, default=None,
                         help="recurrent middle-layer loop passes T >= 1")
-    parser.add_argument("--loop-gate", default=None, choices=("think", "always", "off"),
-                        help="LoopCD-Hidden gating mode (default think)")
-    parser.add_argument("--loop-cd-alpha", type=float, default=None,
-                        help="LoopCD-Hidden extrapolation alpha")
     parser.add_argument("--ja-langmix-guard", action="store_true",
                         help="`post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off）")
     parser.add_argument("--logit-bias-file", default=None,
@@ -1484,8 +1386,6 @@ def parse_args(argv=None):
         tp_explicit or dp_explicit
     )
     opts._parallel_auto = False
-    if opts.prefix_cache_strategy == "off":
-        opts.prefix_cache = 0
     is_hy4_hint = bool(opts.placement or opts.engram_dir or opts.dfly_dir)
     opts._prefill_chunk_explicit = opts.prefill_chunk is not None
     if opts.prefill_chunk is None:
@@ -1494,8 +1394,8 @@ def parse_args(argv=None):
         parser.error("Hy4-flash は --data-parallel > 1 に対応していません")
     if is_hy4_hint and opts.kv_cache_dtype.startswith("rotg4"):
         parser.error("Hy4-flash の MLA KV は RotG4 に対応していません")
-    if is_hy4_hint and (opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None):
-        parser.error("Hy4-flash は --kv-tier-* に対応していません")
+    if is_hy4_hint and opts.kv_tier_dir is not None:
+        parser.error("Hy4-flash は --kv-tier-dir に対応していません")
     if is_hy4_hint and not 1 <= opts.prefill_chunk <= 4096:
         parser.error("Hy4 の --prefill-chunk は 1〜4096 で指定してください")
 
@@ -1564,12 +1464,6 @@ def parse_args(argv=None):
         parser.error("--reasoning-budget-tokens must be between 0 and 4294967295")
     if opts.answer_reserve_tokens < 0 or opts.answer_reserve_tokens > (1 << 32) - 1:
         parser.error("--answer-reserve-tokens must be between 0 and 4294967295")
-    if opts.large_context_tokens < 0:
-        parser.error("--large-context-tokens must be >= 0")
-    if (opts.large_context_tokens > 0 and
-            opts.large_context_inference_budget_tokens < opts.inference_budget_tokens):
-        parser.error("--large-context-inference-budget-tokens must be >= "
-                     "--inference-budget-tokens")
     if not 1 <= opts.page_tokens < 2**32:
         parser.error("--page-tokens must be >= 1")
     if opts.dflash2_adaptive and opts.no_dflash2_adaptive:
@@ -1585,26 +1479,12 @@ def parse_args(argv=None):
         parser.error("--dflash2-tree-budget must be between 0 and 512")
     if opts.dflash2_tree_budget not in (0, "auto") and not opts.dflash2_model_dir:
         parser.error("--dflash2-tree-budget requires --dflash2-model-dir")
-    if opts.dflash2_radix_topn is not None and not 0 <= opts.dflash2_radix_topn <= (1 << 32) - 1:
-        parser.error("--dflash2-radix-topn must be between 0 and 4294967295")
-    if opts.prefix_cache_checkpoints != "auto" and not 1 <= opts.prefix_cache_checkpoints <= 65535:
-        parser.error("--prefix-cache-checkpoints must be auto or between 1 and 65535")
-    if not 1 <= opts.prefix_cache_max_entries <= 65535:
-        parser.error("--prefix-cache-max-entries must be between 1 and 65535")
+    if opts.prefix_cache_max_entries != "auto" and not 1 <= opts.prefix_cache_max_entries <= 65535:
+        parser.error("--prefix-cache-max-entries must be auto or between 1 and 65535")
     if not 0 <= opts.prefix_cache_save_interval <= 65536:
         parser.error("--prefix-cache-save-interval must be between 0 and 65536")
     if opts.kv_tier_dir is not None and not opts.kv_tier_dir.strip():
         parser.error("--kv-tier-dir must be a non-empty path")
-    if opts.kv_tier_l2_mib is not None and opts.kv_tier_l2_mib < 1:
-        parser.error("--kv-tier-l2-mib must be >= 1")
-    if opts.kv_tier_l3_mib is not None and opts.kv_tier_l3_mib < 1:
-        parser.error("--kv-tier-l3-mib must be >= 1")
-    for mib in (opts.kv_tier_l2_mib, opts.kv_tier_l3_mib):
-        if mib is not None:
-            if mib >= 1 << 43:
-                parser.error("kv-tier capacity exceeds the signed 64-bit byte range")
-            if opts.kv_tier_dir is None:
-                parser.error("--kv-tier-l2-mib / --kv-tier-l3-mib require --kv-tier-dir")
     if opts.kv_tier_dir is not None:
         if not opts.prefix_cache:
             parser.error("--kv-tier-dir requires --prefix-cache 1")
@@ -1638,20 +1518,8 @@ def parse_args(argv=None):
         opts.ngram = True
     if opts.mtp is True and opts.dflash2_model_dir:
         parser.error("--mtp and --dflash2-model-dir are mutually exclusive")
-    if not 1 <= opts.ngram_drafts <= 64:
-        parser.error("--ngram-drafts must be between 1 and 64")
-    if opts.ngram_min_match is not None and (opts.ngram_min_match < 2 or opts.ngram_min_match > 32768):
-        parser.error("--ngram-min-match must be between 2 and 32768")
-    if opts.ngram_max_match is not None and (opts.ngram_max_match < 2 or opts.ngram_max_match > 32768):
-        parser.error("--ngram-max-match must be between 2 and 32768")
-    if (opts.ngram_min_match is not None and opts.ngram_max_match is not None and
-            opts.ngram_max_match < opts.ngram_min_match):
-        parser.error("--ngram-max-match must be >= --ngram-min-match")
     if opts.ngram and opts.no_ngram:
         parser.error("--ngram and --no-ngram are mutually exclusive")
-    if opts.loop_cd_alpha is not None and (
-            not math.isfinite(opts.loop_cd_alpha) or opts.loop_cd_alpha > 2):
-        parser.error("--loop-cd-alpha must be finite and <= 2 (negative selects auto)")
     if opts.loop_adapter and (opts.placement or (opts.mtp is True and opts.loop_depth != 1)):
         parser.error("--loop-adapter requires single-GPU Qwen3.5 or Qwen3.8-Flash-Next; MTP is unsupported at T > 1")
     if opts.loop_depth is not None and not 1 <= opts.loop_depth <= 32:
@@ -1661,24 +1529,9 @@ def parse_args(argv=None):
     if opts.loop_adapter and opts.tensor_parallel != 1:
         parser.error("--loop-adapter requires --tensor-parallel 1")
     if opts.dfly_drafts is None:
-        env_drafts = os.environ.get("SHELF_HY4_DFLY_DRAFTS")
-        if env_drafts:
-            try:
-                opts.dfly_drafts = int(env_drafts)
-            except ValueError:
-                parser.error(f"invalid SHELF_HY4_DFLY_DRAFTS: {env_drafts}")
-            if opts.dfly_drafts not in (2, 3, 4, 5):
-                parser.error("SHELF_HY4_DFLY_DRAFTS must be 2, 3, 4, or 5")
-        else:
-            opts.dfly_drafts = 4
+        opts.dfly_drafts = 4
     if opts.dfly_adaptive is None:
-        env_adaptive = os.environ.get("SHELF_HY4_DFLY_ADAPTIVE")
-        if env_adaptive is None or env_adaptive == "" or env_adaptive == "0":
-            opts.dfly_adaptive = False
-        elif env_adaptive == "1":
-            opts.dfly_adaptive = True
-        else:
-            parser.error("SHELF_HY4_DFLY_ADAPTIVE must be 0 or 1")
+        opts.dfly_adaptive = False
     env_qsa_index = os.environ.get("SHELF_QSA_INDEX_DTYPE")
     if env_qsa_index not in (None, "int8", "bf16"):
         parser.error("SHELF_QSA_INDEX_DTYPE must be int8 or bf16")
@@ -1727,7 +1580,7 @@ def _validate_model_dirs(opts) -> None:
 
 
 def resolve_vision_enabled(opts) -> bool:
-    if getattr(opts, "no_vision", False) or os.environ.get("SHELF_DISABLE_VISION") == "1":
+    if getattr(opts, "no_vision", False):
         return False
     return getattr(opts, "vision", False) or os.environ.get("SHELF_VISION") == "1"
 
@@ -1775,9 +1628,9 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
             drafts = getattr(capabilities, "spec_drafts", None)
             return {
                 "method": "ngram",
-                "drafts": drafts if drafts is not None else opts.ngram_drafts,
+                "drafts": drafts if drafts is not None else 15,
             }
-    if opts.dfly_dir and (opts.max_concurrent_requests == 1 or os.environ.get("SHELF_HY4_BATCH_DFLY") != "0"):
+    if opts.dfly_dir:
         return {"method": "dfly2", "drafts": opts.dfly_drafts, "adaptive": bool(opts.dfly_adaptive)}
     if opts.dflash2_model_dir:
         return {"method": "dflash2", "drafts": opts.dflash2_drafts}
@@ -1792,7 +1645,7 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
         }
         return meta
     if getattr(opts, "ngram", False) and not getattr(opts, "no_ngram", False):
-        return {"method": "ngram", "drafts": opts.ngram_drafts}
+        return {"method": "ngram", "drafts": 15}
     return None
 
 
@@ -1839,10 +1692,6 @@ async def _serve(opts) -> int:
             raise SystemExit("Mistral 5 の同時リクエスト数は 32 以下にしてください")
         if opts.prefix_cache_save_interval % 16:
             raise SystemExit("Mistral 5 の保存間隔は 16 の倍数にしてください")
-        if opts.prefix_cache and opts.prefix_cache_strategy != "radix":
-            raise SystemExit("Mistral 5 のプレフィックスキャッシュには radix を指定してください")
-        if not opts.prefix_cache:
-            opts.prefix_cache_strategy = "off"
         if opts.mtp_drafts is not None and opts.mtp_drafts > 3:
             raise SystemExit("Mistral 5 の下書き数は 0〜3 で指定してください")
     if is_hy4:
@@ -1863,8 +1712,8 @@ async def _serve(opts) -> int:
         if (opts.ngram or opts.mtp is True or opts.dflash2_model_dir or
                 opts.ja_langmix_guard or opts.logit_bias_file):
             raise SystemExit("Hy4-flash は --dfly-dir に対応します（--ja-langmix-guard / --logit-bias-file は非対応）")
-        if opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None:
-            raise SystemExit("Hy4-flash は --kv-tier-* に対応していません")
+        if opts.kv_tier_dir is not None:
+            raise SystemExit("Hy4-flash は --kv-tier-dir に対応していません")
         if opts.default_presence_penalty is not None and opts.default_presence_penalty != 0.0:
             raise SystemExit("Hy4-flash は --default-presence-penalty に対応していません")
         if opts.reasoning_budget_tokens > 0:
@@ -1875,14 +1724,12 @@ async def _serve(opts) -> int:
         opts.max_num_batched_tokens = opts.prefill_chunk
         opts._kv_cache_dtype_auto = (opts.kv_cache_dtype == "auto")
         opts._mtp_auto = (opts.mtp is None)
-        if not opts.prefix_cache or opts.prefix_cache_strategy == "off":
+        if not opts.prefix_cache:
             opts.prefix_cache = 0
-            opts.prefix_cache_strategy = "off"
-            opts.prefix_cache_checkpoints = 0
+            opts.prefix_cache_max_entries = 0
             opts.prefix_cache_save_interval = 0
         else:
-            opts.prefix_cache_strategy = "slot"
-            opts.prefix_cache_checkpoints = opts.max_concurrent_requests
+            opts.prefix_cache_max_entries = opts.max_concurrent_requests
             opts.prefix_cache_save_interval = 0
     else:
         opts._kv_cache_dtype_auto = (opts.kv_cache_dtype == "auto")
@@ -2018,6 +1865,8 @@ async def _serve(opts) -> int:
         else:
             _log("Vision requested, but compute reported vision_supported=false for this configuration; disabled")
 
+    large_context_tokens = 262144
+    large_context_inference_budget_tokens = max(65536, opts.inference_budget_tokens)
     service = ChatService(
         processor=processor,
         prompt_processor=prompt_processor,
@@ -2025,9 +1874,8 @@ async def _serve(opts) -> int:
         model_name=opts.model,
         max_seq_len=opts.max_seq_len,
         inference_budget_tokens=opts.inference_budget_tokens,
-        large_context_tokens=opts.large_context_tokens,
-        large_context_inference_budget_tokens=(
-            opts.large_context_inference_budget_tokens),
+        large_context_tokens=large_context_tokens,
+        large_context_inference_budget_tokens=large_context_inference_budget_tokens,
         reasoning_open_token=reasoning_capability.get("open_token", -1),
         reasoning_close_token=reasoning_capability["close_token"],
         supports_reasoning=not non_reasoning,
@@ -2118,19 +1966,20 @@ async def _serve(opts) -> int:
         if isinstance(raw_cap_host_bytes, int) and not isinstance(raw_cap_host_bytes, bool)
         else 0
     )
+    prefix_cache_strategy = ("off" if not opts.prefix_cache else ("slot" if is_hy4 else "radix"))
     resolved_prefix_checkpoints = (
         cap_checkpoints
         if cap_checkpoints is not None
-        else (0 if not compute.capabilities.prefix_cache else opts.prefix_cache_checkpoints)
+        else (0 if not compute.capabilities.prefix_cache else opts.prefix_cache_max_entries)
     )
     resolved_prefix_policy = (
         cap_policy if cap_policy is not None else (
-            "keep-all" if opts.prefix_cache_strategy == "slot" else opts.prefix_cache_policy)
+            "keep-all" if prefix_cache_strategy == "slot" else opts.prefix_cache_policy)
     )
     resolved_prefix_host_bytes = cap_host_bytes
     auto_checkpoints = getattr(compute.capabilities, "prefix_cache_checkpoints_auto", None)
     if not isinstance(auto_checkpoints, bool):
-        auto_checkpoints = opts.prefix_cache_checkpoints == "auto"
+        auto_checkpoints = opts.prefix_cache_max_entries == "auto"
     prefix_checkpoints_mode = "auto" if auto_checkpoints else "explicit"
     prefix_checkpoints_display = (
         f"auto -> {resolved_prefix_checkpoints}"
@@ -2152,9 +2001,9 @@ async def _serve(opts) -> int:
         "max_num_batched_tokens": opts.max_num_batched_tokens,
         "inference_budget": {
             "tokens": opts.inference_budget_tokens,
-            "large_context_tokens": opts.large_context_tokens,
+            "large_context_tokens": large_context_tokens,
             "large_context_inference_budget_tokens":
-                opts.large_context_inference_budget_tokens,
+                large_context_inference_budget_tokens,
             "reasoning_budget_tokens": resolved_thinking_budget,
             "answer_reserve_tokens": resolved_answer_reserve,
             "thinking_budget_tokens": resolved_thinking_budget,
@@ -2177,7 +2026,7 @@ async def _serve(opts) -> int:
            if is_mistral5 else {}),
         "kv_cache_dtype_mode": "auto" if opts._kv_cache_dtype_auto else "explicit",
         "working_set_reserve_gib": opts.working_set_reserve_gib,
-        "prefix_cache_strategy": opts.prefix_cache_strategy,
+        "prefix_cache_strategy": prefix_cache_strategy,
         "prefix_cache_policy": resolved_prefix_policy,
         "prefix_cache_checkpoints": resolved_prefix_checkpoints,
         "prefix_cache_checkpoints_mode": prefix_checkpoints_mode,
@@ -2252,7 +2101,7 @@ async def _serve(opts) -> int:
     _log(_banner("KV dtype:", kv_dtype_display))
     _log(_banner("Prefix cache:",
                  f"{'enabled' if compute.capabilities.prefix_cache else 'disabled'} "
-                 f"(strategy={opts.prefix_cache_strategy}, "
+                 f"(strategy={prefix_cache_strategy}, "
                  f"policy={resolved_prefix_policy}, "
                  f"checkpoints={prefix_checkpoints_display}, "
                  f"host_ram={prefix_host_ram_desc}, "
@@ -2284,9 +2133,7 @@ async def _serve(opts) -> int:
         spec_off = "off (--no-mtp)" if (not opts._mtp_auto and opts.mtp is False) else "off"
         _log(_banner("Speculative:", spec_off))
     if getattr(opts, "kv_tier_dir", None):
-        l2_desc = opts.kv_tier_l2_mib if opts.kv_tier_l2_mib is not None else 1024
-        l3_desc = opts.kv_tier_l3_mib if opts.kv_tier_l3_mib is not None else 8192
-        _log(_banner("KV tier:", f"{opts.kv_tier_dir} (L2={l2_desc} MiB, L3={l3_desc} MiB)"))
+        _log(_banner("KV tier:", f"{opts.kv_tier_dir} (L2=1024 MiB, L3=8192 MiB)"))
     thinking_desc = (
         f"thinking {resolved_thinking_budget}, answer reserve {resolved_answer_reserve}, "
         f"close={opts.reasoning_close_mode}"
@@ -2296,10 +2143,10 @@ async def _serve(opts) -> int:
     )
     _log(_banner("Inference budget:",
                  f"{opts.inference_budget_tokens} tokens ({thinking_desc})"))
-    if opts.large_context_tokens > 0 and not is_hy4:
+    if large_context_tokens > 0 and not is_hy4:
         large_thinking, _ = (
             resolve_thinking_budget(
-                opts.large_context_inference_budget_tokens,
+                large_context_inference_budget_tokens,
                 default_reasoning_budget=opts.reasoning_budget_tokens,
                 default_answer_reserve=opts.answer_reserve_tokens,
                 close_length=close_length,
@@ -2307,8 +2154,8 @@ async def _serve(opts) -> int:
             if can_enforce_thinking else (0, 0)
         )
         large_desc = f"thinking {large_thinking}" if large_thinking > 0 else "thinking unlimited"
-        _log(_banner(f"  prompt > {opts.large_context_tokens}:",
-                     f"{opts.large_context_inference_budget_tokens} tokens ({large_desc})"))
+        _log(_banner(f"  prompt > {large_context_tokens}:",
+                     f"{large_context_inference_budget_tokens} tokens ({large_desc})"))
     if default_presence_penalty != 0.0 and can_enforce_thinking:
         _log(_banner("Presence penalty:",
                      f"{default_presence_penalty:g} (default; post_thinking 0.0)"))

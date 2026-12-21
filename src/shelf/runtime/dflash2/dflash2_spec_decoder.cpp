@@ -38,16 +38,7 @@ namespace shelf::runtime {
 
 namespace {
 
-bool env_flag_enabled(const char* name, bool default_value) {
-    const char* value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0') return default_value;
-    return value[0] != '0';
-}
-
-bool gdn_verify_chunk_enabled() {
-    const char* value = std::getenv("SHELF_GDN_VERIFY_CHUNKED");
-    return value == nullptr || (value[0] != '\0' && value[0] != '0');
-}
+constexpr bool gdn_verify_chunk_enabled() { return true; }
 
 shelf::kernel::DFlash2SelectorSamplingParams make_dflash2_selector_sampling(
     const DFlash2SpecDecoder& decoder,
@@ -161,7 +152,7 @@ Status select_budget_tree(DFlash2SpecDecoder& decoder, int32_t pending_token,
         }
         if (tm != nullptr) { tm->tree_retained_mass += 1.0 - probabilities[i].residual; ++tm->tree_probability_rows; }
     }
-    if (env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_SHAPE", false)) {
+    if (false) {
         std::fprintf(stderr, "DFLASH2_TREE_SHAPE %u %d", position, pending_token);
         std::fprintf(stderr, " drafts");
         for (uint32_t i = 0; i < dflash_k; ++i) std::fprintf(stderr, " %d", drafts[i]);
@@ -175,11 +166,11 @@ Status select_budget_tree(DFlash2SpecDecoder& decoder, int32_t pending_token,
     if (!make_budgeted_dflash2_tree(pending_token, std::min(budget, room),
             dflash_k, position, [&](uint32_t depth, int32_t) { return choices[depth]; }, tree))
         return Status::invalid_state("dflash2 budget tree selection failed", __FILE__, __LINE__);
-    if (env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_CHAIN", false)) {
+    if (false) {
         tree = make_dflash2_tree(pending_token,
             std::span<const int32_t>(drafts.data(), dflash_k), {}, 0u, position);
     }
-    if (env_flag_enabled("SHELF_DFLASH2_TREE_CHECK_CPU", false) &&
+    if (false &&
         !decoder.draft->proposal_sharded) {
         std::vector<float> logits(static_cast<size_t>(dflash_k) * vocab);
         err = hipMemcpy(logits.data(), decoder.draft->proposal_logits.data<float>() + static_cast<std::size_t>(proposal_row) * vocab,
@@ -315,8 +306,7 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
     decoder.tp_hook = tp_hook;
     decoder.config = config;
     decoder.hidden_size = static_cast<uint32_t>(dcfg.hidden_size);
-    decoder.device_token_bridge =
-        !config.host_token_ids && env_flag_enabled("SHELF_DFLASH2_DEVICE_TOKEN_BRIDGE", true);
+    decoder.device_token_bridge = !config.host_token_ids;
     if (target.external_input_preparer &&
         (!target.external_input_device_slice_preparer ||
          !target.external_input_device_row_id_launcher ||
@@ -324,8 +314,7 @@ Result<DFlash2SpecDecoder> create_dflash2_spec_decoder(
          target.external_input_device_slices_device == nullptr)) {
         decoder.device_token_bridge = false;
     }
-    decoder.host_proposal_visibility =
-        env_flag_enabled("SHELF_DFLASH2_HOST_PROPOSAL_D2H", false);
+    decoder.host_proposal_visibility = false;
     if (tp_hook != nullptr) decoder.device_token_bridge = false;
     decoder.gdn_key_heads =
         target.config.gdn_key_heads;
@@ -902,11 +891,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
     const uint32_t last_boundary =
         page_tokens == 0u ? prompt_count
                           : (prompt_count / page_tokens) * page_tokens;
-    const auto& proc_tuning = shelf::core::process_runtime_tuning();
-    const char* ple_prefetch_env = std::getenv("SHELF_PLE_PREFETCH");
-    const bool ple_prefetch_on = proc_tuning.ple_prefetch.has_value()
-        ? *proc_tuning.ple_prefetch
-        : (ple_prefetch_env == nullptr || ple_prefetch_env[0] != '0');
+    const bool ple_prefetch_on = true;
     struct PlePrefetchWorker {
         const ExternalInputStatelessFn* gather = nullptr;
         std::thread worker;
@@ -1052,7 +1037,7 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
                 if (append_end != nullptr) (void)hipEventDestroy(append_end);
             }
         } timing;
-        const bool timing_on = env_flag_enabled("SHELF_DFLASH_PREFILL_TIMING", false);
+        constexpr bool timing_on = false;
         if (timing_on && (hipEventCreate(&timing.begin) != hipSuccess ||
                           hipEventCreate(&timing.target_end) != hipSuccess ||
                           hipEventCreate(&timing.append_end) != hipSuccess ||
@@ -1686,8 +1671,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
 
     DFlash2Tree tree;
     uint32_t verify_rows = total_k + 1u;
-    const bool tree_compact = decoder.config.tree &&
-        env_flag_enabled("SHELF_DFLASH2_TREE_COMPACT_BRANCH", false);
+    constexpr bool tree_compact = false;
     if (decoder.config.tree) {
         ScopedTimer t(want_timing ? &tm->tree_select_ms : nullptr);
         if (decoder.sequence->in_rotg4_sink()) {
@@ -1764,9 +1748,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     }
 
     const bool chunk_geometry = dflash2_chunk_geometry_supported(decoder);
-    const bool tree_chunk = chunk_geometry && decoder.config.tree && verify_rows <= 32u &&
-        gdn_verify_chunk_enabled() &&
-        env_flag_enabled("SHELF_GDN_TREE_CHUNKED", false);
+    constexpr bool tree_chunk = false;
     const bool chain_chunk = chunk_geometry && !decoder.config.tree && verify_rows <= 32u &&
         gdn_verify_chunk_enabled();
 
@@ -1790,9 +1772,9 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     const uint64_t round_sample_index = decoder.sample_index;
     decoder.sample_index += verify_rows;
     static thread_local bool semantic_verify_recorded = false;
-    const char* semantic_csv = std::getenv("SHELF_DFLASH2_VERIFY_TIMING_CSV");
-    const bool semantic_verify = semantic_csv != nullptr && semantic_csv[0] != '\0' &&
-        shelf::execution::semantic_timing_enabled() && !semantic_verify_recorded;
+    const char* semantic_csv = nullptr;
+    constexpr bool semantic_verify = false;
+    (void)semantic_verify_recorded;
     if (semantic_verify) {
         shelf::execution::semantic_timing_begin(decoder.stream, 8192);
         semantic_verify_recorded = true;
@@ -2054,8 +2036,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     if (decoder.config.tree) {
         ScopedTimer t(want_timing ? &tm->tree_commit_ms : nullptr);
         const bool restore_needed = walk.rows[accepted] != verify_rows - 1u;
-        const bool profile_commit = want_timing && decoder.gdn_ranks.size() == 1u &&
-            env_flag_enabled("SHELF_DFLASH2_TREE_PROFILE_COMMIT", false);
+        constexpr bool profile_commit = false;
         if (profile_commit && hipEventRecord(decoder.draft_start_event, decoder.stream) != hipSuccess)
             return Status::hip_error("dflash2 restore event", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
         {
@@ -2545,8 +2526,8 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
     std::span<const DFlash2SpecBatchSlot> slots,
     uint32_t other_decoding_requests,
     uint32_t row_offset) {
-    static const bool profile = env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_TRACE", false);
-    const bool profile_sync = profile && env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_SYNC", false);
+    static const bool profile = false;
+    const bool profile_sync = profile && false;
     using Clock = std::chrono::steady_clock;
 
     DFlash2SpecBatchPrepared prepared;
@@ -2586,7 +2567,7 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
         return Status::invalid_argument("batch rows exceed verify row cap", __FILE__, __LINE__);
     }
 
-    if (context.tree_budget_auto && env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_ROUND", false)) {
+    if (context.tree_budget_auto && false) {
         const uint32_t decoding_count = other_decoding_requests + static_cast<uint32_t>(std::count_if(
             prepared.plans.begin(), prepared.plans.end(),
             [](const DFlash2SpecBatchPreparedSlot& plan) { return !plan.stopped; }));
@@ -2724,9 +2705,7 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
     mark_batch_phase(profile, profile_sync, trace_stream, prepared.phase_start,
                      prepared.explicit_sync_ms, prepared.sync_errors, prepared.draft_ms);
 
-    const bool need_host_drafts = !prepared.tree_mode ||
-        env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_SHAPE", false) ||
-        env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_CHAIN", false);
+    const bool need_host_drafts = !prepared.tree_mode;
     if (!prepared.bridge && need_host_drafts) {
         bool copied_any = false;
         for (std::size_t i = 0; i < prepared.plans.size(); ++i) {
@@ -2905,8 +2884,8 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
     if (prepared.plans.empty()) {
         return Status::invalid_argument("batch commit requires prepared plans", __FILE__, __LINE__);
     }
-    static const bool profile = env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_TRACE", false);
-    const bool profile_sync = profile && env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_SYNC", false);
+    static const bool profile = false;
+    const bool profile_sync = profile && false;
     using Clock = std::chrono::steady_clock;
 
     const hipStream_t trace_stream = prepared.plans.front().decoder->stream;
@@ -2986,7 +2965,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
         if (!plan.batched) continue;
         ++batched_slot_count;
 
-        if (!prepared.tree_mode && env_flag_enabled("SHELF_DFLASH2_TREE_TRACE_CHAIN", false)) {
+        if (!prepared.tree_mode && false) {
             std::fprintf(stderr, "DFCAND pos=%u sample_index=%llu ids=", plan.position,
                          static_cast<unsigned long long>(plan.sample_index));
             for (uint32_t j = 0u; j < plan.drafts; ++j)
@@ -3583,8 +3562,8 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
     if (!prepared_res.ok()) return prepared_res.status();
     DFlash2SpecBatchPrepared prepared = prepared_res.release();
 
-    static const bool profile = env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_TRACE", false);
-    const bool profile_sync = profile && env_flag_enabled("SHELF_DFLASH2_BATCH_PHASE_SYNC", false);
+    static const bool profile = false;
+    const bool profile_sync = profile && false;
 
     std::vector<int32_t> sampled;
     std::vector<int32_t> decision_host;

@@ -960,8 +960,7 @@ Status VisionEncoder::encode_chunk(
     bf16_t* const k_buf = ws.work_a + qkv_slice_elems;
     bf16_t* const v_buf = ws.work_a + 2u * qkv_slice_elems;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    const char* prof_env = std::getenv("SHELF_VISION_PROFILE");
-    const bool want_prof = (prof_env != nullptr && prof_env[0] != '\0' && std::strcmp(prof_env, "0") != 0);
+    constexpr bool want_prof = false;
     ScopedVisionProfileEvents prof;
     st = prof.init(want_prof);
     if (!st.ok()) return st;

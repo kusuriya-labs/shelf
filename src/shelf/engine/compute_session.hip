@@ -460,10 +460,8 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
 
     models::VisionReservePlan vision_plan{};
     {
-        const char* disable_env = std::getenv("SHELF_DISABLE_VISION");
         const bool vision_enabled = state.borrowed_model_ == nullptr &&
-            state.config_.enable_vision &&
-            !(disable_env != nullptr && std::strcmp(disable_env, "1") == 0);
+            state.config_.enable_vision;
         if (vision_enabled) {
             auto vplan_res = models::VisionEncoderSession::plan_reserve(
                 state.config_.model_dir, rt_info.hidden_size);
@@ -895,10 +893,8 @@ Status ComputeSession::initialize_tensor_parallel() {
     Impl& state = *impl_;
     runtime::TpCoordinatorConfig tp_config;
     uint32_t vision_hidden_size = 0u;
-    const char* vision_disable_env = state.config_.enable_vision ? std::getenv("SHELF_DISABLE_VISION") : nullptr;
     const bool tp_vision_requested = state.borrowed_model_ == nullptr &&
-        state.config_.enable_vision &&
-        !(vision_disable_env != nullptr && std::strcmp(vision_disable_env, "1") == 0);
+        state.config_.enable_vision;
     if (tp_vision_requested) {
         auto vision_plan = models::VisionEncoderSession::plan_reserve(state.config_.model_dir);
         if (!vision_plan.ok()) return vision_plan.status();

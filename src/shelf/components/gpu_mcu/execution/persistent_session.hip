@@ -358,13 +358,6 @@ Status GpuMcuPersistentSession::wait_epoch_done(
     uint32_t kicks = 0u;
     const Status st = gpu_mcu_wait_epoch_done_with_ops(epoch, timeout_ms, ops, &kicks);
     host_doorbell_kicks_ += kicks;
-    if (kicks > 0u && std::getenv("SHELF_MCU_DEBUG_KICKS") != nullptr) {
-        std::fprintf(stderr, "MCU_HOST_DOORBELL_KICK epoch=%u kicks=%u total=%llu post_start=%u read=%llu write=%llu\n",
-                     epoch, kicks, static_cast<unsigned long long>(host_doorbell_kicks_),
-                     needs_post_start_kick_ ? 1u : 0u,
-                     static_cast<unsigned long long>(substrate_.queue.host_consumed_index()),
-                     static_cast<unsigned long long>(substrate_.queue.host_queued_index()));
-    }
     if (out_kicks != nullptr) *out_kicks = kicks;
     if (st.ok()) {
         needs_post_start_kick_ = false;

@@ -31,14 +31,8 @@ void test_tier_formats(Env& env) {
     config.checkpoints = 2;
     config.min_prefix_tokens = kPageTokens;
 
-    const char* value = std::getenv("SHELF_GDN_PREFIX_STATE_DTYPE");
-    const std::optional<std::string> saved = value ? std::optional<std::string>(value) : std::nullopt;
-    auto open = [&](const char* dtype) {
-        setenv("SHELF_GDN_PREFIX_STATE_DTYPE", dtype, 1);
-        auto cache = make_cache(env, *env.kv_bf16, config);
-        if (saved) setenv("SHELF_GDN_PREFIX_STATE_DTYPE", saved->c_str(), 1);
-        else unsetenv("SHELF_GDN_PREFIX_STATE_DTYPE");
-        return cache;
+    auto open = [&]() {
+        return make_cache(env, *env.kv_bf16, config);
     };
     const auto legacy = make_tokens(8, 110);
     const auto packed = make_tokens(8, 220);
@@ -48,18 +42,17 @@ void test_tier_formats(Env& env) {
         free_seq(seq, env.stream);
         return;
     }
-    auto exact_cache = open("");
-    auto packed_cache = open("int8");
-    if (result.check(exact_cache && packed_cache, "open both checkpoint formats")) {
+    auto exact_cache = open();
+    auto packed_cache = open();
+    if (result.check(exact_cache && packed_cache, "open both checkpoint caches")) {
         check(seed_kv(*env.kv_bf16, *seq, 31, env.stream) &&
               seed_state(*env.gdn, seq->slot, 31, env.stream) &&
               exact_cache->save_input_boundary(*seq, legacy, 8, env.stream).ok() &&
               exact_cache->stats().tier_offloads == 1, "offload exact checkpoint");
         check(packed_cache->save_input_boundary(*seq, packed, 8, env.stream).ok() &&
-              packed_cache->stats().tier_offloads == 1, "offload packed checkpoint");
+              packed_cache->stats().tier_offloads == 1, "offload second checkpoint");
         auto drained = config.shared_kv_tier->drain_l2_to_l3();
         check(drained.ok() && drained.value() > 0, "move checkpoints to L3");
-        check(!exact_cache->lookup(packed).hit(), "exact reader cannot consume a packed checkpoint");
         const auto hit = packed_cache->lookup(legacy);
         auto restored = make_seq(env, *env.kv_bf16);
         check(hit.state_position == 8 && restored &&

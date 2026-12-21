@@ -8,7 +8,7 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を行った�
 
 ---
 
-Qwen4-35B-A3B の GPU-MCU 選択は [環境変数の設定](../user/env_vars.md) に従う。既定の `SHELF_MCU=auto` はヘッドレスと確認できる `gfx1201` が対象で、常駐容量の検査を通った場合に使う。単一 GPU（`TP=1`）で `--mtp-drafts` 未指定かつ `SHELF_MCU_MTP=2` 有効時、単一要求（`c=1`）の自律ループは既定で `K=4`（`M==5` 高速 Verify）+ `Dyn-K`（`th1=1.0` / `th3=3.0`）を選び、同時実行（`c >= 2`）は自動的に固定 `K=2`（`Dyn-K` バイパス）で動作する。`--mtp-drafts N` の明示指定または `SHELF_MCU_MTP_DYN_K=0`（別名 `SHELF_MTP_DYN_K=0`）で固定幅へ戻せる。`TP=2`（2× R9700 P2P）では AR Decode（FP8 KV は生成 ID の差を避けるため `SHELF_MCU_BATCH_DECODE=1` の明示時のみ、既定 `c=2..16`、`SHELF_MCU_BATCH_DECODE_MIN_ROWS=1` で `c=1` も可）および Greedy 統合 MTP（既定 `c=1..4`、`SHELF_MCU_BATCH_MTP_TP2_MAX_SLOTS` で上限変更可、`McuBatchMtpTeam`）が GPU-MCU 協調経路（`o_proj` split-K 融合 LL128 AllReduce＋16 KiB P2P argmax 補助バッファ）に対応する。
+Qwen4-35B-A3B の GPU-MCU 選択は [環境変数の設定](../user/env_vars.md) に従う。既定の `SHELF_MCU=auto` はヘッドレスと確認できる `gfx1201` が対象で、常駐容量の検査を通った場合に使う。単一 GPU（`TP=1`）で `--mtp-drafts` 未指定かつ `SHELF_MCU_MTP=2` 有効時、単一要求（`c=1`）の自律ループは既定で `K=4`（`M==5` 高速 Verify）+ `Dyn-K`（`th1=1.0` / `th3=3.0`）を選び、同時実行（`c >= 2`）は自動的に固定 `K=2`（`Dyn-K` バイパス）で動作する（`--mtp-drafts N` の明示指定で固定幅へ戻せる）。`TP=2`（2× R9700 P2P）では AR Decode（FP8 KV は生成 ID の差を避けるため `SHELF_MCU_BATCH_DECODE=1` の明示時のみ、既定 `c=2..16`）および Greedy 統合 MTP（既定 `c=1..4`、`McuBatchMtpTeam`）が GPU-MCU 協調経路（`o_proj` split-K 融合 LL128 AllReduce＋16 KiB P2P argmax 補助バッファ）に対応する。
 
 Mistral 5 は [連続バッチ処理](architecture.md#mistral-5-の実行境界) で各要求の状態を独立して管理する。内蔵 MTP は単独のデコードで最大 3 個まで動的に選ぶ。受理率による縮小は 4 ラウンド目の完了後、先読みの停止は 8 ラウンド目の完了後から判定する。複数要求の同時デコードで Dyn-K 有効時は検証行コストに基づき `B=2` および `B=6..8` で最大 1 個、`B=3..5` と `B=9..16` で最大 2 個を選ぶ。全バッチで実効検証行予算に収まるよう K を縮小し、行数 64 の上限では 17 件で最大 2 個、32 件で 1 個にする。固定 K と Dyn-K の双方で同じ行予算の上限を適用し、B=16 で実効行数 17 のような予算不足時は AR へ切り替える（`e1361089` ベース、2026 年 12 月 20 日）。検証行数やグラフの再利用条件を変更したときは、貪欲生成と公式サンプリングで固定 1 個と 2 個を再比較する。Dyn-K が無効なときは現在設定されている上限に従う。生成可能な長さと作業領域の上限は常に適用する。Mistral 5 の [検証行予算](../user/compute.md#mistral-5-のテキスト生成)が正の場合は、この上限内で共通の割り当て処理を使う。
 
@@ -16,18 +16,18 @@ Mistral 5 の KV 形式は主層と MTP を独立に解決する。MTP の `auto
 
 Mistral 5 の `serve` は[プレフィックスキャッシュ](prefix_cache.md#mistral-5)を既定で有効にする（`e83cb3aa` ベース、2026 年 12 月 19 日）。保存間隔は 4096 トークン、保持上限は 128 件かつホスト側で 8 GiB。モデルや同時会話数を変更した際は、再利用率、初回入力の処理時間、ホストの空き容量を再評価する。
 
-Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12 月 19 日）、デコードの融合は `--mk auto` で有効。少数行の MQA のキー分割、DSA の複数 CTA による選択、系列長 65,536 未満の DCP 候補のパックを既定で使う（`4326dfd8`、2026 年 12 月 18 日）。再評価では重み形式別に単独生成と混合長バッチの一致、長文での速度と候補の丸めによる差を確認する。
+Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12 月 19 日）、デコードの融合は既定で有効（`SHELF_MISTRAL5_MK=0` で無効化可）。少数行の MQA のキー分割、DSA の複数 CTA による選択、系列長 65,536 未満の DCP 候補のパックを既定で使う（`4326dfd8`、2026 年 12 月 18 日）。再評価では重み形式別に単独生成と混合長バッチの一致、長文での速度と候補の丸めによる差を確認する。
 
 ## 1. モデル系統 × GPU 数 × 並列構成ごとの既定値一覧
 
-| モデル系統 | GPU 数 / 構成 | `default_mtp_drafts (K)` | `auto_verify_budget (B)` | DFlash2 / DFly2 `B` 上限・`K` 上限 | `SHELF_TP_HIP_GRAPH_VERIFY` / Graph 既定 | Megakernel 既定 | 最終チューニング SHA・日付 | 今後の見直し候補 |
+| モデル系統 | GPU 数 / 構成 | `default_mtp_drafts (K)` | `auto_verify_budget (B)` | DFlash2 / DFly2 `B` 上限・`K` 上限 | TP / Verify Graph 既定 | Megakernel 既定 | 最終チューニング SHA・日付 | 今後の見直し候補 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B** (`qwen4`) | **1 GPU** (`TP=1`) | `2`（1 層 MTP・バッチ `c >= 2` 固定）<br>単一要求 `c=1` GPU-MCU 自動時: `K=4`（`M==5`）+ `Dyn-K`（`th1=1.0, th3=3.0`） | MTP: `64`（ROTG4 かつ Verify MK ON 時、`c >= 33` で自動 AR）<br>BF16 KV / MK OFF 時: `0` | DFlash2: `B = min(hw, max_batch)`（ROTG4 Verify MK 上限 `64`、`c >= 22` で自動 AR へ移行）<br>コスト認識 Geometric-MLE Adaptive-K 既定 ON（`K_max(c)`: `c=1: 6`, `c=2..4: 3`, `c=5..21: 2`、`--no-dflash2-adaptive` で固定幅）<br>`dflash2_max_drafts = 6`（EXL3/BF16、FP8 MoE は `0`＝無制限）、`verify_draft_cap = 7` | TP Graph: N/A（1 GPU）<br>単一 GPU Verify Graph: `qwen3_5_qsa` の DFlash2 target で既定 ON（`SHELF_GRAPH_VERIFY` で上書き可） | **ON**（`SHELF_QWEN4_35B_MEGAKERNEL=1`・`BATCH=1`・`VERIFY=1`）<br>ROTG4: Decode/Batch/Verify `M <= 64`<br>BF16: Batch `M <= 16`・Verify `M <= 8` | `98754a17` ベース / 2026-12-18（1-GPU `c=1` GPU-MCU `K=4 + Dyn-K` 既定 ON・`c >= 2` 自動 `K=2` 固定）<br>`a48e0532` ベース / 2026-12-17（DFlash2 `B=64`・`K_max(c)`・Geometric-MLE Adaptive-K 既定 ON） | Radix Prefix Cache 併用時の DFlash2 境界スナップショット頻度最適化 |
+| **Qwen4-35B-A3B** (`qwen4`) | **1 GPU** (`TP=1`) | `2`（1 層 MTP・バッチ `c >= 2` 固定）<br>単一要求 `c=1` GPU-MCU 自動時: `K=4`（`M==5`）+ `Dyn-K`（`th1=1.0, th3=3.0`） | MTP: `64`（ROTG4 かつ Verify MK ON 時、`c >= 33` で自動 AR）<br>BF16 KV / MK OFF 時: `0` | DFlash2: `B = min(hw, max_batch)`（ROTG4 Verify MK 上限 `64`、`c >= 22` で自動 AR へ移行）<br>コスト認識 Geometric-MLE Adaptive-K 既定 ON（`K_max(c)`: `c=1: 6`, `c=2..4: 3`, `c=5..21: 2`、`--no-dflash2-adaptive` で固定幅）<br>`dflash2_max_drafts = 6`（EXL3/BF16、FP8 MoE は `0`＝無制限）、`verify_draft_cap = 7` | TP Graph: N/A（1 GPU）<br>単一 GPU Verify Graph: `qwen3_5_qsa` の DFlash2 target で既定 ON | **ON**（`SHELF_QWEN4_35B_MEGAKERNEL=1`）<br>ROTG4: Decode/Batch/Verify `M <= 64`<br>BF16: Batch `M <= 16`・Verify `M <= 8` | `98754a17` ベース / 2026-12-18（1-GPU `c=1` GPU-MCU `K=4 + Dyn-K` 既定 ON・`c >= 2` 自動 `K=2` 固定）<br>`a48e0532` ベース / 2026-12-17（DFlash2 `B=64`・`K_max(c)`・Geometric-MLE Adaptive-K 既定 ON） | Radix Prefix Cache 併用時の DFlash2 境界スナップショット頻度最適化 |
 | **Qwen4-35B-A3B** (`qwen4`) | **2 GPU** (`TP=2`) | `2`（1 層 MTP） | MTP: `64`（ROTG4 時、`tp_size <= 4` 許可、`c >= 33` で自動 AR）<br>BF16 KV 時: `0` | DFlash2: `B = min(hw, max_batch)`（ROTG4 時最大 `64`、`c >= 22` で自動 AR）、コスト認識 Geometric-MLE Adaptive-K 既定 ON（`K_max(c)` 適用）、`dflash2_max_drafts = 6`、per-shard coarse head・最適 Top-K・`sampled_ids_only` 既定 ON | **ON（既定 `64` 行まで）**<br>`SHELF_TP_HIP_GRAPH=1` | **ON**（2 GPU P2P fine-grained inbox 経由で Decode/Batch/Verify 対象、ROTG4 `M <= 64` / BF16 Batch `M <= 16`・Verify `M <= 8`） | `91d76a38` / 2026-12-20（GPU-MCU AR はランクごとに 64 ブロックを精査、FP8 AR は明示指定時のみ、統合 MTP は既定で最大 4 要求）<br>`a48e0532` ベース / 2026-12-17（DFlash2 `B=64`・Adaptive-K 既定 ON 同期）<br>`4e868905` (2026-12-12) | `c=24..32` 帯での `Concentrate` / `Balanced` 切替点の再評価 |
 | **Qwen4-35B-A3B** (`qwen4`) | **4 GPU** (`TP=4`) | `2`（1 層 MTP） | MTP: `64`（ROTG4 時、`fg4` 4-rank P2P 許可、`c >= 33` で自動 AR）<br>BF16 KV 時: `0` | DFlash2: `B = min(hw, max_batch, 16)`（ROTG4 時最大 `16`、`c >= 6` で自動 AR）、`dflash2_max_drafts = 6` | **ON（既定 `64` 行まで）**<br>TP Segment Graph 経路を使用 | **ON**（4-rank P2P `fg4` 4-slot ゼロ MALL フラッシュリング経由で Decode/Batch/Verify 対象、ROTG4 `M <= 64` / BF16 Batch `M <= 16`・Verify `M <= 8`） | `a48e0532` / 2026-12-17（4 ランクの一体型 Decode/Verify と DFlash2 の自動予算） | — |
 | **Qwen3.8-Flash-Next** (`qwen4`) | **2 GPU** (`TP=2`, EXL3 Mod-2) | `2`（1 層 MTP） | MTP: `64`（ROTG4 時、`qwen4_flashnext_verify_batch_row_budget` 登録済み、`c >= 33` で自動 AR）<br>BF16 KV 時: `0` | DFlash2 は ROTG4 かつ TP 通信条件を満たす場合に最大 64 行。6 行を超えると通常の TP 実行を使う。`dflash2_max_drafts = 6`、`verify_draft_cap = 0` | **ON（既定 `64` 行まで）**<br>（`Decode M >= 4` / `Verify M >= 7` で自動適用） | **ON**（`SHELF_FLASHNEXT_MEGAKERNEL=1`・`BATCH=1`・`VERIFY=1`）<br>2-rank P2P (`fg4`) 永続 MK、ROTG4/BF16 とも Decode `1 <= M <= 3`・Verify `2 <= M <= 6`（上限を超える場合は通常の TP 実行に戻り、条件を満たせば TP Segment Graph を使用） | `c6bd9f73` / 2026-12-13（`exl3_mod2` + 2-GPU 永続 MK・`TP=2` カットオフ最適化） | `Verify M=3` 時の MoE P1 尾波解消と `TP=2` Prefill さらなる高速化 |
 | **Qwen3.8-Flash-Next** (`qwen4`) | **4 GPU** (`TP=4`) | `2`（1 層 MTP） | MTP: `64`（ROTG4 時、`qwen4_flashnext_verify_batch_row_budget` 登録済み、`c >= 33` で自動 AR）<br>BF16 KV 時: `0` | DFlash2 は 4 ランクで自動予算なし（`hw = 0`）。`dflash2_max_drafts = 6`、`verify_draft_cap = 0` | **ON（既定 `64` 行まで）**<br>（MK 対象外 `M > 16` やフォールバック時に適用） | **ON**（`SHELF_FLASHNEXT_MEGAKERNEL=1`・`BATCH=1`・`VERIFY=1`）<br>4-rank P2P (`fg4`) 永続 MK、ROTG4/BF16 とも `M <= 16` | `aab1f0e8` / 2026-12-13（MTP `B=64` 適用）<br>`5f697658` (2026-12-13) | **TP4 永続 MK の `M <= 16 → 64` 拡張**および `c >= 24` 高並列帯での自動 AR 移行点再評価 |
-| **Hy4-Flash** (`hy4_flash`) | **4 GPU** (`TP=4`) | DFly2 既定 `4`（設定可能範囲 `2..5`） | DFly2: `192`（`Hy4GroupedPlan::max_rows`、`c >= 97` で自動 AR） | DFly2: `B = 192`（`default_dfly2_auto_verify_budget(192)`）、`max_draft_tokens = 5`<br>`default_adaptive_ar_min = 0`（同時数による強制 AR 無効、`SHELF_HY4_DFLY_ADAPTIVE=1` で受理率 EMA による動的 K / AR 切替＋`c > 16` で `K <= 4` クランプ） | TP Segment Graph: N/A<br>専用 HIP Graph: **ON**（`SHELF_HY4_GRAPH=1`・`SHELF_HY4_DRAFT_GRAPH=1`、全 peer P2P かつ `tp in {1,2,4}`） | なし（専用 HIP Graph + `Hy4GroupedPlan` 融合カーネル、`SHELF_HY4_DFLY_HEAD_SCREEN` は `tp <= 2 \|\| dfly_single_gpu` で既定 ON） | `2e6e1c7b` / `db55ac7a` (2026-12-11)<br>`158af78e` (2026-12-08) | 高同時数（`c=16..32`）での `adaptive_ar_min`・`B=192` 上限（`B=64/96/128` 比較） |
+| **Hy4-Flash** (`hy4_flash`) | **4 GPU** (`TP=4`) | DFly2 既定 `4`（設定可能範囲 `2..5`） | DFly2: `192`（`Hy4GroupedPlan::max_rows`、`c >= 97` で自動 AR） | DFly2: `B = 192`（`default_dfly2_auto_verify_budget(192)`）、`max_draft_tokens = 5`<br>`default_adaptive_ar_min = 0`（同時数による強制 AR 無効、`--dfly-adaptive` で受理率 EMA による動的 K / AR 切替＋`c > 16` で `K <= 4` クランプ） | TP Segment Graph: N/A<br>専用 HIP Graph: **ON**（`SHELF_HY4_GRAPH=1`・`SHELF_HY4_DRAFT_GRAPH=1`、全 peer P2P かつ `tp in {1,2,4}`） | なし（専用 HIP Graph + `Hy4GroupedPlan` 融合カーネル、DFly2 3-bit `head_screen` は `tp <= 2 \|\| dfly_single_gpu` で既定 ON） | `2e6e1c7b` / `db55ac7a` (2026-12-11)<br>`158af78e` (2026-12-08) | 高同時数（`c=16..32`）での `adaptive_ar_min`・`B=192` 上限（`B=64/96/128` 比較） |
 | **MuseGlimmer 1.5** (`muse_glimmer`) | **1 GPU** (`TP=1`) | なし（組み込み MTP 非対応） | `0`（DFlash2 外部ドラフター使用） | DFlash2 外部ドラフター（2.77B EXL3-INT8、`target_layer_ids=[1,13,25,37,49]`）、`kv_cache_dtype=auto` は実モデル品質検証に基づき `rotg4:k5v4` を既定選択、3-bit `head_screen`（単調 `ScaleNode`＋パディング語彙 `202112` 対応）・`paged_verify_d128`（BF16/FP8/RotG4＋SWA 対応）既定 ON | TP Graph: N/A（1 GPU）<br>通常 HIP Graph（SWA＋Global ハイブリッド構成キャッシュ鍵対応） | なし（GPU-MCU 非対象、通常 HIP Graph＋4-way EXL3 融合＋`attention_paged_prefill_d128_fast`＋`v_decode_d128_q16`＋`paged_verify_d128`） | A-831 Stage 3 / 2026-12-21 | `c >= 4` DFlash2 検証行予算・長文 128K 時の `Dyn-K` しきい値再評価 |
 
 ### 単一要求の Shadow N-gram
@@ -42,13 +42,13 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 - DFlash2 はチェーン検証で Executor が返す行数上限とバッチ上限の最小値（Qwen4 ROTG4 Verify Megakernel 構成では最大 64 行）を自動予算として使う。複数ランクでは TP 実行フックとランク間の共有通信領域が必要となる。TP=4 ではモデルの対応宣言、全ランクの受信領域とフラグ、同期用の連番と中断通知が必要となる。既定でコスト認識 Geometric-MLE Adaptive-K が有効であり、並列度連動の上限 `K_max(c)`（`c=1`: 設定値、`c=2..4`: 最大 `3`、`c >= 5`: 最大 `2`）を適用する。行予算がある場合は、同じバッチで検証する各要求の `1 + K_i` の合計を予算内に収める。実効予算が 0 の場合は予算による自動 AR 移行を行わない。`--no-dflash2-adaptive` で固定幅へ切り替えられる。
 - 正の `--spec-verify-budget` はバッチの上限まで優先する。DFlash2 のチェーン検証では、Executor が正の上限を返す場合、明示予算にもこの上限を適用する。自動 AR 移行には予算指定が 0 かつ `--spec-budget-policy auto` であることが必要となる。
 
-### 事前充填の通信と MoE
+### 事前充填の通信と MoE（固定既定値）
 
-| 設定 | 既定値 | 適用条件 | 最終調整 |
+| 機能 | 固定既定 | 適用条件 | 最終調整 |
 | --- | --- | --- | --- |
-| `SHELF_TP_PREFILL_TI8` | `1` | 全方向 P2P、BF16、65 行以上。4 ランクは対称な 2 ペア間で ti8 圧縮、2 ランクは非圧縮。[通信条件](multi-gpu.md) | `af4abb96`（2026-12-13） |
-| `SHELF_TP_PREFILL_SP` | `1` | 2 ランク全方向 P2P の事前充填で、既定 1,024 行以上（`SHELF_TP_PREFILL_SP_MIN_ROWS` で下限 65 以上に変更可）のトークン独立領域（Hyper-Connection 混合・RMSNorm 等）を ReduceScatter + AllGather で 2 GPU に分割実行する。Decode・投機検証を含むバッチと非対応構成は対象外。[通信条件](multi-gpu.md) | `6449dc5e`（2026-12-21） |
-| `SHELF_MOE_DOWN_COMBINE_FUSE` | `1` | [EXL3 grouped の出力領域再利用](quantization.md)と、4 ランクの 2-Shot および 2 ランクの `PairIntra` への MoE 入力融合。PairIntra では 65 行以上で、ローカルの部分和領域がエキスパート出力、共有出力、ゲート、選択重み、行番号と重ならない場合に融合する | `c6bd9f73` / 2026-12-13 |
+| Prefill 2-Shot `ti8` AllReduce | 有効（固定） | 全方向 P2P、BF16、65 行以上。4 ランクは対称な 2 ペア間で ti8 圧縮、2 ランクは非圧縮。[通信条件](multi-gpu.md) | `af4abb96`（2026-12-13） |
+| Prefill Sequence Parallelism | 有効（固定・下限 1,024 行） | 2 ランク全方向 P2P の事前充填で、1,024 行以上のトークン独立領域（Hyper-Connection 混合・RMSNorm 等）を ReduceScatter + AllGather で 2 GPU に分割実行する。Decode・投機検証を含むバッチと非対応構成は対象外。[通信条件](multi-gpu.md) | `6449dc5e`（2026-12-21） |
+| MoE `down_proj` + `combine` 融合 | 有効（固定） | [EXL3 grouped の出力領域再利用](quantization.md)と、4 ランクの 2-Shot および 2 ランクの `PairIntra` への MoE 入力融合。PairIntra では 65 行以上で、ローカルの部分和領域がエキスパート出力、共有出力、ゲート、選択重み、行番号と重ならない場合に融合する | `c6bd9f73` / 2026-12-13 |
 
 ### 確率的サンプリング
 
@@ -81,7 +81,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
   - `src/shelf/models/model_descriptor.cpp`（`make_qwen4_capabilities`: `default_mtp_drafts`, `dflash2_max_drafts`）
   - `include/shelf/models/hy4_flash/residency.h`・`src/shelf/models/hy4_flash/residency.cpp`（`default_draft_tokens = 4`, `default_adaptive_ar_min = 0`）
 - **HIP Graph 既定値**:
-  - `src/shelf/runtime/executor.hip`（`tp_segment_graph_enabled`: `SHELF_TP_HIP_GRAPH` 既定 ON、`tp_segment_graph_verify_max_rows`: `SHELF_TP_HIP_GRAPH_VERIFY` 既定 `64`、`default_verify_graph_cache`）
+  - `src/shelf/runtime/executor.hip`（`tp_segment_graph_enabled`: `SHELF_TP_HIP_GRAPH` 既定 ON、Verify は 64 行まで固定、`default_verify_graph_cache`）
   - `src/shelf/models/qwen4/exp/executor_definition.cpp`（`default_verify_graph_cache = (identity == "qwen3_5_qsa")`）
   - `src/shelf/models/hy4_flash/generate.hip`・`include/shelf/models/hy4_flash/graph.h`（`SHELF_HY4_GRAPH`・`SHELF_HY4_DRAFT_GRAPH`・`graph_topology`）
 - **Megakernel 既定値・対象行数上限**:
@@ -100,7 +100,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 
 - **MTP の行予算と Dyn-K**。正の `--spec-verify-budget` が自動予算より優先される。実効予算が 0 なら同時要求数で K を減らさない。単一要求の GPU-MCU では [Dyn-K](../user/env_vars.md) が候補の得点差に応じて検証を早める。
 - **TP Segment Graph Verify**:
-  - `SHELF_TP_HIP_GRAPH_VERIFY` 未設定時は `64` 行まで ON。`0` で無効、`0` 以外の非空文字列で上限解除（`UINT32_MAX`）。
+  - `SHELF_TP_HIP_GRAPH=1`（既定）時は `64` 行まで ON。`SHELF_TP_HIP_GRAPH=0` で無効。
 - **Hy4-Flash DFly2**:
   - `--spec-verify-budget` または `--spec-budget-policy`（`auto` 以外）を明示指定した場合、`adaptive_ar_min` は `0` として扱われ予算制御が優先される。
 

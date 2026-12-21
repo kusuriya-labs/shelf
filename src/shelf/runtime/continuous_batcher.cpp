@@ -37,15 +37,7 @@ namespace {
 
 constexpr uint32_t kDFlash2MixedBatchMaxVerifyRequests = 64u;
 
-bool dflash2_mixed_batch_enabled() noexcept {
-    const char* value = std::getenv("SHELF_DFLASH2_MIXED_BATCH");
-    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
-}
-
-bool env_flag_set(const char* name) noexcept {
-    const char* value = std::getenv(name);
-    return value != nullptr && value[0] != '\0' && value[0] != '0';
-}
+constexpr bool dflash2_mixed_batch_enabled() noexcept { return true; }
 
 }
 
@@ -78,8 +70,7 @@ ContinuousBatcher::ContinuousBatcher(
       config_(config),
       stream_(stream),
       capacity_(kv_pool.num_pages()) {
-    if (config_.ngram.enabled && env_flag_set("SHELF_NGRAM_SHARED_CACHE"))
-        shared_ngram_cache_ = std::make_unique<SharedNgramCache>();
+
 }
 
 ContinuousBatcher::~ContinuousBatcher() noexcept {
@@ -532,7 +523,7 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
                 request.prefix_last_save_position =
                     std::max(request.prefix_last_save_position, captured);
             }
-            if (getenv("SHELF_PFXDBG") != nullptr) {
+            if (false) {
                 if (!cap_st.ok()) {
                     std::fprintf(stderr, "PFXSAVE_CAP_FAIL pos=%u %s\n", captured,
                                  cap_st.message().c_str());
@@ -593,7 +584,7 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
         : prefix_cache_->save_input_boundary(request.sequence, tokens, position,
                                              stream_, ring_ptr);
     if (save_st.ok()) request.prefix_last_save_position = position;
-    if (getenv("SHELF_PFXDBG") != nullptr) {
+    if (false) {
         if (!save_st.ok()) {
             std::fprintf(stderr, "PFXSAVE_FAIL pos=%u %s\n", position,
                          save_st.message().c_str());
@@ -711,7 +702,7 @@ void ContinuousBatcher::prefix_finish_capture(RuntimeRequest& request, FinishRea
         if (st.ok()) {
             saved = true;
         }
-        if (getenv("SHELF_PFXDBG") != nullptr) {
+        if (false) {
             std::fprintf(stderr,
                          "PFXDBG save_output_tail pos=%u boundary=%u committed=%u ring=%d "
                          "ok=%d %s\n",
@@ -771,7 +762,7 @@ KVCapacitySnapshot ContinuousBatcher::kv_capacity_snapshot() const {
 }
 
 Result<StepResult> ContinuousBatcher::step() {
-    static const bool bt_wall = std::getenv("SHELF_BATCH_STEPWALL") != nullptr;
+    constexpr bool bt_wall = false;
     const auto bt_step_t0 = bt_wall ? std::chrono::steady_clock::now()
                                    : std::chrono::steady_clock::time_point{};
     timespec bt_cpu_start{}, bt_cpu_end{};
@@ -834,7 +825,7 @@ Result<StepResult> ContinuousBatcher::step() {
             }
             request.mirror_registered = true;
         }
-        if (getenv("SHELF_PFXDBG") != nullptr) {
+        if (false) {
             std::fprintf(stderr, "PFXDBG admission spec=%d avail=%d cache=%p\n",
                          static_cast<int>(request.speculative_decode),
                          static_cast<int>(dflash2_available()),
@@ -862,7 +853,7 @@ Result<StepResult> ContinuousBatcher::step() {
             const PrefixHit hit = prefix_cache_->lookup(
                 prefix_tokens,
                 static_cast<uint32_t>(prefix_tokens.size()) - 1u);
-            if (getenv("SHELF_PFXDBG") != nullptr) {
+            if (false) {
                 std::fprintf(stderr,
                              "PFXDBG lookup hit=%d state=%u ring_len=%u ring_next=%u "
                              "in=%zu\n",
@@ -2512,25 +2503,15 @@ Result<StepResult> ContinuousBatcher::step() {
                     req->sequence.block_table.push_back(e.phys_page);
                 }
             }
-            uint32_t returned_cnt = 0u;
             Status rel_err = Status::make_ok();
             for (std::size_t j = 0u; j < mcu_burst_freelist_pages.size(); ++j) {
                 if (used[j] == 0u) {
-                    ++returned_cnt;
                     const auto st = kv_pool_.release(mcu_burst_freelist_pages[j]);
                     if (!st.ok() && rel_err.ok()) rel_err = st;
                 }
             }
-            const uint32_t pool_total = static_cast<uint32_t>(mcu_burst_freelist_pages.size());
             mcu_burst_freelist_pages.clear();
             if (!rel_err.ok()) return quarantine_outputs(plan, 0, rel_err);
-            if (std::getenv("SHELF_MCU_KV_FREELIST_STATS") != nullptr && pool_total > 0u) {
-                std::fprintf(stderr,
-                             "MCU_KV_FREELIST: pool=%u alloc=%u returned=%u low_wm_hit=%u steps=%u\n",
-                             pool_total, mcu_burst.kv_alloc_count, returned_cnt,
-                             mcu_burst.kv_freelist_low_watermark_hit,
-                             mcu_burst.executed ? mcu_burst.steps_executed : 1u);
-            }
         }
         const uint32_t done = mcu_burst.executed ? mcu_burst.steps_executed : 1u;
         for (uint32_t r = 0u; r < plan.batch.num_requests; ++r) {
@@ -2659,7 +2640,7 @@ Status ContinuousBatcher::open_dflash2_context(RuntimeRequest& request) {
 }
 
 Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
-    if (getenv("SHELF_PFXDBG") != nullptr) {
+    if (false) {
         std::fprintf(stderr, "PFXDBG open_session enter\n");
     }
     if (request.dflash == nullptr) {
@@ -2891,7 +2872,7 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
     if (!dflash2_available()) {
         return Status::make_ok();
     }
-    const bool host_trace = env_flag_set("SHELF_DFLASH2_COST_TRACE");
+    constexpr bool host_trace = false;
     state.host_wall_start = host_trace ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
     if (host_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &state.host_start);
@@ -3068,16 +3049,6 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             }
         }
         if (adaptive_ngram_rescue) slot.num_drafts = request->pending_ngram_proposal.count;
-        static const char* const measure_drafts = std::getenv("SHELF_DFLASH2_MEASURE_VERIFY_DRAFTS");
-        if (!dflash_.adaptive && measure_drafts != nullptr) {
-            char* end = nullptr;
-            const unsigned long requested = std::strtoul(measure_drafts, &end, 10);
-            if (end != measure_drafts && *end == '\0' && requested > 0u &&
-                requested <= dflash_.num_drafts) {
-                slot.num_drafts = std::min(slot.num_drafts, static_cast<uint32_t>(requested));
-            }
-        }
-        if (!dflash_.adaptive && measure_drafts != nullptr) slot.proposal_drafts = dflash_.num_drafts;
         slot.batch_anchor_only = chain_batch && !request->structured_dflash &&
             (dflash_.adaptive || verify_row_budget != 0u);
         slot.remaining_tokens = remaining;
@@ -3265,8 +3236,8 @@ Status ContinuousBatcher::commit_dflash2_round_output(
     bool& executed,
     uint32_t& tokens,
     uint32_t& requests) {
-    const bool phase_trace = env_flag_set("SHELF_DFLASH2_BATCH_PHASE_TRACE");
-    const bool host_trace = env_flag_set("SHELF_DFLASH2_COST_TRACE");
+    constexpr bool phase_trace = false;
+    constexpr bool host_trace = false;
     executed = true;
     requests += static_cast<uint32_t>(state.slots.size());
     tokens += results.total_rows;
@@ -3390,7 +3361,7 @@ Status ContinuousBatcher::execute_dflash2_standalone(
     if (state.slots.empty()) {
         return Status::make_ok();
     }
-    const bool cost_trace = env_flag_set("SHELF_DFLASH2_COST_TRACE");
+    constexpr bool cost_trace = false;
     timespec cpu_start{}, cpu_end{};
     if (cost_trace) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_start);
     const auto cost_start = cost_trace ? std::chrono::steady_clock::now()
@@ -3532,9 +3503,7 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         // 12 トークン以上の一致は最新の鎖がほぼ当たるため、深さの浅い木で受理長を削らない。
         if (count == 1u && !req.sequence.in_rotg4_sink() && k >= 9u && prop.match_len < 12u && effective_sampling.temperature == 0.0f &&
             tp_batch_hook_ == nullptr && gdn_pool_.device_view().recurrent_base != nullptr &&
-            executor_.config.allow_chunked_recurrent_tree_verify &&
-            (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr ||
-             env_flag_set("SHELF_GDN_VERIFY_CHUNKED"))) {
+            executor_.config.allow_chunked_recurrent_tree_verify) {
             ngram_tree_ = req.ngram.build_tree(req.pending_decode_token, position, 10u, prop);
             if (!ngram_tree_.tokens.empty())
                 prop.count = static_cast<uint32_t>(ngram_tree_.tokens.size() - 1u);
@@ -3616,12 +3585,8 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
                 hipGetErrorString(err), __FILE__, __LINE__);
             replay = rank.tree->replay.data();
         }
-        const char* fp32_env = std::getenv("SHELF_GDN_VERIFY_FP32");
-        const bool verify_fp32 = fp32_env == nullptr || fp32_env[0] == '\0' || fp32_env[0] != '0';
         const bool exact_replay = replay != nullptr || !kernel::gdn_recurrence_lossy_enabled() ||
-            (verify_fp32 && k + 1u <= 32u) ||
-            (env_flag_set("SHELF_GDN_VERIFY_CHUNKED_EXACT") &&
-             (std::getenv("SHELF_GDN_VERIFY_CHUNKED") == nullptr || env_flag_set("SHELF_GDN_VERIFY_CHUNKED")));
+            (k + 1u <= 32u);
         st = commit_gdn_compact_log(*rank.pool, req.sequence.slot, rank.compact,
             rank.descriptors + request_index, accepted + 1u, rank.key_heads, rank.stream, replay, k + 1u, exact_replay);
         if (!st.ok()) return st;

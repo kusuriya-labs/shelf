@@ -123,131 +123,7 @@ Status time(Executor& exec, const InklingOptions& opts, std::span<const std::uin
         }
         report("TG", opts.tokens, begin);
         if (!finite(out.value())) return invalid("inkling2: non-finite decode logits");
-        const char* trace = std::getenv("SHELF_INKLING2_TRACE_FILE");
-        if (exec.tracing() && trace) {
-            sequence.push_back(quality::argmax(out.value().data(), out.value().size()));
-            const auto& features = exec.features();
-            FILE* file = std::fopen(trace, "wb");
-            if (!file) return invalid("inkling2: cannot open trace file");
-            const std::uint32_t header[4] = {2304, static_cast<std::uint32_t>(sequence.size()),
-                                            static_cast<std::uint32_t>(prompt.size()), 0};
-            const bool wrote = std::fwrite("PSFEAT01", 1, 8, file) == 8 && std::fwrite(header, sizeof(header), 1, file) == 1 &&
-                               std::fwrite(sequence.data(), sizeof(std::uint32_t), sequence.size(), file) == sequence.size() &&
-                               std::fwrite(features.data(), sizeof(std::uint16_t), features.size(), file) == features.size();
-            if (std::fclose(file) != 0 || !wrote) return invalid("inkling2: cannot write trace file");
-            std::printf("TRACE_TOKENS=%zu\nTRACE_FEATURE_ROWS=%zu\n", sequence.size(), features.size() / (4 * 2304));
-            // Exactness of a batched verify pass: 8 rows at a time through the multi-row path against the
-            // argmax of the single-token decode path that produced the sequence.
-            exec.reset();
-            auto first = exec.forward(prompt, Executor::Output::Last);
-            if (!first.ok()) return first.status();
-            std::size_t rows = 0, mismatch = 0;
-            auto compare = [&](std::span<const float> logits, std::size_t target) {
-                ++rows;
-                mismatch += quality::argmax(logits.data(), logits.size()) != sequence[target];
-            };
-            compare(first.value(), prompt.size());
-            for (std::size_t i = prompt.size(); i + 8 < sequence.size(); i += 8) {
-                const auto verify = exec.forward(std::span<const std::uint32_t>(sequence).subspan(i, 8), Executor::Output::All);
-                if (!verify.ok()) return verify.status();
-                const auto vocab = verify.value().size() / 8;
-                for (std::size_t r = 0; r < 8; ++r)
-                    compare(std::span(verify.value()).subspan(r * vocab, vocab), i + r + 1);
-            }
-            std::printf("VERIFY_ROWS=%zu\nVERIFY_ARGMAX_MISMATCH=%zu\n", rows, mismatch);
-        }
     }
-    return Status::make_ok();
-}
-
-// Exact speculative decoding with the checkpoint's DSpark draft (SHELF_INKLING2_SPEC=1 with tg --mode greedy):
-// the draft proposes 7 tokens, one 8-row verify pass of the target accepts the leading matches, and the output
-// is the target's greedy sequence. The single-token decode loop runs first as the reference.
-Status speculate(const inkling2::ModelWeights& model, Executor& exec, gpu::GpuArena& arena, const InklingOptions& opts,
-                 const inkling2::Config& cfg, std::span<const std::uint32_t> tokens) {
-    using inkling2::DSpark;
-    constexpr int rows = DSpark::block, taps = DSpark::taps, width = DSpark::hidden;
-    const auto prompt = tokens.first(opts.context);
-    const std::size_t count = opts.tokens, vocab = cfg.unpadded_vocab;
-    if (!exec.tracing() && !std::getenv("SHELF_INKLING2_FEATURES")) return invalid("inkling2: set SHELF_INKLING2_FEATURES=device");
-    if (prompt.size() > 2048) return invalid("inkling2: speculative prompt must fit one chunk");
-    auto stop = [&](std::uint32_t id) { return cfg.eos_token && *cfg.eos_token == id; };
-    // reference: the single-token decode path
-    std::vector<std::uint32_t> reference;
-    exec.reset();
-    auto out = exec.forward(prompt, Executor::Output::Last);
-    if (!out.ok()) return out.status();
-    const auto ar_begin = Clock::now();
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto id = static_cast<std::uint32_t>(quality::argmax(out.value().data(), out.value().size()));
-        reference.push_back(id);
-        if (stop(id) || i + 1 == count) break;
-        out = exec.forward(std::span(&id, 1), Executor::Output::Last);
-        if (!out.ok()) return out.status();
-    }
-    const double ar_seconds = std::chrono::duration<double>(Clock::now() - ar_begin).count();
-    auto drafter = DSpark::load(opts.model_dir, model, arena, opts.context + opts.warmup + opts.tokens + 32, nullptr);
-    if (!drafter.ok()) return drafter.status();
-    bf16_t* previous = nullptr;
-    auto status = hip_status(hipMalloc(&previous, taps * width * sizeof(bf16_t)), "inkling2: DSpark previous taps");
-    if (!status.ok()) return status;
-    // frees on every early return below
-    const std::unique_ptr<bf16_t, void (*)(bf16_t*)> previous_guard(previous, [](bf16_t* p) { static_cast<void>(hipFree(p)); });
-    std::vector<std::uint32_t> generated;
-    std::size_t cycles = 0, histogram[rows] = {};
-    exec.reset();
-    out = exec.forward(prompt, Executor::Output::Last);
-    if (!out.ok()) return out.status();
-    status = drafter.value().append(exec.device_features(), static_cast<int>(prompt.size()), 0);
-    if (status.ok()) status = hip_status(hipMemcpy(previous, exec.device_features() + (prompt.size() - 1) * taps * width,
-                                                   taps * width * sizeof(bf16_t), hipMemcpyDeviceToDevice), "inkling2: previous taps");
-    if (!status.ok()) return status;
-    std::uint32_t anchor = static_cast<std::uint32_t>(quality::argmax(out.value().data(), out.value().size()));
-    generated.push_back(anchor);
-    int position = static_cast<int>(prompt.size());
-    const auto begin = Clock::now();
-    while (generated.size() < count && !stop(generated.back())) {
-        std::array<std::uint32_t, DSpark::drafts> proposal{};
-        std::array<float, DSpark::drafts> confidence{};
-        status = drafter.value().propose(anchor, position, previous, proposal, confidence);
-        if (!status.ok()) return status;
-        std::array<std::uint32_t, rows> batch{};
-        batch[0] = anchor;
-        std::copy(proposal.begin(), proposal.end(), batch.begin() + 1);
-        const auto verify = exec.forward(batch, Executor::Output::All);
-        if (!verify.ok()) return verify.status();
-        std::array<std::uint32_t, rows> target{};
-        for (int r = 0; r < rows; ++r)
-            target[r] = static_cast<std::uint32_t>(quality::argmax(verify.value().data() + r * vocab, vocab));
-        int accepted = 0;
-        while (accepted < DSpark::drafts && proposal[accepted] == target[accepted]) ++accepted;
-        for (int r = 0; r <= accepted && generated.size() < count; ++r) {
-            generated.push_back(target[r]);
-            if (stop(target[r])) break;
-        }
-        status = drafter.value().append(exec.device_features(), rows, position);
-        if (status.ok()) status = hip_status(hipMemcpy(previous, exec.device_features() + static_cast<std::size_t>(accepted) * taps * width,
-                                                       taps * width * sizeof(bf16_t), hipMemcpyDeviceToDevice), "inkling2: previous taps");
-        if (!status.ok()) return status;
-        exec.rewind(position + accepted + 1);
-        position += accepted + 1;
-        anchor = target[accepted];
-        ++cycles;
-        ++histogram[accepted];
-    }
-    const double seconds = std::chrono::duration<double>(Clock::now() - begin).count();
-    std::size_t matched = 0;
-    const std::size_t compared = std::min(reference.size(), generated.size());
-    while (matched < compared && reference[matched] == generated[matched]) ++matched;
-    std::printf("AR_TOKENS=%zu\nAR_SECONDS=%.9f\nAR_TOKENS_PER_SEC=%.9f\n", reference.size(), ar_seconds,
-                reference.size() / ar_seconds);
-    std::printf("SPEC_TOKENS=%zu\nSPEC_CYCLES=%zu\nSPEC_SECONDS=%.9f\nSPEC_TOKENS_PER_SEC=%.9f\nSPEC_TAU=%.9f\n",
-                generated.size(), cycles, seconds, (generated.size() - 1) / seconds,
-                cycles ? static_cast<double>(generated.size() - 1) / cycles : 0.0);
-    std::printf("SPEC_MATCHED_PREFIX=%zu\nSPEC_COMPARED=%zu\nSPEC_IDENTICAL=%d\nSPEC_ACCEPT_HISTOGRAM=", matched, compared,
-                matched == compared && reference.size() == generated.size());
-    for (int a = 0; a < rows; ++a) std::printf("%s%zu", a ? "," : "", histogram[a]);
-    std::printf("\n");
     return Status::make_ok();
 }
 
@@ -260,8 +136,7 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
     auto model = std::make_shared<inkling2::ModelWeights>(loaded.release());
     const double load_sec = std::chrono::duration<double>(Clock::now() - load_begin).count();
     const auto weights = arena.used();
-    const bool spec = opts.kind == InklingBench::Decode && std::getenv("SHELF_INKLING2_SPEC");
-    const auto limit = tokens.size() - (opts.kind == InklingBench::Quality) + (spec ? 32 : 0);
+    const auto limit = tokens.size() - (opts.kind == InklingBench::Quality);
     auto exec = inkling2::Executor::create(model, arena, limit, nullptr);
     if (!exec.ok()) return exec.status();
     std::size_t free_after, total;
@@ -275,8 +150,7 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
                 load_sec, opts.context, weights, kv,
                 arena.used() - weights - kv, arena.committed(), free_before > free_after ? free_before - free_after : 0);
     const auto result = opts.kind == InklingBench::Quality ? score(exec.value(), opts, tokens, cfg.unpadded_vocab, start)
-                      : spec ? speculate(*model, exec.value(), arena, opts, cfg, tokens)
-                             : time(exec.value(), opts, tokens);
+                                                           : time(exec.value(), opts, tokens);
     const auto closed = exec.value().shutdown();
     return result.ok() ? closed : result;
 }

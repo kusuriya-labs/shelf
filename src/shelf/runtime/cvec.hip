@@ -56,33 +56,7 @@ bool skip_gguf_value(std::ifstream& f, uint32_t vtype, int depth) {
 }
 
 CvecHostTable load_from_env() noexcept {
-    try {
-        const char* path = std::getenv("SHELF_CVEC_GGUF");
-        if (path == nullptr || path[0] == '\0') return {};
-
-        float scale = 1.0f;
-        if (const char* s_env = std::getenv("SHELF_CVEC_SCALE"); s_env && s_env[0]) {
-            char* endp = nullptr;
-            const float parsed = std::strtof(s_env, &endp);
-            if (endp == s_env || *endp != '\0' || !std::isfinite(parsed)) {
-                std::fprintf(stderr, "[cvec] ERROR: invalid SHELF_CVEC_SCALE=%s\n", s_env);
-                return {};
-            }
-            scale = parsed;
-        }
-        uint32_t filter_first = 0u;
-        uint32_t filter_last = UINT32_MAX;
-        if (const char* l_env = std::getenv("SHELF_CVEC_LAYERS"); l_env && l_env[0]) {
-            if (!parse_layer_range(l_env, filter_first, filter_last)) {
-                std::fprintf(stderr, "[cvec] ERROR: invalid SHELF_CVEC_LAYERS=%s\n", l_env);
-                return {};
-            }
-        }
-        return load_from_file(path, filter_first, filter_last, scale, true);
-    } catch (...) {
-        std::fprintf(stderr, "[cvec] ERROR: exception while loading control vector\n");
-        return {};
-    }
+    return {};
 }
 
 }

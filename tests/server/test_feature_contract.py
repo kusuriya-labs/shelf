@@ -55,9 +55,6 @@ def test_unknown_quant_method_rejected():
 def test_tier_and_mtp_options():
     for args, expected in (
         (["--kv-tier-dir", " "], "bad --kv-tier-dir"),
-        (["--kv-tier-l2-mib", "-1"], "bad --kv-tier-l2-mib"),
-        (["--kv-tier-l3-mib", str(1 << 43)], "bad --kv-tier-l3-mib"),
-        (["--kv-tier-l2-mib", "1024"], "require --kv-tier-dir"),
         (["--kv-tier-dir", __file__], "invalid --kv-tier-dir"),
     ):
         result = run_compute(args)

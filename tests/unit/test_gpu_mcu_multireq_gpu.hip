@@ -1789,7 +1789,7 @@ void run_multireq_autonomous_int8_burst_lifecycle(
             }
             ++out.step_calls;
             q4m::check(batcher.kv_capacity_snapshot().banker_safe, "Banker safety after burst");
-            if (cancel && !submitted_reuse && batcher.request(ids[0])->generated.size() >= 9u) {
+            if (cancel && !submitted_reuse && batcher.request(ids[0])->generated.size() >= 14u) {
                 q4m::check(batcher.cancel(ids[0]).ok(), "cancel after burst");
             }
             if (!submitted_reuse && batcher.finished_count() >= 1u) {
@@ -1850,7 +1850,7 @@ void run_multireq_autonomous_int8_burst_lifecycle(
     const auto cancel_ref = run_burst_scenario(Route::HipMega, -1, true);
     const auto cancel_mcu = run_burst_scenario(Route::McuBurst, -1, true);
     q4m::check(cancel_mcu.ok && cancel_ref.ok && cancel_mcu.generated.size() == expected_reqs &&
-               cancel_mcu.generated[0].size() == 9u && cancel_mcu.generated == cancel_ref.generated &&
+               cancel_mcu.generated[0].size() == 14u && cancel_mcu.generated == cancel_ref.generated &&
                !cancel_mcu.leaked_kv_pages && !cancel_mcu.leaked_seq_slots && !cancel_mcu.leaked_gdn_slots,
                "cancel and reuse retain survivor tokens and release resources");
     unsetenv("SHELF_MCU");
@@ -1897,10 +1897,8 @@ int main() {
     auto arena_res = q4m::create_test_arena(0, 11ull << 30);
     if (q4m::context.check(arena_res.ok(), "multireq arena create")) {
         auto arena = arena_res.release();
-        setenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS", "1", 1);
-        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 1u, false);
-        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 1u, true);
-        unsetenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS");
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 2u, false);
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 2u, true);
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 4u, false);
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 8u, true);
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 16u, false);

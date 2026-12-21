@@ -17,33 +17,7 @@
 namespace shelf::kernel {
 
 QsaTwoStageConfig qsa_two_stage_config() noexcept {
-    QsaTwoStageConfig c{};
-    const char* en = std::getenv("SHELF_QSA_TWO_STAGE");
-    if (en != nullptr && en[0] != '\0') {
-        if (std::strcmp(en, "0") == 0) {
-            c.enabled = false;
-        } else if (std::strcmp(en, "auto") != 0) {
-            c.enabled = true;
-            c.min_blocks = 8192u;
-        }
-    }
-    if (const char* tm = std::getenv("SHELF_QSA_COARSE_TOPM"); tm != nullptr && tm[0] != '\0') {
-        const unsigned long v = std::strtoul(tm, nullptr, 10);
-        if (v >= 32ul && v <= kQsaCoarseMaxTopM) c.coarse_top_m = static_cast<uint32_t>(v);
-    }
-    if (const char* mb = std::getenv("SHELF_QSA_TWO_STAGE_MIN_BLOCKS"); mb != nullptr && mb[0] != '\0') {
-        const unsigned long v = std::strtoul(mb, nullptr, 10);
-        if (v >= 512ul) c.min_blocks = static_cast<uint32_t>(v);
-    }
-    if (const char* lr = std::getenv("SHELF_QSA_COARSE_LAMBDA_ROPE"); lr != nullptr && lr[0] != '\0') {
-        const float v = std::strtof(lr, nullptr);
-        if (std::isfinite(v) && v >= 0.0f && v <= 1.0f) c.lambda_rope = v;
-    }
-    if (const char* ln = std::getenv("SHELF_QSA_COARSE_LAMBDA_NOPE"); ln != nullptr && ln[0] != '\0') {
-        const float v = std::strtof(ln, nullptr);
-        if (std::isfinite(v) && v >= 0.0f && v <= 1.0f) c.lambda_nope = v;
-    }
-    return c;
+    return QsaTwoStageConfig{};
 }
 
 namespace {

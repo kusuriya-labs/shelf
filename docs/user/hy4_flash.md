@@ -27,11 +27,9 @@ build/shelf-compute hy4 reserve --model-dir /path/to/model --engram-dir /path/to
 
 TP で長い入力を処理する場合、compute では `--chunk 2048` または `--chunk 4096`、server では `--prefill-chunk 2048` または `--prefill-chunk 4096` を指定できる。Hy4 server の既定値は 1024 で、指定できる範囲は 1〜4096 である。チャンク長だけを変更する場合は同じ配置表を使える。TP 時のチャンク上限は 4096 行である。
 
-長文の Indexer を従来の scalar 演算と照合する場合は `SHELF_HY4_INDEX_WMMA=0` を指定する。
-
 ## HIP Graph の切り替え
 
-`SHELF_HIP_GRAPH=ON` のビルドで TP=1、TP=2、または TP=4 の push 転送を使用し、すべての GPU 間で peer access が有効な場合、バッチ decode と verify に HIP Graph を使用する。物理 GPU 間の TP では各 rank の Graph 内で同期する。比較用に collective 境界で分割する場合は `SHELF_HY4_CONT_GRAPH=0` を指定する。DFly2 は `--dfly-drafts`（または環境変数 `SHELF_HY4_DFLY_DRAFTS`）で 1 ラウンドあたりの候補数 `K` を `2, 3, 4, 5` から指定でき、既定は `4` である。バッチの上限は TP=1 で 32 スロット、TP>1 で 16 スロットである。`--dfly-adaptive`（または `SHELF_HY4_DFLY_ADAPTIVE=1`、既定オフ）を指定すると、各要求が直近に受理した候補数の移動平均と稼働スロット数に応じて、その要求の K を動的に切り替える。17 スロット以上では上限は 4 になる。同じバッチに異なる K が混在しても、Target は各要求の候補をまとめて検証する。K が均一なラウンドは HIP Graph、混在するラウンドは eager で実行する。初回のバッチ形状では Graph を作成し、同じ形状と対応するコンテキスト長では再利用する。Target は `SHELF_HY4_GRAPH=0`、DFly2 は `SHELF_HY4_DRAFT_GRAPH=0` で個別に eager 実行へ切り替えられる。
+`SHELF_HIP_GRAPH=ON` のビルドで TP=1、TP=2、または TP=4 の push 転送を使用し、すべての GPU 間で peer access が有効な場合、バッチ decode と verify に HIP Graph を使用する。物理 GPU 間の TP では各 rank の Graph 内で同期する。DFly2 は `--dfly-drafts` で 1 ラウンドあたりの候補数 `K` を `2, 3, 4, 5` から指定でき、既定は `4` である。バッチの上限は TP=1 で 32 スロット、TP>1 で 16 スロットである。`--dfly-adaptive`（既定オフ）を指定すると、各要求が直近に受理した候補数の移動平均と稼働スロット数に応じて、その要求の K を動的に切り替える。17 スロット以上では上限は 4 になる。同じバッチに異なる K が混在しても、Target は各要求の候補をまとめて検証する。K が均一なラウンドは HIP Graph、混在するラウンドは eager で実行する。初回のバッチ形状では Graph を作成し、同じ形状と対応するコンテキスト長では再利用する。Target は `SHELF_HY4_GRAPH=0`、DFly2 は `SHELF_HY4_DRAFT_GRAPH=0` で個別に eager 実行へ切り替えられる。
 
 `placement.py` は共有 expert を所有する TP ランクに重みを計上し、MLA の分割方向に従って trellis とスケールの容量を求める。TP=2 では使用量が大きい方のランクを使う。`peak_estimate` は Graph 用の 256 MiB を含む。実行時は、重み、KV、作業域の予約後にこの余裕を確保できる場合に Graph を有効にする。余裕不足、capture 失敗、Engram のプロファイル取得時は eager 実行を使用する。DFly2 は単一行のドラフトに 3-bit の粗射影を使える。TP=1 と語彙分割を使う TP=2 で既定有効、分散 TP=4 では `SHELF_HY4_DFLY_HEAD_SCREEN=1` で有効になる。分散モードでは要求した KV 容量が優先される。複数行のドラフトと Target の出力は 6-bit で計算する。`SHELF_HY4_DFLY_SINGLE_GPU=1` を指定すると DFly2 全体を rank 0 単一 GPU の単独 HIP Graph として TP 集団通信なしで実行できる。Target 側の `lm_head` 語彙分割（既定有効、`SHELF_HY4_LM_HEAD_TP=0` で無効化）は維持される。
 
@@ -50,7 +48,7 @@ build/shelf-compute hy4 generate --model-dir /path/to/model --engram-dir /path/t
   --input-ids-file prompt.ids --max-new-tokens 128 --chunk 1024 --temperature 0
 ```
 
-`generate` は Engram の行を先読みする。無効化する場合は `SHELF_HY4_ENGRAM_PREFETCH=0` を指定する。GPU への重み転送後、生成前に Engram の 4 表を読み込むには `SHELF_HY4_ENGRAM_POPULATE=1` を指定する。複数台の R9700 による実機の長時間運用は未検証である。
+`generate` は Engram の行を先読みする。複数台の R9700 による実機の長時間運用は未検証である。
 
 ## Engram の起動時読み込み
 
@@ -69,15 +67,15 @@ export SHELF_HY4_ENGRAM_MLOCK=1
 
 `shelf-server --max-concurrent-requests N` は TP=1 で 1〜32 件、TP=2 または TP=4 で 1〜16 件を同時に保持する。既定値は 4 件である。compute を直接起動する場合は `shelf-compute hy4 serve --max-concurrent-requests N` を使う。こちらの既定値は 1 件である。`--max-seq-len` は各リクエストの最大長を表す。DSA 12 層の KV と圧縮 index は 256 token 単位の共有ページプールから動的に割り当てられ、SWA 30 層のみ固定長のリングバッファをスロットごとに保持する。
 
-共有 KV ページプールの総容量を明示する場合は `--kv-pool-tokens N`（または環境変数 `SHELF_HY4_KV_POOL_TOKENS`）を指定する。未指定時は残余 VRAM から自動算出する。空きページが不足すると、未使用の Prefix Cache エントリを LRU 順に解放し、それでも不足する場合は新規リクエストを `waiting` 状態に留めて Admission Control を行う。
+共有 KV ページプールの総容量を明示する場合は `--kv-pool-tokens N` を指定する。未指定時は残余 VRAM から自動算出する。空きページが不足すると、未使用の Prefix Cache エントリを LRU 順に解放し、それでも不足する場合は新規リクエストを `waiting` 状態に留めて Admission Control を行う。
 
-長文 prefill 中の他リクエストの停止を防ぐため、既定（`--prefill-decode-interval 1`、または環境変数 `SHELF_HY4_PREFILL_DECODE_INTERVAL`）では prefill 1 チャンク完了ごとに decode 可能なアクティブスロットの 1 ステップを優先割り込み実行する。`0` を指定すると従来の prefill 連続実行へ戻る。
+長文 prefill 中の他リクエストの停止を防ぐため、既定（`--prefill-decode-interval 1`）では prefill 1 チャンク完了ごとに decode 可能なアクティブスロットの 1 ステップを優先割り込み実行する。`0` を指定すると従来の prefill 連続実行へ戻る。
 
 配置試算と実行には同じ最大長とスロット数を指定する。
 
 `placement.py` は複数スロットで `--balance-experts` を既定にする。TP=4 では容量に収まる範囲で各ランクのエキスパート数を均等にする。`--no-balance-experts` は各ランクの合計使用量を均等に近づける。単一スロットではこちらが既定である。
 
-`--dfly-dir` を指定すると、複数スロットでも DFly2 の候補をまとめて生成・検証する。`--dfly-drafts`（`2, 3, 4, 5`、既定 `4`）および環境変数 `SHELF_HY4_DFLY_DRAFTS` は単一スロット・バッチ双方に適用される（範囲外は起動エラー）。`--dfly-adaptive`（または `SHELF_HY4_DFLY_ADAPTIVE=1`）を有効にすると、初期値 `--dfly-drafts` から開始し、直近の受理長 EMA とアクティブバッチサイズに基づきヒステリシス付きで `K` を動的調整する。受理が少ない要求は通常の AR decode に移り、16 ステップごとに候補 2 個で再試行する。AR と投機が混在するバッチではその時点で再試行する。`SHELF_HY4_DFLY_ADAPTIVE_AR_MIN=1..32` で同時要求数を指定すると、その件数以上の間は常に AR を使う。`SHELF_HY4_BATCH_DFLY=0` で複数スロットの投機を無効にできる。Target Graph と DFly2 Graph の切り替えは上記の「HIP Graph の切り替え」を参照する。
+`--dfly-dir` を指定すると、複数スロットでも DFly2 の候補をまとめて生成・検証する。`--dfly-drafts`（`2, 3, 4, 5`、既定 `4`）は単一スロット・バッチ双方に適用される（範囲外は起動エラー）。`--dfly-adaptive` を有効にすると、初期値 `--dfly-drafts` から開始し、直近の受理長 EMA とアクティブバッチサイズに基づきヒステリシス付きで `K` を動的調整する。受理が少ない要求は通常の AR decode に移り、16 ステップごとに候補 2 個で再試行する。AR と投機が混在するバッチではその時点で再試行する。Target Graph と DFly2 Graph の切り替えは上記の「HIP Graph の切り替え」を参照する。
 
 ### R9700 を 4 台使った照合
 

@@ -237,7 +237,7 @@ def max_source_pixels_per_image() -> int:
 
 
 def max_total_source_pixels() -> int:
-    return _env_positive_int("SHELF_VISION_MAX_SOURCE_PIXELS", MAX_TOTAL_SOURCE_PIXELS)
+    return MAX_TOTAL_SOURCE_PIXELS
 
 
 def max_total_patches() -> int:
@@ -1092,13 +1092,6 @@ def detect_vision_config(model_dir: str) -> VisionConfig | None:
         except Exception:
             pass
 
-    env_max = os.environ.get("SHELF_VISION_MAX_PIXELS")
-    if env_max:
-        try:
-            max_pixels = max(min_pixels, int(env_max))
-        except ValueError:
-            pass
-
     return VisionConfig(
         depth=depth,
         hidden_size=hidden_size,
@@ -1162,10 +1155,7 @@ def _find_visual_shard_paths(model_dir: str) -> dict[str, Path]:
 
 
 def _vision_cache_path(model_dir: str, shard_paths: Sequence[Path]) -> Path:
-    cache_root = Path(
-        os.environ.get("SHELF_VISION_CACHE_DIR")
-        or (Path.home() / ".cache" / "shelf" / "vision")
-    )
+    cache_root = Path.home() / ".cache" / "shelf" / "vision"
     h = hashlib.sha256()
     h.update(os.path.realpath(model_dir).encode("utf-8"))
     for p in sorted(set(shard_paths)):
@@ -1608,8 +1598,6 @@ class Qwen4VisionEncoder:
                     mode = dt
                 elif dt is None:
                     mode = self.cpu_dtype
-                    if mode == "auto" and os.environ.get("SHELF_VISION_DTYPE"):
-                        mode = os.environ["SHELF_VISION_DTYPE"]
                 else:
                     mode = None
                 if mode is not None:

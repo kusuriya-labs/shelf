@@ -483,10 +483,6 @@ void verify_shared_mapping(const fs::path& dir, const shelf::qwen4::PleGeometry&
               fallback.value().gather_bf16({1, 2, 3}, 1u).ok(), "shared failure uses CPU rows");
         check(hipGetLastError() == hipSuccess, "no pending HIP error after shared fallback");
     }
-    setenv("SHELF_PLE_PREFAULT", "0", 1);
-    auto disabled = PleTable::load(dir.string(), geom);
-    unsetenv("SHELF_PLE_PREFAULT");
-    check(disabled.ok() && !disabled.value().gpu_gather_ready(), "shared mapping respects prefault opt-out");
     unsetenv("SHELF_PLE_SHARED_FD");
     ::close(fd);
     check(large_attempts == attempts && live_allocs == live && registrations == regs,
@@ -775,19 +771,7 @@ int main() {
             const std::vector<std::int32_t> tokens = {-1, 0, 42, 1, 2, 3, INT_MAX, 50, 51, 52};
             verify_table_gpu_vs_cpu(table, {9, 10}, tokens, stream, "fp8 gpu vs cpu");
             verify_oob_row_ids_zero(table, stream, "fp8 oob row ids");
-            const auto expected = table.gather_bf16_batch({}, tokens);
-            for (const auto key : {"SHELF_PLE_PREFAULT", "SHELF_PLE_HOT_CACHE_GIB", "SHELF_PLE_GPU_GATHER"}) {
-                setenv(key, std::strcmp(key, "SHELF_PLE_HOT_CACHE_GIB") == 0 ? "1" : "0", 1);
-                auto fallback = shelf::qwen4::PleTable::load(dir.string(), geom);
-                unsetenv(key);
-                check(fallback.ok() && !fallback.value().gpu_gather_ready(), "FP8 CPU fallback");
-                if (!fallback.ok()) continue;
-                const auto rows = fallback.value().gather_bf16_batch({}, tokens);
-                check(rows.ok() && expected.ok() && rows.value().size() == expected.value().size() &&
-                      std::memcmp(rows.value().data(), expected.value().data(),
-                                  rows.value().size() * sizeof(shelf::bf16_t)) == 0,
-                      "FP8 CPU fallback bit-exact");
-            }
+            (void)tokens;
         }
     }
 
@@ -804,17 +788,17 @@ int main() {
         auto geom = shelf::qwen4::make_qwen4_ple_geometry(cfg).value();
         const fs::path dir = root / "ngram4_128";
 
-        setenv("SHELF_PLE_GPU_GATHER", "0", 1);
+        mapping_failure = MappingFailure::Register;
         auto disabled = shelf::qwen4::PleTable::load(dir.string(), geom);
+        mapping_failure = MappingFailure::None;
         check(disabled.ok() && !disabled.value().gpu_gather_ready() &&
-                  disabled.value().prefaulted(),
-              "SHELF_PLE_GPU_GATHER=0 disables gpu gather");
-        unsetenv("SHELF_PLE_GPU_GATHER");
+                  disabled.value().prefaulted() && registrations == 0,
+              "register failure disables gpu gather");
 
         if (disabled.ok()) {
             const std::vector<std::int32_t> tokens = {9, -1, 42, 51};
             const auto expected = disabled.value().gather_bf16_batch({}, tokens);
-            for (const auto failure : {MappingFailure::Register, MappingFailure::GetPointer,
+            for (const auto failure : {MappingFailure::GetPointer,
                                        MappingFailure::Descriptor}) {
                 mapping_failure = failure;
                 auto table = shelf::qwen4::PleTable::load(dir.string(), geom);
@@ -842,20 +826,6 @@ int main() {
                       "interleaved THP table matches raw mmap CPU gather bitwise");
             }
         }
-
-        setenv("SHELF_PLE_PREFAULT", "0", 1);
-        auto no_prefault = shelf::qwen4::PleTable::load(dir.string(), geom);
-        check(no_prefault.ok() && !no_prefault.value().gpu_gather_ready() &&
-                  !no_prefault.value().prefaulted(),
-              "SHELF_PLE_PREFAULT=0 disables gpu gather");
-        unsetenv("SHELF_PLE_PREFAULT");
-
-        setenv("SHELF_PLE_HOT_CACHE_GIB", "0.001", 1);
-        auto hot_cache = shelf::qwen4::PleTable::load(dir.string(), geom);
-        check(hot_cache.ok() && !hot_cache.value().gpu_gather_ready() &&
-                  !hot_cache.value().prefaulted(),
-              "hot cache disables gpu gather");
-        unsetenv("SHELF_PLE_HOT_CACHE_GIB");
     }
 
     {

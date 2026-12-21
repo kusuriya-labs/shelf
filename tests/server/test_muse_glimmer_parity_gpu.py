@@ -537,7 +537,7 @@ def main():
         _build_dflash2_checkpoint(draft_dir, config)
         df_ids, _, df_out, _ = _run_compute(
             binary, bf16_dir, prompt, steps, "bf16",
-            extra_args=["--dflash2-model-dir", str(draft_dir), "--dflash2-drafts", "7", "--dflash2-stats", "1"],
+            extra_args=["--dflash2-model-dir", str(draft_dir), "--dflash2-drafts", "7"],
             vocab_size=vocab,
         )
         print(f"[DFlash2 chain] ids={df_ids} ref={ref_ids}")
@@ -545,7 +545,7 @@ def main():
 
         df_tree_ids, _, _, _ = _run_compute(
             binary, bf16_dir, prompt, steps, "bf16",
-            extra_args=["--dflash2-model-dir", str(draft_dir), "--dflash2-drafts", "7", "--dflash2-tree-budget", "8", "--dflash2-stats", "1"],
+            extra_args=["--dflash2-model-dir", str(draft_dir), "--dflash2-drafts", "7", "--dflash2-tree-budget", "8"],
             vocab_size=vocab,
         )
         print(f"[DFlash2 tree] ids={df_tree_ids} ref={ref_ids}")

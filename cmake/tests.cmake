@@ -243,10 +243,6 @@ target_include_directories(test_serve_host_memory PRIVATE "${CMAKE_SOURCE_DIR}/s
 shelf_add_test(NAME test_exl3_mul24_workspace SOURCE unit/test_exl3_mul24_workspace.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_exl3_variant SOURCE unit/test_exl3_variant.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_exl3_dispatch_decision SOURCE unit/test_exl3_dispatch_decision.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_gpu)
-add_test(NAME test_exl3_dispatch_wide_rb32 COMMAND test_exl3_dispatch_decision rb32_5_6bpw)
-add_test(NAME test_exl3_dispatch_narrow_rb32 COMMAND test_exl3_dispatch_decision rb32_4bpw)
-set_tests_properties(test_exl3_dispatch_wide_rb32 PROPERTIES LABELS "cpu;required" TIMEOUT 30)
-set_tests_properties(test_exl3_dispatch_narrow_rb32 PROPERTIES LABELS "cpu;required" TIMEOUT 30)
 shelf_add_test(NAME test_exl3_track1_paths SOURCE kernels/linear/test_exl3_track1_paths.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_optimized shelf_quant_reference shelf_gpu)
 shelf_add_test(NAME test_exl3_mul24_linear SOURCE kernels/linear/test_exl3_mul24_linear.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_inference_execution shelf_kernels_optimized shelf_quant_reference shelf_weights shelf_gpu)
 target_sources(test_exl3_mul24_linear PRIVATE
@@ -310,9 +306,6 @@ shelf_add_test(NAME test_state_pool SOURCE unit/test_state_pool.cpp LABELS "gpu1
 shelf_add_test(NAME test_qwen35_mtp_weight_load SOURCE unit/test_qwen35_mtp_weight_load.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_weights shelf_qwen35)
 shelf_add_test(NAME test_dflash2_config SOURCE unit/test_dflash2_config.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
 shelf_add_test(NAME test_dflash2_adaptive SOURCE unit/test_dflash2_adaptive.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
-set_tests_properties(test_dflash2_adaptive PROPERTIES ENVIRONMENT "SHELF_DFLASH2_POLICY_MAX_SESSIONS=12")
-add_test(NAME test_dflash2_adaptive_cap_override COMMAND test_dflash2_adaptive --check-cap-override)
-set_tests_properties(test_dflash2_adaptive_cap_override PROPERTIES LABELS "cpu;required" TIMEOUT 30 ENVIRONMENT "SHELF_DFLASH2_POLICY_MAX_SESSIONS=4")
 shelf_add_test(NAME test_dflash2_tree SOURCE unit/test_dflash2_tree.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_core)
 shelf_add_test(NAME test_online_ngram SOURCE unit/test_online_ngram.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_spec_sampling_coupling_cpu SOURCE unit/test_spec_sampling_coupling_cpu.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_spec_coupling shelf_runtime)
@@ -860,24 +853,16 @@ set_tests_properties(test_compute_rope_cap_4x_over PROPERTIES
                      LABELS "cpu;required"
                      PASS_REGULAR_EXPRESSION "exceeds the rope factor limit 1048576")
 
-add_test(NAME test_compute_ngram_rejects_max_below_min
-         COMMAND $<TARGET_FILE:shelf-compute>
-             --model-dir placeholder --ngram --ngram-min-match 8 --ngram-max-match 4)
-set_tests_properties(test_compute_ngram_rejects_max_below_min PROPERTIES
-                     LABELS "cpu;required"
-                     PASS_REGULAR_EXPRESSION "--ngram-max-match must be >= --ngram-min-match")
-
 add_test(NAME test_compute_ngram_accepts_hybrid_dflash2
          COMMAND $<TARGET_FILE:shelf-compute>
-             --model-dir placeholder --dflash2-model-dir placeholder
-             --ngram --ngram-drafts 7 --ngram-min-match 4 --ngram-max-match 32 --ngram-stats 1)
+             --model-dir placeholder --dflash2-model-dir placeholder --ngram)
 set_tests_properties(test_compute_ngram_accepts_hybrid_dflash2 PROPERTIES
                      LABELS "cpu;required"
                      PASS_REGULAR_EXPRESSION "cannot open config.json")
 
 add_test(NAME test_compute_ngram_accepts_hybrid_mtp
          COMMAND $<TARGET_FILE:shelf-compute>
-             --model-dir placeholder --mtp --mtp-drafts 4 --ngram --ngram-stats)
+             --model-dir placeholder --mtp --mtp-drafts 4 --ngram)
 set_tests_properties(test_compute_ngram_accepts_hybrid_mtp PROPERTIES
                      LABELS "cpu;required"
                      PASS_REGULAR_EXPRESSION "cannot open config.json")

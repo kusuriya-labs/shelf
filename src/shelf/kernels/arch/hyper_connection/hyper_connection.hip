@@ -2948,10 +2948,7 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream, b
         (!is_int8_w32 || args.act_scales == nullptr || args.act_scales_stride < (args.k >> 5u))) {
         return hipErrorInvalidValue;
     }
-    static const bool wide_enabled = [] {
-        const char* e = std::getenv("SHELF_DISABLE_HYPER_UP_MIX_WIDE");
-        return e == nullptr || e[0] == '\0' || e[0] == '0';
-    }();
+    constexpr bool wide_enabled = true;
     const bool with_inject = args.inject_input != nullptr || args.inject_output != nullptr;
     if (with_inject && (!wide_enabled || !hyper_up_mix_wide_eligible(args))) {
         return hipErrorInvalidValue;
@@ -3056,10 +3053,7 @@ hipError_t launch_hyper_up_mix(const HyperUpMixArgs& args, hipStream_t stream, b
             <<<dim3(gx, gy), kUpMixThreads, 0, stream>>>(args);
         return hipGetLastError();
     }
-    static const bool rows_tile_enabled = [] {
-        const char* e = std::getenv("SHELF_HYPER_UP_MIX_ROWS");
-        return e == nullptr || e[0] == '\0' || e[0] != '0';
-    }();
+    constexpr bool rows_tile_enabled = true;
     if (rows_tile_enabled && args.rows <= 8u) {
         constexpr uint32_t kRowsTile = 8u;
         const dim3 grid((args.hidden + kUpMixWarps - 1u) / kUpMixWarps,

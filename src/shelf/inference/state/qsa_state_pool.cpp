@@ -11,18 +11,7 @@ namespace state {
 
 uint32_t default_qsa_coarse_group(uint32_t max_blocks) noexcept {
     if (max_blocks < kQsaCoarseGroup) return 0u;
-    const char* env = std::getenv("SHELF_QSA_TWO_STAGE");
-    if (env != nullptr && env[0] != '\0') {
-        if (std::strcmp(env, "0") == 0) return 0u;
-        if (std::strcmp(env, "auto") != 0) return kQsaCoarseGroup;
-    }
-    uint32_t min_blocks = kQsaTwoStageAutoMinBlocks;
-    if (const char* mb = std::getenv("SHELF_QSA_TWO_STAGE_MIN_BLOCKS");
-        mb != nullptr && mb[0] != '\0') {
-        const unsigned long v = std::strtoul(mb, nullptr, 10);
-        if (v >= 512ul) min_blocks = static_cast<uint32_t>(v);
-    }
-    return max_blocks >= min_blocks ? kQsaCoarseGroup : 0u;
+    return max_blocks >= kQsaTwoStageAutoMinBlocks ? kQsaCoarseGroup : 0u;
 }
 
 Result<QsaIndexDType> resolve_qsa_index_dtype() {

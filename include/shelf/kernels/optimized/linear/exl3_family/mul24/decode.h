@@ -23,14 +23,7 @@ inline constexpr uint32_t kBlock = 128u;
 inline constexpr float kInvSqrt128 = 0.08838834764831845f;
 
 // The float4 win32 H128 (fwht128, one wave per 128-block, vectorized I/O) is the default.
-// SHELF_EXL3_INT8_ROTATE_F4=0 selects the scalar/smem form for A/B measurements.
-inline bool rotate_f4_enabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHELF_EXL3_INT8_ROTATE_F4");
-        return env == nullptr || std::strtoul(env, nullptr, 10) != 0ul;
-    }();
-    return enabled;
-}
+inline constexpr bool rotate_f4_enabled() { return true; }
 
 inline constexpr uint32_t kRotateQuantizeF4MinRows = 32u;
 inline constexpr uint32_t kRotateOutF4MinRows = 512u;

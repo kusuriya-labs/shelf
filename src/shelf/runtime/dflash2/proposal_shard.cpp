@@ -72,13 +72,7 @@ bool exl3_head_layout_valid(const shelf::weights::MatrixWeight& head) {
     return head.quant_spec == shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
 }
 
-bool topk_reference_enabled() noexcept {
-    static const bool enabled = []() {
-        const char* env = std::getenv("SHELF_DFLASH2_TOPK_REFERENCE");
-        return env != nullptr && std::strcmp(env, "1") == 0;
-    }();
-    return enabled;
-}
+constexpr bool topk_reference_enabled() noexcept { return false; }
 
 bool proposal_shard_use_head_screen(
     const ProposalShardBuffers& buffers,

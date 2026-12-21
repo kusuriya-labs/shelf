@@ -8,17 +8,7 @@ namespace shelf::execution {
 
 namespace {
 
-void linear_debug_miss(LinearComputeFamily family, uint32_t out_features, uint32_t k,
-                       uint32_t rows) {
-    static const bool linear_debug = []() {
-        const char* e = std::getenv("SHELF_LINEAR_DEBUG");
-        return e != nullptr && e[0] != '\0';
-    }();
-    if (linear_debug) {
-        std::fprintf(stderr, "LINEAR_SELECT_MISS family=%u out=%u k=%u rows=%u\n",
-                     static_cast<unsigned>(family), out_features, k, rows);
-    }
-}
+void linear_debug_miss(LinearComputeFamily, uint32_t, uint32_t, uint32_t) {}
 
 std::optional<shelf::kernel::Fp8FinegrainedGemmConfig> fp8_finegrained_splitk_config(
     uint32_t rows, uint32_t out_features, uint32_t k_padded) {

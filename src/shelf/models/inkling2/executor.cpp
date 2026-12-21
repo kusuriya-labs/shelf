@@ -346,40 +346,12 @@ Result<Executor> Executor::create(std::shared_ptr<const ModelWeights> weights, g
     out.weights_ = std::move(weights);
     out.stream_ = stream;
     out.limit_ = max_tokens;
-    const char* path = std::getenv("SHELF_INKLING2_EXPERTS");
-    if (!path || std::string_view(path) == "fast") out.fast_experts_ = true;
-    else if (std::string_view(path) != "reference") return invalid("inkling2: invalid SHELF_INKLING2_EXPERTS");
+    out.fast_experts_ = true;
     const auto& c = out.weights_->config_;
-    out.decode_ = out.fast_experts_ && decode_ops::supports(c);
-    const char* graph = std::getenv("SHELF_INKLING2_GRAPH");
-    if (graph && std::string_view(graph) != "0" && std::string_view(graph) != "1")
-        return invalid("inkling2: invalid SHELF_INKLING2_GRAPH");
-    if (out.decode_ && (!graph || std::string_view(graph) == "1")) {
+    out.decode_ = decode_ops::supports(c);
+    if (out.decode_) {
         out.graph_ = std::make_unique<DecodeGraph>();
         out.graph_->device = weights_device;
-    }
-    if (const char* mode = std::getenv("SHELF_INKLING2_EXL3_EXPERTS")) {
-        const std::string_view value(mode);
-        if (value == "plain") out.exl_experts_mode_ = 0;
-        else if (value == "fused") out.exl_experts_mode_ = 1;
-        else if (value == "rotated") out.exl_experts_mode_ = 2;
-        else return invalid("inkling2: invalid SHELF_INKLING2_EXL3_EXPERTS");
-    }
-    if (const char* trace = std::getenv("SHELF_INKLING2_FEATURES")) {
-        out.host_trace_ = std::string_view(trace) == "1";
-        out.trace_ = out.host_trace_ || std::string_view(trace) == "device";
-    }
-    if (const char* splits = std::getenv("SHELF_INKLING2_EXL3_SPLITS")) {
-        int a, b, c2, d2;
-        if (std::sscanf(splits, "%d,%d,%d,%d", &a, &b, &c2, &d2) != 4 || std::min({a, b, c2, d2}) < 1 ||
-            std::max({a, b, c2, d2}) > 4)
-            return invalid("inkling2: invalid SHELF_INKLING2_EXL3_SPLITS");
-        out.exl_splits_ = {a, b, c2, d2};
-    }
-    if (const char* value = std::getenv("SHELF_INKLING2_GROUPED_MIN")) {
-        const int rows = std::atoi(value);
-        if (rows < 2 || rows > 2048) return invalid("inkling2: invalid SHELF_INKLING2_GROUPED_MIN");
-        out.grouped_min_ = rows;
     }
     out.batch_ = std::min<std::size_t>(max_tokens, chunk_size);
     out.plan_ = visits(c);

@@ -116,15 +116,9 @@ const gpu::Tensor& conv_base_kernel(
     return attention_conv ? layer.attention_conv_base_kernel : layer.mlp_conv_base_kernel;
 }
 
-bool topk_reference_enabled() {
-    const char* env = std::getenv("SHELF_DFLASH2_TOPK_REFERENCE");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
-}
+constexpr bool topk_reference_enabled() { return false; }
 
-bool attention_reference_enabled() {
-    const char* env = std::getenv("SHELF_DFLASH2_ATTENTION_REFERENCE");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
-}
+constexpr bool attention_reference_enabled() { return false; }
 
 const shelf::kernel::DFlash2TopKPlan& topk_plan() {
     static const shelf::kernel::DFlash2TopKPlan plan = shelf::kernel::dflash2_topk_default_plan();
@@ -636,8 +630,7 @@ Result<DFlash2Executor> create_dflash2_executor(
         }
     }
 #ifdef SHELF_HIP_GRAPH
-    const char* graph = std::getenv("SHELF_DFLASH2_DRAFT_GRAPH");
-    ex.proposal_graph_enabled = graph == nullptr || (graph[0] != '\0' && graph[0] != '0');
+    ex.proposal_graph_enabled = true;
     ex.proposal_graphs.resize(static_cast<std::size_t>(ex.draft_rows) + 1u);
 #endif
     ex.initialized = true;
@@ -2616,11 +2609,7 @@ Status dflash2_propose_batch(
     if (executor.config == nullptr || executor.weights == nullptr) {
         return Status::invalid_state("dflash2 executor has no weights", __FILE__, __LINE__);
     }
-    static const bool batch_propose_enabled = [] {
-        const char* e = std::getenv("SHELF_DFLASH2_PROPOSE_BATCH");
-        return e == nullptr || e[0] == '\0' || e[0] != '0';
-    }();
-    if (request_count == 1u || (!batch_propose_enabled && !executor.need_proposal_normalizers)) {
+    if (request_count == 1u) {
         for (uint32_t i = 0; i < request_count; ++i) {
             if (requests[i].context == nullptr || output_drafts[i] == nullptr) {
                 return Status::invalid_argument("dflash2 batch proposal request is null",
@@ -2720,10 +2709,7 @@ Status dflash2_propose_batch(
         }
     }
 
-    static const bool select_batch_enabled = [] {
-        const char* e = std::getenv("SHELF_DFLASH2_SELECT_BATCH");
-        return e == nullptr || e[0] == '\0' || e[0] != '0';
-    }();
+    constexpr bool select_batch_enabled = true;
     bool any_sampling_hint = false;
     for (uint32_t i = 0u; i < request_count; ++i) {
         if (requests[i].sampling.coupling_mode != 0u &&

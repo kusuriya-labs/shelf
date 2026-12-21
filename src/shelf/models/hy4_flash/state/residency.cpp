@@ -66,62 +66,22 @@ int Residency::resolve_draft_tokens(int requested) {
             throw std::invalid_argument("DFly2 の候補数は 2〜5 で指定してください");
         return requested;
     }
-    const char *env = std::getenv("SHELF_HY4_DFLY_DRAFTS");
-    if (env && *env)
-        return parse_draft_tokens(env);
     return default_draft_tokens;
 }
 bool Residency::resolve_adaptive_draft(bool requested) {
-    if (requested)
-        return true;
-    const char *env = std::getenv("SHELF_HY4_DFLY_ADAPTIVE");
-    if (!env || !*env || std::string_view(env) == "0")
-        return false;
-    if (std::string_view(env) == "1")
-        return true;
-    throw std::invalid_argument("SHELF_HY4_DFLY_ADAPTIVE は 0 または 1 で指定してください");
+    return requested;
 }
 int Residency::resolve_adaptive_ar_min() {
-    const char *env = std::getenv("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN");
-    if (!env || !*env)
-        return default_adaptive_ar_min;
-    int value = 0;
-    auto [p, err] = std::from_chars(env, env + std::strlen(env), value);
-    if (err != std::errc{} || p != env + std::strlen(env) || value < 0 || value > 32)
-        throw std::invalid_argument("SHELF_HY4_DFLY_ADAPTIVE_AR_MIN は 0〜32 で指定してください");
-    return value;
+    return default_adaptive_ar_min;
 }
 bool Residency::resolve_dfly_head_screen(bool has_draft, int tp_size, bool dfly_single_gpu) {
-    if (!has_draft)
-        return false;
-    const char *env = std::getenv("SHELF_HY4_DFLY_HEAD_SCREEN");
-    if (!env || !*env)
-        return tp_size <= 2 || dfly_single_gpu;
-    constexpr auto invalid = static_cast<kernel::HeadScreenMode>(255);
-    const auto mode = kernel::parse_head_screen_mode(env, invalid);
-    if (mode != invalid)
-        return mode == kernel::HeadScreenMode::Bit3;
-    throw std::invalid_argument("SHELF_HY4_DFLY_HEAD_SCREEN は 0 または 1 で指定してください");
+    return has_draft && (tp_size <= 2 || dfly_single_gpu);
 }
 uint32_t Residency::resolve_dfly_head_screen_hot() {
-    const char *env = std::getenv("SHELF_HY4_DFLY_HEAD_SCREEN_HOT");
-    if (!env || !*env)
-        return kernel::kHeadScreenDefaultHot;
-    unsigned long value = 0;
-    auto [p, err] = std::from_chars(env, env + std::strlen(env), value);
-    if (err != std::errc{} || p != env + std::strlen(env) || value > kernel::kHeadScreenMaxHot)
-        throw std::invalid_argument("SHELF_HY4_DFLY_HEAD_SCREEN_HOT は 0〜128 で指定してください");
-    return static_cast<uint32_t>(value);
+    return kernel::kHeadScreenDefaultHot;
 }
 bool Residency::resolve_eager_gpu_barrier() {
-    const char *env = std::getenv("SHELF_HY4_EAGER_GPU_BARRIER");
-    if (!env || !*env)
-        return true;
-    if (std::string_view(env) == "0")
-        return false;
-    if (std::string_view(env) == "1")
-        return true;
-    throw std::invalid_argument("SHELF_HY4_EAGER_GPU_BARRIER は 0 または 1 で指定してください");
+    return true;
 }
 size_t Residency::dfly_head_overhead_bytes(int rank) const {
     constexpr size_t full_trellis_bytes = size_t(3072 / 16) * (hy4_vocab_size / 16) * 96u * sizeof(uint16_t);
@@ -157,22 +117,10 @@ Residency::Residency(Checkpoint &model, size_t tokens, int slots, size_t kv_pool
       dfly_head_full_kmajor(model.dfly_single_gpu && model.split_lm_head && (!dfly_head_screen || slots > 1)) {
     if (slots < 1 || slots > 32)
         throw std::invalid_argument("スロット数は 1〜32 で指定してください");
-    if (this->kv_pool_tokens == 0) {
-        if (const char *env = std::getenv("SHELF_HY4_KV_POOL_TOKENS"); env && *env) {
-            size_t parsed = 0;
-            auto [p, err] = std::from_chars(env, env + std::strlen(env), parsed);
-            if (err != std::errc{} || p != env + std::strlen(env) || !parsed)
-                throw std::runtime_error("SHELF_HY4_KV_POOL_TOKENS が不正です");
-            this->kv_pool_tokens = parsed;
-        }
-    }
-    const char *wmma = std::getenv("SHELF_HY4_INDEX_WMMA");
-    index_wmma = !wmma || std::string_view(wmma) != "0";
-    const char *persistent = std::getenv("SHELF_HY4_MOE_PERSISTENT");
-    persistent_moe = !model.moe_cpu && !model.host_experts && persistent && std::string_view(persistent) == "1";
+    index_wmma = true;
+    persistent_moe = false;
     nmajor = model.moe_cpu;
-    const char *draft = std::getenv("SHELF_HY4_BATCH_DFLY");
-    batch_draft = slots > 1 && model.has_draft && (!draft || std::string_view(draft) != "0");
+    batch_draft = slots > 1 && model.has_draft;
     if (batch_draft)
         for (auto &v : sparse_last)
             v.resize(slots);
@@ -741,7 +689,7 @@ void Residency::upload() {
     const auto vmm = std::getenv("SHELF_ARENA_VMM");
     if (!multi_gpu_vmm_allowed(ranks, vmm ? vmm : ""))
         throw std::runtime_error("Hy4 の複数 GPU 実行では SHELF_ARENA_VMM=1 を使用できません");
-    auto profile = std::getenv("SHELF_HY4_PROFILE_ENGRAM");
+    const char *profile = nullptr;
     const bool host_reduce = configure_transports();
     const auto begin = std::chrono::steady_clock::now();
     constexpr size_t chunk = 16ull << 20;

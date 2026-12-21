@@ -58,10 +58,7 @@ constexpr uint32_t kMtpVariants = 29u;
 constexpr uint32_t kMtpPtrSlots = 24u;
 constexpr uint32_t kMtpEmittedRingCap = 512u;
 
-inline bool mcu_mtp_tree_m13_env_enabled() noexcept {
-    const char* env = std::getenv("SHELF_MCU_MTP_TREE_M13");
-    return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-}
+inline constexpr bool mcu_mtp_tree_m13_env_enabled() noexcept { return false; }
 
 std::atomic<uint32_t> g_active_mcu_mtp_fsms{0u};
 std::atomic<uint64_t> g_mcu_mtp_fsm_start_count{0u};
@@ -181,35 +178,9 @@ inline std::string decode_byte_level_token_surface(
     return out;
 }
 
-inline mcu::sampling::InWgpDryConfig read_env_dry_config() noexcept {
-    mcu::sampling::InWgpDryConfig cfg{};
-    const char* mult_s = std::getenv("SHELF_MCU_DRY_MULTIPLIER");
-    if (mult_s == nullptr || mult_s[0] == '\0') return cfg;
-    char* end = nullptr;
-    const float mult = std::strtof(mult_s, &end);
-    if (end != mult_s && *end == '\0' && mult == 0.0f) return cfg;
-    cfg.enabled = 1u;
-    cfg.multiplier = end == mult_s || *end != '\0' ? NAN : mult;
-    if (const char* base = std::getenv("SHELF_MCU_DRY_BASE")) {
-        cfg.base = std::strtof(base, &end);
-        if (end == base || *end != '\0') cfg.base = NAN;
-    }
-    auto parse_uint = [](const char* name, uint32_t& value) {
-        if (const char* str = std::getenv(name)) {
-            const char* last = str + std::strlen(str);
-            const auto r = std::from_chars(str, last, value);
-            if (r.ec != std::errc{} || r.ptr != last) value = UINT32_MAX;
-        }
-    };
-    parse_uint("SHELF_MCU_DRY_ALLOWED_LENGTH", cfg.allowed_length);
-    parse_uint("SHELF_MCU_DRY_LAST_N", cfg.penalty_last_n);
-    return cfg;
-}
+inline mcu::sampling::InWgpDryConfig read_env_dry_config() noexcept { return {}; }
 
-inline const char* read_env_json_dfa_tokenizer() noexcept {
-    const char* p = std::getenv("SHELF_MCU_JSON_DFA_TOKENIZER");
-    return (p != nullptr && p[0] != '\0') ? p : nullptr;
-}
+inline const char* read_env_json_dfa_tokenizer() noexcept { return nullptr; }
 
 struct alignas(64) McuMtpVerifyPayload {
     mcu::McuBatchMtpVerifyArgs verify_args_wrap{};
@@ -487,8 +458,7 @@ struct McuMtpVerifyRuntime {
             (void)shutdown();
             return st;
         }
-        const char* check = std::getenv("SHELF_MCU_SAMPLING_CHECK");
-        check_sampling = check != nullptr && std::strcmp(check, "1") == 0;
+        check_sampling = false;
         hs_scratch_bytes = std::max(
             krn::head_screen_scratch_bytes(4u, 262144u, 4096u, 64u),
             krn::head_screen_scratch_bytes(16u, 262144u, 4096u, 64u));
@@ -1254,53 +1224,15 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             host_dfa.enabled != 0u, active_dry.enabled != 0u,
             rt->check_sampling, coupling_policy.is_off());
 
-    static const uint32_t draft_hot_cap = [] {
-        const char* env = std::getenv("SHELF_MCU_DRAFT_HOT");
-        if (env != nullptr && env[0] != '\0') {
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            if (v >= 4u && v <= 64u) return static_cast<uint32_t>(v);
-        }
-        return 16u;
-    }();
+    constexpr uint32_t draft_hot_cap = 16u;
     const uint32_t draft_hot = std::min(hot, draft_hot_cap);
-    static const bool draft_hot_vocab_enabled = [] {
-        const char* env = std::getenv("SHELF_MCU_DRAFT_HOT_VOCAB");
-        if (env == nullptr || env[0] == '\0') return true;
-        return std::strcmp(env, "0") != 0;
-    }();
-    static const uint32_t draft_hot_vocab_blocks = [] {
-        const char* env = std::getenv("SHELF_MCU_DRAFT_HOT_BLOCKS");
-        if (env != nullptr && env[0] != '\0') {
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            if (v >= 8u && v <= mcu::kMcuDraftHotMaxBlocks) return static_cast<uint32_t>(v);
-        }
-        return 32u;
-    }();
-    static const float draft_hot_vocab_margin = [] {
-        const char* env = std::getenv("SHELF_MCU_DRAFT_HOT_MARGIN");
-        return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 5.0f;
-    }();
-    static const float draft_hot_vocab_drop = [] {
-        const char* env = std::getenv("SHELF_MCU_DRAFT_HOT_DROP");
-        return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 3.0f;
-    }();
-    static const uint32_t elastic_k_cfg = [] {
-        const char* env = std::getenv("SHELF_MCU_MTP_ELASTIC_K");
-        if (env != nullptr && env[0] != '\0') {
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            if (v >= 2u && v <= 15u) return static_cast<uint32_t>(v);
-        }
-        return 0u;
-    }();
-    static const float elastic_margin_th = [] {
-        const char* env = std::getenv("SHELF_MCU_MTP_ELASTIC_TH");
-        return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 4.0f;
-    }();
-    const char* ngram_env = std::getenv("SHELF_MCU_MTP_NGRAM");
-    const bool shadow_ngram_enabled =
-        (ngram_env != nullptr && ngram_env[0] != '\0')
-            ? (std::strcmp(ngram_env, "0") != 0)
-            : tail->ngram_requested;
+    constexpr bool draft_hot_vocab_enabled = true;
+    constexpr uint32_t draft_hot_vocab_blocks = 32u;
+    constexpr float draft_hot_vocab_margin = 5.0f;
+    constexpr float draft_hot_vocab_drop = 3.0f;
+    constexpr uint32_t elastic_k_cfg = 0u;
+    constexpr float elastic_margin_th = 4.0f;
+    const bool shadow_ngram_enabled = tail->ngram_requested;
     const bool has_gdn_hist =
         base_verify_args.gdn_conv_history_store != nullptr ||
         (base_verify_args.gdn_state.conv_base != nullptr &&
@@ -1531,18 +1463,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         p.draft2_args.final_hidden_out = rt->dev_draft0_final_out;
         p.draft2_args.rows = 1u;
 
-        static const uint32_t draft_prune_cfg = [] {
-            uint32_t min_hot = 4u;
-            if (const char* env = std::getenv("SHELF_MCU_HS_MIN_HOT"); env != nullptr && env[0] != '\0') {
-                const unsigned long v = std::strtoul(env, nullptr, 10);
-                if (v >= 1u && v <= 64u) min_hot = static_cast<uint32_t>(v);
-            }
-            float gap = 8.0f;
-            if (const char* env = std::getenv("SHELF_MCU_DRAFT_HS_PRUNE_GAP"); env != nullptr && env[0] != '\0') {
-                gap = std::strtof(env, nullptr);
-            }
-            return mcu::pack_head_screen_prune_cfg(min_hot, gap);
-        }();
+        const uint32_t draft_prune_cfg = mcu::pack_head_screen_prune_cfg(4u, 8.0f);
         auto fill_draft_head = [&](mcu::McuHeadScreenVerifyArgs& ha, const ::shelf::bf16_t* hptr) {
             ha.hidden = hptr;
             ha.suh = static_cast<const uint16_t*>(lm_w->payload.exl3.suh);
@@ -1636,33 +1557,11 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             dyn_k_env == mcu::McuMtpDynKEnvMode::ForceOn
                 ? true
                 : (dyn_k_env == mcu::McuMtpDynKEnvMode::ForceOff ? false : tail->dyn_k_enabled);
-        const float dyn_k_th1 = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_TH1");
-            return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 1.0f;
-        }();
-        const float dyn_k_th3 = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_TH3");
-            return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 3.0f;
-        }();
-
-        static const uint32_t ngram_min_rep = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_REP");
-            if (env == nullptr || env[0] == '\0') return 6u;
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            return v >= 3ul ? static_cast<uint32_t>(v) : 3u;
-        }();
-        static const uint32_t ngram_min_ext = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_EXT");
-            if (env == nullptr || env[0] == '\0') return 5u;
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            return v >= 3ul ? static_cast<uint32_t>(v) : 3u;
-        }();
-        static const uint32_t ngram_min_full = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_NGRAM_FULL");
-            if (env == nullptr || env[0] == '\0') return 8u;
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            return v >= 4ul ? static_cast<uint32_t>(v) : 4u;
-        }();
+        constexpr float dyn_k_th1 = 1.0f;
+        constexpr float dyn_k_th3 = 3.0f;
+        constexpr uint32_t ngram_min_rep = 6u;
+        constexpr uint32_t ngram_min_ext = 5u;
+        constexpr uint32_t ngram_min_full = 8u;
         if (shadow_ngram_enabled && !use_draft_gumbel_coupling && !tree_m13_enabled) {
             constexpr uint32_t kCap = mcu::kMcuShadowNgramRingCap;
             constexpr uint32_t kMask = mcu::kMcuShadowNgramRingMask;
@@ -1752,22 +1651,10 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             rt->ngram_resident = false;
         }
 
-        static const bool top2_probe_enabled = [] {
-            const char* env = std::getenv("SHELF_MCU_TOP2_PROBE");
-            return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-        }();
-        static const bool top2_tree_enabled = [] {
-            const char* env = std::getenv("SHELF_MCU_MTP_TOP2_TREE");
-            return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
-        }();
-        static const float top2_margin_th = [] {
-            const char* env = std::getenv("SHELF_MCU_TOP2_TH");
-            return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 1.0f;
-        }();
-        static const float top2_margin_th_d1 = [] {
-            const char* env = std::getenv("SHELF_MCU_TOP2_TH1");
-            return (env != nullptr && env[0] != '\0') ? std::strtof(env, nullptr) : 2.0f;
-        }();
+        constexpr bool top2_probe_enabled = false;
+        constexpr bool top2_tree_enabled = false;
+        constexpr float top2_margin_th = 1.0f;
+        constexpr float top2_margin_th_d1 = 2.0f;
         const bool kv_copy_ok =
             base_verify_args.qsa_compress_ratio == 16u &&
             ((base_verify_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 &&
@@ -2008,18 +1895,7 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
     p.head_args.input_stride = hidden;
     p.head_args.code_stride = hidden;
     p.head_args.scale_stride = hidden >> 7u;
-    static const uint32_t verify_prune_cfg = [] {
-        uint32_t min_hot = 4u;
-        if (const char* env = std::getenv("SHELF_MCU_HS_MIN_HOT"); env != nullptr && env[0] != '\0') {
-            const unsigned long v = std::strtoul(env, nullptr, 10);
-            if (v >= 1u && v <= 64u) min_hot = static_cast<uint32_t>(v);
-        }
-        float gap = 6.0f;
-        if (const char* env = std::getenv("SHELF_MCU_HS_PRUNE_GAP"); env != nullptr && env[0] != '\0') {
-            gap = std::strtof(env, nullptr);
-        }
-        return mcu::pack_head_screen_prune_cfg(min_hot, gap);
-    }();
+    const uint32_t verify_prune_cfg = mcu::pack_head_screen_prune_cfg(4u, 6.0f);
     p.head_args.hot = hot;
     p.head_args.max_unique = max_unique;
     p.head_args.prune_cfg = verify_prune_cfg;
@@ -2276,13 +2152,6 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
             mcu::sampling::validate_in_wgp_sampling_plan(host_check);
         const bool work_budget_ok =
             mcu::sampling::in_wgp_sampling_work_within_budget(host_check);
-        if (const char* dump_path = std::getenv("SHELF_MCU_SAMPLING_DUMP_PLAN");
-            plan_err == mcu::sampling::InWgpSamplingError::Ok && dump_path != nullptr && dump_path[0] != '\0') {
-            std::ofstream dp(dump_path);
-            if (dp.is_open()) {
-                dp << mcu::sampling::format_in_wgp_sampling_plan_json(host_check);
-            }
-        }
         if (plan_err != mcu::sampling::InWgpSamplingError::Ok ||
             !work_budget_ok ||
             !mcu::sampling::in_wgp_stochastic_config_valid(active_stoch) ||
@@ -2736,40 +2605,6 @@ Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
         tail->loop_ngram_replace_hits = out.loop_ngram_replace_hits;
         tail->loop_ngram_extend_hits = out.loop_ngram_extend_hits;
         tail->loop_ngram_full_skip_hits = out.loop_ngram_full_skip_hits;
-        if (p.hot_vocab.enabled != 0u && std::getenv("SHELF_MCU_DRAFT_HOT_STATS") != nullptr) {
-            const uint32_t tot = out.draft_hot_hits + out.draft_hot_misses;
-            const double hr = tot > 0u ? (100.0 * static_cast<double>(out.draft_hot_hits) / tot) : 0.0;
-            std::fprintf(stderr,
-                         "MCU_DRAFT_HOT_VOCAB: blocks=%u hits=%u misses=%u hit_rate=%.1f%%\n",
-                         p.hot_vocab.count, out.draft_hot_hits, out.draft_hot_misses, hr);
-        }
-        if (p.shadow_ngram.enabled != 0u && std::getenv("SHELF_MCU_NGRAM_STATS") != nullptr) {
-            std::fprintf(stderr,
-                         "MCU_SHADOW_NGRAM: rounds=%u emitted=%u full_skip=%u replace_hits=%u extend_hits=%u\n",
-                         out.loop_rounds, out.loop_total_emitted,
-                         out.loop_ngram_full_skip_hits,
-                         out.loop_ngram_replace_hits, out.loop_ngram_extend_hits);
-        }
-        if (p.top2_tree.enabled != 0u &&
-            (std::getenv("SHELF_MCU_TOP2_PROBE") != nullptr ||
-             std::getenv("SHELF_MCU_TOP2_STATS") != nullptr)) {
-            std::fprintf(stderr,
-                         "MCU_TOP2_TREE(th=%.2f/%.2f): d0_trig=%u(rescue=%u) d1_trig=%u(rescue=%u) | probe d0=%u(%u/%u) low=%u(%u/%u) d1=%u(%u/%u) low=%u(%u/%u)\n",
-                         p.top2_tree.margin_thresh, p.top2_tree.margin_thresh_d1,
-                         out.top2_tree_d0_triggers, out.top2_tree_d0_rescues,
-                         out.top2_tree_d1_triggers, out.top2_tree_d1_rescues,
-                         out.top2_d0_total, out.top2_d0_top1, out.top2_d0_top2,
-                         out.top2_d0_low_total, out.top2_d0_low_top1, out.top2_d0_low_top2,
-                         out.top2_d1_total, out.top2_d1_top1, out.top2_d1_top2,
-                         out.top2_d1_low_total, out.top2_d1_low_top1, out.top2_d1_low_top2);
-        }
-        if (p.tree_m13.enabled != 0u && std::getenv("SHELF_MCU_TREE_M13_STATS") != nullptr) {
-            std::fprintf(stderr,
-                         "MCU_TREE_M13: rounds=%u d1_hits=%u(non_top1=%u) d2_hits=%u(non_top1=%u) emitted=%u total_rounds=%u\n",
-                         out.tree_m13_rounds, out.tree_m13_d1_hits, out.tree_m13_d1_non_top1_rescues,
-                         out.tree_m13_d2_hits, out.tree_m13_d2_non_top1_rescues,
-                         out.loop_total_emitted, out.loop_rounds);
-        }
         tail->final_target_pos = out.final_target_pos;
         tail->final_last_pos = out.final_last_pos;
         tail->final_last_len = out.final_last_len;

@@ -78,56 +78,6 @@ void print_model_geometry(const shelf::models::ModelInfo& info) {
     fflush(stdout);
 }
 
-void dump_mem_debug(shelf::engine::ComputeSession& runtime) {
-    const shelf::models::ModelInfo info = runtime.model_info();
-    const shelf::engine::MemoryDebugInfo debug = runtime.memory_debug();
-    const shelf::engine::PoolUsage usage = runtime.pool_usage();
-    for (std::size_t bucket = 0; bucket < debug.row_bucket_workspace_bytes.size(); ++bucket) {
-        printf("ROWBUCKET_%zu_WORKSPACE_BYTES=%zu\n", bucket,
-               static_cast<std::size_t>(debug.row_bucket_workspace_bytes[bucket]));
-    }
-    printf("WEIGHTS_BF16_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.dense_weights.bf16_bytes));
-    printf("WEIGHTS_W4_CODES_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.dense_weights.w4_code_bytes));
-    printf("WEIGHTS_W4_STORAGE_SCALE_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.dense_weights.w4_storage_scale_bytes));
-    printf("WEIGHTS_W4_COMPUTE_SCALE_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.dense_weights.w4_compute_scale_bytes));
-    printf("WEIGHTS_W8_CODES_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.dense_weights.w8_code_bytes));
-    printf("WEIGHTS_W8_STORAGE_SCALE_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.dense_weights.w8_storage_scale_bytes));
-    printf("WEIGHTS_W8_COMPUTE_SCALE_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.dense_weights.w8_compute_scale_bytes));
-    printf("WEIGHTS_FP8_CODES_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.dense_weights.fp8_code_bytes));
-    printf("WEIGHTS_FP8_SCALE_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.dense_weights.fp8_scale_bytes));
-    printf("DISPATCH_STAGING_DEVICE_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.staging_device_bytes));
-    printf("DISPATCH_STAGING_HOST_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.staging_host_bytes));
-    printf("STAGING_DISPATCH_COUNT=%llu\n",
-           static_cast<unsigned long long>(debug.staging_dispatch_count));
-    printf("STAGING_MAX_IMAGE_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.staging_max_image_bytes));
-    printf("STAGING_SHARED_PROGRAM_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.staging_shared_program_bytes));
-    printf("EXECUTION_WORKSPACE_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.execution_workspace_bytes));
-    printf("GDN_STATE_BYTES=%llu\n",
-           static_cast<unsigned long long>(debug.gdn_state_bytes));
-    printf("ARENA_USED_BYTES=%llu\n",
-           static_cast<unsigned long long>(usage.arena_used_bytes));
-    printf("ARENA_CAPACITY_BYTES=%llu\n",
-           static_cast<unsigned long long>(usage.arena_capacity_bytes));
-    printf("ARENA_COMMITTED_BYTES=%llu\n",
-           static_cast<unsigned long long>(usage.arena_committed_bytes));
-    printf("ARENA_VMM=%d\n", usage.arena_vmm ? 1 : 0);
-    (void)info;
-}
-
 struct LogitsDumper {
     FILE* file = nullptr;
     std::size_t vocab = 0;
@@ -179,40 +129,6 @@ struct LogitsDumper {
         printf("LOGITS_TOTAL_ROWS=%zu\n", total_rows);
     }
 };
-
-void dump_hidden_debug(shelf::engine::ComputeSession& runtime, const char* tag) {
-    const char* h = std::getenv("SHELF_DEBUG_HIDDEN");
-    if (h == nullptr || h[0] == '\0') return;
-    for (std::size_t t = 0; t < 2; ++t) {
-        std::vector<float> values;
-        std::size_t rows = 0;
-        std::size_t cols = 0;
-        const shelf::Status status = runtime.copy_hidden(t, values, rows, cols);
-        if (!status.ok()) {
-            fprintf(stderr, "HIDDENDBG %s t=%zu %s\n", tag, t, status.message().c_str());
-            continue;
-        }
-        double mx = 0.0;
-        std::size_t nz = 0;
-        for (float value : values) {
-            const double a = std::abs(value);
-            if (a > mx) mx = a;
-            if (value != 0.0f) ++nz;
-        }
-        fprintf(stderr, "HIDDENDBG %s t=%zu rows=%zu cols=%zu max=%.6e nonzero=%zu\n",
-                tag, t, rows, cols, mx, nz);
-        const char* dbg_file = std::getenv("SHELF_DEBUG_HIDDEN_FILE");
-        if (dbg_file != nullptr && dbg_file[0] != '\0') {
-            char path[512];
-            std::snprintf(path, sizeof(path), "%s/%s_t%zu.bin", dbg_file, tag, t);
-            FILE* hf = std::fopen(path, "wb");
-            if (hf != nullptr) {
-                std::fwrite(values.data(), sizeof(float), values.size(), hf);
-                std::fclose(hf);
-            }
-        }
-    }
-}
 
 void dump_tap_hidden(shelf::engine::ComputeSession& runtime, const char* tag,
                      std::size_t rows) {
@@ -348,10 +264,6 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
                     const shelf::scheduling::PostThinkingSampling& post_thinking) {
     const shelf::models::ModelInfo info = runtime.model_info();
     print_model_geometry(info);
-    if (std::getenv("SHELF_MEM_DEBUG") != nullptr) {
-        dump_mem_debug(runtime);
-    }
-
     LogitsDumper dumper;
     if (!dump_logits_path.empty()) {
         if (!dumper.open(dump_logits_path, info.vocab_size)) {
@@ -414,7 +326,6 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
         dumper.step_rows.resize(prefill_chunks, 0u);
         if (!dumper.step(runtime, runtime.request(request_id).generated_size)) return 1;
     }
-    dump_hidden_debug(runtime, "prefill");
     dump_tap_hidden(runtime, "prefill", prompt_ids.size());
     auto t_prefill_end = std::chrono::steady_clock::now();
     const std::size_t prefill_emitted = runtime.request(request_id).generated_size;
@@ -447,8 +358,7 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
             }
             if (!dumper.step(runtime, runtime.request(request_id).generated_size)) return 1;
         }
-        if (std::getenv("SHELF_DEBUG_HIDDEN") != nullptr ||
-            runtime.has_target_hidden_taps()) {
+        if (runtime.has_target_hidden_taps()) {
             const shelf::Status sync = runtime.synchronize();
             if (!sync.ok()) {
                 fprintf(stderr, "decode sync failed: %s\n", sync.message().c_str());
@@ -456,7 +366,6 @@ int run_single_shot(shelf::engine::ComputeSession& runtime,
             }
             char tag[32];
             std::snprintf(tag, sizeof(tag), "decode%d", static_cast<int>(decode_tokens));
-            dump_hidden_debug(runtime, tag);
             dump_tap_hidden(runtime, tag, step_result.value().num_tokens);
         }
         decode_tokens += step_result.value().num_tokens;
@@ -557,9 +466,6 @@ int run_mtp_shot(shelf::engine::ComputeSession& runtime,
                  const shelf::scheduling::PostThinkingSampling& post_thinking) {
     const shelf::models::ModelInfo info = runtime.model_info();
     print_model_geometry(info);
-    if (std::getenv("SHELF_MEM_DEBUG") != nullptr) {
-        dump_mem_debug(runtime);
-    }
     auto result = shelf::engine::SpeculationRunner::run_mtp(
         runtime, prompt_ids, max_new_tokens, mtp_drafts, sampling, post_thinking);
     if (!result.ok()) {
@@ -599,9 +505,6 @@ int run_dflash2_shot(shelf::engine::ComputeSession& runtime,
                      const shelf::scheduling::PostThinkingSampling& post_thinking) {
     const shelf::models::ModelInfo info = runtime.model_info();
     print_model_geometry(info);
-    if (std::getenv("SHELF_MEM_DEBUG") != nullptr) {
-        dump_mem_debug(runtime);
-    }
     auto result = shelf::engine::SpeculationRunner::run_dflash2(
         runtime, prompt_ids, max_new_tokens, dflash_config, dflash2_drafts, adaptive,
         dflash2_tree, dflash2_tree_extra, dflash2_tree_budget, sampling, post_thinking);

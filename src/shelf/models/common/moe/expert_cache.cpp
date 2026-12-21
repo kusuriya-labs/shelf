@@ -16,12 +16,6 @@ namespace {
 
 constexpr std::size_t kSwapBatch = 16u;
 
-std::uint32_t env_u32(const char* name, std::uint32_t fallback) {
-    const char* value = std::getenv(name);
-    if (value == nullptr || *value == '\0') return fallback;
-    return static_cast<std::uint32_t>(std::strtoul(value, nullptr, 10));
-}
-
 Status copy_async(void* dst, const void* src, std::size_t bytes, hipMemcpyKind kind,
                   hipStream_t stream, const char* what) {
     const hipError_t error = hipMemcpyAsync(dst, src, bytes, kind, stream);
@@ -61,19 +55,13 @@ ExpertCache::ExpertCache(const ExpertResidency& residency) : residency_(residenc
     vram_experts_ = residency_.vram_experts;
     host_experts_ = residency_.host_experts;
     experts_ = vram_experts_ + host_experts_;
-    const auto& mc = shelf::core::process_runtime_tuning().moe_cache;
-    budget_ = mc.swap_budget.value_or(env_u32("SHELF_MOE_CACHE_SWAP_BUDGET", 96u));
-    min_gain_ = std::max<std::uint32_t>(
-        mc.min_gain.value_or(env_u32("SHELF_MOE_CACHE_MIN_GAIN", 150u)), 100u);
-    rebalance_steps_ = std::max<std::uint32_t>(
-        mc.rebalance_steps.value_or(env_u32("SHELF_MOE_CACHE_REBALANCE_STEPS", 4u)), 1u);
-    rebalance_routes_ =
-        mc.rebalance_routes.value_or(env_u32("SHELF_MOE_CACHE_REBALANCE_ROUTES", 0u));
-    decay_at_ = std::max<std::uint32_t>(
-        mc.decay.value_or(env_u32("SHELF_MOE_CACHE_DECAY", 4096u)), 1u);
-    log_interval_ = std::max<std::uint32_t>(
-        mc.log_interval.value_or(env_u32("SHELF_MOE_CACHE_LOG_INTERVAL", 64u)), 1u);
-    oracle_ = mc.oracle.value_or(env_u32("SHELF_MOE_CACHE_ORACLE", 0u) != 0u);
+    budget_ = 96u;
+    min_gain_ = 150u;
+    rebalance_steps_ = 4u;
+    rebalance_routes_ = 0u;
+    decay_at_ = 4096u;
+    log_interval_ = 64u;
+    oracle_ = false;
     pcie_ = shelf::PcieBudget::from_env();
 
     stage_.resize(max_plane_count(residency_));

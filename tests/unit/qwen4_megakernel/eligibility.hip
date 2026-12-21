@@ -31,9 +31,6 @@ void test_eligibility_contract() {
     ctx.num_requests = 2u;
     ctx.num_decode_requests = 2u;
     check(shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=2 BatchDecode accepted");
-    setenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL", "0", 1);
-    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "B=2 disabled when batch env=0");
-    unsetenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL");
     ctx.actual_rows = 7u;
     ctx.num_requests = 7u;
     ctx.num_decode_requests = 7u;
@@ -162,10 +159,6 @@ void test_eligibility_contract() {
         check(shelf::qwen4::qwen4_35b_megakernel_eligible(vctx),
               "verify M=3 defer=1 accepted");
 
-        setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", "0", 1);
-        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(vctx),
-              "verify env=0 disables verify megakernel");
-        unsetenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL");
 
         vctx.actual_rows = 8u;
         check(shelf::qwen4::qwen4_35b_megakernel_eligible(vctx), "verify BF16 single M=8 accepted");

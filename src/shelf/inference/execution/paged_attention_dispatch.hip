@@ -361,21 +361,12 @@ PagedAttentionPlan plan_paged_attention(
     // visible range; with the model's fixed 512-block budget the density drops as the
     // context grows and the scattered 4-token blocks leave WMMA lanes idle (measured at
     // 65K: 21.7 s vs the sparse kernel's 12.9 s for the same prefill). Keep WMMA below the
-    // measured density crossover and the sparse kernel above it. SHELF_QSA_WMMA_PREFILL is
-    // a debug override: 0 forces sparse, 1/all forces the tiled path.
-    static const int wmma_prefill_mode = [] {
-        const char* env = std::getenv("SHELF_QSA_WMMA_PREFILL");
-        if (env == nullptr) return 0;
-        if (env[0] != '\0' && std::strcmp(env, "0") == 0) return -1;
-        return 1;
-    }();
+    // measured density crossover and the sparse kernel above it. Keep the density crossover fixed at kQsaSparsePrefillMinTokens.
     const bool tiled_masked_prefill =
         plan.use_prefill && args.common.block_mask != nullptr &&
         args.mask_covers_visible &&
         args.common.rows >= kMaskedPrefillMinRows &&
-        (wmma_prefill_mode > 0 ||
-         (wmma_prefill_mode == 0 &&
-          ctx.spec.max_visible_tokens < kQsaSparsePrefillMinTokens));
+        ctx.spec.max_visible_tokens < kQsaSparsePrefillMinTokens;
     // A masked prefill chunk below the tiled kernel's row floor cannot use the dense decode
     // path (it would ignore the mask), so the sparse kernel handles it.
     const bool masked_prefill_small =
@@ -941,9 +932,7 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
         out.use_prefill = plan.use_prefill;
         out.kv_dtype = a.kv_dtype;
         out.splits = plan.splits;
-        static const bool keep_dense_mask =
-            std::getenv("SHELF_DISABLE_QSA_DENSE_NO_MASK") != nullptr;
-        const bool drop_mask = plan.mask_all_visible && !keep_dense_mask;
+        const bool drop_mask = plan.mask_all_visible;
         if (plan.verify_tile) {
             if (a.common.block_mask != nullptr && !a.mask_covers_visible) {
                 return Status::invalid_state(
@@ -1006,8 +995,7 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
     if (!plan.optimized) return PhysicalResolveStatus::NotApplicable;
     out.optimized = true;
     out.kv_dtype = a.kv_dtype;
-    static const bool keep_dense_mask = std::getenv("SHELF_DISABLE_QSA_DENSE_NO_MASK") != nullptr;
-    const bool drop_mask = plan.mask_all_visible && !keep_dense_mask;
+    const bool drop_mask = plan.mask_all_visible;
 
     const uint32_t batch_prefill_min_rows =
         a.common.block_mask != nullptr ? kMaskedPrefillMinRows

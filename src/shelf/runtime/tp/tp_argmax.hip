@@ -128,13 +128,7 @@ uint32_t grid_for(std::size_t count, uint32_t threads) {
 
 }
 
-bool tp_argmax_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHELF_TP_ARGMAX");
-        return !value || std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
+bool tp_argmax_enabled() noexcept { return true; }
 
 bool tp_greedy_argmax_eligible(const TpGreedyProbe& probe) noexcept {
     return probe.temperature == 0.0f && probe.top_p == 1.0f && probe.min_p == 0.0f &&

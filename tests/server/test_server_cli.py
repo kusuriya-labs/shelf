@@ -53,23 +53,19 @@ def main() -> int:
         "--model-dir", "models/unused",
         "--device", "0",
         "--prefix-cache", "0",
-        "--prefix-cache-checkpoints", "6",
+        "--prefix-cache-max-entries", "6",
         "--prefix-cache-save-interval", "4096",
-        "--prefix-cache-strategy", "slot",
         "--prefix-cache-policy", "keep-all",
     ])
     argv = shelf_server.build_compute_argv(opts)
     checker.check("enabled-forwarded", value_of(argv, "--prefix-cache") == "0",
                   repr(value_of(argv, "--prefix-cache")))
-    checker.check("checkpoints-forwarded",
-                  value_of(argv, "--prefix-cache-checkpoints") == "6",
-                  repr(value_of(argv, "--prefix-cache-checkpoints")))
+    checker.check("max-entries-forwarded",
+                  value_of(argv, "--prefix-cache-max-entries") == "6",
+                  repr(value_of(argv, "--prefix-cache-max-entries")))
     checker.check("save-interval-forwarded",
                   value_of(argv, "--prefix-cache-save-interval") == "4096",
                   repr(value_of(argv, "--prefix-cache-save-interval")))
-    checker.check("strategy-forwarded",
-                  value_of(argv, "--prefix-cache-strategy") == "slot",
-                  repr(value_of(argv, "--prefix-cache-strategy")))
     checker.check("policy-forwarded",
                   value_of(argv, "--prefix-cache-policy") == "keep-all",
                   repr(value_of(argv, "--prefix-cache-policy")))
@@ -77,13 +73,13 @@ def main() -> int:
     auto_opts = shelf_server.parse_args([
         "--model-dir", "models/unused",
         "--device", "0",
-        "--prefix-cache-checkpoints", "auto",
+        "--prefix-cache-max-entries", "auto",
         "--prefix-cache-policy", "tip-only",
     ])
     auto_argv = shelf_server.build_compute_argv(auto_opts)
-    checker.check("checkpoints-auto-forwarded",
-                  value_of(auto_argv, "--prefix-cache-checkpoints") == "auto",
-                  repr(value_of(auto_argv, "--prefix-cache-checkpoints")))
+    checker.check("max-entries-auto-forwarded",
+                  value_of(auto_argv, "--prefix-cache-max-entries") == "auto",
+                  repr(value_of(auto_argv, "--prefix-cache-max-entries")))
     checker.check("policy-tip-only-forwarded",
                   value_of(auto_argv, "--prefix-cache-policy") == "tip-only",
                   repr(value_of(auto_argv, "--prefix-cache-policy")))
@@ -91,11 +87,11 @@ def main() -> int:
         try:
             shelf_server.parse_args([
                 "--model-dir", "models/unused",
-                "--prefix-cache-checkpoints", bad_cp,
+                "--prefix-cache-max-entries", bad_cp,
             ])
-            checker.check(f"checkpoints-reject-{bad_cp}", False, "accepted")
+            checker.check(f"max-entries-reject-{bad_cp}", False, "accepted")
         except SystemExit:
-            checker.check(f"checkpoints-reject-{bad_cp}", True)
+            checker.check(f"max-entries-reject-{bad_cp}", True)
     try:
         shelf_server.parse_args([
             "--model-dir", "models/unused",
@@ -185,12 +181,9 @@ def main() -> int:
     checker.check("default-enabled",
                   value_of(default_argv, "--prefix-cache") == "1",
                   repr(value_of(default_argv, "--prefix-cache")))
-    checker.check("default-strategy-radix",
-                  value_of(default_argv, "--prefix-cache-strategy") == "radix",
-                  repr(value_of(default_argv, "--prefix-cache-strategy")))
-    checker.check("default-checkpoints",
-                  value_of(default_argv, "--prefix-cache-checkpoints") == "auto",
-                  repr(value_of(default_argv, "--prefix-cache-checkpoints")))
+    checker.check("default-max-entries",
+                  value_of(default_argv, "--prefix-cache-max-entries") == "auto",
+                  repr(value_of(default_argv, "--prefix-cache-max-entries")))
     checker.check("default-policy",
                   value_of(default_argv, "--prefix-cache-policy") == "geometric",
                   repr(value_of(default_argv, "--prefix-cache-policy")))
@@ -204,25 +197,9 @@ def main() -> int:
         "--model-dir", "models/unused",
         "--device", "0",
         "--ngram",
-        "--ngram-drafts", "15",
-        "--ngram-min-match", "6",
-        "--ngram-max-match", "32",
-        "--ngram-stats", "1",
     ])
     ngram_argv = shelf_server.build_compute_argv(ngram_opts)
     checker.check("ngram-flag-forwarded", "--ngram" in ngram_argv, repr(ngram_argv))
-    checker.check("ngram-drafts-forwarded",
-                  value_of(ngram_argv, "--ngram-drafts") == "15",
-                  repr(value_of(ngram_argv, "--ngram-drafts")))
-    checker.check("ngram-min-match-forwarded",
-                  value_of(ngram_argv, "--ngram-min-match") == "6",
-                  repr(value_of(ngram_argv, "--ngram-min-match")))
-    checker.check("ngram-max-match-forwarded",
-                  value_of(ngram_argv, "--ngram-max-match") == "32",
-                  repr(value_of(ngram_argv, "--ngram-max-match")))
-    checker.check("ngram-stats-forwarded",
-                  value_of(ngram_argv, "--ngram-stats") == "1",
-                  repr(value_of(ngram_argv, "--ngram-stats")))
     no_ngram_opts = shelf_server.parse_args([
         "--model-dir", "models/unused",
         "--device", "0",
@@ -275,45 +252,7 @@ def main() -> int:
         checker.check(f"hy4-drafts-argv-{k}", value_of(shelf_server.build_compute_argv(opts), "--dfly-drafts") == str(k))
         checker.check(f"hy4-meta-{k}",
                       shelf_server.speculative_meta(opts) == {"method": "dfly2", "drafts": k, "adaptive": False})
-    old_env = os.environ.get("SHELF_HY4_DFLY_DRAFTS")
-    old_adaptive_env = os.environ.get("SHELF_HY4_DFLY_ADAPTIVE")
-    try:
-        os.environ["SHELF_HY4_DFLY_DRAFTS"] = "3"
-        os.environ["SHELF_HY4_DFLY_ADAPTIVE"] = "1"
-        env_opts = shelf_server.parse_args(["--model-dir", "body", "--placement", "owners.json", "--dfly-dir", "draft"])
-        checker.check("hy4-env-drafts", value_of(shelf_server.build_compute_argv(env_opts), "--dfly-drafts") == "3")
-        checker.check("hy4-env-adaptive-argv", "--dfly-adaptive" in shelf_server.build_compute_argv(env_opts))
-        checker.check("hy4-env-meta",
-                      shelf_server.speculative_meta(env_opts) == {"method": "dfly2", "drafts": 3, "adaptive": True})
-        os.environ["SHELF_HY4_DFLY_ADAPTIVE"] = "0"
-        cli_override_opts = shelf_server.parse_args([
-            "--model-dir", "body", "--placement", "owners.json", "--dfly-dir", "draft", "--dfly-adaptive",
-        ])
-        checker.check("hy4-cli-override-adaptive",
-                      shelf_server.speculative_meta(cli_override_opts) == {
-                          "method": "dfly2", "drafts": 3, "adaptive": True})
-        os.environ["SHELF_HY4_DFLY_ADAPTIVE"] = "2"
-        try:
-            shelf_server.parse_args(["--model-dir", "body", "--placement", "owners.json"])
-            checker.check("hy4-env-adaptive-reject-2", False)
-        except SystemExit:
-            checker.check("hy4-env-adaptive-reject-2", True)
-        os.environ["SHELF_HY4_DFLY_ADAPTIVE"] = "0"
-        os.environ["SHELF_HY4_DFLY_DRAFTS"] = "6"
-        try:
-            shelf_server.parse_args(["--model-dir", "body", "--placement", "owners.json"])
-            checker.check("hy4-env-reject-6", False)
-        except SystemExit:
-            checker.check("hy4-env-reject-6", True)
-    finally:
-        if old_env is None:
-            os.environ.pop("SHELF_HY4_DFLY_DRAFTS", None)
-        else:
-            os.environ["SHELF_HY4_DFLY_DRAFTS"] = old_env
-        if old_adaptive_env is None:
-            os.environ.pop("SHELF_HY4_DFLY_ADAPTIVE", None)
-        else:
-            os.environ["SHELF_HY4_DFLY_ADAPTIVE"] = old_adaptive_env
+
     for bad in ("0", "1", "6", "-1", "abc"):
         try:
             shelf_server.parse_args(["--model-dir", "body", "--placement", "owners.json", "--dfly-drafts", bad])
@@ -327,19 +266,7 @@ def main() -> int:
     ])
     checker.check("hy4-prefix-cache-off",
                   value_of(shelf_server.build_compute_argv(hy4_pc_off), "--prefix-cache") == "0")
-    hy4_strat_off = shelf_server.parse_args([
-        "--model-dir", "body", "--placement", "owners.json", "--prefix-cache-strategy", "off",
-    ])
-    checker.check("hy4-strategy-off",
-                  value_of(shelf_server.build_compute_argv(hy4_strat_off), "--prefix-cache") == "0")
-    qwen_strat_off = shelf_server.parse_args([
-        "--model-dir", "models/unused", "--device", "0", "--prefix-cache-strategy", "off",
-    ])
-    qwen_strat_off_argv = shelf_server.build_compute_argv(qwen_strat_off)
-    checker.check("qwen-strategy-off-disables-cache",
-                  value_of(qwen_strat_off_argv, "--prefix-cache") == "0")
-    checker.check("qwen-strategy-off-compute-strategy",
-                  value_of(qwen_strat_off_argv, "--prefix-cache-strategy") == "radix")
+
     hy4_opts = shelf_server.parse_args([
         "--model-dir", "body", "--placement", "owners.json", "--kv-pool-tokens", "65536",
         "--prefill-decode-interval", "2",
@@ -422,15 +349,11 @@ def main() -> int:
         (["--no-dflash2-adaptive"], "--no-dflash2-adaptive requires --dflash2-model-dir"),
         (["--dflash2-model-dir", "draft", "--dflash2-adaptive", "--no-dflash2-adaptive"],
          "--dflash2-adaptive and --no-dflash2-adaptive are mutually exclusive"),
-        (["--ngram", "--ngram-min-match", "1"], "--ngram-min-match must be between 2 and 32768"),
-        (["--ngram", "--ngram-min-match", "10", "--ngram-max-match", "5"],
-         "--ngram-max-match must be >= --ngram-min-match"),
-        (["--loop-cd-alpha", "2.1"], "--loop-cd-alpha must be finite and <= 2 (negative selects auto)"),
         (["--tensor-parallel", "2", "--device", "0,0"], "--device entries must be unique: 0,0"),
         (["--data-parallel", "0"], "--data-parallel must be >= 1"),
-        (["--dp", "2", "--device", "0,00"], "--device entries must be unique: 0,00"),
-        (["--dp", "2", "--device", "0,,1"], "bad --device: 0,,1"),
-        (["--dp", "-1"], "--data-parallel must be >= 1"),
+        (["--data-parallel", "2", "--device", "0,00"], "--device entries must be unique: 0,00"),
+        (["--data-parallel", "2", "--device", "0,,1"], "bad --device: 0,,1"),
+        (["--data-parallel", "-1"], "--data-parallel must be >= 1"),
         (["--data-parallel", "2", "--tensor-parallel", "2", "--device", "0,1,2"],
          "--device expects 4 entries for --data-parallel 2 * "
          "--tensor-parallel 2, got 3"),
@@ -464,10 +387,10 @@ def main() -> int:
     checker.check("dp2-tp2-spec-budget", all(
         value_of(argv, "--spec-verify-budget") == "64" and
         value_of(argv, "--spec-budget-policy") == "concentrate" for argv in dp_tp2_argvs))
-    check_cli_error(checker, ["--dp", "2", "--spec-verify-budget", "8193"],
+    check_cli_error(checker, ["--data-parallel", "2", "--spec-verify-budget", "8193"],
                     "--spec-verify-budget must be between 0 and 8192")
 
-    args = ["--model-dir", "models/unused", "--dp", "2", "--tp", "2",
+    args = ["--model-dir", "models/unused", "--data-parallel", "2", "--tensor-parallel", "2",
             "--prefix-cache", "0", "--dflash2-model-dir", "models/draft"]
     replicas = shelf_server.build_replica_compute_argvs(shelf_server.parse_args(args))
     checker.check("dp-tp-devices",
@@ -488,7 +411,7 @@ def main() -> int:
 
     dp4_auto = shelf_server.parse_args([
         "--model-dir", "models/unused",
-        "--dp", "4",
+        "--data-parallel", "4",
     ])
     dp4_argvs = shelf_server.build_replica_compute_argvs(dp4_auto)
     checker.check("dp4-auto-devices", dp4_auto.device == "0,1,2,3", repr(dp4_auto.device))
@@ -567,21 +490,15 @@ def main() -> int:
     kv_l2_opts = shelf_server.parse_args([
         "--model-dir", "models/unused", "--device", "0",
         "--kv-vram-tokens", "262144",
-        "--kv-vram-sink-tokens", "1024",
         "--kv-l2-cache-mb", "64",
     ])
     kv_l2_argv = shelf_server.build_compute_argv(kv_l2_opts)
     checker.check("kv-vram-tokens-forwarded",
                   value_of(kv_l2_argv, "--kv-vram-tokens") == "262144", repr(kv_l2_argv))
-    checker.check("kv-vram-sink-tokens-forwarded",
-                  value_of(kv_l2_argv, "--kv-vram-sink-tokens") == "1024", repr(kv_l2_argv))
     checker.check("kv-l2-cache-mb-forwarded",
                   value_of(kv_l2_argv, "--kv-l2-cache-mb") == "64", repr(kv_l2_argv))
     kv_l2_default_argv = shelf_server.build_compute_argv(
         shelf_server.parse_args(["--model-dir", "models/unused", "--device", "0"]))
-    with patch.dict(os.environ, {"SHELF_KV_L2_CACHE_MB": "0"}):
-        env_opts = shelf_server.parse_args(["--model-dir", "models/unused"])
-        checker.check("kv-l2-cache-mb-env", env_opts.kv_l2_cache_mb == "0", repr(env_opts.kv_l2_cache_mb))
     checker.check("kv-l2-cache-mb-default-auto",
                   value_of(kv_l2_default_argv, "--kv-l2-cache-mb") == "auto",
                   repr(kv_l2_default_argv))
@@ -589,32 +506,21 @@ def main() -> int:
     kv_tier_opts = shelf_server.parse_args([
         "--model-dir", "models/unused", "--device", "0",
         "--kv-tier-dir", "/tmp/shelf_kv_tier_test",
-        "--kv-tier-l2-mib", "2048",
-        "--kv-tier-l3-mib", "16384",
     ])
     kv_tier_argv = shelf_server.build_compute_argv(kv_tier_opts)
     checker.check("kv-tier-dir-forwarded",
                   value_of(kv_tier_argv, "--kv-tier-dir") == "/tmp/shelf_kv_tier_test", repr(kv_tier_argv))
-    checker.check("kv-tier-l2-mib-forwarded",
-                  value_of(kv_tier_argv, "--kv-tier-l2-mib") == "2048", repr(kv_tier_argv))
-    checker.check("kv-tier-l3-mib-forwarded",
-                  value_of(kv_tier_argv, "--kv-tier-l3-mib") == "16384", repr(kv_tier_argv))
     for bad_args, expected_err in (
         (["--kv-tier-dir", ""], "--kv-tier-dir must be a non-empty path"),
-        (["--dp", "9999999999"], "parallel width exceeds the number of distinct --device entries"),
+        (["--data-parallel", "9999999999"], "parallel width exceeds the number of distinct --device entries"),
         (["--device", "65536"], "--device entries must be between 0 and 65535"),
-        (["--kv-tier-l2-mib", "4"], "--kv-tier-l2-mib / --kv-tier-l3-mib require --kv-tier-dir"),
-        (["--kv-tier-dir", "tier", "--kv-tier-l3-mib", str(1 << 43)],
-         "kv-tier capacity exceeds the signed 64-bit byte range"),
-        (["--kv-tier-l2-mib", "0"], "--kv-tier-l2-mib must be >= 1"),
-        (["--kv-tier-l3-mib", "0"], "--kv-tier-l3-mib must be >= 1"),
         (["--kv-tier-dir", "/tmp/tier", "--prefix-cache", "0"], "--kv-tier-dir requires --prefix-cache 1"),
-        (["--kv-tier-dir", "/tmp/tier", "--tp", "2", "--device", "0,1"],
+        (["--kv-tier-dir", "/tmp/tier", "--tensor-parallel", "2", "--device", "0,1"],
          "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1)"),
-        (["--kv-tier-dir", "/tmp/tier", "--dp", "2", "--device", "0,1"],
+        (["--kv-tier-dir", "/tmp/tier", "--data-parallel", "2", "--device", "0,1"],
          "--kv-tier-dir requires single-rank single-replica execution (--data-parallel 1, --tensor-parallel 1)"),
         (["--placement", "owners.json", "--kv-tier-dir", "/tmp/tier"],
-         "Hy4-flash は --kv-tier-* に対応していません"),
+         "Hy4-flash は --kv-tier-dir に対応していません"),
         (["--mtp", "--mtp-drafts", "0"], "--mtp and --mtp-drafts 0 are mutually exclusive"),
         (["--no-mtp", "--mtp-drafts", "2"], "--no-mtp and --mtp-drafts > 0 are mutually exclusive"),
     ):
@@ -650,7 +556,7 @@ def main() -> int:
                           "method": "mtp", "drafts": 2, "ngram": False, "c1_auto_drafts": 4, "c1_dyn_k": True},
                       repr(shelf_server.speculative_meta(mtp_q4_no_ngram, q4_caps_no_ngram)))
         mtp_tp2 = shelf_server.parse_args([
-            "--model-dir", model_dir, "--mtp", "--tp", "2", "--device", "0,1",
+            "--model-dir", model_dir, "--mtp", "--tensor-parallel", "2", "--device", "0,1",
         ])
         q4_caps_tp2 = ComputeCapabilities(
             spec_mode="mtp", mtp_enabled=True, mtp_drafts=2, ngram_enabled=False,
@@ -659,7 +565,7 @@ def main() -> int:
                       shelf_server.speculative_meta(mtp_tp2, q4_caps_tp2) == {"method": "mtp", "drafts": 2, "ngram": False},
                       repr(shelf_server.speculative_meta(mtp_tp2, q4_caps_tp2)))
         mtp_tp2_ngram = shelf_server.parse_args([
-            "--model-dir", model_dir, "--mtp", "--tp", "2", "--device", "0,1", "--ngram",
+            "--model-dir", model_dir, "--mtp", "--tensor-parallel", "2", "--device", "0,1", "--ngram",
         ])
         q4_caps_tp2_ng = ComputeCapabilities(
             spec_mode="mtp", mtp_enabled=True, mtp_drafts=2, ngram_enabled=True,
@@ -680,7 +586,7 @@ def main() -> int:
                   value_of(shelf_server.build_compute_argv(hy4_dev_single), "--device") == "2",
                   repr(shelf_server.build_compute_argv(hy4_dev_single)))
     hy4_dev_tp2 = shelf_server.parse_args([
-        "--model-dir", "body", "--placement", "owners.json", "--tp", "2", "--device", "2,3",
+        "--model-dir", "body", "--placement", "owners.json", "--tensor-parallel", "2", "--device", "2,3",
     ])
     checker.check("hy4-device-tp2-forwarded",
                   value_of(shelf_server.build_compute_argv(hy4_dev_tp2), "--device") == "2,3",

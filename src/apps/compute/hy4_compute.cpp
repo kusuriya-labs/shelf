@@ -59,25 +59,6 @@ void reply_stats(const Residency &gpu, size_t active, size_t queued, size_t draf
     reply(event);
 }
 
-std::array<unsigned long long, 2> page_faults() {
-    std::ifstream file("/proc/self/stat");
-    std::string line, field;
-    if (!std::getline(file, line))
-        throw std::runtime_error("/proc/self/stat を取得できません");
-    auto close = line.rfind(')');
-    if (close == std::string::npos)
-        throw std::runtime_error("/proc/self/stat の形式が不正です");
-    std::istringstream stream(line.substr(close + 1));
-    std::array<unsigned long long, 2> faults{};
-    for (int i = 3; i <= 12; ++i) {
-        if (!(stream >> field))
-            throw std::runtime_error("/proc/self/stat の項目が不足しています");
-        if (i == 10) faults[0] = std::stoull(field);
-        if (i == 12) faults[1] = std::stoull(field);
-    }
-    return faults;
-}
-
 void validate_hy4_serve_request(const Json &request, bool &ignore_eos) {
     if (request.at("op") != "generate")
         throw std::invalid_argument("Hy4 の生成経路が対応していない指定です");
@@ -174,13 +155,6 @@ void serve(Residency &gpu, int chunk, bool prefix_cache, bool kv_dtype_auto, boo
             fprintf(stderr, "hy4_request=%d input=%zu limit=%d temperature=%.3f top_p=%.3f top_k=%d ignore_eos=%d\n",
                     id, ids.size(), count, temp, request.value("top_p", 1.f), request.value("top_k", 0),
                     static_cast<int>(ignore_eos));
-            const auto profile = std::getenv("SHELF_HY4_PROFILE_ENGRAM");
-            bool profiling = profile && std::string_view(profile) == "1";
-            std::array<unsigned long long, 2> before{};
-            if (profiling) {
-                gpu.model.report_engram_residency("request_before");
-                before = page_faults();
-            }
             Hy4DflyStats dfly_stats{gpu.draft_tokens, 0, 0, 0};
             size_t restored = 0;
             auto result = generate(gpu, ids, count, chunk, temp, request.value("seed", uint64_t{}), {},
@@ -189,12 +163,6 @@ void serve(Residency &gpu, int chunk, bool prefix_cache, bool kv_dtype_auto, boo
             last_request = dfly_stats;
             total_draft_rounds += dfly_stats.draft_rounds;
             total_k_switches += dfly_stats.k_switches;
-            if (profiling) {
-                auto after = page_faults();
-                fprintf(stderr, "hy4_faults request=%d minor=%llu major=%llu\n", id,
-                        after[0] - before[0], after[1] - before[1]);
-                gpu.model.report_engram_residency("request_after");
-            }
             reply({{"event", "done"}, {"request_id", id}, {"generated_ids", result},
                    {"prompt_tokens", ids.size()}, {"restored_tokens", restored},
                    {"prefill_tokens", ids.size() - restored}, {"cache_checkpoint_tokens", 0},
@@ -333,10 +301,7 @@ void print_hy4_usage(bool all) {
         {"--moe-host-experts N", "routed experts kept in host memory", shelf::app::CliHelpTier::Advanced},
         {"--prefill-decode-interval N", "prioritize decode after N consecutive prefills", shelf::app::CliHelpTier::Advanced},
         {"--spec-budget-policy MODE", "auto | concentrate | balanced", shelf::app::CliHelpTier::Advanced},
-        {"--batch-input-files PATH1,PATH2,...", "batch prompt token ID files", shelf::app::CliHelpTier::Advanced},
-        {"--batch-max-new-tokens N1,N2,...", "per-input generated token limits", shelf::app::CliHelpTier::Advanced},
         {"--repeats N", "generation repeats", shelf::app::CliHelpTier::Advanced},
-        {"--batch-size N", "batch size", shelf::app::CliHelpTier::Advanced},
         {"--no-mtp", "disable MTP drafting", shelf::app::CliHelpTier::Advanced},
         {"--mtp-drafts 0", "disable automatic MTP drafting (only 0 is supported)", shelf::app::CliHelpTier::Advanced},
         {"--presence-penalty P", "presence penalty (only 0 is supported)", shelf::app::CliHelpTier::Advanced},
@@ -361,13 +326,12 @@ int compute(int argc, char **argv) {
         bool mtp_auto = true;
         size_t kv_pool_tokens = 0;
         Path input, logits_file;
-        int count = 32, chunk = 64, repeats = 1, tp = 1, batch_size = 1, max_concurrent = 1,
+        int count = 32, chunk = 64, repeats = 1, tp = 1, max_concurrent = 1,
             dfly_drafts = 0, prefix_cache = 1, prefill_decode_interval = -1, moe_host_experts = 0;
         bool tp_explicit = false, parallel_auto = false, resolve_only = false;
         uint32_t spec_verify_budget = 0;
         runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
         bool dfly_adaptive = false, moe_cpu = false;
-        std::string batch_files, batch_counts;
         std::vector<int> devices;
         float temperature = 0;
         uint64_t seed = 0;
@@ -455,10 +419,6 @@ int compute(int argc, char **argv) {
                     throw std::runtime_error("乱数 seed が不正です");
             } else if (key == "--dump-logits")
                 logits_file = value;
-            else if (key == "--batch-input-files")
-                batch_files = value;
-            else if (key == "--batch-max-new-tokens")
-                batch_counts = value;
             else if (key == "--input-ids-file")
                 input = value;
             else if (key == "--device") {
@@ -473,9 +433,9 @@ int compute(int argc, char **argv) {
                 if (p != value.data() + value.size() || err != std::errc{} || tp < 1 || tp > 4)
                     throw std::runtime_error("TP の値が不正です");
                 tp_explicit = true;
-            } else if (key == "--max-new-tokens" || key == "--chunk" || key == "--repeats" || key == "--batch-size" || key == "--max-concurrent-requests") {
+            } else if (key == "--max-new-tokens" || key == "--chunk" || key == "--repeats" || key == "--max-concurrent-requests") {
                 auto &dest = key == "--chunk" ? chunk : key == "--repeats" ? repeats :
-                             key == "--batch-size" ? batch_size : key == "--max-concurrent-requests" ? max_concurrent : count;
+                             key == "--max-concurrent-requests" ? max_concurrent : count;
                 auto [p, err] = std::from_chars(value.data(), value.data() + value.size(), dest);
                 if (p != value.data() + value.size() || err != std::errc{} || dest <= 0)
                     throw std::runtime_error("長さが不正です");
@@ -525,11 +485,11 @@ int compute(int argc, char **argv) {
             throw std::runtime_error("未知の動作です");
         if (!resolve_only && (model.empty() || engram.empty()))
             throw std::runtime_error("重みと Engram が必要です");
-        if (batch_size > 32 || max_concurrent > 32 || (max_concurrent != 1 && mode != "serve" && mode != "reserve"))
+        if (max_concurrent > 32 || (max_concurrent != 1 && mode != "serve" && mode != "reserve"))
             throw std::invalid_argument("スロット数または動作の指定が不正です");
         dfly_drafts = Residency::resolve_draft_tokens(dfly_drafts);
         dfly_adaptive = Residency::resolve_adaptive_draft(dfly_adaptive);
-        const int slots = mode == "generate" ? batch_size : max_concurrent;
+        const int slots = mode == "generate" ? 1 : max_concurrent;
         int visible = 0;
         if (resolve_only && devices.empty())
             throw std::runtime_error("--resolve-parallel には --device が必要です");
@@ -576,50 +536,16 @@ int compute(int argc, char **argv) {
                checkpoint.bytes[1], checkpoint.bytes[2], checkpoint.bytes[3]);
         if (mode == "inspect")
             return 0;
-        std::vector<std::vector<int>> prompts;
-        std::vector<int> counts;
-        auto split = [](const std::string &value) {
-            std::vector<std::string> parts;
-            std::istringstream stream(value);
-            std::string part;
-            while (std::getline(stream, part, ',')) {
-                if (part.empty()) throw std::invalid_argument("バッチ指定に空の項目があります");
-                parts.push_back(part);
-            }
-            if (!value.empty() && value.back() == ',') throw std::invalid_argument("バッチ指定に空の項目があります");
-            return parts;
-        };
+        std::vector<int> prompt;
         if (mode == "generate") {
-            if (!batch_files.empty()) {
-                for (const auto &file : split(batch_files)) prompts.push_back(io::read_input_ids(file));
-                if (batch_size != 1 && size_t(batch_size) != prompts.size())
-                    throw std::invalid_argument("バッチサイズと入力ファイル数が一致しません");
-                batch_size = int(prompts.size());
-                if (batch_size > 32) throw std::invalid_argument("バッチの上限は 32 です");
-            } else {
-                prompts.assign(batch_size, io::read_input_ids(input.string()));
-            }
-            counts.assign(batch_size, count);
-            if (!batch_counts.empty()) {
-                auto parts = split(batch_counts);
-                if (parts.size() != counts.size()) throw std::invalid_argument("バッチの生成長数が一致しません");
-                for (size_t i = 0; i < parts.size(); ++i) {
-                    auto [p, err] = std::from_chars(parts[i].data(), parts[i].data() + parts[i].size(), counts[i]);
-                    if (err != std::errc{} || p != parts[i].data() + parts[i].size() || counts[i] <= 0)
-                        throw std::invalid_argument("バッチの生成長が不正です");
-                }
-            }
-            if (batch_size > 1 && !logits_file.empty())
-                throw std::invalid_argument("バッチ生成では logits 出力を使用できません");
-            for (size_t i = 0; i < prompts.size(); ++i)
-                if (prompts[i].empty() || prompts[i].size() + counts[i] > tokens || tokens > 1048576 ||
-                    chunk > max_prefill_chunk || std::any_of(prompts[i].begin(), prompts[i].end(),
-                    [](int id) { return id < 0 || id >= 120832; }))
-                    throw std::runtime_error("入力列または生成長が不正です");
-        } else if (batch_size != 1 || !batch_files.empty() || !batch_counts.empty())
-            throw std::invalid_argument("バッチ指定は generate 専用です");
+            prompt = io::read_input_ids(input.string());
+            if (prompt.empty() || prompt.size() + size_t(count) > tokens || tokens > 1048576 ||
+                chunk > max_prefill_chunk || std::any_of(prompt.begin(), prompt.end(),
+                [](int id) { return id < 0 || id >= 120832; }))
+                throw std::runtime_error("入力列または生成長が不正です");
+        }
         for (;;) {
-            Residency gpu(checkpoint, tokens, mode == "generate" ? batch_size : max_concurrent, kv_pool_tokens,
+            Residency gpu(checkpoint, tokens, slots, kv_pool_tokens,
                           dfly_drafts, dfly_adaptive, tokens_auto);
             gpu.spec_verify_budget = spec_verify_budget;
             gpu.spec_budget_policy = spec_budget_policy;
@@ -628,44 +554,18 @@ int compute(int argc, char **argv) {
                 if (!status.ok())
                     throw std::runtime_error(status.message());
                 tokens = gpu.tokens;
-                for (size_t i = 0; i < prompts.size(); ++i) {
-                    if (prompts[i].size() + counts[i] > tokens)
-                        throw std::invalid_argument("入力と生成の合計が確定した予約長を超えています");
-                }
+                if (mode == "generate" && prompt.size() + size_t(count) > tokens)
+                    throw std::invalid_argument("入力と生成の合計が確定した予約長を超えています");
                 if (mode == "serve") {
                     gpu.upload();
-                    auto populate = std::getenv("SHELF_HY4_ENGRAM_POPULATE");
-                    auto locked = std::getenv("SHELF_HY4_ENGRAM_MLOCK");
-                    bool lock = locked && std::string_view(locked) == "1";
-                    if (lock && populate && std::string_view(populate) == "0")
-                        throw std::invalid_argument("Engram の読み込みを無効にしたまま固定できません");
-                    if (populate ? std::string_view(populate) != "0" : (lock || checkpoint.host_experts == 0))
-                        checkpoint.populate_engram(lock);
-                    if (auto profile = std::getenv("SHELF_HY4_PROFILE_ENGRAM");
-                        profile && std::string_view(profile) == "1")
-                        checkpoint.report_engram_residency("ready");
+                    if (checkpoint.host_experts == 0)
+                        checkpoint.populate_engram(false);
                     if (max_concurrent == 1) serve(gpu, chunk, prefix_cache != 0, kv_dtype_auto, tokens_auto, mtp_auto);
                     else serve_batch(gpu, chunk, prefix_cache != 0, prefill_decode_interval, kv_dtype_auto, tokens_auto, mtp_auto);
                 } else if (mode == "generate") {
                     gpu.upload();
-                    auto populate = std::getenv("SHELF_HY4_ENGRAM_POPULATE");
-                    if (populate && std::string_view(populate) == "1")
-                        checkpoint.populate_engram(false);
                     for (int pass = 0; pass < repeats; ++pass) {
-                        if (batch_size > 1) {
-                            Hy4BatchOptions batch_opts{chunk, temperature, seed};
-                            batch_opts.spec_verify_budget = spec_verify_budget;
-                            batch_opts.spec_budget_policy = spec_budget_policy;
-                            auto results = generate_batch(gpu, prompts, counts, batch_opts);
-                            for (size_t slot = 0; slot < results.size(); ++slot) {
-                                printf("GENERATED_IDS[%zu]=", slot);
-                                for (size_t i = 0; i < results[slot].size(); ++i)
-                                    printf("%s%d", i ? "," : "", results[slot][i]);
-                                puts("");
-                            }
-                            continue;
-                        }
-                        auto result = generate(gpu, prompts.front(), counts.front(), chunk, temperature, seed, pass ? Path{} : logits_file);
+                        auto result = generate(gpu, prompt, count, chunk, temperature, seed, pass ? Path{} : logits_file);
                         printf("GENERATED_IDS=");
                         for (size_t i = 0; i < result.size(); ++i)
                             printf("%s%d", i ? "," : "", result[i]);

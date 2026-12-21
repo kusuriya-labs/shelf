@@ -4,8 +4,6 @@
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/inference/execution/kv_calib_dump.h>
-#include <shelf/inference/execution/linear_input_dump.h>
 #include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
 #include <shelf/inference/execution/qsa_dispatch.h>
@@ -162,30 +160,7 @@ Result<HostResolvedValue> resolve_host_value(
     return out;
 }
 
-namespace {
-const bool g_op_dump_enabled = [] {
-    const char* e = std::getenv("SHELF_OP_DUMP");
-    return e != nullptr && e[0] != '\0';
-}();
-const bool g_op_sync_enabled = [] {
-    const char* e = std::getenv("SHELF_OP_SYNC");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
-}();
-const bool g_op_fallback_debug_enabled = [] {
-    const char* e = std::getenv("SHELF_OP_FALLBACK_DEBUG");
-    return e != nullptr && e[0] != '\0';
-}();
-struct OpDumpTimer {
-    std::chrono::steady_clock::time_point t0;
-    const ::shelf::runtime::KernelId id;
-    explicit OpDumpTimer(::shelf::runtime::KernelId k) : t0(std::chrono::steady_clock::now()), id(k) {}
-    ~OpDumpTimer() {
-        if (!g_op_dump_enabled) return;
-        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "OPDUMP %s %.4f\n", ::shelf::runtime::kernel_to_name(id), ms);
-    }
-};
-}
+
 
 // A dispatch whose values live in the grouped row domain has no correctness path: the
 // interpreter counts rows in tokens, so it would process part of a group plane and leave
@@ -304,7 +279,7 @@ Status launch_host_binding(
             "sequence-parallel dispatch fell back to correctness interpreter",
             __FILE__, __LINE__);
     }
-    const bool sync_each_op = g_op_dump_enabled || g_op_sync_enabled;
+    constexpr bool sync_each_op = false;
     if (ctx.batch_context == nullptr)
         return Status::invalid_state("batch context not bound", __FILE__, __LINE__);
     if (ctx.scratch == nullptr || ctx.scratch_floats < 2048)
@@ -464,7 +439,7 @@ Status record_value_trace(const ::shelf::runtime::Program& program, std::size_t 
 
 bool greedy_argmax_allowed(const HostExecutionContext& ctx) {
     if (!::shelf::runtime::tp_argmax_enabled() || ::shelf::runtime::logit_bias_enabled() ||
-        !ctx.sampled_ids_only || ctx.value_trace || g_op_dump_enabled || ctx.actual_outputs == 0u ||
+        !ctx.sampled_ids_only || ctx.value_trace || ctx.actual_outputs == 0u ||
         ctx.actual_sampled_outputs != ctx.actual_outputs || ctx.staged_requests == nullptr || ctx.staged_request_count == 0u)
         return false;
     for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
@@ -727,28 +702,6 @@ static Result<DispatchStepResult> launch_single_dispatch(
             "3D M-RoPE requires optimized rope dispatch",
             __FILE__, __LINE__);
     }
-    if (g_op_fallback_debug_enabled) {
-        std::fprintf(stderr, "FALLBACK op %zu %s rows=%u io=", i,
-                     ::shelf::runtime::kernel_to_name(binding.kernel_id), domain.rows);
-        const uint32_t slots = binding.input_count + binding.output_count;
-        for (uint32_t o = 0u; o < slots; ++o) {
-            const uint32_t slot = o < binding.input_count
-                                      ? binding.input_slots[o]
-                                      : binding.output_slots[o - binding.input_count];
-            const Result<HostResolvedValue> v =
-                resolve_host_value(program, ::shelf::runtime::ValueId{slot}, ctx);
-            if (!v.ok()) {
-                std::fprintf(stderr, " v%u(?)", slot);
-                continue;
-            }
-            std::fprintf(stderr, " v%u(f%u,dt%u,dom%u,s%u)", slot,
-                         v.value().feature_count, static_cast<unsigned>(v.value().dtype),
-                         static_cast<unsigned>(v.value().row_domain), v.value().row_stride);
-        }
-        if (binding.weight_index != ::shelf::runtime::kNoWeight)
-            std::fprintf(stderr, "  w=%u", binding.weight_index);
-        std::fprintf(stderr, "\n");
-    }
     Status st = launch_host_binding(binding, program, ctx, stream);
     if (!st.ok()) return st;
     record_fallback_dispatch(binding.kernel_id, domain.rows);
@@ -792,7 +745,7 @@ Status execute_program_range(
     auto mode_result = read_kernel_mode();
     if (!mode_result.ok()) return mode_result.status();
     const KernelMode mode = mode_result.value();
-    const bool sync_each_op = g_op_dump_enabled || g_op_sync_enabled;
+    constexpr bool sync_each_op = false;
     size_t i = begin;
     while (i < end) {
         if (i == ctx.argmax_skip_dispatch) {
@@ -825,23 +778,7 @@ Status execute_program_range(
                 const uint32_t rows = probe_rows(v, ctx);
                 if (v.ptr == nullptr || rows != ov.rows || v.feature_count != ov.hidden ||
                     v.row_stride != ov.hidden) {
-                    if (std::getenv("SHELF_LAYER_INPUT_DEBUG") != nullptr) {
-                        std::fprintf(stderr,
-                                     "OVERRIDE skip id=%u rows=%u stride=%u feat=%u\n",
-                                     ov.value_id.id, rows, v.row_stride, v.feature_count);
-                    }
                     continue;
-                }
-                if (std::getenv("SHELF_LAYER_INPUT_DEBUG") != nullptr) {
-                    const auto* spec = program.find_value(ov.value_id);
-                    std::fprintf(stderr,
-                                 "OVERRIDE id=%u ptr=%p off=%llu rows=%u stride=%u "
-                                 "feat=%u i=%zu begin=%zu\n",
-                                 ov.value_id.id, v.ptr,
-                                 spec != nullptr
-                                     ? static_cast<unsigned long long>(spec->offset)
-                                     : 0ull,
-                                 rows, v.row_stride, v.feature_count, i, begin);
                 }
                 const std::size_t bytes =
                     static_cast<std::size_t>(ov.rows) * ov.hidden * sizeof(std::uint16_t);
@@ -852,9 +789,6 @@ Status execute_program_range(
                 }
             }
         }
-        kv_calib_dump_maybe(program, i, ctx, stream);
-        linear_input_dump_maybe(program, i, ctx, stream);
-        OpDumpTimer op_timer(binding.kernel_id);
         const bool sem_on = semantic_timing_enabled();
         const uint32_t sem_seq = sem_on ? semantic_timing_start(stream) : 0xFFFFFFFFu;
         const uint32_t binding_as_kid = static_cast<uint32_t>(binding.kernel_id);
@@ -1074,12 +1008,7 @@ TpSegmentGraphKey tp_segment_graph_key(const ::shelf::runtime::Program& program,
     return key;
 }
 
-static uint32_t tp_graph_capture_budget() {
-    const char* env = std::getenv("SHELF_TP_GRAPH_CAPTURE_BUDGET");
-    if (env == nullptr || env[0] == '\0') return 1024u;
-    const long value = std::strtol(env, nullptr, 10);
-    return value <= 0 ? 0u : static_cast<uint32_t>(value);
-}
+static constexpr uint32_t tp_graph_capture_budget() { return 1024u; }
 
 static void tp_graph_note_run(TpSegmentGraphCache& cache,
                               const ::shelf::runtime::Program& program,
@@ -1152,7 +1081,7 @@ static Status execute_tp_segment(const ::shelf::runtime::Program& program,
         ctx.tp_graph_policy == TpGraphPolicy::Disabled)
         return execute_program_range(program, ctx, stream, begin, end);
     TpSegmentGraphSlot& slot = cache->slots[segment_index];
-    static const bool graph_debug = std::getenv("SHELF_TP_GRAPH_DEBUG") != nullptr;
+    constexpr bool graph_debug = false;
     const TpSegmentGraphKey& key = cache->run_key;
     if (slot.valid && !(slot.key == key))
         return execute_program_range(program, ctx, stream, begin, end);
@@ -1241,11 +1170,7 @@ static Result<bool> bind_tp_rmsnorm(const ::shelf::runtime::Program& program,
                                     HostExecutionContext& ctx,
                                     const ::shelf::runtime::TpProgramSegment& segment,
                                     ::shelf::runtime::TpSumTarget& target) {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHELF_TP_FUSE_RMSNORM");
-        return env == nullptr || std::strcmp(env, "0") != 0;
-    }();
-    if (!enabled || target.dtype != ::shelf::runtime::ValueDType::BF16 ||
+    if (target.dtype != ::shelf::runtime::ValueDType::BF16 ||
         !target.hidden || !target.hc || segment.fusion_norm_dispatch >= program.dispatches.size())
         return false;
     PhysicalRmsNormLaunch norm{};
@@ -1277,17 +1202,10 @@ static Result<bool> try_bind_tp_moe_combine(
     uint32_t producer_begin,
     uint32_t& run_end,
     ::shelf::runtime::TpSumTarget& target) {
-    static const bool dump_or_sync =
-        std::getenv("SHELF_OP_DUMP") != nullptr ||
-        std::getenv("SHELF_OP_SYNC") != nullptr ||
-        std::getenv("SHELF_LINEAR_INPUT_DUMP") != nullptr;
     const bool oneshot_ok = active_barrier != nullptr && active_barrier->supports_fused_moe_oneshot();
-    const char* fuse_dc_env = std::getenv("SHELF_MOE_DOWN_COMBINE_FUSE");
-    const bool fuse_dc_on =
-        fuse_dc_env == nullptr || fuse_dc_env[0] == '\0' || fuse_dc_env[0] != '0';
-    const bool twoshot_ok = !ctx.capturing_graph && fuse_dc_on && active_barrier != nullptr &&
+    const bool twoshot_ok = !ctx.capturing_graph && active_barrier != nullptr &&
                             active_barrier->supports_fused_moe_twoshot();
-    if (dump_or_sync || (!oneshot_ok && !twoshot_ok) ||
+    if ((!oneshot_ok && !twoshot_ok) ||
         segment.producer_moe_combine_dispatch == UINT32_MAX ||
         segment.combine_local_cols != 0u ||
         ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
@@ -1404,13 +1322,7 @@ static Result<bool> try_bind_tp_moe_combine(
 }
 
 #ifdef SHELF_HIP_GRAPH
-static bool tp_continuous_graph_enabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHELF_TP_CONTINUOUS_GRAPH");
-        return env == nullptr || env[0] == '\0' || env[0] != '0';
-    }();
-    return enabled;
-}
+static constexpr bool tp_continuous_graph_enabled() { return true; }
 
 static Status try_execute_tp_continuous_graph(
     const ::shelf::runtime::Program& program,
@@ -1487,7 +1399,7 @@ static Status try_execute_tp_continuous_graph(
             }
         }
     }
-    static const bool graph_debug = std::getenv("SHELF_TP_GRAPH_DEBUG") != nullptr;
+    constexpr bool graph_debug = false;
     auto replay_agreed = barrier->agree_on_continuous_graph(eligible && hit_slot != nullptr);
     if (!replay_agreed.ok()) return replay_agreed.status();
     if (replay_agreed.value()) {
@@ -1894,20 +1806,8 @@ Status execute_program_tp_ranges(
             sp_row_offset = saved_offset;
         }
     };
-    const auto sp_env_enabled = []() noexcept -> bool {
-        const char* env = std::getenv("SHELF_TP_PREFILL_SP");
-        return env == nullptr || env[0] == '\0' || env[0] != '0';
-    };
-    const auto sp_env_min_rows = []() noexcept -> uint32_t {
-        const char* env = std::getenv("SHELF_TP_PREFILL_SP_MIN_ROWS");
-        if (env != nullptr && env[0] != '\0') {
-            char* end = nullptr;
-            const unsigned long v = std::strtoul(env, &end, 10);
-            if (*env >= '0' && *env <= '9' && *end == '\0' && v >= 65ul && v <= UINT32_MAX)
-                return static_cast<uint32_t>(v);
-        }
-        return 1024u;
-    };
+    const auto sp_env_enabled = []() noexcept -> bool { return true; };
+    const auto sp_env_min_rows = []() noexcept -> uint32_t { return 1024u; };
     const uint32_t sp_total_rows = ctx.actual_rows;
     bool sp_run =
         schedule.sp_enabled &&
@@ -2150,16 +2050,6 @@ Status execute_program_tp_ranges(
             : execute_tp_segment(program, ctx, stream, producer_begin, run_end, segment_index);
         if (!st.ok()) return st;
         if (!combines) continue;
-        if (std::getenv("SHELF_TP_SUM_DEBUG") != nullptr) {
-            std::fprintf(stderr,
-                         "SUM rank=%d id=%u ptr=%p rows=%llu stride=%u feat=%u dtype=%d "
-                         "actual_rows=%u actual_out=%u sp_split=%u\n",
-                         active_rank, segment.combine_value.id, target.ptr,
-                         static_cast<unsigned long long>(target.rows),
-                         target.row_stride, target.feature_count,
-                         static_cast<int>(target.dtype), ctx.actual_rows,
-                         ctx.actual_outputs, target.sp_split_row);
-        }
         if (use_argmax) {
             auto sampled = resolve_host_value(program, segment.argmax_output, ctx);
             if (!sampled.ok()) return sampled.status();
@@ -2248,16 +2138,7 @@ namespace {
 std::atomic<int> g_workspace_poison_7f_mode{-1};
 
 bool resolve_workspace_poison_7f() noexcept {
-    int mode = g_workspace_poison_7f_mode.load(std::memory_order_relaxed);
-    if (__builtin_expect(mode >= 0, 1)) {
-        return mode != 0;
-    }
-    const char* env = std::getenv("SHELF_POISON_WORKSPACE_7F");
-    const int parsed = env != nullptr && env[0] == '1' && env[1] == '\0';
-    int expected = -1;
-    (void)g_workspace_poison_7f_mode.compare_exchange_strong(
-        expected, parsed, std::memory_order_relaxed);
-    return g_workspace_poison_7f_mode.load(std::memory_order_relaxed) != 0;
+    return g_workspace_poison_7f_mode.load(std::memory_order_relaxed) > 0;
 }
 
 }

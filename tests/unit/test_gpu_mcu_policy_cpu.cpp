@@ -742,18 +742,8 @@ void test_mcu_mtp_c1_auto_dynk4_policy(shelf_test::TestContext& ctx) {
     ctx.check(multi_layer.drafts == 7u && !multi_layer.dyn_k,
               "non-K2 base drafts remain unchanged");
 
-    ScopedEnvGuard g_primary("SHELF_MCU_MTP_DYN_K");
-    ScopedEnvGuard g_alias("SHELF_MTP_DYN_K");
-    unsetenv("SHELF_MCU_MTP_DYN_K");
-    unsetenv("SHELF_MTP_DYN_K");
     ctx.check(mcu::read_mcu_mtp_dyn_k_env() == McuMtpDynKEnvMode::Auto,
-              "read_mcu_mtp_dyn_k_env unset -> Auto");
-    setenv("SHELF_MTP_DYN_K", "0", 1);
-    ctx.check(mcu::read_mcu_mtp_dyn_k_env() == McuMtpDynKEnvMode::ForceOff,
-              "read_mcu_mtp_dyn_k_env SHELF_MTP_DYN_K=0 -> ForceOff");
-    setenv("SHELF_MCU_MTP_DYN_K", "1", 1);
-    ctx.check(mcu::read_mcu_mtp_dyn_k_env() == McuMtpDynKEnvMode::ForceOn,
-              "read_mcu_mtp_dyn_k_env primary overrides alias");
+              "read_mcu_mtp_dyn_k_env defaults to Auto");
 }
 
 }  // namespace

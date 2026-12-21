@@ -14,7 +14,6 @@
 #include <shelf/inference/execution/gdn_conv_dispatch.h>
 #include <shelf/inference/execution/gdn_recurrence_dispatch.h>
 #include <shelf/inference/execution/kv_append_dispatch.h>
-#include <shelf/inference/execution/kv_calib_dump.h>
 #include <shelf/inference/execution/l2_normalize_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
@@ -108,7 +107,6 @@ using ::shelf::execution::kPagedAttentionPrefillMinRows;
 using ::shelf::execution::kPagedAttentionSplitMinVisible;
 using ::shelf::execution::kPhysicalPagedAttentionMaxKernels;
 using ::shelf::execution::kPhysicalPagedAttentionMaxPrefillRegions;
-using ::shelf::execution::kv_calib_dump_maybe;
 using ::shelf::execution::launch_kv_append_physical;
 using ::shelf::execution::launch_paged_attention_physical;
 using ::shelf::execution::launch_rope_physical;
@@ -260,9 +258,6 @@ struct ExecutorConfig {
         ::shelf::execution::CustomProgramFingerprintFn program_fingerprint = nullptr;
         ::shelf::execution::CustomProgramGraphCompatibleFn graph_compatible = nullptr;
         ::shelf::execution::CustomLayerDispatchFn layer_dispatch = nullptr;
-        ::shelf::execution::CustomLayerDispatchFn mcu_moe_subblock_dispatch = nullptr;
-        ::shelf::execution::CustomLayerDispatchFn mcu_moe_dynamic_dispatch = nullptr;
-        ::shelf::execution::McuGdnMoeChainDispatchFn mcu_gdn_moe_chain_dispatch = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn destroy_cache = nullptr;
         ::shelf::execution::CustomProgramEligibleFn resident_eligible = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn release_resident = nullptr;
