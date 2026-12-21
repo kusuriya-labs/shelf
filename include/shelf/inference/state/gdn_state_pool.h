@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/inference/state/paged_types.h>
-#include <shelf/inference/state/gdn_state.h>
+#include <shelf/kernels/types/gdn_state.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>

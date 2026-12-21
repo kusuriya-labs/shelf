@@ -104,6 +104,14 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_quant_io", "shelf_qwen4"},
         {"shelf_quant_io", "shelf_mistral5_model"},
         {"shelf_quant_io", "shelf_hy4_model"},
+        {"shelf_kernels_optimized", "shelf_runtime"},
+        {"shelf_kernels_optimized", "shelf_inference_state"},
+        {"shelf_kernels_fused", "shelf_runtime"},
+        {"shelf_kernels_fused", "shelf_inference_state"},
+        {"shelf_kernels_arch", "shelf_runtime"},
+        {"shelf_kernels_arch", "shelf_inference_state"},
+        {"shelf_mistral5_model", "shelf_kernels_arch"},
+        {"shelf_hy4_model", "shelf_kernels_arch"},
     };
     for (const auto& rule : forbidden_edges) {
         const std::vector<std::string> links = linked_targets(text, rule.target);
@@ -302,6 +310,28 @@ void check_family_target_graph(const fs::path& root) {
         }
     } else {
         ++context.passed;
+    }
+    for (const char* kernel_target : {"shelf_kernels_optimized", "shelf_kernels_fused",
+                                      "shelf_kernels_arch"}) {
+        for (const char* forbidden_upper : {"shelf_runtime", "shelf_inference_state"}) {
+            if (target_reaches(graph, kernel_target, forbidden_upper)) {
+                fail(std::string(kernel_target) + " links (directly or transitively) " +
+                     forbidden_upper);
+            } else {
+                ++context.passed;
+            }
+        }
+    }
+    for (const char* standalone_model : {"shelf_mistral5_model", "shelf_hy4_model"}) {
+        for (const char* forbidden_dep : {"shelf_kernels_arch", "shelf_runtime",
+                                          "shelf_inference_state"}) {
+            if (target_reaches(graph, standalone_model, forbidden_dep)) {
+                fail(std::string(standalone_model) + " links (directly or transitively) " +
+                     forbidden_dep);
+            } else {
+                ++context.passed;
+            }
+        }
     }
 }
 

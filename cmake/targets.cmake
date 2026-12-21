@@ -235,6 +235,13 @@ shelf_set_hip_archs(shelf_kernels_correctness)
 # launchers live in the matching kernels/optimized/*.h and select
 # dtype/algorithm variants internally. Shared by Qwen35 and future Qwen-family
 # models; never depends on models/.
+add_library(shelf_kernels_types INTERFACE)
+target_include_directories(shelf_kernels_types INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_kernels_types INTERFACE shelf_core)
+
+add_library(shelf_gpu_mcu_abi INTERFACE)
+target_include_directories(shelf_gpu_mcu_abi INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+
 set(SHELF_OPTIMIZED_KERNEL_SOURCES
     src/shelf/kernels/optimized/linear/bf16.hip
     src/shelf/kernels/optimized/linear/fp8.hip
@@ -252,32 +259,20 @@ set(SHELF_OPTIMIZED_KERNEL_SOURCES
     src/shelf/kernels/optimized/attention/paged_decode.hip
     src/shelf/kernels/optimized/attention/paged_verify.hip
     src/shelf/kernels/optimized/attention/paged_prefill.hip
-    src/shelf/kernels/arch/qsa/qsa_sparse.hip
     src/shelf/kernels/optimized/attention/rotg4.hip
     src/shelf/kernels/optimized/attention/rope.hip
     src/shelf/kernels/optimized/embedding.hip
     src/shelf/kernels/optimized/elementwise.hip
     src/shelf/kernels/optimized/rmsnorm.hip
-    src/shelf/kernels/arch/hyper_connection/mean_streams.hip
-    src/shelf/kernels/arch/ple/ple.hip
-    src/shelf/kernels/arch/hyper_connection/repeat_streams.hip
-    src/shelf/kernels/arch/qsa/qsa.hip
     src/shelf/kernels/optimized/l2_normalize.hip
     src/shelf/kernels/optimized/output_gather.hip
     src/shelf/kernels/optimized/activation_quantize.hip
     src/shelf/kernels/optimized/kv_append.hip
-    src/shelf/kernels/arch/gdn/recurrence.hip
-    src/shelf/kernels/arch/gdn/recurrence_decode.hip
-    src/shelf/kernels/arch/gdn/recurrence_v32.hip
-    src/shelf/kernels/arch/gdn/recurrence_prefill.hip
-    src/shelf/kernels/arch/gdn/conv1d.hip
     src/shelf/kernels/optimized/sampling.hip
     src/shelf/kernels/optimized/stochastic_sampling.hip
     src/shelf/kernels/optimized/radix_topn.hip
 )
 
-# Fused kernels: more than one logical operation in one launch, separate from the
-# single-operation optimized family.
 set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/attention/rotg4.hip
     src/shelf/kernels/fused/bf16_linear_pair.hip
@@ -291,27 +286,56 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/mxfp4_activation_producer.hip
     src/shelf/kernels/fused/exl3/rotate_quantize.hip
     src/shelf/kernels/fused/exl3/row_prepare.hip
-    src/shelf/kernels/arch/hyper_connection/hyper_connection.hip
-    src/shelf/kernels/arch/looped_qwen/looped_qwen.hip
     src/shelf/kernels/fused/kv_append_rotg4.hip
     src/shelf/kernels/fused/moe/combine.hip
     src/shelf/kernels/fused/moe/persistent_m1.hip
     src/shelf/kernels/fused/moe/router.hip
-    src/shelf/kernels/arch/ple/ple_conv.hip
-    src/shelf/kernels/arch/ple/ple_gather.hip
-    src/shelf/kernels/arch/qsa/qsa_key_cache.hip
-    src/shelf/kernels/arch/mtp/mtp_batch_ops.hip
     src/shelf/kernels/fused/silu_scale.hip
     src/shelf/kernels/fused/tp_combine.hip
+)
+
+set(SHELF_ARCH_KERNEL_SOURCES
+    src/shelf/kernels/arch/gdn/conv1d.hip
+    src/shelf/kernels/arch/gdn/recurrence.hip
+    src/shelf/kernels/arch/gdn/recurrence_decode.hip
+    src/shelf/kernels/arch/gdn/recurrence_prefill.hip
+    src/shelf/kernels/arch/gdn/recurrence_v32.hip
+    src/shelf/kernels/arch/hyper_connection/hyper_connection.hip
+    src/shelf/kernels/arch/hyper_connection/mean_streams.hip
+    src/shelf/kernels/arch/hyper_connection/repeat_streams.hip
+    src/shelf/kernels/arch/looped_qwen/looped_qwen.hip
+    src/shelf/kernels/arch/mtp/mtp_batch_ops.hip
+    src/shelf/kernels/arch/ple/ple.hip
+    src/shelf/kernels/arch/ple/ple_conv.hip
+    src/shelf/kernels/arch/ple/ple_gather.hip
+    src/shelf/kernels/arch/qsa/qsa.hip
+    src/shelf/kernels/arch/qsa/qsa_key_cache.hip
+    src/shelf/kernels/arch/qsa/qsa_sparse.hip
 )
 
 add_library(shelf_kernels_fused STATIC ${SHELF_FUSED_KERNEL_SOURCES})
 target_compile_features(shelf_kernels_fused PRIVATE cxx_std_20)
 target_include_directories(shelf_kernels_fused PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(shelf_kernels_fused PUBLIC shelf_core shelf_gpu shelf_cpu_moe_doorbell)
+target_link_libraries(shelf_kernels_fused PUBLIC shelf_core shelf_gpu shelf_kernels_types shelf_gpu_mcu_abi shelf_cpu_moe_doorbell)
 target_compile_options(shelf_kernels_fused PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_kernels_fused)
+
+add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES})
+target_compile_features(shelf_kernels_optimized PRIVATE cxx_std_20)
+target_include_directories(shelf_kernels_optimized PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_kernels_optimized PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(shelf_kernels_optimized PUBLIC shelf_exl3_prefill shelf_head_screen shelf_gpu shelf_kernels_types shelf_gpu_mcu_abi shelf_kernels_fused)
+target_compile_options(shelf_kernels_optimized PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+shelf_set_hip_archs(shelf_kernels_optimized)
+
+add_library(shelf_kernels_arch STATIC ${SHELF_ARCH_KERNEL_SOURCES})
+target_compile_features(shelf_kernels_arch PRIVATE cxx_std_20)
+target_include_directories(shelf_kernels_arch PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_kernels_arch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(shelf_kernels_arch PUBLIC shelf_core shelf_gpu shelf_kernels_types shelf_gpu_mcu_abi shelf_kernels_optimized shelf_kernels_fused)
+target_compile_options(shelf_kernels_arch PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
+shelf_set_hip_archs(shelf_kernels_arch)
 
 # Qwen35 speculative-decode kernels (DFlash2). Model-specific drafter kernels
 # stay under models/qwen35 until a second model needs them.
@@ -359,7 +383,7 @@ add_library(shelf_runtime STATIC
 target_compile_features(shelf_runtime PRIVATE cxx_std_20)
 target_include_directories(shelf_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_runtime SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_gpu_mcu shelf_kernels_fused shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_tp_host)
+target_link_libraries(shelf_runtime PUBLIC shelf_core shelf_gpu shelf_gpu_mcu shelf_kernels_fused shelf_kernels_arch shelf_spec_budget shelf_spec_coupling shelf_logit_processors shelf_tp_host)
 target_compile_options(shelf_runtime PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_runtime)
 
@@ -385,14 +409,6 @@ if(SHELF_ENABLE_KV_TIER)
     target_link_libraries(shelf_runtime PUBLIC shelf_kv_tier_rust)
     target_compile_definitions(shelf_runtime PUBLIC SHELF_HAS_KV_TIER=1)
 endif()
-
-add_library(shelf_kernels_optimized STATIC ${SHELF_OPTIMIZED_KERNEL_SOURCES})
-target_compile_features(shelf_kernels_optimized PRIVATE cxx_std_20)
-target_include_directories(shelf_kernels_optimized PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_include_directories(shelf_kernels_optimized PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(shelf_kernels_optimized PUBLIC shelf_exl3_prefill shelf_head_screen shelf_gpu shelf_runtime shelf_inference_state shelf_kernels_fused)
-target_compile_options(shelf_kernels_optimized PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
-shelf_set_hip_archs(shelf_kernels_optimized)
 
 add_library(shelf_kernels_dflash2 STATIC
     src/shelf/kernels/dflash2/attention.hip
@@ -445,7 +461,7 @@ add_library(shelf_inference_state STATIC
 )
 target_compile_features(shelf_inference_state PRIVATE cxx_std_20)
 target_include_directories(shelf_inference_state PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(shelf_inference_state PUBLIC shelf_core shelf_gpu PRIVATE shelf_kernels_fused)
+target_link_libraries(shelf_inference_state PUBLIC shelf_core shelf_gpu PRIVATE shelf_kernels_fused shelf_kernels_arch)
 target_compile_options(shelf_inference_state PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_inference_state)
 
@@ -507,7 +523,6 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/kv_calib_dump.cpp
     src/shelf/inference/execution/linear_input_dump.cpp
     src/shelf/inference/execution/moe_dispatch.hip
-    src/shelf/inference/execution/mcu_moe_dispatch.hip
     src/shelf/inference/execution/hyper_connection_dispatch.hip
     src/shelf/inference/execution/looped_qwen_dispatch.hip
     src/shelf/inference/execution/ple_dispatch.hip
@@ -524,7 +539,7 @@ add_library(shelf_inference_execution STATIC
 target_compile_features(shelf_inference_execution PRIVATE cxx_std_20)
 target_include_directories(shelf_inference_execution PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 find_library(SHELF_HIPBLASLT_LIBRARY NAMES hipblaslt PATHS "${SHELF_ROCM_ROOT}/lib" NO_DEFAULT_PATH)
-target_link_libraries(shelf_inference_execution PUBLIC shelf_core shelf_cpu_moe shelf_cpu_moe_runtime shelf_gpu shelf_gpu_mcu shelf_runtime shelf_inference_state shelf_inference_scheduling shelf_kernels_optimized shelf_kernels_correctness shelf_quant_reference)
+target_link_libraries(shelf_inference_execution PUBLIC shelf_core shelf_cpu_moe shelf_cpu_moe_runtime shelf_gpu shelf_gpu_mcu shelf_runtime shelf_inference_state shelf_inference_scheduling shelf_kernels_optimized shelf_kernels_arch shelf_kernels_correctness shelf_quant_reference)
 if(SHELF_HIPBLASLT_LIBRARY)
     target_link_libraries(shelf_inference_execution PUBLIC "${SHELF_HIPBLASLT_LIBRARY}")
 else()
@@ -600,7 +615,7 @@ target_compile_features(shelf_qwen35 PRIVATE cxx_std_20)
 target_include_directories(shelf_qwen35 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(shelf_qwen35 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(shelf_qwen35 SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
-target_link_libraries(shelf_qwen35 PUBLIC shelf_dflash2 shelf_moe shelf_qwen_backbone shelf_qwen_hybrid shelf_weights shelf_io shelf_inference_state shelf_quant_reference shelf_quant_format shelf_quant_bundle shelf_runtime)
+target_link_libraries(shelf_qwen35 PUBLIC shelf_dflash2 shelf_moe shelf_qwen_backbone shelf_qwen_hybrid shelf_weights shelf_io shelf_inference_state shelf_kernels_arch shelf_quant_reference shelf_quant_format shelf_quant_bundle shelf_runtime)
 target_compile_options(shelf_qwen35 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 
 
@@ -627,6 +642,7 @@ set(
     src/shelf/models/qwen4/model/executor_footprint.cpp
     src/shelf/models/qwen4/model/megakernel_eligibility.cpp
     src/shelf/models/qwen4/model/megakernel_dispatch.hip
+    src/shelf/models/qwen4/model/mcu_moe_dispatch.hip
     src/shelf/models/qwen4/model/mcu_batch_decode.hip
     src/shelf/models/qwen4/model/mcu_mtp_verify.hip
     src/shelf/models/qwen4/model/mcu_batch_mtp.hip
@@ -667,7 +683,7 @@ target_include_directories(shelf_qwen4 SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendo
 target_link_libraries(shelf_qwen4 PUBLIC
     shelf_moe shelf_qwen_backbone shelf_qwen_hybrid shelf_io shelf_quant_format
     shelf_quant_reference shelf_runtime shelf_weights shelf_quant_bundle shelf_gpu
-    shelf_quant_ngram shelf_inference_state shelf_inference_execution)
+    shelf_quant_ngram shelf_inference_state shelf_inference_execution shelf_kernels_arch)
 target_compile_options(shelf_qwen4 PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_qwen4)
 target_include_directories(shelf_qwen4 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")
@@ -675,6 +691,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_verify
     src/shelf/models/qwen4/kernels/qwen4_35b/mcu_verify_megakernel.hip
     shelf_qwen4
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/qsa_indexer_batch.h"
@@ -687,6 +704,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_batch_decode
     src/shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_decode_megakernel.hip
     shelf_qwen4
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/arch/ple/ple_gather.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/multi_req_batch_abi.h"
@@ -702,6 +720,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_batch_decode_m16
     src/shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_decode_m16_megakernel.hip
     shelf_qwen4
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/multi_req_batch_abi.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
@@ -714,6 +733,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_mtp_draft
     src/shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.hip
     shelf_qwen4
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/mtp_draft_megakernel.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h"
@@ -724,6 +744,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     qwen4_batch_mtp_draft
     src/shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_mtp_draft.hip
     shelf_qwen4
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/models/qwen4/kernels/qwen4_35b/mcu_batch_mtp_abi.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/execution/shadow_ngram.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h"
@@ -759,7 +780,6 @@ target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_gpu
     shelf_quant_reference
     shelf_kernels_optimized
-    shelf_runtime
     shelf_spec_budget
     shelf_spec_coupling
     shelf_logit_processors
@@ -783,7 +803,6 @@ add_library(shelf_models STATIC
     src/shelf/models/inkling2/dspark.hip
     src/shelf/models/inkling2/executor.cpp
     src/shelf/models/inkling2/backend.cpp
-    src/shelf/models/hy4_flash/backend.cpp
     src/shelf/models/hunyuan_dense/model/config.cpp
     src/shelf/models/hunyuan_dense/model/lower_to_primitives.cpp
     src/shelf/models/hunyuan_dense/model/decode_dispatch.hip
@@ -800,7 +819,7 @@ add_library(shelf_models STATIC
     src/shelf/models/plamo3/kernels/megakernel.hip
     src/shelf/models/plamo3/model/executor_definition.cpp
     src/shelf/models/plamo3/weights/model_weights.cpp
-    src/shelf/models/model_weights_factory.cpp
+    src/shelf/models/model_classification.cpp
     src/shelf/models/model_descriptor.cpp
     src/shelf/models/loaded_model.cpp
     src/shelf/models/model_info.cpp
@@ -822,7 +841,6 @@ shelf_set_hip_archs(shelf_models)
 # shared by dense, QSA and Qwen4Exp.
 add_library(shelf_mtp STATIC
     src/shelf/runtime/mtp/mtp_drafter.cpp
-    src/shelf/runtime/mtp/mtp_spec_drafter.cpp
 )
 target_compile_features(shelf_mtp PRIVATE cxx_std_20)
 target_include_directories(shelf_mtp PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -832,6 +850,7 @@ target_link_libraries(shelf_mtp PUBLIC
     shelf_inference_state
     shelf_inference_execution
     shelf_kernels_optimized
+    shelf_kernels_arch
     shelf_gpu
 )
 target_compile_options(shelf_mtp PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
@@ -859,7 +878,6 @@ endif()
 # Execution orchestration above the model layer. It resolves a request through
 # shelf::models and drives shelf::runtime; the application only sees its public API.
 add_library(shelf_engine STATIC
-    src/shelf/engine/inference_backend.cpp
     src/shelf/engine/compute_session.hip
     src/shelf/engine/mm_payload.cpp
     src/shelf/engine/speculation.hip
@@ -889,6 +907,9 @@ target_link_libraries(
         shelf_io
         shelf_weights
         shelf_kernels_correctness
+        shelf_kernels_optimized
+        shelf_kernels_fused
+        shelf_kernels_arch
         shelf_qwen35_kernels_optimized
         shelf_runtime
         shelf_inference_state

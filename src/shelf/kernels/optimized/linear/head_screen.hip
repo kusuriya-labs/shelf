@@ -5,7 +5,7 @@
 #include <shelf/quantization/exl3/exl3_int8.h>
 #if defined(SHELF_GPU_MCU_HSACO)
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/workers/moe_worker_abi.h>
 #endif
 
 #include <hip/hip_fp16.h>

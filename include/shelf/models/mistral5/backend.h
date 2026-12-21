@@ -7,7 +7,6 @@
 #include <shelf/models/mistral5/state/residency.h>
 #include <shelf/models/mistral5/state/slot_pool.h>
 #include <shelf/models/mistral5/state/tp_team.h>
-#include <shelf/runtime/inference_backend.h>
 #include <shelf/components/sampling/logit_processor.h>
 #include <shelf/components/spec/speculative_budget.h>
 
@@ -288,9 +287,5 @@ Result<std::int32_t> sample_logits_cpu(
     std::span<const float> logits,
     const scheduling::SamplingConfig& sampling,
     std::uint64_t sample_index, SamplingContext context = {});
-
-Result<std::unique_ptr<runtime::IInferenceBackend>> create_mistral5_backend(
-    const std::string& model_dir,
-    const BackendConfig& config = {});
 
 }

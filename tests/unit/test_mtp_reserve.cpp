@@ -1,5 +1,5 @@
 #include <shelf/kernels/optimized/linear/head_screen.h>
-#include <shelf/inference/state/gdn_state.h>
+#include <shelf/kernels/types/gdn_state.h>
 #include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/qwen4/model/mtp_verify.h>

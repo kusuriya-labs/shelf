@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/runtime/graph/grouped_row_shape.h>
+#include <shelf/kernels/types/grouped_row_shape.h>
 
 #include <cstdint>
 

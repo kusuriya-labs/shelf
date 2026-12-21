@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/workers/moe_worker_abi.h>
 
 #include <hip/hip_runtime.h>
 

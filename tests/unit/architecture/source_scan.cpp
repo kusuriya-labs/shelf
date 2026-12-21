@@ -500,6 +500,22 @@ void check_family_include_graph(const fs::path& root) {
                             root / "include/shelf/kernels/fused",
                             root / "src/shelf/kernels/fused"},
                            {"shelf/kernels/arch/", "shelf/models/"});
+    check_include_prefixes({root / "include/shelf/kernels/types",
+                            root / "include/shelf/kernels/optimized",
+                            root / "src/shelf/kernels/optimized",
+                            root / "include/shelf/kernels/fused",
+                            root / "src/shelf/kernels/fused",
+                            root / "include/shelf/kernels/arch",
+                            root / "src/shelf/kernels/arch"},
+                           {"shelf/runtime/", "shelf/inference/", "shelf/engine/",
+                            "shelf/models/"});
+    check_include_prefixes({root / "include/shelf/kernels/types"},
+                           {"shelf/components/"});
+    check_include_prefixes({root / "include/shelf/components/gpu_mcu"},
+                           {"shelf/kernels/arch/"});
+    check_include_prefixes({root / "src/shelf/models/plamo3",
+                            root / "src/shelf/models/hunyuan_dense"},
+                           {"shelf/kernels/arch/"});
 }
 
 void check_removed_family_surfaces(const fs::path& root) {

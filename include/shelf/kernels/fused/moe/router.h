@@ -2,7 +2,7 @@
 
 #include <shelf/kernels/fused/moe/plan_arrays.h>
 #include <shelf/kernels/optimized/linear/config.h>
-#include <shelf/runtime/graph/grouped_row_shape.h>
+#include <shelf/kernels/types/grouped_row_shape.h>
 
 #include <hip/hip_runtime.h>
 

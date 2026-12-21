@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
 #include <shelf/models/model_descriptor.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>

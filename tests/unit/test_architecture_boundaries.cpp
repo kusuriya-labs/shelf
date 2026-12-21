@@ -305,13 +305,35 @@ int main() {
              root / "include/shelf/kernels/fused/hunyuan_dense",
              root / "src/shelf/kernels/fused/hunyuan_dense",
              root / "include/shelf/kernels/optimized/gdn",
-             root / "src/shelf/kernels/optimized/gdn"}) {
+             root / "src/shelf/kernels/optimized/gdn",
+             root / "include/shelf/models/model_weights_factory.h",
+             root / "src/shelf/models/model_weights_factory.cpp",
+             root / "include/shelf/runtime/mtp/mtp_spec_drafter.h",
+             root / "src/shelf/runtime/mtp/mtp_spec_drafter.cpp",
+             root / "src/shelf/engine/inference_backend.cpp",
+             root / "include/shelf/models/hy4_flash/backend.h",
+             root / "src/shelf/models/hy4_flash/backend.cpp",
+             root / "include/shelf/components/gpu_mcu/workers/moe_exl3_abi.h",
+             root / "include/shelf/runtime/ple_prefetch_worker.h",
+             root / "include/shelf/runtime/clef_types.h",
+             root / "include/shelf/inference/execution/mcu_moe_dispatch.h",
+             root / "src/shelf/inference/execution/mcu_moe_dispatch.hip",
+             root / "include/shelf/kernels/model_dispatch_state.h",
+             root / "include/shelf/runtime/graph/value_type.h",
+             root / "include/shelf/runtime/graph/grouped_row_shape.h",
+             root / "include/shelf/inference/state/gdn_state.h"}) {
         if (fs::exists(removed)) {
             fail(removed.string() + " is a removed legacy path");
         } else {
             ++context.passed;
         }
     }
+    for (const auto& dir : {root / "include/shelf/runtime",
+                            root / "src/shelf/runtime"}) {
+        scan_clean(dir, {"ple_prefetch_worker", "clef_types"});
+    }
+    scan_clean(root / "include/shelf/components/gpu_mcu/workers/moe_worker_abi.h",
+               {"kernels/arch/", "hyper_connection", "qsa", "Qsa", "ple", "Ple"});
     for (const auto& dir : {root / "include/shelf/engine",
                             root / "src/shelf/engine"}) {
         scan_clean(dir, {"inkling2", "mistral5"});

@@ -4,7 +4,7 @@
 #include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 
-#include <shelf/inference/execution/mcu_moe_dispatch.h>
+#include <shelf/models/qwen4/model/mcu_moe_dispatch.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
@@ -18,7 +18,7 @@
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/components/gpu_mcu/mcu_policy.h>
 #include <shelf/components/tp/p2p_protocol_contract.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
 #include <shelf/runtime/request_handle.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 

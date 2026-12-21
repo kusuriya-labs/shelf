@@ -9,6 +9,7 @@
 #include <shelf/engine/serve.h>
 #include <shelf/io/token_ids.h>
 #include <shelf/models/hy4_flash/generate.h>
+#include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>

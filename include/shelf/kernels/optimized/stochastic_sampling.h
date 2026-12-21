@@ -2,7 +2,7 @@
 
 #include <shelf/kernels/optimized/sampling_common.h>
 #include <shelf/kernels/optimized/sampling_limits.h>
-#include <shelf/runtime/batch/device_batch_context.h>
+#include <shelf/kernels/types/device_batch_context.h>
 
 #include <hip/hip_runtime.h>
 

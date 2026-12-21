@@ -1,6 +1,6 @@
 #include <shelf/models/qwen4/model/executor_footprint.h>
 
-#include <shelf/runtime/graph/grouped_row_shape.h>
+#include <shelf/kernels/types/grouped_row_shape.h>
 #include <shelf/runtime/program/moe_plan_scratch.h>
 
 namespace shelf {

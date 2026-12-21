@@ -1,7 +1,7 @@
 #include <shelf/io/safetensors_writer.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
 #include "support/temp_dir.h"
 
@@ -82,16 +82,11 @@ bool verify_crc(const fs::path& dir) {
     auto arena = shelf::gpu::GpuArena::create(0, sizeof(payload));
     if (!arena.ok()) return false;
     for (bool verify : {true, false}) {
-        shelf::qwen35::Qwen35LoadOptions options;
-        options.verify_quantized_payload_crc = verify;
-        auto weights = shelf::models::load_model_weights(dir.string(), arena.value(), nullptr, options);
         auto loaded = shelf::models::LoadedModel::load(dir.string(), arena.value(), nullptr, verify);
-        for (const auto& status : {weights.status(), loaded.status()}) {
-            // CRC が無効な場合は、後続の必須テンソル検査まで進む。
-            if (status.ok() || ((status.message().find("CRC32 mismatch") != std::string::npos) != verify)) {
-                std::fprintf(stderr, "verify=%d: %s\n", verify, status.message().c_str());
-                return false;
-            }
+        const auto& status = loaded.status();
+        if (status.ok() || ((status.message().find("CRC32 mismatch") != std::string::npos) != verify)) {
+            std::fprintf(stderr, "verify=%d: %s\n", verify, status.message().c_str());
+            return false;
         }
     }
     return true;

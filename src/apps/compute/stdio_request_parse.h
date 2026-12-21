@@ -3,7 +3,7 @@
 #include "sampling_value.h"
 
 #include <shelf/inference/scheduling/sampling_params.h>
-#include <shelf/runtime/clef_types.h>
+#include <shelf/models/clef_head.h>
 
 #include <nlohmann/json.hpp>
 

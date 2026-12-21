@@ -25,7 +25,7 @@
 #include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
 #include <shelf/runtime/graph/lowered_primitives.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/graph/primitive_node.h>

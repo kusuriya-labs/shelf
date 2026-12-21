@@ -2,7 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/runtime/graph/value_type.h>
+#include <shelf/kernels/types/value_type.h>
 #include <shelf/runtime/program/program.h>
 
 #include <hip/hip_runtime.h>

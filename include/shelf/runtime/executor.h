@@ -39,6 +39,7 @@
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/cvec.h>
 #include <shelf/runtime/program/program.h>
+#include <shelf/runtime/token_prefetcher.h>
 #include <shelf/runtime/program/program_pass.h>
 #include <shelf/runtime/staging_layout.h>
 #include <shelf/runtime/tp/tp_execution.h>
@@ -259,6 +260,9 @@ struct ExecutorConfig {
         ::shelf::execution::CustomProgramFingerprintFn program_fingerprint = nullptr;
         ::shelf::execution::CustomProgramGraphCompatibleFn graph_compatible = nullptr;
         ::shelf::execution::CustomLayerDispatchFn layer_dispatch = nullptr;
+        ::shelf::execution::CustomLayerDispatchFn mcu_moe_subblock_dispatch = nullptr;
+        ::shelf::execution::CustomLayerDispatchFn mcu_moe_dynamic_dispatch = nullptr;
+        ::shelf::execution::McuGdnMoeChainDispatchFn mcu_gdn_moe_chain_dispatch = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn destroy_cache = nullptr;
         ::shelf::execution::CustomProgramEligibleFn resident_eligible = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn release_resident = nullptr;
@@ -529,6 +533,8 @@ struct Executor {
     ExternalInputPreparer external_input_preparer;
     ExternalPrefixRestoreHandler external_prefix_restore;
     ExternalInputStatelessFn external_input_stateless;
+    TokenPrefetcherFactory token_prefetcher_factory;
+    TokenPrefetchEnabledFn token_prefetch_enabled = nullptr;
     ExternalInputDevicePreparer external_input_device_preparer;
     ExternalInputDeviceLauncher external_input_device_launcher;
     ExternalInputDeviceSlicePreparer external_input_device_slice_preparer;

@@ -13,7 +13,7 @@
 #include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/models/qwen4/model/lower_to_primitives.h>
 #include <shelf/models/qwen4/moe/expert_residency.h>
 #include <shelf/models/qwen4/model/config.h>

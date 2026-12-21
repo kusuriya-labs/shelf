@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/runtime/clef_types.h>
+#include <shelf/models/qwen4/clef/clef_types.h>
 
 #include <cstddef>
 #include <cstdint>

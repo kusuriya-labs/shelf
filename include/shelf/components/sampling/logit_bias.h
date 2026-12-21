@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/kernels/types/sampling_types.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -9,15 +10,6 @@
 #include <vector>
 
 namespace shelf::runtime {
-
-struct LogitBiasEntry {
-    uint32_t token_id = 0;
-    float bias = 0.0f;
-};
-
-static_assert(sizeof(LogitBiasEntry) == 8);
-
-inline constexpr float kLogitBiasHardBanThreshold = -100.0f;
 
 struct LogitBiasTables;
 using LogitBiasHandle = std::shared_ptr<const LogitBiasTables>;

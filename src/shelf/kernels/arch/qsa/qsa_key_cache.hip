@@ -5,7 +5,7 @@
 #if defined(SHELF_GPU_MCU_HSACO)
 #include <shelf/kernels/fused/detail/rotg4_encode.h>
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/kernels/arch/mcu_arch_abi.h>
 #include <hip/hip_fp8.h>
 #endif
 

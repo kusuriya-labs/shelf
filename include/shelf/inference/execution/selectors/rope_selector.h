@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/runtime/graph/value_type.h>
+#include <shelf/kernels/types/value_type.h>
 #include <cstdint>
 
 namespace shelf::execution {

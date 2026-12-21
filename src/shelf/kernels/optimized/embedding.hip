@@ -1,6 +1,6 @@
 #include <shelf/kernels/optimized/embedding.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/kernels/types/program_status.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 

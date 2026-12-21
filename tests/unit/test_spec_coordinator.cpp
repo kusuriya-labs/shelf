@@ -1,4 +1,3 @@
-#include <shelf/runtime/mtp/mtp_spec_drafter.h>
 #include <shelf/runtime/spec/spec_coordinator.h>
 
 #include <cstdio>
@@ -157,27 +156,7 @@ void test_dflash2_and_mtp_coordinators() {
     auto df_prop = coord.propose(0u, 1, nullptr);
     expect(df_prop.ok() && df_prop.value().topology == shelf::runtime::spec::VerifyTopology::TokenTree,
            "dflash2 tree topology");
-
-    shelf::runtime::mtp::MtpDraftGeometry geom{};
-    geom.hidden_size = 1024u;
-    geom.vocab_size = 32000u;
-    geom.num_hidden_layers = 16u;
-    geom.num_key_value_heads = 2u;
-    geom.attention_head_dim = 128u;
-    shelf::runtime::mtp::MtpDrafterConfig mtp_cfg{};
-    mtp_cfg.num_drafts = 4u;
-    mtp_cfg.max_seq_len = 512u;
-    expect(coord.attach_drafter(shelf::runtime::mtp::create_mtp_spec_drafter(
-               geom, mtp_cfg, 2048u, true)).ok(), "re-attach mtp");
-    expect(std::string(coord.drafter_name()) == "mtp", "mtp name");
-    const auto mtp_req = coord.requirements();
-    expect(mtp_req.needs_normed_final_hidden && mtp_req.normed_hidden_width == 2048u,
-           "mtp normed hidden requirement");
-    expect(coord.on_sequence_start(1u, {}, nullptr).ok(), "mtp start");
-    auto mtp_prop = coord.propose(1u, 1, nullptr);
-    expect(mtp_prop.ok() && mtp_prop.value().topology == shelf::runtime::spec::VerifyTopology::LinearChain,
-           "mtp linear topology");
-    expect(coord.shutdown().ok(), "shutdown mtp coordinator");
+    expect(coord.shutdown().ok(), "shutdown dflash2 coordinator");
 }
 
 }

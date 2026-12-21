@@ -3,7 +3,7 @@
 #include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/kernels/optimized/linear/exl3_family/fwht.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/kernels/types/program_status.h>
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>

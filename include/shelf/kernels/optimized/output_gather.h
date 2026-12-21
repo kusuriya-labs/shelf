@@ -1,8 +1,8 @@
 #pragma once
 
 #include <shelf/core/memory/types.h>
-#include <shelf/runtime/batch/device_batch_context.h>
-#include <shelf/runtime/graph/value_type.h>
+#include <shelf/kernels/types/device_batch_context.h>
+#include <shelf/kernels/types/value_type.h>
 #include <hip/hip_runtime.h>
 
 #include <cstdint>

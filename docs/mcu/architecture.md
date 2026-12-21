@@ -297,7 +297,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 
 ### 5.5 動的 MoE / GDN・QSA 連鎖ディスパッチ（`SHELF_MCU_MOE_DYNAMIC=1`）
 
-`src/shelf/inference/execution/mcu_moe_dispatch.hip`（`McuMoeDeviceRuntime`）では、`kMcuNodeInWgpRouter` により WGP 内で 256 エキスパートの softmax・top-8 選択・`row_token` / `slot_row_of` 構築を行い、活性グループ数・最大行数に応じて後続 MoE ノードの `workgroup_count_z` と sparse / dense バリアントを動的書換えする。GDN / QSA 連鎖や `kMcuNodeInWgpCombineHc4` による WGP 内 Combine も備える（通常メガカーネル優先時は不発）。
+`src/shelf/models/qwen4/model/mcu_moe_dispatch.hip`（`McuMoeDeviceRuntime`、`shelf_qwen4` 所属、実行層からは関数ポインタフック経由で呼び出し）では、`kMcuNodeInWgpRouter` により WGP 内で 256 エキスパートの softmax・top-8 選択・`row_token` / `slot_row_of` 構築を行い、活性グループ数・最大行数に応じて後続 MoE ノードの `workgroup_count_z` と sparse / dense バリアントを動的書換えする。GDN / QSA 連鎖や `kMcuNodeInWgpCombineHc4` による WGP 内 Combine も備える（通常メガカーネル優先時は不発）。
 
 ### 5.6 `shelf-server` の `c=1` GPU-MCU MTP 動的切替ブリッジ
 
@@ -358,11 +358,11 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 |---|---|---|
 | **Public ABI / 基盤ヘッダ** | `include/shelf/components/gpu_mcu/infrastructure/` (`aql.h`, `retained_packet.h`, `mcu_chain.h`, `cu_partition.h`, `worker_runtime.h`, `completion.h`, `device_completion.h`, `worker_image.h`, `fsm_worker.h`, `wall_clock.h`) | AQL・Doorbell・Chain・CU 分割・共有／隔離グリッド自動選択・完了同期・HSACO ビュー |
 | **実行契約・バインディング** | `include/shelf/components/gpu_mcu/execution/` (`fsm_contract.h`, `micro_fsm.h`, `persistent_session.h`, `shadow_ngram.h`, `multi_req_batch_abi.h`, `multi_req_batch_options.h`), `binding/` (`kernarg_source_contract.h`, `plan_binding_contract.h`) | FSM 命令セット・常駐セッション共通ヘルパー・共通 Shadow N-gram・マルチリクエストスロット契約・動的バインディング |
-| **P2P / Sampling ABI** | `include/shelf/components/gpu_mcu/p2p/` (`p2p_barrier_abi.h`, `p2p_allreduce_mcu.h`), `sampling/` (`in_wgp_*.h`), `workers/moe_exl3_abi.h` | P2P バリア・Presence/DRY/JSON DFA・モデル非依存ワーカー引数 ABI |
+| **P2P / Sampling ABI** | `include/shelf/components/gpu_mcu/p2p/` (`p2p_barrier_abi.h`, `p2p_allreduce_mcu.h`), `sampling/` (`in_wgp_*.h`), `workers/moe_worker_abi.h` | P2P バリア・Presence/DRY/JSON DFA・汎用 MoE/EXL3 ワーカー引数 ABI（`shelf_gpu_mcu_abi` INTERFACE 経由でカーネル層へ公開） |
 | **基盤・FSM 実装** | `src/shelf/components/gpu_mcu/infrastructure/` (`aql.hip`, `cu_partition.hip`, `worker_runtime.hip`, `worker_image.cpp`, `worker_probe.hip`, `wall_clock.cpp`), `execution/` (`micro_fsm.hip`, `persistent_session.hip`, `detail/micro_fsm_*.h`, `detail/mcu_log.h`) | HSA/HIP 操作、共有／隔離 WGP 構築、常駐 FSM 本体、共通セッション管理、In-WGP ルーター |
 | **P2P 実装** | `src/shelf/components/gpu_mcu/p2p/` (`p2p_ring_setup.hip`, `p2p_allreduce_mcu.hip`) | BAR1 P2P リング構築、ワンショット融合・永続デーモンカーネル |
-| **モデル・推論ランタイム統合** | `src/shelf/models/qwen4/model/` (`mcu_worker_images.cpp`, `mcu_mtp_verify.hip`, `mcu_batch_decode.hip`, `mcu_batch_mtp.hip`, `mcu_tp_p2p.hip`), `src/shelf/inference/execution/mcu_moe_dispatch.hip`, `src/shelf/engine/serve.hip`, `src/shelf/runtime/continuous_batcher.cpp` | Qwen4 HSACO アクセサ、MTP 自律ループ、Batch Decode、Batch MTP、TP=2 オーバーラップ、動的 MoE、`shelf-server` 切替、Banker 予約 |
-| **専用メガカーネル・ABI** | `include/shelf/models/qwen4/kernels/qwen4_35b/` (`megakernel.h`, `mtp_draft_megakernel.h`, `mcu_symbols.h`, `mcu_batch_mtp_abi.h`), `src/shelf/models/qwen4/kernels/qwen4_35b/` (`detail/mcu_verify_body.h`, `mcu_verify_megakernel.hip`, `mtp_draft_megakernel.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_mtp_draft.hip`, `mcu_batch_lm_head.hip`) | Qwen4 専用シンボル・Batch MTP ABI・動的グリッド Verify / Draft / Batch Decode / Batch MTP / Batch LM Head カーネル群 |
+| **モデル・推論ランタイム統合** | `src/shelf/models/qwen4/model/` (`mcu_worker_images.cpp`, `mcu_mtp_verify.hip`, `mcu_batch_decode.hip`, `mcu_batch_mtp.hip`, `mcu_tp_p2p.hip`, `mcu_moe_dispatch.hip`), `src/shelf/engine/serve.hip`, `src/shelf/runtime/continuous_batcher.cpp` | Qwen4 HSACO アクセサ、MTP 自律ループ、Batch Decode、Batch MTP、TP=2 オーバーラップ、動的 MoE、`shelf-server` 切替、Banker 予約 |
+| **専用メガカーネル・ABI** | `include/shelf/kernels/arch/mcu_arch_abi.h`, `include/shelf/models/qwen4/kernels/qwen4_35b/` (`megakernel.h`, `mtp_draft_megakernel.h`, `mcu_symbols.h`, `mcu_batch_mtp_abi.h`, `mcu_qwen4_abi.h`), `src/shelf/models/qwen4/kernels/qwen4_35b/` (`detail/mcu_verify_body.h`, `mcu_verify_megakernel.hip`, `mtp_draft_megakernel.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_mtp_draft.hip`, `mcu_batch_lm_head.hip`) | Arch / Qwen4 専用シンボル・Batch MTP ABI・動的グリッド Verify / Draft / Batch Decode / Batch MTP / Batch LM Head カーネル群 |
 | **ビルド・検証・形式証明** | `cmake/gpu_mcu/` (`substrate.cmake`, `embed.cmake`), `tools/check_kernel_spills.py`, `scripts/check_mcu_hsaco_static_safety.py`, `tools/check_lean_hygiene.py`, `formal/gpu_mcu/` | 21 HSACO ビルド埋め込み、`spill=0`・静的常駐検査、Lean 4 証明と `shelf-mcu-cert` |
 
 ---

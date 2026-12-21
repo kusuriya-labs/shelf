@@ -1,6 +1,6 @@
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>

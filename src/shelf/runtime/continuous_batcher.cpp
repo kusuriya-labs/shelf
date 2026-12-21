@@ -16,7 +16,7 @@
 #include <shelf/inference/state/paged_types.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/inference/state/gdn_state.h>
+#include <shelf/kernels/types/gdn_state.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/kernels/kv_types.h>
@@ -1945,7 +1945,10 @@ Result<StepResult> ContinuousBatcher::step() {
         plan.batch.num_prefill_requests > 0u &&
         plan.batch.num_decode_requests == 0u &&
         plan.batch.num_verify_requests == 0u;
-    const bool ple_on = pure_prefill && ple_prefetch_enabled() &&
+    const bool ple_on = pure_prefill &&
+                        executor_.token_prefetch_enabled != nullptr &&
+                        executor_.token_prefetch_enabled() &&
+                        executor_.token_prefetcher_factory &&
                         executor_.external_input_stateless && executor_.external_prefix_restore;
     std::vector<bf16_t> ple_buf;
     bool have_ple = false;
@@ -1960,10 +1963,10 @@ Result<StepResult> ContinuousBatcher::step() {
         return Status::make_ok();
     };
     if (ple_on) {
-        if (ple_worker_ == nullptr) {
-            ple_worker_ = std::make_unique<PlePrefetchWorker>(executor_.external_input_stateless);
+        if (token_prefetcher_ == nullptr) {
+            token_prefetcher_ = executor_.token_prefetcher_factory(executor_.external_input_stateless);
         }
-        std::vector<PlePrefetchKey> cur_keys;
+        std::vector<TokenPrefetchKey> cur_keys;
         cur_keys.reserve(plan.scheduled_requests.size());
         bool keys_ok = true;
         for (const auto& scheduled : plan.scheduled_requests) {
@@ -1972,13 +1975,13 @@ Result<StepResult> ContinuousBatcher::step() {
                 keys_ok = false;
                 break;
             }
-            cur_keys.push_back(PlePrefetchKey{
+            cur_keys.push_back(TokenPrefetchKey{
                 req->id, scheduled.prefix_tokens,
                 scheduled.prefix_tokens + scheduled.num_tokens});
         }
-        if (keys_ok) {
+        if (keys_ok && token_prefetcher_ != nullptr) {
             Status ple_err = Status::make_ok();
-            if (ple_worker_->try_take(cur_keys, ple_buf, ple_err) && ple_err.ok() &&
+            if (token_prefetcher_->try_take(cur_keys, ple_buf, ple_err) && ple_err.ok() &&
                 ple_buf.size() ==
                     static_cast<std::size_t>(plan.batch.num_tokens) *
                         executor_.model.geometry.hidden_size) {
@@ -2010,7 +2013,7 @@ Result<StepResult> ContinuousBatcher::step() {
         }
     }
     auto schedule_next_ple_prefetch = [&]() {
-        if (!ple_on || ple_worker_ == nullptr) return;
+        if (!ple_on || token_prefetcher_ == nullptr) return;
         std::unordered_map<uint64_t, uint32_t> sim_pos;
         sim_pos.reserve(plan.scheduled_requests.size());
         for (const auto& scheduled : plan.scheduled_requests) {
@@ -2019,8 +2022,8 @@ Result<StepResult> ContinuousBatcher::step() {
                 sim_pos[req->id] = scheduled.prefix_tokens + scheduled.num_tokens;
             }
         }
-        std::vector<PlePrefetchKey> next_keys;
-        std::vector<PlePrefetchItem> next_items;
+        std::vector<TokenPrefetchKey> next_keys;
+        std::vector<TokenPrefetchItem> next_items;
         uint32_t budget_left = config_.max_num_batched_tokens;
         const uint32_t req_cap = config_.max_scheduled_requests;
         for (const RuntimeRequest* rp : active_requests) {
@@ -2045,13 +2048,13 @@ Result<StepResult> ContinuousBatcher::step() {
             }
             if (take == 0u) continue;
             const uint32_t next_end = pos + take;
-            next_keys.push_back(PlePrefetchKey{rp->id, pos, next_end});
-            next_items.push_back(PlePrefetchWorker::make_item(
+            next_keys.push_back(TokenPrefetchKey{rp->id, pos, next_end});
+            next_items.push_back(make_token_prefetch_item(
                 rp->input_tokens.data(), pos, next_end, executor_.external_input_history_tokens));
             budget_left -= take;
         }
         if (!next_keys.empty()) {
-            ple_worker_->submit(std::move(next_keys), std::move(next_items));
+            token_prefetcher_->submit(std::move(next_keys), std::move(next_items));
         }
     };
 

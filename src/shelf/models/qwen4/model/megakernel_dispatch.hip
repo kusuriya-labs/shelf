@@ -5,7 +5,7 @@
 #include "mcu_tp_p2p.h"
 
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/inference/execution/mcu_moe_dispatch.h>
+#include <shelf/models/qwen4/model/mcu_moe_dispatch.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
 #include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/weights/matrix_weight.h>

@@ -11,7 +11,7 @@
 #include <shelf/core/memory/types.h>
 #if defined(SHELF_GPU_MCU_HSACO)
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/workers/moe_worker_abi.h>
 #endif
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -4213,7 +4213,7 @@ void shelf_gpu_mcu_exl3_b1_rotate_pair(
 
 extern "C" __global__ __launch_bounds__(256)
 void shelf_gpu_mcu_exl3_b1_gdn_norm_gate_rotate(
-    const ::shelf::runtime::gpu_mcu::McuGdnNormGateRotateArgs* a) {
+    const ::shelf::runtime::gpu_mcu::McuExl3B1NormGateRotateArgs* a) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
@@ -4604,7 +4604,7 @@ void shelf_gpu_mcu_exl3_b1_r8_nmajor_quad_s1(
 
 extern "C" __global__ __launch_bounds__(256)
 void shelf_gpu_mcu_qsa_reduce_gate_rotate_b1(
-    const ::shelf::runtime::gpu_mcu::McuQsaReduceGateRotateArgs* a) {
+    const ::shelf::runtime::gpu_mcu::McuExl3B1ReduceGateRotateArgs* a) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait<true>();
     constexpr uint32_t kQPerKv = 8u;
     constexpr uint32_t kD = 256u;

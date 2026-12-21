@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/runtime/batch/device_batch_context.h>
+#include <shelf/kernels/types/device_batch_context.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 

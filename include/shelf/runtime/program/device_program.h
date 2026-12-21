@@ -1,4 +1,5 @@
 #pragma once
+#include <shelf/kernels/types/program_status.h>
 #include <shelf/runtime/program/program.h>
 #include <cstdint>
 
@@ -39,18 +40,6 @@ struct DeviceProgramView {
     const DeviceStateBinding* states = nullptr;
     uint32_t state_count = 0;
     uint64_t workspace_base = 0;
-};
-
-enum class ProgramStatus : uint32_t {
-    COMPLETE = 0,
-    INVALID_PROGRAM = 1,
-    INVALID_OPCODE = 2,
-    INVALID_BINDING = 3,
-    DISPATCH_FAILED = 4,
-    UNSUPPORTED_P2P = 5,
-    // A kernel found a value that is not finite. The run keeps its memory safety, but the
-    // numbers are not usable, and the caller has to stop the inference and report it.
-    NUMERIC_ERROR = 6,
 };
 
 }

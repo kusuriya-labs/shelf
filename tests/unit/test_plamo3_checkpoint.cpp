@@ -1,4 +1,4 @@
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/plamo3/weights/model_weights.h>
 #include <shelf/weights/weight_loader.h>

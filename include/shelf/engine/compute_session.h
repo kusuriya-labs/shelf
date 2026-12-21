@@ -5,10 +5,9 @@
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/models/model_info.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/runtime/clef_types.h>
+#include <shelf/models/clef_head.h>
 #include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/decode_backend.h>
-#include <shelf/runtime/inference_backend.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/rope_profile.h>
@@ -20,7 +19,7 @@
 #include <shelf/components/spec/speculative_budget.h>
 #include <shelf/inference/state/paged_types.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/inference/state/gdn_state.h>
+#include <shelf/kernels/types/gdn_state.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/kernels/kv_types.h>
@@ -346,8 +345,5 @@ class ComputeSession {
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-
-Result<std::unique_ptr<runtime::IInferenceBackend>> create_standard_engine_backend(
-    const ComputeConfig& config);
 
 }  // namespace shelf::engine

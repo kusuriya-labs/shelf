@@ -1,5 +1,6 @@
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/core/memory/arena.h>
 #include <shelf/models/plamo3/model/config.h>
+#include <shelf/models/plamo3/weights/model_weights.h>
 #include <shelf/weights/weight_loader.h>
 #include <hip/hip_runtime.h>
 #include <cstdio>
@@ -14,9 +15,11 @@ int main() {
     if (!arena.ok()) return 1;
     hipStream_t stream = nullptr;
     if (hipStreamCreate(&stream) != hipSuccess) return 1;
-    auto weights = shelf::models::load_model_weights(dir, arena.value(), stream);
+    auto config = shelf::plamo3::read_config(dir);
+    if (!config.ok()) { std::fprintf(stderr, "%s\n", config.status().message().c_str()); return 1; }
+    auto weights = shelf::plamo3::load_weights(dir, config.value(), arena.value(), stream);
     if (!weights.ok()) { std::fprintf(stderr, "%s\n", weights.status().message().c_str()); return 1; }
-    auto* w = std::get_if<shelf::plamo3::ModelWeights>(&weights.value());
+    const auto* w = &weights.value();
     if (!w || w->layers.size() != 16 || w->layers[0].qkv.rows != 2304 ||
         w->layers[0].qkv.cols != 1536 || w->layers[0].gate_up.rows != 12288) return 1;
     auto collection = shelf::weights::SafetensorsCollection::open(dir);

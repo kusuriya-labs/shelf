@@ -1,7 +1,7 @@
 #include <shelf/kernels/dflash2/candidate_selector.h>
 #include <shelf/kernels/optimized/detail/vector_io.h>
 #include <shelf/kernels/optimized/sampling_common.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/kernels/types/program_status.h>
 #include <hip/hip_runtime.h>
 
 #include <cstdint>

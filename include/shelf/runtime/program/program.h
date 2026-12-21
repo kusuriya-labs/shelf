@@ -6,7 +6,7 @@
 #include <shelf/runtime/program/kernel_id.h>
 #include <shelf/runtime/program/workspace_layout.h>
 #include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/runtime/graph/value_type.h>
+#include <shelf/kernels/types/value_type.h>
 #include <shelf/runtime/execution/execution_types.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <array>

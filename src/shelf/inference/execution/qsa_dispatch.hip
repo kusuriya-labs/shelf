@@ -4,7 +4,7 @@
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/state/state_spec.h>
-#include <shelf/kernels/model_dispatch_state.h>
+#include <shelf/inference/execution/model_dispatch_state.h>
 #include <shelf/kernels/arch/qsa/qsa_key_cache.h>
 #include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/kernels/arch/qsa/qsa_sparse.h>

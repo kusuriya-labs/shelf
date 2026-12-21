@@ -1,4 +1,4 @@
-#include <shelf/runtime/graph/grouped_row_shape.h>
+#include <shelf/kernels/types/grouped_row_shape.h>
 #include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/runtime/program/program.h>
 

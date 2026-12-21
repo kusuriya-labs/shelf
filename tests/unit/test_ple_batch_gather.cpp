@@ -4,7 +4,7 @@
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
 #include <shelf/quantization/ngram/ngram.h>
-#include <shelf/runtime/ple_prefetch_worker.h>
+#include <shelf/models/qwen4/model/ple_prefetch_worker.h>
 #include <stdexcept>
 #include "support/temp_dir.h"
 
@@ -183,13 +183,13 @@ int main() {
                 out = std::move(rows.value());
                 return shelf::Status::make_ok();
             };
-        shelf::runtime::PlePrefetchWorker worker(stateless_fn);
+        shelf::qwen4::PlePrefetchWorker worker(stateless_fn);
         const std::vector<std::int32_t> prompt_a = {1, 2, 3, 4, 5, 6, 7, 8};
         const std::vector<std::int32_t> prompt_b = {9, 10, 11, 12, 13};
-        const std::vector<shelf::runtime::PlePrefetchKey> k1{{100u, 3u, 8u}};
-        const auto fourgram = shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 4u, 5u, 3u);
+        const std::vector<shelf::qwen4::PlePrefetchKey> k1{{100u, 3u, 8u}};
+        const auto fourgram = shelf::qwen4::PlePrefetchWorker::make_item(prompt_a.data(), 4u, 5u, 3u);
         check(fourgram.prefix_tail == std::vector<std::int32_t>{2, 3, 4}, "4-gram retains three prefix tokens");
-        worker.submit(k1, {shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 3u, 8u, table.history_tokens())});
+        worker.submit(k1, {shelf::qwen4::PlePrefetchWorker::make_item(prompt_a.data(), 3u, 8u, table.history_tokens())});
         std::vector<shelf::bf16_t> pf1;
         shelf::Status pf_err = shelf::Status::make_ok();
         check(worker.try_take(k1, pf1, pf_err) && pf_err.ok(), "ple worker single take ok");
@@ -199,10 +199,10 @@ int main() {
         for (std::size_t i = 0; pf1_eq && i < pf1.size(); ++i) pf1_eq = pf1[i].data == ref1.value()[i].data;
         check(pf1_eq, "ple worker single output bit-exact");
 
-        const std::vector<shelf::runtime::PlePrefetchKey> k2{{100u, 0u, 4u}, {200u, 2u, 5u}};
+        const std::vector<shelf::qwen4::PlePrefetchKey> k2{{100u, 0u, 4u}, {200u, 2u, 5u}};
         worker.submit(k2, {
-            shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 0u, 4u, table.history_tokens()),
-            shelf::runtime::PlePrefetchWorker::make_item(prompt_b.data(), 2u, 5u, table.history_tokens()),
+            shelf::qwen4::PlePrefetchWorker::make_item(prompt_a.data(), 0u, 4u, table.history_tokens()),
+            shelf::qwen4::PlePrefetchWorker::make_item(prompt_b.data(), 2u, 5u, table.history_tokens()),
         });
         std::vector<shelf::bf16_t> pf2;
         check(worker.try_take(k2, pf2, pf_err) && pf_err.ok(), "ple worker multi take ok");
@@ -216,14 +216,14 @@ int main() {
             pf2_eq = pf2[ref2a.value().size() + i].data == ref2b.value()[i].data;
         check(pf2_eq, "ple worker multi output bit-exact");
 
-        worker.submit(k1, {shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 3u, 8u, table.history_tokens())});
+        worker.submit(k1, {shelf::qwen4::PlePrefetchWorker::make_item(prompt_a.data(), 3u, 8u, table.history_tokens())});
         std::vector<shelf::bf16_t> pf_miss;
         check(!worker.try_take(k2, pf_miss, pf_err) && pf_err.ok(), "ple worker key mismatch misses cleanly");
-        shelf::runtime::PlePrefetchWorker throwing_worker(
+        shelf::qwen4::PlePrefetchWorker throwing_worker(
             [](std::span<const int32_t>, std::span<const int32_t>, std::vector<shelf::bf16_t>&) -> shelf::Status {
                 throw std::runtime_error("gather failed");
             });
-        throwing_worker.submit(k1, {shelf::runtime::PlePrefetchWorker::make_item(prompt_a.data(), 3u, 8u, table.history_tokens())});
+        throwing_worker.submit(k1, {shelf::qwen4::PlePrefetchWorker::make_item(prompt_a.data(), 3u, 8u, table.history_tokens())});
         check(!throwing_worker.try_take(k1, pf_miss, pf_err) && !pf_err.ok(), "gather exception returned to caller");
     }
 

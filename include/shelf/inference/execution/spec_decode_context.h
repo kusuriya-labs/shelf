@@ -1,7 +1,7 @@
 #pragma once
 
 #include <shelf/core/memory/types.h>
-#include <shelf/inference/state/gdn_state.h>
+#include <shelf/kernels/types/gdn_state.h>
 #include <cstdint>
 
 namespace shelf {

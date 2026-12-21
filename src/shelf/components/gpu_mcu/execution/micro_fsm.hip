@@ -4,7 +4,7 @@
 #include <shelf/components/gpu_mcu/execution/shadow_ngram.h>
 #include <shelf/components/gpu_mcu/infrastructure/fsm_worker.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/kernels/arch/mcu_arch_abi.h>
 
 #include <hip/hip_bf16.h>
 

@@ -4,7 +4,7 @@
 #include <shelf/kernels/arch/qsa/detail/qsa_common.h>
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
 #include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/kernels/arch/mcu_arch_abi.h>
 #endif
 
 #include <cstddef>

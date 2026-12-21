@@ -48,9 +48,10 @@ inference共通層
   inference/prefix     (radix tree / refcount 付き page 共有 / eviction)
       ↓
 kernel層
+  kernels/types      (純粋 POD / enum のみのヘッダオンリー層; shelf_kernels_types INTERFACE)
   kernels/optimized  (汎用プリミティブ; linear / attention / elementwise / rmsnorm / rope / sampling / ...)
   kernels/fused      (汎用融合カーネル; moe / exl3 / rotg4 / ...)
-  kernels/arch       (特定アーキテクチャのブロック演算; gdn / qsa / ple / hyper_connection / looped_qwen / mtp)
+  kernels/arch       (特定アーキテクチャのブロック演算; gdn / qsa / ple / hyper_connection / looped_qwen / mtp; shelf_kernels_arch)
   kernels/cpu        (ホスト AVX2 演算; shelf_cpu_moe)
   kernels/correctness (1 TU + detail/*.inc + standalone/)
       ↓
@@ -101,7 +102,7 @@ root namespace は `shelf`。`include/shelf/**` と `src/shelf/**` のディレ�
 | `shelf/models/inkling2/**` | `shelf::inkling2`（[テキスト実行](inkling2.md)） |
 | `shelf/models/hy4_flash/**` | `shelf::hy4` |
 | `shelf/models/mistral5/**` | `shelf::mistral5` |
-| `shelf/models/{model_weights_factory,loaded_model,tp_rank_model,tp_group,model_descriptor,backend_factory}.h` | `shelf::models` |
+| `shelf/models/{model_classification,loaded_model,tp_rank_model,tp_group,model_descriptor,backend_factory}.h` | `shelf::models` |
 | `shelf/engine/**` | `shelf::engine` |
 | `src/apps/**` | `shelf::app` / `shelf::bench::quality` |
 
@@ -176,7 +177,8 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   共通の `StagedH2DUploader` は既定で 16 MiB のスロットを 2 個使う。各転送の完了イベントをストリームのデバイスで記録し、完了を確認してからスロットを再利用・解放する。pinned メモリが不足した場合はヒープ上のスロットを使い、転送ごとにストリームを同期する。
   ロードスコープはスレッド単位で外側のアップローダーを再利用する。複数スレッドで共有するアップローダーはスロットの操作を直列化する。
   EXL3 の expert グループではコード列を先行して転送し、各 expert の `suh`、`svh`、マーカーをそれぞれ連続した領域に集めて転送してから重みを返す。
-- `shelf_gpu_mcu` は model 非依存の GPU-MCU 実行基盤。AQL キュー・CU 分割・共有／隔離 WGP 自動選択（`worker_runtime`）・常駐 FSM ライフサイクル共通セッション（`persistent_session`）・P2P リング・実行ポリシー解決（`mcu_policy`）とモデル非依存 HSACO ビューを持つ（具体 family を参照しない。Qwen4 固有メガカーネル HSACO は `shelf_qwen4` 側の `mcu_worker_images.cpp` / `mcu_batch_mtp.hip` へ埋め込む）
+- `shelf_gpu_mcu_abi` は GPU-MCU のデバイス ABI ヘッダ（`mcu_chain.h` / `p2p_protocol_contract.h` / `in_wgp_sampling_engine.h` / `moe_worker_abi.h` 等）を公開するヘッダオンリー INTERFACE target（`shelf_kernels_*` から `shelf_gpu_mcu` 実装ライブラリへの逆リンクを防ぐ）
+- `shelf_gpu_mcu` は model 非依存の GPU-MCU 実行基盤。AQL キュー・CU 分割・共有／隔離 WGP 自動選択（`worker_runtime`）・常駐 FSM ライフサイクル共通セッション（`persistent_session`）・P2P リング・実行ポリシー解決（`mcu_policy`）とモデル非依存 HSACO ビューを持つ（具体 family を参照しない。Qwen4 固有 ABI は `models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h`、Qwen4 固有メガカーネル HSACO および動的 MoE 発射器 `mcu_moe_dispatch.hip` は `shelf_qwen4` に置く）
 - `shelf_logit_processors` は `ScheduledRequest` や `Executor` に依存しない独立ライブラリ。grammar bitmask・presence penalty・repetition guard・`logit_bias`・`ja_langmix_guard` のホスト側ロジット後処理を提供し、縦切りモデルと共通 `shelf_runtime` の双方から利用できる
 - `shelf_prefix_radix` は `PagedKVPool` や GPU に依存しない純粋 CPU ライブラリ。圧縮 Radix 木・ランク別ページ表・参照カウント・CoW 計画・Retention Policy（`prefix_retention`）・Banker 予約判定を提供し、縦切りモデルと `shelf_inference_prefix` の双方から利用できる
 - `shelf_tp_host` は TP のホスト側実行基盤（`RankWorkerPool`・`AbortableBarrier`・`CollectiveFatalState`・4-GPU PCIe switch トポロジ検出 `PcieSwitchTopology4`・`ReduceTransport` 選択）を提供する独立ライブラリ
@@ -185,7 +187,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_runtime` は model 非依存の共通 runtime。Executor / ContinuousBatcher /
   DFlash2 spec decode / `ISpecDrafter` / spec state 操作 / request 処理 / token budget /
   prefix cache / decode backend / TP / graph / program / `IProgramPass` /
-  workspace layout / TP transport を持つ（`shelf_core` / `shelf_gpu` / `shelf_kernels_fused` に依存）
+  workspace layout / TP transport を持つ（`shelf_core` / `shelf_gpu` / `shelf_kernels_fused` / `shelf_kernels_arch` に依存）。外部トークン入力の非同期プリフェッチはモデル非依存の `ITokenPrefetcher`（`shelf/runtime/token_prefetcher.h`）経由で注入し、Qwen4 の `PlePrefetchWorker` は `models/qwen4/model/ple_prefetch_worker.h` に置く
 - `shelf_kernels_dflash2` は DFlash2 の device kernel（`shelf_kernels_optimized` に依存）
 - `shelf_dflash2` は DFlash2 の runtime（spec batch / session pool / tree /
   footprint / context state / executor / weights）。
@@ -195,9 +197,9 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_inference_state` / `shelf_inference_scheduling` /
   `shelf_inference_execution` / `shelf_inference_prefix` は model 非依存の
   state / scheduling / execution / prefix cache 層
-- `shelf_kernels_optimized` / `shelf_kernels_fused` /
-  `shelf_kernels_correctness` / `shelf_cpu_moe` は model 非依存の kernel 層
-  （`shelf_cpu_moe` は `kernels/cpu/` の AVX2 ホスト MoE 演算を担う）
+- `shelf_kernels_types`（INTERFACE）・`shelf_kernels_optimized` / `shelf_kernels_fused` /
+  `shelf_kernels_arch` / `shelf_kernels_correctness` / `shelf_cpu_moe` は model 非依存の kernel 層
+  （`shelf_kernels_{optimized,fused,arch}` は `shelf_runtime` / `shelf_inference_state` に依存しない。`shelf_kernels_arch` は GDN / QSA / PLE / HyperConnection / LoopedQwen / MTP のブロック演算を独立ターゲット化し、`shelf_mistral5_model`・`shelf_hy4_model` からはリンクしない。`shelf_cpu_moe` は `kernels/cpu/` の AVX2 ホスト MoE 演算を担う）
 - `shelf_model_common` は checkpoint identity gate と Graph emitter / shape check を持つ
   家族非依存 target。`Emitter` / `LoraLoweringBinding` / `checked_*` /
   `check_config_identity` の正本で、qwen35 / qwen4 / plamo3 / hunyuan_dense が使う。
@@ -259,7 +261,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   family は MTP block を `MtpDrafterInput` へ lowering するだけで、ここでは dense / Qwen4Exp の
   どれも名指ししない
 - `shelf_models` は family 選択と model 接続の入口
-  （`shelf::models::load_model_weights` / `LoadedModel` / `TpRankModel`）。`plamo3` と `hunyuan_dense` の source もここに置く。
+  （`shelf::models::classify_model_dir` / `probe_model_dir` / `LoadedModel` / `TpRankModel`）。`plamo3` と `hunyuan_dense` の source もここに置く。
   全 family の loader を link する唯一の target で、`shelf_qwen35_runtime` も link する。
   family 選択は config の構造だけが決め、identity の判定は `shelf_qwen_hybrid` の
   identity gate が担う（後述「Checkpoint識別」）。
@@ -272,8 +274,7 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
   TP では各ランクの実行領域と重みを保持し、要求バッチャーとプレフィックスキャッシュを
   ケースごとに生成する。後始末ではランクを同期し、要求状態とグラフを解放してからアリーナを戻す。
 
-`shelf_kernels_correctness` は `shelf_runtime` に link する一方、
-`shelf_runtime` は `shelf_core` / `shelf_gpu` / `shelf_kernels_fused` だけを使う。
+`shelf_kernels_correctness` はテスト検証用として `shelf_runtime` / `shelf_inference_state` に link する一方、製品カーネル層（`shelf_kernels_optimized` / `shelf_kernels_fused` / `shelf_kernels_arch`）は `shelf_core` / `shelf_gpu` / `shelf_kernels_types` / `shelf_gpu_mcu_abi` だけを使う。
 
 Hy4-flash の固有 kernel と実行は `models/hy4_flash` に置き、専用の `shelf_hy4_model` / `shelf_hy4_flash` target と `shelf-compute hy4` から利用する。共通 kernel 層には model 非依存の radix 選択などを置く。
 
@@ -325,16 +326,10 @@ weight の canonical → partition → preshuffle → upload の順序 contract 
 
 ### family をまたぐ境界
 
-`LoadedModelWeights` は 4 つの family weight 型の `std::variant` で、
-dense / Plamo3 / HunyuanDense / Inkling2 のいずれか 1 つだけを保持する（`qwen4/exp` と
-`qwen4/moe` は load 契約のみで、variant の member を持たない）。
-unsupported checkpoint は probe で拒否し、loaded weights へのアクセスは明示的である
-（`std::get_if<...>` が他 family では null を返す）。
-
 `ModelFamily` enum は `Dense` / `Qwen4Exp` / `Qwen4Moe` / `Plamo3` / `HunyuanDense` /
-`Inkling2` / `Mistral5` の 7 値。`probe_model_dir` は config の構造から family を選び、
-`load_model_weights` は config を読み、その family の loader で読み込み、その family の
-validation を実行する。ここでは GPU 上の実行方法を決めない。
+`Inkling2` / `Mistral5` / `Hy4Flash` の各系統を表し、`shelf/models/model_classification.h` の
+`classify_model_dir` / `probe_model_dir` / `family_of` が `config.json` 構造からモデル分類を行う。
+ここでは GPU 上の実行方法を決めない。
 
 `LoadedModel` は `load` / `borrow`、`family()`、`runs_grouped_experts()`、
 `hybrid_config()`、`embed_tokens()` / `lm_head()`、`build_model_definition()`、および
@@ -360,7 +355,7 @@ family 分岐はここに置き、apps は family を知らない。Executor の
   `WeightSlot` はタグ付き payload union と `exl3_layout_flags` を持つ trivially copyable な POD として Hot Path へ渡す。
 - **Model 自己記述・Backend 契約（`shelf::models` / `shelf::engine` / `shelf::runtime`）**:
   各モデルの能力・サポート形式・並列制約は `ModelDescriptor` / `ModelCapabilities` / `IModelInstance`（`shelf/models/model_descriptor.h`）で自己記述し、`model_policy` の検証も `validate_session_config` へ集約する。
-  独自ループを持つモデル（`inkling2`, `hy4_flash`）は `IInferenceBackend`（`shelf/runtime/inference_backend.h`, `shelf/models/backend_factory.h`, `shelf/models/hy4_flash/backend.h`）で隔離し、
+  独自ループを持つ `inkling2` は `IInferenceBackend`（`shelf/runtime/inference_backend.h`, `shelf/models/backend_factory.h`）で隔離し、
   `shelf::models::LoadedModel` や `apps/compute` に具象モデル型を露出させない。
   実行時チューニングは `RuntimeTuning`（`shelf/core/runtime_tuning.h`）で明示的に受け渡し、CLI からの `setenv` 書き戻しを行わない。
 - **State Pool・Spec State 契約（`shelf::state` / `shelf::kernel`）**:
@@ -368,9 +363,8 @@ family 分岐はここに置き、apps は family を知らない。Executor の
   リクエスト受付（`admit_request`）および Prefix Cache のスナップショット退避・復元をプール非依存に行う。
   投機デコードの QSA / PLE 状態履歴は `SpecStatePools` / `SpecStateHistory`（`shelf/inference/state/spec_state_history.h`）を正本とし、
   DFlash2 と MTP で共有する。Hot Path のディスパッチャ（GDN / QSA / PLE）は固定レイアウト POD の `StateViewTable`（`shelf/kernels/state_view_table.h`）を一次参照先として使用する。
-- **Speculative Drafter 契約（`shelf::runtime::spec` / `shelf::runtime::mtp`）**:
-  Online N-gram / DFlash2 / MTP は共通インターフェース `ISpecDrafter`（`shelf/runtime/spec/spec_drafter.h`,
-  `shelf/runtime/mtp/mtp_spec_drafter.h`）を通じて、`TargetFeedbackRequirements`・`DraftProposal`・`VerifyFeedback` をやり取りし、
+- **Speculative Drafter 契約（`shelf::runtime::spec`）**:
+  Online N-gram / DFlash2 は共通インターフェース `ISpecDrafter`（`shelf/runtime/spec/spec_drafter.h`）を通じて、`TargetFeedbackRequirements`・`DraftProposal`・`VerifyFeedback` をやり取りし、
   `SpecDecodeCoordinator`（`shelf/runtime/spec/spec_coordinator.h`）が提案・検証受理・`SpecStateHistorySet` ロールバックおよび `ContinuousBatcher` とのライフサイクルを統一オーケストレーションする。
 - **Program コンパイル・Execution 契約（`shelf::runtime` / `shelf::execution`）**:
   `build_program` は Cold Path の `IProgramPass` パイプライン（`QuantLoweringPass` / `GenericFusionPass` /
@@ -520,7 +514,7 @@ shelf-compute --serve-stdio   (token IDs / clef spans in -> token IDs / question
 ```
 
 `JointSchemaHead`（Clef-2 系）の層境界も他のモデル群と同一である。
-family 非依存の要求・応答型は `include/shelf/runtime/clef_types.h`、モデル層ファサードは `include/shelf/models/clef_head.h`（`shelf_models`）に置き、Qwen4 向けの重みロード・CPU 参照・HIP カーネル・`ClefHiddenCache` 実装は `include/shelf/models/qwen4/clef/` および `src/shelf/models/qwen4/clef/`（`shelf_qwen4`）へ閉じ込める。`engine` および `apps/compute` は `models/qwen4/clef/` を直接 include しない。
+要求・応答型は `include/shelf/models/qwen4/clef/clef_types.h`、モデル層ファサードは `include/shelf/models/clef_head.h`（`shelf_models`）に置き、Qwen4 向けの重みロード・CPU 参照・HIP カーネル・`ClefHiddenCache` 実装は `include/shelf/models/qwen4/clef/` および `src/shelf/models/qwen4/clef/`（`shelf_qwen4`）へ閉じ込める。`engine` および `apps/compute` は `models/clef_head.h` を経由し、`models/qwen4/clef/` を直接 include しない。
 
 判定では各チャンクの `token_hidden` を正規化する。`compute_logits=false` でもスケジューラーの契約上 `num_output_rows=1` とし、ページの追加予約と確定は `execute_batch` に任せる。Radix のチェックポイントと同じ長さのトークン列を保存し、対応する全ページの隠れ状態がそろった場合だけ復元する。通常生成中は同じ実行領域を使う判定を受け付けない。
 

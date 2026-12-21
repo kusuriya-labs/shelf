@@ -28,6 +28,7 @@ class CpuMoe;
 
 struct MoeAuxStream {
     void* mcu_runtime = nullptr;
+    Status (*shutdown_mcu_runtime)(void*&) noexcept = nullptr;
     hipStream_t stream = nullptr;
     hipEvent_t ev_start = nullptr;
     hipEvent_t ev_done = nullptr;
@@ -43,6 +44,14 @@ using CustomLayerDispatchFn = Result<OptimizedLaunchResult>(*)(
     size_t,
     HostExecutionContext&,
     hipStream_t);
+
+using McuGdnMoeChainDispatchFn = Result<OptimizedLaunchResult>(*)(
+    const ::shelf::runtime::Program&,
+    size_t,
+    size_t,
+    HostExecutionContext&,
+    hipStream_t,
+    bool);
 
 using CustomProgramDispatchFn = Result<bool>(*)(
     const ::shelf::runtime::Program&,
@@ -435,6 +444,9 @@ struct HostExecutionContext {
     bool capturing_graph = false;
     bool tp_active = false;
     CustomLayerDispatchFn custom_layer_dispatch = nullptr;
+    CustomLayerDispatchFn mcu_moe_subblock_dispatch = nullptr;
+    CustomLayerDispatchFn mcu_moe_dynamic_dispatch = nullptr;
+    McuGdnMoeChainDispatchFn mcu_gdn_moe_chain_dispatch = nullptr;
     bool use_batched_exl3 = false;
     bool tp_peer_armed = false;
     bool tp_peer_written = false;

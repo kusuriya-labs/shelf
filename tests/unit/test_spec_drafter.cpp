@@ -1,4 +1,3 @@
-#include <shelf/runtime/mtp/mtp_spec_drafter.h>
 #include <shelf/runtime/spec/spec_drafter.h>
 
 #include <array>
@@ -8,7 +7,6 @@
 #include <vector>
 
 namespace spec = shelf::runtime::spec;
-namespace mtp = shelf::runtime::mtp;
 
 namespace {
 
@@ -122,61 +120,11 @@ void test_dflash2_drafter() {
     check(drafter->shutdown().ok(), "dflash2 shutdown");
 }
 
-void test_mtp_drafter() {
-    mtp::MtpDraftGeometry geom{};
-    geom.hidden_size = 2048u;
-    geom.vocab_size = 151936u;
-    geom.num_hidden_layers = 32u;
-    geom.num_key_value_heads = 2u;
-    geom.attention_head_dim = 256u;
-
-    mtp::MtpDrafterConfig cfg{};
-    cfg.num_drafts = 4u;
-    cfg.max_seq_len = 4096u;
-    cfg.page_tokens = 16u;
-    cfg.max_batch_rows = 32u;
-
-    std::unique_ptr<spec::ISpecDrafter> drafter =
-        mtp::create_mtp_spec_drafter(geom, cfg, 2048u, false, nullptr);
-    check(drafter != nullptr, "mtp factory returned null");
-    check(std::strcmp(drafter->name(), "mtp") == 0, "mtp name mismatch");
-
-    const spec::TargetFeedbackRequirements req = drafter->requirements();
-    check(req.needs_normed_final_hidden, "mtp needs normed final hidden");
-    check(req.normed_hidden_width == 2048u, "mtp normed width matches");
-    check(req.layer_hidden_taps.empty(), "mtp has no intermediate layer taps");
-    check(!req.needs_host_token_ids, "mtp does not require host tokens");
-    check(req.supports_tp_sharded_propose, "mtp supports tp sharded propose");
-    check(drafter->reserve_bytes(2u, 4096u) > 0u, "mtp reserve_bytes > 0");
-    check(drafter->reserve_bytes(2u, 4096u) > drafter->reserve_bytes(1u, 4096u),
-          "mtp reserve scales with concurrency");
-
-    check(!drafter->propose(7u, 5, nullptr).ok(), "mtp propose before start must fail");
-    const std::array<int32_t, 2> prompt = {11, 22};
-    check(drafter->on_sequence_start(7u, prompt, nullptr).ok(), "mtp start");
-    auto prop = drafter->propose(7u, 5, nullptr);
-    check(prop.ok(), "mtp propose ok");
-    if (prop.ok()) {
-        check(prop.value().topology == spec::VerifyTopology::LinearChain,
-              "mtp topology is LinearChain");
-    }
-    spec::VerifyFeedback fb{};
-    fb.seq_slot = 7u;
-    fb.accepted_count = 1u;
-    fb.bonus_token = 33;
-    check(drafter->on_verify_accepted(fb, nullptr).ok(), "mtp verify accepted");
-    check(drafter->on_prefix_restored(7u, 2u, nullptr, nullptr).ok(), "mtp prefix restored");
-    check(drafter->on_sequence_finish(7u).ok(), "mtp finish");
-    check(!drafter->propose(7u, 5, nullptr).ok(), "mtp propose after finish must fail");
-    check(drafter->shutdown().ok(), "mtp shutdown");
-}
-
 }
 
 int main() {
     test_online_ngram_drafter();
     test_dflash2_drafter();
-    test_mtp_drafter();
     std::printf("test_spec_drafter: passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

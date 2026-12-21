@@ -1,7 +1,7 @@
 #pragma once
 
-#include <shelf/runtime/batch/device_batch_context.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/kernels/types/device_batch_context.h>
+#include <shelf/kernels/types/program_status.h>
 #include <shelf/kernels/optimized/sampling_limits.h>
 #include <shelf/kernels/optimized/sampling_rng.h>
 

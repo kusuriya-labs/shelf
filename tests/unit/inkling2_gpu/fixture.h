@@ -5,6 +5,7 @@
 
 #include <shelf/models/inkling2/decode_ops.h>
 #include <shelf/models/inkling2/exl3_decode.h>
+#include <shelf/models/inkling2/executor.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 

@@ -2,7 +2,7 @@
 #include <shelf/components/gpu_mcu/mcu_policy.h>
 #include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
 #include <shelf/components/sampling/ja_langmix_guard.h>
-#include <shelf/runtime/ple_prefetch_worker.h>
+#include <shelf/runtime/token_prefetcher.h>
 
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/runtime_tuning.h>
@@ -3043,14 +3043,16 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
         return boundary->save(boundary->context, position, stream);
     };
 
-    std::optional<PlePrefetchWorker> ple_worker;
+    std::unique_ptr<ITokenPrefetcher> prefetcher;
     std::vector<bf16_t> ple_buf;
     bool ple_used = false;
     const uint32_t ple_ranks = drafter.tp_hook != nullptr
         ? drafter.tp_hook->on_prefix_rank_count()
         : 1u;
-    if (ple_prefetch_enabled() && target.external_input_stateless && target.external_prefix_restore) {
-        ple_worker.emplace(target.external_input_stateless);
+    if (target.token_prefetch_enabled != nullptr && target.token_prefetch_enabled() &&
+        target.token_prefetcher_factory && target.external_input_stateless &&
+        target.external_prefix_restore) {
+        prefetcher = target.token_prefetcher_factory(target.external_input_stateless);
     }
     auto chunk_end_for = [&](uint32_t pos) -> uint32_t {
         return mtp_prefill_chunk_end(pos, prompt_count, chunk_limit, tail_position, junction_position);
@@ -3068,16 +3070,16 @@ Result<MtpPrefillOutput> mtp_spec_prefill(
 
         std::vector<ExecuteBatchOptions> per_rank_options;
         const std::vector<ExecuteBatchOptions>* options_ptr = nullptr;
-        if (ple_worker.has_value()) {
-            const std::vector<PlePrefetchKey> cur_keys{PlePrefetchKey{0u, begin, end}};
+        if (prefetcher != nullptr) {
+            const std::vector<TokenPrefetchKey> cur_keys{TokenPrefetchKey{0u, begin, end}};
             Status ple_err = Status::make_ok();
-            const bool taken = ple_worker->try_take(cur_keys, ple_buf, ple_err);
+            const bool taken = prefetcher->try_take(cur_keys, ple_buf, ple_err);
             if (!ple_err.ok()) return ple_err;
             if (end < prompt_count) {
                 const uint32_t next_end = chunk_end_for(end);
-                ple_worker->submit(
-                    {PlePrefetchKey{0u, end, next_end}},
-                    {PlePrefetchWorker::make_item(prompt_tokens, end, next_end, target.external_input_history_tokens)});
+                prefetcher->submit(
+                    {TokenPrefetchKey{0u, end, next_end}},
+                    {make_token_prefetch_item(prompt_tokens, end, next_end, target.external_input_history_tokens)});
             }
             if (taken) {
                 if (ple_buf.size() != static_cast<std::size_t>(rows) * target.model.geometry.hidden_size)

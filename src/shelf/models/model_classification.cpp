@@ -1,12 +1,12 @@
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 
+#include <shelf/models/common/model_identity.h>
+#include <shelf/models/common/qwen_hybrid/text_config.h>
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/models/plamo3/model/config.h>
-#include <shelf/models/qwen35/model/qwen35_config.h>
-#include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
@@ -77,17 +77,6 @@ Result<ModelFamily> probe_qwen4_moe_family(const std::string& model_dir) {
     return ModelFamily::Qwen4Exp;
 }
 
-}  // namespace
-
-ModelFamily model_family(const LoadedModelWeights& loaded) noexcept {
-    if (std::holds_alternative<shelf::inkling2::ModelWeights>(loaded))
-        return ModelFamily::Inkling2;
-    if (std::holds_alternative<shelf::hunyuan_dense::ModelWeights>(loaded))
-        return ModelFamily::HunyuanDense;
-    if (std::holds_alternative<shelf::muse_glimmer::ModelWeights>(loaded))
-        return ModelFamily::MuseGlimmer;
-    if (std::holds_alternative<shelf::plamo3::ModelWeights>(loaded)) return ModelFamily::Plamo3;
-    return ModelFamily::Dense;
 }
 
 ModelFamily family_of(const ModelClassification& classification) noexcept {
@@ -206,87 +195,4 @@ Result<ModelFamily> probe_model_dir(const std::string& model_dir) {
     return family_of(classification.value());
 }
 
-Result<LoadedModelWeights> load_model_weights(
-    const std::string& model_dir,
-    gpu::GpuArena& arena,
-    hipStream_t stream,
-    const shelf::qwen35::Qwen35LoadOptions& options) {
-    auto family = probe_model_dir(model_dir);
-    if (!family.ok()) return family.status();
-
-    switch (family.value()) {
-        case ModelFamily::Mistral5:
-            return Status::unsupported(
-                "mistral5 uses its own residency and IInferenceBackend entry",
-                __FILE__, __LINE__);
-        case ModelFamily::Qwen4Moe:
-            return Status::unsupported(
-                "qwen4_moe uses its own rank loader; load_model_weights is not its entry",
-                __FILE__, __LINE__);
-        case ModelFamily::Inkling2: {
-            if (options.load_mtp_layers || options.weights.partition_plan ||
-                !options.load_embedding || !options.load_lm_head || !options.load_final_norm ||
-                options.verify_quantized_payload_crc || options.quantize_lm_head_int8_w32)
-                return Status::unsupported("inkling2: unsupported text weight loading mode", __FILE__, __LINE__);
-            auto weights = shelf::inkling2::ModelWeights::load(model_dir, arena, stream);
-            if (!weights.ok()) return weights.status();
-            return LoadedModelWeights{weights.release()};
-        }
-        case ModelFamily::HunyuanDense: {
-            if (options.load_mtp_layers || options.weights.partition_plan ||
-                !options.load_embedding || !options.load_lm_head || !options.load_final_norm)
-                return Status::unsupported("hunyuan_v1_dense: MTP and tensor parallel loading are not supported", __FILE__, __LINE__);
-            auto config = shelf::hunyuan_dense::read_config(model_dir);
-            if (!config.ok()) return config.status();
-            shelf::hunyuan_dense::LoadOptions load_opts;
-            load_opts.verify_quantized_payload_crc = options.verify_quantized_payload_crc;
-            load_opts.quantize_lm_head_int8_w32 = options.quantize_lm_head_int8_w32;
-            auto weights = shelf::hunyuan_dense::load_weights(
-                model_dir, config.value(), arena, stream, load_opts);
-            if (!weights.ok()) return weights.status();
-            return LoadedModelWeights{weights.release()};
-        }
-        case ModelFamily::MuseGlimmer: {
-            if (options.load_mtp_layers || options.weights.partition_plan ||
-                !options.load_embedding || !options.load_lm_head || !options.load_final_norm)
-                return Status::unsupported("muse_glimmer: MTP and tensor parallel loading are not supported", __FILE__, __LINE__);
-            auto config = shelf::muse_glimmer::read_config(model_dir);
-            if (!config.ok()) return config.status();
-            shelf::muse_glimmer::LoadOptions load_opts;
-            load_opts.verify_quantized_payload_crc = options.verify_quantized_payload_crc;
-            load_opts.quantize_lm_head_int8_w32 = options.quantize_lm_head_int8_w32;
-            auto weights = shelf::muse_glimmer::load_weights(
-                model_dir, config.value(), arena, stream, load_opts);
-            if (!weights.ok()) return weights.status();
-            return LoadedModelWeights{weights.release()};
-        }
-        case ModelFamily::Plamo3: {
-            if (options.load_mtp_layers || options.weights.partition_plan ||
-                !options.load_embedding || !options.load_lm_head || !options.load_final_norm)
-                return Status::unsupported("plamo3: MTP and tensor parallel loading are not supported", __FILE__, __LINE__);
-            auto config = shelf::plamo3::read_config(model_dir);
-            if (!config.ok()) return config.status();
-            auto weights = shelf::plamo3::load_weights(model_dir, config.value(), arena, stream, options.verify_quantized_payload_crc);
-            if (!weights.ok()) return weights.status();
-            return LoadedModelWeights{weights.release()};
-        }
-        case ModelFamily::Qwen4Exp:
-            return Status::unsupported(
-                "Qwen4Exp checkpoints use the qwen4exp load path, not the compute "
-                "LoadedModel family",
-                __FILE__, __LINE__);
-        case ModelFamily::Dense: {
-            auto config = shelf::qwen35::read_qwen35_text_config(model_dir);
-            if (!config.ok()) return config.status();
-            auto weights =
-                shelf::qwen35::load_qwen35_weights_from_safetensors(model_dir, arena, stream, options);
-            if (!weights.ok()) return weights.status();
-            Status valid = shelf::qwen35::validate_qwen35_weights(weights.value(), config.value());
-            if (!valid.ok()) return valid;
-            return LoadedModelWeights{weights.release()};
-        }
-    }
-    return Status::unsupported("unhandled model family", __FILE__, __LINE__);
 }
-
-}  // namespace shelf::models

@@ -3,7 +3,7 @@
 #include <shelf/core/status.h>
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_runtime.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/workers/moe_worker_abi.h>
 
 #include <hip/hip_runtime.h>
 

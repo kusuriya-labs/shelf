@@ -4,6 +4,7 @@
 #include <shelf/core/runtime_tuning.h>
 #include <shelf/core/status.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/token_prefetcher.h>
 
 #include <algorithm>
 #include <condition_variable>
@@ -11,16 +12,18 @@
 #include <cstdlib>
 #include <exception>
 #include <future>
-#include <new>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <thread>
 #include <utility>
 #include <vector>
 
-namespace shelf {
-namespace runtime {
+namespace shelf::qwen4 {
+
+using PlePrefetchKey = ::shelf::runtime::TokenPrefetchKey;
+using PlePrefetchItem = ::shelf::runtime::TokenPrefetchItem;
 
 inline bool ple_prefetch_enabled() noexcept {
     const auto& proc_tuning = ::shelf::core::process_runtime_tuning();
@@ -29,28 +32,14 @@ inline bool ple_prefetch_enabled() noexcept {
     return env == nullptr || env[0] == '\0' || env[0] != '0';
 }
 
-struct PlePrefetchKey {
-    uint64_t request_id = 0u;
-    uint32_t begin = 0u;
-    uint32_t end = 0u;
-
-    bool operator==(const PlePrefetchKey& other) const noexcept {
-        return request_id == other.request_id && begin == other.begin && end == other.end;
-    }
-};
-
-struct PlePrefetchItem {
-    std::vector<int32_t> prefix_tail;
-    std::vector<int32_t> tokens;
-};
-
-class PlePrefetchWorker {
+class PlePrefetchWorker final : public ::shelf::runtime::ITokenPrefetcher {
  public:
-    explicit PlePrefetchWorker(ExternalInputStatelessFn gather) : gather_(std::move(gather)) {
+    explicit PlePrefetchWorker(::shelf::runtime::ExternalInputStatelessFn gather)
+        : gather_(std::move(gather)) {
         worker_ = std::thread([this] { run(); });
     }
 
-    ~PlePrefetchWorker() {
+    ~PlePrefetchWorker() override {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stop_ = true;
@@ -63,7 +52,7 @@ class PlePrefetchWorker {
     PlePrefetchWorker(const PlePrefetchWorker&) = delete;
     PlePrefetchWorker& operator=(const PlePrefetchWorker&) = delete;
 
-    void submit(std::vector<PlePrefetchKey> keys, std::vector<PlePrefetchItem> items) {
+    void submit(std::vector<PlePrefetchKey> keys, std::vector<PlePrefetchItem> items) override {
         if (keys.empty() || keys.size() != items.size() || !gather_) {
             clear_pending();
             return;
@@ -90,7 +79,7 @@ class PlePrefetchWorker {
 
     bool try_take(const std::vector<PlePrefetchKey>& keys,
                   std::vector<bf16_t>& out,
-                  Status& error) {
+                  Status& error) override {
         error = Status::make_ok();
         if (!pending_future_.valid() || pending_keys_ != keys) {
             clear_pending();
@@ -107,7 +96,7 @@ class PlePrefetchWorker {
         return true;
     }
 
-    void clear_pending() noexcept {
+    void clear_pending() noexcept override {
         pending_keys_.clear();
         pending_future_ = {};
         std::lock_guard<std::mutex> lock(mutex_);
@@ -116,11 +105,7 @@ class PlePrefetchWorker {
 
     static PlePrefetchItem make_item(const int32_t* prompt_tokens, uint32_t begin, uint32_t end,
                                      uint32_t history_tokens) {
-        const uint32_t tail = std::min(history_tokens, begin);
-        PlePrefetchItem item;
-        item.prefix_tail.assign(prompt_tokens + (begin - tail), prompt_tokens + begin);
-        item.tokens.assign(prompt_tokens + begin, prompt_tokens + end);
-        return item;
+        return ::shelf::runtime::make_token_prefetch_item(prompt_tokens, begin, end, history_tokens);
     }
 
  private:
@@ -166,7 +151,7 @@ class PlePrefetchWorker {
         }
     }
 
-    ExternalInputStatelessFn gather_;
+    ::shelf::runtime::ExternalInputStatelessFn gather_;
     std::thread worker_;
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -176,5 +161,4 @@ class PlePrefetchWorker {
     std::future<Result<std::vector<bf16_t>>> pending_future_;
 };
 
-}
 }

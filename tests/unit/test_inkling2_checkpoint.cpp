@@ -1,6 +1,6 @@
 #include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 
 #include <cstdio>
 #include <string_view>

@@ -5,7 +5,6 @@
 #include <shelf/kernels/fused/exl3/grouped.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/inference/execution/moe_dispatch.h>
-#include <shelf/inference/execution/mcu_moe_dispatch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/program_executor.h>
 #include <shelf/inference/execution/physical_launch.h>
@@ -2676,7 +2675,11 @@ struct SharedOverlapPlan {
 }
 
 Status shutdown_moe_aux_streams(MoeAuxStream& aux) {
-    Status mcu_st = shutdown_mcu_moe_runtime(aux.mcu_runtime);
+    Status mcu_st = Status::make_ok();
+    if (aux.mcu_runtime != nullptr && aux.shutdown_mcu_runtime != nullptr) {
+        mcu_st = aux.shutdown_mcu_runtime(aux.mcu_runtime);
+    }
+    aux.shutdown_mcu_runtime = nullptr;
     if (aux.stream == nullptr) return mcu_st;
     auto scope = ::shelf::gpu::ScopedDevice::create(aux.device);
     if (!scope.ok()) return scope.status();

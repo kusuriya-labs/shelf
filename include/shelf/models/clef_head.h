@@ -3,7 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
-#include <shelf/runtime/clef_types.h>
+#include <shelf/models/qwen4/clef/clef_types.h>
 
 #include <hip/hip_runtime.h>
 

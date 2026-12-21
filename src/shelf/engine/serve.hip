@@ -17,13 +17,13 @@
 #include <shelf/runtime/executor.h>
 #include <shelf/components/sampling/ja_langmix_guard.h>
 #include <shelf/components/sampling/logit_bias.h>
-#include <shelf/runtime/ple_prefetch_worker.h>
+#include <shelf/runtime/token_prefetcher.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/inference/state/paged_types.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/inference/state/gdn_state.h>
+#include <shelf/kernels/types/gdn_state.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/kernels/kv_types.h>
@@ -484,7 +484,7 @@ struct MtpServeContext {
     shelf::runtime::DeviceRequestDescriptor* c1_commit_request = nullptr;
     runtime::mtp::MtpSnapshotCache snapshots;
     runtime::OnlineNgramStats completed_ngram_stats{};
-    std::unique_ptr<shelf::runtime::PlePrefetchWorker> ple_worker;
+    std::unique_ptr<shelf::runtime::ITokenPrefetcher> token_prefetcher;
 };
 
 struct MtpBoundaryContext {
@@ -965,7 +965,7 @@ struct ServeController::Impl {
     }
 
     void mtp_release_pending(MtpServeContext& context, std::size_t index) {
-        if (context.ple_worker) context.ple_worker->clear_pending();
+        if (context.token_prefetcher) context.token_prefetcher->clear_pending();
         MtpPendingPrefill& request = *context.pending_prefill[index];
         auto* tp = state.tp_coordinator_;
         if (tp != nullptr) {
@@ -1232,7 +1232,10 @@ struct ServeController::Impl {
         auto* tp = state.tp_coordinator_;
         std::vector<bf16_t> ple_buf;
         bool have_ple = false;
-        const bool ple_on = !batch_has_mm && shelf::runtime::ple_prefetch_enabled() &&
+        const bool ple_on = !batch_has_mm &&
+                            target.token_prefetch_enabled != nullptr &&
+                            target.token_prefetch_enabled() &&
+                            target.token_prefetcher_factory &&
                             target.external_input_stateless && target.external_prefix_restore;
         auto restore_ple_history = [&](MtpPendingPrefill& req, uint32_t count) -> shelf::Status {
             const std::span<const int32_t> span(req.input_tokens.data(), count);
@@ -1243,26 +1246,27 @@ struct ServeController::Impl {
             return shelf::Status::make_ok();
         };
         if (ple_on) {
-            if (mtp.ple_worker == nullptr) {
-                mtp.ple_worker = std::make_unique<shelf::runtime::PlePrefetchWorker>(
+            if (mtp.token_prefetcher == nullptr) {
+                mtp.token_prefetcher = target.token_prefetcher_factory(
                     target.external_input_stateless);
             }
-            std::vector<shelf::runtime::PlePrefetchKey> cur_keys;
+            std::vector<shelf::runtime::TokenPrefetchKey> cur_keys;
             cur_keys.reserve(items.size());
             for (const PrefillItem& item : items) {
                 const MtpPendingPrefill& req = *mtp.pending_prefill[item.pending_idx];
-                cur_keys.push_back(shelf::runtime::PlePrefetchKey{
+                cur_keys.push_back(shelf::runtime::TokenPrefetchKey{
                     static_cast<uint64_t>(req.external_id), item.prompt_begin, item.prompt_end});
             }
             shelf::Status ple_err = shelf::Status::make_ok();
-            if (mtp.ple_worker->try_take(cur_keys, ple_buf, ple_err) && ple_err.ok() &&
+            if (mtp.token_prefetcher != nullptr &&
+                mtp.token_prefetcher->try_take(cur_keys, ple_buf, ple_err) && ple_err.ok() &&
                 ple_buf.size() ==
                     static_cast<std::size_t>(batch.num_tokens) * target.model.geometry.hidden_size) {
                 have_ple = true;
             }
         }
         auto schedule_next_ple_prefetch = [&]() {
-            if (!ple_on || mtp.ple_worker == nullptr) return;
+            if (!ple_on || mtp.token_prefetcher == nullptr) return;
             std::vector<uint32_t> sim_pos(mtp.pending_prefill.size(), 0u);
             for (std::size_t idx = 0u; idx < mtp.pending_prefill.size(); ++idx) {
                 sim_pos[idx] = mtp.pending_prefill[idx]->processed_tokens;
@@ -1270,8 +1274,8 @@ struct ServeController::Impl {
             for (const PrefillItem& item : items) {
                 sim_pos[item.pending_idx] = item.prompt_end;
             }
-            std::vector<shelf::runtime::PlePrefetchKey> next_keys;
-            std::vector<shelf::runtime::PlePrefetchItem> next_items;
+            std::vector<shelf::runtime::TokenPrefetchKey> next_keys;
+            std::vector<shelf::runtime::TokenPrefetchItem> next_items;
             uint32_t next_budget = row_budget;
             uint32_t next_outputs = 0u;
             for (std::size_t idx = 0u; idx < mtp.pending_prefill.size(); ++idx) {
@@ -1286,15 +1290,15 @@ struct ServeController::Impl {
                 const uint32_t take = next_end - sim_pos[idx];
                 const bool next_final = (next_end == prompt_len);
                 if (next_final && next_outputs >= out_cap) break;
-                next_keys.push_back(shelf::runtime::PlePrefetchKey{
+                next_keys.push_back(shelf::runtime::TokenPrefetchKey{
                     static_cast<uint64_t>(req.external_id), sim_pos[idx], next_end});
-                next_items.push_back(shelf::runtime::PlePrefetchWorker::make_item(
+                next_items.push_back(shelf::runtime::make_token_prefetch_item(
                     req.input_tokens.data(), sim_pos[idx], next_end, target.external_input_history_tokens));
                 next_budget -= take;
                 if (next_final) ++next_outputs;
             }
             if (!next_keys.empty()) {
-                mtp.ple_worker->submit(std::move(next_keys), std::move(next_items));
+                mtp.token_prefetcher->submit(std::move(next_keys), std::move(next_items));
             }
         };
 

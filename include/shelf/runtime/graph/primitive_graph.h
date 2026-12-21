@@ -1,7 +1,7 @@
 #pragma once
-#include <shelf/runtime/graph/grouped_row_shape.h>
+#include <shelf/kernels/types/grouped_row_shape.h>
 #include <shelf/runtime/graph/primitive_node.h>
-#include <shelf/runtime/graph/value_type.h>
+#include <shelf/kernels/types/value_type.h>
 #include <shelf/core/status.h>
 #include <cstdint>
 #include <vector>

@@ -2,8 +2,9 @@
 
 #include <shelf/core/memory/tensor.h>
 
-namespace shelf {
-namespace state {
+#include <type_traits>
+
+namespace shelf::state {
 
 using GdnStateScalar = float;
 
@@ -12,5 +13,6 @@ struct GDNState {
     gpu::Tensor recurrent_state;
 };
 
-}
+static_assert(std::is_trivially_copyable_v<GDNState>);
+
 }

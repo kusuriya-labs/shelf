@@ -15,7 +15,7 @@
 #include <shelf/components/gpu_mcu/mcu_policy.h>
 #include <shelf/components/tp/p2p_protocol_contract.h>
 #include <shelf/components/gpu_mcu/sampling/in_wgp_presence_penalty.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
 #include <shelf/components/sampling/ja_langmix_guard.h>
 #include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/spec/online_ngram.h>

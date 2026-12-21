@@ -8,7 +8,7 @@
 #include <shelf/quantization/fp8/fp8_frag.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
-#include <shelf/runtime/graph/value_type.h>
+#include <shelf/kernels/types/value_type.h>
 #include <shelf/runtime/program/device_program.h>
 #include <shelf/runtime/program/int8_activation_workspace.h>
 #include <shelf/runtime/program/program.h>

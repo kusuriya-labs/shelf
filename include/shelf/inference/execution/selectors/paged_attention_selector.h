@@ -1,5 +1,5 @@
 #pragma once
-#include <shelf/runtime/graph/value_type.h>
+#include <shelf/kernels/types/value_type.h>
 #include <shelf/kernels/kv_types.h>
 #include <cstdint>
 

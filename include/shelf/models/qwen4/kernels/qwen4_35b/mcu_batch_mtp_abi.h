@@ -3,7 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/arch/ple/ple_gather.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
 #include <shelf/runtime/program/program.h>
 #if !defined(SHELF_GPU_MCU_HSACO)
 #include <shelf/components/spec/spec_sampling_coupling.h>

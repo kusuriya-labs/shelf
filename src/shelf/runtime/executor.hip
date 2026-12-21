@@ -199,6 +199,9 @@ Status build_host_execution_context(
     ctx.value_trace = executor.value_trace;
     ctx.role = role;
     ctx.custom_layer_dispatch = executor.config.custom_decode.layer_dispatch;
+    ctx.mcu_moe_subblock_dispatch = executor.config.custom_decode.mcu_moe_subblock_dispatch;
+    ctx.mcu_moe_dynamic_dispatch = executor.config.custom_decode.mcu_moe_dynamic_dispatch;
+    ctx.mcu_gdn_moe_chain_dispatch = executor.config.custom_decode.mcu_gdn_moe_chain_dispatch;
     ctx.use_batched_exl3 = executor.config.custom_decode.use_batched_exl3 && !executor.config.tp;
     ctx.tp_graph_replay_only = options.tp_graph_replay_only;
     ctx.spec.gdn_spec_history = options.gdn_spec_history;

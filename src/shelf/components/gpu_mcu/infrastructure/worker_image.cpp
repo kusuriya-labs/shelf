@@ -1,6 +1,6 @@
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
 #include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/kernels/arch/mcu_arch_abi.h>
 
 #include <shelf_gpu_mcu_bf16_linear_pair_hsaco.inc>
 #include <shelf_gpu_mcu_exl3_grouped_hsaco.inc>

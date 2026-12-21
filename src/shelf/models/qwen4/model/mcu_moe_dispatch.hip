@@ -1,4 +1,4 @@
-#include <shelf/inference/execution/mcu_moe_dispatch.h>
+#include <shelf/models/qwen4/model/mcu_moe_dispatch.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/moe_dispatch.h>
@@ -19,7 +19,7 @@
 #include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
 #include <shelf/components/gpu_mcu/infrastructure/fsm_worker.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
 
 #include <hip/hip_runtime.h>
 
@@ -1467,11 +1467,15 @@ Result<McuMoeDeviceRuntime*> acquire_runtime(int device, bool capturing, MoeAuxS
         auto instance = std::make_unique<McuMoeDeviceRuntime>();
         const Status st = instance->init(device);
         if (!st.ok()) {
-            if (instance->fsm.valid()) owner.mcu_runtime = instance.release();
+            if (instance->fsm.valid()) {
+                owner.mcu_runtime = instance.release();
+                owner.shutdown_mcu_runtime = &shutdown_mcu_moe_runtime;
+            }
             return st;
         }
         rt = instance.release();
         owner.mcu_runtime = rt;
+        owner.shutdown_mcu_runtime = &shutdown_mcu_moe_runtime;
     }
     if (!rt->initialized || rt->device != device) {
         return Status::invalid_state("invalid MCU MoE runtime", __FILE__, __LINE__);

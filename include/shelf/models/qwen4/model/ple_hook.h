@@ -4,6 +4,7 @@
 #include <shelf/kernels/arch/ple/ple_gather.h>
 #include <shelf/models/common/qwen_backbone/ple/input.h>
 #include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/model/ple_prefetch_worker.h>
 #include <shelf/runtime/executor.h>
 
 #include <cstdint>
@@ -125,6 +126,12 @@ inline void install_ple_input_hook(
             if (!rows.ok()) return rows.status();
             out = std::move(rows.value());
             return Status::make_ok();
+        };
+        ex.token_prefetch_enabled = &::shelf::qwen4::ple_prefetch_enabled;
+        ex.token_prefetcher_factory =
+            [](::shelf::runtime::TokenPrefetchStatelessFn fn)
+            -> std::unique_ptr<::shelf::runtime::ITokenPrefetcher> {
+            return std::make_unique<::shelf::qwen4::PlePrefetchWorker>(std::move(fn));
         };
         return Status::make_ok();
     };

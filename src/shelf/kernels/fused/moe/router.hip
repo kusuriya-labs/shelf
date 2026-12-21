@@ -1,9 +1,9 @@
 #include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/kernels/fused/moe/router.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/kernels/types/program_status.h>
 #if defined(SHELF_GPU_MCU_HSACO)
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/workers/moe_worker_abi.h>
 #endif
 
 #include <hip/hip_runtime.h>

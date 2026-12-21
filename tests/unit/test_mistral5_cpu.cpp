@@ -12,7 +12,7 @@
 #include <shelf/models/mistral5/reference_cpu.h>
 #include <shelf/models/mistral5/state/slot_pool.h>
 #include "apps/compute/mistral5_serve_request.h"
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>

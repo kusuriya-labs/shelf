@@ -1,6 +1,6 @@
 #pragma once
 #include <shelf/runtime/graph/shape_spec.h>
-#include <shelf/runtime/graph/value_type.h>
+#include <shelf/kernels/types/value_type.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/quantization/quantization_types.h>
 #include <variant>

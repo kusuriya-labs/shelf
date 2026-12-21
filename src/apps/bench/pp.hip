@@ -8,10 +8,11 @@
 #include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/execution/row_bucket.h>
+#include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen4/exp/model.h>
 #include <shelf/models/tp_rank_model.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/inference/scheduling/sampling_params.h>
@@ -25,7 +26,7 @@
 #include <shelf/inference/state/paged_types.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/inference/state/gdn_state.h>
+#include <shelf/kernels/types/gdn_state.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/kernels/kv_types.h>

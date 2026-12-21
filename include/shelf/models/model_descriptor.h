@@ -7,7 +7,7 @@
 #include <shelf/inference/state/state_spec.h>
 #include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/model_geometry.h>

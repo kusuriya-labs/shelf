@@ -2,7 +2,7 @@
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 #if defined(SHELF_GPU_MCU_HSACO)
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/components/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/kernels/arch/mcu_arch_abi.h>
 #endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>

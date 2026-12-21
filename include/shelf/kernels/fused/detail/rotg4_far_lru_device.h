@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/inference/state/rotg4_far_lru.h>
+#include <shelf/kernels/types/rotg4_far_lru_view.h>
 
 #include <hip/hip_runtime.h>
 

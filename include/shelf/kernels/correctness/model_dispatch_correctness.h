@@ -3,7 +3,7 @@
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/program/device_program.h>
 #include <shelf/runtime/program/program.h>
-#include <shelf/kernels/model_dispatch_state.h>
+#include <shelf/inference/execution/model_dispatch_state.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
 
