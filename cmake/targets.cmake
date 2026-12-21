@@ -662,7 +662,6 @@ set(
     src/shelf/models/qwen4/moe/executor_definition.cpp
     src/shelf/models/qwen4/moe/load.cpp
     src/shelf/models/qwen4/moe/tp_rank_model.cpp
-    src/shelf/models/qwen4/runner.hip
     src/shelf/models/qwen4/clef/clef_head_config.cpp
     src/shelf/models/qwen4/clef/clef_head_weights.cpp
     src/shelf/models/qwen4/clef/clef_head_cpu.cpp
@@ -817,12 +816,10 @@ add_library(shelf_models STATIC
     src/shelf/models/hunyuan_dense/kernels/decode.hip
     src/shelf/models/hunyuan_dense/model/executor_definition.cpp
     src/shelf/models/hunyuan_dense/weights/model_weights.cpp
-    src/shelf/models/hunyuan_dense/runner.hip
     src/shelf/models/muse_glimmer/model/config.cpp
     src/shelf/models/muse_glimmer/model/direct_forward.hip
     src/shelf/models/muse_glimmer/model/executor_definition.cpp
     src/shelf/models/muse_glimmer/weights/model_weights.cpp
-    src/shelf/models/muse_glimmer/runner.hip
     src/shelf/models/muse_glimmer/vision/vision_weights.cpp
     src/shelf/models/muse_glimmer/vision/vision_encoder.hip
     src/shelf/models/plamo3/model/config.cpp
@@ -831,8 +828,6 @@ add_library(shelf_models STATIC
     src/shelf/models/plamo3/kernels/megakernel.hip
     src/shelf/models/plamo3/model/executor_definition.cpp
     src/shelf/models/plamo3/weights/model_weights.cpp
-    src/shelf/models/plamo3/runner.hip
-    src/shelf/models/qwen35/runner.hip
     src/shelf/models/model_classification.cpp
     src/shelf/models/model_descriptor.cpp
     src/shelf/models/loaded_model.cpp
