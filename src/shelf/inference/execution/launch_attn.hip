@@ -278,4 +278,36 @@ Result<OptimizedLaunchResult> try_launch_attn_kv(
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3};
 }
 
+hipError_t launch_attn_q_preprocess_direct(
+    const ::shelf::bf16_t* input, const ::shelf::bf16_t* weight,
+    ::shelf::bf16_t* gate, ::shelf::bf16_t* output,
+    const uint32_t* positions, const double* inv_freq,
+    uint32_t rows, uint32_t input_stride, uint32_t gate_stride,
+    uint32_t output_stride, uint32_t q_heads, float eps, float attention_factor,
+    hipStream_t stream) {
+    if (rows == 0u) return hipSuccess;
+    attn_q_preprocess<<<rows * q_heads, 64, 0, stream>>>(
+        reinterpret_cast<const bf16*>(input), reinterpret_cast<const bf16*>(weight),
+        reinterpret_cast<bf16*>(gate), reinterpret_cast<bf16*>(output),
+        positions, inv_freq, input_stride, gate_stride, output_stride,
+        q_heads, eps, attention_factor);
+    return hipGetLastError();
+}
+
+hipError_t launch_attn_kv_preprocess_direct(
+    const ::shelf::bf16_t* input, const ::shelf::bf16_t* weight,
+    const double* inv_freq, const uint32_t* positions,
+    const ::shelf::kernel::KvAppendCommonArgs& args,
+    ::shelf::bf16_t* k_pool, ::shelf::bf16_t* v_pool,
+    uint32_t rows, uint32_t input_stride, float eps, float attention_factor,
+    hipStream_t stream) {
+    if (rows == 0u) return hipSuccess;
+    attn_kv_preprocess<<<rows * 4u, 64, 0, stream>>>(
+        reinterpret_cast<const bf16*>(input), reinterpret_cast<const bf16*>(weight),
+        inv_freq, positions, args,
+        reinterpret_cast<bf16*>(k_pool), reinterpret_cast<bf16*>(v_pool),
+        input_stride, eps, attention_factor);
+    return hipGetLastError();
+}
+
 }

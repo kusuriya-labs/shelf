@@ -210,6 +210,54 @@ using GeometryValidator = std::function<Status(
     const GdnStatePoolLayout&,
     const PagedKVPool&)>;
 
+struct DirectForwardPlanSpec {
+    std::size_t workspace_bytes = 0u;
+    std::uint32_t external_input_count = 1u;
+    std::uint32_t external_output_count = 4u;
+    std::size_t logits_width = 0u;
+    bool needs_exl3_workspace = false;
+    bool needs_qsa_workspace = false;
+    bool has_hc_prefill_w8a8 = false;
+    std::uint32_t head_screen_weight_slot = UINT32_MAX;
+    std::uint32_t qsa_window_size = 0u;
+    std::uint32_t qsa_block_size = 0u;
+};
+
+using DirectForwardFn = Status (*)(
+    void* model_state,
+    ::shelf::execution::HostExecutionContext& ctx,
+    hipStream_t stream);
+
+using DirectTpForwardFn = Status (*)(
+    void* model_state,
+    ::shelf::execution::HostExecutionContext& ctx,
+    hipStream_t stream,
+    ::shelf::runtime::TpBarrierHook* tp_barrier,
+    int tp_rank);
+
+using DirectAttentionPlanSigFn = bool (*)(
+    void* model_state,
+    const ::shelf::execution::HostExecutionContext& ctx,
+    bool use_prefill,
+    uint32_t& out_key);
+
+using DirectQsaReplayFn = Status (*)(
+    void* model_state,
+    ::shelf::execution::HostExecutionContext& ctx,
+    hipStream_t stream);
+
+struct DirectForwardHooks {
+    DirectForwardFn run = nullptr;
+    DirectTpForwardFn run_tp = nullptr;
+    DirectAttentionPlanSigFn attention_plan_sig = nullptr;
+    DirectQsaReplayFn qsa_replay = nullptr;
+    DirectForwardPlanSpec plan_spec{};
+    std::shared_ptr<void> state;
+    bool active() const noexcept {
+        return run != nullptr || run_tp != nullptr;
+    }
+};
+
 struct ExecutorConfig {
     bool pipeline_draft_depths = false;
     uint32_t staging_slots() const noexcept { return pipeline_draft_depths ? 4u : 2u; }
@@ -273,6 +321,7 @@ struct ExecutorConfig {
         const char* single_decode_graph_env_override = nullptr;
     };
     CustomDecodeHooks custom_decode{};
+    DirectForwardHooks direct_forward{};
     ::shelf::execution::CustomDecodeCacheDestroyFn destroy_mcu_mtp = nullptr;
     ::shelf::execution::CustomDecodeCacheDestroyFn release_mcu_mtp = nullptr;
     bool (*is_mcu_mtp_resident)(void*) noexcept = nullptr;
@@ -562,6 +611,12 @@ struct Executor {
 
     ::shelf::runtime::ProgramSet program_set;
     bool program_set_ready = false;
+    bool direct_only = false;
+    bool direct_needs_exl3_workspace = false;
+    bool direct_needs_qsa_workspace = false;
+    uint32_t direct_external_input_count = 0u;
+    uint32_t direct_external_output_count = 0u;
+    std::size_t direct_workspace_bytes = 0u;
     std::vector<::shelf::runtime::TpExecutionSchedule> tp_schedules;
     std::vector<::shelf::execution::TpSegmentGraphCache> tp_segment_graphs;
     ::shelf::runtime::TpBarrierHook* tp_barrier = nullptr;
@@ -690,6 +745,9 @@ struct ExecutorPlan {
     uint32_t max_sequences = 0;
 
     ::shelf::runtime::ProgramSet program_set;
+    bool direct_only = false;
+    bool direct_needs_exl3_workspace = false;
+    bool direct_needs_qsa_workspace = false;
     std::vector<::shelf::runtime::TpExecutionSchedule> tp_schedules;
     std::vector<::shelf::runtime::WeightSlot> host_weight_slots;
     std::vector<::shelf::runtime::StaticParameterSlot> host_parameter_slots;

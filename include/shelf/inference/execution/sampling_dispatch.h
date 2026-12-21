@@ -17,6 +17,14 @@ Status apply_sampling_ja_langmix_guard(const HostExecutionContext& ctx, const Ho
 
 SamplingChoice sampling_choice(const HostExecutionContext& ctx, uint32_t vocab);
 
+Status direct_sampling_f32(
+    float* logits,
+    uint32_t logits_row_stride,
+    uint32_t vocab_size,
+    int32_t* sampled_tokens,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
 Result<OptimizedLaunchResult> try_launch_sampling(
     const ::shelf::runtime::Program& program,
     size_t dispatch_index,

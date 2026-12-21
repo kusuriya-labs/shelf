@@ -96,6 +96,176 @@ bool should_use_paged_attention_prefill(uint32_t rows, const HostExecutionContex
 
 }  // namespace
 
+Result<PagedAttentionResolvedArgs> resolve_paged_attention_args_direct(
+    const DirectPagedAttentionRequest& req,
+    const HostExecutionContext& ctx) {
+    if (req.q == nullptr || req.output == nullptr || req.q_features == 0u)
+        return Status::invalid_state("paged-attention: invalid q/output", __FILE__, __LINE__);
+    if (req.output_dtype != ::shelf::runtime::ValueDType::BF16 &&
+        req.output_dtype != ::shelf::runtime::ValueDType::F32)
+        return Status::invalid_state("paged-attention: output dtype != BF16/F32", __FILE__, __LINE__);
+    if (req.q_row_stride < req.q_features || req.output_row_stride < req.q_features)
+        return Status::invalid_state("paged-attention: row_stride < feature_count", __FILE__, __LINE__);
+    if (req.head_dim == 0u || req.head_dim > 256u || req.q_features % req.head_dim != 0u)
+        return Status::invalid_state("paged-attention: head_dim invalid", __FILE__, __LINE__);
+    const uint32_t q_heads = req.q_features / req.head_dim;
+
+    const uint32_t dtype_raw = ctx.model_state.kv_dtype;
+    if (dtype_raw > static_cast<uint32_t>(::shelf::kernel::KVCacheDType::ROTG4))
+        return Status::invalid_state("paged-attention: unknown KV dtype", __FILE__, __LINE__);
+    const ::shelf::kernel::KVCacheDType kv_dtype =
+        static_cast<::shelf::kernel::KVCacheDType>(dtype_raw);
+    const bool fp8 = kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3;
+    const bool rotg4 = kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4;
+
+    uint32_t page_tokens = 0, num_pages = 0, num_layers = 0, kv_heads = 0, pool_head_dim = 0;
+    uint32_t ept = 0, epp = 0, epl = 0;
+    PagedAttentionResolvedArgs out_args;
+    out_args.kv_dtype = kv_dtype;
+    out_args.output_dtype = req.output_dtype;
+    out_args.qsa_top_k = req.qsa_top_k;
+
+    if (rotg4) {
+        const PagedKVPoolRotG4View& kv = ctx.model_state.kv_rotg4;
+        if (kv.k_pool == nullptr || kv.v_pool == nullptr)
+            return Status::invalid_state("paged-attention: RotG4 pool null", __FILE__, __LINE__);
+        page_tokens = kv.page_tokens; num_pages = kv.num_pages;
+        num_layers = kv.num_attention_layers; kv_heads = kv.kv_heads; pool_head_dim = kv.head_dim;
+        ept = kv.kv_heads * kv.head_dim;
+        epp = kv.page_tokens * ept;
+        epl = kv.num_pages * epp;
+        out_args.k_rotg4_pool = kv.k_pool; out_args.v_rotg4_pool = kv.v_pool;
+        out_args.k_rotg4_host_pool = kv.k_host_pool; out_args.v_rotg4_host_pool = kv.v_host_pool;
+        out_args.rotg4_vram_num_pages = kv.vram_num_pages != 0u ? kv.vram_num_pages : kv.num_pages;
+        out_args.rotg4_host_num_pages = kv.host_num_pages;
+        out_args.k_rotg4_sink_pool = kv.k_sink_pool;
+        out_args.v_rotg4_sink_pool = kv.v_sink_pool;
+        out_args.rotg4_page_sink_ids = kv.page_sink_ids;
+        out_args.rotg4_sink_slots = kv.sink_slots;
+        out_args.rotg4_sink_slot_tokens = kv.sink_slot_tokens;
+        out_args.rotg4_format = kv.format;
+        out_args.rotg4_source_layer = req.layer;
+    } else if (fp8) {
+        const PagedKVPoolFP8View& kv = ctx.model_state.kv_fp8;
+        if (kv.k_pool == nullptr || kv.v_pool == nullptr ||
+            kv.k_scale_pool == nullptr || kv.v_scale_pool == nullptr)
+            return Status::invalid_state("paged-attention: fp8 pool null", __FILE__, __LINE__);
+        page_tokens = kv.page_tokens; num_pages = kv.num_pages;
+        num_layers = kv.num_attention_layers; kv_heads = kv.kv_heads; pool_head_dim = kv.head_dim;
+        ept = kv.elems_per_token; epp = kv.elems_per_page; epl = kv.elems_per_layer;
+        out_args.k_fp8_pool = kv.k_pool; out_args.v_fp8_pool = kv.v_pool;
+        out_args.k_scale_pool = kv.k_scale_pool; out_args.v_scale_pool = kv.v_scale_pool;
+    } else {
+        const PagedKVPoolBF16View& kv = ctx.model_state.kv_bf16;
+        if (kv.k_pool == nullptr || kv.v_pool == nullptr)
+            return Status::invalid_state("paged-attention: bf16 pool null", __FILE__, __LINE__);
+        page_tokens = kv.page_tokens; num_pages = kv.num_pages;
+        num_layers = kv.num_attention_layers; kv_heads = kv.kv_heads; pool_head_dim = kv.head_dim;
+        ept = kv.elems_per_token; epp = kv.elems_per_page; epl = kv.elems_per_layer;
+        out_args.k_bf16_pool = kv.k_pool; out_args.v_bf16_pool = kv.v_pool;
+    }
+
+    if (page_tokens == 0u || num_pages == 0u || num_layers == 0u || kv_heads == 0u || pool_head_dim == 0u)
+        return Status::invalid_state("paged-attention: pool geometry invalid", __FILE__, __LINE__);
+    if (req.layer >= num_layers)
+        return Status::invalid_state("paged-attention: layer out of range", __FILE__, __LINE__);
+    if (pool_head_dim != req.head_dim)
+        return Status::invalid_state("paged-attention: pool head_dim != group_size", __FILE__, __LINE__);
+    if (q_heads % kv_heads != 0u)
+        return Status::invalid_state("paged-attention: q_heads % kv_heads != 0", __FILE__, __LINE__);
+
+    const uint64_t exp_ept = static_cast<uint64_t>(kv_heads) * req.head_dim;
+    const uint64_t exp_epp = static_cast<uint64_t>(page_tokens) * exp_ept;
+    const uint64_t exp_epl = static_cast<uint64_t>(num_pages) * exp_epp;
+    if (static_cast<uint64_t>(ept) != exp_ept || static_cast<uint64_t>(epp) != exp_epp ||
+        static_cast<uint64_t>(epl) != exp_epl)
+        return Status::invalid_state("paged-attention: pool stride inconsistent", __FILE__, __LINE__);
+    if (exp_ept > UINT32_MAX || exp_epp > UINT32_MAX || exp_epl > UINT32_MAX)
+        return Status::invalid_state("paged-attention: pool exceeds uint32", __FILE__, __LINE__);
+
+    const uint32_t rows = ctx.actual_rows;
+    if (rows > 0u) {
+        if (ctx.row_sequence_slots == nullptr || ctx.row_positions == nullptr)
+            return Status::invalid_state("paged-attention: row metadata null", __FILE__, __LINE__);
+    }
+    const auto& bt = ctx.model_state.block_table;
+    if (bt.block_tables == nullptr || bt.max_sequences == 0u || bt.block_table_stride == 0u)
+        return Status::invalid_state("paged-attention: block table invalid", __FILE__, __LINE__);
+
+    const uint64_t capacity = static_cast<uint64_t>(bt.block_table_stride) * page_tokens;
+    if (static_cast<uint64_t>(ctx.spec.max_visible_tokens) > capacity)
+        return Status::invalid_state("paged-attention: max_visible > capacity", __FILE__, __LINE__);
+
+    auto& c = out_args.common;
+    c.q = req.q;
+    c.output = req.output;
+    c.output_dtype = (req.output_dtype == ::shelf::runtime::ValueDType::F32)
+        ? ::shelf::kernel::PagedAttentionOutputDType::F32
+        : ::shelf::kernel::PagedAttentionOutputDType::BF16;
+    c.q_row_stride = req.q_row_stride;
+    c.output_row_stride = req.output_row_stride;
+    c.row_sequence_slots = ctx.row_sequence_slots;
+    c.row_positions = ctx.row_positions;
+    c.tree_anc_offsets = ctx.spec.tree_anc_offsets;
+    c.tree_anc_positions = ctx.spec.tree_anc_positions;
+    c.tree_committed_end = ctx.spec.tree_committed_end;
+    c.tree_committed_end_rows = ctx.spec.tree_committed_end_rows;
+    if ((c.tree_anc_offsets == nullptr) != (c.tree_anc_positions == nullptr))
+        return Status::invalid_state("paged-attention: tree visibility pair mismatch",
+                                     __FILE__, __LINE__);
+    if (c.tree_anc_offsets != nullptr &&
+        static_cast<uint64_t>(c.tree_committed_end) > capacity)
+        return Status::invalid_state("paged-attention: tree committed > capacity",
+                                     __FILE__, __LINE__);
+    c.block_tables = bt.block_tables;
+    c.block_table_stride = bt.block_table_stride;
+    c.max_sequences = bt.max_sequences;
+    c.rows = rows;
+    c.layer = req.layer;
+    c.page_tokens = page_tokens;
+    c.num_pages = num_pages;
+    c.num_attention_layers = num_layers;
+    c.q_heads = q_heads;
+    c.kv_heads = kv_heads;
+    c.head_dim = req.head_dim;
+    c.elems_per_token = ept;
+    c.elems_per_page = epp;
+    c.elems_per_layer = epl;
+    c.scale = req.scale;
+    c.sliding_window = req.sliding_window;
+    if (req.block_mask != nullptr && !ctx.block_mask_all_ones) {
+        if (req.mask_feature_bytes == 0u || req.mask_row_stride < req.mask_feature_bytes)
+            return Status::invalid_state("paged-attention: block mask contract invalid",
+                                         __FILE__, __LINE__);
+        if (req.mask_block_size == 0u || (req.mask_block_size & (req.mask_block_size - 1u)) != 0u)
+            return Status::invalid_state(
+                "paged-attention: block mask size is not a power of two", __FILE__,
+                __LINE__);
+        uint32_t shift = 0u;
+        while ((1u << shift) < req.mask_block_size) ++shift;
+        c.block_mask = req.block_mask;
+        c.mask_stride = req.mask_row_stride;
+        c.mask_blocks = req.mask_feature_bytes * 8u;
+        c.mask_block_shift = shift;
+        const bool mask_covers_visible =
+            static_cast<uint64_t>(ctx.spec.max_visible_tokens) <=
+            (static_cast<uint64_t>(c.mask_blocks) << shift);
+        out_args.mask_covers_visible = mask_covers_visible;
+        if (!mask_covers_visible) {
+            const bool qsa_dense_ready =
+                ctx.qsa_dense_blocks != nullptr && ctx.qsa_dense_counts != nullptr &&
+                ctx.qsa_dense_mask_ptr == c.block_mask && ctx.qsa_dense_row_stride != 0u &&
+                ctx.qsa_dense_rows >= rows;
+            if (out_args.qsa_top_k == 0u || !qsa_dense_ready) {
+                return Status::invalid_state(
+                    "paged-attention: block mask does not cover max visible tokens",
+                    __FILE__, __LINE__);
+            }
+        }
+    }
+    return out_args;
+}
+
 Result<PagedAttentionResolvedArgs> resolve_paged_attention_args(
     const ::shelf::runtime::Program& program, size_t dispatch_index,
     const HostExecutionContext& ctx) {
@@ -134,183 +304,42 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args(
 
     if (q_in.dtype != ::shelf::runtime::ValueDType::BF16)
         return Status::invalid_state("paged-attention: Q dtype != BF16", __FILE__, __LINE__);
-    if (out.dtype != ::shelf::runtime::ValueDType::BF16 && out.dtype != ::shelf::runtime::ValueDType::F32)
-        return Status::invalid_state("paged-attention: output dtype != BF16/F32", __FILE__, __LINE__);
     if (q_in.row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS ||
         out.row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS)
         return Status::invalid_state("paged-attention: row_domain != TOKEN_ROWS", __FILE__, __LINE__);
-    if (q_in.feature_count == 0 || out.feature_count == 0)
-        return Status::invalid_state("paged-attention: feature_count == 0", __FILE__, __LINE__);
-    if (q_in.row_stride < q_in.feature_count || out.row_stride < out.feature_count)
-        return Status::invalid_state("paged-attention: row_stride < feature_count", __FILE__, __LINE__);
     if (q_in.feature_count != out.feature_count)
         return Status::invalid_state("paged-attention: Q/output feature_count mismatch", __FILE__, __LINE__);
 
-    const uint32_t head_dim = b.group_size;
-    if (head_dim == 0u || head_dim > 256u || q_in.feature_count % head_dim != 0u)
-        return Status::invalid_state("paged-attention: head_dim invalid", __FILE__, __LINE__);
-    const uint32_t q_heads = q_in.feature_count / head_dim;
-
-    const uint32_t dtype_raw = ctx.model_state.kv_dtype;
-    if (dtype_raw > static_cast<uint32_t>(::shelf::kernel::KVCacheDType::ROTG4))
-        return Status::invalid_state("paged-attention: unknown KV dtype", __FILE__, __LINE__);
-    const ::shelf::kernel::KVCacheDType kv_dtype =
-        static_cast<::shelf::kernel::KVCacheDType>(dtype_raw);
-    const bool fp8 = kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3;
-    const bool rotg4 = kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4;
-
-    uint32_t page_tokens = 0, num_pages = 0, num_layers = 0, kv_heads = 0, pool_head_dim = 0;
-    uint32_t ept = 0, epp = 0, epl = 0;
-    PagedAttentionResolvedArgs out_args;
-    out_args.kv_dtype = kv_dtype;
-    out_args.output_dtype = out.dtype;
+    uint32_t qsa_top_k = 0u;
     if (b.input_count == 2u) {
         for (const auto& producer : program.dispatches) {
             if (producer.kernel_id == KernelId::QSA_SELECT && producer.output_count == 1u &&
                 producer.output_slots[0] == b.input_slots[1]) {
-                out_args.qsa_top_k = producer.compute_spec;
+                qsa_top_k = producer.compute_spec;
                 break;
             }
         }
     }
 
-
-    if (rotg4) {
-        const PagedKVPoolRotG4View& kv = ctx.model_state.kv_rotg4;
-        if (kv.k_pool == nullptr || kv.v_pool == nullptr)
-            return Status::invalid_state("paged-attention: RotG4 pool null", __FILE__, __LINE__);
-        page_tokens = kv.page_tokens; num_pages = kv.num_pages;
-        num_layers = kv.num_attention_layers; kv_heads = kv.kv_heads; pool_head_dim = kv.head_dim;
-        ept = kv.kv_heads * kv.head_dim;
-        epp = kv.page_tokens * ept;
-        epl = kv.num_pages * epp;
-        out_args.k_rotg4_pool = kv.k_pool; out_args.v_rotg4_pool = kv.v_pool;
-        out_args.k_rotg4_host_pool = kv.k_host_pool; out_args.v_rotg4_host_pool = kv.v_host_pool;
-        out_args.rotg4_vram_num_pages = kv.vram_num_pages != 0u ? kv.vram_num_pages : kv.num_pages;
-        out_args.rotg4_host_num_pages = kv.host_num_pages;
-        out_args.k_rotg4_sink_pool = kv.k_sink_pool;
-        out_args.v_rotg4_sink_pool = kv.v_sink_pool;
-        out_args.rotg4_page_sink_ids = kv.page_sink_ids;
-        out_args.rotg4_sink_slots = kv.sink_slots;
-        out_args.rotg4_sink_slot_tokens = kv.sink_slot_tokens;
-        out_args.rotg4_format = kv.format;
-        out_args.rotg4_source_layer = layer;
-    } else if (fp8) {
-        const PagedKVPoolFP8View& kv = ctx.model_state.kv_fp8;
-        if (kv.k_pool == nullptr || kv.v_pool == nullptr ||
-            kv.k_scale_pool == nullptr || kv.v_scale_pool == nullptr)
-            return Status::invalid_state("paged-attention: fp8 pool null", __FILE__, __LINE__);
-        page_tokens = kv.page_tokens; num_pages = kv.num_pages;
-        num_layers = kv.num_attention_layers; kv_heads = kv.kv_heads; pool_head_dim = kv.head_dim;
-        ept = kv.elems_per_token; epp = kv.elems_per_page; epl = kv.elems_per_layer;
-        out_args.k_fp8_pool = kv.k_pool; out_args.v_fp8_pool = kv.v_pool;
-        out_args.k_scale_pool = kv.k_scale_pool; out_args.v_scale_pool = kv.v_scale_pool;
-    } else {
-        const PagedKVPoolBF16View& kv = ctx.model_state.kv_bf16;
-        if (kv.k_pool == nullptr || kv.v_pool == nullptr)
-            return Status::invalid_state("paged-attention: bf16 pool null", __FILE__, __LINE__);
-        page_tokens = kv.page_tokens; num_pages = kv.num_pages;
-        num_layers = kv.num_attention_layers; kv_heads = kv.kv_heads; pool_head_dim = kv.head_dim;
-        ept = kv.elems_per_token; epp = kv.elems_per_page; epl = kv.elems_per_layer;
-        out_args.k_bf16_pool = kv.k_pool; out_args.v_bf16_pool = kv.v_pool;
+    DirectPagedAttentionRequest req{};
+    req.layer = layer;
+    req.q = static_cast<const bf16_t*>(q_in.ptr);
+    req.q_row_stride = q_in.row_stride;
+    req.output = out.ptr;
+    req.output_dtype = out.dtype;
+    req.output_row_stride = out.row_stride;
+    req.q_features = q_in.feature_count;
+    req.head_dim = b.group_size;
+    req.scale = b.scalar_a;
+    req.sliding_window = b.flags;
+    if (b.input_count == 2u) {
+        req.block_mask = static_cast<const uint8_t*>(mask_in.ptr);
+        req.mask_row_stride = mask_in.row_stride;
+        req.mask_feature_bytes = mask_in.feature_count;
+        req.mask_block_size = b.rotary_dim;
+        req.qsa_top_k = qsa_top_k;
     }
-
-    if (page_tokens == 0u || num_pages == 0u || num_layers == 0u || kv_heads == 0u || pool_head_dim == 0u)
-        return Status::invalid_state("paged-attention: pool geometry invalid", __FILE__, __LINE__);
-    if (layer >= num_layers)
-        return Status::invalid_state("paged-attention: layer out of range", __FILE__, __LINE__);
-    if (pool_head_dim != head_dim)
-        return Status::invalid_state("paged-attention: pool head_dim != group_size", __FILE__, __LINE__);
-    if (q_heads % kv_heads != 0u)
-        return Status::invalid_state("paged-attention: q_heads % kv_heads != 0", __FILE__, __LINE__);
-
-    const uint64_t exp_ept = static_cast<uint64_t>(kv_heads) * head_dim;
-    const uint64_t exp_epp = static_cast<uint64_t>(page_tokens) * exp_ept;
-    const uint64_t exp_epl = static_cast<uint64_t>(num_pages) * exp_epp;
-    if (static_cast<uint64_t>(ept) != exp_ept || static_cast<uint64_t>(epp) != exp_epp ||
-        static_cast<uint64_t>(epl) != exp_epl)
-        return Status::invalid_state("paged-attention: pool stride inconsistent", __FILE__, __LINE__);
-    if (exp_ept > UINT32_MAX || exp_epp > UINT32_MAX || exp_epl > UINT32_MAX)
-        return Status::invalid_state("paged-attention: pool exceeds uint32", __FILE__, __LINE__);
-
-    const uint32_t rows = ctx.actual_rows;
-    if (rows > 0u) {
-        if (ctx.row_sequence_slots == nullptr || ctx.row_positions == nullptr)
-            return Status::invalid_state("paged-attention: row metadata null", __FILE__, __LINE__);
-    }
-    const auto& bt = ctx.model_state.block_table;
-    if (bt.block_tables == nullptr || bt.max_sequences == 0u || bt.block_table_stride == 0u)
-        return Status::invalid_state("paged-attention: block table invalid", __FILE__, __LINE__);
-
-    const uint64_t capacity = static_cast<uint64_t>(bt.block_table_stride) * page_tokens;
-    if (static_cast<uint64_t>(ctx.spec.max_visible_tokens) > capacity)
-        return Status::invalid_state("paged-attention: max_visible > capacity", __FILE__, __LINE__);
-
-    auto& c = out_args.common;
-    c.q = static_cast<const bf16_t*>(q_in.ptr);
-    c.output = out.ptr;
-    c.output_dtype = (out.dtype == ::shelf::runtime::ValueDType::F32)
-        ? ::shelf::kernel::PagedAttentionOutputDType::F32
-        : ::shelf::kernel::PagedAttentionOutputDType::BF16;
-    c.q_row_stride = q_in.row_stride;
-    c.output_row_stride = out.row_stride;
-    c.row_sequence_slots = ctx.row_sequence_slots;
-    c.row_positions = ctx.row_positions;
-    c.tree_anc_offsets = ctx.spec.tree_anc_offsets;
-    c.tree_anc_positions = ctx.spec.tree_anc_positions;
-    c.tree_committed_end = ctx.spec.tree_committed_end;
-    c.tree_committed_end_rows = ctx.spec.tree_committed_end_rows;
-    if ((c.tree_anc_offsets == nullptr) != (c.tree_anc_positions == nullptr))
-        return Status::invalid_state("paged-attention: tree visibility pair mismatch",
-                                     __FILE__, __LINE__);
-    if (c.tree_anc_offsets != nullptr &&
-        static_cast<uint64_t>(c.tree_committed_end) > capacity)
-        return Status::invalid_state("paged-attention: tree committed > capacity",
-                                     __FILE__, __LINE__);
-    c.block_tables = bt.block_tables;
-    c.block_table_stride = bt.block_table_stride;
-    c.max_sequences = bt.max_sequences;
-    c.rows = rows;
-    c.layer = layer;
-    c.page_tokens = page_tokens;
-    c.num_pages = num_pages;
-    c.num_attention_layers = num_layers;
-    c.q_heads = q_heads;
-    c.kv_heads = kv_heads;
-    c.head_dim = head_dim;
-    c.elems_per_token = ept;
-    c.elems_per_page = epp;
-    c.elems_per_layer = epl;
-    c.scale = b.scalar_a;
-    c.sliding_window = b.flags;
-    if (b.input_count == 2u && !ctx.block_mask_all_ones) {
-        if (b.rotary_dim == 0u || (b.rotary_dim & (b.rotary_dim - 1u)) != 0u)
-            return Status::invalid_state(
-                "paged-attention: block mask size is not a power of two", __FILE__,
-                __LINE__);
-        uint32_t shift = 0u;
-        while ((1u << shift) < b.rotary_dim) ++shift;
-        c.block_mask = static_cast<const uint8_t*>(mask_in.ptr);
-        c.mask_stride = mask_in.row_stride;
-        c.mask_blocks = static_cast<uint32_t>(mask_in.feature_count) * 8u;
-        c.mask_block_shift = shift;
-        const bool mask_covers_visible =
-            static_cast<uint64_t>(ctx.spec.max_visible_tokens) <=
-            (static_cast<uint64_t>(c.mask_blocks) << shift);
-        out_args.mask_covers_visible = mask_covers_visible;
-        if (!mask_covers_visible) {
-            const bool qsa_dense_ready =
-                ctx.qsa_dense_blocks != nullptr && ctx.qsa_dense_counts != nullptr &&
-                ctx.qsa_dense_mask_ptr == c.block_mask && ctx.qsa_dense_row_stride != 0u &&
-                ctx.qsa_dense_rows >= rows;
-            if (out_args.qsa_top_k == 0u || !qsa_dense_ready) {
-                return Status::invalid_state(
-                    "paged-attention: block mask does not cover max visible tokens",
-                    __FILE__, __LINE__);
-            }
-        }
-    }
-    return out_args;
+    return resolve_paged_attention_args_direct(req, ctx);
 }
 
 // The split kernels are separate instantiations per kv dtype, so the planner has to ask the
@@ -858,14 +887,11 @@ namespace {
 
 }  // namespace
 
-Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
-    const ::shelf::runtime::Program& program, size_t dispatch_index,
+Result<PhysicalResolveStatus> resolve_paged_attention_physical_from_args(
+    const PagedAttentionResolvedArgs& a,
     const HostExecutionContext& ctx, PagedAttentionResolveMode mode,
     PhysicalPagedAttentionPlan& out) {
     out = PhysicalPagedAttentionPlan{};
-    auto res = resolve_paged_attention_args(program, dispatch_index, ctx);
-    if (!res.ok()) return res.status();
-    const PagedAttentionResolvedArgs a = res.value();
     if (a.common.rows == 0u) return PhysicalResolveStatus::Skipped;
 
     const bool static_plan = mode != PagedAttentionResolveMode::HostImmediate;
@@ -1130,6 +1156,16 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
     return PhysicalResolveStatus::Applicable;
 }
 
+Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
+    const ::shelf::runtime::Program& program, size_t dispatch_index,
+    const HostExecutionContext& ctx, PagedAttentionResolveMode mode,
+    PhysicalPagedAttentionPlan& out) {
+    out = PhysicalPagedAttentionPlan{};
+    auto res = resolve_paged_attention_args(program, dispatch_index, ctx);
+    if (!res.ok()) return res.status();
+    return resolve_paged_attention_physical_from_args(res.value(), ctx, mode, out);
+}
+
 }  // namespace
 
 Result<PhysicalResolveStatus> resolve_paged_attention_physical(
@@ -1383,6 +1419,43 @@ uint32_t make_paged_attention_plan_key(const PagedAttentionPlan& plan) {
     key |= (plan.splits & 0x7Fu) << 5;
     key |= plan.prefill_kv_blocks << 12;
     return key;
+}
+
+Result<uint32_t> direct_paged_attention_plan_signature(
+    const DirectPagedAttentionRequest& req,
+    const HostExecutionContext& ctx,
+    bool use_prefill) {
+    auto res = resolve_paged_attention_args_direct(req, ctx);
+    if (!res.ok()) return res.status();
+    const PagedAttentionPlan plan = plan_paged_attention(res.value(), ctx, use_prefill);
+    return make_paged_attention_plan_key(plan);
+}
+
+Status direct_paged_attention(
+    const DirectPagedAttentionRequest& req,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (ctx.actual_rows == 0u) return Status::make_ok();
+    auto res = resolve_paged_attention_args_direct(req, ctx);
+    if (!res.ok()) return res.status();
+    PhysicalPagedAttentionPlan plan{};
+    const Result<PhysicalResolveStatus> resolved =
+        resolve_paged_attention_physical_from_args(
+            res.value(), ctx, PagedAttentionResolveMode::HostImmediate, plan);
+    if (!resolved.ok()) return resolved.status();
+    if (resolved.value() == PhysicalResolveStatus::Skipped) return Status::make_ok();
+    if (resolved.value() != PhysicalResolveStatus::Applicable) {
+        return Status::unsupported("direct paged-attention: unsupported configuration",
+                                   __FILE__, __LINE__);
+    }
+    const hipError_t herr = launch_paged_attention_physical(plan, stream);
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct paged-attention launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    }
+    record_physical_launch(plan.physical_count != 0u ? plan.physical_count : 1u);
+    record_optimized_op();
+    return Status::make_ok();
 }
 
 Result<uint32_t> paged_attention_plan_signature(

@@ -149,4 +149,18 @@ Result<OptimizedLaunchResult> try_launch_boundary_i9(
     return try_launch_boundary_core(p, i, end, ctx, stream, &group, &source);
 }
 
+hipError_t launch_boundary_residual_norm_direct(
+    const ::shelf::bf16_t* a, const ::shelf::bf16_t* b, ::shelf::bf16_t* residual,
+    const ::shelf::bf16_t* weight, ::shelf::bf16_t* output,
+    uint32_t rows, uint32_t a_stride, uint32_t b_stride,
+    uint32_t residual_stride, uint32_t output_stride, float eps, hipStream_t stream) {
+    if (rows == 0u) return hipSuccess;
+    residual_norm<<<dim3(5, rows), 256, 0, stream>>>(
+        reinterpret_cast<const bf16*>(a), reinterpret_cast<const bf16*>(b),
+        reinterpret_cast<bf16*>(residual), reinterpret_cast<const bf16*>(weight),
+        reinterpret_cast<bf16*>(output), a_stride, b_stride, residual_stride,
+        output_stride, eps);
+    return hipGetLastError();
+}
+
 }

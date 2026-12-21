@@ -112,31 +112,13 @@ using ::shelf::runtime::ValueRowDomain;
 
 constexpr OptimizedLaunchResult kNone{OptimizedLaunchKind::NotApplicable};
 
-Result<OptimizedLaunchResult> resolve_sampling(
-    const ::shelf::runtime::Program& program, const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx, hipStream_t stream) {
-    if (b.input_count != 1u || b.output_count != 1u) return kNone;
-
-    auto in_res =
-        resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
-    if (!in_res.ok()) return kNone;
-    const HostResolvedValue in = in_res.value();
-    if (in.dtype != ValueDType::F32) return kNone;
-    if (in.row_domain != ValueRowDomain::OUTPUT_ROWS) return kNone;
-    if (in.ptr == nullptr || in.feature_count == 0u) return kNone;
-    if (in.row_stride < in.feature_count) return kNone;
-
-    auto out_res =
-        resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
-    if (!out_res.ok()) return kNone;
-    const HostResolvedValue out = out_res.value();
-    if (out.dtype != ValueDType::I32) return kNone;
-    if (out.row_domain != ValueRowDomain::OUTPUT_ROWS) return kNone;
-    if (out.ptr == nullptr || out.feature_count != 1u) return kNone;
-
-    if (b.rotary_dim == 0u || b.rotary_dim > in.feature_count) return kNone;
-    const uint32_t vocab = b.rotary_dim;
-
+Result<OptimizedLaunchResult> run_sampling_f32(
+    float* logits, uint32_t logits_row_stride, uint32_t vocab,
+    int32_t* sampled_out, HostExecutionContext& ctx, hipStream_t stream) {
+    if (logits == nullptr || sampled_out == nullptr || vocab == 0u ||
+        logits_row_stride < vocab) {
+        return kNone;
+    }
     const uint32_t outputs = ctx.actual_outputs;
     if (outputs == 0u)
         return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
@@ -144,6 +126,13 @@ Result<OptimizedLaunchResult> resolve_sampling(
 
     const uint32_t sampled = ctx.actual_sampled_outputs;
     if (sampled > outputs) return kNone;
+
+    HostResolvedValue in{};
+    in.ptr = logits;
+    in.row_stride = logits_row_stride;
+    in.feature_count = vocab;
+    in.dtype = ValueDType::F32;
+    in.row_domain = ValueRowDomain::OUTPUT_ROWS;
 
     const SamplingChoice choice = sampling_choice(ctx, vocab);
     bool has_token_bitmask = false;
@@ -179,8 +168,8 @@ Result<OptimizedLaunchResult> resolve_sampling(
     }
     if (has_token_bitmask) {
         const hipError_t err = ::shelf::kernel::launch_apply_token_bitmask_f32(
-            static_cast<float*>(in.ptr), ctx.output_sampling_params, outputs, vocab,
-            in.row_stride, stream);
+            logits, ctx.output_sampling_params, outputs, vocab,
+            logits_row_stride, stream);
         if (err != hipSuccess)
             return Status::hip_error("token bitmask launch", hipGetErrorString(err),
                                      __FILE__, __LINE__);
@@ -197,8 +186,8 @@ Result<OptimizedLaunchResult> resolve_sampling(
         }
         if (entry_count > 0u) {
             const hipError_t berr = ::shelf::kernel::launch_apply_logit_bias_f32(
-                static_cast<float*>(in.ptr), ctx.output_sampling_params, d_entries,
-                entry_count, outputs, vocab, in.row_stride, stream);
+                logits, ctx.output_sampling_params, d_entries,
+                entry_count, outputs, vocab, logits_row_stride, stream);
             if (berr != hipSuccess)
                 return Status::hip_error("logit bias launch", hipGetErrorString(berr),
                                          __FILE__, __LINE__);
@@ -223,12 +212,12 @@ Result<OptimizedLaunchResult> resolve_sampling(
                 vocab, outputs, ctx.stochastic_top_k, ctx.stochastic_topk_scratch_bytes) > 0u;
         if (use_partitioned) {
             ::shelf::kernel::StochasticPartitionedTopKArgs pargs;
-            pargs.logits = static_cast<const float*>(in.ptr);
+            pargs.logits = logits;
             pargs.sampling = ctx.output_sampling_params;
-            pargs.sampled_tokens = static_cast<int32_t*>(out.ptr);
+            pargs.sampled_tokens = sampled_out;
             pargs.outputs = outputs;
             pargs.vocab_size = vocab;
-            pargs.logits_row_stride = in.row_stride;
+            pargs.logits_row_stride = logits_row_stride;
             pargs.top_k = ctx.stochastic_top_k;
             pargs.scratch = ctx.stochastic_topk_scratch;
             pargs.scratch_bytes = ctx.stochastic_topk_scratch_bytes;
@@ -245,7 +234,7 @@ Result<OptimizedLaunchResult> resolve_sampling(
             return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
         }
         const hipError_t rerr = ::shelf::kernel::launch_dflash2_radix_topn(
-            static_cast<const float*>(in.ptr), outputs, vocab, in.row_stride,
+            logits, outputs, vocab, logits_row_stride,
             ctx.stochastic_top_k, ctx.stochastic_topk_ids, ctx.stochastic_topk_logits,
             ctx.stochastic_topk_partitions, ctx.stochastic_topk_scratch,
             ctx.stochastic_topk_scratch_bytes, stream);
@@ -253,14 +242,14 @@ Result<OptimizedLaunchResult> resolve_sampling(
             return Status::hip_error("stochastic topk radix launch", hipGetErrorString(rerr),
                                      __FILE__, __LINE__);
         ::shelf::kernel::StochasticTopKSamplingArgs targs;
-        targs.logits = static_cast<const float*>(in.ptr);
+        targs.logits = logits;
         targs.sampling = ctx.output_sampling_params;
-        targs.sampled_tokens = static_cast<int32_t*>(out.ptr);
+        targs.sampled_tokens = sampled_out;
         targs.top_ids = ctx.stochastic_topk_ids;
         targs.top_logits = ctx.stochastic_topk_logits;
         targs.outputs = outputs;
         targs.vocab_size = vocab;
-        targs.logits_row_stride = in.row_stride;
+        targs.logits_row_stride = logits_row_stride;
         targs.top_k = ctx.stochastic_top_k;
         targs.error_word = ctx.error_word;
         targs.active_count_out = ctx.stochastic_topk_active_counts;
@@ -276,12 +265,12 @@ Result<OptimizedLaunchResult> resolve_sampling(
 
     if (choice.implementation == SamplingImplementation::StochasticSingleBlock) {
         ::shelf::kernel::StochasticSamplingF32Args sargs;
-        sargs.logits = static_cast<const float*>(in.ptr);
+        sargs.logits = logits;
         sargs.sampling = ctx.output_sampling_params;
-        sargs.sampled_tokens = static_cast<int32_t*>(out.ptr);
+        sargs.sampled_tokens = sampled_out;
         sargs.outputs = outputs;
         sargs.vocab_size = vocab;
-        sargs.logits_row_stride = in.row_stride;
+        sargs.logits_row_stride = logits_row_stride;
         sargs.error_word = ctx.error_word;
         const hipError_t serr =
             ::shelf::kernel::launch_stochastic_sampling_f32_singleblock(sargs, stream);
@@ -294,12 +283,12 @@ Result<OptimizedLaunchResult> resolve_sampling(
     }
 
     ::shelf::kernel::ArgmaxF32Args args;
-    args.logits = static_cast<const float*>(in.ptr);
+    args.logits = logits;
     args.sampling = ctx.output_sampling_params;
-    args.sampled_tokens = static_cast<int32_t*>(out.ptr);
+    args.sampled_tokens = sampled_out;
     args.outputs = outputs;
     args.vocab_size = vocab;
-    args.logits_row_stride = in.row_stride;
+    args.logits_row_stride = logits_row_stride;
 
     hipError_t herr = hipSuccess;
     if (choice.implementation == SamplingImplementation::SingleBlock) {
@@ -320,7 +309,47 @@ Result<OptimizedLaunchResult> resolve_sampling(
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
 
+Result<OptimizedLaunchResult> resolve_sampling(
+    const ::shelf::runtime::Program& program, const ::shelf::runtime::DispatchBinding& b,
+    HostExecutionContext& ctx, hipStream_t stream) {
+    if (b.input_count != 1u || b.output_count != 1u) return kNone;
+
+    auto in_res =
+        resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
+    if (!in_res.ok()) return kNone;
+    const HostResolvedValue in = in_res.value();
+    if (in.dtype != ValueDType::F32) return kNone;
+    if (in.row_domain != ValueRowDomain::OUTPUT_ROWS) return kNone;
+    if (in.ptr == nullptr || in.feature_count == 0u) return kNone;
+    if (in.row_stride < in.feature_count) return kNone;
+
+    auto out_res =
+        resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
+    if (!out_res.ok()) return kNone;
+    const HostResolvedValue out = out_res.value();
+    if (out.dtype != ValueDType::I32) return kNone;
+    if (out.row_domain != ValueRowDomain::OUTPUT_ROWS) return kNone;
+    if (out.ptr == nullptr || out.feature_count != 1u) return kNone;
+
+    if (b.rotary_dim == 0u || b.rotary_dim > in.feature_count) return kNone;
+    return run_sampling_f32(
+        static_cast<float*>(in.ptr), in.row_stride, b.rotary_dim,
+        static_cast<int32_t*>(out.ptr), ctx, stream);
+}
+
 }  // namespace
+
+Status direct_sampling_f32(
+    float* logits, uint32_t logits_row_stride, uint32_t vocab_size,
+    int32_t* sampled_tokens, HostExecutionContext& ctx, hipStream_t stream) {
+    if (ctx.actual_outputs == 0u) return Status::make_ok();
+    auto res = run_sampling_f32(logits, logits_row_stride, vocab_size, sampled_tokens, ctx, stream);
+    if (!res.ok()) return res.status();
+    if (res.value().kind != OptimizedLaunchKind::Launched) {
+        return Status::unsupported("direct sampling: unsupported configuration", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
 
 Result<OptimizedLaunchResult> try_launch_sampling(
     const ::shelf::runtime::Program& program, size_t dispatch_index,

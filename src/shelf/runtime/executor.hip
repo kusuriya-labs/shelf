@@ -90,9 +90,20 @@ TpFineGrainedP2PView custom_decode_peer_view(const Executor& executor) noexcept 
     return executor.tp_barrier->fine_grained_p2p_view(static_cast<int>(tp->tp_rank));
 }
 
+bool force_legacy_graph_enabled() noexcept {
+    const char* v = std::getenv("SHELF_FORCE_LEGACY_GRAPH");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+bool executor_tp_enabled(const Executor& executor) noexcept {
+    return !executor.tp_schedules.empty() ||
+           (executor.direct_only && executor.config.tp != nullptr && executor.config.tp->tp_size > 1u);
+}
+
 Status build_host_execution_context(
     Executor& executor,
-    const ::shelf::runtime::Program& program,
+    const ::shelf::runtime::Program* program,
+    ::shelf::runtime::RowBucket bucket,
     uint32_t* status_ptr,
     uint32_t actual_rows,
     uint32_t actual_outputs,
@@ -116,23 +127,36 @@ Status build_host_execution_context(
     if (executor.batch_context == nullptr) {
         return Status::invalid_state("batch context not bound", __FILE__, __LINE__);
     }
-    if (executor.host_weight_table == nullptr) {
+    const uint32_t weight_slot_count =
+        program != nullptr ? program->weight_slot_count
+                           : static_cast<uint32_t>(executor.host_weight_slots.size());
+    const uint32_t parameter_slot_count =
+        program != nullptr ? program->parameter_slot_count
+                           : static_cast<uint32_t>(executor.host_parameter_slots.size());
+    const uint32_t external_input_count =
+        program != nullptr ? program->external_input_count : executor.direct_external_input_count;
+    const uint32_t external_output_count =
+        program != nullptr ? program->external_output_count : executor.direct_external_output_count;
+    const std::size_t program_workspace_bytes =
+        program != nullptr ? program->workspace.total_bytes : executor.direct_workspace_bytes;
+    if (executor.host_weight_table == nullptr && weight_slot_count != 0u) {
         return Status::invalid_state("host weight table not uploaded", __FILE__, __LINE__);
     }
-    if (executor.host_parameter_table == nullptr && program.parameter_slot_count != 0) {
+    if (executor.host_parameter_table == nullptr && parameter_slot_count != 0u) {
         return Status::invalid_state("host parameter table not uploaded", __FILE__, __LINE__);
     }
-    if (program.external_input_count > kHostExternalCapacity ||
-        program.external_output_count > kHostExternalCapacity) {
+    if (external_input_count > kHostExternalCapacity ||
+        external_output_count > kHostExternalCapacity) {
         return Status::unsupported("host backend external count exceeds static capacity",
                                    __FILE__, __LINE__);
     }
-    if (executor.dispatch_staging == nullptr || executor.host_dispatch_staging == nullptr ||
-        executor.dispatch_staging_bytes == 0) {
+    if (program != nullptr &&
+        (executor.dispatch_staging == nullptr || executor.host_dispatch_staging == nullptr ||
+         executor.dispatch_staging_bytes == 0)) {
         return Status::invalid_state("dispatch staging not allocated", __FILE__, __LINE__);
     }
     auto* token_ids = executor.batch_context_storage.token_ids.data<int32_t>();
-    for (uint32_t i = 0; i < program.external_input_count; ++i) {
+    for (uint32_t i = 0; i < external_input_count; ++i) {
         if (i == 0u) {
             ctx.external_input_storage[i] = static_cast<void*>(token_ids);
         } else if (i == 1u) {
@@ -154,7 +178,7 @@ Status build_host_execution_context(
                                          __LINE__);
         }
     }
-    for (uint32_t i = 0; i < program.external_output_count; ++i) {
+    for (uint32_t i = 0; i < external_output_count; ++i) {
         if (i == 0u) {
             ctx.external_output_storage[i] = executor.output_hidden.data<void>();
         } else if (i == 1u) {
@@ -189,7 +213,7 @@ Status build_host_execution_context(
     }
     constexpr uint64_t kScratchFloats = 3145728;
     const uint64_t scratch_offset =
-        (static_cast<uint64_t>(program.workspace.total_bytes) + 255ull) & ~255ull;
+        (static_cast<uint64_t>(program_workspace_bytes) + 255ull) & ~255ull;
     if (scratch_offset + kScratchFloats * sizeof(float) >
         executor.execution_workspace.allocation_bytes()) {
         return Status::insufficient_memory("execution workspace too small for scratch",
@@ -224,11 +248,11 @@ Status build_host_execution_context(
     ctx.state_views = executor.host_model_state.state_table;
     ctx.moe_aux = &executor.moe_aux;
     ctx.cpu_moe = executor.cpu_moe.get();
-    if (program.weight_slot_count > executor.host_weight_slots.size()) {
+    if (weight_slot_count > executor.host_weight_slots.size()) {
         return Status::invalid_state(
             "program weight_slot_count exceeds host weight slots", __FILE__, __LINE__);
     }
-    if (program.parameter_slot_count > executor.host_parameter_slots.size()) {
+    if (parameter_slot_count > executor.host_parameter_slots.size()) {
         return Status::invalid_state(
             "program parameter_slot_count exceeds host parameter slots", __FILE__, __LINE__);
     }
@@ -252,9 +276,9 @@ Status build_host_execution_context(
     ctx.tp_fg_mcu_my_aux = fg.mcu_my_aux;
     ctx.tp_fg_mcu_peer_aux = fg.mcu_peer_aux;
     ctx.cvec = executor.cvec_device.view();
-    ctx.weight_count = program.weight_slot_count;
+    ctx.weight_count = weight_slot_count;
     ctx.parameters = executor.host_parameter_table;
-    ctx.parameter_count = program.parameter_slot_count;
+    ctx.parameter_count = parameter_slot_count;
     ctx.host_parameters = executor.host_parameter_slots.data();
     ctx.host_parameter_count = static_cast<uint32_t>(executor.host_parameter_slots.size());
     ctx.row_positions = executor.batch_context_storage.row_positions.data<uint32_t>();
@@ -262,8 +286,8 @@ Status build_host_execution_context(
     ctx.rope_table_stride = executor.rope_table_stride;
     ctx.rope_table_count = executor.rope_table_count;
     ctx.row_sequence_slots = executor.batch_context_storage.row_sequence_slots.data<uint32_t>();
-    ctx.external_input_count = program.external_input_count;
-    ctx.external_output_count = program.external_output_count;
+    ctx.external_input_count = external_input_count;
+    ctx.external_output_count = external_output_count;
     ctx.loop_think_state = executor.loop_think_state.data<uint32_t>();
     ctx.loop_think_mask = executor.loop_think_mask.data<uint32_t>();
     ctx.loop_think_state_capacity =
@@ -284,7 +308,10 @@ Status build_host_execution_context(
     ctx.decode_attn_partials = ws_base + attn_partial_offset;
     ctx.decode_attn_partial_bytes = static_cast<uint32_t>(execution::kDecodeAttnPartialBytes);
     uint64_t qsa_end = (attn_partial_offset + execution::kDecodeAttnPartialBytes + 255ull) & ~255ull;
-    if (program_needs_qsa_workspace(program)) {
+    const bool needs_qsa_ws =
+        program != nullptr ? (program_needs_qsa_workspace(*program) || executor.direct_needs_qsa_workspace)
+                           : executor.direct_needs_qsa_workspace;
+    if (needs_qsa_ws) {
         const uint64_t workspace_bytes = executor.execution_workspace.allocation_bytes();
         const uint64_t score_bytes =
             static_cast<uint64_t>(::shelf::kernel::kQsaScoreRowTile) *
@@ -318,7 +345,10 @@ Status build_host_execution_context(
             ctx.moe_persistent_ctrl_bytes = ctrl_bytes;
         }
     }
-    if (program_needs_exl3_workspace(program)) {
+    const bool needs_exl3_ws =
+        program != nullptr ? (program_needs_exl3_workspace(*program) || executor.direct_needs_exl3_workspace)
+                           : executor.direct_needs_exl3_workspace;
+    if (needs_exl3_ws) {
         const Exl3WorkspaceBytes exl3 = exl3_workspace_bytes(
             padded_row_count(executor.config.max_batch_rows),
             executor.config.exl3_linear_shape);
@@ -363,17 +393,22 @@ Status build_host_execution_context(
     }
     ctx.mtp_draft = executor.config.mtp_draft;
     ctx.error_word = status_ptr;
-    ctx.bucket_m = static_cast<uint32_t>(program.row_bucket);
+    ctx.bucket_m = program != nullptr ? static_cast<uint32_t>(program->row_bucket)
+                                      : ::shelf::runtime::row_bucket_limit(bucket);
     ctx.staging = executor.dispatch_staging;
     ctx.staging_bytes = executor.dispatch_staging_bytes;
     ctx.host_staging = executor.host_dispatch_staging;
     ctx.staging_pool = &executor.staging_pool;
-    const size_t meta_idx =
-        static_cast<size_t>(&program - &executor.program_set.programs[0]);
-    ctx.program_meta =
-        (meta_idx < executor.program_staging_meta.size())
-            ? &executor.program_staging_meta[meta_idx]
-            : nullptr;
+    if (program != nullptr) {
+        const size_t meta_idx =
+            static_cast<size_t>(program - &executor.program_set.programs[0]);
+        ctx.program_meta =
+            (meta_idx < executor.program_staging_meta.size())
+                ? &executor.program_staging_meta[meta_idx]
+                : nullptr;
+    } else {
+        ctx.program_meta = nullptr;
+    }
     ctx.actual_rows = actual_rows;
     ctx.actual_outputs = actual_outputs;
     ctx.num_requests = request_count;
@@ -511,16 +546,25 @@ static constexpr uint32_t tp_segment_graph_verify_max_rows() { return 64u; }
 // on its own stream.
 Status launch_program_run(
     Executor& executor,
-    const ::shelf::runtime::Program& program,
+    const ::shelf::runtime::Program* program,
     execution::HostExecutionContext& ctx,
     hipStream_t stream,
     uint32_t dispatch_count, bool& model_started, bool poison_workspace) {
     if (ctx.error_word == nullptr) {
         return Status::invalid_state("error word not bound", __FILE__, __LINE__);
     }
-    const Status prepared =
-        ::shelf::execution::prepare_program_run(program, ctx, stream, poison_workspace);
-    if (!prepared.ok()) return prepared;
+    if (program != nullptr) {
+        const Status prepared =
+            ::shelf::execution::prepare_program_run(*program, ctx, stream, poison_workspace);
+        if (!prepared.ok()) return prepared;
+    } else if (poison_workspace && ctx.workspace != nullptr && executor.direct_workspace_bytes > 0u) {
+        const hipError_t perr =
+            hipMemsetAsync(ctx.workspace, 0x7f, executor.direct_workspace_bytes, stream);
+        if (perr != hipSuccess) {
+            return Status::hip_error("hipMemsetAsync direct workspace poison",
+                                     hipGetErrorString(perr), __FILE__, __LINE__);
+        }
+    }
     const hipError_t word_err =
         hipMemsetAsync(ctx.error_word, 0, sizeof(uint32_t), stream);
     if (word_err != hipSuccess) {
@@ -528,9 +572,12 @@ Status launch_program_run(
                                  __FILE__, __LINE__);
     }
 
-    const size_t program_index = static_cast<size_t>(
-        &program - executor.program_set.programs.data());
-    const bool dump_layers = layer_output_dump_enabled() &&
+    const bool use_direct = executor.config.direct_forward.active() &&
+                            (program == nullptr || !force_legacy_graph_enabled());
+    const size_t program_index =
+        program != nullptr ? static_cast<size_t>(program - executor.program_set.programs.data())
+                           : 0u;
+    const bool dump_layers = program != nullptr && layer_output_dump_enabled() &&
                              (!executor.layer_output_value_ids.empty() ||
                               !executor.trace_value_ids.empty());
     std::vector<std::pair<std::string, std::uint32_t>> dump_entries;
@@ -562,74 +609,105 @@ Status launch_program_run(
         ctx.value_trace = &dump_sink;
     }
     Status run = Status::make_ok();
-    if (!executor.tp_schedules.empty()) {
-        if (program_index >= executor.tp_schedules.size() ||
-            !executor.tp_schedules[program_index].active() ||
-            executor.tp_barrier == nullptr) {
+    if (executor_tp_enabled(executor)) {
+        if (executor.tp_barrier == nullptr) {
             return Status::invalid_state(
-                "tp execution schedule is active but cannot be launched",
-                __FILE__, __LINE__);
+                "tp execution is active without a barrier hook", __FILE__, __LINE__);
         }
-        const bool tp_graph_role =
-            ctx.prefix_capture_count == 0u &&
-            (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
-             (ctx.role == ::shelf::runtime::ExecutionRole::Verify &&
-              ctx.actual_rows != 0u && ctx.actual_rows <= tp_segment_graph_verify_max_rows()));
-        const bool tp_graph_ready =
-            tp_segment_graph_enabled() && !executor.graph_failed && tp_graph_role &&
-            ctx.value_trace == nullptr &&
-            program_index < executor.tp_segment_graphs.size();
-        if (tp_graph_ready) {
-            if (false) {
-                static thread_local bool printed = false;
-                if (!printed) {
-                    printed = true;
-                    std::fprintf(stderr, "[tp-graph] program dispatches=%zu segments=%zu\n",
-                                 program.dispatches.size(),
-                                 executor.tp_schedules[program_index].segments.size());
-                }
+        if (use_direct && executor.config.direct_forward.run_tp != nullptr) {
+            if (!ctx.capturing_graph) model_started = true;
+            size_t tp_tail_begin = 0u;
+            bool tp_mega_ran = false;
+            if (program != nullptr && !layer_output_dump_enabled() &&
+                executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
+                ((ctx.tp_size == 2u &&
+                  (ctx.tp_fg_my_inbox != nullptr || ctx.tp_fg4_seq != nullptr)) ||
+                 (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr))) {
+                auto result = executor.config.custom_decode.tp_whole_program_dispatch(
+                    *program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
+                if (!result.ok()) return result.status();
+                tp_mega_ran = result.value();
             }
-            ctx.tp_segment_graphs = &executor.tp_segment_graphs[program_index];
-            ctx.tp_graph_policy = ctx.tp_graph_replay_only
-                                      ? ::shelf::execution::TpGraphPolicy::ReplayOnly
-                                      : ::shelf::execution::TpGraphPolicy::CaptureAndReplay;
+            if (!tp_mega_ran) {
+                run = executor.config.direct_forward.run_tp(
+                    executor.config.direct_forward.state.get(), ctx, stream,
+                    executor.tp_barrier, executor.tp_rank);
+            } else if (program != nullptr && tp_tail_begin < dispatch_count) {
+                run = execution::execute_program_tp_ranges(
+                    *program, ctx, stream, executor.tp_schedules[program_index],
+                    executor.tp_barrier, executor.tp_rank, tp_tail_begin);
+            }
         } else {
-            ctx.tp_graph_policy = ::shelf::execution::TpGraphPolicy::Disabled;
-        }
-        if (!ctx.capturing_graph) model_started = true;
-        size_t tp_tail_begin = 0u;
-        bool tp_mega_ran = false;
-        if (!layer_output_dump_enabled() &&
-            executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
-            ((ctx.tp_size == 2u &&
-              (ctx.tp_fg_my_inbox != nullptr || ctx.tp_fg4_seq != nullptr)) ||
-             (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr))) {
-            auto result = executor.config.custom_decode.tp_whole_program_dispatch(
-                program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
-            if (!result.ok()) {
-                ctx.tp_segment_graphs = nullptr;
-                return result.status();
+            if (program == nullptr || program_index >= executor.tp_schedules.size() ||
+                !executor.tp_schedules[program_index].active()) {
+                return Status::invalid_state(
+                    "tp execution schedule is active but cannot be launched",
+                    __FILE__, __LINE__);
             }
-            tp_mega_ran = result.value();
+            const bool tp_graph_role =
+                ctx.prefix_capture_count == 0u &&
+                (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
+                 (ctx.role == ::shelf::runtime::ExecutionRole::Verify &&
+                  ctx.actual_rows != 0u && ctx.actual_rows <= tp_segment_graph_verify_max_rows()));
+            const bool tp_graph_ready =
+                tp_segment_graph_enabled() && !executor.graph_failed && tp_graph_role &&
+                ctx.value_trace == nullptr &&
+                program_index < executor.tp_segment_graphs.size();
+            if (tp_graph_ready) {
+                ctx.tp_segment_graphs = &executor.tp_segment_graphs[program_index];
+                ctx.tp_graph_policy = ctx.tp_graph_replay_only
+                                          ? ::shelf::execution::TpGraphPolicy::ReplayOnly
+                                          : ::shelf::execution::TpGraphPolicy::CaptureAndReplay;
+            } else {
+                ctx.tp_graph_policy = ::shelf::execution::TpGraphPolicy::Disabled;
+            }
+            if (!ctx.capturing_graph) model_started = true;
+            size_t tp_tail_begin = 0u;
+            bool tp_mega_ran = false;
+            if (!layer_output_dump_enabled() &&
+                executor.config.custom_decode.tp_whole_program_dispatch != nullptr &&
+                ((ctx.tp_size == 2u &&
+                  (ctx.tp_fg_my_inbox != nullptr || ctx.tp_fg4_seq != nullptr)) ||
+                 (ctx.tp_size == 4u && ctx.tp_fg4_seq != nullptr))) {
+                auto result = executor.config.custom_decode.tp_whole_program_dispatch(
+                    *program, ctx, stream, &tp_tail_begin, executor.tp_barrier);
+                if (!result.ok()) {
+                    ctx.tp_segment_graphs = nullptr;
+                    return result.status();
+                }
+                tp_mega_ran = result.value();
+            }
+            if (!tp_mega_ran || tp_tail_begin < dispatch_count) {
+                run = execution::execute_program_tp_ranges(
+                    *program, ctx, stream, executor.tp_schedules[program_index],
+                    executor.tp_barrier, executor.tp_rank,
+                    tp_mega_ran ? tp_tail_begin : 0u);
+            }
+            ctx.tp_segment_graphs = nullptr;
         }
-        if (!tp_mega_ran || tp_tail_begin < dispatch_count) {
-            run = execution::execute_program_tp_ranges(
-                program, ctx, stream, executor.tp_schedules[program_index],
-                executor.tp_barrier, executor.tp_rank,
-                tp_mega_ran ? tp_tail_begin : 0u);
-        }
-        ctx.tp_segment_graphs = nullptr;
     } else {
         if (!ctx.capturing_graph) model_started = true;
         bool launched = false;
         if (!dump_layers && executor.config.custom_decode.whole_program_dispatch != nullptr) {
+            static const ::shelf::runtime::Program kEmptyProgram{};
+            const ::shelf::runtime::Program& prog_ref =
+                program != nullptr ? *program : kEmptyProgram;
             auto result = executor.config.custom_decode.whole_program_dispatch(
-                program, ctx, stream);
+                prog_ref, ctx, stream);
             if (!result.ok()) return result.status();
             launched = result.value();
         }
-        if (!launched && ctx.mcu_mtp_tail == nullptr)
-            run = execution::execute_program_range(program, ctx, stream, 0u, dispatch_count);
+        if (!launched && ctx.mcu_mtp_tail == nullptr) {
+            if (use_direct && executor.config.direct_forward.run != nullptr) {
+                run = executor.config.direct_forward.run(
+                    executor.config.direct_forward.state.get(), ctx, stream);
+            } else if (program != nullptr) {
+                run = execution::execute_program_range(*program, ctx, stream, 0u, dispatch_count);
+            } else {
+                run = Status::invalid_state("no direct forward hook or program bound",
+                                            __FILE__, __LINE__);
+            }
+        }
     }
     if (dump_layers) ctx.value_trace = nullptr;
     return run;
@@ -706,14 +784,15 @@ static bool graph_debug_first(uint32_t bucket_index) {
 
 static bool program_pool_warm(
     const Executor& executor,
-    const ::shelf::runtime::Program& program,
+    const ::shelf::runtime::Program* program,
     uint32_t bidx) {
+    if (program == nullptr) return true;
     if (executor.staging_pool.device == nullptr || executor.staging_pool.max_bindings == 0)
         return false;
     if (bidx >= executor.staging_pool.bucket_ran.size() ||
         executor.staging_pool.bucket_ran[bidx] == 0)
         return false;
-    for (uint32_t i = 0; i < static_cast<uint32_t>(program.dispatches.size()); ++i) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(program->dispatches.size()); ++i) {
         const uint64_t slot = executor.staging_pool.slot(bidx, i);
         if (slot >= executor.staging_pool.bytes.size())
             return false;
@@ -730,20 +809,43 @@ static bool program_pool_warm(
 
 static bool attention_plan_key_for(
     Executor& executor,
-    const ::shelf::runtime::Program& program,
+    const ::shelf::runtime::Program* program,
     uint32_t actual_rows,
     uint32_t num_requests,
     uint32_t max_visible_tokens,
     bool use_prefill, uint32_t num_verify_requests,
     bool mask_all_ones,
     uint32_t& out_key) {
+    if (program == nullptr) {
+        if (executor.config.direct_forward.attention_plan_sig == nullptr) {
+            out_key = 0u;
+            return true;
+        }
+        execution::HostExecutionContext ctx{};
+        ctx.model_state = executor.host_model_state;
+        ctx.state_views = executor.host_model_state.state_table;
+        ctx.workspace = executor.execution_workspace.data<uint8_t>();
+        ctx.row_sequence_slots = executor.batch_context_storage.row_sequence_slots.data<uint32_t>();
+        ctx.row_positions = executor.batch_context_storage.row_positions.data<uint32_t>();
+        ctx.decode_attn_partials = executor.execution_workspace.data<uint8_t>();
+        ctx.decode_attn_partial_bytes = static_cast<uint32_t>(execution::kDecodeAttnPartialBytes);
+        ctx.actual_rows = actual_rows;
+        ctx.num_requests = num_requests;
+        ctx.num_verify_requests = num_verify_requests;
+        ctx.spec.max_visible_tokens = max_visible_tokens;
+        ctx.block_mask_all_ones = mask_all_ones;
+        ctx.batch_context = executor.batch_context;
+        ctx.cvec = executor.cvec_device.view();
+        return executor.config.direct_forward.attention_plan_sig(
+            executor.config.direct_forward.state.get(), ctx, use_prefill, out_key);
+    }
     constexpr size_t kMaxDistinctWindows = 8u;
     size_t attention_indices[kMaxDistinctWindows]{};
     uint32_t seen_windows[kMaxDistinctWindows]{};
     size_t seen_count = 0u;
-    for (size_t i = 0; i < program.dispatches.size(); ++i) {
-        if (program.dispatches[i].kernel_id == ::shelf::runtime::KernelId::PAGED_ATTENTION) {
-            const uint32_t win = program.dispatches[i].flags;
+    for (size_t i = 0; i < program->dispatches.size(); ++i) {
+        if (program->dispatches[i].kernel_id == ::shelf::runtime::KernelId::PAGED_ATTENTION) {
+            const uint32_t win = program->dispatches[i].flags;
             bool found = false;
             for (size_t w = 0u; w < seen_count; ++w) {
                 if (seen_windows[w] == win) {
@@ -763,13 +865,13 @@ static bool attention_plan_key_for(
         out_key = 0u;
         return true;
     }
-    if (program.external_input_count > kHostExternalCapacity ||
-        program.external_output_count > kHostExternalCapacity)
+    if (program->external_input_count > kHostExternalCapacity ||
+        program->external_output_count > kHostExternalCapacity)
         return false;
     const void* inputs[kHostExternalCapacity] = {};
     void* outputs[kHostExternalCapacity] = {};
     auto* token_ids = executor.batch_context_storage.token_ids.data<int32_t>();
-    for (uint32_t i = 0; i < program.external_input_count; ++i) {
+    for (uint32_t i = 0; i < program->external_input_count; ++i) {
         if (i == 0u) {
             inputs[i] = static_cast<const void*>(token_ids);
         } else if (i == 1u) {
@@ -784,7 +886,7 @@ static bool attention_plan_key_for(
             return false;
         }
     }
-    for (uint32_t i = 0; i < program.external_output_count; ++i) {
+    for (uint32_t i = 0; i < program->external_output_count; ++i) {
         if (i == 0u) {
             outputs[i] = executor.output_hidden.data<void>();
         } else if (i == 1u) {
@@ -808,9 +910,9 @@ static bool attention_plan_key_for(
     ctx.state_views = executor.host_model_state.state_table;
     ctx.workspace = executor.execution_workspace.data<uint8_t>();
     ctx.external_inputs = inputs;
-    ctx.external_input_count = program.external_input_count;
+    ctx.external_input_count = program->external_input_count;
     ctx.external_outputs = outputs;
-    ctx.external_output_count = program.external_output_count;
+    ctx.external_output_count = program->external_output_count;
     ctx.row_sequence_slots = executor.batch_context_storage.row_sequence_slots.data<uint32_t>();
     ctx.row_positions = executor.batch_context_storage.row_positions.data<uint32_t>();
     ctx.decode_attn_partials = executor.execution_workspace.data<uint8_t>();
@@ -825,7 +927,7 @@ static bool attention_plan_key_for(
     uint32_t key = 0u;
     for (size_t k = 0; k < seen_count; ++k) {
         auto sig = execution::paged_attention_plan_signature(
-            program, attention_indices[k], ctx, use_prefill);
+            *program, attention_indices[k], ctx, use_prefill);
         if (!sig.ok()) return false;
         key = k == 0u ? sig.value() : (key ^ (sig.value() * 2654435761u + static_cast<uint32_t>(k)));
     }
@@ -1369,7 +1471,7 @@ Result<PendingBatch> submit_co_batch(
         }
         return rollback_with_original_array(reservation_count, stream, s);
     };
-    if (!executor.program_set_ready) {
+    if (!executor.program_set_ready && !executor.direct_only) {
         return on_error(Status::invalid_state("program set not ready", __FILE__, __LINE__));
     }
     ::shelf::runtime::RowBucket bucket = ::shelf::runtime::RowBucket::R16;
@@ -1378,9 +1480,12 @@ Result<PendingBatch> submit_co_batch(
         if (!br.ok()) return on_error(br.status());
         bucket = br.value();
     }
-    auto* program = executor.program_set.resolve(bucket);
-    if (program == nullptr) {
-        return on_error(Status::invalid_state("program set not resolved", __FILE__, __LINE__));
+    const ::shelf::runtime::Program* program = nullptr;
+    if (executor.program_set_ready) {
+        program = executor.program_set.resolve(bucket);
+        if (program == nullptr) {
+            return on_error(Status::invalid_state("program set not resolved", __FILE__, __LINE__));
+        }
     }
     uint32_t* status_ptr = executor.execution_status.data<uint32_t>();
     if (status_ptr == nullptr) {
@@ -1391,7 +1496,7 @@ Result<PendingBatch> submit_co_batch(
     execution::HostExecutionContext ctx{};
     {
         const Status ctx_status = build_host_execution_context(
-            executor, *program, status_ptr, N, prep.num_outputs,
+            executor, program, bucket, status_ptr, N, prep.num_outputs,
             prep.num_sampled_outputs, prep.num_stochastic_outputs, R, staging,
             num_decode, num_verify, num_prefill,
             min_visible_tokens, max_visible_tokens, exec_role, options,
@@ -1441,7 +1546,7 @@ Result<PendingBatch> submit_co_batch(
         phase2_ctx.rope_positions = dev_rope_pos;
     }
     const uint32_t dispatch_count =
-        static_cast<uint32_t>(program->dispatches.size());
+        program != nullptr ? static_cast<uint32_t>(program->dispatches.size()) : 0u;
 
     if (executor.execution_status.dim(0) > 1u) {
         ctx.hc_work = reinterpret_cast<::shelf::kernel::HyperReadWorkState*>(status_ptr + 1);
@@ -1454,7 +1559,7 @@ Result<PendingBatch> submit_co_batch(
     }
     ctx.scheduled_requests = hooks.release_resident ? batch.requests.data() : nullptr;
     const bool resident_decode = hooks.resident_eligible && hooks.resident_eligible(ctx) &&
-                                 (executor.tp_schedules.empty() || ctx.tp_size == 2u) &&
+                                 (!executor_tp_enabled(executor) || ctx.tp_size == 2u) &&
                                  options.mcu_mtp_tail == nullptr &&
                                  !batch.speculative_verify && capture_count == 0u &&
                                  !any_multimodal &&
@@ -1571,7 +1676,7 @@ Result<PendingBatch> submit_co_batch(
     for (uint32_t i = 0u; i < live_ext_out_count; ++i) {
         live_ext_out_ptrs[i] = ctx.external_output_storage[i];
     }
-    {
+    if (program != nullptr) {
         const int ext_bidx = row_bucket_index(bucket);
         if (executor.staging_pool.device != nullptr && executor.staging_pool.max_bindings > 0u &&
             ext_bidx >= 0 &&
@@ -1669,23 +1774,33 @@ Result<PendingBatch> submit_co_batch(
          custom_decode.whole_program_eligible(ctx));
     uint64_t graph_custom_fingerprint = 0u;
     bool graph_custom_active = false;
-    if (custom_batch_eligible && program != nullptr) {
+    if (custom_batch_eligible) {
+        static const ::shelf::runtime::Program kEmptyProgram{};
+        const ::shelf::runtime::Program& prog_ref =
+            program != nullptr ? *program : kEmptyProgram;
         if (custom_decode.program_fingerprint != nullptr) {
-            graph_custom_fingerprint = custom_decode.program_fingerprint(*program, ctx);
+            graph_custom_fingerprint = custom_decode.program_fingerprint(prog_ref, ctx);
         }
         if (custom_decode.graph_compatible != nullptr) {
             graph_custom_active = custom_decode.graph_compatible(
-                *program, ctx, graph_custom_fingerprint);
+                prog_ref, ctx, graph_custom_fingerprint);
         } else {
             graph_custom_active = true;
         }
     }
     const uint64_t graph_custom_tag = graph_custom_active ? custom_decode.dispatch_tag : 0u;
     const Status live_plan_scratch_status =
-        ::shelf::execution::validate_program_plan_scratch(*program, ctx);
+        program != nullptr ? ::shelf::execution::validate_program_plan_scratch(*program, ctx)
+                           : Status::make_ok();
+    const uint32_t live_plan_scratch_slot =
+        program != nullptr ? program->plan_scratch_slot : ::shelf::runtime::kNoWorkspace;
+    const size_t live_workspace_total_bytes =
+        program != nullptr ? program->workspace.total_bytes : executor.direct_workspace_bytes;
+    const size_t live_workspace_range_count =
+        program != nullptr ? program->workspace.ranges.size() : 0u;
     uint64_t live_plan_scratch_offset = 0u;
     uint64_t live_plan_scratch_bytes = 0u;
-    if (live_plan_scratch_status.ok() &&
+    if (program != nullptr && live_plan_scratch_status.ok() &&
         program->plan_scratch_slot != ::shelf::runtime::kNoWorkspace &&
         program->plan_scratch_slot < program->workspace.ranges.size()) {
         const auto& r = program->workspace.ranges[program->plan_scratch_slot];
@@ -1831,9 +1946,9 @@ Result<PendingBatch> submit_co_batch(
             : &executor.graph_cache[graph_slot_idx];
         const bool workspace_changed =
             !live_plan_scratch_status.ok() ||
-            gslot_check->plan_scratch_slot != program->plan_scratch_slot ||
-            gslot_check->workspace_total_bytes != program->workspace.total_bytes ||
-            gslot_check->workspace_range_count != program->workspace.ranges.size() ||
+            gslot_check->plan_scratch_slot != live_plan_scratch_slot ||
+            gslot_check->workspace_total_bytes != live_workspace_total_bytes ||
+            gslot_check->workspace_range_count != live_workspace_range_count ||
             gslot_check->workspace_ptr != ctx.workspace ||
             gslot_check->workspace_bytes != ctx.workspace_bytes ||
             gslot_check->plan_scratch_range_offset != live_plan_scratch_offset ||
@@ -1863,9 +1978,9 @@ Result<PendingBatch> submit_co_batch(
                 bslot.workspace_bytes != ctx.workspace_bytes ||
                 !slot_executor_buffers_match(bslot, same_bucket) ||
                 (same_bucket &&
-                 (bslot.plan_scratch_slot != program->plan_scratch_slot ||
-                  bslot.workspace_total_bytes != program->workspace.total_bytes ||
-                  bslot.workspace_range_count != program->workspace.ranges.size() ||
+                 (bslot.plan_scratch_slot != live_plan_scratch_slot ||
+                  bslot.workspace_total_bytes != live_workspace_total_bytes ||
+                  bslot.workspace_range_count != live_workspace_range_count ||
                   bslot.plan_scratch_range_offset != live_plan_scratch_offset ||
                   bslot.plan_scratch_range_bytes != live_plan_scratch_bytes));
             if (bslot_changed) {
@@ -1896,11 +2011,14 @@ Result<PendingBatch> submit_co_batch(
         : 16u;
     const bool eager_adaptive_verify = options.adaptive_dflash2_verify && R > 1u &&
         exec_role == ExecutionRole::Verify && graph_custom_active;
+    const bool needs_qsa_for_graph =
+        program != nullptr ? program_needs_qsa_workspace(*program)
+                           : executor.direct_needs_qsa_workspace;
     const bool graph_eligible =
         !resident_decode &&
         !eager_adaptive_verify && !executor.graph_failed &&
         capture_count == 0u &&
-        (qsa_graph_enabled || !program_needs_qsa_workspace(*program)) &&
+        (qsa_graph_enabled || !needs_qsa_for_graph) &&
         (restrict_single_decode
              ? (single_decode_graph_enabled && R == 1u && N == 1u &&
                 (custom_decode.single_decode_graph_max_visible == 0u ||
@@ -1909,7 +2027,7 @@ Result<PendingBatch> submit_co_batch(
              : (((R >= 1u && R <= max_decode_graph_r && N == R &&
                   exec_role == ::shelf::runtime::ExecutionRole::Decode) ||
                  verify_graph || prefill_graph))) &&
-        executor.tp_schedules.empty() &&
+        !executor_tp_enabled(executor) &&
         N > 0 &&
         graph_slot_idx >= 0 &&
         executor.value_trace == nullptr &&
@@ -1925,17 +2043,24 @@ Result<PendingBatch> submit_co_batch(
             exec_role == ::shelf::runtime::ExecutionRole::Prefill && R == 1u &&
             N >= execution::kPagedAttentionPrefillMinRows;
         if (!attention_plan_key_for(
-                executor, *program, N, R, max_visible_tokens, attn_use_prefill,
+                executor, program, N, R, max_visible_tokens, attn_use_prefill,
                 (verify_graph && !tree_batch) ? num_verify : 0u,
                 options.mask_all_ones,
                 attention_plan_key))
             graph_active = false;
         if (graph_active && max_visible_tokens != 0u) {
-            for (const ::shelf::runtime::DispatchBinding& binding : program->dispatches) {
-                if (binding.kernel_id != ::shelf::runtime::KernelId::QSA_SELECT) continue;
+            if (program != nullptr) {
+                for (const ::shelf::runtime::DispatchBinding& binding : program->dispatches) {
+                    if (binding.kernel_id != ::shelf::runtime::KernelId::QSA_SELECT) continue;
+                    graph_qsa_window_count = ::shelf::execution::qsa_active_window_count(
+                        binding.flags, static_cast<uint32_t>(binding.scalar_b), max_visible_tokens);
+                    break;
+                }
+            } else if (executor.config.direct_forward.plan_spec.qsa_window_size != 0u) {
                 graph_qsa_window_count = ::shelf::execution::qsa_active_window_count(
-                    binding.flags, static_cast<uint32_t>(binding.scalar_b), max_visible_tokens);
-                break;
+                    executor.config.direct_forward.plan_spec.qsa_window_size,
+                    executor.config.direct_forward.plan_spec.qsa_block_size,
+                    max_visible_tokens);
             }
         }
     }
@@ -2166,7 +2291,7 @@ Result<PendingBatch> submit_co_batch(
             }
         }
 
-        stq = launch_program_run(executor, *program, ctx, stream, dispatch_count, gpu_started,
+        stq = launch_program_run(executor, program, ctx, stream, dispatch_count, gpu_started,
                                  poison_workspace);
         if (!stq.ok()) return stq;
         auto* host_status = static_cast<uint32_t*>(executor.host_status_staging);
@@ -2224,9 +2349,9 @@ Result<PendingBatch> submit_co_batch(
                     s.custom_program_active == graph_custom_active &&
                     (!graph_custom_active ||
                      s.custom_program_fingerprint == graph_custom_fingerprint) &&
-                    s.plan_scratch_slot == program->plan_scratch_slot &&
-                    s.workspace_total_bytes == program->workspace.total_bytes &&
-                    s.workspace_range_count == program->workspace.ranges.size() &&
+                    s.plan_scratch_slot == live_plan_scratch_slot &&
+                    s.workspace_total_bytes == live_workspace_total_bytes &&
+                    s.workspace_range_count == live_workspace_range_count &&
                     s.workspace_ptr == ctx.workspace &&
                     s.workspace_bytes == ctx.workspace_bytes &&
                     s.plan_scratch_range_offset == live_plan_scratch_offset &&
@@ -2334,12 +2459,12 @@ Result<PendingBatch> submit_co_batch(
             }
             const bool graph_warm = !enqueued && !executor.graph_failed &&
                 !mega_invalidated_to_standard &&
-                program_pool_warm(executor, *program, static_cast<uint32_t>(gslot_idx));
+                program_pool_warm(executor, program, static_cast<uint32_t>(gslot_idx));
             if (!graph_warm && !enqueued && !executor.graph_failed &&
                 graph_debug_first(static_cast<uint32_t>(gslot_idx)))
                 std::fprintf(stderr,
-                             "[graph] skip: staging pool not warm bucket=%d N=%u dispatches=%zu\n",
-                             gslot_idx, N, program->dispatches.size());
+                             "[graph] skip: staging pool not warm bucket=%d N=%u dispatches=%u\n",
+                             gslot_idx, N, dispatch_count);
             if (graph_warm) {
                 if (gslot->valid) {
                     if ((dflash_verify || use_batch_graph_cache) && graph_debug_enabled())
@@ -2383,9 +2508,9 @@ Result<PendingBatch> submit_co_batch(
                             gslot->custom_program_active = graph_custom_active;
                             gslot->custom_program_fingerprint =
                                 graph_custom_active ? graph_custom_fingerprint : 0u;
-                            gslot->plan_scratch_slot = program->plan_scratch_slot;
-                            gslot->workspace_total_bytes = program->workspace.total_bytes;
-                            gslot->workspace_range_count = program->workspace.ranges.size();
+                            gslot->plan_scratch_slot = live_plan_scratch_slot;
+                            gslot->workspace_total_bytes = live_workspace_total_bytes;
+                            gslot->workspace_range_count = live_workspace_range_count;
                             gslot->workspace_ptr = ctx.workspace;
                             gslot->workspace_bytes = ctx.workspace_bytes;
                             gslot->plan_scratch_range_offset = live_plan_scratch_offset;
@@ -2619,6 +2744,12 @@ Executor::Executor(Executor&& other) noexcept
       active_submission_id(other.active_submission_id),
       program_set(std::move(other.program_set)),
       program_set_ready(other.program_set_ready),
+      direct_only(other.direct_only),
+      direct_needs_exl3_workspace(other.direct_needs_exl3_workspace),
+      direct_needs_qsa_workspace(other.direct_needs_qsa_workspace),
+      direct_external_input_count(other.direct_external_input_count),
+      direct_external_output_count(other.direct_external_output_count),
+      direct_workspace_bytes(other.direct_workspace_bytes),
       tp_schedules(std::move(other.tp_schedules)),
       tp_segment_graphs(std::move(other.tp_segment_graphs)),
       tp_barrier(other.tp_barrier),
@@ -2712,6 +2843,12 @@ Executor::Executor(Executor&& other) noexcept
     other.active_submission_id = 0;
     other.program_set = ::shelf::runtime::ProgramSet{};
     other.program_set_ready = false;
+    other.direct_only = false;
+    other.direct_needs_exl3_workspace = false;
+    other.direct_needs_qsa_workspace = false;
+    other.direct_external_input_count = 0u;
+    other.direct_external_output_count = 0u;
+    other.direct_workspace_bytes = 0u;
     other.host_weight_table = nullptr;
     other.host_parameter_table = nullptr;
     other.host_model_state = ::shelf::kernel::ModelDispatchStateView{};
@@ -2835,6 +2972,12 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         active_submission_id = other.active_submission_id;
         program_set = std::move(other.program_set);
         program_set_ready = other.program_set_ready;
+        direct_only = other.direct_only;
+        direct_needs_exl3_workspace = other.direct_needs_exl3_workspace;
+        direct_needs_qsa_workspace = other.direct_needs_qsa_workspace;
+        direct_external_input_count = other.direct_external_input_count;
+        direct_external_output_count = other.direct_external_output_count;
+        direct_workspace_bytes = other.direct_workspace_bytes;
         tp_schedules = std::move(other.tp_schedules);
         other.tp_schedules.clear();
         tp_segment_graphs = std::move(other.tp_segment_graphs);
@@ -2938,6 +3081,12 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.active_submission_id = 0;
         other.program_set = ::shelf::runtime::ProgramSet{};
         other.program_set_ready = false;
+        other.direct_only = false;
+        other.direct_needs_exl3_workspace = false;
+        other.direct_needs_qsa_workspace = false;
+        other.direct_external_input_count = 0u;
+        other.direct_external_output_count = 0u;
+        other.direct_workspace_bytes = 0u;
         other.host_weight_table = nullptr;
         other.host_parameter_table = nullptr;
         other.host_model_state = ::shelf::kernel::ModelDispatchStateView{};
@@ -3200,6 +3349,13 @@ Status executor_shutdown(Executor& ex) noexcept {
     if (ex.program_set_ready) {
         ex.program_set_ready = false;
     }
+    ex.direct_only = false;
+    ex.direct_needs_exl3_workspace = false;
+    ex.direct_needs_qsa_workspace = false;
+    ex.direct_external_input_count = 0u;
+    ex.direct_external_output_count = 0u;
+    ex.direct_workspace_bytes = 0u;
+    ex.config.direct_forward = {};
     if (ex.host_request_staging != nullptr) {
         hipError_t err = hipHostFree(ex.host_request_staging);
         if (err != hipSuccess) {
@@ -3448,7 +3604,15 @@ Result<ExecutorPlan> plan_executor(
         return Status::invalid_argument(
             "target hidden tap count exceeds capacity", __FILE__, __LINE__);
     }
-    if (input.lowered.graph.external_inputs.size() > 2u && config.external_mask_bytes == 0u) {
+    const bool direct_only =
+        config.direct_forward.active() && input.lowered.graph.nodes.empty();
+    const std::size_t ext_in_count =
+        direct_only ? config.direct_forward.plan_spec.external_input_count
+                    : input.lowered.graph.external_inputs.size();
+    const std::size_t ext_out_count =
+        direct_only ? config.direct_forward.plan_spec.external_output_count
+                    : input.lowered.graph.external_outputs.size();
+    if (ext_in_count > 2u && config.external_mask_bytes == 0u) {
         return Status::invalid_argument(
             "third external input needs external_mask_bytes", __FILE__, __LINE__);
     }
@@ -3480,7 +3644,11 @@ Result<ExecutorPlan> plan_executor(
     const std::size_t H = input.model.geometry.hidden_size;
     const std::size_t V = input.model.geometry.vocab_size;
     std::size_t logits_width = V;
-    if (input.lowered.graph.external_outputs.size() >= 2u) {
+    if (direct_only) {
+        if (config.direct_forward.plan_spec.logits_width > logits_width) {
+            logits_width = config.direct_forward.plan_spec.logits_width;
+        }
+    } else if (input.lowered.graph.external_outputs.size() >= 2u) {
         const std::uint32_t eo_width =
             input.lowered.graph.value_features(input.lowered.graph.external_outputs[1]);
         if (eo_width > logits_width) logits_width = eo_width;
@@ -3509,8 +3677,9 @@ Result<ExecutorPlan> plan_executor(
     plan.max_scheduled_requests = R;
     plan.max_scheduled_output_rows = MO;
     plan.logits_width = logits_width;
-    plan.external_input_count = input.lowered.graph.external_inputs.size();
-    plan.external_output_count = input.lowered.graph.external_outputs.size();
+    plan.external_input_count = ext_in_count;
+    plan.external_output_count = ext_out_count;
+    plan.direct_only = direct_only;
     plan.external_hidden_width =
         config.external_hidden_width != 0u ? config.external_hidden_width : H;
     plan.normed_token_hidden_width =
@@ -3560,85 +3729,91 @@ Result<ExecutorPlan> plan_executor(
     ::shelf::runtime::StaticParameterTableView pview{
         plan.host_parameter_slots.data(), plan.host_parameter_slots.size()};
 
-    std::vector<const ::shelf::runtime::IProgramPass*> custom_pass_ptrs;
-    custom_pass_ptrs.reserve(config.custom_passes.size());
-    for (const auto& p : config.custom_passes) {
-        if (p) custom_pass_ptrs.push_back(p.get());
-    }
-    ::shelf::runtime::ProgramBuildOptions opts;
-    opts.validate_workspace = true;
-    opts.max_token_rows = Npad;
-    opts.max_output_rows = MO;
-    if (!custom_pass_ptrs.empty()) opts.custom_passes = &custom_pass_ptrs;
-    auto set_res = ::shelf::runtime::build_program_set(
-        lowered_graph, weight_view, pview,
-        ::shelf::runtime::ExecutionClass::DECODE, opts);
-    if (!set_res.ok()) {
-        return set_res.status();
-    }
-    plan.program_set = set_res.release();
-
-    const LoweredStateRequirements state_req =
-        collect_lowered_state_requirements(plan.program_set);
-    if (state_req.needs_qsa && !plan.uses_qsa_state) {
-        return Status::invalid_state(
-            "lowered program needs QSA state but the model did not declare it",
-            __FILE__, __LINE__);
-    }
-    if (plan.uses_qsa_state && !state_req.needs_qsa) {
-        return Status::invalid_state(
-            "model declares QSA state but the lowered program does not use it",
-            __FILE__, __LINE__);
-    }
-    if (state_req.needs_qsa && state_req.qsa_layers != plan.qsa_layers) {
-        return Status::invalid_state(
-            "QSA state layer count does not match the lowered program",
-            __FILE__, __LINE__);
-    }
-    if (state_req.needs_ple_conv && !plan.uses_ple_conv_state) {
-        return Status::invalid_state(
-            "lowered program needs PLE conv state but the model did not declare it",
-            __FILE__, __LINE__);
-    }
-    if (plan.uses_ple_conv_state && !state_req.needs_ple_conv) {
-        return Status::invalid_state(
-            "model declares PLE conv state but the lowered program does not use it",
-            __FILE__, __LINE__);
-    }
-    if (state_req.needs_ple_conv && state_req.ple_conv_layers != plan.ple_conv_layers) {
-        return Status::invalid_state(
-            "PLE conv state layer count does not match the lowered program",
-            __FILE__, __LINE__);
-    }
-
-    if (config.tp != nullptr &&
-        config.tp->tp_size > 1) {
-        plan.tp_schedules.reserve(::shelf::runtime::ProgramSet::kRowBucketCount);
-        for (const auto& prog : plan.program_set.programs) {
-            auto schedule_res =
-                ::shelf::runtime::build_tp_execution_schedule(
-                    lowered_graph, prog,
-                    config.tp->tp_size);
-            if (!schedule_res.ok()) {
-                return schedule_res.status();
-            }
-            if (!schedule_res.value().active()) {
-                return Status::invalid_argument(
-                    "tp execution schedule has no segments", __FILE__, __LINE__);
-            }
-            plan.tp_schedules.push_back(schedule_res.release());
-        }
-    }
-
-    std::size_t max_workspace_bytes = 0;
+    std::size_t max_workspace_bytes = config.direct_forward.plan_spec.workspace_bytes;
     uint64_t max_staging_bytes = 0;
-    for (const auto& prog : plan.program_set.programs) {
-        max_workspace_bytes = std::max(max_workspace_bytes, prog.workspace.total_bytes);
-        max_staging_bytes = std::max(max_staging_bytes, ::shelf::runtime::max_host_staging_bytes(prog));
+    bool exl3_workspace = config.direct_forward.plan_spec.needs_exl3_workspace;
+    bool qsa_workspace = config.direct_forward.plan_spec.needs_qsa_workspace;
+    if (!direct_only) {
+        std::vector<const ::shelf::runtime::IProgramPass*> custom_pass_ptrs;
+        custom_pass_ptrs.reserve(config.custom_passes.size());
+        for (const auto& p : config.custom_passes) {
+            if (p) custom_pass_ptrs.push_back(p.get());
+        }
+        ::shelf::runtime::ProgramBuildOptions opts;
+        opts.validate_workspace = true;
+        opts.max_token_rows = Npad;
+        opts.max_output_rows = MO;
+        if (!custom_pass_ptrs.empty()) opts.custom_passes = &custom_pass_ptrs;
+        auto set_res = ::shelf::runtime::build_program_set(
+            lowered_graph, weight_view, pview,
+            ::shelf::runtime::ExecutionClass::DECODE, opts);
+        if (!set_res.ok()) {
+            return set_res.status();
+        }
+        plan.program_set = set_res.release();
+
+        const LoweredStateRequirements state_req =
+            collect_lowered_state_requirements(plan.program_set);
+        if (state_req.needs_qsa && !plan.uses_qsa_state) {
+            return Status::invalid_state(
+                "lowered program needs QSA state but the model did not declare it",
+                __FILE__, __LINE__);
+        }
+        if (plan.uses_qsa_state && !state_req.needs_qsa) {
+            return Status::invalid_state(
+                "model declares QSA state but the lowered program does not use it",
+                __FILE__, __LINE__);
+        }
+        if (state_req.needs_qsa && state_req.qsa_layers != plan.qsa_layers) {
+            return Status::invalid_state(
+                "QSA state layer count does not match the lowered program",
+                __FILE__, __LINE__);
+        }
+        if (state_req.needs_ple_conv && !plan.uses_ple_conv_state) {
+            return Status::invalid_state(
+                "lowered program needs PLE conv state but the model did not declare it",
+                __FILE__, __LINE__);
+        }
+        if (plan.uses_ple_conv_state && !state_req.needs_ple_conv) {
+            return Status::invalid_state(
+                "model declares PLE conv state but the lowered program does not use it",
+                __FILE__, __LINE__);
+        }
+        if (state_req.needs_ple_conv && state_req.ple_conv_layers != plan.ple_conv_layers) {
+            return Status::invalid_state(
+                "PLE conv state layer count does not match the lowered program",
+                __FILE__, __LINE__);
+        }
+
+        if (config.tp != nullptr &&
+            config.tp->tp_size > 1) {
+            plan.tp_schedules.reserve(::shelf::runtime::ProgramSet::kRowBucketCount);
+            for (const auto& prog : plan.program_set.programs) {
+                auto schedule_res =
+                    ::shelf::runtime::build_tp_execution_schedule(
+                        lowered_graph, prog,
+                        config.tp->tp_size);
+                if (!schedule_res.ok()) {
+                    return schedule_res.status();
+                }
+                if (!schedule_res.value().active()) {
+                    return Status::invalid_argument(
+                        "tp execution schedule has no segments", __FILE__, __LINE__);
+                }
+                plan.tp_schedules.push_back(schedule_res.release());
+            }
+        }
+
+        for (const auto& prog : plan.program_set.programs) {
+            max_workspace_bytes = std::max(max_workspace_bytes, prog.workspace.total_bytes);
+            max_staging_bytes = std::max(max_staging_bytes, ::shelf::runtime::max_host_staging_bytes(prog));
+        }
+        exl3_workspace = exl3_workspace || program_set_needs_exl3_workspace(plan.program_set);
+        qsa_workspace = qsa_workspace || program_set_needs_qsa_workspace(plan.program_set);
     }
     constexpr std::size_t kScratchBytes = 3145728u * sizeof(float);
-    const bool exl3_workspace = program_set_needs_exl3_workspace(plan.program_set);
-    const bool qsa_workspace = program_set_needs_qsa_workspace(plan.program_set);
+    plan.direct_needs_exl3_workspace = exl3_workspace;
+    plan.direct_needs_qsa_workspace = qsa_workspace;
     plan.max_program_workspace_bytes = max_workspace_bytes;
     plan.max_staging_bytes = max_staging_bytes;
     plan.exec_workspace_bytes =
@@ -3751,9 +3926,10 @@ Result<ExecutorPlan> plan_executor(
         add_arena_alloc(arena_bytes, ple_bytes, ::shelf::state::kPleConvStatePoolAlignment);
     }
 
-    const bool has_hc = std::any_of(
-        plan.host_weight_slots.begin(), plan.host_weight_slots.end(),
-        [](const auto& slot) { return slot.prefill_w8a8; });
+    const bool has_hc = config.direct_forward.plan_spec.has_hc_prefill_w8a8 ||
+        std::any_of(
+            plan.host_weight_slots.begin(), plan.host_weight_slots.end(),
+            [](const auto& slot) { return slot.prefill_w8a8; });
     constexpr std::size_t hc_words = sizeof(::shelf::kernel::HyperReadWorkState) / sizeof(uint32_t);
     const std::size_t status_words = 1u + (has_hc ? hc_words : 0u);
     add_arena_alloc(arena_bytes, status_words * sizeof(uint32_t), 128u);
@@ -3769,48 +3945,57 @@ Result<ExecutorPlan> plan_executor(
         config.tp != nullptr && config.tp->tp_size == 2u && !config.mtp_draft &&
         (::shelf::runtime::gpu_mcu::mcu_batch_decode_resolved_enabled() ||
          ::shelf::runtime::gpu_mcu::mcu_batch_mtp_resolved_enabled());
-    if (!config.disable_head_screen && (config.tp == nullptr || tp2_mcu_head_screen) &&
-        mode != ::shelf::kernel::HeadScreenMode::Off && lowered_graph.external_outputs.size() >= 2u) {
-        ValueId head_value = lowered_graph.external_outputs[1];
-        for (const auto& node : lowered_graph.nodes) {
-            if (node.outputs.size() != 1u || node.outputs.front() != head_value) continue;
-            if (const auto* sc = std::get_if<ScaleNode>(&node.node)) {
-                if (std::isfinite(sc->scale) && sc->scale > 0.0f &&
-                    std::isfinite(sc->softcap) && sc->softcap >= 0.0f &&
-                    node.inputs.size() == 1u) {
-                    head_value = node.inputs.front();
-                }
-            }
-            break;
+    auto try_enable_head_screen = [&](uint32_t weight_index) {
+        if (weight_index >= plan.host_weight_slots.size()) return;
+        const auto& slot = plan.host_weight_slots[weight_index];
+        const bool single_vocab_ok =
+            config.tp == nullptr && !slot.vocab_sharded &&
+            slot.output_col_total == 0u && (slot.rows == V || slot.rows == logits_width);
+        const bool tp2_sharded_vocab_ok =
+            tp2_mcu_head_screen &&
+            slot.output_col_total == V && (slot.rows % 128u) == 0u &&
+            (!slot.vocab_sharded || slot.vocab_offset == slot.output_col_offset) &&
+            mcu_tp2_vocab_partition(config.tp->tp_rank, slot.rows, slot.output_col_offset, V);
+        if (slot.format == quantization::WeightFormat::Exl3Mul24 &&
+            slot.exl3_layout_flags == kExl3LayoutNone &&
+            (single_vocab_ok || tp2_sharded_vocab_ok) && slot.cols == H &&
+            slot.k_padded == slot.cols && slot.payload.exl3.codes != nullptr &&
+            slot.payload.exl3.svh != nullptr && slot.payload.exl3.ka == 6u &&
+            !slot.payload.exl3.half_rate && !slot.payload.exl3.cpu_nmajor &&
+            slot.exl3_rate_blocks() == nullptr) {
+            add_arena_alloc(plan.head_screen_bytes,
+                ::shelf::kernel::head_screen_table_bytes(slot.rows, slot.cols, mode), 128u);
+            plan.head_screen_weight_slot = weight_index;
+            plan.head_screen_hot = std::min(::shelf::kernel::default_head_screen_hot(), slot.rows / 128u);
+            plan.head_screen_mode = mode;
         }
-        for (const auto& node : lowered_graph.nodes) {
-            if (node.outputs.size() != 1u || node.outputs.front() != head_value) continue;
-            const auto* linear = std::get_if<LinearNode>(&node.node);
-            if (linear == nullptr || linear->out_dtype != ValueDType::F32 ||
-                linear->weight_index >= plan.host_weight_slots.size()) break;
-            const auto& slot = plan.host_weight_slots[linear->weight_index];
-            const bool single_vocab_ok =
-                config.tp == nullptr && !slot.vocab_sharded &&
-                slot.output_col_total == 0u && (slot.rows == V || slot.rows == logits_width);
-            const bool tp2_sharded_vocab_ok =
-                tp2_mcu_head_screen &&
-                slot.output_col_total == V && (slot.rows % 128u) == 0u &&
-                (!slot.vocab_sharded || slot.vocab_offset == slot.output_col_offset) &&
-                mcu_tp2_vocab_partition(config.tp->tp_rank, slot.rows, slot.output_col_offset, V);
-            if (slot.format == quantization::WeightFormat::Exl3Mul24 &&
-                slot.exl3_layout_flags == kExl3LayoutNone &&
-                (single_vocab_ok || tp2_sharded_vocab_ok) && slot.cols == H &&
-                slot.k_padded == slot.cols && slot.payload.exl3.codes != nullptr &&
-                slot.payload.exl3.svh != nullptr && slot.payload.exl3.ka == 6u &&
-                !slot.payload.exl3.half_rate && !slot.payload.exl3.cpu_nmajor &&
-                slot.exl3_rate_blocks() == nullptr) {
-                add_arena_alloc(plan.head_screen_bytes,
-                    ::shelf::kernel::head_screen_table_bytes(slot.rows, slot.cols, mode), 128u);
-                plan.head_screen_weight_slot = linear->weight_index;
-                plan.head_screen_hot = std::min(::shelf::kernel::default_head_screen_hot(), slot.rows / 128u);
-                plan.head_screen_mode = mode;
+    };
+    if (!config.disable_head_screen && (config.tp == nullptr || tp2_mcu_head_screen) &&
+        mode != ::shelf::kernel::HeadScreenMode::Off && ext_out_count >= 2u) {
+        if (direct_only) {
+            if (config.direct_forward.plan_spec.head_screen_weight_slot != UINT32_MAX) {
+                try_enable_head_screen(config.direct_forward.plan_spec.head_screen_weight_slot);
             }
-            break;
+        } else {
+            ValueId head_value = lowered_graph.external_outputs[1];
+            for (const auto& node : lowered_graph.nodes) {
+                if (node.outputs.size() != 1u || node.outputs.front() != head_value) continue;
+                if (const auto* sc = std::get_if<ScaleNode>(&node.node)) {
+                    if (std::isfinite(sc->scale) && sc->scale > 0.0f &&
+                        std::isfinite(sc->softcap) && sc->softcap >= 0.0f &&
+                        node.inputs.size() == 1u) {
+                        head_value = node.inputs.front();
+                    }
+                }
+                break;
+            }
+            for (const auto& node : lowered_graph.nodes) {
+                if (node.outputs.size() != 1u || node.outputs.front() != head_value) continue;
+                const auto* linear = std::get_if<LinearNode>(&node.node);
+                if (linear == nullptr || linear->out_dtype != ValueDType::F32) break;
+                try_enable_head_screen(linear->weight_index);
+                break;
+            }
         }
     }
 
@@ -4183,12 +4368,20 @@ Result<Executor> create_executor_from_plan(
             ex.host_parameter_slots.data(), ex.host_parameter_slots.size()};
 
         ::shelf::runtime::ProgramSet built_set = std::move(plan.program_set);
+        ex.direct_only = plan.direct_only;
+        ex.direct_needs_exl3_workspace = plan.direct_needs_exl3_workspace;
+        ex.direct_needs_qsa_workspace = plan.direct_needs_qsa_workspace;
+        ex.direct_external_input_count = static_cast<uint32_t>(plan.external_input_count);
+        ex.direct_external_output_count = static_cast<uint32_t>(plan.external_output_count);
+        ex.direct_workspace_bytes = plan.max_program_workspace_bytes;
         if (!plan.tp_schedules.empty()) {
             ex.tp_schedules = std::move(plan.tp_schedules);
             ex.tp_segment_graphs.resize(ex.tp_schedules.size());
             for (size_t i = 0; i < ex.tp_schedules.size(); ++i) {
                 ex.tp_segment_graphs[i].slots.resize(ex.tp_schedules[i].segments.size());
             }
+            ex.tp_rank = static_cast<int>(config.tp->tp_rank);
+        } else if (plan.direct_only && config.tp != nullptr && config.tp->tp_size > 1u) {
             ex.tp_rank = static_cast<int>(config.tp->tp_rank);
         }
 
@@ -4277,7 +4470,7 @@ Result<Executor> create_executor_from_plan(
             }
         }
 
-        {
+        if (!plan.direct_only) {
             constexpr size_t kMetaBucketCount =
                 ::shelf::runtime::ProgramSet::kRowBucketCount;
             ex.program_staging_meta.resize(kMetaBucketCount);
@@ -4363,7 +4556,7 @@ Result<Executor> create_executor_from_plan(
             }
         }
 
-        if (max_staging_bytes > 0) {
+        if (!plan.direct_only && max_staging_bytes > 0) {
             hipError_t serr2 = hipMalloc(&ex.dispatch_staging, max_staging_bytes);
             if (serr2 != hipSuccess) {
                 shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
@@ -4384,7 +4577,7 @@ Result<Executor> create_executor_from_plan(
             ex.host_dispatch_staging = host_stage;
         }
 
-        {
+        if (!plan.direct_only) {
             constexpr size_t kBucketCount =
                 ::shelf::runtime::ProgramSet::kRowBucketCount;
             uint32_t max_bindings = 0;
@@ -4440,7 +4633,7 @@ Result<Executor> create_executor_from_plan(
         }
 
         ex.program_set = std::move(built_set);
-        ex.program_set_ready = true;
+        ex.program_set_ready = !plan.direct_only;
 
         ::shelf::runtime::warm_prepare_batch_descriptor(ex.batch_context, upload_stream);
 
@@ -4499,7 +4692,10 @@ Result<Executor> create_executor_from_plan(
             std::fprintf(stderr, "[cvec] WARNING: layer %u outside model range [0, %u)\n",
                          cvec_host.last_layer, num_layers);
         }
-        if (!cvec_host.intersects(ex.program_set.programs, num_layers)) {
+        const bool cvec_intersects =
+            ex.direct_only ? (cvec_host.first_layer < num_layers)
+                           : cvec_host.intersects(ex.program_set.programs, num_layers);
+        if (!cvec_intersects) {
             std::fprintf(stderr, "[cvec] WARNING: no selected layers in this program, skipping upload\n");
         } else if (cvec_host.hidden == static_cast<uint32_t>(ex.model.geometry.hidden_size)) {
             Status cvec_status = ::shelf::cvec::upload_device_table(ex.cvec_device, arena.device());
@@ -4876,7 +5072,7 @@ Status replay_qsa_spec_state(Executor& executor, const QsaSpecReplayRequest& req
         return Status::invalid_argument("replay_qsa_spec_state: no QSA state pool",
                                         __FILE__, __LINE__);
     }
-    if (!executor.program_set_ready) {
+    if (!executor.program_set_ready && !executor.direct_only) {
         return Status::invalid_state("replay_qsa_spec_state: program set is not ready",
                                      __FILE__, __LINE__);
     }
@@ -4885,6 +5081,27 @@ Status replay_qsa_spec_state(Executor& executor, const QsaSpecReplayRequest& req
         request.positions == nullptr) {
         return Status::invalid_argument("replay_qsa_spec_state: incomplete request",
                                         __FILE__, __LINE__);
+    }
+    ::shelf::execution::HostExecutionContext ctx{};
+    ctx.model_state = executor.host_model_state;
+    ctx.state_views = executor.host_model_state.state_table;
+    ctx.host_parameters = executor.host_parameter_slots.data();
+    ctx.host_parameter_count = static_cast<uint32_t>(executor.host_parameter_slots.size());
+    ctx.rope_inv_freq = executor.rope_inv_freq.data<double>();
+    ctx.actual_rows = request.rows;
+    ctx.spec.qsa_spec_history = *request.history;
+    ctx.spec.qsa_replay.row_map = request.row_map;
+    ctx.spec.qsa_replay.positions = request.positions;
+    ctx.spec.qsa_replay.rows = request.rows;
+    ctx.spec.qsa_replay.slot = request.slot;
+    if (executor.config.direct_forward.qsa_replay != nullptr &&
+        (executor.direct_only || !force_legacy_graph_enabled())) {
+        return executor.config.direct_forward.qsa_replay(
+            executor.config.direct_forward.state.get(), ctx, stream);
+    }
+    if (!executor.program_set_ready) {
+        return Status::invalid_state("replay_qsa_spec_state: no direct QSA replay hook",
+                                     __FILE__, __LINE__);
     }
     const ::shelf::runtime::Program* program = nullptr;
     for (const auto& candidate : executor.program_set.programs) {
@@ -4899,19 +5116,6 @@ Status replay_qsa_spec_state(Executor& executor, const QsaSpecReplayRequest& req
     if (program == nullptr)
         return Status::invalid_state(
             "qsa state replay: program has no QSA_KEY_CACHE dispatch", __FILE__, __LINE__);
-
-    ::shelf::execution::HostExecutionContext ctx{};
-    ctx.model_state = executor.host_model_state;
-    ctx.state_views = executor.host_model_state.state_table;
-    ctx.host_parameters = executor.host_parameter_slots.data();
-    ctx.host_parameter_count = static_cast<uint32_t>(executor.host_parameter_slots.size());
-    ctx.rope_inv_freq = executor.rope_inv_freq.data<double>();
-    ctx.actual_rows = request.rows;
-    ctx.spec.qsa_spec_history = *request.history;
-    ctx.spec.qsa_replay.row_map = request.row_map;
-    ctx.spec.qsa_replay.positions = request.positions;
-    ctx.spec.qsa_replay.rows = request.rows;
-    ctx.spec.qsa_replay.slot = request.slot;
     for (const auto& binding : program->dispatches) {
         if (binding.kernel_id != ::shelf::runtime::KernelId::QSA_KEY_CACHE) continue;
         auto result = ::shelf::execution::try_launch_qsa_key_cache(*program, binding, ctx,

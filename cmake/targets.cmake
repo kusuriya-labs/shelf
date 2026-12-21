@@ -545,6 +545,7 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/selectors/embedding_selector.cpp
     src/shelf/inference/execution/selectors/sampling_selector.cpp
     src/shelf/inference/execution/decode_perf_stats.cpp
+    src/shelf/inference/execution/direct_ops.hip
     src/shelf/inference/execution/drafter_linear.hip
     src/shelf/inference/execution/fixedcost_lucebox.hip
     src/shelf/inference/execution/launch_attn.hip

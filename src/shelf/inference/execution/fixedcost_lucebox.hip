@@ -253,4 +253,29 @@ Result<OptimizedLaunchResult> try_fixedcost_lucebox_qk(
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched, 3};
 }
 
+hipError_t launch_gdn_norm_gate_direct(
+    const float* input, const ::shelf::bf16_t* weight, const ::shelf::bf16_t* gate,
+    ::shelf::bf16_t* output, uint32_t rows, uint32_t features, uint32_t group_size,
+    uint32_t input_stride, uint32_t gate_stride, uint32_t output_stride,
+    float eps, bool sigmoid_gate, hipStream_t stream) {
+    if (rows == 0u) return hipSuccess;
+    gdn_norm_gate<<<rows * (features / group_size), 32, 0, stream>>>(
+        input, reinterpret_cast<const bf16*>(weight),
+        reinterpret_cast<const bf16*>(gate), reinterpret_cast<bf16*>(output),
+        features, group_size, input_stride, gate_stride, output_stride,
+        eps, sigmoid_gate);
+    return hipGetLastError();
+}
+
+hipError_t launch_gdn_qk_norm_direct(
+    const ::shelf::bf16_t* q, const ::shelf::bf16_t* k, float* qout, float* kout,
+    uint32_t rows, uint32_t features, uint32_t q_stride, uint32_t k_stride,
+    uint32_t qo_stride, uint32_t ko_stride, float eps, float scale, hipStream_t stream) {
+    if (rows == 0u) return hipSuccess;
+    gdn_qk_norm<<<rows * (2u * features / 128u), 32, 0, stream>>>(
+        reinterpret_cast<const bf16*>(q), reinterpret_cast<const bf16*>(k),
+        qout, kout, features, q_stride, k_stride, qo_stride, ko_stride, eps, scale);
+    return hipGetLastError();
+}
+
 }

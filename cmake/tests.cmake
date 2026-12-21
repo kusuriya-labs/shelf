@@ -112,6 +112,7 @@ shelf_add_test(NAME test_model_runner_registry_cpu SOURCE unit/test_model_runner
 shelf_add_test(NAME test_p2p_ring_group_cpu SOURCE unit/test_p2p_ring_group_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_engine_core)
 shelf_add_test(NAME test_prefix_manager_cpu SOURCE unit/test_prefix_manager_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_engine_core)
 shelf_add_test(NAME test_batch_scheduler_cpu SOURCE unit/test_batch_scheduler_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_engine_core)
+shelf_add_test(NAME test_direct_forward_hooks_cpu SOURCE unit/test_direct_forward_hooks_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime shelf_inference_execution)
 shelf_add_test(NAME test_kernels_device_cpu SOURCE unit/test_kernels_device_cpu.hip LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_kernels_device hip::host)
 shelf_add_test(NAME test_post_thinking_sampling SOURCE unit/test_post_thinking_sampling.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime shelf_models)
 target_sources(test_post_thinking_sampling PRIVATE "${CMAKE_SOURCE_DIR}/src/apps/compute/compute_cli.cpp")

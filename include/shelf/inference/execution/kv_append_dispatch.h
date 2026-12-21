@@ -38,6 +38,28 @@ struct KvAppendResolvedArgs {
 };
 
 Result<KvAppendResolvedArgs>
+resolve_kv_append_args_direct(
+    uint32_t layer,
+    const bf16_t* k_input,
+    uint32_t k_row_stride,
+    const bf16_t* v_input,
+    uint32_t v_row_stride,
+    uint32_t features,
+    uint32_t head_dim,
+    const HostExecutionContext& ctx);
+
+Status direct_kv_append(
+    uint32_t layer,
+    const bf16_t* k_input,
+    uint32_t k_row_stride,
+    const bf16_t* v_input,
+    uint32_t v_row_stride,
+    uint32_t features,
+    uint32_t head_dim,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+Result<KvAppendResolvedArgs>
 resolve_kv_append_args(
     const ::shelf::runtime::Program& program,
     size_t dispatch_index,

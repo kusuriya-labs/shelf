@@ -264,6 +264,317 @@ Result<OptimizedLaunchResult> try_launch_output_gather(
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
 
+Status direct_linear_fp8_block128(
+    const ::shelf::runtime::WeightSlot& e,
+    const uint8_t* act_codes,
+    const float* act_scales,
+    uint32_t act_code_stride,
+    uint32_t act_scale_stride,
+    void* output,
+    ValueDType output_dtype,
+    uint32_t output_row_stride,
+    uint32_t rows,
+    hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    if (e.format != ::shelf::quantization::WeightFormat::Fp8Block128 ||
+        e.payload.block.codes == nullptr || e.payload.block.scales == nullptr ||
+        e.rows == 0u || e.cols == 0u) {
+        return Status::invalid_state("fp8 linear: invalid weight slot", __FILE__, __LINE__);
+    }
+    if (!e.payload.block.preshuffled) {
+        return Status::invalid_state("fp8 linear: weight not preshuffled to native layout",
+                                     __FILE__, __LINE__);
+    }
+    const uint32_t wkp = e.k_padded;
+    if (wkp < e.cols || (wkp & 127u) != 0u) {
+        return Status::invalid_state("fp8 linear: weight k_padded invalid", __FILE__, __LINE__);
+    }
+    if (!quantization::weight_scale_group_matches(
+            e.payload.block.weight_scale_group,
+            quantization::QuantKernelKind::LinearFp8Finegrained)) {
+        return Status::invalid_state("fp8 linear: weight_scale_group unsupported", __FILE__, __LINE__);
+    }
+    const uint32_t sstride = e.payload.block.storage_scale_stride_bytes;
+    if (sstride != (wkp / e.payload.block.weight_scale_group) * 4u) {
+        return Status::invalid_state("fp8 linear: storage_scale_stride invalid", __FILE__, __LINE__);
+    }
+    if (output == nullptr || act_codes == nullptr || act_scales == nullptr) {
+        return Status::invalid_state("fp8 linear: null buffer", __FILE__, __LINE__);
+    }
+    if (output_row_stride != e.rows || e.output_col_offset != 0u) {
+        return Status::unsupported("fp8 linear: padded row stride or column offset unsupported",
+                                   __FILE__, __LINE__);
+    }
+    const bool out_bf16 = output_dtype == ValueDType::BF16;
+    const bool out_f32 = output_dtype == ValueDType::F32;
+    if (!out_bf16 && !out_f32) {
+        return Status::invalid_state("fp8 linear: output dtype not BF16/F32", __FILE__, __LINE__);
+    }
+    const Fp8FinegrainedGemmSelectorInput lin{rows, e.rows, e.cols, wkp};
+    const auto config = select_fp8_finegrained_gemm_config(lin);
+    if (!config) {
+        return Status::unsupported("fp8 linear: selector declined shape", __FILE__, __LINE__);
+    }
+    const ::shelf::kernel::Fp8FinegrainedGemmOutputDType odt =
+        out_bf16 ? ::shelf::kernel::Fp8FinegrainedGemmOutputDType::BF16
+                 : ::shelf::kernel::Fp8FinegrainedGemmOutputDType::F32;
+    const hipError_t herr = ::shelf::kernel::launch_gemm_fp8_finegrained_w8a8_wmma_auto(
+        *config,
+        static_cast<const uint8_t*>(e.payload.block.codes),
+        static_cast<const float*>(e.payload.block.scales),
+        reinterpret_cast<const int8_t*>(act_codes), act_scales,
+        output, odt, rows, e.rows, wkp,
+        sstride, act_code_stride, act_scale_stride,
+        output_row_stride, stream, e.payload.block.weight_scale_group);
+    if (herr != hipSuccess) {
+        return Status::hip_error("fp8 gemm launch", hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    record_physical_launch(1);
+    record_optimized_op();
+    return Status::make_ok();
+}
+
+Status direct_linear_mxfp4(
+    const ::shelf::runtime::WeightSlot& e,
+    const uint8_t* act_codes,
+    const float* act_scales,
+    uint32_t act_code_stride,
+    uint32_t act_scale_stride,
+    void* output,
+    ValueDType output_dtype,
+    uint32_t output_row_stride,
+    uint32_t rows,
+    hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    if (e.format != ::shelf::quantization::WeightFormat::Mxfp4G32 ||
+        e.payload.block.codes == nullptr || e.payload.block.scales == nullptr ||
+        e.rows == 0u || e.cols == 0u) {
+        return Status::invalid_state("mxfp4 linear: invalid weight slot", __FILE__, __LINE__);
+    }
+    if (!e.payload.block.preshuffled) {
+        return Status::invalid_state("mxfp4 linear: weight not preshuffled to native layout",
+                                     __FILE__, __LINE__);
+    }
+    const uint32_t wkp = e.k_padded;
+    if (wkp < e.cols || (wkp & 127u) != 0u || e.payload.block.weight_scale_group != 32u) {
+        return Status::invalid_state("mxfp4 linear: weight contract invalid", __FILE__, __LINE__);
+    }
+    const uint32_t nb = wkp >> 5;
+    if (e.payload.block.codes_row_stride_bytes != nb * 256u ||
+        e.payload.block.scale_row_stride_bytes != nb ||
+        e.payload.block.storage_scale_stride_bytes != nb) {
+        return Status::invalid_state("mxfp4 linear: weight strides are not the native layout",
+                                     __FILE__, __LINE__);
+    }
+    if (output == nullptr || act_codes == nullptr || act_scales == nullptr) {
+        return Status::invalid_state("mxfp4 linear: null buffer", __FILE__, __LINE__);
+    }
+    if (output_row_stride != e.rows || e.output_col_offset != 0u) {
+        return Status::unsupported("mxfp4 linear: padded row stride or column offset unsupported",
+                                   __FILE__, __LINE__);
+    }
+    const bool out_bf16 = output_dtype == ValueDType::BF16;
+    const bool out_f32 = output_dtype == ValueDType::F32;
+    if (!out_bf16 && !out_f32) {
+        return Status::invalid_state("mxfp4 linear: output dtype not BF16/F32", __FILE__, __LINE__);
+    }
+    const Mxfp4GemmSelectorInput sel{rows, e.rows, e.cols, wkp};
+    const auto config = select_mxfp4_gemm_config(sel);
+    if (!config) {
+        return Status::unsupported("mxfp4 linear: selector declined shape", __FILE__, __LINE__);
+    }
+    const ::shelf::kernel::Mxfp4GemmOutputDType odt =
+        out_bf16 ? ::shelf::kernel::Mxfp4GemmOutputDType::BF16
+                 : ::shelf::kernel::Mxfp4GemmOutputDType::F32;
+    const hipError_t herr = ::shelf::kernel::launch_gemm_mxfp4_w4a8_auto(
+        *config,
+        static_cast<const uint8_t*>(e.payload.block.codes),
+        static_cast<const uint8_t*>(e.payload.block.scales),
+        shelf::kernel::mxfp4_gemm_folds_row_ref(config->id) && e.payload.block.row_ref_exact &&
+                e.payload.block.row_ref != nullptr
+            ? static_cast<const uint8_t*>(e.payload.block.row_ref)
+            : nullptr,
+        reinterpret_cast<const int8_t*>(act_codes), act_scales,
+        output, odt, rows, e.rows, wkp,
+        e.payload.block.scale_row_stride_bytes, act_code_stride, act_scale_stride,
+        output_row_stride, stream);
+    if (herr != hipSuccess) {
+        return Status::hip_error("mxfp4 gemm launch", hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    record_physical_launch(1);
+    record_optimized_op();
+    return Status::make_ok();
+}
+
+Status direct_linear_bf16(
+    const ::shelf::runtime::WeightSlot& e,
+    const ::shelf::bf16_t* input,
+    uint32_t input_row_stride,
+    void* output,
+    ValueDType output_dtype,
+    uint32_t output_row_stride,
+    uint32_t rows,
+    hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    if (e.format != ::shelf::quantization::WeightFormat::Bf16 ||
+        e.payload.bf16.data == nullptr || e.rows == 0u || e.cols == 0u ||
+        input == nullptr || output == nullptr) {
+        return Status::invalid_state("bf16 linear: invalid args", __FILE__, __LINE__);
+    }
+    const bool out_bf16 = output_dtype == ValueDType::BF16;
+    const bool out_f32 = output_dtype == ValueDType::F32;
+    if (!out_bf16 && !out_f32) {
+        return Status::invalid_state("bf16 linear: output dtype not BF16/F32", __FILE__, __LINE__);
+    }
+    const ::shelf::bf16_t* weight = static_cast<const ::shelf::bf16_t*>(e.payload.bf16.data);
+    void* out_ptr = static_cast<uint8_t*>(output) +
+                    static_cast<std::size_t>(e.output_col_offset) * value_dtype_bytes(output_dtype);
+    Bf16GemmSelectorInput lin;
+    lin.rows = rows;
+    lin.out_features = e.rows;
+    lin.k = e.cols;
+    lin.input_row_stride = input_row_stride;
+    lin.weight_aligned16 = (reinterpret_cast<uintptr_t>(weight) & 15u) == 0u;
+    lin.input_aligned16 = (reinterpret_cast<uintptr_t>(input) & 15u) == 0u;
+    const auto config = select_bf16_gemm_config(lin);
+    if (!config) {
+        return Status::unsupported("bf16 linear: selector declined shape", __FILE__, __LINE__);
+    }
+    const ::shelf::kernel::Bf16GemmOutputDType odt =
+        out_bf16 ? ::shelf::kernel::Bf16GemmOutputDType::BF16
+                 : ::shelf::kernel::Bf16GemmOutputDType::F32;
+    constexpr uint32_t kLtMinRows = 128u;
+    hipError_t herr = hipErrorNotSupported;
+    if (rows >= kLtMinRows) {
+        herr = shelf::execution::gemm_bf16_lt(
+            weight, input, out_ptr, rows, e.rows, e.cols,
+            input_row_stride, output_row_stride, out_bf16, stream);
+    }
+    if (herr == hipErrorNotSupported) {
+        herr = ::shelf::kernel::launch_gemm_bf16(
+            *config, weight, input, out_ptr, odt,
+            rows, e.rows, e.cols, input_row_stride, output_row_stride, stream);
+    }
+    if (herr != hipSuccess) {
+        return Status::hip_error("bf16 gemm launch", hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    record_physical_launch(1);
+    record_optimized_op();
+    return Status::make_ok();
+}
+
+Status direct_linear_int8_w32(
+    const ::shelf::runtime::WeightSlot& e,
+    const ::shelf::bf16_t* input,
+    uint32_t input_row_stride,
+    void* output,
+    ValueDType output_dtype,
+    uint32_t output_row_stride,
+    uint32_t rows,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    if (e.format != ::shelf::quantization::WeightFormat::Int8W32 ||
+        e.payload.block.codes == nullptr || e.payload.block.scales == nullptr ||
+        e.rows == 0u || e.cols == 0u || (e.cols % 32u) != 0u || e.k_padded != e.cols ||
+        input == nullptr || output == nullptr) {
+        return Status::invalid_state("int8_w32 linear: invalid args", __FILE__, __LINE__);
+    }
+    const bool out_bf16 = output_dtype == ValueDType::BF16;
+    const bool out_f32 = output_dtype == ValueDType::F32;
+    if (!out_bf16 && !out_f32) {
+        return Status::invalid_state("int8_w32 linear: output dtype not BF16/F32",
+                                     __FILE__, __LINE__);
+    }
+    const uint64_t out_elem_bytes = out_bf16 ? sizeof(::shelf::bf16_t) : sizeof(float);
+    void* out_ptr = static_cast<uint8_t*>(output) +
+                    static_cast<std::size_t>(e.output_col_offset) * out_elem_bytes;
+    if (e.prefill_w8a8 && out_bf16 && rows > ::shelf::kernel::kBf16GemmExactRowsKernelMax &&
+        ::shelf::kernel::detail::device_supports_gfx12_wmma() &&
+        (reinterpret_cast<uintptr_t>(input) & 15u) == 0u && (input_row_stride & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(e.payload.block.codes) & 15u) == 0u) {
+        const uint64_t codes_bytes = (static_cast<uint64_t>(rows) * e.cols + 255ull) & ~255ull;
+        const uint64_t scales_bytes =
+            static_cast<uint64_t>(rows) * (e.cols >> 5u) * sizeof(float);
+        const uint64_t total_scratch = codes_bytes + scales_bytes;
+        const uint64_t split_offset = (total_scratch + 255ull) & ~255ull;
+        const uint64_t max_split_bytes =
+            ::shelf::kernel::int8_w32_splitk_workspace_bytes(rows, e.rows, e.cols);
+        const uint64_t in_bytes =
+            (static_cast<uint64_t>(rows - 1u) * input_row_stride + e.cols) * sizeof(::shelf::bf16_t);
+        const uint64_t out_bytes =
+            (static_cast<uint64_t>(rows - 1u) * output_row_stride + e.rows) * sizeof(::shelf::bf16_t);
+        auto disjoint = [](const void* a, uint64_t ab, const void* b, uint64_t bb) -> bool {
+            const uint64_t pa = reinterpret_cast<uintptr_t>(a);
+            const uint64_t pb = reinterpret_cast<uintptr_t>(b);
+            return pa + ab <= pb || pb + bb <= pa;
+        };
+        uint8_t* scratch = nullptr;
+        uint64_t scratch_cap = 0ull;
+        const void* cands[3] = {ctx.exl3_accum, ctx.exl3_dense, ctx.exl3_xrot};
+        const uint64_t caps[3] = {ctx.exl3_accum_bytes, ctx.exl3_dense_bytes,
+                                  static_cast<uint64_t>(ctx.exl3_xrot_bytes)};
+        const uint64_t full_scratch = max_split_bytes ? split_offset + max_split_bytes : total_scratch;
+        for (uint64_t probe_bytes : {full_scratch, total_scratch}) {
+            for (uint32_t ci = 0u; ci < 3u; ++ci) {
+                if (cands[ci] == nullptr || caps[ci] < probe_bytes) continue;
+                if ((reinterpret_cast<uintptr_t>(cands[ci]) & 15u) != 0u) continue;
+                if (disjoint(cands[ci], probe_bytes, input, in_bytes) &&
+                    disjoint(cands[ci], probe_bytes, output, out_bytes)) {
+                    scratch = static_cast<uint8_t*>(const_cast<void*>(cands[ci]));
+                    scratch_cap = probe_bytes;
+                    break;
+                }
+            }
+            if (scratch != nullptr || full_scratch == total_scratch) break;
+        }
+        if (scratch != nullptr) {
+            float* scales_ptr = reinterpret_cast<float*>(scratch + codes_bytes);
+            const hipError_t qerr = ::shelf::kernel::launch_quantize_bf16_to_int8_g32(
+                input, input_row_stride, scratch, e.cols,
+                scales_ptr, e.cols >> 5u, rows, e.cols, stream);
+            if (qerr != hipSuccess) {
+                return Status::hip_error("int8 g32 quantize launch", hipGetErrorString(qerr),
+                                         __FILE__, __LINE__);
+            }
+            int32_t* split_ptr =
+                scratch_cap > split_offset
+                    ? reinterpret_cast<int32_t*>(scratch + split_offset)
+                    : nullptr;
+            const std::size_t split_bytes =
+                scratch_cap > split_offset
+                    ? static_cast<std::size_t>(scratch_cap - split_offset)
+                    : 0u;
+            const hipError_t derr = ::shelf::kernel::launch_linear_int8_w32_w8a8_prequant(
+                scratch, e.cols, scales_ptr, e.cols >> 5u,
+                static_cast<const uint8_t*>(e.payload.block.codes),
+                static_cast<const ::shelf::fp16_t*>(e.payload.block.scales), out_ptr,
+                output_row_stride, ::shelf::kernel::Int8W32GemmOutputDType::BF16, rows, e.rows,
+                e.cols, stream, split_ptr, split_bytes);
+            if (derr != hipSuccess) {
+                return Status::hip_error("int8 w32 w8a8 prequant launch", hipGetErrorString(derr),
+                                         __FILE__, __LINE__);
+            }
+            record_physical_launch(2u);
+            record_optimized_op();
+            return Status::make_ok();
+        }
+    }
+    const hipError_t herr = ::shelf::kernel::launch_linear_int8_w32(
+        input, input_row_stride,
+        static_cast<const uint8_t*>(e.payload.block.codes),
+        static_cast<const ::shelf::fp16_t*>(e.payload.block.scales), out_ptr, output_row_stride,
+        out_bf16 ? ::shelf::kernel::Int8W32GemmOutputDType::BF16
+                 : ::shelf::kernel::Int8W32GemmOutputDType::F32,
+        rows, e.rows, e.cols, stream, e.prefill_w8a8);
+    if (herr != hipSuccess)
+        return Status::hip_error("int8 w32 linear launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    record_physical_launch(1u);
+    record_optimized_op();
+    return Status::make_ok();
+}
+
 Result<OptimizedLaunchResult> try_launch_linear_fp8(
     const ::shelf::runtime::Program& program,
     const ::shelf::runtime::DispatchBinding& b,
@@ -671,7 +982,7 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
     const ::shelf::kernel::Exl3AttnProducer* attn_producer,
     BoundaryDeferred* deferred,
     const FinalProducer* final_producer,
-    uint32_t output_slot = UINT32_MAX) {
+    uint32_t output_slot) {
     if (rows == 0u) return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
     if (ctx.exl3_xrot == nullptr || ctx.exl3_accum == nullptr)
         return Status::invalid_state("exl3 int8 linear: no EXL3 workspace", __FILE__, __LINE__);
