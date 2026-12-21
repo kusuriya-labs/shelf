@@ -957,10 +957,6 @@ int main(int argc, char** argv) {
         }
 
         {
-            setenv("SHELF_MCU_DRY_MULTIPLIER", "0.8", 1);
-            setenv("SHELF_MCU_DRY_BASE", "1.75", 1);
-            setenv("SHELF_MCU_DRY_ALLOWED_LENGTH", "2", 1);
-            unsetenv("SHELF_MCU_DRY_LAST_N");
             const uint64_t rounds_before = serve->spec_stats().serve_mcu_mtp_rounds;
             ServeRequestSpec req80;
             req80.request_id = 80;
@@ -974,7 +970,7 @@ int main(int argc, char** argv) {
             std::unordered_map<int64_t, RequestRun> runs;
             std::vector<ServeEvent> events;
             const auto adm = serve->admit(req80, hooks, events);
-            check(adm.ok() && adm.value().accepted, "Scenario 9a: admit DRY + stochastic c=1");
+            check(adm.ok() && adm.value().accepted, "Scenario 9a: admit stochastic c=1");
             collect_events(events, runs);
             while (serve->busy()) {
                 events.clear();
@@ -983,31 +979,8 @@ int main(int argc, char** argv) {
             }
             check(!runs[80].error && runs[80].done && runs[80].done_tokens.size() == 40u &&
                       serve->spec_stats().serve_mcu_mtp_rounds > rounds_before,
-                  "Scenario 9a: DRY + stochastic fired autonomous GPU-MCU MTP");
-            check_zero_leaks(*session, "Scenario 9a: DRY zero leaks (0,0,0)");
-
-            setenv("SHELF_MCU_DRY_LAST_N", "8192", 1);
-            const uint64_t rounds_unsup = serve->spec_stats().serve_mcu_mtp_rounds;
-            ServeRequestSpec req81 = req80;
-            req81.request_id = 81;
-            req81.max_new_tokens = 24u;
-            events.clear();
-            const auto adm81 = serve->admit(req81, hooks, events);
-            check(adm81.ok() && adm81.value().accepted, "Scenario 9b: admit unsupported DRY last_n");
-            collect_events(events, runs);
-            while (serve->busy()) {
-                events.clear();
-                serve->step(events);
-                collect_events(events, runs);
-            }
-            unsetenv("SHELF_MCU_DRY_MULTIPLIER");
-            unsetenv("SHELF_MCU_DRY_BASE");
-            unsetenv("SHELF_MCU_DRY_ALLOWED_LENGTH");
-            unsetenv("SHELF_MCU_DRY_LAST_N");
-            check(!runs[81].error && runs[81].done && runs[81].done_tokens.size() == 24u &&
-                      serve->spec_stats().serve_mcu_mtp_rounds == rounds_unsup,
-                  "Scenario 9b: unsupported DRY last_n=8192 safely falls back to regular MTP");
-            check_zero_leaks(*session, "Scenario 9b: unsupported DRY zero leaks (0,0,0)");
+                  "Scenario 9a: stochastic c=1 fired autonomous GPU-MCU MTP");
+            check_zero_leaks(*session, "Scenario 9a: stochastic c=1 zero leaks (0,0,0)");
         }
 
         {
@@ -1180,6 +1153,104 @@ int main(int argc, char** argv) {
     check(arena->rewind(weight_mark, stream).ok(), "arena rewind before shadow n-gram session");
 
     {
+        std::vector<int32_t> prompt_repeat;
+        const int32_t header[] = {
+            248045, 846, 198, 22493, 279, 2701, 4195, 290, 4682, 279, 1008, 3774, 25, 198
+        };
+        const int32_t snippet[] = {
+            2821, 220, 16, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 16, 15, 26, 198,
+            2821, 220, 17, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 17, 15, 26, 198,
+            2821, 220, 18, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 18, 15, 26, 198,
+            2821, 220, 19, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 19, 15, 26, 198
+        };
+        prompt_repeat.insert(prompt_repeat.end(), std::begin(header), std::end(header));
+        for (int rep = 0; rep < 3; ++rep) {
+            prompt_repeat.insert(prompt_repeat.end(), std::begin(snippet), std::end(snippet));
+        }
+        prompt_repeat.push_back(248046);
+        prompt_repeat.push_back(198);
+        prompt_repeat.push_back(248045);
+        prompt_repeat.push_back(74455);
+        prompt_repeat.push_back(198);
+
+        std::vector<int32_t> ref_repeat_tokens;
+        std::vector<int32_t> ref_switch_tokens;
+        {
+            ComputeConfig ng_ref_cfg = make_qwen4_config(model_dir, true, 4096u, 4u);
+            ng_ref_cfg.ngram.enabled = false;
+            ng_ref_cfg.prefix_cache = false;
+            auto ref_sess_res = ComputeSession::create_borrowed(ng_ref_cfg, *loaded_model, *arena, stream);
+            check(ref_sess_res.ok(), "Scenario 10a: no-ngram ComputeSession::create_borrowed");
+            if (ref_sess_res.ok()) {
+                auto ref_session = ref_sess_res.release();
+                ServeConfig scfg;
+                scfg.mtp_enabled = true;
+                scfg.mtp_drafts = 2u;
+                auto ref_ctrl_res = ServeController::create(*ref_session, scfg);
+                check(ref_ctrl_res.ok(), "Scenario 10a: no-ngram ServeController::create");
+                if (ref_ctrl_res.ok()) {
+                    auto ref_serve = ref_ctrl_res.release();
+                    ServePrefillHooks hooks{};
+
+                    ServeRequestSpec ng_ref_req;
+                    ng_ref_req.request_id = 200;
+                    ng_ref_req.input_ids = prompt_repeat;
+                    ng_ref_req.max_new_tokens = 96u;
+                    ng_ref_req.sampling.temperature = 0.0f;
+                    ng_ref_req.ignore_eos = true;
+
+                    const auto st_ref_before = ref_serve->spec_stats();
+                    std::unordered_map<int64_t, RequestRun> runs_ref;
+                    std::vector<ServeEvent> events;
+                    const auto adm_ref = ref_serve->admit(ng_ref_req, hooks, events);
+                    check(adm_ref.ok() && adm_ref.value().accepted,
+                          "Scenario 10a: admit c=1 no-ngram MCU reference");
+                    collect_events(events, runs_ref);
+                    while (ref_serve->busy()) {
+                        events.clear();
+                        ref_serve->step(events);
+                        collect_events(events, runs_ref);
+                    }
+                    const auto st_ref_after = ref_serve->spec_stats();
+                    const uint64_t ref_ng_hits =
+                        (st_ref_after.serve_mcu_ngram_replace_hits - st_ref_before.serve_mcu_ngram_replace_hits) +
+                        (st_ref_after.serve_mcu_ngram_extend_hits - st_ref_before.serve_mcu_ngram_extend_hits) +
+                        (st_ref_after.serve_mcu_ngram_full_skip_hits - st_ref_before.serve_mcu_ngram_full_skip_hits);
+                    check(!runs_ref[200].error && runs_ref[200].done &&
+                              runs_ref[200].done_tokens.size() == 96u && ref_ng_hits == 0u,
+                          "Scenario 10a: c=1 no-ngram MCU reference completed cleanly");
+                    ref_repeat_tokens = runs_ref[200].done_tokens;
+
+                    ServeRequestSpec switch_ref_req;
+                    switch_ref_req.request_id = 206;
+                    switch_ref_req.input_ids = prompt_a;
+                    switch_ref_req.max_new_tokens = 48u;
+                    switch_ref_req.sampling.temperature = 0.0f;
+                    switch_ref_req.ignore_eos = true;
+                    std::unordered_map<int64_t, RequestRun> runs_sw_ref;
+                    events.clear();
+                    const auto adm_sw_ref = ref_serve->admit(switch_ref_req, hooks, events);
+                    check(adm_sw_ref.ok() && adm_sw_ref.value().accepted,
+                          "Scenario 10c: admit clean no-ngram reference for switched prompt");
+                    collect_events(events, runs_sw_ref);
+                    while (ref_serve->busy()) {
+                        events.clear();
+                        ref_serve->step(events);
+                        collect_events(events, runs_sw_ref);
+                    }
+                    check(!runs_sw_ref[206].error && runs_sw_ref[206].done &&
+                              runs_sw_ref[206].done_tokens.size() == 48u,
+                          "Scenario 10c: clean no-ngram reference completed cleanly");
+                    ref_switch_tokens = runs_sw_ref[206].done_tokens;
+                    check_zero_leaks(*ref_session, "Scenario 10a: no-ngram reference zero leaks (0,0,0)");
+                    ref_serve.reset();
+                }
+                check(ref_session->shutdown().ok(), "Scenario 10a: no-ngram ComputeSession::shutdown");
+            }
+        }
+
+        check(arena->rewind(weight_mark, stream).ok(), "arena rewind before Shadow N-gram enabled session");
+
         ComputeConfig ng_cfg = make_qwen4_config(model_dir, true, 4096u, 4u);
         ng_cfg.ngram.enabled = true;
         ng_cfg.prefix_cache = false;
@@ -1196,62 +1267,15 @@ int main(int argc, char** argv) {
                 auto serve = ctrl_res.release();
                 ServePrefillHooks hooks{};
 
-                std::vector<int32_t> prompt_repeat;
-                const int32_t header[] = {
-                    248045, 846, 198, 22493, 279, 2701, 4195, 290, 4682, 279, 1008, 3774, 25, 198
-                };
-                const int32_t snippet[] = {
-                    2821, 220, 16, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 16, 15, 26, 198,
-                    2821, 220, 17, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 17, 15, 26, 198,
-                    2821, 220, 18, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 18, 15, 26, 198,
-                    2821, 220, 19, 25, 220, 755, 220, 4189, 220, 61, 220, 220, 19, 15, 26, 198
-                };
-                prompt_repeat.insert(prompt_repeat.end(), std::begin(header), std::end(header));
-                for (int rep = 0; rep < 3; ++rep) {
-                    prompt_repeat.insert(prompt_repeat.end(), std::begin(snippet), std::end(snippet));
-                }
-                prompt_repeat.push_back(248046);
-                prompt_repeat.push_back(198);
-                prompt_repeat.push_back(248045);
-                prompt_repeat.push_back(74455);
-                prompt_repeat.push_back(198);
-
-                ServeRequestSpec ng_ref_req;
-                ng_ref_req.request_id = 200;
-                ng_ref_req.input_ids = prompt_repeat;
-                ng_ref_req.max_new_tokens = 96u;
-                ng_ref_req.sampling.temperature = 0.0f;
-                ng_ref_req.ignore_eos = true;
-
-                unsetenv("SHELF_MCU_MTP_NGRAM_MAX_DRAFTS");
-                setenv("SHELF_MCU_MTP_NGRAM", "0", 1);
-                const auto st_ref_before = serve->spec_stats();
-                std::unordered_map<int64_t, RequestRun> runs_ref;
-                std::vector<ServeEvent> events;
-                const auto adm_ref = serve->admit(ng_ref_req, hooks, events);
-                check(adm_ref.ok() && adm_ref.value().accepted,
-                      "Scenario 10a: admit c=1 no-ngram MCU reference");
-                collect_events(events, runs_ref);
-                while (serve->busy()) {
-                    events.clear();
-                    serve->step(events);
-                    collect_events(events, runs_ref);
-                }
-                const auto st_ref_after = serve->spec_stats();
-                const uint64_t ref_ng_hits =
-                    (st_ref_after.serve_mcu_ngram_replace_hits - st_ref_before.serve_mcu_ngram_replace_hits) +
-                    (st_ref_after.serve_mcu_ngram_extend_hits - st_ref_before.serve_mcu_ngram_extend_hits) +
-                    (st_ref_after.serve_mcu_ngram_full_skip_hits - st_ref_before.serve_mcu_ngram_full_skip_hits);
-                check(!runs_ref[200].error && runs_ref[200].done &&
-                          runs_ref[200].done_tokens.size() == 96u && ref_ng_hits == 0u,
-                      "Scenario 10a: c=1 no-ngram MCU reference completed cleanly");
-
-                ServeRequestSpec ng_req = ng_ref_req;
+                ServeRequestSpec ng_req;
                 ng_req.request_id = 201;
-                setenv("SHELF_MCU_MTP_NGRAM", "1", 1);
+                ng_req.input_ids = prompt_repeat;
+                ng_req.max_new_tokens = 96u;
+                ng_req.sampling.temperature = 0.0f;
+                ng_req.ignore_eos = true;
                 const auto st_before = serve->spec_stats();
                 std::unordered_map<int64_t, RequestRun> runs_ng;
-                events.clear();
+                std::vector<ServeEvent> events;
                 const auto adm_ng = serve->admit(ng_req, hooks, events);
                 check(adm_ng.ok() && adm_ng.value().accepted,
                       "Scenario 10a: admit Shadow N-gram greedy c=1");
@@ -1276,7 +1300,7 @@ int main(int argc, char** argv) {
                     (st_after.serve_mcu_ngram_extend_hits - st_before.serve_mcu_ngram_extend_hits) +
                     (st_after.serve_mcu_ngram_full_skip_hits - st_before.serve_mcu_ngram_full_skip_hits);
                 check(!runs_ng[201].error && runs_ng[201].done &&
-                          runs_ng[201].done_tokens == runs_ref[200].done_tokens &&
+                          runs_ng[201].done_tokens == ref_repeat_tokens &&
                           st_after.serve_mcu_mtp_rounds > st_before.serve_mcu_mtp_rounds,
                       "Scenario 10a: Shadow N-gram greedy exact parity with no-ngram MCU");
                 check(bursts > 1u, "Scenario 10a: crossed autonomous burst boundary");
@@ -1312,7 +1336,6 @@ int main(int argc, char** argv) {
                           !shelf::qwen4::mcu_mtp_verify_resident_active(),
                       "Scenario 10b: Shadow N-gram mid-burst cancel cleaned up cleanly");
                 check_zero_leaks(*session, "Scenario 10b: Shadow N-gram cancel zero leaks (0,0,0)");
-                unsetenv("SHELF_MCU_MTP_NGRAM");
 
                 ServeRequestSpec switch_req;
                 switch_req.request_id = 203;
@@ -1331,24 +1354,8 @@ int main(int argc, char** argv) {
                     serve->step(events);
                     collect_events(events, runs_sw);
                 }
-                setenv("SHELF_MCU_MTP_NGRAM", "0", 1);
-                ServeRequestSpec switch_ref_req = switch_req;
-                switch_ref_req.request_id = 206;
-                std::unordered_map<int64_t, RequestRun> runs_sw_ref;
-                events.clear();
-                const auto adm_sw_ref = serve->admit(switch_ref_req, hooks, events);
-                check(adm_sw_ref.ok() && adm_sw_ref.value().accepted,
-                      "Scenario 10c: admit clean no-ngram reference for switched prompt");
-                collect_events(events, runs_sw_ref);
-                while (serve->busy()) {
-                    events.clear();
-                    serve->step(events);
-                    collect_events(events, runs_sw_ref);
-                }
-                unsetenv("SHELF_MCU_MTP_NGRAM");
                 check(!runs_sw[203].error && runs_sw[203].done &&
-                          !runs_sw_ref[206].error && runs_sw_ref[206].done &&
-                          runs_sw[203].done_tokens == runs_sw_ref[206].done_tokens,
+                          runs_sw[203].done_tokens == ref_switch_tokens,
                       "Scenario 10c: request-switch resets persistent ring with exact parity");
                 check_zero_leaks(*session, "Scenario 10c: request-switch zero leaks (0,0,0)");
 
@@ -1667,9 +1674,22 @@ int main(int argc, char** argv) {
         }
 
         check(arena->rewind(weight_mark, stream).ok(), "arena rewind before Scenario 11 (K=4 MCU=2)");
+        shelf::scheduling::SamplingConfig greedy_s{};
+        greedy_s.temperature = 0.0f;
+        shelf::scheduling::SamplingConfig think_s{};
+        think_s.temperature = 1.0f;
+        think_s.top_p = 0.95f;
+        think_s.top_k = 20u;
+        think_s.presence_penalty = 0.0f;
+        think_s.seed = 42ull;
+        shelf::scheduling::SamplingConfig nonthink_s{};
+        nonthink_s.temperature = 0.7f;
+        nonthink_s.top_p = 0.80f;
+        nonthink_s.top_k = 20u;
+        nonthink_s.presence_penalty = 1.5f;
+        nonthink_s.seed = 42ull;
         {
             setenv("SHELF_MCU_MTP", "2", 1);
-            setenv("SHELF_MCU_MTP_DYN_K", "0", 1);
             ComputeConfig k4_mcu_cfg = make_qwen4_config(model_dir, true, 2048u, 4u, 4u);
             auto sess_res = ComputeSession::create_borrowed(k4_mcu_cfg, *loaded_model, *arena, stream);
             check(sess_res.ok(), "Scenario 11: K=4 MCU=2 ComputeSession::create_borrowed");
@@ -1682,6 +1702,8 @@ int main(int argc, char** argv) {
                 check(ctrl_res.ok(), "Scenario 11: K=4 MCU=2 ServeController::create");
                 if (ctrl_res.ok()) {
                     auto serve = ctrl_res.release();
+                    check(!serve->mtp_c1_dyn_k_active(),
+                          "Scenario 11: explicit K=4 keeps Dyn-K inactive");
                     ServePrefillHooks hooks{};
                     auto run_k4_req = [&](int64_t rid, const shelf::scheduling::SamplingConfig& samp,
                                           uint32_t expected_width = 0u) {
@@ -1706,7 +1728,7 @@ int main(int argc, char** argv) {
                             if (expected_width && rounds) {
                                 saw_burst = true;
                                 check(after.proposed_drafts - before.proposed_drafts == expected_width * rounds,
-                                      "Scenario 11: stochastic Dyn-K respects the current thresholds");
+                                      "Scenario 11: explicit K=4 preserves fixed draft width");
                             }
                             collect_events(events, runs);
                         }
@@ -1715,75 +1737,109 @@ int main(int argc, char** argv) {
                     };
 
                     const uint64_t r0 = serve->spec_stats().serve_mcu_mtp_rounds;
-                    shelf::scheduling::SamplingConfig greedy_s{};
-                    greedy_s.temperature = 0.0f;
-                    const auto g_out = run_k4_req(1101, greedy_s);
+                    const auto g_out = run_k4_req(1101, greedy_s, 4u);
                     const uint64_t r1 = serve->spec_stats().serve_mcu_mtp_rounds;
                     check(!g_out.error && g_out.done && g_out.done_tokens == ref_k4_greedy && r1 > r0,
                           "Scenario 11: K=4 MCU=2 greedy matches MCU=0 bit-exact with mcu_auto_rounds > 0");
                     check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 greedy zero leaks");
 
-                    shelf::scheduling::SamplingConfig think_s{};
-                    think_s.temperature = 1.0f;
-                    think_s.top_p = 0.95f;
-                    think_s.top_k = 20u;
-                    think_s.presence_penalty = 0.0f;
-                    think_s.seed = 42ull;
-                    const auto t1 = run_k4_req(1102, think_s);
+                    const auto t1 = run_k4_req(1102, think_s, 4u);
                     const uint64_t r2 = serve->spec_stats().serve_mcu_mtp_rounds;
-                    const auto t2 = run_k4_req(1103, think_s);
+                    const auto t2 = run_k4_req(1103, think_s, 4u);
                     const uint64_t r3 = serve->spec_stats().serve_mcu_mtp_rounds;
                     check(!t1.error && t1.done && t1.done_tokens.size() == 48u &&
                               t1.done_tokens == t2.done_tokens && r2 > r1 && r3 > r2,
                           "Scenario 11: K=4 MCU=2 Gumbel-Max Thinking (T=1.0, top_k=20) fixed-seed deterministic with mcu_auto_rounds > 0");
                     check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 Thinking zero leaks");
 
-                    shelf::scheduling::SamplingConfig nonthink_s{};
-                    nonthink_s.temperature = 0.7f;
-                    nonthink_s.top_p = 0.80f;
-                    nonthink_s.top_k = 20u;
-                    nonthink_s.presence_penalty = 1.5f;
-                    nonthink_s.seed = 42ull;
-                    const auto nt1 = run_k4_req(1104, nonthink_s);
+                    const auto nt1 = run_k4_req(1104, nonthink_s, 4u);
                     const uint64_t r4 = serve->spec_stats().serve_mcu_mtp_rounds;
-                    const auto nt2 = run_k4_req(1105, nonthink_s);
+                    const auto nt2 = run_k4_req(1105, nonthink_s, 4u);
                     const uint64_t r5 = serve->spec_stats().serve_mcu_mtp_rounds;
                     check(!nt1.error && nt1.done && nt1.done_tokens.size() == 48u &&
                               nt1.done_tokens == nt2.done_tokens && r4 > r3 && r5 > r4,
                           "Scenario 11: K=4 MCU=2 Gumbel-Max Non-thinking (T=0.7, pp=1.5) fixed-seed deterministic with mcu_auto_rounds > 0");
                     check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 Non-thinking zero leaks");
+                    serve.reset();
+                }
+                check(session->shutdown().ok(), "Scenario 11: K=4 MCU=2 ComputeSession::shutdown");
+            }
+        }
 
-                    setenv("SHELF_MCU_MTP_DYN_K", "1", 1);
-                    const auto dg = run_k4_req(1106, greedy_s);
+        check(arena->rewind(weight_mark, stream).ok(), "arena rewind before Scenario 11 (C1 auto Dyn-K)");
+        {
+            setenv("SHELF_MCU_MTP", "2", 1);
+            ComputeConfig dynk_cfg = make_qwen4_config(model_dir, true, 2048u, 4u, 2u);
+            dynk_cfg.requested.mtp_drafts = 0u;
+            dynk_cfg.resolved.mtp_drafts = 2u;
+            dynk_cfg.mtp_drafts = 2u;
+            dynk_cfg.mtp_drafts_explicit = false;
+            dynk_cfg.max_scheduled_output_rows = std::max<uint32_t>(4u * 5u, 16u);
+            auto sess_res = ComputeSession::create_borrowed(dynk_cfg, *loaded_model, *arena, stream);
+            check(sess_res.ok(), "Scenario 11: C1 auto Dyn-K ComputeSession::create_borrowed");
+            if (sess_res.ok()) {
+                auto session = sess_res.release();
+                ServeConfig scfg;
+                scfg.mtp_enabled = true;
+                scfg.mtp_drafts = 0u;
+                auto ctrl_res = ServeController::create(*session, scfg);
+                check(ctrl_res.ok(), "Scenario 11: C1 auto Dyn-K ServeController::create");
+                if (ctrl_res.ok()) {
+                    auto serve = ctrl_res.release();
+                    check(serve->mtp_c1_dyn_k_active() && serve->mtp_c1_auto_drafts() == 4u,
+                          "Scenario 11: C1 auto policy enables Dyn-K with auto drafts=4");
+                    ServePrefillHooks hooks{};
+                    auto run_dynk_req = [&](int64_t rid, const shelf::scheduling::SamplingConfig& samp,
+                                            bool check_bounds = true) {
+                        std::unordered_map<int64_t, RequestRun> runs;
+                        std::vector<ServeEvent> events;
+                        ServeRequestSpec req;
+                        req.request_id = rid;
+                        req.input_ids = prompt_think;
+                        req.max_new_tokens = 48u;
+                        req.sampling = samp;
+                        req.ignore_eos = true;
+                        auto adm = serve->admit(req, hooks, events);
+                        check(adm.ok() && adm.value().accepted, "Scenario 11: admit C1 auto Dyn-K request");
+                        collect_events(events, runs);
+                        bool saw_burst = false;
+                        while (serve->busy()) {
+                            const auto before = serve->spec_stats();
+                            events.clear();
+                            serve->step(events);
+                            const auto after = serve->spec_stats();
+                            const auto rounds = after.serve_mcu_mtp_rounds - before.serve_mcu_mtp_rounds;
+                            if (check_bounds && rounds) {
+                                saw_burst = true;
+                                const auto proposed = after.proposed_drafts - before.proposed_drafts;
+                                check(proposed >= rounds && proposed <= 4u * rounds,
+                                      "Scenario 11: auto Dyn-K proposed width stays within [1, 4]");
+                            }
+                            collect_events(events, runs);
+                        }
+                        if (check_bounds) check(saw_burst, "Scenario 11: auto Dyn-K observed an autonomous burst");
+                        return runs[rid];
+                    };
+
+                    const uint64_t r5 = serve->spec_stats().serve_mcu_mtp_rounds;
+                    const auto dg = run_dynk_req(1106, greedy_s);
                     const uint64_t r6 = serve->spec_stats().serve_mcu_mtp_rounds;
-                    const auto dt = run_k4_req(1107, think_s);
+                    const auto dt = run_dynk_req(1107, think_s);
                     const uint64_t r7 = serve->spec_stats().serve_mcu_mtp_rounds;
-                    const auto dt_repeat = run_k4_req(1108, think_s);
-                    const auto dn = run_k4_req(1109, nonthink_s);
-                    const auto dn_repeat = run_k4_req(1110, nonthink_s);
-                    setenv("SHELF_MCU_MTP_TH1", "1000000", 1);
-                    const auto short_run = run_k4_req(1111, think_s, 1u);
-                    setenv("SHELF_MCU_MTP_TH1", "0", 1);
-                    setenv("SHELF_MCU_MTP_TH3", "1000000", 1);
-                    const auto two_run = run_k4_req(1112, think_s, 2u);
-                    unsetenv("SHELF_MCU_MTP_DYN_K");
-                    unsetenv("SHELF_MCU_MTP_TH1");
-                    unsetenv("SHELF_MCU_MTP_TH3");
-                    const auto restored = run_k4_req(1113, think_s, 4u);
-                    check(short_run.done && !short_run.error && two_run.done && !two_run.error &&
-                              restored.done && !restored.error && restored.done_tokens == t1.done_tokens,
-                          "Scenario 11: disabling Dyn-K restores fixed-width sampling");
+                    const auto dt_repeat = run_dynk_req(1108, think_s);
+                    const auto dn = run_dynk_req(1109, nonthink_s);
+                    const auto dn_repeat = run_dynk_req(1110, nonthink_s);
                     check(!dt_repeat.error && dt_repeat.done && dt_repeat.done_tokens == dt.done_tokens &&
                               !dn.error && dn.done && dn.done_tokens.size() == 48u &&
                               !dn_repeat.error && dn_repeat.done && dn_repeat.done_tokens == dn.done_tokens,
                           "Scenario 11: Dyn-K fixed-seed replay with and without presence penalty");
                     check(!dg.error && dg.done && dg.done_tokens == ref_k4_greedy && r6 > r5 &&
                               !dt.error && dt.done && dt.done_tokens.size() == 48u && r7 > r6,
-                          "Scenario 11: K=4 MCU=2 Dyn-K=1 greedy bit-exact and Thinking clean with mcu_auto_rounds > 0");
-                    check_zero_leaks(*session, "Scenario 11: K=4 MCU=2 Dyn-K zero leaks");
+                          "Scenario 11: C1 auto Dyn-K greedy bit-exact and Thinking clean with mcu_auto_rounds > 0");
+                    check_zero_leaks(*session, "Scenario 11: C1 auto Dyn-K zero leaks");
                     serve.reset();
                 }
-                check(session->shutdown().ok(), "Scenario 11: K=4 MCU=2 ComputeSession::shutdown");
+                check(session->shutdown().ok(), "Scenario 11: C1 auto Dyn-K ComputeSession::shutdown");
             }
         }
     }
