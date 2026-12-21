@@ -2893,9 +2893,17 @@ __device__ __forceinline__ void top10_select_one_cta(
     float v1 = isfinite(raw1) ? raw1 : -INFINITY;
     float best = block_reduce_max_256(fmaxf(v0, v1), s, tid);
     const float nf_f = block_reduce_sum_256(static_cast<float>(non_finite), s, tid);
+#if defined(SHELF_GPU_MCU_HSACO)
     if (tid == 0u && nf_f > 0.0f) {
         fn_set_error_word(error_word, ::shelf::runtime::ProgramStatus::NUMERIC_ERROR);
     }
+#else
+    if (tid == 0u && nf_f > 0.0f && error_word != nullptr) {
+        atomicCAS(error_word,
+                  static_cast<uint32_t>(::shelf::runtime::ProgramStatus::COMPLETE),
+                  static_cast<uint32_t>(::shelf::runtime::ProgramStatus::NUMERIC_ERROR));
+    }
+#endif
     if (!isfinite(best)) best = 0.0f;
     v0 = expf(v0 - best);
     v1 = expf(v1 - best);
@@ -2993,6 +3001,7 @@ __device__ __forceinline__ void run_moe_router_and_prequant_shared(
     uint32_t cta,
     uint32_t tid) {
     const uint32_t warp = tid >> 5u;
+#if defined(SHELF_GPU_MCU_HSACO)
     const uint32_t lane = tid & 31u;
     ConstGlobalPtr<bf16_t> pn = as_global(post_norm);
     const uint32_t sp = warp & 1u;
@@ -3022,6 +3031,34 @@ __device__ __forceinline__ void run_moe_router_and_prequant_shared(
         if (r_cta + active_grid_size() < 128u) lds_barrier();
     }
 
+#else
+    const uint32_t lane = tid & 31u;
+
+    const uint32_t e = cta * 4u + (warp >> 1u);
+    const uint32_t sp = warp & 1u;
+    ConstGlobalPtr<bf16_t> wr = as_global(
+        static_cast<const bf16_t*>(args.weights[ld.w_router].payload.bf16.data) +
+        static_cast<uint64_t>(e) * kH);
+    ConstGlobalPtr<bf16_t> pn = as_global(post_norm);
+    float acc = 0.0f;
+    const uint32_t c_start = sp * 1280u + lane * 8u;
+#pragma unroll
+    for (uint32_t iter = 0u; iter < 5u; ++iter) {
+        const uint32_t c = c_start + iter * 256u;
+        const short8_t wv = load_nt_s8(wr + c);
+        const short8_t xv = *reinterpret_cast<ConstGlobalPtr<short8_t>>(pn + c);
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) acc += bf16_short(wv[j]) * bf16_short(xv[j]);
+    }
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) acc += __shfl_down(acc, off, 32);
+    if (lane == 0u) s.red[warp] = acc;
+    lds_barrier();
+    if (tid < 4u) {
+        ctrl->router_logits[cta * 4u + tid] = s.red[tid * 2u] + s.red[tid * 2u + 1u];
+    }
+
+#endif
     if (cta < 5u && ld.w_shared_gate_proj != runtime::kNoWeight) {
 
         const uint32_t gw = cta * 8u + warp;

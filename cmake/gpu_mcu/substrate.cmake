@@ -284,6 +284,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/qsa_device.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/quantization/codec/e4m3_detail.h"
     "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/verify_body.h"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/fused/qwen4_flashnext/detail/verify_device.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
 )
 
