@@ -1,6 +1,7 @@
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
+#include <shelf/models/muse_glimmer/model/split_mcu_verify.h>
 
 #include <span>
 
@@ -9,6 +10,16 @@ namespace {
 
 bool muse_glimmer_mcu_resident_eligible(
     const ::shelf::execution::HostExecutionContext& ctx) {
+    if (muse_glimmer_split_mcu_env_enabled() &&
+        (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
+         ctx.role == ::shelf::runtime::ExecutionRole::Verify) &&
+        ctx.actual_rows >= 1u && ctx.actual_rows <= 8u &&
+        ctx.num_requests == 1u &&
+        ctx.num_prefill_requests == 0u &&
+        ctx.mm_embed_count == 0u &&
+        !ctx.value_trace) {
+        return true;
+    }
     return muse_glimmer_mcu_env_enabled() &&
            ctx.role == ::shelf::runtime::ExecutionRole::Decode &&
            ctx.actual_rows == 1u &&
@@ -62,7 +73,7 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.direct_forward = std::move(direct.value().hooks);
     resolved.custom_decode.resident_eligible = &muse_glimmer_mcu_resident_eligible;
     resolved.gdn_key_heads = 0u;
-    resolved.default_verify_graph_cache = true;
+    resolved.default_verify_graph_cache = !muse_glimmer_split_mcu_env_enabled();
     resolved.stop_tokens = config.stop_tokens;
     return definition;
 }

@@ -377,31 +377,29 @@ __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
             std::uint32_t bias_c = 0x80C0u;
             asm("" : "+v"(bias_c));
             const std::uint32_t prev_lane = (lane + 31u) & 31u;
-            std::uint32_t cur[4];
-            std::uint32_t nxt[4];
+            std::uint32_t cur[8];
+            std::uint32_t nxt[8];
             #pragma unroll
-            for (std::uint32_t i = 0u; i < 4u; ++i) cur[i] = load_nt_u32(wp + i * 32u);
-            wp += 128u;
+            for (std::uint32_t i = 0u; i < 8u; ++i) cur[i] = wp[i * 32u];
+            wp += 256u;
             for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
-                int32x8_t acc{0, 0, 0, 0, 0, 0, 0, 0};
-                #pragma clang loop unroll(disable)
-                for (std::uint32_t kh = 0u; kh < 2u; ++kh) {
-                    const bool has_next = (kh == 0u) || (kc + 1u < kc1);
-                    if (has_next) {
-                        #pragma unroll
-                        for (std::uint32_t i = 0u; i < 4u; ++i) nxt[i] = load_nt_u32(wp + i * 32u);
-                        wp += 128u;
-                    }
+                if (kc + 1u < kc1) {
                     #pragma unroll
-                    for (std::uint32_t ks = 0u; ks < 4u; ++ks) {
-                        const int32x2_t b = decode_tile_rate8(cur[ks], prev_lane, bias_c);
-                        const int32x2_t a = load_a(kc, kh * 4u + ks);
-                        acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acc, false);
-                    }
-                    if (has_next) {
-                        #pragma unroll
-                        for (std::uint32_t i = 0u; i < 4u; ++i) cur[i] = nxt[i];
-                    }
+                    for (std::uint32_t i = 0u; i < 8u; ++i) nxt[i] = wp[i * 32u];
+                    wp += 256u;
+                }
+                int32x2_t afrag[8];
+                #pragma unroll
+                for (std::uint32_t s = 0u; s < 8u; ++s) afrag[s] = load_a(kc, s);
+                int32x8_t acc{0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (std::uint32_t s = 0u; s < 8u; ++s) {
+                    const int32x2_t b = decode_tile_rate8(cur[s], prev_lane, bias_c);
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, afrag[s], true, b, acc, false);
+                }
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 8u; ++i) cur[i] = nxt[i];
                 }
                 if (half == 0u) {
                     const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * 8u;
@@ -415,34 +413,87 @@ __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
             }
         } else if constexpr (kBits == 5u) {
             using namespace shelf::kernel::exl3_detail::mul24;
-            std::uint32_t cur[5];
-            std::uint32_t nxt[5];
-            load4_rate10_nmajor(wp, cur);
+            std::uint32_t cur[10];
+            std::uint32_t nxt[10];
+            #pragma unroll
+            for (std::uint32_t i = 0u; i < 10u; ++i) cur[i] = wp[i * 32u];
+            wp += 320u;
             for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 10u; ++i) nxt[i] = wp[i * 32u];
+                    wp += 320u;
+                }
+                int32x2_t afrag[8];
+                #pragma unroll
+                for (std::uint32_t s = 0u; s < 8u; ++s) afrag[s] = load_a(kc, s);
                 int32x8_t acc{0, 0, 0, 0, 0, 0, 0, 0};
-                #pragma clang loop unroll(disable)
-                for (std::uint32_t kq = 0u; kq < 2u; ++kq) {
-                    const bool has_next = (kq == 0u) || (kc + 1u < kc1);
-                    if (has_next) {
-                        wp += 160u;
-                        load4_rate10_nmajor(wp, nxt);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[0], true, fast_decode_tile_rate10<0u, true>(cur[0], cur[1], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[1], true, fast_decode_tile_rate10<1u, true>(cur[1], cur[2], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[2], true, fast_decode_tile_rate10<2u, true>(cur[2], cur[3], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[3], true, fast_decode_tile_rate10<3u, true>(cur[3], cur[4], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[4], true, fast_decode_tile_rate10<0u, true>(cur[5], cur[6], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[5], true, fast_decode_tile_rate10<1u, true>(cur[6], cur[7], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[6], true, fast_decode_tile_rate10<2u, true>(cur[7], cur[8], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[7], true, fast_decode_tile_rate10<3u, true>(cur[8], cur[9], lane), acc, false);
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 10u; ++i) cur[i] = nxt[i];
+                }
+                if (half == 0u) {
+                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * 8u;
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 8u; ++i) {
+                        if (i < rows) {
+                            accf[i] += static_cast<float>(acc[i]) * sc_k[i];
+                        }
                     }
-                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                        true, load_a(kc, kq * 4u + 0u), true,
-                        fast_decode_tile_rate10<0u, true>(cur[0], cur[1], lane), acc, false);
-                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                        true, load_a(kc, kq * 4u + 1u), true,
-                        fast_decode_tile_rate10<1u, true>(cur[1], cur[2], lane), acc, false);
-                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                        true, load_a(kc, kq * 4u + 2u), true,
-                        fast_decode_tile_rate10<2u, true>(cur[2], cur[3], lane), acc, false);
-                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                        true, load_a(kc, kq * 4u + 3u), true,
-                        fast_decode_tile_rate10<3u, true>(cur[3], cur[4], lane), acc, false);
-                    if (has_next) {
-                        #pragma unroll
-                        for (std::uint32_t i = 0u; i < 5u; ++i) cur[i] = nxt[i];
-                    }
+                }
+            }
+        } else if constexpr (kBits == 6u) {
+            using namespace shelf::kernel::exl3_detail::mul24;
+            std::uint32_t cur[12];
+            std::uint32_t nxt[12];
+            #pragma unroll
+            for (std::uint32_t i = 0u; i < 12u; ++i) cur[i] = wp[i * 32u];
+            wp += 384u;
+            for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 12u; ++i) nxt[i] = wp[i * 32u];
+                    wp += 384u;
+                }
+                int32x2_t afrag[8];
+                #pragma unroll
+                for (std::uint32_t s = 0u; s < 8u; ++s) afrag[s] = load_a(kc, s);
+                int32x8_t acc{0, 0, 0, 0, 0, 0, 0, 0};
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[0], true, fast_decode_tile_rate12<false, true>(cur[0], cur[1], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[1], true, fast_decode_tile_rate12<true, true>(cur[1], cur[2], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[2], true, fast_decode_tile_rate12<false, true>(cur[3], cur[4], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[3], true, fast_decode_tile_rate12<true, true>(cur[4], cur[5], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[4], true, fast_decode_tile_rate12<false, true>(cur[6], cur[7], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[5], true, fast_decode_tile_rate12<true, true>(cur[7], cur[8], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[6], true, fast_decode_tile_rate12<false, true>(cur[9], cur[10], lane), acc, false);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                    true, afrag[7], true, fast_decode_tile_rate12<true, true>(cur[10], cur[11], lane), acc, false);
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 12u; ++i) cur[i] = nxt[i];
                 }
                 if (half == 0u) {
                     const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * 8u;

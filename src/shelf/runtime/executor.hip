@@ -1738,7 +1738,12 @@ Result<PendingBatch> submit_co_batch(
         options.use_verify_graph && !dflash_target &&
         exec_role == ::shelf::runtime::ExecutionRole::Prefill &&
         R >= 1u && R <= 16u && N <= 64u;
+    const bool resident_verify_bypass =
+        hooks.resident_eligible && hooks.resident_eligible(ctx) &&
+        !executor_tp_enabled(executor) && options.mcu_mtp_tail == nullptr &&
+        capture_count == 0u;
     const bool verify_graph = options.mcu_mtp_tail == nullptr && verify_graph_enabled &&
+        !resident_verify_bypass &&
         exec_role == ::shelf::runtime::ExecutionRole::Verify &&
         (single_verify_graph || multi_verify_graph) &&
         (use_verify_slot_cache || prep.num_stochastic_outputs == 0u);

@@ -1,4 +1,6 @@
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
+#include <shelf/models/muse_glimmer/kernels/split_mcu_abi.h>
+#include <shelf/models/muse_glimmer/model/split_mcu_verify.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
@@ -166,6 +168,11 @@ int main() {
         unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_CHUNK_TOPK");
         unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_TILE_TOPK");
         unsetenv("SHELF_MUSE_GLIMMER_MCU");
+        unsetenv("SHELF_MUSE_GLIMMER_SPLIT_MCU");
+        CHECK(!shelf::muse_glimmer::muse_glimmer_split_mcu_env_enabled());
+        setenv("SHELF_MUSE_GLIMMER_SPLIT_MCU", "1", 1);
+        CHECK(shelf::muse_glimmer::muse_glimmer_split_mcu_env_enabled());
+        unsetenv("SHELF_MUSE_GLIMMER_SPLIT_MCU");
     }
 
     {
@@ -177,6 +184,15 @@ int main() {
         shelf::muse_glimmer::MuseGlimmerMcuSession mcu_session;
         CHECK(mcu_session.shutdown().ok());
         CHECK(mcu_session.shutdown().ok());
+
+        shelf::muse_glimmer::MuseGlimmerSplitMcuSession split_session;
+        CHECK(split_session.shutdown().ok());
+        CHECK(split_session.shutdown().ok());
+
+        shelf::muse_glimmer::MuseSplitControlState ctrl{};
+        CHECK(ctrl.sparse_mode == 1u);
+        CHECK(ctrl.ffn_skip_mode == shelf::muse_glimmer::kSplitFfnSkipOff);
+        CHECK(ctrl.ffn_skip_active == 1u);
     }
 
     std::printf("test_muse_glimmer_direct_contract: PASS\n");

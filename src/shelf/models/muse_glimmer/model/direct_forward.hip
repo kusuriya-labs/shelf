@@ -204,7 +204,18 @@ Status run_muse_glimmer_direct(
     }
 
     bool mk_executed = false;
-    {
+    if (muse_glimmer_split_mcu_env_enabled()) {
+        auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
+        auto* logits = static_cast<float*>(ctx.external_outputs[1]);
+        auto* sampled = static_cast<std::int32_t*>(ctx.external_outputs[2]);
+        bool split_tail_done = false;
+        Status smcu_st = try_muse_glimmer_split_mcu_verify(
+            *st, token_hidden, token_hidden, selected, logits, sampled, ctx, stream,
+            mk_executed, split_tail_done);
+        if (!smcu_st.ok()) return smcu_st;
+        if (mk_executed && split_tail_done) return Status::make_ok();
+    }
+    if (!mk_executed) {
         DirectWorkspace::Scope mk_scope(ws);
         const std::size_t mk_need = muse_glimmer_megakernel_workspace_bytes();
         auto mk_ws = ws.alloc_bytes(mk_need);
