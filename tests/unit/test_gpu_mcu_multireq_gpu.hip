@@ -357,7 +357,7 @@ void test_finalize_kernel_eos_and_ring_isolation() {
         }
     }
 
-    (void)fsm.shutdown();
+    (void)fsm.shutdown(&queue);
     auto fd = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fd(vram_kernarg); fd(out_dummy); fd(ts_dummy); fd(chain_ctr); fd(comp);
     fd(d_plan); fd(d_var); fd(d_ret); fd(d_src); fd(d_bind); fd(d_ptr); fd(d_ctx);
@@ -1094,7 +1094,7 @@ void test_batch_int8_w32_lm_head_and_autonomous_loop(hipStream_t stream) {
         }
     }
 
-    (void)fsm.shutdown();
+    (void)fsm.shutdown(&queue);
     auto fd = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fd(vram_kernarg); fd(out_dummy); fd(ts_dummy); fd(chain_ctr); fd(comp);
     fd(d_plan); fd(d_var); fd(d_ret); fd(d_src); fd(d_bind); fd(d_ptrs); fd(d_ctx);
@@ -1468,7 +1468,7 @@ void test_batch_int8_w32_wmma_lm_head_c16(hipStream_t stream) {
         }
     }
 
-    (void)fsm.shutdown();
+    (void)fsm.shutdown(&queue);
     auto fd = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fd(vram_kernarg); fd(out_dummy); fd(ts_dummy); fd(chain_ctr); fd(comp);
     fd(d_plan); fd(d_var); fd(d_ret); fd(d_src); fd(d_bind); fd(d_ptrs); fd(d_ctx);

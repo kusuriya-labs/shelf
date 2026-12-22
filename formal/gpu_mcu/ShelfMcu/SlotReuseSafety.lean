@@ -131,6 +131,7 @@ theorem premature_p2p_store_reuse_rejected :
       .atomicStore .worker .peerGpu .system .release .p2pPeerFlag,
       .atomicPollUntil .peerGpu .worker .system .acquire .p2pMyFlag true,
       .ctaBarrier,
+      .fence .peerGpu .worker .system .acquire,
       .p2pLoadPayload .system,
       .p2pStorePayload .system false
     ] = .error (.invalidP2pPhase .idle .peersObserved) := rfl

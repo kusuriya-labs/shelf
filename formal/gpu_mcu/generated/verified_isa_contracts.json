@@ -4,11 +4,11 @@
   "formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean":
   "e1524fe5c18f7e627f5c6292c60d08d0ceaa92b657a2b018d2f83e40e35b1313",
   "formal/gpu_mcu/ShelfMcu/SyncIr.lean":
-  "80d2dc73e816ec1cc6a1500b15b96720fa6597936d72413a9430b0908baa2bdf",
+  "d243bbeb46889a0382c448a012f64e90b9e70495fa8c2e66edda75a82a6edb2d",
   "formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean":
-  "c01be1e241145d310edc16d27f732a4a23c0fc227ee385d20a9d19af71de8e4e",
+  "e61a191d6e2a9afcb104cc3623d6c5ac3f33b8dbeb9a948de6d93325dacca932",
   "formal/gpu_mcu/ShelfMcu/ShutdownBridge.lean":
-  "a111b4689f81ad7e8b6a743a81f49e8c115f14819e22928f988325f2d29c57ae",
+  "0621ed5bfc29e8e05f09edd713e0494a2489d6f499a0a79592ed353ff39c1d97",
   "formal/gpu_mcu/ShelfMcu/Sha256.lean":
   "b0624846eea0273c90f82dd1df3ec60a9f662d8a70879db66fbc71882947249d",
   "formal/gpu_mcu/ShelfMcu/PlanAndAbiChecker.lean":
@@ -16,7 +16,7 @@
   "formal/gpu_mcu/ShelfMcu/PersistentFsmLifecycle.lean":
   "52127b831930053c52eceb9fa6bd501a26e164de10d4c2a59d8f133cce076196",
   "formal/gpu_mcu/ShelfMcu/P2pProtocolSafety.lean":
-  "8fdffdc587ce6b7e63109c83a15dd55c579dc0cc398473393608573b6d064a70",
+  "67af67dea3cc546d1c7c6f8323625bcd813553d910ade2d95a94698ee3289208",
   "formal/gpu_mcu/ShelfMcu/P2pBarrierSafety.lean":
   "52d77ef613f464a5fa04fa0d49ca157b2dad35522ce413202630d2a7e6a0ccb5",
   "formal/gpu_mcu/ShelfMcu/MultiReqSlotSafety.lean":
@@ -30,7 +30,7 @@
   "formal/gpu_mcu/ShelfMcu/Constants.lean":
   "29e90502eba3e93f503bc4a026b6658a9ec49c603d288ea4726476c8a0c81e2d",
   "formal/gpu_mcu/ShelfMcu/Codegen.lean":
-  "0b235304d6e1b1741cf8345cb1822aa0ac9c2db6d7c3bda078750dd157e15465",
+  "a62fb5654862aabcc27deca9107c1f3bbf67ef667eacc9bdbbaf288d29c3fcb2",
   "formal/gpu_mcu/ShelfMcu/AxiomAudit.lean":
   "7adec38e042d699d4fba836200ea3969308f17034c6c952ed7be14c0909caabe",
   "formal/gpu_mcu/ShelfMcu/AqlRingSafety.lean":
@@ -52,6 +52,7 @@
     "*tp_hier_wait_done_kernel*",
     "*tp_hier_signal_done_kernel*",
     "*tp4_oneshot_ar_bf16_kernel*",
+    "*tp4_twoshot_ti8_ar_bf16_kernel*",
     "*tp2_intra_ar_bf16_kernel*",
     "*tp2_intra_rs_bf16_kernel*",
     "*tp2_sp_allgather_bf16_kernel*",

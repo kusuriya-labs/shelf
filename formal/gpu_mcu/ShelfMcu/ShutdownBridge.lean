@@ -70,6 +70,7 @@ inductive BridgeError where
   | fsmError (err : FsmLifecycleError)
   | missingStopRequest
   | missingCtaStartedClear
+  | duplicateCtaExit
   | phaseDesync (protoPhase fsmPhase : FsmPhase)
   deriving DecidableEq, Repr
 
@@ -101,6 +102,7 @@ def ShutdownOp.syncProg (spec : ShutdownSpec) : ShutdownOp → Prog
       .fsmTransition .stopTimeout
     ]
   | .hostCtrlBarrierComplete => [
+      .atomicPollUntil .cp .host spec.hostScope spec.drainPollOrder .completionSig spec.withAbortCheck,
       .atomicPollUntil .cp .host spec.hostScope spec.drainPollOrder .aqlReadIdx spec.withAbortCheck,
       .fsmTransition .ctrlBarrierComplete
     ]
@@ -142,7 +144,9 @@ def bridgeStep (spec : ShutdownSpec) (bs : BridgeState) (op : ShutdownOp) :
   let preOk : Except BridgeError Unit :=
     match op with
     | .mcuEmitStopBarrierAndExit | .mcuExitWithoutStopBarrier =>
-        if bs.stopRequestedPublished then .ok () else .error .missingStopRequest
+        if !bs.stopRequestedPublished then .error .missingStopRequest
+        else if bs.ctaStartedCleared then .error .duplicateCtaExit
+        else .ok ()
     | .hostCtaStoppedAck =>
         if bs.ctaStartedCleared then .ok () else .error .missingCtaStartedClear
     | _ => .ok ()
@@ -679,5 +683,23 @@ theorem shutdown_free_after_timeout_poison_rejected :
       .hostWorkerBarrierTimeout,
       .hostFreeGpuResources
     ] = .error (.syncError (.invalidFsmTransition .poisoned .freeGpuResources)) := rfl
+
+theorem shutdown_duplicate_exit_rejected :
+    bridgeRun rdna4Shutdown (runningBridgeState 0)
+      [.hostRequestStop, .mcuExitWithoutStopBarrier, .mcuEmitStopBarrierAndExit] =
+      .error .duplicateCtaExit := rfl
+
+def timeoutRetains (ops : List ShutdownOp) : Bool :=
+  match bridgeRun rdna4Shutdown (runningBridgeState 0) ops with
+  | .ok bs => bs.fsm.phase == .poisoned && bs.proto.fsmPhase == .poisoned &&
+      bs.fsm.gpuResourcesHeld && bs.fsm.fsmCounted
+  | .error _ => false
+
+theorem shutdown_timeouts_reachable :
+    timeoutRetains [.hostRequestStop, .hostStopTimeout] = true ∧
+    timeoutRetains [.hostRequestStop, .mcuExitWithoutStopBarrier, .hostCtaStoppedAck,
+      .hostCtrlBarrierTimeout] = true ∧
+    timeoutRetains [.hostRequestStop, .mcuEmitStopBarrierAndExit, .hostCtaStoppedAck,
+      .hostCtrlBarrierComplete, .hostWorkerBarrierTimeout] = true := ⟨rfl, rfl, rfl⟩
 
 end ShelfMcu.ShutdownBridge

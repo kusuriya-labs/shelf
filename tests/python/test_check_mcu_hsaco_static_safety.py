@@ -892,6 +892,38 @@ amdhsa.kernels:
         v_end = self.check_isa("worker_scalar_missing_wait", bad_missing_wait)
         self.assertTrue(any("[S3]" in v and "s_wait_kmcnt 0x0" in v for v in v_end), v_end)
 
+    def test_phase2_abort_guard_and_flag_scope(self):
+        rel = "src/shelf/runtime/tp/hip_peer_tp_transport.hip"
+        poll = "while (!p2p_poll_epoch32_reached_sys(p, seq)) { if (p2p_abort_observed_sys(aborted)) return; }"
+        self.assertEqual(checker.check_p2p_poll_source(rel, poll), [])
+        for bad in (poll.replace("aborted", "nullptr"), poll.replace("p2p_abort_observed_sys", "other"),
+                    "__threadfence_system();", "__hip_atomic_load(p, order, scope);"):
+            self.assertTrue(checker.check_p2p_poll_source(rel, bad))
+        contracts, errs = checker.load_and_validate_isa_contracts(ROOT)
+        self.assertEqual(errs, [])
+        name = "tp_hier_wait_done_kernel"
+        body = """
+0000000000004000 <tp_hier_wait_done_kernel>:
+.Lspin:
+    global_load_b32 v1, v0, s[0:1] scope:SCOPE_SYS
+    s_wait_loadcnt 0
+    global_inv scope:SCOPE_SYS
+    global_load_b32 v2, v0, s[2:3] scope:SCOPE_SYS
+    s_wait_loadcnt 0
+    global_inv scope:SCOPE_SYS
+    s_sleep 2
+    s_cbranch_scc0 .Lspin
+    s_endpgm
+"""
+        def analyze(text):
+            insns, labels = checker.parse_disassembly(text)[name]
+            return checker.analyze_function_isa(name, insns, labels, contracts=contracts)[0]
+        self.assertEqual(analyze(body), [])
+        for bad in (body.replace("SCOPE_SYS", "SCOPE_DEV", 1),
+                    body.replace("global_load_b32 v2", "s_nop"),
+                    body.replace("global_inv scope:SCOPE_SYS", "s_nop 0", 1)):
+            self.assertTrue(any("[S1]" in v for v in analyze(bad)))
+
     def test_phase2_p2p_and_shutdown_bridge_contracts_registered(self):
         contracts, errs = checker.load_and_validate_isa_contracts(ROOT)
         self.assertEqual(errs, [], errs)
@@ -902,6 +934,7 @@ amdhsa.kernels:
         self.assertIsNotNone(s1)
         for pat in (
             "*tp4_oneshot_ar_bf16_kernel*",
+            "*tp4_twoshot_ti8_ar_bf16_kernel*",
             "*tp2_intra_ar_bf16_kernel*",
             "*tp_hier_signal_done_kernel*",
         ):

@@ -161,6 +161,7 @@ structure ProtoState where
   p2pBuf           : P2pBufPhase := .idle
   p2pSendCtaSynced : Bool := false
   p2pRecvCtaSynced : Bool := false
+  p2pRecvAcquired  : Bool := false
   p2pPayloadLoaded : Bool := false
   scalarCacheStale : Bool := false
   fsmPhase         : FsmPhase := .running
@@ -205,6 +206,7 @@ inductive ProtoError where
   | invalidP2pPhase         (expected actual : P2pBufPhase)
   | p2pMissingSendBarrier
   | p2pMissingRecvBarrier
+  | p2pMissingRecvAcquire
   | pollMissingAbortGuard
   | scalarCacheNotInvalidated
   | invalidFsmTransition    (phase : FsmPhase) (act : FsmAction)
@@ -354,7 +356,8 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
         else
           -- 一般のフェンスでは HW Doorbell 専用の明示待機を代替できない。
           let promoteVisible :=
-            s.p2pBuf == .payloadSent && scope == .system && ord.isReleaseLike
+            s.p2pBuf == .payloadSent && src == .worker && dst == .peerGpu &&
+              scope == .system && ord.isReleaseLike
           let nextP2p :=
             if promoteVisible then
               .payloadVisible
@@ -366,6 +369,9 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
           .ok { s with
             p2pBuf := nextP2p
             p2pSendCtaSynced := nextSendSynced
+            p2pRecvAcquired := s.p2pRecvAcquired ||
+              (s.p2pBuf == .peersObserved && s.p2pRecvCtaSynced &&
+               src == .peerGpu && dst == .worker && scope == .system && ord.isAcquireLike)
             scalarCacheStale := nextStale }
   | .ctaBarrier =>
       if s.p2pBuf == .payloadVisible then
@@ -375,6 +381,7 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
       else if s.p2pBuf == .peersObserved && s.p2pPayloadLoaded then
         .ok { s with
           p2pBuf := .idle
+          p2pRecvAcquired := false
           p2pSendCtaSynced := false
           p2pRecvCtaSynced := false
           p2pPayloadLoaded := false }
@@ -391,6 +398,8 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
           | .p2pPeerFlag =>
             if scope != .system then
               .error (.scopeTooWeak .system scope)
+            else if src != .worker || dst != .peerGpu then
+              .error (.invalidActors src dst)
             else if s.p2pBuf != .payloadVisible then
               .error (.invalidP2pPhase .payloadVisible s.p2pBuf)
             else if !s.p2pSendCtaSynced then
@@ -415,11 +424,14 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
           | .p2pMyFlag =>
             if scope != .system then
               .error (.scopeTooWeak .system scope)
-            else if s.p2pBuf != .signalPublished && s.p2pBuf != .idle then
+            else if src != .peerGpu || dst != .worker then
+              .error (.invalidActors src dst)
+            else if s.p2pBuf != .signalPublished then
               .error (.invalidP2pPhase .signalPublished s.p2pBuf)
             else
               .ok { s with
                 p2pBuf := .peersObserved
+                p2pRecvAcquired := false
                 p2pRecvCtaSynced := false
                 p2pPayloadLoaded := false
                 scalarCacheStale := true }
@@ -432,6 +444,8 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
         .error (.invalidP2pPhase .peersObserved s.p2pBuf)
       else if !s.p2pRecvCtaSynced then
         .error .p2pMissingRecvBarrier
+      else if !s.p2pRecvAcquired then
+        .error .p2pMissingRecvAcquire
       else
         .ok { s with p2pPayloadLoaded := true }
   | .invScalarCache =>
@@ -447,6 +461,7 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
       else
         .ok { s with
           p2pBuf := .aborted
+          p2pRecvAcquired := false
           p2pSendCtaSynced := false
           p2pRecvCtaSynced := false
           p2pPayloadLoaded := false

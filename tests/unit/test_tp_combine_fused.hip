@@ -105,6 +105,9 @@ void test_pair_moe() {
     a.own = a.plain_out = own;
     a.my_recv = recv;
     a.peer_recv = send;
+    auto* abort_flag = alloc<uint32_t>(1u);
+    check(hipMemset(abort_flag, 0, sizeof(uint32_t)) == hipSuccess, "PairIntra clear abort");
+    a.aborted = abort_flag;
     a.my_flags = my_flags;
     a.peer_flags = peer_flags;
     a.moe_include_experts = true;
@@ -150,7 +153,7 @@ void test_pair_moe() {
     a.plain_out = own;
     a.moe_expert_rows = 0u;
     check(launch_tp2_intra_ar_bf16(a, nullptr) == hipErrorInvalidValue, "PairIntra missing expert rows");
-    for (void* p : std::vector<void*>{own, recv, send, my_flags, peer_flags, e, s, g, w, slots})
+    for (void* p : std::vector<void*>{own, recv, send, my_flags, peer_flags, abort_flag, e, s, g, w, slots})
         check(hipFree(p) == hipSuccess, "PairIntra free");
 }
 
@@ -228,6 +231,9 @@ void test_pair_moe_wide_topk(uint32_t top_k) {
     a.own = a.plain_out = own;
     a.my_recv = recv;
     a.peer_recv = send;
+    auto* abort_flag = alloc<uint32_t>(1u);
+    check(hipMemset(abort_flag, 0, sizeof(uint32_t)) == hipSuccess, "PairIntra clear abort");
+    a.aborted = abort_flag;
     a.my_flags = my_flags;
     a.peer_flags = peer_flags;
     a.has_moe_combine = true;
@@ -285,7 +291,7 @@ void test_pair_moe_wide_topk(uint32_t top_k) {
                       p[i + 2u].data == 0xff80u, "PairIntra preserves NaN and signed infinities");
         }
     }
-    for (void* p : std::vector<void*>{own, recv, send, my_flags, peer_flags, e, s, g, w, slots})
+    for (void* p : std::vector<void*>{own, recv, send, my_flags, peer_flags, abort_flag, e, s, g, w, slots})
         check(hipFree(p) == hipSuccess, "PairIntra wide top_k free");
 }
 
@@ -320,6 +326,8 @@ void test_pair_intra_hyper_apply_rmsnorm_bit_exact(uint32_t kRows, uint32_t kHid
     auto* d_norm_pair = alloc<shelf::bf16_t>(raw_h.size());
     auto* d_out_intra = alloc<shelf::bf16_t>(raw_h.size());
     auto* d_norm_intra = alloc<shelf::bf16_t>(raw_h.size());
+    auto* d_abort = alloc<uint32_t>(1u);
+    check(hipMemset(d_abort, 0, sizeof(uint32_t)) == hipSuccess, "PairIntra clear abort");
     auto* d_my_flags = alloc<uint32_t>(kFlags);
     auto* d_peer_flags = alloc<uint32_t>(kFlags);
     void** d_peers = alloc<void*>(1u);
@@ -372,6 +380,7 @@ void test_pair_intra_hyper_apply_rmsnorm_bit_exact(uint32_t kRows, uint32_t kHid
         ia.own = d_own;
         ia.my_recv = d_peer;
         ia.peer_recv = d_send;
+        ia.aborted = d_abort;
         ia.my_flags = d_my_flags;
         ia.peer_flags = d_peer_flags;
         ia.raw = d_raw;
@@ -410,7 +419,7 @@ void test_pair_intra_hyper_apply_rmsnorm_bit_exact(uint32_t kRows, uint32_t kHid
     }
     for (void* p : std::vector<void*>{d_own, d_peer, d_send, d_raw, d_inj, d_w, d_out_pair,
                                       d_norm_pair, d_out_intra, d_norm_intra, d_my_flags,
-                                      d_peer_flags, d_peers})
+                                      d_peer_flags, d_peers, d_abort})
         check(hipFree(p) == hipSuccess, "PairIntra HyperApplyRmsNorm free");
 }
 
@@ -935,6 +944,11 @@ void test_tp4_oneshot(std::uint32_t kRanks, std::uint32_t kRows) {
     args.moe_slot_row_of = d_slot_row;
     args.moe_shared_output = d_shared;
     args.moe_shared_gate_weight = d_gate;
+    check(shelf::kernel::launch_tp4_oneshot_ar_bf16(args, nullptr) == hipErrorInvalidValue,
+          "oneshot rejects missing abort watch");
+    auto* d_abort = alloc<uint32_t>(1u);
+    check(hipMemset(d_abort, 0, sizeof(uint32_t)) == hipSuccess, "oneshot clear abort");
+    args.aborted = d_abort;
     auto oversized = args;
     oversized.rows = 65u;
     check(shelf::kernel::launch_tp4_oneshot_ar_bf16(oversized, nullptr) == hipErrorInvalidValue,
@@ -1050,6 +1064,7 @@ void test_tp4_oneshot(std::uint32_t kRanks, std::uint32_t kRows) {
     (void)hipFree(d_peer_inbox);
     (void)hipFree(d_my_flags);
     (void)hipFree(d_peer_flags);
+    (void)hipFree(d_abort);
     (void)hipFree(d_seq);
     (void)hipFree(d_expert);
     (void)hipFree(d_sel_w);

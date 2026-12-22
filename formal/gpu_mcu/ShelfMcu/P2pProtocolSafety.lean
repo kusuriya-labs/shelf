@@ -122,6 +122,7 @@ theorem no_p2p_read_before_peer_acquire (s s' : ProtoState) (scope : MemScope)
     scope = .system ∧
     s.p2pBuf = .peersObserved ∧
     s.p2pRecvCtaSynced = true ∧
+    s.p2pRecvAcquired = true ∧
     s'.p2pBuf = .peersObserved ∧
     s'.p2pPayloadLoaded = true := by
   unfold execStmt at hOk
@@ -134,10 +135,12 @@ theorem no_p2p_read_before_peer_acquire (s s' : ProtoState) (scope : MemScope)
       cases hSync : s.p2pRecvCtaSynced with
       | false => simp [hBuf, hSync] at hOk
       | true =>
-        simp only [hBuf, hSync, bne_self_eq_false, Bool.false_eq_true, Bool.not_true,
-                   ↓reduceIte, Except.ok.injEq] at hOk
-        subst hOk
-        exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+        cases hAcq : s.p2pRecvAcquired with
+        | false => simp [hBuf, hSync, hAcq] at hOk
+        | true =>
+          simp [hBuf, hSync, hAcq] at hOk
+          subst hOk
+          exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
     | idle | payloadSent | payloadVisible | signalPublished | aborted =>
       simp [hBuf] at hOk
 
@@ -185,17 +188,20 @@ theorem p2p_flag_publish_requires_visible_and_cta_barrier (s s' : ProtoState)
       | workgroup => simp [hOrd] at hOk
       | device => simp [hOrd] at hOk
       | system =>
+        simp only [hOrd, Bool.not_true, Bool.false_eq_true, bne_self_eq_false, ↓reduceIte] at hOk
+        split at hOk
+        · contradiction
         cases hBuf : s.p2pBuf with
         | payloadVisible =>
           cases hSync : s.p2pSendCtaSynced with
-          | false => simp [hOrd, hBuf, hSync] at hOk
+          | false => simp [hBuf, hSync] at hOk
           | true =>
-            simp only [hOrd, hBuf, hSync, Bool.not_true, bne_self_eq_false,
+            simp only [hBuf, hSync, Bool.not_true, bne_self_eq_false,
                        Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hOk
             subst hOk
             exact ⟨rfl, rfl, rfl, rfl, rfl⟩
         | idle | payloadSent | signalPublished | peersObserved | aborted =>
-          simp [hOrd, hBuf] at hOk
+          simp [hBuf] at hOk
 
 /-- 不変条件: ピアフラグ待機 `atomicPollUntil ... .p2pMyFlag` が成功するには
     `withAbortCheck = true`・`scope = .system`・`Acquire`/`AcqRel` が必須。 -/
@@ -205,7 +211,7 @@ theorem p2p_poll_always_abort_guarded (s s' : ProtoState)
     withAbort = true ∧
     scope = .system ∧
     ord.isAcquireLike = true ∧
-    (s.p2pBuf = .signalPublished ∨ s.p2pBuf = .idle) ∧
+    s.p2pBuf = .signalPublished ∧
     s'.p2pBuf = .peersObserved := by
   unfold execStmt at hOk
   cases hChk : checkScope src dst scope with
@@ -222,19 +228,12 @@ theorem p2p_poll_always_abort_guarded (s s' : ProtoState)
         | workgroup => simp [hOrd] at hOk
         | device => simp [hOrd] at hOk
         | system =>
-          cases hBuf : s.p2pBuf with
-          | signalPublished =>
-            simp only [hOrd, hBuf, Bool.not_true, bne_self_eq_false, Bool.false_eq_true,
-                       Bool.false_and, ↓reduceIte, Except.ok.injEq] at hOk
-            subst hOk
-            exact ⟨rfl, rfl, rfl, Or.inl rfl, rfl⟩
-          | idle =>
-            simp only [hOrd, hBuf, Bool.not_true, bne_self_eq_false, Bool.false_eq_true,
-                       Bool.and_false, ↓reduceIte, Except.ok.injEq] at hOk
-            subst hOk
-            exact ⟨rfl, rfl, rfl, Or.inr rfl, rfl⟩
-          | payloadSent | payloadVisible | peersObserved | aborted =>
-            simp [hOrd, hBuf] at hOk
+          simp only [hOrd, Bool.not_true, Bool.false_eq_true, bne_self_eq_false, ↓reduceIte] at hOk
+          split at hOk
+          · contradiction
+          cases hBuf : s.p2pBuf <;> simp [hBuf] at hOk
+          subst hOk
+          exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 /-- 承認済み RDNA4 P2P 全プログラムにおいて全ポーリング命令がアボート監視付きであること。 -/
 theorem rdna4_p2p_programs_abort_guarded :
@@ -318,6 +317,7 @@ theorem p2p_abort_absorbing_and_bounded (s : ProtoState) :
   refine ⟨?_, ?_⟩
   · refine ⟨{ s with
       p2pBuf := .aborted
+      p2pRecvAcquired := false
       p2pSendCtaSynced := false
       p2pRecvCtaSynced := false
       p2pPayloadLoaded := false
@@ -365,5 +365,22 @@ theorem p2p_load_and_store_after_abort_rejected :
       .error (.invalidP2pPhase .peersObserved .aborted) ∧
     execProg {} (rdna4P2p.sendAndPublish false ++ rdna4P2p.abortProg ++ [.p2pStorePayload .system false]) =
       .error (.invalidP2pPhase .idle .aborted) := ⟨rfl, rfl⟩
+
+theorem p2p_acquire_before_recv_barrier_rejected :
+    execProg {} (rdna4P2p.sendAndPublish true ++ [
+      .atomicPollUntil .peerGpu .worker .system .acquire .p2pMyFlag true,
+      .fence .peerGpu .worker .system .acquire, .ctaBarrier, .p2pLoadPayload .system
+    ]) = .error .p2pMissingRecvAcquire := rfl
+
+theorem p2p_poll_before_publish_rejected :
+    execProg {} rdna4P2p.pollAndRecv = .error (.invalidP2pPhase .signalPublished .idle) := rfl
+
+theorem p2p_epoch_boundaries :
+    VerifiedControlPlane.p2pGenReached32.eval 0 0 0 0 = true ∧
+    VerifiedControlPlane.p2pGenReached32.eval 0 0 0x7fffffff 0 = true ∧
+    VerifiedControlPlane.p2pGenReached32.eval 0 0 0x80000000 0 = false ∧
+    VerifiedControlPlane.p2pGenReached64.eval 0 0 0 0 = true ∧
+    VerifiedControlPlane.p2pGenReached64.eval 0x7fffffffffffffff 0 0 0 = true ∧
+    VerifiedControlPlane.p2pGenReached64.eval 0x8000000000000000 0 0 0 = false := by decide
 
 end ShelfMcu.P2pProtocolSafety

@@ -193,7 +193,7 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
             }
         }
     }
-    verified::sync::p2p_send_release_barrier_sys(do_send);
+    verified::sync::p2p_send_release_barrier_sys();
 
     if (tid == 0u) {
         if (do_send) {
@@ -556,7 +556,7 @@ __device__ __forceinline__ void p2p_tp2_fused_body(const McuP2pTp2FusedArgs& arg
             static_cast<uint64_t>(row) * args.inbox_row_stride_u4 + tid;
         p2p_st128_sys(static_cast<uint4*>(args.peer_inbox) + send_u4_off, local_u4);
     }
-    verified::sync::p2p_send_release_barrier_sys(active);
+    verified::sync::p2p_send_release_barrier_sys();
 
     if (tid == 0u) {
         const uint64_t flag_idx =
@@ -600,7 +600,7 @@ __device__ __forceinline__ void p2p_tp2_fused_body(const McuP2pTp2FusedArgs& arg
             ((static_cast<uint64_t>(row) * 4u + slot) * 2u + peer_rank) * 16u;
         uint32_t polls = 0u;
         while (true) {
-            if (verified::sync::p2p_poll_epoch32_reached_sys(args.my_flags + wait_idx, seq)) break;
+            if (verified::sync::p2p_observe_epoch32_sys(args.my_flags + wait_idx) == seq) break;
             if ((polls & kMcuP2pAbortCheckMask) == 0u &&
                 verified::sync::p2p_abort_observed_sys(args.aborted)) {
                 s_aborted = 1u;

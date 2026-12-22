@@ -233,7 +233,7 @@ def stdMemoryOrder : MemOrder → String
 /-- 検証済み P2P 送信可視化＋CTA バリア列のローワリング。 -/
 def lowerP2pSendBarrier : Stmt → List String
   | .p2pStorePayload .system _ => []
-  | .waitStoreCnt => ["  if (wait_stores) {", "    wait_storecnt_zero();", "  }"]
+  | .waitStoreCnt => ["  wait_storecnt_zero();"]
   | .fence .worker .peerGpu .system .release => ["  " ++ emitScopedFenceCpp rdna4P2p.sendOrder rdna4P2p.scope ++ ";"]
   | .ctaBarrier => ["  __syncthreads();"]
   | .atomicStore .worker .peerGpu .system .release .p2pPeerFlag => []
@@ -585,7 +585,7 @@ def renderSyncOpsHeaderWithDigests (digests : List (String × String)) (contract
     "  __builtin_nontemporal_store(vv, reinterpret_cast<u32x4*>(p));",
     "}",
     "",
-    "SHELF_VERIFIED_DEV_INLINE void p2p_send_release_barrier_sys(bool wait_stores) noexcept {",
+    "SHELF_VERIFIED_DEV_INLINE void p2p_send_release_barrier_sys() noexcept {",
   ] ++ ((rdna4P2p.sendAndPublish false).flatMap lowerP2pSendBarrier).toArray ++ #[
     "}",
     "",
@@ -665,6 +665,7 @@ def renderIsaContractsJsonWithDigests (digests : List (String × String)) : Stri
       "*tp_hier_wait_done_kernel*",
       "*tp_hier_signal_done_kernel*",
       "*tp4_oneshot_ar_bf16_kernel*",
+      "*tp4_twoshot_ti8_ar_bf16_kernel*",
       "*tp2_intra_ar_bf16_kernel*",
       "*tp2_intra_rs_bf16_kernel*",
       "*tp2_sp_allgather_bf16_kernel*",

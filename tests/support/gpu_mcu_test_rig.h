@@ -350,7 +350,7 @@ struct ProbeRig {
     bool close() {
         bool ok = true;
         if (fsm.valid()) {
-            if (!fsm.shutdown().ok()) ok = false;
+            if (!fsm.shutdown(&queue).ok()) ok = false;
         }
         if (copy_stream != nullptr) {
             if (hipStreamDestroy(copy_stream) != hipSuccess) ok = false;

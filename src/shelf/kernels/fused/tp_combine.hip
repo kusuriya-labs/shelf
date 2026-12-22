@@ -1107,7 +1107,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
         if (row != blockIdx.x) __syncthreads();
         if (tid == 0u) {
             s_seq = args.my_seq[row] + 1u;
-            s_aborted = 0u;
+            s_aborted = shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(args.aborted);
         }
         if constexpr (kHasMoe) {
             if (tid < args.moe_top_k) {
@@ -1133,6 +1133,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
         }
         __syncthreads();
 
+        if (s_aborted != 0u) return;
         const uint32_t seq = s_seq;
         const uint32_t slot = seq & 3u;
 
@@ -1204,7 +1205,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
             }
         }
 
-        shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
         if (tid == 0u) {
             const uint64_t flag_idx =
                 ((static_cast<uint64_t>(row) * 4u + slot) * kRanks + args.self_rank) * 16u;
@@ -1250,7 +1251,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
             for (uint32_t rk = 0u; rk < kRanks; ++rk) {
                 if (rk == args.self_rank) continue;
                 uint32_t* fptr = args.my_flags + (row_slot_base + rk) * 16u;
-                while (!shelf::runtime::gpu_mcu::verified::sync::p2p_poll_epoch32_reached_sys(fptr, seq)) {
+                while (shelf::runtime::gpu_mcu::verified::sync::p2p_observe_epoch32_sys(fptr) != seq) {
                     if ((++spin & 63u) == 0u &&
                         shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(args.aborted)) {
                         s_aborted = 1u;
@@ -1259,6 +1260,9 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
                     __builtin_amdgcn_s_sleep(1);
                 }
                 if (s_aborted != 0u) break;
+            }
+            if (shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(args.aborted)) {
+                s_aborted = 1u;
             }
             if (s_aborted == 0u) {
                 args.my_seq[row] = seq;
@@ -1402,7 +1406,8 @@ hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t st
     if ((args.rank_count != 2u && args.rank_count != 4u) ||
         args.self_rank >= args.rank_count || args.rows == 0u || args.rows > 64u ||
         args.hidden == 0u || args.hidden > 4096u || (args.hidden & 7u) != 0u ||
-        args.my_inbox == nullptr || args.my_flags == nullptr || args.my_seq == nullptr) {
+        args.aborted == nullptr || args.my_inbox == nullptr || args.my_flags == nullptr ||
+        args.my_seq == nullptr) {
         return hipErrorInvalidValue;
     }
     const uint32_t peers = args.rank_count - 1u;
@@ -2109,7 +2114,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
         shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
             s_args.intra_flags + ti8_flag_offset(s_args.parity, 0u, b), s_args.seq);
@@ -2171,7 +2176,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
         shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
             s_args.cross_flags + ti8_flag_offset(s_args.parity, 1u, b), s_args.seq);
@@ -2198,7 +2203,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
         shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
             s_args.intra_flags + ti8_flag_offset(s_args.parity, 2u, b), s_args.seq);
@@ -2283,7 +2288,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_ar_bf16_kernel(
             }
         }
     }
-    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
         shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
             args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq);
@@ -2367,7 +2372,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_rs_bf16_kernel(
             }
         }
     }
-    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
         shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
             args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq);
@@ -2447,7 +2452,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_sp_allgather_bf16_kernel(
             tp2_store_nt_u4(dst + v, src[v]);
         }
     }
-    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
         shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
             args.peer_flags + ti8_flag_offset(args.parity, 2u, b), args.seq);
@@ -2492,7 +2497,7 @@ hipError_t launch_tp4_twoshot_ti8_ar_bf16(const Tp4TwoShotTi8Args& args, hipStre
         args.hidden == 0u || (args.hidden & 31u) != 0u || args.seq == 0u) {
         return hipErrorInvalidValue;
     }
-    if (args.my_s1_recv == nullptr || args.intra_s1_recv == nullptr ||
+    if (args.aborted == nullptr || args.my_s1_recv == nullptr || args.intra_s1_recv == nullptr ||
         args.my_s2_recv == nullptr || args.cross_s2_recv == nullptr ||
         args.my_s2_self == nullptr || args.my_s3_recv == nullptr ||
         args.intra_s3_recv == nullptr || args.my_flags == nullptr ||
@@ -2601,7 +2606,7 @@ hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stre
         args.own_stride < args.hidden || (args.own_stride & 7u) != 0u || args.seq == 0u) {
         return hipErrorInvalidValue;
     }
-    if (args.my_recv == nullptr || args.peer_recv == nullptr ||
+    if (args.aborted == nullptr || args.my_recv == nullptr || args.peer_recv == nullptr ||
         args.my_flags == nullptr || args.peer_flags == nullptr || args.own == nullptr) {
         return hipErrorInvalidValue;
     }
@@ -2723,7 +2728,7 @@ hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stre
 }
 
 hipError_t launch_tp2_sp_allgather_bf16(const Tp2AllGatherArgs& args, hipStream_t stream) {
-    if (args.self_rank >= 2u || args.parity > 1u || args.rows < 2u ||
+    if (args.aborted == nullptr || args.self_rank >= 2u || args.parity > 1u || args.rows < 2u ||
         args.split_row == 0u || args.split_row >= args.rows ||
         args.features == 0u || (args.features & 7u) != 0u ||
         args.row_stride < args.features || (args.row_stride & 7u) != 0u ||
