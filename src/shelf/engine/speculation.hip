@@ -3,6 +3,7 @@
 #include "compute_session_impl.h"
 
 #include <shelf/models/loaded_model.h>
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/components/gpu_mcu/mcu_policy.h>
 #include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_abi.h>
 #include <optional>
@@ -100,8 +101,11 @@ Result<SpeculationResult> SpeculationRunner::run_mtp(
     const auto& rt_info = impl.model().runtime_info();
 
     const uint32_t max_seq = impl.config_.max_seq_len;
-    auto sequence_result = shelf::state::create_paged_sequence_state(
-        slot_pool, gdn_pool, kv_pool, max_seq, stream);
+    auto sequence_result = !executor.state_pools.empty()
+        ? shelf::state::create_paged_sequence_state(
+              slot_pool, executor.state_pools, kv_pool, max_seq, stream)
+        : shelf::state::create_paged_sequence_state(
+              slot_pool, gdn_pool, kv_pool, max_seq, stream);
     if (!sequence_result.ok()) return sequence_result.status();
     shelf::state::PagedSequenceState sequence = sequence_result.release();
 
@@ -440,10 +444,6 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     if (impl.config_.dflash2_model_dir.empty()) {
         return Status::invalid_state("dflash2 model dir missing", __FILE__, __LINE__);
     }
-    auto dflash_weights_result = runtime::dflash2::load_dflash2_weights(
-        impl.config_.dflash2_model_dir, dflash_config, arena, stream, {});
-    if (!dflash_weights_result.ok()) return dflash_weights_result.status();
-    runtime::dflash2::DFlash2Weights dflash_weights = dflash_weights_result.release();
 
     const uint32_t max_seq = impl.config_.max_seq_len;
     const shelf::weights::MatrixWeight* private_lm_head = nullptr;
@@ -551,6 +551,153 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
                 __FILE__, __LINE__);
         }
     }
+
+    struct Tp2PeerDraftGuard {
+        int device = -1;
+        hipStream_t stream = nullptr;
+        runtime::dflash2::DFlash2Weights weights;
+        runtime::dflash2::DFlash2Executor draft;
+        runtime::dflash2::DFlash2ContextState context;
+        runtime::dflash2::DFlash2TpPeerRuntime peer_rt{};
+        bool active = false;
+        Status shutdown() noexcept {
+            if (!active) return Status::make_ok();
+            active = false;
+            Status first = Status::make_ok();
+            auto scope = gpu::ScopedDevice::create(device);
+            if (!scope.ok()) {
+                first = scope.status();
+            } else {
+                if (stream != nullptr) {
+                    const hipError_t se = hipStreamSynchronize(stream);
+                    if (se != hipSuccess && first.ok()) {
+                        first = Status::hip_error("dflash2 peer sync", hipGetErrorString(se),
+                                                  __FILE__, __LINE__);
+                    }
+                }
+                if (context.initialized) {
+                    const Status cs = runtime::dflash2::dflash2_context_shutdown(context);
+                    if (!cs.ok() && first.ok()) first = cs;
+                }
+                if (draft.initialized) {
+                    const Status ds = runtime::dflash2::dflash2_executor_shutdown(draft);
+                    if (!ds.ok() && first.ok()) first = ds;
+                }
+            }
+            peer_rt = {};
+            return first;
+        }
+        ~Tp2PeerDraftGuard() noexcept { (void)shutdown(); }
+    };
+
+    const bool tp2_backbone_env = []() {
+        const char* env = std::getenv("SHELF_DFLASH2_TP2_BACKBONE");
+        return (env == nullptr || env[0] == '\0') ? true : (std::atoi(env) != 0);
+    }();
+    const bool use_tp2_backbone =
+        tp2_backbone_env &&
+        tp != nullptr && tp->tp_size() == 2 && tp_proposal != nullptr &&
+        tp->peer_writable(0, 1) && tp->peer_writable(1, 0) &&
+        (dflash_config.num_attention_heads % 2u) == 0u &&
+        (dflash_config.num_key_value_heads % 2u) == 0u &&
+        (dflash_config.attention_q_rows() % 256u) == 0u &&
+        (dflash_config.attention_kv_rows() % 256u) == 0u &&
+        (dflash_config.intermediate_size % 256u) == 0u &&
+        (dflash_config.hidden_size % 8u) == 0u &&
+        tp->rank(1).rank_model() != nullptr &&
+        (tp->rank(1).rank_model()->embed_tokens() != nullptr || embed_config_shards.count != 0u);
+
+    runtime::DFlash2Config local_dflash_config = dflash_config;
+    runtime::dflash2::DFlash2Weights dflash_weights;
+    Tp2PeerDraftGuard peer_guard;
+    runtime::dflash2::DFlash2TpAllReduceState tp_ar0{};
+    runtime::dflash2::DFlash2TpAllReduceState tp_ar1{};
+
+    if (use_tp2_backbone) {
+        local_dflash_config.num_attention_heads /= 2u;
+        local_dflash_config.num_key_value_heads /= 2u;
+        local_dflash_config.intermediate_size /= 2u;
+
+        auto plan0_res = runtime::dflash2::build_dflash2_tp_partition_plan(dflash_config, 2u, 0u);
+        if (!plan0_res.ok()) return plan0_res.status();
+        auto plan0 = plan0_res.release();
+        auto plan1_res = runtime::dflash2::build_dflash2_tp_partition_plan(dflash_config, 2u, 1u);
+        if (!plan1_res.ok()) return plan1_res.status();
+        auto plan1 = plan1_res.release();
+
+        weights::WeightLoadOptions opts0{};
+        opts0.partition_plan = &plan0;
+        auto w0_res = runtime::dflash2::load_dflash2_weights(
+            impl.config_.dflash2_model_dir, dflash_config, arena, stream, opts0, false);
+        if (!w0_res.ok()) return w0_res.status();
+        dflash_weights = w0_res.release();
+
+        auto& rank1 = tp->rank(1);
+        peer_guard.device = rank1.device_id();
+        peer_guard.stream = rank1.stream();
+        peer_guard.active = true;
+        {
+            auto scope1 = gpu::ScopedDevice::create(rank1.device_id());
+            if (!scope1.ok()) return scope1.status();
+            weights::WeightLoadOptions opts1{};
+            opts1.partition_plan = &plan1;
+            auto w1_res = runtime::dflash2::load_dflash2_weights(
+                impl.config_.dflash2_model_dir, dflash_config, rank1.arena(), rank1.stream(),
+                opts1, true);
+            if (!w1_res.ok()) return w1_res.status();
+            peer_guard.weights = w1_res.release();
+        }
+
+        const uint32_t ar_max_rows = static_cast<uint32_t>(dflash_config.block_size);
+        const std::size_t inbox_bytes =
+            4ull * ar_max_rows * dflash_config.hidden_size * sizeof(bf16_t);
+        const std::size_t flags_bytes = 4ull * ar_max_rows * 16ull * sizeof(uint32_t);
+        const std::size_t seq_bytes = static_cast<std::size_t>(ar_max_rows) * sizeof(uint32_t);
+        const std::size_t abort_bytes = sizeof(uint32_t);
+        auto alloc_ar_rank = [&](gpu::GpuArena& r_arena, int dev, hipStream_t r_stream,
+                                 uint32_t rank_idx,
+                                 runtime::dflash2::DFlash2TpAllReduceState& ar) -> Status {
+            auto sc = gpu::ScopedDevice::create(dev);
+            if (!sc.ok()) return sc.status();
+            auto ib = r_arena.allocate_aligned(inbox_bytes, 256u);
+            if (!ib.ok()) return ib.status();
+            auto fl = r_arena.allocate_aligned(flags_bytes, 256u);
+            if (!fl.ok()) return fl.status();
+            auto sq = r_arena.allocate_aligned(seq_bytes, 256u);
+            if (!sq.ok()) return sq.status();
+            auto ab = r_arena.allocate_aligned(abort_bytes, 64u);
+            if (!ab.ok()) return ab.status();
+            ar.self_rank = rank_idx;
+            ar.max_rows = ar_max_rows;
+            ar.my_inbox = ib.release().data();
+            ar.my_flags = static_cast<uint32_t*>(fl.release().data());
+            ar.my_seq = static_cast<uint32_t*>(sq.release().data());
+            auto* ab_ptr = static_cast<uint32_t*>(ab.release().data());
+            ar.aborted = ab_ptr;
+            if (hipMemsetAsync(ar.my_flags, 0, flags_bytes, r_stream) != hipSuccess ||
+                hipMemsetAsync(ar.my_seq, 0, seq_bytes, r_stream) != hipSuccess ||
+                hipMemsetAsync(ab_ptr, 0, abort_bytes, r_stream) != hipSuccess ||
+                hipStreamSynchronize(r_stream) != hipSuccess) {
+                return Status::hip_error("dflash2 tp2 ar memset",
+                                         hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+            }
+            return Status::make_ok();
+        };
+        Status ast0 = alloc_ar_rank(arena, tp->rank(0).device_id(), stream, 0u, tp_ar0);
+        if (!ast0.ok()) return ast0;
+        Status ast1 = alloc_ar_rank(rank1.arena(), rank1.device_id(), rank1.stream(), 1u, tp_ar1);
+        if (!ast1.ok()) return ast1;
+        tp_ar0.peer_inbox = tp_ar1.my_inbox;
+        tp_ar0.peer_flags = tp_ar1.my_flags;
+        tp_ar1.peer_inbox = tp_ar0.my_inbox;
+        tp_ar1.peer_flags = tp_ar0.my_flags;
+    } else {
+        auto dflash_weights_result = runtime::dflash2::load_dflash2_weights(
+            impl.config_.dflash2_model_dir, dflash_config, arena, stream, {});
+        if (!dflash_weights_result.ok()) return dflash_weights_result.status();
+        dflash_weights = dflash_weights_result.release();
+    }
+
     runtime::dflash2::DFlash2ExecutorConfig draft_config;
     if (!impl.config_.require_exact_logits && !tp_sharded) {
         draft_config.coarse_head_bytes = impl.config_.dflash2_coarse_bytes;
@@ -565,8 +712,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     }
     draft_config.init_stream = stream;
     draft_config.max_prefill_feature_rows = impl.config_.dflash2_prefill_rows;
-    draft_config.max_rows = static_cast<uint32_t>(dflash_config.block_size);
-    draft_config.max_context_rows = static_cast<uint32_t>(dflash_config.sliding_window);
+    draft_config.max_rows = static_cast<uint32_t>(local_dflash_config.block_size);
+    draft_config.max_context_rows = static_cast<uint32_t>(local_dflash_config.sliding_window);
     draft_config.proposal_distributor = tp_proposal.get();
     draft_config.need_proposal_normalizers =
         dflash2_tree || dflash2_tree_extra != 0u || dflash2_tree_budget != 0u;
@@ -585,13 +732,61 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     draft_config.target_embed_tokens = draft_embed;
     draft_config.target_output_multiplier = model.capabilities().output_multiplier;
     draft_config.target_final_logit_softcapping = model.capabilities().final_logit_softcapping;
+    if (use_tp2_backbone) {
+        draft_config.tp_ar = tp_ar0;
+    }
     auto draft_result = runtime::dflash2::create_dflash2_executor(
-        dflash_config, dflash_weights, arena, draft_config);
+        local_dflash_config, dflash_weights, arena, draft_config);
     if (!draft_result.ok()) return draft_result.status();
     runtime::dflash2::DFlash2Executor draft = draft_result.release();
 
-    auto sequence_result = shelf::state::create_paged_sequence_state(
-        slot_pool, gdn_pool, kv_pool, max_seq, stream);
+    if (use_tp2_backbone) {
+        auto& rank1 = tp->rank(1);
+        auto scope1 = gpu::ScopedDevice::create(rank1.device_id());
+        if (!scope1.ok()) {
+            (void)runtime::dflash2::dflash2_executor_shutdown(draft);
+            return scope1.status();
+        }
+        runtime::dflash2::DFlash2ExecutorConfig draft_config_r1;
+        draft_config_r1.init_stream = rank1.stream();
+        draft_config_r1.max_prefill_feature_rows = impl.config_.dflash2_prefill_rows;
+        draft_config_r1.max_rows = static_cast<uint32_t>(local_dflash_config.block_size);
+        draft_config_r1.max_context_rows = static_cast<uint32_t>(local_dflash_config.sliding_window);
+        draft_config_r1.target_embed_shards = embed_config_shards;
+        draft_config_r1.target_embed_tokens = rank1.rank_model()->embed_tokens();
+        draft_config_r1.backbone_only = true;
+        draft_config_r1.tp_ar = tp_ar1;
+        auto draft1_res = runtime::dflash2::create_dflash2_executor(
+            local_dflash_config, peer_guard.weights, rank1.arena(), draft_config_r1);
+        if (!draft1_res.ok()) {
+            (void)runtime::dflash2::dflash2_executor_shutdown(draft);
+            return draft1_res.status();
+        }
+        peer_guard.draft = draft1_res.release();
+        auto ctx1_res = runtime::dflash2::create_dflash2_context_state(
+            local_dflash_config, rank1.arena(), 0u);
+        if (!ctx1_res.ok()) {
+            (void)runtime::dflash2::dflash2_executor_shutdown(draft);
+            return ctx1_res.status();
+        }
+        peer_guard.context = ctx1_res.release();
+        peer_guard.peer_rt = runtime::dflash2::DFlash2TpPeerRuntime{
+            &peer_guard.draft, &peer_guard.context, rank1.device_id(), rank1.stream()};
+        draft.tp_peer = &peer_guard.peer_rt;
+        if (tp_proposal != nullptr) {
+            const std::size_t h_stride = local_dflash_config.hidden_size;
+            tp_proposal->set_peer_backbone_source(
+                draft.backbone_output.data<bf16_t>() + h_stride,
+                peer_guard.draft.backbone_output.data<bf16_t>() + h_stride,
+                rank1.stream());
+        }
+    }
+
+    auto sequence_result = !executor.state_pools.empty()
+        ? shelf::state::create_paged_sequence_state(
+              slot_pool, executor.state_pools, kv_pool, max_seq, stream)
+        : shelf::state::create_paged_sequence_state(
+              slot_pool, gdn_pool, kv_pool, max_seq, stream);
     if (!sequence_result.ok()) {
         (void)runtime::dflash2::dflash2_executor_shutdown(draft);
         return sequence_result.status();
@@ -613,7 +808,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     }
 
     auto context_result =
-        runtime::dflash2::create_dflash2_context_state(dflash_config, arena, 0u);
+        runtime::dflash2::create_dflash2_context_state(local_dflash_config, arena, 0u);
     if (!context_result.ok()) {
         release_sequence();
         (void)runtime::dflash2::dflash2_executor_shutdown(draft);
@@ -632,7 +827,9 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         1u, single_verify_budget);
     // アンカーだけのときもデコーダーの作業領域には 1 候補分を確保する。
     decoder_config.num_drafts = std::min(decoder_config.num_drafts, std::max(1u, draft_cap));
-    decoder_config.copy_drafts = std::min(decoder_config.copy_drafts, draft_cap);
+    const uint32_t copy_cap =
+        (impl.config_.tp == 2u && executor.config.max_batch_rows >= 32u) ? 31u : draft_cap;
+    decoder_config.copy_drafts = std::min(decoder_config.copy_drafts, copy_cap);
     decoder_config.tree = dflash2_tree;
     decoder_config.sampled_ids_only = impl.config_.sampled_ids_only && !impl.config_.require_exact_logits;
     decoder_config.tree_extra = static_cast<uint32_t>(dflash2_tree_extra);
@@ -641,6 +838,25 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     decoder_config.host_token_ids = impl.config_.dflash2_host_token_ids;
     decoder_config.serial_verify = !dflash2_tree &&
         serial_greedy_verify(executor, model.runs_grouped_experts(), sampling, post_thinking);
+    {
+        const char* env_atree = std::getenv("SHELF_DFLASH2_ADAPTIVE_TREE");
+        const bool env_enabled = (env_atree == nullptr || env_atree[0] == '\0')
+            ? true
+            : (std::atoi(env_atree) != 0);
+        const bool dense_swa_no_recurrent =
+            executor.uses_swa_ring_state &&
+            gdn_pool.device_view().num_gdn_states == 0u &&
+            executor.qsa_state_pool == nullptr &&
+            executor.ple_conv_state_pool == nullptr &&
+            !executor.external_input_preparer;
+        decoder_config.adaptive_tree =
+            env_enabled &&
+            dense_swa_no_recurrent &&
+            !dflash2_tree &&
+            !decoder_config.serial_verify &&
+            sampling.temperature == 0.0f &&
+            decoder_config.num_drafts <= shelf::kernel::kDflash2AdaptiveTreeMaxNodes - 1u;
+    }
     auto decoder_result = runtime::create_dflash2_spec_decoder(
         executor, draft, context, sequence, gdn_pool, arena, decoder_config, stream,
         rank_bindings.empty() ? nullptr : &rank_bindings, tp_coord);
@@ -703,14 +919,18 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     if (executor.config.custom_decode.dflash2_adaptive_profile != nullptr) {
         controller.set_cost_profile(*executor.config.custom_decode.dflash2_adaptive_profile);
     }
-    std::vector<uint64_t> adaptive_counts(decoder_config.verify_drafts() + 1u);
+    const uint32_t max_tracked_drafts = std::max({
+        decoder_config.verify_drafts(),
+        decoder_config.copy_drafts,
+        decoder_config.tree_budget > 1u ? decoder_config.tree_budget - 1u : 0u});
+    std::vector<uint64_t> adaptive_counts(max_tracked_drafts + 1u);
     uint64_t adaptive_rounds = 0;
     uint64_t proposed_drafts = 0;
     bool finished = shelf::scheduling::is_stop_token(decoder_config.eos_tokens, pending);
     while (!finished && result.generated_ids.size() < max_new_tokens) {
         const uint32_t remaining =
             static_cast<uint32_t>(max_new_tokens - result.generated_ids.size());
-        const uint32_t k = adaptive
+        const uint32_t k = (adaptive && !decoder_config.adaptive_tree)
             ? controller.apply_batch_limit(1u, single_verify_budget)
             : std::min(decoder_config.num_drafts, draft_cap);
         const auto hits_before = ngram.stats().hits;
@@ -718,7 +938,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         decoder.presence_tokens = result.generated_ids.data();
         decoder.presence_token_count = static_cast<uint32_t>(result.generated_ids.size());
         auto step_result = dflash2_tree
-            ? runtime::dflash2_spec_step_tree(decoder, pending, remaining, k, stop_after)
+            ? runtime::dflash2_spec_step_tree(decoder, pending, remaining, k, stop_after,
+                                              impl.config_.ngram.enabled ? &ngram : nullptr)
             : runtime::dflash2_spec_step(decoder, pending, remaining, 0u,
                                         nullptr, k, stop_after,
                                         impl.config_.ngram.enabled ? &ngram : nullptr);
@@ -737,7 +958,7 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         }
         if (adaptive) {
             ++adaptive_rounds;
-            ++adaptive_counts[step.num_drafts];
+            if (step.num_drafts < adaptive_counts.size()) ++adaptive_counts[step.num_drafts];
             controller.observe(step.num_accepted, step.num_drafts, used_copy, 1u, single_verify_budget);
         } else if (impl.config_.ngram.enabled && !used_copy) {
             controller.observe_fixed(step.num_accepted, step.num_drafts);
@@ -856,6 +1077,8 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     (void)runtime::dflash2::dflash2_context_shutdown(context);
     release_sequence();
     (void)runtime::dflash2::dflash2_executor_shutdown(draft);
+    Status peer_st = peer_guard.shutdown();
+    if (!peer_st.ok()) return peer_st;
 
     result.decode_tokens = decode_tokens;
     result.prefill_ms = elapsed_ms(t_prefill_start, t_prefill_end);

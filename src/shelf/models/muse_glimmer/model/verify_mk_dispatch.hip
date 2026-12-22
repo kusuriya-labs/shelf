@@ -623,6 +623,7 @@ Result<bool> try_muse_glimmer_verify_mk_dispatch(
         args.tree_anc_positions = ctx.spec.tree_anc_positions;
         args.tree_committed_end = ctx.spec.tree_committed_end;
         args.tree_committed_end_rows = ctx.spec.tree_committed_end_rows;
+        args.has_tree_mask_dev = ctx.spec.tree_has_mask_dev;
         args.table = ctx.model_state.block_table;
         args.kv_bf16 = ctx.model_state.kv_bf16;
         args.kv_fp8 = ctx.model_state.kv_fp8;

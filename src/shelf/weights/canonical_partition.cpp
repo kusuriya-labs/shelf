@@ -3,6 +3,7 @@
 #include <shelf/quantization/quant_format.h>
 #include <shelf/quantization/quant_spec.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -116,18 +117,21 @@ Status compute_global_rows(const TensorPartitionDesc& partition,
     return Status::make_ok();
 }
 
-Status copy_rows(uint64_t row_bytes, const std::vector<uint64_t>& global_rows,
-                 const uint8_t* src, std::vector<uint8_t>& dst) {
+Status copy_rows_padded(uint64_t row_bytes, uint64_t src_rows,
+                        const std::vector<uint64_t>& global_rows,
+                        const uint8_t* src, std::vector<uint8_t>& dst) {
     uint64_t bytes = 0;
     Status st = checked_mul(static_cast<uint64_t>(global_rows.size()), row_bytes, bytes);
     if (!st.ok()) return st;
     if (bytes > std::numeric_limits<std::size_t>::max()) {
         return Status::overflow("tensor partition byte count overflow", __FILE__, __LINE__);
     }
-    dst.resize(static_cast<std::size_t>(bytes));
+    dst.assign(static_cast<std::size_t>(bytes), 0u);
     for (std::size_t r = 0; r < global_rows.size(); ++r) {
-        std::memcpy(dst.data() + r * row_bytes, src + global_rows[r] * row_bytes,
-                    static_cast<std::size_t>(row_bytes));
+        if (global_rows[r] < src_rows) {
+            std::memcpy(dst.data() + r * row_bytes, src + global_rows[r] * row_bytes,
+                        static_cast<std::size_t>(row_bytes));
+        }
     }
     return Status::make_ok();
 }
@@ -164,7 +168,7 @@ Status materialize_bf16(const TensorPartitionDesc& partition,
                                         __FILE__, __LINE__);
     }
 
-    const uint64_t rows_global = row_count(partition.global_shape);
+    const uint64_t rows_global = row_count(global.logical_shape);
     const uint64_t k_global = static_cast<uint64_t>(partition.global_shape.back());
     uint64_t expected = 0;
     st = checked_mul(rows_global, k_global, expected);
@@ -207,7 +211,8 @@ Status materialize_bf16(const TensorPartitionDesc& partition,
     std::vector<uint64_t> global_rows;
     st = compute_global_rows(partition, local_shape, global_rows);
     if (!st.ok()) return st;
-    return copy_rows(k_global * sizeof(uint16_t), global_rows, byte_ptr(global.data), owned.data);
+    return copy_rows_padded(k_global * sizeof(uint16_t), rows_global, global_rows,
+                            byte_ptr(global.data), owned.data);
 }
 
 Status materialize_quant(QuantFormatId format_id,
@@ -230,7 +235,7 @@ Status materialize_quant(QuantFormatId format_id,
         partition, k_axis ? block : 0);
     if (!aligned.ok()) return aligned;
 
-    const uint64_t rows_global = row_count(partition.global_shape);
+    const uint64_t rows_global = row_count(global.logical_shape);
     const uint64_t k_global = static_cast<uint64_t>(partition.global_shape.back());
     if (static_cast<uint64_t>(global.k_padded) < k_global) {
         return Status::invalid_argument("global k_padded smaller than logical K",
@@ -370,13 +375,13 @@ Status materialize_quant(QuantFormatId format_id,
     std::vector<uint64_t> global_rows;
     st = compute_global_rows(partition, local_shape, global_rows);
     if (!st.ok()) return st;
-    st = copy_rows(codes_row, global_rows, byte_ptr(global.codes), owned.codes);
+    st = copy_rows_padded(codes_row, rows_global, global_rows, byte_ptr(global.codes), owned.codes);
     if (!st.ok()) return st;
     for (uint32_t i = 0; i < 4; ++i) {
         if (fmt->meta[i].count_mode == MetaCountMode::None) continue;
         if (meta_unit_rows[i] == 1) {
-            st = copy_rows(meta_unit_bytes[i], global_rows, byte_ptr(*meta_streams[i]),
-                           *meta_owned[i]);
+            st = copy_rows_padded(meta_unit_bytes[i], rows_global, global_rows,
+                                  byte_ptr(*meta_streams[i]), *meta_owned[i]);
             if (!st.ok()) return st;
             continue;
         }
@@ -395,13 +400,15 @@ Status materialize_quant(QuantFormatId format_id,
                                     __LINE__);
         }
         std::vector<uint8_t>& dst = *meta_owned[i];
-        dst.resize(static_cast<std::size_t>(meta_bytes));
+        dst.assign(static_cast<std::size_t>(meta_bytes), 0u);
         const uint8_t* src = byte_ptr(*meta_streams[i]);
         for (uint64_t u = 0; u < units_local; ++u) {
             const uint64_t src_unit = global_rows[u * unit_rows] / unit_rows;
-            std::memcpy(dst.data() + u * meta_unit_bytes[i],
-                        src + src_unit * meta_unit_bytes[i],
-                        static_cast<std::size_t>(meta_unit_bytes[i]));
+            if (src_unit < meta_units[i]) {
+                std::memcpy(dst.data() + u * meta_unit_bytes[i],
+                            src + src_unit * meta_unit_bytes[i],
+                            static_cast<std::size_t>(meta_unit_bytes[i]));
+            }
         }
     }
     return Status::make_ok();
@@ -430,6 +437,7 @@ Status materialize_exl3(const TensorPartitionDesc& partition,
                                    __FILE__, __LINE__);
     }
 
+    const uint64_t m_src = static_cast<uint64_t>(global.logical_shape[0]);
     const uint64_t m_global = static_cast<uint64_t>(partition.global_shape[0]);
     const uint64_t k_global = static_cast<uint64_t>(partition.global_shape[1]);
     if (global.k_padded <= 0 ||
@@ -437,7 +445,7 @@ Status materialize_exl3(const TensorPartitionDesc& partition,
         return Status::invalid_argument("exl3 k_padded does not match the logical K",
                                         __FILE__, __LINE__);
     }
-    if ((m_global % 16u) != 0u || (k_global % 16u) != 0u) {
+    if ((m_src % 16u) != 0u || (m_global % 16u) != 0u || (k_global % 16u) != 0u) {
         return Status::invalid_argument("exl3 tensor shape is not tile aligned",
                                         __FILE__, __LINE__);
     }
@@ -457,10 +465,10 @@ Status materialize_exl3(const TensorPartitionDesc& partition,
     const uint64_t words = 16u * ka + (half ? 8u : 0u);
     const uint64_t row_bytes = words * 2u;
     const uint64_t kt_global = k_global / 16u;
-    const uint64_t nt_global = m_global / 16u;
+    const uint64_t nt_src = m_src / 16u;
 
     uint64_t expected_codes = 0;
-    st = checked_mul(kt_global, nt_global, expected_codes);
+    st = checked_mul(kt_global, nt_src, expected_codes);
     if (!st.ok()) return st;
     st = checked_mul(expected_codes, row_bytes, expected_codes);
     if (!st.ok()) return st;
@@ -468,7 +476,7 @@ Status materialize_exl3(const TensorPartitionDesc& partition,
     if (!st.ok()) return st;
     st = require_stream(global.suh, k_global * 2u, "exl3 suh stream size mismatch");
     if (!st.ok()) return st;
-    st = require_stream(global.svh, m_global * 2u, "exl3 svh stream size mismatch");
+    st = require_stream(global.svh, m_src * 2u, "exl3 svh stream size mismatch");
     if (!st.ok()) return st;
     st = require_stream(global.marker, 4u, "exl3 marker stream size mismatch");
     if (!st.ok()) return st;
@@ -477,7 +485,7 @@ Status materialize_exl3(const TensorPartitionDesc& partition,
     owned.k_padded = k_axis ? static_cast<uint64_t>(local_shape[1]) : k_global;
 
     auto slice_units = [&](const ByteSpan& src, uint64_t unit_bytes, uint64_t units_total,
-                           std::vector<uint8_t>& dst) -> Status {
+                           uint64_t src_units, std::vector<uint8_t>& dst) -> Status {
         uint64_t bytes = 0;
         Status s = checked_mul(units_total, unit_bytes, bytes);
         if (!s.ok()) return s;
@@ -485,22 +493,30 @@ Status materialize_exl3(const TensorPartitionDesc& partition,
             return Status::overflow("tensor partition byte count overflow", __FILE__,
                                     __LINE__);
         }
-        dst.resize(static_cast<std::size_t>(bytes));
+        dst.assign(static_cast<std::size_t>(bytes), 0u);
         const uint8_t* base = byte_ptr(src);
         uint64_t offset = 0;
         for (const TensorPartitionRange& range : partition.ranges) {
-            const uint64_t chunk = range.extent * unit_bytes;
-            std::memcpy(dst.data() + offset, base + range.global_offset * unit_bytes,
-                        static_cast<std::size_t>(chunk));
-            offset += chunk;
+            const uint64_t valid_begin = std::min(range.global_offset, src_units);
+            const uint64_t valid_end = std::min(range.global_offset + range.extent, src_units);
+            if (valid_end > valid_begin) {
+                const uint64_t chunk = (valid_end - valid_begin) * unit_bytes;
+                std::memcpy(dst.data() + offset, base + valid_begin * unit_bytes,
+                            static_cast<std::size_t>(chunk));
+            }
+            offset += range.extent * unit_bytes;
         }
         return Status::make_ok();
     };
 
     if (k_axis) {
+        if (m_src != m_global) {
+            return Status::invalid_argument("exl3 k-axis partition does not support row padding",
+                                            __FILE__, __LINE__);
+        }
         const uint64_t kt_local = static_cast<uint64_t>(local_shape[1]) / 16u;
         uint64_t codes_bytes = 0;
-        st = checked_mul(kt_local, nt_global, codes_bytes);
+        st = checked_mul(kt_local, nt_src, codes_bytes);
         if (!st.ok()) return st;
         st = checked_mul(codes_bytes, row_bytes, codes_bytes);
         if (!st.ok()) return st;
@@ -513,13 +529,13 @@ Status materialize_exl3(const TensorPartitionDesc& partition,
         uint64_t dst_kt = 0;
         for (const TensorPartitionRange& range : partition.ranges) {
             const uint64_t units = range.extent / 16u;
-            const uint64_t chunk = units * nt_global * row_bytes;
-            std::memcpy(owned.codes.data() + dst_kt * nt_global * row_bytes,
-                        src + (range.global_offset / 16u) * nt_global * row_bytes,
+            const uint64_t chunk = units * nt_src * row_bytes;
+            std::memcpy(owned.codes.data() + dst_kt * nt_src * row_bytes,
+                        src + (range.global_offset / 16u) * nt_src * row_bytes,
                         static_cast<std::size_t>(chunk));
             dst_kt += units;
         }
-        st = slice_units(global.suh, 2u, kt_local * 16u, owned.suh);
+        st = slice_units(global.suh, 2u, kt_local * 16u, k_global, owned.suh);
         if (!st.ok()) return st;
         owned.svh.assign(byte_ptr(global.svh),
                          byte_ptr(global.svh) + static_cast<std::size_t>(global.svh.size));
@@ -534,20 +550,25 @@ Status materialize_exl3(const TensorPartitionDesc& partition,
             return Status::overflow("tensor partition byte count overflow", __FILE__,
                                     __LINE__);
         }
-        owned.codes.resize(static_cast<std::size_t>(codes_bytes));
+        owned.codes.assign(static_cast<std::size_t>(codes_bytes), 0u);
         const uint8_t* src = byte_ptr(global.codes);
         for (uint64_t kt = 0; kt < kt_global; ++kt) {
             uint64_t dst_nt = 0;
             for (const TensorPartitionRange& range : partition.ranges) {
                 const uint64_t units = range.extent / 16u;
-                std::memcpy(
-                    owned.codes.data() + (kt * nt_local + dst_nt) * row_bytes,
-                    src + (kt * nt_global + range.global_offset / 16u) * row_bytes,
-                    static_cast<std::size_t>(units * row_bytes));
+                const uint64_t valid_begin = std::min(range.global_offset, m_src);
+                const uint64_t valid_end = std::min(range.global_offset + range.extent, m_src);
+                if (valid_end > valid_begin) {
+                    const uint64_t valid_units = (valid_end - valid_begin) / 16u;
+                    std::memcpy(
+                        owned.codes.data() + (kt * nt_local + dst_nt) * row_bytes,
+                        src + (kt * nt_src + valid_begin / 16u) * row_bytes,
+                        static_cast<std::size_t>(valid_units * row_bytes));
+                }
                 dst_nt += units;
             }
         }
-        st = slice_units(global.svh, 2u, nt_local * 16u, owned.svh);
+        st = slice_units(global.svh, 2u, nt_local * 16u, m_src, owned.svh);
         if (!st.ok()) return st;
         owned.suh.assign(byte_ptr(global.suh),
                          byte_ptr(global.suh) + static_cast<std::size_t>(global.suh.size));
@@ -578,10 +599,25 @@ Status materialize_rank_local_canonical(
                 __FILE__, __LINE__);
         }
     }
+    bool padded_row_shape = false;
     if (partition.global_shape != global.logical_shape) {
-        return Status::invalid_argument(
-            "partition global_shape does not match tensor logical shape",
-            __FILE__, __LINE__);
+        if (partition.axis == 0 &&
+            partition.global_shape.size() == global.logical_shape.size() &&
+            !partition.global_shape.empty() &&
+            partition.global_shape[0] > global.logical_shape[0]) {
+            padded_row_shape = true;
+            for (std::size_t i = 1u; i < partition.global_shape.size(); ++i) {
+                if (partition.global_shape[i] != global.logical_shape[i]) {
+                    padded_row_shape = false;
+                    break;
+                }
+            }
+        }
+        if (!padded_row_shape) {
+            return Status::invalid_argument(
+                "partition global_shape does not match tensor logical shape",
+                __FILE__, __LINE__);
+        }
     }
     auto local_shape_result = tensor_partition_local_shape(partition);
     if (!local_shape_result.ok()) return local_shape_result.status();

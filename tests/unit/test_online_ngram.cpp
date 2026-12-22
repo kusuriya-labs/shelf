@@ -514,6 +514,22 @@ void test_hybrid_chain() {
     CHECK(auto_matcher.extend_draft(drafts, 6u, false) == 15u);
     CHECK(auto_matcher.stats().hybrid_tails == 1u);
     for (int i = 0; i < 15; ++i) CHECK(drafts[i] == 30 + i);
+
+    auto_matcher.reset();
+    auto_matcher.ingest_span(prompt);
+    auto_matcher.ingest_span(std::span(prompt).first(8));
+    auto strong31 = auto_matcher.prepare_hybrid_copy(31u, 15u, false);
+    CHECK(strong31.skip_drafter && strong31.direct.count == 31u);
+    for (int i = 0; i < 31; ++i) CHECK(strong31.direct.tokens[i] == 8 + i);
+
+    auto_matcher.reset();
+    auto_matcher.ingest_span(prompt);
+    auto_matcher.ingest(999);
+    auto_matcher.ingest_span(std::span(prompt).subspan(10, 2));
+    std::array<int32_t, 31> drafts31{};
+    for (int i = 0; i < 15; ++i) drafts31[i] = 12 + i;
+    CHECK(auto_matcher.extend_draft(drafts31, 15u, false) == 31u);
+    for (int i = 0; i < 31; ++i) CHECK(drafts31[i] == 12 + i);
 }
 
 }

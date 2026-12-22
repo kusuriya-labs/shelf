@@ -40,6 +40,24 @@ namespace {
 
 constexpr bool gdn_verify_chunk_enabled() { return true; }
 
+float adaptive_tree_p_lock() noexcept {
+    static const float v = []() {
+        const char* env = std::getenv("SHELF_DFLASH2_ADAPTIVE_TREE_PLOCK");
+        if (env == nullptr || env[0] == '\0') return 0.85f;
+        return std::clamp(std::strtof(env, nullptr), 0.0f, 1.01f);
+    }();
+    return v;
+}
+
+float adaptive_tree_ext_gamma() noexcept {
+    static const float v = []() {
+        const char* env = std::getenv("SHELF_DFLASH2_ADAPTIVE_TREE_GAMMA");
+        if (env == nullptr || env[0] == '\0') return 0.75f;
+        return std::clamp(std::strtof(env, nullptr), 0.0f, 1.5f);
+    }();
+    return v;
+}
+
 shelf::kernel::DFlash2SelectorSamplingParams make_dflash2_selector_sampling(
     const DFlash2SpecDecoder& decoder,
     uint64_t round_sample_index) noexcept {
@@ -113,7 +131,8 @@ Status select_budget_tree(DFlash2SpecDecoder& decoder, int32_t pending_token,
                           uint32_t dflash_k, uint32_t proposal_row,
                           std::span<const int32_t> drafts,
                           shelf::kernel::DFlash2TreeProbabilities* device_probabilities,
-                          DFlash2Tree& tree) {
+                          DFlash2Tree& tree,
+                          std::span<const int32_t> graft_chain = {}) {
     if (!decoder.draft->need_proposal_normalizers) {
         return Status::invalid_state("tree proposal requires full vocabulary statistics",
                                      __FILE__, __LINE__);
@@ -163,8 +182,9 @@ Status select_budget_tree(DFlash2SpecDecoder& decoder, int32_t pending_token,
         }
         std::fprintf(stderr, "\n");
     }
-    if (!make_budgeted_dflash2_tree(pending_token, std::min(budget, room),
-            dflash_k, position, [&](uint32_t depth, int32_t) { return choices[depth]; }, tree))
+    if (!make_budgeted_dflash2_tree_with_chain(pending_token, std::min(budget, room),
+            dflash_k, position, graft_chain,
+            [&](uint32_t depth, int32_t) { return choices[depth]; }, tree))
         return Status::invalid_state("dflash2 budget tree selection failed", __FILE__, __LINE__);
     if (false) {
         tree = make_dflash2_tree(pending_token,
@@ -358,7 +378,7 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
                                      __FILE__, __LINE__);
     }
     if (config.num_drafts == 0u || config.num_drafts > draft_max_drafts ||
-        config.copy_drafts >= kMaxBlockSize) {
+        config.copy_drafts > 31u) {
         return Status::invalid_argument(
             "create_dflash2_spec_workspace: num_drafts out of range", __FILE__, __LINE__);
     }
@@ -427,6 +447,13 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
         workspace.draft_stop_event = events[1];
         workspace.verify_start_event = events[2];
         workspace.verify_stop_event = events[3];
+        const hipError_t tree_ev_err =
+            hipEventCreateWithFlags(&workspace.adaptive_tree_ready_event, hipEventDisableTiming);
+        if (tree_ev_err != hipSuccess) {
+            (void)shutdown_dflash2_spec_workspace(workspace);
+            return Status::hip_error("create_dflash2_spec_workspace adaptive_tree_ready_event",
+                                     hipGetErrorString(tree_ev_err), __FILE__, __LINE__);
+        }
     }
 
     const uint32_t history_rows = config.history_rows();
@@ -528,6 +555,17 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
                 g.tree_predecessors = selector_base;
                 g.tree_selected = selector_base + rows;
                 g.tree_scores = reinterpret_cast<float*>(selector_base + 2u * rows);
+            }
+            if (config.adaptive_tree) {
+                auto atree_alloc = rank_arena.allocate_aligned(
+                    sizeof(shelf::kernel::DFlash2AdaptiveTreeDeviceOut), 256u);
+                if (!atree_alloc.ok()) {
+                    (void)shutdown_dflash2_spec_workspace(workspace);
+                    return atree_alloc.status();
+                }
+                g.adaptive_tree_dev =
+                    static_cast<shelf::kernel::DFlash2AdaptiveTreeDeviceOut*>(
+                        atree_alloc.release().data());
             }
 
             const uint64_t states = pool_view.num_gdn_states;
@@ -631,6 +669,7 @@ Status bind_dflash2_spec_workspace(
     decoder.draft_stop_event = workspace.draft_stop_event;
     decoder.verify_start_event = workspace.verify_start_event;
     decoder.verify_stop_event = workspace.verify_stop_event;
+    decoder.adaptive_tree_ready_event = workspace.adaptive_tree_ready_event;
 
     for (DFlash2GdnRankState& g : decoder.gdn_ranks) {
         if (g.commit_request == nullptr) continue;
@@ -664,11 +703,13 @@ Status shutdown_dflash2_spec_workspace(DFlash2SpecWorkspace& workspace) noexcept
     destroy_event(workspace.draft_stop_event, "hipEventDestroy draft_stop");
     destroy_event(workspace.verify_start_event, "hipEventDestroy verify_start");
     destroy_event(workspace.verify_stop_event, "hipEventDestroy verify_stop");
+    destroy_event(workspace.adaptive_tree_ready_event, "hipEventDestroy adaptive_tree_ready");
     for (DFlash2GdnRankState& g : workspace.gdn_ranks) {
         const Status history_st = shutdown_gdn_spec_history(g.history);
         if (!history_st.ok() && first_error.ok()) first_error = history_st;
         g.conv_snapshot = nullptr;
         g.rec_snapshot = nullptr;
+        g.adaptive_tree_dev = nullptr;
         g.compact_delta = nullptr;
         g.compact_k = nullptr;
         g.compact_a = nullptr;
@@ -1111,29 +1152,50 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
         for (uint32_t t = 0; t < tap_count; ++t) {
             taps[t] = decoder.target->dflash_target_hidden[t].data<bf16_t>();
         }
+        auto append_taps_rank = [&](uint32_t row_skip, uint32_t row_cnt, uint32_t pos_start) -> Status {
+            const std::size_t hidden = static_cast<std::size_t>(decoder.draft->config->hidden_size);
+            const std::size_t tap_off = static_cast<std::size_t>(row_skip) * hidden;
+            std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> r0_taps{};
+            for (uint32_t t = 0; t < tap_count; ++t) r0_taps[t] = taps[t] + tap_off;
+            Status st0 = dflash2::dflash2_append_target_taps(
+                *decoder.draft, *decoder.context, r0_taps.data(), tap_count, row_cnt,
+                pos_start, decoder.stream, true);
+            if (!st0.ok()) return st0;
+            if (decoder.draft->tp_peer != nullptr && decoder.draft->tp_peer->draft != nullptr &&
+                decoder.draft->tp_peer->context != nullptr && decoder.gdn_ranks.size() > 1u &&
+                decoder.gdn_ranks[1].executor != nullptr) {
+                auto& peer = *decoder.draft->tp_peer;
+                auto pscope = shelf::gpu::ScopedDevice::create(peer.device);
+                if (!pscope.ok()) return pscope.status();
+                std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> r1_taps{};
+                for (uint32_t t = 0; t < tap_count; ++t) {
+                    r1_taps[t] = decoder.gdn_ranks[1].executor->dflash_target_hidden[t].data<bf16_t>() + tap_off;
+                }
+                return dflash2::dflash2_append_target_taps(
+                    *peer.draft, *peer.context, r1_taps.data(), tap_count, row_cnt,
+                    pos_start, peer.stream, true);
+            }
+            return Status::make_ok();
+        };
+        auto reset_ctx_all = [&](uint32_t pos) -> Status {
+            Status rst = dflash2::dflash2_context_reset(*decoder.context, pos);
+            if (!rst.ok()) return rst;
+            if (decoder.draft->tp_peer != nullptr && decoder.draft->tp_peer->context != nullptr) {
+                return dflash2::dflash2_context_reset(*decoder.draft->tp_peer->context, pos);
+            }
+            return Status::make_ok();
+        };
         if (capture_inline_tail) {
             const uint32_t prefix_rows = inline_tail_capture->tail_position - offset;
-            Status appended = dflash2::dflash2_append_target_taps(
-                *decoder.draft, *decoder.context, taps.data(), tap_count, prefix_rows,
-                offset, decoder.stream, true);
+            Status appended = append_taps_rank(0u, prefix_rows, offset);
             if (!appended.ok()) return appended;
             if (inline_tail_capture->on_tail_captured) {
                 Status cap_st = inline_tail_capture->on_tail_captured(
                     inline_tail_capture->tail_position);
                 if (!cap_st.ok()) return cap_st;
             }
-            const std::size_t hidden =
-                static_cast<std::size_t>(decoder.draft->config->hidden_size);
-            const std::size_t tap_stride =
-                static_cast<std::size_t>(prefix_rows) * hidden;
-            std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> tail_taps{};
-            for (uint32_t t = 0; t < tap_count; ++t) {
-                tail_taps[t] = taps[t] + tap_stride;
-            }
-            appended = dflash2::dflash2_append_target_taps(
-                *decoder.draft, *decoder.context, tail_taps.data(), tap_count,
-                n - prefix_rows, inline_tail_capture->tail_position, decoder.stream,
-                true);
+            appended = append_taps_rank(prefix_rows, n - prefix_rows,
+                                        inline_tail_capture->tail_position);
             if (!appended.ok()) return appended;
         } else if (!defer_context) {
             const uint32_t sw = static_cast<uint32_t>(decoder.draft->config->sliding_window);
@@ -1143,26 +1205,16 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
                 sw != 0u && prompt_count > sw && (prompt_count - sw) >= prefix_tokens;
             const uint32_t keep_start = can_trim_ring ? (prompt_count - sw) : 0u;
             if (can_trim_ring && offset + n <= keep_start) {
-                Status rst = dflash2::dflash2_context_reset(*decoder.context, offset + n);
+                Status rst = reset_ctx_all(offset + n);
                 if (!rst.ok()) return rst;
             } else if (can_trim_ring && offset < keep_start) {
-                Status rst = dflash2::dflash2_context_reset(*decoder.context, keep_start);
+                Status rst = reset_ctx_all(keep_start);
                 if (!rst.ok()) return rst;
                 const uint32_t skip = keep_start - offset;
-                const std::size_t hidden =
-                    static_cast<std::size_t>(decoder.draft->config->hidden_size);
-                std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> tail_taps{};
-                for (uint32_t t = 0; t < tap_count; ++t) {
-                    tail_taps[t] = taps[t] + static_cast<std::size_t>(skip) * hidden;
-                }
-                Status appended = dflash2::dflash2_append_target_taps(
-                    *decoder.draft, *decoder.context, tail_taps.data(), tap_count,
-                    n - skip, keep_start, decoder.stream, true);
+                Status appended = append_taps_rank(skip, n - skip, keep_start);
                 if (!appended.ok()) return appended;
             } else {
-                Status appended = dflash2::dflash2_append_target_taps(
-                    *decoder.draft, *decoder.context, taps.data(), tap_count, n, offset,
-                    decoder.stream, true);
+                Status appended = append_taps_rank(0u, n, offset);
                 if (!appended.ok()) return appended;
             }
         }
@@ -1300,9 +1352,23 @@ Status append_committed(
     uint32_t rows) {
     std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> taps{};
     collect_target_taps(*decoder.target, taps);
-    return dflash2::dflash2_append_target_taps(
+    Status st0 = dflash2::dflash2_append_target_taps(
         *decoder.draft, *decoder.context, taps.data(), decoder.target->config.target_hidden_tap_count,
         rows, position, decoder.stream);
+    if (!st0.ok()) return st0;
+    if (decoder.draft->tp_peer != nullptr && decoder.draft->tp_peer->draft != nullptr &&
+        decoder.draft->tp_peer->context != nullptr && decoder.gdn_ranks.size() > 1u &&
+        decoder.gdn_ranks[1].executor != nullptr) {
+        auto& peer = *decoder.draft->tp_peer;
+        auto pscope = shelf::gpu::ScopedDevice::create(peer.device);
+        if (!pscope.ok()) return pscope.status();
+        std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> r1_taps{};
+        collect_target_taps(*decoder.gdn_ranks[1].executor, r1_taps);
+        return dflash2::dflash2_append_target_taps(
+            *peer.draft, *peer.context, r1_taps.data(),
+            decoder.target->config.target_hidden_tap_count, rows, position, peer.stream);
+    }
+    return Status::make_ok();
 }
 
 }  // namespace
@@ -1423,6 +1489,21 @@ Status gather_tree_path(DFlash2SpecDecoder& decoder, uint32_t position,
                         std::span<const uint32_t> rows, uint32_t tap_row_begin = 0u) {
     const Status st = gather_spec_kv_path(*decoder.sequence, position, rows, decoder.stream);
     if (!st.ok()) return st;
+    if (decoder.tp_hook != nullptr && decoder.gdn_ranks.size() > 1u) {
+        for (std::size_t r = 1u; r < decoder.gdn_ranks.size(); ++r) {
+            auto* mirror = decoder.tp_hook->on_prefix_rank_sequence(
+                *decoder.sequence, static_cast<uint32_t>(r));
+            if (mirror == nullptr) {
+                return Status::invalid_state("dflash2 tree KV gather missing TP mirror",
+                                             __FILE__, __LINE__);
+            }
+            const auto& g = decoder.gdn_ranks[r];
+            auto scope = shelf::gpu::ScopedDevice::create(g.device);
+            if (!scope.ok()) return scope.status();
+            const Status mst = gather_spec_kv_path(*mirror, position, rows, g.stream);
+            if (!mst.ok()) return mst;
+        }
+    }
     for (uint32_t dst_row = 0; dst_row < rows.size(); ++dst_row) {
         const uint32_t src_row = rows[dst_row];
         if (src_row == dst_row) continue;
@@ -1434,6 +1515,26 @@ Status gather_tree_path(DFlash2SpecDecoder& decoder, uint32_t position,
                 decoder.hidden_size * sizeof(bf16_t), hipMemcpyDeviceToDevice, decoder.stream);
             if (err != hipSuccess) return Status::hip_error("tree tap gather", hipGetErrorString(err),
                                                            __FILE__, __LINE__);
+        }
+    }
+    if (decoder.draft != nullptr && decoder.draft->tp_peer != nullptr &&
+        decoder.gdn_ranks.size() > 1u && decoder.gdn_ranks[1].executor != nullptr) {
+        auto& peer = *decoder.draft->tp_peer;
+        auto pscope = shelf::gpu::ScopedDevice::create(peer.device);
+        if (!pscope.ok()) return pscope.status();
+        for (uint32_t dst_row = 0; dst_row < rows.size(); ++dst_row) {
+            const uint32_t src_row = rows[dst_row];
+            if (src_row == dst_row) continue;
+            for (uint32_t t = 0; t < decoder.target->config.target_hidden_tap_count; ++t) {
+                auto* tap = decoder.gdn_ranks[1].executor->dflash_target_hidden[t].data<bf16_t>();
+                const hipError_t err = hipMemcpyAsync(
+                    tap + static_cast<std::size_t>(tap_row_begin + dst_row) * decoder.hidden_size,
+                    tap + static_cast<std::size_t>(tap_row_begin + src_row) * decoder.hidden_size,
+                    decoder.hidden_size * sizeof(bf16_t), hipMemcpyDeviceToDevice, peer.stream);
+                if (err != hipSuccess)
+                    return Status::hip_error("tree tap gather peer", hipGetErrorString(err),
+                                             __FILE__, __LINE__);
+            }
         }
     }
     return Status::make_ok();
@@ -1474,11 +1575,7 @@ Status run_single_target(
         return Status::invalid_state("sampled token is invalid", __FILE__, __LINE__);
     }
     decoder.sample_index += 1u;
-    std::array<const bf16_t*, shelf::kernel::kDFlash2MaxTargetTaps> taps{};
-    collect_target_taps(*decoder.target, taps);
-    Status st = dflash2::dflash2_append_target_taps(
-        *decoder.draft, *decoder.context, taps.data(), decoder.target->config.target_hidden_tap_count, 1u,
-        position, decoder.stream);
+    Status st = append_committed(decoder, position, 1u);
     if (!st.ok()) return st;
     out.emitted[0] = (forced_token >= 0 && sampled != natural_close_token) ? forced_token : sampled;
     out.emitted_count = 1u;
@@ -1545,7 +1642,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
 
     const bool want_timing = tm != nullptr;
     int32_t* proposal_device = decoder.draft->proposal_tokens.data<int32_t>();
-    std::array<int32_t, ::shelf::runtime::kMaxBlockSize - 1u> drafts{};
+    std::array<int32_t, kDFlash2SpecMaxVerifyRows> drafts{};
     std::array<int32_t, kDFlash2SpecMaxVerifyRows> sampled{};
     std::array<int32_t, kDFlash2SpecMaxVerifyRows> verify_host{};
     std::array<int32_t, 2u * kDFlash2SpecMaxVerifyRows> decision_host{};
@@ -1554,18 +1651,23 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
 
     const uint32_t output_rows = decoder.target->config.max_scheduled_output_rows;
     const uint32_t batch_rows = decoder.target->config.max_batch_rows;
+    const bool tree_copy_allowed = decoder.config.tree && decoder.config.tree_budget > 1u;
+    const uint32_t copy_cfg_cap = tree_copy_allowed
+        ? std::min(31u, decoder.config.tree_budget - 1u)
+        : decoder.config.verify_drafts();
     const uint32_t hist_rows = decoder.gdn_ranks.front().history.initialized
         ? decoder.gdn_ranks.front().history.rows
-        : decoder.config.verify_drafts();
+        : copy_cfg_cap;
     const uint32_t copy_window = std::min({
-        room_max, hist_rows, decoder.config.verify_drafts(),
+        room_max, hist_rows, copy_cfg_cap,
         static_cast<uint32_t>(drafts.size()),
         output_rows > 0u ? output_rows - 1u : 0u,
         batch_rows > 0u ? batch_rows - 1u : 0u});
     OnlineNgramHybridPrep copy_prep{};
     uint32_t total_k = dflash_k;
     bool skipped_drafter = false;
-    if (precomputed_drafts == nullptr && matcher != nullptr && !decoder.config.tree &&
+    const bool allow_ngram_hybrid = !decoder.config.tree || tree_copy_allowed;
+    if (precomputed_drafts == nullptr && matcher != nullptr && allow_ngram_hybrid &&
         copy_window >= dflash_k) {
         copy_prep = matcher->prepare_hybrid_copy(
             copy_window, dflash_k, decoder.sampling.temperature != 0.0f);
@@ -1576,10 +1678,24 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             skipped_drafter = true;
         }
     }
+    const bool use_adaptive_tree =
+        decoder.config.adaptive_tree &&
+        !decoder.config.tree &&
+        !decoder.config.serial_verify &&
+        precomputed_drafts == nullptr &&
+        !skipped_drafter &&
+        !copy_prep.direct.hit &&
+        !decoder.host_proposal_visibility &&
+        decoder.sampling.temperature == 0.0f &&
+        dflash_k + 1u <= shelf::kernel::kDflash2AdaptiveTreeMaxNodes &&
+        !decoder.gdn_ranks.empty() &&
+        decoder.gdn_ranks.front().adaptive_tree_dev != nullptr &&
+        (decoder.gdn_ranks.size() == 1u || decoder.adaptive_tree_ready_event != nullptr);
     const bool need_host_extend =
-        matcher != nullptr && !skipped_drafter && !decoder.config.tree &&
+        !use_adaptive_tree &&
+        matcher != nullptr && !skipped_drafter && allow_ngram_hybrid &&
         copy_window >= dflash_k && (copy_prep.direct.hit || copy_window > dflash_k);
-    const bool bridge = !need_host_extend && !decoder.config.serial_verify &&
+    const bool bridge = !use_adaptive_tree && !need_host_extend && !decoder.config.serial_verify &&
                         !decoder.config.tree && decoder.device_token_bridge &&
                         decoder.verify_token_ids_device != nullptr &&
                         decoder.decision_staging_device != nullptr;
@@ -1619,16 +1735,61 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 }
                 draft_events_recorded = true;
             }
-            const uint32_t proposal_k = std::clamp(proposal_drafts, dflash_k,
-                                                   std::min(decoder.config.num_drafts, room_max));
+            const uint32_t proposal_k = use_adaptive_tree
+                ? dflash_k
+                : std::clamp(proposal_drafts, dflash_k,
+                             std::min(decoder.config.num_drafts, room_max));
             const shelf::kernel::DFlash2SelectorSamplingParams selector_sampling =
                 make_dflash2_selector_sampling(decoder, decoder.sample_index);
             const bool use_selector_sampling =
+                !use_adaptive_tree &&
                 selector_sampling.coupling_mode != 0u && selector_sampling.temperature > 0.0f;
+            dflash2::DFlash2AdaptiveTreeLaunchConfig adaptive_tree_cfg{};
+            if (use_adaptive_tree) {
+                adaptive_tree_cfg.tree_out = decoder.gdn_ranks.front().adaptive_tree_dev;
+                adaptive_tree_cfg.position = position;
+                adaptive_tree_cfg.max_nodes = dflash_k + 1u;
+                adaptive_tree_cfg.force_chain = decoder.sequence->in_rotg4_sink() ? 1u : 0u;
+                adaptive_tree_cfg.p_lock = adaptive_tree_p_lock();
+                adaptive_tree_cfg.ext_gamma = adaptive_tree_ext_gamma();
+            }
             Status st = dflash2::dflash2_propose_cached(
                 *decoder.draft, *decoder.context, pending_token, proposal_k, proposal_device,
-                decoder.stream, use_selector_sampling ? &selector_sampling : nullptr);
+                decoder.stream, use_selector_sampling ? &selector_sampling : nullptr,
+                use_adaptive_tree ? &adaptive_tree_cfg : nullptr);
             if (!st.ok()) return st;
+            if (use_adaptive_tree && decoder.gdn_ranks.size() > 1u) {
+                const auto& g0 = decoder.gdn_ranks.front();
+                for (std::size_t r = 1u; r < decoder.gdn_ranks.size(); ++r) {
+                    const auto& gr = decoder.gdn_ranks[r];
+                    const hipError_t perr = hipMemcpyPeerAsync(
+                        gr.adaptive_tree_dev, gr.device,
+                        g0.adaptive_tree_dev, g0.device,
+                        sizeof(shelf::kernel::DFlash2AdaptiveTreeDeviceOut),
+                        decoder.stream);
+                    if (perr != hipSuccess) {
+                        return Status::hip_error("dflash2 adaptive tree peer broadcast",
+                                                 hipGetErrorString(perr), __FILE__, __LINE__);
+                    }
+                }
+                const hipError_t eerr =
+                    hipEventRecord(decoder.adaptive_tree_ready_event, decoder.stream);
+                if (eerr != hipSuccess) {
+                    return Status::hip_error("dflash2 adaptive tree ready record",
+                                             hipGetErrorString(eerr), __FILE__, __LINE__);
+                }
+                for (std::size_t r = 1u; r < decoder.gdn_ranks.size(); ++r) {
+                    const auto& gr = decoder.gdn_ranks[r];
+                    auto scope = shelf::gpu::ScopedDevice::create(gr.device);
+                    if (!scope.ok()) return scope.status();
+                    const hipError_t werr =
+                        hipStreamWaitEvent(gr.stream, decoder.adaptive_tree_ready_event, 0u);
+                    if (werr != hipSuccess) {
+                        return Status::hip_error("dflash2 adaptive tree rank wait",
+                                                 hipGetErrorString(werr), __FILE__, __LINE__);
+                    }
+                }
+            }
             if (bridge) {
                 const hipError_t relay_err = hipMemcpyAsync(
                     decoder.verify_token_ids_device + 1, proposal_device,
@@ -1652,7 +1813,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
 
     const int32_t* sampled_device_ptr = nullptr;
     const bool need_host_seed = decoder.host_proposal_visibility || decoder.config.tree;
-    if (precomputed_drafts == nullptr && (!bridge || need_host_seed)) {
+    if (precomputed_drafts == nullptr && !use_adaptive_tree && (!bridge || need_host_seed)) {
         ScopedTimer t(want_timing ? &tm->draft_d2h_ms : nullptr);
         {
             ScopedTimer tw(want_timing ? &tm->proposal_wait_ms : nullptr);
@@ -1740,14 +1901,19 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     constexpr bool tree_compact = false;
     if (decoder.config.tree) {
         ScopedTimer t(want_timing ? &tm->tree_select_ms : nullptr);
-        if (decoder.sequence->in_rotg4_sink()) {
+        if (skipped_drafter || precomputed_drafts != nullptr || decoder.sequence->in_rotg4_sink()) {
             tree = make_dflash2_tree(pending_token,
-                std::span<const int32_t>(drafts.data(), dflash_k), {}, 0u, position);
+                std::span<const int32_t>(drafts.data(), total_k), {}, 0u, position);
+            verify_rows = static_cast<uint32_t>(tree.tokens.size());
         } else if (decoder.config.tree_budget != 0u) {
+            const std::span<const int32_t> graft_chain = total_k > dflash_k
+                ? std::span<const int32_t>(drafts.data(), total_k)
+                : std::span<const int32_t>{};
             Status st = select_budget_tree(decoder, pending_token, position, room,
                 decoder.config.tree_budget, dflash_k, 0u,
                 std::span<const int32_t>(drafts.data(), dflash_k),
-                reinterpret_cast<shelf::kernel::DFlash2TreeProbabilities*>(decoder.gdn_ranks.front().tree_scores), tree);
+                reinterpret_cast<shelf::kernel::DFlash2TreeProbabilities*>(decoder.gdn_ranks.front().tree_scores),
+                tree, graft_chain);
             if (!st.ok()) return st;
             verify_rows = static_cast<uint32_t>(tree.tokens.size());
         } else {
@@ -1815,8 +1981,8 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
 
     const bool chunk_geometry = dflash2_chunk_geometry_supported(decoder);
     constexpr bool tree_chunk = false;
-    const bool chain_chunk = chunk_geometry && !decoder.config.tree && verify_rows <= 32u &&
-        gdn_verify_chunk_enabled();
+    const bool chain_chunk = chunk_geometry && !decoder.config.tree && !use_adaptive_tree &&
+        verify_rows <= 32u && gdn_verify_chunk_enabled();
 
     out.num_dflash_drafts = dflash_k;
     out.num_drafts = total_k;
@@ -1845,10 +2011,17 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         shelf::execution::semantic_timing_begin(decoder.stream, 8192);
         semantic_verify_recorded = true;
     }
+    shelf::kernel::DFlash2AdaptiveTreeDeviceOut adaptive_tree_host{};
     {
         ScopedTimer t(want_timing ? &tm->verify_ms : nullptr);
         ScheduledBatch batch;
-        if (bridge) {
+        if (use_adaptive_tree) {
+            batch = make_verify_batch(
+                *decoder.sequence, requests,
+                decoder.gdn_ranks.front().adaptive_tree_dev->verify_tokens, verify_rows,
+                position, verify_rows, true, TokenIdsLocation::Device,
+                &decoder.sampling, round_sample_index);
+        } else if (bridge) {
             batch = make_verify_batch(
                 *decoder.sequence, requests, decoder.verify_token_ids_device, verify_rows,
                 position, verify_rows, true, TokenIdsLocation::Device,
@@ -1869,6 +2042,19 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             decoder, decoder.config.tree ? verify_rows : total_k);
         if (chain_chunk) {
             for (auto& option : options) option.gdn_compact.defer_state_store = 1u;
+        }
+        if (use_adaptive_tree) {
+            for (std::size_t r = 0u; r < options.size(); ++r) {
+                auto* td = decoder.gdn_ranks[r].adaptive_tree_dev;
+                options[r].device_token_ids = td->verify_tokens;
+                options[r].tree_row_parent = td->tree_parent;
+                options[r].tree_anc_offsets = td->tree_anc_offsets;
+                options[r].tree_anc_positions = td->tree_anc_positions;
+                options[r].rope_positions = td->tree_rope_positions;
+                options[r].tree_committed_end = position;
+                options[r].tree_committed_end_rows = td->tree_committed_end;
+                options[r].tree_has_mask_dev = &td->has_tree_mask;
+            }
         }
         if (decoder.config.tree) {
             const std::vector<uint32_t> committed_end(verify_rows, position);
@@ -1946,6 +2132,17 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                 if (err != hipSuccess) {
                     return Status::hip_error("dflash2 verify sample copy",
                                              hipGetErrorString(err), __FILE__, __LINE__);
+                }
+                if (use_adaptive_tree) {
+                    constexpr std::size_t kHeaderBytes =
+                        offsetof(shelf::kernel::DFlash2AdaptiveTreeDeviceOut, tree_depth);
+                    const hipError_t herr = hipMemcpy(
+                        &adaptive_tree_host, decoder.gdn_ranks.front().adaptive_tree_dev,
+                        kHeaderBytes, hipMemcpyDeviceToHost);
+                    if (herr != hipSuccess) {
+                        return Status::hip_error("dflash2 adaptive tree header copy",
+                                                 hipGetErrorString(herr), __FILE__, __LINE__);
+                    }
                 }
             }
         } else {
@@ -2026,6 +2223,17 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                     return Status::hip_error("dflash2 verify sample copy",
                                              hipGetErrorString(err), __FILE__, __LINE__);
                 }
+                if (use_adaptive_tree) {
+                    constexpr std::size_t kHeaderBytes =
+                        offsetof(shelf::kernel::DFlash2AdaptiveTreeDeviceOut, tree_depth);
+                    const hipError_t herr = hipMemcpy(
+                        &adaptive_tree_host, decoder.gdn_ranks.front().adaptive_tree_dev,
+                        kHeaderBytes, hipMemcpyDeviceToHost);
+                    if (herr != hipSuccess) {
+                        return Status::hip_error("dflash2 adaptive tree header copy",
+                                                 hipGetErrorString(herr), __FILE__, __LINE__);
+                    }
+                }
             }
         }
         }
@@ -2054,7 +2262,37 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                                      __LINE__);
     }
     DFlash2TreeWalk walk;
-    if (decoder.config.tree) {
+    bool adaptive_tree_active = false;
+    if (use_adaptive_tree) {
+        if (adaptive_tree_host.num_nodes != verify_rows) {
+            return Status::invalid_state("dflash2 adaptive tree node count mismatch",
+                                         __FILE__, __LINE__);
+        }
+        if (adaptive_tree_host.has_tree_mask != 0u) {
+            adaptive_tree_active = true;
+            {
+                ScopedTimer t(want_timing ? &tm->tree_walk_ms : nullptr);
+                if (!walk_dflash2_tree(
+                        std::span<const int32_t>(adaptive_tree_host.verify_tokens, verify_rows),
+                        std::span<const int32_t>(adaptive_tree_host.tree_parent, verify_rows),
+                        std::span<const int32_t>(sampled.data(), verify_rows), walk)) {
+                    return Status::invalid_state("dflash2 adaptive tree walk failed",
+                                                 __FILE__, __LINE__);
+                }
+            }
+            std::vector<int32_t> adaptive_tokens(
+                adaptive_tree_host.verify_tokens,
+                adaptive_tree_host.verify_tokens + verify_rows);
+            Status tree_decision = spec_tree_decision(adaptive_tokens, walk, total_k, result);
+            if (!tree_decision.ok()) return tree_decision;
+        } else {
+            for (uint32_t i = 0u; i < total_k; ++i) {
+                drafts[i] = adaptive_tree_host.verify_tokens[i + 1u];
+            }
+            Status accept = spec_greedy_accept(drafts.data(), total_k, sampled.data(), true, result);
+            if (!accept.ok()) return accept;
+        }
+    } else if (decoder.config.tree) {
         {
             ScopedTimer t(want_timing ? &tm->tree_walk_ms : nullptr);
             if (!walk_dflash2_tree(tree.tokens, tree.parent,
@@ -2072,7 +2310,7 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
     out.finished = spec_bound_result(result, remaining_tokens, decoder.config.eos_tokens);
     const uint32_t accepted = result.num_accepted_drafts;
     if (bridge && decoder.target->external_input_append_history) {
-        std::array<int32_t, kMaxBlockSize> committed{};
+        std::array<int32_t, kDFlash2SpecMaxVerifyRows> committed{};
         committed[0] = pending_token;
         for (uint32_t j = 0u; j < accepted; ++j) committed[1u + j] = drafts[j];
         Status hist_st = decoder.target->external_input_append_history(
@@ -2099,7 +2337,33 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
                                      __LINE__);
     }
 
-    if (decoder.config.tree) {
+    if (adaptive_tree_active) {
+        ScopedTimer t(want_timing ? &tm->tree_commit_ms : nullptr);
+        bool need_gather = false;
+        for (uint32_t i = 0u; i <= accepted; ++i) {
+            if (walk.rows[i] != i) {
+                need_gather = true;
+                break;
+            }
+        }
+        if (need_gather) {
+            ScopedTimer gather_timer(want_timing ? &tm->tree_gather_ms : nullptr);
+            Status st = gather_tree_path(
+                decoder, position,
+                std::span<const uint32_t>(walk.rows.data(), accepted + 1u));
+            if (!st.ok()) return st;
+        }
+        ScopedTimer append_timer(want_timing ? &tm->tree_append_ms : nullptr);
+        decoder.sequence->position = position + accepted + 1u;
+        Status st = append_committed(decoder, position, accepted + 1u);
+        if (!st.ok()) return st;
+        st = spec_trim_kv_to_position(*decoder.sequence, page_tokens, decoder.stream);
+        if (!st.ok()) return st;
+        if (tm != nullptr) {
+            if (accepted == total_k) ++tm->full_accepts;
+            else ++tm->partial_accepts;
+        }
+    } else if (decoder.config.tree) {
         ScopedTimer t(want_timing ? &tm->tree_commit_ms : nullptr);
         const bool restore_needed = walk.rows[accepted] != verify_rows - 1u;
         constexpr bool profile_commit = false;
@@ -2225,12 +2489,21 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         if (profile_commit && hipEventRecord(decoder.draft_stop_event, decoder.stream) != hipSuccess)
             return Status::hip_error("dflash2 restore event", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
         if (decoder.config.tree_extra != 0u || decoder.config.tree_budget != 0u) {
-            if (profile_commit && hipEventRecord(decoder.verify_start_event, decoder.stream) != hipSuccess)
-                return Status::hip_error("dflash2 gather event", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
-            ScopedTimer gather_timer(want_timing ? &tm->tree_gather_ms : nullptr);
-            Status st = gather_tree_path(decoder, position,
-                std::span<const uint32_t>(walk.rows.data(), accepted + 1u));
-            if (!st.ok()) return st;
+            bool need_gather = false;
+            for (uint32_t i = 0u; i <= accepted; ++i) {
+                if (walk.rows[i] != i) {
+                    need_gather = true;
+                    break;
+                }
+            }
+            if (need_gather) {
+                if (profile_commit && hipEventRecord(decoder.verify_start_event, decoder.stream) != hipSuccess)
+                    return Status::hip_error("dflash2 gather event", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                ScopedTimer gather_timer(want_timing ? &tm->tree_gather_ms : nullptr);
+                Status st = gather_tree_path(decoder, position,
+                    std::span<const uint32_t>(walk.rows.data(), accepted + 1u));
+                if (!st.ok()) return st;
+            }
             if (profile_commit) {
                 hipError_t err = hipEventRecord(decoder.verify_stop_event, decoder.stream);
                 if (err == hipSuccess) err = hipEventSynchronize(decoder.verify_stop_event);
@@ -2344,10 +2617,10 @@ Result<DFlash2SpecIterationOutput> dflash2_spec_step(
 
 Result<DFlash2SpecIterationOutput> dflash2_spec_step_tree(
     DFlash2SpecDecoder& decoder, int32_t pending_token, uint32_t remaining_tokens,
-    uint32_t verify_limit, int32_t stop_after_token) {
+    uint32_t verify_limit, int32_t stop_after_token, OnlineNgramMatcher* matcher) {
     if (!decoder.config.tree) return Status::invalid_state("tree step without tree workspace", __FILE__, __LINE__);
     return dflash2_spec_step_impl(decoder, pending_token, remaining_tokens, 0u, nullptr,
-                                  verify_limit, stop_after_token, nullptr);
+                                  verify_limit, stop_after_token, matcher);
 }
 
 namespace {

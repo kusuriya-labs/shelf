@@ -76,6 +76,7 @@ struct SpecDecodeContext {
     uint32_t tree_committed_end = 0;
     const uint32_t* tree_committed_end_rows = nullptr;
     const int32_t* tree_row_parent = nullptr;
+    const uint32_t* tree_has_mask_dev = nullptr;
 
     uint32_t min_visible_tokens = 0;
     uint32_t max_visible_tokens = 0;

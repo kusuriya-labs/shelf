@@ -1339,22 +1339,27 @@ Result<bool> DirectTpSession::combine_vocab_logits_or_argmax(
     uint32_t vocab,
     uint32_t local_cols,
     int32_t* sampled_out,
-    hipStream_t stream) {
+    hipStream_t stream,
+    uint32_t valid_vocab) {
     if (barrier == nullptr || local_cols == 0u || local_cols >= vocab || rows == 0u) {
         return false;
     }
     if (use_vocab_argmax(local_cols, vocab)) {
         has_argmax = true;
+        const uint32_t eff_vocab = (valid_vocab != 0u && valid_vocab < vocab) ? valid_vocab : vocab;
+        const uint32_t local_offset = static_cast<uint32_t>(rank) * local_cols;
+        if (static_cast<uint64_t>(local_offset) + local_cols > vocab) {
+            return Status::invalid_state("direct tp argmax shard exceeds vocab", __FILE__, __LINE__);
+        }
+        const uint32_t eff_local_cols =
+            (local_offset < eff_vocab) ? std::min(local_cols, eff_vocab - local_offset) : 0u;
         ::shelf::runtime::TpArgmaxInvocation inv{};
         inv.out_ids = sampled_out;
         inv.rows = rows;
         inv.row_stride = vocab;
-        inv.vocab = vocab;
-        inv.local_cols = local_cols;
-        inv.local_offset = static_cast<uint32_t>(rank) * local_cols;
-        if (static_cast<uint64_t>(inv.local_offset) + inv.local_cols > inv.vocab) {
-            return Status::invalid_state("direct tp argmax shard exceeds vocab", __FILE__, __LINE__);
-        }
+        inv.vocab = eff_vocab;
+        inv.local_cols = eff_local_cols;
+        inv.local_offset = local_offset;
         inv.local_logits = logits + inv.local_offset;
         inv.stream = stream;
         if (ctx.capturing_graph) {

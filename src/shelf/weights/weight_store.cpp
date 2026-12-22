@@ -198,13 +198,27 @@ Result<TensorPartitionDesc> make_nd_partition(const ShardSpec& shard,
             desc.axis = 0;
             const std::uint64_t dim = static_cast<std::uint64_t>(global_shape[0]);
             if (shard.axis == PartitionAxis::ColParallel) {
-                if (dim == 0u || (dim % shard.world_size) != 0u) {
+                if (dim == 0u) {
                     return Status::unsupported(
                         "ColParallel dimension must be divisible by world_size",
                         __FILE__, __LINE__);
                 }
-                const std::uint64_t extent = dim / shard.world_size;
-                desc.ranges.push_back(TensorPartitionRange{shard.rank * extent, extent});
+                if (shard.pad_rows_align != 0u) {
+                    const std::uint64_t align =
+                        static_cast<std::uint64_t>(shard.pad_rows_align) * shard.world_size;
+                    const std::uint64_t padded_dim = ((dim + align - 1u) / align) * align;
+                    desc.global_shape[0] = static_cast<int64_t>(padded_dim);
+                    const std::uint64_t extent = padded_dim / shard.world_size;
+                    desc.ranges.push_back(TensorPartitionRange{shard.rank * extent, extent});
+                } else {
+                    if ((dim % shard.world_size) != 0u) {
+                        return Status::unsupported(
+                            "ColParallel dimension must be divisible by world_size",
+                            __FILE__, __LINE__);
+                    }
+                    const std::uint64_t extent = dim / shard.world_size;
+                    desc.ranges.push_back(TensorPartitionRange{shard.rank * extent, extent});
+                }
             } else {
                 const std::uint64_t base = dim / shard.world_size;
                 const std::uint64_t rem = dim % shard.world_size;

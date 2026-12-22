@@ -11,6 +11,7 @@ namespace runtime {
 struct DFlash2SpecDecoderConfig {
     uint32_t num_drafts = 7u;
     bool tree = false;
+    bool adaptive_tree = false;
     uint32_t tree_extra = 0u;
     uint32_t tree_budget = 0u;
     bool host_token_ids = false;
@@ -23,7 +24,8 @@ struct DFlash2SpecDecoderConfig {
         return !tree && copy_drafts > num_drafts ? copy_drafts : num_drafts;
     }
     uint32_t history_rows() const noexcept {
-        return verify_drafts() + (tree ? 1u + tree_extra : 0u);
+        const uint32_t base = verify_drafts() + (tree ? 1u + tree_extra : 0u);
+        return tree && tree_budget > base ? tree_budget : base;
     }
 
     uint32_t state_history_rows() const noexcept {

@@ -86,9 +86,15 @@ Result<std::vector<std::size_t>> proposal_shard_ranks(
     if (physical_ranks != config.vocab_offsets.size() || writable_from_leader.size() != physical_ranks ||
         writable_to_leader.size() != physical_ranks)
         return Status::invalid_argument("inconsistent proposal rank count", __FILE__, __LINE__);
-    if (config.local_vocab == 0 || vocab == 0 || vocab % config.local_vocab != 0)
+    if (config.local_vocab == 0 || vocab == 0)
         return Status::invalid_argument("invalid vocabulary shard width", __FILE__, __LINE__);
-    const std::size_t rank_count = vocab / config.local_vocab;
+    const uint64_t rank_count_u64 = (vocab + config.local_vocab - 1u) / config.local_vocab;
+    const uint64_t padded_vocab = rank_count_u64 * config.local_vocab;
+    const bool padded_ok = (padded_vocab == vocab) ||
+        ((config.local_vocab % 128u) == 0u && (padded_vocab - vocab) < 128u * rank_count_u64);
+    if (!padded_ok)
+        return Status::invalid_argument("invalid vocabulary shard width", __FILE__, __LINE__);
+    const std::size_t rank_count = static_cast<std::size_t>(rank_count_u64);
     if (rank_count < 2 || rank_count > physical_ranks || physical_ranks % rank_count)
         return Status::invalid_argument("invalid vocabulary shard count", __FILE__, __LINE__);
     std::vector<std::size_t> representatives;
@@ -103,7 +109,8 @@ Result<std::vector<std::size_t>> proposal_shard_ranks(
         const auto& part = *head->partition;
         if (part.ranges.size() != 1 || part.ranges[0].extent != config.local_vocab ||
             part.ranges[0].global_offset != config.vocab_offsets[r] ||
-            part.global_shape.size() != 2 || static_cast<uint64_t>(part.global_shape[0]) != vocab ||
+            part.global_shape.size() != 2 ||
+            static_cast<uint64_t>(part.global_shape[0]) != padded_vocab ||
             part.global_shape[1] != config.hidden_stride)
             return Status::invalid_argument("inconsistent vocabulary range", __FILE__, __LINE__);
         if (++copies[part.index] > 1) continue;
@@ -145,9 +152,10 @@ Result<DFlash2TpProposal> DFlash2TpProposal::create(const DFlash2TpProposalConfi
         outgoing[r] = config.coordinator->peer_writable(0, r);
         incoming[r] = config.coordinator->peer_writable(r, 0);
     }
-    auto selected = proposal_shard_ranks(config, config.coordinator->rank(0).geometry().vocab_size,
-                                         outgoing, incoming);
+    const uint64_t global_vocab = config.coordinator->rank(0).geometry().vocab_size;
+    auto selected = proposal_shard_ranks(config, global_vocab, outgoing, incoming);
     if (!selected.ok()) return selected.status();
+    out.global_vocab_ = static_cast<uint32_t>(global_vocab);
     out.shard_ranks_ = selected.release();
     for (auto r : out.shard_ranks_) {
         out.config_.heads.push_back(config.heads[r]);
@@ -167,9 +175,28 @@ Result<DFlash2TpProposal> DFlash2TpProposal::create(const DFlash2TpProposalConfi
 
         auto scope = gpu::ScopedDevice::create(rank.device_id());
         if (!scope.ok()) return scope.status();
+        const auto& ex = rank.executor();
+        const void* shared_hs_codes = nullptr;
+        const uint16_t* shared_hs_scales = nullptr;
+        auto shared_hs_mode = shelf::kernel::HeadScreenMode::Off;
+        uint32_t shared_hs_hot = 0u;
+        const auto* head_ptr = out.config_.heads[r];
+        if (config.enable_coarse_head &&
+            head_ptr->encoding == shelf::weights::MatrixEncoding::Exl3 &&
+            head_ptr->codes.ndim() != 0u &&
+            ex.head_screen_source == head_ptr->codes.data<void>() &&
+            ex.head_screen_codes.ndim() != 0u &&
+            ex.head_screen_scales.ndim() != 0u &&
+            ex.head_screen_mode != shelf::kernel::HeadScreenMode::Off) {
+            shared_hs_codes = ex.head_screen_codes.data<void>();
+            shared_hs_scales = ex.head_screen_scales.data<uint16_t>();
+            shared_hs_mode = ex.head_screen_mode;
+            shared_hs_hot = ex.head_screen_hot;
+        }
         auto buffers = create_proposal_shard_buffers(
-            rank.arena(), *out.config_.heads[r], config.max_rows, config.local_vocab,
-            config.top_k, config.enable_coarse_head, rank.stream());
+            rank.arena(), *head_ptr, config.max_rows, config.local_vocab,
+            config.top_k, config.enable_coarse_head, rank.stream(),
+            shared_hs_codes, shared_hs_scales, shared_hs_mode, shared_hs_hot);
         if (!buffers.ok()) return buffers.status();
         out.shards_[r] = buffers.release();
         if (r == 0u) {
@@ -231,9 +258,13 @@ DFlash2TpProposal& DFlash2TpProposal::operator=(DFlash2TpProposal&& other) noexc
     ranked_stats_ = std::move(other.ranked_stats_);
     ranked_stride_ = other.ranked_stride_;
     stats_stride_ = other.stats_stride_;
+    global_vocab_ = other.global_vocab_;
     peer_done_ = std::move(other.peer_done_);
     hidden_sent_ = std::move(other.hidden_sent_);
     proposal_streams_ = std::move(other.proposal_streams_);
+    leader_backbone_hidden_ = other.leader_backbone_hidden_;
+    peer_backbone_hidden_ = other.peer_backbone_hidden_;
+    peer_backbone_stream_ = other.peer_backbone_stream_;
     initialized_ = other.initialized_;
     other.peer_done_.clear();
     other.initialized_ = false;
@@ -272,6 +303,10 @@ void DFlash2TpProposal::shutdown() noexcept {
     config_ = DFlash2TpProposalConfig{};
     ranked_stride_ = 0;
     stats_stride_ = 0;
+    global_vocab_ = 0;
+    leader_backbone_hidden_ = nullptr;
+    peer_backbone_hidden_ = nullptr;
+    peer_backbone_stream_ = nullptr;
     initialized_ = false;
 }
 
@@ -304,7 +339,14 @@ Status DFlash2TpProposal::distribute(
         static_cast<std::size_t>(rows) * config_.top_k * sizeof(int32_t);
     const std::size_t stat_bytes = static_cast<std::size_t>(rows) * 2u * sizeof(float);
 
-    {
+    const bool direct_peer_hidden =
+        rank_count == 2u &&
+        leader_backbone_hidden_ != nullptr &&
+        peer_backbone_hidden_ != nullptr &&
+        peer_backbone_stream_ != nullptr &&
+        hidden == leader_backbone_hidden_;
+
+    if (!direct_peer_hidden) {
         auto scope = gpu::ScopedDevice::create(devices_[0]);
         if (!scope.ok()) return scope.status();
         for (std::size_t r = 1; r < rank_count; ++r) {
@@ -321,16 +363,24 @@ Status DFlash2TpProposal::distribute(
     for (std::size_t r = 1; r < rank_count; ++r) {
         auto scope = gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
-        hipStream_t peer_stream = proposal_streams_[r];
-        hipError_t err = hipStreamWaitEvent(peer_stream, hidden_sent_[r], 0);
-        if (err != hipSuccess) {
-            return Status::hip_error("tp proposal hidden wait", hipGetErrorString(err),
-                                     __FILE__, __LINE__);
+        hipStream_t peer_stream = direct_peer_hidden ? peer_backbone_stream_ : proposal_streams_[r];
+        const bf16_t* peer_src = direct_peer_hidden
+            ? peer_backbone_hidden_
+            : peer_hidden_[r].data<bf16_t>();
+        if (!direct_peer_hidden) {
+            hipError_t err = hipStreamWaitEvent(peer_stream, hidden_sent_[r], 0);
+            if (err != hipSuccess) {
+                return Status::hip_error("tp proposal hidden wait", hipGetErrorString(err),
+                                         __FILE__, __LINE__);
+            }
         }
+        const uint32_t valid_local = (config_.vocab_offsets[r] < global_vocab_)
+            ? std::min(config_.local_vocab, global_vocab_ - config_.vocab_offsets[r])
+            : 0u;
         Status st = proposal_shard_compute(*config_.heads[r], shards_[r],
-                                           peer_hidden_[r].data<bf16_t>(), hidden_stride,
+                                           peer_src, hidden_stride,
                                            rows, config_.vocab_offsets[r], peer_stream,
-                                           want_normalizers, allow_head_screen);
+                                           want_normalizers, allow_head_screen, valid_local);
         if (!st.ok()) return st;
         st = launch_copy(ranked_ids_.data<int32_t>() + r * ranked_stride_,
                     shards_[r].topk_ids.data<int32_t>(), candidate_bytes, peer_stream);
@@ -343,7 +393,7 @@ Status DFlash2TpProposal::distribute(
                         shards_[r].stats.data<float>(), stat_bytes, peer_stream);
             if (!st.ok()) return st;
         }
-        err = hipEventRecord(peer_done_[r], peer_stream);
+        hipError_t err = hipEventRecord(peer_done_[r], peer_stream);
         if (err != hipSuccess) {
             return Status::hip_error("tp proposal peer event", hipGetErrorString(err),
                                      __FILE__, __LINE__);
@@ -352,9 +402,12 @@ Status DFlash2TpProposal::distribute(
 
     auto scope = gpu::ScopedDevice::create(devices_[0]);
     if (!scope.ok()) return scope.status();
+    const uint32_t valid_local0 = (config_.vocab_offsets[0] < global_vocab_)
+        ? std::min(config_.local_vocab, global_vocab_ - config_.vocab_offsets[0])
+        : 0u;
     Status st = proposal_shard_compute(*config_.heads[0], shards_[0], hidden,
                                        hidden_stride, rows, config_.vocab_offsets[0],
-                                       stream, want_normalizers, allow_head_screen);
+                                       stream, want_normalizers, allow_head_screen, valid_local0);
     if (!st.ok()) return st;
     hipError_t err = hipMemcpyAsync(ranked_ids_.data<int32_t>(),
                                     shards_[0].topk_ids.data<int32_t>(),

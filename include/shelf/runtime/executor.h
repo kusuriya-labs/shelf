@@ -480,6 +480,7 @@ struct GraphCacheSlot {
     const void* tree_anc_positions = nullptr;
     const void* tree_committed_end_rows = nullptr;
     const void* tree_row_parent = nullptr;
+    const void* tree_has_mask_dev = nullptr;
     const void* rope_positions = nullptr;
     const void* head_screen_codes_ptr = nullptr;
     uint32_t head_screen_hot = 0;
@@ -824,6 +825,8 @@ struct ExecuteBatchOptions {
     const uint32_t* tree_anc_positions = nullptr;
     uint32_t tree_committed_end = 0u;
     const uint32_t* tree_committed_end_rows = nullptr;
+    const uint32_t* tree_has_mask_dev = nullptr;
+    const int32_t* device_token_ids = nullptr;
     const uint32_t* rope_positions = nullptr;
     const uint32_t* mm_embed_rows = nullptr;
     const bf16_t* mm_embeds = nullptr;

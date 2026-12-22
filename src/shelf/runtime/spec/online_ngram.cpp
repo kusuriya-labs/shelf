@@ -432,7 +432,7 @@ OnlineNgramProposal OnlineNgramMatcher::propose_hybrid(uint32_t limit, uint32_t 
 OnlineNgramHybridPrep OnlineNgramMatcher::prepare_hybrid_copy(uint32_t width, uint32_t neural_k,
                                                               bool stochastic) {
     OnlineNgramHybridPrep prep{};
-    const uint32_t cap = config_.num_drafts ? std::min(15u, config_.num_drafts) : 15u;
+    const uint32_t cap = config_.num_drafts ? std::min(31u, config_.num_drafts) : 31u;
     width = std::min(width, cap);
     if (!config_.enabled || width == 0u || neural_k == 0u || neural_k > width) return prep;
     prep.cooling = cooldown_remaining_ != 0u;
@@ -474,7 +474,7 @@ OnlineNgramHybridPrep OnlineNgramMatcher::prepare_single_mtp_copy(
 uint32_t OnlineNgramMatcher::extend_draft_from(const OnlineNgramHybridPrep& prep,
                                                std::span<int32_t> window, uint32_t drafts,
                                                bool stochastic) {
-    const uint32_t cap = config_.num_drafts ? std::min(15u, config_.num_drafts) : 15u;
+    const uint32_t cap = config_.num_drafts ? std::min(31u, config_.num_drafts) : 31u;
     const auto width = static_cast<uint32_t>(std::min<std::size_t>(window.size(), cap));
     if (!config_.enabled || prep.cooling || drafts == 0u || drafts > width) return drafts;
     if (prep.direct.hit && prep.direct.tokens[0] == window[0] &&
@@ -555,7 +555,7 @@ uint32_t OnlineNgramMatcher::extend_draft_from(const OnlineNgramHybridPrep& prep
 
 uint32_t OnlineNgramMatcher::extend_draft(std::span<int32_t> window, uint32_t drafts,
                                          bool stochastic) {
-    const uint32_t cap = config_.num_drafts ? std::min(15u, config_.num_drafts) : 15u;
+    const uint32_t cap = config_.num_drafts ? std::min(31u, config_.num_drafts) : 31u;
     const auto width = static_cast<uint32_t>(std::min<std::size_t>(window.size(), cap));
     if (!config_.enabled || drafts == 0u || drafts > width) return drafts;
     OnlineNgramHybridPrep prep{};

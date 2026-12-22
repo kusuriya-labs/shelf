@@ -226,15 +226,20 @@ Status TpBarrierGroup::argmax_reduce(int rank, const TpArgmaxInvocation& invocat
     ++arrived_;
     if (arrived_ == rank_count_) {
         Status st = Status::make_ok();
+        uint64_t expected_offset = 0u;
         for (int r = 0; r < rank_count_; ++r) {
             const auto& lane = argmax_invocations_[r];
-            if (lane.rows != invocation.rows || lane.out_ids == nullptr || lane.local_logits == nullptr ||
-                lane.vocab != invocation.vocab || lane.local_cols != invocation.local_cols ||
-                lane.row_stride < lane.vocab || lane.local_offset != static_cast<uint64_t>(r) * lane.local_cols ||
-                static_cast<uint64_t>(lane.local_cols) * rank_count_ != lane.vocab) {
+            if (lane.rows != invocation.rows || lane.out_ids == nullptr ||
+                lane.local_logits == nullptr || lane.vocab != invocation.vocab ||
+                lane.local_cols == 0u || lane.row_stride < lane.vocab ||
+                lane.local_offset != expected_offset) {
                 st = Status::invalid_argument("inconsistent TP argmax shards", __FILE__, __LINE__);
                 break;
             }
+            expected_offset += lane.local_cols;
+        }
+        if (st.ok() && expected_offset != invocation.vocab) {
+            st = Status::invalid_argument("inconsistent TP argmax shards", __FILE__, __LINE__);
         }
         for (int r = 0; st.ok() && r < rank_count_; ++r)
             st = transport_->begin_argmax(r, argmax_invocations_[r]);

@@ -305,7 +305,8 @@ Status validate_quantized_contract(
 }
 
 Status load_dflash2_weights_from(
-    const WeightSource& src, const DFlash2Config& config, DFlash2Weights& weights) {
+    const WeightSource& src, const DFlash2Config& config, DFlash2Weights& weights,
+    bool skip_selector) {
     weights.layers.resize(config.num_hidden_layers);
 
     Status st = source_load_vector(src, "hidden_norm.weight", weights.hidden_norm_weight);
@@ -315,15 +316,17 @@ Status load_dflash2_weights_from(
     st = source_load_matrix(src, "fc.weight", weights.fc);
     if (!st.ok()) return st;
 
-    st = source_load_matrix(src, "candidate_selector.hidden_projection.weight",
-                            weights.selector.hidden_projection);
-    if (!st.ok()) return st;
-    st = source_load_codebook(src, "candidate_selector.predecessor_codebook",
-                              weights.selector.predecessor_codebook);
-    if (!st.ok()) return st;
-    st = source_load_codebook(src, "candidate_selector.successor_codebook",
-                              weights.selector.successor_codebook);
-    if (!st.ok()) return st;
+    if (!skip_selector) {
+        st = source_load_matrix(src, "candidate_selector.hidden_projection.weight",
+                                weights.selector.hidden_projection);
+        if (!st.ok()) return st;
+        st = source_load_codebook(src, "candidate_selector.predecessor_codebook",
+                                  weights.selector.predecessor_codebook);
+        if (!st.ok()) return st;
+        st = source_load_codebook(src, "candidate_selector.successor_codebook",
+                                  weights.selector.successor_codebook);
+        if (!st.ok()) return st;
+    }
 
     for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
         const std::string pre = layer_prefix(layer);
@@ -485,12 +488,60 @@ Status validate_dflash2_tensor_contract(
     return Status::make_ok();
 }
 
+Result<shelf::weights::TensorPartitionPlan> build_dflash2_tp_partition_plan(
+    const DFlash2Config& config,
+    uint32_t tp_size,
+    uint32_t tp_rank) {
+    if (tp_size < 2u || tp_rank >= tp_size) {
+        return Status::invalid_argument("invalid dflash2 tp rank/size", __FILE__, __LINE__);
+    }
+    const uint64_t h = config.hidden_size;
+    const uint64_t q = config.attention_q_rows();
+    const uint64_t kv = config.attention_kv_rows();
+    const uint64_t inter = config.intermediate_size;
+    if ((config.num_attention_heads % tp_size) != 0u ||
+        (config.num_key_value_heads % tp_size) != 0u ||
+        (q % (128ull * tp_size)) != 0u ||
+        (kv % (128ull * tp_size)) != 0u ||
+        (inter % (128ull * tp_size)) != 0u) {
+        return Status::unsupported("dflash2 geometry not aligned for tp sharding", __FILE__,
+                                   __LINE__);
+    }
+    shelf::weights::TensorPartitionPlan plan{};
+    plan.tp_size = tp_size;
+    plan.tp_rank = tp_rank;
+    auto add_shard = [&](const std::string& name, int32_t axis, uint64_t rows, uint64_t cols) {
+        shelf::weights::TensorPartitionDesc desc{};
+        desc.axis = axis;
+        desc.index = tp_rank;
+        desc.count = tp_size;
+        desc.global_shape = {static_cast<int64_t>(rows), static_cast<int64_t>(cols)};
+        const uint64_t extent = (axis == 0 ? rows : cols) / tp_size;
+        desc.ranges.push_back({static_cast<uint64_t>(tp_rank) * extent, extent});
+        plan.tensors.emplace(name, std::move(desc));
+    };
+    for (std::size_t layer = 0u; layer < config.num_hidden_layers; ++layer) {
+        const std::string pre = layer_prefix(layer);
+        add_shard(pre + "self_attn.q_proj.weight", 0, q, h);
+        add_shard(pre + "self_attn.k_proj.weight", 0, kv, h);
+        add_shard(pre + "self_attn.v_proj.weight", 0, kv, h);
+        add_shard(pre + "self_attn.o_proj.weight", 1, h, q);
+        add_shard(pre + "mlp.gate_proj.weight", 0, inter, h);
+        add_shard(pre + "mlp.up_proj.weight", 0, inter, h);
+        add_shard(pre + "mlp.down_proj.weight", 1, h, inter);
+    }
+    Status vst = shelf::weights::validate_tensor_partition_plan(plan);
+    if (!vst.ok()) return vst;
+    return plan;
+}
+
 Result<DFlash2Weights> load_dflash2_weights(
     const std::string& model_dir,
     const DFlash2Config& config,
     gpu::GpuArena& arena,
     hipStream_t stream,
-    const shelf::weights::WeightLoadOptions& options) {
+    const shelf::weights::WeightLoadOptions& options,
+    bool skip_selector) {
     DFlash2Weights weights;
     gpu::ScopedStagedH2DUploader upload_scope;
 
@@ -510,7 +561,7 @@ Result<DFlash2Weights> load_dflash2_weights(
         src.stream = stream;
         src.options = options;
 
-        Status st = load_dflash2_weights_from(src, config, weights);
+        Status st = load_dflash2_weights_from(src, config, weights, skip_selector);
         if (!st.ok()) return st;
     } else {
         Status contract = validate_dflash2_tensor_contract(model_dir, config);
@@ -527,7 +578,7 @@ Result<DFlash2Weights> load_dflash2_weights(
         src.stream = stream;
         src.options = options;
 
-        Status st = load_dflash2_weights_from(src, config, weights);
+        Status st = load_dflash2_weights_from(src, config, weights, skip_selector);
         if (!st.ok()) return st;
     }
 

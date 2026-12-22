@@ -574,8 +574,8 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "serve dflash2 tree budget must be at most 32 rows\n");
         return kComputeParseError;
     }
-    if (opt.dflash2_tree && (!dflash_enabled || (serve_stdio && opt.dflash2_tree_budget == 0) || tp != 1 || sampling.temperature != 0.0f)) {
-        fprintf(stderr, "--dflash2-tree-budget requires DFlash2, TP=1, and greedy sampling\n");
+    if (opt.dflash2_tree && (!dflash_enabled || (serve_stdio && opt.dflash2_tree_budget == 0) || sampling.temperature != 0.0f)) {
+        fprintf(stderr, "--dflash2-tree-budget requires DFlash2 and greedy sampling\n");
         return kComputeParseError;
     }
     if (dflash_enabled) {

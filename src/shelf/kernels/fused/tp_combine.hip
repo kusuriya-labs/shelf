@@ -1404,6 +1404,86 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
     }
 }
 
+__global__ __launch_bounds__(256u) void tp4_oneshot_ar_bf16_kernel_wide(Tp2WideArArgs args) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t vec8 = args.hidden >> 3u;
+    const uint64_t row_stride_u4 = vec8;
+    const uint64_t slot_stride_u4 = static_cast<uint64_t>(args.max_rows) * row_stride_u4;
+
+    __shared__ uint32_t s_seq;
+    __shared__ uint32_t s_aborted;
+
+    if (tid == 0u) {
+        s_aborted =
+            shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u;
+    }
+    __syncthreads();
+    if (s_aborted != 0u) return;
+
+    for (uint32_t row = blockIdx.x; row < args.rows; row += gridDim.x) {
+        if (row != blockIdx.x) __syncthreads();
+        if (tid == 0u) {
+            s_seq = args.my_seq[row] + 1u;
+        }
+        __syncthreads();
+        const uint32_t seq = s_seq;
+        const uint32_t slot = seq & 3u;
+        const uint16_t* own_row =
+            static_cast<const uint16_t*>(args.data) + static_cast<size_t>(row) * args.stride;
+        const uint64_t slot_base_u4 =
+            static_cast<uint64_t>(slot) * slot_stride_u4 +
+            static_cast<uint64_t>(row) * row_stride_u4;
+        uint4* peer_dst = reinterpret_cast<uint4*>(args.peer_inbox) + slot_base_u4;
+        for (uint32_t v = tid; v < vec8; v += blockDim.x) {
+            peer_dst[v] = *reinterpret_cast<const uint4*>(own_row + (v << 3u));
+        }
+
+        shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
+        if (tid == 0u) {
+            const uint64_t flag_idx = (static_cast<uint64_t>(row) * 4u + slot) * 16u;
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                args.peer_flags + flag_idx, seq);
+            uint32_t spin = 0u;
+            uint32_t* fptr = args.my_flags + flag_idx;
+            while (shelf::runtime::gpu_mcu::verified::sync::p2p_observe_epoch32_sys(fptr) != seq) {
+                if ((++spin & 63u) == 0u &&
+                    shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u) {
+                    s_aborted = 1u;
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(1);
+            }
+            if (shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u) {
+                s_aborted = 1u;
+            }
+            if (s_aborted == 0u) {
+                args.my_seq[row] = seq;
+            }
+        }
+        __syncthreads();
+        if (s_aborted != 0u) return;
+        shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
+
+        uint16_t* dst_row =
+            static_cast<uint16_t*>(args.data) + static_cast<size_t>(row) * args.stride;
+        const volatile uint32_t* my_inbox32 =
+            reinterpret_cast<const volatile uint32_t*>(args.my_inbox);
+        for (uint32_t v = tid; v < vec8; v += blockDim.x) {
+            float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const uint4 own_v = *reinterpret_cast<const uint4*>(dst_row + (v << 3u));
+            const uint64_t off32 = (slot_base_u4 + v) * 4u;
+            uint4 pv;
+            pv.x = my_inbox32[off32 + 0u];
+            pv.y = my_inbox32[off32 + 1u];
+            pv.z = my_inbox32[off32 + 2u];
+            pv.w = my_inbox32[off32 + 3u];
+            add_u4_bf16x8(own_v, yv);
+            add_u4_bf16x8(pv, yv);
+            *reinterpret_cast<uint4*>(dst_row + (v << 3u)) = pack_u4_bf16x8(yv);
+        }
+    }
+}
+
 }
 
 hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t stream) {
@@ -1451,6 +1531,19 @@ hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t st
     }
     return args.has_moe_combine ? dispatch_mode.template operator()<true, 4u>()
                                 : dispatch_mode.template operator()<false, 4u>();
+}
+
+hipError_t launch_tp2_wide_ar_bf16(const Tp2WideArArgs& args, hipStream_t stream) {
+    if (args.self_rank >= 2u || args.rows == 0u || args.rows > args.max_rows ||
+        args.hidden == 0u || (args.hidden & 7u) != 0u || args.stride < args.hidden ||
+        args.my_inbox == nullptr || args.peer_inbox == nullptr ||
+        args.my_flags == nullptr || args.peer_flags == nullptr ||
+        args.my_seq == nullptr || args.aborted == nullptr || args.data == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t grid = args.rows <= 32u ? args.rows : 32u;
+    tp4_oneshot_ar_bf16_kernel_wide<<<grid, 256u, 0, stream>>>(args);
+    return hipGetLastError();
 }
 
 namespace {

@@ -203,6 +203,23 @@ struct Tp4OneShotArgs {
 
 hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t stream);
 
+struct Tp2WideArArgs {
+    uint32_t self_rank = 0u;
+    uint32_t rows = 0u;
+    uint32_t hidden = 0u;
+    uint32_t stride = 0u;
+    uint32_t max_rows = 0u;
+    void* my_inbox = nullptr;
+    void* peer_inbox = nullptr;
+    uint32_t* my_flags = nullptr;
+    uint32_t* peer_flags = nullptr;
+    uint32_t* my_seq = nullptr;
+    const uint32_t* aborted = nullptr;
+    void* data = nullptr;
+};
+
+hipError_t launch_tp2_wide_ar_bf16(const Tp2WideArArgs& args, hipStream_t stream);
+
 constexpr uint32_t kTpTi8GroupElems = 32u;
 constexpr uint32_t kTpTi8GroupBytes = 48u;
 constexpr uint32_t kTp4TwoShotMaxTiles = 64u;

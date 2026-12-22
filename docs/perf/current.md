@@ -6,6 +6,28 @@
 
 測定原則は [methodology.md](methodology.md) を正本とする。
 
+## MuseGlimmer 1.5 の TP=2 / TP=1 DFlash-2 最適化（2026-12-23）
+
+Radeon AI PRO R9700 32 GiB × 2（同一 PCIe スイッチ上、GPU 0・1 を占有、`gfx1201`、GDDR6 公称 640 GB/s・実測 623.82 GB/s）、ROCm 10.2、Release ビルド（`feat/muse-glimmer-tp2-opt`、基準 `162f6ef0`）で測定した。モデルは `Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw` および外部ドラフター `Muse-Glimmer-1.5-30B-DFlash2-EXL3-INT8-4bpw`、KV は `rotg4:k5v4`、最大系列長 `8192`、プレフィックスキャッシュ無効、`--dflash2-drafts 15 --no-dflash2-adaptive --temperature 0`（単一要求）。
+
+導入した最適化は、① TP=2 `lm_head` 語彙 2 分割（`202,240 = 2 × 101,120`）＋LL128 P2P argmax 結合および vec4 動的畳み込み融合、② GPU-MCU `M <= 32` 2 タイル WMMA 拡張＋31 トークン Online Suffix ハイブリッド、③ 1-WGP 親条件付き適応 `M=16` ツリー（`SHELF_DFLASH2_ADAPTIVE_TREE=1`、0-copy デバイス橋渡し＋一次鎖優先レイアウト Gather スキップ）、④ DFlash-2 5 層バックボーン TP=2 分割（`SHELF_DFLASH2_TP2_BACKBONE=1`、`tp4_oneshot_ar_bf16_kernel_wide` 2-rank P2P AllReduce＋両ランク同期 HIP Graph＋rank 1 `backbone_output` ゼロコピー再利用）である。下表の「無効時」は `SHELF_DFLASH2_ADAPTIVE_TREE=0 SHELF_DFLASH2_TP2_BACKBONE=0`（語彙 2 分割・vec4 畳み込み融合・`M <= 32` MCU 含む）、括弧内は `162f6ef0` 基準値。
+
+| 構成 | 条件（生成長） | 無効時 tok/s（`162f6ef0` 基準） | 新既定 tok/s | 対無効時（対基準） | 受理平均 / ラウンド数 | Draft GPU / Verify GPU（ms/rnd） | Arena 使用量（GiB） |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `TP=2` AR | `code` (`tg=256`) | — | **47.88** | — | — | — | 30.525 |
+| `TP=2` DFlash2 | `code` (`tg=256`, N-gram なし) | 109.37（98.15） | **137.56** | +25.8%（+40.2%） | 2.148 → 2.806 / 81 → 67 | 4.55 → **3.75** / 23.27 → 23.37 | 30.250 → 29.583 |
+| `TP=2` DFlash2 | `prose` (`tg=256`, N-gram なし) | 90.85（89.39） | **109.25** | +20.3%（+22.2%） | 1.602 → 2.000 / 98 → 85 | 4.57 → **3.73** / 23.52 → 23.17 | 30.248 → 29.583 |
+| `TP=2` DFlash2 | `reason` (`tg=256`, N-gram なし) | 290.62 | **316.58** | +8.9% | 8.107 → 8.444 / 28 → 27 | 4.89 → **3.98** / 25.47 → 25.29 | 30.237 → 29.569 |
+| `TP=2` DFlash2 + `--ngram` | `code` (`tg=512`, `M <= 32`) | 148.77（138.76） | **184.46** | +24.0%（+32.9%） | 3.258 → 4.059 / 120 → 101 | 4.60 → **3.71** / 23.47 → 23.16 | 30.250 → 29.583 |
+| `TP=2` DFlash2 + `--ngram` | `prose` (`tg=512`, `M <= 32`) | 87.30 | **118.97** | +36.3% | 1.481 → 2.234 / 206 → 158 | 4.61 → **3.70** / 23.26 → 22.95 | 30.250 → 29.583 |
+| `TP=1` DFlash2 | `code` (`tg=256`, N-gram なし) | 92.55 | **99.45** | +7.5% | 3.180 → 3.636 / 61 → 55 | 5.05 → 5.30 / 39.54 → 40.68 | 30.436 → 30.436 |
+| `TP=1` DFlash2 | `prose` (`tg=256`, N-gram なし) | 57.73 | **65.86** | +14.1% | 1.576 → 2.036 / 99 → 84 | 4.96 → 5.24 / 39.08 → 40.22 | 30.436 → 30.436 |
+
+出力一致・品質および安全性確認の結果は以下のとおりである。
+- 純鎖パリティ: `SHELF_DFLASH2_ADAPTIVE_TREE=0` 下での `SHELF_DFLASH2_TP2_BACKBONE=0` vs `1` は `code`・`prose` とも 256/256 トークン完全一致。`p_lock=0.0` 強制ショートカット時も 256/256 完全一致。`reason` は適応ツリー有効時でも 256/256 完全一致。適応ツリー有効時の `code`・`prose` はツリー祖先順の丸め差により貪欲生成の中盤（30〜101 トークン目以降）で別経路へ分岐するが、既存 `--dflash2-tree-budget 16` とは 256/256 完全一致する。
+- 教師強制 KLD（`shelf-bench quality`、`rotg4:k5v4`、文脈 64・32 位置）: `TP=2 MCU=1` vs `TP=2 MCU=0` は平均 KL `0.007940`・Top-1 一致 `96.88%`（31/32）・PPL `22.32 → 21.84`、`TP=1 MCU=1` vs `TP=1 MCU=0` は平均 KL `0.006438`・Top-1 一致 `93.75%`・PPL `23.39 → 23.03`、`TP=2 MCU=1` vs `TP=1 MCU=0` は平均 KL `0.013084`（`TP=2 MCU=0` vs `TP=1 MCU=0` は `0.016263`）。
+- リーク・静的検査: `TP=2` `--serve-stdio` で 2 要求完了・終了コード 0・KV/シーケンスリーク 0。全 3,378 カーネル `spills=0`、対象カーネル `waterfalls=0`、HSACO 静的安全性検査 `hsacos=30, kernels=1681` 通過。
+
 ## Qwen4-35B-A3B の TP=4 融合カーネルの比較（2026-12-17）
 
 Radeon AI PRO R9700 32 GiB を PCIe スイッチ 2 系統に 2 枚ずつ接続し、ROCm 10.2、Release、EXL3-INT8 4 bpw、RotG4 k4v4 Sink-16 で測定した。A は `b08c6e5e`、B は TP=4 の Decode、BatchDecode、Verify に融合カーネルを使う構成。同一ホストを占有し、各構成で A、B、A、B の順に実行した。TP=2 は同じスイッチ上の 2 枚を使用した。生成 ID の異なる条件を含むため、以下は同じ出力を保証する性能基準には使わない。

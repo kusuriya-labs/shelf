@@ -79,8 +79,13 @@ bool proposal_shard_use_head_screen(
     uint32_t rows,
     uint32_t vocab,
     uint32_t hidden) noexcept {
-    if (buffers.head_screen_codes.ndim() == 0u ||
-        buffers.head_screen_scales.ndim() == 0u ||
+    const void* hs_codes = buffers.shared_head_screen_codes != nullptr
+        ? buffers.shared_head_screen_codes
+        : (buffers.head_screen_codes.ndim() != 0u ? buffers.head_screen_codes.data<void>() : nullptr);
+    const uint16_t* hs_scales = buffers.shared_head_screen_scales != nullptr
+        ? buffers.shared_head_screen_scales
+        : (buffers.head_screen_scales.ndim() != 0u ? buffers.head_screen_scales.data<uint16_t>() : nullptr);
+    if (hs_codes == nullptr || hs_scales == nullptr ||
         buffers.head_screen_mode == shelf::kernel::HeadScreenMode::Off ||
         rows == 0u || rows > shelf::kernel::kHeadScreenMaxRows) {
         return false;
@@ -126,10 +131,16 @@ Status proposal_shard_exl3(
             head.cols, layout.code_row_stride_bytes, layout.scale_row_stride_bytes, stream);
         if (err == hipSuccess && allow_head_screen &&
             proposal_shard_use_head_screen(buffers, rows, head.rows, head.cols)) {
+            const void* hs_codes = buffers.shared_head_screen_codes != nullptr
+                ? buffers.shared_head_screen_codes
+                : buffers.head_screen_codes.data<void>();
+            const uint16_t* hs_scales = buffers.shared_head_screen_scales != nullptr
+                ? buffers.shared_head_screen_scales
+                : buffers.head_screen_scales.data<uint16_t>();
             const uint32_t hot = std::min(buffers.head_screen_hot, head.rows / 128u);
             shelf::kernel::HeadScreenArgs args{
-                buffers.head_screen_codes.data<void>(),
-                buffers.head_screen_scales.data<uint16_t>(),
+                hs_codes,
+                hs_scales,
                 head.codes.data<uint16_t>(),
                 head.exl3_svh.data<uint16_t>(),
                 codes,
@@ -267,7 +278,11 @@ Result<ProposalShardBuffers> create_proposal_shard_buffers(
     uint32_t local_vocab,
     uint32_t top_k,
     bool enable_coarse_head,
-    hipStream_t init_stream) {
+    hipStream_t init_stream,
+    const void* shared_head_screen_codes,
+    const uint16_t* shared_head_screen_scales,
+    shelf::kernel::HeadScreenMode shared_head_screen_mode,
+    uint32_t shared_head_screen_hot) {
     using shelf::weights::MatrixEncoding;
     if (max_rows == 0u || local_vocab == 0u || top_k == 0u ||
         top_k > shelf::kernel::kDflash2TopKMaxK) {
@@ -324,6 +339,16 @@ Result<ProposalShardBuffers> create_proposal_shard_buffers(
         if (!st.ok()) return st;
         buffers.exl3_mul24 = true;
         if (enable_coarse_head && proposal_shard_coarse_head_eligible(head)) {
+            if (shared_head_screen_codes != nullptr && shared_head_screen_scales != nullptr &&
+                shared_head_screen_mode != shelf::kernel::HeadScreenMode::Off) {
+                buffers.shared_head_screen_codes = shared_head_screen_codes;
+                buffers.shared_head_screen_scales = shared_head_screen_scales;
+                buffers.head_screen_mode = shared_head_screen_mode;
+                const uint32_t hot = shared_head_screen_hot != 0u
+                    ? shared_head_screen_hot
+                    : shelf::kernel::default_head_screen_hot();
+                buffers.head_screen_hot = std::min(hot, local_vocab / 128u);
+            } else {
             const auto mode = shelf::kernel::default_head_screen_mode();
             const std::size_t codes_bytes =
                 shelf::kernel::head_screen_codes_bytes(local_vocab, head.cols, mode);
@@ -359,6 +384,7 @@ Result<ProposalShardBuffers> create_proposal_shard_buffers(
                     if (!rw.ok()) return rw;
                 }
             }
+            }
         }
     }
     return buffers;
@@ -371,17 +397,22 @@ Status proposal_shard_finish(
     uint32_t rows,
     uint32_t vocab_offset,
     hipStream_t stream,
-    bool compute_normalizers) {
+    bool compute_normalizers,
+    uint32_t valid_local_vocab) {
+    const uint32_t eff_vocab =
+        (valid_local_vocab != 0u && valid_local_vocab < buffers.local_vocab)
+            ? valid_local_vocab
+            : buffers.local_vocab;
     const bool use_reference =
         topk_reference_enabled() || buffers.top_k != shelf::kernel::kDflash2TopKMaxK;
     hipError_t err = use_reference
         ? shelf::kernel::launch_dflash2_topk_f32(
-              buffers.logits.data<float>(), rows, buffers.local_vocab, buffers.local_vocab,
+              buffers.logits.data<float>(), rows, eff_vocab, buffers.local_vocab,
               buffers.top_k, buffers.topk_ids.data<int32_t>(),
               buffers.topk_logits.data<float>(), buffers.scratch_ids.data<int32_t>(),
               buffers.scratch_logits.data<float>(), static_cast<int32_t>(vocab_offset), stream)
         : shelf::kernel::launch_dflash2_topk_f32_optimized(
-              buffers.logits.data<float>(), rows, buffers.local_vocab, buffers.local_vocab,
+              buffers.logits.data<float>(), rows, eff_vocab, buffers.local_vocab,
               buffers.top_k, buffers.topk_ids.data<int32_t>(),
               buffers.topk_logits.data<float>(), buffers.scratch_ids.data<int32_t>(),
               buffers.scratch_logits.data<float>(), static_cast<int32_t>(vocab_offset),
@@ -392,7 +423,7 @@ Status proposal_shard_finish(
     }
     if (compute_normalizers) {
         err = shelf::kernel::launch_dflash2_row_logsumexp(
-            buffers.logits.data<float>(), rows, buffers.local_vocab, buffers.local_vocab,
+            buffers.logits.data<float>(), rows, eff_vocab, buffers.local_vocab,
             buffers.stats.data<float>(), stream);
         if (err != hipSuccess) {
             return Status::hip_error("proposal shard logsumexp launch", hipGetErrorString(err),
@@ -413,7 +444,8 @@ Status proposal_shard_compute(
     uint32_t vocab_offset,
     hipStream_t stream,
     bool compute_normalizers,
-    bool allow_head_screen) {
+    bool allow_head_screen,
+    uint32_t valid_local_vocab) {
     using shelf::weights::MatrixEncoding;
     if (hidden == nullptr) {
         return Status::invalid_argument("proposal shard hidden is null", __FILE__, __LINE__);
@@ -436,7 +468,8 @@ Status proposal_shard_compute(
         Status st = proposal_shard_exl3(head, buffers, hidden, hidden_stride, rows, stream,
                                         allow_head_screen && !compute_normalizers);
         if (!st.ok()) return st;
-        return proposal_shard_finish(buffers, rows, vocab_offset, stream, compute_normalizers);
+        return proposal_shard_finish(buffers, rows, vocab_offset, stream, compute_normalizers,
+                                     valid_local_vocab);
     }
     if (head.encoding == MatrixEncoding::Bf16) {
         const void* weight = head.bf16.ndim() != 0u ? head.bf16.data<void>() : nullptr;
@@ -465,7 +498,8 @@ Status proposal_shard_compute(
             return Status::hip_error("proposal shard bf16 launch", hipGetErrorString(herr),
                                      __FILE__, __LINE__);
         }
-        return proposal_shard_finish(buffers, rows, vocab_offset, stream, compute_normalizers);
+        return proposal_shard_finish(buffers, rows, vocab_offset, stream, compute_normalizers,
+                                     valid_local_vocab);
     }
     if (head.codes.ndim() == 0 || head.scales.ndim() == 0) {
         return Status::invalid_argument("proposal shard head payload missing", __FILE__,
@@ -479,7 +513,8 @@ Status proposal_shard_compute(
         return Status::hip_error("proposal shard lm_head launch", hipGetErrorString(err),
                                  __FILE__, __LINE__);
     }
-    return proposal_shard_finish(buffers, rows, vocab_offset, stream, compute_normalizers);
+    return proposal_shard_finish(buffers, rows, vocab_offset, stream, compute_normalizers,
+                                 valid_local_vocab);
 }
 
 Status proposal_merge_candidates(

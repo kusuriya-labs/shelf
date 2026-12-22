@@ -796,6 +796,191 @@ int main() {
         if (d_error_word) shelf::gpu::discard_cleanup_result(hipFree(d_error_word));
     }
 
+    {
+        constexpr uint32_t kDrafts = 15u;
+        constexpr uint32_t kNodes = 16u;
+        constexpr uint32_t kRank = 32u;
+        constexpr uint32_t kTopK = 16u;
+        constexpr uint32_t kVocab = 64u;
+        constexpr uint32_t kBasePos = 100u;
+
+        auto run_atree = [&](const std::vector<bf16_t>& h,
+                             const std::vector<int32_t>& ids,
+                             const std::vector<float>& logits,
+                             const std::vector<bf16_t>& pred_cb,
+                             const std::vector<bf16_t>& succ_cb,
+                             int32_t anchor,
+                             uint32_t force_chain,
+                             float p_lock,
+                             shelf::kernel::DFlash2AdaptiveTreeDeviceOut& out_host,
+                             std::vector<int32_t>& out_drafts) {
+            shelf::gpu::Tensor d_h, d_ids, d_logits, d_pred, d_succ, d_out;
+            check(alloc_bf16(arena, {kDrafts, kRank}, d_h) &&
+                  alloc_i32(arena, {kDrafts, kTopK}, d_ids) &&
+                  alloc_f32(arena, {kDrafts, kTopK}, d_logits) &&
+                  alloc_bf16(arena, {kVocab, kRank}, d_pred) &&
+                  alloc_bf16(arena, {kVocab, kRank}, d_succ) &&
+                  alloc_i32(arena, {kDrafts}, d_out),
+                  "adaptive tree alloc");
+            auto tree_alloc = arena.allocate_aligned(
+                sizeof(shelf::kernel::DFlash2AdaptiveTreeDeviceOut), 256u);
+            check(tree_alloc.ok(), "adaptive tree out alloc");
+            if (!tree_alloc.ok()) return;
+            auto* d_tree = static_cast<shelf::kernel::DFlash2AdaptiveTreeDeviceOut*>(
+                tree_alloc.release().data());
+            check(hipMemcpy(d_h.data<void>(), h.data(), h.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_ids.data<void>(), ids.data(), ids.size() * sizeof(int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_logits.data<void>(), logits.data(), logits.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_pred.data<void>(), pred_cb.data(), pred_cb.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess &&
+                  hipMemcpy(d_succ.data<void>(), succ_cb.data(), succ_cb.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess,
+                  "adaptive tree upload");
+            shelf::kernel::DFlash2AdaptiveTreeArgs a{};
+            a.hidden_proj = d_h.data<bf16_t>();
+            a.topk_ids = d_ids.data<int32_t>();
+            a.topk_logits = d_logits.data<float>();
+            a.predecessor_codebook = d_pred.data<bf16_t>();
+            a.successor_codebook = d_succ.data<bf16_t>();
+            a.anchor_token = anchor;
+            a.output_tokens = d_out.data<int32_t>();
+            a.tree_out = d_tree;
+            a.draft_rows = kDrafts;
+            a.rank = kRank;
+            a.top_k = kTopK;
+            a.vocab_size = kVocab;
+            a.position = kBasePos;
+            a.max_nodes = kNodes;
+            a.force_chain = force_chain;
+            a.p_lock = p_lock;
+            a.ext_gamma = 0.75f;
+            check(shelf::kernel::launch_dflash2_adaptive_tree_builder(a, stream) == hipSuccess &&
+                  hipStreamSynchronize(stream) == hipSuccess,
+                  "adaptive tree launch+sync");
+            out_drafts.assign(kDrafts, -1);
+            check(hipMemcpy(&out_host, d_tree, sizeof(out_host), hipMemcpyDeviceToHost) == hipSuccess &&
+                  hipMemcpy(out_drafts.data(), d_out.data<void>(), kDrafts * sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess,
+                  "adaptive tree download");
+        };
+
+        auto validate_tree_invariants = [&](const shelf::kernel::DFlash2AdaptiveTreeDeviceOut& t,
+                                            int32_t anchor,
+                                            const std::string& tag) {
+            check(t.num_nodes == kNodes, tag + " num_nodes");
+            check(t.verify_tokens[0] == anchor, tag + " anchor token");
+            check(t.tree_parent[0] == -1, tag + " root parent");
+            check(t.tree_depth[0] == 0u, tag + " root depth");
+            check(t.tree_rope_positions[0] == kBasePos, tag + " root rope");
+            check(t.primary_chain_len >= 1u && t.primary_chain_len <= kDrafts, tag + " primary len");
+            for (uint32_t i = 1u; i <= t.primary_chain_len; ++i) {
+                check(t.tree_parent[i] == static_cast<int32_t>(i - 1u), tag + " primary contiguous parent");
+                check(t.tree_depth[i] == i, tag + " primary contiguous depth");
+            }
+            for (uint32_t i = 1u; i < t.num_nodes; ++i) {
+                check(t.tree_parent[i] >= 0 && static_cast<uint32_t>(t.tree_parent[i]) < i,
+                      tag + " topo parent");
+                check(t.tree_depth[i] == t.tree_depth[static_cast<uint32_t>(t.tree_parent[i])] + 1u,
+                      tag + " depth");
+                check(t.tree_rope_positions[i] == kBasePos + t.tree_depth[i], tag + " rope pos");
+                check(t.tree_committed_end[i] == kBasePos, tag + " committed end");
+                for (uint32_t j = 1u; j < i; ++j) {
+                    check(!(t.tree_parent[j] == t.tree_parent[i] &&
+                            t.verify_tokens[j] == t.verify_tokens[i]),
+                          tag + " unique sibling");
+                }
+            }
+            check(t.tree_anc_offsets[0] == 0u, tag + " anc offset 0");
+            for (uint32_t r = 0u; r < t.num_nodes; ++r) {
+                const uint32_t beg = t.tree_anc_offsets[r];
+                const uint32_t end = t.tree_anc_offsets[r + 1u];
+                check(end > beg && end <= shelf::kernel::kDflash2AdaptiveTreeMaxAnc, tag + " anc range");
+                std::vector<uint32_t> expected;
+                for (int32_t cur = static_cast<int32_t>(r); cur >= 0; cur = t.tree_parent[cur]) {
+                    expected.push_back(kBasePos + static_cast<uint32_t>(cur));
+                }
+                std::reverse(expected.begin(), expected.end());
+                check(end - beg == expected.size(), tag + " anc count");
+                for (std::size_t k = 0u; k < expected.size() && beg + k < end; ++k) {
+                    check(t.tree_anc_positions[beg + k] == expected[k], tag + " anc entry");
+                }
+            }
+        };
+
+        std::vector<bf16_t> h(kDrafts * kRank, bf16_from_f32(1.0f));
+        std::vector<int32_t> ids(kDrafts * kTopK, 0);
+        std::vector<float> hi_logits(kDrafts * kTopK, -20.0f);
+        std::vector<float> lo_logits(kDrafts * kTopK, -10.0f);
+        std::vector<bf16_t> pred_cb(kVocab * kRank, bf16_from_f32(0.0f));
+        std::vector<bf16_t> succ_cb(kVocab * kRank, bf16_from_f32(0.0f));
+        for (uint32_t r = 0u; r < kDrafts; ++r) {
+            for (uint32_t j = 0u; j < kTopK; ++j) {
+                ids[r * kTopK + j] = static_cast<int32_t>((r * 3u + j + 1u) % kVocab);
+            }
+            hi_logits[r * kTopK + 0u] = 10.0f;
+            lo_logits[r * kTopK + 0u] = 2.0f;
+            lo_logits[r * kTopK + 1u] = 1.95f;
+            lo_logits[r * kTopK + 2u] = 1.5f;
+        }
+        const int32_t branch_tok0 = ids[0u * kTopK + 1u];
+        const int32_t branch_child1 = ids[1u * kTopK + 3u];
+        for (uint32_t d = 0u; d < kRank; ++d) {
+            pred_cb[static_cast<std::size_t>(branch_tok0) * kRank + d] = bf16_from_f32(1.0f);
+            succ_cb[static_cast<std::size_t>(branch_child1) * kRank + d] = bf16_from_f32(0.5f);
+        }
+
+        shelf::kernel::DFlash2AdaptiveTreeDeviceOut out_hi{};
+        std::vector<int32_t> drafts_hi;
+        run_atree(h, ids, hi_logits, pred_cb, succ_cb, 0, 0u, 0.85f, out_hi, drafts_hi);
+        validate_tree_invariants(out_hi, 0, "atree_shortcut");
+        check(out_hi.has_tree_mask == 0u, "atree_shortcut has_tree_mask==0");
+        check(out_hi.primary_chain_len == kDrafts, "atree_shortcut full primary chain");
+        for (uint32_t r = 0u; r < kDrafts; ++r) {
+            check(out_hi.verify_tokens[r + 1u] == drafts_hi[r], "atree_shortcut matches output_tokens");
+        }
+
+        shelf::kernel::DFlash2AdaptiveTreeDeviceOut out_lo{};
+        std::vector<int32_t> drafts_lo;
+        run_atree(h, ids, lo_logits, pred_cb, succ_cb, 0, 0u, 0.85f, out_lo, drafts_lo);
+        validate_tree_invariants(out_lo, 0, "atree_branch");
+        check(out_lo.has_tree_mask == 1u, "atree_branch has_tree_mask==1");
+        check(out_lo.primary_chain_len < kDrafts, "atree_branch allocates branch rows");
+        int32_t branch0_row = -1;
+        for (uint32_t i = out_lo.primary_chain_len + 1u; i < out_lo.num_nodes; ++i) {
+            if (out_lo.tree_parent[i] == 0 && out_lo.verify_tokens[i] == branch_tok0) {
+                branch0_row = static_cast<int32_t>(i);
+                break;
+            }
+        }
+        check(branch0_row > 0, "atree_branch includes depth-1 sibling");
+        bool found_cond_child = false;
+        for (uint32_t i = out_lo.primary_chain_len + 1u; i < out_lo.num_nodes; ++i) {
+            if (out_lo.tree_parent[i] == branch0_row && out_lo.verify_tokens[i] == branch_child1) {
+                found_cond_child = true;
+                break;
+            }
+        }
+        check(found_cond_child, "atree_branch parent-conditioned child selected");
+
+        std::vector<int32_t> target_branch(kNodes, 63);
+        target_branch[0] = branch_tok0;
+        if (branch0_row > 0) target_branch[static_cast<std::size_t>(branch0_row)] = branch_child1;
+        shelf::runtime::DFlash2TreeWalk walk{};
+        check(shelf::runtime::walk_dflash2_tree(
+                  std::span<const int32_t>(out_lo.verify_tokens, kNodes),
+                  std::span<const int32_t>(out_lo.tree_parent, kNodes),
+                  target_branch, walk),
+              "atree_branch walk_dflash2_tree");
+        check(walk.rows.size() == 3u && walk.rows[0] == 0u &&
+              walk.rows[1] == static_cast<uint32_t>(branch0_row) &&
+              out_lo.verify_tokens[walk.rows[2]] == branch_child1,
+              "atree_branch walk follows conditioned branch");
+
+        shelf::kernel::DFlash2AdaptiveTreeDeviceOut out_forced{};
+        std::vector<int32_t> drafts_forced;
+        run_atree(h, ids, lo_logits, pred_cb, succ_cb, 0, 1u, 0.85f, out_forced, drafts_forced);
+        validate_tree_invariants(out_forced, 0, "atree_forced_chain");
+        check(out_forced.has_tree_mask == 0u, "atree_forced_chain has_tree_mask==0");
+        check(out_forced.primary_chain_len == kDrafts, "atree_forced_chain full primary chain");
+    }
+
     shelf::gpu::discard_cleanup_result(hipStreamDestroy(stream));
     const shelf::Status shutdown = arena.shutdown();
     check(shutdown.ok(), "arena shutdown");

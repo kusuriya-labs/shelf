@@ -157,7 +157,10 @@ int main() {
         mctx.actual_rows = 16u;
         mctx.num_requests = 4u;
         CHECK(res_fn(mctx));
-        mctx.actual_rows = 24u;
+        mctx.actual_rows = 32u;
+        mctx.num_requests = 8u;
+        CHECK(res_fn(mctx));
+        mctx.actual_rows = 33u;
         mctx.num_requests = 8u;
         CHECK(!res_fn(mctx));
     }
@@ -174,7 +177,7 @@ int main() {
         vctx.model_state.kv_rotg4.format.k_bits = 5u;
         vctx.model_state.kv_rotg4.format.v_bits = 4u;
         CHECK(!shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
-        vctx.actual_rows = 24u;
+        vctx.actual_rows = 36u;
         vctx.num_requests = 8u;
         CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
         vctx.spec.max_visible_tokens = 16384u;
@@ -258,7 +261,15 @@ int main() {
         CHECK(tp2_ctx.local_attention_heads == 16u);
         CHECK(tp2_ctx.local_key_value_heads == 1u);
         CHECK(tp2_ctx.local_intermediate_size == 9984u);
-        CHECK(!tp2_ctx.vocab_parallel_lm_head);
+        CHECK(tp2_ctx.vocab_parallel_lm_head);
+        CHECK(tp2_ctx.local_vocab_size == 101120u);
+        CHECK(tp2_ctx.lm_head_tp_size == 2u);
+        CHECK(tp2_ctx.lm_head_tp_rank == 0u);
+
+        auto tp2_nosplit_res = shelf::muse_glimmer::make_tensor_parallel_context(c, 2u, 0u, false);
+        CHECK(tp2_nosplit_res.ok());
+        CHECK(!tp2_nosplit_res.value().vocab_parallel_lm_head);
+        CHECK(tp2_nosplit_res.value().local_vocab_size == 202048u);
 
         auto tp4_ctx_res = shelf::muse_glimmer::make_tensor_parallel_context(c, 4u, 2u);
         CHECK(tp4_ctx_res.ok());
@@ -269,7 +280,9 @@ int main() {
         shelf::muse_glimmer::ModelWeights w2;
         w2.layers.resize(4);
         shape(w2.embed_tokens, 202048, 6656);
-        shape(w2.lm_head, 202048, 6656);
+        shape(w2.lm_head, 101120, 6656);
+        w2.lm_head.partition = shelf::weights::TensorPartitionDesc{
+            0, 0u, 2u, {202240, 6656}, {shelf::weights::TensorPartitionRange{0u, 101120u}}};
         for (auto& l : w2.layers) {
             shape(l.q_proj, 2048, 6656);
             shape(l.k_proj, 128, 6656);
@@ -291,6 +304,8 @@ int main() {
         auto tp_def = shelf::muse_glimmer::build_model_definition(c, w2, tp_ecfg, exl3);
         CHECK(tp_def.ok());
         CHECK(tp_def.value().config.direct_forward.run_tp != nullptr);
+        CHECK(tp_def.value().config.direct_forward.plan_spec.tp_has_vocab_argmax);
+        CHECK(tp_def.value().config.direct_forward.plan_spec.logits_width == 202240u);
         CHECK(tp_def.value().config.direct_forward.plan_spec.tp_max_combine_bytes > 0u);
         CHECK(tp_def.value().config.custom_decode.resident_eligible != nullptr);
         CHECK(tp_def.value().config.custom_decode.tp_whole_program_dispatch != nullptr);
@@ -301,7 +316,7 @@ int main() {
         CHECK(tp_plan.value().uses_swa_ring_state);
     }
 
-    static_assert(shelf::muse_glimmer::kMuseMcuMaxRows == 16u);
+    static_assert(shelf::muse_glimmer::kMuseMcuMaxRows == 32u);
     static_assert(alignof(shelf::muse_glimmer::MuseMcuWorkspace) >= 256u);
     static_assert(alignof(shelf::muse_glimmer::MuseMcuControlState) >= 64u);
     static_assert(alignof(shelf::muse_glimmer::MuseMcuDynamicArgs) >= 64u);
@@ -351,7 +366,8 @@ int main() {
         CHECK(ctrl.steps_executed == 0u);
 
         CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(0u, 1u, 128u, true));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(17u, 1u, 128u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(32u, 1u, 128u, true, 2u));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(33u, 1u, 128u, true, 2u));
         CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 0u, 128u, true));
         CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 5u, 128u, true));
         CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 1u, 0u, true));

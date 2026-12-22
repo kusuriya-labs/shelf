@@ -80,5 +80,35 @@ int main() {
             if (row > 1) CHECK(probability[row] <= probability[row - 1] + 1e-12);
         }
     }
+    {
+        std::vector<int32_t> suffix_chain(20);
+        for (uint32_t i = 0u; i < 20u; ++i) suffix_chain[i] = 100 + static_cast<int32_t>(i);
+        auto graft_cands = [](uint32_t depth, int32_t) {
+            return std::vector<DFlash2TreeCandidate>{
+                {100 + static_cast<int32_t>(depth), 0.75},
+                {200 + static_cast<int32_t>(depth), 0.25}};
+        };
+        DFlash2Tree grafted;
+        CHECK(make_budgeted_dflash2_tree_with_chain(
+            10, 32u, 15u, 50u, suffix_chain, graft_cands, grafted));
+        CHECK(grafted.tokens.size() == 32u);
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            CHECK(grafted.tokens[i + 1u] == suffix_chain[i]);
+            CHECK(grafted.parent[i + 1u] == static_cast<int32_t>(i));
+            CHECK(grafted.depth[i + 1u] == i + 1u);
+        }
+        std::vector<int32_t> target_chain(32u, 999);
+        for (uint32_t i = 0u; i < 20u; ++i) target_chain[i] = suffix_chain[i];
+        CHECK(walk_dflash2_tree(grafted.tokens, grafted.parent, target_chain, walk));
+        CHECK(walk.rows.size() == 21u && walk.correction == 999);
+
+        std::vector<int32_t> full_suffix(31);
+        for (uint32_t i = 0u; i < 31u; ++i) full_suffix[i] = 300 + static_cast<int32_t>(i);
+        DFlash2Tree full_tree;
+        CHECK(make_budgeted_dflash2_tree_with_chain(
+            10, 32u, 15u, 50u, full_suffix, graft_cands, full_tree));
+        CHECK(full_tree.tokens.size() == 32u);
+        CHECK(full_tree.depth.back() == 31u);
+    }
     return 0;
 }

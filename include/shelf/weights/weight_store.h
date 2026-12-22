@@ -36,6 +36,7 @@ struct ShardSpec {
     uint32_t world_size = 1;
     std::vector<uint32_t> group_sizes;
     bool exl3_mod4 = false;
+    uint32_t pad_rows_align = 0u;
 };
 
 struct PlacementPolicy {
