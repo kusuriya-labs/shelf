@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/inference/execution/direct_ops.h>
+#include <shelf/kernels/fused/exl3/producer_rotate_rows.h>
 #include <shelf/models/common/weight_slot.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <algorithm>
@@ -53,13 +54,27 @@ std::size_t compute_workspace_bytes(
     const std::uint64_t mo_raw_logits =
         needs_scale ? a256(mo * st.lm_head_rows * sizeof(float)) : 0u;
 
+    const bool has_exl3_multi = !st.layers.empty() &&
+        st.hidden_size <= 8192u && (st.hidden_size % 128u) == 0u &&
+        weights[st.layers[0].q_proj].format == ::shelf::quantization::WeightFormat::Exl3Mul24;
+    const std::uint64_t exl3_scale_stride = ((st.hidden_size / 128u) * 4u + 15u) & ~15u;
+    const std::uint64_t exl3_plane_bytes = has_exl3_multi
+        ? (a256(r * st.hidden_size) + a256(r * exl3_scale_stride))
+        : 0u;
+    const std::uint64_t exl3_qkv_multi = exl3_plane_bytes * 4u;
+
     const std::uint64_t attn_bytes =
-        h_bytes * 4u + q_bf16 * 4u + q_f32 * 3u + kv_bf16 * 3u + kv_f32 + a256(max_quant_attn);
+        h_bytes * 4u + q_bf16 * 4u + q_f32 * 3u + kv_bf16 * 3u + kv_f32 +
+        std::max(a256(max_quant_attn), exl3_qkv_multi);
     const std::uint64_t mlp_bytes =
-        h_bytes * 4u + f_bf16 * 3u + a256(max_quant_mlp);
+        h_bytes * 4u + f_bf16 * 3u +
+        std::max(a256(max_quant_mlp), exl3_qkv_multi);
     const std::uint64_t tail_bytes = mo_h_bytes + mo_raw_logits + a256(max_quant_tail);
 
-    return static_cast<std::size_t>(std::max({attn_bytes, mlp_bytes, tail_bytes}) + 1024u);
+    const std::uint64_t mk_bytes = a256(std::max(
+        muse_glimmer_megakernel_workspace_bytes(),
+        muse_glimmer_verify_megakernel_workspace_bytes()));
+    return static_cast<std::size_t>(std::max({attn_bytes, mlp_bytes, tail_bytes, mk_bytes}) + 1024u);
 }
 
 bool muse_glimmer_attention_plan_sig(
@@ -133,6 +148,37 @@ Status run_muse_glimmer_direct(
         return Status::invalid_state("muse_glimmer direct: missing io buffers", __FILE__, __LINE__);
     }
 
+    const MuseGlimmerSparseConfig sparse_cfg = read_sparse_config_from_env();
+    const bool sparse_active =
+        (sparse_cfg.prefill_enabled || sparse_cfg.decode_enabled) &&
+        st->num_global_layers > 0u && st->head_dim == 128u;
+    if (sparse_active) {
+        std::uint32_t kv_num_pages = 0u;
+        if (ctx.model_state.kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::ROTG4)) {
+            kv_num_pages = ctx.model_state.kv_rotg4.num_pages;
+        } else if (ctx.model_state.kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::BF16)) {
+            kv_num_pages = ctx.model_state.kv_bf16.num_pages;
+        }
+        if (kv_num_pages > 0u && ctx.model_state.block_table.block_table_stride > 0u) {
+            hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+            const bool capturing =
+                (hipStreamIsCapturing(stream, &cap_st) == hipSuccess &&
+                 cap_st != hipStreamCaptureStatusNone);
+            if (!capturing || st->sparse_state.initialized()) {
+                Status s_init = st->sparse_state.ensure_initialized(
+                    st->num_global_layers,
+                    kv_num_pages,
+                    ctx.model_state.block_table.block_table_stride,
+                    st->num_attention_heads,
+                    st->num_key_value_heads,
+                    st->head_dim,
+                    std::max(st->max_batch_rows, rows),
+                    sparse_cfg.use_centroid);
+                if (!s_init.ok()) return s_init;
+            }
+        }
+    }
+
     DirectWorkspace ws(ctx.workspace, st->workspace_bytes);
     const std::uint32_t h = st->hidden_size;
     const std::uint32_t d = st->head_dim;
@@ -140,7 +186,20 @@ Status run_muse_glimmer_direct(
     const std::uint32_t kv = st->kv_features;
     const std::uint32_t f = st->intermediate_size;
 
-    {
+    bool mk_executed = false;
+    if (muse_glimmer_split_mcu_env_enabled()) {
+        auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
+        auto* logits = static_cast<float*>(ctx.external_outputs[1]);
+        auto* sampled = static_cast<std::int32_t*>(ctx.external_outputs[2]);
+        bool split_tail_done = false;
+        Status smcu_st = try_muse_glimmer_split_mcu_verify(
+            *st, token_ids, nullptr, token_hidden, selected, logits, sampled, ctx, stream,
+            mk_executed, split_tail_done);
+        if (!smcu_st.ok()) return smcu_st;
+        if (mk_executed && split_tail_done) return Status::make_ok();
+    }
+
+    if (!mk_executed) {
         DirectWorkspace::Scope emb_scope(ws);
         auto emb_raw_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
         if (!emb_raw_res.ok()) return emb_raw_res.status();
@@ -156,259 +215,478 @@ Status run_muse_glimmer_direct(
         if (!s.ok()) return s;
     }
 
-    for (std::uint32_t i = 0u; i < static_cast<std::uint32_t>(st->layers.size()); ++i) {
-        const auto& l = st->layers[i];
-        DirectWorkspace::Scope layer_scope(ws);
-
-        auto ar_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-        if (!ar_res.ok()) return ar_res.status();
-        bf16_t* ar = ar_res.value();
-
-        {
-            DirectWorkspace::Scope attn_scope(ws);
-            auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-            auto qraw_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * q);
-            auto kraw_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * kv);
-            auto v_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * kv);
-            auto gate_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * q);
-            auto q_ready_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * q);
-            auto k_ready_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * kv);
-            auto context_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * q);
-            auto gate_sig_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * q);
-            auto gated_ctx_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * q);
-            auto o_out_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-            auto post_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-            if (!norm_res.ok()) return norm_res.status();
-            if (!qraw_res.ok()) return qraw_res.status();
-            if (!kraw_res.ok()) return kraw_res.status();
-            if (!v_res.ok()) return v_res.status();
-            if (!gate_res.ok()) return gate_res.status();
-            if (!q_ready_res.ok()) return q_ready_res.status();
-            if (!k_ready_res.ok()) return k_ready_res.status();
-            if (!context_res.ok()) return context_res.status();
-            if (!gate_sig_res.ok()) return gate_sig_res.status();
-            if (!gated_ctx_res.ok()) return gated_ctx_res.status();
-            if (!o_out_res.ok()) return o_out_res.status();
-            if (!post_res.ok()) return post_res.status();
-
-            bf16_t* norm_buf = norm_res.value();
-            bf16_t* qraw = qraw_res.value();
-            bf16_t* kraw = kraw_res.value();
-            bf16_t* v = v_res.value();
-            bf16_t* attn_gate = gate_res.value();
-            bf16_t* q_ready = q_ready_res.value();
-            bf16_t* k_ready = k_ready_res.value();
-            float* context = context_res.value();
-            float* gate_sig = gate_sig_res.value();
-            bf16_t* gated_ctx = gated_ctx_res.value();
-            bf16_t* o_out = o_out_res.value();
-            bf16_t* attn_post = post_res.value();
-
-            Status s = direct_rmsnorm(
-                token_hidden, kernel::RmsNormDataType::BF16,
-                ctx.host_parameters[l.input_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
-                kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-                norm_buf, kernel::RmsNormDataType::BF16,
-                rows, h, h, h, h, st->rms_norm_eps, stream);
-            if (!s.ok()) return s;
-
-            const auto& qw = ctx.weights[l.q_proj];
-            DirectLinearOptions qkv_opts{};
-            const std::uint64_t qkv_qbytes = direct_activation_quant_workspace_bytes(qw, rows);
-            if (qkv_qbytes > 0u) {
-                auto qws = ws.alloc_bytes(qkv_qbytes);
-                if (!qws.ok()) return qws.status();
-                qkv_opts.act_quant_workspace = qws.value();
-                qkv_opts.act_quant_max_rows = rows;
-                s = direct_quantize_activation_for_weight(qw, norm_buf, h, qws.value(), rows, rows, stream);
-                if (!s.ok()) return s;
-                qkv_opts.act_quant_prequantized = true;
-            }
-            s = direct_linear(qw, norm_buf, h, qraw, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
-            if (!s.ok()) return s;
-            s = direct_linear(ctx.weights[l.k_proj], norm_buf, h, kraw, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
-            if (!s.ok()) return s;
-            s = direct_linear(ctx.weights[l.v_proj], norm_buf, h, v, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
-            if (!s.ok()) return s;
-            s = direct_linear(ctx.weights[l.attn_gate_proj], norm_buf, h, attn_gate, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
-            if (!s.ok()) return s;
-
-            if (d == 128u && ctx.mrope_pos_3d == nullptr) {
-                s = direct_weightless_qk_norm_rope_d128(
-                    qraw, q, q_ready, q, st->num_attention_heads,
-                    kraw, kv, k_ready, kv, st->num_key_value_heads,
-                    rows, st->rms_norm_eps, l.apply_rope, l.rope_theta, 1.0f,
-                    l.rope_table_index, ctx, stream);
-                if (!s.ok()) return s;
-            } else if (l.apply_rope) {
-                DirectWorkspace::Scope qk_scope(ws);
-                auto qn_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * q);
-                auto kn_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * kv);
-                if (!qn_res.ok()) return qn_res.status();
-                if (!kn_res.ok()) return kn_res.status();
-                s = direct_rmsnorm(
-                    qraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
-                    kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
-                    qn_res.value(), kernel::RmsNormDataType::F32,
-                    rows, q, d, q, q, st->rms_norm_eps, stream);
-                if (!s.ok()) return s;
-                s = direct_rmsnorm(
-                    kraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
-                    kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
-                    kn_res.value(), kernel::RmsNormDataType::F32,
-                    rows, kv, d, kv, kv, st->rms_norm_eps, stream);
-                if (!s.ok()) return s;
-                s = direct_rope(qn_res.value(), RT::ValueDType::F32, q, q_ready, q, rows, q, d, d,
-                                l.rope_theta, 1.0f, l.rope_table_index, false, ctx, stream);
-                if (!s.ok()) return s;
-                s = direct_rope(kn_res.value(), RT::ValueDType::F32, kv, k_ready, kv, rows, kv, d, d,
-                                l.rope_theta, 1.0f, l.rope_table_index, false, ctx, stream);
-                if (!s.ok()) return s;
-            } else {
-                s = direct_rmsnorm(
-                    qraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
-                    kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
-                    q_ready, kernel::RmsNormDataType::BF16,
-                    rows, q, d, q, q, st->rms_norm_eps, stream);
-                if (!s.ok()) return s;
-                s = direct_rmsnorm(
-                    kraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
-                    kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
-                    k_ready, kernel::RmsNormDataType::BF16,
-                    rows, kv, d, kv, kv, st->rms_norm_eps, stream);
-                if (!s.ok()) return s;
-            }
-
-            s = direct_kv_append(i, k_ready, kv, v, kv, kv, d, ctx, stream);
-            if (!s.ok()) return s;
-
-            DirectPagedAttentionRequest attn_req{};
-            attn_req.layer = i;
-            attn_req.q = q_ready;
-            attn_req.q_row_stride = q;
-            attn_req.output = context;
-            attn_req.output_dtype = RT::ValueDType::F32;
-            attn_req.output_row_stride = q;
-            attn_req.q_features = q;
-            attn_req.head_dim = d;
-            attn_req.scale = st->sm_scale;
-            attn_req.sliding_window = l.sliding_window;
-            s = direct_paged_attention(attn_req, ctx, stream);
-            if (!s.ok()) return s;
-
-            s = direct_sigmoid_bf16_to_f32(attn_gate, q, gate_sig, q, rows, q, stream);
-            if (!s.ok()) return s;
-            s = direct_mul_f32_to_bf16(context, q, gate_sig, q, gated_ctx, q, rows, q, stream);
-            if (!s.ok()) return s;
-
-            const auto& ow = ctx.weights[l.o_proj];
-            DirectLinearOptions o_opts{};
-            const std::uint64_t o_qbytes = direct_activation_quant_workspace_bytes(ow, rows);
-            if (o_qbytes > 0u) {
-                auto ows = ws.alloc_bytes(o_qbytes);
-                if (!ows.ok()) return ows.status();
-                o_opts.act_quant_workspace = ows.value();
-                o_opts.act_quant_max_rows = rows;
-            }
-            s = direct_linear(ow, gated_ctx, q, o_out, RT::ValueDType::BF16, h, rows, ctx, stream, o_opts);
-            if (!s.ok()) return s;
-            s = direct_rmsnorm(
-                o_out, kernel::RmsNormDataType::BF16,
-                ctx.host_parameters[l.post_attention_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
-                kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-                attn_post, kernel::RmsNormDataType::BF16,
-                rows, h, h, h, h, st->post_norm_eps, stream);
-            if (!s.ok()) return s;
-            s = direct_residual_add_bf16(token_hidden, h, attn_post, h, ar, h, rows, h, stream);
-            if (!s.ok()) return s;
+    if (!mk_executed && ctx.actual_rows == 1u && ctx.actual_outputs == 1u &&
+        ctx.role == RT::ExecutionRole::Decode &&
+        muse_glimmer_mcu_env_enabled()) {
+        auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
+        auto* logits = static_cast<float*>(ctx.external_outputs[1]);
+        auto* sampled = static_cast<std::int32_t*>(ctx.external_outputs[2]);
+        bool mcu_executed = false;
+        Status mcu_st = try_muse_glimmer_mcu_decode(
+            *st, token_hidden, token_hidden, selected, logits, sampled, ctx, stream, mcu_executed);
+        if (!mcu_st.ok()) return mcu_st;
+        if (mcu_executed) return Status::make_ok();
+    }
+    if (!mk_executed) {
+        DirectWorkspace::Scope mk_scope(ws);
+        const std::size_t mk_need = muse_glimmer_megakernel_workspace_bytes();
+        auto mk_ws = ws.alloc_bytes(mk_need);
+        if (mk_ws.ok()) {
+            Status mk_st = try_muse_glimmer_decode_megakernel(
+                *st, token_hidden, token_hidden, mk_ws.value(), mk_need, ctx, stream, mk_executed);
+            if (!mk_st.ok()) return mk_st;
         }
-
-        {
-            DirectWorkspace::Scope mlp_scope(ws);
-            auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-            auto gate_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * f);
-            auto up_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * f);
-            auto prod_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * f);
-            auto down_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-            auto post_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-            if (!norm_res.ok()) return norm_res.status();
-            if (!gate_res.ok()) return gate_res.status();
-            if (!up_res.ok()) return up_res.status();
-            if (!prod_res.ok()) return prod_res.status();
-            if (!down_res.ok()) return down_res.status();
-            if (!post_res.ok()) return post_res.status();
-
-            bf16_t* norm_buf = norm_res.value();
-            bf16_t* mlp_gate = gate_res.value();
-            bf16_t* mlp_up = up_res.value();
-            bf16_t* mlp_prod = prod_res.value();
-            bf16_t* mlp_down = down_res.value();
-            bf16_t* mlp_post = post_res.value();
-
-            Status s = direct_rmsnorm(
-                ar, kernel::RmsNormDataType::BF16,
-                ctx.host_parameters[l.pre_feedforward_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
-                kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-                norm_buf, kernel::RmsNormDataType::BF16,
-                rows, h, h, h, h, st->rms_norm_eps, stream);
-            if (!s.ok()) return s;
-
-            const auto& gw = ctx.weights[l.mlp_gate_proj];
-            DirectLinearOptions gu_opts{};
-            const std::uint64_t gu_qbytes = direct_activation_quant_workspace_bytes(gw, rows);
-            if (gu_qbytes > 0u) {
-                auto gws = ws.alloc_bytes(gu_qbytes);
-                if (!gws.ok()) return gws.status();
-                gu_opts.act_quant_workspace = gws.value();
-                gu_opts.act_quant_max_rows = rows;
-                s = direct_quantize_activation_for_weight(gw, norm_buf, h, gws.value(), rows, rows, stream);
-                if (!s.ok()) return s;
-                gu_opts.act_quant_prequantized = true;
-            }
-            s = direct_linear(gw, norm_buf, h, mlp_gate, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
-            if (!s.ok()) return s;
-            s = direct_linear(ctx.weights[l.mlp_up_proj], norm_buf, h, mlp_up, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
-            if (!s.ok()) return s;
-
-            s = direct_swiglu_bf16(mlp_gate, f, mlp_up, f, mlp_prod, f, rows, f, stream, false);
-            if (!s.ok()) return s;
-
-            const auto& dw = ctx.weights[l.mlp_down_proj];
-            DirectLinearOptions d_opts{};
-            const std::uint64_t d_qbytes = direct_activation_quant_workspace_bytes(dw, rows);
-            if (d_qbytes > 0u) {
-                auto dws = ws.alloc_bytes(d_qbytes);
-                if (!dws.ok()) return dws.status();
-                d_opts.act_quant_workspace = dws.value();
-                d_opts.act_quant_max_rows = rows;
-            }
-            s = direct_linear(dw, mlp_prod, f, mlp_down, RT::ValueDType::BF16, h, rows, ctx, stream, d_opts);
-            if (!s.ok()) return s;
-            s = direct_rmsnorm(
-                mlp_down, kernel::RmsNormDataType::BF16,
-                ctx.host_parameters[l.post_feedforward_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
-                kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-                mlp_post, kernel::RmsNormDataType::BF16,
-                rows, h, h, h, h, st->post_norm_eps, stream);
-            if (!s.ok()) return s;
-            s = direct_residual_add_bf16(ar, h, mlp_post, h, token_hidden, h, rows, h, stream);
-            if (!s.ok()) return s;
+    }
+    if (!mk_executed) {
+        DirectWorkspace::Scope vmk_scope(ws);
+        const std::size_t vmk_need = muse_glimmer_verify_megakernel_workspace_bytes();
+        auto vmk_ws = ws.alloc_bytes(vmk_need);
+        if (vmk_ws.ok()) {
+            Status vmk_st = try_muse_glimmer_verify_megakernel(
+                *st, token_hidden, token_hidden, vmk_ws.value(), vmk_need, ctx, stream, mk_executed);
+            if (!vmk_st.ok()) return vmk_st;
         }
+    }
 
-        for (std::size_t t = 0u; t < st->hidden_taps.size(); ++t) {
-            if (st->hidden_taps[t] == i && rows > 0u) {
-                void* tap_dst = ctx.external_outputs[4u + t];
-                if (tap_dst == nullptr) {
-                    return Status::invalid_state("muse_glimmer direct: null hidden tap buffer",
-                                                 __FILE__, __LINE__);
+    if (!mk_executed) {
+        const std::uint32_t num_layers = static_cast<std::uint32_t>(st->layers.size());
+        const std::uint32_t exl3_scale_stride_bytes = ((h / 128u) * 4u + 15u) & ~15u;
+        const std::uint64_t exl3_codes_bytes =
+            DirectWorkspace::align_up(static_cast<std::uint64_t>(rows) * h, 256u);
+        const std::uint64_t exl3_scales_bytes =
+            DirectWorkspace::align_up(static_cast<std::uint64_t>(rows) * exl3_scale_stride_bytes, 256u);
+        const std::uint64_t exl3_plane_bytes = exl3_codes_bytes + exl3_scales_bytes;
+        const bool exl3_multi_shape = rows >= 64u && h <= 8192u && (h % 128u) == 0u;
+        auto qkv_exl3_ok = [&](const DirectLayerSlots& ly) noexcept -> bool {
+            return exl3_multi_shape &&
+                direct_exl3_rb32_eligible(ctx.weights[ly.q_proj], rows, q, ctx) &&
+                direct_exl3_rb32_eligible(ctx.weights[ly.k_proj], rows, kv, ctx) &&
+                direct_exl3_rb32_eligible(ctx.weights[ly.v_proj], rows, kv, ctx) &&
+                direct_exl3_rb32_eligible(ctx.weights[ly.attn_gate_proj], rows, q, ctx);
+        };
+        auto gu_exl3_ok = [&](const DirectLayerSlots& ly) noexcept -> bool {
+            return exl3_multi_shape &&
+                direct_exl3_rb32_eligible(ctx.weights[ly.mlp_gate_proj], rows, f, ctx) &&
+                direct_exl3_rb32_eligible(ctx.weights[ly.mlp_up_proj], rows, f, ctx);
+        };
+        bool next_qkv_ready = false;
+        int8_t* carried_qkv_codes[4]{};
+        float* carried_qkv_scales[4]{};
+        DirectWorkspace::Scope carry_scope(ws);
+        if (num_layers > 0u && exl3_multi_shape && qkv_exl3_ok(st->layers[0])) {
+            auto carry_res = ws.alloc_bytes(exl3_plane_bytes * 4u);
+            if (carry_res.ok()) {
+                uint8_t* base = carry_res.value();
+                for (std::uint32_t p = 0u; p < 4u; ++p) {
+                    carried_qkv_codes[p] = reinterpret_cast<int8_t*>(base + p * exl3_plane_bytes);
+                    carried_qkv_scales[p] = reinterpret_cast<float*>(
+                        base + p * exl3_plane_bytes + exl3_codes_bytes);
                 }
-                const hipError_t cerr = hipMemcpyAsync(
-                    tap_dst, token_hidden,
-                    static_cast<std::size_t>(rows) * h * sizeof(bf16_t),
-                    hipMemcpyDeviceToDevice, stream);
-                if (cerr != hipSuccess) {
-                    return Status::hip_error("muse_glimmer hidden tap copy",
-                                             hipGetErrorString(cerr), __FILE__, __LINE__);
+            }
+        }
+        for (std::uint32_t i = 0u; i < num_layers; ++i) {
+            const auto& l = st->layers[i];
+            DirectWorkspace::Scope layer_scope(ws);
+
+            auto ar_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+            auto o_out_shared_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+            if (!ar_res.ok()) return ar_res.status();
+            if (!o_out_shared_res.ok()) return o_out_shared_res.status();
+            bf16_t* ar = ar_res.value();
+            bf16_t* o_out_shared = o_out_shared_res.value();
+            const bool fuse_gu_this_layer = carried_qkv_codes[0] != nullptr && gu_exl3_ok(l);
+
+            {
+                DirectWorkspace::Scope attn_scope(ws);
+                auto qraw_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * q);
+                auto kraw_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * kv);
+                auto v_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * kv);
+                auto gate_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * q);
+                auto q_ready_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * q);
+                auto k_ready_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * kv);
+                auto context_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * q);
+                if (!qraw_res.ok()) return qraw_res.status();
+                if (!kraw_res.ok()) return kraw_res.status();
+                if (!v_res.ok()) return v_res.status();
+                if (!gate_res.ok()) return gate_res.status();
+                if (!q_ready_res.ok()) return q_ready_res.status();
+                if (!k_ready_res.ok()) return k_ready_res.status();
+                if (!context_res.ok()) return context_res.status();
+
+                bf16_t* qraw = qraw_res.value();
+                bf16_t* kraw = kraw_res.value();
+                bf16_t* v = v_res.value();
+                bf16_t* attn_gate = gate_res.value();
+                bf16_t* q_ready = q_ready_res.value();
+                bf16_t* k_ready = k_ready_res.value();
+                float* context = context_res.value();
+                bf16_t* o_out = o_out_shared;
+
+                Status s = Status::make_ok();
+                const auto& qw = ctx.weights[l.q_proj];
+                const auto& kw = ctx.weights[l.k_proj];
+                const auto& vw = ctx.weights[l.v_proj];
+                const auto& agw = ctx.weights[l.attn_gate_proj];
+
+                if (next_qkv_ready) {
+                    next_qkv_ready = false;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        qw, carried_qkv_codes[0], carried_qkv_scales[0], h, exl3_scale_stride_bytes,
+                        qraw, q, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        kw, carried_qkv_codes[1], carried_qkv_scales[1], h, exl3_scale_stride_bytes,
+                        kraw, kv, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        vw, carried_qkv_codes[2], carried_qkv_scales[2], h, exl3_scale_stride_bytes,
+                        v, kv, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        agw, carried_qkv_codes[3], carried_qkv_scales[3], h, exl3_scale_stride_bytes,
+                        attn_gate, q, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                } else if (carried_qkv_codes[0] != nullptr && qkv_exl3_ok(l)) {
+                    const RT::WeightSlot* qkv_ws[4] = {&qw, &kw, &vw, &agw};
+                    s = direct_exl3_norm_rotate_multi(
+                        token_hidden, h, nullptr, 0u, nullptr, 0u,
+                        static_cast<const bf16_t*>(ctx.host_parameters[l.input_layernorm].device_ptr),
+                        st->rms_norm_eps, qkv_ws, carried_qkv_codes, carried_qkv_scales, 4u,
+                        rows, h, h, exl3_scale_stride_bytes, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        qw, carried_qkv_codes[0], carried_qkv_scales[0], h, exl3_scale_stride_bytes,
+                        qraw, q, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        kw, carried_qkv_codes[1], carried_qkv_scales[1], h, exl3_scale_stride_bytes,
+                        kraw, kv, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        vw, carried_qkv_codes[2], carried_qkv_scales[2], h, exl3_scale_stride_bytes,
+                        v, kv, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        agw, carried_qkv_codes[3], carried_qkv_scales[3], h, exl3_scale_stride_bytes,
+                        attn_gate, q, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                } else {
+                    DirectWorkspace::Scope qkv_scope(ws);
+                    auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+                    if (!norm_res.ok()) return norm_res.status();
+                    bf16_t* norm_buf = norm_res.value();
+                    s = direct_rmsnorm(
+                        token_hidden, kernel::RmsNormDataType::BF16,
+                        ctx.host_parameters[l.input_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        norm_buf, kernel::RmsNormDataType::BF16,
+                        rows, h, h, h, h, st->rms_norm_eps, stream);
+                    if (!s.ok()) return s;
+
+                    DirectLinearOptions qkv_opts{};
+                    const std::uint64_t qkv_qbytes = direct_activation_quant_workspace_bytes(qw, rows);
+                    if (qkv_qbytes > 0u) {
+                        auto qws = ws.alloc_bytes(qkv_qbytes);
+                        if (!qws.ok()) return qws.status();
+                        qkv_opts.act_quant_workspace = qws.value();
+                        qkv_opts.act_quant_max_rows = rows;
+                        s = direct_quantize_activation_for_weight(qw, norm_buf, h, qws.value(), rows, rows, stream);
+                        if (!s.ok()) return s;
+                        qkv_opts.act_quant_prequantized = true;
+                    }
+                    s = direct_linear(qw, norm_buf, h, qraw, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
+                    if (!s.ok()) return s;
+                    s = direct_linear(kw, norm_buf, h, kraw, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
+                    if (!s.ok()) return s;
+                    s = direct_linear(vw, norm_buf, h, v, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
+                    if (!s.ok()) return s;
+                    s = direct_linear(agw, norm_buf, h, attn_gate, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
+                    if (!s.ok()) return s;
+                }
+
+                if (d == 128u && ctx.mrope_pos_3d == nullptr) {
+                    s = direct_weightless_qk_norm_rope_d128(
+                        qraw, q, q_ready, q, st->num_attention_heads,
+                        kraw, kv, k_ready, kv, st->num_key_value_heads,
+                        rows, st->rms_norm_eps, l.apply_rope, l.rope_theta, 1.0f,
+                        l.rope_table_index, ctx, stream);
+                    if (!s.ok()) return s;
+                } else if (l.apply_rope) {
+                    DirectWorkspace::Scope qk_scope(ws);
+                    auto qn_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * q);
+                    auto kn_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * kv);
+                    if (!qn_res.ok()) return qn_res.status();
+                    if (!kn_res.ok()) return kn_res.status();
+                    s = direct_rmsnorm(
+                        qraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        qn_res.value(), kernel::RmsNormDataType::F32,
+                        rows, q, d, q, q, st->rms_norm_eps, stream);
+                    if (!s.ok()) return s;
+                    s = direct_rmsnorm(
+                        kraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        kn_res.value(), kernel::RmsNormDataType::F32,
+                        rows, kv, d, kv, kv, st->rms_norm_eps, stream);
+                    if (!s.ok()) return s;
+                    s = direct_rope(qn_res.value(), RT::ValueDType::F32, q, q_ready, q, rows, q, d, d,
+                                    l.rope_theta, 1.0f, l.rope_table_index, false, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_rope(kn_res.value(), RT::ValueDType::F32, kv, k_ready, kv, rows, kv, d, d,
+                                    l.rope_theta, 1.0f, l.rope_table_index, false, ctx, stream);
+                    if (!s.ok()) return s;
+                } else {
+                    s = direct_rmsnorm(
+                        qraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        q_ready, kernel::RmsNormDataType::BF16,
+                        rows, q, d, q, q, st->rms_norm_eps, stream);
+                    if (!s.ok()) return s;
+                    s = direct_rmsnorm(
+                        kraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        k_ready, kernel::RmsNormDataType::BF16,
+                        rows, kv, d, kv, kv, st->rms_norm_eps, stream);
+                    if (!s.ok()) return s;
+                }
+
+                s = direct_kv_append(i, k_ready, kv, v, kv, kv, d, ctx, stream);
+                if (!s.ok()) return s;
+
+                if (sparse_active && l.global_layer_index != UINT32_MAX &&
+                    st->sparse_state.initialized()) {
+                    s = launch_muse_quest_minmax_update(
+                        st->sparse_state, sparse_cfg, l.global_layer_index,
+                        k_ready, kv, st->num_key_value_heads, d, ctx, stream);
+                    if (!s.ok()) return s;
+                }
+
+                bool sparse_prefill_done = false;
+                if (sparse_active && sparse_cfg.prefill_enabled &&
+                    l.global_layer_index != UINT32_MAX && st->sparse_state.initialized()) {
+                    s = try_muse_glimmer_sparse_prefill(
+                        st->sparse_state, sparse_cfg, i, l.global_layer_index,
+                        q_ready, q, context, q,
+                        st->num_attention_heads, st->num_key_value_heads, d,
+                        st->sm_scale, ctx, stream, sparse_prefill_done);
+                    if (!s.ok()) return s;
+                }
+
+                if (!sparse_prefill_done) {
+                    DirectPagedAttentionRequest attn_req{};
+                    attn_req.layer = i;
+                    attn_req.q = q_ready;
+                    attn_req.q_row_stride = q;
+                    attn_req.output = context;
+                    attn_req.output_dtype = RT::ValueDType::F32;
+                    attn_req.output_row_stride = q;
+                    attn_req.q_features = q;
+                    attn_req.head_dim = d;
+                    attn_req.scale = st->sm_scale;
+                    attn_req.sliding_window = l.sliding_window;
+                    s = direct_paged_attention(attn_req, ctx, stream);
+                    if (!s.ok()) return s;
+                }
+
+                const auto& ow = ctx.weights[l.o_proj];
+                const bool fuse_o_attn =
+                    ow.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                    (q % 128u) == 0u;
+                if (fuse_o_attn) {
+                    ::shelf::kernel::Exl3AttnProducer attn_prod{};
+                    attn_prod.input = context;
+                    attn_prod.input_stride = q;
+                    attn_prod.gate = attn_gate;
+                    attn_prod.gate_stride = q;
+                    DirectLinearOptions o_opts{};
+                    o_opts.exl3_attn = &attn_prod;
+                    s = direct_linear(ow, attn_gate, q, o_out, RT::ValueDType::BF16, h, rows, ctx, stream, o_opts);
+                    if (!s.ok()) return s;
+                } else {
+                    DirectWorkspace::Scope o_scope(ws);
+                    auto gate_sig_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * q);
+                    auto gated_ctx_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * q);
+                    if (!gate_sig_res.ok()) return gate_sig_res.status();
+                    if (!gated_ctx_res.ok()) return gated_ctx_res.status();
+                    float* gate_sig = gate_sig_res.value();
+                    bf16_t* gated_ctx = gated_ctx_res.value();
+                    s = direct_sigmoid_bf16_to_f32(attn_gate, q, gate_sig, q, rows, q, stream);
+                    if (!s.ok()) return s;
+                    s = direct_mul_f32_to_bf16(context, q, gate_sig, q, gated_ctx, q, rows, q, stream);
+                    if (!s.ok()) return s;
+
+                    DirectLinearOptions o_opts{};
+                    const std::uint64_t o_qbytes = direct_activation_quant_workspace_bytes(ow, rows);
+                    if (o_qbytes > 0u) {
+                        auto ows = ws.alloc_bytes(o_qbytes);
+                        if (!ows.ok()) return ows.status();
+                        o_opts.act_quant_workspace = ows.value();
+                        o_opts.act_quant_max_rows = rows;
+                    }
+                    s = direct_linear(ow, gated_ctx, q, o_out, RT::ValueDType::BF16, h, rows, ctx, stream, o_opts);
+                    if (!s.ok()) return s;
+                }
+                if (!fuse_gu_this_layer) {
+                    DirectWorkspace::Scope post_scope(ws);
+                    auto post_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+                    if (!post_res.ok()) return post_res.status();
+                    s = direct_rmsnorm(
+                        o_out, kernel::RmsNormDataType::BF16,
+                        ctx.host_parameters[l.post_attention_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        post_res.value(), kernel::RmsNormDataType::BF16,
+                        rows, h, h, h, h, st->post_norm_eps, stream);
+                    if (!s.ok()) return s;
+                    s = direct_residual_add_bf16(token_hidden, h, post_res.value(), h, ar, h, rows, h, stream);
+                    if (!s.ok()) return s;
+                }
+            }
+
+            {
+                DirectWorkspace::Scope mlp_scope(ws);
+                auto gate_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * f);
+                auto up_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * f);
+                auto down_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+                if (!gate_res.ok()) return gate_res.status();
+                if (!up_res.ok()) return up_res.status();
+                if (!down_res.ok()) return down_res.status();
+
+                bf16_t* mlp_gate = gate_res.value();
+                bf16_t* mlp_up = up_res.value();
+                bf16_t* mlp_down = down_res.value();
+
+                const auto& gw = ctx.weights[l.mlp_gate_proj];
+                const auto& uw = ctx.weights[l.mlp_up_proj];
+                Status s = Status::make_ok();
+
+                if (fuse_gu_this_layer) {
+                    const RT::WeightSlot* gu_ws[2] = {&gw, &uw};
+                    s = direct_exl3_post_norm_res_pre_norm_rotate_multi(
+                        token_hidden, h, o_out_shared, h, ar, h,
+                        static_cast<const bf16_t*>(ctx.host_parameters[l.post_attention_layernorm].device_ptr),
+                        st->post_norm_eps,
+                        static_cast<const bf16_t*>(ctx.host_parameters[l.pre_feedforward_layernorm].device_ptr),
+                        st->rms_norm_eps, gu_ws, carried_qkv_codes, carried_qkv_scales, 2u,
+                        rows, h, h, exl3_scale_stride_bytes, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        gw, carried_qkv_codes[0], carried_qkv_scales[0], h, exl3_scale_stride_bytes,
+                        mlp_gate, f, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                    s = direct_exl3_rb32_gemm_prequantized(
+                        uw, carried_qkv_codes[1], carried_qkv_scales[1], h, exl3_scale_stride_bytes,
+                        mlp_up, f, rows, ctx, stream);
+                    if (!s.ok()) return s;
+                } else {
+                    DirectWorkspace::Scope gu_scope(ws);
+                    auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+                    if (!norm_res.ok()) return norm_res.status();
+                    bf16_t* norm_buf = norm_res.value();
+                    s = direct_rmsnorm(
+                        ar, kernel::RmsNormDataType::BF16,
+                        ctx.host_parameters[l.pre_feedforward_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        norm_buf, kernel::RmsNormDataType::BF16,
+                        rows, h, h, h, h, st->rms_norm_eps, stream);
+                    if (!s.ok()) return s;
+
+                    DirectLinearOptions gu_opts{};
+                    const std::uint64_t gu_qbytes = direct_activation_quant_workspace_bytes(gw, rows);
+                    if (gu_qbytes > 0u) {
+                        auto gws = ws.alloc_bytes(gu_qbytes);
+                        if (!gws.ok()) return gws.status();
+                        gu_opts.act_quant_workspace = gws.value();
+                        gu_opts.act_quant_max_rows = rows;
+                        s = direct_quantize_activation_for_weight(gw, norm_buf, h, gws.value(), rows, rows, stream);
+                        if (!s.ok()) return s;
+                        gu_opts.act_quant_prequantized = true;
+                    }
+                    s = direct_linear(gw, norm_buf, h, mlp_gate, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
+                    if (!s.ok()) return s;
+                    s = direct_linear(uw, norm_buf, h, mlp_up, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
+                    if (!s.ok()) return s;
+                }
+
+                const auto& dw = ctx.weights[l.mlp_down_proj];
+                const bool fuse_down_swiglu =
+                    dw.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                    (f % 128u) == 0u;
+                if (fuse_down_swiglu) {
+                    ::shelf::kernel::Exl3SwigluProducer swiglu_prod{};
+                    swiglu_prod.gate = mlp_gate;
+                    swiglu_prod.gate_stride = f;
+                    swiglu_prod.up = mlp_up;
+                    swiglu_prod.up_stride = f;
+                    swiglu_prod.intermediate = false;
+                    DirectLinearOptions d_opts{};
+                    d_opts.exl3_swiglu = &swiglu_prod;
+                    s = direct_linear(dw, mlp_gate, f, mlp_down, RT::ValueDType::BF16, h, rows, ctx, stream, d_opts);
+                    if (!s.ok()) return s;
+                } else {
+                    DirectWorkspace::Scope down_scope(ws);
+                    auto prod_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * f);
+                    if (!prod_res.ok()) return prod_res.status();
+                    bf16_t* mlp_prod = prod_res.value();
+                    s = direct_swiglu_bf16(mlp_gate, f, mlp_up, f, mlp_prod, f, rows, f, stream, false);
+                    if (!s.ok()) return s;
+
+                    DirectLinearOptions d_opts{};
+                    const std::uint64_t d_qbytes = direct_activation_quant_workspace_bytes(dw, rows);
+                    if (d_qbytes > 0u) {
+                        auto dws = ws.alloc_bytes(d_qbytes);
+                        if (!dws.ok()) return dws.status();
+                        d_opts.act_quant_workspace = dws.value();
+                        d_opts.act_quant_max_rows = rows;
+                    }
+                    s = direct_linear(dw, mlp_prod, f, mlp_down, RT::ValueDType::BF16, h, rows, ctx, stream, d_opts);
+                    if (!s.ok()) return s;
+                }
+
+                if (i + 1u < num_layers && carried_qkv_codes[0] != nullptr && qkv_exl3_ok(st->layers[i + 1u])) {
+                    const auto& nl = st->layers[i + 1u];
+                    const RT::WeightSlot* nqkv_ws[4] = {
+                        &ctx.weights[nl.q_proj], &ctx.weights[nl.k_proj],
+                        &ctx.weights[nl.v_proj], &ctx.weights[nl.attn_gate_proj]};
+                    s = direct_exl3_post_norm_res_pre_norm_rotate_multi(
+                        ar, h, mlp_down, h, token_hidden, h,
+                        static_cast<const bf16_t*>(ctx.host_parameters[l.post_feedforward_layernorm].device_ptr),
+                        st->post_norm_eps,
+                        static_cast<const bf16_t*>(ctx.host_parameters[nl.input_layernorm].device_ptr),
+                        st->rms_norm_eps, nqkv_ws, carried_qkv_codes, carried_qkv_scales, 4u,
+                        rows, h, h, exl3_scale_stride_bytes, ctx, stream);
+                    if (!s.ok()) return s;
+                    next_qkv_ready = true;
+                } else {
+                    DirectWorkspace::Scope post_scope(ws);
+                    auto post_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+                    if (!post_res.ok()) return post_res.status();
+                    s = direct_rmsnorm(
+                        mlp_down, kernel::RmsNormDataType::BF16,
+                        ctx.host_parameters[l.post_feedforward_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        post_res.value(), kernel::RmsNormDataType::BF16,
+                        rows, h, h, h, h, st->post_norm_eps, stream);
+                    if (!s.ok()) return s;
+                    s = direct_residual_add_bf16(ar, h, post_res.value(), h, token_hidden, h, rows, h, stream);
+                    if (!s.ok()) return s;
+                }
+            }
+
+            for (std::size_t t = 0u; t < st->hidden_taps.size(); ++t) {
+                if (st->hidden_taps[t] == i && rows > 0u) {
+                    void* tap_dst = ctx.external_outputs[4u + t];
+                    if (tap_dst == nullptr) {
+                        return Status::invalid_state("muse_glimmer direct: null hidden tap buffer",
+                                                     __FILE__, __LINE__);
+                    }
+                    const hipError_t cerr = hipMemcpyAsync(
+                        tap_dst, token_hidden,
+                        static_cast<std::size_t>(rows) * h * sizeof(bf16_t),
+                        hipMemcpyDeviceToDevice, stream);
+                    if (cerr != hipSuccess) {
+                        return Status::hip_error("muse_glimmer hidden tap copy",
+                                                 hipGetErrorString(cerr), __FILE__, __LINE__);
+                    }
                 }
             }
         }
@@ -509,6 +787,7 @@ Result<DirectBuildResult> build_direct_forward(
     state->intermediate_size = static_cast<std::uint32_t>(c.intermediate_size);
     state->vocab_size = static_cast<std::uint32_t>(c.vocab_size);
     state->lm_head_rows = w.lm_head.rows;
+    state->max_batch_rows = max_batch_rows;
     state->rms_norm_eps = static_cast<float>(c.rms_norm_eps);
     state->post_norm_eps = static_cast<float>(c.post_norm_eps);
     state->sm_scale = static_cast<float>(c.qk_scale_factor / std::sqrt(static_cast<double>(state->head_dim)));
@@ -565,6 +844,11 @@ Result<DirectBuildResult> build_direct_forward(
         dst.mlp_down_proj = add_weight(l.mlp_down_proj);
         dst.post_feedforward_layernorm = add_param(l.post_feedforward_layernorm);
         dst.sliding_window = c.is_sliding(i) ? static_cast<std::uint32_t>(c.sliding_window) : 0u;
+        if (dst.sliding_window == 0u) {
+            dst.global_layer_index = state->num_global_layers++;
+        } else {
+            dst.global_layer_index = UINT32_MAX;
+        }
         const double theta = c.rope_theta_for(i);
         dst.apply_rope = theta > 0.0;
         dst.rope_theta = static_cast<float>(theta);
@@ -573,6 +857,10 @@ Result<DirectBuildResult> build_direct_forward(
     state->final_norm_param = add_param(w.final_norm);
     state->lm_head_weight = add_weight(w.lm_head);
     state->workspace_bytes = compute_workspace_bytes(*state, out.weights, max_batch_rows, max_output_rows);
+    Status pre_st = preinit_muse_glimmer_decode_megakernel(*state, out.weights, out.parameters);
+    if (!pre_st.ok()) return pre_st;
+    Status pre_vst = preinit_muse_glimmer_verify_megakernel(*state, out.weights, out.parameters);
+    if (!pre_vst.ok()) return pre_vst;
 
     out.hooks.run = &run_muse_glimmer_direct;
     out.hooks.attention_plan_sig = &muse_glimmer_attention_plan_sig;

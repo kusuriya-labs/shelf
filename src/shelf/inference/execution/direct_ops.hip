@@ -1,14 +1,17 @@
 #include <shelf/inference/execution/direct_ops.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
+#include <shelf/inference/execution/exl3_dispatch_decision.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/components/sampling/ja_langmix_guard.h>
 #include <shelf/components/sampling/logit_bias.h>
+#include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/fused/silu_scale.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
 #include <shelf/kernels/optimized/attention/rope.h>
 #include <shelf/kernels/optimized/embedding.h>
 #include <shelf/kernels/optimized/l2_normalize.h>
+#include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/output_gather.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <hip/hip_bf16.h>
@@ -777,6 +780,183 @@ Status direct_linear(
             return Status::unsupported("direct linear: unsupported weight format",
                                        __FILE__, __LINE__);
     }
+}
+
+bool direct_exl3_rb32_eligible(
+    const WeightSlot& weight,
+    uint32_t rows,
+    uint32_t output_row_stride,
+    const HostExecutionContext& ctx) noexcept {
+    if (rows < 64u || weight.format != WeightFormat::Exl3Mul24 ||
+        weight.has_exl3_linear_dense2b() || !exl3_prefill_rb32_weight_ok(weight)) {
+        return false;
+    }
+    if (ctx.exl3_dense == nullptr || ctx.exl3_accum == nullptr ||
+        weight.cols == 0u || weight.rows == 0u ||
+        (weight.cols % 128u) != 0u || (weight.rows % 128u) != 0u ||
+        (output_row_stride % 2u) != 0u || output_row_stride < weight.rows) {
+        return false;
+    }
+    const uint64_t bytes_per_nb = 128ull * static_cast<uint64_t>(weight.cols);
+    const uint32_t max_nbc = static_cast<uint32_t>(
+        std::min<uint64_t>(weight.rows / 128u, ctx.exl3_dense_bytes / bytes_per_nb));
+    if (max_nbc == 0u) return false;
+    return ctx.exl3_accum_bytes >= static_cast<uint64_t>(max_nbc) * 12u;
+}
+
+Status direct_exl3_norm_rotate_multi(
+    const ::shelf::bf16_t* a,
+    uint32_t a_stride,
+    const ::shelf::bf16_t* b,
+    uint32_t b_stride,
+    ::shelf::bf16_t* residual,
+    uint32_t residual_stride,
+    const ::shelf::bf16_t* weight,
+    float eps,
+    const WeightSlot* const* proj_weights,
+    int8_t* const* codes_planes,
+    float* const* scales_planes,
+    uint32_t plane_count,
+    uint32_t rows,
+    uint32_t k,
+    uint32_t code_row_stride_bytes,
+    uint32_t scale_row_stride_bytes,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    if (proj_weights == nullptr || codes_planes == nullptr || scales_planes == nullptr ||
+        plane_count == 0u || plane_count > 4u || ctx.exl3_accum == nullptr) {
+        return Status::invalid_argument("direct exl3 norm rotate multi: invalid args",
+                                        __FILE__, __LINE__);
+    }
+    ::shelf::kernel::Exl3MultiRotatePlane planes[4]{};
+    uint32_t max_ctl_words = 0u;
+    const uint64_t bytes_per_nb = 128ull * static_cast<uint64_t>(k);
+    for (uint32_t p = 0u; p < plane_count; ++p) {
+        const WeightSlot* w = proj_weights[p];
+        if (w == nullptr || w->format != WeightFormat::Exl3Mul24 ||
+            w->payload.exl3.suh == nullptr || codes_planes[p] == nullptr ||
+            scales_planes[p] == nullptr) {
+            return Status::invalid_argument("direct exl3 norm rotate multi: invalid plane",
+                                            __FILE__, __LINE__);
+        }
+        planes[p].suh = static_cast<const uint16_t*>(w->payload.exl3.suh);
+        planes[p].codes = codes_planes[p];
+        planes[p].scales = scales_planes[p];
+        const uint32_t max_nbc = static_cast<uint32_t>(
+            std::min<uint64_t>(w->rows / 128u, ctx.exl3_dense_bytes / bytes_per_nb));
+        max_ctl_words = std::max(max_ctl_words, max_nbc * 3u);
+    }
+    if (max_ctl_words == 0u ||
+        ctx.exl3_accum_bytes < static_cast<uint64_t>(max_ctl_words) * 4u) {
+        return Status::insufficient_memory("direct exl3 norm rotate multi: accum too small",
+                                           __FILE__, __LINE__);
+    }
+    const hipError_t herr = ::shelf::kernel::launch_exl3_norm_rotate_quantize_multi(
+        a, a_stride, b, b_stride, residual, residual_stride, weight, eps,
+        planes, plane_count, rows, k, code_row_stride_bytes, scale_row_stride_bytes,
+        stream, reinterpret_cast<uint32_t*>(ctx.exl3_accum), max_ctl_words,
+        nullptr, 0u, false);
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct exl3 norm rotate multi launch",
+                                 hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    record_physical_launch(1u);
+    record_optimized_op();
+    return Status::make_ok();
+}
+
+Status direct_exl3_post_norm_res_pre_norm_rotate_multi(
+    const ::shelf::bf16_t* a,
+    uint32_t a_stride,
+    const ::shelf::bf16_t* b_raw,
+    uint32_t b_stride,
+    ::shelf::bf16_t* residual,
+    uint32_t residual_stride,
+    const ::shelf::bf16_t* post_weight,
+    float post_eps,
+    const ::shelf::bf16_t* pre_weight,
+    float pre_eps,
+    const WeightSlot* const* proj_weights,
+    int8_t* const* codes_planes,
+    float* const* scales_planes,
+    uint32_t plane_count,
+    uint32_t rows,
+    uint32_t k,
+    uint32_t code_row_stride_bytes,
+    uint32_t scale_row_stride_bytes,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    if (proj_weights == nullptr || codes_planes == nullptr || scales_planes == nullptr ||
+        plane_count == 0u || plane_count > 4u || ctx.exl3_accum == nullptr) {
+        return Status::invalid_argument("direct exl3 post_norm res pre_norm multi: invalid args",
+                                        __FILE__, __LINE__);
+    }
+    ::shelf::kernel::Exl3MultiRotatePlane planes[4]{};
+    uint32_t max_ctl_words = 0u;
+    const uint64_t bytes_per_nb = 128ull * static_cast<uint64_t>(k);
+    for (uint32_t p = 0u; p < plane_count; ++p) {
+        const WeightSlot* w = proj_weights[p];
+        if (w == nullptr || w->format != WeightFormat::Exl3Mul24 ||
+            w->payload.exl3.suh == nullptr || codes_planes[p] == nullptr ||
+            scales_planes[p] == nullptr) {
+            return Status::invalid_argument("direct exl3 post_norm res pre_norm multi: invalid plane",
+                                            __FILE__, __LINE__);
+        }
+        planes[p].suh = static_cast<const uint16_t*>(w->payload.exl3.suh);
+        planes[p].codes = codes_planes[p];
+        planes[p].scales = scales_planes[p];
+        const uint32_t max_nbc = static_cast<uint32_t>(
+            std::min<uint64_t>(w->rows / 128u, ctx.exl3_dense_bytes / bytes_per_nb));
+        max_ctl_words = std::max(max_ctl_words, max_nbc * 3u);
+    }
+    if (max_ctl_words == 0u ||
+        ctx.exl3_accum_bytes < static_cast<uint64_t>(max_ctl_words) * 4u) {
+        return Status::insufficient_memory("direct exl3 post_norm res pre_norm multi: accum too small",
+                                           __FILE__, __LINE__);
+    }
+    const hipError_t herr = ::shelf::kernel::launch_exl3_post_norm_res_pre_norm_rotate_multi(
+        a, a_stride, b_raw, b_stride, residual, residual_stride,
+        post_weight, post_eps, pre_weight, pre_eps,
+        planes, plane_count, rows, k, code_row_stride_bytes, scale_row_stride_bytes,
+        stream, reinterpret_cast<uint32_t*>(ctx.exl3_accum), max_ctl_words);
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct exl3 post_norm res pre_norm multi launch",
+                                 hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    record_physical_launch(1u);
+    record_optimized_op();
+    return Status::make_ok();
+}
+
+Status direct_exl3_rb32_gemm_prequantized(
+    const WeightSlot& weight,
+    const int8_t* codes,
+    const float* scales,
+    uint32_t code_row_stride_bytes,
+    uint32_t scale_row_stride_bytes,
+    ::shelf::bf16_t* output,
+    uint32_t output_row_stride,
+    uint32_t rows,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    void* out_ptr = output + weight.output_col_offset;
+    const hipError_t herr = ::shelf::kernel::launch_exl3_mul24_prefill_8a8_rb32_gemmd(
+        codes, scales, code_row_stride_bytes, scale_row_stride_bytes,
+        static_cast<const uint16_t*>(weight.payload.exl3.codes), weight.payload.exl3.ka,
+        static_cast<int8_t*>(ctx.exl3_dense), reinterpret_cast<uint32_t*>(ctx.exl3_accum),
+        static_cast<const uint16_t*>(weight.payload.exl3.svh), out_ptr, output_row_stride,
+        rows, weight.rows, weight.cols, stream, false, weight.payload.exl3.half_rate,
+        weight.exl3_rate_blocks(), nullptr, false, ctx.exl3_dense_bytes);
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct exl3 rb32 prequantized launch",
+                                 hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    record_physical_launch(1u);
+    record_optimized_op();
+    return Status::make_ok();
 }
 
 bool direct_tp_greedy_argmax_allowed(const HostExecutionContext& ctx) noexcept {

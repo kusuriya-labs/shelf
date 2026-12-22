@@ -1767,6 +1767,549 @@ void attention_paged_prefill_d128_fast(
     }
 }
 
+using whf8_t = _Float16 __attribute__((ext_vector_type(8)));
+using whf2_t = _Float16 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ uint32_t pk_f16x2(float a, float b) {
+    return __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(a, b));
+}
+
+__device__ __forceinline__ uint32_t pk_f16x2_rn(float a, float b) {
+    const whf2_t v = { static_cast<_Float16>(a), static_cast<_Float16>(b) };
+    return __builtin_bit_cast(uint32_t, v);
+}
+
+__device__ __forceinline__ uint32_t bf16x2_to_f16x2(uint32_t w) {
+    return pk_f16x2(
+        __builtin_bit_cast(float, w << 16u),
+        __builtin_bit_cast(float, w & 0xFFFF0000u));
+}
+
+__device__ __forceinline__ whf8_t pack_f16_frag(uint4 u) {
+    return __builtin_bit_cast(whf8_t, u);
+}
+
+__device__ __forceinline__ wf8_t wmma_f16(whf8_t a, whf8_t b, wf8_t c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ float swap16_f(float x) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(
+        __builtin_bit_cast(int, x), __builtin_bit_cast(int, x),
+        0x76543210, static_cast<int>(0xFEDCBA98u), false, false));
+}
+
+__device__ __forceinline__ bool wave_any_b(bool p) {
+    return __ballot(p) != 0ull;
+}
+
+template <bool kMasked>
+struct PrefillGqaF16SharedD128 {
+    static constexpr uint32_t kTileKeys = 32u;
+    static constexpr uint32_t kPitchK = 136u;
+    static constexpr uint32_t kPitchV = 40u;
+    alignas(16) uint16_t s_k[kTileKeys][kPitchK];
+    alignas(16) uint16_t s_v[128u][kPitchV];
+    uint32_t page_bits[kMasked ? kPageBitmapWords : 1u];
+};
+
+template <uint32_t kMode, bool kMasked, uint32_t kGqa>
+__global__ __launch_bounds__(512u, 1) __attribute__((amdgpu_waves_per_eu(8, 8)))
+void attention_paged_prefill_d128_gqa_f16(
+    const PagedAttentionCommonArgs a,
+    const bf16* __restrict__ k_pool,
+    const bf16* __restrict__ v_pool,
+    void* __restrict__ out_base,
+    uint32_t kv_block_start,
+    float* __restrict__ state_max,
+    float* __restrict__ state_sum,
+    uint32_t first_kv_block_start = 0u) {
+    static_assert(kMode == 0u || kMode == 3u);
+    static_assert(kGqa == 1u || kGqa == 2u || kGqa == 4u || kGqa == 8u || kGqa == 16u);
+    constexpr uint32_t kHeadDim = 128u;
+    constexpr uint32_t kNks = 8u;
+    constexpr uint32_t kNwarps = 16u;
+    constexpr uint32_t kBlockQ = (kNwarps * 16u) / kGqa;
+    constexpr uint32_t kPitchV = PrefillGqaF16SharedD128<kMasked>::kPitchV;
+    constexpr float kLog2E = 1.4426950408889634074f;
+    constexpr float kPGrow = 0.0f;
+
+    const uint32_t tile_x = (gridDim.x - 1u) - blockIdx.x;
+    const uint32_t row0 = tile_x * kBlockQ;
+    if (row0 >= a.rows) return;
+
+    const uint32_t rows = min(a.rows - row0, kBlockQ);
+    const uint32_t slot = a.row_sequence_slots[row0];
+    if (slot >= a.max_sequences) return;
+    const uint32_t visible_max = a.row_positions[row0 + rows - 1u] + 1u;
+    const uint64_t cap = static_cast<uint64_t>(a.block_table_stride) * a.page_tokens;
+    if (static_cast<uint64_t>(visible_max) > cap) return;
+
+    uint32_t page_count = 0u;
+    if constexpr (kMode == 3u) {
+        const uint32_t block_end = min(
+            visible_max, kv_block_start + kRotG4PrefillKvBlockTokens);
+        page_count = block_end > kv_block_start
+            ? (block_end - kv_block_start + kPageTokens - 1u) / kPageTokens
+            : 0u;
+        if (page_count == 0u) return;
+    } else {
+        page_count = (visible_max + kPageTokens - 1u) / kPageTokens;
+    }
+
+    const uint32_t* const block_table =
+        a.block_tables + static_cast<size_t>(slot) * a.block_table_stride;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t c = lane & 15u;
+    const uint32_t h = lane >> 4u;
+    const uint32_t kv_head = blockIdx.y;
+
+    __shared__ PrefillGqaF16SharedD128<kMasked> s;
+
+    bool page_filter = false;
+    if constexpr (kMasked) {
+        page_filter = a.block_mask != nullptr && page_count <= kPageBitmapWords * 32u;
+        if (page_filter) {
+            if constexpr (kMode == 3u) {
+                const uint32_t block_end =
+                    min(visible_max, kv_block_start + kRotG4PrefillKvBlockTokens);
+                paged_build_page_bits_range(
+                    a.block_mask, a.mask_stride, a.mask_blocks, a.mask_block_shift,
+                    row0, rows, kv_block_start, block_end, kPageTokens,
+                    kv_block_start / kPageTokens, page_count, kPageBitmapWords,
+                    s.page_bits);
+            } else {
+                paged_build_page_bits(a.block_mask, a.mask_stride, a.mask_block_shift, row0,
+                                      rows, visible_max, kPageTokens, page_count,
+                                      kPageBitmapWords, s.page_bits);
+            }
+            detail::lds_barrier();
+        }
+    }
+
+    const uint32_t row_local = warp * 16u + c;
+    const uint32_t qi = row_local / kGqa;
+    const uint32_t hi = row_local - qi * kGqa;
+    const bool live = qi < rows;
+    const uint32_t q_row = row0 + (live ? qi : (rows - 1u));
+    const uint32_t q_head = kv_head * kGqa + hi;
+    const uint32_t visr = live ? (a.row_positions[q_row] + 1u) : 0u;
+    const uint32_t min_pos_r =
+        (a.sliding_window != 0u && visr > a.sliding_window) ? (visr - a.sliding_window) : 0u;
+
+    const float scale_log2 = a.scale * kLog2E;
+    whf8_t qf[kNks];
+    {
+        const unsigned short* const qp = reinterpret_cast<const unsigned short*>(a.q)
+            + static_cast<size_t>(q_row) * a.q_row_stride
+            + static_cast<size_t>(q_head) * kHeadDim + 8u * h;
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < kNks; ++ks) {
+            const unsigned short* const p = qp + ks * 16u;
+            const uint32_t w0 = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 16u);
+            const uint32_t w1 = static_cast<uint32_t>(p[2]) | (static_cast<uint32_t>(p[3]) << 16u);
+            const uint32_t w2 = static_cast<uint32_t>(p[4]) | (static_cast<uint32_t>(p[5]) << 16u);
+            const uint32_t w3 = static_cast<uint32_t>(p[6]) | (static_cast<uint32_t>(p[7]) << 16u);
+            qf[ks] = pack_f16_frag(make_uint4(
+                bf16x2_to_f16x2(w0),
+                bf16x2_to_f16x2(w1),
+                bf16x2_to_f16x2(w2),
+                bf16x2_to_f16x2(w3)));
+        }
+    }
+
+    float m_ref = -3.0e38f;
+    float l_i = 0.0f;
+    wf8_t acc[kNks];
+    #pragma unroll
+    for (uint32_t dt = 0u; dt < kNks; ++dt) acc[dt] = wf8_t{};
+
+    if constexpr (kMode == 3u) {
+        if (kv_block_start > first_kv_block_start && live) {
+            const size_t st_idx = static_cast<size_t>(q_row) * a.q_heads + q_head;
+            m_ref = state_max[st_idx];
+            l_i = (h == 0u) ? state_sum[st_idx] : 0.0f;
+            const size_t ob = static_cast<size_t>(q_row) * a.output_row_stride
+                + static_cast<size_t>(q_head) * kHeadDim + 8u * h;
+            if (a.output_dtype == PagedAttentionOutputDType::F32) {
+                const float* const of = reinterpret_cast<const float*>(out_base) + ob;
+                #pragma unroll
+                for (uint32_t dt = 0u; dt < kNks; ++dt) {
+                    const float* const op = of + dt * 16u;
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) acc[dt][e] = op[e];
+                }
+            } else {
+                const bf16* const obf = reinterpret_cast<const bf16*>(out_base) + ob;
+                #pragma unroll
+                for (uint32_t dt = 0u; dt < kNks; ++dt) {
+                    const bf16* const op = obf + dt * 16u;
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) acc[dt][e] = __bfloat162float(op[e]);
+                }
+            }
+        }
+    }
+
+    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer;
+    const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
+    const uint32_t row0_vis = a.row_positions[row0] + 1u;
+    const uint32_t min_pos_tile =
+        (a.sliding_window != 0u && row0_vis > a.sliding_window)
+            ? (row0_vis - a.sliding_window)
+            : 0u;
+    const uint32_t page_begin_idx = (kMode == 3u)
+        ? ((min_pos_tile > kv_block_start)
+               ? (((min_pos_tile - kv_block_start) / kPageTokens) & ~1u)
+               : 0u)
+        : ((min_pos_tile / kPageTokens) & ~1u);
+
+    const whf2_t f16_one2 = { static_cast<_Float16>(1.0f), static_cast<_Float16>(1.0f) };
+
+    const uint32_t k_tok = tid >> 4u;
+    const uint32_t k_ch = tid & 15u;
+    const bool k_p1 = k_tok >= 16u;
+    const uint32_t k_t = k_tok & 15u;
+    const uint32_t v_kp = tid & 15u;
+    const uint32_t v_dg = tid >> 4u;
+    const bool v_p1 = v_kp >= 8u;
+    const uint32_t v_t0 = (v_kp & 7u) * 2u;
+
+    bool invalid = false;
+
+    auto fetch_kv_pair = [&](uint32_t p_idx, uint4& kv_out, uint2& vv0_out, uint2& vv1_out,
+                             bool& has_p1_out, uint32_t& ps0_out, uint32_t& ps1_out) -> bool {
+        has_p1_out = (p_idx + 1u) < page_count;
+        const uint32_t page0 = kMode == 3u ? p_idx : block_table[p_idx];
+        const uint32_t page1 = has_p1_out
+            ? (kMode == 3u ? (p_idx + 1u) : block_table[p_idx + 1u])
+            : page0;
+        if constexpr (kMode != 3u) {
+            if (page0 >= a.num_pages || (has_p1_out && page1 >= a.num_pages)) {
+                invalid = true;
+                return false;
+            }
+        }
+        ps0_out = (kMode == 3u ? kv_block_start : 0u) + p_idx * kPageTokens;
+        ps1_out = ps0_out + kPageTokens;
+        uint32_t tok0 = visible_max - ps0_out;
+        if (tok0 > kPageTokens) tok0 = kPageTokens;
+        uint32_t tok1 = has_p1_out ? (visible_max - ps1_out) : 0u;
+        if (tok1 > kPageTokens) tok1 = kPageTokens;
+        const uint64_t pbase0 = kMode == 3u
+            ? static_cast<uint64_t>(p_idx) * kPageTokens * a.elems_per_token
+            : layer_base + static_cast<uint64_t>(page0) * a.elems_per_page;
+        const uint64_t pbase1 = kMode == 3u
+            ? static_cast<uint64_t>(p_idx + 1u) * kPageTokens * a.elems_per_token
+            : layer_base + static_cast<uint64_t>(page1) * a.elems_per_page;
+        kv_out = make_uint4(0u, 0u, 0u, 0u);
+        {
+            const uint32_t lim = k_p1 ? tok1 : tok0;
+            if (k_t < lim) {
+                const uint64_t pb = k_p1 ? pbase1 : pbase0;
+                kv_out = *reinterpret_cast<const uint4*>(
+                    k_pool + pb + head_off + static_cast<size_t>(k_t) * a.elems_per_token + k_ch * 8u);
+            }
+        }
+        vv0_out = make_uint2(0u, 0u);
+        vv1_out = make_uint2(0u, 0u);
+        {
+            const uint32_t lim = v_p1 ? tok1 : tok0;
+            const uint64_t pb = v_p1 ? pbase1 : pbase0;
+            const uint64_t v_base = pb + head_off + v_dg * 4u;
+            if (v_t0 < lim) {
+                vv0_out = *reinterpret_cast<const uint2*>(
+                    v_pool + v_base + static_cast<size_t>(v_t0) * a.elems_per_token);
+            }
+            if (v_t0 + 1u < lim) {
+                vv1_out = *reinterpret_cast<const uint2*>(
+                    v_pool + v_base + static_cast<size_t>(v_t0 + 1u) * a.elems_per_token);
+            }
+        }
+        return true;
+    };
+
+    auto store_kv_pair = [&](const uint4& kv, const uint2& vv0, const uint2& vv1) {
+        const uint4 kh = make_uint4(
+            bf16x2_to_f16x2(kv.x), bf16x2_to_f16x2(kv.y),
+            bf16x2_to_f16x2(kv.z), bf16x2_to_f16x2(kv.w));
+        *reinterpret_cast<uint4*>(&s.s_k[k_tok][k_ch * 8u]) = kh;
+
+        const uint32_t vh00 = bf16x2_to_f16x2(vv0.x);
+        const uint32_t vh01 = bf16x2_to_f16x2(vv0.y);
+        const uint32_t vh10 = bf16x2_to_f16x2(vv1.x);
+        const uint32_t vh11 = bf16x2_to_f16x2(vv1.y);
+        const uint32_t d0 = v_dg * 4u;
+        *reinterpret_cast<uint32_t*>(&s.s_v[d0 + 0u][v_kp * 2u]) =
+            (vh00 & 0xFFFFu) | (vh10 << 16u);
+        *reinterpret_cast<uint32_t*>(&s.s_v[d0 + 1u][v_kp * 2u]) =
+            (vh00 >> 16u) | (vh10 & 0xFFFF0000u);
+        *reinterpret_cast<uint32_t*>(&s.s_v[d0 + 2u][v_kp * 2u]) =
+            (vh01 & 0xFFFFu) | (vh11 << 16u);
+        *reinterpret_cast<uint32_t*>(&s.s_v[d0 + 3u][v_kp * 2u]) =
+            (vh01 >> 16u) | (vh11 & 0xFFFF0000u);
+    };
+
+    uint4 kv_cur = make_uint4(0u, 0u, 0u, 0u);
+    uint2 vv0_cur = make_uint2(0u, 0u);
+    uint2 vv1_cur = make_uint2(0u, 0u);
+    bool has_p1_cur = false;
+    uint32_t ps0_cur = 0u, ps1_cur = 0u;
+    if constexpr (!kMasked) {
+        if (page_begin_idx < page_count) {
+            fetch_kv_pair(page_begin_idx, kv_cur, vv0_cur, vv1_cur, has_p1_cur, ps0_cur, ps1_cur);
+        }
+    }
+
+    for (uint32_t page_index = page_begin_idx; page_index < page_count && !invalid; page_index += 2u) {
+        bool has_p1 = has_p1_cur;
+        uint32_t page_start0 = ps0_cur;
+        uint32_t page_start1 = ps1_cur;
+        if constexpr (kMasked) {
+            if (page_filter) {
+                const bool sel0 = paged_page_selected(s.page_bits, page_index);
+                const bool sel1 = ((page_index + 1u) < page_count) && paged_page_selected(s.page_bits, page_index + 1u);
+                if (!sel0 && !sel1) continue;
+            }
+            if (!fetch_kv_pair(page_index, kv_cur, vv0_cur, vv1_cur, has_p1, page_start0, page_start1)) {
+                break;
+            }
+        }
+        store_kv_pair(kv_cur, vv0_cur, vv1_cur);
+        detail::lds_barrier();
+
+        uint4 kv_nxt = make_uint4(0u, 0u, 0u, 0u);
+        uint2 vv0_nxt = make_uint2(0u, 0u);
+        uint2 vv1_nxt = make_uint2(0u, 0u);
+        bool has_p1_nxt = false;
+        uint32_t ps0_nxt = 0u, ps1_nxt = 0u;
+        if constexpr (!kMasked) {
+            if (page_index + 2u < page_count) {
+                fetch_kv_pair(page_index + 2u, kv_nxt, vv0_nxt, vv1_nxt, has_p1_nxt, ps0_nxt, ps1_nxt);
+            }
+        }
+
+        #pragma unroll
+        for (uint32_t mt = 0u; mt < 2u; ++mt) {
+            if (mt == 1u && !has_p1) break;
+            wf8_t sc = wf8_t{};
+            const uint16_t* const krow = &s.s_k[mt * 16u + c][8u * h];
+            #pragma unroll
+            for (uint32_t g = 0u; g < kNks; g += 4u) {
+                whf8_t kb[4];
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    kb[j] = pack_f16_frag(*reinterpret_cast<const uint4*>(krow + (g + j) * 16u));
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    sc = wmma_f16(kb[j], qf[g + j], sc);
+                }
+            }
+
+            const uint32_t kbase = (mt == 0u ? page_start0 : page_start1) + 8u * h;
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) sc[e] *= scale_log2;
+
+            if (kMasked || wave_any_b(kbase + 7u >= visr) ||
+                (a.sliding_window != 0u && wave_any_b(kbase < min_pos_r))) {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    const uint32_t kk = kbase + e;
+                    bool ok = kk < visr && kk >= min_pos_r;
+                    if constexpr (kMasked) {
+                        ok = ok && paged_token_visible(
+                            a.block_mask, a.mask_stride, a.mask_blocks,
+                            a.mask_block_shift, q_row, kk);
+                    }
+                    if (!ok) sc[e] = -INFINITY;
+                }
+            }
+
+            float smax = sc[0];
+            #pragma unroll
+            for (uint32_t e = 1u; e < 8u; ++e) smax = fmaxf(smax, sc[e]);
+            const float rmax = fmaxf(smax, swap16_f(smax));
+            const bool row_grow = live && (rmax > m_ref + kPGrow);
+            if (wave_any_b(row_grow)) {
+                const float m_new = row_grow ? fmaxf(fmaxf(m_ref, rmax), -3.0e38f) : m_ref;
+                const float alpha = fast_exp2(m_ref - m_new);
+                #pragma unroll
+                for (uint32_t dt = 0u; dt < kNks; ++dt) {
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) acc[dt][e] *= alpha;
+                }
+                l_i *= alpha;
+                m_ref = m_new;
+            }
+
+            uint32_t pw[4];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                pw[e] = pk_f16x2_rn(fast_exp2(sc[2u * e] - m_ref), fast_exp2(sc[2u * e + 1u] - m_ref));
+                l_i = __builtin_amdgcn_fdot2(__builtin_bit_cast(whf2_t, pw[e]), f16_one2, l_i, false);
+            }
+            const whf8_t p16 = pack_f16_frag(make_uint4(pw[0], pw[1], pw[2], pw[3]));
+
+            const uint16_t* const vbase = &s.s_v[c][mt * 16u + 8u * h];
+            #pragma unroll
+            for (uint32_t g = 0u; g < kNks; g += 4u) {
+                whf8_t vb[4];
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    vb[j] = pack_f16_frag(
+                        *reinterpret_cast<const uint4*>(vbase + (g + j) * 16u * kPitchV));
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    acc[g + j] = wmma_f16(vb[j], p16, acc[g + j]);
+                }
+            }
+        }
+
+        if constexpr (!kMasked) {
+            kv_cur = kv_nxt;
+            vv0_cur = vv0_nxt;
+            vv1_cur = vv1_nxt;
+            has_p1_cur = has_p1_nxt;
+            ps0_cur = ps0_nxt;
+            ps1_cur = ps1_nxt;
+        }
+        detail::lds_barrier();
+    }
+
+    if (invalid || !live) return;
+
+    l_i += swap16_f(l_i);
+    const bool final_block = (kMode != 3u) ||
+        (kv_block_start + kRotG4PrefillKvBlockTokens >= visible_max);
+    if constexpr (kMode == 3u) {
+        if (!final_block && h == 0u) {
+            const size_t st_idx = static_cast<size_t>(q_row) * a.q_heads + q_head;
+            state_max[st_idx] = m_ref;
+            state_sum[st_idx] = l_i;
+        }
+    }
+
+    const float inv_l = final_block ? (l_i > 0.0f ? (1.0f / l_i) : 0.0f) : 1.0f;
+    if (final_block && inv_l == 0.0f) {
+        const size_t ob = static_cast<size_t>(q_row) * a.output_row_stride
+            + static_cast<size_t>(q_head) * kHeadDim + 8u * h;
+        if (a.output_dtype == PagedAttentionOutputDType::F32) {
+            float* const of = reinterpret_cast<float*>(out_base) + ob;
+            #pragma unroll
+            for (uint32_t dt = 0u; dt < kNks; ++dt) {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) of[dt * 16u + e] = 0.0f;
+            }
+        } else {
+            bf16* const obf = reinterpret_cast<bf16*>(out_base) + ob;
+            #pragma unroll
+            for (uint32_t dt = 0u; dt < kNks; ++dt) {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) obf[dt * 16u + e] = __float2bfloat16(0.0f);
+            }
+        }
+        return;
+    }
+
+    const size_t ob = static_cast<size_t>(q_row) * a.output_row_stride
+        + static_cast<size_t>(q_head) * kHeadDim + 8u * h;
+    if (a.output_dtype == PagedAttentionOutputDType::F32) {
+        float* const of = reinterpret_cast<float*>(out_base) + ob;
+        const bool vec_ok = (a.output_row_stride & 3u) == 0u &&
+            (reinterpret_cast<uintptr_t>(out_base) & 15u) == 0u;
+        #pragma unroll
+        for (uint32_t dt = 0u; dt < kNks; ++dt) {
+            float o[8];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) o[e] = acc[dt][e] * inv_l;
+            if (vec_ok) {
+                *reinterpret_cast<float4*>(of + dt * 16u + 0u) = make_float4(o[0], o[1], o[2], o[3]);
+                *reinterpret_cast<float4*>(of + dt * 16u + 4u) = make_float4(o[4], o[5], o[6], o[7]);
+            } else {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) of[dt * 16u + e] = o[e];
+            }
+        }
+    } else {
+        uint16_t* const obf = reinterpret_cast<uint16_t*>(out_base) + ob;
+        const bool vec_ok = (a.output_row_stride & 7u) == 0u &&
+            (reinterpret_cast<uintptr_t>(out_base) & 15u) == 0u;
+        #pragma unroll
+        for (uint32_t dt = 0u; dt < kNks; ++dt) {
+            uint32_t pw[4];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) {
+                const uint16_t b0 = __builtin_bit_cast(uint16_t, __float2bfloat16(acc[dt][2u * e] * inv_l));
+                const uint16_t b1 = __builtin_bit_cast(uint16_t, __float2bfloat16(acc[dt][2u * e + 1u] * inv_l));
+                pw[e] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16u);
+            }
+            if (vec_ok) {
+                *reinterpret_cast<uint4*>(obf + dt * 16u) = make_uint4(pw[0], pw[1], pw[2], pw[3]);
+            } else {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 4u; ++e) {
+                    obf[dt * 16u + 2u * e] = static_cast<uint16_t>(pw[e] & 0xFFFFu);
+                    obf[dt * 16u + 2u * e + 1u] = static_cast<uint16_t>(pw[e] >> 16u);
+                }
+            }
+        }
+    }
+}
+
+template <uint32_t kMode>
+bool try_launch_d128_gqa_f16(
+    const PagedAttentionCommonArgs& common,
+    const bf16* k_pool,
+    const bf16* v_pool,
+    void* out_base,
+    uint32_t kv_block_start,
+    float* state_max,
+    float* state_sum,
+    uint32_t first_kv_block_start,
+    hipStream_t stream) {
+    if (common.head_dim != 128u || common.rows < 64u) return false;
+    if constexpr (kMode == 0u) {
+        if ((common.elems_per_page % 8u) != 0u ||
+            (common.elems_per_layer % 8u) != 0u ||
+            (common.elems_per_token % 8u) != 0u ||
+            (reinterpret_cast<uintptr_t>(k_pool) & 15u) != 0u ||
+            (reinterpret_cast<uintptr_t>(v_pool) & 15u) != 0u) {
+            return false;
+        }
+    }
+    const uint32_t q_per_kv = common.q_heads / common.kv_heads;
+    const bool masked = common.block_mask != nullptr;
+    auto go = [&]<uint32_t kGqa>() {
+        constexpr uint32_t kBlockQ = 256u / kGqa;
+        const uint32_t tiles = (common.rows + kBlockQ - 1u) / kBlockQ;
+        const dim3 grid(tiles, common.kv_heads);
+        if (!masked) {
+            attention_paged_prefill_d128_gqa_f16<kMode, false, kGqa><<<grid, 512u, 0, stream>>>(
+                common, k_pool, v_pool, out_base, kv_block_start, state_max, state_sum,
+                first_kv_block_start);
+        } else {
+            attention_paged_prefill_d128_gqa_f16<kMode, true, kGqa><<<grid, 512u, 0, stream>>>(
+                common, k_pool, v_pool, out_base, kv_block_start, state_max, state_sum,
+                first_kv_block_start);
+        }
+    };
+    switch (q_per_kv) {
+        case 16u: go.template operator()<16u>(); return true;
+        case 8u:  go.template operator()<8u>();  return true;
+        case 4u:  go.template operator()<4u>();  return true;
+        case 2u:  go.template operator()<2u>();  return true;
+        case 1u:  go.template operator()<1u>();  return true;
+        default: return false;
+    }
+}
+
 } }  // namespace v_prefill_bf16
 
 namespace { namespace v_prefill_rotg4 {
@@ -1896,6 +2439,459 @@ void attention_paged_prefill_rotg4_unpack_block(
     }
 }
 
+__global__ __launch_bounds__(32)
+void attention_paged_prefill_rotg4_unpack_compact_d128(
+    const PagedAttentionCommonArgs a,
+    const uint8_t* k_code_pool,
+    const uint8_t* v_code_pool,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat rotg4_format,
+    const uint32_t* selected_pages,
+    const uint32_t* d_selected_count,
+    uint32_t batch_base_page,
+    bf16* k_scratch,
+    bf16* v_scratch,
+    const uint8_t* k_host_pool,
+    const uint8_t* v_host_pool,
+    uint32_t vram_num_pages,
+    uint32_t host_num_pages) {
+    constexpr uint32_t kDim = 128u;
+    constexpr uint32_t kElems = kDim / 32u;
+    const uint32_t total_selected = *d_selected_count;
+    if (batch_base_page >= total_selected) return;
+
+    const uint32_t lane = threadIdx.x;
+    const uint32_t token = blockIdx.x / a.kv_heads;
+    const uint32_t kv_head = blockIdx.x % a.kv_heads;
+    const uint32_t local_page_idx = token / kPageTokens;
+    const uint32_t page_offset = token % kPageTokens;
+    const uint32_t compact_idx = batch_base_page + local_page_idx;
+
+    const uint32_t slot = a.row_sequence_slots[0];
+    const uint32_t visible = a.row_positions[a.rows - 1u] + 1u;
+    bool active = compact_idx < total_selected && slot < a.max_sequences;
+    uint32_t logical_page = 0u;
+    uint32_t position = 0u;
+    uint32_t page = 0u;
+    if (active) {
+        logical_page = selected_pages[compact_idx];
+        position = logical_page * kPageTokens + page_offset;
+        if (position >= visible || logical_page >= a.block_table_stride) {
+            active = false;
+        } else {
+            page = a.block_tables[static_cast<size_t>(slot) * a.block_table_stride + logical_page];
+            active = page < a.num_pages;
+        }
+    }
+
+    const uint32_t dimension_base = lane * kElems;
+    float kval[kElems]{};
+    float vval[kElems]{};
+    if (active) {
+        const uint32_t sid =
+            (rotg4_format.sink_tokens > 0u && position < rotg4_format.sink_tokens &&
+             page_sink_ids != nullptr && sink_slots > 0u &&
+             page_offset < sink_slot_tokens)
+                ? page_sink_ids[page]
+                : 0xFFFFFFFFu;
+        if (sid < sink_slots && k_sink_pool != nullptr && v_sink_pool != nullptr) {
+            const uint64_t sink_elems_tok = static_cast<uint64_t>(a.kv_heads) * kDim;
+            const uint64_t sink_elems_slot =
+                static_cast<uint64_t>(sink_slot_tokens) * sink_elems_tok;
+            const uint64_t sink_elems_layer =
+                static_cast<uint64_t>(sink_slots) * sink_elems_slot;
+            const uint64_t soff =
+                static_cast<uint64_t>(a.layer) * sink_elems_layer +
+                static_cast<uint64_t>(sid) * sink_elems_slot +
+                static_cast<uint64_t>(page_offset) * sink_elems_tok +
+                static_cast<uint64_t>(kv_head) * kDim + dimension_base;
+            #pragma unroll
+            for (uint32_t e = 0u; e < kElems; ++e) {
+                kval[e] = __half2float(__ushort_as_half(k_sink_pool[soff + e]));
+                vval[e] = __half2float(__ushort_as_half(v_sink_pool[soff + e]));
+            }
+        } else {
+            const uint32_t k_slot_bytes = rotg4_k_slot_bytes(rotg4_format, kDim);
+            const uint32_t v_slot_bytes = rotg4_v_slot_bytes(rotg4_format, kDim);
+            const uint32_t vram_pages =
+                vram_num_pages != 0u ? vram_num_pages : a.num_pages;
+            const bool is_host = (k_host_pool != nullptr && v_host_pool != nullptr &&
+                                  page >= vram_pages);
+            const uint32_t local_page = is_host ? (page - vram_pages) : page;
+            const uint32_t stride_pages = is_host ? host_num_pages : vram_pages;
+            const uint64_t vectors_per_layer =
+                static_cast<uint64_t>(stride_pages) * kPageTokens * a.kv_heads;
+            const uint64_t vector =
+                static_cast<uint64_t>(a.layer) * vectors_per_layer +
+                (static_cast<uint64_t>(local_page) * kPageTokens + page_offset) * a.kv_heads +
+                kv_head;
+            detail::rotg4::decode_rotg4_128_rot4(
+                (is_host ? k_host_pool : k_code_pool) + vector * k_slot_bytes,
+                rotg4_format.k_bits, lane, kval);
+            detail::rotg4::decode_rotg4_128_rot4(
+                (is_host ? v_host_pool : v_code_pool) + vector * v_slot_bytes,
+                rotg4_format.v_bits, lane, vval);
+        }
+        detail::rotg4::wht128_warp(kval, lane);
+        detail::rotg4::wht128_warp(vval, lane);
+    }
+
+    const size_t output =
+        (static_cast<size_t>(token) * a.kv_heads + kv_head) * kDim + dimension_base;
+    #pragma unroll
+    for (uint32_t e = 0u; e < kElems; ++e) {
+        const uint32_t dimension = dimension_base + e;
+        k_scratch[output + e] = active
+            ? __float2bfloat16(kval[e] * detail::rotg4::sign_of(dimension, detail::rotg4::kSaltKQ))
+            : __float2bfloat16(0.0f);
+        v_scratch[output + e] = active
+            ? __float2bfloat16(vval[e] * detail::rotg4::sign_of(dimension, detail::rotg4::kSaltVO))
+            : __float2bfloat16(0.0f);
+    }
+}
+
+template <uint32_t kMode>
+__global__ __launch_bounds__(128u, 2)
+void attention_paged_prefill_d128_fast_compact(
+    const PagedAttentionCommonArgs a,
+    const bf16* k_pool,
+    const bf16* v_pool,
+    void* out_base,
+    const uint32_t* selected_pages,
+    const uint32_t* d_selected_count,
+    const uint32_t* tile_compact_bits,
+    uint32_t tile_compact_words,
+    uint32_t batch_base_page,
+    float* state_max,
+    float* state_sum) {
+    static_assert(kMode == 0u || kMode == 3u);
+    constexpr uint32_t kHeadDim = 128u;
+    constexpr uint32_t kTileRows = 64u;
+    constexpr uint32_t kKsPerWarp = 8u;
+    constexpr uint32_t kOFrags = 8u;
+    constexpr uint32_t kBatchPages = kRotG4PrefillKvBlockTokens / kPageTokens;
+    constexpr uint32_t kPitchK = PrefillFastSharedD128<false>::kPitchK;
+    constexpr uint32_t kPitchV = PrefillFastSharedD128<false>::kPitchV;
+    constexpr uint32_t kPitchP = PrefillFastSharedD128<false>::kPitchP;
+    constexpr float kLog2E = 1.4426950408889634074f;
+
+    const uint32_t total_selected = *d_selected_count;
+    if (total_selected == 0u || batch_base_page >= total_selected) return;
+
+    const uint32_t q_heads = a.q_heads;
+    const uint32_t kv_heads = a.kv_heads;
+    const uint32_t q_per_kv = q_heads / kv_heads;
+    const float scale_log2 = a.scale * kLog2E;
+
+    const uint32_t tile_x = (gridDim.x - 1u) - blockIdx.x;
+    const uint32_t row0 = tile_x * kTileRows;
+    if (row0 >= a.rows) return;
+
+    const uint32_t rows = min(a.rows - row0, kTileRows);
+    const uint32_t slot = a.row_sequence_slots[row0];
+    if (slot >= a.max_sequences) return;
+    const uint32_t visible_max = a.row_positions[row0 + rows - 1u] + 1u;
+    const uint64_t cap = static_cast<uint64_t>(a.block_table_stride) * a.page_tokens;
+    if (static_cast<uint64_t>(visible_max) > cap) return;
+
+    const uint32_t page_count = (kMode == 3u)
+        ? min(total_selected - batch_base_page, kBatchPages)
+        : total_selected;
+    if (page_count == 0u) return;
+
+    const uint32_t* block_table =
+        a.block_tables + static_cast<size_t>(slot) * a.block_table_stride;
+    const uint32_t* tile_bits =
+        tile_compact_bits != nullptr
+            ? (tile_compact_bits + static_cast<size_t>(tile_x) * tile_compact_words)
+            : nullptr;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t hi = lane >> 4u;
+    const uint32_t lo = lane & 15u;
+    const uint32_t q_head = blockIdx.y;
+    const uint32_t kv_head = q_head / q_per_kv;
+
+    __shared__ PrefillFastSharedD128<false> s;
+
+    if (tid < kTileRows) {
+        s.vis[tid] = (tid < rows) ? (a.row_positions[row0 + tid] + 1u) : 0u;
+        if constexpr (kMode == 3u) {
+            if (batch_base_page > 0u && tid < rows) {
+                const size_t state = static_cast<size_t>(row0 + tid) * q_heads + q_head;
+                s.row_m[tid] = state_max[state];
+                s.row_l[tid] = state_sum[state];
+            } else {
+                s.row_m[tid] = -FLT_MAX;
+                s.row_l[tid] = 0.0f;
+            }
+        } else {
+            s.row_m[tid] = -FLT_MAX;
+            s.row_l[tid] = 0.0f;
+        }
+    }
+    detail::lds_barrier();
+
+    const uint32_t r_base = warp * 16u + 8u * hi;
+
+    wf8_t oacc[kOFrags];
+    #pragma unroll
+    for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+        oacc[nt] = wf8_t{};
+    }
+    if constexpr (kMode == 3u) {
+        if (batch_base_page > 0u) {
+            if (a.output_dtype == PagedAttentionOutputDType::F32) {
+                const float* out_f32 = reinterpret_cast<const float*>(out_base);
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+                    const uint32_t dim = nt * 16u + lo;
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const uint32_t r = r_base + e;
+                        if (r < rows) {
+                            const size_t o = static_cast<size_t>(row0 + r) * a.output_row_stride +
+                                static_cast<size_t>(q_head) * kHeadDim + dim;
+                            oacc[nt][e] = out_f32[o];
+                        }
+                    }
+                }
+            } else {
+                const bf16* out_bf16 = reinterpret_cast<const bf16*>(out_base);
+                #pragma unroll
+                for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+                    const uint32_t dim = nt * 16u + lo;
+                    #pragma unroll
+                    for (uint32_t e = 0u; e < 8u; ++e) {
+                        const uint32_t r = r_base + e;
+                        if (r < rows) {
+                            const size_t o = static_cast<size_t>(row0 + r) * a.output_row_stride +
+                                static_cast<size_t>(q_head) * kHeadDim + dim;
+                            oacc[nt][e] = __bfloat162float(out_bf16[o]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const uint32_t q_local_row = warp * 16u + lo;
+    const uint32_t q_row_clamped = q_local_row < rows ? row0 + q_local_row : row0;
+    const unsigned short* q_row_ptr = reinterpret_cast<const unsigned short*>(a.q)
+        + static_cast<size_t>(q_row_clamped) * a.q_row_stride
+        + static_cast<size_t>(q_head) * kHeadDim
+        + 4u * hi;
+
+    wbf8_t q_frag[kKsPerWarp];
+    #pragma unroll
+    for (uint32_t ks = 0u; ks < kKsPerWarp; ++ks) {
+        const unsigned short* p = q_row_ptr + ks * 16u;
+        q_frag[ks] = pack_frag(
+            *reinterpret_cast<const uint2*>(p),
+            *reinterpret_cast<const uint2*>(p + 8u));
+    }
+
+    const uint64_t layer_base = static_cast<uint64_t>(a.layer) * a.elems_per_layer;
+    const uint64_t head_off = static_cast<uint64_t>(kv_head) * kHeadDim;
+    bool invalid = false;
+
+    for (uint32_t page_index = 0u; page_index < page_count; page_index += 2u) {
+        const bool has_p1 = (page_index + 1u) < page_count;
+        const uint32_t c0 = batch_base_page + page_index;
+        const uint32_t c1 = c0 + 1u;
+        const bool sel0 = tile_bits == nullptr ||
+            (((tile_bits[c0 >> 5u] >> (c0 & 31u)) & 1u) != 0u);
+        const bool sel1 = has_p1 && (tile_bits == nullptr ||
+            (((tile_bits[c1 >> 5u] >> (c1 & 31u)) & 1u) != 0u));
+        if (!sel0 && !sel1) continue;
+
+        const uint32_t lp0 = selected_pages[c0];
+        const uint32_t lp1 = has_p1 ? selected_pages[c1] : lp0;
+        const uint32_t page_start0 = lp0 * kPageTokens;
+        const uint32_t page_start1 = lp1 * kPageTokens;
+
+        uint32_t page0 = page_index;
+        uint32_t page1 = page_index + 1u;
+        if constexpr (kMode == 0u) {
+            if (sel0) {
+                if (lp0 >= a.block_table_stride) { invalid = true; break; }
+                page0 = block_table[lp0];
+                if (page0 >= a.num_pages) { invalid = true; break; }
+            }
+            if (sel1) {
+                if (lp1 >= a.block_table_stride) { invalid = true; break; }
+                page1 = block_table[lp1];
+                if (page1 >= a.num_pages) { invalid = true; break; }
+            }
+        }
+
+        const uint32_t tok0 = (sel0 && page_start0 < visible_max)
+            ? min(visible_max - page_start0, kPageTokens)
+            : 0u;
+        const uint32_t tok1 = (sel1 && page_start1 < visible_max)
+            ? min(visible_max - page_start1, kPageTokens)
+            : 0u;
+        if (tok0 == 0u && tok1 == 0u) continue;
+
+        const uint64_t pbase0 = kMode == 3u
+            ? static_cast<uint64_t>(page_index) * kPageTokens * a.elems_per_token
+            : layer_base + static_cast<uint64_t>(page0) * a.elems_per_page;
+        const uint64_t pbase1 = kMode == 3u
+            ? static_cast<uint64_t>(page_index + 1u) * kPageTokens * a.elems_per_token
+            : layer_base + static_cast<uint64_t>(page1) * a.elems_per_page;
+
+        for (uint32_t step = 0u; step < 4u; ++step) {
+            const uint32_t idx = step * 128u + tid;
+            const uint32_t tok = idx >> 4u;
+            const uint32_t c = idx & 15u;
+            const bool p1 = tok >= 16u;
+            const uint32_t t = tok & 15u;
+            const uint32_t lim = p1 ? tok1 : tok0;
+            uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+            uint4 vv = make_uint4(0u, 0u, 0u, 0u);
+            if (t < lim) {
+                const uint64_t pb = p1 ? pbase1 : pbase0;
+                const size_t off = static_cast<size_t>(t) * a.elems_per_token + c * 8u;
+                kv = *reinterpret_cast<const uint4*>(k_pool + pb + head_off + off);
+                vv = *reinterpret_cast<const uint4*>(v_pool + pb + head_off + off);
+            }
+            *reinterpret_cast<uint4*>(&s.k_page[tok][c * 8u]) = kv;
+            const uint32_t d0 = c * 8u;
+            s.v_page[d0 + 0u][tok] = static_cast<unsigned short>(vv.x & 0xFFFFu);
+            s.v_page[d0 + 1u][tok] = static_cast<unsigned short>(vv.x >> 16u);
+            s.v_page[d0 + 2u][tok] = static_cast<unsigned short>(vv.y & 0xFFFFu);
+            s.v_page[d0 + 3u][tok] = static_cast<unsigned short>(vv.y >> 16u);
+            s.v_page[d0 + 4u][tok] = static_cast<unsigned short>(vv.z & 0xFFFFu);
+            s.v_page[d0 + 5u][tok] = static_cast<unsigned short>(vv.z >> 16u);
+            s.v_page[d0 + 6u][tok] = static_cast<unsigned short>(vv.w & 0xFFFFu);
+            s.v_page[d0 + 7u][tok] = static_cast<unsigned short>(vv.w >> 16u);
+            asm volatile("");
+        }
+        detail::lds_barrier();
+
+        wf8_t sc0 = wf8_t{};
+        wf8_t sc1 = wf8_t{};
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < kKsPerWarp; ++ks) {
+            const wbf8_t fk0 = frag_nk(&s.k_page[0][0], kPitchK, 0u, ks * 16u, lane);
+            const wbf8_t fk1 = frag_nk(&s.k_page[16][0], kPitchK, 0u, ks * 16u, lane);
+            sc0 = wmma_bf16(q_frag[ks], fk0, sc0);
+            sc1 = wmma_bf16(q_frag[ks], fk1, sc1);
+            if ((ks & 1u) == 1u) asm volatile("");
+        }
+
+        const uint32_t t_a = page_start0 + lo;
+        const uint32_t t_b = page_start1 + lo;
+
+        #pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t r = r_base + e;
+            const uint32_t visr = s.vis[r];
+            const bool ok0 = sel0 && (t_a < visr);
+            const bool ok1 = sel1 && (t_b < visr);
+            const float f0 = ok0 ? (sc0[e] * scale_log2) : -FLT_MAX;
+            const float f1 = ok1 ? (sc1[e] * scale_log2) : -FLT_MAX;
+            float pmax = fmaxf(f0, f1);
+            pmax = fmaxf(pmax, lane_xor1_f(pmax));
+            pmax = fmaxf(pmax, lane_xor2_f(pmax));
+            pmax = fmaxf(pmax, lane_xor4_f(pmax));
+            pmax = fmaxf(pmax, lane_xor8_f(pmax));
+            const float m_old = s.row_m[r];
+            const float m_new = fmaxf(m_old, pmax);
+            const float al = (m_old == m_new) ? 1.0f : fast_exp2(m_old - m_new);
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kOFrags; ++nt) oacc[nt][e] *= al;
+            const float p0v = ok0 ? fast_exp2(f0 - m_new) : 0.0f;
+            const float p1v = ok1 ? fast_exp2(f1 - m_new) : 0.0f;
+            float psum = p0v + p1v;
+            psum += lane_xor1_f(psum);
+            psum += lane_xor2_f(psum);
+            psum += lane_xor4_f(psum);
+            psum += lane_xor8_f(psum);
+            if (lo == 0u) {
+                s.row_m[r] = m_new;
+                s.row_l[r] = s.row_l[r] * al + psum;
+            }
+            const unsigned short p0hi = f2bf(p0v);
+            const unsigned short p0lo = f2bf(p0v - __bfloat162float(__ushort_as_bfloat16(p0hi)));
+            const unsigned short p1hi = f2bf(p1v);
+            const unsigned short p1lo = f2bf(p1v - __bfloat162float(__ushort_as_bfloat16(p1hi)));
+            const uint32_t rl = 8u * hi + e;
+            s.p_tile[warp][rl][lo] = p0hi;
+            s.p_tile_lo[warp][rl][lo] = p0lo;
+            s.p_tile[warp][rl][16u + lo] = p1hi;
+            s.p_tile_lo[warp][rl][16u + lo] = p1lo;
+        }
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+
+        {
+            const wbf8_t fa0 = frag_nk(&s.p_tile[warp][0][0], kPitchP, 0u, 0u, lane);
+            const wbf8_t fa0_lo = frag_nk(&s.p_tile_lo[warp][0][0], kPitchP, 0u, 0u, lane);
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+                const wbf8_t fb0 = frag_nk(&s.v_page[0][0], kPitchV, nt * 16u, 0u, lane);
+                oacc[nt] = wmma_bf16(fa0, fb0, oacc[nt]);
+                oacc[nt] = wmma_bf16(fa0_lo, fb0, oacc[nt]);
+                if ((nt & 1u) == 1u) asm volatile("");
+            }
+        }
+        {
+            const wbf8_t fa1 = frag_nk(&s.p_tile[warp][0][0], kPitchP, 0u, 16u, lane);
+            const wbf8_t fa1_lo = frag_nk(&s.p_tile_lo[warp][0][0], kPitchP, 0u, 16u, lane);
+            #pragma unroll
+            for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+                const wbf8_t fb1 = frag_nk(&s.v_page[0][0], kPitchV, nt * 16u, 16u, lane);
+                oacc[nt] = wmma_bf16(fa1, fb1, oacc[nt]);
+                oacc[nt] = wmma_bf16(fa1_lo, fb1, oacc[nt]);
+                if ((nt & 1u) == 1u) asm volatile("");
+            }
+        }
+        detail::lds_barrier();
+    }
+
+    if (invalid) return;
+
+    const bool final_block = (kMode != 3u) || (batch_base_page + kBatchPages >= total_selected);
+    if constexpr (kMode == 3u) {
+        if (!final_block && tid < kTileRows && tid < rows) {
+            const size_t state = static_cast<size_t>(row0 + tid) * q_heads + q_head;
+            state_max[state] = s.row_m[tid];
+            state_sum[state] = s.row_l[tid];
+        }
+    }
+
+    float inv_l[8];
+    #pragma unroll
+    for (uint32_t e = 0u; e < 8u; ++e) {
+        const float l = s.row_l[r_base + e];
+        inv_l[e] = final_block ? (l > 0.0f ? (1.0f / l) : 0.0f) : 1.0f;
+    }
+
+    #pragma unroll
+    for (uint32_t nt = 0u; nt < kOFrags; ++nt) {
+        const uint32_t dim = nt * 16u + lo;
+        #pragma unroll
+        for (uint32_t e = 0u; e < 8u; ++e) {
+            const uint32_t r = r_base + e;
+            if (r < rows && (!final_block || inv_l[e] > 0.0f)) {
+                const float v = oacc[nt][e] * inv_l[e];
+                const size_t o = static_cast<size_t>(row0 + r) * a.output_row_stride
+                    + static_cast<size_t>(q_head) * kHeadDim + dim;
+                if (a.output_dtype == PagedAttentionOutputDType::F32)
+                    reinterpret_cast<float*>(out_base)[o] = v;
+                else
+                    reinterpret_cast<bf16*>(out_base)[o] = __float2bfloat16(v);
+            }
+        }
+    }
+}
+
 } }  // namespace v_prefill_rotg4
 
 extern "C" __global__ __launch_bounds__(kPagedAttentionPrefillBlock)
@@ -1949,6 +2945,10 @@ hipError_t launch_attention_paged_prefill_bf16(
                     reinterpret_cast<const bf16*>(v_pool), common.output,
                     0u, nullptr, nullptr);
         }
+    } else if (try_launch_d128_gqa_f16<0u>(
+                   common, reinterpret_cast<const bf16*>(k_pool),
+                   reinterpret_cast<const bf16*>(v_pool), common.output,
+                   0u, nullptr, nullptr, 0u, stream)) {
     } else if (common.rows >= 64u &&
                (common.elems_per_page % 8u) == 0u &&
                (common.elems_per_layer % 8u) == 0u &&
@@ -2094,7 +3094,10 @@ hipError_t launch_attention_paged_prefill_rotg4_splitkv(
                     page_sink_ids, sink_slots, sink_slot_tokens, format,
                     block_start, k_scratch, v_scratch,
                     k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
-            if (use_fast_d128) {
+            if (v_prefill_bf16::try_launch_d128_gqa_f16<3u>(
+                    common, k_scratch, v_scratch, common.output, block_start,
+                    state_max, state_sum, start_block, stream)) {
+            } else if (use_fast_d128) {
                 if (!masked) {
                     v_prefill_bf16::attention_paged_prefill_d128_fast<3u, false>
                         <<<grid128, 128u, 0, stream>>>(
@@ -2688,6 +3691,112 @@ hipError_t launch_attention_paged_prefill_fp8_e4m3(
     } else {
         launch.operator()<256u>();
     }
+    return hipGetLastError();
+}
+
+hipError_t
+launch_attention_paged_prefill_rotg4_sparse_d128(
+    const PagedAttentionCommonArgs& common,
+    const uint8_t* k_pool,
+    const uint8_t* v_pool,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat format,
+    const uint32_t* selected_pages,
+    const uint32_t* d_selected_count,
+    const uint32_t* tile_compact_bits,
+    uint32_t tile_compact_words,
+    uint32_t max_selected_pages,
+    void* scratch,
+    uint64_t scratch_bytes,
+    hipStream_t stream,
+    const uint8_t* k_host_pool,
+    const uint8_t* v_host_pool,
+    uint32_t vram_num_pages,
+    uint32_t host_num_pages) {
+    if (common.rows == 0u || common.head_dim != 128u ||
+        common.page_tokens != v_prefill_bf16::kPageTokens ||
+        common.q_heads == 0u || common.kv_heads == 0u ||
+        common.q_heads % common.kv_heads != 0u ||
+        common.block_table_stride == 0u || common.num_pages == 0u ||
+        common.q == nullptr || common.output == nullptr ||
+        common.row_sequence_slots == nullptr || common.row_positions == nullptr ||
+        common.block_tables == nullptr || k_pool == nullptr || v_pool == nullptr ||
+        selected_pages == nullptr || d_selected_count == nullptr ||
+        scratch == nullptr || max_selected_pages == 0u ||
+        !rotg4_format_valid(format)) {
+        return hipErrorInvalidValue;
+    }
+    const uint64_t required = rotg4_prefill_splitkv_scratch_bytes(
+        common.rows, common.q_heads, common.kv_heads, common.head_dim);
+    if (scratch_bytes < required) return hipErrorOutOfMemory;
+
+    const uint64_t decoded_elems =
+        static_cast<uint64_t>(kRotG4PrefillKvBlockTokens) *
+        common.kv_heads * common.head_dim;
+    auto* k_scratch = reinterpret_cast<v_prefill_bf16::bf16*>(scratch);
+    auto* v_scratch = k_scratch + decoded_elems;
+    auto* state_max = reinterpret_cast<float*>(v_scratch + decoded_elems);
+    auto* state_sum = state_max + static_cast<uint64_t>(common.rows) * common.q_heads;
+
+    constexpr uint32_t kBatchPages = kRotG4PrefillKvBlockTokens / v_prefill_bf16::kPageTokens;
+    const uint32_t tiles = (common.rows + 63u) / 64u;
+    const dim3 attn_grid(tiles, common.q_heads);
+    const uint32_t unpack_grid = kRotG4PrefillKvBlockTokens * common.kv_heads;
+
+    for (uint32_t batch_base = 0u; batch_base < max_selected_pages; batch_base += kBatchPages) {
+        v_prefill_rotg4::attention_paged_prefill_rotg4_unpack_compact_d128
+            <<<unpack_grid, 32u, 0, stream>>>(
+                common, k_pool, v_pool, k_sink_pool, v_sink_pool,
+                page_sink_ids, sink_slots, sink_slot_tokens, format,
+                selected_pages, d_selected_count, batch_base,
+                k_scratch, v_scratch,
+                k_host_pool, v_host_pool, vram_num_pages, host_num_pages);
+        v_prefill_rotg4::attention_paged_prefill_d128_fast_compact<3u>
+            <<<attn_grid, 128u, 0, stream>>>(
+                common, k_scratch, v_scratch, common.output,
+                selected_pages, d_selected_count,
+                tile_compact_bits, tile_compact_words,
+                batch_base, state_max, state_sum);
+    }
+    return hipGetLastError();
+}
+
+hipError_t
+launch_attention_paged_prefill_bf16_sparse_d128(
+    const PagedAttentionCommonArgs& common,
+    const bf16_t* k_pool,
+    const bf16_t* v_pool,
+    const uint32_t* selected_pages,
+    const uint32_t* d_selected_count,
+    const uint32_t* tile_compact_bits,
+    uint32_t tile_compact_words,
+    hipStream_t stream) {
+    if (common.rows == 0u || common.head_dim != 128u ||
+        common.page_tokens != v_prefill_bf16::kPageTokens ||
+        common.q_heads == 0u || common.kv_heads == 0u ||
+        common.q_heads % common.kv_heads != 0u ||
+        common.block_table_stride == 0u || common.num_pages == 0u ||
+        common.q == nullptr || common.output == nullptr ||
+        common.row_sequence_slots == nullptr || common.row_positions == nullptr ||
+        common.block_tables == nullptr || k_pool == nullptr || v_pool == nullptr ||
+        selected_pages == nullptr || d_selected_count == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t tiles = (common.rows + 63u) / 64u;
+    const dim3 attn_grid(tiles, common.q_heads);
+    v_prefill_rotg4::attention_paged_prefill_d128_fast_compact<0u>
+        <<<attn_grid, 128u, 0, stream>>>(
+            common,
+            reinterpret_cast<const v_prefill_bf16::bf16*>(k_pool),
+            reinterpret_cast<const v_prefill_bf16::bf16*>(v_pool),
+            common.output,
+            selected_pages, d_selected_count,
+            tile_compact_bits, tile_compact_words,
+            0u, nullptr, nullptr);
     return hipGetLastError();
 }
 

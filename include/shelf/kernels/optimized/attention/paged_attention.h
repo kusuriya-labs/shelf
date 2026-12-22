@@ -262,6 +262,41 @@ launch_attention_paged_prefill_rotg4_splitkv(
     uint32_t min_visible_tokens = 0u);
 
 hipError_t
+launch_attention_paged_prefill_rotg4_sparse_d128(
+    const PagedAttentionCommonArgs& common,
+    const uint8_t* k_pool,
+    const uint8_t* v_pool,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat format,
+    const uint32_t* selected_pages,
+    const uint32_t* d_selected_count,
+    const uint32_t* tile_compact_bits,
+    uint32_t tile_compact_words,
+    uint32_t max_selected_pages,
+    void* scratch,
+    uint64_t scratch_bytes,
+    hipStream_t stream,
+    const uint8_t* k_host_pool = nullptr,
+    const uint8_t* v_host_pool = nullptr,
+    uint32_t vram_num_pages = 0u,
+    uint32_t host_num_pages = 0u);
+
+hipError_t
+launch_attention_paged_prefill_bf16_sparse_d128(
+    const PagedAttentionCommonArgs& common,
+    const bf16_t* k_pool,
+    const bf16_t* v_pool,
+    const uint32_t* selected_pages,
+    const uint32_t* d_selected_count,
+    const uint32_t* tile_compact_bits,
+    uint32_t tile_compact_words,
+    hipStream_t stream);
+
+hipError_t
 launch_attention_paged_prefill_fp8_e4m3(
     const PagedAttentionCommonArgs& common,
 

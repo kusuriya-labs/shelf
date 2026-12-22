@@ -388,6 +388,133 @@ __global__ void __launch_bounds__(256) exl3_mul24_norm_rotate_multi_kernel(
     }
 }
 
+template <int PLANES>
+__global__ void __launch_bounds__(256) exl3_mul24_post_norm_res_pre_norm_rotate_multi_kernel(
+    const uint16_t* __restrict__ a, uint32_t a_stride,
+    const uint16_t* __restrict__ b_raw, uint32_t b_stride,
+    uint16_t* __restrict__ residual, uint32_t res_stride,
+    const uint16_t* __restrict__ post_weight, float post_eps,
+    const uint16_t* __restrict__ pre_weight, float pre_eps,
+    const uint16_t* __restrict__ suh0, int8_t* __restrict__ codes0, float* __restrict__ scales0,
+    const uint16_t* __restrict__ suh1, int8_t* __restrict__ codes1, float* __restrict__ scales1,
+    const uint16_t* __restrict__ suh2, int8_t* __restrict__ codes2, float* __restrict__ scales2,
+    const uint16_t* __restrict__ suh3, int8_t* __restrict__ codes3, float* __restrict__ scales3,
+    uint32_t k, uint32_t code_stride, uint32_t scale_stride_f,
+    uint32_t* __restrict__ reset_ctl, uint32_t reset_words) {
+    reset_ctl_if_first_block(reset_ctl, reset_words);
+    __shared__ __align__(16) uint16_t s_x[8192];
+    __shared__ float s_sums[8];
+    const uint32_t m = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5u;
+    const uint16_t* const a_row = a + static_cast<size_t>(m) * a_stride;
+    const uint16_t* const b_row = b_raw + static_cast<size_t>(m) * b_stride;
+    uint16_t* const r_row = residual ? (residual + static_cast<size_t>(m) * res_stride) : nullptr;
+
+    float bsum0 = 0.0f, bsum1 = 0.0f;
+    for (uint32_t base = tid * 4u; base < k; base += 1024u) {
+        const uint2 xb = *reinterpret_cast<const uint2*>(b_row + base);
+        *reinterpret_cast<uint2*>(s_x + base) = xb;
+        const float f0 = bf16_bits_to_f32_p(xb.x & 0xFFFFu);
+        const float f1 = bf16_bits_to_f32_p(xb.x >> 16u);
+        const float f2 = bf16_bits_to_f32_p(xb.y & 0xFFFFu);
+        const float f3 = bf16_bits_to_f32_p(xb.y >> 16u);
+        bsum0 += f0 * f0 + f2 * f2;
+        bsum1 += f1 * f1 + f3 * f3;
+    }
+    float btot = bsum0 + bsum1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) btot += __shfl_xor(btot, off, 32);
+    if (lane == 0u) s_sums[wave] = btot;
+    __syncthreads();
+    if (wave == 0u) {
+        float bs = lane < 8u ? s_sums[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) bs += __shfl_xor(bs, off, 32);
+        if (lane == 0u) s_sums[0] = rsqrtf(bs / static_cast<float>(k) + post_eps);
+    }
+    __syncthreads();
+    const float inv_post = s_sums[0];
+
+    float rsum0 = 0.0f, rsum1 = 0.0f;
+    for (uint32_t base = tid * 4u; base < k; base += 1024u) {
+        const uint2 xb = *reinterpret_cast<const uint2*>(s_x + base);
+        const uint2 pw = *reinterpret_cast<const uint2*>(post_weight + base);
+        const uint2 xa = *reinterpret_cast<const uint2*>(a_row + base);
+        auto post_add = [&](uint16_t ab, uint16_t bb, uint16_t wb) -> uint16_t {
+            const uint16_t pb = f32_to_bf16_bits_p(
+                bf16_bits_to_f32_p(bb) * inv_post * (1.0f + bf16_bits_to_f32_p(wb)));
+            return f32_to_bf16_bits_p(bf16_bits_to_f32_p(ab) + bf16_bits_to_f32_p(pb));
+        };
+        const uint16_t r0 = post_add(xa.x & 0xFFFFu, xb.x & 0xFFFFu, pw.x & 0xFFFFu);
+        const uint16_t r1 = post_add(xa.x >> 16u, xb.x >> 16u, pw.x >> 16u);
+        const uint16_t r2 = post_add(xa.y & 0xFFFFu, xb.y & 0xFFFFu, pw.y & 0xFFFFu);
+        const uint16_t r3 = post_add(xa.y >> 16u, xb.y >> 16u, pw.y >> 16u);
+        const uint2 xr = make_uint2(
+            static_cast<uint32_t>(r0) | (static_cast<uint32_t>(r1) << 16u),
+            static_cast<uint32_t>(r2) | (static_cast<uint32_t>(r3) << 16u));
+        if (r_row) *reinterpret_cast<uint2*>(r_row + base) = xr;
+        *reinterpret_cast<uint2*>(s_x + base) = xr;
+        const float f0 = bf16_bits_to_f32_p(r0);
+        const float f1 = bf16_bits_to_f32_p(r1);
+        const float f2 = bf16_bits_to_f32_p(r2);
+        const float f3 = bf16_bits_to_f32_p(r3);
+        rsum0 += f0 * f0 + f2 * f2;
+        rsum1 += f1 * f1 + f3 * f3;
+    }
+    float rtot = rsum0 + rsum1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) rtot += __shfl_xor(rtot, off, 32);
+    if (lane == 0u) s_sums[wave] = rtot;
+    __syncthreads();
+    if (wave == 0u) {
+        float rs = lane < 8u ? s_sums[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) rs += __shfl_xor(rs, off, 32);
+        if (lane == 0u) s_sums[0] = rsqrtf(rs / static_cast<float>(k) + pre_eps);
+    }
+    __syncthreads();
+    const float inv_pre = s_sums[0];
+
+    for (uint32_t base = tid * 4u; base < k; base += 1024u) {
+        const uint2 xr = *reinterpret_cast<const uint2*>(s_x + base);
+        const uint2 wt = *reinterpret_cast<const uint2*>(pre_weight + base);
+        auto norm_one = [&](uint16_t xb, uint16_t wb) -> uint16_t {
+            return f32_to_bf16_bits_p(bf16_bits_to_f32_p(xb) * inv_pre * (1.0f + bf16_bits_to_f32_p(wb)));
+        };
+        const uint16_t y0 = norm_one(static_cast<uint16_t>(xr.x & 0xFFFFu), static_cast<uint16_t>(wt.x & 0xFFFFu));
+        const uint16_t y1 = norm_one(static_cast<uint16_t>(xr.x >> 16u), static_cast<uint16_t>(wt.x >> 16u));
+        const uint16_t y2 = norm_one(static_cast<uint16_t>(xr.y & 0xFFFFu), static_cast<uint16_t>(wt.y & 0xFFFFu));
+        const uint16_t y3 = norm_one(static_cast<uint16_t>(xr.y >> 16u), static_cast<uint16_t>(wt.y >> 16u));
+        *reinterpret_cast<uint2*>(s_x + base) = make_uint2(
+            static_cast<uint32_t>(y0) | (static_cast<uint32_t>(y1) << 16u),
+            static_cast<uint32_t>(y2) | (static_cast<uint32_t>(y3) << 16u));
+    }
+    __syncthreads();
+    const uint32_t groups = k / 128u;
+    for (uint32_t g = wave; g < groups; g += 8u) {
+        const uint32_t col = g * 128u + lane * 4u;
+        const uint2 xv = *reinterpret_cast<const uint2*>(s_x + col);
+        const float v0 = bf16_bits_to_f32_p(xv.x & 0xFFFFu);
+        const float v1 = bf16_bits_to_f32_p(xv.x >> 16u);
+        const float v2 = bf16_bits_to_f32_p(xv.y & 0xFFFFu);
+        const float v3 = bf16_bits_to_f32_p(xv.y >> 16u);
+        quantize_store_group_p(v0, v1, v2, v3, suh0 + col,
+            codes0 + static_cast<size_t>(m) * code_stride + col,
+            scales0 + static_cast<size_t>(m) * scale_stride_f + g, lane);
+        if constexpr (PLANES >= 2)
+            quantize_store_group_p(v0, v1, v2, v3, suh1 + col,
+                codes1 + static_cast<size_t>(m) * code_stride + col,
+                scales1 + static_cast<size_t>(m) * scale_stride_f + g, lane);
+        if constexpr (PLANES >= 3)
+            quantize_store_group_p(v0, v1, v2, v3, suh2 + col,
+                codes2 + static_cast<size_t>(m) * code_stride + col,
+                scales2 + static_cast<size_t>(m) * scale_stride_f + g, lane);
+        if constexpr (PLANES >= 4)
+            quantize_store_group_p(v0, v1, v2, v3, suh3 + col,
+                codes3 + static_cast<size_t>(m) * code_stride + col,
+                scales3 + static_cast<size_t>(m) * scale_stride_f + g, lane);
+    }
+}
+
 template <bool kSigmoidGate>
 __global__ void __launch_bounds__(256) exl3_mul24_gdn_norm_gate_rotate_f4_kernel(
     const float* __restrict__ input, uint32_t in_stride,
@@ -571,6 +698,63 @@ hipError_t launch_exl3_norm_rotate_quantize_multi(
         if (zero_offset) dispatch.template operator()<false, true>();
         else dispatch.template operator()<false, false>();
     }
+    return hipGetLastError();
+}
+
+hipError_t launch_exl3_post_norm_res_pre_norm_rotate_multi(
+    const ::shelf::bf16_t* a, uint32_t a_stride,
+    const ::shelf::bf16_t* b_raw, uint32_t b_stride,
+    ::shelf::bf16_t* residual, uint32_t residual_stride,
+    const ::shelf::bf16_t* post_weight, float post_eps,
+    const ::shelf::bf16_t* pre_weight, float pre_eps,
+    const Exl3MultiRotatePlane* planes, uint32_t plane_count,
+    uint32_t rows, uint32_t k, uint32_t code_row_stride_bytes,
+    uint32_t scale_row_stride_bytes, hipStream_t stream,
+    uint32_t* reset_ctl, uint32_t reset_ctl_words) {
+    if (rows == 0u) return hipSuccess;
+    if (!a || !b_raw || !post_weight || !pre_weight || !planes || plane_count == 0u || plane_count > 4u ||
+        k == 0u || k > 8192u || (k % kBlock) != 0u ||
+        a_stride < k || (a_stride % 4u) != 0u || b_stride < k || (b_stride % 4u) != 0u ||
+        (residual != nullptr && (residual_stride < k || (residual_stride % 4u) != 0u)) ||
+        code_row_stride_bytes < k || (code_row_stride_bytes % 4u) != 0u ||
+        scale_row_stride_bytes / 4u < k / kBlock || (scale_row_stride_bytes % 4u) != 0u)
+        return hipErrorInvalidValue;
+    for (uint32_t p = 0u; p < plane_count; ++p)
+        if (!planes[p].suh || !planes[p].codes || !planes[p].scales) return hipErrorInvalidValue;
+    const uint16_t* s0 = planes[0].suh;
+    int8_t* c0 = planes[0].codes;
+    float* sc0 = planes[0].scales;
+    const uint16_t* s1 = plane_count > 1u ? planes[1].suh : nullptr;
+    int8_t* c1 = plane_count > 1u ? planes[1].codes : nullptr;
+    float* sc1 = plane_count > 1u ? planes[1].scales : nullptr;
+    const uint16_t* s2 = plane_count > 2u ? planes[2].suh : nullptr;
+    int8_t* c2 = plane_count > 2u ? planes[2].codes : nullptr;
+    float* sc2 = plane_count > 2u ? planes[2].scales : nullptr;
+    const uint16_t* s3 = plane_count > 3u ? planes[3].suh : nullptr;
+    int8_t* c3 = plane_count > 3u ? planes[3].codes : nullptr;
+    float* sc3 = plane_count > 3u ? planes[3].scales : nullptr;
+    const uint32_t ss_f = scale_row_stride_bytes / 4u;
+    const uint16_t* a16 = reinterpret_cast<const uint16_t*>(a);
+    const uint16_t* b16 = reinterpret_cast<const uint16_t*>(b_raw);
+    uint16_t* r16 = reinterpret_cast<uint16_t*>(residual);
+    const uint16_t* pw16 = reinterpret_cast<const uint16_t*>(post_weight);
+    const uint16_t* w16 = reinterpret_cast<const uint16_t*>(pre_weight);
+    if (plane_count == 1u)
+        producer_f4_detail::exl3_mul24_post_norm_res_pre_norm_rotate_multi_kernel<1><<<rows, 256, 0, stream>>>(
+            a16, a_stride, b16, b_stride, r16, residual_stride, pw16, post_eps, w16, pre_eps,
+            s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, s3, c3, sc3, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words);
+    else if (plane_count == 2u)
+        producer_f4_detail::exl3_mul24_post_norm_res_pre_norm_rotate_multi_kernel<2><<<rows, 256, 0, stream>>>(
+            a16, a_stride, b16, b_stride, r16, residual_stride, pw16, post_eps, w16, pre_eps,
+            s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, s3, c3, sc3, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words);
+    else if (plane_count == 3u)
+        producer_f4_detail::exl3_mul24_post_norm_res_pre_norm_rotate_multi_kernel<3><<<rows, 256, 0, stream>>>(
+            a16, a_stride, b16, b_stride, r16, residual_stride, pw16, post_eps, w16, pre_eps,
+            s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, s3, c3, sc3, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words);
+    else
+        producer_f4_detail::exl3_mul24_post_norm_res_pre_norm_rotate_multi_kernel<4><<<rows, 256, 0, stream>>>(
+            a16, a_stride, b16, b_stride, r16, residual_stride, pw16, post_eps, w16, pre_eps,
+            s0, c0, sc0, s1, c1, sc1, s2, c2, sc2, s3, c3, sc3, k, code_row_stride_bytes, ss_f, reset_ctl, reset_ctl_words);
     return hipGetLastError();
 }
 
