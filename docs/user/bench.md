@@ -113,8 +113,6 @@ Qwen3.8-Flash-Next の `pp` では、EXL3 は TP=4、Quark MXFP4 はメモリ容
 | `--tokens-file PATH` | PSKLDTOK corpus file used as the context |
 <!-- /cli:bench-tg -->
 
-中間層ループの対応モデル、深さ、外挿係数の範囲は [compute の Looped Adapter](compute.md#looped-adapter後付け中間層ループ--loopcd-hidden) を参照。
-
 greedy mode は `--compute-logits 1` が必要。
 
 `--tensor-parallel N`（N は 2 の累乗: 1 / 2 / 4 / 8 / ...）は backbone と各 routed expert の matrix 軸を

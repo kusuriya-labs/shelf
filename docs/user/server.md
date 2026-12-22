@@ -219,8 +219,6 @@ SHELF_MCU=1 ./build/shelf-server \
 | Debug / experimental | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
 <!-- /cli:server -->
 
-中間層ループの対応モデル、深さ、外挿係数の範囲は [compute の Looped Adapter](compute.md#looped-adapter後付け中間層ループ--loopcd-hidden) を参照。
-
 不正な値は起動時に拒否される。`--max-concurrent-requests` / `--max-seq-len` /
 `--inference-budget-tokens` / `--page-tokens` / `--dflash2-drafts` は 1 以上である。
 `--arena-gib auto` は compute と同じ memory plan を compute 側の stderr に出す。
