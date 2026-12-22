@@ -30,7 +30,7 @@ build/shelf-compute mistral5 --model-dir /path/to/model --device 0,1 \
 
 `--max-seq-len` はリクエストごとの上限で、複数のリクエストは空き VRAM に合わせて確保したページを共有する。`stats` の `kv.capacity_tokens` で合計容量を確認できる。Mistral 5 で `--arena-gib` を正の値に固定した場合はページを自動削減せず、全スロット分の見積もりが指定容量を超えると起動前にエラーを返す。モデルの学習範囲を超える設定での出力品質は保証されない。`pong.capabilities` の `kv_cache_dtype` と `mtp_kv_cache_dtype` は確保済みの形式を返す。MTP 未ロード時は `disabled` と表示する。形式の変更には再起動が必要で、`reconfigure` では下書き数と動的制御のみ変更できる。
 
-画像重みを含むモデルで `mistral5 serve --vision` を指定すると、`generate` の `mm_payload_path` に [サーバー](server.md)が作成した SHLFMM01 ファイルを渡せる。`ready` と `pong` の `capabilities.vision_supported` が有効な場合に限る。入力 ID のうち `[IMG]`（10）の全位置に対応する BF16 埋め込みが必要で、区切りの 12 と 13 は置換しない。ファイルは要求完了まで保持する。画像付き要求はプレフィックスの検索と保存を行わない。単発実行と `forward_logits` はテキスト専用。
+画像重みを含むモデルで `mistral5 serve --vision` を指定すると、`--vision-device auto|gpu|cpu` を受け付け、[サーバー](server.md)が作成した SHLFMM01 ファイルを `generate` の `mm_payload_path` に渡せる。`ready` と `pong` の `capabilities.vision_supported` が有効な場合に限る。入力 ID のうち `[IMG]`（10）の全位置に対応する BF16 埋め込みが必要で、区切りの 12 と 13 は置換しない。ファイルは要求完了まで保持する。画像付き要求はプレフィックスの検索と保存を行わない。単発実行と `forward_logits` はテキスト専用。
 
 Qwen4 の画像入力を `--vision` で有効にすると、 `--vision-device auto|gpu|cpu` を指定できる。既定の `auto`/`gpu` は rank 0 の GPU ViT と SHLFMM02 を使い、TP=1/2/4 で出力埋め込みを全ランクへ供給する。`cpu`（または `SHELF_VISION_DEVICE=cpu`）では GPU ViT を予約・ロードせず、サーバーが作成した SHLFMM01 を TP=1/2/4 で受理する。サーバー側の CPU 計算形式は `--vision-cpu-dtype auto|fp32|int8|bf16` で指定する。
 

@@ -8,6 +8,7 @@ import struct
 import sys
 import time
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -156,6 +157,123 @@ def test_pixels_and_payload(mini, tmp_path):
     finally:
         cleanup_mm_payload(path)
     assert not Path(path).exists()
+
+
+def _cosine(a, b):
+    return torch.nn.functional.cosine_similarity(
+        a.float().flatten(), b.float().flatten(), dim=0).item()
+
+
+def test_mistral5_vision_invalid_device_and_cuda_unavailable(mini):
+    with pytest.raises(ValueError):
+        Mistral5VisionEncoder(*mini, device="invalid")
+    with mock.patch("torch.cuda.is_available", return_value=False):
+        with pytest.raises(RuntimeError):
+            Mistral5VisionEncoder(*mini, device="gpu")
+        enc = Mistral5VisionEncoder(*mini, device="auto")
+        assert enc.device == "cpu"
+        assert enc.backend == "cpu"
+
+
+def test_mistral5_vision_gpu_resident_parity(mini):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    pytest.importorskip("cv2")
+    cpu_enc = Mistral5VisionEncoder(*mini)
+    reference = cpu_enc.encode_image_bytes([png()])
+    gpu_enc = Mistral5VisionEncoder(*mini, device="gpu")
+    try:
+        with mock.patch("torch.cuda.mem_get_info",
+                        return_value=(32 * 1024 ** 3, 32 * 1024 ** 3)):
+            out = gpu_enc.encode_image_bytes([png()])
+        assert gpu_enc.backend == "gpu-resident"
+        assert _cosine(out.image_embeds, reference.image_embeds) >= 0.995
+    finally:
+        gpu_enc.close()
+
+
+def test_mistral5_vision_gpu_stream_parity(mini):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    pytest.importorskip("cv2")
+    cpu_enc = Mistral5VisionEncoder(*mini)
+    reference = cpu_enc.encode_image_bytes([png()])
+    gpu_enc = Mistral5VisionEncoder(*mini, device="gpu")
+    try:
+        with mock.patch("torch.cuda.mem_get_info",
+                        return_value=(256 * 1024 * 1024, 32 * 1024 ** 3)):
+            out = gpu_enc.encode_image_bytes([png()])
+        assert gpu_enc.backend == "gpu-stream"
+        assert len(gpu_enc._gpu_slots) == 2
+        assert _cosine(out.image_embeds, reference.image_embeds) >= 0.995
+    finally:
+        gpu_enc.close()
+
+
+def test_mistral5_vision_gpu_oom_shrinks_to_one_slot(mini):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    pytest.importorskip("cv2")
+    gpu_enc = Mistral5VisionEncoder(*mini, device="gpu")
+    original = Mistral5VisionEncoder._encode_pixels_gpu
+    state = {"calls": 0}
+
+    def flaky(self, pixels):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise torch.cuda.OutOfMemoryError("mock OOM")
+        return original(self, pixels)
+
+    try:
+        with mock.patch("torch.cuda.mem_get_info",
+                        return_value=(256 * 1024 * 1024, 32 * 1024 ** 3)), \
+             mock.patch.object(Mistral5VisionEncoder, "_encode_pixels_gpu", flaky):
+            out = gpu_enc.encode_image_bytes([png()])
+        assert gpu_enc.backend == "gpu-stream"
+        assert len(gpu_enc._gpu_slots) == 1
+        assert out.image_embeds.shape[0] > 0
+    finally:
+        gpu_enc.close()
+
+
+def test_mistral5_vision_gpu_persistent_oom_falls_back_to_cpu(mini):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    pytest.importorskip("cv2")
+    cpu_enc = Mistral5VisionEncoder(*mini)
+    reference = cpu_enc.encode_image_bytes([png()])
+    gpu_enc = Mistral5VisionEncoder(*mini, device="gpu")
+
+    def always_oom(self, pixels):
+        raise torch.cuda.OutOfMemoryError("mock OOM")
+
+    try:
+        with mock.patch.object(Mistral5VisionEncoder, "_encode_pixels_gpu", always_oom):
+            out = gpu_enc.encode_image_bytes([png()])
+        assert gpu_enc.device == "cpu"
+        assert gpu_enc.backend == "cpu"
+        assert _cosine(out.image_embeds, reference.image_embeds) >= 0.995
+    finally:
+        gpu_enc.close()
+
+
+def test_mistral5_vision_gpu_close_releases_buffers(mini):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    pytest.importorskip("cv2")
+    gpu_enc = Mistral5VisionEncoder(*mini, device="gpu")
+    gpu_enc.encode_image_bytes([png()])
+    gpu_enc.close()
+    assert gpu_enc._gpu_resident_weights is None
+    assert gpu_enc._gpu_slots is None
+    assert gpu_enc._gpu_slot_views is None
+    assert gpu_enc._gpu_pinned_static is None
+    assert gpu_enc._gpu_pinned_layers is None
+    assert gpu_enc._gpu_copy_stream is None
+    assert gpu_enc._gpu_ready_events is None
+    assert gpu_enc._gpu_done_events is None
+    assert gpu_enc._gpu_ready is False
+    assert gpu_enc._gpu_resident is False
 
 
 class Compute:

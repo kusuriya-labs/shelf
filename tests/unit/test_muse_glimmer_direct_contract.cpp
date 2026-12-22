@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
+#include <shelf/models/muse_glimmer/kernels/sparse_fp8_cuboid.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
@@ -140,8 +141,6 @@ int main() {
     CHECK(plan.value().direct_needs_exl3_workspace);
 
     static_assert(shelf::muse_glimmer::kMuseMcuMaxRows == 16u);
-    static_assert(shelf::muse_glimmer::kMuseMcuRingCap == 2048u);
-    static_assert(shelf::muse_glimmer::kMuseMcuMaxCtrlPages == 65536u);
     static_assert(alignof(shelf::muse_glimmer::MuseMcuWorkspace) >= 256u);
     static_assert(alignof(shelf::muse_glimmer::MuseMcuControlState) >= 64u);
     static_assert(alignof(shelf::muse_glimmer::MuseMcuDynamicArgs) >= 64u);
@@ -184,25 +183,35 @@ int main() {
         CHECK(mcu_session.shutdown().ok());
 
         shelf::muse_glimmer::MuseMcuControlState ctrl{};
-        CHECK(ctrl.sparse_mode == 1u);
+        CHECK(ctrl.steps_executed == 0u);
 
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(0u, 128u, true));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(17u, 128u, true));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 0u, true));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 180u, true));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 512u, true));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 513u, true));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 2048u, true));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 80000u, true));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(2u, 262144u, true));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 0u, false));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 1024u, false));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 1025u, true));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 80000u, true));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 131071u, true));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 131072u, true));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 262144u, true));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 131072u, false));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(0u, 1u, 128u, true));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(17u, 1u, 128u, true));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 0u, 128u, true));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 5u, 128u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 1u, 0u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 4u, 80000u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 16u, 262144u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 8192u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 4u, 12288u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 80000u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 4u, 262144u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 512u, false));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 513u, false));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 4u, 1024u, false));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 4u, 1025u, false));
+
+        const float test_vals[] = {
+            -11.3137f, -5.1f, -1.03f, -0.123f, -0.003f, -1e-5f,
+            0.0f, 1e-5f, 0.003f, 0.123f, 1.03f, 5.1f, 11.3137f};
+        for (float v : test_vals) {
+            const std::uint8_t lo = shelf::muse_glimmer::detail::f32_to_fp8_e4m3_floor_scalar(v);
+            const std::uint8_t hi = shelf::muse_glimmer::detail::f32_to_fp8_e4m3_ceil_scalar(v);
+            const float flo = shelf::muse_glimmer::detail::fp8_e4m3_to_f32_scalar(lo);
+            const float fhi = shelf::muse_glimmer::detail::fp8_e4m3_to_f32_scalar(hi);
+            CHECK(flo <= v);
+            CHECK(fhi >= v);
+        }
     }
 
     std::printf("test_muse_glimmer_direct_contract: PASS\n");

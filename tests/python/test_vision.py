@@ -830,8 +830,8 @@ class VisionProtocolAndMathTests(unittest.TestCase):
             gpu_opts = shelf_server.parse_args([
                 "--model-dir", model_dir, "--vision", "--vision-device", "gpu",
             ])
-            with self.assertRaises(SystemExit):
-                shelf_server.build_compute_argv(gpu_opts)
+            gpu_argv = shelf_server.build_compute_argv(gpu_opts)
+            self.assertEqual(gpu_argv[gpu_argv.index("--vision-device") + 1], "gpu")
 
 
 if __name__ == "__main__":

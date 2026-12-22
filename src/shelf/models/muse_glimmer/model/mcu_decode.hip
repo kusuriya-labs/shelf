@@ -39,29 +39,26 @@ constexpr std::uint16_t kVarGemm5Gate = 2u;
 constexpr std::uint16_t kVarQkvRotAppendK5 = 3u;
 constexpr std::uint16_t kVarQkvRotAppendK4 = 4u;
 constexpr std::uint16_t kVarQkvRotAppendBf16 = 5u;
-constexpr std::uint16_t kVarSparseProtK5 = 6u;
-constexpr std::uint16_t kVarSparseProtK4 = 7u;
-constexpr std::uint16_t kVarSparseProtBf16 = 8u;
-constexpr std::uint16_t kVarSparseScore = 9u;
-constexpr std::uint16_t kVarSparseSelect = 10u;
-constexpr std::uint16_t kVarAttnSplitK5 = 11u;
-constexpr std::uint16_t kVarAttnSplitK4 = 12u;
-constexpr std::uint16_t kVarAttnSplitBf16 = 13u;
-constexpr std::uint16_t kVarAttnReduceGateQ = 14u;
-constexpr std::uint16_t kVarGemm5O = 15u;
-constexpr std::uint16_t kVarPostAttnResPreFfNormQ2 = 16u;
-constexpr std::uint16_t kVarGemm4MlpGu = 17u;
-constexpr std::uint16_t kVarSwigluQuant = 18u;
-constexpr std::uint16_t kVarGemm4MlpDown = 19u;
-constexpr std::uint16_t kVarPostFfTapNextPreAttn = 20u;
-constexpr std::uint16_t kVarTailLmHead6 = 21u;
-constexpr std::uint16_t kVarTailHsFwd = 22u;
-constexpr std::uint16_t kVarTailHsPick = 23u;
-constexpr std::uint16_t kVarTailHsRefine6 = 24u;
-constexpr std::uint16_t kVarTailSampleStochHs = 25u;
-constexpr std::uint16_t kVarTailSampleStochFull = 26u;
-constexpr std::uint16_t kVarTailSampleRewind = 27u;
-constexpr std::uint32_t kMcuVariantCount = 28u;
+constexpr std::uint16_t kVarAttnSplitK5 = 6u;
+constexpr std::uint16_t kVarAttnSplitK4 = 7u;
+constexpr std::uint16_t kVarAttnSplitBf16 = 8u;
+constexpr std::uint16_t kVarAttnReduceGateQ = 9u;
+constexpr std::uint16_t kVarGemm5O = 10u;
+constexpr std::uint16_t kVarPostAttnResPreFfNormQ2 = 11u;
+constexpr std::uint16_t kVarGemm4MlpGu = 12u;
+constexpr std::uint16_t kVarSwigluQuant = 13u;
+constexpr std::uint16_t kVarGemm4MlpDown = 14u;
+constexpr std::uint16_t kVarPostFfTapNextPreAttn = 15u;
+constexpr std::uint16_t kVarTailLmHead6 = 16u;
+constexpr std::uint16_t kVarTailHsFwd = 17u;
+constexpr std::uint16_t kVarTailHsPick = 18u;
+constexpr std::uint16_t kVarTailHsRefine6 = 19u;
+constexpr std::uint16_t kVarTailSampleStochHs = 20u;
+constexpr std::uint16_t kVarTailSampleStochFull = 21u;
+constexpr std::uint16_t kVarTailSampleRewind = 22u;
+constexpr std::uint16_t kVarAttnVerifyK5 = 23u;
+constexpr std::uint16_t kVarAttnVerifyK4 = 24u;
+constexpr std::uint32_t kMcuVariantCount = 25u;
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
@@ -137,32 +134,139 @@ bool mcu_outputs_eligible(
     bool& stoch_screen_ok) noexcept {
     is_stochastic = false;
     stoch_screen_ok = false;
-    if (ctx.staged_requests == nullptr || ctx.staged_request_count != 1u ||
+    if (ctx.staged_requests == nullptr || ctx.staged_request_count == 0u ||
+        ctx.staged_request_count > kMuseMcuMaxRows ||
         ctx.actual_outputs == 0u || ctx.actual_outputs > kMuseMcuMaxRows ||
+        ctx.actual_outputs != ctx.actual_rows ||
         ctx.has_presence_penalty ||
         ::shelf::runtime::logit_bias_applies_to_vocab(vocab_size) ||
         ::shelf::runtime::ja_langmix_guard_enabled()) {
         return false;
     }
-    const auto& req = ctx.staged_requests[0];
-    if (req.output_count != ctx.actual_outputs) return false;
-    const auto& sp = req.sampling;
-    if (sp.token_bitmask != nullptr || sp.reserved[1] != 0u) return false;
-    if (sp.mode == 1u && sp.temperature == 0.0f && ctx.actual_stochastic_outputs == 0u) {
+    bool all_greedy = true;
+    bool all_stoch = true;
+    bool all_screen_ok = true;
+    std::uint32_t total_out = 0u;
+    for (std::uint32_t r = 0u; r < ctx.staged_request_count; ++r) {
+        const auto& req = ctx.staged_requests[r];
+        if (req.output_count != req.row_count || req.output_index != req.row_begin) {
+            return false;
+        }
+        total_out += req.output_count;
+        const auto& sp = req.sampling;
+        if (sp.token_bitmask != nullptr || sp.reserved[1] != 0u) return false;
+        const bool req_greedy = (sp.mode == 1u && sp.temperature == 0.0f);
+        const bool req_stoch =
+            (sp.mode == 2u &&
+             std::isfinite(sp.temperature) && sp.temperature > 0.0f &&
+             std::isfinite(sp.top_p) && sp.top_p > 0.0f && sp.top_p <= 1.0f &&
+             std::isfinite(sp.min_p) && sp.min_p >= 0.0f && sp.min_p <= 1.0f);
+        if (!req_greedy) all_greedy = false;
+        if (!req_stoch) all_stoch = false;
+        if (req_stoch) {
+            const bool req_screen =
+                ((sp.reserved[0] &
+                  (::shelf::kernel::kSamplingTopKPathFlag | ::shelf::kernel::kSamplingPreFilterGumbelFlag)) != 0u) &&
+                sp.top_k >= 1u && sp.top_k <= 64u;
+            if (!req_screen) all_screen_ok = false;
+        }
+    }
+    if (total_out != ctx.actual_outputs) return false;
+    if (all_greedy && ctx.actual_stochastic_outputs == 0u) {
         return true;
     }
-    if (sp.mode == 2u && ctx.output_sampling_params != nullptr &&
-        std::isfinite(sp.temperature) && sp.temperature > 0.0f &&
-        std::isfinite(sp.top_p) && sp.top_p > 0.0f && sp.top_p <= 1.0f &&
-        std::isfinite(sp.min_p) && sp.min_p >= 0.0f && sp.min_p <= 1.0f) {
+    if (all_stoch && ctx.output_sampling_params != nullptr) {
         is_stochastic = true;
-        stoch_screen_ok =
-            ((sp.reserved[0] &
-              (::shelf::kernel::kSamplingTopKPathFlag | ::shelf::kernel::kSamplingPreFilterGumbelFlag)) != 0u) &&
-            sp.top_k >= 1u && sp.top_k <= 64u;
+        stoch_screen_ok = all_screen_ok;
         return true;
     }
     return false;
+}
+
+bool build_verify_groups(
+    const HostExecutionContext& ctx,
+    std::uint32_t rows,
+    std::uint32_t& out_count,
+    std::uint8_t (&out_begin)[kMuseMcuMaxRows],
+    std::uint8_t (&out_len)[kMuseMcuMaxRows]) noexcept {
+    out_count = 0u;
+    if (rows <= 1u || rows > kMuseMcuMaxRows) return false;
+    auto push_span = [&](std::uint32_t rb, std::uint32_t rc) noexcept -> bool {
+        if (rc == 0u || rb + rc > rows) return false;
+        if (rc <= kMuseMcuAttnRowChunk) {
+            if (out_count >= kMuseMcuMaxRows) return false;
+            out_begin[out_count] = static_cast<std::uint8_t>(rb);
+            out_len[out_count] = static_cast<std::uint8_t>(rc);
+            ++out_count;
+            return true;
+        }
+        const std::uint32_t first = (rc + 1u) >> 1u;
+        const std::uint32_t second = rc - first;
+        if (first > kMuseMcuAttnRowChunk || second > kMuseMcuAttnRowChunk ||
+            out_count + 2u > kMuseMcuMaxRows) {
+            return false;
+        }
+        out_begin[out_count] = static_cast<std::uint8_t>(rb);
+        out_len[out_count] = static_cast<std::uint8_t>(first);
+        ++out_count;
+        out_begin[out_count] = static_cast<std::uint8_t>(rb + first);
+        out_len[out_count] = static_cast<std::uint8_t>(second);
+        ++out_count;
+        return true;
+    };
+    if (ctx.staged_requests != nullptr && ctx.staged_request_count > 0u) {
+        std::uint32_t total = 0u;
+        bool any_multi = false;
+        for (std::uint32_t r = 0u; r < ctx.staged_request_count; ++r) {
+            const auto& req = ctx.staged_requests[r];
+            if (req.row_count >= 2u) any_multi = true;
+            if (!push_span(req.row_begin, req.row_count)) {
+                out_count = 0u;
+                return false;
+            }
+            total += req.row_count;
+        }
+        if (!any_multi || total != rows) {
+            out_count = 0u;
+            return false;
+        }
+        return true;
+    }
+    if (ctx.num_requests == 1u) {
+        return push_span(0u, rows);
+    }
+    return false;
+}
+
+std::uint32_t choose_mcu_attn_splits(
+    std::uint32_t rows,
+    std::uint32_t visible_tokens,
+    bool is_rotg4,
+    bool use_verify_shared,
+    std::uint32_t verify_groups) noexcept {
+    const std::uint32_t safe_rows = std::max(rows, 1u);
+    const std::uint32_t raw_cap = std::min(kMuseMcuAttnMaxSplits, kMuseMcuAttnMaxRowSplits / safe_rows);
+    std::uint32_t cap = 1u;
+    while ((cap << 1u) <= raw_cap) cap <<= 1u;
+    const std::uint32_t vis_pages = std::max(1u, (visible_tokens + 15u) >> 4u);
+    std::uint32_t want = 1u;
+    if (use_verify_shared && is_rotg4) {
+        const std::uint32_t target_blocks =
+            (visible_tokens >= 16384u) ? 256u :
+            (visible_tokens >= 4096u)  ? 128u :
+            (visible_tokens >= 1024u)  ? 64u : 32u;
+        const std::uint32_t denom = std::max(verify_groups * kMuseMcuKvHeads, 1u);
+        want = std::min(vis_pages, std::max(1u, (target_blocks + denom - 1u) / denom));
+    } else {
+        want = is_rotg4 ? std::max(1u, (vis_pages + 3u) >> 2u) : vis_pages;
+        if (is_rotg4 && safe_rows * 2u * want < 64u) {
+            const std::uint32_t min_for_cu = (64u + safe_rows * 2u - 1u) / (safe_rows * 2u);
+            want = std::min(vis_pages, std::max(want, min_for_cu));
+        }
+    }
+    std::uint32_t sp = 1u;
+    while (sp < want && (sp << 1u) <= cap) sp <<= 1u;
+    return std::min(sp, cap);
 }
 
 enum class NodeGridKind : std::uint8_t {
@@ -171,21 +275,20 @@ enum class NodeGridKind : std::uint8_t {
     Rows4 = 2,
     Rows20 = 3,
     QkvAppend = 4,
-    SparseProt = 5,
-    AttnSplit = 6,
-    TailLm = 7,
-    SparseAux = 8,
-    MlpGu = 9,
-    TailHsFwd = 10,
-    TailHsPick = 11,
-    TailHsRefine = 12,
-    TailStoch = 13,
+    AttnSplit = 5,
+    TailLm = 6,
+    MlpGu = 7,
+    TailHsFwd = 8,
+    TailHsPick = 9,
+    TailHsRefine = 10,
+    TailStoch = 11,
 };
 
 struct McuNodeMeta {
     std::uint16_t pc = 0u;
     std::uint16_t layer_idx = 0xFFFFu;
     NodeGridKind kind = NodeGridKind::Fixed;
+    std::uint8_t is_swa = 0u;
 };
 
 }
@@ -197,12 +300,16 @@ struct MuseGlimmerMcuSession::Impl {
     std::uint32_t plan_node_count = 0u;
     std::uint32_t last_rows = 0u;
     std::uint32_t last_kv_kind = 0xFFFFFFFFu;
+    std::uint32_t last_attn_splits_swa = 0u;
+    std::uint32_t last_attn_splits_global = 0u;
+    std::uint32_t last_verify_groups = 0u;
     std::uint32_t last_lm_groups = 0u;
+    std::uint32_t swa_window = 0u;
     std::uint32_t last_hs_max_unique = 0u;
+    bool last_use_verify_shared = false;
     bool last_run_lm = false;
     bool last_use_hs = false;
     bool last_stoch = false;
-    bool last_sparse_enabled = false;
     bool bindings_valid = false;
 
     mcu::GpuMcuPersistentSession session;
@@ -255,11 +362,6 @@ struct MuseGlimmerMcuSession::Impl {
             {kVarQkvRotAppendK5, kMuseMcuSymQkvRotAppendK5},
             {kVarQkvRotAppendK4, kMuseMcuSymQkvRotAppendK4},
             {kVarQkvRotAppendBf16, kMuseMcuSymQkvRotAppendBf16},
-            {kVarSparseProtK5, kMuseMcuSymSparseProtK5},
-            {kVarSparseProtK4, kMuseMcuSymSparseProtK4},
-            {kVarSparseProtBf16, kMuseMcuSymSparseProtBf16},
-            {kVarSparseScore, kMuseMcuSymSparseScore},
-            {kVarSparseSelect, kMuseMcuSymSparseSelect},
             {kVarAttnSplitK5, kMuseMcuSymAttnSplitK5},
             {kVarAttnSplitK4, kMuseMcuSymAttnSplitK4},
             {kVarAttnSplitBf16, kMuseMcuSymAttnSplitBf16},
@@ -277,6 +379,8 @@ struct MuseGlimmerMcuSession::Impl {
             {kVarTailSampleStochHs, kMuseMcuSymTailSampleStochHs},
             {kVarTailSampleStochFull, kMuseMcuSymTailSampleStochFull},
             {kVarTailSampleRewind, kMuseMcuSymTailSampleRewind},
+            {kVarAttnVerifyK5, kMuseMcuSymAttnVerifyK5},
+            {kVarAttnVerifyK4, kMuseMcuSymAttnVerifyK4},
         }};
         for (const auto& [vid, sym] : syms) {
             auto r = mod.resolve_symbol(queue, sym);
@@ -288,6 +392,10 @@ struct MuseGlimmerMcuSession::Impl {
         }
 
         layer_count = static_cast<std::uint32_t>(host_layers.size());
+        swa_window = 0u;
+        for (const auto& hl : host_layers) {
+            if (hl.sliding_window > swa_window) swa_window = hl.sliding_window;
+        }
         const std::size_t layers_bytes = host_layers.size() * sizeof(MuseGlimmerLayerDesc);
         const std::size_t largs_bytes = host_layers.size() * sizeof(MuseMcuLayerNodeArgs);
         hipError_t alloc_err = hipSuccess;
@@ -336,15 +444,13 @@ struct MuseGlimmerMcuSession::Impl {
         *host_ctrl = MuseMcuControlState{};
 
         const std::uint32_t ptr_dyn_idx = layer_count;
-        const std::uint32_t ptr_rewind_idx = layer_count + 1u;
-        const std::uint32_t total_ptrs = layer_count + 2u;
+        const std::uint32_t total_ptrs = layer_count + 1u;
 
         std::vector<mcu::McuPtrArg> h_ptrs(total_ptrs);
         for (std::uint32_t l = 0u; l < layer_count; ++l) {
             h_ptrs[l].ptr = reinterpret_cast<std::uint64_t>(dev_layer_args + l);
         }
         h_ptrs[ptr_dyn_idx].ptr = reinterpret_cast<std::uint64_t>(dev_dyn);
-        h_ptrs[ptr_rewind_idx].ptr = reinterpret_cast<std::uint64_t>(&dev_workspace->rewind_flag);
 
         const std::uint32_t kHwBar = mcu::kMcuNodeDispatch;
         const std::uint32_t kHwBarChainSig =
@@ -379,15 +485,16 @@ struct MuseGlimmerMcuSession::Impl {
             b.workgroup_count_z = 1u;
             base_bindings.push_back(b);
             if (kind != NodeGridKind::Fixed) {
-                node_meta.push_back(McuNodeMeta{pc, layer_tag, kind});
+                const std::uint8_t layer_is_swa =
+                    (ptr_idx >= 0 && static_cast<std::size_t>(ptr_idx) < host_layers.size() &&
+                     host_layers[static_cast<std::size_t>(ptr_idx)].sliding_window != 0u) ? 1u : 0u;
+                node_meta.push_back(McuNodeMeta{pc, layer_tag, kind, layer_is_swa});
             }
             return pc;
         };
 
         for (std::uint32_t l = 0u; l < layer_count; ++l) {
-            const auto& ld = host_layers[l];
             const std::int32_t lptr = static_cast<std::int32_t>(l);
-            const bool is_global = (ld.sliding_window == 0u);
 
             if (l == 0u) {
                 push_node(kVarPreAttnNormQ4, kHwBar, lptr, 1u, NodeGridKind::Rows);
@@ -395,11 +502,6 @@ struct MuseGlimmerMcuSession::Impl {
             push_node(kVarGemm5Qkv, kHwBarChainSig, lptr, 72u * kMuseMcuQkvSplits, NodeGridKind::Fixed);
             push_node(kVarGemm5Gate, kChainLane1, lptr, 64u * kMuseMcuGateSplits, NodeGridKind::Fixed);
             push_node(kVarQkvRotAppendK5, kChain, lptr, 1u, NodeGridKind::QkvAppend);
-            if (is_global) {
-                push_node(kVarSparseProtK5, kChain, lptr, 2u * 2u * kMuseMcuAttnSplits, NodeGridKind::SparseProt);
-                push_node(kVarSparseScore, kChain, lptr, 2u * 2u * kMuseMcuAttnSplits, NodeGridKind::SparseAux);
-                push_node(kVarSparseSelect, kChain, lptr, kMuseMcuKvHeads, NodeGridKind::SparseAux);
-            }
             push_node(kVarAttnSplitK5, kChain, lptr, 2u * 2u * kMuseMcuAttnSplits, NodeGridKind::AttnSplit);
             push_node(kVarAttnReduceGateQ, kHwBar, lptr, 4u, NodeGridKind::Rows4);
             push_node(kVarGemm5O, kHwBarChainSig, lptr, 104u * kMuseMcuOSplits, NodeGridKind::Fixed);
@@ -422,12 +524,7 @@ struct MuseGlimmerMcuSession::Impl {
                   static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailStoch);
         push_node(kVarTailSampleRewind, kHwBarChainSig, static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::Fixed);
         push_node(0u, mcu::kMcuNodeWaitChain, -1, 1u, NodeGridKind::Fixed);
-        const std::uint16_t rewind_branch_pc = push_node(
-            0u, mcu::kMcuNodeMtpLoopBranch, static_cast<std::int32_t>(ptr_rewind_idx), 1u,
-            NodeGridKind::Fixed);
         const std::uint16_t end_pc = push_node(0u, mcu::kMcuNodeEnd, -1, 1u, NodeGridKind::Fixed);
-        h_plan[rewind_branch_pc].variant_id = 0u;
-        h_plan[rewind_branch_pc].next = end_pc;
         h_plan[end_pc].next = mcu::kMcuNoNext;
 
         plan_node_count = static_cast<std::uint32_t>(h_plan.size());
@@ -464,13 +561,8 @@ struct MuseGlimmerMcuSession::Impl {
         set_var(kVarQkvRotAppendK5, 256u, 1u);
         set_var(kVarQkvRotAppendK4, 256u, 1u);
         set_var(kVarQkvRotAppendBf16, 256u, 1u);
-        set_var(kVarSparseProtK5, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarSparseProtK4, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarSparseProtBf16, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarSparseScore, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarSparseSelect, 256u, kMuseMcuKvHeads);
-        set_var(kVarAttnSplitK5, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarAttnSplitK4, 256u, 2u * 2u * kMuseMcuAttnSplits);
+        set_var(kVarAttnSplitK5, 128u, 2u * kMuseMcuAttnSplits);
+        set_var(kVarAttnSplitK4, 128u, 2u * kMuseMcuAttnSplits);
         set_var(kVarAttnSplitBf16, 256u, 2u * 2u * kMuseMcuAttnSplits);
         set_var(kVarAttnReduceGateQ, 256u, 4u);
         set_var(kVarGemm5O, 128u, 104u * kMuseMcuOSplits);
@@ -486,6 +578,8 @@ struct MuseGlimmerMcuSession::Impl {
         set_var(kVarTailSampleStochHs, 256u, 1u);
         set_var(kVarTailSampleStochFull, 256u, 1u);
         set_var(kVarTailSampleRewind, 256u, 1u);
+        set_var(kVarAttnVerifyK5, 256u, 2u * kMuseMcuAttnSplits);
+        set_var(kVarAttnVerifyK4, 256u, 2u * kMuseMcuAttnSplits);
 
         std::array<mcu::GpuMcuRetainedPacket, kMcuVariantCount> h_ret{};
         for (std::uint32_t i = 0u; i < kMcuVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -587,14 +681,20 @@ bool muse_glimmer_mcu_env_enabled() noexcept {
 
 bool muse_glimmer_mcu_context_eligible(
     std::uint32_t rows,
+    std::uint32_t num_requests,
     std::uint32_t max_visible_tokens,
-    bool sparse_enabled) noexcept {
-    if (rows == 0u || rows > kMuseMcuMaxRows) return false;
-    if (rows > 1u) {
+    bool kv_is_rotg4) noexcept {
+    if (rows == 0u || rows > kMuseMcuMaxRows || num_requests == 0u || num_requests > rows) {
+        return false;
+    }
+    const bool has_verify = (rows > num_requests);
+    if (kv_is_rotg4) {
+        return true;
+    }
+    if (has_verify) {
         return max_visible_tokens <= kMuseMcuVerifyMaxVisible;
     }
-    return max_visible_tokens <= kMuseMcuDecodeShortMaxVisible ||
-           (sparse_enabled && max_visible_tokens >= kMuseMcuDecodeSparseMinVisible);
+    return max_visible_tokens <= kMuseMcuDecodeShortMaxVisible;
 }
 
 Status try_muse_glimmer_mcu(
@@ -628,12 +728,13 @@ Status try_muse_glimmer_mcu(
         return Status::make_ok();
     };
 
-    const MuseGlimmerSparseConfig scfg = read_sparse_config_from_env();
-    const bool sparse_nodes_on = scfg.enabled && st.sparse_state.initialized();
+    const std::uint32_t kv_dtype = ctx.model_state.kv_dtype;
+    const bool is_rotg4 = kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::ROTG4);
+    const bool is_bf16 = kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::BF16);
+    if (!is_rotg4 && !is_bf16) return pause_if_running();
 
     if (!muse_glimmer_mcu_context_eligible(
-            ctx.actual_rows, ctx.spec.max_visible_tokens, sparse_nodes_on) ||
-        ctx.num_requests != 1u ||
+            ctx.actual_rows, ctx.num_requests, ctx.spec.max_visible_tokens, is_rotg4) ||
         (ctx.role != runtime::ExecutionRole::Decode && ctx.role != runtime::ExecutionRole::Verify) ||
         ctx.num_prefill_requests != 0u || ctx.mm_embed_count != 0u ||
         ctx.tp_active || ctx.value_trace || ctx.layer_override_count != 0u ||
@@ -648,22 +749,22 @@ Status try_muse_glimmer_mcu(
         return pause_if_running();
     }
 
-    const std::uint32_t kv_dtype = ctx.model_state.kv_dtype;
-    const bool is_rotg4 = kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::ROTG4);
-    const bool is_bf16 = kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::BF16);
-    if (!is_rotg4 && !is_bf16) return Status::make_ok();
-
     std::uint32_t kv_kind = 0u;
     if (is_rotg4) {
-        if (ctx.model_state.kv_rotg4.k_pool == nullptr ||
-            ctx.model_state.kv_rotg4.v_pool == nullptr ||
-            ctx.model_state.kv_rotg4.page_tokens != 16u ||
-            ctx.model_state.kv_rotg4.kv_heads != kMuseMcuKvHeads ||
-            ctx.model_state.kv_rotg4.head_dim != kMuseMcuHeadDim) {
+        const auto& rkv = ctx.model_state.kv_rotg4;
+        const bool sink_ok =
+            (rkv.format.sink_tokens == 0u) ||
+            ((rkv.format.sink_tokens % 16u) == 0u && rkv.sink_slot_tokens >= 16u);
+        if (rkv.k_pool == nullptr ||
+            rkv.v_pool == nullptr ||
+            rkv.page_tokens != 16u ||
+            rkv.kv_heads != kMuseMcuKvHeads ||
+            rkv.head_dim != kMuseMcuHeadDim ||
+            !sink_ok) {
             return Status::make_ok();
         }
-        if (ctx.model_state.kv_rotg4.format.k_bits == 5u) kv_kind = 0u;
-        else if (ctx.model_state.kv_rotg4.format.k_bits == 4u) kv_kind = 1u;
+        if (rkv.format.k_bits == 5u) kv_kind = 0u;
+        else if (rkv.format.k_bits == 4u) kv_kind = 1u;
         else return Status::make_ok();
     } else {
         if (ctx.model_state.kv_bf16.k_pool == nullptr ||
@@ -686,12 +787,17 @@ Status try_muse_glimmer_mcu(
             return Status::make_ok();
         }
         if (is_rotg4) {
+            const bool swa_sink_ok =
+                (swa_view->kv_rotg4.format.sink_tokens == 0u) ||
+                ((swa_view->kv_rotg4.format.sink_tokens % 16u) == 0u &&
+                 swa_view->kv_rotg4.sink_slot_tokens >= 16u);
             if (swa_view->kv_rotg4.k_pool == nullptr ||
                 swa_view->kv_rotg4.v_pool == nullptr ||
                 swa_view->kv_rotg4.page_tokens != 16u ||
                 swa_view->kv_rotg4.kv_heads != kMuseMcuKvHeads ||
                 swa_view->kv_rotg4.head_dim != kMuseMcuHeadDim ||
-                swa_view->kv_rotg4.format.k_bits != ctx.model_state.kv_rotg4.format.k_bits) {
+                swa_view->kv_rotg4.format.k_bits != ctx.model_state.kv_rotg4.format.k_bits ||
+                !swa_sink_ok) {
                 return Status::make_ok();
             }
         } else {
@@ -807,8 +913,25 @@ Status try_muse_glimmer_mcu(
         dyn.swa_kv_bf16 = swa_view->kv_bf16;
         dyn.swa_ring_pages = swa_view->ring_pages;
     }
+    std::uint32_t verify_groups = 0u;
+    const bool use_verify_shared =
+        is_rotg4 &&
+        (rows > ctx.num_requests) &&
+        build_verify_groups(
+            ctx, rows, verify_groups, dyn.verify_group_row_begin, dyn.verify_group_row_count);
+    dyn.verify_group_count = use_verify_shared ? verify_groups : 0u;
+
+    const std::uint32_t vis_tok = std::max(ctx.spec.max_visible_tokens, rows);
+    const std::uint32_t swa_vis_tok = (rt->swa_window != 0u) ? std::min(vis_tok, rt->swa_window) : vis_tok;
+    const std::uint32_t attn_splits_swa =
+        choose_mcu_attn_splits(rows, swa_vis_tok, is_rotg4, use_verify_shared, verify_groups);
+    const std::uint32_t attn_splits_global =
+        choose_mcu_attn_splits(rows, vis_tok, is_rotg4, use_verify_shared, verify_groups);
+
     dyn.kv_is_rotg4 = is_rotg4 ? 1u : 0u;
     dyn.kv_k_bits = is_rotg4 ? ctx.model_state.kv_rotg4.format.k_bits : 4u;
+    dyn.attn_splits_swa = attn_splits_swa;
+    dyn.attn_splits_global = attn_splits_global;
     dyn.rows = ctx.actual_rows;
     dyn.layer_count = rt->layer_count;
     dyn.rms_norm_eps = st.rms_norm_eps;
@@ -822,18 +945,11 @@ Status try_muse_glimmer_mcu(
             return Status::invalid_state("muse_glimmer mcu: null hidden tap", __FILE__, __LINE__);
         }
     }
-    if (st.sparse_state.initialized()) {
-        dyn.sparse_k_centroid = st.sparse_state.k_centroid();
-        dyn.sparse_k_radius = st.sparse_state.k_radius();
+    if (st.sparse_state.initialized() && muse_glimmer_sparse_env_enabled()) {
+        dyn.sparse_k_min_fp8 = st.sparse_state.k_min_fp8();
+        dyn.sparse_k_max_fp8 = st.sparse_state.k_max_fp8();
         dyn.sparse_num_global_layers = st.sparse_state.num_global_layers();
         dyn.sparse_kv_num_pages = st.sparse_state.kv_num_pages();
-        dyn.sparse_decode_enabled = scfg.enabled ? 1u : 0u;
-        dyn.sparse_min_context = scfg.decode_min_context;
-        dyn.sparse_sink_pages = scfg.decode_sink_pages;
-        dyn.sparse_local_pages = scfg.decode_local_pages;
-        dyn.sparse_topk_max_pages = scfg.decode_topk_max_pages;
-        dyn.sparse_topk_auto_scale = 1u;
-        dyn.sparse_top_p_eps = scfg.top_p_eps;
     }
     dyn.final_norm_param = final_norm;
     dyn.lm_trellis = can_run_lm ? static_cast<const std::uint16_t*>(lmw.payload.exl3.codes) : nullptr;
@@ -864,18 +980,20 @@ Status try_muse_glimmer_mcu(
     dyn.error_word = rt->dev_error_word;
 
     if (!rt->bindings_valid || rt->last_rows != rows || rt->last_kv_kind != kv_kind ||
+        rt->last_attn_splits_swa != attn_splits_swa ||
+        rt->last_attn_splits_global != attn_splits_global ||
+        rt->last_use_verify_shared != use_verify_shared ||
+        rt->last_verify_groups != verify_groups ||
         rt->last_run_lm != can_run_lm || rt->last_lm_groups != lm_groups ||
         rt->last_use_hs != use_head_screen || rt->last_hs_max_unique != hs_max_unique ||
-        rt->last_stoch != is_stochastic || rt->last_sparse_enabled != sparse_nodes_on) {
+        rt->last_stoch != is_stochastic) {
         std::vector<mcu::McuRuntimeNodeBinding> h_bind = rt->base_bindings;
         const std::uint16_t qkv_var =
             kv_kind == 0u ? kVarQkvRotAppendK5 : (kv_kind == 1u ? kVarQkvRotAppendK4 : kVarQkvRotAppendBf16);
-        const std::uint16_t prot_var =
-            kv_kind == 0u ? kVarSparseProtK5 : (kv_kind == 1u ? kVarSparseProtK4 : kVarSparseProtBf16);
-        const std::uint16_t attn_var =
-            kv_kind == 0u ? kVarAttnSplitK5 : (kv_kind == 1u ? kVarAttnSplitK4 : kVarAttnSplitBf16);
+        const std::uint16_t attn_var = use_verify_shared
+            ? (kv_kind == 0u ? kVarAttnVerifyK5 : kVarAttnVerifyK4)
+            : (kv_kind == 0u ? kVarAttnSplitK5 : (kv_kind == 1u ? kVarAttnSplitK4 : kVarAttnSplitBf16));
 
-        const std::uint32_t attn_row_halves = (rows + kMuseMcuAttnRowChunk - 1u) / kMuseMcuAttnRowChunk;
         for (const auto& nm : rt->node_meta) {
             auto& b = h_bind[nm.pc];
             switch (nm.kind) {
@@ -892,18 +1010,16 @@ Status try_muse_glimmer_mcu(
                     b.variant_id = qkv_var;
                     b.workgroup_count_x = rows;
                     break;
-                case NodeGridKind::SparseProt:
-                    b.variant_id = prot_var;
-                    b.enabled = sparse_nodes_on ? 1u : 0u;
-                    b.workgroup_count_x = attn_row_halves * 2u * 2u * kMuseMcuAttnSplits;
-                    break;
-                case NodeGridKind::SparseAux:
-                    b.enabled = sparse_nodes_on ? 1u : 0u;
-                    break;
-                case NodeGridKind::AttnSplit:
+                case NodeGridKind::AttnSplit: {
+                    const std::uint32_t sp = (nm.is_swa != 0u) ? attn_splits_swa : attn_splits_global;
                     b.variant_id = attn_var;
-                    b.workgroup_count_x = attn_row_halves * 2u * 2u * kMuseMcuAttnSplits;
+                    b.workgroup_count_x = use_verify_shared
+                        ? (verify_groups * kMuseMcuKvHeads * sp)
+                        : (is_rotg4
+                            ? (rows * kMuseMcuKvHeads * sp)
+                            : (rows * kMuseMcuKvHeads * 2u * sp));
                     break;
+                }
                 case NodeGridKind::TailLm:
                     b.enabled = (can_run_lm && !use_head_screen) ? 1u : 0u;
                     b.workgroup_count_x = (can_run_lm && !use_head_screen) ? lm_groups : 1u;
@@ -940,12 +1056,15 @@ Status try_muse_glimmer_mcu(
         }
         rt->last_rows = rows;
         rt->last_kv_kind = kv_kind;
+        rt->last_attn_splits_swa = attn_splits_swa;
+        rt->last_attn_splits_global = attn_splits_global;
+        rt->last_use_verify_shared = use_verify_shared;
+        rt->last_verify_groups = verify_groups;
         rt->last_run_lm = can_run_lm;
         rt->last_lm_groups = lm_groups;
         rt->last_use_hs = use_head_screen;
         rt->last_hs_max_unique = hs_max_unique;
         rt->last_stoch = is_stochastic;
-        rt->last_sparse_enabled = sparse_nodes_on;
         rt->bindings_valid = true;
     }
 

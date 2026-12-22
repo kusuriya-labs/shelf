@@ -3,7 +3,9 @@
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/kernels/device/wave32_reduce.h>
+#include <shelf/kernels/fused/detail/rotg4_common.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
+#include <shelf/models/muse_glimmer/kernels/sparse_fp8_cuboid.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -17,7 +19,6 @@ namespace {
 constexpr std::uint32_t kPageTokens = 16u;
 constexpr std::uint32_t kPrefillTileRows = 64u;
 constexpr std::uint32_t kHeadDim = 128u;
-constexpr float kSqrtHeadDim = 11.313708498984761f;
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
@@ -34,8 +35,79 @@ __device__ __forceinline__ bf16_t f32_store_bf16(float v) {
     return bf16_t{__bfloat16_as_ushort(__float2bfloat16(v))};
 }
 
+__device__ __forceinline__ void load_unrotated_k_tok_warp(
+    bool is_rotg4,
+    const state::PagedKVPoolRotG4View& rkv,
+    const state::PagedKVPoolBF16View& bkv,
+    std::uint32_t kv_layer,
+    std::uint32_t phys,
+    std::uint32_t page_base,
+    std::uint32_t tok,
+    std::uint32_t kv_heads,
+    std::uint32_t kv_head,
+    std::uint32_t lane,
+    float (&out)[4]) {
+    const std::uint32_t d0 = lane * 4u;
+    if (is_rotg4) {
+        using namespace shelf::kernel::detail::rotg4;
+        const std::uint32_t pos = page_base + tok;
+        const std::uint32_t sid =
+            (rkv.format.sink_tokens > 0u && pos < rkv.format.sink_tokens &&
+             rkv.page_sink_ids != nullptr && rkv.sink_slots > 0u &&
+             tok < rkv.sink_slot_tokens)
+                ? rkv.page_sink_ids[phys]
+                : 0xFFFFFFFFu;
+        if (sid < rkv.sink_slots && rkv.k_sink_pool != nullptr) {
+            const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kv_heads) * kHeadDim;
+            const std::uint64_t sink_elems_slot =
+                static_cast<std::uint64_t>(rkv.sink_slot_tokens) * sink_elems_tok;
+            const std::uint64_t sink_elems_layer =
+                static_cast<std::uint64_t>(rkv.sink_slots) * sink_elems_slot;
+            const std::uint64_t soff =
+                static_cast<std::uint64_t>(kv_layer) * sink_elems_layer +
+                static_cast<std::uint64_t>(sid) * sink_elems_slot +
+                static_cast<std::uint64_t>(tok) * sink_elems_tok +
+                static_cast<std::uint64_t>(kv_head) * kHeadDim + d0;
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 4u; ++e) {
+                out[e] = __half2float(__ushort_as_half(rkv.k_sink_pool[soff + e]));
+            }
+        } else {
+            const std::uint32_t vram_pages = rkv.vram_num_pages != 0u ? rkv.vram_num_pages : rkv.num_pages;
+            const bool is_host = (rkv.k_host_pool != nullptr && phys >= vram_pages);
+            const std::uint32_t local_page = is_host ? (phys - vram_pages) : phys;
+            const std::uint32_t stride_pages = is_host ? rkv.host_num_pages : vram_pages;
+            const std::uint64_t vecs_per_layer =
+                static_cast<std::uint64_t>(stride_pages) * kPageTokens * kv_heads;
+            const std::uint64_t vec =
+                static_cast<std::uint64_t>(kv_layer) * vecs_per_layer +
+                (static_cast<std::uint64_t>(local_page) * kPageTokens + tok) * kv_heads + kv_head;
+            const std::uint32_t kbits = rkv.format.k_bits;
+            const std::uint32_t kslot = (kbits == 5u) ? 88u : 72u;
+            decode_rotg4_128_rot4(
+                (is_host ? rkv.k_host_pool : rkv.k_pool) + vec * kslot,
+                kbits, lane, out);
+        }
+        wht128_warp(out, lane);
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            out[e] *= sign_of(d0 + e, kSaltKQ);
+        }
+    } else {
+        const std::uint64_t off =
+            static_cast<std::uint64_t>(kv_layer) * bkv.elems_per_layer +
+            static_cast<std::uint64_t>(phys) * bkv.elems_per_page +
+            static_cast<std::uint64_t>(tok) * bkv.elems_per_token +
+            static_cast<std::uint64_t>(kv_head) * kHeadDim + d0;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            out[e] = bf16_load_f32(bkv.k_pool[off + e]);
+        }
+    }
+}
+
 __global__ __launch_bounds__(32u)
-void muse_centroid_update_kernel(
+void muse_cuboid_update_kernel(
     const bf16_t* k_ready,
     std::uint32_t k_row_stride,
     const std::uint32_t* row_sequence_slots,
@@ -47,8 +119,11 @@ void muse_centroid_update_kernel(
     std::uint32_t kv_heads,
     std::uint32_t kv_num_pages,
     std::uint32_t global_layer_idx,
-    bf16_t* k_centroid,
-    float* k_radius) {
+    bool is_rotg4,
+    state::PagedKVPoolRotG4View kv_rotg4,
+    state::PagedKVPoolBF16View kv_bf16,
+    std::uint8_t* k_min_fp8,
+    std::uint8_t* k_max_fp8) {
     const std::uint32_t row = blockIdx.x;
     const std::uint32_t kv_head = blockIdx.y;
     if (row >= rows || kv_head >= kv_heads) return;
@@ -81,80 +156,50 @@ void muse_centroid_update_kernel(
         (static_cast<std::size_t>(global_layer_idx) * kv_num_pages + phys) * kv_heads + kv_head;
     const std::size_t dst_off = head_idx * kHeadDim + d0;
 
-    float mu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float rad = 0.0f;
+    float kmin[4] = {FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
+    float kmax[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
     const std::uint32_t page_off = pos % kPageTokens;
+    const std::uint32_t page_base = lp * kPageTokens;
 
-    if (page_off == 0u) {
-        const std::uint32_t n = end_row - row;
-        const float inv_n = 1.0f / static_cast<float>(n);
-        for (std::uint32_t r = row; r < end_row; ++r) {
-            const std::size_t src_off =
-                static_cast<std::size_t>(r) * k_row_stride + static_cast<std::size_t>(kv_head) * kHeadDim + d0;
+    if (page_off > 0u) {
+        for (std::uint32_t tok = 0u; tok < page_off; ++tok) {
+            float kv[4];
+            load_unrotated_k_tok_warp(
+                is_rotg4, kv_rotg4, kv_bf16, global_layer_idx, phys,
+                page_base, tok, kv_heads, kv_head, lane, kv);
             #pragma unroll
             for (std::uint32_t e = 0u; e < 4u; ++e) {
-                mu[e] += bf16_load_f32(k_ready[src_off + e]);
+                kmin[e] = fminf(kmin[e], kv[e]);
+                kmax[e] = fmaxf(kmax[e], kv[e]);
             }
         }
+    }
+
+    for (std::uint32_t r = row; r < end_row; ++r) {
+        const std::size_t src_off =
+            static_cast<std::size_t>(r) * k_row_stride + static_cast<std::size_t>(kv_head) * kHeadDim + d0;
         #pragma unroll
         for (std::uint32_t e = 0u; e < 4u; ++e) {
-            mu[e] = bf16_load_f32(f32_store_bf16(mu[e] * inv_n));
-        }
-
-        for (std::uint32_t r = row; r < end_row; ++r) {
-            const std::size_t src_off =
-                static_cast<std::size_t>(r) * k_row_stride + static_cast<std::size_t>(kv_head) * kHeadDim + d0;
-            float sq = 0.0f;
-            #pragma unroll
-            for (std::uint32_t e = 0u; e < 4u; ++e) {
-                const float diff = bf16_load_f32(k_ready[src_off + e]) - mu[e];
-                sq += diff * diff;
-            }
-            const float dist = sqrtf(shelf::kernel::device::wave32_sum(sq));
-            rad = fmaxf(rad, dist);
-        }
-    } else {
-        #pragma unroll
-        for (std::uint32_t e = 0u; e < 4u; ++e) {
-            mu[e] = bf16_load_f32(k_centroid[dst_off + e]);
-        }
-        rad = k_radius[head_idx];
-        std::uint32_t count = page_off;
-        for (std::uint32_t r = row; r < end_row; ++r) {
-            const std::size_t src_off =
-                static_cast<std::size_t>(r) * k_row_stride + static_cast<std::size_t>(kv_head) * kHeadDim + d0;
-            const float inv_next = 1.0f / static_cast<float>(count + 1u);
-            float dsq = 0.0f;
-            #pragma unroll
-            for (std::uint32_t e = 0u; e < 4u; ++e) {
-                const float delta = (bf16_load_f32(k_ready[src_off + e]) - mu[e]) * inv_next;
-                mu[e] += delta;
-                dsq += delta * delta;
-            }
-            const float dnorm = sqrtf(shelf::kernel::device::wave32_sum(dsq));
-            rad = fmaxf(rad + dnorm, static_cast<float>(count) * dnorm);
-            ++count;
+            const float v = bf16_load_f32(k_ready[src_off + e]);
+            kmin[e] = fminf(kmin[e], v);
+            kmax[e] = fmaxf(kmax[e], v);
         }
     }
 
-    #pragma unroll
-    for (std::uint32_t e = 0u; e < 4u; ++e) {
-        k_centroid[dst_off + e] = f32_store_bf16(mu[e]);
-    }
-    if (lane == 0u) {
-        k_radius[head_idx] = rad;
-    }
+    *reinterpret_cast<std::uint32_t*>(k_min_fp8 + dst_off) =
+        detail::quant_f32x4_to_fp8_e4m3_floor(kmin[0], kmin[1], kmin[2], kmin[3]);
+    *reinterpret_cast<std::uint32_t*>(k_max_fp8 + dst_off) =
+        detail::quant_f32x4_to_fp8_e4m3_ceil(kmax[0], kmax[1], kmax[2], kmax[3]);
 }
 
 __global__ __launch_bounds__(128u)
-void muse_centroid_prefill_qbounds_kernel(
+void muse_cuboid_prefill_qbounds_kernel(
     const bf16_t* q_ready,
     std::uint32_t q_row_stride,
     std::uint32_t rows,
     std::uint32_t q_heads,
-    bf16_t* tile_q_centroid,
-    float* tile_q_radius) {
-    __shared__ float s_sq[128];
+    bf16_t* tile_q_min,
+    bf16_t* tile_q_max) {
     const std::uint32_t tile = blockIdx.x;
     const std::uint32_t qh = blockIdx.y;
     const std::uint32_t d = threadIdx.x;
@@ -162,40 +207,25 @@ void muse_centroid_prefill_qbounds_kernel(
     if (row0 >= rows || qh >= q_heads || d >= kHeadDim) return;
 
     const std::uint32_t r_end = min(rows, row0 + kPrefillTileRows);
-    const std::uint32_t n = r_end - row0;
-    float sum = 0.0f;
+    float qmin = FLT_MAX;
+    float qmax = -FLT_MAX;
     for (std::uint32_t r = row0; r < r_end; ++r) {
-        sum += bf16_load_f32(
+        const float v = bf16_load_f32(
             q_ready[static_cast<std::size_t>(r) * q_row_stride + static_cast<std::size_t>(qh) * kHeadDim + d]);
+        qmin = fminf(qmin, v);
+        qmax = fmaxf(qmax, v);
     }
-    const float mu = sum / static_cast<float>(n);
     const std::size_t head_idx = static_cast<std::size_t>(tile) * q_heads + qh;
-    tile_q_centroid[head_idx * kHeadDim + d] = f32_store_bf16(mu);
-
-    float max_r = 0.0f;
-    for (std::uint32_t r = row0; r < r_end; ++r) {
-        const float diff = bf16_load_f32(
-            q_ready[static_cast<std::size_t>(r) * q_row_stride + static_cast<std::size_t>(qh) * kHeadDim + d]) - mu;
-        s_sq[d] = diff * diff;
-        __syncthreads();
-        for (std::uint32_t step = 64u; step > 0u; step >>= 1u) {
-            if (d < step) s_sq[d] += s_sq[d + step];
-            __syncthreads();
-        }
-        if (d == 0u) max_r = fmaxf(max_r, sqrtf(s_sq[0]));
-        __syncthreads();
-    }
-    if (d == 0u) {
-        tile_q_radius[head_idx] = max_r;
-    }
+    tile_q_min[head_idx * kHeadDim + d] = f32_store_bf16(qmin);
+    tile_q_max[head_idx * kHeadDim + d] = f32_store_bf16(qmax);
 }
 
 __global__ __launch_bounds__(128u)
-void muse_centroid_prefill_score_kernel(
-    const bf16_t* tile_q_centroid,
-    const float* tile_q_radius,
-    const bf16_t* k_centroid,
-    const float* k_radius,
+void muse_cuboid_prefill_score_kernel(
+    const bf16_t* tile_q_min,
+    const bf16_t* tile_q_max,
+    const std::uint8_t* k_min_fp8,
+    const std::uint8_t* k_max_fp8,
     const std::uint32_t* row_sequence_slots,
     const std::uint32_t* block_tables,
     std::uint32_t block_table_stride,
@@ -231,34 +261,29 @@ void muse_centroid_prefill_score_kernel(
         const std::size_t k_head_idx =
             (static_cast<std::size_t>(global_layer_idx) * kv_num_pages + phys) * kv_heads + kvh;
         const std::size_t k_off = k_head_idx * kHeadDim + d0;
-        const float rk = k_radius[k_head_idx];
-        float km[4];
-        float km_sq = 0.0f;
-        #pragma unroll
-        for (std::uint32_t e = 0u; e < 4u; ++e) {
-            km[e] = bf16_load_f32(k_centroid[k_off + e]);
-            km_sq += km[e] * km[e];
-        }
-        const float km_norm = sqrtf(shelf::kernel::device::wave32_sum(km_sq));
+        const std::uint32_t kmin_p = *reinterpret_cast<const std::uint32_t*>(k_min_fp8 + k_off);
+        const std::uint32_t kmax_p = *reinterpret_cast<const std::uint32_t*>(k_max_fp8 + k_off);
+        const float4 kmin4 = shelf::kernel::device::dequant_fp8x4_f32(kmin_p);
+        const float4 kmax4 = shelf::kernel::device::dequant_fp8x4_f32(kmax_p);
+        const float kmin[4] = {kmin4.x, kmin4.y, kmin4.z, kmin4.w};
+        const float kmax[4] = {kmax4.x, kmax4.y, kmax4.z, kmax4.w};
         const std::uint32_t qh_base = kvh * q_per_kv;
         for (std::uint32_t g = 0u; g < q_per_kv; ++g) {
             const std::size_t q_head_idx =
                 static_cast<std::size_t>(tile) * q_heads + (qh_base + g);
             const std::size_t q_off = q_head_idx * kHeadDim + d0;
-            const float rq = tile_q_radius[q_head_idx];
             float dot_part = 0.0f;
-            float qm_sq = 0.0f;
             #pragma unroll
             for (std::uint32_t e = 0u; e < 4u; ++e) {
-                const float qm = bf16_load_f32(tile_q_centroid[q_off + e]);
-                dot_part += qm * km[e];
-                qm_sq += qm * qm;
+                const float qlo = bf16_load_f32(tile_q_min[q_off + e]);
+                const float qhi = bf16_load_f32(tile_q_max[q_off + e]);
+                const float p0 = qlo * kmin[e];
+                const float p1 = qlo * kmax[e];
+                const float p2 = qhi * kmin[e];
+                const float p3 = qhi * kmax[e];
+                dot_part += fmaxf(fmaxf(p0, p1), fmaxf(p2, p3));
             }
-            const float dot = shelf::kernel::device::wave32_sum(dot_part);
-            const float qm_norm = sqrtf(shelf::kernel::device::wave32_sum(qm_sq));
-            const float upper_a = dot + qm_norm * rk + rq * kSqrtHeadDim;
-            const float upper_b = dot + kSqrtHeadDim * rk + rq * km_norm;
-            const float upper = fminf(fminf(upper_a, upper_b), static_cast<float>(kHeadDim));
+            const float upper = shelf::kernel::device::wave32_sum(dot_part);
             best_score = fmaxf(best_score, upper);
         }
     }
@@ -593,20 +618,20 @@ Status MuseGlimmerSparseState::shutdown() noexcept {
         chunk_selected_pages_ = nullptr;
         chunk_scores_ = nullptr;
         tile_scores_ = nullptr;
-        tile_q_radius_ = nullptr;
-        tile_q_centroid_ = nullptr;
-        k_radius_ = nullptr;
-        k_centroid_ = nullptr;
+        tile_q_max_ = nullptr;
+        tile_q_min_ = nullptr;
+        k_max_fp8_ = nullptr;
+        k_min_fp8_ = nullptr;
     } else {
         free_dev(tile_compact_bits_, first_err);
         free_dev(d_chunk_active_k_, first_err);
         free_dev(chunk_selected_pages_, first_err);
         free_dev(chunk_scores_, first_err);
         free_dev(tile_scores_, first_err);
-        free_dev(tile_q_radius_, first_err);
-        free_dev(tile_q_centroid_, first_err);
-        free_dev(k_radius_, first_err);
-        free_dev(k_centroid_, first_err);
+        free_dev(tile_q_max_, first_err);
+        free_dev(tile_q_min_, first_err);
+        free_dev(k_max_fp8_, first_err);
+        free_dev(k_min_fp8_, first_err);
     }
     num_global_layers_ = 0u;
     kv_num_pages_ = 0u;
@@ -648,10 +673,10 @@ std::size_t MuseGlimmerSparseState::required_bytes(
     const std::size_t q_tile_elems = q_tile_heads * head_dim;
     const std::size_t score_elems = static_cast<std::size_t>(need_tiles) * max_logical_pages;
     const std::size_t bits_elems = static_cast<std::size_t>(need_tiles) * need_words;
-    return a256(kv_elems * sizeof(bf16_t)) +
-           a256(kv_head_count * sizeof(float)) +
+    return a256(kv_elems * sizeof(std::uint8_t)) +
+           a256(kv_elems * sizeof(std::uint8_t)) +
            a256(q_tile_elems * sizeof(bf16_t)) +
-           a256(q_tile_heads * sizeof(float)) +
+           a256(q_tile_elems * sizeof(bf16_t)) +
            a256(score_elems * sizeof(float)) +
            a256(static_cast<std::size_t>(max_logical_pages) * sizeof(float)) +
            a256(static_cast<std::size_t>(max_logical_pages) * sizeof(std::uint32_t)) +
@@ -717,10 +742,10 @@ Status MuseGlimmerSparseState::init_from_arena(
         off += a256(bytes);
         return p;
     };
-    k_centroid_ = static_cast<bf16_t*>(take(kv_elems * sizeof(bf16_t)));
-    k_radius_ = static_cast<float*>(take(kv_head_count * sizeof(float)));
-    tile_q_centroid_ = static_cast<bf16_t*>(take(q_tile_elems * sizeof(bf16_t)));
-    tile_q_radius_ = static_cast<float*>(take(q_tile_heads * sizeof(float)));
+    k_min_fp8_ = static_cast<std::uint8_t*>(take(kv_elems * sizeof(std::uint8_t)));
+    k_max_fp8_ = static_cast<std::uint8_t*>(take(kv_elems * sizeof(std::uint8_t)));
+    tile_q_min_ = static_cast<bf16_t*>(take(q_tile_elems * sizeof(bf16_t)));
+    tile_q_max_ = static_cast<bf16_t*>(take(q_tile_elems * sizeof(bf16_t)));
     tile_scores_ = static_cast<float*>(take(score_elems * sizeof(float)));
     chunk_scores_ = static_cast<float*>(take(static_cast<std::size_t>(max_logical_pages) * sizeof(float)));
     chunk_selected_pages_ = static_cast<std::uint32_t*>(take(static_cast<std::size_t>(max_logical_pages) * sizeof(std::uint32_t)));
@@ -776,10 +801,10 @@ Status MuseGlimmerSparseState::ensure_initialized(
     const std::size_t bits_elems =
         static_cast<std::size_t>(need_tiles) * need_words;
 
-    hipError_t err = alloc_dev(k_centroid_, kv_elems);
-    if (err == hipSuccess) err = alloc_dev(k_radius_, kv_head_count);
-    if (err == hipSuccess) err = alloc_dev(tile_q_centroid_, q_tile_elems);
-    if (err == hipSuccess) err = alloc_dev(tile_q_radius_, q_tile_heads);
+    hipError_t err = alloc_dev(k_min_fp8_, kv_elems);
+    if (err == hipSuccess) err = alloc_dev(k_max_fp8_, kv_elems);
+    if (err == hipSuccess) err = alloc_dev(tile_q_min_, q_tile_elems);
+    if (err == hipSuccess) err = alloc_dev(tile_q_max_, q_tile_elems);
     if (err == hipSuccess) err = alloc_dev(tile_scores_, score_elems);
     if (err == hipSuccess) err = alloc_dev(chunk_scores_, max_logical_pages);
     if (err == hipSuccess) err = alloc_dev(chunk_selected_pages_, max_logical_pages);
@@ -819,8 +844,14 @@ Status launch_muse_sparse_metadata_update(
         return Status::invalid_state("muse_glimmer sparse metadata: incomplete context", __FILE__, __LINE__);
     }
 
+    const bool is_rotg4 =
+        ctx.model_state.kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::ROTG4);
+    const bool is_bf16 =
+        ctx.model_state.kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::BF16);
+    if (!is_rotg4 && !is_bf16) return Status::make_ok();
+
     const dim3 grid(ctx.actual_rows, kv_heads);
-    muse_centroid_update_kernel<<<grid, 32u, 0, stream>>>(
+    muse_cuboid_update_kernel<<<grid, 32u, 0, stream>>>(
         k_ready,
         k_row_stride,
         ctx.row_sequence_slots,
@@ -832,8 +863,11 @@ Status launch_muse_sparse_metadata_update(
         kv_heads,
         state.kv_num_pages(),
         global_layer_idx,
-        state.k_centroid(),
-        state.k_radius());
+        is_rotg4,
+        ctx.model_state.kv_rotg4,
+        ctx.model_state.kv_bf16,
+        state.k_min_fp8(),
+        state.k_max_fp8());
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
         return Status::hip_error("muse_sparse_metadata_update_kernel", hipGetErrorString(err),
@@ -913,19 +947,19 @@ Status try_muse_glimmer_sparse_prefill(
 
     if (far_pages > chunk_topk) {
         const std::uint32_t far_groups = (far_pages + 3u) / 4u;
-        muse_centroid_prefill_qbounds_kernel<<<dim3(num_tiles, q_heads), kHeadDim, 0, stream>>>(
+        muse_cuboid_prefill_qbounds_kernel<<<dim3(num_tiles, q_heads), kHeadDim, 0, stream>>>(
             q_ready, q_row_stride, ctx.actual_rows, q_heads,
-            state.tile_q_centroid(), state.tile_q_radius());
+            state.tile_q_min(), state.tile_q_max());
         const hipError_t err_q = hipGetLastError();
         if (err_q != hipSuccess) {
-            return Status::hip_error("muse_centroid_prefill_qbounds_kernel", hipGetErrorString(err_q),
+            return Status::hip_error("muse_cuboid_prefill_qbounds_kernel", hipGetErrorString(err_q),
                                      __FILE__, __LINE__);
         }
-        muse_centroid_prefill_score_kernel<<<dim3(num_tiles, far_groups), 128u, 0, stream>>>(
-            state.tile_q_centroid(),
-            state.tile_q_radius(),
-            state.k_centroid(),
-            state.k_radius(),
+        muse_cuboid_prefill_score_kernel<<<dim3(num_tiles, far_groups), 128u, 0, stream>>>(
+            state.tile_q_min(),
+            state.tile_q_max(),
+            state.k_min_fp8(),
+            state.k_max_fp8(),
             ctx.row_sequence_slots,
             ctx.model_state.block_table.block_tables,
             ctx.model_state.block_table.block_table_stride,
@@ -941,7 +975,7 @@ Status try_muse_glimmer_sparse_prefill(
             state.tile_scores());
         const hipError_t err_sc = hipGetLastError();
         if (err_sc != hipSuccess) {
-            return Status::hip_error("muse_centroid_prefill_score_kernel", hipGetErrorString(err_sc),
+            return Status::hip_error("muse_cuboid_prefill_score_kernel", hipGetErrorString(err_sc),
                                      __FILE__, __LINE__);
         }
     }

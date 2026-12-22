@@ -43,7 +43,7 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 
 ## Mistral 5 の画像入力
 
-画像重みを含む NemoChonk の配布版または [EXL3-INT8 版](quantize.md)で、`build/shelf-server --model-dir /path/to/model --device 0,1 --vision` のように起動する。Pillow、NumPy、`opencv-python-headless`、PyTorch（CPU 版で可）、`safetensors` が必要。実行場所は `--vision-device auto` または `cpu` を指定する。`gpu` には対応しない。画像重みは最初の画像要求で CPU に読み込み、`--vision-cpu-dtype auto|fp32|int8|bf16` で計算形式を選べる。`auto` は従来の FP32 を維持し、`int8` は 8 層以上のモデルで先頭 1 層を FP32 に残し、残りの linear weights を block size 128 の per-channel INT8 へ動的にパックする。INT8 はメモリ消費を抑えられるが、CPU によっては FP32 より遅くなる。TP は 1、2、4 に対応し、内蔵 MTP の有無を問わない。
+画像重みを含む NemoChonk の配布版または [EXL3-INT8 版](quantize.md)で、`build/shelf-server --model-dir /path/to/model --device 0,1 --vision` のように起動する。Pillow、NumPy、`opencv-python-headless`、PyTorch（CPU 版で可）、`safetensors` が必要。実行場所は `--vision-device auto|gpu|cpu` で指定する。`auto` / `gpu` では ROCm 版 PyTorch が利用可能なら先頭 GPU で BF16 推論を行い、空き VRAM に応じて常駐または 2 スロット層別ストリーミングを使い、OOM 時は 1 スロット縮小して再試行し、それでも失敗した場合は CPU へ自動フォールバックする。`cpu` または GPU 非利用環境では CPU 推論となり、画像重みは最初の画像要求で CPU に読み込み、`--vision-cpu-dtype auto|fp32|int8|bf16` で計算形式を選べる。`auto` は従来の FP32 を維持し、`int8` は 8 層以上のモデルで先頭 1 層を FP32 に残し、残りの linear weights を block size 128 の per-channel INT8 へ動的にパックする。INT8 はメモリ消費を抑えられるが、CPU によっては FP32 より遅くなる。TP は 1、2、4 に対応し、内蔵 MTP の有無を問わない。
 
 `GET /v1/meta` の `vision_supported` が `true` のとき、Chat Completions で次のように指定する。複数の画像とテキストを同じ配列に入れられる。URL の形式、画像形式、枚数と画素数の上限は下記の Qwen4 と共通。画像重みがない場合、画像入力が無効な場合、構造化出力の文法と併用する場合は HTTP 400 が返る。
 

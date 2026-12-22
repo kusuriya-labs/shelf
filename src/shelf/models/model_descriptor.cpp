@@ -1547,7 +1547,7 @@ public:
             if (!config_.is_sliding(i)) ++num_global;
         }
         return static_cast<std::size_t>(num_global) * config_.num_key_value_heads *
-               (config_.head_dim * sizeof(bf16_t) + sizeof(float));
+               (2u * config_.head_dim * sizeof(std::uint8_t));
     }
 
     std::size_t kv_aux_fixed_bytes(

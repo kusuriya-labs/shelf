@@ -354,8 +354,6 @@ def build_compute_argv(opts) -> list[str]:
     config = _load_model_config(opts.model_dir)
     vision_device = getattr(opts, "vision_device", os.environ.get("SHELF_VISION_DEVICE", "auto"))
     if config.get("model_type") == "mistral5":
-        if resolve_vision_enabled(opts) and vision_device == "gpu":
-            raise SystemExit("Mistral 5 Vision は CPU / SHLFMM01 のみ対応です")
         max_seq_arg = "auto" if opts.max_seq_len in (None, "auto") else str(opts.max_seq_len)
         max_conc = int(getattr(opts, "max_concurrent_requests", 1))
         requested_drafts = getattr(opts, "mtp_drafts", None)
@@ -1815,14 +1813,23 @@ async def _serve(opts) -> int:
         if is_mistral5 and compute.capabilities.vision_supported:
             from serverlib.mistral5_vision import Mistral5VisionEncoder
             try:
+                first_gpu = int(str(opts.device).split(",")[0].strip())
+            except (TypeError, ValueError, IndexError):
+                first_gpu = 0
+            try:
                 vision_encoder = await asyncio.to_thread(
                     Mistral5VisionEncoder, opts.model_dir, processor,
-                    getattr(opts, "vision_cpu_dtype", "auto"))
+                    getattr(opts, "vision_cpu_dtype", "auto"),
+                    device=getattr(opts, "vision_device", "auto"),
+                    gpu_device_index=first_gpu)
             except Exception:
                 await compute.shutdown()
                 raise
-            vision_backend = "cpu"
-            _log("Mistral 5 Vision enabled (PyTorch CPU, SHLFMM01)")
+            vision_backend = vision_encoder.backend
+            if vision_backend.startswith("gpu"):
+                _log(f"Mistral 5 Vision enabled (PyTorch GPU cuda:{first_gpu}, BF16 streaming, SHLFMM01)")
+            else:
+                _log("Mistral 5 Vision enabled (PyTorch CPU, SHLFMM01)")
         elif is_muse_glimmer and getattr(compute.capabilities, "vision_supported", False):
             from serverlib.muse_glimmer_vision import (
                 MuseGlimmerVisionEncoder,
@@ -2208,6 +2215,8 @@ async def _serve(opts) -> int:
             pass
     _log("Shelf Server shutting down...")
     await runner.cleanup()
+    if vision_encoder is not None and hasattr(vision_encoder, "close"):
+        vision_encoder.close()
     return 1 if compute_failed else 0
 
 
