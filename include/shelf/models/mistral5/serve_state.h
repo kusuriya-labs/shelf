@@ -13,8 +13,14 @@ inline bool is_p2p_abort_message(const std::string& message) noexcept {
 
 class ServeFatalState {
 public:
-    bool observe(const Status& status, bool p2p_aborted) {
-        return state_.observe(status, p2p_aborted, "mistral5: P2P team aborted");
+    bool observe(const Status& status, bool p2p_aborted, bool mcu_poisoned = false) {
+        if (state_.observe(status, p2p_aborted, "mistral5: P2P team aborted")) {
+            return true;
+        }
+        if (mcu_poisoned) {
+            return state_.observe(status, true, "mistral5: MCU poisoned");
+        }
+        return false;
     }
 
     bool fatal() const noexcept { return state_.fatal(); }

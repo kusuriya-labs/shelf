@@ -23,7 +23,7 @@ def kMcuChainSlotMinStride : Nat := kMcuChainRecOffset + kMcuChainRecBytes
 def kMcuMaxNodes : Nat := 16384
 
 /-- `include/shelf/runtime/gpu_mcu/execution/micro_fsm.h`: `kMcuMaxVariants` -/
-def kMcuMaxVariants : Nat := 64
+def kMcuMaxVariants : Nat := 128
 
 /-- `include/shelf/runtime/gpu_mcu/execution/micro_fsm.h`: `kMcuMaxCompletionSlots` -/
 def kMcuMaxCompletionSlots : Nat := 32

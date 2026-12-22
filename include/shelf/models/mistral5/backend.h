@@ -6,6 +6,7 @@
 #include <shelf/models/mistral5/kernels/mtp.h>
 #include <shelf/models/mistral5/state/residency.h>
 #include <shelf/models/mistral5/state/slot_pool.h>
+#include <shelf/models/mistral5/mcu_v2/runtime.h>
 #include <shelf/models/mistral5/state/tp_team.h>
 #include <shelf/components/sampling/logit_processor.h>
 #include <shelf/components/spec/speculative_budget.h>
@@ -69,6 +70,15 @@ struct BackendConfig {
     Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
     GraphMode graph_mode = GraphMode::Auto;
     MkMode mk_mode = MkMode::Auto;
+    Mistral5McuMode mcu_mode = Mistral5McuMode::Auto;
+};
+
+struct MtpRoundSummaryRecord {
+    std::uint32_t planned_k = 0u;
+    std::uint32_t drafted = 0u;
+    std::uint32_t accepted = 0u;
+    std::uint32_t emitted_n = 0u;
+    bool early_stopped = false;
 };
 
 struct SpeculativeRoundResult {
@@ -77,6 +87,7 @@ struct SpeculativeRoundResult {
     std::uint32_t drafted = 0u;
     std::uint32_t accepted = 0u;
     bool early_stopped = false;
+    std::vector<MtpRoundSummaryRecord> round_summaries;
 };
 
 struct SamplingContext {
@@ -97,6 +108,7 @@ struct BatchDecodeLaneInput {
     scheduling::SamplingConfig sampling{};
     std::uint64_t sample_index = 0u;
     SamplingContext context{};
+    bool ignore_eos = false;
 };
 
 struct BatchDecodeLaneOutput {
@@ -106,6 +118,7 @@ struct BatchDecodeLaneOutput {
     std::uint32_t drafted = 0u;
     std::uint32_t accepted = 0u;
     bool early_stopped = false;
+    std::vector<MtpRoundSummaryRecord> round_summaries;
 };
 
 class Executor {
@@ -132,6 +145,7 @@ public:
     bool dyn_k_configured() const noexcept { return dyn_k_policy_.enabled; }
     bool dyn_k_enabled() const noexcept { return mtp_enabled() && dyn_k_configured(); }
     bool p2p_aborted() const noexcept;
+    bool mcu_poisoned() const noexcept;
     const MtpStats& mtp_stats() const noexcept { return mtp_stats_; }
     void reset_mtp_stats() noexcept { mtp_stats_.reset(); }
 
@@ -144,7 +158,10 @@ public:
         std::int32_t pending_token,
         std::uint32_t max_remaining_tokens,
         const scheduling::SamplingConfig& sampling,
-        std::uint64_t base_sample_index, SamplingContext context = {});
+        std::uint64_t base_sample_index,
+        SamplingContext context = {},
+        bool ignore_eos = false,
+        bool allow_burst = false);
 
     std::uint32_t max_concurrent_requests() const noexcept;
     void configure_prefix_cache(RadixConfig config) { slot_pool_.configure_prefix_cache(config); }
@@ -160,15 +177,19 @@ public:
         bool sync_mtp,
         std::vector<float>* last_logits = nullptr, SamplingContext context = {}, ImageRows images = {});
     Result<std::vector<BatchDecodeLaneOutput>> batched_ar_decode_step(
-        std::span<const BatchDecodeLaneInput> lanes);
+        std::span<const BatchDecodeLaneInput> lanes,
+        bool allow_burst = false);
     Result<std::vector<BatchDecodeLaneOutput>> batched_speculative_decode_round(
-        std::span<const BatchDecodeLaneInput> lanes);
+        std::span<const BatchDecodeLaneInput> lanes,
+        bool allow_burst = false);
 
     std::uint32_t seq_len() const noexcept;
     std::uint32_t mtp_seq_len() const noexcept;
     const Mistral5Config& config() const noexcept;
     const Residency& residency() const noexcept { return *residency_; }
     const Mistral5GraphCache& graph_cache() const noexcept { return *graph_cache_; }
+    bool mcu_v2_enabled() const noexcept;
+    mcu_v2::M5McuStats mcu_v2_stats() const noexcept;
     Status shutdown() noexcept;
 
 private:
@@ -266,10 +287,41 @@ private:
         std::span<const float> precomputed_lmax = {},
         std::span<const std::int32_t> precomputed_first_id = {},
         std::uint32_t row_offset = 0u);
+    Status ensure_top_p_workspace(std::uint32_t rows);
+    Result<bool> try_mcu_v2_single_slot_ar(
+        std::int32_t pending_token,
+        std::uint32_t max_remaining_tokens,
+        const scheduling::SamplingConfig& sampling,
+        std::uint64_t base_sample_index,
+        bool ignore_eos,
+        bool allow_burst,
+        SpeculativeRoundResult& out);
+    Result<bool> try_mcu_v2_single_slot_mtp(
+        std::int32_t pending_token,
+        std::uint32_t max_remaining_tokens,
+        std::uint32_t planned_k,
+        const scheduling::SamplingConfig& sampling,
+        std::uint64_t base_sample_index,
+        bool ignore_eos,
+        bool allow_burst,
+        SpeculativeRoundResult& out);
+    Result<bool> try_mcu_v2_batched_ar(
+        std::span<const BatchDecodeLaneInput> lanes,
+        bool allow_burst,
+        std::vector<BatchDecodeLaneOutput>& out);
+    Result<bool> try_mcu_v2_batched_mtp(
+        std::span<const BatchDecodeLaneInput> lanes,
+        std::uint32_t uniform_k,
+        bool allow_burst,
+        std::vector<BatchDecodeLaneOutput>& out);
+
+    Status check_ready() const;
 
     std::unique_ptr<Residency> residency_;
     std::unique_ptr<TpTeam> team_;
     std::unique_ptr<Mistral5GraphCache> graph_cache_;
+    std::unique_ptr<mcu_v2::Mistral5McuV2Runtime> mcu_v2_;
+    bool mcu_hip_stream_dirty_ = true;
     SlotPagePool slot_pool_{};
     std::uint32_t resolved_mtp_drafts_ = 0u;
     DynKPolicyConfig dyn_k_policy_{};

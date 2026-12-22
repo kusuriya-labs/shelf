@@ -124,4 +124,49 @@ Result<GpuMcuWorkerSubstrate> gpu_mcu_create_worker_substrate(
     return out;
 }
 
+Result<GpuMcuWorkerSubstrate> gpu_mcu_create_noncoop_worker_substrate(
+    int device,
+    uint32_t control_wgps,
+    uint32_t queue_size) {
+    if (device < 0 || control_wgps == 0u) {
+        return Status::invalid_argument("invalid non-coop GPU-MCU substrate arguments",
+                                        __FILE__, __LINE__);
+    }
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, device) != hipSuccess) {
+        return Status::hip_error("hipGetDeviceProperties", "query failed",
+                                 __FILE__, __LINE__);
+    }
+    if (!gpu_mcu_device_props_supported(prop)) {
+        return Status::unsupported("GPU-MCU requires a 32-WGP RDNA4 GPU",
+                                   __FILE__, __LINE__);
+    }
+    const uint32_t total_wgps = static_cast<uint32_t>(prop.multiProcessorCount);
+    if (total_wgps <= control_wgps) {
+        return Status::invalid_argument("control WGP must leave worker WGPs",
+                                        __FILE__, __LINE__);
+    }
+
+    auto part = GpuMcuCuPartition::create(device, control_wgps, true);
+    if (!part.ok()) return part.status();
+
+    GpuMcuWorkerSubstrate out{};
+    out.selection.shared_wgp = true;
+    out.selection.total_wgps = total_wgps;
+    out.selection.control_wgps = control_wgps;
+    out.selection.worker_wgps = total_wgps;
+    out.selection.active_grid = gpu_mcu_shared_wgp_grid(total_wgps);
+    out.partition = part.release();
+
+    auto q = GpuMcuAqlQueue::create_with_mask(
+        device, AqlQueueOwner::GpuMcu, queue_size,
+        out.partition.hsa_worker_cu_mask_view());
+    if (!q.ok()) {
+        (void)out.partition.shutdown();
+        return q.status();
+    }
+    out.queue = q.release();
+    return out;
+}
+
 }

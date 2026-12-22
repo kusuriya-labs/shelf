@@ -1,4 +1,5 @@
 #include <shelf/models/mistral5/kernels/dsa.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 #include <shelf/kernels/fused/detail/rotg4_common.h>
 #include <shelf/kernels/fused/detail/rotg4_encode.h>
 
@@ -9,7 +10,7 @@
 #include <cstdlib>
 
 namespace shelf::mistral5 {
-namespace {
+SHELF_M5_KERNEL_NS_BEGIN
 
 using short8_t = short __attribute__((ext_vector_type(8)));
 using half8_t = _Float16 __attribute__((ext_vector_type(8)));
@@ -3708,7 +3709,7 @@ std::uint32_t select_mqa_splitk_count(std::uint32_t rows, std::uint32_t max_slot
     return s;
 }
 
-}
+SHELF_M5_KERNEL_NS_END
 
 hipError_t launch_kv_write_fp8(
     const bf16_t* k,
@@ -3728,7 +3729,7 @@ hipError_t launch_kv_write_fp8(
     std::uint32_t slot_id) {
     if (rows == 0u || num_kv_heads == 0u) return hipSuccess;
     const dim3 grid(rows, num_kv_heads, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_kv_write_fp8_kernel, grid, dim3(128u), 0u, stream,
         k, v, kv_cache, base_pos, num_kv_heads, dcp_rank, dcp_world, dcp_page_size,
         step_desc, batch_desc, page_table, max_local_pages, slot_id);
@@ -3755,7 +3756,7 @@ hipError_t launch_kv_write_bf16(
     std::uint32_t slot_id) {
     if (rows == 0u || num_kv_heads == 0u || head_dim == 0u) return hipSuccess;
     const dim3 grid((head_dim + 255u) / 256u, rows, num_kv_heads);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_kv_write_bf16_kernel, grid, dim3(256u), 0u, stream,
         k, v, k_cache, v_cache, base_pos, num_kv_heads, head_dim,
         dcp_rank, dcp_world, dcp_page_size,
@@ -3780,7 +3781,7 @@ hipError_t launch_dsa_k_write_fp8(
     std::uint32_t max_local_pages,
     std::uint32_t slot_id) {
     if (rows == 0u || head_dim == 0u) return hipSuccess;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_dsa_k_write_fp8_kernel, dim3(rows), dim3(128u), 0u, stream,
         k_normed, k_cache_fp8, k_cache_scales, base_pos, head_dim,
         dcp_rank, dcp_world, dcp_page_size,
@@ -3805,7 +3806,7 @@ hipError_t launch_dsa_k_write_bf16(
     std::uint32_t slot_id) {
     if (rows == 0u || head_dim == 0u) return hipSuccess;
     const dim3 grid((head_dim + 127u) / 128u, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_dsa_k_write_bf16_kernel, grid, dim3(128u), 0u, stream,
         k_normed, k_cache_bf16, base_pos, head_dim, dcp_rank, dcp_world, dcp_page_size,
         step_desc, batch_desc, page_table, max_local_pages, slot_id);
@@ -3869,7 +3870,7 @@ hipError_t launch_dsa_scores(
         if (fp8_indexer) {
             if (!use_desc && rows >= 16u) {
                 if (q_fp8_scratch != nullptr && q_wscale_scratch != nullptr) {
-                    hipLaunchKernelGGL(
+                    SHELF_M5_LAUNCH(
                         mistral5_dsa_q_quant_fp8_kernel, dim3(rows), dim3(128u), 0u, stream,
                         q, weights, q_fp8_scratch, q_wscale_scratch, rows, weights_scale);
                     const hipError_t qerr = hipGetLastError();
@@ -3878,7 +3879,7 @@ hipError_t launch_dsa_scores(
                     const std::uint32_t gx_cap = (512u + gy - 1u) / gy;
                     const std::uint32_t gx_t = k64_tiles < gx_cap ? k64_tiles : gx_cap;
                     const dim3 grid(gx_t == 0u ? 1u : gx_t, gy, 1u);
-                    hipLaunchKernelGGL(
+                    SHELF_M5_LAUNCH(
                         mistral5_dsa_score_fp8_wmma_tiled_kernel, grid, dim3(128u), 0u, stream,
                         q_fp8_scratch, q_wscale_scratch, k_cache_fp8, k_cache_scales, scores,
                         base_pos, rows, local_total, score_stride, dcp_rank, dcp_world, dcp_page_size,
@@ -3886,7 +3887,7 @@ hipError_t launch_dsa_scores(
                     return hipGetLastError();
                 }
                 const dim3 grid((local_total + 15u) / 16u, (rows + 15u) / 16u, 1u);
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_dsa_score_fp8_wmma_kernel, grid, dim3(128u), 0u, stream,
                     q, weights, k_cache_fp8, k_cache_scales, scores,
                     base_pos, rows, local_total, score_stride, weights_scale,
@@ -3897,7 +3898,7 @@ hipError_t launch_dsa_scores(
             const std::uint32_t gx_cap = 256u / gy > 0u ? 256u / gy : 1u;
             const std::uint32_t gx_s = k64_tiles < gx_cap ? k64_tiles : gx_cap;
             const dim3 grid(gx_s == 0u ? 1u : gx_s, gy, 1u);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_dsa_score_fp8_wmma_small_kernel, grid, dim3(128u), 0u, stream,
                 q, weights, k_cache_fp8, k_cache_scales, scores,
                 base_pos, rows, local_total, score_stride, weights_scale,
@@ -3910,7 +3911,7 @@ hipError_t launch_dsa_scores(
             const std::uint32_t gx_cap = (512u + gy - 1u) / gy;
             const std::uint32_t gx_t = k64_tiles < gx_cap ? k64_tiles : gx_cap;
             const dim3 grid(gx_t == 0u ? 1u : gx_t, gy, 1u);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_dsa_score_bf16_wmma_tiled_kernel, grid, dim3(128u), 0u, stream,
                 q, weights, k_cache_bf16, scores,
                 base_pos, rows, local_total, score_stride, weights_scale,
@@ -3921,7 +3922,7 @@ hipError_t launch_dsa_scores(
         const std::uint32_t gx_cap = 256u / gy > 0u ? 256u / gy : 1u;
         const std::uint32_t gx_s = k64_tiles < gx_cap ? k64_tiles : gx_cap;
         const dim3 grid(gx_s == 0u ? 1u : gx_s, gy, 1u);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_dsa_score_bf16_wmma_small_kernel, grid, dim3(128u), 0u, stream,
             q, weights, k_cache_bf16, scores,
             base_pos, rows, local_total, score_stride, weights_scale,
@@ -3931,7 +3932,7 @@ hipError_t launch_dsa_scores(
     }
 
     const dim3 grid(gx, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_dsa_score_kernel, grid, dim3(128u), 0u, stream,
         q, weights, k_cache_fp8, k_cache_scales, k_cache_bf16,
         fp8_indexer ? 1u : 0u, scores, base_pos, local_total, score_stride,
@@ -3990,7 +3991,7 @@ hipError_t launch_dsa_topk(
 
     if (use_multi) {
         const std::uint32_t num_ctas = (rows <= 4u) ? 16u : 8u;
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_dsa_topk_multi_hist_kernel,
             dim3(num_ctas, rows, 1u), dim3(256u), 0u, stream,
             scores, topk_indices, topk_scores_out, topk_counts,
@@ -4001,14 +4002,14 @@ hipError_t launch_dsa_topk(
         hipError_t err = hipGetLastError();
         if (err != hipSuccess) return err;
 
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_dsa_topk_multi_select_b0_kernel,
             dim3(rows), dim3(256u), 0u, stream,
             multi_part_hist, multi_state, topk, num_ctas, multi_cand_cap);
         err = hipGetLastError();
         if (err != hipSuccess) return err;
 
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_dsa_topk_multi_scatter_kernel,
             dim3(num_ctas, rows, 1u), dim3(256u), 0u, stream,
             scores, topk_indices, topk_scores_out, multi_state,
@@ -4018,7 +4019,7 @@ hipError_t launch_dsa_topk(
         err = hipGetLastError();
         if (err != hipSuccess) return err;
 
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_dsa_topk_multi_finalize_kernel,
             dim3(rows), dim3(256u), 0u, stream,
             scores, topk_indices, topk_scores_out, topk_counts,
@@ -4028,7 +4029,7 @@ hipError_t launch_dsa_topk(
         return hipGetLastError();
     }
 
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_dsa_topk_kernel, dim3(rows), dim3(256u), 0u, stream,
         scores, topk_indices, topk_scores_out, topk_counts,
         base_pos, score_stride, topk, dcp_rank, dcp_world, dcp_page_size,
@@ -4076,7 +4077,7 @@ hipError_t launch_sparse_mqa_attention(
             (has_indexer && (!topk_indices || !topk_counts || !topk_stride || topk_stride > 2048u))) {
             return hipErrorInvalidValue;
         }
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_sparse_mqa_attn_16q_wmma_kernel<true, true>),
             dim3(rows, 2u), dim3(128u), 0u, stream,
             q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
@@ -4104,7 +4105,7 @@ hipError_t launch_sparse_mqa_attention(
               (use_desc || eager_max_keys >= 256u)));
 
         if (use_splitk) {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_sparse_mqa_attn_16q_wmma64_splitk_kernel,
                 dim3(rows, num_splits, 1u), dim3(128u), 0u, stream,
                 q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
@@ -4116,12 +4117,12 @@ hipError_t launch_sparse_mqa_attention(
             if (err != hipSuccess) return err;
 
             if (is_partial) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_splitk_merge_kernel<true>),
                     dim3(16u, rows, 1u), dim3(256u), 0u, stream,
                     splitk_o, splitk_lse, output, partial_o_f32, partial_lse_f32, num_splits);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_splitk_merge_kernel<false>),
                     dim3(16u, rows, 1u), dim3(256u), 0u, stream,
                     splitk_o, splitk_lse, output, partial_o_f32, partial_lse_f32, num_splits);
@@ -4130,7 +4131,7 @@ hipError_t launch_sparse_mqa_attention(
         }
 
         if (is_partial) {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_sparse_mqa_attn_16q_wmma64_kernel<true>),
                 dim3(rows), dim3(128u), 0u, stream,
                 q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
@@ -4139,7 +4140,7 @@ hipError_t launch_sparse_mqa_attention(
                 base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size, step_desc,
                 batch_desc, page_table, max_local_pages, slot_id);
         } else {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_sparse_mqa_attn_16q_wmma64_kernel<false>),
                 dim3(rows), dim3(128u), 0u, stream,
                 q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
@@ -4152,7 +4153,7 @@ hipError_t launch_sparse_mqa_attention(
     }
 
     const dim3 grid(num_q_heads, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_sparse_mqa_attn_hd256_kernel, grid, dim3(32u), 0u, stream,
         q, kv_cache_fp8, k_cache_bf16, v_cache_bf16,
         fp8_kv_cache ? 1u : 0u, topk_indices, topk_counts,
@@ -4165,7 +4166,7 @@ hipError_t launch_sparse_mqa_attention(
     return hipGetLastError();
 }
 
-namespace {
+SHELF_M5_KERNEL_NS_BEGIN
 
 template <std::uint32_t kKBits>
 __global__ void __launch_bounds__(64) mistral5_kv_write_rotg4_kernel(
@@ -5251,7 +5252,7 @@ __global__ void __launch_bounds__(32) mistral5_sparse_mqa_rotg4_hd256_kernel(
     }
 }
 
-}
+SHELF_M5_KERNEL_NS_END
 
 hipError_t launch_kv_write_rotg4(
     const bf16_t* k,
@@ -5281,13 +5282,13 @@ hipError_t launch_kv_write_rotg4(
     }
     const dim3 grid(rows, num_kv_heads, 1u);
     if (format.k_bits == 5u) {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_kv_write_rotg4_kernel<5u>), grid, dim3(64u), 0u, stream,
             k, v, k_cache, v_cache, k_sink, v_sink, static_cast<std::uint32_t>(format.sink_tokens),
             base_pos, num_kv_heads, dcp_rank, dcp_world, dcp_page_size,
             step_desc, batch_desc, page_table, max_local_pages, slot_id);
     } else {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_kv_write_rotg4_kernel<4u>), grid, dim3(64u), 0u, stream,
             k, v, k_cache, v_cache, k_sink, v_sink, static_cast<std::uint32_t>(format.sink_tokens),
             base_pos, num_kv_heads, dcp_rank, dcp_world, dcp_page_size,
@@ -5347,7 +5348,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
             return hipErrorInvalidValue;
         }
         if (format.k_bits == 5u) {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_sparse_mqa_rotg4_16q_kernel<5u, true, true>),
                 dim3(rows, 2u), dim3(128u), 0u, stream,
                 q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
@@ -5356,7 +5357,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
                 base_pos, topk_stride, 0u, 1u, dcp_page_size, step_desc,
                 batch_desc, page_table, max_local_pages, slot_id);
         } else {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_sparse_mqa_rotg4_16q_kernel<4u, true, true>),
                 dim3(rows, 2u), dim3(128u), 0u, stream,
                 q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
@@ -5386,7 +5387,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
 
         if (use_splitk) {
             if (format.k_bits == 5u) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_rotg4_16q_splitk_kernel<5u>),
                     dim3(rows, num_splits, 1u), dim3(128u), 0u, stream,
                     q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
@@ -5395,7 +5396,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
                     base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size,
                     step_desc, batch_desc, page_table, max_local_pages, slot_id);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_rotg4_16q_splitk_kernel<4u>),
                     dim3(rows, num_splits, 1u), dim3(128u), 0u, stream,
                     q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
@@ -5408,12 +5409,12 @@ hipError_t launch_sparse_mqa_attention_rotg4(
             if (err != hipSuccess) return err;
 
             if (is_partial) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_rotg4_splitk_merge_kernel<true>),
                     dim3(16u, rows, 1u), dim3(256u), 0u, stream,
                     splitk_o, splitk_lse, output, partial_o_f32, partial_lse_f32, num_splits);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_rotg4_splitk_merge_kernel<false>),
                     dim3(16u, rows, 1u), dim3(256u), 0u, stream,
                     splitk_o, splitk_lse, output, partial_o_f32, partial_lse_f32, num_splits);
@@ -5423,7 +5424,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
 
         if (format.k_bits == 5u) {
             if (is_partial) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_rotg4_16q_kernel<5u, true, false>),
                     dim3(rows), dim3(128u), 0u, stream,
                     q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
@@ -5432,7 +5433,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
                     base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size, step_desc,
                     batch_desc, page_table, max_local_pages, slot_id);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_rotg4_16q_kernel<5u, false, false>),
                     dim3(rows), dim3(128u), 0u, stream,
                     q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
@@ -5443,7 +5444,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
             }
         } else {
             if (is_partial) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_rotg4_16q_kernel<4u, true, false>),
                     dim3(rows), dim3(128u), 0u, stream,
                     q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
@@ -5452,7 +5453,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
                     base_pos, topk_stride, dcp_rank, dcp_world, dcp_page_size, step_desc,
                     batch_desc, page_table, max_local_pages, slot_id);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_sparse_mqa_rotg4_16q_kernel<4u, false, false>),
                     dim3(rows), dim3(128u), 0u, stream,
                     q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
@@ -5467,7 +5468,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
 
     const dim3 grid(num_q_heads, rows, 1u);
     if (format.k_bits == 5u) {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_sparse_mqa_rotg4_hd256_kernel<5u>), grid, dim3(32u), 0u, stream,
             q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
             topk_indices, topk_counts, has_indexer ? 1u : 0u, output,
@@ -5477,7 +5478,7 @@ hipError_t launch_sparse_mqa_attention_rotg4(
             dcp_rank, dcp_world, dcp_page_size, step_desc,
             batch_desc, page_table, max_local_pages, slot_id);
     } else {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_sparse_mqa_rotg4_hd256_kernel<4u>), grid, dim3(32u), 0u, stream,
             q, k_cache, v_cache, k_sink, v_sink, sink_tokens,
             topk_indices, topk_counts, has_indexer ? 1u : 0u, output,

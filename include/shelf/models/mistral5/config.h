@@ -76,6 +76,12 @@ enum class MkMode : std::uint8_t {
     Off = 2u,
 };
 
+enum class Mistral5McuMode : std::uint8_t {
+    Off = 0u,
+    On = 1u,
+    Auto = 2u,
+};
+
 enum class KvCachePolicy : std::uint8_t {
     Auto = 0u,
     Fp8 = 1u,

@@ -1,4 +1,5 @@
 #include <shelf/kernels/optimized/linear/bf16.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 #include <shelf/kernels/fused/detail/bf16_exact_rows_device.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 #include <shelf/core/memory/types.h>
@@ -8,11 +9,16 @@
 #include <cstddef>
 
 namespace shelf::kernel {
+#if defined(SHELF_GPU_MCU_HSACO)
+namespace m5_bf16_hsaco {
+#endif
 
 extern "C" __global__ __launch_bounds__(256)
 void shelf_gemm_bf16_exact_rows_1(Bf16GemmExactRowsArgs args);
 
+#if !defined(SHELF_GPU_MCU_HSACO)
 namespace {
+#endif
 
 using detail::short8_t;
 using detail::short2_t;
@@ -472,10 +478,11 @@ hipError_t launch_smallm_variant(
         return hipErrorNotSupported;
     } else {
         const dim3 grid((out_features + kTileOut * kOutTiles - 1u) / (kTileOut * kOutTiles), 1, 1);
-        gemm_bf16_wmma_smallm_kernel<kRowTiles, kOutTiles, kWaves, kParts>
-            <<<grid, 32u * kWaves, 0, stream>>>(
-                weight, input, output, static_cast<uint32_t>(output_dtype), rows, out_features,
-                k, input_row_stride, output_row_stride);
+        SHELF_M5_TRIPLE_LAUNCH(
+            (gemm_bf16_wmma_smallm_kernel<kRowTiles, kOutTiles, kWaves, kParts>),
+            grid, 32u * kWaves, 0, stream,
+            weight, input, output, static_cast<uint32_t>(output_dtype), rows, out_features,
+            k, input_row_stride, output_row_stride);
         return hipGetLastError();
     }
 }
@@ -707,7 +714,8 @@ __global__ void __launch_bounds__(kExactRowsThreads) gemm_bf16_exact_rows_dot2_k
 
 #define PS_LAUNCH_EXACT_ROWS(R)                                                    \
     case R:                                                                        \
-        gemm_bf16_exact_rows_kernel<R><<<grid, kExactRowsThreads, 0, stream>>>(    \
+        SHELF_M5_TRIPLE_LAUNCH(                                                    \
+            (gemm_bf16_exact_rows_kernel<R>), grid, kExactRowsThreads, 0, stream,  \
             weight, input, output, static_cast<uint32_t>(output_dtype),            \
             out_features, k, input_row_stride, output_row_stride);                 \
         break;
@@ -764,8 +772,7 @@ hipError_t launch_gemm_bf16_exact_rows(
             args.k = k;
             args.input_row_stride = input_row_stride;
             args.output_row_stride = output_row_stride;
-            shelf_gemm_bf16_exact_rows_1<<<grid, kExactRowsThreads,
-                                                       0, stream>>>(args);
+            SHELF_M5_TRIPLE_LAUNCH(shelf_gemm_bf16_exact_rows_1, grid, kExactRowsThreads, 0, stream, args);
             break;
         }
         PS_LAUNCH_EXACT_ROWS(2u)
@@ -791,7 +798,8 @@ hipError_t launch_gemm_bf16_exact_rows(
 
 #define PS_LAUNCH_EXACT_ROWS_DOT2(R)                                               \
     case R:                                                                        \
-        gemm_bf16_exact_rows_dot2_kernel<R><<<grid, kExactRowsThreads, 0, stream>>>(\
+        SHELF_M5_TRIPLE_LAUNCH(                                                    \
+            (gemm_bf16_exact_rows_dot2_kernel<R>), grid, kExactRowsThreads, 0, stream, \
             weight, input, output, static_cast<uint32_t>(output_dtype),            \
             out_features, k, input_row_stride, output_row_stride);                 \
         break;
@@ -860,7 +868,9 @@ hipError_t launch_gemm_bf16_exact_rows_dot2(
 #undef PS_LAUNCH_EXACT_ROWS_DOT2
 #undef PS_LAUNCH_EXACT_ROWS
 
-}  // namespace
+#if !defined(SHELF_GPU_MCU_HSACO)
+}
+#endif
 
 
 extern "C" __global__ __launch_bounds__(kExactRowsThreads)
@@ -941,7 +951,8 @@ hipError_t launch_gemm_bf16_small_rows(
     const uint32_t grid = out_features;
     switch (rows) {
 #define PS_LAUNCH_SMALL_ROWS(R)                                                \
-    gemm_bf16_small_rows_kernel<R><<<grid, kExactRowsThreads, 0, stream>>>(    \
+    SHELF_M5_TRIPLE_LAUNCH(                                                    \
+        (gemm_bf16_small_rows_kernel<R>), grid, kExactRowsThreads, 0, stream,  \
         weight, input, output, static_cast<uint32_t>(output_dtype),             \
         out_features, k, input_row_stride, output_row_stride);                  \
     return hipGetLastError()
@@ -1014,7 +1025,8 @@ hipError_t launch_gemm_bf16(
             input_row_stride, output_row_stride, stream);
     case Bf16GemmConfigId::WmmaKPartition: {
         const dim3 grid(out_tiles, bf16_wmma_grid_y(rows, 1u), 1);
-        gemm_bf16_splitk_wmma_kernel<<<grid, kSplitThreadsPerBlock, 0, stream>>>(
+        SHELF_M5_TRIPLE_LAUNCH(
+            gemm_bf16_splitk_wmma_kernel, grid, kSplitThreadsPerBlock, 0, stream,
             weight, input, output,
             static_cast<uint32_t>(output_dtype), rows, out_features, k,
             input_row_stride, output_row_stride);
@@ -1024,16 +1036,18 @@ hipError_t launch_gemm_bf16(
         if (rows >= 512u) {
             const dim3 grid(bf16_wmma_grid_x_wide(out_features),
                             bf16_wmma_grid_y(rows, kWideRowTiles), 1);
-            gemm_bf16_wmma_kernel<kWideRowTiles, kWideOutTiles>
-                <<<grid, kThreadsPerBlock, 0, stream>>>(
+            SHELF_M5_TRIPLE_LAUNCH(
+                (gemm_bf16_wmma_kernel<kWideRowTiles, kWideOutTiles>),
+                grid, kThreadsPerBlock, 0, stream,
                 weight, input, output,
                 static_cast<uint32_t>(output_dtype), rows, out_features, k,
                 input_row_stride, output_row_stride);
         } else {
             const dim3 grid(bf16_wmma_grid_x(out_features),
                             bf16_wmma_grid_y(rows, kWideRowTiles), 1);
-            gemm_bf16_wmma_kernel<kWideRowTiles, 1u>
-                <<<grid, kThreadsPerBlock, 0, stream>>>(
+            SHELF_M5_TRIPLE_LAUNCH(
+                (gemm_bf16_wmma_kernel<kWideRowTiles, 1u>),
+                grid, kThreadsPerBlock, 0, stream,
                 weight, input, output,
                 static_cast<uint32_t>(output_dtype), rows, out_features, k,
                 input_row_stride, output_row_stride);
@@ -1043,7 +1057,8 @@ hipError_t launch_gemm_bf16(
     case Bf16GemmConfigId::Wmma:
     default: {
         const dim3 grid(out_tiles, bf16_wmma_grid_y(rows, 1u), 1);
-        gemm_bf16_wmma_kernel<1u, 1u><<<grid, kThreadsPerBlock, 0, stream>>>(
+        SHELF_M5_TRIPLE_LAUNCH(
+            (gemm_bf16_wmma_kernel<1u, 1u>), grid, kThreadsPerBlock, 0, stream,
             weight, input, output,
             static_cast<uint32_t>(output_dtype), rows, out_features, k,
             input_row_stride, output_row_stride);
@@ -1052,4 +1067,7 @@ hipError_t launch_gemm_bf16(
     }
 }
 
+#if defined(SHELF_GPU_MCU_HSACO)
+}
+#endif
 }  // namespace shelf::kernel

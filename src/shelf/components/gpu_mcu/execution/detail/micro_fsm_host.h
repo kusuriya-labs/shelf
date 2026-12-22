@@ -274,11 +274,12 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
     for (uint32_t i = 0; i < config.kernarg_source_count; ++i) {
         const McuKernargSourceDesc& source = sources[i];
         if ((source.flags & ~(kMcuKernargSourcePrepared |
-                              kMcuKernargSourceSupervisorProbe)) != 0u) {
+                              kMcuKernargSourceSupervisorProbe |
+                              kMcuKernargSourceDirect)) != 0u) {
             return Status::invalid_argument("unknown kernarg source flags",
                                             __FILE__, __LINE__);
         }
-        if ((source.flags & kMcuKernargSourcePrepared) != 0u &&
+        if ((source.flags & (kMcuKernargSourcePrepared | kMcuKernargSourceDirect)) != 0u &&
             (source.source == 0ull || source.explicit_args_bytes == 0u)) {
             return Status::invalid_argument("incomplete prepared kernarg source",
                                             __FILE__, __LINE__);
@@ -304,12 +305,6 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
                 "kernarg slot stride does not cover a variant segment", __FILE__,
                 __LINE__);
         }
-        if (config.chain_enabled != 0u &&
-            aql_kernarg_slot_stride(v.kernarg_size) > kMcuChainRecOffset) {
-            return Status::invalid_state(
-                "variant kernarg+metadata overlaps kMcuChainRecOffset",
-                __FILE__, __LINE__);
-        }
     }
     if (config.chain_enabled != 0u) {
         if (config.chain_counter == nullptr) {
@@ -334,6 +329,13 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
         }
         if (node.variant_id >= config.variant_count) continue;
         const McuKernelVariantDesc& v = variants[node.variant_id];
+        if (config.chain_enabled != 0u &&
+            (node.flags & kMcuNodeChainCapable) != 0u &&
+            aql_kernarg_slot_stride(v.kernarg_size) > kMcuChainRecOffset) {
+            return Status::invalid_state(
+                "variant kernarg+metadata overlaps kMcuChainRecOffset",
+                __FILE__, __LINE__);
+        }
         if (static_cast<AqlHiddenArgsPolicy>(v.hidden_args_policy) !=
             AqlHiddenArgsPolicy::Required) {
             continue;

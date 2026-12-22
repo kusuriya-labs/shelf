@@ -325,7 +325,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 
 ### 6.2 HSACO 静的埋め込みと `spill=0` 強制
 
-- **ビルド埋め込み（`cmake/gpu_mcu/substrate.cmake`, `cmake/targets.cmake`, `embed.cmake`）**: 合計 **21 個の単独 `.elf.hsaco`**（`shelf_gpu_mcu` の `worker_image.cpp` へモデル非依存／汎用ブロック 15 個＋`p2p_ring_setup.hip` へ `p2p_allreduce_mcu` 1 個、`shelf_qwen4` の `mcu_worker_images.cpp` へ Qwen4 メガカーネル 4 個＋`mcu_batch_mtp.hip` へ `qwen4_batch_mtp_draft` 1 個）を `-x hip --cuda-device-only --no-gpu-bundle-output -DSHELF_GPU_MCU_HSACO=1 --offload-arch=gfx1201` でビルドし（`micro_fsm` は `-Os`、他は `-O3`）、`alignas(64)` の C++ バイト配列 `.inc` として静的埋め込みする。`*_g124` / `*_g128` の二重 HSACO は動的グリッド対応により一本化済みで、全イメージパスは `build/gpu_mcu_images.txt` へ出力される。
+- **ビルド埋め込み（`cmake/gpu_mcu/substrate.cmake`, `cmake/targets.cmake`, `embed.cmake`）**: 合計 **29 個の単独 `.elf.hsaco`**（`shelf_gpu_mcu` の `worker_image.cpp` へモデル非依存／汎用ブロック 15 個＋`p2p_ring_setup.hip` へ `p2p_allreduce_mcu` 1 個、`shelf_qwen4` の `mcu_worker_images.cpp` へ Qwen4 メガカーネル 4 個＋`mcu_batch_mtp.hip` へ `qwen4_batch_mtp_draft` 1 個、`shelf_mistral5_model` の `mcu_v2/worker_images.cpp` へ Mistral 5 8 個）を `-x hip --cuda-device-only --no-gpu-bundle-output -DSHELF_GPU_MCU_HSACO=1 --offload-arch=gfx1201` でビルドし（`micro_fsm` は `-Os`、他は `-O3`）、`alignas(64)` の C++ バイト配列 `.inc` として静的埋め込みする。`*_g124` / `*_g128` の二重 HSACO は動的グリッド対応により一本化済みで、全イメージパスは `build/gpu_mcu_images.txt` へ出力される。
 - **レジスタスピルゼロ検査（`tools/check_kernel_spills.py`）**: 全製品 `.hip.o` および `gpu_mcu_images.txt` の全 `.hsaco` を `llvm-readelf --notes` で解析し、全カーネルについて以下 4 条件を CI / ビルドゲートで強制する。
   - `.vgpr_spill_count == 0`
   - `.sgpr_spill_count == 0`
@@ -404,3 +404,15 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | `SHELF_MCU_FAST_AQL_POLICY` / `SHELF_MCU_CHAIN_MAX_ROWS` / `SHELF_MCU_DOORBELL_BATCH` | `0` / `32` / `1` | 動的 MoE の AQL メモリポリシー、Chain 最大行数、Doorbell バッチ数 |
 | `SHELF_MCU_QSA_SPLITS` / `SHELF_MCU_OUT_PROJ_SPLITS` / `SHELF_MCU_SHARED_SPLITK` | `0`（自動） / `4` / `4` | 動的 MoE 連鎖経路の分割数上書き |
 | `SHELF_MCU_DISABLE_GDN_CHAIN` / `_QSA_CHAIN` / `_SUBBLOCK` / `SHELF_MCU_SUBBLOCK_MAX_ROWS` | 未設定 / `1` | 動的 MoE 連鎖・サブブロック経路の個別無効化と最大適用行数 |
+
+## 9. Mistral 5 非協調 AQL GPU-MCU v2 制御プレーン
+
+Mistral 5 では既存最速カーネル群を 128-CTA スカラー協調カーネルへ書き直さず、非協調 HSACO 8 モジュール（`m5_ops`・`m5_moe`・`m5_gdp`・`m5_dsa`・`m5_tp`・`m5_mtp`・`m5_ext_linear`・`m5_ctrl`）として埋め込み、WGP 0 共有（`shared_wgp=1`）の常駐 `micro_fsm` から直接 AQL パケットを投入する。
+
+- **既定と切替**: `SHELF_MISTRAL5_MCU=0`（既定 OFF、`--mistral5-mcu on` または `SHELF_MISTRAL5_MCU=1` で有効化）。無効時は MCU セッションや計画用 VRAM を確保しない。通常経路と共用する P2P カーネルでも、システムスコープのフェンスには `__MEMORY_SCOPE_SYSTEM` を使う。
+- **計画登録と上限・FSM 最適化**: 初回ステップ時に `ScopedKernelLaunchRecorder` が既存 `run_rank_chunk` / `run_mtp_rank_chunk` のディスパッチ列と AMDHSA COV5 明示引数を記録し、遅延バリアント登録（上限 128、Lean 4 から生成した定数 `kVerifiedMcuMaxVariants=128` 準拠、満杯時は自動 `reset_plan_cache()` と世代更新で安全に再利用）を行う。引数は事前に作成した領域を直接参照する（`kMcuKernargSourceDirect`）。AQL パケットのテンプレートは 128 エントリ・8 KiB の LDS に必要時に読み込む（`template_source=2`）。独立ノード間では選択的に `kMcuNodeNoBarrier` を使う。間接分岐は計画の先頭以上、終了位置未満に限定し、`0xffff` は終了を表す。追加 VRAM は 1 ランク当たり約 7.44 MiB（上限 16 MiB/rank 以下）。
+- **制御カーネルと自律 AR / MTP / GPU サンプリング**: 16 KiB 細粒度 P2P 制御領域（`M5FgCtrlAux`、4 スロット × 4 KiB ピンポン）上で、13 本の非協調 `m5_ctrl` カーネルが`SCOPE_SYS` 書き込みにより TP=2 統合（Top-1 / Top-2 マージン / MaxValidate / BarrierOnly / BcastTokens）と制御遷移を担う。
+  - **自律 AR**: `shelf_gpu_mcu_m5_ar_step_advance` が EOS・最大ステップ・境界到達を判定し、`kMcuNodeWaitChain` + `kMcuNodeMtpLoopBranch` で自律 AR バースト（既定最大 8 ステップ、待機中 prefill あり時は 1 ステップ制限）を実行する。
+  - **自律 MTP（`K=1..3` / `Dyn-K`・バッチ `c=1..32`）**: 単一スロットおよびバッチ MTP で Draft → Verify → Accept 長確定 → 単一ディスパッチ多層 GDP コミット・ロールバック → `Dyn-K` EMA 更新・早期打ち切りまでを GPU 内で完結させ、ラウンド間のホスト同期を省いた自律 MTP ループを実行する。`rows > 32` の EXL3 非融合線形等、未対応形状は自動で `MCU=0` へフォールバックする。
+  - **GPU サンプリング結合**: 1 段／2 段 Gumbel-Max Min-P（公式推奨 `T=1.0, top_p=1.0, min_p=0.005` 含む）を AR と MTP で実行する。Radix Top-P は AR が対象で、TP=2 でロジットの集約領域を拡張するときは、旧アドレスを記録した両ランクの Top-P 計画を破棄する。
+- **Watchdog 契約**: `Device < Host` の三重 Watchdog（`abort_device->flag`・`wall_clock64()` の 3/4 ホスト期限・ポーリング回数上限）で異常を検出する。転送失敗やタイムアウト時は該当ランクを再利用不可にし、ホスト側の共有フラグで対向ランクに中断を通知する。未対応形状へのフォールバックと区別し、以後の推論とリセットを拒否する。全ランクの停止と `safe_to_free()` を確認してから通信領域を解放する。完了を確認できない場合はプロセス終了まで関連リソースを保持する。

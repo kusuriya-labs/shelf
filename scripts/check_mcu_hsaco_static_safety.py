@@ -156,6 +156,7 @@ RE_SCOPE_OVERRIDE = re.compile(r"(?m)^\s*#\s*(?:define|undef)\s+__(?:HIP_|OPENCL
 
 PURE_P2P_SYS_LABELS = (
     "src/shelf/models/mistral5/kernels/p2p_fused.hip",
+    "gpu_mcu_m5_tp.elf.hsaco",
     "src/shelf/runtime/tp/hip_peer_tp_transport.hip",
 )
 PURE_P2P_SYS_FUNC_TOKENS = (

@@ -103,6 +103,29 @@ Status GpuMcuPersistentSession::init_substrate(
     return Status::make_ok();
 }
 
+Status GpuMcuPersistentSession::init_noncoop_substrate(
+    int device,
+    uint32_t control_wgps,
+    uint32_t queue_size) {
+    if (device_ >= 0 || stream_failed_) {
+        return Status::invalid_state("GPU-MCU session already initialized or failed",
+                                     __FILE__, __LINE__);
+    }
+    device_ = device;
+    host_epoch_ = 0u;
+    if (hipStreamCreateWithFlags(&copy_stream_, hipStreamNonBlocking) != hipSuccess) {
+        return Status::hip_error("hipStreamCreateWithFlags(mcu noncoop session)",
+                                 "create failed", __FILE__, __LINE__);
+    }
+    auto sub = gpu_mcu_create_noncoop_worker_substrate(device, control_wgps, queue_size);
+    if (!sub.ok()) {
+        (void)shutdown();
+        return sub.status();
+    }
+    substrate_ = std::move(sub.value());
+    return Status::make_ok();
+}
+
 Status GpuMcuPersistentSession::allocate_tables(const GpuMcuSessionTableSpec& spec) {
     if (!substrate_.valid() || vram_kernarg_ || stream_failed_ ||
         spec.plan_nodes == 0u || spec.plan_nodes > kMcuMaxNodes ||
@@ -179,10 +202,18 @@ Status GpuMcuPersistentSession::upload_tables(
     }
     for (std::size_t i = 0u; i < var_count; ++i) {
         const auto& v = h_vars[i];
-        if (aql_kernarg_slot_stride(v.kernarg_size) > kMcuChainRecOffset ||
+        if (aql_kernarg_slot_stride(v.kernarg_size) > table_spec_.kernarg_slot_stride ||
             (v.packet.at32.x == 0u && v.packet.at32.y == 0u) ||
             std::memcmp(&v.packet, &h_ret[i], sizeof(v.packet)) != 0) {
-            return Status::invalid_argument("invalid GPU-MCU chained variant or retained packet",
+            return Status::invalid_argument("invalid GPU-MCU variant or retained packet",
+                                            __FILE__, __LINE__);
+        }
+    }
+    for (std::size_t i = 0u; i < node_count; ++i) {
+        const auto& n = h_plan[i];
+        if ((n.flags & kMcuNodeChainCapable) != 0u && n.variant_id < var_count &&
+            aql_kernarg_slot_stride(h_vars[n.variant_id].kernarg_size) > kMcuChainRecOffset) {
+            return Status::invalid_argument("invalid GPU-MCU chained variant kernarg size",
                                             __FILE__, __LINE__);
         }
     }
@@ -206,6 +237,51 @@ Status GpuMcuPersistentSession::upload_tables(
         return wait_st;
     }
     return Status::make_ok();
+}
+
+Status GpuMcuPersistentSession::upload_variant_slot(
+    uint32_t variant_id,
+    const McuKernelVariantDesc& var,
+    const GpuMcuRetainedPacket& ret) {
+    if (stream_failed_ || !variants_ || !retained_ || variant_id >= table_spec_.variant_count ||
+        aql_kernarg_slot_stride(var.kernarg_size) > table_spec_.kernarg_slot_stride ||
+        (var.packet.at32.x == 0u && var.packet.at32.y == 0u) ||
+        std::memcmp(&var.packet, &ret, sizeof(var.packet)) != 0) {
+        return Status::invalid_argument("invalid GPU-MCU variant slot upload", __FILE__, __LINE__);
+    }
+    if (hipMemcpyAsync(variants_ + variant_id, &var, sizeof(McuKernelVariantDesc),
+                       hipMemcpyHostToDevice, copy_stream_) != hipSuccess ||
+        hipMemcpyAsync(retained_ + variant_id, &ret, sizeof(GpuMcuRetainedPacket),
+                       hipMemcpyHostToDevice, copy_stream_) != hipSuccess) {
+        if (const auto st = wait_stream(copy_stream_, 10000u); !st.ok()) return st;
+        return Status::hip_error("hipMemcpyAsync(mcu variant slot)", "upload failed",
+                                 __FILE__, __LINE__);
+    }
+    return wait_stream(copy_stream_, 10000u);
+}
+
+Status GpuMcuPersistentSession::upload_plan_slice(
+    uint32_t pc_begin,
+    const McuPlanNode* h_plan,
+    const McuKernargSourceDesc* h_srcs,
+    const McuRuntimeNodeBinding* h_bind,
+    std::size_t count) {
+    if (stream_failed_ || !plan_ || !sources_ || !bindings_ || !h_plan || !h_srcs || !h_bind ||
+        count == 0u || pc_begin > table_spec_.plan_nodes ||
+        count > table_spec_.plan_nodes - pc_begin) {
+        return Status::invalid_argument("invalid GPU-MCU plan slice upload", __FILE__, __LINE__);
+    }
+    if (hipMemcpyAsync(plan_ + pc_begin, h_plan, count * sizeof(McuPlanNode),
+                       hipMemcpyHostToDevice, copy_stream_) != hipSuccess ||
+        hipMemcpyAsync(sources_ + pc_begin, h_srcs, count * sizeof(McuKernargSourceDesc),
+                       hipMemcpyHostToDevice, copy_stream_) != hipSuccess ||
+        hipMemcpyAsync(bindings_ + pc_begin, h_bind, count * sizeof(McuRuntimeNodeBinding),
+                       hipMemcpyHostToDevice, copy_stream_) != hipSuccess) {
+        if (const auto st = wait_stream(copy_stream_, 10000u); !st.ok()) return st;
+        return Status::hip_error("hipMemcpyAsync(mcu plan slice)", "upload failed",
+                                 __FILE__, __LINE__);
+    }
+    return wait_stream(copy_stream_, 10000u);
 }
 
 Status GpuMcuPersistentSession::create_and_configure_fsm(const GpuMcuSessionFsmSpec& spec) {
@@ -236,7 +312,7 @@ Status GpuMcuPersistentSession::create_and_configure_fsm(const GpuMcuSessionFsmS
     cfg.completion_count = table_spec_.completion_count;
     cfg.output_base = reinterpret_cast<uint64_t>(output_dummy_);
     cfg.timestamps_base = reinterpret_cast<uint64_t>(timestamps_dummy_);
-    cfg.template_source = 1u;
+    cfg.template_source = spec.template_source;
     cfg.lds_budget_bytes = spec.lds_budget_bytes;
     cfg.barrier = 1u;
     cfg.prepared_enabled = 1u;

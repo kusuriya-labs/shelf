@@ -124,7 +124,7 @@ __device__ __forceinline__ bool mcu_kernarg_source_supported(
     uint32_t node_index) {
     const McuKernargSourceDesc* source = mcu_kernarg_source(state, node_index);
     if (source == nullptr) return false;
-    if ((source->flags & kMcuKernargSourcePrepared) != 0u) {
+    if ((source->flags & (kMcuKernargSourcePrepared | kMcuKernargSourceDirect)) != 0u) {
         return source->source != 0ull && source->explicit_args_bytes != 0u;
     }
     if ((source->flags & kMcuKernargSourceSupervisorProbe) != 0u) {

@@ -32,6 +32,13 @@ int main() {
               flagged.message().find("P2P team aborted") != std::string::npos,
               "abort flag forces a fatal diagnostic");
 
+    ServeFatalState poisoned;
+    ctx.check(poisoned.observe(Status::make_ok(), false, true) &&
+              poisoned.message().find("MCU poisoned") != std::string::npos,
+              "TP=1 の MCU 障害を検出する");
+    ctx.check(poisoned.observe(Status::make_ok(), false, false) && poisoned.fatal(),
+              "MCU 障害後は実行を再開しない");
+
     Residency residency;
     residency.tp_size = 1u;
     residency.p2p_enabled = true;

@@ -56,6 +56,11 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 | `SHELF_MISTRAL5_MULTICTA_TOPK` | `1` | `0` で DSA 候補選択を 1 行 1 CTA に切り替える |
 | `SHELF_MISTRAL5_DCP_TOPK_PACKED` | `1` | `0` で DCP 候補転送を常に 32 bit 位置＋FP32 スコアにする |
 | `SHELF_MISTRAL5_PROFILE` | `0` | `1` でランク 0 のグラフ外処理時間を標準エラーへ出力する |
+| `SHELF_MISTRAL5_MCU` | `0`（既定 OFF） | `1` / `on` で Mistral 5 非協調 AQL GPU-MCU v2 制御プレーン（TP=1 / TP=2 P2P）を有効化する（`--mistral5-mcu` が優先） |
+| `SHELF_MISTRAL5_MCU_BURST` | `16`（上限 32） | GPU-MCU v2 の AR 1 エポック最大自律ステップ数（待機中 prefill がある場合は自動で 1 に制限） |
+| `SHELF_MISTRAL5_MCU_MTP_BURST` | `8`（上限 16） | GPU-MCU v2 の自律 MTP 1 エポック最大ラウンド数（`K=1..3` / `Dyn-K`・単一／バッチ共通） |
+| `SHELF_MISTRAL5_MCU_TIMEOUT_MS` | `60000` | GPU-MCU v2 エポック完了待機タイムアウト（ms、下限 1000） |
+| `SHELF_MISTRAL5_MCU_DIAG` | `0` | `1` で MCU プラン構築・エポック診断ログを標準エラーへ出力する |
 
 ## 4. Server・Vision・診断・量子化ツール・テスト
 

@@ -760,17 +760,21 @@ add_library(shelf_mistral5_model STATIC
     src/shelf/models/mistral5/state/tp_team.cpp
     src/shelf/models/mistral5/state/graph.cpp
     src/shelf/models/mistral5/state/slot_pool.cpp
+    src/shelf/models/mistral5/mcu_v2/runtime.hip
+    src/shelf/models/mistral5/mcu_v2/worker_images.cpp
     src/shelf/models/mistral5/backend.cpp
     src/shelf/models/mistral5/runner.cpp
     src/shelf/models/mistral5/reference_cpu.cpp
 )
 target_compile_features(shelf_mistral5_model PRIVATE cxx_std_20)
 target_include_directories(shelf_mistral5_model PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_mistral5_model PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")
 target_include_directories(shelf_mistral5_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
 target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_core
     shelf_io
     shelf_gpu
+    shelf_gpu_mcu
     shelf_engine_core
     shelf_kernels_device
     shelf_quant_reference
@@ -785,6 +789,74 @@ target_link_libraries(shelf_mistral5_model PUBLIC
 )
 target_compile_options(shelf_mistral5_model PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_mistral5_model)
+
+shelf_embed_gpu_mcu_worker_hsaco(
+    m5_ops
+    src/shelf/models/mistral5/kernels/ops.hip
+    shelf_mistral5_model
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/kernels/ops.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/state/residency.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/launch_recorder.h"
+)
+shelf_embed_gpu_mcu_worker_hsaco(
+    m5_moe
+    src/shelf/models/mistral5/kernels/moe.hip
+    shelf_mistral5_model
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/kernels/moe.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/state/residency.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/launch_recorder.h"
+)
+shelf_embed_gpu_mcu_worker_hsaco(
+    m5_gdp
+    src/shelf/models/mistral5/kernels/gdp.hip
+    shelf_mistral5_model
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/kernels/gdp.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/state/graph.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/launch_recorder.h"
+)
+shelf_embed_gpu_mcu_worker_hsaco(
+    m5_dsa
+    src/shelf/models/mistral5/kernels/dsa.hip
+    shelf_mistral5_model
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/kernels/dsa.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/state/graph.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/launch_recorder.h"
+)
+shelf_embed_gpu_mcu_worker_hsaco(
+    m5_tp
+    src/shelf/models/mistral5/kernels/p2p_fused.hip
+    shelf_mistral5_model
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/state/tp_team.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/state/residency.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/launch_recorder.h"
+)
+shelf_embed_gpu_mcu_worker_hsaco(
+    m5_mtp
+    src/shelf/models/mistral5/kernels/mtp.hip
+    shelf_mistral5_model
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/kernels/mtp.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/state/graph.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/launch_recorder.h"
+)
+shelf_embed_gpu_mcu_worker_hsaco(
+    m5_ext_linear
+    src/shelf/kernels/optimized/linear/m5_ext_linear_hsaco.hip
+    shelf_mistral5_model
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/optimized/linear/bf16.hip"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/optimized/linear/lm_head_int8.hip"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/optimized/linear/mxfp4.hip"
+    "${CMAKE_SOURCE_DIR}/src/shelf/kernels/optimized/linear/mxfp8.hip"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/launch_recorder.h"
+)
+shelf_embed_gpu_mcu_worker_hsaco(
+    m5_ctrl
+    src/shelf/models/mistral5/mcu_v2/ctrl_kernels.hip
+    shelf_mistral5_model
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/mcu_v2/abi.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/state/graph.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/models/mistral5/state/residency.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/optimized/sampling_rng.h"
+)
 
 # Model weight loading entry for the qwen35 family: the one place that links both the
 # dense and the MoE loaders and picks between them.

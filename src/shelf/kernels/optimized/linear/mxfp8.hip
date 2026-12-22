@@ -1,4 +1,5 @@
 #include <shelf/kernels/optimized/linear/mxfp8.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
@@ -11,7 +12,12 @@
 #include <cstdint>
 
 namespace shelf::kernel {
+#if defined(SHELF_GPU_MCU_HSACO)
+namespace m5_mxfp8_hsaco {
+#endif
+#if !defined(SHELF_GPU_MCU_HSACO)
 namespace {
+#endif
 
 using int32x2_t = int32_t __attribute__((ext_vector_type(2)));
 using float8_t = float __attribute__((ext_vector_type(8)));
@@ -356,7 +362,9 @@ __global__ void __launch_bounds__(32) gemm_mxfp8_w8a8_wmma_kernel(
 #endif
 }
 
-}  // namespace
+#if !defined(SHELF_GPU_MCU_HSACO)
+}
+#endif
 
 hipError_t launch_mxfp8_quantize_activations_bf16(
     const bf16_t* input,
@@ -378,7 +386,7 @@ hipError_t launch_mxfp8_quantize_activations_bf16(
     const uint32_t row_tiles = (rows + 15u) >> 4u;
     const uint32_t total_waves = row_tiles * 16u * nb;
     const uint32_t blocks = (total_waves + 7u) >> 3u;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         quantize_bf16_to_mxfp8_act_frag_kernel,
         dim3(blocks), dim3(256u), 0u, stream,
         input, act_codes, act_scales, rows, k, k_padded, input_row_stride);
@@ -412,7 +420,7 @@ hipError_t launch_gemv_mxfp8_bf16(
     const bool fold = (weight_ref != nullptr);
 
     auto launch = [&]<uint32_t kRows, bool kExact, bool kFold>() -> hipError_t {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (gemv_mxfp8_bf16_kernel<kRows, kExact, kFold>),
             grid, dim3(kGemvThreads), 0u, stream,
             weight_codes, weight_scales, weight_ref, input, output, dtype_u,
@@ -465,13 +473,13 @@ hipError_t launch_gemm_mxfp8_w8a8_wmma(
         const uint32_t m_tiles = (rows + 31u) / 32u;
         const dim3 grid(n_tiles, m_tiles, 1u);
         if (fold) {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (gemm_mxfp8_w8a8_wmma_kernel<2, true>),
                 grid, dim3(32u), 0u, stream,
                 weight_codes, weight_scales, weight_ref, act_codes, act_scales, output,
                 dtype_u, rows, out_features, k_padded, weight_scale_stride_bytes, output_row_stride);
         } else {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (gemm_mxfp8_w8a8_wmma_kernel<2, false>),
                 grid, dim3(32u), 0u, stream,
                 weight_codes, weight_scales, weight_ref, act_codes, act_scales, output,
@@ -482,13 +490,13 @@ hipError_t launch_gemm_mxfp8_w8a8_wmma(
     const uint32_t m_tiles = (rows + 15u) / 16u;
     const dim3 grid(n_tiles, m_tiles, 1u);
     if (fold) {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (gemm_mxfp8_w8a8_wmma_kernel<1, true>),
             grid, dim3(32u), 0u, stream,
             weight_codes, weight_scales, weight_ref, act_codes, act_scales, output,
             dtype_u, rows, out_features, k_padded, weight_scale_stride_bytes, output_row_stride);
     } else {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (gemm_mxfp8_w8a8_wmma_kernel<1, false>),
             grid, dim3(32u), 0u, stream,
             weight_codes, weight_scales, weight_ref, act_codes, act_scales, output,
@@ -497,6 +505,7 @@ hipError_t launch_gemm_mxfp8_w8a8_wmma(
     return hipGetLastError();
 }
 
+#if !defined(SHELF_GPU_MCU_HSACO)
 hipError_t launch_linear_mxfp8_bf16(
     const uint8_t* weight_codes,
     const uint8_t* weight_scales,
@@ -531,5 +540,9 @@ hipError_t launch_linear_mxfp8_bf16(
         output, output_dtype, rows, out_features, k_padded,
         weight_scale_stride_bytes, output_row_stride, stream);
 }
+#endif
 
+#if defined(SHELF_GPU_MCU_HSACO)
+}
+#endif
 }  // namespace shelf::kernel

@@ -1,4 +1,5 @@
 #include <shelf/models/mistral5/kernels/mtp.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 
 #include <shelf/kernels/device/rmsnorm.h>
 #include <shelf/kernels/device/wave32_reduce.h>
@@ -9,7 +10,7 @@
 #include <limits>
 
 namespace shelf::mistral5 {
-namespace {
+SHELF_M5_KERNEL_NS_BEGIN
 
 __device__ __forceinline__ float bf16_to_f32_mtp(bf16_t v) {
     return shelf::kernel::device::bf16_to_f32_dev(v);
@@ -501,7 +502,7 @@ __global__ void __launch_bounds__(256) mistral5_mtp_scatter_slot_prev_hidden_bf1
     }
 }
 
-}
+SHELF_M5_KERNEL_NS_END
 
 hipError_t launch_mtp_embed_rmsnorm_concat_bf16(
     const bf16_t* tok_embeddings,
@@ -516,7 +517,7 @@ hipError_t launch_mtp_embed_rmsnorm_concat_bf16(
     bool use_megatron_norm,
     hipStream_t stream) {
     if (rows == 0u || dim == 0u) return hipSuccess;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         (mistral5_mtp_embed_rmsnorm_concat_kernel<false>),
         dim3(rows), dim3(256u), 0, stream,
         tok_embeddings, nullptr, nullptr, token_ids, h_prev,
@@ -539,7 +540,7 @@ hipError_t launch_mtp_embed_rmsnorm_concat_int8_w32(
     bool use_megatron_norm,
     hipStream_t stream) {
     if (rows == 0u || dim == 0u) return hipSuccess;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         (mistral5_mtp_embed_rmsnorm_concat_kernel<true>),
         dim3(rows), dim3(256u), 0, stream,
         nullptr, embed_codes, embed_scales, token_ids, h_prev,
@@ -560,7 +561,7 @@ hipError_t launch_mtp_add_rmsnorm_bf16(
     float eps,
     hipStream_t stream) {
     if (rows == 0u || dim == 0u) return hipSuccess;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_mtp_add_rmsnorm_bf16_kernel,
         dim3(rows), dim3(256u), 0, stream,
         a, b, c, norm_weight, residual_out, norm_out, dim, eps);
@@ -592,20 +593,20 @@ hipError_t launch_top2_f32(
             std::int32_t* p_ids = reinterpret_cast<std::int32_t*>(
                 p_vals + static_cast<std::size_t>(rows) * chunks * 2u);
             std::int32_t* p_bad = p_ids + static_cast<std::size_t>(rows) * chunks * 2u;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_top2_f32_stage1_kernel,
                 dim3(chunks, rows), dim3(256u), 0u, stream,
                 logits, p_vals, p_ids, p_bad, local_vocab, vocab_offset, chunks, val_flag);
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess) return err;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_top2_f32_stage2_kernel,
                 dim3(rows), dim3(64u), 0u, stream,
                 p_vals, p_ids, p_bad, out_vals, out_ids, chunks, val_flag);
             return hipGetLastError();
         }
     }
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_top2_f32_kernel,
         dim3(rows), dim3(256u), 0, stream,
         logits, out_vals, out_ids, local_vocab, vocab_offset, val_flag);
@@ -621,7 +622,7 @@ hipError_t launch_mtp_gather_rows_bf16(
     hipStream_t stream) {
     if (num_lanes == 0u || dim == 0u) return hipSuccess;
     const dim3 grid((dim + 255u) / 256u, num_lanes, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_mtp_gather_rows_bf16_kernel,
         grid, dim3(256u), 0u, stream,
         src, row_indices, dst, dim);
@@ -637,7 +638,7 @@ hipError_t launch_mtp_gather_tail_rows_bf16(
     hipStream_t stream) {
     if (num_rows == 0u || dim == 0u) return hipSuccess;
     const dim3 grid((dim + 255u) / 256u, num_rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_mtp_gather_tail_rows_bf16_kernel,
         grid, dim3(256u), 0u, stream,
         src, dst, first_row, dim);
@@ -654,7 +655,7 @@ hipError_t launch_mtp_scatter_rows_bf16(
     hipStream_t stream) {
     if (num_rows == 0u || dim == 0u) return hipSuccess;
     const dim3 grid((dim + 255u) / 256u, num_rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_mtp_scatter_rows_bf16_kernel,
         grid, dim3(256u), 0u, stream,
         src, row_indices, first_row, dst, dim);
@@ -674,7 +675,7 @@ hipError_t launch_mtp_make_proposal_desc(
     if (dst == nullptr || token_ids == nullptr || rows == 0u || num_lanes == 0u ||
         num_lanes > kMistral5MaxConcurrentRequests ||
         (src_batch != nullptr && rows > kMistral5MaxBatchRows)) return hipErrorInvalidValue;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_mtp_make_proposal_desc_kernel,
         dim3(1u), dim3(1u), 0u, stream,
         src_batch, step_desc, token_ids, base_pos, rows, num_lanes, slot_id, dst);
@@ -690,7 +691,7 @@ hipError_t launch_mtp_gather_slot_prev_hidden_bf16(
     hipStream_t stream) {
     if (num_lanes == 0u || dim == 0u) return hipSuccess;
     const dim3 grid((dim + 255u) / 256u, num_lanes, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_mtp_gather_slot_prev_hidden_bf16_kernel,
         grid, dim3(256u), 0u, stream,
         slot_prev_hidden, batch_desc, dst, dim);
@@ -708,7 +709,7 @@ hipError_t launch_mtp_scatter_slot_prev_hidden_bf16(
     hipStream_t stream) {
     if (num_lanes == 0u || dim == 0u) return hipSuccess;
     const dim3 grid((dim + 255u) / 256u, num_lanes, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_mtp_scatter_slot_prev_hidden_bf16_kernel,
         grid, dim3(256u), 0u, stream,
         src, lane_slots, lane_row_starts, lane_keep_counts, slot_prev_hidden, dim);
