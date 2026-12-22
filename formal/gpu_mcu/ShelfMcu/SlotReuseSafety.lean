@@ -20,7 +20,7 @@ def aqlReuseCycleProg : Prog :=
     .observeSlotFree .cp .mcuCtrl .system .acquire .aqlReadIdx,
     .invScalarCache,
     .scalarLoad .aqlReadIdx
-  ] ++ rdna4CoalescedFlushAndDoneProg
+  ] ++ rdna4AqlCommitDispatchProg ++ [.publishDone .mcuCtrl .host .system .release]
 
 /-- 不変条件 3a: `kernargBound = false`（空きスロット未観測）の状態からの `writeKernarg` は
     常に `.error .kernargNotBound` で拒否される。 -/
@@ -132,5 +132,9 @@ theorem premature_p2p_store_reuse_rejected :
       .p2pLoadPayload .system,
       .p2pStorePayload .system false
     ] = .error (.invalidP2pPhase .idle .peersObserved) := rfl
+
+theorem spoofed_slot_observation_rejected (s : ProtoState) :
+    execStmt s (.observeSlotFree .mcuCtrl .mcuCtrl .workgroup .acquire .aqlReadIdx) =
+      .error (.invalidActors .mcuCtrl .mcuCtrl) := rfl
 
 end ShelfMcu.SlotReuseSafety

@@ -203,6 +203,7 @@ inductive ProtoError where
   | pollMissingAbortGuard
   | scalarCacheNotInvalidated
   | invalidFsmTransition    (phase : FsmPhase) (act : FsmAction)
+  | invalidActors (src dst : Actor)
   | placeMismatch           (place : Place)
   deriving DecidableEq, Repr
 
@@ -222,7 +223,12 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
         else
           match place with
           | .aqlReadIdx | .completionSig =>
-            .ok { s with
+            if dst != .mcuCtrl ||
+                (place == .aqlReadIdx && src != .cp) ||
+                (place == .completionSig && src != .worker) then
+              .error (.invalidActors src dst)
+            else
+              .ok { s with
               aqlSlot := .free
               kernargBound := true
               kernargWritten := false
@@ -276,7 +282,9 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
       match checkScope src dst scope with
       | .error e => .error e
       | .ok () =>
-        if ord != .release then
+        if (src != .mcuCtrl && src != .host) || dst != .cp then
+          .error (.invalidActors src dst)
+        else if ord != .release then
           .error (.orderMismatch "release" ord)
         else if s.aqlSlot != .headerPublished then
           .error (.invalidAqlPhase .headerPublished s.aqlSlot)
@@ -290,7 +298,9 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
       match checkScope src dst scope with
       | .error e => .error e
       | .ok () =>
-        if s.aqlSlot != .writeIdxPublished then
+        if (src != .mcuCtrl && src != .host) || dst != .cp then
+          .error (.invalidActors src dst)
+        else if s.aqlSlot != .writeIdxPublished then
           .error (.invalidAqlPhase .writeIdxPublished s.aqlSlot)
         else
           match ord with
@@ -332,7 +342,7 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
         if ord == .relaxed then
           .error (.orderMismatch "acquire_release_or_acqRel" ord)
         else
-          let drained := if ord.isReleaseLike then true else s.storeCntDrained
+          -- 一般のフェンスでは HW Doorbell 専用の明示待機を代替できない。
           let nextP2p :=
             if s.p2pBuf == .payloadSent && scope == .system && ord.isReleaseLike then
               .payloadVisible
@@ -340,7 +350,6 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
               s.p2pBuf
           let nextStale := if ord.isAcquireLike then true else s.scalarCacheStale
           .ok { s with
-            storeCntDrained := drained
             p2pBuf := nextP2p
             scalarCacheStale := nextStale }
   | .ctaBarrier =>
@@ -356,7 +365,9 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
         else
           match place with
           | .p2pPeerFlag =>
-            if s.p2pBuf != .payloadVisible then
+            if scope != .system then
+              .error (.scopeTooWeak .system scope)
+            else if s.p2pBuf != .payloadVisible then
               .error (.invalidP2pPhase .payloadVisible s.p2pBuf)
             else
               .ok { s with p2pBuf := .signalPublished, storeCntDrained := false }
@@ -373,7 +384,9 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
         else
           match place with
           | .p2pMyFlag =>
-            if s.p2pBuf != .signalPublished && s.p2pBuf != .idle then
+            if scope != .system then
+              .error (.scopeTooWeak .system scope)
+            else if s.p2pBuf != .signalPublished && s.p2pBuf != .idle then
               .error (.invalidP2pPhase .signalPublished s.p2pBuf)
             else
               .ok { s with p2pBuf := .peersObserved, scalarCacheStale := true }

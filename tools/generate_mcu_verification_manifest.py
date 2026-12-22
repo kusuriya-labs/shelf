@@ -318,14 +318,21 @@ def verify_dynamic_fields(
     layer1 = payload.get("layer1_contracts", {})
     if layer1.get("sync_ir_modules") != LAYER1_SYNC_MODULES:
         raise VerificationError("Layer 1 sync IR module list mismatch")
-    if layer1.get("verified_sync_header_sha256") != sync_sha or not layer1.get("verified", False):
+    if (layer1.get("verified_sync_header") != SYNC_HEADER_REL.as_posix()
+            or layer1.get("aql_dw0_width_bits") != 32
+            or layer1.get("aql_doorbell_width_bits") != 64
+            or layer1.get("verified_sync_header_sha256") != sync_sha
+            or layer1.get("verified") is not True):
         raise VerificationError("Layer 1 verified sync contract mismatch")
     layer2 = payload.get("layer2_contracts", {})
     if layer2.get("contracts_file") != ISA_CONTRACTS_REL.as_posix():
         raise VerificationError("Layer 2 contracts path mismatch")
     if layer2.get("contracts_sha256") != contracts_sha:
         raise VerificationError("Layer 2 contracts hash mismatch")
-    if layer2.get("rules_enforced") != LAYER2_CONTRACT_RULES or not layer2.get("hsaco_static_safety_passed", False):
+    if (type(layer2.get("contracts_schema_version")) is not int
+            or layer2["contracts_schema_version"] != 1
+            or layer2.get("rules_enforced") != LAYER2_CONTRACT_RULES
+            or layer2.get("hsaco_static_safety_passed") is not True):
         raise VerificationError("Layer 2 ISA contract check status mismatch")
     hsaco = payload.get("static_checks", {}).get("hsaco", {})
     expected_binaries = hsaco_binaries(root, build_dir)

@@ -825,8 +825,9 @@ def load_and_validate_isa_contracts(
     if not contracts_path.is_file():
         return None, [f"ISA 契約ファイルが見つかりません: {contracts_path}"]
     try:
+        raw = contracts_path.read_bytes()
         doc = json.loads(
-            contracts_path.read_text(encoding="utf-8"),
+            raw.decode("utf-8"),
             object_pairs_hook=_unique_json_pairs,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -843,6 +844,16 @@ def load_and_validate_isa_contracts(
             f"ISA 契約 JSON の generated_by が不正です: {doc.get('generated_by')!r}"
         )
 
+    # 入力ハッシュだけでは規則本体や対象シンボルの書き換えを検出できない。
+    if repo_root is None:
+        return None, ["S4: 契約の照合にはソースルートが必要です"]
+    sync_header = repo_root / "include/shelf/components/gpu_mcu/generated/verified_sync_ops.h"
+    try:
+        pinned = re.findall(rb"^// ISA contracts SHA-256: ([0-9a-f]{64})$", sync_header.read_bytes(), re.M)
+    except OSError as exc:
+        return None, [f"S4: 生成ヘッダの読み取りに失敗しました: {exc}"]
+    if pinned != [hashlib.sha256(raw).hexdigest().encode()]:
+        errors.append("S4: ISA 契約 JSON の全体 SHA-256 が生成ヘッダと一致しません")
     sources = doc.get("source_sha256")
     if not isinstance(sources, dict) or not sources:
         errors.append("ISA 契約 JSON の source_sha256 が欠損しています")
@@ -850,7 +861,14 @@ def load_and_validate_isa_contracts(
         for req_src in REQUIRED_CONTRACT_LEAN_SOURCES:
             if req_src not in sources:
                 errors.append(f"ISA 契約 JSON の source_sha256 に必須 Lean ファイルがありません: {req_src}")
-        if repo_root is not None:
+        expected_sources = {
+            path.relative_to(repo_root).as_posix()
+            for path in (repo_root / "formal/gpu_mcu").rglob("*.lean")
+            if ".lake" not in path.parts and path.is_file()
+        }
+        if set(sources) != expected_sources:
+            errors.append("S4: ISA 契約 JSON の Lean ソース一覧が一致しません")
+        else:
             for rel, expected_digest in sources.items():
                 if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
                     errors.append(f"ISA 契約 JSON の SHA-256 形式が不正です: {rel}")
@@ -908,35 +926,53 @@ def _path_has_wait_storecnt_before(
     *,
     require_wb_sys: bool = False,
 ) -> bool:
-    def scan_backward(cur_bi: int, end_idx: int, saw_wait: bool, visited: frozenset[tuple[int, bool]]) -> bool:
-        state = (cur_bi, saw_wait)
-        if state in visited:
-            return False
-        next_visited = visited | {state}
-        cur_saw_wait = saw_wait
-        for ins in reversed(blocks[cur_bi][:end_idx]):
-            if require_wb_sys:
-                if cur_saw_wait and is_global_wb_sys_insn(ins):
-                    return True
-                if waits_for_zero(ins, "store"):
-                    cur_saw_wait = True
-                elif ins.op in ("s_barrier_signal", "s_barrier_wait", "s_barrier"):
-                    return False
-            else:
-                if waits_for_zero(ins, "store"):
-                    return True
-                if ins.op.startswith(("global_store_", "flat_store_", "buffer_store_")):
-                    return False
-                if ins.op in ("s_barrier_signal", "s_barrier_wait", "s_barrier"):
-                    return False
-        if not preds[cur_bi]:
-            return False
-        return all(
-            scan_backward(p, len(blocks[p]), cur_saw_wait, next_visited)
-            for p in preds[cur_bi]
-        )
+    # 直前のストアを越えて古い待機や書き戻しを流用しない。
+    pending = [(bi, idx, False)]
+    seen = set()
+    while pending:
+        block, end, waited = pending.pop()
+        key = (block, end, waited)
+        if key in seen:
+            continue
+        seen.add(key)
+        for ins in reversed(blocks[block][:end]):
+            if waits_for_zero(ins, "store"):
+                if not require_wb_sys:
+                    break
+                waited = True
+            elif is_global_wb_sys_insn(ins) and waited:
+                break
+            elif (ins.op.startswith(("global_store_", "flat_store_", "buffer_store_"))
+                  or ins.op in BARRIER_OPS or ins.op in ("s_swappc_b64", "global_wb", "buffer_wb")):
+                return False
+        else:
+            if block == 0 or not preds[block]:
+                return False
+            pending.extend((p, len(blocks[p]), waited) for p in preds[block])
+    return True
 
-    return scan_backward(bi, idx, False, frozenset())
+
+def _next_aql_stores(
+    blocks: list[list[Instruction]], succs: list[list[int]], bi: int, idx: int,
+):
+    """各分岐で次のストアまで追い、DW0 に続く write_index 候補を返す。"""
+    pending = [(bi, idx + 1)]
+    seen = set()
+    while pending:
+        block, start = pending.pop()
+        if (block, start) in seen:
+            continue
+        seen.add((block, start))
+        for pos in range(start, len(blocks[block])):
+            ins = blocks[block][pos]
+            if ins.op in BARRIER_OPS or ins.op in ("s_swappc_b64", "s_endpgm"):
+                break
+            if ins.op.startswith(("global_store_", "flat_store_", "buffer_store_")):
+                if ins.op.endswith(("_b64", "_dwordx2")) and "offset:" not in ins.ops:
+                    yield block, pos
+                break
+        else:
+            pending.extend((v, 0) for v in succs[block])
 
 
 def check_aql_producer_isa(
@@ -973,31 +1009,49 @@ def check_aql_producer_isa(
     require_wait_64 = bool(rule.get("require_wait_storecnt_before_64b_sys_store", True))
     require_wb_dw0 = bool(rule.get("require_sys_wb_before_dw0_store", True))
     verified_dw0_stores = 0
+    if rule.get("require_s_dcache_inv_with_kmcnt") and not any(
+        ins.op == "s_dcache_inv" for bi in reachable for ins in blocks[bi]
+    ):
+        failures.append(f"{func_name}: [S2] s_dcache_inv がありません")
 
     for bi in sorted(reachable):
         blk = blocks[bi]
         for idx, ins in enumerate(blk):
-            if require_wait_64 and is_sys_store_64_insn(ins):
-                if not _path_has_wait_storecnt_before(blocks, preds, bi, idx, require_wb_sys=False):
+            if not ins.op.startswith(("global_store_", "flat_store_", "buffer_store_")):
+                continue
+            if ins.op.endswith(("_b64", "_dwordx2")) and (
+                "scope:" in ins.ops or (ins.op.startswith("global_store_") and "offset:" not in ins.ops)
+            ):
+                if not is_sys_store_64_insn(ins):
+                    failures.append(f"{func_name}: [S2] 64-bit write_index/Doorbell の SCOPE_SYS 降格 "
+                                    f"(pc=0x{ins.pc:x})")
+                if require_wait_64 and not _path_has_wait_storecnt_before(blocks, preds, bi, idx):
                     failures.append(
                         f"{func_name}: [S2] 64-bit SCOPE_SYS ストア (write_index/Doorbell) 前に "
                         f"s_wait_storecnt 0x0 が支配していません (pc=0x{ins.pc:x})"
                     )
-            if require_wb_dw0 and is_sys_store_32_insn(ins):
-                has_wb_wait = _path_has_wait_storecnt_before(
+            # global のオフセットなし 32-bit 公開と次の 64-bit 公開を対で識別する。
+            # INVALID の直後には本文のストアがあり、制御状態のオフセット付き
+            # ストアや同一 GPU 内の flat_store による done 通知も区別する。
+            if not (ins.op.startswith("global_store_") and ins.op.endswith(("_b32", "_dword"))
+                    and "offset:" not in ins.ops):
+                continue
+            if not is_sys_store_32_insn(ins):
+                failures.append(f"{func_name}: [S2] DW0 の SCOPE_SYS 降格 (pc=0x{ins.pc:x})")
+            for nb, ni in _next_aql_stores(blocks, succs, bi, idx):
+                widx = blocks[nb][ni]
+                if not is_sys_store_32_insn(ins) or not _path_has_wait_storecnt_before(
                     blocks, preds, bi, idx, require_wb_sys=True
-                )
-                if has_wb_wait:
-                    verified_dw0_stores += 1
+                ):
+                    failures.append(f"{func_name}: [S2] DW0 公開前の global_wb scope:SCOPE_SYS + "
+                                    f"s_wait_storecnt 0x0 または SYSTEM 公開が欠落 (pc=0x{ins.pc:x})")
+                elif not is_sys_store_64_insn(widx) or not _path_has_wait_storecnt_before(
+                    blocks, preds, nb, ni, require_wb_sys=True
+                ):
+                    failures.append(f"{func_name}: [S2] write_index の SYSTEM Release が欠落 "
+                                    f"(pc=0x{widx.pc:x})")
                 else:
-                    followed_by_64b_sys = any(
-                        is_sys_store_64_insn(later) for later in blk[idx + 1 :]
-                    )
-                    if followed_by_64b_sys:
-                        failures.append(
-                            f"{func_name}: [S2] 64-bit SCOPE_SYS ストア直前の 32-bit DW0 公開に "
-                            f"global_wb scope:SCOPE_SYS + s_wait_storecnt 0x0 が欠落しています (pc=0x{ins.pc:x})"
-                        )
+                    verified_dw0_stores += 1
 
     if require_wb_dw0 and verified_dw0_stores == 0:
         failures.append(
@@ -1032,7 +1086,7 @@ def check_scalar_cache_inv_isa(
                     if waits_for_zero_kmcnt(nxt):
                         resolved = True
                         break
-                    if nxt.op.startswith("s_load_"):
+                    if nxt.op.startswith(("s_load_", "s_buffer_load_")):
                         if ins.pc not in reported_pcs:
                             reported_pcs.add(ins.pc)
                             failures.append(
@@ -1041,7 +1095,8 @@ def check_scalar_cache_inv_isa(
                             )
                         resolved = True
                         break
-                    if nxt.op in ("s_endpgm", "s_barrier_signal", "s_barrier_wait", "s_barrier"):
+                    if nxt.op in ("s_endpgm", "s_barrier_signal", "s_barrier_wait", "s_barrier",
+                                  "s_swappc_b64", "s_setpc_b64", "s_dcache_inv"):
                         if ins.pc not in reported_pcs:
                             reported_pcs.add(ins.pc)
                             failures.append(
@@ -1051,7 +1106,9 @@ def check_scalar_cache_inv_isa(
                         resolved = True
                         break
                 if not resolved:
-                    if not succs[cur_bi]:
+                    last = blocks[cur_bi][-1]
+                    expected = 2 if last.op.startswith("s_cbranch_") else 1
+                    if len(succs[cur_bi]) < expected:
                         if ins.pc not in reported_pcs:
                             reported_pcs.add(ins.pc)
                             failures.append(
@@ -1700,6 +1757,7 @@ def inspect_hsaco_file(
 
     kernel_names = {k.name for k in kernels}
     stats["kernels"] = len(kernels)
+    stats["fsm"] = int("shelf_gpu_mcu_fsm_kernel" in kernel_names)
 
     for meta in kernels:
         req = infer_residency_requirement(meta.name, arch, label=label)
@@ -1981,8 +2039,7 @@ def main(argv: list[str] | None = None) -> int:
             print("FAIL: --source-root が有効なディレクトリではありません", file=sys.stderr)
             return 1
         src_viols = check_source_memory_scope_hygiene(source_root)
-        if args.contracts_file is not None or (source_root / DEFAULT_ISA_CONTRACTS_REL).is_file():
-            src_viols.extend(contract_errors)
+        src_viols.extend(contract_errors)
         if src_viols:
             for v in src_viols:
                 print(f"FAIL: {v}", file=sys.stderr)
@@ -2052,6 +2109,7 @@ def main(argv: list[str] | None = None) -> int:
                                 mcu_lds_bytes = km.lds_size + MCU_FSM_DYNAMIC_LDS_BYTES
                                 break
 
+        total_fsm = 0
         total_kernels = 0
         total_barriers = 0
         total_loops = 0
@@ -2112,10 +2170,13 @@ def main(argv: list[str] | None = None) -> int:
             for fut in futs:
                 f_list, st = fut.result()
                 failures.extend(f_list)
+                total_fsm += st.get("fsm", 0)
                 total_kernels += st["kernels"]
                 total_barriers += st["barriers"]
                 total_loops += st["loops"]
 
+        if not total_fsm:
+            failures.append("[S2] 検査対象に shelf_gpu_mcu_fsm_kernel がありません")
         if failures:
             for f in failures:
                 print(f"FAIL: {f}", file=sys.stderr)

@@ -134,6 +134,8 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
     """Static checks that run on any CPU host even without `lean`/`lake`."""
 
     def test_codegen_source_digests(self) -> None:
+        expected = {p.relative_to(REPO_ROOT).as_posix() for p in FORMAL_DIR.rglob("*.lean")
+                    if p.is_file() and ".lake" not in p.parts}
         for rel in (
             "include/shelf/components/gpu_mcu/generated/verified_control_plane.h",
             "include/shelf/components/gpu_mcu/generated/verified_sync_ops.h",
@@ -147,10 +149,12 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
             self.assertIn("formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean", dict(entries))
             self.assertIn("formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean", dict(entries))
             self.assertIn("formal/gpu_mcu/ShelfMcu/Codegen.lean", dict(entries))
+            self.assertCountEqual([name for name, _ in entries], expected)
             for name, digest in entries:
                 self.assertEqual(hashlib.sha256((REPO_ROOT / name).read_bytes()).hexdigest(), digest, name)
         contracts = json.loads((REPO_ROOT / "formal/gpu_mcu/generated/verified_isa_contracts.json").read_text())
         self.assertEqual(contracts["schema_version"], 1)
+        self.assertEqual(set(contracts["source_sha256"]), expected)
         for name, digest in contracts["source_sha256"].items():
             self.assertEqual(hashlib.sha256((REPO_ROOT / name).read_bytes()).hexdigest(), digest, name)
 

@@ -14,40 +14,53 @@ namespace ShelfMcu.AqlProtocolSafety
 open ShelfMcu.SyncIr
 open ShelfMcu.AqlRingSafety
 
-/-- 承認済み RDNA4 AQL 単一ディスパッチ発行プロトコル:
-    32-bit `dw0` `Release(System)` + `write_index` `Release(System)`
-    + `s_wait_storecnt 0` + 64-bit `Relaxed(System)` Doorbell。 -/
-def rdna4AqlCommitDispatchProg : Prog := [
-  .writeKernarg .aqlKernargSlot,
-  .writeAqlInvalid .aqlPktDw0,
-  .writeAqlBody .aqlPktBody true,
-  .publishAqlDw0 .mcuCtrl .cp .system .release 32,
-  .storeWriteIdx .mcuCtrl .cp .system .release,
-  .waitStoreCnt,
-  .ringDoorbell64 .mcuCtrl .cp .system .relaxed
+/-- RDNA4 の公開手順。命令列、HIP の組み込み関数、ISA 契約は同じ値を参照する。 -/
+structure CommitSpec where
+  scope : MemScope
+  dw0Width : Nat
+  dw0Order : MemOrder
+  indexOrder : MemOrder
+  bellOrder : MemOrder
+  waitBeforeBell : Bool
+
+def rdna4 : CommitSpec := ⟨.system, 32, .release, .release, .relaxed, true⟩
+
+def CommitSpec.publish (c : CommitSpec) : Prog := [
+  .publishAqlDw0 .mcuCtrl .cp c.scope c.dw0Order c.dw0Width,
+  .storeWriteIdx .mcuCtrl .cp c.scope c.indexOrder
 ]
 
-/-- 承認済み RDNA4 停止用 `BARRIER_AND` パケット発行プロトコル（`kernarg` 不要）。 -/
-def rdna4AqlStopBarrierProg : Prog := [
-  .writeAqlInvalid .aqlPktDw0,
-  .writeAqlBody .aqlPktBody false,
-  .publishAqlDw0 .mcuCtrl .cp .system .release 32,
-  .storeWriteIdx .mcuCtrl .cp .system .release,
-  .waitStoreCnt,
-  .ringDoorbell64 .mcuCtrl .cp .system .relaxed
-]
+def CommitSpec.notify (c : CommitSpec) : Prog :=
+  (if c.waitBeforeBell then [.waitStoreCnt] else []) ++
+    [.ringDoorbell64 .mcuCtrl .cp c.scope c.bellOrder]
 
-/-- Doorbell コアレス後に明示フラッシュしてホスト向け `done` を公開するプロトコル。 -/
-def rdna4CoalescedFlushAndDoneProg : Prog := [
+def dispatchStage : Prog := [
   .writeKernarg .aqlKernargSlot,
   .writeAqlInvalid .aqlPktDw0,
-  .writeAqlBody .aqlPktBody true,
-  .publishAqlDw0 .mcuCtrl .cp .system .release 32,
-  .storeWriteIdx .mcuCtrl .cp .system .release,
-  .waitStoreCnt,
-  .ringDoorbell64 .mcuCtrl .cp .system .relaxed,
-  .publishDone .mcuCtrl .host .system .release
+  .writeAqlBody .aqlPktBody true
 ]
+
+def rdna4AqlCommitDispatchProg : Prog :=
+  dispatchStage ++ rdna4.publish ++ rdna4.notify
+
+def rdna4AqlStopBarrierProg : Prog :=
+  [.writeAqlInvalid .aqlPktDw0, .writeAqlBody .aqlPktBody false] ++
+    rdna4.publish ++ rdna4.notify
+
+/-- 通知を保留したまま次の空きスロットに発行し、最後にまとめて通知する。 -/
+def deferredDispatch : Prog := dispatchStage ++ rdna4.publish
+
+def rdna4CoalescedFlushAndDoneProg : Prog :=
+  deferredDispatch ++ [.observeSlotFree .cp .mcuCtrl .system .acquire .aqlReadIdx] ++
+    deferredDispatch ++ rdna4.notify ++ [.publishDone .mcuCtrl .host .system .release]
+
+theorem deferred_pair_pending :
+    ∃ s, execProg {} (deferredDispatch ++
+      [.observeSlotFree .cp .mcuCtrl .system .acquire .aqlReadIdx] ++ deferredDispatch) = .ok s ∧
+      s.pendingDoorbell = 2 ∧ execStmt s (.publishDone .mcuCtrl .host .system .release) =
+        .error (.unnotifiedDoorbellOnDone 2) := by
+  exact ⟨{ aqlSlot := .writeIdxPublished, kernargBound := false, storeCntDrained := false,
+           pendingDoorbell := 2, scalarCacheStale := true }, rfl, rfl, rfl⟩
 
 /-- 不変条件 1a: `publishAqlDw0` が成功するためには、事前に `aqlSlot = .payloadReady`
     （`INVALID` 書込＋Body 書込完了）、`scope = .system`、`ord = .release`、
@@ -104,7 +117,7 @@ theorem aql_no_uninitialized_launch (s s' : ProtoState)
 theorem aql_no_premature_doorbell (s s' : ProtoState)
     (src dst : Actor) (scope : MemScope) (ord : MemOrder)
     (hOk : execStmt s (.ringDoorbell64 src dst scope ord) = .ok s') :
-    s.aqlSlot = .writeIdxPublished ∧
+    scope = .system ∧ s.aqlSlot = .writeIdxPublished ∧
     ((ord = .relaxed ∧ s.storeCntDrained = true) ∨ ord = .release) ∧
     s'.aqlSlot = .doorbellRung ∧
     s'.pendingDoorbell = 0 := by
@@ -115,7 +128,14 @@ theorem aql_no_premature_doorbell (s s' : ProtoState)
     simp only [hChk] at hOk
     split at hOk
     · contradiction
-    · rename_i hPhase
+    · rename_i hActors
+      have hSys : scope = .system := by
+        cases src <;> cases dst <;> cases scope <;>
+          simp [checkScope, minRequiredScope, MemScope.geBool, MemScope.rank] at hActors hChk ⊢
+      refine ⟨hSys, ?_⟩
+      split at hOk
+      · contradiction
+      rename_i hPhase
       have hPhaseEq : s.aqlSlot = .writeIdxPublished := by
         cases hP : s.aqlSlot <;> simp_all
       cases ord with
@@ -204,7 +224,7 @@ theorem rdna4_coalesced_commit_and_flush_sound :
             pendingDoorbell := 0
             donePublished := true
             p2pBuf := .idle
-            scalarCacheStale := false
+            scalarCacheStale := true
             fsmPhase := .running }, rfl, rfl, rfl, rfl⟩
 
 /-- 反例拒否: `publishAqlDw0` 前に Doorbell を鳴らそうとすると必ず拒否される。 -/
@@ -266,5 +286,9 @@ theorem invalid_dw0_width_rejected :
       .writeAqlBody .aqlPktBody true,
       .publishAqlDw0 .mcuCtrl .cp .system .release 64
     ] = .error (.invalidDw0Width 64) := rfl
+
+theorem device_fence_cannot_drain_doorbell :
+    execProg {} (deferredDispatch ++ [.fence .worker .mcuCtrl .device .release,
+      .ringDoorbell64 .mcuCtrl .cp .system .relaxed]) = .error .doorbellNotDrained := rfl
 
 end ShelfMcu.AqlProtocolSafety

@@ -143,6 +143,8 @@ FSM の遷移表は完全な状態遷移からフェーズだけを取り出し�
 
 生成器、C++ の関数宣言、コンパイラ、実機での実行は Lean の証明の対象外である。ABI の静的検査、境界値テスト、3 成果物の改変検出、HSACO/ELF の層 2 ISA 静的検査を併用する。
 
+`CommitSpec` から通常発行と停止バリアに共通の公開列を作り、`lowerCommit` が列順に HIP の呼び出しを出力する。通知保留中の 2 件をまとめて通知する経路と、通知前の完了公開が拒否されることも検証する。実際に空きがあるかどうかは呼び出し側の条件であり、IR の `observeSlotFree` は空き確認に成功した観測を表す。Lean の証明範囲は抽象状態と命令列までで、HIP のテンプレート、コンパイラ、ポインタが指す物理アドレスは信頼境界に含む。
+
 ## 検証証明書
 
 追跡ファイルが HEAD と一致する状態で、対象コミットから単一アーキテクチャの Release ビルドを完了してから実行する。アーキテクチャごとにビルドディレクトリを分ける。
@@ -172,10 +174,11 @@ python3 tools/generate_mcu_verification_manifest.py --verify --build-dir build-g
 | `PersistentFsmLifecycle` | 24 | 早期解放禁止（No UAF）、`Poisoned` 吸収性と資源保持、`active_fsms` 単一減算・非負不変条件、非ゼロ 32-bit 世代周回、再利用時 AQL 再確保ゼロ、停止→制御/ワーカー AQL バリア順序、`checkFsmLifecycleTrace_sound`。 |
 | `PlanAndAbiChecker` | 11 | Stage A の `checkPlan_sound`、連鎖カウンタの保存、Stage B の `checkStageB_sound`、Stage C の `checkStageC_sound`。 |
 | `VerifiedControlPlane` | 15 | AQL の空き容量と周回境界、引数領域、P2P 世代判定、非ゼロ世代、FSM の遷移表と状態モデルの対応。 |
+| `Codegen` | 1 | RDNA4 の公開列が DW0、書き込み位置、待機、通知の順と所定の幅・スコープを保つこと。 |
 | `SyncIr` | 5 | 層 1 効果付き命令列 IR（`Actor`・`MemScope`・`MemOrder`・`ProtoState`・`execStmt`/`execProg`）の基本性質と最小スコープ対称性。 |
 | `MemScopeContract` | 11 | Peer GPU・MCU/CP/Host 境界の `System` スコープ必須（`cross_gpu_requires_system_scope`・`mcu_cp_host_requires_system_scope`）、Clang/HIP マクロ体系分離健全性（`codegen_scope_macro_sound`）、降格反例拒否。 |
-| `AqlProtocolSafety` | 12 | 未初期化起動禁止（`aql_no_uninitialized_launch`）、先行 Doorbell 禁止（`aql_no_premature_doorbell`）、未通知 `done` 禁止（`aql_no_unnotified_done`）、承認済み RDNA4 32-bit `dw0`＋`s_wait_storecnt 0`＋64-bit `Relaxed(System)` Doorbell および停止 `BARRIER_AND` 発行健全性、反例拒否。 |
-| `SlotReuseSafety` | 11 | Acquire 観測前の `kernarg` 上書き禁止（`no_kernarg_overwrite_before_acquire`）、空き未確認スロット再利用禁止、P2P 受信・再利用順序、`s_dcache_inv` 前のスカラーロード拒否、連続再利用サイクル健全性。 |
+| `AqlProtocolSafety` | 14 | 未初期化起動禁止（`aql_no_uninitialized_launch`）、先行 Doorbell 禁止（`aql_no_premature_doorbell`）、未通知 `done` 禁止（`aql_no_unnotified_done`）、承認済み RDNA4 32-bit `dw0`＋`s_wait_storecnt 0`＋64-bit `Relaxed(System)` Doorbell および停止 `BARRIER_AND` 発行健全性、反例拒否。 |
+| `SlotReuseSafety` | 12 | Acquire 観測前の `kernarg` 上書き禁止（`no_kernarg_overwrite_before_acquire`）、空き未確認スロット再利用禁止、P2P 受信・再利用順序、`s_dcache_inv` 前のスカラーロード拒否、連続再利用サイクル健全性。 |
 
 `p2p_forward_step_exists` は、世代がそろっていない場合も含め、健全な未アボート状態では少なくとも一つの通常遷移が可能であることを示す。全ランクが同じ世代なら、ランク数を R として高々 4R ステップで次世代へ進む経路が存在する。モデルでは最初のアボートが全ランクに見えた時点から停止処理を優先する。`p2p_abort_all_paths_bounded` と `p2p_abort_terminal_iff` により、その後のどの経路も高々 R − 1 ステップで、終端では全ランクが停止する。ポーリングの回数とモデルのステップ数は別であり、フラグの伝播や実機でのタイムアウト発火は仮定する。
 
@@ -185,7 +188,7 @@ python3 tools/generate_mcu_verification_manifest.py --verify --build-dir build-g
 
 ## 監査と信頼境界
 
-`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 189 件を `#print axioms` で個別に照合する。
+`lake build` では `ShelfMcu/AxiomAudit.lean` が読み込んだ証明モジュールの宣言を列挙し、非公開定理や自動生成された補題も含めて `Lean.collectAxioms` を実行する。許可公理は `propext`、`Classical.choice`、`Quot.sound` のみ。`--axioms` は再ビルド後、`Main` を含む全モジュールで監査を再実行し、ソース上の公開定理 193 件を `#print axioms` で個別に照合する。
 
 Lean のカーネルと許可公理が証明の信頼基盤である。CLI の判定にはコンパイラ、ランタイム、JSON から各仕様構造体への変換も関わる。入力した機器構成や実効フラグが実機と一致すること、各ブロックがちょうど 1 回完了を通知すること、有限性の申告が実際の値と一致することは仮定する。C++ 全体との同値性、分岐や複数レーン、完了スロットの識別、実アドレスや HSACO、GPU のメモリ順序、スケジューリングや実行完了時間は検証範囲外である。
 

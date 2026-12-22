@@ -15,6 +15,7 @@ open ShelfMcu.PersistentFsmLifecycle
 open ShelfMcu.P2pBarrierSafety
 open ShelfMcu.SyncIr
 open ShelfMcu.MemScopeContract
+open ShelfMcu.AqlProtocolSafety
 
 structure Options where
   root : Option FilePath := none
@@ -30,6 +31,10 @@ def sourceFiles : List String := [
   "formal/gpu_mcu/ShelfMcu/P2pBarrierSafety.lean",
   "formal/gpu_mcu/ShelfMcu/PersistentFsmLifecycle.lean",
   "formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean",
+  "formal/gpu_mcu/ShelfMcu/CuPartitionCoop.lean",
+  "formal/gpu_mcu/ShelfMcu/InWgpSamplingSafety.lean",
+  "formal/gpu_mcu/ShelfMcu/MultiReqSlotSafety.lean",
+  "formal/gpu_mcu/ShelfMcu/PlanAndAbiChecker.lean",
   "formal/gpu_mcu/ShelfMcu/SyncIr.lean",
   "formal/gpu_mcu/ShelfMcu/MemScopeContract.lean",
   "formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean",
@@ -188,18 +193,45 @@ def renderHeader (root : FilePath) : IO String := do
   let digests ← computeSourceDigests root
   return renderHeaderWithDigests digests
 
-def renderSyncOpsHeaderWithDigests (digests : List (String × String)) : String := Id.run do
+/-- 検証済みの発行列から呼び出し順を生成する。未対応の命令は生成時に拒否する。 -/
+def lowerCommit : Stmt → List String
+  | .publishAqlDw0 .mcuCtrl .cp .system .release 32 =>
+    ["  aql_publish_dw0_sys(pkt, publish_dw0);"]
+  | .storeWriteIdx .mcuCtrl .cp .system .release =>
+    ["  if (publish_write_index || signal_doorbell) {",
+     "    aql_store_write_index_sys(write_index, new_write_index);", "  }"]
+  | .waitStoreCnt => [] -- HW 経路の先頭で発行し、単独の通知でも待機する。
+  | .ringDoorbell64 .mcuCtrl .cp .system .relaxed =>
+    ["  if (signal_doorbell) {",
+     "    if (hw_doorbell_addr != 0ull) {",
+     "      aql_ring_hw_doorbell64_sys(hw_doorbell_addr, new_write_index - 1ull);",
+     "    } else {",
+     "      fallback_ring(new_write_index - 1ull);",
+     "    }", "  }"]
+  | _ => ["#error unsupported AQL instruction"]
+
+-- 命令の追加、並べ替えや待機の省略にはローワリングの見直しを要求する。
+theorem rdna4_lowering_shape :
+    rdna4.publish ++ rdna4.notify = [
+      .publishAqlDw0 .mcuCtrl .cp .system .release 32,
+      .storeWriteIdx .mcuCtrl .cp .system .release,
+      .waitStoreCnt, .ringDoorbell64 .mcuCtrl .cp .system .relaxed] := rfl
+
+def doorbellBits : Nat := 64
+
+def renderSyncOpsHeaderWithDigests (digests : List (String × String)) (contracts : String) : String := Id.run do
   let mut lines : Array String := renderDigestPreamble digests
   lines := lines ++ #[
     "",
+    "// ISA contracts SHA-256: " ++ ShelfMcu.Sha256.sha256Hex contracts.toUTF8,
     "#include <shelf/components/gpu_mcu/generated/verified_control_plane.h>",
     "#include <cstdint>",
     "",
     "namespace shelf::runtime::gpu_mcu::verified::sync {",
     "",
     "inline constexpr uint32_t kVerifiedAqlInvalidDw0 = 1u;",
-    "inline constexpr uint32_t kVerifiedAqlDw0WidthBits = 32u;",
-    "inline constexpr uint32_t kVerifiedAqlDoorbellWidthBits = 64u;",
+    "inline constexpr uint32_t kVerifiedAqlDw0WidthBits = " ++ toString rdna4.dw0Width ++ "u;",
+    "inline constexpr uint32_t kVerifiedAqlDoorbellWidthBits = " ++ toString doorbellBits ++ "u;",
     "inline constexpr uint32_t kVerifiedAqlOffCompletionSignal = 56u;",
     "",
     "#if defined(__HIPCC__)",
@@ -252,32 +284,32 @@ def renderSyncOpsHeaderWithDigests (digests : List (String × String)) : String 
     "",
     "SHELF_VERIFIED_DEV_INLINE void aql_publish_dw0_sys(unsigned char* pkt, uint32_t dw0) noexcept {",
     "#if defined(__GFX12__)",
-    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(reinterpret_cast<uint32_t*>(pkt)), dw0" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(reinterpret_cast<uint32_t*>(pkt)), dw0" rdna4.dw0Order rdna4.scope ++ ";",
     "#else",
-    "  " ++ emitScopedAtomicCall "store_n" "reinterpret_cast<uint32_t*>(pkt), dw0" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "reinterpret_cast<uint32_t*>(pkt), dw0" rdna4.dw0Order rdna4.scope ++ ";",
     "#endif",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void aql_store_write_index_sys(volatile uint64_t* write_index, uint64_t new_write_index) noexcept {",
     "#if defined(__GFX12__)",
-    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(const_cast<uint64_t*>(write_index)), new_write_index" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(const_cast<uint64_t*>(write_index)), new_write_index" rdna4.indexOrder rdna4.scope ++ ";",
     "#else",
-    "  " ++ emitScopedAtomicCall "store_n" "write_index, new_write_index" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "write_index, new_write_index" rdna4.indexOrder rdna4.scope ++ ";",
     "#endif",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE uint64_t aql_load_read_index_sys(const volatile uint64_t* read_index) noexcept {",
-    "  return " ++ emitScopedAtomicCall "load_n" "const_cast<const uint64_t*>(read_index)" .acquire .system ++ ";",
+    "  return " ++ emitScopedAtomicCall "load_n" "read_index" .acquire .system ++ ";",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE uint64_t aql_load_write_index_sys(const volatile uint64_t* write_index) noexcept {",
-    "  return " ++ emitScopedAtomicCall "load_n" "const_cast<const uint64_t*>(write_index)" .acquire .system ++ ";",
+    "  return " ++ emitScopedAtomicCall "load_n" "write_index" .acquire .system ++ ";",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void aql_ring_hw_doorbell64_sys(uint64_t hw_doorbell_addr, uint64_t last_valid_packet) noexcept {",
     "#if defined(__GFX12__)",
-    "  wait_storecnt_zero();",
-    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(reinterpret_cast<unsigned long long*>(static_cast<uintptr_t>(hw_doorbell_addr))), static_cast<unsigned long long>(last_valid_packet)" .relaxed .system ++ ";",
+    (if rdna4.waitBeforeBell then "  wait_storecnt_zero();" else "#error missing HW Doorbell wait"),
+    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(reinterpret_cast<unsigned long long*>(static_cast<uintptr_t>(hw_doorbell_addr))), static_cast<unsigned long long>(last_valid_packet)" rdna4.bellOrder rdna4.scope ++ ";",
     "#else",
     "  " ++ emitScopedAtomicCall "store_n" "reinterpret_cast<volatile unsigned long long*>(hw_doorbell_addr), static_cast<unsigned long long>(last_valid_packet)" .release .system ++ ";",
     "#endif",
@@ -285,8 +317,8 @@ def renderSyncOpsHeaderWithDigests (digests : List (String × String)) : String 
     "",
     "SHELF_VERIFIED_DEV_INLINE void aql_ring_hw_doorbell64_ptr_sys(volatile unsigned long long* hw_doorbell_ptr, uint64_t last_valid_packet) noexcept {",
     "#if defined(__GFX12__)",
-    "  wait_storecnt_zero();",
-    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(const_cast<unsigned long long*>(hw_doorbell_ptr)), static_cast<unsigned long long>(last_valid_packet)" .relaxed .system ++ ";",
+    (if rdna4.waitBeforeBell then "  wait_storecnt_zero();" else "#error missing HW Doorbell wait"),
+    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(const_cast<unsigned long long*>(hw_doorbell_ptr)), static_cast<unsigned long long>(last_valid_packet)" rdna4.bellOrder rdna4.scope ++ ";",
     "#else",
     "  " ++ emitScopedAtomicCall "store_n" "hw_doorbell_ptr, static_cast<unsigned long long>(last_valid_packet)" .release .system ++ ";",
     "#endif",
@@ -306,30 +338,7 @@ def renderSyncOpsHeaderWithDigests (digests : List (String × String)) : String 
     "    bool publish_write_index,",
     "    bool signal_doorbell,",
     "    FallbackRingFn&& fallback_ring) noexcept {",
-    "  aql_publish_dw0_sys(pkt, publish_dw0);",
-    "  if (publish_write_index) {",
-    "    aql_store_write_index_sys(write_index, new_write_index);",
-    "  }",
-    "  if (signal_doorbell) {",
-    "    if (hw_doorbell_addr != 0ull) {",
-    "      aql_ring_hw_doorbell64_sys(hw_doorbell_addr, new_write_index - 1ull);",
-    "    } else {",
-    "      fallback_ring(new_write_index - 1ull);",
-    "    }",
-    "  }",
-    "}",
-    "",
-    "SHELF_VERIFIED_DEV_INLINE void aql_commit_dw0_widx_doorbell(",
-    "    unsigned char* pkt,",
-    "    uint32_t publish_dw0,",
-    "    volatile uint64_t* write_index,",
-    "    uint64_t new_write_index,",
-    "    uint64_t hw_doorbell_addr,",
-    "    bool publish_write_index,",
-    "    bool signal_doorbell) noexcept {",
-    "  aql_commit_dw0_widx_doorbell_ex(",
-    "      pkt, publish_dw0, write_index, new_write_index, hw_doorbell_addr,",
-    "      publish_write_index, signal_doorbell, [](uint64_t) noexcept {});",
+  ] ++ ((rdna4.publish ++ rdna4.notify).flatMap lowerCommit).toArray ++ #[
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void aql_stage_stop_barrier_body(",
@@ -427,12 +436,12 @@ def renderIsaContractsJsonWithDigests (digests : List (String × String)) : Stri
   let s2Rule := Json.mkObj [
     ("id", Json.str "S2"),
     ("role", Json.str "aql_producer"),
-    ("min_scope", Json.str MemScope.system.toIsaScope),
-    ("dw0_width_bits", toJson (32 : Nat)),
-    ("doorbell_width_bits", toJson (64 : Nat)),
+    ("min_scope", Json.str rdna4.scope.toIsaScope),
+    ("dw0_width_bits", toJson rdna4.dw0Width),
+    ("doorbell_width_bits", toJson doorbellBits),
     ("symbol_patterns", toJson ["shelf_gpu_mcu_fsm_kernel"]),
-    ("require_sys_wb_before_dw0_store", Json.bool true),
-    ("require_wait_storecnt_before_64b_sys_store", Json.bool true),
+    ("require_sys_wb_before_dw0_store", Json.bool rdna4.dw0Order.isReleaseLike),
+    ("require_wait_storecnt_before_64b_sys_store", Json.bool rdna4.waitBeforeBell),
     ("min_global_wb_sys", toJson (1 : Nat)),
     ("min_global_inv_sys", toJson (1 : Nat)),
     ("require_s_dcache_inv_with_kmcnt", Json.bool true)
@@ -485,6 +494,7 @@ def mainImpl (args : List String) : IO UInt32 := do
     | some path => pure path
     | none => discoverRoot
   let digests ← computeSourceDigests root
+  let contracts := renderIsaContractsJsonWithDigests digests
   let anyExplicit := options.output.isSome || options.syncOutput.isSome || options.contractsOutput.isSome
   let mut rc : UInt32 := 0
   if !anyExplicit || options.output.isSome then
@@ -496,12 +506,12 @@ def mainImpl (args : List String) : IO UInt32 := do
     let out := match options.syncOutput with
       | some p => root / p
       | none => root / defaultSyncHeaderRelative
-    rc := max rc (← checkOrWriteOne out (renderSyncOpsHeaderWithDigests digests) options.check root)
+    rc := max rc (← checkOrWriteOne out (renderSyncOpsHeaderWithDigests digests contracts) options.check root)
   if !anyExplicit || options.contractsOutput.isSome then
     let out := match options.contractsOutput with
       | some p => root / p
       | none => root / defaultIsaContractsRelative
-    rc := max rc (← checkOrWriteOne out (renderIsaContractsJsonWithDigests digests) options.check root)
+    rc := max rc (← checkOrWriteOne out contracts options.check root)
   return rc
 
 end ShelfMcu.Codegen

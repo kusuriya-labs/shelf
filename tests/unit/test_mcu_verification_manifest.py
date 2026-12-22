@@ -123,6 +123,23 @@ class TestMcuVerificationManifest(unittest.TestCase):
                 self.assertEqual(manifest.main(args + ["--verify"]), 1)
                 self.assertEqual(manifest.main(args + ["--arch", "gfx1200"]), 1)
 
+    def test_quick_rejects_resealed_contract_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = self.make_fixture(root)
+            for layer, field, value in [
+                (1, "aql_dw0_width_bits", 16),
+                (1, "aql_doorbell_width_bits", 32),
+                (1, "verified_sync_header", "other.h"),
+                (1, "verified", "false"),
+                (2, "contracts_schema_version", True),
+                (2, "hsaco_static_safety_passed", "false"),
+            ]:
+                changed = copy.deepcopy(fixture)
+                changed[f"layer{layer}_contracts"][field] = value
+                with self.subTest(field=field), self.assertRaises(manifest.VerificationError):
+                    self.verify(root, manifest.seal_payload(changed))
+
     def test_image_list_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

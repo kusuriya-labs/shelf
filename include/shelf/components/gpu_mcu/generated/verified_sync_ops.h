@@ -7,16 +7,21 @@
 //   formal/gpu_mcu/ShelfMcu/P2pBarrierSafety.lean  52d77ef613f464a5fa04fa0d49ca157b2dad35522ce413202630d2a7e6a0ccb5
 //   formal/gpu_mcu/ShelfMcu/PersistentFsmLifecycle.lean  52127b831930053c52eceb9fa6bd501a26e164de10d4c2a59d8f133cce076196
 //   formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean  e1524fe5c18f7e627f5c6292c60d08d0ceaa92b657a2b018d2f83e40e35b1313
-//   formal/gpu_mcu/ShelfMcu/SyncIr.lean  97ca6ed16311f7bbf780fdb52c78a433ca08160123f36b05389e7cb784fa3868
+//   formal/gpu_mcu/ShelfMcu/CuPartitionCoop.lean  4fb5903f9e067f64cf08a31938a767e349f486b10b288d554369831afb68b5ab
+//   formal/gpu_mcu/ShelfMcu/InWgpSamplingSafety.lean  acc476d32543de7d25d73227ea0abc659c62779e45ecbd57f1c9446ee125934e
+//   formal/gpu_mcu/ShelfMcu/MultiReqSlotSafety.lean  db10b52c1116e2123f918e37d90e25993575775fd53a850b13ac4f5262cad307
+//   formal/gpu_mcu/ShelfMcu/PlanAndAbiChecker.lean  aa4e8813fc4949ce53239eee774ce4f966e6e75b3de07b1f44975ae2b5a837f8
+//   formal/gpu_mcu/ShelfMcu/SyncIr.lean  b6b10fbf6d8aa87b2bb6c8189e9e472110e1ed1aac1803462d7b76f556bc2535
 //   formal/gpu_mcu/ShelfMcu/MemScopeContract.lean  d7bb4168ea6eb65c688078636578fece16543c5c5f2dbf1f714f4be626fa73a0
-//   formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean  46c29161a4b2d028eba4afb73f2cfbee9877933f20b4c6bad92eef3b19d588fa
-//   formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean  8e6051c3a340011f665b459f8ef932c5feaef80dc44f47d4f8566884d614caf5
+//   formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean  5401a3ea6f00eb3f259165d112bb84734d414f375eab926b50ad77b2e87bd7c1
+//   formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean  ae194d00d0acc12b11054b31d55b44a25a1015433b79c6d983ed82968a198be4
 //   formal/gpu_mcu/ShelfMcu/Sha256.lean  b0624846eea0273c90f82dd1df3ec60a9f662d8a70879db66fbc71882947249d
-//   formal/gpu_mcu/ShelfMcu/Codegen.lean  d732d931f6f22b01403e3912b739e3da7059f46d68a73901bc4546df4de8c5e3
+//   formal/gpu_mcu/ShelfMcu/Codegen.lean  e7e9638056708bd5b9cd12ea9b534bd1dae170b60e5b577d099c04678218a370
 //   formal/gpu_mcu/ShelfMcu/AxiomAudit.lean  65cb695130fcfefbe620749bb000a4e1476c523a573f352f269583e9ac897375
 //   formal/gpu_mcu/ShelfMcu.lean  0ae799a5a81ef831aaf2c78de97071414d77b20097225e4bd0996f826b3a1f42
 //   formal/gpu_mcu/Main.lean  4c43420481242a4b126c362b62658da9228fb7d1c164ca13e1e88ce1dc7d4c0c
 
+// ISA contracts SHA-256: 1d6b9654dd0211d08c2dc30802289821b15d415948302e7a3a66c21583776c3f
 #include <shelf/components/gpu_mcu/generated/verified_control_plane.h>
 #include <cstdint>
 
@@ -92,11 +97,11 @@ SHELF_VERIFIED_DEV_INLINE void aql_store_write_index_sys(volatile uint64_t* writ
 }
 
 SHELF_VERIFIED_DEV_INLINE uint64_t aql_load_read_index_sys(const volatile uint64_t* read_index) noexcept {
-  return __scoped_atomic_load_n(const_cast<const uint64_t*>(read_index), __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+  return __scoped_atomic_load_n(read_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 }
 
 SHELF_VERIFIED_DEV_INLINE uint64_t aql_load_write_index_sys(const volatile uint64_t* write_index) noexcept {
-  return __scoped_atomic_load_n(const_cast<const uint64_t*>(write_index), __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+  return __scoped_atomic_load_n(write_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 }
 
 SHELF_VERIFIED_DEV_INLINE void aql_ring_hw_doorbell64_sys(uint64_t hw_doorbell_addr, uint64_t last_valid_packet) noexcept {
@@ -132,7 +137,7 @@ SHELF_VERIFIED_DEV_INLINE void aql_commit_dw0_widx_doorbell_ex(
     bool signal_doorbell,
     FallbackRingFn&& fallback_ring) noexcept {
   aql_publish_dw0_sys(pkt, publish_dw0);
-  if (publish_write_index) {
+  if (publish_write_index || signal_doorbell) {
     aql_store_write_index_sys(write_index, new_write_index);
   }
   if (signal_doorbell) {
@@ -142,19 +147,6 @@ SHELF_VERIFIED_DEV_INLINE void aql_commit_dw0_widx_doorbell_ex(
       fallback_ring(new_write_index - 1ull);
     }
   }
-}
-
-SHELF_VERIFIED_DEV_INLINE void aql_commit_dw0_widx_doorbell(
-    unsigned char* pkt,
-    uint32_t publish_dw0,
-    volatile uint64_t* write_index,
-    uint64_t new_write_index,
-    uint64_t hw_doorbell_addr,
-    bool publish_write_index,
-    bool signal_doorbell) noexcept {
-  aql_commit_dw0_widx_doorbell_ex(
-      pkt, publish_dw0, write_index, new_write_index, hw_doorbell_addr,
-      publish_write_index, signal_doorbell, [](uint64_t) noexcept {});
 }
 
 SHELF_VERIFIED_DEV_INLINE void aql_stage_stop_barrier_body(

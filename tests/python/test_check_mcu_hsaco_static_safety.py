@@ -715,6 +715,22 @@ amdhsa.kernels:
             import json
             bad_path = Path(tmp) / "contracts.json"
 
+            for idx, field, value in [
+                (0, "symbol_patterns", []),
+                (1, "require_wait_storecnt_before_64b_sys_store", False),
+                (2, "require_kmcnt_zero_after_s_dcache_inv_before_s_load", False),
+                (3, "require_contracts_freshness", False),
+            ]:
+                changed = copy.deepcopy(contracts)
+                changed["rules"][idx][field] = value
+                bad_path.write_text(json.dumps(changed))
+                with self.subTest(field=field):
+                    doc, errors = checker.load_and_validate_isa_contracts(ROOT, bad_path)
+                    self.assertIsNone(doc)
+                    self.assertTrue(any("全体 SHA-256" in e for e in errors))
+            bad_path.write_bytes((ROOT / checker.DEFAULT_ISA_CONTRACTS_REL).read_bytes() + b" ")
+            self.assertIsNone(checker.load_and_validate_isa_contracts(ROOT, bad_path)[0])
+
             tampered_sha = copy.deepcopy(contracts)
             first_key = next(iter(tampered_sha["source_sha256"]))
             tampered_sha["source_sha256"][first_key] = "0" * 64
@@ -765,6 +781,45 @@ amdhsa.kernels:
             "shelf_gpu_mcu_fsm_kernel", insns, lbls, contracts=contracts
         )
         self.assertEqual(viols, [], viols)
+
+        # 有効な公開が別経路にあっても、個々の降格を見逃さない。
+        for reg in ("v2", "v4", "v8"):
+            changed = "".join(
+                line.replace("SCOPE_SYS", "SCOPE_DEV") if "store_b" in line and f" {reg}," in line
+                else line for line in good_aql.splitlines(keepends=True)
+            )
+            with self.subTest(reg=reg):
+                ins, labels = checker.parse_disassembly(changed)["shelf_gpu_mcu_fsm_kernel"]
+                failures, _, _ = checker.analyze_function_isa(
+                    "shelf_gpu_mcu_fsm_kernel", ins, labels, contracts=contracts
+                )
+                self.assertTrue(any("[S2]" in f and "降格" in f for f in failures), failures)
+
+        for changed in (
+            good_aql.replace("s[6:7] scope:SCOPE_SYS", "s[6:7]"),
+            good_aql.replace("    s_dcache_inv", "    s_nop 0"),
+            good_aql.replace("    global_wb scope:SCOPE_SYS", "    s_cbranch_scc0 .Lskip\n"
+                             "    global_wb scope:SCOPE_SYS\n.Lskip:", 1),
+        ):
+            ins, labels = checker.parse_disassembly(changed)["shelf_gpu_mcu_fsm_kernel"]
+            failures, _, _ = checker.analyze_function_isa(
+                "shelf_gpu_mcu_fsm_kernel", ins, labels, contracts=contracts
+            )
+            self.assertTrue(any("[S2]" in f for f in failures), failures)
+
+        for before in ("global_store_b32 v2", "global_store_b64 v4"):
+            # 別のストアより前の古い書き戻しを再利用してはならない。
+            changed = good_aql.replace(
+                "    global_wb scope:SCOPE_SYS\n    s_wait_storecnt 0x0\n    " + before,
+                "    global_wb scope:SCOPE_SYS\n    s_wait_storecnt 0x0\n"
+                "    flat_store_b32 v[0:1], v6\n    s_branch .Lnext\n.Lnext:\n"
+                "    s_wait_storecnt 0x0\n    " + before,
+            )
+            ins, labels = checker.parse_disassembly(changed)["shelf_gpu_mcu_fsm_kernel"]
+            failures, _, _ = checker.analyze_function_isa(
+                "shelf_gpu_mcu_fsm_kernel", ins, labels, contracts=contracts
+            )
+            self.assertTrue(any("[S2]" in f for f in failures), failures)
 
         # Negative mutation 1: drop s_wait_storecnt 0x0 before 64-bit HW Doorbell store
         bad_doorbell = good_aql.replace(
@@ -824,6 +879,11 @@ amdhsa.kernels:
 """
         v_br = self.check_isa("worker_scalar_bad_branch", bad_branch_sload)
         self.assertTrue(any("[S3]" in v and "s_load_b64" in v for v in v_br), v_br)
+
+        for op in ("s_buffer_load_b32", "s_swappc_b64", "s_dcache_inv"):
+            with self.subTest(op=op):
+                body = bad_branch_sload.replace("s_load_b64", op)
+                self.assertTrue(any("[S3]" in v for v in self.check_isa("worker", body)))
 
         bad_missing_wait = """
     s_dcache_inv
