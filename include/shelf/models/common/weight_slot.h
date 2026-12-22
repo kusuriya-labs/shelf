@@ -1,6 +1,6 @@
 #pragma once
 
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/weights/matrix_weight.h>
 
 namespace shelf {

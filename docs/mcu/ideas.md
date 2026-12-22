@@ -360,7 +360,7 @@
 - [x] **Wave32 並列 Softmax＋Top-K / Top-P / Min-P フィルタ（実装済み）**
   - 128 KB LDS 予算内で動作する `temperature` スケーリング・`top_k` / `top_p` / `min_p` フィルタを `in_wgp_sample_stochastic_wgp` へ実装済み（`SHELF_MCU_MTP=2` の Greedy 専用制限を解除）。
 - [x] **Draft / Target 間の厳密結合サンプリング（Gumbel-Max Coupling 方式で実装済み）**
-  - 当初案の確率比 $\min(1, p(x)/q(x))$ による Rejection Sampling＋残差再サンプリングに代わり、共有 Gumbel ノイズによる **Gumbel-Max Sampling Coupling**（既定 `SHELF_SPEC_SAMPLING_COUPLING=auto`、`1 <= top_k <= 64`）を `c=1` MTP と Batch MTP の双方へ適用済み。
+  - 当初案の確率比 $\min(1, p(x)/q(x))$ による Rejection Sampling＋残差再サンプリングに代わり、共有 Gumbel ノイズによる **Gumbel-Max Sampling Coupling**（既定 `Auto`、`1 <= top_k <= 64`）を `c=1` MTP と Batch MTP の双方へ適用済み。
 - [ ] **`top_k == 0` / `top_k > 64`・DFA / DRY 併用時の投機結合拡張**
   - 現行 Gumbel-Max Coupling は同質 `1 <= top_k <= 64`（DFA / DRY 非併用）を対象としているため、それ以外の条件での投機結合対応は必要性を計測のうえ検討する。
 - [x] **CPU オラクル一致テスト（実装済み）**

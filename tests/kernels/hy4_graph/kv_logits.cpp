@@ -37,7 +37,6 @@ void check_packed_kv() {
 }
 
 void check_dump_logits(const Path& model_dir, int tp) {
-    setenv("SHELF_HY4_LM_HEAD_TP", "1", 1);
     Checkpoint model(model_dir, resolve_engram(model_dir), {}, make_tp_owners(tp == 4 ? 4 : 1), tp);
     share_tp_weights(model);
     Residency gpu(model, 64);
@@ -55,8 +54,7 @@ void check_dump_logits(const Path& model_dir, int tp) {
     const std::vector<int> prompt{802, 8778, 299};
     for (int chunk : {2, 3}) {
         std::vector<float> reference;
-        for (auto graph : {"0", "1"}) {
-            setenv("SHELF_HY4_GRAPH", graph, 1);
+        for (int run = 0; run < 2; ++run) {
             auto expected = generate(gpu, prompt, 1, chunk, 0.f, 0, {});
             auto actual = generate(gpu, prompt, 1, chunk, 0.f, 0, path);
             std::vector<float> logits(120832);

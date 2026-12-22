@@ -1,20 +1,17 @@
 #include <shelf/inference/execution/fp8_ptpc_dispatch.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
 #include <shelf/kernels/optimized/linear/fp8_ptpc.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 
 namespace shelf::execution {
 namespace {
 
-using ::shelf::runtime::DispatchBinding;
 using ::shelf::runtime::Int8ActivationWorkspaceLayout;
 using ::shelf::runtime::KernelId;
-using ::shelf::runtime::Program;
 using ::shelf::runtime::ValueDType;
-using ::shelf::runtime::ValueId;
 using ::shelf::runtime::ValueRowDomain;
 
 Status bad(const char* msg) {
@@ -84,56 +81,6 @@ Status direct_linear_fp8_ptpc(
     record_physical_launch(1u);
     record_optimized_op();
     return Status::make_ok();
-}
-
-Result<OptimizedLaunchResult> try_launch_activation_quantize_fp8_pertoken(
-    const Program& program, const DispatchBinding& b, HostExecutionContext& ctx,
-    hipStream_t stream) {
-    if (b.input_count != 1u || b.output_count != 0u) return bad("fp8 pertoken: io");
-    auto in = resolve_host_value(program, ValueId{b.input_slots[0]}, ctx);
-    if (!in.ok()) return in.status();
-    if (in.value().dtype != ValueDType::BF16 ||
-        in.value().row_domain != ValueRowDomain::TOKEN_ROWS ||
-        in.value().feature_count < b.activation_kp || in.value().ptr == nullptr) {
-        return bad("fp8 pertoken: input contract");
-    }
-    if (b.activation_max_rows == 0u || b.workspace_slot >= program.workspace.ranges.size())
-        return bad("fp8 pertoken: workspace");
-    const uint64_t base = program.workspace.ranges[b.workspace_slot].offset;
-    uint8_t* workspace = ctx.workspace + base;
-    const uint32_t rows = ctx.actual_rows != 0u ? ctx.actual_rows : 1u;
-    Status st = direct_activation_quantize_fp8_pertoken(
-        static_cast<const ::shelf::bf16_t*>(in.value().ptr), in.value().row_stride,
-        workspace, b.activation_kp, b.activation_max_rows, rows, stream);
-    if (!st.ok()) return st;
-    return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
-}
-
-Result<OptimizedLaunchResult> try_launch_linear_fp8_ptpc(
-    const Program& program, const DispatchBinding& b, HostExecutionContext& ctx,
-    hipStream_t stream) {
-    if (b.input_count != 0u || b.output_count != 1u) return bad("fp8 ptpc: io");
-    if (b.weight_index >= ctx.weight_count || ctx.weights == nullptr)
-        return bad("fp8 ptpc: weight");
-    if (b.activation_max_rows == 0u || b.workspace_slot >= program.workspace.ranges.size())
-        return bad("fp8 ptpc: workspace");
-    const auto w = ctx.weights[b.weight_index];
-    auto out = resolve_host_value(program, ValueId{b.output_slots[0]}, ctx);
-    if (!out.ok()) return out.status();
-    if ((out.value().dtype != ValueDType::BF16 &&
-         out.value().dtype != ValueDType::F32) ||
-        out.value().row_domain != ValueRowDomain::TOKEN_ROWS ||
-        out.value().feature_count != w.rows || out.value().ptr == nullptr) {
-        return bad("fp8 ptpc: output contract");
-    }
-    const uint64_t base = program.workspace.ranges[b.workspace_slot].offset;
-    const uint8_t* workspace = ctx.workspace + base;
-    const uint32_t rows = ctx.actual_rows != 0u ? ctx.actual_rows : 1u;
-    Status st = direct_linear_fp8_ptpc(
-        w, workspace, b.activation_kp, b.activation_max_rows, out.value().ptr,
-        out.value().dtype, out.value().row_stride, rows, stream);
-    if (!st.ok()) return st;
-    return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
 
 }  // namespace shelf::execution

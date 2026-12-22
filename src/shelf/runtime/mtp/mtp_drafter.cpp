@@ -1501,7 +1501,7 @@ Result<BatchExecutionOutput> run_mtp_forward_tokens(
     batch.sampled_ids_only = !sh_info.enabled && !mtp_top2_enabled();
     const bool all_ones = draft_window_mask_is_all_ones(drafter, prefix, rows);
     const bool barriers_ready =
-        draft_executor(drafter).tp_schedules.empty() ||
+        !draft_executor(drafter).is_tp_active() ||
         draft_executor(drafter).tp_barrier != nullptr;
     if (!all_ones || !barriers_ready) {
         Status mask = fill_draft_window_mask(drafter, prefix, rows, stream, 0u, !barriers_ready);
@@ -1994,6 +1994,7 @@ Result<Executor> create_draft_executor(
         geometry.num_hidden_layers);
     model_input.model.embed_tokens = input.embed_tokens;
     model_input.lowered = input.lowered;
+    definition.config.direct_forward = input.direct_forward;
 
     MtpShardedHeadInfo sharded{};
     const void* sharded_trellis = nullptr;
@@ -2004,64 +2005,43 @@ Result<Executor> create_draft_executor(
     const bool coarse_head = !options.require_exact_logits && mtp_coarse_head_enabled();
     if (tp != nullptr && coarse_head &&
         screen_mode == ::shelf::kernel::HeadScreenMode::Bit3 &&
-        model_input.lowered.graph.external_outputs.size() >= 3u) {
-        auto& pg = model_input.lowered.graph;
-        const ValueId logits_id = pg.external_outputs[1];
-        std::size_t logits_node_idx = pg.nodes.size();
-        std::size_t sampling_node_idx = pg.nodes.size();
-        for (std::size_t ni = 0u; ni < pg.nodes.size(); ++ni) {
-            const auto& node = pg.nodes[ni];
-            if (node.outputs.size() == 1u && node.outputs.front() == logits_id &&
-                std::holds_alternative<LinearNode>(node.node)) {
-                logits_node_idx = ni;
-            }
-            if (node.inputs.size() == 1u && node.inputs.front() == logits_id &&
-                std::holds_alternative<SamplingNode>(node.node)) {
-                sampling_node_idx = ni;
-            }
-        }
-        if (logits_node_idx < pg.nodes.size() && sampling_node_idx < pg.nodes.size() &&
-            logits_id.id < pg.value_specs.size()) {
-            auto& logits_node = pg.nodes[logits_node_idx];
-            const auto& linear = std::get<LinearNode>(logits_node.node);
-            if (logits_node.tp_combine != 0u &&
-                logits_node.tp_combine_local_cols != 0u &&
-                linear.out_dtype == ValueDType::F32 &&
-                linear.weight_index < model_input.lowered.weights.size()) {
-                auto& lm_slot = model_input.lowered.weights[linear.weight_index];
-                if (lm_slot.format == quantization::WeightFormat::Exl3Mul24 &&
-                    lm_slot.exl3_layout_flags == kExl3LayoutNone &&
-                    lm_slot.k_padded == lm_slot.cols &&
-                    lm_slot.payload.exl3.codes != nullptr &&
-                    lm_slot.payload.exl3.svh != nullptr &&
-                    !lm_slot.payload.exl3.cpu_nmajor &&
-                    tp->lm_head_tp_size > 1u &&
-                    lm_slot.output_col_offset <= lm_slot.output_col_total &&
-                    lm_slot.rows <= lm_slot.output_col_total - lm_slot.output_col_offset &&
-                    mtp_sharded_head_screen_eligible(
-                        lm_slot.rows, lm_slot.output_col_total, lm_slot.cols,
-                        lm_slot.payload.exl3.ka, lm_slot.payload.exl3.half_rate,
-                        lm_slot.exl3_rate_blocks() != nullptr)) {
-                    sharded.enabled = true;
-                    sharded.local_offset = lm_slot.output_col_offset;
-                    sharded.local_vocab = lm_slot.rows;
-                    sharded.global_vocab = lm_slot.output_col_total;
-                    sharded.shard_count = tp->lm_head_tp_size;
-                    sharded_trellis = lm_slot.payload.exl3.codes;
-                    sharded_svh = lm_slot.payload.exl3.svh;
-                    sharded_hidden = lm_slot.cols;
+        definition.config.direct_forward.active() &&
+        definition.config.direct_forward.plan_spec.tp_has_vocab_argmax &&
+        definition.config.direct_forward.disable_vocab_parallel_lm_head != nullptr) {
+        const uint32_t lm_idx = definition.config.direct_forward.plan_spec.head_screen_weight_slot;
+        if (lm_idx < model_input.lowered.weights.size()) {
+            auto& lm_slot = model_input.lowered.weights[lm_idx];
+            if (lm_slot.format == quantization::WeightFormat::Exl3Mul24 &&
+                lm_slot.exl3_layout_flags == kExl3LayoutNone &&
+                lm_slot.k_padded == lm_slot.cols &&
+                lm_slot.payload.exl3.codes != nullptr &&
+                lm_slot.payload.exl3.svh != nullptr &&
+                !lm_slot.payload.exl3.cpu_nmajor &&
+                tp->lm_head_tp_size > 1u &&
+                lm_slot.output_col_offset <= lm_slot.output_col_total &&
+                lm_slot.rows <= lm_slot.output_col_total - lm_slot.output_col_offset &&
+                mtp_sharded_head_screen_eligible(
+                    lm_slot.rows, lm_slot.output_col_total, lm_slot.cols,
+                    lm_slot.payload.exl3.ka, lm_slot.payload.exl3.half_rate,
+                    lm_slot.exl3_rate_blocks() != nullptr)) {
+                sharded.enabled = true;
+                sharded.local_offset = lm_slot.output_col_offset;
+                sharded.local_vocab = lm_slot.rows;
+                sharded.global_vocab = lm_slot.output_col_total;
+                sharded.shard_count = tp->lm_head_tp_size;
+                sharded_trellis = lm_slot.payload.exl3.codes;
+                sharded_svh = lm_slot.payload.exl3.svh;
+                sharded_hidden = lm_slot.cols;
 
-                    logits_node.tp_combine = 0u;
-                    logits_node.tp_combine_local_cols = 0u;
-                    lm_slot.output_col_offset = 0u;
-                    lm_slot.output_col_total = 0u;
-                    lm_slot.vocab_offset = 0u;
-                    lm_slot.vocab_sharded = false;
-                    pg.value_specs[logits_id.id].features = sharded.local_vocab;
-                    std::get<SamplingNode>(pg.nodes[sampling_node_idx].node).vocab_size =
-                        sharded.local_vocab;
-                    model_input.model.geometry.vocab_size = sharded.local_vocab;
-                }
+                lm_slot.output_col_offset = 0u;
+                lm_slot.output_col_total = 0u;
+                lm_slot.vocab_offset = 0u;
+                lm_slot.vocab_sharded = false;
+                definition.config.direct_forward.disable_vocab_parallel_lm_head(
+                    definition.config.direct_forward.state.get(), sharded.local_vocab);
+                definition.config.direct_forward.plan_spec.logits_width = sharded.local_vocab;
+                definition.config.direct_forward.plan_spec.tp_has_vocab_argmax = false;
+                model_input.model.geometry.vocab_size = sharded.local_vocab;
             }
         }
     }
@@ -2204,8 +2184,8 @@ Result<std::unique_ptr<MtpDrafter>> create_mtp_rank(
         return Status::invalid_argument("mtp drafter input is incomplete", __FILE__,
                                         __LINE__);
     }
-    if (input.lowered.graph.external_inputs.size() != 2u &&
-        input.lowered.graph.external_inputs.size() != 3u) {
+    const std::size_t ext_in_count = input.direct_forward.plan_spec.external_input_count;
+    if (ext_in_count != 2u && ext_in_count != 3u) {
         return Status::invalid_argument(
             "the drafter graph takes a token id, the previous hidden and an optional "
             "window mask",
@@ -3743,7 +3723,7 @@ Result<MtpDraftResult> mtp_draft(
           mtp_partitioned_topk_ready(target, drafter.sampling.top_k))) &&
         mtp_coupling_eligible(
             drafter.sampling, coupling_policy, drafter.configured_drafts, draft_sh.enabled,
-            drafter.tp_hook != nullptr || !drafter.peers.empty() || !target.tp_schedules.empty(),
+            drafter.tp_hook != nullptr || !drafter.peers.empty() || target.is_tp_active(),
             drafter.serial_verify, precomputed_drafts != nullptr);
     result.coupled = coupled_draft;
     const SamplingConfig draft_sampling =
@@ -3758,7 +3738,7 @@ Result<MtpDraftResult> mtp_draft(
         std::copy_n(precomputed_drafts, drafts, result.proposals.begin());
     } else if (!coupled_draft && mtp_multi_rank_async_enabled() &&
                !drafter.peers.empty() && !draft_executor(drafter).cpu_moe &&
-               (draft_executor(drafter).tp_schedules.empty() ||
+               (!draft_executor(drafter).is_tp_active() ||
                 draft_executor(drafter).tp_barrier != nullptr) &&
                drafter.rank_workers != nullptr &&
                drafter.draft_step_tokens_device != nullptr &&
@@ -4111,7 +4091,7 @@ static bool mcu_mtp_eligible(const MtpDrafter& drafter, const Executor& target) 
     return target.mcu_mtp_runtime != nullptr && !target.cvec_device.valid() &&
            drafter.sequence != nullptr && !drafter.sequence->has_multimodal &&
            drafter.sequence->mrope_delta == 0 &&
-           target.tp_schedules.empty() &&
+           !target.is_tp_active() &&
            target.config.target_hidden_tap_count == 0u && drafter.tp_hook == nullptr &&
            drafter.peers.empty() && !drafter.serial_verify && drafter.wide_hidden &&
            drafter.sampling.temperature == 0.0f &&
@@ -5247,7 +5227,7 @@ Status mtp_draft_batch(
             d.sampling, coupling_policy, d.configured_drafts,
             context.shared_draft->sharded_head.enabled,
             d.tp_hook != nullptr || !context.peer_shared_drafts.empty() ||
-                !context.target->tp_schedules.empty(),
+                context.target->is_tp_active(),
             d.serial_verify, slots[i].precomputed_drafts != nullptr);
         if (coupling_policy.is_auto() && !plans[i].coupled) {
             batch_auto_eligible = false;
@@ -5479,7 +5459,7 @@ Status mtp_draft_batch(
         mtp_multi_rank_async_enabled() &&
         !all_precomputed && !any_precomputed && uniform_drafts &&
         !any_boundary_due && !executor.cpu_moe &&
-        (executor.tp_schedules.empty() ||
+        (!executor.is_tp_active() ||
          executor.tp_barrier != nullptr) &&
         !context.peer_shared_drafts.empty() &&
         context.rank_workers != nullptr &&
@@ -6436,7 +6416,7 @@ Result<MtpSpecBatchOutput> mtp_spec_step_batch(
                     if (!mtp_coupling_eligible(
                             d.sampling, coupling_policy, d.configured_drafts, draft_sh.enabled,
                             d.tp_hook != nullptr || !d.peers.empty() ||
-                                !context.target->tp_schedules.empty(),
+                                context.target->is_tp_active(),
                             d.serial_verify, slot.precomputed_drafts != nullptr)) {
                         batch_auto_eligible = false;
                     }

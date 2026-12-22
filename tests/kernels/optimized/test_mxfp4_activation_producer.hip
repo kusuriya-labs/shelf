@@ -4,7 +4,7 @@
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 
 #include <hip/hip_runtime.h>
 

@@ -6,7 +6,7 @@
 #include <shelf/kernels/fused/detail/rotg4_far_lru_device.h>
 #include <shelf/kernels/fused/exl3/group_body.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/kernels/types/program_status.h>
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>

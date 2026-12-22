@@ -67,7 +67,6 @@ KERNELS = {
     "src/shelf/kernels/arch/gdn/recurrence.hip": "shelf_gdn_recurrence_",
     "src/shelf/kernels/arch/gdn/recurrence_prefill.hip": "shelf_gdn_prefill_",
     "src/shelf/kernels/arch/gdn/recurrence_decode.hip": "shelf_gdn_recurrence_decode_vec_",
-    "src/shelf/kernels/arch/looped_qwen/looped_qwen.hip": "looped_",
     "src/shelf/kernels/arch/hyper_connection/hyper_connection.hip": "hyper_apply_rmsnorm_kernel",
     "src/shelf/kernels/fused/kv_append_rotg4.hip": "kv_append_rotg4_kernel",
     "src/shelf/kernels/fused/attention/rotg4.hip": "rotg4_",

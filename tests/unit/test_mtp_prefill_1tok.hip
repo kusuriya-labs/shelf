@@ -3,7 +3,7 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/models/qwen35/model/mtp_draft_geometry.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
@@ -118,15 +118,9 @@ struct DraftHook final : runtime::TpBatchHook {
 
     Status attach_aux_executor(Executor& ex, uint32_t rank) override {
         check(rank == attached++, "補助 executor の rank");
-        check(!ex.tp_schedules.empty(), "各行数に分割実行計画がある");
-        for (const auto& schedule : ex.tp_schedules) {
-            bool tp = false, tp_argmax = false;
-            for (const auto& seg : schedule.segments) {
-                tp |= seg.barrier_after == runtime::TpBarrierKind::SumHidden;
-                tp_argmax |= seg.argmax_dispatch != UINT32_MAX;
-            }
-            check(tp && tp_argmax, "TP の加算と TP の語彙 argmax が計画にある");
-        }
+        check(ex.is_tp_active(), "各行数に分割実行計画がある");
+        check(ex.direct_only && ex.config.direct_forward.plan_spec.tp_has_vocab_argmax,
+              "TP の加算と TP の語彙 argmax が計画にある");
         return Status::make_ok();
     }
 
@@ -171,22 +165,22 @@ struct DraftHook final : runtime::TpBatchHook {
         const runtime::ExecuteBatchOptions*) override { return on_execute(batch); }
 };
 
+static Status dummy_split_draft_tp_run(
+    void*, execution::HostExecutionContext&, hipStream_t, runtime::TpBarrierHook*, int) {
+    return Status::make_ok();
+}
+
 void check_split_draft(MtpDrafterInput input, MtpDrafterConfig cfg,
                        GdnStatePool& pool, gpu::GpuArena& arena, hipStream_t stream) {
     input.wide_hidden = true;
     cfg.max_batch_rows = 4;
     cfg.max_seq_len = 64;
-    auto& graph = input.lowered.graph;
-    graph.external_inputs.push_back(graph.alloc_value(4, runtime::ValueDType::U8));
     cfg.window_tokens = 4;
     cfg.sink_tokens = 0;
-    for (auto& node : input.lowered.graph.nodes) {
-        if (node.debug_name == "final_norm") node.tp_combine = 1;
-        if (node.debug_name == "logits") {
-            node.tp_combine = 1;
-            node.tp_combine_local_cols = input.geometry.vocab_size / 2;
-        }
-    }
+    check(input.direct_forward.active(), "direct forward active for split draft");
+    input.direct_forward.plan_spec.external_input_count = 3u;
+    input.direct_forward.plan_spec.tp_has_vocab_argmax = true;
+    input.direct_forward.run_tp = &dummy_split_draft_tp_run;
     runtime::TensorParallelContext contexts[2];
     Executor targets[2];
     for (unsigned r = 0; r < 2; ++r) {
@@ -506,9 +500,10 @@ int main() {
     mtp_weights.mtp.layer.attn_k_norm_weight = alloc({Hd}, 15u, true);
     check(weight_ok, "mtp weight alloc");
 
-    auto lowered = qwen35::lower_qwen35_mtp_to_primitives(
-        tc, mtp_weights, {}, &model.weights().lm_head);
-    check(lowered.ok(), "lower mtp");
+    auto direct_mtp = qwen35::build_qwen35_mtp_direct_forward(
+        tc, mtp_weights, {}, &model.weights().lm_head, max_batch_rows, 4u);
+    check(direct_mtp.ok(), "direct mtp build");
+    auto built_mtp = direct_mtp.release();
 
     MtpDrafterConfig drafter_cfg;
     drafter_cfg.serial_verify = true;
@@ -523,7 +518,9 @@ int main() {
     MtpDrafterInput drafter_input;
     drafter_input.geometry = shelf::qwen35::make_mtp_draft_geometry(tc);
     drafter_input.embed_tokens = &model.weights().embed_tokens;
-    drafter_input.lowered = lowered.release();
+    drafter_input.lowered.weights = std::move(built_mtp.weights);
+    drafter_input.lowered.parameters = std::move(built_mtp.parameters);
+    drafter_input.direct_forward = std::move(built_mtp.hooks);
     drafter_input.token_row_intermediate = I;
     drafter_input.hidden_width = H;
     drafter_input.wide_hidden = false;

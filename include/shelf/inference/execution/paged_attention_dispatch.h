@@ -1,6 +1,6 @@
 #pragma once
 #include <shelf/core/status.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/kernels/fused/attention/rotg4.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/kv_types.h>
@@ -76,12 +76,6 @@ Status direct_paged_attention(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
-Result<PagedAttentionResolvedArgs>
-resolve_paged_attention_args(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    const HostExecutionContext& ctx);
-
 struct PagedAttentionPlan {
     bool optimized = false;
     bool use_prefill = false;
@@ -101,18 +95,5 @@ PagedAttentionPlan plan_paged_attention(
     const PagedAttentionResolvedArgs& args,
     const HostExecutionContext& ctx,
     bool use_prefill);
-
-Result<uint32_t> paged_attention_plan_signature(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    HostExecutionContext& ctx,
-    bool use_prefill);
-
-Result<OptimizedLaunchResult>
-try_launch_paged_attention(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
 
 }  // namespace shelf::execution

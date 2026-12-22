@@ -7,7 +7,7 @@
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/kernels/kv_types.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 
 #include <hip/hip_runtime.h>
 

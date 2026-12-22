@@ -1,12 +1,14 @@
 #include <shelf/models/hunyuan_dense/model/direct_forward.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/direct_ops.h>
+#include <shelf/kernels/fused/exl3/producer_rotate_rows.h>
 #include <shelf/models/common/weight_slot.h>
 #include <shelf/models/hunyuan_dense/kernels/decode.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace shelf::hunyuan_dense {
@@ -14,6 +16,9 @@ namespace {
 
 using namespace ::shelf::execution;
 namespace RT = ::shelf::runtime;
+
+constexpr std::uint32_t kHunyuanVerifyMkMaxRows = kernel::kHunyuanVerifyMaxRows;
+constexpr std::uint32_t kHunyuanDecodeMkMaxRows = 64u;
 
 std::uint32_t padded_rows(std::uint32_t max_rows) noexcept {
     auto br = RT::resolve_row_bucket(max_rows > 0u ? max_rows : 1u);
@@ -184,7 +189,9 @@ Status run_hunyuan_dense_direct(
     if (st == nullptr) {
         return Status::invalid_state("hunyuan_dense direct: null state", __FILE__, __LINE__);
     }
-    if (ctx.external_input_count < 1u || ctx.external_output_count < 4u ||
+    const std::size_t required_outputs =
+        4u + (ctx.skip_target_taps ? 0u : st->hidden_taps.size());
+    if (ctx.external_input_count < 1u || ctx.external_output_count < required_outputs ||
         ctx.weights == nullptr || ctx.host_parameters == nullptr) {
         return Status::invalid_state("hunyuan_dense direct: incomplete context", __FILE__, __LINE__);
     }
@@ -240,32 +247,49 @@ Status run_hunyuan_dense_direct(
             bf16_t* context = context_res.value();
             bf16_t* o_out = o_out_res.value();
 
-            s = direct_rmsnorm_offset_bf16(
-                token_hidden,
-                static_cast<const bf16_t*>(ctx.host_parameters[l.input_layernorm].device_ptr),
-                norm_buf, rows, h, h, h, h, true, st->rms_norm_eps, 0.0f, stream, false);
-            if (!s.ok()) return s;
-
             const auto& qw = ctx.weights[l.q_proj];
             const auto& kw = ctx.weights[l.k_proj];
             const auto& vw = ctx.weights[l.v_proj];
-            DirectLinearOptions qkv_opts{};
-            const std::uint64_t qkv_qbytes = direct_activation_quant_workspace_bytes(qw, rows);
-            if (qkv_qbytes > 0u) {
-                auto qws = ws.alloc_bytes(qkv_qbytes);
-                if (!qws.ok()) return qws.status();
-                qkv_opts.act_quant_workspace = qws.value();
-                qkv_opts.act_quant_max_rows = rows;
-                s = direct_quantize_activation_for_weight(qw, norm_buf, h, qws.value(), rows, rows, stream);
+            const DirectExl3GroupTarget qkv_targets[3] = {
+                {&qw, qraw, q},
+                {&kw, kraw, kv},
+                {&vw, v, kv},
+            };
+            auto qkv_pf = direct_exl3_norm_prefill_multi(
+                token_hidden, h, nullptr, 0u, nullptr, 0u,
+                static_cast<const bf16_t*>(ctx.host_parameters[l.input_layernorm].device_ptr),
+                st->rms_norm_eps, true, nullptr, 0u, rows, h, 3u, qkv_targets, ctx, stream);
+            if (!qkv_pf.ok()) return qkv_pf.status();
+            if (!qkv_pf.value()) {
+                s = direct_rmsnorm_offset_bf16(
+                    token_hidden,
+                    static_cast<const bf16_t*>(ctx.host_parameters[l.input_layernorm].device_ptr),
+                    norm_buf, rows, h, h, h, h, true, st->rms_norm_eps, 0.0f, stream, false);
                 if (!s.ok()) return s;
-                qkv_opts.act_quant_prequantized = true;
+
+                auto qkv_grp = direct_exl3_grouped_projections(
+                    norm_buf, h, rows, 3u, qkv_targets, ctx, stream);
+                if (!qkv_grp.ok()) return qkv_grp.status();
+                if (!qkv_grp.value()) {
+                    DirectLinearOptions qkv_opts{};
+                    const std::uint64_t qkv_qbytes = direct_activation_quant_workspace_bytes(qw, rows);
+                    if (qkv_qbytes > 0u) {
+                        auto qws = ws.alloc_bytes(qkv_qbytes);
+                        if (!qws.ok()) return qws.status();
+                        qkv_opts.act_quant_workspace = qws.value();
+                        qkv_opts.act_quant_max_rows = rows;
+                        s = direct_quantize_activation_for_weight(qw, norm_buf, h, qws.value(), rows, rows, stream);
+                        if (!s.ok()) return s;
+                        qkv_opts.act_quant_prequantized = true;
+                    }
+                    s = direct_linear(qw, norm_buf, h, qraw, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
+                    if (!s.ok()) return s;
+                    s = direct_linear(kw, norm_buf, h, kraw, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
+                    if (!s.ok()) return s;
+                    s = direct_linear(vw, norm_buf, h, v, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
+                    if (!s.ok()) return s;
+                }
             }
-            s = direct_linear(qw, norm_buf, h, qraw, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
-            if (!s.ok()) return s;
-            s = direct_linear(kw, norm_buf, h, kraw, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
-            if (!s.ok()) return s;
-            s = direct_linear(vw, norm_buf, h, v, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
-            if (!s.ok()) return s;
 
             Status fused_st = Status::make_ok();
             if (try_hunyuan_qk_rope_norm_kv_append_direct(
@@ -348,46 +372,96 @@ Status run_hunyuan_dense_direct(
             bf16_t* prod = prod_res.value();
             bf16_t* down = down_res.value();
 
-            s = direct_rmsnorm_offset_bf16(
-                ar,
-                static_cast<const bf16_t*>(ctx.host_parameters[l.post_attention_layernorm].device_ptr),
-                norm_buf, rows, h, h, h, h, true, st->rms_norm_eps, 0.0f, stream, false);
-            if (!s.ok()) return s;
-
             const auto& gw = ctx.weights[l.gate_proj];
             const auto& uw = ctx.weights[l.up_proj];
-            DirectLinearOptions gu_opts{};
-            const std::uint64_t gu_qbytes = direct_activation_quant_workspace_bytes(gw, rows);
-            if (gu_qbytes > 0u) {
-                auto gws = ws.alloc_bytes(gu_qbytes);
-                if (!gws.ok()) return gws.status();
-                gu_opts.act_quant_workspace = gws.value();
-                gu_opts.act_quant_max_rows = rows;
-                s = direct_quantize_activation_for_weight(gw, norm_buf, h, gws.value(), rows, rows, stream);
+            const DirectExl3GroupTarget gu_targets[2] = {
+                {&gw, gate, f},
+                {&uw, up, f},
+            };
+            auto gu_pf = direct_exl3_norm_prefill_multi(
+                ar, h, nullptr, 0u, nullptr, 0u,
+                static_cast<const bf16_t*>(ctx.host_parameters[l.post_attention_layernorm].device_ptr),
+                st->rms_norm_eps, true, nullptr, 0u, rows, h, 2u, gu_targets, ctx, stream);
+            if (!gu_pf.ok()) return gu_pf.status();
+            if (!gu_pf.value()) {
+                s = direct_rmsnorm_offset_bf16(
+                    ar,
+                    static_cast<const bf16_t*>(ctx.host_parameters[l.post_attention_layernorm].device_ptr),
+                    norm_buf, rows, h, h, h, h, true, st->rms_norm_eps, 0.0f, stream, false);
                 if (!s.ok()) return s;
-                gu_opts.act_quant_prequantized = true;
-            }
-            s = direct_linear(gw, norm_buf, h, gate, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
-            if (!s.ok()) return s;
-            s = direct_linear(uw, norm_buf, h, up, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
-            if (!s.ok()) return s;
 
-            s = direct_swiglu_bf16(gate, f, up, f, prod, f, rows, f, stream, true);
-            if (!s.ok()) return s;
+                auto gu_grp = direct_exl3_grouped_projections(
+                    norm_buf, h, rows, 2u, gu_targets, ctx, stream);
+                if (!gu_grp.ok()) return gu_grp.status();
+                if (!gu_grp.value()) {
+                    DirectLinearOptions gu_opts{};
+                    const std::uint64_t gu_qbytes = direct_activation_quant_workspace_bytes(gw, rows);
+                    if (gu_qbytes > 0u) {
+                        auto gws = ws.alloc_bytes(gu_qbytes);
+                        if (!gws.ok()) return gws.status();
+                        gu_opts.act_quant_workspace = gws.value();
+                        gu_opts.act_quant_max_rows = rows;
+                        s = direct_quantize_activation_for_weight(gw, norm_buf, h, gws.value(), rows, rows, stream);
+                        if (!s.ok()) return s;
+                        gu_opts.act_quant_prequantized = true;
+                    }
+                    s = direct_linear(gw, norm_buf, h, gate, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
+                    if (!s.ok()) return s;
+                    s = direct_linear(uw, norm_buf, h, up, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
+                    if (!s.ok()) return s;
+                }
+            }
 
             const auto& dw = ctx.weights[l.down_proj];
             DirectLinearOptions d_opts{};
-            const std::uint64_t d_qbytes = direct_activation_quant_workspace_bytes(dw, rows);
-            if (d_qbytes > 0u) {
-                auto dws = ws.alloc_bytes(d_qbytes);
-                if (!dws.ok()) return dws.status();
-                d_opts.act_quant_workspace = dws.value();
-                d_opts.act_quant_max_rows = rows;
+            const bool use_exl3_swiglu_producer =
+                ctx.use_batched_exl3 && rows >= 2u && !ctx.tp_peer_armed &&
+                dw.format == quantization::WeightFormat::Exl3Mul24 &&
+                !dw.has_exl3_linear_dense2b() && dw.experts == 1u &&
+                dw.cols == f && dw.k_padded == f && (f % 128u) == 0u &&
+                dw.payload.exl3.codes != nullptr && dw.payload.exl3.suh != nullptr &&
+                dw.payload.exl3.svh != nullptr;
+            if (use_exl3_swiglu_producer) {
+                kernel::Exl3SwigluProducer sw_prod{gate, up, f, f, true};
+                d_opts.exl3_swiglu = &sw_prod;
+                s = direct_linear(dw, nullptr, f, down, RT::ValueDType::BF16, h, rows, ctx, stream, d_opts);
+                if (!s.ok()) return s;
+            } else {
+                s = direct_swiglu_bf16(gate, f, up, f, prod, f, rows, f, stream, true);
+                if (!s.ok()) return s;
+
+                const std::uint64_t d_qbytes = direct_activation_quant_workspace_bytes(dw, rows);
+                if (d_qbytes > 0u) {
+                    auto dws = ws.alloc_bytes(d_qbytes);
+                    if (!dws.ok()) return dws.status();
+                    d_opts.act_quant_workspace = dws.value();
+                    d_opts.act_quant_max_rows = rows;
+                }
+                s = direct_linear(dw, prod, f, down, RT::ValueDType::BF16, h, rows, ctx, stream, d_opts);
+                if (!s.ok()) return s;
             }
-            s = direct_linear(dw, prod, f, down, RT::ValueDType::BF16, h, rows, ctx, stream, d_opts);
-            if (!s.ok()) return s;
             s = direct_residual_add_bf16(ar, h, down, h, token_hidden, h, rows, h, stream);
             if (!s.ok()) return s;
+        }
+
+        if (!ctx.skip_target_taps && rows > 0u) {
+            for (std::size_t t = 0u; t < st->hidden_taps.size(); ++t) {
+                if (st->hidden_taps[t] == i) {
+                    void* tap_dst = ctx.external_outputs[4u + t];
+                    if (tap_dst == nullptr) {
+                        return Status::invalid_state(
+                            "hunyuan_dense direct: null hidden tap buffer", __FILE__, __LINE__);
+                    }
+                    const hipError_t cerr = hipMemcpyAsync(
+                        tap_dst, token_hidden,
+                        static_cast<std::size_t>(rows) * h * sizeof(bf16_t),
+                        hipMemcpyDeviceToDevice, stream);
+                    if (cerr != hipSuccess) {
+                        return Status::hip_error("hunyuan_dense hidden tap copy",
+                                                 hipGetErrorString(cerr), __FILE__, __LINE__);
+                    }
+                }
+            }
         }
     }
 
@@ -410,6 +484,37 @@ Status run_hunyuan_dense_tail_direct(
     if (selected == nullptr || logits == nullptr || sampled == nullptr) {
         return Status::invalid_state("hunyuan_dense tail: missing output buffers", __FILE__, __LINE__);
     }
+    const auto& lmw = ctx.weights[st.lm_head_weight];
+    const auto* final_norm_w =
+        static_cast<const bf16_t*>(ctx.host_parameters[st.final_norm_param].device_ptr);
+    const bool use_final_producer =
+        !ctx.tp_active && ctx.num_prefill_requests == 0u &&
+        mo == ctx.actual_rows && ctx.batch_context != nullptr &&
+        h == 2048u && lmw.format == quantization::WeightFormat::Exl3Mul24 &&
+        !lmw.has_exl3_linear_dense2b() && lmw.payload.exl3.ka == 6u &&
+        !lmw.payload.exl3.half_rate && lmw.cols == 2048u && lmw.k_padded == 2048u &&
+        (lmw.rows % 128u) == 0u && lmw.output_col_total == 0u &&
+        lmw.output_col_offset == 0u && lmw.payload.exl3.codes != nullptr &&
+        lmw.payload.exl3.suh != nullptr && lmw.payload.exl3.svh != nullptr;
+    if (use_final_producer) {
+        FinalProducer fp{};
+        fp.input = hidden_in;
+        fp.gathered = selected;
+        fp.weight = final_norm_w;
+        fp.batch = ctx.batch_context;
+        fp.input_stride = h;
+        fp.gathered_stride = h;
+        fp.eps = st.rms_norm_eps;
+        fp.features = h;
+        fp.zero_offset = true;
+        DirectLinearOptions lm_opts{};
+        lm_opts.final_producer = &fp;
+        Status s = direct_linear(
+            lmw, nullptr, h, logits, RT::ValueDType::F32, st.lm_head_rows, mo, ctx, stream, lm_opts);
+        if (!s.ok()) return s;
+        return direct_sampling_f32(logits, st.lm_head_rows, st.vocab_size, sampled, ctx, stream);
+    }
+
     DirectWorkspace ws(ctx.workspace, st.workspace_bytes);
     auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(mo) * h);
     if (!norm_res.ok()) return norm_res.status();
@@ -418,12 +523,10 @@ Status run_hunyuan_dense_tail_direct(
     Status s = direct_output_gather(hidden_in, h, selected, h, h, RT::ValueDType::BF16, ctx, stream);
     if (!s.ok()) return s;
     s = direct_rmsnorm_offset_bf16(
-        selected,
-        static_cast<const bf16_t*>(ctx.host_parameters[st.final_norm_param].device_ptr),
+        selected, final_norm_w,
         normalized, mo, h, h, h, h, true, st.rms_norm_eps, 0.0f, stream, false);
     if (!s.ok()) return s;
 
-    const auto& lmw = ctx.weights[st.lm_head_weight];
     DirectLinearOptions lm_opts{};
     const std::uint64_t lm_qbytes = direct_activation_quant_workspace_bytes(lmw, mo);
     if (lm_qbytes > 0u) {
@@ -438,20 +541,46 @@ Status run_hunyuan_dense_tail_direct(
 }
 
 Result<bool> try_hunyuan_megakernel_direct(
-    const RT::Program&,
     HostExecutionContext& ctx,
     hipStream_t stream) {
     const auto* st = static_cast<const DirectModelState*>(ctx.direct_model_state);
     if (st == nullptr) return false;
-    if (ctx.role != RT::ExecutionRole::Decode || ctx.actual_rows != 1u ||
-        ctx.num_requests != 1u || ctx.num_decode_requests != 1u ||
-        ctx.num_prefill_requests != 0u || ctx.num_verify_requests != 0u ||
-        ctx.value_trace != nullptr || ctx.layer_override_count != 0u || ctx.tp_active ||
+    if (ctx.value_trace != nullptr || ctx.layer_override_count != 0u || ctx.tp_active ||
         ctx.rope_positions != nullptr || ctx.mrope_pos_3d != nullptr ||
-        ctx.spec.tree_anc_offsets != nullptr || ctx.splitk_tuning_rows != 0u ||
-        ctx.attention_tuning_rows != 0u || ctx.prefix_capture_count != 0u) {
+        ctx.spec.tree_anc_offsets != nullptr || ctx.spec.tree_anc_positions != nullptr ||
+        ctx.spec.tree_committed_end != 0u || ctx.spec.tree_committed_end_rows != nullptr ||
+        ctx.spec.tree_row_parent != nullptr || ctx.splitk_tuning_rows != 0u ||
+        ctx.prefix_capture_count != 0u || ctx.num_prefill_requests != 0u ||
+        ctx.actual_rows == 0u) {
         return false;
     }
+
+    const bool is_decode =
+        ctx.role == RT::ExecutionRole::Decode &&
+        ctx.attention_tuning_rows == 0u &&
+        ctx.num_requests == ctx.actual_rows &&
+        ctx.num_decode_requests == ctx.actual_rows &&
+        ctx.num_verify_requests == 0u;
+    const bool is_verify =
+        ctx.role == RT::ExecutionRole::Verify &&
+        ctx.num_requests > 0u &&
+        ctx.num_verify_requests > 0u &&
+        ctx.num_decode_requests + ctx.num_verify_requests == ctx.num_requests;
+    if (!is_decode && !is_verify) return false;
+
+    const bool need_taps = !ctx.skip_target_taps && !st->hidden_taps.empty();
+    const bool use_m1_decode = is_decode && ctx.actual_rows == 1u && !need_taps;
+    const std::uint32_t max_multi_rows =
+        is_verify ? kHunyuanVerifyMkMaxRows : kHunyuanDecodeMkMaxRows;
+    if (!use_m1_decode) {
+        if (ctx.actual_rows > max_multi_rows || ctx.actual_rows > kernel::kHunyuanVerifyMaxRows)
+            return false;
+        if (need_taps &&
+            (st->hidden_taps.size() > kernel::kHunyuanMaxTaps ||
+             ctx.external_output_count < 4u + st->hidden_taps.size()))
+            return false;
+    }
+
     const bool is_bf16 =
         ctx.model_state.kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::BF16);
     const bool is_fp8 =
@@ -467,39 +596,39 @@ Result<bool> try_hunyuan_megakernel_direct(
     }
     if (!ctx.rope_inv_freq || ctx.rope_table_stride < 64u || !ctx.weights ||
         !ctx.device_weights || !ctx.host_parameters || !ctx.parameters ||
-        !ctx.exl3_accum || (reinterpret_cast<uintptr_t>(ctx.exl3_accum) % 256u) != 0u ||
-        ctx.exl3_accum_bytes < kernel::kHunyuanMegakernelWorkspaceBytes ||
-        !ctx.row_positions || !ctx.row_sequence_slots || !ctx.error_word) {
+        !ctx.exl3_accum || !ctx.row_positions || !ctx.row_sequence_slots || !ctx.error_word) {
         return false;
     }
 
-    const std::uint32_t grid = kernel::hunyuan_megakernel_grid_size(h, is_fp8);
+    const uintptr_t raw_ws = reinterpret_cast<uintptr_t>(ctx.exl3_accum);
+    const uintptr_t aligned_ws = (raw_ws + 255u) & ~uintptr_t(255u);
+    const std::size_t align_pad = static_cast<std::size_t>(aligned_ws - raw_ws);
+    const std::size_t avail_ws = ctx.exl3_accum_bytes > align_pad
+        ? static_cast<std::size_t>(ctx.exl3_accum_bytes - align_pad)
+        : 0u;
+    void* const mega_ws = reinterpret_cast<void*>(aligned_ws);
+
+    if (use_m1_decode) {
+        if (avail_ws < kernel::kHunyuanMegakernelWorkspaceBytes) return false;
+    } else {
+        if (h != 2048u) return false;
+        const std::size_t need_ws = kernel::hunyuan_verify_megakernel_workspace_bytes(h, ctx.actual_rows);
+        if (need_ws == 0u || avail_ws < need_ws) return false;
+    }
+
+    const std::uint32_t grid = use_m1_decode
+        ? kernel::hunyuan_megakernel_grid_size(h, is_fp8)
+        : kernel::hunyuan_verify_megakernel_grid_size(h, ctx.actual_rows, is_fp8);
     if (grid == 0u) return false;
 
-    kernel::HunyuanMegakernelArgs args{};
-    args.hidden_size = h;
-    args.grid_size = grid;
-    args.kv_is_fp8 = is_fp8 ? 1u : 0u;
-    args.eps = st->rms_norm_eps;
-    args.scale = st->attn_scale;
-    args.weights = ctx.device_weights;
-    args.params = ctx.parameters;
-    args.positions = ctx.row_positions;
-    args.slots = ctx.row_sequence_slots;
-    args.table = ctx.model_state.block_table;
-    args.kv_bf16 = ctx.model_state.kv_bf16;
-    args.kv_fp8 = ctx.model_state.kv_fp8;
-    args.workspace = ctx.exl3_accum;
-    args.error_word = ctx.error_word;
-    args.inv_freq = ctx.rope_inv_freq;
-
-    if (!args.table.block_tables || !args.table.max_sequences || !args.table.block_table_stride) {
+    const auto& table = ctx.model_state.block_table;
+    if (!table.block_tables || !table.max_sequences || !table.block_table_stride) {
         return false;
     }
     const std::uint32_t kv = st->kv_features;
     std::uint32_t num_attn_layers = 0u;
     if (!is_fp8) {
-        const auto& k = args.kv_bf16;
+        const auto& k = ctx.model_state.kv_bf16;
         if (k.head_dim != 128u || k.kv_heads * 128u != kv || !k.k_pool || !k.v_pool ||
             !k.page_tokens || !k.num_pages || k.elems_per_token != kv ||
             std::uint64_t(kv) * k.page_tokens != k.elems_per_page ||
@@ -508,7 +637,7 @@ Result<bool> try_hunyuan_megakernel_direct(
         }
         num_attn_layers = k.num_attention_layers;
     } else {
-        const auto& k = args.kv_fp8;
+        const auto& k = ctx.model_state.kv_fp8;
         if (k.head_dim != 128u || k.kv_heads * 128u != kv || !k.k_pool || !k.v_pool ||
             (reinterpret_cast<uintptr_t>(k.k_pool) & 3u) != 0u ||
             (reinterpret_cast<uintptr_t>(k.v_pool) & 3u) != 0u ||
@@ -519,15 +648,22 @@ Result<bool> try_hunyuan_megakernel_direct(
         }
         num_attn_layers = k.num_attention_layers;
     }
-    if (st->layers.size() > num_attn_layers) return false;
+    const std::uint32_t layer_count = static_cast<std::uint32_t>(st->layers.size());
+    if (layer_count > num_attn_layers) return false;
+
+    kernel::HunyuanLayerDesc layer_descs[kernel::kHunyuanMaxLayers]{};
+    int8_t layer_tap_index[kernel::kHunyuanMaxLayers]{};
+    bf16_t* tap_outputs[kernel::kHunyuanMaxTaps]{};
+    for (std::uint32_t l = 0u; l < kernel::kHunyuanMaxLayers; ++l) layer_tap_index[l] = -1;
+    std::uint32_t tap_count = 0u;
 
     const std::uint32_t f = st->intermediate_size;
     const std::uint32_t norm_widths[4] = {h, 128u, 128u, h};
     const std::uint32_t lin_n[7] = {h, kv, kv, h, f, f, h};
     const std::uint32_t lin_k[7] = {h, h, h, h, h, h, f};
-    for (std::uint32_t i = 0u; i < static_cast<std::uint32_t>(st->layers.size()); ++i) {
+    for (std::uint32_t i = 0u; i < layer_count; ++i) {
         const auto& l = st->layers[i];
-        auto& desc = args.layers[i];
+        auto& desc = layer_descs[i];
         const std::uint32_t p_idx[4] = {
             l.input_layernorm, l.query_layernorm, l.key_layernorm, l.post_attention_layernorm};
         for (std::uint32_t j = 0u; j < 4u; ++j) {
@@ -554,7 +690,21 @@ Result<bool> try_hunyuan_megakernel_direct(
             desc.weights[j] = static_cast<std::uint16_t>(w_idx[j]);
         }
     }
-    args.layer_count = static_cast<std::uint32_t>(st->layers.size());
+
+    if (need_taps) {
+        for (std::size_t t = 0u; t < st->hidden_taps.size(); ++t) {
+            const std::uint32_t tap_layer = st->hidden_taps[t];
+            if (tap_layer >= layer_count || layer_tap_index[tap_layer] != -1) return false;
+            void* tap_ptr = ctx.external_outputs[4u + t];
+            if (tap_ptr == nullptr ||
+                (reinterpret_cast<uintptr_t>(tap_ptr) % alignof(uint2)) != 0u) {
+                return false;
+            }
+            layer_tap_index[tap_layer] = static_cast<int8_t>(t);
+            tap_outputs[t] = static_cast<bf16_t*>(tap_ptr);
+        }
+        tap_count = static_cast<std::uint32_t>(st->hidden_taps.size());
+    }
 
     auto* token_hidden = static_cast<bf16_t*>(ctx.external_outputs[3]);
     const auto* token_ids = static_cast<const std::int32_t*>(ctx.external_inputs[0]);
@@ -564,16 +714,64 @@ Result<bool> try_hunyuan_megakernel_direct(
     }
 
     DirectWorkspace ws(ctx.workspace, st->workspace_bytes);
-    auto in_res = ws.alloc<bf16_t>(h);
+    auto in_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(ctx.actual_rows) * h);
     if (!in_res.ok()) return in_res.status();
     bf16_t* embed_buf = in_res.value();
 
-    Status s = direct_embedding(ctx.weights[st->embed_weight], token_ids, embed_buf, 1u, h, ctx, stream);
+    Status s = direct_embedding(
+        ctx.weights[st->embed_weight], token_ids, embed_buf, ctx.actual_rows, h, ctx, stream);
     if (!s.ok()) return s;
 
-    args.input = embed_buf;
-    args.output = token_hidden;
-    const hipError_t err = kernel::launch_hunyuan_megakernel(args, stream);
+    hipError_t err = hipSuccess;
+    if (use_m1_decode) {
+        kernel::HunyuanMegakernelArgs args{};
+        std::memcpy(args.layers, layer_descs, layer_count * sizeof(kernel::HunyuanLayerDesc));
+        args.layer_count = layer_count;
+        args.hidden_size = h;
+        args.grid_size = grid;
+        args.kv_is_fp8 = is_fp8 ? 1u : 0u;
+        args.eps = st->rms_norm_eps;
+        args.scale = st->attn_scale;
+        args.weights = ctx.device_weights;
+        args.params = ctx.parameters;
+        args.inv_freq = ctx.rope_inv_freq;
+        args.input = embed_buf;
+        args.output = token_hidden;
+        args.positions = ctx.row_positions;
+        args.slots = ctx.row_sequence_slots;
+        args.table = table;
+        args.kv_bf16 = ctx.model_state.kv_bf16;
+        args.kv_fp8 = ctx.model_state.kv_fp8;
+        args.workspace = mega_ws;
+        args.error_word = ctx.error_word;
+        err = kernel::launch_hunyuan_megakernel(args, stream);
+    } else {
+        kernel::HunyuanVerifyMegakernelArgs args{};
+        std::memcpy(args.layers, layer_descs, layer_count * sizeof(kernel::HunyuanLayerDesc));
+        std::memcpy(args.layer_tap_index, layer_tap_index, sizeof(layer_tap_index));
+        std::memcpy(args.tap_outputs, tap_outputs, sizeof(tap_outputs));
+        args.layer_count = layer_count;
+        args.hidden_size = h;
+        args.rows = ctx.actual_rows;
+        args.grid_size = grid;
+        args.kv_is_fp8 = is_fp8 ? 1u : 0u;
+        args.tap_count = tap_count;
+        args.eps = st->rms_norm_eps;
+        args.scale = st->attn_scale;
+        args.weights = ctx.device_weights;
+        args.params = ctx.parameters;
+        args.inv_freq = ctx.rope_inv_freq;
+        args.input = embed_buf;
+        args.output = token_hidden;
+        args.positions = ctx.row_positions;
+        args.slots = ctx.row_sequence_slots;
+        args.table = table;
+        args.kv_bf16 = ctx.model_state.kv_bf16;
+        args.kv_fp8 = ctx.model_state.kv_fp8;
+        args.workspace = mega_ws;
+        args.error_word = ctx.error_word;
+        err = kernel::launch_hunyuan_verify_megakernel(args, stream);
+    }
     if (err != hipSuccess) {
         return Status::hip_error("hunyuan persistent megakernel", hipGetErrorString(err),
                                  __FILE__, __LINE__);
@@ -588,7 +786,8 @@ Result<DirectBuildResult> build_direct_forward(
     const Config& c,
     const ModelWeights& w,
     std::uint32_t max_batch_rows,
-    std::uint32_t max_output_rows) {
+    std::uint32_t max_output_rows,
+    std::span<const std::uint32_t> hidden_taps) {
     if (w.layers.size() != c.num_hidden_layers || c.head_dim == 0 ||
         c.num_key_value_heads == 0 || c.num_attention_heads == 0 ||
         c.num_attention_heads % c.num_key_value_heads != 0 ||
@@ -599,6 +798,18 @@ Result<DirectBuildResult> build_direct_forward(
         c.num_key_value_heads > UINT32_MAX / c.head_dim) {
         return Status::invalid_argument(
             "hunyuan_v1_dense: invalid geometry", __FILE__, __LINE__);
+    }
+    for (std::size_t t = 0u; t < hidden_taps.size(); ++t) {
+        if (hidden_taps[t] >= w.layers.size()) {
+            return Status::invalid_argument(
+                "hunyuan_v1_dense: hidden tap layer index out of range", __FILE__, __LINE__);
+        }
+        for (std::size_t u = 0u; u < t; ++u) {
+            if (hidden_taps[u] == hidden_taps[t]) {
+                return Status::invalid_argument(
+                    "hunyuan_v1_dense: duplicate hidden tap layer index", __FILE__, __LINE__);
+            }
+        }
     }
 
     auto state = std::make_shared<DirectModelState>();
@@ -614,6 +825,7 @@ Result<DirectBuildResult> build_direct_forward(
     state->rms_norm_eps = static_cast<float>(c.rms_norm_eps);
     state->rope_theta = static_cast<float>(c.rope_theta);
     state->attn_scale = 1.0f / std::sqrt(static_cast<float>(state->head_dim));
+    state->hidden_taps.assign(hidden_taps.begin(), hidden_taps.end());
 
     DirectBuildResult out;
     bool needs_exl3 = false;
@@ -657,7 +869,7 @@ Result<DirectBuildResult> build_direct_forward(
     out.hooks.attention_plan_sig = &hunyuan_attention_plan_sig;
     out.hooks.plan_spec.workspace_bytes = state->workspace_bytes;
     out.hooks.plan_spec.external_input_count = 1u;
-    out.hooks.plan_spec.external_output_count = 4u;
+    out.hooks.plan_spec.external_output_count = 4u + static_cast<std::uint32_t>(state->hidden_taps.size());
     out.hooks.plan_spec.logits_width = state->lm_head_rows;
     out.hooks.plan_spec.needs_exl3_workspace = needs_exl3;
     out.hooks.plan_spec.head_screen_weight_slot = state->lm_head_weight;

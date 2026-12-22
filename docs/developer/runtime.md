@@ -3,39 +3,23 @@
 ## Execution path
 
 ```text
-Qwen35TextConfig + weights
+ModelConfig + weights
         ↓
-lower_qwen35_to_primitives
+build_*_direct_forward
         ↓
-PrimitiveGraph
+DirectForwardHooks + DirectForwardPlanSpec
         ↓
-build_program_set
+Executor (plan_executor / create_executor_from_plan)
         ↓
-ProgramSet
+execution_context (src/shelf/inference/execution/execution_context.hip)
         ↓
-Executor (create_model_executor)
-        ↓
-program_executor (src/shelf/inference/execution/program_executor.hip)
-        ↓
-model_dispatch_correctness (shelf::kernel, single launcher)
+direct_ops / *_dispatch (shelf::execution)
 ```
 
-- `lower_qwen35_to_primitives(config, weights)` は
-  `Qwen35LoweredPrimitives{graph, weights[], parameters[]}` を返す。
-- `build_program_set` はfree function。bucketごとに `Program` を作り
-  `ProgramSet` に格納する。
-- `Program` は dispatch-only（`push()`）。host resolutionとGPU launchの
-  分離は `program_executor.h`（private header）の
-  `HostExecutionContext` / `HostResolvedValue` で行う。
-- `HostExecutionContext::external_inputs` / `external_outputs` が指す配列は
-  **ctx 自身の** `external_input_storage` / `external_output_storage` が所有する。
-  構築関数のローカル配列へ pointer を持たせない。
-  ctx は構築関数の返却後も呼び出し側で生き続けるため、ローカル配列だと
-  stack が書き換わって不正な pointer が kernel に渡る。
-- device側は `DeviceProgramView`（`runtime/program/device_program.h`）を
-  kernel argumentとして渡す。
-- sync semantics: opごとにstaging H2D（async）→ launch →
-  `hipStreamSynchronize`（pool経由でnon-synchronous opはskip）。
+- 各モデルファミリーの `build_*_direct_forward` が `DirectForwardHooks` と `DirectForwardPlanSpec` を組み立て、`LoweredPrimitives` は重み・静的パラメータのテーブル（`weights[]`, `parameters[]`）のみを保持する。
+- host resolution と GPU launch の分離は `execution_context.h` の `HostExecutionContext` / `HostResolvedValue` で行う。
+- `HostExecutionContext::external_inputs` / `external_outputs` が指す配列は **ctx 自身の** `external_input_storage` / `external_output_storage` が所有する。構築関数のローカル配列へ pointer を持たせない。
+- 参照・ベンチマーク用の correctness 経路では `DeviceProgramView`（`runtime/execution/dispatch_view.h`）を `launch_model_dispatch_correctness` へ渡す。
 
 ### Executor の stream
 
@@ -109,11 +93,11 @@ batcher、TP worker、`LocalRuntime::shutdown`、`GpuMemoryManager::shutdown` �
 
 ## GpuArena
 
-既定では単一の `hipMalloc` 領域を使う。`SHELF_ARENA_VMM=1` では連続した仮想アドレス範囲を予約し、割り当てに応じて物理メモリを追加する。
+単一の連続した `hipMalloc` 領域を使う。
 
 - `capacity()` は要求された容量、`used()` は次の割り当ての開始位置、`committed()` は確保済みの物理メモリ量を返す。
 - `rewind(mark, stream)` は同じアリーナで保存した `used()` の位置に戻す。呼び出し側はそれ以降に割り当てた領域を使うオブジェクトを破棄し、新しい処理の投入を終えておく。
-- 使用量を減らすときはデバイス上の先行処理を待ち、末尾領域を指定ストリーム（省略時は既定ストリーム）でゼロクリアする。完了後に使用量を更新する。VMM のマッピングと先頭のデータは保持される。
+- 使用量を減らすときはデバイス上の先行処理を待ち、末尾領域を指定ストリーム（省略時は既定ストリーム）でゼロクリアする。完了後に使用量を更新する。先頭のデータは保持される。
 
 ### arena budget
 
@@ -176,13 +160,11 @@ MEMORY_PLAN executor footprint: xx.xx GiB (reserve xx.xx GiB)
 MEMORY_PLAN tp rank N executor footprint: xx.xx GiB (reserve xx.xx GiB)
 ```
 
-内訳の支配項は program workspace（選択した row bucket の `program.workspace.total_bytes`
-+ scratch + attention partials）である。単一 GPU（`ComputeSession::initialize`）・
-TP（`TpRankRuntime::create`）の各経路は、
-`plan_executor`（host 上の graph lowering + `build_program_set` +
-`build_tp_execution_schedule` + upper-bound `arena_bytes` 計算）を KV pool 確保前に
-実行して実測値 `plan.arena_bytes` を得るため、auto 時の実行時見積もりにヒューリスティック
-係数は入らない（KV pool 確保後に `create_executor_from_plan` で GPU / arena を割る）。
+内訳の支配項は `DirectForwardPlanSpec::workspace_bytes`（+ scratch + attention partials）である。
+単一 GPU（`ComputeSession::initialize`）・TP（`TpRankRuntime::create`）の各経路は、
+`plan_executor` を KV pool 確保前に実行して `plan.arena_bytes` を得るため、
+auto 時の実行時見積もりにヒューリスティック係数は入らない（KV pool 確保後に
+`create_executor_from_plan` で GPU / arena を割る）。
 
 `ExecutorPlan::arena_bytes` が executor の必要容量の唯一の正本である。`plan_executor` が
 同じ shape から算出し、`create_executor_from_plan` がその範囲で arena を消費する。
@@ -455,8 +437,7 @@ Queued requestをadmissionする。`max_concurrent_requests > 1` でも全reques
 
 複数requestは同一`ContinuousBatcher`へ`submit`され、1回の`step()`で
 `ScheduledBatch`としてco-batchされる。requestごとにHIP streamやExecutorを作らない。
-`DeviceBatchContext::num_requests` が1 stepでco-batchされたrequest数である。debug時は
-`SHELF_BATCH_TRACE=1` でstderrへ `SHELF_BATCH_STEP requests=R tokens=T` を出す。
+`DeviceBatchContext::num_requests` が1 stepでco-batchされたrequest数である。
 
 注意: 通常decodeのlinear kernelはbatch行数に応じてconfigを選択する
 （`inference/execution/selectors/linear_selector.cpp`）。このためco-batchされたrequestのgreedy tokenは、

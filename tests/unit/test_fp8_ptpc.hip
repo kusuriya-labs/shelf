@@ -4,7 +4,7 @@
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/fp8/fp8_frag.h>
 #include <shelf/quantization/fp8/fp8_native.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 
 #include <hip/hip_runtime.h>
 

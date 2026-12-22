@@ -274,7 +274,6 @@ def main():
     split_lm_head = (
         physical_ranks > 1
         and 120832 % (physical_ranks * 128) == 0
-        and os.environ.get("SHELF_HY4_LM_HEAD_TP", "1") != "0"
     )
     lm_bytes = lm_head_size(args.model)
     lm_split_bytes = lm_bytes if split_lm_head and lm_bytes > 0 else 0

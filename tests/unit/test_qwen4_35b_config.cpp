@@ -14,7 +14,7 @@
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
 #include <shelf/models/model_classification.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/moe/expert_residency.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/ple_geometry.h>
@@ -27,7 +27,6 @@
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
 #include <shelf/quantization/ngram/ngram.h>
-#include <shelf/runtime/graph/primitive_graph.h>
 
 #include <bit>
 #include <cstdint>
@@ -619,22 +618,26 @@ void test_qwen4_35b_full_lowering_and_mtp() {
     weights.mtp.layer.attention.index_qk_proj = make_matrix(5u * 128u, H);
     weights.mtp_ffn = weights.ffn[3];
 
-    shelf::qwen4::Qwen4LowerOptions opts;
+    shelf::qwen4::Qwen4DirectOptions opts;
     opts.max_context_tokens = 1048576u;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(config, weights, opts);
-    check(lowered.ok(), "lower 40-layer Qwen4-35B-A3B trunk at 1M context");
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(config, weights, opts);
+    check(lowered.ok(), "build 40-layer Qwen4-35B-A3B direct forward at 1M context");
     if (lowered.ok()) {
-        check(rt::validate_primitive_graph(lowered.value().graph).ok(),
-              "40-layer Qwen4-35B-A3B primitive graph validates");
-        check(lowered.value().graph.external_inputs.size() == 2u,
+        check(lowered.value().hooks.active(), "40-layer direct hooks active");
+        check(lowered.value().hooks.plan_spec.external_input_count == 2u,
               "trunk has 2 external inputs (tokens + PLE rows)");
+        check(lowered.value().hooks.plan_spec.external_output_count == 4u,
+              "trunk has 4 external outputs");
     }
 
-    auto mtp_lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(config, weights, opts);
-    check(mtp_lowered.ok(), "lower Qwen4-35B-A3B MTP head");
+    auto mtp_lowered = shelf::qwen4::build_qwen4_mtp_direct_forward(config, weights, opts);
+    check(mtp_lowered.ok(), "build Qwen4-35B-A3B MTP direct forward");
     if (mtp_lowered.ok()) {
-        check(rt::validate_primitive_graph(mtp_lowered.value().graph).ok(),
-              "MTP primitive graph validates");
+        check(mtp_lowered.value().hooks.active(), "MTP direct hooks active");
+        check(mtp_lowered.value().hooks.plan_spec.external_input_count == 3u,
+              "MTP takes 3 external inputs");
+        check(mtp_lowered.value().hooks.plan_spec.external_output_count == 5u,
+              "MTP produces 5 external outputs");
     }
 
     auto offloaded = weights;
@@ -684,40 +687,39 @@ void test_qwen4_35b_full_lowering_and_mtp() {
         if (!slot_tensor.ok() || !freq_tensor.ok()) return;
         w.expert_slot_map = slot_tensor.release();
         w.expert_route_freq = freq_tensor.release();
-        auto lowered_offloaded = shelf::qwen4::lower_qwen4_mtp_to_primitives(
+        auto built_offloaded = shelf::qwen4::build_qwen4_mtp_direct_forward(
             config, w, opts);
-        check(lowered_offloaded.ok(), "MTP host expert lowering");
-        if (!lowered_offloaded.ok()) return;
-        const auto& parameters = lowered_offloaded.value().parameters;
+        check(built_offloaded.ok(), "MTP host expert direct build");
+        if (!built_offloaded.ok()) return;
+        const auto& parameters = built_offloaded.value().parameters;
         const std::size_t map_row = mtp_only ? 0u : config.num_hidden_layers;
         const void* expected_slots =
             w.expert_slot_map.data<std::int32_t>() + map_row * experts;
         const void* expected_freq =
             w.expert_route_freq.data<std::int32_t>() + map_row * experts;
-        std::size_t host_projections = 0u;
-        bool router_binding = false;
-        for (const auto& node : lowered_offloaded.value().graph.nodes) {
-            const auto kind = rt::primitive_kind_of(node.node);
-            if (kind == rt::PrimitiveKind::MOE_GROUPED_LINEAR) {
-                const auto& linear = std::get<rt::MoeGroupedLinearNode>(node.node);
-                if (linear.host_weight_index != UINT32_MAX) ++host_projections;
+        bool has_slot_param = false;
+        bool has_freq_param = false;
+        for (const auto& p : parameters) {
+            if (p.device_ptr == expected_slots && p.elements == experts &&
+                p.dtype == rt::ValueDType::I32) {
+                has_slot_param = true;
             }
-            if (kind == rt::PrimitiveKind::MOE_ROUTER) {
-                const auto& route = std::get<rt::MoeRouterNode>(node.node);
-                if (route.slot_map_parameter_index < parameters.size() &&
-                    route.route_freq_parameter_index < parameters.size()) {
-                    router_binding =
-                        parameters[route.slot_map_parameter_index].device_ptr == expected_slots &&
-                        parameters[route.route_freq_parameter_index].device_ptr == expected_freq &&
-                        parameters[route.slot_map_parameter_index].elements == experts &&
-                        parameters[route.route_freq_parameter_index].elements == experts;
-                }
+            if (p.device_ptr == expected_freq && p.elements == experts &&
+                p.dtype == rt::ValueDType::I32) {
+                has_freq_param = true;
+            }
+        }
+        const bool router_binding = has_slot_param && has_freq_param;
+        std::size_t host_projections = 0u;
+        for (const auto& ws : built_offloaded.value().weights) {
+            if (ws.payload.exl3.codes == host_codes.data() ||
+                ws.payload.bf16.data == host_codes.data()) {
+                ++host_projections;
             }
         }
         check(host_projections == 3u, "MTP gate/up/down host planes are bound");
         check(router_binding, "MTP slot map and route frequency use the dedicated row");
-        check(rt::validate_primitive_graph(lowered_offloaded.value().graph).ok(),
-              "MTP host expert graph validates");
+        check(built_offloaded.value().hooks.active(), "MTP host expert direct hooks active");
         const auto residency = shelf::qwen4::expert_residency(w);
         check(residency.layers.size() == rows, "MTP residency rows match the slot map");
         check(!residency.layers.empty() &&

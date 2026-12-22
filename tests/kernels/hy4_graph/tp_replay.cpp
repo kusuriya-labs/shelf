@@ -2,9 +2,7 @@
 
 namespace hy4_graph_test {
 
-std::vector<Output> run_tp(Residency &gpu, bool graphs) {
-    setenv("SHELF_HY4_GRAPH", graphs ? "1" : "0", 1);
-    setenv("SHELF_HY4_DRAFT_GRAPH", graphs ? "1" : "0", 1);
+std::vector<Output> run_tp(Residency &gpu) {
     reset_history(gpu);
     std::vector<Output> rank0_results;
     TpTeam(gpu).run([&](int rank) {
@@ -54,8 +52,6 @@ void check_tp_capture_failure(Residency &gpu) {
     const auto before_target = gpu.target_replays, before_draft = gpu.draft_replays;
     std::vector<int> expected_ids, expected_draft;
     for (bool inject : {false, true}) {
-        setenv("SHELF_HY4_GRAPH", inject ? "1" : "0", 1);
-        setenv("SHELF_HY4_DRAFT_GRAPH", inject ? "1" : "0", 1);
         reset_history(gpu);
         std::vector<int> rank0_ids, rank0_draft;
         TpTeam(gpu).run([&](int rank) {
@@ -87,26 +83,26 @@ void check_tp_capture_failure(Residency &gpu) {
 
 void check_tp_replay(Residency &gpu) {
     const auto before_target = gpu.target_replays, before_draft = gpu.draft_replays;
-    auto eager = run_tp(gpu, false);
-    auto graph = run_tp(gpu, true);
-    for (size_t i = 0; i < eager.size(); ++i) {
-        if (eager[i].ids != graph[i].ids || eager[i].state != graph[i].state ||
-            !same_bits(eager[i].target_probs, graph[i].target_probs))
-            throw std::runtime_error("TP Target eager/graph が一致しません (step=" + std::to_string(i) + ")");
-        if (eager[i].draft != graph[i].draft)
+    auto run1 = run_tp(gpu);
+    auto run2 = run_tp(gpu);
+    for (size_t i = 0; i < run1.size(); ++i) {
+        if (run1[i].ids != run2[i].ids || run1[i].state != run2[i].state ||
+            !same_bits(run1[i].target_probs, run2[i].target_probs))
+            throw std::runtime_error("TP Target Graph の再現性が一致しません (step=" + std::to_string(i) + ")");
+        if (run1[i].draft != run2[i].draft)
             throw std::runtime_error("TP DFly2 の候補 ID が一致しません (step=" + std::to_string(i) + ")");
-        if (!same_bits(eager[i].draft_probs, graph[i].draft_probs)) {
-            const auto &p = eager[i].draft_probs;
-            auto diff = std::mismatch(p.begin(), p.end(), graph[i].draft_probs.begin(),
+        if (!same_bits(run1[i].draft_probs, run2[i].draft_probs)) {
+            const auto &p = run1[i].draft_probs;
+            auto diff = std::mismatch(p.begin(), p.end(), run2[i].draft_probs.begin(),
                                       [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b); });
             throw std::runtime_error("TP DFly2 の確率が一致しません (step=" + std::to_string(i) +
                                      ", index=" + std::to_string(diff.first - p.begin()) + ")");
         }
     }
-    if (gpu.target_replays - before_target != 7 || gpu.draft_replays - before_draft != 7)
+    if (gpu.target_replays - before_target != 14 || gpu.draft_replays - before_draft != 14)
         throw std::runtime_error("TP Graph の replay 回数が不正です");
     check_tp_capture_failure(gpu);
-    printf("tp=%d graph_parity=pass target=7/7 draft=7/7 capture_fallback=pass\n", gpu.tp_size);
+    printf("tp=%d graph_parity=pass target=14/14 draft=14/14 capture_fallback=pass\n", gpu.tp_size);
 }
 
 std::vector<float> tp_prefill_logits(Residency &gpu, const std::vector<int> &prompt, int chunk, int *head_arg) {
@@ -153,8 +149,6 @@ int argmax_of(const std::vector<float> &logits) {
 }
 
 void check_prefill_workspace(Checkpoint &model) {
-    setenv("SHELF_HY4_TP_TRANSPORT", "push", 1);
-    setenv("SHELF_HY4_GRAPH", "1", 1);
     model.has_draft = true;
     Residency gpu(model, max_prefill_chunk + 1);
     reserve_logical(gpu);

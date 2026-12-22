@@ -48,9 +48,9 @@ def main() -> int:
         print("SHELF_MODEL_DIR is not set", file=sys.stderr)
         return 77
     build_dir = Path(os.environ.get("SHELF_BUILD_DIR", REPO_ROOT / "build"))
-    compute = build_dir / "shelf-compute"
-    if not compute.exists():
-        print(f"shelf-compute not found: {compute}", file=sys.stderr)
+    runner = build_dir / "tests" / "shelf_test_correctness_runner"
+    if not runner.exists():
+        print(f"shelf_test_correctness_runner not found: {runner}", file=sys.stderr)
         return 77
     if not FIXTURE_JSON.exists() or not FIXTURE_HIDDEN.exists():
         print("correctness fixture is missing", file=sys.stderr)
@@ -76,25 +76,19 @@ def main() -> int:
         ids_path.write_text("\n".join(str(v) for v in input_ids))
         hidden_dir = tmp_path / "hidden"
         hidden_dir.mkdir()
-        env = os.environ.copy()
-        env["SHELF_QWEN35_KERNEL_MODE"] = "correctness"
-        env["SHELF_DEBUG_HIDDEN_FILE"] = str(hidden_dir)
         command = [
-            str(compute),
+            str(runner),
             "--model-dir", model_dir,
             "--input-ids-file", str(ids_path),
             "--max-new-tokens", str(TOKEN_CHECK),
             "--max-seq-len", "128",
             "--tensor-parallel", str(tp),
             "--device", devices,
-            "--kv-cache-dtype", "bf16",
-            "--no-mtp",
-            "--prefix-cache", "0",
-            "--max-concurrent-requests", "1",
             "--working-set-reserve-gib", "1",
             "--hidden-taps", ",".join(str(i) for i in range(TAP_COUNT)),
+            "--dump-hidden-dir", str(hidden_dir),
         ]
-        run = subprocess.run(command, env=env, capture_output=True, text=True)
+        run = subprocess.run(command, capture_output=True, text=True)
         if run.returncode != 0:
             sys.stderr.write(run.stdout[-4000:])
             sys.stderr.write(run.stderr[-4000:])

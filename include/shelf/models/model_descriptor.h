@@ -11,7 +11,6 @@
 #include <shelf/models/model_classification.h>
 #include <shelf/models/model_runtime_info.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/rope_profile.h>
@@ -31,14 +30,9 @@
 
 namespace shelf::qwen35 {
 class Qwen35Model;
-struct LoopedAdapterWeights;
-}
-namespace shelf::qwen4 {
-struct Qwen4LoopedAdapterWeights;
 }
 namespace shelf::qwen4::exp {
 class Qwen4ExpModel;
-using Qwen4ExpLoopedAdapterWeights = ::shelf::qwen4::Qwen4LoopedAdapterWeights;
 }
 namespace shelf::qwen4::moe {
 class Qwen4MoeModel;
@@ -72,7 +66,6 @@ struct ModelCapabilities {
     ParallelCapabilities parallel{};
     SpecDecodeCapabilities spec{};
     bool supports_prefix_cache = true;
-    bool supports_looped_adapter = false;
     bool supports_rotg4_kv = true;
     const char* default_rotg4_kv_dtype = "rotg4:k4v4";
     std::uint32_t max_context_limit = 0u;
@@ -97,8 +90,6 @@ struct ModelLoadConfig {
     std::string model_dir;
     bool verify_payload_crc = false;
     bool load_embedded_drafter = false;
-    std::string loop_adapter_path;
-    std::uint32_t loop_depth = 1u;
     std::uint32_t moe_host_experts = 0u;
     bool moe_cpu_hybrid = false;
     std::optional<bool> lm_head_int8_w32;
@@ -123,8 +114,7 @@ public:
     virtual bool runs_grouped_experts() const noexcept = 0;
     virtual const ModelRuntimeInfo& runtime_info() const noexcept = 0;
     virtual ModelInfo model_info() const = 0;
-    virtual state::GdnStatePoolLayout gdn_state_layout(std::uint32_t loop_depth = 1u) const noexcept {
-        (void)loop_depth;
+    virtual state::GdnStatePoolLayout gdn_state_layout() const noexcept {
         return {};
     }
 
@@ -169,40 +159,12 @@ public:
         return 0u;
     }
 
-    virtual Status load_looped_adapter(
-        const std::string& adapter_path,
-        const std::string& model_dir,
-        std::uint32_t loop_depth,
-        gpu::GpuArena& arena,
-        hipStream_t stream) {
-        (void)adapter_path;
-        (void)model_dir;
-        (void)loop_depth;
-        (void)arena;
-        (void)stream;
-        return Status::unsupported("model does not support looped adapter", __FILE__, __LINE__);
-    }
-    virtual bool has_looped_adapter() const noexcept { return false; }
-    virtual float resolve_loop_cd_alpha(
-        std::uint32_t loop_depth,
-        runtime::LoopGateMode gate,
-        float requested_alpha) const noexcept {
-        if (loop_depth < 2u || gate == runtime::LoopGateMode::Off) return 0.0f;
-        return runtime::resolve_effective_loop_cd_alpha(loop_depth, gate, requested_alpha);
-    }
-    virtual std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept = 0;
-    virtual std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept = 0;
+    virtual std::uint32_t effective_attention_layers() const noexcept = 0;
+    virtual std::uint32_t effective_gdn_layers() const noexcept = 0;
 
     virtual const shelf::qwen35::Qwen35Model* dense_model() const noexcept { return nullptr; }
     virtual const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const noexcept { return nullptr; }
     virtual const shelf::qwen4::moe::Qwen4MoeModel* qwen4moe_model() const noexcept { return nullptr; }
-    virtual const shelf::qwen35::LoopedAdapterWeights* looped_adapter() const noexcept {
-        return nullptr;
-    }
-    virtual const shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights*
-    qwen4exp_looped_adapter() const noexcept {
-        return nullptr;
-    }
 };
 
 struct ConfigJsonDocument;

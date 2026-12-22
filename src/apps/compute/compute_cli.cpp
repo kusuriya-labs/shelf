@@ -117,8 +117,6 @@ void compute_usage(const char* prog, bool all) {
         {"--kv-tier-dir PATH", "optional L2/L3 kv-tier NVMe cache directory", CliHelpTier::Advanced},
         {"--kv-vram-tokens N", "cap RotG4 VRAM KV tokens and offload older pages to Host L2", CliHelpTier::Advanced},
         {"--kv-l2-cache-mb MODE", "far VRAM 8-way LRU cache: auto | 0 | N", CliHelpTier::Advanced},
-        {"--loop-adapter PATH", "retrofitted looped Qwen adapter safetensors or directory", CliHelpTier::Advanced},
-        {"--loop-depth T", "recurrent middle-layer loop passes (default 2 with adapter)", CliHelpTier::Advanced},
         {"--logit-bias-file PATH", "optional token logit bias file (id:bias or JSON object)", CliHelpTier::Advanced},
         {"--dump-logits PATH", "append per-step sampled logits rows (raw f32)", CliHelpTier::Debug},
         {"--hidden-taps LIST", "comma separated layer ids for intermediate hidden capture", CliHelpTier::Debug},
@@ -441,16 +439,6 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr, "bad --spec-budget-policy (expected auto|concentrate|balanced)\n");
                 return kComputeParseError;
             }
-        } else if (std::strcmp(argv[i], "--loop-adapter") == 0 && i + 1 < argc) {
-            opt.loop_adapter = argv[++i];
-        } else if (std::strcmp(argv[i], "--loop-depth") == 0 && i + 1 < argc) {
-            unsigned long value = 0;
-            if (!parse_uint(argv[++i], value) || value == 0u || value > 32u) {
-                fprintf(stderr, "bad --loop-depth (expected integer in 1..32)\n");
-                return kComputeParseError;
-            }
-            opt.loop_depth = value;
-
         } else if (std::strcmp(argv[i], "--ja-langmix-guard") == 0) {
             opt.ja_langmix_guard = true;
         } else if (std::strcmp(argv[i], "--logit-bias-file") == 0 && i + 1 < argc) {
@@ -623,15 +611,6 @@ int validate_compute_options(const ComputeOptions& opt) {
         fprintf(stderr, "--no-mtp and --mtp-drafts > 0 are mutually exclusive\n");
         return kComputeParseError;
     }
-    if (opt.loop_depth > 1u && opt.loop_adapter.empty()) {
-        fprintf(stderr, "--loop-depth > 1 requires --loop-adapter\n");
-        return kComputeParseError;
-    }
-    if (!opt.loop_adapter.empty() &&
-        (tp != 1 || (mtp_forced_on && opt.loop_depth != 1u))) {
-        fprintf(stderr, "--loop-adapter requires single-GPU dense Qwen3.5 or Qwen3.8-Flash-Next; MTP is unsupported at T > 1\n");
-        return kComputeParseError;
-    }
     if (opt.ngram_cache && (mtp_forced_on || dflash_enabled)) {
         fprintf(stderr, "--ngram-cache is mutually exclusive with --mtp and --dflash2-model-dir\n");
         return kComputeParseError;
@@ -707,8 +686,7 @@ int resolve_compute_defaults(ComputeOptions& opt,
     } else {
         opt.mtp_auto = true;
         const bool competing_spec = compute_dflash_enabled(opt) || opt.ngram ||
-                                    !opt.dump_logits_path.empty() ||
-                                    (!opt.loop_adapter.empty() && opt.loop_depth != 1u);
+                                    !opt.dump_logits_path.empty();
         const bool topology_ok =
             resolved.supports_embedded_mtp &&
             (resolved.embedded_mtp_per_rank || opt.tp == 1u);

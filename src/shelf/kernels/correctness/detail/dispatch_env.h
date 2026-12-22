@@ -2,8 +2,8 @@
 
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/runtime/batch/device_batch_context.h>
-#include <shelf/runtime/program/device_program.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/dispatch_view.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
 #include <shelf/quantization/codec/e2m1_detail.h>
 #include <shelf/quantization/codec/ue4m3_detail.h>

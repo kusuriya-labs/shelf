@@ -48,10 +48,7 @@ bool expert_name(const std::string &base) { return base.find(".mlp.experts.") !=
 bool shared_expert_name(const std::string &base) { return base.find(".mlp.shared_experts.") != std::string::npos; }
 bool draft_name(const std::string &base) { return base.starts_with("model.dfly_layers."); }
 bool lm_head_tp_enabled(int ranks) {
-    if (ranks <= 1 || 120832 % (ranks * 128) != 0)
-        return false;
-    const char *env = std::getenv("SHELF_HY4_LM_HEAD_TP");
-    return !env || !*env || std::string_view(env) != "0";
+    return ranks > 1 && 120832 % (ranks * 128) == 0;
 }
 Split split_name(const std::string &base, int tp, bool split_lm_head, bool dfly_single_gpu) {
     if (base == "lm_head")

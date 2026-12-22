@@ -161,8 +161,6 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | Advanced | `--kv-tier-dir PATH` | optional L2/L3 kv-tier NVMe cache directory |
 | Advanced | `--kv-vram-tokens N` | cap RotG4 VRAM KV tokens and offload older pages to Host L2 |
 | Advanced | `--kv-l2-cache-mb MODE` | far VRAM 8-way LRU cache: auto \| 0 \| N |
-| Advanced | `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
-| Advanced | `--loop-depth T` | recurrent middle-layer loop passes (default 2 with adapter) |
 | Advanced | `--logit-bias-file PATH` | optional token logit bias file (id:bias or JSON object) |
 | Debug / experimental | `--dump-logits PATH` | append per-step sampled logits rows (raw f32) |
 | Debug / experimental | `--hidden-taps LIST` | comma separated layer ids for intermediate hidden capture |
@@ -435,34 +433,6 @@ DFlash2 経路でも prefix cache を使う。
 prefix cache はホストに保存する GDN 再帰状態を `fp32` 形式で保持し、保存時の値をそのまま復元する。
 推論中の再帰状態は FP32 で計算し、畳み込み履歴は元の精度で保存する。
 詳細は [../developer/prefix_cache.md](../developer/prefix_cache.md) を参照。
-
-### Looped Adapter（後付け中間層ループ + LoopCD-Hidden）
-
-Qwen3.5 / 3.8 Dense モデルおよび `Qwen3.8-Flash-Next`（`qwen4exp`, 単一 GPU 構成で TP は 1）に対し、`--loop-adapter` で `ckpt_*.safetensors`（または対応する `ckpt_*.safetensors` / `ckpt_*.json` を含むディレクトリ、`qwen4exp` は `ckpt_final.safetensors`）を指定すると、Prelude (`[0, core_start)`) → Middle Core (`[core_start, core_end)` を `T` 回反復) → Coda (`[core_end, L)`) 構成で中間層ループを実行する。
-
-- `--loop-adapter` 未指定時および `--loop-depth 1` 指定時は既存の単一パス lowering / HIP Graph / KV・GDN・QSA・PLE 配置を一切変更しない。
-- `--loop-depth` の範囲は 1〜32。省略時はアダプタ指定ありで 2、指定なしで 1 になる。複数パスと MTP の併用には対応していない。
-- 各追加ループ（$e = 0 \dots T-2$）は slot clamping（$\hat{p} = \min(e, \min(\text{max\_passes}-2, T_{\max}-2))$, $\hat{q} = \min(T-2-e, \min(\text{max\_passes}-2, T_{\max}-2))$）で展開されるため、学習時上限を超える $T$ でも動作する。
-- KV キャッシュ（`BF16` / `FP8` / `ROTG4`）、GDN 状態（投機 Verify 用の `compact_log` ロールバックを含む）、および `qwen4exp` の QSA key state は Core 内のパスごとに独立した論理スロットを保持する。
-- `qwen4exp`（`alesha_v3`）では、Prelude 側の PLE 注入層（`L1`）は 1 回のみ通過して追加 PLE 負荷を増やさず、4 本の HyperConnection stream に対して `mul_ref_rms` 方式の `WorkspaceEntry` と `core_exit` 方式の `CrossPassMixer`、さらに Core の追加パス全16層と Coda の先頭8層で Attention・GDN（`in_proj_z` 含む）・Shared Expert・MoE Router への rank-16 LoRA を適用する。
-- LoopCD-Hidden は既定の `think` ゲート（`<think>...</think>` 内のトークンに適用）とアダプタ既定の係数を用い、`think` 状態の遷移は DFlash2 のツリー Verify でも親子関係に従って厳密追跡される。
-
-```bash
-./build/shelf-compute \
-  --model-dir /path/to/qwen38-27b-exl3-4bpw-mul24 \
-  --loop-adapter /path/to/loopedqwen-v3.1/ckpt_200.safetensors \
-  --loop-depth 3 \
-  --dflash2-model-dir /path/to/Qwen3.8-27B-DFlash2 \
-  --dflash2-drafts 7 --dflash2-tree-budget auto \
-  --kv-cache-dtype rotg4:k5v4 --max-new-tokens 512 --max-seq-len 2048
-
-# Qwen3.8-Flash-Next (qwen4exp) 単一 R9700 + --moe-host-experts 例
-./build/shelf-compute \
-  --model-dir /path/to/Qwen3.8-Flash-Next-4bpw \
-  --loop-adapter /path/to/looped-qwen38-flash-next/ckpt_final.safetensors \
-  --loop-depth 2 --moe-host-experts 384 \
-  --kv-cache-dtype bf16 --max-new-tokens 512 --max-seq-len 2048
-```
 
 ### tensor parallel
 

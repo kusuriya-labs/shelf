@@ -73,7 +73,9 @@ def main() -> int:
     check_help(run(server + ["--help"]), False)
     server_all = run(server + ["--help-all"])
     check_help(server_all, True)
-    require("--loop-adapter" in server_all.stdout, server_all.stdout)
+    require("--logit-bias-file" in server_all.stdout, server_all.stdout)
+    require("--loop-adapter" not in server_all.stdout, server_all.stdout)
+    require("--loop-depth" not in server_all.stdout, server_all.stdout)
 
     for command in (
         [compute, "--decode-backend", "hip"],

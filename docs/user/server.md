@@ -215,13 +215,9 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--no-ngram` | online n-gram ハイブリッド投機を無効にする |
 | Advanced | `--moe-cpu` | EXL3 のコールドエキスパートを CPU で実行する |
 | Advanced | `--moe-host-experts MOE_HOST_EXPERTS` | 層あたり host に退避する routed expert 数（default 0） |
-| Advanced | `--loop-adapter LOOP_ADAPTER` | retrofitted looped Qwen adapter safetensors path or directory |
-| Advanced | `--loop-depth LOOP_DEPTH` | recurrent middle-layer loop passes T >= 1 |
 | Advanced | `--logit-bias-file LOGIT_BIAS_FILE` | トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止） |
 | Debug / experimental | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
 <!-- /cli:server -->
-
-中間層ループの対応モデル、深さ、外挿係数の範囲は [compute の Looped Adapter](compute.md#looped-adapter後付け中間層ループ--loopcd-hidden) を参照。
 
 不正な値は起動時に拒否される。`--max-concurrent-requests` / `--max-seq-len` /
 `--inference-budget-tokens` / `--page-tokens` / `--dflash2-drafts` は 1 以上である。
@@ -310,7 +306,7 @@ Qwen3.8-27B-DFlash2、同時 request 1 件では追加 scratch は 16.953 MiB。
 
 ## MTP speculative decoding
 
-内蔵 MTP block（`mtp.*`）を持つ対応モデルでは、競合する投機オプション（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成がなければ起動時に自動有効化される。Qwen3.5 系の Dense はレプリカごとに単一 GPU の場合に限り自動有効化する。`--loop-adapter` を使う場合は `--loop-depth 1` が必要となる。明示的に有効化する場合は `--mtp`、MTP だけを無効にする場合は `--no-mtp` を指定する。`--mtp` と `--dflash2-model-dir` は排他的である。
+内蔵 MTP block（`mtp.*`）を持つ対応モデルでは、競合する投機オプション（`--dflash2-model-dir` / `--dfly-dir` / `--ngram` 単独）や非対応構成がなければ起動時に自動有効化される。Qwen3.5 系の Dense はレプリカごとに単一 GPU の場合に限り自動有効化する。明示的に有効化する場合は `--mtp`、MTP だけを無効にする場合は `--no-mtp` を指定する。`--mtp` と `--dflash2-model-dir` は排他的である。
 
 - server の MTP は複数 request を同時に保持する。dense など QSA / PLE を持たない
   target は active な request の verify を 4 request / 32 行ずつの chunk にまとめて

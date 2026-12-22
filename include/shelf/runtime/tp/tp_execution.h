@@ -1,9 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/kernels/types/value_type.h>
-#include <shelf/runtime/program/program.h>
 
 #include <hip/hip_runtime.h>
 
@@ -33,45 +31,10 @@ enum class TpCombineFusion : uint8_t {
     HyperApplyRmsNorm = 3,
 };
 
-struct TpProgramSegment {
-    uint32_t dispatch_begin = 0;
-    uint32_t dispatch_end = 0;
-    uint32_t producer_end = 0;
-    TpBarrierKind barrier_after = TpBarrierKind::None;
-    ValueId combine_value{};
-    uint32_t combine_local_cols = 0;
-    TpCombineFusion fusion = TpCombineFusion::None;
-    ValueId fusion_residual{};
-    ValueId fusion_injection{};
-    ValueId fusion_output{};
-    uint32_t fusion_norm_dispatch = UINT32_MAX;
-    uint32_t producer_moe_combine_dispatch = UINT32_MAX;
-    uint32_t producer_moe_sigmoid_dispatch = UINT32_MAX;
-    ValueId argmax_output{};
-    uint32_t argmax_dispatch = UINT32_MAX;
-    bool sp_in = false;
-    bool sp_reduce_scatter = false;
-    bool sp_exit_allgather = false;
-    uint32_t sp_prefix_end = 0;
-    ValueId sp_gather_value{};
-};
-
-struct TpExecutionSchedule {
-    std::vector<TpProgramSegment> segments;
-    bool sp_enabled = false;
-
-    bool active() const noexcept { return !segments.empty(); }
-};
-
 inline uint32_t tp2_sp_split_row(uint32_t rows) noexcept {
     const uint32_t half = rows >> 1u;
     return half >= 16u ? (half & ~15u) : (half & ~1u);
 }
-
-Result<TpExecutionSchedule> build_tp_execution_schedule(
-    const PrimitiveGraph& graph,
-    const Program& program,
-    std::uint32_t tp_size = 0u);
 
 struct TpMoeCombineSource {
     bool active = false;

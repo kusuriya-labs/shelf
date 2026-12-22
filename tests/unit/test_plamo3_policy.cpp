@@ -78,7 +78,6 @@ bool verify_crc(const fs::path& dir) {
         !writer.write_header().ok() ||
         !writer.write_tensor("norm", &payload, sizeof(payload)).ok() || !writer.finish().ok())
         return false;
-    unsetenv("SHELF_ARENA_VMM");
     auto arena = shelf::gpu::GpuArena::create(0, sizeof(payload));
     if (!arena.ok()) return false;
     for (bool verify : {true, false}) {

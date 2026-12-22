@@ -342,7 +342,6 @@ set(SHELF_ARCH_KERNEL_SOURCES
     src/shelf/kernels/arch/hyper_connection/hyper_connection.hip
     src/shelf/kernels/arch/hyper_connection/mean_streams.hip
     src/shelf/kernels/arch/hyper_connection/repeat_streams.hip
-    src/shelf/kernels/arch/looped_qwen/looped_qwen.hip
     src/shelf/kernels/arch/mtp/mtp_batch_ops.hip
     src/shelf/kernels/arch/ple/ple.hip
     src/shelf/kernels/arch/ple/ple_conv.hip
@@ -406,10 +405,7 @@ add_library(shelf_runtime STATIC
     src/shelf/runtime/continuous_batcher.cpp
     src/shelf/runtime/prefix_cache.cpp
     src/shelf/runtime/kv_tier_adapter.cpp
-    src/shelf/runtime/graph/primitive_graph.cpp
     src/shelf/runtime/stream_bridge.cpp
-    src/shelf/runtime/program/program.cpp
-    src/shelf/runtime/program/program_pass.cpp
     src/shelf/runtime/tp/parallel_topology.cpp
     src/shelf/runtime/tp/sequence_mirrors.cpp
     src/shelf/runtime/tp/tensor_parallel.cpp
@@ -552,25 +548,20 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/launch_boundary.hip
     src/shelf/inference/execution/launch_boundary_fast.hip
     src/shelf/inference/execution/launch_final_rotate.hip
-    src/shelf/inference/execution/elementwise_dispatch.hip
+    src/shelf/inference/execution/execution_context.hip
     src/shelf/inference/execution/gemm_lt.hip
     src/shelf/inference/execution/fp8_ptpc_dispatch.hip
-    src/shelf/inference/execution/embedding_dispatch.hip
     src/shelf/inference/execution/gdn_conv_dispatch.hip
     src/shelf/inference/execution/gdn_recurrence_dispatch.hip
     src/shelf/inference/execution/kv_append_dispatch.hip
     src/shelf/inference/execution/moe_dispatch.hip
     src/shelf/inference/execution/hyper_connection_dispatch.hip
-    src/shelf/inference/execution/looped_qwen_dispatch.hip
     src/shelf/inference/execution/ple_dispatch.hip
     src/shelf/inference/execution/qsa_dispatch.hip
-    src/shelf/inference/execution/l2_normalize_dispatch.hip
     src/shelf/inference/execution/optimized_dispatch.hip
     src/shelf/inference/execution/paged_attention_dispatch.hip
     src/shelf/inference/execution/physical_launch.hip
-    src/shelf/inference/execution/program_executor.hip
     src/shelf/inference/execution/weight_slot_validation.cpp
-    src/shelf/inference/execution/rope_dispatch.hip
     src/shelf/inference/execution/sampling_dispatch.hip
 )
 target_compile_features(shelf_inference_execution PRIVATE cxx_std_20)
@@ -592,8 +583,6 @@ set(
     src/shelf/models/qwen35/weights/tensor_parallel_plan.cpp
     src/shelf/models/qwen35/model/tensor_parallel_context.cpp
     src/shelf/models/qwen35/model/qwen35_model.cpp
-    src/shelf/models/qwen35/model/looped_adapter.cpp
-    src/shelf/models/qwen35/model/lower_to_primitives.cpp
 )
 
 # Family-neutral model connection layer: the checkpoint identity gate and the Graph
@@ -602,7 +591,6 @@ add_library(shelf_model_common STATIC
     src/shelf/models/common/model_identity.cpp
     src/shelf/models/common/rope_profile.cpp
     src/shelf/models/common/weight_slot.cpp
-    src/shelf/models/common/looped_adapter_io.cpp
     src/shelf/models/common/tensor_partition.cpp
 )
 target_compile_features(shelf_model_common PRIVATE cxx_std_20)
@@ -639,14 +627,10 @@ set(
     SHELF_QWEN4_SOURCES
     src/shelf/models/qwen4/model/config.cpp
     src/shelf/models/qwen4/model/tensor_parallel_context.cpp
-    src/shelf/models/qwen4/hyper_connection/lowering.cpp
     src/shelf/models/qwen4/ple/input.cpp
-    src/shelf/models/qwen4/ple/lowering.cpp
     src/shelf/models/qwen4/ple/table.cpp
     src/shelf/models/qwen4/model/ple_geometry.cpp
-    src/shelf/models/qwen4/model/layer_lowering.cpp
-    src/shelf/models/qwen4/model/qsa_lowering.cpp
-    src/shelf/models/qwen4/model/lower_to_primitives.cpp
+    src/shelf/models/qwen4/model/direct_forward.hip
     src/shelf/models/qwen4/model/executor_footprint.cpp
     src/shelf/models/qwen4/model/megakernel_eligibility.cpp
     src/shelf/models/qwen4/model/megakernel_dispatch.hip
@@ -657,10 +641,8 @@ set(
     src/shelf/models/qwen4/model/mcu_worker_images.cpp
     src/shelf/models/qwen4/exp/megakernel_dispatch.hip
     src/shelf/models/qwen4/moe/config.cpp
-    src/shelf/models/qwen4/moe/moe_lowering.cpp
     src/shelf/models/qwen4/moe/expert_residency.cpp
     src/shelf/models/qwen4/exp/model.cpp
-    src/shelf/models/qwen4/exp/looped_adapter.cpp
     src/shelf/models/qwen4/exp/load.cpp
     src/shelf/models/qwen4/exp/executor_definition.cpp
     src/shelf/models/qwen4/exp/tp_rank_model.cpp
@@ -668,7 +650,6 @@ set(
     src/shelf/models/qwen4/moe/executor_definition.cpp
     src/shelf/models/qwen4/moe/load.cpp
     src/shelf/models/qwen4/moe/tp_rank_model.cpp
-    src/shelf/models/qwen4/runner.hip
     src/shelf/models/qwen4/clef/clef_head_config.cpp
     src/shelf/models/qwen4/clef/clef_head_weights.cpp
     src/shelf/models/qwen4/clef/clef_head_cpu.cpp
@@ -823,7 +804,6 @@ add_library(shelf_models STATIC
     src/shelf/models/hunyuan_dense/kernels/decode.hip
     src/shelf/models/hunyuan_dense/model/executor_definition.cpp
     src/shelf/models/hunyuan_dense/weights/model_weights.cpp
-    src/shelf/models/hunyuan_dense/runner.hip
     src/shelf/models/muse_glimmer/model/config.cpp
     src/shelf/models/muse_glimmer/model/direct_forward.hip
     src/shelf/models/muse_glimmer/model/executor_definition.cpp
@@ -834,7 +814,6 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip
     src/shelf/models/muse_glimmer/kernels/sparse_attention.hip
     src/shelf/models/muse_glimmer/weights/model_weights.cpp
-    src/shelf/models/muse_glimmer/runner.hip
     src/shelf/models/muse_glimmer/vision/vision_weights.cpp
     src/shelf/models/muse_glimmer/vision/vision_encoder.hip
     src/shelf/models/plamo3/model/config.cpp
@@ -843,8 +822,6 @@ add_library(shelf_models STATIC
     src/shelf/models/plamo3/kernels/megakernel.hip
     src/shelf/models/plamo3/model/executor_definition.cpp
     src/shelf/models/plamo3/weights/model_weights.cpp
-    src/shelf/models/plamo3/runner.hip
-    src/shelf/models/qwen35/runner.hip
     src/shelf/models/model_classification.cpp
     src/shelf/models/model_descriptor.cpp
     src/shelf/models/loaded_model.cpp
@@ -903,6 +880,7 @@ target_compile_options(shelf_mtp PRIVATE -Wall -Wextra -Wpedantic -Werror=return
 shelf_set_hip_archs(shelf_mtp)
 
 add_library(shelf_qwen35_runtime STATIC
+    src/shelf/models/qwen35/model/direct_forward.hip
     src/shelf/models/qwen35/model/executor_definition.cpp
     src/shelf/models/qwen35/weights/tp_rank_model.cpp
 )
@@ -914,7 +892,8 @@ target_compile_options(shelf_qwen35_runtime PRIVATE -Wall -Wextra -Wpedantic -We
 shelf_set_hip_archs(shelf_qwen35_runtime)
 if(SHELF_HIP_GRAPH)
     set_source_files_properties(
-        src/shelf/inference/execution/program_executor.hip
+        src/shelf/inference/execution/direct_ops.hip
+        src/shelf/inference/execution/execution_context.hip
         src/shelf/runtime/dflash2/executor.hip
         src/shelf/runtime/tp/hip_peer_tp_transport.hip
         src/shelf/runtime/executor.hip

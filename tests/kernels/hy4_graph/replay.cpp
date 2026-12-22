@@ -26,9 +26,7 @@ void check_sliding_chunks(Residency &gpu) {
     }
 }
 
-std::vector<Output> run(Residency &gpu, bool graphs) {
-    setenv("SHELF_HY4_GRAPH", graphs ? "1" : "0", 1);
-    setenv("SHELF_HY4_DRAFT_GRAPH", graphs ? "1" : "0", 1);
+std::vector<Output> run(Residency &gpu) {
     reset_history(gpu);
     Target target(gpu, 0.8f, 42, 0, 1);
     target.history.assign(7, 120000);
@@ -76,8 +74,6 @@ void check_capture_failure(Residency &gpu) {
     const int keep = std::min(3, block_rows);
     std::vector<int> expected_ids, expected_draft;
     for (bool inject : {false, true}) {
-        setenv("SHELF_HY4_GRAPH", inject ? "1" : "0", 1);
-        setenv("SHELF_HY4_DRAFT_GRAPH", inject ? "1" : "0", 1);
         reset_history(gpu);
         Target target(gpu, 0.f, 177, 0, 1.f);
         target.history.assign(2047, 120000);
@@ -108,17 +104,15 @@ void compare(const Path &body, const Path &draft, int ranks) {
     auto verify_run = [&](int k) {
         gpu.draft_tokens = k;
         auto target_before = gpu.target_replays, draft_before = gpu.draft_replays;
-        auto eager = run(gpu, false);
-        if (gpu.target_replays != target_before || gpu.draft_replays != draft_before)
-            throw std::runtime_error("無効化した Graph が起動しました");
-        auto graph = run(gpu, true);
-        for (size_t i = 0; i < eager.size(); ++i) {
-            if (eager[i].ids != graph[i].ids || eager[i].state != graph[i].state || !same_bits(eager[i].target_probs, graph[i].target_probs))
+        auto run1 = run(gpu);
+        auto run2 = run(gpu);
+        for (size_t i = 0; i < run1.size(); ++i) {
+            if (run1[i].ids != run2[i].ids || run1[i].state != run2[i].state || !same_bits(run1[i].target_probs, run2[i].target_probs))
                 throw std::runtime_error("Target の照合失敗: k=" + std::to_string(k) + " step=" + std::to_string(i));
-            if (eager[i].draft != graph[i].draft || !same_bits(eager[i].draft_probs, graph[i].draft_probs))
+            if (run1[i].draft != run2[i].draft || !same_bits(run1[i].draft_probs, run2[i].draft_probs))
                 throw std::runtime_error("DFly2 の照合失敗: k=" + std::to_string(k) + " step=" + std::to_string(i));
         }
-        if (gpu.target_replays - target_before != 7 || gpu.draft_replays - draft_before != 7)
+        if (gpu.target_replays - target_before != 14 || gpu.draft_replays - draft_before != 14)
             throw std::runtime_error("Graph の replay 回数が異なります");
     };
     verify_run(gpu.draft_tokens);
@@ -130,7 +124,7 @@ void compare(const Path &body, const Path &draft, int ranks) {
         gpu.draft_tokens = default_draft_tokens;
     }
     check_capture_failure(gpu);
-    printf("ranks=%d k=%d target=7/7 draft=7/7 target_captures=4 draft_captures=2 capture_fallback=pass\n", ranks, gpu.draft_tokens);
+    printf("ranks=%d k=%d target=14/14 draft=14/14 target_captures=4 draft_captures=2 capture_fallback=pass\n", ranks, gpu.draft_tokens);
     gpu.shutdown();
 }
 

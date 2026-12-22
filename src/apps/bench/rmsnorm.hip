@@ -1,14 +1,12 @@
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/core/gpu/cleanup.h>
-#include <shelf/runtime/program/program.h>
-#include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/runtime/graph/primitive_node.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
 #include <shelf/inference/execution/selectors/gdn_conv_selector.h>
@@ -173,49 +171,71 @@ uint32_t dtype_bytes(VD v) { return v == VD::F32 ? 4u : 2u; }
 
 std::vector<Profile> extract_actual_profiles(const std::string& model_dir, double arena_gib,
                                              int device, hipStream_t stream) {
-    std::size_t arena_bytes = (std::size_t)(arena_gib * 1024.0 * 1024.0 * 1024.0);
-    auto arena_res = shelf::gpu::GpuArena::create(device, arena_bytes);
-    if (!arena_res.ok()) return {};
-    auto arena = arena_res.release();
-    shelf::qwen35::Qwen35LoadOptions lo;
-    auto model_res = shelf::qwen35::Qwen35Model::load_from_safetensors(model_dir, arena, stream, lo);
-    if (!model_res.ok()) return {};
-    auto model = model_res.release();
-    auto lp = shelf::qwen35::lower_qwen35_to_primitives(model.text_config(), model.weights());
-    if (!lp.ok()) return {};
-    auto lowered = lp.release();
-    const auto& g = lowered.graph;
-    std::set<std::string> seen;
+    (void)arena_gib;
+    (void)device;
+    (void)stream;
+    auto cfg_res = shelf::qwen35::read_qwen35_text_config(model_dir);
+    if (!cfg_res.ok()) return {};
+    const auto& tc = cfg_res.value();
     std::vector<Profile> out;
-    for (const auto& gn : g.nodes) {
-        auto* rn = std::get_if<shelf::runtime::RmsNormNode>(&gn.node);
-        if (!rn) continue;
+    auto push_unique = [&](const Profile& p) {
+        for (const auto& e : out) {
+            if (e.input_dtype == p.input_dtype && e.output_dtype == p.output_dtype &&
+                e.weight_dtype == p.weight_dtype && e.weight_layout == p.weight_layout &&
+                e.weight_mode == p.weight_mode && e.features == p.features &&
+                e.group_size == p.group_size) {
+                return;
+            }
+        }
+        out.push_back(p);
+    };
+    if (tc.hidden_size > 0) {
         Profile p;
-        p.input_dtype = g.value_dtype(gn.inputs[0]);
-        p.output_dtype = g.value_dtype(gn.outputs[0]);
-        p.features = g.value_features(gn.inputs[0]);
-        uint32_t grp = rn->group_size;
-        p.group_size = (grp != 0 && grp <= p.features) ? grp : p.features;
-        p.weight_mode = (rn->weight_mode == shelf::runtime::RmsNormWeightMode::ONE_PLUS) ? 0u : 1u;
+        p.input_dtype = VD::BF16;
+        p.output_dtype = VD::BF16;
         p.weight_dtype = VD::BF16;
-        uint32_t w_elems = 0;
-        if (rn->parameter_index != UINT32_MAX && rn->parameter_index < lowered.parameters.size()) {
-            w_elems = (uint32_t)lowered.parameters[rn->parameter_index].elements;
-            p.weight_dtype = lowered.parameters[rn->parameter_index].dtype;
-        }
-        if (rn->parameter_index == UINT32_MAX) {
-            p.weight_layout = ::shelf::execution::RmsNormSelectorWeightLayout::None;
-        } else if (w_elems == p.features) {
-            p.weight_layout = ::shelf::execution::RmsNormSelectorWeightLayout::PerFeature;
-        } else if (w_elems == p.group_size) {
-            p.weight_layout = ::shelf::execution::RmsNormSelectorWeightLayout::PerGroup;
-        } else {
-            p.weight_layout = ::shelf::execution::RmsNormSelectorWeightLayout::None;
-        }
-        char key[128];
-        std::snprintf(key, sizeof key, "%d|%d|%d|%s|%u|%u|%u", (int)p.input_dtype, (int)p.output_dtype,
-                      (int)p.weight_dtype, layout_name(p.weight_layout), p.weight_mode, p.features, p.group_size);
-        if (seen.insert(key).second) out.push_back(p);
+        p.weight_layout = ::shelf::execution::RmsNormSelectorWeightLayout::PerFeature;
+        p.weight_mode = 0u;
+        p.features = static_cast<uint32_t>(tc.hidden_size);
+        p.group_size = p.features;
+        push_unique(p);
+    }
+    if (tc.attention_head_dim > 0 && tc.num_attention_heads > 0) {
+        Profile pq;
+        pq.input_dtype = VD::BF16;
+        pq.output_dtype = VD::F32;
+        pq.weight_dtype = VD::BF16;
+        pq.weight_layout = tc.num_attention_heads == 1
+            ? ::shelf::execution::RmsNormSelectorWeightLayout::PerFeature
+            : ::shelf::execution::RmsNormSelectorWeightLayout::PerGroup;
+        pq.weight_mode = 0u;
+        pq.features = static_cast<uint32_t>(tc.num_attention_heads * tc.attention_head_dim);
+        pq.group_size = static_cast<uint32_t>(tc.attention_head_dim);
+        push_unique(pq);
+    }
+    if (tc.attention_head_dim > 0 && tc.num_key_value_heads > 0) {
+        Profile pk;
+        pk.input_dtype = VD::BF16;
+        pk.output_dtype = VD::F32;
+        pk.weight_dtype = VD::BF16;
+        pk.weight_layout = tc.num_key_value_heads == 1
+            ? ::shelf::execution::RmsNormSelectorWeightLayout::PerFeature
+            : ::shelf::execution::RmsNormSelectorWeightLayout::PerGroup;
+        pk.weight_mode = 0u;
+        pk.features = static_cast<uint32_t>(tc.num_key_value_heads * tc.attention_head_dim);
+        pk.group_size = static_cast<uint32_t>(tc.attention_head_dim);
+        push_unique(pk);
+    }
+    if (tc.linear_value_head_dim > 0 && tc.linear_num_value_heads > 0) {
+        Profile pg;
+        pg.input_dtype = VD::F32;
+        pg.output_dtype = VD::F32;
+        pg.weight_dtype = VD::BF16;
+        pg.weight_layout = ::shelf::execution::RmsNormSelectorWeightLayout::PerGroup;
+        pg.weight_mode = 1u;
+        pg.features = static_cast<uint32_t>(tc.linear_num_value_heads * tc.linear_value_head_dim);
+        pg.group_size = static_cast<uint32_t>(tc.linear_value_head_dim);
+        push_unique(pg);
     }
     return out;
 }

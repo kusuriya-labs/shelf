@@ -2,12 +2,11 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/hyper_connection_dispatch.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/detail/common_device.h>
 #include <shelf/runtime/cvec.h>
-#include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <hip/hip_runtime.h>
 #include <unistd.h>
 #include <cmath>
@@ -311,222 +310,6 @@ void run_gpu_project_case(float scale, uint32_t stride_pad) {
     (void)hipFree(d_hyper);
 }
 
-rt::Program build_hyper_apply_rmsnorm_program(uint32_t cvec_layer) {
-    constexpr uint32_t kHc = 4u;
-    constexpr uint32_t kHidden = 2048u;
-    constexpr uint32_t kWidth = kHc * kHidden;
-    rt::PrimitiveGraph g;
-    g.grouped_row_shape = rt::GroupedRowShape{0u, 0u};
-    const rt::ValueId raw = g.alloc_value(kWidth);
-    const rt::ValueId y_in = g.alloc_value(kHidden);
-    const rt::ValueId inj = g.alloc_value(kHc);
-    g.external_inputs = {raw, y_in, inj};
-    const rt::ValueId applied = g.alloc_value(kWidth);
-    {
-        rt::HyperApplyNode n;
-        n.shape = rt::RowwiseShapeKey{kWidth};
-        n.hc = kHc;
-        n.hidden = kHidden;
-        n.cvec_layer = cvec_layer;
-        auto& node = g.add_node(rt::PrimitiveNode{n});
-        node.inputs = {raw, y_in, inj};
-        node.outputs = {applied};
-    }
-    const rt::ValueId normed = g.alloc_value(kWidth);
-    {
-        rt::RmsNormNode n;
-        n.shape = rt::RowwiseShapeKey{kWidth};
-        n.eps = 1e-6f;
-        n.group_size = kHidden;
-        n.parameter_index = 0u;
-        n.weight_mode = rt::RmsNormWeightMode::ONE_PLUS;
-        auto& node = g.add_node(rt::PrimitiveNode{n});
-        node.inputs = {applied};
-        node.outputs = {normed};
-    }
-    g.external_outputs = {applied, normed};
-    const std::vector<rt::WeightSlot> weights;
-    const rt::WeightTableView view{weights.data(), weights.size()};
-    auto built = rt::build_program(g, view, rt::RowBucket::R16,
-                                   rt::ExecutionClass::DECODE,
-                                   rt::ProgramBuildOptions{});
-    if (!built.ok()) {
-        std::printf("FAIL build_program: %s\n", built.status().message().c_str());
-        std::exit(1);
-    }
-    return built.release();
-}
-
-void test_hyper_apply_rmsnorm_fusion_bypass(const shelf::cvec::CvecHostTable& filtered) {
-    constexpr uint32_t kHc = 4u;
-    constexpr uint32_t kHidden = 2048u;
-    constexpr uint32_t kWidth = kHc * kHidden;
-    constexpr uint32_t kRows = 4u;
-    constexpr uint32_t kBucketRows = 16u;
-    constexpr float kEps = 1e-6f;
-
-    const rt::Program prog_active = build_hyper_apply_rmsnorm_program(12u);
-    const rt::Program prog_inactive = build_hyper_apply_rmsnorm_program(15u);
-
-    std::vector<shelf::bf16_t> h_raw(static_cast<size_t>(kBucketRows) * kWidth);
-    std::vector<shelf::bf16_t> h_y(static_cast<size_t>(kBucketRows) * kHidden);
-    std::vector<shelf::bf16_t> h_inj(static_cast<size_t>(kBucketRows) * kHc);
-    std::vector<shelf::bf16_t> h_w(kWidth);
-    for (size_t i = 0; i < h_raw.size(); ++i) {
-        h_raw[i] = f32_to_bf16(std::sin(static_cast<float>(i) * 0.011f) * 1.5f);
-    }
-    for (size_t i = 0; i < h_y.size(); ++i) {
-        h_y[i] = f32_to_bf16(std::cos(static_cast<float>(i) * 0.017f) * 0.75f);
-    }
-    for (size_t i = 0; i < h_inj.size(); ++i) {
-        h_inj[i] = f32_to_bf16(0.25f + 0.1f * static_cast<float>(i % kHc));
-    }
-    for (size_t i = 0; i < h_w.size(); ++i) {
-        h_w[i] = f32_to_bf16(std::sin(static_cast<float>(i) * 0.005f) * 0.2f);
-    }
-
-    shelf::bf16_t* d_raw = nullptr;
-    shelf::bf16_t* d_y = nullptr;
-    shelf::bf16_t* d_inj = nullptr;
-    shelf::bf16_t* d_w = nullptr;
-    shelf::bf16_t* d_apply = nullptr;
-    shelf::bf16_t* d_norm = nullptr;
-    uint8_t* d_ws = nullptr;
-    uint32_t* d_err = nullptr;
-    rt::StaticParameterSlot* d_params = nullptr;
-    const size_t ws_bytes = prog_active.workspace.total_bytes > 0u ? prog_active.workspace.total_bytes : 256u;
-    check(hipMalloc(&d_raw, h_raw.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc raw");
-    check(hipMalloc(&d_y, h_y.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc y");
-    check(hipMalloc(&d_inj, h_inj.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc inj");
-    check(hipMalloc(&d_w, h_w.size() * sizeof(shelf::bf16_t)) == hipSuccess, "malloc w");
-    check(hipMalloc(&d_apply, static_cast<size_t>(kBucketRows) * kWidth * sizeof(shelf::bf16_t)) == hipSuccess, "malloc apply");
-    check(hipMalloc(&d_norm, static_cast<size_t>(kBucketRows) * kWidth * sizeof(shelf::bf16_t)) == hipSuccess, "malloc norm");
-    check(hipMalloc(&d_ws, ws_bytes) == hipSuccess, "malloc ws");
-    check(hipMalloc(&d_err, sizeof(uint32_t)) == hipSuccess, "malloc err");
-    check(hipMalloc(&d_params, sizeof(rt::StaticParameterSlot)) == hipSuccess, "malloc params");
-
-    check(hipMemcpy(d_raw, h_raw.data(), h_raw.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "h2d raw");
-    check(hipMemcpy(d_y, h_y.data(), h_y.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "h2d y");
-    check(hipMemcpy(d_inj, h_inj.data(), h_inj.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "h2d inj");
-    check(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess, "h2d w");
-
-    rt::StaticParameterSlot param_slot{};
-    param_slot.device_ptr = d_w;
-    param_slot.elements = kWidth;
-    param_slot.dtype = rt::ValueDType::BF16;
-    check(hipMemcpy(d_params, &param_slot, sizeof(param_slot), hipMemcpyHostToDevice) == hipSuccess, "h2d params");
-
-    shelf::cvec::CvecDeviceTable dev_table;
-    check(shelf::cvec::upload_device_table_from(filtered, dev_table, 0).ok(), "upload table for bypass test");
-
-    hipStream_t stream = nullptr;
-    check(hipStreamCreate(&stream) == hipSuccess, "stream create");
-
-    const void* inputs[3] = {d_raw, d_y, d_inj};
-    void* outputs[2] = {d_apply, d_norm};
-    ex::HostExecutionContext ctx{};
-    ctx.host_parameters = &param_slot;
-    ctx.parameters = d_params;
-    ctx.host_parameter_count = 1u;
-    ctx.parameter_count = 1u;
-    ctx.workspace = d_ws;
-    ctx.workspace_bytes = prog_active.workspace.total_bytes;
-    ctx.error_word = d_err;
-    ctx.actual_rows = kRows;
-    ctx.bucket_m = kBucketRows;
-    ctx.external_inputs = inputs;
-    ctx.external_input_count = 3u;
-    ctx.external_outputs = outputs;
-    ctx.external_output_count = 2u;
-
-    {
-        ctx.cvec = {};
-        auto res = ex::try_launch_hyper_apply_rmsnorm(prog_active, 0u, 2u, ctx, stream);
-        check(res.ok() && res.value().kind == ex::OptimizedLaunchKind::Launched &&
-                  res.value().dispatch_count == 2u,
-              "cvec off allows fused hyper_apply_rmsnorm launch");
-    }
-
-    {
-        ctx.cvec = dev_table.view();
-        auto res = ex::try_launch_hyper_apply_rmsnorm(prog_inactive, 0u, 2u, ctx, stream);
-        check(res.ok() && res.value().kind == ex::OptimizedLaunchKind::Launched &&
-                  res.value().dispatch_count == 2u,
-              "cvec inactive layer allows fused hyper_apply_rmsnorm launch");
-    }
-
-    {
-        ctx.cvec = dev_table.view();
-        auto res = ex::try_launch_hyper_apply_rmsnorm(prog_active, 0u, 2u, ctx, stream);
-        check(res.ok() && res.value().kind == ex::OptimizedLaunchKind::NotApplicable,
-              "cvec active layer bypasses fused hyper_apply_rmsnorm");
-
-        ex::perf_stats_reset();
-        const shelf::Status st = ex::execute_program(prog_active, ctx, stream);
-        check(st.ok(), "execute_program with active cvec succeeds");
-        check(hipStreamSynchronize(stream) == hipSuccess, "sync active cvec program");
-        check(ex::perf_stats_instance().physical_kernel_launches == 3u,
-              "active cvec program runs 3 unfused launches (apply + cvec + rmsnorm)");
-
-        const size_t elems = static_cast<size_t>(kRows) * kWidth;
-        std::vector<shelf::bf16_t> got_apply(elems);
-        std::vector<shelf::bf16_t> got_norm(elems);
-        check(hipMemcpy(got_apply.data(), d_apply, elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess,
-              "d2h apply");
-        check(hipMemcpy(got_norm.data(), d_norm, elems * sizeof(shelf::bf16_t), hipMemcpyDeviceToHost) == hipSuccess,
-              "d2h norm");
-
-        const float* dir12 = filtered.dirs.data() + static_cast<size_t>(12u) * kHidden;
-        const float scale12 = filtered.scales[12u];
-        float max_apply_err = 0.0f;
-        float max_norm_err = 0.0f;
-        for (uint32_t r = 0u; r < kRows; ++r) {
-            for (uint32_t h = 0u; h < kHc; ++h) {
-                std::vector<float> applied_f(kHidden);
-                float dot = 0.0f;
-                const float inj_v = bf16_to_f32(h_inj[static_cast<size_t>(r) * kHc + h]);
-                for (uint32_t i = 0u; i < kHidden; ++i) {
-                    const size_t idx = static_cast<size_t>(r) * kWidth + static_cast<size_t>(h) * kHidden + i;
-                    const float a = bf16_to_f32(h_raw[idx]) +
-                                    bf16_to_f32(h_y[static_cast<size_t>(r) * kHidden + i]) * inj_v;
-                    const float abf = bf16_to_f32(f32_to_bf16(a));
-                    applied_f[i] = abf;
-                    dot += abf * dir12[i];
-                }
-                double ss = 0.0;
-                std::vector<float> proj_f(kHidden);
-                for (uint32_t i = 0u; i < kHidden; ++i) {
-                    const size_t idx = static_cast<size_t>(r) * kWidth + static_cast<size_t>(h) * kHidden + i;
-                    const float p = bf16_to_f32(f32_to_bf16(applied_f[i] - scale12 * dot * dir12[i]));
-                    proj_f[i] = p;
-                    max_apply_err = std::fmax(max_apply_err, std::fabs(bf16_to_f32(got_apply[idx]) - p));
-                    ss += static_cast<double>(p) * static_cast<double>(p);
-                }
-                const float inv_rms = static_cast<float>(1.0 / std::sqrt(ss / static_cast<double>(kHidden) + kEps));
-                for (uint32_t i = 0u; i < kHidden; ++i) {
-                    const size_t idx = static_cast<size_t>(r) * kWidth + static_cast<size_t>(h) * kHidden + i;
-                    const float w = 1.0f + bf16_to_f32(h_w[static_cast<size_t>(h) * kHidden + i]);
-                    const float ref_n = bf16_to_f32(f32_to_bf16(proj_f[i] * inv_rms * w));
-                    max_norm_err = std::fmax(max_norm_err, std::fabs(bf16_to_f32(got_norm[idx]) - ref_n));
-                }
-            }
-        }
-        check(max_apply_err < 0.05f, "bypassed hyper_apply+cvec matches CPU reference");
-        check(max_norm_err < 0.05f, "post-cvec rmsnorm matches CPU reference");
-    }
-
-    (void)hipStreamDestroy(stream);
-    (void)hipFree(d_params);
-    (void)hipFree(d_err);
-    (void)hipFree(d_ws);
-    (void)hipFree(d_norm);
-    (void)hipFree(d_apply);
-    (void)hipFree(d_w);
-    (void)hipFree(d_inj);
-    (void)hipFree(d_y);
-    (void)hipFree(d_raw);
-}
-
 }
 
 
@@ -779,7 +562,6 @@ int main() {
     test_device_table_lifecycle(filtered, full);
     run_gpu_project_case(1.0f, 0u);
     run_gpu_project_case(0.5f, 64u);
-    test_hyper_apply_rmsnorm_fusion_bypass(filtered);
     test_megakernel_in_regs_helper(false);
     test_megakernel_in_regs_helper(true);
     if (g_failures != 0) {

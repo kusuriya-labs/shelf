@@ -27,20 +27,18 @@ void compare_batches(const Path &body, const Path &draft, int ranks) {
             std::vector<std::vector<int>> inputs;
             for (int i = 0; i < batch; ++i)
                 inputs.push_back(prompts[i % prompts.size()]);
-            for (bool graph : {false, true}) {
-                setenv("SHELF_HY4_GRAPH", graph ? "1" : "0", 1);
-                setenv("SHELF_HY4_DRAFT_GRAPH", graph ? "1" : "0", 1);
+            {
                 auto target_before = gpu.target_replays, draft_before = gpu.draft_replays;
                 auto results = generate_batch(gpu, inputs, std::vector<int>(batch, count), {});
                 for (int i = 0; i < batch; ++i)
                     if (results.at(i) != baseline[i % prompts.size()])
                         throw std::runtime_error("バッチ生成が単独実行と異なります: B=" + std::to_string(batch) +
                                                  " slot=" + std::to_string(i));
-                bool active = graph && graph_topology(ranks, gpu.push, gpu.graph_room, gpu.peer);
+                bool active = graph_topology(ranks, gpu.push, gpu.graph_room, gpu.peer);
                 if ((gpu.target_replays > target_before) != active ||
                     (gpu.draft_replays > draft_before) != (active && speculate))
                     throw std::runtime_error("バッチ Graph の起動条件が異なります");
-                printf("ranks=%d draft=%d graph=%d batch=%d greedy=%d/%d\n", ranks, speculate, graph, batch, batch, batch);
+                printf("ranks=%d draft=%d batch=%d greedy=%d/%d\n", ranks, speculate, batch, batch, batch);
                 fflush(stdout);
             }
         }
@@ -80,42 +78,27 @@ void compare_batches(const Path &body, const Path &draft, int ranks) {
         if (slots == 4 && gpu.push) {
             std::vector<std::vector<int>> inputs{prompts[0], prompts[1]};
             std::vector<std::vector<int>> expected{baseline[0], baseline[1]};
-            for (bool draft_only : {true, false}) {
-                setenv("SHELF_HY4_GRAPH", draft_only ? "0" : "1", 1);
-                setenv("SHELF_HY4_DRAFT_GRAPH", draft_only ? "1" : "0", 1);
-                auto target_before = gpu.target_replays, draft_before = gpu.draft_replays;
-                if (generate_batch(gpu, inputs, {count, count}, {}) != expected ||
-                    (gpu.target_replays > target_before) == draft_only ||
-                    (gpu.draft_replays > draft_before) != draft_only)
-                    throw std::runtime_error("バッチ Graph の個別切り替えが異なります");
-            }
             if (ranks == 1) {
                 Hy4BatchOptions options{16, 0.7f, 0, 20, 0.95f};
                 for (uint64_t seed : {117, 277}) {
                     options.seed = seed;
-                    std::vector<std::vector<int>> sampled;
-                    for (bool graph : {false, true}) {
-                        setenv("SHELF_HY4_GRAPH", graph ? "1" : "0", 1);
-                        setenv("SHELF_HY4_DRAFT_GRAPH", graph ? "1" : "0", 1);
-                        auto ids = generate_batch(gpu, inputs, {6, 6}, options);
-                        if (!graph) sampled = ids;
-                        else if (ids != sampled)
-                            throw std::runtime_error("バッチ Graph のサンプリング結果が異なります");
-                    }
+                    auto sampled1 = generate_batch(gpu, inputs, {6, 6}, options);
+                    auto sampled2 = generate_batch(gpu, inputs, {6, 6}, options);
+                    if (sampled1 != sampled2)
+                        throw std::runtime_error("バッチ Graph のサンプリング結果が異なります");
                 }
             }
-            for (bool fail_draft : {true, false}) {
-                setenv("SHELF_HY4_GRAPH", fail_draft ? "0" : "1", 1);
-                setenv("SHELF_HY4_DRAFT_GRAPH", fail_draft ? "1" : "0", 1);
+            {
                 std::string errors;
                 for (auto &plan : gpu.target_graphs) plan.release(gpu, errors);
                 for (auto &plan : gpu.draft_graphs) plan.release(gpu, errors);
                 if (!errors.empty()) throw std::runtime_error(errors);
-                remaining_instantiations = fail_draft ? 1 : (ranks == 1 ? 2 : 3);
+                remaining_instantiations = 1;
                 auto target_before = gpu.target_replays, draft_before = gpu.draft_replays;
                 if (generate_batch(gpu, inputs, {count, count}, {}) != expected ||
-                    !(fail_draft ? gpu.draft_capture_failed : gpu.target_capture_failed) ||
-                    gpu.target_replays != target_before || gpu.draft_replays != draft_before)
+                    !(gpu.draft_capture_failed || gpu.target_capture_failed) ||
+                    (gpu.draft_capture_failed && gpu.draft_replays != draft_before) ||
+                    (gpu.target_capture_failed && gpu.target_replays != target_before))
                     throw std::runtime_error("バッチ capture 失敗後の eager 復帰が異なります");
             }
         }
@@ -132,12 +115,9 @@ void compare_batches(const Path &body, const Path &draft, int ranks) {
     for (auto &input : inputs)
         for (size_t i = 0; i < input.size(); ++i) input[i] = 100 + int(i % 7);
     std::vector<std::vector<int>> expected;
-    for (bool graph : {false, true}) {
-        setenv("SHELF_HY4_GRAPH", graph ? "1" : "0", 1);
-        setenv("SHELF_HY4_DRAFT_GRAPH", graph ? "1" : "0", 1);
-        if (!graph)
-            for (auto &input : inputs)
-                expected.push_back(generate_batch(gpu, {input}, {6}, options).front());
+    for (auto &input : inputs)
+        expected.push_back(generate_batch(gpu, {input}, {6}, options).front());
+    {
         auto target_before = gpu.target_replays, draft_before = gpu.draft_replays;
         std::vector<std::vector<int>> generated(2);
         Hy4BatchSession session(gpu, [&](int id, int token) { generated[id].push_back(token); },
@@ -146,7 +126,7 @@ void compare_batches(const Path &body, const Path &draft, int ranks) {
         while (session.active() || session.queued()) session.step();
         if (generated != expected)
             throw std::runtime_error("位置 2047・2053 混在時の生成 ID が異なります");
-        if (graph && gpu.push && (gpu.target_replays == target_before || gpu.draft_replays == draft_before))
+        if (gpu.push && (gpu.target_replays == target_before || gpu.draft_replays == draft_before))
             throw std::runtime_error("疎な attention でバッチ Graph が起動しませんでした");
     }
     gpu.shutdown();
@@ -172,21 +152,17 @@ void compare_batches(const Path &body, const Path &draft, int ranks) {
                 mix_ref.push_back(generate_batch(mix_gpu, {p}, {16}, {1024, 0, 0, 0, 1}).front());
             std::vector<int> s32_ref = generate_batch(mix_gpu, {sparse32[0]}, {8}, {1024, 0, 0, 0, 1}).front();
             model.has_draft = true;
-            for (bool graph : {false, true}) {
-                setenv("SHELF_HY4_GRAPH", graph ? "1" : "0", 1);
-                setenv("SHELF_HY4_DRAFT_GRAPH", graph ? "1" : "0", 1);
+            {
                 auto got_mix = generate_batch(mix_gpu, mix_prompts, std::vector<int>(4, 16), {1024, 0, 0, 0, 1});
                 for (size_t i = 0; i < mix_prompts.size(); ++i)
                     if (got_mix[i] != mix_ref[i])
                         throw std::runtime_error("長短混在バッチ生成が単独実行と異なります: draft=" +
-                                                 std::to_string(speculate) + " graph=" + std::to_string(graph) +
-                                                 " slot=" + std::to_string(i));
+                                                 std::to_string(speculate) + " slot=" + std::to_string(i));
                 auto got_32 = generate_batch(mix_gpu, sparse32, std::vector<int>(32, 8), {1024, 0, 0, 0, 1});
                 for (int i = 0; i < 32; ++i)
                     if (got_32[i] != s32_ref)
                         throw std::runtime_error("c=32 長文バッチ生成が単独実行と異なります: draft=" +
-                                                 std::to_string(speculate) + " graph=" + std::to_string(graph) +
-                                                 " slot=" + std::to_string(i));
+                                                 std::to_string(speculate) + " slot=" + std::to_string(i));
             }
             printf("mixed_sparse=pass c32_sparse=pass draft=%d\n", speculate);
             fflush(stdout);

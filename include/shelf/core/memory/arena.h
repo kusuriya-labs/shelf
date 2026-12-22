@@ -13,12 +13,6 @@ namespace gpu {
 
 class GpuArena {
 public:
-    struct VmmMapping {
-        std::size_t offset = 0;
-        std::size_t bytes = 0;
-        hipMemGenericAllocationHandle_t handle{};
-    };
-
     static Result<GpuArena> create(int physical_device, std::size_t capacity_bytes);
 
     ~GpuArena() noexcept;
@@ -38,7 +32,6 @@ public:
     std::size_t capacity() const noexcept { return capacity_; }
     std::size_t used() const noexcept { return offset_; }
     std::size_t committed() const noexcept { return committed_bytes_; }
-    bool is_vmm() const noexcept { return vmm_; }
 
     static DeviceAllocationView make_view(void* data, std::size_t bytes, int physical_device) noexcept;
 
@@ -47,7 +40,6 @@ public:
  private:
     GpuArena() = default;
 
-    Status ensure_committed(std::size_t required_end);
     void release_noexcept();
 
     int device_ = -1;
@@ -55,13 +47,7 @@ public:
     std::size_t capacity_ = 0;
     std::size_t offset_ = 0;
     bool shutdown_ = false;
-    bool vmm_ = false;
-    std::size_t reserved_bytes_ = 0;
     std::size_t committed_bytes_ = 0;
-    std::size_t minimum_granularity_ = 0;
-    std::size_t recommended_granularity_ = 0;
-    std::size_t commit_quantum_ = 0;
-    std::vector<VmmMapping> mappings_;
 };
 
 class ArenaSet {

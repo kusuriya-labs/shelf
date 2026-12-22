@@ -1,7 +1,10 @@
 #include <shelf/inference/execution/direct_ops.h>
+#include <shelf/core/gpu/cleanup.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/exl3_dispatch_decision.h>
 #include <shelf/inference/execution/physical_launch.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/fused/silu_scale.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
@@ -10,6 +13,8 @@
 #include <shelf/kernels/optimized/l2_normalize.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/output_gather.h>
+#include <shelf/runtime/tp/tp_argmax.h>
+#include <hip/hip_bf16.h>
 #include <algorithm>
 
 namespace shelf::execution {
@@ -23,6 +28,44 @@ using ::shelf::runtime::WeightSlot;
 
 uint32_t align16_rows(uint32_t rows) noexcept {
     return (rows + 15u) & ~15u;
+}
+
+__global__ void residual_add_f32_bf16_to_bf16_kernel(
+    const float* a, uint32_t a_stride,
+    const __hip_bfloat16* b, uint32_t b_stride,
+    __hip_bfloat16* out, uint32_t out_stride,
+    uint32_t rows, uint32_t features) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t total = static_cast<uint64_t>(rows) * features;
+    if (idx >= total) return;
+    const uint32_t r = static_cast<uint32_t>(idx / features);
+    const uint32_t c = static_cast<uint32_t>(idx % features);
+    out[static_cast<uint64_t>(r) * out_stride + c] =
+        __float2bfloat16(a[static_cast<uint64_t>(r) * a_stride + c] +
+                         __bfloat162float(b[static_cast<uint64_t>(r) * b_stride + c]));
+}
+
+Status direct_residual_add_f32_bf16_to_bf16(
+    const float* a, uint32_t a_stride,
+    const ::shelf::bf16_t* b, uint32_t b_stride,
+    ::shelf::bf16_t* out, uint32_t out_stride,
+    uint32_t rows, uint32_t features, hipStream_t stream) {
+    if (rows == 0u || features == 0u) return Status::make_ok();
+    const uint64_t total = static_cast<uint64_t>(rows) * features;
+    const uint32_t blocks = static_cast<uint32_t>((total + 255u) / 256u);
+    residual_add_f32_bf16_to_bf16_kernel<<<blocks, 256u, 0, stream>>>(
+        a, a_stride,
+        reinterpret_cast<const __hip_bfloat16*>(b), b_stride,
+        reinterpret_cast<__hip_bfloat16*>(out), out_stride,
+        rows, features);
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        return Status::hip_error("direct residual add f32+bf16", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    record_physical_launch(1);
+    record_optimized_op();
+    return Status::make_ok();
 }
 
 }
@@ -680,6 +723,9 @@ Status direct_linear(
                 ctx, stream, options.exl3_swiglu, options.exl3_gdn, options.exl3_attn,
                 options.boundary_deferred, options.final_producer, options.output_slot);
             if (!res.ok()) return res.status();
+            if (res.value().kind != OptimizedLaunchKind::Launched) {
+                return Status::invalid_state("direct linear exl3: kernel declined", __FILE__, __LINE__);
+            }
             return Status::make_ok();
         }
         case WeightFormat::Fp8Block128: {
@@ -911,6 +957,629 @@ Status direct_exl3_rb32_gemm_prequantized(
     record_physical_launch(1u);
     record_optimized_op();
     return Status::make_ok();
+}
+
+bool direct_tp_greedy_argmax_allowed(const HostExecutionContext& ctx) noexcept {
+    if (!ctx.sampled_ids_only) return false;
+    if (ctx.actual_outputs == 0u || ctx.staged_requests == nullptr ||
+        ctx.staged_request_count == 0u) {
+        return false;
+    }
+    if (ctx.has_presence_penalty || ::shelf::runtime::logit_bias_enabled() ||
+        ::shelf::runtime::ja_langmix_guard_enabled()) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
+        const auto& req = ctx.staged_requests[i];
+        if (req.output_count == 0u) continue;
+        const auto& sampling = req.sampling;
+        if (sampling.mode != 1u || sampling.reserved[1] != 0u) return false;
+        ::shelf::runtime::TpGreedyProbe probe;
+        probe.temperature = sampling.temperature;
+        probe.top_p = sampling.top_p;
+        probe.min_p = sampling.min_p;
+        probe.presence_penalty = ctx.has_presence_penalty ? 1.0f : 0.0f;
+        probe.top_k = sampling.top_k;
+        probe.has_token_bitmask = sampling.token_bitmask != nullptr;
+        if (!::shelf::runtime::tp_greedy_argmax_eligible(probe)) return false;
+    }
+    return true;
+}
+
+Status DirectTpSession::arm_peer_write(std::size_t bytes, hipStream_t stream) {
+    disarm_peer_write();
+    if (barrier == nullptr || bytes == 0u) return Status::make_ok();
+    void* peer = nullptr;
+    Status st = ctx.capturing_graph
+        ? barrier->peer_write_target_graph(rank, bytes, tp_inbox_steps & 1u, peer)
+        : barrier->peer_write_target(rank, bytes, stream, peer);
+    if (!st.ok()) return st;
+    if (peer != nullptr) {
+        ctx.tp_peer_value = kDirectTpPeerSlot;
+        ctx.tp_peer_out = peer;
+        ctx.tp_peer_armed = true;
+        ctx.tp_peer_written = false;
+    }
+    return Status::make_ok();
+}
+
+void DirectTpSession::disarm_peer_write() noexcept {
+    ctx.tp_peer_armed = false;
+    ctx.tp_peer_out = nullptr;
+    ctx.tp_peer_written = false;
+    ctx.tp_peer_value = 0u;
+}
+
+Status DirectTpSession::allreduce_sum(const ::shelf::runtime::TpSumTarget& target, hipStream_t stream) {
+    if (barrier == nullptr) {
+        disarm_peer_write();
+        return Status::make_ok();
+    }
+    const bool peer_written = ctx.tp_peer_armed && ctx.tp_peer_written;
+    disarm_peer_write();
+    if (ctx.capturing_graph) {
+        const uint32_t barrier_idx = tp_step++;
+        const uint32_t parity = tp_inbox_steps++ & 1u;
+        return barrier->record_graph_sum(rank, barrier_idx, parity, target, stream, peer_written);
+    }
+    auto direct = barrier->try_direct_sum(rank, target, stream, peer_written);
+    if (!direct.ok()) return direct.status();
+    if (direct.value()) return Status::make_ok();
+    return barrier->arrive(rank, target, stream, peer_written);
+}
+
+Status DirectTpSession::combine_hidden_sum(
+    void* buf,
+    uint32_t rows,
+    uint32_t features,
+    uint32_t row_stride,
+    ::shelf::runtime::ValueDType dtype,
+    hipStream_t stream) {
+    ::shelf::runtime::TpSumTarget target{};
+    target.ptr = buf;
+    target.rows = rows;
+    target.row_stride = row_stride;
+    target.feature_count = features;
+    target.dtype = dtype;
+    return allreduce_sum(target, stream);
+}
+
+Status DirectTpSession::combine_hidden_residual(
+    void* partial,
+    uint32_t partial_stride,
+    const void* residual,
+    uint32_t residual_stride,
+    void* output,
+    uint32_t output_stride,
+    uint32_t rows,
+    uint32_t features,
+    ::shelf::runtime::ValueDType dtype,
+    hipStream_t stream) {
+    ::shelf::runtime::TpSumTarget target{};
+    target.ptr = partial;
+    target.rows = rows;
+    target.row_stride = partial_stride;
+    target.feature_count = features;
+    target.dtype = dtype;
+    if (barrier != nullptr && barrier->supports_combine_fusion()) {
+        target.fusion = ::shelf::runtime::TpCombineFusion::ResidualAdd;
+        target.residual = residual;
+        target.residual_row_stride = residual_stride;
+        target.fusion_output = output;
+        target.output_row_stride = output_stride;
+        target.hidden = features;
+        return allreduce_sum(target, stream);
+    }
+    Status st = allreduce_sum(target, stream);
+    if (!st.ok()) return st;
+    if (dtype == ValueDType::BF16) {
+        return direct_residual_add_bf16(
+            static_cast<const ::shelf::bf16_t*>(partial), partial_stride,
+            static_cast<const ::shelf::bf16_t*>(residual), residual_stride,
+            static_cast<::shelf::bf16_t*>(output), output_stride,
+            rows, features, stream);
+    }
+    return direct_residual_add_f32_bf16_to_bf16(
+        static_cast<const float*>(partial), partial_stride,
+        static_cast<const ::shelf::bf16_t*>(residual), residual_stride,
+        static_cast<::shelf::bf16_t*>(output), output_stride,
+        rows, features, stream);
+}
+
+Result<bool> DirectTpSession::combine_hyper_apply(
+    ::shelf::bf16_t* partial,
+    uint32_t partial_stride,
+    const ::shelf::bf16_t* raw,
+    uint32_t raw_stride,
+    const ::shelf::bf16_t* injection,
+    uint32_t injection_stride,
+    ::shelf::bf16_t* apply_out,
+    uint32_t apply_out_stride,
+    uint32_t rows,
+    uint32_t hc,
+    uint32_t hidden,
+    uint32_t cvec_layer,
+    const ::shelf::bf16_t* next_norm_weight,
+    ::shelf::bf16_t* next_norm_out,
+    uint32_t next_norm_stride,
+    float next_norm_eps,
+    hipStream_t stream) {
+    ::shelf::runtime::TpSumTarget target{};
+    target.ptr = partial;
+    target.rows = rows;
+    target.row_stride = partial_stride;
+    target.feature_count = hidden;
+    target.dtype = ValueDType::BF16;
+    const bool cvec_active = cvec_layer != UINT32_MAX && ctx.cvec.covers(cvec_layer, hidden);
+    if (barrier != nullptr && barrier->supports_combine_fusion() && !cvec_active &&
+        raw != nullptr && injection != nullptr && apply_out != nullptr && hc != 0u) {
+        target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+        target.residual = raw;
+        target.residual_row_stride = raw_stride;
+        target.injection = injection;
+        target.injection_row_stride = injection_stride;
+        target.fusion_output = apply_out;
+        target.output_row_stride = apply_out_stride;
+        target.hidden = hidden;
+        target.hc = hc;
+        bool fused_norm = false;
+        if (next_norm_weight != nullptr && next_norm_out != nullptr &&
+            next_norm_stride >= hc * hidden) {
+            target.fusion = ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm;
+            target.norm_weight = next_norm_weight;
+            target.norm_output = next_norm_out;
+            target.norm_output_row_stride = next_norm_stride;
+            target.norm_eps = next_norm_eps;
+            if (::shelf::runtime::tp_norm_outputs_disjoint(target)) {
+                fused_norm = true;
+            } else {
+                target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+                target.norm_weight = nullptr;
+                target.norm_output = nullptr;
+                target.norm_output_row_stride = 0u;
+            }
+        }
+        Status st = allreduce_sum(target, stream);
+        if (!st.ok()) return st;
+        return fused_norm;
+    }
+    Status st = allreduce_sum(target, stream);
+    if (!st.ok()) return st;
+    st = direct_hyper_apply(
+        raw, raw_stride, partial, partial_stride, injection, injection_stride,
+        apply_out, apply_out_stride, rows, hc, hidden, cvec_layer, ctx, stream);
+    if (!st.ok()) return st;
+    return false;
+}
+
+Result<bool> DirectTpSession::try_combine_moe_fused(
+    const MoePlanView& plan,
+    const ::shelf::bf16_t* expert_out,
+    uint32_t expert_out_stride,
+    bool include_experts,
+    const ::shelf::bf16_t* shared_out,
+    uint32_t shared_out_stride,
+    const void* gate_ptr,
+    uint32_t gate_stride,
+    bool include_shared,
+    bool gate_sigmoid,
+    bool gate_bf16,
+    ::shelf::bf16_t* partial_buf,
+    uint32_t partial_stride,
+    const ::shelf::bf16_t* raw,
+    uint32_t raw_stride,
+    const ::shelf::bf16_t* injection,
+    uint32_t injection_stride,
+    ::shelf::bf16_t* apply_out,
+    uint32_t apply_out_stride,
+    uint32_t hc,
+    uint32_t hidden,
+    uint32_t cvec_layer,
+    const ::shelf::bf16_t* next_norm_weight,
+    ::shelf::bf16_t* next_norm_out,
+    uint32_t next_norm_stride,
+    float next_norm_eps,
+    bool& out_fused_apply,
+    bool& out_fused_norm,
+    hipStream_t stream) {
+    out_fused_apply = false;
+    out_fused_norm = false;
+    if (barrier == nullptr || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
+        ctx.prefix_capture_count != 0u || ctx.cpu_moe != nullptr || ctx.cpu_projection != 0u ||
+        ctx.moe_down_packed_active || (!include_experts && !include_shared)) {
+        return false;
+    }
+    const bool oneshot_ok = barrier->supports_fused_moe_oneshot();
+    const bool twoshot_ok = !ctx.capturing_graph && barrier->supports_fused_moe_twoshot();
+    if (!oneshot_ok && !twoshot_ok) return false;
+    const uint32_t rows = plan.tokens;
+    const bool use_oneshot = oneshot_ok && rows >= 1u && rows <= 64u &&
+                             hidden > 0u && hidden <= 4096u;
+    const bool use_twoshot = !use_oneshot && twoshot_ok && rows > 64u &&
+                             hidden > 0u && (hidden & 31u) == 0u;
+    if ((!use_oneshot && !use_twoshot) || (hidden & 7u) != 0u ||
+        plan.top_k == 0u || plan.top_k > 16u) {
+        return false;
+    }
+    const uint32_t barrier_ranks = barrier->rank_count();
+    if (barrier_ranks != 2u && barrier_ranks != 4u) return false;
+
+    ::shelf::runtime::TpSumTarget target{};
+    target.ptr = partial_buf;
+    target.rows = rows;
+    target.row_stride = partial_stride;
+    target.feature_count = hidden;
+    target.dtype = ValueDType::BF16;
+
+    const bool cvec_active = cvec_layer != UINT32_MAX && ctx.cvec.covers(cvec_layer, hidden);
+    if (barrier->supports_combine_fusion() && !cvec_active &&
+        raw != nullptr && injection != nullptr && apply_out != nullptr && hc != 0u) {
+        target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+        target.residual = raw;
+        target.residual_row_stride = raw_stride;
+        target.injection = injection;
+        target.injection_row_stride = injection_stride;
+        target.fusion_output = apply_out;
+        target.output_row_stride = apply_out_stride;
+        target.hidden = hidden;
+        target.hc = hc;
+        if (next_norm_weight != nullptr && next_norm_out != nullptr &&
+            next_norm_stride >= hc * hidden) {
+            target.fusion = ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm;
+            target.norm_weight = next_norm_weight;
+            target.norm_output = next_norm_out;
+            target.norm_output_row_stride = next_norm_stride;
+            target.norm_eps = next_norm_eps;
+            if (!::shelf::runtime::tp_norm_outputs_disjoint(target)) {
+                target.fusion = ::shelf::runtime::TpCombineFusion::HyperApply;
+                target.norm_weight = nullptr;
+                target.norm_output = nullptr;
+                target.norm_output_row_stride = 0u;
+            }
+        }
+    }
+
+    target.moe_combine.active = true;
+    target.moe_combine.include_experts = include_experts;
+    target.moe_combine.top_k = plan.top_k;
+    target.moe_combine.sel_weight = plan.arrays.sel_weight;
+    target.moe_combine.slot_row_of = plan.arrays.slot_row_of;
+    if (include_experts) {
+        target.moe_combine.expert_rows = plan.row_capacity;
+        target.moe_combine.expert_output = expert_out;
+        target.moe_combine.expert_row_stride = expert_out_stride;
+    }
+    if (include_shared) {
+        target.moe_combine.shared_output = shared_out;
+        target.moe_combine.shared_row_stride = shared_out_stride;
+        target.moe_combine.shared_gate_weight = gate_ptr;
+        target.moe_combine.shared_gate_row_stride = gate_stride;
+        target.moe_combine.gate_sigmoid = gate_sigmoid;
+        target.moe_combine.gate_bf16 = gate_bf16;
+    }
+
+    if (use_oneshot) {
+        if (!::shelf::runtime::tp4_oneshot_target_eligible(target)) return false;
+    } else if (barrier_ranks == 2u) {
+        if (!::shelf::runtime::tp2_pair_moe_target_eligible(
+                target, barrier->graph_inbox_capacity())) {
+            return false;
+        }
+    } else if (!::shelf::runtime::tp4_twoshot_target_eligible(
+                   target, barrier->graph_inbox_capacity())) {
+        return false;
+    }
+
+    Status st = allreduce_sum(target, stream);
+    if (!st.ok()) return st;
+    out_fused_apply = target.fusion == ::shelf::runtime::TpCombineFusion::HyperApply ||
+                      target.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm;
+    out_fused_norm = target.fusion == ::shelf::runtime::TpCombineFusion::HyperApplyRmsNorm;
+    return true;
+}
+
+bool DirectTpSession::use_vocab_argmax(uint32_t local_cols, uint32_t vocab) const noexcept {
+    return barrier != nullptr && local_cols != 0u && local_cols < vocab &&
+           direct_tp_greedy_argmax_allowed(ctx) && barrier->supports_argmax_reduce();
+}
+
+Status DirectTpSession::prepare_vocab_logits(
+    float* logits, uint32_t rows, uint32_t vocab, uint32_t local_cols, hipStream_t stream) {
+    if (barrier == nullptr || local_cols == 0u || local_cols >= vocab || rows == 0u) {
+        return Status::make_ok();
+    }
+    if (use_vocab_argmax(local_cols, vocab)) return Status::make_ok();
+    const hipError_t err = hipMemsetAsync(
+        logits, 0, static_cast<size_t>(rows) * vocab * sizeof(float), stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("direct tp vocab logits zero fill", hipGetErrorString(err),
+                                 __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+Result<bool> DirectTpSession::combine_vocab_logits_or_argmax(
+    float* logits,
+    uint32_t rows,
+    uint32_t vocab,
+    uint32_t local_cols,
+    int32_t* sampled_out,
+    hipStream_t stream) {
+    if (barrier == nullptr || local_cols == 0u || local_cols >= vocab || rows == 0u) {
+        return false;
+    }
+    if (use_vocab_argmax(local_cols, vocab)) {
+        has_argmax = true;
+        ::shelf::runtime::TpArgmaxInvocation inv{};
+        inv.out_ids = sampled_out;
+        inv.rows = rows;
+        inv.row_stride = vocab;
+        inv.vocab = vocab;
+        inv.local_cols = local_cols;
+        inv.local_offset = static_cast<uint32_t>(rank) * local_cols;
+        if (static_cast<uint64_t>(inv.local_offset) + inv.local_cols > inv.vocab) {
+            return Status::invalid_state("direct tp argmax shard exceeds vocab", __FILE__, __LINE__);
+        }
+        inv.local_logits = logits + inv.local_offset;
+        inv.stream = stream;
+        if (ctx.capturing_graph) {
+            const uint32_t barrier_idx = tp_step++;
+            Status st = barrier->record_graph_argmax(rank, barrier_idx, inv);
+            if (!st.ok()) return st;
+        } else {
+            Status st = barrier->argmax_reduce(rank, inv);
+            if (!st.ok()) return st;
+        }
+        return true;
+    }
+    Status st = combine_hidden_sum(logits, rows, vocab, vocab, ValueDType::F32, stream);
+    if (!st.ok()) return st;
+    return false;
+}
+
+namespace {
+
+TpSegmentGraphKey build_direct_tp_graph_key(
+    const HostExecutionContext& ctx,
+    uint32_t vocab_size,
+    uint32_t dispatch_signature,
+    uint64_t tp_gen,
+    int rank) {
+    TpSegmentGraphKey key{};
+    key.qsa_stage_key = qsa_two_stage_graph_key(ctx);
+    key.role = static_cast<uint32_t>(ctx.role);
+    key.rotg4_view = ctx.model_state.kv_rotg4;
+    key.qsa_view = ctx.model_state.qsa;
+    key.actual_rows = ctx.actual_rows;
+    key.num_requests = ctx.num_requests;
+    key.num_verify_requests = ctx.num_verify_requests;
+    key.bucket_m = ctx.bucket_m;
+    key.dispatch_signature = dispatch_signature;
+    uint64_t shape_sig = 14695981039346656037ull;
+    if (ctx.staged_requests != nullptr) {
+        for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
+            const auto& req = ctx.staged_requests[i];
+            const uint64_t packed =
+                (static_cast<uint64_t>(req.row_count) << 32u) |
+                (static_cast<uint64_t>(static_cast<uint8_t>(req.execution_class)) << 16u) |
+                static_cast<uint64_t>(req.output_count);
+            shape_sig = (shape_sig ^ req.row_begin) * 1099511628211ull;
+            shape_sig = (shape_sig ^ packed) * 1099511628211ull;
+        }
+    }
+    key.row_sequence_slots = ctx.row_sequence_slots;
+    key.decode_attn_partials = ctx.decode_attn_partials;
+    key.decode_attn_partial_bytes = ctx.decode_attn_partial_bytes;
+    key.rope_table_stride = ctx.rope_table_stride;
+    key.qsa_dense_row_stride = ctx.qsa_dense_row_stride;
+    key.exl3_accum = ctx.exl3_accum;
+    key.exl3_dense = ctx.exl3_dense;
+    key.exl3_xrot = ctx.exl3_xrot;
+    key.exl3_accum_bytes = ctx.exl3_accum_bytes;
+    key.exl3_dense_bytes = ctx.exl3_dense_bytes;
+    key.exl3_xrot_bytes = ctx.exl3_xrot_bytes;
+    key.request_shape_sig = shape_sig;
+    key.tree_committed_end = ctx.spec.tree_committed_end;
+    key.row_positions = ctx.row_positions;
+    key.rope_positions = ctx.rope_positions;
+    key.device_requests = ctx.device_requests;
+    key.outputs = ctx.actual_outputs;
+    key.sampled_outputs = ctx.actual_sampled_outputs;
+    key.stochastic_outputs = ctx.actual_stochastic_outputs;
+    key.stochastic_top_k = ctx.stochastic_top_k;
+    if (vocab_size != 0u) {
+        const auto choice = sampling_choice(ctx, vocab_size);
+        key.sampling_implementation = static_cast<uint32_t>(choice.implementation);
+        key.sampling_partitions = choice.partitions;
+    }
+    key.has_presence_penalty = ctx.has_presence_penalty;
+    for (uint32_t i = 0u; i < ctx.staged_request_count; ++i) {
+        key.has_token_bitmask |= ctx.staged_requests[i].sampling.token_bitmask != nullptr;
+    }
+    key.presence_rows_ptr = ctx.presence_rows;
+    key.graph_flags =
+        (ctx.sampled_ids_only ? 1u : 0u) |
+        (direct_tp_greedy_argmax_allowed(ctx) ? 2u : 0u) |
+        (ctx.block_mask_all_ones ? 4u : 0u);
+    key.sampling_params = ctx.output_sampling_params;
+    key.staged_requests = ctx.staged_requests;
+    key.output_rows = ctx.device_output_rows;
+    key.tree_anc_offsets = ctx.spec.tree_anc_offsets;
+    key.tree_anc_positions = ctx.spec.tree_anc_positions;
+    key.tree_committed_end_rows = ctx.spec.tree_committed_end_rows;
+    key.tree_row_parent = ctx.spec.tree_row_parent;
+    key.gdn_history = ctx.spec.gdn_spec_history;
+    key.gdn_compact = ctx.spec.gdn_compact;
+    key.qsa_history = ctx.spec.qsa_spec_history;
+    key.qsa_replay = ctx.spec.qsa_replay;
+    key.ple_history = ctx.spec.ple_conv_history;
+    key.workspace = ctx.workspace;
+    key.tp_rank = rank;
+    key.tp_buffer_generation = tp_gen;
+    if (ctx.external_inputs != nullptr) {
+        std::copy_n(ctx.external_inputs,
+                    std::min(ctx.external_input_count, kHostExternalValueCapacity),
+                    key.inputs.begin());
+    }
+    if (ctx.external_outputs != nullptr) {
+        std::copy_n(ctx.external_outputs,
+                    std::min(ctx.external_output_count, kHostExternalValueCapacity),
+                    key.output_ptrs.begin());
+    }
+    return key;
+}
+
+}
+
+Status direct_tp_execute(
+    HostExecutionContext& ctx,
+    ::shelf::runtime::TpBarrierHook* barrier,
+    int rank,
+    uint32_t vocab_size,
+    uint32_t needed_tp_barriers,
+    uint64_t max_barrier_bytes,
+    uint32_t dispatch_signature,
+    hipStream_t stream,
+    Status (*body_fn)(void*, DirectTpSession&, hipStream_t),
+    void* body_ctx) {
+    struct TpActiveGuard {
+        bool& active;
+        bool prev;
+        ~TpActiveGuard() { active = prev; }
+    } guard{ctx.tp_active, ctx.tp_active};
+    ctx.tp_active = true;
+    if (barrier == nullptr) {
+        return Status::invalid_state("direct tp execute: barrier null", __FILE__, __LINE__);
+    }
+
+#ifdef SHELF_HIP_GRAPH
+    TpSegmentGraphCache* cache = ctx.tp_segment_graphs;
+    if (cache != nullptr && ctx.tp_graph_policy != TpGraphPolicy::Disabled) {
+        const uint64_t tp_gen = barrier->graph_buffer_generation();
+        const TpSegmentGraphKey key =
+            build_direct_tp_graph_key(ctx, vocab_size, dispatch_signature, tp_gen, rank);
+        if (cache->stable_runs != 0u && cache->run_key == key) {
+            ++cache->stable_runs;
+        } else {
+            cache->run_key = key;
+            cache->stable_runs = 1u;
+        }
+        cache->capture_allowed = cache->stable_runs >= 2u;
+
+        const bool eligible =
+            barrier->supports_graph_capture() &&
+            dispatch_signature != UINT32_MAX &&
+            ctx.value_trace == nullptr &&
+            ctx.layer_override_count == 0u &&
+            ctx.prefix_capture_count == 0u &&
+            (max_barrier_bytes == 0u || max_barrier_bytes <= barrier->graph_inbox_capacity()) &&
+            (needed_tp_barriers == 0u || needed_tp_barriers + 2u <= barrier->graph_max_barriers());
+
+        TpWholeProgramGraphSlot* hit_slot = nullptr;
+        if (eligible) {
+            for (auto& slot : cache->whole_slots) {
+                if (slot.valid && slot.key == key) {
+                    hit_slot = &slot;
+                    break;
+                }
+            }
+        }
+        auto replay_agreed = barrier->agree_on_continuous_graph(eligible && hit_slot != nullptr);
+        if (!replay_agreed.ok()) return replay_agreed.status();
+        if (replay_agreed.value()) {
+            const hipError_t launch_err = hipGraphLaunch(hit_slot->exec, stream);
+            if (launch_err != hipSuccess) {
+                return Status::hip_error("direct tp continuous graph launch",
+                                         hipGetErrorString(launch_err), __FILE__, __LINE__);
+            }
+            return Status::make_ok();
+        }
+
+        const bool want_capture =
+            eligible && !cache->whole_failed && cache->capture_allowed &&
+            ctx.tp_graph_policy == TpGraphPolicy::CaptureAndReplay;
+        auto capture_agreed = barrier->agree_on_continuous_graph(want_capture);
+        if (!capture_agreed.ok()) return capture_agreed.status();
+        if (capture_agreed.value()) {
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            Status cap_st = Status::make_ok();
+            bool local_ok = false;
+            DirectTpSession session{ctx, barrier, rank, 0u, 0u, false};
+
+            const hipError_t begin_err =
+                hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+            if (begin_err == hipSuccess) {
+                const bool prev_cap = ctx.capturing_graph;
+                ctx.capturing_graph = true;
+                session.disarm_peer_write();
+                if (needed_tp_barriers != 0u) {
+                    cap_st = barrier->record_graph_barrier(rank, session.tp_step++, stream);
+                }
+                if (cap_st.ok()) {
+                    cap_st = body_fn(body_ctx, session, stream);
+                }
+                if (cap_st.ok() && needed_tp_barriers != 0u) {
+                    cap_st = barrier->record_graph_barrier(rank, session.tp_step++, stream);
+                }
+                session.disarm_peer_write();
+                ctx.capturing_graph = prev_cap;
+                const hipError_t end_err = hipStreamEndCapture(stream, &graph);
+                if (cap_st.ok() && end_err == hipSuccess && graph != nullptr) {
+                    size_t nodes = 0u;
+                    (void)hipGraphGetNodes(graph, nullptr, &nodes);
+                    if (nodes > 0u) {
+                        const hipError_t inst_err =
+                            hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                        if (inst_err == hipSuccess && exec != nullptr) {
+                            local_ok = true;
+                        }
+                    }
+                }
+                if (graph != nullptr) shelf::gpu::discard_cleanup_result(hipGraphDestroy(graph));
+            }
+            auto inst_agreed = barrier->agree_on_continuous_graph(local_ok);
+            if (!inst_agreed.ok()) {
+                if (exec != nullptr) shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(exec));
+                return inst_agreed.status();
+            }
+            if (inst_agreed.value()) {
+                TpWholeProgramGraphSlot& dst =
+                    cache->whole_slots[cache->whole_cursor % TpSegmentGraphCache::kWholeProgramSlots];
+                if (dst.valid) {
+                    shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(dst.exec));
+                    dst = TpWholeProgramGraphSlot{};
+                }
+                dst.exec = exec;
+                dst.key = key;
+                dst.tp_barriers = session.tp_step;
+                dst.has_argmax = session.has_argmax;
+                dst.valid = true;
+                ++cache->whole_cursor;
+                const hipError_t launch_err = hipGraphLaunch(dst.exec, stream);
+                if (launch_err != hipSuccess) {
+                    return Status::hip_error("direct tp continuous graph launch",
+                                             hipGetErrorString(launch_err), __FILE__, __LINE__);
+                }
+                return Status::make_ok();
+            }
+            if (exec != nullptr) shelf::gpu::discard_cleanup_result(hipGraphExecDestroy(exec));
+            cache->whole_failed = true;
+            shelf::gpu::discard_cleanup_result(hipGetLastError());
+        }
+    }
+#else
+    (void)vocab_size;
+    (void)needed_tp_barriers;
+    (void)max_barrier_bytes;
+    (void)dispatch_signature;
+#endif
+
+    DirectTpSession eager_session{ctx, barrier, rank, 0u, 0u, false};
+    eager_session.disarm_peer_write();
+    Status st = body_fn(body_ctx, eager_session, stream);
+    eager_session.disarm_peer_write();
+    return st;
 }
 
 }

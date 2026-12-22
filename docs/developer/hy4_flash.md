@@ -2,7 +2,7 @@
 
 Hy4 は専用の checkpoint loader と decoder を使用する。MLA・sliding attention・EXL3 線形・WMMA の Hy4 固有実装は `models/hy4_flash` に置く。radix 選択は model 非依存の `kernels/fused/detail` を共有する。checkpoint の model_type、層数、形状、量子化形式を検証してから実行する。TP=1 では attention、KV、DFly と shared expert を rank 0 に置き、routed expert を配置表に従って各 rank に置く。FP8 Engram はホストに保持し、必要行だけを取得する。GPU の一覧は ROCr の可視 device 順を使用し、`gfx1201` と実験対応の `gfx1200` を受け付ける。
 
-TP ランク間の転送には送信側から書き込む push を既定で使う。`SHELF_HY4_TP_TRANSPORT` で `push`、`peer`、`host` を指定できる。接続を方向ごとに検査し、使えない方向はホストメモリを経由する。
+TP ランク間の転送には送信側から書き込む push を使う。接続を方向ごとに検査し、使えない方向はホストメモリを経由する。
 
 `--tensor-parallel` には 1、2、4 を指定できる。GPU の数は TP 数と一致させる。TP=2 は全エキスパートの行列を 2 分割し、TP=4 は配置表の値でエキスパートを物理ランクに割り当てる。
 
@@ -87,14 +87,14 @@ DFly2 はスロット `s` の anchor と候補を `K_s + 1` 行に詰める。�
 
 ## `lm_head` 複数 GPU 語彙分割
 
-`lm_head`（`[120832, 3072]`）は、総物理 rank 数 `ranks = tp > 1` かつ `120832 % (ranks * 128) == 0`（例: `ranks = 2, 4`）で `SHELF_HY4_LM_HEAD_TP` が `0` 以外のとき、TP=1 / TP>1 双方で語彙方向（128 列タイル単位）に全 rank へ均等分割してロード・実行する。端数により割り切れない rank 数（例: `ranks = 3`）および `SHELF_HY4_LM_HEAD_TP=0` では rank 0（TP>1 では各 rank）に全語彙を維持する。
+`lm_head`（`[120832, 3072]`）は、総物理 rank 数 `ranks = tp > 1` かつ `120832 % (ranks * 128) == 0`（例: `ranks = 2, 4`）のとき、語彙方向（128 列タイル単位）に全 rank へ均等分割してロード・実行する。端数により割り切れない rank 数（例: `ranks = 3`）では各 rank に全語彙を維持する。
 
 greedy 生成時は各 rank が担当語彙のローカル最大値とグローバル語彙 ID を計算し、`tp_argmax_pack` / `tp_argmax_reduce`（8 B/row）で集約する。sampling / logits 出力時は `tp_scatter_logits` で全語彙 logits へ組み立てる。`lm_hidden_buf` / `lm_head_recv` / `lm_logits_recv` / `lm_staging` と `lm_ready` / `lm_done` / `lm_arrived` / `lm_consumed` は、`tp_recv` / `reduce_staging` / `tp_*` から物理的・論理的に完全に分離し、MoE reduction との WAR ハザードを防止する。HIP Graph 経路では `GraphHeadStep` を介して `scatter` / rank 別 `rank_exec` / reduction をイベント同期で再生する。
 DFly2 の 3-bit `head_screen` は 1 行のドラフト射影に限って使用する。複数行のドラフト、Target の全射影、`--dump-logits` は 6-bit を使う。TP 分散時は各 rank が 128 語単位の担当範囲を変換し、greedy の局所最大値と語彙 ID を集約する。分散時のサンプリングは全語彙の 6-bit logits を使用する。各 rank の精査ブロック数は指定値を rank 数で割って切り上げる。
 
 単一 GPU のドラフトでは rank 0 に全語彙の表を置く。`HOT=0` では転置した重みの置き場所として起動時の作業域を再利用する。`HOT>0` では任意のブロックを精査できるように全担当語彙の N-major 重みを保持する。Target の語彙が分割されているとき、単一 GPU モードで複数スロットを使う場合、または粗射影を無効にした場合は、rank 0 に厳密射影用の K-major 重みも置く。必要な表は重みの転送時に構築し、各 stream の完了後に作業域を推論へ返す。
 
-`test_hy4_graph BODY DRAFT lmhead` は `SHELF_HY4_LM_HEAD_TP=0` と `1` の出力（prefill logits、greedy/sample、K=2..5、batch、Graph ON/OFF、push/peer/host）の一致と rank 0 の重み削減を検証する。
+`test_hy4_graph BODY DRAFT lmhead` は語彙分割時の出力一致と rank 0 の重み削減を検証する。
 
 ## CPU 併用 MoE（`--moe-cpu`）
 

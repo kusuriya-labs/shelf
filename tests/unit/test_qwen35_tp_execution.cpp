@@ -16,7 +16,7 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/quantization/manifest/crc32.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 
 #include <hip/hip_runtime.h>
 
@@ -193,18 +193,14 @@ int main() {
                   "tp2 rank0 and rank1 logits are identical");
         }
 
-        setenv("SHELF_TP_HIP_GRAPH", "0", 1);
-        tp_harness::RunResult tp2_eager = tp_harness::run_tp2(opts);
-        unsetenv("SHELF_TP_HIP_GRAPH");
-        tp_harness::RunResult tp2_graph = tp_harness::run_tp2(opts);
-        check(tp2_eager.ok, "tp2 eager run: " + tp2_eager.error);
-        check(tp2_graph.ok, "tp2 segment graph run: " + tp2_graph.error);
-        if (tp2_eager.ok && tp2_graph.ok) {
-            check(!tp2_graph.tokens.empty(), "segment graph produced tokens");
-            check(tp2_eager.tokens == tp2_graph.tokens,
-                  "segment graph greedy tokens match the eager path");
-            check(tp2_eager.capture.logits_row0 == tp2_graph.capture.logits_row0,
-                  "segment graph logits match the eager path");
+        tp_harness::RunResult tp2_repeat = tp_harness::run_tp2(opts);
+        check(tp2_repeat.ok, "tp2 segment graph repeat run: " + tp2_repeat.error);
+        if (tp2_repeat.ok) {
+            check(!tp2_repeat.tokens.empty(), "segment graph produced tokens");
+            check(tp2.tokens == tp2_repeat.tokens,
+                  "segment graph greedy tokens are deterministic");
+            check(tp2.capture.logits_row0 == tp2_repeat.capture.logits_row0,
+                  "segment graph logits are deterministic");
         }
     }
 

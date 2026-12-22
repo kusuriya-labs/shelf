@@ -116,6 +116,66 @@ COOP_ELF_SOURCES = (
     "src/shelf/models/plamo3/kernels/megakernel.hip",
     "src/shelf/models/hunyuan_dense/kernels/decode.hip",
     "src/shelf/kernels/fused/moe/persistent_m1.hip",
+    "src/shelf/kernels/fused/moe/cpu_doorbell.hip",
+    "src/shelf/models/mistral5/kernels/ops.hip",
+    "src/shelf/models/mistral5/kernels/moe.hip",
+)
+
+P2P_ELF_SOURCES = (
+    "src/shelf/models/mistral5/kernels/p2p_fused.hip",
+    "src/shelf/runtime/tp/hip_peer_tp_transport.hip",
+    "src/shelf/kernels/fused/tp_combine.hip",
+    "src/shelf/runtime/tp/tp_argmax.hip",
+    "src/shelf/models/hy4_flash/kernels/ops.hip",
+    "src/shelf/kernels/fused/moe/combine.hip",
+    "src/shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.hip",
+    "src/shelf/runtime/dflash2/tp_proposal.hip",
+    "src/shelf/kernels/arch/mtp/mtp_batch_ops.hip",
+    "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip",
+)
+
+SOURCE_LINT_DIRS = ("src", "include", "tests", "tools", "scripts")
+SOURCE_LINT_EXTS = frozenset({
+    ".h", ".hpp", ".hh", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".hip", ".cu", ".cuh", ".inl", ".inc", ".ipp",
+})
+RE_ATOMIC_CALL = re.compile(r"\b__(scoped|hip|opencl)_atomic_\w+\b")
+RE_COMMENT_OR_STRING = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?\*/|R"([^\s()\\]{0,16})\([\s\S]*?\)\1"'
+    r'|"(?:\\.|[^"\\])*"|(?<!\w)\'(?:\\.|[^\'\\])*\''
+)
+SCOPE_PATTERNS = {
+    "scoped": re.compile(r"__MEMORY_SCOPE_(SYSTEM|DEVICE|WRKGRP|WVFRNT|SINGLE|CLUSTR)"),
+    "hip": re.compile(r"__HIP_MEMORY_SCOPE_(SYSTEM|AGENT|WORKGROUP|WAVEFRONT|SINGLETHREAD|CLUSTER)"),
+    "opencl": re.compile(r"__OPENCL_MEMORY_SCOPE_(ALL_SVM_DEVICES|DEVICE|SUB_GROUP|WORK_GROUP|WORK_ITEM)"),
+}
+RE_SCOPE_OVERRIDE = re.compile(r"(?m)^\s*#\s*(?:define|undef)\s+__(?:HIP_|OPENCL_)?MEMORY_SCOPE_\w+")
+
+PURE_P2P_SYS_LABELS = (
+    "src/shelf/models/mistral5/kernels/p2p_fused.hip",
+    "src/shelf/runtime/tp/hip_peer_tp_transport.hip",
+)
+PURE_P2P_SYS_FUNC_TOKENS = (
+    "tp_sum_residual_",
+    "tp_sum_hyper_apply_",
+    "tp_split_residual_",
+    "tp_split_hyper_apply_",
+    "tp_quad_residual_",
+    "tp_quad_hyper_apply_",
+    "tp_hyper_apply_general_",
+    "tp2_sp_allgather_",
+    "graph_barrier_kernel",
+    "shelf_gpu_mcu_p2p_allreduce_burst",
+    "shelf_gpu_mcu_p2p_tp2_fused_",
+    "tp4_oneshot_ar_bf16_kernel",
+)
+PURE_P2P_PUSH_FUNC_TOKENS = (
+    "tp_broadcast_copy_peers_kernel",
+    "tp_hier_scatter3_u4_kernel",
+    "moe_combine_vec8_kernelILb1E",
+    "moe_combine_from_packed_vec8_kernelILb1E",
+    "cpu_moe_doorbell_publish",
+    "tp_hier_copy_u4_kernel",
+    "tp_hier_sum_quarter_bcast3_kernel",
 )
 
 MCU_FSM_DYNAMIC_LDS_BYTES = 2048
@@ -358,6 +418,7 @@ def infer_residency_requirement(
         or "qwen4_flashnext_decode_megakernel" in kernel_name
         or "qwen4_flashnext_verify_megakernel" in kernel_name
         or "hunyuan_persistent_decode_kernel" in kernel_name
+        or "hunyuan_persistent_verify_kernel" in kernel_name
         or "moe_b1_persistent_kernel" in kernel_name
     ):
         return ResidencyRequirement(mode="standalone", required_ctas=128 // scale)
@@ -492,7 +553,7 @@ def parse_disassembly(text: str) -> dict[str, tuple[list[Instruction], dict[str,
             op = m_obj.group(1)
             ops = (m_obj.group(2) or "").strip()
             pc = int(m_obj.group(3), 16)
-            size = 8 if m_obj.group(5) else 4
+            size = 4 * len(line.split("//", 1)[1].split(":", 1)[1].split())
             for lbl in pending_labels:
                 cur_labels[lbl] = len(cur_insns)
             pending_labels = []
@@ -592,11 +653,386 @@ def resolve_setpc_target_idx(
     return pc_to_idx.get(getpc_val + delta)
 
 
+def strip_c_comments_and_strings(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        s = m.group(0)
+        return "".join("\n" if ch == "\n" else " " for ch in s)
+
+    return RE_COMMENT_OR_STRING.sub(_repl, text)
+
+
+def extract_balanced_parens(text: str, open_idx: int) -> str:
+    depth = 0
+    n = len(text)
+    i = open_idx
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx : i + 1]
+        i += 1
+    return ""
+
+
+def check_source_memory_scope_hygiene(repo_root: Path) -> list[str]:
+    violations: list[str] = []
+    scanned = False
+    for sub in SOURCE_LINT_DIRS:
+        base = repo_root / sub
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if path.suffix not in SOURCE_LINT_EXTS or not path.is_file():
+                continue
+            scanned = True
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            joined = re.sub(r"\\[ \t]*\n", "", raw)
+            if "_atomic_" not in joined and "MEMORY_SCOPE_" not in joined and "##" not in joined:
+                continue
+            cleaned = re.sub(r"[ \t]*##[ \t]*", "", strip_c_comments_and_strings(joined))
+            rel = path.relative_to(repo_root).as_posix()
+            line_numbers = [1] + [
+                n + 1 for n, line in enumerate(raw.split("\n"), 1)
+                if not line.rstrip(" \t").endswith("\\")
+            ]
+            for match in RE_SCOPE_OVERRIDE.finditer(cleaned):
+                violations.append(f"{rel}: スコープ定数の再定義は禁止です ({match[0].strip()})")
+            for m in RE_ATOMIC_CALL.finditer(cleaned):
+                line = line_numbers[cleaned.count("\n", 0, m.start())]
+                start = m.end()
+                while start < len(cleaned) and cleaned[start].isspace():
+                    start += 1
+                if not cleaned.startswith("(", start):
+                    violations.append(f"{rel}:{line}: {m[0]} を直接呼び出してください")
+                    continue
+                call = extract_balanced_parens(cleaned, start)
+                scope = call[1:-1].rsplit(",", 1)[-1].strip()
+                while scope.startswith("(") and extract_balanced_parens(scope, 0) == scope:
+                    scope = scope[1:-1].strip()
+                if not SCOPE_PATTERNS[m[1]].fullmatch(scope):
+                    violations.append(
+                        f"{rel}:{line}: {m[0]} のスコープ引数 {scope!r} を確認してください。"
+                        f"対応する定数を直接指定してください ({SCOPE_PATTERNS[m[1]].pattern})"
+                    )
+    if not scanned:
+        violations.append(f"{repo_root}: スコープ検査対象のソースがありません")
+    return violations
+
+
+def is_sys_load_insn(ins: Instruction) -> bool:
+    return ins.op.startswith(("global_load_", "flat_load_", "buffer_load_")) and "scope:SCOPE_SYS" in ins.ops
+
+
+def is_dev_load_insn(ins: Instruction) -> bool:
+    return ins.op.startswith(("global_load_", "flat_load_", "buffer_load_")) and "scope:SCOPE_DEV" in ins.ops
+
+
+def is_sys_flag_store_insn(ins: Instruction) -> bool:
+    return (
+        ins.op.startswith(("global_store_", "flat_store_", "buffer_store_"))
+        and ins.op.endswith(("_b32", "_b64", "_dword", "_dwordx2"))
+        and "scope:SCOPE_SYS" in ins.ops
+    )
+
+
+def is_payload_store(ins: Instruction) -> bool:
+    return (
+        ins.op.startswith(("global_store_", "flat_store_", "buffer_store_"))
+        and ("scope:" not in ins.ops or ins.op.endswith(("_b128", "_dwordx4")))
+    )
+
+
+def is_global_wb_sys_insn(ins: Instruction) -> bool:
+    return ins.op in ("global_wb", "buffer_wb") and "scope:SCOPE_SYS" in ins.ops
+
+
+def is_global_inv_sys_insn(ins: Instruction) -> bool:
+    return ins.op in ("global_inv", "buffer_inv") and "scope:SCOPE_SYS" in ins.ops
+
+
+def is_global_inv_dev_insn(ins: Instruction) -> bool:
+    return ins.op in ("global_inv", "buffer_inv") and "scope:SCOPE_DEV" in ins.ops
+
+
+def waits_for_zero(ins: Instruction, kind: str) -> bool:
+    if ins.op in (f"s_wait_{kind}cnt", f"s_wait_{kind}cnt_dscnt"):
+        return re.fullmatch(r"(?:0x)?0+", ins.ops) is not None
+    if ins.op == "s_waitcnt" and kind == "load":
+        return bool(re.search(r"\bvmcnt\((?:0x)?0+\)", ins.ops) or ins.ops in ("0", "0x0"))
+    return kind == "store" and ins.op == "s_waitcnt_vscnt" and ins.ops.split(",")[-1].strip() in ("0", "0x0")
+
+
+def check_scope_waits(
+    func_name: str, blocks: list[list[Instruction]], succs: list[list[int]], reachable: set[int]
+) -> list[str]:
+    failures: list[str] = []
+    pending_entries: set[int] = set()
+    queue = deque((bi, False) for bi in reachable)
+    while queue:
+        bi, pending_load = queue.popleft()
+        pending_wb = None
+        for ins in blocks[bi]:
+            if pending_wb is not None:
+                if waits_for_zero(ins, "store"):
+                    pending_wb = None
+                elif ins.op.startswith(("global_", "flat_", "buffer_", "s_barrier")):
+                    failures.append(f"{func_name}: SYS 書き戻し後の storecnt 待機がありません (pc=0x{pending_wb:x})")
+                    pending_wb = None
+            if is_global_wb_sys_insn(ins):
+                pending_wb = ins.pc
+            if is_sys_load_insn(ins):
+                pending_load = True
+            elif pending_load and waits_for_zero(ins, "load"):
+                pending_load = False
+            elif pending_load and is_global_inv_sys_insn(ins):
+                failures.append(f"{func_name}: SYS 読み取り後の loadcnt 待機がありません (pc=0x{ins.pc:x})")
+                pending_load = False
+        if pending_wb is not None:
+            failures.append(f"{func_name}: SYS 書き戻し後の storecnt 待機がありません (pc=0x{pending_wb:x})")
+        if pending_load:
+            for v in succs[bi]:
+                if v not in pending_entries:
+                    pending_entries.add(v)
+                    queue.append((v, True))
+    return list(dict.fromkeys(failures))
+
+
+def reaches_sys_payload_load(
+    blocks: list[list[Instruction]], succs: list[list[int]], start: int, index: int
+) -> bool:
+    queue = deque([(start, index + 1)])
+    seen = set()
+    while queue:
+        bi, offset = queue.popleft()
+        if (bi, offset) in seen:
+            continue
+        seen.add((bi, offset))
+        for ins in blocks[bi][offset:]:
+            if is_sys_load_insn(ins) and ins.op.endswith(("_b128", "_dwordx4")):
+                return True
+            if ins.op in ("s_barrier_signal", "s_endpgm") or is_global_inv_sys_insn(ins):
+                break
+        else:
+            queue.extend((v, 0) for v in succs[bi])
+    return False
+
+
+def reaches_flag_store(
+    blocks: list[list[Instruction]], succs: list[list[int]], start: int, index: int
+) -> bool:
+    queue = deque([(start, index + 1)])
+    seen = set()
+    while queue:
+        bi, offset = queue.popleft()
+        if (bi, offset) in seen:
+            continue
+        seen.add((bi, offset))
+        for ins in blocks[bi][offset:]:
+            if is_sys_flag_store_insn(ins):
+                return True
+            if (is_sys_load_insn(ins) or is_global_inv_dev_insn(ins)
+                    or ("_store_" in ins.op and "scope:SCOPE_DEV" in ins.ops)
+                    or "_atomic_" in ins.op or ins.op in ("s_barrier_signal", "s_endpgm")):
+                break
+        else:
+            queue.extend((v, 0) for v in succs[bi])
+    return False
+
+
+def has_unflushed_payload(
+    blocks: list[list[Instruction]], preds: list[list[int]], start: int, index: int, sys_only: bool
+) -> bool:
+    queue = deque([(start, index)])
+    seen = set()
+    while queue:
+        bi, end = queue.popleft()
+        if (bi, end) in seen:
+            continue
+        seen.add((bi, end))
+        for ins in reversed(blocks[bi][:end]):
+            if is_global_wb_sys_insn(ins) or ins.op == "s_barrier_wait":
+                break
+            if is_payload_store(ins) and (not sys_only or "scope:SCOPE_SYS" in ins.ops):
+                return True
+        else:
+            queue.extend((v, len(blocks[v])) for v in preds[bi])
+    return False
+
+
+def check_p2p_memory_scope_isa(
+    func_name: str,
+    blocks: list[list[Instruction]],
+    succs: list[list[int]],
+    reachable: set[int],
+    sccs: list[list[int]],
+    label: str = "",
+) -> list[str]:
+    violations: list[str] = []
+    seen_pcs: set[int] = set()
+
+    preds: list[list[int]] = [[] for _ in blocks]
+    violations.extend(check_scope_waits(func_name, blocks, succs, reachable))
+    for u in reachable:
+        for v in succs[u]:
+            if v in reachable:
+                preds[v].append(u)
+
+    for comp in sccs:
+        cset = set(comp)
+        has_cycle = len(comp) > 1 or any(v in succs[v] for v in comp)
+        if not has_cycle:
+            continue
+        has_sys_load = any(
+            is_sys_load_insn(ins) for b in comp for ins in blocks[b]
+        )
+        has_dev_load = any(
+            is_dev_load_insn(ins) for b in comp for ins in blocks[b]
+        )
+        if not has_sys_load or has_dev_load:
+            continue
+
+        exit_seeds: list[tuple[int, int]] = []
+        for u in comp:
+            exits = [w for w in succs[u] if w not in cset and w in reachable]
+            if not exits:
+                continue
+            last_sys_idx = -1
+            for idx, ins in enumerate(blocks[u]):
+                if is_sys_load_insn(ins):
+                    last_sys_idx = idx
+            saw_sys_inv_in_u = False
+            if last_sys_idx >= 0:
+                for ins in blocks[u][last_sys_idx + 1 :]:
+                    if is_global_inv_sys_insn(ins):
+                        saw_sys_inv_in_u = True
+                        break
+                    if is_global_inv_dev_insn(ins) and ins.pc not in seen_pcs:
+                        seen_pcs.add(ins.pc)
+                        violations.append(
+                            f"{func_name}: SCOPE_SYS ポーリング後に global_inv scope:SCOPE_DEV "
+                            f"への降格を検出 (pc=0x{ins.pc:x})"
+                        )
+                        saw_sys_inv_in_u = True
+                        break
+            if not saw_sys_inv_in_u:
+                for w in exits:
+                    exit_seeds.append((w, 0))
+
+        visited_states: set[tuple[int, int]] = set()
+        q: deque[tuple[int, int, int]] = deque(
+            (w, bar_crossed, 0) for w, bar_crossed in exit_seeds
+        )
+        while q:
+            u, bar_crossed, depth = q.popleft()
+            if depth > 8 or (u, bar_crossed) in visited_states:
+                continue
+            visited_states.add((u, bar_crossed))
+            stop_path = False
+            cur_bar = bar_crossed
+            for ins in blocks[u]:
+                if is_global_inv_sys_insn(ins):
+                    stop_path = True
+                    break
+                if is_sys_load_insn(ins) and ins.op.endswith(("_b128", "_dwordx4")):
+                    stop_path = True
+                    break
+                if is_global_inv_dev_insn(ins):
+                    if ins.pc not in seen_pcs:
+                        seen_pcs.add(ins.pc)
+                        violations.append(
+                            f"{func_name}: SCOPE_SYS ポーリング後に global_inv scope:SCOPE_DEV "
+                            f"への降格を検出 (pc=0x{ins.pc:x})"
+                        )
+                    stop_path = True
+                    break
+                if ins.op == "s_barrier_wait":
+                    cur_bar += 1
+                    if cur_bar > 1:
+                        stop_path = True
+                        break
+                if ins.op == "s_endpgm":
+                    stop_path = True
+                    break
+            if not stop_path:
+                for v in succs[u]:
+                    if v in reachable and v not in cset:
+                        q.append((v, cur_bar, depth + 1))
+
+    is_pure_p2p_sys = any(label.endswith(p) for p in PURE_P2P_SYS_LABELS) or any(
+        tok in func_name for tok in PURE_P2P_SYS_FUNC_TOKENS
+    )
+    if any(token in func_name for token in (
+        "tp_add_peers_", "tp_hier_gather4_u4_kernel", "tp_hier_copy_u4_kernel",
+        "tp_hier_sum_quarter_bcast3_kernel", "tp_hier_wait_done_kernel",
+        *PURE_P2P_SYS_FUNC_TOKENS,
+    )) and not any(is_global_inv_sys_insn(ins) for bi in reachable for ins in blocks[bi]):
+        violations.append(f"{func_name}: P2P 受信カーネルに global_inv scope:SCOPE_SYS が存在しません")
+
+    if is_pure_p2p_sys or "tp_combine" in label:
+        for bi in reachable:
+            device_atomic = False
+            for ins in blocks[bi]:
+                if "_atomic_" in ins.op:
+                    device_atomic = "scope:SCOPE_DEV" in ins.ops
+                if is_global_inv_dev_insn(ins) and device_atomic and not is_pure_p2p_sys:
+                    device_atomic = False
+                    continue
+                if is_global_inv_dev_insn(ins) and ins.pc not in seen_pcs:
+                    seen_pcs.add(ins.pc)
+                    violations.append(
+                        f"{func_name}: P2P 専用カーネル内で global_inv scope:SCOPE_DEV "
+                        f"への降格を検出 (pc=0x{ins.pc:x})"
+                    )
+
+    if "shelf_gpu_mcu_p2p_persistent_daemon" in func_name:
+        for bi in reachable:
+            for i, ins in enumerate(blocks[bi]):
+                if not is_global_inv_dev_insn(ins):
+                    continue
+                if reaches_sys_payload_load(blocks, succs, bi, i):
+                    violations.append(f"{func_name}: P2P 読み取り前の SCOPE_DEV 降格 (pc=0x{ins.pc:x})")
+
+    if any(tok in func_name for tok in PURE_P2P_PUSH_FUNC_TOKENS) or re.search(
+        r"exl3_mul24_prefill_8a8_rb32_gemmd_kernelI(?:L[ij]\d+E){4}Lb1E", func_name
+    ):
+        has_wb_sys = any(
+            is_global_wb_sys_insn(ins) for bi in reachable for ins in blocks[bi]
+        )
+        if not has_wb_sys:
+            violations.append(
+                f"{func_name}: P2P 送信カーネルに global_wb scope:SCOPE_SYS が存在しません"
+            )
+
+    if not (
+        is_pure_p2p_sys or "p2p_allreduce_mcu" in label or "tp_combine" in label
+        or "shelf_gpu_mcu_p2p_" in func_name or "mistral5_p2p_" in func_name
+    ):
+        return violations
+
+    for bi in reachable:
+        for ii, ins in enumerate(blocks[bi]):
+            if ins.op != "s_barrier_signal":
+                continue
+            if not reaches_flag_store(blocks, succs, bi, ii):
+                continue
+            if has_unflushed_payload(blocks, preds, bi, ii, func_name.startswith("shelf_gpu_mcu_p2p_")):
+                violations.append(
+                    f"{func_name}: P2P フラグ公開バリア前に global_wb scope:SCOPE_SYS "
+                    f"が欠落しています (barrier_pc=0x{ins.pc:x})"
+                )
+
+    return violations
+
+
 def analyze_function_isa(
     func_name: str,
     insns: list[Instruction],
     labels: dict[str, int],
     is_kernel: bool = True,
+    label: str = "",
 ) -> tuple[list[str], int, int]:
     if not insns:
         return [], 0, 0
@@ -732,6 +1168,12 @@ def analyze_function_isa(
             violations.append(
                 f"{func_name}: 脱出エッジのないスピンループを検出 (pc=0x{entry_pc:x}, blocks={len(comp)})"
             )
+
+    violations.extend(
+        check_p2p_memory_scope_isa(
+            func_name, blocks, succs, reachable, sccs, label=label
+        )
+    )
 
     barrier_count = sum(1 for ins in insns if ins.op in BARRIER_OPS)
     if barrier_count == 0:
@@ -922,6 +1364,9 @@ def inspect_hsaco_file(
     )
     if r_notes.returncode != 0:
         return [f"{label}: llvm-readobj --notes 失敗: {r_notes.stderr.strip()}"], stats
+    target = re.search(r"(?m)^amdhsa\.target:\s+.*?-(gfx\w+)", r_notes.stdout)
+    if not target or target[1] != arch.name:
+        return [f"{label}: HSACO の対象が {arch.name} と一致しません"], stats
     kernels, err = parse_amdhsa_kernels_notes(r_notes.stdout)
     if kernels is None:
         return [f"{label}: {err}"], stats
@@ -958,9 +1403,12 @@ def inspect_hsaco_file(
         return failures + [f"{label}: llvm-objdump -d 失敗: {r_dis.stderr.strip()}"], stats
 
     funcs = parse_disassembly(r_dis.stdout)
+    missing = kernel_names - {name for name, (insns, _) in funcs.items() if insns}
+    if not kernels or not funcs or missing:
+        failures.append(f"{label}: カーネルの逆アセンブルが不完全です ({sorted(missing)})")
     for fn_name, (insns, lbls) in funcs.items():
         isa_viols, b_cnt, l_cnt = analyze_function_isa(
-            fn_name, insns, lbls, is_kernel=(fn_name in kernel_names)
+            fn_name, insns, lbls, is_kernel=(fn_name in kernel_names), label=label
         )
         stats["barriers"] += b_cnt
         stats["loops"] += l_cnt
@@ -993,6 +1441,29 @@ def resolve_object_path(entry: dict[str, Any], build_dir: Path) -> Path | None:
     return cand
 
 
+def collect_hip_objects(
+    compile_db: list[dict[str, Any]], build_dir: Path
+) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]], list[str]]:
+    targets = {rel: set() for rel in COOP_ELF_SOURCES + P2P_ELF_SOURCES}
+    failures: list[str] = []
+    for entry in compile_db:
+        src = str(entry.get("file", "")).replace("\\", "/")
+        for rel, paths in targets.items():
+            if src != rel and not src.endswith("/" + rel):
+                continue
+            obj = resolve_object_path(entry, build_dir)
+            if obj is None:
+                failures.append(f"{rel}: オブジェクトの出力先が不明です")
+            else:
+                paths.add(obj)
+    for rel, paths in targets.items():
+        if not paths:
+            failures.append(f"{rel}: compile_commands.json に検査対象がありません")
+    coop = [(rel, obj) for rel in COOP_ELF_SOURCES for obj in sorted(targets[rel])]
+    p2p = [(rel, obj) for rel in P2P_ELF_SOURCES for obj in sorted(targets[rel])]
+    return coop, p2p, failures
+
+
 def inspect_hip_object(
     obj_path: Path,
     label: str,
@@ -1016,7 +1487,7 @@ def inspect_hip_object(
             text=True,
         )
         if r1.returncode != 0 or not fatbin.is_file() or fatbin.stat().st_size == 0:
-            return [], stats
+            return [f"{label}: .hip_fatbin の抽出失敗: {r1.stderr.strip()}"], stats
         r2 = subprocess.run(
             [
                 tools["bundler"],
@@ -1149,10 +1620,34 @@ def main(argv: list[str] | None = None) -> int:
     src_group = ap.add_mutually_exclusive_group(required=True)
     src_group.add_argument("--build-dir", type=Path, help="CMake ビルドディレクトリ")
     src_group.add_argument("--binary", type=Path, help="埋込 HSACO を持つリンク済み実行ファイル")
+    src_group.add_argument(
+        "--check-source-only",
+        action="store_true",
+        help="ソースコードのメモリスコープ定数混用検査のみ実行",
+    )
+    ap.add_argument("--source-root", type=Path, default=None, help="ソース検査対象のリポジトリルート")
     ap.add_argument("--arch", choices=sorted(ARCH_PROFILES), default="gfx1201")
     ap.add_argument("--rocm-root", default=None)
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
+
+    source_root = args.source_root
+    if source_root is None:
+        default_root = Path(__file__).resolve().parents[1]
+        if (default_root / "src").is_dir():
+            source_root = default_root
+
+    if args.check_source_only:
+        if source_root is None or not source_root.is_dir():
+            print("FAIL: --source-root が有効なディレクトリではありません", file=sys.stderr)
+            return 1
+        src_viols = check_source_memory_scope_hygiene(source_root)
+        if src_viols:
+            for v in src_viols:
+                print(f"FAIL: {v}", file=sys.stderr)
+            return 1
+        print(f"Source memory-scope hygiene ({source_root}): OK")
+        return 0
 
     arch = ARCH_PROFILES[args.arch]
     tools: dict[str, str] = {}
@@ -1171,6 +1666,8 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory() as bin_tmp:
         labeled_hsacos: list[tuple[str, Path]] = []
         coop_targets: list[tuple[str, Path]] = []
+        p2p_targets: list[tuple[str, Path]] = []
+        failures: list[str] = []
         if args.binary is not None:
             if not args.binary.is_file():
                 print(f"FAIL: 実行ファイルが存在しません: {args.binary}", file=sys.stderr)
@@ -1180,21 +1677,25 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"FAIL: {args.binary} に埋込 GPU-MCU HSACO が見つかりません", file=sys.stderr)
                 return 1
         else:
+            if source_root is None:
+                print("FAIL: ソースルートを指定してください", file=sys.stderr)
+                return 1
+            failures.extend(check_source_memory_scope_hygiene(source_root))
             hsacos = collect_hsaco_paths(args.build_dir)
             if not hsacos:
                 print(f"FAIL: {args.build_dir} に GPU-MCU HSACO が見つかりません", file=sys.stderr)
                 return 1
+            for required in ("gpu_mcu_micro_fsm.elf.hsaco", "gpu_mcu_p2p_allreduce_mcu.elf.hsaco"):
+                if not any(h.name == required for h in hsacos):
+                    failures.append(f"{required}: 検査対象の HSACO がありません")
             labeled_hsacos = [(h.name, h) for h in hsacos]
             db_path = args.build_dir / "compile_commands.json"
-            if db_path.is_file():
-                compile_db = json.loads(db_path.read_text(encoding="utf-8"))
-                for entry in compile_db:
-                    src = str(entry.get("file", "")).replace("\\", "/")
-                    for target_rel in COOP_ELF_SOURCES:
-                        if src.endswith(target_rel):
-                            obj = resolve_object_path(entry, args.build_dir)
-                            if obj is not None:
-                                coop_targets.append((target_rel, obj))
+            if not db_path.is_file():
+                print(f"FAIL: {db_path} がありません", file=sys.stderr)
+                return 1
+            compile_db = json.loads(db_path.read_text(encoding="utf-8"))
+            coop_targets, p2p_targets, errors = collect_hip_objects(compile_db, args.build_dir)
+            failures.extend(errors)
 
         mcu_vgpr = DEFAULT_MCU_FSM_VGPR
         mcu_lds_bytes = DEFAULT_MCU_FSM_LDS
@@ -1210,12 +1711,12 @@ def main(argv: list[str] | None = None) -> int:
                                 mcu_lds_bytes = km.lds_size + MCU_FSM_DYNAMIC_LDS_BYTES
                                 break
 
-        failures: list[str] = []
         total_kernels = 0
         total_barriers = 0
         total_loops = 0
         total_hsacos = 0
         total_coop_objs = 0
+        total_p2p_objs = 0
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             futs = []
@@ -1250,6 +1751,20 @@ def main(argv: list[str] | None = None) -> int:
                         args.verbose,
                     )
                 )
+            for rel, obj in p2p_targets:
+                total_p2p_objs += 1
+                futs.append(
+                    pool.submit(
+                        inspect_hip_object,
+                        obj,
+                        rel,
+                        arch,
+                        tools,
+                        mcu_vgpr,
+                        mcu_lds_bytes,
+                        args.verbose,
+                    )
+                )
             for fut in futs:
                 f_list, st = fut.result()
                 failures.extend(f_list)
@@ -1263,8 +1778,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         print(
-            f"MCU HSACO / coop ELF static safety ({arch.name}): OK "
-            f"(hsacos={total_hsacos}, coop_objs={total_coop_objs}, "
+            f"MCU HSACO / coop+P2P ELF static safety ({arch.name}): OK "
+            f"(hsacos={total_hsacos}, coop_objs={total_coop_objs}, p2p_objs={total_p2p_objs}, "
             f"kernels={total_kernels}, barriers={total_barriers}, loops={total_loops})"
         )
         return 0

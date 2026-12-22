@@ -1,8 +1,8 @@
 #include <shelf/models/qwen35/model/executor_definition.h>
 
 #include <shelf/models/qwen35/model/qwen35_config.h>
+#include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 
 #include <string>
@@ -10,23 +10,6 @@
 namespace shelf {
 namespace qwen35 {
 namespace {
-
-void count_loop_core_layers(const Qwen35TextConfig& tc,
-                            const ExecutorConfig& cfg,
-                            uint32_t& extra_gdn,
-                            uint32_t& extra_attn) {
-    extra_gdn = 0u;
-    extra_attn = 0u;
-    if (cfg.loop_depth <= 1u || cfg.loop_core_end <= cfg.loop_core_start ||
-        cfg.loop_core_end > tc.num_hidden_layers) {
-        return;
-    }
-    const uint32_t extra_passes = cfg.loop_depth - 1u;
-    for (uint32_t l = cfg.loop_core_start; l < cfg.loop_core_end; ++l) {
-        if (layer_is_gdn(tc, l)) extra_gdn += extra_passes;
-        else extra_attn += extra_passes;
-    }
-}
 
 Status compare_geometry(uint32_t expected_gdn_layers,
                         const GdnStatePoolLayout& expected_gdn,
@@ -84,47 +67,9 @@ Result<ModelDefinition> build_model_definition(
 
     std::vector<LayerOverrideSource> overrides =
         read_layer_override_sources(static_cast<uint32_t>(model.text_config().hidden_size));
-    std::vector<uint32_t> override_layers;
-    override_layers.reserve(overrides.size());
-    for (const auto& ov : overrides) override_layers.push_back(ov.layer);
 
-    Qwen35LowerOptions lower_options;
-    lower_options.rope_profile = config.rope_profile;
-    lower_options.emit_normed_token_hidden = config.emit_normed_token_hidden;
-    lower_options.hidden_taps = std::span<const uint32_t>(
-        config.target_hidden_taps.data(), config.target_hidden_tap_count);
-    lower_options.tp = config.tp;
-    lower_options.tp_combine_f32 = config.tp_combine_f32 != 0;
-    lower_options.override_layers =
-        std::span<const uint32_t>(override_layers.data(), override_layers.size());
-    lower_options.looped_adapter = model.looped_adapter();
-    lower_options.loop_depth = config.loop_depth;
-    lower_options.loop_gate = config.loop_gate;
-    lower_options.loop_cd_alpha = config.loop_cd_alpha;
-
-    auto lower_res =
-        lower_qwen35_to_primitives(model.text_config(), model.weights(), lower_options);
-    if (!lower_res.ok()) return lower_res.status();
-
-    ExecutorModelInput input;
     const auto& tc = model.text_config();
-    input.model.geometry.hidden_size = tc.hidden_size;
-    input.model.geometry.vocab_size = tc.vocab_size;
-    input.model.geometry.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
-    input.model.embed_tokens = &model.weights().embed_tokens;
-    input.lowered = lower_res.release();
-    input.layer_overrides = std::move(overrides);
-
     ExecutorConfig exec_config = config;
-    if (model.looped_adapter() != nullptr && config.loop_depth > 1u) {
-        exec_config.loop_core_start = model.looped_adapter()->meta.core_start;
-        exec_config.loop_core_end = model.looped_adapter()->meta.core_end;
-        exec_config.loop_think_start_id = model.looped_adapter()->think_start_token_id;
-        exec_config.loop_think_end_id = model.looped_adapter()->think_end_token_id;
-    }
-    uint32_t extra_gdn = 0u;
-    uint32_t extra_attn = 0u;
-    count_loop_core_layers(tc, exec_config, extra_gdn, extra_attn);
 
     exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
         static_cast<double>(tc.attention_head_dim) * tc.partial_rotary_factor);
@@ -134,7 +79,7 @@ Result<ModelDefinition> build_model_definition(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(tc.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        static_cast<std::uint32_t>(count_layer_topology(tc).attention_layers) + extra_attn;
+        static_cast<std::uint32_t>(count_layer_topology(tc).attention_layers);
     exec_config.gdn_key_heads = tc.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(tc.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = tc.stop_tokens;
@@ -144,8 +89,34 @@ Result<ModelDefinition> build_model_definition(
     exec_config.default_verify_graph_cache =
         identity == "qwen3_5" || identity == "qwen3_5_text";
 
+    Qwen35DirectOptions direct_options;
+    direct_options.hidden_taps = std::span<const uint32_t>(
+        config.target_hidden_taps.data(), config.target_hidden_tap_count);
+    direct_options.tp = config.tp;
+    direct_options.tp_combine_f32 = config.tp_combine_f32 != 0;
+    direct_options.rope_profile = config.rope_profile;
+    direct_options.emit_normed_token_hidden = config.emit_normed_token_hidden;
+    direct_options.max_batch_rows = exec_config.max_batch_rows;
+    direct_options.max_output_rows = exec_config.max_scheduled_output_rows != 0u
+        ? exec_config.max_scheduled_output_rows
+        : exec_config.max_scheduled_requests;
+    auto direct_res =
+        build_qwen35_direct_forward(tc, model.weights(), direct_options);
+    if (!direct_res.ok()) return direct_res.status();
+    auto built = direct_res.release();
+
+    ExecutorModelInput input;
+    input.model.geometry.hidden_size = tc.hidden_size;
+    input.model.geometry.vocab_size = tc.vocab_size;
+    input.model.geometry.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+    input.model.embed_tokens = &model.weights().embed_tokens;
+    input.lowered.weights = std::move(built.weights);
+    input.lowered.parameters = std::move(built.parameters);
+    input.layer_overrides = std::move(overrides);
+    exec_config.direct_forward = std::move(built.hooks);
+
     const uint32_t expected_gdn_layers =
-        static_cast<std::uint32_t>(count_layer_topology(tc).gdn_layers) + extra_gdn;
+        static_cast<std::uint32_t>(count_layer_topology(tc).gdn_layers);
     const GdnStatePoolLayout expected_gdn = make_qwen35_gdn_state_layout_local(
         tc, expected_gdn_layers,
         config.tp != nullptr ? config.tp->local_gdn_key_heads

@@ -180,9 +180,6 @@ Status Residency::reserve() {
     lm_done_rec = {};
     lm_arrived_rec = {};
     lm_consumed_rec = {};
-    const auto vmm = std::getenv("SHELF_ARENA_VMM");
-    if (!multi_gpu_vmm_allowed(ranks, vmm ? vmm : ""))
-        throw std::runtime_error("Hy4 の複数 GPU 実行では SHELF_ARENA_VMM=1 を使用できません");
     for (int r = 0; r < ranks; ++r) {
         const int device = model.devices[r];
         if (device < 0 || device >= count)
@@ -593,25 +590,22 @@ bool probe_peer_direction(const Residency &gpu, int src, int dst, Residency::Pee
 }
 }
 bool Residency::configure_transports(PeerProbe probe) {
-    auto transport = std::getenv("SHELF_HY4_TP_TRANSPORT");
-    const std::string_view mode = transport ? transport : "";
-    const bool force_host = mode == "host";
     bool host_reduce = false;
     lm_host_fallback = false;
-    push = mode.empty() || mode == "push";
+    push = true;
     peer = {};
     for (int dst = 0; dst < ranks; ++dst)
         for (int src = 0; src < ranks; ++src) {
             if (src == dst)
                 continue;
             if (physical[dst] == physical[src]) {
-                peer[dst][src] = !force_host;
+                peer[dst][src] = true;
                 continue;
             }
             int accessible = 0;
             check(hipSetDevice(physical[dst]));
             check(hipDeviceCanAccessPeer(&accessible, physical[dst], physical[src]));
-            if (accessible && !force_host) {
+            if (accessible) {
                 auto status = hipDeviceEnablePeerAccess(physical[src], 0);
                 peer[dst][src] = status == hipSuccess || status == hipErrorPeerAccessAlreadyEnabled;
                 if (status == hipSuccess)
@@ -686,9 +680,6 @@ bool Residency::configure_transports(PeerProbe probe) {
     return host_reduce;
 }
 void Residency::upload() {
-    const auto vmm = std::getenv("SHELF_ARENA_VMM");
-    if (!multi_gpu_vmm_allowed(ranks, vmm ? vmm : ""))
-        throw std::runtime_error("Hy4 の複数 GPU 実行では SHELF_ARENA_VMM=1 を使用できません");
     const char *profile = nullptr;
     const bool host_reduce = configure_transports();
     const auto begin = std::chrono::steady_clock::now();

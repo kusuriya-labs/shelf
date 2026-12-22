@@ -23,9 +23,8 @@ void run_batch_decode_parity_suite(
     build_synthetic_weights(arena, cfg, kv_dtype == shelf::kernel::KVCacheDType::ROTG4 ? 3u : 4u,
                             false, weights, rng);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, std::max(24u, m_rows), std::max(16u, m_rows)));
     check(lowered.ok(), "batch decode lower");
     if (!lowered.ok()) return;
 
@@ -55,7 +54,6 @@ void run_batch_decode_parity_suite(
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -64,9 +62,9 @@ void run_batch_decode_parity_suite(
         input.uses_ple_conv_state = true;
         input.ple_conv_layers = 1u;
         input.ple_conv_channels = 4u * 2048u;
-
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = std::max(24u, m_rows);
         ec.max_scheduled_requests = std::max(16u, m_rows);
         ec.max_scheduled_output_rows = std::max(16u, m_rows);
@@ -216,10 +214,8 @@ void run_multi_verify_parity_suite(
         apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng, 0.0005f);
     }
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    lopts.hidden_taps = tap_layers;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, std::max(64u, m_rows), std::max(64u, m_rows), tap_layers));
     check(lowered.ok(), "multi verify lower");
     if (!lowered.ok()) return;
 
@@ -266,7 +262,6 @@ void run_multi_verify_parity_suite(
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -275,9 +270,9 @@ void run_multi_verify_parity_suite(
         input.uses_ple_conv_state = true;
         input.ple_conv_layers = 1u;
         input.ple_conv_channels = 4u * 2048u;
-
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.disable_head_screen = true;
         ec.max_batch_rows = std::max(64u, m_rows);
         ec.max_scheduled_requests = std::max(16u, num_reqs);

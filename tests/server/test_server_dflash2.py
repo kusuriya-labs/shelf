@@ -55,7 +55,6 @@ def main() -> int:
                             max_concurrent_requests=1,
                             kv_cache_dtype=KV_DTYPE,
                             dflash2_model_dir=DFLASH2_MODEL_DIR,
-                            env={"SHELF_BATCH_TRACE": "1"},
                             startup_timeout=420.0)
     try:
         harness.start()

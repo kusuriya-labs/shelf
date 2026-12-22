@@ -159,10 +159,7 @@ SpecCouplingPolicy resolve_spec_coupling_policy() noexcept {
     if (g_policy_override_active) {
         return g_policy_override;
     }
-    SpecCouplingPolicy policy{};
-    policy.coupling_mode =
-        parse_spec_sampling_coupling_mode(std::getenv("SHELF_SPEC_SAMPLING_COUPLING"));
-    return policy;
+    return SpecCouplingPolicy{};
 }
 
 ScopedSpecCouplingPolicy::ScopedSpecCouplingPolicy(SpecCouplingPolicy policy) noexcept

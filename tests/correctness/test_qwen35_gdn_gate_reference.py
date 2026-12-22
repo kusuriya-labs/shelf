@@ -47,9 +47,9 @@ def main() -> int:
         return fail("the fixture config declares output_gate_type")
 
     build_dir = Path(os.environ.get("SHELF_BUILD_DIR", REPO_ROOT / "build"))
-    compute = build_dir / "shelf-compute"
-    if not compute.exists():
-        print(f"shelf-compute not found: {compute}", file=sys.stderr)
+    runner = build_dir / "tests" / "shelf_test_correctness_runner"
+    if not runner.exists():
+        print(f"shelf_test_correctness_runner not found: {runner}", file=sys.stderr)
         return 77
 
     with tempfile.TemporaryDirectory(prefix="shelf_gdn_gate_") as tmp:
@@ -58,25 +58,19 @@ def main() -> int:
         ids_path.write_text("\n".join(str(v) for v in input_ids))
         hidden_dir = tmp_path / "hidden"
         hidden_dir.mkdir()
-        env = os.environ.copy()
-        env["SHELF_QWEN35_KERNEL_MODE"] = "correctness"
-        env["SHELF_DEBUG_HIDDEN_FILE"] = str(hidden_dir)
         run = subprocess.run(
             [
-                str(compute),
+                str(runner),
                 "--model-dir", str(FIXTURE_DIR),
                 "--input-ids-file", str(ids_path),
                 "--max-new-tokens", "1",
                 "--max-seq-len", "512",
-                "--kv-cache-dtype", "bf16",
-                "--no-mtp",
                 "--device", os.environ.get("SHELF_TEST_DEVICE", "0"),
                 "--arena-gib", os.environ.get("SHELF_GDN_GATE_ARENA_GIB", "2"),
-                "--max-concurrent-requests", "1",
-                "--prefix-cache", "0",
                 "--hidden-taps", str(TAP),
+                "--dump-hidden-dir", str(hidden_dir),
             ],
-            capture_output=True, text=True, env=env,
+            capture_output=True, text=True,
         )
         tap_path = hidden_dir / f"prefill_L{TAP}.bin"
         if not tap_path.exists():

@@ -1,6 +1,6 @@
 #include <shelf/kernels/optimized/activation_quantize.h>
 #include <shelf/quantization/fp8/fp8_frag.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/core/gpu/cleanup.h>

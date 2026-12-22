@@ -7,7 +7,7 @@
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/models/tp_rank_model.h>

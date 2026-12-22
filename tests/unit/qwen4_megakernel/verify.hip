@@ -33,11 +33,9 @@ void run_verify_parity_suite(const char* tag,
         apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng, 0.0005f);
     }
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    lopts.hidden_taps = tap_layers;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
-    check(lowered.ok(), "verify lower_qwen4_to_primitives");
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 64u, 64u, tap_layers));
+    check(lowered.ok(), "verify build_qwen4_direct_forward");
     if (!lowered.ok()) return;
 
     const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
@@ -85,7 +83,6 @@ void run_verify_parity_suite(const char* tag,
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -97,6 +94,7 @@ void run_verify_parity_suite(const char* tag,
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = std::max(8u, m_rows);
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = std::max(8u, m_rows);
@@ -427,11 +425,9 @@ void test_verify_qsa_batch_size_invariance(hipStream_t stream) {
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
 
     const std::vector<uint32_t> tap_layers = {19u, 23u, 27u, 31u, 35u};
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    lopts.hidden_taps = tap_layers;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
-    check(lowered.ok(), "batch_inv lower_qwen4_to_primitives");
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 64u, 64u, tap_layers));
+    check(lowered.ok(), "batch_inv build_qwen4_direct_forward");
     if (!lowered.ok()) return;
 
     const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
@@ -451,7 +447,6 @@ void test_verify_qsa_batch_size_invariance(hipStream_t stream) {
     input.model.geometry.vocab_size = cfg.vocab_size;
     input.model.geometry.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
     input.model.embed_tokens = &weights.embed_tokens;
-    input.lowered = lowered.value();
     input.uses_qsa_state = true;
     input.qsa_layers = 10u;
     input.qsa_head_dim = 128u;
@@ -463,6 +458,7 @@ void test_verify_qsa_batch_size_invariance(hipStream_t stream) {
 
     q35::ExecutorConfig ec;
     apply_qwen4_config(ec, cfg, weights);
+    apply_direct_build(input, ec, lowered.value());
     ec.max_batch_rows = 32u;
     ec.max_scheduled_requests = 4u;
     ec.max_scheduled_output_rows = 32u;

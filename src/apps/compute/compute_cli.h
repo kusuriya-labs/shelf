@@ -7,7 +7,6 @@
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/io/token_ids.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/inference/scheduling/sampling_params.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/scheduling/schedule_plan.h>
@@ -85,8 +84,6 @@ struct ComputeOptions {
     std::string kv_tier_dir;
     unsigned long working_set_reserve_gib = 0;
     std::string rope_factor = "auto";
-    std::string loop_adapter;
-    unsigned long loop_depth = 0;
     bool ja_langmix_guard = false;
     std::string logit_bias_file;
     shelf::core::RuntimeTuning tuning{};

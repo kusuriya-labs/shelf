@@ -708,7 +708,7 @@ __global__ void graph_barrier_kernel(uint32_t *rank_epoch, uint32_t *published, 
             __builtin_amdgcn_s_sleep(2);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 }
 void tp_graph_barrier(uint32_t *rank_epoch, uint32_t *published, int rank, uint32_t mask, hipStream_t stream) {
     graph_barrier_kernel<<<1, 32, 0, stream>>>(rank_epoch, published, rank, mask);

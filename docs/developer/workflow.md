@@ -13,6 +13,7 @@
 | GPU カーネル・GPU を使う量子化処理 | Release ビルドで警告を増やさず、カーネルの資源・静的 ISA 検査（スピル 0・Waterfall 0）と[必須テスト一式](testing.md#required-acceptance)を通す | `tools/analyze_kernel_isa.py`（`loop` / `trace`）と `rocprofv3` で律速箇所・ISA 証跡を確認し、実モデルで KLD と出力 ID を確認する |
 | GPU-MCU・協調カーネル | GPU の必須項目に加え、[CPU での事前検査](testing.md#gpu-mcu-の完全-cpu-事前防御ゲート)を通し、[上流実装規約](#gpu-mcu-と-aql-の上流実装規約)を守る。協調カーネルや常駐 AQL を使う新規 GPU テストに `RESOURCE_LOCK qwen4_megakernel` を設定する | サニタイザーで検査し、形式検証の対象を変更した場合は Lean 4 で証明を再確認する |
 | 投機デコード | GPU の必須項目に加え、ロールバックと状態の整合性を検証する | 実モデルで受理数、出力 ID、KLD、終了時のリソース使用数を確認する |
+| 新規モデルファミリー対応 | GPU・CPU 側の必須項目に加え、[新規モデルファミリー対応時の必須対応範囲](#6-新規モデルファミリー対応時の必須対応範囲)の全必須項目（モデル機能に応じた条件付き必須を含む）を通す | 次段最適化の候補を整理し、計測条件と既定ポリシーの採否根拠を記録する |
 
 文書だけの変更にビルドや GPU テストは不要である。必須テストの失敗を隠すために、しきい値を緩めたりテストをスキップしたりしてはならない。
 
@@ -173,3 +174,52 @@ GPU-MCU や生 AQL の変更では、実機ハングを未然に防ぐため次�
 - **GPU の負荷実行中は SMU メトリクスを取得しない。** `rocm-smi`、`amd-smi metric`、`gpu_metrics` の読み出しで異常終了するおそれがある。温度は負荷をかける直前と直後だけ `amd-smi metric -t` で確認する。[監視上の制約](testing.md#gpu-負荷をかけている間の監視制約)を参照する。
 - **CLI の自動生成部分は手で編集しない。** オプション変更後は `python3 tools/gen_cli_docs.py --build-dir build` で表を再生成し、同じコマンドに `--check` を付けて確認する。`test_cli_docs_sync` は C++ 側を検査する。[オプション表の同期](testing.md#cli-option-表の同期)を参照する。
 - **診断時の実行時間を性能比較に使わない。** `SHELF_OP_DUMP=1` や `SHELF_POISON_WORKSPACE_7F=1` は診断用である。マイクロベンチマークでは L3 キャッシュの再利用で順位が逆転する場合もあるため、[実モデルでの交互測定](kernel_optimization_and_fusion.md#時間計測の禁則)で採否を判断する。
+
+## 6. 新規モデルファミリー対応時の必須対応範囲
+
+本節の必須対応範囲は Agent 向け汎用 LLM を対象とする。翻訳特化・短文特化・埋め込み専用など Agent 向け LLM 以外のモデルについては、用途・文脈長・運用形態に応じて必須範囲を個別に検討する。
+
+新しいモデルファミリーを本体へ受け入れる際の対応範囲は、次の 3 層で区分する。第 1 層と該当する第 2 層をすべて満たすことを初期対応の完了条件とし、第 3 層は初期対応のブロッカーにしない。
+
+### 1. 全新規モデルで必須（受け入れ下限）
+
+- **識別・量子化**:
+  - `config.json` の `model_type` allowlist ゲートを実装し、未対応の構成は重みを開く前に `Status::unsupported` で拒否する。
+  - 量子化器（`tools/quantize/`）および 128 整列パディング済み `lm_head` に対応し、`tools/quantize/validate_exl3.py` を通す（[quantization.md](quantization.md)）。
+- **コア精度・資源**:
+  - 実モデルの HF / Oracle 出力とのロジット・ID パリティ（KLD・Top-1 一致率）を確認する（[testing.md](testing.md#実モデル同一入力-kld--ロジットパリティスモークゲート)）。
+  - 終了時に KV ページ、系列スロット、状態スロット（GDN / GDP 等）、VRAM の残留リークがいずれも 0（0 B）へ戻ることを確認する。
+- **KV キャッシュ（`rotg4` 必須）**:
+  - Attention KV を持つ全モデル（`head_dim = 64 / 128 / 256`）で、`rotg4:k4v4`・`rotg4:k5v4`（および `fp8`・`bf16`）の読み書きに対応し、長文（`64K–128K`）Decode のパリティおよび速度劣化の有無を確認する。
+  - `--kv-cache-dtype auto` の選択対象に `rotg4` を含めて解決経路を実装し、標準入出力で通信する実行経路では解決結果を `pong.capabilities` へ反映する（[default_policies.md](default_policies.md#5-サーバーと計算プロセスの既定値)）。
+- **融合 Megakernel（FusedMK）**:
+  - Decode 経路の融合 Megakernel を実装する（単一 GPU モデルは永続 FusedMK、`TP >= 2` モデルは融合層カーネル＋HIP Graph または協調 FusedMK）。
+  - 投機デコード対応モデルでは Verify 側も融合／永続 MK に対応する（詳細は第 2 層を参照）。
+- **サンプリング完全対応**:
+  - Greedy および公式推奨設定に加え、**`top_p < 1.0`・`min_p`・`temperature`・`presence_penalty`** の全組合せで CPU 参照と 100% ID 一致することを確認する（[sampling.md](sampling.md)）。
+  - **マルチ CTA 並列実装により `c=1` の生成速度を大幅に落とさないこと**を必須とし、1-CTA の素朴な実装は許容しない。
+- **サーバー・プロトコル（対話モデル）**:
+  - 実 `chat_template.jinja`、思考チャネル（[reasoning.md](reasoning.md)）、ツール呼び出し、`tool_choice`、構造化出力（XGrammar）に対応する（[server_status.md](server_status.md)）。
+  - **非ストリームと任意分割ストリームの完全一致**（ByteLevel UTF-8 マルチバイト境界を含む）を検証する。
+  - VRAM の許容範囲で連続バッチング（`c=1..16` 以上）を動作させる。
+- **ベンチ・文書同期**:
+  - [§3 性能と品質の測定](#3-性能と品質の測定)に従い、標準ベンチ（Greedy 複数回＋公式推奨 Sampling 1 回＋長文＋並列）を実測して記録する。
+  - `docs/developer/` 配下のモデル固有文書、[default_policies.md](default_policies.md)、[AGENTS.md](../../AGENTS.md) を同期し、`python3 tools/gen_cli_docs.py --check` を通す。
+
+### 2. モデルの機能に応じて必須（条件付き必須）
+
+- **投機デコード（MTP / DFlash2 / DFly2）**:
+  - 検証および全状態（KV / GDN / GDP / PLE）のロールバックで AR 基準と完全一致させる。
+  - Verify 側も融合／永続 MK に対応し、`ms/round` と受理長 $\tau$（`accepted`・`tok/round`）を計測する。
+  - 並列実行時の `verify_budget` 動的制御（高並列での自動縮退・Auto-AR 退避を含む）を実装し、`c=8..16+` 等で投機 ON が AR を下回る逆転を防ぐ（[default_policies.md](default_policies.md#自動予算の適用条件)）。
+  - **ドラフター KV は `FP8`（`FP8_E4M3`）を標準とする**: 主層は `rotg4`（`k4v4` / `k5v4`）＋`fp8` / `bf16` を必須とする一方、通常の 1 層 MTP・多層 DFlash2 / DFly2 ドラフターの KV キャッシュは **`FP8`（`FP8_E4M3`）を標準**とし、`--kv-cache-dtype auto` で主層 `rotg4` を選択した際はドラフター `fp8` と自動組合せする（独立小型 LLM ドラフター等の例外を除きドラフターの `rotg4` 化は不要とし、受理長 $\tau$ の維持とロールバック簡潔性を優先する。[default_policies.md](default_policies.md#5-サーバーと計算プロセスの既定値)）。
+- **Vision**:
+  - 画像エンコーダおよびプロジェクタの実画像 E2E パリティとサーバー経由の画像入力に対応する（VRAM 制約に応じて CPU ViT オフロードを含める）。
+- **単一 32 GB R9700 超過モデル**:
+  - `TP=2`（必要に応じ `TP=4`）での P2P 実行に対応し、2-GPU 試験および P2P 異常中断試験を通す（[multi-gpu.md](multi-gpu.md)）。
+
+### 3. 次段最適化（初期対応のブロッカーにしない）
+
+- GPU-MCU / 生 AQL 自律バースト（導入時は [Lean 4 形式検証](gpu_mcu_formal_verification.md)と [HSACO 静的安全性ゲート](testing.md#gpu-mcu-の完全-cpu-事前防御ゲート)の通過が必須）
+- Prefill Sequence Parallelism
+- `c=32` 以上の高並列拡張など

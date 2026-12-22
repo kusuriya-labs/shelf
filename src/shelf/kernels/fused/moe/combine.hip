@@ -517,7 +517,7 @@ __device__ __forceinline__ void moe_combine_vec8_body(
     *reinterpret_cast<uint4*>(output + static_cast<size_t>(t) * features + f) = out_pack;
     if constexpr (PeerOut) {
         *reinterpret_cast<uint4*>(peer_output + static_cast<size_t>(t) * features + f) = out_pack;
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -596,7 +596,7 @@ __global__ void __launch_bounds__(kCombineVec8Threads) moe_combine_from_packed_v
     *reinterpret_cast<uint4*>(output + static_cast<size_t>(t) * output_row_stride + f) = out_pack;
     if constexpr (PeerOut) {
         *reinterpret_cast<uint4*>(peer_output + static_cast<size_t>(t) * features + f) = out_pack;
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     }
 }
 

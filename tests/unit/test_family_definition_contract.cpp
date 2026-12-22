@@ -161,7 +161,6 @@ int main() {
         check(definition.ok(), "plamo definition");
         if (!definition.ok()) return 1;
         check(definition.value().config.direct_forward.active(), "plamo direct_forward active");
-        check(definition.value().input.lowered.graph.nodes.empty(), "plamo graph empty");
         check(definition.value().config.custom_decode.whole_program_dispatch != nullptr,
               "plamo megakernel hook installed");
         check(definition.value().config.custom_decode.restrict_graph_to_single_decode,
@@ -171,7 +170,6 @@ int main() {
         check(unified.ok(), "plamo definition plan");
         if (!unified.ok()) return 1;
         check(unified.value().direct_only, "plamo direct_only plan");
-        check(unified.value().program_set.programs[0].dispatches.empty(), "plamo program_set empty");
         check(unified.value().arena_bytes > 0u, "plamo arena bytes");
         check(unified.value().logits_width == cfg.vocab_size, "plamo logits width");
         check(unified.value().rope_table_count == 2u, "plamo rope table count");
@@ -185,17 +183,13 @@ int main() {
         check(definition.ok(), "hunyuan definition");
         if (!definition.ok()) return 1;
         check(definition.value().config.direct_forward.active(), "hunyuan direct_forward active");
-        check(definition.value().input.lowered.graph.nodes.empty(), "hunyuan graph empty");
         check(definition.value().config.stop_tokens == cfg.stop_tokens, "hunyuan stop tokens");
         check(definition.value().config.custom_decode.whole_program_dispatch != nullptr,
               "hunyuan megakernel hook installed");
-        check(definition.value().config.custom_decode.layer_dispatch == nullptr,
-              "hunyuan legacy layer_dispatch removed");
         auto unified = rt::plan_executor(std::move(definition.value()), 2u);
         check(unified.ok(), "hunyuan definition plan");
         if (!unified.ok()) return 1;
         check(unified.value().direct_only, "hunyuan direct_only plan");
-        check(unified.value().program_set.programs[0].dispatches.empty(), "hunyuan program_set empty");
         check(unified.value().arena_bytes > 0u, "hunyuan arena bytes");
         check(unified.value().logits_width == cfg.vocab_size, "hunyuan logits width");
         check(unified.value().rope_table_count == 1u, "hunyuan rope table count");
@@ -209,12 +203,10 @@ int main() {
         check(definition.ok(), "muse definition");
         if (!definition.ok()) return 1;
         check(definition.value().config.direct_forward.active(), "muse direct_forward active");
-        check(definition.value().input.lowered.graph.nodes.empty(), "muse graph empty");
         auto unified = rt::plan_executor(std::move(definition.value()), 2u);
         check(unified.ok(), "muse definition plan");
         if (!unified.ok()) return 1;
         check(unified.value().direct_only, "muse direct_only plan");
-        check(unified.value().program_set.programs[0].dispatches.empty(), "muse program_set empty");
         check(unified.value().logits_width == cfg.vocab_size, "muse logits width");
         check(unified.value().rope_table_count == 1u, "muse rope table count");
     }

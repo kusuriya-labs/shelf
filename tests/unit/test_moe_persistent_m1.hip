@@ -10,7 +10,7 @@
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/projection.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
-#include <shelf/runtime/program/moe_plan_scratch.h>
+#include <shelf/runtime/execution/moe_plan_scratch.h>
 
 #include <hip/hip_runtime.h>
 

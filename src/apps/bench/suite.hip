@@ -17,7 +17,6 @@
 #include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <hip/hip_runtime.h>
 #include <nlohmann/json.hpp>
@@ -749,12 +748,6 @@ bool build_single_gpu_serve_compute_config(const SuiteOptions& opts,
     config.decode_backend = opts.decode_backend;
     config.prefix_cache = sv.prefix_cache;
     config.working_set_reserve_bytes = 0u;
-    config.loop_adapter = opts.loop_adapter;
-    config.loop_depth = static_cast<uint32_t>(opts.loop_depth);
-    shelf::runtime::LoopGateMode gate = shelf::runtime::LoopGateMode::Think;
-    (void)shelf::runtime::parse_loop_gate_mode(opts.loop_gate, gate);
-    config.loop_gate = gate;
-    config.loop_cd_alpha = static_cast<float>(opts.loop_cd_alpha);
     if (resolved.has_rope_profile) config.rope_profile = resolved.rope_profile;
 
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
@@ -875,24 +868,6 @@ int run_single_gpu_standard_suite(const SuiteOptions& opts,
         return 1;
     }
     auto loaded_model = std::make_unique<shelf::models::LoadedModel>(model_result.release());
-
-    if (!opts.loop_adapter.empty()) {
-        int max_loop_depth = opts.loop_depth;
-        for (const auto& c : opts.cases) {
-            if (c.kind == SuiteCaseKind::Tg && c.tg.loop_depth > max_loop_depth) {
-                max_loop_depth = c.tg.loop_depth;
-            }
-        }
-        const shelf::Status loop_st = loaded_model->load_looped_adapter(
-            opts.loop_adapter, opts.model_dir, static_cast<uint32_t>(max_loop_depth),
-            *arena, stream);
-        if (!loop_st.ok()) {
-            error = "load_looped_adapter failed: " + loop_st.message();
-            loaded_model.reset();
-            (void)arena->shutdown();
-            return 1;
-        }
-    }
 
     hip_err = hipStreamSynchronize(stream);
     if (hip_err != hipSuccess) {

@@ -19,9 +19,8 @@ void test_int8_w32_embed_tokens_megakernel(hipStream_t stream) {
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
     weights.embed_tokens = make_int8_w32_matrix_gpu(arena, kVocab, cfg.hidden_size, rng);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 16u, 16u));
     check(lowered.ok(), "int8_w32 fallback lower");
     if (!lowered.ok()) return;
 
@@ -41,7 +40,6 @@ void test_int8_w32_embed_tokens_megakernel(hipStream_t stream) {
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -53,6 +51,7 @@ void test_int8_w32_embed_tokens_megakernel(hipStream_t stream) {
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 8u;
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = 1u;
@@ -187,9 +186,8 @@ void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
     apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 16u, 16u));
     check(lowered.ok(), "hybrid hc lower");
     if (!lowered.ok()) return;
 
@@ -210,7 +208,6 @@ void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -222,6 +219,7 @@ void test_hybrid_hc_bf16_int8_w32_megakernel(hipStream_t stream) {
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 8u;
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = 1u;

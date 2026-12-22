@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -210,16 +212,16 @@ amdhsa.kernels:
 
     def test_hunyuan_standalone_residency(self):
         self.assertIn("src/shelf/models/hunyuan_dense/kernels/decode.hip", checker.COOP_ELF_SOURCES)
-        name = "hunyuan_persistent_decode_kernel"
-        for target, count in (("gfx1201", 128), ("gfx1200", 64)):
-            arch = checker.ARCH_PROFILES[target]
-            req = checker.infer_residency_requirement(name, arch)
-            self.assertEqual(req.mode, "standalone")
-            self.assertEqual(req.required_ctas, count)
-            good, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=169), arch, req)
-            self.assertEqual(good, [])
-            bad, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=217), arch, req)
-            self.assertTrue(bad)
+        for name in ("hunyuan_persistent_decode_kernel", "hunyuan_persistent_verify_kernel"):
+            for target, count in (("gfx1201", 128), ("gfx1200", 64)):
+                arch = checker.ARCH_PROFILES[target]
+                req = checker.infer_residency_requirement(name, arch)
+                self.assertEqual(req.mode, "standalone")
+                self.assertEqual(req.required_ctas, count)
+                good, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=169), arch, req)
+                self.assertEqual(good, [])
+                bad, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=217), arch, req)
+                self.assertTrue(bad)
 
     def test_unified_dynamic_grid_qwen4_coop_residency(self):
         arch = checker.ARCH_PROFILES["gfx1201"]
@@ -367,6 +369,320 @@ amdhsa.kernels:
                 make_meta(sym, vgpr=128, lds=12360), arch, req=req
             )
             self.assertTrue(len(viols_bad) > 0, sym)
+
+    def test_p2p_elf_sources_registered(self):
+        for rel in (
+            "src/shelf/models/mistral5/kernels/p2p_fused.hip",
+            "src/shelf/runtime/tp/hip_peer_tp_transport.hip",
+            "src/shelf/kernels/fused/tp_combine.hip",
+            "src/shelf/runtime/tp/tp_argmax.hip",
+            "src/shelf/models/hy4_flash/kernels/ops.hip",
+            "src/shelf/kernels/fused/moe/combine.hip",
+            "src/shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.hip",
+            "src/shelf/runtime/dflash2/tp_proposal.hip",
+            "src/shelf/kernels/arch/mtp/mtp_batch_ops.hip",
+            "src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip",
+        ):
+            self.assertIn(rel, checker.P2P_ELF_SOURCES)
+
+    def test_source_memory_scope_hygiene_passes_on_repo(self):
+        self.assertEqual(checker.check_source_memory_scope_hygiene(ROOT), [])
+
+    def test_source_memory_scope_hygiene_rejects_mismatches_and_ignores_comments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src"
+            src_dir.mkdir(parents=True)
+            (src_dir / "good.hip").write_text(
+                """
+                // __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                /* __hip_atomic_load(p, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM); */
+                const char* doc = "__scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)";
+                __device__ void ok(uint32_t* p) {
+                    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+                    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+                    (void)__hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __hip_atomic_store(p, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                }
+                """,
+                encoding="utf-8",
+            )
+            self.assertEqual(checker.check_source_memory_scope_hygiene(root), [])
+
+            (src_dir / "bad.hip").write_text(
+                """
+                __device__ void bad(uint32_t* p) {
+                    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                    (void)__hip_atomic_load(p, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+                    __scoped_atomic_store_n(
+                        p,
+                        1u,
+                        __ATOMIC_RELEASE,
+                        __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+                """,
+                encoding="utf-8",
+            )
+            viols = checker.check_source_memory_scope_hygiene(root)
+            self.assertEqual(len(viols), 4, viols)
+            self.assertTrue(any("__HIP_MEMORY_SCOPE_SYSTEM" in v for v in viols))
+            self.assertTrue(any("__HIP_MEMORY_SCOPE_AGENT" in v for v in viols))
+            self.assertTrue(any("__MEMORY_SCOPE_SYSTEM" in v for v in viols))
+
+    def test_isa_p2p_scope_dev_downgrade_after_sys_poll_caught_and_fixed_passes(self):
+        bad_poll = """
+0000000000008d00 <tp_graph_barrier_kernel>:
+.Lpoll:
+    global_load_b32 v1, v0, s[0:1] scope:SCOPE_SYS
+    s_wait_loadcnt 0x0
+    v_cmp_ne_u32_e32 vcc_lo, v1, v2
+    s_cbranch_vccnz .Lpoll
+    global_inv scope:SCOPE_DEV
+    s_endpgm
+"""
+        funcs = checker.parse_disassembly(bad_poll)
+        insns, lbls = funcs["tp_graph_barrier_kernel"]
+        viols, _, _ = checker.analyze_function_isa(
+            "tp_graph_barrier_kernel", insns, lbls, label="src/shelf/runtime/tp/hip_peer_tp_transport.hip"
+        )
+        self.assertTrue(any("SCOPE_DEV" in v for v in viols), viols)
+
+        good_poll = bad_poll.replace("global_inv scope:SCOPE_DEV", "global_inv scope:SCOPE_SYS")
+        funcs_ok = checker.parse_disassembly(good_poll)
+        insns_ok, lbls_ok = funcs_ok["tp_graph_barrier_kernel"]
+        viols_ok, _, _ = checker.analyze_function_isa(
+            "tp_graph_barrier_kernel", insns_ok, lbls_ok, label="src/shelf/runtime/tp/hip_peer_tp_transport.hip"
+        )
+        self.assertEqual(viols_ok, [])
+
+        intra_gpu_dev_poll = """
+0000000000001000 <local_grid_barrier_kernel>:
+.Lpoll:
+    global_load_b32 v1, v0, s[0:1] scope:SCOPE_DEV
+    s_wait_loadcnt 0x0
+    v_cmp_ne_u32_e32 vcc_lo, v1, v2
+    s_cbranch_vccnz .Lpoll
+    global_inv scope:SCOPE_DEV
+    s_endpgm
+"""
+        funcs_dev = checker.parse_disassembly(intra_gpu_dev_poll)
+        insns_dev, lbls_dev = funcs_dev["local_grid_barrier_kernel"]
+        viols_dev, _, _ = checker.analyze_function_isa(
+            "local_grid_barrier_kernel", insns_dev, lbls_dev
+        )
+        self.assertEqual(viols_dev, [])
+
+    def test_isa_p2p_missing_global_wb_sys_before_flag_barrier_caught_and_fixed_passes(self):
+        bad_release = """
+0000000000017700 <mistral5_p2p_oneshot_ar2_bf16_kernel>:
+    global_store_b128 v0, v[4:7], s[0:1]
+    s_wait_storecnt 0x0
+    s_barrier_signal -1
+    s_barrier_wait 0xffff
+    global_inv scope:SCOPE_SE
+    global_store_b32 v0, v2, s[2:3] scope:SCOPE_SYS
+    s_endpgm
+"""
+        funcs = checker.parse_disassembly(bad_release)
+        insns, lbls = funcs["mistral5_p2p_oneshot_ar2_bf16_kernel"]
+        viols, _, _ = checker.analyze_function_isa(
+            "mistral5_p2p_oneshot_ar2_bf16_kernel",
+            insns,
+            lbls,
+            label="src/shelf/models/mistral5/kernels/p2p_fused.hip",
+        )
+        self.assertTrue(any("global_wb scope:SCOPE_SYS" in v for v in viols), viols)
+
+        good_release = bad_release.replace(
+            "s_wait_storecnt 0x0",
+            "global_wb scope:SCOPE_SYS\n    s_wait_storecnt 0x0",
+        )
+        funcs_ok = checker.parse_disassembly(good_release)
+        insns_ok, lbls_ok = funcs_ok["mistral5_p2p_oneshot_ar2_bf16_kernel"]
+        viols_ok, _, _ = checker.analyze_function_isa(
+            "mistral5_p2p_oneshot_ar2_bf16_kernel",
+            insns_ok,
+            lbls_ok,
+            label="src/shelf/models/mistral5/kernels/p2p_fused.hip",
+        )
+        self.assertEqual(viols_ok, [])
+
+        bad_push = """
+000000000000a800 <tp_broadcast_copy_peers_kernel>:
+    global_store_b128 v0, v[4:7], s[0:1]
+    s_endpgm
+"""
+        funcs_bp = checker.parse_disassembly(bad_push)
+        insns_bp, lbls_bp = funcs_bp["tp_broadcast_copy_peers_kernel"]
+        viols_bp, _, _ = checker.analyze_function_isa(
+            "tp_broadcast_copy_peers_kernel",
+            insns_bp,
+            lbls_bp,
+            label="src/shelf/runtime/tp/hip_peer_tp_transport.hip",
+        )
+        self.assertTrue(any("global_wb scope:SCOPE_SYS" in v for v in viols_bp), viols_bp)
+
+        good_push = bad_push.replace(
+            "s_endpgm", "global_wb scope:SCOPE_SYS\n    s_wait_storecnt 0x0\n    s_endpgm"
+        )
+        funcs_gp = checker.parse_disassembly(good_push)
+        insns_gp, lbls_gp = funcs_gp["tp_broadcast_copy_peers_kernel"]
+        viols_gp, _, _ = checker.analyze_function_isa(
+            "tp_broadcast_copy_peers_kernel",
+            insns_gp,
+            lbls_gp,
+            label="src/shelf/runtime/tp/hip_peer_tp_transport.hip",
+        )
+        self.assertEqual(viols_gp, [])
+
+        bad_entry_inv = """
+000000000001b700 <tp_sum_residual_bf16_kernel>:
+    global_inv scope:SCOPE_DEV
+    global_load_b128 v[0:3], v4, s[0:1]
+    s_endpgm
+"""
+        funcs_be = checker.parse_disassembly(bad_entry_inv)
+        insns_be, lbls_be = funcs_be["tp_sum_residual_bf16_kernel"]
+        viols_be, _, _ = checker.analyze_function_isa(
+            "tp_sum_residual_bf16_kernel",
+            insns_be,
+            lbls_be,
+            label="src/shelf/kernels/fused/tp_combine.hip",
+        )
+        self.assertTrue(any("SCOPE_DEV" in v for v in viols_be), viols_be)
+
+    def test_scope_argument_must_be_direct_and_from_the_right_family(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "scripts" / "wrap.cuh"
+            path.parent.mkdir()
+            for src in (
+                "__scoped_atomic_thread_fence(__ATOMIC_RELEASE, 5);",
+                "__hip_atomic_load(p, __ATOMIC_RELAXED, 0x1u);",
+                "#define BAD __HIP_MEMORY_SCOPE_SYSTEM\n__scoped_atomic_store_n(p, 4, order, BAD);",
+                "#define F(x) __hip_atomic_load(p, order, x)",
+                "#define F __scoped_atomic_thread_fence\nF(order, __HIP_MEMORY_SCOPE_AGENT);",
+                "#define __MEMORY_SCOPE_SYSTEM 5",
+                "template<int S> void f() { __hip_atomic_load(p, order, S); }",
+                "using S = Bad; __scoped_atomic_thread_fence(order, S::value);",
+                "__scoped_atomic_thread_fence(order, __MEMORY_SCOPE_SYSTEM + 5);",
+                "__scoped_atomic_\\\nthread_fence /* x */ (order,\n__HIP_MEMORY_SCOPE_SYSTEM);",
+                "#define F __scoped_ ## atomic_thread_fence(order, 5)",
+                "__hip_atomic_store(p, f(a, b), order, __MEMORY_SCOPE_SYSTEM);",
+            ):
+                with self.subTest(src=src):
+                    path.write_text(src, encoding="utf-8")
+                    self.assertTrue(checker.check_source_memory_scope_hygiene(root))
+            path.write_text(
+                'auto doc = R"tag(" __hip_atomic_load(p, order, 5); ")tag";\n'
+                '// ignored \\\n__hip_atomic_load(p, order, 5);\n'
+                '#define F(p) __hip_atomic_store(p, \\\n'
+                '__scoped_atomic_load_n(q, order, __MEMORY_SCOPE_DEVICE), order, '
+                '(/* system */ __HIP_MEMORY_SCOPE_SYSTEM))\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(checker.check_source_memory_scope_hygiene(root), [])
+
+    def test_required_objects_must_be_present_and_extractable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertTrue(checker.check_source_memory_scope_hygiene(root))
+            src = checker.P2P_ELF_SOURCES[0]
+            entries = [{"file": src, "output": f"{i}.o"} for i in (1, 1, 2)]
+            _, targets, failures = checker.collect_hip_objects(entries, root)
+            self.assertEqual(len(targets), 2)
+            self.assertTrue(any(checker.COOP_ELF_SOURCES[0] in f for f in failures))
+            obj = targets[0][1]
+            obj.touch()
+            with patch.object(checker.subprocess, "run") as run:
+                run.return_value.returncode = 1
+                run.return_value.stderr = "missing section"
+                failures, _ = checker.inspect_hip_object(
+                    obj, src, checker.ARCH_PROFILES["gfx1201"], {"objcopy": "unused"}, 0, 0
+                )
+            self.assertTrue(any(".hip_fatbin" in f for f in failures))
+
+    def check_isa(self, name, body, label=""):
+        insns, labels = checker.parse_disassembly(f"00000000 <{name}>:\n{body}")[name]
+        return checker.analyze_function_isa(name, insns, labels, label=label)[0]
+
+    def test_sys_payload_release_is_path_sensitive(self):
+        body = """
+    global_wb scope:SCOPE_SYS
+    s_wait_storecnt 0x0
+    buffer_store_b128 v0, v1, s[0:3], 0 scope:SCOPE_SYS
+    s_wait_storecnt 0x0
+    s_barrier_signal -1
+    s_barrier_wait 0xffff
+    s_cbranch_scc0 .Latomic
+    flat_store_b32 v0, v1 scope:SCOPE_SYS
+    global_inv scope:SCOPE_SYS
+    s_endpgm
+.Latomic:
+    global_atomic_add_u32 v0, v1, v2 scope:SCOPE_DEV
+    s_endpgm
+"""
+        name = "shelf_gpu_mcu_p2p_allreduce_burst"
+        self.assertTrue(any("global_wb" in v for v in self.check_isa(name, body)))
+        good = body.replace("s_barrier_signal", "global_wb scope:SCOPE_SYS\n    s_wait_storecnt_dscnt 0\n    s_barrier_signal")
+        self.assertEqual(self.check_isa(name, good), [])
+        self.assertTrue(any("storecnt" in v for v in self.check_isa(name, good.replace("dscnt 0", "dscnt 1"))))
+
+    def test_buffer_poll_and_waits(self):
+        body = """
+.Lpoll:
+    buffer_load_b32 v1, v0, s[0:3], 0 scope:SCOPE_SYS
+    s_wait_loadcnt_dscnt 0x0
+    buffer_inv scope:SCOPE_SYS
+    s_cbranch_vccnz .Lpoll
+    s_endpgm
+"""
+        self.assertEqual(self.check_isa("poll", body), [])
+        bad = body.replace("buffer_inv scope:SCOPE_SYS", "global_inv scope:SCOPE_DEV")
+        self.assertTrue(any("SCOPE_DEV" in v for v in self.check_isa("poll", bad)))
+        self.assertTrue(any("loadcnt" in v for v in self.check_isa("poll", body.replace("dscnt 0x0", "dscnt 1"))))
+        self.assertEqual(self.check_isa("poll", body.replace("s_wait_loadcnt_dscnt 0x0", "s_waitcnt vmcnt(0)")), [])
+
+    def test_poll_wait_across_blocks(self):
+        body = """
+.Lloop:
+    global_load_b32 v1, v0, s[0:1] scope:SCOPE_SYS
+    s_wait_loadcnt 0
+    s_cbranch_vccnz .Lloop
+    global_inv scope:SCOPE_SYS
+    s_endpgm
+"""
+        self.assertEqual(self.check_isa("poll", body), [])
+        bad = body.replace("s_wait_loadcnt 0", "s_nop 0")
+        self.assertTrue(any("loadcnt" in v for v in self.check_isa("poll", bad)))
+
+    def test_peer_output_specializations_require_writeback(self):
+        for name in (
+            "moe_combine_vec8_kernelILb1E",
+            "moe_combine_from_packed_vec8_kernelILb1E",
+            "exl3_mul24_prefill_8a8_rb32_gemmd_kernelILi8ELi8ELj8ELj0ELb1ELj4ELb0E",
+            "tp_hier_scatter3_u4_kernel",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(any("global_wb" in v for v in self.check_isa(name, "    s_endpgm")))
+        self.assertEqual(self.check_isa("moe_combine_vec8_kernelILb0E", "    s_endpgm"), [])
+
+    def test_mixed_daemon_rejects_downgrade_before_sys_payload_only(self):
+        name = "shelf_gpu_mcu_p2p_persistent_daemon"
+        body = """
+    global_load_b32 v1, v0, s[0:1] scope:SCOPE_DEV
+    s_wait_loadcnt 0
+    global_inv scope:SCOPE_DEV
+    s_barrier_signal -1
+    s_barrier_wait 0xffff
+    global_inv scope:SCOPE_SYS
+    global_load_b128 v[0:3], v4, off scope:SCOPE_SYS
+    s_endpgm
+"""
+        self.assertEqual(self.check_isa(name, body), [])
+        bad = body.replace("global_inv scope:SCOPE_SYS", "global_inv scope:SCOPE_DEV")
+        self.assertTrue(any("SCOPE_DEV" in v for v in self.check_isa(name, bad)))
 
 
 if __name__ == "__main__":

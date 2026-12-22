@@ -61,7 +61,7 @@ __device__ __forceinline__ void p2p_wait_stores() noexcept {
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
     asm volatile("s_wait_storecnt 0" ::: "memory");
 #else
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
 #endif
 }
 
@@ -232,7 +232,7 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
         }
         p2p_wait_stores();
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
 
     if (tid == 0u) {
@@ -313,7 +313,7 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
     __syncthreads();
     if (s_aborted != 0u) return 1u;
 
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     auto* dst4 = static_cast<uint4*>(dst_ptr);
     for (uint32_t v = tid; v < vec_count; v += kMcuP2pThreads) {
         uint4 acc = src4[v];
@@ -330,7 +330,7 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
         }
         dst4[v] = acc;
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
 
     if (tid == 0u) {
@@ -347,7 +347,7 @@ __device__ __forceinline__ bool p2p_worker_grid_barrier(
     const McuP2pOverlapWorkerArgs& args, uint64_t& local_epoch, uint32_t num_blocks,
     uint32_t tid, uint32_t& aborted) noexcept {
     auto* ctrl = args.my_ctrl;
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (tid == 0u) {
         const uint64_t target = ++local_epoch;
@@ -375,7 +375,7 @@ __device__ __forceinline__ bool p2p_worker_grid_barrier(
                                     __HIP_MEMORY_SCOPE_SYSTEM);
     }
     __syncthreads();
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
     return aborted == 0u;
 }
 
@@ -619,7 +619,7 @@ __device__ __forceinline__ void p2p_tp2_fused_body(const McuP2pTp2FusedArgs& arg
         p2p_st128_sys(static_cast<uint4*>(args.peer_inbox) + send_u4_off, local_u4);
         p2p_wait_stores();
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
 
     if (tid == 0u) {
@@ -697,7 +697,7 @@ __device__ __forceinline__ void p2p_tp2_fused_body(const McuP2pTp2FusedArgs& arg
     __syncthreads();
     if (s_aborted != 0u) return;
 
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
     float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
     if (active) {
@@ -989,7 +989,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_persisten
             }
             return;
         }
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
 
         const uint64_t round_t0 = (tid == 0u) ? p2p_wall_clock64() : 0ull;
         const uint32_t slot = mcu_p2p_slot_for_epoch(
@@ -1008,7 +1008,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_persisten
         }
         if (tid == 0u) {
             comm_ticks_acc += (p2p_wall_clock64() - round_t0);
-            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             __hip_atomic_store(&args.my_ctrl->mcu_reduce_done_epoch,
                                target_epoch32,
                                __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);

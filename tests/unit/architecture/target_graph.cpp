@@ -151,10 +151,7 @@ void check_cmake_target_edges(const fs::path& root) {
              "src/shelf/models/common/model_identity.cpp",
              "src/shelf/models/common/rope_profile.cpp",
              "src/shelf/models/common/weight_slot.cpp",
-             "src/shelf/models/common/looped_adapter_io.cpp",
              "src/shelf/models/common/tensor_partition.cpp",
-             "src/shelf/models/qwen4/hyper_connection/lowering.cpp",
-             "src/shelf/models/qwen4/ple/lowering.cpp",
              "src/shelf/models/qwen4/ple/table.cpp",
              "src/shelf/models/qwen4/ple/input.cpp",
          }) {

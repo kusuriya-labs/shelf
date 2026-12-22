@@ -163,10 +163,6 @@ struct TgOptions {
     int tokens_offset = 0;
     shelf::runtime::DecodeBackend decode_backend =
         shelf::runtime::DecodeBackend::Hip;
-    std::string loop_adapter;
-    int loop_depth = 0;
-    std::string loop_gate = "think";
-    double loop_cd_alpha = -1.0;
 };
 
 struct TgResult {

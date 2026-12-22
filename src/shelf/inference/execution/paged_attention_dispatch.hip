@@ -1,10 +1,9 @@
 #include <shelf/kernels/optimized/attention/paged_verify.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
 #include <shelf/inference/execution/selectors/gdn_conv_selector.h>
@@ -19,7 +18,9 @@
 #include <shelf/inference/execution/selectors/selector_limits.h>
 #include <shelf/kernels/arch/qsa/qsa_sparse.h>
 #include <shelf/kernels/arch/qsa/qsa.h>
-#include <shelf/runtime/program/qsa_mask_policy.h>
+#include <shelf/quantization/codec/e4m3_detail.h>
+#include <shelf/runtime/execution/qsa_mask_policy.h>
+#include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <atomic>
@@ -35,24 +36,6 @@ using ::shelf::state::PagedKVPoolBF16View;
 using ::shelf::state::PagedKVPoolFP8View;
 using ::shelf::state::PagedKVPoolRotG4View;
 using ::shelf::runtime::KernelId;
-
-const ::shelf::runtime::StateBinding* find_state_binding_for_descriptor(
-    const ::shelf::runtime::Program& program, uint32_t descriptor_slot) {
-    if (descriptor_slot == 0u) return nullptr;
-    for (const auto& s : program.states) {
-        if (s.slot + 1u == descriptor_slot) return &s;
-    }
-    return nullptr;
-}
-
-constexpr uint32_t kPrefillKernelMinRows = kPagedAttentionPrefillMinRows;
-constexpr uint32_t kMaskedPrefillMinRows = 256u;
-constexpr uint32_t kQsaSparsePrefillMinTokens = ::shelf::runtime::kQsaSparsePrefillMinTokens;
-static_assert(::shelf::runtime::kQsaSparseBlockTokens == ::shelf::kernel::kQsaSparseBlockTokens);
-static_assert(::shelf::runtime::kQsaSparseHeadDim == ::shelf::kernel::kQsaSparseHeadDim);
-static_assert(::shelf::runtime::qsa_sparse_q_per_kv_supported(::shelf::kernel::kQsaSparseQPerKv, 1u));
-static_assert(::shelf::runtime::qsa_sparse_q_per_kv_supported(::shelf::kernel::kQsaSparseQPerKvOct, 1u));
-static_assert(::shelf::runtime::qsa_sparse_q_per_kv_supported(::shelf::kernel::kQsaSparseQPerKvWide, 1u));
 
 bool qsa_sparse_supported(const PagedAttentionResolvedArgs& args,
                           const HostExecutionContext& ctx) {
@@ -76,6 +59,10 @@ bool qsa_sparse_supported(const PagedAttentionResolvedArgs& args,
            (c.page_tokens % ::shelf::kernel::kQsaSparseBlockTokens) == 0u &&
            ctx.decode_attn_partials != nullptr;
 }
+
+constexpr uint32_t kPrefillKernelMinRows = kPagedAttentionPrefillMinRows;
+constexpr uint32_t kMaskedPrefillMinRows = 256u;
+constexpr uint32_t kQsaSparsePrefillMinTokens = ::shelf::runtime::kQsaSparsePrefillMinTokens;
 
 bool tiled_prefill_supported(const ::shelf::kernel::PagedAttentionCommonArgs& c,
                             ::shelf::kernel::KVCacheDType kv_dtype) {
@@ -266,85 +253,6 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args_direct(
     return out_args;
 }
 
-Result<PagedAttentionResolvedArgs> resolve_paged_attention_args(
-    const ::shelf::runtime::Program& program, size_t dispatch_index,
-    const HostExecutionContext& ctx) {
-    if (dispatch_index >= program.dispatches.size())
-        return Status::invalid_state("paged-attention: dispatch_index out of range", __FILE__, __LINE__);
-    const auto& b = program.dispatches[dispatch_index];
-    if (b.kernel_id != KernelId::PAGED_ATTENTION)
-        return Status::invalid_state("paged-attention: kernel_id != PAGED_ATTENTION", __FILE__, __LINE__);
-    if ((b.input_count != 1 && b.input_count != 2) || b.output_count != 1)
-        return Status::invalid_state("paged-attention: io count is not q[/mask]/out", __FILE__, __LINE__);
-
-    const auto* sb = find_state_binding_for_descriptor(program, b.descriptor_slot);
-    if (sb == nullptr || sb->kind != ::shelf::runtime::PrimitiveStateKind::KV_CACHE)
-        return Status::invalid_state("paged-attention: KV_CACHE state not found", __FILE__, __LINE__);
-    const uint32_t layer = sb->state_index;
-
-    auto q_res = resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
-    if (!q_res.ok()) return q_res.status();
-    const HostResolvedValue q_in = q_res.value();
-    auto out_res = resolve_host_value(program, ::shelf::runtime::ValueId{b.output_slots[0]}, ctx);
-    if (!out_res.ok()) return out_res.status();
-    const HostResolvedValue out = out_res.value();
-    HostResolvedValue mask_in{};
-    if (b.input_count == 2u) {
-        auto mask_res =
-            resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[1]}, ctx);
-        if (!mask_res.ok()) return mask_res.status();
-        mask_in = mask_res.value();
-        if (mask_in.dtype != ::shelf::runtime::ValueDType::U8 ||
-            mask_in.row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS ||
-            mask_in.feature_count == 0u ||
-            mask_in.row_stride < mask_in.feature_count || mask_in.ptr == nullptr)
-            return Status::invalid_state("paged-attention: block mask contract invalid",
-                                         __FILE__, __LINE__);
-    }
-
-    if (q_in.dtype != ::shelf::runtime::ValueDType::BF16)
-        return Status::invalid_state("paged-attention: Q dtype != BF16", __FILE__, __LINE__);
-    if (q_in.row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS ||
-        out.row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS)
-        return Status::invalid_state("paged-attention: row_domain != TOKEN_ROWS", __FILE__, __LINE__);
-    if (q_in.feature_count != out.feature_count)
-        return Status::invalid_state("paged-attention: Q/output feature_count mismatch", __FILE__, __LINE__);
-
-    uint32_t qsa_top_k = 0u;
-    if (b.input_count == 2u) {
-        for (const auto& producer : program.dispatches) {
-            if (producer.kernel_id == KernelId::QSA_SELECT && producer.output_count == 1u &&
-                producer.output_slots[0] == b.input_slots[1]) {
-                qsa_top_k = producer.compute_spec;
-                break;
-            }
-        }
-    }
-
-    DirectPagedAttentionRequest req{};
-    req.layer = layer;
-    req.q = static_cast<const bf16_t*>(q_in.ptr);
-    req.q_row_stride = q_in.row_stride;
-    req.output = out.ptr;
-    req.output_dtype = out.dtype;
-    req.output_row_stride = out.row_stride;
-    req.q_features = q_in.feature_count;
-    req.head_dim = b.group_size;
-    req.scale = b.scalar_a;
-    req.sliding_window = b.flags;
-    if (b.input_count == 2u) {
-        req.block_mask = static_cast<const uint8_t*>(mask_in.ptr);
-        req.mask_row_stride = mask_in.row_stride;
-        req.mask_feature_bytes = mask_in.feature_count;
-        req.mask_block_size = b.rotary_dim;
-        req.qsa_top_k = qsa_top_k;
-    }
-    return resolve_paged_attention_args_direct(req, ctx);
-}
-
-// The split kernels are separate instantiations per kv dtype, so the planner has to ask the
-// predicate that matches the KV cache dtype: planning splits for a dtype without an
-// instantiation makes the launch fail with hipErrorInvalidValue instead of falling back.
 bool split_capability(const PagedAttentionResolvedArgs& args) {
     const uint32_t q_per_kv = args.common.q_heads / args.common.kv_heads;
     return args.kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3
@@ -900,8 +808,6 @@ PhysicalResolveStatus append_prefill_region(
 
 }  // namespace
 
-namespace {
-
 enum class PagedAttentionResolveMode : uint8_t {
     HostImmediate = 0,
     StaticPlan = 1,
@@ -1192,42 +1098,6 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_from_args(
     return PhysicalResolveStatus::Applicable;
 }
 
-Result<PhysicalResolveStatus> resolve_paged_attention_physical_impl(
-    const ::shelf::runtime::Program& program, size_t dispatch_index,
-    const HostExecutionContext& ctx, PagedAttentionResolveMode mode,
-    PhysicalPagedAttentionPlan& out) {
-    out = PhysicalPagedAttentionPlan{};
-    auto res = resolve_paged_attention_args(program, dispatch_index, ctx);
-    if (!res.ok()) return res.status();
-    return resolve_paged_attention_physical_from_args(res.value(), ctx, mode, out);
-}
-
-}  // namespace
-
-Result<PhysicalResolveStatus> resolve_paged_attention_physical(
-    const ::shelf::runtime::Program& program, size_t dispatch_index,
-    const HostExecutionContext& ctx, PhysicalPagedAttentionPlan& out) {
-    return resolve_paged_attention_physical_impl(
-        program, dispatch_index, ctx, PagedAttentionResolveMode::HostImmediate,
-        out);
-}
-
-Result<PhysicalResolveStatus> resolve_paged_attention_physical_static_plan(
-    const ::shelf::runtime::Program& program, size_t dispatch_index,
-    const HostExecutionContext& ctx, PhysicalPagedAttentionPlan& out) {
-    return resolve_paged_attention_physical_impl(
-        program, dispatch_index, ctx, PagedAttentionResolveMode::StaticPlan,
-        out);
-}
-
-Result<PhysicalResolveStatus> resolve_paged_attention_physical_static_prefill(
-    const ::shelf::runtime::Program& program, size_t dispatch_index,
-    const HostExecutionContext& ctx, PhysicalPagedAttentionPlan& out) {
-    return resolve_paged_attention_physical_impl(
-        program, dispatch_index, ctx, PagedAttentionResolveMode::StaticPrefill,
-        out);
-}
-
 hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& plan,
                                            hipStream_t stream) {
     if (plan.physical_count == 0u) return hipErrorNotSupported;
@@ -1461,10 +1331,216 @@ Result<uint32_t> direct_paged_attention_plan_signature(
     const DirectPagedAttentionRequest& req,
     const HostExecutionContext& ctx,
     bool use_prefill) {
-    auto res = resolve_paged_attention_args_direct(req, ctx);
+    DirectPagedAttentionRequest probe = req;
+    void* const sentinel =
+        ctx.workspace != nullptr ? static_cast<void*>(ctx.workspace) : reinterpret_cast<void*>(uintptr_t{256u});
+    if (probe.q == nullptr) probe.q = static_cast<const bf16_t*>(sentinel);
+    if (probe.output == nullptr) probe.output = sentinel;
+    if (probe.q_row_stride == 0u) probe.q_row_stride = probe.q_features;
+    if (probe.output_row_stride == 0u) probe.output_row_stride = probe.q_features;
+    auto res = resolve_paged_attention_args_direct(probe, ctx);
     if (!res.ok()) return res.status();
     const PagedAttentionPlan plan = plan_paged_attention(res.value(), ctx, use_prefill);
     return make_paged_attention_plan_key(plan);
+}
+
+template <bool kFp8, bool kOutBf16>
+__global__ __launch_bounds__(32)
+void direct_paged_attention_fallback_kernel(
+    ::shelf::kernel::PagedAttentionCommonArgs c,
+    const __hip_bfloat16* k_bf16,
+    const __hip_bfloat16* v_bf16,
+    const uint8_t* k_fp8,
+    const uint8_t* v_fp8,
+    const float* k_scale,
+    const float* v_scale) {
+    const uint32_t idx = blockIdx.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = idx / c.q_heads;
+    const uint32_t h = idx % c.q_heads;
+    if (row >= c.rows) return;
+    const uint32_t slot = c.row_sequence_slots[row];
+    if (slot >= c.max_sequences) return;
+    const uint32_t group = c.q_heads / c.kv_heads;
+    const uint32_t kv_head = h / group;
+    const uint32_t visible = c.row_positions[row] + 1u;
+    const uint32_t kv_min =
+        (c.sliding_window != 0u && visible > c.sliding_window) ? (visible - c.sliding_window) : 0u;
+    const uint32_t* block_table =
+        c.block_tables + static_cast<size_t>(slot) * c.block_table_stride;
+    const __hip_bfloat16* q =
+        reinterpret_cast<const __hip_bfloat16*>(c.q) +
+        static_cast<size_t>(row) * c.q_row_stride +
+        static_cast<size_t>(h) * c.head_dim;
+    float qv[8];
+    float acc[8];
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t i = lane + j * 32u;
+        qv[j] = (i < c.head_dim) ? __bfloat162float(q[i]) : 0.f;
+        acc[j] = 0.f;
+    }
+    float max_score = -3.402823466e+38f;
+    for (uint32_t p = kv_min; p < visible; ++p) {
+        const uint32_t lb = p / c.page_tokens;
+        const uint32_t off = p % c.page_tokens;
+        if (lb >= c.block_table_stride) return;
+        const uint32_t page_id = block_table[lb];
+        if (page_id >= c.num_pages) return;
+        const size_t kb = static_cast<size_t>(c.layer) * c.elems_per_layer +
+                          static_cast<size_t>(page_id) * c.elems_per_page +
+                          static_cast<size_t>(off) * c.elems_per_token +
+                          static_cast<size_t>(kv_head) * c.head_dim;
+        float sc = 0.f;
+        if constexpr (!kFp8) {
+            const __hip_bfloat16* kp = k_bf16 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim) sc += qv[j] * __bfloat162float(kp[i]);
+            }
+        } else {
+            const uint8_t* kp = k_fp8 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim)
+                    sc += qv[j] * ::shelf::quantization::codec::device::e4m3_decode_f32(kp[i]);
+            }
+        }
+#pragma unroll
+        for (uint32_t off_s = 16u; off_s > 0u; off_s >>= 1u) sc += __shfl_xor(sc, off_s, 32);
+        if constexpr (!kFp8) {
+            sc *= c.scale;
+        } else {
+            const size_t si = ((static_cast<size_t>(c.layer) * c.num_pages + page_id) *
+                                   c.page_tokens +
+                               off) *
+                                  c.kv_heads +
+                              kv_head;
+            sc *= k_scale[si] * c.scale;
+        }
+        if (sc > max_score) max_score = sc;
+    }
+    float sum_exp = 0.f;
+    for (uint32_t p = kv_min; p < visible; ++p) {
+        const uint32_t lb = p / c.page_tokens;
+        const uint32_t off = p % c.page_tokens;
+        const uint32_t page_id = block_table[lb];
+        const size_t kb = static_cast<size_t>(c.layer) * c.elems_per_layer +
+                          static_cast<size_t>(page_id) * c.elems_per_page +
+                          static_cast<size_t>(off) * c.elems_per_token +
+                          static_cast<size_t>(kv_head) * c.head_dim;
+        float sc = 0.f;
+        if constexpr (!kFp8) {
+            const __hip_bfloat16* kp = k_bf16 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim) sc += qv[j] * __bfloat162float(kp[i]);
+            }
+        } else {
+            const uint8_t* kp = k_fp8 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim)
+                    sc += qv[j] * ::shelf::quantization::codec::device::e4m3_decode_f32(kp[i]);
+            }
+        }
+#pragma unroll
+        for (uint32_t off_s = 16u; off_s > 0u; off_s >>= 1u) sc += __shfl_xor(sc, off_s, 32);
+        if constexpr (!kFp8) {
+            sc *= c.scale;
+            const float pv = __expf(sc - max_score);
+            sum_exp += pv;
+            const __hip_bfloat16* vp = v_bf16 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim) acc[j] += pv * __bfloat162float(vp[i]);
+            }
+        } else {
+            const size_t si = ((static_cast<size_t>(c.layer) * c.num_pages + page_id) *
+                                   c.page_tokens +
+                               off) *
+                                  c.kv_heads +
+                              kv_head;
+            sc *= k_scale[si] * c.scale;
+            const float pv = __expf(sc - max_score);
+            sum_exp += pv;
+            const float w = pv * v_scale[si];
+            const uint8_t* vp = v_fp8 + kb;
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t i = lane + j * 32u;
+                if (i < c.head_dim)
+                    acc[j] += w * ::shelf::quantization::codec::device::e4m3_decode_f32(vp[i]);
+            }
+        }
+    }
+    const size_t out_base =
+        static_cast<size_t>(row) * c.output_row_stride + static_cast<size_t>(h) * c.head_dim;
+#pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t i = lane + j * 32u;
+        if (i < c.head_dim) {
+            const float v = acc[j] / sum_exp;
+            if constexpr (kOutBf16) {
+                reinterpret_cast<__hip_bfloat16*>(c.output)[out_base + i] = __float2bfloat16(v);
+            } else {
+                reinterpret_cast<float*>(c.output)[out_base + i] = v;
+            }
+        }
+    }
+}
+
+Status launch_direct_paged_attention_fallback(
+    const PagedAttentionResolvedArgs& a,
+    hipStream_t stream) {
+    const auto& c = a.common;
+    if (c.rows == 0u) return Status::make_ok();
+    if (c.head_dim == 0u || c.head_dim > 256u || c.q_heads == 0u || c.kv_heads == 0u ||
+        (c.q_heads % c.kv_heads) != 0u || c.page_tokens == 0u) {
+        return Status::unsupported("direct paged-attention fallback: unsupported geometry",
+                                   __FILE__, __LINE__);
+    }
+    const bool fp8 = a.kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3;
+    if (!fp8 && a.kv_dtype != ::shelf::kernel::KVCacheDType::BF16) {
+        return Status::unsupported("direct paged-attention fallback: unsupported kv dtype",
+                                   __FILE__, __LINE__);
+    }
+    const bool out_bf16 = a.output_dtype == ::shelf::runtime::ValueDType::BF16;
+    if (!out_bf16 && a.output_dtype != ::shelf::runtime::ValueDType::F32) {
+        return Status::unsupported("direct paged-attention fallback: unsupported output dtype",
+                                   __FILE__, __LINE__);
+    }
+    const dim3 grid(c.rows * c.q_heads);
+    const dim3 block(32u);
+    const auto* k_bf16 = reinterpret_cast<const __hip_bfloat16*>(a.k_bf16_pool);
+    const auto* v_bf16 = reinterpret_cast<const __hip_bfloat16*>(a.v_bf16_pool);
+    const auto* k_fp8 = reinterpret_cast<const uint8_t*>(a.k_fp8_pool);
+    const auto* v_fp8 = reinterpret_cast<const uint8_t*>(a.v_fp8_pool);
+    if (!fp8 && !out_bf16) {
+        direct_paged_attention_fallback_kernel<false, false><<<grid, block, 0, stream>>>(
+            c, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr);
+    } else if (!fp8 && out_bf16) {
+        direct_paged_attention_fallback_kernel<false, true><<<grid, block, 0, stream>>>(
+            c, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr);
+    } else if (fp8 && !out_bf16) {
+        direct_paged_attention_fallback_kernel<true, false><<<grid, block, 0, stream>>>(
+            c, nullptr, nullptr, k_fp8, v_fp8, a.k_scale_pool, a.v_scale_pool);
+    } else {
+        direct_paged_attention_fallback_kernel<true, true><<<grid, block, 0, stream>>>(
+            c, nullptr, nullptr, k_fp8, v_fp8, a.k_scale_pool, a.v_scale_pool);
+    }
+    const hipError_t herr = hipGetLastError();
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct paged-attention fallback launch",
+                                 hipGetErrorString(herr), __FILE__, __LINE__);
+    }
+    record_physical_launch(1);
+    return Status::make_ok();
 }
 
 Status direct_paged_attention(
@@ -1481,8 +1557,7 @@ Status direct_paged_attention(
     if (!resolved.ok()) return resolved.status();
     if (resolved.value() == PhysicalResolveStatus::Skipped) return Status::make_ok();
     if (resolved.value() != PhysicalResolveStatus::Applicable) {
-        return Status::unsupported("direct paged-attention: unsupported configuration",
-                                   __FILE__, __LINE__);
+        return launch_direct_paged_attention_fallback(res.value(), stream);
     }
     const hipError_t herr = launch_paged_attention_physical(plan, stream);
     if (herr != hipSuccess) {
@@ -1492,65 +1567,6 @@ Status direct_paged_attention(
     record_physical_launch(plan.physical_count != 0u ? plan.physical_count : 1u);
     record_optimized_op();
     return Status::make_ok();
-}
-
-Result<uint32_t> paged_attention_plan_signature(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    HostExecutionContext& ctx,
-    bool use_prefill) {
-    auto res = resolve_paged_attention_args(program, dispatch_index, ctx);
-    if (!res.ok()) return res.status();
-    const PagedAttentionPlan plan = plan_paged_attention(res.value(), ctx, use_prefill);
-    return make_paged_attention_plan_key(plan);
-}
-
-Result<OptimizedLaunchResult> try_launch_paged_attention(
-    const ::shelf::runtime::Program& program, size_t dispatch_index, HostExecutionContext& ctx,
-    hipStream_t stream) {
-    if (dispatch_index >= program.dispatches.size())
-        return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
-    const auto& b = program.dispatches[dispatch_index];
-    const bool has_mask = b.input_count == 2u && !ctx.block_mask_all_ones;
-    const bool has_tree = ctx.spec.tree_anc_offsets != nullptr ||
-                          ctx.spec.tree_anc_positions != nullptr ||
-                          ctx.spec.tree_committed_end != 0u;
-    const bool needs_optimized = has_mask || has_tree;
-    PhysicalPagedAttentionPlan plan{};
-    const Result<PhysicalResolveStatus> resolved =
-        resolve_paged_attention_physical(program, dispatch_index, ctx, plan);
-    if (!resolved.ok()) return resolved.status();
-    if (resolved.value() == PhysicalResolveStatus::NotApplicable) {
-        if (needs_optimized)
-            return Status::unsupported(
-                "paged-attention: block mask or tree visibility requires optimized path",
-                __FILE__, __LINE__);
-        static std::atomic<bool> warned{false};
-        bool expected = false;
-        if (warned.compare_exchange_strong(expected, true)) {
-            std::fprintf(stderr,
-                "paged-attention: outside measured envelope (rows=%u max_visible=%u) "
-                "falling back to correctness path\n",
-                ctx.actual_rows, ctx.spec.max_visible_tokens);
-        }
-        return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
-    }
-    if (resolved.value() == PhysicalResolveStatus::Skipped)
-        return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
-    const hipError_t herr = launch_paged_attention_physical(plan, stream);
-    if (herr == hipErrorNotSupported) {
-        if (needs_optimized)
-            return Status::unsupported(
-                "paged-attention: optimized kernel does not support block mask or tree",
-                __FILE__, __LINE__);
-        return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
-    }
-    if (herr != hipSuccess)
-        return Status::hip_error("paged-attention optimized launch", hipGetErrorString(herr),
-                                 __FILE__, __LINE__);
-    record_physical_launch(plan.physical_count != 0u ? plan.physical_count : 1u);
-    record_optimized_op();
-    return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
 
 }  // namespace shelf::execution

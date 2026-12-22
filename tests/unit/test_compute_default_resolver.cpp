@@ -336,14 +336,6 @@ void test_qwen35_manifest_and_other_families(const fs::path& root) {
                                    "--tensor-parallel", "2", "--device", "0,1"});
         check(r_tp2.default_rc == 0 && !r_tp2.opt.mtp && r_tp2.opt.mtp_auto,
               "q35 dense TP=2 disables auto mtp");
-        auto r_loop2 = run_pipeline({"shelf-compute", "--model-dir", q35_single.string(),
-                                     "--loop-adapter", q35_single.string()});
-        check(r_loop2.default_rc == 0 && !r_loop2.opt.mtp && r_loop2.opt.mtp_auto,
-              "q35 dense loop-adapter default T=2 disables auto mtp");
-        auto r_loop1 = run_pipeline({"shelf-compute", "--model-dir", q35_single.string(),
-                                     "--loop-adapter", q35_single.string(), "--loop-depth", "1"});
-        check(r_loop1.default_rc == 0 && r_loop1.opt.mtp && r_loop1.opt.mtp_auto,
-              "q35 dense loop-adapter T=1 allows auto mtp");
     }
 
     auto bad_extra_layer = qwen35_dense_mtp_keys();

@@ -156,20 +156,6 @@ q4::moe::Qwen4MoeRankWeights make_weights(const q4::Qwen4TextConfig& config) {
     return weights;
 }
 
-bool same_program(const rt::Program& a, const rt::Program& b) {
-    if (a.dispatches.size() != b.dispatches.size()) return false;
-    for (std::size_t i = 0; i < a.dispatches.size(); ++i) {
-        if (a.dispatches[i].kernel_id != b.dispatches[i].kernel_id) return false;
-        if (a.dispatches[i].workspace_slot != b.dispatches[i].workspace_slot) return false;
-    }
-    if (a.values.size() != b.values.size()) return false;
-    for (std::size_t i = 0; i < a.values.size(); ++i) {
-        if (a.values[i].storage != b.values[i].storage) return false;
-        if (a.values[i].bytes != b.values[i].bytes) return false;
-    }
-    return true;
-}
-
 void compare_plans(const rt::ExecutorPlan& a, const rt::ExecutorPlan& b,
                    const std::string& tag) {
     const auto want = [&](bool cond, const char* what) {
@@ -206,10 +192,11 @@ void compare_plans(const rt::ExecutorPlan& a, const rt::ExecutorPlan& b,
     want(a.model.geometry.num_layers == b.model.geometry.num_layers, "geometry layers");
     want(static_cast<bool>(a.post_create) == static_cast<bool>(b.post_create),
          "post_create presence");
-    for (std::size_t i = 0; i < rt::ProgramSet::kRowBucketCount; ++i) {
-        check(same_program(a.program_set.programs[i], b.program_set.programs[i]),
-              tag + " program bucket " + std::to_string(i));
-    }
+    want(a.direct_only == b.direct_only, "direct_only");
+    want(a.direct_needs_exl3_workspace == b.direct_needs_exl3_workspace,
+         "direct_needs_exl3_workspace");
+    want(a.direct_needs_qsa_workspace == b.direct_needs_qsa_workspace,
+         "direct_needs_qsa_workspace");
 }
 
 rt::ExecutorConfig make_exec_config() {

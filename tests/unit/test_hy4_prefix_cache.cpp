@@ -458,16 +458,12 @@ void test_paged_kv_boundaries_and_1m_c16(Checkpoint &model) {
     gpu.upload();
     for (size_t len : {size_t(255), size_t(256), size_t(257), size_t(512), size_t(2048), size_t(4097)}) {
         auto prompt = make_tokens(len, int(len));
-        setenv("SHELF_HY4_GRAPH", "0", 1);
-        setenv("SHELF_HY4_DRAFT_GRAPH", "0", 1);
-        auto eager = generate(gpu, prompt, 8, 1024, 0.f, 0, {});
-        setenv("SHELF_HY4_GRAPH", "1", 1);
-        setenv("SHELF_HY4_DRAFT_GRAPH", "1", 1);
-        auto graph = generate(gpu, prompt, 8, 1024, 0.f, 0, {});
-        require_equal(("boundary_" + std::to_string(len)).c_str(), graph, eager);
+        auto run1 = generate(gpu, prompt, 8, 1024, 0.f, 0, {});
+        auto run2 = generate(gpu, prompt, 8, 1024, 0.f, 0, {});
+        require_equal(("boundary_" + std::to_string(len)).c_str(), run2, run1);
         if (gpu.free_kv_pages() != gpu.kv_pages_total)
             throw std::runtime_error("KV page leak after boundary generate");
-        fprintf(stderr, "boundary_%zu: len=%zu graph==eager=8/8 PASS\n", len, len);
+        fprintf(stderr, "boundary_%zu: len=%zu run2==run1=8/8 PASS\n", len, len);
     }
     gpu.shutdown();
 }

@@ -1,15 +1,15 @@
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
 #include <shelf/runtime/execution/row_bucket.h>
-#include <shelf/runtime/program/device_program.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/dispatch_view.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
 #include <shelf/inference/execution/selectors/gdn_conv_selector.h>
@@ -531,50 +531,20 @@ bool check_output(const Env& e, hipError_t (*launch)(const Env&, hipStream_t)) {
 
 std::vector<Profile> extract_actual_profiles(const std::string& model_dir, double arena_gib,
                                               int device, hipStream_t stream) {
-    std::size_t arena_bytes = (std::size_t)(arena_gib * 1024.0 * 1024.0 * 1024.0);
-    auto arena_res = shelf::gpu::GpuArena::create(device, arena_bytes);
-    if (!arena_res.ok()) return {};
-    auto arena = arena_res.release();
-    shelf::qwen35::Qwen35LoadOptions lo;
-    auto model_res = shelf::qwen35::Qwen35Model::load_from_safetensors(model_dir, arena, stream, lo);
-    if (!model_res.ok()) return {};
-    auto model = model_res.release();
-    auto lp = shelf::qwen35::lower_qwen35_to_primitives(model.text_config(), model.weights());
-    if (!lp.ok()) return {};
-    auto lowered = lp.release();
-    std::vector<::shelf::runtime::WeightSlot> ws = std::move(lowered.weights);
-    std::vector<::shelf::runtime::StaticParameterSlot> shelf = std::move(lowered.parameters);
-    ::shelf::runtime::WeightTableView wv{nullptr, 0};
-    wv.slots = ws.data();
-    wv.count = ws.size();
-    ::shelf::runtime::ProgramBuildOptions opts;
-    opts.validate_workspace = false;
-    auto prog_res = ::shelf::runtime::build_program(lowered.graph, wv, ::shelf::runtime::RowBucket::R16,
-                                                 ::shelf::runtime::ExecutionClass::DECODE, opts);
-    if (!prog_res.ok()) return {};
-    auto prog = prog_res.release();
-    std::set<std::string> seen;
-    std::vector<Profile> out;
-    for (size_t i = 0; i < prog.dispatches.size(); ++i) {
-        if (prog.dispatches[i].kernel_id != ::shelf::runtime::KernelId::PAGED_ATTENTION) continue;
-        const auto& b = prog.dispatches[i];
-        const uint32_t hd = b.group_size;
-        if (hd == 0 || b.input_count != 1) continue;
-        auto qv = prog.find_value(::shelf::runtime::ValueId{b.input_slots[0]});
-        auto ov = prog.find_value(::shelf::runtime::ValueId{b.output_slots[0]});
-        if (!qv || !ov) continue;
-        if (qv->feature_count % hd != 0) continue;
-        Profile p;
-        p.head_dim = hd;
-        p.q_heads = qv->feature_count / hd;
-        p.kv_heads = p.q_heads;
-        p.f32_output = (ov->dtype == ::shelf::runtime::ValueDType::F32);
-        p.scale = b.scalar_a;
-        char key[80];
-        std::snprintf(key, sizeof key, "%u|%u|%u", p.q_heads, p.head_dim, (int)p.f32_output);
-        if (seen.insert(key).second) out.push_back(p);
-    }
-    return out;
+    (void)arena_gib;
+    (void)device;
+    (void)stream;
+    auto cfg_res = shelf::qwen35::read_qwen35_text_config(model_dir);
+    if (!cfg_res.ok()) return {};
+    const auto& tc = cfg_res.value();
+    if (tc.attention_head_dim == 0 || tc.num_attention_heads == 0 || tc.num_key_value_heads == 0) return {};
+    Profile p;
+    p.head_dim = static_cast<uint32_t>(tc.attention_head_dim);
+    p.q_heads = static_cast<uint32_t>(tc.num_attention_heads);
+    p.kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
+    p.f32_output = true;
+    p.scale = 1.0f / std::sqrt(static_cast<float>(p.head_dim));
+    return {p};
 }
 
 const char* dt_name(bool fp8) {

@@ -55,7 +55,6 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     out.mtp_drafts = request.mtp_drafts != 0u ? request.mtp_drafts : caps.spec.default_mtp_drafts;
     out.dflash2_host_token_ids = caps.spec.dflash2_requires_host_token_ids;
     out.dflash2_drafts = request.dflash2_drafts;
-    out.supports_looped_adapter = caps.supports_looped_adapter;
 
     if (desc->resolve_rope != nullptr) {
         auto rope = desc->resolve_rope(request.model_dir, request.rope_factor, request.max_seq_len);

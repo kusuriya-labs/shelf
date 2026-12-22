@@ -6,7 +6,7 @@
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
@@ -21,7 +21,7 @@
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/spec/gdn_spec_history.h>
 #include <shelf/runtime/spec/spec_verify_options.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/qwen4/exp/weights.h>
@@ -111,6 +111,28 @@ shelf::Result<shelf::gpu::Tensor> upload_tensor(shelf::gpu::GpuArena& arena,
         return shelf::Status::hip_error("upload_tensor hipMemcpy", "copy failed", __FILE__, __LINE__);
     }
     return t;
+}
+
+inline shelf::qwen4::Qwen4DirectOptions make_qwen4_direct_opts(
+    uint32_t max_context_tokens,
+    uint32_t max_batch_rows = 64u,
+    uint32_t max_output_rows = 64u,
+    std::span<const uint32_t> hidden_taps = {}) {
+    shelf::qwen4::Qwen4DirectOptions opts;
+    opts.max_context_tokens = max_context_tokens;
+    opts.max_batch_rows = max_batch_rows;
+    opts.max_output_rows = max_output_rows;
+    opts.hidden_taps = hidden_taps;
+    return opts;
+}
+
+inline void apply_direct_build(
+    shelf::runtime::ExecutorModelInput& input,
+    shelf::runtime::ExecutorConfig& ec,
+    const shelf::qwen4::Qwen4DirectBuildResult& built) {
+    input.lowered.weights = built.weights;
+    input.lowered.parameters = built.parameters;
+    ec.direct_forward = built.hooks;
 }
 
 void test_batch_qsa_sparse_over_512_blocks_parity(

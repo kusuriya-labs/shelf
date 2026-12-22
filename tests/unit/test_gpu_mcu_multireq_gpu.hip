@@ -391,9 +391,8 @@ void run_multireq_parity_and_eos_lifecycle(
     std::mt19937 rng(20261214u + static_cast<uint32_t>(kv_dtype) + exl3_ka * 17u);
     q4m::build_synthetic_weights(arena, cfg, exl3_ka, half, weights, rng, mixed);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, q4m::make_qwen4_direct_opts(kMaxSeq, 1024u, 64u));
     if (!q4m::context.check(lowered.ok(), "multireq lower")) return;
 
     const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
@@ -430,7 +429,6 @@ void run_multireq_parity_and_eos_lifecycle(
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -442,6 +440,7 @@ void run_multireq_parity_and_eos_lifecycle(
 
         rt::ExecutorConfig ec;
         q4m::apply_qwen4_config(ec, cfg, weights);
+        q4m::apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 64u;
         ec.max_scheduled_requests = kMaxSlots;
         ec.max_scheduled_output_rows = kMaxSlots;
@@ -1524,9 +1523,8 @@ void run_multireq_autonomous_int8_burst_lifecycle(
     weights.lm_head.codes = q_codes_r.release();
     weights.lm_head.scales = q_scales_r.release();
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, q4m::make_qwen4_direct_opts(kMaxSeq, 1024u, 64u));
     if (!q4m::context.check(lowered.ok(), "burst lower")) return;
 
     const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
@@ -1674,7 +1672,6 @@ void run_multireq_autonomous_int8_burst_lifecycle(
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -1686,6 +1683,7 @@ void run_multireq_autonomous_int8_burst_lifecycle(
 
         rt::ExecutorConfig ec;
         q4m::apply_qwen4_config(ec, cfg, weights);
+        q4m::apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 64u;
         ec.max_scheduled_requests = kMaxSlots;
         ec.max_scheduled_output_rows = kMaxSlots;

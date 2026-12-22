@@ -111,11 +111,7 @@ Qwen3.8-Flash-Next の `pp` では、EXL3 は TP=4、Quark MXFP4 はメモリ容
 | `--output PATH` | (default none) |
 | `--perf-stats-output PATH` | (default none; per-kernel dispatch counters JSON, needs SHELF_QWEN35_PERF_STATS=1) |
 | `--tokens-file PATH` | PSKLDTOK corpus file used as the context |
-| `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
-| `--loop-depth T` | recurrent middle-layer loop passes T >= 1 |
 <!-- /cli:bench-tg -->
-
-中間層ループの対応モデル、深さ、外挿係数の範囲は [compute の Looped Adapter](compute.md#looped-adapter後付け中間層ループ--loopcd-hidden) を参照。
 
 greedy mode は `--compute-logits 1` が必要。
 
@@ -230,8 +226,6 @@ byte order は同一ホスト内での比較を前提とする。
 | `--kv-pool-tokens N` | Hy4-Flash paged KV pool token capacity (default 0 = auto) |
 | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
-| `--loop-adapter PATH` | retrofitted looped Qwen adapter safetensors or directory |
-| `--loop-depth T` | default recurrent middle-layer loop passes T >= 1 |
 <!-- /cli:bench-suite -->
 
 `--spec PATH`（`-` で標準入力）に JSON マニフェストを渡すか、`--case` を複数回指定してケース列を定義する。CLI 引数は JSON トップレベルの共通設定を上書きし、各ケース内の設定は共通設定を上書きする。`--json-out PATH`（既定は標準出力）に `model_load_ms`・`total_wall_ms`・各ケースの計測結果を構造化 JSON で出力する。
@@ -248,7 +242,7 @@ DFlash2 の適応制御は既定で有効。`--dflash2-drafts` は提案数の�
 
 ### JSON マニフェスト形式
 
-トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `kv_vram_tokens`, `kv_vram_sink_tokens`, `kv_l2_cache_mb`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`, `kv_pool_tokens`, `loop_adapter`, `loop_depth`, `loop_gate`, `loop_cd_alpha`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
+トップレベルには共通設定（`model_dir`, `device`/`devices`, `tensor_parallel`/`tp`, `arena_gib`, `page_tokens`, `kv_cache_dtype`, `kv_vram_tokens`, `kv_vram_sink_tokens`, `kv_l2_cache_mb`, `rope_factor`, `prefill_chunk`, `max_seq_len`, `max_num_batched_tokens`, `max_concurrent_requests`, `prefill_decode_interval`, `prefix_cache`, `ple_dir`, `tokens_file`, `tokens_offset`, `decode_backend`, `mtp`, `mtp_drafts`, `mtp_window`, `mtp_sink`, `ngram`, `ngram_drafts`, `ngram_min_match`, `ngram_max_match`, `dflash2_model_dir`, `dflash2_drafts`, `dflash2_adaptive`, `dflash2_max_sessions`, `engram_dir`, `placement`, `dfly_dir`, `dfly_drafts`, `dfly_adaptive`, `spec_verify_budget`, `spec_budget_policy`, `kv_pool_tokens`）と `cases` 配列を記述する。各ケース要素は `kind`（または `type`: `pp` / `tg` / `batch` / `quality` / `serve` / `spec` / `concurrency`）、任意の `name`、およびケース固有のオプションを持つ。
 
 主なエイリアスと設定:
 - `pp`: `prompt_tokens` / `prompt_len`, `runs` / `repeats`, `tokens_file` / `token_file`, `prefill_chunk`, `ple_prefetch`, `warmup`, `kv_cache_dtype`

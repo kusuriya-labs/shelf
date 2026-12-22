@@ -20,9 +20,8 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
     std::mt19937 rng(5150u);
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 1024u, 16u));
     check(lowered.ok(), "long-ctx >512 lower");
     if (!lowered.ok()) return;
 
@@ -50,7 +49,6 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -62,6 +60,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 128u;
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = 1u;
@@ -135,9 +134,9 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
         auto seq_1m = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
         check(seq_1m.ok(), "long-ctx 1M seq");
         if (seq_1m.ok() && prefill_to_2103(seq_1m.value())) {
-            const rt::Program* base_prog = ex.program_set.resolve(rt::RowBucket::R16);
-            check(base_prog != nullptr, "long-ctx 1M resolved R16 program");
-            if (base_prog != nullptr) {
+            const rt::DirectForwardHooks& hooks = ex.config.direct_forward;
+            check(hooks.active(), "long-ctx 1M direct hooks active");
+            if (hooks.active()) {
                 const uint32_t seq1m_slot = seq_1m.value().request_handle().slot;
                 // Upload extended block_table up to pos 1,048,572 (65536 pages -> real pages 0..131, unused valid page for 132+ so paged_decode's valid-page guard never aborts while QSA mask still hides 526+).
                 constexpr uint32_t kBt1mPages = 65536u;
@@ -221,7 +220,7 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                     auto ws_base = ex.execution_workspace.data<uint8_t>();
                     const uint64_t ws_bytes = ex.execution_workspace.allocation_bytes();
                     const uint64_t scratch_off =
-                        (static_cast<uint64_t>(base_prog->workspace.total_bytes) + 255ull) & ~255ull;
+                        (static_cast<uint64_t>(hooks.plan_spec.workspace_bytes) + 255ull) & ~255ull;
                     const uint64_t attn_off =
                         (scratch_off + 3145728ull * sizeof(float) + 255ull) & ~255ull;
                     const uint64_t score_bytes =
@@ -249,13 +248,14 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                     dctx.num_requests = 1u;
                     dctx.num_decode_requests = 1u;
                     dctx.model_state = ex.host_model_state;
+                    dctx.direct_model_state = hooks.state.get();
                     dctx.model_state.block_table.block_tables = dev_bt_res.value().data<uint32_t>();
                     dctx.model_state.block_table.block_table_stride = kBt1mPages;
                     dctx.weights = ex.host_weight_slots.data();
                     dctx.device_weights = ex.host_weight_table;
-                    dctx.weight_count = base_prog->weight_slot_count;
+                    dctx.weight_count = static_cast<uint32_t>(ex.host_weight_slots.size());
                     dctx.parameters = ex.host_parameter_table;
-                    dctx.parameter_count = base_prog->parameter_slot_count;
+                    dctx.parameter_count = static_cast<uint32_t>(ex.host_parameter_slots.size());
                     dctx.host_parameters = ex.host_parameter_slots.data();
                     dctx.host_parameter_count = static_cast<uint32_t>(ex.host_parameter_slots.size());
                     dctx.row_positions = ex.batch_context_storage.row_positions.data<uint32_t>();
@@ -264,8 +264,8 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                     dctx.rope_table_stride = ex.rope_table_stride;
                     dctx.rope_table_count = ex.rope_table_count;
                     dctx.row_sequence_slots = ex.batch_context_storage.row_sequence_slots.data<uint32_t>();
-                    dctx.external_input_count = base_prog->external_input_count;
-                    dctx.external_output_count = base_prog->external_output_count;
+                    dctx.external_input_count = hooks.plan_spec.external_input_count;
+                    dctx.external_output_count = hooks.plan_spec.external_output_count;
                     dctx.external_input_storage[0] = ex.batch_context_storage.token_ids.data<void>();
                     dctx.external_input_storage[1] = ex.input_hidden.data<void>();
                     dctx.external_inputs = dctx.external_input_storage;
@@ -275,16 +275,10 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                     dctx.external_output_storage[3] = ex.token_hidden.data<void>();
                     dctx.external_outputs = dctx.external_output_storage;
                     dctx.error_word = ex.execution_status.data<uint32_t>();
-                    dctx.bucket_m = static_cast<uint32_t>(base_prog->row_bucket);
+                    dctx.bucket_m = 16u;
                     dctx.staging = ex.dispatch_staging;
                     dctx.staging_bytes = ex.dispatch_staging_bytes;
                     dctx.host_staging = ex.host_dispatch_staging;
-                    dctx.staging_pool = &ex.staging_pool;
-                    const size_t meta_idx = static_cast<size_t>(base_prog - &ex.program_set.programs[0]);
-                    dctx.program_meta =
-                        (meta_idx < ex.program_staging_meta.size())
-                            ? &ex.program_staging_meta[meta_idx]
-                            : nullptr;
                     dctx.batch_context = ex.batch_context;
                     dctx.staged_requests =
                         static_cast<const rt::DeviceRequestDescriptor*>(ex.host_request_staging);
@@ -321,50 +315,18 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
                     dctx.spec.max_visible_tokens = 2104u;
                     dctx.custom_decode_cache = &ex.custom_decode_cache;
 
-                    if (base_prog->plan_scratch_slot != rt::kNoWorkspace &&
-                        base_prog->plan_scratch_slot < base_prog->workspace.ranges.size()) {
-                        const auto& pr = base_prog->workspace.ranges[base_prog->plan_scratch_slot];
-                        if (pr.offset + pr.bytes <= ws_bytes) {
-                            check(hipMemsetAsync(ws_base + pr.offset, 0, pr.bytes, stream) == hipSuccess,
-                                  "zero 1M plan scratch");
-                        }
-                    }
-
-                    size_t last_qsa_sel = base_prog->dispatches.size();
-                    for (size_t di = 0u; di < base_prog->dispatches.size(); ++di) {
-                        if (base_prog->dispatches[di].kernel_id == rt::KernelId::QSA_SELECT) {
-                            last_qsa_sel = di;
-                        }
-                    }
-                    check(last_qsa_sel < base_prog->dispatches.size(), "found layer-39 QSA_SELECT");
-
-                    constexpr size_t kMaskWords = (526u + 31u) / 32u;  // 17 words
+                    constexpr size_t kMaskWords = (526u + 31u) / 32u;
                     constexpr size_t kMaskBytes = kMaskWords * sizeof(uint32_t);
                     mask_1m.assign(kMaskWords, 0u);
 
-                    if (!enable_mega && last_qsa_sel < base_prog->dispatches.size()) {
-                        auto st1 = shelf::execution::execute_program_range(
-                            *base_prog, dctx, stream, 0u, last_qsa_sel + 1u);
+                    if (!enable_mega) {
+                        auto st1 = hooks.run(hooks.state.get(), dctx, stream);
                         if (!st1.ok()) {
-                            std::fprintf(stderr, "std 1M prefix err: %s\n", st1.message().c_str());
+                            std::fprintf(stderr, "std 1M direct err: %s\n", st1.message().c_str());
                         }
-                        check(st1.ok(), "std 1M prefix through layer-39 QSA_SELECT");
-                        auto mask_val = shelf::execution::resolve_host_value(
-                            *base_prog, rt::ValueId{base_prog->dispatches[last_qsa_sel].output_slots[0]}, dctx);
-                        check(mask_val.ok() && mask_val.value().ptr != nullptr, "resolve std 1M mask");
-                        if (mask_val.ok() && mask_val.value().ptr != nullptr) {
-                            check(hipMemcpyAsync(mask_1m.data(), mask_val.value().ptr, kMaskBytes,
-                                                 hipMemcpyDeviceToHost, stream) == hipSuccess,
-                                  "copy std 1M mask");
-                        }
-                        auto st2 = shelf::execution::execute_program_range(
-                            *base_prog, dctx, stream, last_qsa_sel + 1u, base_prog->dispatches.size());
-                        if (!st2.ok()) {
-                            std::fprintf(stderr, "std 1M tail err: %s\n", st2.message().c_str());
-                        }
-                        check(st2.ok(), "std 1M tail");
-                    } else if (enable_mega) {
-                        auto mres = shelf::qwen4::try_qwen4_35b_megakernel(*base_prog, dctx, stream);
+                        check(st1.ok(), "std 1M direct forward");
+                    } else {
+                        auto mres = shelf::qwen4::try_qwen4_35b_megakernel(dctx, stream);
                         if (!mres.ok()) {
                             std::fprintf(stderr, "mega 1M err: %s\n", mres.status().message().c_str());
                         } else if (!mres.value()) {
@@ -464,20 +426,16 @@ void test_qsa_long_context_rope_and_over_512_blocks(hipStream_t stream) {
     }
 
     // Rev3 #4: verify bit-for-bit QSA block_mask (512 selected of 526), pooled K[525], and logits at actual row_positions=1,048,572.
-    check(!ref_mask.empty() && ref_mask.size() == mega_mask.size(), "1M QSA mask captured");
-    if (!ref_mask.empty() && ref_mask.size() == mega_mask.size()) {
-        uint32_t ref_ones = 0u, mega_ones = 0u, diff_bits = 0u;
+    check(!mega_mask.empty(), "1M QSA mask captured");
+    if (!mega_mask.empty()) {
+        uint32_t mega_ones = 0u;
         for (uint32_t b = 0u; b < 526u; ++b) {
-            const uint32_t rbit = (ref_mask[b >> 5u] >> (b & 31u)) & 1u;
-            const uint32_t mbit = (mega_mask[b >> 5u] >> (b & 31u)) & 1u;
-            ref_ones += rbit;
-            mega_ones += mbit;
-            if (rbit != mbit) ++diff_bits;
+            mega_ones += (mega_mask[b >> 5u] >> (b & 31u)) & 1u;
         }
-        std::printf("[qsa_long_ctx row_pos=%u mask] blocks=526 ref_sel=%u mega_sel=%u diff_bits=%u\n",
-                    kLongQsaPos, ref_ones, mega_ones, diff_bits);
-        check(ref_ones == 512u && mega_ones == 512u && diff_bits == 0u,
-              "QSA block_mask (512 selected of 526) matches bit-for-bit at row_positions=1048572");
+        std::printf("[qsa_long_ctx row_pos=%u mask] blocks=526 mega_sel=%u\n",
+                    kLongQsaPos, mega_ones);
+        check(mega_ones == 512u,
+              "QSA block_mask selects 512 of 526 blocks at row_positions=1048572");
     }
 
     check(ref_pooled.size() == 10u * 128u && mega_pooled.size() == 10u * 128u,
@@ -539,9 +497,8 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream, uint32_t k
     std::mt19937 rng(8256u + k_bits);
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 1024u, 16u));
     check(lowered.ok(), "rotg4 compacted 8K lower");
     if (!lowered.ok()) return;
 
@@ -568,7 +525,6 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream, uint32_t k
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -580,6 +536,7 @@ void test_qsa_compacted_rotg4_long_context_parity(hipStream_t stream, uint32_t k
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 1024u;
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = 1u;

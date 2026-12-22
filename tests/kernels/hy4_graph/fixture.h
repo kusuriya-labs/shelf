@@ -46,7 +46,7 @@ Owners make_tp_owners(int mg);
 Path resolve_engram(const Path &body);
 void reserve_logical(Residency &gpu);
 void reset_history(Residency &gpu);
-std::vector<Output> run(Residency &gpu, bool graphs);
+std::vector<Output> run(Residency &gpu);
 bool same_bits(const std::vector<float> &a, const std::vector<float> &b);
 void compare(const Path &body, const Path &draft, int ranks);
 void compare_ragged(const Path &body, const Path &draft);

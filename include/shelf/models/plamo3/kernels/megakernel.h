@@ -3,7 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <hip/hip_runtime.h>
 
 namespace shelf::kernel {

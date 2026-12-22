@@ -9,7 +9,7 @@
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/inference/state/spec_state_history.h>
 #include <shelf/runtime/mtp/draft_geometry.h>
-#include <shelf/runtime/graph/lowered_primitives.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/spec/gdn_spec_history.h>
@@ -286,6 +286,7 @@ struct MtpDrafterInput {
     MtpDraftGeometry geometry;
     const shelf::weights::MatrixWeight* embed_tokens = nullptr;
     shelf::runtime::LoweredPrimitives lowered;
+    shelf::runtime::DirectForwardHooks direct_forward{};
     std::size_t token_row_intermediate = 0;
     std::size_t grouped_executor_bytes = 0;
     // Largest rotated-domain linear the draft block runs. An empty shape keeps the

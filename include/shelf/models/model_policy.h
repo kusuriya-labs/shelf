@@ -65,7 +65,6 @@ struct ResolvedModelOptions {
     bool has_embedded_mtp_weights = false;
     bool fixed_auto_context = false;
     bool dflash2_host_token_ids = false;
-    bool supports_looped_adapter = false;
     bool private_target_weights = false;
     bool private_target_lm_head = true;
     std::uint32_t mtp_drafts = 7;

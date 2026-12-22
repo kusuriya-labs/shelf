@@ -85,8 +85,7 @@ void check_peer_collectives() {
 
 void check_lm_head_collectives() {
     using namespace shelf::hy4;
-    for (const char *transport : {"push", "peer", "host"}) {
-        setenv("SHELF_HY4_TP_TRANSPORT", transport, 1);
+    {
         {
             Checkpoint model;
             Residency gpu(model, 64);
@@ -220,7 +219,6 @@ void check_lm_head_collectives() {
             gpu.shutdown();
         }
     }
-    unsetenv("SHELF_HY4_TP_TRANSPORT");
 }
 
 void check_tp4_collectives() {

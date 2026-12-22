@@ -412,14 +412,13 @@ static void executor_verify_budget_tests() {
     rt::Executor executor;
     auto& hooks = executor.config.custom_decode;
     hooks.verify_batch_row_budget = [](uint32_t) noexcept { return 64u; };
-    hooks.whole_program_dispatch = [](const rt::Program&, rt::HostExecutionContext&,
+    hooks.whole_program_dispatch = [](rt::HostExecutionContext&,
                                       hipStream_t) -> shelf::Result<bool> { return true; };
     check(executor.verify_batch_row_budget() == 64u, "single rank verify budget");
     tp.tp_size = 2u;
     executor.config.tp = &tp;
     executor.tp_barrier = &peer;
-    executor.tp_schedules.resize(1);
-    hooks.tp_whole_program_dispatch = [](const rt::Program&, rt::HostExecutionContext&,
+    hooks.tp_whole_program_dispatch = [](rt::HostExecutionContext&,
         hipStream_t, size_t*, rt::TpBarrierHook*) -> shelf::Result<bool> { return true; };
     check(executor.verify_batch_row_budget() == 0u, "host transport uses standard verify budget");
     uint32_t storage[4]{};
@@ -560,6 +559,89 @@ static int verify_budget_tests() {
                       return r->dflash->adaptive_rows == 3u;
                   }), "the same sessions resume K=2 drafting when concurrency returns to 21");
         }
+    }
+    {
+        bool active = false;
+        uint32_t low = 0u;
+        check(!rt::dflash2_auto_ar_hysteresis_update(8u, 24u, active, low) && !active,
+              "hysteresis stays off at c=8 for B=24");
+        check(rt::dflash2_auto_ar_hysteresis_update(9u, 24u, active, low) && active,
+              "hysteresis enters auto-AR at c=9 for B=24");
+        check(rt::dflash2_auto_ar_hysteresis_update(8u, 24u, active, low) && active && low == 0u,
+              "hysteresis holds auto-AR when c drops to 8");
+        check(rt::dflash2_auto_ar_hysteresis_update(2u, 24u, active, low) && active && low == 0u,
+              "hysteresis holds auto-AR at c=2 above exit threshold 1");
+        check(rt::dflash2_auto_ar_hysteresis_update(1u, 24u, active, low) && active && low == 1u,
+              "hysteresis requires 16 consecutive rounds at c<=1");
+        check(rt::dflash2_auto_ar_hysteresis_update(4u, 24u, active, low) && active && low == 0u,
+              "hysteresis resets low streak on concurrency spike");
+        for (uint32_t r = 1u; r <= 15u; ++r) {
+            check(rt::dflash2_auto_ar_hysteresis_update(1u, 24u, active, low) && active && low == r,
+                  "hysteresis holds during low streak before 16 rounds");
+        }
+        check(!rt::dflash2_auto_ar_hysteresis_update(1u, 24u, active, low) && !active && low == 0u,
+              "hysteresis exits auto-AR after 16 consecutive low rounds");
+        check(rt::dflash2_auto_ar_hysteresis_update(9u, 24u, active, low) && active,
+              "hysteresis re-enters auto-AR at c=9");
+        check(!rt::dflash2_auto_ar_hysteresis_update(0u, 24u, active, low) && !active && low == 0u,
+              "hysteresis resets immediately when batch drains to 0");
+        check(!rt::dflash2_auto_ar_hysteresis_update(16u, 0u, active, low) && !active,
+              "hysteresis disabled when budget is zero");
+
+        std::list<rt::RuntimeRequest> queued(10);
+        for (auto& q : queued) {
+            q.state = rt::RequestState::Active;
+            q.max_new_tokens = 32u;
+            q.dflash = std::make_unique<rt::DFlash2RequestSession>();
+            q.dflash->ready = false;
+        }
+        check(rt::dflash2_batch_auto_ar_active(queued, 24u),
+              "batch auto-AR counts pending prefill requests");
+        check(!rt::dflash2_batch_auto_ar_active(queued, 36u),
+              "batch auto-AR stays off when count fits budget");
+        queued.front().structured_dflash = true;
+        check(!rt::dflash2_batch_auto_ar_active(queued, 27u),
+              "batch auto-AR skips structured_dflash requests");
+        queued.front().structured_dflash = false;
+        queued.front().finish_reason = rt::FinishReason::Eos;
+        check(!rt::dflash2_batch_auto_ar_active(queued, 27u),
+              "batch auto-AR skips finished requests");
+
+        bool active32 = false;
+        uint32_t low32 = 0u;
+        check(!rt::dflash2_auto_ar_hysteresis_update(10u, 32u, active32, low32) && !active32,
+              "B=32 hysteresis stays off at c=10");
+        check(rt::dflash2_auto_ar_hysteresis_update(11u, 32u, active32, low32) && active32,
+              "B=32 hysteresis enters auto-AR at c=11");
+        check(rt::dflash2_auto_ar_hysteresis_update(2u, 32u, active32, low32) && active32 && low32 == 0u,
+              "B=32 hysteresis holds auto-AR at c=2");
+        for (uint32_t r = 1u; r <= 15u; ++r) {
+            check(rt::dflash2_auto_ar_hysteresis_update(1u, 32u, active32, low32) && active32 && low32 == r,
+                  "B=32 hysteresis holds before 16 low rounds");
+        }
+        check(!rt::dflash2_auto_ar_hysteresis_update(1u, 32u, active32, low32) && !active32 && low32 == 0u,
+              "B=32 hysteresis exits auto-AR after 16 low rounds");
+
+        rt::DFlash2AdaptiveController fast_ctrl(7u);
+        rt::DFlash2AdaptiveCostProfile fast_profile{
+            7u,
+            7u,
+            5u,
+            3u,
+            {
+                {1.0, 3.05, 4.10, 0.04},
+                {2.0, 3.50, 4.30, 0.06},
+                {4.0, 4.01, 4.80, 0.22},
+                {8.0, 4.90, 5.10, 0.48},
+                {16.0, 6.55, 6.10, 0.85},
+            },
+        };
+        fast_ctrl.set_cost_profile(fast_profile);
+        check(fast_ctrl.current_k == 7u, "custom profile sets initial_k=7");
+        check(fast_ctrl.optimal_k(0.62, 1u, 48u) == 7u, "custom profile keeps K=7 at c=1");
+        check(fast_ctrl.ceiling(2u, 48u) == 7u, "custom profile allows K=7 at c=2");
+        check(fast_ctrl.ceiling(4u, 48u) == 5u, "custom profile caps K=5 at c=4");
+        check(fast_ctrl.ceiling(8u, 48u) == 3u, "custom profile caps K=3 at c=8");
     }
     return g_failures;
 }

@@ -133,7 +133,6 @@ struct LogitsDumper {
 void dump_tap_hidden(shelf::engine::ComputeSession& runtime, const char* tag,
                      std::size_t rows) {
     if (!runtime.has_target_hidden_taps()) return;
-    const char* dbg_file = std::getenv("SHELF_DEBUG_HIDDEN_FILE");
     for (std::size_t t = 0;; ++t) {
         std::vector<float> values;
         std::size_t tap_rows = 0;
@@ -150,15 +149,6 @@ void dump_tap_hidden(shelf::engine::ComputeSession& runtime, const char* tag,
         }
         fprintf(stderr, "TAPDBG %s layer=%zu rows=%zu cols=%zu max=%.6e\n",
                 tag, layer, use_rows, cols, mx);
-        if (dbg_file != nullptr && dbg_file[0] != '\0') {
-            char path[512];
-            std::snprintf(path, sizeof(path), "%s/%s_L%zu.bin", dbg_file, tag, layer);
-            FILE* hf = std::fopen(path, "wb");
-            if (hf != nullptr) {
-                std::fwrite(values.data(), sizeof(float), use_rows * cols, hf);
-                std::fclose(hf);
-            }
-        }
     }
 }
 

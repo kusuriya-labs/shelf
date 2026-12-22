@@ -15,15 +15,7 @@ uint32_t default_qsa_coarse_group(uint32_t max_blocks) noexcept {
 }
 
 Result<QsaIndexDType> resolve_qsa_index_dtype() {
-    const char* env = std::getenv("SHELF_QSA_INDEX_DTYPE");
-    if (env == nullptr || std::strcmp(env, "int8") == 0) {
-        return QsaIndexDType::INT8_SCALED;
-    }
-    if (std::strcmp(env, "bf16") == 0) {
-        return QsaIndexDType::BF16;
-    }
-    return Status::invalid_argument("SHELF_QSA_INDEX_DTYPE requires int8 or bf16",
-                                    __FILE__, __LINE__);
+    return QsaIndexDType::INT8_SCALED;
 }
 
 QsaIndexDType default_qsa_index_dtype() noexcept {

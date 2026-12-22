@@ -5,7 +5,7 @@
 #include <shelf/inference/execution/drafter_linear.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/bundle/quantized_model_reader.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 #include <shelf/weights/weight_loader.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>

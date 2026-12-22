@@ -77,7 +77,7 @@ def main():
     server.AsyncComputeClient = Compute
     server.ChatService = Service
     server.build_compute_argv = lambda opts: []
-    server.create_app = lambda *args: None
+    server.create_app = lambda *args, **kwargs: None
     server.web.AppRunner = Runner
     server.web.TCPSite = Site
 
@@ -102,8 +102,26 @@ def main():
             else:
                 raise AssertionError('server failed to reach listener setup')
             assert opts.max_seq_len == 131072, opts.max_seq_len
-            assert opts.kv_cache_dtype == 'bf16', opts.kv_cache_dtype
-            assert opts.mtp is False, opts.mtp
+            assert opts.kv_cache_dtype == 'auto', opts.kv_cache_dtype
+            assert opts.mtp is None, opts.mtp
+
+            draft_dir = Path(temp) / 'draft'
+            draft_dir.mkdir()
+            opts_df2 = server.parse_args([
+                '--model-dir', temp,
+                '--dflash2-model-dir', str(draft_dir),
+                '--max-concurrent-requests', '4',
+            ])
+            opts_df2.compute = 'unused'
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    asyncio.run(server._serve(opts_df2))
+            except Ready:
+                pass
+            else:
+                raise AssertionError('server failed to reach listener setup with dflash2')
+            assert opts_df2.dflash2_model_dir == str(draft_dir.resolve())
+            assert opts_df2.mtp is None, opts_df2.mtp
     finally:
         server.codec.load_processor = orig_load
         server.codec.reasoning_capability = orig_probe

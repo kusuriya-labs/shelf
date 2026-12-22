@@ -65,29 +65,12 @@ LoadedModel LoadedModel::borrow_rank_model(const TpRankModel& model) {
     return borrow(*model.dense_model());
 }
 
-Status LoadedModel::load_looped_adapter(
-    const std::string& adapter_path,
-    const std::string& model_dir,
-    std::uint32_t loop_depth,
-    gpu::GpuArena& arena,
-    hipStream_t stream) {
-    return instance_->load_looped_adapter(adapter_path, model_dir, loop_depth, arena, stream);
+std::uint32_t LoadedModel::effective_attention_layers() const noexcept {
+    return instance_->effective_attention_layers();
 }
 
-float LoadedModel::resolve_loop_cd_alpha(
-    std::uint32_t loop_depth,
-    shelf::runtime::LoopGateMode gate,
-    float requested_alpha) const noexcept {
-    return instance_->resolve_loop_cd_alpha(loop_depth, gate, requested_alpha);
-}
-
-std::uint32_t LoadedModel::effective_attention_layers(
-    std::uint32_t loop_depth) const noexcept {
-    return instance_->effective_attention_layers(loop_depth);
-}
-
-std::uint32_t LoadedModel::effective_gdn_layers(std::uint32_t loop_depth) const noexcept {
-    return instance_->effective_gdn_layers(loop_depth);
+std::uint32_t LoadedModel::effective_gdn_layers() const noexcept {
+    return instance_->effective_gdn_layers();
 }
 
 shelf::weights::Exl3LinearShape LoadedModel::exl3_linear_shape() const {

@@ -1,11 +1,21 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/runtime/graph/shape_spec.h>
 #include <shelf/weights/matrix_weight.h>
 
+#include <compare>
 #include <cstdint>
 #include <limits>
+
+namespace shelf::runtime {
+
+struct MatrixwiseShapeKey {
+    std::uint32_t output_features = 0;
+    std::uint32_t input_features = 0;
+    auto operator<=>(const MatrixwiseShapeKey&) const = default;
+};
+
+}
 
 namespace shelf {
 namespace models {

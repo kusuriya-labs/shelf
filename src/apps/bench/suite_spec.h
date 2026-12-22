@@ -166,10 +166,6 @@ struct SuiteCliFlags {
     bool tokens_file = false;
     bool tokens_offset = false;
     bool decode_backend = false;
-    bool loop_adapter = false;
-    bool loop_depth = false;
-    bool loop_gate = false;
-    bool loop_cd_alpha = false;
     bool prefill_chunk = false;
     bool max_seq_len = false;
     bool max_num_batched_tokens = false;
@@ -219,10 +215,6 @@ struct SuiteOptions {
     int tokens_offset = 0;
     shelf::runtime::DecodeBackend decode_backend =
         shelf::runtime::DecodeBackend::Hip;
-    std::string loop_adapter;
-    int loop_depth = 0;
-    std::string loop_gate = "think";
-    double loop_cd_alpha = -1.0;
     int prefill_chunk = 0;
     int max_seq_len = 0;
     int max_num_batched_tokens = 2048;

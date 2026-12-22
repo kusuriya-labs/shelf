@@ -2,7 +2,7 @@
 
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 
 #include <hip/hip_runtime.h>
 
@@ -28,18 +28,6 @@ Status direct_linear_fp8_ptpc(
     ::shelf::runtime::ValueDType output_dtype,
     uint32_t output_row_stride,
     uint32_t rows,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_activation_quantize_fp8_pertoken(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
-
-Result<OptimizedLaunchResult> try_launch_linear_fp8_ptpc(
-    const ::shelf::runtime::Program& program,
-    const ::shelf::runtime::DispatchBinding& b,
-    HostExecutionContext& ctx,
     hipStream_t stream);
 
 }  // namespace shelf::execution

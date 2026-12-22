@@ -40,14 +40,16 @@ class TestStartupOptionsHelp(unittest.TestCase):
         self.assertIn("  --help-all", text)
         self.assertIn("--model-dir", text)
         self.assertNotIn("Advanced options:", text)
-        self.assertNotIn("--loop-adapter", text)
+        self.assertNotIn("--logit-bias-file", text)
 
     def test_server_help_all_has_three_tiers(self):
         text = server_help("--help-all")
         self.assertIn("Basic options:", text)
         self.assertIn("Advanced options:", text)
         self.assertIn("Debug / experimental options:", text)
-        self.assertIn("--loop-adapter", text)
+        self.assertIn("--logit-bias-file", text)
+        self.assertNotIn("--loop-adapter", text)
+        self.assertNotIn("--loop-depth", text)
         self.assertIn("--ja-langmix-guard", text)
 
     def test_server_tier_counts_and_canonical_parallel_flags(self):

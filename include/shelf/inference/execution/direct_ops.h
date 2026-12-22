@@ -5,15 +5,22 @@
 #include <shelf/inference/execution/boundary_deferred.h>
 #include <shelf/inference/execution/final_producer.h>
 #include <shelf/inference/execution/fp8_ptpc_dispatch.h>
+#include <shelf/inference/execution/gdn_conv_dispatch.h>
+#include <shelf/inference/execution/gdn_recurrence_dispatch.h>
+#include <shelf/inference/execution/hyper_connection_dispatch.h>
 #include <shelf/inference/execution/kv_append_dispatch.h>
+#include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/ple_dispatch.h>
+#include <shelf/inference/execution/execution_context.h>
+#include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/inference/execution/sampling_dispatch.h>
+#include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/kernels/optimized/elementwise.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -565,5 +572,120 @@ Status direct_prefix_capture_two_phase(
     ctx.staged_verify_request_count = ctx.prefix_capture_phase2_verify_count;
     return run_op(ctx);
 }
+
+inline constexpr uint32_t kDirectTpPeerSlot = 0xFFFFFFFEu;
+
+bool direct_tp_greedy_argmax_allowed(const HostExecutionContext& ctx) noexcept;
+
+struct DirectTpSession {
+    HostExecutionContext& ctx;
+    ::shelf::runtime::TpBarrierHook* barrier = nullptr;
+    int rank = 0;
+    uint32_t tp_step = 0u;
+    uint32_t tp_inbox_steps = 0u;
+    bool has_argmax = false;
+
+    bool active() const noexcept { return barrier != nullptr; }
+
+    Status arm_peer_write(std::size_t bytes, hipStream_t stream);
+    void disarm_peer_write() noexcept;
+
+    Status allreduce_sum(const ::shelf::runtime::TpSumTarget& target, hipStream_t stream);
+
+    Status combine_hidden_sum(
+        void* buf,
+        uint32_t rows,
+        uint32_t features,
+        uint32_t row_stride,
+        ::shelf::runtime::ValueDType dtype,
+        hipStream_t stream);
+
+    Status combine_hidden_residual(
+        void* partial,
+        uint32_t partial_stride,
+        const void* residual,
+        uint32_t residual_stride,
+        void* output,
+        uint32_t output_stride,
+        uint32_t rows,
+        uint32_t features,
+        ::shelf::runtime::ValueDType dtype,
+        hipStream_t stream);
+
+    Result<bool> combine_hyper_apply(
+        ::shelf::bf16_t* partial,
+        uint32_t partial_stride,
+        const ::shelf::bf16_t* raw,
+        uint32_t raw_stride,
+        const ::shelf::bf16_t* injection,
+        uint32_t injection_stride,
+        ::shelf::bf16_t* apply_out,
+        uint32_t apply_out_stride,
+        uint32_t rows,
+        uint32_t hc,
+        uint32_t hidden,
+        uint32_t cvec_layer,
+        const ::shelf::bf16_t* next_norm_weight,
+        ::shelf::bf16_t* next_norm_out,
+        uint32_t next_norm_stride,
+        float next_norm_eps,
+        hipStream_t stream);
+
+    Result<bool> try_combine_moe_fused(
+        const MoePlanView& plan,
+        const ::shelf::bf16_t* expert_out,
+        uint32_t expert_out_stride,
+        bool include_experts,
+        const ::shelf::bf16_t* shared_out,
+        uint32_t shared_out_stride,
+        const void* gate_ptr,
+        uint32_t gate_stride,
+        bool include_shared,
+        bool gate_sigmoid,
+        bool gate_bf16,
+        ::shelf::bf16_t* partial_buf,
+        uint32_t partial_stride,
+        const ::shelf::bf16_t* raw,
+        uint32_t raw_stride,
+        const ::shelf::bf16_t* injection,
+        uint32_t injection_stride,
+        ::shelf::bf16_t* apply_out,
+        uint32_t apply_out_stride,
+        uint32_t hc,
+        uint32_t hidden,
+        uint32_t cvec_layer,
+        const ::shelf::bf16_t* next_norm_weight,
+        ::shelf::bf16_t* next_norm_out,
+        uint32_t next_norm_stride,
+        float next_norm_eps,
+        bool& out_fused_apply,
+        bool& out_fused_norm,
+        hipStream_t stream);
+
+    bool use_vocab_argmax(uint32_t local_cols, uint32_t vocab) const noexcept;
+
+    Status prepare_vocab_logits(
+        float* logits, uint32_t rows, uint32_t vocab, uint32_t local_cols, hipStream_t stream);
+
+    Result<bool> combine_vocab_logits_or_argmax(
+        float* logits,
+        uint32_t rows,
+        uint32_t vocab,
+        uint32_t local_cols,
+        int32_t* sampled_out,
+        hipStream_t stream);
+};
+
+Status direct_tp_execute(
+    HostExecutionContext& ctx,
+    ::shelf::runtime::TpBarrierHook* barrier,
+    int rank,
+    uint32_t vocab_size,
+    uint32_t needed_tp_barriers,
+    uint64_t max_barrier_bytes,
+    uint32_t dispatch_signature,
+    hipStream_t stream,
+    Status (*body_fn)(void*, DirectTpSession&, hipStream_t),
+    void* body_ctx);
 
 }

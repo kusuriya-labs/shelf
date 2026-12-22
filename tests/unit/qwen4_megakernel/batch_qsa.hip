@@ -28,9 +28,8 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
     std::mt19937 rng(20261207u + num_seqs + static_cast<uint32_t>(kv_dtype));
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 1024u, std::max(64u, kVerifyRows)));
     check(lowered.ok(), "batch qsa sparse lower");
     if (!lowered.ok()) return;
 
@@ -69,7 +68,6 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -81,6 +79,7 @@ void test_batch_qsa_sparse_over_512_blocks_parity(
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 1024u;
         ec.max_scheduled_requests = std::max(16u, num_seqs);
         ec.max_scheduled_output_rows = std::max(64u, kVerifyRows);

@@ -1,10 +1,10 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
 #include <shelf/components/gpu_mcu/sampling/in_wgp_json_dfa.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -38,11 +38,12 @@ uint32_t set_qwen4_35b_mcu_mtp_max_loop_rounds(void* runtime, uint32_t max_round
     void* runtime, ::shelf::execution::McuMtpSamplingOverride override_cfg) noexcept;
 
 Result<bool> try_launch_qwen4_35b_mcu_mtp_verify(
-    const ::shelf::runtime::Program& program,
-    size_t tail_begin,
     const ::shelf::kernel::Qwen4_35bMegakernelArgs& base_verify_args,
     ::shelf::execution::HostExecutionContext& ctx,
-    hipStream_t stream);
+    hipStream_t stream,
+    const ::shelf::runtime::WeightSlot* direct_lm_w = nullptr,
+    const ::shelf::bf16_t* const* direct_qsa_k_norms = nullptr,
+    uint32_t direct_qsa_k_norm_count = 0u);
 
 Status shutdown_qwen4_35b_mcu_mtp_verify(void* runtime) noexcept;
 

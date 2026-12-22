@@ -43,7 +43,6 @@ using ::shelf::execution::HostExecutionContext;
 using ::shelf::runtime::ExecutionClass;
 using ::shelf::runtime::ExecutionRole;
 using ::shelf::runtime::KernelId;
-using ::shelf::runtime::Program;
 using ::shelf::runtime::WeightSlot;
 
 constexpr uint32_t kBatchPlanNodes = 24u;
@@ -697,14 +696,13 @@ Status shutdown_qwen4_35b_mcu_batch_decode(void*& runtime) noexcept {
 }
 
 Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
-    const Program& program,
-    size_t tail_begin,
     const krn::Qwen4_35bMegakernelArgs& base_args,
     HostExecutionContext& ctx,
     hipStream_t stream,
     void*& runtime,
     bool& tail_executed,
-    ::shelf::runtime::TpBarrierHook* group) {
+    ::shelf::runtime::TpBarrierHook* group,
+    const WeightSlot* direct_lm_w) {
     tail_executed = false;
     auto decline = [group]() -> Result<bool> {
         if (group != nullptr) return group->agree_on_megakernel(false);
@@ -797,15 +795,10 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         if (ctx.head_screen_codes != nullptr && ctx.head_screen_scales != nullptr &&
             ctx.head_screen_source != nullptr &&
             ctx.head_screen_mode == krn::HeadScreenMode::Bit3) {
-            for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
-                const auto& d = program.dispatches[i];
-                if (d.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
-                    d.weight_index < ctx.weight_count &&
-                    ctx.weights[d.weight_index].format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
-                    ctx.weights[d.weight_index].payload.exl3.codes == ctx.head_screen_source) {
-                    lm_w = &ctx.weights[d.weight_index];
-                    break;
-                }
+            if (direct_lm_w != nullptr &&
+                direct_lm_w->format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                direct_lm_w->payload.exl3.codes == ctx.head_screen_source) {
+                lm_w = direct_lm_w;
             }
             const bool lm_tp_ok =
                 lm_w != nullptr &&
@@ -834,45 +827,44 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             }
         }
         if (tail_mode == BatchTailMode::HipBackboneOnly) {
-            for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
-                const auto& d = program.dispatches[i];
-                if (d.kernel_id == KernelId::LINEAR_INT8_W32 &&
-                    d.weight_index < ctx.weight_count &&
-                    ctx.weights[d.weight_index].format == ::shelf::quantization::WeightFormat::Int8W32) {
-                    const auto& w = ctx.weights[d.weight_index];
-                    const std::size_t exp_code_stride = w.cols;
-                    const std::size_t exp_scale_stride = (static_cast<std::size_t>(w.cols) >> 5u) * 2u;
-                    const bool int8_tp_ok =
-                        (base_args.tp_size <= 1u && !w.vocab_sharded && w.vocab_offset == 0u &&
-                         !w.output_col_offset && !w.output_col_total) ||
-                        (base_args.tp_size == 2u &&
-                         (!w.vocab_sharded || w.vocab_offset == w.output_col_offset) &&
-                         ::shelf::runtime::mcu_tp2_vocab_partition(
-                             base_args.tp_rank, w.rows, w.output_col_offset, w.output_col_total) &&
-                         ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr &&
-                         ctx.tp_fg_my_flags != nullptr);
-                    if (w.rows != 0u && w.rows <= INT32_MAX && w.cols == krn::kQwen4_35bHidden && (w.cols % 128u) == 0u &&
-                        w.k_padded == w.cols && w.experts == 1u && int8_tp_ok &&
-                        !w.payload.block.preshuffled &&
-                        (!w.payload.block.weight_scale_group || w.payload.block.weight_scale_group == 32u) &&
-                        w.payload.block.codes != nullptr && w.payload.block.scales != nullptr &&
-                        (w.payload.block.codes_row_stride_bytes == 0u ||
-                         w.payload.block.codes_row_stride_bytes == exp_code_stride) &&
-                        (w.payload.block.scale_row_stride_bytes == 0u ||
-                         w.payload.block.scale_row_stride_bytes == exp_scale_stride)) {
-                        lm_w = &w;
-                        vocab = w.rows;
-                        hidden = w.cols;
-                        const uint32_t wmma_vblocks = (vocab + 127u) >> 7u;
-                        use_int8_wmma = (rows >= 5u && (hidden % 256u) == 0u && wmma_vblocks >= 32u);
-                        const uint32_t vocab_blocks = use_int8_wmma ? wmma_vblocks : ((vocab + 7u) >> 3u);
-                        const uint32_t limit = use_int8_wmma ? rt->int8_wmma_grid_limit : rt->int8_grid_limit;
-                        int8_blocks = std::min(limit, std::max(1u, vocab_blocks));
-                        max_unique = int8_blocks;
-                        tail_mode = BatchTailMode::Int8W32;
-                        break;
-                    }
+            auto try_int8_lm = [&](const WeightSlot& w) -> bool {
+                if (w.format != ::shelf::quantization::WeightFormat::Int8W32) return false;
+                const std::size_t exp_code_stride = w.cols;
+                const std::size_t exp_scale_stride = (static_cast<std::size_t>(w.cols) >> 5u) * 2u;
+                const bool int8_tp_ok =
+                    (base_args.tp_size <= 1u && !w.vocab_sharded && w.vocab_offset == 0u &&
+                     !w.output_col_offset && !w.output_col_total) ||
+                    (base_args.tp_size == 2u &&
+                     (!w.vocab_sharded || w.vocab_offset == w.output_col_offset) &&
+                     ::shelf::runtime::mcu_tp2_vocab_partition(
+                         base_args.tp_rank, w.rows, w.output_col_offset, w.output_col_total) &&
+                     ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr &&
+                     ctx.tp_fg_my_flags != nullptr);
+                if (w.rows != 0u && w.rows <= INT32_MAX && w.cols == krn::kQwen4_35bHidden &&
+                    (w.cols % 128u) == 0u && w.k_padded == w.cols && w.experts == 1u &&
+                    int8_tp_ok && !w.payload.block.preshuffled &&
+                    (!w.payload.block.weight_scale_group || w.payload.block.weight_scale_group == 32u) &&
+                    w.payload.block.codes != nullptr && w.payload.block.scales != nullptr &&
+                    (w.payload.block.codes_row_stride_bytes == 0u ||
+                     w.payload.block.codes_row_stride_bytes == exp_code_stride) &&
+                    (w.payload.block.scale_row_stride_bytes == 0u ||
+                     w.payload.block.scale_row_stride_bytes == exp_scale_stride)) {
+                    lm_w = &w;
+                    vocab = w.rows;
+                    hidden = w.cols;
+                    const uint32_t wmma_vblocks = (vocab + 127u) >> 7u;
+                    use_int8_wmma = (rows >= 5u && (hidden % 256u) == 0u && wmma_vblocks >= 32u);
+                    const uint32_t vocab_blocks = use_int8_wmma ? wmma_vblocks : ((vocab + 7u) >> 3u);
+                    const uint32_t limit = use_int8_wmma ? rt->int8_wmma_grid_limit : rt->int8_grid_limit;
+                    int8_blocks = std::min(limit, std::max(1u, vocab_blocks));
+                    max_unique = int8_blocks;
+                    tail_mode = BatchTailMode::Int8W32;
+                    return true;
                 }
+                return false;
+            };
+            if (direct_lm_w != nullptr) {
+                (void)try_int8_lm(*direct_lm_w);
             }
         }
     }

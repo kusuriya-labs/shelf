@@ -72,7 +72,6 @@ Status run_plamo3_tail_direct(
     hipStream_t stream);
 
 Result<bool> try_plamo3_megakernel_direct(
-    const shelf::runtime::Program& program,
     shelf::execution::HostExecutionContext& ctx,
     hipStream_t stream);
 

@@ -1,5 +1,5 @@
 #include <shelf/quantization/fp8/fp8_frag.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 
 #include <cstdio>
 #include <cstdint>

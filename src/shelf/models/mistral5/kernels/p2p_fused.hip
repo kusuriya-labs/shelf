@@ -165,7 +165,7 @@ __device__ __forceinline__ void tp_p2p_wait_peer_epoch(
         }
         __builtin_amdgcn_s_sleep(1);
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 }
 
 __device__ __forceinline__ void tp_p2p_signal_and_wait_peer(
@@ -177,7 +177,7 @@ __device__ __forceinline__ void tp_p2p_signal_and_wait_peer(
     std::uint32_t barrier_id,
     P2pAbort* abort_state,
     P2pWaitInfo wait) {
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     const std::uint32_t epoch = local_epoch[barrier_id] + 1u;
     local_epoch[barrier_id] = epoch;
     __hip_atomic_store(
@@ -329,7 +329,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_oneshot_ar2_bf16_kernel(
     for (std::uint64_t i = tail + tid; i < count; i += 256u) {
         peer_inbox[i] = data[i];
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         tp_p2p_signal_and_wait_peer(
@@ -337,7 +337,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_oneshot_ar2_bf16_kernel(
             barrier_id, abort_state, wait);
     }
     __syncthreads();
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 
     for (std::uint64_t v = tid; v < vectors; v += 256u) {
         const uint4 a = reinterpret_cast<const uint4*>(data)[v];
@@ -415,7 +415,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_ar2_wr_fused_kernel(
         }
     }
     if constexpr (!kSkipPush) {
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         __syncthreads();
         if (tid == 0u) {
             tp_p2p_signal_and_wait_peer(
@@ -430,7 +430,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_ar2_wr_fused_kernel(
         }
     }
     __syncthreads();
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 
     const std::uint32_t vec_dim = dim >> 2u;
     float4* rs_v = reinterpret_cast<float4*>(
@@ -631,7 +631,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_ar2_mtp_add_rmsnorm_kernel(
         for (std::uint32_t v = tid; v < (dim >> 3u); v += 256u) {
             peer_out[v] = reinterpret_cast<const uint4*>(data + row_off)[v];
         }
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         __syncthreads();
         if (tid == 0u) {
             tp_p2p_signal_and_wait_peer(
@@ -646,7 +646,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_ar2_mtp_add_rmsnorm_kernel(
         }
     }
     __syncthreads();
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 
     __shared__ std::uint16_t sums[4096];
     float sum_sq = 0.0f;
@@ -729,7 +729,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_push_moe_combine_tp2_kernel(
             peer_inbox[out_base + d] = v;
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         const std::uint32_t epoch = local_epoch[my_bid] + 1u;
@@ -762,7 +762,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_push_bf16_signal_tp2_kernel(
     for (std::uint64_t i = tail + tid; i < row_elems; i += 256u) {
         d_row[i] = s_row[i];
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         const std::uint32_t epoch = local_epoch[my_bid] + 1u;
@@ -811,7 +811,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_acquire_reduce_rmsnorm_tp2_k
         for (std::uint32_t i = tail + tid; i < push_dim; i += 256u) {
             d_row[i] = s_row[i];
         }
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         __syncthreads();
         if (tid == 0u) {
             const std::uint32_t epoch = local_epoch[p_bid] + 1u;
@@ -829,7 +829,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_acquire_reduce_rmsnorm_tp2_k
             my_bid, abort_state, wait);
     }
     __syncthreads();
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 
     const bool do_norm = (norm_weight != nullptr && normed_out != nullptr && latent_dim <= 4096u);
     const std::size_t base = static_cast<std::size_t>(row) * latent_dim;
@@ -900,7 +900,7 @@ __global__ void __launch_bounds__(32) mistral5_p2p_barrier_kernel(
             __builtin_amdgcn_s_sleep(2);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 }
 
 __global__ void __launch_bounds__(256) mistral5_p2p_reduce2_bf16_vec_kernel(
@@ -1093,7 +1093,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_dcp_lse_tp2_oneshot_kernel(
         peer_lse_inbox[peer_lse_idx] = own_lse[peer_lse_idx];
     }
 
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         tp_p2p_signal_and_wait_peer(
@@ -1101,7 +1101,7 @@ __global__ void __launch_bounds__(256) mistral5_p2p_dcp_lse_tp2_oneshot_kernel(
             my_bid, abort_state, wait);
     }
     __syncthreads();
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 
     if (tid < local_q_heads && tid < 16u) {
         const std::size_t lse_idx =

@@ -2298,14 +2298,6 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         }
     }
 
-    if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
-        const uint32_t winning_row =
-            spec_loop_think_row(walk, accepted, decoder.config.tree);
-        Status st_think = commit_loop_think_row(
-            *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
-        if (!st_think.ok()) return st_think;
-    }
-
     if (tm != nullptr) {
         tm->accepted_drafts += accepted;
         tm->generated_tokens += out.emitted_count;
@@ -2884,6 +2876,15 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
     prepared.options = prepared.pure_decode_mode
         ? std::vector<ExecuteBatchOptions>(context.history.size())
         : build_batch_gdn_options(context, prepared.total_rows, prepared.tree_mode);
+    if (prepared.pure_decode_mode) {
+        const bool all_skip_append = std::all_of(
+            prepared.plans.begin(), prepared.plans.end(), [](const auto& plan) {
+                return !plan.batched || plan.slot.skip_context_append;
+            });
+        if (all_skip_append) {
+            for (auto& opt : prepared.options) opt.skip_target_taps = true;
+        }
+    }
     if (prepared.tree_mode) {
         uint32_t ancestor_cursor = 0u;
         for (const DFlash2SpecBatchPreparedSlot& plan : prepared.plans) {
@@ -3267,17 +3268,6 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                 }
             }
         }
-        for (std::size_t i = 0u; i < prepared.plans.size(); ++i) {
-            const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
-            if (plan.stopped || !plan.batched) continue;
-            DFlash2SpecDecoder& decoder = *plan.decoder;
-            if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
-                const uint32_t winning_row = plan.row_begin + slot_accepted[i];
-                Status st_think = commit_loop_think_row(
-                    *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
-                if (!st_think.ok()) return st_think;
-            }
-        }
     } else if (!prepared.pure_decode_mode) {
         for (std::size_t i = 0u; i < prepared.plans.size(); ++i) {
             const DFlash2SpecBatchPreparedSlot& plan = prepared.plans[i];
@@ -3424,13 +3414,6 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                     rows, rank_kh, state.stream, replay,
                     prepared.tree_mode ? prepared.total_rows : 0u, true);
                 if (!st.ok()) return st;
-            }
-            if (decoder.target->loop_think_state.data<uint32_t>() != nullptr) {
-                const uint32_t winning_row =
-                    spec_loop_think_row(walk, accepted, prepared.tree_mode, plan.row_begin);
-                Status st_think = commit_loop_think_row(
-                    *decoder.target, decoder.sequence->slot, winning_row, decoder.stream);
-                if (!st_think.ok()) return st_think;
             }
         }
     }
@@ -3659,7 +3642,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
             ? (prepared.pure_decode_mode
                    ? leader.tp_hook->on_execute(batch)
                    : leader.tp_hook->on_execute(batch, prepared.options.data()))
-            : (prepared.pure_decode_mode
+            : (prepared.options.empty()
                    ? execute_batch(*leader.target, batch, leader.stream)
                    : execute_batch(*leader.target, batch, leader.stream, prepared.options[0]));
         if (!executed.ok()) return executed.status();
@@ -3679,35 +3662,36 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
                                          __LINE__);
         }
         if (prepared.bridge) {
-            decision_host.assign(2u * context.max_rows, 0);
+            const std::size_t copy_rows = static_cast<std::size_t>(prepared.total_rows);
+            decision_host.assign(2u * copy_rows, 0);
             hipError_t relay = hipMemcpyAsync(
                 context.decision_staging_device, context.verify_token_ids_device,
-                static_cast<std::size_t>(prepared.total_rows) * sizeof(int32_t),
+                copy_rows * sizeof(int32_t),
                 hipMemcpyDeviceToDevice, leader.stream);
             if (relay != hipSuccess) {
                 return Status::hip_error("batch decision draft relay",
                                          hipGetErrorString(relay), __FILE__, __LINE__);
             }
             relay = hipMemcpyAsync(
-                context.decision_staging_device + context.max_rows,
+                context.decision_staging_device + copy_rows,
                 output.sampled_tokens.data<int32_t>(),
-                static_cast<std::size_t>(prepared.total_rows) * sizeof(int32_t),
+                copy_rows * sizeof(int32_t),
                 hipMemcpyDeviceToDevice, leader.stream);
             if (relay != hipSuccess) {
                 return Status::hip_error("batch decision sample relay",
                                          hipGetErrorString(relay), __FILE__, __LINE__);
             }
+            const hipError_t err = hipMemcpyAsync(
+                decision_host.data(), context.decision_staging_device,
+                2u * copy_rows * sizeof(int32_t), hipMemcpyDeviceToHost, leader.stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("batch decision copy", hipGetErrorString(err),
+                                         __FILE__, __LINE__);
+            }
             if (hipStreamSynchronize(leader.stream) != hipSuccess) {
                 return Status::hip_error("batch decision sync",
                                          hipGetErrorString(hipGetLastError()), __FILE__,
                                          __LINE__);
-            }
-            const hipError_t err = hipMemcpy(
-                decision_host.data(), context.decision_staging_device,
-                decision_host.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
-            if (err != hipSuccess) {
-                return Status::hip_error("batch decision copy", hipGetErrorString(err),
-                                         __FILE__, __LINE__);
             }
         } else {
             sampled.resize(prepared.total_rows);
@@ -3724,7 +3708,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
 
     const int32_t* sampled_ptr = prepared.verify_rows == 0u
         ? nullptr
-        : (prepared.bridge ? (decision_host.data() + context.max_rows) : sampled.data());
+        : (prepared.bridge ? (decision_host.data() + prepared.total_rows) : sampled.data());
     const int32_t* drafts_ptr = (prepared.verify_rows > 0u && prepared.bridge)
         ? decision_host.data()
         : nullptr;
