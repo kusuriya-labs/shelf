@@ -1,5 +1,5 @@
 __device__ __forceinline__ void mcu_publish_counter(uint64_t* field, uint64_t value) {
-    __scoped_atomic_store_n(field, value, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    verified::sync::publish_u64_release_system(field, value);
 }
 
 __device__ __forceinline__ void mcu_fault(GpuMcuFsmState* state,
@@ -27,33 +27,25 @@ __device__ __forceinline__ void mcu_publish_done(GpuMcuFsmState* state,
     if (state->external_done_signal == nullptr) return;
     if (state->external_signal_agent_scope != 0u) {
         if (state->external_result_code != nullptr) {
-            __scoped_atomic_store_n(state->external_result_code, code,
-                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            verified::sync::publish_u32_release_device(state->external_result_code, code);
         }
-        __scoped_atomic_store_n(
-            state->external_done_signal, static_cast<uint32_t>(epoch),
-            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        verified::sync::publish_u32_release_device(
+            state->external_done_signal, static_cast<uint32_t>(epoch));
         return;
     }
     if (state->external_result_code != nullptr) {
-        __scoped_atomic_store_n(state->external_result_code, code,
-                                __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        verified::sync::publish_u32_release_system(state->external_result_code, code);
     }
-    __scoped_atomic_store_n(
-        state->external_done_signal, static_cast<uint32_t>(epoch),
-        __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    verified::sync::publish_u32_release_system(
+        state->external_done_signal, static_cast<uint32_t>(epoch));
 }
 
 __device__ __forceinline__ uint64_t mcu_read_index(const DeviceAqlQueueView& queue) {
-    return __scoped_atomic_load_n(
-        const_cast<const uint64_t*>(queue.read_index), __ATOMIC_ACQUIRE,
-        __MEMORY_SCOPE_SYSTEM);
+    return verified::sync::aql_load_read_index_sys(queue.read_index);
 }
 
 __device__ __forceinline__ uint64_t mcu_write_index(const DeviceAqlQueueView& queue) {
-    return __scoped_atomic_load_n(
-        const_cast<const uint64_t*>(queue.write_index), __ATOMIC_ACQUIRE,
-        __MEMORY_SCOPE_SYSTEM);
+    return verified::sync::aql_load_write_index_sys(queue.write_index);
 }
 
 enum class McuQueueSpace { ready, waited, stopped, timeout };

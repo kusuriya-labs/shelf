@@ -8,5 +8,9 @@ import ShelfMcu.InWgpSamplingSafety
 import ShelfMcu.PersistentFsmLifecycle
 import ShelfMcu.PlanAndAbiChecker
 import ShelfMcu.VerifiedControlPlane
+import ShelfMcu.SyncIr
+import ShelfMcu.MemScopeContract
+import ShelfMcu.AqlProtocolSafety
+import ShelfMcu.SlotReuseSafety
 import ShelfMcu.Sha256
 import ShelfMcu.AxiomAudit

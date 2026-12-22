@@ -9,9 +9,7 @@ __device__ __forceinline__ uint32_t mcu_supervisor_step(
     const uint32_t idle_sleep = cfg->idle_sleep;
     for (;;) {
         if (!fast_agent || (ctx.iterations & 0xffu) == 0u) {
-            if (__scoped_atomic_load_n(&host_state->stop_requested,
-                                       __ATOMIC_ACQUIRE,
-                                       __MEMORY_SCOPE_SYSTEM) != 0u) {
+            if (verified::sync::load_u32_acquire_system(&host_state->stop_requested) != 0u) {
                 return kMcuWgpCmdExit;
             }
         }
@@ -124,8 +122,7 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
         if (cfg->variants != nullptr && cfg->variant_count <= kLdsMaxVariants) {
             cfg->variants = lds_vars;
         }
-        __scoped_atomic_store_n(&host_state->started, 1u, __ATOMIC_RELEASE,
-                                __MEMORY_SCOPE_SYSTEM);
+        verified::sync::publish_u32_release_system(&host_state->started, 1u);
     }
     __syncthreads();
 
@@ -150,22 +147,16 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
             if (da != nullptr && (da->step_idx == 0u || da->step_idx == 1u) &&
                 da->tree_m13 != nullptr && da->tree_m13->active != 0u) {
                 __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#if defined(__GFX12__)
-                asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+                verified::sync::inv_scalar_cache_gfx12();
                 mcu_in_wgp_mtp_draft_step_tree_m13(da, &wgp_mb, threadIdx.x);
                 __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-#if defined(__GFX12__)
-                asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+                verified::sync::inv_scalar_cache_gfx12();
             } else {
                 if (da != nullptr && da->step_idx == 2u &&
                     da->rollback_pending_ptr != nullptr && *da->rollback_pending_ptr != 0u &&
                     da->rollback_args != nullptr && da->rollback_args->tree_commit_mode != 0u) {
                     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#if defined(__GFX12__)
-                    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+                    verified::sync::inv_scalar_cache_gfx12();
                     mcu_in_wgp_qsa_commit_tree(da->rollback_args, threadIdx.x);
                     __syncthreads();
                 }
@@ -176,8 +167,8 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
     }
 
     if (threadIdx.x == 0u) {
-        const uint64_t stop_sig = __scoped_atomic_load_n(
-            &host_state->stop_barrier_signal_handle, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+        const uint64_t stop_sig =
+            verified::sync::load_u64_acquire_system(&host_state->stop_barrier_signal_handle);
         if (stop_sig != 0ull && cfg->queue.ring_base != nullptr &&
             cfg->queue.write_index != nullptr && cfg->queue.read_index != nullptr &&
             cfg->queue.size != 0u && (cfg->queue.size & (cfg->queue.size - 1u)) == 0u) {
@@ -194,25 +185,27 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
             }
             if (has_space) {
                 unsigned char* pkt = aql_packet_at(cfg->queue, slot);
-                aql_set_packet_invalid(pkt);
-                auto* w32 = reinterpret_cast<uint32_t*>(pkt);
-                for (uint32_t i = 1u; i < 14u; ++i) {
-                    w32[i] = 0u;
-                }
-                *reinterpret_cast<uint64_t*>(pkt + kAqlOffCompletionSignal) = stop_sig;
-                aql_publish_dw0(
-                    pkt, make_barrier_and_dw0(AqlFenceScope::System, AqlFenceScope::System));
-                aql_store_write_index(cfg->queue.write_index, verified::aqlNextWriteIndex(slot));
-                ring_aql_doorbell(cfg->queue, slot);
-                mcu_publish_counter(&host_state->stop_barrier_target, verified::aqlNextWriteIndex(slot));
-                __scoped_atomic_store_n(&host_state->stop_barrier_submitted, 1u,
-                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+                const uint64_t next_widx = verified::aqlNextWriteIndex(slot);
+                verified::sync::aql_stage_stop_barrier_body(pkt, stop_sig);
+                verified::sync::aql_commit_dw0_widx_doorbell_ex(
+                    pkt,
+                    make_barrier_and_dw0(AqlFenceScope::System, AqlFenceScope::System),
+                    cfg->queue.write_index,
+                    next_widx,
+                    cfg->queue.hw_doorbell_addr,
+                    true,
+                    true,
+                    [&](uint64_t pkt_idx) noexcept {
+                        ring_aql_doorbell_fallback(cfg->queue.doorbell_handle, pkt_idx);
+                    });
+                mcu_publish_counter(&host_state->stop_barrier_target, next_widx);
+                verified::sync::publish_u32_release_system(&host_state->stop_barrier_submitted, 1u);
             }
         }
         if (cfg->external_start_signal != nullptr) {
-            __scoped_atomic_store_n(&host_state->external_epoch_seen,
-                                    static_cast<uint32_t>(lds_ctx->run_consumed),
-                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+            verified::sync::publish_u32_release_system(
+                &host_state->external_epoch_seen,
+                static_cast<uint32_t>(lds_ctx->run_consumed));
         }
         mcu_publish_counter(&host_state->dispatches_committed,
                             lds_ctx->dispatches_committed);
@@ -221,10 +214,8 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
         mcu_publish_counter(&host_state->sync_wait_ticks,
                             lds_ctx->sync_wait_ticks_total);
         mcu_publish_counter(&host_state->plans_started, lds_ctx->plans_started);
-        __scoped_atomic_store_n(&host_state->supervisor, lds_ctx->supervisor,
-                                __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        __scoped_atomic_store_n(&host_state->started, 0u, __ATOMIC_RELEASE,
-                                __MEMORY_SCOPE_SYSTEM);
+        verified::sync::publish_u32_release_system(&host_state->supervisor, lds_ctx->supervisor);
+        verified::sync::publish_u32_release_system(&host_state->started, 0u);
     }
 }
 

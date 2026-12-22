@@ -131,9 +131,7 @@ __device__ __noinline__ uint32_t mcu_resolve_moe_dynamic_rule(
     ctx->sync_wait_ticks_total += (wall_clock64() - wait_start);
 
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#if defined(__GFX12__)
-    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+    verified::sync::inv_scalar_cache_gfx12();
 
     if (state->moe_rules == nullptr || rule_idx >= state->moe_rule_count ||
         state->runtime_node_bindings == nullptr) {
@@ -489,9 +487,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
         ctx.active_bindings_offset = 0u;
         ctx.active_rule_idx = 0xFFFFFFFFu;
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#if defined(__GFX12__)
-        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+        verified::sync::inv_scalar_cache_gfx12();
         const uint32_t req_layers =
             (state->external_layer_count != nullptr &&
              state->layer_schedule != nullptr &&

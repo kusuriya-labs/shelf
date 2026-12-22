@@ -17,7 +17,16 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HEADER_REL = Path("include/shelf/components/gpu_mcu/generated/verified_control_plane.h")
+SYNC_HEADER_REL = Path("include/shelf/components/gpu_mcu/generated/verified_sync_ops.h")
+ISA_CONTRACTS_REL = Path("formal/gpu_mcu/generated/verified_isa_contracts.json")
 ALLOWED_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+LAYER1_SYNC_MODULES = [
+    "ShelfMcu.SyncIr",
+    "ShelfMcu.MemScopeContract",
+    "ShelfMcu.AqlProtocolSafety",
+    "ShelfMcu.SlotReuseSafety",
+]
+LAYER2_CONTRACT_RULES = ["S1", "S2", "S3", "S4"]
 
 
 class VerificationError(RuntimeError):
@@ -187,6 +196,18 @@ def run_gates(root: Path, build_dir: Path, arch: str) -> dict[str, Any]:
     require_success(hsaco, "MCU HSACO static safety")
     binaries = hsaco_binaries(root, build_dir)
 
+    contracts_path = root / ISA_CONTRACTS_REL
+    contracts_doc = json.loads(contracts_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    contracts_schema_version = int(contracts_doc.get("schema_version", 0))
+    if contracts_schema_version != 1:
+        raise VerificationError(f"unsupported verified_isa_contracts schema: {contracts_schema_version}")
+    rule_ids = [str(r["id"]) for r in contracts_doc.get("rules", []) if isinstance(r, dict) and "id" in r]
+    if rule_ids != LAYER2_CONTRACT_RULES:
+        raise VerificationError(f"unexpected Layer 2 contract rule set: {rule_ids}")
+
+    sync_header_sha = sha256_file(root / SYNC_HEADER_REL)
+    isa_contracts_sha = sha256_file(contracts_path)
+
     return {
         "lean": {
             "toolchain": (formal / "lean-toolchain").read_text().strip(),
@@ -204,7 +225,26 @@ def run_gates(root: Path, build_dir: Path, arch: str) -> dict[str, Any]:
             **command_record(codegen_argv, codegen),
             "header": HEADER_REL.as_posix(),
             "header_sha256": sha256_file(root / HEADER_REL),
+            "sync_header": SYNC_HEADER_REL.as_posix(),
+            "sync_header_sha256": sync_header_sha,
+            "isa_contracts": ISA_CONTRACTS_REL.as_posix(),
+            "isa_contracts_sha256": isa_contracts_sha,
             "check_passed": True,
+        },
+        "layer1_contracts": {
+            "sync_ir_modules": LAYER1_SYNC_MODULES,
+            "aql_dw0_width_bits": 32,
+            "aql_doorbell_width_bits": 64,
+            "verified_sync_header": SYNC_HEADER_REL.as_posix(),
+            "verified_sync_header_sha256": sync_header_sha,
+            "verified": True,
+        },
+        "layer2_contracts": {
+            "contracts_file": ISA_CONTRACTS_REL.as_posix(),
+            "contracts_sha256": isa_contracts_sha,
+            "contracts_schema_version": contracts_schema_version,
+            "rules_enforced": rule_ids,
+            "hsaco_static_safety_passed": True,
         },
         "static_checks": {
             "spills": {
@@ -234,7 +274,7 @@ def make_payload(root: Path, build_dir: Path, arch: str) -> dict[str, Any]:
     if head != git_head(root) or before != gates["static_checks"]["hsaco"]["binaries"]:
         raise VerificationError("HEAD or MCU images changed during verification")
     return seal_payload({
-        "schema_version": 1,
+        "schema_version": 2,
         "git_commit": head,
         "arch": arch,
         "architectures": [arch],
@@ -246,7 +286,7 @@ def make_payload(root: Path, build_dir: Path, arch: str) -> dict[str, Any]:
 def verify_dynamic_fields(
     payload: dict[str, Any], root: Path, build_dir: Path, arch: str
 ) -> None:
-    if payload.get("schema_version") != 1:
+    if payload.get("schema_version") != 2:
         raise VerificationError("unsupported certificate schema")
     if payload.get("arch") != arch or payload.get("architectures") != [arch]:
         raise VerificationError("certificate architecture mismatch")
@@ -265,6 +305,28 @@ def verify_dynamic_fields(
         raise VerificationError("generated header path mismatch")
     if codegen.get("header_sha256") != sha256_file(root / HEADER_REL):
         raise VerificationError("generated header hash mismatch")
+    if codegen.get("sync_header") != SYNC_HEADER_REL.as_posix():
+        raise VerificationError("generated sync header path mismatch")
+    sync_sha = sha256_file(root / SYNC_HEADER_REL)
+    if codegen.get("sync_header_sha256") != sync_sha:
+        raise VerificationError("generated sync header hash mismatch")
+    if codegen.get("isa_contracts") != ISA_CONTRACTS_REL.as_posix():
+        raise VerificationError("generated ISA contracts path mismatch")
+    contracts_sha = sha256_file(root / ISA_CONTRACTS_REL)
+    if codegen.get("isa_contracts_sha256") != contracts_sha:
+        raise VerificationError("generated ISA contracts hash mismatch")
+    layer1 = payload.get("layer1_contracts", {})
+    if layer1.get("sync_ir_modules") != LAYER1_SYNC_MODULES:
+        raise VerificationError("Layer 1 sync IR module list mismatch")
+    if layer1.get("verified_sync_header_sha256") != sync_sha or not layer1.get("verified", False):
+        raise VerificationError("Layer 1 verified sync contract mismatch")
+    layer2 = payload.get("layer2_contracts", {})
+    if layer2.get("contracts_file") != ISA_CONTRACTS_REL.as_posix():
+        raise VerificationError("Layer 2 contracts path mismatch")
+    if layer2.get("contracts_sha256") != contracts_sha:
+        raise VerificationError("Layer 2 contracts hash mismatch")
+    if layer2.get("rules_enforced") != LAYER2_CONTRACT_RULES or not layer2.get("hsaco_static_safety_passed", False):
+        raise VerificationError("Layer 2 ISA contract check status mismatch")
     hsaco = payload.get("static_checks", {}).get("hsaco", {})
     expected_binaries = hsaco_binaries(root, build_dir)
     if hsaco.get("binaries") != expected_binaries:

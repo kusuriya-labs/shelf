@@ -558,7 +558,7 @@ private def printUsage : IO Unit := do
   IO.eprintln "  shelf-mcu-cert check-sampling <sampling.json | ->"
   IO.eprintln "  shelf-mcu-cert check-fsm-lifecycle <trace.json | ->"
   IO.eprintln "  shelf-mcu-cert constants"
-  IO.eprintln "  shelf-mcu-cert codegen [--repo-root PATH] [--output PATH] [--check]"
+  IO.eprintln "  shelf-mcu-cert codegen [--repo-root PATH] [--output PATH] [--sync-output PATH] [--contracts-output PATH] [--check]"
 
 def main (args : List String) : IO UInt32 := do
   match args with

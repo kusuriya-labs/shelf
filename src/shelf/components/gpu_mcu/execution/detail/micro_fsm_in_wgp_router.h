@@ -1032,9 +1032,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_accept_tree_m13_next_round(
 
 __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#if defined(__GFX12__)
-    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+    verified::sync::inv_scalar_cache_gfx12();
     const McuMtpAcceptArgs* a = mb->mtp_accept_args;
     if (a == nullptr || a->output == nullptr || a->verify_tokens == nullptr ||
         a->refine_max_val == nullptr || a->refine_max_id == nullptr) {
@@ -1798,9 +1796,7 @@ __device__ __forceinline__ void mcu_in_wgp_mtp_accept(McuWgpMailbox* mb) {
         __syncthreads();
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-#if defined(__GFX12__)
-    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+    verified::sync::inv_scalar_cache_gfx12();
 }
 
 __device__ __forceinline__ uint16_t mcu_f32_to_bf16_rne(float f) {
@@ -2601,9 +2597,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step_tree_m13(
 
 __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#if defined(__GFX12__)
-    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+    verified::sync::inv_scalar_cache_gfx12();
     const McuMtpDraftStepArgs* a = mb->mtp_draft_step_args;
     if (a == nullptr) return;
     const uint32_t tid = threadIdx.x;
@@ -2770,9 +2764,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         }
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-#if defined(__GFX12__)
-        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+        verified::sync::inv_scalar_cache_gfx12();
         return;
     }
     if (a->step_idx == 3u || a->step_idx == 4u) {
@@ -2782,9 +2774,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
             }
             __syncthreads();
             __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-#if defined(__GFX12__)
-            asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+            verified::sync::inv_scalar_cache_gfx12();
             return;
         }
         const uint32_t ple_row = (a->step_idx == 3u && a->loop_step_ptr != nullptr)
@@ -2794,9 +2784,7 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         mcu_draft_hot_vocab_prepare(a, mb, tid);
         __syncthreads();
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-#if defined(__GFX12__)
-        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+        verified::sync::inv_scalar_cache_gfx12();
         return;
     }
     if (a->refine_max_val == nullptr || a->refine_max_id == nullptr ||
@@ -3239,7 +3227,5 @@ __device__ __noinline__ void mcu_in_wgp_mtp_draft_step(McuWgpMailbox* mb) {
         __syncthreads();
     }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-#if defined(__GFX12__)
-    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
+    verified::sync::inv_scalar_cache_gfx12();
 }

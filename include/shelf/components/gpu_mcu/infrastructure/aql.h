@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/components/gpu_mcu/generated/verified_control_plane.h>
+#include <shelf/components/gpu_mcu/generated/verified_sync_ops.h>
 
 #include <hip/hip_runtime.h>
 
@@ -326,10 +327,7 @@ __device__ __forceinline__ unsigned char* aql_packet_at(
 }
 
 __device__ __forceinline__ void aql_set_packet_invalid(unsigned char* pkt) {
-    __atomic_store_n(
-        reinterpret_cast<uint32_t*>(pkt + kAqlDw0Offset),
-        kAqlInvalidDw0,
-        __ATOMIC_RELAXED);
+    verified::sync::aql_set_packet_invalid_sys(pkt + kAqlDw0Offset);
 }
 
 __device__ __forceinline__ void copy_aql_packet_body(
@@ -348,30 +346,13 @@ __device__ __forceinline__ void construct_aql_packet_nonvolatile(
 __device__ __forceinline__ void aql_publish_dw0(
     unsigned char* pkt,
     uint32_t dw0) {
-#if defined(__GFX12__)
-    auto* ptr = (uint32_t __attribute__((address_space(1)))*)(pkt + kAqlDw0Offset);
-    __scoped_atomic_store_n(ptr, dw0, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-#else
-    __scoped_atomic_store_n(
-        reinterpret_cast<uint32_t*>(pkt + kAqlDw0Offset),
-        dw0,
-        __ATOMIC_RELEASE,
-        __MEMORY_SCOPE_SYSTEM);
-#endif
+    verified::sync::aql_publish_dw0_sys(pkt + kAqlDw0Offset, dw0);
 }
 
 __device__ __forceinline__ void aql_store_write_index(
     volatile uint64_t* write_index,
     uint64_t new_write_index) {
-#if defined(__GFX12__)
-    // ホストの acquire 読み出しと対にして、DW0 までの書き込みを公開する。
-    auto* ptr = (uint64_t __attribute__((address_space(1)))*)(
-        const_cast<uint64_t*>(write_index));
-    __scoped_atomic_store_n(ptr, new_write_index, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-#else
-    __scoped_atomic_store_n(write_index, new_write_index,
-                            __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-#endif
+    verified::sync::aql_store_write_index_sys(write_index, new_write_index);
 }
 
 struct AmdSignalDoorbell {
@@ -392,54 +373,29 @@ struct AmdSignalDoorbell {
     unsigned int reserved3[2];
 };
 
+__device__ __forceinline__ void ring_aql_doorbell_fallback(
+    uint64_t doorbell_handle,
+    uint64_t last_valid_packet) {
+    auto* sig = reinterpret_cast<AmdSignalDoorbell*>(doorbell_handle);
+    if (sig->kind == -1) {
+        verified::sync::aql_ring_hw_doorbell64_ptr_sys(
+            sig->hardware_doorbell_ptr, last_valid_packet);
+    } else {
+        verified::sync::aql_ring_sw_doorbell64_sys(
+            &sig->value, last_valid_packet);
+    }
+}
+
 __device__ __forceinline__ void ring_aql_doorbell(
     const DeviceAqlQueueView& queue,
     uint64_t last_valid_packet) {
     static_assert(sizeof(unsigned long long) == kAqlHardwareDoorbellBytes);
     if (queue.hw_doorbell_addr != 0ull) {
-#if defined(__GFX12__)
-        asm volatile("s_wait_storecnt 0" ::: "memory");
-        auto* ptr = (unsigned long long __attribute__((address_space(1)))*)(
-            static_cast<uintptr_t>(queue.hw_doorbell_addr));
-        __scoped_atomic_store_n(
-            ptr,
-            static_cast<unsigned long long>(last_valid_packet),
-            __ATOMIC_RELAXED,
-            __MEMORY_SCOPE_SYSTEM);
-#else
-        __scoped_atomic_store_n(
-            reinterpret_cast<volatile unsigned long long*>(queue.hw_doorbell_addr),
-            static_cast<unsigned long long>(last_valid_packet),
-            __ATOMIC_RELEASE,
-            __MEMORY_SCOPE_SYSTEM);
-#endif
+        verified::sync::aql_ring_hw_doorbell64_sys(
+            queue.hw_doorbell_addr, last_valid_packet);
         return;
     }
-    auto* sig = reinterpret_cast<AmdSignalDoorbell*>(queue.doorbell_handle);
-    if (sig->kind == -1) {
-#if defined(__GFX12__)
-        asm volatile("s_wait_storecnt 0" ::: "memory");
-        auto* ptr = (unsigned long long __attribute__((address_space(1)))*)(
-            const_cast<unsigned long long*>(sig->hardware_doorbell_ptr));
-        __scoped_atomic_store_n(
-            ptr,
-            static_cast<unsigned long long>(last_valid_packet),
-            __ATOMIC_RELAXED,
-            __MEMORY_SCOPE_SYSTEM);
-#else
-        __scoped_atomic_store_n(
-            sig->hardware_doorbell_ptr,
-            static_cast<unsigned long long>(last_valid_packet),
-            __ATOMIC_RELEASE,
-            __MEMORY_SCOPE_SYSTEM);
-#endif
-    } else {
-        __scoped_atomic_store_n(
-            &sig->value,
-            static_cast<long long>(last_valid_packet),
-            __ATOMIC_RELEASE,
-            __MEMORY_SCOPE_SYSTEM);
-    }
+    ring_aql_doorbell_fallback(queue.doorbell_handle, last_valid_packet);
 }
 
 enum class GpuMcuAqlStatus : uint32_t {
@@ -458,8 +414,8 @@ __device__ __forceinline__ bool aql_wait_queue_caught_up(
     uint32_t spin_limit) {
     uint32_t spins = 0;
     while (!aql_index_reached(
-        __scoped_atomic_load_n(queue.read_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM),
-        __scoped_atomic_load_n(queue.write_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM))) {
+        verified::sync::aql_load_read_index_sys(queue.read_index),
+        verified::sync::aql_load_write_index_sys(queue.write_index))) {
         __builtin_amdgcn_s_sleep(8);
         if (++spins >= spin_limit) {
             return false;
@@ -520,11 +476,9 @@ __device__ __forceinline__ GpuMcuAqlStatus gpu_mcu_aql_publish_batch(
         return GpuMcuAqlStatus::INVALID_PARAMS;
     }
 
-    const uint64_t base = __scoped_atomic_load_n(
-        args.queue.write_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    const uint64_t base = verified::sync::aql_load_write_index_sys(args.queue.write_index);
     for (uint32_t spins = 0; spins < kAqlQueueFullSpinLimit; ++spins) {
-        const uint64_t read = __scoped_atomic_load_n(
-            args.queue.read_index, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+        const uint64_t read = verified::sync::aql_load_read_index_sys(args.queue.read_index);
         if (aql_has_packet_space(base, read, args.packet_count, args.queue.size)) {
             return gpu_mcu_aql_publish_streaming(
                 args.queue, args.packet_templates, args.packet_count, base, true);
@@ -578,13 +532,17 @@ __device__ __forceinline__ uint32_t gpu_mcu_aql_commit_packet(
     if (!barrier) {
         dw0 &= ~(1u << kAqlDw0BarrierBit);
     }
-    aql_publish_dw0(staged.packet, dw0);
-    if (publish_write_index) {
-        aql_store_write_index(queue.write_index, new_write_index);
-    }
-    if (signal_doorbell) {
-        ring_aql_doorbell(queue, new_write_index - 1u);
-    }
+    verified::sync::aql_commit_dw0_widx_doorbell_ex(
+        staged.packet,
+        dw0,
+        queue.write_index,
+        new_write_index,
+        queue.hw_doorbell_addr,
+        publish_write_index,
+        signal_doorbell,
+        [&](uint64_t pkt_idx) noexcept {
+            ring_aql_doorbell_fallback(queue.doorbell_handle, pkt_idx);
+        });
     return dw0;
 }
 

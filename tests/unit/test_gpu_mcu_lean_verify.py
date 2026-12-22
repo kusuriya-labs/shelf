@@ -134,12 +134,24 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
     """Static checks that run on any CPU host even without `lean`/`lake`."""
 
     def test_codegen_source_digests(self) -> None:
-        header = REPO_ROOT / "include/shelf/components/gpu_mcu/generated/verified_control_plane.h"
-        entries = re.findall(r"^//   (formal/gpu_mcu/\S+\.lean)  ([0-9a-f]{64})$",
-                             header.read_text(), re.M)
-        self.assertIn("formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean", dict(entries))
-        self.assertIn("formal/gpu_mcu/ShelfMcu/Codegen.lean", dict(entries))
-        for name, digest in entries:
+        for rel in (
+            "include/shelf/components/gpu_mcu/generated/verified_control_plane.h",
+            "include/shelf/components/gpu_mcu/generated/verified_sync_ops.h",
+        ):
+            header = REPO_ROOT / rel
+            entries = re.findall(r"^//   (formal/gpu_mcu/\S+\.lean)  ([0-9a-f]{64})$",
+                                 header.read_text(), re.M)
+            self.assertIn("formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/SyncIr.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/MemScopeContract.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/Codegen.lean", dict(entries))
+            for name, digest in entries:
+                self.assertEqual(hashlib.sha256((REPO_ROOT / name).read_bytes()).hexdigest(), digest, name)
+        contracts = json.loads((REPO_ROOT / "formal/gpu_mcu/generated/verified_isa_contracts.json").read_text())
+        self.assertEqual(contracts["schema_version"], 1)
+        for name, digest in contracts["source_sha256"].items():
             self.assertEqual(hashlib.sha256((REPO_ROOT / name).read_bytes()).hexdigest(), digest, name)
 
     def test_header_extraction_requires_unique_definition(self) -> None:

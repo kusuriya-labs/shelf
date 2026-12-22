@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fnmatch
+import hashlib
 import json
 import math
 import re
@@ -183,6 +185,15 @@ PURE_P2P_PUSH_FUNC_TOKENS = (
 MCU_FSM_DYNAMIC_LDS_BYTES = 2048
 DEFAULT_MCU_FSM_VGPR = 194
 DEFAULT_MCU_FSM_LDS = 22828 + MCU_FSM_DYNAMIC_LDS_BYTES
+DEFAULT_ISA_CONTRACTS_REL = Path("formal/gpu_mcu/generated/verified_isa_contracts.json")
+REQUIRED_CONTRACT_RULE_IDS = ("S1", "S2", "S3", "S4")
+REQUIRED_CONTRACT_LEAN_SOURCES = (
+    "formal/gpu_mcu/ShelfMcu/SyncIr.lean",
+    "formal/gpu_mcu/ShelfMcu/MemScopeContract.lean",
+    "formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean",
+    "formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean",
+    "formal/gpu_mcu/ShelfMcu/Codegen.lean",
+)
 
 
 def align_up(value: int, granule: int) -> int:
@@ -769,6 +780,291 @@ def waits_for_zero(ins: Instruction, kind: str) -> bool:
     return kind == "store" and ins.op == "s_waitcnt_vscnt" and ins.ops.split(",")[-1].strip() in ("0", "0x0")
 
 
+def waits_for_zero_kmcnt(ins: Instruction) -> bool:
+    if ins.op == "s_wait_kmcnt":
+        return re.fullmatch(r"(?:0x)?0+", ins.ops) is not None
+    if ins.op == "s_waitcnt":
+        return bool(re.search(r"\blgkmcnt\((?:0x)?0+\)", ins.ops) or ins.ops in ("0", "0x0"))
+    return False
+
+
+def is_sys_store_32_insn(ins: Instruction) -> bool:
+    return (
+        ins.op.startswith(("global_store_", "flat_store_", "buffer_store_"))
+        and ins.op.endswith(("_b32", "_dword"))
+        and "scope:SCOPE_SYS" in ins.ops
+    )
+
+
+def is_sys_store_64_insn(ins: Instruction) -> bool:
+    return (
+        ins.op.startswith(("global_store_", "flat_store_", "buffer_store_"))
+        and ins.op.endswith(("_b64", "_dwordx2"))
+        and "scope:SCOPE_SYS" in ins.ops
+    )
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k}")
+        out[k] = v
+    return out
+
+
+def load_and_validate_isa_contracts(
+    repo_root: Path | None,
+    contracts_path: Path | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    errors: list[str] = []
+    if contracts_path is None:
+        if repo_root is None:
+            return None, ["verified_isa_contracts.json のパスを解決できません"]
+        contracts_path = repo_root / DEFAULT_ISA_CONTRACTS_REL
+    if not contracts_path.is_file():
+        return None, [f"ISA 契約ファイルが見つかりません: {contracts_path}"]
+    try:
+        doc = json.loads(
+            contracts_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_pairs,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return None, [f"ISA 契約 JSON の解析に失敗しました ({contracts_path}): {exc}"]
+
+    if not isinstance(doc, dict):
+        return None, [f"ISA 契約 JSON のルートがオブジェクトではありません: {contracts_path}"]
+    if doc.get("schema_version") != 1:
+        errors.append(
+            f"ISA 契約 JSON の schema_version が不正です (expected=1, actual={doc.get('schema_version')!r})"
+        )
+    if doc.get("generated_by") != "shelf-mcu-cert codegen":
+        errors.append(
+            f"ISA 契約 JSON の generated_by が不正です: {doc.get('generated_by')!r}"
+        )
+
+    sources = doc.get("source_sha256")
+    if not isinstance(sources, dict) or not sources:
+        errors.append("ISA 契約 JSON の source_sha256 が欠損しています")
+    else:
+        for req_src in REQUIRED_CONTRACT_LEAN_SOURCES:
+            if req_src not in sources:
+                errors.append(f"ISA 契約 JSON の source_sha256 に必須 Lean ファイルがありません: {req_src}")
+        if repo_root is not None:
+            for rel, expected_digest in sources.items():
+                if not isinstance(expected_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+                    errors.append(f"ISA 契約 JSON の SHA-256 形式が不正です: {rel}")
+                    continue
+                src_path = repo_root / rel
+                if not src_path.is_file():
+                    errors.append(f"ISA 契約 JSON が参照する Lean ソースが見つかりません: {rel}")
+                    continue
+                actual_digest = hashlib.sha256(src_path.read_bytes()).hexdigest()
+                if actual_digest != expected_digest:
+                    errors.append(
+                        f"ISA 契約 JSON が古い状態です (S4 鮮度不一致): {rel} "
+                        f"(expected={expected_digest[:12]}, actual={actual_digest[:12]})"
+                    )
+
+    rules = doc.get("rules")
+    if not isinstance(rules, list) or not rules:
+        errors.append("ISA 契約 JSON の rules が空です")
+        return None, errors
+    by_id: dict[str, dict[str, Any]] = {}
+    for entry in rules:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            errors.append("ISA 契約 JSON に不正な rule エントリがあります")
+            continue
+        rid = entry["id"]
+        if rid in by_id:
+            errors.append(f"ISA 契約 JSON の rule id が重複しています: {rid}")
+            continue
+        by_id[rid] = entry
+    for req_id in REQUIRED_CONTRACT_RULE_IDS:
+        if req_id not in by_id:
+            errors.append(f"ISA 契約 JSON に必須ルール {req_id} がありません")
+
+    return (doc if not errors else None), errors
+
+
+def contract_rule_by_id(contracts: dict[str, Any] | None, rule_id: str) -> dict[str, Any] | None:
+    if not contracts:
+        return None
+    for entry in contracts.get("rules", []):
+        if isinstance(entry, dict) and entry.get("id") == rule_id:
+            return entry
+    return None
+
+
+def matches_symbol_patterns(func_name: str, patterns: list[str] | tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatchcase(func_name, pat) for pat in patterns)
+
+
+def _path_has_wait_storecnt_before(
+    blocks: list[list[Instruction]],
+    preds: list[list[int]],
+    bi: int,
+    idx: int,
+    *,
+    require_wb_sys: bool = False,
+) -> bool:
+    def scan_backward(cur_bi: int, end_idx: int, saw_wait: bool, visited: frozenset[tuple[int, bool]]) -> bool:
+        state = (cur_bi, saw_wait)
+        if state in visited:
+            return False
+        next_visited = visited | {state}
+        cur_saw_wait = saw_wait
+        for ins in reversed(blocks[cur_bi][:end_idx]):
+            if require_wb_sys:
+                if cur_saw_wait and is_global_wb_sys_insn(ins):
+                    return True
+                if waits_for_zero(ins, "store"):
+                    cur_saw_wait = True
+                elif ins.op in ("s_barrier_signal", "s_barrier_wait", "s_barrier"):
+                    return False
+            else:
+                if waits_for_zero(ins, "store"):
+                    return True
+                if ins.op.startswith(("global_store_", "flat_store_", "buffer_store_")):
+                    return False
+                if ins.op in ("s_barrier_signal", "s_barrier_wait", "s_barrier"):
+                    return False
+        if not preds[cur_bi]:
+            return False
+        return all(
+            scan_backward(p, len(blocks[p]), cur_saw_wait, next_visited)
+            for p in preds[cur_bi]
+        )
+
+    return scan_backward(bi, idx, False, frozenset())
+
+
+def check_aql_producer_isa(
+    func_name: str,
+    blocks: list[list[Instruction]],
+    succs: list[list[int]],
+    preds: list[list[int]],
+    reachable: set[int],
+    rule: dict[str, Any],
+) -> list[str]:
+    patterns = rule.get("symbol_patterns", [])
+    if not patterns or not matches_symbol_patterns(func_name, patterns):
+        return []
+    failures: list[str] = []
+    wb_sys_count = sum(
+        1 for bi in reachable for ins in blocks[bi] if is_global_wb_sys_insn(ins)
+    )
+    inv_sys_count = sum(
+        1 for bi in reachable for ins in blocks[bi] if is_global_inv_sys_insn(ins)
+    )
+    min_wb = int(rule.get("min_global_wb_sys", 1))
+    min_inv = int(rule.get("min_global_inv_sys", 1))
+    if wb_sys_count < min_wb:
+        failures.append(
+            f"{func_name}: [S2] aql_producer に global_wb scope:SCOPE_SYS が不足しています "
+            f"(count={wb_sys_count} < {min_wb})"
+        )
+    if inv_sys_count < min_inv:
+        failures.append(
+            f"{func_name}: [S2] aql_producer に global_inv scope:SCOPE_SYS が不足しています "
+            f"(count={inv_sys_count} < {min_inv})"
+        )
+
+    require_wait_64 = bool(rule.get("require_wait_storecnt_before_64b_sys_store", True))
+    require_wb_dw0 = bool(rule.get("require_sys_wb_before_dw0_store", True))
+    verified_dw0_stores = 0
+
+    for bi in sorted(reachable):
+        blk = blocks[bi]
+        for idx, ins in enumerate(blk):
+            if require_wait_64 and is_sys_store_64_insn(ins):
+                if not _path_has_wait_storecnt_before(blocks, preds, bi, idx, require_wb_sys=False):
+                    failures.append(
+                        f"{func_name}: [S2] 64-bit SCOPE_SYS ストア (write_index/Doorbell) 前に "
+                        f"s_wait_storecnt 0x0 が支配していません (pc=0x{ins.pc:x})"
+                    )
+            if require_wb_dw0 and is_sys_store_32_insn(ins):
+                has_wb_wait = _path_has_wait_storecnt_before(
+                    blocks, preds, bi, idx, require_wb_sys=True
+                )
+                if has_wb_wait:
+                    verified_dw0_stores += 1
+                else:
+                    followed_by_64b_sys = any(
+                        is_sys_store_64_insn(later) for later in blk[idx + 1 :]
+                    )
+                    if followed_by_64b_sys:
+                        failures.append(
+                            f"{func_name}: [S2] 64-bit SCOPE_SYS ストア直前の 32-bit DW0 公開に "
+                            f"global_wb scope:SCOPE_SYS + s_wait_storecnt 0x0 が欠落しています (pc=0x{ins.pc:x})"
+                        )
+
+    if require_wb_dw0 and verified_dw0_stores == 0:
+        failures.append(
+            f"{func_name}: [S2] global_wb scope:SCOPE_SYS + s_wait_storecnt 0x0 に支配された "
+            f"32-bit DW0 SCOPE_SYS ストアが存在しません"
+        )
+    return failures
+
+
+def check_scalar_cache_inv_isa(
+    func_name: str,
+    blocks: list[list[Instruction]],
+    succs: list[list[int]],
+    reachable: set[int],
+) -> list[str]:
+    failures: list[str] = []
+    reported_pcs: set[int] = set()
+    for bi in sorted(reachable):
+        blk = blocks[bi]
+        for idx, ins in enumerate(blk):
+            if ins.op != "s_dcache_inv":
+                continue
+            q: deque[tuple[int, int]] = deque([(bi, idx + 1)])
+            seen: set[tuple[int, int]] = set()
+            while q:
+                cur_bi, offset = q.popleft()
+                if (cur_bi, offset) in seen:
+                    continue
+                seen.add((cur_bi, offset))
+                resolved = False
+                for nxt in blocks[cur_bi][offset:]:
+                    if waits_for_zero_kmcnt(nxt):
+                        resolved = True
+                        break
+                    if nxt.op.startswith("s_load_"):
+                        if ins.pc not in reported_pcs:
+                            reported_pcs.add(ins.pc)
+                            failures.append(
+                                f"{func_name}: [S3] s_dcache_inv (pc=0x{ins.pc:x}) 後に "
+                                f"s_wait_kmcnt 0x0 なしで {nxt.op} (pc=0x{nxt.pc:x}) を実行しています"
+                            )
+                        resolved = True
+                        break
+                    if nxt.op in ("s_endpgm", "s_barrier_signal", "s_barrier_wait", "s_barrier"):
+                        if ins.pc not in reported_pcs:
+                            reported_pcs.add(ins.pc)
+                            failures.append(
+                                f"{func_name}: [S3] s_dcache_inv (pc=0x{ins.pc:x}) 後に "
+                                f"s_wait_kmcnt 0x0 が欠落しています ({nxt.op} @ pc=0x{nxt.pc:x})"
+                            )
+                        resolved = True
+                        break
+                if not resolved:
+                    if not succs[cur_bi]:
+                        if ins.pc not in reported_pcs:
+                            reported_pcs.add(ins.pc)
+                            failures.append(
+                                f"{func_name}: [S3] s_dcache_inv (pc=0x{ins.pc:x}) 後に "
+                                f"s_wait_kmcnt 0x0 が到達せずに終了しています"
+                            )
+                    else:
+                        for v in succs[cur_bi]:
+                            if v in reachable:
+                                q.append((v, 0))
+    return failures
+
+
 def check_scope_waits(
     func_name: str, blocks: list[list[Instruction]], succs: list[list[int]], reachable: set[int]
 ) -> list[str]:
@@ -873,6 +1169,7 @@ def check_p2p_memory_scope_isa(
     reachable: set[int],
     sccs: list[list[int]],
     label: str = "",
+    s1_rule: dict[str, Any] | None = None,
 ) -> list[str]:
     violations: list[str] = []
     seen_pcs: set[int] = set()
@@ -1010,8 +1307,13 @@ def check_p2p_memory_scope_isa(
                 f"{func_name}: P2P 送信カーネルに global_wb scope:SCOPE_SYS が存在しません"
             )
 
+    s1_dedicated_p2p = bool(
+        s1_rule
+        and "megakernel" not in func_name
+        and matches_symbol_patterns(func_name, s1_rule.get("symbol_patterns", []))
+    )
     if not (
-        is_pure_p2p_sys or "p2p_allreduce_mcu" in label or "tp_combine" in label
+        is_pure_p2p_sys or s1_dedicated_p2p or "p2p_allreduce_mcu" in label or "tp_combine" in label
         or "shelf_gpu_mcu_p2p_" in func_name or "mistral5_p2p_" in func_name
     ):
         return violations
@@ -1037,6 +1339,7 @@ def analyze_function_isa(
     labels: dict[str, int],
     is_kernel: bool = True,
     label: str = "",
+    contracts: dict[str, Any] | None = None,
 ) -> tuple[list[str], int, int]:
     if not insns:
         return [], 0, 0
@@ -1173,11 +1476,30 @@ def analyze_function_isa(
                 f"{func_name}: 脱出エッジのないスピンループを検出 (pc=0x{entry_pc:x}, blocks={len(comp)})"
             )
 
+    s1_rule = contract_rule_by_id(contracts, "S1")
+    s2_rule = contract_rule_by_id(contracts, "S2")
+    s3_rule = contract_rule_by_id(contracts, "S3")
+
     violations.extend(
         check_p2p_memory_scope_isa(
-            func_name, blocks, succs, reachable, sccs, label=label
+            func_name, blocks, succs, reachable, sccs, label=label, s1_rule=s1_rule
         )
     )
+
+    if s2_rule is not None:
+        preds: list[list[int]] = [[] for _ in blocks]
+        for u in reachable:
+            for v in succs[u]:
+                if v in reachable:
+                    preds[v].append(u)
+        violations.extend(
+            check_aql_producer_isa(func_name, blocks, succs, preds, reachable, s2_rule)
+        )
+
+    if s3_rule is None or bool(s3_rule.get("require_kmcnt_zero_after_s_dcache_inv_before_s_load", True)):
+        violations.extend(
+            check_scalar_cache_inv_isa(func_name, blocks, succs, reachable)
+        )
 
     barrier_count = sum(1 for ins in insns if ins.op in BARRIER_OPS)
     if barrier_count == 0:
@@ -1357,6 +1679,7 @@ def inspect_hsaco_file(
     mcu_vgpr: int,
     mcu_lds_bytes: int,
     verbose: bool = False,
+    contracts: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     failures: list[str] = []
     stats = {"kernels": 0, "barriers": 0, "loops": 0}
@@ -1412,7 +1735,12 @@ def inspect_hsaco_file(
         failures.append(f"{label}: カーネルの逆アセンブルが不完全です ({sorted(missing)})")
     for fn_name, (insns, lbls) in funcs.items():
         isa_viols, b_cnt, l_cnt = analyze_function_isa(
-            fn_name, insns, lbls, is_kernel=(fn_name in kernel_names), label=label
+            fn_name,
+            insns,
+            lbls,
+            is_kernel=(fn_name in kernel_names),
+            label=label,
+            contracts=contracts,
         )
         stats["barriers"] += b_cnt
         stats["loops"] += l_cnt
@@ -1476,6 +1804,7 @@ def inspect_hip_object(
     mcu_vgpr: int,
     mcu_lds_bytes: int,
     verbose: bool = False,
+    contracts: dict[str, Any] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     stats = {"kernels": 0, "barriers": 0, "loops": 0}
     if not obj_path.is_file():
@@ -1514,6 +1843,7 @@ def inspect_hip_object(
             mcu_vgpr=mcu_vgpr,
             mcu_lds_bytes=mcu_lds_bytes,
             verbose=verbose,
+            contracts=contracts,
         )
 
 
@@ -1630,6 +1960,7 @@ def main(argv: list[str] | None = None) -> int:
         help="ソースコードのメモリスコープ定数混用検査のみ実行",
     )
     ap.add_argument("--source-root", type=Path, default=None, help="ソース検査対象のリポジトリルート")
+    ap.add_argument("--contracts-file", type=Path, default=None, help="Lean 生成 verified_isa_contracts.json のパス")
     ap.add_argument("--arch", choices=sorted(ARCH_PROFILES), default="gfx1201")
     ap.add_argument("--rocm-root", default=None)
     ap.add_argument("--verbose", action="store_true")
@@ -1641,16 +1972,22 @@ def main(argv: list[str] | None = None) -> int:
         if (default_root / "src").is_dir():
             source_root = default_root
 
+    contracts, contract_errors = load_and_validate_isa_contracts(
+        source_root, args.contracts_file
+    )
+
     if args.check_source_only:
         if source_root is None or not source_root.is_dir():
             print("FAIL: --source-root が有効なディレクトリではありません", file=sys.stderr)
             return 1
         src_viols = check_source_memory_scope_hygiene(source_root)
+        if args.contracts_file is not None or (source_root / DEFAULT_ISA_CONTRACTS_REL).is_file():
+            src_viols.extend(contract_errors)
         if src_viols:
             for v in src_viols:
                 print(f"FAIL: {v}", file=sys.stderr)
             return 1
-        print(f"Source memory-scope hygiene ({source_root}): OK")
+        print(f"Source memory-scope hygiene & ISA contracts ({source_root}): OK")
         return 0
 
     arch = ARCH_PROFILES[args.arch]
@@ -1671,7 +2008,7 @@ def main(argv: list[str] | None = None) -> int:
         labeled_hsacos: list[tuple[str, Path]] = []
         coop_targets: list[tuple[str, Path]] = []
         p2p_targets: list[tuple[str, Path]] = []
-        failures: list[str] = []
+        failures: list[str] = list(contract_errors)
         if args.binary is not None:
             if not args.binary.is_file():
                 print(f"FAIL: 実行ファイルが存在しません: {args.binary}", file=sys.stderr)
@@ -1739,6 +2076,7 @@ def main(argv: list[str] | None = None) -> int:
                         mcu_vgpr,
                         mcu_lds_bytes,
                         args.verbose,
+                        contracts,
                     )
                 )
             for rel, obj in coop_targets:
@@ -1753,6 +2091,7 @@ def main(argv: list[str] | None = None) -> int:
                         mcu_vgpr,
                         mcu_lds_bytes,
                         args.verbose,
+                        contracts,
                     )
                 )
             for rel, obj in p2p_targets:
@@ -1767,6 +2106,7 @@ def main(argv: list[str] | None = None) -> int:
                         mcu_vgpr,
                         mcu_lds_bytes,
                         args.verbose,
+                        contracts,
                     )
                 )
             for fut in futs:

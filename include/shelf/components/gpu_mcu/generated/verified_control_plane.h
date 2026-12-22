@@ -7,11 +7,15 @@
 //   formal/gpu_mcu/ShelfMcu/P2pBarrierSafety.lean  52d77ef613f464a5fa04fa0d49ca157b2dad35522ce413202630d2a7e6a0ccb5
 //   formal/gpu_mcu/ShelfMcu/PersistentFsmLifecycle.lean  52127b831930053c52eceb9fa6bd501a26e164de10d4c2a59d8f133cce076196
 //   formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean  e1524fe5c18f7e627f5c6292c60d08d0ceaa92b657a2b018d2f83e40e35b1313
+//   formal/gpu_mcu/ShelfMcu/SyncIr.lean  97ca6ed16311f7bbf780fdb52c78a433ca08160123f36b05389e7cb784fa3868
+//   formal/gpu_mcu/ShelfMcu/MemScopeContract.lean  d7bb4168ea6eb65c688078636578fece16543c5c5f2dbf1f714f4be626fa73a0
+//   formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean  46c29161a4b2d028eba4afb73f2cfbee9877933f20b4c6bad92eef3b19d588fa
+//   formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean  8e6051c3a340011f665b459f8ef932c5feaef80dc44f47d4f8566884d614caf5
 //   formal/gpu_mcu/ShelfMcu/Sha256.lean  b0624846eea0273c90f82dd1df3ec60a9f662d8a70879db66fbc71882947249d
-//   formal/gpu_mcu/ShelfMcu/Codegen.lean  52f30c1a449c31409c6bee48b315d14e72ad2706dfe7ea52816c6cfe00f94697
-//   formal/gpu_mcu/ShelfMcu/AxiomAudit.lean  c30211c0334d15541b68a9a39163a9df663756062c03783420de90c1dd7d32a6
-//   formal/gpu_mcu/ShelfMcu.lean  426d111b8a08cc225a99a5c615e0aa86a8806c07937ad9886d8b1094779e2979
-//   formal/gpu_mcu/Main.lean  89cccde7e0a50a74d645c82fab4efe32abeab412d99eb1c218a9bb603b35843a
+//   formal/gpu_mcu/ShelfMcu/Codegen.lean  d732d931f6f22b01403e3912b739e3da7059f46d68a73901bc4546df4de8c5e3
+//   formal/gpu_mcu/ShelfMcu/AxiomAudit.lean  65cb695130fcfefbe620749bb000a4e1476c523a573f352f269583e9ac897375
+//   formal/gpu_mcu/ShelfMcu.lean  0ae799a5a81ef831aaf2c78de97071414d77b20097225e4bd0996f826b3a1f42
+//   formal/gpu_mcu/Main.lean  4c43420481242a4b126c362b62658da9228fb7d1c164ca13e1e88ce1dc7d4c0c
 
 #include <cstdint>
 

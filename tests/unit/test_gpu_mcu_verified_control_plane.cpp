@@ -1,8 +1,14 @@
 #include <shelf/components/gpu_mcu/generated/verified_control_plane.h>
+#include <shelf/components/gpu_mcu/generated/verified_sync_ops.h>
 
 #include <cstdint>
 
 namespace verified = shelf::runtime::gpu_mcu::verified;
+
+static_assert(verified::sync::kVerifiedAqlInvalidDw0 == 1u);
+static_assert(verified::sync::kVerifiedAqlDw0WidthBits == 32u);
+static_assert(verified::sync::kVerifiedAqlDoorbellWidthBits == 64u);
+static_assert(verified::sync::kVerifiedAqlOffCompletionSignal == 56u);
 
 static_assert(verified::kVerifiedMcuChainRecOffset == 384u);
 static_assert(verified::kVerifiedMcuChainSlotMinStride == 416u);

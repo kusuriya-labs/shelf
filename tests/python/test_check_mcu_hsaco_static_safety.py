@@ -703,6 +703,135 @@ amdhsa.kernels:
         bad = body.replace("global_inv scope:SCOPE_SYS", "global_inv scope:SCOPE_DEV")
         self.assertTrue(any("SCOPE_DEV" in v for v in self.check_isa(name, bad)))
 
+    def test_s4_isa_contracts_json_validates_repo_and_rejects_tamper(self):
+        contracts, errs = checker.load_and_validate_isa_contracts(ROOT)
+        self.assertEqual(errs, [], errs)
+        self.assertIsNotNone(contracts)
+        self.assertEqual(contracts["schema_version"], 1)
+        self.assertEqual([r["id"] for r in contracts["rules"]], ["S1", "S2", "S3", "S4"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import copy
+            import json
+            bad_path = Path(tmp) / "contracts.json"
+
+            tampered_sha = copy.deepcopy(contracts)
+            first_key = next(iter(tampered_sha["source_sha256"]))
+            tampered_sha["source_sha256"][first_key] = "0" * 64
+            bad_path.write_text(json.dumps(tampered_sha), encoding="utf-8")
+            _, e_sha = checker.load_and_validate_isa_contracts(ROOT, bad_path)
+            self.assertTrue(any("S4 鮮度不一致" in m for m in e_sha), e_sha)
+
+            tampered_schema = copy.deepcopy(contracts)
+            tampered_schema["schema_version"] = 99
+            bad_path.write_text(json.dumps(tampered_schema), encoding="utf-8")
+            _, e_ver = checker.load_and_validate_isa_contracts(ROOT, bad_path)
+            self.assertTrue(any("schema_version" in m for m in e_ver), e_ver)
+
+            tampered_rules = copy.deepcopy(contracts)
+            tampered_rules["rules"] = [r for r in tampered_rules["rules"] if r["id"] != "S2"]
+            bad_path.write_text(json.dumps(tampered_rules), encoding="utf-8")
+            _, e_rule = checker.load_and_validate_isa_contracts(ROOT, bad_path)
+            self.assertTrue(any("S2" in m for m in e_rule), e_rule)
+
+            bad_path.write_text('{"schema_version": 1, "schema_version": 1}', encoding="utf-8")
+            _, e_dup = checker.load_and_validate_isa_contracts(ROOT, bad_path)
+            self.assertTrue(any("duplicate" in m for m in e_dup), e_dup)
+
+    def test_s2_aql_producer_positive_and_negative_mutations(self):
+        contracts, errs = checker.load_and_validate_isa_contracts(ROOT)
+        self.assertEqual(errs, [])
+        good_aql = """
+0000000000001000 <shelf_gpu_mcu_fsm_kernel>:
+    global_load_b32 v1, v0, s[0:1] scope:SCOPE_SYS
+    s_wait_loadcnt 0x0
+    global_inv scope:SCOPE_SYS
+    global_wb scope:SCOPE_SYS
+    s_wait_storecnt 0x0
+    global_store_b32 v2, v3, s[2:3] scope:SCOPE_SYS
+    global_wb scope:SCOPE_SYS
+    s_wait_storecnt 0x0
+    global_store_b64 v4, v[6:7], s[4:5] scope:SCOPE_SYS
+    s_wait_storecnt 0x0
+    global_store_b64 v8, v[10:11], s[6:7] scope:SCOPE_SYS
+    s_dcache_inv
+    s_wait_kmcnt 0x0
+    s_load_b32 s10, s[0:1], 0x0
+    s_endpgm
+"""
+        funcs = checker.parse_disassembly(good_aql)
+        insns, lbls = funcs["shelf_gpu_mcu_fsm_kernel"]
+        viols, _, _ = checker.analyze_function_isa(
+            "shelf_gpu_mcu_fsm_kernel", insns, lbls, contracts=contracts
+        )
+        self.assertEqual(viols, [], viols)
+
+        # Negative mutation 1: drop s_wait_storecnt 0x0 before 64-bit HW Doorbell store
+        bad_doorbell = good_aql.replace(
+            "    s_wait_storecnt 0x0\n    global_store_b64 v8",
+            "    s_nop 0\n    global_store_b64 v8",
+        )
+        insns_b1, lbls_b1 = checker.parse_disassembly(bad_doorbell)["shelf_gpu_mcu_fsm_kernel"]
+        v_b1, _, _ = checker.analyze_function_isa(
+            "shelf_gpu_mcu_fsm_kernel", insns_b1, lbls_b1, contracts=contracts
+        )
+        self.assertTrue(any("[S2]" in v and "64-bit SCOPE_SYS" in v for v in v_b1), v_b1)
+
+        # Negative mutation 2: drop global_wb scope:SCOPE_SYS before 32-bit dw0 publish
+        bad_dw0 = good_aql.replace(
+            "    global_wb scope:SCOPE_SYS\n    s_wait_storecnt 0x0\n    global_store_b32 v2",
+            "    s_nop 0\n    global_store_b32 v2",
+        )
+        insns_b2, lbls_b2 = checker.parse_disassembly(bad_dw0)["shelf_gpu_mcu_fsm_kernel"]
+        v_b2, _, _ = checker.analyze_function_isa(
+            "shelf_gpu_mcu_fsm_kernel", insns_b2, lbls_b2, contracts=contracts
+        )
+        self.assertTrue(any("[S2]" in v and "DW0" in v for v in v_b2), v_b2)
+
+        # Negative mutation 3: remove global_inv scope:SCOPE_SYS completely
+        bad_no_inv = good_aql.replace("    global_inv scope:SCOPE_SYS\n", "")
+        insns_b3, lbls_b3 = checker.parse_disassembly(bad_no_inv)["shelf_gpu_mcu_fsm_kernel"]
+        v_b3, _, _ = checker.analyze_function_isa(
+            "shelf_gpu_mcu_fsm_kernel", insns_b3, lbls_b3, contracts=contracts
+        )
+        self.assertTrue(any("[S2]" in v and "global_inv" in v for v in v_b3), v_b3)
+
+    def test_s3_s_dcache_inv_requires_wait_kmcnt_before_s_load_or_exit(self):
+        good_s3 = """
+    s_dcache_inv
+    s_wait_kmcnt 0x0
+    s_load_b32 s4, s[0:1], 0x0
+    s_endpgm
+"""
+        self.assertEqual(self.check_isa("worker_scalar_ok", good_s3), [])
+
+        bad_sload = """
+    s_dcache_inv
+    s_load_b32 s4, s[0:1], 0x0
+    s_wait_kmcnt 0x0
+    s_endpgm
+"""
+        v_load = self.check_isa("worker_scalar_bad_load", bad_sload)
+        self.assertTrue(any("[S3]" in v and "s_load_b32" in v for v in v_load), v_load)
+
+        bad_branch_sload = """
+    s_dcache_inv
+    s_cbranch_scc0 .Lskip_wait
+    s_wait_kmcnt 0x0
+.Lskip_wait:
+    s_load_b64 s[4:5], s[0:1], 0x0
+    s_endpgm
+"""
+        v_br = self.check_isa("worker_scalar_bad_branch", bad_branch_sload)
+        self.assertTrue(any("[S3]" in v and "s_load_b64" in v for v in v_br), v_br)
+
+        bad_missing_wait = """
+    s_dcache_inv
+    s_endpgm
+"""
+        v_end = self.check_isa("worker_scalar_missing_wait", bad_missing_wait)
+        self.assertTrue(any("[S3]" in v and "s_wait_kmcnt 0x0" in v for v in v_end), v_end)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,17 +30,23 @@ class TestVerifiedControlPlaneCodegen(unittest.TestCase):
         lake = lake_executable()
         assert lake is not None
         with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "verified_control_plane.h"
-            base = [lake, "exe", "shelf-mcu-cert", "codegen",
-                    "--repo-root", str(ROOT), "--output", str(output)]
-            generated = subprocess.run(base, cwd=ROOT / "formal/gpu_mcu",
-                                       capture_output=True, text=True)
-            self.assertEqual(generated.returncode, 0, generated.stderr)
-            output.write_bytes(output.read_bytes() + b" ")
-            checked = subprocess.run(base + ["--check"], cwd=ROOT / "formal/gpu_mcu",
-                                     capture_output=True, text=True)
-            self.assertNotEqual(checked.returncode, 0)
-            self.assertIn("DRIFT", checked.stderr)
+            cases = [
+                ("--output", Path(tmp) / "verified_control_plane.h"),
+                ("--sync-output", Path(tmp) / "verified_sync_ops.h"),
+                ("--contracts-output", Path(tmp) / "verified_isa_contracts.json"),
+            ]
+            for flag, output in cases:
+                with self.subTest(flag=flag):
+                    base = [lake, "exe", "shelf-mcu-cert", "codegen",
+                            "--repo-root", str(ROOT), flag, str(output)]
+                    generated = subprocess.run(base, cwd=ROOT / "formal/gpu_mcu",
+                                               capture_output=True, text=True)
+                    self.assertEqual(generated.returncode, 0, generated.stderr)
+                    output.write_bytes(output.read_bytes() + b" ")
+                    checked = subprocess.run(base + ["--check"], cwd=ROOT / "formal/gpu_mcu",
+                                             capture_output=True, text=True)
+                    self.assertNotEqual(checked.returncode, 0)
+                    self.assertIn("DRIFT", checked.stderr)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime.h>
 #include <shelf/components/gpu_mcu/generated/verified_control_plane.h>
+#include <shelf/components/gpu_mcu/generated/verified_sync_ops.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -78,11 +79,9 @@ __device__ __forceinline__ void mcu_chain_wait() noexcept {
     }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#if defined(__GFX12__)
     if constexpr (UsesScalarDataCache) {
-        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+        verified::sync::inv_scalar_cache_gfx12();
     }
-#endif
 }
 
 __device__ __forceinline__ void mcu_chain_done() noexcept {
@@ -117,11 +116,9 @@ __device__ __forceinline__ void mcu_chain_wait_1d() noexcept {
     }
     __syncthreads();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-#if defined(__GFX12__)
     if constexpr (UsesScalarDataCache) {
-        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+        verified::sync::inv_scalar_cache_gfx12();
     }
-#endif
 }
 
 __device__ __forceinline__ void mcu_chain_done_1d() noexcept {

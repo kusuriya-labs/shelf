@@ -34,6 +34,7 @@ function(shelf_embed_gpu_mcu_worker_hsaco name source owner)
         DEPENDS
             "${CMAKE_SOURCE_DIR}/${source}"
             "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/generated/verified_control_plane.h"
+            "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/generated/verified_sync_ops.h"
             "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/infrastructure/mcu_chain.h"
             "${CMAKE_SOURCE_DIR}/include/shelf/components/gpu_mcu/workers/moe_worker_abi.h"
             ${ARGN}
