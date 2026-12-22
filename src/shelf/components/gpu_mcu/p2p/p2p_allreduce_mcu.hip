@@ -1,4 +1,5 @@
 #include <shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.h>
+#include <shelf/components/gpu_mcu/generated/verified_sync_ops.h>
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -25,44 +26,17 @@ __device__ __forceinline__ uint64_t p2p_wall_clock64() noexcept {
 }
 
 __device__ __forceinline__ void p2p_st128_sys(uint4* p, uint4 v) noexcept {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-    typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
-    u32x4 vv = {v.x, v.y, v.z, v.w};
-    asm volatile("global_store_b128 %0, %1, off scope:SCOPE_SYS" :: "v"(p), "v"(vv) : "memory");
-#else
-    auto* q = reinterpret_cast<uint64_t*>(p);
-    __hip_atomic_store(q, static_cast<uint64_t>(v.x) | (static_cast<uint64_t>(v.y) << 32u),
-                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    __hip_atomic_store(q + 1, static_cast<uint64_t>(v.z) | (static_cast<uint64_t>(v.w) << 32u),
-                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-#endif
+    verified::sync::p2p_store_b128_sys(p, v.x, v.y, v.z, v.w);
 }
 
 __device__ __forceinline__ uint4 p2p_ld128_sys(const uint4* p) noexcept {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-    typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
-    u32x4 vv;
-    asm volatile("global_load_b128 %0, %1, off scope:SCOPE_SYS\n\ts_wait_loadcnt 0"
-                 : "=v"(vv) : "v"(p) : "memory");
-    return make_uint4(vv[0], vv[1], vv[2], vv[3]);
-#else
-    const auto* q = reinterpret_cast<const uint64_t*>(p);
-    const uint64_t lo = __hip_atomic_load(q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    const uint64_t hi = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    return make_uint4(
-        static_cast<uint32_t>(lo),
-        static_cast<uint32_t>(lo >> 32u),
-        static_cast<uint32_t>(hi),
-        static_cast<uint32_t>(hi >> 32u));
-#endif
+    uint32_t v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u;
+    verified::sync::p2p_load_b128_sys(p, v0, v1, v2, v3);
+    return make_uint4(v0, v1, v2, v3);
 }
 
 __device__ __forceinline__ void p2p_wait_stores() noexcept {
-#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
-    asm volatile("s_wait_storecnt 0" ::: "memory");
-#else
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-#endif
+    verified::sync::wait_storecnt_zero();
 }
 
 __device__ __forceinline__ float p2p_bf16_to_f32(uint16_t v) noexcept {
@@ -145,39 +119,28 @@ __device__ __forceinline__ void p2p_propagate_abort(
     McuP2pStatus status_code,
     uint32_t polls_observed) noexcept {
     if (args.my_ctrl != nullptr) {
-        __hip_atomic_store(&args.my_ctrl->abort_flag, 1u,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&args.my_ctrl->phase,
-                           static_cast<uint32_t>(McuP2pRankPhase::Aborted),
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&args.my_ctrl->status,
-                           static_cast<uint32_t>(status_code),
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        __hip_atomic_store(&args.my_ctrl->timeout_polls_observed,
-                           polls_observed,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        verified::sync::p2p_publish_abort_sys(&args.my_ctrl->abort_flag);
+        verified::sync::publish_u32_release_system(
+            &args.my_ctrl->phase, static_cast<uint32_t>(McuP2pRankPhase::Aborted));
+        verified::sync::publish_u32_release_system(
+            &args.my_ctrl->status, static_cast<uint32_t>(status_code));
+        verified::sync::publish_u32_release_system(
+            &args.my_ctrl->timeout_polls_observed, polls_observed);
     }
-    if (args.external_abort_flag != nullptr) {
-        __hip_atomic_store(args.external_abort_flag, 1u,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
+    verified::sync::p2p_publish_abort_sys(args.external_abort_flag);
     for (uint32_t p = 0u; p < args.tp_ranks && p < kMcuP2pMaxRanks; ++p) {
         if (p == args.self_rank || args.peer_ctrl[p] == nullptr) continue;
-        __hip_atomic_store(&args.peer_ctrl[p]->abort_flag, 1u,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        verified::sync::p2p_publish_abort_sys(&args.peer_ctrl[p]->abort_flag);
     }
     p2p_wait_stores();
 }
 
 __device__ __forceinline__ bool p2p_check_abort_observed(const McuP2pAllReduceArgs& args) noexcept {
     if (args.my_ctrl != nullptr &&
-        __hip_atomic_load(&args.my_ctrl->abort_flag,
-                          __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+        verified::sync::p2p_abort_observed_sys(&args.my_ctrl->abort_flag)) {
         return true;
     }
-    if (args.external_abort_flag != nullptr &&
-        __hip_atomic_load(args.external_abort_flag,
-                          __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+    if (verified::sync::p2p_abort_observed_sys(args.external_abort_flag)) {
         return true;
     }
     return false;
@@ -205,9 +168,8 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
     if (tid == 0u) {
         s_aborted = p2p_check_abort_observed(args) ? 1u : 0u;
         if (s_aborted == 0u) {
-            __hip_atomic_store(&args.my_ctrl->phase,
-                               static_cast<uint32_t>(McuP2pRankPhase::LocalDone),
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            verified::sync::publish_u32_release_device(
+                &args.my_ctrl->phase, static_cast<uint32_t>(McuP2pRankPhase::LocalDone));
         }
     }
     __syncthreads();
@@ -230,37 +192,30 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
                 p2p_st128_sys(peer_dst + v, own_v);
             }
         }
-        p2p_wait_stores();
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    verified::sync::p2p_send_release_barrier_sys(do_send);
 
     if (tid == 0u) {
         if (do_send) {
             for (uint32_t p = 0u; p < args.tp_ranks && p < kMcuP2pMaxRanks; ++p) {
                 if (p == args.self_rank) continue;
                 if (args.epoch_bits == 64u) {
-                    __hip_atomic_store(&args.peer_ctrl[p]->signal_epoch64[args.self_rank][0],
-                                       target_epoch64,
-                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    verified::sync::p2p_publish_epoch64_sys(
+                        &args.peer_ctrl[p]->signal_epoch64[args.self_rank][0], target_epoch64);
                 } else {
-                    __hip_atomic_store(&args.peer_ctrl[p]->signal_epoch32[args.self_rank][0],
-                                       target_epoch32,
-                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    verified::sync::p2p_publish_epoch32_sys(
+                        &args.peer_ctrl[p]->signal_epoch32[args.self_rank][0], target_epoch32);
                 }
             }
             if (args.epoch_bits == 64u) {
-                __hip_atomic_store(&args.my_ctrl->signal_epoch64[args.self_rank][0],
-                                   target_epoch64,
-                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                verified::sync::p2p_publish_epoch64_sys(
+                    &args.my_ctrl->signal_epoch64[args.self_rank][0], target_epoch64);
             } else {
-                __hip_atomic_store(&args.my_ctrl->signal_epoch32[args.self_rank][0],
-                                   target_epoch32,
-                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                verified::sync::p2p_publish_epoch32_sys(
+                    &args.my_ctrl->signal_epoch32[args.self_rank][0], target_epoch32);
             }
-            __hip_atomic_store(&args.my_ctrl->phase,
-                               static_cast<uint32_t>(McuP2pRankPhase::SignalWritten),
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            verified::sync::publish_u32_release_device(
+                &args.my_ctrl->phase, static_cast<uint32_t>(McuP2pRankPhase::SignalWritten));
         }
 
         const uint64_t wait_t0 = p2p_wall_clock64();
@@ -270,18 +225,11 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
         for (uint32_t p = 0u; p < args.tp_ranks && p < kMcuP2pMaxRanks; ++p) {
             if (p == args.self_rank && do_send) continue;
             while (true) {
-                bool reached = false;
-                if (args.epoch_bits == 64u) {
-                    const uint64_t seen = __hip_atomic_load(
-                        &args.my_ctrl->signal_epoch64[p][0],
-                        __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-                    reached = mcu_p2p_gen_reached64(seen, target_epoch64);
-                } else {
-                    const uint32_t seen = __hip_atomic_load(
-                        &args.my_ctrl->signal_epoch32[p][0],
-                        __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-                    reached = mcu_p2p_gen_reached32(seen, target_epoch32);
-                }
+                const bool reached = (args.epoch_bits == 64u)
+                    ? verified::sync::p2p_poll_epoch64_reached_sys(
+                          &args.my_ctrl->signal_epoch64[p][0], target_epoch64)
+                    : verified::sync::p2p_poll_epoch32_reached_sys(
+                          &args.my_ctrl->signal_epoch32[p][0], target_epoch32);
                 if (reached) break;
                 if ((polls & kMcuP2pAbortCheckMask) == 0u && p2p_check_abort_observed(args)) {
                     aborted = 1u;
@@ -313,7 +261,7 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
     __syncthreads();
     if (s_aborted != 0u) return 1u;
 
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    verified::sync::fence_acquire_system();
     auto* dst4 = static_cast<uint4*>(dst_ptr);
     for (uint32_t v = tid; v < vec_count; v += kMcuP2pThreads) {
         uint4 acc = src4[v];
@@ -330,13 +278,12 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
         }
         dst4[v] = acc;
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    verified::sync::fence_release_device();
     __syncthreads();
 
     if (tid == 0u) {
-        __hip_atomic_store(&args.my_ctrl->phase,
-                           static_cast<uint32_t>(McuP2pRankPhase::ReduceDone),
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        verified::sync::publish_u32_release_device(
+            &args.my_ctrl->phase, static_cast<uint32_t>(McuP2pRankPhase::ReduceDone));
         args.my_ctrl->last_epoch32 = target_epoch32;
         args.my_ctrl->last_epoch64 = target_epoch64;
     }
@@ -347,35 +294,30 @@ __device__ __forceinline__ bool p2p_worker_grid_barrier(
     const McuP2pOverlapWorkerArgs& args, uint64_t& local_epoch, uint32_t num_blocks,
     uint32_t tid, uint32_t& aborted) noexcept {
     auto* ctrl = args.my_ctrl;
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    verified::sync::fence_release_device();
     __syncthreads();
     if (tid == 0u) {
         const uint64_t target = ++local_epoch;
-        const uint64_t old = __hip_atomic_fetch_add(
-            &ctrl->worker_grid_arrival, 1ull, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint64_t old =
+            verified::sync::fetch_add_u64_acqrel_device(&ctrl->worker_grid_arrival, 1ull);
         if (old == target * static_cast<uint64_t>(num_blocks) - 1ull) {
-            __hip_atomic_store(&ctrl->worker_grid_epoch, target,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            verified::sync::publish_u64_release_device(&ctrl->worker_grid_epoch, target);
         } else {
             uint32_t polls = 0u;
-            while (__hip_atomic_load(&ctrl->worker_grid_epoch,
-                                     __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < target) {
+            while (verified::sync::load_u64_acquire_device(&ctrl->worker_grid_epoch) < target) {
                 if ((polls & kMcuP2pAbortCheckMask) == 0u &&
-                    __hip_atomic_load(&ctrl->abort_flag, __ATOMIC_ACQUIRE,
-                                      __HIP_MEMORY_SCOPE_SYSTEM) != 0u) break;
+                    verified::sync::p2p_abort_observed_sys(&ctrl->abort_flag)) break;
                 if (++polls >= args.timeout_poll_limit) {
-                    __hip_atomic_store(&ctrl->abort_flag, 1u, __ATOMIC_RELEASE,
-                                       __HIP_MEMORY_SCOPE_SYSTEM);
+                    verified::sync::p2p_publish_abort_sys(&ctrl->abort_flag);
                     break;
                 }
                 __builtin_amdgcn_s_sleep(1);
             }
         }
-        aborted = __hip_atomic_load(&ctrl->abort_flag, __ATOMIC_ACQUIRE,
-                                    __HIP_MEMORY_SCOPE_SYSTEM);
+        aborted = verified::sync::load_u32_acquire_system(&ctrl->abort_flag);
     }
     __syncthreads();
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+    verified::sync::fence_acquire_device();
     return aborted == 0u;
 }
 
@@ -536,14 +478,10 @@ __device__ __forceinline__ void p2p_tp2_fused_body(const McuP2pTp2FusedArgs& arg
     __shared__ float s_scale;
 
     if (tid == 0u) {
-        const uint32_t prev = __hip_atomic_load(
-            args.my_seq + row, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t prev = verified::sync::load_u32_relaxed_device(args.my_seq + row);
         const uint32_t next = prev + 1u;
         s_seq = next;
-        s_aborted = (args.aborted != nullptr &&
-                     __hip_atomic_load(args.aborted, __ATOMIC_ACQUIRE,
-                                       __HIP_MEMORY_SCOPE_SYSTEM) != 0u)
-            ? 1u : 0u;
+        s_aborted = verified::sync::p2p_abort_observed_sys(args.aborted) ? 1u : 0u;
     }
     if constexpr (kHasMoe) {
         if (args.moe_include_experts != 0u && tid < args.moe_top_k && tid < kMcuP2pMaxMoeTopK) {
@@ -617,16 +555,13 @@ __device__ __forceinline__ void p2p_tp2_fused_body(const McuP2pTp2FusedArgs& arg
             static_cast<uint64_t>(args.self_rank) * args.inbox_rank_stride_u4 +
             static_cast<uint64_t>(row) * args.inbox_row_stride_u4 + tid;
         p2p_st128_sys(static_cast<uint4*>(args.peer_inbox) + send_u4_off, local_u4);
-        p2p_wait_stores();
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    verified::sync::p2p_send_release_barrier_sys(active);
 
     if (tid == 0u) {
         const uint64_t flag_idx =
             ((static_cast<uint64_t>(row) * 4u + slot) * 2u + args.self_rank) * 16u;
-        __hip_atomic_store(args.peer_flags + flag_idx, seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        verified::sync::p2p_publish_epoch32_sys(args.peer_flags + flag_idx, seq);
     }
 
     uint4 rv0 = make_uint4(0u, 0u, 0u, 0u);
@@ -665,39 +600,31 @@ __device__ __forceinline__ void p2p_tp2_fused_body(const McuP2pTp2FusedArgs& arg
             ((static_cast<uint64_t>(row) * 4u + slot) * 2u + peer_rank) * 16u;
         uint32_t polls = 0u;
         while (true) {
-            const uint32_t seen = __hip_atomic_load(
-                args.my_flags + wait_idx, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
-            if (seen == seq) break;
-            if ((polls & kMcuP2pAbortCheckMask) == 0u && args.aborted != nullptr &&
-                __hip_atomic_load(args.aborted, __ATOMIC_ACQUIRE,
-                                  __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            if (verified::sync::p2p_poll_epoch32_reached_sys(args.my_flags + wait_idx, seq)) break;
+            if ((polls & kMcuP2pAbortCheckMask) == 0u &&
+                verified::sync::p2p_abort_observed_sys(args.aborted)) {
                 s_aborted = 1u;
                 break;
             }
             ++polls;
             if (polls >= args.timeout_poll_limit) {
-                if (args.aborted != nullptr) {
-                    __hip_atomic_store(args.aborted, 1u,
-                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                }
+                verified::sync::p2p_publish_abort_sys(args.aborted);
                 s_aborted = 1u;
                 break;
             }
             __builtin_amdgcn_s_sleep(1);
         }
-        if (args.aborted != nullptr && __hip_atomic_load(
-                args.aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+        if (verified::sync::p2p_abort_observed_sys(args.aborted)) {
             s_aborted = 1u;
         }
         if (s_aborted == 0u) {
-            __hip_atomic_store(args.my_seq + row, seq,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            verified::sync::publish_u32_release_device(args.my_seq + row, seq);
         }
     }
     __syncthreads();
     if (s_aborted != 0u) return;
 
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    verified::sync::fence_acquire_system();
     float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
     float y4 = 0.0f, y5 = 0.0f, y6 = 0.0f, y7 = 0.0f;
     if (active) {
@@ -857,9 +784,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_allreduce
         args.buffer_slots == 0u || args.my_ctrl == nullptr || args.my_comm_buf == nullptr ||
         args.local_src == nullptr || args.local_dst == nullptr || args.timeout_poll_limit == 0u) {
         if (tid == 0u && args.my_ctrl != nullptr) {
-            __hip_atomic_store(&args.my_ctrl->status,
-                               static_cast<uint32_t>(McuP2pStatus::InvalidArgs),
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            verified::sync::publish_u32_release_system(
+                &args.my_ctrl->status, static_cast<uint32_t>(McuP2pStatus::InvalidArgs));
         }
         return;
     }
@@ -897,9 +823,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_allreduce
         args.my_ctrl->rounds_completed = completed;
         args.my_ctrl->total_wait_ticks = wait_ticks_acc;
         args.my_ctrl->total_comm_ticks = p2p_wall_clock64() - t_start;
-        __hip_atomic_store(&args.my_ctrl->status,
-                           static_cast<uint32_t>(McuP2pStatus::Ok),
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        verified::sync::publish_u32_release_system(
+            &args.my_ctrl->status, static_cast<uint32_t>(McuP2pStatus::Ok));
     }
 }
 
@@ -914,9 +839,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_persisten
         args.buffer_slots < 2u || args.my_ctrl == nullptr || args.my_comm_buf == nullptr ||
         args.local_src == nullptr || args.local_dst == nullptr || args.timeout_poll_limit == 0u) {
         if (tid == 0u && args.my_ctrl != nullptr) {
-            __hip_atomic_store(&args.my_ctrl->status,
-                               static_cast<uint32_t>(McuP2pStatus::InvalidArgs),
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            verified::sync::publish_u32_release_system(
+                &args.my_ctrl->status, static_cast<uint32_t>(McuP2pStatus::InvalidArgs));
         }
         return;
     }
@@ -924,8 +848,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_persisten
     if (tid == 0u) {
         s_cmd = 0u;
         s_aborted = 0u;
-        __hip_atomic_store(&args.my_ctrl->mcu_started_flag, 1u,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        verified::sync::publish_u32_release_system(&args.my_ctrl->mcu_started_flag, 1u);
     }
     __syncthreads();
 
@@ -943,16 +866,14 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_persisten
             uint32_t polls = 0u;
             uint32_t cmd = 0u;
             while (true) {
-                const uint32_t ready = __hip_atomic_load(
-                    &args.my_ctrl->worker_ready_epoch,
-                    __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                const uint32_t ready =
+                    verified::sync::load_u32_acquire_device(&args.my_ctrl->worker_ready_epoch);
                 if (mcu_p2p_gen_reached32(ready, target_epoch32)) {
                     cmd = 1u;
                     break;
                 }
                 if ((polls & kMcuP2pAbortCheckMask) == 0u) {
-                    if (__hip_atomic_load(&args.my_ctrl->mcu_stop_flag,
-                                          __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                    if (verified::sync::load_u32_acquire_system(&args.my_ctrl->mcu_stop_flag) != 0u) {
                         cmd = 2u;
                         break;
                     }
@@ -982,14 +903,13 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_persisten
                 args.my_ctrl->total_wait_ticks = wait_ticks_acc;
                 args.my_ctrl->total_comm_ticks = comm_ticks_acc;
                 if (s_cmd == 2u) {
-                    __hip_atomic_store(&args.my_ctrl->status,
-                                       static_cast<uint32_t>(McuP2pStatus::Ok),
-                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    verified::sync::publish_u32_release_system(
+                        &args.my_ctrl->status, static_cast<uint32_t>(McuP2pStatus::Ok));
                 }
             }
             return;
         }
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+        verified::sync::fence_acquire_device();
 
         const uint64_t round_t0 = (tid == 0u) ? p2p_wall_clock64() : 0ull;
         const uint32_t slot = mcu_p2p_slot_for_epoch(
@@ -1008,10 +928,9 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_persisten
         }
         if (tid == 0u) {
             comm_ticks_acc += (p2p_wall_clock64() - round_t0);
-            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-            __hip_atomic_store(&args.my_ctrl->mcu_reduce_done_epoch,
-                               target_epoch32,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            verified::sync::fence_release_device();
+            verified::sync::publish_u32_release_device(
+                &args.my_ctrl->mcu_reduce_done_epoch, target_epoch32);
         }
         cur_epoch32 = target_epoch32;
         cur_epoch64 = target_epoch64;
@@ -1022,9 +941,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_persisten
         args.my_ctrl->rounds_completed = completed;
         args.my_ctrl->total_wait_ticks = wait_ticks_acc;
         args.my_ctrl->total_comm_ticks = comm_ticks_acc;
-        __hip_atomic_store(&args.my_ctrl->status,
-                           static_cast<uint32_t>(McuP2pStatus::Ok),
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        verified::sync::publish_u32_release_system(
+            &args.my_ctrl->status, static_cast<uint32_t>(McuP2pStatus::Ok));
     }
 }
 
@@ -1042,8 +960,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_overlap_w
     }
 
     __shared__ uint32_t s_aborted;
-    uint64_t local_grid_epoch = __hip_atomic_load(
-        &args.my_ctrl->worker_grid_epoch, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    uint64_t local_grid_epoch =
+        verified::sync::load_u64_acquire_device(&args.my_ctrl->worker_grid_epoch);
     const uint64_t total_t0 = (bid == 0u && tid == 0u) ? p2p_wall_clock64() : 0ull;
     uint64_t branch_ticks_acc = 0ull;
     uint64_t wait_ticks_acc = 0ull;
@@ -1065,8 +983,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_overlap_w
         if (!p2p_worker_grid_barrier(args, local_grid_epoch, nblocks, tid, s_aborted)) break;
 
         if (bid == 0u && tid == 0u) {
-            __hip_atomic_store(&args.my_ctrl->worker_ready_epoch, target_epoch,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            verified::sync::publish_u32_release_device(
+                &args.my_ctrl->worker_ready_epoch, target_epoch);
         }
 
         auto wait_mcu_done = [&]() -> bool {
@@ -1074,19 +992,16 @@ extern "C" __global__ __launch_bounds__(256, 1) void shelf_gpu_mcu_p2p_overlap_w
                 const uint64_t wt0 = p2p_wall_clock64();
                 uint32_t polls = 0u;
                 while (true) {
-                    const uint32_t done = __hip_atomic_load(
-                        &args.my_ctrl->mcu_reduce_done_epoch,
-                        __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                    const uint32_t done = verified::sync::load_u32_acquire_device(
+                        &args.my_ctrl->mcu_reduce_done_epoch);
                     if (mcu_p2p_gen_reached32(done, target_epoch)) break;
                     if ((polls & kMcuP2pAbortCheckMask) == 0u &&
-                        __hip_atomic_load(&args.my_ctrl->abort_flag,
-                                          __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                        verified::sync::p2p_abort_observed_sys(&args.my_ctrl->abort_flag)) {
                         break;
                     }
                     ++polls;
                     if (polls >= args.timeout_poll_limit) {
-                        __hip_atomic_store(&args.my_ctrl->abort_flag, 1u,
-                                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                        verified::sync::p2p_publish_abort_sys(&args.my_ctrl->abort_flag);
                         break;
                     }
                     __builtin_amdgcn_s_sleep(1);

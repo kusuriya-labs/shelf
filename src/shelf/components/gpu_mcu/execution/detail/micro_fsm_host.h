@@ -717,8 +717,7 @@ Status GpuMcuFsm::request_stop() {
     if (host_state_ == nullptr) {
         return Status::invalid_state("fsm not created", __FILE__, __LINE__);
     }
-    std::atomic_ref<uint32_t>(host_state_->stop_requested)
-        .store(1u, std::memory_order_release);
+    verified::sync::host_publish_stop_request(&host_state_->stop_requested);
     return Status::make_ok();
 }
 
@@ -729,7 +728,7 @@ Status GpuMcuFsm::wait_stopped(uint32_t timeout_ms) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     const auto spin_end = std::chrono::steady_clock::now() + std::chrono::microseconds(50);
-    while (load_u32(&host_state_->started) != 0u) {
+    while (!verified::sync::host_observe_cta_stopped(&host_state_->started)) {
         if (std::chrono::steady_clock::now() >= deadline) {
             return Status::invalid_state("fsm did not stop", __FILE__, __LINE__);
         }
@@ -752,6 +751,7 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
     auto note = [&](Status s) {
         if (!s.ok() && first.ok()) first = s;
     };
+    verified::FsmPhase phase = verified::FsmPhase::running;
     const uint32_t stop_timeout_ms = has_host_ops_ ? host_ops_.stop_timeout_ms : 5000u;
     const uint32_t drain_timeout_ms = has_host_ops_ ? host_ops_.drain_timeout_ms : 5000u;
     uint64_t gpu_drain_sig = 0u;
@@ -762,13 +762,13 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
         } else {
             note(sig_res.status());
         }
-        std::atomic_ref<uint64_t>(host_state_->stop_barrier_target)
-            .store(0u, std::memory_order_relaxed);
-        std::atomic_ref<uint32_t>(host_state_->stop_barrier_submitted)
-            .store(0u, std::memory_order_relaxed);
-        std::atomic_ref<uint64_t>(host_state_->stop_barrier_signal_handle)
-            .store(gpu_drain_sig, std::memory_order_release);
+        verified::sync::host_arm_stop_barrier(
+            &host_state_->stop_barrier_signal_handle,
+            &host_state_->stop_barrier_target,
+            &host_state_->stop_barrier_submitted,
+            gpu_drain_sig);
     }
+    (void)verified::sync::host_shutdown_step(phase, verified::FsmAction::request_stop);
     note(request_stop());
     Status stopped = wait_stopped(stop_timeout_ms);
     if (!stopped.ok()) {
@@ -777,33 +777,45 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
         stopped = wait_stopped(stop_timeout_ms);
     }
     if (!stopped.ok()) {
+        (void)verified::sync::host_shutdown_step(phase, verified::FsmAction::stop_timeout);
         stop_failed_ = true;
         return Status::invalid_state(
             "mcu fsm did not stop; refusing to release resources while the "
             "device loop is alive",
             __FILE__, __LINE__);
     }
+    (void)verified::sync::host_shutdown_step(phase, verified::FsmAction::cta_stopped_ack);
     if (has_host_ops_) {
         const auto drained = host_ops_.drain_control(
             host_ops_.user_data, drain_timeout_ms, use_aql_launch_);
         if (!drained.ok()) {
+            (void)verified::sync::host_shutdown_step(
+                phase, verified::FsmAction::ctrl_barrier_timeout);
             poisoned_ = true;
             stop_failed_ = true;
             return drained;
         }
+        (void)verified::sync::host_shutdown_step(
+            phase, verified::FsmAction::ctrl_barrier_complete);
         if (workers != nullptr && host_ops_.drain_workers != nullptr) {
             const auto w_drained = host_ops_.drain_workers(
                 host_ops_.user_data, workers, drain_timeout_ms);
             if (!w_drained.ok()) {
+                (void)verified::sync::host_shutdown_step(
+                    phase, verified::FsmAction::worker_barrier_timeout);
                 poisoned_ = true;
                 stop_failed_ = true;
                 return w_drained;
             }
         }
+        (void)verified::sync::host_shutdown_step(
+            phase, verified::FsmAction::worker_barrier_complete);
     } else {
         if (use_aql_launch_) {
             const auto drained = control_queue_.drain_after_producer_stop(5000u);
             if (!drained.ok()) {
+                (void)verified::sync::host_shutdown_step(
+                    phase, verified::FsmAction::ctrl_barrier_timeout);
                 poisoned_ = true;
                 stop_failed_ = true;
                 return drained;
@@ -811,15 +823,21 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
         } else {
             const auto drained = gpu_mcu_wait_stream_bounded(control_stream_, drain_timeout_ms);
             if (!drained.ok()) {
+                (void)verified::sync::host_shutdown_step(
+                    phase, verified::FsmAction::ctrl_barrier_timeout);
                 poisoned_ = true;
                 stop_failed_ = true;
                 return drained;
             }
         }
+        (void)verified::sync::host_shutdown_step(
+            phase, verified::FsmAction::ctrl_barrier_complete);
         if (workers != nullptr) {
             Status drained = Status::make_ok();
-            if (gpu_drain_sig != 0u && load_u32(&host_state_->stop_barrier_submitted) == 1u) {
-                const uint64_t drain_target = load_u64(&host_state_->stop_barrier_target);
+            if (gpu_drain_sig != 0u &&
+                verified::sync::host_stop_barrier_submitted(&host_state_->stop_barrier_submitted)) {
+                const uint64_t drain_target =
+                    verified::sync::host_load_u64_acquire(&host_state_->stop_barrier_target);
                 drained = workers->wait_gpu_drain_signal(gpu_drain_sig, drain_target, drain_timeout_ms);
             } else {
                 if (gpu_drain_sig != 0u) {
@@ -827,16 +845,26 @@ Status GpuMcuFsm::stop(GpuMcuAqlQueue* workers) noexcept {
                 }
                 if (drained.ok()) drained = workers->drain_after_producer_stop(drain_timeout_ms);
             }
-            std::atomic_ref<uint64_t>(host_state_->stop_barrier_signal_handle)
-                .store(0u, std::memory_order_relaxed);
-            std::atomic_ref<uint32_t>(host_state_->stop_barrier_submitted)
-                .store(0u, std::memory_order_relaxed);
+            verified::sync::host_clear_stop_barrier(
+                &host_state_->stop_barrier_signal_handle,
+                &host_state_->stop_barrier_submitted);
             if (!drained.ok()) {
+                (void)verified::sync::host_shutdown_step(
+                    phase, verified::FsmAction::worker_barrier_timeout);
                 poisoned_ = true;
                 stop_failed_ = true;
                 return drained;
             }
         }
+        (void)verified::sync::host_shutdown_step(
+            phase, verified::FsmAction::worker_barrier_complete);
+    }
+    if (!verified::sync::host_shutdown_step(phase, verified::FsmAction::finish_stop_reuse) ||
+        phase != verified::FsmPhase::initialized_idle) {
+        poisoned_ = true;
+        stop_failed_ = true;
+        return Status::invalid_state(
+            "mcu fsm shutdown bridge did not reach initialized_idle", __FILE__, __LINE__);
     }
     launched_ = false;
     return first;
@@ -856,6 +884,13 @@ Status GpuMcuFsm::shutdown(GpuMcuAqlQueue* workers) noexcept {
     if (launched_) {
         const Status stopped = stop(workers);
         if (!stopped.ok()) return stopped;
+    }
+    const verified::FsmPhase cur_phase = stop_failed_
+        ? verified::FsmPhase::poisoned
+        : (launched_ ? verified::FsmPhase::running : verified::FsmPhase::initialized_idle);
+    if (!verified::sync::host_can_free_gpu_resources(cur_phase)) {
+        return Status::invalid_state(
+            "mcu fsm phase forbids freeing GPU resources", __FILE__, __LINE__);
     }
     void* host = host_allocation_;
     host_allocation_ = nullptr;

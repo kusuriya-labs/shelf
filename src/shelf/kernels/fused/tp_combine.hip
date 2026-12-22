@@ -1,4 +1,5 @@
 #include <shelf/kernels/fused/tp_combine.h>
+#include <shelf/components/gpu_mcu/generated/verified_sync_ops.h>
 #include <shelf/kernels/optimized/detail/rmsnorm_device.h>
 
 #include <hip/hip_fp16.h>
@@ -115,7 +116,7 @@ __device__ __forceinline__ void sum8(const uint16_t* own,
 
 __global__ __launch_bounds__(kThreads) void tp_sum_residual_bf16_kernel(
     TpSumResidualArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const bool vectorized = ((
         reinterpret_cast<uintptr_t>(args.own) |
@@ -166,7 +167,7 @@ __global__ __launch_bounds__(kThreads) void tp_sum_residual_bf16_kernel(
 
 __global__ __launch_bounds__(kThreads) void tp_sum_hyper_apply_bf16_kernel(
     TpSumHyperApplyArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const bool vectorized = ((
         reinterpret_cast<uintptr_t>(args.own) |
@@ -267,7 +268,7 @@ __device__ __forceinline__ void store_norm_chunk4(
 
 __global__ __launch_bounds__(256u) void tp_sum_hyper_apply_rmsnorm_single_kernel(
     TpSumHyperApplyRmsNormArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t row = blockIdx.x;
     if (row >= args.rows) return;
     const uint32_t tid = threadIdx.x;
@@ -327,7 +328,7 @@ __global__ __launch_bounds__(256u) void tp_sum_hyper_apply_rmsnorm_single_kernel
 
 __global__ __launch_bounds__(kThreads) void tp_split_residual_bf16_kernel(
     TpSplitResidualArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     if (args.src_is_f32) {
         const bool vectorized =
@@ -423,7 +424,7 @@ __global__ __launch_bounds__(kThreads) void tp_split_residual_bf16_kernel(
 template <bool kWithRmsNorm, bool kSrcF32>
 __global__ __launch_bounds__(256u) void tp_split_hyper_apply_single_kernel(
     TpSplitHyperApplyArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t row = blockIdx.x;
     if (row >= args.rows) return;
     const uint32_t tid = threadIdx.x;
@@ -502,7 +503,7 @@ __device__ __forceinline__ uint32_t tp_quad_index(uint64_t row, const uint64_t (
 
 __global__ __launch_bounds__(kThreads) void tp_quad_residual_bf16_kernel(
     TpQuadResidualArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const uintptr_t src_bits = reinterpret_cast<uintptr_t>(args.src_q[0]) |
                                reinterpret_cast<uintptr_t>(args.src_q[1]) |
@@ -593,7 +594,7 @@ __global__ __launch_bounds__(kThreads) void tp_quad_residual_bf16_kernel(
 template <bool kWithRmsNorm, bool kSrcF32>
 __global__ __launch_bounds__(256u) void tp_quad_hyper_apply_single_kernel(
     TpQuadHyperApplyArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t row = blockIdx.x;
     if (row >= args.rows) return;
     const uint32_t tid = threadIdx.x;
@@ -690,7 +691,7 @@ __device__ float tp_apply_sum(const TpSplitHyperApplyArgs& args, uint64_t row, u
 
 template <bool WithNorm, typename Args>
 __global__ __launch_bounds__(kThreads) void tp_hyper_apply_general_kernel(Args args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t row = blockIdx.x;
     const auto* raw = static_cast<const uint16_t*>(args.raw) + row * args.raw_stride;
     const auto* injection = static_cast<const uint16_t*>(args.injection) + row * args.injection_stride;
@@ -1203,15 +1204,14 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
             }
         }
 
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        __syncthreads();
+        shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
         if (tid == 0u) {
             const uint64_t flag_idx =
                 ((static_cast<uint64_t>(row) * 4u + slot) * kRanks + args.self_rank) * 16u;
 #pragma unroll
             for (uint32_t p = 0u; p < kPeers; ++p) {
-                __hip_atomic_store(args.peer_flags[p] + flag_idx, seq,
-                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                    args.peer_flags[p] + flag_idx, seq);
             }
         }
 
@@ -1250,9 +1250,9 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
             for (uint32_t rk = 0u; rk < kRanks; ++rk) {
                 if (rk == args.self_rank) continue;
                 uint32_t* fptr = args.my_flags + (row_slot_base + rk) * 16u;
-                while (__hip_atomic_load(fptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
-                    if ((++spin & 63u) == 0u && args.aborted != nullptr &&
-                        __hip_atomic_load(args.aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                while (!shelf::runtime::gpu_mcu::verified::sync::p2p_poll_epoch32_reached_sys(fptr, seq)) {
+                    if ((++spin & 63u) == 0u &&
+                        shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(args.aborted)) {
                         s_aborted = 1u;
                         break;
                     }
@@ -1266,7 +1266,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
         }
         __syncthreads();
         if (s_aborted != 0u) return;
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
 
         float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         if (active) {
@@ -1611,29 +1611,30 @@ __device__ __forceinline__ bool ti8_wait_flag(uint32_t* my_flag, uint32_t seq, u
                                               uint32_t& s_aborted) {
     if (threadIdx.x == 0u) {
         uint32_t spin = 0u;
-        if (aborted && __hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM))
+        if (shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(aborted))
             s_aborted = 1u;
-        while (!s_aborted && __hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+        while (!s_aborted &&
+               shelf::runtime::gpu_mcu::verified::sync::p2p_observe_epoch32_sys(my_flag) != seq) {
             ++spin;
-            if ((spin & 63u) == 0u && aborted != nullptr &&
-                __hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            if ((spin & 63u) == 0u &&
+                shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(aborted)) {
                 s_aborted = 1u;
                 break;
             }
             if (spin >= kTwoShotMaxSpin) {
-                if (aborted != nullptr) {
-                    __hip_atomic_store(aborted, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                }
+                shelf::runtime::gpu_mcu::verified::sync::p2p_publish_abort_sys(aborted);
                 s_aborted = 1u;
                 break;
             }
             __builtin_amdgcn_s_sleep(1);
         }
-        if (!s_aborted) __hip_atomic_store(my_flag, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (!s_aborted) {
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(my_flag, 0u);
+        }
     }
     __syncthreads();
     if (s_aborted != 0u) return false;
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     return true;
 }
 
@@ -2108,11 +2109,10 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
     if (tid == 0u) {
-        __hip_atomic_store(s_args.intra_flags + ti8_flag_offset(s_args.parity, 0u, b), s_args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            s_args.intra_flags + ti8_flag_offset(s_args.parity, 0u, b), s_args.seq);
     }
     if (!ti8_wait_flag(s_args.my_flags + ti8_flag_offset(s_args.parity, 0u, b), s_args.seq,
                        s_args.aborted, s_aborted)) {
@@ -2171,11 +2171,10 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
     if (tid == 0u) {
-        __hip_atomic_store(s_args.cross_flags + ti8_flag_offset(s_args.parity, 1u, b), s_args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            s_args.cross_flags + ti8_flag_offset(s_args.parity, 1u, b), s_args.seq);
     }
     if (!ti8_wait_flag(s_args.my_flags + ti8_flag_offset(s_args.parity, 1u, b), s_args.seq,
                        s_args.aborted, s_aborted)) {
@@ -2199,11 +2198,10 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
     if (tid == 0u) {
-        __hip_atomic_store(s_args.intra_flags + ti8_flag_offset(s_args.parity, 2u, b), s_args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            s_args.intra_flags + ti8_flag_offset(s_args.parity, 2u, b), s_args.seq);
     }
 
     const uint64_t vec8_per_row = s_args.hidden >> 3u;
@@ -2224,12 +2222,13 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
     __syncthreads();
     if (tid == 0u && s_args.my_done_counter != nullptr && s_args.done_slot != nullptr) {
         uint32_t* cnt = s_args.my_done_counter + static_cast<uint64_t>(s_args.parity) * 16u;
-        const uint32_t prev = __hip_atomic_fetch_add(cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t prev =
+            shelf::runtime::gpu_mcu::verified::sync::fetch_add_u32_acqrel_device(cnt, 1u);
         if (prev + 1u == tiles) {
-            __hip_atomic_store(cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __threadfence_system();
-            __hip_atomic_store(s_args.done_slot + s_args.self_rank, s_args.done_epoch,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            shelf::runtime::gpu_mcu::verified::sync::publish_u32_relaxed_device(cnt, 0u);
+            shelf::runtime::gpu_mcu::verified::sync::fence_release_system();
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                s_args.done_slot + s_args.self_rank, s_args.done_epoch);
         }
     }
 }
@@ -2284,11 +2283,10 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_ar_bf16_kernel(
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
     if (tid == 0u) {
-        __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq);
     }
     if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,
                        args.aborted, s_aborted)) {
@@ -2301,21 +2299,19 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_ar_bf16_kernel(
     __syncthreads();
     if (tid == 0u && args.my_done_counter != nullptr && args.done_slot != nullptr) {
         uint32_t* cnt = args.my_done_counter + static_cast<uint64_t>(args.parity) * 16u;
-        const uint32_t prev = __hip_atomic_fetch_add(cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t prev =
+            shelf::runtime::gpu_mcu::verified::sync::fetch_add_u32_acqrel_device(cnt, 1u);
         if (prev + 1u == tiles) {
-            __hip_atomic_store(cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __threadfence_system();
-            __hip_atomic_store(args.done_slot + args.self_rank, args.done_epoch,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            shelf::runtime::gpu_mcu::verified::sync::publish_u32_relaxed_device(cnt, 0u);
+            shelf::runtime::gpu_mcu::verified::sync::fence_release_system();
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                args.done_slot + args.self_rank, args.done_epoch);
         }
     }
 }
 
-using Tp2V4u32 = uint32_t __attribute__((ext_vector_type(4)));
-
 __device__ __forceinline__ void tp2_store_nt_u4(uint4* dst, uint4 v) {
-    const Tp2V4u32 vec = {v.x, v.y, v.z, v.w};
-    __builtin_nontemporal_store(vec, reinterpret_cast<Tp2V4u32*>(dst));
+    shelf::runtime::gpu_mcu::verified::sync::p2p_store_b128_nt(dst, v.x, v.y, v.z, v.w);
 }
 
 template <Tp4OneShotMode kMode, bool kHasMoe>
@@ -2371,11 +2367,10 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_rs_bf16_kernel(
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
     if (tid == 0u) {
-        __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq);
     }
 
     if constexpr (kHasMoe) {
@@ -2398,7 +2393,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_rs_bf16_kernel(
                        args.aborted, s_aborted)) {
         return;
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
 
     ti8_apply_epilogue_rows<kMode>(
         args, args.my_recv, my_base, mr0, mr1, wave_sums, s_inv, s_rescale, s_scale);
@@ -2406,12 +2401,13 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_rs_bf16_kernel(
     __syncthreads();
     if (tid == 0u && args.my_done_counter != nullptr && args.done_slot != nullptr) {
         uint32_t* cnt = args.my_done_counter + static_cast<uint64_t>(args.parity) * 16u;
-        const uint32_t prev = __hip_atomic_fetch_add(cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t prev =
+            shelf::runtime::gpu_mcu::verified::sync::fetch_add_u32_acqrel_device(cnt, 1u);
         if (prev + 1u == tiles) {
-            __hip_atomic_store(cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __threadfence_system();
-            __hip_atomic_store(args.done_slot + args.self_rank, args.done_epoch,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            shelf::runtime::gpu_mcu::verified::sync::publish_u32_relaxed_device(cnt, 0u);
+            shelf::runtime::gpu_mcu::verified::sync::fence_release_system();
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                args.done_slot + args.self_rank, args.done_epoch);
         }
     }
 }
@@ -2427,15 +2423,15 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_sp_allgather_bf16_kernel(
     __syncthreads();
 
     if (tid == 0u) {
-        __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 1u, b), args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            args.peer_flags + ti8_flag_offset(args.parity, 1u, b), args.seq);
     }
     if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 1u, b), args.seq,
                        args.aborted, s_aborted)) {
         return;
     }
 
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint32_t my_base = args.self_rank == 0u ? 0u : args.split_row;
     const uint32_t my_rows = args.self_rank == 0u ? args.split_row : (args.rows - args.split_row);
     const uint32_t r0 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * b) / tiles);
@@ -2451,17 +2447,16 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_sp_allgather_bf16_kernel(
             tp2_store_nt_u4(dst + v, src[v]);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys(false);
     if (tid == 0u) {
-        __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 2u, b), args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            args.peer_flags + ti8_flag_offset(args.parity, 2u, b), args.seq);
     }
     if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 2u, b), args.seq,
                        args.aborted, s_aborted)) {
         return;
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
 }
 
 __global__ __launch_bounds__(kTwoShotThreads) void tp_ti8_roundtrip_bf16_kernel(

@@ -192,6 +192,8 @@ REQUIRED_CONTRACT_LEAN_SOURCES = (
     "formal/gpu_mcu/ShelfMcu/MemScopeContract.lean",
     "formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean",
     "formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean",
+    "formal/gpu_mcu/ShelfMcu/P2pProtocolSafety.lean",
+    "formal/gpu_mcu/ShelfMcu/ShutdownBridge.lean",
     "formal/gpu_mcu/ShelfMcu/Codegen.lean",
 )
 

@@ -892,6 +892,36 @@ amdhsa.kernels:
         v_end = self.check_isa("worker_scalar_missing_wait", bad_missing_wait)
         self.assertTrue(any("[S3]" in v and "s_wait_kmcnt 0x0" in v for v in v_end), v_end)
 
+    def test_phase2_p2p_and_shutdown_bridge_contracts_registered(self):
+        contracts, errs = checker.load_and_validate_isa_contracts(ROOT)
+        self.assertEqual(errs, [], errs)
+        self.assertIsNotNone(contracts)
+        self.assertIn("formal/gpu_mcu/ShelfMcu/P2pProtocolSafety.lean", contracts["source_sha256"])
+        self.assertIn("formal/gpu_mcu/ShelfMcu/ShutdownBridge.lean", contracts["source_sha256"])
+        s1 = checker.contract_rule_by_id(contracts, "S1")
+        self.assertIsNotNone(s1)
+        for pat in (
+            "*tp4_oneshot_ar_bf16_kernel*",
+            "*tp2_intra_ar_bf16_kernel*",
+            "*tp_hier_signal_done_kernel*",
+        ):
+            self.assertIn(pat, s1["symbol_patterns"])
+
+        bad_tp4 = """
+0000000000004000 <tp4_oneshot_ar_bf16_kernel>:
+    global_store_b128 v0, v[4:7], s[0:1]
+    s_wait_storecnt 0x0
+    s_barrier_signal -1
+    s_barrier_wait 0xffff
+    global_store_b32 v0, v2, s[2:3] scope:SCOPE_SYS
+    s_endpgm
+"""
+        insns, lbls = checker.parse_disassembly(bad_tp4)["tp4_oneshot_ar_bf16_kernel"]
+        viols, _, _ = checker.analyze_function_isa(
+            "tp4_oneshot_ar_bf16_kernel", insns, lbls, contracts=contracts
+        )
+        self.assertTrue(any("global_wb scope:SCOPE_SYS" in v for v in viols), viols)
+
 
 if __name__ == "__main__":
     unittest.main()

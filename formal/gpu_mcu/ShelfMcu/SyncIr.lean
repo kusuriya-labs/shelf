@@ -159,6 +159,9 @@ structure ProtoState where
   pendingDoorbell  : Nat := 0
   donePublished    : Bool := false
   p2pBuf           : P2pBufPhase := .idle
+  p2pSendCtaSynced : Bool := false
+  p2pRecvCtaSynced : Bool := false
+  p2pPayloadLoaded : Bool := false
   scalarCacheStale : Bool := false
   fsmPhase         : FsmPhase := .running
   deriving DecidableEq, Repr
@@ -200,6 +203,8 @@ inductive ProtoError where
   | doorbellNotDrained
   | unnotifiedDoorbellOnDone (pending : Nat)
   | invalidP2pPhase         (expected actual : P2pBufPhase)
+  | p2pMissingSendBarrier
+  | p2pMissingRecvBarrier
   | pollMissingAbortGuard
   | scalarCacheNotInvalidated
   | invalidFsmTransition    (phase : FsmPhase) (act : FsmAction)
@@ -334,7 +339,12 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
       else if s.p2pBuf != .idle then
         .error (.invalidP2pPhase .idle s.p2pBuf)
       else
-        .ok { s with p2pBuf := .payloadSent, storeCntDrained := false }
+        .ok { s with
+          p2pBuf := .payloadSent
+          p2pSendCtaSynced := false
+          p2pRecvCtaSynced := false
+          p2pPayloadLoaded := false
+          storeCntDrained := false }
   | .fence src dst scope ord =>
       match checkScope src dst scope with
       | .error e => .error e
@@ -343,19 +353,33 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
           .error (.orderMismatch "acquire_release_or_acqRel" ord)
         else
           -- 一般のフェンスでは HW Doorbell 専用の明示待機を代替できない。
+          let promoteVisible :=
+            s.p2pBuf == .payloadSent && scope == .system && ord.isReleaseLike
           let nextP2p :=
-            if s.p2pBuf == .payloadSent && scope == .system && ord.isReleaseLike then
+            if promoteVisible then
               .payloadVisible
             else
               s.p2pBuf
+          let nextSendSynced :=
+            if promoteVisible then false else s.p2pSendCtaSynced
           let nextStale := if ord.isAcquireLike then true else s.scalarCacheStale
           .ok { s with
             p2pBuf := nextP2p
+            p2pSendCtaSynced := nextSendSynced
             scalarCacheStale := nextStale }
   | .ctaBarrier =>
-      let nextP2p :=
-        if s.p2pBuf == .peersObserved then .idle else s.p2pBuf
-      .ok { s with p2pBuf := nextP2p }
+      if s.p2pBuf == .payloadVisible then
+        .ok { s with p2pSendCtaSynced := true }
+      else if s.p2pBuf == .peersObserved && !s.p2pPayloadLoaded then
+        .ok { s with p2pRecvCtaSynced := true }
+      else if s.p2pBuf == .peersObserved && s.p2pPayloadLoaded then
+        .ok { s with
+          p2pBuf := .idle
+          p2pSendCtaSynced := false
+          p2pRecvCtaSynced := false
+          p2pPayloadLoaded := false }
+      else
+        .ok s
   | .atomicStore src dst scope ord place =>
       match checkScope src dst scope with
       | .error e => .error e
@@ -369,8 +393,13 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
               .error (.scopeTooWeak .system scope)
             else if s.p2pBuf != .payloadVisible then
               .error (.invalidP2pPhase .payloadVisible s.p2pBuf)
+            else if !s.p2pSendCtaSynced then
+              .error .p2pMissingSendBarrier
             else
-              .ok { s with p2pBuf := .signalPublished, storeCntDrained := false }
+              .ok { s with
+                p2pBuf := .signalPublished
+                p2pSendCtaSynced := false
+                storeCntDrained := false }
           | _ =>
             .ok { s with storeCntDrained := false }
   | .atomicPollUntil src dst scope ord place withAbortCheck =>
@@ -389,7 +418,11 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
             else if s.p2pBuf != .signalPublished && s.p2pBuf != .idle then
               .error (.invalidP2pPhase .signalPublished s.p2pBuf)
             else
-              .ok { s with p2pBuf := .peersObserved, scalarCacheStale := true }
+              .ok { s with
+                p2pBuf := .peersObserved
+                p2pRecvCtaSynced := false
+                p2pPayloadLoaded := false
+                scalarCacheStale := true }
           | _ =>
             .ok { s with scalarCacheStale := true }
   | .p2pLoadPayload scope =>
@@ -397,8 +430,10 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
         .error (.scopeTooWeak .system scope)
       else if s.p2pBuf != .peersObserved then
         .error (.invalidP2pPhase .peersObserved s.p2pBuf)
+      else if !s.p2pRecvCtaSynced then
+        .error .p2pMissingRecvBarrier
       else
-        .ok s
+        .ok { s with p2pPayloadLoaded := true }
   | .invScalarCache =>
       .ok { s with scalarCacheStale := false }
   | .scalarLoad _ =>
@@ -410,7 +445,12 @@ def execStmt (s : ProtoState) : Stmt → Except ProtoError ProtoState
       if scope != .system then
         .error (.scopeTooWeak .system scope)
       else
-        .ok { s with p2pBuf := .aborted, storeCntDrained := false }
+        .ok { s with
+          p2pBuf := .aborted
+          p2pSendCtaSynced := false
+          p2pRecvCtaSynced := false
+          p2pPayloadLoaded := false
+          storeCntDrained := false }
   | .fsmTransition act =>
       match fsmPhaseStepCode s.fsmPhase act with
       | some nextPhase => .ok { s with fsmPhase := nextPhase }

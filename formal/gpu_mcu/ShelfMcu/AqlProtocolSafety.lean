@@ -22,6 +22,7 @@ structure CommitSpec where
   indexOrder : MemOrder
   bellOrder : MemOrder
   waitBeforeBell : Bool
+  deriving DecidableEq, Repr
 
 def rdna4 : CommitSpec := ⟨.system, 32, .release, .release, .relaxed, true⟩
 
