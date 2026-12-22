@@ -185,20 +185,21 @@ int main() {
         shelf::muse_glimmer::MuseMcuControlState ctrl{};
         CHECK(ctrl.steps_executed == 0u);
 
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(0u, 128u));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(17u, 128u));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 0u));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 180u));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 512u));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 513u));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 2048u));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 80000u));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(2u, 262144u));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 0u));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 1024u));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 1025u));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 16384u));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 262144u));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(0u, 1u, 128u, true));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(17u, 1u, 128u, true));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 0u, 128u, true));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 5u, 128u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 1u, 0u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 4u, 80000u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 16u, 262144u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 8192u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 4u, 12288u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 80000u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 4u, 262144u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 512u, false));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 513u, false));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 4u, 1024u, false));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 4u, 1025u, false));
 
         const float test_vals[] = {
             -11.3137f, -5.1f, -1.03f, -0.123f, -0.003f, -1e-5f,

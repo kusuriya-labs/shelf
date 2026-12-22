@@ -50,6 +50,8 @@ inline constexpr const char* kMuseMcuSymQkvRotAppendK4 = "shelf_muse_mcu_qkv_rot
 inline constexpr const char* kMuseMcuSymQkvRotAppendBf16 = "shelf_muse_mcu_qkv_rot_append_bf16";
 inline constexpr const char* kMuseMcuSymAttnSplitK5 = "shelf_muse_mcu_attn_split_k5";
 inline constexpr const char* kMuseMcuSymAttnSplitK4 = "shelf_muse_mcu_attn_split_k4";
+inline constexpr const char* kMuseMcuSymAttnVerifyK5 = "shelf_muse_mcu_attn_verify_k5";
+inline constexpr const char* kMuseMcuSymAttnVerifyK4 = "shelf_muse_mcu_attn_verify_k4";
 inline constexpr const char* kMuseMcuSymAttnSplitBf16 = "shelf_muse_mcu_attn_split_bf16";
 inline constexpr const char* kMuseMcuSymAttnReduceGateQ = "shelf_muse_mcu_attn_reduce_gate_q";
 inline constexpr const char* kMuseMcuSymGemm5O = "shelf_muse_mcu_gemm5_o";
@@ -79,6 +81,10 @@ inline constexpr std::uint32_t kMuseMcuQHeads = 32u;
 inline constexpr std::uint32_t kMuseMcuKvHeads = 2u;
 inline constexpr std::uint32_t kMuseMcuQPerKv = 16u;
 inline constexpr std::uint32_t kMuseMcuAttnSplits = 16u;
+inline constexpr std::uint32_t kMuseMcuAttnMaxSplits = 128u;
+inline constexpr std::uint32_t kMuseMcuAttnMaxRowSplits = 1024u;
+inline constexpr std::uint32_t kMuseMcuAttnPartSlots =
+    kMuseMcuAttnMaxRowSplits * kMuseMcuQHeads;
 inline constexpr std::uint32_t kMuseMcuLmMaxGroups = 1600u;
 inline constexpr std::uint32_t kMuseMcuHsMaxUnique = 512u;
 
@@ -109,9 +115,9 @@ struct alignas(256) MuseMcuWorkspace {
     alignas(16) float accum_o[kMuseMcuOSplits][kMuseMcuMaxRows][kMuseMcuHidden];
     alignas(16) float accum_mlp_gu[kMuseMcuMlpGuSplits][kMuseMcuMaxRows][kMuseMcuInter * 2u];
     alignas(16) float accum_mlp_down[kMuseMcuMlpDownSplits][kMuseMcuMaxRows][kMuseMcuHidden];
-    alignas(16) float attn_out_part[kMuseMcuMaxRows][kMuseMcuQHeads][kMuseMcuAttnSplits][kMuseMcuHeadDim];
-    alignas(16) float attn_m_part[kMuseMcuMaxRows][kMuseMcuQHeads][kMuseMcuAttnSplits];
-    alignas(16) float attn_l_part[kMuseMcuMaxRows][kMuseMcuQHeads][kMuseMcuAttnSplits];
+    alignas(16) float attn_out_part[kMuseMcuAttnPartSlots][kMuseMcuHeadDim];
+    alignas(16) float attn_m_part[kMuseMcuAttnPartSlots];
+    alignas(16) float attn_l_part[kMuseMcuAttnPartSlots];
     alignas(16) float lm_top1_val[kMuseMcuMaxRows][kMuseMcuLmMaxGroups];
     alignas(16) std::int32_t lm_top1_id[kMuseMcuMaxRows][kMuseMcuLmMaxGroups];
     alignas(16) float lm_top2_val[kMuseMcuMaxRows][kMuseMcuLmMaxGroups];
@@ -152,6 +158,11 @@ struct alignas(64) MuseMcuDynamicArgs {
     std::uint32_t swa_ring_pages = 0u;
     std::uint32_t kv_is_rotg4 = 0u;
     std::uint32_t kv_k_bits = 5u;
+    std::uint32_t attn_splits_swa = 1u;
+    std::uint32_t attn_splits_global = 1u;
+    std::uint32_t verify_group_count = 0u;
+    std::uint8_t verify_group_row_begin[kMuseMcuMaxRows]{};
+    std::uint8_t verify_group_row_count[kMuseMcuMaxRows]{};
     std::uint32_t rows = 0u;
     std::uint32_t layer_count = 0u;
     float rms_norm_eps = 1e-5f;

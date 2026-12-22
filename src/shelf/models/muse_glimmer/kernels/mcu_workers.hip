@@ -28,6 +28,24 @@ constexpr std::uint32_t kPageTokens = 16u;
 constexpr float kLog2E = 1.4426950408889634f;
 constexpr float kSqrt128 = 11.313708498984761f;
 
+using f16x2_t = _Float16 __attribute__((ext_vector_type(2)));
+using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
+using f32x8_t = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void mcu_wave_lds_fence() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+}
+
+__device__ __forceinline__ _Float16 mcu_bits_to_f16(std::uint16_t bits) {
+    return __builtin_bit_cast(_Float16, bits);
+}
+
+__device__ __forceinline__ std::uint16_t mcu_shfl_lut(int lut_reg, std::uint32_t idx) {
+    return static_cast<std::uint16_t>(__shfl(lut_reg, static_cast<int>(idx), 32));
+}
+
 template <typename T>
 __device__ __forceinline__ T vector_live(T value) {
     asm volatile("" : "+v"(value));
@@ -380,9 +398,7 @@ __device__ __forceinline__ void update_cuboid_inline_warp(
         detail::quant_f32x4_to_fp8_e4m3_ceil(kmax[0], kmax[1], kmax[2], kmax[3]);
 }
 
-template <bool kIsRotG4, std::uint32_t kKBits>
-__device__ __forceinline__ void load_page_to_lds(
-    const state::PagedKVPoolRotG4View& rkv,
+__device__ __forceinline__ void load_bf16_page_to_lds(
     const state::PagedKVPoolBF16View& bkv,
     std::uint32_t vlayer,
     std::uint32_t phys,
@@ -403,62 +419,15 @@ __device__ __forceinline__ void load_page_to_lds(
         float kv_k[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float kv_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (in_range) {
-            if constexpr (kIsRotG4) {
-                using namespace shelf::kernel::detail::rotg4;
-                const std::uint32_t vphys = vector_live(phys);
-                const std::uint32_t vlayer_l = vector_live(vlayer);
-                const std::uint32_t vram_pages = rkv.vram_num_pages != 0u ? rkv.vram_num_pages : rkv.num_pages;
-                const bool is_host = (rkv.k_host_pool != nullptr && rkv.v_host_pool != nullptr && vphys >= vram_pages);
-                const std::uint32_t local_page = is_host ? (vphys - vram_pages) : vphys;
-                const std::uint32_t stride_pages = is_host ? rkv.host_num_pages : vram_pages;
-                const std::uint64_t vecs_per_layer =
-                    static_cast<std::uint64_t>(stride_pages) * kPageTokens * kMuseMcuKvHeads;
-                constexpr std::uint32_t kKSlotBytes = (kKBits == 5u) ? 88u : 72u;
-                constexpr std::uint32_t kVSlotBytes = 72u;
-                const std::uint32_t sid =
-                    (rkv.format.sink_tokens > 0u && pos < rkv.format.sink_tokens &&
-                     rkv.page_sink_ids != nullptr && rkv.sink_slots > 0u &&
-                     tok < rkv.sink_slot_tokens)
-                        ? rkv.page_sink_ids[vphys]
-                        : 0xFFFFFFFFu;
-                if (sid < rkv.sink_slots && rkv.k_sink_pool != nullptr && rkv.v_sink_pool != nullptr) {
-                    const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kMuseMcuKvHeads) * kMuseMcuHeadDim;
-                    const std::uint64_t sink_elems_slot =
-                        static_cast<std::uint64_t>(rkv.sink_slot_tokens) * sink_elems_tok;
-                    const std::uint64_t sink_elems_layer =
-                        static_cast<std::uint64_t>(rkv.sink_slots) * sink_elems_slot;
-                    const std::uint64_t soff =
-                        static_cast<std::uint64_t>(vlayer_l) * sink_elems_layer +
-                        static_cast<std::uint64_t>(sid) * sink_elems_slot +
-                        static_cast<std::uint64_t>(tok) * sink_elems_tok +
-                        static_cast<std::uint64_t>(kvh) * kMuseMcuHeadDim + d0;
-                    #pragma unroll
-                    for (std::uint32_t e = 0u; e < 4u; ++e) {
-                        kv_k[e] = __half2float(__ushort_as_half(rkv.k_sink_pool[soff + e]));
-                        kv_v[e] = __half2float(__ushort_as_half(rkv.v_sink_pool[soff + e]));
-                    }
-                } else {
-                    const std::uint64_t vec =
-                        static_cast<std::uint64_t>(vlayer_l) * vecs_per_layer +
-                        (static_cast<std::uint64_t>(local_page) * kPageTokens + tok) * kMuseMcuKvHeads + kvh;
-                    decode_rotg4_128_rot4(
-                        (is_host ? rkv.k_host_pool : rkv.k_pool) + vec * kKSlotBytes,
-                        kKBits, lane, kv_k);
-                    decode_rotg4_128_rot4(
-                        (is_host ? rkv.v_host_pool : rkv.v_pool) + vec * kVSlotBytes,
-                        4u, lane, kv_v);
-                }
-            } else {
-                const std::uint64_t off =
-                    static_cast<std::uint64_t>(vlayer) * bkv.elems_per_layer +
-                    static_cast<std::uint64_t>(phys) * bkv.elems_per_page +
-                    static_cast<std::uint64_t>(tok) * bkv.elems_per_token +
-                    static_cast<std::uint64_t>(kvh) * kMuseMcuHeadDim + d0;
-                #pragma unroll
-                for (std::uint32_t e = 0u; e < 4u; ++e) {
-                    kv_k[e] = load_bf16(bkv.k_pool, off + e);
-                    kv_v[e] = load_bf16(bkv.v_pool, off + e);
-                }
+            const std::uint64_t off =
+                static_cast<std::uint64_t>(vlayer) * bkv.elems_per_layer +
+                static_cast<std::uint64_t>(phys) * bkv.elems_per_page +
+                static_cast<std::uint64_t>(tok) * bkv.elems_per_token +
+                static_cast<std::uint64_t>(kvh) * kMuseMcuHeadDim + d0;
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 4u; ++e) {
+                kv_k[e] = load_bf16(bkv.k_pool, off + e);
+                kv_v[e] = load_bf16(bkv.v_pool, off + e);
             }
         }
         *reinterpret_cast<float4*>(&k_lds[tok][d0]) = make_float4(kv_k[0], kv_k[1], kv_k[2], kv_k[3]);
@@ -485,126 +454,6 @@ __device__ __forceinline__ void load_q_row(
         #pragma unroll
         for (std::uint32_t e = 0u; e < 4u; ++e) qv[e] = load_bf16(qp, e);
     }
-}
-
-template <bool kIsRotG4>
-__device__ __forceinline__ void attend_page_regs(
-    const MuseMcuDynamicArgs& d,
-    const MuseMcuWorkspace& w,
-    std::uint32_t sliding_window,
-    std::uint32_t qh,
-    std::uint32_t page_base,
-    std::uint32_t m_base,
-    std::uint32_t local_rows,
-    float sm_scale_log2,
-    const float (&k_lds)[kPageTokens][kMuseMcuHeadDim],
-    const float (&v_lds)[kPageTokens][kMuseMcuHeadDim],
-    float (&m_cur)[kMuseMcuAttnRowChunk],
-    float (&l_cur)[kMuseMcuAttnRowChunk],
-    float (&ov)[kMuseMcuAttnRowChunk][4]) {
-    const std::uint32_t d0 = (threadIdx.x & 31u) * 4u;
-    const bool has_tree = (d.has_tree_mask != 0u);
-    #pragma unroll
-    for (std::uint32_t lm = 0u; lm < kMuseMcuAttnRowChunk; ++lm) {
-        if (lm >= local_rows) break;
-        const std::uint32_t m = m_base + lm;
-        const std::uint32_t pm = static_cast<std::uint32_t>(d.positions[m]);
-        const std::uint32_t rvis = pm + 1u;
-        const std::uint32_t rmin =
-            (sliding_window > 0u && pm >= sliding_window) ? (pm - sliding_window + 1u) : 0u;
-        if (page_base + kPageTokens <= rmin) continue;
-        std::uint32_t tree_page_mask = 0xFFFFu;
-        if (has_tree) {
-            const std::uint32_t cend =
-                (d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[m] : d.tree_committed_end;
-            if (page_base + kPageTokens > cend) {
-                tree_page_mask = 0u;
-                if (page_base < cend) {
-                    const std::uint32_t cnt = cend - page_base;
-                    tree_page_mask = (cnt >= kPageTokens) ? 0xFFFFu : ((1u << cnt) - 1u);
-                }
-                const std::uint32_t ab = d.tree_anc_offsets[m];
-                const std::uint32_t ae = d.tree_anc_offsets[m + 1u];
-                for (std::uint32_t ai = ab; ai < ae; ++ai) {
-                    const std::uint32_t ap = d.tree_anc_positions[ai];
-                    if (ap >= page_base && ap < page_base + kPageTokens) {
-                        tree_page_mask |= (1u << (ap - page_base));
-                    }
-                }
-                if (tree_page_mask == 0u) continue;
-            }
-        } else {
-            if (page_base >= rvis) continue;
-        }
-        float qv[4];
-        load_q_row<kIsRotG4>(w, m, qh, d0, qv);
-        float mc = m_cur[lm];
-        float lc = l_cur[lm];
-        float o0 = ov[lm][0], o1 = ov[lm][1], o2 = ov[lm][2], o3 = ov[lm][3];
-        for (std::uint32_t tok = 0u; tok < kPageTokens; ++tok) {
-            const std::uint32_t pos = page_base + tok;
-            if (pos < rmin) continue;
-            if (has_tree) {
-                if ((tree_page_mask & (1u << tok)) == 0u) continue;
-            } else {
-                if (pos >= rvis) continue;
-            }
-            const float4 k4 = *reinterpret_cast<const float4*>(&k_lds[tok][d0]);
-            const float dot = device::wave32_sum(
-                qv[0] * k4.x + qv[1] * k4.y + qv[2] * k4.z + qv[3] * k4.w);
-            const float sc_log2 = dot * sm_scale_log2;
-            const float m_new = fmaxf(mc, sc_log2);
-            const float alpha = (mc > -1e29f) ? device::fast_exp2_f32(mc - m_new) : 0.0f;
-            const float p = device::fast_exp2_f32(sc_log2 - m_new);
-            lc = lc * alpha + p;
-            const float4 v4 = *reinterpret_cast<const float4*>(&v_lds[tok][d0]);
-            o0 = o0 * alpha + p * v4.x;
-            o1 = o1 * alpha + p * v4.y;
-            o2 = o2 * alpha + p * v4.z;
-            o3 = o3 * alpha + p * v4.w;
-            mc = m_new;
-        }
-        m_cur[lm] = mc;
-        l_cur[lm] = lc;
-        ov[lm][0] = o0;
-        ov[lm][1] = o1;
-        ov[lm][2] = o2;
-        ov[lm][3] = o3;
-    }
-    __syncthreads();
-}
-
-__device__ __forceinline__ void load_attn_minmax(
-    const MuseMcuDynamicArgs& d,
-    const MuseGlimmerLayerDesc& l,
-    std::uint32_t rows,
-    std::uint32_t& min_pos_any,
-    std::uint32_t& max_vis_tokens) {
-    min_pos_any = UINT32_MAX;
-    max_vis_tokens = 0u;
-    const bool has_tree = (d.has_tree_mask != 0u);
-    for (std::uint32_t m = 0u; m < rows; ++m) {
-        const std::uint32_t pm = static_cast<std::uint32_t>(d.positions[m]);
-        const std::uint32_t rv = pm + 1u;
-        const std::uint32_t rmin =
-            (l.sliding_window > 0u && pm >= l.sliding_window)
-                ? (pm - l.sliding_window + 1u)
-                : 0u;
-        if (rmin < min_pos_any) min_pos_any = rmin;
-        if (rv > max_vis_tokens) max_vis_tokens = rv;
-        if (has_tree) {
-            const std::uint32_t cend =
-                (d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[m] : d.tree_committed_end;
-            if (cend > max_vis_tokens) max_vis_tokens = cend;
-            const std::uint32_t ab = d.tree_anc_offsets[m];
-            const std::uint32_t ae = d.tree_anc_offsets[m + 1u];
-            for (std::uint32_t ai = ab; ai < ae; ++ai) {
-                const std::uint32_t av = d.tree_anc_positions[ai] + 1u;
-                if (av > max_vis_tokens) max_vis_tokens = av;
-            }
-        }
-    }
-    if (min_pos_any == UINT32_MAX) min_pos_any = 0u;
 }
 
 template <bool kIsRotG4, std::uint32_t kKBits>
@@ -662,7 +511,7 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
     }
 
     if (b < rows) {
-        const std::uint32_t slot = static_cast<std::uint32_t>(d.slots[0]);
+        const std::uint32_t slot = static_cast<std::uint32_t>(d.slots[b]);
         const bool is_swa = (l.swa_layer_index != UINT32_MAX) && (d.swa_ring_pages > 0u);
         const std::uint32_t* table =
             d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride;
@@ -746,14 +595,19 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
                     const std::uint32_t kvh = wave;
                     std::uint32_t m = 0u;
                     while (m < rows) {
+                        const std::uint32_t sm = static_cast<std::uint32_t>(d.slots[m]);
                         const std::uint32_t pm = d.positions[m];
                         const std::uint32_t lpm = pm / kPageTokens;
                         std::uint32_t end_m = m + 1u;
-                        while (end_m < rows && (d.positions[end_m] / kPageTokens) == lpm) {
+                        while (end_m < rows &&
+                               static_cast<std::uint32_t>(d.slots[end_m]) == sm &&
+                               (d.positions[end_m] / kPageTokens) == lpm) {
                             ++end_m;
                         }
+                        const std::uint32_t* tbl_m =
+                            d.table.block_tables + static_cast<std::size_t>(sm) * d.table.block_table_stride;
                         const std::uint32_t phm =
-                            (lpm < d.table.block_table_stride) ? table[lpm] : UINT32_MAX;
+                            (lpm < d.table.block_table_stride) ? tbl_m[lpm] : UINT32_MAX;
                         if (phm < max_pages) {
                             update_cuboid_inline_warp<kIsRotG4, kKBits>(
                                 d, l.global_layer_index, l.kv_layer_index, phm,
@@ -767,102 +621,940 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
     }
 }
 
-template <bool kIsRotG4, std::uint32_t kKBits>
-__device__ void attn_split_impl(const MuseMcuLayerNodeArgs* na) {
+template <std::uint32_t kKBits>
+__device__ void attn_split_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
+    using namespace shelf::kernel::detail::rotg4;
     const MuseMcuDynamicArgs& d = *na->dyn;
     MuseMcuWorkspace& w = *d.workspace;
     const std::uint32_t rows = d.rows;
     const std::uint32_t lidx = na->layer_idx;
     const MuseGlimmerLayerDesc& l = d.layers[lidx];
+    const std::uint32_t splits = (l.sliding_window != 0u) ? d.attn_splits_swa : d.attn_splits_global;
+    if (splits == 0u) return;
+
+    const std::uint32_t tid = static_cast<std::uint32_t>(threadIdx.x);
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t lo = lane & 15u;
+    const std::uint32_t hi = lane >> 4u;
+
+    const std::uint32_t split = static_cast<std::uint32_t>(blockIdx.x) % splits;
+    const std::uint32_t task = static_cast<std::uint32_t>(blockIdx.x) / splits;
+    const std::uint32_t kv_head = task % kMuseMcuKvHeads;
+    const std::uint32_t row = task / kMuseMcuKvHeads;
+    if (row >= rows) return;
+
+    __shared__ union {
+        _Float16 q_lds[16][128];
+        short v_lds[4][64][20];
+        float merge[4][16][16];
+    } s;
+    __shared__ float s_m[4][16];
+    __shared__ float s_l[4][16];
+
+    const std::uint32_t slot = static_cast<std::uint32_t>(d.slots[row]);
+    const bool is_swa = (l.swa_layer_index != UINT32_MAX) && (d.swa_ring_pages > 0u);
+    const auto& rkv = is_swa ? d.swa_kv_rotg4 : d.kv_rotg4;
+    const std::uint32_t* table =
+        d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride;
+
+    const std::uint32_t q_pos = static_cast<std::uint32_t>(d.positions[row]);
+    const std::uint32_t min_pos =
+        (l.sliding_window != 0u && q_pos + 1u > l.sliding_window)
+            ? (q_pos + 1u - l.sliding_window)
+            : 0u;
+    const bool has_tree = (d.has_tree_mask != 0u);
+    std::uint32_t visible = q_pos + 1u;
+    std::uint32_t cend = 0u;
+    std::uint32_t anc_beg = 0u;
+    std::uint32_t anc_end = 0u;
+    if (has_tree) {
+        cend = (d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[row] : d.tree_committed_end;
+        anc_beg = d.tree_anc_offsets[row];
+        anc_end = d.tree_anc_offsets[row + 1u];
+        visible = cend;
+        for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
+            const std::uint32_t av = d.tree_anc_positions[ai] + 1u;
+            if (av > visible) visible = av;
+        }
+    }
+
+    const std::uint32_t page_count = (visible + 15u) >> 4u;
+    const std::uint32_t min_page = min_pos >> 4u;
+    const std::uint32_t active_pages = (page_count > min_page) ? (page_count - min_page) : 0u;
+    const std::uint32_t pages_per_split = (active_pages + splits - 1u) / splits;
+    const std::uint32_t pg_begin = min_page + split * pages_per_split;
+    const std::uint32_t pg_end_raw = pg_begin + pages_per_split;
+    const std::uint32_t pg_end = (pg_end_raw < page_count) ? pg_end_raw : page_count;
+
+    if (pg_begin >= pg_end) {
+        if (wave == 0u && hi == 0u) {
+            const std::uint32_t global_qh = kv_head * kMuseMcuQPerKv + lo;
+            const std::uint32_t part_idx = (row * kMuseMcuQHeads + global_qh) * splits + split;
+            w.attn_m_part[part_idx] = -1e30f;
+            w.attn_l_part[part_idx] = 0.0f;
+        }
+        return;
+    }
+
+    #pragma unroll
+    for (std::uint32_t qi = 0u; qi < 4u; ++qi) {
+        const std::uint32_t q_idx = qi * 4u + wave;
+        const std::uint32_t global_qh = kv_head * kMuseMcuQPerKv + q_idx;
+        const float4 q4 = *reinterpret_cast<const float4*>(
+            &w.q_rot[row][global_qh * kMuseMcuHeadDim + lane * 4u]);
+        s.q_lds[q_idx][lane * 4u + 0u] = static_cast<_Float16>(q4.x);
+        s.q_lds[q_idx][lane * 4u + 1u] = static_cast<_Float16>(q4.y);
+        s.q_lds[q_idx][lane * 4u + 2u] = static_cast<_Float16>(q4.z);
+        s.q_lds[q_idx][lane * 4u + 3u] = static_cast<_Float16>(q4.w);
+    }
+    __syncthreads();
+
+    f16x8_t q_frag[8];
+    #pragma unroll
+    for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+        const std::uint32_t d_base = ks * 16u;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            q_frag[ks][e] = s.q_lds[lo][d_base + hi * 4u + e];
+            q_frag[ks][4u + e] = s.q_lds[lo][d_base + hi * 4u + 8u + e];
+        }
+    }
+    __syncthreads();
+
+    const std::uint32_t lut5_u32 = (kKBits == 5u) ? vector_live(static_cast<std::uint32_t>(kG5F16[lane])) : 0u;
+    const std::uint32_t lut4_u32 = vector_live(static_cast<std::uint32_t>((lane < 16u) ? kG4F16[lane] : kM4OddF16[lane - 16u]));
+    const int lut5_reg = static_cast<int>(lut5_u32);
+    const int lut4_reg = static_cast<int>(lut4_u32);
+
+    f32x8_t o_acc[8]{};
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    const float scale_log2e = d.sm_scale * kLog2E;
+    const std::uint32_t vram_pages = (rkv.vram_num_pages != 0u) ? rkv.vram_num_pages : rkv.num_pages;
+    const std::uint64_t vecs_per_layer = static_cast<std::uint64_t>(vram_pages) * 16u * kMuseMcuKvHeads;
+    const std::uint64_t layer_vec_base = static_cast<std::uint64_t>(l.kv_layer_index) * vecs_per_layer;
+    const std::uint64_t host_vecs_per_layer = static_cast<std::uint64_t>(rkv.host_num_pages) * 16u * kMuseMcuKvHeads;
+    const std::uint64_t host_layer_vec_base = static_cast<std::uint64_t>(l.kv_layer_index) * host_vecs_per_layer;
+    const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kMuseMcuKvHeads) * 128u;
+    const std::uint64_t sink_elems_slot = static_cast<std::uint64_t>(rkv.sink_slot_tokens) * sink_elems_tok;
+    const std::uint64_t sink_elems_layer = static_cast<std::uint64_t>(rkv.sink_slots) * sink_elems_slot;
+    const std::uint64_t sink_layer_base = static_cast<std::uint64_t>(l.kv_layer_index) * sink_elems_layer;
+
+    constexpr std::uint32_t kKSlotBytes = (kKBits == 5u) ? 88u : 72u;
+    constexpr std::uint32_t kVSlotBytes = 72u;
+
+    auto process_softmax_and_pf = [&](f32x8_t scores, float k_svec_lo, float v_svec_lo,
+                                      std::uint32_t vis_mask, f16x8_t& pf_out) {
+        const float k_svec_scaled = k_svec_lo * scale_log2e;
+        float vs_t[8];
+        float m_tile = -1e30f;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const std::uint32_t t_idx = hi * 8u + e;
+            const float ks_t = __shfl(k_svec_scaled, static_cast<int>(t_idx), 32);
+            vs_t[e] = __shfl(v_svec_lo, static_cast<int>(t_idx), 32);
+            const bool tok_ok = ((vis_mask >> t_idx) & 1u) != 0u;
+            scores[e] = tok_ok ? (scores[e] * ks_t) : -1e30f;
+            m_tile = fmaxf(m_tile, scores[e]);
+        }
+        m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 16, 32));
+
+        const float m_new = fmaxf(m_run, m_tile);
+        const float alpha = (m_run > -1e29f)
+            ? ((m_tile > -1e29f) ? ((m_new == m_run) ? 1.0f : device::fast_exp2_f32(m_run - m_new)) : 1.0f)
+            : 0.0f;
+
+        float l_sub = 0.0f;
+        short p_h[8];
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            const float p = (scores[e] > -1e29f) ? device::fast_exp2_f32(scores[e] - m_new) : 0.0f;
+            l_sub += p;
+            p_h[e] = __builtin_bit_cast(short, static_cast<_Float16>(p * vs_t[e]));
+        }
+        const float l_tile = l_sub + __shfl_xor(l_sub, 16, 32);
+        l_run = l_run * alpha + l_tile;
+        m_run = m_new;
+        #pragma unroll
+        for (std::uint32_t ns = 0u; ns < 8u; ++ns) {
+            o_acc[ns] *= alpha;
+        }
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            const int other = __shfl_xor(static_cast<int>(hi != 0u ? p_h[e] : p_h[e + 4u]), 16, 32);
+            pf_out[e] = __builtin_bit_cast(_Float16, static_cast<short>(hi != 0u ? other : p_h[e]));
+            pf_out[4u + e] = __builtin_bit_cast(_Float16, static_cast<short>(hi != 0u ? p_h[e + 4u] : other));
+        }
+    };
+
+    auto process_quant_page = [&](const std::uint8_t* k_base_page, const std::uint8_t* v_base_page, bool tvis) {
+        const std::uint32_t vis_mask = static_cast<std::uint32_t>(__ballot(tvis)) & 0xFFFFu;
+        if (vis_mask == 0u) return;
+        const std::uint32_t first_valid = static_cast<std::uint32_t>(__ffs(vis_mask) - 1);
+        const std::uint32_t safe_lo = tvis ? lo : first_valid;
+        const std::uint64_t tok_vec = static_cast<std::uint64_t>(safe_lo) * kMuseMcuKvHeads;
+        const std::uint8_t* k_slot = k_base_page + tok_vec * kKSlotBytes;
+        const std::uint8_t* v_slot = v_base_page + tok_vec * kVSlotBytes;
+
+        const std::uint64_t khdr = load_rotg4_hdr(k_slot, kKSlotBytes);
+        std::uint32_t kmsb[4]{};
+        if constexpr (kKBits == 5u) {
+            const uint2* mp2 = reinterpret_cast<const uint2*>(k_slot + 64u);
+            const uint2 m0 = mp2[0];
+            const uint2 m1 = mp2[1];
+            kmsb[0] = m0.x;
+            kmsb[1] = m0.y;
+            kmsb[2] = m1.x;
+            kmsb[3] = m1.y;
+        }
+        const std::uint32_t kmode = unpack_rotg4_mode(khdr);
+        const float k_svec_lo = tvis ? unpack_rotg4_eff_svec(khdr) : 0.0f;
+        _Float16 krg_f16[4];
+        #pragma unroll
+        for (std::uint32_t g = 0u; g < 4u; ++g) {
+            krg_f16[g] = mcu_bits_to_f16(__half_as_ushort(
+                make_rg_scale_f16(unpack_rotg4_rg(khdr, g), kmode)));
+        }
+
+        const std::uint64_t vhdr = load_rotg4_hdr(v_slot, kVSlotBytes);
+        const float v_svec_lo = tvis ? unpack_rotg4_eff_svec(vhdr) : 0.0f;
+
+        f32x8_t scores{};
+        const std::uint32_t kmode_off = kmode << 4u;
+        const uint2* kp2 = reinterpret_cast<const uint2*>(k_slot);
+        #pragma unroll
+        for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint2 kw_pair = kp2[ks];
+            const std::uint32_t g = ks >> 1u;
+            const f16x2_t rg2 = {krg_f16[g], krg_f16[g]};
+            const std::uint32_t nib_a = (kw_pair.x >> (hi * 16u)) & 0xFFFFu;
+            const std::uint32_t nib_b = (kw_pair.y >> (hi * 16u)) & 0xFFFFu;
+            f16x8_t kf;
+            if constexpr (kKBits == 5u) {
+                const std::uint32_t m_word = kmsb[g];
+                const std::uint32_t ma = (m_word >> (((ks & 1u) * 4u + hi) * 4u)) & 0xFu;
+                const std::uint32_t mb = (m_word >> (((ks & 1u) * 4u + 2u + hi) * 4u)) & 0xFu;
+                #pragma unroll
+                for (std::uint32_t p = 0u; p < 2u; ++p) {
+                    const std::uint32_t c0 = ((nib_a >> (p * 8u)) & 0xFu) | (((ma >> (p * 2u)) & 1u) << 4u);
+                    const std::uint32_t c1 = ((nib_a >> (p * 8u + 4u)) & 0xFu) | (((ma >> (p * 2u + 1u)) & 1u) << 4u);
+                    const f16x2_t v01 = f16x2_t{mcu_bits_to_f16(mcu_shfl_lut(lut5_reg, c0)),
+                                                mcu_bits_to_f16(mcu_shfl_lut(lut5_reg, c1))} * rg2;
+                    kf[p * 2u] = v01[0];
+                    kf[p * 2u + 1u] = v01[1];
+                }
+                #pragma unroll
+                for (std::uint32_t p = 0u; p < 2u; ++p) {
+                    const std::uint32_t c0 = ((nib_b >> (p * 8u)) & 0xFu) | (((mb >> (p * 2u)) & 1u) << 4u);
+                    const std::uint32_t c1 = ((nib_b >> (p * 8u + 4u)) & 0xFu) | (((mb >> (p * 2u + 1u)) & 1u) << 4u);
+                    const f16x2_t v01 = f16x2_t{mcu_bits_to_f16(mcu_shfl_lut(lut5_reg, c0)),
+                                                mcu_bits_to_f16(mcu_shfl_lut(lut5_reg, c1))} * rg2;
+                    kf[4u + p * 2u] = v01[0];
+                    kf[4u + p * 2u + 1u] = v01[1];
+                }
+            } else {
+                #pragma unroll
+                for (std::uint32_t p = 0u; p < 2u; ++p) {
+                    const std::uint32_t c0 = ((nib_a >> (p * 8u)) & 0xFu) | kmode_off;
+                    const std::uint32_t c1 = ((nib_a >> (p * 8u + 4u)) & 0xFu) | kmode_off;
+                    const f16x2_t v01 = f16x2_t{mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c0)),
+                                                mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c1))} * rg2;
+                    kf[p * 2u] = v01[0];
+                    kf[p * 2u + 1u] = v01[1];
+                }
+                #pragma unroll
+                for (std::uint32_t p = 0u; p < 2u; ++p) {
+                    const std::uint32_t c0 = ((nib_b >> (p * 8u)) & 0xFu) | kmode_off;
+                    const std::uint32_t c1 = ((nib_b >> (p * 8u + 4u)) & 0xFu) | kmode_off;
+                    const f16x2_t v01 = f16x2_t{mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c0)),
+                                                mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c1))} * rg2;
+                    kf[4u + p * 2u] = v01[0];
+                    kf[4u + p * 2u + 1u] = v01[1];
+                }
+            }
+            scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf, q_frag[ks], scores);
+        }
+
+        f16x8_t pf;
+        process_softmax_and_pf(scores, k_svec_lo, v_svec_lo, vis_mask, pf);
+
+        const std::uint32_t vmode = unpack_rotg4_mode(vhdr);
+        const std::uint32_t vmode_off = vmode << 4u;
+        #pragma unroll
+        for (std::uint32_t h = 0u; h < 2u; ++h) {
+            const uint2* vp = reinterpret_cast<const uint2*>(v_slot + h * 32u + hi * 16u);
+            const uint2 va = vp[0];
+            const uint2 vb = vp[1];
+            const std::uint32_t vw[4] = {va.x, va.y, vb.x, vb.y};
+            const _Float16 vrg = mcu_bits_to_f16(__half_as_ushort(
+                make_rg_scale_f16(unpack_rotg4_rg(vhdr, h * 2u + hi), vmode)));
+            const f16x2_t rg2 = {vrg, vrg};
+            #pragma unroll
+            for (std::uint32_t widx = 0u; widx < 4u; ++widx) {
+                const std::uint32_t word = vw[widx];
+                #pragma unroll
+                for (std::uint32_t p = 0u; p < 4u; ++p) {
+                    const std::uint32_t c0 = ((word >> (p * 8u)) & 0xFu) | vmode_off;
+                    const std::uint32_t c1 = ((word >> (p * 8u + 4u)) & 0xFu) | vmode_off;
+                    const f16x2_t v01 = f16x2_t{mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c0)),
+                                                mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c1))} * rg2;
+                    const _Float16 v0 = v01[0];
+                    const _Float16 v1 = v01[1];
+                    s.v_lds[wave][hi * 32u + widx * 8u + p * 2u][lo] = __builtin_bit_cast(short, v0);
+                    s.v_lds[wave][hi * 32u + widx * 8u + p * 2u + 1u][lo] = __builtin_bit_cast(short, v1);
+                }
+            }
+            mcu_wave_lds_fence();
+            #pragma unroll
+            for (std::uint32_t ns = 0u; ns < 4u; ++ns) {
+                const short* vrow = &s.v_lds[wave][ns * 16u + lo][0];
+                const uint2 v_a = *reinterpret_cast<const uint2*>(vrow + hi * 4u);
+                const uint2 v_b = *reinterpret_cast<const uint2*>(vrow + hi * 4u + 8u);
+                const f16x8_t vf = __builtin_bit_cast(f16x8_t, make_uint4(v_a.x, v_a.y, v_b.x, v_b.y));
+                o_acc[h * 4u + ns] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf, pf, o_acc[h * 4u + ns]);
+            }
+            mcu_wave_lds_fence();
+        }
+    };
+
+    auto process_sink_page = [&](std::uint32_t sid, bool tvis) {
+        const std::uint32_t vis_mask = static_cast<std::uint32_t>(__ballot(tvis)) & 0xFFFFu;
+        if (vis_mask == 0u) return;
+        const std::uint64_t soff_base = sink_layer_base +
+            static_cast<std::uint64_t>(sid) * sink_elems_slot +
+            static_cast<std::uint64_t>(lo) * sink_elems_tok +
+            static_cast<std::uint64_t>(kv_head) * 128u;
+        f32x8_t scores{};
+        #pragma unroll
+        for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+            f16x8_t kf{};
+            if (tvis) {
+                const std::uint16_t* kp = rkv.k_sink_pool + soff_base + ks * 16u + hi * 4u;
+                const uint2 ka = *reinterpret_cast<const uint2*>(kp);
+                const uint2 kb = *reinterpret_cast<const uint2*>(kp + 8u);
+                kf = __builtin_bit_cast(f16x8_t, make_uint4(ka.x, ka.y, kb.x, kb.y));
+            }
+            scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf, q_frag[ks], scores);
+        }
+        f16x8_t pf;
+        process_softmax_and_pf(scores, tvis ? 1.0f : 0.0f, tvis ? 1.0f : 0.0f, vis_mask, pf);
+        #pragma unroll
+        for (std::uint32_t h = 0u; h < 2u; ++h) {
+            if (tvis) {
+                const std::uint16_t* vp = rkv.v_sink_pool + soff_base + h * 64u + hi * 32u;
+                #pragma unroll
+                for (std::uint32_t di = 0u; di < 32u; ++di) {
+                    s.v_lds[wave][hi * 32u + di][lo] = static_cast<short>(vp[di]);
+                }
+            } else {
+                #pragma unroll
+                for (std::uint32_t di = 0u; di < 32u; ++di) {
+                    s.v_lds[wave][hi * 32u + di][lo] = 0;
+                }
+            }
+            mcu_wave_lds_fence();
+            #pragma unroll
+            for (std::uint32_t ns = 0u; ns < 4u; ++ns) {
+                const short* vrow = &s.v_lds[wave][ns * 16u + lo][0];
+                const uint2 va = *reinterpret_cast<const uint2*>(vrow + hi * 4u);
+                const uint2 vb = *reinterpret_cast<const uint2*>(vrow + hi * 4u + 8u);
+                const f16x8_t vf = __builtin_bit_cast(f16x8_t, make_uint4(va.x, va.y, vb.x, vb.y));
+                o_acc[h * 4u + ns] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf, pf, o_acc[h * 4u + ns]);
+            }
+            mcu_wave_lds_fence();
+        }
+    };
+
+    for (std::uint32_t pg = pg_begin + wave; pg < pg_end; pg += 4u) {
+        const std::uint32_t phys = is_swa
+            ? (slot * d.swa_ring_pages + (pg % d.swa_ring_pages))
+            : ((pg < d.table.block_table_stride) ? static_cast<std::uint32_t>(table[pg]) : UINT32_MAX);
+        if (phys >= rkv.num_pages) {
+            if (lane == 0u && d.error_word != nullptr) atomicOr(d.error_word, 1u);
+            continue;
+        }
+        const std::uint32_t page_start = pg << 4u;
+        const std::uint32_t pos = page_start + lo;
+        bool tvis = false;
+        if (!has_tree) {
+            tvis = (pos >= min_pos) && (pos < visible);
+        } else if (pos >= min_pos) {
+            if (pos < cend) {
+                tvis = true;
+            } else {
+                for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
+                    if (d.tree_anc_positions[ai] == pos) {
+                        tvis = true;
+                        break;
+                    }
+                }
+            }
+        }
+        const std::uint32_t sid =
+            (rkv.format.sink_tokens > 0u && page_start < rkv.format.sink_tokens &&
+             rkv.page_sink_ids != nullptr && rkv.sink_slots > 0u &&
+             rkv.k_sink_pool != nullptr && rkv.v_sink_pool != nullptr)
+                ? rkv.page_sink_ids[phys]
+                : 0xFFFFFFFFu;
+        if (sid < rkv.sink_slots) {
+            process_sink_page(sid, tvis);
+        } else {
+            const bool is_host =
+                (rkv.k_host_pool != nullptr && rkv.v_host_pool != nullptr && phys >= vram_pages);
+            const std::uint32_t local_phys = is_host ? (phys - vram_pages) : phys;
+            const std::uint64_t page_vec = (is_host ? host_layer_vec_base : layer_vec_base) +
+                static_cast<std::uint64_t>(local_phys) * 16u * kMuseMcuKvHeads + kv_head;
+            const std::uint8_t* k_base_page =
+                (is_host ? rkv.k_host_pool : rkv.k_pool) + page_vec * kKSlotBytes;
+            const std::uint8_t* v_base_page =
+                (is_host ? rkv.v_host_pool : rkv.v_pool) + page_vec * kVSlotBytes;
+            process_quant_page(k_base_page, v_base_page, tvis);
+        }
+    }
+
+    const float m_log2 = (l_run > 0.0f && m_run > -1e29f) ? m_run : -1e30f;
+    if (hi == 0u) {
+        s_m[wave][lo] = m_log2;
+        s_l[wave][lo] = l_run;
+    }
+    __syncthreads();
+
+    float m_g = -1e30f;
+    #pragma unroll
+    for (std::uint32_t widx = 0u; widx < 4u; ++widx) {
+        if (s_l[widx][lo] > 0.0f && s_m[widx][lo] > -1e29f) {
+            m_g = fmaxf(m_g, s_m[widx][lo]);
+        }
+    }
+    const float w_self = (l_run > 0.0f && m_g > -1e29f)
+        ? device::fast_exp2_f32(m_log2 - m_g)
+        : 0.0f;
+
+    if (wave == 0u && hi == 0u) {
+        float l_g = 0.0f;
+        #pragma unroll
+        for (std::uint32_t widx = 0u; widx < 4u; ++widx) {
+            if (s_l[widx][lo] > 0.0f && s_m[widx][lo] > -1e29f) {
+                l_g += s_l[widx][lo] * device::fast_exp2_f32(s_m[widx][lo] - m_g);
+            }
+        }
+        const std::uint32_t global_qh = kv_head * kMuseMcuQPerKv + lo;
+        const std::uint32_t part_idx = (row * kMuseMcuQHeads + global_qh) * splits + split;
+        w.attn_m_part[part_idx] = (l_g > 0.0f) ? m_g : -1e30f;
+        w.attn_l_part[part_idx] = l_g;
+    }
+
+    #pragma unroll
+    for (std::uint32_t ns = 0u; ns < 8u; ++ns) {
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            s.merge[wave][lo][hi * 8u + e] = o_acc[ns][e] * w_self;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (std::uint32_t pass = 0u; pass < 2u; ++pass) {
+            const std::uint32_t idx = tid + pass * 128u;
+            const std::uint32_t q_local = idx >> 4u;
+            const std::uint32_t d_in_16 = idx & 15u;
+            const float total = s.merge[0][q_local][d_in_16] +
+                                s.merge[1][q_local][d_in_16] +
+                                s.merge[2][q_local][d_in_16] +
+                                s.merge[3][q_local][d_in_16];
+            const std::uint32_t global_qh = kv_head * kMuseMcuQPerKv + q_local;
+            const std::uint32_t part_idx = (row * kMuseMcuQHeads + global_qh) * splits + split;
+            w.attn_out_part[part_idx][ns * 16u + d_in_16] = total;
+        }
+        __syncthreads();
+    }
+}
+
+template <std::uint32_t kKBits>
+__device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
+    using shelf::kernel::detail::rotg4::kG4F16;
+    using shelf::kernel::detail::rotg4::kG5F16;
+    using shelf::kernel::detail::rotg4::kM4OddF16;
+    using shelf::kernel::detail::rotg4::load_rotg4_hdr;
+    using shelf::kernel::detail::rotg4::make_rg_scale_f16;
+    using shelf::kernel::detail::rotg4::unpack_rotg4_eff_svec;
+    using shelf::kernel::detail::rotg4::unpack_rotg4_mode;
+    using shelf::kernel::detail::rotg4::unpack_rotg4_rg;
+
+    const MuseMcuDynamicArgs& d = *na->dyn;
+    MuseMcuWorkspace& w = *d.workspace;
+    const MuseGlimmerLayerDesc& l = d.layers[na->layer_idx];
+    const bool is_swa = (l.sliding_window != 0u && d.swa_ring_pages > 0u);
+    const std::uint32_t splits = (l.sliding_window != 0u) ? d.attn_splits_swa : d.attn_splits_global;
+    if (splits == 0u || d.verify_group_count == 0u) return;
+
+    const std::uint32_t b = blockIdx.x;
+    const std::uint32_t split = b % splits;
+    const std::uint32_t rem = b / splits;
+    const std::uint32_t kv_head = rem & 1u;
+    const std::uint32_t grp = rem >> 1u;
+    if (grp >= d.verify_group_count) return;
+
+    const std::uint32_t row_begin = static_cast<std::uint32_t>(d.verify_group_row_begin[grp]);
+    const std::uint32_t row_count = static_cast<std::uint32_t>(d.verify_group_row_count[grp]);
+    if (row_count == 0u || row_begin >= d.rows) return;
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+    const std::uint32_t col = lane & 15u;
+    const std::uint32_t hi = lane >> 4u;
+
+    const bool active_wave = (wave < row_count) && ((row_begin + wave) < d.rows);
+    const std::uint32_t row = active_wave ? (row_begin + wave) : row_begin;
+    const std::uint32_t global_qh = kv_head * kMuseMcuQPerKv + col;
+
+    const std::uint32_t slot = d.slots[row_begin];
+    const state::PagedKVPoolRotG4View& rkv = is_swa ? d.swa_kv_rotg4 : d.kv_rotg4;
+    if (!is_swa && slot >= d.table.max_sequences) {
+        if (tid == 0u && d.error_word != nullptr) atomicOr(d.error_word, 1u);
+        return;
+    }
+    const std::uint32_t* table = is_swa
+        ? nullptr
+        : (d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride);
+
+    std::uint32_t min_row_pos = d.positions[row_begin];
+    std::uint32_t max_row_pos = min_row_pos;
+    for (std::uint32_t r = 1u; r < row_count; ++r) {
+        if ((row_begin + r) >= d.rows) break;
+        const std::uint32_t rp = d.positions[row_begin + r];
+        if (rp < min_row_pos) min_row_pos = rp;
+        if (rp > max_row_pos) max_row_pos = rp;
+    }
+
+    const std::uint32_t group_max_visible = max_row_pos + 1u;
+    const std::uint32_t group_min_pos =
+        (l.sliding_window != 0u && (min_row_pos + 1u) > l.sliding_window)
+            ? ((min_row_pos + 1u) - l.sliding_window)
+            : 0u;
+    const std::uint32_t page_count = (group_max_visible + 15u) >> 4u;
+    const std::uint32_t min_page = group_min_pos >> 4u;
+    const std::uint32_t active_pages = (page_count > min_page) ? (page_count - min_page) : 0u;
+    const std::uint32_t pages_per_split = (active_pages + splits - 1u) / splits;
+    const std::uint32_t pg_begin = min_page + split * pages_per_split;
+    const std::uint32_t pg_end_raw = pg_begin + pages_per_split;
+    const std::uint32_t pg_end = (pg_end_raw < page_count) ? pg_end_raw : page_count;
+
+    if (pg_begin >= pg_end) {
+        if (active_wave && hi == 0u) {
+            const std::uint32_t part_idx = (row * kMuseMcuQHeads + global_qh) * splits + split;
+            w.attn_m_part[part_idx] = -1e30f;
+            w.attn_l_part[part_idx] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ short keys[16][136];
+    __shared__ short values[128][20];
+    __shared__ float key_scale[16];
+    __shared__ float value_scale[16];
+
+    const std::uint32_t row_pos = d.positions[row];
+    const std::uint32_t visible = row_pos + 1u;
+    const std::uint32_t row_min_pos =
+        (l.sliding_window != 0u && visible > l.sliding_window) ? (visible - l.sliding_window) : 0u;
+    const bool has_tree =
+        (d.has_tree_mask != 0u && d.tree_anc_offsets != nullptr && d.tree_anc_positions != nullptr);
+    const std::uint32_t cend =
+        (d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[row] : d.tree_committed_end;
+    const std::uint32_t anc_beg = has_tree ? d.tree_anc_offsets[row] : 0u;
+    const std::uint32_t anc_end = has_tree ? d.tree_anc_offsets[row + 1u] : 0u;
+
+    f16x8_t q_frag[8];
+    f32x8_t o_acc[8]{};
+    if (active_wave) {
+        const float* q_ptr = &w.q_rot[row][global_qh * kMuseMcuHeadDim];
+        #pragma unroll
+        for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+            const std::uint32_t d_base = ks * 16u + hi * 4u;
+            const float4 qa = *reinterpret_cast<const float4*>(q_ptr + d_base);
+            const float4 qb = *reinterpret_cast<const float4*>(q_ptr + d_base + 8u);
+            q_frag[ks][0] = static_cast<_Float16>(qa.x);
+            q_frag[ks][1] = static_cast<_Float16>(qa.y);
+            q_frag[ks][2] = static_cast<_Float16>(qa.z);
+            q_frag[ks][3] = static_cast<_Float16>(qa.w);
+            q_frag[ks][4] = static_cast<_Float16>(qb.x);
+            q_frag[ks][5] = static_cast<_Float16>(qb.y);
+            q_frag[ks][6] = static_cast<_Float16>(qb.z);
+            q_frag[ks][7] = static_cast<_Float16>(qb.w);
+        }
+    }
+
+    const std::uint32_t lut5_u32 = (kKBits == 5u) ? vector_live(static_cast<std::uint32_t>(kG5F16[lane])) : 0u;
+    const std::uint32_t lut4_u32 = vector_live(static_cast<std::uint32_t>((lane < 16u) ? kG4F16[lane] : kM4OddF16[lane - 16u]));
+    const int lut5_reg = static_cast<int>(lut5_u32);
+    const int lut4_reg = static_cast<int>(lut4_u32);
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    const float scale_log2e = d.sm_scale * kLog2E;
+    const std::uint32_t vram_pages = (rkv.vram_num_pages != 0u) ? rkv.vram_num_pages : rkv.num_pages;
+    const std::uint64_t vecs_per_layer = static_cast<std::uint64_t>(vram_pages) * 16u * kMuseMcuKvHeads;
+    const std::uint64_t layer_vec_base = static_cast<std::uint64_t>(l.kv_layer_index) * vecs_per_layer;
+    const std::uint64_t host_vecs_per_layer = static_cast<std::uint64_t>(rkv.host_num_pages) * 16u * kMuseMcuKvHeads;
+    const std::uint64_t host_layer_vec_base = static_cast<std::uint64_t>(l.kv_layer_index) * host_vecs_per_layer;
+    const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kMuseMcuKvHeads) * 128u;
+    const std::uint64_t sink_elems_slot = static_cast<std::uint64_t>(rkv.sink_slot_tokens) * sink_elems_tok;
+    const std::uint64_t sink_elems_layer = static_cast<std::uint64_t>(rkv.sink_slots) * sink_elems_slot;
+    const std::uint64_t sink_layer_base = static_cast<std::uint64_t>(l.kv_layer_index) * sink_elems_layer;
+
+    constexpr std::uint32_t kKSlotBytes = (kKBits == 5u) ? 88u : 72u;
+    constexpr std::uint32_t kVSlotBytes = 72u;
+
+    const std::uint32_t load_tok = tid >> 4u;
+    const std::uint32_t load_dim = (tid & 15u) * 8u;
+    const std::uint32_t load_g = load_dim >> 5u;
+
+    for (std::uint32_t pg = pg_begin; pg < pg_end; ++pg) {
+        const std::uint32_t phys = is_swa
+            ? (slot * d.swa_ring_pages + (pg % d.swa_ring_pages))
+            : ((pg < d.table.block_table_stride) ? static_cast<std::uint32_t>(table[pg]) : UINT32_MAX);
+        if (phys >= rkv.num_pages) {
+            if (tid == 0u && d.error_word != nullptr) atomicOr(d.error_word, 1u);
+            continue;
+        }
+        const std::uint32_t page_start = pg << 4u;
+        const std::uint32_t max_tok_in_pg = max_row_pos - page_start;
+        const std::uint32_t source_tok = (load_tok < max_tok_in_pg) ? load_tok : max_tok_in_pg;
+
+        const std::uint32_t sid =
+            (rkv.format.sink_tokens > 0u && page_start < rkv.format.sink_tokens &&
+             rkv.page_sink_ids != nullptr && rkv.sink_slots > 0u &&
+             rkv.k_sink_pool != nullptr && rkv.v_sink_pool != nullptr)
+                ? rkv.page_sink_ids[phys]
+                : 0xFFFFFFFFu;
+
+        if (sid < rkv.sink_slots) {
+            const std::uint64_t soff =
+                sink_layer_base +
+                static_cast<std::uint64_t>(sid) * sink_elems_slot +
+                static_cast<std::uint64_t>(source_tok) * sink_elems_tok +
+                static_cast<std::uint64_t>(kv_head) * 128u +
+                load_dim;
+            const uint4 ks4 = *reinterpret_cast<const uint4*>(rkv.k_sink_pool + soff);
+            *reinterpret_cast<uint4*>(keys[load_tok] + load_dim) = ks4;
+            short vs8[8];
+            *reinterpret_cast<uint4*>(vs8) = *reinterpret_cast<const uint4*>(rkv.v_sink_pool + soff);
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                values[load_dim + e][load_tok] = vs8[e];
+            }
+            if (load_dim == 0u) {
+                key_scale[load_tok] = scale_log2e;
+                value_scale[load_tok] = 1.0f;
+            }
+        } else {
+            const bool is_host =
+                (rkv.k_host_pool != nullptr && rkv.v_host_pool != nullptr && phys >= vram_pages);
+            const std::uint32_t local_phys = is_host ? (phys - vram_pages) : phys;
+            const std::uint64_t vec = (is_host ? host_layer_vec_base : layer_vec_base) +
+                (static_cast<std::uint64_t>(local_phys) * 16u + source_tok) * kMuseMcuKvHeads + kv_head;
+            {
+                const std::uint8_t* ks =
+                    (is_host ? rkv.k_host_pool : rkv.k_pool) + vec * kKSlotBytes;
+                const std::uint64_t khdr = load_rotg4_hdr(ks, kKSlotBytes);
+                const std::uint32_t kmode = unpack_rotg4_mode(khdr);
+                const _Float16 krg = mcu_bits_to_f16(__half_as_ushort(
+                    make_rg_scale_f16(unpack_rotg4_rg(khdr, load_g), kmode)));
+                const f16x2_t krg2 = {krg, krg};
+                const std::uint32_t kw4 = reinterpret_cast<const std::uint32_t*>(ks)[load_dim >> 3u];
+                short k_out[8];
+                if constexpr (kKBits == 5u) {
+                    const std::uint32_t msb_w = reinterpret_cast<const std::uint32_t*>(ks + 64u)[load_g];
+                    const std::uint32_t msb8 = (msb_w >> (load_dim & 31u)) & 0xFFu;
+                    #pragma unroll
+                    for (std::uint32_t p = 0u; p < 4u; ++p) {
+                        const std::uint32_t c0 = ((kw4 >> (p * 8u)) & 0xFu) | (((msb8 >> (p * 2u)) & 1u) << 4u);
+                        const std::uint32_t c1 = ((kw4 >> (p * 8u + 4u)) & 0xFu) | (((msb8 >> (p * 2u + 1u)) & 1u) << 4u);
+                        const f16x2_t v01 = f16x2_t{mcu_bits_to_f16(mcu_shfl_lut(lut5_reg, c0)),
+                                                    mcu_bits_to_f16(mcu_shfl_lut(lut5_reg, c1))} * krg2;
+                        const _Float16 v0 = v01[0];
+                        const _Float16 v1 = v01[1];
+                        k_out[p * 2u] = __builtin_bit_cast(short, v0);
+                        k_out[p * 2u + 1u] = __builtin_bit_cast(short, v1);
+                    }
+                } else {
+                    const std::uint32_t kmode_off = kmode << 4u;
+                    #pragma unroll
+                    for (std::uint32_t p = 0u; p < 4u; ++p) {
+                        const std::uint32_t c0 = ((kw4 >> (p * 8u)) & 0xFu) | kmode_off;
+                        const std::uint32_t c1 = ((kw4 >> (p * 8u + 4u)) & 0xFu) | kmode_off;
+                        const f16x2_t v01 = f16x2_t{mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c0)),
+                                                    mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c1))} * krg2;
+                        const _Float16 v0 = v01[0];
+                        const _Float16 v1 = v01[1];
+                        k_out[p * 2u] = __builtin_bit_cast(short, v0);
+                        k_out[p * 2u + 1u] = __builtin_bit_cast(short, v1);
+                    }
+                }
+                __builtin_memcpy(keys[load_tok] + load_dim, k_out, 16u);
+                if (load_dim == 0u) {
+                    key_scale[load_tok] = unpack_rotg4_eff_svec(khdr) * scale_log2e;
+                }
+            }
+            {
+                const std::uint8_t* vs =
+                    (is_host ? rkv.v_host_pool : rkv.v_pool) + vec * kVSlotBytes;
+                const std::uint64_t vhdr = load_rotg4_hdr(vs, kVSlotBytes);
+                const std::uint32_t vmode = unpack_rotg4_mode(vhdr);
+                const _Float16 vrg = mcu_bits_to_f16(__half_as_ushort(
+                    make_rg_scale_f16(unpack_rotg4_rg(vhdr, load_g), vmode)));
+                const f16x2_t vrg2 = {vrg, vrg};
+                const std::uint32_t vw4 = reinterpret_cast<const std::uint32_t*>(vs)[load_dim >> 3u];
+                const std::uint32_t vmode_off = vmode << 4u;
+                #pragma unroll
+                for (std::uint32_t p = 0u; p < 4u; ++p) {
+                    const std::uint32_t c0 = ((vw4 >> (p * 8u)) & 0xFu) | vmode_off;
+                    const std::uint32_t c1 = ((vw4 >> (p * 8u + 4u)) & 0xFu) | vmode_off;
+                    const f16x2_t v01 = f16x2_t{mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c0)),
+                                                mcu_bits_to_f16(mcu_shfl_lut(lut4_reg, c1))} * vrg2;
+                    const _Float16 v0 = v01[0];
+                    const _Float16 v1 = v01[1];
+                    values[load_dim + p * 2u][load_tok] = __builtin_bit_cast(short, v0);
+                    values[load_dim + p * 2u + 1u][load_tok] = __builtin_bit_cast(short, v1);
+                }
+                if (load_dim == 0u) {
+                    value_scale[load_tok] = unpack_rotg4_eff_svec(vhdr);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (active_wave) {
+            f32x8_t scores{};
+            #pragma unroll
+            for (std::uint32_t ks = 0u; ks < 8u; ++ks) {
+                const short* krow = &keys[col][ks * 16u];
+                const uint2 ka = *reinterpret_cast<const uint2*>(krow + hi * 4u);
+                const uint2 kb = *reinterpret_cast<const uint2*>(krow + hi * 4u + 8u);
+                const f16x8_t kf = __builtin_bit_cast(f16x8_t, make_uint4(ka.x, ka.y, kb.x, kb.y));
+                scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kf, q_frag[ks], scores);
+            }
+
+            const bool check_tree = has_tree && (page_start + 15u >= cend);
+            float m_tile = -1e30f;
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                const std::uint32_t t = hi * 8u + e;
+                const std::uint32_t pos = page_start + t;
+                bool tok_ok = false;
+                if (pos >= row_min_pos) {
+                    if (!check_tree) {
+                        tok_ok = has_tree ? (pos < cend) : (pos < visible);
+                    } else if (pos < cend) {
+                        tok_ok = true;
+                    } else {
+                        for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
+                            if (d.tree_anc_positions[ai] == pos) {
+                                tok_ok = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                scores[e] = tok_ok ? (scores[e] * key_scale[t]) : -1e30f;
+                m_tile = fmaxf(m_tile, scores[e]);
+            }
+            m_tile = fmaxf(m_tile, __shfl_xor(m_tile, 16, 32));
+
+            const float m_new = fmaxf(m_run, m_tile);
+            const float alpha = (m_run > -1e29f)
+                ? ((m_tile > -1e29f) ? ((m_new == m_run) ? 1.0f : device::fast_exp2_f32(m_run - m_new)) : 1.0f)
+                : 0.0f;
+
+            float l_sub = 0.0f;
+            short p_h[8];
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 8u; ++e) {
+                const std::uint32_t t = hi * 8u + e;
+                const float p = (scores[e] > -1e29f) ? device::fast_exp2_f32(scores[e] - m_new) : 0.0f;
+                l_sub += p;
+                p_h[e] = __builtin_bit_cast(short, static_cast<_Float16>(p * value_scale[t]));
+            }
+            const float l_tile = l_sub + __shfl_xor(l_sub, 16, 32);
+            l_run = l_run * alpha + l_tile;
+            m_run = m_new;
+
+            f16x8_t pf;
+            #pragma unroll
+            for (std::uint32_t e = 0u; e < 4u; ++e) {
+                const int other = __shfl_xor(static_cast<int>(hi != 0u ? p_h[e] : p_h[e + 4u]), 16, 32);
+                pf[e] = __builtin_bit_cast(_Float16, static_cast<short>(hi != 0u ? other : p_h[e]));
+                pf[4u + e] = __builtin_bit_cast(_Float16, static_cast<short>(hi != 0u ? p_h[e + 4u] : other));
+            }
+
+            #pragma unroll
+            for (std::uint32_t ns = 0u; ns < 8u; ++ns) {
+                const short* vrow = &values[ns * 16u + col][0];
+                const uint2 va = *reinterpret_cast<const uint2*>(vrow + hi * 4u);
+                const uint2 vb = *reinterpret_cast<const uint2*>(vrow + hi * 4u + 8u);
+                const f16x8_t vf = __builtin_bit_cast(f16x8_t, make_uint4(va.x, va.y, vb.x, vb.y));
+                o_acc[ns] *= alpha;
+                o_acc[ns] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf, pf, o_acc[ns]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!active_wave) return;
+    const std::uint32_t part_idx = (row * kMuseMcuQHeads + global_qh) * splits + split;
+    if (hi == 0u) {
+        w.attn_m_part[part_idx] = (l_run > 0.0f && m_run > -1e29f) ? m_run : -1e30f;
+        w.attn_l_part[part_idx] = l_run;
+    }
+    #pragma unroll
+    for (std::uint32_t ns = 0u; ns < 8u; ++ns) {
+        float* dst = &w.attn_out_part[part_idx][ns * 16u + hi * 8u];
+        *reinterpret_cast<float4*>(dst) = make_float4(o_acc[ns][0], o_acc[ns][1], o_acc[ns][2], o_acc[ns][3]);
+        *reinterpret_cast<float4*>(dst + 4u) = make_float4(o_acc[ns][4], o_acc[ns][5], o_acc[ns][6], o_acc[ns][7]);
+    }
+}
+
+__device__ void attn_split_bf16_impl(const MuseMcuLayerNodeArgs* na) {
+    const MuseMcuDynamicArgs& d = *na->dyn;
+    MuseMcuWorkspace& w = *d.workspace;
+    const std::uint32_t rows = d.rows;
+    const std::uint32_t lidx = na->layer_idx;
+    const MuseGlimmerLayerDesc& l = d.layers[lidx];
+    const std::uint32_t splits = (l.sliding_window != 0u) ? d.attn_splits_swa : d.attn_splits_global;
+    if (splits == 0u) return;
+
     const std::uint32_t b = blockIdx.x;
     const std::uint32_t t = threadIdx.x;
     const std::uint32_t wave = t >> 5u;
     const std::uint32_t lane = t & 31u;
 
-    constexpr std::uint32_t kBaseBlocks = 2u * 2u * kMuseMcuAttnSplits;
-    const std::uint32_t m_half = b / kBaseBlocks;
-    const std::uint32_t b_loc = b - m_half * kBaseBlocks;
-    const std::uint32_t m_base = m_half * kMuseMcuAttnRowChunk;
-    if (m_base >= rows) return;
-    const std::uint32_t local_rows = min(rows - m_base, kMuseMcuAttnRowChunk);
+    const std::uint32_t split = b % splits;
+    const std::uint32_t rem0 = b / splits;
+    const std::uint32_t q_half = rem0 & 1u;
+    const std::uint32_t rem1 = rem0 >> 1u;
+    const std::uint32_t kvh = rem1 & 1u;
+    const std::uint32_t m = rem1 >> 1u;
+    if (m >= rows) return;
 
-    const std::uint32_t kvh = b_loc / (2u * kMuseMcuAttnSplits);
-    const std::uint32_t rem = b_loc - kvh * (2u * kMuseMcuAttnSplits);
-    const std::uint32_t q_half = rem / kMuseMcuAttnSplits;
-    const std::uint32_t split = rem - q_half * kMuseMcuAttnSplits;
     const std::uint32_t qh = kvh * kMuseMcuQPerKv + q_half * 8u + wave;
+    const std::uint32_t part_idx = (m * kMuseMcuQHeads + qh) * splits + split;
 
-    std::uint32_t min_pos_any = 0u;
-    std::uint32_t max_vis_tokens = 0u;
-    load_attn_minmax(d, l, rows, min_pos_any, max_vis_tokens);
+    const std::uint32_t pm = static_cast<std::uint32_t>(d.positions[m]);
+    const std::uint32_t rmin =
+        (l.sliding_window > 0u && pm >= l.sliding_window) ? (pm - l.sliding_window + 1u) : 0u;
+    const bool has_tree = (d.has_tree_mask != 0u);
+    std::uint32_t max_vis_tokens = pm + 1u;
+    std::uint32_t cend = 0u;
+    std::uint32_t anc_beg = 0u;
+    std::uint32_t anc_end = 0u;
+    if (has_tree) {
+        cend = (d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[m] : d.tree_committed_end;
+        anc_beg = d.tree_anc_offsets[m];
+        anc_end = d.tree_anc_offsets[m + 1u];
+        max_vis_tokens = cend;
+        for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
+            const std::uint32_t av = d.tree_anc_positions[ai] + 1u;
+            if (av > max_vis_tokens) max_vis_tokens = av;
+        }
+    }
+
     const std::uint32_t total_vis_pages = (max_vis_tokens + kPageTokens - 1u) / kPageTokens;
-    const std::uint32_t first_page = min_pos_any / kPageTokens;
-    const std::uint32_t vis_pages_span = total_vis_pages - first_page;
+    const std::uint32_t first_page = rmin / kPageTokens;
+    const std::uint32_t vis_pages_span =
+        (total_vis_pages > first_page) ? (total_vis_pages - first_page) : 0u;
 
-    const std::uint32_t slot = static_cast<std::uint32_t>(d.slots[0]);
+    if (split >= vis_pages_span) {
+        if (lane == 0u) {
+            w.attn_m_part[part_idx] = -1e30f;
+            w.attn_l_part[part_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const std::uint32_t slot = static_cast<std::uint32_t>(d.slots[m]);
     const bool is_swa = (l.swa_layer_index != UINT32_MAX) && (d.swa_ring_pages > 0u);
     const std::uint32_t* table =
         d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride;
-    const auto& rkv = is_swa ? d.swa_kv_rotg4 : d.kv_rotg4;
     const auto& bkv = is_swa ? d.swa_kv_bf16 : d.kv_bf16;
-    const std::uint32_t max_pages = kIsRotG4 ? rkv.num_pages : bkv.num_pages;
+    const std::uint32_t max_pages = bkv.num_pages;
 
     __shared__ float k_lds[kPageTokens][kMuseMcuHeadDim];
     __shared__ float v_lds[kPageTokens][kMuseMcuHeadDim];
 
     const std::uint32_t d0 = lane * 4u;
     const float sm_scale_log2 = d.sm_scale * kLog2E;
-    if (split >= vis_pages_span) {
-        if (lane == 0u) {
-            for (std::uint32_t lm = 0u; lm < local_rows; ++lm) {
-                const std::uint32_t m = m_base + lm;
-                w.attn_m_part[m][qh][split] = -1e30f;
-                w.attn_l_part[m][qh][split] = 0.0f;
-            }
-        }
-        return;
-    }
+    float qv[4];
+    load_q_row<false>(w, m, qh, d0, qv);
 
-    float ov[kMuseMcuAttnRowChunk][4];
-    float m_cur[kMuseMcuAttnRowChunk];
-    float l_cur[kMuseMcuAttnRowChunk];
-    #pragma unroll
-    for (std::uint32_t lm = 0u; lm < kMuseMcuAttnRowChunk; ++lm) {
-        m_cur[lm] = -1e30f;
-        l_cur[lm] = 0.0f;
-        ov[lm][0] = 0.0f;
-        ov[lm][1] = 0.0f;
-        ov[lm][2] = 0.0f;
-        ov[lm][3] = 0.0f;
-    }
-    for (std::uint32_t idx = split; idx < vis_pages_span; idx += kMuseMcuAttnSplits) {
+    float mc = -1e30f;
+    float lc = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    for (std::uint32_t idx = split; idx < vis_pages_span; idx += splits) {
         const std::uint32_t lp = first_page + idx;
         const std::uint32_t phys = is_swa
             ? (slot * d.swa_ring_pages + (lp % d.swa_ring_pages))
-            : static_cast<std::uint32_t>(table[lp]);
+            : ((lp < d.table.block_table_stride) ? static_cast<std::uint32_t>(table[lp]) : UINT32_MAX);
         if (phys >= max_pages) {
             if (t == 0u && d.error_word != nullptr) atomicOr(d.error_word, 1u);
             break;
         }
-        load_page_to_lds<kIsRotG4, kKBits>(
-            rkv, bkv, l.kv_layer_index, phys, lp * kPageTokens, min_pos_any, max_vis_tokens, kvh, k_lds, v_lds);
-        attend_page_regs<kIsRotG4>(
-            d, w, l.sliding_window, qh, lp * kPageTokens, m_base, local_rows,
-            sm_scale_log2, k_lds, v_lds, m_cur, l_cur, ov);
-    }
-    #pragma unroll
-    for (std::uint32_t lm = 0u; lm < kMuseMcuAttnRowChunk; ++lm) {
-        if (lm < local_rows) {
-            const std::uint32_t m = m_base + lm;
-            if (l_cur[lm] > 0.0f) {
-                *reinterpret_cast<float4*>(&w.attn_out_part[m][qh][split][d0]) =
-                    make_float4(ov[lm][0], ov[lm][1], ov[lm][2], ov[lm][3]);
+        const std::uint32_t page_base = lp * kPageTokens;
+        load_bf16_page_to_lds(bkv, l.kv_layer_index, phys, page_base, rmin, max_vis_tokens, kvh, k_lds, v_lds);
+
+        std::uint32_t tree_page_mask = 0xFFFFu;
+        bool page_ok = true;
+        if (has_tree && page_base + kPageTokens > cend) {
+            tree_page_mask = 0u;
+            if (page_base < cend) {
+                const std::uint32_t cnt = cend - page_base;
+                tree_page_mask = (cnt >= kPageTokens) ? 0xFFFFu : ((1u << cnt) - 1u);
             }
-            if (lane == 0u) {
-                w.attn_m_part[m][qh][split] = m_cur[lm];
-                w.attn_l_part[m][qh][split] = l_cur[lm];
+            for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
+                const std::uint32_t ap = d.tree_anc_positions[ai];
+                if (ap >= page_base && ap < page_base + kPageTokens) {
+                    tree_page_mask |= (1u << (ap - page_base));
+                }
+            }
+            page_ok = (tree_page_mask != 0u);
+        }
+        if (page_ok) {
+            for (std::uint32_t tok = 0u; tok < kPageTokens; ++tok) {
+                const std::uint32_t pos = page_base + tok;
+                if (pos < rmin) continue;
+                if (has_tree) {
+                    if ((tree_page_mask & (1u << tok)) == 0u) continue;
+                } else {
+                    if (pos >= max_vis_tokens) continue;
+                }
+                const float4 k4 = *reinterpret_cast<const float4*>(&k_lds[tok][d0]);
+                const float dot = device::wave32_sum(
+                    qv[0] * k4.x + qv[1] * k4.y + qv[2] * k4.z + qv[3] * k4.w);
+                const float sc_log2 = dot * sm_scale_log2;
+                const float m_new = fmaxf(mc, sc_log2);
+                const float alpha = (mc > -1e29f) ? device::fast_exp2_f32(mc - m_new) : 0.0f;
+                const float p = device::fast_exp2_f32(sc_log2 - m_new);
+                lc = lc * alpha + p;
+                const float4 v4 = *reinterpret_cast<const float4*>(&v_lds[tok][d0]);
+                o0 = o0 * alpha + p * v4.x;
+                o1 = o1 * alpha + p * v4.y;
+                o2 = o2 * alpha + p * v4.z;
+                o3 = o3 * alpha + p * v4.w;
+                mc = m_new;
             }
         }
+        __syncthreads();
+    }
+
+    if (lc > 0.0f) {
+        *reinterpret_cast<float4*>(&w.attn_out_part[part_idx][d0]) = make_float4(o0, o1, o2, o3);
+    }
+    if (lane == 0u) {
+        w.attn_m_part[part_idx] = mc;
+        w.attn_l_part[part_idx] = lc;
     }
 }
 
@@ -1062,24 +1754,38 @@ void shelf_muse_mcu_qkv_rot_append_bf16(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
-__global__ __launch_bounds__(256)
+__global__ __launch_bounds__(128)
 void shelf_muse_mcu_attn_split_k5(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    attn_split_impl<true, 5u>(na);
+    attn_split_rotg4_wmma_impl<5u>(na);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+}
+
+__global__ __launch_bounds__(128)
+void shelf_muse_mcu_attn_split_k4(const MuseMcuLayerNodeArgs* na) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
+    attn_split_rotg4_wmma_impl<4u>(na);
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
 __global__ __launch_bounds__(256)
-void shelf_muse_mcu_attn_split_k4(const MuseMcuLayerNodeArgs* na) {
+void shelf_muse_mcu_attn_verify_k5(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    attn_split_impl<true, 4u>(na);
+    attn_verify_rotg4_wmma_impl<5u>(na);
+    ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+}
+
+__global__ __launch_bounds__(256)
+void shelf_muse_mcu_attn_verify_k4(const MuseMcuLayerNodeArgs* na) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
+    attn_verify_rotg4_wmma_impl<4u>(na);
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
 __global__ __launch_bounds__(256)
 void shelf_muse_mcu_attn_split_bf16(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
-    attn_split_impl<false, 4u>(na);
+    attn_split_bf16_impl(na);
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
@@ -1097,19 +1803,22 @@ void shelf_muse_mcu_attn_reduce_gate_q(const MuseMcuLayerNodeArgs* na) {
         const std::uint32_t qh = qblk * 8u + wave;
         const std::uint32_t d0 = lane * 4u;
 
+        const std::uint32_t active_splits =
+            (l.sliding_window != 0u) ? d.attn_splits_swa : d.attn_splits_global;
+        const std::uint32_t part_base = (m * kMuseMcuQHeads + qh) * active_splits;
         float m_max = -1e30f;
-        for (std::uint32_t s = 0u; s < kMuseMcuAttnSplits; ++s) {
-            m_max = fmaxf(m_max, w.attn_m_part[m][qh][s]);
+        for (std::uint32_t s = 0u; s < active_splits; ++s) {
+            m_max = fmaxf(m_max, w.attn_m_part[part_base + s]);
         }
         float sum_l = 0.0f;
         float out_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (std::uint32_t s = 0u; s < kMuseMcuAttnSplits; ++s) {
-            const float ms = w.attn_m_part[m][qh][s];
-            const float ls = w.attn_l_part[m][qh][s];
+        for (std::uint32_t s = 0u; s < active_splits; ++s) {
+            const float ms = w.attn_m_part[part_base + s];
+            const float ls = w.attn_l_part[part_base + s];
             if (ls > 0.0f && ms > -1e29f) {
                 const float sc = (ms == m_max) ? 1.0f : device::fast_exp2_f32(ms - m_max);
                 sum_l += ls * sc;
-                const float4 ov = *reinterpret_cast<const float4*>(&w.attn_out_part[m][qh][s][d0]);
+                const float4 ov = *reinterpret_cast<const float4*>(&w.attn_out_part[part_base + s][d0]);
                 out_v[0] += ov.x * sc;
                 out_v[1] += ov.y * sc;
                 out_v[2] += ov.z * sc;

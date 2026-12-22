@@ -11,13 +11,19 @@ namespace {
 
 bool muse_glimmer_mcu_resident_eligible(
     const ::shelf::execution::HostExecutionContext& ctx) {
+    const bool kv_is_rotg4 =
+        ctx.model_state.kv_dtype == static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::ROTG4);
+    const bool kv_is_bf16 =
+        ctx.model_state.kv_dtype == static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::BF16);
+    if (!kv_is_rotg4 && !kv_is_bf16) return false;
     return muse_glimmer_mcu_env_enabled() &&
            (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
             ctx.role == ::shelf::runtime::ExecutionRole::Verify) &&
            muse_glimmer_mcu_context_eligible(
                ctx.actual_rows,
-               ctx.spec.max_visible_tokens) &&
-           ctx.num_requests == 1u &&
+               ctx.num_requests,
+               ctx.spec.max_visible_tokens,
+               kv_is_rotg4) &&
            ctx.num_prefill_requests == 0u &&
            ctx.mm_embed_count == 0u &&
            !ctx.value_trace;
