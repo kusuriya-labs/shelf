@@ -148,7 +148,7 @@ int main() {
     const auto& p = probe.value();
     if (p.model_class != shelf::models::ModelClass::MuseGlimmer ||
         p.capabilities.family_id != "muse_glimmer" ||
-        p.capabilities.parallel.supports_tp ||
+        !p.capabilities.parallel.supports_tp ||
         !p.capabilities.spec.supports_dflash2 ||
         p.capabilities.spec.dflash2_max_drafts != 15u ||
         p.capabilities.spec.supports_embedded_drafter ||
@@ -186,8 +186,10 @@ int main() {
     if (!shelf::models::validate_model_runtime_options(req, resolved.value()).ok()) return 1;
 
     req.tensor_parallel = 2;
-    if (shelf::models::validate_model_runtime_options(req, resolved.value()).ok()) return 1;
-    if (shelf::models::resolve_auto_parallel_config(wrapped.string(), 2).ok()) return 1;
+    if (!shelf::models::validate_model_runtime_options(req, resolved.value()).ok()) return 1;
+    auto auto_tp2 = shelf::models::resolve_auto_parallel_config(wrapped.string(), 2);
+    if (!auto_tp2.ok() || auto_tp2.value().tensor_parallel != 2u) return 1;
+    if (shelf::models::resolve_auto_parallel_config(wrapped.string(), 3).ok()) return 1;
 
     const fs::path text_only = root / "text_only";
     fs::create_directories(text_only);

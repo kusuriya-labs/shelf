@@ -60,6 +60,173 @@ __device__ __forceinline__ bf16_t to_bf16(float v) {
     return bf16_t{f32_to_bf16_rne_device(v)};
 }
 
+__device__ __forceinline__ std::uint32_t muse_p2p_ld32_sys(const std::uint32_t* p) noexcept {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    std::uint32_t v;
+    asm volatile("global_load_b32 %0, %1, off scope:SCOPE_SYS\n\ts_wait_loadcnt 0"
+                 : "=v"(v) : "v"(p) : "memory");
+    return v;
+#else
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
+}
+
+__device__ __forceinline__ void muse_p2p_st32_sys(std::uint32_t* p, std::uint32_t v) noexcept {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    asm volatile("global_store_b32 %0, %1, off scope:SCOPE_SYS"
+                 :: "v"(p), "v"(v) : "memory");
+#else
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
+}
+
+__device__ __forceinline__ void muse_p2p_st128_sys(uint4* p, uint4 v) noexcept {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    typedef std::uint32_t u32x4 __attribute__((ext_vector_type(4)));
+    u32x4 vv = {v.x, v.y, v.z, v.w};
+    asm volatile("global_store_b128 %0, %1, off scope:SCOPE_SYS" :: "v"(p), "v"(vv) : "memory");
+#else
+    auto* q = reinterpret_cast<std::uint64_t*>(p);
+    __hip_atomic_store(q, static_cast<std::uint64_t>(v.x) | (static_cast<std::uint64_t>(v.y) << 32u),
+                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(q + 1, static_cast<std::uint64_t>(v.z) | (static_cast<std::uint64_t>(v.w) << 32u),
+                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
+}
+
+__device__ __forceinline__ uint4 muse_p2p_ld128_sys(const uint4* p) noexcept {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    typedef std::uint32_t u32x4 __attribute__((ext_vector_type(4)));
+    u32x4 vv;
+    asm volatile("global_load_b128 %0, %1, off scope:SCOPE_SYS\n\ts_wait_loadcnt 0"
+                 : "=v"(vv) : "v"(p) : "memory");
+    return make_uint4(vv[0], vv[1], vv[2], vv[3]);
+#else
+    const auto* q = reinterpret_cast<const std::uint64_t*>(p);
+    const std::uint64_t lo = __hip_atomic_load(q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const std::uint64_t hi = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return make_uint4(
+        static_cast<std::uint32_t>(lo),
+        static_cast<std::uint32_t>(lo >> 32u),
+        static_cast<std::uint32_t>(hi),
+        static_cast<std::uint32_t>(hi >> 32u));
+#endif
+}
+
+__device__ __forceinline__ void muse_p2p_wait_stores() noexcept {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12__)
+    asm volatile("s_wait_storecnt 0" ::: "memory");
+#else
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+#endif
+}
+
+__device__ __forceinline__ void muse_p2p_ll_send(
+    uint4* peer_w, std::uint32_t* peer_m, std::uint32_t k, uint4 v) noexcept {
+    const std::uint32_t e0 = ::shelf::runtime::p2p_ll_encode_word(v.x);
+    const std::uint32_t e1 = ::shelf::runtime::p2p_ll_encode_word(v.y);
+    const std::uint32_t e2 = ::shelf::runtime::p2p_ll_encode_word(v.z);
+    const std::uint32_t e3 = ::shelf::runtime::p2p_ll_encode_word(v.w);
+    const std::uint32_t z = ::shelf::runtime::p2p_zero_lane_mask(e0, e1, e2, e3);
+    if (z == 0u) {
+        muse_p2p_st128_sys(peer_w + k, make_uint4(e0, e1, e2, e3));
+    } else {
+        auto* dst = reinterpret_cast<std::uint32_t*>(peer_w + k);
+        if (e0) muse_p2p_st32_sys(dst, e0);
+        if (e1) muse_p2p_st32_sys(dst + 1, e1);
+        if (e2) muse_p2p_st32_sys(dst + 2, e2);
+        if (e3) muse_p2p_st32_sys(dst + 3, e3);
+        muse_p2p_st32_sys(peer_m + k, ::shelf::runtime::p2p_ll_mask_word(z));
+    }
+}
+
+__device__ __forceinline__ uint4 muse_p2p_ll_recv(
+    std::uint32_t* fg_aborted, std::uint32_t* error_word,
+    uint4* my_w, std::uint32_t* my_m, std::uint32_t k) noexcept {
+    uint4 w = make_uint4(0u, 0u, 0u, 0u);
+    constexpr std::uint32_t kWatchdogTicks = 500000000u;
+    std::uint32_t start_ts = 0u;
+    bool used_mask = false;
+    for (std::uint32_t spins = 1u;; ++spins) {
+        w = muse_p2p_ld128_sys(my_w + k);
+        const std::uint32_t zl = ::shelf::runtime::p2p_zero_lane_mask(w.x, w.y, w.z, w.w);
+        if (zl == 0u) break;
+        const std::uint32_t m = muse_p2p_ld32_sys(my_m + k);
+        if (::shelf::runtime::p2p_ll_is_complete(w.x, w.y, w.z, w.w, m, used_mask)) {
+            break;
+        }
+        if ((spins & 255u) == 0u) {
+            bool timed_out = false;
+            const std::uint32_t now_ts = static_cast<std::uint32_t>(wall_clock64());
+            if (spins == 256u) {
+                start_ts = now_ts;
+            } else if (static_cast<std::uint32_t>(now_ts - start_ts) >= kWatchdogTicks) {
+                timed_out = true;
+            }
+            if (timed_out || (fg_aborted != nullptr && muse_p2p_ld32_sys(fg_aborted) != 0u)) {
+                if (timed_out && fg_aborted != nullptr) {
+                    muse_p2p_st32_sys(fg_aborted, 1u);
+                }
+                if (error_word != nullptr) {
+                    muse_p2p_st32_sys(error_word, 2u);
+                }
+                return make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    }
+    muse_p2p_st128_sys(my_w + k, make_uint4(0u, 0u, 0u, 0u));
+    if (used_mask) {
+        muse_p2p_st32_sys(my_m + k, 0u);
+    }
+    return make_uint4(::shelf::runtime::p2p_ll_decode_word(w.x),
+                      ::shelf::runtime::p2p_ll_decode_word(w.y),
+                      ::shelf::runtime::p2p_ll_decode_word(w.z),
+                      ::shelf::runtime::p2p_ll_decode_word(w.w));
+}
+
+__device__ __forceinline__ std::uint32_t muse_bf16x2_add(std::uint32_t a, std::uint32_t b) noexcept {
+    const float lo = bf16_bits_to_f32(static_cast<std::uint16_t>(a & 0xFFFFu)) +
+                     bf16_bits_to_f32(static_cast<std::uint16_t>(b & 0xFFFFu));
+    const float hi = bf16_bits_to_f32(static_cast<std::uint16_t>(a >> 16u)) +
+                     bf16_bits_to_f32(static_cast<std::uint16_t>(b >> 16u));
+    return static_cast<std::uint32_t>(to_bf16(lo).data) |
+           (static_cast<std::uint32_t>(to_bf16(hi).data) << 16u);
+}
+
+__device__ __forceinline__ void muse_tp2_allreduce_s_norm_cta(
+    const MuseMcuDynamicArgs& d,
+    bf16_t* s_norm,
+    std::uint32_t m,
+    std::uint32_t barrier_idx) noexcept {
+    const std::uint32_t t = threadIdx.x;
+    const std::uint32_t slot = barrier_idx & 1u;
+    const std::size_t slot_off =
+        (static_cast<std::size_t>(slot) * kMuseMcuMaxRows + m) * kMuseMcuTpSlotStrideBytes;
+    auto* peer_base = static_cast<std::uint8_t*>(d.tp_peer_inbox) + slot_off;
+    auto* my_base = static_cast<std::uint8_t*>(d.tp_my_inbox) + slot_off;
+    auto* peer_w = reinterpret_cast<uint4*>(peer_base);
+    auto* peer_m = reinterpret_cast<std::uint32_t*>(peer_base + kMuseMcuTpRowPayloadBytes);
+    auto* my_w = reinterpret_cast<uint4*>(my_base);
+    auto* my_m = reinterpret_cast<std::uint32_t*>(my_base + kMuseMcuTpRowPayloadBytes);
+
+    constexpr std::uint32_t kVecs = kMuseMcuTpRowPayloadBytes >> 4u;
+    auto* s_norm4 = reinterpret_cast<uint4*>(s_norm);
+    for (std::uint32_t i = t; i < kVecs; i += 512u) {
+        muse_p2p_ll_send(peer_w, peer_m, i, s_norm4[i]);
+    }
+    for (std::uint32_t i = t; i < kVecs; i += 512u) {
+        const uint4 a = s_norm4[i];
+        const uint4 b = muse_p2p_ll_recv(d.tp_aborted, d.error_word, my_w, my_m, i);
+        s_norm4[i] = make_uint4(
+            muse_bf16x2_add(a.x, b.x),
+            muse_bf16x2_add(a.y, b.y),
+            muse_bf16x2_add(a.z, b.z),
+            muse_bf16x2_add(a.w, b.w));
+    }
+    muse_p2p_wait_stores();
+    __syncthreads();
+}
+
 __device__ __forceinline__ void quant_group_warp(
     const bf16_t* in,
     const std::uint16_t* suh,
@@ -210,7 +377,8 @@ __device__ __forceinline__ void weightless_norm_rope_head_warp(
 template <std::uint32_t kKBits>
 __device__ __forceinline__ void kv_append_rotg4_warp(
     const state::PagedKVPoolRotG4View& kv, std::uint32_t layer, std::uint32_t phys,
-    std::uint32_t pos, std::uint32_t kvh, const bf16_t* k_vec, const bf16_t* v_vec) {
+    std::uint32_t pos, std::uint32_t kvh, std::uint32_t kv_heads,
+    const bf16_t* k_vec, const bf16_t* v_vec) {
     using namespace shelf::kernel::detail::rotg4;
     const std::uint32_t lane = threadIdx.x & 31u;
     const std::uint32_t d0 = lane * 4u;
@@ -235,7 +403,7 @@ __device__ __forceinline__ void kv_append_rotg4_warp(
             ? kv.page_sink_ids[vphys]
             : 0xFFFFFFFFu;
     if (sid < kv.sink_slots && kv.k_sink_pool != nullptr && kv.v_sink_pool != nullptr) {
-        const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kMuseMcuKvHeads) * kMuseMcuHeadDim;
+        const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kv_heads) * kMuseMcuHeadDim;
         const std::uint64_t sink_elems_slot =
             static_cast<std::uint64_t>(kv.sink_slot_tokens) * sink_elems_tok;
         const std::uint64_t sink_elems_layer =
@@ -257,10 +425,10 @@ __device__ __forceinline__ void kv_append_rotg4_warp(
     const std::uint32_t local_page = is_host ? (vphys - vram_pages) : vphys;
     const std::uint32_t stride_pages = is_host ? kv.host_num_pages : vram_pages;
     const std::uint64_t vecs_per_layer =
-        static_cast<std::uint64_t>(stride_pages) * kPageTokens * kMuseMcuKvHeads;
+        static_cast<std::uint64_t>(stride_pages) * kPageTokens * kv_heads;
     const std::uint64_t vec =
         static_cast<std::uint64_t>(vlayer) * vecs_per_layer +
-        (static_cast<std::uint64_t>(local_page) * kPageTokens + page_off) * kMuseMcuKvHeads + kvh;
+        (static_cast<std::uint64_t>(local_page) * kPageTokens + page_off) * kv_heads + kvh;
     constexpr std::uint32_t kKSlotBytes = (kKBits == 5u) ? 88u : 72u;
     constexpr std::uint32_t kVSlotBytes = 72u;
     std::uint8_t* k_dst = (is_host ? kv.k_host_pool : kv.k_pool) + vec * kKSlotBytes;
@@ -305,8 +473,9 @@ __device__ __forceinline__ void update_cuboid_inline_warp(
     }
     const std::uint32_t lane = threadIdx.x & 31u;
     const std::uint32_t d0 = lane * 4u;
+    const std::uint32_t kv_heads = a.local_kv_heads;
     const std::size_t head_idx =
-        (static_cast<std::size_t>(global_layer_idx) * a.sparse_kv_num_pages + phys) * kMuseMcuKvHeads + kvh;
+        (static_cast<std::size_t>(global_layer_idx) * a.sparse_kv_num_pages + phys) * kv_heads + kvh;
     const std::size_t dst_off = head_idx * kMuseMcuHeadDim + d0;
 
     float kmin[4] = {FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
@@ -328,7 +497,7 @@ __device__ __forceinline__ void update_cuboid_inline_warp(
                         ? rkv.page_sink_ids[vphys]
                         : 0xFFFFFFFFu;
                 if (sid < rkv.sink_slots && rkv.k_sink_pool != nullptr) {
-                    const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kMuseMcuKvHeads) * kMuseMcuHeadDim;
+                    const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kv_heads) * kMuseMcuHeadDim;
                     const std::uint64_t sink_elems_slot =
                         static_cast<std::uint64_t>(rkv.sink_slot_tokens) * sink_elems_tok;
                     const std::uint64_t sink_elems_layer =
@@ -348,10 +517,10 @@ __device__ __forceinline__ void update_cuboid_inline_warp(
                     const std::uint32_t local_page = is_host ? (vphys - vram_pages) : vphys;
                     const std::uint32_t stride_pages = is_host ? rkv.host_num_pages : vram_pages;
                     const std::uint64_t vecs_per_layer =
-                        static_cast<std::uint64_t>(stride_pages) * kPageTokens * kMuseMcuKvHeads;
+                        static_cast<std::uint64_t>(stride_pages) * kPageTokens * kv_heads;
                     const std::uint64_t vec =
                         static_cast<std::uint64_t>(vlayer_l) * vecs_per_layer +
-                        (static_cast<std::uint64_t>(local_page) * kPageTokens + tok) * kMuseMcuKvHeads + kvh;
+                        (static_cast<std::uint64_t>(local_page) * kPageTokens + tok) * kv_heads + kvh;
                     constexpr std::uint32_t kKSlotBytes = (kKBits == 5u) ? 88u : 72u;
                     decode_rotg4_128_rot4(
                         (is_host ? rkv.k_host_pool : rkv.k_pool) + vec * kKSlotBytes,
@@ -472,10 +641,12 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
 
     __shared__ bf16_t s_head[8][kMuseMcuHeadDim];
 
+    const std::uint32_t q_heads = d.local_q_heads;
+    const std::uint32_t kv_heads = d.local_kv_heads;
     const std::uint32_t pos_b = static_cast<std::uint32_t>(d.positions[b]);
     const std::uint32_t rope_pos_b =
         (d.rope_positions != nullptr) ? static_cast<std::uint32_t>(d.rope_positions[b]) : pos_b;
-    for (std::uint32_t qh = wave; qh < kMuseMcuQHeads; qh += 8u) {
+    for (std::uint32_t qh = wave; qh < q_heads; qh += 8u) {
         const std::uint32_t col = qh * kMuseMcuHeadDim + lane * 4u;
         float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
         #pragma unroll
@@ -522,7 +693,7 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
         const std::uint32_t phys = is_swa
             ? (slot * d.swa_ring_pages + (lp % d.swa_ring_pages))
             : ((lp < d.table.block_table_stride) ? table[lp] : UINT32_MAX);
-        if (wave < 2u) {
+        if (wave < kv_heads) {
             const std::uint32_t kvh = wave;
             const std::uint32_t kcol = kMuseMcuQuery + kvh * kMuseMcuHeadDim + lane * 4u;
             float kv0 = 0.0f, kv1 = 0.0f, kv2 = 0.0f, kv3 = 0.0f;
@@ -544,7 +715,7 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
             weightless_norm_rope_head_warp(
                 s_head[wave], w.k_ready[b] + kvh * kMuseMcuHeadDim,
                 d.rms_norm_eps, l.apply_rope != 0u, rope_inv, rope_pos_b);
-        } else if (wave < 4u) {
+        } else if (wave >= 2u && wave < 2u + kv_heads) {
             const std::uint32_t kvh = wave - 2u;
             const std::uint32_t vcol = kMuseMcuQuery + kMuseMcuKv + kvh * kMuseMcuHeadDim + lane * 4u;
             float vv0 = 0.0f, vv1 = 0.0f, vv2 = 0.0f, vv3 = 0.0f;
@@ -565,13 +736,13 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
             vdst[3] = to_bf16((vv3 * kInvSqrt128) * f16_bits_to_f32(vsvh[lane * 4u + 3u]));
         }
         __syncthreads();
-        if (wave < 2u) {
+        if (wave < kv_heads) {
             const std::uint32_t kvh = wave;
             if (phys < max_pages) {
                 const bf16_t* kv_k = w.k_ready[b] + kvh * kMuseMcuHeadDim;
                 const bf16_t* kv_v = w.v_buf[b] + kvh * kMuseMcuHeadDim;
                 if constexpr (kIsRotG4) {
-                    kv_append_rotg4_warp<kKBits>(rkv, l.kv_layer_index, phys, pos_b, kvh, kv_k, kv_v);
+                    kv_append_rotg4_warp<kKBits>(rkv, l.kv_layer_index, phys, pos_b, kvh, kv_heads, kv_k, kv_v);
                 } else {
                     kv_append_bf16_warp(bkv, l.kv_layer_index, phys, pos_b, kvh, kv_k, kv_v);
                 }
@@ -591,7 +762,7 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
             __syncthreads();
             if (s_is_last != 0u) {
                 if (t == 0u) w.kv_centroid_done[lidx] = 0u;
-                if (wave < 2u) {
+                if (wave < kv_heads) {
                     const std::uint32_t kvh = wave;
                     std::uint32_t m = 0u;
                     while (m < rows) {
@@ -638,10 +809,11 @@ __device__ void attn_split_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t lo = lane & 15u;
     const std::uint32_t hi = lane >> 4u;
 
+    const std::uint32_t kv_heads = d.local_kv_heads;
     const std::uint32_t split = static_cast<std::uint32_t>(blockIdx.x) % splits;
     const std::uint32_t task = static_cast<std::uint32_t>(blockIdx.x) / splits;
-    const std::uint32_t kv_head = task % kMuseMcuKvHeads;
-    const std::uint32_t row = task / kMuseMcuKvHeads;
+    const std::uint32_t kv_head = (kv_heads == 1u) ? 0u : (task % kv_heads);
+    const std::uint32_t row = (kv_heads == 1u) ? task : (task / kv_heads);
     if (row >= rows) return;
 
     __shared__ union {
@@ -733,11 +905,11 @@ __device__ void attn_split_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
 
     const float scale_log2e = d.sm_scale * kLog2E;
     const std::uint32_t vram_pages = (rkv.vram_num_pages != 0u) ? rkv.vram_num_pages : rkv.num_pages;
-    const std::uint64_t vecs_per_layer = static_cast<std::uint64_t>(vram_pages) * 16u * kMuseMcuKvHeads;
+    const std::uint64_t vecs_per_layer = static_cast<std::uint64_t>(vram_pages) * 16u * kv_heads;
     const std::uint64_t layer_vec_base = static_cast<std::uint64_t>(l.kv_layer_index) * vecs_per_layer;
-    const std::uint64_t host_vecs_per_layer = static_cast<std::uint64_t>(rkv.host_num_pages) * 16u * kMuseMcuKvHeads;
+    const std::uint64_t host_vecs_per_layer = static_cast<std::uint64_t>(rkv.host_num_pages) * 16u * kv_heads;
     const std::uint64_t host_layer_vec_base = static_cast<std::uint64_t>(l.kv_layer_index) * host_vecs_per_layer;
-    const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kMuseMcuKvHeads) * 128u;
+    const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kv_heads) * 128u;
     const std::uint64_t sink_elems_slot = static_cast<std::uint64_t>(rkv.sink_slot_tokens) * sink_elems_tok;
     const std::uint64_t sink_elems_layer = static_cast<std::uint64_t>(rkv.sink_slots) * sink_elems_slot;
     const std::uint64_t sink_layer_base = static_cast<std::uint64_t>(l.kv_layer_index) * sink_elems_layer;
@@ -794,7 +966,7 @@ __device__ void attn_split_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
         if (vis_mask == 0u) return;
         const std::uint32_t first_valid = static_cast<std::uint32_t>(__ffs(vis_mask) - 1);
         const std::uint32_t safe_lo = tvis ? lo : first_valid;
-        const std::uint64_t tok_vec = static_cast<std::uint64_t>(safe_lo) * kMuseMcuKvHeads;
+        const std::uint64_t tok_vec = static_cast<std::uint64_t>(safe_lo) * kv_heads;
         const std::uint8_t* k_slot = k_base_page + tok_vec * kKSlotBytes;
         const std::uint8_t* v_slot = v_base_page + tok_vec * kVSlotBytes;
 
@@ -1005,7 +1177,7 @@ __device__ void attn_split_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
                 (rkv.k_host_pool != nullptr && rkv.v_host_pool != nullptr && phys >= vram_pages);
             const std::uint32_t local_phys = is_host ? (phys - vram_pages) : phys;
             const std::uint64_t page_vec = (is_host ? host_layer_vec_base : layer_vec_base) +
-                static_cast<std::uint64_t>(local_phys) * 16u * kMuseMcuKvHeads + kv_head;
+                static_cast<std::uint64_t>(local_phys) * 16u * kv_heads + kv_head;
             const std::uint8_t* k_base_page =
                 (is_host ? rkv.k_host_pool : rkv.k_pool) + page_vec * kKSlotBytes;
             const std::uint8_t* v_base_page =
@@ -1088,11 +1260,12 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t splits = (l.sliding_window != 0u) ? d.attn_splits_swa : d.attn_splits_global;
     if (splits == 0u || d.verify_group_count == 0u) return;
 
+    const std::uint32_t kv_heads = d.local_kv_heads;
     const std::uint32_t b = blockIdx.x;
     const std::uint32_t split = b % splits;
     const std::uint32_t rem = b / splits;
-    const std::uint32_t kv_head = rem & 1u;
-    const std::uint32_t grp = rem >> 1u;
+    const std::uint32_t kv_head = (kv_heads == 1u) ? 0u : (rem & 1u);
+    const std::uint32_t grp = (kv_heads == 1u) ? rem : (rem >> 1u);
     if (grp >= d.verify_group_count) return;
 
     const std::uint32_t row_begin = static_cast<std::uint32_t>(d.verify_group_row_begin[grp]);
@@ -1196,11 +1369,11 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
 
     const float scale_log2e = d.sm_scale * kLog2E;
     const std::uint32_t vram_pages = (rkv.vram_num_pages != 0u) ? rkv.vram_num_pages : rkv.num_pages;
-    const std::uint64_t vecs_per_layer = static_cast<std::uint64_t>(vram_pages) * 16u * kMuseMcuKvHeads;
+    const std::uint64_t vecs_per_layer = static_cast<std::uint64_t>(vram_pages) * 16u * kv_heads;
     const std::uint64_t layer_vec_base = static_cast<std::uint64_t>(l.kv_layer_index) * vecs_per_layer;
-    const std::uint64_t host_vecs_per_layer = static_cast<std::uint64_t>(rkv.host_num_pages) * 16u * kMuseMcuKvHeads;
+    const std::uint64_t host_vecs_per_layer = static_cast<std::uint64_t>(rkv.host_num_pages) * 16u * kv_heads;
     const std::uint64_t host_layer_vec_base = static_cast<std::uint64_t>(l.kv_layer_index) * host_vecs_per_layer;
-    const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kMuseMcuKvHeads) * 128u;
+    const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(kv_heads) * 128u;
     const std::uint64_t sink_elems_slot = static_cast<std::uint64_t>(rkv.sink_slot_tokens) * sink_elems_tok;
     const std::uint64_t sink_elems_layer = static_cast<std::uint64_t>(rkv.sink_slots) * sink_elems_slot;
     const std::uint64_t sink_layer_base = static_cast<std::uint64_t>(l.kv_layer_index) * sink_elems_layer;
@@ -1255,7 +1428,7 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
                 (rkv.k_host_pool != nullptr && rkv.v_host_pool != nullptr && phys >= vram_pages);
             const std::uint32_t local_phys = is_host ? (phys - vram_pages) : phys;
             const std::uint64_t vec = (is_host ? host_layer_vec_base : layer_vec_base) +
-                (static_cast<std::uint64_t>(local_phys) * 16u + source_tok) * kMuseMcuKvHeads + kv_head;
+                (static_cast<std::uint64_t>(local_phys) * 16u + source_tok) * kv_heads + kv_head;
             {
                 const std::uint8_t* ks =
                     (is_host ? rkv.k_host_pool : rkv.k_pool) + vec * kKSlotBytes;
@@ -1431,12 +1604,13 @@ __device__ void attn_split_bf16_impl(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t wave = t >> 5u;
     const std::uint32_t lane = t & 31u;
 
+    const std::uint32_t kv_heads = d.local_kv_heads;
     const std::uint32_t split = b % splits;
     const std::uint32_t rem0 = b / splits;
     const std::uint32_t q_half = rem0 & 1u;
     const std::uint32_t rem1 = rem0 >> 1u;
-    const std::uint32_t kvh = rem1 & 1u;
-    const std::uint32_t m = rem1 >> 1u;
+    const std::uint32_t kvh = (kv_heads == 1u) ? 0u : (rem1 & 1u);
+    const std::uint32_t m = (kv_heads == 1u) ? rem1 : (rem1 >> 1u);
     if (m >= rows) return;
 
     const std::uint32_t qh = kvh * kMuseMcuQPerKv + q_half * 8u + wave;
@@ -1662,14 +1836,17 @@ void shelf_muse_mcu_pre_attn_norm_q4(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(16)))
 void shelf_muse_mcu_gemm5_qkv(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     const MuseMcuDynamicArgs& d = *na->dyn;
     MuseMcuWorkspace& w = *d.workspace;
     const MuseGlimmerLayerDesc& l = d.layers[na->layer_idx];
-    const std::uint32_t split = blockIdx.x / 72u;
-    const std::uint32_t blk = blockIdx.x - split * 72u;
+    const std::uint32_t q_tiles = d.local_query >> 4u;
+    const std::uint32_t kv_tiles = d.local_kv >> 4u;
+    const std::uint32_t blk_per_split = (q_tiles + kv_tiles + kv_tiles) >> 2u;
+    const std::uint32_t split = blockIdx.x / blk_per_split;
+    const std::uint32_t blk = blockIdx.x - split * blk_per_split;
     const std::uint32_t wave = threadIdx.x >> 5u;
     const std::uint32_t lane = threadIdx.x & 31u;
     const std::uint32_t nt_g = blk * 4u + wave;
@@ -1677,13 +1854,13 @@ void shelf_muse_mcu_gemm5_qkv(const MuseMcuLayerNodeArgs* na) {
     std::uint32_t p_idx = kMuseQ;
     std::uint32_t nt = nt_g;
     std::uint32_t out_col = nt_g * 16u;
-    if (nt_g >= 272u) {
+    if (nt_g >= q_tiles + kv_tiles) {
         p_idx = kMuseV;
-        nt = nt_g - 272u;
+        nt = nt_g - (q_tiles + kv_tiles);
         out_col = kMuseMcuQuery + kMuseMcuKv + nt * 16u;
-    } else if (nt_g >= 256u) {
+    } else if (nt_g >= q_tiles) {
         p_idx = kMuseK;
-        nt = nt_g - 256u;
+        nt = nt_g - q_tiles;
         out_col = kMuseMcuQuery + nt * 16u;
     }
     constexpr std::uint32_t kGroups = kMuseMcuHidden / 128u;
@@ -1704,14 +1881,15 @@ void shelf_muse_mcu_gemm5_qkv(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(16)))
 void shelf_muse_mcu_gemm5_gate(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     const MuseMcuDynamicArgs& d = *na->dyn;
     MuseMcuWorkspace& w = *d.workspace;
     const MuseGlimmerLayerDesc& l = d.layers[na->layer_idx];
-    const std::uint32_t split = blockIdx.x / 64u;
-    const std::uint32_t blk = blockIdx.x - split * 64u;
+    const std::uint32_t blk_per_split = d.local_query >> 6u;
+    const std::uint32_t split = blockIdx.x / blk_per_split;
+    const std::uint32_t blk = blockIdx.x - split * blk_per_split;
     const std::uint32_t wave = threadIdx.x >> 5u;
     const std::uint32_t lane = threadIdx.x & 31u;
     const std::uint32_t nt = blk * 4u + wave;
@@ -1794,8 +1972,9 @@ void shelf_muse_mcu_attn_reduce_gate_q(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     const MuseMcuDynamicArgs& d = *na->dyn;
     MuseMcuWorkspace& w = *d.workspace;
-    const std::uint32_t m = blockIdx.x >> 2u;
-    const std::uint32_t qblk = blockIdx.x & 3u;
+    const std::uint32_t ctas_per_row = d.local_q_heads >> 3u;
+    const std::uint32_t m = (ctas_per_row == 2u) ? (blockIdx.x >> 1u) : (blockIdx.x >> 2u);
+    const std::uint32_t qblk = (ctas_per_row == 2u) ? (blockIdx.x & 1u) : (blockIdx.x & 3u);
     if (m < d.rows) {
         const MuseGlimmerLayerDesc& l = d.layers[na->layer_idx];
         const std::uint32_t wave = threadIdx.x >> 5u;
@@ -1864,7 +2043,7 @@ void shelf_muse_mcu_attn_reduce_gate_q(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(16)))
 void shelf_muse_mcu_gemm5_o(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     const MuseMcuDynamicArgs& d = *na->dyn;
@@ -1875,42 +2054,44 @@ void shelf_muse_mcu_gemm5_o(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t wave = threadIdx.x >> 5u;
     const std::uint32_t lane = threadIdx.x & 31u;
     const std::uint32_t nt = blk * 4u + wave;
-    constexpr std::uint32_t kGroups = kMuseMcuQuery / 128u;
-    constexpr std::uint32_t kPerSplit = (kGroups + kMuseMcuOSplits - 1u) / kMuseMcuOSplits;
-    const std::uint32_t kc0 = split * kPerSplit;
-    const std::uint32_t kc1 = min(kGroups, kc0 + kPerSplit);
+    const std::uint32_t groups = d.local_query >> 7u;
+    const std::uint32_t k_per_split = (groups + kMuseMcuOSplits - 1u) / kMuseMcuOSplits;
+    const std::uint32_t kc0 = split * k_per_split;
+    const std::uint32_t kc1 = min(groups, kc0 + k_per_split);
     const auto* trellis = reinterpret_cast<const std::uint32_t*>(l.trellis[kMuseO]);
     const std::int8_t* codes = &w.codes[0][0][0][0][0][0];
     const float* scales = &w.scales[0][0][0];
     float* out = &w.accum_o[split][0][0];
     if (l.bits[kMuseO] == 4u) {
         detail::exl3_wmma_wave_m16_packed<4u>(
-            trellis, codes, scales, out, kMuseMcuHidden, nt * 16u, d.rows, kMuseMcuQuery, nt, kc0, kc1, lane);
+            trellis, codes, scales, out, kMuseMcuHidden, nt * 16u, d.rows, d.local_query, nt, kc0, kc1, lane);
     } else {
         detail::exl3_wmma_wave_m16_packed<5u>(
-            trellis, codes, scales, out, kMuseMcuHidden, nt * 16u, d.rows, kMuseMcuQuery, nt, kc0, kc1, lane);
+            trellis, codes, scales, out, kMuseMcuHidden, nt * 16u, d.rows, d.local_query, nt, kc0, kc1, lane);
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(16)))
 void shelf_muse_mcu_gemm4_mlp_gu(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     const MuseMcuDynamicArgs& d = *na->dyn;
     MuseMcuWorkspace& w = *d.workspace;
     const MuseGlimmerLayerDesc& l = d.layers[na->layer_idx];
-    const std::uint32_t active_splits = kMuseMcuMlpGuSplits;
-    const std::uint32_t split = blockIdx.x / 624u;
-    const std::uint32_t blk = blockIdx.x - split * 624u;
+    const std::uint32_t active_splits = (d.tp_size == 2u) ? 1u : kMuseMcuMlpGuSplits;
+    const std::uint32_t blk_per_split = d.local_inter >> 5u;
+    const std::uint32_t split = (active_splits == 1u) ? 0u : (blockIdx.x / blk_per_split);
+    const std::uint32_t blk = blockIdx.x - split * blk_per_split;
     const std::uint32_t wave = threadIdx.x >> 5u;
     const std::uint32_t lane = threadIdx.x & 31u;
     const std::uint32_t nt_g = blk * 4u + wave;
-    constexpr std::uint32_t kHalfTiles = kMuseMcuInter >> 4u;
-    const bool is_up = nt_g >= kHalfTiles;
+    const std::uint32_t half_tiles = d.local_inter >> 4u;
+    const bool is_up = nt_g >= half_tiles;
     const std::uint32_t p_idx = is_up ? kMuseMlpUp : kMuseMlpGate;
-    const std::uint32_t nt = is_up ? (nt_g - kHalfTiles) : nt_g;
+    const std::uint32_t nt = is_up ? (nt_g - half_tiles) : nt_g;
     const std::uint32_t c_idx = is_up ? 1u : 0u;
-    const std::uint32_t out_col = nt_g * 16u;
+    const std::uint32_t out_stride = d.local_inter * 2u;
+    const std::uint32_t out_col = is_up ? (d.local_inter + nt * 16u) : (nt * 16u);
     constexpr std::uint32_t kGroups = kMuseMcuHidden / 128u;
     const std::uint32_t k_per_split = (kGroups + active_splits - 1u) / active_splits;
     const std::uint32_t kc0 = split * k_per_split;
@@ -1921,10 +2102,10 @@ void shelf_muse_mcu_gemm4_mlp_gu(const MuseMcuLayerNodeArgs* na) {
     float* out = &w.accum_mlp_gu[split][0][0];
     if (l.bits[p_idx] == 4u) {
         detail::exl3_wmma_wave_m16_packed<4u>(
-            trellis, codes, scales, out, kMuseMcuInter * 2u, out_col, d.rows, kMuseMcuHidden, nt, kc0, kc1, lane);
+            trellis, codes, scales, out, out_stride, out_col, d.rows, kMuseMcuHidden, nt, kc0, kc1, lane);
     } else {
         detail::exl3_wmma_wave_m16_packed<5u>(
-            trellis, codes, scales, out, kMuseMcuInter * 2u, out_col, d.rows, kMuseMcuHidden, nt, kc0, kc1, lane);
+            trellis, codes, scales, out, out_stride, out_col, d.rows, kMuseMcuHidden, nt, kc0, kc1, lane);
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
@@ -1934,23 +2115,25 @@ void shelf_muse_mcu_swiglu_quant(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     const MuseMcuDynamicArgs& d = *na->dyn;
     MuseMcuWorkspace& w = *d.workspace;
-    constexpr std::uint32_t kCtasPerRow = 20u;
-    const std::uint32_t m = blockIdx.x / kCtasPerRow;
-    const std::uint32_t blk = blockIdx.x - m * kCtasPerRow;
+    const std::uint32_t groups = d.local_inter >> 7u;
+    const std::uint32_t ctas_per_row = (groups + 7u) >> 3u;
+    const std::uint32_t m = blockIdx.x / ctas_per_row;
+    const std::uint32_t blk = blockIdx.x - m * ctas_per_row;
     if (m < d.rows) {
         const std::uint32_t wave = threadIdx.x >> 5u;
         const std::uint32_t lane = threadIdx.x & 31u;
         const std::uint32_t g = blk * 8u + wave;
-        constexpr std::uint32_t kGroups = kMuseMcuInter / 128u;
-        if (g < kGroups) {
+        if (g < groups) {
             const MuseGlimmerLayerDesc& l = d.layers[na->layer_idx];
             const std::uint32_t col = g * 128u + lane * 4u;
-            const std::uint32_t active_splits = kMuseMcuMlpGuSplits;
+            const std::uint32_t active_splits = (d.tp_size == 2u) ? 1u : kMuseMcuMlpGuSplits;
+            const std::uint32_t out_stride = d.local_inter * 2u;
             float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
             float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
             for (std::uint32_t sp = 0u; sp < active_splits; ++sp) {
-                const float4 yg = *reinterpret_cast<const float4*>(&w.accum_mlp_gu[sp][m][col]);
-                const float4 yu = *reinterpret_cast<const float4*>(&w.accum_mlp_gu[sp][m][kMuseMcuInter + col]);
+                const float* row_ptr = &w.accum_mlp_gu[sp][0][0] + static_cast<std::size_t>(m) * out_stride;
+                const float4 yg = *reinterpret_cast<const float4*>(row_ptr + col);
+                const float4 yu = *reinterpret_cast<const float4*>(row_ptr + d.local_inter + col);
                 g0 += yg.x;
                 g1 += yg.y;
                 g2 += yg.z;
@@ -1980,7 +2163,7 @@ void shelf_muse_mcu_swiglu_quant(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(16)))
 void shelf_muse_mcu_gemm4_mlp_down(const MuseMcuLayerNodeArgs* na) {
     ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
     const MuseMcuDynamicArgs& d = *na->dyn;
@@ -1991,20 +2174,20 @@ void shelf_muse_mcu_gemm4_mlp_down(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t wave = threadIdx.x >> 5u;
     const std::uint32_t lane = threadIdx.x & 31u;
     const std::uint32_t nt = blk * 4u + wave;
-    constexpr std::uint32_t kGroups = kMuseMcuInter / 128u;
-    constexpr std::uint32_t kPerSplit = (kGroups + kMuseMcuMlpDownSplits - 1u) / kMuseMcuMlpDownSplits;
-    const std::uint32_t kc0 = split * kPerSplit;
-    const std::uint32_t kc1 = min(kGroups, kc0 + kPerSplit);
+    const std::uint32_t groups = d.local_inter >> 7u;
+    const std::uint32_t k_per_split = (groups + kMuseMcuMlpDownSplits - 1u) / kMuseMcuMlpDownSplits;
+    const std::uint32_t kc0 = split * k_per_split;
+    const std::uint32_t kc1 = min(groups, kc0 + k_per_split);
     const auto* trellis = reinterpret_cast<const std::uint32_t*>(l.trellis[kMuseMlpDown]);
     const std::int8_t* codes = &w.codes[0][0][0][0][0][0];
     const float* scales = &w.scales[0][0][0];
     float* out = &w.accum_mlp_down[split][0][0];
     if (l.bits[kMuseMlpDown] == 4u) {
         detail::exl3_wmma_wave_m16_packed<4u>(
-            trellis, codes, scales, out, kMuseMcuHidden, nt * 16u, d.rows, kMuseMcuInter, nt, kc0, kc1, lane);
+            trellis, codes, scales, out, kMuseMcuHidden, nt * 16u, d.rows, d.local_inter, nt, kc0, kc1, lane);
     } else {
         detail::exl3_wmma_wave_m16_packed<5u>(
-            trellis, codes, scales, out, kMuseMcuHidden, nt * 16u, d.rows, kMuseMcuInter, nt, kc0, kc1, lane);
+            trellis, codes, scales, out, kMuseMcuHidden, nt * 16u, d.rows, d.local_inter, nt, kc0, kc1, lane);
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
@@ -2206,6 +2389,9 @@ void shelf_muse_mcu_post_attn_res_pre_ff_norm_q2(const MuseMcuLayerNodeArgs* na)
             s_norm[col + 3u] = to_bf16((v3 * kInvSqrt128) * f16_bits_to_f32(svh[col + 3u]));
         }
         __syncthreads();
+        if (d.tp_size == 2u) {
+            muse_tp2_allreduce_s_norm_cta(d, s_norm, m, na->layer_idx * 2u);
+        }
         const float inv_post = inverse_rms_hidden_cta<512u>(s_norm, d.post_norm_eps, partial);
 
         for (std::uint32_t i4 = t; i4 < kMuseMcuHidden / 4u; i4 += 512u) {
@@ -2287,6 +2473,9 @@ void shelf_muse_mcu_post_ff_tap_next_pre_attn(const MuseMcuLayerNodeArgs* na) {
             s_norm[col + 3u] = to_bf16((v3 * kInvSqrt128) * f16_bits_to_f32(svh[col + 3u]));
         }
         __syncthreads();
+        if (d.tp_size == 2u) {
+            muse_tp2_allreduce_s_norm_cta(d, s_norm, m, lidx * 2u + 1u);
+        }
         const float inv_post = inverse_rms_hidden_cta<512u>(s_norm, d.post_norm_eps, partial);
 
         const std::uint32_t tp = na->tap_slot;

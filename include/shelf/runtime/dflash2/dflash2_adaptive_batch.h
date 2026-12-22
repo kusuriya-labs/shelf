@@ -15,9 +15,14 @@ namespace shelf::runtime {
 inline constexpr uint32_t dflash2_policy_max_sessions() { return 32u; }
 
 inline bool dflash2_can_capture_boundary(const DFlash2SpecDecoder& decoder) {
-    if (decoder.tp_hook || decoder.gdn_ranks.size() != 1u) return false;
-    const auto& pools = decoder.gdn_ranks.front().spec_pools;
-    return !pools.qsa && !pools.ple;
+    if (decoder.gdn_ranks.empty()) return false;
+    bool has_gdn = false;
+    for (const auto& rank : decoder.gdn_ranks) {
+        if (rank.spec_pools.qsa || rank.spec_pools.ple) return false;
+        if (rank.pool != nullptr && rank.pool->num_gdn_states() > 0u) has_gdn = true;
+    }
+    if (has_gdn && (decoder.tp_hook || decoder.gdn_ranks.size() != 1u)) return false;
+    return true;
 }
 
 inline bool dflash2_prefill_auto_ar(const std::list<RuntimeRequest>& requests,

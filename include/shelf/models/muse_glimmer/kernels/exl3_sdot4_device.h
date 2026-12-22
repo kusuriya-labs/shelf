@@ -374,10 +374,14 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
 
     if (kc0 < kc1) {
         auto load_a = [&](std::uint32_t kc, std::uint32_t s) -> int32x2_t {
-            if (!a_ok) return int32x2_t{0, 0};
             constexpr std::size_t kSubStride = kM8 ? 16u : 256u;
-            return *reinterpret_cast<const int32x2_t*>(
+            int32x2_t v = *reinterpret_cast<const int32x2_t*>(
                 arow_base + static_cast<std::size_t>(kc) * kCodeGroupStride + static_cast<std::size_t>(s) * kSubStride);
+            if (!a_ok) {
+                v[0] = 0;
+                v[1] = 0;
+            }
+            return v;
         };
 
         if constexpr (kBits == 4u) {
@@ -390,14 +394,17 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
             for (std::uint32_t i = 0u; i < 8u; ++i) cur[i] = wp[i * 32u];
             wp += 256u;
             for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+                int32x2_t afrag[8];
+                #pragma unroll
+                for (std::uint32_t s = 0u; s < 8u; ++s) afrag[s] = load_a(kc, s);
+                const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + (kM8 ? 0u : m_base);
+                const float4 sc0 = *reinterpret_cast<const float4*>(sc_k);
+                const float4 sc1 = *reinterpret_cast<const float4*>(sc_k + 4u);
                 if (kc + 1u < kc1) {
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 8u; ++i) nxt[i] = wp[i * 32u];
                     wp += 256u;
                 }
-                int32x2_t afrag[8];
-                #pragma unroll
-                for (std::uint32_t s = 0u; s < 8u; ++s) afrag[s] = load_a(kc, s);
                 int32x8_t acc{0, 0, 0, 0, 0, 0, 0, 0};
                 #pragma unroll
                 for (std::uint32_t s = 0u; s < 8u; ++s) {
@@ -408,32 +415,34 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 8u; ++i) cur[i] = nxt[i];
                 }
-                if (kM8 ? (half == 0u) : (m_base < rows)) {
-                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + (kM8 ? 0u : m_base);
-                    #pragma unroll
-                    for (std::uint32_t i = 0u; i < 8u; ++i) {
-                        if ((kM8 ? i : (m_base + i)) < rows) {
-                            accf[i] += static_cast<float>(acc[i]) * sc_k[i];
-                        }
-                    }
-                }
+                accf[0] += static_cast<float>(acc[0]) * sc0.x;
+                accf[1] += static_cast<float>(acc[1]) * sc0.y;
+                accf[2] += static_cast<float>(acc[2]) * sc0.z;
+                accf[3] += static_cast<float>(acc[3]) * sc0.w;
+                accf[4] += static_cast<float>(acc[4]) * sc1.x;
+                accf[5] += static_cast<float>(acc[5]) * sc1.y;
+                accf[6] += static_cast<float>(acc[6]) * sc1.z;
+                accf[7] += static_cast<float>(acc[7]) * sc1.w;
             }
         } else if constexpr (kBits == 5u) {
             using namespace shelf::kernel::exl3_detail::mul24;
             std::uint32_t cur[10];
             std::uint32_t nxt[10];
             #pragma unroll
-            for (std::uint32_t i = 0u; i < 10u; ++i) cur[i] = wp[i * 32u];
+            for (std::uint32_t i = 0u; i < 10u; ++i) cur[i] = load_nt_u32(wp + i * 32u);
             wp += 320u;
             for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
-                if (kc + 1u < kc1) {
-                    #pragma unroll
-                    for (std::uint32_t i = 0u; i < 10u; ++i) nxt[i] = wp[i * 32u];
-                    wp += 320u;
-                }
                 int32x2_t afrag[8];
                 #pragma unroll
                 for (std::uint32_t s = 0u; s < 8u; ++s) afrag[s] = load_a(kc, s);
+                const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + (kM8 ? 0u : m_base);
+                const float4 sc0 = *reinterpret_cast<const float4*>(sc_k);
+                const float4 sc1 = *reinterpret_cast<const float4*>(sc_k + 4u);
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 10u; ++i) nxt[i] = load_nt_u32(wp + i * 32u);
+                    wp += 320u;
+                }
                 int32x8_t acc{0, 0, 0, 0, 0, 0, 0, 0};
                 acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                     true, afrag[0], true, fast_decode_tile_rate10<0u, true>(cur[0], cur[1], lane), acc, false);
@@ -455,15 +464,14 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 10u; ++i) cur[i] = nxt[i];
                 }
-                if (kM8 ? (half == 0u) : (m_base < rows)) {
-                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + (kM8 ? 0u : m_base);
-                    #pragma unroll
-                    for (std::uint32_t i = 0u; i < 8u; ++i) {
-                        if ((kM8 ? i : (m_base + i)) < rows) {
-                            accf[i] += static_cast<float>(acc[i]) * sc_k[i];
-                        }
-                    }
-                }
+                accf[0] += static_cast<float>(acc[0]) * sc0.x;
+                accf[1] += static_cast<float>(acc[1]) * sc0.y;
+                accf[2] += static_cast<float>(acc[2]) * sc0.z;
+                accf[3] += static_cast<float>(acc[3]) * sc0.w;
+                accf[4] += static_cast<float>(acc[4]) * sc1.x;
+                accf[5] += static_cast<float>(acc[5]) * sc1.y;
+                accf[6] += static_cast<float>(acc[6]) * sc1.z;
+                accf[7] += static_cast<float>(acc[7]) * sc1.w;
             }
         } else if constexpr (kBits == 6u) {
             using namespace shelf::kernel::exl3_detail::mul24;
@@ -473,14 +481,17 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
             for (std::uint32_t i = 0u; i < 12u; ++i) cur[i] = wp[i * 32u];
             wp += 384u;
             for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+                int32x2_t afrag[8];
+                #pragma unroll
+                for (std::uint32_t s = 0u; s < 8u; ++s) afrag[s] = load_a(kc, s);
+                const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + (kM8 ? 0u : m_base);
+                const float4 sc0 = *reinterpret_cast<const float4*>(sc_k);
+                const float4 sc1 = *reinterpret_cast<const float4*>(sc_k + 4u);
                 if (kc + 1u < kc1) {
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 12u; ++i) nxt[i] = wp[i * 32u];
                     wp += 384u;
                 }
-                int32x2_t afrag[8];
-                #pragma unroll
-                for (std::uint32_t s = 0u; s < 8u; ++s) afrag[s] = load_a(kc, s);
                 int32x8_t acc{0, 0, 0, 0, 0, 0, 0, 0};
                 acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
                     true, afrag[0], true, fast_decode_tile_rate12<false, true>(cur[0], cur[1], lane), acc, false);
@@ -502,15 +513,14 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 12u; ++i) cur[i] = nxt[i];
                 }
-                if (kM8 ? (half == 0u) : (m_base < rows)) {
-                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + (kM8 ? 0u : m_base);
-                    #pragma unroll
-                    for (std::uint32_t i = 0u; i < 8u; ++i) {
-                        if ((kM8 ? i : (m_base + i)) < rows) {
-                            accf[i] += static_cast<float>(acc[i]) * sc_k[i];
-                        }
-                    }
-                }
+                accf[0] += static_cast<float>(acc[0]) * sc0.x;
+                accf[1] += static_cast<float>(acc[1]) * sc0.y;
+                accf[2] += static_cast<float>(acc[2]) * sc0.z;
+                accf[3] += static_cast<float>(acc[3]) * sc0.w;
+                accf[4] += static_cast<float>(acc[4]) * sc1.x;
+                accf[5] += static_cast<float>(acc[5]) * sc1.y;
+                accf[6] += static_cast<float>(acc[6]) * sc1.z;
+                accf[7] += static_cast<float>(acc[7]) * sc1.w;
             }
         }
     }

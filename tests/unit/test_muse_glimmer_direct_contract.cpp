@@ -140,6 +140,57 @@ int main() {
     CHECK(plan.value().rope_table_count == 1u);
     CHECK(plan.value().direct_needs_exl3_workspace);
 
+    {
+        auto tp2_ctx_res = shelf::muse_glimmer::make_tensor_parallel_context(c, 2u, 0u);
+        CHECK(tp2_ctx_res.ok());
+        const auto tp2_ctx = tp2_ctx_res.release();
+        CHECK(tp2_ctx.tp_size == 2u);
+        CHECK(tp2_ctx.local_attention_heads == 16u);
+        CHECK(tp2_ctx.local_key_value_heads == 1u);
+        CHECK(tp2_ctx.local_intermediate_size == 9984u);
+        CHECK(!tp2_ctx.vocab_parallel_lm_head);
+
+        auto tp4_ctx_res = shelf::muse_glimmer::make_tensor_parallel_context(c, 4u, 2u);
+        CHECK(tp4_ctx_res.ok());
+        CHECK(tp4_ctx_res.value().local_attention_heads == 8u);
+        CHECK(tp4_ctx_res.value().local_key_value_heads == 1u);
+        CHECK(tp4_ctx_res.value().local_intermediate_size == 4992u);
+
+        shelf::muse_glimmer::ModelWeights w2;
+        w2.layers.resize(4);
+        shape(w2.embed_tokens, 202048, 6656);
+        shape(w2.lm_head, 202048, 6656);
+        for (auto& l : w2.layers) {
+            shape(l.q_proj, 2048, 6656);
+            shape(l.k_proj, 128, 6656);
+            shape(l.v_proj, 128, 6656);
+            shape(l.attn_gate_proj, 2048, 6656);
+            shape(l.o_proj, 6656, 2048);
+            shape(l.mlp_gate_proj, 9984, 6656);
+            shape(l.mlp_up_proj, 9984, 6656);
+            shape(l.mlp_down_proj, 6656, 9984);
+            for (auto* m : {&l.q_proj, &l.k_proj, &l.v_proj, &l.attn_gate_proj, &l.o_proj,
+                            &l.mlp_gate_proj, &l.mlp_up_proj, &l.mlp_down_proj}) {
+                m->encoding = shelf::weights::MatrixEncoding::Exl3;
+                m->quant_spec = shelf::quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
+                m->exl3_ka = 4;
+            }
+        }
+        shelf::runtime::ExecutorConfig tp_ecfg = ecfg;
+        tp_ecfg.tp = &tp2_ctx;
+        auto tp_def = shelf::muse_glimmer::build_model_definition(c, w2, tp_ecfg, exl3);
+        CHECK(tp_def.ok());
+        CHECK(tp_def.value().config.direct_forward.run_tp != nullptr);
+        CHECK(tp_def.value().config.direct_forward.plan_spec.tp_max_combine_bytes > 0u);
+        CHECK(tp_def.value().config.custom_decode.resident_eligible != nullptr);
+        CHECK(tp_def.value().config.custom_decode.tp_whole_program_dispatch != nullptr);
+        CHECK(tp_def.value().config.kv.kv_heads == 1u);
+        CHECK(tp_def.value().input.swa_kv_heads == 1u);
+        auto tp_plan = shelf::runtime::plan_executor(tp_def.release(), 2u);
+        CHECK(tp_plan.ok());
+        CHECK(tp_plan.value().uses_swa_ring_state);
+    }
+
     static_assert(shelf::muse_glimmer::kMuseMcuMaxRows == 16u);
     static_assert(alignof(shelf::muse_glimmer::MuseMcuWorkspace) >= 256u);
     static_assert(alignof(shelf::muse_glimmer::MuseMcuControlState) >= 64u);

@@ -50,6 +50,7 @@ public:
     static LoadedModel borrow(const shelf::qwen35::Qwen35Model& model);
     static LoadedModel borrow(const shelf::qwen4::exp::Qwen4ExpModel& model);
     static LoadedModel borrow(const shelf::qwen4::moe::Qwen4MoeModel& model);
+    static LoadedModel borrow(const shelf::muse_glimmer::MuseGlimmerModel& model);
 
     static LoadedModel borrow_rank_model(const TpRankModel& model);
 

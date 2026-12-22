@@ -3400,10 +3400,12 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_commit_batch(
                         st = restore_gdn_spec_conv(*state.pool, decoder.sequence->slot,
                             context.history[r], history_row(prefix - 1u), state.stream);
                         if (!st.ok()) return st;
-                        const uint32_t verify_end = decoder.sequence->position;
-                        decoder.sequence->position = boundary;
-                        plan.slot.capture_boundary();
-                        decoder.sequence->position = verify_end;
+                        if (r + 1u == decoder.gdn_ranks.size()) {
+                            const uint32_t verify_end = decoder.sequence->position;
+                            decoder.sequence->position = boundary;
+                            plan.slot.capture_boundary();
+                            decoder.sequence->position = verify_end;
+                        }
                         st = restore_gdn_spec_conv(*state.pool, decoder.sequence->slot,
                             context.history[r], history_row(accepted), state.stream);
                         if (!st.ok()) return st;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/components/tp/p2p_protocol_contract.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/execution_context.h>
 #include <shelf/kernels/kv_types.h>
@@ -93,6 +94,17 @@ inline constexpr std::uint32_t kMuseMcuGateSplits = 4u;
 inline constexpr std::uint32_t kMuseMcuOSplits = 2u;
 inline constexpr std::uint32_t kMuseMcuMlpGuSplits = 2u;
 inline constexpr std::uint32_t kMuseMcuMlpDownSplits = 4u;
+
+inline constexpr std::uint32_t kMuseMcuTpRowPayloadBytes = kMuseMcuHidden * sizeof(bf16_t);
+inline constexpr std::uint32_t kMuseMcuTpRowMaskBytes =
+    (kMuseMcuTpRowPayloadBytes >> 4u) * sizeof(std::uint32_t);
+inline constexpr std::uint32_t kMuseMcuTpSlotStrideBytes =
+    kMuseMcuTpRowPayloadBytes + kMuseMcuTpRowMaskBytes;
+inline constexpr std::size_t kMuseMcuTpInboxMinBytes =
+    2u * static_cast<std::size_t>(kMuseMcuMaxRows) * kMuseMcuTpSlotStrideBytes;
+static_assert((kMuseMcuTpRowPayloadBytes % 64u) == 0u);
+static_assert((kMuseMcuTpSlotStrideBytes % 64u) == 0u);
+static_assert(kMuseMcuTpInboxMinBytes <= ::shelf::runtime::kTpFgInboxBytes);
 
 struct alignas(64) MuseMcuControlState {
     float last_min_margin = 0.0f;
@@ -202,6 +214,17 @@ struct alignas(64) MuseMcuDynamicArgs {
     std::int32_t* sampled_out = nullptr;
     MuseMcuControlState* ctrl = nullptr;
     std::uint32_t* error_word = nullptr;
+    std::uint32_t tp_size = 1u;
+    std::uint32_t tp_rank = 0u;
+    std::uint32_t tp_seq_base = 0u;
+    std::uint32_t local_q_heads = kMuseMcuQHeads;
+    std::uint32_t local_kv_heads = kMuseMcuKvHeads;
+    std::uint32_t local_query = kMuseMcuQuery;
+    std::uint32_t local_kv = kMuseMcuKv;
+    std::uint32_t local_inter = kMuseMcuInter;
+    void* tp_my_inbox = nullptr;
+    void* tp_peer_inbox = nullptr;
+    std::uint32_t* tp_aborted = nullptr;
 };
 
 struct alignas(64) MuseMcuLayerNodeArgs {

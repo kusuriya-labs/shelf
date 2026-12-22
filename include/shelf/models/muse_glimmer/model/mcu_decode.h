@@ -4,6 +4,7 @@
 #include <shelf/core/status.h>
 #include <shelf/inference/execution/execution_context.h>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
+#include <shelf/runtime/tp/tp_execution.h>
 
 #include <hip/hip_runtime.h>
 
@@ -48,6 +49,7 @@ Status try_muse_glimmer_mcu(
     execution::HostExecutionContext& ctx,
     hipStream_t stream,
     bool& executed,
-    bool& tail_completed);
+    bool& tail_completed,
+    runtime::TpBarrierHook* tp_barrier = nullptr);
 
 }

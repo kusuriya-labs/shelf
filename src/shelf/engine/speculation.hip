@@ -451,10 +451,15 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
     auto* tp = impl.tp_coordinator_;
     const auto* tp_rank0_model =
         tp != nullptr && tp->tp_size() > 0 ? tp->rank(0).rank_model() : nullptr;
+    const bool lm_head_has_partition =
+        tp_rank0_model != nullptr && tp_rank0_model->lm_head() != nullptr &&
+        tp_rank0_model->lm_head()->partition.has_value();
+    const bool lm_head_replicated =
+        tp_rank0_model != nullptr &&
+        tp_rank0_model->replicated_lm_head() != nullptr &&
+        tp_rank0_model->replicated_embed_tokens() != nullptr;
     const bool tp_sharded =
-        impl.config_.tp > 1 ||
-        (tp_rank0_model != nullptr && tp_rank0_model->lm_head() != nullptr &&
-         tp_rank0_model->lm_head()->partition.has_value());
+        lm_head_has_partition || (impl.config_.tp > 1 && !lm_head_replicated);
     if (tp_sharded) {
         if (tp == nullptr || tp->tp_size() == 0) {
             return Status::invalid_state("private target weights unavailable", __FILE__,

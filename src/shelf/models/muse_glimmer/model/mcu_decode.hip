@@ -243,8 +243,10 @@ std::uint32_t choose_mcu_attn_splits(
     std::uint32_t visible_tokens,
     bool is_rotg4,
     bool use_verify_shared,
-    std::uint32_t verify_groups) noexcept {
+    std::uint32_t verify_groups,
+    std::uint32_t local_kv_heads) noexcept {
     const std::uint32_t safe_rows = std::max(rows, 1u);
+    const std::uint32_t safe_kv_heads = std::max(local_kv_heads, 1u);
     const std::uint32_t raw_cap = std::min(kMuseMcuAttnMaxSplits, kMuseMcuAttnMaxRowSplits / safe_rows);
     std::uint32_t cap = 1u;
     while ((cap << 1u) <= raw_cap) cap <<= 1u;
@@ -255,12 +257,13 @@ std::uint32_t choose_mcu_attn_splits(
             (visible_tokens >= 16384u) ? 256u :
             (visible_tokens >= 4096u)  ? 128u :
             (visible_tokens >= 1024u)  ? 64u : 32u;
-        const std::uint32_t denom = std::max(verify_groups * kMuseMcuKvHeads, 1u);
+        const std::uint32_t denom = std::max(verify_groups * safe_kv_heads, 1u);
         want = std::min(vis_pages, std::max(1u, (target_blocks + denom - 1u) / denom));
     } else {
         want = is_rotg4 ? std::max(1u, (vis_pages + 3u) >> 2u) : vis_pages;
-        if (is_rotg4 && safe_rows * 2u * want < 64u) {
-            const std::uint32_t min_for_cu = (64u + safe_rows * 2u - 1u) / (safe_rows * 2u);
+        if (is_rotg4 && safe_rows * safe_kv_heads * want < 64u) {
+            const std::uint32_t min_for_cu =
+                (64u + safe_rows * safe_kv_heads - 1u) / (safe_rows * safe_kv_heads);
             want = std::min(vis_pages, std::max(want, min_for_cu));
         }
     }
@@ -311,6 +314,13 @@ struct MuseGlimmerMcuSession::Impl {
     bool last_use_hs = false;
     bool last_stoch = false;
     bool bindings_valid = false;
+    std::uint32_t tp_size = 1u;
+    std::uint32_t tp_seq_base = 0u;
+    std::uint32_t local_q_heads = kMuseMcuQHeads;
+    std::uint32_t local_kv_heads = kMuseMcuKvHeads;
+    std::uint32_t local_query = kMuseMcuQuery;
+    std::uint32_t local_kv = kMuseMcuKv;
+    std::uint32_t local_inter = kMuseMcuInter;
 
     mcu::GpuMcuPersistentSession session;
     mcu::GpuMcuAqlCodeObject mod;
@@ -335,6 +345,12 @@ struct MuseGlimmerMcuSession::Impl {
         if (initialized) return Status::make_ok();
         device = dev;
         bindings_valid = false;
+        tp_size = st.tp_size;
+        local_q_heads = st.num_attention_heads;
+        local_kv_heads = st.num_key_value_heads;
+        local_query = st.q_features;
+        local_kv = st.kv_features;
+        local_inter = st.intermediate_size;
 
         const mcu::GpuMcuWorkerImage img = gpu_mcu_muse_glimmer_image();
         constexpr std::array<const char*, 1> init_syms{kMuseMcuSymPreAttnNormQ4};
@@ -493,21 +509,28 @@ struct MuseGlimmerMcuSession::Impl {
             return pc;
         };
 
+        const std::uint32_t mlp_gu_splits = (tp_size == 2u) ? 1u : kMuseMcuMlpGuSplits;
+        const std::uint32_t qkv_blk_per_split = ((local_query + local_kv + local_kv) >> 4u) >> 2u;
+        const std::uint32_t gate_blk_per_split = local_query >> 6u;
+        const std::uint32_t mlp_gu_blk_per_split = local_inter >> 5u;
+        const std::uint32_t attn_red_per_row = local_q_heads >> 3u;
+        const std::uint32_t swiglu_per_row = ((local_inter >> 7u) + 7u) >> 3u;
+
         for (std::uint32_t l = 0u; l < layer_count; ++l) {
             const std::int32_t lptr = static_cast<std::int32_t>(l);
 
             if (l == 0u) {
                 push_node(kVarPreAttnNormQ4, kHwBar, lptr, 1u, NodeGridKind::Rows);
             }
-            push_node(kVarGemm5Qkv, kHwBarChainSig, lptr, 72u * kMuseMcuQkvSplits, NodeGridKind::Fixed);
-            push_node(kVarGemm5Gate, kChainLane1, lptr, 64u * kMuseMcuGateSplits, NodeGridKind::Fixed);
+            push_node(kVarGemm5Qkv, kHwBarChainSig, lptr, qkv_blk_per_split * kMuseMcuQkvSplits, NodeGridKind::Fixed);
+            push_node(kVarGemm5Gate, kChainLane1, lptr, gate_blk_per_split * kMuseMcuGateSplits, NodeGridKind::Fixed);
             push_node(kVarQkvRotAppendK5, kChain, lptr, 1u, NodeGridKind::QkvAppend);
-            push_node(kVarAttnSplitK5, kChain, lptr, 2u * 2u * kMuseMcuAttnSplits, NodeGridKind::AttnSplit);
-            push_node(kVarAttnReduceGateQ, kHwBar, lptr, 4u, NodeGridKind::Rows4);
+            push_node(kVarAttnSplitK5, kChain, lptr, local_kv_heads * 2u * kMuseMcuAttnSplits, NodeGridKind::AttnSplit);
+            push_node(kVarAttnReduceGateQ, kHwBar, lptr, attn_red_per_row, NodeGridKind::Rows4);
             push_node(kVarGemm5O, kHwBarChainSig, lptr, 104u * kMuseMcuOSplits, NodeGridKind::Fixed);
             push_node(kVarPostAttnResPreFfNormQ2, kChain, lptr, 1u, NodeGridKind::Rows);
-            push_node(kVarGemm4MlpGu, kHwBar, lptr, 624u * kMuseMcuMlpGuSplits, NodeGridKind::MlpGu);
-            push_node(kVarSwigluQuant, kHwBar, lptr, 20u, NodeGridKind::Rows20);
+            push_node(kVarGemm4MlpGu, kHwBar, lptr, mlp_gu_blk_per_split * mlp_gu_splits, NodeGridKind::MlpGu);
+            push_node(kVarSwigluQuant, kHwBar, lptr, swiglu_per_row, NodeGridKind::Rows20);
             push_node(kVarGemm4MlpDown, kHwBarChainSig, lptr, 104u * kMuseMcuMlpDownSplits, NodeGridKind::Fixed);
             push_node(kVarPostFfTapNextPreAttn, kChain, lptr, 1u, NodeGridKind::Rows);
         }
@@ -556,19 +579,19 @@ struct MuseGlimmerMcuSession::Impl {
             h_vars[vid] = mcu::make_kernel_variant(vid, km[vid], 0u, wg_x, grid_x, wp);
         };
         set_var(kVarPreAttnNormQ4, 512u, 1u);
-        set_var(kVarGemm5Qkv, 128u, 72u * kMuseMcuQkvSplits);
-        set_var(kVarGemm5Gate, 128u, 64u * kMuseMcuGateSplits);
+        set_var(kVarGemm5Qkv, 128u, qkv_blk_per_split * kMuseMcuQkvSplits);
+        set_var(kVarGemm5Gate, 128u, gate_blk_per_split * kMuseMcuGateSplits);
         set_var(kVarQkvRotAppendK5, 256u, 1u);
         set_var(kVarQkvRotAppendK4, 256u, 1u);
         set_var(kVarQkvRotAppendBf16, 256u, 1u);
-        set_var(kVarAttnSplitK5, 128u, 2u * kMuseMcuAttnSplits);
-        set_var(kVarAttnSplitK4, 128u, 2u * kMuseMcuAttnSplits);
-        set_var(kVarAttnSplitBf16, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarAttnReduceGateQ, 256u, 4u);
+        set_var(kVarAttnSplitK5, 128u, local_kv_heads * kMuseMcuAttnSplits);
+        set_var(kVarAttnSplitK4, 128u, local_kv_heads * kMuseMcuAttnSplits);
+        set_var(kVarAttnSplitBf16, 256u, local_kv_heads * 2u * kMuseMcuAttnSplits);
+        set_var(kVarAttnReduceGateQ, 256u, attn_red_per_row);
         set_var(kVarGemm5O, 128u, 104u * kMuseMcuOSplits);
         set_var(kVarPostAttnResPreFfNormQ2, 512u, 1u);
-        set_var(kVarGemm4MlpGu, 128u, 624u * kMuseMcuMlpGuSplits);
-        set_var(kVarSwigluQuant, 256u, 20u);
+        set_var(kVarGemm4MlpGu, 128u, mlp_gu_blk_per_split * mlp_gu_splits);
+        set_var(kVarSwigluQuant, 256u, swiglu_per_row);
         set_var(kVarGemm4MlpDown, 128u, 104u * kMuseMcuMlpDownSplits);
         set_var(kVarPostFfTapNextPreAttn, 512u, 1u);
         set_var(kVarTailLmHead6, 256u, 1u);
@@ -578,8 +601,8 @@ struct MuseGlimmerMcuSession::Impl {
         set_var(kVarTailSampleStochHs, 256u, 1u);
         set_var(kVarTailSampleStochFull, 256u, 1u);
         set_var(kVarTailSampleRewind, 256u, 1u);
-        set_var(kVarAttnVerifyK5, 256u, 2u * kMuseMcuAttnSplits);
-        set_var(kVarAttnVerifyK4, 256u, 2u * kMuseMcuAttnSplits);
+        set_var(kVarAttnVerifyK5, 256u, local_kv_heads * kMuseMcuAttnSplits);
+        set_var(kVarAttnVerifyK4, 256u, local_kv_heads * kMuseMcuAttnSplits);
 
         std::array<mcu::GpuMcuRetainedPacket, kMcuVariantCount> h_ret{};
         for (std::uint32_t i = 0u; i < kMcuVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -708,17 +731,11 @@ Status try_muse_glimmer_mcu(
     HostExecutionContext& ctx,
     hipStream_t stream,
     bool& executed,
-    bool& tail_completed) {
+    bool& tail_completed,
+    runtime::TpBarrierHook* tp_barrier) {
     executed = false;
     tail_completed = false;
-    if (!muse_glimmer_mcu_env_enabled()) return Status::make_ok();
-
-    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
-    const bool capturing =
-        ctx.capturing_graph ||
-        (hipStreamIsCapturing(stream, &cap_st) == hipSuccess &&
-         cap_st != hipStreamCaptureStatusNone);
-    if (capturing) return Status::make_ok();
+    const bool has_tp_barrier = (tp_barrier != nullptr && ctx.tp_size > 1u);
 
     auto pause_if_running = [&]() noexcept -> Status {
         auto* rt_ptr = st.mcu_session.impl.get();
@@ -727,26 +744,60 @@ Status try_muse_glimmer_mcu(
         }
         return Status::make_ok();
     };
+    auto decline = [&](bool do_pause) -> Status {
+        Status ps = do_pause ? pause_if_running() : Status::make_ok();
+        if (has_tp_barrier) {
+            auto ag = tp_barrier->agree_on_megakernel(false);
+            if (!ag.ok()) return ag.status();
+        }
+        return ps;
+    };
+
+    if (!muse_glimmer_mcu_env_enabled()) return decline(false);
+
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    const bool capturing =
+        ctx.capturing_graph ||
+        (hipStreamIsCapturing(stream, &cap_st) == hipSuccess &&
+         cap_st != hipStreamCaptureStatusNone);
+    if (capturing) return decline(false);
+
+    const bool is_tp2 =
+        ctx.tp_size == 2u && st.tp_size == 2u && ctx.tp_rank < 2u &&
+        !ctx.tp_active &&
+        ctx.tp_fg_my_inbox != nullptr && ctx.tp_fg_peer_inbox != nullptr;
+    const bool tp_ok = (ctx.tp_size <= 1u && st.tp_size <= 1u && !ctx.tp_active) || is_tp2;
+    const std::uint32_t expected_tp = is_tp2 ? 2u : 1u;
+    const std::uint32_t expected_q_heads = kMuseMcuQHeads / expected_tp;
+    const std::uint32_t expected_kv_heads = kMuseMcuKvHeads / expected_tp;
+    const std::uint32_t expected_query = kMuseMcuQuery / expected_tp;
+    const std::uint32_t expected_kv = kMuseMcuKv / expected_tp;
+    const std::uint32_t expected_inter = kMuseMcuInter / expected_tp;
 
     const std::uint32_t kv_dtype = ctx.model_state.kv_dtype;
     const bool is_rotg4 = kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::ROTG4);
     const bool is_bf16 = kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::BF16);
-    if (!is_rotg4 && !is_bf16) return pause_if_running();
+    if (!is_rotg4 && !is_bf16) return decline(true);
 
-    if (!muse_glimmer_mcu_context_eligible(
+    if (!tp_ok ||
+        !muse_glimmer_mcu_context_eligible(
             ctx.actual_rows, ctx.num_requests, ctx.spec.max_visible_tokens, is_rotg4) ||
         (ctx.role != runtime::ExecutionRole::Decode && ctx.role != runtime::ExecutionRole::Verify) ||
         ctx.num_prefill_requests != 0u || ctx.mm_embed_count != 0u ||
-        ctx.tp_active || ctx.value_trace || ctx.layer_override_count != 0u ||
+        ctx.value_trace || ctx.layer_override_count != 0u ||
         ctx.prefix_capture_count != 0u || ctx.mrope_pos_3d != nullptr ||
         st.hidden_taps.size() > kMuseMcuMaxTaps ||
-        st.hidden_size != kMuseMcuHidden || st.q_features != kMuseMcuQuery ||
-        st.kv_features != kMuseMcuKv || st.intermediate_size != kMuseMcuInter ||
+        st.hidden_size != kMuseMcuHidden ||
+        st.num_attention_heads != expected_q_heads ||
+        st.num_key_value_heads != expected_kv_heads ||
+        st.q_features != expected_query ||
+        st.kv_features != expected_kv ||
+        st.intermediate_size != expected_inter ||
         st.head_dim != kMuseMcuHeadDim || st.layers.empty() ||
         ctx.weights == nullptr || ctx.host_parameters == nullptr ||
         ctx.row_positions == nullptr || ctx.row_sequence_slots == nullptr ||
         ctx.model_state.block_table.block_tables == nullptr) {
-        return pause_if_running();
+        return decline(true);
     }
 
     std::uint32_t kv_kind = 0u;
@@ -758,21 +809,21 @@ Status try_muse_glimmer_mcu(
         if (rkv.k_pool == nullptr ||
             rkv.v_pool == nullptr ||
             rkv.page_tokens != 16u ||
-            rkv.kv_heads != kMuseMcuKvHeads ||
+            rkv.kv_heads != expected_kv_heads ||
             rkv.head_dim != kMuseMcuHeadDim ||
             !sink_ok) {
-            return Status::make_ok();
+            return decline(false);
         }
         if (rkv.format.k_bits == 5u) kv_kind = 0u;
         else if (rkv.format.k_bits == 4u) kv_kind = 1u;
-        else return Status::make_ok();
+        else return decline(false);
     } else {
         if (ctx.model_state.kv_bf16.k_pool == nullptr ||
             ctx.model_state.kv_bf16.v_pool == nullptr ||
             ctx.model_state.kv_bf16.page_tokens != 16u ||
-            ctx.model_state.kv_bf16.kv_heads != kMuseMcuKvHeads ||
+            ctx.model_state.kv_bf16.kv_heads != expected_kv_heads ||
             ctx.model_state.kv_bf16.head_dim != kMuseMcuHeadDim) {
-            return Status::make_ok();
+            return decline(false);
         }
         kv_kind = 2u;
     }
@@ -784,7 +835,7 @@ Status try_muse_glimmer_mcu(
     if (st.uses_swa_ring) {
         if (swa_view == nullptr || swa_view->ring_pages == 0u ||
             swa_view->num_swa_layers < st.num_swa_layers) {
-            return Status::make_ok();
+            return decline(false);
         }
         if (is_rotg4) {
             const bool swa_sink_ok =
@@ -794,35 +845,38 @@ Status try_muse_glimmer_mcu(
             if (swa_view->kv_rotg4.k_pool == nullptr ||
                 swa_view->kv_rotg4.v_pool == nullptr ||
                 swa_view->kv_rotg4.page_tokens != 16u ||
-                swa_view->kv_rotg4.kv_heads != kMuseMcuKvHeads ||
+                swa_view->kv_rotg4.kv_heads != expected_kv_heads ||
                 swa_view->kv_rotg4.head_dim != kMuseMcuHeadDim ||
                 swa_view->kv_rotg4.format.k_bits != ctx.model_state.kv_rotg4.format.k_bits ||
                 !swa_sink_ok) {
-                return Status::make_ok();
+                return decline(false);
             }
         } else {
             if (swa_view->kv_bf16.k_pool == nullptr ||
                 swa_view->kv_bf16.v_pool == nullptr ||
                 swa_view->kv_bf16.page_tokens != 16u ||
-                swa_view->kv_bf16.kv_heads != kMuseMcuKvHeads ||
+                swa_view->kv_bf16.kv_heads != expected_kv_heads ||
                 swa_view->kv_bf16.head_dim != kMuseMcuHeadDim) {
-                return Status::make_ok();
+                return decline(false);
             }
         }
     }
 
     int device = 0;
-    if (hipGetDevice(&device) != hipSuccess) return Status::make_ok();
+    if (hipGetDevice(&device) != hipSuccess) return decline(false);
 
     auto* rt = st.mcu_session.impl.get();
-    if (!rt->initialized || rt->device != device) {
+    if (!rt->initialized || rt->device != device || rt->tp_size != expected_tp) {
         std::vector<MuseGlimmerLayerDesc> descs;
         if (!build_layer_descs(st, ctx.weights, ctx.host_parameters, descs)) {
-            return Status::make_ok();
+            return decline(false);
         }
         if (rt->initialized) (void)rt->shutdown();
         Status ist = rt->init(device, st, descs);
-        if (!ist.ok()) return ist;
+        if (!ist.ok()) {
+            if (has_tp_barrier) (void)tp_barrier->agree_on_megakernel(false);
+            return ist;
+        }
     }
 
     const auto& lmw = ctx.weights[st.lm_head_weight];
@@ -875,7 +929,7 @@ Status try_muse_glimmer_mcu(
         embw.payload.block.scales != nullptr &&
         embw.cols == kMuseMcuHidden && embw.k_padded == kMuseMcuHidden && embw.rows > 0u;
     const bool use_fused_embed = (token_ids != nullptr) && (embed_bf16_ok || embed_i8_ok);
-    if (!use_fused_embed && input_hidden == nullptr) return Status::make_ok();
+    if (!use_fused_embed && input_hidden == nullptr) return decline(false);
 
     MuseMcuDynamicArgs dyn{};
     dyn.workspace = rt->dev_workspace;
@@ -924,9 +978,9 @@ Status try_muse_glimmer_mcu(
     const std::uint32_t vis_tok = std::max(ctx.spec.max_visible_tokens, rows);
     const std::uint32_t swa_vis_tok = (rt->swa_window != 0u) ? std::min(vis_tok, rt->swa_window) : vis_tok;
     const std::uint32_t attn_splits_swa =
-        choose_mcu_attn_splits(rows, swa_vis_tok, is_rotg4, use_verify_shared, verify_groups);
+        choose_mcu_attn_splits(rows, swa_vis_tok, is_rotg4, use_verify_shared, verify_groups, expected_kv_heads);
     const std::uint32_t attn_splits_global =
-        choose_mcu_attn_splits(rows, vis_tok, is_rotg4, use_verify_shared, verify_groups);
+        choose_mcu_attn_splits(rows, vis_tok, is_rotg4, use_verify_shared, verify_groups, expected_kv_heads);
 
     dyn.kv_is_rotg4 = is_rotg4 ? 1u : 0u;
     dyn.kv_k_bits = is_rotg4 ? ctx.model_state.kv_rotg4.format.k_bits : 4u;
@@ -942,6 +996,7 @@ Status try_muse_glimmer_mcu(
         dyn.tap_layers[tp] = st.hidden_taps[tp];
         dyn.tap_outputs[tp] = static_cast<bf16_t*>(ctx.external_outputs[4u + tp]);
         if (dyn.tap_outputs[tp] == nullptr) {
+            if (has_tp_barrier) (void)tp_barrier->agree_on_megakernel(false);
             return Status::invalid_state("muse_glimmer mcu: null hidden tap", __FILE__, __LINE__);
         }
     }
@@ -978,6 +1033,23 @@ Status try_muse_glimmer_mcu(
     dyn.sampled_out = sampled_out;
     dyn.ctrl = rt->dev_ctrl;
     dyn.error_word = rt->dev_error_word;
+    dyn.tp_size = expected_tp;
+    dyn.tp_rank = is_tp2 ? ctx.tp_rank : 0u;
+    dyn.tp_seq_base = is_tp2 ? rt->tp_seq_base : 0u;
+    dyn.local_q_heads = expected_q_heads;
+    dyn.local_kv_heads = expected_kv_heads;
+    dyn.local_query = expected_query;
+    dyn.local_kv = expected_kv;
+    dyn.local_inter = expected_inter;
+    dyn.tp_my_inbox = is_tp2 ? ctx.tp_fg_my_inbox : nullptr;
+    dyn.tp_peer_inbox = is_tp2 ? ctx.tp_fg_peer_inbox : nullptr;
+    dyn.tp_aborted = is_tp2 ? ctx.tp_fg4_aborted : nullptr;
+
+    if (has_tp_barrier) {
+        auto ag = tp_barrier->agree_on_megakernel(true);
+        if (!ag.ok()) return ag.status();
+        if (!ag.value()) return pause_if_running();
+    }
 
     if (!rt->bindings_valid || rt->last_rows != rows || rt->last_kv_kind != kv_kind ||
         rt->last_attn_splits_swa != attn_splits_swa ||
@@ -994,6 +1066,10 @@ Status try_muse_glimmer_mcu(
             ? (kv_kind == 0u ? kVarAttnVerifyK5 : kVarAttnVerifyK4)
             : (kv_kind == 0u ? kVarAttnSplitK5 : (kv_kind == 1u ? kVarAttnSplitK4 : kVarAttnSplitBf16));
 
+        const std::uint32_t attn_red_per_row = rt->local_q_heads >> 3u;
+        const std::uint32_t swiglu_per_row = ((rt->local_inter >> 7u) + 7u) >> 3u;
+        const std::uint32_t mlp_gu_blk_per_split = rt->local_inter >> 5u;
+
         for (const auto& nm : rt->node_meta) {
             auto& b = h_bind[nm.pc];
             switch (nm.kind) {
@@ -1001,10 +1077,10 @@ Status try_muse_glimmer_mcu(
                     b.workgroup_count_x = rows;
                     break;
                 case NodeGridKind::Rows4:
-                    b.workgroup_count_x = rows * 4u;
+                    b.workgroup_count_x = rows * attn_red_per_row;
                     break;
                 case NodeGridKind::Rows20:
-                    b.workgroup_count_x = rows * 20u;
+                    b.workgroup_count_x = rows * swiglu_per_row;
                     break;
                 case NodeGridKind::QkvAppend:
                     b.variant_id = qkv_var;
@@ -1014,10 +1090,10 @@ Status try_muse_glimmer_mcu(
                     const std::uint32_t sp = (nm.is_swa != 0u) ? attn_splits_swa : attn_splits_global;
                     b.variant_id = attn_var;
                     b.workgroup_count_x = use_verify_shared
-                        ? (verify_groups * kMuseMcuKvHeads * sp)
+                        ? (verify_groups * rt->local_kv_heads * sp)
                         : (is_rotg4
-                            ? (rows * kMuseMcuKvHeads * sp)
-                            : (rows * kMuseMcuKvHeads * 2u * sp));
+                            ? (rows * rt->local_kv_heads * sp)
+                            : (rows * rt->local_kv_heads * 2u * sp));
                     break;
                 }
                 case NodeGridKind::TailLm:
@@ -1042,7 +1118,7 @@ Status try_muse_glimmer_mcu(
                     b.workgroup_count_x = (can_run_lm && is_stochastic) ? rows : 1u;
                     break;
                 case NodeGridKind::MlpGu:
-                    b.workgroup_count_x = 624u * kMuseMcuMlpGuSplits;
+                    b.workgroup_count_x = mlp_gu_blk_per_split * ((rt->tp_size == 2u) ? 1u : kMuseMcuMlpGuSplits);
                     break;
                 default:
                     break;
@@ -1093,26 +1169,37 @@ Status try_muse_glimmer_mcu(
     if (const Status ew = rt->session.wait_epoch_done(epoch, 30000u); !ew.ok()) {
         std::fprintf(
             stderr,
-            "MUSE_MCU_TIMEOUT: epoch=%u wait_pc=%u read=%llu write=%llu fault=%u\n",
-            epoch, rt->session.fsm().last_wait_pc(),
+            "MUSE_MCU_TIMEOUT: rank=%u epoch=%u wait_pc=%u read=%llu write=%llu fault=%u\n",
+            dyn.tp_rank, epoch, rt->session.fsm().last_wait_pc(),
             static_cast<unsigned long long>(rt->session.queue().host_consumed_index()),
             static_cast<unsigned long long>(rt->session.queue().host_queued_index()),
             static_cast<unsigned>(rt->session.fsm().fault_code()));
+        const Status err = Status::invalid_state("muse_glimmer mcu epoch timed out", __FILE__, __LINE__);
+        if (has_tp_barrier) {
+            tp_barrier->abort(err);
+        }
         rt->initialized = false;
         (void)rt->session.stop_resident();
-        return Status::invalid_state("muse_glimmer mcu epoch timed out", __FILE__, __LINE__);
+        return err;
     }
 
     const std::uint32_t rc = std::atomic_ref<std::uint32_t>(sig[2]).load(std::memory_order_acquire);
     if (rc != 0u) {
         const auto* hs = rt->session.fsm().host_state();
-        std::fprintf(stderr, "MUSE_MCU_FSM_ERR: rc=%u sup=%u fault=%u fpc=%u fvar=%u\n",
-                     rc, hs ? hs->supervisor : 0u, hs ? hs->fault_code : 0u,
+        std::fprintf(stderr, "MUSE_MCU_FSM_ERR: rank=%u rc=%u sup=%u fault=%u fpc=%u fvar=%u\n",
+                     dyn.tp_rank, rc, hs ? hs->supervisor : 0u, hs ? hs->fault_code : 0u,
                      hs ? hs->fault_pc : 0u, hs ? hs->fault_variant : 0u);
+        const Status err = Status::invalid_state("muse_glimmer mcu fsm error", __FILE__, __LINE__);
+        if (has_tp_barrier) {
+            tp_barrier->abort(err);
+        }
         rt->initialized = false;
-        return Status::invalid_state("muse_glimmer mcu fsm error", __FILE__, __LINE__);
+        return err;
     }
 
+    if (is_tp2) {
+        rt->tp_seq_base += 2u * rt->layer_count;
+    }
     execution::record_physical_launch(1u);
     execution::record_optimized_op();
     executed = true;

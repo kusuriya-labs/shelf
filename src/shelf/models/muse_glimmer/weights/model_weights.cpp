@@ -1,6 +1,8 @@
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
 
+#include <shelf/models/common/tensor_partition.h>
 #include <shelf/quantization/weight_format.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 #include <shelf/weights/weight_store.h>
 
 #include <cstdint>
@@ -159,6 +161,48 @@ Status validate_store(const WeightStore& store, const Config& cfg, const std::st
 
 }
 
+Result<shelf::runtime::TensorParallelContext> make_tensor_parallel_context(
+    const Config& cfg,
+    std::uint32_t tp_size,
+    std::uint32_t tp_rank) {
+    if (!::shelf::runtime::is_power_of_two_degree(tp_size)) {
+        return Status::unsupported(
+            "tp_size must be a power of two (1, 2, 4, 8, ...)", __FILE__, __LINE__);
+    }
+    if (tp_rank >= tp_size) {
+        return Status::invalid_argument("tp_rank out of range", __FILE__, __LINE__);
+    }
+    shelf::runtime::TensorParallelContext ctx;
+    ctx.tp_size = tp_size;
+    ctx.tp_rank = tp_rank;
+
+    std::uint32_t kv_replication = 1u;
+    std::uint32_t kv_rank = 0u;
+    if (tp_size > 1u) {
+        Status st = models::require_tp_divisible(
+            cfg.num_attention_heads, tp_size,
+            "muse_glimmer tp requires num_attention_heads divisible by tp_size");
+        if (!st.ok()) return st;
+        st = models::resolve_kv_head_replication(
+            cfg.num_key_value_heads, tp_size, tp_rank, kv_replication, kv_rank);
+        if (!st.ok()) return st;
+        st = models::require_tp_divisible(
+            cfg.intermediate_size, tp_size,
+            "muse_glimmer tp requires intermediate_size divisible by tp_size");
+        if (!st.ok()) return st;
+    }
+
+    ctx.local_attention_heads = static_cast<std::uint32_t>(cfg.num_attention_heads / tp_size);
+    ctx.local_key_value_heads =
+        static_cast<std::uint32_t>((cfg.num_key_value_heads * kv_replication) / tp_size);
+    ctx.local_intermediate_size = static_cast<std::uint32_t>(cfg.intermediate_size / tp_size);
+    ctx.local_vocab_size = static_cast<std::uint32_t>(cfg.vocab_size);
+    ctx.vocab_parallel_lm_head = false;
+    ctx.lm_head_tp_size = 1u;
+    ctx.lm_head_tp_rank = 0u;
+    return ctx;
+}
+
 Status validate_checkpoint(const SafetensorsCollection& c, const Config& cfg) {
     const std::string prefix = resolve_prefix_collection(c, cfg);
     const auto h = cfg.hidden_size;
@@ -248,12 +292,46 @@ Result<ModelWeights> load_weights(const std::string& dir,
     if (!st.ok()) return st;
 
     const bool has_standalone_head = store.has_tensor("lm_head.weight");
+    const std::uint32_t tp_size = options.tp_size == 0u ? 1u : options.tp_size;
+    const std::uint32_t tp_rank = options.tp_rank;
+    auto tp_ctx_res = make_tensor_parallel_context(cfg, tp_size, tp_rank);
+    if (!tp_ctx_res.ok()) return tp_ctx_res.status();
+
+    std::uint32_t kv_replication = 1u;
+    std::uint32_t kv_rank = 0u;
+    if (tp_size > 1u) {
+        st = models::resolve_kv_head_replication(
+            cfg.num_key_value_heads, tp_size, tp_rank, kv_replication, kv_rank);
+        if (!st.ok()) return st;
+    }
+    const std::uint32_t kv_world = tp_size / kv_replication;
+
+    shelf::weights::ShardSpec replicated_shard{};
+    shelf::weights::ShardSpec col_shard{};
+    col_shard.axis = tp_size > 1u ? shelf::weights::PartitionAxis::ColParallel
+                                  : shelf::weights::PartitionAxis::Replicated;
+    col_shard.rank = tp_rank;
+    col_shard.world_size = tp_size;
+
+    shelf::weights::ShardSpec row_shard{};
+    row_shard.axis = tp_size > 1u ? shelf::weights::PartitionAxis::RowParallel
+                                  : shelf::weights::PartitionAxis::Replicated;
+    row_shard.rank = tp_rank;
+    row_shard.world_size = tp_size;
+
+    shelf::weights::ShardSpec kv_col_shard{};
+    kv_col_shard.axis = kv_world > 1u ? shelf::weights::PartitionAxis::ColParallel
+                                      : shelf::weights::PartitionAxis::Replicated;
+    kv_col_shard.rank = kv_rank;
+    kv_col_shard.world_size = kv_world;
 
     auto load_mat = [&](const std::string& name,
                         bool allow_int8_w32_compress,
+                        const shelf::weights::ShardSpec& shard,
                         shelf::weights::MatrixWeight& dst) -> Status {
         MatrixLoadRequest req;
         req.logical_name = name;
+        req.shard = shard;
         req.placement.allow_int8_w32_compress = allow_int8_w32_compress;
         auto r = store.load_matrix(req, arena, nullptr, stream);
         if (!r.ok()) return r.status();
@@ -268,10 +346,10 @@ Result<ModelWeights> load_weights(const std::string& dir,
     };
 
     ModelWeights w;
-    st = load_mat(prefix + "embed_tokens.weight", false, w.embed_tokens);
+    st = load_mat(prefix + "embed_tokens.weight", false, replicated_shard, w.embed_tokens);
     if (!st.ok()) return st;
     if (has_standalone_head) {
-        st = load_mat("lm_head.weight", options.quantize_lm_head_int8_w32, w.lm_head);
+        st = load_mat("lm_head.weight", options.quantize_lm_head_int8_w32, replicated_shard, w.lm_head);
         if (!st.ok()) return st;
         w.lm_head_tied = false;
     } else if (options.quantize_lm_head_int8_w32) {
@@ -279,7 +357,7 @@ Result<ModelWeights> load_weights(const std::string& dir,
             w.lm_head = w.embed_tokens;
             w.lm_head_tied = true;
         } else {
-            st = load_mat(prefix + "embed_tokens.weight", true, w.lm_head);
+            st = load_mat(prefix + "embed_tokens.weight", true, replicated_shard, w.lm_head);
             if (!st.ok()) return st;
             w.lm_head_tied = false;
         }
@@ -302,19 +380,22 @@ Result<ModelWeights> load_weights(const std::string& dir,
             st = load_vec(p + item.first, *item.second);
             if (!st.ok()) return st;
         }
-        for (const auto& item :
-             std::initializer_list<std::pair<const char*, shelf::weights::MatrixWeight*>>{
-                 {"self_attn.q_proj.weight", &l.q_proj},
-                 {"self_attn.k_proj.weight", &l.k_proj},
-                 {"self_attn.v_proj.weight", &l.v_proj},
-                 {"self_attn.gate_proj.weight", &l.attn_gate_proj},
-                 {"self_attn.o_proj.weight", &l.o_proj},
-                 {"mlp.gate_proj.weight", &l.mlp_gate_proj},
-                 {"mlp.up_proj.weight", &l.mlp_up_proj},
-                 {"mlp.down_proj.weight", &l.mlp_down_proj}}) {
-            st = load_mat(p + item.first, false, *item.second);
-            if (!st.ok()) return st;
-        }
+        st = load_mat(p + "self_attn.q_proj.weight", false, col_shard, l.q_proj);
+        if (!st.ok()) return st;
+        st = load_mat(p + "self_attn.k_proj.weight", false, kv_col_shard, l.k_proj);
+        if (!st.ok()) return st;
+        st = load_mat(p + "self_attn.v_proj.weight", false, kv_col_shard, l.v_proj);
+        if (!st.ok()) return st;
+        st = load_mat(p + "self_attn.gate_proj.weight", false, col_shard, l.attn_gate_proj);
+        if (!st.ok()) return st;
+        st = load_mat(p + "self_attn.o_proj.weight", false, row_shard, l.o_proj);
+        if (!st.ok()) return st;
+        st = load_mat(p + "mlp.gate_proj.weight", false, col_shard, l.mlp_gate_proj);
+        if (!st.ok()) return st;
+        st = load_mat(p + "mlp.up_proj.weight", false, col_shard, l.mlp_up_proj);
+        if (!st.ok()) return st;
+        st = load_mat(p + "mlp.down_proj.weight", false, row_shard, l.mlp_down_proj);
+        if (!st.ok()) return st;
     }
 
     const hipError_t sync_err = hipStreamSynchronize(stream);
