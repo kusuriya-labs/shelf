@@ -47,4 +47,9 @@ Result<GpuMcuWorkerSubstrate> gpu_mcu_create_worker_substrate(
     uint32_t fsm_dynamic_lds_bytes = kGpuMcuDefaultFsmDynamicLdsBytes,
     uint32_t queue_size = kAqlDefaultQueueSize);
 
+Result<GpuMcuWorkerSubstrate> gpu_mcu_create_noncoop_worker_substrate(
+    int device,
+    uint32_t control_wgps = 1u,
+    uint32_t queue_size = kAqlDefaultQueueSize);
+
 }

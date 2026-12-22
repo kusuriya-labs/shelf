@@ -706,11 +706,16 @@ bool muse_glimmer_mcu_context_eligible(
     std::uint32_t rows,
     std::uint32_t num_requests,
     std::uint32_t max_visible_tokens,
-    bool kv_is_rotg4) noexcept {
+    bool kv_is_rotg4,
+    std::uint32_t tp_size) noexcept {
     if (rows == 0u || rows > kMuseMcuMaxRows || num_requests == 0u || num_requests > rows) {
         return false;
     }
     const bool has_verify = (rows > num_requests);
+    if (tp_size <= 1u && has_verify && num_requests == 1u &&
+        (rows == kMuseMcuMaxRows || max_visible_tokens > 8192u)) {
+        return false;
+    }
     if (kv_is_rotg4) {
         return true;
     }
@@ -718,6 +723,14 @@ bool muse_glimmer_mcu_context_eligible(
         return max_visible_tokens <= kMuseMcuVerifyMaxVisible;
     }
     return max_visible_tokens <= kMuseMcuDecodeShortMaxVisible;
+}
+
+Status pause_muse_glimmer_mcu_resident(const DirectModelState& st) noexcept {
+    auto* rt_ptr = st.mcu_session.impl.get();
+    if (rt_ptr != nullptr && rt_ptr->initialized) {
+        return rt_ptr->session.stop_resident();
+    }
+    return Status::make_ok();
 }
 
 Status try_muse_glimmer_mcu(
@@ -781,7 +794,7 @@ Status try_muse_glimmer_mcu(
 
     if (!tp_ok ||
         !muse_glimmer_mcu_context_eligible(
-            ctx.actual_rows, ctx.num_requests, ctx.spec.max_visible_tokens, is_rotg4) ||
+            ctx.actual_rows, ctx.num_requests, ctx.spec.max_visible_tokens, is_rotg4, expected_tp) ||
         (ctx.role != runtime::ExecutionRole::Decode && ctx.role != runtime::ExecutionRole::Verify) ||
         ctx.num_prefill_requests != 0u || ctx.mm_embed_count != 0u ||
         ctx.value_trace || ctx.layer_override_count != 0u ||
@@ -811,12 +824,13 @@ Status try_muse_glimmer_mcu(
             rkv.page_tokens != 16u ||
             rkv.kv_heads != expected_kv_heads ||
             rkv.head_dim != kMuseMcuHeadDim ||
+            rkv.format.v_bits != 4u ||
             !sink_ok) {
-            return decline(false);
+            return decline(true);
         }
         if (rkv.format.k_bits == 5u) kv_kind = 0u;
         else if (rkv.format.k_bits == 4u) kv_kind = 1u;
-        else return decline(false);
+        else return decline(true);
     } else {
         if (ctx.model_state.kv_bf16.k_pool == nullptr ||
             ctx.model_state.kv_bf16.v_pool == nullptr ||
@@ -848,8 +862,9 @@ Status try_muse_glimmer_mcu(
                 swa_view->kv_rotg4.kv_heads != expected_kv_heads ||
                 swa_view->kv_rotg4.head_dim != kMuseMcuHeadDim ||
                 swa_view->kv_rotg4.format.k_bits != ctx.model_state.kv_rotg4.format.k_bits ||
+                swa_view->kv_rotg4.format.v_bits != 4u ||
                 !swa_sink_ok) {
-                return decline(false);
+                return decline(true);
             }
         } else {
             if (swa_view->kv_bf16.k_pool == nullptr ||

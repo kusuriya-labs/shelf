@@ -1,4 +1,5 @@
 #include <shelf/models/mistral5/state/tp_team.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 #include <shelf/models/mistral5/kernels/dsa.h>
 #include <shelf/models/mistral5/kernels/ops.h>
 
@@ -15,7 +16,7 @@
 #include <vector>
 
 namespace shelf::mistral5 {
-namespace {
+SHELF_M5_KERNEL_NS_BEGIN
 
 struct P2pFlagPtrs {
     std::uint32_t* ptrs[4];
@@ -2040,7 +2041,7 @@ bool ptrs_aligned16(const void* a, const void* b, const void* c = nullptr, const
     return (bits & 15u) == 0u;
 }
 
-}  // namespace
+SHELF_M5_KERNEL_NS_END
 
 hipError_t launch_gather_logits(
     float* dst, const float* src, std::uint32_t rows, std::uint32_t row_offset,
@@ -2051,7 +2052,7 @@ hipError_t launch_gather_logits(
         row_offset > src_rows || rows > src_rows - row_offset ||
         local_vocab == 0u || vocab_offset > vocab || local_vocab > vocab - vocab_offset ||
         vocab > 0x7fffffffu) return hipErrorInvalidValue;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gather_logits_kernel, dim3((local_vocab + 255u) / 256u, rows),
         dim3(256u), 0u, stream, dst, src + static_cast<std::size_t>(row_offset) * local_vocab,
         vocab, local_vocab, vocab_offset);
@@ -2062,7 +2063,7 @@ hipError_t launch_tp2_local_merge(
     const float* partial_o, const float* partial_lse, bf16_t* output,
     std::uint32_t rows, hipStream_t stream) {
     const std::size_t heads = static_cast<std::size_t>(rows) * 8u;
-    hipLaunchKernelGGL(mistral5_dcp_lse_reduce2_kernel, dim3(heads), dim3(256u), 0u, stream,
+    SHELF_M5_LAUNCH(mistral5_dcp_lse_reduce2_kernel, dim3(heads), dim3(256u), 0u, stream,
                        partial_o, partial_lse, partial_o + heads * 256u, partial_lse + heads,
                        output, rows, 8u, 8u, 0u, 256u);
     return hipGetLastError();
@@ -2101,7 +2102,7 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
         const std::uint64_t work = aligned ? ((elems + 3u) >> 2u) : elems;
         const std::uint64_t raw_b = (work + 255u) >> 8u;
         const std::uint32_t blocks = static_cast<std::uint32_t>(raw_b == 0u ? 1u : (raw_b > 1024u ? 1024u : raw_b));
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_p2p_pack_push1_dcp_topk_u16f16_kernel,
             dim3(blocks), dim3(256u), 0u, stream,
             dst_packed, peer_sc, peer_ps, elems, aligned ? 1u : 0u,
@@ -2114,7 +2115,7 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
         peers.counts[self_rank] = self_cnt;
         peers.packed[1u - self_rank] = dst_packed;
         peers.counts[1u - self_rank] = dst_counts != nullptr ? dst_counts : peer_cnt;
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_dcp_topk_merge_p2p_u16f16_kernel,
             dim3(rows), dim3(256u), 0u, stream,
             peers, self_sc, self_ps, owned_local_slots, owned_counts,
@@ -2127,7 +2128,7 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
     const std::uint64_t nbytes = elems * sizeof(float);
     const bool aligned_sc = ptrs_aligned16(dst_sc, peer_sc);
     const bool aligned_ps = ptrs_aligned16(dst_ps, peer_ps);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_p2p_push1_bytes_kernel,
         dim3(vec_grid_blocks(elems * 2u, aligned_sc)), dim3(256u), 0u, stream,
         reinterpret_cast<std::uint8_t*>(dst_sc),
@@ -2136,7 +2137,7 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
 
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_p2p_push1_bytes_kernel,
         dim3(vec_grid_blocks(elems * 2u, aligned_ps)), dim3(256u), 0u, stream,
         reinterpret_cast<std::uint8_t*>(dst_ps),
@@ -2152,7 +2153,7 @@ hipError_t launch_dcp_topk_merge_single_gpu_bench(
     peers.scores[1u - self_rank] = dst_sc;
     peers.pos[1u - self_rank] = dst_ps;
     peers.counts[1u - self_rank] = peer_cnt;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_dcp_topk_merge_p2p_kernel,
         dim3(rows), dim3(256u), 0u, stream,
         peers, owned_local_slots, owned_counts,
@@ -2203,7 +2204,7 @@ hipError_t launch_p2p_fusion_single_gpu_verify(
     const std::uint32_t b_shr = rows;
     const std::uint32_t aligned_lat =
         (ptrs_aligned16(moe_w2_compact, latent_acc, peer_latent_inbox) && ((latent_dim & 7u) == 0u)) ? 1u : 0u;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_p2p_push_moe_combine_tp2_kernel,
         dim3(rows), dim3(256u), 0u, stream,
         moe_w2_compact, topk_weights, latent_acc, peer_latent_inbox,
@@ -2213,7 +2214,7 @@ hipError_t launch_p2p_fusion_single_gpu_verify(
 
     const std::uint32_t push_aligned =
         (ptrs_aligned16(shared_out, pushed_shared_out) && ((dim & 7u) == 0u)) ? 1u : 0u;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_p2p_acquire_reduce_rmsnorm_tp2_kernel,
         dim3(rows), dim3(256u), 0u, stream,
         latent_acc, peer_latent_inbox, latent_norm_w, latent_normed_out,
@@ -2223,7 +2224,7 @@ hipError_t launch_p2p_fusion_single_gpu_verify(
     err = hipGetLastError();
     if (err != hipSuccess) return err;
 
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         (mistral5_p2p_ar2_wr_fused_kernel<true, 3u, true>),
         dim3(rows), dim3(256u), 0u, stream,
         shared_out, routed_out, const_cast<bf16_t*>(peer_shared_inbox), pushed_shared_out,
@@ -2235,7 +2236,7 @@ hipError_t launch_p2p_fusion_single_gpu_verify(
     err = hipGetLastError();
     if (err != hipSuccess) return err;
 
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         (mistral5_p2p_ar2_mtp_add_rmsnorm_kernel<true, true, true>),
         dim3(rows), dim3(256u), 0u, stream,
         shared_out, mtp_a, routed_out, mtp_norm_w, mtp_res_out, mtp_norm_out,
@@ -2253,7 +2254,7 @@ Status TpTeam::launch_p2p_barrier(std::uint32_t rank, std::uint32_t peer_mask, s
         ptrs.ptrs[p] = residency_->p2p_signal_flags[p];
     }
     const auto& rr = residency_->ranks[rank];
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_p2p_barrier_kernel, dim3(1u), dim3(32u), 0u, residency_->ranks[rank].stream,
         residency_->p2p_epoch_counters[rank],
         residency_->p2p_signal_flags[rank],
@@ -2290,7 +2291,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
             const bool aligned = ptrs_aligned16(data, my_inbox, peer_inbox);
             if (residency_->mk_enabled && count <= 16384u) {
                 const std::uint32_t b_id = ring_group_.next_barrier_id(rank);
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_p2p_oneshot_ar2_bf16_kernel,
                     dim3(1u), dim3(256u), 0u, rr.stream,
                     data, my_inbox, peer_inbox,
@@ -2309,7 +2310,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
 
             const std::uint64_t nbytes = count * sizeof(bf16_t);
             const bool push_aligned = ptrs_aligned16(data, peer_inbox);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_push1_bytes_kernel,
                 dim3(vec_grid_blocks(count, push_aligned)), dim3(256u), 0u, rr.stream,
                 reinterpret_cast<std::uint8_t*>(peer_inbox),
@@ -2322,7 +2323,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
             Status bst = launch_p2p_barrier(rank, 0x3u);
             if (!bst.ok()) return bst;
             const bool red_aligned = ptrs_aligned16(data, my_inbox);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_reduce2_bf16_vec_kernel,
                 dim3(vec_grid_blocks(count, red_aligned)), dim3(256u), 0u, rr.stream,
                 data, my_inbox, data, nullptr, count, red_aligned ? 1u : 0u);
@@ -2346,7 +2347,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
 
         {
             const bool push_aligned = ptrs_aligned16(data, intra_comm);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_push1_bytes_kernel,
                 dim3(vec_grid_blocks(count, push_aligned)), dim3(256u), 0u, rr.stream,
                 reinterpret_cast<std::uint8_t*>(intra_comm),
@@ -2361,7 +2362,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
         if (!bst.ok()) return bst;
 
         if (count < 16u) {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_reduce2_bf16_vec_kernel,
                 dim3(1u), dim3(256u), 0u, rr.stream,
                 data, my_comm, data, cross_hier, count, 0u);
@@ -2371,7 +2372,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
             }
             bst = launch_p2p_barrier(rank, cross_mask);
             if (!bst.ok()) return bst;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_reduce2_bf16_vec_kernel,
                 dim3(1u), dim3(256u), 0u, rr.stream,
                 data, my_hier, data, nullptr, count, 0u);
@@ -2392,7 +2393,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
         {
             const bool aligned = ptrs_aligned16(
                 data + my_off, my_comm + my_off, data + my_off, cross_hier + my_off);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_reduce2_bf16_vec_kernel,
                 dim3(vec_grid_blocks(my_len, aligned)), dim3(256u), 0u, rr.stream,
                 data + my_off, my_comm + my_off, data + my_off, cross_hier + my_off,
@@ -2413,7 +2414,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
         {
             const bool aligned = ptrs_aligned16(
                 data + my_off, my_hier + my_off, data + my_off, intra_bcast + my_off);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_reduce2_bf16_vec_kernel,
                 dim3(vec_grid_blocks(my_len, aligned)), dim3(256u), 0u, rr.stream,
                 data + my_off, my_hier + my_off, data + my_off, intra_bcast + my_off,
@@ -2428,7 +2429,7 @@ Status TpTeam::all_reduce_bf16(std::uint32_t rank, bf16_t* data, std::uint64_t c
         if (!bst.ok()) return bst;
         {
             const bool aligned = ptrs_aligned16(my_bcast + other_off, data + other_off);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_copy_bf16_vec_kernel,
                 dim3(vec_grid_blocks(other_len, aligned)), dim3(256u), 0u, rr.stream,
                 my_bcast + other_off, data + other_off, other_len, aligned ? 1u : 0u);
@@ -2542,7 +2543,7 @@ Status TpTeam::all_reduce_bf16_wr_fused_tp2(
     if (!use_single_kernel) {
         const std::uint64_t nbytes = count * sizeof(bf16_t);
         const bool push_aligned = ptrs_aligned16(data, peer_inbox);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_p2p_push1_bytes_kernel,
             dim3(vec_grid_blocks(count, push_aligned)), dim3(256u), 0u, rr.stream,
             reinterpret_cast<std::uint8_t*>(peer_inbox),
@@ -2573,7 +2574,7 @@ Status TpTeam::all_reduce_bf16_wr_fused_tp2(
     }
     const bool has_read2 = (read2_out != nullptr && read2_logit != nullptr && norm2_weight != nullptr);
     auto launch_dec = [&](auto tag_r2, auto tag_s, auto tag_sp) {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_p2p_ar2_wr_fused_kernel<
                 decltype(tag_r2)::value, decltype(tag_s)::value, decltype(tag_sp)::value>),
             dim3(rows), dim3(256u), 0u, rr.stream,
@@ -2658,7 +2659,7 @@ Status TpTeam::all_reduce_bf16_mtp_add_rmsnorm_tp2(
     const bool has_b = (extra_b != nullptr);
     const bool has_res = (residual_out != nullptr);
     auto launch_mtp = [&](auto tag_b, auto tag_r, auto tag_sp) {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_p2p_ar2_mtp_add_rmsnorm_kernel<
                 decltype(tag_b)::value, decltype(tag_r)::value, decltype(tag_sp)::value>),
             dim3(rows), dim3(256u), 0u, rr.stream,
@@ -2714,7 +2715,7 @@ Status TpTeam::p2p_push_moe_combine_tp2(
     bf16_t* peer_inbox = residency_->p2p_comm_bufs[peer] + slot_off;
     const bool aligned = ptrs_aligned16(moe_w2_compact, latent_acc, peer_inbox) && ((latent_dim & 7u) == 0u);
     const std::uint32_t b_id = ring_group_.next_barrier_ids(rank, rows);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_p2p_push_moe_combine_tp2_kernel,
         dim3(rows), dim3(256u), 0u, rr.stream,
         moe_w2_compact, topk_weights, latent_acc, peer_inbox,
@@ -2757,7 +2758,7 @@ Status TpTeam::p2p_push_bf16_tp2(
     const std::uint64_t row_elems = count / rows;
     const bool aligned = ptrs_aligned16(data, peer_inbox) && ((row_elems & 7u) == 0u);
     const std::uint32_t b_id = ring_group_.next_barrier_ids(rank, rows);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_p2p_push_bf16_signal_tp2_kernel,
         dim3(rows), dim3(256u), 0u, rr.stream,
         data, peer_inbox,
@@ -2826,7 +2827,7 @@ Status TpTeam::p2p_acquire_reduce_rmsnorm_tp2(
         push_dim = 0u;
     }
 
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_p2p_acquire_reduce_rmsnorm_tp2_kernel,
         dim3(rows), dim3(256u), 0u, rr.stream,
         latent_acc, my_inbox, norm_weight, normed_out,
@@ -2878,7 +2879,7 @@ Status TpTeam::all_gather_q_bf16(
             const std::uint32_t peer = 1u - rank;
             bf16_t* peer_dst = residency_->dcp_p2p_q_bufs[peer] + base_off;
             const bool aligned = ptrs_aligned16(local_q, peer_dst);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_push1_bytes_kernel,
                 dim3(vec_grid_blocks(local_elems, aligned)), dim3(256u), 0u, rr.stream,
                 reinterpret_cast<std::uint8_t*>(peer_dst),
@@ -2893,7 +2894,7 @@ Status TpTeam::all_gather_q_bf16(
                     residency_->dcp_p2p_q_bufs[p] + base_off + static_cast<std::size_t>(rank) * slot_elems);
             }
             const bool aligned = ptrs_aligned16(local_q, dsts[0], dsts[1], dsts[2]);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_push3_bytes_kernel,
                 dim3(vec_grid_blocks(local_elems, aligned)), dim3(256u), 0u, rr.stream,
                 dsts[0], dsts[1], dsts[2],
@@ -2917,11 +2918,11 @@ Status TpTeam::all_gather_q_bf16(
             if ((local_row_elems % 8u) == 0u && ptrs_aligned16(p0, p1, full_q)) {
                 const std::uint32_t local_row_u4 = static_cast<std::uint32_t>(local_row_elems >> 3u);
                 const dim3 grid((local_row_u4 + 255u) / 256u, rows, 1u);
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_tp_allgather_q2_bf16_vec_kernel, grid, dim3(256u), 0u, rr.stream,
                     p0, p1, full_q, rows, local_row_u4);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_tp_allgather_q2_bf16_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
                     p0, p1, full_q, rows, local_q_heads, head_dim);
             }
@@ -2931,7 +2932,7 @@ Status TpTeam::all_gather_q_bf16(
             const bf16_t* p1 = (rank == 1u) ? local_q : (my_base + 1u * slot_elems);
             const bf16_t* p2 = (rank == 2u) ? local_q : (my_base + 2u * slot_elems);
             const bf16_t* p3 = (rank == 3u) ? local_q : (my_base + 3u * slot_elems);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_tp_allgather_q4_bf16_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
                 p0, p1, p2, p3, full_q, rows, local_q_heads, head_dim);
         }
@@ -3009,7 +3010,7 @@ Status TpTeam::all_gather_dcp_topk(
             if (tp_size_ == 2u) {
                 void* dst = get_peer_dst(1u - rank);
                 const bool aligned = ptrs_aligned16(src, dst);
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_p2p_push1_bytes_kernel,
                     dim3(vec_grid_blocks(count16 << 3u, aligned)), dim3(256u), 0u, rr.stream,
                     static_cast<std::uint8_t*>(dst), static_cast<const std::uint8_t*>(src),
@@ -3022,7 +3023,7 @@ Status TpTeam::all_gather_dcp_topk(
                     dsts[di++] = static_cast<std::uint8_t*>(get_peer_dst(p));
                 }
                 const bool aligned = ptrs_aligned16(src, dsts[0], dsts[1], dsts[2]);
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_p2p_push3_bytes_kernel,
                     dim3(vec_grid_blocks(count16 << 3u, aligned)), dim3(256u), 0u, rr.stream,
                     dsts[0], dsts[1], dsts[2], static_cast<const std::uint8_t*>(src),
@@ -3046,7 +3047,7 @@ Status TpTeam::all_gather_dcp_topk(
                 const std::uint64_t raw_b = (work + 255u) >> 8u;
                 const std::uint32_t blocks = static_cast<std::uint32_t>(
                     raw_b == 0u ? 1u : (raw_b > 1024u ? 1024u : raw_b));
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_p2p_pack_push1_dcp_topk_u16f16_kernel,
                     dim3(blocks), dim3(256u), 0u, rr.stream,
                     dst, local_scores, local_pos, elems, aligned ? 1u : 0u,
@@ -3069,7 +3070,7 @@ Status TpTeam::all_gather_dcp_topk(
                 const std::uint64_t raw_b = (work + 255u) >> 8u;
                 const std::uint32_t blocks = static_cast<std::uint32_t>(
                     raw_b == 0u ? 1u : (raw_b > 1024u ? 1024u : raw_b));
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_p2p_pack_push3_dcp_topk_u16f16_kernel,
                     dim3(blocks), dim3(256u), 0u, rr.stream,
                     dsts[0], dsts[1], dsts[2], local_scores, local_pos, elems, aligned ? 1u : 0u);
@@ -3100,7 +3101,7 @@ Status TpTeam::all_gather_dcp_topk(
                     peers.counts[r] = residency_->dcp_p2p_topk_counts[rank] + row_base + sub_r;
                 }
             }
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_dcp_topk_merge_p2p_u16f16_kernel,
                 dim3(rows), dim3(256u), 0u, rr.stream,
                 peers, local_scores, local_pos, owned_local_slots, owned_counts,
@@ -3144,7 +3145,7 @@ Status TpTeam::all_gather_dcp_topk(
                 peers.counts[r] = residency_->dcp_p2p_topk_counts[rank] + row_base + sub_r;
             }
         }
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_dcp_topk_merge_p2p_kernel,
             dim3(rows), dim3(256u), 0u, rr.stream,
             peers, owned_local_slots, owned_counts,
@@ -3270,7 +3271,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
             if (tp_size_ == 2u) {
                 float* dst = get_peer_dst(1u - rank);
                 const bool aligned = ptrs_aligned16(src, dst);
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_p2p_push1_bytes_kernel,
                     dim3(vec_grid_blocks(elems * 2u, aligned)), dim3(256u), 0u, rr.stream,
                     reinterpret_cast<std::uint8_t*>(dst),
@@ -3284,7 +3285,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
                     dsts[di++] = reinterpret_cast<std::uint8_t*>(get_peer_dst(p));
                 }
                 const bool aligned = ptrs_aligned16(src, dsts[0], dsts[1], dsts[2]);
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_p2p_push3_bytes_kernel,
                     dim3(vec_grid_blocks(elems * 2u, aligned)), dim3(256u), 0u, rr.stream,
                     dsts[0], dsts[1], dsts[2],
@@ -3317,7 +3318,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
             const std::uint32_t peer = 1u - rank;
             const std::uint32_t peer_head_offset = (q_head_offset == 0u) ? local_q_heads : 0u;
             const std::uint32_t b_id = ring_group_.next_barrier_ids(rank, rows);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_p2p_dcp_lse_tp2_oneshot_kernel,
                 dim3(rows), dim3(256u), 0u, rr.stream,
                 partial_o_f32, partial_lse_f32,
@@ -3344,7 +3345,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
             const std::uint32_t head_dim_u4 = head_dim >> 2u;
             const std::uint32_t local_row_u4 = local_q_heads * head_dim_u4;
             const dim3 push_grid((local_row_u4 + 255u) / 256u, rows, 1u);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_push_dcp_o_half_vec_kernel, push_grid, dim3(256u), 0u, rr.stream,
                 residency_->dcp_p2p_o_bufs[1u - rank] + o_base, partial_o_f32,
                 residency_->dcp_p2p_lse_bufs[1u - rank] + lse_base, partial_lse_f32,
@@ -3372,7 +3373,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
         const std::uint32_t blocks = static_cast<std::uint32_t>((out_elems + 255u) / 256u);
         if (use_tp2_half_push) {
             const std::uint32_t total_heads = rows * local_q_heads;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_dcp_lse_reduce2_peer_half_kernel, dim3(total_heads), dim3(256u), 0u, rr.stream,
                 partial_o_f32, partial_lse_f32,
                 residency_->dcp_p2p_o_bufs[rank] + o_base,
@@ -3381,7 +3382,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
         } else if (tp_size_ == 2u) {
             const float* my_o = residency_->dcp_p2p_o_bufs[rank] + o_base;
             const float* my_lse = residency_->dcp_p2p_lse_bufs[rank] + lse_base;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_dcp_lse_reduce2_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
                 rank == 0u ? partial_o_f32 : my_o,
                 rank == 0u ? partial_lse_f32 : my_lse,
@@ -3391,7 +3392,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
         } else {
             const float* my_o_base = residency_->dcp_p2p_o_bufs[rank] + o_base;
             const float* my_lse_base = residency_->dcp_p2p_lse_bufs[rank] + lse_base;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_dcp_lse_reduce4_kernel, dim3(blocks), dim3(256u), 0u, rr.stream,
                 rank == 0u ? partial_o_f32 : (my_o_base + 0u * o_slot),
                 rank == 0u ? partial_lse_f32 : (my_lse_base + 0u * lse_slot),
@@ -3441,7 +3442,7 @@ Status TpTeam::reduce_scatter_dcp_lse(
             return Status::invalid_state("mistral5: dcp_lse aborted", __FILE__, __LINE__);
         }
         const std::size_t elems = static_cast<std::size_t>(rows) * local_q_heads * head_dim;
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_dcp_lse_reduce2_kernel, dim3((elems + 255u) / 256u), dim3(256u), 0u, rr.stream,
             rank == 0u ? partial_o_f32 : inbox_o, rank == 0u ? partial_lse_f32 : inbox_lse,
             rank == 1u ? partial_o_f32 : inbox_o, rank == 1u ? partial_lse_f32 : inbox_lse,

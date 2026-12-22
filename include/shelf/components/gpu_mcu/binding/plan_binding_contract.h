@@ -14,7 +14,7 @@ struct alignas(32) McuRuntimeNodeBinding {
     uint32_t workgroup_count_z = 0;
     uint32_t invocation_index = 0;
     uint32_t variant_override = 0xFFFFFFFFu;
-    uint32_t reserved1 = 0;
+    uint32_t group_segment_size = 0;
 };
 
 static_assert(sizeof(McuRuntimeNodeBinding) == 32);
@@ -26,6 +26,7 @@ static_assert(offsetof(McuRuntimeNodeBinding, workgroup_count_y) == 8);
 static_assert(offsetof(McuRuntimeNodeBinding, workgroup_count_z) == 12);
 static_assert(offsetof(McuRuntimeNodeBinding, invocation_index) == 16);
 static_assert(offsetof(McuRuntimeNodeBinding, variant_override) == 20);
+static_assert(offsetof(McuRuntimeNodeBinding, group_segment_size) == 24);
 
 struct McuAttentionPathSpan {
     uint32_t node_begin = 0;

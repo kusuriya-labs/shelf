@@ -25,6 +25,8 @@ LAYER1_SYNC_MODULES = [
     "ShelfMcu.MemScopeContract",
     "ShelfMcu.AqlProtocolSafety",
     "ShelfMcu.SlotReuseSafety",
+    "ShelfMcu.P2pProtocolSafety",
+    "ShelfMcu.ShutdownBridge",
 ]
 LAYER2_CONTRACT_RULES = ["S1", "S2", "S3", "S4"]
 

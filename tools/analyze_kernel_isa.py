@@ -10,6 +10,9 @@ llvm-readelf / llvm-objdump / llvm-cxxfilt) のみを使用し、以下の 3 サ
    命令種別内訳とボトルネック傾向を診断する。
 3. trace: rocprofv3 --kernel-trace (CSV/JSON) の定常窓集計と
    隣接カーネル間アイドルギャップの上位発生ペアを特定する。
+4. predict: キャリブレーション済みハードウェアプロファイル (r9700_gfx1201.json) を用い、
+   s_barrier 分割フェーズ別に静的実行時間・ボトルネック・拒否/注意フラグを予測する。
+5. diff: 参照カーネルと候補カーネルの静的予測比 S = T_ref / T_cand を算出する。
 """
 
 from __future__ import annotations
@@ -2063,6 +2066,289 @@ def cmd_trace(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_static_predictor_module() -> Any:
+    import importlib.util
+
+    mod_path = Path(__file__).resolve().parent / "perf_model" / "static_predictor.py"
+    if not mod_path.is_file():
+        raise FileNotFoundError(f"static_predictor.py が見つかりません: {mod_path}")
+    mod_name = "shelf_perf_model_static_predictor"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"static_predictor モジュールの読み込みに失敗: {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _parse_kernel_spec(spec_str: str) -> tuple[Path, str | None]:
+    if "::" in spec_str:
+        path_part, kern_part = spec_str.split("::", 1)
+        return Path(path_part), (kern_part or None)
+    return Path(spec_str), None
+
+
+def _select_single_bundle(
+    bundles: list[KernelBundle],
+    kern_pattern: str | None,
+    label: str,
+) -> tuple[KernelBundle | None, str | None]:
+    if not bundles:
+        return None, f"{label}: カーネルが見つかりません"
+    if kern_pattern is None:
+        if len(bundles) == 1:
+            return bundles[0], None
+        names = ", ".join(b.meta.short for b in bundles[:6])
+        return None, f"{label}: 複数カーネル ({len(bundles)} 件: {names}) が存在します。file::kernel 形式で指定してください"
+    exact = [b for b in bundles if b.meta.name == kern_pattern or b.meta.short == kern_pattern or b.meta.demangled == kern_pattern]
+    if len(exact) == 1:
+        return exact[0], None
+    try:
+        rx = re.compile(kern_pattern)
+    except re.error as exc:
+        return None, f"{label}: 正規表現が不正です: {exc}"
+    matched = [
+        b
+        for b in bundles
+        if rx.search(b.meta.name) or rx.search(b.meta.demangled) or rx.search(b.meta.short)
+    ]
+    if len(matched) == 1:
+        return matched[0], None
+    if not matched:
+        return None, f"{label}: '{kern_pattern}' に一致するカーネルが見つかりません"
+    names = ", ".join(b.meta.short for b in matched[:6])
+    return None, f"{label}: '{kern_pattern}' に複数一致 ({len(matched)} 件: {names})。より具体的な名称を指定してください"
+
+
+def cmd_predict(args: argparse.Namespace) -> int:
+    sp = _load_static_predictor_module()
+    arch = ARCH_PROFILES[args.arch]
+    try:
+        name_filter = re.compile(args.kernel or args.filter) if (args.kernel or args.filter) else None
+    except re.error as exc:
+        print(f"FAIL: 正規表現が不正です: {exc}", file=sys.stderr)
+        return 1
+
+    profile = sp.load_hw_profile(args.profile)
+    inputs: list[Path] = []
+    for raw in (args.inputs or []) + (args.input or []):
+        p, k = _parse_kernel_spec(raw)
+        inputs.append(p)
+        if k and name_filter is None:
+            name_filter = re.compile(re.escape(k))
+
+    build_dir = Path(args.build_dir) if args.build_dir else None
+    bundles, errors = load_kernel_bundles(
+        build_dir=build_dir,
+        inputs=inputs,
+        arch=arch,
+        name_filter=name_filter,
+        include_mcu=not args.no_mcu,
+        jobs=args.jobs,
+    )
+    if bundles is None:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": errors}, ensure_ascii=False, indent=2))
+        else:
+            for e in errors:
+                print(f"FAIL: {e}", file=sys.stderr)
+        return 1
+
+    preds = [
+        sp.predict_kernel(
+            b,
+            arch,
+            profile,
+            resolve_branch_target_idx,
+            compute_occupancy,
+            grid_size=args.grid,
+            block_size=args.block,
+            bytes_read=args.bytes_read,
+            bytes_write=args.bytes_write,
+            lds_stride=args.lds_stride,
+            mem_stride=args.mem_stride,
+            l2_reuse_ratio=args.l2_reuse_ratio,
+            loop_iters=args.loop_iters,
+            is_cooperative=args.cooperative,
+        )
+        for b in bundles
+    ]
+    preds.sort(key=lambda p: (-p.predicted_us, p.short))
+    if args.top and args.top > 0:
+        preds = preds[: args.top]
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "arch": arch.name,
+                    "profile_provenance": profile.get("provenance", "unknown"),
+                    "predictions": [dataclasses.asdict(p) for p in preds],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    print(
+        f"Static Kernel Prediction ({arch.name}, profile={profile.get('provenance', 'unknown')}): "
+        f"kernels={len(preds)}"
+    )
+    for p in preds:
+        status = "REFUSED" if p.refused else p.confidence
+        print(
+            f"\n[{p.short}] ({p.source}) pred={p.predicted_us:.2f} us ({p.predicted_cycles:.0f} cyc) "
+            f"bottleneck={p.dominant_bottleneck} conf={status}"
+        )
+        print(
+            f"  grid={p.grid_size} block={p.block_size} occ={p.waves_per_simd:.1f}w/SIMD "
+            f"(ctas/wgp={p.ctas_per_wgp}, lim={p.occupancy_limiter}, tail={p.busiest_wgp_factor:.3f}) "
+            f"VGPR={p.vgpr} LDS={p.lds_bytes}B tier={p.memory_tier}"
+        )
+        print(
+            f"  breakdown: launch={p.launch_us:.2f}us comp={p.compute_us:.2f}us "
+            f"mem={p.memory_us:.2f}us lds={p.lds_us:.2f}us bar={p.barrier_us:.2f}us spill={p.spill_us:.2f}us"
+        )
+        for r in p.refusal_reasons:
+            print(f"  !! REFUSAL: {r}")
+        for c in p.caveats:
+            print(f"  ! CAVEAT: {c}")
+        if args.show_phases:
+            for ph in p.phases:
+                print(
+                    f"    phase#{ph.index} pc=0x{ph.start_pc:x}..0x{ph.end_pc:x} "
+                    f"insns={ph.insn_count} reps={ph.reps:g} t={ph.t_phase_ns:.1f}ns "
+                    f"dom={ph.dominant_bottleneck} (wmma={ph.t_wmma_ns:.1f} valu={ph.t_valu_ns:.1f} "
+                    f"lds={ph.t_lds_ns:.1f} mem={ph.t_vmem_ns:.1f} bar={ph.t_barrier_ns:.1f})"
+                )
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    sp = _load_static_predictor_module()
+    arch = ARCH_PROFILES[args.arch]
+    profile = sp.load_hw_profile(args.profile)
+
+    ref_path, ref_kern = _parse_kernel_spec(args.ref)
+    cand_path, cand_kern = _parse_kernel_spec(args.cand)
+
+    ref_bundles, ref_errs = load_kernel_bundles(
+        build_dir=None,
+        inputs=[ref_path],
+        arch=arch,
+        name_filter=None,
+        include_mcu=True,
+        jobs=1,
+    )
+    if ref_bundles is None:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": ref_errs}, ensure_ascii=False, indent=2))
+        else:
+            for e in ref_errs:
+                print(f"FAIL(ref): {e}", file=sys.stderr)
+        return 1
+    ref_b, r_sel_err = _select_single_bundle(ref_bundles, ref_kern, "ref")
+    if ref_b is None:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": [r_sel_err]}, ensure_ascii=False, indent=2))
+        else:
+            print(f"FAIL: {r_sel_err}", file=sys.stderr)
+        return 1
+
+    cand_bundles, cand_errs = load_kernel_bundles(
+        build_dir=None,
+        inputs=[cand_path],
+        arch=arch,
+        name_filter=None,
+        include_mcu=True,
+        jobs=1,
+    )
+    if cand_bundles is None:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": cand_errs}, ensure_ascii=False, indent=2))
+        else:
+            for e in cand_errs:
+                print(f"FAIL(cand): {e}", file=sys.stderr)
+        return 1
+    cand_b, c_sel_err = _select_single_bundle(cand_bundles, cand_kern, "cand")
+    if cand_b is None:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": [c_sel_err]}, ensure_ascii=False, indent=2))
+        else:
+            print(f"FAIL: {c_sel_err}", file=sys.stderr)
+        return 1
+
+    ref_pred = sp.predict_kernel(
+        ref_b,
+        arch,
+        profile,
+        resolve_branch_target_idx,
+        compute_occupancy,
+        grid_size=args.ref_grid if args.ref_grid is not None else args.grid,
+        block_size=args.ref_block if args.ref_block is not None else args.block,
+        bytes_read=args.ref_bytes_read if args.ref_bytes_read is not None else args.bytes_read,
+        bytes_write=args.ref_bytes_write if args.ref_bytes_write is not None else args.bytes_write,
+        lds_stride=args.ref_lds_stride if args.ref_lds_stride is not None else args.lds_stride,
+        mem_stride=args.ref_mem_stride if args.ref_mem_stride is not None else args.mem_stride,
+        l2_reuse_ratio=args.ref_l2_reuse_ratio if args.ref_l2_reuse_ratio is not None else args.l2_reuse_ratio,
+        loop_iters=args.ref_loop_iters if args.ref_loop_iters is not None else args.loop_iters,
+        is_cooperative=args.cooperative,
+    )
+    cand_pred = sp.predict_kernel(
+        cand_b,
+        arch,
+        profile,
+        resolve_branch_target_idx,
+        compute_occupancy,
+        grid_size=args.cand_grid if args.cand_grid is not None else args.grid,
+        block_size=args.cand_block if args.cand_block is not None else args.block,
+        bytes_read=args.cand_bytes_read if args.cand_bytes_read is not None else args.bytes_read,
+        bytes_write=args.cand_bytes_write if args.cand_bytes_write is not None else args.bytes_write,
+        lds_stride=args.cand_lds_stride if args.cand_lds_stride is not None else args.lds_stride,
+        mem_stride=args.cand_mem_stride if args.cand_mem_stride is not None else args.mem_stride,
+        l2_reuse_ratio=args.cand_l2_reuse_ratio if args.cand_l2_reuse_ratio is not None else args.l2_reuse_ratio,
+        loop_iters=args.cand_loop_iters if args.cand_loop_iters is not None else args.loop_iters,
+        is_cooperative=args.cooperative,
+    )
+    res = sp.diff_predictions(ref_pred, cand_pred)
+    payload = {
+        "ok": True,
+        "arch": arch.name,
+        "profile_provenance": profile.get("provenance", "unknown"),
+        **res,
+    }
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(
+        f"Static Kernel Diff ({arch.name}, profile={payload['profile_provenance']}): "
+        f"{res['verdict']}  S = {res['speedup']:.3f}x ({res['delta_pct']:+.1f}%)  conf={res['confidence']}"
+    )
+    print(
+        f"  ref : [{res['ref']['kernel']}] {res['ref']['predicted_us']:.2f} us "
+        f"(dom={res['ref']['dominant_bottleneck']}, occ={res['ref']['waves_per_simd']:.1f}, "
+        f"VGPR={res['ref']['vgpr']}, LDS={res['ref']['lds_bytes']}B, phases={res['ref']['phases']})"
+    )
+    print(
+        f"  cand: [{res['cand']['kernel']}] {res['cand']['predicted_us']:.2f} us "
+        f"(dom={res['cand']['dominant_bottleneck']}, occ={res['cand']['waves_per_simd']:.1f}, "
+        f"VGPR={res['cand']['vgpr']}, LDS={res['cand']['lds_bytes']}B, phases={res['cand']['phases']})"
+    )
+    print("  why : " + "; ".join(res["summary_reasons"]))
+    for r in res["refusal_reasons"]:
+        print(f"  !! REFUSAL: {r}")
+    for c in res["caveats"]:
+        print(f"  ! CAVEAT: {c}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="RDNA4 (gfx1201 / gfx1200) 静的 ISA 診断および rocprofv3 トレース解析ツール"
@@ -2117,6 +2403,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--full-names", action="store_true", help="カーネル名を短縮せず表示")
     p_tr.add_argument("--json", action="store_true")
     p_tr.set_defaults(func=cmd_trace)
+
+    p_pred = sub.add_parser("predict", help="キャリブレーションプロファイルに基づく静的実行時間・ボトルネック予測")
+    p_pred.add_argument("inputs", nargs="*", help="個別の .hip.o / 実行ファイル / .hsaco / .s (file::kernel 可)")
+    p_pred.add_argument("--build-dir", default=None)
+    p_pred.add_argument("--input", action="append", default=[])
+    p_pred.add_argument("--arch", choices=sorted(ARCH_PROFILES), default="gfx1201")
+    p_pred.add_argument("--profile", default=None, help="ハードウェア校正 JSON (既定 tools/perf_model/profiles/r9700_gfx1201.json)")
+    p_pred.add_argument("--kernel", default=None)
+    p_pred.add_argument("--filter", default=None)
+    p_pred.add_argument("--grid", type=int, default=None, help="Grid ブロック総数")
+    p_pred.add_argument("--block", type=int, default=None, help="Workgroup スレッド数")
+    p_pred.add_argument("--bytes-read", type=int, default=None, help="カーネル全体の総読込バイト数")
+    p_pred.add_argument("--bytes-write", type=int, default=None, help="カーネル全体の総書込バイト数")
+    p_pred.add_argument("--lds-stride", type=int, default=1, help="LDS バンク競合ストライド (1=競合なし)")
+    p_pred.add_argument("--mem-stride", type=int, default=1, help="グローバルメモリストライド係数 (1=コアレス)")
+    p_pred.add_argument("--l2-reuse-ratio", type=float, default=0.0, help="L2 キャッシュ再利用比率 [0.0, 1.0] (既定 0.0)")
+    p_pred.add_argument("--loop-iters", type=int, default=None, help="ループ反復回数の明示指定")
+    p_pred.add_argument("--cooperative", action="store_true", help="協調起動コストを使用")
+    p_pred.add_argument("--show-phases", action="store_true", help="s_barrier 分割フェーズ詳細を表示")
+    p_pred.add_argument("--top", type=int, default=0)
+    p_pred.add_argument("--no-mcu", action="store_true")
+    p_pred.add_argument("--jobs", type=int, default=16)
+    p_pred.add_argument("--json", action="store_true")
+    p_pred.set_defaults(func=cmd_predict)
+
+    p_diff = sub.add_parser("diff", help="参照 vs 候補カーネルの静的スピードアップ S = T_ref / T_cand を予測")
+    p_diff.add_argument("--ref", required=True, help="参照カーネル (path::kernel または path)")
+    p_diff.add_argument("--cand", required=True, help="候補カーネル (path::kernel または path)")
+    p_diff.add_argument("--arch", choices=sorted(ARCH_PROFILES), default="gfx1201")
+    p_diff.add_argument("--profile", default=None, help="ハードウェア校正 JSON")
+    p_diff.add_argument("--grid", type=int, default=None)
+    p_diff.add_argument("--block", type=int, default=None)
+    p_diff.add_argument("--ref-grid", type=int, default=None)
+    p_diff.add_argument("--cand-grid", type=int, default=None)
+    p_diff.add_argument("--ref-block", type=int, default=None)
+    p_diff.add_argument("--cand-block", type=int, default=None)
+    p_diff.add_argument("--bytes-read", type=int, default=None)
+    p_diff.add_argument("--bytes-write", type=int, default=None)
+    p_diff.add_argument("--ref-bytes-read", type=int, default=None)
+    p_diff.add_argument("--cand-bytes-read", type=int, default=None)
+    p_diff.add_argument("--ref-bytes-write", type=int, default=None)
+    p_diff.add_argument("--cand-bytes-write", type=int, default=None)
+    p_diff.add_argument("--lds-stride", type=int, default=1)
+    p_diff.add_argument("--ref-lds-stride", type=int, default=None)
+    p_diff.add_argument("--cand-lds-stride", type=int, default=None)
+    p_diff.add_argument("--mem-stride", type=int, default=1)
+    p_diff.add_argument("--ref-mem-stride", type=int, default=None)
+    p_diff.add_argument("--cand-mem-stride", type=int, default=None)
+    p_diff.add_argument("--l2-reuse-ratio", type=float, default=0.0)
+    p_diff.add_argument("--ref-l2-reuse-ratio", type=float, default=None)
+    p_diff.add_argument("--cand-l2-reuse-ratio", type=float, default=None)
+    p_diff.add_argument("--loop-iters", type=int, default=None)
+    p_diff.add_argument("--ref-loop-iters", type=int, default=None)
+    p_diff.add_argument("--cand-loop-iters", type=int, default=None)
+    p_diff.add_argument("--cooperative", action="store_true")
+    p_diff.add_argument("--json", action="store_true")
+    p_diff.set_defaults(func=cmd_diff)
 
     return ap
 

@@ -335,6 +335,20 @@ bool Executor::p2p_aborted() const noexcept {
     return team_ != nullptr && team_->p2p_aborted();
 }
 
+bool Executor::mcu_poisoned() const noexcept {
+    return mcu_v2_ != nullptr && mcu_v2_->poisoned();
+}
+
+Status Executor::check_ready() const {
+    if (shut_down_ || residency_ == nullptr) {
+        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
+    }
+    if (mcu_poisoned() || p2p_aborted()) {
+        return Status::invalid_state("mistral5: MCU or P2P team aborted", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
 Executor::~Executor() {
     (void)shutdown();
 }
@@ -353,7 +367,24 @@ Result<std::unique_ptr<Executor>> Executor::create(std::unique_ptr<Residency> re
         dcp_world,
         rr0.state.total_local_pages);
     if (!pst.ok()) return pst;
+    if (ex->residency_->mcu_enabled) {
+        auto mr = mcu_v2::Mistral5McuV2Runtime::create(*ex->residency_);
+        if (mr.ok()) {
+            ex->mcu_v2_ = mr.release();
+        } else {
+            std::fprintf(stderr, "mistral5: GPU-MCU v2 unavailable (%s); falling back to MCU=0\n",
+                         mr.status().message().c_str());
+        }
+    }
     return ex;
+}
+
+bool Executor::mcu_v2_enabled() const noexcept {
+    return mcu_v2_ != nullptr && mcu_v2_->available();
+}
+
+mcu_v2::M5McuStats Executor::mcu_v2_stats() const noexcept {
+    return mcu_v2_ != nullptr ? mcu_v2_->stats() : mcu_v2::M5McuStats{};
 }
 
 std::uint32_t Executor::max_concurrent_requests() const noexcept {
@@ -386,18 +417,18 @@ Status Executor::sync_page_tables() {
     for (std::uint32_t r = 0u; r < slot_pool_.dcp_world(); ++r) {
         slot_pool_.clear_page_table_dirty(r);
     }
+    mcu_hip_stream_dirty_ = true;
     return Status::make_ok();
 }
 
 Status Executor::reset() {
-    if (shut_down_ || residency_ == nullptr) {
-        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
-    }
+    if (const Status st = check_ready(); !st.ok()) return st;
     budget_state_.reset();
     mtp_stats_.reset();
     pending_mtp_tokens_.clear();
     mtp_synced_ = false;
     slot_pool_.reset_all();
+    mcu_hip_stream_dirty_ = true;
     const auto st = residency_->reset_state();
     if (!st.ok()) return st;
     return graph_cache_->invalidate_and_destroy();
@@ -421,6 +452,16 @@ Status Executor::shutdown() noexcept {
     if (shut_down_) return Status::make_ok();
     shut_down_ = true;
     Status first_err = Status::make_ok();
+    if (mcu_v2_ != nullptr) {
+        const Status mst = mcu_v2_->shutdown();
+        if (!mst.ok() && first_err.ok()) first_err = mst;
+        if (!mcu_v2_->safe_to_free()) {
+            team_.reset();
+            (void)residency_.release();
+            return first_err;
+        }
+        mcu_v2_.reset();
+    }
     if (graph_cache_ != nullptr) {
         const Status gst = graph_cache_->invalidate_and_destroy();
         if (!gst.ok() && first_err.ok()) first_err = gst;
@@ -1795,11 +1836,13 @@ Status Executor::forward_chunk(
     const bool sparse_topk_active = (base_pos + rows > topk);
     const bool dcp_packed_topk =
         use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, base_pos + rows - 1u);
+    mcu_hip_stream_dirty_ = true;
 
     if (slot_pool_.uses_page_table()) {
         Status sync_st = sync_page_tables();
         if (!sync_st.ok()) return sync_st;
     }
+    mcu_hip_stream_dirty_ = true;
 
     const bool can_graph =
         images.positions.empty() && compute_logits &&
@@ -1935,6 +1978,7 @@ Status Executor::forward_batch(
     const bool sparse_topk_active = (host_desc.max_row_pos + 1u > topk);
     const bool dcp_packed_topk =
         use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, host_desc.max_row_pos);
+    mcu_hip_stream_dirty_ = true;
 
     const bool can_graph =
         residency_->graph_enabled &&
@@ -2920,6 +2964,7 @@ Status Executor::forward_mtp_chunk(
         Status sync_st = sync_page_tables();
         if (!sync_st.ok()) return sync_st;
     }
+    mcu_hip_stream_dirty_ = true;
     const DsaConfig& mdsa = residency_->config.mtp.dsa.enabled
         ? residency_->config.mtp.dsa
         : residency_->config.dsa;
@@ -3055,6 +3100,7 @@ Status Executor::forward_mtp_batch(
     }
     Status sync_st = sync_page_tables();
     if (!sync_st.ok()) return sync_st;
+    mcu_hip_stream_dirty_ = true;
 
     const DsaConfig& mdsa = residency_->config.mtp.dsa.enabled
         ? residency_->config.mtp.dsa
@@ -3063,6 +3109,7 @@ Status Executor::forward_mtp_batch(
     const bool sparse_topk_active = (host_desc.max_row_pos + 1u > topk);
     const bool dcp_packed_topk =
         use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, host_desc.max_row_pos);
+    mcu_hip_stream_dirty_ = true;
 
     const bool can_graph =
         residency_->graph_enabled &&
@@ -3169,6 +3216,7 @@ Status Executor::commit_verify_state(
     const bool need_gdp_rollback = (accepted_drafts + 1u < total_rows) && cfg.gdp.enabled;
     const std::uint32_t committed_seq_len = base_pos + accepted_drafts + 1u;
     const std::uint32_t hist = cfg.gdp.conv_kernel_size > 1u ? (cfg.gdp.conv_kernel_size - 1u) : 1u;
+    mcu_hip_stream_dirty_ = true;
 
     return team_->run([&](std::uint32_t rank) -> Status {
         RankResidency& rr = residency_->ranks[rank];
@@ -3276,6 +3324,39 @@ Status Executor::sample_rows_gpu_gumbel_coupled(
         if (!st.ok()) return st;
         start = end;
     }
+    return Status::make_ok();
+}
+
+Status Executor::ensure_top_p_workspace(std::uint32_t rows) {
+    if (residency_->tp_size == 1u) return Status::make_ok();
+    if (rows == 0u || rows > kMistral5GpuGumbelMaxRows ||
+        rows > residency_->ranks[0].ws.max_batch_rows) {
+        return Status::invalid_argument("mistral5: invalid Top-P workspace rows", __FILE__, __LINE__);
+    }
+    if (residency_->top_p_logits_f32 != nullptr && residency_->top_p_logits_rows >= rows) {
+        return Status::make_ok();
+    }
+    RankResidency& rr = residency_->ranks[0];
+    Status st = hip_check(hipSetDevice(rr.device_id), "mistral5: Top-P device select", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    st = hip_check(hipStreamSynchronize(rr.stream), "mistral5: Top-P workspace drain", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    const std::size_t bytes = static_cast<std::size_t>(rows) * residency_->config.vocab_size * sizeof(float);
+    void* allocation = nullptr;
+    const hipError_t alloc_err = hipExtMallocWithFlags(&allocation, bytes, hipDeviceMallocFinegrained);
+    if (alloc_err != hipSuccess) {
+        return Status::hip_error("mistral5: fine-grained Top-P logits allocation failed", hipGetErrorString(alloc_err), __FILE__, __LINE__);
+    }
+    if (residency_->top_p_logits_f32 != nullptr) {
+        if (mcu_v2_) mcu_v2_->invalidate_top_p_plans();
+        const hipError_t free_err = hipFree(residency_->top_p_logits_f32);
+        if (free_err != hipSuccess) {
+            (void)hipFree(allocation);
+            return Status::hip_error("mistral5: hipFree old Top-P logits failed", hipGetErrorString(free_err), __FILE__, __LINE__);
+        }
+    }
+    residency_->top_p_logits_f32 = static_cast<float*>(allocation);
+    residency_->top_p_logits_rows = rows;
     return Status::make_ok();
 }
 
@@ -3568,14 +3649,479 @@ Result<std::int32_t> Executor::prefill_speculative(
     return first_tok;
 }
 
+namespace {
+
+std::uint32_t resolve_mcu_v2_sampling_mode(
+    const scheduling::SamplingConfig& sampling,
+    std::uint32_t tp_size,
+    bool p2p_enabled,
+    bool allow_top_p) noexcept {
+    if (sampling.presence_penalty != 0.0f) return 0xFFFFFFFFu;
+    if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.0f) return 0xFFFFFFFFu;
+    if (!(sampling.top_p > 0.0f && sampling.top_p <= 1.0f) ||
+        !(sampling.min_p >= 0.0f && sampling.min_p <= 1.0f)) {
+        return 0xFFFFFFFFu;
+    }
+    if (sampling.temperature == 0.0f) return mcu_v2::kM5SamplingModeGreedy;
+    if (sampling.top_k != 0u) return 0xFFFFFFFFu;
+    if (sampling.top_p == 1.0f) return mcu_v2::kM5SamplingModeGumbel;
+    if (allow_top_p && (tp_size == 1u || (tp_size == 2u && p2p_enabled))) {
+        return mcu_v2::kM5SamplingModeTopP;
+    }
+    return 0xFFFFFFFFu;
+}
+
+void fill_mcu_v2_gumbel_lane(
+    mcu_v2::M5GumbelDynParams& p,
+    std::uint32_t lane,
+    const scheduling::SamplingConfig& sc,
+    std::uint64_t sample_index) noexcept {
+    p.lane_temperature[lane] = sc.temperature;
+    p.lane_min_delta[lane] = sc.temperature > 0.0f
+        ? runtime::min_p_logit_delta_floor(sc.temperature, sc.min_p) : 0.0f;
+    p.lane_top_p[lane] = sc.top_p;
+    p.lane_min_p[lane] = sc.min_p;
+    p.lane_seed[lane] = sc.seed;
+    p.lane_base_sample_index[lane] = sample_index;
+    p.temperature[lane] = sc.temperature;
+    p.min_delta[lane] = p.lane_min_delta[lane];
+    p.top_p[lane] = sc.top_p;
+    p.min_p[lane] = sc.min_p;
+    p.seed[lane] = sc.seed;
+    p.sample_index[lane] = sample_index;
+}
+
+}
+
+Result<bool> Executor::try_mcu_v2_single_slot_ar(
+    std::int32_t pending_token,
+    std::uint32_t max_remaining_tokens,
+    const scheduling::SamplingConfig& sampling,
+    std::uint64_t base_sample_index,
+    bool ignore_eos,
+    bool allow_burst,
+    SpeculativeRoundResult& out) {
+    if (mcu_v2_ == nullptr || !mcu_v2_->available() || p2p_aborted()) return false;
+    if (residency_->max_concurrent_requests != 1u || slot_pool_.uses_page_table()) return false;
+    if (residency_->tp_size > 1u && !residency_->p2p_enabled) return false;
+    if (residency_->ranks[0].ws.dsa_score_rows < 1u) return false;
+
+    const std::uint32_t sampling_mode = resolve_mcu_v2_sampling_mode(
+        sampling, residency_->tp_size, residency_->p2p_enabled, true);
+    if (sampling_mode == 0xFFFFFFFFu) return false;
+    const bool is_greedy = (sampling_mode == mcu_v2::kM5SamplingModeGreedy);
+    if (!is_greedy && residency_->ranks[0].ws.logits_max_rows < 1u) return false;
+    if (sampling_mode == mcu_v2::kM5SamplingModeTopP) {
+        if (residency_->tp_size == 2u && (residency_->config.vocab_size % 2u != 0u)) return false;
+        Status wst = ensure_top_p_workspace(1u);
+        if (!wst.ok()) return false;
+    }
+
+    const std::uint32_t cur_seq = seq_len();
+    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
+    const std::uint32_t topk = std::min(residency_->config.dsa.topk, max_seq);
+    const bool sparse_topk_active = (cur_seq + 1u > topk);
+    const bool dcp_packed_topk =
+        use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, cur_seq);
+
+    std::uint32_t min_boundary = max_seq - cur_seq;
+    if (!sparse_topk_active && topk >= cur_seq) {
+        min_boundary = std::min(min_boundary, topk - cur_seq);
+    }
+    if (residency_->dcp_enabled && cur_seq < 65536u) {
+        min_boundary = std::min(min_boundary, 65536u - cur_seq);
+    }
+    const std::uint32_t burst_limit = mcu_v2::compute_ar_burst_limit(
+        mcu_v2_->configured_max_burst_steps(), max_remaining_tokens, min_boundary, allow_burst);
+
+    mcu_v2::M5McuPlanKey key{};
+    key.rows = 1u;
+    key.num_lanes = 1u;
+    key.batched = false;
+    key.sparse_topk_active = sparse_topk_active;
+    key.dcp_packed_topk = dcp_packed_topk;
+    key.sampling_mode = sampling_mode;
+    key.plan_kind = static_cast<std::uint32_t>(mcu_v2::M5PlanKind::Ar);
+
+    bool need_build = false;
+    for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+        if (!mcu_v2_->has_plan(r, key)) need_build = true;
+    }
+    const std::size_t scratch_bytes =
+        static_cast<std::size_t>(residency_->ranks[0].ws.max_batch_rows) *
+        std::max<std::size_t>(residency_->config.dim, residency_->config.moe.expert_latent_dim) *
+        sizeof(bf16_t);
+    const std::uint32_t vocab = residency_->config.vocab_size;
+
+    if (need_build) {
+        std::array<bool, kMaxTpRanks> rank_ok{};
+        Status bst = team_->run([&](std::uint32_t rank) -> Status {
+            if (mcu_v2_->has_plan(rank, key)) {
+                rank_ok[rank] = true;
+                return Status::make_ok();
+            }
+            RankResidency& rr = residency_->ranks[rank];
+            runtime::gpu_mcu::KernelLaunchRecorder rec;
+            runtime::gpu_mcu::KernelLaunchRecorder top_p_prep;
+            rec.launches.reserve(1024u);
+            {
+                runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&rec);
+                Status rst = run_rank_chunk(
+                    rank, 1u, cur_seq, false, is_greedy, true,
+                    rr.ws.step_desc, sparse_topk_active, false,
+                    nullptr, 1u, 0u, true, dcp_packed_topk);
+                if (!rst.ok()) return rst;
+                if (sampling_mode == mcu_v2::kM5SamplingModeGumbel) {
+                    const hipError_t err = launch_row_max_validate_f32(
+                        rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                        1u, rr.tp.local_vocab_size, rr.stream, rr.ws.tp_reduce_buf, scratch_bytes);
+                    if (err != hipSuccess) return hip_check(err, "mistral5 mcu_v2 row_max", __FILE__, __LINE__);
+                } else if (sampling_mode == mcu_v2::kM5SamplingModeTopP && residency_->tp_size == 2u) {
+                    const hipError_t err = launch_gather_logits(
+                        residency_->top_p_logits_f32, rr.ws.logits_f32, 1u, 0u,
+                        rr.ws.logits_max_rows, residency_->top_p_logits_rows, vocab,
+                        rr.tp.local_vocab_size, rr.tp.vocab_offset, rr.stream);
+                    if (err != hipSuccess) return hip_check(err, "mistral5 mcu_v2 gather_logits", __FILE__, __LINE__);
+                }
+            }
+            if (sampling_mode == mcu_v2::kM5SamplingModeTopP && rank == 0u) {
+                const float* full_logits = (residency_->tp_size == 1u)
+                    ? rr.ws.logits_f32 : residency_->top_p_logits_f32;
+                runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&top_p_prep);
+                const hipError_t e1 = launch_row_max_validate_f32(
+                    full_logits, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                    1u, vocab, rr.stream, rr.ws.tp_reduce_buf, scratch_bytes);
+                if (e1 != hipSuccess) return hip_check(e1, "mistral5 mcu_v2 top_p row_max", __FILE__, __LINE__);
+                float* av = reinterpret_cast<float*>(rr.ws.tp_reduce_buf);
+                std::int32_t* ai = reinterpret_cast<std::int32_t*>(av + 1u);
+                const hipError_t e2 = launch_argmax_f32(full_logits, av, ai, 1u, vocab, 0u, rr.stream);
+                if (e2 != hipSuccess) return hip_check(e2, "mistral5 mcu_v2 top_p argmax", __FILE__, __LINE__);
+            }
+            if (rec.unsupported || rec.launches.empty() || top_p_prep.unsupported) {
+                std::fprintf(stderr, "mistral5 mcu_v2 plan fallback (rank=%u): unsupported=%d launches=%zu\n",
+                             rank, (rec.unsupported || top_p_prep.unsupported) ? 1 : 0, rec.launches.size());
+                rank_ok[rank] = false;
+                return Status::make_ok();
+            }
+            Status pst = mcu_v2_->build_and_cache_plan(
+                rank, key, rr, rec.launches, top_p_prep.launches, residency_->top_p_logits_f32);
+            if (!pst.ok()) {
+                if (pst.code() != Status::Code::unsupported) return pst;
+                std::fprintf(stderr, "mistral5 mcu_v2 plan fallback (rank=%u): %s\n",
+                             rank, pst.message().c_str());
+                rank_ok[rank] = false;
+                return Status::make_ok();
+            }
+            rank_ok[rank] = true;
+            return Status::make_ok();
+        });
+        if (!bst.ok()) return bst;
+        bool all_ok = true;
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (!rank_ok[r]) all_ok = false;
+        }
+        if (!all_ok) {
+            mcu_v2_->record_fallback();
+            return false;
+        }
+    }
+
+    const Mistral5GraphKey gkey = make_graph_key(
+        1u, false, is_greedy, residency_->dcp_enabled, sparse_topk_active,
+        false, false, false, 1u, false, false, false, dcp_packed_topk);
+    const std::array<std::int32_t, 1u> tok_arr{pending_token};
+    const bool sync_hip = mcu_hip_stream_dirty_;
+    mcu_v2::M5GumbelDynParams gp{};
+    if (!is_greedy) fill_mcu_v2_gumbel_lane(gp, 0u, sampling, base_sample_index);
+    std::array<mcu_v2::M5McuHostOutput, kMaxTpRanks> rank_out{};
+
+    Status est = team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        const Mistral5StepDescriptor desc =
+            make_step_descriptor(tok_arr, cur_seq, rr.dcp, topk, gkey.graph_mode);
+        return mcu_v2_->execute_single_slot(
+            rank, key, rr, desc, topk, burst_limit, ignore_eos,
+            kMistral5EosTokenId, sync_hip, rank_out[rank], is_greedy ? nullptr : &gp);
+    });
+    if (!est.ok()) return est;
+    mcu_hip_stream_dirty_ = false;
+
+    const std::uint32_t steps = rank_out[0].steps_completed;
+    if (steps == 0u || steps > burst_limit) {
+        return Status::invalid_state("mistral5 mcu_v2: invalid single-slot step count",
+                                     __FILE__, __LINE__);
+    }
+    out = SpeculativeRoundResult{};
+    out.emitted_tokens.reserve(steps);
+    for (std::uint32_t s = 0u; s < steps; ++s) {
+        out.emitted_tokens.push_back(rank_out[0].emitted[s * mcu_v2::kM5CtrlMaxLanes]);
+    }
+    for (auto& rr : residency_->ranks) {
+        rr.state.seq_len = cur_seq + steps;
+    }
+    mtp_synced_ = false;
+    pending_mtp_tokens_.clear();
+    if (mtp_enabled()) {
+        for (std::uint32_t s = 0u; s < steps; ++s) {
+            budget_state_.observe_round(0u, 0u);
+            mtp_stats_.record_round(0u, 0u, 0u, 1u, false);
+        }
+    }
+    return true;
+}
+
+Result<bool> Executor::try_mcu_v2_single_slot_mtp(
+    std::int32_t pending_token,
+    std::uint32_t max_remaining_tokens,
+    std::uint32_t planned_k,
+    const scheduling::SamplingConfig& sampling,
+    std::uint64_t base_sample_index,
+    bool ignore_eos,
+    bool allow_burst,
+    SpeculativeRoundResult& out) {
+    if (mcu_v2_ == nullptr || !mcu_v2_->available() || p2p_aborted()) return false;
+    if (residency_->max_concurrent_requests != 1u || slot_pool_.uses_page_table()) return false;
+    if (residency_->tp_size > 1u && !residency_->p2p_enabled) return false;
+    if (!mtp_enabled() || !mtp_synced_ || planned_k == 0u || planned_k > 3u) return false;
+
+    const std::uint32_t sampling_mode = resolve_mcu_v2_sampling_mode(
+        sampling, residency_->tp_size, residency_->p2p_enabled, false);
+    if (sampling_mode == 0xFFFFFFFFu) return false;
+    const bool is_greedy = (sampling_mode == mcu_v2::kM5SamplingModeGreedy);
+
+    const Mistral5Config& cfg = residency_->config;
+    const std::uint32_t cur_seq = seq_len();
+    const std::uint32_t cur_mtp_seq = mtp_seq_len();
+    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
+    const std::uint32_t max_k = std::min<std::uint32_t>(resolved_mtp_drafts_, kMistral5MaxMtpDepth);
+    if (max_k == 0u || max_k + 1u > residency_->ranks[0].ws.logits_max_rows) return false;
+    if (cur_mtp_seq > cur_seq) return false;
+
+    if (pending_mtp_tokens_.empty()) {
+        pending_mtp_tokens_.push_back(pending_token);
+    } else {
+        pending_mtp_tokens_.back() = pending_token;
+    }
+    const std::uint32_t pending_cnt = static_cast<std::uint32_t>(pending_mtp_tokens_.size());
+    if (pending_cnt == 0u || pending_cnt > 4u || pending_cnt != cur_seq - cur_mtp_seq) return false;
+
+    const std::uint32_t dsa_topk = std::min(cfg.dsa.topk, max_seq);
+    const DsaConfig& mdsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
+    const std::uint32_t mtp_dsa_topk = std::min(mdsa.topk, max_seq);
+
+    const bool sparse_topk_active = (cur_seq + max_k + 1u > dsa_topk);
+    const bool mtp_sparse_topk = (cur_mtp_seq + pending_cnt + max_k > mtp_dsa_topk);
+    const bool dcp_packed_topk =
+        use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, cur_seq + max_k);
+
+    std::uint32_t stop_seq_limit = max_seq;
+    if (!sparse_topk_active && dsa_topk > cur_seq) {
+        stop_seq_limit = std::min(stop_seq_limit, dsa_topk);
+    }
+    if (!mtp_sparse_topk && mtp_dsa_topk > cur_mtp_seq) {
+        stop_seq_limit = std::min(stop_seq_limit, mtp_dsa_topk);
+    }
+    if (residency_->dcp_enabled && cur_seq < 65536u) {
+        stop_seq_limit = std::min(stop_seq_limit, 65536u);
+    }
+    const std::uint32_t min_boundary = (stop_seq_limit > cur_seq) ? (stop_seq_limit - cur_seq) : 0u;
+    const std::uint32_t burst_rounds = mcu_v2::compute_mtp_burst_limit(
+        mcu_v2_->configured_max_burst_steps(), max_remaining_tokens, min_boundary,
+        max_k + 1u, allow_burst);
+
+    mcu_v2::M5McuPlanKey key{};
+    key.rows = max_k + 1u;
+    key.num_lanes = 1u;
+    key.batched = false;
+    key.sparse_topk_active = sparse_topk_active;
+    key.dcp_packed_topk = dcp_packed_topk;
+    key.sampling_mode = sampling_mode;
+    key.plan_kind = static_cast<std::uint32_t>(mcu_v2::M5PlanKind::SingleSlotMtp);
+    key.mtp_sparse_topk = mtp_sparse_topk;
+    key.use_top2_margin = true;
+    key.max_k = max_k;
+
+    bool need_build = false;
+    for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+        if (!mcu_v2_->has_plan(r, key)) need_build = true;
+    }
+    const std::size_t scratch_bytes =
+        static_cast<std::size_t>(residency_->ranks[0].ws.max_batch_rows) *
+        std::max<std::size_t>(cfg.dim, cfg.moe.expert_latent_dim) *
+        sizeof(bf16_t);
+
+    if (need_build) {
+        std::array<bool, kMaxTpRanks> rank_ok{};
+        Status bst = team_->run([&](std::uint32_t rank) -> Status {
+            if (mcu_v2_->has_plan(rank, key)) {
+                rank_ok[rank] = true;
+                return Status::make_ok();
+            }
+            RankResidency& rr = residency_->ranks[rank];
+            mcu_v2::M5SingleMtpRecordedSubplans sp{};
+            bool any_unsupported = false;
+
+            for (std::uint32_t r = 0u; r < 4u; ++r) {
+                runtime::gpu_mcu::KernelLaunchRecorder rec;
+                rec.launches.reserve(96u);
+                {
+                    runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&rec);
+                    Status rst = run_mtp_rank_chunk(
+                        rank, r + 1u, cur_mtp_seq, true, true, false, true,
+                        rr.ws.step_desc, mtp_sparse_topk, nullptr, 1u, 0u,
+                        false, false, is_greedy, dcp_packed_topk);
+                    if (!rst.ok()) return rst;
+                }
+                if (rec.unsupported || rec.launches.empty()) { any_unsupported = true; break; }
+                sp.draft0[r] = std::move(rec.launches);
+            }
+            for (std::uint32_t d = 1u; !any_unsupported && d < max_k; ++d) {
+                runtime::gpu_mcu::KernelLaunchRecorder rec;
+                rec.launches.reserve(96u);
+                {
+                    runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&rec);
+                    Status rst = run_mtp_rank_chunk(
+                        rank, 1u, cur_mtp_seq, true, true, false, true,
+                        rr.ws.step_desc, mtp_sparse_topk, nullptr, 1u, 0u,
+                        false, false, is_greedy, dcp_packed_topk);
+                    if (!rst.ok()) return rst;
+                }
+                if (rec.unsupported || rec.launches.empty()) { any_unsupported = true; break; }
+                sp.draft_next[d - 1u] = std::move(rec.launches);
+            }
+            for (std::uint32_t k = 1u; !any_unsupported && k <= max_k; ++k) {
+                const std::uint32_t m_rows = k + 1u;
+                runtime::gpu_mcu::KernelLaunchRecorder rec;
+                rec.launches.reserve(1024u);
+                {
+                    runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&rec);
+                    Status rst = run_rank_chunk(
+                        rank, m_rows, cur_seq, true, is_greedy, true,
+                        rr.ws.step_desc, sparse_topk_active, true,
+                        nullptr, 1u, 0u, true, dcp_packed_topk);
+                    if (!rst.ok()) return rst;
+                    if (sampling_mode == mcu_v2::kM5SamplingModeGumbel) {
+                        const hipError_t err = launch_row_max_validate_f32(
+                            rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                            m_rows, rr.tp.local_vocab_size, rr.stream,
+                            rr.ws.tp_reduce_buf, scratch_bytes);
+                        if (err != hipSuccess) return hip_check(err, "mistral5 mcu_v2 mtp row_max", __FILE__, __LINE__);
+                    }
+                }
+                if (rec.unsupported || rec.launches.empty()) { any_unsupported = true; break; }
+                sp.verify[k - 1u] = std::move(rec.launches);
+            }
+            if (any_unsupported) {
+                rank_ok[rank] = false;
+                return Status::make_ok();
+            }
+            Status pst = mcu_v2_->build_and_cache_single_mtp_plan(rank, key, rr, sp);
+            if (!pst.ok()) {
+                if (pst.code() != Status::Code::unsupported) return pst;
+                std::fprintf(stderr, "mistral5 mcu_v2 single mtp plan fallback (rank=%u): %s\n",
+                             rank, pst.message().c_str());
+                rank_ok[rank] = false;
+                return Status::make_ok();
+            }
+            rank_ok[rank] = true;
+            return Status::make_ok();
+        });
+        if (!bst.ok()) return bst;
+        bool all_ok = true;
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (!rank_ok[r]) all_ok = false;
+        }
+        if (!all_ok) {
+            mcu_v2_->record_fallback();
+            return false;
+        }
+    }
+
+    const Mistral5GraphKey mtp_gkey = make_graph_key(
+        pending_cnt, false, false, residency_->dcp_enabled, mtp_sparse_topk,
+        false, true, true, 1u, false, false, is_greedy, dcp_packed_topk);
+    const bool sync_hip = mcu_hip_stream_dirty_;
+    std::array<mcu_v2::M5McuHostOutput, kMaxTpRanks> rank_out{};
+
+    Status est = team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        mcu_v2::M5SingleMtpExecParams ep{};
+        ep.init_step_desc = make_step_descriptor(
+            pending_mtp_tokens_, cur_mtp_seq, rr.dcp, mtp_dsa_topk, mtp_gkey.graph_mode);
+        ep.pending_cnt = pending_cnt;
+        ep.pending_token = pending_token;
+        ep.planned_k = planned_k;
+        ep.cur_seq = cur_seq;
+        ep.committed_mtp_len = cur_mtp_seq;
+        ep.stop_seq_limit = stop_seq_limit;
+        ep.max_remaining_tokens = max_remaining_tokens;
+        ep.max_draft_cap = max_k;
+        ep.verify_budget_cap = verify_budget_;
+        ep.dsa_topk = dsa_topk;
+        ep.mtp_dsa_topk = mtp_dsa_topk;
+        ep.burst_rounds_limit = burst_rounds;
+        ep.gdp_enabled = cfg.gdp.enabled;
+        ep.ignore_eos = ignore_eos;
+        ep.eos_token_id = kMistral5EosTokenId;
+        ep.dyn_k_policy = dyn_k_policy_;
+        ep.budget_state = budget_state_;
+        ep.sampling_mode = sampling_mode;
+        if (!is_greedy) fill_mcu_v2_gumbel_lane(ep.gumbel_params, 0u, sampling, base_sample_index);
+        return mcu_v2_->execute_single_mtp(rank, key, rr, ep, sync_hip, rank_out[rank]);
+    });
+    if (!est.ok()) return est;
+    mcu_hip_stream_dirty_ = false;
+
+    const auto& ho = rank_out[0];
+    const std::uint32_t n_rounds = ho.steps_completed;
+    const std::uint32_t tot_emitted = ho.lane_total_emitted[0];
+    if (n_rounds == 0u || n_rounds > burst_rounds ||
+        tot_emitted == 0u || tot_emitted > mcu_v2::kM5MtpMaxEmittedPerLane) {
+        return Status::invalid_state("mistral5 mcu_v2: invalid single MTP burst output",
+                                     __FILE__, __LINE__);
+    }
+
+    out = SpeculativeRoundResult{};
+    out.emitted_tokens.reserve(tot_emitted);
+    for (std::uint32_t i = 0u; i < tot_emitted; ++i) {
+        out.emitted_tokens.push_back(ho.mtp_emitted[i]);
+    }
+    out.round_summaries.reserve(n_rounds);
+    for (std::uint32_t r = 0u; r < n_rounds; ++r) {
+        const auto& rs = ho.round_summaries[r];
+        out.round_summaries.push_back(MtpRoundSummaryRecord{
+            rs.planned_k, rs.drafted, rs.accepted, rs.emitted_n, rs.early_stopped != 0u});
+        budget_state_.observe_round(rs.accepted, rs.drafted);
+        mtp_stats_.record_round(rs.planned_k, rs.drafted, rs.accepted, rs.emitted_n, rs.early_stopped != 0u);
+    }
+    const auto& last_rs = ho.round_summaries[n_rounds - 1u];
+    out.planned_k = last_rs.planned_k;
+    out.drafted = last_rs.drafted;
+    out.accepted = last_rs.accepted;
+    out.early_stopped = (last_rs.early_stopped != 0u);
+
+    for (auto& rr : residency_->ranks) {
+        rr.state.seq_len = ho.cur_seq;
+        rr.state.mtp_seq_len = ho.committed_mtp_len;
+    }
+    pending_mtp_tokens_.clear();
+    const std::uint32_t next_pend = ho.lane_pending_cnt[0] <= 4u ? ho.lane_pending_cnt[0] : 0u;
+    for (std::uint32_t i = 0u; i < next_pend; ++i) {
+        pending_mtp_tokens_.push_back(ho.lane_pending_tokens[i]);
+    }
+    mtp_synced_ = (next_pend > 0u);
+    return true;
+}
+
 Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     std::int32_t pending_token,
     std::uint32_t max_remaining_tokens,
     const scheduling::SamplingConfig& sampling,
-    std::uint64_t base_sample_index, SamplingContext context) {
-    if (shut_down_ || residency_ == nullptr) {
-        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
-    }
+    std::uint64_t base_sample_index,
+    SamplingContext context,
+    bool ignore_eos,
+    bool allow_burst) {
+    if (const Status st = check_ready(); !st.ok()) return st;
     if (max_remaining_tokens == 0u) {
         return Status::invalid_argument("mistral5: zero max_remaining_tokens", __FILE__, __LINE__);
     }
@@ -3614,6 +4160,14 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
 
     // 2. Fallback to standard T=1 AR decode if K == 0.
     if (planned_k == 0u) {
+        if (context.mask.empty() && mcu_v2_ != nullptr && mcu_v2_->available()) {
+            SpeculativeRoundResult mcu_res{};
+            auto mr = try_mcu_v2_single_slot_ar(
+                pending_token, max_remaining_tokens, sampling, base_sample_index,
+                ignore_eos, allow_burst, mcu_res);
+            if (!mr.ok()) return mr.status();
+            if (mr.value()) return mcu_res;
+        }
         const std::array<std::int32_t, 1u> tok_arr{pending_token};
         Status st = forward_chunk(
             tok_arr, false, is_greedy, false);
@@ -3676,6 +4230,14 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     }
 
     // 3. Draft up to planned_k tokens using mtp_layers.0 with margin early-stop.
+    if (context.mask.empty() && mcu_v2_ != nullptr && mcu_v2_->available()) {
+        SpeculativeRoundResult mcu_res{};
+        auto mr = try_mcu_v2_single_slot_mtp(
+            pending_token, max_remaining_tokens, planned_k, sampling, base_sample_index,
+            ignore_eos, allow_burst, mcu_res);
+        if (!mr.ok()) return mr.status();
+        if (mr.value()) return mcu_res;
+    }
     // First step combines any pending ground-truth catch-up pairs with Draft 1 in 1 forward!
     if (pending_mtp_tokens_.empty()) {
         pending_mtp_tokens_.push_back(pending_token);
@@ -3937,9 +4499,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
 }
 
 Status Executor::validate_tokens(std::span<const std::int32_t> tokens) const {
-    if (shut_down_ || residency_ == nullptr) {
-        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
-    }
+    if (const Status st = check_ready(); !st.ok()) return st;
     if (slot_pool_.uses_page_table()) {
         return Status::invalid_state("mistral5: standalone forward requires idle slots", __FILE__, __LINE__);
     }
@@ -4126,6 +4686,7 @@ Status Executor::transfer_prefix(std::uint32_t slot, bool mtp, std::size_t hidde
             return Status::make_ok();
         }
     }
+    mcu_hip_stream_dirty_ = true;
     const auto status = team_->run([&](std::uint32_t rank) {
         auto& rr = residency_->ranks[rank];
         auto offset = offsets[rank];
@@ -4191,13 +4752,12 @@ Status Executor::detach_mtp_tail(std::uint32_t slot) {
 }
 
 Result<std::uint32_t> Executor::acquire_slot(std::uint32_t prompt_len, std::uint32_t max_new_tokens) {
-    if (shut_down_ || residency_ == nullptr) {
-        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
-    }
+    if (const Status st = check_ready(); !st.ok()) return st;
     auto slot_res = slot_pool_.acquire_slot(prompt_len, max_new_tokens);
     if (!slot_res.ok()) return slot_res.status();
     const std::uint32_t slot_id = slot_res.value();
     if (slot_pool_.prefix_config().max_entries) return slot_id;
+    mcu_hip_stream_dirty_ = true;
     Status st = residency_->reset_slot_state(slot_id);
     if (!st.ok()) {
         (void)slot_pool_.release_slot(slot_id);
@@ -4212,9 +4772,7 @@ Result<std::uint32_t> Executor::acquire_slot(std::uint32_t prompt_len, std::uint
 }
 
 Status Executor::release_slot(std::uint32_t slot_id) {
-    if (shut_down_ || residency_ == nullptr) {
-        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
-    }
+    if (const Status st = check_ready(); !st.ok()) return st;
     Status st = slot_pool_.release_slot(slot_id);
     if (!st.ok()) return st;
     return sync_page_tables();
@@ -4227,9 +4785,7 @@ Result<std::int32_t> Executor::prefill_slot(
     std::uint64_t sample_index,
     bool sync_mtp,
     std::vector<float>* last_logits, SamplingContext context, ImageRows images) {
-    if (shut_down_ || residency_ == nullptr) {
-        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
-    }
+    if (const Status st = check_ready(); !st.ok()) return st;
     if (slot_id >= slot_pool_.max_slots() || !slot_pool_.slot(slot_id).active) {
         return Status::invalid_argument("mistral5: slot is not active", __FILE__, __LINE__);
     }
@@ -4268,6 +4824,7 @@ Result<std::int32_t> Executor::prefill_slot(
     } else if (cache.max_entries) {
         st = residency_->reset_slot_state(slot_id);
         if (!st.ok()) return st;
+        mcu_hip_stream_dirty_ = true;
     }
     st = slot_pool_.ensure_pages(slot_id, static_cast<std::uint32_t>(prompt.size()));
     if (!st.ok()) return st;
@@ -4400,11 +4957,614 @@ Result<std::int32_t> Executor::prefill_slot(
     return first_tok;
 }
 
-Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
-    std::span<const BatchDecodeLaneInput> lanes) {
-    if (shut_down_ || residency_ == nullptr) {
-        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
+Result<bool> Executor::try_mcu_v2_batched_ar(
+    std::span<const BatchDecodeLaneInput> lanes,
+    bool allow_burst,
+    std::vector<BatchDecodeLaneOutput>& out) {
+    if (mcu_v2_ == nullptr || !mcu_v2_->available() || p2p_aborted()) return false;
+    if (residency_->tp_size > 1u && !residency_->p2p_enabled) return false;
+    const std::uint32_t B = static_cast<std::uint32_t>(lanes.size());
+    if (B == 0u || B > kMistral5MaxConcurrentRequests ||
+        B > residency_->ranks[0].ws.dsa_score_rows) {
+        return false;
     }
+    std::uint32_t sampling_mode = 0xFFFFFFFFu;
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        if (!lanes[l].context.mask.empty()) return false;
+        const std::uint32_t lm = resolve_mcu_v2_sampling_mode(
+            lanes[l].sampling, residency_->tp_size, residency_->p2p_enabled, true);
+        if (lm == 0xFFFFFFFFu) return false;
+        if (l == 0u) sampling_mode = lm;
+        else if (lm != sampling_mode) return false;
+    }
+    const bool is_greedy = (sampling_mode == mcu_v2::kM5SamplingModeGreedy);
+    if (!is_greedy && B > residency_->ranks[0].ws.logits_max_rows) return false;
+    if (sampling_mode == mcu_v2::kM5SamplingModeTopP) {
+        if (residency_->tp_size == 2u && (residency_->config.vocab_size % 2u != 0u)) return false;
+        Status wst = ensure_top_p_workspace(B);
+        if (!wst.ok()) return false;
+    }
+
+    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
+    const std::uint32_t topk = std::min(residency_->config.dsa.topk, max_seq);
+    Mistral5BatchDescriptor desc{};
+    desc.num_rows = B;
+    desc.num_lanes = B;
+    std::uint32_t max_pos = 0u;
+    std::uint32_t min_rem = std::numeric_limits<std::uint32_t>::max();
+    std::uint32_t min_boundary = max_seq;
+    std::uint32_t ignore_eos_mask = 0u;
+    mcu_v2::M5GumbelDynParams gp{};
+
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        const auto& in = lanes[l];
+        const SlotState& slot = slot_pool_.slot(in.slot_id);
+        desc.token_ids[l] = in.pending_token;
+        desc.row_slot[l] = in.slot_id;
+        desc.row_pos[l] = slot.seq_len;
+        desc.lane_slot[l] = in.slot_id;
+        desc.lane_row_start[l] = l;
+        desc.lane_row_count[l] = 1u;
+        desc.lane_last_row[l] = l;
+        desc.lane_gdp_ring_idx[l] = slot.gdp_ring_idx;
+        if (slot.seq_len > max_pos) max_pos = slot.seq_len;
+        if (in.max_remaining_tokens < min_rem) min_rem = in.max_remaining_tokens;
+        if (max_seq - slot.seq_len < min_boundary) min_boundary = max_seq - slot.seq_len;
+        if (in.ignore_eos) ignore_eos_mask |= (1u << l);
+        if (!is_greedy) fill_mcu_v2_gumbel_lane(gp, l, in.sampling, in.sample_index);
+    }
+    desc.max_row_pos = max_pos;
+
+    const bool sparse_topk_active = (max_pos + 1u > topk);
+    const bool dcp_packed_topk =
+        use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, max_pos);
+    if (!sparse_topk_active && topk >= max_pos) {
+        min_boundary = std::min(min_boundary, topk - max_pos);
+    }
+    if (residency_->dcp_enabled && max_pos < 65536u) {
+        min_boundary = std::min(min_boundary, 65536u - max_pos);
+    }
+    std::uint32_t burst_limit = mcu_v2::compute_ar_burst_limit(
+        mcu_v2_->configured_max_burst_steps(), min_rem, min_boundary, allow_burst);
+
+    Status pages_err = Status::make_ok();
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        const SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        Status pst = slot_pool_.ensure_pages(lanes[l].slot_id, slot.seq_len + burst_limit);
+        if (!pst.ok()) {
+            pages_err = std::move(pst);
+            break;
+        }
+    }
+    if (!pages_err.ok() && burst_limit > 1u) {
+        burst_limit = 1u;
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            const SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+            Status pst = slot_pool_.ensure_pages(lanes[l].slot_id, slot.seq_len + 1u);
+            if (!pst.ok()) return pst;
+        }
+    } else if (!pages_err.ok()) {
+        return pages_err;
+    }
+
+    Status sync_st = sync_page_tables();
+    if (!sync_st.ok()) return sync_st;
+
+    mcu_v2::M5McuPlanKey key{};
+    key.rows = B;
+    key.num_lanes = B;
+    key.batched = true;
+    key.sparse_topk_active = sparse_topk_active;
+    key.dcp_packed_topk = dcp_packed_topk;
+    key.sampling_mode = sampling_mode;
+    key.plan_kind = static_cast<std::uint32_t>(mcu_v2::M5PlanKind::Ar);
+
+    bool need_build = false;
+    for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+        if (!mcu_v2_->has_plan(r, key)) need_build = true;
+    }
+    const std::size_t scratch_bytes =
+        static_cast<std::size_t>(residency_->ranks[0].ws.max_batch_rows) *
+        std::max<std::size_t>(residency_->config.dim, residency_->config.moe.expert_latent_dim) *
+        sizeof(bf16_t);
+    const std::uint32_t vocab = residency_->config.vocab_size;
+
+    if (need_build) {
+        std::array<bool, kMaxTpRanks> rank_ok{};
+        Status bst = team_->run([&](std::uint32_t rank) -> Status {
+            if (mcu_v2_->has_plan(rank, key)) {
+                rank_ok[rank] = true;
+                return Status::make_ok();
+            }
+            RankResidency& rr = residency_->ranks[rank];
+            runtime::gpu_mcu::KernelLaunchRecorder rec;
+            runtime::gpu_mcu::KernelLaunchRecorder top_p_prep;
+            rec.launches.reserve(1024u);
+            {
+                runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&rec);
+                Status rst = run_rank_chunk(
+                    rank, B, 0u, true, is_greedy, true, nullptr,
+                    sparse_topk_active, false, rr.ws.batch_desc,
+                    B, 0u, true, dcp_packed_topk);
+                if (!rst.ok()) return rst;
+                if (sampling_mode == mcu_v2::kM5SamplingModeGumbel) {
+                    const hipError_t err = launch_row_max_validate_f32(
+                        rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                        B, rr.tp.local_vocab_size, rr.stream, rr.ws.tp_reduce_buf, scratch_bytes);
+                    if (err != hipSuccess) return hip_check(err, "mistral5 mcu_v2 batch row_max", __FILE__, __LINE__);
+                } else if (sampling_mode == mcu_v2::kM5SamplingModeTopP && residency_->tp_size == 2u) {
+                    const hipError_t err = launch_gather_logits(
+                        residency_->top_p_logits_f32, rr.ws.logits_f32, B, 0u,
+                        rr.ws.logits_max_rows, residency_->top_p_logits_rows, vocab,
+                        rr.tp.local_vocab_size, rr.tp.vocab_offset, rr.stream);
+                    if (err != hipSuccess) return hip_check(err, "mistral5 mcu_v2 batch gather_logits", __FILE__, __LINE__);
+                }
+            }
+            if (sampling_mode == mcu_v2::kM5SamplingModeTopP && rank == 0u) {
+                const float* full_logits = (residency_->tp_size == 1u)
+                    ? rr.ws.logits_f32 : residency_->top_p_logits_f32;
+                runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&top_p_prep);
+                const hipError_t e1 = launch_row_max_validate_f32(
+                    full_logits, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                    B, vocab, rr.stream, rr.ws.tp_reduce_buf, scratch_bytes);
+                if (e1 != hipSuccess) return hip_check(e1, "mistral5 mcu_v2 batch top_p row_max", __FILE__, __LINE__);
+                float* av = reinterpret_cast<float*>(rr.ws.tp_reduce_buf);
+                std::int32_t* ai = reinterpret_cast<std::int32_t*>(av + B);
+                const hipError_t e2 = launch_argmax_f32(full_logits, av, ai, B, vocab, 0u, rr.stream);
+                if (e2 != hipSuccess) return hip_check(e2, "mistral5 mcu_v2 batch top_p argmax", __FILE__, __LINE__);
+            }
+            if (rec.unsupported || rec.launches.empty() || top_p_prep.unsupported) {
+                std::fprintf(stderr, "mistral5 mcu_v2 plan fallback (rank=%u): unsupported=%d launches=%zu\n",
+                             rank, (rec.unsupported || top_p_prep.unsupported) ? 1 : 0, rec.launches.size());
+                rank_ok[rank] = false;
+                return Status::make_ok();
+            }
+            Status pst = mcu_v2_->build_and_cache_plan(
+                rank, key, rr, rec.launches, top_p_prep.launches, residency_->top_p_logits_f32);
+            if (!pst.ok()) {
+                if (pst.code() != Status::Code::unsupported) return pst;
+                std::fprintf(stderr, "mistral5 mcu_v2 plan fallback (rank=%u): %s\n",
+                             rank, pst.message().c_str());
+                rank_ok[rank] = false;
+                return Status::make_ok();
+            }
+            rank_ok[rank] = true;
+            return Status::make_ok();
+        });
+        if (!bst.ok()) return bst;
+        bool all_ok = true;
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (!rank_ok[r]) all_ok = false;
+        }
+        if (!all_ok) {
+            mcu_v2_->record_fallback();
+            return false;
+        }
+    }
+
+    const bool sync_hip = mcu_hip_stream_dirty_;
+    std::array<mcu_v2::M5McuHostOutput, kMaxTpRanks> rank_out{};
+    Status est = team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        Mistral5BatchDescriptor desc_r = desc;
+        desc_r.max_local_len = dcp_local_valid_len(
+            max_pos + 1u, rr.dcp.dcp_rank, rr.dcp.dcp_world, rr.dcp.page_size);
+        return mcu_v2_->execute_batch(
+            rank, key, rr, desc_r, burst_limit, ignore_eos_mask,
+            kMistral5EosTokenId, sync_hip, rank_out[rank], is_greedy ? nullptr : &gp);
+    });
+    if (!est.ok()) return est;
+    mcu_hip_stream_dirty_ = false;
+
+    const std::uint32_t steps = rank_out[0].steps_completed;
+    if (steps == 0u || steps > burst_limit) {
+        return Status::invalid_state("mistral5 mcu_v2: invalid batched step count",
+                                     __FILE__, __LINE__);
+    }
+    out.assign(B, BatchDecodeLaneOutput{});
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        out[l].slot_id = lanes[l].slot_id;
+        out[l].emitted_tokens.reserve(steps);
+        for (std::uint32_t s = 0u; s < steps; ++s) {
+            out[l].emitted_tokens.push_back(
+                rank_out[0].emitted[s * mcu_v2::kM5CtrlMaxLanes + l]);
+        }
+        SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        slot.seq_len += steps;
+        slot.mtp_synced = false;
+        slot.pending_mtp_tokens.clear();
+        if (lanes[l].slot_id == 0u) {
+            for (auto& rr : residency_->ranks) rr.state.seq_len = slot.seq_len;
+        }
+    }
+    return true;
+}
+
+Result<bool> Executor::try_mcu_v2_batched_mtp(
+    std::span<const BatchDecodeLaneInput> lanes,
+    std::uint32_t uniform_k,
+    bool allow_burst,
+    std::vector<BatchDecodeLaneOutput>& out) {
+    if (mcu_v2_ == nullptr || !mcu_v2_->available() || p2p_aborted()) return false;
+    if (residency_->tp_size > 1u && !residency_->p2p_enabled) return false;
+    const std::uint32_t B = static_cast<std::uint32_t>(lanes.size());
+    if (B == 0u || B > kMistral5MaxConcurrentRequests || uniform_k == 0u || uniform_k > 3u) {
+        return false;
+    }
+
+    std::uint32_t sampling_mode = 0xFFFFFFFFu;
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        if (!lanes[l].context.mask.empty()) return false;
+        const std::uint32_t lm = resolve_mcu_v2_sampling_mode(
+            lanes[l].sampling, residency_->tp_size, residency_->p2p_enabled, false);
+        if (lm == 0xFFFFFFFFu) return false;
+        if (l == 0u) sampling_mode = lm;
+        else if (lm != sampling_mode) return false;
+    }
+    const bool is_greedy = (sampling_mode == mcu_v2::kM5SamplingModeGreedy);
+    const Mistral5Config& cfg = residency_->config;
+    const std::uint32_t D = cfg.dim;
+    const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
+    const std::uint32_t max_batch_rows = std::min(
+        residency_->ranks[0].ws.max_batch_rows, kMistral5MaxBatchRows);
+    const bool use_top2_margin = (B == 1u && dyn_k_policy_.enabled);
+    const std::uint32_t max_k = use_top2_margin
+        ? std::min<std::uint32_t>({resolved_mtp_drafts_, kMistral5MaxMtpDepth,
+                                   mistral5_draft_k_cap(B, max_batch_rows)})
+        : uniform_k;
+    if (max_k == 0u || B * (max_k + 1u) > max_batch_rows) return false;
+    if (!is_greedy && B * (max_k + 1u) > residency_->ranks[0].ws.logits_max_rows) return false;
+
+    const std::uint32_t dsa_topk = std::min(cfg.dsa.topk, max_seq);
+    const DsaConfig& mdsa = cfg.mtp.dsa.enabled ? cfg.mtp.dsa : cfg.dsa;
+    const std::uint32_t mtp_dsa_topk = std::min(mdsa.topk, max_seq);
+
+    Mistral5BatchDescriptor init_d1{};
+    std::uint32_t d1_row = 0u;
+    std::uint32_t d1_max_pos = 0u;
+    std::uint32_t max_target_pos = 0u;
+    std::uint32_t min_rem = std::numeric_limits<std::uint32_t>::max();
+    std::uint32_t min_boundary = max_seq;
+    std::uint32_t ignore_eos_mask = 0u;
+
+    mcu_v2::M5BatchMtpExecParams ep{};
+    ep.num_lanes = B;
+    ep.planned_k = uniform_k;
+    ep.eos_token_id = kMistral5EosTokenId;
+    ep.gdp_enabled = cfg.gdp.enabled && !residency_->ranks[0].state.gdp_ssm_snapshots.empty();
+    ep.max_batch_rows = max_batch_rows;
+    ep.max_draft_cap = max_k;
+    ep.verify_budget_cap = verify_budget_;
+    ep.dyn_k_policy = dyn_k_policy_;
+    ep.lane0_budget_state = slot_pool_.slot(lanes[0].slot_id).budget_state;
+    ep.sampling_mode = sampling_mode;
+
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        if (!slot.mtp_synced) return false;
+        if (slot.pending_mtp_tokens.empty()) {
+            slot.pending_mtp_tokens.push_back(lanes[l].pending_token);
+        } else {
+            slot.pending_mtp_tokens.back() = lanes[l].pending_token;
+        }
+        const std::uint32_t cnt = static_cast<std::uint32_t>(slot.pending_mtp_tokens.size());
+        if (cnt == 0u || cnt > kGdpSnapshotSlots || slot.mtp_seq_len > slot.seq_len ||
+            cnt != slot.seq_len - slot.mtp_seq_len || d1_row + cnt > max_batch_rows) {
+            return false;
+        }
+        init_d1.lane_slot[l] = lanes[l].slot_id;
+        init_d1.lane_row_start[l] = d1_row;
+        init_d1.lane_row_count[l] = cnt;
+        init_d1.lane_last_row[l] = d1_row + cnt - 1u;
+        init_d1.lane_gdp_ring_idx[l] = slot.gdp_ring_idx;
+        for (std::uint32_t t = 0u; t < cnt; ++t) {
+            const std::uint32_t pos = slot.mtp_seq_len + t;
+            init_d1.token_ids[d1_row + t] = slot.pending_mtp_tokens[t];
+            init_d1.row_slot[d1_row + t] = lanes[l].slot_id;
+            init_d1.row_pos[d1_row + t] = pos;
+            if (pos > d1_max_pos) d1_max_pos = pos;
+        }
+        d1_row += cnt;
+
+        ep.lane_slot[l] = lanes[l].slot_id;
+        ep.lane_seq_len[l] = slot.seq_len;
+        ep.lane_committed_mtp_len[l] = slot.mtp_seq_len;
+        ep.lane_max_remaining[l] = lanes[l].max_remaining_tokens;
+        ep.lane_gdp_ring_idx[l] = slot.gdp_ring_idx;
+        ep.lane_pending_cnt[l] = cnt;
+        ep.lane_pending_token[l] = lanes[l].pending_token;
+        if (!is_greedy) fill_mcu_v2_gumbel_lane(ep.gumbel_params, l, lanes[l].sampling, lanes[l].sample_index);
+        if (lanes[l].ignore_eos) ignore_eos_mask |= (1u << l);
+        if (slot.seq_len > max_target_pos) max_target_pos = slot.seq_len;
+        if (lanes[l].max_remaining_tokens < min_rem) min_rem = lanes[l].max_remaining_tokens;
+    }
+
+    std::uint32_t padded_d1_rows = d1_row;
+    if (B > 4u) {
+        padded_d1_rows = std::min<std::uint32_t>(max_batch_rows, ((d1_row + 3u) / 4u) * 4u);
+        for (std::uint32_t r = d1_row; r < padded_d1_rows; ++r) {
+            init_d1.token_ids[r] = 0;
+            init_d1.row_slot[r] = 0xffffffffu;
+            init_d1.row_pos[r] = 0u;
+        }
+    }
+    init_d1.num_rows = padded_d1_rows;
+    init_d1.num_lanes = B;
+    init_d1.max_row_pos = d1_max_pos;
+
+    const bool sparse_topk_active = (max_target_pos + max_k + 1u > dsa_topk);
+    const bool mtp_sparse_topk = (d1_max_pos + max_k + 1u > mtp_dsa_topk);
+    const bool dcp_packed_topk =
+        use_packed_dcp_topk(residency_->dcp_enabled, sparse_topk_active, max_target_pos + max_k);
+
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        std::uint32_t lim = max_seq;
+        if (!sparse_topk_active && dsa_topk > ep.lane_seq_len[l]) lim = std::min(lim, dsa_topk);
+        if (!mtp_sparse_topk && mtp_dsa_topk > ep.lane_committed_mtp_len[l]) lim = std::min(lim, mtp_dsa_topk);
+        if (residency_->dcp_enabled && ep.lane_seq_len[l] < 65536u) lim = std::min(lim, 65536u);
+        ep.lane_seq_limit[l] = lim;
+        const std::uint32_t bnd = (lim > ep.lane_seq_len[l]) ? (lim - ep.lane_seq_len[l]) : 0u;
+        if (bnd < min_boundary) min_boundary = bnd;
+    }
+
+    std::uint32_t burst_rounds = mcu_v2::compute_mtp_burst_limit(
+        mcu_v2_->configured_max_burst_steps(), min_rem, min_boundary, max_k + 1u, allow_burst);
+
+    Status pages_err = Status::make_ok();
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        const SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        const std::uint32_t need_toks =
+            (burst_rounds > 1u) ? (burst_rounds * (max_k + 1u)) : (uniform_k + 1u);
+        Status pst = slot_pool_.ensure_pages(lanes[l].slot_id, slot.seq_len + need_toks);
+        if (!pst.ok()) {
+            pages_err = std::move(pst);
+            break;
+        }
+    }
+    if (!pages_err.ok() && burst_rounds > 1u) {
+        burst_rounds = 1u;
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            const SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+            Status pst = slot_pool_.ensure_pages(lanes[l].slot_id, slot.seq_len + uniform_k + 1u);
+            if (!pst.ok()) return pst;
+        }
+    } else if (!pages_err.ok()) {
+        return pages_err;
+    }
+    Status sync_st = sync_page_tables();
+    if (!sync_st.ok()) return sync_st;
+
+    ep.burst_rounds_limit = burst_rounds;
+    ep.ignore_eos_mask = ignore_eos_mask;
+
+    mcu_v2::M5McuPlanKey key{};
+    key.rows = B * (max_k + 1u);
+    key.num_lanes = B;
+    key.batched = true;
+    key.sparse_topk_active = sparse_topk_active;
+    key.dcp_packed_topk = dcp_packed_topk;
+    key.sampling_mode = sampling_mode;
+    key.plan_kind = static_cast<std::uint32_t>(mcu_v2::M5PlanKind::BatchedMtp);
+    key.mtp_sparse_topk = mtp_sparse_topk;
+    key.use_top2_margin = use_top2_margin;
+    key.max_k = max_k;
+
+    bool need_build = false;
+    for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+        if (!mcu_v2_->has_plan(r, key)) need_build = true;
+    }
+    const std::size_t scratch_bytes =
+        static_cast<std::size_t>(residency_->ranks[0].ws.max_batch_rows) *
+        std::max<std::size_t>(D, cfg.moe.expert_latent_dim) *
+        sizeof(bf16_t);
+
+    if (need_build) {
+        std::vector<std::uint32_t> bucket_sizes;
+        const std::uint32_t max_d1 = std::min<std::uint32_t>(max_batch_rows, B * kGdpSnapshotSlots);
+        for (std::uint32_t r = B; r <= max_d1; ++r) {
+            const std::uint32_t p = (B > 4u)
+                ? std::min<std::uint32_t>(max_batch_rows, ((r + 3u) / 4u) * 4u) : r;
+            if (bucket_sizes.empty() || bucket_sizes.back() != p) {
+                bucket_sizes.push_back(p);
+            }
+        }
+        std::array<bool, kMaxTpRanks> rank_ok{};
+        Status bst = team_->run([&](std::uint32_t rank) -> Status {
+            if (mcu_v2_->has_plan(rank, key)) {
+                rank_ok[rank] = true;
+                return Status::make_ok();
+            }
+            RankResidency& rr = residency_->ranks[rank];
+            mcu_v2::M5BatchMtpRecordedSubplans sp{};
+            bool any_unsupported = false;
+
+            for (const std::uint32_t r_d1 : bucket_sizes) {
+                runtime::gpu_mcu::KernelLaunchRecorder rec;
+                rec.launches.reserve(96u);
+                {
+                    runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&rec);
+                    Status rst = run_mtp_rank_chunk(
+                        rank, r_d1, 0u, true, use_top2_margin, false, true,
+                        nullptr, mtp_sparse_topk, rr.ws.batch_desc, B, 0u,
+                        true, true, is_greedy, dcp_packed_topk);
+                    if (!rst.ok()) return rst;
+                    if (max_k >= 2u) {
+                        const hipError_t ge = launch_mtp_gather_rows_bf16(
+                            rr.ws.mtp_hidden_out, rr.ws.batch_desc->lane_last_row,
+                            rr.ws.mtp_prev_hidden, B, D, rr.stream);
+                        if (ge != hipSuccess) return hip_check(ge, "mistral5 mcu_v2 mtp gather0", __FILE__, __LINE__);
+                    }
+                    if (sampling_mode == mcu_v2::kM5SamplingModeGumbel && !use_top2_margin) {
+                        const hipError_t re = launch_row_max_validate_f32(
+                            rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                            B, rr.tp.local_vocab_size, rr.stream, rr.ws.tp_reduce_buf, scratch_bytes);
+                        if (re != hipSuccess) return hip_check(re, "mistral5 mcu_v2 mtp d0 row_max", __FILE__, __LINE__);
+                    }
+                }
+                if (rec.unsupported || rec.launches.empty()) { any_unsupported = true; break; }
+                sp.d1_buckets.emplace_back(r_d1, std::move(rec.launches));
+            }
+            for (std::uint32_t d = 1u; !any_unsupported && d < max_k; ++d) {
+                runtime::gpu_mcu::KernelLaunchRecorder rec;
+                rec.launches.reserve(96u);
+                {
+                    runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&rec);
+                    Status rst = run_mtp_rank_chunk(
+                        rank, B, 0u, true, use_top2_margin, false, true,
+                        nullptr, mtp_sparse_topk, rr.ws.batch_desc, B, 0u,
+                        true, false, is_greedy, dcp_packed_topk);
+                    if (!rst.ok()) return rst;
+                    if (d + 1u < max_k) {
+                        const hipError_t ge = launch_mtp_gather_rows_bf16(
+                            rr.ws.mtp_hidden_out, rr.ws.batch_desc->lane_last_row,
+                            rr.ws.mtp_prev_hidden, B, D, rr.stream);
+                        if (ge != hipSuccess) return hip_check(ge, "mistral5 mcu_v2 mtp gatherk", __FILE__, __LINE__);
+                    }
+                    if (sampling_mode == mcu_v2::kM5SamplingModeGumbel && !use_top2_margin) {
+                        const hipError_t re = launch_row_max_validate_f32(
+                            rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                            B, rr.tp.local_vocab_size, rr.stream, rr.ws.tp_reduce_buf, scratch_bytes);
+                        if (re != hipSuccess) return hip_check(re, "mistral5 mcu_v2 mtp dk row_max", __FILE__, __LINE__);
+                    }
+                }
+                if (rec.unsupported || rec.launches.empty()) { any_unsupported = true; break; }
+                sp.draft_next[d - 1u] = std::move(rec.launches);
+            }
+            const std::uint32_t k_begin = use_top2_margin ? 1u : max_k;
+            for (std::uint32_t k = k_begin; !any_unsupported && k <= max_k; ++k) {
+                const std::uint32_t v_rows = B * (k + 1u);
+                runtime::gpu_mcu::KernelLaunchRecorder rec;
+                rec.launches.reserve(1024u);
+                {
+                    runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&rec);
+                    Status rst = run_rank_chunk(
+                        rank, v_rows, 0u, true, is_greedy, true, nullptr,
+                        sparse_topk_active, true, rr.ws.batch_desc,
+                        B, 0u, true, dcp_packed_topk);
+                    if (!rst.ok()) return rst;
+                    if (sampling_mode == mcu_v2::kM5SamplingModeGumbel) {
+                        const hipError_t re = launch_row_max_validate_f32(
+                            rr.ws.logits_f32, rr.ws.tp_argmax_vals, rr.ws.tp_argmax_ids,
+                            v_rows, rr.tp.local_vocab_size, rr.stream, rr.ws.tp_reduce_buf, scratch_bytes);
+                        if (re != hipSuccess) return hip_check(re, "mistral5 mcu_v2 batch verify row_max", __FILE__, __LINE__);
+                    }
+                }
+                if (rec.unsupported || rec.launches.empty()) { any_unsupported = true; break; }
+                sp.verify[k - 1u] = std::move(rec.launches);
+            }
+            if (!any_unsupported) {
+                runtime::gpu_mcu::KernelLaunchRecorder rec;
+                {
+                    runtime::gpu_mcu::ScopedKernelLaunchRecorder scope(&rec);
+                    const hipError_t se = launch_mtp_scatter_slot_prev_hidden_bf16(
+                        rr.ws.final_hidden,
+                        rr.ws.batch_desc->lane_slot,
+                        rr.ws.batch_desc->lane_row_start,
+                        rr.state.keep_counts_dev,
+                        rr.state.slot_mtp_prev_hidden,
+                        B, D, rr.stream);
+                    if (se != hipSuccess) return hip_check(se, "mistral5 mcu_v2 mtp scatter", __FILE__, __LINE__);
+                }
+                if (rec.unsupported || rec.launches.empty()) any_unsupported = true;
+                else sp.scatter_prev_hidden = std::move(rec.launches);
+            }
+
+            if (any_unsupported) {
+                rank_ok[rank] = false;
+                return Status::make_ok();
+            }
+            Status pst = mcu_v2_->build_and_cache_batch_mtp_plan(rank, key, rr, sp);
+            if (!pst.ok()) {
+                if (pst.code() != Status::Code::unsupported) return pst;
+                std::fprintf(stderr, "mistral5 mcu_v2 batch mtp plan fallback (rank=%u): %s\n",
+                             rank, pst.message().c_str());
+                rank_ok[rank] = false;
+                return Status::make_ok();
+            }
+            rank_ok[rank] = true;
+            return Status::make_ok();
+        });
+        if (!bst.ok()) return bst;
+        bool all_ok = true;
+        for (std::uint32_t r = 0u; r < residency_->tp_size; ++r) {
+            if (!rank_ok[r]) all_ok = false;
+        }
+        if (!all_ok) {
+            mcu_v2_->record_fallback();
+            return false;
+        }
+    }
+
+    const bool sync_hip = mcu_hip_stream_dirty_;
+    std::array<mcu_v2::M5McuHostOutput, kMaxTpRanks> rank_out{};
+    Status est = team_->run([&](std::uint32_t rank) -> Status {
+        RankResidency& rr = residency_->ranks[rank];
+        mcu_v2::M5BatchMtpExecParams ep_r = ep;
+        ep_r.init_d1_desc = init_d1;
+        ep_r.init_d1_desc.max_local_len = dcp_local_valid_len(
+            d1_max_pos + 1u, rr.dcp.dcp_rank, rr.dcp.dcp_world, rr.dcp.page_size);
+        return mcu_v2_->execute_batch_mtp(rank, key, rr, ep_r, sync_hip, rank_out[rank]);
+    });
+    if (!est.ok()) return est;
+    mcu_hip_stream_dirty_ = false;
+
+    const auto& ho = rank_out[0];
+    const std::uint32_t n_rounds = ho.steps_completed;
+    if (n_rounds == 0u || n_rounds > burst_rounds) {
+        return Status::invalid_state("mistral5 mcu_v2: invalid batched MTP round count",
+                                     __FILE__, __LINE__);
+    }
+    out.assign(B, BatchDecodeLaneOutput{});
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        const std::uint32_t tot = ho.lane_total_emitted[l];
+        if (tot == 0u || tot > mcu_v2::kM5MtpMaxEmittedPerLane) {
+            return Status::invalid_state("mistral5 mcu_v2: invalid batched MTP emitted count",
+                                         __FILE__, __LINE__);
+        }
+        auto& lo = out[l];
+        lo.slot_id = lanes[l].slot_id;
+        lo.emitted_tokens.reserve(tot);
+        for (std::uint32_t i = 0u; i < tot; ++i) {
+            lo.emitted_tokens.push_back(ho.mtp_emitted[l * mcu_v2::kM5MtpMaxEmittedPerLane + i]);
+        }
+        SlotState& slot = slot_pool_.slot(lanes[l].slot_id);
+        lo.round_summaries.reserve(n_rounds);
+        for (std::uint32_t r = 0u; r < n_rounds; ++r) {
+            const auto& rs = ho.batch_round_summaries[l * mcu_v2::kM5MtpMaxBurstRounds + r];
+            lo.round_summaries.push_back(MtpRoundSummaryRecord{
+                rs.planned_k, rs.drafted, rs.accepted, rs.emitted_n, rs.early_stopped != 0u});
+            slot.budget_state.observe_round(rs.accepted, rs.drafted);
+            mtp_stats_.record_round(rs.planned_k, rs.drafted, rs.accepted, rs.emitted_n, rs.early_stopped != 0u);
+        }
+        const auto& last_rs = ho.batch_round_summaries[l * mcu_v2::kM5MtpMaxBurstRounds + (n_rounds - 1u)];
+        lo.planned_k = last_rs.planned_k;
+        lo.drafted = last_rs.drafted;
+        lo.accepted = last_rs.accepted;
+        lo.early_stopped = (last_rs.early_stopped != 0u);
+
+        slot.seq_len = ho.lane_seq_len[l];
+        slot.mtp_seq_len = ho.lane_committed_mtp_len[l];
+        slot.gdp_ring_idx = static_cast<std::uint8_t>(ho.lane_gdp_ring_idx[l]);
+        slot.pending_mtp_tokens.clear();
+        const std::uint32_t pcnt = ho.lane_pending_cnt[l] <= 4u ? ho.lane_pending_cnt[l] : 0u;
+        for (std::uint32_t i = 0u; i < pcnt; ++i) {
+            slot.pending_mtp_tokens.push_back(ho.lane_pending_tokens[l * 4u + i]);
+        }
+        slot.mtp_synced = (pcnt > 0u);
+        if (lanes[l].slot_id == 0u) {
+            for (auto& rr : residency_->ranks) {
+                rr.state.seq_len = slot.seq_len;
+                rr.state.mtp_seq_len = slot.mtp_seq_len;
+            }
+        }
+    }
+    return true;
+}
+
+Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
+    std::span<const BatchDecodeLaneInput> lanes,
+    bool allow_burst) {
+    if (const Status st = check_ready(); !st.ok()) return st;
     const std::uint32_t B = static_cast<std::uint32_t>(lanes.size());
     if (lanes.empty() || lanes.size() > slot_pool_.max_slots()) {
         return Status::invalid_argument("mistral5: invalid batch lane count", __FILE__, __LINE__);
@@ -4412,10 +5572,6 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
     const std::uint32_t vocab = residency_->config.vocab_size;
     const std::uint32_t max_seq = residency_->ranks[0].state.max_seq_len;
     bool all_greedy = true;
-    Mistral5BatchDescriptor desc{};
-    desc.num_rows = B;
-    desc.num_lanes = B;
-    std::uint32_t max_pos = 0u;
     std::uint32_t seen = 0u;
     for (std::uint32_t l = 0u; l < B; ++l) {
         const auto& in = lanes[l];
@@ -4426,14 +5582,29 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
         if (in.pending_token < 0 || static_cast<std::uint32_t>(in.pending_token) >= vocab) {
             return Status::invalid_argument("mistral5: token outside vocabulary", __FILE__, __LINE__);
         }
-        SlotState& slot = slot_pool_.slot(in.slot_id);
-        if (slot.seq_len >= max_seq) {
+        if (slot_pool_.slot(in.slot_id).seq_len >= max_seq) {
             return Status::invalid_argument("mistral5: slot at max_seq_len", __FILE__, __LINE__);
         }
-        Status st = slot_pool_.ensure_pages(in.slot_id, slot.seq_len + 1u);
-        if (!st.ok()) return st;
         if (in.sampling.temperature > 0.0f || in.sampling.presence_penalty != 0.0f ||
             !in.context.mask.empty()) all_greedy = false;
+    }
+
+    if (mcu_v2_ != nullptr && mcu_v2_->available()) {
+        std::vector<BatchDecodeLaneOutput> mcu_out;
+        auto mr = try_mcu_v2_batched_ar(lanes, allow_burst, mcu_out);
+        if (!mr.ok()) return mr.status();
+        if (mr.value()) return mcu_out;
+    }
+
+    Mistral5BatchDescriptor desc{};
+    desc.num_rows = B;
+    desc.num_lanes = B;
+    std::uint32_t max_pos = 0u;
+    for (std::uint32_t l = 0u; l < B; ++l) {
+        const auto& in = lanes[l];
+        SlotState& slot = slot_pool_.slot(in.slot_id);
+        Status st = slot_pool_.ensure_pages(in.slot_id, slot.seq_len + 1u);
+        if (!st.ok()) return st;
         desc.token_ids[l] = in.pending_token;
         desc.row_slot[l] = in.slot_id;
         desc.row_pos[l] = slot.seq_len;
@@ -4524,16 +5695,15 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_ar_decode_step(
 }
 
 Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_round(
-    std::span<const BatchDecodeLaneInput> lanes) {
-    if (shut_down_ || residency_ == nullptr) {
-        return Status::invalid_state("mistral5: executor is shut down", __FILE__, __LINE__);
-    }
+    std::span<const BatchDecodeLaneInput> lanes,
+    bool allow_burst) {
+    if (const Status st = check_ready(); !st.ok()) return st;
     const std::uint32_t B = static_cast<std::uint32_t>(lanes.size());
     if (lanes.empty() || lanes.size() > slot_pool_.max_slots()) {
         return Status::invalid_argument("mistral5: invalid batch lane count", __FILE__, __LINE__);
     }
     if (!mtp_enabled()) {
-        return batched_ar_decode_step(lanes);
+        return batched_ar_decode_step(lanes, allow_burst);
     }
 
     const Mistral5Config& cfg = residency_->config;
@@ -4627,13 +5797,29 @@ Result<std::vector<BatchDecodeLaneOutput>> Executor::batched_speculative_decode_
 
     if (max_lane_k == 0u &&
         std::none_of(catch_up.begin(), catch_up.end(), [](bool v) { return v; })) {
-        auto ar_res = batched_ar_decode_step(lanes);
+        auto ar_res = batched_ar_decode_step(lanes, allow_burst);
         if (!ar_res.ok()) return ar_res.status();
         for (std::uint32_t l = 0u; l < B; ++l) {
             slot_pool_.slot(lanes[l].slot_id).budget_state.observe_round(0u, 0u);
             mtp_stats_.record_round(0u, 0u, 0u, 1u, false);
         }
         return ar_res;
+    }
+
+    if (mcu_v2_ != nullptr && mcu_v2_->available() && max_lane_k > 0u) {
+        bool uniform_k_ok = true;
+        for (std::uint32_t l = 0u; l < B; ++l) {
+            if (lane_k[l] != max_lane_k || catch_up[l]) {
+                uniform_k_ok = false;
+                break;
+            }
+        }
+        if (uniform_k_ok) {
+            std::vector<BatchDecodeLaneOutput> mcu_out;
+            auto mr = try_mcu_v2_batched_mtp(lanes, max_lane_k, allow_burst, mcu_out);
+            if (!mr.ok()) return mr.status();
+            if (mr.value()) return mcu_out;
+        }
     }
 
     std::array<std::vector<std::int32_t>, kMistral5MaxConcurrentRequests> lane_drafts{};

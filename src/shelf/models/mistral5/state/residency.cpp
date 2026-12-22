@@ -3,6 +3,7 @@
 
 #include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/kernels/optimized/linear/mxfp8.h>
+#include <shelf/models/mistral5/mcu_v2/runtime.h>
 #include <shelf/models/mistral5/state/tp_team.h>
 
 #include <algorithm>
@@ -1413,6 +1414,8 @@ Result<std::unique_ptr<Residency>> Residency::load(
     res->graph_mode = options.graph_mode;
     res->mk_mode = options.mk_mode;
     res->mk_enabled = resolve_mk_enabled(options.mk_mode);
+    res->mcu_mode = options.mcu_mode;
+    res->mcu_enabled = mcu_v2::resolve_mistral5_mcu_env_enabled(options.mcu_mode);
     res->dcp_p2p_peer_slots = tp_size > 2u ? tp_size : 1u;
     res->switch_topology = detect_switch_topology_4(devs);
     res->ranks.resize(tp_size);

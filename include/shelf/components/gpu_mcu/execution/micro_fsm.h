@@ -73,6 +73,10 @@ struct GpuMcuFsmRunContext {
     uint32_t active_bindings_offset = 0;
     uint32_t active_rule_idx = 0xFFFFFFFFu;
     uint32_t supervisor = static_cast<uint32_t>(McuSupervisorState::idle);
+    uint64_t lds_valid_lo = 0;
+    uint64_t lds_valid_hi = 0;
+    uint32_t lds_cache_gen = 0;
+    uint32_t lds_cache_pad = 0;
 };
 
 struct alignas(64) GpuMcuFsmState {

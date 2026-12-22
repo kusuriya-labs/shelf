@@ -498,6 +498,7 @@ struct ResidencyOptions {
     Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto;
     GraphMode graph_mode = GraphMode::Auto;
     MkMode mk_mode = MkMode::Auto;
+    Mistral5McuMode mcu_mode = Mistral5McuMode::Auto;
 };
 
 struct Residency {
@@ -513,6 +514,8 @@ struct Residency {
     bool graph_enabled = false;
     MkMode mk_mode = MkMode::Auto;
     bool mk_enabled = false;
+    Mistral5McuMode mcu_mode = Mistral5McuMode::Auto;
+    bool mcu_enabled = false;
     bool mtp_loaded = false;
     Mistral5SwitchTopology4 switch_topology{};
     std::vector<RankResidency> ranks;

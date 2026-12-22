@@ -1,4 +1,5 @@
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 
 #include <shelf/kernels/optimized/detail/device_arch.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
@@ -11,7 +12,12 @@
 #include <cstdint>
 
 namespace shelf::kernel {
+#if defined(SHELF_GPU_MCU_HSACO)
+namespace m5_int8_hsaco {
+#endif
+#if !defined(SHELF_GPU_MCU_HSACO)
 namespace {
+#endif
 
 constexpr uint32_t kBlock = 32u;
 constexpr uint32_t kVec = 4u;
@@ -431,18 +437,21 @@ inline hipError_t launch_lm_head_rows(
         (hidden_row_stride & 7u) == 0u &&
         (reinterpret_cast<uintptr_t>(weight_codes) & 15u) == 0u;
     if (wide_k_ok) {
-        linear_int8_w32_wide_k_kernel<kRows, kExact, kOutBf16><<<vocab, 256u, 0, stream>>>(
+        SHELF_M5_TRIPLE_LAUNCH(
+            (linear_int8_w32_wide_k_kernel<kRows, kExact, kOutBf16>), vocab, 256u, 0, stream,
             hidden, hidden_row_stride, weight_codes, weight_scales, logits,
             logits_row_stride, rows, vocab, k);
         return hipGetLastError();
     }
     const uint32_t grid = (vocab + kWarps - 1u) / kWarps;
     if ((k % kChunk) == 0u) {
-        lm_head_int8_w32_kernel<kRows, kExact, kOutBf16><<<grid, kThreads, 0, stream>>>(
+        SHELF_M5_TRIPLE_LAUNCH(
+            (lm_head_int8_w32_kernel<kRows, kExact, kOutBf16>), grid, kThreads, 0, stream,
             hidden, hidden_row_stride, weight_codes, weight_scales, logits,
             logits_row_stride, rows, vocab, k);
     } else {
-        linear_int8_w32_k32_kernel<kRows, kExact, kOutBf16><<<grid, kThreads, 0, stream>>>(
+        SHELF_M5_TRIPLE_LAUNCH(
+            (linear_int8_w32_k32_kernel<kRows, kExact, kOutBf16>), grid, kThreads, 0, stream,
             hidden, hidden_row_stride, weight_codes, weight_scales, logits,
             logits_row_stride, rows, vocab, k);
     }
@@ -457,7 +466,8 @@ inline hipError_t launch_lm_head_wmma(
     uint32_t rows, uint32_t vocab, uint32_t k, hipStream_t stream) {
     const dim3 grid((vocab + kWmmaBlockVocab - 1u) / kWmmaBlockVocab,
                     (rows + kWmmaVocabTile - 1u) / kWmmaVocabTile);
-    lm_head_int8_w32_wmma_kernel<kOutBf16><<<grid, kWmmaThreads, 0, stream>>>(
+    SHELF_M5_TRIPLE_LAUNCH(
+        (lm_head_int8_w32_wmma_kernel<kOutBf16>), grid, kWmmaThreads, 0, stream,
         hidden, hidden_row_stride, weight_codes, weight_scales, logits,
         logits_row_stride, rows, vocab, k);
     return hipGetLastError();
@@ -1355,7 +1365,9 @@ inline hipError_t dispatch_linear_int8_w32_w8a8(
     return hipGetLastError();
 }
 
-}  // namespace
+#if !defined(SHELF_GPU_MCU_HSACO)
+}
+#endif
 
 hipError_t launch_linear_int8_w32_w8a8_prequant_silu_quant(
     const uint8_t* act_codes, uint32_t act_codes_row_stride,
@@ -1552,4 +1564,7 @@ hipError_t launch_quantize_bf16_to_int8_w32(
     return hipGetLastError();
 }
 
+#if defined(SHELF_GPU_MCU_HSACO)
+}
+#endif
 }  // namespace shelf::kernel

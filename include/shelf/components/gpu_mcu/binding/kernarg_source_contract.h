@@ -7,6 +7,7 @@ namespace shelf::runtime::gpu_mcu {
 enum : uint32_t {
     kMcuKernargSourcePrepared = 1u << 0,
     kMcuKernargSourceSupervisorProbe = 1u << 1,
+    kMcuKernargSourceDirect = 1u << 2,
 };
 
 struct alignas(16) McuKernargSourceDesc {

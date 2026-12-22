@@ -119,6 +119,7 @@ COOP_ELF_SOURCES = (
     "src/shelf/models/hunyuan_dense/kernels/decode.hip",
     "src/shelf/models/qwen35/kernels/megakernel.hip",
     "src/shelf/models/qwen35/kernels/verify_megakernel.hip",
+    "src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip",
     "src/shelf/kernels/fused/moe/persistent_m1.hip",
     "src/shelf/kernels/fused/moe/cpu_doorbell.hip",
     "src/shelf/models/mistral5/kernels/ops.hip",
@@ -156,6 +157,7 @@ RE_SCOPE_OVERRIDE = re.compile(r"(?m)^\s*#\s*(?:define|undef)\s+__(?:HIP_|OPENCL
 
 PURE_P2P_SYS_LABELS = (
     "src/shelf/models/mistral5/kernels/p2p_fused.hip",
+    "gpu_mcu_m5_tp.elf.hsaco",
     "src/shelf/runtime/tp/hip_peer_tp_transport.hip",
 )
 PURE_P2P_SYS_FUNC_TOKENS = (
@@ -192,6 +194,8 @@ REQUIRED_CONTRACT_LEAN_SOURCES = (
     "formal/gpu_mcu/ShelfMcu/MemScopeContract.lean",
     "formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean",
     "formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean",
+    "formal/gpu_mcu/ShelfMcu/P2pProtocolSafety.lean",
+    "formal/gpu_mcu/ShelfMcu/ShutdownBridge.lean",
     "formal/gpu_mcu/ShelfMcu/Codegen.lean",
 )
 
@@ -434,6 +438,7 @@ def infer_residency_requirement(
         or "hunyuan_persistent_verify_kernel" in kernel_name
         or "gdn_dense_decode_megakernel" in kernel_name
         or "gdn_dense_verify_megakernel" in kernel_name
+        or "muse_glimmer_verify_mk_kernel" in kernel_name
         or "moe_b1_persistent_kernel" in kernel_name
     ):
         return ResidencyRequirement(mode="standalone", required_ctas=128 // scale)
@@ -692,6 +697,44 @@ def extract_balanced_parens(text: str, open_idx: int) -> str:
     return ""
 
 
+MIGRATED_P2P_SOURCES = frozenset({
+    "src/shelf/runtime/tp/hip_peer_tp_transport.hip",
+    "src/shelf/kernels/fused/tp_combine.hip",
+    "src/shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.hip",
+})
+
+
+def check_p2p_poll_source(rel: str, cleaned: str) -> list[str]:
+    errors = []
+    if RE_ATOMIC_CALL.search(cleaned) or re.search(r"\b__threadfence_system\b", cleaned):
+        errors.append(f"{rel}: [S1] P2P 同期には生成ヘルパーが必要です")
+    for match in re.finditer(r"\bwhile\s*\(", cleaned):
+        start = match.end() - 1
+        cond = extract_balanced_parens(cleaned, start)
+        pos = start + len(cond)
+        while pos < len(cleaned) and cleaned[pos].isspace():
+            pos += 1
+        end = pos
+        if cleaned.startswith("{", pos):
+            depth = 1
+            end += 1
+            while end < len(cleaned) and depth:
+                depth += (cleaned[end] == "{") - (cleaned[end] == "}")
+                end += 1
+        else:
+            end = cleaned.find(";", pos) + 1
+        loop = cleaned[start:end]
+        if not re.search(r"p2p_(?:poll|observe)_epoch|worker_grid_epoch|worker_ready_epoch|mcu_reduce_done_epoch", loop):
+            continue
+        if not re.search(
+            r"\bp2p_(?:check_abort_observed|abort_observed_sys)\s*\((?!\s*nullptr)"
+            r"|\bload_u32_acquire_system\s*\(\s*(?:args\.)?aborted\s*\)\s*!=\s*0u",
+            loop,
+        ):
+            errors.append(f"{rel}:{cleaned.count(chr(10), 0, start) + 1}: [S1] P2P 待機にアボート監視がありません")
+    return errors
+
+
 def check_source_memory_scope_hygiene(repo_root: Path) -> list[str]:
     violations: list[str] = []
     scanned = False
@@ -705,10 +748,12 @@ def check_source_memory_scope_hygiene(repo_root: Path) -> list[str]:
             scanned = True
             raw = path.read_text(encoding="utf-8", errors="replace")
             joined = re.sub(r"\\[ \t]*\n", "", raw)
+            rel = path.relative_to(repo_root).as_posix()
+            if rel in MIGRATED_P2P_SOURCES:
+                violations.extend(check_p2p_poll_source(rel, strip_c_comments_and_strings(joined)))
             if "_atomic_" not in joined and "MEMORY_SCOPE_" not in joined and "##" not in joined:
                 continue
             cleaned = re.sub(r"[ \t]*##[ \t]*", "", strip_c_comments_and_strings(joined))
-            rel = path.relative_to(repo_root).as_posix()
             line_numbers = [1] + [
                 n + 1 for n, line in enumerate(raw.split("\n"), 1)
                 if not line.rstrip(" \t").endswith("\\")
@@ -902,6 +947,9 @@ def load_and_validate_isa_contracts(
         if req_id not in by_id:
             errors.append(f"ISA 契約 JSON に必須ルール {req_id} がありません")
 
+    s1 = by_id.get("S1", {})
+    if s1.get("min_scope") != "SCOPE_SYS" or s1.get("forbid_unbounded_sys_poll_scc") is not True:
+        errors.append("S1: SYSTEM スコープとポーリング監視が必須です")
     return (doc if not errors else None), errors
 
 
@@ -1233,6 +1281,28 @@ def check_p2p_memory_scope_isa(
 
     preds: list[list[int]] = [[] for _ in blocks]
     violations.extend(check_scope_waits(func_name, blocks, succs, reachable))
+    guarded = bool(s1_rule and s1_rule.get("forbid_unbounded_sys_poll_scc")
+                   and matches_symbol_patterns(func_name, s1_rule.get("symbol_patterns", []))
+                   and "mistral5" not in func_name and "megakernel" not in func_name)
+    signal_only = "tp_hier_signal_done_kernel" in func_name
+    has_poll = False
+    if guarded:
+        live = [ins for bi in reachable for ins in blocks[bi]]
+        if "tp_hier_wait_done_kernel" not in func_name and not any(is_sys_store_32_insn(i) for i in live):
+            violations.append(f"{func_name}: [S1] SYSTEM フラグ公開がありません")
+        if any(token in func_name for token in ("tp_graph_barrier_kernel", "tp_hier_wait_done_kernel",
+                                                  "tp_hier_signal_done_kernel")):
+            for ins in live:
+                if ins.op.startswith(("global_load_", "global_store_", "flat_load_", "flat_store_")) and (
+                    "scope:SCOPE_SYS" not in ins.ops
+                ):
+                    violations.append(f"{func_name}: [S1] 同期スロットの SYSTEM スコープ欠落 (pc=0x{ins.pc:x})")
+        if signal_only and not any(is_global_wb_sys_insn(i) for i in live):
+            violations.append(f"{func_name}: [S1] 完了通知の global_wb scope:SCOPE_SYS がありません")
+        if not signal_only and not any(i.op == "s_barrier_wait" for i in live) and not any(
+            tok in func_name for tok in ("tp_graph_barrier_kernel", "tp_hier_wait_done_kernel")
+        ):
+            violations.append(f"{func_name}: [S1] CTA バリアがありません")
     for u in reachable:
         for v in succs[u]:
             if v in reachable:
@@ -1249,6 +1319,14 @@ def check_p2p_memory_scope_isa(
         has_dev_load = any(
             is_dev_load_insn(ins) for b in comp for ins in blocks[b]
         )
+        if guarded and any(i.op == "s_sleep" for b in comp for i in blocks[b]):
+            has_poll = True
+            loop = [i for b in comp for i in blocks[b]]
+            if (sum(is_sys_load_insn(i) and i.op.endswith(("_b32", "_dword")) for i in loop) < 2
+                    or sum(is_global_inv_sys_insn(i) for i in loop) < 2):
+                violations.append(f"{func_name}: [S1] 待機ループに世代とアボートの SYSTEM Acquire が不足しています")
+            if has_dev_load and "persistent_daemon" not in func_name:
+                violations.append(f"{func_name}: [S1] P2P 待機ループに SCOPE_DEV 読み取りがあります")
         if not has_sys_load or has_dev_load:
             continue
 
@@ -1319,8 +1397,12 @@ def check_p2p_memory_scope_isa(
                     if v in reachable and v not in cset:
                         q.append((v, cur_bar, depth + 1))
 
-    is_pure_p2p_sys = any(label.endswith(p) for p in PURE_P2P_SYS_LABELS) or any(
-        tok in func_name for tok in PURE_P2P_SYS_FUNC_TOKENS
+    if guarded and not signal_only and not has_poll:
+        violations.append(f"{func_name}: [S1] 監視付き待機ループがありません")
+    is_pure_p2p_sys = (
+        "mistral5_p2p_" in func_name
+        or any(label.endswith(p) for p in PURE_P2P_SYS_LABELS)
+        or any(tok in func_name for tok in PURE_P2P_SYS_FUNC_TOKENS)
     )
     if any(token in func_name for token in (
         "tp_add_peers_", "tp_hier_gather4_u4_kernel", "tp_hier_copy_u4_kernel",
@@ -1371,7 +1453,7 @@ def check_p2p_memory_scope_isa(
     )
     if not (
         is_pure_p2p_sys or s1_dedicated_p2p or "p2p_allreduce_mcu" in label or "tp_combine" in label
-        or "shelf_gpu_mcu_p2p_" in func_name or "mistral5_p2p_" in func_name
+        or "shelf_gpu_mcu_p2p_" in func_name
     ):
         return violations
 

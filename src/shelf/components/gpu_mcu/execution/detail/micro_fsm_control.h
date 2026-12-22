@@ -96,7 +96,7 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
             lds_vars[i] = cfg->variants[i];
         }
     }
-    if (cfg->template_source != 0u && cfg->retained_count != 0u) {
+    if (cfg->template_source == 1u && cfg->retained_count != 0u) {
         const uint32_t lanes = blockDim.x;
         if (cfg->copy_lanes <= 1u) {
             if (threadIdx.x == 0u) {

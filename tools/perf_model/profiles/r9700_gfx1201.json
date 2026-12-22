@@ -1,0 +1,175 @@
+{
+  "schema": "shelf.hw_profile.v1",
+  "arch": "gfx1201",
+  "provenance": "measured_r9700_gfx1201",
+  "calibrated_utc": "2026-12-22T10:11:50Z",
+  "calibrator_sha256": "eea98371a5a141ee79555701c0cf5b83fa12613991888c1b18b7a2b39a794b22",
+  "device": {
+    "name": "AMD Radeon AI PRO R9700",
+    "gcn_arch_name": "gfx1201",
+    "wgps": 32,
+    "cus": 64,
+    "simds_per_wgp": 4,
+    "wave_size": 32,
+    "max_threads_per_wgp": 2048,
+    "lds_per_wgp_bytes": 131072,
+    "l2_cache_bytes": 8388608,
+    "l3_mall_bytes": 67108864,
+    "total_vram_bytes": 34208743424,
+    "clock_ghz": 2.35,
+    "memory_clock_ghz": 1.258,
+    "memory_bus_width_bits": 256
+  },
+  "memory": {
+    "hbm_read_gbps": 631.784,
+    "hbm_write_gbps": 602.786,
+    "hbm_copy_gbps": 548.045,
+    "l3_mall_bw_gbps": 1539.883,
+    "l2_bw_gbps": 11345.539,
+    "l1_bw_gbps": 20160.19,
+    "l1_lat_ns": 12.854,
+    "l2_lat_ns": 63.828,
+    "l3_lat_ns": 125.328,
+    "hbm_lat_ns": 135.684
+  },
+  "lds": {
+    "bw_gbps_total": 11202.782,
+    "bw_gbps_per_wgp": 350.087,
+    "bank_conflict_curve": {
+      "1": 1.0,
+      "2": 1.0002,
+      "4": 1.7659,
+      "8": 3.7888,
+      "16": 7.4866,
+      "32": 12.994
+    }
+  },
+  "compute": {
+    "valu_fp32_tflops": 20.398,
+    "valu_fp16_tflops": 42.778,
+    "valu_int32_mul24_tops": 7.532,
+    "wmma_bf16_tflops": 187.255,
+    "wmma_fp8_tflops": 357.556,
+    "wmma_i8_tops": 356.814,
+    "salu_ginst_per_s": 1528.832,
+    "wmma_bf16_cycles_per_wave_inst_per_wgp": 3.2898,
+    "wmma_fp8_cycles_per_wave_inst_per_wgp": 1.7229,
+    "wmma_i8_cycles_per_wave_inst_per_wgp": 1.7265,
+    "valu_cycles_per_wave_inst_per_wgp": 0.2359,
+    "salu_cycles_per_wave_inst_per_wgp": 0.0492,
+    "barrier_4wave_ns": 37.647,
+    "barrier_8wave_ns": 37.91
+  },
+  "pair_overlap": {
+    "definition": "T_ab = max(T_a, T_b) + (1 - alpha) * min(T_a, T_b); alpha=1 full overlap, alpha=0 serialized",
+    "wmma_hbm": {
+      "alpha": 0.9096,
+      "beta": 0.0904,
+      "ta_ms": 1.0549,
+      "tb_ms": 0.853,
+      "tab_ms": 1.1319
+    },
+    "valu_hbm": {
+      "alpha": 0.9878,
+      "beta": 0.0122,
+      "ta_ms": 0.3615,
+      "tb_ms": 0.853,
+      "tab_ms": 0.8574
+    },
+    "wmma_lds": {
+      "alpha": 0.4772,
+      "beta": 0.5228,
+      "ta_ms": 1.3845,
+      "tb_ms": 0.6805,
+      "tab_ms": 1.7403
+    },
+    "valu_lds": {
+      "alpha": 0.92,
+      "beta": 0.08,
+      "ta_ms": 0.4645,
+      "tb_ms": 0.6805,
+      "tab_ms": 0.7177
+    }
+  },
+  "launch_sync": {
+    "empty_launch_us": 2.609,
+    "stream_sync_roundtrip_us": 30.661,
+    "hip_graph_1node_sync_us": 35.761,
+    "hip_graph_256node_sync_us": 691.634,
+    "hip_graph_per_node_us": 2.5721,
+    "coop_launch_sync_us": 97.802,
+    "coop_launch_async_us": 101.83
+  },
+  "coop_grid_barrier": {
+    "grid_barrier_64cta_us": 0.6832,
+    "grid_barrier_128cta_us": 0.7127,
+    "grid_barrier_128cta_empty_us": 0.4987
+  },
+  "quant_gemv_bw": {
+    "m_values": [
+      1,
+      4,
+      8,
+      16,
+      32
+    ],
+    "footprint_mb": [
+      0.5,
+      2.0,
+      8.0,
+      32.0
+    ],
+    "large_m1_bw_gbps": 427.276,
+    "large_m1_hbm_eff": 0.6763,
+    "s_half_mb": 0.2126,
+    "bw_gbps": {
+      "1": {
+        "0.5": 263.149,
+        "2.0": 404.364,
+        "8.0": 418.328,
+        "32.0": 427.276
+      },
+      "4": {
+        "0.5": 263.645,
+        "2.0": 398.173,
+        "8.0": 415.581,
+        "32.0": 425.76
+      },
+      "8": {
+        "0.5": 254.39,
+        "2.0": 397.371,
+        "8.0": 414.196,
+        "32.0": 423.61
+      },
+      "16": {
+        "0.5": 264.622,
+        "2.0": 397.042,
+        "8.0": 414.351,
+        "32.0": 423.394
+      },
+      "32": {
+        "0.5": 241.518,
+        "2.0": 380.906,
+        "8.0": 399.026,
+        "32.0": 434.694
+      }
+    }
+  },
+  "kv_decode_bw": {
+    "bf16_gbps": 547.463,
+    "fp8_gbps": 521.837,
+    "rotg4_k4v4_gbps": 584.184,
+    "bf16_eff": 0.8665,
+    "fp8_eff": 0.826,
+    "rotg4_k4v4_eff": 0.9247
+  },
+  "pcie_p2p": {
+    "topology": "4x R9700 on 2 PCIe Gen4/Gen5 switches (sw0=[0,1], sw1=[2,3])",
+    "same_switch_p2p_bw_gbps": 24.5,
+    "cross_switch_p2p_bw_gbps": 18.0,
+    "same_switch_oneway_lat_us": 2.4,
+    "cross_switch_oneway_lat_us": 5.5,
+    "allreduce_oneshot_sync_overhead_us": 4.2,
+    "source": "Documented shelf TP=2/TP=4 PCIe Gen4/Gen5 P2P measurements"
+  }
+}

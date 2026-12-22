@@ -1,9 +1,11 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/inference/execution/direct_ops.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
+#include <shelf/models/muse_glimmer/model/verify_mk_dispatch.h>
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/rope_profile.h>
@@ -67,6 +69,7 @@ struct DirectModelState {
     std::vector<DirectLayerSlots> layers;
     mutable MuseGlimmerSparseState sparse_state;
     mutable MuseGlimmerMcuSession mcu_session;
+    mutable MuseGlimmerVerifyMkSession verify_mk_session;
 };
 
 struct DirectBuildResult {
@@ -90,5 +93,12 @@ Result<bool> muse_glimmer_tp_whole_program_dispatch(
     hipStream_t stream,
     std::size_t* out_tail_begin,
     runtime::TpBarrierHook* tp_barrier);
+
+Status run_muse_glimmer_direct_tail(
+    const DirectModelState& st,
+    execution::DirectWorkspace& ws,
+    const bf16_t* token_hidden,
+    execution::HostExecutionContext& ctx,
+    hipStream_t stream);
 
 }

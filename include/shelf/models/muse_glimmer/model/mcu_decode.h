@@ -36,7 +36,10 @@ bool muse_glimmer_mcu_context_eligible(
     std::uint32_t rows,
     std::uint32_t num_requests,
     std::uint32_t max_visible_tokens,
-    bool kv_is_rotg4 = true) noexcept;
+    bool kv_is_rotg4 = true,
+    std::uint32_t tp_size = 1u) noexcept;
+
+Status pause_muse_glimmer_mcu_resident(const DirectModelState& st) noexcept;
 
 Status try_muse_glimmer_mcu(
     const DirectModelState& st,

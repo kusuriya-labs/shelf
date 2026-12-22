@@ -1,5 +1,6 @@
 #include <shelf/runtime/tp/tp_transports.h>
 #include <shelf/components/tp/p2p_protocol_contract.h>
+#include <shelf/components/gpu_mcu/generated/verified_sync_ops.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 #include <shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.h>
 #include <shelf/runtime/stream_bridge.h>
@@ -48,24 +49,21 @@ struct PeerWriteOutputs {
 __global__ __launch_bounds__(32) void tp_graph_barrier_kernel(
     uint32_t* sync_slot, const uint32_t* aborted, uint32_t self_rank, uint32_t peer_mask) {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
-    __threadfence_system();
-    const uint32_t epoch = __hip_atomic_load(sync_slot + self_rank, __ATOMIC_RELAXED,
-                                              __HIP_MEMORY_SCOPE_SYSTEM) + 1u;
-    __hip_atomic_store(sync_slot + self_rank, epoch, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
+    const uint32_t epoch =
+        gpu_mcu::verified::sync::load_u32_relaxed_system(sync_slot + self_rank) + 1u;
+    gpu_mcu::verified::sync::p2p_publish_epoch32_sys(sync_slot + self_rank, epoch);
     uint32_t rem = peer_mask & ~(1u << self_rank);
     while (rem != 0u) {
         const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
-        const uint32_t seen = __hip_atomic_load(sync_slot + p, __ATOMIC_ACQUIRE,
-                                                __HIP_MEMORY_SCOPE_SYSTEM);
-        if (p2p_generation_reached(seen, epoch)) {
+        if (gpu_mcu::verified::sync::p2p_poll_epoch32_reached_sys(sync_slot + p, epoch)) {
             rem &= ~(1u << p);
         } else {
-            if (__hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
+            if (gpu_mcu::verified::sync::load_u32_acquire_system(aborted) != 0u) return;
             __builtin_amdgcn_s_sleep(2);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
 }
 
 __global__ __launch_bounds__(32) void tp_hier_wait_done_kernel(
@@ -75,24 +73,21 @@ __global__ __launch_bounds__(32) void tp_hier_wait_done_kernel(
     uint32_t rem = peer_mask & ~(1u << self_rank);
     while (rem != 0u) {
         const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
-        const uint32_t seen = __hip_atomic_load(done_slot + p, __ATOMIC_ACQUIRE,
-                                                __HIP_MEMORY_SCOPE_SYSTEM);
-        if (p2p_generation_reached(seen, expected_epoch)) {
+        if (gpu_mcu::verified::sync::p2p_poll_epoch32_reached_sys(done_slot + p, expected_epoch)) {
             rem &= ~(1u << p);
         } else {
-            if (__hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
+            if (gpu_mcu::verified::sync::load_u32_acquire_system(aborted) != 0u) return;
             __builtin_amdgcn_s_sleep(2);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
 }
 
 __global__ __launch_bounds__(32) void tp_hier_signal_done_kernel(
     uint32_t* done_slot, uint32_t self_rank, uint32_t epoch) {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
-    __threadfence_system();
-    __hip_atomic_store(done_slot + self_rank, epoch, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
+    gpu_mcu::verified::sync::p2p_publish_epoch32_sys(done_slot + self_rank, epoch);
 }
 
 template <unsigned PeerCount>
@@ -132,7 +127,7 @@ __global__ __launch_bounds__(256) void tp_broadcast_copy_peers_kernel(
             dsts.ptrs[p][i] = val;
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
 }
 
 Status launch_broadcast_copy_peers(const std::vector<void*>& dst_ptrs, const void* src,
@@ -207,7 +202,7 @@ struct ThreePeerInputs {
 template <unsigned FixedPeers = 0u, class PeerList>
 __global__ void tp_add_peers_bf16_kernel(const uint16_t* own, PeerList peers, uint32_t peer_count,
                                     uint16_t* out, uint64_t count, bool vectorized) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const auto convert = [](float value) {
         if constexpr (FixedPeers == 3u)
             return static_cast<uint16_t>(isnan(value) ? 0x7fc0u : __bfloat16_as_ushort(__float2bfloat16(value)));
@@ -261,7 +256,7 @@ __global__ void tp_add_peers_bf16_kernel(const uint16_t* own, PeerList peers, ui
 template <unsigned FixedPeers = 0u, class PeerList>
 __global__ void tp_add_peers_f32_kernel(const float* own, PeerList peers, uint32_t peer_count,
                                     float* out, uint64_t count, bool vectorized) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const uint32_t npeers = FixedPeers == 0u ? peer_count : FixedPeers;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const uint64_t vectors = vectorized ? count >> 2u : 0u;
@@ -528,7 +523,7 @@ __global__ __launch_bounds__(256u) void tp_hier_scatter3_u4_kernel(
             dst2[u] = src2[u];
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
 }
 
 struct TpRankVectors {
@@ -539,7 +534,7 @@ template <bool KeepF32>
 __global__ __launch_bounds__(256u) void tp_hier_sum_quarter_bcast3_kernel(
     TpRankVectors src, uint4* dst_local, uint4* dst_intra, uint4* dst_cross,
     uint64_t vectors) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
@@ -580,18 +575,18 @@ __global__ __launch_bounds__(256u) void tp_hier_sum_quarter_bcast3_kernel(
             dst_cross[v] = packed;
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
 }
 
 __global__ __launch_bounds__(256u) void tp_hier_copy_u4_kernel(
     const uint4* __restrict__ src, uint4* __restrict__ dst, uint64_t vectors) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
         dst[v] = src[v];
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
 }
 
 struct TpQuadU4Inputs {
@@ -601,7 +596,7 @@ struct TpQuadU4Inputs {
 
 __global__ __launch_bounds__(256u) void tp_hier_gather4_u4_kernel(
     TpQuadU4Inputs in, uint4* __restrict__ dst) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t total = in.vec_bounds[4];
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;

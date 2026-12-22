@@ -1,4 +1,5 @@
 #include <shelf/models/mistral5/kernels/ops.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 
 #include <shelf/kernels/device/wave32_reduce.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
@@ -18,7 +19,7 @@
 #include <type_traits>
 
 namespace shelf::mistral5 {
-namespace {
+SHELF_M5_KERNEL_NS_BEGIN
 
 __device__ __forceinline__ float bf16_to_f32_dev(bf16_t v) {
     const std::uint32_t bits = static_cast<std::uint32_t>(v.data) << 16u;
@@ -3679,7 +3680,7 @@ __global__ void __launch_bounds__(256) mistral5_lm_head_int8_w32_wmma_fused_top2
 #endif
 }
 
-}
+SHELF_M5_KERNEL_NS_END
 
 hipError_t launch_embed_replicate(
     const bf16_t* tok_embeddings,
@@ -3691,7 +3692,7 @@ hipError_t launch_embed_replicate(
     hipStream_t stream) {
     if (rows == 0u || dim == 0u) return hipSuccess;
     const dim3 grid((dim + 255u) / 256u, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_embed_replicate_kernel, grid, dim3(256u), 0u, stream,
         tok_embeddings, token_ids, residual_streams, dim, num_streams);
     return hipGetLastError();
@@ -3709,7 +3710,7 @@ hipError_t launch_embed_int8_w32_replicate(
     if (rows == 0u || dim == 0u) return hipSuccess;
     if ((dim % 32u) != 0u) return hipErrorInvalidValue;
     const dim3 grid((dim + 255u) / 256u, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_embed_int8_w32_replicate_kernel, grid, dim3(256u), 0u, stream,
         codes, scales, token_ids, residual_streams, dim, num_streams);
     return hipGetLastError();
@@ -3726,7 +3727,7 @@ hipError_t launch_wr_read_rms(
     float eps,
     hipStream_t stream) {
     if (rows == 0u || dim == 0u) return hipSuccess;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_wr_read_rms_kernel, dim3(rows), dim3(256u), 0u, stream,
         residual_streams, read_logit, norm_weight, output, dim, num_streams, eps);
     return hipGetLastError();
@@ -3745,7 +3746,7 @@ hipError_t launch_wr_write(
     hipStream_t stream) {
     if (rows == 0u || dim == 0u) return hipSuccess;
     const dim3 grid((dim + 255u) / 256u, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_wr_write_kernel, grid, dim3(256u), 0u, stream,
         residual_streams, update, extra_update, write_logit, retention_logit,
         max_forget, dim, num_streams);
@@ -3795,7 +3796,7 @@ hipError_t launch_wr_write_fused_read_rms(
                           reinterpret_cast<std::uintptr_t>(read2_out)) & 7u) == 0u));
     if (can_vec4) {
         auto dispatch_vec = [&](auto tag_w, auto tag_p, auto tag_r2, auto tag_s) -> hipError_t {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_wr_write_fused_read_rms_vec4_kernel<
                     decltype(tag_w)::value, decltype(tag_p)::value,
                     decltype(tag_r2)::value, decltype(tag_s)::value>),
@@ -3823,7 +3824,7 @@ hipError_t launch_wr_write_fused_read_rms(
     }
     const bool use_lds = (dim <= 4096u);
     auto dispatch = [&](auto tag_w, auto tag_r2, auto tag_lds) -> hipError_t {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_wr_write_fused_read_rms_kernel<
                 decltype(tag_w)::value, decltype(tag_r2)::value, decltype(tag_lds)::value>),
             dim3(rows), dim3(256u), 0u, stream,
@@ -3857,7 +3858,7 @@ hipError_t launch_rmsnorm_bf16(
     float eps,
     hipStream_t stream) {
     if (rows == 0u || dim == 0u) return hipSuccess;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_rmsnorm_bf16_kernel, dim3(rows), dim3(256u), 0u, stream,
         input, weight, output, dim, eps);
     return hipGetLastError();
@@ -3873,7 +3874,7 @@ hipError_t launch_layernorm_bf16(
     float eps,
     hipStream_t stream) {
     if (rows == 0u || dim == 0u) return hipSuccess;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_layernorm_bf16_kernel, dim3(rows), dim3(256u), 0u, stream,
         input, weight, bias, output, dim, eps);
     return hipGetLastError();
@@ -3887,7 +3888,7 @@ hipError_t launch_clamped_relu2_bf16(
     hipStream_t stream) {
     if (num_elements == 0u) return hipSuccess;
     const std::uint32_t blocks = static_cast<std::uint32_t>((num_elements + 255u) / 256u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_clamped_relu2_bf16_kernel, dim3(blocks), dim3(256u), 0u, stream,
         input, output, num_elements, clamp_scale, 1.0f / clamp_scale);
     return hipGetLastError();
@@ -3901,7 +3902,7 @@ hipError_t launch_add_bf16(
     hipStream_t stream) {
     if (num_elements == 0u) return hipSuccess;
     const std::uint32_t blocks = static_cast<std::uint32_t>((num_elements + 255u) / 256u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_add_bf16_kernel, dim3(blocks), dim3(256u), 0u, stream,
         a, b, output, num_elements);
     return hipGetLastError();
@@ -3924,11 +3925,11 @@ hipError_t launch_bf16_linear(
         if (rows >= 128u && out_features >= 128u) {
             const dim3 grid((out_features + 127u) / 128u, (rows + 127u) / 128u, 1u);
             if (output_f32) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_bf16_wmma_tiled_kernel<128u, 128u, 4u, 2u, true>),
                     grid, dim3(256u), 0u, stream, weight, input, output, rows, out_features, in_features);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_bf16_wmma_tiled_kernel<128u, 128u, 4u, 2u, false>),
                     grid, dim3(256u), 0u, stream, weight, input, output, rows, out_features, in_features);
             }
@@ -3937,11 +3938,11 @@ hipError_t launch_bf16_linear(
         if (out_features >= 128u) {
             const dim3 grid((out_features + 127u) / 128u, (rows + 63u) / 64u, 1u);
             if (output_f32) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_bf16_wmma_tiled_kernel<64u, 128u, 2u, 4u, true>),
                     grid, dim3(256u), 0u, stream, weight, input, output, rows, out_features, in_features);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_bf16_wmma_tiled_kernel<64u, 128u, 2u, 4u, false>),
                     grid, dim3(256u), 0u, stream, weight, input, output, rows, out_features, in_features);
             }
@@ -3949,11 +3950,11 @@ hipError_t launch_bf16_linear(
         }
         const dim3 grid((out_features + 63u) / 64u, (rows + 63u) / 64u, 1u);
         if (output_f32) {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_bf16_wmma_tiled_kernel<64u, 64u, 2u, 2u, true>),
                 grid, dim3(128u), 0u, stream, weight, input, output, rows, out_features, in_features);
         } else {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_bf16_wmma_tiled_kernel<64u, 64u, 2u, 2u, false>),
                 grid, dim3(128u), 0u, stream, weight, input, output, rows, out_features, in_features);
         }
@@ -3975,7 +3976,7 @@ hipError_t launch_bf16_linear(
             rows, out_features, in_features, in_features, out_features, stream);
     }
     const dim3 grid((out_features + 7u) / 8u, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_bf16_linear_generic_kernel, grid, dim3(256u), 0u, stream,
         weight, input, output, output_f32 ? 1u : 0u, out_features, in_features);
     return hipGetLastError();
@@ -4047,6 +4048,12 @@ hipError_t launch_linear_matrix(
             mat.mxfp8_scale_stride_bytes, mat.cols, mat.rows, stream);
     }
     if (mat.format == MatrixStorageFormat::Exl3Int8) {
+#if !defined(SHELF_GPU_MCU_HSACO)
+        if (auto* rec = runtime::gpu_mcu::active_launch_recorder_slot(); rec != nullptr) {
+            rec->unsupported = true;
+            return hipSuccess;
+        }
+#endif
         const std::uint32_t k = mat.exl3_padded_cols;
         const std::uint32_t n = mat.exl3_padded_rows;
         if (k != mat.cols || n != mat.rows || (k % 128u) != 0u || (n % 128u) != 0u) {
@@ -4152,20 +4159,20 @@ hipError_t launch_argmax_f32(
             float* p_vals = static_cast<float*>(scratch);
             std::int32_t* p_ids = reinterpret_cast<std::int32_t*>(
                 p_vals + static_cast<std::size_t>(rows) * chunks);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_argmax_f32_stage1_kernel,
                 dim3(chunks, rows), dim3(256u), 0u, stream,
                 logits, p_vals, p_ids, local_vocab, vocab_offset, chunks);
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess) return err;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_argmax_f32_stage2_kernel,
                 dim3(rows), dim3(64u), 0u, stream,
                 p_vals, p_ids, out_vals, out_ids, chunks);
             return hipGetLastError();
         }
     }
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_argmax_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
         logits, out_vals, out_ids, local_vocab, vocab_offset);
     return hipGetLastError();
@@ -4196,20 +4203,20 @@ hipError_t launch_row_max_first_validate_f32(
             float* p_max = static_cast<float*>(scratch);
             std::int32_t* p_id = reinterpret_cast<std::int32_t*>(p_max + count);
             std::int32_t* p_st = p_id + count;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_row_max_first_validate_f32_stage1_kernel,
                 dim3(chunks, rows), dim3(256u), 0u, stream,
                 logits, p_max, p_id, p_st, local_vocab, vocab_offset, chunks);
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess) return err;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_row_max_first_validate_f32_stage2_kernel,
                 dim3(rows), dim3(64u), 0u, stream,
                 p_max, p_id, p_st, out_rows, chunks);
             return hipGetLastError();
         }
     }
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_row_max_first_validate_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
         logits, out_rows, local_vocab, vocab_offset);
     return hipGetLastError();
@@ -4250,14 +4257,14 @@ hipError_t launch_top_p_collect_f32(
 
     const hipError_t clr = hipMemsetAsync(counters, 0, rows * sizeof(std::uint32_t), stream);
     if (clr != hipSuccess) return clr;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_top_p_collect_f32_stage1_kernel,
         dim3(chunks, rows), dim3(256u), 0u, stream,
         logits, out_rows, p_z, p_cm, p_fin, counters,
         local_vocab, vocab_offset, chunks, params);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_top_p_collect_f32_stage2_kernel,
         dim3(rows), dim3(64u), 0u, stream,
         p_z, p_cm, p_fin, counters, out_rows, chunks);
@@ -4295,13 +4302,13 @@ hipError_t launch_top_p_radix_val_hist_f32(
     std::uint32_t* p_min = p_cnt + elems;
     std::uint32_t* p_max = p_min + elems;
 
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_top_p_radix_val_hist_f32_stage1_kernel,
         dim3(chunks, active_rows), dim3(128u), 0u, stream,
         logits, p_mass, p_cnt, p_min, p_max, local_vocab, chunks, params);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_top_p_radix_val_hist_f32_stage2_kernel,
         dim3(active_rows), dim3(64u), 0u, stream,
         p_mass, p_cnt, p_min, p_max, out_hists, chunks);
@@ -4337,13 +4344,13 @@ hipError_t launch_top_p_radix_id_hist_f32(
     if (scratch_bytes < need_bytes) return hipErrorInvalidValue;
 
     std::uint32_t* p_cnt = static_cast<std::uint32_t*>(scratch);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_top_p_radix_id_hist_f32_stage1_kernel,
         dim3(chunks, active_rows), dim3(256u), 0u, stream,
         logits, p_cnt, local_vocab, vocab_offset, chunks, params);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_top_p_radix_id_hist_f32_stage2_kernel,
         dim3(active_rows), dim3(256u), 0u, stream,
         p_cnt, out_counts_256, chunks);
@@ -4381,13 +4388,13 @@ hipError_t launch_top_p_sample_cutoff_f32(
 
     float* p_vals = static_cast<float*>(scratch);
     std::int32_t* p_ids = reinterpret_cast<std::int32_t*>(p_vals + count);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_top_p_sample_cutoff_f32_stage1_kernel,
         dim3(chunks, active_rows), dim3(256u), 0u, stream,
         logits, p_vals, p_ids, local_vocab, vocab_offset, chunks, params);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gumbel_coupled_sample_f32_stage2_kernel,
         dim3(active_rows), dim3(64u), 0u, stream,
         p_vals, p_ids, out_vals, out_ids, chunks);
@@ -4414,20 +4421,20 @@ hipError_t launch_row_max_validate_f32(
             float* p_max = static_cast<float*>(scratch);
             std::int32_t* p_st = reinterpret_cast<std::int32_t*>(
                 p_max + static_cast<std::size_t>(rows) * chunks);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_row_max_validate_f32_stage1_kernel,
                 dim3(chunks, rows), dim3(256u), 0u, stream,
                 logits, p_max, p_st, local_vocab, chunks);
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess) return err;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_row_max_validate_f32_stage2_kernel,
                 dim3(rows), dim3(64u), 0u, stream,
                 p_max, p_st, out_max, out_status, chunks);
             return hipGetLastError();
         }
     }
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_row_max_validate_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
         logits, out_max, out_status, local_vocab);
     return hipGetLastError();
@@ -4457,20 +4464,20 @@ hipError_t launch_gumbel_coupled_sample_f32(
             float* p_vals = static_cast<float*>(scratch);
             std::int32_t* p_ids = reinterpret_cast<std::int32_t*>(
                 p_vals + static_cast<std::size_t>(rows) * chunks);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_gumbel_coupled_sample_f32_stage1_kernel,
                 dim3(chunks, rows), dim3(256u), 0u, stream,
                 logits, p_vals, p_ids, local_vocab, vocab_offset, chunks, params);
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess) return err;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_gumbel_coupled_sample_f32_stage2_kernel,
                 dim3(rows), dim3(64u), 0u, stream,
                 p_vals, p_ids, out_vals, out_ids, chunks);
             return hipGetLastError();
         }
     }
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gumbel_coupled_sample_f32_kernel, dim3(rows), dim3(256u), 0u, stream,
         logits, out_vals, out_ids, local_vocab, vocab_offset, params);
     return hipGetLastError();
@@ -4496,7 +4503,7 @@ hipError_t launch_top_p_sample_f32(
             !(params.top_p[r] > 0.0f && params.top_p[r] < 1.0f) ||
             !(params.min_p[r] >= 0.0f && params.min_p[r] <= 1.0f)) return hipErrorInvalidValue;
     }
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_top_p_sample_f32_kernel, dim3(rows), dim3(128u), 0u, stream,
         logits, out_vals, out_ids, vocab_size, params);
     return hipGetLastError();
@@ -4589,7 +4596,7 @@ hipError_t launch_exl3_fused_decode_group(
             static_cast<std::size_t>(total_nb) * split_k * rows * 128u > splitk_yprime_floats)) {
             return hipErrorNotSupported;
         }
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_exl3_group_rotate_quantize_kernel,
             dim3(rows, num_items), dim3(256u), 0u, stream,
             desc, input, act_codes, act_scales, rows, k);
@@ -4602,7 +4609,7 @@ hipError_t launch_exl3_fused_decode_group(
             constexpr bool kAct = decltype(a_tag)::value;
             constexpr bool kSk = decltype(sk_tag)::value;
             const dim3 grid = kSk ? dim3(total_nb, split_k) : dim3(total_nb);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_exl3_nmajor_wmma_group_kernel<kMT, kF12, kAct, kSk>),
                 grid, dim3(256u), 0u, stream,
                 desc, act_codes, act_scales, rows, k, split_k,
@@ -4655,7 +4662,7 @@ hipError_t launch_exl3_fused_decode_group(
         const std::size_t sk_smem =
             static_cast<std::size_t>(rows) * max_sg * (128u + sizeof(float));
         auto dispatch_sk = [&](auto r_tag, auto f_tag, auto a_tag) -> hipError_t {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_exl3_nmajor_fused_decode_splitk_kernel<
                     decltype(r_tag)::value, decltype(f_tag)::value, decltype(a_tag)::value>),
                 dim3(total_nb, split_k), dim3(256u), sk_smem, stream,
@@ -4687,7 +4694,7 @@ hipError_t launch_exl3_fused_decode_group(
     }
 
     auto dispatch = [&](auto r_tag, auto f_tag, auto a_tag) -> hipError_t {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_exl3_nmajor_fused_decode_kernel<
                 decltype(r_tag)::value, decltype(f_tag)::value, decltype(a_tag)::value>),
             dim3(total_nb), dim3(256u), smem_bytes, stream,
@@ -4732,7 +4739,7 @@ hipError_t launch_bf16_dual_small_linear(
     }
     const dim3 grid((n0 + n1 + 7u) / 8u);
     auto go = [&](auto r_tag) -> hipError_t {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_bf16_dual_small_linear_kernel<decltype(r_tag)::value>),
             grid, dim3(256u), 0u, stream,
             w0, n0, out0, w1, n1, out1, input, in_features);
@@ -4768,7 +4775,7 @@ hipError_t launch_bf16_dual_mixed_linear(
     }
     const dim3 grid((n0 + n1 - 1u) / 8u + 1u);
     auto go = [&](auto r_tag) -> hipError_t {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_bf16_dual_mixed_linear_kernel<decltype(r_tag)::value>),
             grid, dim3(256u), smem_bytes, stream,
             w0, n0, out0_f32, w1, n1, out1_bf16, input, in_features);
@@ -4828,13 +4835,13 @@ hipError_t launch_lm_head_fused_top2(
         const auto* codes = reinterpret_cast<const std::uint8_t*>(output_weight.int8_codes);
         if (rows <= 16u) {
             if (kc256) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_lm_head_int8_w32_wmma_fused_top2_stage1_kernel<1u, 256u>),
                     dim3(num_blocks), dim3(256u), 0u, stream,
                     hidden, codes, output_weight.int8_scales, p_vals, p_ids,
                     rows, output_weight.rows, vocab_offset, output_weight.cols);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_lm_head_int8_w32_wmma_fused_top2_stage1_kernel<1u, 128u>),
                     dim3(num_blocks), dim3(256u), 0u, stream,
                     hidden, codes, output_weight.int8_scales, p_vals, p_ids,
@@ -4842,26 +4849,26 @@ hipError_t launch_lm_head_fused_top2(
             }
         } else if (rows <= 32u) {
             if (kc256) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_lm_head_int8_w32_wmma_fused_top2_stage1_kernel<2u, 256u>),
                     dim3(num_blocks), dim3(256u), 0u, stream,
                     hidden, codes, output_weight.int8_scales, p_vals, p_ids,
                     rows, output_weight.rows, vocab_offset, output_weight.cols);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_lm_head_int8_w32_wmma_fused_top2_stage1_kernel<2u, 128u>),
                     dim3(num_blocks), dim3(256u), 0u, stream,
                     hidden, codes, output_weight.int8_scales, p_vals, p_ids,
                     rows, output_weight.rows, vocab_offset, output_weight.cols);
             }
         } else if (rows <= 48u) {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_lm_head_int8_w32_wmma_fused_top2_stage1_kernel<3u, 128u>),
                 dim3(num_blocks), dim3(256u), 0u, stream,
                 hidden, codes, output_weight.int8_scales, p_vals, p_ids,
                 rows, output_weight.rows, vocab_offset, output_weight.cols);
         } else {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_lm_head_int8_w32_wmma_fused_top2_stage1_kernel<4u, 128u>),
                 dim3(num_blocks), dim3(256u), 0u, stream,
                 hidden, codes, output_weight.int8_scales, p_vals, p_ids,
@@ -4869,7 +4876,7 @@ hipError_t launch_lm_head_fused_top2(
         }
         const hipError_t err = hipGetLastError();
         if (err != hipSuccess) return err;
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_lm_head_fused_top2_stage2_kernel,
             dim3(rows), dim3(256u), 0u, stream,
             p_vals, p_ids, out_vals, out_ids, num_blocks, top2_mode ? 1u : 0u);
@@ -4895,7 +4902,7 @@ hipError_t launch_lm_head_fused_top2(
         scratch_f32 + static_cast<std::size_t>(rows) * num_blocks * 2u);
 
     auto launch_s1 = [&](auto r_tag, auto i8_tag) -> hipError_t {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_lm_head_fused_top2_stage1_kernel<decltype(r_tag)::value, decltype(i8_tag)::value>),
             dim3(num_blocks), dim3(256u), smem_bytes, stream,
             hidden,
@@ -4919,7 +4926,7 @@ hipError_t launch_lm_head_fused_top2(
     }
     if (err != hipSuccess) return err;
 
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_lm_head_fused_top2_stage2_kernel,
         dim3(rows), dim3(256u), 0u, stream,
         p_vals, p_ids, out_vals, out_ids, num_blocks, top2_mode ? 1u : 0u);

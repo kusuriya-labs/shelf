@@ -1,4 +1,5 @@
 #include <shelf/models/mistral5/kernels/moe.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 
 #include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/fused/exl3/grouped.h>
@@ -21,7 +22,7 @@
 #include <type_traits>
 
 namespace shelf::mistral5 {
-namespace {
+SHELF_M5_KERNEL_NS_BEGIN
 
 using int32x2_t = int32_t __attribute__((ext_vector_type(2)));
 using int32x8_t = int32_t __attribute__((ext_vector_type(8)));
@@ -2699,7 +2700,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_grouped_decode_kerne
     }
 }
 
-}
+SHELF_M5_KERNEL_NS_END
 
 hipError_t launch_router_sigmoid_topk(
     const float* router_logits,
@@ -2718,13 +2719,13 @@ hipError_t launch_router_sigmoid_topk(
     }
     const std::uint32_t bias_flag = bias_space == RouterBiasSpace::Logit ? 1u : 0u;
     if (num_experts <= 512u && topk <= 32u) {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_router_sigmoid_topk_wave32_kernel, dim3(rows), dim3(32u), 0u, stream,
             router_logits, router_biases, topk_ids, topk_weights,
             num_experts, topk, routed_scale, bias_flag);
         return hipGetLastError();
     }
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_router_sigmoid_topk_kernel, dim3(rows), dim3(256u), 0u, stream,
         router_logits, router_biases, topk_ids, topk_weights,
         num_experts, topk, routed_scale, bias_flag);
@@ -2758,7 +2759,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
         return hipErrorInvalidValue;
     }
 
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_moe_build_groups_parallel_kernel, dim3(1u), dim3(256u), 0u, stream,
         topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
         ws.moe_expert_group_begin, ws.moe_w1_row_index, ws.moe_token_slot_row,
@@ -2775,7 +2776,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
         const std::uint32_t groups_w1 = (w1.padded_k + 127u) / 128u;
         const std::size_t smem_w1 =
             (static_cast<std::size_t>(groups_w1) * 32u + groups_w1 + 8u) * sizeof(std::uint32_t);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_moe_mxfp4_rowref_grouped_kernel<false>),
             dim3(16u, group_cap, 1u), dim3(256u), smem_w1, stream,
             latent_in, ws.moe_w1_row_index, ws.moe_group_rows, ws.moe_group_count,
@@ -2789,7 +2790,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
         if (use_prefill_mxfp4) {
             const dim3 grid1((w1.out_features + 127u) / 128u, group_cap, 1u);
             if (w1.row_ref_exact && w1.row_ref != nullptr) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_moe_mxfp4_w4a8_grouped_prefill_kernel<true>),
                     grid1, dim3(256u), 0u, stream,
                     w1.codes, w1.scales, w1.row_ref,
@@ -2800,7 +2801,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
                     ws.mxfp4_w1_code_stride, ws.mxfp4_w1_scale_stride, local_expert_hidden,
                     ws.moe_group_expert, ws.moe_group_rows, ws.moe_expert_group_begin, ws.moe_group_count);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_moe_mxfp4_w4a8_grouped_prefill_kernel<false>),
                     grid1, dim3(256u), 0u, stream,
                     w1.codes, w1.scales, nullptr,
@@ -2831,7 +2832,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
     } else {
         const std::uint32_t fuse_act = use_wmma_w2 ? 0u : 1u;
         const dim3 grid1((w1.out_features + 7u) / 8u, group_cap, 1u);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_moe_mxfp4_native_small_gemm_kernel, grid1, dim3(256u), 0u, stream,
             w1.codes, w1.scales, w1.codes_batch_stride_bytes, w1.scales_batch_stride_bytes,
             w1.scale_row_stride_bytes, latent_in, ws.moe_w1_row_index,
@@ -2847,7 +2848,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
         const std::size_t smem_bytes =
             (static_cast<std::size_t>(groups) * 32u + groups + 8u) * sizeof(std::uint32_t);
         const dim3 qgrid(16u, group_cap, 1u);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_moe_mxfp4_rowref_grouped_kernel<true>), qgrid, dim3(256u), smem_bytes, stream,
             ws.moe_w1_out, nullptr, ws.moe_group_rows, ws.moe_group_count,
             ws.mxfp4_act_codes, ws.mxfp4_act_scales,
@@ -2860,7 +2861,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
         if (use_prefill_mxfp4) {
             const dim3 grid2((w2.out_features + 127u) / 128u, group_cap, 1u);
             if (w2.row_ref_exact && w2.row_ref != nullptr) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_moe_mxfp4_w4a8_grouped_prefill_kernel<true>),
                     grid2, dim3(256u), 0u, stream,
                     w2.codes, w2.scales, w2.row_ref,
@@ -2871,7 +2872,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
                     ws.mxfp4_w2_code_stride, ws.mxfp4_w2_scale_stride, latent_dim,
                     ws.moe_group_expert, ws.moe_group_rows, ws.moe_expert_group_begin, ws.moe_group_count);
             } else {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     (mistral5_moe_mxfp4_w4a8_grouped_prefill_kernel<false>),
                     grid2, dim3(256u), 0u, stream,
                     w2.codes, w2.scales, nullptr,
@@ -2902,7 +2903,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
     } else {
         if (use_wmma_w1) {
             const dim3 agrid((local_expert_hidden + 255u) / 256u, group_cap, 1u);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_moe_clamped_relu2_active_groups_kernel, agrid, dim3(256u), 0u, stream,
                 ws.moe_w1_out, ws.moe_group_rows, ws.moe_group_count,
                 local_expert_hidden, clamp_scale, inv_clamp);
@@ -2910,7 +2911,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
             if (err != hipSuccess) return err;
         }
         const dim3 grid2((w2.out_features + 7u) / 8u, group_cap, 1u);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_moe_mxfp4_native_small_gemm_kernel, grid2, dim3(256u), 0u, stream,
             w2.codes, w2.scales, w2.codes_batch_stride_bytes, w2.scales_batch_stride_bytes,
             w2.scale_row_stride_bytes, ws.moe_w1_out, nullptr,
@@ -2922,7 +2923,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
     }
 
     const dim3 cgrid((latent_dim + 255u) / 256u, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_moe_weighted_combine_kernel, cgrid, dim3(256u), 0u, stream,
         ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim);
     return hipGetLastError();
@@ -2987,7 +2988,7 @@ hipError_t launch_moe_routed_exl3_forward(
         const std::uint64_t k_max = w1.num_experts < assign_total ? static_cast<std::uint64_t>(w1.num_experts) : assign_total;
         const std::uint32_t chunk_cap = std::min<std::uint32_t>(
             group_cap, static_cast<std::uint32_t>((31ull * k_max + assign_total) / 32ull));
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_moe_build_prefill_chunks_kernel, dim3(1u), dim3(256u), 0u, stream,
             topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
             ws.moe_w1_row_index, ws.moe_token_slot_row,
@@ -2997,7 +2998,7 @@ hipError_t launch_moe_routed_exl3_forward(
 
         const std::uint32_t w1_k_chunks = w1.padded_in >> 7u;
         const std::uint32_t prerot_threads = std::min<std::uint32_t>(w1_k_chunks, 8u) * 32u;
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_moe_exl3_prerot_w1_dense_kernel,
             dim3(static_cast<std::uint32_t>(assign_total)), dim3(prerot_threads), 0u, stream,
             latent_in, w1.suh, ws.moe_w1_row_index,
@@ -3015,7 +3016,7 @@ hipError_t launch_moe_routed_exl3_forward(
         const dim3 g1(w1.padded_out >> 7u, chunk_cap, 1u);
         auto launch_pf_w1 = [&](auto rate_tag) -> hipError_t {
             constexpr std::uint32_t kRate = decltype(rate_tag)::value;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_moe_exl3_prefill_gemm_kernel<kRate, true>),
                 g1, dim3(256u), 0u, stream,
                 reinterpret_cast<const std::uint8_t*>(w1.trellis),
@@ -3037,7 +3038,7 @@ hipError_t launch_moe_routed_exl3_forward(
         const dim3 g2(w2.padded_out >> 7u, chunk_cap, 1u);
         auto launch_pf_w2 = [&](auto rate_tag) -> hipError_t {
             constexpr std::uint32_t kRate = decltype(rate_tag)::value;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_moe_exl3_prefill_gemm_kernel<kRate, false>),
                 g2, dim3(256u), 0u, stream,
                 reinterpret_cast<const std::uint8_t*>(w2.trellis),
@@ -3056,13 +3057,13 @@ hipError_t launch_moe_routed_exl3_forward(
         if (err != hipSuccess) return err;
 
         const dim3 cgrid((latent_dim + 255u) / 256u, rows, 1u);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_moe_weighted_combine_kernel, cgrid, dim3(256u), 0u, stream,
             ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim);
         return hipGetLastError();
     }
 
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_moe_build_groups_parallel_kernel, dim3(1u), dim3(256u), 0u, stream,
         topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
         ws.moe_expert_group_begin, ws.moe_w1_row_index, ws.moe_token_slot_row,
@@ -3146,7 +3147,7 @@ hipError_t launch_moe_routed_exl3_forward(
     args2.group_capacity = group_cap;
     args2.expert_rates = w2.expert_rates;
     if (use_prerot) {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_moe_clamped_relu2_exl3_activate_kernel,
             dim3(16u, group_cap, 1u), dim3(256u), 0u, stream,
             ws.moe_w1_out, w2.suh, ws.exl3_moe_act_codes, ws.exl3_moe_act_scales,
@@ -3160,7 +3161,7 @@ hipError_t launch_moe_routed_exl3_forward(
         args2.avg_expert_rows = avg_rows;
     } else {
         const dim3 agrid((local_expert_hidden + 255u) / 256u, group_cap, 1u);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_moe_clamped_relu2_active_groups_kernel, agrid, dim3(256u), 0u, stream,
             ws.moe_w1_out, ws.moe_group_rows, ws.moe_group_count,
             local_expert_hidden, clamp_scale, 1.0f / clamp_scale);
@@ -3171,7 +3172,7 @@ hipError_t launch_moe_routed_exl3_forward(
     if (err != hipSuccess) return err;
 
     const dim3 cgrid((latent_dim + 255u) / 256u, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_moe_weighted_combine_kernel, cgrid, dim3(256u), 0u, stream,
         ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim);
     return hipGetLastError();
@@ -3247,7 +3248,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
         if (max_chunks <= ws.moe_group_capacity &&
             static_cast<std::size_t>(max_chunks) * 4u <= max_compact_rows &&
             w1_smem <= 56u * 1024u && w2_smem <= 56u * 1024u) {
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_moe_decode_group_small_kernel, dim3(1u), dim3(256u), 0u, stream,
                 topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
                 ws.moe_w1_row_index, rows, topk, w1.num_experts);
@@ -3263,7 +3264,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
             std::int8_t* pre_codes = use_prerot_w1 ? reinterpret_cast<std::int8_t*>(ws.exl3_moe_act_codes) : nullptr;
             float* pre_scales = use_prerot_w1 ? ws.exl3_moe_act_scales : nullptr;
             if (use_prerot_w1) {
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_moe_exl3_prerot_w1_grouped_kernel,
                     dim3(max_chunks), dim3(256u), 0u, stream,
                     reinterpret_cast<const std::uint8_t*>(w1.suh), w1.suh_batch_stride_bytes,
@@ -3277,7 +3278,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
             auto launch_gw1 = [&](auto rate_tag) -> hipError_t {
                 constexpr std::uint32_t kRate = decltype(rate_tag)::value;
                 if (max_m <= 2u) {
-                    hipLaunchKernelGGL(
+                    SHELF_M5_LAUNCH(
                         (mistral5_moe_exl3_w1_grouped_decode_kernel<kRate, 2u>),
                         g1, dim3(256u), w1_smem, stream,
                         reinterpret_cast<const std::uint8_t*>(w1.trellis),
@@ -3291,7 +3292,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
                         ws.moe_w1_row_index, w2_codes, w2_scales,
                         latent_dim, local_expert_hidden, max_m, clamp_scale, inv_clamp);
                 } else {
-                    hipLaunchKernelGGL(
+                    SHELF_M5_LAUNCH(
                         (mistral5_moe_exl3_w1_grouped_decode_kernel<kRate, 4u>),
                         g1, dim3(256u), w1_smem, stream,
                         reinterpret_cast<const std::uint8_t*>(w1.trellis),
@@ -3318,7 +3319,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
             auto launch_gw2 = [&](auto rate_tag) -> hipError_t {
                 constexpr std::uint32_t kRate = decltype(rate_tag)::value;
                 if (max_m <= 2u) {
-                    hipLaunchKernelGGL(
+                    SHELF_M5_LAUNCH(
                         (mistral5_moe_exl3_w2_grouped_decode_kernel<kRate, 2u>),
                         g2, dim3(256u), w2_smem, stream,
                         reinterpret_cast<const std::uint8_t*>(w2.trellis),
@@ -3329,7 +3330,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
                         ws.moe_w1_row_index, ws.moe_w2_out,
                         local_expert_hidden, latent_dim, max_m);
                 } else {
-                    hipLaunchKernelGGL(
+                    SHELF_M5_LAUNCH(
                         (mistral5_moe_exl3_w2_grouped_decode_kernel<kRate, 4u>),
                         g2, dim3(256u), w2_smem, stream,
                         reinterpret_cast<const std::uint8_t*>(w2.trellis),
@@ -3350,7 +3351,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
 
             if (skip_combine) return hipSuccess;
             const dim3 cg((latent_dim + 255u) / 256u, rows, 1u);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_moe_weighted_combine_compact_kernel, cg, dim3(256u), 0u, stream,
                 ws.moe_w2_out, topk_weights, latent_acc, topk, latent_dim);
             return hipGetLastError();
@@ -3364,7 +3365,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
     const dim3 g1(local_expert_hidden >> 7u, topk, rows);
     auto launch_w1 = [&](auto rate_tag) -> hipError_t {
         constexpr std::uint32_t kRate = decltype(rate_tag)::value;
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             (mistral5_moe_exl3_w1_sqrelu_rotq_kernel<kRate>),
             g1, dim3(256u), 0u, stream,
             reinterpret_cast<const std::uint8_t*>(w1.trellis),
@@ -3407,7 +3408,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
         const dim3 g2_sk(w2_num_nb, topk, w2_split_k);
         auto launch_w2_sk = [&](auto rate_tag) -> hipError_t {
             constexpr std::uint32_t kRate = decltype(rate_tag)::value;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_moe_exl3_w2_splitk_kernel<kRate>),
                 g2_sk, dim3(256u), sk_smem, stream,
                 reinterpret_cast<const std::uint8_t*>(w2.trellis),
@@ -3430,7 +3431,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
         const dim3 g2(w2_num_nb, topk, rows);
         auto launch_w2 = [&](auto rate_tag) -> hipError_t {
             constexpr std::uint32_t kRate = decltype(rate_tag)::value;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 (mistral5_moe_exl3_w2_kernel<kRate>),
                 g2, dim3(256u), 0u, stream,
                 reinterpret_cast<const std::uint8_t*>(w2.trellis),
@@ -3451,7 +3452,7 @@ hipError_t launch_moe_routed_exl3_mk_forward(
 
     if (skip_combine) return hipSuccess;
     const dim3 cg((latent_dim + 255u) / 256u, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_moe_weighted_combine_compact_kernel, cg, dim3(256u), 0u, stream,
         ws.moe_w2_out, topk_weights, latent_acc, topk, latent_dim);
     return hipGetLastError();
@@ -3488,7 +3489,7 @@ hipError_t launch_moe_routed_mxfp4_mk_forward(
 
     const float inv_clamp = 1.0f / clamp_scale;
     const dim3 g1((local_expert_hidden + 63u) / 64u, topk, rows);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         (mistral5_moe_mxfp4_mk_gemv_kernel<true, false>),
         g1, dim3(128u), static_cast<std::size_t>(w1.padded_k) * sizeof(float), stream,
         w1.codes, w1.scales, w1.codes_batch_stride_bytes, w1.scales_batch_stride_bytes,
@@ -3499,7 +3500,7 @@ hipError_t launch_moe_routed_mxfp4_mk_forward(
     if (err != hipSuccess) return err;
 
     const dim3 g2((latent_dim + 63u) / 64u, topk, rows);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         (mistral5_moe_mxfp4_mk_gemv_kernel<false, true>),
         g2, dim3(128u), static_cast<std::size_t>(w2.padded_k) * sizeof(float), stream,
         w2.codes, w2.scales, w2.codes_batch_stride_bytes, w2.scales_batch_stride_bytes,
@@ -3511,7 +3512,7 @@ hipError_t launch_moe_routed_mxfp4_mk_forward(
 
     if (skip_combine) return hipSuccess;
     const dim3 cg((latent_dim + 255u) / 256u, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_moe_weighted_combine_compact_kernel, cg, dim3(256u), 0u, stream,
         ws.moe_w2_out, topk_weights, latent_acc, topk, latent_dim);
     return hipGetLastError();

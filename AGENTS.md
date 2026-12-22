@@ -8,7 +8,7 @@
 | --- | --- |
 | 使い方と CLI の早見表 | [docs/user/README.md](docs/user/README.md) |
 | リポジトリ構成・依存関係・include 規則・CMake ターゲット | [docs/developer/architecture.md](docs/developer/architecture.md) |
-| 変更内容に応じた検証 | [必須項目と推奨項目](docs/developer/workflow.md#1-変更内容別の検証項目) / [CPU から始める検証手順](docs/developer/workflow.md#2-cpu-から始める検証手順) |
+| 変更内容に応じた検証 | [必須項目と推奨項目](docs/developer/workflow.md#1-変更内容別の検証項目) / [着工前の事前診断（Gate 0）](docs/developer/workflow.md#着工前の事前診断gate-0) / [CPU から始める検証手順](docs/developer/workflow.md#2-cpu-から始める検証手順) |
 | 新規モデルファミリー対応 | [新規モデルファミリー対応時の必須対応範囲](docs/developer/workflow.md#6-新規モデルファミリー対応時の必須対応範囲) |
 | カーネル最適化と既定値の再評価 | [性能と品質の測定](docs/developer/workflow.md#3-性能と品質の測定) / [既定ポリシー](docs/developer/default_policies.md) |
 | GPU-MCU・協調カーネル | [検証時の注意点](docs/developer/workflow.md#5-検証時の注意点) / [テストの詳細](docs/developer/testing.md) |
@@ -186,6 +186,7 @@ GPU効率のためなら内部sub-planを作ってよい。
 
 測定は `docs/perf/methodology.md` の原則に従う。現在の性能値は
 `docs/perf/current.md` を正本とし、新しい計測をしていない数値を更新しない。
+新規モデル対応・GPU-MCU 導入・投機予算設計に着手する前は、[着工前の事前診断（Gate 0）](docs/developer/workflow.md#着工前の事前診断gate-0) に従い `tools/perf_model/roi_oracle.py` で理論ベースライン・ROI・`VerifyBudget` 初期値を確認する。
 
 性能に関する主張には出力一致・精度（KLD 等）・VRAM・再現条件を併記し、都合のよい条件だけを選別しない。
 

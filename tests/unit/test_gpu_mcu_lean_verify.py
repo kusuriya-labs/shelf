@@ -148,6 +148,8 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
             self.assertIn("formal/gpu_mcu/ShelfMcu/MemScopeContract.lean", dict(entries))
             self.assertIn("formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean", dict(entries))
             self.assertIn("formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/P2pProtocolSafety.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/ShutdownBridge.lean", dict(entries))
             self.assertIn("formal/gpu_mcu/ShelfMcu/Codegen.lean", dict(entries))
             self.assertCountEqual([name for name, _ in entries], expected)
             for name, digest in entries:

@@ -56,6 +56,12 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 | `SHELF_MISTRAL5_MULTICTA_TOPK` | `1` | `0` で DSA 候補選択を 1 行 1 CTA に切り替える |
 | `SHELF_MISTRAL5_DCP_TOPK_PACKED` | `1` | `0` で DCP 候補転送を常に 32 bit 位置＋FP32 スコアにする |
 | `SHELF_MISTRAL5_PROFILE` | `0` | `1` でランク 0 のグラフ外処理時間を標準エラーへ出力する |
+| `SHELF_MISTRAL5_MCU` | `0` | `1` / `on` で Mistral 5 の GPU-MCU v2 を有効化する（TP=1 または P2P 対応の TP=2）。`--mistral5-mcu on` / `off` が優先され、`auto` の場合はこの変数を参照する |
+| `SHELF_MISTRAL5_MCU_BURST` | `8` | 1 エポックの上限を 1〜16 で指定する。AR は最大 16 ステップ、MTP は最大 8 ラウンド。残りトークン数や処理境界に応じて短縮する |
+| `SHELF_MISTRAL5_MCU_TIMEOUT_MS` | `30000` | ホストがエポック完了を待つ時間（1,000〜300,000 ミリ秒） |
+| `SHELF_MISTRAL5_MCU_QUEUE_AHEAD` | `128` | ワーカーキューへの先行発行数（16〜512） |
+| `SHELF_MISTRAL5_MCU_DB_BATCH` | `16` | ドアベル通知をまとめるパケット数（1〜64） |
+| `SHELF_MISTRAL5_MCU_NOBARRIER` | `1` | `0` で独立したノード間のバリア省略を無効化する |
 
 ## 4. Server・Vision・診断・量子化ツール・テスト
 

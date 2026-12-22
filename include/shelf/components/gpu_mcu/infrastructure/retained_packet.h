@@ -37,7 +37,8 @@ __device__ __forceinline__ void expand_retained_packet(
     uint64_t kernarg_address,
     uint32_t workgroup_count_x = 0u,
     uint32_t workgroup_count_y = 0u,
-    uint32_t workgroup_count_z = 0u) {
+    uint32_t workgroup_count_z = 0u,
+    uint32_t group_segment_size = 0u) {
     AqlU32x4 at32 = templ.at32;
     if (kernarg_address != 0u) {
         at32.z = static_cast<uint32_t>(kernarg_address);
@@ -58,6 +59,9 @@ __device__ __forceinline__ void expand_retained_packet(
         const uint32_t workgroup_z = static_cast<uint32_t>(templ.at8 & 0xffffu);
         at16.y = workgroup_count_z * workgroup_z;
     }
+    if (group_segment_size != 0u) {
+        at16.w = group_segment_size;
+    }
     __atomic_store_n(
         reinterpret_cast<uint32_t*>(packet + kAqlDw0Offset),
         kAqlInvalidDw0,
@@ -76,10 +80,12 @@ __device__ __forceinline__ GpuMcuStagedPacket gpu_mcu_aql_stage_retained_packet(
     uint64_t kernarg_address,
     uint32_t workgroup_count_x = 0u,
     uint32_t workgroup_count_y = 0u,
-    uint32_t workgroup_count_z = 0u) {
+    uint32_t workgroup_count_z = 0u,
+    uint32_t group_segment_size = 0u) {
     unsigned char* pkt = aql_packet_at(queue, slot);
     expand_retained_packet(pkt, templ, kernarg_address, workgroup_count_x,
-                           workgroup_count_y, workgroup_count_z);
+                           workgroup_count_y, workgroup_count_z,
+                           group_segment_size);
     GpuMcuStagedPacket staged{};
     staged.packet = pkt;
     uint32_t dw0 = templ.publish_dw0;

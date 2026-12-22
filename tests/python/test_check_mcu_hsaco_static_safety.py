@@ -492,6 +492,23 @@ amdhsa.kernels:
         )
         self.assertEqual(viols_dev, [])
 
+    def test_mistral5_embedded_p2p_rejects_device_invalidation(self):
+        name = "_ZN5shelf8mistral59mcu_hsaco36mistral5_p2p_oneshot_ar2_bf16_kernelEP"
+        for label in ("gpu_mcu_m5_tp.elf.hsaco", "_ZL25shelf_gpu_mcu_m5_tp_hsaco", "embedded_12.elf.hsaco"):
+            for scope in ("SCOPE_DEV", "SCOPE_SYS"):
+                with self.subTest(label=label, scope=scope):
+                    asm = f"""
+0000000000017700 <{name}>:
+    global_inv scope:{scope}
+    s_endpgm
+"""
+                    insns, labels = checker.parse_disassembly(asm)[name]
+                    violations, _, _ = checker.analyze_function_isa(name, insns, labels, label=label)
+                    if scope == "SCOPE_DEV":
+                        self.assertTrue(any("SCOPE_DEV" in v for v in violations), violations)
+                    else:
+                        self.assertEqual(violations, [])
+
     def test_isa_p2p_missing_global_wb_sys_before_flag_barrier_caught_and_fixed_passes(self):
         bad_release = """
 0000000000017700 <mistral5_p2p_oneshot_ar2_bf16_kernel>:
@@ -891,6 +908,69 @@ amdhsa.kernels:
 """
         v_end = self.check_isa("worker_scalar_missing_wait", bad_missing_wait)
         self.assertTrue(any("[S3]" in v and "s_wait_kmcnt 0x0" in v for v in v_end), v_end)
+
+    def test_phase2_abort_guard_and_flag_scope(self):
+        rel = "src/shelf/runtime/tp/hip_peer_tp_transport.hip"
+        poll = "while (!p2p_poll_epoch32_reached_sys(p, seq)) { if (p2p_abort_observed_sys(aborted)) return; }"
+        self.assertEqual(checker.check_p2p_poll_source(rel, poll), [])
+        for bad in (poll.replace("aborted", "nullptr"), poll.replace("p2p_abort_observed_sys", "other"),
+                    "__threadfence_system();", "__hip_atomic_load(p, order, scope);"):
+            self.assertTrue(checker.check_p2p_poll_source(rel, bad))
+        contracts, errs = checker.load_and_validate_isa_contracts(ROOT)
+        self.assertEqual(errs, [])
+        name = "tp_hier_wait_done_kernel"
+        body = """
+0000000000004000 <tp_hier_wait_done_kernel>:
+.Lspin:
+    global_load_b32 v1, v0, s[0:1] scope:SCOPE_SYS
+    s_wait_loadcnt 0
+    global_inv scope:SCOPE_SYS
+    global_load_b32 v2, v0, s[2:3] scope:SCOPE_SYS
+    s_wait_loadcnt 0
+    global_inv scope:SCOPE_SYS
+    s_sleep 2
+    s_cbranch_scc0 .Lspin
+    s_endpgm
+"""
+        def analyze(text):
+            insns, labels = checker.parse_disassembly(text)[name]
+            return checker.analyze_function_isa(name, insns, labels, contracts=contracts)[0]
+        self.assertEqual(analyze(body), [])
+        for bad in (body.replace("SCOPE_SYS", "SCOPE_DEV", 1),
+                    body.replace("global_load_b32 v2", "s_nop"),
+                    body.replace("global_inv scope:SCOPE_SYS", "s_nop 0", 1)):
+            self.assertTrue(any("[S1]" in v for v in analyze(bad)))
+
+    def test_phase2_p2p_and_shutdown_bridge_contracts_registered(self):
+        contracts, errs = checker.load_and_validate_isa_contracts(ROOT)
+        self.assertEqual(errs, [], errs)
+        self.assertIsNotNone(contracts)
+        self.assertIn("formal/gpu_mcu/ShelfMcu/P2pProtocolSafety.lean", contracts["source_sha256"])
+        self.assertIn("formal/gpu_mcu/ShelfMcu/ShutdownBridge.lean", contracts["source_sha256"])
+        s1 = checker.contract_rule_by_id(contracts, "S1")
+        self.assertIsNotNone(s1)
+        for pat in (
+            "*tp4_oneshot_ar_bf16_kernel*",
+            "*tp4_twoshot_ti8_ar_bf16_kernel*",
+            "*tp2_intra_ar_bf16_kernel*",
+            "*tp_hier_signal_done_kernel*",
+        ):
+            self.assertIn(pat, s1["symbol_patterns"])
+
+        bad_tp4 = """
+0000000000004000 <tp4_oneshot_ar_bf16_kernel>:
+    global_store_b128 v0, v[4:7], s[0:1]
+    s_wait_storecnt 0x0
+    s_barrier_signal -1
+    s_barrier_wait 0xffff
+    global_store_b32 v0, v2, s[2:3] scope:SCOPE_SYS
+    s_endpgm
+"""
+        insns, lbls = checker.parse_disassembly(bad_tp4)["tp4_oneshot_ar_bf16_kernel"]
+        viols, _, _ = checker.analyze_function_isa(
+            "tp4_oneshot_ar_bf16_kernel", insns, lbls, contracts=contracts
+        )
+        self.assertTrue(any("global_wb scope:SCOPE_SYS" in v for v in viols), viols)
 
 
 if __name__ == "__main__":

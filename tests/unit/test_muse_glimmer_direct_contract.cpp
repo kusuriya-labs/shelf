@@ -1,9 +1,11 @@
+#include <shelf/components/spec/speculative_budget.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_fp8_cuboid.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
+#include <shelf/models/muse_glimmer/model/verify_mk_dispatch.h>
 #include <shelf/runtime/executor.h>
 
 #include <cmath>
@@ -106,7 +108,115 @@ int main() {
     CHECK(def.value().input.swa_layers == 3u);
     CHECK(def.value().input.swa_window == 2048u);
     CHECK(def.value().config.custom_decode.resident_eligible != nullptr);
+    CHECK(def.value().config.custom_decode.release_resident != nullptr);
+    CHECK(def.value().config.custom_decode.dispatch_tag == 6u);
+    CHECK(def.value().config.custom_decode.whole_program_dispatch != nullptr);
+    CHECK(def.value().config.custom_decode.whole_program_eligible != nullptr);
+    CHECK(def.value().config.custom_decode.program_fingerprint != nullptr);
+    CHECK(def.value().config.custom_decode.graph_compatible != nullptr);
+    CHECK(def.value().config.custom_decode.verify_batch_row_budget != nullptr);
+    CHECK(!def.value().config.custom_decode.require_zero_target_taps);
     CHECK(def.value().config.default_verify_graph_cache);
+
+    {
+        const auto budget_fn = def.value().config.custom_decode.verify_batch_row_budget;
+        CHECK(budget_fn(static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::ROTG4)) == 24u);
+        CHECK(budget_fn(static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::FP8_E4M3)) == 24u);
+        CHECK(budget_fn(static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::BF16)) == 24u);
+        CHECK(budget_fn(0xFFu) == 0u);
+        CHECK(!shelf::runtime::spec_auto_ar_fallback_triggered(
+            8u, 24u, shelf::runtime::SpecEngineKind::DFlash2));
+        CHECK(shelf::runtime::spec_auto_ar_fallback_triggered(
+            9u, 24u, shelf::runtime::SpecEngineKind::DFlash2));
+        CHECK(shelf::runtime::spec_auto_ar_fallback_triggered(
+            10u, 24u, shelf::runtime::SpecEngineKind::DFlash2));
+    }
+
+    {
+        const auto res_fn = def.value().config.custom_decode.resident_eligible;
+        shelf::execution::HostExecutionContext mctx{};
+        mctx.role = shelf::runtime::ExecutionRole::Decode;
+        mctx.actual_rows = 1u;
+        mctx.num_requests = 1u;
+        mctx.spec.max_visible_tokens = 512u;
+        mctx.model_state.kv_dtype = static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::FP8_E4M3);
+        CHECK(!res_fn(mctx));
+        mctx.model_state.kv_dtype = static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::BF16);
+        CHECK(res_fn(mctx));
+        mctx.model_state.kv_dtype = static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
+        mctx.model_state.kv_rotg4.format.k_bits = 5u;
+        mctx.model_state.kv_rotg4.format.v_bits = 4u;
+        CHECK(res_fn(mctx));
+        mctx.model_state.kv_rotg4.format.v_bits = 3u;
+        CHECK(!res_fn(mctx));
+        mctx.model_state.kv_rotg4.format.v_bits = 4u;
+        mctx.model_state.kv_rotg4.format.k_bits = 3u;
+        CHECK(!res_fn(mctx));
+        mctx.model_state.kv_rotg4.format.k_bits = 5u;
+        mctx.role = shelf::runtime::ExecutionRole::Verify;
+        mctx.actual_rows = 16u;
+        mctx.num_requests = 4u;
+        CHECK(res_fn(mctx));
+        mctx.actual_rows = 24u;
+        mctx.num_requests = 8u;
+        CHECK(!res_fn(mctx));
+    }
+
+    {
+        unsetenv("SHELF_MUSE_GLIMMER_MCU");
+        unsetenv("SHELF_MUSE_GLIMMER_SPARSE");
+        shelf::execution::HostExecutionContext vctx{};
+        vctx.role = shelf::runtime::ExecutionRole::Verify;
+        vctx.actual_rows = 16u;
+        vctx.num_requests = 4u;
+        vctx.spec.max_visible_tokens = 512u;
+        vctx.model_state.kv_dtype = static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
+        vctx.model_state.kv_rotg4.format.k_bits = 5u;
+        vctx.model_state.kv_rotg4.format.v_bits = 4u;
+        CHECK(!shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.actual_rows = 24u;
+        vctx.num_requests = 8u;
+        CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.spec.max_visible_tokens = 16384u;
+        CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.model_state.kv_dtype = static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
+        vctx.actual_rows = 16u;
+        vctx.num_requests = 1u;
+        vctx.spec.max_visible_tokens = 512u;
+        CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.spec.max_visible_tokens = 8192u;
+        CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.spec.max_visible_tokens = 8193u;
+        CHECK(!shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.model_state.kv_dtype = static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::BF16);
+        vctx.actual_rows = 16u;
+        vctx.num_requests = 4u;
+        vctx.spec.max_visible_tokens = 512u;
+        CHECK(!shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.spec.max_visible_tokens = 600u;
+        CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.num_requests = 1u;
+        vctx.spec.max_visible_tokens = 512u;
+        CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.spec.max_visible_tokens = 8193u;
+        CHECK(!shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.num_requests = 4u;
+        vctx.spec.max_visible_tokens = 16384u;
+        CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        vctx.model_state.kv_dtype = static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::FP8_E4M3);
+        vctx.num_requests = 1u;
+        vctx.spec.max_visible_tokens = 256u;
+        CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        setenv("SHELF_MUSE_GLIMMER_MCU", "0", 1);
+        vctx.model_state.kv_dtype = static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::ROTG4);
+        vctx.actual_rows = 16u;
+        vctx.num_requests = 4u;
+        vctx.spec.max_visible_tokens = 512u;
+        CHECK(shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+        unsetenv("SHELF_MUSE_GLIMMER_MCU");
+        vctx.role = shelf::runtime::ExecutionRole::Decode;
+        CHECK(!shelf::muse_glimmer::muse_glimmer_verify_mk_eligible(vctx));
+    }
     CHECK(def.value().config.custom_decode.dflash2_adaptive_profile != nullptr);
     CHECK(def.value().config.custom_decode.dflash2_adaptive_profile->initial_k == 15u);
     {
@@ -233,6 +343,10 @@ int main() {
         CHECK(mcu_session.shutdown().ok());
         CHECK(mcu_session.shutdown().ok());
 
+        shelf::muse_glimmer::MuseGlimmerVerifyMkSession verify_mk_session;
+        CHECK(verify_mk_session.shutdown().ok());
+        CHECK(verify_mk_session.shutdown().ok());
+
         shelf::muse_glimmer::MuseMcuControlState ctrl{};
         CHECK(ctrl.steps_executed == 0u);
 
@@ -243,12 +357,17 @@ int main() {
         CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(1u, 1u, 0u, true));
         CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 4u, 80000u, true));
         CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 16u, 262144u, true));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 8192u, true));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 8192u, true));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(8u, 1u, 512u, true));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(8u, 1u, 8193u, true));
         CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 4u, 12288u, true));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 80000u, true));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 80000u, true));
         CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 4u, 262144u, true));
-        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 512u, false));
-        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 513u, false));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 1u, 512u, false));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(8u, 1u, 512u, false));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(8u, 1u, 513u, false));
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 4u, 512u, false));
+        CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(16u, 4u, 513u, false));
         CHECK(shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 4u, 1024u, false));
         CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_context_eligible(4u, 4u, 1025u, false));
 

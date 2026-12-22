@@ -16,6 +16,11 @@ __device__ __noinline__ bool mcu_apply_chain_record(
         ctx->chain_prev_was_chained = 0u;
         return false;
     }
+    const McuKernelVariantDesc& var = state->variants[variant_id];
+    if (aql_kernarg_slot_stride(var.kernarg_size) > kMcuChainRecOffset) {
+        ctx->chain_prev_was_chained = 0u;
+        return false;
+    }
     auto* rec = reinterpret_cast<McuChainRec*>(
         mcu_kernarg_slot(state, kernarg_slot) + kMcuChainRecOffset);
     const uint32_t active_rows =
@@ -33,8 +38,6 @@ __device__ __noinline__ bool mcu_apply_chain_record(
         ctx->chain_prev_was_chained = 0u;
         return false;
     }
-
-    const McuKernelVariantDesc& var = state->variants[variant_id];
     const uint64_t gx =
         grid_override_x != 0u ? grid_override_x : var.workgroup_count_x;
     const uint64_t gy =
@@ -364,6 +367,107 @@ __device__ __forceinline__ bool mcu_control_predicate(bool value) {
     return __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(value)) != 0u;
 }
 
+__device__ __noinline__ const GpuMcuRetainedPacket* mcu_fetch_retained_packet(
+    const GpuMcuFsmState* state,
+    GpuMcuRetainedPacket* lds,
+    uint16_t vid,
+    GpuMcuFsmRunContext* ctx) {
+    const uint32_t ts = state->template_source;
+    if (ts == 1u) return &lds[vid];
+    if (ts == 2u && vid < 128u) {
+        if (vid < 64u) {
+            const uint64_t bit = 1ull << vid;
+            if ((ctx->lds_valid_lo & bit) == 0ull) {
+                lds[vid] = state->retained_vram[vid];
+                ctx->lds_valid_lo |= bit;
+            }
+        } else {
+            const uint64_t bit = 1ull << (vid - 64u);
+            if ((ctx->lds_valid_hi & bit) == 0ull) {
+                lds[vid] = state->retained_vram[vid];
+                ctx->lds_valid_hi |= bit;
+            }
+        }
+        return &lds[vid];
+    }
+    return &state->retained_vram[vid];
+}
+
+__device__ __forceinline__ uint64_t mcu_prepare_dispatch_kernarg(
+    GpuMcuFsmState* host_state,
+    const GpuMcuFsmState* state,
+    GpuMcuFsmRunContext* ctx,
+    uint32_t pc,
+    uint32_t bind_pc,
+    uint32_t generation,
+    uint32_t active_generation,
+    uint32_t crossed_wait) {
+    McuPlanNode node = state->plan[pc];
+    uint32_t grid_x = 0u;
+    uint32_t grid_y = 0u;
+    uint32_t grid_z = 0u;
+    if (state->runtime_node_bindings != nullptr &&
+        bind_pc < state->runtime_node_binding_count) {
+        const McuRuntimeNodeBinding binding = state->runtime_node_bindings[bind_pc];
+        node.variant_id = binding.variant_id;
+        node.invocation_index = binding.invocation_index;
+        if (binding.variant_override != 0xFFFFFFFFu) {
+            node.variant_id = static_cast<uint16_t>(binding.variant_override);
+        }
+        grid_x = binding.workgroup_count_x;
+        grid_y = binding.workgroup_count_y;
+        grid_z = binding.workgroup_count_z;
+    }
+    const uint64_t src_off = static_cast<uint64_t>(ctx->active_ptr_args_offset);
+    const bool log_enabled = state->log_enabled != 0u;
+    const McuKernargSourceDesc* disp_src = mcu_kernarg_source(state, pc);
+    if (disp_src != nullptr &&
+        (disp_src->flags & kMcuKernargSourceDirect) != 0u &&
+        (node.flags & kMcuNodeChainCapable) == 0u) {
+        ctx->chain_prev_was_chained = 0u;
+        ctx->lds_cache_pad = 0u;
+        if (log_enabled) {
+            mcu_log_event(host_state, McuLogEvent::DispatchPrepare, pc,
+                          node.variant_id, node.completion_slot, generation,
+                          0u, 0u);
+        }
+        return disp_src->source + src_off;
+    }
+    uint32_t kernarg_slot = 0u;
+    if (!mcu_reserve_kernarg_slot(state, ctx->region_seq, &kernarg_slot)) {
+        mcu_fault(host_state, McuFaultCode::kernarg_region_exhausted,
+                  pc, node.variant_id, active_generation);
+        return 0ull;
+    }
+    ++ctx->region_seq;
+    if (!mcu_build_kernarg(state, node, pc, kernarg_slot, generation, src_off)) {
+        mcu_fault(host_state, McuFaultCode::kernarg_build_failed, pc,
+                  node.variant_id, active_generation);
+        return 0ull;
+    }
+    if (log_enabled) {
+        mcu_log_event(host_state, McuLogEvent::DispatchPrepare, pc,
+                      node.variant_id, node.completion_slot, generation,
+                      kernarg_slot, 0u);
+    }
+    if (grid_x != 0u || grid_y != 0u || grid_z != 0u) {
+        if (!mcu_override_geometry(state, node.variant_id, pc, kernarg_slot,
+                                   grid_x, grid_y, grid_z)) {
+            mcu_fault(host_state, McuFaultCode::kernarg_build_failed, pc,
+                      node.variant_id, active_generation);
+            return 0ull;
+        }
+    }
+    if (crossed_wait != 0u) {
+        ctx->chain_prev_was_chained = 0u;
+    }
+    ctx->lds_cache_pad = mcu_apply_chain_record(
+        state, ctx, node.variant_id, node.flags, kernarg_slot,
+        grid_x, grid_y, grid_z) ? 1u : 0u;
+    return state->kernarg_base +
+        static_cast<uint64_t>(kernarg_slot) * state->kernarg_slot_stride;
+}
+
 __device__ __forceinline__ uint32_t mcu_run_once(
     GpuMcuFsmState* host_state,
     GpuMcuFsmState* state,
@@ -379,17 +483,13 @@ __device__ __forceinline__ uint32_t mcu_run_once(
     const McuPlanNode* plan = state->plan;
     const uint32_t node_count = state->node_count;
     const uint32_t variant_count = state->variant_count;
-    const uint64_t kernarg_base = state->kernarg_base;
-    const uint64_t kernarg_stride = state->kernarg_slot_stride;
     const uint32_t kernarg_slot_count = state->kernarg_slot_count;
     GpuMcuDeviceCompletion* completions = state->completions;
     const uint32_t completion_count = state->completion_count;
-    GpuMcuRetainedPacket* vram = state->retained_vram;
     const uint32_t retained_count = state->retained_count;
     const McuRuntimeNodeBinding* runtime_bindings =
         state->runtime_node_bindings;
     const uint32_t runtime_binding_count = state->runtime_node_binding_count;
-    const uint32_t template_source = state->template_source;
     const uint32_t barrier = state->barrier;
     const uint32_t prepared_enabled = state->prepared_enabled;
     McuDispatchTiming* timing = state->timing;
@@ -488,6 +588,15 @@ __device__ __forceinline__ uint32_t mcu_run_once(
         ctx.active_rule_idx = 0xFFFFFFFFu;
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         verified::sync::inv_scalar_cache_gfx12();
+        if (mcu_control_predicate(state->template_source == 2u)) {
+            const uint32_t vg = __scoped_atomic_load_n(
+                &host_state->reserved5, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+            if (mcu_control_predicate(vg != ctx.lds_cache_gen)) {
+                ctx.lds_valid_lo = 0ull;
+                ctx.lds_valid_hi = 0ull;
+                ctx.lds_cache_gen = vg;
+            }
+        }
         const uint32_t req_layers =
             (state->external_layer_count != nullptr &&
              state->layer_schedule != nullptr &&
@@ -728,8 +837,17 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             const uint32_t cont = flag_ptr != nullptr
                 ? __scoped_atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE)
                 : 0u;
-            if (mcu_control_predicate(cont != 0u)) {
-                const uint32_t target_pc = static_cast<uint32_t>(node.variant_id);
+            if (mcu_control_predicate(node.variant_id == kMcuNoNext &&
+                (flag_ptr == nullptr || (cont != kMcuNoNext && (cont < node.value || cont >= stop_pc))))) {
+                mcu_fault(host_state, McuFaultCode::invalid_node, pc, node.variant_id, cont);
+                faulted = true;
+                break;
+            }
+            const bool take_branch =
+                node.variant_id == kMcuNoNext ? (cont != kMcuNoNext) : (cont != 0u);
+            if (mcu_control_predicate(take_branch)) {
+                const uint32_t target_pc =
+                    node.variant_id == kMcuNoNext ? cont : static_cast<uint32_t>(node.variant_id);
                 if (mcu_control_predicate(target_pc <= pc)) {
                     ctx.region_seq = 0u;
                 }
@@ -819,13 +937,14 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 }
             }
 
-            const uint64_t stage_start = wall_clock64();
             const uint32_t timing_index =
                 timing != nullptr && timing_count != 0u
                     ? static_cast<uint32_t>(ctx.dispatch_seq % timing_count)
                     : 0xffffffffu;
             const bool debug_on =
                 debug_records != nullptr && debug_record_count != 0u;
+            const uint64_t stage_start =
+                (timing != nullptr && timing_index != 0xffffffffu) ? wall_clock64() : 0ull;
 
             uint64_t queue_slot = 0;
             uint32_t generation = 0;
@@ -848,47 +967,23 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 uint32_t grid_override_x = 0u;
                 uint32_t grid_override_y = 0u;
                 uint32_t grid_override_z = 0u;
+                uint32_t lds_override = 0u;
                 if (mcu_control_predicate(runtime_bindings != nullptr &&
                     bind_pc < runtime_binding_count)) {
                     const McuRuntimeNodeBinding binding = runtime_bindings[bind_pc];
                     grid_override_x = binding.workgroup_count_x;
                     grid_override_y = binding.workgroup_count_y;
                     grid_override_z = binding.workgroup_count_z;
+                    lds_override = binding.group_segment_size;
                 }
-                uint32_t kernarg_slot = 0u;
-                if (!mcu_reserve_kernarg_slot(state, ctx.region_seq,
-                                              &kernarg_slot)) {
-                    mcu_fault(host_state, McuFaultCode::kernarg_region_exhausted,
-                              pc, node.variant_id, active_generation);
+                const uint64_t kernarg_addr = mcu_prepare_dispatch_kernarg(
+                    host_state, state, &ctx, pc, bind_pc, generation,
+                    active_generation, 0u);
+                if (mcu_control_predicate(kernarg_addr == 0ull)) {
                     faulted = true;
                     break;
                 }
-                ++ctx.region_seq;
-                if (!mcu_build_kernarg(state, node, pc, kernarg_slot,
-                                       generation, src_off)) {
-                    mcu_fault(host_state, McuFaultCode::kernarg_build_failed, pc,
-                              node.variant_id, 0u);
-                    faulted = true;
-                    break;
-                }
-                if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::DispatchPrepare, pc,
-                              node.variant_id, node.completion_slot, generation,
-                              kernarg_slot, 0u);
-                if (mcu_control_predicate(grid_override_x != 0u || grid_override_y != 0u ||
-                    grid_override_z != 0u)) {
-                    if (!mcu_override_geometry(state, node.variant_id, pc,
-                                               kernarg_slot, grid_override_x,
-                                               grid_override_y,
-                                               grid_override_z)) {
-                        mcu_fault(host_state, McuFaultCode::kernarg_build_failed, pc,
-                                  node.variant_id, 0u);
-                        faulted = true;
-                        break;
-                    }
-                }
-                node_barrier_zero = mcu_apply_chain_record(
-                    state, &ctx, node.variant_id, node.flags, kernarg_slot,
-                    grid_override_x, grid_override_y, grid_override_z);
+                node_barrier_zero = (ctx.lds_cache_pad != 0u);
                 if (mcu_control_predicate(timing != nullptr && timing_index != 0xffffffffu)) {
                     timing[timing_index].kernarg_build_end = wall_clock64();
                 }
@@ -964,19 +1059,15 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     ++run_wrap;
                 }
 
-                const GpuMcuRetainedPacket& templ =
-                    template_source != 0u ? lds[node.variant_id]
-                                          : vram[node.variant_id];
+                const GpuMcuRetainedPacket* templ = mcu_fetch_retained_packet(
+                    state, lds, node.variant_id, &ctx);
                 staged = gpu_mcu_aql_stage_retained_packet(
-                    queue, queue_slot, templ,
-                    kernarg_base +
-                        static_cast<uint64_t>(kernarg_slot) * kernarg_stride,
-                    grid_override_x, grid_override_y, grid_override_z);
+                    queue, queue_slot, *templ, kernarg_addr,
+                    grid_override_x, grid_override_y, grid_override_z,
+                    lds_override);
                 if (mcu_control_predicate(log_enabled)) mcu_log_event(
                     host_state, McuLogEvent::DispatchPublish, pc, node.variant_id,
-                    node.completion_slot, generation, queue_slot,
-                    kernarg_base +
-                        static_cast<uint64_t>(kernarg_slot) * kernarg_stride);
+                    node.completion_slot, generation, queue_slot, kernarg_addr);
                 if (mcu_control_predicate(debug_on)) {
                     const uint64_t read_after = mcu_read_index(queue);
                     const uint64_t occupancy = verified::aqlInFlight(verified::aqlNextWriteIndex(queue_slot), read_after);
@@ -1012,7 +1103,8 @@ __device__ __forceinline__ uint32_t mcu_run_once(
             }
 
             const bool commit_barrier =
-                (barrier != 0u) && !node_barrier_zero;
+                (barrier != 0u) && !node_barrier_zero &&
+                ((node.flags & kMcuNodeNoBarrier) == 0u);
             if (mcu_control_predicate(node_barrier_zero)) {
                 record_flags |= kMcuRecordChained;
             }
@@ -1029,10 +1121,12 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 staged.publish_dw0 = (staged.publish_dw0 & ~(3u << kAqlDw0AcquireBit)) |
                     (static_cast<uint32_t>(AqlFenceScope::System) << kAqlDw0AcquireBit);
             }
-            const uint64_t commit_start = wall_clock64();
+            const bool need_commit_ts =
+                (timing != nullptr && timing_index != 0xffffffffu) || debug_on;
+            const uint64_t commit_start = need_commit_ts ? wall_clock64() : 0ull;
             (void)gpu_mcu_aql_commit_packet(queue, staged, verified::aqlNextWriteIndex(queue_slot),
                                             true, commit_barrier, ring);
-            const uint64_t publish_ts = wall_clock64();
+            const uint64_t publish_ts = need_commit_ts ? wall_clock64() : 0ull;
             if (mcu_control_predicate(timing != nullptr && timing_index != 0xffffffffu)) {
                 timing[timing_index].commit_start = commit_start;
                 timing[timing_index].dw0_publish = publish_ts;
@@ -1159,6 +1253,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     uint32_t next_grid_x = 0u;
                     uint32_t next_grid_y = 0u;
                     uint32_t next_grid_z = 0u;
+                    uint32_t next_lds_override = 0u;
                     if (mcu_control_predicate(runtime_bindings != nullptr &&
                         next_bind_pc < runtime_binding_count)) {
                         const McuRuntimeNodeBinding binding =
@@ -1166,55 +1261,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         next_grid_x = binding.workgroup_count_x;
                         next_grid_y = binding.workgroup_count_y;
                         next_grid_z = binding.workgroup_count_z;
+                        next_lds_override = binding.group_segment_size;
                     }
-                    uint32_t next_kernarg_slot = 0u;
-                    if (!mcu_reserve_kernarg_slot(state, ctx.region_seq,
-                                                  &next_kernarg_slot)) {
-                        mcu_fault(host_state,
-                                  McuFaultCode::kernarg_region_exhausted,
-                                  next_pc_dispatch,
-                                  next_node.variant_id, active_generation);
+                    const uint64_t next_kernarg_addr = mcu_prepare_dispatch_kernarg(
+                        host_state, state, &ctx, next_pc_dispatch, next_bind_pc,
+                        next_generation, active_generation, crossed_wait ? 1u : 0u);
+                    if (mcu_control_predicate(next_kernarg_addr == 0ull)) {
                         faulted = true;
                         break;
                     }
-                    ++ctx.region_seq;
-                    if (!mcu_build_kernarg(state, next_node,
-                                           next_pc_dispatch,
-                                           next_kernarg_slot,
-                                           next_generation, src_off)) {
-                        mcu_fault(host_state, McuFaultCode::kernarg_build_failed,
-                                  next_pc_dispatch, next_node.variant_id,
-                                  active_generation);
-                        faulted = true;
-                        break;
-                    }
-                    if (mcu_control_predicate(log_enabled)) mcu_log_event(host_state, McuLogEvent::DispatchPrepare,
-                                  next_pc_dispatch, next_node.variant_id,
-                                  next_node.completion_slot, next_generation,
-                                  next_kernarg_slot, 0u);
-                    if (mcu_control_predicate(next_grid_x != 0u || next_grid_y != 0u ||
-                        next_grid_z != 0u)) {
-                        if (!mcu_override_geometry(state, next_node.variant_id,
-                                                   next_pc_dispatch,
-                                                   next_kernarg_slot,
-                                                   next_grid_x, next_grid_y,
-                                                   next_grid_z)) {
-                            mcu_fault(host_state,
-                                      McuFaultCode::kernarg_build_failed,
-                                      next_pc_dispatch, next_node.variant_id,
-                                      active_generation);
-                            faulted = true;
-                            break;
-                        }
-                    }
-                    if (mcu_control_predicate(crossed_wait)) {
-                        ctx.chain_prev_was_chained = 0u;
-                    }
-                    prepared_barrier_zero = mcu_apply_chain_record(
-                        state, &ctx, next_node.variant_id, next_node.flags,
-                        next_kernarg_slot, next_grid_x, next_grid_y,
-                        next_grid_z);
-                    const uint64_t prefetch_kernarg_end = wall_clock64();
+                    prepared_barrier_zero = (ctx.lds_cache_pad != 0u);
+                    const uint64_t prefetch_kernarg_end =
+                        (timing != nullptr && timing_count != 0u) ? wall_clock64() : 0ull;
                     const uint64_t next_slot = ctx.write_base + ctx.dispatch_seq;
                     if (mcu_control_predicate(pending_doorbell != 0u &&
                         doorbell_mode == McuDoorbellMode::coalesce)) {
@@ -1245,16 +1303,14 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                         faulted = true;
                         break;
                     }
-                    const GpuMcuRetainedPacket& next_templ =
-                        template_source != 0u ? lds[next_node.variant_id]
-                                              : vram[next_node.variant_id];
-                    const uint64_t prep_start = wall_clock64();
+                    const GpuMcuRetainedPacket* next_templ = mcu_fetch_retained_packet(
+                        state, lds, next_node.variant_id, &ctx);
+                    const uint64_t prep_start =
+                        (timing != nullptr && timing_count != 0u) ? wall_clock64() : 0ull;
                     prepared_staged = gpu_mcu_aql_stage_retained_packet(
-                        queue, next_slot, next_templ,
-                        kernarg_base +
-                            static_cast<uint64_t>(next_kernarg_slot) *
-                                kernarg_stride,
-                        next_grid_x, next_grid_y, next_grid_z);
+                        queue, next_slot, *next_templ, next_kernarg_addr,
+                        next_grid_x, next_grid_y, next_grid_z,
+                        next_lds_override);
                     prepared_queue_slot = next_slot;
                     prepared_generation = next_generation;
                     prepared_pc = next_pc_dispatch;
@@ -1273,10 +1329,7 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                     if (mcu_control_predicate(log_enabled)) mcu_log_event(
                         host_state, McuLogEvent::DispatchPublish, next_pc_dispatch,
                         next_node.variant_id, next_node.completion_slot,
-                        next_generation, next_slot,
-                        kernarg_base +
-                            static_cast<uint64_t>(next_kernarg_slot) *
-                                kernarg_stride);
+                        next_generation, next_slot, next_kernarg_addr);
                     have_prepared = true;
                 }
             }

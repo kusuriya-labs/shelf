@@ -4,15 +4,19 @@
   "formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean":
   "e1524fe5c18f7e627f5c6292c60d08d0ceaa92b657a2b018d2f83e40e35b1313",
   "formal/gpu_mcu/ShelfMcu/SyncIr.lean":
-  "b6b10fbf6d8aa87b2bb6c8189e9e472110e1ed1aac1803462d7b76f556bc2535",
+  "d243bbeb46889a0382c448a012f64e90b9e70495fa8c2e66edda75a82a6edb2d",
   "formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean":
-  "ae194d00d0acc12b11054b31d55b44a25a1015433b79c6d983ed82968a198be4",
+  "e61a191d6e2a9afcb104cc3623d6c5ac3f33b8dbeb9a948de6d93325dacca932",
+  "formal/gpu_mcu/ShelfMcu/ShutdownBridge.lean":
+  "0621ed5bfc29e8e05f09edd713e0494a2489d6f499a0a79592ed353ff39c1d97",
   "formal/gpu_mcu/ShelfMcu/Sha256.lean":
   "b0624846eea0273c90f82dd1df3ec60a9f662d8a70879db66fbc71882947249d",
   "formal/gpu_mcu/ShelfMcu/PlanAndAbiChecker.lean":
   "aa4e8813fc4949ce53239eee774ce4f966e6e75b3de07b1f44975ae2b5a837f8",
   "formal/gpu_mcu/ShelfMcu/PersistentFsmLifecycle.lean":
   "52127b831930053c52eceb9fa6bd501a26e164de10d4c2a59d8f133cce076196",
+  "formal/gpu_mcu/ShelfMcu/P2pProtocolSafety.lean":
+  "67af67dea3cc546d1c7c6f8323625bcd813553d910ade2d95a94698ee3289208",
   "formal/gpu_mcu/ShelfMcu/P2pBarrierSafety.lean":
   "52d77ef613f464a5fa04fa0d49ca157b2dad35522ce413202630d2a7e6a0ccb5",
   "formal/gpu_mcu/ShelfMcu/MultiReqSlotSafety.lean":
@@ -24,17 +28,17 @@
   "formal/gpu_mcu/ShelfMcu/CuPartitionCoop.lean":
   "4fb5903f9e067f64cf08a31938a767e349f486b10b288d554369831afb68b5ab",
   "formal/gpu_mcu/ShelfMcu/Constants.lean":
-  "29e90502eba3e93f503bc4a026b6658a9ec49c603d288ea4726476c8a0c81e2d",
+  "82f9b6724bd0d56832a403c40c11076bb33398d5eb8f99daf7d01afae05900f4",
   "formal/gpu_mcu/ShelfMcu/Codegen.lean":
-  "e7e9638056708bd5b9cd12ea9b534bd1dae170b60e5b577d099c04678218a370",
+  "a62fb5654862aabcc27deca9107c1f3bbf67ef667eacc9bdbbaf288d29c3fcb2",
   "formal/gpu_mcu/ShelfMcu/AxiomAudit.lean":
-  "65cb695130fcfefbe620749bb000a4e1476c523a573f352f269583e9ac897375",
+  "7adec38e042d699d4fba836200ea3969308f17034c6c952ed7be14c0909caabe",
   "formal/gpu_mcu/ShelfMcu/AqlRingSafety.lean":
   "90f67e16f0fa5f391c37789e0258129df8a6877b7f12ed21de3fb18a9ad69fe9",
   "formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean":
-  "5401a3ea6f00eb3f259165d112bb84734d414f375eab926b50ad77b2e87bd7c1",
+  "66d3bf679ea5077c40135e6d04b4a0821d48561a84f3d28ad9dd6ab076a095ba",
   "formal/gpu_mcu/ShelfMcu.lean":
-  "0ae799a5a81ef831aaf2c78de97071414d77b20097225e4bd0996f826b3a1f42",
+  "6ab63f93559f7cdc82f6607787cc052832a46b227eb9cf66410787833f484d4c",
   "formal/gpu_mcu/Main.lean":
   "4c43420481242a4b126c362b62658da9228fb7d1c164ca13e1e88ce1dc7d4c0c"},
  "schema_version": 1,
@@ -46,6 +50,10 @@
     "*mistral5_p2p_*",
     "*tp_graph_barrier_kernel*",
     "*tp_hier_wait_done_kernel*",
+    "*tp_hier_signal_done_kernel*",
+    "*tp4_oneshot_ar_bf16_kernel*",
+    "*tp4_twoshot_ti8_ar_bf16_kernel*",
+    "*tp2_intra_ar_bf16_kernel*",
     "*tp2_intra_rs_bf16_kernel*",
     "*tp2_sp_allgather_bf16_kernel*",
     "*qwen4_flashnext*megakernel*"],

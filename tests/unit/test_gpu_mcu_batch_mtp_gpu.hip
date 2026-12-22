@@ -463,7 +463,7 @@ void test_gdn_flush_and_accept_via_fsm(int dev) {
         check(done, "fsm completed");
         check(sig_h[2] == 0u, "fsm rc == 0");
         if (!done || sig_h[2] != 0u) {
-            if (fsm.shutdown().ok()) check(queue.drain_after_producer_stop(5000u).ok(), "drain after error");
+            if (fsm.shutdown(&queue).ok()) check(queue.drain_after_producer_stop(5000u).ok(), "drain after error");
             return;
         }
 
@@ -511,7 +511,7 @@ void test_gdn_flush_and_accept_via_fsm(int dev) {
         };
         if (!rerun(0u, 2u)) {
             check(false, "next epoch with two tokens remaining");
-            if (fsm.shutdown().ok()) check(queue.drain_after_producer_stop(5000u).ok(), "drain after rerun failure");
+            if (fsm.shutdown(&queue).ok()) check(queue.drain_after_producer_stop(5000u).ok(), "drain after rerun failure");
             return;
         }
         check(h_cont == 0u && h_aout->slot_emitted_count[0] == 3u &&
@@ -522,7 +522,7 @@ void test_gdn_flush_and_accept_via_fsm(int dev) {
         check(rerun(7u, 3u), "next epoch with injected verifier error");
         check(h_cont == 0u && h_aout->error_code == 7u && h_flush.count == 0u &&
               h_aout->slot_emitted_count[0] == 0u, "invalid rows never committed");
-        check(fsm.shutdown().ok(), "fsm shutdown");
+        check(fsm.shutdown(&queue).ok(), "fsm shutdown");
         if (fsm.valid()) return;
     }
 

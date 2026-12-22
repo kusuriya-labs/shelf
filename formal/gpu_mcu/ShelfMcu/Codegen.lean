@@ -4,6 +4,8 @@ import ShelfMcu.SyncIr
 import ShelfMcu.MemScopeContract
 import ShelfMcu.AqlProtocolSafety
 import ShelfMcu.SlotReuseSafety
+import ShelfMcu.P2pProtocolSafety
+import ShelfMcu.ShutdownBridge
 import ShelfMcu.Sha256
 
 namespace ShelfMcu.Codegen
@@ -16,6 +18,8 @@ open ShelfMcu.P2pBarrierSafety
 open ShelfMcu.SyncIr
 open ShelfMcu.MemScopeContract
 open ShelfMcu.AqlProtocolSafety
+open ShelfMcu.P2pProtocolSafety
+open ShelfMcu.ShutdownBridge
 
 structure Options where
   root : Option FilePath := none
@@ -39,6 +43,8 @@ def sourceFiles : List String := [
   "formal/gpu_mcu/ShelfMcu/MemScopeContract.lean",
   "formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean",
   "formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean",
+  "formal/gpu_mcu/ShelfMcu/P2pProtocolSafety.lean",
+  "formal/gpu_mcu/ShelfMcu/ShutdownBridge.lean",
   "formal/gpu_mcu/ShelfMcu/Sha256.lean",
   "formal/gpu_mcu/ShelfMcu/Codegen.lean",
   "formal/gpu_mcu/ShelfMcu/AxiomAudit.lean",
@@ -217,6 +223,64 @@ theorem rdna4_lowering_shape :
       .storeWriteIdx .mcuCtrl .cp .system .release,
       .waitStoreCnt, .ringDoorbell64 .mcuCtrl .cp .system .relaxed] := rfl
 
+/-- C++ `std::memory_order_*` 名への変換（ホスト側 ShutdownBridge 生成専用）。 -/
+def stdMemoryOrder : MemOrder → String
+  | .relaxed => "std::memory_order_relaxed"
+  | .acquire => "std::memory_order_acquire"
+  | .release => "std::memory_order_release"
+  | .acqRel  => "std::memory_order_acq_rel"
+
+/-- 検証済み P2P 送信可視化＋CTA バリア列のローワリング。 -/
+def lowerP2pSendBarrier : Stmt → List String
+  | .p2pStorePayload .system _ => []
+  | .waitStoreCnt => ["  wait_storecnt_zero();"]
+  | .fence .worker .peerGpu .system .release => ["  " ++ emitScopedFenceCpp rdna4P2p.sendOrder rdna4P2p.scope ++ ";"]
+  | .ctaBarrier => ["  __syncthreads();"]
+  | .atomicStore .worker .peerGpu .system .release .p2pPeerFlag => []
+  | _ => ["#error unsupported P2P send barrier instruction"]
+
+/-- 検証済み P2P アボート伝播列のローワリング。 -/
+def lowerP2pAbortDrain : Stmt → List String
+  | .propagateAbort .system =>
+    ["  if (abort_flag != nullptr) {",
+     "    " ++ emitScopedAtomicCall "store_n" "abort_flag, 1u" rdna4P2p.abortOrder rdna4P2p.scope ++ ";",
+     "  }"]
+  | .waitStoreCnt => ["  wait_storecnt_zero();"]
+  | _ => ["#error unsupported P2P abort instruction"]
+
+/-- 検証済みホスト側停止要求公開のローワリング。 -/
+def lowerHostStopRequest : Stmt → List String
+  | .atomicStore .host .mcuCtrl .system .release .fsmHostState =>
+    ["  std::atomic_ref<uint32_t>(*stop_requested_slot).store(1u, " ++
+     stdMemoryOrder rdna4Shutdown.stopReqOrder ++ ");"]
+  | .fsmTransition .requestStop => []
+  | _ => ["#error unsupported host stop request instruction"]
+
+/-- 検証済みホスト側 CTA 停止観測のローワリング。 -/
+def lowerHostObserveStopped : Stmt → List String
+  | .atomicPollUntil .mcuCtrl .host .system .acquire .fsmHostState true =>
+    ["  return std::atomic_ref<uint32_t>(*const_cast<uint32_t*>(started_slot)).load(" ++
+     stdMemoryOrder rdna4Shutdown.ctaAckOrder ++ ") == 0u;"]
+  | .fsmTransition .ctaStoppedAck => []
+  | _ => ["#error unsupported host observe stopped instruction"]
+
+theorem rdna4_p2p_lowering_shape :
+    rdna4P2p.sendAndPublish false = [
+      .p2pStorePayload .system false,
+      .waitStoreCnt,
+      .fence .worker .peerGpu .system .release,
+      .ctaBarrier,
+      .atomicStore .worker .peerGpu .system .release .p2pPeerFlag] ∧
+    rdna4P2p.abortProg = [.propagateAbort .system, .waitStoreCnt] := ⟨rfl, rfl⟩
+
+theorem rdna4_shutdown_lowering_shape :
+    ShutdownOp.hostRequestStop.syncProg rdna4Shutdown = [
+      .atomicStore .host .mcuCtrl .system .release .fsmHostState,
+      .fsmTransition .requestStop] ∧
+    ShutdownOp.hostCtaStoppedAck.syncProg rdna4Shutdown = [
+      .atomicPollUntil .mcuCtrl .host .system .acquire .fsmHostState true,
+      .fsmTransition .ctaStoppedAck] := ⟨rfl, rfl⟩
+
 def doorbellBits : Nat := 64
 
 def renderSyncOpsHeaderWithDigests (digests : List (String × String)) (contracts : String) : String := Id.run do
@@ -226,6 +290,12 @@ def renderSyncOpsHeaderWithDigests (digests : List (String × String)) (contract
     "// ISA contracts SHA-256: " ++ ShelfMcu.Sha256.sha256Hex contracts.toUTF8,
     "#include <shelf/components/gpu_mcu/generated/verified_control_plane.h>",
     "#include <cstdint>",
+    "#if !defined(SHELF_GPU_MCU_HSACO)",
+    "#include <atomic>",
+    "#endif",
+    "#if defined(__HIPCC__)",
+    "#include <hip/hip_runtime.h>",
+    "#endif",
     "",
     "namespace shelf::runtime::gpu_mcu::verified::sync {",
     "",
@@ -233,6 +303,76 @@ def renderSyncOpsHeaderWithDigests (digests : List (String × String)) (contract
     "inline constexpr uint32_t kVerifiedAqlDw0WidthBits = " ++ toString rdna4.dw0Width ++ "u;",
     "inline constexpr uint32_t kVerifiedAqlDoorbellWidthBits = " ++ toString doorbellBits ++ "u;",
     "inline constexpr uint32_t kVerifiedAqlOffCompletionSignal = 56u;",
+    "inline constexpr bool kVerifiedP2pAbortGuarded = " ++
+      (if rdna4P2p.withAbortCheck then "true" else "false") ++ ";",
+    "inline constexpr bool kVerifiedShutdownAbortGuarded = " ++
+      (if rdna4Shutdown.withAbortCheck then "true" else "false") ++ ";",
+    "",
+    "#if !defined(SHELF_GPU_MCU_HSACO)",
+    "",
+    "inline uint32_t host_load_u32_acquire(const uint32_t* ptr) noexcept {",
+    "  return std::atomic_ref<uint32_t>(*const_cast<uint32_t*>(ptr)).load(" ++
+      stdMemoryOrder rdna4Shutdown.ctaAckOrder ++ ");",
+    "}",
+    "",
+    "inline uint64_t host_load_u64_acquire(const uint64_t* ptr) noexcept {",
+    "  return std::atomic_ref<uint64_t>(*const_cast<uint64_t*>(ptr)).load(" ++
+      stdMemoryOrder rdna4Shutdown.drainPollOrder ++ ");",
+    "}",
+    "",
+    "inline void host_store_u32_release(uint32_t* ptr, uint32_t value) noexcept {",
+    "  std::atomic_ref<uint32_t>(*ptr).store(value, " ++
+      stdMemoryOrder rdna4Shutdown.stopReqOrder ++ ");",
+    "}",
+    "",
+    "inline void host_store_u64_release(uint64_t* ptr, uint64_t value) noexcept {",
+    "  std::atomic_ref<uint64_t>(*ptr).store(value, " ++
+      stdMemoryOrder rdna4Shutdown.stopReqOrder ++ ");",
+    "}",
+    "",
+    "inline void host_arm_stop_barrier(",
+    "    uint64_t* signal_handle_slot,",
+    "    uint64_t* target_slot,",
+    "    uint32_t* submitted_slot,",
+    "    uint64_t signal_handle) noexcept {",
+    "  std::atomic_ref<uint64_t>(*target_slot).store(0ull, std::memory_order_relaxed);",
+    "  std::atomic_ref<uint32_t>(*submitted_slot).store(0u, std::memory_order_relaxed);",
+    "  std::atomic_ref<uint64_t>(*signal_handle_slot).store(signal_handle, " ++
+      stdMemoryOrder rdna4Shutdown.stopReqOrder ++ ");",
+    "}",
+    "",
+    "inline void host_clear_stop_barrier(",
+    "    uint64_t* signal_handle_slot,",
+    "    uint32_t* submitted_slot) noexcept {",
+    "  std::atomic_ref<uint64_t>(*signal_handle_slot).store(0ull, std::memory_order_relaxed);",
+    "  std::atomic_ref<uint32_t>(*submitted_slot).store(0u, std::memory_order_relaxed);",
+    "}",
+    "",
+    "inline void host_publish_stop_request(uint32_t* stop_requested_slot) noexcept {",
+  ] ++ ((ShutdownOp.hostRequestStop.syncProg rdna4Shutdown).flatMap lowerHostStopRequest).toArray ++ #[
+    "}",
+    "",
+    "inline bool host_observe_cta_stopped(const uint32_t* started_slot) noexcept {",
+  ] ++ ((ShutdownOp.hostCtaStoppedAck.syncProg rdna4Shutdown).flatMap lowerHostObserveStopped).toArray ++ #[
+    "}",
+    "",
+    "inline bool host_stop_barrier_submitted(const uint32_t* submitted_slot) noexcept {",
+    "  return host_load_u32_acquire(submitted_slot) == 1u;",
+    "}",
+    "",
+    "inline constexpr bool host_shutdown_step(FsmPhase& phase, FsmAction action) noexcept {",
+    "  FsmPhase next = phase;",
+    "  if (!fsmPhaseStep(phase, action, next)) return false;",
+    "  phase = next;",
+    "  return true;",
+    "}",
+    "",
+    "inline constexpr bool host_can_free_gpu_resources(FsmPhase phase) noexcept {",
+    "  FsmPhase next = phase;",
+    "  return fsmPhaseStep(phase, FsmAction::free_gpu_resources, next) && next == FsmPhase::destroyed;",
+    "}",
+    "",
+    "#endif",
     "",
     "#if defined(__HIPCC__)",
     "#define SHELF_VERIFIED_DEV_INLINE __device__ __attribute__((always_inline)) inline",
@@ -245,11 +385,11 @@ def renderSyncOpsHeaderWithDigests (digests : List (String × String)) (contract
     "#endif",
     "",
     "SHELF_VERIFIED_DEV_INLINE void fence_release_system() noexcept {",
-    "  " ++ emitScopedFenceCpp .release .system ++ ";",
+    "  " ++ emitScopedFenceCpp rdna4P2p.sendOrder rdna4P2p.scope ++ ";",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void fence_acquire_system() noexcept {",
-    "  " ++ emitScopedFenceCpp .acquire .system ++ ";",
+    "  " ++ emitScopedFenceCpp rdna4P2p.recvOrder rdna4P2p.scope ++ ";",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void fence_release_device() noexcept {",
@@ -264,7 +404,7 @@ def renderSyncOpsHeaderWithDigests (digests : List (String × String)) (contract
     "#if defined(__GFX12__)",
     "  asm volatile(\"s_wait_storecnt 0\" ::: \"memory\");",
     "#else",
-    "  " ++ emitScopedFenceCpp .release .system ++ ";",
+    "  " ++ emitScopedFenceCpp rdna4P2p.sendOrder rdna4P2p.scope ++ ";",
     "#endif",
     "}",
     "",
@@ -353,55 +493,154 @@ def renderSyncOpsHeaderWithDigests (digests : List (String × String)) (contract
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void publish_u32_release_system(uint32_t* ptr, uint32_t value) noexcept {",
-    "  " ++ emitScopedAtomicCall "store_n" "ptr, value" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "ptr, value" rdna4Shutdown.startedClearOrder rdna4Shutdown.hostScope ++ ";",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void publish_u64_release_system(uint64_t* ptr, uint64_t value) noexcept {",
-    "  " ++ emitScopedAtomicCall "store_n" "ptr, value" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "ptr, value" rdna4Shutdown.stopSubmittedOrder rdna4Shutdown.hostScope ++ ";",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void publish_u32_release_device(uint32_t* ptr, uint32_t value) noexcept {",
     "  " ++ emitScopedAtomicCall "store_n" "ptr, value" .release .device ++ ";",
     "}",
     "",
+    "SHELF_VERIFIED_DEV_INLINE void publish_u32_relaxed_device(uint32_t* ptr, uint32_t value) noexcept {",
+    "  " ++ emitScopedAtomicCall "store_n" "ptr, value" .relaxed .device ++ ";",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE uint32_t load_u32_acquire_device(const uint32_t* ptr) noexcept {",
+    "  return " ++ emitScopedAtomicCall "load_n" "ptr" .acquire .device ++ ";",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE uint32_t load_u32_relaxed_device(const uint32_t* ptr) noexcept {",
+    "  return " ++ emitScopedAtomicCall "load_n" "ptr" .relaxed .device ++ ";",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE void publish_u64_release_device(uint64_t* ptr, uint64_t value) noexcept {",
+    "  " ++ emitScopedAtomicCall "store_n" "ptr, value" .release .device ++ ";",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE uint64_t load_u64_acquire_device(const uint64_t* ptr) noexcept {",
+    "  return " ++ emitScopedAtomicCall "load_n" "ptr" .acquire .device ++ ";",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE uint32_t fetch_add_u32_acqrel_device(uint32_t* ptr, uint32_t delta) noexcept {",
+    "  return " ++ emitScopedAtomicCall "fetch_add" "ptr, delta" .acqRel .device ++ ";",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE uint64_t fetch_add_u64_acqrel_device(uint64_t* ptr, uint64_t delta) noexcept {",
+    "  return " ++ emitScopedAtomicCall "fetch_add" "ptr, delta" .acqRel .device ++ ";",
+    "}",
+    "",
     "SHELF_VERIFIED_DEV_INLINE uint32_t load_u32_acquire_system(const uint32_t* ptr) noexcept {",
-    "  return " ++ emitScopedAtomicCall "load_n" "ptr" .acquire .system ++ ";",
+    "  return " ++ emitScopedAtomicCall "load_n" "ptr" rdna4P2p.pollOrder rdna4P2p.scope ++ ";",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE uint32_t load_u32_relaxed_system(const uint32_t* ptr) noexcept {",
+    "  return " ++ emitScopedAtomicCall "load_n" "ptr" .relaxed rdna4P2p.scope ++ ";",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE uint64_t load_u64_acquire_system(const uint64_t* ptr) noexcept {",
-    "  return " ++ emitScopedAtomicCall "load_n" "ptr" .acquire .system ++ ";",
+    "  return " ++ emitScopedAtomicCall "load_n" "ptr" rdna4P2p.pollOrder rdna4P2p.scope ++ ";",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE void p2p_store_b128_sys(",
+    "    void* p, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) noexcept {",
+    "#if defined(__GFX12__)",
+    "  typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));",
+    "  u32x4 vv = {v0, v1, v2, v3};",
+    "  asm volatile(\"global_store_b128 %0, %1, off scope:SCOPE_SYS\" :: \"v\"(p), \"v\"(vv) : \"memory\");",
+    "#else",
+    "  auto* q = reinterpret_cast<uint64_t*>(p);",
+    "  " ++ emitScopedAtomicCall "store_n" "q, static_cast<uint64_t>(v0) | (static_cast<uint64_t>(v1) << 32u)" .relaxed rdna4P2p.scope ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "q + 1, static_cast<uint64_t>(v2) | (static_cast<uint64_t>(v3) << 32u)" .relaxed rdna4P2p.scope ++ ";",
+    "#endif",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE void p2p_load_b128_sys(",
+    "    const void* p, uint32_t& v0, uint32_t& v1, uint32_t& v2, uint32_t& v3) noexcept {",
+    "#if defined(__GFX12__)",
+    "  typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));",
+    "  u32x4 vv;",
+    "  asm volatile(\"global_load_b128 %0, %1, off scope:SCOPE_SYS\\n\\ts_wait_loadcnt 0\" : \"=v\"(vv) : \"v\"(p) : \"memory\");",
+    "  v0 = vv[0];",
+    "  v1 = vv[1];",
+    "  v2 = vv[2];",
+    "  v3 = vv[3];",
+    "#else",
+    "  const auto* q = reinterpret_cast<const uint64_t*>(p);",
+    "  const uint64_t lo = " ++ emitScopedAtomicCall "load_n" "q" .relaxed rdna4P2p.scope ++ ";",
+    "  const uint64_t hi = " ++ emitScopedAtomicCall "load_n" "q + 1" .relaxed rdna4P2p.scope ++ ";",
+    "  v0 = static_cast<uint32_t>(lo);",
+    "  v1 = static_cast<uint32_t>(lo >> 32u);",
+    "  v2 = static_cast<uint32_t>(hi);",
+    "  v3 = static_cast<uint32_t>(hi >> 32u);",
+    "#endif",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE void p2p_store_b128_nt(",
+    "    void* p, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) noexcept {",
+    "  typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));",
+    "  const u32x4 vv = {v0, v1, v2, v3};",
+    "  __builtin_nontemporal_store(vv, reinterpret_cast<u32x4*>(p));",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE void p2p_send_release_barrier_sys() noexcept {",
+  ] ++ ((rdna4P2p.sendAndPublish false).flatMap lowerP2pSendBarrier).toArray ++ #[
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void p2p_publish_epoch32_sys(uint32_t* peer_flag, uint32_t epoch) noexcept {",
     "#if defined(__GFX12__)",
-    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(peer_flag), epoch" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(peer_flag), epoch" rdna4P2p.flagOrder rdna4P2p.scope ++ ";",
     "#else",
-    "  " ++ emitScopedAtomicCall "store_n" "peer_flag, epoch" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "peer_flag, epoch" rdna4P2p.flagOrder rdna4P2p.scope ++ ";",
     "#endif",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE uint32_t p2p_observe_epoch32_sys(const uint32_t* my_flag) noexcept {",
     "#if defined(__GFX12__)",
-    "  return " ++ emitScopedAtomicCall "load_n" "as_global_ptr(const_cast<uint32_t*>(my_flag))" .acquire .system ++ ";",
+    "  return " ++ emitScopedAtomicCall "load_n" "as_global_ptr(const_cast<uint32_t*>(my_flag))" rdna4P2p.pollOrder rdna4P2p.scope ++ ";",
     "#else",
-    "  return " ++ emitScopedAtomicCall "load_n" "my_flag" .acquire .system ++ ";",
+    "  return " ++ emitScopedAtomicCall "load_n" "my_flag" rdna4P2p.pollOrder rdna4P2p.scope ++ ";",
     "#endif",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE void p2p_publish_epoch64_sys(uint64_t* peer_flag, uint64_t epoch) noexcept {",
     "#if defined(__GFX12__)",
-    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(peer_flag), epoch" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "as_global_ptr(peer_flag), epoch" rdna4P2p.flagOrder rdna4P2p.scope ++ ";",
     "#else",
-    "  " ++ emitScopedAtomicCall "store_n" "peer_flag, epoch" .release .system ++ ";",
+    "  " ++ emitScopedAtomicCall "store_n" "peer_flag, epoch" rdna4P2p.flagOrder rdna4P2p.scope ++ ";",
     "#endif",
     "}",
     "",
     "SHELF_VERIFIED_DEV_INLINE uint64_t p2p_observe_epoch64_sys(const uint64_t* my_flag) noexcept {",
     "#if defined(__GFX12__)",
-    "  return " ++ emitScopedAtomicCall "load_n" "as_global_ptr(const_cast<uint64_t*>(my_flag))" .acquire .system ++ ";",
+    "  return " ++ emitScopedAtomicCall "load_n" "as_global_ptr(const_cast<uint64_t*>(my_flag))" rdna4P2p.pollOrder rdna4P2p.scope ++ ";",
     "#else",
-    "  return " ++ emitScopedAtomicCall "load_n" "my_flag" .acquire .system ++ ";",
+    "  return " ++ emitScopedAtomicCall "load_n" "my_flag" rdna4P2p.pollOrder rdna4P2p.scope ++ ";",
     "#endif",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE bool p2p_poll_epoch32_reached_sys(const uint32_t* my_flag, uint32_t target_epoch) noexcept {",
+    "  return p2pGenReached32(p2p_observe_epoch32_sys(my_flag), target_epoch);",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE bool p2p_poll_epoch64_reached_sys(const uint64_t* my_flag, uint64_t target_epoch) noexcept {",
+    "  return p2pGenReached64(p2p_observe_epoch64_sys(my_flag), target_epoch);",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE bool p2p_abort_observed_sys(const uint32_t* abort_flag) noexcept {",
+    "  return abort_flag != nullptr && load_u32_acquire_system(abort_flag) != 0u;",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE void p2p_publish_abort_sys(uint32_t* abort_flag) noexcept {",
+    "  if (abort_flag != nullptr) {",
+    "    " ++ emitScopedAtomicCall "store_n" "abort_flag, 1u" rdna4P2p.abortOrder rdna4P2p.scope ++ ";",
+    "  }",
+    "}",
+    "",
+    "SHELF_VERIFIED_DEV_INLINE void p2p_propagate_abort_and_drain_sys(uint32_t* abort_flag) noexcept {",
+  ] ++ (rdna4P2p.abortProg.flatMap lowerP2pAbortDrain).toArray ++ #[
     "}",
     "",
     "#undef SHELF_VERIFIED_DEV_INLINE",
@@ -416,7 +655,7 @@ def renderIsaContractsJsonWithDigests (digests : List (String × String)) : Stri
   let s1Rule := Json.mkObj [
     ("id", Json.str "S1"),
     ("role", Json.str "p2p_barrier_sys"),
-    ("min_scope", Json.str MemScope.system.toIsaScope),
+    ("min_scope", Json.str rdna4P2p.scope.toIsaScope),
     ("symbol_patterns", toJson [
       "shelf_gpu_mcu_p2p_allreduce_burst",
       "shelf_gpu_mcu_p2p_persistent_daemon",
@@ -424,6 +663,10 @@ def renderIsaContractsJsonWithDigests (digests : List (String × String)) : Stri
       "*mistral5_p2p_*",
       "*tp_graph_barrier_kernel*",
       "*tp_hier_wait_done_kernel*",
+      "*tp_hier_signal_done_kernel*",
+      "*tp4_oneshot_ar_bf16_kernel*",
+      "*tp4_twoshot_ti8_ar_bf16_kernel*",
+      "*tp2_intra_ar_bf16_kernel*",
       "*tp2_intra_rs_bf16_kernel*",
       "*tp2_sp_allgather_bf16_kernel*",
       "*qwen4_flashnext*megakernel*"
@@ -431,7 +674,7 @@ def renderIsaContractsJsonWithDigests (digests : List (String × String)) : Stri
     ("forbid_scope_dev_inv_after_sys_poll", Json.bool true),
     ("require_sys_wb_or_sys_store_before_flag", Json.bool true),
     ("require_sys_inv_or_sys_load_after_barrier", Json.bool true),
-    ("forbid_unbounded_sys_poll_scc", Json.bool true)
+    ("forbid_unbounded_sys_poll_scc", Json.bool rdna4P2p.withAbortCheck)
   ]
   let s2Rule := Json.mkObj [
     ("id", Json.str "S2"),

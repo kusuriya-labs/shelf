@@ -12,5 +12,7 @@ import ShelfMcu.SyncIr
 import ShelfMcu.MemScopeContract
 import ShelfMcu.AqlProtocolSafety
 import ShelfMcu.SlotReuseSafety
+import ShelfMcu.P2pProtocolSafety
+import ShelfMcu.ShutdownBridge
 import ShelfMcu.Sha256
 import ShelfMcu.AxiomAudit

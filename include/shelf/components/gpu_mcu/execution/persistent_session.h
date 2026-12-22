@@ -30,6 +30,7 @@ struct GpuMcuSessionFsmSpec {
     uint32_t chain_max_rows = 32u;
     uint32_t queue_ahead_depth = 32u;
     uint32_t doorbell_batch = 8u;
+    uint32_t template_source = 1u;
     std::atomic<uint32_t>* active_fsms = nullptr;
     uint32_t max_resident_fsms = 1u;
 };
@@ -65,6 +66,11 @@ public:
         uint32_t control_wgps = 1u,
         uint32_t fsm_dynamic_lds_bytes = kGpuMcuDefaultFsmDynamicLdsBytes);
 
+    Status init_noncoop_substrate(
+        int device,
+        uint32_t control_wgps = 1u,
+        uint32_t queue_size = kAqlDefaultQueueSize);
+
     Status allocate_tables(const GpuMcuSessionTableSpec& spec);
 
     Status upload_tables(
@@ -74,6 +80,18 @@ public:
         const GpuMcuRetainedPacket* h_ret, std::size_t ret_count,
         const McuKernargSourceDesc* h_srcs, std::size_t src_count,
         const McuRuntimeNodeBinding* h_bind, std::size_t bind_count);
+
+    Status upload_variant_slot(
+        uint32_t variant_id,
+        const McuKernelVariantDesc& var,
+        const GpuMcuRetainedPacket& ret);
+
+    Status upload_plan_slice(
+        uint32_t pc_begin,
+        const McuPlanNode* h_plan,
+        const McuKernargSourceDesc* h_srcs,
+        const McuRuntimeNodeBinding* h_bind,
+        std::size_t count);
 
     Status create_and_configure_fsm(const GpuMcuSessionFsmSpec& spec);
 

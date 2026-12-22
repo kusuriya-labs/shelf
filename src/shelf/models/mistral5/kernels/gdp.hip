@@ -1,10 +1,11 @@
 #include <shelf/models/mistral5/kernels/gdp.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 
 #include <cmath>
 #include <cstdint>
 
 namespace shelf::mistral5 {
-namespace {
+SHELF_M5_KERNEL_NS_BEGIN
 
 __device__ __forceinline__ float bf16_to_f32_gdp(bf16_t v) {
     const std::uint32_t bits = static_cast<std::uint32_t>(v.data) << 16u;
@@ -2261,7 +2262,7 @@ __global__ void __launch_bounds__(1024) mistral5_gdp_decode_mk_nh3_k128_v64_kern
     }
 }
 
-}
+SHELF_M5_KERNEL_NS_END
 
 hipError_t launch_gdp_conv1d_silu(
     const bf16_t* input,
@@ -2278,21 +2279,21 @@ hipError_t launch_gdp_conv1d_silu(
     if (kernel_size == 4u) {
         if (conv_snapshots == nullptr && rows >= 16u) {
             const dim3 pgrid((channels + 255u) / 256u, (rows + 31u) / 32u, 1u);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_gdp_conv1d_silu_k4_prefill_kernel, pgrid, dim3(256u), 0u, stream,
                 input, weight, conv_state, output, rows, channels);
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess) return err;
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_gdp_conv1d_k4_update_state_kernel, grid, dim3(256u), 0u, stream,
                 input, conv_state, rows, channels);
             return hipGetLastError();
         }
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_conv1d_silu_k4_kernel, grid, dim3(256u), 0u, stream,
             input, weight, conv_state, conv_snapshots, output, rows, channels);
     } else {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_conv1d_silu_generic_kernel, grid, dim3(256u), 0u, stream,
             input, weight, conv_state, conv_snapshots, output, rows, channels, kernel_size);
     }
@@ -2315,7 +2316,7 @@ hipError_t launch_gdp_gates(
     const std::uint32_t total = rows * num_heads;
     if (total == 0u) return hipSuccess;
     const dim3 grid((total + 255u) / 256u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gdp_gates_kernel, grid, dim3(256u), 0u, stream,
         decay_logits, beta_logits, a_log, dt_bias, log_decay_out, beta_out,
         rows, num_heads, num_householder, has_lower_bound ? 1u : 0u, lower_bound);
@@ -2349,27 +2350,27 @@ hipError_t launch_gdp_recurrence(
         if (need <= wy_workspace_floats) {
             if (qk_head_dim == 128u && v_head_dim == 64u) {
                 const dim3 prep_grid(num_chunks, num_heads, 1u);
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_gdp_prefill_wy_prep_wmma_kernel, prep_grid, dim3(128u), 0u, stream,
                     q, k, v, log_decay, beta, wy_workspace, rows, num_heads);
                 const hipError_t err = hipGetLastError();
                 if (err != hipSuccess) return err;
 
                 const dim3 scan_grid(4u, num_heads, 1u);
-                hipLaunchKernelGGL(
+                SHELF_M5_LAUNCH(
                     mistral5_gdp_prefill_wy_scan_wmma_kernel, scan_grid, dim3(128u), 0u, stream,
                     wy_workspace, ssm_state, output, rows, num_chunks, num_heads);
                 return hipGetLastError();
             }
             const dim3 prep_grid(num_chunks, num_heads, 1u);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_gdp_prefill_wy_prep_kernel, prep_grid, dim3(128u), 0u, stream,
                 q, k, v, log_decay, beta, wy_workspace, rows, num_heads, qk_head_dim, v_head_dim);
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess) return err;
 
             const dim3 scan_grid((v_head_dim + 7u) / 8u, num_heads, 1u);
-            hipLaunchKernelGGL(
+            SHELF_M5_LAUNCH(
                 mistral5_gdp_prefill_wy_scan_kernel, scan_grid, dim3(128u), 0u, stream,
                 wy_workspace, ssm_state, output, rows, num_chunks, num_heads, qk_head_dim, v_head_dim);
             return hipGetLastError();
@@ -2381,7 +2382,7 @@ hipError_t launch_gdp_recurrence(
         (reinterpret_cast<std::uintptr_t>(ssm_state) % 16u) == 0u &&
         (ssm_snapshots == nullptr || (reinterpret_cast<std::uintptr_t>(ssm_snapshots) % 16u) == 0u)) {
         const dim3 grid(v_head_dim / 8u, num_heads, 1u);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_decode_wave32_nh3_k128_kernel, grid, dim3(128u), 0u, stream,
             q, k, v, log_decay, beta, nullptr, nullptr, nullptr, nullptr, 0u, 0.0f,
             ssm_state, ssm_snapshots, output, rows, num_heads, v_head_dim);
@@ -2390,12 +2391,12 @@ hipError_t launch_gdp_recurrence(
 
     const dim3 grid(v_head_dim, num_heads, 1u);
     if (qk_head_dim <= 128u) {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_recurrence_k128_kernel, grid, dim3(32u), 0u, stream,
             q, k, v, log_decay, beta, ssm_state, ssm_snapshots, output,
             rows, num_heads, qk_head_dim, v_head_dim, num_householder);
     } else {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_recurrence_generic_kernel, grid, dim3(32u), 0u, stream,
             q, k, v, log_decay, beta, ssm_state, ssm_snapshots, output,
             rows, num_heads, qk_head_dim, v_head_dim, num_householder);
@@ -2429,7 +2430,7 @@ hipError_t launch_gdp_decode_fused_gates(
         return hipErrorNotSupported;
     }
     const dim3 grid(v_head_dim / 8u, num_heads, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gdp_decode_wave32_nh3_k128_kernel, grid, dim3(128u), 0u, stream,
         q, k, v, nullptr, nullptr, decay_logits, beta_logits, a_log, dt_bias,
         has_lower_bound ? 1u : 0u, lower_bound, ssm_state, ssm_snapshots, output,
@@ -2449,7 +2450,7 @@ hipError_t launch_gdp_commit_snapshot_f32(
     }
     const float* src = ssm_snapshots + static_cast<std::size_t>(slot_index) * elems_per_slot;
     const std::uint32_t blocks = static_cast<std::uint32_t>((elems_per_slot + 255u) / 256u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gdp_commit_snapshot_f32_kernel, dim3(blocks), dim3(256u), 0u, stream,
         src, ssm_state, elems_per_slot);
     return hipGetLastError();
@@ -2467,7 +2468,7 @@ hipError_t launch_gdp_commit_snapshot_bf16(
     }
     const bf16_t* src = conv_snapshots + static_cast<std::size_t>(slot_index) * elems_per_slot;
     const std::uint32_t blocks = static_cast<std::uint32_t>((elems_per_slot + 255u) / 256u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gdp_commit_snapshot_bf16_kernel, dim3(blocks), dim3(256u), 0u, stream,
         src, conv_state, elems_per_slot);
     return hipGetLastError();
@@ -2485,7 +2486,7 @@ hipError_t launch_gdp_mamba2_gated_rmsnorm(
     hipStream_t stream) {
     if (rows == 0u || num_heads == 0u) return hipSuccess;
     const dim3 grid(num_heads, rows, 1u);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gdp_mamba2_gated_rmsnorm_kernel, grid, dim3(32u), 0u, stream,
         rec_out, gate, weight, output, num_heads, v_head_dim, eps);
     return hipGetLastError();
@@ -2509,11 +2510,11 @@ hipError_t launch_gdp_conv1d_silu_batched(
     const dim3 grid((channels + 255u) / 256u, num_lanes, 1u);
     const std::uint32_t rec = record_snapshots ? 1u : 0u;
     if (kernel_size == 4u) {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_conv1d_silu_k4_batched_kernel, grid, dim3(256u), 0u, stream,
             input, weight, conv_state, conv_snapshots, output, batch_desc, conv_slot_stride, channels, rec);
     } else {
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_conv1d_silu_generic_batched_kernel, grid, dim3(256u), 0u, stream,
             input, weight, conv_state, conv_snapshots, output, batch_desc, conv_slot_stride, channels, kernel_size, rec);
     }
@@ -2549,7 +2550,7 @@ hipError_t launch_gdp_decode_fused_gates_batched(
         return hipErrorNotSupported;
     }
     const dim3 grid(v_head_dim / 8u, num_heads, num_lanes);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gdp_decode_wave32_nh3_k128_batched_kernel, grid, dim3(128u), 0u, stream,
         q, k, v, nullptr, nullptr, decay_logits, beta_logits, a_log, dt_bias,
         has_lower_bound ? 1u : 0u, lower_bound, ssm_state, ssm_snapshots, output,
@@ -2582,14 +2583,14 @@ hipError_t launch_gdp_recurrence_batched(
         (reinterpret_cast<std::uintptr_t>(ssm_state) % 16u) == 0u && ((ssm_slot_stride * sizeof(float)) % 16u) == 0u &&
         (ssm_snapshots == nullptr || (reinterpret_cast<std::uintptr_t>(ssm_snapshots) % 16u) == 0u)) {
         const dim3 grid(v_head_dim / 8u, num_heads, num_lanes);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_decode_wave32_nh3_k128_batched_kernel, grid, dim3(128u), 0u, stream,
             q, k, v, log_decay, beta, nullptr, nullptr, nullptr, nullptr, 0u, 0.0f,
             ssm_state, ssm_snapshots, output, batch_desc, ssm_slot_stride, num_heads, v_head_dim, rec);
         return hipGetLastError();
     }
     const dim3 grid(v_head_dim, num_heads, num_lanes);
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         mistral5_gdp_recurrence_generic_batched_kernel, grid, dim3(32u), 0u, stream,
         q, k, v, log_decay, beta, ssm_state, ssm_snapshots, output,
         batch_desc, ssm_slot_stride, num_heads, qk_head_dim, v_head_dim, num_householder, rec);
@@ -2621,7 +2622,7 @@ hipError_t launch_gdp_commit_snapshots_batched(
     if (num_rollback_lanes == 0u || num_gdp_layers == 0u) return hipSuccess;
     if (ssm_elems > 0u) {
         const dim3 grid(static_cast<std::uint32_t>((ssm_elems + 255u) / 256u), num_gdp_layers, num_rollback_lanes);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_commit_ssm_batched_kernel, grid, dim3(256u), 0u, stream,
             ssm_snapshots_layers, ssm_states_layers, rollback_slots, rollback_snap_indices,
             ssm_elems, ssm_slot_stride);
@@ -2633,7 +2634,7 @@ hipError_t launch_gdp_commit_snapshots_batched(
         : (k_conv_elems > v_conv_elems ? k_conv_elems : v_conv_elems);
     if (max_conv > 0u) {
         const dim3 grid(static_cast<std::uint32_t>((max_conv + 255u) / 256u), num_gdp_layers, num_rollback_lanes);
-        hipLaunchKernelGGL(
+        SHELF_M5_LAUNCH(
             mistral5_gdp_commit_conv_batched_kernel, grid, dim3(256u), 0u, stream,
             q_conv_snapshots_layers, q_conv_states_layers,
             k_conv_snapshots_layers, k_conv_states_layers,
@@ -2686,7 +2687,7 @@ hipError_t launch_gdp_decode_mk(
         (ssm_snapshots != nullptr && (reinterpret_cast<std::uintptr_t>(ssm_snapshots) % 16u) != 0u)) {
         return hipErrorNotSupported;
     }
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         (mistral5_gdp_decode_mk_nh3_k128_v64_kernel<false>),
         dim3(num_heads), dim3(1024u), 0u, stream,
         q_in, k_in, v_in,
@@ -2747,7 +2748,7 @@ hipError_t launch_gdp_decode_mk_batched(
         (ssm_snapshots != nullptr && (reinterpret_cast<std::uintptr_t>(ssm_snapshots) % 16u) != 0u)) {
         return hipErrorNotSupported;
     }
-    hipLaunchKernelGGL(
+    SHELF_M5_LAUNCH(
         (mistral5_gdp_decode_mk_nh3_k128_v64_kernel<true>),
         dim3(num_heads, num_lanes), dim3(1024u), 0u, stream,
         q_in, k_in, v_in,

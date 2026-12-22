@@ -469,7 +469,7 @@ ProbeOutcome run_shared_wgp_probe(
         }
     }
 
-    ctx.check(fsm.shutdown().ok(), "probe fsm clean shutdown");
+    ctx.check(fsm.shutdown(&queue).ok(), "probe fsm clean shutdown");
     auto fd = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fd(vram_kernarg); fd(out_dummy); fd(ts_dummy); fd(chain_ctr); fd(comp);
     fd(d_plan); fd(d_var); fd(d_ret); fd(d_src); fd(d_bind); fd(d_ctx);

@@ -3,6 +3,7 @@
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
+#include <shelf/models/muse_glimmer/model/verify_mk_dispatch.h>
 
 #include <span>
 
@@ -11,6 +12,7 @@ namespace {
 
 bool muse_glimmer_mcu_resident_eligible(
     const ::shelf::execution::HostExecutionContext& ctx) {
+    if (!muse_glimmer_mcu_env_enabled()) return false;
     const bool kv_is_rotg4 =
         ctx.model_state.kv_dtype == static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::ROTG4);
     const bool kv_is_bf16 =
@@ -19,18 +21,29 @@ bool muse_glimmer_mcu_resident_eligible(
     const bool tp_ok =
         ctx.tp_size <= 1u ||
         (ctx.tp_size == 2u && ctx.tp_fg_my_inbox != nullptr && ctx.tp_fg_peer_inbox != nullptr);
+    if (kv_is_rotg4 &&
+        ((ctx.model_state.kv_rotg4.format.k_bits != 4u &&
+          ctx.model_state.kv_rotg4.format.k_bits != 5u) ||
+         ctx.model_state.kv_rotg4.format.v_bits != 4u)) {
+        return false;
+    }
     return tp_ok &&
-           muse_glimmer_mcu_env_enabled() &&
            (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
             ctx.role == ::shelf::runtime::ExecutionRole::Verify) &&
            muse_glimmer_mcu_context_eligible(
                ctx.actual_rows,
                ctx.num_requests,
                ctx.spec.max_visible_tokens,
-               kv_is_rotg4) &&
+               kv_is_rotg4,
+               ctx.tp_size) &&
            ctx.num_prefill_requests == 0u &&
            ctx.mm_embed_count == 0u &&
            !ctx.value_trace;
+}
+
+Status muse_glimmer_release_resident_opaque(void* opaque) noexcept {
+    if (opaque == nullptr) return Status::make_ok();
+    return pause_muse_glimmer_mcu_resident(*static_cast<const DirectModelState*>(opaque));
 }
 
 }
@@ -122,12 +135,20 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
         config.num_key_value_heads == kMuseMcuKvHeads &&
         config.head_dim == kMuseMcuHeadDim;
     resolved.direct_forward = std::move(direct.value().hooks);
+    resolved.custom_decode.dispatch_tag = 6u;
+    resolved.custom_decode.whole_program_dispatch = &try_muse_glimmer_verify_mk_dispatch;
+    resolved.custom_decode.whole_program_eligible = &muse_glimmer_verify_mk_eligible;
+    resolved.custom_decode.program_fingerprint = &muse_glimmer_verify_mk_program_fingerprint;
+    resolved.custom_decode.graph_compatible = &muse_glimmer_verify_mk_graph_compatible;
+    resolved.custom_decode.verify_batch_row_budget = &muse_glimmer_verify_batch_row_budget;
+    resolved.custom_decode.require_zero_target_taps = false;
     if (mcu_shape_ok) {
         resolved.custom_decode.resident_eligible = &muse_glimmer_mcu_resident_eligible;
         if (tp_active) {
             resolved.custom_decode.tp_whole_program_dispatch =
                 &muse_glimmer_tp_whole_program_dispatch;
         }
+        resolved.custom_decode.release_resident = &muse_glimmer_release_resident_opaque;
     }
     resolved.custom_decode.dflash2_adaptive_profile = muse_glimmer_dflash2_adaptive_profile();
     resolved.gdn_key_heads = 0u;
@@ -135,6 +156,9 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.stop_tokens = config.stop_tokens;
     auto state_ref = std::static_pointer_cast<DirectModelState>(resolved.direct_forward.state);
     definition.post_create = [state_ref = std::move(state_ref)](::shelf::runtime::Executor& ex) -> Status {
+        if (state_ref) {
+            ex.custom_decode_cache = state_ref.get();
+        }
         if (!state_ref || !muse_glimmer_sparse_env_enabled() ||
             state_ref->num_global_layers == 0u || state_ref->head_dim != 128u ||
             ex.backing_arena == nullptr || ex.kv_pool == nullptr || ex.sequence_pool == nullptr) {

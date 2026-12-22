@@ -10,10 +10,10 @@
 | --- | --- | --- |
 | 文書のみ | 相対リンクと見出しへのリンクを確認し、オプション・環境変数・スクリプトのパスを実装と照合する。`git diff --check` で空白の不備を調べる | 変更したコマンドを実行し、手順を再現する |
 | CPU 側の処理（CLI・スケジューラー・サーバー・量子化器など） | Release ビルドで警告を増やさず、必須の CPU テストと関連する Python テストを通す。CLI 変更時は[オプション表を同期する](#5-検証時の注意点) | 境界処理や状態遷移にはサニタイザーを使う。サーバー変更時は `tests/server/run_server_regression.py` で回帰を調べる |
-| GPU カーネル・GPU を使う量子化処理 | Release ビルドで警告を増やさず、カーネルの資源・静的 ISA 検査（スピル 0・Waterfall 0）と[必須テスト一式](testing.md#required-acceptance)を通す | `tools/analyze_kernel_isa.py`（`loop` / `trace`）と `rocprofv3` で律速箇所・ISA 証跡を確認し、実モデルで KLD と出力 ID を確認する |
-| GPU-MCU・協調カーネル | GPU の必須項目に加え、[CPU での事前検査](testing.md#gpu-mcu-の完全-cpu-事前防御ゲート)を通し、[上流実装規約](#gpu-mcu-と-aql-の上流実装規約)を守る。協調カーネルや常駐 AQL を使う新規 GPU テストに `RESOURCE_LOCK qwen4_megakernel` を設定する | サニタイザーで検査し、形式検証の対象を変更した場合は Lean 4 で証明を再確認する |
-| 投機デコード | GPU の必須項目に加え、ロールバックと状態の整合性を検証する | 実モデルで受理数、出力 ID、KLD、終了時のリソース使用数を確認する |
-| 新規モデルファミリー対応 | GPU・CPU 側の必須項目に加え、[新規モデルファミリー対応時の必須対応範囲](#6-新規モデルファミリー対応時の必須対応範囲)の全必須項目（モデル機能に応じた条件付き必須を含む）を通す | 次段最適化の候補を整理し、計測条件と既定ポリシーの採否根拠を記録する |
+| GPU カーネル・GPU を使う量子化処理 | Release ビルドで警告を増やさず、カーネルの資源・静的 ISA 検査（スピル 0・Waterfall 0）と[必須テスト一式](testing.md#required-acceptance)を通す | `tools/analyze_kernel_isa.py`（`loop` / `trace` / `diff`）で GPU 投入前に方向・ボトルネック変化を確認し（採否は実機 ABBA）、`rocprofv3` と実モデルで KLD と出力 ID を確認する |
+| GPU-MCU・協調カーネル | GPU の必須項目に加え、着工前に `tools/perf_model/roi_oracle.py` で MCU 天井 ROI を確認する（`LOW_ROI` 時は別目的を設計メモに明記）。さらに[CPU での事前検査](testing.md#gpu-mcu-の完全-cpu-事前防御ゲート)を通し、[上流実装規約](#gpu-mcu-と-aql-の上流実装規約)を守る。協調カーネルや常駐 AQL を使う新規 GPU テストに `RESOURCE_LOCK qwen4_megakernel` を設定する | サニタイザーで検査し、形式検証の対象を変更した場合は Lean 4 で証明を再確認する |
+| 投機デコード | GPU の必須項目に加え、ロールバックと状態の整合性を検証する | `tools/perf_model/roi_oracle.py --model-dir` で `VerifyBudget` 初期値と `session_pool_slots` 超過崖を事前確認し、実モデルで受理数、出力 ID、KLD、終了時のリソース使用数を確認する |
+| 新規モデルファミリー対応 | GPU・CPU 側の必須項目に加え、初期対応計画時に `tools/perf_model/roi_oracle.py --model-dir` で理論ベースラインと `VerifyBudget` 初期値を算出する（実測が理論比 -15% 超なら融合落ち・非最適経路を調査）。さらに[新規モデルファミリー対応時の必須対応範囲](#6-新規モデルファミリー対応時の必須対応範囲)の全必須項目（モデル機能に応じた条件付き必須を含む）を通す | 次段最適化の候補を整理し、計測条件と既定ポリシーの採否根拠を記録する |
 
 文書だけの変更にビルドや GPU テストは不要である。必須テストの失敗を隠すために、しきい値を緩めたりテストをスキップしたりしてはならない。
 
@@ -22,6 +22,22 @@ Verify / AllReduce / Megakernel / KV / Prefix Cache の最適化後は、[既定
 ## 2. CPU から始める検証手順
 
 コード、カーネル、AQL・GPU-MCU、テストを変更した場合は、**GPU テストを 1 本も実行する前に**、必ず CPU 上で Release ビルド（警告を増やさないこと）、カーネルの資源検査、GPU-MCU・協調カーネルの静的検査、CPU テスト、関連する Python テストをすべて通す（該当する場合はサニタイザーと Lean 4 の検証も先に済ませる）。リポジトリのルートから、変更内容に該当する手順を次の順序で実行する。
+
+### 着工前の事前診断（Gate 0）
+
+新規モデルファミリー対応、GPU-MCU / 協調カーネルの新規導入、投機デコードの予算設計に着手する前に、CPU 上で `tools/perf_model/roi_oracle.py` を実行して ROI・`VerifyBudget` 初期値・理論ベースラインを算出する。実測済みハードウェアプロファイル（`tools/perf_model/profiles/r9700_gfx1201.json`）と `config.json` / `safetensors` JSON ヘッダのみを参照し（重み本体は読み込まない）、モデル固有のフィッティングなしで数秒以内に完了する。
+
+```bash
+python3 tools/perf_model/roi_oracle.py \
+  --model-dir path/to/model_dir \
+  --drafter-dir path/to/drafter_dir \
+  --tp 1 \
+  --candidate-budget 30
+```
+
+- **GPU-MCU の Go / No-Go 判定**: `gpu_mcu_ceiling.roi_verdict` が `LOW_ROI` の場合、スループット向上目的だけの GPU-MCU 導入は原則見送る。レイテンシ安定化や Sampling 経路の Eager 解消など別の目的で着工する場合は、その理由を設計メモに明記する。
+- **逆方向の実装バグ検出**: 実装後の実測 AR スループットが `roi_oracle.py --model-dir` の理論ベースラインを **15% 超下回る** 場合は、融合落ち、不要なホスト同期、想定外の Eager フォールバック、あるいは TP 間の同期偏りがないか調査する。
+- **事前凍結（Prospective Freeze）規約**: 予測モデル自体の精度検証やプロファイル更新を行う際は、採点・実機計測の前に予測結果 JSON を出力して凍結し、その SHA-256 を記録してから実測値と照合する。
 
 ### Release ビルド
 
@@ -49,14 +65,22 @@ python3 tools/check_kernel_spills.py --build-dir build
 python3 tools/analyze_kernel_isa.py resources --build-dir build --sort waterfall --fail-on-waterfall
 ```
 
-`--filter '<正規表現>'` で変更対象のカーネル群に絞り込める。`--fail-on-waterfall` は表示件数を制限しても対象全体で判定し、検出時は非ゼロで終了する。`gfx1200` 用のビルドでは ISA と MCU の検査に `--arch gfx1200` を指定する。単一の `.hip.o` や実行ファイル、`.hsaco` を直接渡すこともできる。ツール自体の回帰確認は `pytest tests/python/test_analyze_kernel_isa.py` で行う。
+`--filter '<正規表現>'` で変更対象のカーネル群に絞り込める。`--fail-on-waterfall` は表示件数を制限しても対象全体で判定し、検出時は非ゼロで終了する。`gfx1200` 用のビルドでは ISA と MCU の検査に `--arch gfx1200` を指定する。単一の `.hip.o` や実行ファイル、`.hsaco` を直接渡すこともできる。ツール自体の回帰確認は `pytest tests/python/test_analyze_kernel_isa.py tests/python/test_analyze_kernel_isa_predict.py` で行う。
+
+カーネルの書き換え前後で GPU 投入前に方向とボトルネック変化を確認する場合は、`predict` / `diff` サブコマンド（非ブロッキングのスクリーニング）を併用できる。永続アトミックスピンループやレジスタスピルを含むカーネルは `REFUSED` となる。
+
+```bash
+python3 tools/analyze_kernel_isa.py predict path/to/kernel.hip.o --kernel '<pattern>' --grid 2048 --block 256 --show-phases
+python3 tools/analyze_kernel_isa.py diff --ref path/to/ref.hip.o::<kernel> --cand path/to/cand.hip.o::<kernel> --grid 2048 --block 256
+```
 
 ### GPU-MCU・協調カーネルの静的検査
 
-同時に常駐できる CTA 数、VGPR の使用量、非一様なバリアの有無、ポーリングループからの脱出経路を調べる。`--build-dir` ではビルド成果物を、`--binary` ではリンク済み実行ファイル内の HSACO を検査する。両オプションは別々に指定する。以下は `gfx1201` 用である。`gfx1200` 単独のビルドを手動で検査する場合は、どちらのコマンドにも `--arch gfx1200` を追加する。CTest では埋め込みイメージと同じアーキテクチャを自動で指定する。
+同時に常駐できる CTA 数、VGPR の使用量、非一様なバリアの有無、ポーリングループからの脱出経路を調べる。`--build-dir` ではビルド成果物を、`--binary` ではリンク済み実行ファイル内の HSACO を検査する。両オプションは別々に指定する。Mistral 5 の 8 本の HSACO は `shelf-compute` に埋め込まれる。P2P カーネルは逆アセンブルした関数名でも識別し、埋め込み時にファイル名が失われても `global_inv` の DEVICE への降格を検出する。以下は `gfx1201` 用である。`gfx1200` 単独のビルドを手動で検査する場合は、どちらのコマンドにも `--arch gfx1200` を追加する。CTest では埋め込みイメージと同じアーキテクチャを自動で指定する。
 
 ```bash
 python3 scripts/check_mcu_hsaco_static_safety.py --build-dir build
+python3 scripts/check_mcu_hsaco_static_safety.py --binary build/shelf-compute
 python3 scripts/check_mcu_hsaco_static_safety.py --binary build/shelf-bench
 pytest -v tests/python/test_check_mcu_hsaco_static_safety.py
 ```
@@ -125,7 +149,7 @@ CTEST_PARALLEL_LEVEL=1 python3 tests/run_required_acceptance.py --build-dir buil
 
 ### カーネル最適化の前後
 
-プロファイル駆動の最適化と ISA 証跡の確認は、`rocprofv3` と `tools/analyze_kernel_isa.py`（`trace` / `loop` / `resources`）を組み合わせて進める。
+プロファイル駆動の最適化と ISA 証跡の確認は、`rocprofv3` と `tools/analyze_kernel_isa.py`（`trace` / `loop` / `resources` / `predict` / `diff`）を組み合わせて進める。
 
 1. **実行トレース集計とアイドルギャップ分析（`trace`）**: 着手前に `rocprofv3 --kernel-trace --output-format csv` で取得したトレースへ `analyze_kernel_isa.py trace` を適用し、定常実行窓におけるカーネル別の実行時間・占有率（share）・起動回数およびディスパッチ間のアイドルギャップ（launch 隙間）上位ペアを特定する。
 
@@ -133,10 +157,11 @@ CTEST_PARALLEL_LEVEL=1 python3 tests/run_required_acceptance.py --build-dir buil
 python3 tools/analyze_kernel_isa.py trace path/to/kernel_trace.csv --split-gap-ms 0.4 --burst -1 --top 30 --top-gaps 15
 ```
 
-2. **ホットループの静的 ISA 診断（`loop`）**: 対象カーネルについて、転送バイト数と実行時間から実効帯域を見積もり[律速の分類](kernel_optimization_and_fusion.md#2-律速の-4-分類)を確定したうえで、`analyze_kernel_isa.py loop` により内側 K ループの WMMA 密度および VALU / LDS / VMEM / WAIT / BAR 比率を抽出する。最適化の前後で同じコマンドを実行し、命令構成の変化と `resources` の VGPR・LDS・占有率・Waterfall = 0 を突き合わせる。
+2. **ホットループの静的 ISA 診断（`loop`）と前後比較スクリーニング（`predict` / `diff`）**: 対象カーネルについて、転送バイト数と実行時間から実効帯域を見積もり[律速の分類](kernel_optimization_and_fusion.md#2-律速の-4-分類)を確定したうえで、`analyze_kernel_isa.py loop` により内側 K ループの WMMA 密度および VALU / LDS / VMEM / WAIT / BAR 比率を抽出する。最適化の前後で同じコマンドおよび `analyze_kernel_isa.py diff`（必要に応じて `--l2-reuse-ratio` を指定）を実行し、命令構成・支配ボトルネックの変化と `resources` の VGPR・LDS・占有率・Waterfall = 0 を突き合わせる。`diff` は方向確認用の非ブロッキング指標であり、スピンループやレジスタスピルがある場合は `REFUSED` を返す。
 
 ```bash
 python3 tools/analyze_kernel_isa.py loop --build-dir build --kernel '<pattern>'
+python3 tools/analyze_kernel_isa.py diff --ref path/to/ref.hip.o::<kernel> --cand path/to/cand.hip.o::<kernel> --grid 2048 --block 256
 ```
 
 WMMA 以外のループ（要素演算・結合・正規化など）を診断する場合は `--anchor '<命令パターン>'` を指定する。`--all-loops` でそのパターンを含む最内ループをすべて表示できる。なお、メモリ帯域律速のカーネルでは占有率を下げる二重バッファリングや空データへの無条件展開が逆効果になりやすいため、静的 ISA 指標だけで採否を決めず、[正しさと性能の検証手順](kernel_optimization_and_fusion.md#5--検証ゲート)に従って実モデルの交互計測と `trace` で効果を確かめる。
@@ -174,6 +199,8 @@ GPU-MCU や生 AQL の変更では、実機ハングを未然に防ぐため次�
 - **GPU の負荷実行中は SMU メトリクスを取得しない。** `rocm-smi`、`amd-smi metric`、`gpu_metrics` の読み出しで異常終了するおそれがある。温度は負荷をかける直前と直後だけ `amd-smi metric -t` で確認する。[監視上の制約](testing.md#gpu-負荷をかけている間の監視制約)を参照する。
 - **CLI の自動生成部分は手で編集しない。** オプション変更後は `python3 tools/gen_cli_docs.py --build-dir build` で表を再生成し、同じコマンドに `--check` を付けて確認する。`test_cli_docs_sync` は C++ 側を検査する。[オプション表の同期](testing.md#cli-option-表の同期)を参照する。
 - **診断時の実行時間を性能比較に使わない。** `SHELF_OP_DUMP=1` や `SHELF_POISON_WORKSPACE_7F=1` は診断用である。マイクロベンチマークでは L3 キャッシュの再利用で順位が逆転する場合もあるため、[実モデルでの交互測定](kernel_optimization_and_fusion.md#時間計測の禁則)で採否を判断する。
+- **静的予測の速度比を最終採否や公開性能値に使わない。** `tools/analyze_kernel_isa.py diff` の予測倍率 `S = T_ref / T_cand` や `tools/perf_model/roi_oracle.py` の理論値は GPU 投入前の方向確認・ROI 判定用であり、変更の最終採否や [docs/perf/current.md](../perf/current.md) への記載には必ず実モデルの ABBA 計測を用いる。
+- **ハードウェア校正プロファイルの再取得トリガー。** `tools/perf_model/profiles/r9700_gfx1201.json` は通常変更のたびに再計測しない。`tools/perf_model/calibrate.py`（`calibrate_r9700.hip`）による再校正は、① 新規 GPU SKU の追加、② ROCm メジャーバージョンの更新、③ コア量子化・WMMA プリミティブの刷新、のいずれかに該当する場合にのみ実施する。
 
 ## 6. 新規モデルファミリー対応時の必須対応範囲
 
@@ -211,7 +238,7 @@ GPU-MCU や生 AQL の変更では、実機ハングを未然に防ぐため次�
 - **投機デコード（MTP / DFlash2 / DFly2）**:
   - 検証および全状態（KV / GDN / GDP / PLE）のロールバックで AR 基準と完全一致させる。
   - Verify 側も融合／永続 MK に対応し、`ms/round` と受理長 $\tau$（`accepted`・`tok/round`）を計測する。
-  - 並列実行時の `verify_budget` 動的制御（高並列での自動縮退・Auto-AR 退避を含む）を実装し、`c=8..16+` 等で投機 ON が AR を下回る逆転を防ぐ（[default_policies.md](default_policies.md#自動予算の適用条件)）。
+  - 並列実行時の `verify_budget` 動的制御（高並列での自動縮退・Auto-AR 退避を含む）を実装し、`c=8..16+` 等で投機 ON が AR を下回る逆転を防ぐ（初期値と `session_pool_slots` 超過崖は[着工前の事前診断（Gate 0）](#着工前の事前診断gate-0)の `roi_oracle.py` で事前見積もりし、確定値は[default_policies.md](default_policies.md#自動予算の適用条件)へ反映する）。
   - **ドラフター KV は `FP8`（`FP8_E4M3`）を標準とする**: 主層は `rotg4`（`k4v4` / `k5v4`）＋`fp8` / `bf16` を必須とする一方、通常の 1 層 MTP・多層 DFlash2 / DFly2 ドラフターの KV キャッシュは **`FP8`（`FP8_E4M3`）を標準**とし、`--kv-cache-dtype auto` で主層 `rotg4` を選択した際はドラフター `fp8` と自動組合せする（独立小型 LLM ドラフター等の例外を除きドラフターの `rotg4` 化は不要とし、受理長 $\tau$ の維持とロールバック簡潔性を優先する。[default_policies.md](default_policies.md#5-サーバーと計算プロセスの既定値)）。
 - **Vision**:
   - 画像エンコーダおよびプロジェクタの実画像 E2E パリティとサーバー経由の画像入力に対応する（VRAM 制約に応じて CPU ViT オフロードを含める）。
@@ -220,6 +247,6 @@ GPU-MCU や生 AQL の変更では、実機ハングを未然に防ぐため次�
 
 ### 3. 次段最適化（初期対応のブロッカーにしない）
 
-- GPU-MCU / 生 AQL 自律バースト（導入時は [Lean 4 形式検証](gpu_mcu_formal_verification.md)と [HSACO 静的安全性ゲート](testing.md#gpu-mcu-の完全-cpu-事前防御ゲート)の通過が必須）
+- GPU-MCU / 生 AQL 自律バースト（着工前に[着工前の事前診断（Gate 0）](#着工前の事前診断gate-0)の `roi_oracle.py` で天井 ROI を確認し、導入時は [Lean 4 形式検証](gpu_mcu_formal_verification.md)と [HSACO 静的安全性ゲート](testing.md#gpu-mcu-の完全-cpu-事前防御ゲート)の通過が必須）
 - Prefill Sequence Parallelism
 - `c=32` 以上の高並列拡張など

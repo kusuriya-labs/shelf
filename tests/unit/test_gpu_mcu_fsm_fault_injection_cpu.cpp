@@ -690,8 +690,17 @@ void test_historical_7349bbb3_missing_worker_barrier_and_56a1e9d4_epoch_reset(
                   "hist_7349bbb3: shutdown(nullptr) without worker barrier fails");
         ctx.check(rt.worker_barrier_calls.load() == 0u,
                   "hist_7349bbb3: worker barrier skipped when workers==nullptr");
-        ctx.check(rt.tracker.premature_free_violations.load() >= 1u,
-                  "hist_7349bbb3: MemoryLivenessTracker catches premature free before worker barrier");
+        ctx.check(fsm.poisoned() && fsm.stop_failed() && fsm.valid() &&
+                  !fsm.shutdown(rt.fake_workers()).ok() && !fsm.request_run().ok(),
+                  "hist_7349bbb3: missing worker barrier retains poisoned state");
+        ctx.check(rt.tracker.premature_free_violations.load() == 0u &&
+                  rt.tracker.free_state_calls.load() == 0u &&
+                  rt.tracker.shutdown_control_calls.load() == 0u,
+                  "hist_7349bbb3: no release attempted before worker barrier");
+        auto incomplete = rt.make_ops();
+        incomplete.drain_workers = nullptr;
+        ctx.check(!mcu::GpuMcuFsm::create_with_ops(0, true, incomplete).ok(),
+                  "hist_7349bbb3: missing worker drain callback rejected");
         rt.teardown_for_test();
     }
 

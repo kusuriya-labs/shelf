@@ -94,6 +94,7 @@ void print_usage(FILE* f, bool all = false) {
         {"--prefix-cache-save-interval N", "checkpoint interval, multiple of 16 (default 4096)", shelf::app::CliHelpTier::Advanced},
         {"--prefix-cache-max-entries N", "maximum host checkpoints (default 128)", shelf::app::CliHelpTier::Advanced},
         {"--resolve-parallel", "print resolved TP JSON and exit", shelf::app::CliHelpTier::Advanced},
+        {"--mistral5-mcu MODE", "off|on|auto GPU-MCU v2 non-coop AQL control plane (default auto=off)", shelf::app::CliHelpTier::Advanced},
         {"--dump-logits PATH", "dump final float32 logits binary to PATH", shelf::app::CliHelpTier::Debug},
     };
     std::fprintf(f, "usage: shelf-compute mistral5 [serve] --model-dir DIR [options]\n\n");
@@ -309,7 +310,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
     bool shutdown_requested = false;
     ServeFatalState fatal_state;
     auto observe_fatal = [&](const Status& status = Status::make_ok()) {
-        return fatal_state.observe(status, exec.p2p_aborted());
+        return fatal_state.observe(status, exec.p2p_aborted(), exec.mcu_poisoned());
     };
 
     shelf::app::ScopedNonBlockingStdin io_guard(STDIN_FILENO);
@@ -353,6 +354,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             {"spec_mode", mtp_on ? "mtp" : "off"},
             {"spec_drafts", mtp_d},
             {"ngram_enabled", false},
+            {"mistral5_mcu", exec.mcu_v2_enabled()},
             {"reasoning_effort", Json::array({"low", "high", "max"})},
         };
     };
@@ -433,6 +435,21 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             {"p2p_enabled", exec.residency().p2p_enabled},
             {"graph_enabled", exec.residency().graph_enabled},
             {"mk_enabled", exec.residency().mk_enabled},
+            {"mistral5_mcu_enabled", exec.mcu_v2_enabled()},
+            {"mistral5_mcu_stats", {
+                {"epochs", exec.mcu_v2_stats().epochs},
+                {"burst_steps", exec.mcu_v2_stats().burst_steps},
+                {"mtp_epochs", exec.mcu_v2_stats().mtp_epochs},
+                {"mtp_rounds", exec.mcu_v2_stats().mtp_rounds},
+                {"sampling_epochs", exec.mcu_v2_stats().sampling_epochs},
+                {"kicks", exec.mcu_v2_stats().kicks},
+                {"plan_builds", exec.mcu_v2_stats().plan_builds},
+                {"plan_hits", exec.mcu_v2_stats().plan_hits},
+                {"fallbacks", exec.mcu_v2_stats().fallbacks},
+                {"active_variants", exec.mcu_v2_stats().active_variants},
+                {"vram_bytes_per_rank", exec.mcu_v2_stats().vram_bytes_per_rank},
+                {"shared_wgp", exec.mcu_v2_stats().shared_wgp},
+            }},
             {"graph_captures", exec.graph_cache().captures()},
             {"graph_replays", exec.graph_cache().replays()},
             {"graph_fallbacks", exec.graph_cache().fallbacks()},
@@ -815,15 +832,23 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             std::vector<std::int32_t> emitted;
             Status step_st = Status::make_ok();
             auto rr_step = exec.speculative_decode_round(
-                ar.cur_tok, ar.remaining(), ar.post.resolve(ar.req.sampling), ar.sample_idx, ar.context());
+                ar.cur_tok, ar.remaining(), ar.post.resolve(ar.req.sampling), ar.sample_idx,
+                ar.context(), ar.req.ignore_eos, queued.empty());
             if (!rr_step.ok()) {
                 step_st = rr_step.status();
             } else {
                 const auto& sr = rr_step.value();
                 if (exec.mtp_enabled()) {
-                    ar.mtp_stats.record_round(
-                        sr.planned_k, sr.drafted, sr.accepted,
-                        static_cast<std::uint32_t>(sr.emitted_tokens.size()), sr.early_stopped);
+                    if (!sr.round_summaries.empty()) {
+                        for (const auto& rs : sr.round_summaries) {
+                            ar.mtp_stats.record_round(
+                                rs.planned_k, rs.drafted, rs.accepted, rs.emitted_n, rs.early_stopped);
+                        }
+                    } else {
+                        ar.mtp_stats.record_round(
+                            sr.planned_k, sr.drafted, sr.accepted,
+                            static_cast<std::uint32_t>(sr.emitted_tokens.size()), sr.early_stopped);
+                    }
                 }
                 emitted = sr.emitted_tokens;
             }
@@ -864,12 +889,13 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
         for (const auto& ar : active) {
             if (ar.waiting) continue;
             lanes.push_back({ar.slot_id, ar.cur_tok, ar.remaining(), ar.post.resolve(ar.req.sampling),
-                             ar.sample_idx, ar.context()});
+                             ar.sample_idx, ar.context(), ar.req.ignore_eos});
         }
+        const bool allow_batch_burst = queued.empty();
         const auto d_t0 = std::chrono::steady_clock::now();
         auto step_r = exec.mtp_enabled()
-            ? exec.batched_speculative_decode_round(lanes)
-            : exec.batched_ar_decode_step(lanes);
+            ? exec.batched_speculative_decode_round(lanes, allow_batch_burst)
+            : exec.batched_ar_decode_step(lanes, allow_batch_burst);
         const auto d_t1 = std::chrono::steady_clock::now();
         const double step_ms = std::chrono::duration<double, std::milli>(d_t1 - d_t0).count();
         if (!step_r.ok()) {
@@ -898,9 +924,16 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             const auto& out = outs[idx++];
             ar.decode_ms += step_ms;
             if (exec.mtp_enabled()) {
-                ar.mtp_stats.record_round(
-                    out.planned_k, out.drafted, out.accepted,
-                    static_cast<std::uint32_t>(out.emitted_tokens.size()), out.early_stopped);
+                if (!out.round_summaries.empty()) {
+                    for (const auto& rs : out.round_summaries) {
+                        ar.mtp_stats.record_round(
+                            rs.planned_k, rs.drafted, rs.accepted, rs.emitted_n, rs.early_stopped);
+                    }
+                } else {
+                    ar.mtp_stats.record_round(
+                        out.planned_k, out.drafted, out.accepted,
+                        static_cast<std::uint32_t>(out.emitted_tokens.size()), out.early_stopped);
+                }
             }
             std::string finish_reason;
             for (const std::int32_t tok : out.emitted_tokens) {
@@ -982,6 +1015,7 @@ int compute(int argc, char** argv) {
     std::string mtp_kv_dtype = "auto";
     std::string dcp_arg = "auto";
     std::string dyn_k_arg = "auto";
+    std::string mcu_arg = "auto";
     shelf::models::MtpMode mtp_mode = shelf::models::MtpMode::Auto;
     std::int32_t mtp_drafts = -1;
     bool mtp_drafts_explicit = false;
@@ -1062,6 +1096,10 @@ int compute(int argc, char** argv) {
             const char* v = need("--dcp");
             if (v == nullptr) return 2;
             dcp_arg = v;
+        } else if (arg == "--mistral5-mcu") {
+            const char* v = need("--mistral5-mcu");
+            if (v == nullptr) return 2;
+            mcu_arg = v;
 
         } else if (arg == "--mtp") {
             mtp_mode = shelf::models::MtpMode::ForceOn;
@@ -1300,6 +1338,11 @@ int compute(int argc, char** argv) {
         std::fprintf(stderr, "%s\n", dyn_k_res.status().message().c_str());
         return 2;
     }
+    auto mcu_res = mcu_v2::parse_mistral5_mcu_mode(mcu_arg);
+    if (!mcu_res.ok()) {
+        std::fprintf(stderr, "%s\n", mcu_res.status().message().c_str());
+        return 2;
+    }
     ResidencyOptions ropts{};
     ropts.devices = devices;
     ropts.max_seq_len = max_seq_len;
@@ -1311,6 +1354,7 @@ int compute(int argc, char** argv) {
     ropts.kv_cache_spec = kv_spec;
     ropts.enable_mtp = (mtp_mode != shelf::models::MtpMode::ForceOff && mtp_drafts != 0);
     ropts.dcp_mode = dcp_mode_res.value();
+    ropts.mcu_mode = mcu_res.value();
 
     auto res = Residency::load(model_dir, ropts);
     if (!res.ok()) {
@@ -1327,12 +1371,31 @@ int compute(int argc, char** argv) {
     exec->set_verify_budget(verify_budget, budget_policy);
 
     auto finish = [&](int rc) {
-        if (rc == kFatalServeExit || exec->p2p_aborted()) {
-            std::fprintf(stderr, "mistral5: fatal P2P abort; skipping blocking GPU cleanup\n");
+        if (rc == kFatalServeExit || exec->p2p_aborted() || exec->mcu_poisoned()) {
+            std::fprintf(stderr, "mistral5: fatal MCU or P2P abort; skipping blocking GPU cleanup\n");
             std::cout.flush();
             std::cerr.flush();
             std::fflush(nullptr);
             std::_Exit(1);
+        }
+        if (exec->mcu_v2_enabled()) {
+            const auto ms = exec->mcu_v2_stats();
+            std::fprintf(stderr,
+                         "MISTRAL5_MCU_V2_STATS epochs=%llu burst_steps=%llu mtp_epochs=%llu "
+                         "mtp_rounds=%llu sampling_epochs=%llu kicks=%llu "
+                         "plan_builds=%llu plan_hits=%llu fallbacks=%llu variants=%u vram_mib=%.2f shared_wgp=%d\n",
+                         static_cast<unsigned long long>(ms.epochs),
+                         static_cast<unsigned long long>(ms.burst_steps),
+                         static_cast<unsigned long long>(ms.mtp_epochs),
+                         static_cast<unsigned long long>(ms.mtp_rounds),
+                         static_cast<unsigned long long>(ms.sampling_epochs),
+                         static_cast<unsigned long long>(ms.kicks),
+                         static_cast<unsigned long long>(ms.plan_builds),
+                         static_cast<unsigned long long>(ms.plan_hits),
+                         static_cast<unsigned long long>(ms.fallbacks),
+                         ms.active_variants,
+                         static_cast<double>(ms.vram_bytes_per_rank) / (1024.0 * 1024.0),
+                         ms.shared_wgp ? 1 : 0);
         }
         const Status st = exec->shutdown();
         if (!st.ok()) {
@@ -1387,7 +1450,8 @@ int compute(int argc, char** argv) {
         bool hit_eos = (cur_tok == kMistral5EosTokenId);
         while (!hit_eos && generated.size() < new_tokens) {
             const std::uint32_t rem = new_tokens - static_cast<std::uint32_t>(generated.size());
-            auto step_r = exec->speculative_decode_round(cur_tok, rem, sc, sample_idx, {generated});
+            auto step_r = exec->speculative_decode_round(
+                cur_tok, rem, sc, sample_idx, {generated}, false, true);
             if (!step_r.ok()) {
                 std::fprintf(stderr, "%s\n", step_r.status().message().c_str());
                 return finish(1);

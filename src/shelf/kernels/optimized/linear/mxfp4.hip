@@ -1,4 +1,5 @@
 #include <shelf/kernels/optimized/linear/mxfp4.h>
+#include <shelf/components/gpu_mcu/infrastructure/launch_recorder.h>
 #include <shelf/kernels/optimized/detail/lds_barrier_device.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
 #include <shelf/core/memory/types.h>
@@ -8,8 +9,13 @@
 #include <cstdint>
 
 namespace shelf::kernel {
+#if defined(SHELF_GPU_MCU_HSACO)
+namespace m5_mxfp4_hsaco {
+#endif
 
+#if !defined(SHELF_GPU_MCU_HSACO)
 namespace {
+#endif
 
 using int32x2_t = int32_t __attribute__((ext_vector_type(2)));
 using float8_t = float __attribute__((ext_vector_type(8)));
@@ -988,7 +994,9 @@ hipError_t launch_prefill_2d(const LaunchArgs& a, hipStream_t stream) {
     return hipGetLastError();
 }
 
-}  // namespace
+#if !defined(SHELF_GPU_MCU_HSACO)
+}
+#endif
 
 bool mxfp4_splitk_supported(uint32_t rows, uint32_t out_features, uint32_t k_padded) {
     return rows >= 1u && rows <= kMxfp4GemmSplitKMaxRows && out_features != 0u &&
@@ -1100,6 +1108,7 @@ hipError_t launch_gemm_mxfp4_w4a8_splitk(
     return launch_splitk<2, 8>(a, stream);
 }
 
+#if !defined(SHELF_GPU_MCU_HSACO)
 hipError_t launch_gemm_mxfp4_w4a8_auto(
     const Mxfp4GemmConfig& config,
     const uint8_t* weight_codes,
@@ -1130,6 +1139,7 @@ hipError_t launch_gemm_mxfp4_w4a8_auto(
         weight_scale_stride_bytes, activation_code_stride_bytes, activation_scale_stride_bytes,
         output_row_stride, stream);
 }
+#endif
 
 hipError_t launch_gemm_mxfp4_w4a8_grouped_split(
     const uint8_t* weight_codes,
@@ -1189,15 +1199,14 @@ hipError_t launch_gemm_mxfp4_w4a8_grouped_split(
             activation_scale_stride_bytes, output_row_stride, group_expert, group_rows, \
             group_row_base, group_count
     if (weight_ref != nullptr)
-        gemm_mxfp4_w4a8_grouped_kernel<true>
-            <<<grid, kThreadsPerBlock, 0, stream>>>(MXFP4_GROUPED_ARGS);
+        SHELF_M5_TRIPLE_LAUNCH((gemm_mxfp4_w4a8_grouped_kernel<true>), grid, kThreadsPerBlock, 0, stream, MXFP4_GROUPED_ARGS);
     else
-        gemm_mxfp4_w4a8_grouped_kernel<false>
-            <<<grid, kThreadsPerBlock, 0, stream>>>(MXFP4_GROUPED_ARGS);
+        SHELF_M5_TRIPLE_LAUNCH((gemm_mxfp4_w4a8_grouped_kernel<false>), grid, kThreadsPerBlock, 0, stream, MXFP4_GROUPED_ARGS);
     #undef MXFP4_GROUPED_ARGS
     return hipGetLastError();
 }
 
+#if !defined(SHELF_GPU_MCU_HSACO)
 hipError_t launch_gemm_mxfp4_w4a8_grouped(
     const uint8_t* weight_codes,
     const uint8_t* weight_scales,
@@ -1227,8 +1236,12 @@ hipError_t launch_gemm_mxfp4_w4a8_grouped(
         activation_code_stride_bytes, activation_scale_stride_bytes, output_row_stride,
         group_expert, group_rows, nullptr, group_count, group_capacity, stream);
 }
+#endif
 
 #undef MXFP4_ARGS
 #undef MXFP4_ZERO8
 
+#if defined(SHELF_GPU_MCU_HSACO)
+}
+#endif
 }  // namespace shelf::kernel
