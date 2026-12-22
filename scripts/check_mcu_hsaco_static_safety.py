@@ -1397,8 +1397,10 @@ def check_p2p_memory_scope_isa(
 
     if guarded and not signal_only and not has_poll:
         violations.append(f"{func_name}: [S1] 監視付き待機ループがありません")
-    is_pure_p2p_sys = any(label.endswith(p) for p in PURE_P2P_SYS_LABELS) or any(
-        tok in func_name for tok in PURE_P2P_SYS_FUNC_TOKENS
+    is_pure_p2p_sys = (
+        "mistral5_p2p_" in func_name
+        or any(label.endswith(p) for p in PURE_P2P_SYS_LABELS)
+        or any(tok in func_name for tok in PURE_P2P_SYS_FUNC_TOKENS)
     )
     if any(token in func_name for token in (
         "tp_add_peers_", "tp_hier_gather4_u4_kernel", "tp_hier_copy_u4_kernel",
@@ -1449,7 +1451,7 @@ def check_p2p_memory_scope_isa(
     )
     if not (
         is_pure_p2p_sys or s1_dedicated_p2p or "p2p_allreduce_mcu" in label or "tp_combine" in label
-        or "shelf_gpu_mcu_p2p_" in func_name or "mistral5_p2p_" in func_name
+        or "shelf_gpu_mcu_p2p_" in func_name
     ):
         return violations
 

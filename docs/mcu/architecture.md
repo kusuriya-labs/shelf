@@ -325,7 +325,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 
 ### 6.2 HSACO 静的埋め込みと `spill=0` 強制
 
-- **ビルド埋め込み（`cmake/gpu_mcu/substrate.cmake`, `cmake/targets.cmake`, `embed.cmake`）**: 合計 **29 個の単独 `.elf.hsaco`**（`shelf_gpu_mcu` の `worker_image.cpp` へモデル非依存／汎用ブロック 15 個＋`p2p_ring_setup.hip` へ `p2p_allreduce_mcu` 1 個、`shelf_qwen4` の `mcu_worker_images.cpp` へ Qwen4 メガカーネル 4 個＋`mcu_batch_mtp.hip` へ `qwen4_batch_mtp_draft` 1 個、`shelf_mistral5_model` の `mcu_v2/worker_images.cpp` へ Mistral 5 8 個）を `-x hip --cuda-device-only --no-gpu-bundle-output -DSHELF_GPU_MCU_HSACO=1 --offload-arch=gfx1201` でビルドし（`micro_fsm` は `-Os`、他は `-O3`）、`alignas(64)` の C++ バイト配列 `.inc` として静的埋め込みする。`*_g124` / `*_g128` の二重 HSACO は動的グリッド対応により一本化済みで、全イメージパスは `build/gpu_mcu_images.txt` へ出力される。
+- **ビルド埋め込み（`cmake/gpu_mcu/substrate.cmake`, `cmake/targets.cmake`, `embed.cmake`）**: 合計 **30 個の単独 `.elf.hsaco`**（`shelf_gpu_mcu` の `worker_image.cpp` へモデル非依存／汎用ブロック 15 個＋`p2p_ring_setup.hip` へ `p2p_allreduce_mcu` 1 個、`shelf_qwen4` の `mcu_worker_images.cpp` へ Qwen4 メガカーネル 4 個＋`mcu_batch_mtp.hip` へ `qwen4_batch_mtp_draft` 1 個、`shelf_mistral5_model` の `mcu_v2/worker_images.cpp` へ Mistral 5 8 個、`shelf_models` の `muse_glimmer/model/mcu_worker_images.cpp` へ MuseGlimmer 1 個）を `-x hip --cuda-device-only --no-gpu-bundle-output -DSHELF_GPU_MCU_HSACO=1 --offload-arch=gfx1201` でビルドし（`micro_fsm` は `-Os`、他は `-O3`）、`alignas(64)` の C++ バイト配列 `.inc` として静的埋め込みする。`*_g124` / `*_g128` の二重 HSACO は動的グリッド対応により一本化済みで、全イメージパスは `build/gpu_mcu_images.txt` へ出力される。
 - **レジスタスピルゼロ検査（`tools/check_kernel_spills.py`）**: 全製品 `.hip.o` および `gpu_mcu_images.txt` の全 `.hsaco` を `llvm-readelf --notes` で解析し、全カーネルについて以下 4 条件を CI / ビルドゲートで強制する。
   - `.vgpr_spill_count == 0`
   - `.sgpr_spill_count == 0`
@@ -359,7 +359,7 @@ GPU-MCU MTP の自律ループをホスト往復ゼロのまま維持しつつ�
 | **P2P 実装** | `src/shelf/components/gpu_mcu/p2p/` (`p2p_ring_setup.hip`, `p2p_allreduce_mcu.hip`) | BAR1 P2P リング構築、ワンショット融合・永続デーモンカーネル |
 | **モデル・推論ランタイム統合** | `src/shelf/models/qwen4/model/` (`mcu_worker_images.cpp`, `mcu_mtp_verify.hip`, `mcu_batch_decode.hip`, `mcu_batch_mtp.hip`, `mcu_tp_p2p.hip`), `src/shelf/engine/serve.hip`, `src/shelf/runtime/continuous_batcher.cpp` | Qwen4 HSACO アクセサ、MTP 自律ループ、Batch Decode、Batch MTP、TP=2 オーバーラップ、`shelf-server` 切替、Banker 予約 |
 | **専用メガカーネル・ABI** | `include/shelf/kernels/arch/mcu_arch_abi.h`, `include/shelf/models/qwen4/kernels/qwen4_35b/` (`megakernel.h`, `mtp_draft_megakernel.h`, `mcu_symbols.h`, `mcu_batch_mtp_abi.h`, `mcu_qwen4_abi.h`), `src/shelf/models/qwen4/kernels/qwen4_35b/` (`detail/mcu_verify_body.h`, `mcu_verify_megakernel.hip`, `mtp_draft_megakernel.hip`, `mcu_batch_decode_megakernel.hip`, `mcu_batch_decode_m16_megakernel.hip`, `mcu_batch_mtp_draft.hip`, `mcu_batch_lm_head.hip`) | Arch / Qwen4 専用シンボル・Batch MTP ABI・動的グリッド Verify / Draft / Batch Decode / Batch MTP / Batch LM Head カーネル群 |
-| **ビルド・検証・形式証明** | `cmake/gpu_mcu/` (`substrate.cmake`, `embed.cmake`), `tools/check_kernel_spills.py`, `scripts/check_mcu_hsaco_static_safety.py`, `tools/check_lean_hygiene.py`, `formal/gpu_mcu/` | 21 HSACO ビルド埋め込み、`spill=0`・静的常駐検査、Lean 4 証明と `shelf-mcu-cert` |
+| **ビルド・検証・形式証明** | `cmake/gpu_mcu/` (`substrate.cmake`, `embed.cmake`), `tools/check_kernel_spills.py`, `scripts/check_mcu_hsaco_static_safety.py`, `tools/check_lean_hygiene.py`, `formal/gpu_mcu/` | HSACO の生成と埋め込み、`spill=0`・静的常駐検査、Lean 4 証明と `shelf-mcu-cert` |
 
 ---
 

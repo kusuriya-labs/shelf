@@ -492,6 +492,23 @@ amdhsa.kernels:
         )
         self.assertEqual(viols_dev, [])
 
+    def test_mistral5_embedded_p2p_rejects_device_invalidation(self):
+        name = "_ZN5shelf8mistral59mcu_hsaco36mistral5_p2p_oneshot_ar2_bf16_kernelEP"
+        for label in ("gpu_mcu_m5_tp.elf.hsaco", "_ZL25shelf_gpu_mcu_m5_tp_hsaco", "embedded_12.elf.hsaco"):
+            for scope in ("SCOPE_DEV", "SCOPE_SYS"):
+                with self.subTest(label=label, scope=scope):
+                    asm = f"""
+0000000000017700 <{name}>:
+    global_inv scope:{scope}
+    s_endpgm
+"""
+                    insns, labels = checker.parse_disassembly(asm)[name]
+                    violations, _, _ = checker.analyze_function_isa(name, insns, labels, label=label)
+                    if scope == "SCOPE_DEV":
+                        self.assertTrue(any("SCOPE_DEV" in v for v in violations), violations)
+                    else:
+                        self.assertEqual(violations, [])
+
     def test_isa_p2p_missing_global_wb_sys_before_flag_barrier_caught_and_fixed_passes(self):
         bad_release = """
 0000000000017700 <mistral5_p2p_oneshot_ar2_bf16_kernel>:

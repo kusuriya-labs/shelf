@@ -53,10 +53,11 @@ python3 tools/analyze_kernel_isa.py resources --build-dir build --sort waterfall
 
 ### GPU-MCU・協調カーネルの静的検査
 
-同時に常駐できる CTA 数、VGPR の使用量、非一様なバリアの有無、ポーリングループからの脱出経路を調べる。`--build-dir` ではビルド成果物を、`--binary` ではリンク済み実行ファイル内の HSACO を検査する。両オプションは別々に指定する。以下は `gfx1201` 用である。`gfx1200` 単独のビルドを手動で検査する場合は、どちらのコマンドにも `--arch gfx1200` を追加する。CTest では埋め込みイメージと同じアーキテクチャを自動で指定する。
+同時に常駐できる CTA 数、VGPR の使用量、非一様なバリアの有無、ポーリングループからの脱出経路を調べる。`--build-dir` ではビルド成果物を、`--binary` ではリンク済み実行ファイル内の HSACO を検査する。両オプションは別々に指定する。Mistral 5 の 8 本の HSACO は `shelf-compute` に埋め込まれる。P2P カーネルは逆アセンブルした関数名でも識別し、埋め込み時にファイル名が失われても `global_inv` の DEVICE への降格を検出する。以下は `gfx1201` 用である。`gfx1200` 単独のビルドを手動で検査する場合は、どちらのコマンドにも `--arch gfx1200` を追加する。CTest では埋め込みイメージと同じアーキテクチャを自動で指定する。
 
 ```bash
 python3 scripts/check_mcu_hsaco_static_safety.py --build-dir build
+python3 scripts/check_mcu_hsaco_static_safety.py --binary build/shelf-compute
 python3 scripts/check_mcu_hsaco_static_safety.py --binary build/shelf-bench
 pytest -v tests/python/test_check_mcu_hsaco_static_safety.py
 ```
