@@ -370,6 +370,8 @@ shelf_add_test(NAME test_muse_glimmer_direct_contract SOURCE unit/test_muse_glim
 shelf_add_test(NAME test_muse_glimmer_vision_cpu SOURCE unit/test_muse_glimmer_vision_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_io)
 target_include_directories(test_muse_glimmer_vision_cpu PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_muse_glimmer_vision_gpu SOURCE unit/test_muse_glimmer_vision_gpu.hip LABELS "gpu1;required" TIMEOUT 180 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_io shelf_gpu)
+shelf_add_test(NAME test_muse_glimmer_verify_megakernel SOURCE unit/test_muse_glimmer_verify_megakernel.hip LABELS "gpu1;required" TIMEOUT 240 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_models shelf_runtime shelf_gpu)
+set_tests_properties(test_muse_glimmer_verify_megakernel PROPERTIES RESOURCE_LOCK qwen4_megakernel)
 add_test(NAME test_muse_glimmer_parity_gpu COMMAND shelf-gpu-test-runner
     --gpu-count 1 --cost-gb 3 --timeout 420 --state-dir "${CMAKE_BINARY_DIR}/gpu-test-state"
     -- python3 "${_SHELF_TESTS_ROOT}/server/test_muse_glimmer_parity_gpu.py")

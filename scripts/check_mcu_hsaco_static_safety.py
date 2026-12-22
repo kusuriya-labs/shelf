@@ -119,6 +119,7 @@ COOP_ELF_SOURCES = (
     "src/shelf/models/hunyuan_dense/kernels/decode.hip",
     "src/shelf/models/qwen35/kernels/megakernel.hip",
     "src/shelf/models/qwen35/kernels/verify_megakernel.hip",
+    "src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip",
     "src/shelf/kernels/fused/moe/persistent_m1.hip",
     "src/shelf/kernels/fused/moe/cpu_doorbell.hip",
     "src/shelf/models/mistral5/kernels/ops.hip",
@@ -437,6 +438,7 @@ def infer_residency_requirement(
         or "hunyuan_persistent_verify_kernel" in kernel_name
         or "gdn_dense_decode_megakernel" in kernel_name
         or "gdn_dense_verify_megakernel" in kernel_name
+        or "muse_glimmer_verify_mk_kernel" in kernel_name
         or "moe_b1_persistent_kernel" in kernel_name
     ):
         return ResidencyRequirement(mode="standalone", required_ctas=128 // scale)

@@ -37,6 +37,8 @@ bool muse_glimmer_mcu_context_eligible(
     std::uint32_t max_visible_tokens,
     bool kv_is_rotg4 = true) noexcept;
 
+Status pause_muse_glimmer_mcu_resident(const DirectModelState& st) noexcept;
+
 Status try_muse_glimmer_mcu(
     const DirectModelState& st,
     const std::int32_t* token_ids,

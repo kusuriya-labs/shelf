@@ -688,6 +688,10 @@ bool muse_glimmer_mcu_context_eligible(
         return false;
     }
     const bool has_verify = (rows > num_requests);
+    if (has_verify && num_requests == 1u &&
+        (rows == kMuseMcuMaxRows || max_visible_tokens > 8192u)) {
+        return false;
+    }
     if (kv_is_rotg4) {
         return true;
     }
@@ -695,6 +699,14 @@ bool muse_glimmer_mcu_context_eligible(
         return max_visible_tokens <= kMuseMcuVerifyMaxVisible;
     }
     return max_visible_tokens <= kMuseMcuDecodeShortMaxVisible;
+}
+
+Status pause_muse_glimmer_mcu_resident(const DirectModelState& st) noexcept {
+    auto* rt_ptr = st.mcu_session.impl.get();
+    if (rt_ptr != nullptr && rt_ptr->initialized) {
+        return rt_ptr->session.stop_resident();
+    }
+    return Status::make_ok();
 }
 
 Status try_muse_glimmer_mcu(
@@ -760,12 +772,13 @@ Status try_muse_glimmer_mcu(
             rkv.page_tokens != 16u ||
             rkv.kv_heads != kMuseMcuKvHeads ||
             rkv.head_dim != kMuseMcuHeadDim ||
+            rkv.format.v_bits != 4u ||
             !sink_ok) {
-            return Status::make_ok();
+            return pause_if_running();
         }
         if (rkv.format.k_bits == 5u) kv_kind = 0u;
         else if (rkv.format.k_bits == 4u) kv_kind = 1u;
-        else return Status::make_ok();
+        else return pause_if_running();
     } else {
         if (ctx.model_state.kv_bf16.k_pool == nullptr ||
             ctx.model_state.kv_bf16.v_pool == nullptr ||
@@ -797,8 +810,9 @@ Status try_muse_glimmer_mcu(
                 swa_view->kv_rotg4.kv_heads != kMuseMcuKvHeads ||
                 swa_view->kv_rotg4.head_dim != kMuseMcuHeadDim ||
                 swa_view->kv_rotg4.format.k_bits != ctx.model_state.kv_rotg4.format.k_bits ||
+                swa_view->kv_rotg4.format.v_bits != 4u ||
                 !swa_sink_ok) {
-                return Status::make_ok();
+                return pause_if_running();
             }
         } else {
             if (swa_view->kv_bf16.k_pool == nullptr ||

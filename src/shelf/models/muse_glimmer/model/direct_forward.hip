@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/inference/execution/direct_ops.h>
+#include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/state/state_spec.h>
 #include <shelf/inference/state/swa_ring_kv_pool.h>
 #include <shelf/kernels/fused/exl3/producer_rotate_rows.h>
@@ -400,25 +401,36 @@ Status run_muse_glimmer_direct(
                         rows, h, h, h, h, st->rms_norm_eps, stream);
                     if (!s.ok()) return s;
 
-                    DirectLinearOptions qkv_opts{};
-                    const std::uint64_t qkv_qbytes = direct_activation_quant_workspace_bytes(qw, rows);
-                    if (qkv_qbytes > 0u) {
-                        auto qws = ws.alloc_bytes(qkv_qbytes);
-                        if (!qws.ok()) return qws.status();
-                        qkv_opts.act_quant_workspace = qws.value();
-                        qkv_opts.act_quant_max_rows = rows;
-                        s = direct_quantize_activation_for_weight(qw, norm_buf, h, qws.value(), rows, rows, stream);
+                    const DirectExl3GroupTarget qkv_targets[4] = {
+                        {&qw, qraw, q},
+                        {&kw, kraw, kv},
+                        {&vw, v, kv},
+                        {&agw, attn_gate, q},
+                    };
+                    auto qkv_grp = direct_exl3_grouped_projections(
+                        norm_buf, h, rows, 4u, qkv_targets, ctx, stream);
+                    if (!qkv_grp.ok()) return qkv_grp.status();
+                    if (!qkv_grp.value()) {
+                        DirectLinearOptions qkv_opts{};
+                        const std::uint64_t qkv_qbytes = direct_activation_quant_workspace_bytes(qw, rows);
+                        if (qkv_qbytes > 0u) {
+                            auto qws = ws.alloc_bytes(qkv_qbytes);
+                            if (!qws.ok()) return qws.status();
+                            qkv_opts.act_quant_workspace = qws.value();
+                            qkv_opts.act_quant_max_rows = rows;
+                            s = direct_quantize_activation_for_weight(qw, norm_buf, h, qws.value(), rows, rows, stream);
+                            if (!s.ok()) return s;
+                            qkv_opts.act_quant_prequantized = true;
+                        }
+                        s = direct_linear(qw, norm_buf, h, qraw, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
                         if (!s.ok()) return s;
-                        qkv_opts.act_quant_prequantized = true;
+                        s = direct_linear(kw, norm_buf, h, kraw, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
+                        if (!s.ok()) return s;
+                        s = direct_linear(vw, norm_buf, h, v, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
+                        if (!s.ok()) return s;
+                        s = direct_linear(agw, norm_buf, h, attn_gate, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
+                        if (!s.ok()) return s;
                     }
-                    s = direct_linear(qw, norm_buf, h, qraw, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
-                    if (!s.ok()) return s;
-                    s = direct_linear(kw, norm_buf, h, kraw, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
-                    if (!s.ok()) return s;
-                    s = direct_linear(vw, norm_buf, h, v, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
-                    if (!s.ok()) return s;
-                    s = direct_linear(agw, norm_buf, h, attn_gate, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
-                    if (!s.ok()) return s;
                 }
 
                 if (d == 128u && ctx.mrope_pos_3d == nullptr) {
@@ -628,21 +640,30 @@ Status run_muse_glimmer_direct(
                         rows, h, h, h, h, st->rms_norm_eps, stream);
                     if (!s.ok()) return s;
 
-                    DirectLinearOptions gu_opts{};
-                    const std::uint64_t gu_qbytes = direct_activation_quant_workspace_bytes(gw, rows);
-                    if (gu_qbytes > 0u) {
-                        auto gws = ws.alloc_bytes(gu_qbytes);
-                        if (!gws.ok()) return gws.status();
-                        gu_opts.act_quant_workspace = gws.value();
-                        gu_opts.act_quant_max_rows = rows;
-                        s = direct_quantize_activation_for_weight(gw, norm_buf, h, gws.value(), rows, rows, stream);
+                    const DirectExl3GroupTarget gu_targets[2] = {
+                        {&gw, mlp_gate, f},
+                        {&uw, mlp_up, f},
+                    };
+                    auto gu_grp = direct_exl3_grouped_projections(
+                        norm_buf, h, rows, 2u, gu_targets, ctx, stream);
+                    if (!gu_grp.ok()) return gu_grp.status();
+                    if (!gu_grp.value()) {
+                        DirectLinearOptions gu_opts{};
+                        const std::uint64_t gu_qbytes = direct_activation_quant_workspace_bytes(gw, rows);
+                        if (gu_qbytes > 0u) {
+                            auto gws = ws.alloc_bytes(gu_qbytes);
+                            if (!gws.ok()) return gws.status();
+                            gu_opts.act_quant_workspace = gws.value();
+                            gu_opts.act_quant_max_rows = rows;
+                            s = direct_quantize_activation_for_weight(gw, norm_buf, h, gws.value(), rows, rows, stream);
+                            if (!s.ok()) return s;
+                            gu_opts.act_quant_prequantized = true;
+                        }
+                        s = direct_linear(gw, norm_buf, h, mlp_gate, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
                         if (!s.ok()) return s;
-                        gu_opts.act_quant_prequantized = true;
+                        s = direct_linear(uw, norm_buf, h, mlp_up, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
+                        if (!s.ok()) return s;
                     }
-                    s = direct_linear(gw, norm_buf, h, mlp_gate, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
-                    if (!s.ok()) return s;
-                    s = direct_linear(uw, norm_buf, h, mlp_up, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
-                    if (!s.ok()) return s;
                 }
 
                 const auto& dw = ctx.weights[l.mlp_down_proj];
@@ -710,26 +731,41 @@ Status run_muse_glimmer_direct(
                 }
             }
 
-            for (std::size_t t = 0u; t < st->hidden_taps.size(); ++t) {
-                if (st->hidden_taps[t] == i && rows > 0u) {
-                    void* tap_dst = ctx.external_outputs[4u + t];
-                    if (tap_dst == nullptr) {
-                        return Status::invalid_state("muse_glimmer direct: null hidden tap buffer",
-                                                     __FILE__, __LINE__);
-                    }
-                    const hipError_t cerr = hipMemcpyAsync(
-                        tap_dst, token_hidden,
-                        static_cast<std::size_t>(rows) * h * sizeof(bf16_t),
-                        hipMemcpyDeviceToDevice, stream);
-                    if (cerr != hipSuccess) {
-                        return Status::hip_error("muse_glimmer hidden tap copy",
-                                                 hipGetErrorString(cerr), __FILE__, __LINE__);
+            if (!ctx.skip_target_taps) {
+                for (std::size_t t = 0u; t < st->hidden_taps.size(); ++t) {
+                    if (st->hidden_taps[t] == i && rows > 0u) {
+                        void* tap_dst = ctx.external_outputs[4u + t];
+                        if (tap_dst == nullptr) {
+                            return Status::invalid_state("muse_glimmer direct: null hidden tap buffer",
+                                                         __FILE__, __LINE__);
+                        }
+                        const hipError_t cerr = hipMemcpyAsync(
+                            tap_dst, token_hidden,
+                            static_cast<std::size_t>(rows) * h * sizeof(bf16_t),
+                            hipMemcpyDeviceToDevice, stream);
+                        if (cerr != hipSuccess) {
+                            return Status::hip_error("muse_glimmer hidden tap copy",
+                                                     hipGetErrorString(cerr), __FILE__, __LINE__);
+                        }
                     }
                 }
             }
         }
     }
 
+    return run_muse_glimmer_direct_tail(*st, ws, token_hidden, ctx, stream);
+}
+
+}
+
+Status run_muse_glimmer_direct_tail(
+    const DirectModelState& st,
+    execution::DirectWorkspace& ws,
+    const bf16_t* token_hidden,
+    execution::HostExecutionContext& ctx,
+    hipStream_t stream) {
+    using namespace ::shelf::execution;
+    namespace RT = ::shelf::runtime;
     const std::uint32_t mo = ctx.actual_outputs;
     if (mo == 0u) return Status::make_ok();
     auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
@@ -739,6 +775,7 @@ Status run_muse_glimmer_direct(
         return Status::invalid_state("muse_glimmer tail: missing output buffers", __FILE__, __LINE__);
     }
 
+    const std::uint32_t h = st.hidden_size;
     DirectWorkspace::Scope tail_scope(ws);
     auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(mo) * h);
     if (!norm_res.ok()) return norm_res.status();
@@ -748,13 +785,13 @@ Status run_muse_glimmer_direct(
     if (!s.ok()) return s;
     s = direct_rmsnorm(
         selected, kernel::RmsNormDataType::BF16,
-        ctx.host_parameters[st->final_norm_param].device_ptr, kernel::RmsNormDataType::BF16,
+        ctx.host_parameters[st.final_norm_param].device_ptr, kernel::RmsNormDataType::BF16,
         kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::DIRECT,
         normalized, kernel::RmsNormDataType::BF16,
-        mo, h, h, h, h, st->rms_norm_eps, stream);
+        mo, h, h, h, h, st.rms_norm_eps, stream);
     if (!s.ok()) return s;
 
-    const auto& lmw = ctx.weights[st->lm_head_weight];
+    const auto& lmw = ctx.weights[st.lm_head_weight];
     DirectLinearOptions lm_opts{};
     const std::uint64_t lm_qbytes = direct_activation_quant_workspace_bytes(lmw, mo);
     if (lm_qbytes > 0u) {
@@ -765,23 +802,21 @@ Status run_muse_glimmer_direct(
     }
 
     const bool needs_scale =
-        (st->output_multiplier != 1.0f || st->final_logit_softcapping > 0.0f);
+        (st.output_multiplier != 1.0f || st.final_logit_softcapping > 0.0f);
     if (needs_scale) {
-        auto raw_res = ws.alloc<float>(static_cast<std::uint64_t>(mo) * st->lm_head_rows);
+        auto raw_res = ws.alloc<float>(static_cast<std::uint64_t>(mo) * st.lm_head_rows);
         if (!raw_res.ok()) return raw_res.status();
-        s = direct_linear(lmw, normalized, h, raw_res.value(), RT::ValueDType::F32, st->lm_head_rows, mo, ctx, stream, lm_opts);
+        s = direct_linear(lmw, normalized, h, raw_res.value(), RT::ValueDType::F32, st.lm_head_rows, mo, ctx, stream, lm_opts);
         if (!s.ok()) return s;
         s = direct_scale_f32(
-            raw_res.value(), st->lm_head_rows, logits, st->lm_head_rows,
-            mo, st->lm_head_rows, st->output_multiplier, st->final_logit_softcapping, stream);
+            raw_res.value(), st.lm_head_rows, logits, st.lm_head_rows,
+            mo, st.lm_head_rows, st.output_multiplier, st.final_logit_softcapping, stream);
         if (!s.ok()) return s;
     } else {
-        s = direct_linear(lmw, normalized, h, logits, RT::ValueDType::F32, st->lm_head_rows, mo, ctx, stream, lm_opts);
+        s = direct_linear(lmw, normalized, h, logits, RT::ValueDType::F32, st.lm_head_rows, mo, ctx, stream, lm_opts);
         if (!s.ok()) return s;
     }
-    return direct_sampling_f32(logits, st->lm_head_rows, st->vocab_size, sampled, ctx, stream);
-}
-
+    return direct_sampling_f32(logits, st.lm_head_rows, st.vocab_size, sampled, ctx, stream);
 }
 
 Result<DirectBuildResult> build_direct_forward(

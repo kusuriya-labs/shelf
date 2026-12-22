@@ -36,6 +36,7 @@ KERNELS = {
     "src/shelf/kernels/fused/moe/cpu_doorbell.hip": "cpu_moe_doorbell_",
     "src/shelf/kernels/fused/moe/persistent_m1.hip": "moe_b1_persistent_kernel",
     "src/shelf/models/plamo3/kernels/megakernel.hip": "plamo3_persistent_decode",
+    "src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip": "muse_glimmer_verify_mk_kernel",
     "src/shelf/models/qwen4/kernels/qwen4_35b/megakernel.hip": "qwen4_35b_decode_megakernel",
     "src/shelf/models/qwen4/kernels/qwen4_35b/verify_megakernel.hip": "qwen4_35b_verify_megakernel",
     "src/shelf/kernels/arch/mtp/mtp_batch_ops.hip": "shelf_mtp_",
