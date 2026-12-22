@@ -596,7 +596,10 @@ ModelCapabilities make_hunyuan_dense_capabilities(const shelf::hunyuan_dense::Co
     caps.family_id = "hunyuan_v1_dense";
     caps.display_name = "hunyuan_v1_dense";
     caps.parallel.supports_tp = false;
-    caps.spec.supports_dflash2 = false;
+    caps.spec.supports_dflash2 = true;
+    caps.spec.dflash2_requires_host_token_ids = false;
+    caps.spec.dflash2_supports_private_weights = false;
+    caps.spec.dflash2_max_drafts = 15u;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
     caps.supports_rotg4_kv = false;
@@ -1373,8 +1376,7 @@ public:
     Result<runtime::ModelDefinition> build_model_definition(
         const runtime::ExecutorConfig& config) const override {
         if (config.tp != nullptr ||
-            config.target_hidden_tap_count != 0u || config.emit_normed_token_hidden ||
-            config.external_hidden_input) {
+            config.emit_normed_token_hidden || config.external_hidden_input) {
             return Status::unsupported(
                 "hunyuan_v1_dense: requested executor mode is not supported", __FILE__, __LINE__);
         }

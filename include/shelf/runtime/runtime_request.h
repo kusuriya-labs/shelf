@@ -68,6 +68,7 @@ struct DFlash2RequestSession {
     SpecSessionBudgetState budget_state{};
     int32_t pending_token = -1;
     bool ready = false;
+    bool deferred_prefill = false;
 };
 
 constexpr uint32_t kMaxReasoningSoftCloseTokens = 64u;

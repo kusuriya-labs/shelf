@@ -433,6 +433,7 @@ struct HostExecutionContext {
     uint32_t moe_down_packed_stride = 0u;
     bool sampled_ids_only = false;
     bool block_mask_all_ones = false;
+    bool skip_target_taps = false;
     uint32_t argmax_skip_dispatch = UINT32_MAX;
     const LayerInputOverride* layer_overrides = nullptr;
     uint32_t layer_override_count = 0;

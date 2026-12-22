@@ -1,7 +1,12 @@
+#include <shelf/components/spec/speculative_budget.h>
+#include <shelf/inference/execution/execution_context.h>
+#include <shelf/kernels/optimized/attention/paged_attention.h>
+#include <shelf/models/hunyuan_dense/model/decode_dispatch.h>
 #include <shelf/models/hunyuan_dense/model/direct_forward.h>
 #include <shelf/models/hunyuan_dense/model/executor_definition.h>
 #include <shelf/runtime/executor.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -90,6 +95,73 @@ int main() {
     CHECK(plan.value().logits_width == 120832u);
     CHECK(plan.value().rope_table_count == 1u);
     CHECK(plan.value().direct_needs_exl3_workspace);
+
+    const std::array<std::uint32_t, 1> taps{0u};
+    auto tapped = shelf::hunyuan_dense::build_direct_forward(c, w, 16u, 16u, taps);
+    CHECK(tapped.ok());
+    CHECK(tapped.value().hooks.plan_spec.external_output_count == 5u);
+
+    const std::array<std::uint32_t, 1> oob_taps{2u};
+    CHECK(!shelf::hunyuan_dense::build_direct_forward(c, w, 16u, 16u, oob_taps).ok());
+
+    const std::array<std::uint32_t, 2> dup_taps{0u, 0u};
+    CHECK(!shelf::hunyuan_dense::build_direct_forward(c, w, 16u, 16u, dup_taps).ok());
+
+    shelf::runtime::ExecutorConfig tap_cfg{};
+    tap_cfg.max_batch_rows = 16u;
+    tap_cfg.max_scheduled_requests = 1u;
+    tap_cfg.max_scheduled_output_rows = 16u;
+    tap_cfg.target_hidden_taps[0] = 0u;
+    tap_cfg.target_hidden_tap_count = 1u;
+    auto tap_def = shelf::hunyuan_dense::build_model_definition(c, w, tap_cfg, exl3);
+    CHECK(tap_def.ok());
+    CHECK(tap_def.value().config.direct_forward.plan_spec.external_output_count == 5u);
+    CHECK(!tap_def.value().config.custom_decode.require_zero_target_taps);
+    CHECK(tap_def.value().config.custom_decode.verify_batch_row_budget != nullptr);
+    CHECK(tap_def.value().config.custom_decode.dflash2_adaptive_profile != nullptr);
+
+    const auto budget_fn = tap_def.value().config.custom_decode.verify_batch_row_budget;
+    const std::uint32_t bf16_budget =
+        budget_fn(static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::BF16));
+    const std::uint32_t fp8_budget =
+        budget_fn(static_cast<std::uint32_t>(shelf::kernel::KVCacheDType::FP8_E4M3));
+    CHECK(bf16_budget == 32u);
+    CHECK(fp8_budget == 32u);
+    CHECK(!shelf::runtime::spec_auto_ar_fallback_triggered(
+        10u, bf16_budget, shelf::runtime::SpecEngineKind::DFlash2));
+    CHECK(shelf::runtime::spec_auto_ar_fallback_triggered(
+        11u, bf16_budget, shelf::runtime::SpecEngineKind::DFlash2));
+
+    auto tap_plan = shelf::runtime::plan_executor(tap_def.release(), 2u);
+    CHECK(tap_plan.ok());
+
+    shelf::runtime::ExecutorConfig bad_tap_cfg{};
+    bad_tap_cfg.max_batch_rows = 16u;
+    bad_tap_cfg.max_scheduled_requests = 1u;
+    bad_tap_cfg.max_scheduled_output_rows = 16u;
+    bad_tap_cfg.target_hidden_tap_count =
+        static_cast<std::uint32_t>(bad_tap_cfg.target_hidden_taps.size()) + 1u;
+    CHECK(!shelf::hunyuan_dense::build_model_definition(c, w, bad_tap_cfg, exl3).ok());
+
+    shelf::execution::HostExecutionContext gctx{};
+    gctx.role = shelf::runtime::ExecutionRole::Verify;
+    gctx.actual_rows = 128u;
+    gctx.num_requests = 16u;
+    gctx.num_verify_requests = 16u;
+    CHECK(shelf::hunyuan_dense::hunyuan_decode_graph_eligible(gctx));
+    gctx.actual_rows = 129u;
+    CHECK(!shelf::hunyuan_dense::hunyuan_decode_graph_eligible(gctx));
+
+    gctx.role = shelf::runtime::ExecutionRole::Decode;
+    gctx.actual_rows = 2048u;
+    gctx.num_requests = 2048u;
+    gctx.num_decode_requests = 2048u;
+    gctx.num_verify_requests = 0u;
+    CHECK(shelf::hunyuan_dense::hunyuan_decode_graph_eligible(gctx));
+    gctx.actual_rows = 2049u;
+    gctx.num_requests = 2049u;
+    gctx.num_decode_requests = 2049u;
+    CHECK(!shelf::hunyuan_dense::hunyuan_decode_graph_eligible(gctx));
 
     std::printf("test_hunyuan_dense_direct_contract: PASS\n");
     return 0;

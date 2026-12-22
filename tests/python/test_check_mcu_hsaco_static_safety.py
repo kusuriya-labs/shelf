@@ -212,16 +212,16 @@ amdhsa.kernels:
 
     def test_hunyuan_standalone_residency(self):
         self.assertIn("src/shelf/models/hunyuan_dense/kernels/decode.hip", checker.COOP_ELF_SOURCES)
-        name = "hunyuan_persistent_decode_kernel"
-        for target, count in (("gfx1201", 128), ("gfx1200", 64)):
-            arch = checker.ARCH_PROFILES[target]
-            req = checker.infer_residency_requirement(name, arch)
-            self.assertEqual(req.mode, "standalone")
-            self.assertEqual(req.required_ctas, count)
-            good, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=169), arch, req)
-            self.assertEqual(good, [])
-            bad, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=217), arch, req)
-            self.assertTrue(bad)
+        for name in ("hunyuan_persistent_decode_kernel", "hunyuan_persistent_verify_kernel"):
+            for target, count in (("gfx1201", 128), ("gfx1200", 64)):
+                arch = checker.ARCH_PROFILES[target]
+                req = checker.infer_residency_requirement(name, arch)
+                self.assertEqual(req.mode, "standalone")
+                self.assertEqual(req.required_ctas, count)
+                good, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=169), arch, req)
+                self.assertEqual(good, [])
+                bad, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=217), arch, req)
+                self.assertTrue(bad)
 
     def test_unified_dynamic_grid_qwen4_coop_residency(self):
         arch = checker.ARCH_PROFILES["gfx1201"]

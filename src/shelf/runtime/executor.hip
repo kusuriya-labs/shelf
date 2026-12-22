@@ -230,6 +230,7 @@ Status build_host_execution_context(
     ctx.mrope_section[1] = options.mrope_section[1];
     ctx.mrope_section[2] = options.mrope_section[2];
     ctx.block_mask_all_ones = options.mask_all_ones;
+    ctx.skip_target_taps = options.skip_target_taps;
     ctx.model_state = executor.host_model_state;
     ctx.state_views = executor.host_model_state.state_table;
     ctx.moe_aux = &executor.moe_aux;
@@ -587,7 +588,9 @@ Status launch_program_run(
     } else {
         if (!ctx.capturing_graph) model_started = true;
         bool launched = false;
-        if (executor.config.custom_decode.whole_program_dispatch != nullptr) {
+        if (executor.config.custom_decode.whole_program_dispatch != nullptr &&
+            (!executor.config.custom_decode.require_zero_target_taps ||
+             executor.config.target_hidden_tap_count == 0u)) {
             auto result = executor.config.custom_decode.whole_program_dispatch(
                 ctx, stream);
             if (!result.ok()) return result.status();
@@ -610,7 +613,8 @@ template <typename T>
 Status allocate_contiguous_tensor(
     gpu::GpuArena& arena,
     const std::vector<std::size_t>& shape,
-    gpu::Tensor& out)
+    gpu::Tensor& out,
+    std::size_t alignment = 128)
 {
     if (shape.empty()) {
         return Status::invalid_argument("tensor shape must be non-empty", __FILE__, __LINE__);
@@ -625,7 +629,7 @@ Status allocate_contiguous_tensor(
     if (std::numeric_limits<std::size_t>::max() / count < sizeof(T)) {
         return Status::invalid_argument("tensor byte count overflow", __FILE__, __LINE__);
     }
-    auto view = arena.allocate_aligned(count * sizeof(T), 128);
+    auto view = arena.allocate_aligned(count * sizeof(T), alignment);
     if (!view.ok()) return view.status();
     auto backing = view.release();
     std::vector<std::size_t> strides(shape.size());
@@ -1459,10 +1463,13 @@ Result<PendingBatch> submit_co_batch(
     const bool use_verify_slot_cache =
         (options.mcu_mtp_tail == nullptr) && (dflash_target || options.use_verify_graph);
     const bool verify_graph_enabled = use_verify_slot_cache;
+    const uint32_t verify_graph_max_r = !has_gdn_states ? 32u : 16u;
+    const uint32_t verify_graph_max_n = !has_gdn_states ? 256u : 64u;
     const bool single_verify_graph =
         R == 1u && (dflash_target || N <= 64u);
     const bool multi_verify_graph =
-        options.use_verify_graph && !dflash_target && R >= 1u && R <= 16u && N <= 64u;
+        options.use_verify_graph && !dflash_target &&
+        R >= 1u && R <= verify_graph_max_r && N <= verify_graph_max_n;
     const bool prefill_graph =
         options.mcu_mtp_tail == nullptr &&
         options.use_verify_graph && !dflash_target &&
@@ -1719,7 +1726,8 @@ Result<PendingBatch> submit_co_batch(
             request_shape_sig *= 1099511628211ull;
         };
         mix_u64(R);
-        mix_u64(num_verify | (static_cast<uint64_t>(poison_workspace) << 32u));
+        mix_u64(num_verify | (static_cast<uint64_t>(poison_workspace) << 32u) |
+                (static_cast<uint64_t>(options.skip_target_taps ? 1u : 0u) << 33u));
         for (uint32_t i = 0; i < R; ++i) {
             mix_u64(staging[i].row_count);
             mix_u64(static_cast<uint64_t>(staging[i].execution_class));
@@ -1729,7 +1737,15 @@ Result<PendingBatch> submit_co_batch(
             mix_u64(staging[i].sampling.token_bitmask_row_stride != 0u ? 1ull : 0ull);
         }
     }
-    const uint32_t max_decode_graph_r = graph_custom_active
+    const bool decode_graph_cap_active =
+        graph_custom_active ||
+        (custom_decode.require_zero_target_taps &&
+         executor.config.target_hidden_tap_count != 0u &&
+         custom_decode.graph_compatible == nullptr &&
+         custom_decode.max_decode_graph_requests > 16u && !mm_batch &&
+         (custom_decode.whole_program_eligible == nullptr ||
+          custom_decode.whole_program_eligible(ctx)));
+    const uint32_t max_decode_graph_r = decode_graph_cap_active
         ? std::max<uint32_t>(16u, custom_decode.max_decode_graph_requests)
         : 16u;
     const bool eager_adaptive_verify = options.adaptive_dflash2_verify && R > 1u &&
@@ -3835,7 +3851,7 @@ Result<Executor> create_executor_from_plan(
         const std::size_t exec_workspace_bytes = plan.exec_workspace_bytes;
         if (exec_workspace_bytes > 0) {
             st = allocate_contiguous_tensor<uint8_t>(
-                arena, {exec_workspace_bytes}, ex.execution_workspace);
+                arena, {exec_workspace_bytes}, ex.execution_workspace, 256);
             if (!st.ok()) {
                 shelf::gpu::discard_cleanup_result(hipStreamDestroy(upload_stream));
                 return st;

@@ -6,6 +6,7 @@
 #include <shelf/runtime/executor.h>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace shelf::hunyuan_dense {
@@ -41,6 +42,7 @@ struct DirectModelState {
     std::uint32_t final_norm_param = 0u;
     std::uint32_t lm_head_weight = 0u;
     std::size_t workspace_bytes = 0u;
+    std::vector<std::uint32_t> hidden_taps;
     std::vector<DirectLayerSlots> layers;
 };
 
@@ -54,7 +56,8 @@ Result<DirectBuildResult> build_direct_forward(
     const Config& config,
     const ModelWeights& weights,
     std::uint32_t max_batch_rows,
-    std::uint32_t max_output_rows);
+    std::uint32_t max_output_rows,
+    std::span<const std::uint32_t> hidden_taps = {});
 
 Status run_hunyuan_dense_tail_direct(
     const DirectModelState& st,

@@ -11,6 +11,8 @@
 namespace shelf::kernel {
 
 inline constexpr uint32_t kHunyuanMaxLayers = 40u;
+inline constexpr uint32_t kHunyuanMaxTaps = 8u;
+inline constexpr uint32_t kHunyuanVerifyMaxRows = 128u;
 inline constexpr uint32_t kHunyuanMegakernelWorkspaceBytes = 512u * 1024u;
 
 enum HunyuanProjection : uint32_t {
@@ -96,10 +98,39 @@ struct HunyuanQkRopeNormKvArgs {
     float eps;
 };
 
+struct HunyuanVerifyMegakernelArgs {
+    HunyuanLayerDesc layers[kHunyuanMaxLayers];
+    int8_t layer_tap_index[kHunyuanMaxLayers];
+    bf16_t* tap_outputs[kHunyuanMaxTaps];
+    uint32_t layer_count;
+    uint32_t hidden_size;
+    uint32_t rows;
+    uint32_t grid_size;
+    uint32_t kv_is_fp8;
+    uint32_t tap_count;
+    float eps;
+    float scale;
+    const runtime::WeightSlot* weights;
+    const runtime::StaticParameterSlot* params;
+    const double* inv_freq;
+    const bf16_t* input;
+    bf16_t* output;
+    const uint32_t* positions;
+    const uint32_t* slots;
+    state::SequenceBlockTableDeviceView table;
+    state::PagedKVPoolBF16View kv_bf16;
+    state::PagedKVPoolFP8View kv_fp8;
+    void* workspace;
+    uint32_t* error_word;
+};
+
 hipError_t launch_hunyuan_decode_layer(const HunyuanDecodeLayer&, hipStream_t);
 
 uint32_t hunyuan_megakernel_grid_size(uint32_t hidden_size, bool kv_is_fp8);
 hipError_t launch_hunyuan_megakernel(const HunyuanMegakernelArgs&, hipStream_t);
+uint32_t hunyuan_verify_megakernel_grid_size(uint32_t hidden_size, uint32_t rows, bool kv_is_fp8);
+size_t hunyuan_verify_megakernel_workspace_bytes(uint32_t hidden_size, uint32_t rows);
+hipError_t launch_hunyuan_verify_megakernel(const HunyuanVerifyMegakernelArgs&, hipStream_t);
 hipError_t launch_hunyuan_qk_rope_norm_kv_append(const HunyuanQkRopeNormKvArgs&, hipStream_t);
 
 }

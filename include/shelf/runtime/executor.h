@@ -222,6 +222,8 @@ struct DirectForwardHooks {
     }
 };
 
+struct DFlash2AdaptiveCostProfile;
+
 struct ExecutorConfig {
     bool pipeline_draft_depths = false;
     uint32_t staging_slots() const noexcept { return pipeline_draft_depths ? 4u : 2u; }
@@ -266,6 +268,7 @@ struct ExecutorConfig {
         ::shelf::execution::CustomProgramEligibleFn resident_eligible = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn release_resident = nullptr;
         ::shelf::execution::CustomVerifyBatchRowBudgetFn verify_batch_row_budget = nullptr;
+        const DFlash2AdaptiveCostProfile* dflash2_adaptive_profile = nullptr;
         bool restrict_graph_to_single_decode = false;
         bool require_zero_target_taps = false;
         bool prefer_full_prefill_without_prefix_cache = false;
@@ -818,6 +821,7 @@ struct ExecuteBatchOptions {
     bool use_verify_graph = false;
     bool adaptive_dflash2_verify = false;
     bool mask_all_ones = false;
+    bool skip_target_taps = false;
     uint8_t staging_slot = 0u;
     bool require_exact_logits = false;
     PrefixBoundaryCapturePlan prefix_capture{};

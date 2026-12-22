@@ -418,6 +418,7 @@ def infer_residency_requirement(
         or "qwen4_flashnext_decode_megakernel" in kernel_name
         or "qwen4_flashnext_verify_megakernel" in kernel_name
         or "hunyuan_persistent_decode_kernel" in kernel_name
+        or "hunyuan_persistent_verify_kernel" in kernel_name
         or "moe_b1_persistent_kernel" in kernel_name
     ):
         return ResidencyRequirement(mode="standalone", required_ctas=128 // scale)

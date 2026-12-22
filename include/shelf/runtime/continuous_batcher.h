@@ -249,6 +249,8 @@ class ContinuousBatcher {
 
     Status open_dflash2_session(RuntimeRequest& request);
 
+    Status open_dflash2_sessions_batch(std::span<RuntimeRequest*> batch_requests);
+
     Status collect_dflash2_round(std::vector<RuntimeRequest*>& active,
                                  DFlash2RoundState& state, bool& executed);
 
@@ -284,6 +286,8 @@ class ContinuousBatcher {
     std::array<uint64_t, 64> recent_prefill_branches_{};
     DFlash2BatcherBinding dflash_{};
     uint64_t adaptive_round_ = 0;
+    bool dflash_auto_ar_active_ = false;
+    uint32_t dflash_auto_ar_low_rounds_ = 0u;
     uint32_t prefill_chunks_since_decode_ = 0;
 
     struct NgramTreeMetadata {
