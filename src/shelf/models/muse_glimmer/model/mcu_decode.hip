@@ -10,6 +10,8 @@
 #include <shelf/components/sampling/logit_bias.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/physical_launch.h>
+#include <shelf/inference/state/state_spec.h>
+#include <shelf/inference/state/swa_ring_kv_pool.h>
 #include <shelf/kernels/optimized/sampling_limits.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
@@ -120,6 +122,10 @@ bool build_layer_descs(
         d.rope_table_index = l.rope_table_index;
         d.apply_rope = l.apply_rope ? 1u : 0u;
         d.global_layer_index = l.global_layer_index;
+        d.swa_layer_index = st.uses_swa_ring ? l.swa_layer_index : UINT32_MAX;
+        d.kv_layer_index = st.uses_swa_ring
+            ? (l.swa_layer_index != UINT32_MAX ? l.swa_layer_index : l.global_layer_index)
+            : static_cast<std::uint32_t>(i);
     }
     return true;
 }
@@ -644,6 +650,35 @@ Status try_muse_glimmer_mcu(
         kv_kind = 2u;
     }
 
+    const auto* swa_view = st.uses_swa_ring
+        ? ctx.model_state.state_table.device_view_as<state::SwaRingKvPoolDeviceView>(
+              state::kStateIdSwaRing)
+        : nullptr;
+    if (st.uses_swa_ring) {
+        if (swa_view == nullptr || swa_view->ring_pages == 0u ||
+            swa_view->num_swa_layers < st.num_swa_layers) {
+            return Status::make_ok();
+        }
+        if (is_rotg4) {
+            if (swa_view->kv_rotg4.k_pool == nullptr ||
+                swa_view->kv_rotg4.v_pool == nullptr ||
+                swa_view->kv_rotg4.page_tokens != 16u ||
+                swa_view->kv_rotg4.kv_heads != kMuseMcuKvHeads ||
+                swa_view->kv_rotg4.head_dim != kMuseMcuHeadDim ||
+                swa_view->kv_rotg4.format.k_bits != ctx.model_state.kv_rotg4.format.k_bits) {
+                return Status::make_ok();
+            }
+        } else {
+            if (swa_view->kv_bf16.k_pool == nullptr ||
+                swa_view->kv_bf16.v_pool == nullptr ||
+                swa_view->kv_bf16.page_tokens != 16u ||
+                swa_view->kv_bf16.kv_heads != kMuseMcuKvHeads ||
+                swa_view->kv_bf16.head_dim != kMuseMcuHeadDim) {
+                return Status::make_ok();
+            }
+        }
+    }
+
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) return Status::make_ok();
 
@@ -743,6 +778,11 @@ Status try_muse_glimmer_mcu(
     dyn.table = ctx.model_state.block_table;
     dyn.kv_rotg4 = ctx.model_state.kv_rotg4;
     dyn.kv_bf16 = ctx.model_state.kv_bf16;
+    if (swa_view != nullptr) {
+        dyn.swa_kv_rotg4 = swa_view->kv_rotg4;
+        dyn.swa_kv_bf16 = swa_view->kv_bf16;
+        dyn.swa_ring_pages = swa_view->ring_pages;
+    }
     dyn.kv_is_rotg4 = is_rotg4 ? 1u : 0u;
     dyn.kv_k_bits = is_rotg4 ? ctx.model_state.kv_rotg4.format.k_bits : 4u;
     dyn.rows = ctx.actual_rows;

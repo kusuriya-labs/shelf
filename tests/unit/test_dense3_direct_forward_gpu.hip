@@ -356,7 +356,10 @@ void test_muse_glimmer(hipStream_t stream) {
 
     auto def_direct = shelf::muse_glimmer::build_model_definition(c, w, ecfg, exl3);
     CHECK(def_direct.ok());
-    const RunTrace direct = run_sequence(def_direct.release(), 2u, 2u, 128u, stream);
+    CHECK(def_direct.value().config.kv.num_attention_layers == 1u);
+    CHECK(def_direct.value().input.uses_swa_ring_state);
+    CHECK(def_direct.value().input.swa_layers == 1u);
+    const RunTrace direct = run_sequence(def_direct.release(), 1u, 2u, 128u, stream);
     std::printf("muse_glimmer direct-only: tokens=[%d,%d,%d,%d] PASS\n",
                 direct.step_tokens[0], direct.step_tokens[1],
                 direct.step_tokens[2], direct.step_tokens[3]);

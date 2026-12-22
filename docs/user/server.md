@@ -204,7 +204,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--prefix-cache-policy {geometric,keep-all,tip-only}` | prefix checkpoint retention policy: geometric \| keep-all \| tip-only (default geometric) |
 | Advanced | `--prefix-cache-save-interval PREFIX_CACHE_SAVE_INTERVAL` | periodic prefix checkpoint spacing in tokens; 0 disables periodic checkpoints (default 4096) |
 | Advanced | `--dflash2-model-dir DFLASH2_MODEL_DIR` | DFlash2 draft model directory (enables speculative decoding) |
-| Advanced | `--dflash2-drafts DFLASH2_DRAFTS` | speculative draft tokens per round (default 7) |
+| Advanced | `--dflash2-drafts DFLASH2_DRAFTS` | speculative draft tokens per round (default: model default resolved by shelf-compute) |
 | Advanced | `--dflash2-tree-budget N\|auto` | tree verify rows: auto uses 10 for one decoding request if speculative, 8 otherwise (default 0; 0 disables) |
 | Advanced | `--dflash2-adaptive` | 要求ごとの DFlash2 受理率と並列度コストに応じてドラフト数を調整する（既定 ON） |
 | Advanced | `--no-dflash2-adaptive` | DFlash2 の動的ドラフト数調整を無効化し固定幅で実行する |

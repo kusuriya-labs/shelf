@@ -73,6 +73,17 @@ std::uint32_t LoadedModel::effective_gdn_layers() const noexcept {
     return instance_->effective_gdn_layers();
 }
 
+std::size_t LoadedModel::kv_aux_bytes_per_page(
+    kernel::KVCacheDType dtype, std::uint32_t page_tokens) const noexcept {
+    return instance_->kv_aux_bytes_per_page(dtype, page_tokens);
+}
+
+std::size_t LoadedModel::kv_aux_fixed_bytes(
+    kernel::KVCacheDType dtype, std::uint32_t max_logical_pages,
+    std::uint32_t max_batch_rows) const noexcept {
+    return instance_->kv_aux_fixed_bytes(dtype, max_logical_pages, max_batch_rows);
+}
+
 shelf::weights::Exl3LinearShape LoadedModel::exl3_linear_shape() const {
     return instance_->exl3_linear_shape();
 }

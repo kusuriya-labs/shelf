@@ -14,6 +14,7 @@
 #include <shelf/models/hunyuan_dense/model/executor_definition.h>
 #include <shelf/models/hunyuan_dense/weights/model_weights.h>
 #include <shelf/models/muse_glimmer/model/config.h>
+#include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
 #include <shelf/models/plamo3/model/config.h>
@@ -619,6 +620,7 @@ ModelCapabilities make_muse_glimmer_capabilities(const shelf::muse_glimmer::Conf
     caps.spec.supports_dflash2 = true;
     caps.spec.dflash2_requires_host_token_ids = false;
     caps.spec.dflash2_supports_private_weights = false;
+    caps.spec.default_dflash2_drafts = 15u;
     caps.spec.dflash2_max_drafts = 15u;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
@@ -1407,6 +1409,41 @@ private:
     ModelRuntimeInfo runtime_info_{};
 };
 
+std::uint32_t muse_glimmer_effective_attention_layers(const shelf::muse_glimmer::Config& cfg) noexcept {
+    std::uint32_t num_global = 0u;
+    std::uint32_t num_swa = 0u;
+    for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.is_sliding(i)) ++num_swa;
+        else ++num_global;
+    }
+    return (num_swa > 0u && num_global > 0u)
+        ? num_global
+        : static_cast<std::uint32_t>(cfg.num_hidden_layers);
+}
+
+std::vector<state::StateSpec> make_muse_glimmer_state_specs(const shelf::muse_glimmer::Config& cfg) {
+    std::uint32_t num_global = 0u;
+    std::uint32_t num_swa = 0u;
+    for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.is_sliding(i)) ++num_swa;
+        else ++num_global;
+    }
+    const bool use_ring = (num_swa > 0u && num_global > 0u);
+    auto specs = make_dense_kv_state_specs(use_ring ? num_global : cfg.num_hidden_layers);
+    if (use_ring) {
+        state::StateSpec swa;
+        swa.state_id = state::kStateIdSwaRing;
+        swa.debug_name = "swa_ring";
+        swa.trait = state::StateTrait::FixedSlotRecurrent;
+        swa.num_layers = num_swa;
+        swa.participates_in_prefix_cache = true;
+        swa.participates_in_spec_rollback = false;
+        swa.participates_in_kv_banker = false;
+        specs.push_back(std::move(swa));
+    }
+    return specs;
+}
+
 class MuseGlimmerInstance final : public IModelInstance {
 public:
     MuseGlimmerInstance(shelf::muse_glimmer::Config cfg,
@@ -1417,7 +1454,7 @@ public:
         runtime_info_.vocab_size = static_cast<std::uint32_t>(config_.vocab_size);
         runtime_info_.hidden_size = static_cast<std::uint32_t>(config_.hidden_size);
         runtime_info_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
-        runtime_info_.num_full_attention_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.num_full_attention_layers = muse_glimmer_effective_attention_layers(config_);
         runtime_info_.max_position_embeddings = static_cast<std::uint32_t>(config_.max_position_embeddings);
         runtime_info_.num_attention_heads = static_cast<std::uint32_t>(config_.num_attention_heads);
         runtime_info_.num_kv_heads = static_cast<std::uint32_t>(config_.num_key_value_heads);
@@ -1438,7 +1475,7 @@ public:
     ModelInfo model_info() const override { return make_dense_model_info(runtime_info_, caps_); }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
-        return make_dense_kv_state_specs(config_.num_hidden_layers);
+        return make_muse_glimmer_state_specs(config_);
     }
 
     ModelMemoryReport memory_report() const noexcept override { return {}; }
@@ -1491,11 +1528,46 @@ public:
     }
 
     std::uint32_t effective_attention_layers() const noexcept override {
-        return static_cast<std::uint32_t>(config_.num_hidden_layers);
+        return muse_glimmer_effective_attention_layers(config_);
     }
 
     std::uint32_t effective_gdn_layers() const noexcept override {
         return 0u;
+    }
+
+    std::size_t kv_aux_bytes_per_page(
+        kernel::KVCacheDType dtype, std::uint32_t) const noexcept override {
+        if (!shelf::muse_glimmer::muse_glimmer_sparse_env_enabled() ||
+            config_.head_dim != 128u ||
+            (dtype != kernel::KVCacheDType::ROTG4 && dtype != kernel::KVCacheDType::BF16)) {
+            return 0u;
+        }
+        std::uint32_t num_global = 0u;
+        for (std::size_t i = 0u; i < config_.num_hidden_layers; ++i) {
+            if (!config_.is_sliding(i)) ++num_global;
+        }
+        return static_cast<std::size_t>(num_global) * config_.num_key_value_heads *
+               (config_.head_dim * sizeof(bf16_t) + sizeof(float));
+    }
+
+    std::size_t kv_aux_fixed_bytes(
+        kernel::KVCacheDType dtype, std::uint32_t max_logical_pages,
+        std::uint32_t max_batch_rows) const noexcept override {
+        if (!shelf::muse_glimmer::muse_glimmer_sparse_env_enabled() ||
+            config_.head_dim != 128u ||
+            (dtype != kernel::KVCacheDType::ROTG4 && dtype != kernel::KVCacheDType::BF16)) {
+            return 0u;
+        }
+        std::uint32_t num_global = 0u;
+        for (std::size_t i = 0u; i < config_.num_hidden_layers; ++i) {
+            if (!config_.is_sliding(i)) ++num_global;
+        }
+        return shelf::muse_glimmer::MuseGlimmerSparseState::required_bytes(
+            num_global, 0u, max_logical_pages,
+            static_cast<std::uint32_t>(config_.num_attention_heads),
+            static_cast<std::uint32_t>(config_.num_key_value_heads),
+            static_cast<std::uint32_t>(config_.head_dim),
+            max_batch_rows) + 4096u;
     }
 
 private:
@@ -1636,7 +1708,7 @@ Result<ModelProbeResult> muse_glimmer_probe(const std::string& model_dir, const 
     res.geometry.hidden_size = cfg.value().hidden_size;
     res.geometry.vocab_size = cfg.value().vocab_size;
     res.geometry.num_layers = static_cast<std::uint32_t>(cfg.value().num_hidden_layers);
-    res.required_states = make_dense_kv_state_specs(cfg.value().num_hidden_layers);
+    res.required_states = make_muse_glimmer_state_specs(cfg.value());
     return res;
 }
 

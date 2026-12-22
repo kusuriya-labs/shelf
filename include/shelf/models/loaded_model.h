@@ -92,6 +92,11 @@ public:
 
     [[nodiscard]] std::uint32_t effective_attention_layers() const noexcept;
     [[nodiscard]] std::uint32_t effective_gdn_layers() const noexcept;
+    [[nodiscard]] std::size_t kv_aux_bytes_per_page(
+        kernel::KVCacheDType dtype, std::uint32_t page_tokens) const noexcept;
+    [[nodiscard]] std::size_t kv_aux_fixed_bytes(
+        kernel::KVCacheDType dtype, std::uint32_t max_logical_pages,
+        std::uint32_t max_batch_rows) const noexcept;
 
     [[nodiscard]] shelf::weights::Exl3LinearShape exl3_linear_shape() const;
     [[nodiscard]] std::uint64_t host_pinned_bytes() const noexcept;

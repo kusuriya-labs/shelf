@@ -156,7 +156,12 @@ int main() {
         !p.capabilities.supports_rotg4_kv ||
         p.capabilities.allow_rope_override ||
         std::abs(p.capabilities.output_multiplier - 0.19611613513818404f) > 1e-6f ||
-        std::abs(p.capabilities.final_logit_softcapping - 20.0f) > 1e-5f) {
+        std::abs(p.capabilities.final_logit_softcapping - 20.0f) > 1e-5f ||
+        p.required_states.size() != 2u ||
+        p.required_states[0].state_id != shelf::state::kStateIdKvCache ||
+        p.required_states[0].num_layers != 1u ||
+        p.required_states[1].state_id != shelf::state::kStateIdSwaRing ||
+        p.required_states[1].num_layers != 3u) {
         std::fprintf(stderr, "probe_model capabilities mismatch\n");
         return 1;
     }
@@ -165,12 +170,19 @@ int main() {
     req.model_dir = wrapped.string();
     req.max_seq_len = 4096;
     req.dflash2 = true;
-    req.dflash2_drafts = 15;
+    req.dflash2_drafts = 0;
     auto resolved = shelf::models::resolve_model_options(req);
     if (!resolved.ok() || resolved.value().dflash2_drafts != 15u || !resolved.value().supports_rotg4_kv) {
-        std::fprintf(stderr, "resolve_model_options failed\n");
+        std::fprintf(stderr, "resolve_model_options default dflash2_drafts failed\n");
         return 1;
     }
+    req.dflash2_drafts = 7;
+    auto resolved_explicit = shelf::models::resolve_model_options(req);
+    if (!resolved_explicit.ok() || resolved_explicit.value().dflash2_drafts != 7u) {
+        std::fprintf(stderr, "resolve_model_options explicit dflash2_drafts failed\n");
+        return 1;
+    }
+    req.dflash2_drafts = 15;
     if (!shelf::models::validate_model_runtime_options(req, resolved.value()).ok()) return 1;
 
     req.tensor_parallel = 2;

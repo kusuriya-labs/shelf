@@ -52,6 +52,7 @@ struct SpecDecodeCapabilities {
     bool supports_dflash2 = false;
     bool dflash2_requires_host_token_ids = false;
     bool dflash2_supports_private_weights = true;
+    std::uint32_t default_dflash2_drafts = 7u;
     std::uint32_t dflash2_max_drafts = 0u;
     bool supports_embedded_drafter = false;
     bool has_embedded_mtp_weights = false;
@@ -161,6 +162,13 @@ public:
 
     virtual std::uint32_t effective_attention_layers() const noexcept = 0;
     virtual std::uint32_t effective_gdn_layers() const noexcept = 0;
+    virtual std::size_t kv_aux_bytes_per_page(kernel::KVCacheDType, std::uint32_t) const noexcept {
+        return 0u;
+    }
+    virtual std::size_t kv_aux_fixed_bytes(
+        kernel::KVCacheDType, std::uint32_t, std::uint32_t) const noexcept {
+        return 0u;
+    }
 
     virtual const shelf::qwen35::Qwen35Model* dense_model() const noexcept { return nullptr; }
     virtual const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const noexcept { return nullptr; }

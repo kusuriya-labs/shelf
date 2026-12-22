@@ -314,7 +314,8 @@ __device__ __forceinline__ void update_centroid_inline_warp(
 
 template <bool kIsRotG4, std::uint32_t kKBits>
 __device__ __forceinline__ void load_page_to_lds(
-    const MuseMcuDynamicArgs& a,
+    const state::PagedKVPoolRotG4View& rkv,
+    const state::PagedKVPoolBF16View& bkv,
     std::uint32_t vlayer,
     std::uint32_t phys,
     std::uint32_t page_base,
@@ -336,7 +337,6 @@ __device__ __forceinline__ void load_page_to_lds(
         if (in_range) {
             if constexpr (kIsRotG4) {
                 using namespace shelf::kernel::detail::rotg4;
-                const auto& rkv = a.kv_rotg4;
                 const std::uint32_t vphys = vector_live(phys);
                 const std::uint32_t vlayer_l = vector_live(vlayer);
                 const std::uint32_t vram_pages = rkv.vram_num_pages != 0u ? rkv.vram_num_pages : rkv.num_pages;
@@ -381,7 +381,6 @@ __device__ __forceinline__ void load_page_to_lds(
                         4u, lane, kv_v);
                 }
             } else {
-                const auto& bkv = a.kv_bf16;
                 const std::uint64_t off =
                     static_cast<std::uint64_t>(vlayer) * bkv.elems_per_layer +
                     static_cast<std::uint64_t>(phys) * bkv.elems_per_page +
@@ -619,12 +618,16 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
 
     if (b < rows) {
         const std::uint32_t slot = static_cast<std::uint32_t>(d.slots[0]);
+        const bool is_swa = (l.swa_layer_index != UINT32_MAX) && (d.swa_ring_pages > 0u);
         const std::uint32_t* table =
             d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride;
-        const std::uint32_t max_pages = kIsRotG4 ? d.kv_rotg4.num_pages : d.kv_bf16.num_pages;
+        const auto& rkv = is_swa ? d.swa_kv_rotg4 : d.kv_rotg4;
+        const auto& bkv = is_swa ? d.swa_kv_bf16 : d.kv_bf16;
+        const std::uint32_t max_pages = kIsRotG4 ? rkv.num_pages : bkv.num_pages;
         const std::uint32_t lp = pos_b / kPageTokens;
-        const std::uint32_t phys =
-            (lp < d.table.block_table_stride) ? table[lp] : UINT32_MAX;
+        const std::uint32_t phys = is_swa
+            ? (slot * d.swa_ring_pages + (lp % d.swa_ring_pages))
+            : ((lp < d.table.block_table_stride) ? table[lp] : UINT32_MAX);
         if (wave < 2u) {
             const std::uint32_t kvh = wave;
             const std::uint32_t kcol = kMuseMcuQuery + kvh * kMuseMcuHeadDim + lane * 4u;
@@ -674,9 +677,9 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
                 const bf16_t* kv_k = w.k_ready[b] + kvh * kMuseMcuHeadDim;
                 const bf16_t* kv_v = w.v_buf[b] + kvh * kMuseMcuHeadDim;
                 if constexpr (kIsRotG4) {
-                    kv_append_rotg4_warp<kKBits>(d.kv_rotg4, lidx, phys, pos_b, kvh, kv_k, kv_v);
+                    kv_append_rotg4_warp<kKBits>(rkv, l.kv_layer_index, phys, pos_b, kvh, kv_k, kv_v);
                 } else {
-                    kv_append_bf16_warp(d.kv_bf16, lidx, phys, pos_b, kvh, kv_k, kv_v);
+                    kv_append_bf16_warp(bkv, l.kv_layer_index, phys, pos_b, kvh, kv_k, kv_v);
                 }
             } else if (lane == 0u && d.error_word != nullptr) {
                 atomicOr(d.error_word, 1u);
@@ -808,7 +811,7 @@ __device__ void sparse_prot_impl(const MuseMcuLayerNodeArgs* na) {
             break;
         }
         load_page_to_lds<kIsRotG4, kKBits>(
-            d, lidx, phys, lp * kPageTokens, min_pos_any, max_vis_tokens, kvh, k_lds, v_lds);
+            d.kv_rotg4, d.kv_bf16, l.kv_layer_index, phys, lp * kPageTokens, min_pos_any, max_vis_tokens, kvh, k_lds, v_lds);
         attend_page_regs<kIsRotG4>(
             d, w, l.sliding_window, qh, lp * kPageTokens, m_base, local_rows,
             sm_scale_log2, k_lds, v_lds, m_cur, l_cur, ov);
@@ -886,9 +889,12 @@ __device__ void attn_split_impl(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t vis_pages_span = total_vis_pages - first_page;
 
     const std::uint32_t slot = static_cast<std::uint32_t>(d.slots[0]);
+    const bool is_swa = (l.swa_layer_index != UINT32_MAX) && (d.swa_ring_pages > 0u);
     const std::uint32_t* table =
         d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride;
-    const std::uint32_t max_pages = kIsRotG4 ? d.kv_rotg4.num_pages : d.kv_bf16.num_pages;
+    const auto& rkv = is_swa ? d.swa_kv_rotg4 : d.kv_rotg4;
+    const auto& bkv = is_swa ? d.swa_kv_bf16 : d.kv_bf16;
+    const std::uint32_t max_pages = kIsRotG4 ? rkv.num_pages : bkv.num_pages;
 
     __shared__ float k_lds[kPageTokens][kMuseMcuHeadDim];
     __shared__ float v_lds[kPageTokens][kMuseMcuHeadDim];
@@ -933,13 +939,15 @@ __device__ void attn_split_impl(const MuseMcuLayerNodeArgs* na) {
     }
     for (std::uint32_t idx = split; idx < loop_count; idx += kMuseMcuAttnSplits) {
         const std::uint32_t lp = use_sp ? w.ring_pages[kvh][idx] : (first_page + idx);
-        const std::uint32_t phys = static_cast<std::uint32_t>(table[lp]);
+        const std::uint32_t phys = is_swa
+            ? (slot * d.swa_ring_pages + (lp % d.swa_ring_pages))
+            : static_cast<std::uint32_t>(table[lp]);
         if (phys >= max_pages) {
             if (t == 0u && d.error_word != nullptr) atomicOr(d.error_word, 1u);
             break;
         }
         load_page_to_lds<kIsRotG4, kKBits>(
-            d, lidx, phys, lp * kPageTokens, min_pos_any, max_vis_tokens, kvh, k_lds, v_lds);
+            rkv, bkv, l.kv_layer_index, phys, lp * kPageTokens, min_pos_any, max_vis_tokens, kvh, k_lds, v_lds);
         attend_page_regs<kIsRotG4>(
             d, w, l.sliding_window, qh, lp * kPageTokens, m_base, local_rows,
             sm_scale_log2, k_lds, v_lds, m_cur, l_cur, ov);

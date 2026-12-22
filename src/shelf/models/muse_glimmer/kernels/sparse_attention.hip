@@ -585,15 +585,29 @@ MuseGlimmerSparseState::~MuseGlimmerSparseState() noexcept {
 
 Status MuseGlimmerSparseState::shutdown() noexcept {
     hipError_t first_err = hipSuccess;
-    free_dev(tile_compact_bits_, first_err);
-    free_dev(d_chunk_active_k_, first_err);
-    free_dev(chunk_selected_pages_, first_err);
-    free_dev(chunk_scores_, first_err);
-    free_dev(tile_scores_, first_err);
-    free_dev(tile_q_radius_, first_err);
-    free_dev(tile_q_centroid_, first_err);
-    free_dev(k_radius_, first_err);
-    free_dev(k_centroid_, first_err);
+    if (arena_backed_) {
+        arena_buf_ = gpu::Tensor{};
+        arena_backed_ = false;
+        tile_compact_bits_ = nullptr;
+        d_chunk_active_k_ = nullptr;
+        chunk_selected_pages_ = nullptr;
+        chunk_scores_ = nullptr;
+        tile_scores_ = nullptr;
+        tile_q_radius_ = nullptr;
+        tile_q_centroid_ = nullptr;
+        k_radius_ = nullptr;
+        k_centroid_ = nullptr;
+    } else {
+        free_dev(tile_compact_bits_, first_err);
+        free_dev(d_chunk_active_k_, first_err);
+        free_dev(chunk_selected_pages_, first_err);
+        free_dev(chunk_scores_, first_err);
+        free_dev(tile_scores_, first_err);
+        free_dev(tile_q_radius_, first_err);
+        free_dev(tile_q_centroid_, first_err);
+        free_dev(k_radius_, first_err);
+        free_dev(k_centroid_, first_err);
+    }
     num_global_layers_ = 0u;
     kv_num_pages_ = 0u;
     max_logical_pages_ = 0u;
@@ -606,6 +620,121 @@ Status MuseGlimmerSparseState::shutdown() noexcept {
         return Status::hip_error("muse_glimmer sparse shutdown", hipGetErrorString(first_err),
                                  __FILE__, __LINE__);
     }
+    return Status::make_ok();
+}
+
+std::size_t MuseGlimmerSparseState::required_bytes(
+    std::uint32_t num_global_layers,
+    std::uint32_t kv_num_pages,
+    std::uint32_t max_logical_pages,
+    std::uint32_t q_heads,
+    std::uint32_t kv_heads,
+    std::uint32_t head_dim,
+    std::uint32_t max_prefill_rows) noexcept {
+    if (num_global_layers == 0u || max_logical_pages == 0u ||
+        q_heads == 0u || kv_heads == 0u || head_dim != kHeadDim) {
+        return 0u;
+    }
+    const auto a256 = [](std::size_t v) noexcept -> std::size_t {
+        return (v + 255u) & ~static_cast<std::size_t>(255u);
+    };
+    const std::uint32_t need_tiles =
+        std::max<std::uint32_t>(1u, (max_prefill_rows + kPrefillTileRows - 1u) / kPrefillTileRows);
+    const std::uint32_t need_words = (max_logical_pages + 31u) / 32u;
+    const std::size_t kv_head_count =
+        static_cast<std::size_t>(num_global_layers) * kv_num_pages * kv_heads;
+    const std::size_t kv_elems = kv_head_count * head_dim;
+    const std::size_t q_tile_heads = static_cast<std::size_t>(need_tiles) * q_heads;
+    const std::size_t q_tile_elems = q_tile_heads * head_dim;
+    const std::size_t score_elems = static_cast<std::size_t>(need_tiles) * max_logical_pages;
+    const std::size_t bits_elems = static_cast<std::size_t>(need_tiles) * need_words;
+    return a256(kv_elems * sizeof(bf16_t)) +
+           a256(kv_head_count * sizeof(float)) +
+           a256(q_tile_elems * sizeof(bf16_t)) +
+           a256(q_tile_heads * sizeof(float)) +
+           a256(score_elems * sizeof(float)) +
+           a256(static_cast<std::size_t>(max_logical_pages) * sizeof(float)) +
+           a256(static_cast<std::size_t>(max_logical_pages) * sizeof(std::uint32_t)) +
+           a256(sizeof(std::uint32_t)) +
+           a256(bits_elems * sizeof(std::uint32_t));
+}
+
+Status MuseGlimmerSparseState::init_from_arena(
+    gpu::GpuArena& arena,
+    std::uint32_t num_global_layers,
+    std::uint32_t kv_num_pages,
+    std::uint32_t max_logical_pages,
+    std::uint32_t q_heads,
+    std::uint32_t kv_heads,
+    std::uint32_t head_dim,
+    std::uint32_t max_prefill_rows) {
+    if (num_global_layers == 0u || kv_num_pages == 0u || max_logical_pages == 0u ||
+        q_heads == 0u || kv_heads == 0u || head_dim != kHeadDim) {
+        return Status::invalid_argument("muse_glimmer sparse: invalid geometry", __FILE__, __LINE__);
+    }
+    const std::uint32_t need_tiles =
+        std::max<std::uint32_t>(1u, (max_prefill_rows + kPrefillTileRows - 1u) / kPrefillTileRows);
+    const std::uint32_t need_words = (max_logical_pages + 31u) / 32u;
+    if (initialized() &&
+        num_global_layers_ == num_global_layers &&
+        kv_num_pages_ >= kv_num_pages &&
+        max_logical_pages_ >= max_logical_pages &&
+        q_heads_ == q_heads &&
+        kv_heads_ == kv_heads &&
+        head_dim_ == head_dim &&
+        max_tiles_ >= need_tiles &&
+        max_compact_words_ >= need_words) {
+        return Status::make_ok();
+    }
+
+    (void)shutdown();
+
+    const std::size_t total_bytes = required_bytes(
+        num_global_layers, kv_num_pages, max_logical_pages,
+        q_heads, kv_heads, head_dim, max_prefill_rows);
+    auto alloc = arena.allocate_aligned(total_bytes, 256u);
+    if (!alloc.ok()) return alloc.status();
+    auto tensor = gpu::Tensor::create<std::uint8_t>(alloc.release(), {total_bytes}, {1u});
+    if (!tensor.ok()) return tensor.status();
+    arena_buf_ = tensor.release();
+    arena_backed_ = true;
+
+    const auto a256 = [](std::size_t v) noexcept -> std::size_t {
+        return (v + 255u) & ~static_cast<std::size_t>(255u);
+    };
+    const std::size_t kv_head_count =
+        static_cast<std::size_t>(num_global_layers) * kv_num_pages * kv_heads;
+    const std::size_t kv_elems = kv_head_count * head_dim;
+    const std::size_t q_tile_heads = static_cast<std::size_t>(need_tiles) * q_heads;
+    const std::size_t q_tile_elems = q_tile_heads * head_dim;
+    const std::size_t score_elems = static_cast<std::size_t>(need_tiles) * max_logical_pages;
+    const std::size_t bits_elems = static_cast<std::size_t>(need_tiles) * need_words;
+
+    std::uint8_t* base = arena_buf_.data<std::uint8_t>();
+    std::size_t off = 0u;
+    auto take = [&](std::size_t bytes) noexcept -> void* {
+        void* p = base + off;
+        off += a256(bytes);
+        return p;
+    };
+    k_centroid_ = static_cast<bf16_t*>(take(kv_elems * sizeof(bf16_t)));
+    k_radius_ = static_cast<float*>(take(kv_head_count * sizeof(float)));
+    tile_q_centroid_ = static_cast<bf16_t*>(take(q_tile_elems * sizeof(bf16_t)));
+    tile_q_radius_ = static_cast<float*>(take(q_tile_heads * sizeof(float)));
+    tile_scores_ = static_cast<float*>(take(score_elems * sizeof(float)));
+    chunk_scores_ = static_cast<float*>(take(static_cast<std::size_t>(max_logical_pages) * sizeof(float)));
+    chunk_selected_pages_ = static_cast<std::uint32_t*>(take(static_cast<std::size_t>(max_logical_pages) * sizeof(std::uint32_t)));
+    d_chunk_active_k_ = static_cast<std::uint32_t*>(take(sizeof(std::uint32_t)));
+    tile_compact_bits_ = static_cast<std::uint32_t*>(take(bits_elems * sizeof(std::uint32_t)));
+
+    num_global_layers_ = num_global_layers;
+    kv_num_pages_ = kv_num_pages;
+    max_logical_pages_ = max_logical_pages;
+    q_heads_ = q_heads;
+    kv_heads_ = kv_heads;
+    head_dim_ = head_dim;
+    max_tiles_ = need_tiles;
+    max_compact_words_ = need_words;
     return Status::make_ok();
 }
 

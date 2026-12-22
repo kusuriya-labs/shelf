@@ -99,7 +99,7 @@ void compute_usage(const char* prog, bool all) {
         {"--moe-cpu", "use AVX2 cold experts (single GPU, EXL3)", CliHelpTier::Advanced},
         {"--moe-host-experts N", "routed experts per layer kept in host memory (default 0)", CliHelpTier::Advanced},
         {"--dflash2-tree-budget N|auto", "tree verify rows (default 0 = chain)", CliHelpTier::Advanced},
-        {"--dflash2-drafts N", "speculative draft tokens per round (default 7)", CliHelpTier::Advanced},
+        {"--dflash2-drafts N", "speculative draft tokens per round (default: model default, 15 on MuseGlimmer, 7 otherwise)", CliHelpTier::Advanced},
         {"--dflash2-adaptive", "adjust DFlash2 draft count from acceptance and parallelism (default ON)", CliHelpTier::Advanced},
         {"--no-dflash2-adaptive", "disable dynamic DFlash2 draft count", CliHelpTier::Advanced},
         {"--dflash2-max-sessions N", "requests that may speculate at once (default min(max-concurrent-requests, 8))", CliHelpTier::Advanced},
@@ -312,6 +312,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
                 fprintf(stderr, "bad --dflash2-drafts\n");
                 return kComputeParseError;
             }
+            opt.dflash2_drafts_explicit = true;
         } else if (std::strcmp(argv[i], "--dflash2-tree-budget") == 0 && i + 1 < argc) {
             const char* value = argv[++i];
             opt.dflash2_tree_budget_explicit = true;
@@ -724,7 +725,10 @@ int resolve_compute_default_options(ComputeOptions& opt,
     requested.mtp = (opt.mtp_mode == shelf::models::MtpMode::ForceOn);
     requested.mtp_drafts = static_cast<uint32_t>(opt.mtp_drafts);
     requested.dflash2 = compute_dflash_enabled(opt);
-    requested.dflash2_drafts = static_cast<uint32_t>(opt.dflash2_drafts);
+    requested.dflash2_drafts =
+        (opt.dflash2_drafts_explicit || opt.dflash2_tree_budget_auto)
+            ? static_cast<uint32_t>(opt.dflash2_drafts)
+            : 0u;
     if (requested.mtp && opt.tp > 1) {
         requested.private_target_weights = true;
         requested.private_target_lm_head = true;
@@ -739,6 +743,14 @@ int resolve_compute_default_options(ComputeOptions& opt,
         return fail(resolved_result.status().message());
     }
     shelf::models::ResolvedModelOptions resolved = resolved_result.release();
+    if (compute_dflash_enabled(opt)) {
+        if (!opt.dflash2_drafts_explicit && !opt.dflash2_tree_budget_auto &&
+            opt.dflash2_tree_budget != 0 &&
+            resolved.dflash2_drafts > opt.dflash2_tree_budget - 1u) {
+            resolved.dflash2_drafts = static_cast<uint32_t>(opt.dflash2_tree_budget - 1u);
+        }
+        opt.dflash2_drafts = resolved.dflash2_drafts;
+    }
     const int def_rc = resolve_compute_defaults(opt, resolved, error_out);
     if (def_rc != kComputeParseOk) return def_rc;
 

@@ -451,6 +451,9 @@ Status ComputeSession::initialize_single_gpu_runtime() {
     exec_config.target_hidden_tap_count = state.config_.target_hidden_tap_count;
     exec_config.tp_combine_f32 = state.config_.tp_combine_f32;
     exec_config.max_context_tokens = state.config_.max_seq_len + 1u;
+    exec_config.kv_page_tokens = state.config_.page_tokens;
+    exec_config.kv_cache_dtype = state.config_.kv_cache_dtype;
+    exec_config.rotg4_kv_format = state.config_.rotg4_kv_format;
     exec_config.backend = state.config_.decode_backend;
     exec_config.disable_head_screen = state.config_.require_exact_logits || runtime::logit_bias_enabled();
     exec_config.allocate_rope_positions = vision_plan.enabled && vision_plan.uses_mrope;
@@ -611,6 +614,31 @@ Status ComputeSession::initialize_single_gpu_runtime() {
     if (state.config_.draft_config_ready &&
         prepare_request.budget.safety_margin_bytes == 0u) {
         prepare_request.budget.safety_margin_bytes = 16ull * 1024ull * 1024ull;
+    }
+    const std::size_t kv_aux_per_page = loaded_model.kv_aux_bytes_per_page(
+        state.config_.kv_cache_dtype, state.config_.page_tokens);
+    const std::size_t kv_aux_fixed = loaded_model.kv_aux_fixed_bytes(
+        state.config_.kv_cache_dtype, max_blocks_per_sequence, state.exec_max_tokens_);
+    if (kv_aux_per_page > 0u || kv_aux_fixed > 0u) {
+        const std::size_t base_used =
+            prepare_request.budget.arena_used +
+            prepare_request.budget.explicit_workspace_reserve +
+            prepare_request.budget.prefix_bytes +
+            prepare_request.budget.draft_runtime_bytes +
+            prepare_request.budget.optional_reserve_bytes +
+            prepare_request.budget.safety_margin_bytes;
+        const std::size_t avail_for_kv =
+            prepare_request.budget.arena_capacity > base_used
+                ? (prepare_request.budget.arena_capacity - base_used)
+                : 0u;
+        const std::size_t eff_page = kv_page_bytes + kv_aux_per_page;
+        const std::size_t est_pages =
+            (avail_for_kv > kv_aux_fixed && eff_page > 0u)
+                ? ((avail_for_kv - kv_aux_fixed) / eff_page)
+                : 0u;
+        const std::size_t kv_aux_reserve =
+            kv_aux_fixed + (est_pages + 64u) * kv_aux_per_page + 4096u;
+        prepare_request.budget.optional_reserve_bytes += kv_aux_reserve;
     }
     prepare_request.budget.page_tokens = state.config_.page_tokens;
     prepare_request.budget.num_attention_layers = num_attn_layers;

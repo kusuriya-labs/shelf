@@ -29,6 +29,7 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
+#include <shelf/inference/state/swa_ring_kv_pool.h>
 #include <shelf/inference/state/state_pool.h>
 #include <shelf/runtime/batch/device_batch_context.h>
 #include <shelf/runtime/cvec.h>
@@ -295,6 +296,9 @@ struct ExecutorConfig {
     bool disable_head_screen = false;
     bool mtp_draft = false;
     bool allocate_rope_positions = false;
+    uint32_t kv_page_tokens = 16u;
+    ::shelf::kernel::KVCacheDType kv_cache_dtype = ::shelf::kernel::KVCacheDType::BF16;
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     shelf::scheduling::StopTokens stop_tokens;
 };
 
@@ -332,6 +336,11 @@ struct ExecutorModelInput {
     bool uses_ple_conv_state = false;
     std::uint32_t ple_conv_layers = 0;
     std::uint32_t ple_conv_channels = 0;
+    bool uses_swa_ring_state = false;
+    std::uint32_t swa_layers = 0;
+    std::uint32_t swa_window = 0;
+    std::uint32_t swa_kv_heads = 0;
+    std::uint32_t swa_head_dim = 0;
 };
 
 struct ModelDefinition {
@@ -495,6 +504,7 @@ struct Executor {
     SequenceSlotPool* sequence_pool = nullptr;
     GdnStatePool* gdn_state_pool = nullptr;
     PagedKVPool* kv_pool = nullptr;
+    gpu::GpuArena* backing_arena = nullptr;
     void bind_kv_pool(PagedKVPool& pool) {
         kv_pool = &pool;
         auto ms = host_model_state;
@@ -512,8 +522,10 @@ struct Executor {
     }
     bool uses_qsa_state = false;
     bool uses_ple_conv_state = false;
+    bool uses_swa_ring_state = false;
     std::unique_ptr<::shelf::state::QsaKeyStatePool> qsa_state_pool;
     std::unique_ptr<::shelf::state::PleConvStatePool> ple_conv_state_pool;
+    std::unique_ptr<::shelf::state::SwaRingKvPool> swa_ring_kv_pool;
     ::shelf::state::StatePoolSet state_pools;
     ExternalInputPreparer external_input_preparer;
     ExternalPrefixRestoreHandler external_prefix_restore;
@@ -679,6 +691,11 @@ struct ExecutorPlan {
     bool uses_ple_conv_state = false;
     std::uint32_t ple_conv_layers = 0;
     std::uint32_t ple_conv_channels = 0;
+    bool uses_swa_ring_state = false;
+    std::uint32_t swa_layers = 0;
+    std::uint32_t swa_window = 0;
+    std::uint32_t swa_kv_heads = 0;
+    std::uint32_t swa_head_dim = 0;
     uint32_t max_sequences = 0;
 
     bool direct_only = false;

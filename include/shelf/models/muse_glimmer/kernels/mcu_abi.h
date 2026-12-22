@@ -36,6 +36,8 @@ struct MuseGlimmerLayerDesc {
     std::uint32_t rope_table_index;
     std::uint32_t apply_rope;
     std::uint32_t global_layer_index;
+    std::uint32_t swa_layer_index;
+    std::uint32_t kv_layer_index;
 };
 
 inline constexpr std::uint32_t kMuseMcuMaxTaps = 8u;
@@ -171,6 +173,9 @@ struct alignas(64) MuseMcuDynamicArgs {
     state::SequenceBlockTableDeviceView table{};
     state::PagedKVPoolRotG4View kv_rotg4{};
     state::PagedKVPoolBF16View kv_bf16{};
+    state::PagedKVPoolRotG4View swa_kv_rotg4{};
+    state::PagedKVPoolBF16View swa_kv_bf16{};
+    std::uint32_t swa_ring_pages = 0u;
     std::uint32_t kv_is_rotg4 = 0u;
     std::uint32_t kv_k_bits = 5u;
     std::uint32_t rows = 0u;

@@ -22,6 +22,23 @@ bool muse_glimmer_mcu_resident_eligible(
 
 }
 
+const runtime::DFlash2AdaptiveCostProfile* muse_glimmer_dflash2_adaptive_profile() noexcept {
+    static constexpr runtime::DFlash2AdaptiveCostProfile kProfile{
+        15u,
+        7u,
+        3u,
+        2u,
+        {
+            {1.0, 31.5, 39.2, 0.28},
+            {2.0, 34.0, 42.0, 0.70},
+            {4.0, 39.0, 47.0, 1.40},
+            {8.0, 49.0, 56.0, 2.80},
+            {16.0, 68.0, 74.0, 5.60},
+        },
+    };
+    return &kProfile;
+}
+
 Result<shelf::runtime::ModelDefinition> build_model_definition(
     const Config& config,
     const ModelWeights& weights,
@@ -59,7 +76,22 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.rope.legacy_theta = static_cast<float>(config.rope_theta);
     resolved.kv.head_dim = static_cast<std::uint32_t>(config.head_dim);
     resolved.kv.kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
-    resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
+    std::uint32_t num_global_layers = 0u;
+    std::uint32_t num_swa_layers = 0u;
+    for (std::size_t i = 0u; i < config.num_hidden_layers; ++i) {
+        if (config.is_sliding(i)) ++num_swa_layers;
+        else ++num_global_layers;
+    }
+    if (num_swa_layers > 0u && num_global_layers > 0u) {
+        resolved.kv.num_attention_layers = num_global_layers;
+        input.uses_swa_ring_state = true;
+        input.swa_layers = num_swa_layers;
+        input.swa_window = static_cast<std::uint32_t>(config.sliding_window);
+        input.swa_kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
+        input.swa_head_dim = static_cast<std::uint32_t>(config.head_dim);
+    } else {
+        resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
+    }
     const bool mcu_shape_ok =
         config.hidden_size == kMuseMcuHidden &&
         config.intermediate_size == kMuseMcuInter &&
@@ -70,9 +102,40 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     if (mcu_shape_ok) {
         resolved.custom_decode.resident_eligible = &muse_glimmer_mcu_resident_eligible;
     }
+    resolved.custom_decode.dflash2_adaptive_profile = muse_glimmer_dflash2_adaptive_profile();
     resolved.gdn_key_heads = 0u;
     resolved.default_verify_graph_cache = !(mcu_shape_ok && muse_glimmer_mcu_env_enabled());
     resolved.stop_tokens = config.stop_tokens;
+    auto state_ref = std::static_pointer_cast<DirectModelState>(resolved.direct_forward.state);
+    definition.post_create = [state_ref = std::move(state_ref)](::shelf::runtime::Executor& ex) -> Status {
+        if (!state_ref || !muse_glimmer_sparse_env_enabled() ||
+            state_ref->num_global_layers == 0u || state_ref->head_dim != 128u ||
+            ex.backing_arena == nullptr || ex.kv_pool == nullptr || ex.sequence_pool == nullptr) {
+            return Status::make_ok();
+        }
+        const auto dtype = ex.kv_pool->dtype();
+        if (dtype != kernel::KVCacheDType::ROTG4 && dtype != kernel::KVCacheDType::BF16) {
+            return Status::make_ok();
+        }
+        const std::uint32_t num_pages = ex.kv_pool->num_pages();
+        const std::uint32_t bt_stride = ex.sequence_pool->device_view().block_table_stride;
+        if (num_pages == 0u || bt_stride == 0u) return Status::make_ok();
+        const std::size_t need = MuseGlimmerSparseState::required_bytes(
+            state_ref->num_global_layers, num_pages, bt_stride,
+            state_ref->num_attention_heads, state_ref->num_key_value_heads,
+            state_ref->head_dim, state_ref->max_batch_rows);
+        const std::size_t arena_free =
+            ex.backing_arena->capacity() > ex.backing_arena->used()
+                ? (ex.backing_arena->capacity() - ex.backing_arena->used())
+                : 0u;
+        if (arena_free < need + 256u) {
+            return Status::make_ok();
+        }
+        return state_ref->sparse_state.init_from_arena(
+            *ex.backing_arena, state_ref->num_global_layers, num_pages, bt_stride,
+            state_ref->num_attention_heads, state_ref->num_key_value_heads,
+            state_ref->head_dim, state_ref->max_batch_rows);
+    };
     return definition;
 }
 

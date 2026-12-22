@@ -1,5 +1,7 @@
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/inference/execution/direct_ops.h>
+#include <shelf/inference/state/state_spec.h>
+#include <shelf/inference/state/swa_ring_kv_pool.h>
 #include <shelf/kernels/fused/exl3/producer_rotate_rows.h>
 #include <shelf/models/common/weight_slot.h>
 #include <shelf/runtime/execution/row_bucket.h>
@@ -74,6 +76,35 @@ std::size_t compute_workspace_bytes(
     return static_cast<std::size_t>(std::max({attn_bytes, mlp_bytes, tail_bytes}) + 1024u);
 }
 
+class ScopedSwaKvView {
+ public:
+    ScopedSwaKvView(HostExecutionContext& ctx, const ::shelf::state::SwaRingKvPoolDeviceView& swa) noexcept
+        : ctx_(ctx),
+          saved_bt_(ctx.model_state.block_table),
+          saved_bf16_(ctx.model_state.kv_bf16),
+          saved_fp8_(ctx.model_state.kv_fp8),
+          saved_rotg4_(ctx.model_state.kv_rotg4) {
+        ctx_.model_state.block_table = swa.block_table;
+        ctx_.model_state.kv_bf16 = swa.kv_bf16;
+        ctx_.model_state.kv_fp8 = swa.kv_fp8;
+        ctx_.model_state.kv_rotg4 = swa.kv_rotg4;
+    }
+
+    ~ScopedSwaKvView() noexcept {
+        ctx_.model_state.block_table = saved_bt_;
+        ctx_.model_state.kv_bf16 = saved_bf16_;
+        ctx_.model_state.kv_fp8 = saved_fp8_;
+        ctx_.model_state.kv_rotg4 = saved_rotg4_;
+    }
+
+ private:
+    HostExecutionContext& ctx_;
+    ::shelf::state::SequenceBlockTableDeviceView saved_bt_;
+    ::shelf::state::PagedKVPoolBF16View saved_bf16_;
+    ::shelf::state::PagedKVPoolFP8View saved_fp8_;
+    ::shelf::state::PagedKVPoolRotG4View saved_rotg4_;
+};
+
 bool muse_glimmer_attention_plan_sig(
     void* model_state,
     const HostExecutionContext& ctx,
@@ -84,6 +115,11 @@ bool muse_glimmer_attention_plan_sig(
         out_key = 0u;
         return true;
     }
+    const auto* swa_view = st->uses_swa_ring
+        ? ctx.model_state.state_table.device_view_as<::shelf::state::SwaRingKvPoolDeviceView>(
+              ::shelf::state::kStateIdSwaRing)
+        : nullptr;
+    if (st->uses_swa_ring && swa_view == nullptr) return false;
     constexpr std::size_t kMaxDistinct = 8u;
     std::uint32_t seen_win[kMaxDistinct]{};
     std::uint32_t seen_layer[kMaxDistinct]{};
@@ -106,8 +142,19 @@ bool muse_glimmer_attention_plan_sig(
     }
     std::uint32_t key = 0u;
     for (std::size_t k = 0u; k < seen_count; ++k) {
+        const auto& sl = st->layers[seen_layer[k]];
+        const bool is_swa = st->uses_swa_ring && sl.swa_layer_index != UINT32_MAX;
+        HostExecutionContext layer_ctx = ctx;
+        if (is_swa) {
+            layer_ctx.model_state.block_table = swa_view->block_table;
+            layer_ctx.model_state.kv_bf16 = swa_view->kv_bf16;
+            layer_ctx.model_state.kv_fp8 = swa_view->kv_fp8;
+            layer_ctx.model_state.kv_rotg4 = swa_view->kv_rotg4;
+        }
         DirectPagedAttentionRequest req{};
-        req.layer = seen_layer[k];
+        req.layer = st->uses_swa_ring
+            ? (is_swa ? sl.swa_layer_index : sl.global_layer_index)
+            : seen_layer[k];
         req.q = reinterpret_cast<const bf16_t*>(ctx.workspace);
         req.q_row_stride = st->q_features;
         req.output = ctx.workspace;
@@ -117,7 +164,7 @@ bool muse_glimmer_attention_plan_sig(
         req.head_dim = st->head_dim;
         req.scale = st->sm_scale;
         req.sliding_window = seen_win[k];
-        auto sig = direct_paged_attention_plan_signature(req, ctx, use_prefill);
+        auto sig = direct_paged_attention_plan_signature(req, layer_ctx, use_prefill);
         if (!sig.ok()) return false;
         key = k == 0u ? sig.value() : (key ^ (sig.value() * 2654435761u + static_cast<std::uint32_t>(k)));
     }
@@ -143,6 +190,13 @@ Status run_muse_glimmer_direct(
     auto* token_hidden = static_cast<bf16_t*>(ctx.external_outputs[3]);
     if (token_ids == nullptr || token_hidden == nullptr) {
         return Status::invalid_state("muse_glimmer direct: missing io buffers", __FILE__, __LINE__);
+    }
+    const auto* swa_view = st->uses_swa_ring
+        ? ctx.model_state.state_table.device_view_as<::shelf::state::SwaRingKvPoolDeviceView>(
+              ::shelf::state::kStateIdSwaRing)
+        : nullptr;
+    if (st->uses_swa_ring && swa_view == nullptr) {
+        return Status::invalid_state("muse_glimmer direct: missing SWA ring pool", __FILE__, __LINE__);
     }
 
     const MuseGlimmerSparseConfig sparse_cfg = read_sparse_config_from_env();
@@ -413,31 +467,13 @@ Status run_muse_glimmer_direct(
                     if (!s.ok()) return s;
                 }
 
-                s = direct_kv_append(i, k_ready, kv, v, kv, kv, d, ctx, stream);
-                if (!s.ok()) return s;
-
-                if (sparse_active && l.global_layer_index != UINT32_MAX &&
-                    st->sparse_state.initialized()) {
-                    s = launch_muse_sparse_metadata_update(
-                        st->sparse_state, l.global_layer_index,
-                        k_ready, kv, st->num_key_value_heads, d, ctx, stream);
+                const bool use_swa_ring = st->uses_swa_ring && l.swa_layer_index != UINT32_MAX;
+                if (use_swa_ring) {
+                    ScopedSwaKvView swa_guard(ctx, *swa_view);
+                    s = direct_kv_append(l.swa_layer_index, k_ready, kv, v, kv, kv, d, ctx, stream);
                     if (!s.ok()) return s;
-                }
-
-                bool sparse_prefill_done = false;
-                if (sparse_active &&
-                    l.global_layer_index != UINT32_MAX && st->sparse_state.initialized()) {
-                    s = try_muse_glimmer_sparse_prefill(
-                        st->sparse_state, sparse_cfg, i, l.global_layer_index,
-                        q_ready, q, context, q,
-                        st->num_attention_heads, st->num_key_value_heads, d,
-                        st->sm_scale, ctx, stream, sparse_prefill_done);
-                    if (!s.ok()) return s;
-                }
-
-                if (!sparse_prefill_done) {
                     DirectPagedAttentionRequest attn_req{};
-                    attn_req.layer = i;
+                    attn_req.layer = l.swa_layer_index;
                     attn_req.q = q_ready;
                     attn_req.q_row_stride = q;
                     attn_req.output = context;
@@ -449,6 +485,45 @@ Status run_muse_glimmer_direct(
                     attn_req.sliding_window = l.sliding_window;
                     s = direct_paged_attention(attn_req, ctx, stream);
                     if (!s.ok()) return s;
+                } else {
+                    const std::uint32_t kv_layer = st->uses_swa_ring ? l.global_layer_index : i;
+                    s = direct_kv_append(kv_layer, k_ready, kv, v, kv, kv, d, ctx, stream);
+                    if (!s.ok()) return s;
+
+                    if (sparse_active && l.global_layer_index != UINT32_MAX &&
+                        st->sparse_state.initialized()) {
+                        s = launch_muse_sparse_metadata_update(
+                            st->sparse_state, l.global_layer_index,
+                            k_ready, kv, st->num_key_value_heads, d, ctx, stream);
+                        if (!s.ok()) return s;
+                    }
+
+                    bool sparse_prefill_done = false;
+                    if (sparse_active &&
+                        l.global_layer_index != UINT32_MAX && st->sparse_state.initialized()) {
+                        s = try_muse_glimmer_sparse_prefill(
+                            st->sparse_state, sparse_cfg, kv_layer, l.global_layer_index,
+                            q_ready, q, context, q,
+                            st->num_attention_heads, st->num_key_value_heads, d,
+                            st->sm_scale, ctx, stream, sparse_prefill_done);
+                        if (!s.ok()) return s;
+                    }
+
+                    if (!sparse_prefill_done) {
+                        DirectPagedAttentionRequest attn_req{};
+                        attn_req.layer = kv_layer;
+                        attn_req.q = q_ready;
+                        attn_req.q_row_stride = q;
+                        attn_req.output = context;
+                        attn_req.output_dtype = RT::ValueDType::F32;
+                        attn_req.output_row_stride = q;
+                        attn_req.q_features = q;
+                        attn_req.head_dim = d;
+                        attn_req.scale = st->sm_scale;
+                        attn_req.sliding_window = l.sliding_window;
+                        s = direct_paged_attention(attn_req, ctx, stream);
+                        if (!s.ok()) return s;
+                    }
                 }
 
                 const auto& ow = ctx.weights[l.o_proj];
@@ -809,13 +884,21 @@ Result<DirectBuildResult> build_direct_forward(
         dst.sliding_window = c.is_sliding(i) ? static_cast<std::uint32_t>(c.sliding_window) : 0u;
         if (dst.sliding_window == 0u) {
             dst.global_layer_index = state->num_global_layers++;
+            dst.swa_layer_index = UINT32_MAX;
         } else {
             dst.global_layer_index = UINT32_MAX;
+            dst.swa_layer_index = state->num_swa_layers++;
         }
         const double theta = c.rope_theta_for(i);
         dst.apply_rope = theta > 0.0;
         dst.rope_theta = static_cast<float>(theta);
         dst.rope_table_index = dst.apply_rope ? register_rope_theta(theta) : 0u;
+    }
+    state->uses_swa_ring = (state->num_swa_layers > 0u && state->num_global_layers > 0u);
+    if (!state->uses_swa_ring) {
+        for (auto& l : state->layers) {
+            l.swa_layer_index = UINT32_MAX;
+        }
     }
     state->final_norm_param = add_param(w.final_norm);
     state->lm_head_weight = add_weight(w.lm_head);

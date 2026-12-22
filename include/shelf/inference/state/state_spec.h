@@ -16,6 +16,7 @@ inline constexpr std::uint32_t kStateIdGdn = 1u;
 inline constexpr std::uint32_t kStateIdQsaKey = 2u;
 inline constexpr std::uint32_t kStateIdPleConv = 3u;
 inline constexpr std::uint32_t kStateIdLoopThink = 4u;
+inline constexpr std::uint32_t kStateIdSwaRing = 5u;
 
 struct StateSpec {
     std::uint32_t state_id = 0u;

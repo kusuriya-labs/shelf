@@ -2444,10 +2444,13 @@ Executor::Executor(Executor&& other) noexcept
       sequence_pool(other.sequence_pool),
       gdn_state_pool(other.gdn_state_pool),
       kv_pool(other.kv_pool),
+      backing_arena(other.backing_arena),
       uses_qsa_state(other.uses_qsa_state),
       uses_ple_conv_state(other.uses_ple_conv_state),
+      uses_swa_ring_state(other.uses_swa_ring_state),
       qsa_state_pool(std::move(other.qsa_state_pool)),
       ple_conv_state_pool(std::move(other.ple_conv_state_pool)),
+      swa_ring_kv_pool(std::move(other.swa_ring_kv_pool)),
       state_pools(std::move(other.state_pools)),
       external_input_preparer(std::move(other.external_input_preparer)),
       external_prefix_restore(std::move(other.external_prefix_restore)),
@@ -2646,10 +2649,13 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         sequence_pool = other.sequence_pool;
         gdn_state_pool = other.gdn_state_pool;
         kv_pool = other.kv_pool;
+        backing_arena = other.backing_arena;
         uses_qsa_state = other.uses_qsa_state;
         uses_ple_conv_state = other.uses_ple_conv_state;
+        uses_swa_ring_state = other.uses_swa_ring_state;
         qsa_state_pool = std::move(other.qsa_state_pool);
         ple_conv_state_pool = std::move(other.ple_conv_state_pool);
+        swa_ring_kv_pool = std::move(other.swa_ring_kv_pool);
         state_pools = std::move(other.state_pools);
         external_input_preparer = std::move(other.external_input_preparer);
         external_prefix_restore = std::move(other.external_prefix_restore);
@@ -2823,10 +2829,13 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         other.sequence_pool = nullptr;
         other.gdn_state_pool = nullptr;
         other.kv_pool = nullptr;
+        other.backing_arena = nullptr;
         other.uses_qsa_state = false;
         other.uses_ple_conv_state = false;
+        other.uses_swa_ring_state = false;
         other.qsa_state_pool.reset();
         other.ple_conv_state_pool.reset();
+        other.swa_ring_kv_pool.reset();
         other.external_input_preparer = nullptr;
         other.external_prefix_restore = nullptr;
         other.after_batch = nullptr;
@@ -3120,9 +3129,12 @@ Status executor_shutdown(Executor& ex) noexcept {
     ex.sequence_pool = nullptr;
     ex.gdn_state_pool = nullptr;
     ex.kv_pool = nullptr;
+    ex.backing_arena = nullptr;
     (void)ex.state_pools.shutdown();
     ex.qsa_state_pool.reset();
     ex.ple_conv_state_pool.reset();
+    ex.swa_ring_kv_pool.reset();
+    ex.uses_swa_ring_state = false;
     ex.external_input_preparer = nullptr;
     ex.external_prefix_restore = nullptr;
     ex.external_input_stateless = nullptr;
@@ -3310,9 +3322,14 @@ Result<ExecutorPlan> plan_executor(
     plan.uses_ple_conv_state = input.uses_ple_conv_state;
     plan.ple_conv_layers = input.ple_conv_layers;
     plan.ple_conv_channels = input.ple_conv_channels;
+    plan.uses_swa_ring_state = input.uses_swa_ring_state;
+    plan.swa_layers = input.swa_layers;
+    plan.swa_window = input.swa_window;
+    plan.swa_kv_heads = input.swa_kv_heads;
+    plan.swa_head_dim = input.swa_head_dim;
     plan.max_sequences = max_sequences;
 
-    if ((plan.uses_qsa_state || plan.uses_ple_conv_state) && max_sequences == 0u) {
+    if ((plan.uses_qsa_state || plan.uses_ple_conv_state || plan.uses_swa_ring_state) && max_sequences == 0u) {
         return Status::invalid_argument("max_sequences must be > 0 for executor state pools",
                                         __FILE__, __LINE__);
     }
@@ -3435,6 +3452,43 @@ Result<ExecutorPlan> plan_executor(
         const std::size_t ple_bytes =
             ::shelf::state::ple_conv_state_pool_bytes(max_sequences, ple_layout);
         add_arena_alloc(arena_bytes, ple_bytes, ::shelf::state::kPleConvStatePoolAlignment);
+    }
+    if (plan.uses_swa_ring_state) {
+        const uint32_t pt = config.kv_page_tokens != 0u ? config.kv_page_tokens : 16u;
+        const auto swa_layout = ::shelf::state::SwaRingKvPoolLayout::make(
+            plan.swa_layers, plan.swa_window, plan.max_batch_rows, pt,
+            plan.swa_kv_heads, plan.swa_head_dim,
+            config.kv_cache_dtype, config.rotg4_kv_format);
+        if (swa_layout.num_swa_layers == 0u || swa_layout.sliding_window == 0u ||
+            swa_layout.ring_pages == 0u || swa_layout.kv_heads == 0u || swa_layout.head_dim == 0u) {
+            return Status::invalid_argument("SWA ring layout must be fully specified",
+                                            __FILE__, __LINE__);
+        }
+        const uint32_t bt_stride = config.max_context_tokens > 0u
+            ? ((config.max_context_tokens + pt - 1u) / pt + 1u)
+            : 1u;
+        const auto swa_bytes = ::shelf::state::swa_ring_kv_pool_bytes(
+            max_sequences, bt_stride, swa_layout);
+        add_arena_alloc(arena_bytes, swa_bytes.k_pool, ::shelf::state::kSwaRingKvPoolAlignment);
+        add_arena_alloc(arena_bytes, swa_bytes.v_pool, ::shelf::state::kSwaRingKvPoolAlignment);
+        if (swa_bytes.k_scales != 0u) {
+            add_arena_alloc(arena_bytes, swa_bytes.k_scales, ::shelf::state::kSwaRingKvPoolAlignment);
+        }
+        if (swa_bytes.v_scales != 0u) {
+            add_arena_alloc(arena_bytes, swa_bytes.v_scales, ::shelf::state::kSwaRingKvPoolAlignment);
+        }
+        if (swa_bytes.k_sink != 0u) {
+            add_arena_alloc(arena_bytes, swa_bytes.k_sink, ::shelf::state::kSwaRingKvPoolAlignment);
+        }
+        if (swa_bytes.v_sink != 0u) {
+            add_arena_alloc(arena_bytes, swa_bytes.v_sink, ::shelf::state::kSwaRingKvPoolAlignment);
+        }
+        if (swa_bytes.page_sink_ids != 0u) {
+            add_arena_alloc(arena_bytes, swa_bytes.page_sink_ids, ::shelf::state::kSwaRingKvPoolAlignment);
+        }
+        if (swa_bytes.block_table != 0u) {
+            add_arena_alloc(arena_bytes, swa_bytes.block_table, ::shelf::state::kSwaRingKvPoolAlignment);
+        }
     }
 
     const bool has_hc = config.direct_forward.plan_spec.has_hc_prefill_w8a8 ||
@@ -3581,7 +3635,7 @@ Result<Executor> create_executor_from_plan(
         Status status = config.validate_geometry(gdn_state_pool.layout(), kv_pool);
         if (!status.ok()) return status;
     }
-    if ((plan.uses_qsa_state || plan.uses_ple_conv_state) &&
+    if ((plan.uses_qsa_state || plan.uses_ple_conv_state || plan.uses_swa_ring_state) &&
         sequence_pool.max_sequences() != plan.max_sequences) {
         return Status::invalid_argument(
             "sequence pool slot count does not match executor plan",
@@ -3598,6 +3652,7 @@ Result<Executor> create_executor_from_plan(
     ex.model = plan.model;
     ex.sequence_pool = &sequence_pool;
     ex.gdn_state_pool = &gdn_state_pool;
+    ex.backing_arena = &arena;
     ex.kv_pool = &kv_pool;
     ex.config = config;
 
@@ -3750,8 +3805,21 @@ Result<Executor> create_executor_from_plan(
         ex.ple_conv_state_pool =
             std::make_unique<::shelf::state::PleConvStatePool>(pool.release());
     }
+    if (plan.uses_swa_ring_state) {
+        const auto swa_layout = ::shelf::state::SwaRingKvPoolLayout::make(
+            plan.swa_layers, plan.swa_window, plan.max_batch_rows,
+            kv_pool.page_tokens(), plan.swa_kv_heads, plan.swa_head_dim,
+            kv_pool.dtype(), kv_pool.rotg4_format());
+        auto pool = ::shelf::state::SwaRingKvPool::create(
+            arena, sequence_pool.max_sequences(),
+            sequence_pool.device_view().block_table_stride, swa_layout);
+        if (!pool.ok()) return pool.status();
+        ex.swa_ring_kv_pool =
+            std::make_unique<::shelf::state::SwaRingKvPool>(pool.release());
+    }
     ex.uses_qsa_state = plan.uses_qsa_state;
     ex.uses_ple_conv_state = plan.uses_ple_conv_state;
+    ex.uses_swa_ring_state = plan.uses_swa_ring_state;
     {
         ::shelf::kernel::ModelDispatchStateView ms{};
         ms.block_table = sequence_pool.device_view();
@@ -3786,6 +3854,10 @@ Result<Executor> create_executor_from_plan(
         }
         if (ex.ple_conv_state_pool != nullptr) {
             reg = ex.state_pools.add_pool(::shelf::state::wrap_ple_conv_state_pool(*ex.ple_conv_state_pool));
+            if (!reg.ok()) return reg;
+        }
+        if (ex.swa_ring_kv_pool != nullptr) {
+            reg = ex.state_pools.add_pool(::shelf::state::wrap_swa_ring_kv_pool(*ex.swa_ring_kv_pool));
             if (!reg.ok()) return reg;
         }
         ex.state_pools.populate_device_views(ms.state_table);

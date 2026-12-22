@@ -100,12 +100,39 @@ int main() {
     auto def = shelf::muse_glimmer::build_model_definition(c, w, ecfg, exl3);
     CHECK(def.ok());
     CHECK(def.value().config.direct_forward.active());
+    CHECK(def.value().config.kv.num_attention_layers == 1u);
+    CHECK(def.value().input.uses_swa_ring_state);
+    CHECK(def.value().input.swa_layers == 3u);
+    CHECK(def.value().input.swa_window == 2048u);
     CHECK(def.value().config.custom_decode.resident_eligible != nullptr);
+    CHECK(def.value().config.custom_decode.dflash2_adaptive_profile != nullptr);
+    CHECK(def.value().config.custom_decode.dflash2_adaptive_profile->initial_k == 15u);
+    {
+        shelf::runtime::DFlash2AdaptiveController ctrl(15u);
+        ctrl.set_cost_profile(*def.value().config.custom_decode.dflash2_adaptive_profile);
+        CHECK(ctrl.current_k == 15u);
+        for (int r = 0; r < 16; ++r) {
+            ctrl.observe(3u, 15u, false, 1u, 0u);
+        }
+        CHECK(ctrl.current_k == 15u);
+    }
     CHECK(def.value().config.rope_profiles.size() == 1u);
 
     auto plan = shelf::runtime::plan_executor(def.release(), 2u);
     CHECK(plan.ok());
     CHECK(plan.value().direct_only);
+    CHECK(plan.value().uses_swa_ring_state);
+    CHECK(plan.value().swa_layers == 3u);
+    CHECK(plan.value().swa_window == 2048u);
+    CHECK(shelf::state::swa_ring_kv_pages(2048u, 2048u, 16u) == 259u);
+    CHECK(shelf::state::swa_ring_kv_checkpoint_pages(2048u, 16u) == 129u);
+    {
+        const auto lay = shelf::state::SwaRingKvPoolLayout::make(
+            39u, 2048u, 2048u, 16u, 2u, 128u, shelf::kernel::KVCacheDType::ROTG4);
+        const auto bytes = shelf::state::swa_ring_kv_pool_bytes(4u, 32769u, lay);
+        CHECK(bytes.k_pool > 0u && bytes.v_pool > 0u && bytes.k_sink > 0u && bytes.block_table > 0u);
+        CHECK(bytes.total_aligned() < 256ull * 1024ull * 1024ull);
+    }
     CHECK(plan.value().external_output_count == 6u);
     CHECK(plan.value().logits_width == 202048u);
     CHECK(plan.value().rope_table_count == 1u);

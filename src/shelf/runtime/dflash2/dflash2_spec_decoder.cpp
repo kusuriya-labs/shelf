@@ -1406,6 +1406,14 @@ Status gather_spec_kv_path(PagedSequenceState& sequence, uint32_t position,
         Status est = pool.sync_host_page_epochs(stream);
         if (!est.ok()) return est;
     }
+    if (sequence.state_pools() != nullptr) {
+        if (auto* swa_iface = sequence.state_pools()->find(shelf::state::kStateIdSwaRing);
+            swa_iface != nullptr && swa_iface->raw_pool_ptr() != nullptr) {
+            auto* swa_pool = static_cast<shelf::state::SwaRingKvPool*>(swa_iface->raw_pool_ptr());
+            Status sst = swa_pool->gather_kv_positions(sequence.slot, position, rows, stream);
+            if (!sst.ok()) return sst;
+        }
+    }
     return Status::make_ok();
 }
 

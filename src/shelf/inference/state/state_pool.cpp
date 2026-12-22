@@ -6,6 +6,7 @@
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/inference/state/spec_state_history.h>
+#include <shelf/inference/state/swa_ring_kv_pool.h>
 #include <shelf/kernels/arch/qsa/qsa.h>
 
 #include <algorithm>
@@ -915,6 +916,192 @@ private:
     std::size_t checkpoint_bytes_ = 0u;
 };
 
+class SwaRingCaptureProxyAdapter final : public IStatePool {
+public:
+    explicit SwaRingCaptureProxyAdapter(const StateSpec& spec, std::uint64_t checkpoint_bytes)
+        : spec_(spec), checkpoint_bytes_(checkpoint_bytes) {}
+
+    const StateSpec& spec() const noexcept override { return spec_; }
+    std::uint64_t arena_bytes() const noexcept override { return 0u; }
+    std::uint64_t checkpoint_bytes() const noexcept override { return checkpoint_bytes_; }
+    const void* device_view_ptr() const noexcept override { return nullptr; }
+    void* raw_pool_ptr() noexcept override { return nullptr; }
+    const void* raw_pool_ptr() const noexcept override { return nullptr; }
+
+    Status initialize_sequence(SequenceSlotId, hipStream_t) override { return Status::make_ok(); }
+    Status reset_sequence(SequenceSlotId, hipStream_t) override { return Status::make_ok(); }
+    Status release_sequence(SequenceSlotId, hipStream_t) override { return Status::make_ok(); }
+    Status copy_sequence_slot(SequenceSlotId, const IStatePool&, SequenceSlotId, hipStream_t) override {
+        return Status::make_ok();
+    }
+
+    Status capture_checkpoint(SequenceSlotId, void*, hipStream_t) const override {
+        return Status::unsupported("swa ring capture proxy requires active pool", __FILE__, __LINE__);
+    }
+
+    Status capture_checkpoint_at_boundary(SequenceSlotId,
+                                          const IStatePool* active_pool,
+                                          SequenceSlotId active_slot,
+                                          std::uint32_t boundary,
+                                          void* dst_checkpoint_buf,
+                                          hipStream_t stream) const override {
+        if (active_pool == nullptr || active_pool->spec().state_id != kStateIdSwaRing ||
+            active_pool->raw_pool_ptr() == nullptr) {
+            return Status::invalid_state("swa ring capture proxy missing active pool", __FILE__, __LINE__);
+        }
+        return static_cast<const SwaRingKvPool*>(active_pool->raw_pool_ptr())
+            ->capture_checkpoint_at_boundary(active_slot, boundary, dst_checkpoint_buf, stream);
+    }
+
+    Status restore_checkpoint(SequenceSlotId, const void*, hipStream_t) override {
+        return Status::unsupported("swa ring capture proxy cannot restore", __FILE__, __LINE__);
+    }
+
+    Result<std::unique_ptr<IStatePool>> create_capture_clone(gpu::GpuArena&, std::uint32_t) const override {
+        return std::unique_ptr<IStatePool>{};
+    }
+
+    Result<std::unique_ptr<ISpecStateHistory>> create_spec_history(gpu::GpuArena&, std::uint32_t) const override {
+        return std::unique_ptr<ISpecStateHistory>{};
+    }
+
+    Status shutdown() noexcept override { return Status::make_ok(); }
+
+private:
+    StateSpec spec_{};
+    std::uint64_t checkpoint_bytes_ = 0u;
+};
+
+class SwaRingKvPoolAdapter final : public IStatePool {
+public:
+    explicit SwaRingKvPoolAdapter(SwaRingKvPool& borrowed) : borrowed_(&borrowed) {
+        init_meta();
+    }
+
+    const StateSpec& spec() const noexcept override { return spec_; }
+    std::uint64_t arena_bytes() const noexcept override {
+        return borrowed_ != nullptr ? borrowed_->reserved_bytes() : 0u;
+    }
+    std::uint64_t checkpoint_bytes() const noexcept override {
+        return borrowed_ != nullptr ? borrowed_->checkpoint_bytes() : 0u;
+    }
+    const void* device_view_ptr() const noexcept override {
+        return borrowed_ != nullptr ? &view_cache_ : nullptr;
+    }
+    void* raw_pool_ptr() noexcept override { return borrowed_; }
+    const void* raw_pool_ptr() const noexcept override { return borrowed_; }
+
+    Status initialize_sequence(SequenceSlotId slot, hipStream_t stream) override {
+        if (borrowed_ == nullptr) return Status::make_ok();
+        return borrowed_->initialize(slot, stream);
+    }
+
+    Status reset_sequence(SequenceSlotId slot, hipStream_t stream) override {
+        if (borrowed_ == nullptr) return Status::make_ok();
+        return borrowed_->reset(slot, stream);
+    }
+
+    Status release_sequence(SequenceSlotId slot, hipStream_t) override {
+        if (borrowed_ == nullptr) return Status::make_ok();
+        return borrowed_->release(slot);
+    }
+
+    Status copy_sequence_slot(SequenceSlotId dst_slot,
+                              const IStatePool& src,
+                              SequenceSlotId src_slot,
+                              hipStream_t stream) override {
+        if (borrowed_ == nullptr) return Status::make_ok();
+        if (src.spec().state_id != kStateIdSwaRing || src.raw_pool_ptr() == nullptr) {
+            return Status::invalid_argument("swa ring copy source mismatch", __FILE__, __LINE__);
+        }
+        return borrowed_->copy_slot_from(
+            dst_slot, *static_cast<const SwaRingKvPool*>(src.raw_pool_ptr()), src_slot, stream);
+    }
+
+    Status capture_checkpoint(SequenceSlotId src_slot,
+                              void* dst_checkpoint_buf,
+                              hipStream_t stream) const override {
+        return capture_checkpoint_at_boundary(
+            src_slot, this, src_slot, 0xFFFFFFFFu, dst_checkpoint_buf, stream);
+    }
+
+    Status capture_checkpoint_at_boundary(SequenceSlotId src_slot,
+                                          const IStatePool* active_pool,
+                                          SequenceSlotId active_slot,
+                                          std::uint32_t boundary,
+                                          void* dst_checkpoint_buf,
+                                          hipStream_t stream) const override {
+        const SwaRingKvPool* pool = borrowed_;
+        SequenceSlotId slot = src_slot;
+        if (active_pool != nullptr &&
+            active_pool->spec().state_id == kStateIdSwaRing &&
+            active_pool->raw_pool_ptr() != nullptr) {
+            pool = static_cast<const SwaRingKvPool*>(active_pool->raw_pool_ptr());
+            slot = active_slot;
+        }
+        if (pool == nullptr) return Status::make_ok();
+        return pool->capture_checkpoint_at_boundary(slot, boundary, dst_checkpoint_buf, stream);
+    }
+
+    Status restore_checkpoint(SequenceSlotId dst_slot,
+                              const void* src_checkpoint_buf,
+                              hipStream_t stream) override {
+        return restore_checkpoint_at_boundary(dst_slot, 0xFFFFFFFFu, src_checkpoint_buf, stream);
+    }
+
+    Status restore_checkpoint_at_boundary(SequenceSlotId dst_slot,
+                                          std::uint32_t boundary,
+                                          const void* src_checkpoint_buf,
+                                          hipStream_t stream) override {
+        if (borrowed_ == nullptr) return Status::make_ok();
+        return borrowed_->restore_checkpoint_at_boundary(dst_slot, boundary, src_checkpoint_buf, stream);
+    }
+
+    void normalize_checkpoint_for_tier(std::uint32_t boundary,
+                                       void* checkpoint_buf) const noexcept override {
+        if (borrowed_ == nullptr) return;
+        borrowed_->normalize_checkpoint_for_tier(boundary, checkpoint_buf);
+    }
+
+    Result<std::unique_ptr<IStatePool>> create_capture_clone(
+        gpu::GpuArena&,
+        std::uint32_t capture_slots) const override {
+        if (borrowed_ == nullptr || capture_slots == 0u) return std::unique_ptr<IStatePool>{};
+        return std::unique_ptr<IStatePool>(
+            std::make_unique<SwaRingCaptureProxyAdapter>(spec_, borrowed_->checkpoint_bytes()));
+    }
+
+    Result<std::unique_ptr<ISpecStateHistory>> create_spec_history(
+        gpu::GpuArena&,
+        std::uint32_t) const override {
+        return std::unique_ptr<ISpecStateHistory>{};
+    }
+
+    Status shutdown() noexcept override {
+        borrowed_ = nullptr;
+        view_cache_ = {};
+        return Status::make_ok();
+    }
+
+private:
+    void init_meta() noexcept {
+        if (borrowed_ == nullptr) return;
+        view_cache_ = borrowed_->device_view();
+        spec_.state_id = kStateIdSwaRing;
+        spec_.debug_name = "swa_ring";
+        spec_.trait = StateTrait::FixedSlotRecurrent;
+        spec_.num_layers = borrowed_->num_swa_layers();
+        spec_.bytes_per_sequence_slot = borrowed_->checkpoint_bytes();
+        spec_.participates_in_prefix_cache = true;
+        spec_.participates_in_spec_rollback = false;
+        spec_.participates_in_kv_banker = false;
+    }
+
+    SwaRingKvPool* borrowed_ = nullptr;
+    StateSpec spec_{};
+    SwaRingKvPoolDeviceView view_cache_{};
+};
+
 }
 
 SpecStateHistorySet::~SpecStateHistorySet() noexcept {
@@ -1248,6 +1435,10 @@ std::unique_ptr<IStatePool> wrap_qsa_state_pool(QsaKeyStatePool& pool) {
 
 std::unique_ptr<IStatePool> wrap_ple_conv_state_pool(PleConvStatePool& pool) {
     return std::make_unique<PleConvStatePoolAdapter>(pool);
+}
+
+std::unique_ptr<IStatePool> wrap_swa_ring_kv_pool(SwaRingKvPool& pool) {
+    return std::make_unique<SwaRingKvPoolAdapter>(pool);
 }
 
 Result<std::unique_ptr<IStatePool>> create_state_pool(const StateSpec& spec,

@@ -3,6 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
 #include <shelf/inference/execution/execution_context.h>
+#include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
 
 #include <hip/hip_runtime.h>
 
@@ -11,6 +12,8 @@
 namespace shelf::muse_glimmer {
 
 struct DirectModelState;
+
+const runtime::DFlash2AdaptiveCostProfile* muse_glimmer_dflash2_adaptive_profile() noexcept;
 
 struct MuseGlimmerMcuSession {
     struct Impl;

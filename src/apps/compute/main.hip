@@ -301,9 +301,14 @@ int main(int argc, char** argv) {
         fprintf(stderr, "DFLASH2 rope: type=default theta=%g source=checkpoint\n",
                 dflash_config.rope_theta);
         if (opt.dflash2_drafts > dflash_config.max_draft_tokens()) {
-            fprintf(stderr, "--dflash2-drafts %lu exceeds block_size-1 %zu\n", opt.dflash2_drafts,
-                    dflash_config.max_draft_tokens());
-            return 2;
+            if (!opt.dflash2_drafts_explicit) {
+                opt.dflash2_drafts = static_cast<unsigned long>(dflash_config.max_draft_tokens());
+                resolved.dflash2_drafts = static_cast<uint32_t>(opt.dflash2_drafts);
+            } else {
+                fprintf(stderr, "--dflash2-drafts %lu exceeds block_size-1 %zu\n", opt.dflash2_drafts,
+                        dflash_config.max_draft_tokens());
+                return 2;
+            }
         }
         if (opt.serve_stdio && config.prefix_cache &&
             config.prefix_cache_strategy == shelf::runtime::PrefixCacheStrategy::Radix &&

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/tensor.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
 #include <shelf/inference/execution/execution_context.h>
@@ -33,6 +35,25 @@ public:
 
     MuseGlimmerSparseState(const MuseGlimmerSparseState&) = delete;
     MuseGlimmerSparseState& operator=(const MuseGlimmerSparseState&) = delete;
+
+    static std::size_t required_bytes(
+        std::uint32_t num_global_layers,
+        std::uint32_t kv_num_pages,
+        std::uint32_t max_logical_pages,
+        std::uint32_t q_heads,
+        std::uint32_t kv_heads,
+        std::uint32_t head_dim,
+        std::uint32_t max_prefill_rows) noexcept;
+
+    Status init_from_arena(
+        gpu::GpuArena& arena,
+        std::uint32_t num_global_layers,
+        std::uint32_t kv_num_pages,
+        std::uint32_t max_logical_pages,
+        std::uint32_t q_heads,
+        std::uint32_t kv_heads,
+        std::uint32_t head_dim,
+        std::uint32_t max_prefill_rows);
 
     Status ensure_initialized(
         std::uint32_t num_global_layers,
@@ -81,6 +102,8 @@ private:
     std::uint32_t* chunk_selected_pages_ = nullptr;
     std::uint32_t* d_chunk_active_k_ = nullptr;
     std::uint32_t* tile_compact_bits_ = nullptr;
+    gpu::Tensor arena_buf_;
+    bool arena_backed_ = false;
 };
 
 Status launch_muse_sparse_metadata_update(

@@ -20,6 +20,7 @@ class PagedKVPool;
 class GdnStatePool;
 class QsaKeyStatePool;
 class PleConvStatePool;
+class SwaRingKvPool;
 
 class ISpecStateHistory {
 public:
@@ -205,6 +206,7 @@ std::unique_ptr<IStatePool> wrap_paged_kv_pool(PagedKVPool& pool);
 std::unique_ptr<IStatePool> wrap_gdn_state_pool(GdnStatePool& pool);
 std::unique_ptr<IStatePool> wrap_qsa_state_pool(QsaKeyStatePool& pool);
 std::unique_ptr<IStatePool> wrap_ple_conv_state_pool(PleConvStatePool& pool);
+std::unique_ptr<IStatePool> wrap_swa_ring_kv_pool(SwaRingKvPool& pool);
 
 Result<std::unique_ptr<IStatePool>> create_state_pool(const StateSpec& spec,
                                                       gpu::GpuArena& arena,

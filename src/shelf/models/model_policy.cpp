@@ -54,7 +54,8 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
         caps.spec.dflash2_supports_private_weights ? request.private_target_lm_head : false;
     out.mtp_drafts = request.mtp_drafts != 0u ? request.mtp_drafts : caps.spec.default_mtp_drafts;
     out.dflash2_host_token_ids = caps.spec.dflash2_requires_host_token_ids;
-    out.dflash2_drafts = request.dflash2_drafts;
+    out.dflash2_drafts =
+        request.dflash2_drafts != 0u ? request.dflash2_drafts : caps.spec.default_dflash2_drafts;
 
     if (desc->resolve_rope != nullptr) {
         auto rope = desc->resolve_rope(request.model_dir, request.rope_factor, request.max_seq_len);

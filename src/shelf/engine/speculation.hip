@@ -695,6 +695,9 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
 
     const auto t_decode_start = std::chrono::steady_clock::now();
     runtime::DFlash2AdaptiveController controller(static_cast<uint32_t>(dflash2_drafts));
+    if (executor.config.custom_decode.dflash2_adaptive_profile != nullptr) {
+        controller.set_cost_profile(*executor.config.custom_decode.dflash2_adaptive_profile);
+    }
     std::vector<uint64_t> adaptive_counts(decoder_config.verify_drafts() + 1u);
     uint64_t adaptive_rounds = 0;
     uint64_t proposed_drafts = 0;

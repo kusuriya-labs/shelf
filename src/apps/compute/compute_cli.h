@@ -53,6 +53,7 @@ struct ComputeOptions {
     shelf::scheduling::SamplingConfig sampling;
     std::string dflash2_model_dir;
     unsigned long dflash2_drafts = 7;
+    bool dflash2_drafts_explicit = false;
     bool dflash2_adaptive = true;
     bool dflash2_adaptive_set = false;
     bool no_dflash2_adaptive_set = false;

@@ -143,7 +143,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | Advanced | `--moe-cpu` | use AVX2 cold experts (single GPU, EXL3) |
 | Advanced | `--moe-host-experts N` | routed experts per layer kept in host memory (default 0) |
 | Advanced | `--dflash2-tree-budget N\|auto` | tree verify rows (default 0 = chain) |
-| Advanced | `--dflash2-drafts N` | speculative draft tokens per round (default 7) |
+| Advanced | `--dflash2-drafts N` | speculative draft tokens per round (default: model default, 15 on MuseGlimmer, 7 otherwise) |
 | Advanced | `--dflash2-adaptive` | adjust DFlash2 draft count from acceptance and parallelism (default ON) |
 | Advanced | `--no-dflash2-adaptive` | disable dynamic DFlash2 draft count |
 | Advanced | `--dflash2-max-sessions N` | requests that may speculate at once (default min(max-concurrent-requests, 8)) |

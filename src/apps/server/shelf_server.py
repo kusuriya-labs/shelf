@@ -419,10 +419,9 @@ def build_compute_argv(opts) -> list[str]:
     if opts.prefill_decode_interval is not None:
         argv += ["--prefill-decode-interval", str(opts.prefill_decode_interval)]
     if opts.dflash2_model_dir:
-        argv += [
-            "--dflash2-model-dir", opts.dflash2_model_dir,
-            "--dflash2-drafts", str(opts.dflash2_drafts),
-        ]
+        argv += ["--dflash2-model-dir", opts.dflash2_model_dir]
+        if opts.dflash2_drafts is not None:
+            argv += ["--dflash2-drafts", str(opts.dflash2_drafts)]
         argv += ["--dflash2-tree-budget", str(opts.dflash2_tree_budget)]
         if opts.dflash2_adaptive:
             argv.append("--dflash2-adaptive")
@@ -1316,8 +1315,8 @@ def build_server_parser(basic_only: bool = False):
 
     parser.add_argument("--dflash2-model-dir", default=None,
                         help="DFlash2 draft model directory (enables speculative decoding)")
-    parser.add_argument("--dflash2-drafts", type=int, default=7,
-                        help="speculative draft tokens per round (default 7)")
+    parser.add_argument("--dflash2-drafts", type=int, default=None,
+                        help="speculative draft tokens per round (default: model default resolved by shelf-compute)")
     parser.add_argument("--dflash2-tree-budget", type=tree_budget_value, default=None,
                         metavar="N|auto",
                         help="tree verify rows: auto uses 10 for one decoding request if speculative, "
@@ -1495,12 +1494,13 @@ def parse_args(argv=None):
             parser.error("--no-mtp and --mtp-drafts > 0 are mutually exclusive")
         if opts.mtp is None:
             opts.mtp = True
-    if not 1 <= opts.dflash2_drafts <= 15:
+    if opts.dflash2_drafts is not None and not 1 <= opts.dflash2_drafts <= 15:
         parser.error("--dflash2-drafts must be between 1 and 15")
-    if opts.dflash2_tree_budget not in (0, "auto") and not (
-            opts.dflash2_drafts + 1 <= opts.dflash2_tree_budget <= 32):
-        parser.error("serve tree budget must include all draft positions and be at most 32")
-    if opts.dflash2_model_dir and opts.dflash2_tree_budget == "auto" and opts.dflash2_drafts != 7:
+    if opts.dflash2_tree_budget not in (0, "auto"):
+        eff_drafts = opts.dflash2_drafts if opts.dflash2_drafts is not None else 7
+        if not (eff_drafts + 1 <= opts.dflash2_tree_budget <= 32):
+            parser.error("serve tree budget must include all draft positions and be at most 32")
+    if opts.dflash2_model_dir and opts.dflash2_tree_budget == "auto" and opts.dflash2_drafts not in (None, 7):
         parser.error("--dflash2-tree-budget auto requires 7 drafts")
     if opts.spec_verify_budget < 0 or opts.spec_verify_budget > 8192:
         parser.error("--spec-verify-budget must be between 0 and 8192")
@@ -1577,7 +1577,7 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
             drafts = getattr(capabilities, "spec_drafts", None)
             return {
                 "method": "dflash2",
-                "drafts": drafts if drafts is not None else opts.dflash2_drafts,
+                "drafts": drafts if drafts is not None else (opts.dflash2_drafts if opts.dflash2_drafts is not None else 7),
             }
         if cap_mode == "mtp":
             drafts = getattr(capabilities, "mtp_drafts", None)
@@ -1608,7 +1608,7 @@ def speculative_meta(opts, capabilities=None) -> dict | None:
     if opts.dfly_dir:
         return {"method": "dfly2", "drafts": opts.dfly_drafts, "adaptive": bool(opts.dfly_adaptive)}
     if opts.dflash2_model_dir:
-        return {"method": "dflash2", "drafts": opts.dflash2_drafts}
+        return {"method": "dflash2", "drafts": opts.dflash2_drafts if opts.dflash2_drafts is not None else 7}
     if opts.mtp is True:
         single_gpu = opts.tensor_parallel == 1
         ngram_on = bool(not getattr(opts, "no_ngram", False) and (
