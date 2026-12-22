@@ -1065,7 +1065,7 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
     constexpr float flag_share = kExl3Int8FlagShare;
     const bool super64 = (n % 256u) == 0u && (k % 64u) == 0u;
     const bool plamo_prefill = e.has_exl3_linear_dense2b();
-    if (ctx.use_batched_exl3 && !ctx.tp_peer_armed && !attn_producer && !gdn_producer &&
+    if (ctx.use_batched_exl3 && !ctx.tp_peer_armed && !gdn_producer &&
         rows >= kExl3Rb32MinRows) {
         const uint32_t rb32_code_stride = k;
         const uint32_t rb32_scale_stride_bytes = ((k / 128u) * 4u + 15u) & ~15u;
@@ -1081,7 +1081,10 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
         const bool rb32_f32_ok = !out_bf16 && !e.exl3_rate_blocks() && !e.payload.exl3.half_rate &&
             (e.payload.exl3.ka == 4u || e.payload.exl3.ka == 6u) && !ctx.tp_peer_armed &&
             (dst.row_stride % 4u) == 0u;
+        const bool rb32_attn_ok = attn_producer == nullptr ||
+            ((attn_producer->input_stride % 4u) == 0u && (attn_producer->gate_stride % 4u) == 0u);
         const bool rb32_full_ok = (out_bf16 || rb32_f32_ok) && !plamo_prefill &&
+            rb32_attn_ok &&
             exl3_prefill_rb32_weight_ok(e) &&
             (rb32_code_stride % 16u) == 0u && (rb32_scale_stride_bytes % 4u) == 0u &&
             rb32_xrot_bytes <= ctx.exl3_xrot_bytes &&
@@ -1102,6 +1105,11 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
                 herr = launch_final_gather_norm_rotate(
                     *final_producer, suh, rb_codes, rb_scales, rows, rb32_code_stride,
                     rb32_scale_stride_bytes, stream, ctl, rb32_ctl_words);
+            } else if (attn_producer) {
+                herr = ::shelf::kernel::launch_exl3_attn_sigmoid_mul_rotate_quantize_f4(
+                    attn_producer->input, attn_producer->input_stride, attn_producer->gate,
+                    attn_producer->gate_stride, suh, rb_codes, rb_scales, rows, k,
+                    rb32_code_stride, rb32_scale_stride_bytes, stream, ctl, rb32_ctl_words);
             } else if (producer) {
                 herr = ::shelf::kernel::launch_exl3_swiglu_rotate_quantize_f4(
                     producer->gate, producer->gate_stride, producer->up, producer->up_stride,

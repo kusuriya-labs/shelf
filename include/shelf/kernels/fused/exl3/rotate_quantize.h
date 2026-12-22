@@ -46,6 +46,17 @@ hipError_t launch_exl3_norm_rotate_quantize_multi(
     ::shelf::bf16_t* norm_out = nullptr, uint32_t norm_out_stride = 0u,
     bool zero_offset = false);
 
+hipError_t launch_exl3_post_norm_res_pre_norm_rotate_multi(
+    const ::shelf::bf16_t* a, uint32_t a_stride,
+    const ::shelf::bf16_t* b_raw, uint32_t b_stride,
+    ::shelf::bf16_t* residual, uint32_t residual_stride,
+    const ::shelf::bf16_t* post_weight, float post_eps,
+    const ::shelf::bf16_t* pre_weight, float pre_eps,
+    const Exl3MultiRotatePlane* planes, uint32_t plane_count,
+    uint32_t rows, uint32_t k, uint32_t code_row_stride_bytes,
+    uint32_t scale_row_stride_bytes, hipStream_t stream,
+    uint32_t* reset_ctl = nullptr, uint32_t reset_ctl_words = 0u);
+
 hipError_t launch_exl3_gdn_norm_gate_rotate_quantize_f4(
     const float* input, uint32_t input_stride,
     const ::shelf::bf16_t* weight, const ::shelf::bf16_t* gate, uint32_t gate_stride,

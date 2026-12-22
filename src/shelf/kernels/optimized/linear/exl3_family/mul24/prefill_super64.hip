@@ -317,7 +317,20 @@ __device__ __forceinline__ void wdec_strip_g(
     for (uint32_t ks = wave; ks < ksuper; ks += 8u) {
         const uint32_t* const tile0 = t_row + static_cast<size_t>(ks * 4u) * kWords;
         int8_t* const dst = d_row + static_cast<size_t>(ks) * 1024u;
-        if constexpr (RateX2 == 10u) {
+        if constexpr (RateX2 == 8u) {
+            const uint32_t w0 = tile0[lane];
+            const uint32_t w1 = tile0[32u + lane];
+            const uint32_t w2 = tile0[64u + lane];
+            const uint32_t w3 = tile0[96u + lane];
+            const fast_i32x2_t a0 = fast_decode_tile_rate8<true>(w0, lane);
+            const fast_i32x2_t a1 = fast_decode_tile_rate8<true>(w1, lane);
+            const fast_i32x2_t a2 = fast_decode_tile_rate8<true>(w2, lane);
+            const fast_i32x2_t a3 = fast_decode_tile_rate8<true>(w3, lane);
+            *reinterpret_cast<uint2*>(dst + 0u) = make_uint2(static_cast<uint32_t>(a0[0]), static_cast<uint32_t>(a0[1]));
+            *reinterpret_cast<uint2*>(dst + 8u) = make_uint2(static_cast<uint32_t>(a1[0]), static_cast<uint32_t>(a1[1]));
+            *reinterpret_cast<uint2*>(dst + 16u) = make_uint2(static_cast<uint32_t>(a2[0]), static_cast<uint32_t>(a2[1]));
+            *reinterpret_cast<uint2*>(dst + 24u) = make_uint2(static_cast<uint32_t>(a3[0]), static_cast<uint32_t>(a3[1]));
+        } else if constexpr (RateX2 == 10u) {
             uint32_t w[5];
             fast_load4_rate10(tile0 + lane, 40u, lane, true, w);
             const fast_i32x2_t a0 = fast_decode_tile_rate10<0u, true>(w[0], w[1], lane);
@@ -530,28 +543,15 @@ __device__ __forceinline__ i2v frag_of(const Stage8& s, uint32_t t) {
 __device__ __forceinline__ Stage8 stage8_load(const uint8_t* __restrict__ src) {
     Stage8 r; r.v = *(const uint4*)src; r.w = *(const uint4*)(src + 16); return r;
 }
-__device__ __forceinline__ void stage8_store(uint8_t* __restrict__ lds, uint32_t row, uint32_t k0, const Stage8& r) {
-    const uint4 v = r.v, w = r.w;
-    *(uint2*)(lds + (size_t)row * kP + k0 + 0u) = make_uint2(v.x, v.y);
-    *(uint2*)(lds + (size_t)row * kP + k0 + 8u) = make_uint2(v.z, v.w);
-    *(uint2*)(lds + (size_t)row * kP + k0 + 16u) = make_uint2(w.x, w.y);
-    *(uint2*)(lds + (size_t)row * kP + k0 + 24u) = make_uint2(w.z, w.w);
-}
-__device__ __forceinline__ void stage4_store(uint8_t* __restrict__ lds, uint32_t row, uint32_t k0, uint4 v) {
-    *(uint2*)(lds + (size_t)row * kP + k0 + 0u) = make_uint2(v.x, v.y);
-    *(uint2*)(lds + (size_t)row * kP + k0 + 8u) = make_uint2(v.z, v.w);
-}
-__device__ __forceinline__ void stage2_store(uint8_t* __restrict__ lds, uint32_t row, uint32_t k0, uint2 v) {
-    *(uint2*)(lds + (size_t)row * kP + k0) = v;
-}
-__device__ __forceinline__ i2v frag_lds(const uint8_t* __restrict__ lds, uint32_t row0, uint32_t k0, uint32_t lane) {
-    const uint2 v = *(const uint2*)(lds + (size_t)(row0 + (lane & 15u)) * kP + k0 + (lane >> 4u) * 8u);
-    return i2v{ (int)v.x, (int)v.y };
-}
 __device__ __forceinline__ f8v mma8(i2v a, i2v b, f8v c) {
     return __builtin_bit_cast(f8v, __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
         true, a, true, b, __builtin_bit_cast(i8v, c), false));
 }
+
+template <uint32_t V>
+struct PrefillHalfTag {
+    static constexpr uint32_t value = V;
+};
 
 template <int WPE, int GROUP_M, uint32_t RB_FLUSH, uint32_t RateX2, bool PeerOut = false, uint32_t PTA = 4u, bool OutF32 = false>
 __global__ void __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(WPE, WPE)))
@@ -567,6 +567,8 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     static_assert(PTA == 1u || PTA == 2u || PTA == 4u);
     static_assert(!(OutF32 && PeerOut));
     constexpr uint32_t kPBM = PTA * 32u;
+    constexpr bool kSwizA = (PTA == 4u);
+    constexpr uint32_t kRowBytesA = kSwizA ? 64u : kP;
     uint32_t bm = blockIdx.x, bn = blockIdx.y;
     if (gridDim.x > GROUP_M) {
         const uint32_t per = GROUP_M * gridDim.y, lin = blockIdx.y * gridDim.x + blockIdx.x;
@@ -598,13 +600,13 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
             __syncthreads();
         }
         if (tid == 0u)
-            while (__hip_atomic_load(c + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < 8u) __builtin_amdgcn_s_sleep(2);
+            while (__hip_atomic_load(c + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < 8u) __builtin_amdgcn_s_sleep(2);
         __syncthreads();
-        __threadfence();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
     }
 
     __shared__ __attribute__((aligned(16))) union {
-        uint8_t s_a[2][kPBM * kP];
+        uint8_t s_a[2][kPBM * kRowBytesA];
         float xs[4096];
     } smem;
     __shared__ float s_as[2][kPBM];
@@ -612,89 +614,233 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
     const uint32_t ksuper = K / 64u, nkb = K / 128u;
     const uint32_t sr = PTA == 4u ? (tid / 2u) : (PTA == 2u ? (tid / 4u) : (tid / 8u));
     const uint32_t sc = PTA == 4u ? ((tid % 2u) * 32u) : (PTA == 2u ? ((tid % 4u) * 16u) : ((tid % 8u) * 8u));
-    const uint8_t* const asrc = A + (size_t)min(m0 + sr, M - 1u) * a_stride + sc;
-    const float* const ssrc = Sa + (size_t)min(m0 + (tid % kPBM), M - 1u) * sa_stride_f;
+    const uint8_t* const a_blk = A + static_cast<size_t>(m0) * a_stride;
+    const uint32_t a_off = (min(m0 + sr, M - 1u) - m0) * a_stride + sc;
+    const float* const s_blk = Sa + static_cast<size_t>(m0) * sa_stride_f;
+    const uint32_t s_off_bytes =
+        (min(m0 + (tid % kPBM), M - 1u) - m0) * sa_stride_f * static_cast<uint32_t>(sizeof(float));
     const uint32_t wt0 = bn * 8u + ww * kPTW;
-    const uint8_t* const wsrc = (const uint8_t*)W + (size_t)wt0 * ksuper * 1024u + lane * 32u;
+    const uint8_t* w_wave[kPTW];
+#pragma unroll
+    for (uint32_t i = 0u; i < kPTW; ++i)
+        w_wave[i] = reinterpret_cast<const uint8_t*>(W) + static_cast<size_t>(wt0 + i) * ksuper * 1024u;
+    const uint32_t w_lane_off = lane * 32u;
     const uint32_t arow = wa * PTA * 16u;
+    const uint32_t st_off = sr * kRowBytesA + sc;
+    const uint32_t swiz_st0 = (sr * 4u + ((tid & 1u) ^ ((sr >> 1u) & 3u))) * 16u;
+    const uint32_t swiz_st1 = swiz_st0 ^ 32u;
+    const uint32_t b_row0 = arow + (lane & 15u);
+    const uint32_t b_swiz_mask = (b_row0 >> 1u) & 3u;
+    const uint32_t b_q0 = (lane >> 4u) * 2u;
+    const uint32_t b_off_kp0 = (b_row0 * 4u + (b_q0 ^ b_swiz_mask)) * 16u;
+    const uint32_t b_off_kp1 = b_off_kp0 ^ 16u;
+    const uint32_t b_off = b_row0 * kRowBytesA + (lane >> 4u) * 8u;
 
     f8v raw[kPTW][PTA], out[kPTW][PTA];
     float corr[PTA];
 #pragma unroll
-    for (uint32_t i = 0; i < kPTW; ++i)
+    for (uint32_t i = 0u; i < kPTW; ++i)
 #pragma unroll
-        for (uint32_t j = 0; j < PTA; ++j)
+        for (uint32_t j = 0u; j < PTA; ++j)
             for (int t = 0; t < 8; ++t) { out[i][j][t] = 0.0f; raw[i][j][t] = 0.0f; }
 #pragma unroll
-    for (uint32_t j = 0; j < PTA; ++j) corr[j] = 0.0f;
+    for (uint32_t j = 0u; j < PTA; ++j) corr[j] = 0.0f;
 
     using PaType = std::conditional_t<PTA == 4u, Stage8, std::conditional_t<PTA == 2u, uint4, uint2>>;
-    auto load_pa = [&](const uint8_t* p) -> PaType {
-        if constexpr (PTA == 4u) return stage8_load(p);
-        else if constexpr (PTA == 2u) return *reinterpret_cast<const uint4*>(p);
-        else return *reinterpret_cast<const uint2*>(p);
+    auto load_pa = [&](const uint8_t* base) -> PaType {
+        if constexpr (PTA == 4u) return stage8_load(base + a_off);
+        else if constexpr (PTA == 2u) return *reinterpret_cast<const uint4*>(base + a_off);
+        else return *reinterpret_cast<const uint2*>(base + a_off);
     };
     auto store_pa = [&](uint32_t half, const PaType& v) {
-        if constexpr (PTA == 4u) stage8_store(smem.s_a[half], sr, sc, v);
-        else if constexpr (PTA == 2u) stage4_store(smem.s_a[half], sr, sc, v);
-        else stage2_store(smem.s_a[half], sr, sc, v);
+        if constexpr (kSwizA) {
+            uint8_t* const base = smem.s_a[half];
+            const uint4 rv = v.v, rw = v.w;
+            *reinterpret_cast<uint4*>(base + swiz_st0) = make_uint4(rv.x, rv.y, rw.x, rw.y);
+            *reinterpret_cast<uint4*>(base + swiz_st1) = make_uint4(rv.z, rv.w, rw.z, rw.w);
+        } else if constexpr (PTA == 2u) {
+            uint8_t* const dst = smem.s_a[half] + st_off;
+            *reinterpret_cast<uint2*>(dst + 0u) = make_uint2(v.x, v.y);
+            *reinterpret_cast<uint2*>(dst + 8u) = make_uint2(v.z, v.w);
+        } else {
+            uint8_t* const dst = smem.s_a[half] + st_off;
+            *reinterpret_cast<uint2*>(dst) = v;
+        }
+    };
+    auto ld_b = [&](uint32_t half, uint32_t j, uint32_t ks) -> i2v {
+        const uint2 v = *reinterpret_cast<const uint2*>(
+            smem.s_a[half] + b_off + j * (16u * kRowBytesA) + ks * 16u);
+        return i2v{ static_cast<int>(v.x), static_cast<int>(v.y) };
     };
 
-    PaType pa = load_pa(asrc);
+    PaType pa = load_pa(a_blk);
     Stage8 w0[kPTW], w1[kPTW];
 #pragma unroll
-    for (uint32_t i = 0; i < kPTW; ++i) w0[i] = stage8_load(wsrc + (size_t)i * ksuper * 1024u);
-    if (tid < kPBM) s_as[0][tid] = ssrc[0];
-    float scn = ssrc[min(1u, nkb - 1u)];
+    for (uint32_t i = 0u; i < kPTW; ++i) w0[i] = stage8_load(w_wave[i] + w_lane_off);
+    s_as[0][tid % kPBM] = *reinterpret_cast<const float*>(
+        reinterpret_cast<const uint8_t*>(s_blk) + s_off_bytes);
+    float scn = *reinterpret_cast<const float*>(
+        reinterpret_cast<const uint8_t*>(s_blk + min(1u, nkb - 1u)) + s_off_bytes);
+    store_pa(0u, pa);
 
-    auto tile = [&](uint32_t kb, uint32_t half, Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
-        store_pa(half, pa);
-        if (half == 1u && tid < kPBM) s_as[(kb + 1u) % 2u][tid] = scn;
+    auto tile = [&](uint32_t kb, auto half_c, auto do_pf_c, auto wr_sas_c,
+                    Stage8 (&cur)[kPTW], Stage8 (&nxt)[kPTW]) {
+        constexpr uint32_t H = decltype(half_c)::value;
+        constexpr bool kPf = decltype(do_pf_c)::value;
+        constexpr bool kWrSas = decltype(wr_sas_c)::value;
+        constexpr bool kStageNext = (H == 0u);
         ::shelf::kernel::detail::lds_barrier();
-        const uint32_t c1 = min(kb * 128u + (half + 1u) * kPFK, K - kPFK);
-        pa = load_pa(asrc + c1);
+        if constexpr (kPf) {
+            const uint32_t c1 = kb * 128u + (H + 1u) * kPFK;
+            pa = load_pa(a_blk + c1);
 #pragma unroll
-        for (uint32_t i = 0; i < kPTW; ++i)
-            nxt[i] = stage8_load(wsrc + ((size_t)i * ksuper + c1 / 64u) * 1024u);
-        if (half == 1u) scn = ssrc[min(kb + 2u, nkb - 1u)];
+            for (uint32_t i = 0u; i < kPTW; ++i)
+                nxt[i] = stage8_load((w_wave[i] + static_cast<size_t>(c1 >> 6u) * 1024u) + w_lane_off);
+            if constexpr (H == 1u)
+                scn = *reinterpret_cast<const float*>(
+                    reinterpret_cast<const uint8_t*>(s_blk + min(kb + 2u, nkb - 1u)) + s_off_bytes);
+        }
+        if constexpr (kSwizA) {
+            uint4 b0[PTA];
 #pragma unroll
-        for (uint32_t ks = 0; ks < 4u; ++ks) {
-            i2v bf[PTA];
+            for (uint32_t j = 0u; j < PTA; ++j)
+                b0[j] = *reinterpret_cast<const uint4*>(smem.s_a[H] + b_off_kp0 + j * 1024u);
 #pragma unroll
-            for (uint32_t j = 0; j < PTA; ++j) bf[j] = frag_lds(smem.s_a[half], arow + j * 16u, ks * 16u, lane);
+            for (uint32_t i = 0u; i < kPTW; ++i) {
+                const i2v af = frag_of(cur[i], 0u);
 #pragma unroll
-            for (uint32_t i = 0; i < kPTW; ++i) {
-                const i2v af = frag_of(cur[i], ks);
+                for (uint32_t j = 0u; j < PTA; ++j) {
+                    const i2v bf{ static_cast<int>(b0[j].x), static_cast<int>(b0[j].y) };
+                    raw[i][j] = mma8(af, bf, (H == 0u) ? __builtin_bit_cast(f8v, (i8v)(kRbBias)) : raw[i][j]);
+                }
+            }
+            uint4 b1[PTA];
 #pragma unroll
-                for (uint32_t j = 0; j < PTA; ++j)
-                    raw[i][j] = mma8(af, bf[j], (half == 0u && ks == 0u) ? __builtin_bit_cast(f8v, (i8v)(kRbBias)) : raw[i][j]);
+            for (uint32_t j = 0u; j < PTA; ++j)
+                b1[j] = *reinterpret_cast<const uint4*>(smem.s_a[H] + b_off_kp1 + j * 1024u);
+#pragma unroll
+            for (uint32_t i = 0u; i < kPTW; ++i) {
+                const i2v af = frag_of(cur[i], 1u);
+#pragma unroll
+                for (uint32_t j = 0u; j < PTA; ++j) {
+                    const i2v bf{ static_cast<int>(b0[j].z), static_cast<int>(b0[j].w) };
+                    raw[i][j] = mma8(af, bf, raw[i][j]);
+                }
+            }
+#pragma unroll
+            for (uint32_t i = 0u; i < kPTW; ++i) {
+                const i2v af = frag_of(cur[i], 2u);
+#pragma unroll
+                for (uint32_t j = 0u; j < PTA; ++j) {
+                    const i2v bf{ static_cast<int>(b1[j].x), static_cast<int>(b1[j].y) };
+                    raw[i][j] = mma8(af, bf, raw[i][j]);
+                }
+            }
+            raw[0][0] = mma8(frag_of(cur[0], 3u), i2v{ static_cast<int>(b1[0].z), static_cast<int>(b1[0].w) }, raw[0][0]);
+            if constexpr (kStageNext) {
+                store_pa(1u, pa);
+                if constexpr (kWrSas) s_as[(kb + 1u) & 1u][tid % kPBM] = scn;
+            }
+#pragma unroll
+            for (uint32_t i = 0u; i < kPTW; ++i) {
+                const i2v af = frag_of(cur[i], 3u);
+#pragma unroll
+                for (uint32_t j = 0u; j < PTA; ++j)
+                    if (i != 0u || j != 0u) {
+                        const i2v bf{ static_cast<int>(b1[j].z), static_cast<int>(b1[j].w) };
+                        raw[i][j] = mma8(af, bf, raw[i][j]);
+                    }
+            }
+            __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+            if constexpr (kPf)
+                __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);
+            __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+            if constexpr (kPf)
+                __builtin_amdgcn_sched_group_barrier(0x020, 2, 0);
+            __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+            __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+            if constexpr (kPf)
+                __builtin_amdgcn_sched_group_barrier(0x020, H == 1u ? 3 : 2, 0);
+            __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+            if constexpr (kStageNext) {
+                __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);
+                __builtin_amdgcn_sched_group_barrier(0x200, kWrSas ? 3 : 2, 0);
+                __builtin_amdgcn_sched_group_barrier(0x008, 7, 0);
+            } else {
+                __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        } else {
+#pragma unroll
+            for (uint32_t ks = 0u; ks < 3u; ++ks) {
+                i2v bf[PTA];
+#pragma unroll
+                for (uint32_t j = 0u; j < PTA; ++j) bf[j] = ld_b(H, j, ks);
+#pragma unroll
+                for (uint32_t i = 0u; i < kPTW; ++i) {
+                    const i2v af = frag_of(cur[i], ks);
+#pragma unroll
+                    for (uint32_t j = 0u; j < PTA; ++j)
+                        raw[i][j] = mma8(af, bf[j], (H == 0u && ks == 0u) ? __builtin_bit_cast(f8v, (i8v)(kRbBias)) : raw[i][j]);
+                }
+            }
+            {
+                constexpr uint32_t ks = 3u;
+                i2v bf[PTA];
+#pragma unroll
+                for (uint32_t j = 0u; j < PTA; ++j) bf[j] = ld_b(H, j, ks);
+                raw[0][0] = mma8(frag_of(cur[0], ks), bf[0], raw[0][0]);
+                if constexpr (kStageNext) {
+                    store_pa(1u, pa);
+                    if constexpr (kWrSas) s_as[(kb + 1u) & 1u][tid % kPBM] = scn;
+                }
+#pragma unroll
+                for (uint32_t i = 0u; i < kPTW; ++i) {
+                    const i2v af = frag_of(cur[i], ks);
+#pragma unroll
+                    for (uint32_t j = 0u; j < PTA; ++j)
+                        if (i != 0u || j != 0u) raw[i][j] = mma8(af, bf[j], raw[i][j]);
+                }
             }
         }
     };
 
-    for (uint32_t kb = 0; kb < nkb; ++kb) {
-        tile(kb, 0u, w0, w1);
-        tile(kb, 1u, w1, w0);
+    auto run_block = [&](uint32_t kb, auto has_next_c) {
+        constexpr bool kHasNext = decltype(has_next_c)::value;
+        tile(kb, PrefillHalfTag<0u>{}, std::true_type{}, has_next_c, w0, w1);
+        tile(kb, PrefillHalfTag<1u>{}, has_next_c, std::false_type{}, w1, w0);
         if (kb % RB_FLUSH == 0u && kb) {
 #pragma unroll
-            for (uint32_t i = 0; i < kPTW; ++i)
+            for (uint32_t i = 0u; i < kPTW; ++i)
 #pragma unroll
-                for (uint32_t j = 0; j < PTA; ++j)
+                for (uint32_t j = 0u; j < PTA; ++j)
 #pragma unroll
                     for (uint32_t t = 0; t < 8; ++t) out[i][j][t] = __builtin_fmaf(-kRbBiasF, corr[j], out[i][j][t]);
 #pragma unroll
-            for (uint32_t j = 0; j < PTA; ++j) corr[j] = 0.0f;
+            for (uint32_t j = 0u; j < PTA; ++j) corr[j] = 0.0f;
+        }
+        float asv[PTA];
+#pragma unroll
+        for (uint32_t j = 0u; j < PTA; ++j) {
+            asv[j] = s_as[kb & 1u][arow + j * 16u + (lane & 15u)];
+            corr[j] += asv[j];
         }
 #pragma unroll
-        for (uint32_t j = 0; j < PTA; ++j) {
-            const float as = s_as[kb % 2u][arow + j * 16u + (lane & 15u)];
-            corr[j] += as;
+        for (uint32_t i = 0u; i < kPTW; ++i) {
 #pragma unroll
-            for (uint32_t i = 0; i < kPTW; ++i)
+            for (uint32_t j = 0u; j < PTA; ++j) {
+                const float as = asv[j];
 #pragma unroll
                 for (uint32_t t = 0; t < 8; ++t) out[i][j][t] = __builtin_fmaf(raw[i][j][t], as, out[i][j][t]);
+            }
+            if constexpr (kHasNext) {
+                if (i == 0u) store_pa(0u, pa);
+            }
         }
-    }
+    };
+
+    for (uint32_t kb = 0u; kb + 1u < nkb; ++kb) run_block(kb, std::true_type{});
+    run_block(nkb - 1u, std::false_type{});
 
     const float sgn_h = (lane & 16u) ? -1.0f : 1.0f;
     float* const xs = smem.xs;
@@ -901,11 +1047,11 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
                         trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, nullptr);
                 }
             } else if (peer16 != nullptr) {
-                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, true, 4u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<6, 8, 8u, RateX2, true, 4u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
                     trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, peer16);
             } else {
-                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 4u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<6, 8, 8u, RateX2, false, 4u, false><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
                     trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, rate_blocks, nullptr);
             }
@@ -920,7 +1066,7 @@ hipError_t launch_exl3_mul24_prefill_8a8_rb32_gemmd(
                     reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
                     trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, nullptr, nullptr);
             } else {
-                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<8, 8, 8u, RateX2, false, 4u, true><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
+                prefill_gemmd_detail::exl3_mul24_prefill_8a8_rb32_gemmd_kernel<6, 8, 8u, RateX2, false, 4u, true><<<dim3(gm_launch, nbc), 256, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(codes), scales, code_stride, sa_stride_f,
                     trellis32, weights_dense, svh, out, out_row_stride, ctl, rows, n, k, b0 * 128u, C, nullptr, nullptr);
             }
