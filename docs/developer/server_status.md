@@ -18,7 +18,7 @@ shelf-server
     ├── responses_protocol.py   Responses API validation / wire encoding
     ├── anthropic_protocol.py   Messages の入力検証と JSON 応答の変換
     ├── anthropic_service.py    Messages の SSE イベント生成
-    ├── mistral5_vision.py      Pixtral の前処理・CPU 推論・SHLFMM01 書き込み
+    ├── mistral5_vision.py      Pixtral の前処理・GPU/CPU 推論・SHLFMM01 書き込み
     ├── vision_encoder.py       Qwen4 Vision 検証・前処理・3D M-RoPE・SHLFMM01/02 書き込み
     ├── chat_service.py         HF messages -> chat template -> compute -> response parser
     ├── replica_router.py       multi-replica DP router (prefix affinity + load balance)
@@ -96,7 +96,7 @@ JSON と SSE の両方で `prepare_async` が画像ペイロードを登録す�
 
 ## Mistral 5 Vision と stdio ペイロード契約
 
-`--vision` を指定すると、compute は画像構成と全層の重み名を確認し、対応時に `vision_supported=true`、`vision_gpu=false`、`vision_payload_format=SHLFMM01` を通知する。サーバーは Tekken と画像設定の一致、重みの形と型を検査する。`--vision-cpu-dtype` で FP32・BF16・per-channel INT8 を選択でき、テキストのみの起動では画像重みを展開しない。
+`--vision` を指定すると、compute は画像構成と全層の重み名を確認し、対応時に `vision_supported=true`、`vision_gpu=false`、`vision_payload_format=SHLFMM01` を通知する。サーバーは Tekken と画像設定の一致、重みの形と型を検査する。`--vision-device auto|gpu|cpu` でサーバー側の PyTorch GPU（常駐／2 スロット層別ストリーミング／OOM フォールバック）または CPU 推論を使い、埋め込み受け渡しは `SHLFMM01` のまま維持する。compute 側の `vision_gpu` はネイティブ GPU ViT の有無を示すため `false` のままである。`--vision-cpu-dtype` で FP32・BF16・per-channel INT8 を選択でき、テキストのみの起動では画像重みを展開しない。
 
 - Tekken v15 はテキストの後に画像が 1 枚だけある場合に画像を先頭へ移す。複数画像では入力順を維持する。画像ごとに、統合後の列数の `[IMG]`（10）と行末の `[IMG_BREAK]`（12）を繰り返し、最後の区切りを `[IMG_END]`（13）に替える。事前の長さ検査には区切りを含める。
 - 白背景の RGB を OpenCV の面積補間で変換する。各成分を 255 で割り、平均 (0.48145466, 0.4578275, 0.40821073)、標準偏差 (0.26862954, 0.26130258, 0.27577711) で正規化する。各画像を独立に処理し、2 次元 RoPE では偶数番の周波数を行、奇数番を列に割り当てる。正規化後にチャネルごとに 2 × 2 パッチをまとめ、線形射影と tanh 近似の GELU を使うアダプターを通す。
