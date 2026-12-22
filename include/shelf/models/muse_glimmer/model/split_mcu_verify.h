@@ -28,6 +28,7 @@ bool muse_glimmer_split_mcu_env_enabled() noexcept;
 
 Status try_muse_glimmer_split_mcu_verify(
     const DirectModelState& st,
+    const std::int32_t* token_ids,
     const bf16_t* input_hidden,
     bf16_t* output_hidden,
     bf16_t* selected_out,

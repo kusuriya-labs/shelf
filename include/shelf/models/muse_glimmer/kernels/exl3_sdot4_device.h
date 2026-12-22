@@ -339,8 +339,8 @@ __device__ __forceinline__ void exl3_sdot4_wave_bm(
     for (std::uint32_t m = 0u; m < kM; ++m) out_m[m] *= gs;
 }
 
-template <std::uint32_t kBits>
-__device__ __forceinline__ void exl3_wmma_wave_m8_packed(
+template <std::uint32_t kBits, std::uint32_t kRowCap>
+__device__ __forceinline__ void exl3_wmma_wave_packed(
     const std::uint32_t* trellis,
     const std::int8_t* codes_packed,
     const float* scales_packed,
@@ -353,13 +353,19 @@ __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
     std::uint32_t kc0,
     std::uint32_t kc1,
     std::uint32_t lane) {
+    static_assert(kRowCap == 8u || kRowCap == 16u);
     constexpr std::uint32_t kWords = 8u * kBits;
+    constexpr std::size_t kCodeGroupStride = static_cast<std::size_t>(kRowCap) * 128u;
+    constexpr std::size_t kScaleGroupStride = static_cast<std::size_t>(kRowCap);
+    constexpr bool kM8 = (kRowCap == 8u);
     const std::uint32_t k_tiles = k >> 4u;
     const std::uint32_t col = lane & 15u;
     const std::uint32_t half = lane >> 4u;
+    const std::uint32_t m_base = kM8 ? 0u : (half * 8u);
     const bool a_ok = col < rows;
-    const std::int8_t* arow_base =
-        codes_packed + static_cast<std::size_t>(a_ok ? col : 0u) * 128u + half * 8u;
+    const std::int8_t* arow_base = kM8
+        ? (codes_packed + static_cast<std::size_t>(a_ok ? col : 0u) * 128u + half * 8u)
+        : (codes_packed + static_cast<std::size_t>(half) * 128u + static_cast<std::size_t>(a_ok ? col : 0u) * 8u);
     const std::uint64_t base_tile =
         static_cast<std::uint64_t>(nt) * k_tiles + static_cast<std::uint64_t>(kc0) * 8u;
     const std::uint32_t* wp = trellis + base_tile * kWords + lane;
@@ -369,8 +375,9 @@ __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
     if (kc0 < kc1) {
         auto load_a = [&](std::uint32_t kc, std::uint32_t s) -> int32x2_t {
             if (!a_ok) return int32x2_t{0, 0};
+            constexpr std::size_t kSubStride = kM8 ? 16u : 256u;
             return *reinterpret_cast<const int32x2_t*>(
-                arow_base + static_cast<std::size_t>(kc) * 1024u + s * 16u);
+                arow_base + static_cast<std::size_t>(kc) * kCodeGroupStride + static_cast<std::size_t>(s) * kSubStride);
         };
 
         if constexpr (kBits == 4u) {
@@ -401,11 +408,11 @@ __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 8u; ++i) cur[i] = nxt[i];
                 }
-                if (half == 0u) {
-                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * 8u;
+                if (kM8 ? (half == 0u) : (m_base < rows)) {
+                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + (kM8 ? 0u : m_base);
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 8u; ++i) {
-                        if (i < rows) {
+                        if ((kM8 ? i : (m_base + i)) < rows) {
                             accf[i] += static_cast<float>(acc[i]) * sc_k[i];
                         }
                     }
@@ -448,11 +455,11 @@ __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 10u; ++i) cur[i] = nxt[i];
                 }
-                if (half == 0u) {
-                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * 8u;
+                if (kM8 ? (half == 0u) : (m_base < rows)) {
+                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + (kM8 ? 0u : m_base);
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 8u; ++i) {
-                        if (i < rows) {
+                        if ((kM8 ? i : (m_base + i)) < rows) {
                             accf[i] += static_cast<float>(acc[i]) * sc_k[i];
                         }
                     }
@@ -495,11 +502,11 @@ __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 12u; ++i) cur[i] = nxt[i];
                 }
-                if (half == 0u) {
-                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * 8u;
+                if (kM8 ? (half == 0u) : (m_base < rows)) {
+                    const float* sc_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + (kM8 ? 0u : m_base);
                     #pragma unroll
                     for (std::uint32_t i = 0u; i < 8u; ++i) {
-                        if (i < rows) {
+                        if ((kM8 ? i : (m_base + i)) < rows) {
                             accf[i] += static_cast<float>(acc[i]) * sc_k[i];
                         }
                     }
@@ -508,16 +515,53 @@ __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
         }
     }
 
-    if (half == 0u) {
+    if (kM8 ? (half == 0u) : (m_base < rows)) {
         const float gs = shelf::quantization::exl3::kExl3Int8GridStep;
         const std::uint32_t out_col = out_col_base + col;
         #pragma unroll
         for (std::uint32_t i = 0u; i < 8u; ++i) {
-            if (i < rows) {
-                out_buf[static_cast<std::size_t>(i) * out_row_stride + out_col] = accf[i] * gs;
+            const std::uint32_t m = kM8 ? i : (m_base + i);
+            if (m < rows) {
+                out_buf[static_cast<std::size_t>(m) * out_row_stride + out_col] = accf[i] * gs;
             }
         }
     }
+}
+
+template <std::uint32_t kBits>
+__device__ __forceinline__ void exl3_wmma_wave_m8_packed(
+    const std::uint32_t* trellis,
+    const std::int8_t* codes_packed,
+    const float* scales_packed,
+    float* out_buf,
+    std::uint32_t out_row_stride,
+    std::uint32_t out_col_base,
+    std::uint32_t rows,
+    std::uint32_t k,
+    std::uint32_t nt,
+    std::uint32_t kc0,
+    std::uint32_t kc1,
+    std::uint32_t lane) {
+    exl3_wmma_wave_packed<kBits, 8u>(
+        trellis, codes_packed, scales_packed, out_buf, out_row_stride, out_col_base, rows, k, nt, kc0, kc1, lane);
+}
+
+template <std::uint32_t kBits>
+__device__ __forceinline__ void exl3_wmma_wave_m16_packed(
+    const std::uint32_t* trellis,
+    const std::int8_t* codes_packed,
+    const float* scales_packed,
+    float* out_buf,
+    std::uint32_t out_row_stride,
+    std::uint32_t out_col_base,
+    std::uint32_t rows,
+    std::uint32_t k,
+    std::uint32_t nt,
+    std::uint32_t kc0,
+    std::uint32_t kc1,
+    std::uint32_t lane) {
+    exl3_wmma_wave_packed<kBits, 16u>(
+        trellis, codes_packed, scales_packed, out_buf, out_row_stride, out_col_base, rows, k, nt, kc0, kc1, lane);
 }
 
 }

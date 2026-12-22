@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/memory/types.h>
+#include <shelf/kernels/types/device_batch_context.h>
 #include <shelf/models/muse_glimmer/kernels/megakernel.h>
 #include <shelf/models/muse_glimmer/kernels/verify_megakernel.h>
 
@@ -40,8 +41,11 @@ inline constexpr const char* kSplitMcuSymPostFfTapNextPreAttn = "shelf_muse_spli
 inline constexpr const char* kSplitMcuSymTailHsFwd = "shelf_muse_split_tail_hs_fwd";
 inline constexpr const char* kSplitMcuSymTailHsPick = "shelf_muse_split_tail_hs_pick";
 inline constexpr const char* kSplitMcuSymTailHsRefine6 = "shelf_muse_split_tail_hs_refine6";
+inline constexpr const char* kSplitMcuSymTailSampleStochHs = "shelf_muse_split_tail_sample_stoch_hs";
+inline constexpr const char* kSplitMcuSymTailSampleStochFull = "shelf_muse_split_tail_sample_stoch_full";
 
-inline constexpr std::uint32_t kSplitMaxRows = 8u;
+inline constexpr std::uint32_t kSplitMaxRows = 16u;
+inline constexpr std::uint32_t kSplitAttnRowChunk = 8u;
 inline constexpr std::uint32_t kSplitMaxLayers = 64u;
 inline constexpr std::uint32_t kSplitHidden = 6656u;
 inline constexpr std::uint32_t kSplitQuery = 4096u;
@@ -52,11 +56,11 @@ inline constexpr std::uint32_t kSplitHeadDim = 128u;
 inline constexpr std::uint32_t kSplitQHeads = 32u;
 inline constexpr std::uint32_t kSplitKvHeads = 2u;
 inline constexpr std::uint32_t kSplitQPerKv = 16u;
-inline constexpr std::uint32_t kSplitAttnSplits = 24u;
+inline constexpr std::uint32_t kSplitAttnSplits = 16u;
 inline constexpr std::uint32_t kSplitRingCap = 2048u;
 inline constexpr std::uint32_t kSplitMaxCtrlPages = 65536u;
 inline constexpr std::uint32_t kSplitLmMaxGroups = 1600u;
-inline constexpr std::uint32_t kSplitHsMaxUnique = 256u;
+inline constexpr std::uint32_t kSplitHsMaxUnique = 512u;
 
 inline constexpr std::uint32_t kSplitQkvSplits = 4u;
 inline constexpr std::uint32_t kSplitGateSplits = 4u;
@@ -100,6 +104,10 @@ struct alignas(64) MuseSplitControlState {
     float layer_rho_sum[kSplitMaxLayers]{};
     std::uint32_t layer_rho_cnt[kSplitMaxLayers]{};
     std::uint32_t layer_skip_cnt[kSplitMaxLayers]{};
+    std::uint32_t prof_enabled = 0u;
+    std::uint32_t prof_last_stage = 0xFFFFFFFFu;
+    std::uint64_t prof_last_tick = 0u;
+    std::uint64_t prof_ticks[16]{};
 };
 
 struct alignas(256) MuseSplitWorkspace {
@@ -124,7 +132,7 @@ struct alignas(256) MuseSplitWorkspace {
     alignas(16) float q_rot[kSplitMaxRows][kSplitQuery];
     alignas(16) bf16_t k_ready[kSplitMaxRows][kSplitKv];
     alignas(16) bf16_t v_buf[kSplitMaxRows][kSplitKv];
-    alignas(16) std::int8_t codes[4][kSplitInter / 128u][kSplitMaxRows][128u];
+    alignas(16) std::int8_t codes[4][kSplitInter / 128u][8u][2u][kSplitMaxRows][8u];
     alignas(16) float scales[4][kSplitInter / 128u][kSplitMaxRows];
     alignas(16) float accum_qkv[kSplitQkvSplits][kSplitMaxRows][kSplitQkvTotal];
     alignas(16) float accum_gate[kSplitGateSplits][kSplitMaxRows][kSplitQuery];
@@ -146,12 +154,25 @@ struct alignas(256) MuseSplitWorkspace {
 
 struct alignas(64) MuseSplitDynamicArgs {
     MuseSplitWorkspace* workspace = nullptr;
+    const std::int32_t* token_ids = nullptr;
+    const bf16_t* embed_bf16 = nullptr;
+    const std::int8_t* embed_i8_codes = nullptr;
+    const std::uint16_t* embed_i8_scales = nullptr;
+    std::uint32_t embed_vocab = 0u;
+    std::uint32_t embed_vocab_offset = 0u;
+    std::uint32_t use_fused_embed = 0u;
     const bf16_t* input = nullptr;
     bf16_t* output_hidden = nullptr;
     const MuseGlimmerLayerDesc* layers = nullptr;
     const double* rope_inv_freq = nullptr;
     std::uint32_t rope_table_stride = 0u;
     const std::uint32_t* positions = nullptr;
+    const std::uint32_t* rope_positions = nullptr;
+    const std::uint32_t* tree_anc_offsets = nullptr;
+    const std::uint32_t* tree_anc_positions = nullptr;
+    const std::uint32_t* tree_committed_end_rows = nullptr;
+    std::uint32_t tree_committed_end = 0u;
+    std::uint32_t has_tree_mask = 0u;
     const std::uint32_t* slots = nullptr;
     state::SequenceBlockTableDeviceView table{};
     state::PagedKVPoolRotG4View kv_rotg4{};
@@ -193,9 +214,12 @@ struct alignas(64) MuseSplitDynamicArgs {
     float final_logit_softcapping = 0.0f;
     std::uint32_t run_lm_head = 0u;
     std::uint32_t write_logits = 0u;
+    std::uint32_t write_refined_logits = 0u;
     std::uint32_t write_sampled = 0u;
+    std::uint32_t stochastic_enabled = 0u;
     std::uint32_t output_rows = 0u;
     const std::uint32_t* output_indices = nullptr;
+    const ::shelf::runtime::DeviceSamplingParams* output_sampling_params = nullptr;
     bf16_t* selected_out = nullptr;
     float* logits_out = nullptr;
     std::int32_t* sampled_out = nullptr;

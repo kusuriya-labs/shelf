@@ -1,4 +1,5 @@
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
+#include <shelf/models/muse_glimmer/kernels/split_mcu_abi.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
 #include <shelf/models/muse_glimmer/model/split_mcu_verify.h>
@@ -13,7 +14,7 @@ bool muse_glimmer_mcu_resident_eligible(
     if (muse_glimmer_split_mcu_env_enabled() &&
         (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
          ctx.role == ::shelf::runtime::ExecutionRole::Verify) &&
-        ctx.actual_rows >= 1u && ctx.actual_rows <= 8u &&
+        ctx.actual_rows >= 1u && ctx.actual_rows <= kSplitMaxRows &&
         ctx.num_requests == 1u &&
         ctx.num_prefill_requests == 0u &&
         ctx.mm_embed_count == 0u &&

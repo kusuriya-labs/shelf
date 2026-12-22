@@ -186,7 +186,20 @@ Status run_muse_glimmer_direct(
     const std::uint32_t kv = st->kv_features;
     const std::uint32_t f = st->intermediate_size;
 
-    {
+    bool mk_executed = false;
+    if (muse_glimmer_split_mcu_env_enabled()) {
+        auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
+        auto* logits = static_cast<float*>(ctx.external_outputs[1]);
+        auto* sampled = static_cast<std::int32_t*>(ctx.external_outputs[2]);
+        bool split_tail_done = false;
+        Status smcu_st = try_muse_glimmer_split_mcu_verify(
+            *st, token_ids, nullptr, token_hidden, selected, logits, sampled, ctx, stream,
+            mk_executed, split_tail_done);
+        if (!smcu_st.ok()) return smcu_st;
+        if (mk_executed && split_tail_done) return Status::make_ok();
+    }
+
+    if (!mk_executed) {
         DirectWorkspace::Scope emb_scope(ws);
         auto emb_raw_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
         if (!emb_raw_res.ok()) return emb_raw_res.status();
@@ -202,7 +215,7 @@ Status run_muse_glimmer_direct(
         if (!s.ok()) return s;
     }
 
-    if (ctx.actual_rows == 1u && ctx.actual_outputs == 1u &&
+    if (!mk_executed && ctx.actual_rows == 1u && ctx.actual_outputs == 1u &&
         ctx.role == RT::ExecutionRole::Decode &&
         muse_glimmer_mcu_env_enabled()) {
         auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
@@ -213,19 +226,6 @@ Status run_muse_glimmer_direct(
             *st, token_hidden, token_hidden, selected, logits, sampled, ctx, stream, mcu_executed);
         if (!mcu_st.ok()) return mcu_st;
         if (mcu_executed) return Status::make_ok();
-    }
-
-    bool mk_executed = false;
-    if (muse_glimmer_split_mcu_env_enabled()) {
-        auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
-        auto* logits = static_cast<float*>(ctx.external_outputs[1]);
-        auto* sampled = static_cast<std::int32_t*>(ctx.external_outputs[2]);
-        bool split_tail_done = false;
-        Status smcu_st = try_muse_glimmer_split_mcu_verify(
-            *st, token_hidden, token_hidden, selected, logits, sampled, ctx, stream,
-            mk_executed, split_tail_done);
-        if (!smcu_st.ok()) return smcu_st;
-        if (mk_executed && split_tail_done) return Status::make_ok();
     }
     if (!mk_executed) {
         DirectWorkspace::Scope mk_scope(ws);

@@ -5,9 +5,13 @@
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
 #include <shelf/components/gpu_mcu/execution/persistent_session.h>
 #include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/wall_clock.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/inference/execution/physical_launch.h>
+#include <shelf/kernels/optimized/sampling_limits.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/kernels/split_mcu_abi.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
@@ -60,7 +64,9 @@ constexpr std::uint16_t kVarPostFfTapNextPreAttn = 27u;
 constexpr std::uint16_t kVarTailHsFwd = 28u;
 constexpr std::uint16_t kVarTailHsPick = 29u;
 constexpr std::uint16_t kVarTailHsRefine6 = 30u;
-constexpr std::uint32_t kSplitVariantCount = 31u;
+constexpr std::uint16_t kVarTailSampleStochHs = 31u;
+constexpr std::uint16_t kVarTailSampleStochFull = 32u;
+constexpr std::uint32_t kSplitVariantCount = 33u;
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
@@ -151,17 +157,39 @@ bool build_split_layer_descs(
     return true;
 }
 
-bool greedy_outputs_eligible(const HostExecutionContext& ctx) noexcept {
+bool split_mcu_outputs_eligible(
+    const HostExecutionContext& ctx,
+    std::uint32_t vocab_size,
+    bool& is_stochastic,
+    bool& stoch_screen_ok) noexcept {
+    is_stochastic = false;
+    stoch_screen_ok = false;
     if (ctx.staged_requests == nullptr || ctx.staged_request_count != 1u ||
         ctx.actual_outputs == 0u || ctx.actual_outputs > kSplitMaxRows ||
-        ctx.actual_stochastic_outputs != 0u || ctx.has_presence_penalty) {
+        ctx.has_presence_penalty ||
+        ::shelf::runtime::logit_bias_applies_to_vocab(vocab_size) ||
+        ::shelf::runtime::ja_langmix_guard_enabled()) {
         return false;
     }
     const auto& req = ctx.staged_requests[0];
     if (req.output_count != ctx.actual_outputs) return false;
     const auto& sp = req.sampling;
-    if (sp.temperature > 0.0f || sp.token_bitmask != nullptr) return false;
-    return true;
+    if (sp.token_bitmask != nullptr || sp.reserved[1] != 0u) return false;
+    if (sp.mode == 1u && sp.temperature == 0.0f && ctx.actual_stochastic_outputs == 0u) {
+        return true;
+    }
+    if (sp.mode == 2u && ctx.output_sampling_params != nullptr &&
+        std::isfinite(sp.temperature) && sp.temperature > 0.0f &&
+        std::isfinite(sp.top_p) && sp.top_p > 0.0f && sp.top_p <= 1.0f &&
+        std::isfinite(sp.min_p) && sp.min_p >= 0.0f && sp.min_p <= 1.0f) {
+        is_stochastic = true;
+        stoch_screen_ok =
+            ((sp.reserved[0] &
+              (::shelf::kernel::kSamplingTopKPathFlag | ::shelf::kernel::kSamplingPreFilterGumbelFlag)) != 0u) &&
+            sp.top_k >= 1u && sp.top_k <= 64u;
+        return true;
+    }
+    return false;
 }
 
 enum class NodeGridKind : std::uint8_t {
@@ -180,6 +208,7 @@ enum class NodeGridKind : std::uint8_t {
     TailHsFwd = 12,
     TailHsPick = 13,
     TailHsRefine = 14,
+    TailStoch = 15,
 };
 
 struct SplitNodeMeta {
@@ -205,6 +234,7 @@ struct MuseGlimmerSplitMcuSession::Impl {
     std::uint64_t last_epoch_us = 0u;
     bool last_run_lm = false;
     bool last_use_hs = false;
+    bool last_stoch = false;
     bool last_ffn_skip_wait = false;
     bool last_sparse_enabled = false;
     bool bindings_valid = false;
@@ -213,6 +243,7 @@ struct MuseGlimmerSplitMcuSession::Impl {
     mcu::GpuMcuAqlCodeObject mod;
     std::array<mcu::GpuAqlKernelMetadata, kSplitVariantCount> km{};
 
+    MuseSplitDynamicArgs* host_dyn = nullptr;
     MuseSplitDynamicArgs* dev_dyn = nullptr;
     MuseSplitLayerNodeArgs* dev_layer_args = nullptr;
     MuseSplitWorkspace* dev_workspace = nullptr;
@@ -284,6 +315,8 @@ struct MuseGlimmerSplitMcuSession::Impl {
             {kVarTailHsFwd, kSplitMcuSymTailHsFwd},
             {kVarTailHsPick, kSplitMcuSymTailHsPick},
             {kVarTailHsRefine6, kSplitMcuSymTailHsRefine6},
+            {kVarTailSampleStochHs, kSplitMcuSymTailSampleStochHs},
+            {kVarTailSampleStochFull, kSplitMcuSymTailSampleStochFull},
         }};
         for (const auto& [vid, sym] : syms) {
             auto r = mod.resolve_symbol(queue, sym);
@@ -298,7 +331,9 @@ struct MuseGlimmerSplitMcuSession::Impl {
         const std::size_t layers_bytes = host_layers.size() * sizeof(MuseGlimmerLayerDesc);
         const std::size_t largs_bytes = host_layers.size() * sizeof(MuseSplitLayerNodeArgs);
         hipError_t alloc_err = hipSuccess;
-        if ((alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_dyn), sizeof(MuseSplitDynamicArgs))) != hipSuccess ||
+        if ((alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_dyn), sizeof(MuseSplitDynamicArgs),
+                                       hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_dyn), host_dyn, 0u)) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_layer_args), largs_bytes)) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_workspace), sizeof(MuseSplitWorkspace))) != hipSuccess ||
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_layers), layers_bytes)) != hipSuccess ||
@@ -354,6 +389,7 @@ struct MuseGlimmerSplitMcuSession::Impl {
         host_ctrl->ffn_skip_rewind_enabled = parse_env_bool("SHELF_MUSE_GLIMMER_FFN_SKIP_REWIND", true) ? 1u : 0u;
         host_ctrl->ffn_skip_rho_thresh = parse_env_f32("SHELF_MUSE_GLIMMER_FFN_SKIP_RHO_THRESH", 0.08f);
         host_ctrl->ffn_skip_margin_thresh = parse_env_f32("SHELF_MUSE_GLIMMER_FFN_SKIP_MARGIN_THRESH", 0.5f);
+        host_ctrl->prof_enabled = parse_env_bool("SHELF_MUSE_GLIMMER_SPLIT_MCU_PROF", false) ? 1u : 0u;
 
         const std::uint32_t ptr_dyn_idx = layer_count;
         const std::uint32_t ptr_rewind_idx = layer_count + 1u;
@@ -472,10 +508,13 @@ struct MuseGlimmerSplitMcuSession::Impl {
                   static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailHsPick);
         push_node(kVarTailHsRefine6, kHwBar,
                   static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailHsRefine);
+        push_node(kVarTailSampleStochHs, kHwBar,
+                  static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailStoch);
         push_node(kVarTailSampleRewind, kHwBarChainSig, static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::Fixed);
         push_node(0u, mcu::kMcuNodeWaitChain, -1, 1u, NodeGridKind::Fixed);
-        const std::uint16_t rewind_branch_pc =
-            push_node(0u, mcu::kMcuNodeMtpLoopBranch, static_cast<std::int32_t>(ptr_rewind_idx), 1u, NodeGridKind::Fixed);
+        const std::uint16_t rewind_branch_pc = push_node(
+            0u, mcu::kMcuNodeMtpLoopBranch, static_cast<std::int32_t>(ptr_rewind_idx), 1u,
+            NodeGridKind::Fixed);
         const std::uint16_t end_pc = push_node(0u, mcu::kMcuNodeEnd, -1, 1u, NodeGridKind::Fixed);
         h_plan[rewind_branch_pc].variant_id = 0u;
         h_plan[rewind_branch_pc].next = end_pc;
@@ -509,7 +548,7 @@ struct MuseGlimmerSplitMcuSession::Impl {
         auto set_var = [&](std::uint16_t vid, std::uint32_t wg_x, std::uint32_t grid_x) {
             h_vars[vid] = mcu::make_kernel_variant(vid, km[vid], 0u, wg_x, grid_x, wp);
         };
-        set_var(kVarPreAttnNormQ4, 256u, 1u);
+        set_var(kVarPreAttnNormQ4, 512u, 1u);
         set_var(kVarGemm5Qkv, 128u, 72u * kSplitQkvSplits);
         set_var(kVarGemm5Gate, 128u, 64u * kSplitGateSplits);
         set_var(kVarQkvRotAppendK5, 256u, 1u);
@@ -535,11 +574,13 @@ struct MuseGlimmerSplitMcuSession::Impl {
         set_var(kVarTailPrep, 256u, 1u);
         set_var(kVarTailLmHead6, 256u, 1u);
         set_var(kVarTailSampleRewind, 256u, 1u);
-        set_var(kVarPostAttnResPreFfNormQ2, 256u, 1u);
-        set_var(kVarPostFfTapNextPreAttn, 256u, 1u);
+        set_var(kVarPostAttnResPreFfNormQ2, 512u, 1u);
+        set_var(kVarPostFfTapNextPreAttn, 512u, 1u);
         set_var(kVarTailHsFwd, 256u, 1u);
         set_var(kVarTailHsPick, 256u, 1u);
         set_var(kVarTailHsRefine6, 256u, 1u);
+        set_var(kVarTailSampleStochHs, 256u, 1u);
+        set_var(kVarTailSampleStochFull, 256u, 1u);
 
         std::array<mcu::GpuMcuRetainedPacket, kSplitVariantCount> h_ret{};
         for (std::uint32_t i = 0u; i < kSplitVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -559,7 +600,8 @@ struct MuseGlimmerSplitMcuSession::Impl {
         mcu::GpuMcuSessionFsmSpec fspec{};
         fspec.plan_id = 0x4d53504cu;
         fspec.variant_count = kSplitVariantCount;
-        fspec.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
+        fspec.lds_budget_bytes = std::max<std::uint32_t>(
+            mcu::kGpuMcuDefaultFsmDynamicLdsBytes, kSplitVariantCount * 64u + 512u);
         fspec.chain_max_rows = 32u;
         fspec.queue_ahead_depth = 32u;
         fspec.doorbell_batch = 8u;
@@ -600,6 +642,24 @@ struct MuseGlimmerSplitMcuSession::Impl {
                 static_cast<double>(host_ctrl->last_min_margin),
                 total_epoch_calls > 0u ? (static_cast<double>(total_epoch_us) / static_cast<double>(total_epoch_calls) / 1000.0) : 0.0,
                 static_cast<double>(last_epoch_us) / 1000.0);
+            if (host_ctrl->prof_enabled != 0u && total_epoch_calls > 0u) {
+                const auto clk_res = mcu::gpu_wall_clock_rate_khz(device);
+                const int khz = clk_res.ok() ? clk_res.value() : 100000;
+                const char* names[14] = {
+                    "PreAttn0", "Qkv+Gate", "QkvRotApp", "AttnSplit", "AttnRedQ",
+                    "GemmO", "PostAttn+FFNrm", "MlpGU", "SwigluQ", "MlpDown",
+                    "PostFF+Next", "TailHsFwd", "TailHsRef6", "TailSample"};
+                double sum_ms = 0.0;
+                std::fprintf(stderr, "MUSE_SPLIT_MCU_PROF (ms/epoch, calls=%llu):",
+                             static_cast<unsigned long long>(total_epoch_calls));
+                for (int i = 0; i < 14; ++i) {
+                    const double ms = mcu::gpu_wall_clock_ticks_to_ms(host_ctrl->prof_ticks[i], khz) /
+                                      static_cast<double>(total_epoch_calls);
+                    sum_ms += ms;
+                    std::fprintf(stderr, " %s=%.2f", names[i], ms);
+                }
+                std::fprintf(stderr, " SUM=%.2f\n", sum_ms);
+            }
             if (parse_env_bool("SHELF_MUSE_GLIMMER_SPLIT_MCU_LAYER_RHO", false)) {
                 std::fprintf(stderr, "MUSE_SPLIT_MCU_LAYER_RHO:");
                 for (std::uint32_t l = 0u; l < layer_count && l < kSplitMaxLayers; ++l) {
@@ -625,7 +685,14 @@ struct MuseGlimmerSplitMcuSession::Impl {
                 p = nullptr;
             }
         };
-        free_dev(dev_dyn);
+        if (host_dyn != nullptr) {
+            if (hipHostFree(host_dyn) != hipSuccess) {
+                note(Status::hip_error("hipHostFree(muse_glimmer split mcu dyn)", "free failed",
+                                       __FILE__, __LINE__));
+            }
+            host_dyn = nullptr;
+            dev_dyn = nullptr;
+        }
         free_dev(dev_layer_args);
         free_dev(dev_workspace);
         free_dev(dev_layers);
@@ -667,6 +734,7 @@ bool muse_glimmer_split_mcu_env_enabled() noexcept {
 
 Status try_muse_glimmer_split_mcu_verify(
     const DirectModelState& st,
+    const std::int32_t* token_ids,
     const bf16_t* input_hidden,
     bf16_t* output_hidden,
     bf16_t* selected_out,
@@ -685,7 +753,6 @@ Status try_muse_glimmer_split_mcu_verify(
         ctx.num_prefill_requests != 0u || ctx.mm_embed_count != 0u ||
         ctx.tp_active || ctx.value_trace || ctx.layer_override_count != 0u ||
         ctx.prefix_capture_count != 0u || ctx.mrope_pos_3d != nullptr ||
-        ctx.rope_positions != nullptr || ctx.spec.tree_anc_offsets != nullptr ||
         st.hidden_taps.size() > kMuseVerifyMaxTaps ||
         st.hidden_size != kSplitHidden || st.q_features != kSplitQuery ||
         st.kv_features != kSplitKv || st.intermediate_size != kSplitInter ||
@@ -753,9 +820,12 @@ Status try_muse_glimmer_split_mcu_verify(
         scfg.decode_enabled && st.sparse_state.initialized() && st.sparse_state.use_centroid();
     const bool ffn_skip_wait = (rt->host_ctrl->ffn_skip_mode != kSplitFfnSkipOff);
     const bool want_lm_head = parse_env_bool("SHELF_MUSE_GLIMMER_SPLIT_MCU_LM_HEAD", true);
+    bool is_stochastic = false;
+    bool stoch_screen_ok = false;
+    const bool outputs_ok = split_mcu_outputs_eligible(ctx, st.vocab_size, is_stochastic, stoch_screen_ok);
     const bool can_run_lm =
         want_lm_head &&
-        greedy_outputs_eligible(ctx) &&
+        outputs_ok &&
         ctx.actual_outputs == ctx.actual_rows &&
         final_norm != nullptr &&
         lmw.format == quantization::WeightFormat::Exl3Mul24 &&
@@ -771,6 +841,7 @@ Status try_muse_glimmer_split_mcu_verify(
 
     const bool use_head_screen =
         can_run_lm &&
+        (!is_stochastic || stoch_screen_ok) &&
         parse_env_bool("SHELF_MUSE_GLIMMER_SPLIT_MCU_HEAD_SCREEN", true) &&
         lmw.payload.exl3.ka == 6u &&
         ctx.head_screen_codes != nullptr &&
@@ -786,14 +857,46 @@ Status try_muse_glimmer_split_mcu_verify(
         ? std::min(std::min(rows * hs_hot, lm_groups), kSplitHsMaxUnique)
         : 0u;
 
+    const auto& embw = ctx.weights[st.embed_weight];
+    const bool embed_bf16_ok =
+        embw.format == quantization::WeightFormat::Bf16 &&
+        embw.payload.bf16.data != nullptr &&
+        embw.cols == kSplitHidden && embw.rows > 0u;
+    const bool embed_i8_ok =
+        embw.format == quantization::WeightFormat::Int8W32 &&
+        embw.payload.block.codes != nullptr &&
+        embw.payload.block.scales != nullptr &&
+        embw.cols == kSplitHidden && embw.k_padded == kSplitHidden && embw.rows > 0u;
+    const bool use_fused_embed = (token_ids != nullptr) && (embed_bf16_ok || embed_i8_ok);
+    if (!use_fused_embed && input_hidden == nullptr) return Status::make_ok();
+
     MuseSplitDynamicArgs dyn{};
     dyn.workspace = rt->dev_workspace;
+    dyn.token_ids = use_fused_embed ? token_ids : nullptr;
+    dyn.embed_bf16 = (use_fused_embed && embed_bf16_ok)
+                         ? static_cast<const bf16_t*>(embw.payload.bf16.data)
+                         : nullptr;
+    dyn.embed_i8_codes = (use_fused_embed && embed_i8_ok)
+                             ? static_cast<const std::int8_t*>(embw.payload.block.codes)
+                             : nullptr;
+    dyn.embed_i8_scales = (use_fused_embed && embed_i8_ok)
+                              ? static_cast<const std::uint16_t*>(embw.payload.block.scales)
+                              : nullptr;
+    dyn.embed_vocab = use_fused_embed ? embw.rows : 0u;
+    dyn.embed_vocab_offset = use_fused_embed ? embw.vocab_offset : 0u;
+    dyn.use_fused_embed = use_fused_embed ? 1u : 0u;
     dyn.input = input_hidden;
     dyn.output_hidden = output_hidden;
     dyn.layers = rt->dev_layers;
     dyn.rope_inv_freq = ctx.rope_inv_freq;
     dyn.rope_table_stride = ctx.rope_table_stride;
     dyn.positions = ctx.row_positions;
+    dyn.rope_positions = ctx.rope_positions;
+    dyn.tree_anc_offsets = ctx.spec.tree_anc_offsets;
+    dyn.tree_anc_positions = ctx.spec.tree_anc_positions;
+    dyn.tree_committed_end_rows = ctx.spec.tree_committed_end_rows;
+    dyn.tree_committed_end = ctx.spec.tree_committed_end;
+    dyn.has_tree_mask = (ctx.spec.tree_anc_offsets != nullptr && ctx.spec.tree_anc_positions != nullptr) ? 1u : 0u;
     dyn.slots = ctx.row_sequence_slots;
     dyn.table = ctx.model_state.block_table;
     dyn.kv_rotg4 = ctx.model_state.kv_rotg4;
@@ -841,10 +944,13 @@ Status try_muse_glimmer_split_mcu_verify(
     dyn.output_multiplier = st.output_multiplier;
     dyn.final_logit_softcapping = st.final_logit_softcapping;
     dyn.run_lm_head = can_run_lm ? 1u : 0u;
-    dyn.write_logits = (can_run_lm && !ctx.sampled_ids_only) ? 1u : 0u;
+    dyn.write_logits = (can_run_lm && (!ctx.sampled_ids_only || (is_stochastic && !use_head_screen))) ? 1u : 0u;
+    dyn.write_refined_logits = (can_run_lm && is_stochastic && use_head_screen) ? 1u : 0u;
     dyn.write_sampled = can_run_lm ? 1u : 0u;
+    dyn.stochastic_enabled = (can_run_lm && is_stochastic) ? 1u : 0u;
     dyn.output_rows = can_run_lm ? ctx.actual_outputs : 0u;
     dyn.output_indices = nullptr;
+    dyn.output_sampling_params = (can_run_lm && is_stochastic) ? ctx.output_sampling_params : nullptr;
     dyn.selected_out = selected_out;
     dyn.logits_out = logits_out;
     dyn.sampled_out = sampled_out;
@@ -854,6 +960,7 @@ Status try_muse_glimmer_split_mcu_verify(
     if (!rt->bindings_valid || rt->last_rows != rows || rt->last_kv_kind != kv_kind ||
         rt->last_run_lm != can_run_lm || rt->last_lm_groups != lm_groups ||
         rt->last_use_hs != use_head_screen || rt->last_hs_max_unique != hs_max_unique ||
+        rt->last_stoch != is_stochastic ||
         rt->last_ffn_skip_wait != ffn_skip_wait || rt->last_sparse_enabled != sparse_nodes_on) {
         std::vector<mcu::McuRuntimeNodeBinding> h_bind = rt->base_bindings;
         const std::uint16_t qkv_var =
@@ -863,6 +970,7 @@ Status try_muse_glimmer_split_mcu_verify(
         const std::uint16_t attn_var =
             kv_kind == 0u ? kVarAttnSplitK5 : (kv_kind == 1u ? kVarAttnSplitK4 : kVarAttnSplitBf16);
 
+        const std::uint32_t attn_row_halves = (rows + kSplitAttnRowChunk - 1u) / kSplitAttnRowChunk;
         for (const auto& nm : rt->node_meta) {
             auto& b = h_bind[nm.pc];
             switch (nm.kind) {
@@ -882,12 +990,14 @@ Status try_muse_glimmer_split_mcu_verify(
                 case NodeGridKind::SparseProt:
                     b.variant_id = prot_var;
                     b.enabled = sparse_nodes_on ? 1u : 0u;
+                    b.workgroup_count_x = attn_row_halves * 2u * 2u * kSplitAttnSplits;
                     break;
                 case NodeGridKind::SparseAux:
                     b.enabled = sparse_nodes_on ? 1u : 0u;
                     break;
                 case NodeGridKind::AttnSplit:
                     b.variant_id = attn_var;
+                    b.workgroup_count_x = attn_row_halves * 2u * 2u * kSplitAttnSplits;
                     break;
                 case NodeGridKind::FfnSkipWait: {
                     const auto* c = rt->host_ctrl;
@@ -914,8 +1024,13 @@ Status try_muse_glimmer_split_mcu_verify(
                     b.enabled = use_head_screen ? 1u : 0u;
                     b.workgroup_count_x = use_head_screen ? std::max(hs_max_unique, 1u) : 1u;
                     break;
+                case NodeGridKind::TailStoch:
+                    b.enabled = (can_run_lm && is_stochastic) ? 1u : 0u;
+                    b.variant_id = use_head_screen ? kVarTailSampleStochHs : kVarTailSampleStochFull;
+                    b.workgroup_count_x = (can_run_lm && is_stochastic) ? rows : 1u;
+                    break;
                 case NodeGridKind::MlpGu:
-                    b.workgroup_count_x = (rows <= 2u) ? (624u * kSplitMlpGuSplits) : 624u;
+                    b.workgroup_count_x = 624u * kSplitMlpGuSplits;
                     break;
                 default:
                     break;
@@ -933,22 +1048,21 @@ Status try_muse_glimmer_split_mcu_verify(
         rt->last_lm_groups = lm_groups;
         rt->last_use_hs = use_head_screen;
         rt->last_hs_max_unique = hs_max_unique;
+        rt->last_stoch = is_stochastic;
         rt->last_ffn_skip_wait = ffn_skip_wait;
         rt->last_sparse_enabled = sparse_nodes_on;
         rt->bindings_valid = true;
     }
 
-    if (hipMemcpyAsync(rt->dev_dyn, &dyn, sizeof(dyn), hipMemcpyHostToDevice, stream) != hipSuccess) {
-        rt->initialized = false;
-        if (const auto wst = rt->session.wait_stream(stream, 10000u); !wst.ok()) return wst;
-        return Status::hip_error("hipMemcpyAsync(muse_glimmer split mcu dyn)", "upload failed",
-                                 __FILE__, __LINE__);
+    if (hipStreamQuery(stream) != hipSuccess) {
+        if (const Status wst = rt->session.wait_stream(stream, 10000u); !wst.ok()) {
+            rt->initialized = false;
+            (void)rt->session.stop_resident();
+            return wst;
+        }
     }
-    if (const Status wst = rt->session.wait_stream(stream, 10000u); !wst.ok()) {
-        rt->initialized = false;
-        (void)rt->session.stop_resident();
-        return wst;
-    }
+    *rt->host_dyn = dyn;
+    std::atomic_thread_fence(std::memory_order_release);
     if (const Status sst = rt->session.ensure_started(stream); !sst.ok()) {
         rt->initialized = false;
         return sst;
