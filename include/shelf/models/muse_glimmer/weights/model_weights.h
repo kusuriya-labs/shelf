@@ -4,11 +4,13 @@
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
 #include <shelf/models/muse_glimmer/model/config.h>
+#include <shelf/runtime/tp/tensor_parallel_context.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/weight_loader.h>
 
 #include <hip/hip_runtime.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -37,10 +39,22 @@ struct ModelWeights {
     std::vector<LayerWeights> layers;
 };
 
+struct MuseGlimmerModel {
+    Config config;
+    ModelWeights weights;
+};
+
 struct LoadOptions {
     bool verify_quantized_payload_crc = false;
     bool quantize_lm_head_int8_w32 = false;
+    std::uint32_t tp_size = 1u;
+    std::uint32_t tp_rank = 0u;
 };
+
+Result<shelf::runtime::TensorParallelContext> make_tensor_parallel_context(
+    const Config& cfg,
+    std::uint32_t tp_size,
+    std::uint32_t tp_rank);
 
 Status validate_checkpoint(const shelf::weights::SafetensorsCollection& collection,
                            const Config& cfg);

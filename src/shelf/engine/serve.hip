@@ -3253,10 +3253,15 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
 
     const auto* tp_rank0_model =
         tp != nullptr && tp->tp_size() > 0 ? tp->rank(0).rank_model() : nullptr;
+    const bool lm_head_has_partition =
+        tp_rank0_model != nullptr && tp_rank0_model->lm_head() != nullptr &&
+        tp_rank0_model->lm_head()->partition.has_value();
+    const bool lm_head_replicated =
+        tp_rank0_model != nullptr &&
+        tp_rank0_model->replicated_lm_head() != nullptr &&
+        tp_rank0_model->replicated_embed_tokens() != nullptr;
     const bool target_lm_head_sharded =
-        self.state.config_.tp > 1 ||
-        (tp_rank0_model != nullptr && tp_rank0_model->lm_head() != nullptr &&
-         tp_rank0_model->lm_head()->partition.has_value());
+        lm_head_has_partition || (self.state.config_.tp > 1 && !lm_head_replicated);
     const shelf::weights::MatrixWeight* private_lm_head = nullptr;
     const shelf::weights::MatrixWeight* private_embed = nullptr;
     if (target_lm_head_sharded && tp != nullptr && tp->tp_size() > 0) {

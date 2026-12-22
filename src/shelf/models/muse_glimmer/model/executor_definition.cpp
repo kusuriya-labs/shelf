@@ -18,19 +18,24 @@ bool muse_glimmer_mcu_resident_eligible(
     const bool kv_is_bf16 =
         ctx.model_state.kv_dtype == static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::BF16);
     if (!kv_is_rotg4 && !kv_is_bf16) return false;
+    const bool tp_ok =
+        ctx.tp_size <= 1u ||
+        (ctx.tp_size == 2u && ctx.tp_fg_my_inbox != nullptr && ctx.tp_fg_peer_inbox != nullptr);
     if (kv_is_rotg4 &&
         ((ctx.model_state.kv_rotg4.format.k_bits != 4u &&
           ctx.model_state.kv_rotg4.format.k_bits != 5u) ||
          ctx.model_state.kv_rotg4.format.v_bits != 4u)) {
         return false;
     }
-    return (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
+    return tp_ok &&
+           (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
             ctx.role == ::shelf::runtime::ExecutionRole::Verify) &&
            muse_glimmer_mcu_context_eligible(
                ctx.actual_rows,
                ctx.num_requests,
                ctx.spec.max_visible_tokens,
-               kv_is_rotg4) &&
+               kv_is_rotg4,
+               ctx.tp_size) &&
            ctx.num_prefill_requests == 0u &&
            ctx.mm_embed_count == 0u &&
            !ctx.value_trace;
@@ -65,19 +70,23 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     const ModelWeights& weights,
     const shelf::runtime::ExecutorConfig& executor_config,
     const shelf::weights::Exl3LinearShape& exl3_linear_shape) {
-    if (executor_config.tp != nullptr || executor_config.emit_normed_token_hidden ||
+    if (executor_config.emit_normed_token_hidden ||
         executor_config.external_hidden_input) {
         return Status::unsupported(
             "muse_glimmer: requested executor mode is not supported", __FILE__, __LINE__);
     }
 
+    const bool tp_active =
+        executor_config.tp != nullptr && executor_config.tp->tp_size > 1u;
     const std::span<const std::uint32_t> hidden_taps(
         executor_config.target_hidden_taps.data(), executor_config.target_hidden_tap_count);
     auto direct = build_direct_forward(
         config, weights, hidden_taps, executor_config.max_batch_rows,
         executor_config.max_scheduled_output_rows != 0u
             ? executor_config.max_scheduled_output_rows
-            : executor_config.max_scheduled_requests);
+            : executor_config.max_scheduled_requests,
+        executor_config.tp,
+        executor_config.tp_combine_f32);
     if (!direct.ok()) return direct.status();
 
     shelf::runtime::ModelDefinition definition;
@@ -95,8 +104,11 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.rope_profiles = std::move(direct.value().rope_profiles);
     resolved.rope.rotary_dim = static_cast<std::uint32_t>(config.head_dim);
     resolved.rope.legacy_theta = static_cast<float>(config.rope_theta);
+    const std::uint32_t local_kv_heads = tp_active
+        ? executor_config.tp->local_key_value_heads
+        : static_cast<std::uint32_t>(config.num_key_value_heads);
     resolved.kv.head_dim = static_cast<std::uint32_t>(config.head_dim);
-    resolved.kv.kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
+    resolved.kv.kv_heads = local_kv_heads;
     std::uint32_t num_global_layers = 0u;
     std::uint32_t num_swa_layers = 0u;
     for (std::size_t i = 0u; i < config.num_hidden_layers; ++i) {
@@ -108,12 +120,15 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
         input.uses_swa_ring_state = true;
         input.swa_layers = num_swa_layers;
         input.swa_window = static_cast<std::uint32_t>(config.sliding_window);
-        input.swa_kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
+        input.swa_kv_heads = local_kv_heads;
         input.swa_head_dim = static_cast<std::uint32_t>(config.head_dim);
     } else {
         resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
     }
+    const bool tp_mcu_ok =
+        !tp_active || (executor_config.tp != nullptr && executor_config.tp->tp_size == 2u);
     const bool mcu_shape_ok =
+        tp_mcu_ok &&
         config.hidden_size == kMuseMcuHidden &&
         config.intermediate_size == kMuseMcuInter &&
         config.num_attention_heads == kMuseMcuQHeads &&
@@ -129,6 +144,10 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.custom_decode.require_zero_target_taps = false;
     if (mcu_shape_ok) {
         resolved.custom_decode.resident_eligible = &muse_glimmer_mcu_resident_eligible;
+        if (tp_active) {
+            resolved.custom_decode.tp_whole_program_dispatch =
+                &muse_glimmer_tp_whole_program_dispatch;
+        }
         resolved.custom_decode.release_resident = &muse_glimmer_release_resident_opaque;
     }
     resolved.custom_decode.dflash2_adaptive_profile = muse_glimmer_dflash2_adaptive_profile();

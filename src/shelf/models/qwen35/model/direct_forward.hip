@@ -788,7 +788,7 @@ Status run_qwen35_body(
             }
 
             DirectLinearOptions out_opts{};
-            if (tp_on) {
+            if (tp_on && rows <= 64u) {
                 const std::size_t cbytes = static_cast<std::size_t>(rows) * h *
                     (reduce_dtype == RT::ValueDType::F32 ? 4u : 2u);
                 Status pst = tp->arm_peer_write(cbytes, stream);
@@ -1138,7 +1138,7 @@ Status run_qwen35_body(
             }
 
             DirectLinearOptions o_opts{};
-            if (tp_on) {
+            if (tp_on && rows <= 64u) {
                 const std::size_t cbytes = static_cast<std::size_t>(rows) * h *
                     (reduce_dtype == RT::ValueDType::F32 ? 4u : 2u);
                 Status pst = tp->arm_peer_write(cbytes, stream);
@@ -1325,7 +1325,7 @@ Status run_qwen35_body(
             }
 
             DirectLinearOptions down_opts{};
-            if (tp_on) {
+            if (tp_on && rows <= 64u) {
                 const std::size_t cbytes = static_cast<std::size_t>(rows) * h *
                     (reduce_dtype == RT::ValueDType::F32 ? 4u : 2u);
                 Status pst = tp->arm_peer_write(cbytes, stream);

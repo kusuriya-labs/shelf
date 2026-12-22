@@ -47,6 +47,8 @@ std::size_t compute_workspace_bytes(
     }
 
     const std::uint64_t h_bytes = a256(r * st.hidden_size * sizeof(bf16_t));
+    const std::uint64_t h_reduce_bytes =
+        a256(r * st.hidden_size * (st.tp_combine_f32 ? sizeof(float) : sizeof(bf16_t)));
     const std::uint64_t q_bf16 = a256(r * st.q_features * sizeof(bf16_t));
     const std::uint64_t q_f32 = a256(r * st.q_features * sizeof(float));
     const std::uint64_t kv_bf16 = a256(r * st.kv_features * sizeof(bf16_t));
@@ -67,10 +69,10 @@ std::size_t compute_workspace_bytes(
     const std::uint64_t exl3_qkv_multi = exl3_plane_bytes * 4u;
 
     const std::uint64_t attn_bytes =
-        h_bytes * 4u + q_bf16 * 4u + q_f32 * 3u + kv_bf16 * 3u + kv_f32 +
+        h_bytes * 3u + h_reduce_bytes + q_bf16 * 4u + q_f32 * 3u + kv_bf16 * 3u + kv_f32 +
         std::max(a256(max_quant_attn), exl3_qkv_multi);
     const std::uint64_t mlp_bytes =
-        h_bytes * 4u + f_bf16 * 3u +
+        h_bytes * 3u + h_reduce_bytes + f_bf16 * 3u +
         std::max(a256(max_quant_mlp), exl3_qkv_multi);
     const std::uint64_t tail_bytes = mo_h_bytes + mo_raw_logits + a256(max_quant_tail);
 
@@ -173,16 +175,13 @@ bool muse_glimmer_attention_plan_sig(
     return true;
 }
 
-Status run_muse_glimmer_direct(
-    void* model_state,
+Status run_muse_glimmer_body(
+    const DirectModelState& st,
     HostExecutionContext& ctx,
+    DirectTpSession* tp,
     hipStream_t stream) {
-    const auto* st = static_cast<const DirectModelState*>(model_state);
-    if (st == nullptr) {
-        return Status::invalid_state("muse_glimmer direct: null state", __FILE__, __LINE__);
-    }
     if (ctx.external_input_count < 1u ||
-        ctx.external_output_count < 4u + st->hidden_taps.size() ||
+        ctx.external_output_count < 4u + st.hidden_taps.size() ||
         ctx.weights == nullptr || ctx.host_parameters == nullptr) {
         return Status::invalid_state("muse_glimmer direct: incomplete context", __FILE__, __LINE__);
     }
@@ -192,18 +191,25 @@ Status run_muse_glimmer_direct(
     if (token_ids == nullptr || token_hidden == nullptr) {
         return Status::invalid_state("muse_glimmer direct: missing io buffers", __FILE__, __LINE__);
     }
-    const auto* swa_view = st->uses_swa_ring
+    const auto* swa_view = st.uses_swa_ring
         ? ctx.model_state.state_table.device_view_as<::shelf::state::SwaRingKvPoolDeviceView>(
               ::shelf::state::kStateIdSwaRing)
         : nullptr;
-    if (st->uses_swa_ring && swa_view == nullptr) {
+    if (st.uses_swa_ring && swa_view == nullptr) {
         return Status::invalid_state("muse_glimmer direct: missing SWA ring pool", __FILE__, __LINE__);
     }
+
+    const bool tp_on = tp != nullptr && tp->active();
+    const RT::ValueDType reduce_dtype =
+        (tp_on && st.tp_combine_f32) ? RT::ValueDType::F32 : RT::ValueDType::BF16;
+    const kernel::RmsNormDataType reduce_norm_dtype =
+        (reduce_dtype == RT::ValueDType::F32) ? kernel::RmsNormDataType::F32
+                                              : kernel::RmsNormDataType::BF16;
 
     const MuseGlimmerSparseConfig sparse_cfg = read_sparse_config_from_env();
     const bool sparse_active =
         sparse_cfg.enabled &&
-        st->num_global_layers > 0u && st->head_dim == 128u;
+        st.num_global_layers > 0u && st.head_dim == 128u;
     if (sparse_active) {
         std::uint32_t kv_num_pages = 0u;
         if (ctx.model_state.kv_dtype == static_cast<std::uint32_t>(kernel::KVCacheDType::ROTG4)) {
@@ -216,35 +222,35 @@ Status run_muse_glimmer_direct(
             const bool capturing =
                 (hipStreamIsCapturing(stream, &cap_st) == hipSuccess &&
                  cap_st != hipStreamCaptureStatusNone);
-            if (!capturing || st->sparse_state.initialized()) {
-                Status s_init = st->sparse_state.ensure_initialized(
-                    st->num_global_layers,
+            if (!capturing || st.sparse_state.initialized()) {
+                Status s_init = st.sparse_state.ensure_initialized(
+                    st.num_global_layers,
                     kv_num_pages,
                     ctx.model_state.block_table.block_table_stride,
-                    st->num_attention_heads,
-                    st->num_key_value_heads,
-                    st->head_dim,
-                    std::max(st->max_batch_rows, rows));
+                    st.num_attention_heads,
+                    st.num_key_value_heads,
+                    st.head_dim,
+                    std::max(st.max_batch_rows, rows));
                 if (!s_init.ok()) return s_init;
             }
         }
     }
 
-    DirectWorkspace ws(ctx.workspace, st->workspace_bytes);
-    const std::uint32_t h = st->hidden_size;
-    const std::uint32_t d = st->head_dim;
-    const std::uint32_t q = st->q_features;
-    const std::uint32_t kv = st->kv_features;
-    const std::uint32_t f = st->intermediate_size;
+    DirectWorkspace ws(ctx.workspace, st.workspace_bytes);
+    const std::uint32_t h = st.hidden_size;
+    const std::uint32_t d = st.head_dim;
+    const std::uint32_t q = st.q_features;
+    const std::uint32_t kv = st.kv_features;
+    const std::uint32_t f = st.intermediate_size;
 
     bool mcu_executed = false;
-    if (muse_glimmer_mcu_env_enabled()) {
+    if (!tp_on && muse_glimmer_mcu_env_enabled()) {
         auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
         auto* logits = static_cast<float*>(ctx.external_outputs[1]);
         auto* sampled = static_cast<std::int32_t*>(ctx.external_outputs[2]);
         bool mcu_tail_done = false;
         Status mcu_st = try_muse_glimmer_mcu(
-            *st, token_ids, nullptr, token_hidden, selected, logits, sampled, ctx, stream,
+            st, token_ids, nullptr, token_hidden, selected, logits, sampled, ctx, stream,
             mcu_executed, mcu_tail_done);
         if (!mcu_st.ok()) return mcu_st;
         if (mcu_executed && mcu_tail_done) return Status::make_ok();
@@ -255,19 +261,19 @@ Status run_muse_glimmer_direct(
         auto emb_raw_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
         if (!emb_raw_res.ok()) return emb_raw_res.status();
         Status s = direct_embedding(
-            ctx.weights[st->embed_weight], token_ids, emb_raw_res.value(), rows, h, ctx, stream);
+            ctx.weights[st.embed_weight], token_ids, emb_raw_res.value(), rows, h, ctx, stream);
         if (!s.ok()) return s;
         s = direct_rmsnorm(
             emb_raw_res.value(), kernel::RmsNormDataType::BF16,
             nullptr, kernel::RmsNormDataType::BF16,
             kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
             token_hidden, kernel::RmsNormDataType::BF16,
-            rows, h, h, h, h, st->rms_norm_eps, stream);
+            rows, h, h, h, h, st.rms_norm_eps, stream);
         if (!s.ok()) return s;
     }
 
     if (!mcu_executed) {
-        const std::uint32_t num_layers = static_cast<std::uint32_t>(st->layers.size());
+        const std::uint32_t num_layers = static_cast<std::uint32_t>(st.layers.size());
         const std::uint32_t exl3_scale_stride_bytes = ((h / 128u) * 4u + 15u) & ~15u;
         const std::uint64_t exl3_codes_bytes =
             DirectWorkspace::align_up(static_cast<std::uint64_t>(rows) * h, 256u);
@@ -291,7 +297,7 @@ Status run_muse_glimmer_direct(
         int8_t* carried_qkv_codes[4]{};
         float* carried_qkv_scales[4]{};
         DirectWorkspace::Scope carry_scope(ws);
-        if (num_layers > 0u && exl3_multi_shape && qkv_exl3_ok(st->layers[0])) {
+        if (num_layers > 0u && exl3_multi_shape && qkv_exl3_ok(st.layers[0])) {
             auto carry_res = ws.alloc_bytes(exl3_plane_bytes * 4u);
             if (carry_res.ok()) {
                 uint8_t* base = carry_res.value();
@@ -302,17 +308,27 @@ Status run_muse_glimmer_direct(
                 }
             }
         }
+        const std::size_t combine_bytes = static_cast<std::size_t>(rows) * h *
+            (reduce_dtype == RT::ValueDType::F32 ? sizeof(float) : sizeof(bf16_t));
         for (std::uint32_t i = 0u; i < num_layers; ++i) {
-            const auto& l = st->layers[i];
+            const auto& l = st.layers[i];
             DirectWorkspace::Scope layer_scope(ws);
 
             auto ar_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-            auto o_out_shared_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
             if (!ar_res.ok()) return ar_res.status();
-            if (!o_out_shared_res.ok()) return o_out_shared_res.status();
             bf16_t* ar = ar_res.value();
-            bf16_t* o_out_shared = o_out_shared_res.value();
-            const bool fuse_gu_this_layer = carried_qkv_codes[0] != nullptr && gu_exl3_ok(l);
+            void* o_out_shared = nullptr;
+            if (reduce_dtype == RT::ValueDType::F32) {
+                auto o_f32_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * h);
+                if (!o_f32_res.ok()) return o_f32_res.status();
+                o_out_shared = o_f32_res.value();
+            } else {
+                auto o_bf16_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+                if (!o_bf16_res.ok()) return o_bf16_res.status();
+                o_out_shared = o_bf16_res.value();
+            }
+            const bool fuse_gu_this_layer =
+                reduce_dtype == RT::ValueDType::BF16 && carried_qkv_codes[0] != nullptr && gu_exl3_ok(l);
 
             {
                 DirectWorkspace::Scope attn_scope(ws);
@@ -338,7 +354,7 @@ Status run_muse_glimmer_direct(
                 bf16_t* q_ready = q_ready_res.value();
                 bf16_t* k_ready = k_ready_res.value();
                 float* context = context_res.value();
-                bf16_t* o_out = o_out_shared;
+                void* o_out = o_out_shared;
 
                 Status s = Status::make_ok();
                 const auto& qw = ctx.weights[l.q_proj];
@@ -369,7 +385,7 @@ Status run_muse_glimmer_direct(
                     s = direct_exl3_norm_rotate_multi(
                         token_hidden, h, nullptr, 0u, nullptr, 0u,
                         static_cast<const bf16_t*>(ctx.host_parameters[l.input_layernorm].device_ptr),
-                        st->rms_norm_eps, qkv_ws, carried_qkv_codes, carried_qkv_scales, 4u,
+                        st.rms_norm_eps, qkv_ws, carried_qkv_codes, carried_qkv_scales, 4u,
                         rows, h, h, exl3_scale_stride_bytes, ctx, stream);
                     if (!s.ok()) return s;
                     s = direct_exl3_rb32_gemm_prequantized(
@@ -398,7 +414,7 @@ Status run_muse_glimmer_direct(
                         ctx.host_parameters[l.input_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
                         kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
                         norm_buf, kernel::RmsNormDataType::BF16,
-                        rows, h, h, h, h, st->rms_norm_eps, stream);
+                        rows, h, h, h, h, st.rms_norm_eps, stream);
                     if (!s.ok()) return s;
 
                     const DirectExl3GroupTarget qkv_targets[4] = {
@@ -435,9 +451,9 @@ Status run_muse_glimmer_direct(
 
                 if (d == 128u && ctx.mrope_pos_3d == nullptr) {
                     s = direct_weightless_qk_norm_rope_d128(
-                        qraw, q, q_ready, q, st->num_attention_heads,
-                        kraw, kv, k_ready, kv, st->num_key_value_heads,
-                        rows, st->rms_norm_eps, l.apply_rope, l.rope_theta, 1.0f,
+                        qraw, q, q_ready, q, st.num_attention_heads,
+                        kraw, kv, k_ready, kv, st.num_key_value_heads,
+                        rows, st.rms_norm_eps, l.apply_rope, l.rope_theta, 1.0f,
                         l.rope_table_index, ctx, stream);
                     if (!s.ok()) return s;
                 } else if (l.apply_rope) {
@@ -450,13 +466,13 @@ Status run_muse_glimmer_direct(
                         qraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
                         kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
                         qn_res.value(), kernel::RmsNormDataType::F32,
-                        rows, q, d, q, q, st->rms_norm_eps, stream);
+                        rows, q, d, q, q, st.rms_norm_eps, stream);
                     if (!s.ok()) return s;
                     s = direct_rmsnorm(
                         kraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
                         kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
                         kn_res.value(), kernel::RmsNormDataType::F32,
-                        rows, kv, d, kv, kv, st->rms_norm_eps, stream);
+                        rows, kv, d, kv, kv, st.rms_norm_eps, stream);
                     if (!s.ok()) return s;
                     s = direct_rope(qn_res.value(), RT::ValueDType::F32, q, q_ready, q, rows, q, d, d,
                                     l.rope_theta, 1.0f, l.rope_table_index, false, ctx, stream);
@@ -469,17 +485,17 @@ Status run_muse_glimmer_direct(
                         qraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
                         kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
                         q_ready, kernel::RmsNormDataType::BF16,
-                        rows, q, d, q, q, st->rms_norm_eps, stream);
+                        rows, q, d, q, q, st.rms_norm_eps, stream);
                     if (!s.ok()) return s;
                     s = direct_rmsnorm(
                         kraw, kernel::RmsNormDataType::BF16, nullptr, kernel::RmsNormDataType::BF16,
                         kernel::RmsNormWeightLayout::NONE, kernel::RmsNormWeightMode::ONE_PLUS,
                         k_ready, kernel::RmsNormDataType::BF16,
-                        rows, kv, d, kv, kv, st->rms_norm_eps, stream);
+                        rows, kv, d, kv, kv, st.rms_norm_eps, stream);
                     if (!s.ok()) return s;
                 }
 
-                const bool use_swa_ring = st->uses_swa_ring && l.swa_layer_index != UINT32_MAX;
+                const bool use_swa_ring = st.uses_swa_ring && l.swa_layer_index != UINT32_MAX;
                 if (use_swa_ring) {
                     ScopedSwaKvView swa_guard(ctx, *swa_view);
                     s = direct_kv_append(l.swa_layer_index, k_ready, kv, v, kv, kv, d, ctx, stream);
@@ -493,31 +509,31 @@ Status run_muse_glimmer_direct(
                     attn_req.output_row_stride = q;
                     attn_req.q_features = q;
                     attn_req.head_dim = d;
-                    attn_req.scale = st->sm_scale;
+                    attn_req.scale = st.sm_scale;
                     attn_req.sliding_window = l.sliding_window;
                     s = direct_paged_attention(attn_req, ctx, stream);
                     if (!s.ok()) return s;
                 } else {
-                    const std::uint32_t kv_layer = st->uses_swa_ring ? l.global_layer_index : i;
+                    const std::uint32_t kv_layer = st.uses_swa_ring ? l.global_layer_index : i;
                     s = direct_kv_append(kv_layer, k_ready, kv, v, kv, kv, d, ctx, stream);
                     if (!s.ok()) return s;
 
                     if (sparse_active && l.global_layer_index != UINT32_MAX &&
-                        st->sparse_state.initialized()) {
+                        st.sparse_state.initialized()) {
                         s = launch_muse_sparse_metadata_update(
-                            st->sparse_state, l.global_layer_index,
-                            k_ready, kv, st->num_key_value_heads, d, ctx, stream);
+                            st.sparse_state, l.global_layer_index,
+                            k_ready, kv, st.num_key_value_heads, d, ctx, stream);
                         if (!s.ok()) return s;
                     }
 
                     bool sparse_prefill_done = false;
                     if (sparse_active &&
-                        l.global_layer_index != UINT32_MAX && st->sparse_state.initialized()) {
+                        l.global_layer_index != UINT32_MAX && st.sparse_state.initialized()) {
                         s = try_muse_glimmer_sparse_prefill(
-                            st->sparse_state, sparse_cfg, kv_layer, l.global_layer_index,
+                            st.sparse_state, sparse_cfg, kv_layer, l.global_layer_index,
                             q_ready, q, context, q,
-                            st->num_attention_heads, st->num_key_value_heads, d,
-                            st->sm_scale, ctx, stream, sparse_prefill_done);
+                            st.num_attention_heads, st.num_key_value_heads, d,
+                            st.sm_scale, ctx, stream, sparse_prefill_done);
                         if (!s.ok()) return s;
                     }
 
@@ -531,7 +547,7 @@ Status run_muse_glimmer_direct(
                         attn_req.output_row_stride = q;
                         attn_req.q_features = q;
                         attn_req.head_dim = d;
-                        attn_req.scale = st->sm_scale;
+                        attn_req.scale = st.sm_scale;
                         attn_req.sliding_window = l.sliding_window;
                         s = direct_paged_attention(attn_req, ctx, stream);
                         if (!s.ok()) return s;
@@ -539,7 +555,14 @@ Status run_muse_glimmer_direct(
                 }
 
                 const auto& ow = ctx.weights[l.o_proj];
+                DirectLinearOptions o_opts{};
+                if (tp_on && rows <= 64u) {
+                    s = tp->arm_peer_write(combine_bytes, stream);
+                    if (!s.ok()) return s;
+                    o_opts.output_slot = kDirectTpPeerSlot;
+                }
                 const bool fuse_o_attn =
+                    !ctx.tp_peer_armed &&
                     ow.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
                     (q % 128u) == 0u;
                 if (fuse_o_attn) {
@@ -548,9 +571,8 @@ Status run_muse_glimmer_direct(
                     attn_prod.input_stride = q;
                     attn_prod.gate = attn_gate;
                     attn_prod.gate_stride = q;
-                    DirectLinearOptions o_opts{};
                     o_opts.exl3_attn = &attn_prod;
-                    s = direct_linear(ow, attn_gate, q, o_out, RT::ValueDType::BF16, h, rows, ctx, stream, o_opts);
+                    s = direct_linear(ow, attn_gate, q, o_out, reduce_dtype, h, rows, ctx, stream, o_opts);
                     if (!s.ok()) return s;
                 } else {
                     DirectWorkspace::Scope o_scope(ws);
@@ -565,7 +587,6 @@ Status run_muse_glimmer_direct(
                     s = direct_mul_f32_to_bf16(context, q, gate_sig, q, gated_ctx, q, rows, q, stream);
                     if (!s.ok()) return s;
 
-                    DirectLinearOptions o_opts{};
                     const std::uint64_t o_qbytes = direct_activation_quant_workspace_bytes(ow, rows);
                     if (o_qbytes > 0u) {
                         auto ows = ws.alloc_bytes(o_qbytes);
@@ -573,7 +594,11 @@ Status run_muse_glimmer_direct(
                         o_opts.act_quant_workspace = ows.value();
                         o_opts.act_quant_max_rows = rows;
                     }
-                    s = direct_linear(ow, gated_ctx, q, o_out, RT::ValueDType::BF16, h, rows, ctx, stream, o_opts);
+                    s = direct_linear(ow, gated_ctx, q, o_out, reduce_dtype, h, rows, ctx, stream, o_opts);
+                    if (!s.ok()) return s;
+                }
+                if (tp_on) {
+                    s = tp->combine_hidden_sum(o_out, rows, h, h, reduce_dtype, stream);
                     if (!s.ok()) return s;
                 }
                 if (!fuse_gu_this_layer) {
@@ -581,11 +606,11 @@ Status run_muse_glimmer_direct(
                     auto post_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
                     if (!post_res.ok()) return post_res.status();
                     s = direct_rmsnorm(
-                        o_out, kernel::RmsNormDataType::BF16,
+                        o_out, reduce_norm_dtype,
                         ctx.host_parameters[l.post_attention_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
                         kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
                         post_res.value(), kernel::RmsNormDataType::BF16,
-                        rows, h, h, h, h, st->post_norm_eps, stream);
+                        rows, h, h, h, h, st.post_norm_eps, stream);
                     if (!s.ok()) return s;
                     s = direct_residual_add_bf16(token_hidden, h, post_res.value(), h, ar, h, rows, h, stream);
                     if (!s.ok()) return s;
@@ -596,14 +621,21 @@ Status run_muse_glimmer_direct(
                 DirectWorkspace::Scope mlp_scope(ws);
                 auto gate_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * f);
                 auto up_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * f);
-                auto down_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
                 if (!gate_res.ok()) return gate_res.status();
                 if (!up_res.ok()) return up_res.status();
-                if (!down_res.ok()) return down_res.status();
 
                 bf16_t* mlp_gate = gate_res.value();
                 bf16_t* mlp_up = up_res.value();
-                bf16_t* mlp_down = down_res.value();
+                void* mlp_down = nullptr;
+                if (reduce_dtype == RT::ValueDType::F32) {
+                    auto down_res = ws.alloc<float>(static_cast<std::uint64_t>(rows) * h);
+                    if (!down_res.ok()) return down_res.status();
+                    mlp_down = down_res.value();
+                } else {
+                    auto down_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+                    if (!down_res.ok()) return down_res.status();
+                    mlp_down = down_res.value();
+                }
 
                 const auto& gw = ctx.weights[l.mlp_gate_proj];
                 const auto& uw = ctx.weights[l.mlp_up_proj];
@@ -612,11 +644,11 @@ Status run_muse_glimmer_direct(
                 if (fuse_gu_this_layer) {
                     const RT::WeightSlot* gu_ws[2] = {&gw, &uw};
                     s = direct_exl3_post_norm_res_pre_norm_rotate_multi(
-                        token_hidden, h, o_out_shared, h, ar, h,
+                        token_hidden, h, static_cast<const bf16_t*>(o_out_shared), h, ar, h,
                         static_cast<const bf16_t*>(ctx.host_parameters[l.post_attention_layernorm].device_ptr),
-                        st->post_norm_eps,
+                        st.post_norm_eps,
                         static_cast<const bf16_t*>(ctx.host_parameters[l.pre_feedforward_layernorm].device_ptr),
-                        st->rms_norm_eps, gu_ws, carried_qkv_codes, carried_qkv_scales, 2u,
+                        st.rms_norm_eps, gu_ws, carried_qkv_codes, carried_qkv_scales, 2u,
                         rows, h, h, exl3_scale_stride_bytes, ctx, stream);
                     if (!s.ok()) return s;
                     s = direct_exl3_rb32_gemm_prequantized(
@@ -637,7 +669,7 @@ Status run_muse_glimmer_direct(
                         ctx.host_parameters[l.pre_feedforward_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
                         kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
                         norm_buf, kernel::RmsNormDataType::BF16,
-                        rows, h, h, h, h, st->rms_norm_eps, stream);
+                        rows, h, h, h, h, st.rms_norm_eps, stream);
                     if (!s.ok()) return s;
 
                     const DirectExl3GroupTarget gu_targets[2] = {
@@ -667,7 +699,14 @@ Status run_muse_glimmer_direct(
                 }
 
                 const auto& dw = ctx.weights[l.mlp_down_proj];
+                DirectLinearOptions d_opts{};
+                if (tp_on && rows <= 64u) {
+                    s = tp->arm_peer_write(combine_bytes, stream);
+                    if (!s.ok()) return s;
+                    d_opts.output_slot = kDirectTpPeerSlot;
+                }
                 const bool fuse_down_swiglu =
+                    !ctx.tp_peer_armed &&
                     dw.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
                     (f % 128u) == 0u;
                 if (fuse_down_swiglu) {
@@ -677,9 +716,8 @@ Status run_muse_glimmer_direct(
                     swiglu_prod.up = mlp_up;
                     swiglu_prod.up_stride = f;
                     swiglu_prod.intermediate = false;
-                    DirectLinearOptions d_opts{};
                     d_opts.exl3_swiglu = &swiglu_prod;
-                    s = direct_linear(dw, mlp_gate, f, mlp_down, RT::ValueDType::BF16, h, rows, ctx, stream, d_opts);
+                    s = direct_linear(dw, mlp_gate, f, mlp_down, reduce_dtype, h, rows, ctx, stream, d_opts);
                     if (!s.ok()) return s;
                 } else {
                     DirectWorkspace::Scope down_scope(ws);
@@ -689,7 +727,6 @@ Status run_muse_glimmer_direct(
                     s = direct_swiglu_bf16(mlp_gate, f, mlp_up, f, mlp_prod, f, rows, f, stream, false);
                     if (!s.ok()) return s;
 
-                    DirectLinearOptions d_opts{};
                     const std::uint64_t d_qbytes = direct_activation_quant_workspace_bytes(dw, rows);
                     if (d_qbytes > 0u) {
                         auto dws = ws.alloc_bytes(d_qbytes);
@@ -697,21 +734,26 @@ Status run_muse_glimmer_direct(
                         d_opts.act_quant_workspace = dws.value();
                         d_opts.act_quant_max_rows = rows;
                     }
-                    s = direct_linear(dw, mlp_prod, f, mlp_down, RT::ValueDType::BF16, h, rows, ctx, stream, d_opts);
+                    s = direct_linear(dw, mlp_prod, f, mlp_down, reduce_dtype, h, rows, ctx, stream, d_opts);
+                    if (!s.ok()) return s;
+                }
+                if (tp_on) {
+                    s = tp->combine_hidden_sum(mlp_down, rows, h, h, reduce_dtype, stream);
                     if (!s.ok()) return s;
                 }
 
-                if (i + 1u < num_layers && carried_qkv_codes[0] != nullptr && qkv_exl3_ok(st->layers[i + 1u])) {
-                    const auto& nl = st->layers[i + 1u];
+                if (reduce_dtype == RT::ValueDType::BF16 &&
+                    i + 1u < num_layers && carried_qkv_codes[0] != nullptr && qkv_exl3_ok(st.layers[i + 1u])) {
+                    const auto& nl = st.layers[i + 1u];
                     const RT::WeightSlot* nqkv_ws[4] = {
                         &ctx.weights[nl.q_proj], &ctx.weights[nl.k_proj],
                         &ctx.weights[nl.v_proj], &ctx.weights[nl.attn_gate_proj]};
                     s = direct_exl3_post_norm_res_pre_norm_rotate_multi(
-                        ar, h, mlp_down, h, token_hidden, h,
+                        ar, h, static_cast<const bf16_t*>(mlp_down), h, token_hidden, h,
                         static_cast<const bf16_t*>(ctx.host_parameters[l.post_feedforward_layernorm].device_ptr),
-                        st->post_norm_eps,
+                        st.post_norm_eps,
                         static_cast<const bf16_t*>(ctx.host_parameters[nl.input_layernorm].device_ptr),
-                        st->rms_norm_eps, nqkv_ws, carried_qkv_codes, carried_qkv_scales, 4u,
+                        st.rms_norm_eps, nqkv_ws, carried_qkv_codes, carried_qkv_scales, 4u,
                         rows, h, h, exl3_scale_stride_bytes, ctx, stream);
                     if (!s.ok()) return s;
                     next_qkv_ready = true;
@@ -720,11 +762,11 @@ Status run_muse_glimmer_direct(
                     auto post_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
                     if (!post_res.ok()) return post_res.status();
                     s = direct_rmsnorm(
-                        mlp_down, kernel::RmsNormDataType::BF16,
+                        mlp_down, reduce_norm_dtype,
                         ctx.host_parameters[l.post_feedforward_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
                         kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
                         post_res.value(), kernel::RmsNormDataType::BF16,
-                        rows, h, h, h, h, st->post_norm_eps, stream);
+                        rows, h, h, h, h, st.post_norm_eps, stream);
                     if (!s.ok()) return s;
                     s = direct_residual_add_bf16(ar, h, post_res.value(), h, token_hidden, h, rows, h, stream);
                     if (!s.ok()) return s;
@@ -732,8 +774,8 @@ Status run_muse_glimmer_direct(
             }
 
             if (!ctx.skip_target_taps) {
-                for (std::size_t t = 0u; t < st->hidden_taps.size(); ++t) {
-                    if (st->hidden_taps[t] == i && rows > 0u) {
+                for (std::size_t t = 0u; t < st.hidden_taps.size(); ++t) {
+                    if (st.hidden_taps[t] == i && rows > 0u) {
                         void* tap_dst = ctx.external_outputs[4u + t];
                         if (tap_dst == nullptr) {
                             return Status::invalid_state("muse_glimmer direct: null hidden tap buffer",
@@ -753,7 +795,43 @@ Status run_muse_glimmer_direct(
         }
     }
 
-    return run_muse_glimmer_direct_tail(*st, ws, token_hidden, ctx, stream);
+    return run_muse_glimmer_direct_tail(st, ws, token_hidden, ctx, stream);
+}
+
+Status run_muse_glimmer_direct(
+    void* model_state,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    const auto* st = static_cast<const DirectModelState*>(model_state);
+    if (st == nullptr) {
+        return Status::invalid_state("muse_glimmer direct: null state", __FILE__, __LINE__);
+    }
+    return run_muse_glimmer_body(*st, ctx, nullptr, stream);
+}
+
+Status run_muse_glimmer_tp_direct(
+    void* model_state,
+    HostExecutionContext& ctx,
+    hipStream_t stream,
+    RT::TpBarrierHook* tp_barrier,
+    int tp_rank) {
+    const auto* st = static_cast<const DirectModelState*>(model_state);
+    if (st == nullptr) {
+        return Status::invalid_state("muse_glimmer tp direct: null state", __FILE__, __LINE__);
+    }
+    std::uint32_t attn_sig = 0u;
+    const bool use_prefill = ctx.role == RT::ExecutionRole::Prefill;
+    if (!muse_glimmer_attention_plan_sig(model_state, ctx, use_prefill, attn_sig)) {
+        attn_sig = UINT32_MAX;
+    }
+    const std::uint64_t hidden_bytes = static_cast<std::uint64_t>(ctx.actual_rows) * st->hidden_size *
+        (st->tp_combine_f32 ? sizeof(float) : sizeof(bf16_t));
+    auto body = [](void* ptr, DirectTpSession& session, hipStream_t s) -> Status {
+        return run_muse_glimmer_body(*static_cast<const DirectModelState*>(ptr), session.ctx, &session, s);
+    };
+    return direct_tp_execute(
+        ctx, tp_barrier, tp_rank, st->lm_head_rows, st->tp_barriers, hidden_bytes, attn_sig, stream,
+        body, const_cast<DirectModelState*>(st));
 }
 
 }
@@ -824,15 +902,24 @@ Result<DirectBuildResult> build_direct_forward(
     const ModelWeights& w,
     std::span<const std::uint32_t> hidden_taps,
     std::uint32_t max_batch_rows,
-    std::uint32_t max_output_rows) {
+    std::uint32_t max_output_rows,
+    const shelf::runtime::TensorParallelContext* tp,
+    bool tp_combine_f32) {
+    const bool tp_active = tp != nullptr && tp->tp_size > 1u;
+    const std::uint32_t local_q_heads =
+        tp_active ? tp->local_attention_heads : static_cast<std::uint32_t>(c.num_attention_heads);
+    const std::uint32_t local_kv_heads =
+        tp_active ? tp->local_key_value_heads : static_cast<std::uint32_t>(c.num_key_value_heads);
+    const std::uint32_t local_inter =
+        tp_active ? tp->local_intermediate_size : static_cast<std::uint32_t>(c.intermediate_size);
     if (w.layers.size() != c.num_hidden_layers || c.head_dim == 0 ||
-        c.num_key_value_heads == 0 || c.num_attention_heads == 0 ||
-        c.num_attention_heads % c.num_key_value_heads != 0 ||
-        c.hidden_size == 0 || c.intermediate_size == 0 || c.vocab_size == 0 ||
-        c.hidden_size > UINT32_MAX || c.intermediate_size > UINT32_MAX / 2 ||
+        local_kv_heads == 0 || local_q_heads == 0 ||
+        local_q_heads % local_kv_heads != 0 ||
+        c.hidden_size == 0 || local_inter == 0 || c.vocab_size == 0 ||
+        c.hidden_size > UINT32_MAX || local_inter > UINT32_MAX / 2 ||
         c.vocab_size > UINT32_MAX || w.lm_head.rows < c.vocab_size ||
-        c.num_attention_heads > UINT32_MAX / c.head_dim ||
-        c.num_key_value_heads > UINT32_MAX / c.head_dim ||
+        local_q_heads > UINT32_MAX / c.head_dim ||
+        local_kv_heads > UINT32_MAX / c.head_dim ||
         c.is_sliding_layer.size() != c.num_hidden_layers ||
         c.layer_rope_theta.size() != c.num_hidden_layers) {
         return Status::invalid_argument("muse_glimmer: invalid geometry", __FILE__, __LINE__);
@@ -853,13 +940,17 @@ Result<DirectBuildResult> build_direct_forward(
     auto state = std::make_shared<DirectModelState>();
     state->hidden_size = static_cast<std::uint32_t>(c.hidden_size);
     state->head_dim = static_cast<std::uint32_t>(c.head_dim);
-    state->num_attention_heads = static_cast<std::uint32_t>(c.num_attention_heads);
-    state->num_key_value_heads = static_cast<std::uint32_t>(c.num_key_value_heads);
+    state->num_attention_heads = local_q_heads;
+    state->num_key_value_heads = local_kv_heads;
     state->q_features = state->num_attention_heads * state->head_dim;
     state->kv_features = state->num_key_value_heads * state->head_dim;
-    state->intermediate_size = static_cast<std::uint32_t>(c.intermediate_size);
+    state->intermediate_size = local_inter;
     state->vocab_size = static_cast<std::uint32_t>(c.vocab_size);
     state->lm_head_rows = w.lm_head.rows;
+    state->tp_combine_f32 = tp_combine_f32;
+    state->tp_size = tp_active ? tp->tp_size : 1u;
+    state->tp_rank = tp_active ? tp->tp_rank : 0u;
+    state->tp_barriers = tp_active ? (2u * static_cast<std::uint32_t>(w.layers.size())) : 0u;
     state->max_batch_rows = max_batch_rows;
     state->rms_norm_eps = static_cast<float>(c.rms_norm_eps);
     state->post_norm_eps = static_cast<float>(c.post_norm_eps);
@@ -940,6 +1031,7 @@ Result<DirectBuildResult> build_direct_forward(
     state->workspace_bytes = compute_workspace_bytes(*state, out.weights, max_batch_rows, max_output_rows);
 
     out.hooks.run = &run_muse_glimmer_direct;
+    out.hooks.run_tp = &run_muse_glimmer_tp_direct;
     out.hooks.attention_plan_sig = &muse_glimmer_attention_plan_sig;
     out.hooks.plan_spec.workspace_bytes = state->workspace_bytes;
     out.hooks.plan_spec.external_input_count = 1u;
@@ -947,8 +1039,55 @@ Result<DirectBuildResult> build_direct_forward(
     out.hooks.plan_spec.logits_width = state->lm_head_rows;
     out.hooks.plan_spec.needs_exl3_workspace = needs_exl3;
     out.hooks.plan_spec.head_screen_weight_slot = state->lm_head_weight;
+    if (tp_active) {
+        out.hooks.plan_spec.tp_max_combine_bytes =
+            static_cast<std::size_t>(std::max<std::uint32_t>(1u, max_batch_rows)) *
+            state->hidden_size * (state->tp_combine_f32 ? sizeof(float) : sizeof(bf16_t));
+    }
     out.hooks.state = std::move(state);
     return out;
+}
+
+Result<bool> muse_glimmer_tp_whole_program_dispatch(
+    execution::HostExecutionContext& ctx,
+    hipStream_t stream,
+    std::size_t* out_tail_begin,
+    runtime::TpBarrierHook* tp_barrier) {
+    const auto* st = static_cast<const DirectModelState*>(ctx.direct_model_state);
+    if (st == nullptr ||
+        ctx.external_input_count < 1u ||
+        ctx.external_output_count < 4u + st->hidden_taps.size() ||
+        ctx.weights == nullptr || ctx.host_parameters == nullptr) {
+        if (tp_barrier != nullptr && ctx.tp_size > 1u) {
+            return tp_barrier->agree_on_megakernel(false);
+        }
+        return false;
+    }
+    const auto* token_ids = static_cast<const std::int32_t*>(ctx.external_inputs[0]);
+    auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
+    auto* logits = static_cast<float*>(ctx.external_outputs[1]);
+    auto* sampled = static_cast<std::int32_t*>(ctx.external_outputs[2]);
+    auto* token_hidden = static_cast<bf16_t*>(ctx.external_outputs[3]);
+    if (token_ids == nullptr || token_hidden == nullptr) {
+        if (tp_barrier != nullptr && ctx.tp_size > 1u) {
+            return tp_barrier->agree_on_megakernel(false);
+        }
+        return false;
+    }
+    bool executed = false;
+    bool tail_completed = false;
+    Status mst = try_muse_glimmer_mcu(
+        *st, token_ids, nullptr, token_hidden, selected, logits, sampled,
+        ctx, stream, executed, tail_completed, tp_barrier);
+    if (!mst.ok()) return mst;
+    if (!executed) return false;
+    if (!tail_completed) {
+        DirectWorkspace ws(ctx.workspace, st->workspace_bytes);
+        Status tst = run_muse_glimmer_direct_tail(*st, ws, token_hidden, ctx, stream);
+        if (!tst.ok()) return tst;
+    }
+    if (out_tail_begin != nullptr) *out_tail_begin = SIZE_MAX;
+    return true;
 }
 
 }

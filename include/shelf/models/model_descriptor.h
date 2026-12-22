@@ -37,6 +37,9 @@ class Qwen4ExpModel;
 namespace shelf::qwen4::moe {
 class Qwen4MoeModel;
 }
+namespace shelf::muse_glimmer {
+struct MuseGlimmerModel;
+}
 namespace shelf::runtime {
 struct TpCoordinatorConfig;
 }
@@ -220,5 +223,6 @@ Status validate_session_config(const ModelCapabilities& caps,
 std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen35::Qwen35Model& model);
 std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen4::exp::Qwen4ExpModel& model);
 std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen4::moe::Qwen4MoeModel& model);
+std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::muse_glimmer::MuseGlimmerModel& model);
 
 }

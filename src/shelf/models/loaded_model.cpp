@@ -59,9 +59,14 @@ LoadedModel LoadedModel::borrow(const shelf::qwen4::moe::Qwen4MoeModel& model) {
     return from_instance(borrow_model_instance(model));
 }
 
+LoadedModel LoadedModel::borrow(const shelf::muse_glimmer::MuseGlimmerModel& model) {
+    return from_instance(borrow_model_instance(model));
+}
+
 LoadedModel LoadedModel::borrow_rank_model(const TpRankModel& model) {
     if (const auto* q4m = model.qwen4moe_model()) return borrow(*q4m);
     if (const auto* q4 = model.qwen4exp_model()) return borrow(*q4);
+    if (const auto* mg = model.muse_glimmer_model()) return borrow(*mg);
     return borrow(*model.dense_model());
 }
 

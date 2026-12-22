@@ -886,6 +886,7 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/kernels/sparse_attention.hip
     src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip
     src/shelf/models/muse_glimmer/weights/model_weights.cpp
+    src/shelf/models/muse_glimmer/weights/tp_rank_model.cpp
     src/shelf/models/muse_glimmer/vision/vision_weights.cpp
     src/shelf/models/muse_glimmer/vision/vision_encoder.hip
     src/shelf/models/plamo3/model/config.cpp
@@ -918,6 +919,7 @@ shelf_embed_gpu_mcu_worker_hsaco(
     "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/mcu_abi.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/exl3_sdot4_device.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
+    "${CMAKE_SOURCE_DIR}/include/shelf/components/tp/p2p_protocol_contract.h"
 )
 
 # Family-neutral speculative drafter runtime (MTP). The lowering of a family's MTP

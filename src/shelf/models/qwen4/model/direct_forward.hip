@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -255,6 +256,31 @@ DirectHyperMixSiteParams make_site_params(
     p.sigmoid_gate = true;
     return p;
 }
+
+bool tp_prefill_sp_enabled() noexcept {
+    const char* env = std::getenv("SHELF_TP_PREFILL_SP");
+    return env == nullptr || env[0] == '\0' || env[0] != '0';
+}
+
+uint32_t tp_prefill_sp_min_rows() noexcept {
+    const char* env = std::getenv("SHELF_TP_PREFILL_SP_MIN_ROWS");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(env, &end, 10);
+        if (end != env && v >= 64ul && v <= 65536ul) return static_cast<uint32_t>(v);
+    }
+    return 1024u;
+}
+
+struct SpRowsGuard {
+    uint32_t& actual_rows;
+    uint32_t saved_rows;
+    SpRowsGuard(HostExecutionContext& c, uint32_t sp_rows) noexcept
+        : actual_rows(c.actual_rows), saved_rows(c.actual_rows) {
+        actual_rows = sp_rows;
+    }
+    ~SpRowsGuard() { actual_rows = saved_rows; }
+};
 
 Status finish_hyper_mix_from_stage(
     DirectHyperApplyMixStage stage,
@@ -576,6 +602,52 @@ Status run_qwen4_body(
     if (!plan_res.ok()) return plan_res.status();
     const MoePlanView moe_plan = plan_res.value();
 
+    const uint32_t sp_min_rows = tp_prefill_sp_min_rows();
+    const uint32_t sp_cand_split = (rows >= sp_min_rows) ? RT::tp2_sp_split_row(rows) : 0u;
+    const uint64_t sp_exchange_rows =
+        sp_cand_split > 0u ? std::max<uint64_t>(sp_cand_split, rows - sp_cand_split) : 0u;
+    const bool sp_active =
+        tp_on && !st.is_mtp && tp->supports_sp_prefill() &&
+        tp->barrier->supports_combine_fusion() &&
+        tp_prefill_sp_enabled() &&
+        sp_cand_split > 0u && sp_cand_split < rows &&
+        ctx.num_prefill_requests != 0u &&
+        ctx.num_decode_requests == 0u && ctx.num_verify_requests == 0u &&
+        ctx.value_trace == nullptr && ctx.layer_override_count == 0u &&
+        ctx.prefix_capture_count == 0u && !ctx.cvec.valid() &&
+        (h & 7u) == 0u && (w & 7u) == 0u &&
+        sp_exchange_rows * h * sizeof(bf16_t) <= tp->barrier->graph_inbox_capacity();
+    const uint32_t sp_split_row = sp_active ? sp_cand_split : 0u;
+    const uint32_t sp_my_base = (sp_active && tp->rank != 0) ? sp_split_row : 0u;
+    const uint32_t sp_my_rows =
+        sp_active ? ((tp->rank == 0) ? sp_split_row : (rows - sp_split_row)) : rows;
+
+    const auto run_hyper_mix = [&](DirectHyperApplyMixStage stage,
+                                   bf16_t* out_mixed,
+                                   bf16_t* out_inject,
+                                   const DirectHyperMixSiteParams& site,
+                                   bool use_sp) -> Status {
+        if (!use_sp) {
+            return finish_hyper_mix_from_stage(
+                stage, cur_hyper, normed_buf, down_scratch, inj_lin_scratch,
+                out_mixed, out_inject, rows, site, ws, ctx, stream);
+        }
+        {
+            SpRowsGuard sp_guard(ctx, sp_my_rows);
+            Status hs = finish_hyper_mix_from_stage(
+                stage,
+                cur_hyper + static_cast<size_t>(sp_my_base) * w,
+                normed_buf + static_cast<size_t>(sp_my_base) * w,
+                down_scratch + static_cast<size_t>(sp_my_base) * lr,
+                inj_lin_scratch + static_cast<size_t>(sp_my_base) * hc,
+                out_mixed + static_cast<size_t>(sp_my_base) * h,
+                out_inject != nullptr ? (out_inject + static_cast<size_t>(sp_my_base) * hc) : nullptr,
+                sp_my_rows, site, ws, ctx, stream);
+            if (!hs.ok()) return hs;
+        }
+        return tp->allgather_bf16(out_mixed, rows, sp_split_row, h, h, stream);
+    };
+
     uint32_t next_gdn_state = 0u;
     uint32_t next_attn_state = 0u;
     uint32_t next_ple_state = 0u;
@@ -670,9 +742,7 @@ Status run_qwen4_body(
 
         const DirectHyperMixSiteParams attn_site = make_site_params(
             st, l.w_attn_hc_down, l.w_attn_hc_up, l.w_attn_hc_inject, l.p_attn_hc_norm, true, ctx);
-        Status hs = finish_hyper_mix_from_stage(
-            pending_attn_stage, cur_hyper, normed_buf, down_scratch, inj_lin_scratch,
-            mixed_buf, cur_inject, rows, attn_site, ws, ctx, stream);
+        Status hs = run_hyper_mix(pending_attn_stage, mixed_buf, cur_inject, attn_site, sp_active);
         if (!hs.ok()) return hs;
         pending_attn_stage = DirectHyperApplyMixStage::None;
 
@@ -816,7 +886,7 @@ Status run_qwen4_body(
             const auto* gdn_norm_w =
                 static_cast<const bf16_t*>(ctx.host_parameters[l.p_gdn_norm].device_ptr);
             DirectLinearOptions out_opts{};
-            if (tp_on) {
+            if (tp_on && rows <= 64u) {
                 const std::size_t cbytes = static_cast<std::size_t>(rows) * h * sizeof(bf16_t);
                 Status pst = tp->arm_peer_write(cbytes, stream);
                 if (!pst.ok()) return pst;
@@ -1111,7 +1181,7 @@ Status run_qwen4_body(
             if (!pas.ok()) return pas;
 
             DirectLinearOptions o_opts{};
-            if (tp_on) {
+            if (tp_on && rows <= 64u) {
                 const std::size_t cbytes = static_cast<std::size_t>(rows) * h * sizeof(bf16_t);
                 Status pst = tp->arm_peer_write(cbytes, stream);
                 if (!pst.ok()) return pst;
@@ -1173,7 +1243,8 @@ Status run_qwen4_body(
         if (tp_on) {
             auto fused_norm = tp->combine_hyper_apply(
                 sublayer_out, h, cur_hyper, w, cur_inject, hc, next_hyper, w,
-                rows, hc, h, UINT32_MAX, mlp_site.norm_weight, normed_buf, w, st.eps, stream);
+                rows, hc, h, UINT32_MAX, mlp_site.norm_weight, normed_buf, w, st.eps,
+                stream, sp_split_row);
             if (!fused_norm.ok()) return fused_norm.status();
             mlp_stage = fused_norm.value() ? DirectHyperApplyMixStage::ApplyNorm
                                            : DirectHyperApplyMixStage::ApplyOnly;
@@ -1195,9 +1266,7 @@ Status run_qwen4_body(
         std::swap(cur_hyper, next_hyper);
         std::swap(cur_inject, next_inject);
 
-        hs = finish_hyper_mix_from_stage(
-            mlp_stage, cur_hyper, normed_buf, down_scratch, inj_lin_scratch,
-            mixed_buf, cur_inject, rows, mlp_site, ws, ctx, stream);
+        hs = run_hyper_mix(mlp_stage, mixed_buf, cur_inject, mlp_site, sp_active);
         if (!hs.ok()) return hs;
 
         {
@@ -1367,6 +1436,7 @@ Status run_qwen4_body(
             if (tp_on) {
                 bool fused_apply = false;
                 bool fused_norm = false;
+                const bool sp_exit_after_moe = sp_active && (next_after_moe_site == nullptr);
                 const bf16_t* nnw = next_after_moe_site != nullptr ? next_after_moe_site->norm_weight : nullptr;
                 bf16_t* nno = next_after_moe_site != nullptr ? normed_buf : nullptr;
                 auto tp_moe = tp->try_combine_moe_fused(
@@ -1374,10 +1444,15 @@ Status run_qwen4_body(
                     include_shared, true, false,
                     sublayer_out, h, cur_hyper, w, cur_inject, hc, next_hyper, w,
                     hc, h, l.cvec_layer, nnw, nno, w, st.eps,
-                    fused_apply, fused_norm, stream);
+                    fused_apply, fused_norm, stream, sp_split_row);
                 if (!tp_moe.ok()) return tp_moe.status();
                 if (tp_moe.value()) {
                     if (!fused_apply) {
+                        if (sp_active) {
+                            return Status::invalid_state(
+                                "qwen4 direct sp: moe combine did not fuse hyper_apply",
+                                __FILE__, __LINE__);
+                        }
                         Status as = direct_hyper_apply(
                             cur_hyper, w, sublayer_out, h, cur_inject, hc, next_hyper, w,
                             rows, hc, h, l.cvec_layer, ctx, stream);
@@ -1386,22 +1461,29 @@ Status run_qwen4_body(
                     out_after_moe_stage = fused_norm ? DirectHyperApplyMixStage::ApplyNorm
                                                      : DirectHyperApplyMixStage::None;
                 } else {
-                    const std::size_t cbytes = static_cast<std::size_t>(rows) * h * sizeof(bf16_t);
-                    Status pst = tp->arm_peer_write(cbytes, stream);
-                    if (!pst.ok()) return pst;
+                    if (rows <= 64u) {
+                        const std::size_t cbytes = static_cast<std::size_t>(rows) * h * sizeof(bf16_t);
+                        Status pst = tp->arm_peer_write(cbytes, stream);
+                        if (!pst.ok()) return pst;
+                    }
                     Status cs = direct_moe_combine(
                         moe_plan, expert_out, h, true, shared_out, h, shared_logit, 1u,
                         include_shared, true, false, sublayer_out, h, h, ctx, stream,
-                        kDirectTpPeerSlot);
+                        rows <= 64u ? kDirectTpPeerSlot : 0u);
                     if (!cs.ok()) return cs;
                     auto ha = tp->combine_hyper_apply(
                         sublayer_out, h, cur_hyper, w, cur_inject, hc, next_hyper, w,
-                        rows, hc, h, l.cvec_layer, nnw, nno, w, st.eps, stream);
+                        rows, hc, h, l.cvec_layer, nnw, nno, w, st.eps, stream, sp_split_row);
                     if (!ha.ok()) return ha.status();
                     out_after_moe_stage = ha.value() ? DirectHyperApplyMixStage::ApplyNorm
                                                      : DirectHyperApplyMixStage::None;
                 }
                 std::swap(cur_hyper, next_hyper);
+                if (sp_exit_after_moe) {
+                    Status ag = tp->allgather_bf16(cur_hyper, rows, sp_split_row, w, w, stream);
+                    if (!ag.ok()) return ag;
+                    out_after_moe_stage = DirectHyperApplyMixStage::None;
+                }
             } else {
                 DirectHyperMixSiteParams apply_only_site{};
                 apply_only_site.hc = hc;
@@ -1466,6 +1548,11 @@ Status run_qwen4_body(
         return false;
     };
 
+    auto* final_hidden_out = static_cast<bf16_t*>(ctx.external_outputs[3]);
+    const bool sp_final_mixer =
+        sp_active && !st.expose_wide_hidden &&
+        (reinterpret_cast<uintptr_t>(final_hidden_out) & 15u) == 0u;
+
     const uint32_t nlayers = static_cast<uint32_t>(st.layers.size());
     for (uint32_t li = 0u; li < nlayers; ++li) {
         DirectHyperMixSiteParams next_site_storage{};
@@ -1479,7 +1566,7 @@ Status run_qwen4_body(
                         nl.p_attn_hc_norm, true, ctx);
                     next_site_ptr = &next_site_storage;
                 }
-            } else {
+            } else if (!sp_active || sp_final_mixer) {
                 next_site_ptr = &final_mixer_site;
             }
         }
@@ -1509,7 +1596,6 @@ Status run_qwen4_body(
         }
     }
 
-    auto* final_hidden_out = static_cast<bf16_t*>(ctx.external_outputs[3]);
     if (final_mixer_stage == DirectHyperApplyMixStage::Complete) {
         const hipError_t cerr = hipMemcpyAsync(
             final_hidden_out, mixed_buf, static_cast<size_t>(rows) * h * sizeof(bf16_t),
@@ -1519,9 +1605,8 @@ Status run_qwen4_body(
                                      hipGetErrorString(cerr), __FILE__, __LINE__);
         }
     } else {
-        Status hs = finish_hyper_mix_from_stage(
-            final_mixer_stage, cur_hyper, normed_buf, down_scratch, inj_lin_scratch,
-            final_hidden_out, nullptr, rows, final_mixer_site, ws, ctx, stream);
+        Status hs = run_hyper_mix(
+            final_mixer_stage, final_hidden_out, nullptr, final_mixer_site, sp_final_mixer);
         if (!hs.ok()) return hs;
     }
 

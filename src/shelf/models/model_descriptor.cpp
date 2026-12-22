@@ -17,6 +17,7 @@
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
+#include <shelf/models/muse_glimmer/weights/tp_rank_model.h>
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/plamo3/model/executor_definition.h>
 #include <shelf/models/plamo3/weights/model_weights.h>
@@ -616,7 +617,8 @@ ModelCapabilities make_muse_glimmer_capabilities(const shelf::muse_glimmer::Conf
     ModelCapabilities caps;
     caps.family_id = "muse_glimmer";
     caps.display_name = "muse_glimmer";
-    caps.parallel.supports_tp = false;
+    caps.parallel.supports_tp = true;
+    caps.parallel.preferred_tp_combine = runtime::TpCombineBackend::StreamSignal;
     caps.spec.supports_dflash2 = true;
     caps.spec.dflash2_requires_host_token_ids = false;
     caps.spec.dflash2_supports_private_weights = false;
@@ -1448,23 +1450,17 @@ class MuseGlimmerInstance final : public IModelInstance {
 public:
     MuseGlimmerInstance(shelf::muse_glimmer::Config cfg,
                         shelf::muse_glimmer::ModelWeights weights)
-        : config_(std::move(cfg)),
-          weights_(std::move(weights)),
-          caps_(make_muse_glimmer_capabilities(config_)) {
-        runtime_info_.vocab_size = static_cast<std::uint32_t>(config_.vocab_size);
-        runtime_info_.hidden_size = static_cast<std::uint32_t>(config_.hidden_size);
-        runtime_info_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
-        runtime_info_.num_full_attention_layers = muse_glimmer_effective_attention_layers(config_);
-        runtime_info_.max_position_embeddings = static_cast<std::uint32_t>(config_.max_position_embeddings);
-        runtime_info_.num_attention_heads = static_cast<std::uint32_t>(config_.num_attention_heads);
-        runtime_info_.num_kv_heads = static_cast<std::uint32_t>(config_.num_key_value_heads);
-        runtime_info_.head_dim = static_cast<std::uint32_t>(config_.head_dim);
-        runtime_info_.stop_tokens = config_.stop_tokens;
-        runtime_info_.supports_prefix_cache = caps_.supports_prefix_cache;
-        runtime_info_.has_recurrent_state = false;
-        geometry_.hidden_size = config_.hidden_size;
-        geometry_.vocab_size = config_.vocab_size;
-        geometry_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        : owned_(std::make_unique<shelf::muse_glimmer::MuseGlimmerModel>(
+              shelf::muse_glimmer::MuseGlimmerModel{std::move(cfg), std::move(weights)})),
+          model_(owned_.get()),
+          caps_(make_muse_glimmer_capabilities(model_->config)) {
+        init_geometry();
+    }
+
+    explicit MuseGlimmerInstance(const shelf::muse_glimmer::MuseGlimmerModel& borrowed)
+        : model_(&borrowed),
+          caps_(make_muse_glimmer_capabilities(model_->config)) {
+        init_geometry();
     }
 
     const ModelCapabilities& capabilities() const noexcept override { return caps_; }
@@ -1475,15 +1471,15 @@ public:
     ModelInfo model_info() const override { return make_dense_model_info(runtime_info_, caps_); }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
-        return make_muse_glimmer_state_specs(config_);
+        return make_muse_glimmer_state_specs(model_->config);
     }
 
     ModelMemoryReport memory_report() const noexcept override { return {}; }
 
     shelf::weights::Exl3LinearShape exl3_linear_shape() const override {
         shelf::weights::Exl3LinearShape shape;
-        shelf::weights::note_exl3_int8_decode_accum(weights_.lm_head, shape);
-        for (const auto& layer : weights_.layers) {
+        shelf::weights::note_exl3_int8_decode_accum(model_->weights.lm_head, shape);
+        for (const auto& layer : model_->weights.layers) {
             for (const auto* w : {&layer.q_proj, &layer.k_proj, &layer.v_proj,
                                   &layer.attn_gate_proj, &layer.o_proj,
                                   &layer.mlp_gate_proj, &layer.mlp_up_proj,
@@ -1497,8 +1493,8 @@ public:
     std::vector<weights::FormatWorkspaceRequirement> workspace_requirements(
         std::uint32_t max_batch_rows) const override {
         std::vector<weights::FormatWorkspaceRequirement> out;
-        merge_workspace_req(out, weights_.lm_head, max_batch_rows);
-        for (const auto& layer : weights_.layers) {
+        merge_workspace_req(out, model_->weights.lm_head, max_batch_rows);
+        for (const auto& layer : model_->weights.layers) {
             for (const auto* w : {&layer.q_proj, &layer.k_proj, &layer.v_proj,
                                   &layer.attn_gate_proj, &layer.o_proj,
                                   &layer.mlp_gate_proj, &layer.mlp_up_proj,
@@ -1511,24 +1507,23 @@ public:
 
     Result<runtime::ModelDefinition> build_model_definition(
         const runtime::ExecutorConfig& config) const override {
-        if (config.tp != nullptr ||
-            config.emit_normed_token_hidden || config.external_hidden_input) {
+        if (config.emit_normed_token_hidden || config.external_hidden_input) {
             return Status::unsupported(
                 "muse_glimmer: requested executor mode is not supported", __FILE__, __LINE__);
         }
         return shelf::muse_glimmer::build_model_definition(
-            config_, weights_, config, exl3_linear_shape());
+            model_->config, model_->weights, config, exl3_linear_shape());
     }
 
     const weights::MatrixWeight& embed_tokens() const noexcept override {
-        return weights_.embed_tokens;
+        return model_->weights.embed_tokens;
     }
     const weights::MatrixWeight& lm_head() const noexcept override {
-        return weights_.lm_head;
+        return model_->weights.lm_head;
     }
 
     std::uint32_t effective_attention_layers() const noexcept override {
-        return muse_glimmer_effective_attention_layers(config_);
+        return muse_glimmer_effective_attention_layers(model_->config);
     }
 
     std::uint32_t effective_gdn_layers() const noexcept override {
@@ -1537,42 +1532,62 @@ public:
 
     std::size_t kv_aux_bytes_per_page(
         kernel::KVCacheDType dtype, std::uint32_t) const noexcept override {
+        const auto& cfg = model_->config;
         if (!shelf::muse_glimmer::muse_glimmer_sparse_env_enabled() ||
-            config_.head_dim != 128u ||
+            cfg.head_dim != 128u ||
             (dtype != kernel::KVCacheDType::ROTG4 && dtype != kernel::KVCacheDType::BF16)) {
             return 0u;
         }
         std::uint32_t num_global = 0u;
-        for (std::size_t i = 0u; i < config_.num_hidden_layers; ++i) {
-            if (!config_.is_sliding(i)) ++num_global;
+        for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+            if (!cfg.is_sliding(i)) ++num_global;
         }
-        return static_cast<std::size_t>(num_global) * config_.num_key_value_heads *
-               (2u * config_.head_dim * sizeof(std::uint8_t));
+        return static_cast<std::size_t>(num_global) * cfg.num_key_value_heads *
+               (2u * cfg.head_dim * sizeof(std::uint8_t));
     }
 
     std::size_t kv_aux_fixed_bytes(
         kernel::KVCacheDType dtype, std::uint32_t max_logical_pages,
         std::uint32_t max_batch_rows) const noexcept override {
+        const auto& cfg = model_->config;
         if (!shelf::muse_glimmer::muse_glimmer_sparse_env_enabled() ||
-            config_.head_dim != 128u ||
+            cfg.head_dim != 128u ||
             (dtype != kernel::KVCacheDType::ROTG4 && dtype != kernel::KVCacheDType::BF16)) {
             return 0u;
         }
         std::uint32_t num_global = 0u;
-        for (std::size_t i = 0u; i < config_.num_hidden_layers; ++i) {
-            if (!config_.is_sliding(i)) ++num_global;
+        for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+            if (!cfg.is_sliding(i)) ++num_global;
         }
         return shelf::muse_glimmer::MuseGlimmerSparseState::required_bytes(
             num_global, 0u, max_logical_pages,
-            static_cast<std::uint32_t>(config_.num_attention_heads),
-            static_cast<std::uint32_t>(config_.num_key_value_heads),
-            static_cast<std::uint32_t>(config_.head_dim),
+            static_cast<std::uint32_t>(cfg.num_attention_heads),
+            static_cast<std::uint32_t>(cfg.num_key_value_heads),
+            static_cast<std::uint32_t>(cfg.head_dim),
             max_batch_rows) + 4096u;
     }
 
 private:
-    shelf::muse_glimmer::Config config_;
-    shelf::muse_glimmer::ModelWeights weights_;
+    void init_geometry() {
+        const auto& cfg = model_->config;
+        runtime_info_.vocab_size = static_cast<std::uint32_t>(cfg.vocab_size);
+        runtime_info_.hidden_size = static_cast<std::uint32_t>(cfg.hidden_size);
+        runtime_info_.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
+        runtime_info_.num_full_attention_layers = muse_glimmer_effective_attention_layers(cfg);
+        runtime_info_.max_position_embeddings = static_cast<std::uint32_t>(cfg.max_position_embeddings);
+        runtime_info_.num_attention_heads = static_cast<std::uint32_t>(cfg.num_attention_heads);
+        runtime_info_.num_kv_heads = static_cast<std::uint32_t>(cfg.num_key_value_heads);
+        runtime_info_.head_dim = static_cast<std::uint32_t>(cfg.head_dim);
+        runtime_info_.stop_tokens = cfg.stop_tokens;
+        runtime_info_.supports_prefix_cache = caps_.supports_prefix_cache;
+        runtime_info_.has_recurrent_state = false;
+        geometry_.hidden_size = cfg.hidden_size;
+        geometry_.vocab_size = cfg.vocab_size;
+        geometry_.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
+    }
+
+    std::unique_ptr<shelf::muse_glimmer::MuseGlimmerModel> owned_;
+    const shelf::muse_glimmer::MuseGlimmerModel* model_ = nullptr;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
     ModelRuntimeInfo runtime_info_{};
@@ -1756,14 +1771,44 @@ Result<std::unique_ptr<IModelInstance>> muse_glimmer_load(
         std::make_unique<MuseGlimmerInstance>(cfg.release(), weights.release()));
 }
 
-Status muse_glimmer_select_tp(const std::string&, runtime::TpCoordinatorConfig&) {
-    return Status::unsupported("muse_glimmer: multi-GPU TP is not supported",
-                               __FILE__, __LINE__);
+Status muse_glimmer_select_tp(const std::string&, runtime::TpCoordinatorConfig& config) {
+    config.combine_backend = runtime::TpCombineBackend::StreamSignal;
+    config.build_rank_model = &shelf::muse_glimmer::build_tp_rank_model;
+    return Status::make_ok();
 }
 
-Result<AutoParallelConfig> muse_glimmer_resolve_auto_parallel(const std::string&, std::uint32_t) {
+Result<AutoParallelConfig> muse_glimmer_resolve_auto_parallel(const std::string& model_dir,
+                                                              std::uint32_t device_count) {
+    if (!is_power_of_two_degree(device_count)) {
+        return unsupported_auto_device_count(device_count);
+    }
+    auto cfg_res = shelf::muse_glimmer::read_config(model_dir);
+    if (!cfg_res.ok()) return cfg_res.status();
+    const auto& cfg = cfg_res.value();
+    auto tp_ctx = shelf::muse_glimmer::make_tensor_parallel_context(cfg, device_count, 0u);
+    if (!tp_ctx.ok()) {
+        return Status::unsupported(
+            "muse_glimmer geometry is not compatible with automatic TP for this device count; "
+            "specify --tensor-parallel explicitly",
+            __FILE__, __LINE__);
+    }
+    auto encoding = parallel_encoding(model_dir, false);
+    if (!encoding.ok()) return encoding.status();
+    const std::size_t align =
+        (encoding.value() == ParallelEncoding::Exl3 || encoding.value() == ParallelEncoding::Fp8)
+            ? 128u
+            : (encoding.value() == ParallelEncoding::Mxfp4 ? 64u : 1u);
+    const std::size_t local_q =
+        static_cast<std::size_t>(tp_ctx.value().local_attention_heads) * cfg.head_dim;
+    const std::size_t local_kv =
+        static_cast<std::size_t>(tp_ctx.value().local_key_value_heads) * cfg.head_dim;
+    const std::size_t local_inter = tp_ctx.value().local_intermediate_size;
+    if ((local_q % align) == 0u && (local_kv % align) == 0u && (local_inter % align) == 0u) {
+        return AutoParallelConfig{device_count};
+    }
     return Status::unsupported(
-        "muse_glimmer does not support multi-GPU TP; use a single --device",
+        "muse_glimmer geometry is not compatible with automatic TP for this device count; "
+        "specify --tensor-parallel explicitly",
         __FILE__, __LINE__);
 }
 
@@ -2207,6 +2252,11 @@ std::unique_ptr<IModelInstance> borrow_model_instance(
 std::unique_ptr<IModelInstance> borrow_model_instance(
     const shelf::qwen4::moe::Qwen4MoeModel& model) {
     return std::make_unique<Qwen4MoeInstance>(model);
+}
+
+std::unique_ptr<IModelInstance> borrow_model_instance(
+    const shelf::muse_glimmer::MuseGlimmerModel& model) {
+    return std::make_unique<MuseGlimmerInstance>(model);
 }
 
 }
