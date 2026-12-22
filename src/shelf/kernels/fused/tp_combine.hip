@@ -1103,11 +1103,16 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
     __shared__ uint32_t s_rescale[kHc];
     __shared__ float s_scale;
 
+    if (tid == 0u) {
+        s_aborted = shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u;
+    }
+    __syncthreads();
+    if (s_aborted != 0u) return;
+
     for (uint32_t row = blockIdx.x; row < args.rows; row += gridDim.x) {
         if (row != blockIdx.x) __syncthreads();
         if (tid == 0u) {
             s_seq = args.my_seq[row] + 1u;
-            s_aborted = shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u;
         }
         if constexpr (kHasMoe) {
             if (tid < args.moe_top_k) {
@@ -1133,7 +1138,6 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
         }
         __syncthreads();
 
-        if (s_aborted != 0u) return;
         const uint32_t seq = s_seq;
         const uint32_t slot = seq & 3u;
 
