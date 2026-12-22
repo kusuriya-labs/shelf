@@ -20,6 +20,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_PROFILE_PATH = HERE / "profiles" / "r9700_gfx1201.json"
+MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -351,13 +352,28 @@ PRESET_MODELS: dict[str, ModelSpec] = {
 
 
 def _read_safetensors_header(sf_path: Path) -> dict[str, Any]:
+    file_size = sf_path.stat().st_size
+    if file_size < 8:
+        return {}
     with sf_path.open("rb") as f:
         raw_len = f.read(8)
         if len(raw_len) < 8:
             return {}
         hdr_len = struct.unpack("<Q", raw_len)[0]
+        if hdr_len == 0 or hdr_len > MAX_SAFETENSORS_HEADER_BYTES or hdr_len > (file_size - 8):
+            raise ValueError(
+                f"Invalid safetensors header length ({hdr_len}) in {sf_path.name} (file_size={file_size})"
+            )
         hdr_bytes = f.read(hdr_len)
-    return json.loads(hdr_bytes)
+    if len(hdr_bytes) != hdr_len:
+        raise ValueError(f"Truncated safetensors header in {sf_path.name}")
+    try:
+        doc = json.loads(hdr_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed safetensors JSON header in {sf_path.name}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError(f"Safetensors header root must be a JSON object in {sf_path.name}")
+    return doc
 
 
 def _extract_index_after(key: str, token: str) -> int | None:
@@ -387,10 +403,22 @@ def _iter_canonical_safetensors_headers(model_dir: Path) -> tuple[int, list[tupl
     entries: list[tuple[str, dict[str, Any]]] = []
     shards_read = 0
     if index_path.is_file():
-        index_doc = json.loads(index_path.read_text(encoding="utf-8"))
-        weight_map: dict[str, str] = index_doc.get("weight_map", {})
+        try:
+            index_doc = json.loads(index_path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Malformed safetensors index JSON in {index_path.name}: {exc}") from exc
+        if not isinstance(index_doc, dict):
+            raise ValueError(f"Safetensors index root must be a JSON object in {index_path.name}")
+        weight_map = index_doc.get("weight_map", {})
+        if not isinstance(weight_map, dict):
+            raise ValueError(f"weight_map must be a JSON object in {index_path.name}")
         shard_to_keys: dict[str, set[str]] = {}
         for k, sh in weight_map.items():
+            if not isinstance(k, str) or not isinstance(sh, str) or not sh:
+                raise ValueError(f"Invalid weight_map entry in {index_path.name}")
+            sh_path = Path(sh)
+            if sh_path.is_absolute() or ".." in sh_path.parts:
+                raise ValueError(f"Unsafe shard path in {index_path.name}: {sh!r}")
             shard_to_keys.setdefault(sh, set()).add(k)
         for sh in sorted(shard_to_keys):
             sf_path = model_dir / sh
@@ -400,7 +428,7 @@ def _iter_canonical_safetensors_headers(model_dir: Path) -> tuple[int, list[tupl
             shards_read += 1
             allowed = shard_to_keys[sh]
             for k, v in hdr.items():
-                if k != "__metadata__" and k in allowed:
+                if k != "__metadata__" and k in allowed and isinstance(v, dict):
                     entries.append((k, v))
         return shards_read, entries
 
@@ -410,7 +438,7 @@ def _iter_canonical_safetensors_headers(model_dir: Path) -> tuple[int, list[tupl
         hdr = _read_safetensors_header(sf_path)
         shards_read += 1
         for k, v in hdr.items():
-            if k != "__metadata__":
+            if k != "__metadata__" and isinstance(v, dict):
                 entries.append((k, v))
     return shards_read, entries
 
@@ -641,8 +669,19 @@ def inspect_model_dir(
 
 
 def load_model_spec_from_config(config_path: Path, tp: int = 1, bpw_override: float | None = None) -> ModelSpec:
-    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    if tp < 1:
+        raise ValueError(f"tp must be >= 1, got {tp}")
+    if bpw_override is not None and (not math.isfinite(bpw_override) or bpw_override <= 0.0):
+        raise ValueError(f"bpw must be finite and > 0, got {bpw_override}")
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed config.json ({config_path}): {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"config.json root must be a JSON object ({config_path})")
     tc = raw.get("text_config", raw)
+    if not isinstance(tc, dict):
+        raise ValueError(f"text_config must be a JSON object ({config_path})")
     qcfg = raw.get("quantization_config", tc.get("quantization_config", {})) or {}
 
     if raw.get("model_type") == "mistral5" or "mistral5_params" in raw:
@@ -705,7 +744,11 @@ def load_model_spec_from_config(config_path: Path, tp: int = 1, bpw_override: fl
             default_kv_dtype="fp8",
         )
 
+    if "num_hidden_layers" not in tc or tc["num_hidden_layers"] is None:
+        raise ValueError(f"Missing required key 'num_hidden_layers' in {config_path}")
     n_layers = int(tc["num_hidden_layers"])
+    if n_layers <= 0:
+        raise ValueError(f"num_hidden_layers must be >= 1, got {n_layers}")
     layer_types = tc.get("layer_types")
     if isinstance(layer_types, list) and len(layer_types) == n_layers:
         n_full = sum(1 for t in layer_types if t == "full_attention")
@@ -716,15 +759,24 @@ def load_model_spec_from_config(config_path: Path, tp: int = 1, bpw_override: fl
         n_swa = 0
         n_gdn = 0
 
-    num_experts = int(tc.get("num_experts", tc.get("num_local_experts", 1)))
-    top_k = int(tc.get("num_experts_per_tok", 1))
+    num_experts = int(tc.get("num_experts") or tc.get("num_local_experts") or 1)
+    top_k = int(tc.get("num_experts_per_tok") or 1)
     is_moe = num_experts > 1
     bpw = bpw_override if bpw_override is not None else float(qcfg.get("bits", 16.0 if not qcfg else 4.0))
+    if not math.isfinite(bpw) or bpw <= 0.0:
+        raise ValueError(f"bpw must be finite and > 0, got {bpw}")
     head_bits = float(qcfg.get("head_bits", min(8.0, bpw if bpw >= 6.0 else 6.0)))
+    for req_key in ("hidden_size", "num_attention_heads"):
+        if req_key not in tc or tc[req_key] is None:
+            raise ValueError(f"Missing required key {req_key!r} in {config_path}")
     h = int(tc["hidden_size"])
     q_heads = int(tc["num_attention_heads"])
-    kv_heads = int(tc.get("num_key_value_heads", q_heads))
-    head_dim = int(tc.get("head_dim", h // q_heads))
+    if h <= 0 or q_heads <= 0:
+        raise ValueError(f"hidden_size ({h}) and num_attention_heads ({q_heads}) must be > 0")
+    kv_heads = int(tc.get("num_key_value_heads") or q_heads)
+    head_dim = int(tc.get("head_dim") or (h // q_heads))
+    if kv_heads <= 0 or head_dim <= 0:
+        raise ValueError(f"num_key_value_heads ({kv_heads}) and head_dim ({head_dim}) must be > 0")
 
     mtype = str(tc.get("model_type", ""))
     hc_streams = int(tc.get("hc_count", 4 if mtype.startswith("qwen4") else 1))
@@ -755,13 +807,13 @@ def load_model_spec_from_config(config_path: Path, tp: int = 1, bpw_override: fl
         num_q_heads=q_heads,
         num_kv_heads=kv_heads,
         head_dim=head_dim,
-        vocab_size=int(tc.get("vocab_size", 151936)),
-        intermediate_size=int(tc.get("intermediate_size", 0)),
-        sliding_window=int(tc.get("sliding_window", 0) or 0),
+        vocab_size=int(tc.get("vocab_size") or 151936),
+        intermediate_size=int(tc.get("intermediate_size") or 0),
+        sliding_window=int(tc.get("sliding_window") or 0),
         num_experts=num_experts,
         num_experts_per_tok=top_k,
-        moe_intermediate_size=int(tc.get("moe_intermediate_size", 0)),
-        shared_expert_intermediate_size=int(tc.get("shared_expert_intermediate_size", 0)),
+        moe_intermediate_size=int(tc.get("moe_intermediate_size") or 0),
+        shared_expert_intermediate_size=int(tc.get("shared_expert_intermediate_size") or 0),
         num_dense_ffn_layers=0 if is_moe else n_layers,
         num_moe_layers=n_layers if is_moe else 0,
         gdn_num_k_heads=int(tc.get("linear_num_key_heads", 0)),
@@ -834,13 +886,22 @@ def load_model_spec_from_model_dir(
 
 def load_hw_profile(profile_path: Path | str | None = None) -> dict[str, Any]:
     if profile_path is not None:
-        return json.loads(Path(profile_path).read_text(encoding="utf-8"))
+        p = Path(profile_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Hardware profile not found: {p}")
+        return json.loads(p.read_text(encoding="utf-8"))
     if DEFAULT_PROFILE_PATH.is_file():
         return json.loads(DEFAULT_PROFILE_PATH.read_text(encoding="utf-8"))
-    from static_predictor import FALLBACK_R9700_PROFILE
+    import importlib.util
 
-    doc = json.loads(json.dumps(FALLBACK_R9700_PROFILE))
-    doc["rocm_dev_pcie_p2p"] = {
+    sp_path = HERE / "static_predictor.py"
+    spec = importlib.util.spec_from_file_location("shelf_perf_model_static_predictor", sp_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load fallback profile from {sp_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    doc = json.loads(json.dumps(mod.FALLBACK_R9700_PROFILE))
+    doc["pcie_p2p"] = {
         "same_switch_p2p_bw_gbps": 24.5,
         "cross_switch_p2p_bw_gbps": 18.0,
         "same_switch_oneway_lat_us": 2.4,
@@ -1158,16 +1219,24 @@ def predict_decode_step(
     exec_mode: str | None = None,
 ) -> dict[str, Any]:
     """Predict single forward step latency (ms) for batch_rows tokens across num_sequences at ctx_len."""
+    if batch_rows < 1:
+        raise ValueError(f"batch_rows must be >= 1, got {batch_rows}")
     eff_tp = tp if tp is not None else spec.tp
+    if eff_tp < 1:
+        raise ValueError(f"tp must be >= 1, got {eff_tp}")
+    if ctx_len < 0:
+        raise ValueError(f"ctx_len must be >= 0, got {ctx_len}")
     eff_kv = kv_dtype if kv_dtype is not None else spec.default_kv_dtype
     eff_exec = exec_mode if exec_mode is not None else spec.baseline_exec
     eff_seqs = num_sequences if num_sequences is not None else batch_rows
+    if eff_seqs < 1:
+        raise ValueError(f"num_sequences must be >= 1, got {eff_seqs}")
 
     mem = profile["memory"]
     comp = profile["compute"]
     po = profile["pair_overlap"]
     ls = profile["launch_sync"]
-    p2p = profile.get("rocm_dev_pcie_p2p", {})
+    p2p = profile.get("pcie_p2p", {})
     qbw_sec = profile.get("quant_gemv_bw", {})
 
     hbm_read_gbps = float(mem["hbm_read_gbps"])
@@ -1541,7 +1610,11 @@ def predict_verify_budget(
     """Predict optimal VerifyBudget B* and AR crossover concurrency c*, plus mixed-batch split cliffs."""
     cs = concurrencies or [1, 2, 4, 6, 8, 9, 10, 12, 14, 15, 16, 20]
     p_acc = accept_rate if accept_rate is not None else spec.expected_token_accept_rate
+    if not math.isfinite(p_acc) or not (0.0 <= p_acc <= 1.0):
+        raise ValueError(f"accept_rate must be finite and in [0.0, 1.0], got {p_acc}")
     pool_slots = spec.session_pool_slots if session_pool_slots == -1 else session_pool_slots
+    if pool_slots is not None and pool_slots < 0:
+        raise ValueError(f"session_pool_slots must be >= 0 (or -1 for default), got {pool_slots}")
     k_min_rows = spec.drafter_min_rows
     k_default = spec.drafter_default_k
     hbm_read_gbps = float(profile["memory"]["hbm_read_gbps"])
@@ -1593,7 +1666,7 @@ def predict_verify_budget(
         emit = _expected_emitted_tokens(p_acc, k)
         m_rows = c * (k + 1)
 
-        if pool_slots is not None and c > pool_slots:
+        if pool_slots is not None and pool_slots > 0 and c > pool_slots:
             c_spec = pool_slots
             c_ar = c - pool_slots
             v_spec = predict_decode_step(
@@ -1607,6 +1680,9 @@ def predict_verify_budget(
             tot_emit = c_spec * emit + c_ar * 1.0
             spec_tps = tot_emit / (round_ms / 1e3)
             mixed_split = True
+        elif pool_slots == 0:
+            spec_tps = ar_tps
+            mixed_split = False
         else:
             v_step = predict_decode_step(
                 spec, profile, batch_rows=m_rows, num_sequences=c, ctx_len=ctx_len, kv_dtype=kv_dtype, tp=tp
@@ -1739,38 +1815,50 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
-    profile = load_hw_profile(args.profile)
+    try:
+        if args.tp is not None and args.tp < 1:
+            raise ValueError(f"--tp must be >= 1, got {args.tp}")
+        if args.bpw is not None and (not math.isfinite(args.bpw) or args.bpw <= 0.0):
+            raise ValueError(f"--bpw must be finite and > 0, got {args.bpw}")
 
-    specs: list[ModelSpec] = []
-    if args.all_presets:
-        specs = [PRESET_MODELS[k] for k in sorted(PRESET_MODELS)]
-    elif args.model_dir is not None:
-        specs = [
-            load_model_spec_from_model_dir(
-                args.model_dir,
-                drafter_dir=args.drafter_dir,
-                tp=args.tp or 1,
-                bpw_override=args.bpw,
+        profile = load_hw_profile(args.profile)
+
+        specs: list[ModelSpec] = []
+        if args.all_presets:
+            specs = [PRESET_MODELS[k] for k in sorted(PRESET_MODELS)]
+        elif args.model_dir is not None:
+            specs = [
+                load_model_spec_from_model_dir(
+                    args.model_dir,
+                    drafter_dir=args.drafter_dir,
+                    tp=args.tp or 1,
+                    bpw_override=args.bpw,
+                )
+            ]
+        elif args.preset is not None:
+            specs = [PRESET_MODELS[args.preset]]
+        elif args.config is not None:
+            specs = [load_model_spec_from_config(args.config, tp=args.tp or 1, bpw_override=args.bpw)]
+        else:
+            ap.error("Specify --preset, --config, --model-dir, or --all-presets")
+
+        results = [
+            evaluate_model(
+                s,
+                profile,
+                kv_dtype=args.kv_dtype,
+                tp=args.tp,
+                session_pool_slots=args.session_pool_slots,
+                candidate_budget=args.candidate_budget,
             )
+            for s in specs
         ]
-    elif args.preset is not None:
-        specs = [PRESET_MODELS[args.preset]]
-    elif args.config is not None:
-        specs = [load_model_spec_from_config(args.config, tp=args.tp or 1, bpw_override=args.bpw)]
-    else:
-        ap.error("Specify --preset, --config, --model-dir, or --all-presets")
-
-    results = [
-        evaluate_model(
-            s,
-            profile,
-            kv_dtype=args.kv_dtype,
-            tp=args.tp,
-            session_pool_slots=args.session_pool_slots,
-            candidate_budget=args.candidate_budget,
-        )
-        for s in specs
-    ]
+    except (ValueError, FileNotFoundError, json.JSONDecodeError, KeyError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
 
     if args.json:
         out = results[0] if len(results) == 1 and not args.all_presets else {"results": results}

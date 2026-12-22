@@ -1,7 +1,7 @@
 {
   "schema": "shelf.hw_profile.v1",
   "arch": "gfx1201",
-  "provenance": "measured_r9700_shelf_lab",
+  "provenance": "measured_r9700_gfx1201",
   "calibrated_utc": "2026-12-22T10:11:50Z",
   "calibrator_sha256": "eea98371a5a141ee79555701c0cf5b83fa12613991888c1b18b7a2b39a794b22",
   "device": {
@@ -163,7 +163,7 @@
     "fp8_eff": 0.826,
     "rotg4_k4v4_eff": 0.9247
   },
-  "rocm_dev_pcie_p2p": {
+  "pcie_p2p": {
     "topology": "4x R9700 on 2 PCIe Gen4/Gen5 switches (sw0=[0,1], sw1=[2,3])",
     "same_switch_p2p_bw_gbps": 24.5,
     "cross_switch_p2p_bw_gbps": 18.0,

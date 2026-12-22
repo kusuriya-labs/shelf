@@ -2106,7 +2106,10 @@ def _select_single_bundle(
     exact = [b for b in bundles if b.meta.name == kern_pattern or b.meta.short == kern_pattern or b.meta.demangled == kern_pattern]
     if len(exact) == 1:
         return exact[0], None
-    rx = re.compile(kern_pattern)
+    try:
+        rx = re.compile(kern_pattern)
+    except re.error as exc:
+        return None, f"{label}: 正規表現が不正です: {exc}"
     matched = [
         b
         for b in bundles

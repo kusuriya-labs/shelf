@@ -407,6 +407,63 @@ class TestAnalyzeKernelIsaPredict(unittest.TestCase):
         self.assertEqual(len(loops), 1)
         self.assertEqual(loops[0].backedge_op, "s_cbranch_scc1")
 
+    def test_spill_signals_and_cli_edge_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            p_ok = Path(td) / "ok.s"
+            p_scratch = Path(td) / "scratch_only.s"
+            p_priv = Path(td) / "priv_only.s"
+            p_ok.write_text(ASM_FAST_VECTOR_LOAD, encoding="utf-8")
+            p_scratch.write_text(
+                ASM_FAST_VECTOR_LOAD.replace(
+                    "global_store_b128",
+                    "scratch_store_b32 off, v4, s32\n    global_store_b128",
+                ),
+                encoding="utf-8",
+            )
+            p_priv.write_text(
+                ASM_FAST_VECTOR_LOAD.replace(
+                    ".private_segment_fixed_size: 0",
+                    ".private_segment_fixed_size: 16",
+                ),
+                encoding="utf-8",
+            )
+
+            for path in (p_scratch, p_priv):
+                r = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), "predict", str(path), "--grid", "128", "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                pred = json.loads(r.stdout)["predictions"][0]
+                self.assertTrue(pred["refused"])
+                self.assertEqual(pred["confidence"], "REFUSED")
+                self.assertTrue(any("REGISTER_SPILL" in x for x in pred["refusal_reasons"]))
+
+            r_bad_rx = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "diff", "--ref", f"{p_ok}::[unclosed", "--cand", str(p_ok)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_bad_rx.returncode, 0)
+            self.assertNotIn("Traceback", r_bad_rx.stderr)
+
+            r_neg_bytes = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "predict", str(p_ok), "--bytes-read", "-1"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_neg_bytes.returncode, 0)
+            self.assertNotIn("Traceback", r_neg_bytes.stderr)
+
+            r_nan = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "predict", str(p_ok), "--l2-reuse-ratio", "nan"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_nan.returncode, 0)
+            self.assertNotIn("Traceback", r_nan.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -266,6 +266,82 @@ class TestRoiOracle(unittest.TestCase):
         self.assertLess(tps[1], tps[2])
         self.assertLess(tps[2], tps[3])
 
+    def test_edge_cases_and_malformed_inputs(self):
+        profile = oracle.load_hw_profile()
+        mg = oracle.PRESET_MODELS["museglimmer-1.5-30b"]
+        vb_zero = oracle.predict_verify_budget(mg, profile, session_pool_slots=0)
+        self.assertEqual(vb_zero["optimal_verify_budget_B"], 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            huge_dir = td_path / "huge_hdr"
+            huge_dir.mkdir()
+            (huge_dir / "config.json").write_text(json.dumps({
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+                "sliding_window": None,
+            }), encoding="utf-8")
+            (huge_dir / "model.safetensors").write_bytes(struct.pack("<Q", 0xFFFFFFFFFFFFFFFF))
+            r_huge = subprocess.run(
+                [sys.executable, str(ORACLE_PATH), "--model-dir", str(huge_dir)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_huge.returncode, 0)
+            self.assertNotIn("Traceback", r_huge.stderr)
+
+            trav_dir = td_path / "trav"
+            trav_dir.mkdir()
+            (trav_dir / "config.json").write_text(json.dumps({
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+            }), encoding="utf-8")
+            (trav_dir / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"w.weight": "../outside.safetensors"}}),
+                encoding="utf-8",
+            )
+            r_trav = subprocess.run(
+                [sys.executable, str(ORACLE_PATH), "--model-dir", str(trav_dir)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_trav.returncode, 0)
+            self.assertNotIn("Traceback", r_trav.stderr)
+
+            bad_json_dir = td_path / "bad_json"
+            bad_json_dir.mkdir()
+            (bad_json_dir / "config.json").write_text(json.dumps({
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+            }), encoding="utf-8")
+            (bad_json_dir / "model.safetensors").write_bytes(struct.pack("<Q", 5) + b"{bad!")
+            r_bad_sf = subprocess.run(
+                [sys.executable, str(ORACLE_PATH), "--model-dir", str(bad_json_dir)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_bad_sf.returncode, 0)
+            self.assertNotIn("Traceback", r_bad_sf.stderr)
+
+            empty_cfg = td_path / "empty.json"
+            empty_cfg.write_text("{}", encoding="utf-8")
+            for args in (
+                ["--config", str(empty_cfg)],
+                ["--preset", "qwen4-35b-a3b", "--tp", "0"],
+                ["--preset", "qwen4-35b-a3b", "--bpw", "0"],
+                ["--preset", "qwen4-35b-a3b", "--kv-dtype", "int2"],
+            ):
+                r = subprocess.run(
+                    [sys.executable, str(ORACLE_PATH), *args],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(r.returncode, 0, f"expected failure for {args}")
+                self.assertNotIn("Traceback", r.stderr, f"unexpected traceback for {args}")
+
 
 if __name__ == "__main__":
     unittest.main()

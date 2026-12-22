@@ -420,9 +420,13 @@ def predict_kernel(
     default_loop_iters: int = 16,
     is_cooperative: bool = False,
 ) -> KernelPrediction:
-    if not (0.0 <= float(l2_reuse_ratio) <= 1.0):
-        raise ValueError(f"l2_reuse_ratio must be in [0.0, 1.0], got {l2_reuse_ratio}")
     l2_reuse = float(l2_reuse_ratio)
+    if not math.isfinite(l2_reuse) or not (0.0 <= l2_reuse <= 1.0):
+        raise ValueError(f"l2_reuse_ratio must be finite and in [0.0, 1.0], got {l2_reuse_ratio}")
+    if bytes_read is not None and bytes_read < 0:
+        raise ValueError(f"bytes_read must be >= 0, got {bytes_read}")
+    if bytes_write is not None and bytes_write < 0:
+        raise ValueError(f"bytes_write must be >= 0, got {bytes_write}")
     meta = bundle.meta
     insns = bundle.insns
     labels = bundle.labels
@@ -435,7 +439,7 @@ def predict_kernel(
     po = profile["pair_overlap"]
     ls = profile["launch_sync"]
 
-    wgps = int(dev.get("wgps", arch.total_wgps))
+    wgps = max(1, int(dev.get("wgps", arch.total_wgps)))
     clock_ghz = float(dev.get("clock_ghz", 2.92))
     l2_bytes = float(dev.get("l2_cache_bytes", 8 * 1024 * 1024))
     l3_bytes = float(dev.get("l3_mall_bytes", 64 * 1024 * 1024))
@@ -861,9 +865,9 @@ def diff_predictions(ref: KernelPrediction, cand: KernelPrediction) -> dict[str,
         verdict = "NOISE"
 
     reasons: list[str] = []
-    if ref.memory_us > 0.0 and abs(cand.memory_us - ref.memory_us) / max(ref.predicted_us, 1e-6) >= 0.05:
+    if abs(cand.memory_us - ref.memory_us) / max(ref.predicted_us, 1e-6) >= 0.05:
         reasons.append(f"memory_us {ref.memory_us:.2f} -> {cand.memory_us:.2f} us")
-    if ref.compute_us > 0.0 and abs(cand.compute_us - ref.compute_us) / max(ref.predicted_us, 1e-6) >= 0.05:
+    if abs(cand.compute_us - ref.compute_us) / max(ref.predicted_us, 1e-6) >= 0.05:
         reasons.append(f"compute_us {ref.compute_us:.2f} -> {cand.compute_us:.2f} us")
     if abs(cand.lds_us - ref.lds_us) / max(ref.predicted_us, 1e-6) >= 0.05:
         reasons.append(f"lds_us {ref.lds_us:.2f} -> {cand.lds_us:.2f} us")

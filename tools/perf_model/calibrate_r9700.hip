@@ -762,7 +762,7 @@ __global__ void k_kv_decode_bf16(
         const uint4* base = kv_pool + pg * 512u;
         for (int tok = 0; tok < 16; ++tok) {
             uint4 kv_k = base[tok * 32 + lane];
-            uint4 kv_v = base[tok * 32 + lane + 16];
+            uint4 kv_v = base[tok * 32 + (lane ^ 16)];
             float k0 = __int_as_float((kv_k.x & 0xFFFFu) << 16);
             float k1 = __int_as_float(kv_k.x & 0xFFFF0000u);
             float k2 = __int_as_float((kv_k.y & 0xFFFFu) << 16);
@@ -801,7 +801,7 @@ __global__ void k_kv_decode_fp8(
         const uint2* base = kv_pool + pg * 512u;
         for (int tok = 0; tok < 16; ++tok) {
             uint2 kv_k = base[tok * 32 + lane];
-            uint2 kv_v = base[tok * 32 + lane + 16];
+            uint2 kv_v = base[tok * 32 + (lane ^ 16)];
             std::uint32_t bk = kv_k.x;
             float k0 = static_cast<float>(static_cast<int>(bk & 0xFFu) - 128) * 0.015625f;
             float k1 = static_cast<float>(static_cast<int>((bk >> 8) & 0xFFu) - 128) * 0.015625f;
