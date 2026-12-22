@@ -586,11 +586,19 @@ struct DirectTpSession {
     bool has_argmax = false;
 
     bool active() const noexcept { return barrier != nullptr; }
+    bool supports_sp_prefill() const noexcept;
 
     Status arm_peer_write(std::size_t bytes, hipStream_t stream);
     void disarm_peer_write() noexcept;
 
     Status allreduce_sum(const ::shelf::runtime::TpSumTarget& target, hipStream_t stream);
+    Status allgather_bf16(
+        void* ptr,
+        uint32_t rows,
+        uint32_t split_row,
+        uint32_t features,
+        uint32_t row_stride,
+        hipStream_t stream);
 
     Status combine_hidden_sum(
         void* buf,
@@ -629,7 +637,8 @@ struct DirectTpSession {
         ::shelf::bf16_t* next_norm_out,
         uint32_t next_norm_stride,
         float next_norm_eps,
-        hipStream_t stream);
+        hipStream_t stream,
+        uint32_t sp_split_row = 0u);
 
     Result<bool> try_combine_moe_fused(
         const MoePlanView& plan,
@@ -660,7 +669,8 @@ struct DirectTpSession {
         float next_norm_eps,
         bool& out_fused_apply,
         bool& out_fused_norm,
-        hipStream_t stream);
+        hipStream_t stream,
+        uint32_t sp_split_row = 0u);
 
     bool use_vocab_argmax(uint32_t local_cols, uint32_t vocab) const noexcept;
 

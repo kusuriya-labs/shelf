@@ -986,6 +986,11 @@ bool direct_tp_greedy_argmax_allowed(const HostExecutionContext& ctx) noexcept {
     return true;
 }
 
+bool DirectTpSession::supports_sp_prefill() const noexcept {
+    return barrier != nullptr && !ctx.capturing_graph && barrier->rank_count() == 2u &&
+           barrier->supports_sp_prefill();
+}
+
 Status DirectTpSession::arm_peer_write(std::size_t bytes, hipStream_t stream) {
     disarm_peer_write();
     if (barrier == nullptr || bytes == 0u) return Status::make_ok();
@@ -1025,7 +1030,26 @@ Status DirectTpSession::allreduce_sum(const ::shelf::runtime::TpSumTarget& targe
     auto direct = barrier->try_direct_sum(rank, target, stream, peer_written);
     if (!direct.ok()) return direct.status();
     if (direct.value()) return Status::make_ok();
+    if (target.sp_split_row != 0u) {
+        Status err = Status::invalid_state(
+            "tp2 sp reduce-scatter direct path declined", __FILE__, __LINE__);
+        barrier->abort(err);
+        return err;
+    }
     return barrier->arrive(rank, target, stream, peer_written);
+}
+
+Status DirectTpSession::allgather_bf16(
+    void* ptr,
+    uint32_t rows,
+    uint32_t split_row,
+    uint32_t features,
+    uint32_t row_stride,
+    hipStream_t stream) {
+    if (barrier == nullptr) {
+        return Status::invalid_state("direct tp allgather without barrier", __FILE__, __LINE__);
+    }
+    return barrier->allgather_bf16(rank, ptr, rows, split_row, features, row_stride, stream);
 }
 
 Status DirectTpSession::combine_hidden_sum(
@@ -1103,13 +1127,15 @@ Result<bool> DirectTpSession::combine_hyper_apply(
     ::shelf::bf16_t* next_norm_out,
     uint32_t next_norm_stride,
     float next_norm_eps,
-    hipStream_t stream) {
+    hipStream_t stream,
+    uint32_t sp_split_row) {
     ::shelf::runtime::TpSumTarget target{};
     target.ptr = partial;
     target.rows = rows;
     target.row_stride = partial_stride;
     target.feature_count = hidden;
     target.dtype = ValueDType::BF16;
+    target.sp_split_row = sp_split_row;
     const bool cvec_active = cvec_layer != UINT32_MAX && ctx.cvec.covers(cvec_layer, hidden);
     if (barrier != nullptr && barrier->supports_combine_fusion() && !cvec_active &&
         raw != nullptr && injection != nullptr && apply_out != nullptr && hc != 0u) {
@@ -1142,6 +1168,12 @@ Result<bool> DirectTpSession::combine_hyper_apply(
         Status st = allreduce_sum(target, stream);
         if (!st.ok()) return st;
         return fused_norm;
+    }
+    if (sp_split_row != 0u) {
+        Status err = Status::invalid_state(
+            "tp2 sp hyper_apply requires combine fusion", __FILE__, __LINE__);
+        if (barrier != nullptr) barrier->abort(err);
+        return err;
     }
     Status st = allreduce_sum(target, stream);
     if (!st.ok()) return st;
@@ -1181,7 +1213,8 @@ Result<bool> DirectTpSession::try_combine_moe_fused(
     float next_norm_eps,
     bool& out_fused_apply,
     bool& out_fused_norm,
-    hipStream_t stream) {
+    hipStream_t stream,
+    uint32_t sp_split_row) {
     out_fused_apply = false;
     out_fused_norm = false;
     if (barrier == nullptr || ctx.value_trace != nullptr || ctx.layer_override_count != 0u ||
@@ -1193,7 +1226,7 @@ Result<bool> DirectTpSession::try_combine_moe_fused(
     const bool twoshot_ok = !ctx.capturing_graph && barrier->supports_fused_moe_twoshot();
     if (!oneshot_ok && !twoshot_ok) return false;
     const uint32_t rows = plan.tokens;
-    const bool use_oneshot = oneshot_ok && rows >= 1u && rows <= 64u &&
+    const bool use_oneshot = sp_split_row == 0u && oneshot_ok && rows >= 1u && rows <= 64u &&
                              hidden > 0u && hidden <= 4096u;
     const bool use_twoshot = !use_oneshot && twoshot_ok && rows > 64u &&
                              hidden > 0u && (hidden & 31u) == 0u;
@@ -1203,6 +1236,7 @@ Result<bool> DirectTpSession::try_combine_moe_fused(
     }
     const uint32_t barrier_ranks = barrier->rank_count();
     if (barrier_ranks != 2u && barrier_ranks != 4u) return false;
+    if (sp_split_row != 0u && barrier_ranks != 2u) return false;
 
     ::shelf::runtime::TpSumTarget target{};
     target.ptr = partial_buf;
@@ -1210,6 +1244,7 @@ Result<bool> DirectTpSession::try_combine_moe_fused(
     target.row_stride = partial_stride;
     target.feature_count = hidden;
     target.dtype = ValueDType::BF16;
+    target.sp_split_row = sp_split_row;
 
     const bool cvec_active = cvec_layer != UINT32_MAX && ctx.cvec.covers(cvec_layer, hidden);
     if (barrier->supports_combine_fusion() && !cvec_active &&

@@ -603,7 +603,7 @@ Status run_muse_glimmer_body(
 
                 const auto& ow = ctx.weights[l.o_proj];
                 DirectLinearOptions o_opts{};
-                if (tp_on) {
+                if (tp_on && rows <= 64u) {
                     s = tp->arm_peer_write(combine_bytes, stream);
                     if (!s.ok()) return s;
                     o_opts.output_slot = kDirectTpPeerSlot;
@@ -738,7 +738,7 @@ Status run_muse_glimmer_body(
 
                 const auto& dw = ctx.weights[l.mlp_down_proj];
                 DirectLinearOptions d_opts{};
-                if (tp_on) {
+                if (tp_on && rows <= 64u) {
                     s = tp->arm_peer_write(combine_bytes, stream);
                     if (!s.ok()) return s;
                     d_opts.output_slot = kDirectTpPeerSlot;
