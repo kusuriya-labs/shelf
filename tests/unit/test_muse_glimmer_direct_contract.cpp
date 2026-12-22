@@ -1,6 +1,4 @@
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
-#include <shelf/models/muse_glimmer/kernels/split_mcu_abi.h>
-#include <shelf/models/muse_glimmer/model/split_mcu_verify.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
@@ -113,64 +111,38 @@ int main() {
     CHECK(plan.value().rope_table_count == 1u);
     CHECK(plan.value().direct_needs_exl3_workspace);
 
-    static_assert(shelf::muse_glimmer::kMuseMcuMaxGrid == 128u);
-    static_assert(shelf::muse_glimmer::kMuseMcuMaxSplits == 64u);
+    static_assert(shelf::muse_glimmer::kMuseMcuMaxRows == 16u);
     static_assert(shelf::muse_glimmer::kMuseMcuRingCap == 2048u);
     static_assert(shelf::muse_glimmer::kMuseMcuMaxCtrlPages == 65536u);
     static_assert(alignof(shelf::muse_glimmer::MuseMcuWorkspace) >= 256u);
-    static_assert(alignof(shelf::muse_glimmer::MuseGlimmerSparseFallbackState) >= 64u);
-    static_assert(alignof(shelf::muse_glimmer::MuseGlimmerMcuDecodeArgs) >= 64u);
-    static_assert(alignof(shelf::muse_glimmer::MuseGlimmerMcuLmHeadArgs) >= 64u);
+    static_assert(alignof(shelf::muse_glimmer::MuseMcuControlState) >= 64u);
+    static_assert(alignof(shelf::muse_glimmer::MuseMcuDynamicArgs) >= 64u);
+    static_assert(alignof(shelf::muse_glimmer::MuseMcuLayerNodeArgs) >= 64u);
 
     {
         unsetenv("SHELF_MUSE_GLIMMER_SPARSE");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_FINAL_CHUNK");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_TOPK_MAX");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_CHUNK_TOPK");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_TILE_TOPK");
         unsetenv("SHELF_MUSE_GLIMMER_MCU");
         const auto def_sp = shelf::muse_glimmer::read_sparse_config_from_env();
-        CHECK(!def_sp.decode_enabled);
-        CHECK(!def_sp.prefill_enabled);
-        CHECK(def_sp.use_centroid);
-        CHECK(def_sp.prefill_full_final_chunk);
-        CHECK(!def_sp.prefill_chunk_topk_explicit);
-        CHECK(!def_sp.prefill_tile_topk_explicit);
-        CHECK(!def_sp.decode_topk_max_explicit);
+        CHECK(def_sp.enabled);
+        CHECK(shelf::muse_glimmer::muse_glimmer_sparse_env_enabled());
+        CHECK(shelf::muse_glimmer::muse_glimmer_mcu_env_enabled());
+
+        setenv("SHELF_MUSE_GLIMMER_SPARSE", "0", 1);
+        setenv("SHELF_MUSE_GLIMMER_MCU", "0", 1);
+        const auto off_sp = shelf::muse_glimmer::read_sparse_config_from_env();
+        CHECK(!off_sp.enabled);
+        CHECK(!shelf::muse_glimmer::muse_glimmer_sparse_env_enabled());
         CHECK(!shelf::muse_glimmer::muse_glimmer_mcu_env_enabled());
 
         setenv("SHELF_MUSE_GLIMMER_SPARSE", "1", 1);
-        setenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL", "1", 1);
-        setenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_FINAL_CHUNK", "0", 1);
-        setenv("SHELF_MUSE_GLIMMER_SPARSE_TOPK_MAX", "512", 1);
-        setenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_CHUNK_TOPK", "384", 1);
-        setenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_TILE_TOPK", "192", 1);
         setenv("SHELF_MUSE_GLIMMER_MCU", "1", 1);
         const auto on_sp = shelf::muse_glimmer::read_sparse_config_from_env();
-        CHECK(on_sp.decode_enabled);
-        CHECK(on_sp.prefill_enabled);
-        CHECK(!on_sp.prefill_full_final_chunk);
-        CHECK(on_sp.decode_topk_max_explicit);
-        CHECK(on_sp.decode_topk_max_pages == 512u);
-        CHECK(on_sp.prefill_chunk_topk_explicit);
-        CHECK(on_sp.prefill_chunk_topk_pages == 384u);
-        CHECK(on_sp.prefill_tile_topk_explicit);
-        CHECK(on_sp.prefill_tile_topk_pages == 192u);
+        CHECK(on_sp.enabled);
+        CHECK(shelf::muse_glimmer::muse_glimmer_sparse_env_enabled());
         CHECK(shelf::muse_glimmer::muse_glimmer_mcu_env_enabled());
 
         unsetenv("SHELF_MUSE_GLIMMER_SPARSE");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_FINAL_CHUNK");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_TOPK_MAX");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_CHUNK_TOPK");
-        unsetenv("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_TILE_TOPK");
         unsetenv("SHELF_MUSE_GLIMMER_MCU");
-        unsetenv("SHELF_MUSE_GLIMMER_SPLIT_MCU");
-        CHECK(!shelf::muse_glimmer::muse_glimmer_split_mcu_env_enabled());
-        setenv("SHELF_MUSE_GLIMMER_SPLIT_MCU", "1", 1);
-        CHECK(shelf::muse_glimmer::muse_glimmer_split_mcu_env_enabled());
-        unsetenv("SHELF_MUSE_GLIMMER_SPLIT_MCU");
     }
 
     {
@@ -183,14 +155,8 @@ int main() {
         CHECK(mcu_session.shutdown().ok());
         CHECK(mcu_session.shutdown().ok());
 
-        shelf::muse_glimmer::MuseGlimmerSplitMcuSession split_session;
-        CHECK(split_session.shutdown().ok());
-        CHECK(split_session.shutdown().ok());
-
-        shelf::muse_glimmer::MuseSplitControlState ctrl{};
+        shelf::muse_glimmer::MuseMcuControlState ctrl{};
         CHECK(ctrl.sparse_mode == 1u);
-        CHECK(ctrl.ffn_skip_mode == shelf::muse_glimmer::kSplitFfnSkipOff);
-        CHECK(ctrl.ffn_skip_active == 1u);
     }
 
     std::printf("test_muse_glimmer_direct_contract: PASS\n");

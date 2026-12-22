@@ -71,10 +71,7 @@ std::size_t compute_workspace_bytes(
         std::max(a256(max_quant_mlp), exl3_qkv_multi);
     const std::uint64_t tail_bytes = mo_h_bytes + mo_raw_logits + a256(max_quant_tail);
 
-    const std::uint64_t mk_bytes = a256(std::max(
-        muse_glimmer_megakernel_workspace_bytes(),
-        muse_glimmer_verify_megakernel_workspace_bytes()));
-    return static_cast<std::size_t>(std::max({attn_bytes, mlp_bytes, tail_bytes, mk_bytes}) + 1024u);
+    return static_cast<std::size_t>(std::max({attn_bytes, mlp_bytes, tail_bytes}) + 1024u);
 }
 
 bool muse_glimmer_attention_plan_sig(
@@ -150,7 +147,7 @@ Status run_muse_glimmer_direct(
 
     const MuseGlimmerSparseConfig sparse_cfg = read_sparse_config_from_env();
     const bool sparse_active =
-        (sparse_cfg.prefill_enabled || sparse_cfg.decode_enabled) &&
+        sparse_cfg.enabled &&
         st->num_global_layers > 0u && st->head_dim == 128u;
     if (sparse_active) {
         std::uint32_t kv_num_pages = 0u;
@@ -172,8 +169,7 @@ Status run_muse_glimmer_direct(
                     st->num_attention_heads,
                     st->num_key_value_heads,
                     st->head_dim,
-                    std::max(st->max_batch_rows, rows),
-                    sparse_cfg.use_centroid);
+                    std::max(st->max_batch_rows, rows));
                 if (!s_init.ok()) return s_init;
             }
         }
@@ -186,20 +182,20 @@ Status run_muse_glimmer_direct(
     const std::uint32_t kv = st->kv_features;
     const std::uint32_t f = st->intermediate_size;
 
-    bool mk_executed = false;
-    if (muse_glimmer_split_mcu_env_enabled()) {
+    bool mcu_executed = false;
+    if (muse_glimmer_mcu_env_enabled()) {
         auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
         auto* logits = static_cast<float*>(ctx.external_outputs[1]);
         auto* sampled = static_cast<std::int32_t*>(ctx.external_outputs[2]);
-        bool split_tail_done = false;
-        Status smcu_st = try_muse_glimmer_split_mcu_verify(
+        bool mcu_tail_done = false;
+        Status mcu_st = try_muse_glimmer_mcu(
             *st, token_ids, nullptr, token_hidden, selected, logits, sampled, ctx, stream,
-            mk_executed, split_tail_done);
-        if (!smcu_st.ok()) return smcu_st;
-        if (mk_executed && split_tail_done) return Status::make_ok();
+            mcu_executed, mcu_tail_done);
+        if (!mcu_st.ok()) return mcu_st;
+        if (mcu_executed && mcu_tail_done) return Status::make_ok();
     }
 
-    if (!mk_executed) {
+    if (!mcu_executed) {
         DirectWorkspace::Scope emb_scope(ws);
         auto emb_raw_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
         if (!emb_raw_res.ok()) return emb_raw_res.status();
@@ -215,40 +211,7 @@ Status run_muse_glimmer_direct(
         if (!s.ok()) return s;
     }
 
-    if (!mk_executed && ctx.actual_rows == 1u && ctx.actual_outputs == 1u &&
-        ctx.role == RT::ExecutionRole::Decode &&
-        muse_glimmer_mcu_env_enabled()) {
-        auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
-        auto* logits = static_cast<float*>(ctx.external_outputs[1]);
-        auto* sampled = static_cast<std::int32_t*>(ctx.external_outputs[2]);
-        bool mcu_executed = false;
-        Status mcu_st = try_muse_glimmer_mcu_decode(
-            *st, token_hidden, token_hidden, selected, logits, sampled, ctx, stream, mcu_executed);
-        if (!mcu_st.ok()) return mcu_st;
-        if (mcu_executed) return Status::make_ok();
-    }
-    if (!mk_executed) {
-        DirectWorkspace::Scope mk_scope(ws);
-        const std::size_t mk_need = muse_glimmer_megakernel_workspace_bytes();
-        auto mk_ws = ws.alloc_bytes(mk_need);
-        if (mk_ws.ok()) {
-            Status mk_st = try_muse_glimmer_decode_megakernel(
-                *st, token_hidden, token_hidden, mk_ws.value(), mk_need, ctx, stream, mk_executed);
-            if (!mk_st.ok()) return mk_st;
-        }
-    }
-    if (!mk_executed) {
-        DirectWorkspace::Scope vmk_scope(ws);
-        const std::size_t vmk_need = muse_glimmer_verify_megakernel_workspace_bytes();
-        auto vmk_ws = ws.alloc_bytes(vmk_need);
-        if (vmk_ws.ok()) {
-            Status vmk_st = try_muse_glimmer_verify_megakernel(
-                *st, token_hidden, token_hidden, vmk_ws.value(), vmk_need, ctx, stream, mk_executed);
-            if (!vmk_st.ok()) return vmk_st;
-        }
-    }
-
-    if (!mk_executed) {
+    if (!mcu_executed) {
         const std::uint32_t num_layers = static_cast<std::uint32_t>(st->layers.size());
         const std::uint32_t exl3_scale_stride_bytes = ((h / 128u) * 4u + 15u) & ~15u;
         const std::uint64_t exl3_codes_bytes =
@@ -455,14 +418,14 @@ Status run_muse_glimmer_direct(
 
                 if (sparse_active && l.global_layer_index != UINT32_MAX &&
                     st->sparse_state.initialized()) {
-                    s = launch_muse_quest_minmax_update(
-                        st->sparse_state, sparse_cfg, l.global_layer_index,
+                    s = launch_muse_sparse_metadata_update(
+                        st->sparse_state, l.global_layer_index,
                         k_ready, kv, st->num_key_value_heads, d, ctx, stream);
                     if (!s.ok()) return s;
                 }
 
                 bool sparse_prefill_done = false;
-                if (sparse_active && sparse_cfg.prefill_enabled &&
+                if (sparse_active &&
                     l.global_layer_index != UINT32_MAX && st->sparse_state.initialized()) {
                     s = try_muse_glimmer_sparse_prefill(
                         st->sparse_state, sparse_cfg, i, l.global_layer_index,
@@ -857,10 +820,6 @@ Result<DirectBuildResult> build_direct_forward(
     state->final_norm_param = add_param(w.final_norm);
     state->lm_head_weight = add_weight(w.lm_head);
     state->workspace_bytes = compute_workspace_bytes(*state, out.weights, max_batch_rows, max_output_rows);
-    Status pre_st = preinit_muse_glimmer_decode_megakernel(*state, out.weights, out.parameters);
-    if (!pre_st.ok()) return pre_st;
-    Status pre_vst = preinit_muse_glimmer_verify_megakernel(*state, out.weights, out.parameters);
-    if (!pre_vst.ok()) return pre_vst;
 
     out.hooks.run = &run_muse_glimmer_direct;
     out.hooks.attention_plan_sig = &muse_glimmer_attention_plan_sig;

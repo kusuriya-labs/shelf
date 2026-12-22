@@ -1,8 +1,7 @@
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
-#include <shelf/models/muse_glimmer/kernels/split_mcu_abi.h>
+#include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
-#include <shelf/models/muse_glimmer/model/split_mcu_verify.h>
 
 #include <span>
 
@@ -11,23 +10,13 @@ namespace {
 
 bool muse_glimmer_mcu_resident_eligible(
     const ::shelf::execution::HostExecutionContext& ctx) {
-    if (muse_glimmer_split_mcu_env_enabled() &&
-        (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
-         ctx.role == ::shelf::runtime::ExecutionRole::Verify) &&
-        ctx.actual_rows >= 1u && ctx.actual_rows <= kSplitMaxRows &&
-        ctx.num_requests == 1u &&
-        ctx.num_prefill_requests == 0u &&
-        ctx.mm_embed_count == 0u &&
-        !ctx.value_trace) {
-        return true;
-    }
     return muse_glimmer_mcu_env_enabled() &&
-           ctx.role == ::shelf::runtime::ExecutionRole::Decode &&
-           ctx.actual_rows == 1u &&
+           (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
+            ctx.role == ::shelf::runtime::ExecutionRole::Verify) &&
+           ctx.actual_rows >= 1u && ctx.actual_rows <= kMuseMcuMaxRows &&
            ctx.num_requests == 1u &&
-           ctx.actual_outputs == 1u &&
-           ctx.actual_stochastic_outputs == 0u &&
-           !ctx.has_presence_penalty &&
+           ctx.num_prefill_requests == 0u &&
+           ctx.mm_embed_count == 0u &&
            !ctx.value_trace;
 }
 
@@ -71,10 +60,18 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.kv.head_dim = static_cast<std::uint32_t>(config.head_dim);
     resolved.kv.kv_heads = static_cast<std::uint32_t>(config.num_key_value_heads);
     resolved.kv.num_attention_layers = static_cast<std::uint32_t>(config.num_hidden_layers);
+    const bool mcu_shape_ok =
+        config.hidden_size == kMuseMcuHidden &&
+        config.intermediate_size == kMuseMcuInter &&
+        config.num_attention_heads == kMuseMcuQHeads &&
+        config.num_key_value_heads == kMuseMcuKvHeads &&
+        config.head_dim == kMuseMcuHeadDim;
     resolved.direct_forward = std::move(direct.value().hooks);
-    resolved.custom_decode.resident_eligible = &muse_glimmer_mcu_resident_eligible;
+    if (mcu_shape_ok) {
+        resolved.custom_decode.resident_eligible = &muse_glimmer_mcu_resident_eligible;
+    }
     resolved.gdn_key_heads = 0u;
-    resolved.default_verify_graph_cache = !muse_glimmer_split_mcu_env_enabled();
+    resolved.default_verify_graph_cache = !(mcu_shape_ok && muse_glimmer_mcu_env_enabled());
     resolved.stop_tokens = config.stop_tokens;
     return definition;
 }

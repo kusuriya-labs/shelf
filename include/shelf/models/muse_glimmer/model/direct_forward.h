@@ -1,12 +1,9 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/models/muse_glimmer/kernels/megakernel.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
-#include <shelf/models/muse_glimmer/kernels/verify_megakernel.h>
 #include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
-#include <shelf/models/muse_glimmer/model/split_mcu_verify.h>
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/rope_profile.h>
@@ -61,10 +58,7 @@ struct DirectModelState {
     std::vector<std::uint32_t> hidden_taps;
     std::vector<DirectLayerSlots> layers;
     mutable MuseGlimmerSparseState sparse_state;
-    mutable MuseGlimmerMegakernelState megakernel_state;
-    mutable MuseGlimmerMegakernelState verify_megakernel_state;
     mutable MuseGlimmerMcuSession mcu_session;
-    mutable MuseGlimmerSplitMcuSession split_mcu_session;
 };
 
 struct DirectBuildResult {

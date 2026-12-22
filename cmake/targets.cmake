@@ -808,10 +808,7 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/model/direct_forward.hip
     src/shelf/models/muse_glimmer/model/executor_definition.cpp
     src/shelf/models/muse_glimmer/model/mcu_decode.hip
-    src/shelf/models/muse_glimmer/model/split_mcu_verify.hip
     src/shelf/models/muse_glimmer/model/mcu_worker_images.cpp
-    src/shelf/models/muse_glimmer/kernels/decode_megakernel.hip
-    src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip
     src/shelf/models/muse_glimmer/kernels/sparse_attention.hip
     src/shelf/models/muse_glimmer/weights/model_weights.cpp
     src/shelf/models/muse_glimmer/vision/vision_weights.cpp
@@ -844,17 +841,6 @@ shelf_embed_gpu_mcu_worker_hsaco(
     src/shelf/models/muse_glimmer/kernels/mcu_workers.hip
     shelf_models
     "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/mcu_abi.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/exl3_sdot4_device.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
-)
-shelf_embed_gpu_mcu_worker_hsaco(
-    muse_glimmer_split_mcu
-    src/shelf/models/muse_glimmer/kernels/split_mcu_workers.hip
-    shelf_models
-    "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/split_mcu_abi.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/megakernel.h"
-    "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/verify_megakernel.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/models/muse_glimmer/kernels/exl3_sdot4_device.h"
     "${CMAKE_SOURCE_DIR}/include/shelf/kernels/fused/detail/rotg4_encode.h"
 )

@@ -5,6 +5,5 @@
 namespace shelf::muse_glimmer {
 
 ::shelf::runtime::gpu_mcu::GpuMcuWorkerImage gpu_mcu_muse_glimmer_image() noexcept;
-::shelf::runtime::gpu_mcu::GpuMcuWorkerImage gpu_mcu_muse_glimmer_split_image() noexcept;
 
 }

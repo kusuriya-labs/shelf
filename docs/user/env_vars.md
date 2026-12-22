@@ -31,6 +31,8 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 | `SHELF_QWEN4_35B_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の融合 Megakernel 経路全体を無効化する |
 | `SHELF_FLASHNEXT_MEGAKERNEL` | `1` | runtime | `0` で Qwen3.8-Flash-Next の永続 Megakernel 経路全体を無効化する |
 | `SHELF_QWEN35_MEGAKERNEL` | `1` | runtime | `0` で Qwen3.5 Dense（Qwen3.8-27B 等）の単一 GPU 永続 Megakernel 経路全体を無効化する |
+| `SHELF_MUSE_GLIMMER_MCU` | `1` | compute / server / runtime | `0` で MuseGlimmer 1.5 の GPU-MCU 実行経路（Decode `M=1`・DFlash2 chain / Tree Verify `M=1..16`・Greedy / Sampled）を無効化し通常 HIP Graph 経路へ切り替える |
+| `SHELF_MUSE_GLIMMER_SPARSE` | `1` | compute / server / runtime | `0` で MuseGlimmer 1.5 の長文向け Centroid+$r$ Sparse Attention（Prefill 8K+・MCU 時 Decode/Verify 4K+・GPU 内自動 REWIND 救済）を無効化し Full Attention へ切り替える |
 | `SHELF_TP_TRANSPORT` | `auto` | compute / server / bench | TP 通信方式。`host` で全方向ホスト経由、`auto`（未設定）で P2P 検査済み peer 転送を使う |
 | `SHELF_KV_HOST_ALLOW_OVERCOMMIT` | `0` | runtime | `1` で RotG4 L2 ホスト KV 確保時のホスト RAM 余裕チェック（`max(4 GiB, 10%)`）を無効化する |
 | `SHELF_MOE_CPU_THREADS` | `64` | runtime | `--moe-cpu` 有効時の CPU エキスパート実行スレッド数（1〜128、利用可能 CPU 数が上限） |

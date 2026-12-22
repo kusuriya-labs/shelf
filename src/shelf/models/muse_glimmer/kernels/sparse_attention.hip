@@ -26,121 +26,12 @@ bool parse_env_bool(const char* name, bool def_val) noexcept {
            std::strcmp(v, "on") == 0;
 }
 
-std::uint32_t parse_env_u32(const char* name, std::uint32_t def_val) noexcept {
-    const char* v = std::getenv(name);
-    if (v == nullptr || v[0] == '\0') return def_val;
-    char* end = nullptr;
-    const unsigned long val = std::strtoul(v, &end, 10);
-    if (end == v || *end != '\0') return def_val;
-    return static_cast<std::uint32_t>(val);
-}
-
-std::uint32_t parse_env_u32_opt(const char* name, std::uint32_t def_val, bool& is_explicit) noexcept {
-    is_explicit = false;
-    const char* v = std::getenv(name);
-    if (v == nullptr || v[0] == '\0') return def_val;
-    char* end = nullptr;
-    const unsigned long val = std::strtoul(v, &end, 10);
-    if (end == v || *end != '\0') return def_val;
-    is_explicit = true;
-    return static_cast<std::uint32_t>(val);
-}
-
-float parse_env_f32(const char* name, float def_val) noexcept {
-    const char* v = std::getenv(name);
-    if (v == nullptr || v[0] == '\0') return def_val;
-    char* end = nullptr;
-    const float val = std::strtof(v, &end);
-    if (end == v || *end != '\0' || !std::isfinite(val)) return def_val;
-    return val;
-}
-
 __device__ __forceinline__ float bf16_load_f32(bf16_t v) {
     return __bfloat162float(__ushort_as_bfloat16(v.data));
 }
 
 __device__ __forceinline__ bf16_t f32_store_bf16(float v) {
     return bf16_t{__bfloat16_as_ushort(__float2bfloat16(v))};
-}
-
-__global__ __launch_bounds__(32u)
-void muse_quest_minmax_update_kernel(
-    const bf16_t* k_ready,
-    std::uint32_t k_row_stride,
-    const std::uint32_t* row_sequence_slots,
-    const std::uint32_t* row_positions,
-    const std::uint32_t* block_tables,
-    std::uint32_t block_table_stride,
-    std::uint32_t max_sequences,
-    std::uint32_t rows,
-    std::uint32_t kv_heads,
-    std::uint32_t kv_num_pages,
-    std::uint32_t global_layer_idx,
-    bf16_t* k_min,
-    bf16_t* k_max) {
-    const std::uint32_t row = blockIdx.x;
-    const std::uint32_t kv_head = blockIdx.y;
-    if (row >= rows || kv_head >= kv_heads) return;
-
-    const std::uint32_t slot = row_sequence_slots[row];
-    if (slot >= max_sequences) return;
-    const std::uint32_t pos = row_positions[row];
-    const std::uint32_t lp = pos / kPageTokens;
-    if (lp >= block_table_stride) return;
-
-    if (row > 0u) {
-        const std::uint32_t prev_slot = row_sequence_slots[row - 1u];
-        const std::uint32_t prev_lp = row_positions[row - 1u] / kPageTokens;
-        if (prev_slot == slot && prev_lp == lp) return;
-    }
-
-    const std::uint32_t phys = block_tables[static_cast<std::size_t>(slot) * block_table_stride + lp];
-    if (phys >= kv_num_pages) return;
-
-    std::uint32_t end_row = row + 1u;
-    while (end_row < rows && (end_row - row) < kPageTokens) {
-        if (row_sequence_slots[end_row] != slot) break;
-        if ((row_positions[end_row] / kPageTokens) != lp) break;
-        ++end_row;
-    }
-
-    const std::uint32_t lane = threadIdx.x;
-    const std::uint32_t d0 = lane * 4u;
-    const std::size_t dst_off =
-        ((static_cast<std::size_t>(global_layer_idx) * kv_num_pages + phys) * kv_heads + kv_head) *
-            kHeadDim +
-        d0;
-
-    float mn[4];
-    float mx[4];
-    const bool page_start = (pos % kPageTokens) == 0u;
-    if (page_start) {
-        mn[0] = FLT_MAX; mn[1] = FLT_MAX; mn[2] = FLT_MAX; mn[3] = FLT_MAX;
-        mx[0] = -FLT_MAX; mx[1] = -FLT_MAX; mx[2] = -FLT_MAX; mx[3] = -FLT_MAX;
-    } else {
-        #pragma unroll
-        for (std::uint32_t e = 0u; e < 4u; ++e) {
-            mn[e] = bf16_load_f32(k_min[dst_off + e]);
-            mx[e] = bf16_load_f32(k_max[dst_off + e]);
-        }
-    }
-
-    for (std::uint32_t r = row; r < end_row; ++r) {
-        const std::size_t src_off =
-            static_cast<std::size_t>(r) * k_row_stride + static_cast<std::size_t>(kv_head) * kHeadDim + d0;
-        #pragma unroll
-        for (std::uint32_t e = 0u; e < 4u; ++e) {
-            const float val = bf16_load_f32(k_ready[src_off + e]);
-            mn[e] = fminf(mn[e], val);
-            mx[e] = fmaxf(mx[e], val);
-        }
-    }
-
-    #pragma unroll
-    for (std::uint32_t e = 0u; e < 4u; ++e) {
-        k_min[dst_off + e] = f32_store_bf16(mn[e]);
-        k_max[dst_off + e] = f32_store_bf16(mx[e]);
-    }
 }
 
 __global__ __launch_bounds__(32u)
@@ -369,109 +260,6 @@ void muse_centroid_prefill_score_kernel(
             const float upper_b = dot + kSqrtHeadDim * rk + rq * km_norm;
             const float upper = fminf(fminf(upper_a, upper_b), static_cast<float>(kHeadDim));
             best_score = fmaxf(best_score, upper);
-        }
-    }
-
-    if (lane == 0u) {
-        tile_scores[static_cast<std::size_t>(tile) * score_stride + lp] = best_score;
-    }
-}
-
-__global__ __launch_bounds__(128u)
-void muse_quest_prefill_qbounds_kernel(
-    const bf16_t* q_ready,
-    std::uint32_t q_row_stride,
-    std::uint32_t rows,
-    std::uint32_t q_heads,
-    bf16_t* tile_q_min,
-    bf16_t* tile_q_max) {
-    const std::uint32_t tile = blockIdx.x;
-    const std::uint32_t qh = blockIdx.y;
-    const std::uint32_t d = threadIdx.x;
-    const std::uint32_t row0 = tile * kPrefillTileRows;
-    if (row0 >= rows || qh >= q_heads || d >= kHeadDim) return;
-
-    const std::uint32_t r_end = min(rows, row0 + kPrefillTileRows);
-    float mn = FLT_MAX;
-    float mx = -FLT_MAX;
-    for (std::uint32_t r = row0; r < r_end; ++r) {
-        const float v = bf16_load_f32(
-            q_ready[static_cast<std::size_t>(r) * q_row_stride + static_cast<std::size_t>(qh) * kHeadDim + d]);
-        mn = fminf(mn, v);
-        mx = fmaxf(mx, v);
-    }
-    const std::size_t out_off =
-        (static_cast<std::size_t>(tile) * q_heads + qh) * kHeadDim + d;
-    tile_q_min[out_off] = f32_store_bf16(mn);
-    tile_q_max[out_off] = f32_store_bf16(mx);
-}
-
-__global__ __launch_bounds__(128u)
-void muse_quest_prefill_score_kernel(
-    const bf16_t* tile_q_min,
-    const bf16_t* tile_q_max,
-    const bf16_t* k_min,
-    const bf16_t* k_max,
-    const std::uint32_t* row_sequence_slots,
-    const std::uint32_t* block_tables,
-    std::uint32_t block_table_stride,
-    std::uint32_t max_sequences,
-    std::uint32_t kv_num_pages,
-    std::uint32_t global_layer_idx,
-    std::uint32_t num_tiles,
-    std::uint32_t q_heads,
-    std::uint32_t kv_heads,
-    std::uint32_t sink_pages,
-    std::uint32_t far_end_page,
-    std::uint32_t score_stride,
-    float* tile_scores) {
-    const std::uint32_t tile = blockIdx.x;
-    const std::uint32_t warp = threadIdx.x >> 5u;
-    const std::uint32_t lane = threadIdx.x & 31u;
-    const std::uint32_t lp = sink_pages + blockIdx.y * 4u + warp;
-    if (tile >= num_tiles || lp >= far_end_page) return;
-
-    const std::uint32_t slot = row_sequence_slots[0];
-    if (slot >= max_sequences || lp >= block_table_stride) return;
-    const std::uint32_t phys = block_tables[static_cast<std::size_t>(slot) * block_table_stride + lp];
-    if (phys >= kv_num_pages) {
-        if (lane == 0u) tile_scores[static_cast<std::size_t>(tile) * score_stride + lp] = -FLT_MAX;
-        return;
-    }
-
-    const std::uint32_t q_per_kv = q_heads / kv_heads;
-    const std::uint32_t d0 = lane * 4u;
-    float best_score = -FLT_MAX;
-
-    for (std::uint32_t kvh = 0u; kvh < kv_heads; ++kvh) {
-        const std::size_t k_off =
-            ((static_cast<std::size_t>(global_layer_idx) * kv_num_pages + phys) * kv_heads + kvh) *
-                kHeadDim +
-            d0;
-        float kmn[4];
-        float kmx[4];
-        #pragma unroll
-        for (std::uint32_t e = 0u; e < 4u; ++e) {
-            kmn[e] = bf16_load_f32(k_min[k_off + e]);
-            kmx[e] = bf16_load_f32(k_max[k_off + e]);
-        }
-        const std::uint32_t qh_base = kvh * q_per_kv;
-        for (std::uint32_t g = 0u; g < q_per_kv; ++g) {
-            const std::size_t q_off =
-                (static_cast<std::size_t>(tile) * q_heads + (qh_base + g)) * kHeadDim + d0;
-            float acc = 0.0f;
-            #pragma unroll
-            for (std::uint32_t e = 0u; e < 4u; ++e) {
-                const float qmn = bf16_load_f32(tile_q_min[q_off + e]);
-                const float qmx = bf16_load_f32(tile_q_max[q_off + e]);
-                const float p0 = qmn * kmn[e];
-                const float p1 = qmn * kmx[e];
-                const float p2 = qmx * kmn[e];
-                const float p3 = qmx * kmx[e];
-                acc += fmaxf(fmaxf(p0, p1), fmaxf(p2, p3));
-            }
-            const float sum = shelf::kernel::device::wave32_sum(acc);
-            best_score = fmaxf(best_score, sum);
         }
     }
 
@@ -781,29 +569,13 @@ void free_dev(T*& ptr, hipError_t& first_err) noexcept {
 
 }
 
+bool muse_glimmer_sparse_env_enabled() noexcept {
+    return parse_env_bool("SHELF_MUSE_GLIMMER_SPARSE", true);
+}
+
 MuseGlimmerSparseConfig read_sparse_config_from_env() noexcept {
     MuseGlimmerSparseConfig c{};
-    c.prefill_enabled = parse_env_bool("SHELF_MUSE_GLIMMER_SPARSE_PREFILL", false);
-    c.decode_enabled = parse_env_bool("SHELF_MUSE_GLIMMER_SPARSE", false);
-    c.prefill_all_pages = parse_env_bool("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_ALL_PAGES", false);
-    const char* metric = std::getenv("SHELF_MUSE_GLIMMER_SPARSE_METRIC");
-    c.use_centroid = (metric == nullptr || std::strcmp(metric, "quest") != 0);
-    c.top_p_eps = parse_env_f32("SHELF_MUSE_GLIMMER_SPARSE_TOP_P_EPS", 0.01f);
-    c.prefill_min_context = parse_env_u32("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_MIN_CTX", 8192u);
-    c.prefill_sink_pages = parse_env_u32("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_SINK_PAGES", 4u);
-    c.prefill_local_pages = parse_env_u32("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_LOCAL_PAGES", 64u);
-    c.prefill_chunk_topk_pages = parse_env_u32_opt(
-        "SHELF_MUSE_GLIMMER_SPARSE_PREFILL_CHUNK_TOPK", 256u, c.prefill_chunk_topk_explicit);
-    c.prefill_tile_topk_pages = parse_env_u32_opt(
-        "SHELF_MUSE_GLIMMER_SPARSE_PREFILL_TILE_TOPK", 128u, c.prefill_tile_topk_explicit);
-    c.prefill_full_final_chunk = parse_env_bool("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_FINAL_CHUNK", true);
-    c.prefill_full_tail_tokens = parse_env_u32("SHELF_MUSE_GLIMMER_SPARSE_PREFILL_FULL_TAIL", 0u);
-    c.decode_min_context = parse_env_u32("SHELF_MUSE_GLIMMER_SPARSE_MIN_CTX", 4096u);
-    c.decode_sink_pages = parse_env_u32("SHELF_MUSE_GLIMMER_SPARSE_SINK_PAGES", 4u);
-    c.decode_local_pages = parse_env_u32("SHELF_MUSE_GLIMMER_SPARSE_LOCAL_PAGES", 64u);
-    c.decode_topk_min_pages = parse_env_u32("SHELF_MUSE_GLIMMER_SPARSE_TOPK_MIN", 32u);
-    c.decode_topk_max_pages = parse_env_u32_opt(
-        "SHELF_MUSE_GLIMMER_SPARSE_TOPK_MAX", 256u, c.decode_topk_max_explicit);
+    c.enabled = muse_glimmer_sparse_env_enabled();
     return c;
 }
 
@@ -819,13 +591,9 @@ Status MuseGlimmerSparseState::shutdown() noexcept {
     free_dev(chunk_scores_, first_err);
     free_dev(tile_scores_, first_err);
     free_dev(tile_q_radius_, first_err);
-    free_dev(tile_q_max_, first_err);
-    free_dev(tile_q_min_, first_err);
+    free_dev(tile_q_centroid_, first_err);
     free_dev(k_radius_, first_err);
     free_dev(k_centroid_, first_err);
-    free_dev(k_max_, first_err);
-    free_dev(k_min_, first_err);
-    use_centroid_ = true;
     num_global_layers_ = 0u;
     kv_num_pages_ = 0u;
     max_logical_pages_ = 0u;
@@ -848,8 +616,7 @@ Status MuseGlimmerSparseState::ensure_initialized(
     std::uint32_t q_heads,
     std::uint32_t kv_heads,
     std::uint32_t head_dim,
-    std::uint32_t max_prefill_rows,
-    bool use_centroid) noexcept {
+    std::uint32_t max_prefill_rows) noexcept {
     if (num_global_layers == 0u || kv_num_pages == 0u || max_logical_pages == 0u ||
         q_heads == 0u || kv_heads == 0u || head_dim != kHeadDim) {
         return Status::invalid_argument("muse_glimmer sparse: invalid geometry", __FILE__, __LINE__);
@@ -857,7 +624,6 @@ Status MuseGlimmerSparseState::ensure_initialized(
     const std::uint32_t need_tiles = std::max<std::uint32_t>(1u, (max_prefill_rows + kPrefillTileRows - 1u) / kPrefillTileRows);
     const std::uint32_t need_words = (max_logical_pages + 31u) / 32u;
     if (initialized() &&
-        use_centroid_ == use_centroid &&
         num_global_layers_ == num_global_layers &&
         kv_num_pages_ >= kv_num_pages &&
         max_logical_pages_ >= max_logical_pages &&
@@ -881,18 +647,10 @@ Status MuseGlimmerSparseState::ensure_initialized(
     const std::size_t bits_elems =
         static_cast<std::size_t>(need_tiles) * need_words;
 
-    hipError_t err = hipSuccess;
-    if (use_centroid) {
-        err = alloc_dev(k_centroid_, kv_elems);
-        if (err == hipSuccess) err = alloc_dev(k_radius_, kv_head_count);
-        if (err == hipSuccess) err = alloc_dev(tile_q_min_, q_tile_elems);
-        if (err == hipSuccess) err = alloc_dev(tile_q_radius_, q_tile_heads);
-    } else {
-        err = alloc_dev(k_min_, kv_elems);
-        if (err == hipSuccess) err = alloc_dev(k_max_, kv_elems);
-        if (err == hipSuccess) err = alloc_dev(tile_q_min_, q_tile_elems);
-        if (err == hipSuccess) err = alloc_dev(tile_q_max_, q_tile_elems);
-    }
+    hipError_t err = alloc_dev(k_centroid_, kv_elems);
+    if (err == hipSuccess) err = alloc_dev(k_radius_, kv_head_count);
+    if (err == hipSuccess) err = alloc_dev(tile_q_centroid_, q_tile_elems);
+    if (err == hipSuccess) err = alloc_dev(tile_q_radius_, q_tile_heads);
     if (err == hipSuccess) err = alloc_dev(tile_scores_, score_elems);
     if (err == hipSuccess) err = alloc_dev(chunk_scores_, max_logical_pages);
     if (err == hipSuccess) err = alloc_dev(chunk_selected_pages_, max_logical_pages);
@@ -903,7 +661,6 @@ Status MuseGlimmerSparseState::ensure_initialized(
         return Status::hip_error("muse_glimmer sparse alloc", hipGetErrorString(err), __FILE__, __LINE__);
     }
 
-    use_centroid_ = use_centroid;
     num_global_layers_ = num_global_layers;
     kv_num_pages_ = kv_num_pages;
     max_logical_pages_ = max_logical_pages;
@@ -915,9 +672,8 @@ Status MuseGlimmerSparseState::ensure_initialized(
     return Status::make_ok();
 }
 
-Status launch_muse_quest_minmax_update(
+Status launch_muse_sparse_metadata_update(
     MuseGlimmerSparseState& state,
-    const MuseGlimmerSparseConfig& cfg,
     std::uint32_t global_layer_idx,
     const bf16_t* k_ready,
     std::uint32_t k_row_stride,
@@ -935,37 +691,20 @@ Status launch_muse_quest_minmax_update(
     }
 
     const dim3 grid(ctx.actual_rows, kv_heads);
-    if (cfg.use_centroid && state.use_centroid()) {
-        muse_centroid_update_kernel<<<grid, 32u, 0, stream>>>(
-            k_ready,
-            k_row_stride,
-            ctx.row_sequence_slots,
-            ctx.row_positions,
-            ctx.model_state.block_table.block_tables,
-            ctx.model_state.block_table.block_table_stride,
-            ctx.model_state.block_table.max_sequences,
-            ctx.actual_rows,
-            kv_heads,
-            state.kv_num_pages(),
-            global_layer_idx,
-            state.k_centroid(),
-            state.k_radius());
-    } else {
-        muse_quest_minmax_update_kernel<<<grid, 32u, 0, stream>>>(
-            k_ready,
-            k_row_stride,
-            ctx.row_sequence_slots,
-            ctx.row_positions,
-            ctx.model_state.block_table.block_tables,
-            ctx.model_state.block_table.block_table_stride,
-            ctx.model_state.block_table.max_sequences,
-            ctx.actual_rows,
-            kv_heads,
-            state.kv_num_pages(),
-            global_layer_idx,
-            state.k_min(),
-            state.k_max());
-    }
+    muse_centroid_update_kernel<<<grid, 32u, 0, stream>>>(
+        k_ready,
+        k_row_stride,
+        ctx.row_sequence_slots,
+        ctx.row_positions,
+        ctx.model_state.block_table.block_tables,
+        ctx.model_state.block_table.block_table_stride,
+        ctx.model_state.block_table.max_sequences,
+        ctx.actual_rows,
+        kv_heads,
+        state.kv_num_pages(),
+        global_layer_idx,
+        state.k_centroid(),
+        state.k_radius());
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
         return Status::hip_error("muse_sparse_metadata_update_kernel", hipGetErrorString(err),
@@ -991,7 +730,7 @@ Status try_muse_glimmer_sparse_prefill(
     hipStream_t stream,
     bool& executed) {
     executed = false;
-    if (!cfg.prefill_enabled || !state.initialized()) return Status::make_ok();
+    if (!cfg.enabled || !state.initialized()) return Status::make_ok();
     if (head_dim != kHeadDim || ctx.actual_rows < 64u ||
         ctx.staged_request_count != 1u || ctx.num_prefill_requests != 1u ||
         ctx.spec.tree_anc_offsets != nullptr || ctx.tp_active) {
@@ -1004,12 +743,7 @@ Status try_muse_glimmer_sparse_prefill(
     const std::uint32_t min_vis =
         ctx.spec.min_visible_tokens > 0u ? ctx.spec.min_visible_tokens : 1u;
     if (visible_max <= cfg.prefill_min_context) return Status::make_ok();
-    if (!cfg.prefill_all_pages && cfg.prefill_full_final_chunk &&
-        (ctx.actual_outputs > 0u || req.compute_logits != 0u)) {
-        return Status::make_ok();
-    }
-    if (!cfg.prefill_all_pages && cfg.prefill_full_tail_tokens > 0u &&
-        ctx.actual_rows <= cfg.prefill_full_tail_tokens) {
+    if (ctx.actual_outputs > 0u || req.compute_logits != 0u) {
         return Status::make_ok();
     }
 
@@ -1035,91 +769,51 @@ Status try_muse_glimmer_sparse_prefill(
     const std::uint32_t sink_pages = std::min(cfg.prefill_sink_pages, total_vis_pages);
     const std::uint32_t far_pages =
         local_begin_chunk > sink_pages ? (local_begin_chunk - sink_pages) : 0u;
-    const std::uint32_t dyn_chunk_topk = cfg.prefill_chunk_topk_explicit
-        ? cfg.prefill_chunk_topk_pages
-        : std::clamp(far_pages / 32u, cfg.prefill_chunk_topk_pages, 1024u);
-    const std::uint32_t dyn_tile_topk = cfg.prefill_tile_topk_explicit
-        ? cfg.prefill_tile_topk_pages
-        : std::clamp(far_pages / 64u, cfg.prefill_tile_topk_pages, 512u);
-    const std::uint32_t chunk_topk = cfg.prefill_all_pages ? total_vis_pages : dyn_chunk_topk;
-    const std::uint32_t tile_topk = cfg.prefill_all_pages ? total_vis_pages : dyn_tile_topk;
+    const std::uint32_t chunk_topk =
+        std::clamp(far_pages / 32u, cfg.prefill_chunk_topk_pages, 1024u);
+    const std::uint32_t tile_topk =
+        std::clamp(far_pages / 64u, cfg.prefill_tile_topk_pages, 512u);
     const std::uint32_t protected_pages =
         sink_pages + (total_vis_pages > local_begin_chunk ? (total_vis_pages - local_begin_chunk) : 0u);
-    const std::uint32_t max_selected_pages = cfg.prefill_all_pages
-        ? total_vis_pages
-        : std::min(total_vis_pages, protected_pages + std::min(far_pages, chunk_topk));
+    const std::uint32_t max_selected_pages =
+        std::min(total_vis_pages, protected_pages + std::min(far_pages, chunk_topk));
     const std::uint32_t compact_words = (max_selected_pages + 31u) / 32u;
     if (compact_words == 0u || compact_words > state.max_compact_words()) {
         return Status::make_ok();
     }
 
-    if (!cfg.prefill_all_pages && far_pages > chunk_topk) {
+    if (far_pages > chunk_topk) {
         const std::uint32_t far_groups = (far_pages + 3u) / 4u;
-        if (cfg.use_centroid && state.use_centroid()) {
-            muse_centroid_prefill_qbounds_kernel<<<dim3(num_tiles, q_heads), kHeadDim, 0, stream>>>(
-                q_ready, q_row_stride, ctx.actual_rows, q_heads,
-                state.tile_q_min(), state.tile_q_radius());
-            const hipError_t err_q = hipGetLastError();
-            if (err_q != hipSuccess) {
-                return Status::hip_error("muse_centroid_prefill_qbounds_kernel", hipGetErrorString(err_q),
-                                         __FILE__, __LINE__);
-            }
-            muse_centroid_prefill_score_kernel<<<dim3(num_tiles, far_groups), 128u, 0, stream>>>(
-                state.tile_q_min(),
-                state.tile_q_radius(),
-                state.k_centroid(),
-                state.k_radius(),
-                ctx.row_sequence_slots,
-                ctx.model_state.block_table.block_tables,
-                ctx.model_state.block_table.block_table_stride,
-                ctx.model_state.block_table.max_sequences,
-                state.kv_num_pages(),
-                global_layer_idx,
-                num_tiles,
-                q_heads,
-                kv_heads,
-                sink_pages,
-                local_begin_chunk,
-                state.max_logical_pages(),
-                state.tile_scores());
-            const hipError_t err_sc = hipGetLastError();
-            if (err_sc != hipSuccess) {
-                return Status::hip_error("muse_centroid_prefill_score_kernel", hipGetErrorString(err_sc),
-                                         __FILE__, __LINE__);
-            }
-        } else {
-            muse_quest_prefill_qbounds_kernel<<<dim3(num_tiles, q_heads), kHeadDim, 0, stream>>>(
-                q_ready, q_row_stride, ctx.actual_rows, q_heads,
-                state.tile_q_min(), state.tile_q_max());
-            const hipError_t err_q = hipGetLastError();
-            if (err_q != hipSuccess) {
-                return Status::hip_error("muse_quest_prefill_qbounds_kernel", hipGetErrorString(err_q),
-                                         __FILE__, __LINE__);
-            }
-
-            muse_quest_prefill_score_kernel<<<dim3(num_tiles, far_groups), 128u, 0, stream>>>(
-                state.tile_q_min(),
-                state.tile_q_max(),
-                state.k_min(),
-                state.k_max(),
-                ctx.row_sequence_slots,
-                ctx.model_state.block_table.block_tables,
-                ctx.model_state.block_table.block_table_stride,
-                ctx.model_state.block_table.max_sequences,
-                state.kv_num_pages(),
-                global_layer_idx,
-                num_tiles,
-                q_heads,
-                kv_heads,
-                sink_pages,
-                local_begin_chunk,
-                state.max_logical_pages(),
-                state.tile_scores());
-            const hipError_t err_sc = hipGetLastError();
-            if (err_sc != hipSuccess) {
-                return Status::hip_error("muse_quest_prefill_score_kernel", hipGetErrorString(err_sc),
-                                         __FILE__, __LINE__);
-            }
+        muse_centroid_prefill_qbounds_kernel<<<dim3(num_tiles, q_heads), kHeadDim, 0, stream>>>(
+            q_ready, q_row_stride, ctx.actual_rows, q_heads,
+            state.tile_q_centroid(), state.tile_q_radius());
+        const hipError_t err_q = hipGetLastError();
+        if (err_q != hipSuccess) {
+            return Status::hip_error("muse_centroid_prefill_qbounds_kernel", hipGetErrorString(err_q),
+                                     __FILE__, __LINE__);
+        }
+        muse_centroid_prefill_score_kernel<<<dim3(num_tiles, far_groups), 128u, 0, stream>>>(
+            state.tile_q_centroid(),
+            state.tile_q_radius(),
+            state.k_centroid(),
+            state.k_radius(),
+            ctx.row_sequence_slots,
+            ctx.model_state.block_table.block_tables,
+            ctx.model_state.block_table.block_table_stride,
+            ctx.model_state.block_table.max_sequences,
+            state.kv_num_pages(),
+            global_layer_idx,
+            num_tiles,
+            q_heads,
+            kv_heads,
+            sink_pages,
+            local_begin_chunk,
+            state.max_logical_pages(),
+            state.tile_scores());
+        const hipError_t err_sc = hipGetLastError();
+        if (err_sc != hipSuccess) {
+            return Status::hip_error("muse_centroid_prefill_score_kernel", hipGetErrorString(err_sc),
+                                     __FILE__, __LINE__);
         }
     }
 
@@ -1131,7 +825,7 @@ Status try_muse_glimmer_sparse_prefill(
         sink_pages,
         local_begin_chunk,
         chunk_topk,
-        cfg.prefill_all_pages ? 1u : 0u,
+        0u,
         state.chunk_scores(),
         state.chunk_selected_pages(),
         state.d_chunk_active_k());
@@ -1151,7 +845,7 @@ Status try_muse_glimmer_sparse_prefill(
         sink_pages,
         cfg.prefill_local_pages,
         tile_topk,
-        cfg.prefill_all_pages ? 1u : 0u,
+        0u,
         compact_words,
         state.tile_compact_bits());
     const hipError_t err_bits = hipGetLastError();
