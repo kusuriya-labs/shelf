@@ -39,29 +39,24 @@ constexpr std::uint16_t kVarGemm5Gate = 2u;
 constexpr std::uint16_t kVarQkvRotAppendK5 = 3u;
 constexpr std::uint16_t kVarQkvRotAppendK4 = 4u;
 constexpr std::uint16_t kVarQkvRotAppendBf16 = 5u;
-constexpr std::uint16_t kVarSparseProtK5 = 6u;
-constexpr std::uint16_t kVarSparseProtK4 = 7u;
-constexpr std::uint16_t kVarSparseProtBf16 = 8u;
-constexpr std::uint16_t kVarSparseScore = 9u;
-constexpr std::uint16_t kVarSparseSelect = 10u;
-constexpr std::uint16_t kVarAttnSplitK5 = 11u;
-constexpr std::uint16_t kVarAttnSplitK4 = 12u;
-constexpr std::uint16_t kVarAttnSplitBf16 = 13u;
-constexpr std::uint16_t kVarAttnReduceGateQ = 14u;
-constexpr std::uint16_t kVarGemm5O = 15u;
-constexpr std::uint16_t kVarPostAttnResPreFfNormQ2 = 16u;
-constexpr std::uint16_t kVarGemm4MlpGu = 17u;
-constexpr std::uint16_t kVarSwigluQuant = 18u;
-constexpr std::uint16_t kVarGemm4MlpDown = 19u;
-constexpr std::uint16_t kVarPostFfTapNextPreAttn = 20u;
-constexpr std::uint16_t kVarTailLmHead6 = 21u;
-constexpr std::uint16_t kVarTailHsFwd = 22u;
-constexpr std::uint16_t kVarTailHsPick = 23u;
-constexpr std::uint16_t kVarTailHsRefine6 = 24u;
-constexpr std::uint16_t kVarTailSampleStochHs = 25u;
-constexpr std::uint16_t kVarTailSampleStochFull = 26u;
-constexpr std::uint16_t kVarTailSampleRewind = 27u;
-constexpr std::uint32_t kMcuVariantCount = 28u;
+constexpr std::uint16_t kVarAttnSplitK5 = 6u;
+constexpr std::uint16_t kVarAttnSplitK4 = 7u;
+constexpr std::uint16_t kVarAttnSplitBf16 = 8u;
+constexpr std::uint16_t kVarAttnReduceGateQ = 9u;
+constexpr std::uint16_t kVarGemm5O = 10u;
+constexpr std::uint16_t kVarPostAttnResPreFfNormQ2 = 11u;
+constexpr std::uint16_t kVarGemm4MlpGu = 12u;
+constexpr std::uint16_t kVarSwigluQuant = 13u;
+constexpr std::uint16_t kVarGemm4MlpDown = 14u;
+constexpr std::uint16_t kVarPostFfTapNextPreAttn = 15u;
+constexpr std::uint16_t kVarTailLmHead6 = 16u;
+constexpr std::uint16_t kVarTailHsFwd = 17u;
+constexpr std::uint16_t kVarTailHsPick = 18u;
+constexpr std::uint16_t kVarTailHsRefine6 = 19u;
+constexpr std::uint16_t kVarTailSampleStochHs = 20u;
+constexpr std::uint16_t kVarTailSampleStochFull = 21u;
+constexpr std::uint16_t kVarTailSampleRewind = 22u;
+constexpr std::uint32_t kMcuVariantCount = 23u;
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
@@ -171,15 +166,13 @@ enum class NodeGridKind : std::uint8_t {
     Rows4 = 2,
     Rows20 = 3,
     QkvAppend = 4,
-    SparseProt = 5,
-    AttnSplit = 6,
-    TailLm = 7,
-    SparseAux = 8,
-    MlpGu = 9,
-    TailHsFwd = 10,
-    TailHsPick = 11,
-    TailHsRefine = 12,
-    TailStoch = 13,
+    AttnSplit = 5,
+    TailLm = 6,
+    MlpGu = 7,
+    TailHsFwd = 8,
+    TailHsPick = 9,
+    TailHsRefine = 10,
+    TailStoch = 11,
 };
 
 struct McuNodeMeta {
@@ -202,7 +195,6 @@ struct MuseGlimmerMcuSession::Impl {
     bool last_run_lm = false;
     bool last_use_hs = false;
     bool last_stoch = false;
-    bool last_sparse_enabled = false;
     bool bindings_valid = false;
 
     mcu::GpuMcuPersistentSession session;
@@ -255,11 +247,6 @@ struct MuseGlimmerMcuSession::Impl {
             {kVarQkvRotAppendK5, kMuseMcuSymQkvRotAppendK5},
             {kVarQkvRotAppendK4, kMuseMcuSymQkvRotAppendK4},
             {kVarQkvRotAppendBf16, kMuseMcuSymQkvRotAppendBf16},
-            {kVarSparseProtK5, kMuseMcuSymSparseProtK5},
-            {kVarSparseProtK4, kMuseMcuSymSparseProtK4},
-            {kVarSparseProtBf16, kMuseMcuSymSparseProtBf16},
-            {kVarSparseScore, kMuseMcuSymSparseScore},
-            {kVarSparseSelect, kMuseMcuSymSparseSelect},
             {kVarAttnSplitK5, kMuseMcuSymAttnSplitK5},
             {kVarAttnSplitK4, kMuseMcuSymAttnSplitK4},
             {kVarAttnSplitBf16, kMuseMcuSymAttnSplitBf16},
@@ -336,15 +323,13 @@ struct MuseGlimmerMcuSession::Impl {
         *host_ctrl = MuseMcuControlState{};
 
         const std::uint32_t ptr_dyn_idx = layer_count;
-        const std::uint32_t ptr_rewind_idx = layer_count + 1u;
-        const std::uint32_t total_ptrs = layer_count + 2u;
+        const std::uint32_t total_ptrs = layer_count + 1u;
 
         std::vector<mcu::McuPtrArg> h_ptrs(total_ptrs);
         for (std::uint32_t l = 0u; l < layer_count; ++l) {
             h_ptrs[l].ptr = reinterpret_cast<std::uint64_t>(dev_layer_args + l);
         }
         h_ptrs[ptr_dyn_idx].ptr = reinterpret_cast<std::uint64_t>(dev_dyn);
-        h_ptrs[ptr_rewind_idx].ptr = reinterpret_cast<std::uint64_t>(&dev_workspace->rewind_flag);
 
         const std::uint32_t kHwBar = mcu::kMcuNodeDispatch;
         const std::uint32_t kHwBarChainSig =
@@ -385,9 +370,7 @@ struct MuseGlimmerMcuSession::Impl {
         };
 
         for (std::uint32_t l = 0u; l < layer_count; ++l) {
-            const auto& ld = host_layers[l];
             const std::int32_t lptr = static_cast<std::int32_t>(l);
-            const bool is_global = (ld.sliding_window == 0u);
 
             if (l == 0u) {
                 push_node(kVarPreAttnNormQ4, kHwBar, lptr, 1u, NodeGridKind::Rows);
@@ -395,11 +378,6 @@ struct MuseGlimmerMcuSession::Impl {
             push_node(kVarGemm5Qkv, kHwBarChainSig, lptr, 72u * kMuseMcuQkvSplits, NodeGridKind::Fixed);
             push_node(kVarGemm5Gate, kChainLane1, lptr, 64u * kMuseMcuGateSplits, NodeGridKind::Fixed);
             push_node(kVarQkvRotAppendK5, kChain, lptr, 1u, NodeGridKind::QkvAppend);
-            if (is_global) {
-                push_node(kVarSparseProtK5, kChain, lptr, 2u * 2u * kMuseMcuAttnSplits, NodeGridKind::SparseProt);
-                push_node(kVarSparseScore, kChain, lptr, 2u * 2u * kMuseMcuAttnSplits, NodeGridKind::SparseAux);
-                push_node(kVarSparseSelect, kChain, lptr, kMuseMcuKvHeads, NodeGridKind::SparseAux);
-            }
             push_node(kVarAttnSplitK5, kChain, lptr, 2u * 2u * kMuseMcuAttnSplits, NodeGridKind::AttnSplit);
             push_node(kVarAttnReduceGateQ, kHwBar, lptr, 4u, NodeGridKind::Rows4);
             push_node(kVarGemm5O, kHwBarChainSig, lptr, 104u * kMuseMcuOSplits, NodeGridKind::Fixed);
@@ -422,12 +400,7 @@ struct MuseGlimmerMcuSession::Impl {
                   static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailStoch);
         push_node(kVarTailSampleRewind, kHwBarChainSig, static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::Fixed);
         push_node(0u, mcu::kMcuNodeWaitChain, -1, 1u, NodeGridKind::Fixed);
-        const std::uint16_t rewind_branch_pc = push_node(
-            0u, mcu::kMcuNodeMtpLoopBranch, static_cast<std::int32_t>(ptr_rewind_idx), 1u,
-            NodeGridKind::Fixed);
         const std::uint16_t end_pc = push_node(0u, mcu::kMcuNodeEnd, -1, 1u, NodeGridKind::Fixed);
-        h_plan[rewind_branch_pc].variant_id = 0u;
-        h_plan[rewind_branch_pc].next = end_pc;
         h_plan[end_pc].next = mcu::kMcuNoNext;
 
         plan_node_count = static_cast<std::uint32_t>(h_plan.size());
@@ -464,11 +437,6 @@ struct MuseGlimmerMcuSession::Impl {
         set_var(kVarQkvRotAppendK5, 256u, 1u);
         set_var(kVarQkvRotAppendK4, 256u, 1u);
         set_var(kVarQkvRotAppendBf16, 256u, 1u);
-        set_var(kVarSparseProtK5, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarSparseProtK4, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarSparseProtBf16, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarSparseScore, 256u, 2u * 2u * kMuseMcuAttnSplits);
-        set_var(kVarSparseSelect, 256u, kMuseMcuKvHeads);
         set_var(kVarAttnSplitK5, 256u, 2u * 2u * kMuseMcuAttnSplits);
         set_var(kVarAttnSplitK4, 256u, 2u * 2u * kMuseMcuAttnSplits);
         set_var(kVarAttnSplitBf16, 256u, 2u * 2u * kMuseMcuAttnSplits);
@@ -587,14 +555,12 @@ bool muse_glimmer_mcu_env_enabled() noexcept {
 
 bool muse_glimmer_mcu_context_eligible(
     std::uint32_t rows,
-    std::uint32_t max_visible_tokens,
-    bool sparse_enabled) noexcept {
+    std::uint32_t max_visible_tokens) noexcept {
     if (rows == 0u || rows > kMuseMcuMaxRows) return false;
     if (rows > 1u) {
         return max_visible_tokens <= kMuseMcuVerifyMaxVisible;
     }
-    return max_visible_tokens <= kMuseMcuDecodeShortMaxVisible ||
-           (sparse_enabled && max_visible_tokens >= kMuseMcuDecodeSparseMinVisible);
+    return max_visible_tokens <= kMuseMcuDecodeShortMaxVisible;
 }
 
 Status try_muse_glimmer_mcu(
@@ -628,11 +594,7 @@ Status try_muse_glimmer_mcu(
         return Status::make_ok();
     };
 
-    const MuseGlimmerSparseConfig scfg = read_sparse_config_from_env();
-    const bool sparse_nodes_on = scfg.enabled && st.sparse_state.initialized();
-
-    if (!muse_glimmer_mcu_context_eligible(
-            ctx.actual_rows, ctx.spec.max_visible_tokens, sparse_nodes_on) ||
+    if (!muse_glimmer_mcu_context_eligible(ctx.actual_rows, ctx.spec.max_visible_tokens) ||
         ctx.num_requests != 1u ||
         (ctx.role != runtime::ExecutionRole::Decode && ctx.role != runtime::ExecutionRole::Verify) ||
         ctx.num_prefill_requests != 0u || ctx.mm_embed_count != 0u ||
@@ -822,18 +784,11 @@ Status try_muse_glimmer_mcu(
             return Status::invalid_state("muse_glimmer mcu: null hidden tap", __FILE__, __LINE__);
         }
     }
-    if (st.sparse_state.initialized()) {
-        dyn.sparse_k_centroid = st.sparse_state.k_centroid();
-        dyn.sparse_k_radius = st.sparse_state.k_radius();
+    if (st.sparse_state.initialized() && muse_glimmer_sparse_env_enabled()) {
+        dyn.sparse_k_min_fp8 = st.sparse_state.k_min_fp8();
+        dyn.sparse_k_max_fp8 = st.sparse_state.k_max_fp8();
         dyn.sparse_num_global_layers = st.sparse_state.num_global_layers();
         dyn.sparse_kv_num_pages = st.sparse_state.kv_num_pages();
-        dyn.sparse_decode_enabled = scfg.enabled ? 1u : 0u;
-        dyn.sparse_min_context = scfg.decode_min_context;
-        dyn.sparse_sink_pages = scfg.decode_sink_pages;
-        dyn.sparse_local_pages = scfg.decode_local_pages;
-        dyn.sparse_topk_max_pages = scfg.decode_topk_max_pages;
-        dyn.sparse_topk_auto_scale = 1u;
-        dyn.sparse_top_p_eps = scfg.top_p_eps;
     }
     dyn.final_norm_param = final_norm;
     dyn.lm_trellis = can_run_lm ? static_cast<const std::uint16_t*>(lmw.payload.exl3.codes) : nullptr;
@@ -866,12 +821,10 @@ Status try_muse_glimmer_mcu(
     if (!rt->bindings_valid || rt->last_rows != rows || rt->last_kv_kind != kv_kind ||
         rt->last_run_lm != can_run_lm || rt->last_lm_groups != lm_groups ||
         rt->last_use_hs != use_head_screen || rt->last_hs_max_unique != hs_max_unique ||
-        rt->last_stoch != is_stochastic || rt->last_sparse_enabled != sparse_nodes_on) {
+        rt->last_stoch != is_stochastic) {
         std::vector<mcu::McuRuntimeNodeBinding> h_bind = rt->base_bindings;
         const std::uint16_t qkv_var =
             kv_kind == 0u ? kVarQkvRotAppendK5 : (kv_kind == 1u ? kVarQkvRotAppendK4 : kVarQkvRotAppendBf16);
-        const std::uint16_t prot_var =
-            kv_kind == 0u ? kVarSparseProtK5 : (kv_kind == 1u ? kVarSparseProtK4 : kVarSparseProtBf16);
         const std::uint16_t attn_var =
             kv_kind == 0u ? kVarAttnSplitK5 : (kv_kind == 1u ? kVarAttnSplitK4 : kVarAttnSplitBf16);
 
@@ -891,14 +844,6 @@ Status try_muse_glimmer_mcu(
                 case NodeGridKind::QkvAppend:
                     b.variant_id = qkv_var;
                     b.workgroup_count_x = rows;
-                    break;
-                case NodeGridKind::SparseProt:
-                    b.variant_id = prot_var;
-                    b.enabled = sparse_nodes_on ? 1u : 0u;
-                    b.workgroup_count_x = attn_row_halves * 2u * 2u * kMuseMcuAttnSplits;
-                    break;
-                case NodeGridKind::SparseAux:
-                    b.enabled = sparse_nodes_on ? 1u : 0u;
                     break;
                 case NodeGridKind::AttnSplit:
                     b.variant_id = attn_var;
@@ -945,7 +890,6 @@ Status try_muse_glimmer_mcu(
         rt->last_use_hs = use_head_screen;
         rt->last_hs_max_unique = hs_max_unique;
         rt->last_stoch = is_stochastic;
-        rt->last_sparse_enabled = sparse_nodes_on;
         rt->bindings_valid = true;
     }
 

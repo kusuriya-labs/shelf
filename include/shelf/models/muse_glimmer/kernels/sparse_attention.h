@@ -13,16 +13,11 @@ namespace shelf::muse_glimmer {
 
 struct MuseGlimmerSparseConfig {
     bool enabled = false;
-    float top_p_eps = 0.01f;
     std::uint32_t prefill_min_context = 8192u;
     std::uint32_t prefill_sink_pages = 4u;
     std::uint32_t prefill_local_pages = 64u;
     std::uint32_t prefill_chunk_topk_pages = 256u;
     std::uint32_t prefill_tile_topk_pages = 128u;
-    std::uint32_t decode_min_context = 4096u;
-    std::uint32_t decode_sink_pages = 4u;
-    std::uint32_t decode_local_pages = 64u;
-    std::uint32_t decode_topk_max_pages = 256u;
 };
 
 bool muse_glimmer_sparse_env_enabled() noexcept;
@@ -66,17 +61,17 @@ public:
 
     Status shutdown() noexcept;
 
-    bool initialized() const noexcept { return k_centroid_ != nullptr; }
+    bool initialized() const noexcept { return k_min_fp8_ != nullptr; }
     std::uint32_t num_global_layers() const noexcept { return num_global_layers_; }
     std::uint32_t kv_num_pages() const noexcept { return kv_num_pages_; }
     std::uint32_t max_logical_pages() const noexcept { return max_logical_pages_; }
     std::uint32_t max_tiles() const noexcept { return max_tiles_; }
     std::uint32_t max_compact_words() const noexcept { return max_compact_words_; }
 
-    bf16_t* k_centroid() const noexcept { return k_centroid_; }
-    float* k_radius() const noexcept { return k_radius_; }
-    bf16_t* tile_q_centroid() const noexcept { return tile_q_centroid_; }
-    float* tile_q_radius() const noexcept { return tile_q_radius_; }
+    std::uint8_t* k_min_fp8() const noexcept { return k_min_fp8_; }
+    std::uint8_t* k_max_fp8() const noexcept { return k_max_fp8_; }
+    bf16_t* tile_q_min() const noexcept { return tile_q_min_; }
+    bf16_t* tile_q_max() const noexcept { return tile_q_max_; }
     float* tile_scores() const noexcept { return tile_scores_; }
     float* chunk_scores() const noexcept { return chunk_scores_; }
     std::uint32_t* chunk_selected_pages() const noexcept { return chunk_selected_pages_; }
@@ -93,10 +88,10 @@ private:
     std::uint32_t max_tiles_ = 0u;
     std::uint32_t max_compact_words_ = 0u;
 
-    bf16_t* k_centroid_ = nullptr;
-    float* k_radius_ = nullptr;
-    bf16_t* tile_q_centroid_ = nullptr;
-    float* tile_q_radius_ = nullptr;
+    std::uint8_t* k_min_fp8_ = nullptr;
+    std::uint8_t* k_max_fp8_ = nullptr;
+    bf16_t* tile_q_min_ = nullptr;
+    bf16_t* tile_q_max_ = nullptr;
     float* tile_scores_ = nullptr;
     float* chunk_scores_ = nullptr;
     std::uint32_t* chunk_selected_pages_ = nullptr;

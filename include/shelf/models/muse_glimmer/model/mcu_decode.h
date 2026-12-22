@@ -29,13 +29,11 @@ struct MuseGlimmerMcuSession {
 
 constexpr std::uint32_t kMuseMcuVerifyMaxVisible = 512u;
 constexpr std::uint32_t kMuseMcuDecodeShortMaxVisible = 1024u;
-constexpr std::uint32_t kMuseMcuDecodeSparseMinVisible = 131072u;
 
 bool muse_glimmer_mcu_env_enabled() noexcept;
 bool muse_glimmer_mcu_context_eligible(
     std::uint32_t rows,
-    std::uint32_t max_visible_tokens,
-    bool sparse_enabled) noexcept;
+    std::uint32_t max_visible_tokens) noexcept;
 
 Status try_muse_glimmer_mcu(
     const DirectModelState& st,

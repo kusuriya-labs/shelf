@@ -16,8 +16,7 @@ bool muse_glimmer_mcu_resident_eligible(
             ctx.role == ::shelf::runtime::ExecutionRole::Verify) &&
            muse_glimmer_mcu_context_eligible(
                ctx.actual_rows,
-               ctx.spec.max_visible_tokens,
-               muse_glimmer_sparse_env_enabled()) &&
+               ctx.spec.max_visible_tokens) &&
            ctx.num_requests == 1u &&
            ctx.num_prefill_requests == 0u &&
            ctx.mm_embed_count == 0u &&
