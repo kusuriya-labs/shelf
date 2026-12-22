@@ -570,7 +570,7 @@ void free_dev(T*& ptr, hipError_t& first_err) noexcept {
 }
 
 bool muse_glimmer_sparse_env_enabled() noexcept {
-    return parse_env_bool("SHELF_MUSE_GLIMMER_SPARSE", true);
+    return parse_env_bool("SHELF_MUSE_GLIMMER_SPARSE", false);
 }
 
 MuseGlimmerSparseConfig read_sparse_config_from_env() noexcept {

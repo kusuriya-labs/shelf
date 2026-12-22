@@ -121,6 +121,7 @@ struct alignas(256) MuseMcuWorkspace {
     alignas(128) std::uint32_t rewind_flag;
     alignas(16) std::uint32_t ring_pages[kMuseMcuKvHeads][kMuseMcuRingCap];
     alignas(16) float ctrl_scores[kMuseMcuKvHeads][kMuseMcuMaxCtrlPages];
+    alignas(16) float ctrl_cent_scores[kMuseMcuKvHeads][kMuseMcuMaxCtrlPages];
     alignas(16) bf16_t hidden[kMuseMcuMaxRows][kMuseMcuHidden];
     alignas(16) bf16_t input_saved[kMuseMcuMaxRows][kMuseMcuHidden];
     alignas(16) bf16_t norm[kMuseMcuMaxRows][kMuseMcuHidden];

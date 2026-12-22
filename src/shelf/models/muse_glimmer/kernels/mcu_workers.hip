@@ -1240,12 +1240,13 @@ void shelf_muse_mcu_sparse_score(const MuseMcuLayerNodeArgs* na) {
             const std::uint32_t lp = sink_p + fi;
             const std::uint32_t phys = static_cast<std::uint32_t>(table[lp]);
             float max_margin = -1e30f;
+            float max_cent = -1e30f;
             if (phys < d.sparse_kv_num_pages) {
                 const std::size_t h_idx =
                     (static_cast<std::size_t>(l.global_layer_index) * d.sparse_kv_num_pages + phys) *
                         kMuseMcuKvHeads + kvh;
                 const std::size_t k_off = h_idx * kMuseMcuHeadDim + d0;
-                const float rad_term = kSqrt128 * d.sparse_k_radius[h_idx];
+                const float rad_log2 = (kSqrt128 * d.sparse_k_radius[h_idx]) * scale_log2;
                 float km[4];
                 #pragma unroll
                 for (std::uint32_t e = 0u; e < 4u; ++e) km[e] = load_bf16(d.sparse_k_centroid, k_off + e);
@@ -1257,13 +1258,15 @@ void shelf_muse_mcu_sparse_score(const MuseMcuLayerNodeArgs* na) {
                         for (std::uint32_t e = 0u; e < 4u; ++e) {
                             dot += load_bf16(qm, g * kMuseMcuHeadDim + d0 + e) * km[e];
                         }
-                        const float upper_log2 = (device::wave32_sum(dot) + rad_term) * scale_log2;
-                        max_margin = fmaxf(max_margin, upper_log2 - s_lse[g]);
+                        const float cent_log2 = device::wave32_sum(dot) * scale_log2 - s_lse[g];
+                        max_cent = fmaxf(max_cent, cent_log2);
+                        max_margin = fmaxf(max_margin, cent_log2 + rad_log2);
                     }
                 }
             }
             if (lane == 0u) {
                 w.ctrl_scores[kvh][fi] = max_margin;
+                w.ctrl_cent_scores[kvh][fi] = max_cent;
                 local_hi = fmaxf(local_hi, max_margin);
                 if (max_margin >= floor_margin) ++local_pass;
             }
@@ -1363,7 +1366,7 @@ void shelf_muse_mcu_sparse_select(const MuseMcuLayerNodeArgs* na) {
                     const std::uint32_t idx = atomicAdd(&w.ring_tail[kvh], 1u);
                     if (idx < ring_cap_eff) w.ring_pages[kvh][idx] = sink_p + fi;
                 } else {
-                    rej_max = fmaxf(rej_max, sc);
+                    rej_max = fmaxf(rej_max, w.ctrl_cent_scores[kvh][fi]);
                 }
             }
             const float w_rej = device::wave32_max(rej_max);
@@ -1786,13 +1789,7 @@ void shelf_muse_mcu_tail_sample_rewind(const MuseMcuDynamicArgs* dp) {
         std::uint32_t do_rewind = 0u;
         auto* ctrl = d.ctrl;
         if (ctrl != nullptr) {
-            float min_margin = 100.0f;
-            if (d.output_rows > 0u) {
-                min_margin = s_margin[0];
-                for (std::uint32_t m = 1u; m < d.output_rows && m < kMuseMcuMaxRows; ++m) {
-                    min_margin = fminf(min_margin, s_margin[m]);
-                }
-            }
+            const float min_margin = (d.output_rows > 0u) ? s_margin[0] : 100.0f;
             const float tail_risk = w.tail_risk_max;
             ctrl->last_tail_risk = tail_risk;
             ctrl->last_min_margin = min_margin;

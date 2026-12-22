@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
+#include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
 
@@ -13,7 +14,10 @@ bool muse_glimmer_mcu_resident_eligible(
     return muse_glimmer_mcu_env_enabled() &&
            (ctx.role == ::shelf::runtime::ExecutionRole::Decode ||
             ctx.role == ::shelf::runtime::ExecutionRole::Verify) &&
-           ctx.actual_rows >= 1u && ctx.actual_rows <= kMuseMcuMaxRows &&
+           muse_glimmer_mcu_context_eligible(
+               ctx.actual_rows,
+               ctx.spec.max_visible_tokens,
+               muse_glimmer_sparse_env_enabled()) &&
            ctx.num_requests == 1u &&
            ctx.num_prefill_requests == 0u &&
            ctx.mm_embed_count == 0u &&
@@ -104,7 +108,7 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     }
     resolved.custom_decode.dflash2_adaptive_profile = muse_glimmer_dflash2_adaptive_profile();
     resolved.gdn_key_heads = 0u;
-    resolved.default_verify_graph_cache = !(mcu_shape_ok && muse_glimmer_mcu_env_enabled());
+    resolved.default_verify_graph_cache = true;
     resolved.stop_tokens = config.stop_tokens;
     auto state_ref = std::static_pointer_cast<DirectModelState>(resolved.direct_forward.state);
     definition.post_create = [state_ref = std::move(state_ref)](::shelf::runtime::Executor& ex) -> Status {

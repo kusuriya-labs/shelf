@@ -585,6 +585,18 @@ bool muse_glimmer_mcu_env_enabled() noexcept {
     return parse_env_bool("SHELF_MUSE_GLIMMER_MCU", true);
 }
 
+bool muse_glimmer_mcu_context_eligible(
+    std::uint32_t rows,
+    std::uint32_t max_visible_tokens,
+    bool sparse_enabled) noexcept {
+    if (rows == 0u || rows > kMuseMcuMaxRows) return false;
+    if (rows > 1u) {
+        return max_visible_tokens <= kMuseMcuVerifyMaxVisible;
+    }
+    return max_visible_tokens <= kMuseMcuDecodeShortMaxVisible ||
+           (sparse_enabled && max_visible_tokens >= kMuseMcuDecodeSparseMinVisible);
+}
+
 Status try_muse_glimmer_mcu(
     const DirectModelState& st,
     const std::int32_t* token_ids,
@@ -600,7 +612,27 @@ Status try_muse_glimmer_mcu(
     executed = false;
     tail_completed = false;
     if (!muse_glimmer_mcu_env_enabled()) return Status::make_ok();
-    if (ctx.capturing_graph || ctx.actual_rows == 0u || ctx.actual_rows > kMuseMcuMaxRows ||
+
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    const bool capturing =
+        ctx.capturing_graph ||
+        (hipStreamIsCapturing(stream, &cap_st) == hipSuccess &&
+         cap_st != hipStreamCaptureStatusNone);
+    if (capturing) return Status::make_ok();
+
+    auto pause_if_running = [&]() noexcept -> Status {
+        auto* rt_ptr = st.mcu_session.impl.get();
+        if (rt_ptr != nullptr && rt_ptr->initialized) {
+            return rt_ptr->session.stop_resident();
+        }
+        return Status::make_ok();
+    };
+
+    const MuseGlimmerSparseConfig scfg = read_sparse_config_from_env();
+    const bool sparse_nodes_on = scfg.enabled && st.sparse_state.initialized();
+
+    if (!muse_glimmer_mcu_context_eligible(
+            ctx.actual_rows, ctx.spec.max_visible_tokens, sparse_nodes_on) ||
         ctx.num_requests != 1u ||
         (ctx.role != runtime::ExecutionRole::Decode && ctx.role != runtime::ExecutionRole::Verify) ||
         ctx.num_prefill_requests != 0u || ctx.mm_embed_count != 0u ||
@@ -613,13 +645,7 @@ Status try_muse_glimmer_mcu(
         ctx.weights == nullptr || ctx.host_parameters == nullptr ||
         ctx.row_positions == nullptr || ctx.row_sequence_slots == nullptr ||
         ctx.model_state.block_table.block_tables == nullptr) {
-        return Status::make_ok();
-    }
-
-    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
-    if (hipStreamIsCapturing(stream, &cap_st) == hipSuccess &&
-        cap_st != hipStreamCaptureStatusNone) {
-        return Status::make_ok();
+        return pause_if_running();
     }
 
     const std::uint32_t kv_dtype = ctx.model_state.kv_dtype;
@@ -697,8 +723,6 @@ Status try_muse_glimmer_mcu(
     const auto* final_norm =
         static_cast<const bf16_t*>(ctx.host_parameters[st.final_norm_param].device_ptr);
     const std::uint32_t lm_groups = st.lm_head_rows >> 7u;
-    const MuseGlimmerSparseConfig scfg = read_sparse_config_from_env();
-    const bool sparse_nodes_on = scfg.enabled && st.sparse_state.initialized();
     bool is_stochastic = false;
     bool stoch_screen_ok = false;
     const bool outputs_ok = mcu_outputs_eligible(ctx, st.vocab_size, is_stochastic, stoch_screen_ok);

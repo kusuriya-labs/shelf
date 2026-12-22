@@ -12,7 +12,7 @@
 namespace shelf::muse_glimmer {
 
 struct MuseGlimmerSparseConfig {
-    bool enabled = true;
+    bool enabled = false;
     float top_p_eps = 0.01f;
     std::uint32_t prefill_min_context = 8192u;
     std::uint32_t prefill_sink_pages = 4u;
