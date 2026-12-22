@@ -30,6 +30,7 @@ using MW = ::shelf::weights::MatrixWeight;
 
 struct LayerSlots {
     bool is_gdn = false;
+    uint32_t megakernel_state_index = 0u;
     uint32_t input_norm = RT::kNoParameter;
     uint32_t post_norm = RT::kNoParameter;
     uint32_t attn_q = RT::kNoWeight;
@@ -52,7 +53,11 @@ struct LayerSlots {
     uint32_t mlp_down = RT::kNoWeight;
 };
 
+inline constexpr uint64_t kQwen35DirectStateMagic = 0x5157333544495245ull;
+inline constexpr uint64_t kQwen35MtpDirectStateMagic = 0x515733354D545031ull;
+
 struct Qwen35DirectState {
+    uint64_t magic = kQwen35DirectStateMagic;
     uint32_t hidden_size = 0u;
     uint32_t intermediate_size = 0u;
     uint32_t vocab_size = 0u;
@@ -93,6 +98,7 @@ struct Qwen35DirectState {
 };
 
 struct Qwen35MtpDirectState {
+    uint64_t magic = kQwen35MtpDirectStateMagic;
     uint32_t hidden_size = 0u;
     uint32_t intermediate_size = 0u;
     uint32_t vocab_size = 0u;
@@ -275,6 +281,120 @@ bool qwen35_mtp_attention_plan_sig(
     if (!sig.ok()) return false;
     out_key = sig.value();
     return true;
+}
+
+Status run_qwen35_tail_impl(
+    const Qwen35DirectState& st,
+    bf16_t* token_hidden_out,
+    HostExecutionContext& ctx,
+    DirectTpSession* tp,
+    DirectWorkspace& ws,
+    hipStream_t stream) {
+    const uint32_t rows = ctx.actual_rows;
+    const uint32_t h = st.hidden_size;
+    const bool tp_on = tp != nullptr && tp->active();
+    const auto* final_norm_w =
+        static_cast<const bf16_t*>(ctx.host_parameters[st.final_norm_param].device_ptr);
+    if (st.emit_normed_token_hidden) {
+        const uint32_t out_idx = 4u + static_cast<uint32_t>(st.hidden_taps.size());
+        auto* normed_tok_out = static_cast<bf16_t*>(ctx.external_outputs[out_idx]);
+        if (normed_tok_out == nullptr) {
+            return Status::invalid_state("qwen35 direct: null normed_token_hidden",
+                                         __FILE__, __LINE__);
+        }
+        Status nst = direct_rmsnorm(
+            token_hidden_out, kernel::RmsNormDataType::BF16,
+            final_norm_w, kernel::RmsNormDataType::BF16,
+            kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+            normed_tok_out, kernel::RmsNormDataType::BF16,
+            rows, h, h, h, h, st.eps, stream);
+        if (!nst.ok()) return nst;
+    }
+
+    const uint32_t mo = ctx.actual_outputs;
+    if (mo == 0u) return Status::make_ok();
+    auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
+    auto* logits = static_cast<float*>(ctx.external_outputs[1]);
+    auto* sampled = static_cast<int32_t*>(ctx.external_outputs[2]);
+    if (selected == nullptr || logits == nullptr || sampled == nullptr) {
+        return Status::invalid_state("qwen35 tail: missing output buffers", __FILE__, __LINE__);
+    }
+
+    const auto& lmw = ctx.weights[st.lm_head_weight];
+    DirectWorkspace::Scope tail_scope(ws);
+
+    const bool use_final_producer =
+        !st.vocab_parallel_lm_head && !ctx.num_prefill_requests &&
+        mo <= 32u && rows <= 32u && ctx.batch_context != nullptr &&
+        lmw.format == quantization::WeightFormat::Exl3Mul24 &&
+        !lmw.has_exl3_linear_dense2b() &&
+        lmw.rows == 248320u && lmw.payload.exl3.ka == 6u && !lmw.payload.exl3.half_rate &&
+        (h == 2560u || h == 5120u) && (!tp_on || h == 2560u);
+
+    if (use_final_producer) {
+        FinalProducer fp{};
+        fp.input = token_hidden_out;
+        fp.gathered = selected;
+        fp.weight = final_norm_w;
+        fp.batch = ctx.batch_context;
+        fp.input_stride = h;
+        fp.gathered_stride = h;
+        fp.eps = st.eps;
+        fp.features = h;
+        fp.zero_offset = false;
+        DirectLinearOptions lm_opts{};
+        lm_opts.final_producer = &fp;
+        Status ls = direct_linear(
+            lmw, nullptr, h, logits, RT::ValueDType::F32, st.out_vocab, mo,
+            ctx, stream, lm_opts);
+        if (!ls.ok()) return ls;
+        return direct_sampling_f32(logits, st.out_vocab, st.out_vocab, sampled, ctx, stream);
+    }
+
+    auto norm_r = ws.alloc<bf16_t>(static_cast<uint64_t>(mo) * h);
+    if (!norm_r.ok()) return norm_r.status();
+    bf16_t* normalized = norm_r.value();
+
+    Status gs = direct_output_gather(
+        token_hidden_out, h, selected, h, h, RT::ValueDType::BF16, ctx, stream);
+    if (!gs.ok()) return gs;
+    gs = direct_rmsnorm(
+        selected, kernel::RmsNormDataType::BF16,
+        final_norm_w, kernel::RmsNormDataType::BF16,
+        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+        normalized, kernel::RmsNormDataType::BF16,
+        mo, h, h, h, h, st.eps, stream);
+    if (!gs.ok()) return gs;
+
+    if (tp_on && st.vocab_parallel_lm_head) {
+        Status pst = tp->prepare_vocab_logits(logits, mo, st.out_vocab, st.lm_local_cols, stream);
+        if (!pst.ok()) return pst;
+    }
+
+    DirectLinearOptions lm_opts{};
+    const uint64_t lmqbytes = direct_activation_quant_workspace_bytes(lmw, mo);
+    if (lmqbytes > 0u) {
+        auto lmws = ws.alloc_bytes(lmqbytes);
+        if (!lmws.ok()) return lmws.status();
+        lm_opts.act_quant_workspace = lmws.value();
+        lm_opts.act_quant_max_rows = mo;
+    }
+    gs = direct_linear(
+        lmw, normalized, h, logits, RT::ValueDType::F32, st.out_vocab, mo,
+        ctx, stream, lm_opts);
+    if (!gs.ok()) return gs;
+
+    bool sampled_done = false;
+    if (tp_on && st.vocab_parallel_lm_head) {
+        auto comb = tp->combine_vocab_logits_or_argmax(
+            logits, mo, st.out_vocab, st.lm_local_cols, sampled, stream);
+        if (!comb.ok()) return comb.status();
+        sampled_done = comb.value();
+    }
+    if (!sampled_done) {
+        return direct_sampling_f32(logits, st.out_vocab, st.out_vocab, sampled, ctx, stream);
+    }
+    return Status::make_ok();
 }
 
 Status run_qwen35_body(
@@ -1188,7 +1308,7 @@ Status run_qwen35_body(
 
             const bool can_defer_down =
                 allow_next_boundary_defer && !tp_on &&
-                !is_hidden_tap_layer(li) &&
+                (ctx.skip_target_taps || !is_hidden_tap_layer(li)) &&
                 h == 5120u && rows <= 16u &&
                 w_down.format == quantization::WeightFormat::Exl3Mul24;
             void* down_out_ptr = nullptr;
@@ -1272,7 +1392,7 @@ Status run_qwen35_body(
             std::swap(cur_hidden, next_hidden);
         }
 
-        if (!st.hidden_taps.empty()) {
+        if (!ctx.skip_target_taps && !st.hidden_taps.empty()) {
             for (size_t t = 0u; t < st.hidden_taps.size(); ++t) {
                 if (st.hidden_taps[t] == li) {
                     void* tap_dst = ctx.external_outputs[4u + t];
@@ -1327,101 +1447,7 @@ Status run_qwen35_body(
                                  __FILE__, __LINE__);
     }
 
-    const auto* final_norm_w = static_cast<const bf16_t*>(ctx.host_parameters[st.final_norm_param].device_ptr);
-    if (st.emit_normed_token_hidden) {
-        const uint32_t out_idx = 4u + static_cast<uint32_t>(st.hidden_taps.size());
-        auto* normed_tok_out = static_cast<bf16_t*>(ctx.external_outputs[out_idx]);
-        if (normed_tok_out == nullptr) {
-            return Status::invalid_state("qwen35 direct: null normed_token_hidden", __FILE__, __LINE__);
-        }
-        Status nst = direct_rmsnorm(
-            token_hidden_out, kernel::RmsNormDataType::BF16,
-            final_norm_w, kernel::RmsNormDataType::BF16,
-            kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-            normed_tok_out, kernel::RmsNormDataType::BF16,
-            rows, h, h, h, h, st.eps, stream);
-        if (!nst.ok()) return nst;
-    }
-
-    const uint32_t mo = ctx.actual_outputs;
-    if (mo == 0u) return Status::make_ok();
-    auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
-    auto* logits = static_cast<float*>(ctx.external_outputs[1]);
-    auto* sampled = static_cast<int32_t*>(ctx.external_outputs[2]);
-    if (selected == nullptr || logits == nullptr || sampled == nullptr) {
-        return Status::invalid_state("qwen35 tail: missing output buffers", __FILE__, __LINE__);
-    }
-
-    const auto& lmw = ctx.weights[st.lm_head_weight];
-    DirectWorkspace::Scope tail_scope(ws);
-
-    const bool use_final_producer =
-        !st.vocab_parallel_lm_head && !ctx.num_prefill_requests &&
-        mo <= 32u && rows <= 32u && ctx.batch_context != nullptr &&
-        lmw.format == quantization::WeightFormat::Exl3Mul24 &&
-        !lmw.has_exl3_linear_dense2b() &&
-        lmw.rows == 248320u && lmw.payload.exl3.ka == 6u && !lmw.payload.exl3.half_rate &&
-        (h == 2560u || h == 5120u) && (!tp_on || h == 2560u);
-
-    if (use_final_producer) {
-        FinalProducer fp{};
-        fp.input = token_hidden_out;
-        fp.gathered = selected;
-        fp.weight = final_norm_w;
-        fp.batch = ctx.batch_context;
-        fp.input_stride = h;
-        fp.gathered_stride = h;
-        fp.eps = st.eps;
-        fp.features = h;
-        fp.zero_offset = false;
-        DirectLinearOptions lm_opts{};
-        lm_opts.final_producer = &fp;
-        Status ls = direct_linear(lmw, nullptr, h, logits, RT::ValueDType::F32, st.out_vocab, mo, ctx, stream, lm_opts);
-        if (!ls.ok()) return ls;
-        return direct_sampling_f32(logits, st.out_vocab, st.out_vocab, sampled, ctx, stream);
-    }
-
-    auto norm_r = ws.alloc<bf16_t>(static_cast<uint64_t>(mo) * h);
-    if (!norm_r.ok()) return norm_r.status();
-    bf16_t* normalized = norm_r.value();
-
-    Status gs = direct_output_gather(token_hidden_out, h, selected, h, h, RT::ValueDType::BF16, ctx, stream);
-    if (!gs.ok()) return gs;
-    gs = direct_rmsnorm(
-        selected, kernel::RmsNormDataType::BF16,
-        final_norm_w, kernel::RmsNormDataType::BF16,
-        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-        normalized, kernel::RmsNormDataType::BF16,
-        mo, h, h, h, h, st.eps, stream);
-    if (!gs.ok()) return gs;
-
-    if (tp_on && st.vocab_parallel_lm_head) {
-        Status pst = tp->prepare_vocab_logits(logits, mo, st.out_vocab, st.lm_local_cols, stream);
-        if (!pst.ok()) return pst;
-    }
-
-    DirectLinearOptions lm_opts{};
-    const uint64_t lmqbytes = direct_activation_quant_workspace_bytes(lmw, mo);
-    if (lmqbytes > 0u) {
-        auto lmws = ws.alloc_bytes(lmqbytes);
-        if (!lmws.ok()) return lmws.status();
-        lm_opts.act_quant_workspace = lmws.value();
-        lm_opts.act_quant_max_rows = mo;
-    }
-    gs = direct_linear(lmw, normalized, h, logits, RT::ValueDType::F32, st.out_vocab, mo, ctx, stream, lm_opts);
-    if (!gs.ok()) return gs;
-
-    bool sampled_done = false;
-    if (tp_on && st.vocab_parallel_lm_head) {
-        auto comb = tp->combine_vocab_logits_or_argmax(
-            logits, mo, st.out_vocab, st.lm_local_cols, sampled, stream);
-        if (!comb.ok()) return comb.status();
-        sampled_done = comb.value();
-    }
-    if (!sampled_done) {
-        return direct_sampling_f32(logits, st.out_vocab, st.out_vocab, sampled, ctx, stream);
-    }
-    return Status::make_ok();
+    return run_qwen35_tail_impl(st, token_hidden_out, ctx, tp, ws, stream);
 }
 
 Status run_qwen35_direct(void* raw_state, HostExecutionContext& ctx, hipStream_t stream) {
@@ -1813,6 +1839,94 @@ uint64_t compute_qwen35_mtp_workspace_bytes(
 
 }
 
+bool inspect_qwen35_direct_megakernel_info(
+    const void* direct_model_state,
+    Qwen35DirectMegakernelInfo& out) noexcept {
+    out = Qwen35DirectMegakernelInfo{};
+    if (direct_model_state == nullptr) return false;
+    const auto* st = static_cast<const Qwen35DirectState*>(direct_model_state);
+    if (st->magic != kQwen35DirectStateMagic) return false;
+    out.valid = true;
+    out.layer_count = static_cast<uint32_t>(st->layers.size());
+    out.gdn_layers = st->num_gdn_states;
+    out.attn_layers = st->num_attn_states;
+    out.hidden_size = st->hidden_size;
+    out.intermediate_size = st->intermediate_size;
+    out.gdn_key_heads = st->key_heads;
+    out.gdn_val_heads = st->value_heads;
+    out.gdn_key_head_dim = st->key_head_dim;
+    out.gdn_val_head_dim = st->value_head_dim;
+    out.gdn_conv_kernel = st->conv_kernel;
+    out.q_heads = st->q_heads;
+    out.kv_heads = st->kv_heads;
+    out.head_dim = st->head_dim;
+    out.rotary_dim = st->rotary_dim;
+    out.eps = st->eps;
+    out.rope_theta = st->rope_theta;
+    out.rope_attention_factor = st->rope_attention_factor;
+    out.w_embed = st->embed_weight;
+    out.w_lm_head = st->lm_head_weight;
+    out.p_final_norm = st->final_norm_param;
+    out.embed_tp_combine = st->embed_tp_combine;
+    out.vocab_parallel_lm_head = st->vocab_parallel_lm_head;
+    out.emit_normed_token_hidden = st->emit_normed_token_hidden;
+    out.tap_count = static_cast<uint32_t>(st->hidden_taps.size());
+    out.layers.resize(st->layers.size());
+    for (size_t i = 0u; i < st->layers.size(); ++i) {
+        const auto& s = st->layers[i];
+        auto& d = out.layers[i];
+        d.is_gdn = s.is_gdn;
+        d.state_index = s.megakernel_state_index;
+        d.tap_index = 0xFFu;
+        for (size_t t = 0u; t < st->hidden_taps.size(); ++t) {
+            if (st->hidden_taps[t] == i) {
+                d.tap_index = static_cast<uint8_t>(t);
+                break;
+            }
+        }
+        d.p_input_norm = s.input_norm;
+        d.p_post_norm = s.post_norm;
+        if (s.is_gdn) {
+            d.w_attn0 = s.gdn_qkv;
+            d.w_attn1 = s.gdn_z;
+            d.w_attn2 = s.gdn_b;
+            d.w_attn3 = s.gdn_a;
+            d.w_attn4 = s.gdn_out;
+            d.p_attn0 = s.conv_weight;
+            d.p_attn1 = s.dt_bias;
+            d.p_attn2 = s.a_log;
+            d.p_attn3 = s.gdn_norm;
+        } else {
+            d.w_attn0 = s.attn_q;
+            d.w_attn1 = s.attn_k;
+            d.w_attn2 = s.attn_v;
+            d.w_attn3 = s.attn_o;
+            d.p_attn0 = s.q_norm;
+            d.p_attn1 = s.k_norm;
+        }
+        d.w_mlp_gate = s.mlp_gate;
+        d.w_mlp_up = s.mlp_up;
+        d.w_mlp_down = s.mlp_down;
+    }
+    return true;
+}
+
+Status run_qwen35_direct_tail(
+    const void* direct_model_state,
+    bf16_t* token_hidden_out,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (direct_model_state == nullptr || token_hidden_out == nullptr) {
+        return Status::invalid_state("qwen35 direct tail: null state or hidden", __FILE__, __LINE__);
+    }
+    const auto* st = static_cast<const Qwen35DirectState*>(direct_model_state);
+    if (st->magic != kQwen35DirectStateMagic) {
+        return Status::invalid_state("qwen35 direct tail: unexpected state magic", __FILE__, __LINE__);
+    }
+    DirectWorkspace ws(ctx.workspace, ctx.workspace_bytes);
+    return run_qwen35_tail_impl(*st, token_hidden_out, ctx, nullptr, ws, stream);
+}
+
 Result<DirectBuildResult> build_qwen35_direct_forward(
     const Qwen35TextConfig& config,
     const Qwen35ModelWeights& weights,
@@ -1961,8 +2075,11 @@ Result<DirectBuildResult> build_qwen35_direct_forward(
     }
 
     for (uint32_t li = 0u; li < num_layers; ++li) {
-        if (state->layers[li].is_gdn) ++state->num_gdn_states;
-        else ++state->num_attn_states;
+        if (state->layers[li].is_gdn) {
+            state->layers[li].megakernel_state_index = state->num_gdn_states++;
+        } else {
+            state->layers[li].megakernel_state_index = state->num_attn_states++;
+        }
     }
     state->tp_barriers = (state->embed_tp_combine ? 1u : 0u) + 2u * num_layers +
                          (state->vocab_parallel_lm_head ? 1u : 0u);

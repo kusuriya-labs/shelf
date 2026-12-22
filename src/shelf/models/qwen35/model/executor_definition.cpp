@@ -1,10 +1,13 @@
 #include <shelf/models/qwen35/model/executor_definition.h>
 
+#include <shelf/models/qwen35/kernels/megakernel.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
+#include <shelf/models/qwen35/model/megakernel_dispatch.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 
+#include <algorithm>
 #include <string>
 
 namespace shelf {
@@ -88,6 +91,28 @@ Result<ModelDefinition> build_model_definition(
     exec_config.allow_chunked_recurrent_tree_verify = identity == "qwen3_5";
     exec_config.default_verify_graph_cache =
         identity == "qwen3_5" || identity == "qwen3_5_text";
+    if ((config.tp == nullptr || config.tp->tp_size <= 1u) &&
+        qwen35_dense_megakernel_capable(tc, model.weights())) {
+        exec_config.custom_decode.dispatch_tag = 5u;
+        exec_config.custom_decode.whole_program_dispatch =
+            &try_qwen35_dense_megakernel_single;
+        exec_config.custom_decode.whole_program_eligible =
+            &qwen35_dense_megakernel_eligible;
+        exec_config.custom_decode.program_fingerprint =
+            &qwen35_dense_megakernel_program_fingerprint;
+        exec_config.custom_decode.graph_compatible =
+            &qwen35_dense_megakernel_graph_compatible;
+        exec_config.custom_decode.destroy_cache =
+            &destroy_qwen35_dense_megakernel_cache_opaque;
+        exec_config.custom_decode.verify_batch_row_budget =
+            &qwen35_dense_verify_batch_row_budget;
+        exec_config.custom_decode.require_zero_target_taps = false;
+        exec_config.custom_decode.prefer_full_prefill_without_prefix_cache = true;
+        exec_config.custom_decode.verify_draft_cap =
+            std::min<uint32_t>(::shelf::kernel::kGdnDenseVerifyMaxM - 1u, 7u);
+        exec_config.custom_decode.max_decode_graph_requests =
+            ::shelf::kernel::kGdnDenseVerifyMaxM;
+    }
 
     Qwen35DirectOptions direct_options;
     direct_options.hidden_taps = std::span<const uint32_t>(

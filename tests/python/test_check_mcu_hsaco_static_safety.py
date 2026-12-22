@@ -223,6 +223,25 @@ amdhsa.kernels:
                 bad, _ = checker.check_kernel_residency_and_spills(make_meta(name, vgpr=217), arch, req)
                 self.assertTrue(bad)
 
+    def test_qwen35_gdn_dense_standalone_residency(self):
+        self.assertIn("src/shelf/models/qwen35/kernels/megakernel.hip", checker.COOP_ELF_SOURCES)
+        self.assertIn("src/shelf/models/qwen35/kernels/verify_megakernel.hip", checker.COOP_ELF_SOURCES)
+        for name in ("gdn_dense_decode_megakernel_kernel", "gdn_dense_verify_megakernel_kernel"):
+            for target, count in (("gfx1201", 128), ("gfx1200", 64)):
+                arch = checker.ARCH_PROFILES[target]
+                req = checker.infer_residency_requirement(name, arch)
+                self.assertIsNotNone(req, name)
+                self.assertEqual(req.mode, "standalone")
+                self.assertEqual(req.required_ctas, count)
+                good, _ = checker.check_kernel_residency_and_spills(
+                    make_meta(name, vgpr=168, lds=10944), arch, req
+                )
+                self.assertEqual(good, [])
+                bad, _ = checker.check_kernel_residency_and_spills(
+                    make_meta(name, vgpr=217, lds=10944), arch, req
+                )
+                self.assertTrue(bad)
+
     def test_unified_dynamic_grid_qwen4_coop_residency(self):
         arch = checker.ARCH_PROFILES["gfx1201"]
         for sym in (

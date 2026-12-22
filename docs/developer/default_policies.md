@@ -30,6 +30,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 | **Hy4-Flash** (`hy4_flash`) | **4 GPU** (`TP=4`) | DFly2 既定 `4`（設定可能範囲 `2..5`） | DFly2: `192`（`Hy4GroupedPlan::max_rows`、`c >= 97` で自動 AR） | DFly2: `B = 192`（`default_dfly2_auto_verify_budget(192)`）、`max_draft_tokens = 5`<br>`default_adaptive_ar_min = 0`（同時数による強制 AR 無効、`--dfly-adaptive` で受理率 EMA による動的 K / AR 切替＋`c > 16` で `K <= 4` クランプ） | TP Segment Graph: N/A<br>専用 HIP Graph: **ON**（全 peer P2P かつ `tp in {1,2,4}` で target / draft とも既定有効） | なし（専用 HIP Graph + `Hy4GroupedPlan` 融合カーネル、DFly2 3-bit `head_screen` は `tp <= 2 \|\| dfly_single_gpu` で既定 ON） | `2e6e1c7b` / `db55ac7a` (2026-12-11)<br>`158af78e` (2026-12-08) | 高同時数（`c=16..32`）での `adaptive_ar_min`・`B=192` 上限（`B=64/96/128` 比較） |
 | **MuseGlimmer 1.5** (`muse_glimmer`) | **1 GPU** (`TP=1`) | なし（組み込み MTP 非対応） | `0`（DFlash2 外部ドラフター使用） | DFlash2 外部ドラフター（2.77B EXL3-INT8、`target_layer_ids=[1,13,25,37,49]`）、`kv_cache_dtype=auto` は実モデル品質検証に基づき `rotg4:k5v4` を既定選択、3-bit `head_screen`（単調 `ScaleNode`＋パディング語彙 `202112` 対応）・`paged_verify_d128`（`rows <= 8` `kv_heads` 共有・最大 128 分割・BF16/FP8/RotG4＋SWA 対応）既定 ON | TP Graph: N/A（1 GPU）<br>通常 HIP Graph（SWA＋Global ハイブリッド構成キャッシュ鍵対応）＋単一 GPU Verify Graph 既定 ON（`default_verify_graph_cache=true`、GDN 非搭載ターゲットの DFlash2 単独 Verify `2 <= N <= 16`） | なし（GPU-MCU 非対象、通常 HIP Graph＋4-way EXL3 融合＋`attention_paged_prefill_d128_fast`＋`v_decode_d128_q16` WMMA 最大 128 分割＋`rotg4_split_wmma_128` 最大 128 分割＋`paged_verify_d128`） | A-855 / 2026-12-21 | `c >= 4` DFlash2 検証行予算・長文 128K 時の `Dyn-K` しきい値再評価 |
 | **Hy-MT3-1.8B** (`hunyuan_v1_dense`) | **1 GPU** (`TP=1`) | なし（組み込み MTP 非対応） | DFlash2: `32`（BF16 / FP8 KV 時、`c >= 11` で自動 AR） | DFlash2 外部ドラフタ（FP8 主軸 / BF16 互換、`target_layer_ids=[4,12,20,28]`、`block_size=8`、`dflash2_max_drafts=15`）、`B = min(32, max_batch)`（`c <= 10` で DFlash2、`c >= 11` で無タップ自動 AR 退避＋再シードヒステリシス 16 ラウンド）、コスト認識 Geometric-MLE Adaptive-K 既定 ON（`hunyuan_dflash2_adaptive_profile`: `initial_k=7, c=2:7, c=3..4:5, c>=5:3`、`--no-dflash2-adaptive` で固定幅）、複数要求初回 prefill 一括化 | TP Graph: N/A（1 GPU）<br>単一 GPU Verify Graph: 既定 ON（`M <= 128` 永続 MK を内包）、Decode Graph 最大 `2048` 要求 | **ON**（BF16 / FP8 KV 両対応）<br>AR `M=1` 無タップ: `hunyuan_persistent_decode_kernel`<br>Verify `M <= 128`（タップ書出し対応）および AR `M=2..64` 無タップ: `hunyuan_persistent_verify_kernel` | A-867 / 2026-12-22 | Hy-MT3-7B 向け `M <= 128` 永続 Verify MK 拡張・`verify_batch_row_budget` 再評価 |
+| **Qwen3.5 Dense / Qwen3.8-27B** (`qwen35`) | **1 GPU** (`TP=1`) | `7`（`mtp_num_hidden_layers != 1` 既定） | MTP: `45`（ROTG4 / FP8 / BF16 KV かつ Megakernel ON 時、`c >= 23` で自動 AR）<br>MK OFF 時: `0` | DFlash2: `B = min(45, max_batch)`（ROTG4 / FP8 / BF16 KV とも `45` 行、`c <= 15` で投機継続、`c >= 16` で自動 AR 退避＋無タップ `skip_target_taps` 実行＋同時数低下時自動リシード復帰）、`verify_draft_cap = 7` | TP Graph: N/A（1 GPU）<br>単一 GPU Verify Graph: 既定 ON（`default_verify_graph_cache=true`）、Decode Graph 最大 `64` 要求 | **ON**（`SHELF_QWEN35_MEGAKERNEL=1`）<br>ROTG4 / FP8 / BF16 とも 128-CTA 永続 MK（Decode `M=1` 全長対応、Batch Decode / Verify `2 <= M <= 64` は `max_visible_tokens < 2048` で適用、長文はスタンドアロン WMMA へ自動フォールバック） | A-889 / 2026-12-22（A-873 DirectForward 移植、`B=45`・128-CTA 永続 Fused Decode/Verify MK） | 長文 16K+ 複数行 Verify 時の WMMA 融合および `TP=2` 向け永続 MK 拡張 |
 
 ### 単一要求の Shadow N-gram
 
@@ -39,7 +40,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 
 ### 自動予算の適用条件
 
-- MTP はモデルの行数フックが 64 以上を返し、並列検証が有効な場合に適用する。TP は 2 の累乗とする。CPU MoE、値のトレース、非 ROTG4 KV は対象外となる。Qwen4-35B-A3B は Verify Megakernel の有効化も必要とする。Flash-Next の 64 行はスケジューラーの予算で、永続カーネルの行数上限とは独立している。
+- MTP はモデルの行数フックが 32 以上を返し、並列検証が有効な場合に適用する。TP は 2 の累乗とする。CPU MoE、値のトレースは対象外となる（Qwen4 系統は ROTG4 KV および Verify Megakernel 有効時 `64` 行、Qwen3.5 Dense 単一 GPU は ROTG4 / FP8 / BF16 KV かつ Megakernel 有効時 `45` 行）。Flash-Next の 64 行はスケジューラーの予算で、永続カーネルの行数上限とは独立している。
 - DFlash2 はチェーン検証で Executor が返す行数上限とバッチ上限の最小値（Qwen4 ROTG4 Verify Megakernel 構成では最大 64 行）を自動予算として使う。複数ランクでは TP 実行フックとランク間の共有通信領域が必要となる。TP=4 ではモデルの対応宣言、全ランクの受信領域とフラグ、同期用の連番と中断通知が必要となる。既定でコスト認識 Geometric-MLE Adaptive-K が有効であり、並列度連動の上限 `K_max(c)`（`c=1`: 設定値、`c=2..4`: 最大 `3`、`c >= 5`: 最大 `2`）を適用する。行予算がある場合は、同じバッチで検証する各要求の `1 + K_i` の合計を予算内に収める。実効予算が 0 の場合は予算による自動 AR 移行を行わない。`--no-dflash2-adaptive` で固定幅へ切り替えられる。
 - 正の `--spec-verify-budget` はバッチの上限まで優先する。DFlash2 のチェーン検証では、Executor が正の上限を返す場合、明示予算にもこの上限を適用する。自動 AR 移行には予算指定が 0 かつ `--spec-budget-policy auto` であることが必要となる。
 
@@ -59,10 +60,10 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
 | Mistral 5 の GPU Top-P / Min-P | 自動 | `top_k=0`、正の温度、`top_p<1`、マスクと存在ペナルティなしで GPU 上で候補集合を決定する。P2P 有効の TP=2 では全語彙をランク 0 へ集める。P2P 無効の TP=2、TP=4、Top-K や制約付き行では CPU で抽選する | `ff96c66c` ベース / 2026-12-20 |
 | [投機サンプリングカップリング](sampling.md#投機サンプリングカップリング) | `auto`（常時適用） | 単一 GPU・非分割出力層の MTP-2 並列検証および Qwen4-35B-A3B の GPU-MCU 経路（`c=1` 自律ループ MTP・`c=2..16` バッチ MTP）で、バッチ内の全出力要求が同一の `1 <= top_k <= 64` を使う確率的同質バッチに限り、提案と検証で乱数を共有する。Greedy や `K=0`・`K>64`、異種 `K` や Greedy との混在バッチ、事前計算した提案、DFA / DRY 制約、他の提案方式や複数 GPU は既定で対象外とし、経路変更時に適用範囲を再評価する | `25938e73`（2026-12-17） |
 
-### 補足: その他のモデル系統（Qwen3.5 Dense / Qwen4 等）
+### 補足: その他のモデル系統（Qwen3.5 Dense TP>=2 / その他 Qwen4 等）
 
 - `default_mtp_drafts (K)`: `7`（`include/shelf/models/model_descriptor.h:68`）。Qwen4 系統で `mtp_num_hidden_layers != 1` の場合も `7`。
-- `auto_verify_budget (B)`: `0`（`verify_batch_row_budget` フック未登録）。
+- `auto_verify_budget (B)`: `0`（`verify_batch_row_budget` フック未登録時。Qwen3.5 Dense 単一 GPU は上表のとおり `45` を登録済み）。
 - `dflash2_max_drafts`: `0`（モデル側の上限なし）。
 
 ---
@@ -90,6 +91,7 @@ Mistral 5 の入力処理は既定で最大 1,024 行（`afa46130`、2026 年 12
   - `src/shelf/models/qwen4/model/megakernel_dispatch.hip`（`qwen4_35b_verify_batch_row_budget`・`qwen4_35b_megakernel_eligible`・`kQwen4_35bVerifyMaxM = 64`）
   - `src/shelf/models/qwen4/exp/megakernel_dispatch.hip`（`qwen4_flashnext_verify_batch_row_budget`・`qwen4_flashnext_megakernel_eligible`・`kQwen4FlashNextVerifyMaxM = 16`）
   - `src/shelf/models/hunyuan_dense/model/decode_dispatch.hip`・`src/shelf/models/hunyuan_dense/model/direct_forward.hip`・`src/shelf/models/hunyuan_dense/model/executor_definition.cpp`（`hunyuan_verify_batch_row_budget = 32`・`kHunyuanVerifyMkMaxRows = 128`・`kHunyuanDecodeMkMaxRows = 64`・`hunyuan_dflash2_adaptive_profile`・`require_zero_target_taps = false`・`max_decode_graph_requests = 2048`）
+  - `src/shelf/models/qwen35/model/megakernel_dispatch.hip`・`src/shelf/models/qwen35/model/direct_forward.hip`・`src/shelf/models/qwen35/model/executor_definition.cpp`・`src/shelf/models/qwen35/kernels/{megakernel.hip,verify_megakernel.hip}`（`qwen35_dense_verify_batch_row_budget = 45`・`kGdnDenseVerifyMaxM = 64`・`kQwen35VerifyMkMaxVisible = 2048`・`SHELF_QWEN35_MEGAKERNEL`）
 - **2 カーネル・64-CU 並列分割 Top-K および投機サンプリングカップリング**:
   - `include/shelf/kernels/optimized/sampling_limits.h`（`kStochasticPartitionedTopKMaxK = 64`・`kSamplingPreFilterGumbelFlag`）
   - `src/shelf/kernels/optimized/stochastic_sampling.hip`・`src/shelf/inference/execution/sampling_dispatch.hip`（2 カーネル並列分割 Top-K＋サンプリングディスパッチ）

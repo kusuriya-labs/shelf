@@ -400,6 +400,11 @@ shelf_add_test(NAME test_qwen4_flashnext_megakernel SOURCE unit/test_qwen4_flash
 if(SHELF_HIP_GRAPH)
     target_compile_definitions(test_qwen4_flashnext_megakernel PRIVATE SHELF_HIP_GRAPH)
 endif()
+shelf_add_test(NAME test_qwen35_megakernel SOURCE unit/test_qwen35_megakernel.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 4 LIBRARIES shelf_qwen35 shelf_qwen35_runtime shelf_inference_execution shelf_kernels_fused shelf_kernels_optimized shelf_gpu)
+if(SHELF_HIP_GRAPH)
+    target_compile_definitions(test_qwen35_megakernel PRIVATE SHELF_HIP_GRAPH)
+endif()
+shelf_add_test(NAME test_qwen35_verify_budget SOURCE unit/test_qwen35_verify_budget.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_qwen35_runtime shelf_qwen35 shelf_runtime)
 shelf_add_test(NAME test_qwen4_verify_routes SOURCE unit/test_qwen4_verify_routes.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_gpu)
 target_include_directories(test_qwen4_verify_routes PRIVATE "${CMAKE_SOURCE_DIR}/src")
 shelf_add_test(NAME test_exl3_rate12_fast6 SOURCE unit/test_exl3_rate12_fast6.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_gpu)
@@ -1262,6 +1267,7 @@ set_tests_properties(
     test_plamo3_megakernel_bf16
     test_qwen4_35b_megakernel
     test_qwen4_flashnext_megakernel
+    test_qwen35_megakernel
     test_qwen4_verify_routes
     test_moe_persistent_m1
     test_gpu_mcu_in_wgp_sampling_gpu

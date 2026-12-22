@@ -30,6 +30,7 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 | `SHELF_MCU_TP_P2P` | `0` | runtime | `1` で TP=2 の BF16 ワンショット AllReduce（1〜4 行、幅 2,048 以下）に GPU-MCU 融合カーネルを使う。[適用条件](../developer/multi-gpu.md) |
 | `SHELF_QWEN4_35B_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の融合 Megakernel 経路全体を無効化する |
 | `SHELF_FLASHNEXT_MEGAKERNEL` | `1` | runtime | `0` で Qwen3.8-Flash-Next の永続 Megakernel 経路全体を無効化する |
+| `SHELF_QWEN35_MEGAKERNEL` | `1` | runtime | `0` で Qwen3.5 Dense（Qwen3.8-27B 等）の単一 GPU 永続 Megakernel 経路全体を無効化する |
 | `SHELF_TP_TRANSPORT` | `auto` | compute / server / bench | TP 通信方式。`host` で全方向ホスト経由、`auto`（未設定）で P2P 検査済み peer 転送を使う |
 | `SHELF_KV_HOST_ALLOW_OVERCOMMIT` | `0` | runtime | `1` で RotG4 L2 ホスト KV 確保時のホスト RAM 余裕チェック（`max(4 GiB, 10%)`）を無効化する |
 | `SHELF_MOE_CPU_THREADS` | `64` | runtime | `--moe-cpu` 有効時の CPU エキスパート実行スレッド数（1〜128、利用可能 CPU 数が上限） |

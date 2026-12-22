@@ -1,7 +1,10 @@
 #include <shelf/core/memory/arena.h>
+#include <shelf/models/qwen35/kernels/megakernel.h>
 #include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/executor_definition.h>
+#include <shelf/models/qwen35/model/megakernel_dispatch.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
+#include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/model/tensor_parallel_context.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/runtime/executor.h>
@@ -240,6 +243,77 @@ int main() {
             check(plan.ok(), std::string("plan_executor ok: ") + (plan.ok() ? "" : plan.status().message()));
             if (plan.ok()) {
                 check(plan.value().direct_only, "plan is direct_only");
+            }
+        }
+    }
+
+    {
+        qwen35::Qwen35TextConfig mk_cfg;
+        mk_cfg.declared_model_type = "qwen3_5";
+        mk_cfg.declared_text_model_type = "qwen3_5";
+        mk_cfg.vocab_size = 512;
+        mk_cfg.hidden_size = 256;
+        mk_cfg.ffn.intermediate_size = 512;
+        mk_cfg.num_hidden_layers = 2;
+        mk_cfg.layer_types = {0, 1};
+        mk_cfg.linear_num_key_heads = 2;
+        mk_cfg.linear_num_value_heads = 4;
+        mk_cfg.linear_key_head_dim = 128;
+        mk_cfg.linear_value_head_dim = 128;
+        mk_cfg.linear_conv_kernel_dim = 4;
+        mk_cfg.num_attention_heads = 4;
+        mk_cfg.num_key_value_heads = 2;
+        mk_cfg.attention_head_dim = 256;
+        mk_cfg.partial_rotary_factor = 0.25f;
+        mk_cfg.rms_norm_eps = 1e-6f;
+        mk_cfg.rope_theta = 10000000.0f;
+
+        auto mk_w = make_weights(arena, mk_cfg);
+        mk_w.layers[0].attn_A_log = make_bf16_vec(arena, 4u);
+        check(qwen35::qwen35_dense_megakernel_capable(mk_cfg, mk_w),
+              "capable check accepts 128/256 geometry");
+
+        const uint32_t taps[] = {0u};
+        qwen35::Qwen35DirectOptions dopts;
+        dopts.hidden_taps = std::span<const uint32_t>(taps, 1u);
+        dopts.emit_normed_token_hidden = true;
+        auto direct = qwen35::build_qwen35_direct_forward(mk_cfg, mk_w, dopts);
+        check(direct.ok(), "capable direct forward build ok");
+        if (direct.ok()) {
+            qwen35::Qwen35DirectMegakernelInfo info{};
+            check(qwen35::inspect_qwen35_direct_megakernel_info(
+                      direct.value().hooks.state.get(), info) && info.valid,
+                  "inspect_qwen35_direct_megakernel_info succeeds");
+            check(info.layer_count == 2u && info.gdn_layers == 1u && info.attn_layers == 1u,
+                  "direct MK info layer counts");
+            check(info.tap_count == 1u && info.layers[0].tap_index == 0u &&
+                      info.layers[1].tap_index == 0xFFu,
+                  "direct MK info tap indices");
+            check(info.layers[0].state_index == 0u && info.layers[1].state_index == 0u,
+                  "direct MK info state indices");
+        }
+
+        auto mk_model_res = qwen35::Qwen35Model::adopt(std::move(mk_w), mk_cfg);
+        check(mk_model_res.ok(), std::string("Qwen35Model::adopt for MK definition: ") +
+                                     (mk_model_res.ok() ? "" : mk_model_res.status().message()));
+        if (mk_model_res.ok()) {
+            runtime::ExecutorConfig ec;
+            ec.max_batch_rows = 64u;
+            ec.max_scheduled_requests = 16u;
+            auto def = qwen35::build_model_definition(mk_model_res.value(), ec);
+            check(def.ok(), "build_model_definition ok");
+            if (def.ok()) {
+                const auto& cd = def.value().config.custom_decode;
+                check(cd.dispatch_tag == 5u, "custom_decode dispatch_tag == 5");
+                check(cd.whole_program_dispatch != nullptr &&
+                          cd.whole_program_eligible != nullptr &&
+                          cd.verify_batch_row_budget != nullptr,
+                      "custom_decode hooks wired");
+                check(cd.verify_batch_row_budget(
+                          static_cast<uint32_t>(kernel::KVCacheDType::ROTG4)) == 45u,
+                      "verify_batch_row_budget == 45");
+                check(cd.max_decode_graph_requests == kernel::kGdnDenseVerifyMaxM,
+                      "max_decode_graph_requests == 64");
             }
         }
     }

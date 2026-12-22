@@ -116,7 +116,7 @@ uint32_t default_mtp_auto_verify_budget(
     bool serial_verify) noexcept {
     if (serial_verify) return 0u;
     if (!is_power_of_two_degree(tp_size)) return 0u;
-    return model_verify_row_budget >= 64u ? model_verify_row_budget : 0u;
+    return model_verify_row_budget >= 32u ? model_verify_row_budget : 0u;
 }
 
 uint32_t default_dflash2_auto_verify_budget(

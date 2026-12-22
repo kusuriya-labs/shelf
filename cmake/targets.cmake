@@ -857,6 +857,9 @@ shelf_set_hip_archs(shelf_mtp)
 add_library(shelf_qwen35_runtime STATIC
     src/shelf/models/qwen35/model/direct_forward.hip
     src/shelf/models/qwen35/model/executor_definition.cpp
+    src/shelf/models/qwen35/model/megakernel_dispatch.hip
+    src/shelf/models/qwen35/kernels/megakernel.hip
+    src/shelf/models/qwen35/kernels/verify_megakernel.hip
     src/shelf/models/qwen35/weights/tp_rank_model.cpp
 )
 target_compile_features(shelf_qwen35_runtime PRIVATE cxx_std_20)

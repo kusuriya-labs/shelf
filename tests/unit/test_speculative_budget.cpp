@@ -84,6 +84,10 @@ static void test_engine_auto_defaults_and_ar_guard() {
           "4x Flash-Next TP=4 MTP auto budget is 64");
     check(rt::default_mtp_auto_verify_budget(64u, 8u, false) == 64u,
           "power-of-two TP=8 MTP auto budget is 64");
+    check(rt::default_mtp_auto_verify_budget(45u, 1u, false) == 45u,
+          "Qwen3.5 Dense 45-row MTP auto budget is honored");
+    check(rt::default_mtp_auto_verify_budget(31u, 1u, false) == 0u,
+          "sub-32 MTP auto budget stays 0");
     check(rt::default_mtp_auto_verify_budget(0u, 4u, false) == 0u,
           "4x non-budget model MTP auto budget is 0");
     check(rt::default_mtp_auto_verify_budget(64u, 1u, true) == 0u,
