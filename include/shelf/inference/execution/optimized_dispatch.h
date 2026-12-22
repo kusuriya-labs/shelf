@@ -20,7 +20,20 @@ enum class KernelMode : uint8_t {
     Auto,
 };
 
+KernelMode current_kernel_mode() noexcept;
 Result<KernelMode> read_kernel_mode();
+
+class ScopedKernelModeOverride {
+public:
+    explicit ScopedKernelModeOverride(KernelMode mode) noexcept;
+    ~ScopedKernelModeOverride() noexcept;
+    ScopedKernelModeOverride(const ScopedKernelModeOverride&) = delete;
+    ScopedKernelModeOverride& operator=(const ScopedKernelModeOverride&) = delete;
+
+private:
+    bool had_previous_ = false;
+    KernelMode previous_ = KernelMode::Auto;
+};
 
 enum class OptimizedLaunchKind : uint8_t {
     NotApplicable,

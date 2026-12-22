@@ -26,7 +26,6 @@
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/inference/execution/hyper_connection_dispatch.h>
-#include <shelf/inference/execution/looped_qwen_dispatch.h>
 #include <shelf/inference/execution/ple_dispatch.h>
 #include <shelf/inference/execution/qsa_dispatch.h>
 #include <shelf/inference/execution/fp8_ptpc_dispatch.h>
@@ -899,15 +898,30 @@ Result<OptimizedLaunchResult> launch_linear_exl3_mul24_resolved(
     return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
 
+namespace {
+
+thread_local bool g_kernel_mode_override_active = false;
+thread_local KernelMode g_kernel_mode_override = KernelMode::Auto;
+
+}
+
+KernelMode current_kernel_mode() noexcept {
+    return g_kernel_mode_override_active ? g_kernel_mode_override : KernelMode::Auto;
+}
+
 Result<KernelMode> read_kernel_mode() {
-    const char* e = std::getenv("SHELF_QWEN35_KERNEL_MODE");
-    if (e == nullptr || e[0] == '\0')
-        return KernelMode::Auto;
-    if (std::strcmp(e, "auto") == 0)
-        return KernelMode::Auto;
-    if (std::strcmp(e, "correctness") == 0)
-        return KernelMode::Correctness;
-    return Status::invalid_argument("invalid SHELF_QWEN35_KERNEL_MODE", __FILE__, __LINE__);
+    return current_kernel_mode();
+}
+
+ScopedKernelModeOverride::ScopedKernelModeOverride(KernelMode mode) noexcept
+    : had_previous_(g_kernel_mode_override_active), previous_(g_kernel_mode_override) {
+    g_kernel_mode_override_active = true;
+    g_kernel_mode_override = mode;
+}
+
+ScopedKernelModeOverride::~ScopedKernelModeOverride() noexcept {
+    g_kernel_mode_override_active = had_previous_;
+    g_kernel_mode_override = previous_;
 }
 
 hipError_t launch_boundary_rotate_fast(const ::shelf::kernel::PlamoExl3ProjectionGroup&,

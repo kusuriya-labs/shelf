@@ -146,35 +146,9 @@ int main() {
           "external_hidden_width and normed_token_hidden_width scale wide residual buffers");
 
     {
-        const char* prev_env = std::getenv("SHELF_QSA_INDEX_DTYPE");
-        const std::optional<std::string> saved =
-            prev_env != nullptr ? std::optional<std::string>(prev_env) : std::nullopt;
-        unsetenv("SHELF_QSA_INDEX_DTYPE");
         const auto def_res = shelf::state::resolve_qsa_index_dtype();
         check(def_res.ok() && def_res.value() == shelf::state::QsaIndexDType::INT8_SCALED,
-              "unset SHELF_QSA_INDEX_DTYPE defaults to int8");
-        setenv("SHELF_QSA_INDEX_DTYPE", "", 1);
-        const auto empty_res = shelf::state::resolve_qsa_index_dtype();
-        check(!empty_res.ok(),
-              "reject empty SHELF_QSA_INDEX_DTYPE");
-        setenv("SHELF_QSA_INDEX_DTYPE", "int8", 1);
-        const auto int8_res = shelf::state::resolve_qsa_index_dtype();
-        check(int8_res.ok() && int8_res.value() == shelf::state::QsaIndexDType::INT8_SCALED,
-              "SHELF_QSA_INDEX_DTYPE=int8 resolves to INT8_SCALED");
-        setenv("SHELF_QSA_INDEX_DTYPE", "bf16", 1);
-        const auto bf16_res = shelf::state::resolve_qsa_index_dtype();
-        check(bf16_res.ok() && bf16_res.value() == shelf::state::QsaIndexDType::BF16,
-              "SHELF_QSA_INDEX_DTYPE=bf16 resolves to BF16");
-        for (const char* bad : {"fp8", "fp8_blk", "fp8_scaled", "invalid", "INT8", "BF16"}) {
-            setenv("SHELF_QSA_INDEX_DTYPE", bad, 1);
-            const auto bad_res = shelf::state::resolve_qsa_index_dtype();
-            check(!bad_res.ok(), std::string("reject invalid SHELF_QSA_INDEX_DTYPE=") + bad);
-        }
-        if (saved.has_value()) {
-            setenv("SHELF_QSA_INDEX_DTYPE", saved->c_str(), 1);
-        } else {
-            unsetenv("SHELF_QSA_INDEX_DTYPE");
-        }
+              "resolve_qsa_index_dtype resolves to INT8_SCALED");
 
         const auto check_savings = [&](std::uint32_t ctx_tokens, std::size_t expected_mib,
                                        const char* label) {

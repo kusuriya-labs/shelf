@@ -73,10 +73,11 @@ void test_eligibility_contract() {
     check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx), "Prefill rejected");
     ctx.role = rt::ExecutionRole::Decode;
 
-    setenv("SHELF_QWEN35_KERNEL_MODE", "correctness", 1);
-    check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx),
-          "SHELF_QWEN35_KERNEL_MODE=correctness disables megakernel");
-    unsetenv("SHELF_QWEN35_KERNEL_MODE");
+    {
+        shelf::execution::ScopedKernelModeOverride guard(shelf::execution::KernelMode::Correctness);
+        check(!shelf::qwen4::qwen4_35b_megakernel_eligible(ctx),
+              "KernelMode::Correctness disables megakernel");
+    }
 
     {
         int dummy = 1;

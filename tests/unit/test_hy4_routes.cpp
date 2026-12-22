@@ -145,10 +145,6 @@ int main() {
         barrier.arrive_and_wait();
         again.join();
     }
-    check(multi_gpu_vmm_allowed(1, "1"), "単一 GPU の VMM が拒否されました");
-    check(multi_gpu_vmm_allowed(4, "0"), "通常の複数 GPU 実行が拒否されました");
-    check(!multi_gpu_vmm_allowed(2, "1") && !multi_gpu_vmm_allowed(4, "1"),
-          "複数 GPU の VMM が拒否されません");
     for (int rows : {1, 8, 24, 1024, expert_tile_rows - 1, expert_tile_rows}) {
         for (int ranks : {1, 3, 4}) {
             std::array<int, 512> owners{};

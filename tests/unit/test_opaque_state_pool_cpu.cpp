@@ -293,7 +293,6 @@ hipError_t hipMemcpyAsync(void* dst, const void* src, std::size_t bytes, hipMemc
 }
 
 int main() try {
-    unsetenv("SHELF_ARENA_VMM");
     test_layout_validation();
     test_pool_lifecycle_and_transfers();
     test_model_slot_views();

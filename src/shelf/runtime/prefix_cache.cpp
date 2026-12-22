@@ -973,14 +973,14 @@ Result<PrefixCache> PrefixCache::create(
         cache.kv_tier_state_tag_ = cache.exact_tier_tag_;
         auto ns = kv_tier_model_namespace(config.kv_tier_shared_namespace, cache.kv_tier_state_tag_,
                                           bindings.execution_tag, config.model_dir,
-                                          config.loop_adapter, config.draft_model_dir);
+                                          std::string{}, config.draft_model_dir);
         if (!ns.ok()) return ns.status();
         cache.exact_tier_namespace_ = ns.value();
         if (cache.state_->tier_format() == KvTierStateFormat::GdnInt8) {
             cache.kv_tier_state_tag_ ^= 0x47444e494e543802ull;
             ns = kv_tier_model_namespace(config.kv_tier_shared_namespace, cache.kv_tier_state_tag_,
                                          bindings.execution_tag, config.model_dir,
-                                         config.loop_adapter, config.draft_model_dir);
+                                         std::string{}, config.draft_model_dir);
             if (!ns.ok()) return ns.status();
         }
         cache.config_.kv_tier_shared_namespace = ns.value();

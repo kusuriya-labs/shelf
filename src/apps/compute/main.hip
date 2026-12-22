@@ -258,10 +258,6 @@ int main(int argc, char** argv) {
         : shelf::state::default_kv_l2_cache_config();
     config.working_set_reserve_bytes =
         static_cast<std::size_t>(opt.working_set_reserve_gib) * 1024ull * 1024ull * 1024ull;
-    config.loop_adapter = opt.loop_adapter;
-    config.loop_depth = static_cast<uint32_t>(opt.loop_depth);
-    config.loop_gate = shelf::runtime::LoopGateMode::Think;
-    config.loop_cd_alpha = -1.0f;
     config.ja_langmix_guard = opt.ja_langmix_guard;
     config.logit_bias_file = opt.logit_bias_file;
     if (resolved.has_rope_profile) config.rope_profile = resolved.rope_profile;

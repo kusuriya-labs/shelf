@@ -42,10 +42,6 @@ inline bool lm_head_tp_supported(int ranks) {
     return ranks > 1 && hy4_vocab_size % (ranks * hy4_lm_head_tile) == 0;
 }
 
-inline bool multi_gpu_vmm_allowed(int ranks, std::string_view vmm) {
-    return ranks <= 1 || vmm != "1";
-}
-
 struct alignas(16) PrefillRoutes {
     struct Choice { int expert; float weight; };
     Choice choices[16];

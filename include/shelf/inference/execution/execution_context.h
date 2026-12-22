@@ -440,10 +440,6 @@ struct HostExecutionContext {
     McuMtpVerifyTail* mcu_mtp_tail = nullptr;
     ::shelf::runtime::gpu_mcu::McuMultiReqBurstContext* mcu_batch_burst = nullptr;
     std::uint8_t layer_override_injected[8] = {};
-    uint32_t* loop_think_state = nullptr;
-    uint32_t* loop_think_mask = nullptr;
-    uint32_t loop_think_state_capacity = 0;
-    uint32_t loop_think_mask_capacity = 0;
     const ::shelf::runtime::WeightSlot* device_weights = nullptr;
     const ::shelf::runtime::DeviceRequestDescriptor* prefix_capture_phase1_device_requests = nullptr;
     const ::shelf::runtime::DeviceRequestDescriptor* prefix_capture_phase1_staged_requests = nullptr;

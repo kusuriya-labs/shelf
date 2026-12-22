@@ -45,13 +45,8 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     direct_opts.hidden_taps = std::span<const std::uint32_t>(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
     direct_opts.expose_wide_hidden = config.emit_normed_token_hidden;
-    direct_opts.looped_adapter = model.looped_adapter();
-    direct_opts.loop_depth = config.loop_depth;
-    direct_opts.loop_gate = config.loop_gate;
-    direct_opts.loop_cd_alpha = config.loop_cd_alpha;
     direct_opts.enable_cvec =
-        !qwen4::qwen4_flashnext_megakernel_capable(cfg, model.weights()) &&
-        config.loop_depth <= 1u;
+        !qwen4::qwen4_flashnext_megakernel_capable(cfg, model.weights());
     direct_opts.max_batch_rows = config.max_batch_rows != 0u ? config.max_batch_rows : 16u;
     direct_opts.max_output_rows =
         config.max_scheduled_output_rows != 0u ? config.max_scheduled_output_rows : 16u;
@@ -60,23 +55,6 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
 
     ::shelf::runtime::ExecutorConfig exec_config = config;
     exec_config.direct_forward = std::move(direct.value().hooks);
-    std::uint32_t extra_gdn = 0u;
-    std::uint32_t extra_attn = 0u;
-    if (model.looped_adapter() != nullptr && config.loop_depth > 1u) {
-        exec_config.loop_core_start = model.looped_adapter()->meta.core_start;
-        exec_config.loop_core_end = model.looped_adapter()->meta.core_end;
-        exec_config.loop_think_start_id = model.looped_adapter()->think_start_token_id;
-        exec_config.loop_think_end_id = model.looped_adapter()->think_end_token_id;
-        if (exec_config.loop_core_end > exec_config.loop_core_start &&
-            exec_config.loop_core_end <= cfg.num_hidden_layers) {
-            const std::uint32_t extra_passes = config.loop_depth - 1u;
-            for (std::uint32_t l = exec_config.loop_core_start;
-                 l < exec_config.loop_core_end; ++l) {
-                if (qhy::layer_is_gdn(cfg, l)) extra_gdn += extra_passes;
-                else extra_attn += extra_passes;
-            }
-        }
-    }
 
     ::shelf::runtime::ExecutorModelInput input;
     input.model.geometry.hidden_size = cfg.hidden_size;
@@ -93,7 +71,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(cfg.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        static_cast<std::uint32_t>(qhy::count_layer_topology(cfg).attention_layers) + extra_attn;
+        static_cast<std::uint32_t>(qhy::count_layer_topology(cfg).attention_layers);
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
@@ -148,7 +126,7 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
         ? cfg.declared_model_type : cfg.declared_text_model_type;
     exec_config.default_verify_graph_cache = identity == "qwen3_5_qsa";
     const auto state_layouts = qwen4::qwen4_state_pool_layouts(
-        cfg, direct_opts.max_context_tokens, extra_attn);
+        cfg, direct_opts.max_context_tokens, 0u);
     input.uses_qsa_state = state_layouts.uses_qsa;
     input.qsa_layers = state_layouts.qsa.num_qsa_states;
     input.qsa_head_dim = state_layouts.qsa.head_dim;
@@ -157,47 +135,6 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     input.uses_ple_conv_state = state_layouts.uses_ple_conv;
     input.ple_conv_layers = state_layouts.ple_conv.num_ple_states;
     input.ple_conv_channels = state_layouts.ple_conv.channels;
-
-    if (config.loop_depth > 1u) {
-        const std::uint32_t expected_gdn_layers =
-            static_cast<std::uint32_t>(qhy::count_layer_topology(cfg).gdn_layers) + extra_gdn;
-        const auto expected_gdn = make_gdn_state_layout_local(
-            cfg, expected_gdn_layers,
-            config.tp != nullptr ? config.tp->local_gdn_key_heads
-                                 : static_cast<std::uint32_t>(cfg.linear_num_key_heads),
-            config.tp != nullptr ? config.tp->local_gdn_value_heads
-                                 : static_cast<std::uint32_t>(cfg.linear_num_value_heads));
-        const std::uint32_t expected_attn_layers = exec_config.kv.num_attention_layers;
-        const std::uint32_t expected_kv_heads = exec_config.kv.kv_heads;
-        const std::uint32_t expected_head_dim = exec_config.kv.head_dim;
-        exec_config.validate_geometry = [expected_gdn_layers, expected_gdn,
-                                         expected_attn_layers, expected_kv_heads,
-                                         expected_head_dim](
-            const ::shelf::state::GdnStatePoolLayout& actual_gdn,
-            const ::shelf::state::PagedKVPool& kv_pool) -> Status {
-            const bool empty_gdn =
-                actual_gdn.num_gdn_states == 0u && expected_gdn_layers == 0u;
-            if (!empty_gdn &&
-                (actual_gdn.num_gdn_states != expected_gdn.num_gdn_states ||
-                 actual_gdn.conv_dim != expected_gdn.conv_dim ||
-                 actual_gdn.conv_history != expected_gdn.conv_history ||
-                 actual_gdn.num_v_heads != expected_gdn.num_v_heads ||
-                 actual_gdn.head_k != expected_gdn.head_k ||
-                 actual_gdn.head_v != expected_gdn.head_v)) {
-                return Status::invalid_argument(
-                    "Qwen4Exp GDN state pool geometry does not match looped config",
-                    __FILE__, __LINE__);
-            }
-            if (kv_pool.num_attention_layers() != expected_attn_layers ||
-                kv_pool.kv_heads() != expected_kv_heads ||
-                kv_pool.head_dim() != expected_head_dim) {
-                return Status::invalid_argument(
-                    "Qwen4Exp KV pool geometry does not match looped config",
-                    __FILE__, __LINE__);
-            }
-            return Status::make_ok();
-        };
-    }
 
     ::shelf::runtime::ModelDefinition definition;
     definition.input = std::move(input);

@@ -9,13 +9,11 @@ Boundary:
 Concurrency:
   * four ~6.5K-token requests run concurrently within the single-context KV
     capacity and all complete
-  * the compute batch trace shows multi-request scheduler steps
 """
 
 from __future__ import annotations
 
 import json
-import re
 import sys
 import tempfile
 import threading
@@ -176,17 +174,8 @@ def main() -> int:
                            kv_cache_dtype="bf16", mtp=False,
                            arena_gib=resolve_arena_gib(),
                            startup_timeout=360.0,
-                           env={"SHELF_BATCH_TRACE": "1",
-                                "SHELF_COMPUTE_LOG": str(concurrency_log)}) as h2:
+                           env={"SHELF_COMPUTE_LOG": str(concurrency_log)}) as h2:
             concurrency_batch(checker, processor, h2)
-
-        text = concurrency_log.read_text(errors="replace") \
-            if concurrency_log.exists() else ""
-        steps = [int(m) for m in re.findall(r"SHELF_BATCH_STEP requests=(\d+)", text)]
-        checker.check("batch-trace-present", bool(steps), f"steps={len(steps)}")
-        checker.check("multi-request-step", bool(steps) and max(steps) >= 2,
-                      f"max_requests={max(steps) if steps else 0} sample={steps[:10]}")
-        print(f"batch steps={len(steps)} max_requests={max(steps) if steps else 0}")
     except Exception as exc:  # noqa: BLE001
         checker.check("exception", False, repr(exc))
     return checker.done()

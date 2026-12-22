@@ -240,7 +240,6 @@ hipError_t hipMemcpyAsync(void* dst, const void* src, std::size_t bytes, hipMemc
 }
 
 int main() try {
-    unsetenv("SHELF_ARENA_VMM");
     test_registry_and_runner_lifecycle();
     require(allocations.empty(), "all test allocations released");
     return 0;

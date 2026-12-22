@@ -22,13 +22,7 @@ Qwen3.5 の推論を実際に走らせる、ホスト側ランタイムから GP
 - **Correctness** : 1 dispatch ごとに `KernelId` ごとに特殊化されたカーネル `model_dispatch_kernel<Id>` を1回 launch し、op 単位で対応する `detail::exec_*` を実行する。実装は `correctness/detail/*.inc` に分割し、単一 TU に include する。`PAGED_ATTENTION` は 32 lane の wave 協調ループで実行する。
 - **Optimized(Auto)** : 各 dispatch を op ごとの専用 launcher で実行する。単体 launcher は 1 dispatch を消費する。
 
-モードは環境変数 `SHELF_QWEN35_KERNEL_MODE` で決まる。
-
-- 未設定 / `auto` → `Auto`（optimized 優位、失敗時は correctness にフォールバック）
-- `correctness` → 常に correctness
-- 他 → エラー
-
-`read_kernel_mode()` が読む。
+通常実行時は常に `Auto`（optimized 優位、失敗時は correctness にフォールバック）で動作する。C++ テスト専用の切り替えには `shelf::execution::ScopedKernelModeOverride` を使う（`current_kernel_mode()` / `read_kernel_mode()` が参照する）。
 
 optimized カーネルは各 launcher 内で shape / dtype / preshuffle contract を検証し、非対応なら `NotApplicable` を返す。その dispatch は correctness 経路で走る。
 
@@ -548,7 +542,7 @@ Qwen35 の top-level load path は partition plan を
   - `gdn_geometry.h` / `gated_attention_geometry.h` / `gdn_lowering.h`（`emit_gdn`） /
     `gated_attention_lowering.h`（`emit_gated_attention`） / `block_lowering.h` / `head_lowering.h`
 - `include/shelf/models/common/`（モデル構造非依存ヘルパー）
-  - `geometry_check.h` / `emitter.h` / `weight_slot.h` / `rope_profile.h` / `looped_adapter_io.h` / `tensor_partition.h`
+  - `geometry_check.h` / `emitter.h` / `weight_slot.h` / `rope_profile.h` / `tensor_partition.h`
 
 ### Weights / Config
 
@@ -590,17 +584,6 @@ Qwen3.5 の config・weight・validation・TP plan は `shelf::qwen35` が直接
   - `KernelId` enum
 - `include/shelf/runtime/execution/dispatch_view.h`
   - 参照・ベンチマーク用の `DispatchBinding` / `DeviceProgramView`
-
-### Looped Adapter（後付け中間層ループ + `<think>` ゲート付き LoopCD-Hidden）
-
-- `include/shelf/runtime/loop_gate.h` / `include/shelf/models/qwen35/model/looped_adapter.h` / `src/shelf/models/qwen35/model/looped_adapter.cpp`
-  - `LoopedAdapterWeights` は `ckpt_*.json` と `ckpt_*.safetensors` を読み込み、slot clamping（$\hat{p} = \min(e, T_{\max}-2)$, $\hat{q} = \min(T-2-e, T_{\max}-2)$）をロード時に解決した上で、WorkspaceEntry ゲート（$\tanh(g_{\text{state}})$ / $g_{\text{mix}}$）・CrossPassMixer ゲート（$\gamma$ / $\delta\kappa$）・rank-16 LoRA pass ゲートを F32 静的パラメータ、低ランク射影行列を BF16 `MatrixWeight` として GPU arena へ配置する。
-- `src/shelf/models/qwen35/model/direct_forward.hip`
-  - `loop_depth == 1`（およびアダプタ未指定時）は従来と同一の単一パス lowering を生成する。
-  - `loop_depth >= 2` では Prelude (`[0, core_start)`) の出力を `anchor` として保持し、Core (`[core_start, core_end)`) を $T$ 回反復する。各パスごとに独立した KV / GDN 状態スロット（`attention_layers + (T-1) * core_attn`、`gdn_layers + (T-1) * core_gdn`）を割り当て、追加パス先頭で `LoopedWorkspaceEntryNode`、各 Core 層前で `LoopedCrossPassMixerNode`、対象 linear 後へ `LoopedLoraAddNode` を挿入する。`DFlash2` の hidden tap が Core 内を指す場合は最終 Core パス（`pass == T - 1`）の出力を接続する。Core 終了後、`alpha != 0` かつ `loop_gate != Off` の場合は `LoopedCdHiddenNode` を経て Coda（先頭 `coda_lora_layers` に LoRA）へ進む。
-- `src/shelf/kernels/arch/looped_qwen/looped_qwen.hip` / `src/shelf/inference/execution/looped_qwen_dispatch.hip`
-  - HIP Graph キャプチャ安全な `looped_think_mask_kernel` と `looped_cd_hidden_kernel` により、Decode / Prefill（`ExecutionClass != SPEC_VERIFY`）と投機 Verify（chain および `tree_row_parent` による木構造）の双方で `<think>...</think>`（`include_end_token = false`）の逐次等価マスク $\mu_m \in \{0, 1\}$ を評価し、Verify 完了後は `commit_loop_think_row` で勝ち残り行 $m^*$ の状態を `loop_think_state[slot]` へ確定する。
-  - ゲート用の状態と行マスクは `think` で外挿が有効なときだけ確保する。各要求の先頭行は保存済みスロットから開始し、接頭辞長 0 では初期値 0 に戻す。木の親番号はバッチ全体の行番号であり、検証要求の行範囲内で親から子の順に評価する。通常の prefill と decode は同じバッチ内でも要求ごとに逐次処理する。
 
 ### Selector
 

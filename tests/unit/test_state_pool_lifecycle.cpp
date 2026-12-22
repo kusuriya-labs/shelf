@@ -92,22 +92,6 @@ void test_arena() {
     GpuArena closed(std::move(dst));
     require(closed.is_shutdown() && !closed.allocate_aligned(1, 1).ok(), "move closed arena");
 
-    setenv("SHELF_ARENA_VMM", "1", 1);
-    auto vmm = take(GpuArena::create(0, 512ull << 20));
-    take(vmm.allocate_aligned(256ull << 20, 1));
-    take(vmm.allocate_aligned(256ull << 20, 1));
-    fail_device = true;
-    require(!vmm.shutdown().ok() && unmaps == 0, "failed device switch keeps ownership");
-    fail_device = false;
-    unmap_failures = release_failures = free_failures = 1;
-    auto first = vmm.shutdown();
-    require(!first.ok() && first.message().find("hipMemUnmap") != std::string::npos &&
-            unmaps == 2 && releases == 1 && frees == 0, "first failure and independent cleanup");
-    auto second = vmm.shutdown();
-    require(!second.ok() && second.message().find("hipMemAddressFree") != std::string::npos &&
-            unmaps == 3 && releases == 3 && frees == 1, "retry only unfinished operations");
-    require(vmm.shutdown().ok() && frees == 2 && releases == 3 && unmaps == 3, "retry VA free");
-    unsetenv("SHELF_ARENA_VMM");
 }
 
 void test_layout() {
@@ -565,7 +549,6 @@ hipError_t hipGetLastError() { return hipSuccess; }
 }
 
 int main() try {
-    unsetenv("SHELF_ARENA_VMM");
     bool launched = true;
     require(kernel::try_launch_moe_b1_persistent_m1({}, nullptr, launched) == hipSuccess && !launched,
             "non-cooperative device selects split MoE");

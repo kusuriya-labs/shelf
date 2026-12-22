@@ -9,7 +9,6 @@
 #include <shelf/inference/execution/gdn_recurrence_dispatch.h>
 #include <shelf/inference/execution/hyper_connection_dispatch.h>
 #include <shelf/inference/execution/kv_append_dispatch.h>
-#include <shelf/inference/execution/looped_qwen_dispatch.h>
 #include <shelf/inference/execution/moe_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>

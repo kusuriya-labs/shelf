@@ -1,6 +1,5 @@
 #include "suite_spec.h"
 
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/tp/parallel_topology.h>
 
 #include <nlohmann/json.hpp>
@@ -551,8 +550,7 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
             "mode", "context", "ctx", "tokens", "gen", "prefill_chunk", "warmup",
             "compute_logits", "tokens_file", "token_file", "tokens_offset",
             "gap_keepalive", "gap_keepalive_flags", "decode_backend",
-            "output", "perf_stats_output",
-            "loop_depth", "loop_gate", "loop_cd_alpha"
+            "output", "perf_stats_output"
         };
         for (const auto& kv : obj.items()) {
             if (!kAllowed.count(kv.key())) {
@@ -579,10 +577,6 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         tg.tokens_file = defaults.tokens_file;
         tg.tokens_offset = defaults.tokens_offset;
         tg.decode_backend = defaults.decode_backend;
-        tg.loop_adapter = defaults.loop_adapter;
-        tg.loop_depth = defaults.loop_depth;
-        tg.loop_gate = defaults.loop_gate;
-        tg.loop_cd_alpha = defaults.loop_cd_alpha;
         if (defaults.prefill_chunk > 0) tg.prefill_chunk = defaults.prefill_chunk;
 
         if (obj.contains("mode")) {
@@ -682,40 +676,6 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
                 return false;
             }
             tg.perf_stats_output = obj["perf_stats_output"].get<std::string>();
-        }
-        if (obj.contains("loop_depth")) {
-            if (!json_get_int(obj["loop_depth"], tg.loop_depth) ||
-                tg.loop_depth <= 0 || tg.loop_depth > 32) {
-                error = ctx + " (tg): invalid 'loop_depth' (expected 1..32)";
-                return false;
-            }
-        }
-        if (obj.contains("loop_gate")) {
-            if (!obj["loop_gate"].is_string()) {
-                error = ctx + " (tg): 'loop_gate' must be a string";
-                return false;
-            }
-            tg.loop_gate = obj["loop_gate"].get<std::string>();
-            shelf::runtime::LoopGateMode parsed = shelf::runtime::LoopGateMode::Think;
-            if (!shelf::runtime::parse_loop_gate_mode(tg.loop_gate, parsed)) {
-                error = ctx + " (tg): invalid 'loop_gate' (expected think | always | off)";
-                return false;
-            }
-        }
-        if (obj.contains("loop_cd_alpha")) {
-            if (!json_get_double(obj["loop_cd_alpha"], tg.loop_cd_alpha) ||
-                tg.loop_cd_alpha > 2.0 ||
-                !std::isfinite(static_cast<float>(tg.loop_cd_alpha))) {
-                error = ctx + " (tg): invalid 'loop_cd_alpha'";
-                return false;
-            }
-        }
-        if (tg.loop_depth == 0) {
-            tg.loop_depth = tg.loop_adapter.empty() ? 1 : 2;
-        }
-        if (tg.loop_depth > 1 && tg.loop_adapter.empty()) {
-            error = ctx + " (tg): loop_depth > 1 requires loop_adapter";
-            return false;
         }
         out.tg = std::move(tg);
         return true;
@@ -1327,7 +1287,7 @@ bool parse_shorthand_to_json(const std::string& raw, json& out, std::string& err
             static const std::set<std::string> kStringKeys = {
                 "name", "mode", "kv_cache_dtype", "rope_factor",
                 "tokens_file", "token_file", "prompt_file", "input_ids_file",
-                "decode_backend", "output", "perf_stats_output", "loop_gate",
+                "decode_backend", "output", "perf_stats_output",
                 "dump", "dump_logits", "compare", "reference_logits",
                 "dflash2_model_dir", "dflash2_dir", "dfly_dir", "spec_budget_policy"
             };
@@ -1337,7 +1297,7 @@ bool parse_shorthand_to_json(const std::string& raw, json& out, std::string& err
                 "dflash2_adaptive", "dfly_adaptive"
             };
             static const std::set<std::string> kDoubleKeys = {
-                "loop_cd_alpha", "min_tok_s_per_user", "temperature", "top_p", "min_p"
+                "min_tok_s_per_user", "temperature", "top_p", "min_p"
             };
             if (key == "concurrencies") {
                 std::vector<int> list;
@@ -1514,9 +1474,7 @@ void print_suite_usage(FILE* out) {
         "  --spec-budget-policy MODE    default speculative budget policy: auto | concentrate | balanced (default auto)\n"
         "  --kv-pool-tokens N           Hy4-Flash paged KV pool token capacity (default 0 = auto)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
-        "  --moe-host-experts N         routed experts per layer kept in host memory (default 0)\n"
-        "  --loop-adapter PATH          retrofitted looped Qwen adapter safetensors or directory\n"
-        "  --loop-depth T               default recurrent middle-layer loop passes T >= 1\n");
+        "  --moe-host-experts N         routed experts per layer kept in host memory (default 0)\n");
 }
 
 bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
@@ -1793,17 +1751,6 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.kv_pool_tokens = true;
-        } else if (key == "--loop-adapter") {
-            if (!need_value(opts.loop_adapter)) return false;
-            opts.cli_set.loop_adapter = true;
-        } else if (key == "--loop-depth") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.loop_depth) ||
-                opts.loop_depth <= 0 || opts.loop_depth > 32) {
-                if (error.empty()) error = "invalid --loop-depth (expected 1..32)";
-                return false;
-            }
-            opts.cli_set.loop_depth = true;
         } else if (key == "--moe-cpu") {
             opts.moe_cpu = true;
         } else if (key == "--moe-host-experts") {
@@ -1847,7 +1794,6 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
         "engram_dir", "placement", "dfly_dir", "dfly_drafts", "dfly_adaptive",
         "spec_verify_budget", "spec_budget_policy",
         "kv_pool_tokens",
-        "loop_adapter", "loop_depth", "loop_gate", "loop_cd_alpha",
         "cases"
     };
     for (const auto& kv : doc.items()) {
@@ -2220,40 +2166,6 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
         }
         if (!opts.cli_set.kv_pool_tokens) opts.kv_pool_tokens = v;
     }
-    if (doc.contains("loop_adapter")) {
-        if (!doc["loop_adapter"].is_string()) {
-            error = "spec: 'loop_adapter' must be a string";
-            return false;
-        }
-        if (!opts.cli_set.loop_adapter) opts.loop_adapter = doc["loop_adapter"].get<std::string>();
-    }
-    if (doc.contains("loop_depth")) {
-        int ld = 0;
-        if (!json_get_int(doc["loop_depth"], ld) || ld <= 0 || ld > 32) {
-            error = "spec: invalid 'loop_depth'";
-            return false;
-        }
-        if (!opts.cli_set.loop_depth) opts.loop_depth = ld;
-    }
-    if (doc.contains("loop_gate")) {
-        shelf::runtime::LoopGateMode gate = shelf::runtime::LoopGateMode::Think;
-        if (!doc["loop_gate"].is_string() ||
-            !shelf::runtime::parse_loop_gate_mode(doc["loop_gate"].get<std::string>(), gate)) {
-            error = "spec: invalid 'loop_gate'";
-            return false;
-        }
-        if (!opts.cli_set.loop_gate) opts.loop_gate = doc["loop_gate"].get<std::string>();
-    }
-    if (doc.contains("loop_cd_alpha")) {
-        double alpha = -1.0;
-        if (!json_get_double(doc["loop_cd_alpha"], alpha) || alpha > 2.0 ||
-            !std::isfinite(static_cast<float>(alpha))) {
-            error = "spec: invalid 'loop_cd_alpha'";
-            return false;
-        }
-        if (!opts.cli_set.loop_cd_alpha) opts.loop_cd_alpha = alpha;
-    }
-
     if (doc.contains("cases")) {
         if (!doc["cases"].is_array()) {
             error = "spec: 'cases' must be a JSON array";
@@ -2310,13 +2222,6 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
             error = "--device entries must be unique";
             return false;
         }
-    }
-    if (opts.loop_depth > 1 && opts.loop_adapter.empty()) {
-        error = "--loop-depth > 1 requires --loop-adapter";
-        return false;
-    }
-    if (opts.loop_depth == 0) {
-        opts.loop_depth = opts.loop_adapter.empty() ? 1 : 2;
     }
     if (opts.cases.empty()) {
         error = "suite requires at least one case via --spec or --case";

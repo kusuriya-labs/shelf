@@ -22,13 +22,11 @@
 #include <shelf/models/qwen35/model/executor_definition.h>
 #include <shelf/models/qwen35/model/executor_footprint.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/model/looped_adapter.h>
 #include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
-#include <shelf/models/qwen4/exp/looped_adapter.h>
 #include <shelf/models/qwen4/exp/model.h>
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/models/qwen4/exp/weights.h>
@@ -373,22 +371,6 @@ inline state::GdnStatePoolLayout make_family_gdn_state_layout(
     return shelf::qwen4::make_gdn_state_layout(tc);
 }
 
-inline state::GdnStatePoolLayout make_family_gdn_state_layout_local(
-    const shelf::qwen35::Qwen35TextConfig& tc,
-    std::uint32_t gdn_layers,
-    std::uint32_t local_kh,
-    std::uint32_t local_vh) {
-    return shelf::qwen35::make_qwen35_gdn_state_layout_local(tc, gdn_layers, local_kh, local_vh);
-}
-
-inline state::GdnStatePoolLayout make_family_gdn_state_layout_local(
-    const shelf::qwen4::Qwen4TextConfig& tc,
-    std::uint32_t gdn_layers,
-    std::uint32_t local_kh,
-    std::uint32_t local_vh) {
-    return shelf::qwen4::make_gdn_state_layout_local(tc, gdn_layers, local_kh, local_vh);
-}
-
 template <typename Config>
 ModelRuntimeInfo make_hybrid_runtime_info(
     const Config& tc,
@@ -449,17 +431,10 @@ ModelInfo make_dense_model_info(
 }
 
 template <typename Config>
-state::GdnStatePoolLayout make_hybrid_gdn_layout_for_loop(
+state::GdnStatePoolLayout make_hybrid_gdn_layout(
     const Config& tc,
-    std::uint32_t eff_gdn_layers,
-    std::uint32_t loop_depth) noexcept {
+    std::uint32_t eff_gdn_layers) noexcept {
     if (eff_gdn_layers == 0u) return {};
-    if (loop_depth > 1u) {
-        return make_family_gdn_state_layout_local(
-            tc, eff_gdn_layers,
-            static_cast<std::uint32_t>(tc.linear_num_key_heads),
-            static_cast<std::uint32_t>(tc.linear_num_value_heads));
-    }
     return make_family_gdn_state_layout(tc);
 }
 
@@ -525,39 +500,13 @@ std::vector<state::StateSpec> make_qwen4_state_specs(
 }
 
 template <typename Config>
-std::uint32_t compute_effective_attention_layers(
-    const Config& tc,
-    std::uint32_t loop_depth,
-    std::uint32_t core_start,
-    std::uint32_t core_end) noexcept {
-    std::uint32_t base = static_cast<std::uint32_t>(
-        count_layer_topology(tc).attention_layers);
-    if (loop_depth <= 1u || core_end <= core_start || core_end > tc.num_hidden_layers) {
-        return base;
-    }
-    const std::uint32_t extra = loop_depth - 1u;
-    for (std::uint32_t l = core_start; l < core_end; ++l) {
-        if (!layer_is_gdn(tc, l)) base += extra;
-    }
-    return base;
+std::uint32_t compute_effective_attention_layers(const Config& tc) noexcept {
+    return static_cast<std::uint32_t>(count_layer_topology(tc).attention_layers);
 }
 
 template <typename Config>
-std::uint32_t compute_effective_gdn_layers(
-    const Config& tc,
-    std::uint32_t loop_depth,
-    std::uint32_t core_start,
-    std::uint32_t core_end) noexcept {
-    std::uint32_t base = static_cast<std::uint32_t>(
-        count_layer_topology(tc).gdn_layers);
-    if (loop_depth <= 1u || core_end <= core_start || core_end > tc.num_hidden_layers) {
-        return base;
-    }
-    const std::uint32_t extra = loop_depth - 1u;
-    for (std::uint32_t l = core_start; l < core_end; ++l) {
-        if (layer_is_gdn(tc, l)) base += extra;
-    }
-    return base;
+std::uint32_t compute_effective_gdn_layers(const Config& tc) noexcept {
+    return static_cast<std::uint32_t>(count_layer_topology(tc).gdn_layers);
 }
 
 void merge_workspace_req(std::vector<weights::FormatWorkspaceRequirement>& out,
@@ -589,7 +538,6 @@ ModelCapabilities make_qwen35_dense_capabilities(bool tie_word_embeddings) {
     caps.spec.dflash2_max_drafts = 0u;
     caps.spec.supports_embedded_drafter = true;
     caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = true;
     caps.supports_rotg4_kv = true;
     caps.allow_rope_override = true;
     caps.embed_tensor_name = "model.language_model.embed_tokens.weight";
@@ -617,7 +565,6 @@ ModelCapabilities make_qwen4_capabilities(const shelf::qwen4::Qwen4TextConfig& t
         static_cast<std::uint32_t>(tc.hc_count * tc.hidden_size);
     caps.spec.embedded_drafter_per_rank = true;
     caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = !is_qwen4_moe_fp8;
     caps.supports_rotg4_kv = true;
     caps.allow_rope_override = true;
     caps.embed_tensor_name = "model.language_model.embed_tokens.weight";
@@ -634,7 +581,6 @@ ModelCapabilities make_plamo3_capabilities() {
     caps.spec.supports_dflash2 = false;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = false;
     caps.supports_rotg4_kv = false;
     caps.max_context_limit = 2048u;
     caps.fixed_auto_context = true;
@@ -653,7 +599,6 @@ ModelCapabilities make_hunyuan_dense_capabilities(const shelf::hunyuan_dense::Co
     caps.spec.supports_dflash2 = false;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = false;
     caps.supports_rotg4_kv = false;
     caps.max_context_limit = static_cast<std::uint32_t>(cfg.max_position_embeddings);
     caps.allow_rope_override = true;
@@ -674,7 +619,6 @@ ModelCapabilities make_muse_glimmer_capabilities(const shelf::muse_glimmer::Conf
     caps.spec.dflash2_max_drafts = 15u;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = false;
     caps.supports_rotg4_kv = cfg.head_dim == 0u ||
         kernel::rotg4_head_dim_supported(static_cast<std::uint32_t>(cfg.head_dim));
     caps.default_rotg4_kv_dtype = "rotg4:k5v4";
@@ -714,9 +658,9 @@ public:
         info.intermediate_size = model_->text_config().ffn.intermediate_size;
         return info;
     }
-    state::GdnStatePoolLayout gdn_state_layout(std::uint32_t loop_depth) const noexcept override {
-        return make_hybrid_gdn_layout_for_loop(
-            model_->text_config(), effective_gdn_layers(loop_depth), loop_depth);
+    state::GdnStatePoolLayout gdn_state_layout() const noexcept override {
+        return make_hybrid_gdn_layout(
+            model_->text_config(), effective_gdn_layers());
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
@@ -826,48 +770,15 @@ public:
         return drafter * max_requests + state;
     }
 
-    Status load_looped_adapter(
-        const std::string& adapter_path,
-        const std::string& model_dir,
-        std::uint32_t loop_depth,
-        gpu::GpuArena& arena,
-        hipStream_t stream) override {
-        if (owned_ == nullptr) {
-            return Status::unsupported("cannot attach looped adapter to borrowed model",
-                                       __FILE__, __LINE__);
-        }
-        auto res = shelf::qwen35::load_looped_adapter_weights(
-            adapter_path, owned_->text_config(), model_dir, loop_depth, arena, stream);
-        if (!res.ok()) return res.status();
-        auto ptr = std::make_shared<shelf::qwen35::LoopedAdapterWeights>(res.release());
-        owned_->set_looped_adapter(std::move(ptr));
-        return Status::make_ok();
+    std::uint32_t effective_attention_layers() const noexcept override {
+        return compute_effective_attention_layers(model_->text_config());
     }
 
-    bool has_looped_adapter() const noexcept override {
-        return model_->looped_adapter() != nullptr;
-    }
-
-    std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept override {
-        const auto* la = model_->looped_adapter();
-        return compute_effective_attention_layers(
-            model_->text_config(), loop_depth,
-            la != nullptr ? la->meta.core_start : 0u,
-            la != nullptr ? la->meta.core_end : 0u);
-    }
-
-    std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept override {
-        const auto* la = model_->looped_adapter();
-        return compute_effective_gdn_layers(
-            model_->text_config(), loop_depth,
-            la != nullptr ? la->meta.core_start : 0u,
-            la != nullptr ? la->meta.core_end : 0u);
+    std::uint32_t effective_gdn_layers() const noexcept override {
+        return compute_effective_gdn_layers(model_->text_config());
     }
 
     const shelf::qwen35::Qwen35Model* dense_model() const noexcept override { return model_; }
-    const shelf::qwen35::LoopedAdapterWeights* looped_adapter() const noexcept override {
-        return model_->looped_adapter();
-    }
 
 private:
     void init_geometry() {
@@ -939,9 +850,9 @@ public:
     ModelInfo model_info() const override {
         return make_hybrid_model_info(model_->text_config(), caps_);
     }
-    state::GdnStatePoolLayout gdn_state_layout(std::uint32_t loop_depth) const noexcept override {
-        return make_hybrid_gdn_layout_for_loop(
-            model_->text_config(), effective_gdn_layers(loop_depth), loop_depth);
+    state::GdnStatePoolLayout gdn_state_layout() const noexcept override {
+        return make_hybrid_gdn_layout(
+            model_->text_config(), effective_gdn_layers());
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t max_seq_len) const override {
@@ -1092,63 +1003,16 @@ public:
             model_->text_config(), max_seq_len + 1u, spec_rows);
     }
 
-    Status load_looped_adapter(
-        const std::string& adapter_path,
-        const std::string& model_dir,
-        std::uint32_t loop_depth,
-        gpu::GpuArena& arena,
-        hipStream_t stream) override {
-        if (owned_ == nullptr) {
-            return Status::unsupported("cannot attach looped adapter to borrowed model",
-                                       __FILE__, __LINE__);
-        }
-        auto res = shelf::qwen4::exp::load_looped_adapter_weights(
-            adapter_path, owned_->text_config(), model_dir, loop_depth, arena, stream);
-        if (!res.ok()) return res.status();
-        auto ptr = std::make_shared<shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights>(res.release());
-        owned_->set_looped_adapter(std::move(ptr));
-        return Status::make_ok();
+    std::uint32_t effective_attention_layers() const noexcept override {
+        return compute_effective_attention_layers(model_->text_config());
     }
 
-    bool has_looped_adapter() const noexcept override {
-        return model_->looped_adapter() != nullptr;
-    }
-
-    float resolve_loop_cd_alpha(
-        std::uint32_t loop_depth,
-        runtime::LoopGateMode gate,
-        float requested_alpha) const noexcept override {
-        if (loop_depth < 2u || gate == runtime::LoopGateMode::Off) return 0.0f;
-        if (requested_alpha < 0.0f) {
-            if (const auto* la = model_->looped_adapter(); la != nullptr) {
-                return la->meta.loop_cd_omega;
-            }
-        }
-        return runtime::resolve_effective_loop_cd_alpha(loop_depth, gate, requested_alpha);
-    }
-
-    std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept override {
-        const auto* la = model_->looped_adapter();
-        return compute_effective_attention_layers(
-            model_->text_config(), loop_depth,
-            la != nullptr ? la->meta.core_start : 0u,
-            la != nullptr ? la->meta.core_end : 0u);
-    }
-
-    std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept override {
-        const auto* la = model_->looped_adapter();
-        return compute_effective_gdn_layers(
-            model_->text_config(), loop_depth,
-            la != nullptr ? la->meta.core_start : 0u,
-            la != nullptr ? la->meta.core_end : 0u);
+    std::uint32_t effective_gdn_layers() const noexcept override {
+        return compute_effective_gdn_layers(model_->text_config());
     }
 
     const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const noexcept override {
         return model_;
-    }
-    const shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights*
-    qwen4exp_looped_adapter() const noexcept override {
-        return model_->looped_adapter();
     }
 
 private:
@@ -1191,9 +1055,9 @@ public:
     ModelInfo model_info() const override {
         return make_hybrid_model_info(model_->text_config(), caps_);
     }
-    state::GdnStatePoolLayout gdn_state_layout(std::uint32_t loop_depth) const noexcept override {
-        return make_hybrid_gdn_layout_for_loop(
-            model_->text_config(), effective_gdn_layers(loop_depth), loop_depth);
+    state::GdnStatePoolLayout gdn_state_layout() const noexcept override {
+        return make_hybrid_gdn_layout(
+            model_->text_config(), effective_gdn_layers());
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t max_seq_len) const override {
@@ -1322,12 +1186,12 @@ public:
             model_->text_config(), max_seq_len + 1u, spec_rows);
     }
 
-    std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept override {
-        return compute_effective_attention_layers(model_->text_config(), loop_depth, 0u, 0u);
+    std::uint32_t effective_attention_layers() const noexcept override {
+        return compute_effective_attention_layers(model_->text_config());
     }
 
-    std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept override {
-        return compute_effective_gdn_layers(model_->text_config(), loop_depth, 0u, 0u);
+    std::uint32_t effective_gdn_layers() const noexcept override {
+        return compute_effective_gdn_layers(model_->text_config());
     }
 
     const shelf::qwen4::moe::Qwen4MoeModel* qwen4moe_model() const noexcept override {
@@ -1429,11 +1293,11 @@ public:
         return weights_.lm_head;
     }
 
-    std::uint32_t effective_attention_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_attention_layers() const noexcept override {
         return static_cast<std::uint32_t>(config_.num_hidden_layers);
     }
 
-    std::uint32_t effective_gdn_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_gdn_layers() const noexcept override {
         return 0u;
     }
 
@@ -1525,11 +1389,11 @@ public:
         return weights_.lm_head;
     }
 
-    std::uint32_t effective_attention_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_attention_layers() const noexcept override {
         return static_cast<std::uint32_t>(config_.num_hidden_layers);
     }
 
-    std::uint32_t effective_gdn_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_gdn_layers() const noexcept override {
         return 0u;
     }
 
@@ -1624,11 +1488,11 @@ public:
         return weights_.lm_head;
     }
 
-    std::uint32_t effective_attention_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_attention_layers() const noexcept override {
         return static_cast<std::uint32_t>(config_.num_hidden_layers);
     }
 
-    std::uint32_t effective_gdn_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_gdn_layers() const noexcept override {
         return 0u;
     }
 

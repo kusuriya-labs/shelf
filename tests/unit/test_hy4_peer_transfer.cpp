@@ -9,9 +9,9 @@ using namespace shelf::hy4;
 namespace {
 void check_probe_fallback(int source, int destination) {
     constexpr size_t probe_bytes = 4096;
-    for (const char *mode : {"push", "peer"}) {
+    const char *mode = "push";
+    {
         for (bool corrupt : {false, true}) {
-            setenv("SHELF_HY4_TP_TRANSPORT", mode, 1);
             Checkpoint model;
             Residency gpu(model, 64);
             gpu.ranks = gpu.tp_size = 2;
@@ -48,7 +48,6 @@ void check_probe_fallback(int source, int destination) {
                                   peer_copy(dst, src, n, stream);
                                   return true;
                               }));
-            unsetenv("SHELF_HY4_TP_TRANSPORT");
             const bool forward_peer = gpu.push ? gpu.peer[0][1] : gpu.peer[1][0];
             const bool reverse_peer = gpu.push ? gpu.peer[1][0] : gpu.peer[0][1];
             if (!host_reduce || forward_peer || !reverse_peer)

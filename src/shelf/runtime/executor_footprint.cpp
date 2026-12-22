@@ -117,11 +117,6 @@ std::size_t executor_reserve_bytes(const ModelGeometry& geometry,
     total += align_up(3u * sizeof(::shelf::runtime::DeviceBatchContext));
 
     total += align_up(sizeof(std::uint32_t) + sizeof(::shelf::kernel::HyperReadWorkState));
-    if (config.loop_depth > 1u && config.loop_cd_alpha != 0.0f &&
-        config.loop_gate == LoopGateMode::Think) {
-        total += align_up(std::max<std::size_t>(requests, 64u) * sizeof(std::uint32_t));
-        total += align_up(rows * sizeof(std::uint32_t));
-    }
     const std::size_t rotary_dim = config.rope.rotary_dim;
     total += align_up(std::max<std::size_t>(32u, rotary_dim / 2u) * sizeof(double));
     return total;

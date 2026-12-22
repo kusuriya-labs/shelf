@@ -1,7 +1,6 @@
 #pragma once
 
 #include <shelf/models/qwen35/model/qwen35_config.h>
-#include <shelf/models/qwen35/model/looped_adapter.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/core/status.h>
 #include <shelf/core/memory/arena.h>
@@ -59,15 +58,6 @@ public:
         return text_config_;
     }
 
-    void set_looped_adapter(std::shared_ptr<const LoopedAdapterWeights> adapter) {
-        looped_adapter_ = std::move(adapter);
-    }
-
-    [[nodiscard]]
-    const LoopedAdapterWeights* looped_adapter() const noexcept {
-        return looped_adapter_.get();
-    }
-
 private:
     Qwen35Model(
         Qwen35ModelWeights&& weights,
@@ -75,7 +65,6 @@ private:
 
     Qwen35ModelWeights weights_;
     Qwen35TextConfig text_config_;
-    std::shared_ptr<const LoopedAdapterWeights> looped_adapter_;
 };
 
 } // namespace shelf::qwen35

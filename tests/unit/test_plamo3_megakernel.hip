@@ -316,9 +316,10 @@ int main() {
     execution::HostExecutionContext ctx{};
     ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = 1u;
     ctx.spec.max_visible_tokens = kPlamo3MaxVisible;
-    check(setenv("SHELF_PLAMO3_MEGAKERNEL", "0", 1) == 0, "disable candidate");
-    check(!plamo3::plamo3_megakernel_eligible(ctx), "disabled fallback");
-    check(setenv("SHELF_PLAMO3_MEGAKERNEL", "1", 1) == 0, "enable candidate");
+    {
+        execution::ScopedKernelModeOverride guard(execution::KernelMode::Correctness);
+        check(!plamo3::plamo3_megakernel_eligible(ctx), "correctness mode fallback");
+    }
     check(plamo3::plamo3_megakernel_eligible(ctx), "BF16 at window boundary");
     ctx.tp_size = 2;
     check(!plamo3::plamo3_megakernel_eligible(ctx), "tensor parallel fallback");

@@ -346,8 +346,6 @@ class ComputeHarness:
         elif self.mtp is False:
             argv.append("--no-mtp")
         env = dict(os.environ)
-        if self.batch_trace:
-            env["SHELF_BATCH_TRACE"] = "1"
         if self.graph_debug:
             env["SHELF_GRAPH_DEBUG"] = "1"
         self.proc = subprocess.Popen(

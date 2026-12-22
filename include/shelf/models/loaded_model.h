@@ -5,7 +5,6 @@
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_classification.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/weights/matrix_weight.h>
 
@@ -71,9 +70,8 @@ public:
     [[nodiscard]] ModelInfo model_info() const {
         return instance_->model_info();
     }
-    [[nodiscard]] state::GdnStatePoolLayout gdn_state_layout(
-        std::uint32_t loop_depth = 1u) const noexcept {
-        return instance_->gdn_state_layout(loop_depth);
+    [[nodiscard]] state::GdnStatePoolLayout gdn_state_layout() const noexcept {
+        return instance_->gdn_state_layout();
     }
     [[nodiscard]] const shelf::weights::MatrixWeight& embed_tokens() const noexcept {
         return instance_->embed_tokens();
@@ -92,33 +90,8 @@ public:
         return instance_ != nullptr ? instance_->qwen4moe_model() : nullptr;
     }
 
-    Status load_looped_adapter(
-        const std::string& adapter_path,
-        const std::string& model_dir,
-        std::uint32_t loop_depth,
-        gpu::GpuArena& arena,
-        hipStream_t stream);
-
-    [[nodiscard]] const shelf::qwen35::LoopedAdapterWeights* looped_adapter() const noexcept {
-        return instance_ != nullptr ? instance_->looped_adapter() : nullptr;
-    }
-    [[nodiscard]] const shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights*
-    qwen4exp_looped_adapter() const noexcept {
-        return instance_ != nullptr ? instance_->qwen4exp_looped_adapter() : nullptr;
-    }
-    [[nodiscard]] bool has_looped_adapter() const noexcept {
-        return instance_ != nullptr && instance_->has_looped_adapter();
-    }
-
-    [[nodiscard]] float resolve_loop_cd_alpha(
-        std::uint32_t loop_depth,
-        shelf::runtime::LoopGateMode gate,
-        float requested_alpha) const noexcept;
-
-    [[nodiscard]] std::uint32_t effective_attention_layers(
-        std::uint32_t loop_depth) const noexcept;
-    [[nodiscard]] std::uint32_t effective_gdn_layers(
-        std::uint32_t loop_depth) const noexcept;
+    [[nodiscard]] std::uint32_t effective_attention_layers() const noexcept;
+    [[nodiscard]] std::uint32_t effective_gdn_layers() const noexcept;
 
     [[nodiscard]] shelf::weights::Exl3LinearShape exl3_linear_shape() const;
     [[nodiscard]] std::uint64_t host_pinned_bytes() const noexcept;

@@ -342,7 +342,6 @@ set(SHELF_ARCH_KERNEL_SOURCES
     src/shelf/kernels/arch/hyper_connection/hyper_connection.hip
     src/shelf/kernels/arch/hyper_connection/mean_streams.hip
     src/shelf/kernels/arch/hyper_connection/repeat_streams.hip
-    src/shelf/kernels/arch/looped_qwen/looped_qwen.hip
     src/shelf/kernels/arch/mtp/mtp_batch_ops.hip
     src/shelf/kernels/arch/ple/ple.hip
     src/shelf/kernels/arch/ple/ple_conv.hip
@@ -557,7 +556,6 @@ add_library(shelf_inference_execution STATIC
     src/shelf/inference/execution/kv_append_dispatch.hip
     src/shelf/inference/execution/moe_dispatch.hip
     src/shelf/inference/execution/hyper_connection_dispatch.hip
-    src/shelf/inference/execution/looped_qwen_dispatch.hip
     src/shelf/inference/execution/ple_dispatch.hip
     src/shelf/inference/execution/qsa_dispatch.hip
     src/shelf/inference/execution/optimized_dispatch.hip
@@ -585,7 +583,6 @@ set(
     src/shelf/models/qwen35/weights/tensor_parallel_plan.cpp
     src/shelf/models/qwen35/model/tensor_parallel_context.cpp
     src/shelf/models/qwen35/model/qwen35_model.cpp
-    src/shelf/models/qwen35/model/looped_adapter.cpp
 )
 
 # Family-neutral model connection layer: the checkpoint identity gate and the Graph
@@ -594,7 +591,6 @@ add_library(shelf_model_common STATIC
     src/shelf/models/common/model_identity.cpp
     src/shelf/models/common/rope_profile.cpp
     src/shelf/models/common/weight_slot.cpp
-    src/shelf/models/common/looped_adapter_io.cpp
     src/shelf/models/common/tensor_partition.cpp
 )
 target_compile_features(shelf_model_common PRIVATE cxx_std_20)
@@ -647,7 +643,6 @@ set(
     src/shelf/models/qwen4/moe/config.cpp
     src/shelf/models/qwen4/moe/expert_residency.cpp
     src/shelf/models/qwen4/exp/model.cpp
-    src/shelf/models/qwen4/exp/looped_adapter.cpp
     src/shelf/models/qwen4/exp/load.cpp
     src/shelf/models/qwen4/exp/executor_definition.cpp
     src/shelf/models/qwen4/exp/tp_rank_model.cpp

@@ -455,10 +455,6 @@ def build_compute_argv(opts) -> list[str]:
         argv.append("--moe-cpu")
     if opts.moe_host_experts is not None:
         argv += ["--moe-host-experts", str(opts.moe_host_experts)]
-    if opts.loop_adapter:
-        argv += ["--loop-adapter", opts.loop_adapter]
-    if opts.loop_depth is not None:
-        argv += ["--loop-depth", str(opts.loop_depth)]
     if opts.ja_langmix_guard:
         argv.append("--ja-langmix-guard")
     if opts.logit_bias_file:
@@ -1356,10 +1352,6 @@ def build_server_parser(basic_only: bool = False):
     parser.add_argument("--moe-cpu", action="store_true", help="EXL3 のコールドエキスパートを CPU で実行する")
     parser.add_argument("--moe-host-experts", type=int, default=None,
                         help="層あたり host に退避する routed expert 数（default 0）")
-    parser.add_argument("--loop-adapter", default=None,
-                        help="retrofitted looped Qwen adapter safetensors path or directory")
-    parser.add_argument("--loop-depth", type=int, default=None,
-                        help="recurrent middle-layer loop passes T >= 1")
     parser.add_argument("--ja-langmix-guard", action="store_true",
                         help="`post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off）")
     parser.add_argument("--logit-bias-file", default=None,
@@ -1520,21 +1512,10 @@ def parse_args(argv=None):
         parser.error("--mtp and --dflash2-model-dir are mutually exclusive")
     if opts.ngram and opts.no_ngram:
         parser.error("--ngram and --no-ngram are mutually exclusive")
-    if opts.loop_adapter and (opts.placement or (opts.mtp is True and opts.loop_depth != 1)):
-        parser.error("--loop-adapter requires single-GPU Qwen3.5 or Qwen3.8-Flash-Next; MTP is unsupported at T > 1")
-    if opts.loop_depth is not None and not 1 <= opts.loop_depth <= 32:
-        parser.error("--loop-depth must be between 1 and 32")
-    if opts.loop_depth is not None and opts.loop_depth > 1 and not opts.loop_adapter:
-        parser.error("--loop-depth > 1 requires --loop-adapter")
-    if opts.loop_adapter and opts.tensor_parallel != 1:
-        parser.error("--loop-adapter requires --tensor-parallel 1")
     if opts.dfly_drafts is None:
         opts.dfly_drafts = 4
     if opts.dfly_adaptive is None:
         opts.dfly_adaptive = False
-    env_qsa_index = os.environ.get("SHELF_QSA_INDEX_DTYPE")
-    if env_qsa_index not in (None, "int8", "bf16"):
-        parser.error("SHELF_QSA_INDEX_DTYPE must be int8 or bf16")
     return opts
 
 
@@ -1555,12 +1536,6 @@ def _validate_model_dirs(opts) -> None:
         if kv_tier_path.exists() and not kv_tier_path.is_dir():
             raise SystemExit(f"kv-tier path is not a directory: {kv_tier_path}")
         opts.kv_tier_dir = str(kv_tier_path)
-
-    if opts.loop_adapter:
-        loop_path = Path(opts.loop_adapter).resolve()
-        if not loop_path.exists():
-            raise SystemExit(f"loop adapter path not found: {loop_path}")
-        opts.loop_adapter = str(loop_path)
 
     if opts.logit_bias_file is not None:
         if not opts.logit_bias_file:

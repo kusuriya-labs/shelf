@@ -35,7 +35,6 @@
 #include <shelf/core/status.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/runtime/loop_gate.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -83,8 +82,6 @@ void print_usage(FILE* out) {
         "  --output PATH                (default none)\n"
         "  --perf-stats-output PATH     (default none; per-kernel dispatch counters JSON, needs SHELF_QWEN35_PERF_STATS=1)\n"
         "  --tokens-file PATH           PSKLDTOK corpus file used as the context\n"
-        "  --loop-adapter PATH          retrofitted looped Qwen adapter safetensors or directory\n"
-        "  --loop-depth T               recurrent middle-layer loop passes T >= 1\n"
         );
 }
 
@@ -242,14 +239,6 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
             } else {
                 opts.arena_auto = false;
             }
-        } else if (key == "--loop-adapter") {
-            opts.loop_adapter = need_value();
-        } else if (key == "--loop-depth") {
-            if (!parse_int(need_value(), opts.loop_depth) || opts.loop_depth <= 0 || opts.loop_depth > 32) {
-                fprintf(stderr, "invalid --loop-depth (expected 1..32)\n");
-                return false;
-            }
-
         } else if (key == "--output") {
             opts.output = need_value();
         } else if (key == "--perf-stats-output") {
@@ -300,17 +289,6 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
         sorted_devices.end()) {
         fprintf(stderr, "--device entries must be unique\n");
         return false;
-    }
-    if (opts.loop_depth > 1 && opts.loop_adapter.empty()) {
-        fprintf(stderr, "--loop-depth > 1 requires --loop-adapter\n");
-        return false;
-    }
-    if (!opts.loop_adapter.empty() && opts.tp != 1) {
-        fprintf(stderr, "--loop-adapter requires --tensor-parallel 1\n");
-        return false;
-    }
-    if (opts.loop_depth == 0) {
-        opts.loop_depth = opts.loop_adapter.empty() ? 1 : 2;
     }
     return true;
 }
@@ -424,15 +402,6 @@ int prepare_tg_plan(const TgOptions& opts, PreparedTgPlan& plan) {
             return 1;
         }
     }
-    shelf::runtime::LoopGateMode gate_mode = shelf::runtime::LoopGateMode::Think;
-    (void)shelf::runtime::parse_loop_gate_mode(opts.loop_gate, gate_mode);
-    const uint32_t eff_depth =
-        static_cast<uint32_t>(opts.loop_depth == 0 ? (opts.loop_adapter.empty() ? 1 : 2)
-                                                   : opts.loop_depth);
-    plan.exec_config.loop_depth = eff_depth;
-    plan.exec_config.loop_gate = gate_mode;
-    plan.exec_config.loop_cd_alpha = shelf::runtime::resolve_effective_loop_cd_alpha(
-        eff_depth, gate_mode, static_cast<float>(opts.loop_cd_alpha));
     return 0;
 }
 
@@ -1057,21 +1026,12 @@ int run_tg_loaded(const TgOptions& opts,
     const int prep_rc = prepare_tg_plan(opts, plan);
     if (prep_rc != 0) return prep_rc;
 
-    if (model.has_looped_adapter()) {
-        plan.exec_config.loop_cd_alpha = model.resolve_loop_cd_alpha(
-            plan.exec_config.loop_depth, plan.exec_config.loop_gate,
-            static_cast<float>(opts.loop_cd_alpha));
-    }
-
     roctx_pause();
 
     const auto& tc = model.runtime_info();
     const uint32_t kv_heads = tc.num_kv_heads;
     const uint32_t head_dim = tc.head_dim;
-    const uint32_t eff_loop = plan.exec_config.loop_depth;
-    const uint32_t num_attn_layers =
-        eff_loop > 1u ? model.effective_attention_layers(eff_loop)
-                      : tc.num_full_attention_layers;
+    const uint32_t num_attn_layers = model.effective_attention_layers();
 
     auto seq_pool_result =
         shelf::state::SequenceSlotPool::create(arena, 1, plan.num_pages);
@@ -1082,7 +1042,7 @@ int run_tg_loaded(const TgOptions& opts,
     }
     auto seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
 
-    const auto gdn_layout = model.gdn_state_layout(eff_loop);
+    const auto gdn_layout = model.gdn_state_layout();
     auto rec_pool_result = shelf::state::GdnStatePool::create(arena, 1, gdn_layout);
     if (!rec_pool_result.ok()) {
         fprintf(stderr, "GdnStatePool::create failed: %s\n",
@@ -1165,10 +1125,6 @@ int run_tg(int argc, char** argv) {
         fprintf(stderr, "%s\n", inkling.status().message().c_str());
         return 1;
     }
-    if (inkling.value() && !opts.loop_adapter.empty()) {
-        fprintf(stderr, "--loop-adapter requires dense Qwen or Qwen3.8-Flash-Next\n");
-        return 2;
-    }
     if (inkling.value()) {
         if (opts.tp != 1 || opts.kv_cache_dtype != "bf16" ||
             opts.rope_factor != "auto" || !opts.compute_logits || !opts.output.empty() ||
@@ -1240,20 +1196,6 @@ int run_tg(int argc, char** argv) {
             return 1;
         }
         auto tp1_model = std::make_unique<shelf::models::LoadedModel>(model_result.release());
-
-        if (!opts.loop_adapter.empty()) {
-            const shelf::Status loop_st = tp1_model->load_looped_adapter(
-                opts.loop_adapter, opts.model_dir, static_cast<uint32_t>(opts.loop_depth),
-                *tp1_arena, stream);
-            if (!loop_st.ok()) {
-                fprintf(stderr, "load_looped_adapter failed: %s\n",
-                        loop_st.message().c_str());
-                tp1_model.reset();
-                (void)tp1_arena->shutdown();
-                (void)hipStreamDestroy(stream);
-                return 1;
-            }
-        }
 
         hip_err = hipStreamSynchronize(stream);
         if (hip_err != hipSuccess) {

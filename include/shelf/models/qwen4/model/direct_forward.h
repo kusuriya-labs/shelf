@@ -4,10 +4,8 @@
 #include <shelf/core/status.h>
 #include <shelf/inference/execution/execution_context.h>
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/models/qwen4/model/looped_adapter_types.h>
 #include <shelf/models/qwen4/moe/weights.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/execution/weight_table.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/weights/matrix_weight.h>
@@ -29,10 +27,6 @@ struct Qwen4DirectOptions {
     float rope_attention_factor = 1.0f;
     std::span<const std::uint32_t> hidden_taps;
     bool expose_wide_hidden = false;
-    const Qwen4LoopedAdapterWeights* looped_adapter = nullptr;
-    std::uint32_t loop_depth = 1u;
-    ::shelf::runtime::LoopGateMode loop_gate = ::shelf::runtime::LoopGateMode::Think;
-    float loop_cd_alpha = 0.0f;
     bool enable_cvec = false;
     std::uint32_t max_batch_rows = 16u;
     std::uint32_t max_output_rows = 16u;
@@ -81,7 +75,6 @@ struct Qwen4DirectMegakernelInfo {
     uint32_t p_mixer_norm = ::shelf::runtime::kNoParameter;
     bool has_ple = false;
     bool emit_wide_hidden = false;
-    bool use_loop = false;
     bool has_host_experts = false;
     uint32_t vocab_size = 0u;
     uint32_t lm_local_cols = 0u;

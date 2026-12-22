@@ -53,7 +53,7 @@ kernel層
   kernels/types      (純粋 POD / enum のみのヘッダオンリー層; shelf_kernels_types INTERFACE)
   kernels/optimized  (汎用プリミティブ; linear / attention / elementwise / rmsnorm / rope / sampling / ...)
   kernels/fused      (汎用融合カーネル; moe / exl3 / rotg4 / ...)
-  kernels/arch       (特定アーキテクチャのブロック演算; gdn / qsa / ple / hyper_connection / looped_qwen / mtp; shelf_kernels_arch)
+  kernels/arch       (特定アーキテクチャのブロック演算; gdn / qsa / ple / hyper_connection / mtp; shelf_kernels_arch)
   kernels/cpu        (ホスト AVX2 演算; shelf_cpu_moe)
   kernels/correctness (1 TU + detail/*.inc + standalone/)
       ↓
@@ -157,7 +157,7 @@ Gate 9 で削除した。呼び出し側は共通型の正本を直接 include �
 | `models/qwen35/runtime/executor.h` | `shelf/runtime/executor.h` ほか |
 | `models/qwen35/runtime/tensor_parallel.h` | `shelf/runtime/tp/tensor_parallel.h` |
 | `models/qwen35/runtime/{dflash2_*,gdn_spec_history,prefix_cache,selector_types,spec_decode,exl3_dense_workspace}.h` | `shelf/runtime/**` |
-| `models/common/qwen_hybrid/**` / `models/common/qwen_backbone/**` | `models/common/{model_identity,emitter,geometry_check,rope_profile,weight_slot,looped_adapter_io,tensor_partition}.*`、各ファミリー固有層は `models/qwen35/**`・`models/qwen4/**` |
+| `models/common/qwen_hybrid/**` / `models/common/qwen_backbone/**` | `models/common/{model_identity,emitter,geometry_check,rope_profile,weight_slot,tensor_partition}.*`、各ファミリー固有層は `models/qwen35/**`・`models/qwen4/**` |
 
 `qwen35::runtime` namespace も廃止し、Dense の builder は `qwen35::build_tp_rank_model` / `qwen35::build_model_definition` を持つ。
 `qwen35::qwen35_executor_reserve_bytes` だけは config → geometry の
@@ -201,11 +201,11 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `shelf_kernels_device`（INTERFACE、`shelf_core` のみ依存）は RDNA4 (`gfx1201`) Wave32 向けのヘッダオンリーデバイスプリミティブ（`wave32_reduce.h` / `rmsnorm.h` / `rope.h` / `softmax.h` / `quant_dequant.h` / `wmma_rdna4.h`）を提供し、モデル・アーキテクチャ固有の語彙を持たない
 - `shelf_kernels_types`（INTERFACE）・`shelf_kernels_optimized` / `shelf_kernels_fused` /
   `shelf_kernels_arch` / `shelf_kernels_correctness` / `shelf_cpu_moe` は model 非依存の kernel 層
-  （`shelf_kernels_{optimized,fused,arch}` は `shelf_runtime` / `shelf_inference_state` に依存しない。`shelf_kernels_arch` は GDN / QSA / PLE / HyperConnection / LoopedQwen / MTP のブロック演算を独立ターゲット化し、`shelf_mistral5_model`・`shelf_hy4_model` からはリンクしない。`shelf_cpu_moe` は `kernels/cpu/` の AVX2 ホスト MoE 演算を担う）
+  （`shelf_kernels_{optimized,fused,arch}` は `shelf_runtime` / `shelf_inference_state` に依存しない。`shelf_kernels_arch` は GDN / QSA / PLE / HyperConnection / MTP のブロック演算を独立ターゲット化し、`shelf_mistral5_model`・`shelf_hy4_model` からはリンクしない。`shelf_cpu_moe` は `kernels/cpu/` の AVX2 ホスト MoE 演算を担う）
 - `shelf_model_common` はモデル構造非依存の最小共通部品を持つ家族非依存 target。
   checkpoint identity gate（`model_identity`）・Graph emitter / shape check（`emitter` / `geometry_check`）・
   RoPE プロファイル数学（`rope_profile`）・`make_weight_slot`（`weight_slot`）・
-  Looped アダプタ I/O（`looped_adapter_io`）・純粋 TP スライス分割（`tensor_partition`）を提供する。
+  純粋 TP スライス分割（`tensor_partition`）を提供する。
   具体的な family や Qwen 固有構造を参照しない。
 - `shelf_qwen35` は Qwen3.5 family の独立 target（config・weights・lowering・TP・MTP・GDN / GatedAttention・block / head lowering）。
   `shelf_model_common` と `shelf_dflash2` に依存し、`shelf_qwen4` を含む他 family には依存しない
@@ -224,8 +224,8 @@ CMake target の詳細な一覧は `cmake/targets.cmake` を参照。
 - `qwen4/exp` と `qwen4/moe` の checkpoint adapter は、router / shared expert の
   読み込みと routed expert の range・projection 順を `qwen4/moe/expert_load.h` で
   共有し、物理 encoding の plane 読み込みだけを分ける。`qwen4/exp` は
-  Qwen3.8-Flash-Next（`model_type=qwen4_exp`）の EXL3/MXFP4 loader・`alesha_v3`
-  後付け中間層ループ・`--moe-cpu` ホスト併用配置を、`qwen4/moe` の adapter は
+  Qwen3.8-Flash-Next（`model_type=qwen4_exp`）の EXL3/MXFP4 loader・
+  `--moe-cpu` ホスト併用配置を、`qwen4/moe` の adapter は
   Qwen4-35B-A3B（`model_type=qwen4_moe`）の Block FP8 routed expert loader を持つ。
   どちらも独立 target ではなく `shelf_qwen4` の source list に含まれる
   （詳細は [qwen4exp.md](qwen4exp.md)）
@@ -269,13 +269,13 @@ shelf_qwen4          -> shelf_model_common + shelf_moe (+ shelf_quant_* / shelf_
 shelf_models         -> 全 family + shelf_qwen35_runtime + shelf_moe
 ```
 
-`models/common/` にはモデル構造非依存の最小部品（`model_identity`・`emitter`・`geometry_check`・`rope_profile`・`weight_slot`・`looped_adapter_io`・`tensor_partition`・`moe/expert_cache`）だけを置き、`shelf_qwen35` と `shelf_qwen4` は互いにリンクも include もしない。
+`models/common/` にはモデル構造非依存の最小部品（`model_identity`・`emitter`・`geometry_check`・`rope_profile`・`weight_slot`・`tensor_partition`・`moe/expert_cache`）だけを置き、`shelf_qwen35` と `shelf_qwen4` は互いにリンクも include もしない。
 
 ```text
   qwen35 (独立所有: config / weights / GDN / GatedAttn / dense FFN)     qwen4 (独立所有: config / weights / PLE / QSA / HC / GDN / MoE)
                                         \                                 /
                                          v                               v
-                        models/common (identity / emitter / rope / weight_slot / looped_io / tensor_partition)
+                        models/common (identity / emitter / rope / weight_slot / tensor_partition)
                                                          |
                                                          v
                                           shelf_weights / shelf_quant_* / shelf_io

@@ -32,8 +32,7 @@ void logical_lm_head_tp(Residency &gpu, Checkpoint &sharded) {
     const int ranks = gpu.ranks;
     gpu.lm_head_tp = true;
     gpu.model.split_lm_head = true;
-    const auto transport = std::getenv("SHELF_HY4_TP_TRANSPORT");
-    const bool host = transport && std::string_view(transport) == "host";
+    const bool host = false;
     gpu.lm_host_fallback = host;
     for (int r = 0; r < ranks; ++r) {
         size_t weight_bytes = 0;

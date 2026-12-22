@@ -408,10 +408,6 @@ shelf_add_test(NAME test_plamo3_policy SOURCE unit/test_plamo3_policy.cpp LABELS
 shelf_add_test(NAME test_model_identity SOURCE unit/test_model_identity.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35 shelf_qwen4)
 shelf_add_test(NAME test_weight_slot_validation SOURCE unit/test_weight_slot_validation.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_execution shelf_model_common shelf_weights shelf_core)
 shelf_add_test(NAME test_decode_perf_stats SOURCE unit/test_decode_perf_stats.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_inference_execution shelf_runtime)
-shelf_add_test(NAME test_looped_qwen_contract SOURCE unit/test_looped_qwen_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35)
-shelf_add_test(NAME test_looped_qwen_kernels SOURCE unit/test_looped_qwen_kernels.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_fused shelf_runtime shelf_gpu)
-shelf_add_test(NAME test_looped_qwen4exp_contract SOURCE unit/test_looped_qwen4exp_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen4 shelf_runtime)
-shelf_add_test(NAME test_looped_qwen4exp_kernels SOURCE unit/test_looped_qwen4exp_kernels.hip LABELS "gpu1;required" TIMEOUT 120 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_qwen4 shelf_kernels_fused shelf_runtime shelf_gpu shelf_io)
 shelf_add_test(NAME test_moe_router SOURCE unit/test_moe_router.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_gpu)
 shelf_add_test(NAME test_moe_combine SOURCE unit/test_moe_combine.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_optimized shelf_kernels_arch shelf_gpu)
 shelf_add_test(NAME test_moe_down_combine_fused SOURCE unit/test_moe_down_combine_fused.hip LABELS "gpu1;required" TIMEOUT 300 GPU_COUNT 1 GPU_COST_GB 2 LIBRARIES shelf_kernels_optimized shelf_kernels_fused shelf_gpu)
@@ -457,6 +453,12 @@ shelf_add_test(NAME test_qwen35_direct_contract SOURCE unit/test_qwen35_direct_c
 shelf_add_test(NAME test_qwen35_spec_verify SOURCE unit/test_qwen35_spec_verify.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_qwen35_runtime)
 
 # 合成 Qwen3.5 checkpoint（output_gate_type 非宣言）の層 0 = GDN を f64 参照で固定する。
+add_executable(shelf_test_correctness_runner correctness/correctness_runner.cpp)
+target_link_libraries(shelf_test_correctness_runner PRIVATE shelf_engine)
+shelf_set_rocm_rpath(shelf_test_correctness_runner)
+set_property(TARGET shelf_test_correctness_runner APPEND PROPERTY BUILD_RPATH "${SHELF_LIBCXX_LLVM_ROOT}/lib")
+add_dependencies(shelf-required-tests shelf_test_correctness_runner)
+
 add_test(NAME test_qwen35_gdn_gate_reference
          COMMAND $<TARGET_FILE:shelf-gpu-test-runner>
              --gpu-count 1 --cost-gb 2 --timeout 300
@@ -562,7 +564,6 @@ shelf_add_test(NAME test_qsa_spec_state_replay SOURCE unit/test_qsa_spec_state_r
 shelf_add_test(NAME test_linear_quant_contract SOURCE unit/test_linear_quant_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_activation_workspace_layout SOURCE unit/test_activation_workspace_layout.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
 shelf_add_test(NAME test_parallel_topology SOURCE unit/test_parallel_topology.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_runtime)
-shelf_add_test(NAME test_gpu_arena_vmm SOURCE unit/test_gpu_arena_vmm.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu)
 shelf_add_test(NAME test_gpu_memory_manager SOURCE unit/test_gpu_memory_manager.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_gpu)
 
 shelf_add_test(NAME test_gemm_bf16_correctness SOURCE kernels/linear/test_gemm_bf16_correctness.hip LABELS "gpu1;required" TIMEOUT 60 GPU_COUNT 1 GPU_COST_GB 1 LIBRARIES shelf_kernels_correctness)

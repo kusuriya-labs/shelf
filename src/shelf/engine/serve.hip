@@ -733,11 +733,6 @@ struct ServeController::Impl {
             fail_all(events, detail);
             return;
         }
-        if (std::getenv("SHELF_BATCH_TRACE") != nullptr) {
-            fprintf(stderr, "SHELF_BATCH_STEP requests=%u tokens=%u arena_used=%zu\n",
-                    step_result.value().num_requests, step_result.value().num_tokens,
-                    state.arena().used());
-        }
         std::vector<int64_t> finished;
         for (auto& entry : inflight) {
             emit_tokens(events, entry.second);

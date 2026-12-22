@@ -2,6 +2,7 @@
 #include <shelf/models/qwen4/model/direct_forward.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
+#include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.h>
 #include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
@@ -270,8 +271,8 @@ bool parse_qwen4_flashnext_direct(const HostExecutionContext& ctx,
     if (!inspect_qwen4_direct_megakernel_info(ctx.direct_model_state, info)) {
         return fail("invalid direct model state");
     }
-    if (!info.valid || info.use_loop || info.has_host_experts) {
-        return fail("looped, host experts, or mtp not supported by flashnext megakernel");
+    if (!info.valid || info.has_host_experts) {
+        return fail("host experts or mtp not supported by flashnext megakernel");
     }
     if (ctx.tp_size != 1u && ctx.tp_size != 2u && ctx.tp_size != 4u) {
         return fail("unsupported tp_size for flashnext megakernel");
@@ -743,10 +744,8 @@ Status ensure_flashnext_scratch_allocs(
 }
 
 bool qwen4_flashnext_megakernel_enabled() {
-    const char* kernel_mode = std::getenv("SHELF_QWEN35_KERNEL_MODE");
-    const bool kernel_mode_auto =
-        kernel_mode == nullptr || kernel_mode[0] == '\0' || std::strcmp(kernel_mode, "auto") == 0;
-    return kernel_mode_auto && env_default_on("SHELF_FLASHNEXT_MEGAKERNEL");
+    return execution::current_kernel_mode() == execution::KernelMode::Auto &&
+        env_default_on("SHELF_FLASHNEXT_MEGAKERNEL");
 }
 
 }

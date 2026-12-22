@@ -53,53 +53,6 @@ VocabParallelHead vocab_parallel_head(const MatrixWeight& lm_head, std::uint32_t
 
 constexpr uint32_t kQwen4StateMagic = 0x51344446u;
 
-struct LoraPairSlot {
-    uint32_t w_a = RT::kNoWeight;
-    uint32_t w_b = RT::kNoWeight;
-    std::vector<uint32_t> gates;
-    float coda_scale = 1.0f;
-    uint32_t rank = 0u;
-    bool bf16_intermediates = true;
-};
-
-struct LoraExecSpec {
-    uint32_t w_a = RT::kNoWeight;
-    uint32_t w_b = RT::kNoWeight;
-    uint32_t gate_param = RT::kNoParameter;
-    float uniform_scale = 1.0f;
-    uint32_t rank = 0u;
-    bool bf16_intermediates = true;
-
-    bool active() const noexcept {
-        return w_a != RT::kNoWeight && w_b != RT::kNoWeight && rank != 0u;
-    }
-};
-
-struct LayerLoraSlots {
-    bool is_gdn = false;
-    LoraPairSlot attn_q;
-    LoraPairSlot attn_k;
-    LoraPairSlot attn_v;
-    LoraPairSlot attn_o;
-    LoraPairSlot gdn_qkv;
-    LoraPairSlot gdn_z;
-    LoraPairSlot gdn_b;
-    LoraPairSlot gdn_a;
-    LoraPairSlot gdn_out;
-    LoraPairSlot shared_gate;
-    LoraPairSlot shared_up;
-    LoraPairSlot shared_down;
-    LoraPairSlot moe_router;
-};
-
-struct CoreStepSlots {
-    uint32_t mix_a = RT::kNoWeight;
-    uint32_t mix_b = RT::kNoWeight;
-    uint32_t mix_norm = RT::kNoParameter;
-    std::vector<uint32_t> mix_gates;
-    LayerLoraSlots lora;
-};
-
 struct Qwen4LayerSlots {
     bool is_gdn = false;
     bool dense_attention = false;
@@ -232,24 +185,6 @@ struct Qwen4DirectState {
     std::vector<uint32_t> hidden_taps;
     std::vector<uint32_t> qsa_replay_k_norm_params;
 
-    bool use_loop = false;
-    uint32_t loop_depth = 1u;
-    uint32_t core_start = 0u;
-    uint32_t core_end = 0u;
-    uint32_t entry_rank = 0u;
-    uint32_t mixer_rank = 0u;
-    uint32_t entry_a_w = RT::kNoWeight;
-    uint32_t entry_b_w = RT::kNoWeight;
-    uint32_t entry_norms_p = RT::kNoParameter;
-    std::vector<uint32_t> entry_gates_p;
-    std::vector<CoreStepSlots> core_steps;
-    std::vector<LayerLoraSlots> coda_layers;
-    float loop_cd_alpha = 0.0f;
-    uint32_t loop_gate_mode = 0u;
-    bool loop_cd_ref_first = false;
-    int32_t think_start_id = 0;
-    int32_t think_end_id = 0;
-
     uint32_t tp_barriers = 0u;
     uint32_t max_batch_rows = 16u;
     uint64_t workspace_bytes = 0u;
@@ -259,20 +194,6 @@ std::uint32_t tensor_elements(const gpu::Tensor& t) {
     std::uint64_t n = 1u;
     for (std::size_t i = 0u; i < t.ndim(); ++i) n *= t.dim(i);
     return static_cast<std::uint32_t>(n);
-}
-
-LoraExecSpec resolve_lora_spec(
-    const LoraPairSlot& slot, bool has_lora, uint32_t extra_e, bool is_coda) noexcept {
-    if (!has_lora || slot.w_a == RT::kNoWeight || slot.w_b == RT::kNoWeight || slot.rank == 0u) {
-        return {};
-    }
-    if (is_coda) {
-        return LoraExecSpec{slot.w_a, slot.w_b, RT::kNoParameter, slot.coda_scale, slot.rank,
-                            slot.bf16_intermediates};
-    }
-    if (extra_e >= slot.gates.size()) return {};
-    return LoraExecSpec{slot.w_a, slot.w_b, slot.gates[extra_e], 1.0f, slot.rank,
-                        slot.bf16_intermediates};
 }
 
 bool exl3_producer_weight_ok(const RT::WeightSlot& w) noexcept {
@@ -311,50 +232,6 @@ bool exl3_prefill_rb32_producer_weight_ok(const RT::WeightSlot& w) noexcept {
     return rate_ok &&
            w.k_padded == w.cols && (w.cols & 127u) == 0u && (w.rows & 127u) == 0u &&
            w.output_col_offset == 0u && w.output_col_total == 0u;
-}
-
-Status run_linear_maybe_lora(
-    const RT::WeightSlot& base_w,
-    const bf16_t* input,
-    uint32_t input_stride,
-    void* output,
-    RT::ValueDType output_dtype,
-    uint32_t output_stride,
-    uint32_t rows,
-    const LoraExecSpec& lora,
-    DirectWorkspace& ws,
-    HostExecutionContext& ctx,
-    hipStream_t stream,
-    const DirectLinearOptions& opts = {}) {
-    if (!lora.active()) {
-        return direct_linear(
-            base_w, input, input_stride, output, output_dtype, output_stride,
-            rows, ctx, stream, opts);
-    }
-
-    DirectWorkspace::Scope scope(ws);
-    void* base_out = nullptr;
-    if (output_dtype == RT::ValueDType::F32) {
-        auto tmp = ws.alloc<float>(static_cast<uint64_t>(rows) * output_stride);
-        if (!tmp.ok()) return tmp.status();
-        base_out = tmp.value();
-    } else {
-        auto tmp = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * output_stride);
-        if (!tmp.ok()) return tmp.status();
-        base_out = tmp.value();
-    }
-    Status st = direct_linear(
-        base_w, input, input_stride, base_out, output_dtype, output_stride,
-        rows, ctx, stream, opts);
-    if (!st.ok()) return st;
-    const float* gate_ptr = lora.gate_param != RT::kNoParameter
-        ? static_cast<const float*>(ctx.host_parameters[lora.gate_param].device_ptr)
-        : nullptr;
-    return direct_looped_lora_add(
-        base_out, output_dtype, output_stride, input, input_stride, output, output_dtype,
-        output_stride, ctx.weights[lora.w_a], ctx.weights[lora.w_b], gate_ptr,
-        lora.uniform_scale, base_w.cols, base_w.rows, lora.rank, lora.bf16_intermediates,
-        ctx, stream);
 }
 
 DirectHyperMixSiteParams make_site_params(
@@ -705,14 +582,9 @@ Status run_qwen4_body(
     DirectHyperApplyMixStage pending_attn_stage = DirectHyperApplyMixStage::None;
 
     const auto run_layer = [&](uint32_t li,
-                               bool record_taps,
-                               const LayerLoraSlots* lora_slots,
-                               uint32_t extra_e,
-                               bool is_coda,
                                const DirectHyperMixSiteParams* next_after_moe_site,
                                DirectHyperApplyMixStage& out_after_moe_stage) -> Status {
         const auto& l = st.layers[li];
-        const bool has_lora = lora_slots != nullptr;
         out_after_moe_stage = DirectHyperApplyMixStage::None;
 
         if (l.has_ple) {
@@ -845,29 +717,14 @@ Status run_qwen4_body(
             const auto& w_a = ctx.weights[l.gdn_a];
             const auto& w_out = ctx.weights[l.gdn_out];
 
-            const auto lora_qkv = has_lora && lora_slots->is_gdn
-                ? resolve_lora_spec(lora_slots->gdn_qkv, true, extra_e, is_coda) : LoraExecSpec{};
-            const auto lora_z = has_lora && lora_slots->is_gdn
-                ? resolve_lora_spec(lora_slots->gdn_z, true, extra_e, is_coda) : LoraExecSpec{};
-            const auto lora_b = has_lora && lora_slots->is_gdn
-                ? resolve_lora_spec(lora_slots->gdn_b, true, extra_e, is_coda) : LoraExecSpec{};
-            const auto lora_a = has_lora && lora_slots->is_gdn
-                ? resolve_lora_spec(lora_slots->gdn_a, true, extra_e, is_coda) : LoraExecSpec{};
-            const auto lora_out = has_lora && lora_slots->is_gdn
-                ? resolve_lora_spec(lora_slots->gdn_out, true, extra_e, is_coda) : LoraExecSpec{};
-
-            bool qkv_z_grouped = false;
-            if (!lora_qkv.active() && !lora_z.active()) {
-                DirectExl3GroupTarget gtargets[2] = {
-                    {&w_qkv, qkv_r.value(), cd},
-                    {&w_z, z_r.value(), vf},
-                };
-                auto grp = direct_exl3_grouped_projections(
-                    mixed_buf, h, rows, 2u, gtargets, ctx, stream);
-                if (!grp.ok()) return grp.status();
-                qkv_z_grouped = grp.value();
-            }
-            if (!qkv_z_grouped) {
+            DirectExl3GroupTarget gtargets[2] = {
+                {&w_qkv, qkv_r.value(), cd},
+                {&w_z, z_r.value(), vf},
+            };
+            auto grp = direct_exl3_grouped_projections(
+                mixed_buf, h, rows, 2u, gtargets, ctx, stream);
+            if (!grp.ok()) return grp.status();
+            if (!grp.value()) {
                 DirectLinearOptions in_opts{};
                 const uint64_t qbytes = direct_activation_quant_workspace_bytes(w_qkv, rows);
                 DirectWorkspace::Scope qscope(ws);
@@ -881,32 +738,28 @@ Status run_qwen4_body(
                     if (!qst.ok()) return qst;
                     in_opts.act_quant_prequantized = true;
                 }
-                Status ls = run_linear_maybe_lora(
+                Status ls = direct_linear(
                     w_qkv, mixed_buf, h, qkv_r.value(), RT::ValueDType::BF16, cd, rows,
-                    lora_qkv, ws, ctx, stream, in_opts);
+                    ctx, stream, in_opts);
                 if (!ls.ok()) return ls;
-                ls = run_linear_maybe_lora(
+                ls = direct_linear(
                     w_z, mixed_buf, h, z_r.value(), RT::ValueDType::BF16, vf, rows,
-                    lora_z, ws, ctx, stream, in_opts);
+                    ctx, stream, in_opts);
                 if (!ls.ok()) return ls;
             }
-            bool ba_paired = false;
-            if (!lora_b.active() && !lora_a.active()) {
-                auto pr = direct_linear_bf16_pair(
-                    w_b, b_r.value(), RT::ValueDType::BF16, vh,
-                    w_a, a_r.value(), RT::ValueDType::BF16, vh,
-                    mixed_buf, h, rows, stream);
-                if (!pr.ok()) return pr.status();
-                ba_paired = pr.value();
-            }
-            if (!ba_paired) {
-                Status ls = run_linear_maybe_lora(
+            auto pr = direct_linear_bf16_pair(
+                w_b, b_r.value(), RT::ValueDType::BF16, vh,
+                w_a, a_r.value(), RT::ValueDType::BF16, vh,
+                mixed_buf, h, rows, stream);
+            if (!pr.ok()) return pr.status();
+            if (!pr.value()) {
+                Status ls = direct_linear(
                     w_b, mixed_buf, h, b_r.value(), RT::ValueDType::BF16, vh, rows,
-                    lora_b, ws, ctx, stream);
+                    ctx, stream);
                 if (!ls.ok()) return ls;
-                ls = run_linear_maybe_lora(
+                ls = direct_linear(
                     w_a, mixed_buf, h, a_r.value(), RT::ValueDType::BF16, vh, rows,
-                    lora_a, ws, ctx, stream);
+                    ctx, stream);
                 if (!ls.ok()) return ls;
             }
 
@@ -963,7 +816,7 @@ Status run_qwen4_body(
             const auto* gdn_norm_w =
                 static_cast<const bf16_t*>(ctx.host_parameters[l.p_gdn_norm].device_ptr);
             DirectLinearOptions out_opts{};
-            if (tp_on && !lora_out.active()) {
+            if (tp_on) {
                 const std::size_t cbytes = static_cast<std::size_t>(rows) * h * sizeof(bf16_t);
                 Status pst = tp->arm_peer_write(cbytes, stream);
                 if (!pst.ok()) return pst;
@@ -978,7 +831,7 @@ Status run_qwen4_body(
                 rows >= 256u && exl3_prefill_rb32_producer_weight_ok(w_out) &&
                 ctx.exl3_dense != nullptr && ctx.exl3_accum != nullptr;
             const bool use_gdn_producer =
-                !lora_out.active() && vhd == 128u &&
+                vhd == 128u &&
                 (gdn_decode_prod || gdn_prefill_prod) &&
                 gdn_ws_layout.fits && gdn_ws_layout.chunk_rows == rows &&
                 (reinterpret_cast<uintptr_t>(rec_r.value()) & 15u) == 0u &&
@@ -1034,9 +887,9 @@ Status run_qwen4_body(
                     out_opts.act_quant_workspace = oqws.value();
                     out_opts.act_quant_max_rows = rows;
                 }
-                Status os = run_linear_maybe_lora(
+                Status os = direct_linear(
                     w_out, gated_r.value(), vf, sublayer_out, RT::ValueDType::BF16, h, rows,
-                    lora_out, ws, ctx, stream, out_opts);
+                    ctx, stream, out_opts);
                 if (!os.ok()) return os;
             }
         } else {
@@ -1134,28 +987,15 @@ Status run_qwen4_body(
             const auto& w_v = ctx.weights[l.attn_v];
             const auto& w_o = ctx.weights[l.attn_o];
 
-            const auto lora_q = has_lora && !lora_slots->is_gdn
-                ? resolve_lora_spec(lora_slots->attn_q, true, extra_e, is_coda) : LoraExecSpec{};
-            const auto lora_k = has_lora && !lora_slots->is_gdn
-                ? resolve_lora_spec(lora_slots->attn_k, true, extra_e, is_coda) : LoraExecSpec{};
-            const auto lora_v = has_lora && !lora_slots->is_gdn
-                ? resolve_lora_spec(lora_slots->attn_v, true, extra_e, is_coda) : LoraExecSpec{};
-            const auto lora_o = has_lora && !lora_slots->is_gdn
-                ? resolve_lora_spec(lora_slots->attn_o, true, extra_e, is_coda) : LoraExecSpec{};
-
-            bool grouped_ok = false;
-            if (!lora_q.active() && !lora_k.active() && !lora_v.active()) {
-                DirectExl3GroupTarget gtargets[3] = {
-                    {&w_q, qproj_r.value(), 2u * qf},
-                    {&w_k, k_r.value(), kvf},
-                    {&w_v, v_r.value(), kvf},
-                };
-                auto grp = direct_exl3_grouped_projections(
-                    mixed_buf, h, rows, 3u, gtargets, ctx, stream);
-                if (!grp.ok()) return grp.status();
-                grouped_ok = grp.value();
-            }
-            if (!grouped_ok) {
+            DirectExl3GroupTarget gtargets[3] = {
+                {&w_q, qproj_r.value(), 2u * qf},
+                {&w_k, k_r.value(), kvf},
+                {&w_v, v_r.value(), kvf},
+            };
+            auto grp = direct_exl3_grouped_projections(
+                mixed_buf, h, rows, 3u, gtargets, ctx, stream);
+            if (!grp.ok()) return grp.status();
+            if (!grp.value()) {
                 DirectLinearOptions qkv_opts{};
                 const uint64_t qbytes = direct_activation_quant_workspace_bytes(w_q, rows);
                 DirectWorkspace::Scope qscope(ws);
@@ -1169,27 +1009,23 @@ Status run_qwen4_body(
                     if (!qst.ok()) return qst;
                     qkv_opts.act_quant_prequantized = true;
                 }
-                Status ls = run_linear_maybe_lora(
+                Status ls = direct_linear(
                     w_q, mixed_buf, h, qproj_r.value(), RT::ValueDType::BF16, 2u * qf, rows,
-                    lora_q, ws, ctx, stream, qkv_opts);
+                    ctx, stream, qkv_opts);
                 if (!ls.ok()) return ls;
-                bool kv_paired = false;
-                if (!lora_k.active() && !lora_v.active()) {
-                    auto pr = direct_linear_bf16_pair(
-                        w_k, k_r.value(), RT::ValueDType::BF16, kvf,
-                        w_v, v_r.value(), RT::ValueDType::BF16, kvf,
-                        mixed_buf, h, rows, stream);
-                    if (!pr.ok()) return pr.status();
-                    kv_paired = pr.value();
-                }
-                if (!kv_paired) {
-                    ls = run_linear_maybe_lora(
+                auto pr = direct_linear_bf16_pair(
+                    w_k, k_r.value(), RT::ValueDType::BF16, kvf,
+                    w_v, v_r.value(), RT::ValueDType::BF16, kvf,
+                    mixed_buf, h, rows, stream);
+                if (!pr.ok()) return pr.status();
+                if (!pr.value()) {
+                    ls = direct_linear(
                         w_k, mixed_buf, h, k_r.value(), RT::ValueDType::BF16, kvf, rows,
-                        lora_k, ws, ctx, stream, qkv_opts);
+                        ctx, stream, qkv_opts);
                     if (!ls.ok()) return ls;
-                    ls = run_linear_maybe_lora(
+                    ls = direct_linear(
                         w_v, mixed_buf, h, v_r.value(), RT::ValueDType::BF16, kvf, rows,
-                        lora_v, ws, ctx, stream, qkv_opts);
+                        ctx, stream, qkv_opts);
                     if (!ls.ok()) return ls;
                 }
             }
@@ -1275,7 +1111,7 @@ Status run_qwen4_body(
             if (!pas.ok()) return pas;
 
             DirectLinearOptions o_opts{};
-            if (tp_on && !lora_o.active()) {
+            if (tp_on) {
                 const std::size_t cbytes = static_cast<std::size_t>(rows) * h * sizeof(bf16_t);
                 Status pst = tp->arm_peer_write(cbytes, stream);
                 if (!pst.ok()) return pst;
@@ -1295,7 +1131,6 @@ Status run_qwen4_body(
                 rows >= 256u && exl3_prefill_rb32_producer_weight_ok(w_o) &&
                 ctx.exl3_dense != nullptr && ctx.exl3_accum != nullptr;
             const bool use_attn_producer =
-                !lora_o.active() &&
                 (attn_decode_prod || attn_prefill_prod) &&
                 attn_ws_layout.fits && attn_ws_layout.chunk_rows == rows &&
                 (reinterpret_cast<uintptr_t>(ctx_r.value()) & 15u) == 0u &&
@@ -1325,9 +1160,9 @@ Status run_qwen4_body(
                     o_opts.act_quant_workspace = oqws.value();
                     o_opts.act_quant_max_rows = rows;
                 }
-                Status os = run_linear_maybe_lora(
+                Status os = direct_linear(
                     w_o, att_r.value(), qf, sublayer_out, RT::ValueDType::BF16, h, rows,
-                    lora_o, ws, ctx, stream, o_opts);
+                    ctx, stream, o_opts);
                 if (!os.ok()) return os;
             }
         }
@@ -1371,11 +1206,9 @@ Status run_qwen4_body(
             const uint32_t top_k = st.top_k;
             auto logits_r = ws.alloc<float>(static_cast<uint64_t>(rows) * experts);
             if (!logits_r.ok()) return logits_r.status();
-            const auto lora_router = has_lora
-                ? resolve_lora_spec(lora_slots->moe_router, true, extra_e, is_coda) : LoraExecSpec{};
-            Status ms = run_linear_maybe_lora(
+            Status ms = direct_linear(
                 ctx.weights[l.router], mixed_buf, h, logits_r.value(), RT::ValueDType::F32,
-                experts, rows, lora_router, ws, ctx, stream);
+                experts, rows, ctx, stream);
             if (!ms.ok()) return ms;
 
             float* shared_logit = nullptr;
@@ -1457,25 +1290,15 @@ Status run_qwen4_body(
                 const auto& w_sg = ctx.weights[l.shared_gate_proj];
                 const auto& w_su = ctx.weights[l.shared_up_proj];
                 const auto& w_sd = ctx.weights[l.shared_down_proj];
-                const auto lora_sg = has_lora
-                    ? resolve_lora_spec(lora_slots->shared_gate, true, extra_e, is_coda) : LoraExecSpec{};
-                const auto lora_su = has_lora
-                    ? resolve_lora_spec(lora_slots->shared_up, true, extra_e, is_coda) : LoraExecSpec{};
-                const auto lora_sd = has_lora
-                    ? resolve_lora_spec(lora_slots->shared_down, true, extra_e, is_coda) : LoraExecSpec{};
 
-                bool sh_grouped = false;
-                if (!lora_sg.active() && !lora_su.active()) {
-                    DirectExl3GroupTarget stargets[2] = {
-                        {&w_sg, sg_r.value(), si},
-                        {&w_su, su_r.value(), si},
-                    };
-                    auto grp = direct_exl3_grouped_projections(
-                        mixed_buf, h, rows, 2u, stargets, ctx, stream);
-                    if (!grp.ok()) return grp.status();
-                    sh_grouped = grp.value();
-                }
-                if (!sh_grouped) {
+                DirectExl3GroupTarget stargets[2] = {
+                    {&w_sg, sg_r.value(), si},
+                    {&w_su, su_r.value(), si},
+                };
+                auto grp = direct_exl3_grouped_projections(
+                    mixed_buf, h, rows, 2u, stargets, ctx, stream);
+                if (!grp.ok()) return grp.status();
+                if (!grp.value()) {
                     DirectLinearOptions sopt{};
                     const uint64_t sqbytes = direct_activation_quant_workspace_bytes(w_sg, rows);
                     DirectWorkspace::Scope sqs(ws);
@@ -1489,13 +1312,13 @@ Status run_qwen4_body(
                         if (!qst.ok()) return qst;
                         sopt.act_quant_prequantized = true;
                     }
-                    ms = run_linear_maybe_lora(
+                    ms = direct_linear(
                         w_sg, mixed_buf, h, sg_r.value(), RT::ValueDType::BF16, si, rows,
-                        lora_sg, ws, ctx, stream, sopt);
+                        ctx, stream, sopt);
                     if (!ms.ok()) return ms;
-                    ms = run_linear_maybe_lora(
+                    ms = direct_linear(
                         w_su, mixed_buf, h, su_r.value(), RT::ValueDType::BF16, si, rows,
-                        lora_su, ws, ctx, stream, sopt);
+                        ctx, stream, sopt);
                     if (!ms.ok()) return ms;
                 }
 
@@ -1509,7 +1332,7 @@ Status run_qwen4_body(
                     rows >= min_sw_prefill_rows && exl3_prefill_rb32_producer_weight_ok(w_sd) &&
                     ctx.exl3_dense != nullptr && ctx.exl3_accum != nullptr;
                 const bool use_sw_prod =
-                    !lora_sd.active() && (sw_decode_prod || sw_prefill_prod) &&
+                    (sw_decode_prod || sw_prefill_prod) &&
                     sd_layout.fits && sd_layout.chunk_rows == rows &&
                     (reinterpret_cast<uintptr_t>(sg_r.value()) & 7u) == 0u &&
                     (reinterpret_cast<uintptr_t>(su_r.value()) & 7u) == 0u;
@@ -1534,9 +1357,9 @@ Status run_qwen4_body(
                         dopt.act_quant_workspace = dqw.value();
                         dopt.act_quant_max_rows = rows;
                     }
-                    ms = run_linear_maybe_lora(
+                    ms = direct_linear(
                         w_sd, sa_r.value(), si, shared_out, RT::ValueDType::BF16, h, rows,
-                        lora_sd, ws, ctx, stream, dopt);
+                        ctx, stream, dopt);
                     if (!ms.ok()) return ms;
                 }
             }
@@ -1616,7 +1439,7 @@ Status run_qwen4_body(
             }
         }
 
-        if (record_taps && !st.hidden_taps.empty()) {
+        if (!st.hidden_taps.empty()) {
             for (std::size_t t = 0u; t < st.hidden_taps.size(); ++t) {
                 if (st.hidden_taps[t] != li) continue;
                 auto* tap_dst = static_cast<bf16_t*>(ctx.external_outputs[4u + t]);
@@ -1644,114 +1467,29 @@ Status run_qwen4_body(
     };
 
     const uint32_t nlayers = static_cast<uint32_t>(st.layers.size());
-    if (!st.use_loop) {
-        for (uint32_t li = 0u; li < nlayers; ++li) {
-            DirectHyperMixSiteParams next_site_storage{};
-            const DirectHyperMixSiteParams* next_site_ptr = nullptr;
-            if (!has_tap_on(li)) {
-                if (li + 1u < nlayers) {
-                    if (!st.layers[li + 1u].has_ple) {
-                        const auto& nl = st.layers[li + 1u];
-                        next_site_storage = make_site_params(
-                            st, nl.w_attn_hc_down, nl.w_attn_hc_up, nl.w_attn_hc_inject,
-                            nl.p_attn_hc_norm, true, ctx);
-                        next_site_ptr = &next_site_storage;
-                    }
-                } else {
-                    next_site_ptr = &final_mixer_site;
-                }
-            }
-            DirectHyperApplyMixStage after_stage = DirectHyperApplyMixStage::None;
-            Status lst = run_layer(li, true, nullptr, 0u, false, next_site_ptr, after_stage);
-            if (!lst.ok()) return lst;
+    for (uint32_t li = 0u; li < nlayers; ++li) {
+        DirectHyperMixSiteParams next_site_storage{};
+        const DirectHyperMixSiteParams* next_site_ptr = nullptr;
+        if (!has_tap_on(li)) {
             if (li + 1u < nlayers) {
-                pending_attn_stage = after_stage;
+                if (!st.layers[li + 1u].has_ple) {
+                    const auto& nl = st.layers[li + 1u];
+                    next_site_storage = make_site_params(
+                        st, nl.w_attn_hc_down, nl.w_attn_hc_up, nl.w_attn_hc_inject,
+                        nl.p_attn_hc_norm, true, ctx);
+                    next_site_ptr = &next_site_storage;
+                }
             } else {
-                final_mixer_stage = after_stage;
+                next_site_ptr = &final_mixer_site;
             }
         }
-    } else {
-        for (uint32_t li = 0u; li < st.core_start; ++li) {
-            DirectHyperApplyMixStage after_stage = DirectHyperApplyMixStage::None;
-            Status lst = run_layer(li, true, nullptr, 0u, false, nullptr, after_stage);
-            if (!lst.ok()) return lst;
-        }
-        auto anchor_r = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * w);
-        auto mprev_r = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * w);
-        auto s0_r = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * w);
-        if (!anchor_r.ok()) return anchor_r.status();
-        if (!mprev_r.ok()) return mprev_r.status();
-        if (!s0_r.ok()) return s0_r.status();
-        bf16_t* anchor = anchor_r.value();
-        bf16_t* m_prev = mprev_r.value();
-        bf16_t* s_0 = s0_r.value();
-        const size_t wbytes = static_cast<size_t>(rows) * w * sizeof(bf16_t);
-        if (hipMemcpyAsync(anchor, cur_hyper, wbytes, hipMemcpyDeviceToDevice, stream) != hipSuccess ||
-            hipMemcpyAsync(m_prev, cur_hyper, wbytes, hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-            return Status::hip_error("qwen4 looped anchor copy",
-                                     hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
-        }
-        for (uint32_t pass = 0u; pass < st.loop_depth; ++pass) {
-            const uint32_t extra_e = pass > 0u ? (pass - 1u) : 0u;
-            if (pass > 0u) {
-                if (hipMemcpyAsync(m_prev, cur_hyper, wbytes, hipMemcpyDeviceToDevice, stream) !=
-                    hipSuccess) {
-                    return Status::hip_error("qwen4 looped m_prev copy",
-                                             hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
-                }
-                Status wst = direct_looped_workspace_entry(
-                    m_prev, w, anchor, w, next_hyper, w,
-                    ctx.weights[st.entry_a_w], ctx.weights[st.entry_b_w],
-                    static_cast<const float*>(ctx.host_parameters[st.entry_norms_p].device_ptr),
-                    static_cast<const float*>(ctx.host_parameters[st.entry_gates_p[extra_e]].device_ptr),
-                    w, st.entry_rank, hc, 1u, 1.0e-6f, ctx, stream);
-                if (!wst.ok()) return wst;
-                std::swap(cur_hyper, next_hyper);
-            }
-            const bool final_pass = (pass + 1u == st.loop_depth);
-            for (uint32_t i = 0u; i < st.core_end - st.core_start; ++i) {
-                const uint32_t li = st.core_start + i;
-                const LayerLoraSlots* lora_ptr = nullptr;
-                if (pass > 0u) {
-                    const auto& cs = st.core_steps[i];
-                    Status mst = direct_looped_cross_pass_mixer(
-                        cur_hyper, w, m_prev, w, next_hyper, w,
-                        ctx.weights[cs.mix_a], ctx.weights[cs.mix_b],
-                        static_cast<const float*>(ctx.host_parameters[cs.mix_norm].device_ptr),
-                        static_cast<const float*>(ctx.host_parameters[cs.mix_gates[extra_e]].device_ptr),
-                        w, st.mixer_rank, hc, 1.0e-6f, ctx, stream);
-                    if (!mst.ok()) return mst;
-                    std::swap(cur_hyper, next_hyper);
-                    lora_ptr = &cs.lora;
-                }
-                DirectHyperApplyMixStage after_stage = DirectHyperApplyMixStage::None;
-                Status lst = run_layer(li, final_pass, lora_ptr, extra_e, false, nullptr, after_stage);
-                if (!lst.ok()) return lst;
-            }
-            if (pass == 0u) {
-                if (hipMemcpyAsync(s_0, cur_hyper, wbytes, hipMemcpyDeviceToDevice, stream) !=
-                    hipSuccess) {
-                    return Status::hip_error("qwen4 looped s0 copy",
-                                             hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
-                }
-            }
-        }
-        if (st.loop_cd_alpha != 0.0f && st.loop_gate_mode != 0u) {
-            const bf16_t* cd_ref = st.loop_cd_ref_first ? s_0 : m_prev;
-            Status cdst = direct_looped_cd_hidden(
-                cur_hyper, w, cd_ref, w, next_hyper, w, w,
-                st.loop_cd_alpha, 1.0e-6f, st.loop_gate_mode,
-                st.think_start_id, st.think_end_id, ctx, stream);
-            if (!cdst.ok()) return cdst;
-            std::swap(cur_hyper, next_hyper);
-        }
-        for (uint32_t li = st.core_end; li < nlayers; ++li) {
-            const uint32_t coda_idx = li - st.core_end;
-            const LayerLoraSlots* lora_ptr =
-                coda_idx < st.coda_layers.size() ? &st.coda_layers[coda_idx] : nullptr;
-            DirectHyperApplyMixStage after_stage = DirectHyperApplyMixStage::None;
-            Status lst = run_layer(li, true, lora_ptr, 0u, true, nullptr, after_stage);
-            if (!lst.ok()) return lst;
+        DirectHyperApplyMixStage after_stage = DirectHyperApplyMixStage::None;
+        Status lst = run_layer(li, next_site_ptr, after_stage);
+        if (!lst.ok()) return lst;
+        if (li + 1u < nlayers) {
+            pending_attn_stage = after_stage;
+        } else {
+            final_mixer_stage = after_stage;
         }
     }
 
@@ -1897,11 +1635,7 @@ void qwen4_direct_disable_vocab_parallel_lm_head(
     st->vocab_parallel_lm_head = false;
     st->out_vocab = local_vocab;
     st->lm_local_cols = local_vocab;
-    const uint32_t total_executed_layers = st->use_loop
-        ? (static_cast<uint32_t>(st->layers.size()) +
-           (st->loop_depth - 1u) * (st->core_end - st->core_start))
-        : static_cast<uint32_t>(st->layers.size());
-    st->tp_barriers = 2u * total_executed_layers;
+    st->tp_barriers = 2u * static_cast<uint32_t>(st->layers.size());
 }
 
 uint64_t estimate_qwen4_workspace_bytes(
@@ -1922,9 +1656,6 @@ uint64_t estimate_qwen4_workspace_bytes(
     base += align(r * lr * 2u);
     base += 3u * align(r * hc * 2u);
     base += 2u * align(r * h * 2u);
-    if (st.use_loop) {
-        base += 3u * align(r * w * 2u);
-    }
     base += align(RT::MoePlanScratch::make(static_cast<uint32_t>(r), st.global_experts, st.top_k).bytes());
 
     uint64_t ple_peak = 0u;
@@ -2036,7 +1767,6 @@ bool inspect_qwen4_direct_megakernel_info(
     out.p_mixer_norm = st->p_mixer_norm;
     out.has_ple = st->has_ple;
     out.emit_wide_hidden = st->expose_wide_hidden;
-    out.use_loop = st->use_loop;
     out.has_host_experts = st->has_host_experts;
     out.vocab_size = st->out_vocab;
     out.lm_local_cols = st->lm_local_cols;
@@ -2152,39 +1882,6 @@ Result<Qwen4DirectBuildResult> build_qwen4_direct_forward(
         return Status::invalid_argument("Qwen4 direct layer count mismatch", __FILE__, __LINE__);
     }
     const uint32_t tp_size = options.tp_size == 0u ? 1u : options.tp_size;
-    const uint32_t loop_depth = options.loop_depth == 0u ? 1u : options.loop_depth;
-    const bool use_loop = loop_depth > 1u;
-    const Qwen4LoopedAdapterWeights* adapter = options.looped_adapter;
-    if (use_loop) {
-        if (adapter == nullptr || !adapter->active()) {
-            return Status::invalid_argument("Qwen4 loop_depth > 1 requires looped adapter",
-                                            __FILE__, __LINE__);
-        }
-        if (adapter->loop_depth != 0u && adapter->loop_depth != loop_depth) {
-            return Status::invalid_argument("Qwen4 looped adapter depth mismatch",
-                                            __FILE__, __LINE__);
-        }
-        if (adapter->meta.core_end > weights.layers.size() ||
-            adapter->meta.coda_lora_layers > weights.layers.size() - adapter->meta.core_end ||
-            adapter->meta.hc_count != hc || adapter->meta.hidden_size != hidden ||
-            adapter->meta.core_start >= adapter->meta.core_end ||
-            adapter->core_steps.size() != adapter->meta.core_end - adapter->meta.core_start ||
-            adapter->coda_layers.size() != adapter->meta.coda_lora_layers ||
-            adapter->entry_gates.size() < loop_depth - 1u) {
-            return Status::invalid_argument("Qwen4 looped adapter mismatch", __FILE__, __LINE__);
-        }
-        for (uint32_t l = adapter->meta.core_start; l < adapter->meta.core_end; ++l) {
-            if (adapter->core_steps[l - adapter->meta.core_start].mix_gates.size() <
-                loop_depth - 1u) {
-                return Status::invalid_argument("Qwen4 mixer gate count mismatch",
-                                                __FILE__, __LINE__);
-            }
-            if (weights.layers[l].ple.present) {
-                return Status::unsupported("Qwen4 looped core cannot include PLE layers",
-                                           __FILE__, __LINE__);
-            }
-        }
-    }
 
     const bool mod4_experts =
         weights.ffn[0].gate_experts.exl3_mod4_packed != 0u &&
@@ -2436,89 +2133,6 @@ Result<Qwen4DirectBuildResult> build_qwen4_direct_forward(
     state->w_mixer_up = add_hc_weight(weights.mixer.input_mix_up);
     state->p_mixer_norm = reg_param(weights.mixer.hc_norm);
 
-    if (use_loop) {
-        auto add_f32_weight = [&](const LoopedF32Matrix& matrix) -> uint32_t {
-            RT::WeightSlot slot{};
-            slot.rows = matrix.rows;
-            slot.cols = matrix.cols;
-            slot.k_padded = matrix.cols;
-            slot.payload.bf16.bytes = static_cast<uint64_t>(matrix.rows) * matrix.cols * sizeof(float);
-            slot.payload.bf16.data = matrix.values.data();
-            slot.payload_dtype = RT::ValueDType::F32;
-            out.weights.push_back(slot);
-            return static_cast<uint32_t>(out.weights.size() - 1u);
-        };
-        auto reg_lora_pair = [&](const auto& p, uint32_t rank, bool core_gates,
-                                 const auto& reg_w) -> LoraPairSlot {
-            LoraPairSlot r;
-            if (rank == 0u || p.lora_a.rows == 0u || p.lora_b.rows == 0u) return r;
-            r.w_a = reg_w(p.lora_a);
-            r.w_b = reg_w(p.lora_b);
-            r.coda_scale = p.coda_scale;
-            r.rank = rank;
-            if (core_gates) {
-                r.gates.reserve(p.pass_gates.size());
-                for (const auto& g : p.pass_gates) r.gates.push_back(reg_param(g));
-            }
-            return r;
-        };
-        auto reg_layer_lora = [&](const Qwen4LoopedLayerLoraWeights& src, uint32_t rank,
-                                  uint32_t router_rank, bool core_gates) -> LayerLoraSlots {
-            LayerLoraSlots dst;
-            dst.is_gdn = src.is_gdn;
-            if (src.is_gdn) {
-                dst.gdn_qkv = reg_lora_pair(src.gdn_qkv, rank, core_gates, add_weight);
-                dst.gdn_z = reg_lora_pair(src.gdn_z, rank, core_gates, add_weight);
-                dst.gdn_b = reg_lora_pair(src.gdn_b, rank, core_gates, add_weight);
-                dst.gdn_a = reg_lora_pair(src.gdn_a, rank, core_gates, add_weight);
-                dst.gdn_out = reg_lora_pair(src.gdn_out, rank, core_gates, add_weight);
-            } else {
-                dst.attn_q = reg_lora_pair(src.attn_q, rank, core_gates, add_weight);
-                dst.attn_k = reg_lora_pair(src.attn_k, rank, core_gates, add_weight);
-                dst.attn_v = reg_lora_pair(src.attn_v, rank, core_gates, add_weight);
-                dst.attn_o = reg_lora_pair(src.attn_o, rank, core_gates, add_weight);
-            }
-            dst.shared_gate = reg_lora_pair(src.shared_gate, rank, core_gates, add_weight);
-            dst.shared_up = reg_lora_pair(src.shared_up, rank, core_gates, add_weight);
-            dst.shared_down = reg_lora_pair(src.shared_down, rank, core_gates, add_weight);
-            dst.moe_router = reg_lora_pair(src.moe_router, router_rank, core_gates, add_f32_weight);
-            dst.moe_router.bf16_intermediates = false;
-            return dst;
-        };
-        state->use_loop = true;
-        state->loop_depth = loop_depth;
-        state->core_start = adapter->meta.core_start;
-        state->core_end = adapter->meta.core_end;
-        state->entry_rank = adapter->meta.entry_rank;
-        state->mixer_rank = adapter->meta.mixer_rank;
-        state->loop_cd_alpha = options.loop_cd_alpha;
-        state->loop_gate_mode = static_cast<uint32_t>(options.loop_gate);
-        state->loop_cd_ref_first = (adapter->meta.loop_cd_ref == "first");
-        state->think_start_id = adapter->think_start_token_id;
-        state->think_end_id = adapter->think_end_token_id;
-        state->entry_a_w = add_f32_weight(adapter->entry_a);
-        state->entry_b_w = add_f32_weight(adapter->entry_b);
-        state->entry_norms_p = reg_param(adapter->entry_norms);
-        for (const auto& eg : adapter->entry_gates) state->entry_gates_p.push_back(reg_param(eg));
-        state->core_steps.resize(adapter->core_steps.size());
-        for (std::size_t i = 0u; i < adapter->core_steps.size(); ++i) {
-            const auto& src = adapter->core_steps[i];
-            auto& dst = state->core_steps[i];
-            dst.mix_a = add_f32_weight(src.mix_a);
-            dst.mix_b = add_f32_weight(src.mix_b);
-            dst.mix_norm = reg_param(src.mix_norm);
-            for (const auto& mg : src.mix_gates) dst.mix_gates.push_back(reg_param(mg));
-            dst.lora = reg_layer_lora(src.lora, adapter->meta.lora_rank,
-                                      adapter->meta.router_lora_rank, true);
-        }
-        state->coda_layers.resize(adapter->coda_layers.size());
-        for (std::size_t j = 0u; j < adapter->coda_layers.size(); ++j) {
-            state->coda_layers[j] = reg_layer_lora(
-                adapter->coda_layers[j], adapter->meta.coda_lora_rank,
-                adapter->meta.coda_router_lora_rank, false);
-        }
-    }
-
     for (std::size_t li = 0u; li < weights.layers.size(); ++li) {
         const auto& lw = weights.layers[li];
         auto& dst = state->layers[li];
@@ -2530,28 +2144,14 @@ Result<Qwen4DirectBuildResult> build_qwen4_direct_forward(
         dst.w_mlp_hc_inject = add_weight(lw.mlp_hyper_connection.block_inject);
     }
 
-    auto record_qsa_replay_pass = [&](uint32_t begin_l, uint32_t end_l) {
-        for (uint32_t li = begin_l; li < end_l; ++li) {
-            if (!state->layers[li].is_gdn) {
-                state->qsa_replay_k_norm_params.push_back(state->layers[li].p_index_k_norm);
-            }
+    for (uint32_t li = 0u; li < static_cast<uint32_t>(state->layers.size()); ++li) {
+        if (!state->layers[li].is_gdn) {
+            state->qsa_replay_k_norm_params.push_back(state->layers[li].p_index_k_norm);
         }
-    };
-    if (!state->use_loop) {
-        record_qsa_replay_pass(0u, static_cast<uint32_t>(state->layers.size()));
-    } else {
-        record_qsa_replay_pass(0u, state->core_start);
-        for (uint32_t pass = 0u; pass < state->loop_depth; ++pass) {
-            record_qsa_replay_pass(state->core_start, state->core_end);
-        }
-        record_qsa_replay_pass(state->core_end, static_cast<uint32_t>(state->layers.size()));
     }
 
-    const uint32_t total_executed_layers = state->use_loop
-        ? (static_cast<uint32_t>(state->layers.size()) +
-           (state->loop_depth - 1u) * (state->core_end - state->core_start))
-        : static_cast<uint32_t>(state->layers.size());
-    state->tp_barriers = 2u * total_executed_layers + (state->vocab_parallel_lm_head ? 1u : 0u);
+    state->tp_barriers =
+        2u * static_cast<uint32_t>(state->layers.size()) + (state->vocab_parallel_lm_head ? 1u : 0u);
     state->workspace_bytes = estimate_qwen4_workspace_bytes(
         *state, options.max_batch_rows, options.max_output_rows, out.weights);
 

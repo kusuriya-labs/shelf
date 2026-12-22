@@ -93,11 +93,11 @@ batcher、TP worker、`LocalRuntime::shutdown`、`GpuMemoryManager::shutdown` �
 
 ## GpuArena
 
-既定では単一の `hipMalloc` 領域を使う。`SHELF_ARENA_VMM=1` では連続した仮想アドレス範囲を予約し、割り当てに応じて物理メモリを追加する。
+単一の連続した `hipMalloc` 領域を使う。
 
 - `capacity()` は要求された容量、`used()` は次の割り当ての開始位置、`committed()` は確保済みの物理メモリ量を返す。
 - `rewind(mark, stream)` は同じアリーナで保存した `used()` の位置に戻す。呼び出し側はそれ以降に割り当てた領域を使うオブジェクトを破棄し、新しい処理の投入を終えておく。
-- 使用量を減らすときはデバイス上の先行処理を待ち、末尾領域を指定ストリーム（省略時は既定ストリーム）でゼロクリアする。完了後に使用量を更新する。VMM のマッピングと先頭のデータは保持される。
+- 使用量を減らすときはデバイス上の先行処理を待ち、末尾領域を指定ストリーム（省略時は既定ストリーム）でゼロクリアする。完了後に使用量を更新する。先頭のデータは保持される。
 
 ### arena budget
 
@@ -437,8 +437,7 @@ Queued requestをadmissionする。`max_concurrent_requests > 1` でも全reques
 
 複数requestは同一`ContinuousBatcher`へ`submit`され、1回の`step()`で
 `ScheduledBatch`としてco-batchされる。requestごとにHIP streamやExecutorを作らない。
-`DeviceBatchContext::num_requests` が1 stepでco-batchされたrequest数である。debug時は
-`SHELF_BATCH_TRACE=1` でstderrへ `SHELF_BATCH_STEP requests=R tokens=T` を出す。
+`DeviceBatchContext::num_requests` が1 stepでco-batchされたrequest数である。
 
 注意: 通常decodeのlinear kernelはbatch行数に応じてconfigを選択する
 （`inference/execution/selectors/linear_selector.cpp`）。このためco-batchされたrequestのgreedy tokenは、

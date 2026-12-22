@@ -186,7 +186,7 @@ inline bool parse_qwen4_35b_target_direct(
     if (tp_size != 1u && tp_size != 2u) return false;
     Qwen4DirectMegakernelInfo info{};
     if (!inspect_qwen4_direct_megakernel_info(target.config.direct_forward.state.get(), info) ||
-        !info.valid || info.use_loop || info.has_host_experts) {
+        !info.valid || info.has_host_experts) {
         return false;
     }
     const auto& weights = target.host_weight_slots;

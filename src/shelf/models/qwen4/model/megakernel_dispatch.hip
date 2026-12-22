@@ -6,6 +6,7 @@
 #include "mcu_tp_p2p.h"
 
 #include <shelf/inference/execution/decode_perf_stats.h>
+#include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
 #include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/weights/matrix_weight.h>
@@ -388,7 +389,7 @@ bool parse_qwen4_35b_direct(
     if (!inspect_qwen4_direct_megakernel_info(ctx.direct_model_state, info) || !info.valid) {
         return fail("not a qwen4 direct model");
     }
-    if (info.use_loop || info.has_host_experts ||
+    if (info.has_host_experts ||
         info.hc != kQwen4_35bHc || info.hidden != kQwen4_35bHidden ||
         info.lowrank != kQwen4_35bLowrank || info.experts != kQwen4_35bExperts ||
         info.top_k != kQwen4_35bTopK || info.layer_count == 0u ||
@@ -812,10 +813,8 @@ bool qwen4_35b_megakernel_graph_compatible(
 }
 
 static bool qwen4_35b_megakernel_enabled() {
-    const char* kernel_mode = std::getenv("SHELF_QWEN35_KERNEL_MODE");
-    const bool kernel_mode_auto =
-        kernel_mode == nullptr || kernel_mode[0] == '\0' || std::strcmp(kernel_mode, "auto") == 0;
-    return kernel_mode_auto && env_default_on("SHELF_QWEN4_35B_MEGAKERNEL");
+    return execution::current_kernel_mode() == execution::KernelMode::Auto &&
+        env_default_on("SHELF_QWEN4_35B_MEGAKERNEL");
 }
 
 uint32_t qwen4_35b_verify_batch_row_budget(uint32_t kv_dtype) noexcept {

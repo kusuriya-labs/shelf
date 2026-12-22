@@ -41,7 +41,7 @@ Result<runtime::ModelDefinition> build_model_definition(
     direct_opts.hidden_taps = std::span<const std::uint32_t>(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
     direct_opts.expose_wide_hidden = config.emit_normed_token_hidden;
-    direct_opts.enable_cvec = config.loop_depth <= 1u;
+    direct_opts.enable_cvec = true;
     direct_opts.max_batch_rows = config.max_batch_rows != 0u ? config.max_batch_rows : 16u;
     direct_opts.max_output_rows =
         config.max_scheduled_output_rows != 0u ? config.max_scheduled_output_rows : 16u;

@@ -20,12 +20,10 @@ inline void logical_head_ranks(Residency &gpu, int ranks) {
         gpu.workspace[r] = {static_cast<uint8_t *>(buffer.next(work)), work};
         checked(hipStreamCreateWithFlags(&gpu.compute[r], hipStreamNonBlocking));
     }
-    const auto transport = std::getenv("SHELF_HY4_TP_TRANSPORT");
-    const bool host = transport && std::string_view(transport) == "host";
     for (int r = 0; r < ranks; ++r)
         for (int other = 0; other < ranks; ++other)
             if (other != r) {
-                gpu.peer[r][other] = !host;
+                gpu.peer[r][other] = true;
             }
 }
 }

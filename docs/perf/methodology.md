@@ -149,7 +149,7 @@ Qwen4-35B-A3B の単一 GPU で[バッチ MTP](../developer/gpu_mcu_formal_verif
   - `--conditions PATH` で同条件比較用の構成 JSON（必須キー: `gpu`, `weights`, `quantization`, `kv`, `tokenizer`, `chat_template`, `thinking`, `cache`, `tp`, `drafter`, `eos`, `context_limit`, `corpus_sha256`, `server_flags`）を記録する。`render --compare-b` は双方が `full` であり、指定条件・BetterBench 版・コーパス版・モデル名・`corpus_hash`・pass 数・warmup・sampling・nonce 設定が一致した場合のみ比較値と速度比を表示する。
 - **測定上の注意**:
   - **update 粒度の差**: `shelf-compute` はトークン 1 個ごとに SSE を送出するため、BetterBench は 1 token/update として ITL を報告する。`tok/update` は送信単位であり受理長ではなく比較に使えない。`decode_tok_s` と `ttft_ms` を主比較軸とする。
-  - **server 再起動と診断環境変数**: per-request state は起動時に `max_concurrent_requests` 分 pre-allocate されるが、プロセス間で状態を持ち越さないためカテゴリ独立測定では server を再起動する。`SHELF_DFLASH2_SERVE_STATS=1` で終了時に `DFLASH2_STAGE` / `DFLASH2_POSITION=` / `DFLASH2_VERIFY_ROWS_PER_ROUND` を出力でき、`SHELF_BATCH_TRACE=1` で step ごとの `arena_used` の回帰を確認できる。
+  - **server 再起動と診断環境変数**: per-request state は起動時に `max_concurrent_requests` 分 pre-allocate されるが、プロセス間で状態を持ち越さないためカテゴリ独立測定では server を再起動する。カテゴリ独立測定では各カテゴリ開始前に server を再起動して状態を初期化する。
 
 ### 9.5 Track C（実タスク: 凍結 `real-v1`）
 

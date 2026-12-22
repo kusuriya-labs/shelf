@@ -181,26 +181,6 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         state.config_.requested, state.config_.resolved);
     if (!policy.ok()) return policy;
 
-    const uint32_t effective_loop_depth = state.config_.loop_depth != 0u
-        ? state.config_.loop_depth
-        : (state.config_.loop_adapter.empty() ? 1u : 2u);
-    if (effective_loop_depth > 1u && state.config_.loop_adapter.empty()) {
-        return Status::invalid_argument(
-            "--loop-depth > 1 requires --loop-adapter", __FILE__, __LINE__);
-    }
-    if (effective_loop_depth > 32u || !std::isfinite(config.loop_cd_alpha) ||
-        config.loop_cd_alpha > 2.0f ||
-        (config.loop_gate != runtime::LoopGateMode::Off && config.loop_gate != runtime::LoopGateMode::Always &&
-         config.loop_gate != runtime::LoopGateMode::Think)) {
-        return Status::invalid_argument("invalid loop depth, alpha or gate", __FILE__, __LINE__);
-    }
-    if (!config.loop_adapter.empty() &&
-        (!state.config_.resolved.supports_looped_adapter ||
-         config.tp != 1u ||
-         (effective_loop_depth > 1u && config.mtp))) {
-        return Status::unsupported("looped adapter requires single-GPU dense Qwen or Qwen3.8-Flash-Next without MTP",
-                                   __FILE__, __LINE__);
-    }
     if (state.config_.page_tokens == 0u || state.config_.max_seq_len >= UINT32_MAX - 1u) {
         return Status::invalid_argument("invalid KV page or context size", __FILE__, __LINE__);
     }
@@ -302,7 +282,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         state.arena_ = borrowed_arena;
         state.stream_ = borrowed_stream;
         state.borrowed_model_ = borrowed_model;
-        return initialize_single_gpu_runtime(effective_loop_depth);
+        return initialize_single_gpu_runtime();
     }
 
     std::size_t memory_capacity = state.config_.arena_bytes;
@@ -388,17 +368,10 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     state.model_load_ms_ =
         std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
 
-    if (!state.config_.loop_adapter.empty()) {
-        Status adapter_st = state.model_->load_looped_adapter(
-            state.config_.loop_adapter, state.config_.model_dir,
-            effective_loop_depth, *state.arena_, state.stream_);
-        if (!adapter_st.ok()) return adapter_st;
-    }
-
-    return initialize_single_gpu_runtime(effective_loop_depth);
+    return initialize_single_gpu_runtime();
 }
 
-Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_depth) {
+Status ComputeSession::initialize_single_gpu_runtime() {
     Impl& state = *impl_;
     const bool auto_arena = state.auto_arena_;
     const models::LoadedModel& loaded_model = state.model();
@@ -411,9 +384,8 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         !kernel::rotg4_head_dim_supported(head_dim)) {
         return Status::unsupported("RotG4 KV cache requires head_dim 128 or 256", __FILE__, __LINE__);
     }
-    const uint32_t num_attn_layers =
-        loaded_model.effective_attention_layers(effective_loop_depth);
-    const auto gdn_layout = loaded_model.gdn_state_layout(effective_loop_depth);
+    const uint32_t num_attn_layers = loaded_model.effective_attention_layers();
+    const auto gdn_layout = loaded_model.gdn_state_layout();
 
     uint32_t max_seq = state.config_.max_seq_len;
     const uint32_t max_blocks_per_sequence =
@@ -424,7 +396,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     Status pools = state.local_.create_state_pools(max_concurrent, max_blocks_per_sequence,
                                                    gdn_layout);
     if (!pools.ok()) return pools;
-    const std::size_t used_after_pools = state.arena_->used();
 
     runtime::PrefixCacheConfig prefix_config;
     prefix_config.checkpoints = state.config_.prefix_cache_checkpoints;
@@ -445,7 +416,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     prefix_config.kv_tier_cleanup_l3_on_drop = state.config_.kv_tier_cleanup_l3_on_drop;
     prefix_config.shared_kv_tier = state.config_.shared_kv_tier;
     prefix_config.model_dir = state.config_.model_dir;
-    prefix_config.loop_adapter = state.config_.loop_adapter;
     prefix_config.draft_model_dir = state.config_.dflash2_model_dir;
     if (prefix_config.strategy == runtime::PrefixCacheStrategy::Slot) {
         prefix_config.checkpoints = prefix_config.slot_count + 1u;
@@ -492,10 +462,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     if (state.config_.rope_profile.has_value()) {
         exec_config.rope_profile = *state.config_.rope_profile;
     }
-    exec_config.loop_depth = effective_loop_depth;
-    exec_config.loop_gate = state.config_.loop_gate;
-    exec_config.loop_cd_alpha = loaded_model.resolve_loop_cd_alpha(
-        effective_loop_depth, state.config_.loop_gate, state.config_.loop_cd_alpha);
 
     auto definition_res = loaded_model.build_model_definition(exec_config);
     if (!definition_res.ok()) return definition_res.status();
@@ -701,7 +667,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
     if (!finalized.ok()) return finalized.status();
     const std::size_t executor_bytes = finalized.value();
-    const std::size_t used_after_kv = state.arena_->used() - executor_bytes;
     if (executor_bytes > state.config_.working_set_reserve_bytes) {
         state.config_.working_set_reserve_bytes = executor_bytes;
     }
@@ -805,19 +770,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
                       static_cast<std::size_t>(host_bytes.offload_experts),
                       state.prefix_cache_.has_value() ? state.prefix_cache_->reserved_bytes() : 0u,
                       state.local_.kv_pool().host_reserved_bytes());
-
-    if (std::getenv("SHELF_BATCH_TRACE") != nullptr) {
-        const std::size_t left = state.arena_->capacity() - state.arena_->used();
-        fprintf(stderr,
-                "SHELF_ARENA_PLAN capacity=%zu weights=%zu pools=%zu kv=%zu "
-                "kv_tokens=%u prefix_est=%zu rest=%zu left=%zu reserve=%zu\n",
-                state.arena_->capacity(), used_after_weights,
-                used_after_pools - used_after_weights, used_after_kv - used_after_pools,
-                physical_capacity_tokens, prefix_bytes.total() + prefix_capture_bytes,
-                state.arena_->used() - used_after_kv, left,
-                state.config_.working_set_reserve_bytes);
-        fflush(stderr);
-    }
 
     return Status::make_ok();
 }
@@ -1822,7 +1774,6 @@ PoolUsage ComputeSession::pool_usage() const {
     usage.arena_used_bytes = state.arena().used();
     usage.arena_committed_bytes = state.arena().committed();
     usage.arena_capacity_bytes = state.arena().capacity();
-    usage.arena_vmm = state.arena().is_vmm();
     usage.kv_reserved_bytes = state.kv_pool().reserved_bytes();
     usage.kv_used_pages = state.kv_pool().num_used_pages();
     usage.kv_total_pages = state.kv_pool().num_pages();

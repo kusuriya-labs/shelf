@@ -62,7 +62,6 @@ struct PrefixCacheConfig {
     bool kv_tier_cleanup_l3_on_drop = false;
     std::shared_ptr<KvTierAdapter> shared_kv_tier;
     std::string model_dir;
-    std::string loop_adapter;
     std::string draft_model_dir;
 };
 

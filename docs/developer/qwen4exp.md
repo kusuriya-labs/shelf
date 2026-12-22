@@ -261,7 +261,7 @@ Qwen4Exp の indexer は `qwen4::emit_qsa_indexer`（`include/shelf/models/qwen4
 1回のカーネルで実行できる。融合は Q の一時値が RoPE で使い終わり、出力への書き込みが
 他の入力を壊さない場合に適用する。prefill と投機検証は各演算を個別に実行する。
 
-`QsaKeyStatePool` は sequence slot ごとに pooled key（既定は対称 `int8` と別配列のブロック単位 FP16 スケール `pooled_scales`、`SHELF_QSA_INDEX_DTYPE=bf16` で非量子化 BF16 へ切替可能）/ partial key / counts、さらに長文（既定で `147,456` ブロック≒576Ki トークン以上、または `SHELF_QSA_TWO_STAGE=1`）時は 16 細ブロック（64 トークン）単位の粗スーパーブロック最小・最大キー（`coarse_base`, BF16）を持つ。`SHELF_QSA_INDEX_DTYPE` は `int8`（未設定時の既定）または `bf16` のみ受理し、不正値は起動エラーとなる。 INT8 化では正規化・回転後の非有限成分を 0 として扱う。全ゼロブロックのスケールは 1 とし、それ以外は正の FP16 表現範囲に収める。2 段階層 Coarse-to-Fine QSA（既定 `top_m=256`, $\lambda_{\text{rope}}=0.5$, $\lambda_{\text{nope}}=1.0$）は `int8`・`bf16` の双方に対応し、Prefill・AR Decode Megakernel・Verify Megakernel（MTP `K=2` のマルチ CTA 並列還元 Top-K 含む）で動作する。既定設定で最大コンテキストが 520 Ki トークン以下なら粗バッファを確保しない。標準の prefill はバッチ内の全要求がしきい値に達してから粗選択を開始する。粗選択は候補を絞り込むため、全ブロックを走査した場合と選択結果が異なることがある。ホスト退避と遠方 LRU は、同じ QSA 設定で選択されたブロックの KV 値をそのまま保持する。
+`QsaKeyStatePool` は sequence slot ごとに pooled key（対称 `int8` 固定と別配列のブロック単位 FP16 スケール `pooled_scales`）/ partial key / counts、さらに長文（`147,456` ブロック≒576Ki トークン以上）時は 16 細ブロック（64 トークン）単位の粗スーパーブロック最小・最大キー（`coarse_base`, BF16）を持つ。 INT8 化では正規化・回転後の非有限成分を 0 として扱う。全ゼロブロックのスケールは 1 とし、それ以外は正の FP16 表現範囲に収める。2 段階層 Coarse-to-Fine QSA（既定 `top_m=256`, $\lambda_{\text{rope}}=0.5$, $\lambda_{\text{nope}}=1.0$）は `int8`・`bf16` の双方に対応し、Prefill・AR Decode Megakernel・Verify Megakernel（MTP `K=2` のマルチ CTA 並列還元 Top-K 含む）で動作する。既定設定で最大コンテキストが 520 Ki トークン以下なら粗バッファを確保しない。標準の prefill はバッチ内の全要求がしきい値に達してから粗選択を開始する。粗選択は候補を絞り込むため、全ブロックを走査した場合と選択結果が異なることがある。ホスト退避と遠方 LRU は、同じ QSA 設定で選択されたブロックの KV 値をそのまま保持する。
 RotG4 の L2 ホストオフロード有効時、Decode / Verify Megakernel は QSA Attention 直前に 100% 無損失の 2 マイクロステップ（Micro-step A: `tag = (host_page_epoch << 32) | phys_blk` の 8-way Set-Associative 照合と `step_pin_mask` 保護、9-way 以上衝突時は `slot_map = -1` として既存の L2 ゼロコピー直読みへフォールバック、MTP `K=2` では厳密な $S_0 \cup S_1 \cup S_2$ の重複排除和集合を対象、Micro-step B: ミス分のみ全 CTA 協調ベクトルコピー）を GPU 完結・HIP Graph 互換・レジスタスピルゼロ（`priv=0`）で実行する。
 `QSA_KEY_CACHE` は 4 token が揃った時点で mean → RMSNorm → partial RoPE を行い、
 `int8` 時はブロック内の最大絶対値から FP16 スケール（`max_abs / 127`）を求めて対称 INT8 コードとスケールを書き込む。`QSA_SELECT` は score と選択を分ける。`int8` 時の Prefill スコア計算は 128B 整列の INT8 ブロックを exact FP16 フラグメントへ展開して `gfx12` FP16 WMMA で内積を求め、ReLU の正の同次性を利用してブロック末尾で FP16 スケールを 1 回だけ乗算する。Megakernel の Decode / Verify でも同様に FP16 スケールをループ先頭で先読みして 4-head 内積の裏に隠蔽する。Prefix Cache のホストチェックポイントおよび `kv-tier` の状態タグは `index_dtype`（`int8` / `bf16`）を含み、形式間の混線を防ぐ。score は
@@ -386,33 +386,7 @@ expert offload の E2E（TP=2）:
 
 自動選択と明示指定を照合するときは、同じプロンプトで生成 ID と並列構成を比較する。
 
-## 8. Looped Adapter（`alesha_v3` / `ckpt_final.safetensors`）
-
-`sliderforthewin/Looped-Qwen3.8-Flash-Next` などの `version: 3`（`alesha_v3`）アダプタは、`--loop-adapter`・`--loop-depth`・`--loop-gate`・`--loop-cd-alpha` を通じて単一 GPU（`TP=1`、MTP 併用時は `T=1` のみ）で動作する。
-
-- **層分割とゼロオーバーヘッド不変条件**:
-  - **Prelude** (`L0..15`): PLE 層（`L1`、`ple_layer_ids=[2]`）を含めて 1 回のみ通過し、PLE 参照コストや Conv 状態を増やさない（Core 区間に PLE 層が含まれる構成は拒否）。
-  - **Middle Core** (`L16..31`): 16 層（GDN 12 層 + QSA 4 層）を $T$ 回反復し、論理 GDN 層数 $36 + 12(T - 1)$・論理 KV / QSA 層数 $12 + 4(T - 1)$ を割り当てる。`LoadedModel::effective_attention_layers` と `qwen4exp_state_pool_layouts` が KV / QSA / `MEMORY_PLAN` の予約を整合させる。
-  - **Coda** (`L32..47`): `coda_lora_layers = 8` により先頭 8 層（`L32..39`）にのみ Coda LoRA を適用し、`L40..47` は凍結する。
-  - `--loop-adapter` 未指定時または `--loop-depth 1` 指定時は単一パスと完全に同一の graph lowering・VRAM 配置・HIP Graph・logits を保つ。
-- **4-stream HyperConnection 数式（`hc_count = 4`, `hidden_size = 2560`, 結合幅 `10240`）**:
-  - `WorkspaceEntry`（`entry_rank = 128`, `s_hat_mode = "mul_ref_rms"`, $\epsilon = 10^{-6}$）および `CrossPassMixer`（`mixer_source = "core_exit"`, `mixer_rank = 128`, $\epsilon = 10^{-6}$）はいずれも stream ごとに `2560` 要素単位の RMS 正規化を行い、`m_prev` に直前 Core パス末尾出力 $s_{p-1}$ を接続する。
-  - Entry と Mixer の投影行列は F32 で保持し、各サブ層の出力で BF16 に戻す。アダプタ側の RMSNorm はベースモデルの設定と独立した固定値 $\epsilon=10^{-6}$ を使う。
-  - チェックポイント内の RMSNorm 重み（`norm_s` / `norm_a` / `mixer.norm`）は既に約 `1.0` のスケールを持つため `+1.0` オフセットは加えない。Mixer の `gamma` と `delta_kappa` にはパス番号と残り回数に対応する差分を加える。公開チェックポイントには7スロットあり、範囲外の番号は末尾のスロット6を使う。
-- **Pass-Conditioned LoRA と MoE Router LoRA**:
-  - rank-16（`lora_alpha = 32.0`）の LoRA を GDN（`in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj`）、QSA（`q/k/v/o_proj`）、Shared Expert（`gate/up/down_proj`）、および **MoE Router (`mlp.gate`, F32 logits)** に `LINEAR -> LOOPED_LORA_ADD` で重畳する。Router は F32 の A・B と F32 のベース logits で差分を加算する。ほかの LoRA は推論時の BF16 演算順序に合わせ、A 投影の出力、パスゲートの積、B 投影の出力をそれぞれ BF16 に丸める。
-- **LoopCD-Hidden と `dflash_bridges.*`**:
-  - `--loop-cd-alpha < 0`（既定）の場合はアダプタ JSON の `loop_cd_omega`（`ckpt_final.json` は `0.0`）を採用する。明示的な正値指定時は `loop_wide`（幅 `10240`）に対して global RMS 正規化付き外挿を行う。最終状態を $m$、外挿後の状態を $h$ とすると、補正係数は $\sqrt{(\mathrm{mean}(m^2)+10^{-6})/(\mathrm{mean}(h^2)+10^{-6})}$ である。
-  - `ckpt_final.safetensors` に含まれる全 863 テンソル（`dflash_bridges.layer_{25,35,45}.{norm.weight,proj_a,proj_b}` 9 テンソルを含む）について、複数パスでは型・形状・有限値を検証する。各 bridge は同一層の norm・A・B を一組として検証し、通常推論には層番号だけを保持する。深さ 1 ではテンソル名、個数、パススロット数、bridge の型と形状を確認し、重みを GPU へ転送しない。
-
-検証コマンド:
-
-```bash
-./build/tests/test_looped_qwen4exp_contract
-./build/tests/test_looped_qwen4exp_kernels
-```
-
-## 9. Qwen4-35B-A3B（`qwen4_moe` EXL3-INT8 / MXFP4）および Megakernel（Decode / Verify / BatchDecode）
+## 8. Qwen4-35B-A3B（`qwen4_moe` EXL3-INT8 / MXFP4）および Megakernel（Decode / Verify / BatchDecode）
 
 `Qwen/Qwen4-35B-A3B`（`architectures: ["Qwen4MoeForConditionalGeneration"]`、`model_type: "qwen4_moe"` / `"qwen4_moe_text"` / `"qwen4_moe_vision"`）のうち EXL3-INT8 / MXFP4 量子化チェックポイントは `src/shelf/models/qwen4/`（`shelf::qwen4`）を共通基盤としつつ `shelf::qwen4::exp`（`models/qwen4/exp`）経路でロード・実行する（Block FP8 `128x128` チェックポイントは `shelf::qwen4::moe` / `models/qwen4/moe` 経路を維持）。
 
@@ -455,7 +429,7 @@ expert offload の E2E（TP=2）:
 - **MTP（1 層、`mtp_num_hidden_layers=1`）**:
   - 未指定時の `--mtp-drafts` は自動で `2` を選択する（`shelf-compute`・`shelf-server` ともに明示指定で上書き可能）。`defer_state_store=1u` + `gdn_history` conv 復元、device-side draft proposal 連鎖、単一・複数要求 `Verify Megakernel`（ROTG4 では最大 16 要求・64 行を 1 チャンクで検証）、および深さ単位バッチ draft（最大 16 要求 HIP Graph 対応） / Wavefront batch で動作する（[mtp.md](mtp.md)）。
 
-## 10. Qwen3.8-Flash-Next の永続 Megakernel
+## 9. Qwen3.8-Flash-Next の永続 Megakernel
 
 ### 実行条件
 

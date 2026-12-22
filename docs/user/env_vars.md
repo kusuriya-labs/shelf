@@ -30,26 +30,12 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 | `SHELF_MCU_TP_P2P` | `0` | runtime | `1` で TP=2 の BF16 ワンショット AllReduce（1〜4 行、幅 2,048 以下）に GPU-MCU 融合カーネルを使う。[適用条件](../developer/multi-gpu.md) |
 | `SHELF_QWEN4_35B_MEGAKERNEL` | `1` | runtime | `0` で Qwen4-35B-A3B の融合 Megakernel 経路全体を無効化する |
 | `SHELF_FLASHNEXT_MEGAKERNEL` | `1` | runtime | `0` で Qwen3.8-Flash-Next の永続 Megakernel 経路全体を無効化する |
-| `SHELF_PLAMO3_MEGAKERNEL` | `1` | runtime | `0` で PLaMo 3 Translate 2B EXL3-INT8 の単一トークン decode 融合経路を無効化する |
 | `SHELF_TP_TRANSPORT` | `auto` | compute / server / bench | TP 通信方式。`host` で全方向ホスト経由、`auto`（未設定）で P2P 検査済み peer 転送を使う |
-| `SHELF_TP_HIP_GRAPH` | `1` | runtime | `0` でマルチ GPU の TP Segment / Continuous HIP Graph 経路を無効化する |
-| `SHELF_SPEC_SAMPLING_COUPLING` | `auto` | compute / server / bench | 提案と検証のサンプリング乱数共有ポリシー（`auto` / `0` / `1`）。詳細は [サンプリング仕様](../developer/sampling.md#投機サンプリングカップリングshelf_spec_sampling_coupling) を参照 |
-| `SHELF_QSA_INDEX_DTYPE` | `int8` | Qwen4 / Flash-Next | QSA Indexer Key の格納形式（`int8` または `bf16`）。それ以外は起動エラー |
-| `SHELF_ARENA_VMM` | `0` | runtime | `1` で GPU arena に VMM 割り当て経路を使用する |
 | `SHELF_KV_HOST_ALLOW_OVERCOMMIT` | `0` | runtime | `1` で RotG4 L2 ホスト KV 確保時のホスト RAM 余裕チェック（`max(4 GiB, 10%)`）を無効化する |
 | `SHELF_MOE_CPU_THREADS` | `64` | runtime | `--moe-cpu` 有効時の CPU エキスパート実行スレッド数（1〜128、利用可能 CPU 数が上限） |
 | `SHELF_PLE_SHARED_FD` | 内部連携 | server → compute | `--data-parallel > 1` 起動時に `shelf-server` が共有 PLE memfd を子プロセスへ引き渡すための内部変数 |
 
-## 3. Hy4-Flash 固有設定
-
-| 変数名 | 既定値 | 対象範囲 | 用途 |
-| --- | --- | --- | --- |
-| `SHELF_HY4_GRAPH` | `1` | runtime | `0` で Hy4-Flash 本体の専用 HIP Graph 再生を無効化する |
-| `SHELF_HY4_DRAFT_GRAPH` | `1` | runtime | `0` で Hy4-Flash DFly2 ドラフタの専用 HIP Graph 再生を無効化する |
-| `SHELF_HY4_TP_TRANSPORT` | `push` | runtime | Hy4-Flash の TP 転送方式（`push` / `peer` / `host`） |
-| `SHELF_HY4_LM_HEAD_TP` | `1` | runtime | `0` で Hy4-Flash マルチ GPU 時の `lm_head` 語彙分割を無効化する |
-
-## 4. Mistral 5 固有設定
+## 3. Mistral 5 固有設定
 
 `shelf-compute mistral5` および同 `serve` で使用する。
 
@@ -68,7 +54,7 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 | `SHELF_MISTRAL5_DCP_TOPK_PACKED` | `1` | `0` で DCP 候補転送を常に 32 bit 位置＋FP32 スコアにする |
 | `SHELF_MISTRAL5_PROFILE` | `0` | `1` でランク 0 のグラフ外処理時間を標準エラーへ出力する |
 
-## 5. Server・Vision・診断・量子化ツール・テスト
+## 4. Server・Vision・診断・量子化ツール・テスト
 
 | 変数名 | 既定値 | 対象範囲 | 用途 |
 | --- | --- | --- | --- |
@@ -84,10 +70,7 @@ CMake オプション（`SHELF_ROCM_ROOT` / `SHELF_LIBCXX_LLVM_ROOT` / `SHELF_LO
 | `SHELF_COMPUTE_LOG` | 未設定 | server | `shelf-compute` との JSONL 通信ログを書き出すファイルパス |
 | `SHELF_SERVER_REQUEST_LOG` | 未設定 | server | 受信した HTTP リクエストログを書き出すファイルパス |
 | `SHELF_SERVER_TOKEN_LOG` | 未設定 | server | 生成トークンログを書き出すファイルパス |
-| `SHELF_QWEN35_KERNEL_MODE` | `optimized` | runtime | `correctness` で参照実装（correctness path）を実行する |
 | `SHELF_QWEN35_PERF_STATS` | `0` | bench / runtime | `1` と `--perf-stats-output` の併用で dispatch 統計 JSON を出力する |
-| `SHELF_BATCH_TRACE` | 未設定 | compute | 設定すると step ごとの batch・`arena_used` トレースを標準エラーへ出力する |
-| `SHELF_DEBUG_HIDDEN_FILE` | 未設定 | compute | `--hidden-taps` で取得した中間 hidden のバイナリ出力ディレクトリ |
 | `SHELF_NGRAM_LIB` | `build*/libshelf_ngram_quant_c.so` | quantize | `libshelf_ngram_quant_c.so` の絶対パスを指定する |
 | `SHELF_QUANTIZE_SEED` | `0` | quantize | 量子化キャリブレーションの乱数 seed（通常は `--seed` で指定） |
 | `SHELF_MODEL_DIR` / `SHELF_MODEL_DIR_MTP` / `SHELF_MODEL_DIR_DFLASH2` / `SHELF_TP_MODEL_DIR` / `SHELF_BUILD_DIR` / `SHELF_TEST_DEVICE` | 未設定 / `build` / `0` | tests | 外部モデルを使う結合テスト・Python テストランナー用の設定 |

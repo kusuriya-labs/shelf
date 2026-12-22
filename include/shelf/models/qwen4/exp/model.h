@@ -3,7 +3,6 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
 #include <shelf/models/qwen4/ple/table.h>
-#include <shelf/models/qwen4/exp/looped_adapter.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/exp/weights.h>
@@ -42,21 +41,12 @@ class Qwen4ExpModel final {
 
     [[nodiscard]] const std::shared_ptr<const PleTable>& ple_table() const noexcept { return ple_table_; }
 
-    void set_looped_adapter(std::shared_ptr<const Qwen4ExpLoopedAdapterWeights> adapter) noexcept {
-        looped_adapter_ = std::move(adapter);
-    }
-
-    [[nodiscard]] const Qwen4ExpLoopedAdapterWeights* looped_adapter() const noexcept {
-        return looped_adapter_.get();
-    }
-
  private:
     Qwen4ExpModel(Qwen4ExpRankWeights&& weights, Qwen4TextConfig config);
 
     Qwen4ExpRankWeights weights_;
     Qwen4TextConfig config_;
     std::shared_ptr<const PleTable> ple_table_;
-    std::shared_ptr<const Qwen4ExpLoopedAdapterWeights> looped_adapter_;
 };
 
 }  // namespace exp

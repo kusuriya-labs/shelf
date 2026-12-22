@@ -8,7 +8,6 @@
 #include <shelf/models/clef_head.h>
 #include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/decode_backend.h>
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/inference/scheduling/sampling_params.h>
@@ -163,10 +162,6 @@ struct ComputeConfig {
     std::shared_ptr<runtime::KvTierAdapter> shared_kv_tier;
     std::size_t working_set_reserve_bytes = 4ull * 1024ull * 1024ull * 1024ull;
     std::optional<runtime::EffectiveRopeProfile> rope_profile;
-    std::string loop_adapter;
-    uint32_t loop_depth = 0;
-    runtime::LoopGateMode loop_gate = runtime::LoopGateMode::Think;
-    float loop_cd_alpha = -1.0f;
     bool ja_langmix_guard = false;
     std::string logit_bias_file;
 };
@@ -199,7 +194,6 @@ struct PoolUsage {
     uint64_t arena_used_bytes = 0;
     uint64_t arena_committed_bytes = 0;
     uint64_t arena_capacity_bytes = 0;
-    bool arena_vmm = false;
     uint64_t kv_reserved_bytes = 0;
     uint32_t kv_used_pages = 0;
     uint32_t kv_total_pages = 0;
@@ -340,7 +334,7 @@ class ComputeSession {
                       hipStream_t borrowed_stream = nullptr);
     Status initialize_parallel_requests();
     Status release_requests();
-    Status initialize_single_gpu_runtime(uint32_t effective_loop_depth);
+    Status initialize_single_gpu_runtime();
     Status initialize_tensor_parallel();
     std::size_t drafter_reserve_bytes(const ::shelf::state::GdnStatePoolLayout& layout,
                                      const runtime::ExecutorPlan& target_plan) const;

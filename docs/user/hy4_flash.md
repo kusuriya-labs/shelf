@@ -29,9 +29,9 @@ TP で長い入力を処理する場合、compute では `--chunk 2048` また�
 
 ## HIP Graph の切り替え
 
-`SHELF_HIP_GRAPH=ON` のビルドで TP=1、TP=2、または TP=4 の push 転送を使用し、すべての GPU 間で peer access が有効な場合、バッチ decode と verify に HIP Graph を使用する。物理 GPU 間の TP では各 rank の Graph 内で同期する。DFly2 は `--dfly-drafts` で 1 ラウンドあたりの候補数 `K` を `2, 3, 4, 5` から指定でき、既定は `4` である。バッチの上限は TP=1 で 32 スロット、TP>1 で 16 スロットである。`--dfly-adaptive`（既定オフ）を指定すると、各要求が直近に受理した候補数の移動平均と稼働スロット数に応じて、その要求の K を動的に切り替える。17 スロット以上では上限は 4 になる。同じバッチに異なる K が混在しても、Target は各要求の候補をまとめて検証する。K が均一なラウンドは HIP Graph、混在するラウンドは eager で実行する。初回のバッチ形状では Graph を作成し、同じ形状と対応するコンテキスト長では再利用する。Target は `SHELF_HY4_GRAPH=0`、DFly2 は `SHELF_HY4_DRAFT_GRAPH=0` で個別に eager 実行へ切り替えられる。
+`SHELF_HIP_GRAPH=ON` のビルドで TP=1、TP=2、または TP=4 の push 転送を使用し、すべての GPU 間で peer access が有効な場合、バッチ decode と verify に HIP Graph を使用する。物理 GPU 間の TP では各 rank の Graph 内で同期する。DFly2 は `--dfly-drafts` で 1 ラウンドあたりの候補数 `K` を `2, 3, 4, 5` から指定でき、既定は `4` である。バッチの上限は TP=1 で 32 スロット、TP>1 で 16 スロットである。`--dfly-adaptive`（既定オフ）を指定すると、各要求が直近に受理した候補数の移動平均と稼働スロット数に応じて、その要求の K を動的に切り替える。17 スロット以上では上限は 4 になる。同じバッチに異なる K が混在しても、Target は各要求の候補をまとめて検証する。K が均一なラウンドは HIP Graph、混在するラウンドは eager で実行する。初回のバッチ形状では Graph を作成し、同じ形状と対応するコンテキスト長では再利用する。
 
-`placement.py` は共有 expert を所有する TP ランクに重みを計上し、MLA の分割方向に従って trellis とスケールの容量を求める。TP=2 では使用量が大きい方のランクを使う。`peak_estimate` は Graph 用の 256 MiB を含む。実行時は、重み、KV、作業域の予約後にこの余裕を確保できる場合に Graph を有効にする。余裕不足、capture 失敗、Engram のプロファイル取得時は eager 実行を使用する。DFly2 は単一行のドラフトに 3-bit の粗射影を使える。TP=1 と語彙分割を使う TP=2 で既定有効、分散 TP=4 では `SHELF_HY4_DFLY_HEAD_SCREEN=1` で有効になる。分散モードでは要求した KV 容量が優先される。複数行のドラフトと Target の出力は 6-bit で計算する。`SHELF_HY4_DFLY_SINGLE_GPU=1` を指定すると DFly2 全体を rank 0 単一 GPU の単独 HIP Graph として TP 集団通信なしで実行できる。Target 側の `lm_head` 語彙分割（既定有効、`SHELF_HY4_LM_HEAD_TP=0` で無効化）は維持される。
+`placement.py` は共有 expert を所有する TP ランクに重みを計上し、MLA の分割方向に従って trellis とスケールの容量を求める。TP=2 では使用量が大きい方のランクを使う。`peak_estimate` は Graph 用の 256 MiB を含む。実行時は、重み、KV、作業域の予約後にこの余裕を確保できる場合に Graph を有効にする。余裕不足、capture 失敗、Engram のプロファイル取得時は eager 実行を使用する。DFly2 は単一行のドラフトに 3-bit の粗射影を使える。TP=1 と語彙分割を使う TP=2 で既定有効、分散 TP=4 では `SHELF_HY4_DFLY_HEAD_SCREEN=1` で有効になる。分散モードでは要求した KV 容量が優先される。複数行のドラフトと Target の出力は 6-bit で計算する。`SHELF_HY4_DFLY_SINGLE_GPU=1` を指定すると DFly2 全体を rank 0 単一 GPU の単独 HIP Graph として TP 集団通信なしで実行できる。Target 側の `lm_head` 語彙分割は自動的に有効化される。
 
 ## TP=4 の例
 
@@ -86,14 +86,9 @@ capacity=(32 32 32 32)
 python3 tools/hy4_flash/placement.py "$BODY" --draft "$DFLY" --capacity "${capacity[@]}" \
   --tensor-parallel 4 --tokens 4096 --max-concurrent-requests 16 --output owners-batch.json
 common=(--model-dir "$BODY" --engram-dir "$ENGRAM" --dfly-dir "$DFLY" --placement owners-batch.json)
-for transport in push peer host; do
-  export SHELF_HY4_TP_TRANSPORT=$transport
-  for draft in 0 1; do
-    for batch in 1 2 4 8 16; do
-      SHELF_HY4_BATCH_DFLY=$draft build/shelf-compute hy4 generate "${common[@]}" \
-        --max-seq-len 4096 --input-ids-file "$IDS" --max-new-tokens 32 --temperature 0 --batch-size "$batch"
-    done
-  done
+for batch in 1 2 4 8 16; do
+  build/shelf-compute hy4 generate "${common[@]}" \
+    --max-seq-len 4096 --input-ids-file "$IDS" --max-new-tokens 32 --temperature 0 --batch-size "$batch"
 done
 python3 tests/server/test_hy4_continuous_batching.py "${common[@]}"
 devices=$(seq -s, 0 $((${#capacity[@]} - 1)))

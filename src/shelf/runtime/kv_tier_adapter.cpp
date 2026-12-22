@@ -113,11 +113,6 @@ uint64_t kv_tier_execution_tag(const ExecutorConfig& config) noexcept {
     for (const auto& p : config.rope_profiles) rope(p);
     mix(config.rope.rotary_dim);
     mix(std::bit_cast<uint32_t>(config.rope.legacy_theta));
-    mix(config.loop_depth);
-    mix(static_cast<uint64_t>(config.loop_gate));
-    mix(std::bit_cast<uint32_t>(config.loop_cd_alpha));
-    mix(config.loop_core_start);
-    mix(config.loop_core_end);
     mix(config.target_hidden_tap_count);
     for (auto tap : config.target_hidden_taps) mix(tap);
     return h;

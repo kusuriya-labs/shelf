@@ -263,10 +263,9 @@ GraphPlan *capture_cached(Ops &op, std::array<GraphPlan, N> &slots, size_t &vict
     return any_failed ? nullptr : &slot;
 }
 
-bool graph_enabled([[maybe_unused]] const char *name) {
+constexpr bool graph_enabled() noexcept {
 #ifdef SHELF_HIP_GRAPH
-    auto value = std::getenv(name);
-    return !value || std::string_view(value) != "0";
+    return true;
 #else
     return false;
 #endif
@@ -368,9 +367,9 @@ Target::Target(Residency &gpu, float temp, uint64_t rng, int k, float p, int ran
     base = op.arena.cursor;
     bool room = gpu.graph_room && !gpu.expert_begin[rank];
     bool topology = graph_topology(gpu.tp_size, gpu.push, room, gpu.peer);
-    target_graph = topology && graph_enabled("SHELF_HY4_GRAPH");
+    target_graph = topology && graph_enabled();
     bool draft_available = gpu.max_slots == 1 ? gpu.model.has_draft : gpu.batch_draft;
-    draft_graph = draft_available && graph_enabled("SHELF_HY4_DRAFT_GRAPH") && topology;
+    draft_graph = draft_available && graph_enabled() && topology;
     if ((target_graph || draft_graph) && !gpu.graph_input[rank] && !gpu.batch_input[rank]) {
         if (gpu.max_slots > 1)
             gpu.batch_input[rank] = static_cast<BatchGraphInput *>(op.reserve_persistent(sizeof(BatchGraphInput)));

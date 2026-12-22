@@ -3,7 +3,6 @@
 #include <shelf/runtime/execution/weight_table.h>
 #include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/rope_profile.h>
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/presence_penalty.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/runtime/tp/tensor_parallel_context.h>
@@ -103,7 +102,9 @@ using ::shelf::execution::perf_stats_enabled;
 using ::shelf::execution::perf_stats_instance;
 using ::shelf::execution::perf_stats_reset;
 using ::shelf::execution::plan_paged_attention;
+using ::shelf::execution::current_kernel_mode;
 using ::shelf::execution::read_kernel_mode;
+using ::shelf::execution::ScopedKernelModeOverride;
 using ::shelf::execution::record_degraded_dispatch;
 using ::shelf::execution::record_fallback_dispatch;
 using ::shelf::execution::record_logical_dispatch;
@@ -254,13 +255,6 @@ struct ExecutorConfig {
     // Largest rotated-domain linear this rank runs, used to size the EXL3 staging planes.
     // An empty shape keeps the model-independent upper bound.
     shelf::weights::Exl3LinearShape exl3_linear_shape;
-    uint32_t loop_depth = 1;
-    LoopGateMode loop_gate = LoopGateMode::Think;
-    float loop_cd_alpha = 0.0f;
-    uint32_t loop_core_start = 0;
-    uint32_t loop_core_end = 0;
-    int32_t loop_think_start_id = 248068;
-    int32_t loop_think_end_id = 248069;
     struct CustomDecodeHooks {
         uint64_t dispatch_tag = 0;
         ::shelf::execution::CustomProgramDispatchFn whole_program_dispatch = nullptr;
@@ -612,8 +606,6 @@ struct Executor {
     void* mcu_mtp_runtime = nullptr;
 
     gpu::Tensor input_ids;
-    gpu::Tensor loop_think_state;
-    gpu::Tensor loop_think_mask;
     gpu::Tensor input_hidden;
     void* external_input_staging = nullptr;
     size_t external_input_staging_bytes = 0;
@@ -877,18 +869,6 @@ Result<BatchExecutionOutput> execute_batch(
     const ScheduledBatch& batch,
     hipStream_t stream,
     const ExecuteBatchOptions& options);
-
-Status set_loop_think_state(
-    Executor& executor,
-    SequenceSlotId slot,
-    uint32_t value,
-    hipStream_t stream);
-
-Status commit_loop_think_row(
-    Executor& executor,
-    SequenceSlotId slot,
-    uint32_t winning_row,
-    hipStream_t stream);
 
 }
 }
