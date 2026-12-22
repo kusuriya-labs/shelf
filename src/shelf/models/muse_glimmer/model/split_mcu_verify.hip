@@ -55,7 +55,12 @@ constexpr std::uint16_t kVarTapCopy = 22u;
 constexpr std::uint16_t kVarTailPrep = 23u;
 constexpr std::uint16_t kVarTailLmHead6 = 24u;
 constexpr std::uint16_t kVarTailSampleRewind = 25u;
-constexpr std::uint32_t kSplitVariantCount = 26u;
+constexpr std::uint16_t kVarPostAttnResPreFfNormQ2 = 26u;
+constexpr std::uint16_t kVarPostFfTapNextPreAttn = 27u;
+constexpr std::uint16_t kVarTailHsFwd = 28u;
+constexpr std::uint16_t kVarTailHsPick = 29u;
+constexpr std::uint16_t kVarTailHsRefine6 = 30u;
+constexpr std::uint32_t kSplitVariantCount = 31u;
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
@@ -171,6 +176,10 @@ enum class NodeGridKind : std::uint8_t {
     AttnSplit = 8,
     TailLm = 9,
     SparseAux = 10,
+    MlpGu = 11,
+    TailHsFwd = 12,
+    TailHsPick = 13,
+    TailHsRefine = 14,
 };
 
 struct SplitNodeMeta {
@@ -190,10 +199,12 @@ struct MuseGlimmerSplitMcuSession::Impl {
     std::uint32_t last_rows = 0u;
     std::uint32_t last_kv_kind = 0xFFFFFFFFu;
     std::uint32_t last_lm_groups = 0u;
+    std::uint32_t last_hs_max_unique = 0u;
     std::uint64_t total_epoch_us = 0u;
     std::uint64_t total_epoch_calls = 0u;
     std::uint64_t last_epoch_us = 0u;
     bool last_run_lm = false;
+    bool last_use_hs = false;
     bool last_ffn_skip_wait = false;
     bool last_sparse_enabled = false;
     bool bindings_valid = false;
@@ -268,6 +279,11 @@ struct MuseGlimmerSplitMcuSession::Impl {
             {kVarTailPrep, kSplitMcuSymTailPrep},
             {kVarTailLmHead6, kSplitMcuSymTailLmHead6},
             {kVarTailSampleRewind, kSplitMcuSymTailSampleRewind},
+            {kVarPostAttnResPreFfNormQ2, kSplitMcuSymPostAttnResPreFfNormQ2},
+            {kVarPostFfTapNextPreAttn, kSplitMcuSymPostFfTapNextPreAttn},
+            {kVarTailHsFwd, kSplitMcuSymTailHsFwd},
+            {kVarTailHsPick, kSplitMcuSymTailHsPick},
+            {kVarTailHsRefine6, kSplitMcuSymTailHsRefine6},
         }};
         for (const auto& [vid, sym] : syms) {
             auto r = mod.resolve_symbol(queue, sym);
@@ -390,6 +406,7 @@ struct MuseGlimmerSplitMcuSession::Impl {
             return pc;
         };
 
+        const bool enable_ffn_skip_nodes = (host_ctrl->ffn_skip_mode != kSplitFfnSkipOff);
         std::vector<std::uint16_t> branch_pcs(layer_count, 0u);
         std::vector<std::uint16_t> merge_pcs(layer_count, 0u);
 
@@ -399,7 +416,9 @@ struct MuseGlimmerSplitMcuSession::Impl {
             const bool is_global = (ld.sliding_window == 0u);
             const bool has_tap = (h_largs[l].tap_slot != 0xFFFFFFFFu);
 
-            push_node(kVarPreAttnNormQ4, kHwBar, lptr, 1u, NodeGridKind::Rows);
+            if (enable_ffn_skip_nodes || l == 0u) {
+                push_node(kVarPreAttnNormQ4, kHwBar, lptr, 1u, NodeGridKind::Rows);
+            }
             push_node(kVarGemm5Qkv, kHwBarChainSig, lptr, 72u * kSplitQkvSplits, NodeGridKind::Fixed);
             push_node(kVarGemm5Gate, kChainLane1, lptr, 64u * kSplitGateSplits, NodeGridKind::Fixed);
             push_node(kVarQkvRotAppendK5, kChain, lptr, 1u, NodeGridKind::QkvAppend);
@@ -410,32 +429,49 @@ struct MuseGlimmerSplitMcuSession::Impl {
             }
             push_node(kVarAttnSplitK5, kChain, lptr, 2u * 2u * kSplitAttnSplits, NodeGridKind::AttnSplit);
             push_node(kVarAttnReduceGateQ, kHwBar, lptr, 4u, NodeGridKind::Rows4);
-            push_node(kVarGemm5O, kHwBar, lptr, 104u * kSplitOSplits, NodeGridKind::Fixed);
-            push_node(kVarPostAttnResGate, kHwBarChainSig, lptr, 1u, NodeGridKind::Rows,
-                      static_cast<std::uint16_t>(l));
-            push_node(0u, mcu::kMcuNodeWaitChain, -1, 1u, NodeGridKind::FfnSkipWait,
-                      static_cast<std::uint16_t>(l));
-            branch_pcs[l] = push_node(0u, mcu::kMcuNodeMtpLoopBranch,
-                                      static_cast<std::int32_t>(ptr_skip_base + l), 1u, NodeGridKind::Fixed);
-            push_node(kVarPreFfNormQ2, kHwBar, lptr, 1u, NodeGridKind::Rows);
-            push_node(kVarGemm4MlpGu, kHwBar, lptr, 624u * kSplitMlpGuSplits, NodeGridKind::Fixed);
-            push_node(kVarSwigluQuant, kHwBar, lptr, 20u, NodeGridKind::Rows20);
-            push_node(kVarGemm4MlpDown, kHwBar, lptr, 104u * kSplitMlpDownSplits, NodeGridKind::Fixed);
-            push_node(kVarPostFfNormRes, kHwBar, lptr, 1u, NodeGridKind::Rows);
+            if (enable_ffn_skip_nodes) {
+                push_node(kVarGemm5O, kHwBar, lptr, 104u * kSplitOSplits, NodeGridKind::Fixed);
+                push_node(kVarPostAttnResGate, kHwBarChainSig, lptr, 1u, NodeGridKind::Rows,
+                          static_cast<std::uint16_t>(l));
+                push_node(0u, mcu::kMcuNodeWaitChain, -1, 1u, NodeGridKind::FfnSkipWait,
+                          static_cast<std::uint16_t>(l));
+                branch_pcs[l] = push_node(0u, mcu::kMcuNodeMtpLoopBranch,
+                                          static_cast<std::int32_t>(ptr_skip_base + l), 1u, NodeGridKind::Fixed);
+                push_node(kVarPreFfNormQ2, kHwBar, lptr, 1u, NodeGridKind::Rows);
+                push_node(kVarGemm4MlpGu, kHwBar, lptr, 624u * kSplitMlpGuSplits, NodeGridKind::MlpGu);
+                push_node(kVarSwigluQuant, kHwBar, lptr, 20u, NodeGridKind::Rows20);
+                push_node(kVarGemm4MlpDown, kHwBar, lptr, 104u * kSplitMlpDownSplits, NodeGridKind::Fixed);
+                push_node(kVarPostFfNormRes, kHwBar, lptr, 1u, NodeGridKind::Rows);
 
-            if (has_tap) {
-                merge_pcs[l] = push_node(kVarTapCopy, kHwBar, lptr, 1u, NodeGridKind::Rows);
+                if (has_tap) {
+                    merge_pcs[l] = push_node(kVarTapCopy, kHwBar, lptr, 1u, NodeGridKind::Rows);
+                } else {
+                    merge_pcs[l] = static_cast<std::uint16_t>(h_plan.size());
+                }
             } else {
-                merge_pcs[l] = static_cast<std::uint16_t>(h_plan.size());
+                push_node(kVarGemm5O, kHwBarChainSig, lptr, 104u * kSplitOSplits, NodeGridKind::Fixed);
+                push_node(kVarPostAttnResPreFfNormQ2, kChain, lptr, 1u, NodeGridKind::Rows);
+                push_node(kVarGemm4MlpGu, kHwBar, lptr, 624u * kSplitMlpGuSplits, NodeGridKind::MlpGu);
+                push_node(kVarSwigluQuant, kHwBar, lptr, 20u, NodeGridKind::Rows20);
+                push_node(kVarGemm4MlpDown, kHwBarChainSig, lptr, 104u * kSplitMlpDownSplits, NodeGridKind::Fixed);
+                push_node(kVarPostFfTapNextPreAttn, kChain, lptr, 1u, NodeGridKind::Rows);
             }
         }
 
-        for (std::uint32_t l = 0u; l < layer_count; ++l) {
-            h_plan[branch_pcs[l]].variant_id = merge_pcs[l];
+        if (enable_ffn_skip_nodes) {
+            for (std::uint32_t l = 0u; l < layer_count; ++l) {
+                h_plan[branch_pcs[l]].variant_id = merge_pcs[l];
+            }
+            push_node(kVarTailPrep, kHwBar, static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::Rows);
         }
-
-        push_node(kVarTailPrep, kHwBar, static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::Rows);
-        push_node(kVarTailLmHead6, kHwBar, static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailLm);
+        push_node(kVarTailLmHead6, kHwBar,
+                  static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailLm);
+        push_node(kVarTailHsFwd, kHwBarChainSig,
+                  static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailHsFwd);
+        push_node(kVarTailHsPick, kChain,
+                  static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailHsPick);
+        push_node(kVarTailHsRefine6, kHwBar,
+                  static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailHsRefine);
         push_node(kVarTailSampleRewind, kHwBarChainSig, static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::Fixed);
         push_node(0u, mcu::kMcuNodeWaitChain, -1, 1u, NodeGridKind::Fixed);
         const std::uint16_t rewind_branch_pc =
@@ -499,6 +535,11 @@ struct MuseGlimmerSplitMcuSession::Impl {
         set_var(kVarTailPrep, 256u, 1u);
         set_var(kVarTailLmHead6, 256u, 1u);
         set_var(kVarTailSampleRewind, 256u, 1u);
+        set_var(kVarPostAttnResPreFfNormQ2, 256u, 1u);
+        set_var(kVarPostFfTapNextPreAttn, 256u, 1u);
+        set_var(kVarTailHsFwd, 256u, 1u);
+        set_var(kVarTailHsPick, 256u, 1u);
+        set_var(kVarTailHsRefine6, 256u, 1u);
 
         std::array<mcu::GpuMcuRetainedPacket, kSplitVariantCount> h_ret{};
         for (std::uint32_t i = 0u; i < kSplitVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -728,6 +769,23 @@ Status try_muse_glimmer_split_mcu_verify(
         lm_groups > 0u && lm_groups <= kSplitLmMaxGroups &&
         selected_out != nullptr && logits_out != nullptr && sampled_out != nullptr;
 
+    const bool use_head_screen =
+        can_run_lm &&
+        parse_env_bool("SHELF_MUSE_GLIMMER_SPLIT_MCU_HEAD_SCREEN", true) &&
+        lmw.payload.exl3.ka == 6u &&
+        ctx.head_screen_codes != nullptr &&
+        ctx.head_screen_scales != nullptr &&
+        ctx.head_screen_source == lmw.payload.exl3.codes &&
+        ctx.head_screen_mode == kernel::HeadScreenMode::Bit3 &&
+        ctx.head_screen_hot > 0u;
+    const std::uint32_t rows = ctx.actual_rows;
+    const std::uint32_t hs_hot = use_head_screen
+        ? std::min(std::min(ctx.head_screen_hot, lm_groups), kSplitHsMaxUnique / std::max(rows, 1u))
+        : 0u;
+    const std::uint32_t hs_max_unique = use_head_screen
+        ? std::min(std::min(rows * hs_hot, lm_groups), kSplitHsMaxUnique)
+        : 0u;
+
     MuseSplitDynamicArgs dyn{};
     dyn.workspace = rt->dev_workspace;
     dyn.input = input_hidden;
@@ -775,6 +833,11 @@ Status try_muse_glimmer_split_mcu_verify(
     dyn.lm_bits = can_run_lm ? lmw.payload.exl3.ka : 6u;
     dyn.lm_head_rows = st.lm_head_rows;
     dyn.vocab_size = st.vocab_size;
+    dyn.hs_codes = use_head_screen ? ctx.head_screen_codes : nullptr;
+    dyn.hs_scales = use_head_screen ? ctx.head_screen_scales : nullptr;
+    dyn.use_head_screen = use_head_screen ? 1u : 0u;
+    dyn.hs_hot = hs_hot;
+    dyn.hs_max_unique = hs_max_unique;
     dyn.output_multiplier = st.output_multiplier;
     dyn.final_logit_softcapping = st.final_logit_softcapping;
     dyn.run_lm_head = can_run_lm ? 1u : 0u;
@@ -788,9 +851,9 @@ Status try_muse_glimmer_split_mcu_verify(
     dyn.ctrl = rt->dev_ctrl;
     dyn.error_word = rt->dev_error_word;
 
-    const std::uint32_t rows = ctx.actual_rows;
     if (!rt->bindings_valid || rt->last_rows != rows || rt->last_kv_kind != kv_kind ||
         rt->last_run_lm != can_run_lm || rt->last_lm_groups != lm_groups ||
+        rt->last_use_hs != use_head_screen || rt->last_hs_max_unique != hs_max_unique ||
         rt->last_ffn_skip_wait != ffn_skip_wait || rt->last_sparse_enabled != sparse_nodes_on) {
         std::vector<mcu::McuRuntimeNodeBinding> h_bind = rt->base_bindings;
         const std::uint16_t qkv_var =
@@ -836,8 +899,23 @@ Status try_muse_glimmer_split_mcu_verify(
                     break;
                 }
                 case NodeGridKind::TailLm:
-                    b.enabled = can_run_lm ? 1u : 0u;
-                    b.workgroup_count_x = can_run_lm ? lm_groups : 1u;
+                    b.enabled = (can_run_lm && !use_head_screen) ? 1u : 0u;
+                    b.workgroup_count_x = (can_run_lm && !use_head_screen) ? lm_groups : 1u;
+                    break;
+                case NodeGridKind::TailHsFwd:
+                    b.enabled = use_head_screen ? 1u : 0u;
+                    b.workgroup_count_x = use_head_screen ? lm_groups : 1u;
+                    break;
+                case NodeGridKind::TailHsPick:
+                    b.enabled = use_head_screen ? 1u : 0u;
+                    b.workgroup_count_x = 1u;
+                    break;
+                case NodeGridKind::TailHsRefine:
+                    b.enabled = use_head_screen ? 1u : 0u;
+                    b.workgroup_count_x = use_head_screen ? std::max(hs_max_unique, 1u) : 1u;
+                    break;
+                case NodeGridKind::MlpGu:
+                    b.workgroup_count_x = (rows <= 2u) ? (624u * kSplitMlpGuSplits) : 624u;
                     break;
                 default:
                     break;
@@ -853,6 +931,8 @@ Status try_muse_glimmer_split_mcu_verify(
         rt->last_kv_kind = kv_kind;
         rt->last_run_lm = can_run_lm;
         rt->last_lm_groups = lm_groups;
+        rt->last_use_hs = use_head_screen;
+        rt->last_hs_max_unique = hs_max_unique;
         rt->last_ffn_skip_wait = ffn_skip_wait;
         rt->last_sparse_enabled = sparse_nodes_on;
         rt->bindings_valid = true;

@@ -35,6 +35,11 @@ inline constexpr const char* kSplitMcuSymTapCopy = "shelf_muse_split_tap_copy";
 inline constexpr const char* kSplitMcuSymTailPrep = "shelf_muse_split_tail_prep";
 inline constexpr const char* kSplitMcuSymTailLmHead6 = "shelf_muse_split_tail_lm_head6";
 inline constexpr const char* kSplitMcuSymTailSampleRewind = "shelf_muse_split_tail_sample_rewind";
+inline constexpr const char* kSplitMcuSymPostAttnResPreFfNormQ2 = "shelf_muse_split_post_attn_res_pre_ff_norm_q2";
+inline constexpr const char* kSplitMcuSymPostFfTapNextPreAttn = "shelf_muse_split_post_ff_tap_next_pre_attn";
+inline constexpr const char* kSplitMcuSymTailHsFwd = "shelf_muse_split_tail_hs_fwd";
+inline constexpr const char* kSplitMcuSymTailHsPick = "shelf_muse_split_tail_hs_pick";
+inline constexpr const char* kSplitMcuSymTailHsRefine6 = "shelf_muse_split_tail_hs_refine6";
 
 inline constexpr std::uint32_t kSplitMaxRows = 8u;
 inline constexpr std::uint32_t kSplitMaxLayers = 64u;
@@ -51,11 +56,12 @@ inline constexpr std::uint32_t kSplitAttnSplits = 24u;
 inline constexpr std::uint32_t kSplitRingCap = 2048u;
 inline constexpr std::uint32_t kSplitMaxCtrlPages = 65536u;
 inline constexpr std::uint32_t kSplitLmMaxGroups = 1600u;
+inline constexpr std::uint32_t kSplitHsMaxUnique = 256u;
 
 inline constexpr std::uint32_t kSplitQkvSplits = 4u;
 inline constexpr std::uint32_t kSplitGateSplits = 4u;
 inline constexpr std::uint32_t kSplitOSplits = 2u;
-inline constexpr std::uint32_t kSplitMlpGuSplits = 1u;
+inline constexpr std::uint32_t kSplitMlpGuSplits = 2u;
 inline constexpr std::uint32_t kSplitMlpDownSplits = 4u;
 
 inline constexpr std::uint32_t kSplitFfnSkipOff = 0u;
@@ -131,6 +137,11 @@ struct alignas(256) MuseSplitWorkspace {
     alignas(16) float lm_top1_val[kSplitMaxRows][kSplitLmMaxGroups];
     alignas(16) std::int32_t lm_top1_id[kSplitMaxRows][kSplitLmMaxGroups];
     alignas(16) float lm_top2_val[kSplitMaxRows][kSplitLmMaxGroups];
+    alignas(128) std::uint32_t hs_unique_count;
+    alignas(16) float lm_gbias[kSplitHidden / 128u][kSplitMaxRows];
+    alignas(16) float hs_bmax[kSplitMaxRows][kSplitLmMaxGroups];
+    alignas(16) std::uint32_t hs_unique_blocks[kSplitHsMaxUnique];
+    alignas(16) std::uint32_t hs_row_masks[kSplitHsMaxUnique];
 };
 
 struct alignas(64) MuseSplitDynamicArgs {
@@ -173,6 +184,11 @@ struct alignas(64) MuseSplitDynamicArgs {
     std::uint32_t lm_bits = 6u;
     std::uint32_t lm_head_rows = 0u;
     std::uint32_t vocab_size = 0u;
+    const void* hs_codes = nullptr;
+    const std::uint16_t* hs_scales = nullptr;
+    std::uint32_t use_head_screen = 0u;
+    std::uint32_t hs_hot = 32u;
+    std::uint32_t hs_max_unique = 0u;
     float output_multiplier = 1.0f;
     float final_logit_softcapping = 0.0f;
     std::uint32_t run_lm_head = 0u;
