@@ -59,7 +59,7 @@ __global__ __launch_bounds__(32) void tp_graph_barrier_kernel(
         if (gpu_mcu::verified::sync::p2p_poll_epoch32_reached_sys(sync_slot + p, epoch)) {
             rem &= ~(1u << p);
         } else {
-            if (gpu_mcu::verified::sync::p2p_abort_observed_sys(aborted)) return;
+            if (gpu_mcu::verified::sync::load_u32_acquire_system(aborted) != 0u) return;
             __builtin_amdgcn_s_sleep(2);
         }
     }
@@ -76,7 +76,7 @@ __global__ __launch_bounds__(32) void tp_hier_wait_done_kernel(
         if (gpu_mcu::verified::sync::p2p_poll_epoch32_reached_sys(done_slot + p, expected_epoch)) {
             rem &= ~(1u << p);
         } else {
-            if (gpu_mcu::verified::sync::p2p_abort_observed_sys(aborted)) return;
+            if (gpu_mcu::verified::sync::load_u32_acquire_system(aborted) != 0u) return;
             __builtin_amdgcn_s_sleep(2);
         }
     }

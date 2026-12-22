@@ -192,8 +192,10 @@ __device__ __forceinline__ uint32_t p2p_execute_one_round(
                 p2p_st128_sys(peer_dst + v, own_v);
             }
         }
+        p2p_wait_stores();
     }
-    verified::sync::p2p_send_release_barrier_sys();
+    verified::sync::fence_release_system();
+    __syncthreads();
 
     if (tid == 0u) {
         if (do_send) {

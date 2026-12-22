@@ -1107,7 +1107,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
         if (row != blockIdx.x) __syncthreads();
         if (tid == 0u) {
             s_seq = args.my_seq[row] + 1u;
-            s_aborted = shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(args.aborted);
+            s_aborted = shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u;
         }
         if constexpr (kHasMoe) {
             if (tid < args.moe_top_k) {
@@ -1253,7 +1253,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
                 uint32_t* fptr = args.my_flags + (row_slot_base + rk) * 16u;
                 while (shelf::runtime::gpu_mcu::verified::sync::p2p_observe_epoch32_sys(fptr) != seq) {
                     if ((++spin & 63u) == 0u &&
-                        shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(args.aborted)) {
+                        shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u) {
                         s_aborted = 1u;
                         break;
                     }
@@ -1261,7 +1261,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
                 }
                 if (s_aborted != 0u) break;
             }
-            if (shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(args.aborted)) {
+            if (shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u) {
                 s_aborted = 1u;
             }
             if (s_aborted == 0u) {

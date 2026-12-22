@@ -723,7 +723,11 @@ def check_p2p_poll_source(rel: str, cleaned: str) -> list[str]:
         loop = cleaned[start:end]
         if not re.search(r"p2p_(?:poll|observe)_epoch|worker_grid_epoch|worker_ready_epoch|mcu_reduce_done_epoch", loop):
             continue
-        if not re.search(r"\bp2p_(?:check_abort_observed|abort_observed_sys)\s*\((?!\s*nullptr)", loop):
+        if not re.search(
+            r"\bp2p_(?:check_abort_observed|abort_observed_sys)\s*\((?!\s*nullptr)"
+            r"|\bload_u32_acquire_system\s*\(\s*(?:args\.)?aborted\s*\)\s*!=\s*0u",
+            loop,
+        ):
             errors.append(f"{rel}:{cleaned.count(chr(10), 0, start) + 1}: [S1] P2P 待機にアボート監視がありません")
     return errors
 
