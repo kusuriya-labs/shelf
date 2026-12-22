@@ -65,7 +65,7 @@ __global__ __launch_bounds__(32) void tp_graph_barrier_kernel(
             __builtin_amdgcn_s_sleep(2);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 }
 
 __global__ __launch_bounds__(32) void tp_hier_wait_done_kernel(
@@ -84,7 +84,7 @@ __global__ __launch_bounds__(32) void tp_hier_wait_done_kernel(
             __builtin_amdgcn_s_sleep(2);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 }
 
 __global__ __launch_bounds__(32) void tp_hier_signal_done_kernel(
@@ -132,7 +132,7 @@ __global__ __launch_bounds__(256) void tp_broadcast_copy_peers_kernel(
             dsts.ptrs[p][i] = val;
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
 }
 
 Status launch_broadcast_copy_peers(const std::vector<void*>& dst_ptrs, const void* src,
@@ -207,7 +207,7 @@ struct ThreePeerInputs {
 template <unsigned FixedPeers = 0u, class PeerList>
 __global__ void tp_add_peers_bf16_kernel(const uint16_t* own, PeerList peers, uint32_t peer_count,
                                     uint16_t* out, uint64_t count, bool vectorized) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const auto convert = [](float value) {
         if constexpr (FixedPeers == 3u)
             return static_cast<uint16_t>(isnan(value) ? 0x7fc0u : __bfloat16_as_ushort(__float2bfloat16(value)));
@@ -261,7 +261,7 @@ __global__ void tp_add_peers_bf16_kernel(const uint16_t* own, PeerList peers, ui
 template <unsigned FixedPeers = 0u, class PeerList>
 __global__ void tp_add_peers_f32_kernel(const float* own, PeerList peers, uint32_t peer_count,
                                     float* out, uint64_t count, bool vectorized) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint32_t npeers = FixedPeers == 0u ? peer_count : FixedPeers;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const uint64_t vectors = vectorized ? count >> 2u : 0u;
@@ -528,7 +528,7 @@ __global__ __launch_bounds__(256u) void tp_hier_scatter3_u4_kernel(
             dst2[u] = src2[u];
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
 }
 
 struct TpRankVectors {
@@ -539,7 +539,7 @@ template <bool KeepF32>
 __global__ __launch_bounds__(256u) void tp_hier_sum_quarter_bcast3_kernel(
     TpRankVectors src, uint4* dst_local, uint4* dst_intra, uint4* dst_cross,
     uint64_t vectors) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
@@ -580,18 +580,18 @@ __global__ __launch_bounds__(256u) void tp_hier_sum_quarter_bcast3_kernel(
             dst_cross[v] = packed;
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
 }
 
 __global__ __launch_bounds__(256u) void tp_hier_copy_u4_kernel(
     const uint4* __restrict__ src, uint4* __restrict__ dst, uint64_t vectors) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
         dst[v] = src[v];
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
 }
 
 struct TpQuadU4Inputs {
@@ -601,7 +601,7 @@ struct TpQuadU4Inputs {
 
 __global__ __launch_bounds__(256u) void tp_hier_gather4_u4_kernel(
     TpQuadU4Inputs in, uint4* __restrict__ dst) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t total = in.vec_bounds[4];
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;

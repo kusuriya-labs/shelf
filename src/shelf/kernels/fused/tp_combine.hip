@@ -115,7 +115,7 @@ __device__ __forceinline__ void sum8(const uint16_t* own,
 
 __global__ __launch_bounds__(kThreads) void tp_sum_residual_bf16_kernel(
     TpSumResidualArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const bool vectorized = ((
         reinterpret_cast<uintptr_t>(args.own) |
@@ -166,7 +166,7 @@ __global__ __launch_bounds__(kThreads) void tp_sum_residual_bf16_kernel(
 
 __global__ __launch_bounds__(kThreads) void tp_sum_hyper_apply_bf16_kernel(
     TpSumHyperApplyArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const bool vectorized = ((
         reinterpret_cast<uintptr_t>(args.own) |
@@ -267,7 +267,7 @@ __device__ __forceinline__ void store_norm_chunk4(
 
 __global__ __launch_bounds__(256u) void tp_sum_hyper_apply_rmsnorm_single_kernel(
     TpSumHyperApplyRmsNormArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t row = blockIdx.x;
     if (row >= args.rows) return;
     const uint32_t tid = threadIdx.x;
@@ -327,7 +327,7 @@ __global__ __launch_bounds__(256u) void tp_sum_hyper_apply_rmsnorm_single_kernel
 
 __global__ __launch_bounds__(kThreads) void tp_split_residual_bf16_kernel(
     TpSplitResidualArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     if (args.src_is_f32) {
         const bool vectorized =
@@ -423,7 +423,7 @@ __global__ __launch_bounds__(kThreads) void tp_split_residual_bf16_kernel(
 template <bool kWithRmsNorm, bool kSrcF32>
 __global__ __launch_bounds__(256u) void tp_split_hyper_apply_single_kernel(
     TpSplitHyperApplyArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t row = blockIdx.x;
     if (row >= args.rows) return;
     const uint32_t tid = threadIdx.x;
@@ -502,7 +502,7 @@ __device__ __forceinline__ uint32_t tp_quad_index(uint64_t row, const uint64_t (
 
 __global__ __launch_bounds__(kThreads) void tp_quad_residual_bf16_kernel(
     TpQuadResidualArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const uintptr_t src_bits = reinterpret_cast<uintptr_t>(args.src_q[0]) |
                                reinterpret_cast<uintptr_t>(args.src_q[1]) |
@@ -593,7 +593,7 @@ __global__ __launch_bounds__(kThreads) void tp_quad_residual_bf16_kernel(
 template <bool kWithRmsNorm, bool kSrcF32>
 __global__ __launch_bounds__(256u) void tp_quad_hyper_apply_single_kernel(
     TpQuadHyperApplyArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t row = blockIdx.x;
     if (row >= args.rows) return;
     const uint32_t tid = threadIdx.x;
@@ -690,7 +690,7 @@ __device__ float tp_apply_sum(const TpSplitHyperApplyArgs& args, uint64_t row, u
 
 template <bool WithNorm, typename Args>
 __global__ __launch_bounds__(kThreads) void tp_hyper_apply_general_kernel(Args args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     const uint64_t row = blockIdx.x;
     const auto* raw = static_cast<const uint16_t*>(args.raw) + row * args.raw_stride;
     const auto* injection = static_cast<const uint16_t*>(args.injection) + row * args.injection_stride;
@@ -1203,7 +1203,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
             }
         }
 
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         __syncthreads();
         if (tid == 0u) {
             const uint64_t flag_idx =
@@ -1266,7 +1266,7 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
         }
         __syncthreads();
         if (s_aborted != 0u) return;
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 
         float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         if (active) {
@@ -1633,7 +1633,7 @@ __device__ __forceinline__ bool ti8_wait_flag(uint32_t* my_flag, uint32_t seq, u
     }
     __syncthreads();
     if (s_aborted != 0u) return false;
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     return true;
 }
 
@@ -2108,7 +2108,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         __hip_atomic_store(s_args.intra_flags + ti8_flag_offset(s_args.parity, 0u, b), s_args.seq,
@@ -2171,7 +2171,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         __hip_atomic_store(s_args.cross_flags + ti8_flag_offset(s_args.parity, 1u, b), s_args.seq,
@@ -2199,7 +2199,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         __hip_atomic_store(s_args.intra_flags + ti8_flag_offset(s_args.parity, 2u, b), s_args.seq,
@@ -2284,7 +2284,7 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_ar_bf16_kernel(
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     __syncthreads();
     if (tid == 0u) {
         __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,

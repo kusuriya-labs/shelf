@@ -795,7 +795,7 @@ exl3_mul24_prefill_8a8_rb32_gemmd_kernel(
         }
     }
     if constexpr (PeerOut) {
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     }
 }
 

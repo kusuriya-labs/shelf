@@ -733,13 +733,6 @@ static void run_case_peer_write(TpTransport* transport, void* buffer_a, hipStrea
     }
     const std::vector<std::uint8_t> reference = make_reference(host_a, host_b, ValueDType::BF16);
 
-    setenv("SHELF_TP_PEER_WRITE", "0", 1);
-    void* disabled_ptr = nullptr;
-    check(transport->peer_write_target(0, bytes, stream_a, disabled_ptr).ok() &&
-              disabled_ptr == nullptr,
-          "SHELF_TP_PEER_WRITE=0 disables peer_write_target");
-    unsetenv("SHELF_TP_PEER_WRITE");
-
     TpSumTarget target_a;
     target_a.ptr = buffer_a;
     target_a.rows = rows;

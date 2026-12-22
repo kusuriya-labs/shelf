@@ -69,9 +69,12 @@ GPU 実行を伴わずに GPU-MCU のハングおよびメモリ境界障害を�
    - 常駐 FSM の停止時には、ワーカーキューが完了シグナルを確保し、GPU が最後のパケットとしてシステムスコープの `BARRIER_AND` を発行する。制御側の停止、シグナルの完了、読み取り位置の進行を確認してから再利用する。未発行の場合は制御側の停止確認後にホストがバリアを発行する。タイムアウト時は使用中の資源を保持する。
    - ホストは 250 ms 進行がなく未処理パケットがある場合だけ、書き込み位置を再確認して Doorbell を再通知する。`SHELF_MCU_DEBUG_KICKS=1` で実際のホスト再通知を記録する。GPU 内部の再通知はこの回数に含まれない。模擬キューでは、停止が続く場合の期限切れと、2 回目の通知で完了する場合の通知回数を別々に検査する。
 2. **HSACO / 協調 ELF 静的常駐・デッドロック検査 (`scripts/check_mcu_hsaco_static_safety.py`, `test_mcu_hsaco_static_safety`, `test_mcu_hsaco_static_safety_unit`)**:
-   - ビルド済みの全 GPU-MCU HSACO・協調メガカーネル `.hip.o`、または `--binary <elf>` で指定したリンク済み実行ファイル内の全埋込 HSACO から AMDGPU コードオブジェクトメタデータと逆アセンブリ（エントリカーネルおよび `__noinline__` デバイス関数の全件）を解析し、RDNA4（`gfx1201` / `gfx1200`）の理論最大同時常駐 CTA 数（動的グリッド統合後の Qwen4 協調カーネル群は単一 HSACO で Shared-WGP 128+1 CTA・`VGPR <= 120` と隔離 31-WGP 124 CTA の両方を同時検証、`gfx1200` は 64+1 / 60 CTA）、`spill == 0 && private == 0 && dynamic_stack == 0`、EXEC 縮小ブロック内の非一様バリア不在、ポーリングループの脱出エッジ存在を検査する。
+   - `--build-dir` は GPU-MCU の HSACO と、`COOP_ELF_SOURCES`・`P2P_ELF_SOURCES` に登録した協調処理、CPU 通知、Split-K、P2P 転送・バリアの各 `.hip.o` を検査する。`compile_commands.json` で同じソースから複数のオブジェクトを生成する場合はすべて調べる。登録漏れによる検査の省略を防ぐため、登録済みソースのビルド情報や `.hip_fatbin` がない場合、指定アーキテクチャとの不一致、カーネルの逆アセンブル欠落は失敗とする。`--binary` の対象は実行ファイルの `.rodata` に埋め込まれた MCU 用 HSACO に限る。
+   - メタデータと逆アセンブルから、RDNA4 の最大同時常駐 CTA 数、スピル・プライベート領域・動的スタックの不使用、EXEC 縮小区間の非一様バリア、ポーリングループの脱出経路を検査する。Qwen4 の動的グリッドでは、同じ HSACO で Shared-WGP 128+1 CTA（`VGPR <= 120`）と隔離 31 WGP の 124 CTA を検証する。`gfx1200` はそれぞれ 64+1 CTA と 60 CTA を検証する。
+   - `--build-dir` と `--check-source-only` は `src/`・`include/`・`tests/`・`tools/`・`scripts/` の C/C++・HIP・CUDA ソースとヘッダを字句解析する。`__scoped_atomic_*` には `__MEMORY_SCOPE_*`、`__hip_atomic_*` には `__HIP_MEMORY_SCOPE_*`、`__opencl_atomic_*` には `__OPENCL_MEMORY_SCOPE_*` を末尾引数に直接指定する。数値、別名、テンプレート引数による間接指定、スコープ定数の再定義は拒否する。任意のプリプロセッサ展開は行わない。
+   - ISA 検査では `global_*`・`flat_*`・`buffer_*` の読み書きを識別し、代表的な P2P 受信経路の `SCOPE_DEV` への降格、直接フラグを公開するバリア前と専用送信カーネルでの `global_wb scope:SCOPE_SYS` 欠落を検出する。MCU の 128 ビット転送と同一 GPU 内の制御変数を区別する。SYS 書き戻し後のストア完了待機は同じ基本ブロック内で検査し、SYS 読み取りから SYS 無効化までのロード完了待機は分岐先も追跡する。ポーリング後の追跡は出口から深さ 8、バリア越え 1 回までで、全経路のメモリ順序を証明するものではない。
    - Hy-MT3 の永続デコードは単独起動の協調カーネルとして、`gfx1201` で 128 CTA、`gfx1200` で 64 CTA の常駐可否を検査する。実行時には HIP の occupancy 照会結果を上限とする。
-   - 意図的な違反フィクスチャ（VGPR 超過による常駐不能、バッチ MTP 常駐超過、PR #64 型 SGPR スピル、`__noinline__` 関数内スピンループ・非一様バリア）の検出能力は `tests/python/test_check_mcu_hsaco_static_safety.py` で固定する。
+   - 意図的な違反フィクスチャ（VGPR 超過による常駐不能、バッチ MTP 常駐超過、PR #64 型 SGPR スピル、`__noinline__` 関数内スピンループ・非一様バリア、ソース定数混用、P2P `SCOPE_DEV` 降格および `global_wb scope:SCOPE_SYS` 欠落）の検出能力は `tests/python/test_check_mcu_hsaco_static_safety.py` で固定する。
 3. **MCU 引数・スクラッチ境界ファジング (`test_gpu_mcu_bounds_fuzz_cpu`)**:
    - 決定論的シードで 12,000 パターン以上（`c=1..16`, `M=1..64`, `pp=1..131072`, `K=1..3`, `BURST=1..32`, `page_tokens=16`, `mtp_window=0/4096`, 欠番スロットマスク, `max_tokens=1..3`, `splits=1/2/4`）を生成し、`Yprime`・スクラッチ・バッチ MTP `Yprime`/`emitted_cap`・In-WGP サンプリング領域と単一 WGP 計算予算・`page_table`・`gdn`/`qsa`/`ple`・`draft_kv`・出力リング・メタデータ・`DeviceBatchContext`・AQL/kernarg/`McuChainRec` のオーバーフロー不在、容量内収容、同時生存領域の 1 バイト非重複を検証する（1 バイト境界超過・重複およびサンプリング過大ループ予算の負例自己検証を含む）。
 
@@ -80,6 +83,7 @@ GPU 実行を伴わずに GPU-MCU のハングおよびメモリ境界障害を�
 ```bash
 ctest --test-dir build-release -R "test_gpu_mcu_fsm_fault_injection_cpu|test_gpu_mcu_bounds_fuzz_cpu|test_gpu_mcu_policy_cpu|test_mcu_hsaco_static_safety" --output-on-failure
 pytest -v tests/python/test_check_mcu_hsaco_static_safety.py
+python3 scripts/check_mcu_hsaco_static_safety.py --check-source-only
 python3 scripts/check_mcu_hsaco_static_safety.py --build-dir build-release
 python3 scripts/check_mcu_hsaco_static_safety.py --binary build-release/shelf-bench
 ```

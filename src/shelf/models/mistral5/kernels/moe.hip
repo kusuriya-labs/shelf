@@ -1477,7 +1477,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_splitk_kernel(
         splitk_yprime[base_off + static_cast<std::size_t>(sk) * 128u + wave * 16u + col] =
             accf * ::shelf::quantization::exl3::kExl3Int8GridStep;
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (tid == 0u) {
         const std::uint32_t prev = __hip_atomic_fetch_add(
@@ -1491,7 +1491,7 @@ __global__ void __launch_bounds__(256) mistral5_moe_exl3_w2_splitk_kernel(
     __syncthreads();
     if (s_is_last == 0u) return;
 
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
     if (wave == 0u) {
         const std::uint32_t d = lane * 4u;
         const std::uint32_t n_off = nb * 128u + d;

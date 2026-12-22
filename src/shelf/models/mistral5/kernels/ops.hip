@@ -2676,7 +2676,7 @@ __global__ void __launch_bounds__(256) mistral5_exl3_nmajor_fused_decode_splitk_
         }
     }
 
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
     if (tid == 0u) {
         const std::uint32_t done = __hip_atomic_fetch_add(
@@ -2685,7 +2685,7 @@ __global__ void __launch_bounds__(256) mistral5_exl3_nmajor_fused_decode_splitk_
     }
     __syncthreads();
     if (s_is_last == 0u) return;
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
     if (tid == 0u) {
         __hip_atomic_store(splitk_ctl + g_nb, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
@@ -3023,7 +3023,7 @@ __global__ void __launch_bounds__(256) mistral5_exl3_nmajor_wmma_group_kernel(
                 }
             }
         }
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         __syncthreads();
         if (tid == 0u) {
             const std::uint32_t done = __hip_atomic_fetch_add(
@@ -3032,7 +3032,7 @@ __global__ void __launch_bounds__(256) mistral5_exl3_nmajor_wmma_group_kernel(
         }
         __syncthreads();
         if (s_is_last == 0u) return;
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
         if (tid == 0u) {
             __hip_atomic_store(splitk_ctl + g_nb, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
