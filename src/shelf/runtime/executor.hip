@@ -220,6 +220,7 @@ Status build_host_execution_context(
     ctx.spec.tree_committed_end = options.tree_committed_end;
     ctx.spec.tree_committed_end_rows = options.tree_committed_end_rows;
     ctx.spec.tree_row_parent = options.tree_row_parent;
+    ctx.spec.tree_has_mask_dev = options.tree_has_mask_dev;
     ctx.rope_positions = options.rope_positions;
     ctx.mm_embed_rows = options.mm_embed_rows;
     ctx.mm_embeds = options.mm_embeds;
@@ -2139,6 +2140,7 @@ Result<PendingBatch> submit_co_batch(
                     s.tree_anc_positions == options.tree_anc_positions &&
                     s.tree_committed_end_rows == options.tree_committed_end_rows &&
                     s.tree_row_parent == options.tree_row_parent &&
+                    s.tree_has_mask_dev == options.tree_has_mask_dev &&
                     s.rope_positions == options.rope_positions &&
                     s.head_screen_codes_ptr == ctx.head_screen_codes &&
                     s.head_screen_hot == ctx.head_screen_hot &&
@@ -2307,6 +2309,7 @@ Result<PendingBatch> submit_co_batch(
                             gslot->tree_anc_positions = options.tree_anc_positions;
                             gslot->tree_committed_end_rows = options.tree_committed_end_rows;
                             gslot->tree_row_parent = options.tree_row_parent;
+                            gslot->tree_has_mask_dev = options.tree_has_mask_dev;
                             gslot->rope_positions = options.rope_positions;
                             gslot->head_screen_codes_ptr = ctx.head_screen_codes;
                             gslot->head_screen_hot = ctx.head_screen_hot;

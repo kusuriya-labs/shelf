@@ -137,23 +137,32 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
     if (!cfg_res.ok()) return cfg_res.status();
     const Config cfg = cfg_res.release();
 
-    auto ctx_res = make_tensor_parallel_context(cfg, config.tp_size, config.tp_rank);
+    auto ctx_res = make_tensor_parallel_context(
+        cfg, config.tp_size, config.tp_rank, config.load_options.vocab_parallel_lm_head);
     if (!ctx_res.ok()) return ctx_res.status();
 
     LoadOptions load_opts;
     load_opts.verify_quantized_payload_crc = config.load_options.verify_quantized_payload_crc;
     load_opts.quantize_lm_head_int8_w32 = config.load_options.quantize_lm_head_int8_w32;
+    load_opts.vocab_parallel_lm_head = config.load_options.vocab_parallel_lm_head;
     load_opts.tp_size = config.tp_size;
     load_opts.tp_rank = config.tp_rank;
 
     auto weights_res = load_weights(config.model_dir, cfg, arena, stream, load_opts);
     if (!weights_res.ok()) return weights_res.status();
 
+    auto ctx = ctx_res.release();
     MuseGlimmerModel model;
     model.config = cfg;
     model.weights = weights_res.release();
+    if (!model.weights.lm_head.partition.has_value()) {
+        ctx.vocab_parallel_lm_head = false;
+        ctx.local_vocab_size = static_cast<std::uint32_t>(cfg.vocab_size);
+        ctx.lm_head_tp_size = 1u;
+        ctx.lm_head_tp_rank = 0u;
+    }
     return std::unique_ptr<::shelf::runtime::TpRankModel>(
-        std::make_unique<MuseGlimmerTpRankModel>(std::move(model), ctx_res.release()));
+        std::make_unique<MuseGlimmerTpRankModel>(std::move(model), std::move(ctx)));
 }
 
 }

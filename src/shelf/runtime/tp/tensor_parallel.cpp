@@ -282,6 +282,10 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
     if (config.drafter_config != nullptr) {
         DFlash2SpecDecoderConfig spec_config;
         spec_config.num_drafts = config.drafter_drafts == 0u ? 7u : config.drafter_drafts;
+        spec_config.copy_drafts = config.drafter_copy_drafts;
+        spec_config.tree = config.drafter_tree;
+        spec_config.tree_extra = config.drafter_tree_extra;
+        spec_config.tree_budget = config.drafter_tree_budget;
         const weights::MatrixWeight* family_head = rank->rank_model() != nullptr
             ? rank->rank_model()->dflash_target_head()
             : nullptr;
@@ -313,7 +317,8 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
                 block_size, spec_config.num_drafts,
                 config.drafter_sessions == 0u ? config.max_scheduled_requests
                                               : config.drafter_sessions,
-                config.max_scheduled_requests, spec_config.tree_budget);
+                config.max_scheduled_requests, spec_config.tree_budget,
+                spec_config.copy_drafts);
             const uint32_t proposal_rows = std::max<uint32_t>(
                 static_cast<uint32_t>(block_size), batch_rows);
             const bool coarse_head_enabled = !config.require_exact_logits;
@@ -634,6 +639,10 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.mtp_reserve = config.mtp_reserve;
         rank_config.drafter_weights_bytes = config.drafter_weights_bytes;
         rank_config.drafter_drafts = config.drafter_drafts;
+        rank_config.drafter_copy_drafts = config.drafter_copy_drafts;
+        rank_config.drafter_tree = config.drafter_tree;
+        rank_config.drafter_tree_extra = config.drafter_tree_extra;
+        rank_config.drafter_tree_budget = config.drafter_tree_budget;
         rank_config.drafter_sessions = config.drafter_sessions;
         rank_config.drafter_prefill_rows = config.drafter_prefill_rows;
         rank_config.require_exact_logits = config.require_exact_logits;
@@ -862,7 +871,8 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
 
     for (const auto& rank : ranks_) {
         mirror_ranks_.push_back({rank->device_id(), rank->stream(), rank->sequence_pool(),
-                                 rank->gdn_pool(), rank->kv_pool(), nullptr});
+                                 rank->gdn_pool(), rank->kv_pool(), nullptr,
+                                 &rank->executor().state_pools});
     }
     workers_.reserve(ranks_.size());
     for (std::size_t r = 0; r < ranks_.size(); ++r)
@@ -1042,8 +1052,19 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
         return Status::invalid_state("tp coordinator has no ranks", __FILE__, __LINE__);
     }
     if (batch.token_ids_location != TokenIdsLocation::Host) {
-        return Status::unsupported(
-            "tp execution requires host token ids", __FILE__, __LINE__);
+        bool per_rank_device_tokens = (per_rank != nullptr);
+        if (per_rank_device_tokens) {
+            for (std::size_t r = 0; r < ranks_.size(); ++r) {
+                if (per_rank[r].device_token_ids == nullptr) {
+                    per_rank_device_tokens = false;
+                    break;
+                }
+            }
+        }
+        if (!per_rank_device_tokens) {
+            return Status::unsupported(
+                "tp execution requires host token ids", __FILE__, __LINE__);
+        }
     }
     if (batch.speculative_verify && per_rank == nullptr) {
         return Status::unsupported(
@@ -1085,6 +1106,10 @@ Result<BatchExecutionOutput> TpCoordinator::on_execute(
         }
         rank_batches[r].requests =
             std::span<const ScheduledRequest>(request_storage[r]);
+        if (batch.token_ids_location == TokenIdsLocation::Device &&
+            per_rank != nullptr && per_rank[r].device_token_ids != nullptr) {
+            rank_batches[r].token_ids = per_rank[r].device_token_ids;
+        }
     }
 
     const bool tp_mcu_burst =

@@ -81,6 +81,7 @@ struct OnlineNgramHybridPrep {
 
     uint32_t copy_width(uint32_t count, uint32_t base) const noexcept {
         if (!bucket_single || count <= base || count == page_tail) return count;
+        if (count >= 31u) return std::max(base, 31u);
         if (count >= 15u) return std::max(base, 15u);
         if (count >= 7u) return std::max(base, 7u);
         if (count >= 3u) return std::max(base, 3u);

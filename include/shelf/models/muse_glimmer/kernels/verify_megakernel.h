@@ -89,6 +89,7 @@ struct alignas(16) MuseGlimmerVerifyArgs {
     const uint32_t* tree_anc_positions;
     uint32_t tree_committed_end;
     const uint32_t* tree_committed_end_rows;
+    const uint32_t* has_tree_mask_dev;
     state::SequenceBlockTableDeviceView table;
     state::PagedKVPoolBF16View kv_bf16;
     state::PagedKVPoolFP8View kv_fp8;

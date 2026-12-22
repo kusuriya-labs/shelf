@@ -683,7 +683,8 @@ struct DirectTpSession {
         uint32_t vocab,
         uint32_t local_cols,
         int32_t* sampled_out,
-        hipStream_t stream);
+        hipStream_t stream,
+        uint32_t valid_vocab = 0u);
 };
 
 Status direct_tp_execute(

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <span>
 #include <unordered_map>
@@ -13,6 +14,7 @@ struct MirrorRankPools {
     GdnStatePool& recurrent;
     PagedKVPool& kv;
     TpBatchHook* child = nullptr;
+    state::StatePoolSet* state_pools = nullptr;
 };
 
 struct SequenceMirrors {

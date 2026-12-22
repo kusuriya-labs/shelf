@@ -329,7 +329,8 @@ __device__ __forceinline__ void verify_attention_split(
         a.table.block_tables + static_cast<size_t>(slot_c) * a.table.block_table_stride;
     const bool is_swa = (l.is_swa_ring != 0u) && (a.swa_ring_pages > 0u);
     const uint32_t kv_layer = l.kv_layer_index;
-    const bool is_tree = (a.tree_anc_offsets != nullptr);
+    const bool is_tree = (a.tree_anc_offsets != nullptr) &&
+        (a.has_tree_mask_dev == nullptr || *a.has_tree_mask_dev != 0u);
     const uint32_t win = l.sliding_window;
     const float scale_log2e = a.attn_scale * kLog2E;
 
@@ -755,7 +756,9 @@ void muse_glimmer_verify_mk_kernel(MuseGlimmerVerifyArgs in_args) {
                 const uint32_t m = job / groups_per_row;
                 const uint32_t g_idx = job - m * groups_per_row;
                 const uint32_t pos_m = a.positions[m];
-                const uint32_t rpos_m = a.rope_positions != nullptr ? a.rope_positions[m] : pos_m;
+                const bool use_rope_pos = (a.rope_positions != nullptr) &&
+                    (a.has_tree_mask_dev == nullptr || *a.has_tree_mask_dev != 0u);
+                const uint32_t rpos_m = use_rope_pos ? a.rope_positions[m] : pos_m;
                 if (g_idx < q_heads) {
                     const float4 qv = restore_exl3_group(
                         w.yprime,
@@ -814,7 +817,8 @@ void muse_glimmer_verify_mk_kernel(MuseGlimmerVerifyArgs in_args) {
             if (tid == 0u) {
                 const uint32_t nc = smem.num_chunks;
                 const uint32_t win = l.sliding_window;
-                const bool is_tree = (a.tree_anc_offsets != nullptr);
+                const bool is_tree = (a.tree_anc_offsets != nullptr) &&
+        (a.has_tree_mask_dev == nullptr || *a.has_tree_mask_dev != 0u);
                 uint32_t max_active_tiles = 0u;
                 for (uint32_t c = 0u; c < nc; ++c) {
                     const uint32_t r0 = w.chunk_begin[c];

@@ -130,6 +130,7 @@ struct DFlash2GdnRankState {
     int32_t* tree_predecessors = nullptr;
     int32_t* tree_selected = nullptr;
     float* tree_scores = nullptr;
+    shelf::kernel::DFlash2AdaptiveTreeDeviceOut* adaptive_tree_dev = nullptr;
     float* compact_delta = nullptr;
     float* compact_k = nullptr;
     float* compact_a = nullptr;
@@ -151,6 +152,7 @@ struct DFlash2SpecWorkspace {
     hipEvent_t draft_stop_event = nullptr;
     hipEvent_t verify_start_event = nullptr;
     hipEvent_t verify_stop_event = nullptr;
+    hipEvent_t adaptive_tree_ready_event = nullptr;
     bool initialized = false;
 };
 
@@ -179,6 +181,7 @@ struct DFlash2SpecDecoder {
     hipEvent_t draft_stop_event = nullptr;
     hipEvent_t verify_start_event = nullptr;
     hipEvent_t verify_stop_event = nullptr;
+    hipEvent_t adaptive_tree_ready_event = nullptr;
     bool initialized = false;
     DFlash2SpecTiming* timing = nullptr;
     bool owns_workspace = false;
@@ -345,7 +348,8 @@ Result<DFlash2SpecIterationOutput> dflash2_spec_step(
 
 Result<DFlash2SpecIterationOutput> dflash2_spec_step_tree(
     DFlash2SpecDecoder& decoder, int32_t pending_token, uint32_t remaining_tokens,
-    uint32_t verify_limit = UINT32_MAX, int32_t stop_after_token = -1);
+    uint32_t verify_limit = UINT32_MAX, int32_t stop_after_token = -1,
+    OnlineNgramMatcher* matcher = nullptr);
 
 struct DFlash2SpecBatchCompact {
     float* delta = nullptr;

@@ -329,7 +329,10 @@ int main(int argc, char** argv) {
         config.dflash2_tree = opt.dflash2_tree && !opt.serve_stdio;
         config.dflash2_tree_budget = static_cast<uint32_t>(opt.dflash2_tree_budget);
         config.dflash2_tree_budget_auto = opt.dflash2_tree_budget_auto;
-        config.dflash2_tree_extra = opt.serve_stdio ? 0u : static_cast<uint32_t>(opt.dflash2_tree_budget ? opt.dflash2_tree_budget - opt.dflash2_drafts - 1 : 0u);
+        config.dflash2_tree_extra = opt.serve_stdio ? 0u
+            : static_cast<uint32_t>(opt.dflash2_tree_budget > config.dflash2_drafts + 1u
+                                        ? opt.dflash2_tree_budget - config.dflash2_drafts - 1u
+                                        : 0u);
         config.dflash2_max_sessions = static_cast<uint32_t>(opt.dflash2_max_sessions);
     }
 
@@ -502,8 +505,10 @@ int main(int argc, char** argv) {
         return shelf::app::run_dflash2_shot(*runtime, prompt_ids, opt.max_new_tokens, dflash_config,
                                 opt.dflash2_model_dir, runtime->config().dflash2_drafts,
                                 1, opt.dflash2_adaptive,
-                                opt.dflash2_tree && opt.dflash2_tree_budget != opt.dflash2_drafts + 1,
-                                opt.dflash2_tree_budget ? opt.dflash2_tree_budget - opt.dflash2_drafts - 1 : 0u,
+                                opt.dflash2_tree && opt.dflash2_tree_budget != runtime->config().dflash2_drafts + 1,
+                                opt.dflash2_tree_budget > runtime->config().dflash2_drafts + 1
+                                    ? opt.dflash2_tree_budget - runtime->config().dflash2_drafts - 1
+                                    : 0u,
                                 opt.dflash2_tree_budget, opt.kv_cache_dtype, opt.sampling);
     }
     return shelf::app::run_single_shot(*runtime, prompt_ids, opt.max_new_tokens,

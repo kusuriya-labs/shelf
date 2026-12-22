@@ -940,6 +940,10 @@ Status ComputeSession::initialize_tensor_parallel() {
         tp_config.drafter_weights_bytes = state.config_.draft_bytes;
         tp_config.drafter_drafts =
             state.config_.dflash2_drafts == 0u ? 7u : state.config_.dflash2_drafts;
+        tp_config.drafter_copy_drafts = state.config_.hybrid_copy_drafts();
+        tp_config.drafter_tree = state.config_.dflash2_tree;
+        tp_config.drafter_tree_extra = state.config_.dflash2_tree_extra;
+        tp_config.drafter_tree_budget = state.config_.dflash2_tree_budget;
         tp_config.drafter_sessions = state.config_.dflash2_sessions();
         tp_config.drafter_prefill_rows = state.config_.dflash2_prefill_rows;
     }

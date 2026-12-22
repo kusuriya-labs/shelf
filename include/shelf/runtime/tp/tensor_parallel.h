@@ -104,6 +104,10 @@ struct TpRankRuntimeConfig {
     const DFlash2Config* drafter_config = nullptr;
     std::size_t drafter_weights_bytes = 0;
     std::uint32_t drafter_drafts = 0;
+    std::uint32_t drafter_copy_drafts = 0;
+    bool drafter_tree = false;
+    std::uint32_t drafter_tree_extra = 0;
+    std::uint32_t drafter_tree_budget = 0;
     std::uint32_t drafter_sessions = 0;
     std::uint32_t drafter_prefill_rows = 0;
     bool require_exact_logits = false;
@@ -223,6 +227,10 @@ struct TpCoordinatorConfig {
     const DFlash2Config* drafter_config = nullptr;
     std::size_t drafter_weights_bytes = 0;
     std::uint32_t drafter_drafts = 0;
+    std::uint32_t drafter_copy_drafts = 0;
+    bool drafter_tree = false;
+    std::uint32_t drafter_tree_extra = 0;
+    std::uint32_t drafter_tree_budget = 0;
     std::uint32_t drafter_sessions = 0;
     std::uint32_t drafter_prefill_rows = 0;
     bool require_exact_logits = false;

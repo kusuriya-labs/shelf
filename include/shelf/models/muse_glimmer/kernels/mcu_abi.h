@@ -45,7 +45,9 @@ inline constexpr std::uint32_t kMuseMcuMaxTaps = 8u;
 
 inline constexpr const char* kMuseMcuSymPreAttnNormQ4 = "shelf_muse_mcu_pre_attn_norm_q4";
 inline constexpr const char* kMuseMcuSymGemm5Qkv = "shelf_muse_mcu_gemm5_qkv";
+inline constexpr const char* kMuseMcuSymGemm5QkvM32 = "shelf_muse_mcu_gemm5_qkv_m32";
 inline constexpr const char* kMuseMcuSymGemm5Gate = "shelf_muse_mcu_gemm5_gate";
+inline constexpr const char* kMuseMcuSymGemm5GateM32 = "shelf_muse_mcu_gemm5_gate_m32";
 inline constexpr const char* kMuseMcuSymQkvRotAppendK5 = "shelf_muse_mcu_qkv_rot_append_k5";
 inline constexpr const char* kMuseMcuSymQkvRotAppendK4 = "shelf_muse_mcu_qkv_rot_append_k4";
 inline constexpr const char* kMuseMcuSymQkvRotAppendBf16 = "shelf_muse_mcu_qkv_rot_append_bf16";
@@ -56,20 +58,26 @@ inline constexpr const char* kMuseMcuSymAttnVerifyK4 = "shelf_muse_mcu_attn_veri
 inline constexpr const char* kMuseMcuSymAttnSplitBf16 = "shelf_muse_mcu_attn_split_bf16";
 inline constexpr const char* kMuseMcuSymAttnReduceGateQ = "shelf_muse_mcu_attn_reduce_gate_q";
 inline constexpr const char* kMuseMcuSymGemm5O = "shelf_muse_mcu_gemm5_o";
+inline constexpr const char* kMuseMcuSymGemm5OM32 = "shelf_muse_mcu_gemm5_o_m32";
 inline constexpr const char* kMuseMcuSymPostAttnResPreFfNormQ2 = "shelf_muse_mcu_post_attn_res_pre_ff_norm_q2";
 inline constexpr const char* kMuseMcuSymGemm4MlpGu = "shelf_muse_mcu_gemm4_mlp_gu";
+inline constexpr const char* kMuseMcuSymGemm4MlpGuM32 = "shelf_muse_mcu_gemm4_mlp_gu_m32";
 inline constexpr const char* kMuseMcuSymSwigluQuant = "shelf_muse_mcu_swiglu_quant";
 inline constexpr const char* kMuseMcuSymGemm4MlpDown = "shelf_muse_mcu_gemm4_mlp_down";
+inline constexpr const char* kMuseMcuSymGemm4MlpDownM32 = "shelf_muse_mcu_gemm4_mlp_down_m32";
 inline constexpr const char* kMuseMcuSymPostFfTapNextPreAttn = "shelf_muse_mcu_post_ff_tap_next_pre_attn";
 inline constexpr const char* kMuseMcuSymTailLmHead6 = "shelf_muse_mcu_tail_lm_head6";
+inline constexpr const char* kMuseMcuSymTailLmHead6M32 = "shelf_muse_mcu_tail_lm_head6_m32";
 inline constexpr const char* kMuseMcuSymTailHsFwd = "shelf_muse_mcu_tail_hs_fwd";
+inline constexpr const char* kMuseMcuSymTailHsFwdM32 = "shelf_muse_mcu_tail_hs_fwd_m32";
 inline constexpr const char* kMuseMcuSymTailHsPick = "shelf_muse_mcu_tail_hs_pick";
 inline constexpr const char* kMuseMcuSymTailHsRefine6 = "shelf_muse_mcu_tail_hs_refine6";
+inline constexpr const char* kMuseMcuSymTailHsRefine6M32 = "shelf_muse_mcu_tail_hs_refine6_m32";
 inline constexpr const char* kMuseMcuSymTailSampleStochHs = "shelf_muse_mcu_tail_sample_stoch_hs";
 inline constexpr const char* kMuseMcuSymTailSampleStochFull = "shelf_muse_mcu_tail_sample_stoch_full";
 inline constexpr const char* kMuseMcuSymTailSampleRewind = "shelf_muse_mcu_tail_sample_rewind";
 
-inline constexpr std::uint32_t kMuseMcuMaxRows = 16u;
+inline constexpr std::uint32_t kMuseMcuMaxRows = 32u;
 inline constexpr std::uint32_t kMuseMcuAttnRowChunk = 8u;
 inline constexpr std::uint32_t kMuseMcuMaxLayers = 64u;
 inline constexpr std::uint32_t kMuseMcuHidden = 6656u;
@@ -87,7 +95,7 @@ inline constexpr std::uint32_t kMuseMcuAttnMaxRowSplits = 1024u;
 inline constexpr std::uint32_t kMuseMcuAttnPartSlots =
     kMuseMcuAttnMaxRowSplits * kMuseMcuQHeads;
 inline constexpr std::uint32_t kMuseMcuLmMaxGroups = 1600u;
-inline constexpr std::uint32_t kMuseMcuHsMaxUnique = 512u;
+inline constexpr std::uint32_t kMuseMcuHsMaxUnique = 1024u;
 
 inline constexpr std::uint32_t kMuseMcuQkvSplits = 4u;
 inline constexpr std::uint32_t kMuseMcuGateSplits = 4u;
@@ -100,8 +108,16 @@ inline constexpr std::uint32_t kMuseMcuTpRowMaskBytes =
     (kMuseMcuTpRowPayloadBytes >> 4u) * sizeof(std::uint32_t);
 inline constexpr std::uint32_t kMuseMcuTpSlotStrideBytes =
     kMuseMcuTpRowPayloadBytes + kMuseMcuTpRowMaskBytes;
-inline constexpr std::size_t kMuseMcuTpInboxMinBytes =
+inline constexpr std::size_t kMuseMcuTpArgmaxPayloadBytes =
+    static_cast<std::size_t>(kMuseMcuMaxRows) * 16u;
+inline constexpr std::size_t kMuseMcuTpArgmaxMaskBytes =
+    static_cast<std::size_t>(kMuseMcuMaxRows) * sizeof(std::uint32_t);
+inline constexpr std::size_t kMuseMcuTpArgmaxSlotBytes =
+    ((kMuseMcuTpArgmaxPayloadBytes + kMuseMcuTpArgmaxMaskBytes + 63u) / 64u) * 64u;
+inline constexpr std::size_t kMuseMcuTpArgmaxBaseOffset =
     2u * static_cast<std::size_t>(kMuseMcuMaxRows) * kMuseMcuTpSlotStrideBytes;
+inline constexpr std::size_t kMuseMcuTpInboxMinBytes =
+    kMuseMcuTpArgmaxBaseOffset + 2u * kMuseMcuTpArgmaxSlotBytes;
 static_assert((kMuseMcuTpRowPayloadBytes % 64u) == 0u);
 static_assert((kMuseMcuTpSlotStrideBytes % 64u) == 0u);
 static_assert(kMuseMcuTpInboxMinBytes <= ::shelf::runtime::kTpFgInboxBytes);
@@ -161,6 +177,7 @@ struct alignas(64) MuseMcuDynamicArgs {
     const std::uint32_t* tree_committed_end_rows = nullptr;
     std::uint32_t tree_committed_end = 0u;
     std::uint32_t has_tree_mask = 0u;
+    const std::uint32_t* has_tree_mask_dev = nullptr;
     const std::uint32_t* slots = nullptr;
     state::SequenceBlockTableDeviceView table{};
     state::PagedKVPoolRotG4View kv_rotg4{};
@@ -193,6 +210,9 @@ struct alignas(64) MuseMcuDynamicArgs {
     const std::uint16_t* lm_svh = nullptr;
     std::uint32_t lm_bits = 6u;
     std::uint32_t lm_head_rows = 0u;
+    std::uint32_t lm_vocab_offset = 0u;
+    std::uint32_t lm_vocab_parallel = 0u;
+    std::uint32_t lm_argmax_slot = 0u;
     std::uint32_t vocab_size = 0u;
     const void* hs_codes = nullptr;
     const std::uint16_t* hs_scales = nullptr;

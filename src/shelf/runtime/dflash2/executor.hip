@@ -1,8 +1,10 @@
 #include <shelf/kernels/fused/exl3/decode.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
+#include <shelf/kernels/fused/tp_combine.h>
 #include <shelf/runtime/dflash2/executor.h>
 #include <shelf/quantization/quant_contract.h>
 #include <shelf/core/gpu/cleanup.h>
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/dflash2/context_state.h>
 #include <shelf/kernels/dflash2/attention.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
@@ -470,46 +472,49 @@ Result<DFlash2Executor> create_dflash2_executor(
         return Status::invalid_argument("dflash2 max_rows is below draft_rows", __FILE__,
                                         __LINE__);
     }
+    ex.tp_ar = exec_config.tp_ar;
 
-    st = alloc({draft, config.selector_rank}, ex.selector_hidden_proj);
-    if (!st.ok()) return st;
-    st = allocate_contiguous_tensor<float>(arena, {draft, ex.lm_head_rows},
-                                           ex.proposal_logits);
-    if (!st.ok()) return st;
-    st = allocate_contiguous_tensor<float>(arena, {draft, 2u}, ex.proposal_vocab_stats);
-    if (!st.ok()) return st;
-    st = allocate_contiguous_tensor<int32_t>(arena, {draft, config.selector_top_k},
-                                             ex.proposal_topk_ids);
-    if (!st.ok()) return st;
-    st = allocate_contiguous_tensor<float>(arena, {draft, config.selector_top_k},
-                                           ex.proposal_topk_logits);
-    if (!st.ok()) return st;
-    st = allocate_contiguous_tensor<int32_t>(arena, {draft}, ex.proposal_tokens);
-    if (!st.ok()) return st;
-    st = allocate_contiguous_tensor<int32_t>(
-        arena, {draft, shelf::kernel::kDflash2TopKScratchPerRow}, ex.topk_scratch_ids);
-    if (!st.ok()) return st;
-    st = allocate_contiguous_tensor<float>(
-        arena, {draft, shelf::kernel::kDflash2TopKScratchPerRow}, ex.topk_scratch_logits);
-    if (!st.ok()) return st;
-
-    uint32_t act_k = static_cast<uint32_t>(hidden);
-    if (exec_config.target_lm_head != nullptr) {
-        act_k = std::max(act_k, exec_config.target_lm_head->k_padded);
-    }
-    const auto act_layout =
-        shelf::runtime::Int8ActivationWorkspaceLayout::make(act_k, static_cast<uint32_t>(draft));
-    st = allocate_contiguous_tensor<int8_t>(
-        arena, {act_layout.codes_bytes()}, ex.activation_codes);
-    if (!st.ok()) return st;
-    st = allocate_contiguous_tensor<float>(
-        arena, {act_layout.scales_bytes() / sizeof(float)}, ex.activation_scales);
-    if (!st.ok()) return st;
-    if (exec_config.target_lm_head != nullptr &&
-        exec_config.target_lm_head->quant_spec == quantization::QuantSpecId::EXL3_MUL24_INT8_V1) {
-        st = allocate_contiguous_tensor<float>(arena, {draft, ex.lm_head_rows},
-                                                ex.exl3_lm_head_accum);
+    if (!exec_config.backbone_only) {
+        st = alloc({draft, config.selector_rank}, ex.selector_hidden_proj);
         if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<float>(arena, {draft, ex.lm_head_rows},
+                                               ex.proposal_logits);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<float>(arena, {draft, 2u}, ex.proposal_vocab_stats);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<int32_t>(arena, {draft, config.selector_top_k},
+                                                 ex.proposal_topk_ids);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<float>(arena, {draft, config.selector_top_k},
+                                               ex.proposal_topk_logits);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<int32_t>(arena, {draft}, ex.proposal_tokens);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<int32_t>(
+            arena, {draft, shelf::kernel::kDflash2TopKScratchPerRow}, ex.topk_scratch_ids);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<float>(
+            arena, {draft, shelf::kernel::kDflash2TopKScratchPerRow}, ex.topk_scratch_logits);
+        if (!st.ok()) return st;
+
+        uint32_t act_k = static_cast<uint32_t>(hidden);
+        if (exec_config.target_lm_head != nullptr) {
+            act_k = std::max(act_k, exec_config.target_lm_head->k_padded);
+        }
+        const auto act_layout =
+            shelf::runtime::Int8ActivationWorkspaceLayout::make(act_k, static_cast<uint32_t>(draft));
+        st = allocate_contiguous_tensor<int8_t>(
+            arena, {act_layout.codes_bytes()}, ex.activation_codes);
+        if (!st.ok()) return st;
+        st = allocate_contiguous_tensor<float>(
+            arena, {act_layout.scales_bytes() / sizeof(float)}, ex.activation_scales);
+        if (!st.ok()) return st;
+        if (exec_config.target_lm_head != nullptr &&
+            exec_config.target_lm_head->quant_spec == quantization::QuantSpecId::EXL3_MUL24_INT8_V1) {
+            st = allocate_contiguous_tensor<float>(arena, {draft, ex.lm_head_rows},
+                                                    ex.exl3_lm_head_accum);
+            if (!st.ok()) return st;
+        }
     }
 
     bool quantized_linear = weights.fc.encoding != shelf::weights::MatrixEncoding::Bf16;
@@ -574,7 +579,8 @@ Result<DFlash2Executor> create_dflash2_executor(
         if (!st.ok()) return st;
     }
 
-    if (exec_config.shared_head_screen_codes != nullptr &&
+    if (!exec_config.backbone_only &&
+        exec_config.shared_head_screen_codes != nullptr &&
         exec_config.shared_head_screen_scales != nullptr &&
         exec_config.shared_head_screen_mode != shelf::kernel::HeadScreenMode::Off &&
         !ex.proposal_sharded && ex.target_lm_head &&
@@ -584,7 +590,8 @@ Result<DFlash2Executor> create_dflash2_executor(
         ex.head_screen_scales_ptr = exec_config.shared_head_screen_scales;
         ex.head_screen_mode = exec_config.shared_head_screen_mode;
         ex.head_screen_hot = std::min(exec_config.shared_head_screen_hot, ex.lm_head_rows / 128u);
-    } else if (exec_config.coarse_head_bytes && !ex.proposal_sharded && ex.target_lm_head &&
+    } else if (!exec_config.backbone_only &&
+               exec_config.coarse_head_bytes && !ex.proposal_sharded && ex.target_lm_head &&
                exec_config.coarse_head_bytes == dflash2_coarse_head_bytes(*ex.target_lm_head) &&
                ex.target_lm_head->codes.ndim() != 0 &&
                ex.target_lm_head->exl3_svh.ndim() != 0) {
@@ -869,6 +876,26 @@ Status layer_attention_tail(
                                executor.attention_o.data<bf16_t>(), hidden, block_rows,
                                "o_proj", stream);
     if (!st.ok()) return st;
+    if (executor.tp_ar.my_inbox != nullptr) {
+        shelf::kernel::Tp2WideArArgs ar{};
+        ar.self_rank = executor.tp_ar.self_rank;
+        ar.rows = block_rows;
+        ar.hidden = hidden;
+        ar.stride = hidden;
+        ar.max_rows = executor.tp_ar.max_rows;
+        ar.my_inbox = executor.tp_ar.my_inbox;
+        ar.peer_inbox = executor.tp_ar.peer_inbox;
+        ar.my_flags = executor.tp_ar.my_flags;
+        ar.peer_flags = executor.tp_ar.peer_flags;
+        ar.my_seq = executor.tp_ar.my_seq;
+        ar.aborted = executor.tp_ar.aborted;
+        ar.data = executor.attention_o.data<bf16_t>();
+        const hipError_t ar_err = shelf::kernel::launch_tp2_wide_ar_bf16(ar, stream);
+        if (ar_err != hipSuccess) {
+            return Status::hip_error("dflash2 tp2 o_proj allreduce",
+                                     hipGetErrorString(ar_err), __FILE__, __LINE__);
+        }
+    }
 
     hipError_t err = shelf::kernel::launch_dflash2_conv_finish_residual_rmsnorm_bf16(
         executor.attention_o.data<bf16_t>(), executor.conv_dynamic.data<bf16_t>(),
@@ -947,6 +974,26 @@ Status layer_attention_tail(
                             intermediate, executor.mlp_down.data<bf16_t>(), hidden, block_rows,
                             "mlp_down", stream);
         if (!st.ok()) return st;
+    }
+    if (executor.tp_ar.my_inbox != nullptr) {
+        shelf::kernel::Tp2WideArArgs ar{};
+        ar.self_rank = executor.tp_ar.self_rank;
+        ar.rows = block_rows;
+        ar.hidden = hidden;
+        ar.stride = hidden;
+        ar.max_rows = executor.tp_ar.max_rows;
+        ar.my_inbox = executor.tp_ar.my_inbox;
+        ar.peer_inbox = executor.tp_ar.peer_inbox;
+        ar.my_flags = executor.tp_ar.my_flags;
+        ar.peer_flags = executor.tp_ar.peer_flags;
+        ar.my_seq = executor.tp_ar.my_seq;
+        ar.aborted = executor.tp_ar.aborted;
+        ar.data = executor.mlp_down.data<bf16_t>();
+        const hipError_t ar_err = shelf::kernel::launch_tp2_wide_ar_bf16(ar, stream);
+        if (ar_err != hipSuccess) {
+            return Status::hip_error("dflash2 tp2 mlp_down allreduce",
+                                     hipGetErrorString(ar_err), __FILE__, __LINE__);
+        }
     }
 
     err = shelf::kernel::launch_dflash2_conv_finish_residual_rmsnorm_bf16(
@@ -1680,6 +1727,58 @@ Status dflash2_run_candidate_selector(
     return Status::make_ok();
 }
 
+namespace {
+
+Status run_adaptive_tree_builder(
+    DFlash2Executor& executor,
+    const bf16_t* hidden_proj,
+    const int32_t* topk_ids,
+    const float* topk_logits,
+    uint32_t draft_rows,
+    int32_t anchor_token,
+    int32_t* output_draft_tokens,
+    const DFlash2AdaptiveTreeLaunchConfig& tree_cfg,
+    hipStream_t stream) {
+    shelf::kernel::DFlash2AdaptiveTreeArgs args{};
+    args.hidden_proj = hidden_proj;
+    args.topk_ids = topk_ids;
+    args.topk_logits = topk_logits;
+    const auto& sel = executor.weights->selector;
+    if (sel.predecessor_codebook.encoding == shelf::weights::MatrixEncoding::Int8W32) {
+        args.predecessor_codes = sel.predecessor_codebook.codes.data<int8_t>();
+        args.predecessor_scales = sel.predecessor_codebook.scales.data<fp16_t>();
+    } else {
+        args.predecessor_codebook = sel.predecessor_codebook.bf16.data<bf16_t>();
+    }
+    if (sel.successor_codebook.encoding == shelf::weights::MatrixEncoding::Int8W32) {
+        args.successor_codes = sel.successor_codebook.codes.data<int8_t>();
+        args.successor_scales = sel.successor_codebook.scales.data<fp16_t>();
+    } else {
+        args.successor_codebook = sel.successor_codebook.bf16.data<bf16_t>();
+    }
+    args.anchor_token = anchor_token;
+    args.output_tokens = output_draft_tokens;
+    args.tree_out = tree_cfg.tree_out;
+    args.draft_rows = draft_rows;
+    args.rank = executor.config->selector_rank;
+    args.top_k = executor.config->selector_top_k;
+    args.vocab_size = executor.config->vocab_size;
+    args.position = tree_cfg.position;
+    args.max_nodes = tree_cfg.max_nodes;
+    args.force_chain = tree_cfg.force_chain;
+    args.p_lock = tree_cfg.p_lock;
+    args.ext_gamma = tree_cfg.ext_gamma;
+    const hipError_t err =
+        shelf::kernel::launch_dflash2_adaptive_tree_builder(args, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("dflash2 adaptive tree builder launch",
+                                 hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+}
+
 Status dflash2_select_draft_tokens(
     DFlash2Executor& executor,
     const bf16_t* final_hidden,
@@ -1687,7 +1786,8 @@ Status dflash2_select_draft_tokens(
     int32_t anchor_token,
     int32_t* output_draft_tokens,
     hipStream_t stream,
-    const shelf::kernel::DFlash2SelectorSamplingParams* sampling) {
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling,
+    const DFlash2AdaptiveTreeLaunchConfig* adaptive_tree) {
     if (!executor.initialized) {
         return Status::invalid_state("dflash2 executor not initialized", __FILE__, __LINE__);
     }
@@ -1741,6 +1841,13 @@ Status dflash2_select_draft_tokens(
             executor.need_proposal_normalizers ? executor.proposal_vocab_stats.data<float>() : nullptr,
             stream);
         if (!st.ok()) return st;
+        if (adaptive_tree != nullptr && adaptive_tree->tree_out != nullptr) {
+            return run_adaptive_tree_builder(
+                executor, executor.selector_hidden_proj.data<bf16_t>(),
+                executor.proposal_topk_ids.data<int32_t>(),
+                executor.proposal_topk_logits.data<float>(), draft, anchor_token,
+                output_draft_tokens, *adaptive_tree, stream);
+        }
         return dflash2_run_candidate_selector(
             executor, executor.selector_hidden_proj.data<bf16_t>(),
             executor.proposal_topk_ids.data<int32_t>(),
@@ -1754,6 +1861,13 @@ Status dflash2_select_draft_tokens(
 
     st = draft_topk(executor, draft, stream);
     if (!st.ok()) return st;
+    if (adaptive_tree != nullptr && adaptive_tree->tree_out != nullptr) {
+        return run_adaptive_tree_builder(
+            executor, executor.selector_hidden_proj.data<bf16_t>(),
+            executor.proposal_topk_ids.data<int32_t>(),
+            executor.proposal_topk_logits.data<float>(), draft, anchor_token,
+            output_draft_tokens, *adaptive_tree, stream);
+    }
     return dflash2_run_candidate_selector(
         executor, executor.selector_hidden_proj.data<bf16_t>(),
         executor.proposal_topk_ids.data<int32_t>(),
@@ -2011,7 +2125,8 @@ Status dflash2_forward_and_select_cached(
     int32_t anchor_token,
     int32_t* output_draft_tokens,
     hipStream_t stream,
-    const shelf::kernel::DFlash2SelectorSamplingParams* sampling) {
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling,
+    const DFlash2AdaptiveTreeLaunchConfig* adaptive_tree) {
     if (output_draft_tokens == nullptr) {
         return Status::invalid_argument("dflash2 cached select output is null", __FILE__,
                                         __LINE__);
@@ -2022,7 +2137,7 @@ Status dflash2_forward_and_select_cached(
     if (!st.ok()) return st;
     return dflash2_select_draft_tokens(executor, executor.backbone_output.data<bf16_t>(),
                                        block_rows, anchor_token, output_draft_tokens, stream,
-                                       sampling);
+                                       sampling, adaptive_tree);
 }
 
 namespace {
@@ -2431,16 +2546,44 @@ __global__ void set_proposal_request(shelf::kernel::DFlash2RequestDescriptor* ds
     *dst = request;
 }
 
-Status propose_graph(DFlash2Executor& executor, const DFlash2ContextState& context,
-                     int32_t anchor, uint32_t drafts, int32_t* output, hipStream_t stream) {
+Status capture_propose_graph(DFlash2Executor& executor, uint32_t drafts,
+                             hipStream_t stream, bool batch_select) {
     const uint32_t rows = drafts + 1u;
-    Status st = validate_cached_context(executor, context, context.next_position, rows);
-    if (!st.ok()) return st;
-    if (anchor < 0 || static_cast<uint32_t>(anchor) >= executor.config->vocab_size)
-        return Status::invalid_argument("drafter anchor out of range", __FILE__, __LINE__);
     if (drafts >= executor.proposal_graphs.size()) {
         executor.proposal_graphs.resize(static_cast<std::size_t>(drafts) + 1u);
     }
+    DFlash2GraphPtr& slot_graph = executor.proposal_graphs[drafts];
+    if (slot_graph) return Status::make_ok();
+    auto* descriptor = reinterpret_cast<shelf::kernel::DFlash2RequestDescriptor*>(
+        executor.batch_descriptors.data<uint8_t>());
+    hipError_t err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+    if (err == hipSuccess) {
+        const uint32_t window = static_cast<uint32_t>(executor.config->sliding_window);
+        const DFlash2BatchStage stage{1u, rows, rows, window + rows};
+        Status st = enqueue_proposal(executor, descriptor, stage, stream, batch_select);
+        hipGraph_t graph = nullptr;
+        err = hipStreamEndCapture(stream, &graph);
+        if (err == hipSuccess && st.ok() && graph != nullptr) {
+            hipGraphExec_t executable = nullptr;
+            err = hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0);
+            if (err == hipSuccess) slot_graph.reset(executable);
+        }
+        if (graph != nullptr) {
+            const hipError_t cleanup = hipGraphDestroy(graph);
+            if (cleanup != hipSuccess)
+                return Status::hip_error("hipGraphDestroy drafter", hipGetErrorString(cleanup), __FILE__, __LINE__);
+        }
+    }
+    if (!slot_graph) {
+        (void)hipGetLastError();
+        executor.proposal_graph_enabled = false;
+    }
+    return Status::make_ok();
+}
+
+Status launch_propose_graph(DFlash2Executor& executor, const DFlash2ContextState& context,
+                            int32_t anchor, uint32_t drafts, int32_t* output, hipStream_t stream) {
+    const uint32_t rows = drafts + 1u;
     auto* descriptor = reinterpret_cast<shelf::kernel::DFlash2RequestDescriptor*>(
         executor.batch_descriptors.data<uint8_t>());
     shelf::kernel::DFlash2RequestDescriptor request{
@@ -2451,36 +2594,23 @@ Status propose_graph(DFlash2Executor& executor, const DFlash2ContextState& conte
     hipError_t err = hipGetLastError();
     if (err != hipSuccess)
         return Status::hip_error("drafter descriptor upload", hipGetErrorString(err), __FILE__, __LINE__);
-    DFlash2GraphPtr& slot_graph = executor.proposal_graphs[drafts];
-    if (!slot_graph) {
-        err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
-        if (err == hipSuccess) {
-            const uint32_t window = static_cast<uint32_t>(executor.config->sliding_window);
-            const DFlash2BatchStage stage{1u, rows, rows, window + rows};
-            st = enqueue_proposal(executor, descriptor, stage, stream);
-            hipGraph_t graph = nullptr;
-            err = hipStreamEndCapture(stream, &graph);
-            if (err == hipSuccess && st.ok() && graph != nullptr) {
-                hipGraphExec_t executable = nullptr;
-                err = hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0);
-                if (err == hipSuccess) slot_graph.reset(executable);
-            }
-            if (graph != nullptr) {
-                const hipError_t cleanup = hipGraphDestroy(graph);
-                if (cleanup != hipSuccess)
-                    return Status::hip_error("hipGraphDestroy drafter", hipGetErrorString(cleanup), __FILE__, __LINE__);
-            }
-        }
-    }
-    if (slot_graph) {
-        err = hipGraphLaunch(slot_graph.get(), stream);
-        if (err != hipSuccess)
-            return Status::hip_error("hipGraphLaunch drafter", hipGetErrorString(err), __FILE__, __LINE__);
-        return Status::make_ok();
-    }
-    (void)hipGetLastError();
-    executor.proposal_graph_enabled = false;
+    err = hipGraphLaunch(executor.proposal_graphs[drafts].get(), stream);
+    if (err != hipSuccess)
+        return Status::hip_error("hipGraphLaunch drafter", hipGetErrorString(err), __FILE__, __LINE__);
     return Status::make_ok();
+}
+
+Status propose_graph(DFlash2Executor& executor, const DFlash2ContextState& context,
+                     int32_t anchor, uint32_t drafts, int32_t* output, hipStream_t stream,
+                     bool batch_select = true) {
+    const uint32_t rows = drafts + 1u;
+    Status st = validate_cached_context(executor, context, context.next_position, rows);
+    if (!st.ok()) return st;
+    if (anchor < 0 || static_cast<uint32_t>(anchor) >= executor.config->vocab_size)
+        return Status::invalid_argument("drafter anchor out of range", __FILE__, __LINE__);
+    st = capture_propose_graph(executor, drafts, stream, batch_select);
+    if (!st.ok() || !executor.proposal_graph_enabled) return st;
+    return launch_propose_graph(executor, context, anchor, drafts, output, stream);
 }
 
 Status propose_batch_graph(
@@ -2555,7 +2685,8 @@ Status dflash2_propose_cached(
     uint32_t num_drafts,
     int32_t* output_drafts,
     hipStream_t stream,
-    const shelf::kernel::DFlash2SelectorSamplingParams* sampling) {
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling,
+    const DFlash2AdaptiveTreeLaunchConfig* adaptive_tree) {
     if (!executor.initialized) {
         return Status::invalid_state("dflash2 executor not initialized", __FILE__, __LINE__);
     }
@@ -2575,18 +2706,82 @@ Status dflash2_propose_cached(
         sampling->coupling_mode != 0u && sampling->temperature > 0.0f;
 #ifdef SHELF_HIP_GRAPH
     if (!sampling_active && executor.proposal_graph_enabled &&
-        executor.proposal_distributor == nullptr && executor.target_embed_tokens != nullptr &&
-        stream != nullptr) {
-        const Status captured = propose_graph(executor, context, anchor_token, num_drafts,
-                                              output_drafts, stream);
-        if (!captured.ok() || executor.proposal_graph_enabled) return captured;
+        executor.target_embed_tokens != nullptr && stream != nullptr) {
+        if (executor.tp_peer != nullptr && executor.tp_peer->draft != nullptr &&
+            executor.tp_peer->context != nullptr &&
+            executor.tp_peer->draft->proposal_graph_enabled) {
+            auto& peer = *executor.tp_peer;
+            Status vst0 = validate_cached_context(executor, context, context.next_position, block_rows);
+            if (!vst0.ok()) return vst0;
+            Status vst1 = validate_cached_context(*peer.draft, *peer.context,
+                                                  peer.context->next_position, block_rows);
+            if (!vst1.ok()) return vst1;
+            if (anchor_token < 0 || static_cast<uint32_t>(anchor_token) >= executor.config->vocab_size)
+                return Status::invalid_argument("drafter anchor out of range", __FILE__, __LINE__);
+            {
+                auto pscope = gpu::ScopedDevice::create(peer.device);
+                if (!pscope.ok()) return pscope.status();
+                Status c1 = capture_propose_graph(*peer.draft, num_drafts, peer.stream, false);
+                if (!c1.ok()) return c1;
+            }
+            Status c0 = capture_propose_graph(executor, num_drafts, stream, false);
+            if (!c0.ok()) return c0;
+            if (executor.proposal_graph_enabled && peer.draft->proposal_graph_enabled) {
+                {
+                    auto pscope = gpu::ScopedDevice::create(peer.device);
+                    if (!pscope.ok()) return pscope.status();
+                    Status l1 = launch_propose_graph(
+                        *peer.draft, *peer.context, anchor_token, num_drafts, nullptr, peer.stream);
+                    if (!l1.ok()) return l1;
+                }
+                Status l0 = launch_propose_graph(
+                    executor, context, anchor_token, num_drafts, output_drafts, stream);
+                if (!l0.ok()) return l0;
+                return dflash2_select_draft_tokens(
+                    executor, executor.backbone_output.data<bf16_t>(), block_rows,
+                    anchor_token, output_drafts, stream, sampling, adaptive_tree);
+            }
+        } else {
+            const bool graph_includes_select = (executor.proposal_distributor == nullptr);
+            const Status captured = propose_graph(executor, context, anchor_token, num_drafts,
+                                                  output_drafts, stream, graph_includes_select);
+            if (!captured.ok()) return captured;
+            if (executor.proposal_graph_enabled) {
+                if (!graph_includes_select) {
+                    return dflash2_select_draft_tokens(
+                        executor, executor.backbone_output.data<bf16_t>(), block_rows,
+                        anchor_token, output_drafts, stream, sampling, adaptive_tree);
+                }
+                if (adaptive_tree != nullptr && adaptive_tree->tree_out != nullptr) {
+                    return run_adaptive_tree_builder(
+                        executor, executor.selector_hidden_proj.data<bf16_t>(),
+                        executor.proposal_topk_ids.data<int32_t>(),
+                        executor.proposal_topk_logits.data<float>(), num_drafts, anchor_token,
+                        output_drafts, *adaptive_tree, stream);
+                }
+                return captured;
+            }
+        }
     }
 #endif
+    if (executor.tp_peer != nullptr && executor.tp_peer->draft != nullptr &&
+        executor.tp_peer->context != nullptr) {
+        auto& peer = *executor.tp_peer;
+        auto pscope = gpu::ScopedDevice::create(peer.device);
+        if (!pscope.ok()) return pscope.status();
+        Status pst = dflash2_prepare_noise_embedding(*peer.draft, anchor_token, block_rows, peer.stream);
+        if (!pst.ok()) return pst;
+        pst = dflash2_forward_backbone_cached(
+            *peer.draft, *peer.context, peer.draft->noise_embedding.data<bf16_t>(),
+            peer.context->next_position, block_rows, peer.draft->backbone_output.data<bf16_t>(),
+            peer.stream);
+        if (!pst.ok()) return pst;
+    }
     Status st = dflash2_prepare_noise_embedding(executor, anchor_token, block_rows, stream);
     if (!st.ok()) return st;
     return dflash2_forward_and_select_cached(
         executor, context, executor.noise_embedding.data<bf16_t>(), context.next_position,
-        block_rows, anchor_token, output_drafts, stream, sampling);
+        block_rows, anchor_token, output_drafts, stream, sampling, adaptive_tree);
 }
 
 Status dflash2_propose_batch(

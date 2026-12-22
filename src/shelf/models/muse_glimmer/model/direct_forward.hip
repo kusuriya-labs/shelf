@@ -55,9 +55,7 @@ std::size_t compute_workspace_bytes(
     const std::uint64_t kv_f32 = a256(r * st.kv_features * sizeof(float));
     const std::uint64_t f_bf16 = a256(r * st.intermediate_size * sizeof(bf16_t));
     const std::uint64_t mo_h_bytes = a256(mo * st.hidden_size * sizeof(bf16_t));
-    const bool needs_scale = (st.output_multiplier != 1.0f || st.final_logit_softcapping > 0.0f);
-    const std::uint64_t mo_raw_logits =
-        needs_scale ? a256(mo * st.lm_head_rows * sizeof(float)) : 0u;
+    const std::uint64_t tail_bytes = mo_h_bytes + a256(max_quant_tail);
 
     const bool has_exl3_multi = !st.layers.empty() &&
         st.hidden_size <= 8192u && (st.hidden_size % 128u) == 0u &&
@@ -74,7 +72,6 @@ std::size_t compute_workspace_bytes(
     const std::uint64_t mlp_bytes =
         h_bytes * 3u + h_reduce_bytes + f_bf16 * 3u +
         std::max(a256(max_quant_mlp), exl3_qkv_multi);
-    const std::uint64_t tail_bytes = mo_h_bytes + mo_raw_logits + a256(max_quant_tail);
 
     return static_cast<std::size_t>(std::max({attn_bytes, mlp_bytes, tail_bytes}) + 1024u);
 }
@@ -795,7 +792,19 @@ Status run_muse_glimmer_body(
         }
     }
 
-    return run_muse_glimmer_direct_tail(st, ws, token_hidden, ctx, stream);
+    return run_muse_glimmer_direct_tail(st, ws, token_hidden, ctx, stream, tp);
+}
+
+void muse_glimmer_direct_disable_vocab_parallel_lm_head(
+    void* model_state, std::uint32_t local_vocab) noexcept {
+    if (model_state == nullptr) return;
+    auto* st = static_cast<DirectModelState*>(model_state);
+    st->vocab_parallel_lm_head = false;
+    st->out_vocab = local_vocab;
+    st->lm_local_cols = local_vocab;
+    st->lm_head_rows = local_vocab;
+    st->lm_vocab_offset = 0u;
+    st->tp_barriers = st->tp_size > 1u ? (2u * static_cast<std::uint32_t>(st->layers.size())) : 0u;
 }
 
 Status run_muse_glimmer_direct(
@@ -824,13 +833,21 @@ Status run_muse_glimmer_tp_direct(
     if (!muse_glimmer_attention_plan_sig(model_state, ctx, use_prefill, attn_sig)) {
         attn_sig = UINT32_MAX;
     }
-    const std::uint64_t hidden_bytes = static_cast<std::uint64_t>(ctx.actual_rows) * st->hidden_size *
+    const std::uint32_t mo = ctx.actual_outputs != 0u ? ctx.actual_outputs : 1u;
+    std::uint64_t max_bytes = static_cast<std::uint64_t>(ctx.actual_rows) * st->hidden_size *
         (st->tp_combine_f32 ? sizeof(float) : sizeof(bf16_t));
+    if (st->vocab_parallel_lm_head &&
+        !(tp_barrier != nullptr && tp_barrier->supports_argmax_reduce() &&
+          direct_tp_greedy_argmax_allowed(ctx))) {
+        const std::uint64_t vbytes =
+            static_cast<std::uint64_t>(mo) * st->out_vocab * sizeof(float);
+        if (vbytes > max_bytes) max_bytes = vbytes;
+    }
     auto body = [](void* ptr, DirectTpSession& session, hipStream_t s) -> Status {
         return run_muse_glimmer_body(*static_cast<const DirectModelState*>(ptr), session.ctx, &session, s);
     };
     return direct_tp_execute(
-        ctx, tp_barrier, tp_rank, st->lm_head_rows, st->tp_barriers, hidden_bytes, attn_sig, stream,
+        ctx, tp_barrier, tp_rank, st->out_vocab, st->tp_barriers, max_bytes, attn_sig, stream,
         body, const_cast<DirectModelState*>(st));
 }
 
@@ -841,7 +858,8 @@ Status run_muse_glimmer_direct_tail(
     execution::DirectWorkspace& ws,
     const bf16_t* token_hidden,
     execution::HostExecutionContext& ctx,
-    hipStream_t stream) {
+    hipStream_t stream,
+    execution::DirectTpSession* tp) {
     using namespace ::shelf::execution;
     namespace RT = ::shelf::runtime;
     const std::uint32_t mo = ctx.actual_outputs;
@@ -853,6 +871,7 @@ Status run_muse_glimmer_direct_tail(
         return Status::invalid_state("muse_glimmer tail: missing output buffers", __FILE__, __LINE__);
     }
 
+    const bool tp_on = tp != nullptr && tp->active();
     const std::uint32_t h = st.hidden_size;
     DirectWorkspace::Scope tail_scope(ws);
     auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(mo) * h);
@@ -869,6 +888,11 @@ Status run_muse_glimmer_direct_tail(
         mo, h, h, h, h, st.rms_norm_eps, stream);
     if (!s.ok()) return s;
 
+    if (tp_on && st.vocab_parallel_lm_head) {
+        s = tp->prepare_vocab_logits(logits, mo, st.out_vocab, st.lm_local_cols, stream);
+        if (!s.ok()) return s;
+    }
+
     const auto& lmw = ctx.weights[st.lm_head_weight];
     DirectLinearOptions lm_opts{};
     const std::uint64_t lm_qbytes = direct_activation_quant_workspace_bytes(lmw, mo);
@@ -879,22 +903,31 @@ Status run_muse_glimmer_direct_tail(
         lm_opts.act_quant_max_rows = mo;
     }
 
+    s = direct_linear(lmw, normalized, h, logits, RT::ValueDType::F32, st.out_vocab, mo, ctx, stream, lm_opts);
+    if (!s.ok()) return s;
+
     const bool needs_scale =
         (st.output_multiplier != 1.0f || st.final_logit_softcapping > 0.0f);
     if (needs_scale) {
-        auto raw_res = ws.alloc<float>(static_cast<std::uint64_t>(mo) * st.lm_head_rows);
-        if (!raw_res.ok()) return raw_res.status();
-        s = direct_linear(lmw, normalized, h, raw_res.value(), RT::ValueDType::F32, st.lm_head_rows, mo, ctx, stream, lm_opts);
-        if (!s.ok()) return s;
+        const std::uint32_t col_off = (tp_on && st.vocab_parallel_lm_head) ? st.lm_vocab_offset : 0u;
+        const std::uint32_t col_cnt = (tp_on && st.vocab_parallel_lm_head) ? st.lm_local_cols : st.out_vocab;
         s = direct_scale_f32(
-            raw_res.value(), st.lm_head_rows, logits, st.lm_head_rows,
-            mo, st.lm_head_rows, st.output_multiplier, st.final_logit_softcapping, stream);
-        if (!s.ok()) return s;
-    } else {
-        s = direct_linear(lmw, normalized, h, logits, RT::ValueDType::F32, st.lm_head_rows, mo, ctx, stream, lm_opts);
+            logits + col_off, st.out_vocab, logits + col_off, st.out_vocab,
+            mo, col_cnt, st.output_multiplier, st.final_logit_softcapping, stream);
         if (!s.ok()) return s;
     }
-    return direct_sampling_f32(logits, st.lm_head_rows, st.vocab_size, sampled, ctx, stream);
+
+    bool sampled_done = false;
+    if (tp_on && st.vocab_parallel_lm_head) {
+        auto comb = tp->combine_vocab_logits_or_argmax(
+            logits, mo, st.out_vocab, st.lm_local_cols, sampled, stream, st.vocab_size);
+        if (!comb.ok()) return comb.status();
+        sampled_done = comb.value();
+    }
+    if (!sampled_done) {
+        return direct_sampling_f32(logits, st.out_vocab, st.vocab_size, sampled, ctx, stream);
+    }
+    return Status::make_ok();
 }
 
 Result<DirectBuildResult> build_direct_forward(
@@ -912,12 +945,22 @@ Result<DirectBuildResult> build_direct_forward(
         tp_active ? tp->local_key_value_heads : static_cast<std::uint32_t>(c.num_key_value_heads);
     const std::uint32_t local_inter =
         tp_active ? tp->local_intermediate_size : static_cast<std::uint32_t>(c.intermediate_size);
+    const bool lm_sharded =
+        tp_active && tp->vocab_parallel_lm_head && w.lm_head.partition.has_value() &&
+        w.lm_head.partition->axis == 0 && !w.lm_head.partition->global_shape.empty() &&
+        !w.lm_head.partition->ranges.empty();
+    const std::uint32_t out_vocab = lm_sharded
+        ? static_cast<std::uint32_t>(w.lm_head.partition->global_shape[0])
+        : w.lm_head.rows;
+    const std::uint32_t lm_vocab_offset = lm_sharded
+        ? static_cast<std::uint32_t>(w.lm_head.partition->ranges.front().global_offset)
+        : 0u;
     if (w.layers.size() != c.num_hidden_layers || c.head_dim == 0 ||
         local_kv_heads == 0 || local_q_heads == 0 ||
         local_q_heads % local_kv_heads != 0 ||
         c.hidden_size == 0 || local_inter == 0 || c.vocab_size == 0 ||
         c.hidden_size > UINT32_MAX || local_inter > UINT32_MAX / 2 ||
-        c.vocab_size > UINT32_MAX || w.lm_head.rows < c.vocab_size ||
+        c.vocab_size > UINT32_MAX || out_vocab < c.vocab_size ||
         local_q_heads > UINT32_MAX / c.head_dim ||
         local_kv_heads > UINT32_MAX / c.head_dim ||
         c.is_sliding_layer.size() != c.num_hidden_layers ||
@@ -947,10 +990,16 @@ Result<DirectBuildResult> build_direct_forward(
     state->intermediate_size = local_inter;
     state->vocab_size = static_cast<std::uint32_t>(c.vocab_size);
     state->lm_head_rows = w.lm_head.rows;
+    state->out_vocab = out_vocab;
+    state->lm_local_cols = w.lm_head.rows;
+    state->lm_vocab_offset = lm_vocab_offset;
+    state->vocab_parallel_lm_head = lm_sharded;
     state->tp_combine_f32 = tp_combine_f32;
     state->tp_size = tp_active ? tp->tp_size : 1u;
     state->tp_rank = tp_active ? tp->tp_rank : 0u;
-    state->tp_barriers = tp_active ? (2u * static_cast<std::uint32_t>(w.layers.size())) : 0u;
+    state->tp_barriers = tp_active
+        ? (2u * static_cast<std::uint32_t>(w.layers.size()) + (lm_sharded ? 1u : 0u))
+        : 0u;
     state->max_batch_rows = max_batch_rows;
     state->rms_norm_eps = static_cast<float>(c.rms_norm_eps);
     state->post_norm_eps = static_cast<float>(c.post_norm_eps);
@@ -1028,21 +1077,32 @@ Result<DirectBuildResult> build_direct_forward(
     }
     state->final_norm_param = add_param(w.final_norm);
     state->lm_head_weight = add_weight(w.lm_head);
+    if (state->vocab_parallel_lm_head) {
+        out.weights[state->lm_head_weight].output_col_offset = state->lm_vocab_offset;
+        out.weights[state->lm_head_weight].output_col_total = state->out_vocab;
+    }
     state->workspace_bytes = compute_workspace_bytes(*state, out.weights, max_batch_rows, max_output_rows);
 
     out.hooks.run = &run_muse_glimmer_direct;
     out.hooks.run_tp = &run_muse_glimmer_tp_direct;
     out.hooks.attention_plan_sig = &muse_glimmer_attention_plan_sig;
+    out.hooks.disable_vocab_parallel_lm_head = &muse_glimmer_direct_disable_vocab_parallel_lm_head;
     out.hooks.plan_spec.workspace_bytes = state->workspace_bytes;
     out.hooks.plan_spec.external_input_count = 1u;
     out.hooks.plan_spec.external_output_count = 4u + static_cast<std::uint32_t>(state->hidden_taps.size());
-    out.hooks.plan_spec.logits_width = state->lm_head_rows;
+    out.hooks.plan_spec.logits_width = state->out_vocab;
     out.hooks.plan_spec.needs_exl3_workspace = needs_exl3;
     out.hooks.plan_spec.head_screen_weight_slot = state->lm_head_weight;
+    out.hooks.plan_spec.tp_has_vocab_argmax = state->vocab_parallel_lm_head;
     if (tp_active) {
-        out.hooks.plan_spec.tp_max_combine_bytes =
+        const std::size_t hidden_combine =
             static_cast<std::size_t>(std::max<std::uint32_t>(1u, max_batch_rows)) *
             state->hidden_size * (state->tp_combine_f32 ? sizeof(float) : sizeof(bf16_t));
+        const std::size_t vocab_combine = state->vocab_parallel_lm_head
+            ? (static_cast<std::size_t>(std::max<std::uint32_t>(1u, max_output_rows)) *
+               state->out_vocab * sizeof(float))
+            : 0u;
+        out.hooks.plan_spec.tp_max_combine_bytes = std::max(hidden_combine, vocab_combine);
     }
     out.hooks.state = std::move(state);
     return out;
@@ -1083,8 +1143,14 @@ Result<bool> muse_glimmer_tp_whole_program_dispatch(
     if (!executed) return false;
     if (!tail_completed) {
         DirectWorkspace ws(ctx.workspace, st->workspace_bytes);
-        Status tst = run_muse_glimmer_direct_tail(*st, ws, token_hidden, ctx, stream);
-        if (!tst.ok()) return tst;
+        if (tp_barrier != nullptr && st->vocab_parallel_lm_head) {
+            DirectTpSession tail_tp{ctx, tp_barrier, static_cast<int>(ctx.tp_rank), 0u, 0u, false};
+            Status tst = run_muse_glimmer_direct_tail(*st, ws, token_hidden, ctx, stream, &tail_tp);
+            if (!tst.ok()) return tst;
+        } else {
+            Status tst = run_muse_glimmer_direct_tail(*st, ws, token_hidden, ctx, stream);
+            if (!tst.ok()) return tst;
+        }
     }
     if (out_tail_begin != nullptr) *out_tail_begin = SIZE_MAX;
     return true;

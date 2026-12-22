@@ -86,12 +86,18 @@ Status validate_dflash2_tensor_contract(
     const std::string& model_dir,
     const DFlash2Config& config);
 
+Result<shelf::weights::TensorPartitionPlan> build_dflash2_tp_partition_plan(
+    const DFlash2Config& config,
+    uint32_t tp_size,
+    uint32_t tp_rank);
+
 Result<DFlash2Weights> load_dflash2_weights(
     const std::string& model_dir,
     const DFlash2Config& config,
     gpu::GpuArena& arena,
     hipStream_t stream,
-    const shelf::weights::WeightLoadOptions& options = {});
+    const shelf::weights::WeightLoadOptions& options = {},
+    bool skip_selector = false);
 
 }  // namespace dflash2
 }  // namespace runtime

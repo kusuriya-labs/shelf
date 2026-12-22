@@ -53,6 +53,13 @@ public:
         hipStream_t stream) override;
 
     std::span<const std::size_t> shard_ranks() const noexcept { return shard_ranks_; }
+    void set_peer_backbone_source(const bf16_t* leader_draft_hidden,
+                                  const bf16_t* peer_draft_hidden,
+                                  hipStream_t peer_backbone_stream) noexcept {
+        leader_backbone_hidden_ = leader_draft_hidden;
+        peer_backbone_hidden_ = peer_draft_hidden;
+        peer_backbone_stream_ = peer_backbone_stream;
+    }
     void shutdown() noexcept;
 
 private:
@@ -69,8 +76,12 @@ private:
     gpu::Tensor ranked_stats_;
     uint32_t ranked_stride_ = 0;
     uint32_t stats_stride_ = 0;
+    uint32_t global_vocab_ = 0;
     std::vector<hipEvent_t> hidden_sent_;
     std::vector<hipEvent_t> peer_done_;
+    const bf16_t* leader_backbone_hidden_ = nullptr;
+    const bf16_t* peer_backbone_hidden_ = nullptr;
+    hipStream_t peer_backbone_stream_ = nullptr;
     bool initialized_ = false;
 };
 

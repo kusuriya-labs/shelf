@@ -96,10 +96,17 @@ struct ComputeConfig {
     runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
     runtime::OnlineNgramConfig ngram{};
     uint32_t hybrid_copy_drafts() const noexcept {
-        if (!ngram.enabled || tp != 1u ||
-            dflash2_tree || dflash2_tree_budget || dflash2_tree_budget_auto)
-            return 0u;
-        return ngram.num_drafts == 0u || ngram.num_drafts > 15u ? 15u : ngram.num_drafts;
+        if (!ngram.enabled || tp == 0u) return 0u;
+        const bool dflash_active = !dflash2_model_dir.empty();
+        if (tp != 1u && !(dflash_active && tp == 2u)) return 0u;
+        if (dflash2_tree_budget_auto) return 0u;
+        if (dflash2_tree || dflash2_tree_budget != 0u) {
+            if (!dflash_active || dflash2_tree_budget <= 1u) return 0u;
+            const uint32_t limit = dflash2_tree_budget - 1u > 31u ? 31u : dflash2_tree_budget - 1u;
+            return ngram.num_drafts == 0u || ngram.num_drafts > limit ? limit : ngram.num_drafts;
+        }
+        const uint32_t cap = (dflash_active && tp == 2u) ? 31u : 15u;
+        return ngram.num_drafts == 0u || ngram.num_drafts > cap ? cap : ngram.num_drafts;
     }
     bool mtp_c1_auto_candidate() const noexcept {
         // モデル既定の 2 と、呼び出し側が明示した 2 を区別する。

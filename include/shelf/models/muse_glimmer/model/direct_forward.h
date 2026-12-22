@@ -48,6 +48,10 @@ struct DirectModelState {
     std::uint32_t intermediate_size = 0u;
     std::uint32_t vocab_size = 0u;
     std::uint32_t lm_head_rows = 0u;
+    std::uint32_t out_vocab = 0u;
+    std::uint32_t lm_local_cols = 0u;
+    std::uint32_t lm_vocab_offset = 0u;
+    bool vocab_parallel_lm_head = false;
     std::uint32_t num_global_layers = 0u;
     std::uint32_t num_swa_layers = 0u;
     bool uses_swa_ring = false;
@@ -99,6 +103,7 @@ Status run_muse_glimmer_direct_tail(
     execution::DirectWorkspace& ws,
     const bf16_t* token_hidden,
     execution::HostExecutionContext& ctx,
-    hipStream_t stream);
+    hipStream_t stream,
+    execution::DirectTpSession* tp = nullptr);
 
 }

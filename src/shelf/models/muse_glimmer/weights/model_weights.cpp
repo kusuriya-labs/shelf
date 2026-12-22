@@ -164,7 +164,8 @@ Status validate_store(const WeightStore& store, const Config& cfg, const std::st
 Result<shelf::runtime::TensorParallelContext> make_tensor_parallel_context(
     const Config& cfg,
     std::uint32_t tp_size,
-    std::uint32_t tp_rank) {
+    std::uint32_t tp_rank,
+    bool vocab_parallel_lm_head) {
     if (!::shelf::runtime::is_power_of_two_degree(tp_size)) {
         return Status::unsupported(
             "tp_size must be a power of two (1, 2, 4, 8, ...)", __FILE__, __LINE__);
@@ -196,10 +197,23 @@ Result<shelf::runtime::TensorParallelContext> make_tensor_parallel_context(
     ctx.local_key_value_heads =
         static_cast<std::uint32_t>((cfg.num_key_value_heads * kv_replication) / tp_size);
     ctx.local_intermediate_size = static_cast<std::uint32_t>(cfg.intermediate_size / tp_size);
-    ctx.local_vocab_size = static_cast<std::uint32_t>(cfg.vocab_size);
-    ctx.vocab_parallel_lm_head = false;
-    ctx.lm_head_tp_size = 1u;
-    ctx.lm_head_tp_rank = 0u;
+    const bool split_head =
+        tp_size > 1u && !cfg.tie_word_embeddings && vocab_parallel_lm_head &&
+        cfg.vocab_size >= static_cast<std::size_t>(tp_size) * 128u;
+    if (split_head) {
+        const std::uint64_t align = static_cast<std::uint64_t>(tp_size) * 128u;
+        const std::uint64_t padded_vocab =
+            ((static_cast<std::uint64_t>(cfg.vocab_size) + align - 1u) / align) * align;
+        ctx.local_vocab_size = static_cast<std::uint32_t>(padded_vocab / tp_size);
+        ctx.vocab_parallel_lm_head = true;
+        ctx.lm_head_tp_size = tp_size;
+        ctx.lm_head_tp_rank = tp_rank;
+    } else {
+        ctx.local_vocab_size = static_cast<std::uint32_t>(cfg.vocab_size);
+        ctx.vocab_parallel_lm_head = false;
+        ctx.lm_head_tp_size = 1u;
+        ctx.lm_head_tp_rank = 0u;
+    }
     return ctx;
 }
 
@@ -294,8 +308,10 @@ Result<ModelWeights> load_weights(const std::string& dir,
     const bool has_standalone_head = store.has_tensor("lm_head.weight");
     const std::uint32_t tp_size = options.tp_size == 0u ? 1u : options.tp_size;
     const std::uint32_t tp_rank = options.tp_rank;
-    auto tp_ctx_res = make_tensor_parallel_context(cfg, tp_size, tp_rank);
+    auto tp_ctx_res = make_tensor_parallel_context(
+        cfg, tp_size, tp_rank, options.vocab_parallel_lm_head && has_standalone_head);
     if (!tp_ctx_res.ok()) return tp_ctx_res.status();
+    const auto tp_ctx = tp_ctx_res.release();
 
     std::uint32_t kv_replication = 1u;
     std::uint32_t kv_rank = 0u;
@@ -349,7 +365,14 @@ Result<ModelWeights> load_weights(const std::string& dir,
     st = load_mat(prefix + "embed_tokens.weight", false, replicated_shard, w.embed_tokens);
     if (!st.ok()) return st;
     if (has_standalone_head) {
-        st = load_mat("lm_head.weight", options.quantize_lm_head_int8_w32, replicated_shard, w.lm_head);
+        shelf::weights::ShardSpec lm_head_shard = replicated_shard;
+        if (tp_ctx.vocab_parallel_lm_head && tp_size > 1u) {
+            lm_head_shard.axis = shelf::weights::PartitionAxis::ColParallel;
+            lm_head_shard.rank = tp_rank;
+            lm_head_shard.world_size = tp_size;
+            lm_head_shard.pad_rows_align = 128u;
+        }
+        st = load_mat("lm_head.weight", options.quantize_lm_head_int8_w32, lm_head_shard, w.lm_head);
         if (!st.ok()) return st;
         w.lm_head_tied = false;
     } else if (options.quantize_lm_head_int8_w32) {

@@ -34,6 +34,8 @@ struct ProposalShardBuffers {
     gpu::Tensor exl3_accum;
     gpu::Tensor head_screen_codes;
     gpu::Tensor head_screen_scales;
+    const void* shared_head_screen_codes = nullptr;
+    const uint16_t* shared_head_screen_scales = nullptr;
     shelf::kernel::HeadScreenMode head_screen_mode = shelf::kernel::HeadScreenMode::Off;
     uint32_t head_screen_hot = 0u;
 };
@@ -48,7 +50,11 @@ Result<ProposalShardBuffers> create_proposal_shard_buffers(
     uint32_t local_vocab,
     uint32_t top_k,
     bool enable_coarse_head = false,
-    hipStream_t init_stream = nullptr);
+    hipStream_t init_stream = nullptr,
+    const void* shared_head_screen_codes = nullptr,
+    const uint16_t* shared_head_screen_scales = nullptr,
+    shelf::kernel::HeadScreenMode shared_head_screen_mode = shelf::kernel::HeadScreenMode::Off,
+    uint32_t shared_head_screen_hot = 0u);
 
 std::size_t proposal_shard_bytes(
     const shelf::weights::MatrixWeight& head,
@@ -79,7 +85,8 @@ Status proposal_shard_compute(
     uint32_t vocab_offset,
     hipStream_t stream,
     bool compute_normalizers = true,
-    bool allow_head_screen = false);
+    bool allow_head_screen = false,
+    uint32_t valid_local_vocab = 0u);
 
 // Merges per-rank candidate lists. Rank q's list for row r starts at
 // q * rank_stride + r * k.

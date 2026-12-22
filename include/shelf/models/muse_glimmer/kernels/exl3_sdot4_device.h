@@ -339,7 +339,7 @@ __device__ __forceinline__ void exl3_sdot4_wave_bm(
     for (std::uint32_t m = 0u; m < kM; ++m) out_m[m] *= gs;
 }
 
-template <std::uint32_t kBits, std::uint32_t kRowCap>
+template <std::uint32_t kBits, std::uint32_t kRowCap, std::uint32_t kRowStride = kRowCap>
 __device__ __forceinline__ void exl3_wmma_wave_packed(
     const std::uint32_t* trellis,
     const std::int8_t* codes_packed,
@@ -354,9 +354,10 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
     std::uint32_t kc1,
     std::uint32_t lane) {
     static_assert(kRowCap == 8u || kRowCap == 16u);
+    static_assert(kRowStride >= kRowCap);
     constexpr std::uint32_t kWords = 8u * kBits;
-    constexpr std::size_t kCodeGroupStride = static_cast<std::size_t>(kRowCap) * 128u;
-    constexpr std::size_t kScaleGroupStride = static_cast<std::size_t>(kRowCap);
+    constexpr std::size_t kCodeGroupStride = static_cast<std::size_t>(kRowStride) * 128u;
+    constexpr std::size_t kScaleGroupStride = static_cast<std::size_t>(kRowStride);
     constexpr bool kM8 = (kRowCap == 8u);
     const std::uint32_t k_tiles = k >> 4u;
     const std::uint32_t col = lane & 15u;
@@ -365,7 +366,8 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
     const bool a_ok = col < rows;
     const std::int8_t* arow_base = kM8
         ? (codes_packed + static_cast<std::size_t>(a_ok ? col : 0u) * 128u + half * 8u)
-        : (codes_packed + static_cast<std::size_t>(half) * 128u + static_cast<std::size_t>(a_ok ? col : 0u) * 8u);
+        : (codes_packed + static_cast<std::size_t>(half) * (static_cast<std::size_t>(kRowStride) * 8u) +
+           static_cast<std::size_t>(a_ok ? col : 0u) * 8u);
     const std::uint64_t base_tile =
         static_cast<std::uint64_t>(nt) * k_tiles + static_cast<std::uint64_t>(kc0) * 8u;
     const std::uint32_t* wp = trellis + base_tile * kWords + lane;
@@ -374,7 +376,7 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
 
     if (kc0 < kc1) {
         auto load_a = [&](std::uint32_t kc, std::uint32_t s) -> int32x2_t {
-            constexpr std::size_t kSubStride = kM8 ? 16u : 256u;
+            constexpr std::size_t kSubStride = kM8 ? 16u : (static_cast<std::size_t>(kRowStride) * 16u);
             int32x2_t v = *reinterpret_cast<const int32x2_t*>(
                 arow_base + static_cast<std::size_t>(kc) * kCodeGroupStride + static_cast<std::size_t>(s) * kSubStride);
             if (!a_ok) {
@@ -538,6 +540,215 @@ __device__ __forceinline__ void exl3_wmma_wave_packed(
     }
 }
 
+template <std::uint32_t kBits, std::uint32_t kRowStride = 32u>
+__device__ __forceinline__ void exl3_wmma_wave_m32_packed(
+    const std::uint32_t* trellis,
+    const std::int8_t* codes_packed,
+    const float* scales_packed,
+    float* out_buf,
+    std::uint32_t out_row_stride,
+    std::uint32_t out_col_base,
+    std::uint32_t rows,
+    std::uint32_t k,
+    std::uint32_t nt,
+    std::uint32_t kc0,
+    std::uint32_t kc1,
+    std::uint32_t lane) {
+    static_assert(kRowStride >= 32u);
+    constexpr std::uint32_t kWords = 8u * kBits;
+    constexpr std::size_t kCodeGroupStride = static_cast<std::size_t>(kRowStride) * 128u;
+    constexpr std::size_t kScaleGroupStride = static_cast<std::size_t>(kRowStride);
+    constexpr std::size_t kSubStride = static_cast<std::size_t>(kRowStride) * 16u;
+    const std::uint32_t k_tiles = k >> 4u;
+    const std::uint32_t col = lane & 15u;
+    const std::uint32_t half = lane >> 4u;
+    const std::uint32_t m_base0 = half * 8u;
+    const std::uint32_t m_base1 = 16u + m_base0;
+    const bool a_ok0 = col < rows;
+    const bool a_ok1 = (16u + col) < rows;
+    const std::int8_t* half_base =
+        codes_packed + static_cast<std::size_t>(half) * (static_cast<std::size_t>(kRowStride) * 8u);
+    const std::int8_t* arow_base0 = half_base + static_cast<std::size_t>(a_ok0 ? col : 0u) * 8u;
+    const std::int8_t* arow_base1 = half_base + static_cast<std::size_t>(a_ok1 ? (16u + col) : 0u) * 8u;
+    const std::uint64_t base_tile =
+        static_cast<std::uint64_t>(nt) * k_tiles + static_cast<std::uint64_t>(kc0) * 8u;
+    const std::uint32_t* wp = trellis + base_tile * kWords + lane;
+
+    float accf0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float accf1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (kc0 < kc1) {
+        auto load_a0 = [&](std::uint32_t kc, std::uint32_t s) -> int32x2_t {
+            int32x2_t v = *reinterpret_cast<const int32x2_t*>(
+                arow_base0 + static_cast<std::size_t>(kc) * kCodeGroupStride +
+                static_cast<std::size_t>(s) * kSubStride);
+            if (!a_ok0) {
+                v[0] = 0;
+                v[1] = 0;
+            }
+            return v;
+        };
+        auto load_a1 = [&](std::uint32_t kc, std::uint32_t s) -> int32x2_t {
+            int32x2_t v = *reinterpret_cast<const int32x2_t*>(
+                arow_base1 + static_cast<std::size_t>(kc) * kCodeGroupStride +
+                static_cast<std::size_t>(s) * kSubStride);
+            if (!a_ok1) {
+                v[0] = 0;
+                v[1] = 0;
+            }
+            return v;
+        };
+        auto accum_scales = [&](std::uint32_t kc, const int32x8_t& acc0, const int32x8_t& acc1) {
+            const float* sc0_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + m_base0;
+            const float4 s0a = *reinterpret_cast<const float4*>(sc0_k);
+            const float4 s0b = *reinterpret_cast<const float4*>(sc0_k + 4u);
+            accf0[0] += static_cast<float>(acc0[0]) * s0a.x;
+            accf0[1] += static_cast<float>(acc0[1]) * s0a.y;
+            accf0[2] += static_cast<float>(acc0[2]) * s0a.z;
+            accf0[3] += static_cast<float>(acc0[3]) * s0a.w;
+            accf0[4] += static_cast<float>(acc0[4]) * s0b.x;
+            accf0[5] += static_cast<float>(acc0[5]) * s0b.y;
+            accf0[6] += static_cast<float>(acc0[6]) * s0b.z;
+            accf0[7] += static_cast<float>(acc0[7]) * s0b.w;
+            const float* sc1_k = scales_packed + static_cast<std::size_t>(kc) * kScaleGroupStride + m_base1;
+            const float4 s1a = *reinterpret_cast<const float4*>(sc1_k);
+            const float4 s1b = *reinterpret_cast<const float4*>(sc1_k + 4u);
+            accf1[0] += static_cast<float>(acc1[0]) * s1a.x;
+            accf1[1] += static_cast<float>(acc1[1]) * s1a.y;
+            accf1[2] += static_cast<float>(acc1[2]) * s1a.z;
+            accf1[3] += static_cast<float>(acc1[3]) * s1a.w;
+            accf1[4] += static_cast<float>(acc1[4]) * s1b.x;
+            accf1[5] += static_cast<float>(acc1[5]) * s1b.y;
+            accf1[6] += static_cast<float>(acc1[6]) * s1b.z;
+            accf1[7] += static_cast<float>(acc1[7]) * s1b.w;
+        };
+
+        if constexpr (kBits == 4u) {
+            std::uint32_t bias_c = 0x80C0u;
+            asm("" : "+v"(bias_c));
+            const std::uint32_t prev_lane = (lane + 31u) & 31u;
+            std::uint32_t cur[8];
+            std::uint32_t nxt[8];
+            #pragma unroll
+            for (std::uint32_t i = 0u; i < 8u; ++i) cur[i] = wp[i * 32u];
+            wp += 256u;
+            for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 8u; ++i) nxt[i] = wp[i * 32u];
+                    wp += 256u;
+                }
+                int32x8_t acc0{0, 0, 0, 0, 0, 0, 0, 0};
+                int32x8_t acc1{0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (std::uint32_t s = 0u; s < 8u; ++s) {
+                    const int32x2_t b = decode_tile_rate8(cur[s], prev_lane, bias_c);
+                    const int32x2_t a0 = load_a0(kc, s);
+                    const int32x2_t a1 = load_a1(kc, s);
+                    acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b, acc0, false);
+                    acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b, acc1, false);
+                }
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 8u; ++i) cur[i] = nxt[i];
+                }
+                accum_scales(kc, acc0, acc1);
+            }
+        } else if constexpr (kBits == 5u) {
+            using namespace shelf::kernel::exl3_detail::mul24;
+            std::uint32_t cur[10];
+            std::uint32_t nxt[10];
+            #pragma unroll
+            for (std::uint32_t i = 0u; i < 10u; ++i) cur[i] = load_nt_u32(wp + i * 32u);
+            wp += 320u;
+            for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 10u; ++i) nxt[i] = load_nt_u32(wp + i * 32u);
+                    wp += 320u;
+                }
+                int32x8_t acc0{0, 0, 0, 0, 0, 0, 0, 0};
+                int32x8_t acc1{0, 0, 0, 0, 0, 0, 0, 0};
+                auto step = [&](std::uint32_t s, const int32x2_t b) {
+                    const int32x2_t a0 = load_a0(kc, s);
+                    const int32x2_t a1 = load_a1(kc, s);
+                    acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b, acc0, false);
+                    acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b, acc1, false);
+                };
+                step(0u, fast_decode_tile_rate10<0u, true>(cur[0], cur[1], lane));
+                step(1u, fast_decode_tile_rate10<1u, true>(cur[1], cur[2], lane));
+                step(2u, fast_decode_tile_rate10<2u, true>(cur[2], cur[3], lane));
+                step(3u, fast_decode_tile_rate10<3u, true>(cur[3], cur[4], lane));
+                step(4u, fast_decode_tile_rate10<0u, true>(cur[5], cur[6], lane));
+                step(5u, fast_decode_tile_rate10<1u, true>(cur[6], cur[7], lane));
+                step(6u, fast_decode_tile_rate10<2u, true>(cur[7], cur[8], lane));
+                step(7u, fast_decode_tile_rate10<3u, true>(cur[8], cur[9], lane));
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 10u; ++i) cur[i] = nxt[i];
+                }
+                accum_scales(kc, acc0, acc1);
+            }
+        } else if constexpr (kBits == 6u) {
+            using namespace shelf::kernel::exl3_detail::mul24;
+            std::uint32_t cur[12];
+            std::uint32_t nxt[12];
+            #pragma unroll
+            for (std::uint32_t i = 0u; i < 12u; ++i) cur[i] = wp[i * 32u];
+            wp += 384u;
+            for (std::uint32_t kc = kc0; kc < kc1; ++kc) {
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 12u; ++i) nxt[i] = wp[i * 32u];
+                    wp += 384u;
+                }
+                int32x8_t acc0{0, 0, 0, 0, 0, 0, 0, 0};
+                int32x8_t acc1{0, 0, 0, 0, 0, 0, 0, 0};
+                auto step = [&](std::uint32_t s, const int32x2_t b) {
+                    const int32x2_t a0 = load_a0(kc, s);
+                    const int32x2_t a1 = load_a1(kc, s);
+                    acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b, acc0, false);
+                    acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b, acc1, false);
+                };
+                step(0u, fast_decode_tile_rate12<false, true>(cur[0], cur[1], lane));
+                step(1u, fast_decode_tile_rate12<true, true>(cur[1], cur[2], lane));
+                step(2u, fast_decode_tile_rate12<false, true>(cur[3], cur[4], lane));
+                step(3u, fast_decode_tile_rate12<true, true>(cur[4], cur[5], lane));
+                step(4u, fast_decode_tile_rate12<false, true>(cur[6], cur[7], lane));
+                step(5u, fast_decode_tile_rate12<true, true>(cur[7], cur[8], lane));
+                step(6u, fast_decode_tile_rate12<false, true>(cur[9], cur[10], lane));
+                step(7u, fast_decode_tile_rate12<true, true>(cur[10], cur[11], lane));
+                if (kc + 1u < kc1) {
+                    #pragma unroll
+                    for (std::uint32_t i = 0u; i < 12u; ++i) cur[i] = nxt[i];
+                }
+                accum_scales(kc, acc0, acc1);
+            }
+        }
+    }
+
+    const float gs = shelf::quantization::exl3::kExl3Int8GridStep;
+    const std::uint32_t out_col = out_col_base + col;
+    if (m_base0 < rows) {
+        #pragma unroll
+        for (std::uint32_t i = 0u; i < 8u; ++i) {
+            const std::uint32_t m = m_base0 + i;
+            if (m < rows) {
+                out_buf[static_cast<std::size_t>(m) * out_row_stride + out_col] = accf0[i] * gs;
+            }
+        }
+    }
+    if (m_base1 < rows) {
+        #pragma unroll
+        for (std::uint32_t i = 0u; i < 8u; ++i) {
+            const std::uint32_t m = m_base1 + i;
+            if (m < rows) {
+                out_buf[static_cast<std::size_t>(m) * out_row_stride + out_col] = accf1[i] * gs;
+            }
+        }
+    }
+}
+
 template <std::uint32_t kBits>
 __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
     const std::uint32_t* trellis,
@@ -552,11 +763,11 @@ __device__ __forceinline__ void exl3_wmma_wave_m8_packed(
     std::uint32_t kc0,
     std::uint32_t kc1,
     std::uint32_t lane) {
-    exl3_wmma_wave_packed<kBits, 8u>(
+    exl3_wmma_wave_packed<kBits, 8u, 8u>(
         trellis, codes_packed, scales_packed, out_buf, out_row_stride, out_col_base, rows, k, nt, kc0, kc1, lane);
 }
 
-template <std::uint32_t kBits>
+template <std::uint32_t kBits, std::uint32_t kRowStride = 16u>
 __device__ __forceinline__ void exl3_wmma_wave_m16_packed(
     const std::uint32_t* trellis,
     const std::int8_t* codes_packed,
@@ -570,7 +781,7 @@ __device__ __forceinline__ void exl3_wmma_wave_m16_packed(
     std::uint32_t kc0,
     std::uint32_t kc1,
     std::uint32_t lane) {
-    exl3_wmma_wave_packed<kBits, 16u>(
+    exl3_wmma_wave_packed<kBits, 16u, kRowStride>(
         trellis, codes_packed, scales_packed, out_buf, out_row_stride, out_col_base, rows, k, nt, kc0, kc1, lane);
 }
 
