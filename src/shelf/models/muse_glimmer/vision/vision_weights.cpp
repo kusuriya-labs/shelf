@@ -781,13 +781,172 @@ Result<VisionWeightsEstimate> estimate_vision_weights(
     return est;
 }
 
-Result<VisionWeights> load_vision_weights(
+Result<VisionSplitPlan> estimate_vision_weights_split(
+    const std::string& model_dir,
+    const VisionConfig& config) {
+    Status vst = validate_vision_config(config);
+    if (!vst.ok()) return vst;
+
+    VisionShardIndex idx;
+    Status st = build_vision_index(model_dir, idx);
+    if (!st.ok()) return st;
+
+    const std::size_t norm_vec_bytes =
+        align_up_256(static_cast<std::size_t>(config.hidden_size) * sizeof(float));
+    const std::size_t stem_bytes =
+        align_up_256(
+            static_cast<std::size_t>(config.hidden_size) * config.patch_dim_padded() *
+            sizeof(bf16_t)) +
+        align_up_256(
+            static_cast<std::size_t>(config.max_position_embeddings) * config.hidden_size *
+            sizeof(bf16_t)) +
+        2u * norm_vec_bytes;
+
+    struct LayerEstimate {
+        std::size_t bytes = 0u;
+        uint32_t max_fc1_out_padded = 0u;
+        uint32_t max_out_padded = 0u;
+        std::size_t max_exl3_dense_bytes = 0u;
+    };
+    std::vector<LayerEstimate> layers(config.num_hidden_layers);
+    for (uint32_t i = 0u; i < config.num_hidden_layers; ++i) {
+        const std::string bp = "model.vision_tower.layers." + std::to_string(i);
+        VisionWeightsEstimate acc{};
+        acc.max_fc1_out_padded = config.intermediate_size;
+        acc.max_out_padded = std::max(config.hidden_size, config.intermediate_size);
+        std::size_t b = 4u * norm_vec_bytes;
+        for (const char* sub : {".attn.q_proj", ".attn.k_proj", ".attn.v_proj", ".attn.proj"}) {
+            auto lb = estimate_linear_bytes(
+                idx, bp + sub, config.hidden_size, config.hidden_size,
+                /*require_bias=*/true, false, false, acc);
+            if (!lb.ok()) return lb.status();
+            b += lb.value();
+        }
+        uint32_t fc1_out_pad = 0u;
+        auto f1b = estimate_linear_bytes(
+            idx, bp + ".mlp.fc1", config.intermediate_size, config.hidden_size,
+            /*require_bias=*/true, false, true, acc, &fc1_out_pad, nullptr);
+        if (!f1b.ok()) return f1b.status();
+        b += f1b.value();
+        acc.max_fc1_out_padded = std::max(acc.max_fc1_out_padded, fc1_out_pad);
+
+        uint32_t fc2_in_pad = 0u;
+        auto f2b = estimate_linear_bytes(
+            idx, bp + ".mlp.fc2", config.hidden_size, config.intermediate_size,
+            /*require_bias=*/true, true, false, acc, nullptr, &fc2_in_pad);
+        if (!f2b.ok()) return f2b.status();
+        if (fc2_in_pad != fc1_out_pad) {
+            return Status::unsupported(
+                "muse_glimmer vision block fc1 out_padded does not match fc2 in_padded",
+                __FILE__, __LINE__);
+        }
+        b += f2b.value();
+        layers[i] = LayerEstimate{
+            b, acc.max_fc1_out_padded, acc.max_out_padded, acc.max_exl3_dense_bytes};
+    }
+
+    VisionWeightsEstimate tail_acc{};
+    tail_acc.max_fc1_out_padded = config.intermediate_size;
+    tail_acc.max_out_padded = std::max({
+        config.hidden_size,
+        config.intermediate_size,
+        config.out_hidden_size,
+        config.projector_hidden_size,
+        config.text_hidden_size,
+    });
+    std::size_t tail_bytes = 2u * norm_vec_bytes;
+    auto a1b = estimate_linear_bytes(
+        idx, "model.vision_adapter.fc1", config.projector_hidden_size, config.out_hidden_size,
+        /*require_bias=*/false, false, false, tail_acc);
+    if (!a1b.ok()) return a1b.status();
+    tail_bytes += a1b.value();
+
+    auto a2b = estimate_linear_bytes(
+        idx, "model.vision_adapter.fc2", config.projector_hidden_size, config.projector_hidden_size,
+        /*require_bias=*/false, false, false, tail_acc);
+    if (!a2b.ok()) return a2b.status();
+    tail_bytes += a2b.value();
+
+    auto vpb = estimate_linear_bytes(
+        idx, "model.vision_projection", config.text_hidden_size, config.projector_hidden_size,
+        /*require_bias=*/false, false, false, tail_acc);
+    if (!vpb.ok()) return vpb.status();
+    tail_bytes += vpb.value();
+
+    VisionSplitPlan plan{};
+    if (config.num_hidden_layers < 2u) {
+        plan.split_layer = config.num_hidden_layers;
+        plan.stage0 = tail_acc;
+        plan.stage0.weights_arena_bytes = stem_bytes + tail_bytes;
+        for (const auto& le : layers) {
+            plan.stage0.weights_arena_bytes += le.bytes;
+            plan.stage0.max_fc1_out_padded =
+                std::max(plan.stage0.max_fc1_out_padded, le.max_fc1_out_padded);
+            plan.stage0.max_out_padded = std::max(plan.stage0.max_out_padded, le.max_out_padded);
+            plan.stage0.max_exl3_dense_bytes =
+                std::max(plan.stage0.max_exl3_dense_bytes, le.max_exl3_dense_bytes);
+        }
+        return plan;
+    }
+
+    std::size_t total_layer_bytes = 0u;
+    for (const auto& le : layers) total_layer_bytes += le.bytes;
+
+    // Choose split_layer in [1, num_hidden_layers - 1] minimizing max(stage0, stage1) weights.
+    uint32_t best_split = config.num_hidden_layers / 2u;
+    std::size_t best_peak = std::numeric_limits<std::size_t>::max();
+    std::size_t prefix_bytes = 0u;
+    for (uint32_t s = 1u; s < config.num_hidden_layers; ++s) {
+        prefix_bytes += layers[s - 1u].bytes;
+        const std::size_t s0 = stem_bytes + prefix_bytes;
+        const std::size_t s1 = (total_layer_bytes - prefix_bytes) + tail_bytes;
+        const std::size_t peak = std::max(s0, s1);
+        if (peak < best_peak) {
+            best_peak = peak;
+            best_split = s;
+        }
+    }
+
+    plan.split_layer = best_split;
+    plan.stage0.max_fc1_out_padded = config.intermediate_size;
+    plan.stage0.max_out_padded = std::max(config.hidden_size, config.intermediate_size);
+    plan.stage0.weights_arena_bytes = stem_bytes;
+    for (uint32_t i = 0u; i < best_split; ++i) {
+        plan.stage0.weights_arena_bytes += layers[i].bytes;
+        plan.stage0.max_fc1_out_padded =
+            std::max(plan.stage0.max_fc1_out_padded, layers[i].max_fc1_out_padded);
+        plan.stage0.max_out_padded =
+            std::max(plan.stage0.max_out_padded, layers[i].max_out_padded);
+        plan.stage0.max_exl3_dense_bytes =
+            std::max(plan.stage0.max_exl3_dense_bytes, layers[i].max_exl3_dense_bytes);
+    }
+
+    plan.stage1 = tail_acc;
+    plan.stage1.weights_arena_bytes = tail_bytes;
+    for (uint32_t i = best_split; i < config.num_hidden_layers; ++i) {
+        plan.stage1.weights_arena_bytes += layers[i].bytes;
+        plan.stage1.max_fc1_out_padded =
+            std::max(plan.stage1.max_fc1_out_padded, layers[i].max_fc1_out_padded);
+        plan.stage1.max_out_padded =
+            std::max(plan.stage1.max_out_padded, layers[i].max_out_padded);
+        plan.stage1.max_exl3_dense_bytes =
+            std::max(plan.stage1.max_exl3_dense_bytes, layers[i].max_exl3_dense_bytes);
+    }
+    return plan;
+}
+
+Result<VisionWeights> load_vision_weights_stage(
     const std::string& model_dir,
     const VisionConfig& config,
+    const VisionStageSlice& stage,
     gpu::GpuArena& arena,
     hipStream_t stream) {
     Status vst = validate_vision_config(config);
     if (!vst.ok()) return vst;
+    if (stage.layer_begin > stage.layer_end || stage.layer_end > config.num_hidden_layers) {
+        return Status::invalid_argument(
+            "invalid muse_glimmer vision stage layer range", __FILE__, __LINE__);
+    }
 
     VisionShardIndex idx;
     Status st = build_vision_index(model_dir, idx);
@@ -801,8 +960,9 @@ Result<VisionWeights> load_vision_weights(
 
     VisionWeights out{};
     out.config = config;
+    out.stage = stage;
 
-    {
+    if (stage.has_stem) {
         auto pw = load_bf16_matrix_padded_cols(
             idx, "model.vision_tower.patch_embedder.patch_embedding.weight",
             config.hidden_size, config.patch_dim(), config.patch_dim_padded(),
@@ -827,10 +987,10 @@ Result<VisionWeights> load_vision_weights(
         out.ln_pre_b = pre_b.value();
     }
 
-    out.blocks.resize(config.num_hidden_layers);
-    for (uint32_t i = 0u; i < config.num_hidden_layers; ++i) {
+    out.blocks.resize(stage.layer_end - stage.layer_begin);
+    for (uint32_t i = stage.layer_begin; i < stage.layer_end; ++i) {
         const std::string bp = "model.vision_tower.layers." + std::to_string(i);
-        VisionBlockWeights& blk = out.blocks[i];
+        VisionBlockWeights& blk = out.blocks[i - stage.layer_begin];
 
         auto n1w = load_f32_vec(idx, bp + ".norm1.weight", config.hidden_size, arena, stream, staging);
         if (!n1w.ok()) return n1w.status();
@@ -888,7 +1048,7 @@ Result<VisionWeights> load_vision_weights(
         }
     }
 
-    {
+    if (stage.has_tail) {
         auto post_w = load_f32_vec(
             idx, "model.vision_tower.ln_post.weight", config.hidden_size, arena, stream, staging);
         if (!post_w.ok()) return post_w.status();
@@ -922,6 +1082,16 @@ Result<VisionWeights> load_vision_weights(
     sync_guard.active = false;
     out.arena_bytes = arena.used() - arena_before;
     return out;
+}
+
+Result<VisionWeights> load_vision_weights(
+    const std::string& model_dir,
+    const VisionConfig& config,
+    gpu::GpuArena& arena,
+    hipStream_t stream) {
+    return load_vision_weights_stage(
+        model_dir, config, VisionStageSlice{0u, config.num_hidden_layers, true, true},
+        arena, stream);
 }
 
 }  // namespace shelf::models::muse_glimmer::vision

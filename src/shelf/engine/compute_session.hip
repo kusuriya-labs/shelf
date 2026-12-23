@@ -889,13 +889,20 @@ Status ComputeSession::initialize_tensor_parallel() {
     const bool tp_vision_requested = state.borrowed_model_ == nullptr &&
         state.config_.enable_vision;
     if (tp_vision_requested) {
-        auto vision_plan = models::VisionEncoderSession::plan_reserve(state.config_.model_dir);
+        auto vision_plan = models::VisionEncoderSession::plan_reserve(
+            state.config_.model_dir, 0u, models::VisionEncoderSession::kDefaultChunkMaxPatches,
+            state.config_.tp);
         if (!vision_plan.ok()) return vision_plan.status();
         tp_config.enable_vision = vision_plan.value().enabled;
         state.vision_available_ = tp_config.enable_vision;
         state.vision_uses_mrope_ = vision_plan.value().uses_mrope;
         vision_hidden_size = vision_plan.value().out_hidden_size;
-        if (!state.config_.vision_cpu) tp_config.vision_reserve_bytes = vision_plan.value().reserve_bytes;
+        if (!state.config_.vision_cpu) {
+            tp_config.vision_reserve_bytes = vision_plan.value().rank_reserve_bytes.empty()
+                ? vision_plan.value().reserve_bytes
+                : vision_plan.value().rank_reserve_bytes[0];
+            tp_config.vision_reserve_bytes_per_rank = vision_plan.value().rank_reserve_bytes;
+        }
     }
     tp_config.model_dir = state.config_.model_dir;
     tp_config.devices = state.config_.devices;
@@ -1031,12 +1038,16 @@ Status ComputeSession::initialize_tensor_parallel() {
         return Status::unsupported("vision output width differs from text hidden size", __FILE__, __LINE__);
     }
     if (tp_config.enable_vision && !state.config_.vision_cpu) {
-        auto device_scope = shelf::gpu::ScopedDevice::create(rank0.device_id());
-        if (!device_scope.ok()) return device_scope.status();
+        std::vector<models::VisionRankTarget> vision_ranks;
+        vision_ranks.reserve(static_cast<std::size_t>(state.tp_coordinator_->tp_size()));
+        for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
+            runtime::TpRankRuntime& rr = state.tp_coordinator_->rank(static_cast<std::size_t>(r));
+            vision_ranks.push_back(models::VisionRankTarget{
+                rr.device_id(), &rr.arena(), rr.stream()});
+        }
         const auto v_t0 = std::chrono::steady_clock::now();
-        auto venc_res = models::VisionEncoderSession::create(
-            state.config_.model_dir, rank0.arena(), rank0.stream(),
-            rank0.geometry().hidden_size);
+        auto venc_res = models::VisionEncoderSession::create_for_ranks(
+            state.config_.model_dir, vision_ranks, rank0.geometry().hidden_size);
         if (!venc_res.ok()) return venc_res.status();
         state.vision_encoder_ = venc_res.release();
         if (state.batcher_ != nullptr) {
@@ -1053,12 +1064,25 @@ Status ComputeSession::initialize_tensor_parallel() {
         }
         const auto v_t1 = std::chrono::steady_clock::now();
         const double v_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
-        fprintf(stderr,
-                "VISION_GPU_READY rank=0 weights_mib=%.2f workspace_mib=%.2f total_mib=%.2f load_ms=%.1f\n",
-                static_cast<double>(state.vision_encoder_->weights_arena_bytes()) / (1024.0 * 1024.0),
-                static_cast<double>(state.vision_encoder_->workspace_arena_bytes()) / (1024.0 * 1024.0),
-                static_cast<double>(state.vision_encoder_->total_arena_bytes()) / (1024.0 * 1024.0),
-                v_ms);
+        if (state.vision_encoder_->is_pipelined()) {
+            fprintf(stderr,
+                    "VISION_GPU_READY pp=2 split_layer=%u rank0_mib=%.2f rank1_mib=%.2f "
+                    "weights_mib=%.2f workspace_mib=%.2f total_mib=%.2f load_ms=%.1f\n",
+                    state.vision_encoder_->pipeline_split_layer(),
+                    static_cast<double>(state.vision_encoder_->stage_arena_bytes(0u)) / (1024.0 * 1024.0),
+                    static_cast<double>(state.vision_encoder_->stage_arena_bytes(1u)) / (1024.0 * 1024.0),
+                    static_cast<double>(state.vision_encoder_->weights_arena_bytes()) / (1024.0 * 1024.0),
+                    static_cast<double>(state.vision_encoder_->workspace_arena_bytes()) / (1024.0 * 1024.0),
+                    static_cast<double>(state.vision_encoder_->total_arena_bytes()) / (1024.0 * 1024.0),
+                    v_ms);
+        } else {
+            fprintf(stderr,
+                    "VISION_GPU_READY rank=0 weights_mib=%.2f workspace_mib=%.2f total_mib=%.2f load_ms=%.1f\n",
+                    static_cast<double>(state.vision_encoder_->weights_arena_bytes()) / (1024.0 * 1024.0),
+                    static_cast<double>(state.vision_encoder_->workspace_arena_bytes()) / (1024.0 * 1024.0),
+                    static_cast<double>(state.vision_encoder_->total_arena_bytes()) / (1024.0 * 1024.0),
+                    v_ms);
+        }
         fflush(stderr);
     }
 
@@ -1139,6 +1163,18 @@ Status ComputeSession::initialize_parallel_requests() {
         state.executor(), state.slot_pool(), state.gdn_pool(), state.kv_pool(), batcher_config,
         state.stream());
     state.batcher_->set_tp_batch_hook(state.tp_coordinator_);
+    if (state.vision_encoder_ != nullptr) {
+        models::VisionEncoderSession* enc = state.vision_encoder_.get();
+        state.batcher_->set_vision_encoder(
+            [enc](const bf16_t* pixel_values_host, uint32_t num_patches,
+                  const uint32_t* grid_thw_host, uint32_t num_images,
+                  bf16_t* out_embeds_dev, uint32_t out_embed_rows,
+                  hipStream_t stream, double* encode_ms_out) -> Status {
+                return enc->encode(
+                    pixel_values_host, num_patches, grid_thw_host, num_images,
+                    out_embeds_dev, out_embed_rows, stream, encode_ms_out);
+            });
+    }
     if (state.config_.ngram.enabled && !state.config_.draft_config_ready && !state.config_.mtp) {
         std::vector<runtime::NgramVerifyRankBinding> rank_bindings;
         rank_bindings.reserve(static_cast<std::size_t>(state.tp_coordinator_->tp_size()));

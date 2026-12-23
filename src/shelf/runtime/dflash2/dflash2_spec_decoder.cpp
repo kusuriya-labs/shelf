@@ -1070,22 +1070,37 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
             }
         }
         std::vector<uint32_t> local_rows;
-        struct ScopedMmRows {
-            uint32_t* ptr = nullptr;
-            hipStream_t stream = nullptr;
-            ~ScopedMmRows() {
-                if (ptr != nullptr) {
-                    (void)hipStreamSynchronize(stream);
-                    (void)hipFree(ptr);
+        struct ScopedRankMmRows {
+            struct Entry {
+                int device = -1;
+                hipStream_t stream = nullptr;
+                uint32_t* ptr = nullptr;
+            };
+            std::vector<Entry> entries;
+            ~ScopedRankMmRows() {
+                int prev_dev = -1;
+                const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+                for (const Entry& e : entries) {
+                    if (e.ptr != nullptr) {
+                        if (e.device >= 0) (void)hipSetDevice(e.device);
+                        if (e.stream != nullptr) (void)hipStreamSynchronize(e.stream);
+                        (void)hipFree(e.ptr);
+                    }
                 }
+                if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
             }
-        } mm_rows_guard{nullptr, decoder.stream};
+        } mm_rows_guard;
         if (mm_prefill != nullptr && mm_prefill->num_embeds > 0u) {
             if (mm_prefill->embed_positions == nullptr ||
                 mm_prefill->embeds_dev == nullptr ||
                 mm_prefill->hidden_size == 0u) {
                 return Status::invalid_argument(
                     "dflash2_spec_prefill: incomplete multimodal prefill state",
+                    __FILE__, __LINE__);
+            }
+            if (poptions.size() > 1u && mm_prefill->tp_embeds_dev.size() + 1u < poptions.size()) {
+                return Status::invalid_argument(
+                    "dflash2_spec_prefill: missing TP multimodal embeddings",
                     __FILE__, __LINE__);
             }
             const uint32_t chunk_end = offset + n;
@@ -1095,35 +1110,65 @@ Result<DFlash2PrefillOutput> dflash2_spec_prefill(
             const uint32_t* it_last = std::lower_bound(it_first, pos_end, chunk_end);
             const uint32_t count = static_cast<uint32_t>(it_last - it_first);
             if (count > 0u) {
+                const Status rel = decoder.tp_hook != nullptr
+                    ? decoder.tp_hook->release_resident_decode()
+                    : (decoder.target != nullptr
+                           ? decoder.target->release_resident_decode()
+                           : Status::make_ok());
+                if (!rel.ok()) return rel;
                 const uint32_t first_idx = static_cast<uint32_t>(it_first - pos_begin);
                 local_rows.resize(count);
                 for (uint32_t k = 0u; k < count; ++k) {
                     local_rows[k] = it_first[k] - offset;
                 }
                 const std::size_t row_bytes = static_cast<std::size_t>(count) * sizeof(uint32_t);
-                hipError_t herr = hipMalloc(reinterpret_cast<void**>(&mm_rows_guard.ptr), row_bytes);
-                if (herr != hipSuccess) {
-                    return Status::hip_error(
-                        "dflash2_spec_prefill mm_rows alloc", hipGetErrorString(herr),
-                        __FILE__, __LINE__);
+                int prev_dev = -1;
+                const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+                mm_rows_guard.entries.reserve(poptions.size());
+                for (std::size_t r = 0u; r < poptions.size(); ++r) {
+                    const int rdev = decoder.gdn_ranks[r].device;
+                    const hipStream_t rstream = decoder.gdn_ranks[r].stream != nullptr
+                        ? decoder.gdn_ranks[r].stream
+                        : decoder.stream;
+                    if (rdev >= 0) {
+                        const hipError_t sd = hipSetDevice(rdev);
+                        if (sd != hipSuccess) {
+                            if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
+                            return Status::hip_error(
+                                "dflash2_spec_prefill set device", hipGetErrorString(sd),
+                                __FILE__, __LINE__);
+                        }
+                    }
+                    uint32_t* rows_dev = nullptr;
+                    hipError_t herr = hipMalloc(reinterpret_cast<void**>(&rows_dev), row_bytes);
+                    if (herr != hipSuccess) {
+                        if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
+                        return Status::hip_error(
+                            "dflash2_spec_prefill mm_rows alloc", hipGetErrorString(herr),
+                            __FILE__, __LINE__);
+                    }
+                    mm_rows_guard.entries.push_back(ScopedRankMmRows::Entry{rdev, rstream, rows_dev});
+                    herr = hipMemcpyAsync(
+                        rows_dev, local_rows.data(), row_bytes,
+                        hipMemcpyHostToDevice, rstream);
+                    if (herr != hipSuccess) {
+                        if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
+                        return Status::hip_error(
+                            "dflash2_spec_prefill mm_rows upload", hipGetErrorString(herr),
+                            __FILE__, __LINE__);
+                    }
+                    const bf16_t* rank_base = (r == 0u)
+                        ? mm_prefill->embeds_dev
+                        : mm_prefill->tp_embeds_dev[r - 1u];
+                    const bf16_t* slice_embeds =
+                        rank_base +
+                        static_cast<std::size_t>(first_idx) * mm_prefill->hidden_size;
+                    poptions[r].mm_embeds = slice_embeds;
+                    poptions[r].mm_embed_rows = rows_dev;
+                    poptions[r].mm_embed_count = count;
+                    poptions[r].mm_embed_hidden = mm_prefill->hidden_size;
                 }
-                herr = hipMemcpyAsync(
-                    mm_rows_guard.ptr, local_rows.data(), row_bytes,
-                    hipMemcpyHostToDevice, decoder.stream);
-                if (herr != hipSuccess) {
-                    return Status::hip_error(
-                        "dflash2_spec_prefill mm_rows upload", hipGetErrorString(herr),
-                        __FILE__, __LINE__);
-                }
-                const bf16_t* slice_embeds =
-                    mm_prefill->embeds_dev +
-                    static_cast<std::size_t>(first_idx) * mm_prefill->hidden_size;
-                for (auto& opt : poptions) {
-                    opt.mm_embeds = slice_embeds;
-                    opt.mm_embed_rows = mm_rows_guard.ptr;
-                    opt.mm_embed_count = count;
-                    opt.mm_embed_hidden = mm_prefill->hidden_size;
-                }
+                if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
             }
         }
         struct TimingEvents {

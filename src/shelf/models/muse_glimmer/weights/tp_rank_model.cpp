@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/weights/tp_rank_model.h>
 
+#include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/weights/model_weights.h>
@@ -115,6 +116,45 @@ public:
         const ::shelf::runtime::ExecutorConfig& config) const override {
         return ::shelf::muse_glimmer::build_model_definition(
             model_.config, model_.weights, config, exl3_linear_shape());
+    }
+
+    std::size_t kv_aux_bytes_per_page(
+        ::shelf::kernel::KVCacheDType dtype, std::uint32_t) const noexcept override {
+        const auto& cfg = model_.config;
+        if (!muse_glimmer_sparse_env_enabled() ||
+            cfg.head_dim != 128u ||
+            (dtype != ::shelf::kernel::KVCacheDType::ROTG4 &&
+             dtype != ::shelf::kernel::KVCacheDType::BF16)) {
+            return 0u;
+        }
+        std::uint32_t num_global = 0u;
+        for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+            if (!cfg.is_sliding(i)) ++num_global;
+        }
+        return static_cast<std::size_t>(num_global) * context_.local_key_value_heads *
+               (2u * cfg.head_dim * sizeof(std::uint8_t));
+    }
+
+    std::size_t kv_aux_fixed_bytes(
+        ::shelf::kernel::KVCacheDType dtype, std::uint32_t max_logical_pages,
+        std::uint32_t max_batch_rows) const noexcept override {
+        const auto& cfg = model_.config;
+        if (!muse_glimmer_sparse_env_enabled() ||
+            cfg.head_dim != 128u ||
+            (dtype != ::shelf::kernel::KVCacheDType::ROTG4 &&
+             dtype != ::shelf::kernel::KVCacheDType::BF16)) {
+            return 0u;
+        }
+        std::uint32_t num_global = 0u;
+        for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+            if (!cfg.is_sliding(i)) ++num_global;
+        }
+        return MuseGlimmerSparseState::required_bytes(
+            num_global, 0u, max_logical_pages,
+            context_.local_attention_heads,
+            context_.local_key_value_heads,
+            static_cast<std::uint32_t>(cfg.head_dim),
+            max_batch_rows) + 4096u;
     }
 
     const MuseGlimmerModel* muse_glimmer_model() const override { return &model_; }

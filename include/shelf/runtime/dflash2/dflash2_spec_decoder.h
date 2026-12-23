@@ -268,6 +268,7 @@ struct DFlash2MultimodalPrefill {
     uint32_t num_embeds = 0u;
     uint32_t hidden_size = 0u;
     const bf16_t* embeds_dev = nullptr;
+    std::vector<const bf16_t*> tp_embeds_dev;
 };
 
 Result<DFlash2PrefillOutput> dflash2_spec_prefill(

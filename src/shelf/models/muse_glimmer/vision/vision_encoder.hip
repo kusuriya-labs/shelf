@@ -1,5 +1,6 @@
 #include "shelf/models/muse_glimmer/vision/vision_encoder.h"
 
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/optimized/linear/bf16.h>
 #include <shelf/kernels/optimized/linear/config.h>
@@ -608,6 +609,7 @@ struct WorkspaceSizing {
     std::size_t hidden_bytes = 0u;
     std::size_t normed_bytes = 0u;
     std::size_t work_a_bytes = 0u;
+    std::size_t output_bytes = 0u;
     std::size_t dense_bytes = 0u;
     std::size_t codes_bytes = 0u;
     std::size_t scales_bytes = 0u;
@@ -629,7 +631,10 @@ WorkspaceSizing compute_workspace_sizing_from_bounds(
     uint32_t max_patches,
     uint32_t fc1_out_pad,
     uint32_t max_out_pad,
-    std::size_t max_dense) {
+    std::size_t max_dense,
+    bool include_stem = true,
+    bool include_tail = true,
+    bool include_output_buf = false) {
     const uint32_t h = cfg.hidden_size;
     const uint32_t m2 = cfg.merge_size * cfg.merge_size;
     const uint32_t max_merged = std::max(1u, max_patches / m2);
@@ -637,8 +642,10 @@ WorkspaceSizing compute_workspace_sizing_from_bounds(
     const uint32_t max_block_k = std::max(h, fc1_out_pad);
 
     WorkspaceSizing s{};
-    s.pixel_bytes = align_up(
-        static_cast<std::size_t>(max_patches) * cfg.patch_dim_padded() * sizeof(bf16_t), 256u);
+    if (include_stem) {
+        s.pixel_bytes = align_up(
+            static_cast<std::size_t>(max_patches) * cfg.patch_dim_padded() * sizeof(bf16_t), 256u);
+    }
     s.hidden_bytes = align_up(
         static_cast<std::size_t>(max_patches) * h * sizeof(bf16_t), 256u);
     s.normed_bytes = align_up(
@@ -647,23 +654,35 @@ WorkspaceSizing compute_workspace_sizing_from_bounds(
     const std::size_t qkv_slice_elems = align_up(static_cast<std::size_t>(max_patches) * h, 128u);
     const std::size_t adapter_slice_elems =
         align_up(static_cast<std::size_t>(max_merged) * cfg.projector_hidden_size, 128u);
-    const std::size_t work_a_elems = std::max<std::size_t>({
+    std::size_t work_a_elems = std::max<std::size_t>(
         3u * qkv_slice_elems,
-        2u * adapter_slice_elems,
-        static_cast<std::size_t>(max_patches) * fc1_out_pad,
+        static_cast<std::size_t>(max_patches) * fc1_out_pad);
+    if (include_stem) {
         // projected_f32 uses 2 bf16 slots per float element
-        2u * static_cast<std::size_t>(max_patches) * h,
-    });
+        work_a_elems = std::max<std::size_t>(
+            work_a_elems, 2u * static_cast<std::size_t>(max_patches) * h);
+    }
+    if (include_tail) {
+        work_a_elems = std::max<std::size_t>(work_a_elems, 2u * adapter_slice_elems);
+    }
     s.work_a_bytes = align_up(work_a_elems * sizeof(bf16_t), 256u);
+    if (include_output_buf) {
+        s.output_bytes = align_up(
+            static_cast<std::size_t>(max_merged) * cfg.text_hidden_size * sizeof(bf16_t), 256u);
+    }
 
     s.dense_bytes = align_up(std::max<std::size_t>(max_dense, 256u), 256u);
-    const std::size_t codes_needed = std::max(
-        static_cast<std::size_t>(max_patches) * max_block_k,
-        static_cast<std::size_t>(max_merged) * max_proj_k);
+    const std::size_t codes_needed = include_tail
+        ? std::max(
+              static_cast<std::size_t>(max_patches) * max_block_k,
+              static_cast<std::size_t>(max_merged) * max_proj_k)
+        : static_cast<std::size_t>(max_patches) * max_block_k;
     s.codes_bytes = align_up(codes_needed, 256u);
-    const std::size_t scales_needed = std::max(
-        static_cast<std::size_t>(max_patches) * std::max<std::size_t>(1u, max_block_k / 128u),
-        static_cast<std::size_t>(max_merged) * std::max<std::size_t>(1u, max_proj_k / 128u));
+    const std::size_t scales_needed = include_tail
+        ? std::max(
+              static_cast<std::size_t>(max_patches) * std::max<std::size_t>(1u, max_block_k / 128u),
+              static_cast<std::size_t>(max_merged) * std::max<std::size_t>(1u, max_proj_k / 128u))
+        : static_cast<std::size_t>(max_patches) * std::max<std::size_t>(1u, max_block_k / 128u);
     s.scales_bytes = align_up(scales_needed * sizeof(float), 256u);
     const uint32_t ctl_words = std::max<uint32_t>(256u, ((max_out_pad + 127u) / 128u) * 3u);
     s.ctl_bytes = align_up(static_cast<std::size_t>(ctl_words) * sizeof(uint32_t), 256u);
@@ -671,12 +690,16 @@ WorkspaceSizing compute_workspace_sizing_from_bounds(
     const uint32_t half_d = cfg.head_dim() >> 1u;
     s.cos_sin_bytes = align_up(
         2u * static_cast<std::size_t>(max_patches) * half_d * sizeof(float), 256u);
-    s.pos_idx_bytes = align_up(
-        4u * static_cast<std::size_t>(max_patches) * sizeof(int32_t), 256u);
-    s.pos_w_bytes = align_up(
-        4u * static_cast<std::size_t>(max_patches) * sizeof(float), 256u);
-    s.sp_perm_bytes = align_up(static_cast<std::size_t>(max_patches) * sizeof(int32_t), 256u);
-    s.ds_sp_idx_bytes = align_up(static_cast<std::size_t>(max_patches) * sizeof(int32_t), 256u);
+    if (include_stem) {
+        s.pos_idx_bytes = align_up(
+            4u * static_cast<std::size_t>(max_patches) * sizeof(int32_t), 256u);
+        s.pos_w_bytes = align_up(
+            4u * static_cast<std::size_t>(max_patches) * sizeof(float), 256u);
+        s.sp_perm_bytes = align_up(static_cast<std::size_t>(max_patches) * sizeof(int32_t), 256u);
+    }
+    if (include_tail) {
+        s.ds_sp_idx_bytes = align_up(static_cast<std::size_t>(max_patches) * sizeof(int32_t), 256u);
+    }
 
     if (m2 == 1u) {
         s.max_window_blocks = std::max<uint32_t>(max_patches + 128u, 512u);
@@ -691,6 +714,7 @@ WorkspaceSizing compute_workspace_sizing_from_bounds(
         align_up(4u * static_cast<std::size_t>(s.max_full_blocks) * sizeof(uint32_t), 256u);
 
     s.total_bytes = s.pixel_bytes + s.hidden_bytes + s.normed_bytes + s.work_a_bytes +
+                    s.output_bytes +
                     s.dense_bytes + s.codes_bytes + s.scales_bytes + s.ctl_bytes +
                     s.cos_sin_bytes + s.pos_idx_bytes + s.pos_w_bytes +
                     s.sp_perm_bytes + s.ds_sp_idx_bytes +
@@ -698,16 +722,21 @@ WorkspaceSizing compute_workspace_sizing_from_bounds(
     return s;
 }
 
-WorkspaceSizing compute_workspace_sizing(const VisionWeights& weights, uint32_t max_patches) {
+WorkspaceSizing compute_workspace_sizing(
+    const VisionWeights& weights,
+    uint32_t max_patches,
+    bool include_output_buf = false) {
     const VisionConfig& cfg = weights.config;
     uint32_t fc1_out_pad = cfg.intermediate_size;
-    uint32_t max_out_pad = std::max({
-        cfg.hidden_size,
-        cfg.intermediate_size,
-        cfg.out_hidden_size,
-        cfg.projector_hidden_size,
-        cfg.text_hidden_size,
-    });
+    uint32_t max_out_pad = weights.stage.has_tail
+        ? std::max({
+              cfg.hidden_size,
+              cfg.intermediate_size,
+              cfg.out_hidden_size,
+              cfg.projector_hidden_size,
+              cfg.text_hidden_size,
+          })
+        : std::max(cfg.hidden_size, cfg.intermediate_size);
     std::size_t max_dense = 0u;
     auto consider_lin = [&](const VisionLinearWeights& lin) {
         max_out_pad = std::max(max_out_pad, lin.out_padded);
@@ -725,11 +754,14 @@ WorkspaceSizing compute_workspace_sizing(const VisionWeights& weights, uint32_t 
         consider_lin(blk.fc1);
         consider_lin(blk.fc2);
     }
-    consider_lin(weights.adapter_fc1);
-    consider_lin(weights.adapter_fc2);
-    consider_lin(weights.vision_projection);
+    if (weights.stage.has_tail) {
+        consider_lin(weights.adapter_fc1);
+        consider_lin(weights.adapter_fc2);
+        consider_lin(weights.vision_projection);
+    }
     return compute_workspace_sizing_from_bounds(
-        cfg, max_patches, fc1_out_pad, max_out_pad, max_dense);
+        cfg, max_patches, fc1_out_pad, max_out_pad, max_dense,
+        weights.stage.has_stem, weights.stage.has_tail, include_output_buf);
 }
 
 VisionWorkspace slice_workspace(uint8_t* base, const WorkspaceSizing& s, uint32_t max_patches) {
@@ -741,6 +773,7 @@ VisionWorkspace slice_workspace(uint8_t* base, const WorkspaceSizing& s, uint32_
 
     std::size_t off = 0u;
     auto take = [&](std::size_t bytes) -> uint8_t* {
+        if (bytes == 0u) return nullptr;
         uint8_t* ptr = base + off;
         off += bytes;
         return ptr;
@@ -749,6 +782,7 @@ VisionWorkspace slice_workspace(uint8_t* base, const WorkspaceSizing& s, uint32_
     ws.hidden = reinterpret_cast<bf16_t*>(take(s.hidden_bytes));
     ws.normed = reinterpret_cast<bf16_t*>(take(s.normed_bytes));
     ws.work_a = reinterpret_cast<bf16_t*>(take(s.work_a_bytes));
+    ws.output_buf = reinterpret_cast<bf16_t*>(take(s.output_bytes));
     ws.exl3_dense = reinterpret_cast<int8_t*>(take(s.dense_bytes));
     ws.exl3_codes = reinterpret_cast<int8_t*>(take(s.codes_bytes));
     ws.exl3_scales = reinterpret_cast<float*>(take(s.scales_bytes));
@@ -761,6 +795,175 @@ VisionWorkspace slice_workspace(uint8_t* base, const WorkspaceSizing& s, uint32_
     ws.window_attn_blocks = reinterpret_cast<uint32_t*>(take(s.window_attn_blocks_bytes));
     ws.full_attn_blocks = reinterpret_cast<uint32_t*>(take(s.full_attn_blocks_bytes));
     return ws;
+}
+
+Status copy_between_devices(
+    void* dst, int dst_dev, const void* src, int src_dev,
+    std::size_t bytes, hipStream_t dst_stream) {
+    if (bytes == 0u) return Status::make_ok();
+    if (dst_dev == src_dev) {
+        auto scope = gpu::ScopedDevice::create(dst_dev);
+        if (!scope.ok()) return scope.status();
+        const hipError_t herr = hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, dst_stream);
+        if (herr != hipSuccess) {
+            return Status::hip_error(
+                "muse_glimmer vision D2D copy", hipGetErrorString(herr), __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+    const hipError_t peer_err = hipMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, dst_stream);
+    if (peer_err == hipSuccess) {
+        return Status::make_ok();
+    }
+    // Clear sticky peer error and fall back to host-staged copy.
+    (void)hipGetLastError();
+    std::vector<uint8_t> staging(bytes);
+    {
+        auto src_scope = gpu::ScopedDevice::create(src_dev);
+        if (!src_scope.ok()) return src_scope.status();
+        const hipError_t d2h = hipMemcpy(staging.data(), src, bytes, hipMemcpyDeviceToHost);
+        if (d2h != hipSuccess) {
+            return Status::hip_error(
+                "muse_glimmer vision stage D2H", hipGetErrorString(d2h), __FILE__, __LINE__);
+        }
+    }
+    {
+        auto dst_scope = gpu::ScopedDevice::create(dst_dev);
+        if (!dst_scope.ok()) return dst_scope.status();
+        const hipError_t h2d = hipMemcpy(dst, staging.data(), bytes, hipMemcpyHostToDevice);
+        if (h2d != hipSuccess) {
+            return Status::hip_error(
+                "muse_glimmer vision stage H2D", hipGetErrorString(h2d), __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
+Status run_vit_blocks(
+    const VisionWeights& weights,
+    const VisionWorkspace& ws,
+    uint32_t chunk_patches,
+    uint32_t num_window_blocks,
+    uint32_t num_full_blocks,
+    hipStream_t stream) {
+    const VisionConfig& cfg = weights.config;
+    const uint32_t h_dim = cfg.hidden_size;
+    const uint32_t head_dim = cfg.head_dim();
+    const uint32_t half_d = head_dim >> 1u;
+    const float* cos_dev = ws.cos_sin;
+    const float* sin_dev = ws.cos_sin + static_cast<std::size_t>(chunk_patches) * half_d;
+
+    const std::size_t qkv_slice_elems = align_up(static_cast<std::size_t>(chunk_patches) * h_dim, 128u);
+    bf16_t* const q_buf = ws.work_a;
+    bf16_t* const k_buf = ws.work_a + qkv_slice_elems;
+    bf16_t* const v_buf = ws.work_a + 2u * qkv_slice_elems;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    for (uint32_t local_i = 0u; local_i < weights.blocks.size(); ++local_i) {
+        const uint32_t global_i = weights.stage.layer_begin + local_i;
+        const VisionBlockWeights& blk = weights.blocks[local_i];
+
+        muse_vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
+            ws.hidden, blk.norm1_w, blk.norm1_b, ws.normed, h_dim, cfg.layer_norm_eps);
+
+        Status st = run_vision_linear(blk.q_proj, ws.normed, q_buf, chunk_patches, ws, stream);
+        if (!st.ok()) return st;
+        st = run_vision_linear(blk.k_proj, ws.normed, k_buf, chunk_patches, ws, stream);
+        if (!st.ok()) return st;
+        st = run_vision_linear(blk.v_proj, ws.normed, v_buf, chunk_patches, ws, stream);
+        if (!st.ok()) return st;
+
+        muse_vision_qkv_bias_rope_kernel<<<dim3(chunk_patches, cfg.num_attention_heads), 64, 0, stream>>>(
+            q_buf, k_buf, v_buf,
+            blk.q_proj.bias, blk.k_proj.bias, blk.v_proj.bias,
+            cos_dev, sin_dev, h_dim, head_dim);
+
+        const bool is_full = cfg.is_full_attention[global_i] != 0u;
+        const uint32_t* attn_descs = is_full ? ws.full_attn_blocks : ws.window_attn_blocks;
+        const uint32_t num_blocks = is_full ? num_full_blocks : num_window_blocks;
+        muse_vision_flash_attn_kernel<<<dim3(cfg.num_attention_heads, num_blocks), 128, 0, stream>>>(
+            q_buf, k_buf, v_buf, ws.normed,
+            attn_descs, h_dim, head_dim, attn_scale);
+
+        st = run_vision_linear(blk.proj, ws.normed, ws.work_a, chunk_patches, ws, stream);
+        if (!st.ok()) return st;
+        muse_vision_add_bias_residual_kernel<<<chunk_patches, 256, 0, stream>>>(
+            ws.hidden, ws.work_a, blk.proj.bias, h_dim);
+
+        muse_vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
+            ws.hidden, blk.norm2_w, blk.norm2_b, ws.normed, h_dim, cfg.layer_norm_eps);
+
+        st = run_vision_linear(blk.fc1, ws.normed, ws.work_a, chunk_patches, ws, stream);
+        if (!st.ok()) return st;
+
+        muse_vision_bias_gelu_exact_pad_kernel<<<chunk_patches, 256, 0, stream>>>(
+            ws.work_a, blk.fc1.bias, cfg.intermediate_size, blk.fc1.out_padded);
+
+        st = run_vision_linear(blk.fc2, ws.work_a, ws.normed, chunk_patches, ws, stream);
+        if (!st.ok()) return st;
+        muse_vision_add_bias_residual_kernel<<<chunk_patches, 256, 0, stream>>>(
+            ws.hidden, ws.normed, blk.fc2.bias, h_dim);
+
+        if (hipError_t err = hipGetLastError(); err != hipSuccess) {
+            return Status::hip_error(
+                "muse_glimmer vision block kernel", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
+Status run_vit_tail(
+    const VisionWeights& weights,
+    const VisionWorkspace& ws,
+    uint32_t chunk_patches,
+    bf16_t* out_dev,
+    hipStream_t stream) {
+    const VisionConfig& cfg = weights.config;
+    const uint32_t h_dim = cfg.hidden_size;
+    const uint32_t m2 = cfg.merge_size * cfg.merge_size;
+
+    // 5. ln_post (token-wise, commutes with inv_perm) -> ws.normed
+    muse_vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
+        ws.hidden, weights.ln_post_w, weights.ln_post_b, ws.normed, h_dim, cfg.layer_norm_eps);
+
+    // 6. Fused inverse window permutation + pixel-shuffle downsample -> ws.hidden [merged_rows, out_hidden_size]
+    const uint32_t merged_rows = chunk_patches / m2;
+    muse_vision_pixel_shuffle_kernel<<<merged_rows, 256, 0, stream>>>(
+        ws.normed, ws.ds_sp_idx, ws.hidden, h_dim, m2);
+
+    // 7. vision_adapter (fc1 -> gelu -> fc2 -> gelu) + vision_projection -> out_dev
+    const std::size_t adapter_slice_elems =
+        align_up(static_cast<std::size_t>(merged_rows) * cfg.projector_hidden_size, 128u);
+    bf16_t* const adapter_h1 = ws.work_a;
+    bf16_t* const adapter_h2 = ws.work_a + adapter_slice_elems;
+
+    Status st = run_vision_linear(weights.adapter_fc1, ws.hidden, adapter_h1, merged_rows, ws, stream);
+    if (!st.ok()) return st;
+    muse_vision_gelu_exact_inplace_kernel<<<merged_rows, 256, 0, stream>>>(
+        adapter_h1, cfg.projector_hidden_size);
+
+    st = run_vision_linear(weights.adapter_fc2, adapter_h1, adapter_h2, merged_rows, ws, stream);
+    if (!st.ok()) return st;
+    muse_vision_gelu_exact_inplace_kernel<<<merged_rows, 256, 0, stream>>>(
+        adapter_h2, cfg.projector_hidden_size);
+
+    if (weights.vision_projection.out_padded != cfg.text_hidden_size) {
+        return Status::unsupported(
+            "muse_glimmer vision_projection padded out_dim mismatch", __FILE__, __LINE__);
+    }
+    st = run_vision_linear(
+        weights.vision_projection, adapter_h2, out_dev, merged_rows, ws, stream);
+    if (!st.ok()) return st;
+
+    // 8. perception_emb_norm (scaleless RMSNorm, eps = text_config.rms_norm_eps)
+    muse_vision_rmsnorm_inplace_kernel<<<merged_rows, 256, 0, stream>>>(
+        out_dev, cfg.text_hidden_size, cfg.text_rms_norm_eps);
+
+    if (hipError_t err = hipGetLastError(); err != hipSuccess) {
+        return Status::hip_error(
+            "muse_glimmer vision projector kernel", hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
 }
 
 struct ScopedStreamSync {
@@ -789,6 +992,44 @@ Result<std::size_t> VisionEncoder::estimate_total_arena_bytes(
     return est.weights_arena_bytes + align_up(ws.total_bytes, 256u) + kReserveCushion;
 }
 
+Result<VisionPipelineEstimate> VisionEncoder::estimate_pipeline_arena_bytes(
+    const std::string& model_dir,
+    const VisionConfig& config,
+    uint32_t chunk_max_patches) {
+    auto split_res = estimate_vision_weights_split(model_dir, config);
+    if (!split_res.ok()) return split_res.status();
+    const VisionSplitPlan& sp = split_res.value();
+    constexpr std::size_t kReserveCushion = 1024u * 1024u;
+
+    VisionPipelineEstimate out{};
+    out.split_layer = sp.split_layer;
+    if (config.num_hidden_layers < 2u || sp.split_layer == 0u ||
+        sp.split_layer >= config.num_hidden_layers) {
+        const WorkspaceSizing ws = compute_workspace_sizing_from_bounds(
+            config, chunk_max_patches, sp.stage0.max_fc1_out_padded,
+            sp.stage0.max_out_padded, sp.stage0.max_exl3_dense_bytes,
+            /*include_stem=*/true, /*include_tail=*/true, /*include_output_buf=*/false);
+        out.stage0_arena_bytes =
+            sp.stage0.weights_arena_bytes + align_up(ws.total_bytes, 256u) + kReserveCushion;
+        out.stage1_arena_bytes = 0u;
+        return out;
+    }
+
+    const WorkspaceSizing ws0 = compute_workspace_sizing_from_bounds(
+        config, chunk_max_patches, sp.stage0.max_fc1_out_padded,
+        sp.stage0.max_out_padded, sp.stage0.max_exl3_dense_bytes,
+        /*include_stem=*/true, /*include_tail=*/false, /*include_output_buf=*/false);
+    const WorkspaceSizing ws1 = compute_workspace_sizing_from_bounds(
+        config, chunk_max_patches, sp.stage1.max_fc1_out_padded,
+        sp.stage1.max_out_padded, sp.stage1.max_exl3_dense_bytes,
+        /*include_stem=*/false, /*include_tail=*/true, /*include_output_buf=*/true);
+    out.stage0_arena_bytes =
+        sp.stage0.weights_arena_bytes + align_up(ws0.total_bytes, 256u) + kReserveCushion;
+    out.stage1_arena_bytes =
+        sp.stage1.weights_arena_bytes + align_up(ws1.total_bytes, 256u) + kReserveCushion;
+    return out;
+}
+
 Result<std::unique_ptr<VisionEncoder>> VisionEncoder::create(
     const std::string& model_dir,
     const VisionConfig& config,
@@ -809,6 +1050,68 @@ Result<std::unique_ptr<VisionEncoder>> VisionEncoder::create(
     return enc;
 }
 
+Result<std::unique_ptr<VisionEncoder>> VisionEncoder::create_pipelined(
+    const std::string& model_dir,
+    const VisionConfig& config,
+    const VisionStageDevice& stage0,
+    const VisionStageDevice& stage1,
+    uint32_t chunk_max_patches) {
+    if (stage0.arena == nullptr || stage1.arena == nullptr) {
+        return Status::invalid_argument(
+            "muse_glimmer pipelined vision requires valid arenas for both stages",
+            __FILE__, __LINE__);
+    }
+    auto split_res = estimate_vision_weights_split(model_dir, config);
+    if (!split_res.ok()) return split_res.status();
+    const uint32_t split_layer = split_res.value().split_layer;
+    if (config.num_hidden_layers < 2u || split_layer == 0u ||
+        split_layer >= config.num_hidden_layers) {
+        auto scope = gpu::ScopedDevice::create(stage0.device_id);
+        if (!scope.ok()) return scope.status();
+        return create(model_dir, config, *stage0.arena, stage0.stream, chunk_max_patches);
+    }
+
+    auto enc = std::unique_ptr<VisionEncoder>(new VisionEncoder());
+    {
+        auto scope0 = gpu::ScopedDevice::create(stage0.device_id);
+        if (!scope0.ok()) return scope0.status();
+        const VisionStageSlice slice0{0u, split_layer, /*has_stem=*/true, /*has_tail=*/false};
+        auto w0_res = load_vision_weights_stage(
+            model_dir, config, slice0, *stage0.arena, stage0.stream);
+        if (!w0_res.ok()) return w0_res.status();
+        enc->weights_ = w0_res.release();
+
+        const WorkspaceSizing sizing0 = compute_workspace_sizing(
+            enc->weights_, chunk_max_patches, /*include_output_buf=*/false);
+        auto ws0_alloc = stage0.arena->allocate_aligned(sizing0.total_bytes, 256u);
+        if (!ws0_alloc.ok()) return ws0_alloc.status();
+        enc->workspace_ = slice_workspace(
+            static_cast<uint8_t*>(ws0_alloc.value().data()), sizing0, chunk_max_patches);
+    }
+    {
+        auto scope1 = gpu::ScopedDevice::create(stage1.device_id);
+        if (!scope1.ok()) return scope1.status();
+        const VisionStageSlice slice1{
+            split_layer, config.num_hidden_layers, /*has_stem=*/false, /*has_tail=*/true};
+        auto w1_res = load_vision_weights_stage(
+            model_dir, config, slice1, *stage1.arena, stage1.stream);
+        if (!w1_res.ok()) return w1_res.status();
+        enc->stage1_weights_ = w1_res.release();
+
+        const WorkspaceSizing sizing1 = compute_workspace_sizing(
+            enc->stage1_weights_, chunk_max_patches, /*include_output_buf=*/true);
+        auto ws1_alloc = stage1.arena->allocate_aligned(sizing1.total_bytes, 256u);
+        if (!ws1_alloc.ok()) return ws1_alloc.status();
+        enc->stage1_workspace_ = slice_workspace(
+            static_cast<uint8_t*>(ws1_alloc.value().data()), sizing1, chunk_max_patches);
+    }
+    enc->pipelined_ = true;
+    enc->stage0_device_ = stage0.device_id;
+    enc->stage1_device_ = stage1.device_id;
+    enc->stage1_stream_ = stage1.stream;
+    return enc;
+}
+
 Status VisionEncoder::encode_chunk(
     const bf16_t* chunk_pixels_host,
     uint32_t chunk_patches,
@@ -816,6 +1119,7 @@ Status VisionEncoder::encode_chunk(
     uint32_t chunk_images,
     bf16_t* chunk_out_dev,
     const VisionWorkspace& ws,
+    const VisionWorkspace* stage1_ws,
     hipStream_t stream) {
     const VisionConfig& cfg = weights_.config;
     const uint32_t h_dim = cfg.hidden_size;
@@ -1045,166 +1349,149 @@ Status VisionEncoder::encode_chunk(
         pixels_upload_ptr = padded_pixels_host.data();
     }
 
-    ScopedStreamSync host_staging_sync{stream, true};
-
-    auto h2d = [&](void* dst, const void* src, std::size_t bytes) -> Status {
-        if (bytes == 0u) return Status::make_ok();
-        const hipError_t herr = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream);
+    auto h2d = [](void* dst, const void* src, std::size_t bytes, hipStream_t s) -> Status {
+        if (bytes == 0u || dst == nullptr) return Status::make_ok();
+        const hipError_t herr = hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, s);
         if (herr != hipSuccess) {
             return Status::hip_error(
                 "muse_glimmer vision chunk H2D", hipGetErrorString(herr), __FILE__, __LINE__);
         }
         return Status::make_ok();
     };
-    Status st = h2d(ws.pixel_values, pixels_upload_ptr,
-                    static_cast<std::size_t>(chunk_patches) * patch_dim_padded * sizeof(bf16_t));
-    if (!st.ok()) return st;
-    st = h2d(ws.sp_perm, sp_perm_host.data(), sp_perm_host.size() * sizeof(int32_t));
-    if (!st.ok()) return st;
-    st = h2d(ws.ds_sp_idx, ds_sp_idx_host.data(), ds_sp_idx_host.size() * sizeof(int32_t));
-    if (!st.ok()) return st;
-    st = h2d(ws.pos_idx, pos_idx_host.data(), pos_idx_host.size() * sizeof(int32_t));
-    if (!st.ok()) return st;
-    st = h2d(ws.pos_w, pos_w_host.data(), pos_w_host.size() * sizeof(float));
-    if (!st.ok()) return st;
-    st = h2d(ws.cos_sin, cos_sin_host.data(), cos_sin_host.size() * sizeof(float));
-    if (!st.ok()) return st;
-    st = h2d(ws.window_attn_blocks, window_attn_blocks_host.data(),
-             window_attn_blocks_host.size() * sizeof(uint32_t));
-    if (!st.ok()) return st;
-    st = h2d(ws.full_attn_blocks, full_attn_blocks_host.data(),
-             full_attn_blocks_host.size() * sizeof(uint32_t));
-    if (!st.ok()) return st;
 
-    const float* cos_dev = ws.cos_sin;
-    const float* sin_dev = ws.cos_sin + static_cast<std::size_t>(chunk_patches) * half_d;
+    const bool run_pipelined = pipelined_ && stage1_ws != nullptr;
+    {
+        std::optional<gpu::ScopedDevice> scope0;
+        if (run_pipelined) {
+            auto s0 = gpu::ScopedDevice::create(stage0_device_);
+            if (!s0.ok()) return s0.status();
+            scope0.emplace(s0.release());
+        }
+        ScopedStreamSync host_staging_sync{stream, true};
 
-    // 1. Patch embedding GEMM (raster order, F32 output)
-    auto* projected = reinterpret_cast<float*>(ws.work_a);
-    st = run_bf16_gemm(
-        weights_.patch_embed_w, ws.pixel_values, projected,
-        chunk_patches, h_dim, patch_dim_padded, stream);
-    if (!st.ok()) return st;
-
-    // 2. Add bilinear pos_embed + permute into sparse window order -> ws.normed
-    muse_vision_pos_embed_permute_kernel<<<chunk_patches, 256, 0, stream>>>(
-        projected, ws.normed, weights_.pos_embed, ws.sp_perm, ws.pos_idx, ws.pos_w, h_dim);
-    if (hipError_t err = hipGetLastError(); err != hipSuccess) {
-        return Status::hip_error(
-            "muse_glimmer vision pos_embed", hipGetErrorString(err), __FILE__, __LINE__);
-    }
-
-    // 3. ln_pre -> ws.hidden
-    muse_vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
-        ws.normed, weights_.ln_pre_w, weights_.ln_pre_b, ws.hidden, h_dim, cfg.layer_norm_eps);
-    if (hipError_t err = hipGetLastError(); err != hipSuccess) {
-        return Status::hip_error(
-            "muse_glimmer vision ln_pre", hipGetErrorString(err), __FILE__, __LINE__);
-    }
-
-    // 4. 50 ViT transformer blocks (window_attention / full_attention + 2D RoPE + exact GELU)
-    const std::size_t qkv_slice_elems = align_up(static_cast<std::size_t>(chunk_patches) * h_dim, 128u);
-    bf16_t* const q_buf = ws.work_a;
-    bf16_t* const k_buf = ws.work_a + qkv_slice_elems;
-    bf16_t* const v_buf = ws.work_a + 2u * qkv_slice_elems;
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-
-    for (uint32_t i = 0u; i < cfg.num_hidden_layers; ++i) {
-        const VisionBlockWeights& blk = weights_.blocks[i];
-
-        muse_vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
-            ws.hidden, blk.norm1_w, blk.norm1_b, ws.normed, h_dim, cfg.layer_norm_eps);
-
-        st = run_vision_linear(blk.q_proj, ws.normed, q_buf, chunk_patches, ws, stream);
+        Status st = h2d(ws.pixel_values, pixels_upload_ptr,
+                        static_cast<std::size_t>(chunk_patches) * patch_dim_padded * sizeof(bf16_t),
+                        stream);
         if (!st.ok()) return st;
-        st = run_vision_linear(blk.k_proj, ws.normed, k_buf, chunk_patches, ws, stream);
+        st = h2d(ws.sp_perm, sp_perm_host.data(), sp_perm_host.size() * sizeof(int32_t), stream);
         if (!st.ok()) return st;
-        st = run_vision_linear(blk.v_proj, ws.normed, v_buf, chunk_patches, ws, stream);
+        if (!run_pipelined) {
+            st = h2d(ws.ds_sp_idx, ds_sp_idx_host.data(), ds_sp_idx_host.size() * sizeof(int32_t),
+                     stream);
+            if (!st.ok()) return st;
+        }
+        st = h2d(ws.pos_idx, pos_idx_host.data(), pos_idx_host.size() * sizeof(int32_t), stream);
+        if (!st.ok()) return st;
+        st = h2d(ws.pos_w, pos_w_host.data(), pos_w_host.size() * sizeof(float), stream);
+        if (!st.ok()) return st;
+        st = h2d(ws.cos_sin, cos_sin_host.data(), cos_sin_host.size() * sizeof(float), stream);
+        if (!st.ok()) return st;
+        st = h2d(ws.window_attn_blocks, window_attn_blocks_host.data(),
+                 window_attn_blocks_host.size() * sizeof(uint32_t), stream);
+        if (!st.ok()) return st;
+        st = h2d(ws.full_attn_blocks, full_attn_blocks_host.data(),
+                 full_attn_blocks_host.size() * sizeof(uint32_t), stream);
         if (!st.ok()) return st;
 
-        muse_vision_qkv_bias_rope_kernel<<<dim3(chunk_patches, cfg.num_attention_heads), 64, 0, stream>>>(
-            q_buf, k_buf, v_buf,
-            blk.q_proj.bias, blk.k_proj.bias, blk.v_proj.bias,
-            cos_dev, sin_dev, h_dim, head_dim);
-
-        const bool is_full = cfg.is_full_attention[i] != 0u;
-        const uint32_t* attn_descs = is_full ? ws.full_attn_blocks : ws.window_attn_blocks;
-        const uint32_t num_blocks = is_full ? num_full_blocks : num_window_blocks;
-        muse_vision_flash_attn_kernel<<<dim3(cfg.num_attention_heads, num_blocks), 128, 0, stream>>>(
-            q_buf, k_buf, v_buf, ws.normed,
-            attn_descs, h_dim, head_dim, attn_scale);
-
-        st = run_vision_linear(blk.proj, ws.normed, ws.work_a, chunk_patches, ws, stream);
-        if (!st.ok()) return st;
-        muse_vision_add_bias_residual_kernel<<<chunk_patches, 256, 0, stream>>>(
-            ws.hidden, ws.work_a, blk.proj.bias, h_dim);
-
-        muse_vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
-            ws.hidden, blk.norm2_w, blk.norm2_b, ws.normed, h_dim, cfg.layer_norm_eps);
-
-        st = run_vision_linear(blk.fc1, ws.normed, ws.work_a, chunk_patches, ws, stream);
+        // 1. Patch embedding GEMM (raster order, F32 output)
+        auto* projected = reinterpret_cast<float*>(ws.work_a);
+        st = run_bf16_gemm(
+            weights_.patch_embed_w, ws.pixel_values, projected,
+            chunk_patches, h_dim, patch_dim_padded, stream);
         if (!st.ok()) return st;
 
-        muse_vision_bias_gelu_exact_pad_kernel<<<chunk_patches, 256, 0, stream>>>(
-            ws.work_a, blk.fc1.bias, cfg.intermediate_size, blk.fc1.out_padded);
-
-        st = run_vision_linear(blk.fc2, ws.work_a, ws.normed, chunk_patches, ws, stream);
-        if (!st.ok()) return st;
-        muse_vision_add_bias_residual_kernel<<<chunk_patches, 256, 0, stream>>>(
-            ws.hidden, ws.normed, blk.fc2.bias, h_dim);
-
+        // 2. Add bilinear pos_embed + permute into sparse window order -> ws.normed
+        muse_vision_pos_embed_permute_kernel<<<chunk_patches, 256, 0, stream>>>(
+            projected, ws.normed, weights_.pos_embed, ws.sp_perm, ws.pos_idx, ws.pos_w, h_dim);
         if (hipError_t err = hipGetLastError(); err != hipSuccess) {
             return Status::hip_error(
-                "muse_glimmer vision block kernel", hipGetErrorString(err), __FILE__, __LINE__);
+                "muse_glimmer vision pos_embed", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+
+        // 3. ln_pre -> ws.hidden
+        muse_vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
+            ws.normed, weights_.ln_pre_w, weights_.ln_pre_b, ws.hidden, h_dim, cfg.layer_norm_eps);
+        if (hipError_t err = hipGetLastError(); err != hipSuccess) {
+            return Status::hip_error(
+                "muse_glimmer vision ln_pre", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+
+        // 4. ViT transformer blocks owned by stage 0
+        st = run_vit_blocks(
+            weights_, ws, chunk_patches, num_window_blocks, num_full_blocks, stream);
+        if (!st.ok()) return st;
+
+        if (!run_pipelined) {
+            st = run_vit_tail(weights_, ws, chunk_patches, chunk_out_dev, stream);
+            if (!st.ok()) return st;
+        }
+        if (hipError_t err = hipStreamSynchronize(stream); err != hipSuccess) {
+            return Status::hip_error(
+                "muse_glimmer vision chunk sync", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        host_staging_sync.active = false;
+    }
+
+    if (!run_pipelined) {
+        return Status::make_ok();
+    }
+
+    // Stage 0 -> Stage 1 activation transfer ([chunk_patches, h_dim] BF16)
+    const std::size_t hidden_bytes =
+        static_cast<std::size_t>(chunk_patches) * h_dim * sizeof(bf16_t);
+    Status xfer_st = copy_between_devices(
+        stage1_ws->hidden, stage1_device_, ws.hidden, stage0_device_, hidden_bytes, stage1_stream_);
+    if (!xfer_st.ok()) return xfer_st;
+
+    const uint32_t merged_rows = chunk_patches / m2;
+    {
+        auto scope1 = gpu::ScopedDevice::create(stage1_device_);
+        if (!scope1.ok()) return scope1.status();
+        ScopedStreamSync stage1_sync{stage1_stream_, true};
+
+        Status st = h2d(stage1_ws->ds_sp_idx, ds_sp_idx_host.data(),
+                        ds_sp_idx_host.size() * sizeof(int32_t), stage1_stream_);
+        if (!st.ok()) return st;
+        st = h2d(stage1_ws->cos_sin, cos_sin_host.data(),
+                 cos_sin_host.size() * sizeof(float), stage1_stream_);
+        if (!st.ok()) return st;
+        st = h2d(stage1_ws->window_attn_blocks, window_attn_blocks_host.data(),
+                 window_attn_blocks_host.size() * sizeof(uint32_t), stage1_stream_);
+        if (!st.ok()) return st;
+        st = h2d(stage1_ws->full_attn_blocks, full_attn_blocks_host.data(),
+                 full_attn_blocks_host.size() * sizeof(uint32_t), stage1_stream_);
+        if (!st.ok()) return st;
+
+        st = run_vit_blocks(
+            stage1_weights_, *stage1_ws, chunk_patches,
+            num_window_blocks, num_full_blocks, stage1_stream_);
+        if (!st.ok()) return st;
+
+        st = run_vit_tail(
+            stage1_weights_, *stage1_ws, chunk_patches, stage1_ws->output_buf, stage1_stream_);
+        if (!st.ok()) return st;
+
+        if (hipError_t err = hipStreamSynchronize(stage1_stream_); err != hipSuccess) {
+            return Status::hip_error(
+                "muse_glimmer vision stage1 sync", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        stage1_sync.active = false;
+    }
+
+    // Stage 1 -> Stage 0 final embeddings transfer ([merged_rows, text_hidden_size] BF16)
+    const std::size_t out_bytes =
+        static_cast<std::size_t>(merged_rows) * cfg.text_hidden_size * sizeof(bf16_t);
+    xfer_st = copy_between_devices(
+        chunk_out_dev, stage0_device_, stage1_ws->output_buf, stage1_device_, out_bytes, stream);
+    if (!xfer_st.ok()) return xfer_st;
+    {
+        auto scope0 = gpu::ScopedDevice::create(stage0_device_);
+        if (!scope0.ok()) return scope0.status();
+        if (hipError_t err = hipStreamSynchronize(stream); err != hipSuccess) {
+            return Status::hip_error(
+                "muse_glimmer vision output sync", hipGetErrorString(err), __FILE__, __LINE__);
         }
     }
-
-    // 5. ln_post (token-wise, commutes with inv_perm) -> ws.normed
-    muse_vision_layernorm_kernel<<<chunk_patches, 256, 0, stream>>>(
-        ws.hidden, weights_.ln_post_w, weights_.ln_post_b, ws.normed, h_dim, cfg.layer_norm_eps);
-
-    // 6. Fused inverse window permutation + pixel-shuffle downsample -> ws.hidden [merged_rows, out_hidden_size]
-    const uint32_t merged_rows = chunk_patches / m2;
-    muse_vision_pixel_shuffle_kernel<<<merged_rows, 256, 0, stream>>>(
-        ws.normed, ws.ds_sp_idx, ws.hidden, h_dim, m2);
-
-    // 7. vision_adapter (fc1 -> gelu -> fc2 -> gelu) + vision_projection -> chunk_out_dev
-    const std::size_t adapter_slice_elems =
-        align_up(static_cast<std::size_t>(merged_rows) * cfg.projector_hidden_size, 128u);
-    bf16_t* const adapter_h1 = ws.work_a;
-    bf16_t* const adapter_h2 = ws.work_a + adapter_slice_elems;
-
-    st = run_vision_linear(weights_.adapter_fc1, ws.hidden, adapter_h1, merged_rows, ws, stream);
-    if (!st.ok()) return st;
-    muse_vision_gelu_exact_inplace_kernel<<<merged_rows, 256, 0, stream>>>(
-        adapter_h1, cfg.projector_hidden_size);
-
-    st = run_vision_linear(weights_.adapter_fc2, adapter_h1, adapter_h2, merged_rows, ws, stream);
-    if (!st.ok()) return st;
-    muse_vision_gelu_exact_inplace_kernel<<<merged_rows, 256, 0, stream>>>(
-        adapter_h2, cfg.projector_hidden_size);
-
-    if (weights_.vision_projection.out_padded != cfg.text_hidden_size) {
-        return Status::unsupported(
-            "muse_glimmer vision_projection padded out_dim mismatch", __FILE__, __LINE__);
-    }
-    st = run_vision_linear(
-        weights_.vision_projection, adapter_h2, chunk_out_dev, merged_rows, ws, stream);
-    if (!st.ok()) return st;
-
-    // 8. perception_emb_norm (scaleless RMSNorm, eps = text_config.rms_norm_eps)
-    muse_vision_rmsnorm_inplace_kernel<<<merged_rows, 256, 0, stream>>>(
-        chunk_out_dev, cfg.text_hidden_size, cfg.text_rms_norm_eps);
-
-    if (hipError_t err = hipGetLastError(); err != hipSuccess) {
-        return Status::hip_error(
-            "muse_glimmer vision projector kernel", hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    if (hipError_t err = hipStreamSynchronize(stream); err != hipSuccess) {
-        return Status::hip_error(
-            "muse_glimmer vision chunk sync", hipGetErrorString(err), __FILE__, __LINE__);
-    }
-    host_staging_sync.active = false;
     return Status::make_ok();
 }
 
@@ -1308,38 +1595,90 @@ Status VisionEncoder::encode(
             Status st = encode_chunk(
                 chunk_pixels, chunk_patches,
                 grid_thw_host + static_cast<std::size_t>(img_begin) * 3u, img_end - img_begin,
-                chunk_out, workspace_, stream);
+                chunk_out, workspace_, pipelined_ ? &stage1_workspace_ : nullptr, stream);
             if (!st.ok()) return st;
         } else {
-            const WorkspaceSizing sizing = compute_workspace_sizing(weights_, chunk_patches);
-            void* tmp_buf = nullptr;
-            hipError_t herr = hipMalloc(&tmp_buf, sizing.total_bytes);
-            if (herr != hipSuccess) {
-                return Status::insufficient_memory(
-                    "muse_glimmer vision oversized image temp workspace OOM",
-                    __FILE__, __LINE__);
+            const WorkspaceSizing sizing0 =
+                compute_workspace_sizing(weights_, chunk_patches, /*include_output_buf=*/false);
+            void* tmp_buf0 = nullptr;
+            void* tmp_buf1 = nullptr;
+            {
+                std::optional<gpu::ScopedDevice> s0;
+                if (pipelined_) {
+                    auto sr = gpu::ScopedDevice::create(stage0_device_);
+                    if (!sr.ok()) return sr.status();
+                    s0.emplace(sr.release());
+                }
+                hipError_t herr = hipMalloc(&tmp_buf0, sizing0.total_bytes);
+                if (herr != hipSuccess) {
+                    return Status::insufficient_memory(
+                        "muse_glimmer vision oversized image temp workspace OOM",
+                        __FILE__, __LINE__);
+                }
             }
-            const VisionWorkspace tmp_ws =
-                slice_workspace(static_cast<uint8_t*>(tmp_buf), sizing, chunk_patches);
+            VisionWorkspace tmp_ws1{};
+            if (pipelined_) {
+                const WorkspaceSizing sizing1 = compute_workspace_sizing(
+                    stage1_weights_, chunk_patches, /*include_output_buf=*/true);
+                auto sr1 = gpu::ScopedDevice::create(stage1_device_);
+                if (!sr1.ok()) {
+                    auto sr0 = gpu::ScopedDevice::create(stage0_device_);
+                    (void)hipFree(tmp_buf0);
+                    return sr1.status();
+                }
+                hipError_t herr = hipMalloc(&tmp_buf1, sizing1.total_bytes);
+                if (herr != hipSuccess) {
+                    auto sr0 = gpu::ScopedDevice::create(stage0_device_);
+                    (void)hipFree(tmp_buf0);
+                    return Status::insufficient_memory(
+                        "muse_glimmer vision oversized image stage1 temp workspace OOM",
+                        __FILE__, __LINE__);
+                }
+                tmp_ws1 = slice_workspace(
+                    static_cast<uint8_t*>(tmp_buf1), sizing1, chunk_patches);
+            }
+            const VisionWorkspace tmp_ws0 =
+                slice_workspace(static_cast<uint8_t*>(tmp_buf0), sizing0, chunk_patches);
             Status st = encode_chunk(
                 chunk_pixels, chunk_patches,
                 grid_thw_host + static_cast<std::size_t>(img_begin) * 3u, img_end - img_begin,
-                chunk_out, tmp_ws, stream);
-            if (!st.ok()) {
-                (void)hipStreamSynchronize(stream);
+                chunk_out, tmp_ws0, pipelined_ ? &tmp_ws1 : nullptr, stream);
+            hipError_t free_err0 = hipSuccess;
+            hipError_t free_err1 = hipSuccess;
+            {
+                std::optional<gpu::ScopedDevice> s0;
+                if (pipelined_) {
+                    auto sr = gpu::ScopedDevice::create(stage0_device_);
+                    if (sr.ok()) s0.emplace(sr.release());
+                }
+                if (!st.ok()) (void)hipStreamSynchronize(stream);
+                free_err0 = hipFree(tmp_buf0);
             }
-            const hipError_t free_err = hipFree(tmp_buf);
+            if (tmp_buf1 != nullptr) {
+                auto sr1 = gpu::ScopedDevice::create(stage1_device_);
+                if (!st.ok()) (void)hipStreamSynchronize(stage1_stream_);
+                free_err1 = hipFree(tmp_buf1);
+            }
             if (!st.ok()) {
-                if (free_err != hipSuccess) {
+                if (free_err0 != hipSuccess) {
                     fprintf(stderr, "MUSE_VISION_TMP_WORKSPACE_FREE_ERROR: %s\n",
-                            hipGetErrorString(free_err));
+                            hipGetErrorString(free_err0));
+                }
+                if (free_err1 != hipSuccess) {
+                    fprintf(stderr, "MUSE_VISION_STAGE1_TMP_WORKSPACE_FREE_ERROR: %s\n",
+                            hipGetErrorString(free_err1));
                 }
                 return st;
             }
-            if (free_err != hipSuccess) {
+            if (free_err0 != hipSuccess) {
                 return Status::hip_error(
                     "muse_glimmer vision temp workspace hipFree",
-                    hipGetErrorString(free_err), __FILE__, __LINE__);
+                    hipGetErrorString(free_err0), __FILE__, __LINE__);
+            }
+            if (free_err1 != hipSuccess) {
+                return Status::hip_error(
+                    "muse_glimmer vision stage1 temp workspace hipFree",
+                    hipGetErrorString(free_err1), __FILE__, __LINE__);
             }
         }
 

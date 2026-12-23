@@ -401,24 +401,53 @@ Status ContinuousBatcher::set_multimodal_prefill(
     return Status::make_ok();
 }
 
+Status ContinuousBatcher::release_all_resident_decode() noexcept {
+    if (tp_batch_hook_ != nullptr) {
+        return tp_batch_hook_->release_resident_decode();
+    }
+    return executor_.release_resident_decode();
+}
+
 Status ContinuousBatcher::ensure_mm_embeds_device(RuntimeRequest& request) {
     if (request.mm_prefill == nullptr) return Status::make_ok();
     MultimodalPrefillState& mm = *request.mm_prefill;
     if (mm.embeds_dev != nullptr || mm.num_embeds == 0u) return Status::make_ok();
+
+    const Status released = release_all_resident_decode();
+    if (!released.ok()) return released;
+
+    const uint32_t tp_ranks =
+        tp_batch_hook_ != nullptr ? std::max<uint32_t>(1u, tp_batch_hook_->tp_rank_count()) : 1u;
+    int prev_dev = -1;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    const int dev0 = tp_batch_hook_ != nullptr ? tp_batch_hook_->tp_rank_device(0u) : prev_dev;
+    auto restore_dev = [&]() noexcept {
+        if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
+    };
+    if (dev0 >= 0) {
+        const hipError_t sd = hipSetDevice(dev0);
+        if (sd != hipSuccess) {
+            return Status::hip_error(
+                "vision set device 0", hipGetErrorString(sd), __FILE__, __LINE__);
+        }
+    }
 
     const std::size_t out_bytes =
         static_cast<std::size_t>(mm.num_embeds) * mm.hidden_size * sizeof(bf16_t);
     hipError_t alloc_err = hipMalloc(reinterpret_cast<void**>(&mm.embeds_dev), out_bytes);
     if (alloc_err != hipSuccess) {
         mm.embeds_dev = nullptr;
+        restore_dev();
         return Status::hip_error(
             "vision output alloc", hipGetErrorString(alloc_err), __FILE__, __LINE__);
     }
+    mm.embeds_dev_device = dev0;
     mm.embeds_dev_bytes = out_bytes;
 
     if (mm.needs_gpu_encode) {
         if (!vision_encode_) {
             mm.release_device();
+            restore_dev();
             return Status::unsupported(
                 "SHLFMM02 payload requires native GPU vision encoder", __FILE__, __LINE__);
         }
@@ -429,6 +458,7 @@ Status ContinuousBatcher::ensure_mm_embeds_device(RuntimeRequest& request) {
             mm.embeds_dev, mm.num_embeds, stream_, &vit_ms);
         if (!enc_st.ok()) {
             mm.release_device();
+            restore_dev();
             return enc_st;
         }
         std::fprintf(stderr,
@@ -440,6 +470,7 @@ Status ContinuousBatcher::ensure_mm_embeds_device(RuntimeRequest& request) {
     } else {
         if (mm.embeds_bf16.size() * sizeof(bf16_t) != out_bytes) {
             mm.release_device();
+            restore_dev();
             return Status::invalid_argument(
                 "multimodal embeds_bf16 byte size mismatch", __FILE__, __LINE__);
         }
@@ -447,17 +478,79 @@ Status ContinuousBatcher::ensure_mm_embeds_device(RuntimeRequest& request) {
             mm.embeds_dev, mm.embeds_bf16.data(), out_bytes, hipMemcpyHostToDevice, stream_);
         if (copy_err != hipSuccess) {
             mm.release_device();
+            restore_dev();
             return Status::hip_error(
                 "vision embeds upload", hipGetErrorString(copy_err), __FILE__, __LINE__);
         }
         hipError_t sync_err = hipStreamSynchronize(stream_);
         if (sync_err != hipSuccess) {
             mm.release_device();
+            restore_dev();
             return Status::hip_error(
                 "vision embeds upload sync", hipGetErrorString(sync_err), __FILE__, __LINE__);
         }
         std::vector<bf16_t>().swap(mm.embeds_bf16);
     }
+
+    if (tp_ranks > 1u) {
+        std::vector<uint8_t> host_fallback;
+        mm.tp_embeds_dev.reserve(tp_ranks - 1u);
+        for (uint32_t r = 1u; r < tp_ranks; ++r) {
+            const int rdev = tp_batch_hook_->tp_rank_device(r);
+            const hipStream_t rstream = tp_batch_hook_->tp_rank_stream(r);
+            if (hipSetDevice(rdev) != hipSuccess) {
+                mm.release_device();
+                restore_dev();
+                return Status::hip_error(
+                    "vision tp replicate set device", hipGetErrorString(hipGetLastError()),
+                    __FILE__, __LINE__);
+            }
+            bf16_t* peer_ptr = nullptr;
+            hipError_t herr = hipMalloc(reinterpret_cast<void**>(&peer_ptr), out_bytes);
+            if (herr != hipSuccess) {
+                mm.release_device();
+                restore_dev();
+                return Status::hip_error(
+                    "vision tp replicate alloc", hipGetErrorString(herr), __FILE__, __LINE__);
+            }
+            mm.tp_embeds_dev.emplace_back(rdev, peer_ptr);
+            hipError_t peer_err = hipMemcpyPeerAsync(
+                peer_ptr, rdev, mm.embeds_dev, dev0, out_bytes, rstream);
+            if (peer_err == hipSuccess) {
+                hipError_t sy = hipStreamSynchronize(rstream);
+                if (sy != hipSuccess) {
+                    mm.release_device();
+                    restore_dev();
+                    return Status::hip_error(
+                        "vision tp replicate sync", hipGetErrorString(sy), __FILE__, __LINE__);
+                }
+            } else {
+                (void)hipGetLastError();
+                if (host_fallback.empty()) {
+                    host_fallback.resize(out_bytes);
+                    if (hipSetDevice(dev0) != hipSuccess ||
+                        hipMemcpy(host_fallback.data(), mm.embeds_dev, out_bytes,
+                                  hipMemcpyDeviceToHost) != hipSuccess) {
+                        mm.release_device();
+                        restore_dev();
+                        return Status::hip_error(
+                            "vision tp replicate fallback D2H",
+                            hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                    }
+                }
+                if (hipSetDevice(rdev) != hipSuccess ||
+                    hipMemcpy(peer_ptr, host_fallback.data(), out_bytes,
+                              hipMemcpyHostToDevice) != hipSuccess) {
+                    mm.release_device();
+                    restore_dev();
+                    return Status::hip_error(
+                        "vision tp replicate fallback H2D",
+                        hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                }
+            }
+        }
+    }
+    restore_dev();
     return Status::make_ok();
 }
 
@@ -495,7 +588,7 @@ Status ContinuousBatcher::finish_request(
         completed_ngram_stats_ += request.ngram.stats();
         request.ngram_stats_committed = true;
     }
-    const auto released = executor_.release_resident_decode();
+    const auto released = release_all_resident_decode();
     if (!released.ok()) return released;
     const bool retry = request.state == RequestState::Releasing;
     request.state = RequestState::Releasing;
@@ -2567,31 +2660,43 @@ Result<StepResult> ContinuousBatcher::step() {
 
     std::vector<uint32_t> mm_rows_host;
     struct ScopedBatchMm {
-        uint32_t* rows_dev = nullptr;
-        bf16_t* embeds_tmp_dev = nullptr;
-        hipStream_t stream = nullptr;
+        struct RankBuf {
+            int device = -1;
+            hipStream_t stream = nullptr;
+            uint32_t* rows_dev = nullptr;
+            bf16_t* embeds_tmp_dev = nullptr;
+        };
+        std::vector<RankBuf> ranks;
         bool active = false;
         void release() noexcept {
-            if (active && (rows_dev != nullptr || embeds_tmp_dev != nullptr)) {
-                (void)hipStreamSynchronize(stream);
+            int prev_dev = -1;
+            const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+            for (RankBuf& rb : ranks) {
+                if (rb.device >= 0) (void)hipSetDevice(rb.device);
+                if (active && (rb.rows_dev != nullptr || rb.embeds_tmp_dev != nullptr)) {
+                    (void)hipStreamSynchronize(rb.stream);
+                }
+                if (rb.rows_dev != nullptr) {
+                    (void)hipFree(rb.rows_dev);
+                    rb.rows_dev = nullptr;
+                }
+                if (rb.embeds_tmp_dev != nullptr) {
+                    (void)hipFree(rb.embeds_tmp_dev);
+                    rb.embeds_tmp_dev = nullptr;
+                }
             }
-            if (rows_dev != nullptr) {
-                (void)hipFree(rows_dev);
-                rows_dev = nullptr;
-            }
-            if (embeds_tmp_dev != nullptr) {
-                (void)hipFree(embeds_tmp_dev);
-                embeds_tmp_dev = nullptr;
-            }
+            ranks.clear();
             active = false;
+            if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
         }
         ~ScopedBatchMm() noexcept { release(); }
-    } batch_mm{nullptr, nullptr, stream_, false};
-    ExecuteBatchOptions mm_exec_opt{};
+    } batch_mm;
+    std::vector<ExecuteBatchOptions> mm_exec_opts;
     bool has_mm_exec_opt = false;
     {
         struct MmSlice {
-            const bf16_t* embeds_dev = nullptr;
+            const MultimodalPrefillState* mm = nullptr;
+            uint32_t first_idx = 0u;
             uint32_t hidden_size = 0u;
             uint32_t count = 0u;
         };
@@ -2619,7 +2724,8 @@ Result<StepResult> ContinuousBatcher::step() {
                 static_cast<uint32_t>(it_first - mm.embed_positions.begin());
             mm_hidden = mm.hidden_size;
             mm_slices.push_back(MmSlice{
-                mm.embeds_dev + static_cast<std::size_t>(first_idx) * mm.hidden_size,
+                &mm,
+                first_idx,
                 mm.hidden_size,
                 count,
             });
@@ -2628,69 +2734,128 @@ Result<StepResult> ContinuousBatcher::step() {
             }
         }
         if (!mm_rows_host.empty()) {
-            if (tp_batch_hook_ != nullptr) {
-                return quarantine_outputs(
-                    plan, 0,
-                    Status::unsupported(
-                        "ContinuousBatcher multimodal prefill is only supported on TP=1",
-                        __FILE__, __LINE__));
+            const Status released = release_all_resident_decode();
+            if (!released.ok()) {
+                return quarantine_outputs(plan, 0, released);
             }
+            const uint32_t tp_ranks = tp_batch_hook_ != nullptr
+                ? std::max<uint32_t>(1u, tp_batch_hook_->tp_rank_count())
+                : 1u;
             const uint32_t total_mm = static_cast<uint32_t>(mm_rows_host.size());
             const std::size_t rows_bytes = static_cast<std::size_t>(total_mm) * sizeof(uint32_t);
-            hipError_t herr = hipMalloc(
-                reinterpret_cast<void**>(&batch_mm.rows_dev), rows_bytes);
-            if (herr != hipSuccess) {
-                return quarantine_outputs(
-                    plan, 0,
-                    Status::hip_error("batch mm_rows alloc", hipGetErrorString(herr),
-                                      __FILE__, __LINE__));
-            }
-            batch_mm.active = true;
-            herr = hipMemcpyAsync(
-                batch_mm.rows_dev, mm_rows_host.data(), rows_bytes,
-                hipMemcpyHostToDevice, stream_);
-            if (herr != hipSuccess) {
-                return quarantine_outputs(
-                    plan, 0,
-                    Status::hip_error("batch mm_rows upload", hipGetErrorString(herr),
-                                      __FILE__, __LINE__));
-            }
-            const bf16_t* embeds_ptr = nullptr;
-            if (mm_slices.size() == 1u) {
-                embeds_ptr = mm_slices[0].embeds_dev;
-            } else {
-                const std::size_t total_bytes =
-                    static_cast<std::size_t>(total_mm) * mm_hidden * sizeof(bf16_t);
-                herr = hipMalloc(
-                    reinterpret_cast<void**>(&batch_mm.embeds_tmp_dev), total_bytes);
-                if (herr != hipSuccess) {
-                    return quarantine_outputs(
-                        plan, 0,
-                        Status::hip_error("batch mm_embeds gather alloc", hipGetErrorString(herr),
-                                          __FILE__, __LINE__));
-                }
-                std::size_t row_off = 0u;
-                for (const auto& sl : mm_slices) {
-                    const std::size_t copy_bytes =
-                        static_cast<std::size_t>(sl.count) * sl.hidden_size * sizeof(bf16_t);
-                    herr = hipMemcpyAsync(
-                        batch_mm.embeds_tmp_dev + row_off * sl.hidden_size,
-                        sl.embeds_dev, copy_bytes, hipMemcpyDeviceToDevice, stream_);
-                    if (herr != hipSuccess) {
+            int prev_dev = -1;
+            const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+            auto restore_dev = [&]() noexcept {
+                if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
+            };
+            batch_mm.ranks.resize(tp_ranks);
+            mm_exec_opts.resize(tp_ranks);
+            for (uint32_t r = 0u; r < tp_ranks; ++r) {
+                const int rdev = tp_batch_hook_ != nullptr
+                    ? tp_batch_hook_->tp_rank_device(r)
+                    : prev_dev;
+                const hipStream_t rstream = tp_batch_hook_ != nullptr
+                    ? tp_batch_hook_->tp_rank_stream(r)
+                    : stream_;
+                batch_mm.ranks[r].device = rdev;
+                batch_mm.ranks[r].stream = rstream;
+                if (rdev >= 0) {
+                    const hipError_t sd = hipSetDevice(rdev);
+                    if (sd != hipSuccess) {
+                        restore_dev();
                         return quarantine_outputs(
                             plan, 0,
-                            Status::hip_error("batch mm_embeds gather copy",
+                            Status::hip_error("batch mm set device", hipGetErrorString(sd),
+                                              __FILE__, __LINE__));
+                    }
+                }
+                hipError_t herr = hipMalloc(
+                    reinterpret_cast<void**>(&batch_mm.ranks[r].rows_dev), rows_bytes);
+                if (herr != hipSuccess) {
+                    restore_dev();
+                    return quarantine_outputs(
+                        plan, 0,
+                        Status::hip_error("batch mm_rows alloc", hipGetErrorString(herr),
+                                          __FILE__, __LINE__));
+                }
+                batch_mm.active = true;
+                herr = hipMemcpyAsync(
+                    batch_mm.ranks[r].rows_dev, mm_rows_host.data(), rows_bytes,
+                    hipMemcpyHostToDevice, rstream);
+                if (herr != hipSuccess) {
+                    restore_dev();
+                    return quarantine_outputs(
+                        plan, 0,
+                        Status::hip_error("batch mm_rows upload", hipGetErrorString(herr),
+                                          __FILE__, __LINE__));
+                }
+                auto slice_ptr_for_rank = [&](const MmSlice& sl) -> const bf16_t* {
+                    const bf16_t* base = (r == 0u)
+                        ? sl.mm->embeds_dev
+                        : ((r - 1u < sl.mm->tp_embeds_dev.size())
+                               ? sl.mm->tp_embeds_dev[r - 1u].second
+                               : nullptr);
+                    if (base == nullptr) return nullptr;
+                    return base + static_cast<std::size_t>(sl.first_idx) * sl.hidden_size;
+                };
+                const bf16_t* embeds_ptr = nullptr;
+                if (mm_slices.size() == 1u) {
+                    embeds_ptr = slice_ptr_for_rank(mm_slices[0]);
+                    if (embeds_ptr == nullptr) {
+                        restore_dev();
+                        return quarantine_outputs(
+                            plan, 0,
+                            Status::invalid_state(
+                                "missing TP multimodal embeddings for rank", __FILE__, __LINE__));
+                    }
+                } else {
+                    const std::size_t total_bytes =
+                        static_cast<std::size_t>(total_mm) * mm_hidden * sizeof(bf16_t);
+                    herr = hipMalloc(
+                        reinterpret_cast<void**>(&batch_mm.ranks[r].embeds_tmp_dev), total_bytes);
+                    if (herr != hipSuccess) {
+                        restore_dev();
+                        return quarantine_outputs(
+                            plan, 0,
+                            Status::hip_error("batch mm_embeds gather alloc",
                                               hipGetErrorString(herr), __FILE__, __LINE__));
                     }
-                    row_off += sl.count;
+                    std::size_t row_off = 0u;
+                    for (const auto& sl : mm_slices) {
+                        const bf16_t* src_ptr = slice_ptr_for_rank(sl);
+                        if (src_ptr == nullptr) {
+                            restore_dev();
+                            return quarantine_outputs(
+                                plan, 0,
+                                Status::invalid_state(
+                                    "missing TP multimodal embeddings for rank",
+                                    __FILE__, __LINE__));
+                        }
+                        const std::size_t copy_bytes =
+                            static_cast<std::size_t>(sl.count) * sl.hidden_size * sizeof(bf16_t);
+                        herr = hipMemcpyAsync(
+                            batch_mm.ranks[r].embeds_tmp_dev + row_off * sl.hidden_size,
+                            src_ptr, copy_bytes, hipMemcpyDeviceToDevice, rstream);
+                        if (herr != hipSuccess) {
+                            restore_dev();
+                            return quarantine_outputs(
+                                plan, 0,
+                                Status::hip_error("batch mm_embeds gather copy",
+                                                  hipGetErrorString(herr), __FILE__, __LINE__));
+                        }
+                        row_off += sl.count;
+                    }
+                    embeds_ptr = batch_mm.ranks[r].embeds_tmp_dev;
                 }
-                embeds_ptr = batch_mm.embeds_tmp_dev;
+                mm_exec_opts[r] = (r < verify_options.size())
+                    ? verify_options[r]
+                    : (verify_options.empty() ? ExecuteBatchOptions{} : verify_options.front());
+                mm_exec_opts[r].mm_embeds = embeds_ptr;
+                mm_exec_opts[r].mm_embed_rows = batch_mm.ranks[r].rows_dev;
+                mm_exec_opts[r].mm_embed_count = total_mm;
+                mm_exec_opts[r].mm_embed_hidden = mm_hidden;
             }
-            mm_exec_opt = verify_options.empty() ? ExecuteBatchOptions{} : verify_options.front();
-            mm_exec_opt.mm_embeds = embeds_ptr;
-            mm_exec_opt.mm_embed_rows = batch_mm.rows_dev;
-            mm_exec_opt.mm_embed_count = total_mm;
-            mm_exec_opt.mm_embed_hidden = mm_hidden;
+            restore_dev();
             has_mm_exec_opt = true;
         }
     }
@@ -2703,6 +2868,9 @@ Result<StepResult> ContinuousBatcher::step() {
                 burst_opts[0].mcu_batch_burst = armed_burst;
                 return tp_batch_hook_->on_execute(plan.batch, burst_opts.data());
             }
+            if (has_mm_exec_opt) {
+                return tp_batch_hook_->on_execute(plan.batch, mm_exec_opts.data());
+            }
             return verify_options.empty() ? tp_batch_hook_->on_execute(plan.batch)
                                           : tp_batch_hook_->on_execute(plan.batch, verify_options.data());
         }
@@ -2711,7 +2879,7 @@ Result<StepResult> ContinuousBatcher::step() {
             burst_opt.mcu_batch_burst = armed_burst;
             return execute_batch(executor_, plan.batch, stream_, burst_opt);
         }
-        if (has_mm_exec_opt) return execute_batch(executor_, plan.batch, stream_, mm_exec_opt);
+        if (has_mm_exec_opt) return execute_batch(executor_, plan.batch, stream_, mm_exec_opts.front());
         if (verify_options.empty()) {
             bool need_dflash_decode_taps = false;
             if (dflash_.adaptive && !dflash_auto_ar_active_) {
@@ -2937,6 +3105,8 @@ Result<StepResult> ContinuousBatcher::step() {
         RuntimeRequest* req = resolve(scheduled);
         if (req != nullptr && req->mm_prefill != nullptr &&
             req->sequence.position >= req->input_tokens.size()) {
+            const Status released = release_all_resident_decode();
+            if (!released.ok()) return released;
             req->mm_prefill->release_all();
             req->mm_prefill.reset();
         }
@@ -3207,6 +3377,10 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
         dflash_mm.num_embeds = request.mm_prefill->num_embeds;
         dflash_mm.hidden_size = request.mm_prefill->hidden_size;
         dflash_mm.embeds_dev = request.mm_prefill->embeds_dev;
+        dflash_mm.tp_embeds_dev.reserve(request.mm_prefill->tp_embeds_dev.size());
+        for (const auto& entry : request.mm_prefill->tp_embeds_dev) {
+            dflash_mm.tp_embeds_dev.push_back(entry.second);
+        }
         dflash_mm_ptr = &dflash_mm;
     }
     auto prefill_result = dflash2_spec_prefill(
@@ -3220,6 +3394,7 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
         inline_tail_ptr, request.prefix_junction_position, defer_context,
         dflash_mm_ptr);
     if (request.mm_prefill != nullptr) {
+        (void)release_all_resident_decode();
         request.mm_prefill->release_all();
         request.mm_prefill.reset();
     }

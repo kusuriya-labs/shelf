@@ -1329,8 +1329,8 @@ Result<PendingBatch> submit_co_batch(
     const bool resident_decode = hooks.resident_eligible && hooks.resident_eligible(ctx) &&
                                  (!executor_tp_enabled(executor) || ctx.tp_size == 2u) &&
                                  options.mcu_mtp_tail == nullptr &&
-                                 !batch.speculative_verify && capture_count == 0u &&
-                                 !any_multimodal &&
+                                 capture_count == 0u &&
+                                 !any_mrope_delta &&
                                  ctx.mm_embed_count == 0u && ctx.mrope_pos_3d == nullptr &&
                                  ctx.rope_positions == nullptr;
     if (!resident_decode) {

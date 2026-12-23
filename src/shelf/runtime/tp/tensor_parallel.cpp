@@ -69,10 +69,22 @@ public:
         if (batches.empty() || batches.front().requests.empty()) return Status::make_ok();
         bool serialize = ranks.front()->kv_pool().is_tiered();
         if (!serialize) {
+            const std::size_t req_count = batches.front().requests.size();
             for (const auto& rank : ranks) {
-                if (rank->kv_pool().num_truly_free_pages() < batches.front().num_tokens) {
+                const auto& kv = rank->kv_pool();
+                if (kv.has_reclaimer() ||
+                    kv.num_truly_free_pages() < batches.front().num_tokens) {
                     serialize = true;
                     break;
+                }
+                if (kv.dtype() == kernel::KVCacheDType::ROTG4 &&
+                    kv.rotg4_format().sink_tokens > 0u && kv.page_tokens() > 0u) {
+                    const std::uint32_t sink_pages_per_req =
+                        (kv.rotg4_format().sink_tokens + kv.page_tokens() - 1u) / kv.page_tokens();
+                    if (kv.num_free_sink_slots() < req_count * sink_pages_per_req) {
+                        serialize = true;
+                        break;
+                    }
                 }
             }
         }
@@ -190,7 +202,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
         if (!private_status.ok()) return private_status;
     }
     const std::size_t used_after_weights = rank->arena().used();
-    const std::size_t vision_reserve_bytes = config.tp_rank == 0u ? config.vision_reserve_bytes : 0u;
+    const std::size_t vision_reserve_bytes = config.vision_reserve_bytes;
     TpRankMemoryPlan plan;
     plan.target_weights = used_after_weights;
     plan.draft_weights = config.drafter_weights_bytes;
@@ -404,6 +416,41 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
     }
     if (budget_inputs.safety_margin_bytes == 0u) {
         budget_inputs.safety_margin_bytes = tp_rank_safety_margin_bytes();
+    }
+    const std::size_t kv_aux_per_page = rank->rank_model()->kv_aux_bytes_per_page(
+        config.kv_cache_dtype, config.page_tokens);
+    const std::size_t kv_aux_fixed = rank->rank_model()->kv_aux_fixed_bytes(
+        config.kv_cache_dtype, max_blocks_per_sequence, exec_tokens);
+    if (kv_aux_per_page > 0u || kv_aux_fixed > 0u) {
+        const std::size_t exec_reserve = budget_inputs.explicit_workspace_reserve != 0u
+            ? budget_inputs.explicit_workspace_reserve
+            : budget_inputs.required_executor_bytes;
+        const std::size_t base_used =
+            budget_inputs.arena_used +
+            exec_reserve +
+            budget_inputs.prefix_bytes +
+            budget_inputs.draft_runtime_bytes +
+            budget_inputs.optional_reserve_bytes +
+            budget_inputs.safety_margin_bytes;
+        const std::size_t avail_for_kv =
+            budget_inputs.arena_capacity > base_used
+                ? (budget_inputs.arena_capacity - base_used)
+                : 0u;
+        const std::size_t eff_page = kv_page_bytes + kv_aux_per_page;
+        std::size_t est_pages =
+            (avail_for_kv > kv_aux_fixed && eff_page > 0u)
+                ? ((avail_for_kv - kv_aux_fixed) / eff_page)
+                : 0u;
+        if (config.kv_pool_pages != 0u && est_pages > config.kv_pool_pages) {
+            est_pages = config.kv_pool_pages;
+        }
+        const std::size_t kv_aux_reserve =
+            kv_aux_fixed + (est_pages + 64u) * kv_aux_per_page + 4096u;
+        budget_inputs.optional_reserve_bytes += kv_aux_reserve;
+        reserved += kv_aux_reserve;
+        plan.workspace += kv_aux_reserve;
+        std::fprintf(stderr, "MEMORY_PLAN tp rank %u kv_aux_reserve_bytes=%zu\n",
+                     static_cast<unsigned>(config.tp_rank), kv_aux_reserve);
     }
     budget_inputs.page_tokens = config.page_tokens;
     budget_inputs.num_attention_layers = attention_layers;
@@ -659,7 +706,9 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.target_hidden_tap_count = config.target_hidden_tap_count;
         rank_config.emit_normed_token_hidden = config.emit_normed_token_hidden;
         rank_config.enable_vision = config.enable_vision;
-        rank_config.vision_reserve_bytes = config.vision_reserve_bytes;
+        rank_config.vision_reserve_bytes = r < config.vision_reserve_bytes_per_rank.size()
+            ? config.vision_reserve_bytes_per_rank[r]
+            : (r == 0u ? config.vision_reserve_bytes : 0u);
         rank_config.tp_combine_f32 = config.tp_combine_f32;
         rank_config.rope_profile = config.rope_profile;
         rank_config.build_rank_model = config.build_rank_model;
@@ -891,6 +940,21 @@ TpCoordinator::~TpCoordinator() noexcept {
     (void)shutdown();
 }
 
+Status TpCoordinator::release_resident_decode() noexcept {
+    Status first = Status::make_ok();
+    for (const auto& rank : ranks_) {
+        if (!rank) continue;
+        auto scope = shelf::gpu::ScopedDevice::create(rank->device_id());
+        if (!scope.ok()) {
+            if (first.ok()) first = scope.status();
+            continue;
+        }
+        const Status st = rank->executor().release_resident_decode();
+        if (!st.ok() && first.ok()) first = st;
+    }
+    return first;
+}
+
 Status TpCoordinator::shutdown() {
     Status first = Status::make_ok();
     abort(Status::invalid_state("tp coordinator shutting down", __FILE__, __LINE__));
@@ -904,6 +968,8 @@ Status TpCoordinator::shutdown() {
         worker->thread.join();
     }
     workers_.clear();
+    const Status rel = release_resident_decode();
+    if (!rel.ok() && first.ok()) first = rel;
     for (const auto& rank : ranks_) {
         if (!rank || !rank->stream()) continue;
         auto scope = shelf::gpu::ScopedDevice::create(rank->device_id());

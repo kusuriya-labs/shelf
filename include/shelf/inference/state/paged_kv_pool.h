@@ -328,6 +328,8 @@ class PagedKVPool {
         return static_cast<uint32_t>(host_free_list_.size());
     }
 
+    bool has_reclaimer() const noexcept { return static_cast<bool>(reclaimer_); }
+
     void set_reclaimer(std::function<bool(uint32_t, KVReclaimTarget)> reclaimer,
                        const void* owner = nullptr) {
         reclaimer_owner_ = owner;

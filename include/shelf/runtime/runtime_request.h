@@ -95,13 +95,29 @@ struct MultimodalPrefillState {
     uint32_t mrope_section[3] = {1u, 0u, 0u};
 
     bf16_t* embeds_dev = nullptr;
+    int embeds_dev_device = -1;
     std::size_t embeds_dev_bytes = 0u;
+    std::vector<std::pair<int, bf16_t*>> tp_embeds_dev;
 
     void release_device() noexcept {
+        int prev_dev = -1;
+        const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
         if (embeds_dev != nullptr) {
+            if (embeds_dev_device >= 0) (void)hipSetDevice(embeds_dev_device);
             (void)hipFree(embeds_dev);
             embeds_dev = nullptr;
+            embeds_dev_device = -1;
             embeds_dev_bytes = 0u;
+        }
+        for (const auto& entry : tp_embeds_dev) {
+            if (entry.second != nullptr) {
+                if (entry.first >= 0) (void)hipSetDevice(entry.first);
+                (void)hipFree(entry.second);
+            }
+        }
+        tp_embeds_dev.clear();
+        if (have_prev && prev_dev >= 0) {
+            (void)hipSetDevice(prev_dev);
         }
     }
 

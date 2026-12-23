@@ -35,6 +35,17 @@ public:
     }
 
     virtual uint32_t on_prefix_rank_count() { return 1u; }
+    virtual uint32_t tp_rank_count() const { return 1u; }
+    virtual int tp_rank_device(uint32_t rank) const {
+        (void)rank;
+        return 0;
+    }
+    virtual hipStream_t tp_rank_stream(uint32_t rank) const {
+        (void)rank;
+        return nullptr;
+    }
+
+    virtual Status release_resident_decode() noexcept { return Status::make_ok(); }
 
     virtual PagedSequenceState* on_prefix_rank_sequence(
         const PagedSequenceState& source, uint32_t rank) {

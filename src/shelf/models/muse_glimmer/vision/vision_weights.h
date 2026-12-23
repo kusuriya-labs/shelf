@@ -79,8 +79,16 @@ struct VisionBlockWeights {
     VisionLinearWeights fc2;
 };
 
+struct VisionStageSlice {
+    uint32_t layer_begin = 0u;
+    uint32_t layer_end = 0u;
+    bool has_stem = true;
+    bool has_tail = true;
+};
+
 struct VisionWeights {
     VisionConfig config;
+    VisionStageSlice stage{};
 
     bf16_t* patch_embed_w = nullptr;  // [hidden_size, patch_dim_padded]
     bf16_t* pos_embed = nullptr;      // [max_position_embeddings, hidden_size]
@@ -106,6 +114,12 @@ struct VisionWeightsEstimate {
     std::size_t max_exl3_dense_bytes = 0u;
 };
 
+struct VisionSplitPlan {
+    uint32_t split_layer = 0u;  // stage 0: [0, split_layer), stage 1: [split_layer, num_layers)
+    VisionWeightsEstimate stage0{};
+    VisionWeightsEstimate stage1{};
+};
+
 Status validate_vision_config(
     const VisionConfig& cfg,
     uint32_t expected_text_hidden_size = 0u);
@@ -117,6 +131,17 @@ Result<std::optional<VisionConfig>> detect_vision_config(
 Result<VisionWeightsEstimate> estimate_vision_weights(
     const std::string& model_dir,
     const VisionConfig& config);
+
+Result<VisionSplitPlan> estimate_vision_weights_split(
+    const std::string& model_dir,
+    const VisionConfig& config);
+
+Result<VisionWeights> load_vision_weights_stage(
+    const std::string& model_dir,
+    const VisionConfig& config,
+    const VisionStageSlice& stage,
+    gpu::GpuArena& arena,
+    hipStream_t stream);
 
 Result<VisionWeights> load_vision_weights(
     const std::string& model_dir,

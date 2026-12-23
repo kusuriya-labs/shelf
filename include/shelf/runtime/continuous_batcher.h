@@ -232,6 +232,8 @@ class ContinuousBatcher {
  private:
     struct DFlash2RoundState;
 
+    Status release_all_resident_decode() noexcept;
+
     Status finish_request(RuntimeRequest& request, FinishReason reason, hipStream_t stream);
 
     Status ensure_mm_embeds_device(RuntimeRequest& request);

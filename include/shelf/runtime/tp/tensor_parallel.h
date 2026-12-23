@@ -250,6 +250,7 @@ struct TpCoordinatorConfig {
     bool emit_normed_token_hidden = false;
     bool enable_vision = false;
     std::size_t vision_reserve_bytes = 0u;
+    std::vector<std::size_t> vision_reserve_bytes_per_rank;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
     ::shelf::weights::ModelLoadOptions load_options;
     bool load_mtp_layers = false;
@@ -280,6 +281,14 @@ public:
                               std::span<const int32_t> tokens) override;
 
     uint32_t on_prefix_rank_count() override;
+    uint32_t tp_rank_count() const override { return static_cast<uint32_t>(ranks_.size()); }
+    int tp_rank_device(uint32_t rank) const override {
+        return rank < ranks_.size() ? ranks_[rank]->device_id() : 0;
+    }
+    hipStream_t tp_rank_stream(uint32_t rank) const override {
+        return rank < ranks_.size() ? ranks_[rank]->stream() : nullptr;
+    }
+    Status release_resident_decode() noexcept override;
     PagedSequenceState* on_prefix_rank_sequence(
         const PagedSequenceState& source, uint32_t rank) override;
     bool has_sequence_registration(const PagedSequenceState& source) const override;

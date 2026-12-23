@@ -1324,6 +1324,11 @@ struct ServeController::Impl {
         std::vector<shelf::runtime::ExecuteBatchOptions> tp_mm_opts;
         bool have_mm = false;
         if (exec_status.ok() && batch_has_mm) {
+            exec_status = tp != nullptr
+                ? tp->release_resident_decode()
+                : state.executor().release_resident_decode();
+        }
+        if (exec_status.ok() && batch_has_mm) {
             if (items.size() != 1u) {
                 exec_status = shelf::Status::unsupported(
                     "multimodal prefill requires a single-request batch",
@@ -2867,9 +2872,9 @@ struct ServeController::Impl {
                 return false;
             }
         } else {
-            // Non-MTP ContinuousBatcher path supports TP=1 1D-RoPE vision models
+            // Non-MTP ContinuousBatcher path supports TP=1/2 1D-RoPE vision models
             // (e.g. MuseGlimmer 1.5), both AR and DFlash2.
-            if (tp_size != 1u || state.vision_uses_mrope_) {
+            if ((tp_size != 1u && tp_size != 2u) || state.vision_uses_mrope_) {
                 return false;
             }
         }
@@ -2921,8 +2926,8 @@ struct ServeController::Impl {
                     outcome.message = "multimodal image requests are not supported with MTP+DFlash2";
                 } else if (!mtp.enabled && state.vision_uses_mrope_) {
                     outcome.message = "M-RoPE multimodal image requests require MTP serve mode";
-                } else if (!mtp.enabled && vision_tp_size != 1u) {
-                    outcome.message = "non-MTP multimodal image requests require TP=1 serve mode";
+                } else if (!mtp.enabled && vision_tp_size != 1u && vision_tp_size != 2u) {
+                    outcome.message = "non-MTP multimodal image requests require TP=1 or TP=2 serve mode";
                 } else if (state.config_.vision_cpu ? !state.vision_available_ : (state.vision_encoder_ == nullptr)) {
                     outcome.message = "multimodal image requests require --vision and a model with vision weights";
                 } else {
@@ -3158,7 +3163,9 @@ ServeController::~ServeController() {
     if (impl_ == nullptr) return;
     Impl& self = *impl_;
     const auto paused = self.mtp.batch.pause_batch();
-    const auto released = self.state.executor().release_resident_decode();
+    const auto released = self.state.tp_coordinator_ != nullptr
+        ? self.state.tp_coordinator_->release_resident_decode()
+        : self.state.executor().release_resident_decode();
     const auto& stopped = paused.ok() ? released : paused;
     if (!stopped.ok()) {
         std::fprintf(stderr, "resident decode shutdown failed: %s\n", stopped.message().c_str());

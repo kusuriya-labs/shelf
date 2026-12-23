@@ -24,6 +24,7 @@ struct VisionWorkspace {
     bf16_t* hidden = nullptr;
     bf16_t* normed = nullptr;
     bf16_t* work_a = nullptr;
+    bf16_t* output_buf = nullptr;
 
     int8_t* exl3_dense = nullptr;
     int8_t* exl3_codes = nullptr;
@@ -41,11 +42,28 @@ struct VisionWorkspace {
     std::size_t total_bytes = 0u;
 };
 
+struct VisionStageDevice {
+    int device_id = 0;
+    gpu::GpuArena* arena = nullptr;
+    hipStream_t stream = nullptr;
+};
+
+struct VisionPipelineEstimate {
+    uint32_t split_layer = 0u;
+    std::size_t stage0_arena_bytes = 0u;
+    std::size_t stage1_arena_bytes = 0u;
+};
+
 class VisionEncoder {
  public:
     static constexpr uint32_t kDefaultChunkMaxPatches = 4096u;
 
     static Result<std::size_t> estimate_total_arena_bytes(
+        const std::string& model_dir,
+        const VisionConfig& config,
+        uint32_t chunk_max_patches = kDefaultChunkMaxPatches);
+
+    static Result<VisionPipelineEstimate> estimate_pipeline_arena_bytes(
         const std::string& model_dir,
         const VisionConfig& config,
         uint32_t chunk_max_patches = kDefaultChunkMaxPatches);
@@ -57,11 +75,31 @@ class VisionEncoder {
         hipStream_t stream,
         uint32_t chunk_max_patches = kDefaultChunkMaxPatches);
 
+    static Result<std::unique_ptr<VisionEncoder>> create_pipelined(
+        const std::string& model_dir,
+        const VisionConfig& config,
+        const VisionStageDevice& stage0,
+        const VisionStageDevice& stage1,
+        uint32_t chunk_max_patches = kDefaultChunkMaxPatches);
+
     const VisionConfig& config() const noexcept { return weights_.config; }
-    std::size_t weights_arena_bytes() const noexcept { return weights_.arena_bytes; }
-    std::size_t workspace_arena_bytes() const noexcept { return workspace_.total_bytes; }
+    bool is_pipelined() const noexcept { return pipelined_; }
+    uint32_t split_layer() const noexcept { return weights_.stage.layer_end; }
+    std::size_t stage_arena_bytes(uint32_t stage) const noexcept {
+        if (stage == 0u) return weights_.arena_bytes + workspace_.total_bytes;
+        if (stage == 1u && pipelined_) {
+            return stage1_weights_.arena_bytes + stage1_workspace_.total_bytes;
+        }
+        return 0u;
+    }
+    std::size_t weights_arena_bytes() const noexcept {
+        return weights_.arena_bytes + (pipelined_ ? stage1_weights_.arena_bytes : 0u);
+    }
+    std::size_t workspace_arena_bytes() const noexcept {
+        return workspace_.total_bytes + (pipelined_ ? stage1_workspace_.total_bytes : 0u);
+    }
     std::size_t total_arena_bytes() const noexcept {
-        return weights_.arena_bytes + workspace_.total_bytes;
+        return weights_arena_bytes() + workspace_arena_bytes();
     }
 
     Status encode(
@@ -84,10 +122,17 @@ class VisionEncoder {
         uint32_t chunk_images,
         bf16_t* chunk_out_dev,
         const VisionWorkspace& ws,
+        const VisionWorkspace* stage1_ws,
         hipStream_t stream);
 
     VisionWeights weights_;
     VisionWorkspace workspace_;
+    bool pipelined_ = false;
+    int stage0_device_ = 0;
+    int stage1_device_ = 0;
+    hipStream_t stage1_stream_ = nullptr;
+    VisionWeights stage1_weights_;
+    VisionWorkspace stage1_workspace_;
 };
 
 }  // namespace shelf::models::muse_glimmer::vision

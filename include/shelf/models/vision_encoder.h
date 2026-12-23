@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace shelf::models {
 
@@ -20,6 +22,14 @@ struct VisionReservePlan {
     uint32_t spatial_merge_size = 0u;
     uint32_t out_hidden_size = 0u;
     std::size_t reserve_bytes = 0u;
+    std::vector<std::size_t> rank_reserve_bytes;
+    uint32_t pipeline_split_layer = 0u;
+};
+
+struct VisionRankTarget {
+    int device_id = 0;
+    gpu::GpuArena* arena = nullptr;
+    hipStream_t stream = nullptr;
 };
 
 class VisionEncoderSession {
@@ -33,7 +43,8 @@ class VisionEncoderSession {
     static Result<VisionReservePlan> plan_reserve(
         const std::string& model_dir,
         uint32_t expected_out_hidden_size = 0u,
-        uint32_t chunk_max_patches = kDefaultChunkMaxPatches);
+        uint32_t chunk_max_patches = kDefaultChunkMaxPatches,
+        uint32_t tp_size = 1u);
 
     static Result<std::unique_ptr<VisionEncoderSession>> create(
         const std::string& model_dir,
@@ -42,7 +53,16 @@ class VisionEncoderSession {
         uint32_t expected_out_hidden_size = 0u,
         uint32_t chunk_max_patches = kDefaultChunkMaxPatches);
 
+    static Result<std::unique_ptr<VisionEncoderSession>> create_for_ranks(
+        const std::string& model_dir,
+        std::span<const VisionRankTarget> ranks,
+        uint32_t expected_out_hidden_size = 0u,
+        uint32_t chunk_max_patches = kDefaultChunkMaxPatches);
+
     [[nodiscard]] bool uses_mrope() const noexcept;
+    [[nodiscard]] bool is_pipelined() const noexcept;
+    [[nodiscard]] uint32_t pipeline_split_layer() const noexcept;
+    [[nodiscard]] std::size_t stage_arena_bytes(uint32_t stage) const noexcept;
     [[nodiscard]] uint32_t patch_dim() const noexcept;
     [[nodiscard]] uint32_t spatial_merge_size() const noexcept;
     [[nodiscard]] uint32_t out_hidden_size() const noexcept;

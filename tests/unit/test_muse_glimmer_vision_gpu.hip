@@ -714,6 +714,153 @@ void run_parity_case(
     check(leak <= 64 * 1024, "zero_vram_leak", "delta=" + std::to_string(leak));
 }
 
+void run_pipelined_pp2_case(
+    const fs::path& tmp,
+    const char* tag,
+    const MiniCfg& c,
+    bool use_exl3,
+    uint32_t chunk_max_patches,
+    const std::vector<uint32_t>& grid_thw,
+    uint32_t seed) {
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count < 2) {
+        std::printf("  [%s] skipped (device_count=%d)\n", tag, dev_count);
+        return;
+    }
+    const fs::path dir = tmp / tag;
+    (void)write_synthetic_checkpoint(dir, c, use_exl3, seed);
+
+    auto plan1_res = shelf::models::VisionEncoderSession::plan_reserve(
+        dir.string(), c.text_hidden, chunk_max_patches, 1u);
+    auto plan2_res = shelf::models::VisionEncoderSession::plan_reserve(
+        dir.string(), c.text_hidden, chunk_max_patches, 2u);
+    check(plan1_res.ok() && plan2_res.ok(), "pp2_plan_reserve");
+    if (!plan1_res.ok() || !plan2_res.ok()) return;
+    const auto& p2 = plan2_res.value();
+    check(p2.rank_reserve_bytes.size() == 2u &&
+              p2.rank_reserve_bytes[0] > 0u && p2.rank_reserve_bytes[1] > 0u &&
+              p2.pipeline_split_layer > 0u && p2.pipeline_split_layer < c.num_layers,
+          "pp2_split_balance");
+
+    const uint32_t num_images = static_cast<uint32_t>(grid_thw.size() / 3u);
+    uint32_t num_patches = 0u;
+    uint32_t out_rows = 0u;
+    for (uint32_t i = 0u; i < num_images; ++i) {
+        const uint32_t gh = grid_thw[i * 3u + 1u];
+        const uint32_t gw = grid_thw[i * 3u + 2u];
+        num_patches += gh * gw;
+        out_rows += (gh / c.merge_size) * (gw / c.merge_size);
+    }
+    std::mt19937 prng(seed + 777u);
+    std::uniform_real_distribution<float> pdist(-1.0f, 1.0f);
+    std::vector<bf16_t> pixels(static_cast<std::size_t>(num_patches) * c.patch_dim());
+    for (bf16_t& x : pixels) x = f32_to_bf16(pdist(prng));
+
+    hipStream_t s0 = nullptr, s1 = nullptr;
+    check(hipSetDevice(0) == hipSuccess && hipStreamCreate(&s0) == hipSuccess, "pp2_stream0");
+    check(hipSetDevice(1) == hipSuccess && hipStreamCreate(&s1) == hipSuccess, "pp2_stream1");
+    (void)hipSetDevice(0);
+
+    const std::size_t out_bytes =
+        static_cast<std::size_t>(out_rows) * c.text_hidden * sizeof(bf16_t);
+    std::vector<bf16_t> ref_bf16(static_cast<std::size_t>(out_rows) * c.text_hidden);
+    {
+        auto a0 = shelf::gpu::GpuArena::create(
+            0, plan1_res.value().reserve_bytes + 8u * 1024u * 1024u);
+        check(a0.ok(), "pp2_ref_arena");
+        if (!a0.ok()) return;
+        auto arena0 = a0.release();
+        auto enc_res = shelf::models::VisionEncoderSession::create(
+            dir.string(), arena0, s0, c.text_hidden, chunk_max_patches);
+        check(enc_res.ok(), "pp2_ref_create");
+        if (!enc_res.ok()) return;
+        bf16_t* out_dev = nullptr;
+        check(hipMalloc(reinterpret_cast<void**>(&out_dev), out_bytes) == hipSuccess, "pp2_ref_out");
+        check(enc_res.value()->encode(
+                  pixels.data(), num_patches, grid_thw.data(), num_images, out_dev, out_rows, s0)
+                  .ok(),
+              "pp2_ref_encode");
+        check(hipMemcpy(ref_bf16.data(), out_dev, out_bytes, hipMemcpyDeviceToHost) == hipSuccess,
+              "pp2_ref_d2h");
+        (void)hipFree(out_dev);
+        (void)hipStreamSynchronize(s0);
+    }
+
+    auto run_pp2 = [&](bool verify_exact) {
+        auto a0 = shelf::gpu::GpuArena::create(0, p2.rank_reserve_bytes[0] + 8u * 1024u * 1024u);
+        auto a1 = shelf::gpu::GpuArena::create(1, p2.rank_reserve_bytes[1] + 8u * 1024u * 1024u);
+        check(a0.ok() && a1.ok(), "pp2_arenas");
+        if (!a0.ok() || !a1.ok()) return;
+        auto arena0 = a0.release();
+        auto arena1 = a1.release();
+        const shelf::models::VisionRankTarget targets[2] = {
+            {0, &arena0, s0},
+            {1, &arena1, s1},
+        };
+        auto enc_res = shelf::models::VisionEncoderSession::create_for_ranks(
+            dir.string(), targets, c.text_hidden, chunk_max_patches);
+        check(enc_res.ok(), "pp2_create", enc_res.ok() ? "" : enc_res.status().message());
+        if (!enc_res.ok()) return;
+        auto enc = enc_res.release();
+        check(enc->is_pipelined() && enc->stage_arena_bytes(0u) > 0u &&
+                  enc->stage_arena_bytes(1u) > 0u,
+              "pp2_active_stages");
+
+        (void)hipSetDevice(0);
+        bf16_t* out_dev = nullptr;
+        check(hipMalloc(reinterpret_cast<void**>(&out_dev), out_bytes) == hipSuccess, "pp2_out");
+        double encode_ms = 0.0;
+        shelf::Status st = enc->encode(
+            pixels.data(), num_patches, grid_thw.data(), num_images,
+            out_dev, out_rows, s0, &encode_ms);
+        check(st.ok(), tag, st.ok() ? "" : st.message());
+        if (verify_exact && st.ok()) {
+            std::vector<bf16_t> got_bf16(ref_bf16.size());
+            check(hipMemcpy(got_bf16.data(), out_dev, out_bytes, hipMemcpyDeviceToHost) == hipSuccess,
+                  "pp2_d2h");
+            std::size_t mismatches = 0u;
+            for (std::size_t i = 0u; i < ref_bf16.size(); ++i) {
+                if (got_bf16[i].data != ref_bf16[i].data) ++mismatches;
+            }
+            std::printf("  [%s] split=%u r0=%.2fMiB r1=%.2fMiB exact_mismatches=%zu encode_ms=%.2f\n",
+                        tag, enc->pipeline_split_layer(),
+                        static_cast<double>(enc->stage_arena_bytes(0u)) / (1024.0 * 1024.0),
+                        static_cast<double>(enc->stage_arena_bytes(1u)) / (1024.0 * 1024.0),
+                        mismatches, encode_ms);
+            check(mismatches == 0u, "pp2_exact_parity", "mismatches=" + std::to_string(mismatches));
+        }
+        (void)hipFree(out_dev);
+        (void)hipSetDevice(0);
+        (void)hipStreamSynchronize(s0);
+        (void)hipSetDevice(1);
+        (void)hipStreamSynchronize(s1);
+        (void)hipSetDevice(0);
+    };
+
+    run_pp2(true);
+    std::size_t free0_before = 0u, free1_before = 0u, tot = 0u;
+    (void)hipSetDevice(0);
+    (void)hipMemGetInfo(&free0_before, &tot);
+    (void)hipSetDevice(1);
+    (void)hipMemGetInfo(&free1_before, &tot);
+    run_pp2(false);
+    std::size_t free0_after = 0u, free1_after = 0u;
+    (void)hipSetDevice(0);
+    (void)hipMemGetInfo(&free0_after, &tot);
+    (void)hipSetDevice(1);
+    (void)hipMemGetInfo(&free1_after, &tot);
+    (void)hipSetDevice(0);
+    (void)hipStreamDestroy(s0);
+    (void)hipSetDevice(1);
+    (void)hipStreamDestroy(s1);
+    (void)hipSetDevice(0);
+    const int64_t leak0 = static_cast<int64_t>(free0_before) - static_cast<int64_t>(free0_after);
+    const int64_t leak1 = static_cast<int64_t>(free1_before) - static_cast<int64_t>(free1_after);
+    std::printf("  [%s] vram_delta_bytes r0=%lld r1=%lld\n",
+                tag, static_cast<long long>(leak0), static_cast<long long>(leak1));
+    check(leak0 <= 64 * 1024 && leak1 <= 64 * 1024, "pp2_zero_vram_leak");
+}
+
 }  // namespace
 
 int main() {
@@ -753,6 +900,12 @@ int main() {
     {
         MiniCfg c{};
         run_parity_case(tmp, "exl3_6bit_hd96_multiwin", c, true, 64u, {1u, 6u, 8u}, 0.9985, 505u);
+    }
+    // 6. PP=2 layer-split exact bit-for-bit parity (EXL3 6-bit + oversized temp workspace)
+    {
+        MiniCfg c{};
+        run_pipelined_pp2_case(tmp, "pp2_exl3_exact", c, true, 64u, {1u, 6u, 8u}, 606u);
+        run_pipelined_pp2_case(tmp, "pp2_bf16_oversized_exact", c, false, 16u, {1u, 6u, 8u}, 707u);
     }
 
     fs::remove_all(tmp, ec);
