@@ -76,6 +76,16 @@ inline constexpr const char* kMuseMcuSymTailHsRefine6M32 = "shelf_muse_mcu_tail_
 inline constexpr const char* kMuseMcuSymTailSampleStochHs = "shelf_muse_mcu_tail_sample_stoch_hs";
 inline constexpr const char* kMuseMcuSymTailSampleStochFull = "shelf_muse_mcu_tail_sample_stoch_full";
 inline constexpr const char* kMuseMcuSymTailSampleRewind = "shelf_muse_mcu_tail_sample_rewind";
+inline constexpr const char* kMuseMcuSymLoopLoraPrep = "shelf_muse_mcu_loop_lora_prep";
+inline constexpr const char* kMuseMcuSymSleepLoraRenorm = "shelf_muse_mcu_sleep_lora_renorm";
+
+inline constexpr std::uint32_t kMuseMcuMaxKvMaskSpans = 8u;
+inline constexpr std::uint32_t kMuseMcuMaxLoopExtraPasses = 2u;
+inline constexpr std::uint32_t kMuseMcuDefaultLoopStart = 24u;
+inline constexpr std::uint32_t kMuseMcuDefaultLoopEnd = 36u;
+inline constexpr std::uint32_t kMuseMcuMaxLoraRank = 32u;
+inline constexpr std::uint32_t kMuseMcuTapProjDim = 64u;
+inline constexpr std::uint32_t kMuseMcuNodeFlagReadOnlyKv = 1u << 0u;
 
 inline constexpr std::uint32_t kMuseMcuMaxRows = 32u;
 inline constexpr std::uint32_t kMuseMcuAttnRowChunk = 8u;
@@ -124,8 +134,18 @@ static_assert(kMuseMcuTpInboxMinBytes <= ::shelf::runtime::kTpFgInboxBytes);
 
 struct alignas(64) MuseMcuControlState {
     float last_min_margin = 0.0f;
-    std::uint32_t reserved0 = 0u;
+    float last_top1_val = 0.0f;
+    float last_top2_val = 0.0f;
+    float last_approx_entropy = 0.0f;
+    std::int32_t last_top1_id = 0;
+    std::uint32_t last_rows = 0u;
     std::uint64_t steps_executed = 0u;
+    float tap_l2_mid = 0.0f;
+    float tap_l2_deep = 0.0f;
+    float tap_cos_mid_deep = 1.0f;
+    std::uint32_t reserved0 = 0u;
+    float tap_proj_mid[kMuseMcuTapProjDim]{};
+    float tap_proj_deep[kMuseMcuTapProjDim]{};
 };
 
 struct alignas(256) MuseMcuWorkspace {
@@ -245,14 +265,30 @@ struct alignas(64) MuseMcuDynamicArgs {
     void* tp_my_inbox = nullptr;
     void* tp_peer_inbox = nullptr;
     std::uint32_t* tp_aborted = nullptr;
+    float global_attn_scale_mult = 1.0f;
+    float ach_prompt_bias = 0.0f;
+    std::uint32_t ach_prompt_end = 0u;
+    std::uint32_t kv_mask_span_count = 0u;
+    std::uint32_t kv_mask_begin[kMuseMcuMaxKvMaskSpans]{};
+    std::uint32_t kv_mask_end[kMuseMcuMaxKvMaskSpans]{};
+    std::uint32_t tap_telemetry_enabled = 0u;
+    const bf16_t* loop_lora_a = nullptr;
+    const bf16_t* loop_lora_b = nullptr;
+    std::uint32_t loop_lora_rank = 0u;
+    std::uint32_t loop_lora_slots = 0u;
+    float loop_lora_scale = 0.0f;
+    const bf16_t* sleep_lora_a = nullptr;
+    const bf16_t* sleep_lora_b = nullptr;
+    std::uint32_t sleep_lora_rank = 0u;
+    float sleep_lora_scale = 0.0f;
 };
 
 struct alignas(64) MuseMcuLayerNodeArgs {
     const MuseMcuDynamicArgs* dyn = nullptr;
     std::uint32_t layer_idx = 0u;
     std::uint32_t tap_slot = 0xFFFFFFFFu;
-    std::uint32_t reserved0 = 0u;
-    std::uint32_t reserved1 = 0u;
+    std::uint32_t flags = 0u;
+    std::uint32_t aux_slot = 0u;
 };
 
 }

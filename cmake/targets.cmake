@@ -882,6 +882,7 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/model/executor_definition.cpp
     src/shelf/models/muse_glimmer/model/mcu_decode.hip
     src/shelf/models/muse_glimmer/model/mcu_worker_images.cpp
+    src/shelf/models/muse_glimmer/model/sidecar_v6.cpp
     src/shelf/models/muse_glimmer/model/verify_mk_dispatch.hip
     src/shelf/models/muse_glimmer/kernels/sparse_attention.hip
     src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip

@@ -16,6 +16,7 @@
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
+#include <shelf/models/muse_glimmer/sidecar_v6.h>
 
 #include <algorithm>
 #include <array>
@@ -66,7 +67,9 @@ constexpr std::uint16_t kVarGemm4MlpDownM32 = 29u;
 constexpr std::uint16_t kVarTailLmHead6M32 = 30u;
 constexpr std::uint16_t kVarTailHsFwdM32 = 31u;
 constexpr std::uint16_t kVarTailHsRefine6M32 = 32u;
-constexpr std::uint32_t kMcuVariantCount = 33u;
+constexpr std::uint16_t kVarLoopLoraPrep = 33u;
+constexpr std::uint16_t kVarSleepLoraRenorm = 34u;
+constexpr std::uint32_t kMcuVariantCount = 35u;
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
@@ -293,6 +296,7 @@ enum class NodeGridKind : std::uint8_t {
     GemmGate = 13,
     GemmO = 14,
     MlpDown = 15,
+    SleepLora = 16,
 };
 
 struct McuNodeMeta {
@@ -300,6 +304,7 @@ struct McuNodeMeta {
     std::uint16_t layer_idx = 0xFFFFu;
     NodeGridKind kind = NodeGridKind::Fixed;
     std::uint8_t is_swa = 0u;
+    std::uint8_t loop_pass = 0u;
 };
 
 }
@@ -321,6 +326,9 @@ struct MuseGlimmerMcuSession::Impl {
     bool last_run_lm = false;
     bool last_use_hs = false;
     bool last_stoch = false;
+    std::uint32_t last_loop_passes = 0u;
+    bool last_sleep_lora = false;
+    bool has_loop_plan = false;
     bool bindings_valid = false;
     std::uint32_t tp_size = 1u;
     std::uint32_t tp_seq_base = 0u;
@@ -415,6 +423,8 @@ struct MuseGlimmerMcuSession::Impl {
             {kVarTailLmHead6M32, kMuseMcuSymTailLmHead6M32},
             {kVarTailHsFwdM32, kMuseMcuSymTailHsFwdM32},
             {kVarTailHsRefine6M32, kMuseMcuSymTailHsRefine6M32},
+            {kVarLoopLoraPrep, kMuseMcuSymLoopLoraPrep},
+            {kVarSleepLoraRenorm, kMuseMcuSymSleepLoraRenorm},
         }};
         for (const auto& [vid, sym] : syms) {
             auto r = mod.resolve_symbol(queue, sym);
@@ -426,12 +436,18 @@ struct MuseGlimmerMcuSession::Impl {
         }
 
         layer_count = static_cast<std::uint32_t>(host_layers.size());
+        has_loop_plan = (tp_size == 1u && layer_count > kMuseMcuDefaultLoopEnd + 1u);
+        const std::uint32_t loop_span =
+            has_loop_plan ? (kMuseMcuDefaultLoopEnd - kMuseMcuDefaultLoopStart + 1u) : 0u;
+        const std::uint32_t loop_largs_count =
+            has_loop_plan ? (kMuseMcuMaxLoopExtraPasses * (loop_span + 2u)) : 0u;
+        const std::uint32_t total_largs = layer_count + loop_largs_count;
         swa_window = 0u;
         for (const auto& hl : host_layers) {
             if (hl.sliding_window > swa_window) swa_window = hl.sliding_window;
         }
         const std::size_t layers_bytes = host_layers.size() * sizeof(MuseGlimmerLayerDesc);
-        const std::size_t largs_bytes = host_layers.size() * sizeof(MuseMcuLayerNodeArgs);
+        const std::size_t largs_bytes = static_cast<std::size_t>(total_largs) * sizeof(MuseMcuLayerNodeArgs);
         hipError_t alloc_err = hipSuccess;
         if ((alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_dyn), sizeof(MuseMcuDynamicArgs),
                                        hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
@@ -448,16 +464,51 @@ struct MuseGlimmerMcuSession::Impl {
                                      __FILE__, __LINE__);
         }
 
-        std::vector<MuseMcuLayerNodeArgs> h_largs(layer_count);
+        std::vector<MuseMcuLayerNodeArgs> h_largs(total_largs);
         for (std::uint32_t l = 0u; l < layer_count; ++l) {
             h_largs[l].dyn = dev_dyn;
             h_largs[l].layer_idx = l;
             h_largs[l].tap_slot = 0xFFFFFFFFu;
+            h_largs[l].flags = 0u;
+            h_largs[l].aux_slot = 0u;
             for (std::size_t tp = 0u; tp < st.hidden_taps.size(); ++tp) {
                 if (st.hidden_taps[tp] == l) {
                     h_largs[l].tap_slot = static_cast<std::uint32_t>(tp);
                     break;
                 }
+            }
+        }
+        std::uint32_t cur_larg = layer_count;
+        std::array<std::uint32_t, kMuseMcuMaxLoopExtraPasses> loop_entry_larg{};
+        std::array<std::uint32_t, kMuseMcuMaxLoopExtraPasses> loop_exit_larg{};
+        std::array<std::uint32_t, kMuseMcuMaxLoopExtraPasses> loop_body_larg_base{};
+        if (has_loop_plan) {
+            for (std::uint32_t p = 0u; p < kMuseMcuMaxLoopExtraPasses; ++p) {
+                loop_entry_larg[p] = cur_larg++;
+                h_largs[loop_entry_larg[p]].dyn = dev_dyn;
+                h_largs[loop_entry_larg[p]].layer_idx = kMuseMcuDefaultLoopEnd;
+                h_largs[loop_entry_larg[p]].tap_slot = 0xFFFFFFFFu;
+                h_largs[loop_entry_larg[p]].flags = kMuseMcuNodeFlagReadOnlyKv;
+                h_largs[loop_entry_larg[p]].aux_slot =
+                    ((p * 2u) << 16u) | kMuseMcuDefaultLoopStart;
+
+                loop_body_larg_base[p] = cur_larg;
+                for (std::uint32_t l = kMuseMcuDefaultLoopStart; l <= kMuseMcuDefaultLoopEnd; ++l) {
+                    auto& la = h_largs[cur_larg++];
+                    la.dyn = dev_dyn;
+                    la.layer_idx = l;
+                    la.tap_slot = 0xFFFFFFFFu;
+                    la.flags = kMuseMcuNodeFlagReadOnlyKv;
+                    la.aux_slot = 0u;
+                }
+
+                loop_exit_larg[p] = cur_larg++;
+                h_largs[loop_exit_larg[p]].dyn = dev_dyn;
+                h_largs[loop_exit_larg[p]].layer_idx = kMuseMcuDefaultLoopEnd;
+                h_largs[loop_exit_larg[p]].tap_slot = 0xFFFFFFFFu;
+                h_largs[loop_exit_larg[p]].flags = kMuseMcuNodeFlagReadOnlyKv;
+                h_largs[loop_exit_larg[p]].aux_slot =
+                    ((p * 2u + 1u) << 16u) | (kMuseMcuDefaultLoopEnd + 1u);
             }
         }
 
@@ -477,11 +528,11 @@ struct MuseGlimmerMcuSession::Impl {
 
         *host_ctrl = MuseMcuControlState{};
 
-        const std::uint32_t ptr_dyn_idx = layer_count;
-        const std::uint32_t total_ptrs = layer_count + 1u;
+        const std::uint32_t ptr_dyn_idx = total_largs;
+        const std::uint32_t total_ptrs = total_largs + 1u;
 
         std::vector<mcu::McuPtrArg> h_ptrs(total_ptrs);
-        for (std::uint32_t l = 0u; l < layer_count; ++l) {
+        for (std::uint32_t l = 0u; l < total_largs; ++l) {
             h_ptrs[l].ptr = reinterpret_cast<std::uint64_t>(dev_layer_args + l);
         }
         h_ptrs[ptr_dyn_idx].ptr = reinterpret_cast<std::uint64_t>(dev_dyn);
@@ -501,7 +552,9 @@ struct MuseGlimmerMcuSession::Impl {
 
         auto push_node = [&](std::uint16_t var_id, std::uint32_t flags, std::int32_t ptr_idx,
                              std::uint32_t wgx, NodeGridKind kind,
-                             std::uint16_t layer_tag = 0xFFFFu) -> std::uint16_t {
+                             std::uint16_t layer_tag = 0xFFFFu,
+                             std::uint8_t loop_pass = 0u,
+                             std::uint8_t init_enabled = 1u) -> std::uint16_t {
             const std::uint16_t pc = static_cast<std::uint16_t>(h_plan.size());
             mcu::McuPlanNode n{};
             n.variant_id = var_id;
@@ -511,18 +564,22 @@ struct MuseGlimmerMcuSession::Impl {
             h_plan.push_back(n);
             h_src_idx.push_back(ptr_idx);
             mcu::McuRuntimeNodeBinding b{};
-            b.enabled = 1u;
+            b.enabled = init_enabled;
             b.variant_id = var_id;
             b.variant_override = 0xFFFFFFFFu;
             b.workgroup_count_x = wgx;
             b.workgroup_count_y = 1u;
             b.workgroup_count_z = 1u;
             base_bindings.push_back(b);
-            if (kind != NodeGridKind::Fixed) {
+            if (kind != NodeGridKind::Fixed || loop_pass != 0u) {
+                std::uint32_t resolved_layer = UINT32_MAX;
+                if (ptr_idx >= 0 && static_cast<std::size_t>(ptr_idx) < h_largs.size()) {
+                    resolved_layer = h_largs[static_cast<std::size_t>(ptr_idx)].layer_idx;
+                }
                 const std::uint8_t layer_is_swa =
-                    (ptr_idx >= 0 && static_cast<std::size_t>(ptr_idx) < host_layers.size() &&
-                     host_layers[static_cast<std::size_t>(ptr_idx)].sliding_window != 0u) ? 1u : 0u;
-                node_meta.push_back(McuNodeMeta{pc, layer_tag, kind, layer_is_swa});
+                    (resolved_layer < host_layers.size() &&
+                     host_layers[resolved_layer].sliding_window != 0u) ? 1u : 0u;
+                node_meta.push_back(McuNodeMeta{pc, layer_tag, kind, layer_is_swa, loop_pass});
             }
             return pc;
         };
@@ -551,7 +608,36 @@ struct MuseGlimmerMcuSession::Impl {
             push_node(kVarSwigluQuant, kHwBar, lptr, swiglu_per_row, NodeGridKind::Rows20);
             push_node(kVarGemm4MlpDown, kHwBarChainSig, lptr, 104u * kMuseMcuMlpDownSplits, NodeGridKind::MlpDown);
             push_node(kVarPostFfTapNextPreAttn, kChain, lptr, 1u, NodeGridKind::Rows);
+
+            if (has_loop_plan && l == kMuseMcuDefaultLoopEnd) {
+                for (std::uint32_t p = 0u; p < kMuseMcuMaxLoopExtraPasses; ++p) {
+                    const std::uint8_t lp_tag = static_cast<std::uint8_t>(p + 1u);
+                    push_node(kVarLoopLoraPrep, kHwBar,
+                              static_cast<std::int32_t>(loop_entry_larg[p]),
+                              1u, NodeGridKind::Rows, 0xFFFFu, lp_tag, 0u);
+                    for (std::uint32_t ll = 0u; ll < loop_span; ++ll) {
+                        const std::int32_t llptr = static_cast<std::int32_t>(loop_body_larg_base[p] + ll);
+                        push_node(kVarGemm5Qkv, kHwBarChainSig, llptr, qkv_blk_per_split * kMuseMcuQkvSplits, NodeGridKind::GemmQkv, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarGemm5Gate, kChainLane1, llptr, gate_blk_per_split * kMuseMcuGateSplits, NodeGridKind::GemmGate, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarQkvRotAppendK5, kChain, llptr, 1u, NodeGridKind::QkvAppend, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarAttnSplitK5, kChain, llptr, local_kv_heads * 2u * kMuseMcuAttnSplits, NodeGridKind::AttnSplit, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarAttnReduceGateQ, kHwBar, llptr, attn_red_per_row, NodeGridKind::Rows4, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarGemm5O, kHwBarChainSig, llptr, 104u * kMuseMcuOSplits, NodeGridKind::GemmO, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarPostAttnResPreFfNormQ2, kChain, llptr, 1u, NodeGridKind::Rows, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarGemm4MlpGu, kHwBar, llptr, mlp_gu_blk_per_split * mlp_gu_splits, NodeGridKind::MlpGu, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarSwigluQuant, kHwBar, llptr, swiglu_per_row, NodeGridKind::Rows20, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarGemm4MlpDown, kHwBarChainSig, llptr, 104u * kMuseMcuMlpDownSplits, NodeGridKind::MlpDown, 0xFFFFu, lp_tag, 0u);
+                        push_node(kVarPostFfTapNextPreAttn, kChain, llptr, 1u, NodeGridKind::Rows, 0xFFFFu, lp_tag, 0u);
+                    }
+                    push_node(kVarLoopLoraPrep, kHwBar,
+                              static_cast<std::int32_t>(loop_exit_larg[p]),
+                              1u, NodeGridKind::Rows, 0xFFFFu, lp_tag, 0u);
+                }
+            }
         }
+
+        push_node(kVarSleepLoraRenorm, kHwBar,
+                  static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::SleepLora, 0xFFFFu, 0u, 0u);
 
         push_node(kVarTailLmHead6, kHwBar,
                   static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailLm);
@@ -629,6 +715,8 @@ struct MuseGlimmerMcuSession::Impl {
         set_var(kVarTailLmHead6M32, 256u, 1u);
         set_var(kVarTailHsFwdM32, 256u, 1u);
         set_var(kVarTailHsRefine6M32, 256u, 1u);
+        set_var(kVarLoopLoraPrep, 512u, 1u);
+        set_var(kVarSleepLoraRenorm, 512u, 1u);
 
         std::array<mcu::GpuMcuRetainedPacket, kMcuVariantCount> h_ret{};
         for (std::uint32_t i = 0u; i < kMcuVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -738,7 +826,8 @@ bool muse_glimmer_mcu_context_eligible(
         return false;
     }
     const bool has_verify = (rows > num_requests);
-    if (tp_size <= 1u && has_verify && num_requests == 1u &&
+    if (!global_muse_sidecar_v6().needs_mcu_route() &&
+        tp_size <= 1u && has_verify && num_requests == 1u &&
         (rows == 16u || max_visible_tokens > 8192u)) {
         return false;
     }
@@ -1093,6 +1182,37 @@ Status try_muse_glimmer_mcu(
     dyn.tp_peer_inbox = is_tp2 ? ctx.tp_fg_peer_inbox : nullptr;
     dyn.tp_aborted = is_tp2 ? ctx.tp_fg4_aborted : nullptr;
 
+    auto& sv6 = global_muse_sidecar_v6();
+    const bool sv6_active = sv6.fast_active();
+    std::uint32_t want_loop_passes = 0u;
+    bool want_sleep_lora = false;
+    if (sv6_active) {
+        const SidecarV6AppliedParams sp6 = sv6.resolve_step_params(rt->device);
+        dyn.global_attn_scale_mult = sp6.global_attn_scale_mult;
+        dyn.ach_prompt_bias = sp6.ach_prompt_bias;
+        dyn.ach_prompt_end = sp6.ach_prompt_end;
+        dyn.kv_mask_span_count = sp6.kv_mask_span_count;
+        for (std::uint32_t i = 0u; i < sp6.kv_mask_span_count; ++i) {
+            dyn.kv_mask_begin[i] = sp6.kv_mask_begin[i];
+            dyn.kv_mask_end[i] = sp6.kv_mask_end[i];
+        }
+        dyn.tap_telemetry_enabled = sp6.tap_telemetry_enabled;
+        dyn.loop_lora_a = sp6.loop_lora_a;
+        dyn.loop_lora_b = sp6.loop_lora_b;
+        dyn.loop_lora_rank = sp6.loop_lora_rank;
+        dyn.loop_lora_slots = sp6.loop_lora_slots;
+        dyn.loop_lora_scale = sp6.loop_lora_scale;
+        dyn.sleep_lora_a = sp6.sleep_lora_a;
+        dyn.sleep_lora_b = sp6.sleep_lora_b;
+        dyn.sleep_lora_rank = sp6.sleep_lora_rank;
+        dyn.sleep_lora_scale = sp6.sleep_lora_scale;
+        if (rt->has_loop_plan && !is_tp2) {
+            want_loop_passes = std::min(sp6.loop_extra_passes, kMuseMcuMaxLoopExtraPasses);
+        }
+        want_sleep_lora = (sp6.sleep_lora_a != nullptr && sp6.sleep_lora_b != nullptr &&
+                           sp6.sleep_lora_rank > 0u && sp6.sleep_lora_scale != 0.0f);
+    }
+
     if (has_tp_barrier) {
         auto ag = tp_barrier->agree_on_megakernel(true);
         if (!ag.ok()) return ag.status();
@@ -1107,7 +1227,9 @@ Status try_muse_glimmer_mcu(
         rt->last_verify_groups != verify_groups ||
         rt->last_run_lm != can_run_lm || rt->last_lm_groups != lm_groups ||
         rt->last_use_hs != use_head_screen || rt->last_hs_max_unique != hs_max_unique ||
-        rt->last_stoch != is_stochastic) {
+        rt->last_stoch != is_stochastic ||
+        rt->last_loop_passes != want_loop_passes ||
+        rt->last_sleep_lora != want_sleep_lora) {
         bindings_reloaded = true;
         if (hipStreamQuery(stream) != hipSuccess) {
             if (const Status wst = rt->session.wait_stream(stream, 10000u); !wst.ok()) {
@@ -1131,7 +1253,14 @@ Status try_muse_glimmer_mcu(
 
         for (const auto& nm : rt->node_meta) {
             auto& b = h_bind[nm.pc];
+            if (nm.loop_pass != 0u) {
+                b.enabled = (nm.loop_pass <= want_loop_passes) ? 1u : 0u;
+            }
             switch (nm.kind) {
+                case NodeGridKind::SleepLora:
+                    b.enabled = want_sleep_lora ? 1u : 0u;
+                    b.workgroup_count_x = rows;
+                    break;
                 case NodeGridKind::Rows:
                     b.workgroup_count_x = rows;
                     break;
@@ -1216,6 +1345,8 @@ Status try_muse_glimmer_mcu(
         rt->last_use_hs = use_head_screen;
         rt->last_hs_max_unique = hs_max_unique;
         rt->last_stoch = is_stochastic;
+        rt->last_loop_passes = want_loop_passes;
+        rt->last_sleep_lora = want_sleep_lora;
         rt->bindings_valid = true;
     }
 
@@ -1280,6 +1411,10 @@ Status try_muse_glimmer_mcu(
         return err;
     }
 
+    if (sv6_active && rt->host_ctrl != nullptr) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        sv6.on_step_completed(*rt->host_ctrl);
+    }
     if (is_tp2) {
         rt->tp_seq_base += 2u * rt->layer_count;
         if (can_run_lm && st.vocab_parallel_lm_head) {

@@ -6,6 +6,7 @@
 #include "stdio_wire.h"
 
 #include <shelf/engine/serve.h>
+#include <shelf/models/muse_glimmer/sidecar_v6.h>
 #include <shelf/runtime/runtime_request.h>
 
 #include <nlohmann/json.hpp>
@@ -551,6 +552,188 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 }
                 continue;
             }
+            if (op == "sidecar_v6") {
+                auto& sv6 = shelf::muse_glimmer::global_muse_sidecar_v6();
+                const std::string action = request.value("action", std::string{"status"});
+                if (action == "reset") {
+                    sv6.reset_all();
+                    emit_json(nlohmann::json{{"event", "sidecar_v6"}, {"action", "reset"}, {"ok", true}});
+                    continue;
+                }
+                if (action == "reset_episode") {
+                    const bool keep_inertia = request.value("keep_inertia", true);
+                    sv6.reset_episode(keep_inertia);
+                    const auto snap = sv6.snapshot();
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v6"}, {"action", "reset_episode"}, {"ok", true},
+                        {"neuromod", {{"ne", snap.neuromod.ne}, {"da", snap.neuromod.da},
+                                      {"ht5", snap.neuromod.ht5}, {"ach", snap.neuromod.ach},
+                                      {"cort", snap.neuromod.cort}}}});
+                    continue;
+                }
+                if (action == "feedback") {
+                    sv6.apply_feedback(
+                        request.value("passed", false),
+                        request.value("oracle_error", false),
+                        request.value("user_correction", false));
+                    const auto snap = sv6.snapshot();
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v6"}, {"action", "feedback"}, {"ok", true},
+                        {"salience", snap.neuromod.last_salience},
+                        {"neuromod", {{"ne", snap.neuromod.ne}, {"da", snap.neuromod.da},
+                                      {"ht5", snap.neuromod.ht5}, {"ach", snap.neuromod.ach},
+                                      {"cort", snap.neuromod.cort},
+                                      {"error_streak", snap.neuromod.error_streak},
+                                      {"success_streak", snap.neuromod.success_streak}}}});
+                    continue;
+                }
+                if (action == "set") {
+                    shelf::muse_glimmer::SidecarV6ControlConfig cfg{};
+                    cfg.enabled = request.value("enabled", true);
+                    cfg.neuromod_auto = request.value("neuromod_auto", false);
+                    cfg.trace_capture = request.value("trace_capture", false);
+                    cfg.dynamic_loop_auto = request.value("dynamic_loop_auto", false);
+                    cfg.budget_tokens = request.value("budget_tokens", 1024u);
+                    cfg.global_attn_scale_mult = request.value("global_attn_scale_mult", 1.0f);
+                    cfg.ach_prompt_bias = request.value("ach_prompt_bias", 0.0f);
+                    cfg.ach_prompt_end = request.value("ach_prompt_end", 0u);
+                    cfg.loop_extra_passes = request.value("loop_extra_passes", 0u);
+                    cfg.loop_lora_scale = request.value("loop_lora_scale", 0.0f);
+                    cfg.sleep_lora_scale = request.value("sleep_lora_scale", 0.0f);
+                    cfg.loop_trigger_th = request.value("loop_trigger_th", 0.65f);
+                    cfg.fork_trigger_th = request.value("fork_trigger_th", 0.60f);
+                    cfg.stop_trigger_th = request.value("stop_trigger_th", 0.85f);
+                    cfg.abstain_trigger_th = request.value("abstain_trigger_th", 0.88f);
+                    if (request.contains("kv_mask_spans") && request["kv_mask_spans"].is_array()) {
+                        std::uint32_t cnt = 0u;
+                        for (const auto& sp : request["kv_mask_spans"]) {
+                            if (cnt >= shelf::muse_glimmer::kMuseMcuMaxKvMaskSpans) break;
+                            if (sp.is_array() && sp.size() == 2u) {
+                                cfg.kv_mask_begin[cnt] = sp[0].get<std::uint32_t>();
+                                cfg.kv_mask_end[cnt] = sp[1].get<std::uint32_t>();
+                                ++cnt;
+                            }
+                        }
+                        cfg.kv_mask_span_count = cnt;
+                    }
+                    if (request.contains("weights_path") && request["weights_path"].is_string()) {
+                        const std::string wp = request["weights_path"].get<std::string>();
+                        if (!wp.empty()) {
+                            const auto st = sv6.load_weights_file(wp);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    const int dev_id = runtime.config().devices.empty() ? 0 : runtime.config().devices.front();
+                    if (request.contains("loop_lora_path") && request["loop_lora_path"].is_string()) {
+                        const std::string lp = request["loop_lora_path"].get<std::string>();
+                        if (!lp.empty()) {
+                            const auto st = sv6.load_loop_lora_file(lp, dev_id);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    if (request.contains("sleep_lora_path") && request["sleep_lora_path"].is_string()) {
+                        const std::string sp = request["sleep_lora_path"].get<std::string>();
+                        if (!sp.empty()) {
+                            const auto st = sv6.load_sleep_lora_file(sp, dev_id);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    sv6.set_config(cfg);
+                    if (request.contains("init_neuromod") && request["init_neuromod"].is_object()) {
+                        shelf::muse_glimmer::SidecarV6NeuromodState ns{};
+                        const auto& jn = request["init_neuromod"];
+                        ns.ne = jn.value("ne", ns.ne);
+                        ns.da = jn.value("da", ns.da);
+                        ns.ht5 = jn.value("ht5", ns.ht5);
+                        ns.ach = jn.value("ach", ns.ach);
+                        ns.cort = jn.value("cort", ns.cort);
+                        sv6.set_neuromod_state(ns);
+                    }
+                    emit_json(nlohmann::json{{"event", "sidecar_v6"}, {"action", "set"}, {"ok", true}});
+                    continue;
+                }
+                if (action == "drain_trace") {
+                    const auto rows = sv6.drain_trace();
+                    nlohmann::json arr = nlohmann::json::array();
+                    for (const auto& r : rows) {
+                        arr.push_back({
+                            {"step", r.step},
+                            {"token_id", r.token_id},
+                            {"margin", r.margin},
+                            {"entropy", r.entropy},
+                            {"tap_cos_mid_deep", r.tap_cos_mid_deep},
+                            {"tap_l2_mid", r.tap_l2_mid},
+                            {"tap_l2_deep", r.tap_l2_deep},
+                            {"meta", r.meta},
+                            {"delta_u", r.delta_u},
+                            {"scores", {
+                                {"prm_survive", r.scores.prm_survive},
+                                {"fork_risk", r.scores.fork_risk},
+                                {"stop", r.scores.stop},
+                                {"abstain", r.scores.abstain},
+                                {"loop_depth", r.scores.loop_depth},
+                                {"ne_drive", r.scores.ne_drive},
+                            }},
+                        });
+                    }
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v6"}, {"action", "drain_trace"}, {"rows", std::move(arr)}});
+                    continue;
+                }
+                const auto snap = sv6.snapshot();
+                emit_json(nlohmann::json{
+                    {"event", "sidecar_v6"},
+                    {"action", "status"},
+                    {"enabled", snap.enabled},
+                    {"weights_loaded", snap.weights_loaded},
+                    {"loop_lora_loaded", snap.loop_lora_loaded},
+                    {"sleep_lora_loaded", snap.sleep_lora_loaded},
+                    {"steps_observed", snap.steps_observed},
+                    {"loop_extra_steps", snap.loop_extra_steps},
+                    {"last_min_margin", snap.last_min_margin},
+                    {"last_top1_val", snap.last_top1_val},
+                    {"last_top2_val", snap.last_top2_val},
+                    {"last_approx_entropy", snap.last_approx_entropy},
+                    {"last_top1_id", snap.last_top1_id},
+                    {"tap_l2_mid", snap.tap_l2_mid},
+                    {"tap_l2_deep", snap.tap_l2_deep},
+                    {"tap_cos_mid_deep", snap.tap_cos_mid_deep},
+                    {"active_loop_extra_passes", snap.active_loop_extra_passes},
+                    {"active_global_attn_scale_mult", snap.active_global_attn_scale_mult},
+                    {"active_ach_prompt_bias", snap.active_ach_prompt_bias},
+                    {"trace_size", snap.trace_size},
+                    {"neuromod", {
+                        {"ne", snap.neuromod.ne},
+                        {"da", snap.neuromod.da},
+                        {"ht5", snap.neuromod.ht5},
+                        {"ach", snap.neuromod.ach},
+                        {"cort", snap.neuromod.cort},
+                        {"peak_ne", snap.neuromod.peak_ne},
+                        {"peak_da", snap.neuromod.peak_da},
+                        {"last_salience", snap.neuromod.last_salience},
+                        {"repeat_streak", snap.neuromod.repeat_streak},
+                        {"step_count", snap.neuromod.step_count},
+                    }},
+                    {"scores", {
+                        {"prm_survive", snap.scores.prm_survive},
+                        {"fork_risk", snap.scores.fork_risk},
+                        {"stop", snap.scores.stop},
+                        {"abstain", snap.scores.abstain},
+                        {"loop_depth", snap.scores.loop_depth},
+                        {"ne_drive", snap.scores.ne_drive},
+                    }},
+                });
+                continue;
+            }
             if (op == "generate") {
                 (void)parse_generate(*serve, runtime, input, request, batch_frames);
                 continue;
@@ -636,7 +819,11 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     const auto usage = runtime.pool_usage();
     std::fprintf(stderr, "SERVE_POOL_USAGE kv=%u seq=%u gdn=%u\n",
                  usage.kv_used_pages, usage.sequence_used_slots, usage.gdn_used_slots);
+    auto sv6_shut = shelf::muse_glimmer::global_muse_sidecar_v6().shutdown();
     auto shutdown_st = runtime.shutdown();
+    if (!sv6_shut.ok() && shutdown_st.ok()) {
+        shutdown_st = sv6_shut;
+    }
     if (!shutdown_st.ok()) {
         fprintf(stderr, "runtime shutdown failed: %s\n", shutdown_st.message().c_str());
         return 1;
