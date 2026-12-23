@@ -333,7 +333,7 @@ bool activation_quantize_fp8_finegrained_vec_supported(
     uint32_t k, uint32_t k_padded, uint32_t input_row_stride) {
     if (k != k_padded || (k & 7u) != 0u)
         return false;
-    if (k != 5120u && k != 6144u && k != 17408u && k != 8704u && k != 3072u)
+    if (k != 4096u && k != 5120u && k != 6144u && k != 12288u && k != 17408u && k != 8704u && k != 3072u)
         return false;
     if ((reinterpret_cast<uintptr_t>(input) & 15u) != 0u)
         return false;
@@ -452,6 +452,13 @@ hipError_t launch_activation_quantize_fp8_finegrained(
     if (row_index == nullptr &&
         activation_quantize_fp8_finegrained_vec_supported(input, codes, k, k_padded, input_row_stride)) {
         switch (k) {
+            case 4096u:
+                activation_quantize_fp8_finegrained_vec_kernel<4096u, 4096u>
+                    <<<rows, kThreadsPerRow, 0, stream>>>(
+                        input, codes, scales, input_row_stride,
+                        code_row_stride_bytes, scale_row_stride_bytes);
+                if (specialized != nullptr) *specialized = true;
+                return hipGetLastError();
             case 5120u: {
                 ActivationQuantizeFp8FinegrainedK5120Args k5120{};
                 k5120.input = input;
@@ -467,6 +474,13 @@ hipError_t launch_activation_quantize_fp8_finegrained(
             }
             case 6144u:
                 activation_quantize_fp8_finegrained_vec_kernel<6144u, 6144u>
+                    <<<rows, kThreadsPerRow, 0, stream>>>(
+                        input, codes, scales, input_row_stride,
+                        code_row_stride_bytes, scale_row_stride_bytes);
+                if (specialized != nullptr) *specialized = true;
+                return hipGetLastError();
+            case 12288u:
+                activation_quantize_fp8_finegrained_vec_kernel<12288u, 12288u>
                     <<<rows, kThreadsPerRow, 0, stream>>>(
                         input, codes, scales, input_row_stride,
                         code_row_stride_bytes, scale_row_stride_bytes);

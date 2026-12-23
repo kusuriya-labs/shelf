@@ -580,7 +580,7 @@ int main() {
     }
     shelf::gpu::GpuArena arena = arena_result.release();
 
-    const uint32_t production_k[] = {5120u, 6144u, 17408u, 8704u, 3072u};
+    const uint32_t production_k[] = {4096u, 5120u, 6144u, 12288u, 17408u, 8704u, 3072u};
     const uint32_t row_list[] = {1u, 2u, 16u, 128u};
 
     std::printf("\n-- production shapes: all patterns, specialized vs generic vs cpu --\n");
@@ -604,7 +604,7 @@ int main() {
 
     std::printf("\n-- non-production k: auto dispatch equals generic --\n");
     {
-        const uint32_t other_k[] = {1024u, 10240u, 2048u, 4096u, 8192u};
+        const uint32_t other_k[] = {1024u, 10240u, 2048u, 8192u};
         for (uint32_t rows : row_list) {
             for (uint32_t k : other_k) {
                 check_fallback_shape(rows, k, arena, stream);

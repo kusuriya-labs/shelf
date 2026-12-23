@@ -60,6 +60,9 @@ __device__ __forceinline__ uint32_t choose_m1_splits(uint32_t total_nb, uint32_t
     if (max_sp > k_chunks) max_sp = k_chunks;
     if (max_sp < 1u) max_sp = 1u;
     if (total_nb >= kGrid && (total_nb % kGrid) == 0u) return 1u;
+    if (total_nb < kGrid && (kGrid % total_nb) == 0u && (kGrid / total_nb) <= max_sp) {
+        return kGrid / total_nb;
+    }
     if (total_nb <= 48u && max_sp >= 3u) return 3u;
     if (total_nb > kGrid && max_sp >= 4u) return 4u;
     if (total_nb < kGrid) {
@@ -113,7 +116,17 @@ __device__ __forceinline__ void rmsnorm_and_prequant_m1(
 
     const uint32_t w_idx = (proj_idx == 0u) ? w0 : ((proj_idx == 1u) ? w1 : w2);
     const auto& w = args.weights[w_idx];
-    if (w.format != kEncBf16) {
+    if (w.format == kEncFp8) {
+        float qsc = 0.0f;
+        const uint32_t packed = quantize_128_chunk_fp8(
+            bf16_ptr(&n0), bf16_ptr(&n1), bf16_ptr(&n2), bf16_ptr(&n3),
+            lane, qsc);
+        uint32_t* qc = reinterpret_cast<uint32_t*>(args.scratch + kGdnDenseOffQCodes);
+        float* qs = reinterpret_cast<float*>(args.scratch + kGdnDenseOffQScales);
+        const uint32_t q_slot = proj_idx * h_blocks + kc;
+        qc[q_slot * 32u + lane] = packed;
+        if (lane == 0u) qs[q_slot] = qsc;
+    } else if (w.format != kEncBf16) {
         const uint16_t* suh = static_cast<const uint16_t*>(w.payload.exl3.suh) + col0;
         float qsc = 0.0f;
         const uint32_t packed = quantize_128_chunk(
@@ -375,7 +388,16 @@ __device__ __forceinline__ void run_gdn_core_m1(
             dst[2] = g2;
             dst[3] = g3;
 
-            if (w_out.format != kEncBf16) {
+            if (w_out.format == kEncFp8) {
+                float qsc = 0.0f;
+                const uint32_t packed = quantize_128_chunk_fp8(
+                    bf16_ptr(&g0), bf16_ptr(&g1), bf16_ptr(&g2), bf16_ptr(&g3),
+                    lane, qsc);
+                uint32_t* qc = reinterpret_cast<uint32_t*>(args.scratch + kGdnDenseOffQCodes);
+                float* qs = reinterpret_cast<float*>(args.scratch + kGdnDenseOffQScales);
+                qc[h * 32u + lane] = packed;
+                if (lane == 0u) qs[h] = qsc;
+            } else if (w_out.format != kEncBf16) {
                 const uint16_t* suh = static_cast<const uint16_t*>(w_out.payload.exl3.suh) + h * 128u + lane * 4u;
                 float qsc = 0.0f;
                 const uint32_t packed = quantize_128_chunk(
@@ -677,7 +699,16 @@ __device__ __forceinline__ void run_attn_core_m1(
             dst[1] = v1;
             dst[2] = v2;
             dst[3] = v3;
-            if (w_o.format != kEncBf16) {
+            if (w_o.format == kEncFp8) {
+                float qsc = 0.0f;
+                const uint32_t packed = quantize_128_chunk_fp8(
+                    bf16_ptr(&v0), bf16_ptr(&v1), bf16_ptr(&v2), bf16_ptr(&v3),
+                    lane, qsc);
+                uint32_t* qc = reinterpret_cast<uint32_t*>(args.scratch + kGdnDenseOffQCodes);
+                float* qs = reinterpret_cast<float*>(args.scratch + kGdnDenseOffQScales);
+                qc[cta * 32u + lane] = packed;
+                if (lane == 0u) qs[cta] = qsc;
+            } else if (w_o.format != kEncBf16) {
                 const uint16_t* suh = static_cast<const uint16_t*>(w_o.payload.exl3.suh) + cta * 128u + lane * 4u;
                 float qsc = 0.0f;
                 const uint32_t packed = quantize_128_chunk(
@@ -721,7 +752,7 @@ __device__ __forceinline__ void reduce_splitk_residual_norm_m1(
         s.u.exl3.accum[tid] = sum;
     }
     lds_barrier();
-    if (w.format == kEncBf16) {
+    if (w.format == kEncBf16 || w.format == kEncFp8) {
         if (tid < 128u) s.u.exl3.tmp_a[tid] = to_bf16(s.u.exl3.accum[tid]);
         lds_barrier();
     } else {
@@ -1006,7 +1037,14 @@ void gdn_dense_decode_megakernel_kernel(GdnDenseMegakernelArgs in_args) {
                         swiglu_b[col0 + 1u] = v1;
                         swiglu_b[col0 + 2u] = v2;
                         swiglu_b[col0 + 3u] = v3;
-                        if (w_dn.format != kEncBf16) {
+                        if (w_dn.format == kEncFp8) {
+                            float qsc = 0.0f;
+                            const uint32_t packed = quantize_128_chunk_fp8(
+                                bf16_ptr(&v0), bf16_ptr(&v1), bf16_ptr(&v2), bf16_ptr(&v3),
+                                lane, qsc);
+                            reinterpret_cast<uint32_t*>(args.scratch + kGdnDenseOffQCodes)[nb * 32u + lane] = packed;
+                            if (lane == 0u) reinterpret_cast<float*>(args.scratch + kGdnDenseOffQScales)[nb] = qsc;
+                        } else if (w_dn.format != kEncBf16) {
                             const uint16_t* suh = static_cast<const uint16_t*>(w_dn.payload.exl3.suh) + col0;
                             float qsc = 0.0f;
                             const uint32_t packed = quantize_128_chunk(
@@ -1072,6 +1110,14 @@ void gdn_dense_decode_megakernel_kernel(GdnDenseMegakernelArgs in_args) {
                         gemv_bf16_block_f32(
                             static_cast<const bf16_t*>(w.payload.bf16.data), x_bf16, nb, k_elems, kc0, kc1,
                             s.u.exl3.accum, tid);
+                    } else if (w.format == kEncFp8) {
+                        gemv_fp8_prequant_f32(
+                            static_cast<const uint8_t*>(w.payload.block.codes),
+                            static_cast<const float*>(w.payload.block.scales),
+                            w.payload.block.storage_scale_stride_bytes,
+                            w.payload.block.weight_scale_group,
+                            qc_all + q_off * 32u, qs_all + q_off,
+                            nb, k_elems, kc0, kc1, s.u.exl3.accum, tid);
                     } else {
                         const uint32_t* trellis = nullptr;
                         uint32_t rate_x2 = 0u;
@@ -1090,7 +1136,7 @@ void gdn_dense_decode_megakernel_kernel(GdnDenseMegakernelArgs in_args) {
                         lds_barrier();
                     } else {
                         bf16_t* dst = reinterpret_cast<bf16_t*>(args.scratch + s.lin.out_off[proj]) + nb * 128u;
-                        if (w.format == kEncBf16) {
+                        if (w.format == kEncBf16 || w.format == kEncFp8) {
                             if (tid < 128u) dst[tid] = to_bf16(s.u.exl3.accum[tid]);
                             lds_barrier();
                         } else {
@@ -1128,7 +1174,7 @@ void gdn_dense_decode_megakernel_kernel(GdnDenseMegakernelArgs in_args) {
                         lds_barrier();
                         const auto& w = args.weights[s.lin.w_idx[proj]];
                         bf16_t* dst = reinterpret_cast<bf16_t*>(args.scratch + s.lin.out_off[proj]) + nb * 128u;
-                        if (w.format == kEncBf16) {
+                        if (w.format == kEncBf16 || w.format == kEncFp8) {
                             if (tid < 128u) dst[tid] = to_bf16(s.u.exl3.accum[tid]);
                             lds_barrier();
                         } else {

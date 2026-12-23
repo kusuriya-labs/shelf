@@ -15,6 +15,7 @@
 #include <shelf/models/qwen35/model/megakernel_dispatch.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
+#include <shelf/quantization/fp8/fp8_native.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/executor.h>
@@ -22,6 +23,7 @@
 #include <shelf/runtime/spec/spec_verify_options.h>
 
 #include <hip/hip_fp16.h>
+#include <hip/hip_fp8.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -137,6 +139,72 @@ shelf::weights::MatrixWeight make_exl3_matrix(shelf::gpu::GpuArena& arena,
     return w;
 }
 
+shelf::weights::MatrixWeight make_fp8_matrix(shelf::gpu::GpuArena& arena,
+                                             uint32_t rows, uint32_t cols,
+                                             std::mt19937& rng, float scale,
+                                             uint32_t scale_block_k = 128u) {
+    shelf::weights::MatrixWeight w;
+    w.quant_spec = shelf::quantization::QuantSpecId::FP8_FINEGRAINED_F32_V1;
+    w.compute_spec = shelf::quantization::ComputeSpecId::FP8_FINEGRAINED_W8A8_F32_BF16;
+    w.encoding = shelf::weights::MatrixEncoding::Fp8Finegrained;
+    w.rows = rows;
+    w.cols = cols;
+    w.k_padded = cols;
+    w.experts = 1u;
+    w.weight_scale_group = scale_block_k;
+    const uint32_t sn = rows / 128u;
+    const uint32_t sk = cols / scale_block_k;
+    std::vector<uint8_t> canon_codes(static_cast<size_t>(rows) * cols, 0u);
+    std::vector<float> canon_scales(static_cast<size_t>(sn) * sk, 0.0f);
+    std::vector<float> block_vals(static_cast<size_t>(128u) * scale_block_k);
+    for (uint32_t bn = 0u; bn < sn; ++bn) {
+        for (uint32_t bk = 0u; bk < sk; ++bk) {
+            float peak = 0.0f;
+            const float block_gain = scale * (0.5f + static_cast<float>(rng() % 1001u) * 0.001f);
+            for (uint32_t idx = 0u; idx < 128u * scale_block_k; ++idx) {
+                const float v = (static_cast<float>(static_cast<int32_t>(rng() % 2001u) - 1000) * 0.001f) * block_gain;
+                block_vals[idx] = v;
+                peak = std::max(peak, std::fabs(v));
+            }
+            const float s = peak > 0.0f ? (peak / 448.0f) : 1.0f;
+            const float inv = 1.0f / s;
+            canon_scales[static_cast<size_t>(bn) * sk + bk] = s;
+            for (uint32_t r = 0u; r < 128u; ++r) {
+                const size_t dst_row = static_cast<size_t>(bn * 128u + r) * cols + bk * scale_block_k;
+                for (uint32_t c = 0u; c < scale_block_k; ++c) {
+                    const float sv = block_vals[static_cast<size_t>(r) * scale_block_k + c] * inv;
+                    canon_codes[dst_row + c] = static_cast<uint8_t>(
+                        __hip_cvt_float_to_fp8(sv, __HIP_SATFINITE, __HIP_E4M3));
+                }
+            }
+        }
+    }
+    shelf::quantization::fp8::Fp8BlockCanonicalView cv{};
+    cv.batch = 1u;
+    cv.n = rows;
+    cv.padded_k = cols;
+    cv.codes = canon_codes.data();
+    cv.codes_bytes = canon_codes.size();
+    cv.scale_n = sn;
+    cv.scale_k = sk;
+    cv.scale_block_k = scale_block_k;
+    cv.scales = canon_scales.data();
+    cv.scales_bytes = canon_scales.size() * sizeof(float);
+
+    shelf::quantization::fp8::Fp8NativeHost native{};
+    check(shelf::quantization::fp8::preshuffle_fp8_native(cv, native), "preshuffle_fp8_native");
+    const size_t tiles = native.rows / 16u;
+    std::vector<uint8_t> codes_vec(native.codes.get(), native.codes.get() + native.codes_bytes);
+    std::vector<float> scales_vec(native.scales.get(), native.scales.get() + native.scale_count);
+    w.codes = upload_tensor<uint8_t>(arena, {tiles, native.codes_row_stride_bytes}, codes_vec).release();
+    w.scales = upload_tensor<float>(arena, {native.scale_n, native.scale_k}, scales_vec).release();
+    w.codes_row_stride_bytes = static_cast<uint32_t>(native.codes_row_stride_bytes);
+    w.scale_row_stride_bytes = static_cast<uint32_t>(native.scale_k * sizeof(float));
+    w.storage_scale_stride_bytes = static_cast<uint32_t>(native.scale_k * sizeof(float));
+    w.preshuffled = true;
+    return w;
+}
+
 q35::Qwen35TextConfig make_synthetic_config(uint32_t vocab_size) {
     q35::Qwen35TextConfig cfg;
     cfg.declared_model_type = "qwen3_5";
@@ -179,6 +247,12 @@ void build_synthetic_weights(shelf::gpu::GpuArena& arena,
     weights.lm_head_tied = false;
     weights.final_norm_weight = make_bf16_gpu(arena, {H}, rng, 0.0001f, 0.0f);
 
+    auto make_lin = [&](uint32_t r, uint32_t c) {
+        if (rate_x2 == 0u) return make_fp8_matrix(arena, r, c, rng, 0.006f, 128u);
+        if (rate_x2 == 1u) return make_fp8_matrix(arena, r, c, rng, 0.006f, 64u);
+        return make_exl3_matrix(arena, r, c, rate_x2, rng, 0.004f);
+    };
+
     weights.layers.resize(cfg.num_hidden_layers);
     for (uint32_t li = 0u; li < cfg.num_hidden_layers; ++li) {
         auto& lw = weights.layers[li];
@@ -186,11 +260,11 @@ void build_synthetic_weights(shelf::gpu::GpuArena& arena,
         lw.input_layernorm_weight = make_bf16_gpu(arena, {H}, rng, 0.0001f, 0.0f);
         lw.post_attention_layernorm_weight = make_bf16_gpu(arena, {H}, rng, 0.0001f, 0.0f);
         if (lw.is_gdn) {
-            lw.attn_in_proj_qkv = make_exl3_matrix(arena, qkv_dim, H, rate_x2, rng, 0.004f);
-            lw.attn_in_proj_z = make_exl3_matrix(arena, val_dim, H, rate_x2, rng, 0.004f);
+            lw.attn_in_proj_qkv = make_lin(qkv_dim, H);
+            lw.attn_in_proj_z = make_lin(val_dim, H);
             lw.attn_in_proj_b = make_bf16_matrix(arena, val_heads, H, rng, 0.00004f);
             lw.attn_in_proj_a = make_bf16_matrix(arena, val_heads, H, rng, 0.00004f);
-            lw.attn_out_proj = make_exl3_matrix(arena, H, val_dim, rate_x2, rng, 0.004f);
+            lw.attn_out_proj = make_lin(H, val_dim);
             lw.attn_conv1d_weight = make_bf16_gpu(arena, {qkv_dim, 4u}, rng, 0.0005f, 0.25f);
             std::vector<uint16_t> dt_host(val_heads);
             for (uint32_t h = 0u; h < val_heads; ++h) {
@@ -200,16 +274,16 @@ void build_synthetic_weights(shelf::gpu::GpuArena& arena,
             lw.attn_A_log = make_bf16_gpu(arena, {val_heads}, rng, 0.0005f, -0.5f);
             lw.attn_norm_weight = make_bf16_gpu(arena, {128u}, rng, 0.0001f, 1.0f);
         } else {
-            lw.attn_q_proj = make_exl3_matrix(arena, 2u * q_dim, H, rate_x2, rng, 0.004f);
-            lw.attn_k_proj = make_exl3_matrix(arena, kv_dim, H, rate_x2, rng, 0.004f);
-            lw.attn_v_proj = make_exl3_matrix(arena, kv_dim, H, rate_x2, rng, 0.004f);
-            lw.attn_o_proj = make_exl3_matrix(arena, H, q_dim, rate_x2, rng, 0.004f);
+            lw.attn_q_proj = make_lin(2u * q_dim, H);
+            lw.attn_k_proj = make_lin(kv_dim, H);
+            lw.attn_v_proj = make_lin(kv_dim, H);
+            lw.attn_o_proj = make_lin(H, q_dim);
             lw.attn_q_norm_weight = make_bf16_gpu(arena, {256u}, rng, 0.0001f, 0.0f);
             lw.attn_k_norm_weight = make_bf16_gpu(arena, {256u}, rng, 0.0001f, 0.0f);
         }
-        lw.ffn.gate = make_exl3_matrix(arena, Inter, H, rate_x2, rng, 0.004f);
-        lw.ffn.up = make_exl3_matrix(arena, Inter, H, rate_x2, rng, 0.004f);
-        lw.ffn.down = make_exl3_matrix(arena, H, Inter, rate_x2, rng, 0.004f);
+        lw.ffn.gate = make_lin(Inter, H);
+        lw.ffn.up = make_lin(Inter, H);
+        lw.ffn.down = make_lin(H, Inter);
     }
 }
 
@@ -485,8 +559,8 @@ void run_parity_for_config(hipStream_t stream,
         check(mk_launches < ref_launches / 5u, "BatchDecode launch reduction");
     }
 
-    for (uint32_t m_rows : {2u, 8u, 24u, 64u}) {
-        const uint32_t num_reqs = (m_rows > 32u) ? 8u : 1u;
+    for (uint32_t m_rows : {2u, 8u, 24u, 32u, 64u}) {
+        const uint32_t num_reqs = (m_rows >= 32u) ? (m_rows / 8u) : 1u;
         const uint32_t toks_per_req = m_rows / num_reqs;
         struct VerifyOut {
             std::vector<float> logits;
@@ -680,6 +754,140 @@ void run_parity_for_config(hipStream_t stream,
     unsetenv("SHELF_QWEN35_MEGAKERNEL");
 }
 
+void run_fp8_subnormal_chunk_test(hipStream_t stream) {
+    constexpr uint32_t kVocab = 512u;
+    constexpr uint32_t kMaxSeq = 32u;
+    constexpr uint32_t kPageTokens = 16u;
+    constexpr uint32_t kPages = 16u;
+
+    const auto cfg = make_synthetic_config(kVocab);
+    const auto gdn_layout = q35::make_qwen35_gdn_state_layout_local(cfg, 3u, 4u, 12u);
+    auto w_arena_r = shelf::gpu::GpuArena::create(0, 512ull * 1024ull * 1024ull);
+    check(w_arena_r.ok(), "subnormal weight arena");
+    shelf::gpu::GpuArena w_arena = w_arena_r.release();
+
+    q35::Qwen35ModelWeights weights;
+    std::mt19937 rng(92401u);
+    build_synthetic_weights(w_arena, cfg, weights, 0u, rng);
+
+    const uint32_t H = cfg.hidden_size;
+    std::vector<uint16_t> emb_host(static_cast<size_t>(kVocab) * H, 0u);
+    const uint16_t big_bf16 = __bfloat16_as_ushort(__float2bfloat16(100.0f));
+    const uint16_t tiny_bf16 = __bfloat16_as_ushort(__float2bfloat16(1.0e-36f));
+    for (uint32_t t = 0u; t < kVocab; ++t) {
+        for (uint32_t c = 0u; c < 128u; ++c) {
+            emb_host[static_cast<size_t>(t) * H + c] = big_bf16;
+        }
+        emb_host[static_cast<size_t>(t) * H + 128u] = tiny_bf16;
+    }
+    weights.embed_tokens.codes =
+        upload_tensor<uint16_t>(w_arena, {kVocab, H}, emb_host).release();
+
+    q35::Qwen35DirectOptions dopts;
+    dopts.emit_normed_token_hidden = true;
+    dopts.max_batch_rows = 8u;
+    dopts.max_output_rows = 8u;
+    auto direct = q35::build_qwen35_direct_forward(cfg, weights, dopts);
+    check(direct.ok(), "subnormal build_qwen35_direct_forward");
+
+    auto check_finite = [&](const std::vector<float>& v, const char* label) {
+        for (float x : v) {
+            if (!std::isfinite(x)) {
+                check(false, label);
+                return;
+            }
+        }
+        check(true, label);
+    };
+
+    for (bool use_mk : {false, true}) {
+        setenv("SHELF_QWEN35_MEGAKERNEL", use_mk ? "1" : "0", 1);
+        auto a_res = shelf::gpu::GpuArena::create(0, 512ull * 1024ull * 1024ull);
+        check(a_res.ok(), "subnormal arena");
+        shelf::gpu::GpuArena arena = a_res.release();
+        auto slots = st::SequenceSlotPool::create(arena, 2u, kPages);
+        auto gdn = st::GdnStatePool::create(arena, 2u, gdn_layout);
+        auto kv = st::PagedKVPool::create(arena, kPages, kPageTokens, 1u, 2u, 256u,
+                                          shelf::kernel::KVCacheDType::FP8_E4M3,
+                                          shelf::kernel::RotG4KVCacheFormat{});
+        check(slots.ok() && gdn.ok() && kv.ok(), "subnormal pools");
+        auto sr = st::create_paged_sequence_state(slots.value(), gdn.value(), kv.value(), kMaxSeq, stream);
+        check(sr.ok(), "subnormal seq");
+        auto seq = sr.release();
+
+        rt::ExecutorModelInput input;
+        input.model.geometry.hidden_size = cfg.hidden_size;
+        input.model.geometry.vocab_size = cfg.vocab_size;
+        input.model.geometry.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
+        input.model.embed_tokens = &weights.embed_tokens;
+        input.lowered.weights = direct.value().weights;
+        input.lowered.parameters = direct.value().parameters;
+
+        rt::ExecutorConfig ec;
+        ec.direct_forward = direct.value().hooks;
+        apply_qwen35_hooks(ec, cfg, weights);
+        ec.max_batch_rows = 8u;
+        ec.max_scheduled_requests = 1u;
+        ec.max_scheduled_output_rows = 8u;
+        ec.max_context_tokens = kMaxSeq;
+        ec.emit_normed_token_hidden = true;
+        auto ex_res = rt::create_executor(std::move(input), slots.value(), gdn.value(),
+                                          kv.value(), arena, ec);
+        check(ex_res.ok(), "subnormal create_executor");
+        rt::Executor exec = ex_res.release();
+
+        std::vector<rt::ScheduledRequest> reqs;
+        check(rt::execute_batch(exec, make_batch(seq, reqs, {1, 2, 3, 4}), stream).ok(),
+              "subnormal prefill");
+        auto d1 = rt::execute_batch(exec, make_batch(seq, reqs, {5}), stream);
+        check(d1.ok(), "subnormal decode M=1");
+        check(hipStreamSynchronize(stream) == hipSuccess, "subnormal decode sync");
+        std::vector<float> logits1(kVocab, 0.0f);
+        check(hipMemcpy(logits1.data(), d1.value().logits.data(),
+                        logits1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+              "subnormal copy logits M=1");
+        check_finite(logits1, use_mk ? "subnormal chunk M=1 MK finite" : "subnormal chunk M=1 ref finite");
+
+        auto gdn_hist = rt::create_gdn_spec_history(arena, gdn.value(), 3u, false).release();
+        auto compact_view = rt::create_gdn_compact_log(arena, gdn.value().device_view(), 4u).release();
+        compact_view.defer_state_store = 2u;
+        rt::SpecVerifyStateView view;
+        view.gdn_history = rt::gdn_spec_history_view(gdn_hist, 3u);
+        view.gdn_compact = compact_view;
+        std::vector<int32_t> vtoks = {6, 7, 8, 9};
+        rt::ScheduledRequest vreq;
+        vreq.sequence = &seq;
+        vreq.handle = seq.request_handle();
+        vreq.execution_class = rt::ExecutionClass::SPEC_VERIFY;
+        vreq.token_begin = 0u;
+        vreq.num_tokens = 4u;
+        vreq.prefix_tokens = seq.position;
+        vreq.compute_logits = true;
+        vreq.sample = true;
+        vreq.sampling.temperature = 0.0f;
+        vreq.num_output_rows = 4u;
+        std::vector<rt::ScheduledRequest> vreqs = {vreq};
+        rt::ScheduledBatch vbatch;
+        vbatch.token_ids = vtoks.data();
+        vbatch.token_ids_location = rt::TokenIdsLocation::Host;
+        vbatch.requests = vreqs;
+        vbatch.num_tokens = 4u;
+        vbatch.num_requests = 1u;
+        vbatch.num_verify_requests = 1u;
+        vbatch.speculative_verify = true;
+        auto dv = rt::execute_batch(exec, vbatch, stream, rt::make_verify_options(view, false));
+        check(dv.ok(), "subnormal verify M=4");
+        check(hipStreamSynchronize(stream) == hipSuccess, "subnormal verify sync");
+        std::vector<float> logits4(4u * kVocab, 0.0f);
+        check(hipMemcpy(logits4.data(), dv.value().logits.data(),
+                        logits4.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+              "subnormal copy logits M=4");
+        check_finite(logits4, use_mk ? "subnormal chunk M=4 MK finite" : "subnormal chunk M=4 ref finite");
+    }
+    unsetenv("SHELF_QWEN35_MEGAKERNEL");
+    std::printf("  FP8 subnormal-chunk end-to-end (M=1, M=4): finite PASS\n");
+}
+
 }
 
 int main() {
@@ -700,6 +908,15 @@ int main() {
                           shelf::kernel::RotG4KVCacheFormat{}, "FP8-4.0bpw");
     run_parity_for_config(stream, 7u, shelf::kernel::KVCacheDType::BF16,
                           shelf::kernel::RotG4KVCacheFormat{}, "BF16-3.5bpw");
+    run_parity_for_config(stream, 0u, shelf::kernel::KVCacheDType::FP8_E4M3,
+                          shelf::kernel::RotG4KVCacheFormat{}, "FP8-KV-FP8-W");
+    run_parity_for_config(stream, 1u, shelf::kernel::KVCacheDType::FP8_E4M3,
+                          shelf::kernel::RotG4KVCacheFormat{}, "FP8-KV-FP8-W-G64");
+    run_parity_for_config(stream, 0u, shelf::kernel::KVCacheDType::ROTG4,
+                          shelf::kernel::RotG4KVCacheFormat{4u, 4u, 16u}, "ROTG4-k4v4-FP8-W");
+    run_parity_for_config(stream, 0u, shelf::kernel::KVCacheDType::BF16,
+                          shelf::kernel::RotG4KVCacheFormat{}, "BF16-KV-FP8-W");
+    run_fp8_subnormal_chunk_test(stream);
 
     check(hipStreamDestroy(stream) == hipSuccess, "hipStreamDestroy");
     return g_ctx.finish("test_qwen35_megakernel");

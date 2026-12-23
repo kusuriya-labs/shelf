@@ -40,9 +40,19 @@ bool qwen35_dense_megakernel_enabled() noexcept {
            env_default_on("SHELF_QWEN35_MEGAKERNEL");
 }
 
-bool exl3_or_bf16(const shelf::weights::MatrixWeight& w) noexcept {
-    return w.encoding == shelf::weights::MatrixEncoding::Bf16 ||
-           w.encoding == shelf::weights::MatrixEncoding::Exl3;
+bool megakernel_linear_supported(const shelf::weights::MatrixWeight& w) noexcept {
+    if (w.encoding == shelf::weights::MatrixEncoding::Bf16 ||
+        w.encoding == shelf::weights::MatrixEncoding::Exl3) {
+        return true;
+    }
+    if (w.encoding == shelf::weights::MatrixEncoding::Fp8Finegrained) {
+        return w.preshuffled &&
+               w.k_padded == w.cols &&
+               (w.rows & 127u) == 0u &&
+               (w.cols & 127u) == 0u &&
+               (w.weight_scale_group == 128u || w.weight_scale_group == 64u);
+    }
+    return false;
 }
 
 bool embed_bf16_or_int8w32(const shelf::weights::MatrixWeight& w) noexcept {
@@ -51,13 +61,29 @@ bool embed_bf16_or_int8w32(const shelf::weights::MatrixWeight& w) noexcept {
 }
 
 bool lm_head_supported(const shelf::weights::MatrixWeight& w) noexcept {
-    return exl3_or_bf16(w) || w.encoding == shelf::weights::MatrixEncoding::Int8W32;
+    return megakernel_linear_supported(w) || w.encoding == shelf::weights::MatrixEncoding::Int8W32;
 }
 
 bool weight_encoding_supported(const WeightSlot& w, uint32_t expected_rows,
                                uint32_t expected_cols) noexcept {
     if (w.format == quantization::WeightFormat::Bf16) {
         return w.payload.bf16.data != nullptr && w.payload_dtype == ValueDType::BF16;
+    }
+    if (w.format == quantization::WeightFormat::Fp8Block128) {
+        if ((expected_rows & 127u) != 0u || (expected_cols & 127u) != 0u) return false;
+        if (!w.payload.block.preshuffled ||
+            w.payload.block.codes == nullptr ||
+            w.payload.block.scales == nullptr ||
+            (reinterpret_cast<uintptr_t>(w.payload.block.codes) & 15u) != 0u ||
+            (reinterpret_cast<uintptr_t>(w.payload.block.scales) & 3u) != 0u ||
+            w.k_padded != expected_cols) {
+            return false;
+        }
+        const uint32_t wsg = w.payload.block.weight_scale_group;
+        if (wsg != 128u && wsg != 64u) return false;
+        const uint32_t expected_sstride =
+            (expected_cols / wsg) * static_cast<uint32_t>(sizeof(float));
+        return w.payload.block.storage_scale_stride_bytes == expected_sstride;
     }
     if (w.format == quantization::WeightFormat::Exl3Mul24) {
         if ((expected_rows & 127u) != 0u || (expected_cols & 127u) != 0u) return false;
@@ -421,6 +447,12 @@ uint64_t compute_program_fingerprint_qwen35(const HostExecutionContext& ctx) noe
             mix(reinterpret_cast<uintptr_t>(w.payload.exl3.rate_blocks));
             mix((static_cast<uint64_t>(w.payload.exl3.ka) << 8u) |
                 static_cast<uint64_t>(w.payload.exl3.half_rate));
+        } else if (w.format == quantization::WeightFormat::Fp8Block128) {
+            mix(reinterpret_cast<uintptr_t>(w.payload.block.codes));
+            mix(reinterpret_cast<uintptr_t>(w.payload.block.scales));
+            mix((static_cast<uint64_t>(w.payload.block.weight_scale_group) << 32u) |
+                static_cast<uint64_t>(w.payload.block.storage_scale_stride_bytes));
+            mix(w.payload.block.preshuffled ? 1ull : 0ull);
         } else if (w.format == quantization::WeightFormat::Int8W32) {
             mix(reinterpret_cast<uintptr_t>(w.payload.block.codes));
             mix(reinterpret_cast<uintptr_t>(w.payload.block.scales));
@@ -667,21 +699,26 @@ bool qwen35_dense_megakernel_capable(const Qwen35TextConfig& config,
     bool has_gdn = false;
     bool has_attn = false;
     for (const auto& lw : weights.layers) {
-        if (!exl3_or_bf16(lw.ffn.gate) || !exl3_or_bf16(lw.ffn.up) || !exl3_or_bf16(lw.ffn.down)) {
+        if (!megakernel_linear_supported(lw.ffn.gate) ||
+            !megakernel_linear_supported(lw.ffn.up) ||
+            !megakernel_linear_supported(lw.ffn.down)) {
             return false;
         }
         if (lw.is_gdn) {
             has_gdn = true;
-            if (!exl3_or_bf16(lw.attn_in_proj_qkv) || !exl3_or_bf16(lw.attn_in_proj_z) ||
+            if (!megakernel_linear_supported(lw.attn_in_proj_qkv) ||
+                !megakernel_linear_supported(lw.attn_in_proj_z) ||
                 lw.attn_in_proj_b.encoding != shelf::weights::MatrixEncoding::Bf16 ||
                 lw.attn_in_proj_a.encoding != shelf::weights::MatrixEncoding::Bf16 ||
-                !exl3_or_bf16(lw.attn_out_proj)) {
+                !megakernel_linear_supported(lw.attn_out_proj)) {
                 return false;
             }
         } else {
             has_attn = true;
-            if (!exl3_or_bf16(lw.attn_q_proj) || !exl3_or_bf16(lw.attn_k_proj) ||
-                !exl3_or_bf16(lw.attn_v_proj) || !exl3_or_bf16(lw.attn_o_proj)) {
+            if (!megakernel_linear_supported(lw.attn_q_proj) ||
+                !megakernel_linear_supported(lw.attn_k_proj) ||
+                !megakernel_linear_supported(lw.attn_v_proj) ||
+                !megakernel_linear_supported(lw.attn_o_proj)) {
                 return false;
             }
         }

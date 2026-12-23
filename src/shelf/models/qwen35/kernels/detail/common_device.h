@@ -9,6 +9,7 @@
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_half.h>
 #include <shelf/quantization/codec/e4m3_detail.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
+#include <shelf/quantization/fp8/fp8_frag.h>
 #include <shelf/kernels/types/program_status.h>
 
 #include <hip/hip_bf16.h>
@@ -29,6 +30,7 @@ namespace rot = detail::rotg4;
 using f16x8_t = _Float16 __attribute__((ext_vector_type(8)));
 using f32x4_t = float __attribute__((ext_vector_type(4)));
 using f32x8_t = float __attribute__((ext_vector_type(8)));
+using i32x4_t = int32_t __attribute__((ext_vector_type(4)));
 using u32x2_t = uint32_t __attribute__((ext_vector_type(2)));
 using u32x4_t = uint32_t __attribute__((ext_vector_type(4)));
 using short2_t = short __attribute__((ext_vector_type(2)));
@@ -42,6 +44,7 @@ using ConstGlobalPtr = const T __attribute__((address_space(1)))*;
 constexpr uint32_t kGrid = kGdnDenseGrid;
 constexpr uint32_t kThreads = kGdnDenseThreads;
 constexpr quantization::WeightFormat kEncBf16 = quantization::WeightFormat::Bf16;
+constexpr quantization::WeightFormat kEncFp8 = quantization::WeightFormat::Fp8Block128;
 constexpr quantization::WeightFormat kEncInt8W32 = quantization::WeightFormat::Int8W32;
 constexpr float kFp8E4M3Max = 448.0f;
 
@@ -198,6 +201,56 @@ __device__ __forceinline__ void quantize_128_chunk_suh(
     float scale = 0.0f;
     q_codes32[lane] = quantize_128_chunk(v0, v1, v2, v3, lane, scale);
     if (lane == 0u) *q_scale_out = scale;
+}
+
+__device__ __forceinline__ uint32_t quantize_128_chunk_fp8(
+    float v0, float v1, float v2, float v3, uint32_t lane, float& scale_out) {
+    (void)lane;
+    const float f0 = isfinite(v0) ? v0 : 0.0f;
+    const float f1 = isfinite(v1) ? v1 : 0.0f;
+    const float f2 = isfinite(v2) ? v2 : 0.0f;
+    const float f3 = isfinite(v3) ? v3 : 0.0f;
+    float peak = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u) {
+        peak = fmaxf(peak, __shfl_xor(peak, off, 32));
+    }
+    const float scale = peak > 0.0f ? (peak / kFp8E4M3Max) : 0.0f;
+    if (scale <= 0.0f) {
+        scale_out = 0.0f;
+        return 0u;
+    }
+    const float inv = 1.0f / scale;
+    if (!isfinite(inv)) {
+        scale_out = 0.0f;
+        return 0u;
+    }
+    scale_out = scale;
+    return fp8_encode_x4(f0 * inv, f1 * inv, f2 * inv, f3 * inv);
+}
+
+__device__ __forceinline__ void quantize_128_chunk_fp8_bf16(
+    const bf16_t* src128, uint32_t lane, uint32_t* q_codes32, float* q_scale_out) {
+    const uint32_t col = lane * 4u;
+    float scale = 0.0f;
+    q_codes32[lane] = quantize_128_chunk_fp8(
+        bf16_ptr(src128 + col + 0u),
+        bf16_ptr(src128 + col + 1u),
+        bf16_ptr(src128 + col + 2u),
+        bf16_ptr(src128 + col + 3u),
+        lane, scale);
+    if (lane == 0u) *q_scale_out = scale;
+}
+
+__device__ __forceinline__ f32x8_t wmma_f32_16x16x16_fp8(
+    int32x2_t a, int32x2_t b, f32x8_t acc) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc);
+#else
+    (void)a;
+    (void)b;
+    return acc;
+#endif
 }
 
 __device__ __forceinline__ void rotate_out_128_bf16(
@@ -548,6 +601,75 @@ __device__ __forceinline__ void gemv_exl3_prequant_f32(
     if (lane_high == 0u) {
         const float grid_step = ::shelf::quantization::exl3::kExl3Int8GridStep;
         partial_out128[warp * 16u + lane16] = acc * grid_step;
+    }
+    lds_barrier();
+}
+
+__device__ __forceinline__ void gemv_fp8_prequant_f32(
+    const uint8_t* w_codes,
+    const float* w_scales,
+    uint32_t w_scale_stride_bytes,
+    uint32_t w_scale_group,
+    const uint32_t* __restrict__ q_codes_u32,
+    const float* __restrict__ q_scales,
+    uint32_t nb,
+    uint32_t k,
+    uint32_t kc0,
+    uint32_t kc1,
+    float* partial_out128,
+    uint32_t tid) {
+    const uint32_t kc0_u = uniform_u32(kc0);
+    const uint32_t kc1_u = uniform_u32(kc1);
+    const uint32_t scale_col_shift = uniform_u32(w_scale_group == 128u ? 1u : 0u);
+    asm("" : "+v"(tid));
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t m_lane = lane & 15u;
+    const uint32_t k_group = lane >> 4u;
+    const uint32_t kg2 = k_group * 2u;
+
+    const uint8_t* wrow = w_codes +
+        static_cast<uint64_t>(nb * 8u + warp) * (static_cast<uint64_t>(k) * 16u) +
+        static_cast<uint64_t>(lane) * ::shelf::quantization::fp8::kFragLaneBytes;
+    const float* wsrow = w_scales +
+        static_cast<uint64_t>(nb) * (w_scale_stride_bytes >> 2u);
+
+    float acc = 0.0f;
+    for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+        const float as = q_scales[kc];
+        const uint32_t* qc = q_codes_u32 + static_cast<size_t>(kc) * 32u;
+#pragma unroll
+        for (uint32_t bj = 0u; bj < 2u; ++bj) {
+            const uint32_t blk = kc * 2u + bj;
+            ConstGlobalPtr<i32x4_t> wp = reinterpret_cast<ConstGlobalPtr<i32x4_t>>(
+                as_global(wrow + static_cast<size_t>(blk) * ::shelf::quantization::fp8::kFragBlockBytes));
+            const i32x4_t wl = __builtin_nontemporal_load(wp);
+            const i32x4_t wh = __builtin_nontemporal_load(wp + 1);
+            const float ws = wsrow[blk >> scale_col_shift];
+            const uint32_t base = bj * 16u + kg2;
+            const u32x2_t q0 = *reinterpret_cast<const u32x2_t*>(qc + base + 0u);
+            const u32x2_t q1 = *reinterpret_cast<const u32x2_t*>(qc + base + 4u);
+            const u32x2_t q2 = *reinterpret_cast<const u32x2_t*>(qc + base + 8u);
+            const u32x2_t q3 = *reinterpret_cast<const u32x2_t*>(qc + base + 12u);
+            f32x8_t c{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            c = wmma_f32_16x16x16_fp8(
+                int32x2_t{static_cast<int32_t>(q0[0]), static_cast<int32_t>(q0[1])},
+                int32x2_t{wl[0], wl[1]}, c);
+            c = wmma_f32_16x16x16_fp8(
+                int32x2_t{static_cast<int32_t>(q1[0]), static_cast<int32_t>(q1[1])},
+                int32x2_t{wl[2], wl[3]}, c);
+            c = wmma_f32_16x16x16_fp8(
+                int32x2_t{static_cast<int32_t>(q2[0]), static_cast<int32_t>(q2[1])},
+                int32x2_t{wh[0], wh[1]}, c);
+            c = wmma_f32_16x16x16_fp8(
+                int32x2_t{static_cast<int32_t>(q3[0]), static_cast<int32_t>(q3[1])},
+                int32x2_t{wh[2], wh[3]}, c);
+            acc = __fmaf_rn(c[0], ws * as, acc);
+        }
+    }
+
+    if (k_group == 0u) {
+        partial_out128[warp * 16u + m_lane] = acc;
     }
     lds_barrier();
 }

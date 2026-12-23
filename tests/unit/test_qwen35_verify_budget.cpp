@@ -3,6 +3,8 @@
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/models/qwen35/model/megakernel_dispatch.h>
+#include <shelf/models/qwen35/model/qwen35_config.h>
+#include <shelf/models/qwen35/weights/model_weights.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -123,10 +125,111 @@ void test_eligibility_guards() {
           "longctx multi-row Decode >= 2048 falls back to WMMA");
 }
 
+shelf::weights::MatrixWeight make_fp8_meta(uint32_t rows, uint32_t cols, bool preshuffled,
+                                           uint32_t wsg) {
+    shelf::weights::MatrixWeight w;
+    w.encoding = shelf::weights::MatrixEncoding::Fp8Finegrained;
+    w.rows = rows;
+    w.cols = cols;
+    w.k_padded = cols;
+    w.experts = 1u;
+    w.preshuffled = preshuffled;
+    w.weight_scale_group = wsg;
+    w.storage_scale_stride_bytes = (cols / wsg) * static_cast<uint32_t>(sizeof(float));
+    return w;
+}
+
+shelf::weights::MatrixWeight make_bf16_meta(uint32_t rows, uint32_t cols) {
+    shelf::weights::MatrixWeight w;
+    w.encoding = shelf::weights::MatrixEncoding::Bf16;
+    w.rows = rows;
+    w.cols = cols;
+    w.k_padded = cols;
+    w.experts = 1u;
+    return w;
+}
+
+void test_fp8_capability_checks() {
+    shelf::qwen35::Qwen35TextConfig cfg;
+    cfg.declared_model_type = "qwen3_5";
+    cfg.declared_text_model_type = "qwen3_5";
+    cfg.vocab_size = 248320u;
+    cfg.hidden_size = 4096u;
+    cfg.ffn.intermediate_size = 12288u;
+    cfg.num_hidden_layers = 4u;
+    cfg.full_attention_interval = 4u;
+    cfg.linear_num_key_heads = 16u;
+    cfg.linear_num_value_heads = 32u;
+    cfg.linear_key_head_dim = 128u;
+    cfg.linear_value_head_dim = 128u;
+    cfg.linear_conv_kernel_dim = 4u;
+    cfg.num_attention_heads = 16u;
+    cfg.num_key_value_heads = 4u;
+    cfg.attention_head_dim = 256u;
+    cfg.partial_rotary_factor = 0.25f;
+    cfg.layer_types = {0, 0, 0, 1};
+
+    auto make_weights = [&](bool preshuffled, uint32_t wsg) {
+        shelf::qwen35::Qwen35ModelWeights w;
+        w.embed_tokens = make_bf16_meta(248320u, 4096u);
+        w.lm_head = make_bf16_meta(248320u, 4096u);
+        w.lm_head.encoding = shelf::weights::MatrixEncoding::Int8W32;
+        w.lm_head_tied = false;
+        w.layers.resize(4u);
+        for (uint32_t li = 0u; li < 4u; ++li) {
+            auto& lw = w.layers[li];
+            lw.is_gdn = (cfg.layer_types[li] == 0);
+            if (lw.is_gdn) {
+                lw.attn_in_proj_qkv = make_fp8_meta(8192u, 4096u, preshuffled, wsg);
+                lw.attn_in_proj_z = make_fp8_meta(4096u, 4096u, preshuffled, wsg);
+                lw.attn_in_proj_b = make_bf16_meta(32u, 4096u);
+                lw.attn_in_proj_a = make_bf16_meta(32u, 4096u);
+                lw.attn_out_proj = make_fp8_meta(4096u, 4096u, preshuffled, wsg);
+            } else {
+                lw.attn_q_proj = make_fp8_meta(8192u, 4096u, preshuffled, wsg);
+                lw.attn_k_proj = make_fp8_meta(1024u, 4096u, preshuffled, wsg);
+                lw.attn_v_proj = make_fp8_meta(1024u, 4096u, preshuffled, wsg);
+                lw.attn_o_proj = make_fp8_meta(4096u, 4096u, preshuffled, wsg);
+            }
+            lw.ffn.gate = make_fp8_meta(12288u, 4096u, preshuffled, wsg);
+            lw.ffn.up = make_fp8_meta(12288u, 4096u, preshuffled, wsg);
+            lw.ffn.down = make_fp8_meta(4096u, 12288u, preshuffled, wsg);
+        }
+        return w;
+    };
+
+    const auto ok128 = make_weights(true, 128u);
+    check(shelf::qwen35::qwen35_dense_megakernel_capable(cfg, ok128),
+          "FP8 block128 preshuffled qwen35 9B geometry is MK capable");
+
+    const auto ok64 = make_weights(true, 64u);
+    check(shelf::qwen35::qwen35_dense_megakernel_capable(cfg, ok64),
+          "FP8 block64 preshuffled qwen35 9B geometry is MK capable");
+
+    const auto unshuffled = make_weights(false, 128u);
+    check(!shelf::qwen35::qwen35_dense_megakernel_capable(cfg, unshuffled),
+          "unshuffled FP8 weight rejected by MK capable check");
+
+    const auto bad_wsg = make_weights(true, 32u);
+    check(!shelf::qwen35::qwen35_dense_megakernel_capable(cfg, bad_wsg),
+          "unsupported FP8 scale group rejected by MK capable check");
+
+    auto bad_kpad = make_weights(true, 128u);
+    bad_kpad.layers[0].ffn.gate.k_padded = 4224u;
+    check(!shelf::qwen35::qwen35_dense_megakernel_capable(cfg, bad_kpad),
+          "padded k != cols FP8 weight rejected by MK capable check");
+
+    auto bad_ab = make_weights(true, 128u);
+    bad_ab.layers[0].attn_in_proj_a = make_fp8_meta(32u, 4096u, true, 128u);
+    check(!shelf::qwen35::qwen35_dense_megakernel_capable(cfg, bad_ab),
+          "non-BF16 in_proj_a rejected by MK capable check");
+}
+
 }
 
 int main() {
     test_budget_and_ar_fallback();
     test_eligibility_guards();
+    test_fp8_capability_checks();
     return g_failures ? 1 : 0;
 }

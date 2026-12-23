@@ -399,6 +399,161 @@ __device__ __forceinline__ void gemm_exl3_prequant_f32_mt(
     }
 }
 
+template <uint32_t kMT>
+__device__ __forceinline__ void gemm_fp8_prequant_f32_mt(
+    const uint8_t* w_codes,
+    const float* w_scales,
+    uint32_t w_scale_stride_bytes,
+    uint32_t w_scale_group,
+    uint32_t nb,
+    uint32_t m_base,
+    uint32_t m_count,
+    const uint32_t* __restrict__ q_codes_base,
+    const float* __restrict__ q_scales_base,
+    uint32_t q_row_chunks_stride,
+    uint32_t q_chunk_off,
+    uint32_t k,
+    uint32_t kc0,
+    uint32_t kc1,
+    bool direct_bf16_out,
+    bf16_t* out_base,
+    uint32_t out_row_stride,
+    uint32_t nb_col_off,
+    float* partial_out_m,
+    uint32_t partial_m_stride,
+    GdnDenseVerifySharedMem& s,
+    uint32_t tid) {
+    const uint32_t m_cnt_u = uniform_u32(m_count);
+    const uint32_t kc0_u = uniform_u32(kc0);
+    const uint32_t kc1_u = uniform_u32(kc1);
+    const bool direct_u = uniform_bool(direct_bf16_out);
+    const uint32_t scale_col_shift = uniform_u32(w_scale_group == 128u ? 1u : 0u);
+    asm("" : "+v"(tid));
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t lane16 = lane & 15u;
+    const uint32_t lane_high = lane >> 4u;
+
+    const uint8_t* wrow = w_codes +
+        static_cast<uint64_t>(nb * 8u + warp) * (static_cast<uint64_t>(k) * 16u) +
+        static_cast<uint64_t>(lane) * ::shelf::quantization::fp8::kFragLaneBytes;
+    const float* wsrow = w_scales +
+        static_cast<uint64_t>(nb) * (w_scale_stride_bytes >> 2u);
+
+    uint32_t qrow_off[kMT];
+    uint32_t qscale_idx[kMT];
+    {
+        const uint32_t last_m_hi = m_cnt_u - (kMT - 1u) * 16u;
+#pragma unroll
+        for (uint32_t mt = 0u; mt < kMT; ++mt) {
+            const uint32_t rm = ((mt + 1u < kMT) || (lane16 < last_m_hi)) ? (mt * 16u + lane16) : 0u;
+            qscale_idx[mt] = rm;
+            qrow_off[mt] = rm * 34u + lane_high * 2u;
+        }
+    }
+
+    f32x8_t acc[kMT];
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+        acc[mt] = f32x8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+
+    constexpr bool kDoubleBufQ = (kMT <= 2u);
+    constexpr uint32_t kBufRowStride = kDoubleBufQ ? (kMT * 16u) : 0u;
+    ConstGlobalPtr<uint32_t> qc_g = as_global(q_codes_base);
+    ConstGlobalPtr<float> qs_g = as_global(q_scales_base);
+    const bool use_nt = (kMT == 1u) && (m_cnt_u <= 4u);
+
+    auto load_qcache = [&](uint32_t kc_idx, uint32_t buf_row_off) {
+        for (uint32_t m = warp; m < m_cnt_u; m += 8u) {
+            const size_t q_slot = static_cast<size_t>(m_base + m) * q_row_chunks_stride + q_chunk_off + kc_idx;
+            s.u.qcache.codes[(buf_row_off + m) * 34u + lane] = qc_g[q_slot * 32u + lane];
+        }
+        if (tid < m_cnt_u) {
+            const size_t q_slot = static_cast<size_t>(m_base + tid) * q_row_chunks_stride + q_chunk_off + kc_idx;
+            s.u.qcache.scales[buf_row_off + tid] = qs_g[q_slot];
+        }
+        lds_barrier();
+    };
+
+    for (uint32_t kc = kc0_u; kc < kc1_u; ++kc) {
+        const uint32_t buf_row = kDoubleBufQ ? ((kc & 1u) * kBufRowStride) : 0u;
+        const uint32_t buf_code_off = buf_row * 34u;
+        load_qcache(kc, buf_row);
+        float row_scale[kMT];
+#pragma unroll
+        for (uint32_t mt = 0u; mt < kMT; ++mt) {
+            row_scale[mt] = s.u.qcache.scales[buf_row + qscale_idx[mt]];
+        }
+#pragma unroll
+        for (uint32_t bj = 0u; bj < 2u; ++bj) {
+            const uint32_t blk = kc * 2u + bj;
+            ConstGlobalPtr<i32x4_t> wp = reinterpret_cast<ConstGlobalPtr<i32x4_t>>(
+                as_global(wrow + static_cast<size_t>(blk) * ::shelf::quantization::fp8::kFragBlockBytes));
+            const i32x4_t wl = use_nt ? __builtin_nontemporal_load(wp) : wp[0];
+            const i32x4_t wh = use_nt ? __builtin_nontemporal_load(wp + 1) : wp[1];
+            const float ws_b = wsrow[blk >> scale_col_shift];
+            const uint32_t bj_off = buf_code_off + bj * 16u;
+#pragma unroll
+            for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                const uint32_t qbase = qrow_off[mt] + bj_off;
+                const u32x2_t b0 = *reinterpret_cast<const u32x2_t*>(s.u.qcache.codes + qbase + 0u);
+                const u32x2_t b1 = *reinterpret_cast<const u32x2_t*>(s.u.qcache.codes + qbase + 4u);
+                const u32x2_t b2 = *reinterpret_cast<const u32x2_t*>(s.u.qcache.codes + qbase + 8u);
+                const u32x2_t b3 = *reinterpret_cast<const u32x2_t*>(s.u.qcache.codes + qbase + 12u);
+                f32x8_t c{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                c = wmma_f32_16x16x16_fp8(
+                    int32x2_t{wl[0], wl[1]},
+                    int32x2_t{static_cast<int32_t>(b0[0]), static_cast<int32_t>(b0[1])}, c);
+                c = wmma_f32_16x16x16_fp8(
+                    int32x2_t{wl[2], wl[3]},
+                    int32x2_t{static_cast<int32_t>(b1[0]), static_cast<int32_t>(b1[1])}, c);
+                c = wmma_f32_16x16x16_fp8(
+                    int32x2_t{wh[0], wh[1]},
+                    int32x2_t{static_cast<int32_t>(b2[0]), static_cast<int32_t>(b2[1])}, c);
+                c = wmma_f32_16x16x16_fp8(
+                    int32x2_t{wh[2], wh[3]},
+                    int32x2_t{static_cast<int32_t>(b3[0]), static_cast<int32_t>(b3[1])}, c);
+                const float sc = ws_b * row_scale[mt];
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    acc[mt][j] = __fmaf_rn(c[j], sc, acc[mt][j]);
+                }
+            }
+        }
+        if constexpr (!kDoubleBufQ) lds_barrier();
+    }
+
+    if constexpr (kDoubleBufQ) lds_barrier();
+    const uint32_t last_m_hi_ep = m_cnt_u - (kMT - 1u) * 16u;
+    if (direct_u) {
+#pragma unroll
+        for (uint32_t mt = 0u; mt < kMT; ++mt) {
+            const uint32_t tile_m = (mt + 1u < kMT) ? 16u : last_m_hi_ep;
+            if (lane16 < tile_m) {
+                bf16_t* dst = out_base +
+                    static_cast<size_t>(m_base + mt * 16u + lane16) * out_row_stride +
+                    nb_col_off + warp * 16u + lane_high * 8u;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) dst[j] = to_bf16(acc[mt][j]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (uint32_t mt = 0u; mt < kMT; ++mt) {
+            const uint32_t tile_m = (mt + 1u < kMT) ? 16u : last_m_hi_ep;
+            if (lane16 < tile_m) {
+                float* dst = partial_out_m +
+                    static_cast<size_t>(m_base + mt * 16u + lane16) * partial_m_stride +
+                    warp * 16u + lane_high * 8u;
+#pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) dst[j] = acc[mt][j];
+            }
+        }
+    }
+    lds_barrier();
+}
+
 __device__ __forceinline__ void verify_rmsnorm_prequant_multi(
     const GdnDenseMegakernelArgs& args,
     const bf16_t* h_in,
@@ -448,7 +603,18 @@ __device__ __forceinline__ void verify_rmsnorm_prequant_multi(
         }
         const uint32_t w_idx = (proj_idx == 0u) ? w0 : ((proj_idx == 1u) ? w1 : w2);
         const auto& w = args.weights[w_idx];
-        if (w.format != kEncBf16) {
+        if (w.format == kEncFp8) {
+            if (proj_idx == 0u || args.weights[w0].format != kEncFp8) {
+                float qsc = 0.0f;
+                const uint32_t packed = quantize_128_chunk_fp8(
+                    bf16_ptr(&n0), bf16_ptr(&n1), bf16_ptr(&n2), bf16_ptr(&n3),
+                    lane, qsc);
+                const size_t q_slot =
+                    static_cast<size_t>(m) * kGdnDenseVerifyQMaxChunksPerRow + proj_idx * h_blocks + kc;
+                qc[q_slot * 32u + lane] = packed;
+                if (lane == 0u) qs[q_slot] = qsc;
+            }
+        } else if (w.format != kEncBf16) {
             const uint16_t* suh = static_cast<const uint16_t*>(w.payload.exl3.suh) + col0;
             float qsc = 0.0f;
             const uint32_t packed = quantize_128_chunk(
@@ -499,7 +665,7 @@ __device__ __forceinline__ void verify_reduce_splitk_residual_norm(
             v3 += yp[3];
         }
         bf16_t o0, o1, o2, o3;
-        if (w.format == kEncBf16) {
+        if (w.format == kEncBf16 || w.format == kEncFp8) {
             o0 = to_bf16(v0);
             o1 = to_bf16(v1);
             o2 = to_bf16(v2);
@@ -902,6 +1068,14 @@ __device__ __forceinline__ void run_gdn_verify_core(
             dst[lane * 4u + 1u] = b1;
             dst[lane * 4u + 2u] = b2;
             dst[lane * 4u + 3u] = b3;
+        } else if (w_out.format == kEncFp8) {
+            float qsc = 0.0f;
+            const uint32_t packed = quantize_128_chunk_fp8(
+                bf16_ptr(&b0), bf16_ptr(&b1), bf16_ptr(&b2), bf16_ptr(&b3),
+                lane, qsc);
+            const size_t q_slot = static_cast<size_t>(m) * kGdnDenseVerifyQMaxChunksPerRow + v_head;
+            qc[q_slot * 32u + lane] = packed;
+            if (lane == 0u) qs[q_slot] = qsc;
         } else {
             const uint16_t* suh =
                 static_cast<const uint16_t*>(w_out.payload.exl3.suh) + v_head * 128u + lane * 4u;
@@ -1247,11 +1421,17 @@ __device__ __forceinline__ void run_attn_verify_core(
                     const uint32_t half_c = tid >> 5u;
                     const uint32_t q_lane = tid & 31u;
                     const uint32_t kc = qh * 2u + half_c;
-                    const uint16_t* suh = static_cast<const uint16_t*>(w_o.payload.exl3.suh) + kc * 128u;
                     const size_t q_slot = static_cast<size_t>(m) * kGdnDenseVerifyQMaxChunksPerRow + kc;
-                    quantize_128_chunk_suh(
-                        s.u.attn.tmp_bf + half_c * 128u, suh, q_lane,
-                        qc + q_slot * 32u, qs + q_slot);
+                    if (w_o.format == kEncFp8) {
+                        quantize_128_chunk_fp8_bf16(
+                            s.u.attn.tmp_bf + half_c * 128u, q_lane,
+                            qc + q_slot * 32u, qs + q_slot);
+                    } else {
+                        const uint16_t* suh = static_cast<const uint16_t*>(w_o.payload.exl3.suh) + kc * 128u;
+                        quantize_128_chunk_suh(
+                            s.u.attn.tmp_bf + half_c * 128u, suh, q_lane,
+                            qc + q_slot * 32u, qs + q_slot);
+                    }
                 }
                 lds_barrier();
             }
@@ -1264,9 +1444,13 @@ __device__ __forceinline__ void run_attn_verify_core(
             const uint32_t kc = widx % o_k_chunks;
             const uint32_t m = widx / o_k_chunks;
             const bf16_t* src = attn_bf16(m, kGdnDenseVerifyAttnOffGated) + kc * 128u;
-            const uint16_t* suh = static_cast<const uint16_t*>(w_o.payload.exl3.suh) + kc * 128u;
             const size_t q_slot = static_cast<size_t>(m) * kGdnDenseVerifyQMaxChunksPerRow + kc;
-            quantize_128_chunk_suh(src, suh, lane, qc + q_slot * 32u, qs + q_slot);
+            if (w_o.format == kEncFp8) {
+                quantize_128_chunk_fp8_bf16(src, lane, qc + q_slot * 32u, qs + q_slot);
+            } else {
+                const uint16_t* suh = static_cast<const uint16_t*>(w_o.payload.exl3.suh) + kc * 128u;
+                quantize_128_chunk_suh(src, suh, lane, qc + q_slot * 32u, qs + q_slot);
+            }
         }
         grid_barrier(args.ctrl, s.base_epoch, tid);
     }
@@ -1437,7 +1621,12 @@ void gdn_dense_verify_megakernel_kernel(GdnDenseMegakernelArgs in_args) {
                         s.lin.n_projs = 2u;
                         s.lin.w_idx[0] = ld.w_attn0; s.lin.w_idx[1] = ld.w_attn1; s.lin.w_idx[2] = 0u;
                         s.lin.n_blocks[0] = qkv_b; s.lin.n_blocks[1] = val_b; s.lin.n_blocks[2] = 0u;
-                        s.lin.q_off[0] = 0u; s.lin.q_off[1] = h_blocks; s.lin.q_off[2] = 0u;
+                        const bool fp8_share =
+                            args.weights[ld.w_attn0].format == kEncFp8 &&
+                            args.weights[ld.w_attn1].format == kEncFp8;
+                        s.lin.q_off[0] = 0u;
+                        s.lin.q_off[1] = fp8_share ? 0u : h_blocks;
+                        s.lin.q_off[2] = 0u;
                         s.lin.out_off[0] = static_cast<uint32_t>(kGdnDenseVerifyOffUnion + kGdnDenseVerifyGdnOffQkv);
                         s.lin.out_off[1] = static_cast<uint32_t>(kGdnDenseVerifyOffUnion + kGdnDenseVerifyGdnOffZ);
                         s.lin.out_off[2] = 0u;
@@ -1460,7 +1649,10 @@ void gdn_dense_verify_megakernel_kernel(GdnDenseMegakernelArgs in_args) {
                         s.lin.n_projs = 3u;
                         s.lin.w_idx[0] = ld.w_attn0; s.lin.w_idx[1] = ld.w_attn1; s.lin.w_idx[2] = ld.w_attn2;
                         s.lin.n_blocks[0] = q_b; s.lin.n_blocks[1] = kv_b; s.lin.n_blocks[2] = kv_b;
-                        s.lin.q_off[0] = 0u; s.lin.q_off[1] = h_blocks; s.lin.q_off[2] = 2u * h_blocks;
+                        const bool w0_fp8 = args.weights[ld.w_attn0].format == kEncFp8;
+                        s.lin.q_off[0] = 0u;
+                        s.lin.q_off[1] = (w0_fp8 && args.weights[ld.w_attn1].format == kEncFp8) ? 0u : h_blocks;
+                        s.lin.q_off[2] = (w0_fp8 && args.weights[ld.w_attn2].format == kEncFp8) ? 0u : (2u * h_blocks);
                         s.lin.out_off[0] = static_cast<uint32_t>(kGdnDenseVerifyOffUnion + kGdnDenseVerifyAttnOffQproj);
                         s.lin.out_off[1] = static_cast<uint32_t>(kGdnDenseVerifyOffUnion + kGdnDenseVerifyAttnOffKRaw);
                         s.lin.out_off[2] = static_cast<uint32_t>(kGdnDenseVerifyOffUnion + kGdnDenseVerifyAttnOffVRaw);
@@ -1524,7 +1716,12 @@ void gdn_dense_verify_megakernel_kernel(GdnDenseMegakernelArgs in_args) {
                     s.lin.n_projs = 2u;
                     s.lin.w_idx[0] = ld.w_mlp_gate; s.lin.w_idx[1] = ld.w_mlp_up; s.lin.w_idx[2] = 0u;
                     s.lin.n_blocks[0] = ib; s.lin.n_blocks[1] = ib; s.lin.n_blocks[2] = 0u;
-                    s.lin.q_off[0] = 0u; s.lin.q_off[1] = h_blocks; s.lin.q_off[2] = 0u;
+                    const bool fp8_share =
+                        args.weights[ld.w_mlp_gate].format == kEncFp8 &&
+                        args.weights[ld.w_mlp_up].format == kEncFp8;
+                    s.lin.q_off[0] = 0u;
+                    s.lin.q_off[1] = fp8_share ? 0u : h_blocks;
+                    s.lin.q_off[2] = 0u;
                     s.lin.out_off[0] = static_cast<uint32_t>(kGdnDenseVerifyOffFfnGate);
                     s.lin.out_off[1] = static_cast<uint32_t>(kGdnDenseVerifyOffFfnUp);
                     s.lin.out_off[2] = 0u;
@@ -1568,6 +1765,14 @@ void gdn_dense_verify_megakernel_kernel(GdnDenseMegakernelArgs in_args) {
                     if (w_dn.format == kEncBf16) {
                         bf16_t* dst = swiglu_b + base_off;
                         dst[0] = v0; dst[1] = v1; dst[2] = v2; dst[3] = v3;
+                    } else if (w_dn.format == kEncFp8) {
+                        float qsc = 0.0f;
+                        const uint32_t packed = quantize_128_chunk_fp8(
+                            bf16_ptr(&v0), bf16_ptr(&v1), bf16_ptr(&v2), bf16_ptr(&v3),
+                            lane, qsc);
+                        const size_t q_slot = static_cast<size_t>(m) * kGdnDenseVerifyQMaxChunksPerRow + nb;
+                        qc[q_slot * 32u + lane] = packed;
+                        if (lane == 0u) qs[q_slot] = qsc;
                     } else {
                         const uint16_t* suh =
                             static_cast<const uint16_t*>(w_dn.payload.exl3.suh) + nb * 128u + lane * 4u;
@@ -1658,6 +1863,34 @@ void gdn_dense_verify_megakernel_kernel(GdnDenseMegakernelArgs in_args) {
                                 }
                             }
                             lds_barrier();
+                        }
+                    } else if (w.format == kEncFp8) {
+                        const uint8_t* w_codes = static_cast<const uint8_t*>(w.payload.block.codes);
+                        const float* w_scales = static_cast<const float*>(w.payload.block.scales);
+                        const uint32_t w_sstride = w.payload.block.storage_scale_stride_bytes;
+                        const uint32_t w_sgroup = w.payload.block.weight_scale_group;
+                        for (uint32_t m0 = 0u; m0 < m_count; m0 += 48u) {
+                            const uint32_t m_sub = uniform_u32(
+                                (m_count - m0) > 48u ? 48u : (m_count - m0));
+                            if (m_sub <= 16u) {
+                                gemm_fp8_prequant_f32_mt<1u>(
+                                    w_codes, w_scales, w_sstride, w_sgroup, nb, m0, m_sub,
+                                    qc_all, qs_all, kGdnDenseVerifyQMaxChunksPerRow, q_off,
+                                    k_elems, kc0, kc1, do_rot,
+                                    out_base, out_stride, nb * 128u, yp_dst, 128u, s, tid);
+                            } else if (m_sub <= 32u) {
+                                gemm_fp8_prequant_f32_mt<2u>(
+                                    w_codes, w_scales, w_sstride, w_sgroup, nb, m0, m_sub,
+                                    qc_all, qs_all, kGdnDenseVerifyQMaxChunksPerRow, q_off,
+                                    k_elems, kc0, kc1, do_rot,
+                                    out_base, out_stride, nb * 128u, yp_dst, 128u, s, tid);
+                            } else {
+                                gemm_fp8_prequant_f32_mt<3u>(
+                                    w_codes, w_scales, w_sstride, w_sgroup, nb, m0, m_sub,
+                                    qc_all, qs_all, kGdnDenseVerifyQMaxChunksPerRow, q_off,
+                                    k_elems, kc0, kc1, do_rot,
+                                    out_base, out_stride, nb * 128u, yp_dst, 128u, s, tid);
+                            }
                         }
                     } else {
                         const uint32_t* trellis = nullptr;

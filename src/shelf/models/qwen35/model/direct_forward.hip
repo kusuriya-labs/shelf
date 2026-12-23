@@ -818,9 +818,10 @@ Status run_qwen35_body(
                 auto gated_r = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * vfeat);
                 if (!gated_r.ok()) return gated_r.status();
                 bf16_t* gated_buf = gated_r.value();
-                if (w_out.format == quantization::WeightFormat::Exl3Mul24 &&
+                if ((w_out.format == quantization::WeightFormat::Exl3Mul24 ||
+                     w_out.format == quantization::WeightFormat::Fp8Block128) &&
                     st.value_head_dim == 128u &&
-                    (vfeat == 6144u || vfeat == 3072u || vfeat == 1536u)) {
+                    (vfeat == 6144u || vfeat == 4096u || vfeat == 3072u || vfeat == 1536u)) {
                     const hipError_t herr = launch_gdn_norm_gate_direct(
                         rec_out, gdn_norm_w, z_buf, gated_buf,
                         rows, vfeat, st.value_head_dim, vfeat, vfeat, vfeat, st.eps, false, stream);

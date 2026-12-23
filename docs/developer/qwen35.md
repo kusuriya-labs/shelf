@@ -117,9 +117,9 @@ build_qwen35_direct_forward(text_config, weights)
 ```
 
 - GDN / gated attention の geometry validation と直接カーネル発射は `models/qwen35/model/direct_forward.hip` が所有し、`models/common/` の `geometry_check.h`・`weight_slot.h` のみを参照する。
-- 単一 GPU（`TP=1`）で対応する Dense 構成（GDN `head_dim=128`, `conv_kernel=4`, Full Attention `head_dim=256`, `rotary_dim=64`, EXL3-INT8 / BF16 重み）では、`build_model_definition` が `CustomDecodeHooks`（`dispatch_tag=5`, `try_qwen35_dense_megakernel_single`, `qwen35_dense_verify_batch_row_budget=45`）を登録する。
-  - **Decode (`M=1`)**: `gdn_dense_decode_megakernel_kernel`（128-CTA 協調永続カーネル、`ROTG4` / `FP8_E4M3` / `BF16` KV 全対応、全コンテキスト長で動作）。
-  - **Batch Decode / Verify (`2 <= M <= 64`)**: `gdn_dense_verify_megakernel_kernel`（128-CTA 協調永続カーネル、DFlash-2 hidden tap・GDN `conv_history`・`defer_state_store=1/2` 早期アンカー／コンパクトログ完全対応、`ctx.skip_target_taps=true` 時はタップ書出しを省略）。`max_visible_tokens >= 2048`（`kQwen35VerifyMkMaxVisible`）の長文複数行バッチはスタンドアロン FP16-WMMA 経路へ自動フォールバックする。
+- 単一 GPU（`TP=1`）で対応する Dense 構成（GDN `head_dim=128`, `conv_kernel=4`, Full Attention `head_dim=256`, `rotary_dim=64`, EXL3-INT8 / FP8 Block128 / BF16 重み）では、`build_model_definition` が `CustomDecodeHooks`（`dispatch_tag=5`, `try_qwen35_dense_megakernel_single`, `qwen35_dense_verify_batch_row_budget=45`）を登録する。
+  - **Decode (`M=1`)**: `gdn_dense_decode_megakernel_kernel`（128-CTA 協調永続カーネル、EXL3-INT8 / FP8 Block128 W8A8 WMMA / BF16 重みおよび `ROTG4` / `FP8_E4M3` / `BF16` KV 全対応、全コンテキスト長で動作）。
+  - **Batch Decode / Verify (`2 <= M <= 64`)**: `gdn_dense_verify_megakernel_kernel`（128-CTA 協調永続カーネル、EXL3-INT8 / FP8 Block128 W8A8 WMMA / BF16 重み、DFlash-2 hidden tap・GDN `conv_history`・`defer_state_store=1/2` 早期アンカー／コンパクトログ完全対応、`ctx.skip_target_taps=true` 時はタップ書出しを省略）。`max_visible_tokens >= 2048`（`kQwen35VerifyMkMaxVisible`）の長文複数行バッチはスタンドアロン WMMA 経路（EXL3/BF16 は FP16-WMMA、FP8 は FP8 W8A8 WMMA）へ自動フォールバックする。
   - メガカーネル本体が `token_hidden_out`（および有効時は `tap_outputs`）を書き出した後、末尾の `emit_normed_token_hidden`・`output_gather`・`final_norm`・`lm_head`・`sampling` は `run_qwen35_direct_tail` で DirectForward 実装を共有実行する。
   - `SHELF_QWEN35_MEGAKERNEL=0`（または `ScopedKernelModeOverride(KernelMode::Correctness)`）でメガカーネルおよび自動 Verify 行予算を無効化できる。
 
