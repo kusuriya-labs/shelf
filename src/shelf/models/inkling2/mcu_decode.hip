@@ -851,7 +851,7 @@ struct Inkling2McuDecodeRuntime::Impl {
         mcu::GpuMcuSessionFsmSpec fspec{};
         fspec.plan_id = 0x494e4b32u;
         fspec.variant_count = kInklingVariants;
-        fspec.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        fspec.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
         fspec.chain_max_rows = 32u;
         fspec.queue_ahead_depth = 16u;
         fspec.doorbell_batch = 8u;

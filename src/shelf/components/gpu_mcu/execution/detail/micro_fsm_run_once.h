@@ -700,13 +700,18 @@ __device__ __forceinline__ uint32_t mcu_run_once(
         if (mcu_control_predicate((node.flags & kMcuNodeEnd) != 0u)) {
             break;
         }
-        if (mcu_control_predicate((node.flags & kMcuNodeInWgpRouter) != 0u)) {
+        constexpr uint32_t kInWgpCmdMask =
+            kMcuNodeInWgpRouter | kMcuNodeInWgpCombineHc4 |
+            kMcuNodeInWgpMtpAccept | kMcuNodeInWgpMtpDraftStep |
+            kMcuNodeInWgpMetaGuard;
+        if (mcu_control_predicate((node.flags & kInWgpCmdMask) != 0u)) {
             if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
                 runtime_bindings[bind_pc].enabled == 0u)) {
                 pc = node.next == kMcuNoNext ? pc + 1u : node.next;
                 continue;
             }
-            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
+            if (mcu_control_predicate((node.flags & kMcuNodeInWgpMetaGuard) == 0u &&
+                doorbell_mode == McuDoorbellMode::coalesce)) {
                 mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
                                    pending_doorbell, run_doorbell,
                                    debug_records, debug_record_count,
@@ -719,132 +724,34 @@ __device__ __forceinline__ uint32_t mcu_run_once(
                 faulted = true;
                 break;
             }
-            const auto* ptr_arg =
-                reinterpret_cast<const McuPtrArg*>(src->source + src_off);
-            mb->router_args =
-                reinterpret_cast<const McuMoeDecodePlanArgs*>(ptr_arg->ptr);
-            ctx.cached_read = cached_read;
-            ctx.resume_pc = node.next == kMcuNoNext ? pc + 1u : node.next;
-            ctx.resume_rule_idx =
-                ctx.active_rule_idx != 0xFFFFFFFFu ? ctx.active_rule_idx
-                                                   : node.input_slot;
-            ctx.resume_active = 1u;
-            ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
-            return kMcuWgpCmdMoeDecodePlan;
-        }
-        if (mcu_control_predicate((node.flags & kMcuNodeInWgpCombineHc4) != 0u)) {
-            if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
-                runtime_bindings[bind_pc].enabled == 0u)) {
-                pc = node.next == kMcuNoNext ? pc + 1u : node.next;
-                continue;
-            }
-            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
-                mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
-                                   pending_doorbell, run_doorbell,
-                                   debug_records, debug_record_count,
-                                   ctx.dispatch_seq);
-            }
-            const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
-            if (mcu_control_predicate(mb == nullptr || src == nullptr || src->source == 0ull)) {
-                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
-                          node.variant_id, 0u);
-                faulted = true;
-                break;
-            }
-            const auto* ptr_arg =
-                reinterpret_cast<const McuPtrArg*>(src->source + src_off);
-            mb->combine_args =
-                reinterpret_cast<const ::shelf::kernel::MoeCombineHyperApplyArgs*>(
-                    ptr_arg->ptr);
+            const uint64_t arg_ptr =
+                reinterpret_cast<const McuPtrArg*>(src->source + src_off)->ptr;
             ctx.cached_read = cached_read;
             ctx.resume_pc = node.next == kMcuNoNext ? pc + 1u : node.next;
             ctx.resume_rule_idx = 0xFFFFFFFFu;
             ctx.resume_active = 1u;
             ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
-            return kMcuWgpCmdMoeCombineHc4;
-        }
-        if (mcu_control_predicate((node.flags & kMcuNodeInWgpMtpAccept) != 0u)) {
-            if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
-                runtime_bindings[bind_pc].enabled == 0u)) {
-                pc = node.next == kMcuNoNext ? pc + 1u : node.next;
-                continue;
+            if (mcu_control_predicate((node.flags & kMcuNodeInWgpRouter) != 0u)) {
+                mb->router_args = reinterpret_cast<const McuMoeDecodePlanArgs*>(arg_ptr);
+                ctx.resume_rule_idx =
+                    ctx.active_rule_idx != 0xFFFFFFFFu ? ctx.active_rule_idx
+                                                       : node.input_slot;
+                return kMcuWgpCmdMoeDecodePlan;
             }
-            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
-                mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
-                                   pending_doorbell, run_doorbell,
-                                   debug_records, debug_record_count,
-                                   ctx.dispatch_seq);
+            if (mcu_control_predicate((node.flags & kMcuNodeInWgpCombineHc4) != 0u)) {
+                mb->combine_args =
+                    reinterpret_cast<const ::shelf::kernel::MoeCombineHyperApplyArgs*>(arg_ptr);
+                return kMcuWgpCmdMoeCombineHc4;
             }
-            const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
-            if (mcu_control_predicate(mb == nullptr || src == nullptr || src->source == 0ull)) {
-                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
-                          node.variant_id, 0u);
-                faulted = true;
-                break;
+            if (mcu_control_predicate((node.flags & kMcuNodeInWgpMtpAccept) != 0u)) {
+                mb->mtp_accept_args = reinterpret_cast<const McuMtpAcceptArgs*>(arg_ptr);
+                return kMcuWgpCmdMtpAccept;
             }
-            const auto* ptr_arg =
-                reinterpret_cast<const McuPtrArg*>(src->source + src_off);
-            mb->mtp_accept_args =
-                reinterpret_cast<const McuMtpAcceptArgs*>(ptr_arg->ptr);
-            ctx.cached_read = cached_read;
-            ctx.resume_pc = node.next == kMcuNoNext ? pc + 1u : node.next;
-            ctx.resume_rule_idx = 0xFFFFFFFFu;
-            ctx.resume_active = 1u;
-            ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
-            return kMcuWgpCmdMtpAccept;
-        }
-        if (mcu_control_predicate((node.flags & kMcuNodeInWgpMtpDraftStep) != 0u)) {
-            if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
-                runtime_bindings[bind_pc].enabled == 0u)) {
-                pc = node.next == kMcuNoNext ? pc + 1u : node.next;
-                continue;
+            if (mcu_control_predicate((node.flags & kMcuNodeInWgpMtpDraftStep) != 0u)) {
+                mb->mtp_draft_step_args = reinterpret_cast<const McuMtpDraftStepArgs*>(arg_ptr);
+                return kMcuWgpCmdMtpDraftStep;
             }
-            if (mcu_control_predicate(doorbell_mode == McuDoorbellMode::coalesce)) {
-                mcu_flush_doorbell(host_state, log_enabled, queue, pc, last_published_slot,
-                                   pending_doorbell, run_doorbell,
-                                   debug_records, debug_record_count,
-                                   ctx.dispatch_seq);
-            }
-            const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
-            if (mcu_control_predicate(mb == nullptr || src == nullptr || src->source == 0ull)) {
-                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
-                          node.variant_id, 0u);
-                faulted = true;
-                break;
-            }
-            const auto* ptr_arg =
-                reinterpret_cast<const McuPtrArg*>(src->source + src_off);
-            mb->mtp_draft_step_args =
-                reinterpret_cast<const McuMtpDraftStepArgs*>(ptr_arg->ptr);
-            ctx.cached_read = cached_read;
-            ctx.resume_pc = node.next == kMcuNoNext ? pc + 1u : node.next;
-            ctx.resume_rule_idx = 0xFFFFFFFFu;
-            ctx.resume_active = 1u;
-            ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
-            return kMcuWgpCmdMtpDraftStep;
-        }
-        if (mcu_control_predicate((node.flags & kMcuNodeInWgpMetaGuard) != 0u)) {
-            if (mcu_control_predicate(runtime_bindings != nullptr && bind_pc < runtime_binding_count &&
-                runtime_bindings[bind_pc].enabled == 0u)) {
-                pc = node.next == kMcuNoNext ? pc + 1u : node.next;
-                continue;
-            }
-            const McuKernargSourceDesc* src = mcu_kernarg_source(state, pc);
-            if (mcu_control_predicate(src == nullptr || src->source == 0ull)) {
-                mcu_fault(host_state, McuFaultCode::invalid_node, pc,
-                          node.variant_id, 0u);
-                faulted = true;
-                break;
-            }
-            const auto* ptr_arg =
-                reinterpret_cast<const McuPtrArg*>(src->source + src_off);
-            mb->meta_guard_args =
-                reinterpret_cast<const McuMetaGuardArgs*>(ptr_arg->ptr);
-            ctx.cached_read = cached_read;
-            ctx.resume_pc = node.next == kMcuNoNext ? pc + 1u : node.next;
-            ctx.resume_rule_idx = 0xFFFFFFFFu;
-            ctx.resume_active = 1u;
-            ctx.supervisor = static_cast<uint32_t>(McuSupervisorState::running);
+            mb->meta_guard_args = reinterpret_cast<const McuMetaGuardArgs*>(arg_ptr);
             return kMcuWgpCmdMetaGuard;
         }
         if (mcu_control_predicate((node.flags & kMcuNodeMtpLoopBranch) != 0u)) {
