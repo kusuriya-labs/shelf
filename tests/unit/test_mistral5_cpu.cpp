@@ -6,6 +6,7 @@
 #include <shelf/models/mistral5/state/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/mistral5/state/graph.h>
+#include <shelf/models/mistral5/kernels/dsa.h>
 #include <shelf/models/mistral5/kernels/moe.h>
 #include <shelf/models/mistral5/kernels/mtp.h>
 #include <shelf/models/mistral5/kernels/ops.h>
@@ -3951,6 +3952,148 @@ int main(int argc, char** argv) {
                 v_k4_c16_4m, 16u, local_pages_4m, tight_free, 2u);
             ctx.check(!plan_tight.fits,
                       "rejects tight VRAM before GpuArena instead of mid-init dcp_p2p_o OOM");
+        }
+    }
+
+    {
+        // A-908: Lossless DoSA v3 dual-anchor backward wave schedule, batch planning, and max_tie_lslot certificate invariants
+        for (const std::uint32_t valid_len : {4096u, 4160u, 6144u, 8192u, 16384u, 65536u, 262144u, 524288u}) {
+            const auto wp = dsa_dosa_make_wave_plan(valid_len, kDsaDosaMaxWaveLenCap);
+            ctx.check(wp.recent_start == valid_len - kDsaDosaAnchorB,
+                      "DoSA dual-anchor recent_start valid_len=" + std::to_string(valid_len));
+            std::uint32_t prev_start = wp.recent_start;
+            for (std::uint32_t w = 0u; w < wp.num_waves; ++w) {
+                const std::uint32_t wlen = wp.waves[w].end - wp.waves[w].start;
+                ctx.check(wp.waves[w].end == prev_start &&
+                              wp.waves[w].start >= kDsaDosaAnchorA &&
+                              wlen > 0u &&
+                              wlen <= kDsaDosaMaxWaveLenCap,
+                          "DoSA backward wave continuity and zero-overflow bound valid_len=" + std::to_string(valid_len));
+                prev_start = wp.waves[w].start;
+            }
+            ctx.check(prev_start == kDsaDosaAnchorA,
+                      "DoSA dual-anchor U waves cover [0, valid_len) exactly valid_len=" + std::to_string(valid_len));
+        }
+
+        // Length gate & workspace planning
+        constexpr std::size_t kWs64MiB = 16ull * 1024ull * 1024ull;
+        ctx.check(!plan_dsa_dosa_batch(kWs64MiB, 1024u, 4096u, 5120u, 2048u, 4u, 128u, true, true).eligible,
+                  "DoSA auto gate rejects short local_len < 6144");
+        ctx.check(!plan_dsa_dosa_batch(kWs64MiB, 8u, 16384u, 16392u, 2048u, 4u, 128u, true, true).eligible,
+                  "DoSA rejects decode/small rows < 16");
+        ctx.check(!plan_dsa_dosa_batch(kWs64MiB, 64u, 16384u, 16448u, 2048u, 4u, 128u, true, true, 0u, 1u, 16u, 0).eligible,
+                  "DoSA force=0 disables path");
+        const auto p_force = plan_dsa_dosa_batch(kWs64MiB, 32u, 4096u, 4128u, 2048u, 4u, 128u, true, true, 0u, 1u, 16u, 1);
+        ctx.check(p_force.eligible && p_force.batch_rows == 32u && p_force.cand_cap >= kDsaDosaSeedTotal,
+                  "DoSA force=1 accepts boundary min_valid=4096");
+        const auto p_32k = plan_dsa_dosa_batch(kWs64MiB, 1024u, 31744u, 32768u, 2048u, 4u, 128u, true, true, 0u, 2u, 16u);
+        ctx.check(p_32k.eligible && p_32k.batch_rows >= 480u && p_32k.cand_cap == 16320u &&
+                      p_32k.max_wave_len <= p_32k.cand_cap - 2048u,
+                  "DoSA 32K TP=2 uses 512-row batches with zero-overflow wave cap");
+        const auto p_512k = plan_dsa_dosa_batch(kWs64MiB, 1024u, 523264u, 524288u, 2048u, 4u, 128u, true, true, 0u, 2u, 16u);
+        ctx.check(p_512k.eligible && p_512k.batch_rows >= 224u && p_512k.cand_cap == 32704u &&
+                      p_512k.max_wave_len == kDsaDosaMaxWaveLenCap &&
+                      p_512k.max_wave_len <= p_512k.cand_cap - 2048u,
+                  "DoSA 512K TP=2 uses zero-overflow 32704-cap batches in 64 MiB workspace");
+        const auto p_bf16 = plan_dsa_dosa_batch(kWs64MiB, 64u, 16384u, 16448u, 2048u, 4u, 128u, false, false);
+        ctx.check(p_bf16.eligible && p_bf16.batch_rows == 64u,
+                  "DoSA BF16 eligible without q_fp8_scratch");
+        ctx.check(!plan_dsa_dosa_batch(kWs64MiB, 64u, 16384u, 16448u, 2048u, 4u, 128u, true, false).eligible,
+                  "DoSA FP8 requires q_fp8_scratch");
+        ctx.check(!plan_dsa_dosa_batch(kWs64MiB, 64u, 16384u, 16448u, 2049u, 4u, 128u, true, true).eligible,
+                  "DoSA rejects topk > 2048");
+        // Audit boundary gates: 4095/4096/4097, 6143/6144/6145, 18368/18369, 24-bit lslot cap
+        ctx.check(!plan_dsa_dosa_batch(kWs64MiB, 16u, 4094u, 4110u, 2048u, 4u, 128u, true, true, 0u, 1u, 16u, 1).eligible,
+                  "DoSA force=1 rejects min_valid=4095");
+        ctx.check(plan_dsa_dosa_batch(kWs64MiB, 16u, 4095u, 4111u, 2048u, 4u, 128u, true, true, 0u, 1u, 16u, 1).eligible,
+                  "DoSA force=1 accepts min_valid=4096");
+        ctx.check(dsa_dosa_make_wave_plan(4096u, kDsaDosaMaxWaveLenCap).num_waves == 0u,
+                  "DoSA local_len=4096 uses zero gap waves");
+        ctx.check(dsa_dosa_make_wave_plan(4097u, kDsaDosaMaxWaveLenCap).num_waves == 1u,
+                  "DoSA local_len=4097 uses one gap wave");
+        ctx.check(!plan_dsa_dosa_batch(kWs64MiB, 16u, 6142u, 6158u, 2048u, 4u, 128u, true, true).eligible,
+                  "DoSA auto gate rejects min_valid=6143");
+        ctx.check(plan_dsa_dosa_batch(kWs64MiB, 16u, 6142u, 6158u, 2048u, 4u, 128u, true, true, 0u, 1u, 16u, 1).eligible,
+                  "DoSA force=1 accepts min_valid=6143");
+        ctx.check(plan_dsa_dosa_batch(kWs64MiB, 16u, 6143u, 6159u, 2048u, 4u, 128u, true, true).eligible,
+                  "DoSA auto gate accepts min_valid=6144");
+        ctx.check(plan_dsa_dosa_batch(kWs64MiB, 16u, 6144u, 6160u, 2048u, 4u, 128u, true, true).eligible,
+                  "DoSA auto gate accepts min_valid=6145");
+        ctx.check(plan_dsa_dosa_batch(kWs64MiB, 16u, 18352u, 18368u, 2048u, 4u, 128u, true, true).cand_cap == 16320u,
+                  "DoSA local_total=18368 uses cand_cap=16320");
+        ctx.check(plan_dsa_dosa_batch(kWs64MiB, 16u, 18353u, 18369u, 2048u, 4u, 128u, true, true).cand_cap == 32704u,
+                  "DoSA local_total=18369 switches to cand_cap=32704");
+        ctx.check(!plan_dsa_dosa_batch(kWs64MiB, 16u, 0x00fffff0u, 0x01000000u, 2048u, 4u, 128u, true, true).eligible,
+                  "DoSA rejects local_total > 0x00ffffffu");
+
+        // CPU simulation of dual-anchor backward waves + exact max_tie_lslot certificate
+        std::mt19937 rng(908u);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (int mode = 0; mode < 6; ++mode) {
+            constexpr std::uint32_t kN = 40000u;
+            constexpr std::uint32_t kK = 2048u;
+            std::vector<float> sc(kN, 0.0f);
+            if (mode == 0) {
+                for (std::uint32_t i = 0u; i < kN; ++i) sc[i] = nd(rng);
+            } else if (mode == 1) {
+                for (std::uint32_t i = 0u; i < kN; ++i) sc[i] = (i % 7u == 0u) ? 5.0f : (nd(rng) - 3.0f);
+            } else if (mode == 2) {
+                for (std::uint32_t i = 0u; i < kN; ++i) sc[i] = 0.0f;
+            } else if (mode == 3) {
+                for (std::uint32_t i = 0u; i < kN; ++i) sc[i] = (i % 3u == 0u) ? -0.0f : ((i % 3u == 1u) ? 0.0f : 1.0f);
+            } else if (mode == 4) {
+                // Adversarial rising step (all zeros in early, rising in late)
+                for (std::uint32_t i = 0u; i < kN; ++i) sc[i] = (i < 12288u) ? 0.0f : static_cast<float>(i);
+            } else {
+                // Adversarial multi-document shift (middle doc higher than both anchors)
+                for (std::uint32_t i = 0u; i < kN; ++i) {
+                    sc[i] = (i >= 10000u && i < 20000u) ? (10.0f + nd(rng)) : nd(rng);
+                }
+            }
+            auto cmp = [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            };
+            std::vector<std::pair<float, std::uint32_t>> full_v;
+            full_v.reserve(kN);
+            for (std::uint32_t i = 0u; i < kN; ++i) full_v.emplace_back(sc[i], i);
+            std::sort(full_v.begin(), full_v.end(), cmp);
+
+            const auto wp = dsa_dosa_make_wave_plan(kN, kDsaDosaMaxWaveLenCap);
+            std::vector<std::pair<float, std::uint32_t>> cur;
+            cur.reserve(kDsaDosaSeedTotal);
+            for (std::uint32_t i = 0u; i < kDsaDosaAnchorA; ++i) cur.emplace_back(sc[i], i);
+            for (std::uint32_t i = wp.recent_start; i < kN; ++i) cur.emplace_back(sc[i], i);
+            std::sort(cur.begin(), cur.end(), cmp);
+            cur.resize(kK);
+            float tau = cur.back().first;
+            std::uint32_t max_tie = cur.back().second;
+            for (const auto& kv : cur) {
+                if (kv.first == tau && kv.second > max_tie) max_tie = kv.second;
+            }
+
+            for (std::uint32_t w = 0u; w < wp.num_waves; ++w) {
+                for (std::uint32_t i = wp.waves[w].start; i < wp.waves[w].end; ++i) {
+                    if (sc[i] > tau || (sc[i] == tau && i < max_tie)) {
+                        cur.emplace_back(sc[i], i);
+                    }
+                }
+                std::sort(cur.begin(), cur.end(), cmp);
+                cur.resize(kK);
+                tau = cur.back().first;
+                max_tie = cur.back().second;
+                for (const auto& kv : cur) {
+                    if (kv.first == tau && kv.second > max_tie) max_tie = kv.second;
+                }
+            }
+            bool exact = true;
+            for (std::uint32_t i = 0u; i < kK; ++i) {
+                if (full_v[i].second != cur[i].second || full_v[i].first != cur[i].first) {
+                    exact = false;
+                    break;
+                }
+            }
+            ctx.check(exact, "DoSA v3 dual-anchor backward max_tie_lslot exact Top-K + tie-break mode=" + std::to_string(mode));
         }
     }
 

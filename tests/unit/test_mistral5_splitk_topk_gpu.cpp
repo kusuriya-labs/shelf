@@ -4333,6 +4333,666 @@ int test_exl3_moe_wmma_p2p(TestCtx& ctx, hipStream_t stream, bool run_bench) {
     return 0;
 }
 
+int test_dsa_dosa_lossless_parity(TestCtx& ctx, hipStream_t stream, bool run_bench) {
+    constexpr std::uint32_t kHeads = 4u;
+    constexpr std::uint32_t kHeadDim = 128u;
+    constexpr std::uint32_t kTopk = 2048u;
+    constexpr std::uint32_t kPageSize = 16u;
+    constexpr std::uint32_t kMaxTokens = 65536u;
+    constexpr std::uint32_t kMaxRows = 64u;
+    constexpr std::uint32_t kMaxPages = kMaxTokens / kPageSize;
+    constexpr std::size_t kWsFloats = 16ull * 1024ull * 1024ull;
+
+    bf16_t* d_q = nullptr;
+    bf16_t* d_w = nullptr;
+    bf16_t* d_k_bf16 = nullptr;
+    std::uint8_t* d_k_fp8 = nullptr;
+    float* d_k_scales = nullptr;
+    std::uint8_t* d_q_fp8 = nullptr;
+    float* d_q_wscale = nullptr;
+    float* d_scores_ref = nullptr;
+    float* d_dosa_ws = nullptr;
+    std::int32_t* d_idx_ref = nullptr;
+    std::int32_t* d_idx_got = nullptr;
+    float* d_sc_ref = nullptr;
+    float* d_sc_got = nullptr;
+    std::uint32_t* d_cnt_ref = nullptr;
+    std::uint32_t* d_cnt_got = nullptr;
+    std::int32_t* d_pt = nullptr;
+    std::uint64_t* d_diag = nullptr;
+
+    HIP_OK(hipMalloc(&d_q, static_cast<std::size_t>(kMaxRows) * kHeads * kHeadDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_w, static_cast<std::size_t>(kMaxRows) * kHeads * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_k_bf16, static_cast<std::size_t>(kMaxTokens) * kHeadDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_k_fp8, static_cast<std::size_t>(kMaxTokens) * kHeadDim));
+    HIP_OK(hipMalloc(&d_k_scales, kMaxTokens * sizeof(float)));
+    HIP_OK(hipMalloc(&d_q_fp8, static_cast<std::size_t>(kMaxRows) * kHeads * kHeadDim));
+    HIP_OK(hipMalloc(&d_q_wscale, static_cast<std::size_t>(kMaxRows) * kHeads * sizeof(float)));
+    HIP_OK(hipMalloc(&d_scores_ref, static_cast<std::size_t>(kMaxRows) * kMaxTokens * sizeof(float)));
+    HIP_OK(hipMalloc(&d_dosa_ws, kWsFloats * sizeof(float)));
+    HIP_OK(hipMalloc(&d_idx_ref, static_cast<std::size_t>(kMaxRows) * kTopk * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_idx_got, static_cast<std::size_t>(kMaxRows) * kTopk * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_sc_ref, static_cast<std::size_t>(kMaxRows) * kTopk * sizeof(float)));
+    HIP_OK(hipMalloc(&d_sc_got, static_cast<std::size_t>(kMaxRows) * kTopk * sizeof(float)));
+    HIP_OK(hipMalloc(&d_cnt_ref, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_cnt_got, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_pt, kMaxPages * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_diag, 4u * sizeof(std::uint64_t)));
+
+    std::uint32_t rng = 9082026u;
+    std::vector<std::int32_t> h_pt(kMaxPages);
+    for (std::uint32_t i = 0u; i < kMaxPages; ++i) {
+        h_pt[i] = static_cast<std::int32_t>((i * 257u + 13u) % kMaxPages);
+    }
+    HIP_OK(hipMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(std::int32_t), hipMemcpyHostToDevice));
+
+    auto run_case = [&](const std::string& label,
+                        bool fp8,
+                        int dist_mode,
+                        std::uint32_t total_len,
+                        std::uint32_t rows,
+                        std::uint32_t dcp_world,
+                        std::uint32_t dcp_rank,
+                        bool use_paged,
+                        std::size_t ws_floats,
+                        int force_mode) -> int {
+        const std::uint32_t base_pos = total_len - rows;
+        const std::uint32_t local_total = dcp_local_valid_len(total_len, dcp_rank, dcp_world, kPageSize);
+
+        std::vector<bf16_t> h_q(static_cast<std::size_t>(rows) * kHeads * kHeadDim);
+        std::vector<bf16_t> h_w(static_cast<std::size_t>(rows) * kHeads);
+        std::vector<bf16_t> h_k(static_cast<std::size_t>(local_total) * kHeadDim);
+
+        if (dist_mode == 0) {
+            // Realistic LLM-like: strong sinks + recent recency + sparse needle outliers + mixed-sign weights
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    const float wv = (h == 3u) ? -0.45f : (0.5f + 0.25f * static_cast<float>(h));
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] = f32_to_bf16(wv);
+                    for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                        const float bias = (d < 8u) ? 0.8f : 0.0f;
+                        h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + d] =
+                            f32_to_bf16(bias + rand_f32(rng, -0.7f, 0.7f));
+                    }
+                }
+            }
+            for (std::uint32_t t = 0u; t < local_total; ++t) {
+                const bool is_sink = (t < 64u);
+                const bool is_recent = (t + 2560u >= local_total);
+                const bool is_needle = ((t * 37u + 11u) % 500u == 0u);
+                const float boost = is_sink ? 1.4f : (is_needle ? 1.6f : (is_recent ? 0.9f : 0.0f));
+                for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                    const float v = ((d < 8u) ? boost : 0.0f) + rand_f32(rng, -0.9f, 0.9f);
+                    h_k[static_cast<std::size_t>(t) * kHeadDim + d] = f32_to_bf16(v);
+                }
+            }
+        } else if (dist_mode == 1) {
+            // Uniform random (loose threshold / high survivor stress)
+            for (auto& v : h_q) v = f32_to_bf16(rand_f32(rng, -1.2f, 1.2f));
+            for (auto& v : h_w) v = f32_to_bf16(rand_f32(rng, -1.0f, 1.5f));
+            for (auto& v : h_k) v = f32_to_bf16(rand_f32(rng, -1.2f, 1.2f));
+        } else if (dist_mode == 2) {
+            // Adversarial all-zero scores -> tests strict-greater tie elimination (0 overflows!)
+            for (auto& v : h_q) v = f32_to_bf16(0.0f);
+            for (auto& v : h_w) v = f32_to_bf16(1.0f);
+            for (auto& v : h_k) v = f32_to_bf16(0.0f);
+        } else if (dist_mode == 4) {
+            // Adversarial step-function: [0..12288) all 0.0, [12288..local_total) all > 0 -> forces overflow recovery!
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] = f32_to_bf16(1.0f);
+                    for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                        h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + d] =
+                            f32_to_bf16((d == 0u) ? 1.0f : 0.0f);
+                    }
+                }
+            }
+            for (std::uint32_t t = 0u; t < local_total; ++t) {
+                const float val = (t < 12288u) ? 0.0f : (0.5f + static_cast<float>(t & 255u) * 0.01f);
+                for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                    h_k[static_cast<std::size_t>(t) * kHeadDim + d] =
+                        f32_to_bf16((d == 0u) ? val : 0.0f);
+                }
+            }
+        } else {
+            // Adversarial heavy ties at the Top-K boundary (only 3 distinct key patterns)
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] = f32_to_bf16(1.0f);
+                    for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                        h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + d] =
+                            f32_to_bf16((d == 0u) ? 1.0f : 0.0f);
+                    }
+                }
+            }
+            for (std::uint32_t t = 0u; t < local_total; ++t) {
+                const float val = (t % 7u == 0u) ? 2.0f : ((t % 3u == 0u) ? 1.0f : 0.5f);
+                for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                    h_k[static_cast<std::size_t>(t) * kHeadDim + d] =
+                        f32_to_bf16((d == 0u) ? val : 0.0f);
+                }
+            }
+        }
+
+        HIP_OK(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_k_bf16, h_k.data(), h_k.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        if (fp8) {
+            HIP_OK(launch_dsa_k_write_fp8(d_k_bf16, d_k_fp8, d_k_scales, 0u, local_total, kHeadDim, stream));
+        }
+
+        const std::int32_t* pt = use_paged ? d_pt : nullptr;
+        const std::uint32_t mlp = use_paged ? kMaxPages : 0u;
+        const std::uint32_t slots = use_paged ? 1u : 0u;
+        const std::uint32_t phys = use_paged ? kMaxPages : 0u;
+
+        // Reference: dense launch_dsa_scores + launch_dsa_topk
+        HIP_OK(launch_dsa_scores(
+            d_q, d_w,
+            fp8 ? d_k_fp8 : nullptr, fp8 ? d_k_scales : nullptr, fp8 ? nullptr : d_k_bf16,
+            fp8, d_scores_ref, base_pos, rows, total_len, local_total, kHeads, kHeadDim, stream,
+            dcp_rank, dcp_world, kPageSize, nullptr, nullptr, 0u, pt, mlp, 0u,
+            fp8 ? d_q_fp8 : nullptr, fp8 ? d_q_wscale : nullptr, slots, phys));
+        HIP_OK(launch_dsa_topk(
+            d_scores_ref, d_idx_ref, d_cnt_ref, base_pos, rows, local_total, kTopk, stream,
+            d_sc_ref, dcp_rank, dcp_world, kPageSize));
+
+        // Candidate: DoSA fused lossless indexer
+        HIP_OK(hipMemsetAsync(d_diag, 0, 4u * sizeof(std::uint64_t), stream));
+        HIP_OK(launch_dsa_scores_and_topk_dosa(
+            d_q, d_w,
+            fp8 ? d_k_fp8 : nullptr, fp8 ? d_k_scales : nullptr, fp8 ? nullptr : d_k_bf16,
+            fp8, d_dosa_ws, ws_floats, d_idx_got, d_cnt_got, d_sc_got,
+            base_pos, rows, total_len, kTopk, kHeads, kHeadDim, stream,
+            dcp_rank, dcp_world, kPageSize, pt, mlp, 0u,
+            fp8 ? d_q_fp8 : nullptr, fp8 ? d_q_wscale : nullptr, slots, phys,
+            force_mode, d_diag));
+        HIP_OK(hipStreamSynchronize(stream));
+
+        std::vector<std::uint32_t> h_cnt_ref(rows), h_cnt_got(rows);
+        std::vector<std::int32_t> h_idx_ref(static_cast<std::size_t>(rows) * kTopk);
+        std::vector<std::int32_t> h_idx_got(static_cast<std::size_t>(rows) * kTopk);
+        std::vector<float> h_sc_ref(static_cast<std::size_t>(rows) * kTopk);
+        std::vector<float> h_sc_got(static_cast<std::size_t>(rows) * kTopk);
+        std::uint64_t h_diag[4] = {};
+        HIP_OK(hipMemcpy(h_cnt_ref.data(), d_cnt_ref, rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_cnt_got.data(), d_cnt_got, rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_idx_ref.data(), d_idx_ref, h_idx_ref.size() * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_idx_got.data(), d_idx_got, h_idx_got.size() * sizeof(std::int32_t), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_sc_ref.data(), d_sc_ref, h_sc_ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_sc_got.data(), d_sc_got, h_sc_got.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_diag, d_diag, sizeof(h_diag), hipMemcpyDeviceToHost));
+
+        bool set_exact = true;
+        bool score_exact = true;
+        std::size_t mismatch_rows = 0u;
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            if (h_cnt_ref[r] != h_cnt_got[r] || h_cnt_got[r] != kTopk) {
+                set_exact = false;
+                ++mismatch_rows;
+                continue;
+            }
+            std::vector<std::pair<std::int32_t, float>> vr(kTopk), vg(kTopk);
+            for (std::uint32_t k = 0u; k < kTopk; ++k) {
+                const std::size_t off = static_cast<std::size_t>(r) * kTopk + k;
+                vr[k] = {h_idx_ref[off], h_sc_ref[off]};
+                vg[k] = {h_idx_got[off], h_sc_got[off]};
+            }
+            std::sort(vr.begin(), vr.end());
+            std::sort(vg.begin(), vg.end());
+            for (std::uint32_t k = 0u; k < kTopk; ++k) {
+                if (vr[k].first != vg[k].first) {
+                    set_exact = false;
+                    ++mismatch_rows;
+                    break;
+                }
+                if (vr[k].second != vg[k].second) {
+                    score_exact = false;
+                }
+            }
+        }
+        const double skip_pct = (h_diag[0] > 0u)
+            ? (100.0 * (1.0 - static_cast<double>(h_diag[1]) / static_cast<double>(h_diag[0])))
+            : 0.0;
+        ctx.check(set_exact && score_exact && h_diag[2] == 0u,
+                  "DoSA lossless parity [" + label + "] set_exact=" + std::to_string(set_exact) +
+                      " score_exact=" + std::to_string(score_exact) +
+                      " mismatch_rows=" + std::to_string(mismatch_rows) +
+                      " skip=" + std::to_string(skip_pct) + "% ovf=" + std::to_string(h_diag[2]));
+        return 0;
+    };
+
+    if (run_case("fp8_boundary_4160_r16", true, 0, 4176u, 16u, 1u, 0u, false, kWsFloats, 1) != 0) return 1;
+    if (run_case("fp8_gate_6144_r33", true, 0, 6177u, 33u, 1u, 0u, false, kWsFloats, -1) != 0) return 1;
+    if (run_case("fp8_realistic_16k_paged", true, 0, 16384u, 64u, 1u, 0u, true, kWsFloats, -1) != 0) return 1;
+    if (run_case("fp8_realistic_64k_r64", true, 0, 65536u, 64u, 1u, 0u, true, kWsFloats, -1) != 0) return 1;
+    if (run_case("fp8_uniform_32k_zero_ovf", true, 1, 32768u, 32u, 1u, 0u, false, kWsFloats, -1) != 0) return 1;
+    if (run_case("fp8_allzero_32k_strict_tie", true, 2, 32768u, 32u, 1u, 0u, false, kWsFloats, -1) != 0) return 1;
+    if (run_case("fp8_step_adversarial_56k_zero_ovf", true, 4, 57344u, 32u, 1u, 0u, false, kWsFloats, -1) != 0) return 1;
+    if (run_case("fp8_compact_ws_24k_zero_ovf", true, 4, 24576u, 32u, 1u, 0u, false, kWsFloats / 8u, -1) != 0) return 1;
+    if (run_case("fp8_heavy_ties_24k_r17", true, 3, 24576u, 17u, 1u, 0u, false, kWsFloats, -1) != 0) return 1;
+    if (run_case("fp8_dcp_tp2_r0_32k", true, 0, 32768u, 32u, 2u, 0u, true, kWsFloats, -1) != 0) return 1;
+    if (run_case("fp8_dcp_tp2_r1_32k", true, 0, 32768u, 33u, 2u, 1u, true, kWsFloats, -1) != 0) return 1;
+    if (run_case("bf16_realistic_16k_r32", false, 0, 16384u, 32u, 1u, 0u, true, kWsFloats, -1) != 0) return 1;
+    if (run_case("bf16_allzero_24k_strict_tie", false, 2, 24576u, 32u, 1u, 0u, false, kWsFloats, -1) != 0) return 1;
+    if (run_case("bf16_step_adversarial_56k_zero_ovf", false, 4, 57344u, 32u, 1u, 0u, false, kWsFloats, -1) != 0) return 1;
+    if (run_case("bf16_heavy_ties_16k_r33", false, 3, 16384u, 33u, 1u, 0u, false, kWsFloats, -1) != 0) return 1;
+
+    if (run_bench) {
+        for (const std::uint32_t L : {8192u, 16384u, 32768u, 65536u}) {
+            const std::uint32_t rows = 64u;
+            const std::uint32_t base_pos = L - rows;
+            // Populate realistic data
+            std::vector<bf16_t> h_q(static_cast<std::size_t>(rows) * kHeads * kHeadDim);
+            std::vector<bf16_t> h_w(static_cast<std::size_t>(rows) * kHeads);
+            std::vector<bf16_t> h_k(static_cast<std::size_t>(L) * kHeadDim);
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] = f32_to_bf16((h == 3u) ? -0.45f : 0.7f);
+                    for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                        h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + d] =
+                            f32_to_bf16(((d < 8u) ? 0.8f : 0.0f) + rand_f32(rng, -0.7f, 0.7f));
+                    }
+                }
+            }
+            for (std::uint32_t t = 0u; t < L; ++t) {
+                const float boost = (t < 64u) ? 1.4f : ((t + 2560u >= L) ? 0.9f : 0.0f);
+                for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                    h_k[static_cast<std::size_t>(t) * kHeadDim + d] =
+                        f32_to_bf16(((d < 8u) ? boost : 0.0f) + rand_f32(rng, -0.9f, 0.9f));
+                }
+            }
+            HIP_OK(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(hipMemcpy(d_k_bf16, h_k.data(), h_k.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+            HIP_OK(launch_dsa_k_write_fp8(d_k_bf16, d_k_fp8, d_k_scales, 0u, L, kHeadDim, stream));
+            HIP_OK(hipMemsetAsync(d_diag, 0, 4u * sizeof(std::uint64_t), stream));
+            HIP_OK(launch_dsa_scores_and_topk_dosa(
+                d_q, d_w, d_k_fp8, d_k_scales, nullptr, true,
+                d_dosa_ws, kWsFloats, d_idx_got, d_cnt_got, d_sc_got,
+                base_pos, rows, L, kTopk, kHeads, kHeadDim, stream,
+                0u, 1u, kPageSize, d_pt, kMaxPages, 0u,
+                d_q_fp8, d_q_wscale, 1u, kMaxPages, -1, d_diag));
+            HIP_OK(hipStreamSynchronize(stream));
+            std::uint64_t h_diag[4] = {};
+            HIP_OK(hipMemcpy(h_diag, d_diag, sizeof(h_diag), hipMemcpyDeviceToHost));
+            const double skip_pct = 100.0 * (1.0 - static_cast<double>(h_diag[1]) / static_cast<double>(h_diag[0]));
+
+            auto measure_us = [&](int warmup, int iters, auto&& fn) -> double {
+                for (int i = 0; i < warmup; ++i) fn();
+                hipEvent_t ev0 = nullptr, ev1 = nullptr;
+                (void)hipEventCreate(&ev0);
+                (void)hipEventCreate(&ev1);
+                (void)hipEventRecord(ev0, stream);
+                for (int i = 0; i < iters; ++i) fn();
+                (void)hipEventRecord(ev1, stream);
+                (void)hipEventSynchronize(ev1);
+                float ms = 0.0f;
+                (void)hipEventElapsedTime(&ms, ev0, ev1);
+                (void)hipEventDestroy(ev0);
+                (void)hipEventDestroy(ev1);
+                return (static_cast<double>(ms) * 1000.0) / static_cast<double>(iters);
+            };
+            const double us_base = measure_us(10, 40, [&]() {
+                (void)launch_dsa_scores(
+                    d_q, d_w, d_k_fp8, d_k_scales, nullptr, true,
+                    d_scores_ref, base_pos, rows, L, L, kHeads, kHeadDim, stream,
+                    0u, 1u, kPageSize, nullptr, nullptr, 0u, d_pt, kMaxPages, 0u,
+                    d_q_fp8, d_q_wscale, 1u, kMaxPages);
+                (void)launch_dsa_topk(
+                    d_scores_ref, d_idx_ref, d_cnt_ref, base_pos, rows, L, kTopk, stream,
+                    d_sc_ref, 0u, 1u, kPageSize);
+            });
+            const double us_dosa = measure_us(10, 40, [&]() {
+                (void)launch_dsa_scores_and_topk_dosa(
+                    d_q, d_w, d_k_fp8, d_k_scales, nullptr, true,
+                    d_dosa_ws, kWsFloats, d_idx_got, d_cnt_got, d_sc_got,
+                    base_pos, rows, L, kTopk, kHeads, kHeadDim, stream,
+                    0u, 1u, kPageSize, d_pt, kMaxPages, 0u,
+                    d_q_fp8, d_q_wscale, 1u, kMaxPages);
+            });
+            std::printf("[BENCH] DSA-DoSA L=%6u rows=%2u: base=%.1f us -> dosa=%.1f us (%.2fx, skip=%.1f%%, ovf=%llu)\n",
+                        L, rows, us_base, us_dosa, us_base / us_dosa, skip_pct,
+                        static_cast<unsigned long long>(h_diag[2]));
+        }
+    }
+
+    (void)hipFree(d_q); (void)hipFree(d_w); (void)hipFree(d_k_bf16);
+    (void)hipFree(d_k_fp8); (void)hipFree(d_k_scales);
+    (void)hipFree(d_q_fp8); (void)hipFree(d_q_wscale);
+    (void)hipFree(d_scores_ref); (void)hipFree(d_dosa_ws);
+    (void)hipFree(d_idx_ref); (void)hipFree(d_idx_got);
+    (void)hipFree(d_sc_ref); (void)hipFree(d_sc_got);
+    (void)hipFree(d_cnt_ref); (void)hipFree(d_cnt_got);
+    (void)hipFree(d_pt); (void)hipFree(d_diag);
+    return 0;
+}
+
+int test_dsa_dosa_audit_edge_cases(TestCtx& ctx, hipStream_t stream) {
+    constexpr std::uint32_t kHeads = 4u;
+    constexpr std::uint32_t kHeadDim = 128u;
+    constexpr std::uint32_t kPageSize = 16u;
+    constexpr std::uint32_t kMaxTokens = 262144u;
+    constexpr std::uint32_t kMaxRows = 289u;
+    constexpr std::uint32_t kRefMaxRows = 64u;
+    constexpr std::uint32_t kMaxTopk = 2048u;
+    constexpr std::size_t kWsFloats = 16ull * 1024ull * 1024ull;
+
+    bf16_t* d_q = nullptr;
+    bf16_t* d_w = nullptr;
+    bf16_t* d_k_bf16 = nullptr;
+    std::uint8_t* d_k_fp8 = nullptr;
+    float* d_k_scales = nullptr;
+    std::uint8_t* d_q_fp8 = nullptr;
+    float* d_q_wscale = nullptr;
+    float* d_scores_ref = nullptr;
+    float* d_dosa_ws = nullptr;
+    std::int32_t* d_idx_ref = nullptr;
+    std::int32_t* d_idx_got = nullptr;
+    float* d_sc_ref = nullptr;
+    float* d_sc_got = nullptr;
+    std::uint32_t* d_cnt_ref = nullptr;
+    std::uint32_t* d_cnt_got = nullptr;
+    std::uint64_t* d_diag = nullptr;
+
+    HIP_OK(hipMalloc(&d_q, static_cast<std::size_t>(kMaxRows) * kHeads * kHeadDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_w, static_cast<std::size_t>(kMaxRows) * kHeads * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_k_bf16, static_cast<std::size_t>(kMaxTokens) * kHeadDim * sizeof(bf16_t)));
+    HIP_OK(hipMalloc(&d_k_fp8, static_cast<std::size_t>(kMaxTokens) * kHeadDim));
+    HIP_OK(hipMalloc(&d_k_scales, kMaxTokens * sizeof(float)));
+    HIP_OK(hipMalloc(&d_q_fp8, static_cast<std::size_t>(kMaxRows) * kHeads * kHeadDim));
+    HIP_OK(hipMalloc(&d_q_wscale, static_cast<std::size_t>(kMaxRows) * kHeads * sizeof(float)));
+    // Enough for 32 rows * 262144 floats = 32 MiB
+    constexpr std::size_t kRefScoreFloats = static_cast<std::size_t>(32u) * kMaxTokens;
+    HIP_OK(hipMalloc(&d_scores_ref, kRefScoreFloats * sizeof(float)));
+    HIP_OK(hipMalloc(&d_dosa_ws, kWsFloats * sizeof(float)));
+    HIP_OK(hipMalloc(&d_idx_ref, static_cast<std::size_t>(kMaxRows) * kMaxTopk * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_idx_got, static_cast<std::size_t>(kMaxRows) * kMaxTopk * sizeof(std::int32_t)));
+    HIP_OK(hipMalloc(&d_sc_ref, static_cast<std::size_t>(kMaxRows) * kMaxTopk * sizeof(float)));
+    HIP_OK(hipMalloc(&d_sc_got, static_cast<std::size_t>(kMaxRows) * kMaxTopk * sizeof(float)));
+    HIP_OK(hipMalloc(&d_cnt_ref, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_cnt_got, kMaxRows * sizeof(std::uint32_t)));
+    HIP_OK(hipMalloc(&d_diag, 4u * sizeof(std::uint64_t)));
+
+    auto f2u = [](float v) -> std::uint32_t {
+        if (v != v) return 0u;
+        if (v == 0.0f) return 0x80000000u;
+        std::uint32_t bits = 0u;
+        std::memcpy(&bits, &v, 4);
+        return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    };
+
+    std::uint32_t rng = 9092026u;
+    std::uint32_t total_ord_eq0_gt = 0u;
+    std::uint32_t total_ord_rem_eq = 0u;
+    std::uint32_t total_ord_other = 0u;
+
+    auto run_edge = [&](const std::string& label,
+                        bool fp8,
+                        int mode,
+                        std::uint32_t total_len,
+                        std::uint32_t rows,
+                        std::uint32_t topk,
+                        int force_mode) -> int {
+        const std::uint32_t base_pos = total_len - rows;
+        std::vector<bf16_t> h_q(static_cast<std::size_t>(rows) * kHeads * kHeadDim, f32_to_bf16(0.0f));
+        std::vector<bf16_t> h_w(static_cast<std::size_t>(rows) * kHeads, f32_to_bf16(1.0f));
+        std::vector<bf16_t> h_k(static_cast<std::size_t>(total_len) * kHeadDim, f32_to_bf16(0.0f));
+
+        if (mode == 0) {
+            // Realistic LLM-like with sinks, recency, needles, mixed signs
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] =
+                        f32_to_bf16((h == 3u) ? -0.4f : (0.5f + 0.2f * static_cast<float>(h)));
+                    for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                        h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + d] =
+                            f32_to_bf16(((d < 8u) ? 0.7f : 0.0f) + rand_f32(rng, -0.7f, 0.7f));
+                    }
+                }
+            }
+            for (std::uint32_t t = 0u; t < total_len; ++t) {
+                const float boost = (t < 64u) ? 1.4f : ((t + 2560u >= total_len) ? 0.9f : ((t % 600u == 7u) ? 1.5f : 0.0f));
+                for (std::uint32_t d = 0u; d < kHeadDim; ++d) {
+                    h_k[static_cast<std::size_t>(t) * kHeadDim + d] =
+                        f32_to_bf16(((d < 8u) ? boost : 0.0f) + rand_f32(rng, -0.9f, 0.9f));
+                }
+            }
+        } else if (mode == 1) {
+            // Forces eq0 > 3584 (tight band around threshold score 2.0, plus > 2.0 outliers)
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] = f32_to_bf16(1.0f);
+                    h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + 0u] = f32_to_bf16(1.0f);
+                }
+            }
+            for (std::uint32_t t = 0u; t < total_len; ++t) {
+                const float v = (t % 300u == 0u) ? 4.0f : (2.0f + static_cast<float>(t & 255u) * 1e-4f);
+                h_k[static_cast<std::size_t>(t) * kHeadDim + 0u] = f32_to_bf16(v);
+            }
+        } else if (mode == 2) {
+            // Forces eq0 > 3584 AND eq1 > 3584 (single constant value with sparse higher spikes)
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] = f32_to_bf16(1.0f);
+                    h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + 0u] = f32_to_bf16(1.0f);
+                }
+            }
+            for (std::uint32_t t = 0u; t < total_len; ++t) {
+                const float v = (t % 400u == 0u) ? 5.0f : 1.0f;
+                h_k[static_cast<std::size_t>(t) * kHeadDim + 0u] = f32_to_bf16(v);
+            }
+        } else if (mode == 3) {
+            // -0.0f / +0.0f / NaN stress (valid scores include -0.0f, +0.0f, NaN; Anchor B includes invalid tail)
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] =
+                        f32_to_bf16((r % 2u == 0u) ? -0.0f : 1.0f);
+                    h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + 0u] = f32_to_bf16(1.0f);
+                }
+            }
+            for (std::uint32_t t = 0u; t < total_len; ++t) {
+                float v = (t % 3u == 0u) ? -0.0f : ((t % 3u == 1u) ? 0.0f : 1.0f);
+                if (t % 97u == 0u) v = std::numeric_limits<float>::quiet_NaN();
+                h_k[static_cast<std::size_t>(t) * kHeadDim + 0u] = f32_to_bf16(v);
+            }
+        } else if (mode == 5) {
+            // All-NaN valid keys with invalid padding tail in Anchor B:
+            // invalid padding slots (qNaN key 0u) must never beat valid NaN keys (ascending lslot).
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] = f32_to_bf16(1.0f);
+                    h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + 0u] = f32_to_bf16(1.0f);
+                }
+            }
+            for (std::uint32_t t = 0u; t < total_len; ++t) {
+                h_k[static_cast<std::size_t>(t) * kHeadDim + 0u] =
+                    f32_to_bf16(std::numeric_limits<float>::quiet_NaN());
+            }
+        } else {
+            // Forces rem0 == eq0 (1 element in lowest bucket of topk, rest well above)
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                for (std::uint32_t h = 0u; h < kHeads; ++h) {
+                    h_w[static_cast<std::size_t>(r) * kHeads + h] = f32_to_bf16(1.0f);
+                    h_q[(static_cast<std::size_t>(r) * kHeads + h) * kHeadDim + 0u] = f32_to_bf16(1.0f);
+                }
+            }
+            for (std::uint32_t t = 0u; t < total_len; ++t) {
+                const float v = (t % 3u == 0u) ? (1.0f + static_cast<float>(t % 5u) * 0.1f) : 0.01f;
+                h_k[static_cast<std::size_t>(t) * kHeadDim + 0u] = f32_to_bf16(v);
+            }
+        }
+
+        HIP_OK(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        HIP_OK(hipMemcpy(d_k_bf16, h_k.data(), h_k.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+        if (fp8) {
+            HIP_OK(launch_dsa_k_write_fp8(d_k_bf16, d_k_fp8, d_k_scales, 0u, total_len, kHeadDim, stream));
+        }
+
+        const std::uint32_t ref_chunk = std::max(1u, static_cast<std::uint32_t>(
+            std::min<std::size_t>(kRefMaxRows, kRefScoreFloats / total_len)));
+        for (std::uint32_t r0 = 0u; r0 < rows; r0 += ref_chunk) {
+            const std::uint32_t rc = std::min(rows - r0, ref_chunk);
+            HIP_OK(launch_dsa_scores(
+                d_q + static_cast<std::size_t>(r0) * kHeads * kHeadDim,
+                d_w + static_cast<std::size_t>(r0) * kHeads,
+                fp8 ? d_k_fp8 : nullptr, fp8 ? d_k_scales : nullptr, fp8 ? nullptr : d_k_bf16,
+                fp8, d_scores_ref, base_pos + r0, rc, total_len, total_len, kHeads, kHeadDim, stream,
+                0u, 1u, kPageSize, nullptr, nullptr, 0u, nullptr, 0u, 0u,
+                fp8 ? d_q_fp8 : nullptr, fp8 ? d_q_wscale : nullptr, 0u, 0u));
+            HIP_OK(launch_dsa_topk(
+                d_scores_ref,
+                d_idx_ref + static_cast<std::size_t>(r0) * topk,
+                d_cnt_ref + r0,
+                base_pos + r0, rc, total_len, topk, stream,
+                d_sc_ref + static_cast<std::size_t>(r0) * topk,
+                0u, 1u, kPageSize, nullptr, nullptr, 0u,
+                nullptr, nullptr, nullptr, nullptr, 0u, 0));
+        }
+
+        HIP_OK(hipMemsetAsync(d_diag, 0, 4u * sizeof(std::uint64_t), stream));
+        HIP_OK(launch_dsa_scores_and_topk_dosa(
+            d_q, d_w,
+            fp8 ? d_k_fp8 : nullptr, fp8 ? d_k_scales : nullptr, fp8 ? nullptr : d_k_bf16,
+            fp8, d_dosa_ws, kWsFloats, d_idx_got, d_cnt_got, d_sc_got,
+            base_pos, rows, total_len, topk, kHeads, kHeadDim, stream,
+            0u, 1u, kPageSize, nullptr, 0u, 0u,
+            fp8 ? d_q_fp8 : nullptr, fp8 ? d_q_wscale : nullptr, 0u, 0u,
+            force_mode, d_diag));
+        HIP_OK(hipStreamSynchronize(stream));
+
+        std::vector<std::uint32_t> h_cnt_ref(rows), h_cnt_got(rows);
+        std::vector<std::int32_t> h_idx_ref(static_cast<std::size_t>(rows) * topk);
+        std::vector<std::int32_t> h_idx_got(static_cast<std::size_t>(rows) * topk);
+        std::vector<float> h_sc_ref(static_cast<std::size_t>(rows) * topk);
+        std::vector<float> h_sc_got(static_cast<std::size_t>(rows) * topk);
+        std::uint64_t h_diag[4] = {};
+        HIP_OK(hipMemcpy(h_cnt_ref.data(), d_cnt_ref, rows * 4u, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_cnt_got.data(), d_cnt_got, rows * 4u, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_idx_ref.data(), d_idx_ref, h_idx_ref.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_idx_got.data(), d_idx_got, h_idx_got.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_sc_ref.data(), d_sc_ref, h_sc_ref.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_sc_got.data(), d_sc_got, h_sc_got.size() * 4u, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(h_diag, d_diag, sizeof(h_diag), hipMemcpyDeviceToHost));
+
+        bool set_exact = true;
+        bool score_exact = true;
+        std::uint32_t ord_diff = 0u;
+        std::uint32_t ord_eq0_gt = 0u;
+        std::uint32_t ord_rem_eq = 0u;
+        std::uint32_t ord_other = 0u;
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            if (h_cnt_ref[r] != h_cnt_got[r] || h_cnt_got[r] != topk) {
+                set_exact = false;
+                continue;
+            }
+            const std::size_t off = static_cast<std::size_t>(r) * topk;
+            std::vector<std::pair<std::int32_t, float>> vr(topk), vg(topk);
+            for (std::uint32_t k = 0u; k < topk; ++k) {
+                vr[k] = {h_idx_ref[off + k], h_sc_ref[off + k]};
+                vg[k] = {h_idx_got[off + k], h_sc_got[off + k]};
+            }
+            std::sort(vr.begin(), vr.end());
+            std::sort(vg.begin(), vg.end());
+            bool row_set_ok = true;
+            for (std::uint32_t k = 0u; k < topk; ++k) {
+                if (vr[k].first != vg[k].first) {
+                    set_exact = false;
+                    row_set_ok = false;
+                    break;
+                }
+                const bool both_nan = std::isnan(vr[k].second) && std::isnan(vg[k].second);
+                if (!both_nan && vr[k].second != vg[k].second) {
+                    score_exact = false;
+                }
+            }
+            if (row_set_ok && std::memcmp(&h_idx_ref[off], &h_idx_got[off], topk * 4u) != 0) {
+                ++ord_diff;
+                if (r < ref_chunk && total_len <= kMaxTokens && (rows <= ref_chunk)) {
+                    std::vector<float> h_row(total_len);
+                    HIP_OK(hipMemcpy(h_row.data(), d_scores_ref + static_cast<std::size_t>(r) * total_len,
+                                     total_len * 4u, hipMemcpyDeviceToHost));
+                    std::uint32_t min_k = 0xffffffffu;
+                    for (std::uint32_t k = 0u; k < topk; ++k) min_k = std::min(min_k, f2u(h_sc_ref[off + k]));
+                    const std::uint32_t b0 = min_k >> 20u;
+                    std::uint32_t gt0 = 0u, eq0 = 0u;
+                    const std::uint32_t vlen = base_pos + r + 1u;
+                    for (std::uint32_t j = 0u; j < vlen; ++j) {
+                        const std::uint32_t bk = f2u(h_row[j]) >> 20u;
+                        if (bk > b0) ++gt0;
+                        else if (bk == b0) ++eq0;
+                    }
+                    const std::uint32_t rem0 = topk - gt0;
+                    if (eq0 > 3584u) { ++ord_eq0_gt; ++total_ord_eq0_gt; }
+                    else if (rem0 == eq0) { ++ord_rem_eq; ++total_ord_rem_eq; }
+                    else { ++ord_other; ++total_ord_other; }
+                }
+            }
+        }
+        ctx.check(set_exact && score_exact && h_diag[2] == 0u,
+                  "DoSA audit [" + label + "] set_exact=" + std::to_string(set_exact) +
+                      " score_exact=" + std::to_string(score_exact) +
+                      " ord_diff=" + std::to_string(ord_diff) +
+                      " (eq0>3584=" + std::to_string(ord_eq0_gt) +
+                      " rem0==eq0=" + std::to_string(ord_rem_eq) +
+                      " other=" + std::to_string(ord_other) +
+                      ") ovf=" + std::to_string(h_diag[2]));
+        return 0;
+    };
+
+    // 1. 512K TP=2 local_len = 262,144 (realistic + eq0>3584 + eq1>3584 + rem0==eq0)
+    if (run_edge("fp8_262k_realistic_r32", true, 0, 262144u, 32u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_262k_eq0_gt3584_r16", true, 1, 262144u, 16u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_262k_eq1_gt3584_r16", true, 2, 262144u, 16u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_262k_rem0_eq0_r16", true, 4, 262144u, 16u, 2048u, -1) != 0) return 1;
+
+    // 2. Boundary lengths: 4096, 4097, 6143 (force=1), 6144, 6145
+    if (run_edge("fp8_boundary_4096_force", true, 0, 4112u, 16u, 2048u, 1) != 0) return 1;
+    if (run_edge("fp8_boundary_4097_force", true, 0, 4113u, 16u, 2048u, 1) != 0) return 1;
+    if (run_edge("fp8_boundary_6143_force", true, 0, 6159u, 16u, 2048u, 1) != 0) return 1;
+    if (run_edge("fp8_boundary_6144_auto", true, 0, 6160u, 16u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_boundary_6145_auto", true, 0, 6161u, 16u, 2048u, -1) != 0) return 1;
+
+    // 3. Wave boundaries: 18368/18369 (cand_cap switch), 32768/32769, 61440/61441
+    if (run_edge("fp8_wave_18368", true, 0, 18368u, 16u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_wave_18369", true, 0, 18369u, 16u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_wave_32768", true, 0, 32768u, 16u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_wave_32769", true, 0, 32769u, 16u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_wave_61440", true, 0, 61440u, 16u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_wave_61441", true, 0, 61441u, 16u, 2048u, -1) != 0) return 1;
+
+    // 4. topk != 2048 (power-of-2 and non-power-of-2)
+    if (run_edge("fp8_topk_128_24k", true, 0, 24576u, 16u, 128u, -1) != 0) return 1;
+    if (run_edge("fp8_topk_1023_24k", true, 0, 24576u, 16u, 1023u, -1) != 0) return 1;
+
+    // 5. Special float values: -0.0f / +0.0f / NaN (FP8 and BF16) + all-NaN padding regression
+    if (run_edge("fp8_nan_negzero_24k", true, 3, 24576u, 16u, 2048u, -1) != 0) return 1;
+    if (run_edge("bf16_nan_negzero_24k", false, 3, 24576u, 32u, 2048u, -1) != 0) return 1;
+    if (run_edge("bf16_all_nan_anchor_pad_6176", false, 5, 6176u, 32u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_all_nan_anchor_pad_6176", true, 5, 6176u, 32u, 2048u, -1) != 0) return 1;
+
+    // 6. Multi-subbatch (rows=289 > 256) + consecutive run (no stale counter/header pollution)
+    if (run_edge("fp8_multisubbatch_289_run1", true, 0, 24576u, 289u, 2048u, -1) != 0) return 1;
+    if (run_edge("fp8_multisubbatch_289_run2", true, 1, 24576u, 289u, 2048u, -1) != 0) return 1;
+
+    ctx.check(total_ord_other == 0u,
+              "DoSA audit order-diff root-cause exclusively eq0>3584 (" +
+                  std::to_string(total_ord_eq0_gt) + ") or rem0==eq0 (" +
+                  std::to_string(total_ord_rem_eq) + "), other=" +
+                  std::to_string(total_ord_other));
+
+    (void)hipFree(d_q); (void)hipFree(d_w); (void)hipFree(d_k_bf16);
+    (void)hipFree(d_k_fp8); (void)hipFree(d_k_scales);
+    (void)hipFree(d_q_fp8); (void)hipFree(d_q_wscale);
+    (void)hipFree(d_scores_ref); (void)hipFree(d_dosa_ws);
+    (void)hipFree(d_idx_ref); (void)hipFree(d_idx_got);
+    (void)hipFree(d_sc_ref); (void)hipFree(d_sc_got);
+    (void)hipFree(d_cnt_ref); (void)hipFree(d_cnt_got);
+    (void)hipFree(d_diag);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool run_bench = false;
     for (int i = 1; i < argc; ++i) {
@@ -4353,6 +5013,8 @@ int main(int argc, char** argv) {
     if (test_dual_mixed(ctx, stream) != 0) return 1;
     if (test_router_wave32_and_moe_exl3_paths(ctx, stream) != 0) return 1;
     if (test_dsa_scores_wmma_parity(ctx, stream, run_bench) != 0) return 1;
+    if (test_dsa_dosa_lossless_parity(ctx, stream, run_bench) != 0) return 1;
+    if (test_dsa_dosa_audit_edge_cases(ctx, stream) != 0) return 1;
     if (test_and_bench_splitk_mqa(ctx, stream, run_bench) != 0) return 1;
     if (test_and_bench_multicta_topk(ctx, stream, run_bench) != 0) return 1;
     if (test_and_bench_dcp_packed_merge(ctx, stream, run_bench) != 0) return 1;

@@ -1249,37 +1249,67 @@ Status Executor::run_rank_chunk(
                         if (!st.ok()) return st;
                     }
 
-                    const std::uint32_t score_chunk = std::max(1u, ws.dsa_score_rows);
-                    for (std::uint32_t r0 = 0u; r0 < rows; r0 += score_chunk) {
-                        const std::uint32_t r_cnt = std::min(rows - r0, score_chunk);
+                    const std::size_t dsa_ws_floats =
+                        static_cast<std::size_t>(ws.dsa_score_rows) * ws.dsa_score_stride;
+                    const bool use_dosa =
+                        step_desc == nullptr && batch_desc == nullptr &&
+                        plan_dsa_dosa_batch(
+                            dsa_ws_floats, rows, base_pos, base_pos + rows, topk,
+                            cfg.dsa.n_heads, cfg.dsa.head_dim, state.fp8_indexer,
+                            (ws.dsa_q_fp8 != nullptr && ws.dsa_q_wscale != nullptr),
+                            dcp_rank, dcp_world, dcp_page).eligible;
+                    if (use_dosa) {
                         st = hip_check(
-                            launch_dsa_scores(
-                                ws.dsa_q + static_cast<std::size_t>(r0) * cfg.dsa.n_heads * cfg.dsa.head_dim,
-                                ws.dsa_weights + static_cast<std::size_t>(r0) * cfg.dsa.n_heads,
+                            launch_dsa_scores_and_topk_dosa(
+                                ws.dsa_q, ws.dsa_weights,
                                 state.fp8_indexer ? state.dsa_k_fp8[ai] : nullptr,
                                 state.fp8_indexer ? state.dsa_k_fp8_scales[ai] : nullptr,
                                 state.fp8_indexer ? nullptr : state.dsa_k_bf16[ai],
                                 state.fp8_indexer,
-                                ws.dsa_scores, base_pos + r0, r_cnt, base_pos + rows,
-                                ws.dsa_score_stride, cfg.dsa.n_heads, cfg.dsa.head_dim, stream,
-                                dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0, pt, mlp, slot_id,
-                                ws.dsa_q_fp8, ws.dsa_q_wscale, state.max_slots, state.total_local_pages),
-                            "mistral5: dsa_scores", __FILE__, __LINE__);
+                                ws.dsa_scores, dsa_ws_floats,
+                                state.dcp.enabled ? ws.dcp_local_topk_pos : ws.dsa_topk_indices,
+                                state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts,
+                                state.dcp.enabled ? ws.dcp_local_topk_scores : nullptr,
+                                base_pos, rows, base_pos + rows, topk,
+                                cfg.dsa.n_heads, cfg.dsa.head_dim, stream,
+                                dcp_rank, dcp_world, dcp_page, pt, mlp, slot_id,
+                                ws.dsa_q_fp8, ws.dsa_q_wscale,
+                                state.max_slots, state.total_local_pages),
+                            "mistral5: dsa_dosa", __FILE__, __LINE__);
                         if (!st.ok()) return st;
+                    } else {
+                        const std::uint32_t score_chunk = std::max(1u, ws.dsa_score_rows);
+                        for (std::uint32_t r0 = 0u; r0 < rows; r0 += score_chunk) {
+                            const std::uint32_t r_cnt = std::min(rows - r0, score_chunk);
+                            st = hip_check(
+                                launch_dsa_scores(
+                                    ws.dsa_q + static_cast<std::size_t>(r0) * cfg.dsa.n_heads * cfg.dsa.head_dim,
+                                    ws.dsa_weights + static_cast<std::size_t>(r0) * cfg.dsa.n_heads,
+                                    state.fp8_indexer ? state.dsa_k_fp8[ai] : nullptr,
+                                    state.fp8_indexer ? state.dsa_k_fp8_scales[ai] : nullptr,
+                                    state.fp8_indexer ? nullptr : state.dsa_k_bf16[ai],
+                                    state.fp8_indexer,
+                                    ws.dsa_scores, base_pos + r0, r_cnt, base_pos + rows,
+                                    ws.dsa_score_stride, cfg.dsa.n_heads, cfg.dsa.head_dim, stream,
+                                    dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0, pt, mlp, slot_id,
+                                    ws.dsa_q_fp8, ws.dsa_q_wscale, state.max_slots, state.total_local_pages),
+                                "mistral5: dsa_scores", __FILE__, __LINE__);
+                            if (!st.ok()) return st;
 
-                        st = hip_check(
-                            launch_dsa_topk(
-                                ws.dsa_scores,
-                                (state.dcp.enabled ? ws.dcp_local_topk_pos : ws.dsa_topk_indices) +
-                                    static_cast<std::size_t>(r0) * topk,
-                                (state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts) + r0,
-                                base_pos + r0, r_cnt, ws.dsa_score_stride, topk, stream,
-                                state.dcp.enabled ? (ws.dcp_local_topk_scores + static_cast<std::size_t>(r0) * topk) : nullptr,
-                                dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0,
-                                ws.dsa_topk_part_hist, ws.dsa_topk_state,
-                                ws.dsa_topk_cand_idx, ws.dsa_topk_cand_key, ws.dsa_topk_cand_cap),
-                            "mistral5: dsa_topk", __FILE__, __LINE__);
-                        if (!st.ok()) return st;
+                            st = hip_check(
+                                launch_dsa_topk(
+                                    ws.dsa_scores,
+                                    (state.dcp.enabled ? ws.dcp_local_topk_pos : ws.dsa_topk_indices) +
+                                        static_cast<std::size_t>(r0) * topk,
+                                    (state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts) + r0,
+                                    base_pos + r0, r_cnt, ws.dsa_score_stride, topk, stream,
+                                    state.dcp.enabled ? (ws.dcp_local_topk_scores + static_cast<std::size_t>(r0) * topk) : nullptr,
+                                    dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0,
+                                    ws.dsa_topk_part_hist, ws.dsa_topk_state,
+                                    ws.dsa_topk_cand_idx, ws.dsa_topk_cand_key, ws.dsa_topk_cand_cap),
+                                "mistral5: dsa_topk", __FILE__, __LINE__);
+                            if (!st.ok()) return st;
+                        }
                     }
                     if (state.dcp.enabled) {
                         st = team_->all_gather_dcp_topk(
@@ -2331,37 +2361,67 @@ Status Executor::run_mtp_rank_chunk(
                 st = run_linear_single(idx.weights_proj, ws.mixer_in, ws.dsa_weights, "mistral5: mtp dsa weights_proj");
                 if (!st.ok()) return st;
 
-                const std::uint32_t score_chunk = std::max(1u, ws.dsa_score_rows);
-                for (std::uint32_t r0 = 0u; r0 < rows; r0 += score_chunk) {
-                    const std::uint32_t r_cnt = std::min(rows - r0, score_chunk);
+                const std::size_t dsa_ws_floats =
+                    static_cast<std::size_t>(ws.dsa_score_rows) * ws.dsa_score_stride;
+                const bool use_dosa =
+                    step_desc == nullptr && batch_desc == nullptr &&
+                    plan_dsa_dosa_batch(
+                        dsa_ws_floats, rows, base_mtp_pos, base_mtp_pos + rows, topk,
+                        mdsa.n_heads, mdsa.head_dim, state.mtp_fp8_indexer,
+                        (ws.dsa_q_fp8 != nullptr && ws.dsa_q_wscale != nullptr),
+                        dcp_rank, dcp_world, dcp_page).eligible;
+                if (use_dosa) {
                     st = hip_check(
-                        launch_dsa_scores(
-                            ws.dsa_q + static_cast<std::size_t>(r0) * mdsa.n_heads * mdsa.head_dim,
-                            ws.dsa_weights + static_cast<std::size_t>(r0) * mdsa.n_heads,
+                        launch_dsa_scores_and_topk_dosa(
+                            ws.dsa_q, ws.dsa_weights,
                             state.mtp_fp8_indexer ? state.mtp_dsa_k_fp8[mi] : nullptr,
                             state.mtp_fp8_indexer ? state.mtp_dsa_k_fp8_scales[mi] : nullptr,
                             state.mtp_fp8_indexer ? nullptr : state.mtp_dsa_k_bf16[mi],
                             state.mtp_fp8_indexer,
-                            ws.dsa_scores, base_mtp_pos + r0, r_cnt, base_mtp_pos + rows,
-                            ws.dsa_score_stride, mdsa.n_heads, mdsa.head_dim, stream,
-                            dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0, pt, mlp, slot_id,
-                            ws.dsa_q_fp8, ws.dsa_q_wscale, state.max_slots, state.total_local_pages),
-                        "mistral5: mtp dsa_scores", __FILE__, __LINE__);
+                            ws.dsa_scores, dsa_ws_floats,
+                            state.dcp.enabled ? ws.dcp_local_topk_pos : ws.dsa_topk_indices,
+                            state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts,
+                            state.dcp.enabled ? ws.dcp_local_topk_scores : nullptr,
+                            base_mtp_pos, rows, base_mtp_pos + rows, topk,
+                            mdsa.n_heads, mdsa.head_dim, stream,
+                            dcp_rank, dcp_world, dcp_page, pt, mlp, slot_id,
+                            ws.dsa_q_fp8, ws.dsa_q_wscale,
+                            state.max_slots, state.total_local_pages),
+                        "mistral5: mtp dsa_dosa", __FILE__, __LINE__);
                     if (!st.ok()) return st;
+                } else {
+                    const std::uint32_t score_chunk = std::max(1u, ws.dsa_score_rows);
+                    for (std::uint32_t r0 = 0u; r0 < rows; r0 += score_chunk) {
+                        const std::uint32_t r_cnt = std::min(rows - r0, score_chunk);
+                        st = hip_check(
+                            launch_dsa_scores(
+                                ws.dsa_q + static_cast<std::size_t>(r0) * mdsa.n_heads * mdsa.head_dim,
+                                ws.dsa_weights + static_cast<std::size_t>(r0) * mdsa.n_heads,
+                                state.mtp_fp8_indexer ? state.mtp_dsa_k_fp8[mi] : nullptr,
+                                state.mtp_fp8_indexer ? state.mtp_dsa_k_fp8_scales[mi] : nullptr,
+                                state.mtp_fp8_indexer ? nullptr : state.mtp_dsa_k_bf16[mi],
+                                state.mtp_fp8_indexer,
+                                ws.dsa_scores, base_mtp_pos + r0, r_cnt, base_mtp_pos + rows,
+                                ws.dsa_score_stride, mdsa.n_heads, mdsa.head_dim, stream,
+                                dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0, pt, mlp, slot_id,
+                                ws.dsa_q_fp8, ws.dsa_q_wscale, state.max_slots, state.total_local_pages),
+                            "mistral5: mtp dsa_scores", __FILE__, __LINE__);
+                        if (!st.ok()) return st;
 
-                    st = hip_check(
-                        launch_dsa_topk(
-                            ws.dsa_scores,
-                            (state.dcp.enabled ? ws.dcp_local_topk_pos : ws.dsa_topk_indices) +
-                                static_cast<std::size_t>(r0) * topk,
-                            (state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts) + r0,
-                            base_mtp_pos + r0, r_cnt, ws.dsa_score_stride, topk, stream,
-                            state.dcp.enabled ? (ws.dcp_local_topk_scores + static_cast<std::size_t>(r0) * topk) : nullptr,
-                            dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0,
-                            ws.dsa_topk_part_hist, ws.dsa_topk_state,
-                            ws.dsa_topk_cand_idx, ws.dsa_topk_cand_key, ws.dsa_topk_cand_cap),
-                        "mistral5: mtp dsa_topk", __FILE__, __LINE__);
-                    if (!st.ok()) return st;
+                        st = hip_check(
+                            launch_dsa_topk(
+                                ws.dsa_scores,
+                                (state.dcp.enabled ? ws.dcp_local_topk_pos : ws.dsa_topk_indices) +
+                                    static_cast<std::size_t>(r0) * topk,
+                                (state.dcp.enabled ? ws.dcp_local_topk_counts : ws.dsa_topk_counts) + r0,
+                                base_mtp_pos + r0, r_cnt, ws.dsa_score_stride, topk, stream,
+                                state.dcp.enabled ? (ws.dcp_local_topk_scores + static_cast<std::size_t>(r0) * topk) : nullptr,
+                                dcp_rank, dcp_world, dcp_page, step_desc, batch_desc, r0,
+                                ws.dsa_topk_part_hist, ws.dsa_topk_state,
+                                ws.dsa_topk_cand_idx, ws.dsa_topk_cand_key, ws.dsa_topk_cand_cap),
+                            "mistral5: mtp dsa_topk", __FILE__, __LINE__);
+                        if (!st.ok()) return st;
+                    }
                 }
                 if (state.dcp.enabled) {
                     st = team_->all_gather_dcp_topk(
